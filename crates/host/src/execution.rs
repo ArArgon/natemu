@@ -6666,6 +6666,15 @@ pub(crate) struct ControlWords {
     pub tier0_wait: u64,
     pub tier0_test: u32,
 }
+/// Effective `Control::tier0_k`: disables async Tier-1 promotion (`u32::MAX`) when pool or workers are unavailable.
+pub(crate) const fn effective_tier0_k(tier0_k: u32, has_workers: bool, has_pool: bool, pool_on: bool) -> u32 {
+    if tier0_k != 0 && tier0_k != u32::MAX && (!has_workers || !has_pool || !pool_on) {
+        u32::MAX
+    } else {
+        tier0_k
+    }
+}
+
 /// [`ControlWords`] of `d` (checked by [`crate::debug::Settings::validate`] when the backing was prepared: a value it refuses
 /// cannot reach here, and the hooks' unparsable values read as off); `driver_pic` is the code sharing the driver chose
 /// (`Compiler::pic`), which `debug.translation.pic` overrides.
@@ -6779,6 +6788,12 @@ mod control_words_tests {
         assert_eq!(w(&|d| d.translation.tier0_k = 512).tier0_k, 512);
         assert_eq!(w(&|d| d.translation.tier0_wait = true).tier0_wait, 1);
         assert_eq!(w(&|d| d.translation.tier0_test = 3).tier0_test, 3);
+        assert_eq!(effective_tier0_k(0, false, false, false), 0);
+        assert_eq!(effective_tier0_k(u32::MAX, false, false, false), u32::MAX);
+        assert_eq!(effective_tier0_k(1, false, true, true), u32::MAX);
+        assert_eq!(effective_tier0_k(16, true, false, true), u32::MAX);
+        assert_eq!(effective_tier0_k(16, true, true, false), u32::MAX);
+        assert_eq!(effective_tier0_k(16, true, true, true), 16);
     }
 }
 
@@ -6874,7 +6889,13 @@ pub fn run(
     }
     area.write_record(at(offset_of!(cache::Control, store_test)), w.store_test);
     area.write_record(at(offset_of!(cache::Control, check_block_at)), w.check_block_at);
-    area.write_record(at(offset_of!(cache::Control, tier0_k)), w.tier0_k);
+    let tier0_k = effective_tier0_k(
+        w.tier0_k,
+        compiler.workers.is_some(),
+        compiler.pool.is_some(),
+        w.pool_on,
+    );
+    area.write_record(at(offset_of!(cache::Control, tier0_k)), tier0_k);
     area.write_record(at(offset_of!(cache::Control, tier0_test)), w.tier0_test);
     area.write_record(at(offset_of!(cache::Control, tier0_wait)), w.tier0_wait);
     area.write_record(

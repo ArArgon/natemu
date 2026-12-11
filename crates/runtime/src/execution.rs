@@ -4813,6 +4813,10 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
     cache::publish_segment_view(s.cpu.compat_segment_records());
     let was_mid_string = s.mid_string != 0;
     s.mid_string = 0; // the next resident entry is at another boundary
+    let tier0_skip_id = {
+        let c = cache::control();
+        core::mem::replace(&mut c.tier0_skip_id, 0)
+    };
     // X2: a shadow still set here covers the block's first instruction with no event pending (else `find` stepped it).
     // Every later resident entry follows a completed instruction but a stop at this block's first word, which arms
     // instead ([`interrupted`]): the shadow ends here, exactly.
@@ -5047,6 +5051,15 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
     if matches!(cache::control().stop_test, area::STOP_TEST_FP | area::STOP_TEST_SPURIOUS) {
         s.stop_wanted = 1;
         cache::control().step_stop_wanted = 1;
+    }
+    if !is_step
+        && code.flags & cache::TIER0 != 0
+        && pc == cache::block_entry(code)
+        && (s.shadow_entry != 0
+            || (s.cpu.rflags & RFLAGS_RF != 0 && s.mid_string == 0)
+            || code_id == Some(tier0_skip_id))
+    {
+        pc = cache::block_body_entry(code);
     }
     // (The shadow's first word is the one entered: a test entry's too.)
     if s.shadow_entry != 0 {
@@ -5313,6 +5326,12 @@ unsafe fn promote(frame_ptr: *mut NativeFrame, elr: u64, spsr: u64) -> ! {
             == 0
     {
         tier0_request_promote(&mut s, origin_id, running_rip);
+    }
+    if cache::control().tier0_k == 1
+        && !cache::is_dead_id(origin_id)
+        && cache::state_acquire_id(origin_id) & cache::BLOCK_SUPERSEDED == 0
+    {
+        cache::control().tier0_skip_id = origin_id;
     }
     unsafe { dispatch(&mut s) }
 }
@@ -7185,6 +7204,7 @@ pub(super) unsafe fn step_fp_site(f: *const NativeFrame, elr: u64, b: &'static B
 /// compiles from the new bytes (SDM vol. 3, "Handling Self- and Cross-Modifying Code").
 fn step(s: &mut State) -> ! {
     loop {
+        cache::control().tier0_skip_id = 0;
         s.steps += 1;
         let mut walks = WalkCache::new();
         // A system instruction whose decode is kept runs from it (K2), as a decoded reply below does.

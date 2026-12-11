@@ -616,10 +616,15 @@ fn liveness_and_prologue_layout() {
     assert_eq!(live[0].live_out, 0); // ADD writes F_ALL so live_out[0] == 0!
     assert_eq!(live[1].live_out, liveness::F_ALL);
 
-    // Site barrier before PUSH reg (`FF /6`): F_ALL must be live out of insn 0!
+    // Site barrier before PUSH reg (`FF /6`) and POP reg (`8F /0`): F_ALL must be live out of insn 0!
     let plan_push = decode_block(CODE, &[0x48, 0x01, 0xc8, 0xff, 0xf3], &EmitConfig::default()).unwrap();
     liveness::analyze_block(&plan_push.insns[..2], &mut live);
     assert_eq!(live[0].live_out, liveness::F_ALL);
+
+    let plan_pop_8f = decode_block(CODE, &[0x48, 0x01, 0xc8, 0x8f, 0xc1, 0x31, 0xc0], &EmitConfig::default()).unwrap();
+    let mut live3 = [liveness::FlagInfo::default(); 3];
+    liveness::analyze_block(&plan_pop_8f.insns[..3], &mut live3);
+    assert_eq!(live3[0].live_out, liveness::F_ALL);
 }
 
 fn check_emitted_invariants(rip: u64, bytes: &[u8], cfg: &EmitConfig) -> EmittedBlock {
@@ -2301,5 +2306,41 @@ mod arm64_exec {
         arena.run_from_entry(&b_skip, &mut st_skip);
         assert_eq!((st_skip.exit_tag, st_skip.exit_rip), (0, rip_skip + 4));
         assert_eq!(st_skip.gpr[0], 0x33, "Case 1c b body must skip prologue and execute Tier-0 body");
+    }
+
+    #[test]
+    fn exec_cmp_pf_af_with_clobbered_nzcv() {
+        let mut arena = ExecArena::new(64 * 1024);
+        let cfg = EmitConfig::EL1;
+        // `cmp al, bl; setp cl; add r8, r9` (8-bit CMP with dead NZCV, live PF only)
+        let b8_bytes = [0x38, 0xd8, 0x0f, 0x9a, 0xc1, 0x4d, 0x01, 0xc8];
+        // `cmp eax, ebx; setp cl; add r8, r9` (32-bit CMP with dead NZCV, live PF only)
+        let b32_bytes = [0x39, 0xd8, 0x0f, 0x9a, 0xc1, 0x4d, 0x01, 0xc8];
+        let b8 = arena.stage(CODE, &b8_bytes, &cfg);
+        let b32 = arena.stage(CODE + 0x100, &b32_bytes, &cfg);
+        arena.seal();
+
+        let mut fb = [0u8; 0x500];
+        for (a, b, r8, r9, want_pf) in [
+            (0x10u64, 0x01u64, 0x00u64, 0x02u64, 1u64), // 0x0f -> popcount=4 (PF=1), add=0x02 (PF=0)
+            (0x03u64, 0x01u64, 0x00u64, 0x03u64, 0u64), // 0x02 -> popcount=1 (PF=0), add=0x03 (PF=1)
+            (0x15u64, 0x07u64, 0x01u64, 0x02u64, 0u64), // 0x0e -> popcount=3 (PF=0), add=0x03 (PF=1)
+            (0x05u64, 0x02u64, 0x01u64, 0x01u64, 1u64), // 0x03 -> popcount=2 (PF=1), add=0x02 (PF=0)
+        ] {
+            for (b_ref, exit_rip, tag) in [
+                (&b8, CODE + b8_bytes.len() as u64, "8-bit"),
+                (&b32, CODE + 0x100 + b32_bytes.len() as u64, "32-bit"),
+            ] {
+                let mut st = init_state_with_flags(2 | CF | PF | AF | ZF | SF | OF, &mut fb);
+                st.gpr[0] = a;
+                st.gpr[3] = b;
+                st.gpr[1] = 0x55;
+                st.gpr[8] = r8;
+                st.gpr[9] = r9;
+                arena.run(b_ref, &mut st);
+                assert_eq!((st.exit_tag, st.exit_rip), (0, exit_rip), "{tag} block must execute whole sequence");
+                assert_eq!(st.gpr[1] & 0xff, want_pf, "{tag} CMP PF mismatch for {a:#x} - {b:#x}");
+            }
+        }
     }
 }

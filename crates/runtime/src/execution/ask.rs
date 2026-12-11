@@ -95,6 +95,7 @@ fn page_peek_for_install(s: &mut State, va: u64) -> Option<(u64, u32)> {
 pub(crate) fn promote(s: &mut State, tier0_id: u32, rip: u64) {
     bump(count::ASKS);
     take_invalidations(s);
+    install(s);
     if tier0_id == 0 || (u64::from(tier0_id) << 4) >= cache::active_record_limit() {
         return;
     }
@@ -201,7 +202,8 @@ pub(crate) fn promote(s: &mut State, tier0_id: u32, rip: u64) {
     } else {
         u64::MAX
     };
-    // Re-check origin currency after page-1 walk in case `fetch_walk` hit an A-bit kill or generation move.
+    install(s);
+    // Re-check origin currency after page-1 walk and completion drain in case `tier0_id` was already promoted or invalidated.
     if cache::is_dead_id(tier0_id)
         || cache::state_acquire_id(tier0_id)
             & (cache::BLOCK_NO_PROMOTE
@@ -217,6 +219,10 @@ pub(crate) fn promote(s: &mut State, tier0_id: u32, rip: u64) {
     }
     let Some(seq) = post(s, rip, context, [gpa0, gpa1], tier0_id) else {
         cache::clear_promoting_id(tier0_id);
+        if cache::control().tier0_k == 1 {
+            exit(s, rings::REQUEST_ASYNC_WAKE);
+            install(s);
+        }
         return;
     };
     cache::bypass_tier0_prologue_id(tier0_id);
@@ -230,7 +236,9 @@ fn post(s: &mut State, rip: u64, context: u64, frames: [u64; 2], tier0_id: u32) 
     // SAFETY: EL1 is the sole writer of `request_tail`.
     let tail = unsafe { (*h).request_tail };
     let head = unsafe { word(&raw mut (*h).request_head) }.load(Acquire);
-    if tail.wrapping_sub(head) >= rings::REQUESTS as u64 {
+    let comp_head = unsafe { word(&raw mut (*h).completion_head) }.load(Acquire);
+    let in_flight = tail.wrapping_sub(comp_head);
+    if tail.wrapping_sub(head) >= rings::REQUESTS as u64 || in_flight >= rings::COMPLETIONS as u64 {
         bump(count::RING_FULL);
         cache::control().tier0_stats.promotes_dropped += 1;
         return None;

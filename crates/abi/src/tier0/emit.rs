@@ -850,7 +850,7 @@ impl<'a> Emitter<'a> {
                         if fl.need_nzcv() {
                             self.code.subs_shifted(false, res_out, SCR_T4, rhs, Shift::Lsl, sh)?;
                             self.cf_inv = true;
-                        } else if op.writes_dst() {
+                        } else if op.writes_dst() || fl.need_pf_or_af() {
                             self.code.sub_shifted(false, res_out, SCR_T4, rhs, Shift::Lsl, sh)?;
                         }
                     } else if fl.need_nzcv() {
@@ -866,7 +866,7 @@ impl<'a> Emitter<'a> {
                     if fl.need_nzcv() {
                         self.code.subs_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
                         self.cf_inv = true;
-                    } else if op.writes_dst() {
+                    } else if op.writes_dst() || fl.need_pf_or_af() {
                         self.code.sub_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
                     }
                 } else if fl.need_nzcv() {

@@ -2436,7 +2436,8 @@ pub mod cache {
         pub tier0_stats: Tier0Stats,
         /// Per-run block instruction cap forwarded from `Compiler::max_instructions` (`0` = uncapped). Appended.
         pub tier0_max_insns: u32,
-        pub _pad_tier0_max_insns: u32,
+        /// One-shot Tier-0 block id whose counter prologue `try_enter` skips (`tier0_k == 1` failed/deferred promote).
+        pub tier0_skip_id: u32,
     }
     /// EL1 Tier-0 compiler counters, stage timings (raw `cntvct_el0` ticks), and fallback `stop_index` histogram.
     #[repr(C)]
