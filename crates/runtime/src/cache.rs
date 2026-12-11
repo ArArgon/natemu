@@ -22,8 +22,8 @@ pub use natemu_abi::execution::cache::{
     FLUSH, GUARDED, GUARD_LEAD, HV_TLB, INSTANCE, LEAF_DIRTY, MAX_VCPUS, PAGES, PIC,
     PIC_LEAD, PIC_TEST_AND, PIC_TEST_BODY, PIC_TEST_FORGE, PIC_TEST_FORGE_HALF,
     PIC_TEST_FORGE_NONCANONICAL, PIC_TEST_STR, PIC_TEST_SVC, RELOCATABLE, REUSE_CHECK, REUSE_OFF,
-    SHADOWS, STEP, DROPS, DROP_SLOTS, STI_FIRST, SYSTEM, TAIL_FLAG, TIER0, TRANSLATION,
-    UNSHAREABLE, WALK_GLOBAL, WALK_LARGE, head_pc, is_dispatch_pc, store,
+    SHADOWS, STEP, DROPS, DROP_SLOTS, STI_FIRST, SYSTEM, TAIL_FLAG, TIER0, TIER0_PROLOGUE,
+    TRANSLATION, UNSHAREABLE, WALK_GLOBAL, WALK_LARGE, head_pc, is_dispatch_pc, store,
 };
 #[allow(unused_imports)]
 pub use natemu_abi::execution::cache::{BLOCK_NO_PROMOTE, BLOCK_SUPERSEDED};
@@ -297,6 +297,9 @@ pub fn block_code_va(b: &Block) -> u64 {
 }
 pub fn block_entry(b: &Block) -> u64 {
     b.entry_at(exec_code_va())
+}
+pub fn block_body_entry(b: &Block) -> u64 {
+    b.body_entry_at(exec_code_va())
 }
 pub fn block_full_entry(b: &Block) -> u64 {
     b.full_entry_at(exec_code_va())
@@ -885,7 +888,11 @@ pub fn reset() {
     ctlb_clear();
     gtlb_clear();
     control().guard_dead_stub = 0;
+    control().shadow_entry_kind = 0;
     control().link_queue = [[0; 5]; area::LINK_QUEUE];
+    if control().tier0_k != 0 && control().tier0_k != u32::MAX {
+        unsafe { ptr::write_bytes(lookup_area::<u8>(area::TIER0_COUNTS), 0, area::TIER0_COUNTS_BYTES) };
+    }
     crate::study::clear_all_evicts();
     {
         let c = control();
@@ -2724,7 +2731,7 @@ pub fn place(
         return PlaceOutcome::Full;
     };
     let (start, code, hot) = (claim.start, claim.code, claim.hot);
-    let mut record = Block { spec: guess_spec(staged_sites.iter().copied()), _pad_spec: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
+    let mut record = Block { spec: guess_spec(staged_sites.iter().copied()), promote_stub: [0; 2], stamp: 0, adopters: 0, _pad_adopters: 0,
         rip: h.guest_rip,
         context,
         source_gpa,
@@ -2832,6 +2839,17 @@ pub fn place_tier0(
     {
         return PlaceOutcome::TooBig;
     }
+    let (promote_off, promote_end) = if emitted.has_prologue {
+        let (Ok(off), Ok(end)) = (
+            u16::try_from(emitted.promote_stub_off),
+            u16::try_from(emitted.promote_stub_end),
+        ) else {
+            return PlaceOutcome::TooBig;
+        };
+        (off, end)
+    } else {
+        (0, 0)
+    };
     let lead = guard_lead(rip, emitted.guest_bytes, context, source_gpa, walked);
     let tail_bytes = core::mem::size_of_val(sites_slice);
     let rec_need = (size_of::<Block>() + tail_bytes) as u64;
@@ -2845,7 +2863,7 @@ pub fn place_tier0(
     links[..links_slice.len()].copy_from_slice(links_slice);
     let record = Block {
         spec: 0,
-        _pad_spec: 0,
+        promote_stub: [promote_off, promote_end],
         stamp: 0,
         adopters: 0,
         _pad_adopters: 0,
@@ -2857,7 +2875,9 @@ pub fn place_tier0(
         sites_count: sites_slice.len() as u32,
         guest_bytes: emitted.guest_bytes,
         owner: vcpu() as u32,
-        flags: TIER0 | if lead != 0 { GUARDED } else { 0 },
+        flags: TIER0
+            | if emitted.has_prologue { TIER0_PROLOGUE } else { 0 }
+            | if lead != 0 { GUARDED } else { 0 },
         dispatch_exit: emitted.dispatch_exit,
         rep_exits: 0,
         links,
@@ -4238,7 +4258,7 @@ pub fn copy_pooled(
         relocate(code, u64::from(e.dispatch_exit), dispatcher_for(context));
         point_probes(code, (0..e.sites_count()).map(|i| e.site(i)), context);
     }
-    let mut record = Block { spec: guess_spec((0..e.sites_count()).map(|i| e.site(i))), _pad_spec: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
+    let mut record = Block { spec: guess_spec((0..e.sites_count()).map(|i| e.site(i))), promote_stub: [0; 2], stamp: 0, adopters: 0, _pad_adopters: 0,
         rip,
         context,
         source_gpa,
@@ -4311,7 +4331,7 @@ pub fn place_system(
     }
     let code = 0;
     let links = [LinkPoint::NONE; MAX_LINK_POINTS];
-    let record = Block { spec: 0, _pad_spec: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
+    let record = Block { spec: 0, promote_stub: [0; 2], stamp: 0, adopters: 0, _pad_adopters: 0,
         rip,
         context,
         source_gpa,
@@ -4360,7 +4380,7 @@ pub fn place_interpreted(linear: u64, key: u64, i: &Insn) -> Option<()> {
         control().reset_cause = 3;
         return None;
     }
-    let record = Block { spec: 0, _pad_spec: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
+    let record = Block { spec: 0, promote_stub: [0; 2], stamp: 0, adopters: 0, _pad_adopters: 0,
         rip: linear,
         context: key,
         source_gpa: [u64::MAX; 2],
@@ -4525,7 +4545,7 @@ pub fn place_step(
     {
         return None;
     }
-    let record = Block { spec: 0, _pad_spec: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
+    let record = Block { spec: 0, promote_stub: [0; 2], stamp: 0, adopters: 0, _pad_adopters: 0,
         rip: h.guest_rip,
         context,
         source_gpa,

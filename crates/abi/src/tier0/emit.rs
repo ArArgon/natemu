@@ -246,6 +246,22 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
+    fn emit_page_delta(code: &mut CodeBuf<'_>, rd: u8, page_delta: i32) -> Result<u32, ()> {
+        if page_delta >= 0 {
+            let imm = u16::try_from(page_delta).map_err(|_| ())?;
+            if imm > 4095 {
+                return Err(());
+            }
+            code.add_imm(true, rd, STATE_REG, imm, true)
+        } else {
+            let imm = u16::try_from(-page_delta).map_err(|_| ())?;
+            if imm > 4095 {
+                return Err(());
+            }
+            code.sub_imm(true, rd, STATE_REG, imm, true)
+        }
+    }
+
     fn emit_all(
         &mut self,
         header: &BlockHeader,
@@ -253,11 +269,32 @@ impl<'a> Emitter<'a> {
         live: &[FlagInfo],
         cfg: &EmitConfig,
     ) -> Result<EmittedBlock, ()> {
-        // Header (0..4) + forwarding NOP (4..8) + configurable prologue NOPs.
+        // Header (0..4) + forwarding NOP (4..8) + configurable prologue (6-word counter or NOPs).
         self.code.emit(0)?;
         self.code.nop()?;
-        for _ in 0..cfg.prologue_words {
-            self.code.nop()?;
+        let has_counter = cfg.tier0_k != 0 && cfg.tier0_k != u32::MAX;
+        let mut promote_cbz_off = None;
+        let mut counter_page_delta = 0i32;
+        let mut counter_byte_off = 0u32;
+        if has_counter {
+            if cfg.prologue_words != 6 {
+                return Err(());
+            }
+            let k = cfg.tier0_k.clamp(1, 4095) as u16;
+            let idx = crate::execution::cache::tier0_count_index(self.rip);
+            let page = (idx >> 11) as i32;
+            counter_byte_off = ((idx & 0x7ff) * 2) as u32;
+            counter_page_delta = cfg.counts_page_off + page;
+            Self::emit_page_delta(&mut self.code, 1, counter_page_delta)?;
+            self.code.ldr_uimm(2, 2, 1, counter_byte_off)?;
+            self.code.add_imm(false, 2, 2, 1, false)?;
+            self.code.str_uimm(2, 2, 1, counter_byte_off)?;
+            self.code.sub_imm(false, 1, 2, k, false)?;
+            promote_cbz_off = Some(self.code.cbz(false, 1, 0)?);
+        } else {
+            for _ in 0..cfg.prologue_words {
+                self.code.nop()?;
+            }
         }
         let body_offset = self.code.offset();
 
@@ -295,6 +332,21 @@ impl<'a> Emitter<'a> {
         let relink_branch_off = self.code.b(0)?;
         debug_assert_eq!(self.code.word_at(relink_branch_off), Ok(DISPATCH_PLACEHOLDER));
 
+        // Promote stub for Candidate B counter threshold: latch bit 15 (`0x8000`) and trap via `svc #PROMOTE`.
+        let (promote_stub_off, promote_stub_end) = if let Some(cbz_off) = promote_cbz_off {
+            let start = self.code.offset();
+            self.code.patch_branch(cbz_off, start)?;
+            self.code.orr_imm(false, 2, 2, 0x8000)?;
+            Self::emit_page_delta(&mut self.code, 1, counter_page_delta)?;
+            self.code.str_uimm(2, 2, 1, counter_byte_off)?;
+            self.code.load_u64(0, self.rip)?;
+            self.code.svc(svc::PROMOTE)?;
+            let end = self.code.offset();
+            (start, end)
+        } else {
+            (0, 0)
+        };
+
         // Guard (`brk #1`) and split (`brk #2`) stubs in exact queue order -> sites strictly ascending.
         for k in 0..self.cold_len {
             // SAFETY: `cold_stubs[..cold_len]` was initialized via `push_cold`.
@@ -311,6 +363,9 @@ impl<'a> Emitter<'a> {
         Ok(EmittedBlock {
             code_len: self.code.offset(),
             body_offset,
+            has_prologue: has_counter,
+            promote_stub_off,
+            promote_stub_end,
             sites_len: self.sites_len,
             links_len: self.links_len,
             dispatch_exit: self.dispatch_exit,

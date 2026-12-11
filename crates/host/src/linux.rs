@@ -1684,6 +1684,7 @@ impl Prepared {
                     | t.blocks_system
                     | t.blocks_cross_page
                     | t.blocks_full
+                    | t.promotes_triggered
                     != 0
                 {
                     eprintln!("natemu-tier0 vcpu {v} {}", crate::execution::tier0_json(t));

@@ -1137,6 +1137,7 @@ fn prepare_at_alias_with_answer_mb(
         control.ram_bytes = ram_bytes as u64;
         control.firmware_bytes = firmware;
         control.guest_state_va = va;
+        control.tier0_counts_page_off = cache::tier0_counts_page_off(va);
         control.shadow_pool_pages = shadow_pool_pages as u64;
         control.store_regions = store.regions;
         control.meta_used = cache::FIRST_RECORD_OFFSET;
@@ -1789,6 +1790,7 @@ struct K1Tier0 {
     blocks_system: u64,
     blocks_cross_page: u64,
     blocks_full: u64,
+    promotes_triggered: u64,
     code_bytes: u64,
     guest_bytes: u64,
     guest_insns: u64,
@@ -1807,6 +1809,7 @@ impl K1Tier0 {
             | self.blocks_system
             | self.blocks_cross_page
             | self.blocks_full
+            | self.promotes_triggered
             == 0
     }
     fn from_stats(s: &cache::Tier0Stats) -> Self {
@@ -1847,6 +1850,7 @@ impl K1Tier0 {
             blocks_system: s.blocks_system,
             blocks_cross_page: s.blocks_cross_page,
             blocks_full: s.blocks_full,
+            promotes_triggered: s.promotes_triggered,
             code_bytes: s.code_bytes,
             guest_bytes: s.guest_bytes,
             guest_insns: s.guest_insns,

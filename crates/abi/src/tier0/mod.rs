@@ -176,6 +176,8 @@ pub struct EmitStop {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EmitConfig {
     pub prologue_words: usize,
+    pub tier0_k: u32,
+    pub counts_page_off: i32,
     pub max_insns: usize,
     pub max_guest_bytes: usize,
     pub max_link_points: usize,
@@ -185,6 +187,8 @@ impl Default for EmitConfig {
     fn default() -> Self {
         Self {
             prologue_words: 0,
+            tier0_k: 0,
+            counts_page_off: 2,
             max_insns: MAX_INSNS,
             max_guest_bytes: MAX_GUEST_BYTES,
             max_link_points: MAX_LINK_POINTS,
@@ -196,10 +200,38 @@ impl EmitConfig {
     /// EL1 cache configuration reserving 6 NOP prologue slots (`body_offset = 32`).
     pub const EL1: Self = Self {
         prologue_words: 6,
+        tier0_k: 0,
+        counts_page_off: 2,
         max_insns: MAX_INSNS,
         max_guest_bytes: MAX_GUEST_BYTES,
         max_link_points: MAX_LINK_POINTS,
     };
+
+    /// Runtime Tier-0 emission config: `0` or `u32::MAX` (`K = ∞`) emits zero prologue words
+    /// (`body_offset = 8`); `1..=4095` (values `> 4095` clamped) emits the 6-word Candidate B
+    /// counter prologue (`body_offset = TIER0_BODY_OFFSET = 32`) targeting `counts_page_off`.
+    pub const fn for_runtime(tier0_k: u32, counts_page_off: i32) -> Self {
+        if tier0_k == 0 || tier0_k == u32::MAX {
+            Self {
+                prologue_words: 0,
+                tier0_k: 0,
+                counts_page_off,
+                max_insns: MAX_INSNS,
+                max_guest_bytes: MAX_GUEST_BYTES,
+                max_link_points: MAX_LINK_POINTS,
+            }
+        } else {
+            let k = if tier0_k > 4095 { 4095 } else { tier0_k };
+            Self {
+                prologue_words: 6,
+                tier0_k: k,
+                counts_page_off,
+                max_insns: MAX_INSNS,
+                max_guest_bytes: MAX_GUEST_BYTES,
+                max_link_points: MAX_LINK_POINTS,
+            }
+        }
+    }
 }
 
 /// Metadata for an emitted Tier-0 block.
@@ -207,6 +239,9 @@ impl EmitConfig {
 pub struct EmittedBlock {
     pub code_len: u32,
     pub body_offset: u32,
+    pub has_prologue: bool,
+    pub promote_stub_off: u32,
+    pub promote_stub_end: u32,
     pub sites_len: usize,
     pub links_len: usize,
     pub dispatch_exit: u32,

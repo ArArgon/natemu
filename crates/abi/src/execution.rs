@@ -112,6 +112,8 @@ pub mod svc {
     /// xmm2/m128, w0 = imm8 | REX.W/VEX.W << 8 | explicit << 9, x1 = RAX and x2 = RDX (explicit forms); w0 out = IntRes2
     /// (bits 15:0) | flags (bits 31:28: SF ZF CF OF as NZCV). Nothing else changes.
     pub const STRING: u16 = 6;
+    /// EL1 Tier-0 counter promotion request (`promote_stub`, x0 = guest RIP).
+    pub const PROMOTE: u16 = 7;
 }
 /// The 128/64 division of [`svc::DIV_U`] / [`svc::DIV_S`] (FEX's LUDIV/LDIV helpers): the dividend `high:low`
 /// by `divisor`, as (quotient, remainder), or `None` for #DE (a zero divisor, or a quotient that does not fit 64
@@ -1001,7 +1003,23 @@ pub mod cache {
             <= META_BYTES
     );
     pub const LOOKUP_VA: u64 = PRIVATE + 0x3800_0000;
-    pub const LOOKUP_BYTES: usize = (ROOT_CACHE + crate::root_cache::BYTES).next_multiple_of(BLOCK);
+    /// Per-vCPU 64 KiB (`16` pages = `32,768` `u16`s) Tier-0 hotness counter table, mapped EL0 read/write in
+    /// `guest_state_alias`'s L3 leaf table around `x28` (keeping `va ± 4096` unmapped) and zeroed on flush.
+    pub const TIER0_COUNTS_PAGES: usize = 16;
+    pub const TIER0_COUNTS_ENTRIES: usize = 1 << 15;
+    pub const TIER0_COUNTS_BYTES: usize = TIER0_COUNTS_PAGES * 4096;
+    pub const TIER0_COUNTS: usize = (ROOT_CACHE + crate::root_cache::BYTES).next_multiple_of(4096);
+    pub const LOOKUP_BYTES: usize = (TIER0_COUNTS + TIER0_COUNTS_BYTES).next_multiple_of(BLOCK);
+    const _: () = assert!(TIER0_COUNTS_ENTRIES * 2 == TIER0_COUNTS_BYTES);
+    /// Signed page offset from `guest_state_va` (`x28`) to page 0 of `TIER0_COUNTS` in the shared L3 leaf table.
+    pub const fn tier0_counts_page_off(guest_state_va: u64) -> i32 {
+        let leaf_idx = (guest_state_va >> 12) & 511;
+        if leaf_idx <= 494 { 2 } else { -17 }
+    }
+    /// Direct-mapped `TIER0_COUNTS` slot (`0..TIER0_COUNTS_ENTRIES`) for guest `rip`.
+    pub const fn tier0_count_index(rip: u64) -> usize {
+        ((rip ^ (rip >> 16)) & (TIER0_COUNTS_ENTRIES as u64 - 1)) as usize
+    }
     /// Frame-keyed plan 8.2: the code TLB, user-class fetch translations as an ITLB holds them, one 2 MiB block after the
     /// data tables, mapped EL0 read-only in the user space's level 2 beside the guest-state alias ([`ctlb_block`]): a guarded
     /// block's stub loads its slot ([`ctlb_slot`]) and compares it with the entry its page and frame make ([`ctlb_entry`]).
@@ -2391,6 +2409,10 @@ pub mod cache {
         pub tier0_test: u32,
         /// EL1 Tier-0 synchronous promotion wait (`debug.translation.tier0_wait`; 0: async, 1: wait at promote). Appended.
         pub tier0_wait: u64,
+        /// Signed page offset (`+2` or `-17`) from `guest_state_va` (`x28`) to `TIER0_COUNTS` page 0. Appended.
+        pub tier0_counts_page_off: i32,
+        /// Interrupt shadow bits (`1` = `mov_ss`, `2` = `sti_shadow`) preserved across pre-instruction-0 `svc #PROMOTE`.
+        pub shadow_entry_kind: u32,
         /// Tier-0 linear chunk start offset (`u64::MAX` when unset). Appended.
         pub store_tier0_chunk: u64,
         /// Tier-0 next write offset inside `store_tier0_chunk`. Appended.
@@ -2409,6 +2431,7 @@ pub mod cache {
         pub blocks_system: u64,
         pub blocks_cross_page: u64,
         pub blocks_full: u64,
+        pub promotes_triggered: u64,
         pub code_bytes: u64,
         pub guest_bytes: u64,
         pub guest_insns: u64,
@@ -2427,6 +2450,7 @@ pub mod cache {
                 blocks_system: 0,
                 blocks_cross_page: 0,
                 blocks_full: 0,
+                promotes_triggered: 0,
                 code_bytes: 0,
                 guest_bytes: 0,
                 guest_insns: 0,
@@ -3187,7 +3211,8 @@ pub mod cache {
         /// test fired at its RIP ([`Control::x87_varied`]) never uses it again: it places a copy without a guess, and both
         /// stay in the L2 under one key.
         pub spec: u32,
-        pub _pad_spec: u32,
+        /// For a [`TIER0`] block with [`TIER0_PROLOGUE`], block-relative `[start, end)` offsets of `promote_stub`.
+        pub promote_stub: [u16; 2],
         /// U3: the counter read after its code's synchronization completed (shared-code plan section 4): a direct link
         /// into it is written only when every other vCPU's `synced` is beyond it.
         pub stamp: u64,
@@ -3269,8 +3294,14 @@ pub mod cache {
     pub const GUARDED: u32 = 1 << 24;
     /// EL1 Tier-0 compiled block: placed linearly in the dedicated Tier-0 chunk stream (`hot_size = 0`).
     pub const TIER0: u32 = 1 << 26;
+    /// EL1 Tier-0 block includes the 6-word Candidate B counter prologue between `entry_at` (`code + 4`) and
+    /// `body_entry_at` (`code + TIER0_BODY_OFFSET`).
+    pub const TIER0_PROLOGUE: u32 = 1 << 27;
     const _: () = assert!(TAIL_FLAG & (GUARDED | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0);
     const _: () = assert!(TIER0 & (TAIL_FLAG | GUARDED | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0);
+    const _: () = assert!(
+        TIER0_PROLOGUE & (TIER0 | TAIL_FLAG | GUARDED | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0
+    );
     /// The guard stub's bytes (12 words), before a [`GUARDED`] block's code, keeping it 16-byte aligned.
     pub const GUARD_LEAD: u32 = 64;
     /// Bytes before a position-independent block's `code`: three words left zero (`udf`) and the `and`, keeping FEX's
@@ -3302,13 +3333,33 @@ pub mod cache {
             self.entry_at(CODE_VA)
         }
         /// Its guest-instruction body entry in executable code base `base`: equal to [`Self::entry_at`] for Tier-1
-        /// blocks and Tier-0 blocks without a counter prologue, skipping any counter prologue when active.
+        /// blocks, `code + 8` for zero-prologue Tier-0 blocks, and `code + TIER0_BODY_OFFSET` (`32`) when
+        /// [`TIER0_PROLOGUE`] is set.
         pub fn body_entry_at(&self, base: u64) -> u64 {
-            self.entry_at(base)
+            if self.flags & TIER0 != 0 {
+                let off = if self.flags & TIER0_PROLOGUE != 0 {
+                    crate::tier0::TIER0_BODY_OFFSET
+                } else {
+                    8
+                };
+                self.code_va_at(base) + u64::from(off)
+            } else {
+                self.entry_at(base)
+            }
         }
         /// Its guest-instruction body entry in the private executable alias.
         pub fn body_entry(&self) -> u64 {
             self.body_entry_at(CODE_VA)
+        }
+        /// Block-relative `[start, end)` native offsets of `promote_stub` when [`TIER0`] and [`TIER0_PROLOGUE`] are set.
+        pub const fn promote_stub_offsets(&self) -> Option<(u32, u32)> {
+            if self.flags & (TIER0 | TIER0_PROLOGUE) == TIER0 | TIER0_PROLOGUE
+                && self.promote_stub[1] > self.promote_stub[0]
+            {
+                Some((self.promote_stub[0] as u32, self.promote_stub[1] as u32))
+            } else {
+                None
+            }
         }
         /// Where an entry with x0 = its RIP enters in executable code base `base`.
         pub fn full_entry_at(&self, base: u64) -> u64 {
@@ -3617,7 +3668,9 @@ pub mod cache {
             && PC_HINTS_TABLE + PC_HINTS_SETS * PC_HINTS_WAYS * 4 <= DL1
             && DL1 + DL1_BYTES <= CTLB
             && CTLB + CTLB_BYTES <= ROOT_CACHE
-            && ROOT_CACHE + crate::root_cache::BYTES <= LOOKUP_BYTES
+            && ROOT_CACHE + crate::root_cache::BYTES <= TIER0_COUNTS
+            && TIER0_COUNTS % 4096 == 0
+            && TIER0_COUNTS + TIER0_COUNTS_BYTES <= LOOKUP_BYTES
             && LOOKUP_BYTES <= 128 * MIB
     );
     // The dispatcher's form: its `and` takes the mask as a logical immediate.
@@ -9380,8 +9433,27 @@ mod tests {
         assert_eq!(core::mem::align_of::<cache::Block>(), 16);
         // (72 MiB: the lookup area lost the zero-store table, the block index and the private page generations in U1.)
         // (78 MiB: U2 piece L doubled the L1 item arena, to 8 MiB, and added the linear heads.)
-        // (82 MiB: added per-slot non-PCID `root_cache` validation records past `CTLB`.)
+        // (82 MiB: added per-slot non-PCID `root_cache` validation records past `CTLB` and 64 KiB `TIER0_COUNTS`.)
         assert_eq!(cache::LOOKUP_BYTES, 82 * 1024 * 1024);
+        assert_eq!(cache::TIER0_COUNTS % 4096, 0);
+        assert_eq!(cache::TIER0_COUNTS_BYTES, 16 * 4096);
+        assert_eq!(cache::tier0_counts_page_off(GUEST_STATE_VA), 2);
+        assert_eq!(cache::tier0_counts_page_off((GUEST_STATE_VA & !0x1f_f000) | (494 << 12)), 2);
+        assert_eq!(cache::tier0_counts_page_off((GUEST_STATE_VA & !0x1f_f000) | (495 << 12)), -17);
+        assert_eq!(cache::tier0_counts_page_off((GUEST_STATE_VA & !0x1f_f000) | (511 << 12)), -17);
+        // Block::body_entry_at across Tier-1, zero-prologue Tier-0, and prologue Tier-0.
+        let mut blk: cache::Block = unsafe { core::mem::zeroed() };
+        blk.code = 0x4000;
+        assert_eq!(blk.entry_at(0), 0x4004);
+        assert_eq!(blk.body_entry_at(0), 0x4004);
+        blk.flags = cache::TIER0;
+        assert_eq!(blk.entry_at(0), 0x4004);
+        assert_eq!(blk.body_entry_at(0), 0x4008);
+        blk.flags = cache::TIER0 | cache::TIER0_PROLOGUE;
+        blk.promote_stub = [0x60, 0x78];
+        assert_eq!(blk.entry_at(0), 0x4004);
+        assert_eq!(blk.body_entry_at(0), 0x4000 + u64::from(crate::tier0::TIER0_BODY_OFFSET));
+        assert_eq!(blk.promote_stub_offsets(), Some((0x60, 0x78)));
         let worst_block_rec = core::mem::size_of::<cache::Block>()
             + crate::execution::STAGING_BYTES
             + 4 * (cache::MAX_RELOCS as usize)

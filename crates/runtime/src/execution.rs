@@ -206,6 +206,8 @@ pub unsafe fn start() -> ! {
     fp::reset();
     let mut s = unsafe { load() };
     let broken = !guest_state_alias_valid(cache::control().guest_state_va)
+        || cache::control().tier0_counts_page_off
+            != natemu_abi::execution::cache::tier0_counts_page_off(cache::control().guest_state_va)
         || !shadow::pool_pages_valid(cache::control().shadow_pool_pages)
         || s.request != NONE
         || s.vcpu >= s.vcpus
@@ -2301,6 +2303,7 @@ fn prepare_fast_enter(s: &mut State, target: &'static Block, page_hits: u64, l2_
     s.cpu.rflags &= !RFLAGS_RF;
     let c = cache::control();
     c.rf_entry_pc = 0;
+    c.shadow_entry_kind = 0;
     c.page_hits += page_hits;
     s.shadow_entry = 0;
     s.blocks += 1;
@@ -3504,7 +3507,8 @@ unsafe fn try_tier0(
     let scratch = unsafe { &mut *(STAGING_VA as *mut Tier0Scratch) };
     // SAFETY: `ram_page` covers 4096 bytes of guest RAM and `page_off + avail <= 4096`.
     let guest_bytes = unsafe { core::slice::from_raw_parts(ram_page.add(page_off), avail) };
-    let cfg = natemu_abi::tier0::EmitConfig::default();
+    let c = cache::control();
+    let cfg = natemu_abi::tier0::EmitConfig::for_runtime(c.tier0_k, c.tier0_counts_page_off);
 
     let t_dec0 = cache::tier0_tick();
     let header_res = natemu_abi::tier0::decode_block_into(rip, guest_bytes, &cfg, &mut scratch.insns);
@@ -4793,6 +4797,11 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
         (is_step, code_id, cache::block_entry(code))
     };
     s.shadow_entry = if shadowed { pc } else { 0 };
+    cache::control().shadow_entry_kind = if shadowed {
+        u32::from(saved_shadows.0 != 0) | (u32::from(saved_shadows.1 != 0) << 1)
+    } else {
+        0
+    };
     (s.cpu.mov_ss, s.sti_shadow) = (0, 0);
     for (at, value) in frame::flag_bytes(s.cpu.rflags) {
         // SAFETY: the frame page is mapped EL1 read/write at FRAME_VA; `at` lies inside it.
@@ -4932,13 +4941,12 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
                 || code.flags & cache::DEAD != 0
             {
                 s.shadow_entry = 0;
+                cache::control().shadow_entry_kind = 0;
                 (s.cpu.mov_ss, s.sti_shadow) = saved_shadows;
                 return;
             }
         }
     }
-    #[cfg(not(feature = "io-test-hooks"))]
-    let _ = saved_shadows;
     let code = match code_id {
         Some(cid) => cache::block_by_id(cid),
         None => cache::code_of(cache::block_or_step(target_id.unwrap_or(u32::MAX))),
@@ -5087,6 +5095,7 @@ pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u6
             }
             (_, 0x15, svc::DIV_U | svc::DIV_S) => crate::perf::DIVISION,
             (_, 0x15, svc::X87 | svc::STRING) => crate::perf::HELPER,
+            (_, 0x15, svc::PROMOTE) => crate::perf::MISS,
             _ => crate::perf::ABORT,
         });
         if !from_el0(spsr) {
@@ -5181,6 +5190,7 @@ pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u6
                 }
                 helpers::string(frame_ptr, elr, spsr)
             }
+            svc::PROMOTE => promote(frame_ptr, elr, spsr),
             _ => {}
         }
         halt_native([esr, 0, elr], stop::UNKNOWN_ABORT)
@@ -5200,7 +5210,74 @@ pub unsafe fn fp_cancel(frame: *mut NativeFrame, kind: u64) {
 pub fn frame_only(esr: u64) -> bool {
     esr >> 26 == fp::EC_FP_TRAP
         || esr >> 26 == 0x15
-            && matches!((esr & 0xffff) as u16, svc::LINK | svc::MISS | svc::DIV_U | svc::DIV_S | svc::X87 | svc::STRING)
+            && matches!(
+                (esr & 0xffff) as u16,
+                svc::LINK | svc::MISS | svc::DIV_U | svc::DIV_S | svc::X87 | svc::STRING | svc::PROMOTE
+            )
+}
+/// Handles `svc #PROMOTE` from a Tier-0 block's `promote_stub` (`x0 = rip`): banks full guest state
+/// (preserving `RF` and any pre-instruction-0 interrupt shadow), records the trigger, and re-enters
+/// via [`dispatch`] — never returning directly to `elr` (R5 store-flush safety).
+#[inline(never)]
+unsafe fn promote(frame_ptr: *mut NativeFrame, elr: u64, spsr: u64) -> ! {
+    if !from_el0(spsr) {
+        halt_native([0, 0, elr], stop::UNKNOWN_ABORT)
+    }
+    let frame = unsafe { &*frame_ptr };
+    let svc_pc = elr.wrapping_sub(4);
+    let Some(b) = cache::block_at(svc_pc) else {
+        halt_native([0, 0, elr], stop::UNKNOWN_ABORT)
+    };
+    if b.flags & cache::STEP != 0 {
+        halt_native([u64::from(cache::id_of(b)), u64::from(b.flags), elr], stop::UNKNOWN_ABORT)
+    }
+    let origin = if b.flags & cache::TAIL_FLAG != 0 {
+        cache::tail_origin(b)
+    } else {
+        b
+    };
+    let Some((_, p_end)) = origin.promote_stub_offsets() else {
+        halt_native([u64::from(cache::id_of(origin)), u64::from(origin.flags), elr], stop::UNKNOWN_ABORT)
+    };
+    if cache::native_offset(b, svc_pc) + 4 != u64::from(p_end) || frame.x[0] != origin.rip {
+        halt_native([u64::from(cache::id_of(origin)), frame.x[0], elr], stop::UNKNOWN_ABORT)
+    }
+    let mut s = unsafe { load() };
+    bank(&mut s.cpu, frame, frame.nzcv, true, s.fp_trap_flags != 0);
+    s.cpu.rip = origin.rip;
+    if s.cpu.rflags & RFLAGS_RF != 0 && !rf_owns_entry(&s, b, origin, 0) {
+        s.cpu.rflags &= !RFLAGS_RF;
+    }
+    cache::control().rf_entry_pc = 0;
+    if s.shadow_entry != 0 {
+        let entry_matches = s.shadow_entry == cache::block_entry(origin)
+            || in_tier0_entry_or_promote(origin, s.shadow_entry)
+            || (b.flags & cache::TAIL_FLAG != 0
+                && s.shadow_entry >= cache::block_code_va(b)
+                && s.shadow_entry < cache::block_code_va(b) + u64::from(b.code_size));
+        if entry_matches {
+            let kind = cache::control().shadow_entry_kind;
+            if kind & 1 != 0 {
+                s.cpu.mov_ss = 1;
+            }
+            if kind & 2 != 0 {
+                s.sti_shadow = 1;
+            }
+        }
+        s.shadow_entry = 0;
+        cache::control().shadow_entry_kind = 0;
+    }
+    cache::control().tier0_stats.promotes_triggered += 1;
+    if !cache::is_dead(origin)
+        && cache::state_acquire(origin) & cache::BLOCK_SUPERSEDED == 0
+    {
+        tier0_request_promote(&mut s, origin);
+    }
+    unsafe { dispatch(&mut s) }
+}
+#[inline(always)]
+fn tier0_request_promote(_s: &mut State, _origin: &'static Block) {
+    // Task 4 placeholder (`ask::promote` async Tier-1 promotion request).
 }
 /// A block exit to the dispatcher's miss: guest state is in the static registers, NZCV (CF inverted) and PF/AF registers.
 /// Not inlined, as [`halt_native`]: `returned` holds no state copy (the nested-entry stack bound).
@@ -5525,20 +5602,27 @@ unsafe fn step_taken(frame: &NativeFrame, elr: u64, spsr: u64) -> ! {
         if let Some(b) = cache::block_at(elr) {
             let full = cache::block_full_entry(b);
             let entry = cache::block_entry(b);
+            let body = cache::block_body_entry(b);
             let in_pic_prologue = b.flags & cache::PIC != 0
                 && prev_rf_pc >= full
                 && prev_rf_pc < elr
                 && elr <= entry;
+            let in_tier0_prologue = b.flags & cache::TIER0 != 0
+                && (prev_rf_pc == entry || in_tier0_entry_or_promote(b, prev_rf_pc))
+                && (elr == body || in_tier0_entry_or_promote(b, elr));
             let in_first_guest_insn = stepping == area::STEPPING_STOP
-                && elr > entry
-                && (prev_rf_pc == entry
+                && elr > body
+                && !in_tier0_entry_or_promote(b, elr)
+                && (prev_rf_pc == body
                     || (b.flags & cache::PIC != 0
                         && prev_rf_pc >= full
-                        && prev_rf_pc <= entry))
+                        && prev_rf_pc <= entry)
+                    || (b.flags & cache::TIER0 != 0
+                        && (prev_rf_pc == entry || in_tier0_entry_or_promote(b, prev_rf_pc))))
                 && cache::sites(b)
                     .iter()
                     .any(|s| s.guest_offset == 0 && u64::from(s.native_offset) >= cache::native_offset(b, elr));
-            if in_pic_prologue {
+            if in_pic_prologue || in_tier0_prologue {
                 cache::control().rf_entry_pc = elr;
             } else if in_first_guest_insn {
                 cache::control().rf_entry_pc = prev_rf_pc;
@@ -5636,7 +5720,41 @@ fn taken(s: &mut State) {
     let c = cache::control();
     c.step_stop_wanted = 0;
     c.rf_entry_pc = 0;
+    c.shadow_entry_kind = 0;
     unsafe { asm!("mrs {0}, cntvct_el0", out(reg) s.stop_ticks) };
+}
+/// Whether `pc` lies inside `b`'s Tier-0 pre-body entry prologue (`entry_at..body_entry_at`)
+/// or `promote_stub`, all of which execute before guest instruction 0 commits any state.
+fn in_tier0_entry_or_promote(b: &Block, pc: u64) -> bool {
+    if b.flags & cache::TIER0 == 0 {
+        return false;
+    }
+    let entry = cache::block_entry(b);
+    let body = cache::block_body_entry(b);
+    if pc >= entry && pc < body {
+        return true;
+    }
+    b.promote_stub_offsets().is_some_and(|(start, end)| {
+        let code = cache::block_code_va(b);
+        pc >= code + u64::from(start) && pc < code + u64::from(end)
+    })
+}
+/// Whether `RFLAGS.RF` belongs to the entry (instruction 0 or pre-body prologue) of `origin`/`b`.
+fn rf_owns_entry(s: &State, b: &Block, origin: &Block, guest_offset: u32) -> bool {
+    let rf_pc = cache::control().rf_entry_pc;
+    s.mid_string != 0
+        || (guest_offset == 0
+            && (origin.flags & cache::STEP != 0
+                || (rf_pc != 0
+                    && (rf_pc == cache::block_entry(origin)
+                        || rf_pc == cache::block_body_entry(origin)
+                        || in_tier0_entry_or_promote(origin, rf_pc)
+                        || (origin.flags & cache::PIC != 0
+                            && rf_pc >= cache::block_full_entry(origin)
+                            && rf_pc <= cache::block_entry(origin))
+                        || (b.flags & cache::TAIL_FLAG != 0
+                            && rf_pc >= cache::block_code_va(b)
+                            && rf_pc < cache::block_code_va(b) + u64::from(b.code_size))))))
 }
 
 /// A doorbell (the IRQ gate, `gates.S` `irq_gate`; the resident runs with interrupts masked, so only generated code at
@@ -5803,19 +5921,26 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
         cache::control().pic_counts[natemu_abi::pic::count::ENTRY_STOPS + word] += 1;
     }
     // D6: an interrupt shadow blocks stops across every word of a shared PIC entry (`full_entry()..=entry()`),
-    // not only the exact `shadow_entry` word the block was entered at.
+    // and across Tier-0's pre-body entry prologue (`entry_at..=body_entry_at`) + `promote_stub`.
     let full = cache::block_full_entry(b);
     let entry = cache::block_entry(b);
+    let body = cache::block_body_entry(b);
+    let tier0_at_entry =
+        in_tier0_entry_or_promote(b, elr) || (b.flags & cache::TIER0 != 0 && elr == body);
     let shadowed_entry = s.shadow_entry != 0
         && (s.shadow_entry == elr
             || (b.flags & cache::PIC != 0
                 && s.shadow_entry >= full
                 && s.shadow_entry <= entry
                 && elr >= s.shadow_entry
-                && elr <= entry));
+                && elr <= entry)
+            || (tier0_at_entry
+                && (s.shadow_entry == entry || in_tier0_entry_or_promote(b, s.shadow_entry))));
     // (Frame-keyed plan 8.2, D5: a guarded block's stub is before its first word: nothing of it ran, the RIP is its own.)
     let in_guard = in_stub(b, elr);
-    let at_entry = elr == entry || (b.flags & cache::PIC != 0 && elr < entry && elr >= full);
+    let at_entry = elr == entry
+        || (b.flags & cache::PIC != 0 && elr < entry && elr >= full)
+        || tier0_at_entry;
     let rf_pc = cache::control().rf_entry_pc;
     let rf_entry = at_entry
         && s.mid_string == 0
@@ -5826,7 +5951,8 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
                 && rf_pc >= full
                 && rf_pc <= entry
                 && elr >= rf_pc
-                && elr <= entry));
+                && elr <= entry)
+            || (tier0_at_entry && (rf_pc == entry || in_tier0_entry_or_promote(b, rf_pc))));
     let linked_entry = at_entry
         && s.mid_string == 0
         && s.cpu.rflags & RFLAGS_RF != 0
@@ -6824,7 +6950,9 @@ fn post_pending(s: &State, entry: bool) {
 fn completed(s: &mut State) {
     if s.mid_string == 0 {
         s.cpu.rflags &= !RFLAGS_RF;
-        cache::control().rf_entry_pc = 0;
+        let c = cache::control();
+        c.rf_entry_pc = 0;
+        c.shadow_entry_kind = 0;
     }
     stepped(s);
 }
@@ -6990,18 +7118,7 @@ pub(super) unsafe fn step_fp_site(f: *const NativeFrame, elr: u64, b: &'static B
     } else {
         b
     };
-    let rf_pc = cache::control().rf_entry_pc;
-    let rf_owns = s.mid_string != 0
-        || (site.guest_offset == 0
-            && (origin.flags & cache::STEP != 0
-                || (rf_pc != 0
-                    && (rf_pc == cache::block_entry(origin)
-                        || (origin.flags & cache::PIC != 0
-                            && rf_pc >= cache::block_full_entry(origin)
-                            && rf_pc <= cache::block_entry(origin))
-                        || (b.flags & cache::TAIL_FLAG != 0
-                            && rf_pc >= cache::block_code_va(b)
-                            && rf_pc < cache::block_code_va(b) + u64::from(b.code_size))))));
+    let rf_owns = rf_owns_entry(&s, b, origin, site.guest_offset);
     if s.cpu.rflags & RFLAGS_RF != 0 && !rf_owns {
         s.cpu.rflags &= !RFLAGS_RF;
         cache::control().rf_entry_pc = 0;
@@ -7605,18 +7722,7 @@ unsafe fn aborted_slow(f: &NativeFrame, esr: u64, far: u64, elr: u64, spsr: u64)
         } else {
             b
         };
-        let rf_pc = cache::control().rf_entry_pc;
-        let rf_owns = s.mid_string != 0
-            || (site.guest_offset == 0
-                && (origin.flags & cache::STEP != 0
-                    || (rf_pc != 0
-                        && (rf_pc == cache::block_entry(origin)
-                            || (origin.flags & cache::PIC != 0
-                                && rf_pc >= cache::block_full_entry(origin)
-                                && rf_pc <= cache::block_entry(origin))
-                            || (b.flags & cache::TAIL_FLAG != 0
-                                && rf_pc >= cache::block_code_va(b)
-                                && rf_pc < cache::block_code_va(b) + u64::from(b.code_size))))));
+        let rf_owns = rf_owns_entry(&s, b, origin, site.guest_offset);
         if s.cpu.rflags & RFLAGS_RF != 0 && !rf_owns {
             // A linked block or an instruction past the entered block's first: clear stale RF before restart/step/retry.
             s.cpu.rflags &= !RFLAGS_RF;

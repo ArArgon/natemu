@@ -419,10 +419,11 @@ pub(crate) fn map_store(memory: &Memory, window: usize, store: usize, layout: na
 /// never executable, backed by window `window`'s page at backing offset `target` (its frame page): one upper-root entry of
 /// each shadow space (an entry below 256, which no shadow uses) links that space's own level-1 and level-2 tables
 /// (`execution::GUEST_STATE_TABLES` for the supervisor space, `GUEST_STATE_USER_TABLES` for the user one, never mapped in
-/// the window), which share the leaf table whose only entry is this page. With `dl1` (the backing offset of the
-/// dispatcher's data tables), each space's level 2 also maps its own class's 2 MiB block of them (`cache::DL1`: block 0
-/// supervisor, block 1 user), EL0 and EL1 read-only, at the same address beside the alias: user code reads no
-/// supervisor context's entries.
+/// the window), which share the leaf table containing this page (and, when `dl1` is `Some`, the 16 per-vCPU
+/// `cache::TIER0_COUNTS` counter pages offset past the `va ± 4096` unmapped guard pages). With `dl1` (the backing
+/// offset of the dispatcher's data tables), each space's level 2 also maps its own class's 2 MiB block of them
+/// (`cache::DL1`: block 0 supervisor, block 1 user), EL0 and EL1 read-only, at the same address beside the alias: user
+/// code reads no supervisor context's entries.
 pub(crate) fn guest_state_alias(memory: &Memory, window: usize, target: usize, va: u64, dl1: Option<usize>) {
     use natemu_abi::execution::{GUEST_STATE_TABLES, GUEST_STATE_USER_TABLES, cache};
     assert!(natemu_abi::execution::guest_state_alias_valid(va));
@@ -458,6 +459,18 @@ pub(crate) fn guest_state_alias(memory: &Memory, window: usize, target: usize, v
         leaf + index(3),
         (IPA + target as u64) | PAGE | EL0_DATA | PXN | UXN,
     );
+    if let Some(dl1) = dl1 {
+        let leaf_idx = ((va >> 12) & 511) as isize;
+        let base_off = cache::tier0_counts_page_off(va) as isize;
+        let counts = dl1 + (cache::TIER0_COUNTS - cache::DL1);
+        assert_eq!(counts % 4096, 0);
+        for page in 0..cache::TIER0_COUNTS_PAGES {
+            let slot = (leaf_idx + base_off + page as isize) as usize;
+            assert!(slot < 512 && slot.abs_diff(leaf_idx as usize) >= 2);
+            let page_ipa = IPA + (counts + page * 4096) as u64;
+            word(leaf + slot * 8, page_ipa | PAGE | EL0_DATA | PXN | UXN);
+        }
+    }
 }
 
 /// The resident's alias of the VM's mapped device memory ([`crate::vm::MappingPlan`]): each region's EL1 read/write,
@@ -711,7 +724,7 @@ pub(crate) mod tests {
     fn dispatcher_tables_each_space_maps_only_its_own() {
         use natemu_abi::execution::{FRAME_OFFSET, GUEST_STATE_SLOT, cache::BLOCK as MIB2};
         let dl1 = shadow::POOL_END;
-        for offset in [0, 4096, (1 << 30) - 4096, 300 << 30] {
+        for offset in [0, 4096, 494 * 4096, 495 * 4096, (1 << 30) - 4096, 300 << 30] {
             let va = GUEST_STATE_SLOT.start + offset;
             let memory = Memory::with_size(dl1 + 2 * MIB2).unwrap();
             private_space(&memory, 0, &resident_text(0), true);
@@ -752,8 +765,27 @@ pub(crate) mod tests {
                                IPA + (dl1 + k * MIB2 + slot * 16) as u64);
                 }
                 let leaf = next(word(l2 + i * 8));
-                assert_eq!(valid(leaf), [(va >> 12 & 511) as usize]);
-                assert_eq!(word(leaf + (va >> 12 & 511) as usize * 8), (IPA + FRAME_OFFSET as u64) | PAGE | EL0_DATA | PXN | UXN);
+                let leaf_idx = (va >> 12 & 511) as usize;
+                let base_off = natemu_abi::execution::cache::tier0_counts_page_off(va) as isize;
+                let mut want_leaf = vec![leaf_idx];
+                for page in 0..natemu_abi::execution::cache::TIER0_COUNTS_PAGES {
+                    let slot = (leaf_idx as isize + base_off + page as isize) as usize;
+                    want_leaf.push(slot);
+                    let counts_off = dl1 + natemu_abi::execution::cache::TIER0_COUNTS - natemu_abi::execution::cache::DL1;
+                    assert_eq!(
+                        word(leaf + slot * 8),
+                        (IPA + (counts_off + page * 4096) as u64) | PAGE | EL0_DATA | PXN | UXN
+                    );
+                }
+                want_leaf.sort();
+                assert_eq!(valid(leaf), want_leaf);
+                assert_eq!(word(leaf + leaf_idx * 8), (IPA + FRAME_OFFSET as u64) | PAGE | EL0_DATA | PXN | UXN);
+                if leaf_idx > 0 {
+                    assert_eq!(word(leaf + (leaf_idx - 1) * 8), 0, "va - 4096 guard must remain unmapped");
+                }
+                if leaf_idx < 511 {
+                    assert_eq!(word(leaf + (leaf_idx + 1) * 8), 0, "va + 4096 guard must remain unmapped");
+                }
                 l2s.push(l2);
             }
             assert_ne!(l2s[0], l2s[1], "each space has its own level-2 table");
