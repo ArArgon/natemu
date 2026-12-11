@@ -3429,25 +3429,37 @@ unsafe fn reused(
         unwalk(s);
         crate::perf::leave(p);
     }
-    if let Some(outcome) = unsafe { try_tier0(s, context, missed) } {
-        return outcome;
+    let place_outcome = |o: cache::PlaceOutcome| match o {
+        cache::PlaceOutcome::Ready(placed) => ReuseOutcome::Ready(placed),
+        cache::PlaceOutcome::Stale => ReuseOutcome::Stale,
+        cache::PlaceOutcome::Flushed => ReuseOutcome::Flushed,
+        cache::PlaceOutcome::Full => ReuseOutcome::Full,
+        cache::PlaceOutcome::TooBig => ReuseOutcome::TooBig,
+    };
+    if cache::control().tier0_k == u32::MAX {
+        if let Some(outcome) = unsafe { try_tier0(s, context, missed) } {
+            return outcome;
+        }
+        if let Some(placed) = unsafe { pooled(s, context, missed, walks) } {
+            return place_outcome(placed);
+        }
+    } else {
+        if let Some(placed) = unsafe { pooled(s, context, missed, walks) } {
+            return place_outcome(placed);
+        }
+        if let Some(outcome) = unsafe { try_tier0(s, context, missed) } {
+            return outcome;
+        }
     }
-    match unsafe { pooled(s, context, missed, walks) } {
-        Some(cache::PlaceOutcome::Ready(placed)) => ReuseOutcome::Ready(placed),
-        Some(cache::PlaceOutcome::Stale) => ReuseOutcome::Stale,
-        Some(cache::PlaceOutcome::Flushed) => ReuseOutcome::Flushed,
-        Some(cache::PlaceOutcome::Full) => ReuseOutcome::Full,
-        Some(cache::PlaceOutcome::TooBig) => ReuseOutcome::TooBig,
-        None => ReuseOutcome::Ask(
-            match unsafe { try_ask_with_walks(s, REQUEST_TRANSLATE, walks, [0; 2]) } {
-                Some(reply) => reply,
-                None => {
-                    *walks = WalkCache::new();
-                    unsafe { request_with_walks(s, REQUEST_TRANSLATE, walks) }
-                }
-            },
-        ),
-    }
+    ReuseOutcome::Ask(
+        match unsafe { try_ask_with_walks(s, REQUEST_TRANSLATE, walks, [0; 2]) } {
+            Some(reply) => reply,
+            None => {
+                *walks = WalkCache::new();
+                unsafe { request_with_walks(s, REQUEST_TRANSLATE, walks) }
+            }
+        },
+    )
 }
 #[repr(C)]
 struct Tier0Scratch {
