@@ -6,9 +6,9 @@
 //! and written as atomics; an entry is published by the release store of its tail and read after the acquire load of it.
 
 /// Request ring entries per vCPU (`Request` is 72 bytes).
-pub const REQUESTS: usize = 256;
+pub const REQUESTS: usize = 512;
 /// Completion ring entries per vCPU (`Completion` is 72 bytes).
-pub const COMPLETIONS: usize = 1024;
+pub const COMPLETIONS: usize = 2048;
 
 /// Completion kinds.
 pub const POOLED: u32 = 0;
@@ -125,7 +125,7 @@ impl Request {
 }
 
 /// A self-contained completion (host to EL1), 72 bytes: carries each requester's own `frames`, `generation`,
-/// `slot_epoch`, and `tier0_id` so the consumer never re-reads the bounded 256-slot request ring (`stale_seq == 0`
+/// `slot_epoch`, and `tier0_id` so the consumer never re-reads the bounded 512-slot request ring (`stale_seq == 0`
 /// structurally). For [`POOLED`], `pool` holds bits 47:0 = template pool offset, bits 63:48 = `guest_bytes` ([`pooled`]).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

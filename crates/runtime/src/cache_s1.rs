@@ -473,6 +473,30 @@ pub fn tier0_patch_full(code: &Block) -> bool {
     })
 }
 
+/// Keeps links to promotable Tier-0 targets unpatched (`Form::None`) instead of permanently
+/// downgrading them to `Form::Checked` (on 4-slot overflow or already-`Checked` decisions).
+#[allow(dead_code)]
+#[inline(always)]
+pub const fn adjust_tier0_link_form(
+    form: Form,
+    tier0_patch_full: bool,
+    promotable: bool,
+    has_slot: bool,
+    rep_exit: bool,
+) -> Form {
+    if matches!(form, Form::Local | Form::Guarded | Form::GuardedPic) && tier0_patch_full {
+        if !promotable && has_slot && !rep_exit {
+            Form::Checked
+        } else {
+            Form::None
+        }
+    } else if matches!(form, Form::Checked) && promotable {
+        Form::None
+    } else {
+        form
+    }
+}
+
 /// Resolves Case-1c entry target word: returns `Some((b_far, true))` only when `all_converted`
 /// confirmed zero direct callers remain branching to `tier0`, else falls back to `b_body` (`false`)
 /// so unconverted direct callers never loop on `DISPATCH_MISS`.
@@ -1800,6 +1824,87 @@ pub const fn fits_empty_store_system_in(record_limit: u64, l2_limit: u64, l2_win
         && store::SYS_RECORD_STRIDE <= store::RECORD_CHUNK_BYTES - FIRST_RECORD_OFFSET
         && l2_limit >= 1
         && l2_window >= 1
+}
+
+/// Step produced by the two-ended lock-free code-store chunk planner (`plan_bottom_chunk` / `plan_top_chunk`).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkStep {
+    Claim { idx: u32, next_lo: u32, next_hi: u32 },
+    Skip { next_lo: u32, next_hi: u32 },
+    Full,
+}
+
+/// Plans one Tier-1 bottom-up chunk claim from `(lo, hi)` in `Header::code_ends`.
+#[allow(dead_code)]
+pub const fn plan_bottom_chunk(
+    lo: u32,
+    hi: u32,
+    code_limit: u64,
+    region_chunk_cap: u64,
+    byte_cap: u64,
+) -> ChunkStep {
+    use natemu_abi::execution::cache::store::{CHUNK_BYTES, CHUNKS_PER_REGION, REGION_CODE};
+    let cur = (lo as u64) * CHUNK_BYTES;
+    if lo >= hi || cur >= code_limit {
+        return ChunkStep::Full;
+    }
+    let r = cur / REGION_CODE;
+    let cur_in_r = cur % REGION_CODE;
+    let in_r_chunk = cur_in_r / CHUNK_BYTES;
+    if in_r_chunk >= region_chunk_cap || cur_in_r >= byte_cap {
+        let next_lo = ((r + 1) * CHUNKS_PER_REGION) as u32;
+        if next_lo >= hi || (next_lo as u64) * CHUNK_BYTES >= code_limit {
+            ChunkStep::Full
+        } else {
+            ChunkStep::Skip { next_lo, next_hi: hi }
+        }
+    } else {
+        let next_lo = lo + 1;
+        if next_lo > hi || (next_lo as u64) * CHUNK_BYTES > code_limit {
+            ChunkStep::Full
+        } else {
+            ChunkStep::Claim { idx: lo, next_lo, next_hi: hi }
+        }
+    }
+}
+
+/// Plans one Tier-0 top-down chunk claim from `(lo, hi)` in `Header::code_ends`.
+#[allow(dead_code)]
+pub const fn plan_top_chunk(
+    lo: u32,
+    hi: u32,
+    code_limit: u64,
+    region_chunk_cap: u64,
+    byte_cap: u64,
+) -> ChunkStep {
+    use natemu_abi::execution::cache::store::{CHUNK_BYTES, CHUNKS_PER_REGION, REGION_CODE};
+    let max_hi = (code_limit / CHUNK_BYTES) as u32;
+    let eff_hi = if hi < max_hi { hi } else { max_hi };
+    if eff_hi <= lo {
+        return ChunkStep::Full;
+    }
+    let cand = eff_hi - 1;
+    let cand_bytes = (cand as u64) * CHUNK_BYTES;
+    let r = cand_bytes / REGION_CODE;
+    let in_r = cand_bytes % REGION_CODE;
+    let in_r_chunk = in_r / CHUNK_BYTES;
+    if in_r_chunk >= region_chunk_cap || in_r >= byte_cap {
+        let byte_chunks = byte_cap.div_ceil(CHUNK_BYTES);
+        let valid_in_r = if region_chunk_cap < byte_chunks {
+            region_chunk_cap
+        } else {
+            byte_chunks
+        };
+        let next_hi = (r * CHUNKS_PER_REGION + valid_in_r) as u32;
+        if next_hi <= lo {
+            ChunkStep::Full
+        } else {
+            ChunkStep::Skip { next_lo: lo, next_hi }
+        }
+    } else {
+        ChunkStep::Claim { idx: cand, next_lo: lo, next_hi: cand }
+    }
 }
 
 /// Pushes one `(t, slot, block_id)` reverse-map node onto `arena` and prepends it to `*head`.

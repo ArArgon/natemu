@@ -846,13 +846,17 @@ pub fn reset() {
     // (No tail outlives its origin's record.)
     unsafe { (*lookup_area::<Block>(area::TAIL_RECORD)).flags = 0 };
     let (had_store_work, clear_pc_hints, now) = {
+        let store_used = unsafe {
+            let h = store_header();
+            let ends = AtomicU64::from_ptr(&raw mut (*h).code_ends).load(SeqCst);
+            let code_limit = (*h).code_limit;
+            let (lo, hi) = area::store::unpack_code_ends(ends);
+            (u64::from(lo) + (code_limit / area::store::CHUNK_BYTES).saturating_sub(u64::from(hi)))
+                * area::store::CHUNK_BYTES
+        };
         let c = control();
         // (Code: the store's allocator's cursor, so the peak spans its reclamations.)
-        for (p, used) in c
-            .peak
-            .iter_mut()
-            .zip([c.store_code_used.max(c.store_tier0_used), c.meta_used])
-        {
+        for (p, used) in c.peak.iter_mut().zip([store_used, c.meta_used]) {
             *p = (*p).max(used);
         }
         let had_store_work = c.store_code_chunk != u64::MAX
@@ -2427,7 +2431,10 @@ struct StoreCodeClaim {
     next_seg: area::SegFill,
     chunk_idx: usize,
 }
-fn claim_chunk_raw() -> Option<(usize, u64, u64)> {
+fn claim_store_chunk(
+    plan: impl Fn(u32, u32, u64, u64, u64) -> crate::cache_s1::ChunkStep,
+    bottom: bool,
+) -> Option<(usize, u64, u64)> {
     let h = store_header();
     let epoch = store_epoch();
     let byte_cap = if control().region_cap >= area::MIN_REGION_CAP {
@@ -2436,47 +2443,60 @@ fn claim_chunk_raw() -> Option<(usize, u64, u64)> {
         area::store::REGION_CODE
     };
     unsafe {
-        let code_fill = AtomicU64::from_ptr(&raw mut (*h).code_fill);
+        let code_ends = AtomicU64::from_ptr(&raw mut (*h).code_ends);
         let code_limit = (*h).code_limit;
         let region_chunk_cap = (*h).region_chunk_cap;
         let regions = (*h).regions;
         let test_reserved = (*h).test_reserved;
+        let mut cur_ends = code_ends.load(SeqCst);
         loop {
-            let cur = code_fill.load(SeqCst);
-            if cur >= code_limit {
-                return None;
-            }
-            let r = cur / area::store::REGION_CODE;
-            let cur_in_r = cur % area::store::REGION_CODE;
-            let in_r_chunk = cur_in_r / area::store::CHUNK_BYTES;
-            if in_r_chunk >= region_chunk_cap || cur_in_r >= byte_cap {
-                let next_region = (r + 1) * area::store::REGION_CODE;
-                let _ = code_fill.compare_exchange(cur, next_region, SeqCst, SeqCst);
-                continue;
-            }
-            let end = cur + area::store::CHUNK_BYTES;
-            if end > code_limit {
-                return None;
-            }
-            if code_fill.compare_exchange(cur, end, SeqCst, SeqCst).is_ok() {
-                let idx = (cur / area::store::CHUNK_BYTES) as usize;
-                let row_start = area::store::row_offset(cur);
-                let region_limit = area::store::code_start(r) + byte_cap;
-                let row_end = (row_start + area::store::CHUNK_BYTES).min(region_limit);
-                let ct = store_chunk_table_ptr(idx);
-                AtomicU32::from_ptr(&raw mut (*ct).count).store(0, Release);
-                (*ct).owner = vcpu() as u32;
-                AtomicU64::from_ptr(&raw mut (*ct).epoch).store(epoch, Release);
-                let last_chunk = ((regions - 1) * area::store::CHUNKS_PER_REGION) as usize;
-                let start = if idx == last_chunk && test_reserved != 0 {
-                    row_start + 64
-                } else {
-                    row_start
-                };
-                return Some((idx, start, row_end));
+            let (lo, hi) = area::store::unpack_code_ends(cur_ends);
+            match plan(lo, hi, code_limit, region_chunk_cap, byte_cap) {
+                crate::cache_s1::ChunkStep::Full => return None,
+                crate::cache_s1::ChunkStep::Skip { next_lo, next_hi } => {
+                    let next_ends = area::store::pack_code_ends(next_lo, next_hi);
+                    match code_ends.compare_exchange(cur_ends, next_ends, SeqCst, SeqCst) {
+                        Ok(_) => cur_ends = next_ends,
+                        Err(now) => cur_ends = now,
+                    }
+                }
+                crate::cache_s1::ChunkStep::Claim { idx, next_lo, next_hi } => {
+                    let next_ends = area::store::pack_code_ends(next_lo, next_hi);
+                    if let Err(now) = code_ends.compare_exchange(cur_ends, next_ends, SeqCst, SeqCst) {
+                        cur_ends = now;
+                        continue;
+                    }
+                    if bottom {
+                        AtomicU64::from_ptr(&raw mut (*h).code_fill)
+                            .fetch_max(u64::from(next_lo) * area::store::CHUNK_BYTES, SeqCst);
+                    }
+                    let idx = idx as usize;
+                    let cur = u64::from(idx as u32) * area::store::CHUNK_BYTES;
+                    let r = cur / area::store::REGION_CODE;
+                    let row_start = area::store::row_offset(cur);
+                    let region_limit = area::store::code_start(r) + byte_cap;
+                    let row_end = (row_start + area::store::CHUNK_BYTES).min(region_limit);
+                    let ct = store_chunk_table_ptr(idx);
+                    AtomicU32::from_ptr(&raw mut (*ct).count).store(0, Release);
+                    (*ct).owner = vcpu() as u32;
+                    AtomicU64::from_ptr(&raw mut (*ct).epoch).store(epoch, Release);
+                    let last_chunk = ((regions - 1) * area::store::CHUNKS_PER_REGION) as usize;
+                    let start = if idx == last_chunk && test_reserved != 0 {
+                        row_start + 64
+                    } else {
+                        row_start
+                    };
+                    return Some((idx, start, row_end));
+                }
             }
         }
     }
+}
+fn claim_chunk_raw() -> Option<(usize, u64, u64)> {
+    claim_store_chunk(crate::cache_s1::plan_bottom_chunk, true)
+}
+fn claim_tier0_chunk_raw() -> Option<(usize, u64, u64)> {
+    claim_store_chunk(crate::cache_s1::plan_top_chunk, false)
 }
 fn claim_code_chunk() -> Option<(usize, u64, u64)> {
     let (idx, start, row_end) = claim_chunk_raw()?;
@@ -2488,7 +2508,7 @@ fn claim_code_chunk() -> Option<(usize, u64, u64)> {
     Some((idx, start, row_end))
 }
 fn claim_tier0_chunk() -> Option<(usize, u64, u64)> {
-    let (idx, start, row_end) = claim_chunk_raw()?;
+    let (idx, start, row_end) = claim_tier0_chunk_raw()?;
     let c = control();
     c.store_tier0_chunk = idx as u64;
     c.store_tier0_used = start;
@@ -5343,6 +5363,35 @@ fn link_entry(source: &Block, code: &Block) -> u64 {
 ///    other vCPU has passed through its resident since the target's code was synchronized (`synced` against `stamp`).
 /// 3. The word: the exit's trampoline when it has one (`b` cold-exit → `b` target: L-b, the RIP move never runs), else
 ///    its `svc #LINK` (L-s). A checked link always goes in the `svc` word: the dispatcher slot needs x0.
+fn tier0_promotion_enabled() -> bool {
+    let c = control();
+    c.tier0_k != 0
+        && c.tier0_k != u32::MAX
+        && c.pool != area::POOL_OFF
+        && c.reuse != REUSE_OFF
+        && c.pool_layout[0] != 0
+}
+pub(crate) fn tier0_promotable(code: &Block) -> bool {
+    code.flags & TIER0 != 0
+        && !bits32(code.context)
+        && !is_dead(code)
+        && state_acquire(code) & (BLOCK_NO_PROMOTE | BLOCK_SUPERSEDED | BLOCK_DEAD) == 0
+        && tier0_promotion_enabled()
+}
+pub(crate) fn tier0_promotable_id(id: u32) -> bool {
+    if id == 0 || (u64::from(id) << 4) >= active_record_limit() || !tier0_promotion_enabled() {
+        return false;
+    }
+    if is_dead_id(id)
+        || state_acquire_id(id) & (BLOCK_NO_PROMOTE | BLOCK_SUPERSEDED | BLOCK_DEAD) != 0
+    {
+        return false;
+    }
+    let ptr = block_ptr_by_id(id);
+    // SAFETY: `id` was validated live inside `active_record_limit()`; read immutable fields without `&Block`.
+    let (flags, context) = unsafe { ((*ptr).flags, (*ptr).context) };
+    flags & TIER0 != 0 && !bits32(context)
+}
 fn build_link_plan(
     source: &Block,
     target: &Block,
@@ -5360,16 +5409,13 @@ fn build_link_plan(
         bits32(source.context),
         true,
     );
-    let mut form = crate::cache_s1::link_decide(facts);
-    if matches!(form, Form::Local | Form::Guarded | Form::GuardedPic)
-        && crate::cache_s1::tier0_patch_full(code)
-    {
-        form = if facts.has_slot && !facts.rep_exit {
-            Form::Checked
-        } else {
-            Form::None
-        };
-    }
+    let form = crate::cache_s1::adjust_tier0_link_form(
+        crate::cache_s1::link_decide(facts),
+        crate::cache_s1::tier0_patch_full(code),
+        tier0_promotable(code),
+        facts.has_slot,
+        facts.rep_exit,
+    );
     let dest = match form {
         Form::Local => link_entry(source, code),
         Form::Guarded | Form::GuardedPic => block_guard_entry(code) - exec_code_va(),
@@ -5708,7 +5754,7 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
     }
     let (mut made, far) = patch_matching_exits(source, code, form, dest, &named);
     // A direct link's target out of `b` reach (another region): the exit is made checked instead, in its `svc` word.
-    if far && direct && made == 0 && !facts.rep_exit {
+    if far && direct && made == 0 && !facts.rep_exit && !tier0_promotable(code) {
         let k = vm_slot(source.context);
         for p in source.links.iter().filter(|p| k != 0 && named(p)) {
             let at_s = u64::from(source.code) + svc_slot(source, p);
@@ -5723,7 +5769,7 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
     }
     let c = control();
     if made == 0 {
-        if far {
+        if far && !tier0_promotable(code) {
             c.unified.links_far += 1;
         }
         c.unified.link_none[area::unified::NO_ALREADY] += 1;
@@ -6437,6 +6483,10 @@ pub(crate) fn reclaim_store_stopped(preclaim: u8) {
             }
         }
         (*h).code_fill = 0;
+        (*h).code_ends = area::store::pack_code_ends(
+            0,
+            ((*h).code_limit / area::store::CHUNK_BYTES) as u32,
+        );
         (*h).record_fill = 0;
         AtomicU64::from_ptr(&raw mut (*h).l2_live).store(0, SeqCst);
         AtomicU64::from_ptr(&raw mut (*h).direct_links).store(0, SeqCst);

@@ -270,8 +270,26 @@ impl Backing {
         memory_u64(&self.memory, self.store_header_offset() + offset)
     }
     #[cfg(feature = "testing")]
+    fn cas_code_ends(&self, update: impl Fn(u32, u32) -> (u32, u32)) {
+        let ends = self.header_word(std::mem::offset_of!(cache::store::Header, code_ends));
+        let mut cur = ends.load(SeqCst);
+        loop {
+            let (lo, hi) = cache::store::unpack_code_ends(cur);
+            let (next_lo, next_hi) = update(lo, hi);
+            let next = cache::store::pack_code_ends(next_lo, next_hi);
+            match ends.compare_exchange_weak(cur, next, SeqCst, SeqCst) {
+                Ok(_) => break,
+                Err(now) => cur = now,
+            }
+        }
+    }
+    #[cfg(feature = "testing")]
     pub fn store_code_fill(&self) -> u64 {
-        self.header_word(std::mem::offset_of!(cache::store::Header, code_fill)).load(SeqCst)
+        let ends = self.header_word(std::mem::offset_of!(cache::store::Header, code_ends)).load(SeqCst);
+        let code_limit = self.header_word(std::mem::offset_of!(cache::store::Header, code_limit)).load(SeqCst);
+        let (lo, hi) = cache::store::unpack_code_ends(ends);
+        (u64::from(lo) + (code_limit / cache::store::CHUNK_BYTES).saturating_sub(u64::from(hi)))
+            * cache::store::CHUNK_BYTES
     }
     #[cfg(feature = "testing")]
     pub fn store_l2_live(&self) -> u64 {
@@ -304,10 +322,14 @@ impl Backing {
     #[cfg(feature = "testing")]
     pub fn set_store_code_fill(&self, fill: u64) {
         self.header_word(std::mem::offset_of!(cache::store::Header, code_fill)).store(fill, SeqCst);
+        let lo = (fill / cache::store::CHUNK_BYTES) as u32;
+        self.cas_code_ends(|_, hi| (lo, hi));
     }
     #[cfg(feature = "testing")]
     pub fn set_store_code_limit(&self, limit: u64) {
         self.header_word(std::mem::offset_of!(cache::store::Header, code_limit)).store(limit, SeqCst);
+        let hi = (limit / cache::store::CHUNK_BYTES) as u32;
+        self.cas_code_ends(|lo, _| (lo, hi));
     }
     #[cfg(feature = "testing")]
     pub fn store_regions(&self) -> u64 {
@@ -503,6 +525,11 @@ fn reset_store_header(memory: &Memory, store_offset: usize, store: cache::store:
     ] {
         memory_u64(memory, header + off).store(0, SeqCst);
     }
+    let code_limit = memory_u64(memory, header + std::mem::offset_of!(cache::store::Header, code_limit)).load(SeqCst);
+    memory_u64(memory, header + std::mem::offset_of!(cache::store::Header, code_ends)).store(
+        cache::store::pack_code_ends(0, (code_limit / cache::store::CHUNK_BYTES) as u32),
+        SeqCst,
+    );
     let l2_slots = memory_u64(memory, header + std::mem::offset_of!(cache::store::Header, l2_slots))
         .load(SeqCst)
         .min(store.l2_bytes() / 8) as usize;
@@ -1183,6 +1210,7 @@ fn prepare_at_alias_with_answer_mb(
     );
     header.epoch = 1;
     header.code_limit = code_limit;
+    header.code_ends = cache::store::pack_code_ends(0, (code_limit / cache::store::CHUNK_BYTES) as u32);
     header.record_limit = record_limit;
     header.l2_slots = l2_slots;
     header.l2_limit = l2_limit;
@@ -14549,6 +14577,10 @@ mod tests {
         let hdr0: cache::store::Header = with_store.memory.read_record(hdr_off);
         assert_eq!(hdr0.epoch, 1);
         assert_eq!(hdr0.code_limit, store_layout.code_bytes());
+        assert_eq!(
+            hdr0.code_ends,
+            cache::store::pack_code_ends(0, (store_layout.code_bytes() / cache::store::CHUNK_BYTES) as u32)
+        );
         assert_eq!(hdr0.record_limit, store_layout.records_bytes());
         assert_eq!(hdr0.l2_slots, store_layout.l2_bytes() / 8);
         assert_eq!(hdr0.l2_limit, hdr0.l2_slots / 2);
@@ -14589,6 +14621,10 @@ mod tests {
         with_store.host_flush();
         let hdr2: cache::store::Header = with_store.memory.read_record(hdr_off);
         assert_eq!((hdr2.epoch, hdr2.gen_wrapped, hdr2.code_fill, hdr2.record_fill, hdr2.l2_live), (1, 0, 0, 0, 0));
+        assert_eq!(
+            hdr2.code_ends,
+            cache::store::pack_code_ends(0, (hdr2.code_limit / cache::store::CHUNK_BYTES) as u32)
+        );
         assert_eq!(with_store.memory.read_record::<u64>(hdr_off + store_layout.l2_offset() as usize), 0);
         assert_eq!(with_store.memory.read_record::<u32>(gen0_off), 0);
         let ct0_after: cache::store::ChunkTable = with_store.memory.read_record(ct0_off);
@@ -14727,6 +14763,7 @@ mod tests {
         let mut hdr_1: cache::store::Header = unsafe { std::mem::zeroed() };
         (hdr_1.regions, hdr_1.guest_pages, hdr_1.epoch, hdr_1.code_limit, hdr_1.record_limit) =
             (1, store_1.guest_pages, 1, store_1.code_bytes(), store_1.records_bytes());
+        hdr_1.code_ends = cache::store::pack_code_ends(0, (hdr_1.code_limit / cache::store::CHUNK_BYTES) as u32);
         mem_1.write_record(store_off_1 + store_1.lookup_at() as usize, hdr_1);
         let mut ctl_1: cache::Control = unsafe { std::mem::zeroed() };
         ctl_1.store_regions = 1;
@@ -14797,6 +14834,7 @@ mod tests {
             let mut hdr: cache::store::Header = unsafe { std::mem::zeroed() };
             (hdr.regions, hdr.guest_pages, hdr.epoch, hdr.code_limit, hdr.record_limit) =
                 (1, store.guest_pages, 1, store.code_bytes(), store.records_bytes());
+            hdr.code_ends = cache::store::pack_code_ends(0, (hdr.code_limit / cache::store::CHUNK_BYTES) as u32);
             hdr.slot_contexts = [cache::NO_CONTEXT; cache::DISPATCH_SLOTS];
             hdr.slot_contexts[1] = 3;
             hdr.slot_contexts[2] = 4;
@@ -14873,6 +14911,7 @@ mod tests {
         let mut hdr: cache::store::Header = unsafe { std::mem::zeroed() };
         (hdr.regions, hdr.guest_pages, hdr.epoch, hdr.code_limit, hdr.record_limit) =
             (1, store.guest_pages, 1, store.code_bytes(), store.records_bytes());
+        hdr.code_ends = cache::store::pack_code_ends(0, (hdr.code_limit / cache::store::CHUNK_BYTES) as u32);
         hdr.slot_contexts = [cache::NO_CONTEXT; cache::DISPATCH_SLOTS];
         hdr.slot_contexts[1] = 3;
         mem.write_record(hdr_off, hdr);
@@ -15744,8 +15783,8 @@ mod tests {
         use natemu_abi::{execution::NOP, pic, tier0_rings};
         use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
-        assert_eq!(tier0_rings::REQUESTS, 256);
-        assert_eq!(tier0_rings::COMPLETIONS, 1024);
+        assert_eq!(tier0_rings::REQUESTS, 512);
+        assert_eq!(tier0_rings::COMPLETIONS, 2048);
 
         let far_off = cache::REGION_HEAD + 0x100;
         let miss_off = cache::store::head_at(far_off + 12, cache::DISPATCH_MISS as u64);
@@ -15852,6 +15891,7 @@ mod tests {
         let mut hdr: cache::store::Header = unsafe { std::mem::zeroed() };
         (hdr.regions, hdr.guest_pages, hdr.epoch, hdr.code_limit, hdr.record_limit) =
             (1, store.guest_pages, 1, store.code_bytes(), store.records_bytes());
+        hdr.code_ends = cache::store::pack_code_ends(0, (hdr.code_limit / cache::store::CHUNK_BYTES) as u32);
         hdr.slot_contexts = [cache::NO_CONTEXT; cache::DISPATCH_SLOTS];
         hdr.slot_contexts[1] = 3;
         mem.write_record(hdr_off, hdr);
@@ -16079,5 +16119,207 @@ mod tests {
             choose_case1c_entry(None, true, Some(b_body)),
             Some((b_body, false))
         );
+    }
+
+    #[test]
+    fn batch4_two_ended_code_store_chunk_planning() {
+        use super::runtime_cache_s1::{ChunkStep, plan_bottom_chunk, plan_top_chunk};
+        use cache::store::{CHUNK_BYTES, CHUNKS_PER_REGION, REGION_CODE};
+
+        let r_chunks = CHUNKS_PER_REGION as u32;
+        let two_region_limit = 2 * REGION_CODE;
+
+        // 1) Region 0 bottom-up packing and Region 1 top-down packing.
+        assert_eq!(
+            plan_bottom_chunk(0, 2 * r_chunks, two_region_limit, CHUNKS_PER_REGION, REGION_CODE),
+            ChunkStep::Claim { idx: 0, next_lo: 1, next_hi: 2 * r_chunks }
+        );
+        assert_eq!(
+            plan_bottom_chunk(1, 2 * r_chunks, two_region_limit, CHUNKS_PER_REGION, REGION_CODE),
+            ChunkStep::Claim { idx: 1, next_lo: 2, next_hi: 2 * r_chunks }
+        );
+        assert_eq!(
+            plan_top_chunk(2, 2 * r_chunks, two_region_limit, CHUNKS_PER_REGION, REGION_CODE),
+            ChunkStep::Claim { idx: 2 * r_chunks - 1, next_lo: 2, next_hi: 2 * r_chunks - 1 }
+        );
+        assert_eq!(
+            plan_top_chunk(2, 2 * r_chunks - 1, two_region_limit, CHUNKS_PER_REGION, REGION_CODE),
+            ChunkStep::Claim { idx: 2 * r_chunks - 2, next_lo: 2, next_hi: 2 * r_chunks - 2 }
+        );
+
+        // 2) `region_chunk_cap` and `byte_cap` skipping in both directions.
+        // Bottom skips remainder of Region 0 -> Region 1 chunk 0 (`r_chunks`).
+        assert_eq!(
+            plan_bottom_chunk(2, 2 * r_chunks, two_region_limit, 2, REGION_CODE),
+            ChunkStep::Skip { next_lo: r_chunks, next_hi: 2 * r_chunks }
+        );
+        // Bottom skips when `byte_cap` is reached inside Region 0.
+        assert_eq!(
+            plan_bottom_chunk(3, 2 * r_chunks, two_region_limit, CHUNKS_PER_REGION, 3 * CHUNK_BYTES),
+            ChunkStep::Skip { next_lo: r_chunks, next_hi: 2 * r_chunks }
+        );
+        // Top skips capped tail of Region 1 down to `r_chunks + valid_in_r` (with `div_ceil` on unaligned `byte_cap`).
+        assert_eq!(
+            plan_top_chunk(2, 2 * r_chunks, two_region_limit, 3, REGION_CODE),
+            ChunkStep::Skip { next_lo: 2, next_hi: r_chunks + 3 }
+        );
+        assert_eq!(
+            plan_top_chunk(2, r_chunks + 3, two_region_limit, 3, REGION_CODE),
+            ChunkStep::Claim { idx: r_chunks + 2, next_lo: 2, next_hi: r_chunks + 2 }
+        );
+        let unaligned_cap = 2 * CHUNK_BYTES + 4096;
+        assert_eq!(
+            plan_top_chunk(2, 2 * r_chunks, two_region_limit, CHUNKS_PER_REGION, unaligned_cap),
+            ChunkStep::Skip { next_lo: 2, next_hi: r_chunks + 3 }
+        );
+        assert_eq!(
+            plan_top_chunk(2, r_chunks + 3, two_region_limit, CHUNKS_PER_REGION, unaligned_cap),
+            ChunkStep::Claim { idx: r_chunks + 2, next_lo: 2, next_hi: r_chunks + 2 }
+        );
+
+        // 3) Exact single-chunk meet with zero overlap: whichever end claims first leaves `Full` for the other.
+        let one_left_lo = 5u32;
+        let one_left_hi = 6u32;
+        let b_step = plan_bottom_chunk(one_left_lo, one_left_hi, two_region_limit, CHUNKS_PER_REGION, REGION_CODE);
+        assert_eq!(b_step, ChunkStep::Claim { idx: 5, next_lo: 6, next_hi: 6 });
+        assert_eq!(
+            plan_top_chunk(6, 6, two_region_limit, CHUNKS_PER_REGION, REGION_CODE),
+            ChunkStep::Full
+        );
+        let t_step = plan_top_chunk(one_left_lo, one_left_hi, two_region_limit, CHUNKS_PER_REGION, REGION_CODE);
+        assert_eq!(t_step, ChunkStep::Claim { idx: 5, next_lo: 5, next_hi: 5 });
+        assert_eq!(
+            plan_bottom_chunk(5, 5, two_region_limit, CHUNKS_PER_REGION, REGION_CODE),
+            ChunkStep::Full
+        );
+
+        // 4) Exhaustion and `code_limit` clamping -> `Full`.
+        assert_eq!(
+            plan_bottom_chunk(4, 3, two_region_limit, CHUNKS_PER_REGION, REGION_CODE),
+            ChunkStep::Full
+        );
+        assert_eq!(
+            plan_bottom_chunk(2, 10, 2 * CHUNK_BYTES, CHUNKS_PER_REGION, REGION_CODE),
+            ChunkStep::Full
+        );
+        assert_eq!(
+            plan_bottom_chunk(1, 10, CHUNK_BYTES + 128, CHUNKS_PER_REGION, REGION_CODE),
+            ChunkStep::Full
+        );
+        assert_eq!(
+            plan_bottom_chunk(2, r_chunks, CHUNKS_PER_REGION * CHUNK_BYTES, 2, REGION_CODE),
+            ChunkStep::Full
+        );
+        assert_eq!(
+            plan_top_chunk(3, 3, two_region_limit, CHUNKS_PER_REGION, REGION_CODE),
+            ChunkStep::Full
+        );
+        assert_eq!(
+            plan_top_chunk(2, 10, 2 * CHUNK_BYTES, CHUNKS_PER_REGION, REGION_CODE),
+            ChunkStep::Full
+        );
+        assert_eq!(
+            plan_top_chunk(1, r_chunks, two_region_limit, 1, REGION_CODE),
+            ChunkStep::Full
+        );
+    }
+
+    #[cfg(feature = "testing")]
+    #[test]
+    fn batch4_backing_code_ends_init_reset_and_setters() {
+        let path = std::env::temp_dir().join(format!("natemu-test-batch4-backing-{}.elf", std::process::id()));
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let mut elf = vec![0u8; 120];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&183u16.to_le_bytes());
+        elf[24..32].copy_from_slice(&PRIVATE.to_le_bytes());
+        elf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        elf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        elf[64..68].copy_from_slice(&1u32.to_le_bytes());
+        elf[68..72].copy_from_slice(&5u32.to_le_bytes());
+        elf[80..88].copy_from_slice(&PRIVATE.to_le_bytes());
+        elf[88..96].copy_from_slice(&PRIVATE.to_le_bytes());
+        elf[96..104].copy_from_slice(&120u64.to_le_bytes());
+        elf[104..112].copy_from_slice(&120u64.to_le_bytes());
+        std::fs::write(&path, &elf).unwrap();
+        let _cleanup = Remove(path.clone());
+        let backing = prepare_at_alias_with_answer_mb(
+            path.to_str().unwrap(),
+            cache::CODE_BYTES,
+            2,
+            cache::BLOCK,
+            exec::GUEST_STATE_SLOT.start,
+            false,
+            &[],
+            shadow::POOL_MAX_PAGES,
+            Some(16),
+            None,
+            Arc::default(),
+        )
+        .unwrap();
+
+        let chunk = cache::store::CHUNK_BYTES;
+        let total_chunks = (backing.store.code_bytes() / chunk) as u32;
+        let hdr_off = backing.store_header_offset();
+        let hdr0: cache::store::Header = backing.memory.read_record(hdr_off);
+        assert_eq!(hdr0.code_ends, cache::store::pack_code_ends(0, total_chunks));
+        assert_eq!(backing.store_code_fill(), 0);
+
+        // Simulate 1 Tier-0 top-down chunk and 2 Tier-1 bottom-up chunks.
+        let ends_atom = memory_u64(&backing.memory, hdr_off + std::mem::offset_of!(cache::store::Header, code_ends));
+        ends_atom.store(cache::store::pack_code_ends(0, total_chunks - 1), SeqCst);
+        assert_eq!(backing.store_code_fill(), chunk);
+        ends_atom.store(cache::store::pack_code_ends(2, total_chunks - 3), SeqCst);
+        assert_eq!(backing.store_code_fill(), 5 * chunk);
+
+        // `set_store_code_fill` updates low 32 bits of `code_ends` + `code_fill`; `set_store_code_limit` updates high 32 bits + `code_limit`.
+        backing.set_store_code_fill(3 * chunk);
+        let hdr1: cache::store::Header = backing.memory.read_record(hdr_off);
+        assert_eq!(hdr1.code_fill, 3 * chunk);
+        assert_eq!(hdr1.code_ends, cache::store::pack_code_ends(3, total_chunks - 3));
+        assert_eq!(backing.store_code_fill(), 6 * chunk);
+
+        backing.set_store_code_limit(8 * chunk);
+        let hdr2: cache::store::Header = backing.memory.read_record(hdr_off);
+        assert_eq!(hdr2.code_limit, 8 * chunk);
+        assert_eq!(hdr2.code_ends, cache::store::pack_code_ends(3, 8));
+        assert_eq!(backing.store_code_fill(), 3 * chunk);
+
+        // `host_flush` (`reset_store_header`) resets `code_fill = 0` and `code_ends = (0, code_limit / CHUNK_BYTES)`.
+        backing.host_flush();
+        let hdr3: cache::store::Header = backing.memory.read_record(hdr_off);
+        assert_eq!(hdr3.code_fill, 0);
+        assert_eq!(hdr3.code_ends, cache::store::pack_code_ends(0, 8));
+        assert_eq!(backing.store_code_fill(), 0);
+    }
+
+    #[test]
+    fn batch4_adjust_tier0_link_form_and_rings_capacity() {
+        use super::runtime_cache_s1::{Form, adjust_tier0_link_form};
+        use natemu_abi::tier0_rings;
+
+        // 4B: promotable Tier-0 target never permanently downgrades to `Form::Checked`.
+        for direct in [Form::Local, Form::Guarded, Form::GuardedPic] {
+            assert_eq!(adjust_tier0_link_form(direct, false, true, true, false), direct);
+            assert_eq!(adjust_tier0_link_form(direct, true, true, true, false), Form::None);
+            assert_eq!(adjust_tier0_link_form(direct, true, false, true, false), Form::Checked);
+            assert_eq!(adjust_tier0_link_form(direct, true, false, false, false), Form::None);
+            assert_eq!(adjust_tier0_link_form(direct, true, false, true, true), Form::None);
+        }
+        assert_eq!(adjust_tier0_link_form(Form::Checked, false, true, true, false), Form::None);
+        assert_eq!(adjust_tier0_link_form(Form::Checked, false, false, true, false), Form::Checked);
+        assert_eq!(adjust_tier0_link_form(Form::None, true, true, true, false), Form::None);
+        assert_eq!(adjust_tier0_link_form(Form::None, true, false, true, false), Form::None);
+
+        // 4C: doubled Tier-0 promotion ring burst capacities.
+        assert_eq!(tier0_rings::REQUESTS, 512);
+        assert_eq!(tier0_rings::COMPLETIONS, 2048);
     }
 }

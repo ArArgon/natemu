@@ -781,6 +781,9 @@ pub mod cache {
             pub regions: u64,
             pub guest_pages: u64,
             pub code_fill: u64,
+            /// Two-ended store code allocator cursor: low 32 bits = Tier-1 bottom-up next chunk,
+            /// high 32 bits = Tier-0 top-down exclusive upper chunk limit.
+            pub code_ends: u64,
             pub record_fill: u64,
             pub epoch: u64,
             pub request: u64,
@@ -814,6 +817,14 @@ pub mod cache {
             /// U3: direct links tried since the store was last emptied (raised BEFORE the linker reads the limits): a
             /// vCPU whose limits change flushes only if this is not 0 when read AFTER it published them.
             pub direct_links: u64,
+        }
+        /// Packs `(lo, hi)` chunk indices into [`Header::code_ends`].
+        pub const fn pack_code_ends(lo: u32, hi: u32) -> u64 {
+            (lo as u64) | ((hi as u64) << 32)
+        }
+        /// Unpacks [`Header::code_ends`] into `(lo, hi)` chunk indices.
+        pub const fn unpack_code_ends(v: u64) -> (u32, u32) {
+            (v as u32, (v >> 32) as u32)
         }
         /// U2/U3 (shared-code plan section 4): `synced[v]`, an `AtomicU64` at lookup-span offset
         /// `SYNCED_OFFSET + SYNCED_STRIDE * v`, a cache line of its own a vCPU: all ones while v is in its resident, else

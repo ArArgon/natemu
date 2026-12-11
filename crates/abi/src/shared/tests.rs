@@ -707,6 +707,7 @@ fn store_header_barrier_slicing_and_atomics() {
         regions: 1,
         guest_pages: 1,
         code_fill: 0,
+        code_ends: 0,
         record_fill: 0,
         epoch: 0,
         request: 0,

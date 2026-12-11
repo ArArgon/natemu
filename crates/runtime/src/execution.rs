@@ -1157,7 +1157,23 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
                 cache::Linked::Made(n) => s.links += n,
                 // (U6: kept, and made at a later trip of any exit.)
                 cache::Linked::Deferred => cache::queue_link(src, tgt, here, exit, s.generation),
-                _ => {}
+                cache::Linked::None => {
+                    if cache::tier0_promotable_id(tgt) {
+                        let st = cache::state_acquire_id(tgt);
+                        if st & cache::BLOCK_SYNC_PROMOTE != 0 {
+                            if st & cache::BLOCK_PROMOTING == 0 {
+                                crate::perf::leave(p);
+                                sync_promote_tier0(&mut s, tgt, exit);
+                                dispatch(&mut s)
+                            }
+                        } else if st & cache::BLOCK_PROMOTING == 0 {
+                            crate::perf::leave(p);
+                            tier0_request_promote(&mut s, tgt, exit);
+                            dispatch(&mut s)
+                        }
+                    }
+                }
+                cache::Linked::Armed => {}
             }
             crate::perf::leave(p);
         } else {
