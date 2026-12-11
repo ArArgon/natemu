@@ -1996,9 +1996,10 @@ pub fn l2_holds_tier1(
 ) -> Option<u32> {
     lookup_peek_filtered(rip, context, gpa0, false, true, None, page1).map(|(b, _)| id_of(b))
 }
-/// Local private disposable Tier-0 reset (< 20 us): clears all L1 tables (while preserving `l1_contexts`),
-/// L1 arena/filters, CTLB/GTLB, and `lin`, resets `t0_code_used`/`t0_meta_used`/`t0_count`, and bumps `t0_epoch`
-/// so all `TIER0_L2` slots invalidate in O(1) without touching shared Tier-1 store or other vCPUs.
+/// Local private disposable Tier-0 reset (< 20 us): selectively evicts ONLY private Tier-0 entries from `DL1`
+/// (preserving `L1_LISTED | L1_NEXT` and leaving 100% of Tier-1 `DL1`, `L1_ARENA`, `LIN_*`, and `CTLB`/`GTLB` intact),
+/// resets `t0_code_used`/`t0_meta_used`/`t0_count`, and bumps `t0_epoch` so `TIER0_L2` invalidates in O(1) without
+/// touching the shared Tier-1 store or other vCPUs.
 pub(crate) fn reset_private_tier0() {
     if control().tail_origin >= area::TIER0_META_VA
         && control().tail_origin < area::TIER0_META_VA + area::TIER0_META_BYTES as u64
@@ -2006,16 +2007,34 @@ pub(crate) fn reset_private_tier0() {
         unsafe { (*lookup_area::<Block>(area::TAIL_RECORD)).flags = 0 };
         control().tail_origin = 0;
     }
-    for tbl in 0..area::L1_TABLES {
-        clear_l1(tbl);
+    let miss_va = exec_code_va() + area::DISPATCH_MISS as u64;
+    let dirty_any = control().l1_dirty_any;
+    for t in 0..area::L1_TABLES {
+        if dirty_any & (1u64 << t) == 0 {
+            continue;
+        }
+        for w in 0..area::L1_DIRTY_WORDS {
+            let mut bits = control().l1_dirty[t][w];
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let base = ((w << 6) | b) << area::L1_DIRTY_SHIFT;
+                for i in base..base + area::L1_DIRTY_GROUP {
+                    if area::segment_slot(t, i) {
+                        continue;
+                    }
+                    let owner = unsafe { l1_owner(t, i).read() };
+                    if area::is_tier0_id(owner & area::L1_ID_MASK) {
+                        unsafe {
+                            dl1(t, i).write([area::DL1_EMPTY, miss_va]);
+                            l1_owner(t, i).write(owner & area::L1_META_FLAGS);
+                        }
+                    }
+                }
+            }
+        }
     }
-    l1_filter_clear_all();
-    crate::study::clear_all_evicts();
-    clear_touched_page_l1_heads();
-    lin_clear(true);
-    ctlb_clear_all();
     let c = control();
-    c.l1_arena_used = 0;
     c.guard_stop_test[2] &= 0xffff_ffff;
     c.t0_code_used = area::BLOCK as u64;
     c.t0_meta_used = area::FIRST_RECORD_OFFSET;
@@ -2066,6 +2085,28 @@ pub fn invalidate_tier0_l2(rip: u64, context: u64, id: u32) {
         let [w0, w1] = unsafe { slot.read() };
         let (slot_id, slot_epoch) = crate::cache_s1::tier0_l2_unpack(w1);
         if slot_epoch == epoch && w0 == rip && slot_id == id {
+            unsafe { slot.write([0, 0]) };
+        }
+    }
+}
+
+/// Clears any private `TIER0_L2` slot matching `(rip, context)` in the current `t0_epoch`.
+pub fn invalidate_tier0_l2_by_rip(rip: u64, context: u64) {
+    if control().t0_count == 0 {
+        return;
+    }
+    let set = crate::cache_s1::tier0_l2_set(rip, context);
+    let epoch = control().t0_epoch;
+    for way in 0..area::TIER0_L2_WAYS {
+        let slot = tier0_l2_slot(set, way);
+        let [w0, w1] = unsafe { slot.read() };
+        let (slot_id, slot_epoch) = crate::cache_s1::tier0_l2_unpack(w1);
+        if slot_epoch == epoch
+            && w0 == rip
+            && area::is_tier0_id(slot_id)
+            && valid_block_id(slot_id)
+            && block_by_id(slot_id).context == context
+        {
             unsafe { slot.write([0, 0]) };
         }
     }
@@ -5371,8 +5412,6 @@ pub fn svc_slot(b: &Block, p: &LinkPoint) -> u64 {
 pub enum Linked {
     /// This many words now branch to the target (its entry, its guard stub, or the source context's dispatcher slot).
     Made(u64),
-    /// This many words were temporarily linked `Form::Checked` to a promotable Tier-0 target; queue an upgrade.
-    TempChecked(u64),
     /// Not now: a peer has not passed through its resident since the target's code was synchronized.
     Deferred,
     /// Not while a vCPU has an enabled instruction breakpoint.
@@ -5414,34 +5453,6 @@ fn link_entry(source: &Block, code: &Block) -> u64 {
 ///    other vCPU has passed through its resident since the target's code was synchronized (`synced` against `stamp`).
 /// 3. The word: the exit's trampoline when it has one (`b` cold-exit → `b` target: L-b, the RIP move never runs), else
 ///    its `svc #LINK` (L-s). A checked link always goes in the `svc` word: the dispatcher slot needs x0.
-fn tier0_promotion_enabled() -> bool {
-    let c = control();
-    c.tier0_k != 0
-        && c.tier0_k != u32::MAX
-        && c.pool != area::POOL_OFF
-        && c.reuse != REUSE_OFF
-        && c.pool_layout[0] != 0
-}
-pub(crate) fn tier0_promotable(code: &Block) -> bool {
-    code.flags & TIER0 != 0
-        && !bits32(code.context)
-        && !is_dead(code)
-        && state_acquire(code) & (BLOCK_NO_PROMOTE | BLOCK_SUPERSEDED | BLOCK_DEAD) == 0
-        && tier0_promotion_enabled()
-}
-pub(crate) fn tier0_promotable_id(id: u32) -> bool {
-    if !area::is_tier0_id(id) || !valid_block_id(id) || !tier0_promotion_enabled() {
-        return false;
-    }
-    if is_dead_id(id)
-        || state_acquire_id(id) & (BLOCK_NO_PROMOTE | BLOCK_SUPERSEDED | BLOCK_DEAD) != 0
-    {
-        return false;
-    }
-    let ptr = block_ptr_by_id(id);
-    let (flags, context) = unsafe { ((*ptr).flags, (*ptr).context) };
-    flags & TIER0 != 0 && !bits32(context)
-}
 fn build_link_plan(
     source: &Block,
     target: &Block,
@@ -5450,6 +5461,9 @@ fn build_link_plan(
 ) -> Option<(crate::cache_s1::LinkFacts, crate::cache_s1::Form, u64)> {
     use crate::cache_s1::Form;
     let code = code_of(target);
+    if target.flags & TIER0 != 0 || code.flags & TIER0 != 0 {
+        return None;
+    }
     let facts = crate::cache_s1::link_facts_for(
         source,
         code,
@@ -5459,14 +5473,7 @@ fn build_link_plan(
         bits32(source.context),
         true,
     );
-    let mut form = crate::cache_s1::link_decide(facts);
-    if code.flags & TIER0 != 0 && matches!(form, Form::Local | Form::Guarded | Form::GuardedPic) {
-        form = if facts.has_slot && !facts.rep_exit {
-            Form::Checked
-        } else {
-            Form::None
-        };
-    }
+    let form = crate::cache_s1::link_decide(facts);
     let dest = match form {
         Form::Local => link_entry(source, code),
         Form::Guarded | Form::GuardedPic => block_guard_entry(code) - exec_code_va(),
@@ -5496,25 +5503,22 @@ fn direct_limits_held(form: crate::cache_s1::Form, source_pic: bool, target: &Bl
 }
 
 fn patch_matching_exits(
-    source_id: u32,
+    _source_id: u32,
     source: &Block,
     code: &Block,
     form: crate::cache_s1::Form,
     dest: u64,
     named: &impl Fn(&LinkPoint) -> bool,
-    upgrade_checked: bool,
 ) -> (u64, bool) {
     use crate::cache_s1::Form;
     let direct = matches!(form, Form::Local | Form::Guarded | Form::GuardedPic);
+    #[cfg(feature = "link-check")]
     let code_id = id_of(code);
-    let record_t1_caller = !upgrade_checked
-        && form == Form::Checked
-        && code.flags & TIER0 != 0
-        && tier0_promotable(code)
-        && !is_superseded_id(code_id);
+    #[cfg(not(feature = "link-check"))]
+    let _ = code;
     let mut made = 0;
     let mut far = false;
-    for (link_idx, p) in source.links.iter().enumerate().filter(|(_, p)| named(p)) {
+    for p in source.links.iter().filter(|p| named(p)) {
         // L-b: the exit's trampoline, where its word may change under execution (`b` to the cold exit).
         let (at_b, admitted) = (source.link_at(p.offset), source.admitted_at(p));
         // (Not into a position-independent translation's stub: it needs the RIP in x0, which the move after the
@@ -5534,44 +5538,13 @@ fn patch_matching_exits(
         // L-s: the `svc #LINK` after the RIP move (a block placed whole; a split block's exit reached in its cold code,
         // whose trampoline is linked already; every checked link).
         let at_s = u64::from(source.code) + svc_slot(source, p);
-        let expected_checked = (upgrade_checked && direct && code.flags & TIER0 == 0)
-            .then(|| {
-                let k = vm_slot(source.context);
-                (k != 0)
-                    .then(|| {
-                        crate::cache_s1::branch_in_reach(
-                            at_s,
-                            area::head_at(u64::from(source.code), slot_at(k)),
-                        )
-                    })
-                    .flatten()
-            })
-            .flatten();
-        if let Some(old_s) = crate::cache_s1::can_upgrade_checked_word(
-            word(at_s),
-            expected_checked,
-            upgrade_checked,
-            direct,
-            code.flags & TIER0 != 0,
-        ) {
+        if word(at_s) == pic::SVC_LINK {
             match crate::cache_s1::branch_in_reach(at_s, dest) {
                 Some(b) => {
                     #[cfg(feature = "link-check")]
                     check_patch(source, block_by_id(code_id), form, dest);
-                    if patch(at_s, old_s, b) {
+                    if patch(at_s, pic::SVC_LINK, b) {
                         made += 1;
-                        if record_t1_caller
-                            && let Some(encoded) =
-                                crate::cache_s1::encode_tier0_t1_caller(source_id, link_idx)
-                        {
-                            let ptr = block_ptr_by_id(code_id);
-                            unsafe {
-                                let _ = crate::cache_s1::try_record_tier0_patch(
-                                    &raw mut (*ptr).patch,
-                                    encoded,
-                                );
-                            }
-                        }
                     }
                 }
                 None => far = true,
@@ -5688,10 +5661,13 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
         let target = if to == here {
             source
         } else if let Some(tid) = l1_current(to, source.context) {
+            if area::is_tier0_id(tid) {
+                continue;
+            }
             let b = block_by_id(tid);
             if is_dead(b)
                 || is_superseded(b)
-                || b.flags & (SYSTEM | STEP | TAIL_FLAG | area::INTERPRETED) != 0
+                || b.flags & (SYSTEM | STEP | TIER0 | TAIL_FLAG | area::INTERPRETED) != 0
                 || b.context != source.context
             {
                 continue;
@@ -5764,7 +5740,7 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
             continue;
         }
         let named = |q: &LinkPoint| q.offset != 0 && pic::moved(q.target, source.rip, here, bits32_ctx) == to;
-        let (made, far) = patch_matching_exits(id_of(source), source, code, form, dest, &named, false);
+        let (made, far) = patch_matching_exits(id_of(source), source, code, form, dest, &named);
         if made != 0 {
             record_link_stats(source, target, form, &facts, made, false, far);
             total_made += made;
@@ -5774,17 +5750,11 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
 }
 
 pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
-    link_inner(source_id, target_id, here, to, false)
+    link_inner(source_id, target_id, here, to)
 }
-fn link_inner(
-    source_id: u32,
-    target_id: u32,
-    here: u64,
-    to: u64,
-    upgrade_checked: bool,
-) -> Linked {
+fn link_inner(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
     use crate::cache_s1::Form;
-    if area::is_tier0_id(source_id) {
+    if area::is_tier0_id(source_id) || area::is_tier0_id(target_id) {
         return Linked::None;
     }
     let source = block_by_id(source_id);
@@ -5794,6 +5764,9 @@ fn link_inner(
         return Linked::None;
     }
     let code = code_of(target);
+    if target.flags & TIER0 != 0 || code.flags & TIER0 != 0 {
+        return Linked::None;
+    }
     let bits32_ctx = bits32(source.context);
     let named = |p: &LinkPoint| p.offset != 0 && pic::moved(p.target, source.rip, here, bits32_ctx) == to;
     let Some((facts, mut form, mut dest)) = build_link_plan(source, target, here, to) else {
@@ -5822,8 +5795,7 @@ fn link_inner(
             dest = area::head_at(u64::from(source.code), slot_at(slot));
         }
     }
-    let target_is_tier0 = code.flags & TIER0 != 0;
-    let (mut made, far) = patch_matching_exits(source_id, source, code, form, dest, &named, upgrade_checked);
+    let (mut made, far) = patch_matching_exits(source_id, source, code, form, dest, &named);
     // A direct link's target out of `b` reach (another region): the exit is made checked instead, in its `svc` word.
     if far && direct && made == 0 && !facts.rep_exit {
         let k = vm_slot(source.context);
@@ -5847,11 +5819,7 @@ fn link_inner(
         return Linked::None;
     }
     record_link_stats(source, target, form, &facts, made, stuck, far);
-    if !upgrade_checked && target_is_tier0 && form == Form::Checked && tier0_promotable(code) {
-        Linked::TempChecked(made)
-    } else {
-        Linked::Made(made)
-    }
+    Linked::Made(made)
 }
 /// U6 (hypothesis C): [`link`] deferred the exit of `source_id` to `target_id` for `synced`. Kept, to be made at this
 /// vCPU's next linker trips and misses ([`drain_links`]) instead of at this exit's own next trip: a peer that was in
@@ -5914,39 +5882,6 @@ pub fn restore_tier0_prologue_id(id: u32) {
         let _ = patch_private_tier0(tier0_nop, b_body, NOP);
     }
 }
-/// Upgrades Tier-1 callers recorded in private Tier-0 `tier0_id.patch[0..4]` from temporary `Form::Checked`
-/// (`b slot_at(k)`) directly to promoted Tier-1 `tier1_id`.
-pub fn upgrade_tier0_callers(tier0_id: u32, tier1_id: u32) {
-    if !area::is_tier0_id(tier0_id)
-        || !valid_block_id(tier0_id)
-        || area::is_tier0_id(tier1_id)
-        || !valid_block_id(tier1_id)
-    {
-        return;
-    }
-    let tier0 = block_by_id(tier0_id);
-    let tier1 = block_by_id(tier1_id);
-    if is_dead(tier1) {
-        return;
-    }
-    for slot in &tier0.patch {
-        let Some((src_id, link_idx)) = crate::cache_s1::decode_tier0_t1_caller(*slot) else {
-            continue;
-        };
-        if area::is_tier0_id(src_id) || !valid_block_id(src_id) {
-            continue;
-        }
-        let src = block_by_id(src_id);
-        if is_dead(src) || src.context != tier1.context || link_idx >= src.links.len() {
-            continue;
-        }
-        let p = src.links[link_idx];
-        if p.offset == 0 || src.rep_exit(u64::from(p.offset)) {
-            continue;
-        }
-        let _ = link_inner(src_id, tier1_id, src.rip, p.target, true);
-    }
-}
 pub fn drain_links(generation: u64) -> u64 {
     if control().link_queue.iter().all(|e| e[0] == 0) {
         return 0;
@@ -5971,7 +5906,7 @@ pub fn drain_links(generation: u64) -> u64 {
         let r = link(src_id, tgt_id, here, to);
         control().unified.links_deferred_synced = deferred;
         match r {
-            Linked::Made(n) | Linked::TempChecked(n) => {
+            Linked::Made(n) => {
                 made += n;
                 control().unified.links_queue_made += 1;
             }

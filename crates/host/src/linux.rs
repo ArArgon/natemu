@@ -1683,7 +1683,7 @@ impl Prepared {
                 eprintln!("natemu-unified vcpu {v} {}", crate::execution::unified_json(&c.unified));
                 let t = &c.tier0_stats;
                 let area = backing.vcpu(v);
-                if let Some(json) = crate::execution::tier0_json(area, t) {
+                if let Some(json) = crate::execution::tier0_json(area, t, c.t0_resets) {
                     let workers = backing
                         .workers
                         .lock()

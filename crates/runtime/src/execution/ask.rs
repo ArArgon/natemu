@@ -179,7 +179,6 @@ pub(crate) fn promote(s: &mut State, tier0_id: u32, rip: u64) {
         }
         cache::bypass_tier0_prologue_id(tier0_id);
         cache::invalidate_tier0_l2(rip, context, tier0_id);
-        cache::upgrade_tier0_callers(tier0_id, tier1_id);
         let walk = page_record::answer_peek(s, page0).map_or(0, |(_, f)| leaves(s, [f, cache::WALK_GLOBAL]));
         if admit(s, tier1_id, rip, s.generation, false) == cache::Admit::Yes && !at_breakpoint(&s.cpu, rip) {
             cache::select_l1(context);
@@ -536,7 +535,6 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), (usize, bool)> {
             cache::clear_promoting_id(origin_id);
             cache::bypass_tier0_prologue_id(origin_id);
             cache::invalidate_tier0_l2(c.rip, c.context, origin_id);
-            cache::upgrade_tier0_callers(origin_id, existing_t1);
         }
         let existing_blk = cache::block_by_id(existing_t1);
         if same_ctx_slot
@@ -648,7 +646,6 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), (usize, bool)> {
                 cache::clear_promoting_id(origin_id);
                 cache::bypass_tier0_prologue_id(origin_id);
                 cache::invalidate_tier0_l2(c.rip, c.context, origin_id);
-                cache::upgrade_tier0_callers(origin_id, enter_id);
             }
             if current_slot_epoch() == c.slot_epoch
                 && s.generation == c.generation

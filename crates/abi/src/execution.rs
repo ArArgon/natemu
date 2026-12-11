@@ -60,7 +60,7 @@ use crate::{
 /// probe and every slot index the resident and the host compute.
 /// 64: private dirty-group bitmaps in [`cache::Control`] (`l1_dirty_any`, `l1_dirty`, `gtlb_dirty`) and `global_epoch`-tagged [`cache::LIN_GLOBAL`].
 /// 65: partition-wide Hyper-V synthetic MSRs (`cache::HV_MSRS`) in `GLOBAL_VA`.
-/// 66: per-vCPU private disposable Tier-0 arena (`PRIVATE_CODE_BYTES` = 16 MiB, `META_BYTES` = 32 MiB), direct `b DISPATCH` Tier-0 exits, and `t0_epoch`-tagged `tier0_rings`.
+/// 66: per-vCPU private disposable Tier-0 arena (`PRIVATE_CODE_BYTES` = 48 MiB, `META_BYTES` = 64 MiB), direct `b DISPATCH` Tier-0 exits, and `t0_epoch`-tagged `tier0_rings`.
 pub const MODE: u64 = 66;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
@@ -985,28 +985,28 @@ pub mod cache {
     pub const TAIL_WRITE_VA: u64 = CODE_WRITE_VA + TAIL as u64;
     /// The head's size: blocks are placed in the store, never in the private row.
     pub const HEAD_BYTES: usize = TAIL + TAIL_BYTES;
-    /// The private code row's backing: 2 MiB head (`HEAD_BYTES`) + 14 MiB per-vCPU private disposable Tier-0 code
+    /// The private code row's backing: 2 MiB head (`HEAD_BYTES`) + 46 MiB per-vCPU private disposable Tier-0 code
     /// (`CODE_VA + BLOCK .. CODE_VA + PRIVATE_CODE_BYTES`).
-    pub const PRIVATE_CODE_BYTES: usize = 16 * MIB;
+    pub const PRIVATE_CODE_BYTES: usize = 48 * MIB;
     const _: () = assert!(HEAD_BYTES <= BLOCK && PRIVATE_CODE_BYTES <= REGION_BYTES as usize);
     /// The largest block admitted; the code area holds at least one.
     pub const MAX_BLOCK_BYTES: usize = 32 * 1024;
     pub const META_VA: u64 = PRIVATE + 0x2800_0000;
     /// Private interpreter metadata sub-arena (`0..8 MiB`).
     pub const INTERP_META_BYTES: usize = 8 * MIB;
-    /// Per-vCPU private disposable Tier-0 block/site records (`8..28 MiB`, 16-byte aligned).
+    /// Per-vCPU private disposable Tier-0 block/site records (`8..56 MiB`, 16-byte aligned).
     pub const TIER0_META_OFFSET: usize = INTERP_META_BYTES;
-    pub const TIER0_META_BYTES: usize = 20 * MIB;
+    pub const TIER0_META_BYTES: usize = 48 * MIB;
     pub const TIER0_META_VA: u64 = META_VA + TIER0_META_OFFSET as u64;
-    /// Per-vCPU private 4-way set-associative Tier-0 L2 table (`28..30 MiB`, 32K sets * 4 ways * 16B, `t0_epoch`-tagged).
+    /// Per-vCPU private 4-way set-associative Tier-0 L2 table (`56..60 MiB`, 64K sets * 4 ways * 16B, `t0_epoch`-tagged).
     pub const TIER0_L2_OFFSET: usize = TIER0_META_OFFSET + TIER0_META_BYTES;
-    pub const TIER0_L2_BYTES: usize = 2 * MIB;
-    pub const TIER0_L2_SETS: usize = 1 << 15;
+    pub const TIER0_L2_BYTES: usize = 4 * MIB;
+    pub const TIER0_L2_SETS: usize = 1 << 16;
     pub const TIER0_L2_WAYS: usize = 4;
     pub const TIER0_L2_ENTRIES: usize = TIER0_L2_SETS * TIER0_L2_WAYS;
-    /// Per-vCPU monotonic `[code_off: u32, id: u32]` pairs (`30..32 MiB`) for O(log N) `block_at` over private Tier-0.
+    /// Per-vCPU monotonic `[code_off: u32, id: u32]` pairs (`60..64 MiB`) for O(log N) `block_at` over private Tier-0.
     pub const TIER0_PC_INDEX_OFFSET: usize = TIER0_L2_OFFSET + TIER0_L2_BYTES;
-    pub const TIER0_PC_INDEX_BYTES: usize = 2 * MIB;
+    pub const TIER0_PC_INDEX_BYTES: usize = 4 * MIB;
     pub const TIER0_PC_MAX: usize = TIER0_PC_INDEX_BYTES / 8;
     /// 28-bit `L1_ID_MASK` split: store record IDs stay `< ((2 * MAX_REGIONS * REGION_CODE) >> 4) = 0x0fc0_0000`;
     /// private Tier-0 IDs start at `TIER0_ID_BASE` and stay `< L1_ID_MASK`.
@@ -1014,8 +1014,8 @@ pub mod cache {
     pub const fn is_tier0_id(id: u32) -> bool {
         id >= TIER0_ID_BASE && id < L1_ID_MASK
     }
-    /// Private metadata arena (`32 MiB`: 8 MiB interp + 20 MiB Tier-0 records + 2 MiB Tier-0 L2 + 2 MiB Tier-0 PC index).
-    pub const META_BYTES: usize = 32 * MIB;
+    /// Private metadata arena (`64 MiB`: 8 MiB interp + 48 MiB Tier-0 records + 4 MiB Tier-0 L2 + 4 MiB Tier-0 PC index).
+    pub const META_BYTES: usize = 64 * MIB;
     pub const RECORD_ALIGN: u64 = 16;
     pub const FIRST_RECORD_OFFSET: u64 = 16;
     const _: () = assert!(

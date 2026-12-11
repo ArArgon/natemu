@@ -436,24 +436,6 @@ pub unsafe fn take_sync_promote(b_ptr: *mut Block) -> bool {
         != 0
 }
 
-/// Atomically records `encoded` into the first free (`0`) slot of `patch[0..4]`.
-/// Returns `true` iff `encoded` was already present or newly inserted, `false` if all 4 slots are occupied.
-#[inline(always)]
-pub unsafe fn try_record_tier0_patch(patch: *mut [u32; 4], encoded: u32) -> bool {
-    for i in 0..4 {
-        // SAFETY: `patch` points to an aligned `[u32; 4]` inside a live `Block`.
-        let cur = unsafe { (*patch)[i] };
-        if cur == encoded {
-            return true;
-        }
-        if cur == 0 {
-            unsafe { (*patch)[i] = encoded };
-            return true;
-        }
-    }
-    false
-}
-
 /// 64-bit mixing hash for `(rip, context)` into `TIER0_L2` (`TIER0_L2_SETS` sets, 4 ways/set).
 #[inline(always)]
 pub const fn tier0_l2_set(rip: u64, context: u64) -> usize {
@@ -474,27 +456,6 @@ pub const fn tier0_l2_unpack(word: u64) -> (u32, u32) {
     (word as u32, (word >> 32) as u32)
 }
 
-/// Packs `(source_t1_id, link_idx)` into private Tier-0 `Block::patch[0..4]` for promotion-time `Checked` -> direct upgrade.
-#[inline(always)]
-pub const fn encode_tier0_t1_caller(source_t1_id: u32, link_idx: usize) -> Option<u32> {
-    if source_t1_id == 0
-        || source_t1_id >= natemu_abi::execution::cache::TIER0_ID_BASE
-        || link_idx >= natemu_abi::execution::MAX_LINK_POINTS
-    {
-        return None;
-    }
-    Some((source_t1_id & 0x0fff_ffff) | ((link_idx as u32) << 28))
-}
-
-#[inline(always)]
-pub const fn decode_tier0_t1_caller(packed: u32) -> Option<(u32, usize)> {
-    if packed == 0 {
-        None
-    } else {
-        Some((packed & 0x0fff_ffff, (packed >> 28) as usize))
-    }
-}
-
 /// Binary searches monotonic `(code_off, id)` pairs in private `TIER0_PC_INDEX` for the record containing `code_off`.
 #[inline(always)]
 pub fn tier0_pc_index_lookup(pairs: &[[u32; 2]], code_off: u32) -> Option<u32> {
@@ -503,29 +464,6 @@ pub fn tier0_pc_index_lookup(pairs: &[[u32; 2]], code_off: u32) -> Option<u32> {
     }
     let idx = pairs.partition_point(|pair| pair[0] <= code_off);
     (idx > 0).then(|| pairs[idx - 1][1])
-}
-
-/// Returns `Some(expected_old_word)` when the `svc #LINK` slot word `cur` may be patched/upgraded
-/// (either fresh `SVC_LINK`, or an existing temporary `expected_checked` branch on a `Checked` -> direct
-/// promotion upgrade to a non-Tier-0 direct target).
-#[inline(always)]
-pub const fn can_upgrade_checked_word(
-    cur: u32,
-    expected_checked: Option<u32>,
-    upgrade_checked: bool,
-    direct: bool,
-    target_is_tier0: bool,
-) -> Option<u32> {
-    if cur == pic::SVC_LINK {
-        Some(pic::SVC_LINK)
-    } else if upgrade_checked && direct && !target_is_tier0 {
-        match expected_checked {
-            Some(b_chk) if cur == b_chk => Some(b_chk),
-            _ => None,
-        }
-    } else {
-        None
-    }
 }
 
 /// Verifies `gen_wrapped == 0`, no sampled/current generation equals `GEN_ROLLED`, and every active source page holds

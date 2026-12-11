@@ -1801,6 +1801,7 @@ struct K1Tier0 {
     blocks_system: u64,
     blocks_cross_page: u64,
     blocks_full: u64,
+    t0_resets: u64,
     promotes_triggered: u64,
     promotes_posted: u64,
     promotes_merged: u64,
@@ -1832,6 +1833,7 @@ impl K1Tier0 {
             | self.blocks_system
             | self.blocks_cross_page
             | self.blocks_full
+            | self.t0_resets
             | self.promotes_triggered
             | self.promotes_posted
             | self.promotes_merged
@@ -1852,7 +1854,7 @@ impl K1Tier0 {
         self.promotes_ring_lost = h.lost;
         self.fexc_compiles = h.fexc_compiles;
     }
-    fn from_stats(s: &cache::Tier0Stats) -> Self {
+    fn from_stats(s: &cache::Tier0Stats, t0_resets: u64) -> Self {
         let mark_ns = ticks_ns(s.mark_ticks);
         let decode_ns = ticks_ns(s.decode_ticks);
         let emit_ns = ticks_ns(s.emit_ticks);
@@ -1890,6 +1892,7 @@ impl K1Tier0 {
             blocks_system: s.blocks_system,
             blocks_cross_page: s.blocks_cross_page,
             blocks_full: s.blocks_full,
+            t0_resets,
             promotes_triggered: s.promotes_triggered,
             promotes_posted: s.promotes_posted,
             promotes_merged: 0,
@@ -1917,8 +1920,8 @@ impl K1Tier0 {
     }
 }
 /// [`K1Tier0`] as a single-line JSON string for `debug.run.counters`, or `None` while empty.
-pub fn tier0_json(area: Area, s: &cache::Tier0Stats) -> Option<String> {
-    let mut k = K1Tier0::from_stats(s);
+pub fn tier0_json(area: Area, s: &cache::Tier0Stats, t0_resets: u64) -> Option<String> {
+    let mut k = K1Tier0::from_stats(s, t0_resets);
     let h: natemu_abi::tier0_rings::Header =
         area.read_record(cache::LOOKUP_OFFSET + cache::TIER0_RINGS);
     k.populate_rings(&h);
@@ -2540,7 +2543,7 @@ impl K1 {
             block_at_oracle_checks: c.block_at_oracle_checks,
             block_at_oracle_mismatches: c.block_at_oracle_mismatches,
             unshareable_blocks: 0,
-            tier0: K1Tier0::from_stats(&c.tier0_stats),
+            tier0: K1Tier0::from_stats(&c.tier0_stats, c.t0_resets),
             unified: K1Unified::from(&c.unified),
         }
     }
@@ -15290,11 +15293,9 @@ mod tests {
     #[test]
     fn big_arch_private_tier0_ids_l2_pc_index_and_rings() {
         use super::runtime_cache_s1::{
-            can_upgrade_checked_word, decode_tier0_t1_caller, encode_tier0_t1_caller,
             tier0_l2_pack, tier0_l2_set, tier0_l2_unpack, tier0_pc_index_lookup,
-            try_record_tier0_patch,
         };
-        use natemu_abi::{pic, tier0_rings};
+        use natemu_abi::tier0_rings;
 
         assert_eq!(tier0_rings::REQUESTS, 2048);
         assert_eq!(tier0_rings::COMPLETIONS, 4096);
@@ -15310,19 +15311,6 @@ mod tests {
         let packed_slot = tier0_l2_pack(cache::TIER0_ID_BASE + 7, 42);
         assert_eq!(tier0_l2_unpack(packed_slot), (cache::TIER0_ID_BASE + 7, 42));
 
-        let enc = encode_tier0_t1_caller(1234, 3).expect("valid T1 caller");
-        assert_eq!(decode_tier0_t1_caller(enc), Some((1234, 3)));
-        assert_eq!(encode_tier0_t1_caller(1234, natemu_abi::execution::MAX_LINK_POINTS), None);
-        assert_eq!(decode_tier0_t1_caller(0), None);
-        assert_eq!(encode_tier0_t1_caller(0, 0), None);
-        assert_eq!(encode_tier0_t1_caller(cache::TIER0_ID_BASE, 0), None);
-
-        let mut t0 = test_block(0x40_1000, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
-        t0.flags = cache::TIER0;
-        assert!(unsafe { try_record_tier0_patch(&raw mut t0.patch, enc) });
-        assert!(unsafe { try_record_tier0_patch(&raw mut t0.patch, enc) });
-        assert_eq!(t0.patch, [enc, 0, 0, 0]);
-
         let index = [
             [0x20_0000, cache::TIER0_ID_BASE + 1],
             [0x20_0100, cache::TIER0_ID_BASE + 2],
@@ -15333,20 +15321,6 @@ mod tests {
         assert_eq!(tier0_pc_index_lookup(&index, 0x20_0080), Some(cache::TIER0_ID_BASE + 1));
         assert_eq!(tier0_pc_index_lookup(&index, 0x20_0100), Some(cache::TIER0_ID_BASE + 2));
         assert_eq!(tier0_pc_index_lookup(&index, 0x20_0500), Some(cache::TIER0_ID_BASE + 3));
-
-        let b_chk = 0x1400_0042u32;
-        assert_eq!(
-            can_upgrade_checked_word(pic::SVC_LINK, Some(b_chk), false, false, true),
-            Some(pic::SVC_LINK)
-        );
-        assert_eq!(
-            can_upgrade_checked_word(b_chk, Some(b_chk), true, true, false),
-            Some(b_chk)
-        );
-        assert_eq!(
-            can_upgrade_checked_word(b_chk, Some(b_chk), true, true, true),
-            None
-        );
     }
 
     #[cfg(feature = "testing")]

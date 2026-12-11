@@ -292,6 +292,7 @@ fn lookup_with_walks(
     context: u64,
     walks: &mut WalkCache,
     count_remap: bool,
+    allow_tier0: bool,
 ) -> Option<(&'static Block, u32)> {
     #[cfg(feature = "page-study")]
     let run_lookup = match walks.peek_first_study(s, rip) {
@@ -326,8 +327,12 @@ fn lookup_with_walks(
     if found.is_some() {
         return found;
     }
-    cache::lookup_tier0(rip, context, gpa0, |va| walks.reval_second(s, va).ok())
-        .map(|b| (b, leaves(s, [flags0, cache::WALK_GLOBAL])))
+    if allow_tier0 {
+        cache::lookup_tier0(rip, context, gpa0, |va| walks.reval_second(s, va).ok())
+            .map(|b| (b, leaves(s, [flags0, cache::WALK_GLOBAL])))
+    } else {
+        None
+    }
 }
 /// The block for `s.cpu.rip`: from the cache (L2; L1 was probed by the fast dispatcher), else asks the host for it and
 /// places it. Pending invalidations are taken first, and again after placing. A write that raced the block's fetch (a
@@ -341,7 +346,7 @@ fn lookup_with_walks(
 /// may be for a later RIP than the one asked for).
 #[inline(always)]
 unsafe fn find(s: &mut State) -> Option<(&'static Block, u32)> {
-    unsafe { find_from(s, false, None) }
+    unsafe { find_from(s, false, None, true) }
 }
 /// S4a forward progress (D14, 5.2's open question): a guest instruction's lookup gets one store reclamation, its own or
 /// a peer's. A full store asks for the VM-wide barrier and reclaims (preclaiming a chunk for this vCPU when it leads);
@@ -391,6 +396,7 @@ unsafe fn find_from(
     s: &mut State,
     after_system: bool,
     mut carry_walks: Option<(u64, u64, u64, u64, u64, u64, WalkCache)>,
+    allow_tier0: bool,
 ) -> Option<(&'static Block, u32)> {
     let mut full_retries: u32 = 0;
     #[cfg(feature = "perf")]
@@ -488,7 +494,7 @@ unsafe fn find_from(
         let found = if s.cpu.rip == s.stop_at {
             None
         } else {
-            lookup_with_walks(s, s.cpu.rip, context, &mut walks, true)
+            lookup_with_walks(s, s.cpu.rip, context, &mut walks, true, allow_tier0)
         };
         crate::perf::leave(p);
         let (block, block_walked) = match found {
@@ -514,18 +520,22 @@ unsafe fn find_from(
             }
             Some(pair) => {
                 s.l2_hits += 1;
+                if !allow_tier0 && pair.0.flags & cache::TIER0 == 0 {
+                    cache::invalidate_tier0_l2_by_rip(s.cpu.rip, context);
+                }
                 pair
             }
             None => {
                 let outcome = if s.cpu.rip == s.stop_at {
                     ReuseOutcome::Ask(unsafe { request_with_walks(s, REQUEST_TRANSLATE, &mut walks) })
                 } else {
-                    unsafe { reused(s, context, missed, &mut walks) }
+                    unsafe { reused(s, context, missed, &mut walks, allow_tier0) }
                 };
                 match outcome {
                     ReuseOutcome::Ready(copy) => {
                         let copy_id = cache::id_of(copy);
                         let shared = copy.flags & cache::TRANSLATION != 0;
+                        let is_tier0 = copy.flags & cache::TIER0 != 0;
                         if shared && !entered_shared(s, copy_id, missed) {
                             return None;
                         }
@@ -553,6 +563,9 @@ unsafe fn find_from(
                                     cache::note_checked(cache::block_by_id(copy_id), s.cpu.rip);
                                 }
                             }
+                        }
+                        if !is_tier0 {
+                            cache::invalidate_tier0_l2_by_rip(s.cpu.rip, context);
                         }
                         (cache::block_by_id(copy_id), walked(s))
                     }
@@ -613,7 +626,12 @@ unsafe fn find_from(
                             halt(s, stop::REUSE_MISMATCH)
                         }
                         match outcome {
-                            cache::PlaceOutcome::Ready(block) => (block, block_walked),
+                            cache::PlaceOutcome::Ready(block) => {
+                                if block.flags & cache::TIER0 == 0 {
+                                    cache::invalidate_tier0_l2_by_rip(s.cpu.rip, context);
+                                }
+                                (block, block_walked)
+                            }
                             cache::PlaceOutcome::Stale | cache::PlaceOutcome::Flushed => return None,
                             cache::PlaceOutcome::TooBig => halt(s, stop::BAD_REPLY),
                             cache::PlaceOutcome::Full => {
@@ -985,7 +1003,7 @@ fn kept_system(s: &mut State, walks: &mut WalkCache) -> Option<System> {
     let found = if s.cpu.rip == s.stop_at {
         None
     } else {
-        lookup_with_walks(s, s.cpu.rip, context, walks, true).map(|(b, _)| b)
+        lookup_with_walks(s, s.cpu.rip, context, walks, true, false).map(|(b, _)| b)
     };
     let b = found.filter(|b| b.flags & cache::SYSTEM != 0)?;
     if s.plain_step != 0 {
@@ -1124,7 +1142,8 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
         s.links += cache::drain_links(s.generation);
         let generation = s.generation;
         // A target killed as it was placed is neither linked to nor entered: its instruction is stepped.
-        let Some((target, target_walked)) = find(&mut s) else {
+        let allow_tier0 = source.is_none();
+        let Some((target, target_walked)) = find_from(&mut s, false, None, allow_tier0) else {
             if source.is_some() {
                 s.stale_links += 1;
             }
@@ -1160,39 +1179,11 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
             && !(target.flags & cache::block_by_id(src).flags & cache::STI_FIRST != 0 && s.cpu.rip == here)
         {
             let p = crate::perf::enter(crate::perf::PATCH);
-            let promote_tgt = match cache::link(src, tgt, here, exit) {
-                cache::Linked::Made(n) => {
-                    s.links += n;
-                    false
-                }
-                cache::Linked::TempChecked(n) => {
-                    s.links += n;
-                    true
-                }
+            match cache::link(src, tgt, here, exit) {
+                cache::Linked::Made(n) => s.links += n,
                 // (U6: kept, and made at a later trip of any exit.)
-                cache::Linked::Deferred => {
-                    cache::queue_link(src, tgt, here, exit, s.generation);
-                    false
-                }
-                cache::Linked::None => {
-                    cache::block_by_id(src).flags & cache::TIER0 == 0
-                        && cache::tier0_promotable_id(tgt)
-                }
-                cache::Linked::Armed => false,
-            };
-            if promote_tgt {
-                let st = cache::state_acquire_id(tgt);
-                if st & cache::BLOCK_SYNC_PROMOTE != 0 {
-                    if st & cache::BLOCK_PROMOTING == 0 {
-                        crate::perf::leave(p);
-                        sync_promote_tier0(&mut s, tgt, exit);
-                        dispatch(&mut s)
-                    }
-                } else if st & cache::BLOCK_PROMOTING == 0 {
-                    crate::perf::leave(p);
-                    tier0_request_promote(&mut s, tgt, exit);
-                    dispatch(&mut s)
-                }
+                cache::Linked::Deferred => cache::queue_link(src, tgt, here, exit, s.generation),
+                cache::Linked::None | cache::Linked::Armed => {}
             }
             crate::perf::leave(p);
         } else {
@@ -1445,7 +1436,7 @@ unsafe fn resolve_fast_target(
         crate::perf::leave(p);
         return None;
     };
-    let (found, used_hits) = lookup_with_page_record(s, rip, context, gpa0, flags0, hit0, &mut unknown);
+    let (found, used_hits) = lookup_with_page_record(s, rip, context, gpa0, flags0, hit0, &mut unknown, true);
     crate::perf::leave(p);
     let Some((target, target_walked)) = found else {
         cache::control().remapped = remapped;
@@ -2129,7 +2120,7 @@ unsafe fn sys_commit(
     let found = if s.cpu.rip == s.stop_at {
         None
     } else {
-        match lookup_with_walks(s, s.cpu.rip, context, &mut walks, true) {
+        match lookup_with_walks(s, s.cpu.rip, context, &mut walks, true, true) {
             Some(hit) => Some(hit),
             None => shared_fast(s, s.cpu.rip, context, None, Some(&mut walks), None, &mut false),
         }
@@ -2254,6 +2245,7 @@ fn lookup_with_page_record(
     flags0: u32,
     hit0: bool,
     unknown: &mut bool,
+    allow_tier0: bool,
 ) -> (Option<(&'static Block, u32)>, u64) {
     let va1 = (rip & !4095).wrapping_add(4096);
     let va1_ok = natemu_abi::execution::canonical(va1) && !(cache::bits32(context) && va1 >> 32 != 0);
@@ -2310,7 +2302,7 @@ fn lookup_with_page_record(
                     used_hits += 1;
                 }
                 res
-            } else {
+            } else if allow_tier0 {
                 cache::lookup_tier0(rip, context, gpa0, |va| {
                     if !va1_ok || va != va1 {
                         return None;
@@ -2323,6 +2315,8 @@ fn lookup_with_page_record(
                     Some((g1, f1))
                 })
                 .map(|b| (b, leaves(s, [flags0, cache::WALK_GLOBAL])))
+            } else {
+                None
             }
         }
     };
@@ -2408,7 +2402,7 @@ unsafe fn miss_fast(frame_ptr: *mut NativeFrame) {
         crate::perf::leave(p);
         return decline_fast(fast_decline::UNKNOWN);
     };
-    let (found, used_hits) = lookup_with_page_record(s, rip, context, gpa0, flags0, hit0, &mut unknown);
+    let (found, used_hits) = lookup_with_page_record(s, rip, context, gpa0, flags0, hit0, &mut unknown, true);
     crate::perf::leave(p);
     let Some((target, target_walked)) = found else {
         // (A `No` the search passed over is counted again by the full path's walk.)
@@ -2645,9 +2639,12 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
     let (target, target_id, target_walked, from_l1, add_reval, add_page_hits) = match prefound {
         SysFastOutcome::SkipLinkFast | SysFastOutcome::None => return,
         SysFastOutcome::L1Hit { id, .. } => {
+            if area::is_tier0_id(id) {
+                return;
+            }
             let b = cache::block_by_id(id);
             if cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED) != cache::BLOCK_READY
-                || b.flags & (cache::DEAD | cache::SYSTEM | cache::STEP | cache::TAIL_FLAG | area::INTERPRETED) != 0
+                || b.flags & (cache::DEAD | cache::SYSTEM | cache::STEP | cache::TIER0 | cache::TAIL_FLAG | area::INTERPRETED) != 0
                 || b.context != context
                 || !cache::gens_live(b)
                 || (b.spec != 0 && !cache::spec_admits(b.spec, rip))
@@ -2679,7 +2676,7 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
             let (b, walked, add_reval, add_hits) = if cand.spec != 0 && !cache::spec_admits(cand.spec, rip) {
                 let p = crate::perf::enter(crate::perf::LOOKUP);
                 let mut unknown = false;
-                let (found, used_hits) = lookup_with_page_record(s, rip, context, gpa0, flags0, hit0, &mut unknown);
+                let (found, used_hits) = lookup_with_page_record(s, rip, context, gpa0, flags0, hit0, &mut unknown, false);
                 crate::perf::leave(p);
                 let Some((b, w)) = found else {
                     cache::control().remapped = remapped;
@@ -2694,7 +2691,8 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
                 (cand, w, true, u64::from(hit0) + u64::from(f1.is_some() && hit1))
             };
             if cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED) != cache::BLOCK_READY
-                || b.flags & (cache::SYSTEM | cache::STEP | cache::DEAD | cache::TAIL_FLAG | area::INTERPRETED) != 0
+                || b.flags & (cache::SYSTEM | cache::STEP | cache::DEAD | cache::TIER0 | cache::TAIL_FLAG | area::INTERPRETED) != 0
+                || area::is_tier0_id(cache::id_of(b))
                 || (b.flags & cache::STI_FIRST != 0 && s.cpu.rflags & RFLAGS_IF == 0 && events::held(s))
             {
                 cache::control().remapped = remapped;
@@ -2721,7 +2719,8 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
                 return;
             };
             if cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED) != cache::BLOCK_READY
-                || b.flags & (cache::SYSTEM | cache::STEP | cache::DEAD | cache::TAIL_FLAG | area::INTERPRETED) != 0
+                || b.flags & (cache::SYSTEM | cache::STEP | cache::DEAD | cache::TIER0 | cache::TAIL_FLAG | area::INTERPRETED) != 0
+                || area::is_tier0_id(cache::id_of(b))
                 || (b.flags & cache::STI_FIRST != 0 && s.cpu.rflags & RFLAGS_IF == 0 && events::held(s))
             {
                 cache::control().page_hits = prev_page_hits;
@@ -2950,7 +2949,7 @@ unsafe fn after_system(
     walks: Option<(u64, u64, u64, u64, u64, u64, WalkCache)>,
 ) -> ! {
     let mut s = unsafe { load() };
-    let found = unsafe { find_from(&mut s, true, walks) };
+    let found = unsafe { find_from(&mut s, true, walks, true) };
     // As `linker` counts them: a target killed as it was placed (stepped), or the exit's block gone meanwhile.
     if ran.is_some_and(|id| found.is_none() || s.generation != generation || cache::is_dead(cache::block_by_id(id))) {
         s.stale_links += 1;
@@ -3310,6 +3309,7 @@ unsafe fn reused(
     context: u64,
     missed: u64,
     walks: &mut WalkCache,
+    allow_tier0: bool,
 ) -> ReuseOutcome {
     apply_first(s, true, walks);
     if s.generation != missed {
@@ -3485,7 +3485,7 @@ unsafe fn reused(
         cache::PlaceOutcome::TooBig => ReuseOutcome::TooBig,
     };
     if cache::control().tier0_k == u32::MAX {
-        if let Some(outcome) = unsafe { try_tier0(s, context, missed) } {
+        if allow_tier0 && let Some(outcome) = unsafe { try_tier0(s, context, missed) } {
             return outcome;
         }
         if let Some(placed) = unsafe { pooled(s, context, missed, walks) } {
@@ -3495,7 +3495,7 @@ unsafe fn reused(
         if let Some(placed) = unsafe { pooled(s, context, missed, walks) } {
             return place_outcome(placed);
         }
-        if let Some(outcome) = unsafe { try_tier0(s, context, missed) } {
+        if allow_tier0 && let Some(outcome) = unsafe { try_tier0(s, context, missed) } {
             return outcome;
         }
     }
@@ -5475,7 +5475,6 @@ unsafe fn sync_promote_tier0(s: &mut State, origin_id: u32, running_rip: u64) {
                         cache::clear_promoting_id(origin_id);
                         cache::bypass_tier0_prologue_id(origin_id);
                         cache::invalidate_tier0_l2(running_rip, context, origin_id);
-                        cache::upgrade_tier0_callers(origin_id, winner_id);
                     }
                     let sti_blocked = block.flags & cache::STI_FIRST != 0
                         && (s.cpu.mov_ss | s.sti_shadow != 0
