@@ -63,3 +63,5 @@ Pages not yet confirmed or retired; treat as unreviewed.
 ## Plans and specs
 New work's design specs and implementation plans go in `superpowers/specs/` and `superpowers/plans/` under `docs/` (created with the first one); they are
 retired (listed in retired.md) when the work lands.
+- [superpowers/specs/2026-12-10-el1-tier0-compiler-design.md](superpowers/specs/2026-12-10-el1-tier0-compiler-design.md): EL1 Tier-0 template compiler and asynchronous Tier-1 promotion design, not built.
+- [superpowers/plans/2026-12-10-el1-tier0-compiler-plan.md](superpowers/plans/2026-12-10-el1-tier0-compiler-plan.md): its prototype-first implementation plan.
