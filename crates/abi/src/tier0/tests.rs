@@ -1635,4 +1635,65 @@ mod arm64_exec {
         assert_eq!(st.gpr[5], 0x1111_2222_3333_edcc);
         assert_eq!(st.gpr[6], 0x4444_5555_6666_fe00);
     }
+
+    #[test]
+    fn bit_test_zero_disp_base_reg() {
+        // Zero-displacement `[reg]` (`compute_ea` returns `gpr(base)` instead of `SCR_ADDR`):
+        // both unlocked and `lock` forms with register and immediate bit indices must address `[reg]`,
+        // even when `SCR_ADDR` (`x20`) holds stale garbage beforehand.
+        let mut ram = HostRam::new(DATA, 8192);
+        let mut arena = ExecArena::new(32 * 1024);
+        let cfg = EmitConfig::EL1;
+
+        let b_mem = arena.stage(
+            CODE,
+            &[
+                // mov rdi, [rax] (sets SCR_ADDR? No, use add [rax], 0? Use non-zero disp [rax+8] or leave SCR_ADDR untouched)
+                0x48, 0x0f, 0xab, 0x2c, 0x24,       // bts [rsp], rbp
+                0x48, 0x0f, 0xa3, 0x04, 0x24,       // bt [rsp], rax
+                0x40, 0x0f, 0x92, 0xc5,             // setb bpl
+                0xf0, 0x48, 0x0f, 0xba, 0x2c, 0x24, 0x03, // lock bts qword ptr [rsp], 3
+                0x48, 0x0f, 0xba, 0x37, 0x05,       // btr qword ptr [rdi], 5
+            ],
+            &cfg,
+        );
+
+        let b_gs_test = arena.stage(
+            CODE,
+            &[
+                0x65, 0xf6, 0x05, 0x00, 0x01, 0x00, 0x00, 0xf0, // testb $0xf0, %gs:0x100(%rip)
+                0x0f, 0x95, 0xc0,                               // setne al
+            ],
+            &cfg,
+        );
+
+        arena.seal();
+        let mut fb = [0u8; 0x500];
+        let mut st = init_state_with_flags(2, &mut fb);
+        ram.write_u64(0x100, 0);
+        ram.write_u64(0x108, 0);
+        ram.write_u64(0x200, 0xffff);
+        st.gpr[4] = ram.va(0x100); // rsp -> [0x100..0x110]
+        st.gpr[7] = ram.va(0x200); // rdi
+        st.gpr[5] = 66;            // rbp = bit 66 (qword +8, bit 2)
+        st.gpr[0] = 66;            // rax = bit 66 (tests bit set above!)
+        arena.run(&b_mem, &mut st);
+        assert_eq!(ram.read_u64(0x100), 1 << 3);
+        assert_eq!(ram.read_u64(0x108), 1 << 2);
+        assert_eq!(st.gpr[5] & 0xff, 1);
+        assert_eq!(ram.read_u64(0x200), 0xffff & !(1 << 5));
+
+        // TEST [gs:disp(%rip)], imm8 regression: compute_ea must not clobber imm in SCR_T3
+        let gs_base = ram.va(0x300).wrapping_sub(CODE + 8 + 0x100);
+        ram.write_u64(0x300, 0x10);
+        let mut st = init_state_with_flags(2, &mut fb);
+        fb[frame::GS_BASE as usize..frame::GS_BASE as usize + 8].copy_from_slice(&gs_base.to_le_bytes());
+        arena.run(&b_gs_test, &mut st);
+        assert_eq!(st.gpr[0] & 0xff, 1);
+        ram.write_u64(0x300, 0x0f);
+        let mut st = init_state_with_flags(2, &mut fb);
+        fb[frame::GS_BASE as usize..frame::GS_BASE as usize + 8].copy_from_slice(&gs_base.to_le_bytes());
+        arena.run(&b_gs_test, &mut st);
+        assert_eq!(st.gpr[0] & 0xff, 0);
+    }
 }

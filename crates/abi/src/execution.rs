@@ -2391,6 +2391,53 @@ pub mod cache {
         pub tier0_test: u32,
         /// EL1 Tier-0 synchronous promotion wait (`debug.translation.tier0_wait`; 0: async, 1: wait at promote). Appended.
         pub tier0_wait: u64,
+        /// Tier-0 linear chunk start offset (`u64::MAX` when unset). Appended.
+        pub store_tier0_chunk: u64,
+        /// Tier-0 next write offset inside `store_tier0_chunk`. Appended.
+        pub store_tier0_used: u64,
+        /// Tier-0 chunk end offset inside `store_tier0_chunk`. Appended.
+        pub store_tier0_end: u64,
+        /// EL1 Tier-0 compile counts, stage timings (`cntvct_el0` ticks), and fallback histogram. Appended.
+        pub tier0_stats: Tier0Stats,
+    }
+    /// EL1 Tier-0 compiler counters, stage timings (raw `cntvct_el0` ticks), and fallback `stop_index` histogram.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Tier0Stats {
+        pub blocks_compiled: u64,
+        pub blocks_cut: u64,
+        pub blocks_system: u64,
+        pub blocks_cross_page: u64,
+        pub blocks_full: u64,
+        pub code_bytes: u64,
+        pub guest_bytes: u64,
+        pub guest_insns: u64,
+        pub mark_ticks: u64,
+        pub decode_ticks: u64,
+        pub emit_ticks: u64,
+        pub icache_ticks: u64,
+        pub publish_ticks: u64,
+        pub stop_index: [u64; 512],
+    }
+    impl Default for Tier0Stats {
+        fn default() -> Self {
+            Self {
+                blocks_compiled: 0,
+                blocks_cut: 0,
+                blocks_system: 0,
+                blocks_cross_page: 0,
+                blocks_full: 0,
+                code_bytes: 0,
+                guest_bytes: 0,
+                guest_insns: 0,
+                mark_ticks: 0,
+                decode_ticks: 0,
+                emit_ticks: 0,
+                icache_ticks: 0,
+                publish_ticks: 0,
+                stop_index: [0; 512],
+            }
+        }
     }
     /// Non-PCID (`CR4.PCIDE == 0`) slot validation counters ([`Control::root_cache_stats`]).
     pub mod root_cache_stat {
@@ -3153,6 +3200,10 @@ pub mod cache {
     pub const BLOCK_READY: u32 = 1 << 0;
     pub const BLOCK_DEAD: u32 = 1 << 1;
     pub const BLOCK_UNSHAREABLE: u32 = 1 << 2;
+    /// EL1 Tier-0 block has been superseded in L2 by a promoted Tier-1 block.
+    pub const BLOCK_SUPERSEDED: u32 = 1 << 3;
+    /// EL1 Tier-0 block cannot be promoted (or promotion skipped/failed); do not re-attempt.
+    pub const BLOCK_NO_PROMOTE: u32 = 1 << 4;
     /// `Block::flags`: invalidated (a source page was written): out of L1 and L2, no link into or out of it, never run
     /// again; its space is reclaimed at the next flush.
     pub const DEAD: u32 = 1;
@@ -3216,7 +3267,10 @@ pub mod cache {
     /// it enters the block only if the code TLB holds the block's page and frame ([`ctlb_entry`]), so they outlive CR3 loads.
     /// (Bits 16-23 hold the relocations' count, [`RELOCS_SHIFT`].)
     pub const GUARDED: u32 = 1 << 24;
+    /// EL1 Tier-0 compiled block: placed linearly in the dedicated Tier-0 chunk stream (`hot_size = 0`).
+    pub const TIER0: u32 = 1 << 26;
     const _: () = assert!(TAIL_FLAG & (GUARDED | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0);
+    const _: () = assert!(TIER0 & (TAIL_FLAG | GUARDED | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0);
     /// The guard stub's bytes (12 words), before a [`GUARDED`] block's code, keeping it 16-byte aligned.
     pub const GUARD_LEAD: u32 = 64;
     /// Bytes before a position-independent block's `code`: three words left zero (`udf`) and the `and`, keeping FEX's
@@ -3246,6 +3300,15 @@ pub mod cache {
         /// already in the guest-state page).
         pub fn entry(&self) -> u64 {
             self.entry_at(CODE_VA)
+        }
+        /// Its guest-instruction body entry in executable code base `base`: equal to [`Self::entry_at`] for Tier-1
+        /// blocks and Tier-0 blocks without a counter prologue, skipping any counter prologue when active.
+        pub fn body_entry_at(&self, base: u64) -> u64 {
+            self.entry_at(base)
+        }
+        /// Its guest-instruction body entry in the private executable alias.
+        pub fn body_entry(&self) -> u64 {
+            self.body_entry_at(CODE_VA)
         }
         /// Where an entry with x0 = its RIP enters in executable code base `base`.
         pub fn full_entry_at(&self, base: u64) -> u64 {
@@ -7588,7 +7651,7 @@ mod tests {
         assert!((META_BYTES >> 4) < L1_GLOBAL as usize);
         assert_eq!(core::mem::size_of::<Block>() % 16, 0);
         assert_eq!(
-            BLOCK_UNUSED_FLAGS & (DEAD | STEP | SYSTEM | RELOCATABLE | STI_FIRST | PIC | UNSHAREABLE | TRANSLATION | INSTANCE | INTERPRETED | GUARDED | TAIL_FLAG),
+            BLOCK_UNUSED_FLAGS & (DEAD | STEP | SYSTEM | RELOCATABLE | STI_FIRST | PIC | UNSHAREABLE | TRANSLATION | INSTANCE | INTERPRETED | GUARDED | TAIL_FLAG | TIER0),
             0
         );
         // The data tables: two words (the RIP, the address to branch to) per slot, a set's two ways 32 bytes, one 2 MiB

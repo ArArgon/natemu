@@ -22,9 +22,11 @@ pub use natemu_abi::execution::cache::{
     FLUSH, GUARDED, GUARD_LEAD, HV_TLB, INSTANCE, LEAF_DIRTY, MAX_VCPUS, PAGES, PIC,
     PIC_LEAD, PIC_TEST_AND, PIC_TEST_BODY, PIC_TEST_FORGE, PIC_TEST_FORGE_HALF,
     PIC_TEST_FORGE_NONCANONICAL, PIC_TEST_STR, PIC_TEST_SVC, RELOCATABLE, REUSE_CHECK, REUSE_OFF,
-    SHADOWS, STEP, DROPS, DROP_SLOTS, STI_FIRST, SYSTEM, TAIL_FLAG, TRANSLATION, UNSHAREABLE,
-    WALK_GLOBAL, WALK_LARGE, head_pc, is_dispatch_pc, store,
+    SHADOWS, STEP, DROPS, DROP_SLOTS, STI_FIRST, SYSTEM, TAIL_FLAG, TIER0, TRANSLATION,
+    UNSHAREABLE, WALK_GLOBAL, WALK_LARGE, head_pc, is_dispatch_pc, store,
 };
+#[allow(unused_imports)]
+pub use natemu_abi::execution::cache::{BLOCK_NO_PROMOTE, BLOCK_SUPERSEDED};
 use core::sync::atomic::Ordering::{Acquire, Release};
 use natemu_abi::execution::cache::{MAX_RELOCS, RELOCS_SHIFT};
 use natemu_abi::execution::{
@@ -365,6 +367,13 @@ pub fn synced_enter() {
 fn synced_away() {
     synced_own().store(u64::MAX, SeqCst);
 }
+/// Raw virtual-counter read (without ISB) for lightweight EL1 Tier-0 stage timing.
+#[inline(always)]
+pub(crate) fn tier0_tick() -> u64 {
+    let t: u64;
+    unsafe { asm!("mrs {t}, cntvct_el0", t = out(reg) t, options(nomem, nostack, preserves_flags)) };
+    t
+}
 /// U3: the counter, read after a context synchronization: a block's `stamp` once its code is synchronized.
 fn stamp_now() -> u64 {
     let t: u64;
@@ -451,7 +460,7 @@ fn limited(rip: u64, bytes: u32) -> bool {
 }
 /// U6: whether any vCPU has published a limit at all (a link into position-independent code is taken at addresses
 /// the linker cannot list, so one limit anywhere holds it off).
-fn any_limit() -> bool {
+pub(crate) fn any_limit() -> bool {
     let vcpus = unsafe { (&raw const (*(STATE_VA as *const State)).vcpus).read_volatile() as usize }.min(MAX_VCPUS);
     (0..vcpus).any(|v| {
         (0..area::store::LIMITS).any(|k| limit_words(v, k)[0].load(SeqCst) < limit_words(v, k)[1].load(SeqCst))
@@ -786,10 +795,15 @@ pub fn reset() {
     let (had_store_work, clear_pc_hints, now) = {
         let c = control();
         // (Code: the store's allocator's cursor, so the peak spans its reclamations.)
-        for (p, used) in c.peak.iter_mut().zip([c.store_code_used, c.meta_used]) {
+        for (p, used) in c
+            .peak
+            .iter_mut()
+            .zip([c.store_code_used.max(c.store_tier0_used), c.meta_used])
+        {
             *p = (*p).max(used);
         }
         let had_store_work = c.store_code_chunk != u64::MAX
+            || c.store_tier0_chunk != u64::MAX
             || c.sys_rec_chunks_used != 0
             || c.l1_arena_used != 0;
         c.meta_used = area::FIRST_RECORD_OFFSET;
@@ -797,6 +811,9 @@ pub fn reset() {
         c.store_code_chunk = u64::MAX;
         c.store_code_used = 0;
         c.store_code_end = 0;
+        c.store_tier0_chunk = u64::MAX;
+        c.store_tier0_used = 0;
+        c.store_tier0_end = 0;
         c.store_seg = area::SegFill::default();
         c.store_rec_used = 0;
         c.store_rec_end = 0;
@@ -1052,6 +1069,7 @@ pub fn fill_head(dispatcher: &[u8]) -> bool {
         let c = control();
         c.store_row_end = c.store_regions * area::REGION_BYTES;
         c.store_code_chunk = u64::MAX;
+        c.store_tier0_chunk = u64::MAX;
     }
     unsafe {
         copy_record(
@@ -2282,7 +2300,7 @@ struct StoreCodeClaim {
     next_seg: area::SegFill,
     chunk_idx: usize,
 }
-fn claim_code_chunk() -> Option<(usize, u64, u64)> {
+fn claim_chunk_raw() -> Option<(usize, u64, u64)> {
     let h = store_header();
     let epoch = store_epoch();
     let byte_cap = if control().region_cap >= area::MIN_REGION_CAP {
@@ -2328,15 +2346,72 @@ fn claim_code_chunk() -> Option<(usize, u64, u64)> {
                 } else {
                     row_start
                 };
-                let c = control();
-                c.store_code_chunk = idx as u64;
-                c.store_code_used = start;
-                c.store_code_end = row_end;
-                c.store_seg.reset(start);
                 return Some((idx, start, row_end));
             }
         }
     }
+}
+fn claim_code_chunk() -> Option<(usize, u64, u64)> {
+    let (idx, start, row_end) = claim_chunk_raw()?;
+    let c = control();
+    c.store_code_chunk = idx as u64;
+    c.store_code_used = start;
+    c.store_code_end = row_end;
+    c.store_seg.reset(start);
+    Some((idx, start, row_end))
+}
+fn claim_tier0_chunk() -> Option<(usize, u64, u64)> {
+    let (idx, start, row_end) = claim_chunk_raw()?;
+    let c = control();
+    c.store_tier0_chunk = idx as u64;
+    c.store_tier0_used = start;
+    c.store_tier0_end = row_end;
+    Some((idx, start, row_end))
+}
+#[derive(Clone, Copy)]
+struct StoreTier0Claim {
+    start: u64,
+    code: u64,
+    code_end: u64,
+    chunk_idx: usize,
+}
+fn tier0_claim_in_current(total: u64, lead: u32) -> Option<StoreTier0Claim> {
+    let c = control();
+    if c.store_tier0_chunk == u64::MAX {
+        return None;
+    }
+    let idx = c.store_tier0_chunk as usize;
+    let ct = store_chunk_table(idx);
+    let count = unsafe { AtomicU32::from_ptr((&raw const (*ct).count).cast_mut()) }.load(Acquire) as usize;
+    if count >= area::store::CHUNK_MAX_RECORDS {
+        return None;
+    }
+    let start = c.store_tier0_used.next_multiple_of(16);
+    let code_end = start + total;
+    (code_end <= c.store_tier0_end).then_some(StoreTier0Claim {
+        start,
+        code: start + u64::from(lead),
+        code_end,
+        chunk_idx: idx,
+    })
+}
+fn reserve_store_tier0(size: u64, lead: u32) -> Option<StoreTier0Claim> {
+    let total = size + u64::from(lead);
+    if let Some(claim) = tier0_claim_in_current(total, lead) {
+        return Some(claim);
+    }
+    if claim_tier0_chunk().is_none() {
+        control().full[0] += 1;
+        control().reset_cause = 1;
+        return None;
+    }
+    if let Some(claim) = tier0_claim_in_current(total, lead) {
+        return Some(claim);
+    }
+    let c = control();
+    c.full[0] += 1;
+    c.reset_cause = 1;
+    None
 }
 fn claim_record_chunk() -> Option<(u64, u64)> {
     let h = store_header();
@@ -2449,8 +2524,22 @@ pub(crate) fn fits_empty_store_system() -> bool {
     crate::cache_s1::fits_empty_store_system_in(h.record_limit, h.l2_limit, h.l2_window)
 }
 
+fn commit_code_chunk_record(chunk_idx: usize, new_id: u32, rec_end: u64) {
+    record_oracle_id(new_id);
+    let ct = store_chunk_table_ptr(chunk_idx);
+    unsafe {
+        let k = AtomicU32::from_ptr(&raw mut (*ct).count).load(Acquire) as usize;
+        (*ct).records[k] = new_id;
+        AtomicU32::from_ptr(&raw mut (*ct).count).store((k + 1) as u32, Release);
+    }
+    let c = control();
+    c.store_rec_used = rec_end;
+    c.last_placed_id = new_id;
+}
+
 enum StoreCommit {
     Code { claim: StoreCodeClaim, hot_end: Option<u64>, rec_end: u64 },
+    Tier0 { claim: StoreTier0Claim, rec_end: u64 },
     System { rec_end: u64 },
 }
 
@@ -2492,21 +2581,17 @@ fn publish(
         drain_epoch,
         || match commit {
             StoreCommit::Code { claim, hot_end, rec_end } => {
-                record_oracle_id(new_id);
-                let ct = store_chunk_table_ptr(claim.chunk_idx);
-                unsafe {
-                    let k = AtomicU32::from_ptr(&raw mut (*ct).count).load(Acquire) as usize;
-                    (*ct).records[k] = new_id;
-                    AtomicU32::from_ptr(&raw mut (*ct).count).store((k + 1) as u32, Release);
-                }
+                commit_code_chunk_record(claim.chunk_idx, new_id, rec_end);
                 let c = control();
                 c.store_seg = claim.next_seg;
                 if let Some(hot) = hot_end {
                     c.store_seg.hot_used = hot;
                 }
                 c.store_code_used = claim.code_end;
-                c.store_rec_used = rec_end;
-                c.last_placed_id = new_id;
+            }
+            StoreCommit::Tier0 { claim, rec_end } => {
+                commit_code_chunk_record(claim.chunk_idx, new_id, rec_end);
+                control().store_tier0_used = claim.code_end;
             }
             StoreCommit::System { rec_end } => {
                 let c = control();
@@ -2717,6 +2802,109 @@ pub fn place(
         (id, rec_end, hot_end)
     };
     publish_and_prelink(id, placed_epoch, missed, StoreCommit::Code { claim, hot_end, rec_end }, host)
+}
+/// Places a resident-compiled EL1 Tier-0 block linearly into the dedicated Tier-0 chunk stream (`hot_size = 0`),
+/// relocates `dispatch_exit` and `relink_branch_off`, builds any guard stub, synchronizes I-cache, and runs R7 publication.
+#[allow(clippy::too_many_arguments)]
+pub fn place_tier0(
+    rip: u64,
+    code_bytes: &[u8],
+    sites_slice: &[Site],
+    links_slice: &[LinkPoint],
+    emitted: &natemu_abi::tier0::EmittedBlock,
+    context: u64,
+    source_gpa: [u64; 2],
+    fetch_gen: [u32; 2],
+    walked: u32,
+    placed_epoch: u64,
+    missed: u64,
+    host: &mut impl PlaceHost,
+    icache_ticks: &mut u64,
+    publish_ticks: &mut u64,
+) -> PlaceOutcome {
+    if placed_epoch != missed {
+        return PlaceOutcome::Flushed;
+    }
+    let size = emitted.code_len;
+    if code_bytes.len() != size as usize
+        || sites_slice.len() > u32::MAX as usize
+        || links_slice.len() > MAX_LINK_POINTS
+    {
+        return PlaceOutcome::TooBig;
+    }
+    let lead = guard_lead(rip, emitted.guest_bytes, context, source_gpa, walked);
+    let tail_bytes = core::mem::size_of_val(sites_slice);
+    let rec_need = (size_of::<Block>() + tail_bytes) as u64;
+    if !fits_empty_store_code(u64::from(size), lead, rec_need) {
+        return PlaceOutcome::TooBig;
+    }
+    let Some(claim) = reserve_store_tier0(u64::from(size), lead) else {
+        return PlaceOutcome::Full;
+    };
+    let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
+    links[..links_slice.len()].copy_from_slice(links_slice);
+    let record = Block {
+        spec: 0,
+        _pad_spec: 0,
+        stamp: 0,
+        adopters: 0,
+        _pad_adopters: 0,
+        rip,
+        context,
+        source_gpa,
+        code: claim.code as u32,
+        code_size: size,
+        sites_count: sites_slice.len() as u32,
+        guest_bytes: emitted.guest_bytes,
+        owner: vcpu() as u32,
+        flags: TIER0 | if lead != 0 { GUARDED } else { 0 },
+        dispatch_exit: emitted.dispatch_exit,
+        rep_exits: 0,
+        links,
+        shared: 0,
+        hot: 0,
+        hot_size: 0,
+        hot_body: 0,
+        patch: [0; MAX_LINK_POINTS],
+        state: area::BLOCK_UNREADY,
+        page_generations: [
+            fetch_gen[0],
+            if source_gpa[1] == u64::MAX { 0 } else { fetch_gen[1] },
+        ],
+    };
+    unsafe {
+        copy_record(
+            (code_write_va() + claim.code) as *mut u8,
+            code_bytes.as_ptr(),
+            size as usize,
+        );
+    }
+    relocate(claim.code, u64::from(emitted.dispatch_exit), dispatcher_for(context));
+    if emitted.relink_branch_off != 0 {
+        let at = claim.code + u64::from(emitted.relink_branch_off);
+        let ptr = (code_write_va() + at) as *mut u32;
+        debug_assert_eq!(unsafe { ptr.read() }, natemu_abi::execution::DISPATCH_PLACEHOLDER);
+        unsafe { ptr.write_volatile(branch(at, area::head_at(at, area::DISPATCH_MISS as u64))) };
+    }
+    write_guard(&record);
+    let t_ic0 = tier0_tick();
+    synchronize_code(
+        code_write_va() + claim.start,
+        exec_code_va() + claim.start,
+        (size + lead) as usize,
+    );
+    let t_ic1 = tier0_tick();
+    *icache_ticks = t_ic1.wrapping_sub(t_ic0);
+    let Some((id, rec_end)) = (unsafe {
+        file_unready_code(record, sites_slice.as_ptr().cast(), tail_bytes, 0)
+    }) else {
+        return PlaceOutcome::Full;
+    };
+    let t_pub0 = tier0_tick();
+    let out = publish_and_prelink(id, placed_epoch, missed, StoreCommit::Tier0 { claim, rec_end }, host);
+    let t_pub1 = tier0_tick();
+    *publish_ticks = t_pub1.wrapping_sub(t_pub0);
+    out
 }
 /// PIC study counter `k` ([`count`]).
 fn counted(k: usize) {
@@ -4776,6 +4964,27 @@ fn tail_block() -> &'static Block {
 /// from any word of `b` to its next exit and stops there, or enters the resident. Nothing of `b` is patched; the next
 /// tail overwrites the slot. `None` (no tail): a step block or tail, a record without code, active `store_test`, or a word
 /// with no moved form.
+/// Whether `offset` inside `b` (or its [`tail_origin`] when [`TAIL_FLAG`] is set) is Tier-0's `relink_stub` branch to
+/// [`area::DISPATCH_MISS`].
+pub fn is_tier0_relink_branch(b: &Block, offset: u64) -> bool {
+    if b.flags & TIER0 == 0 {
+        return false;
+    }
+    let orig = if b.flags & TAIL_FLAG != 0 { tail_origin(b) } else { b };
+    if offset < u64::from(natemu_abi::execution::ENTRY_OFFSET)
+        || offset + 4 > u64::from(orig.code_size)
+        || offset == u64::from(orig.dispatch_exit)
+        || orig
+            .links
+            .iter()
+            .filter(|p| p.offset != 0)
+            .any(|p| offset == u64::from(p.offset) || offset == svc_slot(orig, p))
+    {
+        return false;
+    }
+    let at = u64::from(orig.code) + offset;
+    word(at) == branch(at, area::head_at(at, area::DISPATCH_MISS as u64))
+}
 pub fn tail(b: &Block, all: bool) -> Option<&'static Block> {
     use natemu_abi::execution::cache::tail as count;
     if b.flags & (STEP | TAIL_FLAG | SYSTEM | INSTANCE) != 0
@@ -4799,6 +5008,7 @@ pub fn tail(b: &Block, all: bool) -> Option<&'static Block> {
     let stop = |o: u64| {
         points().any(|p| (all && u64::from(p.offset) == o) || svc_slot(b, p) == o)
             || (all && b.dispatch_exit != 0 && u64::from(b.dispatch_exit) == o)
+            || (all && is_tier0_relink_branch(b, o))
     };
     // (A word of the hot copy: the code word it stands for, a trampoline its exit word.)
     let map = |t: u64| {

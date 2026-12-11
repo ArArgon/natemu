@@ -1678,6 +1678,16 @@ impl Prepared {
                 // U6: the unified store's counters of this vCPU as the K1 report names them, for the guest benchmarks'
                 // records (`tools/bench/run.py` sums them over the vCPUs).
                 eprintln!("natemu-unified vcpu {v} {}", crate::execution::unified_json(&c.unified));
+                let t = &c.tier0_stats;
+                if t.blocks_compiled
+                    | t.blocks_cut
+                    | t.blocks_system
+                    | t.blocks_cross_page
+                    | t.blocks_full
+                    != 0
+                {
+                    eprintln!("natemu-tier0 vcpu {v} {}", crate::execution::tier0_json(t));
+                }
             }
         }
         if let Some(e) = supervision.error {

@@ -1775,9 +1775,94 @@ pub struct K1 {
     block_at_oracle_mismatches: u64,
     #[serde(skip_serializing_if = "u64_zero")]
     unshareable_blocks: u64,
+    #[serde(skip_serializing_if = "K1Tier0::is_empty")]
+    tier0: K1Tier0,
     /// U2/U3's counters (docs/restructure/u2-u3-impl.md section 6): every field always written, zeros included (the
     /// `u4-*` cases treat a missing field as skipped).
     unified: K1Unified,
+}
+/// EL1 Tier-0 template compiler counters and per-stage timings: absent while all counts are zero.
+#[derive(Debug, Default, serde::Serialize)]
+struct K1Tier0 {
+    blocks_compiled: u64,
+    blocks_cut: u64,
+    blocks_system: u64,
+    blocks_cross_page: u64,
+    blocks_full: u64,
+    code_bytes: u64,
+    guest_bytes: u64,
+    guest_insns: u64,
+    mark_ns: u64,
+    decode_ns: u64,
+    emit_ns: u64,
+    icache_ns: u64,
+    publish_ns: u64,
+    compile_us_per_block: f64,
+    top_stops: Vec<(String, u64)>,
+}
+impl K1Tier0 {
+    fn is_empty(&self) -> bool {
+        self.blocks_compiled
+            | self.blocks_cut
+            | self.blocks_system
+            | self.blocks_cross_page
+            | self.blocks_full
+            == 0
+    }
+    fn from_stats(s: &cache::Tier0Stats) -> Self {
+        let mark_ns = ticks_ns(s.mark_ticks);
+        let decode_ns = ticks_ns(s.decode_ticks);
+        let emit_ns = ticks_ns(s.emit_ticks);
+        let icache_ns = ticks_ns(s.icache_ticks);
+        let publish_ns = ticks_ns(s.publish_ticks);
+        let total_ns = mark_ns + decode_ns + emit_ns + icache_ns + publish_ns;
+        let compile_us_per_block = if s.blocks_compiled != 0 {
+            (total_ns as f64 / s.blocks_compiled as f64) / 1000.0
+        } else {
+            0.0
+        };
+        let mut stops: Vec<(usize, u64)> = s
+            .stop_index
+            .iter()
+            .enumerate()
+            .filter(|&(_, &n)| n != 0)
+            .map(|(i, &n)| (i, n))
+            .collect();
+        stops.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let top_stops = stops
+            .into_iter()
+            .take(16)
+            .map(|(idx, count)| {
+                let label = if idx < 256 {
+                    format!("{idx:02x}")
+                } else {
+                    format!("0f{:02x}", idx - 256)
+                };
+                (label, count)
+            })
+            .collect();
+        Self {
+            blocks_compiled: s.blocks_compiled,
+            blocks_cut: s.blocks_cut,
+            blocks_system: s.blocks_system,
+            blocks_cross_page: s.blocks_cross_page,
+            blocks_full: s.blocks_full,
+            code_bytes: s.code_bytes,
+            guest_bytes: s.guest_bytes,
+            guest_insns: s.guest_insns,
+            mark_ns,
+            decode_ns,
+            emit_ns,
+            icache_ns,
+            publish_ns,
+            compile_us_per_block,
+            top_stops,
+        }
+    }
+}
+/// [`cache::Tier0Stats`] as a single-line JSON string for `debug.run.counters`.
+pub fn tier0_json(s: &cache::Tier0Stats) -> String {
+    serde_json::to_string(&K1Tier0::from_stats(s)).expect("tier0 stats serialize")
 }
 /// [`cache::Unified`] by name.
 #[derive(Debug, serde::Serialize)]
@@ -2272,9 +2357,12 @@ impl K1 {
             flush_us: us(c.flush_ticks),
             full: c.full,
             segments: c.store_seg.stats,
-            used: [c.store_code_used, c.meta_used],
+            used: [c.store_code_used.max(c.store_tier0_used), c.meta_used],
             // (The store's code allocator's high-water mark across reclamations.)
-            peak: [c.peak[0].max(c.store_code_used), c.peak[1].max(c.meta_used)],
+            peak: [
+                c.peak[0].max(c.store_code_used.max(c.store_tier0_used)),
+                c.peak[1].max(c.meta_used),
+            ],
             capacity: [c.store_regions * cache::store::REGION_CODE, cache::META_BYTES as u64],
             reuse: K1Reuse {
                 copies: c.reuse_copies,
@@ -2365,7 +2453,10 @@ impl K1 {
                 .filter(|&(_, n)| n != 0)
                 .collect(),
             // (The region of the last byte placed: a fill point at a region's very end is still that region's.)
-            regions: [c.store_regions, cache::region(c.store_code_used.saturating_sub(1))],
+            regions: [
+                c.store_regions,
+                cache::region(c.store_code_used.max(c.store_tier0_used).saturating_sub(1)),
+            ],
             store: [c.store_regions, c.store_wrote, c.store_entries, c.store_foreign],
             ctr_el0: c.ctr_el0,
             r3_linker_traps: c.r3_linker_traps,
@@ -2389,6 +2480,7 @@ impl K1 {
             block_at_oracle_checks: c.block_at_oracle_checks,
             block_at_oracle_mismatches: c.block_at_oracle_mismatches,
             unshareable_blocks: 0,
+            tier0: K1Tier0::from_stats(&c.tier0_stats),
             unified: K1Unified::from(&c.unified),
         }
     }

@@ -2137,7 +2137,6 @@ impl<'a> Emitter<'a> {
             0 => {
                 // TEST r/m, imm
                 let imm = i.imm & size_mask(size);
-                self.code.load_u64(SCR_T3, imm)?;
                 let lhs = if i.mem() {
                     let ea = self.prepare_ea(i, size, next_rip, true, true)?;
                     self.emit_load_ea(
@@ -2157,6 +2156,7 @@ impl<'a> Emitter<'a> {
                 } else {
                     self.reg_or_tmp(SCR_T1, i.rm, size, i.rex, size < 4)?
                 };
+                self.code.load_u64(SCR_T3, imm)?;
                 self.emit_alu_compute(AluOp::And, size, lhs, SCR_T3, SCR_T2, fl)?;
             }
             2 => {
@@ -3253,9 +3253,13 @@ impl<'a> Emitter<'a> {
         let is_imm = i.op == 0x1ba;
 
         if i.mem() {
-            // Compute base EA into SCR_ADDR
-            self.compute_ea(i, next_rip, 0, true)?;
+            // Compute base EA (copying to `SCR_ADDR` when shifted by a register bit index).
+            let mut ea_base = self.compute_ea(i, next_rip, 0, true)?;
             if !is_imm {
+                if ea_base != SCR_ADDR {
+                    self.code.mov_reg(true, SCR_ADDR, ea_base)?;
+                    ea_base = SCR_ADDR;
+                }
                 let sh = bits.trailing_zeros() as u8;
                 let reg_r = gpr(i.reg);
                 match size {
@@ -3288,7 +3292,7 @@ impl<'a> Emitter<'a> {
                     2 => AtomicOp::Clr,
                     _ => AtomicOp::Eor,
                 };
-                let nat_off = self.code.ld_atomic_al(aop, size, SCR_T1, SCR_T2, SCR_ADDR)?;
+                let nat_off = self.code.ld_atomic_al(aop, size, SCR_T1, SCR_T2, ea_base)?;
                 self.push_site(Site {
                     native_offset: nat_off,
                     guest_offset: guest_off,
@@ -3300,7 +3304,7 @@ impl<'a> Emitter<'a> {
                     intent: crate::code_object::INTENT_WRITE,
                     rmw: RMW_NONE,
                     segment: seg,
-                    base_reg: SCR_ADDR,
+                    base_reg: ea_base,
                     index_reg: NO_REG,
                     extend: EXT_NONE,
                     shift: 0,
@@ -3329,7 +3333,7 @@ impl<'a> Emitter<'a> {
 
             // Unlocked BT / BTS / BTR / BTC [mem]
             let ea = EaMode::DirectImm {
-                base: SCR_ADDR,
+                base: ea_base,
                 imm: 0,
             };
             let writes = kind_op != 0;

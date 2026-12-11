@@ -1181,8 +1181,15 @@ fn shared_target_eligible(
     cpu: &natemu_abi::execution::Cpu,
 ) -> bool {
     source_flags & SHARED_TARGET_MASK != 0
+        && !cache::any_limit()
         && target.flags
-            & (SHARED_TARGET_MASK | cache::SYSTEM | cache::STEP | cache::DEAD | cache::TAIL_FLAG | area::INTERPRETED)
+            & (SHARED_TARGET_MASK
+                | cache::SYSTEM
+                | cache::STEP
+                | cache::DEAD
+                | cache::TAIL_FLAG
+                | cache::TIER0
+                | area::INTERPRETED)
             == 0
         && target.rip == rip
         && !cache::is_unshareable(target)
@@ -3413,6 +3420,9 @@ unsafe fn reused(
         unwalk(s);
         crate::perf::leave(p);
     }
+    if let Some(outcome) = unsafe { try_tier0(s, context, missed) } {
+        return outcome;
+    }
     match unsafe { pooled(s, context, missed, walks) } {
         Some(cache::PlaceOutcome::Ready(placed)) => ReuseOutcome::Ready(placed),
         Some(cache::PlaceOutcome::Stale) => ReuseOutcome::Stale,
@@ -3428,6 +3438,177 @@ unsafe fn reused(
                 }
             },
         ),
+    }
+}
+#[repr(C)]
+struct Tier0Scratch {
+    guest_buf: [u8; natemu_abi::tier0::MAX_GUEST_BYTES],
+    code_buf: [u8; 16384],
+    sites_buf: [Site; natemu_abi::tier0::MAX_SITES],
+    links_buf: [natemu_abi::execution::LinkPoint; natemu_abi::execution::MAX_LINK_POINTS],
+    live: [natemu_abi::tier0::liveness::FlagInfo; natemu_abi::tier0::MAX_INSNS],
+}
+const _: () = assert!(core::mem::size_of::<Tier0Scratch>() <= STAGING_BYTES);
+
+#[inline(never)]
+unsafe fn try_tier0(
+    s: &mut State,
+    context: u64,
+    missed: u64,
+) -> Option<ReuseOutcome> {
+    if cache::control().tier0_k == 0 {
+        return None;
+    }
+    let rip = s.cpu.rip;
+    let gpa0 = s.fetch[0];
+    if gpa0 == u64::MAX
+        || cache::bits32(context)
+        || s.cpu.code_mode() != Some(CodeMode::Bits64)
+        || !cache::guards_on()
+        || cache::control().reuse == cache::REUSE_OFF
+        || s.debug != 0
+        || s.cpu.rflags & (RFLAGS_TF | RFLAGS_RF) != 0
+        || s.cpu.dr[5] & DR7_ENABLES != 0
+        || s.cpu.alignment_check()
+        || s.cpu.cr0 & (1 << 30) != 0
+        || s.cpu.mov_ss != 0
+        || s.sti_shadow != 0
+        || s.mid_string != 0
+        || cache::control().uncached_count | cache::control().uncached_fence != 0
+        || rip == s.stop_at
+    {
+        return None;
+    }
+    let ram_page = guest_ram().range(gpa0, 4096)?;
+    if !mmio::ram(gpa0) {
+        return None;
+    }
+    let t_mark0 = cache::tier0_tick();
+    if !cache::marked(gpa0) {
+        cache::control().fetch_gen[0] = sample_fetch_gen(s, gpa0, false);
+        mark(s, gpa0);
+        split_wait(s, &[gpa0]);
+    }
+    unsafe { asm!("dmb ish", options(nostack)) };
+    let t_mark = cache::tier0_tick().wrapping_sub(t_mark0);
+    if s.generation != missed {
+        unwalk(s);
+        return Some(ReuseOutcome::Flushed);
+    }
+    if !cache::marked(gpa0) {
+        unwalk(s);
+        return Some(ReuseOutcome::Stale);
+    }
+    let page_off = (rip & 4095) as usize;
+    let avail = (4096 - page_off).min(natemu_abi::tier0::MAX_GUEST_BYTES);
+    let scratch = unsafe { &mut *(STAGING_VA as *mut Tier0Scratch) };
+    unsafe {
+        core::ptr::copy_nonoverlapping(ram_page.add(page_off), scratch.guest_buf.as_mut_ptr(), avail);
+    }
+    let cfg = natemu_abi::tier0::EmitConfig::default();
+
+    let t_dec0 = cache::tier0_tick();
+    let plan_res = natemu_abi::tier0::decode_block(rip, &scratch.guest_buf[..avail], &cfg);
+    let t_dec = cache::tier0_tick().wrapping_sub(t_dec0);
+    let plan = match plan_res {
+        Ok(p) => p,
+        Err(stop) => {
+            let stats = &mut cache::control().tier0_stats;
+            match stop.reason {
+                natemu_abi::tier0::StopReason::System => stats.blocks_system += 1,
+                natemu_abi::tier0::StopReason::CrossPage => stats.blocks_cross_page += 1,
+                _ => {
+                    stats.blocks_cut += 1;
+                    let idx = usize::from(stop.stop_index).min(stats.stop_index.len() - 1);
+                    stats.stop_index[idx] += 1;
+                }
+            }
+            return None;
+        }
+    };
+    let end = rip.saturating_add(u64::from(plan.guest_bytes).max(1));
+    let inside = |a: u64| a >= rip && a < end;
+    if inside(s.stop_at)
+        || (s.cpu.dr[5] & DR7_ENABLES != 0 && s.cpu.code_breakpoints().any(inside))
+        || cache::control()
+            .reuse_fences
+            .iter()
+            .any(|&[start, stop]| start < end && rip < stop)
+    {
+        return None;
+    }
+
+    let t_emit0 = cache::tier0_tick();
+    natemu_abi::tier0::liveness::analyze_block(
+        &plan.insns[..plan.count],
+        &mut scratch.live[..plan.count],
+    );
+    let emitted = match natemu_abi::tier0::emit::emit_block(
+        &plan,
+        &scratch.live[..plan.count],
+        &cfg,
+        &mut scratch.code_buf,
+        &mut scratch.sites_buf,
+        &mut scratch.links_buf,
+    ) {
+        Ok(e) => e,
+        Err(stop) => {
+            let stats = &mut cache::control().tier0_stats;
+            stats.blocks_cut += 1;
+            let idx = usize::from(stop.stop_index).min(stats.stop_index.len() - 1);
+            stats.stop_index[idx] += 1;
+            return None;
+        }
+    };
+    let t_emit = cache::tier0_tick().wrapping_sub(t_emit0);
+
+    s.source_gpa = [gpa0, u64::MAX];
+    let (fetch_gen, block_walked, placed_epoch) =
+        (cache::control().fetch_gen, walked(s), s.generation);
+    let (mut t_icache, mut t_publish) = (0u64, 0u64);
+    let out = cache::place_tier0(
+        rip,
+        &scratch.code_buf[..emitted.code_len as usize],
+        &scratch.sites_buf[..emitted.sites_len],
+        &scratch.links_buf[..emitted.links_len],
+        &emitted,
+        context,
+        s.source_gpa,
+        fetch_gen,
+        block_walked,
+        placed_epoch,
+        missed,
+        s,
+        &mut t_icache,
+        &mut t_publish,
+    );
+    match out {
+        cache::PlaceOutcome::Ready(placed) => {
+            let stats = &mut cache::control().tier0_stats;
+            stats.blocks_compiled += 1;
+            stats.code_bytes += u64::from(emitted.code_len);
+            stats.guest_bytes += u64::from(emitted.guest_bytes);
+            stats.guest_insns += u64::from(emitted.guest_insns);
+            stats.mark_ticks += t_mark;
+            stats.decode_ticks += t_dec;
+            stats.emit_ticks += t_emit;
+            stats.icache_ticks += t_icache;
+            stats.publish_ticks += t_publish;
+            Some(ReuseOutcome::Ready(placed))
+        }
+        cache::PlaceOutcome::Stale => {
+            unwalk(s);
+            Some(ReuseOutcome::Stale)
+        }
+        cache::PlaceOutcome::Flushed => {
+            unwalk(s);
+            Some(ReuseOutcome::Flushed)
+        }
+        cache::PlaceOutcome::Full => {
+            cache::control().tier0_stats.blocks_full += 1;
+            Some(ReuseOutcome::Full)
+        }
+        cache::PlaceOutcome::TooBig => None,
     }
 }
 fn unwalk(s: &mut State) {
@@ -5720,7 +5901,9 @@ fn exit_boundary(b: &Block, offset: u64, frame: &NativeFrame) -> Option<(u64, bo
             return Some((frame.x[0], rep));
         }
     }
-    (b.dispatch_exit != 0 && offset == u64::from(b.dispatch_exit)).then_some((frame.x[0], false))
+    ((b.dispatch_exit != 0 && offset == u64::from(b.dispatch_exit))
+        || cache::is_tier0_relink_branch(b, offset))
+        .then_some((frame.x[0], false))
 }
 /// A precise stop at a tail's exit: a [`STOP_WORD`] trap in the tail ([`cache::tail`]) at one of its exit words, from EL0.
 /// The state is the exit's (static registers, NZCV with CF inverted); RIP is [`exit_boundary`]'s. Drains and re-dispatches.
