@@ -1244,14 +1244,18 @@ fn bind_slot(t: usize, context: u64) {
     control().l1_slots[t] = k as u64;
 }
 /// Perf chunk 12: the head offset a computed exit of a block of `context` placed now branches to (in the head alias of
-/// its own region, [`area::head_at`]): the slot of the current table's context when that is `context` ([`select_l1`] ran
-/// for it), else the miss.
+/// its own region, [`area::head_at`]): the slot of `context` in the current table if bound there, else its VM-wide
+/// slot via [`vm_slot`] (unbound slots on a vCPU's head branch to `DISPATCH_MISS` until `select_l1` binds a table),
+/// else `DISPATCH_MISS` when all slots are full.
 pub fn dispatcher_for(context: u64) -> u64 {
     let c = control();
     let t = c.l1_table as usize;
     match c.l1_slots[t] as usize {
         k if k != 0 && c.l1_contexts[t] == context && c.slot_contexts[k] == context => slot_at(k),
-        _ => area::DISPATCH_MISS as u64,
+        _ => match vm_slot(context) {
+            0 => area::DISPATCH_MISS as u64,
+            k => slot_at(k),
+        },
     }
 }
 
