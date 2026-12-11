@@ -94,6 +94,12 @@ argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000", "python3", "t
 needs = { perf = true }
 smoke = true
 
+[suite.cases."tier0-wait-flush"]
+argv = ["tests/smp/run_slice3_vm.py", "tier0-wait-flush", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { debug.translation = { tier0_k = 16, tier0_wait = true } }
+needs = { cores = 2, perf = true }
+smoke = true
+
 # The capacity runners (docs/restructure/capacity.md).
 [[suite]]
 name = "capacity-selfcheck"

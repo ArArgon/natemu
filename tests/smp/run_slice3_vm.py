@@ -149,7 +149,7 @@ sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools' /
 sys.path.insert(0, str(ROOT / 'tools' / 'bench' / 'smp'))
 import ref, run_slice1_vm as vm, run_slice1_faults as faults, smp, model_smp, programs  # noqa: E402
 import qemucache, answers  # noqa: E402
-from testkit import program_harness  # noqa: E402
+from testkit import launch as tklaunch, program_harness  # noqa: E402
 qemucache.install(smp)      # reference runs of an unchanged image are served from disk (tests/lib/qemucache.py); k1 and pic import this too
 
 
@@ -278,7 +278,7 @@ def corpus_items(a):
     return items
 
 
-def run_groups(a, host, runtime, groups, judge_group):
+def run_groups(a, host, runtime, groups, judge_group, sets=()):
     """Runs every (label, text, extra) group (work directory: label), `a.parallel` at a time; judge_group(index, rc,
     out, err) -> entries."""
     entries = []
@@ -286,7 +286,7 @@ def run_groups(a, host, runtime, groups, judge_group):
         futures = [
             pool.submit(
                 driver, host, runtime, a.fexc, text, a.out / 'work' / label, extra,
-                launch=a.launch,
+                launch=a.launch, sets=sets(label) if callable(sets) else sets,
             )
             for i, (label, text, extra) in enumerate(groups)
         ]
@@ -391,8 +391,11 @@ def cmd_smp(a, host, runtime):
         outcome = 'fail' if diffs else 'match'
         stats = [{k: cpu['stats'][k] for k in ('blocks', 'requests', 'links', 'retries', 'linked', 'link_points')} for cpu in cpus]
         return [{**e, 'outcome': outcome, 'diffs': diffs, 'stats': stats}]
+    # `neg-race` / `neg-private` assert runtime `svc #LINK` counts on `LOCK NEG` lost-race exits; disable `prelink_placed`
+    # via `check_reuse` for those two programs so unvisited CAS-loss self-exits are not pre-linked on placement.
+    neg_sets = lambda label: tklaunch.sets({'debug.translation.check_reuse': True}) if label.startswith(('neg-race@', 'neg-private@')) else ()
     entries = run_groups(
-        a, host, runtime, groups, judge,
+        a, host, runtime, groups, judge, sets=neg_sets,
     )
     # The lost race below needs the CPUs' NEG loops to overlap; a host that deschedules all but one for the loop's few ms
     # misses it (3 of about 2,400 neg-race runs to Nov 17, all beside other heavy host work). A run without it repeats neg-race@N, up to
@@ -409,7 +412,8 @@ def cmd_smp(a, host, runtime):
             if raced(n): break
             order = [next(p for p in programs if p['name'] == f'neg-race@{n}')]
             entries += run_groups(a, host, runtime, [(f'neg-race@{n}-retry{retry}', smp_description(order[0]),
-                                                      [a.max_block] if a.max_block else [])], judge)
+                                                      [a.max_block] if a.max_block else [])], judge,
+                                  sets=tklaunch.sets({'debug.translation.check_reuse': True}))
     by = collections.defaultdict(collections.Counter)
     for e in entries: by[e['name']][e['outcome']] += 1
     for name, c in by.items(): print(f'{name}: {dict(c)}', flush=True)
@@ -2704,10 +2708,10 @@ def cmd_contain(a, host, runtime):
     report, failures, fresh_runs = {k: [] for k in ('tamper', 'unacked', 'compiler', 'stall', 'spin', 'legit', 'fresh')}, [], [0]
     wd = a.watchdog_ms
 
-    def run(label, text, extra, bound):
+    def run(label, text, extra, bound, sets=()):
         """One process, killed if it outlives its bound by SLACK seconds (a hang is then a diff, not a stuck harness)."""
         t = time.monotonic()
-        rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / label, extra, timeout=bound + SLACK, launch=a.launch)
+        rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / label, extra, timeout=bound + SLACK, launch=a.launch, sets=sets)
         return rc, out, err, time.monotonic() - t
 
     def teardown(n, err):
@@ -2782,10 +2786,12 @@ def cmd_contain(a, host, runtime):
 
     # 3: vCPU k's compile server dies mid-run (killed before its 51st request): the run fails at once (KILL_BOUND, far
     # below the peers' watchdogs) naming the cause; `--kill-reps R` repeats each case (a fresh process after the first only).
+    # `chain_section()` uses 1-exec cold blocks specifically to hit 50+ FEX requests, so Tier-0 must stay off here.
+    fex_only = tklaunch.sets({'debug.translation.tier0_k': 0})
     for k, rep in ((k, rep) for k in (1, 2, 3) for rep in range(a.kill_reps)):
         label = f'compiler-v{k}' + (f'-r{rep}' if rep else '')
         text = ''.join('cpu\n' + (chain_section() if w == k else LOOP) for w in range(4))
-        rc, out, err, secs = run(label, text, ['1', '--kill-compiler', 50, '--tamper-vcpu', k], 10)
+        rc, out, err, secs = run(label, text, ['1', '--kill-compiler', 50, '--tamper-vcpu', k], 10, sets=fex_only)
         diffs = [] if rc == 1 and out is None else [f'driver exit {rc}, want 1']
         if f'owner {k}: fexc --serve (pid' not in err or 'signal: 9' not in err: diffs.append(f'cause not named: {err.strip()[-300:]}')
         diffs += teardown(4, err) + ([f'took {secs:.1f} s (bound {KILL_BOUND} s)'] if secs > KILL_BOUND else [])
@@ -2801,7 +2807,7 @@ def cmd_contain(a, host, runtime):
     for k in (1, 2, 3):
         label = f'stall-v{k}'
         text = ''.join('cpu\n' + (chain_section() if w == k else LOOP) for w in range(4))
-        rc, out, err, secs = run(label, text, ['1', '--stall-compiler', 50, '--tamper-vcpu', k, '--compile-deadline-ms', cd], cd / 1000 + 5)
+        rc, out, err, secs = run(label, text, ['1', '--stall-compiler', 50, '--tamper-vcpu', k, '--compile-deadline-ms', cd], cd / 1000 + 5, sets=fex_only)
         diffs = [] if rc == 1 and out is None else [f'driver exit {rc}, want 1']
         if f'owner {k}: fexc --serve (pid' not in err or f'no reply within {cd / 1000:g}s' not in err or 'signal: 9' not in err:
             diffs.append(f'cause not named: {err.strip()[-300:]}')
@@ -2853,9 +2859,111 @@ def cmd_contain(a, host, runtime):
     return len(failures)
 
 
+def cmd_tier0_wait_flush(a, host, runtime):
+    """Store flush reclamation while vCPU 0 stops in svc #PROMOTE / tier0_wait."""
+    sync = 0x120000
+    t0_base, t0_count, t0_insns, t0_rounds = 0x140000, 64, 48, 17
+    l2_base, l2_count = 0x160000, 128
+    code0, code1 = 0x100000, 0x110000
+    t0_body = (b'\x41\x83\xc0\x01' * t0_insns + b'\xc3' + b'\x90' * 256)[:256] * t0_count
+    l2_body = (b'\x49\xff\xc7\xc3' + b'\x90' * 12) * l2_count
+    c0 = ref.assemble(
+        f'1: pause\n'
+        f'cmp qword ptr [{sync:#x}], 1\n'
+        f'jne 1b\n'
+        f'xor r8d, r8d\n'
+        f'mov rbx, {t0_base:#x}\n'
+        f'mov r12d, {t0_count}\n'
+        f'2: mov r13d, {t0_rounds}\n'
+        f'3: mov rax, rbx\n'
+        f'call rax\n'
+        f'dec r13d\n'
+        f'jnz 3b\n'
+        f'add rbx, 0x100\n'
+        f'dec r12d\n'
+        f'jnz 2b\n'
+        f'mov qword ptr [{sync + 8:#x}], 1\n'
+    )
+    c1 = ref.assemble(
+        f'xor r15d, r15d\n'
+        f'mov qword ptr [{sync:#x}], 1\n'
+        f'1: mov rbx, {l2_base:#x}\n'
+        f'mov ecx, {l2_count}\n'
+        f'2: mov rax, rbx\n'
+        f'call rax\n'
+        f'add rbx, 16\n'
+        f'dec ecx\n'
+        f'jnz 2b\n'
+        f'cmp qword ptr [{sync + 8:#x}], 1\n'
+        f'jne 1b\n'
+    )
+    text = (
+        f'identity\n'
+        f'region {sync:#x} 0x2000\n'
+        f'body {code0:#x} {c0.hex()}\n'
+        f'body {code1:#x} {c1.hex()}\n'
+        f'body {t0_base:#x} {t0_body.hex()}\n'
+        f'body {l2_base:#x} {l2_body.hex()}\n'
+        f'cpu\nrip {code0:#x}\ncpl 0\nrflags 0x2\nif 0\n'
+        f'gpr 0 0 0 0 {sync + 0x1000:#x} 0 0 0 0 0 0 0 0 0 0 0\n'
+        f'cpu\nrip {code1:#x}\ncpl 0\nrflags 0x2\nif 0\n'
+        f'gpr 0 0 0 0 {sync + 0x1800:#x} 0 0 0 0 0 0 0 0 0 0 0\n'
+    )
+    ends = [code0 + len(c0), code1 + len(c1)]
+    sets = tklaunch.sets({
+        'machine.shared_code_mib': 126,
+        'debug.store.region_chunks': 4,
+        'debug.store.record_limit': 524288,
+        'debug.store.l2_limit': 64,
+        'debug.translation.check_links': True,
+    })
+    work = a.out / 'work' / 'tier0-wait-flush'
+    rc, out, err = driver(
+        host, runtime, a.fexc, text, work, ['--compile-deadline-ms', '30000'],
+        timeout=20, launch=a.launch, sets=sets,
+    )
+    problems = []
+    if rc != 0 or not out:
+        problems.append(f'driver exit {rc}: {err.strip()[-600:]}')
+    else:
+        cpus = out.get('cpus') or [out]
+        for v, c in enumerate(cpus):
+            if c['stop'] != 'reached' or smp.num(c['rip']) != ends[v]:
+                problems.append(f"cpu{v} stopped {c['stop']} {c['reason']} at {c['rip']} (end {ends[v]:#x})")
+            problems += [f'cpu{v} {p}' for p in per_vcpu_checks(c) if 'host requests' not in p]
+        ok_chk, bad_chk = err.count('check_links ok'), err.count('check_links FAILED')
+        if bad_chk or ok_chk != 2:
+            problems.append(f'check_links: {ok_chk} of 2 vCPUs ok, {bad_chk} failed')
+        r8 = smp.num(cpus[0]['gpr'][8])
+        r15 = smp.num(cpus[1]['gpr'][15])
+        want_r8 = t0_count * t0_rounds * t0_insns
+        if r8 != want_r8:
+            problems.append(f'cpu0 r8={r8}, want {want_r8}')
+        if r15 < l2_count:
+            problems.append(f'cpu1 r15={r15}, want >= {l2_count}')
+        flushes = sum(c['stats']['flushes'] for c in cpus)
+        l2_resets = sum(c['stats']['k1']['unified']['resets']['l2'] for c in cpus)
+        compiled = sum(c['stats']['k1']['tier0']['blocks_compiled'] for c in cpus)
+        triggered = sum(c['stats']['k1']['tier0']['promotes_triggered'] for c in cpus)
+        dropped = sum(c['stats']['k1']['tier0']['promotes_dropped'] for c in cpus)
+        installed = sum(c['stats']['k1']['tier0']['promotes_installed'] for c in cpus)
+        if flushes < 2 or l2_resets < 1:
+            problems.append(f'flushes={flushes} l2_resets={l2_resets}, want >= 2 and >= 1')
+        if compiled < 1 or triggered < 1 or dropped < 1 or installed < 1:
+            problems.append(f'tier0 compiled={compiled} triggered={triggered} dropped={dropped} installed={installed}, want >= 1 each')
+        print(
+            f"tier0-wait-flush: {'ok' if not problems else 'FAIL ' + '; '.join(problems)} "
+            f"(flushes={flushes} l2_resets={l2_resets} compiled={compiled} triggered={triggered} dropped={dropped} installed={installed})",
+            flush=True,
+        )
+    write_results(a.out, [('tier0-wait-flush', problems)])
+    (a.out / 'tier0_wait_flush.json').write_text(json.dumps({'problems': problems}, indent=1) + '\n')
+    return len(problems)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('mode', choices=['corpora', 'smp', 'litmus', 'limits', 'kicks', 'system', 'compat', 'compat-limits', 'compat-smp-limits', 'coherence', 'sharedpt', 'contain', 'privilege', 'delivery', 'events'])
+    ap.add_argument('mode', choices=['corpora', 'smp', 'litmus', 'limits', 'kicks', 'system', 'compat', 'compat-limits', 'compat-smp-limits', 'coherence', 'sharedpt', 'contain', 'privilege', 'delivery', 'events', 'tier0-wait-flush'])
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
     ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
@@ -2894,7 +3002,7 @@ def main():
         global CODE_SHAPE
         CODE_SHAPE = []   # containment holds with object validation alone (the host's default)
     if a.mode == 'kicks' and a.kicks is None: a.kicks = 10_000
-    failed = {'corpora': cmd_corpora, 'smp': cmd_smp, 'litmus': cmd_litmus, 'limits': cmd_limits, 'kicks': cmd_kicks, 'system': cmd_system, 'compat': cmd_compat, 'compat-limits': cmd_compat_limits, 'compat-smp-limits': cmd_compat_limits, 'coherence': cmd_coherence, 'sharedpt': cmd_sharedpt, 'contain': cmd_contain, 'privilege': cmd_privilege, 'delivery': cmd_delivery, 'events': cmd_events}[a.mode](a, host, runtime)
+    failed = {'corpora': cmd_corpora, 'smp': cmd_smp, 'litmus': cmd_litmus, 'limits': cmd_limits, 'kicks': cmd_kicks, 'system': cmd_system, 'compat': cmd_compat, 'compat-limits': cmd_compat_limits, 'compat-smp-limits': cmd_compat_limits, 'coherence': cmd_coherence, 'sharedpt': cmd_sharedpt, 'contain': cmd_contain, 'privilege': cmd_privilege, 'delivery': cmd_delivery, 'events': cmd_events, 'tier0-wait-flush': cmd_tier0_wait_flush}[a.mode](a, host, runtime)
     print('failures:', failed)
     sys.exit(1 if failed else 0)
 

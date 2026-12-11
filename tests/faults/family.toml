@@ -192,3 +192,9 @@ smoke = true
 [suite.cases."probes@2"]
 argv = ["tests/faults/run_slice2_probes.py", "--shard", "2/2", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { perf = true }
+
+# Directed regression test for Tier-0 / promoted RMW second-page faults preserving live arithmetic flags (`cf_inv` = false/true).
+[suite.cases."tier0-rmw-split-flags"]
+argv = ["tests/faults/run_tier0_rmw_fault.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { debug.translation = { tier0_k = 4294967295 } }
+smoke = true

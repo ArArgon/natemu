@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""Directed regression test for Tier-0 / FEX second-page RMW #PF fault recovery with live arithmetic flags.
+
+Covers alias write, split-store (`add`, `xadd`, `cmpxchg`), and split-lock (`lock add`, `lock xadd`, `lock cmpxchg`)
+crossing `0x200ffe..0x201002` (or VA alias `0x240ffe..0x241002`) with page 1 read-only or unmapped and all 6 live
+arithmetic flags right after `add` (`cf_inv = false`) and `sub` (`cf_inv = true`). Runs under both pure Tier-0
+(`tier0_k = 4294967295`) and immediate Tier-0 -> Tier-1 promotion (`tier0_k = 1, tier0_wait = true`).
+
+Writes DIR/tier0_rmw_fault.json and DIR/results.json; exit status 1 on any failure.
+"""
+import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
+from testkit import launch, program_harness  # noqa: E402
+import testkit.results as tkr  # noqa: E402
+import argparse, json
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
+import programs as P, run_slice3_vm as s3, smp  # noqa: E402
+
+CODE = 0x110000
+FN_ADDR = 0x120000
+PF_ADDR = 0x121000
+DATA0, DATA1 = 0x200000, 0x201000
+ALIAS_RW_RO0 = 0x240000         # maps DATA0 writable (0x67), +0x1000 maps DATA1 RO/unmapped
+OBS_ALIAS0 = 0x250000           # permanently writable alias to inspect DATA0/DATA1 at #PF before remap
+TABLES = 0x300000               # +0x0 PML4, +0x1000 PDPT, +0x2000 PD, +0x3000 PT_LO, +0x4000 PT_HI
+LOG = 0x320000                  # #PF capture buffer
+STACK_TOP = 0x341000
+IDT, IDTR = 0x350000, 0x351000
+
+NONLEAF, LEAF_RW, LEAF_RO = 0x27, 0x67, 0x65
+ARITH_MASK = 0x8d5              # CF(0) PF(2) AF(4) ZF(6) SF(7) OF(11)
+
+
+def _parity(byte):
+    return int(bin(byte & 0xff).count('1') % 2 == 0)
+
+
+def _flags32_add(a, b):
+    a, b = a & 0xffffffff, b & 0xffffffff
+    s = a + b
+    r = s & 0xffffffff
+    cf = 1 if s >> 32 else 0
+    pf = 4 * _parity(r)
+    af = 16 if ((a ^ b ^ r) & 0x10) else 0
+    zf = 64 if r == 0 else 0
+    sf = 128 if (r & 0x8000_0000) else 0
+    of = 0x800 if (((a ^ r) & (b ^ r)) & 0x8000_0000) else 0
+    return r, cf | pf | af | zf | sf | of
+
+
+def _flags32_sub(a, b):
+    a, b = a & 0xffffffff, b & 0xffffffff
+    d = a - b
+    r = d & 0xffffffff
+    cf = 1 if a < b else 0
+    pf = 4 * _parity(r)
+    af = 16 if ((a ^ b ^ r) & 0x10) else 0
+    zf = 64 if r == 0 else 0
+    sf = 128 if (r & 0x8000_0000) else 0
+    of = 0x800 if (((a ^ b) & (a ^ r)) & 0x8000_0000) else 0
+    return r, cf | pf | af | zf | sf | of
+
+
+def _qwords(entries):
+    return b''.join(entries.get(k, 0).to_bytes(8, 'little') for k in range(512))
+
+
+def _page_tables(fault_mode):
+    p1_pte = LEAF_RO if fault_mode == 'ro' else 0
+    pt_lo = {k: (k << 12) | LEAF_RW for k in range(256, 512)}          # 0x100000..0x1fffff
+    pt_hi = {k: (0x200000 + (k << 12)) | LEAF_RW for k in range(512)}  # 0x200000..0x3fffff
+    pt_hi[1] = DATA1 | p1_pte                                          # 0x201000 (RO or unmapped)
+    pt_hi[0x40] = DATA0 | LEAF_RW                                      # 0x240000 -> DATA0 writable alias
+    pt_hi[0x41] = DATA1 | p1_pte                                       # 0x241000 -> DATA1 RO/unmapped alias
+    pt_hi[0x50] = DATA0 | LEAF_RW                                      # 0x250000 -> DATA0 permanent RW observer
+    pt_hi[0x51] = DATA1 | LEAF_RW                                      # 0x251000 -> DATA1 permanent RW observer
+    return [
+        (TABLES, _qwords({0: (TABLES + 0x1000) | NONLEAF})),
+        (TABLES + 0x1000, _qwords({0: (TABLES + 0x2000) | NONLEAF})),
+        (TABLES + 0x2000, _qwords({0: (TABLES + 0x3000) | NONLEAF, 1: (TABLES + 0x4000) | NONLEAF})),
+        (TABLES + 0x3000, _qwords(pt_lo)),
+        (TABLES + 0x4000, _qwords(pt_hi)),
+    ]
+
+
+def _gate(addr):
+    lo = addr & 0xffff | 0x08 << 16 | 0x8e << 40 | (addr >> 16 & 0xffff) << 48
+    return lo.to_bytes(8, 'little') + (addr >> 32).to_bytes(8, 'little')
+
+
+def _expected_rmw(op, init_val, operand, eax_in):
+    if op in ('add', 'lock-add'):
+        mem_out, post_flags = _flags32_add(init_val, operand)
+        return mem_out, post_flags, eax_in, operand
+    if op in ('xadd', 'lock-xadd'):
+        mem_out, post_flags = _flags32_add(init_val, operand)
+        return mem_out, post_flags, eax_in, init_val
+    if op in ('cmpxchg', 'lock-cmpxchg'):
+        _, post_flags = _flags32_sub(eax_in, init_val)
+        if eax_in == init_val:
+            return operand, post_flags, init_val, operand
+        return init_val, post_flags, init_val, operand
+    raise ValueError(op)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--fexc', type=pathlib.Path, required=True)
+    ap.add_argument('--out', type=pathlib.Path, required=True)
+    ap.add_argument('--launch', type=pathlib.Path, required=True)
+    ap.add_argument('--only', help='run only cases whose tag contains this')
+    a = ap.parse_args()
+    a.out.mkdir(parents=True, exist_ok=True)
+    host, runtime = program_harness.release_build()
+
+    rmw_asm = {
+        'add': 'add dword [rdi], ecx',
+        'xadd': 'xadd dword [rdi], ecx',
+        'cmpxchg': 'cmpxchg dword [rdi], ecx',
+        'lock-add': 'lock add dword [rdi], ecx',
+        'lock-xadd': 'lock xadd dword [rdi], ecx',
+        'lock-cmpxchg': 'lock cmpxchg dword [rdi], ecx',
+    }
+    flag_cases = [
+        # (tag, op_insn, lhs, rhs, expected_flags)
+        ('add-c1', 'add r10d, r11d', 0x8000_0008, 0x8000_0009, _flags32_add(0x8000_0008, 0x8000_0009)[1]),
+        ('add-c0', 'add r10d, r11d', 0x7fff_ffff, 0x0000_0002, _flags32_add(0x7fff_ffff, 0x0000_0002)[1]),
+        ('sub-c1', 'sub r10d, r11d', 0x7fff_ff01, 0x8000_0002, _flags32_sub(0x7fff_ff01, 0x8000_0002)[1]),
+        ('sub-c0', 'sub r10d, r11d', 0x8000_0000, 0x0000_0001, _flags32_sub(0x8000_0000, 0x0000_0001)[1]),
+    ]
+    tiers = [
+        ('tier0', 4294967295, False, 1),
+        ('promote', 1, True, 2),
+    ]
+    # Test every op across (ro, unmap), (direct VA 0x200ffe vs alias VA 0x240ffe), and both cf_inv polarities.
+    matrix = []
+    for tier_tag, t0_k, t0_wait, runs in tiers:
+        if a.only and a.only not in tier_tag:
+            continue
+        for op in ('add', 'xadd', 'cmpxchg', 'lock-add', 'lock-xadd', 'lock-cmpxchg'):
+            for flag_tag, pre_insn, lhs, rhs, pre_flags in flag_cases:
+                if op in ('add', 'lock-add') and flag_tag in ('add-c1', 'sub-c1'):
+                    matrix.append((tier_tag, t0_k, t0_wait, runs, op, 'ro', DATA0 + 0xffe, flag_tag, pre_insn, lhs, rhs, pre_flags))
+                    matrix.append((tier_tag, t0_k, t0_wait, runs, op, 'unmap', DATA0 + 0xffe, flag_tag, pre_insn, lhs, rhs, pre_flags))
+                elif op in ('xadd', 'lock-xadd') and flag_tag in ('add-c0', 'sub-c1', 'sub-c0'):
+                    matrix.append((tier_tag, t0_k, t0_wait, runs, op, 'ro', DATA0 + 0xffe, flag_tag, pre_insn, lhs, rhs, pre_flags))
+                    if flag_tag == 'sub-c1':
+                        matrix.append((tier_tag, t0_k, t0_wait, runs, op, 'ro', ALIAS_RW_RO0 + 0xffe, flag_tag, pre_insn, lhs, rhs, pre_flags))
+                elif op in ('cmpxchg', 'lock-cmpxchg') and flag_tag in ('add-c1', 'sub-c1', 'sub-c0'):
+                    matrix.append((tier_tag, t0_k, t0_wait, runs, op, 'ro', DATA0 + 0xffe, flag_tag, pre_insn, lhs, rhs, pre_flags))
+                    if flag_tag == 'sub-c0':
+                        matrix.append((tier_tag, t0_k, t0_wait, runs, op, 'unmap', ALIAS_RW_RO0 + 0xffe, flag_tag, pre_insn, lhs, rhs, pre_flags))
+
+    init_val = 0x1234_5678
+    operand = 0x0102_0304
+    eax_in = init_val
+    pte_p1 = TABLES + 0x4000 + 8
+    pte_a1 = TABLES + 0x4000 + 0x41 * 8
+
+    report, failures = [], []
+    for tier_tag, t0_k, t0_wait, runs, op, fault_mode, target_ptr, flag_tag, pre_insn, lhs, rhs, pre_flags in matrix:
+        is_alias = target_ptr >= ALIAS_RW_RO0
+        fault_va = (ALIAS_RW_RO0 if is_alias else DATA0) + 0x1000
+        want_err = 3 if fault_mode == 'ro' else 2
+        pte_unfixed = DATA1 | (LEAF_RO if fault_mode == 'ro' else 0)
+
+        fn_bytes = P.asm(
+            f'org {FN_ADDR:#x}\n'
+            f'    {pre_insn}\n'
+            f'rmw_at:\n'
+            f'    {rmw_asm[op]}\n'
+            f'    pushfq\n    pop rbx\n    ret\n'
+        )
+        # Compute exact offset of `rmw_at` inside `fn_bytes`: assemble prefix before `rmw_at`.
+        rmw_rip = FN_ADDR + len(P.asm(f'org {FN_ADDR:#x}\n    {pre_insn}\n'))
+
+        # Main driver runs `runs` times; before each call, resets target PTEs to fault_mode and memory to init_val.
+        main_src = f"""org {CODE:#x}
+    mov rax, {TABLES:#x}
+    mov cr3, rax
+    lidt [{IDTR:#x}]
+    mov rsp, {STACK_TOP:#x}
+    mov dword [{OBS_ALIAS0 + 0xffe:#x}], {init_val:#x}
+    mov r12d, {runs}
+.lp:
+    mov qword [{LOG:#x}], 0
+    mov qword [{LOG + 0x08:#x}], 0
+    mov qword [{LOG + 0x10:#x}], 0
+    mov qword [{LOG + 0x18:#x}], 0
+    mov qword [{LOG + 0x20:#x}], 0
+    mov qword [{LOG + 0x28:#x}], 0
+    mov qword [{pte_p1:#x}], {pte_unfixed:#x}
+    mov qword [{pte_a1:#x}], {pte_unfixed:#x}
+    mov rax, {DATA1:#x}
+    invlpg [rax]
+    mov rax, {ALIAS_RW_RO0 + 0x1000:#x}
+    invlpg [rax]
+    mov dword [{OBS_ALIAS0 + 0xffe:#x}], {init_val:#x}
+    mov r10d, {lhs:#x}
+    mov r11d, {rhs:#x}
+    mov eax, {eax_in:#x}
+    mov ecx, {operand:#x}
+    mov rdi, {target_ptr:#x}
+    mov rdx, {FN_ADDR:#x}
+    call rdx
+    dec r12d
+    jnz .lp
+    mov r8d, eax
+    mov r9, rbx
+    mov r10d, dword [{OBS_ALIAS0 + 0xffe:#x}]
+    mov r11d, dword [{target_ptr:#x}]
+"""
+        main_bytes = P.asm(main_src)
+        pf_bytes = P.asm(f"""org {PF_ADDR:#x}
+    push rax
+    inc qword [{LOG:#x}]
+    mov rax, cr2
+    mov qword [{LOG + 0x08:#x}], rax
+    invlpg [rax]
+    mov rax, [rsp + 8]
+    mov qword [{LOG + 0x10:#x}], rax
+    mov rax, [rsp + 16]
+    mov qword [{LOG + 0x18:#x}], rax
+    mov rax, [rsp + 32]
+    mov qword [{LOG + 0x20:#x}], rax
+    mov eax, dword [{OBS_ALIAS0 + 0xffe:#x}]
+    mov qword [{LOG + 0x28:#x}], rax
+    mov qword [{pte_p1:#x}], {DATA1 | LEAF_RW:#x}
+    mov qword [{pte_a1:#x}], {DATA1 | LEAF_RW:#x}
+    pop rax
+    add rsp, 8
+    iretq
+""")
+        end_rip = CODE + len(main_bytes)
+
+        idt_bytes = b''.join(_gate(PF_ADDR) if k == 14 else bytes(16) for k in range(256))
+        data0_page = bytearray(0x1000)
+        data1_page = bytearray(0x1000)
+        data0_page[0xffe:0x1000] = init_val.to_bytes(4, 'little')[:2]
+        data1_page[0x000:0x002] = init_val.to_bytes(4, 'little')[2:]
+        mem = _page_tables(fault_mode) + [
+            (DATA0, bytes(data0_page)),
+            (DATA1, bytes(data1_page)),
+            (IDT, idt_bytes),
+            (IDTR, (0xfff).to_bytes(2, 'little') + IDT.to_bytes(8, 'little')),
+            (LOG, bytes(0x1000)),
+        ]
+        lines = [
+            'identity',
+            f'body {CODE:#x} {main_bytes.hex()}',
+            f'body {FN_ADDR:#x} {fn_bytes.hex()}',
+            f'body {PF_ADDR:#x} {pf_bytes.hex()}',
+        ] + [f'memory {a:#x} {b.hex()}' for a, b in mem] + [
+            f'region {STACK_TOP - 0x1000:#x} 0x1000',
+            'cpu',
+            f'rip {CODE:#x}',
+            'rflags 0x2',
+            'cpl 0',
+            'if 0',
+            'gpr ' + ' '.join(hex(STACK_TOP) if r == 'rsp' else '0x0' for r in P.REGS),
+        ]
+        text = '\n'.join(lines) + '\n'
+        tag = f"{tier_tag}/{op}/{'alias-' if is_alias else 'dir-'}{fault_mode}/{flag_tag}"
+        work = a.out / 'work' / tag.replace('/', '-')
+        sets = launch.sets({'debug.translation.tier0_k': t0_k, 'debug.translation.tier0_wait': t0_wait})
+        rc, out, err = s3.driver(host, runtime, a.fexc, text, work, ['--compile-deadline-ms', '30000'],
+                                 timeout=60, sets=sets, shape=True, launch=a.launch)
+        problems = []
+        if rc != 0 or not out:
+            problems.append(f'driver exit {rc}: {err.strip()[-600:]}')
+        else:
+            c = (out.get('cpus') or [out])[0]
+            if c['stop'] != 'reached' or smp.num(c['rip']) != end_rip:
+                t0 = c.get('stats', {}).get('k1', {}).get('tier0', {})
+                problems.append(f"stopped {c['stop']} {c['reason']} at {c['rip']} (want {end_rip:#x}) tier0={t0}")
+            if not problems:
+                g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
+                log_bytes = next(smp.region_bytes(r) for r in c['memory'] if smp.num(r['addr']) == LOG)
+                pf_cnt, pf_cr2, pf_err, pf_rip, pf_rf, pf_pre_mem = (
+                    int.from_bytes(log_bytes[i * 8:(i + 1) * 8], 'little') for i in range(6)
+                )
+                want_mem, want_post_flags, want_eax, _ = _expected_rmw(op, init_val, operand, eax_in)
+                if pf_cnt != 1 or pf_cr2 != fault_va or pf_err != want_err or pf_rip != rmw_rip:
+                    problems.append(
+                        f'#PF mismatch: cnt={pf_cnt} (want 1) cr2={pf_cr2:#x} (want {fault_va:#x}) '
+                        f'err={pf_err} (want {want_err}) rip={pf_rip:#x} (want {rmw_rip:#x})'
+                    )
+                if pf_pre_mem != init_val:
+                    problems.append(f'pre-#PF partial store leak: [0x200ffe]={pf_pre_mem:#x}, want {init_val:#x}')
+                if (pf_rf & ARITH_MASK) != pre_flags:
+                    problems.append(
+                        f'pre-#PF RFLAGS={pf_rf & ARITH_MASK:#x}, want {pre_flags:#x} (cf_inv polarity bug?)'
+                    )
+                if g['r8'] != want_eax or g['r10'] != want_mem or g['r11'] != want_mem:
+                    problems.append(
+                        f"post-recovery mismatch: eax={g['r8']:#x} (want {want_eax:#x}) "
+                        f"obs={g['r10']:#x} alias={g['r11']:#x} (want {want_mem:#x})"
+                    )
+                if (g['r9'] & ARITH_MASK) != want_post_flags:
+                    problems.append(
+                        f"post-recovery RFLAGS={g['r9'] & ARITH_MASK:#x}, want {want_post_flags:#x}"
+                    )
+                t0 = c['stats']['k1'].get('tier0', {})
+                if t0_k != 0 and t0.get('blocks_compiled', 0) < 1:
+                    problems.append(f'tier0={t0}, want blocks_compiled >= 1')
+                if tier_tag == 'tier0' and t0.get('fexc_compiles', 0) != 0:
+                    problems.append(f'tier0={t0}, want fexc_compiles == 0')
+                if t0_k == 1 and t0.get('promotes_installed', 0) < 1:
+                    problems.append(f'tier0={t0}, want promotes_installed >= 1')
+        print(f"{tag}: {'ok' if not problems else problems}", flush=True)
+        report.append({'name': tag, 'problems': problems})
+        failures += [f'{tag}: {p}' for p in problems]
+
+    (a.out / 'tier0_rmw_fault.json').write_text(json.dumps({'report': report}, indent=1) + '\n')
+    tkr.from_report(report, failures).write(a.out / 'results.json')
+    return int(bool(failures))
+
+
+if __name__ == '__main__':
+    testenv.require_framework(__file__)
+    sys.exit(main())
