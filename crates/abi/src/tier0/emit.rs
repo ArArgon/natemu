@@ -10,7 +10,7 @@ use crate::code_object::{
     CLASS_GPR, EFFECTS_NONE, EXT_NONE, NONE32, NO_REG, ORD_PLAIN, RMW_LOAD, RMW_NONE, RMW_STORE,
     SEG_DS, SEG_SS, Site, WB_NONE, kind,
 };
-use crate::execution::{LinkPoint, SRA, frame, logical_immediate, svc};
+use crate::execution::{LinkPoint, RELOC_MOVE, SRA, cache::MAX_RELOCS, frame, logical_immediate, svc};
 
 const SCR_ADDR: u8 = 20;
 const SCR_T1: u8 = 21;
@@ -131,6 +131,7 @@ pub fn emit_block(
         end_reason: plan.end_reason,
         next_stop_index: plan.next_stop_index,
     };
+    let mut relocs = [0u32; MAX_RELOCS as usize];
     emit_block_parts(
         &header,
         &plan.insns[..plan.count],
@@ -139,11 +140,13 @@ pub fn emit_block(
         code_buf,
         sites_buf,
         links_buf,
+        &mut relocs,
     )
 }
 
 /// Emits an AArch64 Tier-0 block directly from decoded slices, avoiding `BlockPlan` copies and
 /// stack zero-initialization of internal stub tables.
+#[allow(clippy::too_many_arguments)]
 pub fn emit_block_parts(
     header: &BlockHeader,
     insns: &[DecodedInsn],
@@ -152,6 +155,7 @@ pub fn emit_block_parts(
     code_buf: &mut [u8],
     sites_buf: &mut [Site],
     links_buf: &mut [LinkPoint],
+    relocs_buf: &mut [u32],
 ) -> Result<EmittedBlock, EmitStop> {
     let mut e = Emitter {
         rip: header.rip,
@@ -160,6 +164,10 @@ pub fn emit_block_parts(
         sites_len: 0,
         links: links_buf,
         links_len: 0,
+        relocs: relocs_buf,
+        relocs_len: 0,
+        relocs_min_off: 0,
+        relocatable: true,
         cf_inv: true,
         exits: [const { MaybeUninit::uninit() }; MAX_LINK_POINTS],
         exits_len: 0,
@@ -182,6 +190,10 @@ struct Emitter<'a> {
     sites_len: usize,
     links: &'a mut [LinkPoint],
     links_len: usize,
+    relocs: &'a mut [u32],
+    relocs_len: usize,
+    relocs_min_off: u32,
+    relocatable: bool,
     cf_inv: bool,
     exits: [MaybeUninit<ExitStub>; MAX_LINK_POINTS],
     exits_len: usize,
@@ -222,11 +234,36 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
+    fn mark_non_relocatable(&mut self) {
+        self.relocatable = false;
+        self.relocs_len = 0;
+    }
+
+    fn load_rip_reloc(&mut self, rd: u8, val: u64) -> Result<u32, ()> {
+        let at_off = self.code.load_rip_u64(rd, val)?;
+        let n_words = if val >> 48 != 0 { 4 } else { 3 };
+        if self.relocatable {
+            let cap = self.relocs.len().min(MAX_RELOCS as usize);
+            if (at_off & 3) == 0
+                && at_off >= self.relocs_min_off
+                && (at_off >> 2) < (1u32 << 26)
+                && self.relocs_len < cap
+            {
+                self.relocs[self.relocs_len] = ((at_off >> 2) << 6) | RELOC_MOVE | u32::from(rd & 31);
+                self.relocs_len += 1;
+                self.relocs_min_off = at_off + 4 * n_words;
+            } else {
+                self.mark_non_relocatable();
+            }
+        }
+        Ok(at_off)
+    }
+
     fn emit_link_point(&mut self, target: u64) -> Result<(), ()> {
         if self.links_len >= self.links.len() {
             return Err(());
         }
-        let lp_off = self.code.load_u64(0, target)?;
+        let lp_off = self.load_rip_reloc(0, target)?;
         let word = self.code.word_at(lp_off)?;
         self.code.svc(svc::LINK)?;
         self.links[self.links_len] = LinkPoint {
@@ -337,11 +374,10 @@ impl<'a> Emitter<'a> {
         }
         let relink_branch_off = 0;
 
-        // Promote stub for Candidate B periodic power-of-two counter: pass guest `rip` in `x0` and trap via `svc #PROMOTE`.
+        // Promote stub for Candidate B periodic power-of-two counter: trap via 1-word `svc #PROMOTE`.
         let (promote_stub_off, promote_stub_end) = if let Some(cbz_off) = promote_cbz_off {
             let start = self.code.offset();
             self.code.patch_branch(cbz_off, start)?;
-            self.code.load_u64(0, self.rip)?;
             self.code.svc(svc::PROMOTE)?;
             let end = self.code.offset();
             (start, end)
@@ -370,6 +406,8 @@ impl<'a> Emitter<'a> {
             promote_stub_end,
             sites_len: self.sites_len,
             links_len: self.links_len,
+            relocs_len: if self.relocatable { self.relocs_len } else { 0 },
+            relocatable: self.relocatable,
             dispatch_exit: self.dispatch_exit,
             relink_stub_off,
             relink_branch_off,
@@ -471,7 +509,7 @@ impl<'a> Emitter<'a> {
             NONE => None,
             RIP => {
                 let target = next_rip.wrapping_add(i.disp).wrapping_add(extra_disp);
-                self.code.load_u64(SCR_ADDR, target)?;
+                self.load_rip_reloc(SCR_ADDR, target)?;
                 Some(SCR_ADDR)
             }
             b => Some(gpr(b)),
@@ -1566,6 +1604,7 @@ impl<'a> Emitter<'a> {
                         let inv_cond = self.cond_a64(cc).invert();
                         self.code.b_cond(inv_cond, 0)?
                     };
+                    self.mark_non_relocatable();
                     self.code.load_u64(SCR_T1, target)?;
                     let gbr = self.code.b(0)?;
                     self.push_cold(ColdStub {
@@ -1932,7 +1971,7 @@ impl<'a> Emitter<'a> {
             0xe8 => {
                 let target = next_rip.wrapping_add(i.imm);
                 if canonical(target) {
-                    self.code.load_u64(SCR_T2, next_rip)?;
+                    self.load_rip_reloc(SCR_T2, next_rip)?;
                     self.code.sub_imm(true, SCR_ADDR, gpr(4), 8, false)?;
                     let ea = EaMode::DirectImm {
                         base: SCR_ADDR,
@@ -1954,6 +1993,7 @@ impl<'a> Emitter<'a> {
                     self.ensure_cf_inverted(true)?;
                     self.emit_link_point(target)?;
                 } else {
+                    self.mark_non_relocatable();
                     self.code.load_u64(SCR_T1, target)?;
                     let br = self.code.b(0)?;
                     self.push_cold(ColdStub {
@@ -1972,6 +2012,7 @@ impl<'a> Emitter<'a> {
                     self.ensure_cf_inverted(true)?;
                     self.emit_link_point(target)?;
                 } else {
+                    self.mark_non_relocatable();
                     self.code.load_u64(SCR_T1, target)?;
                     let br = self.code.b(0)?;
                     self.push_cold(ColdStub {
@@ -2622,7 +2663,7 @@ impl<'a> Emitter<'a> {
                 }
                 self.emit_canonical_guard(SCR_T1, guest_off, insn_nat_off, insn_cf_inv)?;
                 if i.group() == 2 {
-                    self.code.load_u64(SCR_T2, next_rip)?;
+                    self.load_rip_reloc(SCR_T2, next_rip)?;
                     self.code.sub_imm(true, SCR_ADDR, gpr(4), 8, false)?;
                     let push_ea = EaMode::DirectImm {
                         base: SCR_ADDR,

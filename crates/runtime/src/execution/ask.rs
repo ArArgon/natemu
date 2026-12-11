@@ -92,7 +92,7 @@ fn page_peek_for_install(s: &mut State, va: u64) -> Option<(u64, u32)> {
 
 /// Handles `svc::PROMOTE` for `origin`: checks eligibility & L2 for an existing live Tier-1 block, otherwise posts
 /// an asynchronous promotion request and optionally waits (`debug.translation.tier0_wait`).
-pub(crate) fn promote(s: &mut State, origin: &'static Block) {
+pub(crate) fn promote(s: &mut State, origin: &'static Block, rip: u64) {
     bump(count::ASKS);
     take_invalidations(s);
     if cache::is_dead(origin)
@@ -106,7 +106,6 @@ pub(crate) fn promote(s: &mut State, origin: &'static Block) {
     {
         return;
     }
-    let rip = origin.rip;
     let context = origin.context;
     let tier0_id = cache::id_of(origin);
     if s.cpu.code_context() != context
@@ -134,7 +133,26 @@ pub(crate) fn promote(s: &mut State, origin: &'static Block) {
     {
         return;
     }
-    if let Some(tier1_id) = cache::l2_holds_tier1(rip, context, gpa0, |va| page_record::answer_peek(s, va)) {
+    if origin.flags & cache::TRANSLATION != 0 {
+        if let (Some(t1_trans), _) = cache::template(rip, gpa0, context, |va| {
+            match page_resolve_for_promote(s, va) {
+                Some(gpa1) => cache::MappedPage::Ok(gpa1, 0),
+                None => cache::MappedPage::No,
+            }
+        }) && t1_trans.flags & (cache::TRANSLATION | cache::TIER0) == cache::TRANSLATION
+            && !cache::is_superseded(t1_trans)
+        {
+            bump(count::IN_L2);
+            if !cache::is_superseded(origin) {
+                cache::mark_superseded(origin);
+                cache::control().tier0_stats.promotes_upgraded += 1;
+            }
+            cache::forward_tier0(tier0_id, cache::id_of(t1_trans), s.generation);
+            return;
+        }
+    } else if let Some(tier1_id) =
+        cache::l2_holds_tier1(rip, context, gpa0, |va| page_record::answer_peek(s, va))
+    {
         bump(count::IN_L2);
         if !cache::is_superseded(origin) {
             cache::mark_superseded(origin);
@@ -264,7 +282,12 @@ fn origin_block(c: &Completion, current_generation: u64) -> Option<&'static Bloc
         return None;
     }
     let b = cache::block_by_id(c.tier0_id);
-    if b.flags & cache::TIER0 != 0 && b.rip == c.rip && b.context == c.context {
+    let same_rip = if b.flags & cache::TRANSLATION != 0 {
+        ((b.rip ^ c.rip) & ((1 << 63) | 0xfff)) == 0
+    } else {
+        b.rip == c.rip
+    };
+    if b.flags & cache::TIER0 != 0 && same_rip && b.context == c.context {
         Some(b)
     } else {
         None
@@ -534,9 +557,44 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), usize> {
             let winner_id = cache::id_of(winner);
             bump(count::INSTALLED);
             cache::control().tier0_stats.promotes_installed += 1;
-            // Ensure originating Tier-0 is marked `BLOCK_SUPERSEDED` even if `Published::Here` took an earlier dead
-            // L2 slot before probing `c.tier0_id`, clear `BLOCK_PROMOTING`, and forward its entry NOP safely.
-            if let Some(origin) = origin_block(c, s.generation) {
+            let mut enter_id = winner_id;
+            let origin_is_trans = origin_block(c, s.generation)
+                .is_some_and(|origin| origin.flags & cache::TRANSLATION != 0);
+            if origin_is_trans {
+                cache::control().fetch_gen = fetch_gen;
+                match cache::share(s, None, winner_id, walk & cache::WALK_GLOBAL != 0) {
+                    cache::ShareOutcome::Ready(t1_trans_id) => {
+                        if let Some(origin) = origin_block(c, s.generation) {
+                            if !cache::is_superseded(origin) {
+                                cache::mark_superseded(origin);
+                                cache::control().tier0_stats.promotes_upgraded += 1;
+                            }
+                            cache::clear_promoting(origin);
+                            cache::forward_tier0(c.tier0_id, t1_trans_id, s.generation);
+                        }
+                        enter_id = t1_trans_id;
+                    }
+                    cache::ShareOutcome::Ineligible => {
+                        if let Some(origin) = origin_block(c, s.generation) {
+                            cache::mark_no_promote(origin);
+                            cache::clear_promoting(origin);
+                            cache::bypass_tier0_prologue(origin);
+                        }
+                    }
+                    cache::ShareOutcome::Full
+                    | cache::ShareOutcome::TooBig
+                    | cache::ShareOutcome::Stale
+                    | cache::ShareOutcome::Flushed => {
+                        if let Some(origin) = origin_block(c, s.generation) {
+                            cache::clear_promoting(origin);
+                        }
+                    }
+                }
+                let ctrl = cache::control();
+                (ctrl.fetched, ctrl.fetch_gen) = saved_ctrl;
+            } else if let Some(origin) = origin_block(c, s.generation) {
+                // Ensure originating Tier-0 is marked `BLOCK_SUPERSEDED` even if `Published::Here` took an earlier dead
+                // L2 slot before probing `c.tier0_id`, clear `BLOCK_PROMOTING`, and forward its entry NOP safely.
                 if !cache::is_superseded(origin) {
                     cache::mark_superseded(origin);
                     cache::control().tier0_stats.promotes_upgraded += 1;
@@ -548,11 +606,13 @@ fn placed_inner(s: &mut State, c: &Completion) -> Result<(), usize> {
                 && s.generation == c.generation
                 && s.cpu.code_context() == c.context
                 && s.cpu.code_mode() == Some(CodeMode::Bits64)
-                && admit(s, winner_id, c.rip, s.generation, false) == cache::Admit::Yes
+                && admit(s, enter_id, c.rip, s.generation, false) == cache::Admit::Yes
                 && !at_breakpoint(&s.cpu, c.rip)
+                && (cache::block_by_id(enter_id).flags & cache::TRANSLATION == 0
+                    || cache::shared_at(cache::block_by_id(enter_id), c.rip, walk).is_ok())
             {
                 cache::select_l1(c.context);
-                cache::fill_l1(c.rip, winner_id, walk);
+                cache::fill_l1(c.rip, enter_id, walk);
             }
             Ok(())
         }

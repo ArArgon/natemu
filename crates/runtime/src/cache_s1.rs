@@ -560,7 +560,7 @@ pub fn publish_probe(new: &Block, cand: &Block, gens: &[AtomicU32], gen_wrapped:
 }
 
 /// Probe predicate with explicit `cand_id`, returning `Probe::Upgrade(cand_id)` when a non-system Tier-1 `new`
-/// replaces a single-page Tier-0 `cand` matching `(rip, context, source_gpa[0], spec)`.
+/// replaces a single-page Tier-0 `cand` (either absolute or `TRANSLATION`).
 pub fn publish_probe_for(
     new: &Block,
     cand_id: u32,
@@ -587,11 +587,25 @@ pub fn publish_probe_for(
         return Probe::Other;
     }
     if new.flags & TRANSLATION != 0 {
-        if cand.source_gpa == new.source_gpa
+        let same_key = cand.source_gpa[0] == new.source_gpa[0]
             && cand.context == new.context
-            && ((cand.rip ^ new.rip) & ((1 << 63) | 0xfff)) == 0
-        {
-            Probe::Match
+            && ((cand.rip ^ new.rip) & ((1 << 63) | 0xfff)) == 0;
+        if !same_key {
+            Probe::Other
+        } else if (cand.flags ^ new.flags) & TIER0 == 0 {
+            if cand.source_gpa == new.source_gpa {
+                Probe::Match
+            } else {
+                Probe::Other
+            }
+        } else if new.flags & (TIER0 | SYSTEM) == 0 && cand.flags & (TIER0 | SYSTEM) == TIER0 {
+            Probe::Upgrade(cand_id)
+        } else if new.flags & TIER0 != 0 && cand.flags & TIER0 == 0 {
+            if cand.source_gpa == new.source_gpa {
+                Probe::Match
+            } else {
+                Probe::Other
+            }
         } else {
             Probe::Other
         }
@@ -698,10 +712,15 @@ pub fn execute_match<'a>(
     ExecuteStep::Match(walked)
 }
 
-/// Probe predicate for `cache::template`: prefers a matching `TRANSLATION`, falling back to the first live `RELOCATABLE`
-/// absolute template (`best_abs`) after verifying post-walk liveness and generation currency.
+#[derive(Default)]
+struct TemplateBest {
+    t0_trans: Option<u32>,
+    t1_abs: Option<u32>,
+    t0_abs: Option<u32>,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn template_match<'a>(
+fn template_match_ranked<'a>(
     block_by_id: impl Fn(u32) -> &'a Block,
     id: u32,
     rip: u64,
@@ -711,13 +730,13 @@ pub fn template_match<'a>(
     gens: &[AtomicU32],
     gen_wrapped: &impl Fn() -> u64,
     mut page1: impl FnMut(u64) -> MappedPage,
-    best_abs: &mut Option<u32>,
+    best: &mut TemplateBest,
     saw_wrong_page1: &mut bool,
 ) -> Probe {
     let src_gpa1 = {
         let b = block_by_id(id);
         let st = state_acquire(b);
-        if st & BLOCK_DEAD != 0 {
+        if st & (BLOCK_DEAD | BLOCK_SUPERSEDED) != 0 {
             return Probe::Dead;
         }
         if st & BLOCK_READY == 0 {
@@ -763,28 +782,75 @@ pub fn template_match<'a>(
     }
     let b = block_by_id(id);
     let st_after = state_acquire(b);
-    if st_after & BLOCK_DEAD != 0 || !gens_live_in(gens, b, gen_wrapped()) {
+    if st_after & (BLOCK_DEAD | BLOCK_SUPERSEDED) != 0 || !gens_live_in(gens, b, gen_wrapped()) {
         return Probe::Dead;
     }
     if st_after & BLOCK_READY == 0 || b.flags & DEAD != 0 {
         return Probe::Other;
     }
     if b.flags & TRANSLATION != 0 {
-        Probe::Match
+        if b.flags & TIER0 == 0 {
+            Probe::Match
+        } else {
+            if best.t0_trans.is_none() {
+                best.t0_trans = Some(id);
+            }
+            Probe::Other
+        }
+    } else if b.flags & TIER0 == 0 {
+        if best.t1_abs.is_none() {
+            best.t1_abs = Some(id);
+        }
+        Probe::Other
     } else {
-        if best_abs.is_none() {
-            *best_abs = Some(id);
+        if best.t0_abs.is_none() {
+            best.t0_abs = Some(id);
         }
         Probe::Other
     }
 }
 
-/// Queries `table` for a `TRANSLATION` or the frame key's `RELOCATABLE` template at `(rip, gpa0, context)` (under
-/// the frame's key, [`fkeys::hash`]: a translation, and the one absolute record a key that
-/// [`publish_record_capped`] gives a slot there), then asks whether `hint` is a template of the key (U7: an absolute
-/// record is filed under its own address, [`fkeys::hash_at`]; when the shared slot was not made or its record does
-/// not fit this address, the caller's own last one, `cache::hint`). Returns the winning `record_id` after re-verifying any fallback
-/// `best_abs` post-probe. `hint` is any record of the table's epoch (or `None`): every field is checked here.
+/// Probe predicate for `cache::template`: prefers a non-`TIER0` `TRANSLATION` (`Match`), recording
+/// lower-priority `Tier-0 TRANSLATION` or `RELOCATABLE` templates while rejecting superseded entries.
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn template_match<'a>(
+    block_by_id: impl Fn(u32) -> &'a Block,
+    id: u32,
+    rip: u64,
+    gpa0: u64,
+    context: u64,
+    pic_mode: u64,
+    gens: &[AtomicU32],
+    gen_wrapped: &impl Fn() -> u64,
+    page1: impl FnMut(u64) -> MappedPage,
+    best_abs: &mut Option<u32>,
+    saw_wrong_page1: &mut bool,
+) -> Probe {
+    let mut best = TemplateBest {
+        t0_trans: None,
+        t1_abs: *best_abs,
+        t0_abs: None,
+    };
+    let probe = template_match_ranked(
+        block_by_id,
+        id,
+        rip,
+        gpa0,
+        context,
+        pic_mode,
+        gens,
+        gen_wrapped,
+        page1,
+        &mut best,
+        saw_wrong_page1,
+    );
+    *best_abs = best.t1_abs.or(best.t0_abs);
+    probe
+}
+
+/// Queries `table` in priority order: Tier-1 `TRANSLATION` > Tier-0 `TRANSLATION` > Tier-1 `RELOCATABLE` >
+/// Tier-0 `RELOCATABLE`, then falls back to `hint` (re-verifying liveness and generation currency).
 #[allow(clippy::too_many_arguments)]
 pub fn find_template<'a>(
     table: &Table<'_>,
@@ -798,10 +864,10 @@ pub fn find_template<'a>(
     mut page1: impl FnMut(u64) -> MappedPage,
     hint: Option<u32>,
 ) -> (Option<u32>, bool) {
-    let mut best_abs = None;
+    let mut best = TemplateBest::default();
     let mut saw_wrong_page1 = false;
     let found = table.find(fkeys::hash(gpa0, rip, context), |cand_id| {
-        template_match(
+        template_match_ranked(
             &block_by_id,
             cand_id,
             rip,
@@ -811,16 +877,15 @@ pub fn find_template<'a>(
             gens,
             gen_wrapped,
             &mut page1,
-            &mut best_abs,
+            &mut best,
             &mut saw_wrong_page1,
         )
     });
     if let Some(id) = found {
         return (Some(id), saw_wrong_page1);
     }
-    if let Some(id) = hint.filter(|_| best_abs.is_none()) {
-        // (A translation the hint names is as good as one the probe found: the same checks passed.)
-        if template_match(
+    if let Some(id) = hint
+        && template_match_ranked(
             &block_by_id,
             id,
             rip,
@@ -830,20 +895,19 @@ pub fn find_template<'a>(
             gens,
             gen_wrapped,
             &mut page1,
-            &mut best_abs,
+            &mut best,
             &mut saw_wrong_page1,
         ) == Probe::Match
-        {
-            return (Some(id), saw_wrong_page1);
-        }
+    {
+        return (Some(id), saw_wrong_page1);
     }
-    if let Some(abs_id) = best_abs {
-        let a = block_by_id(abs_id);
+    for cand_id in [best.t0_trans, best.t1_abs, best.t0_abs].into_iter().flatten() {
+        let a = block_by_id(cand_id);
         if state_acquire(a) & (BLOCK_READY | BLOCK_DEAD | BLOCK_SUPERSEDED) == BLOCK_READY
             && gens_live_in(gens, a, gen_wrapped())
             && a.flags & DEAD == 0
         {
-            return (Some(abs_id), saw_wrong_page1);
+            return (Some(cand_id), saw_wrong_page1);
         }
     }
     (None, saw_wrong_page1)
@@ -1006,7 +1070,7 @@ pub fn is_template(b: &Block) -> bool {
 /// may be taken.
 pub fn template_probe(new: &Block, cand: &Block, gens: &[AtomicU32], gen_wrapped: u64) -> Probe {
     let st = state_acquire(cand);
-    if st & BLOCK_DEAD != 0 {
+    if st & (BLOCK_DEAD | BLOCK_SUPERSEDED) != 0 {
         return Probe::Dead;
     }
     if st & BLOCK_READY == 0 {
@@ -1021,7 +1085,11 @@ pub fn template_probe(new: &Block, cand: &Block, gens: &[AtomicU32], gen_wrapped
         && cand.context == new.context
         && (cand.rip ^ new.rip) & ((1 << 63) | 0xfff) == 0
     {
-        Probe::Match
+        if new.flags & TIER0 == 0 && cand.flags & TIER0 != 0 {
+            Probe::Other
+        } else {
+            Probe::Match
+        }
     } else {
         Probe::Other
     }

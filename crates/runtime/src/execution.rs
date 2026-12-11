@@ -955,7 +955,8 @@ fn entered_shared(s: &mut State, t_id: u32, missed: u64) -> bool {
     }
     let t = cache::block_by_id(t_id);
     let unmarked = |g: u64| g != u64::MAX && !cache::marked(g);
-    cache::state_acquire(t) & (cache::BLOCK_READY | cache::BLOCK_DEAD) == cache::BLOCK_READY
+    cache::state_acquire(t) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED)
+        == cache::BLOCK_READY
         && cache::gens_live(t)
         && t.flags & cache::DEAD == 0
         && !t.source_gpa.iter().any(|&g| unmarked(g))
@@ -1192,9 +1193,9 @@ fn shared_target_eligible(
                 | cache::STEP
                 | cache::DEAD
                 | cache::TAIL_FLAG
-                | cache::TIER0
                 | area::INTERPRETED)
             == 0
+        && !cache::is_superseded(target)
         && target.rip == rip
         && !cache::is_unshareable(target)
         && cache::shares(target.context)
@@ -2456,7 +2457,10 @@ unsafe fn guard_miss_fast(
     }
     let pic = b.flags & cache::PIC != 0;
     let want_flags = cache::GUARDED | if pic { cache::PIC | cache::TRANSLATION } else { 0 };
-    if b.flags
+    if cache::state_acquire(b)
+        & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED)
+        != cache::BLOCK_READY
+        || b.flags
         & (cache::GUARDED
             | cache::DEAD
             | cache::TAIL_FLAG
@@ -3460,6 +3464,7 @@ struct Tier0Scratch {
     code_buf: [u8; 16384],
     sites_buf: [Site; natemu_abi::tier0::MAX_SITES],
     links_buf: [natemu_abi::execution::LinkPoint; natemu_abi::execution::MAX_LINK_POINTS],
+    relocs_buf: [u32; natemu_abi::execution::cache::MAX_RELOCS as usize],
 }
 const _: () = assert!(core::mem::size_of::<Tier0Scratch>() <= STAGING_BYTES);
 
@@ -3575,6 +3580,7 @@ unsafe fn try_tier0(
         &mut scratch.code_buf,
         &mut scratch.sites_buf,
         &mut scratch.links_buf,
+        &mut scratch.relocs_buf,
     ) {
         Ok(e) => e,
         Err(stop) => {
@@ -3591,11 +3597,17 @@ unsafe fn try_tier0(
     let (fetch_gen, block_walked, placed_epoch) =
         (cache::control().fetch_gen, walked(s), s.generation);
     let (mut t_icache, mut t_publish) = (0u64, 0u64);
+    let relocs_slice: &[u32] = if emitted.relocatable {
+        &scratch.relocs_buf[..emitted.relocs_len]
+    } else {
+        &[]
+    };
     let out = cache::place_tier0(
         rip,
         &scratch.code_buf[..emitted.code_len as usize],
         &scratch.sites_buf[..emitted.sites_len],
         &scratch.links_buf[..emitted.links_len],
+        relocs_slice,
         &emitted,
         context,
         s.source_gpa,
@@ -5246,15 +5258,16 @@ unsafe fn promote(frame_ptr: *mut NativeFrame, elr: u64, spsr: u64) -> ! {
     } else {
         b
     };
-    let Some((_, p_end)) = origin.promote_stub_offsets() else {
+    let Some((p_start, p_end)) = origin.promote_stub_offsets() else {
         halt_native([u64::from(cache::id_of(origin)), u64::from(origin.flags), elr], stop::UNKNOWN_ABORT)
     };
-    if cache::native_offset(b, svc_pc) + 4 != u64::from(p_end) || frame.x[0] != origin.rip {
-        halt_native([u64::from(cache::id_of(origin)), frame.x[0], elr], stop::UNKNOWN_ABORT)
+    if p_end != p_start + 4 || cache::native_offset(b, svc_pc) + 4 != u64::from(p_end) {
+        halt_native([u64::from(cache::id_of(origin)), u64::from(p_start), elr], stop::UNKNOWN_ABORT)
     }
     let mut s = unsafe { load() };
     bank(&mut s.cpu, frame, frame.nzcv, true, s.fp_trap_flags != 0);
-    s.cpu.rip = origin.rip;
+    let running_rip = cache::running_rip(origin);
+    s.cpu.rip = running_rip;
     if s.cpu.rflags & RFLAGS_RF != 0 && !rf_owns_entry(&s, b, origin, 0) {
         s.cpu.rflags &= !RFLAGS_RF;
     }
@@ -5283,13 +5296,13 @@ unsafe fn promote(frame_ptr: *mut NativeFrame, elr: u64, spsr: u64) -> ! {
             & (cache::BLOCK_SUPERSEDED | cache::BLOCK_NO_PROMOTE | cache::BLOCK_PROMOTING)
             == 0
     {
-        tier0_request_promote(&mut s, origin);
+        tier0_request_promote(&mut s, origin, running_rip);
     }
     unsafe { dispatch(&mut s) }
 }
 #[inline(always)]
-fn tier0_request_promote(s: &mut State, origin: &'static Block) {
-    ask::promote(s, origin);
+fn tier0_request_promote(s: &mut State, origin: &'static Block, rip: u64) {
+    ask::promote(s, origin, rip);
 }
 /// A block exit to the dispatcher's miss: guest state is in the static registers, NZCV (CF inverted) and PF/AF registers.
 /// Not inlined, as [`halt_native`]: `returned` holds no state copy (the nested-entry stack bound).
@@ -5443,6 +5456,8 @@ fn entered_rip(frame: &NativeFrame, b: &Block, elr: u64) -> (u64, Option<usize>)
             _ => cache::running_rip(b),
         };
         (rip, Some(word))
+    } else if b.flags & cache::PIC != 0 {
+        (cache::running_rip(b), None)
     } else {
         (b.rip, None)
     }
@@ -6057,7 +6072,7 @@ fn exit_boundary(b: &Block, offset: u64, frame: &NativeFrame) -> Option<(u64, bo
         && (offset == u64::from(natemu_abi::execution::ENTRY_OFFSET)
             || cache::is_tier0_relink_branch(b, offset))
     {
-        return Some((b.rip, false));
+        return Some((cache::running_rip(b), false));
     }
     (b.dispatch_exit != 0 && offset == u64::from(b.dispatch_exit)).then_some((frame.x[0], false))
 }

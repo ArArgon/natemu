@@ -15210,4 +15210,169 @@ mod tests {
             false,
         ));
     }
+
+    #[test]
+    fn tier0_translation_upgrade_and_template_priority() {
+        use super::runtime_cache_s1::{
+            MappedPage, find_template, publish_probe_for, publish_record_capped_upgrade, state_acquire,
+            template_probe,
+        };
+        use natemu_abi::shared::{Probe, Table};
+        use std::cell::UnsafeCell;
+        use std::sync::atomic::AtomicU32;
+
+        let gens = [const { AtomicU32::new(1) }; 8];
+        let mut t0_abs = test_block(0x40_1200, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        t0_abs.flags = cache::TIER0 | cache::RELOCATABLE;
+        let mut t1_abs = test_block(0x50_1200, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        t1_abs.flags = cache::RELOCATABLE;
+
+        let mut t0_trans = test_block(0x60_1200, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        t0_trans.flags = cache::TIER0 | cache::TRANSLATION | cache::PIC | cache::RELOCATABLE;
+        let mut t1_trans = test_block(0x70_1200, 0x2000, 0x3000, 3, 0, [1, 1], cache::BLOCK_UNREADY);
+        t1_trans.flags = cache::TRANSLATION | cache::PIC | cache::RELOCATABLE;
+
+        let blocks = [
+            UnsafeCell::new(test_block(0, u64::MAX, u64::MAX, 0, 0, [0, 0], 0)),
+            UnsafeCell::new(t0_abs),
+            UnsafeCell::new(t1_abs),
+            UnsafeCell::new(t0_trans),
+            UnsafeCell::new(t1_trans),
+        ];
+
+        // `template_probe`: live Tier-0 relocatable must not block Tier-1 relocatable (`Probe::Other`), while Tier-1 matches.
+        assert_eq!(
+            template_probe(
+                unsafe { &*blocks[2].get() },
+                unsafe { &*blocks[1].get() },
+                &gens,
+                0,
+            ),
+            Probe::Other
+        );
+        assert_eq!(
+            template_probe(
+                unsafe { &*blocks[1].get() },
+                unsafe { &*blocks[2].get() },
+                &gens,
+                0,
+            ),
+            Probe::Match
+        );
+
+        // `publish_probe_for`: Tier-1 TRANSLATION (even 2-page!) returns `Probe::Upgrade(3)` against 1-page Tier-0 TRANSLATION.
+        assert_eq!(
+            publish_probe_for(
+                unsafe { &*blocks[4].get() },
+                3,
+                unsafe { &*blocks[3].get() },
+                &gens,
+                0,
+            ),
+            Probe::Upgrade(3)
+        );
+
+        // `find_template` ranking: Tier-1 TRANSLATION > Tier-0 TRANSLATION > Tier-1 RELOCATABLE > Tier-0 RELOCATABLE.
+        let backing = [0u64; 64];
+        let slots = unsafe { std::slice::from_raw_parts(backing.as_ptr().cast::<AtomicU64>(), 64) };
+        let table = Table { slots, epoch: 1, window: 64 };
+        let l2_live = AtomicU64::new(0);
+        let key = natemu_abi::fkeys::hash(0x2000, 0x80_1200, 3);
+        // Put t0_abs (slot 0), t1_abs (slot 1), t0_trans (slot 2) at fkeys::hash.
+        assert!(matches!(
+            table.publish_capped(key, 1, &l2_live, 8, |_| Probe::Dead),
+            natemu_abi::shared::Published::Here
+        ));
+        assert!(matches!(
+            table.publish_capped(key, 2, &l2_live, 8, |id| template_probe(
+                unsafe { &*blocks[2].get() },
+                unsafe { &*blocks[id as usize].get() },
+                &gens,
+                0,
+            )),
+            natemu_abi::shared::Published::Here
+        ));
+        assert_eq!(
+            find_template(
+                &table,
+                |id| unsafe { &*blocks[id as usize].get() },
+                0x80_1200,
+                0x2000,
+                3,
+                1,
+                &gens,
+                &|| 0,
+                |_| MappedPage::Ok(0x3000, 0),
+                None,
+            )
+            .0,
+            Some(2),
+            "Tier-1 RELOCATABLE must beat Tier-0 RELOCATABLE"
+        );
+
+        // Add Tier-0 TRANSLATION (`id = 3`): beats Tier-1 RELOCATABLE (`2`).
+        assert!(matches!(
+            table.publish_capped(key, 3, &l2_live, 8, |_| Probe::Other),
+            natemu_abi::shared::Published::Here
+        ));
+        assert_eq!(
+            find_template(
+                &table,
+                |id| unsafe { &*blocks[id as usize].get() },
+                0x80_1200,
+                0x2000,
+                3,
+                1,
+                &gens,
+                &|| 0,
+                |_| MappedPage::Ok(0x3000, 0),
+                None,
+            )
+            .0,
+            Some(3),
+            "Tier-0 TRANSLATION must beat RELOCATABLE templates"
+        );
+
+        // Publish Tier-1 TRANSLATION (`id = 4`): upgrades `3` in place (`l2_live` stays 3), marks `3` SUPERSEDED, wins `find_template`.
+        let mut upgraded = None;
+        let out = publish_record_capped_upgrade(
+            &table,
+            |id| unsafe { &*blocks[id as usize].get() },
+            |id| blocks[id as usize].get(),
+            &gens,
+            &|| 0,
+            4,
+            1,
+            1,
+            Some((&l2_live, 8)),
+            |_| true,
+            || true,
+            || 1,
+            || {},
+            |_| {},
+            |old| upgraded = Some(old),
+            |_| {},
+        );
+        assert_eq!(out, super::runtime_cache_s1::PublishOutcome::Ready(4));
+        assert_eq!(upgraded, Some(3));
+        assert_eq!(l2_live.load(SeqCst), 3);
+        assert_ne!(state_acquire(unsafe { &*blocks[3].get() }) & cache::BLOCK_SUPERSEDED, 0);
+        assert_eq!(
+            find_template(
+                &table,
+                |id| unsafe { &*blocks[id as usize].get() },
+                0x80_1200,
+                0x2000,
+                3,
+                1,
+                &gens,
+                &|| 0,
+                |_| MappedPage::Ok(0x3000, 0),
+                None,
+            )
+            .0,
+            Some(4),
+            "Tier-1 TRANSLATION must win after upgrading Tier-0 TRANSLATION"
+        );
+    }
 }

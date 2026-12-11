@@ -470,6 +470,124 @@ fn decode_block_boundaries_limits_and_stops() {
 }
 
 #[test]
+fn pic_reloc_and_promote_stub_contract() {
+    use crate::execution::relocate_code_mode;
+    use crate::pic;
+
+    // 1. Canonical user block with RIP-relative EA, Jcc, CALL rel32, CALL rax, JMP, fallthrough, and 1-word promote_stub.
+    let mut code = [0u8; 16 * 1024];
+    let mut sites = [unsafe { core::mem::zeroed() }; MAX_SITES];
+    let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
+    let mut relocs = [0u32; crate::execution::cache::MAX_RELOCS as usize];
+
+    let guest_rip_ea_call = [
+        0x48, 0x8b, 0x05, 0x20, 0x00, 0x00, 0x00, // mov rax, [rip + 0x20]
+        0x48, 0x8d, 0x0d, 0xf0, 0xff, 0xff, 0xff, // lea rcx, [rip - 0x10]
+        0x75, 0x10,                               // jne +0x10
+        0xe8, 0x30, 0x00, 0x00, 0x00,             // call +0x30
+    ];
+    let rip_user = 0x7f12_3456_7400u64;
+    let cfg = EmitConfig::for_runtime(256, 2, 0x10_4000);
+    let e = compile_block_with_relocs(
+        rip_user,
+        &guest_rip_ea_call,
+        &cfg,
+        &mut code,
+        &mut sites,
+        &mut links,
+        &mut relocs,
+    )
+    .unwrap();
+    assert!(e.relocatable);
+    assert!(e.has_prologue);
+    assert_eq!(e.promote_stub_end, e.promote_stub_off + 4);
+    assert_eq!(e.relocs_len, 5, "2 RIP EAs + 1 CALL retaddr + 2 LinkPoints (call + jcc)");
+
+    let raw = code[..e.code_len as usize].to_vec();
+    let rel = &relocs[..e.relocs_len];
+    pic::eligible(&raw, rel, &links[..e.links_len], rip_user, false).expect("pic::eligible");
+
+    let mut pic_code = raw.clone();
+    let mut pic_links = [LinkPoint::NONE; MAX_LINK_POINTS];
+    pic_links[..e.links_len].copy_from_slice(&links[..e.links_len]);
+    pic::rewrite(&mut pic_code, rel, &mut pic_links, rip_user, false).expect("pic::rewrite");
+    assert!(pic::proved(
+        |o| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap()),
+        |o| u32::from_le_bytes(pic_code[o..o + 4].try_into().unwrap()),
+        raw.len(),
+        rel,
+        &pic_links,
+        rip_user,
+        e.dispatch_exit,
+        false,
+    ));
+
+    // Also test indirect CALL rax (`ff d0`) + JMP + fallthrough under relocate_code_mode.
+    let guest_ind = [
+        0xff, 0xd0,       // call rax
+    ];
+    let e_ind = compile_block_with_relocs(
+        rip_user,
+        &guest_ind,
+        &cfg,
+        &mut code,
+        &mut sites,
+        &mut links,
+        &mut relocs,
+    )
+    .unwrap();
+    assert!(e_ind.relocatable);
+    assert_eq!(e_ind.relocs_len, 1);
+    let raw_ind = code[..e_ind.code_len as usize].to_vec();
+    let rel_ind = &relocs[..e_ind.relocs_len];
+    pic::eligible(&raw_ind, rel_ind, &links[..e_ind.links_len], rip_user, false).unwrap();
+    let mut reloc_code = raw_ind.clone();
+    let mut reloc_links = [LinkPoint::NONE; MAX_LINK_POINTS];
+    reloc_links[..e_ind.links_len].copy_from_slice(&links[..e_ind.links_len]);
+    relocate_code_mode(
+        &mut reloc_code,
+        rel_ind,
+        &mut reloc_links,
+        rip_user,
+        0x7f34_5678_9400,
+        e_ind.guest_bytes,
+        false,
+    )
+    .expect("relocate_code_mode");
+
+    // 2. Canonical upper-half kernel address + sequential JMP + fallthrough (`4-word` `load_rip_u64`).
+    let rip_kern = 0xffff_8880_1234_5600u64;
+    let e_kern = compile_block_with_relocs(
+        rip_kern,
+        &[0x48, 0x01, 0xc8, 0xeb, 0x10], // add rax, rcx; jmp +0x10
+        &cfg,
+        &mut code,
+        &mut sites,
+        &mut links,
+        &mut relocs,
+    )
+    .unwrap();
+    assert!(e_kern.relocatable);
+    let raw_k = code[..e_kern.code_len as usize].to_vec();
+    pic::eligible(&raw_k, &relocs[..e_kern.relocs_len], &links[..e_kern.links_len], rip_kern, false).unwrap();
+
+    // 3. Non-canonical branch fallback marks `relocatable == false` and `relocs_len == 0`.
+    let rip_edge = 0x0000_7fff_ffff_fff8u64;
+    let e_nc = compile_block_with_relocs(
+        rip_edge,
+        &[0xeb, 0x20], // jmp +0x20 -> 0x0000_8000_0000_001a (non-canonical)
+        &cfg,
+        &mut code,
+        &mut sites,
+        &mut links,
+        &mut relocs,
+    )
+    .unwrap();
+    assert!(!e_nc.relocatable);
+    assert_eq!(e_nc.relocs_len, 0);
+}
+
+#[test]
 fn liveness_and_prologue_layout() {
     let mut code = [0u8; 4096];
     let mut sites = [unsafe { core::mem::zeroed() }; MAX_SITES];
@@ -512,7 +630,8 @@ fn check_emitted_invariants(rip: u64, bytes: &[u8], cfg: &EmitConfig) -> Emitted
     let mut code = [0u8; 16 * 1024];
     let mut sites = [unsafe { core::mem::zeroed() }; MAX_SITES];
     let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
-    let e = compile_block(rip, bytes, cfg, &mut code, &mut sites, &mut links).unwrap();
+    let mut relocs = [0u32; crate::execution::cache::MAX_RELOCS as usize];
+    let e = compile_block_with_relocs(rip, bytes, cfg, &mut code, &mut sites, &mut links, &mut relocs).unwrap();
     assert_eq!(e.code_len % 4, 0);
     assert!(e.body_offset as usize == 8 + 4 * cfg.prologue_words);
     assert!(e.sites_len <= MAX_SITES);
@@ -546,10 +665,23 @@ fn check_emitted_invariants(rip: u64, bytes: &[u8], cfg: &EmitConfig) -> Emitted
     }
     if e.has_prologue {
         let svc_promote_word = 0xd400_0001u32 | (u32::from(crate::execution::svc::PROMOTE) << 5);
-        assert!(e.promote_stub_off >= e.body_offset && e.promote_stub_end > e.promote_stub_off && e.promote_stub_end <= e.code_len);
-        assert_eq!(word_at(u64::from(e.promote_stub_end - 4)), svc_promote_word);
+        assert!(e.promote_stub_off >= e.body_offset && e.promote_stub_end == e.promote_stub_off + 4 && e.promote_stub_end <= e.code_len);
+        assert_eq!(word_at(u64::from(e.promote_stub_off)), svc_promote_word);
     } else {
         assert_eq!((e.promote_stub_off, e.promote_stub_end), (0, 0));
+    }
+    if e.relocatable {
+        if let Err(why) = crate::pic::eligible(
+            &code[..e.code_len as usize],
+            &relocs[..e.relocs_len],
+            &links[..e.links_len],
+            rip,
+            false,
+        ) {
+            assert_eq!(why, crate::pic::refusal::REACH, "unexpected pic refusal {why} at rip={rip:#x}");
+        }
+    } else {
+        assert_eq!(e.relocs_len, 0);
     }
 
     let mut prev_nat = None;
@@ -1927,7 +2059,7 @@ mod arm64_exec {
             assert!(e.has_prologue);
             assert_eq!(e.body_offset, TIER0_BODY_OFFSET);
             assert!(e.promote_stub_off >= e.body_offset);
-            assert!(e.promote_stub_end > e.promote_stub_off);
+            assert_eq!(e.promote_stub_end, e.promote_stub_off + 4);
         }
 
         let b_pos_1 = arena.stage(rip_pos, &guest, &cfg_pos_1);
@@ -1970,7 +2102,7 @@ mod arm64_exec {
             st.gpr[0] = 0x10;
             st.gpr[1] = 0x20;
             arena.run_from_entry(&b_pos_1, &mut st);
-            assert_eq!((st.exit_tag, st.exit_rip), (TAG_PROMOTE, rip_pos));
+            assert_eq!(st.exit_tag, TAG_PROMOTE);
             assert_eq!(st.gpr[0], 0x10, "promote_stub must run before body modifies RAX");
             assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC, flags_in & ARITHMETIC);
             assert_eq!(read_counter(backing, 2, gpa_pos, rip_pos), run);
@@ -1987,7 +2119,7 @@ mod arm64_exec {
                 st.gpr[1] = 8;
                 arena.run_from_entry(blk, &mut st);
                 if run % 4 == 0 {
-                    assert_eq!((st.exit_tag, st.exit_rip), (TAG_PROMOTE, rip));
+                    assert_eq!(st.exit_tag, TAG_PROMOTE);
                     assert_eq!(st.gpr[0], 7);
                     assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC, flags_in & ARITHMETIC);
                 } else {
@@ -2008,7 +2140,7 @@ mod arm64_exec {
             st.gpr[1] = 2;
             arena.run_from_entry(&b_pos_5_pow2, &mut st);
             if run % 8 == 0 {
-                assert_eq!((st.exit_tag, st.exit_rip), (TAG_PROMOTE, rip_pos));
+                assert_eq!(st.exit_tag, TAG_PROMOTE);
             } else {
                 assert_eq!((st.exit_tag, st.gpr[0]), (0, 3));
             }
@@ -2023,7 +2155,7 @@ mod arm64_exec {
             st.gpr[1] = 4;
             arena.run_from_entry(&b_col_a, &mut st);
             if run == 4 {
-                assert_eq!((st.exit_tag, st.exit_rip), (TAG_PROMOTE, rip_col_a));
+                assert_eq!(st.exit_tag, TAG_PROMOTE);
             } else {
                 assert_eq!((st.exit_tag, st.gpr[0]), (0, 7));
             }
@@ -2036,7 +2168,6 @@ mod arm64_exec {
             st.gpr[1] = 6;
             arena.run_from_entry(&b_col_b, &mut st);
             if st.exit_tag == TAG_PROMOTE {
-                assert_eq!(st.exit_rip, rip_col_b);
                 triggers_b.push(hit);
             } else {
                 assert_eq!((st.exit_tag, st.gpr[0]), (0, 11));
@@ -2068,7 +2199,7 @@ mod arm64_exec {
             st.gpr[1] = 23;
             arena.run_from_entry(&b_pos_512, &mut st);
             if run % 512 == 0 {
-                assert_eq!((st.exit_tag, st.exit_rip), (TAG_PROMOTE, rip_pos));
+                assert_eq!(st.exit_tag, TAG_PROMOTE);
                 assert_eq!(st.gpr[0], 100);
                 assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC, CF | ZF);
                 assert_eq!(read_counter(backing, 2, gpa_pos + 0x2000, rip_pos), run);

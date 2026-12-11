@@ -2678,7 +2678,7 @@ fn publish(
             let winner = block_by_id(winner_id);
             if let Some(old_id) = upgraded_tier0 {
                 control().tier0_stats.promotes_upgraded += 1;
-                if winner_id == new_id && winner.flags & (TIER0 | SYSTEM | TRANSLATION) == 0 {
+                if winner_id == new_id && winner.flags & (TIER0 | SYSTEM) == 0 {
                     forward_tier0(old_id, winner_id, placed_epoch);
                 }
             }
@@ -2877,6 +2877,7 @@ pub fn place_tier0(
     code_bytes: &[u8],
     sites_slice: &[Site],
     links_slice: &[LinkPoint],
+    relocs_slice: &[u32],
     emitted: &natemu_abi::tier0::EmittedBlock,
     context: u64,
     source_gpa: [u64; 2],
@@ -2910,8 +2911,11 @@ pub fn place_tier0(
         (0, 0)
     };
     let lead = guard_lead(rip, emitted.guest_bytes, context, source_gpa, walked);
-    let tail_bytes = core::mem::size_of_val(sites_slice);
-    let rec_need = (size_of::<Block>() + tail_bytes) as u64;
+    let relocatable = emitted.relocatable && relocs_slice.len() <= MAX_RELOCS as usize;
+    let reloc_count = if relocatable { relocs_slice.len() } else { 0 };
+    let sites_bytes = core::mem::size_of_val(sites_slice);
+    let relocs_bytes = 4 * reloc_count;
+    let rec_need = (size_of::<Block>() + sites_bytes + relocs_bytes) as u64;
     if !fits_empty_store_code(u64::from(size), lead, rec_need) {
         return PlaceOutcome::TooBig;
     }
@@ -2937,7 +2941,12 @@ pub fn place_tier0(
         owner: vcpu() as u32,
         flags: TIER0
             | if emitted.has_prologue { TIER0_PROLOGUE } else { 0 }
-            | if lead != 0 { GUARDED } else { 0 },
+            | if lead != 0 { GUARDED } else { 0 }
+            | if relocatable {
+                RELOCATABLE | ((reloc_count as u32) << RELOCS_SHIFT)
+            } else {
+                0
+            },
         dispatch_exit: emitted.dispatch_exit,
         rep_exits: 0,
         links,
@@ -2970,10 +2979,16 @@ pub fn place_tier0(
     let t_ic1 = tier0_tick();
     *icache_ticks = t_ic1.wrapping_sub(t_ic0);
     let Some((id, rec_end)) = (unsafe {
-        file_unready_code(record, sites_slice.as_ptr().cast(), tail_bytes, 0)
+        file_unready_code(record, sites_slice.as_ptr().cast(), sites_bytes, relocs_bytes)
     }) else {
         return PlaceOutcome::Full;
     };
+    if reloc_count != 0 {
+        unsafe {
+            let reloc_dst = sites(block_by_id(id)).as_ptr_range().end.cast::<u8>().cast_mut();
+            copy_record(reloc_dst, relocs_slice.as_ptr().cast(), relocs_bytes);
+        }
+    }
     let t_pub0 = tier0_tick();
     let out = publish_and_prelink(id, placed_epoch, missed, StoreCommit::Tier0 { claim, rec_end }, host);
     let t_pub1 = tier0_tick();
@@ -3043,6 +3058,14 @@ pub fn share(
         return ShareOutcome::Stale;
     }
     let t0 = block_by_id(t_id);
+    if is_superseded(t0) {
+        return ShareOutcome::Stale;
+    }
+    let is_tier0 = t0.flags & TIER0 != 0;
+    const NOP: u32 = 0xd503_201f;
+    if is_tier0 && word(u64::from(t0.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET)) != NOP {
+        return ShareOutcome::Stale;
+    }
     if run_tested(t0) {
         unsafe { crate::cache_s1::mark_unshareable(block_ptr_by_id(t_id)) };
         return ShareOutcome::Ineligible;
@@ -3061,6 +3084,10 @@ pub fn share(
             && area::ctlb_frame_ok(0, t.source_gpa[0])
     };
     let pic_lead = PIC_LEAD + if guarded { GUARD_LEAD } else { 0 };
+    enum ShareClaim {
+        Code(StoreCodeClaim),
+        Tier0(StoreTier0Claim),
+    }
     let (claim, start, code, code_end, from, size, tail_bytes) = {
         let t = block_by_id(t_id);
         let tail_bytes = size_of::<Site>() * t.sites_count as usize + 4 * relocs(t).len();
@@ -3068,20 +3095,37 @@ pub fn share(
         if !fits_empty_store_code(u64::from(t.code_size), pic_lead, rec_need) {
             return ShareOutcome::TooBig;
         }
-        let Some(claim) = reserve_store_code(u64::from(t.code_size), pic_lead, 0) else {
-            return ShareOutcome::Full;
+        let claim = if is_tier0 {
+            let Some(c) = reserve_store_tier0(u64::from(t.code_size), pic_lead) else {
+                return ShareOutcome::Full;
+            };
+            ShareClaim::Tier0(c)
+        } else {
+            let Some(c) = reserve_store_code(u64::from(t.code_size), pic_lead, 0) else {
+                return ShareOutcome::Full;
+            };
+            ShareClaim::Code(c)
+        };
+        let (start, code, code_end) = match claim {
+            ShareClaim::Code(c) => (c.start, c.code, c.code_end),
+            ShareClaim::Tier0(c) => (c.start, c.code, c.code_end),
         };
         (
             claim,
-            claim.start,
-            claim.code,
-            claim.code_end,
+            start,
+            code,
+            code_end,
             u64::from(t.code),
             t.code_size as usize,
             tail_bytes,
         )
     };
-    let (ineligible, record, tail_ptr, tail) = {
+    enum ShareBuild {
+        Ready { record: Block, tail_ptr: *const u8, tail: usize },
+        Stale,
+        Ineligible,
+    }
+    let built = {
         let t = block_by_id(t_id);
         // `t`'s link points' words as admitted: (offset, first word) and (its `svc` word's offset, `svc #LINK`).
         let mut admitted = [(u64::MAX, 0u32); 2 * MAX_LINK_POINTS];
@@ -3111,89 +3155,106 @@ pub fn share(
                 (write_base + from) as *const u8,
                 size,
             );
-            for &(o, w) in admitted.iter().filter(|(o, _)| *o != u64::MAX) {
-                at[o as usize..o as usize + 4].copy_from_slice(&w.to_le_bytes());
-            }
-            for o in sites(t).iter().map(|s| u64::from(s.native_offset) + 4).filter(|&o| o + 4 <= size as u64 && probe_branch(o)) {
-                at[o as usize..o as usize + 4].copy_from_slice(&natemu_abi::execution::DISPATCH_PLACEHOLDER.to_le_bytes());
-            }
-            for o in sites(t).iter().map(|s| u64::from(s.native_offset)).filter(|&o| o + 4 <= size as u64) {
-                if let Some(w) = admitted_adr(t, o) {
+            let entry_off = natemu_abi::execution::ENTRY_OFFSET as usize;
+            let entry_nop = at.get(entry_off..entry_off + 4)
+                .is_some_and(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]) == NOP);
+            if is_tier0 && (is_superseded(t) || !entry_nop) {
+                ShareBuild::Stale
+            } else {
+                for &(o, w) in admitted.iter().filter(|(o, _)| *o != u64::MAX) {
                     at[o as usize..o as usize + 4].copy_from_slice(&w.to_le_bytes());
                 }
-            }
-            let bits32 = bits32(t.context);
-            if let Err(why) = pic::eligible(at, relocs(t), &t.links, t.rip, bits32) {
-                counted(why);
-                (true, None, core::ptr::null(), 0)
-            } else {
-                if pic::rewrite(at, relocs(t), &mut links, t.rip, bits32).is_err() {
-                    counted(count::UNPROVED);
-                    if control().reuse != REUSE_CHECK {
-                        crate::cache_s1::mark_unshareable(block_ptr_by_id(t_id));
-                    }
-                    return ShareOutcome::Ineligible;
+                for o in sites(t).iter().map(|s| u64::from(s.native_offset) + 4).filter(|&o| o + 4 <= size as u64 && probe_branch(o)) {
+                    at[o as usize..o as usize + 4].copy_from_slice(&natemu_abi::execution::DISPATCH_PLACEHOLDER.to_le_bytes());
                 }
-                relocate(code, u64::from(t.dispatch_exit), dispatcher_for(t.context));
-                ((write_base + code - 16) as *mut [u32; 4]).write_volatile([
-                    0,
-                    0,
-                    0,
-                    pic::AND_PAGE,
-                ]);
-                let at = core::slice::from_raw_parts_mut((write_base + code) as *mut u8, size);
-                poison(t, at);
-                let rewritten = |o: usize| u32::from_le_bytes(at[o..o + 4].try_into().unwrap_or([0; 4]));
-                if !pic::proved(
-                    original,
-                    rewritten,
-                    size,
-                    relocs(t),
-                    &links,
-                    t.rip,
-                    t.dispatch_exit,
-                    bits32,
-                ) {
-                    counted(count::UNPROVED);
-                    if control().reuse != REUSE_CHECK {
-                        crate::cache_s1::mark_unshareable(block_ptr_by_id(t_id));
+                for o in sites(t).iter().map(|s| u64::from(s.native_offset)).filter(|&o| o + 4 <= size as u64) {
+                    if let Some(w) = admitted_adr(t, o) {
+                        at[o as usize..o as usize + 4].copy_from_slice(&w.to_le_bytes());
                     }
-                    return ShareOutcome::Ineligible;
                 }
-                point_probes(code, sites(t).iter().copied(), t.context);
-                let flags = TRANSLATION
-                    | PIC
-                    | if guarded { GUARDED } else { 0 }
-                    | t.flags & (RELOCATABLE | MAX_RELOCS << RELOCS_SHIFT | STI_FIRST);
-                let gens = fetch_gen.unwrap_or(t.page_generations);
-                let record = Block {
-                    code: code as u32,
-                    owner: vcpu() as u32,
-                    flags,
-                    links,
-                    shared: 0,
-                    hot: claim.next_seg.hot_used as u32,
-                    hot_size: 0,
-                    hot_body: 0,
-                    patch: [0; MAX_LINK_POINTS],
-                    state: area::BLOCK_UNREADY,
-                    page_generations: [
-                        gens[0],
-                        if t.source_gpa[1] == u64::MAX { 0 } else { gens[1] },
-                    ],
-                    ..*t
-                };
-                write_guard(&record);
-                (false, Some(record), sites(t).as_ptr().cast(), tail_bytes)
+                let bits32 = bits32(t.context);
+                if let Err(why) = pic::eligible(at, relocs(t), &t.links, t.rip, bits32) {
+                    counted(why);
+                    ShareBuild::Ineligible
+                } else {
+                    if pic::rewrite(at, relocs(t), &mut links, t.rip, bits32).is_err() {
+                        counted(count::UNPROVED);
+                        if control().reuse != REUSE_CHECK {
+                            crate::cache_s1::mark_unshareable(block_ptr_by_id(t_id));
+                        }
+                        return ShareOutcome::Ineligible;
+                    }
+                    relocate(code, u64::from(t.dispatch_exit), dispatcher_for(t.context));
+                    ((write_base + code - 16) as *mut [u32; 4]).write_volatile([
+                        0,
+                        0,
+                        0,
+                        pic::AND_PAGE,
+                    ]);
+                    let at = core::slice::from_raw_parts_mut((write_base + code) as *mut u8, size);
+                    poison(t, at);
+                    let rewritten = |o: usize| u32::from_le_bytes(at[o..o + 4].try_into().unwrap_or([0; 4]));
+                    if !pic::proved(
+                        original,
+                        rewritten,
+                        size,
+                        relocs(t),
+                        &links,
+                        t.rip,
+                        t.dispatch_exit,
+                        bits32,
+                    ) {
+                        counted(count::UNPROVED);
+                        if control().reuse != REUSE_CHECK {
+                            crate::cache_s1::mark_unshareable(block_ptr_by_id(t_id));
+                        }
+                        return ShareOutcome::Ineligible;
+                    }
+                    point_probes(code, sites(t).iter().copied(), t.context);
+                    let flags = TRANSLATION
+                        | PIC
+                        | if guarded { GUARDED } else { 0 }
+                        | t.flags
+                            & (RELOCATABLE
+                                | MAX_RELOCS << RELOCS_SHIFT
+                                | STI_FIRST
+                                | TIER0
+                                | TIER0_PROLOGUE);
+                    let gens = fetch_gen.unwrap_or(t.page_generations);
+                    let hot = match claim {
+                        ShareClaim::Code(c) => c.next_seg.hot_used as u32,
+                        ShareClaim::Tier0(_) => 0,
+                    };
+                    let record = Block {
+                        code: code as u32,
+                        owner: vcpu() as u32,
+                        flags,
+                        links,
+                        shared: 0,
+                        hot,
+                        hot_size: 0,
+                        hot_body: 0,
+                        patch: [0; MAX_LINK_POINTS],
+                        state: area::BLOCK_UNREADY,
+                        page_generations: [
+                            gens[0],
+                            if t.source_gpa[1] == u64::MAX { 0 } else { gens[1] },
+                        ],
+                        ..*t
+                    };
+                    write_guard(&record);
+                    ShareBuild::Ready { record, tail_ptr: sites(t).as_ptr().cast(), tail: tail_bytes }
+                }
             }
         }
     };
-    if ineligible {
-        unsafe { crate::cache_s1::mark_unshareable(block_ptr_by_id(t_id)) };
-        return ShareOutcome::Ineligible;
-    }
-    let Some(record) = record else {
-        return ShareOutcome::Ineligible;
+    let (record, tail_ptr, tail) = match built {
+        ShareBuild::Ready { record, tail_ptr, tail } => (record, tail_ptr, tail),
+        ShareBuild::Stale => return ShareOutcome::Stale,
+        ShareBuild::Ineligible => {
+            unsafe { crate::cache_s1::mark_unshareable(block_ptr_by_id(t_id)) };
+            return ShareOutcome::Ineligible;
+        }
     };
     synchronize_code(
         code_write_va() + start,
@@ -3203,12 +3264,16 @@ pub fn share(
     let Some((new_id, rec_end)) = (unsafe { file_unready_code(record, tail_ptr, tail, 0) }) else {
         return ShareOutcome::Full;
     };
+    let commit = match claim {
+        ShareClaim::Code(c) => StoreCommit::Code { claim: c, hot_end: None, rec_end },
+        ShareClaim::Tier0(c) => StoreCommit::Tier0 { claim: c, rec_end },
+    };
     let extra_live = || live_marked(t_id) && source_id.is_none_or(live_marked);
     match publish(
         new_id,
         missed,
         missed,
-        StoreCommit::Code { claim, hot_end: None, rec_end },
+        commit,
         extra_live,
         &mut || {
             crate::execution::take_invalidations(s);
@@ -4127,6 +4192,9 @@ pub fn copy(
     }
     if b.flags & PIC != 0 {
         return Err(natemu_abi::execution::refusal::PLACE); // a translation is shared, not copied
+    }
+    if b.flags & TIER0 != 0 {
+        return Err(0); // Tier-0 blocks are recompiled or shared via `cache::share`, never copied as Tier-1
     }
     let run = run_return(b);
     if run.is_some_and(|(o, admitted, split)| {
@@ -5244,10 +5312,11 @@ fn direct_limits_held(form: crate::cache_s1::Form, source_pic: bool, target: &Bl
     }
 }
 
-/// Records an incoming `Form::Local` or `Form::Guarded` branch site into a `TIER0` target's
-/// `Block::patch` slots (`hot_size == 0`) for direct back-patching on Tier-1 promotion.
+/// Records an incoming `Form::Local`, `Form::Guarded`, or `Form::GuardedPic` branch site into a
+/// `TIER0` target's `Block::patch` slots (`hot_size == 0`) for direct back-patching on Tier-1 promotion.
 fn record_tier0_incoming(target: &Block, at_off: u64, is_guarded: bool) {
-    if target.flags & (TIER0 | PIC | TRANSLATION) != TIER0
+    let tier0_kind = target.flags & (TIER0 | TRANSLATION | PIC);
+    if (tier0_kind != TIER0 && tier0_kind != (TIER0 | TRANSLATION | PIC))
         || target.hot_size != 0
         || is_superseded(target)
         || is_dead(target)
@@ -5282,10 +5351,11 @@ fn patch_matching_exits(
 ) -> (u64, bool) {
     use crate::cache_s1::Form;
     let direct = matches!(form, Form::Local | Form::Guarded | Form::GuardedPic);
-    let record_incoming = matches!(form, Form::Local | Form::Guarded)
-        && code.flags & (TIER0 | PIC | TRANSLATION) == TIER0
+    let tier0_kind = code.flags & (TIER0 | TRANSLATION | PIC);
+    let record_incoming = matches!(form, Form::Local | Form::Guarded | Form::GuardedPic)
+        && (tier0_kind == TIER0 || tier0_kind == (TIER0 | TRANSLATION | PIC))
         && !is_superseded(code);
-    let is_guarded = form == Form::Guarded;
+    let is_guarded = matches!(form, Form::Guarded | Form::GuardedPic);
     let mut made = 0;
     let mut far = false;
     for p in source.links.iter().filter(|p| named(p)) {
@@ -5642,8 +5712,8 @@ pub fn forward_tier0(tier0_id: u32, tier1_id: u32, generation: u64) {
 fn forward_tier0_guard(tier0: &Block, tier1: &Block) {
     const NOP: u32 = 0xd503_201f;
     if is_superseded(tier1)
-        || tier0.flags & (GUARDED | PIC) != GUARDED
-        || tier1.flags & (GUARDED | PIC) != GUARDED
+        || (tier0.flags & (GUARDED | PIC)) != (tier1.flags & (GUARDED | PIC))
+        || tier0.flags & GUARDED == 0
     {
         return;
     }
@@ -5666,7 +5736,7 @@ fn forward_tier0_guard(tier0: &Block, tier1: &Block) {
         None => check_stub(tier0, tier0_guard),
     }
 }
-/// R2-safe direct back-patching of incoming `Form::Local` / `Form::Guarded` branch sites recorded in `tier0.patch`.
+/// R2-safe direct back-patching of incoming `Form::Local` / `Form::Guarded` / `Form::GuardedPic` branch sites recorded in `tier0.patch`.
 fn backpatch_tier0_callers(tier0: &Block, tier1: &Block) {
     if tier0.hot_size != 0 {
         return;
@@ -5675,7 +5745,8 @@ fn backpatch_tier0_callers(tier0: &Block, tier1: &Block) {
     let tier0_entry = tier0.entry_at(0);
     let tier0_guard = u64::from(tier0.code).wrapping_sub(u64::from(tier0.guard_lead()));
     let tier1_entry = tier1.entry_at(0);
-    let tier1_guard_ok = tier1.flags & (GUARDED | PIC) == GUARDED;
+    let tier1_guard_ok = (tier0.flags & (GUARDED | PIC)) == (tier1.flags & (GUARDED | PIC))
+        && tier0.flags & GUARDED != 0;
     let tier1_guard = u64::from(tier1.code).wrapping_sub(u64::from(tier1.guard_lead()));
     for slot in &tier0.patch {
         let packed = unsafe { AtomicU32::from_ptr((&raw const *slot).cast_mut()) }.load(Acquire);
@@ -5686,7 +5757,7 @@ fn backpatch_tier0_callers(tier0: &Block, tier1: &Block) {
             continue;
         }
         let (old_dest, new_dest) = if is_guarded {
-            if tier0.flags & GUARDED == 0 || !tier1_guard_ok {
+            if !tier1_guard_ok {
                 continue;
             }
             (tier0_guard, tier1_guard)
@@ -5722,12 +5793,19 @@ fn try_forward_tier0(
     }
     let tier0 = block_by_id(tier0_id);
     let tier1 = code_of(block_by_id(tier1_id));
+    let is_pic = tier0.flags & PIC != 0;
+    let same_rip = if is_pic {
+        ((tier0.rip ^ tier1.rip) & ((1 << 63) | 0xfff)) == 0
+    } else {
+        tier0.rip == tier1.rip
+    };
     if tier0.flags & (TIER0 | TAIL_FLAG | STEP | SYSTEM) != TIER0
-        || tier1.flags & (TIER0 | TRANSLATION | INSTANCE | SYSTEM | STEP | TAIL_FLAG | area::INTERPRETED) != 0
+        || tier1.flags & (TIER0 | INSTANCE | SYSTEM | STEP | TAIL_FLAG | area::INTERPRETED) != 0
+        || (tier0.flags ^ tier1.flags) & (TRANSLATION | PIC) != 0
+        || !same_rip
+        || tier0.context != tier1.context
         || is_dead(tier0)
         || is_dead(tier1)
-        || tier0.rip != tier1.rip
-        || tier0.context != tier1.context
     {
         return ForwardOutcome::Done;
     }
@@ -5737,9 +5815,12 @@ fn try_forward_tier0(
     }
     let is_blocked = |stamp: u64| -> (bool, u64) {
         let waits = if stamp == 0 { u64::MAX } else { behind(stamp) };
-        let blocked = armed_count().load(SeqCst) != 0
-            || limited(tier1.rip, tier1.guest_bytes)
-            || waits != 0;
+        let limit_held = if is_pic {
+            any_limit()
+        } else {
+            limited(tier1.rip, tier1.guest_bytes)
+        };
+        let blocked = armed_count().load(SeqCst) != 0 || limit_held || waits != 0;
         (blocked, waits)
     };
     let same_pages = tier1.source_gpa == tier0.source_gpa

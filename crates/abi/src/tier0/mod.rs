@@ -250,6 +250,8 @@ pub struct EmittedBlock {
     pub promote_stub_end: u32,
     pub sites_len: usize,
     pub links_len: usize,
+    pub relocs_len: usize,
+    pub relocatable: bool,
     pub dispatch_exit: u32,
     pub relink_stub_off: u32,
     pub relink_branch_off: u32,
@@ -513,6 +515,20 @@ pub fn compile_block(
     sites_buf: &mut [Site],
     links_buf: &mut [LinkPoint],
 ) -> Result<EmittedBlock, EmitStop> {
+    let mut relocs = [0u32; crate::execution::cache::MAX_RELOCS as usize];
+    compile_block_with_relocs(rip, bytes, cfg, code_buf, sites_buf, links_buf, &mut relocs)
+}
+
+/// [`compile_block`] capturing packed `RELOC_MOVE` entries into `relocs_buf`.
+pub fn compile_block_with_relocs(
+    rip: u64,
+    bytes: &[u8],
+    cfg: &EmitConfig,
+    code_buf: &mut [u8],
+    sites_buf: &mut [Site],
+    links_buf: &mut [LinkPoint],
+    relocs_buf: &mut [u32],
+) -> Result<EmittedBlock, EmitStop> {
     let mut insns = [const { MaybeUninit::uninit() }; MAX_INSNS];
     let h = decode_block_into(rip, bytes, cfg, &mut insns)?;
     // SAFETY: `decode_block_into` initialized `insns[..h.count]`.
@@ -525,5 +541,5 @@ pub fn compile_block(
     let live_slice = unsafe {
         core::slice::from_raw_parts(live.as_ptr().cast::<liveness::FlagInfo>(), h.count)
     };
-    emit::emit_block_parts(&h, decoded, live_slice, cfg, code_buf, sites_buf, links_buf)
+    emit::emit_block_parts(&h, decoded, live_slice, cfg, code_buf, sites_buf, links_buf, relocs_buf)
 }

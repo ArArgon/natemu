@@ -222,6 +222,19 @@ impl<'a> CodeBuf<'a> {
         Ok(first)
     }
 
+    /// Loads a RIP-dependent 64-bit constant into `rd` using 64-bit `movz`/`movk` (`sf = 1`) of at
+    /// least 3 words (4 words when `val >> 48 != 0`) so [`crate::pic`] reaches `+-16 MiB`.
+    pub fn load_rip_u64(&mut self, rd: u8, val: u64) -> Result<u32, ()> {
+        let rd = rd & 31;
+        let first = self.movz(true, rd, (val & 0xffff) as u16, 0)?;
+        self.movk(true, rd, ((val >> 16) & 0xffff) as u16, 1)?;
+        self.movk(true, rd, ((val >> 32) & 0xffff) as u16, 2)?;
+        if val >> 48 != 0 {
+            self.movk(true, rd, ((val >> 48) & 0xffff) as u16, 3)?;
+        }
+        Ok(first)
+    }
+
     /// Loads a 32-bit constant into `w[rd]` (zero-extending `x[rd]`).
     pub fn load_u32(&mut self, rd: u8, val: u32) -> Result<u32, ()> {
         self.load_u64(rd, u64::from(val))
