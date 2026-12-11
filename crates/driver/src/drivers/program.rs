@@ -1880,9 +1880,14 @@ pub(crate) const PROGRAM_USES: &[&str] = &[
     "debug.run.watchdog",
 ];
 
-/// The template pool: off in run-program unless the launch gives `debug.pool.enabled` (natemu's default is on).
+/// The template pool: on when `debug.pool.enabled` is set or EL1 Tier-0 promotion is active (`tier0_k` is neither `0`
+/// nor `u32::MAX`); explicit `debug.pool.enabled = false` overrides it off (`run-program` otherwise defaults to off).
 pub(crate) fn pool(cfg: &natemu_launch::config::Config) -> bool {
-    cfg.gave("debug.pool.enabled") && cfg.debug.pool.enabled
+    if cfg.gave("debug.pool.enabled") {
+        cfg.debug.pool.enabled
+    } else {
+        cfg.debug.translation.tier0_k != 0 && cfg.debug.translation.tier0_k != u32::MAX
+    }
 }
 
 pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Config) -> Result<()> {

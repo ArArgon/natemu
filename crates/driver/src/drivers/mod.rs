@@ -248,14 +248,16 @@ mod tests {
         assert_eq!(super::unused(&c, super::linux::LINUX_USES), ["disk.root"]);
     }
 
-    /// run-program's template pool stays off unless the launch turns it on; boot-linux's machine keeps its defaults where
-    /// the launch says nothing.
+    /// run-program's template pool stays off unless the launch turns it on or activates Tier-0 promotion (`tier0_k`);
+    /// boot-linux's machine keeps its defaults where the launch says nothing.
     #[test]
     fn run_program_keeps_its_pool_default() {
-        assert!(!super::program::pool(&launch("", &PROGRAM, &[]).unwrap()));
-        assert!(!super::program::pool(&launch("[debug.pcid]\nslots = 2\n", &PROGRAM, &[]).unwrap()));
+        assert!(!super::program::pool(&launch("[debug.translation]\ntier0_k = 0\n", &PROGRAM, &[]).unwrap()));
+        assert!(!super::program::pool(&launch("[debug.translation]\ntier0_k = 4294967295\n", &PROGRAM, &[]).unwrap()));
+        assert!(!super::program::pool(&launch("[debug.pcid]\nslots = 2\n[debug.translation]\ntier0_k = 0\n", &PROGRAM, &[]).unwrap()));
+        assert!(super::program::pool(&launch("[debug.translation]\ntier0_k = 16\n", &PROGRAM, &[]).unwrap()));
         assert!(super::program::pool(&launch("[debug.pool]\nenabled = true\n", &PROGRAM, &[]).unwrap()));
         assert!(super::program::pool(&launch("", &PROGRAM, &["--set", "debug.pool.enabled=on"]).unwrap()));
-        assert!(!super::program::pool(&launch("", &PROGRAM, &["--set", "debug.pool.enabled=off"]).unwrap()));
+        assert!(!super::program::pool(&launch("[debug.translation]\ntier0_k = 16\n", &PROGRAM, &["--set", "debug.pool.enabled=off"]).unwrap()));
     }
 }
