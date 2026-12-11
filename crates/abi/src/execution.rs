@@ -3271,6 +3271,8 @@ pub mod cache {
     pub const BLOCK_TIER0_FAR_CLAIMED: u32 = 1 << 5;
     /// EL1 Tier-0 block currently has an async promotion request in flight on a host worker.
     pub const BLOCK_PROMOTING: u32 = 1 << 6;
+    /// EL1 Tier-0 block hit `rings::SYNC` in async promotion and will translate synchronously at `svc::PROMOTE`.
+    pub const BLOCK_SYNC_PROMOTE: u32 = 1 << 7;
     /// `Block::flags`: invalidated (a source page was written): out of L1 and L2, no link into or out of it, never run
     /// again; its space is reclaimed at the next flush.
     pub const DEAD: u32 = 1;

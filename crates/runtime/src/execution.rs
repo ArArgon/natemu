@@ -5320,13 +5320,22 @@ unsafe fn promote(frame_ptr: *mut NativeFrame, elr: u64, spsr: u64) -> ! {
         s.shadow_entry = 0;
         cache::control().shadow_entry_kind = 0;
     }
+    take_invalidations(&mut s);
+    ask::install(&mut s);
     cache::control().tier0_stats.promotes_triggered += 1;
-    if !cache::is_dead_id(origin_id)
-        && cache::state_acquire_id(origin_id)
-            & (cache::BLOCK_SUPERSEDED | cache::BLOCK_NO_PROMOTE | cache::BLOCK_PROMOTING)
+    let origin_dead = cache::is_dead_id(origin_id);
+    let origin_state = cache::state_acquire_id(origin_id);
+    if !origin_dead
+        && origin_state & (cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED | cache::BLOCK_NO_PROMOTE)
             == 0
     {
-        tier0_request_promote(&mut s, origin_id, running_rip);
+        if origin_state & cache::BLOCK_SYNC_PROMOTE != 0 {
+            if origin_state & cache::BLOCK_PROMOTING == 0 {
+                unsafe { sync_promote_tier0(&mut s, origin_id, running_rip) };
+            }
+        } else if origin_state & cache::BLOCK_PROMOTING == 0 {
+            tier0_request_promote(&mut s, origin_id, running_rip);
+        }
     }
     if cache::control().tier0_k == 1
         && !cache::is_dead_id(origin_id)
@@ -5335,6 +5344,137 @@ unsafe fn promote(frame_ptr: *mut NativeFrame, elr: u64, spsr: u64) -> ! {
         cache::control().tier0_skip_id = origin_id;
     }
     unsafe { dispatch(&mut s) }
+}
+/// Promotes a `BLOCK_SYNC_PROMOTE` Tier-0 block synchronously via host `REQUEST_TRANSLATE`, bypassing `try_tier0`.
+unsafe fn sync_promote_tier0(s: &mut State, origin_id: u32, running_rip: u64) {
+    // SAFETY: `origin_id` was validated live inside `promote()`; copy immutable `context` via raw `*mut Block`.
+    let origin_context = unsafe { (*cache::block_ptr_by_id(origin_id)).context };
+    let context = s.cpu.code_context();
+    if context != origin_context
+        || s.cpu.code_mode() != Some(CodeMode::Bits64)
+        || s.debug != 0
+        || s.cpu.rflags & (RFLAGS_TF | RFLAGS_RF) != 0
+        || s.cpu.dr[5] & DR7_ENABLES != 0
+        || s.cpu.mov_ss != 0
+        || s.sti_shadow != 0
+        || s.mid_string != 0
+        || s.cpu.rip == s.stop_at
+        || at_breakpoint(&s.cpu, s.cpu.rip)
+    {
+        return;
+    }
+    if !cache::claim_promoting_id(origin_id) {
+        return;
+    }
+    if cache::is_dead_id(origin_id)
+        || cache::state_acquire_id(origin_id)
+            & (cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED | cache::BLOCK_NO_PROMOTE)
+            != 0
+        || !cache::take_sync_promote_id(origin_id)
+    {
+        cache::clear_promoting_id(origin_id);
+        return;
+    }
+    let missed = s.generation;
+    let mut walks = WalkCache::new();
+    let reply = unsafe { request_with_walks(s, REQUEST_TRANSLATE, &mut walks) };
+    if s.generation != missed {
+        return;
+    }
+    match reply {
+        Reply::Block(h) => {
+            s.requests += 1;
+            let p = crate::perf::enter(crate::perf::PLACE);
+            let block_walked = walked(s);
+            let outcome = cache::place(
+                &h,
+                STAGING_VA as *const u8,
+                context,
+                s.source_gpa,
+                cache::control().fetch_gen,
+                block_walked,
+                s.link_points,
+                s.dispatch_exit,
+                s.rep_exits,
+                s.relocatable != 0,
+                s.sti_first != 0,
+                s.generation,
+                missed,
+                s,
+            );
+            crate::perf::leave(p);
+            if cache::control().reuse == cache::REUSE_CHECK
+                && cache::control().pic_counts[natemu_abi::pic::count::UNPROVED] != 0
+            {
+                halt(s, stop::REUSE_MISMATCH)
+            }
+            match outcome {
+                cache::PlaceOutcome::Ready(block) => {
+                    let winner_id = cache::id_of(block);
+                    if block.flags & cache::TIER0 != 0 {
+                        if !cache::is_dead_id(origin_id) {
+                            cache::clear_promoting_id(origin_id);
+                            cache::restore_tier0_prologue_id(origin_id);
+                        }
+                        return;
+                    }
+                    cache::control().tier0_stats.promotes_installed += 1;
+                    if !cache::is_dead_id(origin_id) {
+                        if !cache::is_superseded_id(origin_id) {
+                            cache::mark_superseded_id(origin_id);
+                            cache::control().tier0_stats.promotes_upgraded += 1;
+                        }
+                        cache::clear_promoting_id(origin_id);
+                        cache::forward_tier0(origin_id, winner_id, s.generation);
+                    }
+                    let sti_blocked = block.flags & cache::STI_FIRST != 0
+                        && (s.cpu.mov_ss | s.sti_shadow != 0
+                            || s.cpu.rflags & RFLAGS_RF != 0
+                            || (s.cpu.rflags & RFLAGS_IF == 0 && events::held(s)));
+                    if admit(s, winner_id, running_rip, missed, true) == cache::Admit::Yes
+                        && !sti_blocked
+                    {
+                        if !at_breakpoint(&s.cpu, running_rip) {
+                            cache::select_l1(context);
+                            cache::fill_l1(running_rip, winner_id, block_walked);
+                        }
+                        unsafe { try_enter(s, Some(winner_id)) };
+                    }
+                }
+                cache::PlaceOutcome::TooBig => {
+                    unsafe { refuse_sync_promote_permanently(s, origin_id, running_rip, missed) };
+                }
+                cache::PlaceOutcome::Stale
+                | cache::PlaceOutcome::Flushed
+                | cache::PlaceOutcome::Full => {
+                    if !cache::is_dead_id(origin_id) {
+                        cache::mark_sync_promote_id(origin_id);
+                        cache::clear_promoting_id(origin_id);
+                        cache::restore_tier0_prologue_id(origin_id);
+                    }
+                }
+            }
+        }
+        Reply::System(_) | Reply::Fault(_) => {
+            unsafe { refuse_sync_promote_permanently(s, origin_id, running_rip, missed) };
+        }
+    }
+}
+/// Latches permanent `BLOCK_NO_PROMOTE` when synchronous Tier-1 translation refuses a Tier-0 block,
+/// clears `BLOCK_PROMOTING`, bypasses its prologue, and enters the Tier-0 body cleanly when admitted.
+unsafe fn refuse_sync_promote_permanently(s: &mut State, origin_id: u32, running_rip: u64, missed: u64) {
+    if cache::is_dead_id(origin_id) {
+        return;
+    }
+    cache::mark_no_promote_id(origin_id);
+    cache::clear_promoting_id(origin_id);
+    cache::bypass_tier0_prologue_id(origin_id);
+    if cache::state_acquire_id(origin_id) & cache::BLOCK_SUPERSEDED == 0
+        && admit(s, origin_id, running_rip, missed, true) == cache::Admit::Yes
+    {
+        cache::control().tier0_skip_id = origin_id;
+        unsafe { try_enter(s, Some(origin_id)) };
+    }
 }
 #[inline(always)]
 fn tier0_request_promote(s: &mut State, origin_id: u32, rip: u64) {

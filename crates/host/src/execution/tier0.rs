@@ -103,14 +103,16 @@ fn efficiency_cores() -> usize {
 }
 
 /// Cap promotion worker pool at 3 E-core utility threads per VM (`efficiency_cores().min(n)`).
-const MAX_WORKERS: usize = 3;
+const MAX_WORKERS: usize = 6;
 
 /// Zero busy-wait: workers block cleanly on `Condvar` when rings are empty.
 const SPIN: Duration = Duration::ZERO;
 
 impl Workers {
     pub(crate) fn start(template: &Compiler, backing: &Backing) -> Result<Arc<Self>> {
-        let threads = efficiency_cores().min(backing.n).clamp(1, MAX_WORKERS);
+        let threads = efficiency_cores()
+            .min(backing.n.saturating_mul(2).max(1))
+            .clamp(1, MAX_WORKERS);
         let shared = Arc::new(Shared {
             memory: backing.memory.clone(),
             n: backing.n,
@@ -467,8 +469,14 @@ mod tests {
     #[test]
     fn ecore_worker_scaling_bounds() {
         let e = efficiency_cores();
+        assert_eq!(MAX_WORKERS, 6);
         assert!(e >= 1);
-        assert_eq!(e.min(1).clamp(1, MAX_WORKERS), 1);
-        assert!((1..=MAX_WORKERS).contains(&e.min(4).clamp(1, MAX_WORKERS)));
+        for vcpus in [1usize, 2, 3, 4, 8, 16] {
+            let scaled = e.min(vcpus.saturating_mul(2).max(1)).clamp(1, MAX_WORKERS);
+            assert!((1..=MAX_WORKERS).contains(&scaled));
+            if e >= 2 {
+                assert!(scaled >= 2);
+            }
+        }
     }
 }

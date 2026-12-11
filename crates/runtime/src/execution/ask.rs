@@ -114,7 +114,8 @@ pub(crate) fn promote(s: &mut State, tier0_id: u32, rip: u64) {
             & (cache::BLOCK_NO_PROMOTE
                 | cache::BLOCK_SUPERSEDED
                 | cache::BLOCK_DEAD
-                | cache::BLOCK_PROMOTING)
+                | cache::BLOCK_PROMOTING
+                | cache::BLOCK_SYNC_PROMOTE)
             != 0
         || flags & cache::TIER0 == 0
     {
@@ -158,7 +159,8 @@ pub(crate) fn promote(s: &mut State, tier0_id: u32, rip: u64) {
             & (cache::BLOCK_NO_PROMOTE
                 | cache::BLOCK_SUPERSEDED
                 | cache::BLOCK_DEAD
-                | cache::BLOCK_PROMOTING)
+                | cache::BLOCK_PROMOTING
+                | cache::BLOCK_SYNC_PROMOTE)
             != 0
         || gpa0 != origin_gpa0
     {
@@ -209,7 +211,8 @@ pub(crate) fn promote(s: &mut State, tier0_id: u32, rip: u64) {
             & (cache::BLOCK_NO_PROMOTE
                 | cache::BLOCK_SUPERSEDED
                 | cache::BLOCK_DEAD
-                | cache::BLOCK_PROMOTING)
+                | cache::BLOCK_PROMOTING
+                | cache::BLOCK_SYNC_PROMOTE)
             != 0
     {
         return;
@@ -241,6 +244,10 @@ fn post(s: &mut State, rip: u64, context: u64, frames: [u64; 2], tier0_id: u32) 
     if tail.wrapping_sub(head) >= rings::REQUESTS as u64 || in_flight >= rings::COMPLETIONS as u64 {
         bump(count::RING_FULL);
         cache::control().tier0_stats.promotes_dropped += 1;
+        if asleep().load(SeqCst) != 0 {
+            bump(count::WAKES);
+            exit(s, rings::REQUEST_ASYNC_WAKE);
+        }
         return None;
     }
     let request = Request {
@@ -342,8 +349,17 @@ fn completed(s: &mut State, c: &Completion) {
             bump(count::POOLED);
             placed(s, c);
         }
-        kind => {
-            bump(if kind == rings::SYNC { count::SYNC } else { count::FAILED });
+        rings::SYNC => {
+            bump(count::SYNC);
+            cache::control().tier0_stats.promotes_sync_rejected += 1;
+            if let Some(tier0_id) = origin_block_id(c, s.generation) {
+                cache::mark_sync_promote_id(tier0_id);
+                cache::clear_promoting_id(tier0_id);
+                cache::restore_tier0_prologue_id(tier0_id);
+            }
+        }
+        _ => {
+            bump(count::FAILED);
             cache::control().tier0_stats.promotes_sync_rejected += 1;
             if let Some(tier0_id) = origin_block_id(c, s.generation) {
                 cache::mark_no_promote_id(tier0_id);

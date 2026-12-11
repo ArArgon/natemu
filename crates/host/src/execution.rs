@@ -15184,14 +15184,20 @@ mod tests {
         };
         use std::sync::atomic::AtomicU32;
 
-        // `BLOCK_TIER0_FAR_CLAIMED` and `BLOCK_PROMOTING` must be disjoint from existing Block::state bits and claim cleanly.
+        // `BLOCK_TIER0_FAR_CLAIMED`, `BLOCK_PROMOTING`, and `BLOCK_SYNC_PROMOTE` must be disjoint from existing Block::state bits and claim cleanly.
         let base_bits = cache::BLOCK_UNREADY
             | cache::BLOCK_READY
             | cache::BLOCK_DEAD
+            | cache::BLOCK_UNSHAREABLE
             | cache::BLOCK_SUPERSEDED
             | cache::BLOCK_NO_PROMOTE;
         assert_eq!(cache::BLOCK_TIER0_FAR_CLAIMED & base_bits, 0);
         assert_eq!(cache::BLOCK_PROMOTING & (base_bits | cache::BLOCK_TIER0_FAR_CLAIMED), 0);
+        assert_eq!(
+            cache::BLOCK_SYNC_PROMOTE
+                & (base_bits | cache::BLOCK_TIER0_FAR_CLAIMED | cache::BLOCK_PROMOTING),
+            0
+        );
         assert_eq!(
             size_of::<[[u64; 4]; cache::FORWARD_QUEUE]>(),
             cache::FORWARD_QUEUE * 32
@@ -15920,5 +15926,158 @@ mod tests {
         let want_miss_off = cache::store::head_at(stub_off + 56, cache::GUARD_MISS as u64);
         let got_miss_off = (stub_off + 56).wrapping_add((((miss_word << 6) as i32 >> 6) as i64 * 4) as u64);
         assert_eq!(got_miss_off, want_miss_off);
+    }
+
+    #[test]
+    fn batch3_sync_promote_state_transitions_and_abi() {
+        use super::runtime_cache_s1::{
+            ExecuteStep, Mapped, clear_sync_promote, execute_match, mark_sync_promote,
+            state_acquire, take_sync_promote,
+        };
+        use std::sync::atomic::AtomicU32;
+
+        assert_eq!(cache::BLOCK_SYNC_PROMOTE, 1 << 7);
+        let gens = [const { AtomicU32::new(1) }; 4];
+        let mut blk = test_block(0x40_1fc0, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        blk.flags = cache::TIER0;
+
+        unsafe { mark_sync_promote(&raw mut blk) };
+        assert_ne!(state_acquire(&blk) & cache::BLOCK_SYNC_PROMOTE, 0);
+        unsafe { clear_sync_promote(&raw mut blk) };
+        assert_eq!(state_acquire(&blk) & cache::BLOCK_SYNC_PROMOTE, 0);
+
+        unsafe { mark_sync_promote(&raw mut blk) };
+        assert!(unsafe { take_sync_promote(&raw mut blk) });
+        assert!(!unsafe { take_sync_promote(&raw mut blk) });
+        assert_eq!(
+            state_acquire(&blk) & (cache::BLOCK_READY | cache::BLOCK_SYNC_PROMOTE),
+            cache::BLOCK_READY
+        );
+        assert!(matches!(
+            execute_match(|_| &blk, 1, 0x40_1fc0, 0x2000, 3, &gens, &|| 0, &mut |_| Mapped::Yes(0)),
+            ExecuteStep::Match(0)
+        ));
+    }
+
+    #[test]
+    fn batch3_drain_links_resolves_superseded_tier0_target() {
+        use super::runtime_cache_s1::resolve_superseded_tier0_target;
+
+        let mut active_t0 = test_block(0x40_1000, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        active_t0.flags = cache::TIER0;
+        let mut sup_t0 = test_block(0x40_1000, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY | cache::BLOCK_SUPERSEDED);
+        sup_t0.flags = cache::TIER0;
+
+        let t1_l1 = test_block(0x40_1000, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        let mut t1_l2 = test_block(0x40_1000, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        let mut bad_sys = test_block(0x40_1000, 0x2000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        bad_sys.flags = cache::SYSTEM;
+        let bad_ctx = test_block(0x40_1000, 0x2000, u64::MAX, 9, 0, [1, 0], cache::BLOCK_READY);
+
+        // Non-superseded Tier-0 target is never replaced.
+        assert_eq!(
+            resolve_superseded_tier0_target(&active_t0, || Some((77, &t1_l1, false)), || None),
+            None
+        );
+        // Superseded Tier-0 resolves via L1 first, updating packed `(src_id, tgt_id)` key cleanly.
+        let new_tgt = resolve_superseded_tier0_target(
+            &sup_t0,
+            || Some((42, &t1_l1, false)),
+            || Some((99, &t1_l2, false)),
+        );
+        assert_eq!(new_tgt, Some(42));
+        let src_id = 17u32;
+        assert_eq!(
+            u64::from(src_id) | (u64::from(new_tgt.unwrap()) << 32),
+            17u64 | (42u64 << 32)
+        );
+        // Rejects wrong-context or SYSTEM/dead in L1 and falls back cleanly to L2 Tier-1.
+        assert_eq!(
+            resolve_superseded_tier0_target(
+                &sup_t0,
+                || Some((50, &bad_ctx, false)),
+                || Some((99, &t1_l2, false)),
+            ),
+            Some(99)
+        );
+        assert_eq!(
+            resolve_superseded_tier0_target(
+                &sup_t0,
+                || Some((51, &bad_sys, false)),
+                || Some((52, &t1_l2, true)),
+            ),
+            None
+        );
+        t1_l2.flags = cache::TIER0;
+        assert_eq!(
+            resolve_superseded_tier0_target(&sup_t0, || None, || Some((99, &t1_l2, false))),
+            None
+        );
+    }
+
+    #[test]
+    fn batch3_tier0_patch_overflow_and_case1c_fallback() {
+        use super::runtime_cache_s1::{
+            choose_case1c_entry, encode_tier0_incoming, tier0_patch_full, try_record_tier0_patch,
+        };
+
+        // `tier0_patch_full` ignores `BLOCK_PROMOTING` and triggers ONLY when all 4 `patch[0..4]` slots are filled.
+        let mut t0 = test_block(
+            0x40_1000,
+            0x2000,
+            u64::MAX,
+            3,
+            0,
+            [1, 0],
+            cache::BLOCK_READY | cache::BLOCK_PROMOTING,
+        );
+        t0.flags = cache::TIER0;
+        assert!(!tier0_patch_full(&t0));
+
+        let e0 = encode_tier0_incoming(cache::REGION_HEAD + 0x100, false).unwrap();
+        let e1 = encode_tier0_incoming(cache::REGION_HEAD + 0x120, false).unwrap();
+        let e2 = encode_tier0_incoming(cache::REGION_HEAD + 0x140, true).unwrap();
+        let e3 = encode_tier0_incoming(cache::REGION_HEAD + 0x160, false).unwrap();
+        let e4 = encode_tier0_incoming(cache::REGION_HEAD + 0x180, false).unwrap();
+
+        assert!(unsafe { try_record_tier0_patch(&raw mut t0.patch, e0) });
+        assert!(unsafe { try_record_tier0_patch(&raw mut t0.patch, e0) }); // idempotent duplicate
+        assert!(!tier0_patch_full(&t0));
+        assert!(unsafe { try_record_tier0_patch(&raw mut t0.patch, e1) });
+        assert!(unsafe { try_record_tier0_patch(&raw mut t0.patch, e2) });
+        assert!(!tier0_patch_full(&t0));
+        assert!(unsafe { try_record_tier0_patch(&raw mut t0.patch, e3) });
+        assert!(tier0_patch_full(&t0));
+
+        // Caller #5 (`e4`) must be rejected once all 4 slots are full, leaving `patch[0..4]` intact.
+        assert!(!unsafe { try_record_tier0_patch(&raw mut t0.patch, e4) });
+        assert_eq!(t0.patch, [e0, e1, e2, e3]);
+
+        // Clearing `BLOCK_PROMOTING` keeps `tier0_patch_full == true`; non-TIER0 or split (`hot_size != 0`) is false.
+        t0.state &= !cache::BLOCK_PROMOTING;
+        assert!(tier0_patch_full(&t0));
+        t0.hot_size = 8;
+        assert!(!tier0_patch_full(&t0));
+        t0.hot_size = 0;
+        t0.flags = 0;
+        assert!(!tier0_patch_full(&t0));
+
+        // Case-1c safety guard: redirect to `DISPATCH_MISS` (`b_far`) ONLY when `all_converted == true`,
+        // otherwise fall back to `b_body` so an unconverted direct caller never loops on `DISPATCH_MISS`.
+        let b_far = 0x1400_0020u32;
+        let b_body = 0x1400_0008u32;
+        assert_eq!(
+            choose_case1c_entry(Some(b_far), true, Some(b_body)),
+            Some((b_far, true))
+        );
+        assert_eq!(
+            choose_case1c_entry(Some(b_far), false, Some(b_body)),
+            Some((b_body, false))
+        );
+        assert_eq!(choose_case1c_entry(Some(b_far), false, None), None);
+        assert_eq!(
+            choose_case1c_entry(None, true, Some(b_body)),
+            Some((b_body, false))
+        );
     }
 }

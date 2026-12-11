@@ -7,9 +7,9 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use natemu_abi::{
     execution::cache::{
         BLOCK_DEAD, BLOCK_NO_PROMOTE, BLOCK_PROMOTING, BLOCK_READY, BLOCK_SUPERSEDED,
-        BLOCK_UNREADY, BLOCK_UNSHAREABLE, BLOCK_UNUSED_FLAGS, Block, DEAD, GUARDED, INSTANCE,
-        INTERPRETED, PIC, RELOCATABLE, STEP, SYSTEM, TAIL_FLAG, TIER0, TIER0_PROLOGUE,
-        TRANSLATION, WALK_GLOBAL, shares, store::GEN_ROLLED,
+        BLOCK_SYNC_PROMOTE, BLOCK_UNREADY, BLOCK_UNSHAREABLE, BLOCK_UNUSED_FLAGS, Block, DEAD,
+        GUARDED, INSTANCE, INTERPRETED, PIC, RELOCATABLE, STEP, SYSTEM, TAIL_FLAG, TIER0,
+        TIER0_PROLOGUE, TRANSLATION, WALK_GLOBAL, shares, store::GEN_ROLLED,
     },
     fkeys, pic,
     shared::{Probe, Published, Table},
@@ -402,6 +402,132 @@ pub unsafe fn clear_promoting(b_ptr: *mut Block) {
     unsafe {
         AtomicU32::from_ptr(&raw mut (*b_ptr).state).fetch_and(!BLOCK_PROMOTING, Ordering::Release)
     };
+}
+
+/// Marks `BLOCK_SYNC_PROMOTE` (`Release`) so the next `svc::PROMOTE` translates synchronously instead of trapping in Tier-0.
+#[allow(dead_code)]
+#[inline(always)]
+pub unsafe fn mark_sync_promote(b_ptr: *mut Block) {
+    // SAFETY: caller ensures `b_ptr` points to a valid aligned `Block`.
+    unsafe {
+        AtomicU32::from_ptr(&raw mut (*b_ptr).state).fetch_or(BLOCK_SYNC_PROMOTE, Ordering::Release)
+    };
+}
+
+/// Clears `BLOCK_SYNC_PROMOTE` (`Release`) on a Tier-0 `b_ptr`.
+#[allow(dead_code)]
+#[inline(always)]
+pub unsafe fn clear_sync_promote(b_ptr: *mut Block) {
+    // SAFETY: caller ensures `b_ptr` points to a valid aligned `Block`.
+    unsafe {
+        AtomicU32::from_ptr(&raw mut (*b_ptr).state)
+            .fetch_and(!BLOCK_SYNC_PROMOTE, Ordering::Release)
+    };
+}
+
+/// Atomically consumes `BLOCK_SYNC_PROMOTE` (`SeqCst`); returns `true` iff this caller transitioned `1 -> 0`.
+#[allow(dead_code)]
+#[inline(always)]
+pub unsafe fn take_sync_promote(b_ptr: *mut Block) -> bool {
+    // SAFETY: caller ensures `b_ptr` points to a valid aligned `Block`.
+    unsafe { AtomicU32::from_ptr(&raw mut (*b_ptr).state) }
+        .fetch_and(!BLOCK_SYNC_PROMOTE, Ordering::SeqCst)
+        & BLOCK_SYNC_PROMOTE
+        != 0
+}
+
+/// Atomically records `encoded` into the first free (`0`) slot of `patch[0..4]`.
+/// Returns `true` iff `encoded` was already present or newly inserted, `false` if all 4 slots are occupied.
+#[allow(dead_code)]
+#[inline(always)]
+pub unsafe fn try_record_tier0_patch(patch: *mut [u32; 4], encoded: u32) -> bool {
+    for i in 0..4 {
+        // SAFETY: `patch` points to an aligned `[u32; 4]` inside a live `Block`.
+        let atom = unsafe { AtomicU32::from_ptr(&raw mut (*patch)[i]) };
+        let cur = atom.load(Ordering::Acquire);
+        if cur == encoded {
+            return true;
+        }
+        if cur == 0 {
+            match atom.compare_exchange(0, encoded, Ordering::SeqCst, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(now) if now == encoded => return true,
+                Err(_) => continue,
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` only when `code` is a `TIER0` block (`hot_size == 0`) whose 4 `patch[0..4]`
+/// incoming-caller slots are all occupied (non-zero, `Acquire`). Never checks `BLOCK_PROMOTING`.
+#[allow(dead_code)]
+#[inline(always)]
+pub fn tier0_patch_full(code: &Block) -> bool {
+    if code.flags & TIER0 == 0 || code.hot_size != 0 {
+        return false;
+    }
+    code.patch.iter().all(|slot| {
+        // SAFETY: `slot` is an aligned `u32` inside `Block`.
+        unsafe { AtomicU32::from_ptr((&raw const *slot).cast_mut()) }.load(Ordering::Acquire) != 0
+    })
+}
+
+/// Resolves Case-1c entry target word: returns `Some((b_far, true))` only when `all_converted`
+/// confirmed zero direct callers remain branching to `tier0`, else falls back to `b_body` (`false`)
+/// so unconverted direct callers never loop on `DISPATCH_MISS`.
+#[allow(dead_code)]
+#[inline(always)]
+pub const fn choose_case1c_entry(
+    b_far: Option<u32>,
+    all_converted: bool,
+    b_body: Option<u32>,
+) -> Option<(u32, bool)> {
+    if all_converted
+        && let Some(far) = b_far
+    {
+        return Some((far, true));
+    }
+    match b_body {
+        Some(b) => Some((b, false)),
+        None => None,
+    }
+}
+
+/// Returns `true` when `cand` is a live, non-superseded `!TIER0` executable block eligible to
+/// replace superseded `TIER0` block `t` during `drain_links`.
+#[allow(dead_code)]
+#[inline(always)]
+pub fn tier1_replacement_ok(t: &Block, cand: &Block, cand_dead: bool) -> bool {
+    !cand_dead
+        && state_acquire(cand) & (BLOCK_READY | BLOCK_DEAD | BLOCK_SUPERSEDED) == BLOCK_READY
+        && cand.flags & (TIER0 | SYSTEM | STEP | TAIL_FLAG | INTERPRETED) == 0
+        && cand.context == t.context
+}
+
+/// Substitutes a live `!TIER0` target ID when queued link target `t` is a superseded `TIER0` block,
+/// preferring L1 (`l1`) over L2 (`l2`).
+#[allow(dead_code)]
+#[inline(always)]
+pub fn resolve_superseded_tier0_target<'a>(
+    t: &Block,
+    l1: impl FnOnce() -> Option<(u32, &'a Block, bool)>,
+    l2: impl FnOnce() -> Option<(u32, &'a Block, bool)>,
+) -> Option<u32> {
+    if t.flags & TIER0 == 0 || state_acquire(t) & BLOCK_SUPERSEDED == 0 {
+        return None;
+    }
+    if let Some((id, b, dead)) = l1()
+        && tier1_replacement_ok(t, b, dead)
+    {
+        return Some(id);
+    }
+    if let Some((id, b, dead)) = l2()
+        && tier1_replacement_ok(t, b, dead)
+    {
+        return Some(id);
+    }
+    None
 }
 
 /// Packs an incoming Tier-0 direct branch site `(code_offset, is_guarded)` into one non-zero `u32`,
