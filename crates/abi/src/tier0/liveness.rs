@@ -108,8 +108,8 @@ pub const fn flag_effect(i: &Insn) -> (u8, u8) {
         0xf5 => (0, 0),     // CMC: preserves liveness (toggles CF if live)
         0xf8 | 0xf9 => (0, F_CF), // CLC, STC
         0xf6 | 0xf7 => match i.group() {
-            0 | 3 | 4 | 5 => (0, F_ALL), // TEST, NEG, MUL, IMUL
-            _ => (0, 0),                 // NOT
+            0 | 1 | 3 | 4 | 5 => (0, F_ALL), // TEST (/0, /1), NEG, MUL, IMUL
+            _ => (0, 0),                     // NOT
         },
         0xfe | 0xff if i.group() < 2 => (0, F_PF | F_AF | F_ZF | F_SF | F_OF), // INC, DEC preserve CF
         0x140..=0x14f | 0x190..=0x19f => (cond_reads(i.op as u8 & 15), 0), // CMOVcc, SETcc

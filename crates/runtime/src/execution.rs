@@ -3528,6 +3528,7 @@ unsafe fn try_tier0(
     let guest_bytes = unsafe { core::slice::from_raw_parts(ram_page.add(page_off), avail) };
     let c = cache::control();
     let mut cfg = natemu_abi::tier0::EmitConfig::for_runtime(c.tier0_k, c.tier0_counts_page_off, gpa0);
+    cfg.sse_enabled = s.cpu.cr0 & (CR0_EM | CR0_TS) == 0 && s.cpu.cr4 & CR4_OSFXSR != 0;
     if c.tier0_max_insns != 0 {
         cfg.max_insns = (c.tier0_max_insns as usize).min(natemu_abi::tier0::MAX_INSNS);
     }

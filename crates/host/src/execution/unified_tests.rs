@@ -701,6 +701,24 @@ fn ctlb_fill_overflow_state_machine_skips_redundant_scans_until_clear() {
 }
 
 #[test]
+fn prelink_placed_skips_cross_page_l2_probes_for_tier0_only() {
+    let sp_rip = 0x40_1200u64;
+    let same_page_target = 0x40_1800u64;
+    let cross_page_target = 0x40_2200u64;
+
+    // Tier-0 (`TIER0 != 0`): same-page target probes L2 (`true`), cross-page target skips slow page_answer + lookup_peek (`false`).
+    assert!(s1::prelink_probe_l2(cache::TIER0, sp_rip, sp_rip));
+    assert!(s1::prelink_probe_l2(cache::TIER0, sp_rip, same_page_target));
+    assert!(!s1::prelink_probe_l2(cache::TIER0, sp_rip, cross_page_target));
+    assert!(!s1::prelink_probe_l2(cache::TIER0 | cache::TIER0_PROLOGUE | cache::GUARDED, sp_rip, cross_page_target));
+
+    // Tier-1 (`TIER0 == 0`): keeps cross-page L2 probes enabled.
+    assert!(s1::prelink_probe_l2(0, sp_rip, same_page_target));
+    assert!(s1::prelink_probe_l2(0, sp_rip, cross_page_target));
+    assert!(s1::prelink_probe_l2(cache::GUARDED, sp_rip, cross_page_target));
+}
+
+#[test]
 fn peek_spec_ok_enforces_x87_varied_and_matching_spec() {
     assert!(s1::peek_spec_ok(1, true, None));
     assert!(s1::peek_spec_ok(0, true, Some(1)));

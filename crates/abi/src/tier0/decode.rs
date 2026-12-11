@@ -279,6 +279,10 @@ const fn shape(op: u16) -> Shape {
         0x100 | 0x101 | 0x105..=0x109 | 0x10b | 0x120..=0x123 | 0x130..=0x135 | 0x137 | 0x1a2 | 0x1b9 | 0x1ff => System,
         // PREFETCH*, the hint NOPs (0F 18-1F, ENDBR64 among them).
         0x10d | 0x118..=0x11f => Run(true, No),
+        // Leaf SSE moves & bitwise XORs.
+        0x110 | 0x111 | 0x128 | 0x129 | 0x157 | 0x16e | 0x16f | 0x17e | 0x17f | 0x1d6 | 0x1ef => {
+            Run(true, No)
+        }
         0x140..=0x14f | 0x190..=0x19f => Run(true, No),
         0x180..=0x18f => Run(false, D),
         0x1a3 | 0x1ab | 0x1b3 | 0x1bb | 0x1af | 0x1b0 | 0x1b1 | 0x1b6 | 0x1b7 | 0x1be | 0x1bf | 0x1c0 | 0x1c1 => {
@@ -387,6 +391,7 @@ fn decode_with_into<S: ByteSource>(c: &mut S, i: &mut Insn) -> Result<(), Decode
     i.index = NONE;
     i.scale = 0;
     i.disp = 0;
+    let mut saw_rep_conflict = false;
     let mut b;
     loop {
         b = c.read_byte()?;
@@ -395,7 +400,12 @@ fn decode_with_into<S: ByteSource>(c: &mut S, i: &mut Insn) -> Result<(), Decode
             0x66 => i.opsize = true,
             0x67 => return Err(DecodeOutcome::Stop),
             0xf0 => i.lock = true,
-            0xf2 | 0xf3 => i.rep = b,
+            0xf2 | 0xf3 => {
+                if i.rep != 0 && i.rep != b {
+                    saw_rep_conflict = true;
+                }
+                i.rep = b;
+            }
             // In 64-bit mode CS/DS/ES/SS are null prefixes: they do not replace an earlier FS/GS override.
             0x26 | 0x2e | 0x3e if !matches!(i.seg, Seg::Fs | Seg::Gs) => i.seg = Seg::Ds,
             0x36 if !matches!(i.seg, Seg::Fs | Seg::Gs) => i.seg = Seg::Ss,
@@ -438,17 +448,22 @@ fn decode_with_into<S: ByteSource>(c: &mut S, i: &mut Insn) -> Result<(), Decode
     if i.opsize && near_branch(i.op) {
         return Err(DecodeOutcome::Stop);
     }
-    // F2 or F3 where x86 ignores it (the strings, `rep ret`, PAUSE, the hint NOPs and BSF/BSR's F3 forms apart) and
-    // REPNE on a string that compares nothing: cut to FEX so its #UD handling governs.
-    if i.rep != 0 {
-        let kept = match i.op {
-            0xa6 | 0xa7 | 0xae | 0xaf => true,
-            0xa4 | 0xa5 | 0xaa..=0xad | 0xc3 | 0x90 | 0x118..=0x11f | 0x1bc | 0x1bd => i.rep == 0xf3,
-            _ => false,
-        };
-        if !kept {
-            return Err(DecodeOutcome::Stop);
+    // Validate mandatory/disallowed `66`/`F2`/`F3` prefix combinations before reading ModRM.
+    let prefix_ok = match i.op {
+        0x110 | 0x111 => !saw_rep_conflict && !(i.opsize && i.rep != 0),
+        0x128 | 0x129 | 0x157 => !saw_rep_conflict && i.rep == 0,
+        0x16e | 0x1d6 | 0x1ef => !saw_rep_conflict && i.opsize && i.rep == 0,
+        0x16f | 0x17e | 0x17f => {
+            !saw_rep_conflict && ((i.opsize && i.rep == 0) || (!i.opsize && i.rep == 0xf3))
         }
+        0xa6 | 0xa7 | 0xae | 0xaf => true,
+        0xa4 | 0xa5 | 0xaa..=0xad | 0xc3 | 0x90 | 0x118..=0x11f | 0x1bc | 0x1bd => {
+            i.rep == 0 || i.rep == 0xf3
+        }
+        _ => i.rep == 0,
+    };
+    if !prefix_ok {
+        return Err(DecodeOutcome::Stop);
     }
     if modrm {
         let mb = c.read_byte()?;
@@ -486,10 +501,6 @@ fn decode_with_into<S: ByteSource>(c: &mut S, i: &mut Insn) -> Result<(), Decode
                 0
             };
         }
-    }
-    // F6 /1 and F7 /1 (TEST's second encoding): cut to FEX.
-    if matches!(i.op, 0xf6 | 0xf7) && i.group() == 1 {
-        return Err(DecodeOutcome::Stop);
     }
     let osz = i.osz();
     i.imm = match imm_code {

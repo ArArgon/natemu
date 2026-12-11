@@ -15790,7 +15790,7 @@ mod tests {
     #[test]
     fn tier0_backpatch_callers_patch_overflow_and_check_links_split() {
         use super::runtime_cache_s1::{
-            Tier0BackpatchAction, branch_in_reach, decide_tier0_backpatch, tier0_prefer_checked,
+            Tier0BackpatchAction, branch_in_reach, decide_tier0_backpatch,
         };
         use natemu_abi::pic;
 
@@ -15824,23 +15824,6 @@ mod tests {
             decide_tier0_backpatch(false, true, true, Some(b_tier1)),
             Tier0BackpatchAction::MakeChecked
         );
-
-        // `tier0_prefer_checked`: prevents `tier0.patch[0..4]` overflow and bypasses promoting Tier-0 targets.
-        let mut fex_blk = test_block(0x10_0000, 0x1000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
-        fex_blk.patch = [10, 20, 30, 40];
-        assert!(!tier0_prefer_checked(&fex_blk));
-
-        let mut t0_blk = fex_blk;
-        t0_blk.flags = cache::TIER0;
-        t0_blk.patch = [10, 20, 30, 0];
-        assert!(!tier0_prefer_checked(&t0_blk));
-
-        t0_blk.state = cache::BLOCK_READY | cache::BLOCK_PROMOTING;
-        assert!(tier0_prefer_checked(&t0_blk));
-
-        t0_blk.state = cache::BLOCK_READY;
-        t0_blk.patch[3] = 40;
-        assert!(tier0_prefer_checked(&t0_blk));
 
         // Verify split caller conversion (`at_b -> admitted_at(p)` + `at_s -> b slot_at(1)`) passes `check_links`.
         let store = cache::store::Layout::new(1, 2 << 20);

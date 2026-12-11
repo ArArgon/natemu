@@ -429,24 +429,6 @@ pub const fn decode_tier0_incoming(packed: u32) -> Option<(u64, bool)> {
     Some((((packed >> 1) as u64) << 2, (packed & 1) != 0))
 }
 
-/// Returns whether a direct link (`Form::Local`/`Form::Guarded`/`Form::GuardedPic`) into `code`
-/// should downgrade to `Form::Checked` because `code` is a Tier-0 block currently promoting
-/// (`BLOCK_PROMOTING`) or all 4 of its incoming backpatch slots (`Block::patch`) are occupied.
-#[allow(dead_code)]
-#[inline(always)]
-pub fn tier0_prefer_checked(code: &Block) -> bool {
-    if code.flags & TIER0 == 0 {
-        return false;
-    }
-    if state_acquire(code) & BLOCK_PROMOTING != 0 {
-        return true;
-    }
-    code.patch.iter().all(|slot| {
-        // SAFETY: `slot` is an aligned `u32` field inside `code`, written atomically via `AtomicU32`.
-        unsafe { AtomicU32::from_ptr((&raw const *slot).cast_mut()) }.load(Ordering::Acquire) != 0
-    })
-}
-
 /// Builds the 4-word Case-1c `relink_stub` (`far_stub`) payload that reconstructs `x0 = rip` and
 /// branches to `DISPATCH_MISS` (`b_miss` at `far_off + 12`).
 #[allow(dead_code)]
@@ -1036,6 +1018,14 @@ pub fn find_executable<'a>(
         return Err(LookupBail);
     }
     Ok((found.map(|id| (id, matched_walked)), remapped))
+}
+
+/// Pure eligibility check for the slow cross-page `page_answer` + `lookup_peek` fallback in
+/// `prelink_placed` after `to == here` and `l1_current` checks miss: cold `TIER0` blocks only probe
+/// same-page (`tp == sp`) targets and skip cross-page page walks + shared L2 probes.
+#[inline(always)]
+pub const fn prelink_probe_l2(source_flags: u32, source_rip: u64, target_rip: u64) -> bool {
+    (source_flags & TIER0) == 0 || (target_rip >> 12) == (source_rip >> 12)
 }
 
 /// Pure eligibility check for `lookup_peek` spec filtering in `prelink_placed`: accepts unguessed blocks, or

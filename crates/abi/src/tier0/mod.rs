@@ -182,6 +182,7 @@ pub struct EmitConfig {
     pub max_insns: usize,
     pub max_guest_bytes: usize,
     pub max_link_points: usize,
+    pub sse_enabled: bool,
 }
 
 impl Default for EmitConfig {
@@ -194,6 +195,7 @@ impl Default for EmitConfig {
             max_insns: MAX_INSNS,
             max_guest_bytes: MAX_GUEST_BYTES,
             max_link_points: MAX_LINK_POINTS,
+            sse_enabled: true,
         }
     }
 }
@@ -208,6 +210,7 @@ impl EmitConfig {
         max_insns: MAX_INSNS,
         max_guest_bytes: MAX_GUEST_BYTES,
         max_link_points: MAX_LINK_POINTS,
+        sse_enabled: true,
     };
 
     /// Runtime Tier-0 emission config: `0` or `u32::MAX` (`K = ∞`) emits zero prologue words
@@ -224,6 +227,7 @@ impl EmitConfig {
                 max_insns: MAX_INSNS,
                 max_guest_bytes: MAX_GUEST_BYTES,
                 max_link_points: MAX_LINK_POINTS,
+                sse_enabled: true,
             }
         } else {
             let k = if tier0_k > 4096 { 4096 } else { tier0_k };
@@ -235,6 +239,7 @@ impl EmitConfig {
                 max_insns: MAX_INSNS,
                 max_guest_bytes: MAX_GUEST_BYTES,
                 max_link_points: MAX_LINK_POINTS,
+                sse_enabled: true,
             }
         }
     }
@@ -273,7 +278,16 @@ pub const fn is_block_terminator(i: &decode::Insn) -> bool {
     matches!(i.op, 0xc2 | 0xc3 | 0xe8 | 0xe9 | 0xeb) || (i.op == 0xff && matches!(i.group(), 2 | 4))
 }
 
-/// Whether `i` belongs to Tier-0's implemented integer + Option 2B-lite atomic subset.
+/// Whether `i` is a Tier-0 SSE instruction gated by `CR0.EM`, `CR0.TS`, and `CR4.OSFXSR`.
+#[inline(always)]
+pub const fn is_sse(i: &decode::Insn) -> bool {
+    matches!(
+        i.op,
+        0x110 | 0x111 | 0x128 | 0x129 | 0x157 | 0x16e | 0x16f | 0x17e | 0x17f | 0x1d6 | 0x1ef
+    )
+}
+
+/// Whether `i` belongs to Tier-0's implemented integer, Option 2B-lite atomic, and leaf SSE subset.
 pub const fn is_supported(i: &decode::Insn) -> bool {
     if i.lock {
         if !lockable(i) {
@@ -298,7 +312,7 @@ pub const fn is_supported(i: &decode::Insn) -> bool {
         0xc0 | 0xc1 | 0xd0..=0xd3 => !matches!(i.group(), 2 | 3),
         0xc2 | 0xc3 | 0xc9 | 0xe8 | 0xe9 | 0xeb | 0xf5 | 0xf8 | 0xf9 | 0xfc | 0xfd => true,
         0xc6 | 0xc7 => i.group() == 0,
-        0xf6 | 0xf7 => matches!(i.group(), 0 | 2 | 3 | 4 | 5),
+        0xf6 | 0xf7 => matches!(i.group(), 0 | 1 | 2 | 3 | 4 | 5),
         0xfe => i.group() < 2,
         0xff => match i.group() {
             0 | 1 | 6 => true,
@@ -306,6 +320,7 @@ pub const fn is_supported(i: &decode::Insn) -> bool {
             _ => false,
         },
         0x10d => i.mem(),
+        0x110 | 0x111 | 0x128 | 0x129 | 0x157 | 0x16e | 0x16f | 0x17e | 0x17f | 0x1d6 | 0x1ef => true,
         0x118..=0x11f | 0x140..=0x14f | 0x180..=0x19f => true,
         0x1a3 | 0x1ab | 0x1b3 | 0x1bb => true,
         0x1af..=0x1b1 | 0x1b6 | 0x1b7 | 0x1bc..=0x1c1 => true,
@@ -313,6 +328,12 @@ pub const fn is_supported(i: &decode::Insn) -> bool {
         0x1c8..=0x1cf => !i.opsize || i.w(),
         _ => false,
     }
+}
+
+/// Whether `i` is supported under `sse_enabled` (cuts SSE cleanly to FEX for `#UD`/`#NM` when false).
+#[inline(always)]
+pub const fn is_supported_for(i: &decode::Insn, sse_enabled: bool) -> bool {
+    (!is_sse(i) || sse_enabled) && is_supported(i)
 }
 
 /// Decodes a single-page basic block starting at `rip` using fixed stack storage.
@@ -383,7 +404,7 @@ pub fn decode_block_into(
         let cur_rip = rip.wrapping_add(off as u64);
         match decode::decode_in_page_into(rem, cur_rip, &mut insn) {
             Ok(()) => {
-                if !is_supported(&insn) {
+                if !is_supported_for(&insn, cfg.sse_enabled) {
                     if count == 0 {
                         return Err(EmitStop {
                             stop_index: stop_index(rem) as u16,

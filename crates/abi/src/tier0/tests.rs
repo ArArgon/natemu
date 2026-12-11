@@ -197,22 +197,26 @@ fn fetches() {
 #[test]
 fn stops_and_system_instructions() {
     let stops: &[&[u8]] = &[
-        &[0x67, 0x8b, 0x03],       // address-size prefix
-        &[0xd9, 0xc0],             // x87
-        &[0x0f, 0x10, 0xc0],       // SSE
-        &[0xc5, 0xf8, 0x77],       // VEX
-        &[0x9d],                   // POPF
-        &[0x66, 0x74, 0x02],       // 66 Jcc (near branch)
-        &[0x0f, 0x38, 0x00, 0xc0], // PSHUFB
-        &[0x06],                   // invalid in 64-bit mode
-        &[0x8e, 0xd8],             // MOV DS
-        &[0xe2, 0xfe],             // LOOP
-        &[0xc8, 0, 0, 0],          // ENTER
-        &[0xf7, 0xc8, 0, 0, 0, 0], // TEST r/m32, imm32 as F7 /1
-        &[0xf6, 0xc8, 0],          // TEST r/m8, imm8 as F6 /1
-        &[0xf3, 0xff, 0xc0],       // REP before INC
-        &[0xf2, 0xa4],             // REPNE MOVSB
-        &[0xf2, 0xc3],             // F2 before RET
+        &[0x67, 0x8b, 0x03],             // address-size prefix
+        &[0xd9, 0xc0],                   // x87
+        &[0x0f, 0x58, 0xc0],             // SSE ADDPS (unsupported arithmetic)
+        &[0x0f, 0x6f, 0xc0],             // MMX MOVQ (no 66/F3 prefix)
+        &[0x0f, 0xef, 0xc0],             // MMX PXOR (no 66 prefix)
+        &[0x0f, 0xd6, 0xc0],             // #UD 0F D6 without 66
+        &[0xf2, 0x0f, 0x6f, 0xc0],       // #UD F2 0F 6F
+        &[0x66, 0xf3, 0x0f, 0x10, 0xc0], // conflicting 66+F3 on SSE
+        &[0xf2, 0xf3, 0x0f, 0x10, 0xc0], // conflicting F2+F3 on SSE
+        &[0xc5, 0xf8, 0x77],             // VEX
+        &[0x9d],                         // POPF
+        &[0x66, 0x74, 0x02],             // 66 Jcc (near branch)
+        &[0x0f, 0x38, 0x00, 0xc0],       // PSHUFB
+        &[0x06],                         // invalid in 64-bit mode
+        &[0x8e, 0xd8],                   // MOV DS
+        &[0xe2, 0xfe],                   // LOOP
+        &[0xc8, 0, 0, 0],                // ENTER
+        &[0xf3, 0xff, 0xc0],             // REP before INC
+        &[0xf2, 0xa4],                   // REPNE MOVSB
+        &[0xf2, 0xc3],                   // F2 before RET
     ];
     for &code in stops {
         let mut m = machine(code);
@@ -708,12 +712,26 @@ fn check_emitted_invariants(rip: u64, bytes: &[u8], cfg: &EmitConfig) -> Emitted
             kind::SPLIT => {
                 assert_eq!(word_at(u64::from(s.native_offset)), 0xd420_0040);
                 assert!(s.width > 1);
-                assert!(s.data_reg[0] > 1);
+                assert!(s.data_class == crate::code_object::CLASS_FPR || s.data_reg[0] > 1);
                 let paired = sites_slice.iter().find(|p| p.native_offset == s.guest_offset2);
                 assert!(paired.is_some(), "split site {s:?} has no paired store");
                 let store = paired.unwrap();
                 assert_eq!(store.width, s.width);
                 assert_eq!(store.data_reg[0], s.data_reg[0]);
+                assert_eq!(store.data_class, s.data_class);
+            }
+            kind::ALIGN => {
+                assert_eq!(word_at(u64::from(s.native_offset)), 0xd420_0080);
+                assert_eq!(s.width, 16);
+                assert_eq!(s.data_class, crate::code_object::CLASS_FPR);
+                assert!(!matches!(s.base_reg, 0 | 31));
+                let paired = sites_slice.iter().find(|p| p.native_offset == s.guest_offset2);
+                assert!(paired.is_some(), "align site {s:?} has no paired access");
+                let acc = paired.unwrap();
+                assert!(matches!(acc.kind, kind::LOAD | kind::STORE));
+                assert_eq!(acc.width, 16);
+                assert_eq!(acc.data_class, crate::code_object::CLASS_FPR);
+                assert_eq!(acc.data_reg[0], s.data_reg[0]);
             }
             kind::LOAD | kind::STORE => {
                 if s.guest_offset2 != NONE32 {
@@ -740,6 +758,9 @@ fn structural_invariants_and_random_blocks() {
         &[0x48, 0xcf],       // iret (system refusal handled separately)
         &[0x8f, 0x44, 0x24, 0x08, 0xc9, 0xc2, 0x10, 0x00], // pop [rsp+8]; leave; ret 16
         &[0xd3, 0x03, 0xd2, 0x3b, 0xf0, 0x0f, 0xba, 0x2b, 3], // rol/sar by cl on [rbx]; lock bts [rbx], 3
+        &[0x0f, 0x57, 0xc0, 0x66, 0x0f, 0xef, 0xc9, 0x0f, 0x28, 0x03, 0x0f, 0x29, 0x43, 0x10, 0xf3, 0x0f, 0x6f, 0x13, 0xf3, 0x0f, 0x7f, 0x53, 0x08], // sse xorps/pxor/movaps/movdqu
+        &[0x66, 0x48, 0x0f, 0x6e, 0xc0, 0x66, 0x48, 0x0f, 0x7e, 0xc3, 0xf3, 0x0f, 0x7e, 0xc8, 0x66, 0x0f, 0xd6, 0xc8], // movq gpr/xmm
+        &[0xf6, 0xcb, 0x0f, 0xf7, 0xc9, 0xaa, 0x00, 0x00, 0x00], // f6/f7 /1 test
     ];
     for &seq in corpus {
         if seq == &[0x48, 0xcf] {
@@ -786,17 +807,19 @@ mod arm64_exec {
     use crate::code_object::{SEG_DS, SEG_SS, Site, kind};
     use crate::execution::{ARITHMETIC_FLAGS, DISPATCH_PLACEHOLDER, frame, guest_flags, native_flags, svc};
 
-    #[repr(C)]
+    #[repr(C, align(16))]
     #[derive(Clone, Copy, Debug)]
     struct JitState {
-        gpr: [u64; 16], // offset 0..128
-        pf: u64,        // offset 128
-        af: u64,        // offset 136
-        nzcv: u64,      // offset 144
-        exit_rip: u64,  // offset 152
-        exit_tag: u64,  // offset 160
-        frame_ptr: u64, // offset 168
-        scr: [u64; 5],  // offset 176..216 (x20..x24)
+        gpr: [u64; 16],      // offset 0..128
+        pf: u64,             // offset 128
+        af: u64,             // offset 136
+        nzcv: u64,           // offset 144
+        exit_rip: u64,       // offset 152
+        exit_tag: u64,       // offset 160
+        frame_ptr: u64,      // offset 168
+        scr: [u64; 5],       // offset 176..216 (x20..x24)
+        _pad: u64,           // offset 216..224
+        xmm: [[u64; 2]; 16], // offset 224..480 (v16..v31)
     }
 
     impl Default for JitState {
@@ -810,6 +833,8 @@ mod arm64_exec {
                 exit_tag: 0,
                 frame_ptr: 0,
                 scr: [0; 5],
+                _pad: 0,
+                xmm: [[0; 2]; 16],
             }
         }
     }
@@ -881,6 +906,15 @@ mod arm64_exec {
         "ldr x17, [x0, #104]",
         "ldr x19, [x0, #112]",
         "ldr x29, [x0, #120]",
+        "add x3, x0, #224",
+        "ldp q16, q17, [x3, #0]",
+        "ldp q18, q19, [x3, #32]",
+        "ldp q20, q21, [x3, #64]",
+        "ldp q22, q23, [x3, #96]",
+        "ldp q24, q25, [x3, #128]",
+        "ldp q26, q27, [x3, #160]",
+        "ldp q28, q29, [x3, #192]",
+        "ldp q30, q31, [x3, #224]",
         "mov x0, #0",
         "mov x1, #0",
         "mov x3, #0",
@@ -890,6 +924,15 @@ mod arm64_exec {
         "str x3, [x1, #144]",
         "str x0, [x1, #152]",
         "str x2, [x1, #160]",
+        "add x3, x1, #224",
+        "stp q16, q17, [x3, #0]",
+        "stp q18, q19, [x3, #32]",
+        "stp q20, q21, [x3, #64]",
+        "stp q22, q23, [x3, #96]",
+        "stp q24, q25, [x3, #128]",
+        "stp q26, q27, [x3, #160]",
+        "stp q28, q29, [x3, #192]",
+        "stp q30, q31, [x3, #224]",
         "str x26, [x1, #128]",
         "str x27, [x1, #136]",
         "str x4,  [x1, #0]",
@@ -1052,7 +1095,7 @@ mod arm64_exec {
             }
 
             for (s_idx, s) in sites_arr[..emitted.sites_len].iter().enumerate() {
-                if matches!(s.kind, kind::GUARD | kind::SPLIT) {
+                if matches!(s.kind, kind::GUARD | kind::SPLIT | kind::ALIGN) {
                     write_stub(
                         self.ptr,
                         &mut cursor,
@@ -2343,4 +2386,333 @@ mod arm64_exec {
             }
         }
     }
+
+    #[test]
+    fn exec_sse_f6_f7_group1_and_batch2b_fast_paths() {
+        let mut arena = ExecArena::new(64 * 1024);
+        let cfg = EmitConfig::EL1;
+
+        // 1. Register SSE moves & bitwise XORs + upper-lane preservation/zeroing:
+        //    - xorps xmm0, xmm1
+        //    - pxor xmm2, xmm2 (zeroing)
+        //    - movups xmm3, xmm4
+        //    - movss xmm5, xmm6 (preserves upper 96 bits of xmm5!)
+        //    - movsd xmm7, xmm8 (preserves upper 64 bits of xmm7!)
+        //    - movd xmm9, eax (zeroes upper 96 bits of xmm9!)
+        //    - movq xmm10, rbx (zeroes upper 64 bits of xmm10!)
+        //    - movd ecx, xmm11 (zeroes upper 32 bits of rcx!)
+        //    - movq rdx, xmm12
+        //    - movq xmm13, xmm13 (F3 0F 7E -> zeroes upper 64 bits!)
+        //    - movq xmm14, xmm15 (66 0F D6 -> zeroes upper 64 bits!)
+        let b_sse_reg = arena.stage(
+            CODE,
+            &[
+                0x0f, 0x57, 0xc1,             // xorps xmm0, xmm1
+                0x66, 0x0f, 0xef, 0xd2,       // pxor xmm2, xmm2
+                0x0f, 0x10, 0xdc,             // movups xmm3, xmm4
+                0xf3, 0x0f, 0x10, 0xee,       // movss xmm5, xmm6
+                0xf2, 0x41, 0x0f, 0x10, 0xf8, // movsd xmm7, xmm8
+                0x66, 0x44, 0x0f, 0x6e, 0xc8, // movd xmm9, eax
+                0x66, 0x4c, 0x0f, 0x6e, 0xd3, // movq xmm10, rbx
+                0x66, 0x44, 0x0f, 0x7e, 0xd9, // movd ecx, xmm11
+                0x66, 0x4c, 0x0f, 0x7e, 0xe2, // movq rdx, xmm12
+                0xf3, 0x45, 0x0f, 0x7e, 0xed, // movq xmm13, xmm13
+                0x66, 0x45, 0x0f, 0xd6, 0xfe, // movq xmm14, xmm15
+            ],
+            &cfg,
+        );
+
+        // 2. Memory SSE ops (loads/stores, scalar upper zeroing, aligned + misaligned ALIGN checks, SPLIT checks):
+        let b_sse_mem = arena.stage(
+            CODE + 0x200,
+            &[
+                0x0f, 0x28, 0x07,             // movaps xmm0, [rdi]
+                0x66, 0x0f, 0x57, 0x47, 0x10, // xorpd xmm0, [rdi + 0x10]
+                0x66, 0x0f, 0x7f, 0x47, 0x20, // movdqa [rdi + 0x20], xmm0
+                0xf3, 0x0f, 0x10, 0x4f, 0x03, // movss xmm1, [rdi + 3]
+                0xf2, 0x0f, 0x10, 0x57, 0x05, // movsd xmm2, [rdi + 5]
+                0xf3, 0x0f, 0x6f, 0x5f, 0x07, // movdqu xmm3, [rdi + 7]
+                0x66, 0x0f, 0x11, 0x5f, 0x31, // movupd [rdi + 0x31], xmm3
+                0x66, 0x0f, 0xd6, 0x67, 0x43, // movq [rdi + 0x43], xmm4
+                0xf3, 0x0f, 0x7e, 0x6f, 0x43, // movq xmm5, [rdi + 0x43]
+                0x66, 0x0f, 0x7e, 0x77, 0x51, // movd [rdi + 0x51], xmm6
+                0x66, 0x0f, 0x6e, 0x7f, 0x51, // movd xmm7, [rdi + 0x51]
+            ],
+            &cfg,
+        );
+
+        // 3. Misaligned movaps [rdi] -> triggers ALIGN stub (`brk #4`) BEFORE touching xmm0!
+        let b_sse_align_trap = arena.stage(CODE + 0x400, &[0x0f, 0x28, 0x07], &cfg);
+
+        // 4. Unaligned movups [rdi], xmm0 crossing 4 KiB page -> triggers SPLIT stub (`brk #2`).
+        let b_sse_split_trap = arena.stage(CODE + 0x500, &[0x0f, 0x11, 0x07], &cfg);
+
+        // 5. F6/F7 /1 TEST, negative CMP/ADD/SUB flags, TEST reg, reg, TEST imm8, LEA, MOV r8,0
+        let b_2b_a = arena.stage(
+            CODE + 0x600,
+            &[
+                0xb0, 0x00,                         // mov al, 0
+                0xb4, 0x00,                         // mov ah, 0
+                0x48, 0x85, 0xc9,                   // test rcx, rcx
+                0x41, 0x0f, 0x94, 0xc0,             // sete r8b
+                0x48, 0x83, 0xf9, 0xff,             // cmp rcx, -1
+                0x41, 0x0f, 0x94, 0xc1,             // sete r9b
+                0x41, 0x0f, 0x92, 0xc2,             // setb r10b
+                0x48, 0x83, 0xea, 0xf0,             // sub rdx, -0x10
+                0x41, 0x0f, 0x97, 0xc3,             // seta r11b
+                0xf7, 0xc8, 0x0f, 0x00, 0xff, 0x00, // test eax, 0x00ff000f (/1)
+                0x41, 0x0f, 0x95, 0xc4,             // setnz r12b
+                0x40, 0xf6, 0xce, 0x80,             // test sil, 0x80 (/1)
+                0x41, 0x0f, 0x98, 0xc5,             // sets r13b
+                0x4c, 0x8d, 0xb4, 0xb7, 0x00, 0x10, 0x00, 0x00, // lea r14, [rdi + rsi*4 + 0x1000]
+                0x4c, 0x8d, 0x3d, 0x20, 0x00, 0x00, 0x00, // lea r15, [rip + 0x20]
+            ],
+            &cfg,
+        );
+
+        // 6. Test `add rsp, 0x20; pop rbx; pop r12; cmp rcx, -1` with live exit flags (PF/AF/CF/ZF/SF/OF)!
+        let b_2b_flags = arena.stage(
+            CODE + 0x800,
+            &[
+                0x48, 0x83, 0xc4, 0x20, // add rsp, 0x20
+                0x5b,                   // pop rbx
+                0x41, 0x5c,             // pop r12
+                0x48, 0x83, 0xf9, 0xff, // cmp rcx, -1
+            ],
+            &cfg,
+        );
+
+        arena.seal();
+        let mut fb = [0u8; 0x500];
+
+        // Run 1: Register SSE ops
+        let mut st = init_state_with_flags(2 | CF | PF | AF | ZF | SF | OF, &mut fb);
+        st.gpr[0] = 0x1122_3344_5566_7788;
+        st.gpr[3] = 0xfeed_face_cafe_babe;
+        st.gpr[1] = 0xffff_ffff_ffff_ffff;
+        st.xmm[0] = [0x1111_2222_3333_4444, 0x5555_6666_7777_8888];
+        st.xmm[1] = [0x0101_0101_0101_0101, 0xffff_ffff_ffff_ffff];
+        st.xmm[2] = [0xdead_beef_dead_beef, 0xcafe_babe_cafe_babe];
+        st.xmm[4] = [0xaaaa_bbbb_cccc_dddd, 0x1234_5678_9abc_def0];
+        st.xmm[5] = [0x0000_0000_ffff_ffff, 0x9999_8888_7777_6666];
+        st.xmm[6] = [0x1111_1111_2222_2222, 0x3333_3333_4444_4444];
+        st.xmm[7] = [0x0000_0000_0000_0000, 0xabcd_ef01_2345_6789];
+        st.xmm[8] = [0x1234_5678_9abc_def0, 0x5555_5555_5555_5555];
+        st.xmm[9] = [u64::MAX, u64::MAX];
+        st.xmm[10] = [u64::MAX, u64::MAX];
+        st.xmm[11] = [0x1234_5678_9abc_def0, 0xaaaa_bbbb_cccc_dddd];
+        st.xmm[12] = [0x0fed_cba9_8765_4321, 0x1111_2222_3333_4444];
+        st.xmm[13] = [0x1122_3344_5566_7788, 0xdead_beef_cafe_babe];
+        st.xmm[14] = [0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff];
+        st.xmm[15] = [0x0011_2233_4455_6677, 0x8899_aabb_ccdd_eeff];
+        arena.run(&b_sse_reg, &mut st);
+        assert_eq!(st.exit_tag, 0);
+        assert_eq!(st.xmm[0], [0x1111_2222_3333_4444 ^ 0x0101_0101_0101_0101, 0x5555_6666_7777_8888 ^ 0xffff_ffff_ffff_ffff]);
+        assert_eq!(st.xmm[2], [0, 0]);
+        assert_eq!(st.xmm[3], st.xmm[4]);
+        assert_eq!(st.xmm[5], [0x0000_0000_2222_2222, 0x9999_8888_7777_6666]);
+        assert_eq!(st.xmm[7], [0x1234_5678_9abc_def0, 0xabcd_ef01_2345_6789]);
+        assert_eq!(st.xmm[9], [0x5566_7788, 0]);
+        assert_eq!(st.xmm[10], [0xfeed_face_cafe_babe, 0]);
+        assert_eq!(st.gpr[1], 0x9abc_def0);
+        assert_eq!(st.gpr[2], 0x0fed_cba9_8765_4321);
+        assert_eq!(st.xmm[13], [0x1122_3344_5566_7788, 0]);
+        assert_eq!(st.xmm[14], [0x0011_2233_4455_6677, 0]);
+        assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC_FLAGS, ARITHMETIC_FLAGS);
+
+        // Run 2: Memory SSE ops
+        #[repr(C, align(16))]
+        struct AlignedBuf([u8; 256]);
+        let mut mem = AlignedBuf([0u8; 256]);
+        for (k, b) in mem.0.iter_mut().enumerate() {
+            *b = (k as u8).wrapping_mul(3).wrapping_add(1);
+        }
+        let base = mem.0.as_mut_ptr() as u64;
+        let mut st = init_state_with_flags(2, &mut fb);
+        st.gpr[7] = base;
+        st.xmm[1] = [u64::MAX, u64::MAX];
+        st.xmm[2] = [u64::MAX, u64::MAX];
+        st.xmm[4] = [0x0102_0304_0506_0708, 0xffff_ffff_ffff_ffff];
+        st.xmm[5] = [u64::MAX, u64::MAX];
+        st.xmm[6] = [0x1122_3344_5566_7788, 0xffff_ffff_ffff_ffff];
+        st.xmm[7] = [u64::MAX, u64::MAX];
+        arena.run(&b_sse_mem, &mut st);
+        assert_eq!(st.exit_tag, 0);
+        let q0_a = u128::from_le_bytes(mem.0[0..16].try_into().unwrap());
+        let q0_b = u128::from_le_bytes(mem.0[16..32].try_into().unwrap());
+        let q0_out = u128::from_le_bytes(mem.0[32..48].try_into().unwrap());
+        assert_eq!(q0_out, q0_a ^ q0_b);
+        let m_ss = u32::from_le_bytes(mem.0[3..7].try_into().unwrap());
+        assert_eq!(st.xmm[1], [u64::from(m_ss), 0]);
+        let m_sd = u64::from_le_bytes(mem.0[5..13].try_into().unwrap());
+        assert_eq!(st.xmm[2], [m_sd, 0]);
+        let m_dqu: [u8; 16] = mem.0[7..23].try_into().unwrap();
+        assert_eq!(&mem.0[0x31..0x41], &m_dqu);
+        assert_eq!(&mem.0[0x43..0x4b], &0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(st.xmm[5], [0x0102_0304_0506_0708, 0]);
+        assert_eq!(&mem.0[0x51..0x55], &0x5566_7788u32.to_le_bytes());
+        assert_eq!(st.xmm[7], [0x5566_7788, 0]);
+
+        // Run 3: Misaligned movaps -> ALIGN stub (`brk #4`)
+        let mut st = init_state_with_flags(2, &mut fb);
+        st.gpr[7] = base + 8;
+        st.xmm[0] = [0xaaaa, 0xbbbb];
+        arena.run(&b_sse_align_trap, &mut st);
+        assert!(st.exit_tag >= TAG_SITE_BASE);
+        let site_i = (st.exit_tag - TAG_SITE_BASE) as usize;
+        assert_eq!(b_sse_align_trap.sites[site_i].kind, kind::ALIGN);
+        assert_eq!(st.xmm[0], [0xaaaa, 0xbbbb], "xmm0 untouched on #GP ALIGN");
+
+        // Run 4: Page-crossing movups store -> SPLIT stub (`brk #2`)
+        let mut st = init_state_with_flags(2, &mut fb);
+        st.gpr[7] = 0x1000_0ff8;
+        arena.run(&b_sse_split_trap, &mut st);
+        assert!(st.exit_tag >= TAG_SITE_BASE);
+        let site_i = (st.exit_tag - TAG_SITE_BASE) as usize;
+        assert_eq!(b_sse_split_trap.sites[site_i].kind, kind::SPLIT);
+
+        // Run 5: F6/F7 /1 + Batch 2B fast paths (rcx=-1 and rcx=0)
+        for (rcx_in, rdx_in, rax_in, rsi_in, want_r8, want_r9, want_r10, want_r11, want_r12, want_r13) in [
+            (u64::MAX, 0xffff_ffff_ffff_fff0u64, 0x0000_0000u64, 0x80u64, 0u64, 1u64, 0u64, 0u64, 0u64, 1u64),
+            (0u64, 0xffff_ffff_ffff_fff5u64, 0x0001_0000u64, 0x7fu64, 1u64, 0u64, 1u64, 1u64, 1u64, 0u64),
+        ] {
+            let mut st = init_state_with_flags(2 | CF, &mut fb);
+            st.gpr[0] = rax_in | 0xffff;
+            st.gpr[1] = rcx_in;
+            st.gpr[2] = rdx_in;
+            st.gpr[6] = rsi_in;
+            st.gpr[7] = 0x1000;
+            arena.run(&b_2b_a, &mut st);
+            assert_eq!(st.gpr[0] & 0xffff, 0, "mov al,0; mov ah,0 failed");
+            assert_eq!(st.gpr[8] & 0xff, want_r8);
+            assert_eq!(st.gpr[9] & 0xff, want_r9);
+            assert_eq!(st.gpr[10] & 0xff, want_r10);
+            assert_eq!(st.gpr[11] & 0xff, want_r11);
+            assert_eq!(st.gpr[12] & 0xff, want_r12);
+            assert_eq!(st.gpr[13] & 0xff, want_r13);
+            assert_eq!(st.gpr[14], 0x1000 + rsi_in * 4 + 0x1000);
+            assert_eq!(st.gpr[15], CODE + 0x600 + 64 + 0x20);
+        }
+
+        // Run 6: Full 6-flag verification on `add rsp, 0x20; pop rbx; pop r12; cmp rcx, -1`
+        let mut stack = [0u64; 16];
+        stack[4] = 0x1111_2222_3333_4444;
+        stack[5] = 0xaaaa_bbbb_cccc_dddd;
+        for (rcx_val, want_flags) in [
+            (0u64, CF | AF),
+            (u64::MAX, ZF | PF),
+            (0x10u64, CF | AF | PF),
+            (0x7fff_ffff_ffff_ffff, CF | SF | OF | PF),
+        ] {
+            let mut st = init_state_with_flags(2, &mut fb);
+            st.gpr[4] = stack.as_ptr() as u64;
+            st.gpr[1] = rcx_val;
+            arena.run(&b_2b_flags, &mut st);
+            assert_eq!(st.gpr[3], 0x1111_2222_3333_4444);
+            assert_eq!(st.gpr[12], 0xaaaa_bbbb_cccc_dddd);
+            assert_eq!(st.gpr[4], unsafe { stack.as_ptr().add(6) } as u64);
+            assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC_FLAGS, want_flags, "rcx={rcx_val:#x}");
+        }
+    }
+}
+
+#[test]
+fn tier0_footprint_sample() {
+    let cfg = EmitConfig::for_runtime(256, 2, 0x10_4000);
+    let sample: &[(&str, &[u8])] = &[
+        ("prologue", &[0x55, 0x48, 0x89, 0xe5, 0x41, 0x54, 0x53, 0x48, 0x83, 0xec, 0x20]),
+        ("epilogue_ret", &[0x48, 0x83, 0xc4, 0x20, 0x5b, 0x41, 0x5c, 0x5d, 0xc3]),
+        ("loop_body", &[0x8b, 0x04, 0x8f, 0x48, 0x01, 0xc2, 0x48, 0xff, 0xc1, 0x48, 0x39, 0xf1, 0x75, 0xf0]),
+        ("test_cmp_jcc", &[0x48, 0x85, 0xc0, 0x74, 0x18, 0x48, 0x83, 0xf9, 0xff, 0x74, 0x20]),
+        ("load_movzx_test", &[0x48, 0x8b, 0x5f, 0x10, 0x0f, 0xb6, 0x43, 0x05, 0xa8, 0x10, 0x75, 0x12]),
+        ("lea_sub_store", &[0x48, 0x8d, 0x4c, 0x90, 0x08, 0x4c, 0x29, 0xc1, 0x48, 0x89, 0x4e, 0x18]),
+        ("arg_zero_call", &[0x48, 0x89, 0xdf, 0x31, 0xf6, 0xe8, 0x20, 0x01, 0x00, 0x00]),
+        ("spill_cmov_reload", &[0x48, 0x89, 0x44, 0x24, 0x10, 0x83, 0xfa, 0x04, 0x41, 0x0f, 0x42, 0xc8, 0x4c, 0x8b, 0x4c, 0x24, 0x10]),
+        ("bt_shl_neg_store", &[0x48, 0x0f, 0xba, 0xe7, 0x03, 0x72, 0x10, 0xc1, 0xe0, 0x03, 0xf7, 0xda, 0x89, 0x16]),
+        ("alu_setg_ret", &[0x83, 0xc0, 0x01, 0x29, 0xd1, 0x39, 0xc8, 0x0f, 0x9f, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3]),
+    ];
+    let mut code = [0u8; 4096];
+    let mut sites = [unsafe { core::mem::zeroed() }; MAX_SITES];
+    let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
+    let mut total = 0u32;
+    for &(name, bytes) in sample {
+        let e = compile_block(CODE, bytes, &cfg, &mut code, &mut sites, &mut links).unwrap();
+        total += e.code_len;
+        std::eprintln!("FOOTPRINT {name}: {} B (insns={})", e.code_len, e.guest_insns);
+    }
+    let avg = f64::from(total) / sample.len() as f64;
+    std::eprintln!("FOOTPRINT total={total} B, avg={avg:.2} B/block");
+    assert!(total <= 1268, "footprint regressed above 1268 B (was 1356 B before Batch 2B): {total}");
+}
+
+#[test]
+fn sse_enabled_gating_and_site_metadata() {
+    use crate::code_object::{CLASS_FPR, NONE32, end_reason, kind};
+
+    let sse_seqs: &[&[u8]] = &[
+        &[0x0f, 0x57, 0xc1],             // xorps xmm0, xmm1
+        &[0x66, 0x0f, 0x57, 0xc1],       // xorpd xmm0, xmm1
+        &[0x66, 0x0f, 0xef, 0xc1],       // pxor xmm0, xmm1
+        &[0x0f, 0x10, 0x03],             // movups xmm0, [rbx]
+        &[0x66, 0x0f, 0x11, 0x03],       // movupd [rbx], xmm0
+        &[0xf3, 0x0f, 0x10, 0x03],       // movss xmm0, [rbx]
+        &[0xf2, 0x0f, 0x11, 0x03],       // movsd [rbx], xmm0
+        &[0x0f, 0x28, 0x03],             // movaps xmm0, [rbx]
+        &[0x66, 0x0f, 0x29, 0x03],       // movapd [rbx], xmm0
+        &[0x66, 0x0f, 0x6f, 0x03],       // movdqa xmm0, [rbx]
+        &[0xf3, 0x0f, 0x6f, 0x03],       // movdqu xmm0, [rbx]
+        &[0x66, 0x0f, 0x7f, 0x03],       // movdqa [rbx], xmm0
+        &[0xf3, 0x0f, 0x7f, 0x03],       // movdqu [rbx], xmm0
+        &[0x66, 0x0f, 0x6e, 0xc0],       // movd xmm0, eax
+        &[0x66, 0x48, 0x0f, 0x7e, 0xc0], // movq rax, xmm0
+        &[0xf3, 0x0f, 0x7e, 0xc1],       // movq xmm0, xmm1
+        &[0x66, 0x0f, 0xd6, 0xc8],       // movq xmm0, xmm1
+    ];
+
+    let mut cfg_off = EmitConfig::EL1;
+    cfg_off.sse_enabled = false;
+    let mut cfg_on = EmitConfig::EL1;
+    cfg_on.sse_enabled = true;
+
+    for &seq in sse_seqs {
+        let stop0 = decode_block(CODE, seq, &cfg_off).unwrap_err();
+        assert_eq!(stop0.reason, StopReason::Unsupported, "{seq:02x?}");
+        assert!(!stop0.is_system);
+
+        // Preceded by NOP: cuts cleanly at SSE boundary with UNSUPPORTED_FORM.
+        let mut with_nop = vec![0x90];
+        with_nop.extend_from_slice(seq);
+        let plan = decode_block(CODE, &with_nop, &cfg_off).unwrap();
+        assert_eq!((plan.count, plan.end_reason), (1, end_reason::UNSUPPORTED_FORM), "{seq:02x?}");
+
+        // With sse_enabled=true, compiles and satisfies all emitted invariants.
+        check_emitted_invariants(CODE, seq, &cfg_on);
+    }
+
+    // Verify exact ALIGN, SPLIT, and CLASS_FPR Site metadata for aligned vs unaligned SIMD memory ops.
+    let mut code = [0u8; 4096];
+    let mut sites = [unsafe { core::mem::zeroed() }; MAX_SITES];
+    let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
+
+    // 1. movaps [rbx + 0x20], xmm2 -> 1 STORE(16, CLASS_FPR) + 1 ALIGN(16, CLASS_FPR, imm=0x20), NO SPLIT.
+    let e_aps = compile_block(CODE, &[0x0f, 0x29, 0x53, 0x20], &cfg_on, &mut code, &mut sites, &mut links).unwrap();
+    let s_aps = &sites[..e_aps.sites_len];
+    assert_eq!(s_aps.len(), 2);
+    assert_eq!((s_aps[0].kind, s_aps[0].width, s_aps[0].data_class, s_aps[0].data_reg[0], s_aps[0].imm), (kind::STORE, 16, CLASS_FPR, 18, 0x20));
+    assert_eq!((s_aps[1].kind, s_aps[1].width, s_aps[1].data_class, s_aps[1].guest_offset2, s_aps[1].imm), (kind::ALIGN, 16, CLASS_FPR, s_aps[0].native_offset, 0x20));
+
+    // 2. xorps xmm1, [rbx] -> LOAD(16, CLASS_FPR, reg=q0) + ALIGN(16, CLASS_FPR, reg=q0).
+    let e_xor = compile_block(CODE, &[0x0f, 0x57, 0x0b], &cfg_on, &mut code, &mut sites, &mut links).unwrap();
+    let s_xor = &sites[..e_xor.sites_len];
+    assert_eq!(s_xor.len(), 2);
+    assert_eq!((s_xor[0].kind, s_xor[0].width, s_xor[0].data_class, s_xor[0].data_reg[0]), (kind::LOAD, 16, CLASS_FPR, 0));
+    assert_eq!((s_xor[1].kind, s_xor[1].guest_offset2, s_xor[1].data_reg[0]), (kind::ALIGN, s_xor[0].native_offset, 0));
+
+    // 3. movdqu [rbx], xmm9 -> STORE(16, CLASS_FPR, reg=q25) + SPLIT(16, CLASS_FPR, reg=q25), NO ALIGN.
+    let e_dqu = compile_block(CODE, &[0xf3, 0x44, 0x0f, 0x7f, 0x0b], &cfg_on, &mut code, &mut sites, &mut links).unwrap();
+    let s_dqu = &sites[..e_dqu.sites_len];
+    assert_eq!(s_dqu.len(), 2);
+    assert_eq!((s_dqu[0].kind, s_dqu[0].width, s_dqu[0].data_class, s_dqu[0].data_reg[0]), (kind::STORE, 16, CLASS_FPR, 25));
+    assert_eq!((s_dqu[1].kind, s_dqu[1].width, s_dqu[1].data_class, s_dqu[1].guest_offset2), (kind::SPLIT, 16, CLASS_FPR, s_dqu[0].native_offset));
+    assert_eq!(NONE32, u32::MAX);
 }

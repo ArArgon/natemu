@@ -5351,16 +5351,7 @@ fn build_link_plan(
         bits32(source.context),
         true,
     );
-    let mut form = crate::cache_s1::link_decide(facts);
-    if matches!(form, Form::Local | Form::Guarded | Form::GuardedPic)
-        && crate::cache_s1::tier0_prefer_checked(code)
-    {
-        form = if facts.has_slot && !facts.rep_exit {
-            Form::Checked
-        } else {
-            Form::None
-        };
-    }
+    let form = crate::cache_s1::link_decide(facts);
     let dest = match form {
         Form::Local => link_entry(source, code),
         Form::Guarded | Form::GuardedPic => block_guard_entry(code) - exec_code_va(),
@@ -5611,6 +5602,9 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
         let target = if to == here || l1_ok {
             target
         } else {
+            if !crate::cache_s1::prelink_probe_l2(source.flags, here, to) {
+                continue;
+            }
             let tp = to >> 12;
             let Some(gpa0) = (if tp == sp {
                 Some(source.source_gpa[0])

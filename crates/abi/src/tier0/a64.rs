@@ -763,6 +763,158 @@ impl<'a> CodeBuf<'a> {
         )
     }
 
+    // ---- SIMD & FP Move / Bitwise / Load-Store ----
+
+    #[inline(always)]
+    const fn fp_size_opc(bytes: u8) -> Result<(u32, u32), ()> {
+        match bytes {
+            4 => Ok((2, 0)),
+            8 => Ok((3, 0)),
+            16 => Ok((0, 1)),
+            _ => Err(()),
+        }
+    }
+
+    /// `ORR Vd.16B, Vn.16B, Vn.16B` (`MOV Vd.16B, Vn.16B`).
+    pub fn mov_vec16(&mut self, vd: u8, vn: u8) -> Result<u32, ()> {
+        let v = u32::from(vn & 31);
+        self.emit(0x4ea0_1c00 | (v << 16) | (v << 5) | u32::from(vd & 31))
+    }
+
+    /// `EOR Vd.16B, Vn.16B, Vm.16B`.
+    pub fn eor_vec16(&mut self, vd: u8, vn: u8, vm: u8) -> Result<u32, ()> {
+        self.emit(0x6e20_1c00 | (u32::from(vm & 31) << 16) | (u32::from(vn & 31) << 5) | u32::from(vd & 31))
+    }
+
+    /// `INS Vd.S[0], Vn.S[0]` (preserves bits `[127:32]` of `Vd`).
+    pub fn ins_s0(&mut self, vd: u8, vn: u8) -> Result<u32, ()> {
+        self.emit(0x6e04_0400 | (u32::from(vn & 31) << 5) | u32::from(vd & 31))
+    }
+
+    /// `INS Vd.D[0], Vn.D[0]` (preserves bits `[127:64]` of `Vd`).
+    pub fn ins_d0(&mut self, vd: u8, vn: u8) -> Result<u32, ()> {
+        self.emit(0x6e08_0400 | (u32::from(vn & 31) << 5) | u32::from(vd & 31))
+    }
+
+    /// `FMOV Dd, Dn` (copies `[63:0]` and zeroes bits `[127:64]` of `Vd`).
+    pub fn fmov_d(&mut self, vd: u8, vn: u8) -> Result<u32, ()> {
+        self.emit(0x1e60_4000 | (u32::from(vn & 31) << 5) | u32::from(vd & 31))
+    }
+
+    /// `FMOV Sd, Wn` (zeroes bits `[127:32]` of `Vd`).
+    pub fn fmov_s_from_w(&mut self, vd: u8, wn: u8) -> Result<u32, ()> {
+        self.emit(0x1e27_0000 | (u32::from(wn & 31) << 5) | u32::from(vd & 31))
+    }
+
+    /// `FMOV Wd, Sn` (zeroes bits `[63:32]` of `Xd`).
+    pub fn fmov_w_from_s(&mut self, wd: u8, vn: u8) -> Result<u32, ()> {
+        self.emit(0x1e26_0000 | (u32::from(vn & 31) << 5) | u32::from(wd & 31))
+    }
+
+    /// `FMOV Dd, Xn` (zeroes bits `[127:64]` of `Vd`).
+    pub fn fmov_d_from_x(&mut self, vd: u8, xn: u8) -> Result<u32, ()> {
+        self.emit(0x9e67_0000 | (u32::from(xn & 31) << 5) | u32::from(vd & 31))
+    }
+
+    /// `FMOV Xd, Dn`.
+    pub fn fmov_x_from_d(&mut self, xd: u8, vn: u8) -> Result<u32, ()> {
+        self.emit(0x9e66_0000 | (u32::from(vn & 31) << 5) | u32::from(xd & 31))
+    }
+
+    pub fn ldr_fp_uimm(&mut self, bytes: u8, vt: u8, rn: u8, byte_off: u32) -> Result<u32, ()> {
+        let (sz, opc_hi) = Self::fp_size_opc(bytes)?;
+        if byte_off & (u32::from(bytes) - 1) != 0 {
+            return Err(());
+        }
+        let imm12 = byte_off >> bytes.trailing_zeros();
+        if imm12 >= 4096 {
+            return Err(());
+        }
+        self.emit((sz << 30) | 0x3d40_0000 | (opc_hi << 23) | (imm12 << 10) | (u32::from(rn & 31) << 5) | u32::from(vt & 31))
+    }
+
+    pub fn str_fp_uimm(&mut self, bytes: u8, vt: u8, rn: u8, byte_off: u32) -> Result<u32, ()> {
+        let (sz, opc_hi) = Self::fp_size_opc(bytes)?;
+        if byte_off & (u32::from(bytes) - 1) != 0 {
+            return Err(());
+        }
+        let imm12 = byte_off >> bytes.trailing_zeros();
+        if imm12 >= 4096 {
+            return Err(());
+        }
+        self.emit((sz << 30) | 0x3d00_0000 | (opc_hi << 23) | (imm12 << 10) | (u32::from(rn & 31) << 5) | u32::from(vt & 31))
+    }
+
+    pub fn ldur_fp(&mut self, bytes: u8, vt: u8, rn: u8, simm9: i16) -> Result<u32, ()> {
+        let (sz, opc_hi) = Self::fp_size_opc(bytes)?;
+        if !(-256..=255).contains(&simm9) {
+            return Err(());
+        }
+        self.emit(
+            (sz << 30)
+                | 0x3c40_0000
+                | (opc_hi << 23)
+                | (((simm9 as u32) & 0x1ff) << 12)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(vt & 31),
+        )
+    }
+
+    pub fn stur_fp(&mut self, bytes: u8, vt: u8, rn: u8, simm9: i16) -> Result<u32, ()> {
+        let (sz, opc_hi) = Self::fp_size_opc(bytes)?;
+        if !(-256..=255).contains(&simm9) {
+            return Err(());
+        }
+        self.emit(
+            (sz << 30)
+                | 0x3c00_0000
+                | (opc_hi << 23)
+                | (((simm9 as u32) & 0x1ff) << 12)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(vt & 31),
+        )
+    }
+
+    pub fn ldr_fp_reg(&mut self, bytes: u8, vt: u8, rn: u8, rm: u8, shift: u8) -> Result<u32, ()> {
+        let (sz, opc_hi) = Self::fp_size_opc(bytes)?;
+        let s_bit = if shift == 0 {
+            0u32
+        } else if shift == bytes.trailing_zeros() as u8 {
+            1u32
+        } else {
+            return Err(());
+        };
+        self.emit(
+            (sz << 30)
+                | 0x3c60_6800
+                | (opc_hi << 23)
+                | (u32::from(rm & 31) << 16)
+                | (s_bit << 12)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(vt & 31),
+        )
+    }
+
+    pub fn str_fp_reg(&mut self, bytes: u8, vt: u8, rn: u8, rm: u8, shift: u8) -> Result<u32, ()> {
+        let (sz, opc_hi) = Self::fp_size_opc(bytes)?;
+        let s_bit = if shift == 0 {
+            0u32
+        } else if shift == bytes.trailing_zeros() as u8 {
+            1u32
+        } else {
+            return Err(());
+        };
+        self.emit(
+            (sz << 30)
+                | 0x3c20_6800
+                | (opc_hi << 23)
+                | (u32::from(rm & 31) << 16)
+                | (s_bit << 12)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(vt & 31),
+        )
+    }
+
     // ---- LSE Atomics & Barriers ----
 
     pub fn swpal(&mut self, bytes: u8, rs: u8, rt: u8, rn: u8) -> Result<u32, ()> {

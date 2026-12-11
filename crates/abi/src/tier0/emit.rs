@@ -7,10 +7,10 @@ use super::decode::{Insn, NONE, RIP, Seg, canonical};
 use super::liveness::{F_CF, F_OF, F_SF, F_ZF, FlagInfo};
 use super::{BlockHeader, BlockPlan, DecodedInsn, EmitConfig, EmitStop, EmittedBlock, MAX_LINK_POINTS, StopReason};
 use crate::code_object::{
-    CLASS_GPR, EFFECTS_NONE, EXT_NONE, NONE32, NO_REG, ORD_PLAIN, RMW_LOAD, RMW_NONE, RMW_STORE,
-    SEG_DS, SEG_SS, Site, WB_NONE, kind,
+    CLASS_FPR, CLASS_GPR, EFFECTS_NONE, EXT_NONE, INTENT_READ, INTENT_WRITE, NONE32, NO_REG,
+    ORD_PLAIN, RMW_LOAD, RMW_NONE, RMW_STORE, SEG_DS, SEG_SS, Site, WB_NONE, kind,
 };
-use crate::execution::{LinkPoint, RELOC_MOVE, SRA, cache::MAX_RELOCS, frame, logical_immediate, svc};
+use crate::execution::{LinkPoint, RELOC_MOVE, SRA, XMM_VREG, cache::MAX_RELOCS, frame, logical_immediate, svc};
 
 const SCR_ADDR: u8 = 20;
 const SCR_T1: u8 = 21;
@@ -24,6 +24,11 @@ const STATE_REG: u8 = 28;
 #[inline(always)]
 const fn gpr(x86: u8) -> u8 {
     SRA[(x86 & 15) as usize]
+}
+
+#[inline(always)]
+const fn xmm(x86: u8) -> u8 {
+    (XMM_VREG as u8) + (x86 & 15)
 }
 
 #[inline(always)]
@@ -97,6 +102,7 @@ struct ExitStub {
 enum ColdStubKind {
     Guard,
     Split,
+    Align,
 }
 
 #[derive(Clone, Copy)]
@@ -168,6 +174,7 @@ pub fn emit_block_parts(
         relocs_len: 0,
         relocs_min_off: 0,
         relocatable: true,
+        sse_enabled: cfg.sse_enabled,
         cf_inv: true,
         exits: [const { MaybeUninit::uninit() }; MAX_LINK_POINTS],
         exits_len: 0,
@@ -194,6 +201,7 @@ struct Emitter<'a> {
     relocs_len: usize,
     relocs_min_off: u32,
     relocatable: bool,
+    sse_enabled: bool,
     cf_inv: bool,
     exits: [MaybeUninit<ExitStub>; MAX_LINK_POINTS],
     exits_len: usize,
@@ -385,13 +393,14 @@ impl<'a> Emitter<'a> {
             (0, 0)
         };
 
-        // Guard (`brk #1`) and split (`brk #2`) stubs in exact queue order -> sites strictly ascending.
+        // Guard (`brk #1`), split (`brk #2`), and alignment (`brk #4`) stubs in exact queue order -> sites strictly ascending.
         for k in 0..self.cold_len {
             // SAFETY: `cold_stubs[..cold_len]` was initialized via `push_cold`.
             let mut stub = unsafe { self.cold_stubs[k].assume_init_read() };
             let off = match stub.kind {
                 ColdStubKind::Guard => self.code.brk(1)?,
                 ColdStubKind::Split => self.code.brk(2)?,
+                ColdStubKind::Align => self.code.brk(4)?,
             };
             self.code.patch_branch(stub.branch_off, off)?;
             stub.site.native_offset = off;
@@ -625,6 +634,33 @@ impl<'a> Emitter<'a> {
         Ok(EaMode::DirectImm { base: reg, imm: 0 })
     }
 
+    /// Chooses `[base, #imm]` with `imm % 16 == 0` when encodable for 16-byte aligned SSE operands,
+    /// else computes EA into `SCR_ADDR`.
+    fn prepare_ea_aligned16(&mut self, i: &Insn, next_rip: u64) -> Result<EaMode, ()> {
+        if !matches!(i.seg, Seg::Fs | Seg::Gs) && i.base < 16 && i.index == NONE {
+            let base = gpr(i.base);
+            let sd = i.disp as i64;
+            if sd % 16 == 0 {
+                if sd == 0 {
+                    return Ok(EaMode::DirectImm { base, imm: 0 });
+                }
+                if sd > 0 && (sd / 16) < 4096 {
+                    return Ok(EaMode::DirectImm { base, imm: sd as i32 });
+                }
+                if (-256..=255).contains(&sd) {
+                    return Ok(EaMode::DirectImm { base, imm: sd as i32 });
+                }
+            }
+        }
+        let reg = self.compute_ea(i, next_rip, 0, true)?;
+        Ok(EaMode::DirectImm { base: reg, imm: 0 })
+    }
+
+    fn emit_align16_check(&mut self, base: u8) -> Result<u32, ()> {
+        self.code.and_imm(true, 0, base, 15)?;
+        self.code.cbnz(true, 0, 0)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_load_ea(
         &mut self,
@@ -640,23 +676,63 @@ impl<'a> Emitter<'a> {
         segment: u8,
         guest_offset2: u32,
     ) -> Result<u32, ()> {
+        self.emit_load_ea_raw(
+            ea, rt, size, guest_off, insn_nat_off, insn_cf_inv, site_kind, intent, rmw, segment,
+            guest_offset2, false,
+        )
+        .map(|s| s.native_offset)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_load_ea_raw(
+        &mut self,
+        ea: EaMode,
+        rt: u8,
+        size: u8,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+        site_kind: u8,
+        intent: u8,
+        rmw: u8,
+        segment: u8,
+        guest_offset2: u32,
+        is_fpr: bool,
+    ) -> Result<Site, ()> {
         let (nat_off, base_reg, index_reg, shift, imm) = match ea {
             EaMode::DirectImm { base, imm } => {
                 let off = if imm == 0 {
-                    self.code.ldr_uimm(size, rt, base, 0)?
-                } else if imm > 0 && (imm as u32) % u32::from(size) == 0 && ((imm as u32) / u32::from(size)) < 4096 {
-                    self.code.ldr_uimm(size, rt, base, imm as u32)?
+                    if is_fpr {
+                        self.code.ldr_fp_uimm(size, rt, base, 0)?
+                    } else {
+                        self.code.ldr_uimm(size, rt, base, 0)?
+                    }
+                } else if imm > 0
+                    && (imm as u32) % u32::from(size) == 0
+                    && ((imm as u32) / u32::from(size)) < 4096
+                {
+                    if is_fpr {
+                        self.code.ldr_fp_uimm(size, rt, base, imm as u32)?
+                    } else {
+                        self.code.ldr_uimm(size, rt, base, imm as u32)?
+                    }
+                } else if is_fpr {
+                    self.code.ldur_fp(size, rt, base, imm as i16)?
                 } else {
                     self.code.ldur(size, rt, base, imm as i16)?
                 };
                 (off, base, NO_REG, 0, imm)
             }
             EaMode::DirectIndex { base, index, shift } => {
-                let off = self.code.ldr_reg(size, rt, base, index, shift)?;
+                let off = if is_fpr {
+                    self.code.ldr_fp_reg(size, rt, base, index, shift)?
+                } else {
+                    self.code.ldr_reg(size, rt, base, index, shift)?
+                };
                 (off, base, index, shift, 0)
             }
         };
-        self.push_site(Site {
+        let site = Site {
             native_offset: nat_off,
             guest_offset: guest_off,
             guest_offset2,
@@ -674,15 +750,16 @@ impl<'a> Emitter<'a> {
             writeback: WB_NONE,
             writeback_delta: 0,
             data_reg: [rt, 0],
-            data_class: CLASS_GPR,
+            data_class: if is_fpr { CLASS_FPR } else { CLASS_GPR },
             nzcv: 0,
             cf_inverted: insn_cf_inv as u8,
             flags_written_before: 0,
             ordering: ORD_PLAIN,
             completed_effects: EFFECTS_NONE,
             located: 1,
-        })?;
-        Ok(nat_off)
+        };
+        self.push_site(site)?;
+        Ok(site)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -699,12 +776,35 @@ impl<'a> Emitter<'a> {
         segment: u8,
         guest_offset2: u32,
     ) -> Result<u32, ()> {
+        self.emit_store_ea_raw(
+            ea, rt, size, guest_off, insn_nat_off, insn_cf_inv, site_kind, rmw, segment,
+            guest_offset2, false, size > 1,
+        )
+        .map(|s| s.native_offset)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_store_ea_raw(
+        &mut self,
+        ea: EaMode,
+        rt: u8,
+        size: u8,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+        site_kind: u8,
+        rmw: u8,
+        segment: u8,
+        guest_offset2: u32,
+        is_fpr: bool,
+        emit_split_check: bool,
+    ) -> Result<Site, ()> {
         let mut split_branch = None;
         let (base_reg, index_reg, shift, imm) = match ea {
             EaMode::DirectImm { base, imm } => {
-                if size > 1 {
+                if emit_split_check && size > 1 {
                     debug_assert_eq!(imm, 0);
-                    debug_assert!(rt > 1);
+                    debug_assert!(is_fpr || rt > 1);
                     self.code
                         .add_imm(true, 0, base, u16::from(size - 1), false)?;
                     self.code.eor_shifted(true, 0, 0, base, Shift::Lsl, 0)?;
@@ -721,15 +821,32 @@ impl<'a> Emitter<'a> {
         let nat_off = match ea {
             EaMode::DirectImm { base, imm } => {
                 if imm == 0 {
-                    self.code.str_uimm(size, rt, base, 0)?
-                } else if imm > 0 && (imm as u32) < 4096 {
-                    self.code.str_uimm(size, rt, base, imm as u32)?
+                    if is_fpr {
+                        self.code.str_fp_uimm(size, rt, base, 0)?
+                    } else {
+                        self.code.str_uimm(size, rt, base, 0)?
+                    }
+                } else if imm > 0
+                    && (imm as u32) % u32::from(size) == 0
+                    && ((imm as u32) / u32::from(size)) < 4096
+                {
+                    if is_fpr {
+                        self.code.str_fp_uimm(size, rt, base, imm as u32)?
+                    } else {
+                        self.code.str_uimm(size, rt, base, imm as u32)?
+                    }
+                } else if is_fpr {
+                    self.code.stur_fp(size, rt, base, imm as i16)?
                 } else {
                     self.code.stur(size, rt, base, imm as i16)?
                 }
             }
             EaMode::DirectIndex { base, index, shift } => {
-                self.code.str_reg(size, rt, base, index, shift)?
+                if is_fpr {
+                    self.code.str_fp_reg(size, rt, base, index, shift)?
+                } else {
+                    self.code.str_reg(size, rt, base, index, shift)?
+                }
             }
         };
 
@@ -741,7 +858,7 @@ impl<'a> Emitter<'a> {
             imm,
             kind: site_kind,
             width: size,
-            intent: crate::code_object::INTENT_WRITE,
+            intent: INTENT_WRITE,
             rmw,
             segment,
             base_reg,
@@ -751,7 +868,7 @@ impl<'a> Emitter<'a> {
             writeback: WB_NONE,
             writeback_delta: 0,
             data_reg: [rt, 0],
-            data_class: CLASS_GPR,
+            data_class: if is_fpr { CLASS_FPR } else { CLASS_GPR },
             nzcv: 0,
             cf_inverted: insn_cf_inv as u8,
             flags_written_before: 0,
@@ -776,7 +893,7 @@ impl<'a> Emitter<'a> {
                 site: split_site,
             })?;
         }
-        Ok(nat_off)
+        Ok(site)
     }
 
     const fn completion_load(len: u8, reg: u8, high: bool, dest: u8, width: u8, signed: bool) -> u32 {
@@ -829,7 +946,8 @@ impl<'a> Emitter<'a> {
     }
 
     /// Computes arithmetic `op(lhs, rhs)` into `res_out`, committing flags according to `fl`.
-    /// `lhs` and `rhs` must survive until after `PF`/`AF` are materialized (so neither should be `res_out`).
+    /// `lhs` and `rhs` must survive until `AF` is captured (so when `size < 4`, `res_out` must not alias `lhs`/`rhs`;
+    /// when `size >= 4`, `res_out` may alias `lhs` or `rhs`).
     fn emit_alu_compute(
         &mut self,
         op: AluOp,
@@ -844,13 +962,14 @@ impl<'a> Emitter<'a> {
         match op {
             AluOp::Add | AluOp::Sub | AluOp::Cmp => {
                 let is_sub = !matches!(op, AluOp::Add);
+                let need_res = op.writes_dst() || fl.need_pf_or_af();
                 if size < 4 {
                     self.code.lsl_imm(false, SCR_T4, lhs, sh)?;
                     if is_sub {
                         if fl.need_nzcv() {
                             self.code.subs_shifted(false, res_out, SCR_T4, rhs, Shift::Lsl, sh)?;
                             self.cf_inv = true;
-                        } else if op.writes_dst() || fl.need_pf_or_af() {
+                        } else if need_res {
                             self.code.sub_shifted(false, res_out, SCR_T4, rhs, Shift::Lsl, sh)?;
                         }
                     } else if fl.need_nzcv() {
@@ -859,23 +978,31 @@ impl<'a> Emitter<'a> {
                     } else {
                         self.code.add_shifted(false, res_out, SCR_T4, rhs, Shift::Lsl, sh)?;
                     }
-                    if op.writes_dst() || fl.need_pf_or_af() {
+                    if need_res {
                         self.code.lsr_imm(false, res_out, res_out, sh)?;
                     }
-                } else if is_sub {
-                    if fl.need_nzcv() {
-                        self.code.subs_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
-                        self.cf_inv = true;
-                    } else if op.writes_dst() || fl.need_pf_or_af() {
-                        self.code.sub_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
-                    }
-                } else if fl.need_nzcv() {
-                    self.code.adds_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
-                    self.cf_inv = false;
+                    self.emit_pf_af_arith(fl, res_out, lhs, rhs)?;
                 } else {
-                    self.code.add_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
+                    if need_res && fl.need_af() {
+                        self.code.eor_shifted(false, AF_REG, lhs, rhs, Shift::Lsl, 0)?;
+                    }
+                    if is_sub {
+                        if fl.need_nzcv() {
+                            self.code.subs_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
+                            self.cf_inv = true;
+                        } else if need_res {
+                            self.code.sub_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
+                        }
+                    } else if fl.need_nzcv() {
+                        self.code.adds_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
+                        self.cf_inv = false;
+                    } else {
+                        self.code.add_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
+                    }
+                    if fl.need_pf_or_af() {
+                        self.code.mov_reg(false, PF_REG, res_out)?;
+                    }
                 }
-                self.emit_pf_af_arith(fl, res_out, lhs, rhs)?;
             }
             AluOp::Adc => {
                 self.ensure_cf_inverted(false)?;
@@ -892,13 +1019,21 @@ impl<'a> Emitter<'a> {
                         self.code.adc(false, res_out, SCR_T4, res_out)?;
                     }
                     self.code.lsr_imm(false, res_out, res_out, sh)?;
-                } else if fl.need_nzcv() {
-                    self.code.adcs(w, res_out, lhs, rhs)?;
-                    self.cf_inv = false;
+                    self.emit_pf_af_arith(fl, res_out, lhs, rhs)?;
                 } else {
-                    self.code.adc(w, res_out, lhs, rhs)?;
+                    if fl.need_af() {
+                        self.code.eor_shifted(false, AF_REG, lhs, rhs, Shift::Lsl, 0)?;
+                    }
+                    if fl.need_nzcv() {
+                        self.code.adcs(w, res_out, lhs, rhs)?;
+                        self.cf_inv = false;
+                    } else {
+                        self.code.adc(w, res_out, lhs, rhs)?;
+                    }
+                    if fl.need_pf_or_af() {
+                        self.code.mov_reg(false, PF_REG, res_out)?;
+                    }
                 }
-                self.emit_pf_af_arith(fl, res_out, lhs, rhs)?;
             }
             AluOp::Sbb => {
                 self.ensure_cf_inverted(true)?;
@@ -915,23 +1050,26 @@ impl<'a> Emitter<'a> {
                         self.code.sbc(false, res_out, res_out, SCR_T4)?;
                     }
                     self.code.lsr_imm(false, res_out, res_out, sh)?;
-                } else if fl.need_nzcv() {
-                    self.code.sbcs(w, res_out, lhs, rhs)?;
-                    self.cf_inv = true;
+                    self.emit_pf_af_arith(fl, res_out, lhs, rhs)?;
                 } else {
-                    self.code.sbc(w, res_out, lhs, rhs)?;
+                    if fl.need_af() {
+                        self.code.eor_shifted(false, AF_REG, lhs, rhs, Shift::Lsl, 0)?;
+                    }
+                    if fl.need_nzcv() {
+                        self.code.sbcs(w, res_out, lhs, rhs)?;
+                        self.cf_inv = true;
+                    } else {
+                        self.code.sbc(w, res_out, lhs, rhs)?;
+                    }
+                    if fl.need_pf_or_af() {
+                        self.code.mov_reg(false, PF_REG, res_out)?;
+                    }
                 }
-                self.emit_pf_af_arith(fl, res_out, lhs, rhs)?;
             }
             AluOp::And | AluOp::Or | AluOp::Xor => {
                 match op {
                     AluOp::And => {
-                        if size >= 4 && fl.need_nzcv() {
-                            self.code.ands_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
-                            self.cf_inv = false;
-                        } else {
-                            self.code.and_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
-                        }
+                        self.code.and_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
                     }
                     AluOp::Or => {
                         self.code.orr_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
@@ -940,19 +1078,39 @@ impl<'a> Emitter<'a> {
                         self.code.eor_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
                     }
                 }
-                if fl.need_nzcv() && (size < 4 || !matches!(op, AluOp::And)) {
+                if fl.need_nzcv() {
                     if size < 4 {
                         self.code.lsl_imm(false, SCR_T4, res_out, sh)?;
-                        self.code.tst_shifted(false, SCR_T4, SCR_T4, Shift::Lsl, 0)?;
+                        self.code.cmp_imm(false, SCR_T4, 0, false)?;
                     } else {
-                        self.code.tst_shifted(w, res_out, res_out, Shift::Lsl, 0)?;
+                        self.code.cmp_imm(w, res_out, 0, false)?;
                     }
-                    self.cf_inv = false;
+                    self.cf_inv = true;
                 }
                 self.emit_pf_af_logic(fl, res_out)?;
             }
         }
         Ok(())
+    }
+
+    fn encode_add_sub_imm12(wide: bool, imm: u64) -> Option<(bool, u16, bool)> {
+        if imm <= 4095 {
+            return Some((false, imm as u16, false));
+        }
+        if (imm & 0xfff) == 0 && (imm >> 12) <= 4095 {
+            return Some((false, (imm >> 12) as u16, true));
+        }
+        let s_imm = if wide { imm as i64 } else { (imm as i32) as i64 };
+        if (-4095..=-1).contains(&s_imm) {
+            return Some((true, (-s_imm) as u16, false));
+        }
+        if s_imm < 0 {
+            let abs = -s_imm;
+            if (abs & 0xfff) == 0 && (abs >> 12) <= 4095 {
+                return Some((true, (abs >> 12) as u16, true));
+            }
+        }
+        None
     }
 
     fn emit_alu_reg_imm(
@@ -967,71 +1125,128 @@ impl<'a> Emitter<'a> {
         let w = wide(size);
         if size >= 4 {
             let d = gpr(dst_x86);
-            if matches!(alu, AluOp::Add | AluOp::Sub | AluOp::Cmp) && !fl.need_pf_or_af() {
-                if imm <= 4095 {
-                    let imm12 = imm as u16;
-                    if !alu.writes_dst() {
-                        if fl.need_nzcv() {
-                            self.code.subs_imm(w, XZR, d, imm12, false)?;
-                            self.cf_inv = true;
-                        }
-                        return Ok(());
-                    }
-                    let is_sub = matches!(alu, AluOp::Sub);
-                    if fl.need_nzcv() {
-                        if is_sub {
-                            self.code.subs_imm(w, d, d, imm12, false)?;
+            if matches!(alu, AluOp::Add | AluOp::Sub | AluOp::Cmp)
+                && let Some((neg, imm12, shift12)) = Self::encode_add_sub_imm12(w, imm)
+            {
+                let need_pf_af = fl.need_pf_or_af();
+                if !alu.writes_dst() {
+                    let dst = if need_pf_af { SCR_T2 } else { XZR };
+                    if fl.need_af() {
+                        if imm & 0x10 != 0 {
+                            self.code.eor_imm(false, AF_REG, d, 0x10)?;
                         } else {
-                            self.code.adds_imm(w, d, d, imm12, false)?;
+                            self.code.mov_reg(false, AF_REG, d)?;
                         }
-                        self.cf_inv = is_sub;
-                    } else if is_sub {
-                        self.code.sub_imm(w, d, d, imm12, false)?;
-                    } else {
-                        self.code.add_imm(w, d, d, imm12, false)?;
+                    }
+                    if fl.need_nzcv() {
+                        if neg {
+                            self.code.adds_imm(w, dst, d, imm12, shift12)?;
+                        } else {
+                            self.code.subs_imm(w, dst, d, imm12, shift12)?;
+                        }
+                        self.cf_inv = true;
+                    } else if need_pf_af {
+                        if neg {
+                            self.code.add_imm(w, dst, d, imm12, shift12)?;
+                        } else {
+                            self.code.sub_imm(w, dst, d, imm12, shift12)?;
+                        }
+                    }
+                    if need_pf_af {
+                        self.code.mov_reg(false, PF_REG, dst)?;
                     }
                     return Ok(());
                 }
-                if alu.writes_dst() && !fl.need_nzcv() {
-                    let s_imm = if w { imm as i64 } else { (imm as i32) as i64 };
-                    if (-4095..=-1).contains(&s_imm) {
-                        let abs = (-s_imm) as u16;
-                        if matches!(alu, AluOp::Sub) {
-                            self.code.add_imm(w, d, d, abs, false)?;
-                        } else {
-                            self.code.sub_imm(w, d, d, abs, false)?;
-                        }
-                        return Ok(());
+                if fl.need_af() {
+                    if imm & 0x10 != 0 {
+                        self.code.eor_imm(false, AF_REG, d, 0x10)?;
+                    } else {
+                        self.code.mov_reg(false, AF_REG, d)?;
                     }
                 }
+                let eff_sub = matches!(alu, AluOp::Sub) ^ neg;
+                if fl.need_nzcv() {
+                    if eff_sub {
+                        self.code.subs_imm(w, d, d, imm12, shift12)?;
+                    } else {
+                        self.code.adds_imm(w, d, d, imm12, shift12)?;
+                    }
+                    self.cf_inv = matches!(alu, AluOp::Sub);
+                } else if eff_sub {
+                    self.code.sub_imm(w, d, d, imm12, shift12)?;
+                } else {
+                    self.code.add_imm(w, d, d, imm12, shift12)?;
+                }
+                if need_pf_af {
+                    self.code.mov_reg(false, PF_REG, d)?;
+                }
+                return Ok(());
             }
-            if matches!(alu, AluOp::And | AluOp::Or | AluOp::Xor)
-                && logical_immediate(imm, if w { 64 } else { 32 }).is_some()
-            {
-                match alu {
-                    AluOp::And => {
-                        if fl.need_nzcv() {
-                            self.code.ands_imm(w, d, d, imm)?;
-                            self.cf_inv = false;
-                        } else {
+            if matches!(alu, AluOp::And | AluOp::Or | AluOp::Xor) {
+                let all_ones = size_mask(size);
+                if imm == 0 || imm == all_ones {
+                    match (alu, imm == 0) {
+                        (AluOp::And, true) => {
+                            self.code.mov_reg(w, d, XZR)?;
+                            if fl.need_nzcv() {
+                                self.code.cmp_imm(w, XZR, 0, false)?;
+                                self.cf_inv = true;
+                            }
+                            if fl.need_pf_or_af() {
+                                self.code.mov_reg(false, PF_REG, XZR)?;
+                                if fl.need_af() {
+                                    self.code.mov_reg(false, AF_REG, XZR)?;
+                                }
+                            }
+                        }
+                        (AluOp::Xor, false) => {
+                            self.code.mvn_reg(w, d, d)?;
+                            if fl.need_nzcv() {
+                                self.code.cmp_imm(w, d, 0, false)?;
+                                self.cf_inv = true;
+                            }
+                            self.emit_pf_af_logic(fl, d)?;
+                        }
+                        (AluOp::Or, false) => {
+                            self.code.movn(w, d, 0, 0)?;
+                            if fl.need_nzcv() {
+                                self.code.cmp_imm(w, d, 0, false)?;
+                                self.cf_inv = true;
+                            }
+                            self.emit_pf_af_logic(fl, d)?;
+                        }
+                        _ => {
+                            if !w {
+                                self.code.mov_reg(false, d, d)?;
+                            }
+                            if fl.need_nzcv() {
+                                self.code.cmp_imm(w, d, 0, false)?;
+                                self.cf_inv = true;
+                            }
+                            self.emit_pf_af_logic(fl, d)?;
+                        }
+                    }
+                    return Ok(());
+                }
+                if logical_immediate(imm, if w { 64 } else { 32 }).is_some() {
+                    match alu {
+                        AluOp::And => {
                             self.code.and_imm(w, d, d, imm)?;
                         }
-                    }
-                    AluOp::Or | AluOp::Xor => {
-                        if matches!(alu, AluOp::Or) {
+                        AluOp::Or => {
                             self.code.orr_imm(w, d, d, imm)?;
-                        } else {
+                        }
+                        _ => {
                             self.code.eor_imm(w, d, d, imm)?;
                         }
-                        if fl.need_nzcv() {
-                            self.code.tst_shifted(w, d, d, Shift::Lsl, 0)?;
-                            self.cf_inv = false;
-                        }
                     }
-                    _ => unreachable!(),
+                    if fl.need_nzcv() {
+                        self.code.cmp_imm(w, d, 0, false)?;
+                        self.cf_inv = true;
+                    }
+                    self.emit_pf_af_logic(fl, d)?;
+                    return Ok(());
                 }
-                self.emit_pf_af_logic(fl, d)?;
-                return Ok(());
             }
         }
 
@@ -1042,7 +1257,7 @@ impl<'a> Emitter<'a> {
             SCR_T3
         };
         let lhs = self.reg_or_tmp(SCR_T1, dst_x86, size, rex, size < 4)?;
-        let direct = alu.writes_dst() && size >= 4 && !fl.need_pf_or_af();
+        let direct = alu.writes_dst() && size >= 4;
         let res_out = if direct { gpr(dst_x86) } else { SCR_T2 };
         self.emit_alu_compute(alu, size, lhs, rhs, res_out, fl)?;
         if alu.writes_dst() && !direct {
@@ -1052,6 +1267,19 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_test_imm(&mut self, size: u8, lhs: u8, imm: u64, fl: FlagInfo) -> Result<(), ()> {
+        if imm == 0 {
+            if fl.need_nzcv() {
+                self.code.cmp_imm(false, XZR, 0, false)?;
+                self.cf_inv = true;
+            }
+            if fl.need_pf_or_af() {
+                self.code.mov_reg(false, PF_REG, XZR)?;
+                if fl.need_af() {
+                    self.code.mov_reg(false, AF_REG, XZR)?;
+                }
+            }
+            return Ok(());
+        }
         let w = wide(size);
         if size >= 4 && logical_immediate(imm, if w { 64 } else { 32 }).is_some() {
             if fl.need_pf_or_af() {
@@ -1064,9 +1292,26 @@ impl<'a> Emitter<'a> {
             }
             return Ok(());
         }
-        let rhs = if imm == 0 {
-            XZR
-        } else {
+        if size < 4 {
+            let sh = shift_amt(size);
+            if !fl.need_pf_or_af() && fl.need_nzcv() && logical_immediate(imm << sh, 32).is_some() {
+                self.code.lsl_imm(false, SCR_T4, lhs, sh)?;
+                self.code.tst_imm(false, SCR_T4, imm << sh)?;
+                self.cf_inv = false;
+                return Ok(());
+            }
+            if logical_immediate(imm, 32).is_some() {
+                self.code.and_imm(false, SCR_T2, lhs, imm)?;
+                if fl.need_nzcv() {
+                    self.code.lsl_imm(false, SCR_T4, SCR_T2, sh)?;
+                    self.code.cmp_imm(false, SCR_T4, 0, false)?;
+                    self.cf_inv = true;
+                }
+                self.emit_pf_af_logic(fl, SCR_T2)?;
+                return Ok(());
+            }
+        }
+        let rhs = {
             self.code.load_u64(SCR_T3, imm)?;
             SCR_T3
         };
@@ -1121,33 +1366,55 @@ impl<'a> Emitter<'a> {
         let w = wide(size);
         let sh = shift_amt(size);
         let save_cf = fl.need_cf();
+        if size >= 4 {
+            if fl.need_af() {
+                self.code.eor_imm(false, AF_REG, old, 1)?;
+            }
+            if fl.need_nzcv() {
+                if save_cf {
+                    self.code.mrs_nzcv(0)?;
+                }
+                if is_dec {
+                    self.code.subs_imm(w, res_out, old, 1, false)?;
+                } else {
+                    self.code.adds_imm(w, res_out, old, 1, false)?;
+                }
+                if save_cf {
+                    self.code.rmif(0, 28, 2)?;
+                } else {
+                    self.cf_inv = is_dec;
+                }
+            } else if is_dec {
+                self.code.sub_imm(w, res_out, old, 1, false)?;
+            } else {
+                self.code.add_imm(w, res_out, old, 1, false)?;
+            }
+            if fl.need_pf_or_af() {
+                self.code.mov_reg(false, PF_REG, res_out)?;
+            }
+            return Ok(());
+        }
         if fl.need_nzcv() {
             if save_cf {
                 self.code.mrs_nzcv(0)?;
             }
-            if size < 4 {
-                self.code.lsl_imm(false, SCR_T4, old, sh)?;
-                self.code.movz(false, res_out, if size == 1 { 0x0100 } else { 1 }, 1)?;
-                if is_dec {
-                    self.code.subs_shifted(false, res_out, SCR_T4, res_out, Shift::Lsl, 0)?;
-                } else {
-                    self.code.adds_shifted(false, res_out, SCR_T4, res_out, Shift::Lsl, 0)?;
-                }
-                self.code.lsr_imm(false, res_out, res_out, sh)?;
-            } else if is_dec {
-                self.code.subs_imm(w, res_out, old, 1, false)?;
+            self.code.lsl_imm(false, SCR_T4, old, sh)?;
+            self.code.movz(false, res_out, if size == 1 { 0x0100 } else { 1 }, 1)?;
+            if is_dec {
+                self.code.subs_shifted(false, res_out, SCR_T4, res_out, Shift::Lsl, 0)?;
             } else {
-                self.code.adds_imm(w, res_out, old, 1, false)?;
+                self.code.adds_shifted(false, res_out, SCR_T4, res_out, Shift::Lsl, 0)?;
             }
+            self.code.lsr_imm(false, res_out, res_out, sh)?;
             if save_cf {
                 self.code.rmif(0, 28, 2)?;
             } else {
                 self.cf_inv = is_dec;
             }
         } else if is_dec {
-            self.code.sub_imm(w, res_out, old, 1, false)?;
+            self.code.sub_imm(false, res_out, old, 1, false)?;
         } else {
-            self.code.add_imm(w, res_out, old, 1, false)?;
+            self.code.add_imm(false, res_out, old, 1, false)?;
         }
         self.emit_pf_af_inc_dec(fl, res_out, old)?;
         Ok(())
@@ -1165,16 +1432,24 @@ impl<'a> Emitter<'a> {
                 self.code.neg(false, res_out, SCR_T4)?;
             }
             self.code.lsr_imm(false, res_out, res_out, sh)?;
-        } else if fl.need_nzcv() {
-            self.code.negs(w, res_out, src)?;
-            self.cf_inv = true;
+            if fl.need_pf_or_af() {
+                self.code.mov_reg(false, PF_REG, res_out)?;
+                if fl.need_af() {
+                    self.code.mov_reg(false, AF_REG, src)?;
+                }
+            }
         } else {
-            self.code.neg(w, res_out, src)?;
-        }
-        if fl.need_pf_or_af() {
-            self.code.mov_reg(false, PF_REG, res_out)?;
             if fl.need_af() {
                 self.code.mov_reg(false, AF_REG, src)?;
+            }
+            if fl.need_nzcv() {
+                self.code.negs(w, res_out, src)?;
+                self.cf_inv = true;
+            } else {
+                self.code.neg(w, res_out, src)?;
+            }
+            if fl.need_pf_or_af() {
+                self.code.mov_reg(false, PF_REG, res_out)?;
             }
         }
         Ok(())
@@ -1264,10 +1539,34 @@ impl<'a> Emitter<'a> {
                     0 | 1 => {
                         if i.mem() {
                             self.emit_alu_mem_dst(alu, i, bsize, true, None, guest_off, insn_nat_off, insn_cf_inv, next_rip, fl)?;
+                        } else if bsize >= 4 && i.reg == i.rm && matches!(alu, AluOp::Xor | AluOp::Sub | AluOp::Or | AluOp::And) {
+                            let d = gpr(i.rm);
+                            if matches!(alu, AluOp::Xor | AluOp::Sub) {
+                                self.code.mov_reg(wide(bsize), d, XZR)?;
+                                if fl.need_nzcv() {
+                                    self.code.cmp_imm(wide(bsize), XZR, 0, false)?;
+                                    self.cf_inv = true;
+                                }
+                                if fl.need_pf_or_af() {
+                                    self.code.mov_reg(false, PF_REG, XZR)?;
+                                    if fl.need_af() {
+                                        self.code.mov_reg(false, AF_REG, XZR)?;
+                                    }
+                                }
+                            } else {
+                                if bsize == 4 {
+                                    self.code.mov_reg(false, d, d)?;
+                                }
+                                if fl.need_nzcv() {
+                                    self.code.cmp_imm(wide(bsize), d, 0, false)?;
+                                    self.cf_inv = true;
+                                }
+                                self.emit_pf_af_logic(fl, d)?;
+                            }
                         } else {
                             let rhs = self.reg_or_tmp(SCR_T3, i.reg, bsize, i.rex, bsize < 4)?;
                             let lhs = self.reg_or_tmp(SCR_T1, i.rm, bsize, i.rex, bsize < 4)?;
-                            let direct = alu.writes_dst() && bsize >= 4 && !fl.need_pf_or_af();
+                            let direct = alu.writes_dst() && bsize >= 4;
                             let res_out = if direct { gpr(i.rm) } else { SCR_T2 };
                             self.emit_alu_compute(alu, bsize, lhs, rhs, res_out, fl)?;
                             if alu.writes_dst() && !direct {
@@ -1286,22 +1585,42 @@ impl<'a> Emitter<'a> {
                                 insn_nat_off,
                                 insn_cf_inv,
                                 kind::LOAD,
-                                crate::code_object::INTENT_READ,
+                                INTENT_READ,
                                 RMW_NONE,
                                 Self::mem_segment(i),
                                 NONE32,
                             )?;
-                            if bsize == 1 {
-                                self.code.uxtb(false, SCR_T1, SCR_T1)?;
-                            } else if bsize == 2 {
-                                self.code.uxth(false, SCR_T1, SCR_T1)?;
-                            }
                             SCR_T1
+                        } else if bsize >= 4 && i.reg == i.rm && matches!(alu, AluOp::Xor | AluOp::Sub | AluOp::Or | AluOp::And) {
+                            let d = gpr(i.reg);
+                            if matches!(alu, AluOp::Xor | AluOp::Sub) {
+                                self.code.mov_reg(wide(bsize), d, XZR)?;
+                                if fl.need_nzcv() {
+                                    self.code.cmp_imm(wide(bsize), XZR, 0, false)?;
+                                    self.cf_inv = true;
+                                }
+                                if fl.need_pf_or_af() {
+                                    self.code.mov_reg(false, PF_REG, XZR)?;
+                                    if fl.need_af() {
+                                        self.code.mov_reg(false, AF_REG, XZR)?;
+                                    }
+                                }
+                            } else {
+                                if bsize == 4 {
+                                    self.code.mov_reg(false, d, d)?;
+                                }
+                                if fl.need_nzcv() {
+                                    self.code.cmp_imm(wide(bsize), d, 0, false)?;
+                                    self.cf_inv = true;
+                                }
+                                self.emit_pf_af_logic(fl, d)?;
+                            }
+                            return Ok(false);
                         } else {
                             self.reg_or_tmp(SCR_T1, i.rm, bsize, i.rex, bsize < 4)?
                         };
                         let lhs = self.reg_or_tmp(SCR_T3, i.reg, bsize, i.rex, bsize < 4)?;
-                        let direct = alu.writes_dst() && bsize >= 4 && !fl.need_pf_or_af();
+                        let direct = alu.writes_dst() && bsize >= 4;
                         let res_out = if direct { gpr(i.reg) } else { SCR_T2 };
                         self.emit_alu_compute(alu, bsize, lhs, rhs, res_out, fl)?;
                         if alu.writes_dst() && !direct {
@@ -1339,13 +1658,30 @@ impl<'a> Emitter<'a> {
                         insn_nat_off,
                         insn_cf_inv,
                         kind::LOAD,
-                        crate::code_object::INTENT_READ,
+                        INTENT_READ,
                         RMW_NONE,
                         Self::mem_segment(i),
                         NONE32,
                     )?;
                     let rhs = self.reg_or_tmp(SCR_T3, i.reg, bsize, i.rex, bsize < 4)?;
                     self.emit_alu_compute(AluOp::And, bsize, SCR_T1, rhs, SCR_T2, fl)?;
+                } else if i.rm == i.reg && !(is_high8(bsize, i.rex, i.rm) && !fl.need_nzcv() && !fl.need_pf_or_af()) {
+                    if bsize >= 4 {
+                        let lhs = gpr(i.rm);
+                        if fl.need_nzcv() {
+                            self.code.cmp_imm(wide(bsize), lhs, 0, false)?;
+                            self.cf_inv = true;
+                        }
+                        self.emit_pf_af_logic(fl, lhs)?;
+                    } else {
+                        let lhs = self.reg_or_tmp(SCR_T1, i.rm, bsize, i.rex, true)?;
+                        if fl.need_nzcv() {
+                            self.code.lsl_imm(false, SCR_T4, lhs, shift_amt(bsize))?;
+                            self.code.cmp_imm(false, SCR_T4, 0, false)?;
+                            self.cf_inv = true;
+                        }
+                        self.emit_pf_af_logic(fl, lhs)?;
+                    }
                 } else {
                     let lhs = self.reg_or_tmp(SCR_T1, i.rm, bsize, i.rex, bsize < 4)?;
                     let rhs = self.reg_or_tmp(SCR_T3, i.reg, bsize, i.rex, bsize < 4)?;
@@ -1391,23 +1727,40 @@ impl<'a> Emitter<'a> {
                     base: gpr(4),
                     imm: 0,
                 };
-                self.emit_load_ea(
-                    ea,
-                    SCR_T1,
-                    size,
-                    guest_off,
-                    insn_nat_off,
-                    insn_cf_inv,
-                    kind::POP,
-                    crate::code_object::INTENT_READ,
-                    RMW_NONE,
-                    SEG_SS,
-                    NONE32,
-                )?;
-                if r != 4 {
-                    self.code.add_imm(true, gpr(4), gpr(4), u16::from(size), false)?;
+                if size == 8 && r != 4 {
+                    self.emit_load_ea(
+                        ea,
+                        gpr(r),
+                        8,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::POP,
+                        INTENT_READ,
+                        RMW_NONE,
+                        SEG_SS,
+                        NONE32,
+                    )?;
+                    self.code.add_imm(true, gpr(4), gpr(4), 8, false)?;
+                } else {
+                    self.emit_load_ea(
+                        ea,
+                        SCR_T1,
+                        size,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::POP,
+                        INTENT_READ,
+                        RMW_NONE,
+                        SEG_SS,
+                        NONE32,
+                    )?;
+                    if r != 4 {
+                        self.code.add_imm(true, gpr(4), gpr(4), u16::from(size), false)?;
+                    }
+                    self.write_reg(r, size, i.rex, SCR_T1)?;
                 }
-                self.write_reg(r, size, i.rex, SCR_T1)?;
             }
 
             // PUSH imm (68 / 6A)
@@ -1725,28 +2078,63 @@ impl<'a> Emitter<'a> {
 
             // LEA r, m (8D)
             0x8d => {
-                if osz >= 4
-                    && !matches!(i.seg, Seg::Fs | Seg::Gs)
-                    && i.index == NONE
-                    && i.base < 16
-                {
+                if osz >= 4 && !matches!(i.seg, Seg::Fs | Seg::Gs) {
                     let d = gpr(i.reg);
-                    let b = gpr(i.base);
                     let w = osz == 8;
-                    let sdisp = i.disp as i64;
-                    if sdisp == 0 {
-                        if !w || d != b {
-                            self.code.mov_reg(w, d, b)?;
+                    if i.base == NONE && i.index == NONE {
+                        self.code.load_u64(d, i.disp & size_mask(osz))?;
+                        return Ok(false);
+                    }
+                    if i.base == RIP && i.index == NONE {
+                        let target = next_rip.wrapping_add(i.disp);
+                        if w {
+                            self.load_rip_reloc(d, target)?;
+                        } else {
+                            self.load_rip_reloc(SCR_ADDR, target)?;
+                            self.code.mov_reg(false, d, SCR_ADDR)?;
                         }
                         return Ok(false);
                     }
-                    if (1..=4095).contains(&sdisp) {
-                        self.code.add_imm(w, d, b, sdisp as u16, false)?;
+                    if i.base < 16 && i.index == NONE {
+                        let b = gpr(i.base);
+                        let sdisp = i.disp as i64;
+                        if sdisp == 0 {
+                            if !w || d != b {
+                                self.code.mov_reg(w, d, b)?;
+                            }
+                            return Ok(false);
+                        }
+                        if let Some((neg, imm12, shift12)) = Self::encode_add_sub_imm12(w, i.disp) {
+                            if neg {
+                                self.code.sub_imm(w, d, b, imm12, shift12)?;
+                            } else {
+                                self.code.add_imm(w, d, b, imm12, shift12)?;
+                            }
+                            return Ok(false);
+                        }
+                        self.code.load_u64(SCR_T3, i.disp & size_mask(osz))?;
+                        self.code.add_shifted(w, d, b, SCR_T3, Shift::Lsl, 0)?;
                         return Ok(false);
                     }
-                    if (-4095..=-1).contains(&sdisp) {
-                        self.code.sub_imm(w, d, b, (-sdisp) as u16, false)?;
-                        return Ok(false);
+                    if i.disp == 0 {
+                        if i.base < 16 && i.index != NONE {
+                            self.code.add_shifted(w, d, gpr(i.base), gpr(i.index), Shift::Lsl, i.scale)?;
+                            return Ok(false);
+                        }
+                        if i.base == NONE && i.index != NONE {
+                            self.code.lsl_imm(w, d, gpr(i.index), i.scale)?;
+                            return Ok(false);
+                        }
+                    } else if i.base < 16 && i.index != NONE {
+                        if let Some((neg, imm12, shift12)) = Self::encode_add_sub_imm12(w, i.disp) {
+                            self.code.add_shifted(true, SCR_ADDR, gpr(i.base), gpr(i.index), Shift::Lsl, i.scale)?;
+                            if neg {
+                                self.code.sub_imm(w, d, SCR_ADDR, imm12, shift12)?;
+                            } else {
+                                self.code.add_imm(w, d, SCR_ADDR, imm12, shift12)?;
+                            }
+                            return Ok(false);
+                        }
                     }
                 }
                 let ea_reg = self.compute_ea(i, next_rip, 0, false)?;
@@ -1855,8 +2243,17 @@ impl<'a> Emitter<'a> {
             // MOV r8, imm8 (B0..B7) / MOV r, imm (B8..BF)
             0xb0..=0xb7 => {
                 let r = i.opreg();
-                self.code.load_u32(SCR_T1, (i.imm & 0xff) as u32)?;
-                self.write_reg(r, 1, i.rex, SCR_T1)?;
+                let imm8 = (i.imm & 0xff) as u32;
+                if imm8 == 0 {
+                    if is_high8(1, i.rex, r) {
+                        self.code.bfi(true, gpr(r - 4), XZR, 8, 8)?;
+                    } else {
+                        self.code.bfi(true, gpr(r), XZR, 0, 8)?;
+                    }
+                } else {
+                    self.code.load_u32(SCR_T1, imm8)?;
+                    self.write_reg(r, 1, i.rex, SCR_T1)?;
+                }
             }
             0xb8..=0xbf => {
                 let r = i.opreg();
@@ -2060,6 +2457,11 @@ impl<'a> Emitter<'a> {
             // PREFETCH* / hint NOPs (0F 0D, 0F 18..1F)
             0x10d | 0x118..=0x11f => {}
 
+            // Leaf SSE moves & bitwise XORs
+            0x110 | 0x111 | 0x128 | 0x129 | 0x157 | 0x16e | 0x16f | 0x17e | 0x17f | 0x1d6 | 0x1ef => {
+                self.emit_sse(i, guest_off, insn_nat_off, insn_cf_inv, next_rip)?;
+            }
+
             // CMOVcc (0F 40..4F)
             0x140..=0x14f => {
                 let cc = (i.op & 15) as u8;
@@ -2157,41 +2559,72 @@ impl<'a> Emitter<'a> {
             0x1b6 | 0x1b7 | 0x1be | 0x1bf => {
                 let ssize = if i.op & 1 == 0 { 1 } else { 2 };
                 let signed = i.op >= 0x1be;
-                let src = if i.mem() {
-                    let ea = self.prepare_ea(i, ssize, next_rip, true, true)?;
-                    let comp = Self::completion_load(i.len, i.reg, false, osz, ssize, signed);
-                    self.emit_load_ea(
-                        ea,
-                        SCR_T1,
-                        ssize,
-                        guest_off,
-                        insn_nat_off,
-                        insn_cf_inv,
-                        kind::LOAD,
-                        crate::code_object::INTENT_READ,
-                        RMW_NONE,
-                        Self::mem_segment(i),
-                        comp,
-                    )?;
-                    SCR_T1
+                if !signed {
+                    if i.mem() {
+                        let ea = self.prepare_ea(i, ssize, next_rip, true, true)?;
+                        let comp = Self::completion_load(i.len, i.reg, false, osz, ssize, false);
+                        let direct_dst = osz >= 4;
+                        let rt = if direct_dst { gpr(i.reg) } else { SCR_T1 };
+                        self.emit_load_ea(
+                            ea,
+                            rt,
+                            ssize,
+                            guest_off,
+                            insn_nat_off,
+                            insn_cf_inv,
+                            kind::LOAD,
+                            INTENT_READ,
+                            RMW_NONE,
+                            Self::mem_segment(i),
+                            comp,
+                        )?;
+                        if !direct_dst {
+                            self.write_reg(i.reg, osz, i.rex, SCR_T1)?;
+                        }
+                    } else {
+                        let dst = if osz >= 4 { gpr(i.reg) } else { SCR_T2 };
+                        if is_high8(ssize, i.rex, i.rm) {
+                            self.code.ubfx(false, dst, gpr(i.rm - 4), 8, 8)?;
+                        } else if ssize == 1 {
+                            self.code.uxtb(false, dst, gpr(i.rm))?;
+                        } else {
+                            self.code.uxth(false, dst, gpr(i.rm))?;
+                        }
+                        if osz < 4 {
+                            self.write_reg(i.reg, osz, i.rex, dst)?;
+                        }
+                    }
                 } else {
-                    self.reg_or_tmp(SCR_T1, i.rm, ssize, i.rex, !signed)?
-                };
-                if signed {
+                    let src = if i.mem() {
+                        let ea = self.prepare_ea(i, ssize, next_rip, true, true)?;
+                        let comp = Self::completion_load(i.len, i.reg, false, osz, ssize, true);
+                        self.emit_load_ea(
+                            ea,
+                            SCR_T1,
+                            ssize,
+                            guest_off,
+                            insn_nat_off,
+                            insn_cf_inv,
+                            kind::LOAD,
+                            INTENT_READ,
+                            RMW_NONE,
+                            Self::mem_segment(i),
+                            comp,
+                        )?;
+                        SCR_T1
+                    } else {
+                        self.reg_or_tmp(SCR_T1, i.rm, ssize, i.rex, false)?
+                    };
+                    let dst = if osz >= 4 { gpr(i.reg) } else { SCR_T2 };
                     let w64 = osz == 8;
                     if ssize == 1 {
-                        self.code.sxtb(w64, SCR_T2, src)?;
+                        self.code.sxtb(w64, dst, src)?;
                     } else {
-                        self.code.sxth(w64, SCR_T2, src)?;
+                        self.code.sxth(w64, dst, src)?;
                     }
-                    self.write_reg(i.reg, osz, i.rex, SCR_T2)?;
-                } else {
-                    if ssize == 1 {
-                        self.code.uxtb(false, SCR_T2, src)?;
-                    } else {
-                        self.code.uxth(false, SCR_T2, src)?;
+                    if osz < 4 {
+                        self.write_reg(i.reg, osz, i.rex, dst)?;
                     }
-                    self.write_reg(i.reg, osz, i.rex, SCR_T2)?;
                 }
             }
 
@@ -2313,11 +2746,6 @@ impl<'a> Emitter<'a> {
             seg,
             NONE32,
         )?;
-        if size == 1 {
-            self.code.uxtb(false, SCR_T1, SCR_T1)?;
-        } else if size == 2 {
-            self.code.uxth(false, SCR_T1, SCR_T1)?;
-        }
         let rhs = if rhs_is_reg {
             self.reg_or_tmp(SCR_T3, i.reg, size, i.rex, size < 4)?
         } else {
@@ -2360,7 +2788,7 @@ impl<'a> Emitter<'a> {
     ) -> Result<(), ()> {
         let seg = Self::mem_segment(i);
         match i.group() {
-            0 => {
+            0 | 1 => {
                 // TEST r/m, imm
                 let imm = i.imm & size_mask(size);
                 let lhs = if i.mem() {
@@ -2466,16 +2894,11 @@ impl<'a> Emitter<'a> {
                         insn_nat_off,
                         insn_cf_inv,
                         kind::LOAD,
-                        crate::code_object::INTENT_WRITE,
+                        INTENT_WRITE,
                         RMW_LOAD,
                         seg,
                         NONE32,
                     )?;
-                    if size == 1 {
-                        self.code.uxtb(false, SCR_T1, SCR_T1)?;
-                    } else if size == 2 {
-                        self.code.uxth(false, SCR_T1, SCR_T1)?;
-                    }
                     self.code.neg(wide(size), SCR_T2, SCR_T1)?;
                     self.emit_store_ea(
                         ea,
@@ -2494,7 +2917,7 @@ impl<'a> Emitter<'a> {
                     }
                 } else {
                     let src = self.reg_or_tmp(SCR_T1, i.rm, size, i.rex, size < 4)?;
-                    let direct = size >= 4 && !fl.need_pf_or_af();
+                    let direct = size >= 4;
                     let res_out = if direct { gpr(i.rm) } else { SCR_T2 };
                     self.emit_neg_flags(size, src, res_out, fl)?;
                     if !direct {
@@ -2600,16 +3023,11 @@ impl<'a> Emitter<'a> {
                         insn_nat_off,
                         insn_cf_inv,
                         kind::LOAD,
-                        crate::code_object::INTENT_WRITE,
+                        INTENT_WRITE,
                         RMW_LOAD,
                         seg,
                         NONE32,
                     )?;
-                    if size == 1 {
-                        self.code.uxtb(false, SCR_T1, SCR_T1)?;
-                    } else if size == 2 {
-                        self.code.uxth(false, SCR_T1, SCR_T1)?;
-                    }
                     if is_dec {
                         self.code.sub_imm(wide(size), SCR_T2, SCR_T1, 1, false)?;
                     } else {
@@ -2632,7 +3050,7 @@ impl<'a> Emitter<'a> {
                     }
                 } else {
                     let old = self.reg_or_tmp(SCR_T1, i.rm, size, i.rex, size < 4)?;
-                    let direct = size >= 4 && !fl.need_pf_or_af();
+                    let direct = size >= 4;
                     let res_out = if direct { gpr(i.rm) } else { SCR_T2 };
                     self.emit_inc_dec_flags(is_dec, size, old, res_out, fl)?;
                     if !direct {
@@ -3024,16 +3442,11 @@ impl<'a> Emitter<'a> {
                 insn_nat_off,
                 insn_cf_inv,
                 kind::LOAD,
-                crate::code_object::INTENT_WRITE,
+                INTENT_WRITE,
                 RMW_LOAD,
                 seg,
                 NONE32,
             )?;
-            if size == 1 {
-                self.code.uxtb(false, SCR_T1, SCR_T1)?;
-            } else if size == 2 {
-                self.code.uxth(false, SCR_T1, SCR_T1)?;
-            }
             Some(ea)
         } else {
             self.read_reg(SCR_T1, i.rm, size, i.rex, size < 4)?;
@@ -3764,16 +4177,11 @@ impl<'a> Emitter<'a> {
                 insn_nat_off,
                 insn_cf_inv,
                 kind::LOAD,
-                crate::code_object::INTENT_WRITE,
+                INTENT_WRITE,
                 RMW_LOAD,
                 seg,
                 NONE32,
             )?;
-            if size == 1 {
-                self.code.uxtb(false, SCR_T1, SCR_T1)?;
-            } else if size == 2 {
-                self.code.uxth(false, SCR_T1, SCR_T1)?;
-            }
             // Compare acc vs old without touching PSTATE.NZCV before the store!
             self.read_reg(SCR_T3, 0, size, 1, size < 4)?;
             let src_val = self.reg_or_tmp(SCR_T4, i.reg, size, i.rex, size < 4)?;
@@ -3906,16 +4314,11 @@ impl<'a> Emitter<'a> {
                 insn_nat_off,
                 insn_cf_inv,
                 kind::LOAD,
-                crate::code_object::INTENT_WRITE,
+                INTENT_WRITE,
                 RMW_LOAD,
                 seg,
                 NONE32,
             )?;
-            if size == 1 {
-                self.code.uxtb(false, SCR_T1, SCR_T1)?;
-            } else if size == 2 {
-                self.code.uxth(false, SCR_T1, SCR_T1)?;
-            }
             self.read_reg(SCR_T3, i.reg, size, i.rex, size < 4)?;
             self.code.add_shifted(wide(size), SCR_T2, SCR_T1, SCR_T3, Shift::Lsl, 0)?;
             self.emit_store_ea(
@@ -3970,19 +4373,22 @@ impl<'a> Emitter<'a> {
                 insn_nat_off,
                 insn_cf_inv,
                 kind::LOAD,
-                crate::code_object::INTENT_READ,
+                INTENT_READ,
                 RMW_NONE,
                 seg,
                 NONE32,
             )?;
             SCR_T1
         } else {
-            self.reg_or_tmp(SCR_T1, i.rm, size, i.rex, false)?
+            let r = self.reg_or_tmp(SCR_T1, i.rm, size, i.rex, false)?;
+            if size == 2 {
+                self.code.uxth(false, SCR_T1, r)?;
+                SCR_T1
+            } else {
+                r
+            }
         };
-        // Normalize source into SCR_T1 masked to `size`.
-        if size == 2 {
-            self.code.uxth(false, SCR_T1, src)?;
-        } else if src != SCR_T1 {
+        if src != SCR_T1 {
             self.code.mov_reg(size == 8, SCR_T1, src)?;
         }
         let w = size == 8;
@@ -4045,6 +4451,287 @@ impl<'a> Emitter<'a> {
             self.code.rmif(SCR_T4, 28, 11)?;
         } else if fl.need_nzcv() {
             self.cf_inv = false;
+        }
+        Ok(())
+    }
+
+    // ---- Leaf SSE Moves & Bitwise XORs ----
+
+    fn emit_sse(
+        &mut self,
+        i: &Insn,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+        next_rip: u64,
+    ) -> Result<(), ()> {
+        if !self.sse_enabled {
+            return Err(());
+        }
+        let seg = Self::mem_segment(i);
+        match i.op {
+            // XORPS (0F 57), XORPD (66 0F 57), PXOR (66 0F EF)
+            0x157 | 0x1ef => {
+                let vd = xmm(i.reg);
+                if i.mem() {
+                    let ea = self.prepare_ea_aligned16(i, next_rip)?;
+                    let base = match ea {
+                        EaMode::DirectImm { base, .. } => base,
+                        EaMode::DirectIndex { .. } => unreachable!(),
+                    };
+                    let align_br = self.emit_align16_check(base)?;
+                    let ldr_site = self.emit_load_ea_raw(
+                        ea,
+                        0,
+                        16,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::LOAD,
+                        INTENT_READ,
+                        RMW_NONE,
+                        seg,
+                        NONE32,
+                        true,
+                    )?;
+                    self.push_cold(ColdStub {
+                        kind: ColdStubKind::Align,
+                        branch_off: align_br,
+                        site: Site {
+                            kind: kind::ALIGN,
+                            guest_offset2: ldr_site.native_offset,
+                            ..ldr_site
+                        },
+                    })?;
+                    self.code.eor_vec16(vd, vd, 0)?;
+                } else {
+                    self.code.eor_vec16(vd, vd, xmm(i.rm))?;
+                }
+            }
+            // MOVAPS / MOVAPD (0F 28 / 29), MOVDQA (66 0F 6F / 7F), MOVDQU (F3 0F 6F / 7F),
+            // MOVUPS / MOVUPD / MOVSS / MOVSD (0F 10 / 11)
+            0x110 | 0x111 | 0x128 | 0x129 | 0x16f | 0x17f => {
+                let is_store = matches!(i.op, 0x111 | 0x129 | 0x17f);
+                let aligned16 = matches!(i.op, 0x128 | 0x129) || (matches!(i.op, 0x16f | 0x17f) && i.opsize);
+                let scalar_bytes = if matches!(i.op, 0x110 | 0x111) && i.rep != 0 {
+                    if i.rep == 0xf3 { 4u8 } else { 8u8 }
+                } else {
+                    16u8
+                };
+                let (dst, src) = if is_store {
+                    (xmm(i.rm), xmm(i.reg))
+                } else {
+                    (xmm(i.reg), xmm(i.rm))
+                };
+                if !i.mem() {
+                    if dst != src {
+                        match scalar_bytes {
+                            4 => {
+                                self.code.ins_s0(dst, src)?;
+                            }
+                            8 => {
+                                self.code.ins_d0(dst, src)?;
+                            }
+                            _ => {
+                                self.code.mov_vec16(dst, src)?;
+                            }
+                        }
+                    }
+                } else if is_store {
+                    if aligned16 {
+                        let ea = self.prepare_ea_aligned16(i, next_rip)?;
+                        let base = match ea {
+                            EaMode::DirectImm { base, .. } => base,
+                            EaMode::DirectIndex { .. } => unreachable!(),
+                        };
+                        let align_br = self.emit_align16_check(base)?;
+                        let str_site = self.emit_store_ea_raw(
+                            ea,
+                            src,
+                            16,
+                            guest_off,
+                            insn_nat_off,
+                            insn_cf_inv,
+                            kind::STORE,
+                            RMW_NONE,
+                            seg,
+                            NONE32,
+                            true,
+                            false,
+                        )?;
+                        self.push_cold(ColdStub {
+                            kind: ColdStubKind::Align,
+                            branch_off: align_br,
+                            site: Site {
+                                kind: kind::ALIGN,
+                                guest_offset2: str_site.native_offset,
+                                ..str_site
+                            },
+                        })?;
+                    } else {
+                        let ea = self.prepare_ea(i, scalar_bytes, next_rip, false, false)?;
+                        self.emit_store_ea_raw(
+                            ea,
+                            src,
+                            scalar_bytes,
+                            guest_off,
+                            insn_nat_off,
+                            insn_cf_inv,
+                            kind::STORE,
+                            RMW_NONE,
+                            seg,
+                            NONE32,
+                            true,
+                            true,
+                        )?;
+                    }
+                } else if aligned16 {
+                    let ea = self.prepare_ea_aligned16(i, next_rip)?;
+                    let base = match ea {
+                        EaMode::DirectImm { base, .. } => base,
+                        EaMode::DirectIndex { .. } => unreachable!(),
+                    };
+                    let align_br = self.emit_align16_check(base)?;
+                    let ldr_site = self.emit_load_ea_raw(
+                        ea,
+                        dst,
+                        16,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::LOAD,
+                        INTENT_READ,
+                        RMW_NONE,
+                        seg,
+                        NONE32,
+                        true,
+                    )?;
+                    self.push_cold(ColdStub {
+                        kind: ColdStubKind::Align,
+                        branch_off: align_br,
+                        site: Site {
+                            kind: kind::ALIGN,
+                            guest_offset2: ldr_site.native_offset,
+                            ..ldr_site
+                        },
+                    })?;
+                } else {
+                    let ea = self.prepare_ea(i, scalar_bytes, next_rip, true, true)?;
+                    self.emit_load_ea_raw(
+                        ea,
+                        dst,
+                        scalar_bytes,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::LOAD,
+                        INTENT_READ,
+                        RMW_NONE,
+                        seg,
+                        NONE32,
+                        true,
+                    )?;
+                }
+            }
+            // MOVD/MOVQ xmm, r/m32/64 (66 0F 6E)
+            0x16e => {
+                let size = if i.w() { 8u8 } else { 4u8 };
+                let vd = xmm(i.reg);
+                if i.mem() {
+                    let ea = self.prepare_ea(i, size, next_rip, true, true)?;
+                    self.emit_load_ea_raw(
+                        ea,
+                        vd,
+                        size,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::LOAD,
+                        INTENT_READ,
+                        RMW_NONE,
+                        seg,
+                        NONE32,
+                        true,
+                    )?;
+                } else if size == 8 {
+                    self.code.fmov_d_from_x(vd, gpr(i.rm))?;
+                } else {
+                    self.code.fmov_s_from_w(vd, gpr(i.rm))?;
+                }
+            }
+            // MOVQ xmm1, xmm2/m64 (F3 0F 7E) or MOVD/MOVQ r/m32/64, xmm (66 0F 7E)
+            0x17e => {
+                if i.rep == 0xf3 {
+                    let vd = xmm(i.reg);
+                    if i.mem() {
+                        let ea = self.prepare_ea(i, 8, next_rip, true, true)?;
+                        self.emit_load_ea_raw(
+                            ea,
+                            vd,
+                            8,
+                            guest_off,
+                            insn_nat_off,
+                            insn_cf_inv,
+                            kind::LOAD,
+                            INTENT_READ,
+                            RMW_NONE,
+                            seg,
+                            NONE32,
+                            true,
+                        )?;
+                    } else {
+                        self.code.fmov_d(vd, xmm(i.rm))?;
+                    }
+                } else {
+                    let size = if i.w() { 8u8 } else { 4u8 };
+                    let vs = xmm(i.reg);
+                    if i.mem() {
+                        let ea = self.prepare_ea(i, size, next_rip, false, false)?;
+                        self.emit_store_ea_raw(
+                            ea,
+                            vs,
+                            size,
+                            guest_off,
+                            insn_nat_off,
+                            insn_cf_inv,
+                            kind::STORE,
+                            RMW_NONE,
+                            seg,
+                            NONE32,
+                            true,
+                            true,
+                        )?;
+                    } else if size == 8 {
+                        self.code.fmov_x_from_d(gpr(i.rm), vs)?;
+                    } else {
+                        self.code.fmov_w_from_s(gpr(i.rm), vs)?;
+                    }
+                }
+            }
+            // MOVQ xmm2/m64, xmm1 (66 0F D6)
+            0x1d6 => {
+                let vs = xmm(i.reg);
+                if i.mem() {
+                    let ea = self.prepare_ea(i, 8, next_rip, false, false)?;
+                    self.emit_store_ea_raw(
+                        ea,
+                        vs,
+                        8,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::STORE,
+                        RMW_NONE,
+                        seg,
+                        NONE32,
+                        true,
+                        true,
+                    )?;
+                } else {
+                    self.code.fmov_d(xmm(i.rm), vs)?;
+                }
+            }
+            _ => return Err(()),
         }
         Ok(())
     }
