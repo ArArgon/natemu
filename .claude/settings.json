@@ -1,0 +1,35 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "awk '/^## Principles$/{f=1} f&&/^## /&&!/^## Principles$/{exit} f' \"$CLAUDE_PROJECT_DIR/AGENTS.md\""
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "compact|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "awk '/^## Principles$/{f=1} f&&/^## /&&!/^## Principles$/{exit} f' \"$CLAUDE_PROJECT_DIR/AGENTS.md\""
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo 'Keep in the summary: the current goal, the path of its state file, and that every step follows the Principles section of AGENTS.md (re-injected after compaction).'"
+          }
+        ]
+      }
+    ]
+  }
+}
