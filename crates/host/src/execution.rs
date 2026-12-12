@@ -240,7 +240,12 @@ impl Backing {
         request.store(e, SeqCst);
         #[cfg(feature = "io-test-hooks")]
         io_test::point(&self.memory, cache::io_test::HOST_FLUSH_AFTER_REQUEST);
-        reset_store_header(&self.memory, self.store_offset, store);
+        reset_store_header(
+            &self.memory,
+            self.store_offset,
+            store,
+            cache::store::region_byte_cap(self.debug.store.region_bytes),
+        );
         released.store(e, SeqCst);
     }
     /// Store header byte offset in `memory`, for test drivers.
@@ -269,7 +274,7 @@ impl Backing {
     fn header_word(&self, offset: usize) -> &AtomicU64 {
         memory_u64(&self.memory, self.store_header_offset() + offset)
     }
-    /// Cumulative Tier-0-only reclamation resets on dedicated region `R1`.
+    /// Cumulative Tier-0-only reclamation resets on dedicated region `R0`.
     pub fn tier0_resets(&self) -> u64 {
         let header = self.store_offset + self.store.lookup_at() as usize;
         memory_u64(&self.memory, header + std::mem::offset_of!(cache::store::Header, tier0_resets)).load(SeqCst)
@@ -478,7 +483,7 @@ mod settings_tests {
 }
 
 /// Resets shared-store allocations and advances `Header::epoch` inside an already-admitted stop interval.
-fn reset_store_header(memory: &Memory, store_offset: usize, store: cache::store::Layout) {
+fn reset_store_header(memory: &Memory, store_offset: usize, store: cache::store::Layout, byte_cap: u64) {
     let header = store_offset + store.lookup_at() as usize;
     if header + size_of::<cache::store::Header>() > memory.1 {
         return;
@@ -521,9 +526,12 @@ fn reset_store_header(memory: &Memory, store_offset: usize, store: cache::store:
     let partitioned = regions >= 2 && test_reserved == 0;
     let tier0_rec_base =
         memory_u64(memory, header + std::mem::offset_of!(cache::store::Header, tier0_rec_base)).load(SeqCst);
+    let region_chunk_cap =
+        memory_u64(memory, header + std::mem::offset_of!(cache::store::Header, region_chunk_cap)).load(SeqCst);
+    let valid_in_r = cache::store::valid_region_chunks(region_chunk_cap, byte_cap);
     memory_u64(memory, header + std::mem::offset_of!(cache::store::Header, tier0_code_fill)).store(
         if partitioned {
-            cache::store::tier0_region_base_chunk(regions) * cache::store::CHUNK_BYTES
+            cache::store::tier0_half_chunk_range(regions, valid_in_r, 0).0 * cache::store::CHUNK_BYTES
         } else {
             0
         },
@@ -582,8 +590,9 @@ fn reset_store_header(memory: &Memory, store_offset: usize, store: cache::store:
             }
         }
     } else if partitioned && chunks_base + total * stride <= memory.1 {
-        let r_last_start = cache::store::tier0_region_base_chunk(regions) as usize;
-        for idx in r_last_start..total {
+        let t0_start = cache::store::tier0_region_base_chunk(regions) as usize;
+        let t0_end = (t0_start + cache::store::CHUNKS_PER_REGION as usize).min(total);
+        for idx in t0_start..t0_end {
             let ct = chunks_base + idx * stride;
             memory_u64(memory, ct + std::mem::offset_of!(cache::store::ChunkTable, epoch)).store(0, SeqCst);
         }
@@ -1250,8 +1259,12 @@ fn prepare_at_alias_with_answer_mb(
     header.code_limit = code_limit;
     header.record_limit = record_limit;
     header.total_record_limit = total_record_limit;
+    let valid_in_r = cache::store::valid_region_chunks(
+        region_chunk_cap,
+        cache::store::region_byte_cap(d.region_bytes),
+    );
     header.tier0_code_fill = if partitioned {
-        cache::store::tier0_region_base_chunk(store.regions) * cache::store::CHUNK_BYTES
+        cache::store::tier0_half_chunk_range(store.regions, valid_in_r, 0).0 * cache::store::CHUNK_BYTES
     } else {
         0
     };
@@ -3001,11 +3014,7 @@ pub fn placed_entries(area: Area) -> Vec<(u32, cache::Block, usize)> {
         rec_limit
     };
     let region_cap = area.read_record::<cache::Control>(cache::LOOKUP_OFFSET + cache::CONTROL).region_cap;
-    let byte_cap = if region_cap >= cache::MIN_REGION_CAP {
-        region_cap.min(cache::store::REGION_CODE)
-    } else {
-        cache::store::REGION_CODE
-    };
+    let byte_cap = cache::store::region_byte_cap(region_cap);
     let valid_in_r = cache::store::valid_region_chunks(hdr.region_chunk_cap, byte_cap);
     let mut out = Vec::new();
     for idx in 0..total_chunks {
@@ -14678,14 +14687,17 @@ mod tests {
         assert_eq!(hdr0.total_record_limit, store_layout.records_bytes());
         assert_eq!(hdr0.tier0_rec_base, expected_rec_limit);
         assert_eq!(hdr0.tier0_rec_fill, expected_rec_limit);
-        assert_eq!(
-            hdr0.tier0_code_fill,
-            if partitioned {
-                cache::store::tier0_region_base_chunk(store_layout.regions) * cache::store::CHUNK_BYTES
-            } else {
-                0
-            }
+        let expected_valid_in_r = cache::store::valid_region_chunks(
+            hdr0.region_chunk_cap,
+            cache::store::region_byte_cap(with_store.debug.store.region_bytes),
         );
+        let expected_t0_code_fill = if partitioned {
+            cache::store::tier0_half_chunk_range(store_layout.regions, expected_valid_in_r, 0).0
+                * cache::store::CHUNK_BYTES
+        } else {
+            0
+        };
+        assert_eq!(hdr0.tier0_code_fill, expected_t0_code_fill);
         assert_eq!(hdr0.l2_slots, store_layout.l2_bytes() / 8);
         assert_eq!(hdr0.l2_limit, hdr0.l2_slots / 2);
         assert_eq!(hdr0.l2_window, hdr0.l2_slots);
@@ -14747,14 +14759,7 @@ mod tests {
             ),
             (1, 1, 0, [1, 0], 0, 0, 0, 0, [0, 0])
         );
-        assert_eq!(
-            hdr2.tier0_code_fill,
-            if partitioned {
-                cache::store::tier0_region_base_chunk(store_layout.regions) * cache::store::CHUNK_BYTES
-            } else {
-                0
-            }
-        );
+        assert_eq!(hdr2.tier0_code_fill, expected_t0_code_fill);
         assert_eq!(hdr2.tier0_rec_fill, hdr2.tier0_rec_base);
         assert_eq!(with_store.memory.read_record::<u64>(hdr_off + store_layout.l2_offset() as usize), 0);
         assert_eq!(with_store.memory.read_record::<u64>(hdr_off + store_layout.tier0_l2_offset() as usize), 0);
@@ -16280,44 +16285,47 @@ mod tests {
                 }
                 continue;
             }
-            // Dedicated R_last (`[(regions - 1)*c .. regions*c)`) belongs solely to Tier-0 when `test_reserved == 0`.
-            let r_last_base = tier0_region_base_chunk(regions);
-            assert_eq!(r_last_base, (regions - 1) * c);
-            for l in 0..r_last_base {
-                assert!(!is_tier0_code_chunk(l as usize, regions, 0));
-                assert!(!is_tier0_code_chunk(l as usize, regions, 1));
-            }
-            for p in r_last_base..(regions * c) {
+            // Dedicated R0 (`[0..c)`) belongs solely to Tier-0 when `test_reserved == 0`,
+            // while Tier-1 owns contiguous `R1..R_{regions - 1}` (`[c..regions*c)`).
+            let r0_base = tier0_region_base_chunk(regions);
+            assert_eq!(r0_base, 0);
+            for p in 0..c {
                 assert!(is_tier0_code_chunk(p as usize, regions, 0));
+                assert!(!is_tier0_code_chunk(p as usize, regions, 1));
+            }
+            for p in c..(regions * c) {
+                assert!(!is_tier0_code_chunk(p as usize, regions, 0));
                 assert!(!is_tier0_code_chunk(p as usize, regions, 1));
             }
             let tier1_logical = (regions - 1) * REGION_CODE / cache::store::CHUNK_BYTES;
             let mapped: Vec<u64> = (0..tier1_logical).map(|l| tier1_phys_chunk(l, regions, 0)).collect();
             let uniq: BTreeSet<u64> = mapped.iter().copied().collect();
             assert_eq!(uniq.len(), tier1_logical as usize);
+            assert_eq!(mapped[0], c);
+            assert_eq!(*mapped.last().unwrap(), regions * c - 1);
             for &p in &uniq {
                 assert!(!is_tier0_code_chunk(p as usize, regions, 0));
-                assert!(p < r_last_base);
+                assert!(p >= c && p < regions * c);
             }
             for l in 0..tier1_logical {
                 assert_eq!(tier1_phys_chunk(l, regions, 1), l);
             }
-            // 2-half chunk helpers on R_last.
+            // 2-half chunk helpers on R0: Half 0 is upper `[mid..valid)` adjacent to R1; Half 1 is lower `[0..mid)`.
             let (h0_s, h0_e) = tier0_half_chunk_range(regions, c as u32, 0);
             let (h1_s, h1_e) = tier0_half_chunk_range(regions, c as u32, 1);
-            assert_eq!((h0_s, h0_e), (r_last_base, r_last_base + c / 2));
-            assert_eq!((h1_s, h1_e), (r_last_base + c / 2, r_last_base + c));
+            assert_eq!((h0_s, h0_e), (c / 2, c));
+            assert_eq!((h1_s, h1_e), (0, c / 2));
             for p in h0_s..h0_e {
                 assert_eq!(tier0_code_chunk_half(p as usize, regions, c as u32), 0);
             }
             for p in h1_s..h1_e {
                 assert_eq!(tier0_code_chunk_half(p as usize, regions, c as u32), 1);
             }
-            assert_eq!(tier0_half_chunk_range(regions, 1, 0), (r_last_base, r_last_base + 1));
-            assert_eq!(tier0_half_chunk_range(regions, 1, 1), (r_last_base + 1, r_last_base + 1));
-            assert_eq!(tier0_code_chunk_half(r_last_base as usize, regions, 1), 0);
-            assert_eq!(tier0_half_chunk_range(regions, 3, 0), (r_last_base, r_last_base + 1));
-            assert_eq!(tier0_half_chunk_range(regions, 3, 1), (r_last_base + 1, r_last_base + 3));
+            assert_eq!(tier0_half_chunk_range(regions, 1, 0), (0, 1));
+            assert_eq!(tier0_half_chunk_range(regions, 1, 1), (0, 0));
+            assert_eq!(tier0_code_chunk_half(0, regions, 1), 0);
+            assert_eq!(tier0_half_chunk_range(regions, 3, 0), (1, 3));
+            assert_eq!(tier0_half_chunk_range(regions, 3, 1), (0, 1));
         }
 
         // O(1) Tier-0 record ID classifier and 2-half record arena helpers across boundary.
@@ -16392,14 +16400,19 @@ mod tests {
         .unwrap();
 
         let chunk = cache::store::CHUNK_BYTES;
-        let r_last_start = cache::store::tier0_region_base_chunk(backing.store.regions) * chunk;
         let hdr_off = backing.store_header_offset();
         let hdr0: cache::store::Header = backing.memory.read_record(hdr_off);
+        let t0_half0_start = cache::store::tier0_half_chunk_range(
+            backing.store.regions,
+            hdr0.region_chunk_cap as u32,
+            0,
+        )
+        .0 * chunk;
         let partitioned = backing.store.regions >= 2 && hdr0.test_reserved == 0;
         assert!(partitioned);
         assert_eq!(hdr0.code_fill, 0);
         assert_eq!(hdr0.code_limit, (backing.store.regions - 1) * cache::store::REGION_CODE);
-        assert_eq!(hdr0.tier0_code_fill, r_last_start);
+        assert_eq!(hdr0.tier0_code_fill, t0_half0_start);
         assert_eq!(hdr0.tier0_rec_base, hdr0.record_limit);
         assert_eq!(hdr0.tier0_rec_fill, hdr0.tier0_rec_base);
         assert_eq!(hdr0.total_record_limit, backing.store.records_bytes());
@@ -16415,7 +16428,7 @@ mod tests {
         backing.set_store_code_fill(3 * chunk);
         backing.set_store_code_limit(8 * chunk);
         memory_u64(&backing.memory, hdr_off + std::mem::offset_of!(cache::store::Header, tier0_code_fill))
-            .store(r_last_start + 5 * chunk, SeqCst);
+            .store(t0_half0_start + 5 * chunk, SeqCst);
         memory_u64(&backing.memory, hdr_off + std::mem::offset_of!(cache::store::Header, tier0_rec_fill))
             .store(hdr0.tier0_rec_base + 256, SeqCst);
         assert_eq!(backing.store_code_fill(), 3 * chunk);
@@ -16424,13 +16437,41 @@ mod tests {
         let hdr1: cache::store::Header = backing.memory.read_record(hdr_off);
         assert_eq!(hdr1.code_fill, 0);
         assert_eq!(hdr1.code_limit, 8 * chunk);
-        assert_eq!(hdr1.tier0_code_fill, r_last_start);
+        assert_eq!(hdr1.tier0_code_fill, t0_half0_start);
         assert_eq!(hdr1.tier0_rec_fill, hdr1.tier0_rec_base);
         assert_eq!(hdr1.tier0_epoch, 2);
         assert_eq!(hdr1.tier0_active_half, 0);
         assert_eq!(hdr1.tier0_half_epoch, [1, 0]);
         assert_eq!(hdr1.tier0_l2_live, [0, 0]);
         assert_eq!(backing.store_code_fill(), 0);
+
+        // With `debug.store.region_bytes = 4 MiB` (16 chunks), `tier0_code_fill` starts and resets at upper-half Half 0 (`8 * chunk`).
+        let mut capped_debug = crate::debug::Settings::default();
+        capped_debug.store.region_bytes = 4 << 20;
+        let capped = prepare_at_alias_with_answer_mb(
+            path.to_str().unwrap(),
+            2 * cache::REGION_BYTES as usize,
+            2,
+            cache::BLOCK,
+            exec::GUEST_STATE_SLOT.start,
+            false,
+            &[],
+            shadow::POOL_MAX_PAGES,
+            Some(256),
+            None,
+            Arc::new(capped_debug),
+        )
+        .unwrap();
+        let capped_hdr0: cache::store::Header = capped.memory.read_record(capped.store_header_offset());
+        assert_eq!(capped_hdr0.tier0_code_fill, 8 * chunk);
+        memory_u64(
+            &capped.memory,
+            capped.store_header_offset() + std::mem::offset_of!(cache::store::Header, tier0_code_fill),
+        )
+        .store(12 * chunk, SeqCst);
+        capped.host_flush();
+        let capped_hdr1: cache::store::Header = capped.memory.read_record(capped.store_header_offset());
+        assert_eq!(capped_hdr1.tier0_code_fill, 8 * chunk);
     }
 
     #[test]

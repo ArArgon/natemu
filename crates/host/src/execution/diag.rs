@@ -369,11 +369,7 @@ fn locate(area: Area, pc: u64, x0: Option<u64>) -> Option<(u64, String)> {
             }
             let is_t0_chunk = cache::store::is_tier0_code_chunk(chunk_idx, store.regions, hdr.test_reserved);
             let want_epoch = if is_t0_chunk {
-                let byte_cap = if control.region_cap >= cache::MIN_REGION_CAP {
-                    control.region_cap.min(cache::store::REGION_CODE)
-                } else {
-                    cache::store::REGION_CODE
-                };
+                let byte_cap = cache::store::region_byte_cap(control.region_cap);
                 let valid_in_r = cache::store::valid_region_chunks(hdr.region_chunk_cap, byte_cap);
                 let half = cache::store::tier0_code_chunk_half(chunk_idx, store.regions, valid_in_r);
                 hdr.tier0_half_epoch[half]
@@ -555,16 +551,19 @@ mod tests {
         hdr.tier0_epoch = 3;
         hdr.tier0_half_epoch = [3, 0];
         hdr.region_chunk_cap = cache::store::CHUNKS_PER_REGION;
-        hdr.code_limit = store.code_bytes();
-        hdr.record_limit = store.records_bytes();
+        hdr.code_limit = (store.regions - 1) * cache::store::REGION_CODE;
+        hdr.record_limit = (store.regions - 1) * 2 * cache::store::REGION_CODE;
+        hdr.tier0_rec_base = hdr.record_limit;
+        hdr.total_record_limit = store.records_bytes();
         memory.write_record(hdr_off, hdr);
 
-        // Chunk 0, record 1 at FIRST_RECORD_OFFSET (owned by vCPU 0 in region 0).
-        let rec_off = cache::FIRST_RECORD_OFFSET;
+        // Tier-0 Half 0 (upper half of R0, starting at `mid = CHUNKS_PER_REGION / 2`) locates block when `tier0_half_epoch[0] == 3`.
+        let t0_mid = (cache::store::CHUNKS_PER_REGION / 2) as usize;
+        let rec_off = hdr.tier0_rec_base;
         let id = (rec_off >> 4) as u32;
         let mut b: cache::Block = unsafe { std::mem::zeroed() };
         b.rip = 0x7000;
-        b.code = cache::REGION_HEAD as u32;
+        b.code = (cache::REGION_HEAD + (t0_mid as u64) * cache::store::CHUNK_BYTES) as u32;
         b.code_size = 0x40;
         b.sites_count = 1;
         b.guest_bytes = 8;
@@ -577,22 +576,34 @@ mod tests {
         memory.write_record(rec_mem + size_of::<cache::Block>(), s);
 
         let ct_off = store_offset + store.records_at() as usize + store.chunks_offset() as usize;
-        memory.write_record(ct_off + std::mem::offset_of!(cache::store::ChunkTable, epoch), 3u64);
-        memory.write_record(ct_off + std::mem::offset_of!(cache::store::ChunkTable, owner), 0u32);
-        memory.write_record(ct_off + std::mem::offset_of!(cache::store::ChunkTable, count), 1u32);
-        memory.write_record(ct_off + std::mem::offset_of!(cache::store::ChunkTable, records), id);
+        let t0_ct_off = ct_off + t0_mid * size_of::<cache::store::ChunkTable>();
+        memory.write_record(t0_ct_off + std::mem::offset_of!(cache::store::ChunkTable, epoch), 3u64);
+        memory.write_record(t0_ct_off + std::mem::offset_of!(cache::store::ChunkTable, owner), 0u32);
+        memory.write_record(t0_ct_off + std::mem::offset_of!(cache::store::ChunkTable, count), 1u32);
+        memory.write_record(t0_ct_off + std::mem::offset_of!(cache::store::ChunkTable, records), id);
 
         let pc = cache::store::CODE_VA + u64::from(b.code) + 0x14;
         let (rip, note) = locate(area, pc, None).unwrap();
         assert_eq!(rip, 0x7002);
         assert!(note.starts_with("exact"), "{note}");
 
-        // Padding past `code_size` inside chunk 0 must return `None`.
+        // Padding past `code_size` inside Tier-0 Half 0 chunk must return `None`.
         assert_eq!(locate(area, cache::store::CODE_VA + u64::from(b.code) + u64::from(b.code_size), None), None);
 
-        // Late peer chunk in region 3 (chunk owner = 1, active epoch = 3) locates peer block.
+        // Tier-0 Half 1 (lower half of R0, chunk 0) with `tier0_half_epoch[1] == 0` must return `None` even if ct.epoch == 3.
+        let mut b_h1 = b;
+        b_h1.code = cache::REGION_HEAD as u32;
+        let h1_rec_off = cache::store::tier0_rec_mid(hdr.tier0_rec_base, hdr.total_record_limit);
+        let h1_id = (h1_rec_off >> 4) as u32;
+        memory.write_record(store_offset + store.records_at() as usize + h1_rec_off as usize, b_h1);
+        memory.write_record(ct_off + std::mem::offset_of!(cache::store::ChunkTable, epoch), 3u64);
+        memory.write_record(ct_off + std::mem::offset_of!(cache::store::ChunkTable, count), 1u32);
+        memory.write_record(ct_off + std::mem::offset_of!(cache::store::ChunkTable, records), h1_id);
+        assert_eq!(locate(area, cache::store::CODE_VA + u64::from(b_h1.code) + 4, None), None);
+
+        // Late peer Tier-1 chunk in region 3 (chunk owner = 1, active epoch = 3) locates peer block.
         let r3_chunk = (3 * cache::store::CHUNKS_PER_REGION + 1) as usize;
-        let peer_rec_off = rec_off + 0x200;
+        let peer_rec_off = cache::FIRST_RECORD_OFFSET;
         let peer_id = (peer_rec_off >> 4) as u32;
         let peer_code = (3 * cache::REGION_BYTES + cache::REGION_HEAD + cache::store::CHUNK_BYTES) as u32;
         let mut pb: cache::Block = unsafe { std::mem::zeroed() };
@@ -641,7 +652,7 @@ mod tests {
         area.write_record(cache::LOOKUP_OFFSET + cache::TAIL_RECORD, tail);
         let mut ctl: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
         ctl.tail_origin = cache::store::RECORDS_VA + rec_off;
-        ctl.tail_origin_epoch = 2; // stale epoch != hdr.epoch (3)
+        ctl.tail_origin_epoch = 2; // stale epoch != hdr.tier0_half_epoch[0] (3)
         area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, ctl);
         let (t_rip, t_note) = locate(area, cache::store::CODE_VA + cache::TAIL as u64 + 4, None).unwrap();
         assert_eq!(t_rip, 0x7000);

@@ -61,7 +61,7 @@ use crate::{
 /// 64: private dirty-group bitmaps in [`cache::Control`] (`l1_dirty_any`, `l1_dirty`, `gtlb_dirty`) and `global_epoch`-tagged [`cache::LIN_GLOBAL`].
 /// 65: partition-wide Hyper-V synthetic MSRs (`cache::HV_MSRS`) in `GLOBAL_VA`.
 /// 67: Shared-Reclaim: dedicated R1 shared Tier-0 region, separate `TIER0_L2`, and `BARRIER_TIER0` reclamation.
-/// 68: Shared Tier-0 in `R_last` with 2-half FIFO store (`tier0_active_half`, `tier0_half_epoch`, `tier0_l2_live: [u64; 2]`).
+/// 68: Shared Tier-0 in `R0` (Half 0 upper adjacent to `R1`, Half 1 lower) and Tier-1 in `R1..R_last` with 2-half FIFO store (`tier0_active_half`, `tier0_half_epoch`, `tier0_l2_live: [u64; 2]`).
 pub const MODE: u64 = 68;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
@@ -836,21 +836,31 @@ pub mod cache {
             /// vCPU whose limits change flushes only if this is not 0 when read AFTER it published them.
             pub direct_links: u64,
         }
-        /// Base physical chunk index of dedicated Tier-0 region `R_last` (`regions - 1`).
-        pub const fn tier0_region_base_chunk(regions: u64) -> u64 {
-            regions.saturating_sub(1) * CHUNKS_PER_REGION
+        /// Base physical chunk index of dedicated Tier-0 region `R0`.
+        pub const fn tier0_region_base_chunk(_regions: u64) -> u64 {
+            0
         }
         /// Maps logical Tier-1 chunk index `logical_chunk` (`0..(regions - 1) * CHUNKS_PER_REGION` when
-        /// partitioned) to physical chunk index: Tier-1 owns contiguous regions `0 .. regions - 1`.
-        pub const fn tier1_phys_chunk(logical_chunk: u64, _regions: u64, _test_reserved: u64) -> u64 {
-            logical_chunk
+        /// partitioned) to physical chunk index: Tier-1 owns contiguous regions `R1 .. R_{regions - 1}` when
+        /// `regions >= 2 && test_reserved == 0`, else `0 .. regions`.
+        pub const fn tier1_phys_chunk(logical_chunk: u64, regions: u64, test_reserved: u64) -> u64 {
+            if regions >= 2 && test_reserved == 0 {
+                logical_chunk + CHUNKS_PER_REGION
+            } else {
+                logical_chunk
+            }
         }
-        /// Whether physical store chunk `chunk_idx` belongs to dedicated Tier-0 region `R_last` (`regions - 1`).
+        /// Whether physical store chunk `chunk_idx` belongs to dedicated Tier-0 region `R0`.
         pub const fn is_tier0_code_chunk(chunk_idx: usize, regions: u64, test_reserved: u64) -> bool {
-            regions >= 2
-                && test_reserved == 0
-                && chunk_idx >= tier0_region_base_chunk(regions) as usize
-                && chunk_idx < (regions * CHUNKS_PER_REGION) as usize
+            regions >= 2 && test_reserved == 0 && chunk_idx < CHUNKS_PER_REGION as usize
+        }
+        /// Effective per-region code byte limit clamped identically to runtime `store_byte_cap()`.
+        pub const fn region_byte_cap(region_cap: u64) -> u64 {
+            if region_cap >= super::MIN_REGION_CAP {
+                if region_cap < REGION_CODE { region_cap } else { REGION_CODE }
+            } else {
+                REGION_CODE
+            }
         }
         /// Valid chunks per region clamped by `region_chunk_cap`, `byte_cap`, and `CHUNKS_PER_REGION`.
         pub const fn valid_region_chunks(region_chunk_cap: u64, byte_cap: u64) -> u32 {
@@ -866,35 +876,33 @@ pub mod cache {
                 min_cap as u32
             }
         }
-        /// Physical chunk range `(start_chunk, end_chunk)` for Tier-0 `half` (`0` or `1`) in `R_last`.
-        /// Splits `[0..valid_in_r)` into `[0..mid)` and `[mid..valid_in_r)` where `mid = valid_in_r / 2`;
-        /// when `valid_in_r < 2`, half 0 gets `[0..valid_in_r)` and half 1 is empty.
-        pub const fn tier0_half_chunk_range(regions: u64, valid_in_r: u32, half: usize) -> (u64, u64) {
-            let base = tier0_region_base_chunk(regions);
+        /// Physical chunk range `(start_chunk, end_chunk)` for Tier-0 `half` (`0` or `1`) in `R0`.
+        /// Splits `[0..valid_in_r)` into Half 0 `[mid..valid_in_r)` (upper half immediately adjacent to `R1`)
+        /// and Half 1 `[0..mid)` (lower half), where `mid = valid_in_r / 2`;
+        /// when `valid_in_r < 2`, half 0 gets `[0..valid_in_r)` and half 1 is `(0, 0)`.
+        pub const fn tier0_half_chunk_range(_regions: u64, valid_in_r: u32, half: usize) -> (u64, u64) {
             let v = valid_in_r as u64;
             if v < 2 {
                 if half == 0 {
-                    (base, base + v)
+                    (0, v)
                 } else {
-                    (base + v, base + v)
+                    (0, 0)
                 }
             } else {
                 let mid = v / 2;
                 if half == 0 {
-                    (base, base + mid)
+                    (mid, v)
                 } else {
-                    (base + mid, base + v)
+                    (0, mid)
                 }
             }
         }
-        /// Which Tier-0 half (`0` or `1`) owns physical chunk `chunk_idx` inside `R_last`.
-        pub const fn tier0_code_chunk_half(chunk_idx: usize, regions: u64, valid_in_r: u32) -> usize {
+        /// Which Tier-0 half (`0` or `1`) owns physical chunk `chunk_idx` inside `R0`.
+        pub const fn tier0_code_chunk_half(chunk_idx: usize, _regions: u64, valid_in_r: u32) -> usize {
             if valid_in_r < 2 {
                 return 0;
             }
-            let base = tier0_region_base_chunk(regions) as usize;
-            let mid = (valid_in_r / 2) as usize;
-            if chunk_idx.saturating_sub(base) < mid { 0 } else { 1 }
+            if chunk_idx >= (valid_in_r / 2) as usize { 0 } else { 1 }
         }
         /// O(1) classifier: whether `id` lies in the shared Tier-0 record arena `[tier0_rec_base .. total_record_limit)`.
         pub const fn is_tier0_record_id(id: u32, tier0_rec_base: u64, total_record_limit: u64) -> bool {
@@ -9599,26 +9607,30 @@ mod tests {
         assert_eq!(store::RECORD_CHUNK_BYTES, 256 * 1024);
         assert_eq!(store::GIBS, 10);
         assert_eq!(store::MAX_SYSTEM_CHUNKS, 16 * 2 * (store::CHUNKS_PER_REGION as usize));
-        assert_eq!(store::tier1_phys_chunk(0, 4, 0), 0);
-        assert_eq!(store::tier1_phys_chunk(store::CHUNKS_PER_REGION - 1, 4, 0), store::CHUNKS_PER_REGION - 1);
-        assert_eq!(store::tier1_phys_chunk(store::CHUNKS_PER_REGION, 4, 0), store::CHUNKS_PER_REGION);
-        assert_eq!(store::tier1_phys_chunk(store::CHUNKS_PER_REGION, 4, 1), store::CHUNKS_PER_REGION);
-        assert_eq!(store::tier1_phys_chunk(store::CHUNKS_PER_REGION, 1, 0), store::CHUNKS_PER_REGION);
-        assert_eq!(store::tier0_region_base_chunk(4), 3 * store::CHUNKS_PER_REGION);
-        assert!(store::is_tier0_code_chunk(store::CHUNKS_PER_REGION as usize, 2, 0));
-        assert!(!store::is_tier0_code_chunk(store::CHUNKS_PER_REGION as usize, 4, 0));
-        assert!(store::is_tier0_code_chunk((3 * store::CHUNKS_PER_REGION) as usize, 4, 0));
-        assert!(!store::is_tier0_code_chunk(store::CHUNKS_PER_REGION as usize, 2, 1));
-        assert!(!store::is_tier0_code_chunk(store::CHUNKS_PER_REGION as usize, 1, 0));
         let c = store::CHUNKS_PER_REGION;
-        assert_eq!(store::tier0_half_chunk_range(4, c as u32, 0), (3 * c, 3 * c + c / 2));
-        assert_eq!(store::tier0_half_chunk_range(4, c as u32, 1), (3 * c + c / 2, 4 * c));
-        assert_eq!(store::tier0_half_chunk_range(4, 1, 0), (3 * c, 3 * c + 1));
-        assert_eq!(store::tier0_half_chunk_range(4, 1, 1), (3 * c + 1, 3 * c + 1));
-        assert_eq!(store::tier0_code_chunk_half((3 * c) as usize, 4, c as u32), 0);
-        assert_eq!(store::tier0_code_chunk_half((3 * c + c / 2 - 1) as usize, 4, c as u32), 0);
-        assert_eq!(store::tier0_code_chunk_half((3 * c + c / 2) as usize, 4, c as u32), 1);
-        assert_eq!(store::tier0_code_chunk_half((3 * c) as usize, 4, 1), 0);
+        assert_eq!(store::tier1_phys_chunk(0, 4, 0), c);
+        assert_eq!(store::tier1_phys_chunk(c - 1, 4, 0), 2 * c - 1);
+        assert_eq!(store::tier1_phys_chunk(2 * c, 4, 0), 3 * c);
+        assert_eq!(store::tier1_phys_chunk(c, 4, 1), c);
+        assert_eq!(store::tier1_phys_chunk(0, 4, 1), 0);
+        assert_eq!(store::tier1_phys_chunk(0, 1, 0), 0);
+        assert_eq!(store::tier0_region_base_chunk(4), 0);
+        assert!(store::is_tier0_code_chunk(0, 2, 0));
+        assert!(store::is_tier0_code_chunk((c - 1) as usize, 4, 0));
+        assert!(!store::is_tier0_code_chunk(c as usize, 2, 0));
+        assert!(!store::is_tier0_code_chunk(c as usize, 4, 0));
+        assert!(!store::is_tier0_code_chunk((3 * c) as usize, 4, 0));
+        assert!(!store::is_tier0_code_chunk(0, 2, 1));
+        assert!(!store::is_tier0_code_chunk(0, 1, 0));
+        assert_eq!(store::tier0_half_chunk_range(4, c as u32, 0), (c / 2, c));
+        assert_eq!(store::tier0_half_chunk_range(4, c as u32, 1), (0, c / 2));
+        assert_eq!(store::tier0_half_chunk_range(4, 1, 0), (0, 1));
+        assert_eq!(store::tier0_half_chunk_range(4, 1, 1), (0, 0));
+        assert_eq!(store::tier0_code_chunk_half((c / 2) as usize, 4, c as u32), 0);
+        assert_eq!(store::tier0_code_chunk_half((c - 1) as usize, 4, c as u32), 0);
+        assert_eq!(store::tier0_code_chunk_half(0, 4, c as u32), 1);
+        assert_eq!(store::tier0_code_chunk_half((c / 2 - 1) as usize, 4, c as u32), 1);
+        assert_eq!(store::tier0_code_chunk_half(0, 4, 1), 0);
         assert_eq!(store::Layout::new(1, 0).tier0_l2_bytes(), cache::BLOCK as u64);
         assert_eq!(store::Layout::new(2, 0).tier0_l2_bytes(), 16 * 1024 * 1024);
         let rec_base = 2 * store::REGION_CODE;

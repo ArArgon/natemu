@@ -960,11 +960,14 @@ pub fn reset() {
             let h = store_header();
             let t1_used = AtomicU64::from_ptr(&raw mut (*h).code_fill).load(SeqCst);
             let t0_used = if (*h).regions >= 2 && (*h).test_reserved == 0 {
+                let valid_in_r =
+                    crate::cache_s1::valid_region_chunks((*h).region_chunk_cap, store_byte_cap());
+                let active_half = store_tier0_active_half();
+                let (start_chunk, _) =
+                    area::store::tier0_half_chunk_range((*h).regions, valid_in_r, active_half);
                 AtomicU64::from_ptr(&raw mut (*h).tier0_code_fill)
                     .load(SeqCst)
-                    .saturating_sub(
-                        area::store::tier0_region_base_chunk((*h).regions) * area::store::CHUNK_BYTES,
-                    )
+                    .saturating_sub(start_chunk * area::store::CHUNK_BYTES)
             } else {
                 0
             };
@@ -2622,11 +2625,7 @@ struct StoreCodeClaim {
     chunk_idx: usize,
 }
 fn store_byte_cap() -> u64 {
-    if control().region_cap >= area::MIN_REGION_CAP {
-        control().region_cap.min(area::store::REGION_CODE)
-    } else {
-        area::store::REGION_CODE
-    }
+    area::store::region_byte_cap(control().region_cap)
 }
 fn init_claimed_chunk(idx: usize, r: u64, byte_cap: u64, epoch: u64, reserve_trampoline: bool) -> (usize, u64, u64) {
     let cur = (idx as u64) * area::store::CHUNK_BYTES;
@@ -2708,7 +2707,7 @@ fn claim_tier0_chunk_raw(partitioned: bool) -> Option<(usize, u64, u64)> {
             limit,
         )?;
         let idx = (cur / area::store::CHUNK_BYTES) as usize;
-        Some(init_claimed_chunk(idx, regions - 1, byte_cap, epoch, false))
+        Some(init_claimed_chunk(idx, 0, byte_cap, epoch, false))
     }
 }
 fn claim_code_chunk() -> Option<(usize, u64, u64)> {
@@ -7094,9 +7093,10 @@ pub(crate) fn reclaim_store_stopped(preclaim: u8) {
             }
         }
         let partitioned = (*h).regions >= 2 && (*h).test_reserved == 0;
+        let valid_in_r = crate::cache_s1::valid_region_chunks((*h).region_chunk_cap, store_byte_cap());
         (*h).code_fill = 0;
         (*h).tier0_code_fill = if partitioned {
-            area::store::tier0_region_base_chunk(regions) * area::store::CHUNK_BYTES
+            area::store::tier0_half_chunk_range(regions, valid_in_r, 0).0 * area::store::CHUNK_BYTES
         } else {
             0
         };
@@ -7123,9 +7123,9 @@ pub(crate) fn reclaim_store_stopped(preclaim: u8) {
             epoch_at.store(1, SeqCst);
         } else {
             if partitioned {
-                let r_last_start = area::store::tier0_region_base_chunk(regions) as usize;
-                let num_chunks = (regions * area::store::CHUNKS_PER_REGION) as usize;
-                for idx in r_last_start..num_chunks {
+                let t0_start = area::store::tier0_region_base_chunk(regions) as usize;
+                let t0_end = t0_start + area::store::CHUNKS_PER_REGION as usize;
+                for idx in t0_start..t0_end {
                     AtomicU64::from_ptr(&raw mut (*store_chunk_table_ptr(idx)).epoch).store(0, SeqCst);
                 }
             }
@@ -7156,7 +7156,7 @@ pub(crate) fn reclaim_store_stopped(preclaim: u8) {
         _ => {}
     }
 }
-/// Leader-side shared Tier-0 (`R_last` half + `TIER0_L2` half + Tier-0 record arena half) reclamation strictly inside `BARRIER_TIER0`.
+/// Leader-side shared Tier-0 (`R0` half + `TIER0_L2` half + Tier-0 record arena half) reclamation strictly inside `BARRIER_TIER0`.
 pub(crate) fn reclaim_tier0_stopped() {
     let h = store_header();
     let byte_cap = store_byte_cap();
