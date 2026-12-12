@@ -8898,7 +8898,8 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 68);
+        assert_eq!(exec::MODE, 69);
+        assert!(!exec::mode_accepted(68));
         assert!(!exec::mode_accepted(67));
         assert!(!exec::mode_accepted(66));
         assert!(!exec::mode_accepted(65));
@@ -16493,11 +16494,13 @@ mod tests {
         use super::runtime_cache_s1::{Form, adjust_tier0_link_form};
         use natemu_abi::tier0_rings;
 
-        // Tier-1 -> Tier-0 (`source_is_tier1 = true, target_is_tier0 = true`) MUST force Checked when `has_slot`,
-        // or `None` when `!has_slot || rep_exit || tier0_patch_full`.
+        // Tier-1 -> Tier-0 (`source_is_tier1 = true, target_is_tier0 = true`) MUST force Checked whenever `has_slot && !rep_exit`,
+        // including when `tier0_patch_full` is true (5th+ caller still uses Checked via DL1 instead of trapping `svc #LINK`),
+        // or `None` when `!has_slot || rep_exit`.
         for direct in [Form::Local, Form::Guarded, Form::GuardedPic, Form::Checked] {
             assert_eq!(adjust_tier0_link_form(direct, true, true, false, true, true, false), Form::Checked);
-            assert_eq!(adjust_tier0_link_form(direct, true, true, true, true, true, false), Form::None);
+            assert_eq!(adjust_tier0_link_form(direct, true, true, true, true, true, false), Form::Checked);
+            assert_eq!(adjust_tier0_link_form(direct, true, true, true, false, true, false), Form::Checked);
             assert_eq!(adjust_tier0_link_form(direct, true, true, false, true, false, false), Form::None);
             assert_eq!(adjust_tier0_link_form(direct, true, true, false, true, true, true), Form::None);
             // Tier-1 -> Tier-1 (`target_is_tier0 = false`): keeps direct when not promotable.

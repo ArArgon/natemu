@@ -474,9 +474,9 @@ pub fn tier0_patch_full(code: &Block) -> bool {
 }
 
 /// Controls linking to Tier-0 targets across independent `BARRIER_TIER0` reclamation:
-/// - Tier-1 -> Tier-0 (`source_is_tier1 && target_is_tier0`): ALWAYS forces `Form::Checked` (or `Form::None` on
-///   `patch[0..4]` overflow when promotable, or when `!has_slot || rep_exit`) so Tier-1 never holds a direct branch
-///   into `R1` across `BARRIER_TIER0`.
+/// - Tier-1 -> Tier-0 (`source_is_tier1 && target_is_tier0`): ALWAYS forces `Form::Checked` (or `Form::None` only when
+///   `!has_slot || rep_exit`) so Tier-1 never holds a direct branch into `R0` across `BARRIER_TIER0` and 5th+ callers
+///   never fall back to trapping `svc #LINK` repeatedly when `patch[0..4]` is full.
 /// - Tier-0 -> Tier-0 (`!source_is_tier1 && target_is_tier0`): keeps direct `Local`/`Guarded` links while
 ///   `patch[0..4]` has room, falling back to `Form::Checked` when slotted.
 /// - Any -> Tier-1 (`!target_is_tier0`): unchanged.
@@ -487,7 +487,7 @@ pub const fn adjust_tier0_link_form(
     source_is_tier1: bool,
     target_is_tier0: bool,
     tier0_patch_full: bool,
-    promotable: bool,
+    _promotable: bool,
     has_slot: bool,
     rep_exit: bool,
 ) -> Form {
@@ -496,8 +496,6 @@ pub const fn adjust_tier0_link_form(
     }
     if source_is_tier1 {
         if matches!(form, Form::None) || !has_slot || rep_exit {
-            Form::None
-        } else if promotable && tier0_patch_full {
             Form::None
         } else {
             Form::Checked

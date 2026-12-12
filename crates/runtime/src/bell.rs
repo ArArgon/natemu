@@ -37,7 +37,7 @@ mod on {
     use crate::cache;
     use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use natemu_abi::NativeFrame;
-    use natemu_abi::execution::cache::{PCID_STUDY, STEP};
+    use natemu_abi::execution::cache::{PCID_STUDY, STEP, TAIL_FLAG, TIER0};
     use natemu_abi::sample::{self as sm, BlockView, Head, Places, Ring};
     fn word(offset: usize) -> &'static AtomicU64 {
         // SAFETY: this vCPU's study part (its head), shared with the host word by word.
@@ -91,6 +91,7 @@ mod on {
                     hot: offset != pc.wrapping_sub(cache::block_code_va(b)),
                     step: b.flags & STEP != 0,
                     dead: cache::is_dead(b),
+                    tier0: if b.flags & TAIL_FLAG != 0 { cache::tail_origin(b) } else { b }.flags & TIER0 != 0,
                 }
             })
         }

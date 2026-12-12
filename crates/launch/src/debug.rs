@@ -177,7 +177,7 @@ keys! {
         "Tier-0: wait synchronously for each Tier-1 promotion to install at its trigger",
         |s, t| s.translation.tier0_wait = boolean(t)?;
     translation.tier0_test: Kind::Unsigned, "0",
-        "Tier-0 / Tier-1 promotion test hook selector (0: off)",
+        "Tier-0 test hook bits (0: off; 1: also admit supervisor (CPL0) code to Tier-0)",
         |s, t| s.translation.tier0_test = unsigned_u32(t)?;
 
     store.code_limit: Kind::Unsigned, "", "the store's code limit (unset: the layout's)",

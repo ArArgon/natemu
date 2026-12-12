@@ -624,7 +624,7 @@ pub fn admit(id: u32) -> crate::cache_s1::Admit {
         (b.source_gpa, b.page_generations, state_acquire(b), b.flags, b.code)
     };
     if !tier0_code_live(flags, code)
-        || state & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
+        || state & (BLOCK_READY | BLOCK_DEAD | BLOCK_SUPERSEDED) != BLOCK_READY
         || flags & DEAD != 0
     {
         return crate::cache_s1::Admit::Stale;
@@ -1104,9 +1104,14 @@ pub fn reset() {
     gtlb_clear();
     control().guard_dead_stub = 0;
     control().shadow_entry_kind = 0;
-    control().link_queue = [[0; 5]; area::LINK_QUEUE];
-    control().forward_queue = [[0; 4]; area::FORWARD_QUEUE];
-    control().forward_queue_next = 0;
+    {
+        let c = control();
+        c.link_queue = [[0; 5]; area::LINK_QUEUE];
+        c.link_queue_live = 0;
+        c.forward_queue = [[0; 4]; area::FORWARD_QUEUE];
+        c.forward_queue_next = 0;
+        c.forward_queue_live = 0;
+    }
     if control().tier0_k != 0 && control().tier0_k != u32::MAX {
         unsafe { ptr::write_bytes(lookup_area::<u8>(area::TIER0_COUNTS), 0, area::TIER0_COUNTS_BYTES) };
     }
@@ -1340,6 +1345,8 @@ pub fn fill_head(dispatcher: &[u8]) -> bool {
         c.l1_dirty = [[0; area::L1_DIRTY_WORDS]; area::L1_TABLES];
         c.gtlb_dirty = [0; area::GTLB_DIRTY_WORDS];
         c.gtlb_any = 0;
+        c.link_queue_live = 0;
+        c.forward_queue_live = 0;
     }
     synchronize_head(area::DISPATCH as u64, area::DISPATCH_BYTES);
     // U6: all ones, as the host left it: a vCPU starts away (it may wait long for its mailbox or a SIPI), and the
@@ -1598,6 +1605,9 @@ fn compact_l1_arena(need: u64) -> bool {
 /// it before the lookup that found it), recording `L1_GLOBAL`/`L1_LARGE` and updating `L1_PAGES`/`L1_GLOBAL_PAGES`.
 pub fn fill_l1(rip: u64, id: u32, walked: u32) {
     assert!(id != 0 && id != area::L1_ID_MASK);
+    if is_superseded_id(id) {
+        return;
+    }
     // U2 (rung 2): every fill is of the record `admit` just admitted (ready, live by generations read after this
     // vCPU's marks, the marks kept), with no drain of this vCPU's invalidations since.
     #[cfg(feature = "link-check")]
@@ -6139,9 +6149,10 @@ fn patch_matching_exits(
                 Some(b) => {
                     let recorded = if record_incoming {
                         record_tier0_incoming(code_id, at_s, is_guarded)
-                    } else if record_checked_upgrade {
-                        record_tier0_incoming_slot(code_id, at_s, false, true)
                     } else {
+                        if record_checked_upgrade {
+                            let _ = record_tier0_incoming_slot(code_id, at_s, false, true);
+                        }
                         true
                     };
                     if recorded {
@@ -6428,9 +6439,10 @@ fn link_inner(
             let slot = area::head_at(u64::from(source.code), slot_at(k));
             if word(at_s) == pic::SVC_LINK
                 && let Some(b) = crate::cache_s1::branch_in_reach(at_s, slot)
-                && (!record_checked_upgrade
-                    || record_tier0_incoming_slot(code_id, at_s, false, true))
             {
+                if record_checked_upgrade {
+                    let _ = record_tier0_incoming_slot(code_id, at_s, false, true);
+                }
                 made += u64::from(patch(at_s, pic::SVC_LINK, b));
                 form = Form::Checked;
             }
@@ -6462,13 +6474,20 @@ fn link_inner(
 pub fn queue_link(source_id: u32, target_id: u32, here: u64, to: u64, generation: u64) {
     let c = control();
     let key = u64::from(source_id) | u64::from(target_id) << 32;
-    if c.link_queue.iter().any(|e| e[0] == key && e[1] == here && e[2] == to) {
+    if c.link_queue_live != 0 && c.link_queue.iter().any(|e| e[0] == key && e[1] == here && e[2] == to) {
         return;
     }
     let at = (c.link_queue_next as usize) % area::LINK_QUEUE;
+    if c.link_queue[at][0] == 0 {
+        c.link_queue_live += 1;
+    }
     c.link_queue[at] = [key, here, to, generation, 0];
     c.link_queue_next += 1;
     c.unified.links_queued += 1;
+    debug_assert_eq!(
+        c.link_queue_live,
+        c.link_queue.iter().filter(|e| e[0] != 0).count() as u64
+    );
 }
 /// U6: tries the queued links again (the same [`link`], with every check it makes at a linker trip: both blocks live
 /// by generation, the armed count, the limits, `synced`). An entry of another flush generation is dropped (its ids
@@ -6905,15 +6924,23 @@ fn try_forward_tier0(
 fn queue_forward(tier0_id: u32, tier1_id: u32, generation: u64, far_stamp: u64) {
     let c = control();
     let key = u64::from(tier0_id) | (u64::from(tier1_id) << 32);
-    if c.forward_queue.iter().any(|e| e[0] == key && e[1] == generation) {
+    if c.forward_queue_live != 0 && c.forward_queue.iter().any(|e| e[0] == key && e[1] == generation) {
         return;
     }
     let at = (c.forward_queue_next as usize) % area::FORWARD_QUEUE;
+    if c.forward_queue[at][0] == 0 {
+        c.forward_queue_live += 1;
+    }
     c.forward_queue[at] = [key, generation, 0, far_stamp];
     c.forward_queue_next = c.forward_queue_next.wrapping_add(1);
+    debug_assert_eq!(
+        c.forward_queue_live,
+        c.forward_queue.iter().filter(|e| e[0] != 0).count() as u64
+    );
 }
 pub fn drain_forwards(generation: u64) {
-    if control().forward_queue.iter().all(|e| e[0] == 0) {
+    if control().forward_queue_live == 0 {
+        debug_assert!(control().forward_queue.iter().all(|e| e[0] == 0));
         return;
     }
     for k in 0..area::FORWARD_QUEUE {
@@ -6921,7 +6948,11 @@ pub fn drain_forwards(generation: u64) {
         if key == 0 {
             continue;
         }
-        control().forward_queue[k][0] = 0;
+        {
+            let c = control();
+            c.forward_queue[k][0] = 0;
+            c.forward_queue_live -= 1;
+        }
         if of != generation {
             continue;
         }
@@ -6935,13 +6966,22 @@ pub fn drain_forwards(generation: u64) {
             try_forward_tier0(tid0, tid1, far_stamp, fallback)
             && !fallback
         {
-            control().forward_queue[k] = [key, of, tries + 1, next_stamp];
+            let c = control();
+            if c.forward_queue[k][0] == 0 {
+                c.forward_queue_live += 1;
+            }
+            c.forward_queue[k] = [key, of, tries + 1, next_stamp];
         }
     }
+    debug_assert_eq!(
+        control().forward_queue_live,
+        control().forward_queue.iter().filter(|e| e[0] != 0).count() as u64
+    );
 }
 pub fn drain_links(generation: u64) -> u64 {
     drain_forwards(generation);
-    if control().link_queue.iter().all(|e| e[0] == 0) {
+    if control().link_queue_live == 0 {
+        debug_assert!(control().link_queue.iter().all(|e| e[0] == 0));
         return 0;
     }
     let mut made = 0;
@@ -6950,7 +6990,11 @@ pub fn drain_links(generation: u64) -> u64 {
         if key == 0 {
             continue;
         }
-        control().link_queue[k][0] = 0;
+        {
+            let c = control();
+            c.link_queue[k][0] = 0;
+            c.link_queue_live -= 1;
+        }
         if of != generation {
             continue;
         }
@@ -6990,11 +7034,19 @@ pub fn drain_links(generation: u64) -> u64 {
                 control().unified.links_queue_made += 1;
             }
             Linked::Deferred if tries + 1 < area::LINK_QUEUE_TRIES => {
-                control().link_queue[k] = [resolved_key, here, to, of, tries + 1];
+                let c = control();
+                if c.link_queue[k][0] == 0 {
+                    c.link_queue_live += 1;
+                }
+                c.link_queue[k] = [resolved_key, here, to, of, tries + 1];
             }
             _ => {}
         }
     }
+    debug_assert_eq!(
+        control().link_queue_live,
+        control().link_queue.iter().filter(|e| e[0] != 0).count() as u64
+    );
     made
 }
 /// `link-check` builds (rung 2), at every entry from the resident: the record is ready, and a guarded block's stub is
@@ -7409,24 +7461,38 @@ pub(crate) fn reset_tier0_local() {
     if !partial || purge_id(c.tier0_skip_id) {
         c.tier0_skip_id = 0;
     }
-    for e in &mut c.forward_queue {
-        if e[0] != 0 {
-            let tid0 = e[0] as u32;
-            let tid1 = (e[0] >> 32) as u32;
-            if purge_id(tid0) || purge_id(tid1) {
-                e[0] = 0;
+    if c.forward_queue_live != 0 {
+        for e in &mut c.forward_queue {
+            if e[0] != 0 {
+                let tid0 = e[0] as u32;
+                let tid1 = (e[0] >> 32) as u32;
+                if purge_id(tid0) || purge_id(tid1) {
+                    e[0] = 0;
+                    c.forward_queue_live -= 1;
+                }
             }
         }
     }
-    for e in &mut c.link_queue {
-        if e[0] != 0 {
-            let src = e[0] as u32;
-            let tgt = (e[0] >> 32) as u32;
-            if purge_id(src) || purge_id(tgt) {
-                e[0] = 0;
+    debug_assert_eq!(
+        c.forward_queue_live,
+        c.forward_queue.iter().filter(|e| e[0] != 0).count() as u64
+    );
+    if c.link_queue_live != 0 {
+        for e in &mut c.link_queue {
+            if e[0] != 0 {
+                let src = e[0] as u32;
+                let tgt = (e[0] >> 32) as u32;
+                if purge_id(src) || purge_id(tgt) {
+                    e[0] = 0;
+                    c.link_queue_live -= 1;
+                }
             }
         }
     }
+    debug_assert_eq!(
+        c.link_queue_live,
+        c.link_queue.iter().filter(|e| e[0] != 0).count() as u64
+    );
     if !partial && c.tier0_k != 0 && c.tier0_k != u32::MAX {
         unsafe { ptr::write_bytes(lookup_area::<u8>(area::TIER0_COUNTS), 0, area::TIER0_COUNTS_BYTES) };
     }

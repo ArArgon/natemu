@@ -78,7 +78,8 @@ def standard_run():
           el0(t(4.2), 0x40_2010, sr.DISPATCH, USER64, frame=0x56, flags=sr.CALL_NO << sr.CALL_SHIFT),
           el0(t(4.3), 0xffff_ffff_8100_0000, sr.DISPATCH, 0, flags=sr.CALL_UNKNOWN << sr.CALL_SHIFT),
           el0(t(4.4), 0, 0, since=5, kind=sr.RESIDENT),
-          el0(t(6.5), K, sr.BLOCK, KERNEL64, at=-4, frame=0x1000), el0(t(6.6), K, sr.BLOCK, KERNEL64, at=4, frame=0x1000),
+          el0(t(6.5), K, sr.BLOCK, KERNEL64, at=-4, frame=0x1000),
+          el0(t(6.6), K, sr.BLOCK, KERNEL64, at=4, frame=0x1000, flags=sr.TIER0),
           el0(t(7.0), B, sr.STEP, USER32, at=0, frame=0x77)]
     v1 = [el0(t(2.5), 0, sr.HEAD, 0, frame=0x40)]
     recs = [header(2), hostrec(sr.CLOCK, T0, value1=1_700_000_000 * 10 ** 9),
@@ -123,7 +124,7 @@ class Format(unittest.TestCase):
         num = lambda n: int(const[n].replace('_', ''), 0)
         for n in ('FILE', 'EL0', 'RESIDENT', 'EL0_UNKNOWN', 'OLD', 'HALTED', 'MARK', 'CLOCK', 'VCPU', 'COUNT', 'TOGGLE', 'PASS', 'BLOCK', 'PROBE',
                   'DISPATCH', 'STEP', 'HEAD', 'NO_BLOCK', 'OUTSIDE', 'HOT', 'DEAD', 'CALL_SHIFT', 'CALL_YES', 'CALL_NO',
-                  'CALL_UNKNOWN', 'RECORD_BYTES', 'VERSION', 'CONTEXT_BITS', 'FAR', 'AT_BIAS'):
+                  'CALL_UNKNOWN', 'RECORD_BYTES', 'VERSION', 'CONTEXT_BITS', 'FAR', 'TIER0', 'AT_BIAS'):
             self.assertEqual(getattr(sr, n), num(n), n)
         self.assertEqual(sr.COUNTERS, re.findall(r'"(\w+)"', re.search(r'pub const COUNTERS: \[&str; \d+\] = \[(.*?)\];', text, re.S)[1]))
         for n in sr.COUNTERS: self.assertEqual(sr.COUNTERS.index(n), num('C_' + n.upper()), n)
@@ -174,6 +175,8 @@ class Report(Base):
         self.assertEqual(s['modes'], {'64': 9, '32': 1})
         self.assertEqual(whole['vcpus']['1']['kinds'], dict(el0=1, el0_unknown=0, resident=0, halted=2))
         self.assertEqual(s['hot'], 1)
+        # Block samples (probe and step included) by tier and privilege; the Tier-0 one at its entry word counted apart.
+        self.assertEqual(s['block_tiers'], {'tier0/kernel': 1, 'tier0_entry/kernel': 1, 'tier1/kernel': 1, 'tier1/user': 6})
         self.assertEqual(r['vcpus'], 2)
         self.assertEqual(r['counters']['1']['halted'], 2)
         self.assertEqual(r['counters']['0']['merged'], 2)              # 14 rings, 12 bells

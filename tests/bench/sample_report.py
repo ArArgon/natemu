@@ -68,7 +68,8 @@ FILE, EL0, RESIDENT, HALTED, MARK, CLOCK, VCPU, COUNT, TOGGLE, PASS, EL0_UNKNOWN
 BLOCK, PROBE, DISPATCH, STEP, HEAD, NO_BLOCK, OUTSIDE = range(1, 8)
 PLACES = {BLOCK: 'block', PROBE: 'probe', DISPATCH: 'dispatch', STEP: 'step', HEAD: 'head', NO_BLOCK: 'no_block',
           OUTSIDE: 'outside'}
-HOT, DEAD, FAR = 1, 2, 4
+HOT, DEAD, FAR, TIER0 = 1, 2, 4, 8
+ENTRY_OFFSET = 4            # a block's entry word (crates/abi/src/execution.rs): a superseded Tier-0's `b promote_stub`
 OLD = 1                     # a resident sample's flags: rung before every stretch the resident kept (version 2)
 AT_BIAS = 4                 # a block sample's `at` is its native offset + 4 (a PIC block's full entry word, -4, is 0)
 CALL_SHIFT = 2
@@ -491,11 +492,11 @@ def buckets_between(snap_lines, t0, t1, names):
 # --- the samples file ------------------------------------------------------------------------------------------------
 class Tally:
     """Counts of one (vCPU or all, phase)."""
-    __slots__ = ('kinds', 'places', 'privilege', 'modes', 'calls', 'flags', 'since', 'blocks', 'words', 'back')
+    __slots__ = ('kinds', 'places', 'privilege', 'modes', 'calls', 'flags', 'since', 'blocks', 'words', 'back', 'tiers')
 
     def __init__(self, blocks=False):
         self.kinds, self.places, self.privilege, self.modes = (collections.Counter() for _ in range(4))
-        self.back = collections.Counter()
+        self.back, self.tiers = collections.Counter(), collections.Counter()
         self.calls, self.flags, self.since = collections.Counter(), collections.Counter(), collections.Counter()
         self.blocks = collections.Counter() if blocks else None
         self.words = collections.Counter() if blocks else None
@@ -604,6 +605,9 @@ class Profile:
                 call = CALLS.get(flags >> CALL_SHIFT & 3) if place == DISPATCH else None
                 sb = since_bucket(w[3] >> 32, freq)
                 key = (rip, w[3] & 0xffff_ffff, context) if inblock else None
+                if inblock:     # block samples by tier and privilege; a Tier-0's entry word apart (its `b promote_stub`)
+                    tier = 'tier0' if flags & TIER0 else 'tier1'
+                    entry = tier == 'tier0' and not flags & FAR and (w[2] >> 40 & 0xffff) - AT_BIAS == ENTRY_OFFSET
                 for p in ps:
                     for t_ in (per[(vcpu, p)], summ[p]):
                         t_.kinds['el0'] += 1; t_.places[pname] += 1; t_.privilege[priv] += 1; t_.since[sb] += 1
@@ -613,6 +617,8 @@ class Profile:
                             if flags & HOT: t_.flags['hot'] += 1
                             if flags & DEAD: t_.flags['dead'] += 1
                             if flags & FAR: t_.flags['far'] += 1
+                            t_.tiers[f'{tier}/{priv}'] += 1
+                            if entry: t_.tiers[f'tier0_entry/{priv}'] += 1
                     if key:
                         summ[p].blocks[key] += 1
                         summ[p].words[(key, None if flags & FAR else (w[2] >> 40 & 0xffff) - AT_BIAS, place == PROBE)] += 1
@@ -675,6 +681,7 @@ class Profile:
             modes=dict(t.modes), dispatch_calls={k: t.calls[k] for k in ('return', 'not_call', 'unknown')},
             dispatch_call_pct={k: pct(t.calls[k], t.places['dispatch']) for k in ('return', 'not_call', 'unknown')},
             hot=t.flags['hot'], dead=t.flags['dead'], far=t.flags['far'],
+            block_tiers={k: t.tiers[k] for k in sorted(t.tiers)},
             since_log2_us={str(k): n for k, n in sorted(t.since.items())})
 
     def attribute(self, attribution, p, d, top):

@@ -3612,7 +3612,10 @@ unsafe fn try_tier0(
     }
     let rip = s.cpu.rip;
     let gpa0 = s.fetch[0];
+    // Tier-0 is for user code only (CPL3): supervisor blocks are few, VM-shared and compiled mostly at boot, where a
+    // second life (miss, link, promote trap) saves no compile time. `debug.translation.tier0_test` bit 0 admits them.
     if gpa0 == u64::MAX
+        || (!cache::user(context) && cache::control().tier0_test & 1 == 0)
         || cache::bits32(context)
         || s.cpu.code_mode() != Some(CodeMode::Bits64)
         || !cache::guards_on()

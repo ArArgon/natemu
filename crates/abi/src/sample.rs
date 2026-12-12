@@ -188,10 +188,11 @@ pub const NO_BLOCK: u8 = 6;
 pub const OUTSIDE: u8 = 7;
 
 /// `flags` of a sample in a block ([`BLOCK`], [`PROBE`], [`STEP`]): the PC was in the block's hot copy; the block was dead
-/// (its code still ran); its native offset did not fit `at` (saturated).
+/// (its code still ran); its native offset did not fit `at` (saturated); the block is a Tier-0 one.
 pub const HOT: u8 = 1;
 pub const DEAD: u8 = 2;
 pub const FAR: u8 = 4;
+pub const TIER0: u8 = 8;
 /// `at` of a block's word: its native offset + 4.
 pub const AT_BIAS: i64 = 4;
 /// `at` and the [`FAR`] flag of native offset `offset`.
@@ -417,6 +418,7 @@ pub struct BlockView {
     pub hot: bool,
     pub step: bool,
     pub dead: bool,
+    pub tier0: bool,
 }
 /// The resident's code cache and guest RAM as [`record`] asks them.
 pub trait Places {
@@ -552,7 +554,7 @@ pub fn record(rung: u64, st: &Stretches, t0: u64, flushes: u64, elr: u64, x0: u6
     (s.rip, s.context, s.frame) = (b.rip, b.context, (b.frame >> 12) as u32);
     let (at, far) = at(b.offset);
     s.at = at;
-    s.flags = far | if b.hot { HOT } else { 0 } | if b.dead { DEAD } else { 0 };
+    s.flags = far | if b.hot { HOT } else { 0 } | if b.dead { DEAD } else { 0 } | if b.tier0 { TIER0 } else { 0 };
     s
 }
 
@@ -737,7 +739,7 @@ mod tests {
                 }
                 p if p == STEP_PC => Some(BlockView { rip: 0x7000, step: true, dead: true, ..view }),
                 p if p == STORE_STEP_PC => Some(BlockView { rip: 0x7100, step: true, ..view }),
-                p if p == STORE_TAIL_PC => Some(BlockView { rip: 0x7200, ..view }),
+                p if p == STORE_TAIL_PC => Some(BlockView { rip: 0x7200, tier0: true, ..view }),
                 _ => None,
             }
         }
@@ -807,7 +809,7 @@ mod tests {
         let ss = at(STORE_STEP_PC, 0, 0);
         assert_eq!((ss.place, ss.rip), (STEP, 0x7100));
         let st_tail = at(STORE_TAIL_PC, 0, 0);
-        assert_eq!((st_tail.place, st_tail.rip), (BLOCK, 0x7200));
+        assert_eq!((st_tail.place, st_tail.rip, st_tail.flags), (BLOCK, 0x7200, TIER0));
         let store_slot = store::CODE_VA + (slot - CODE_VA) + alias;
         assert_eq!((at(store_slot, TARGET, 0).place, at(store_slot, TARGET, 0).context), (DISPATCH, 9));
         let store_thunk = store::CODE_VA + probe::offset(probe::index(false, 3, 8).unwrap()) + alias;

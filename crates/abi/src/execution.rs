@@ -62,7 +62,8 @@ use crate::{
 /// 65: partition-wide Hyper-V synthetic MSRs (`cache::HV_MSRS`) in `GLOBAL_VA`.
 /// 67: Shared-Reclaim: dedicated R1 shared Tier-0 region, separate `TIER0_L2`, and `BARRIER_TIER0` reclamation.
 /// 68: Shared Tier-0 in `R0` (Half 0 upper adjacent to `R1`, Half 1 lower) and Tier-1 in `R1..R_last` with 2-half FIFO store (`tier0_active_half`, `tier0_half_epoch`, `tier0_l2_live: [u64; 2]`).
-pub const MODE: u64 = 68;
+/// 69: `Control::link_queue_live` and `Control::forward_queue_live` O(1) empty guards for `drain_links` / `drain_forwards`.
+pub const MODE: u64 = 69;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -2572,6 +2573,9 @@ pub mod cache {
         pub store_tier0_rec_end: u64,
         /// Cached `Header::tier0_l2_slots` for lock-free `tier0_table()` construction.
         pub tier0_table_slots: u64,
+        /// Exact live entry counts in [`Control::link_queue`] and [`Control::forward_queue`] for O(1) empty guards.
+        pub link_queue_live: u64,
+        pub forward_queue_live: u64,
     }
     /// EL1 Tier-0 compiler counters, stage timings (raw `cntvct_el0` ticks), and fallback `stop_index` histogram.
     #[repr(C)]
@@ -9583,7 +9587,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 68);
+        assert_eq!(MODE, 69);
         // U7: one filter bit a 2 MiB region, whatever the address inside it (an INVLPG of any page of a large leaf).
         assert_eq!(cache::sys_region_bit(0xffff_ffff_8120_0000), cache::sys_region_bit(0xffff_ffff_813f_ffff));
         assert_eq!(cache::sys_region_bit(0x40_1000).count_ones(), 1);
