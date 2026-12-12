@@ -170,7 +170,7 @@ keys! {
         |s, t| s.translation.record_requests = path(t);
     translation.fexc_subprocess: Kind::Bool, "false", "use the fexc --serve subprocess instead of in-process libfexc.dylib",
         |s, t| s.translation.fexc_subprocess = boolean(t)?;
-    translation.tier0_k: Kind::Unsigned, "0",
+    translation.tier0_k: Kind::Unsigned, "16",
         "Tier-0 run threshold before async Tier-1 promotion (0: off; 0xffffffff: Tier-0 only without promotion)",
         |s, t| s.translation.tier0_k = unsigned_u32(t)?;
     translation.tier0_wait: Kind::Bool, "false",
