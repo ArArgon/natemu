@@ -4247,6 +4247,9 @@ pub fn guard_missed(x1: u64) -> Option<&'static Block> {
 fn forward(stub: u64, live: &Block) {
     let live = code_of(live);
     let Some(dead) = block_at(exec_code_va() + stub) else { return };
+    if !tier0_chunk_live(live) {
+        return;
+    }
     // (U6: stub to stub of one kind. An absolute block's forwards to the live block of its RIP. A
     // position-independent translation's, which is entered with x0 = the RIP to run at, forwards to the live
     // translation of its page offset: that stub checks x0's page against its own frame. Never across kinds: an
@@ -4264,10 +4267,26 @@ fn forward(stub: u64, live: &Block) {
         control().unified.forward_none[0] += 1;
         return;
     }
+    let same_tier0_half = !is_tier0_partitioned()
+        || (dead.flags & TIER0 == 0)
+        || (live.flags & TIER0 == 0)
+        || {
+            let h = unsafe { &*store_header() };
+            area::store::tier0_record_half(id_of(dead), h.tier0_rec_base, h.total_record_limit)
+                == area::store::tier0_record_half(id_of(live), h.tier0_rec_base, h.total_record_limit)
+        };
     let to = u64::from(live.code).wrapping_sub(u64::from(live.guard_lead()));
     // (Out of reach first: the checked word is no direct link, and needs neither the limits nor the peers' sync, as a
-    // checked link does not in [`link`]. `debug.translation.guard_far_test` takes every successor as out of reach.)
-    let reach = if control().guard_far_test != 0 { None } else { crate::cache_s1::branch_in_reach(stub, to) };
+    // checked link does not in [`link`]. `debug.translation.guard_far_test` takes every successor as out of reach, and
+    // cross-tier / cross-half pairs must never branch directly across independent Tier-0 reclamation.)
+    let reach = crate::cache_s1::guard_forward_branch(
+        dead.flags,
+        live.flags,
+        same_tier0_half,
+        control().guard_far_test,
+        stub,
+        to,
+    );
     let Some(b) = reach else {
         control().unified.forward_none[4] += 1;
         if !gens_live(dead) {

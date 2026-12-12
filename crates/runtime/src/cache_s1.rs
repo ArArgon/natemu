@@ -748,6 +748,27 @@ pub fn guard_forward_successor(
         && state_acquire(live) & BLOCK_SUPERSEDED == 0
 }
 
+pub use natemu_abi::execution::cache::guard_forward_direct_allowed;
+
+/// Selects the direct `b` word for `cache::forward`, returning `None` when `far_test` is set,
+/// `guard_forward_direct_allowed` forbids direct branching across lifetimes, or `to` is out of `±128 MiB` reach.
+#[allow(dead_code)]
+#[inline(always)]
+pub const fn guard_forward_branch(
+    dead_flags: u32,
+    live_flags: u32,
+    same_tier0_half: bool,
+    far_test: u64,
+    stub: u64,
+    to: u64,
+) -> Option<u32> {
+    if far_test != 0 || !guard_forward_direct_allowed(dead_flags, live_flags, same_tier0_half) {
+        None
+    } else {
+        branch_in_reach(stub, to)
+    }
+}
+
 /// Verifies `gen_wrapped == 0`, no sampled/current generation equals `GEN_ROLLED`, and every active source page holds
 /// its sampled generation.
 #[inline(always)]

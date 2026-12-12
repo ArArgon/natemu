@@ -1030,6 +1030,12 @@ launch = { debug.translation = { tier0_k = 16 } }
 needs = { perf = true }
 smoke = true
 
+[suite.cases."tier0-guard-forward"]
+argv = ["tests/system/run_tier0.py", "--only", "guard-forward", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { debug.translation = { tier0_k = 16 } }
+needs = { perf = true }
+smoke = true
+
 # QEMU's answers for the K1 programs judged by a static expectation (tests/system/k1_expected.py; run_k1.py no longer
 # starts QEMU). Seed-only: excluded from every run but one with TESTKIT_SEED_ANSWERS=1, never in a gate. One case per
 # program (`-k "k1-qemu-reference and (l1 or miss)"` selects a subset; -k matches substrings, so `l1-pair` also takes

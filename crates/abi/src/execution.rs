@@ -3669,6 +3669,26 @@ pub mod cache {
                 .any(|(k, p)| self.rep_exits >> k & 1 != 0 && p.offset != 0 && p.target == self.rip)
         }
     }
+    /// Returns `true` when `dead`'s guard stub may directly `b` to `live`'s guard stub across
+    /// independent Tier-0 `BARRIER_TIER0` reclamation:
+    /// - Any -> Tier-1 (`live` not `TIER0`): allowed (`Tier-1` outlives `Tier-0`).
+    /// - Tier-0 -> Tier-0 (`dead` and `live` both `TIER0`): allowed only within the same half (or unpartitioned).
+    /// - Tier-1 -> Tier-0 (`dead` not `TIER0`, `live` is `TIER0`): never directly forwarded, because `dead`
+    ///   survives `BARRIER_TIER0` while `live` in `R0` is reclaimed.
+    #[inline(always)]
+    pub const fn guard_forward_direct_allowed(
+        dead_flags: u32,
+        live_flags: u32,
+        same_tier0_half: bool,
+    ) -> bool {
+        if live_flags & TIER0 == 0 {
+            true
+        } else if dead_flags & TIER0 == 0 {
+            false
+        } else {
+            same_tier0_half
+        }
+    }
     /// Invalidation requests to one vCPU, drained at each of its resident entries. Producers only set bits (atomic
     /// OR), the page's `stale` bit, then its word's `summary` bit, before `pending`; the consumer swaps `pending` to 0, then
     /// each `summary` word and the `stale` words it names, so no entry is lost, nothing overflows and a drain visits only

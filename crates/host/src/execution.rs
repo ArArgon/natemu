@@ -3092,13 +3092,21 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
     let entries = placed_entries(area);
     let blocks: Vec<cache::Block> = entries.iter().map(|&(_, b, _)| b).collect();
     let control: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
-    let every_guarded: Vec<cache::Block> = (0..area.vcpus)
+    let hdr_off = area.store_offset + area.store.lookup_at() as usize;
+    let hdr: cache::store::Header = area.memory.read_record(hdr_off);
+    let total_rec_limit = if hdr.total_record_limit != 0 {
+        hdr.total_record_limit.min(area.store.records_bytes())
+    } else {
+        hdr.record_limit.min(area.store.records_bytes())
+    };
+    let partitioned = hdr.regions >= 2 && hdr.test_reserved == 0;
+    let every_guarded: Vec<(u32, cache::Block)> = (0..area.vcpus)
         .flat_map(|v| placed_entries(Area { vcpu: v, ..area }))
-        .map(|(_, b, _)| b)
-        .filter(|b| b.flags & cache::GUARDED != 0)
+        .map(|(id, b, _)| (id, b))
+        .filter(|(_, b)| b.flags & cache::GUARDED != 0)
         .collect();
     // Frame-keyed plan 8.2: each guarded block's stub is the one its record makes (review S4: the host recomputes it).
-    for t in blocks.iter().filter(|t| t.flags & cache::GUARDED != 0 && t.flags & cache::DEAD == 0) {
+    for (t_id, t, _) in entries.iter().filter(|(_, t, _)| t.flags & cache::GUARDED != 0 && t.flags & cache::DEAD == 0) {
         // (U6: a position-independent translation's is `guard_words_pic`'s, before its own lead.)
         let at = u64::from(t.code) - u64::from(t.guard_lead());
         let want = t.guard_stub(control.guest_state_va);
@@ -3107,9 +3115,15 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
         let w0 = word(at);
         let forward = (w0 >> 26 == 5).then(|| at.wrapping_add((((w0 << 6) as i32 >> 6) as i64 * 4) as u64));
         let forwarded = forward.is_some_and(|to| {
-            every_guarded.iter().any(|n| {
+            every_guarded.iter().any(|(n_id, n)| {
                 let pic = t.flags & cache::PIC != 0;
-                (n.flags ^ t.flags) & cache::PIC == 0
+                let same_half = !partitioned
+                    || (t.flags & cache::TIER0 == 0)
+                    || (n.flags & cache::TIER0 == 0)
+                    || cache::store::tier0_record_half(*t_id, hdr.tier0_rec_base, total_rec_limit)
+                        == cache::store::tier0_record_half(*n_id, hdr.tier0_rec_base, total_rec_limit);
+                cache::guard_forward_direct_allowed(t.flags, n.flags, same_half)
+                    && (n.flags ^ t.flags) & cache::PIC == 0
                     && (if pic { (n.rip ^ t.rip) & 0xfff == 0 } else { n.rip == t.rip })
                     && n.context == t.context
                     && to == u64::from(n.code) - u64::from(n.guard_lead())
@@ -16715,5 +16729,140 @@ mod tests {
             |_| 0,
             |_| 0,
         ));
+    }
+
+    #[test]
+    fn tier0_guard_forward_rejects_cross_tier_and_cross_half() {
+        use super::runtime_cache_s1::{guard_forward_branch, guard_forward_direct_allowed};
+
+        let store = cache::store::Layout::new(2, 2 << 20);
+        let ram = 2 << 20;
+        let store_off = exec::BACKING_BYTES;
+        let mem = Memory::with_size(store_off + store.backing_bytes() as usize + ram).unwrap();
+        let gram = unsafe { GuestRam::new(0, ram as u64, mem.0 as u64 + store_off as u64 + store.backing_bytes() as u64) };
+        let area = Area {
+            memory: &mem,
+            vcpu: 0,
+            vcpus: 1,
+            epoch: 0,
+            base: 0,
+            ram: gram,
+            store,
+            store_offset: store_off,
+            debug: crate::debug::Settings::defaults(),
+        };
+        let hdr_off = store_off + store.lookup_at() as usize;
+        let rec_base = store_off + store.records_at() as usize;
+        let chunks_base = rec_base + store.chunks_offset() as usize;
+        let mut hdr: cache::store::Header = unsafe { std::mem::zeroed() };
+        hdr.regions = 2;
+        hdr.guest_pages = store.guest_pages;
+        hdr.epoch = 1;
+        hdr.region_chunk_cap = cache::store::CHUNKS_PER_REGION;
+        hdr.code_limit = cache::store::REGION_CODE;
+        hdr.record_limit = store.records_bytes() / 2;
+        hdr.tier0_rec_base = hdr.record_limit;
+        hdr.total_record_limit = store.records_bytes();
+        hdr.tier0_epoch = 2;
+        hdr.tier0_active_half = 1;
+        hdr.tier0_half_epoch = [1, 1];
+        mem.write_record(hdr_off, hdr);
+
+        let mut ctl: cache::Control = unsafe { std::mem::zeroed() };
+        ctl.store_regions = 2;
+        ctl.region_cap = 0;
+        ctl.slot_contexts = [cache::NO_CONTEXT; cache::DISPATCH_SLOTS];
+        area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, ctl);
+        for i in 0..exec::probe::THUNKS as u32 {
+            let at = exec::probe::offset(i);
+            for (k, &w) in exec::probe::words(i).iter().enumerate() {
+                area.write_record(cache::code_at(at + 4 * k as u64), w);
+            }
+        }
+        mem.write_record(hdr_off + store.generations_offset() as usize + 4, 1u32);
+
+        let write_chunk_block = |chunk_idx: usize, rec_off: u64, mut b: cache::Block| {
+            let row_off = cache::store::row_offset(chunk_idx as u64 * cache::store::CHUNK_BYTES);
+            b.code = (row_off + u64::from(b.guard_lead())) as u32;
+            b.code_size = 32;
+            b.owner = 0;
+            mem.write_record(rec_base + rec_off as usize, b);
+            let ct = chunks_base + chunk_idx * size_of::<cache::store::ChunkTable>();
+            mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, epoch), 1u64);
+            mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, owner), 0u32);
+            mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, count), 1u32);
+            mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, records), (rec_off >> 4) as u32);
+            let stub_off = u64::from(b.code) - u64::from(b.guard_lead());
+            for (k, w) in b.guard_stub(0).into_iter().enumerate() {
+                mem.write_record(store_off + cache::store::backing(stub_off + 4 * k as u64) as usize, w);
+            }
+            (b, stub_off)
+        };
+
+        let h0_chunk = cache::store::tier0_half_chunk_range(2, cache::store::CHUNKS_PER_REGION as u32, 0).0 as usize;
+        let h1_chunk = cache::store::tier0_half_chunk_range(2, cache::store::CHUNKS_PER_REGION as u32, 1).0 as usize;
+        let t1_chunk = cache::store::CHUNKS_PER_REGION as usize;
+        let (h0_rec_off, _) = cache::store::tier0_rec_half_range(0, hdr.tier0_rec_base, hdr.total_record_limit);
+        let (h1_rec_off, _) = cache::store::tier0_rec_half_range(1, hdr.tier0_rec_base, hdr.total_record_limit);
+
+        let (h0_blk, h0_stub) = write_chunk_block(
+            h0_chunk,
+            h0_rec_off,
+            test_block(0x1000, 0x1000, u64::MAX, 3, cache::GUARDED | cache::TIER0, [1, 0], cache::BLOCK_READY),
+        );
+        let (h1_blk, h1_stub) = write_chunk_block(
+            h1_chunk,
+            h1_rec_off,
+            test_block(0x1000, 0x1000, u64::MAX, 3, cache::GUARDED | cache::TIER0, [1, 0], cache::BLOCK_READY | cache::BLOCK_SUPERSEDED),
+        );
+        let (t1_blk, t1_stub) = write_chunk_block(
+            t1_chunk,
+            cache::FIRST_RECORD_OFFSET,
+            test_block(0x1000, 0x1000, u64::MAX, 3, cache::GUARDED, [1, 0], cache::BLOCK_READY),
+        );
+        assert_eq!(check_links(area), Ok((0, 0)), "unforwarded stubs pass");
+
+        // Pure predicate checks (`guard_forward_direct_allowed` + `guard_forward_branch`):
+        assert!(!guard_forward_direct_allowed(cache::GUARDED, cache::GUARDED | cache::TIER0, false));
+        assert!(!guard_forward_direct_allowed(cache::GUARDED, cache::GUARDED | cache::TIER0, true));
+        assert!(!guard_forward_direct_allowed(cache::GUARDED | cache::TIER0, cache::GUARDED | cache::TIER0, false));
+        assert!(guard_forward_direct_allowed(cache::GUARDED | cache::TIER0, cache::GUARDED | cache::TIER0, true));
+        assert!(guard_forward_direct_allowed(cache::GUARDED | cache::TIER0, cache::GUARDED, false));
+        assert!(guard_forward_direct_allowed(cache::GUARDED, cache::GUARDED, false));
+
+        assert_eq!(guard_forward_branch(t1_blk.flags, h0_blk.flags, false, 0, t1_stub, h0_stub), None);
+        assert_eq!(guard_forward_branch(h1_blk.flags, h0_blk.flags, false, 0, h1_stub, h0_stub), None);
+        assert_eq!(guard_forward_branch(h0_blk.flags, h1_blk.flags, false, 0, h0_stub, h1_stub), None);
+        assert!(guard_forward_branch(h0_blk.flags, h0_blk.flags, true, 0, h0_stub, h0_stub + 0x80).is_some());
+        assert!(guard_forward_branch(h0_blk.flags, t1_blk.flags, false, 0, h0_stub, t1_stub).is_some());
+        assert_eq!(guard_forward_branch(h0_blk.flags, t1_blk.flags, false, 1, h0_stub, t1_stub), None);
+
+        // Tier-1 (R1) dead guard stub directly branching to Tier-0 (R0 Half 0) is within +-128 MiB reach
+        // (`130 MiB -> 65 MiB`), so `check_links` must reject it.
+        let b_t1_to_h0 = super::runtime_cache_s1::branch_in_reach(t1_stub, h0_stub)
+            .expect("R1 -> R0 Half 0 is within +-128 MiB AArch64 b reach");
+        mem.write_record(store_off + cache::store::backing(t1_stub) as usize, b_t1_to_h0);
+        assert!(
+            check_links(area).is_err(),
+            "check_links must reject Tier-1 -> Tier-0 direct guard forwarding across BARRIER_TIER0"
+        );
+        mem.write_record(store_off + cache::store::backing(t1_stub) as usize, t1_blk.guard_stub(0)[0]);
+
+        // Cross-half Tier-0 (R0 Half 1 -> R0 Half 0) direct guard forwarding must also be rejected.
+        let b_h1_to_h0 = super::runtime_cache_s1::branch_in_reach(h1_stub, h0_stub)
+            .expect("R0 Half 1 -> R0 Half 0 is within +-128 MiB AArch64 b reach");
+        mem.write_record(store_off + cache::store::backing(h1_stub) as usize, b_h1_to_h0);
+        assert!(
+            check_links(area).is_err(),
+            "check_links must reject cross-half Tier-0 -> Tier-0 direct guard forwarding"
+        );
+        mem.write_record(store_off + cache::store::backing(h1_stub) as usize, h1_blk.guard_stub(0)[0]);
+
+        // Tier-0 -> Tier-1 direct guard forwarding remains permitted (Tier-1 outlives Tier-0).
+        let b_h0_to_t1 = super::runtime_cache_s1::branch_in_reach(h0_stub, t1_stub)
+            .expect("R0 Half 0 -> R1 is within +-128 MiB AArch64 b reach");
+        mem.write_record(store_off + cache::store::backing(h0_stub) as usize, b_h0_to_t1);
+        assert_eq!(check_links(area), Ok((0, 0)), "Tier-0 -> Tier-1 direct guard forwarding must pass");
+        mem.write_record(store_off + cache::store::backing(h0_stub) as usize, h0_blk.guard_stub(0)[0]);
     }
 }

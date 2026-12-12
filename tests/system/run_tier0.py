@@ -281,16 +281,105 @@ def run_doorbell(a, _host, _runtime):
     return report, failures
 
 
+def run_guard_forward(a, host, runtime):
+    """Tier-1 guarded stub -> Tier-0 R0 Half-0 guard forward must never branch directly across BARRIER_TIER0 Flip 2."""
+    caller_va = 0x150000
+    target_va = 0x152000
+    filler_base = 0x200000
+    filler_stride = 0x100
+    filler_count = 3200
+
+    # `caller`: `bswap ax` keeps it in Tier-1 (`R1`), then direct `jmp target_va` (`Form::Guarded` -> `target.stub`).
+    caller_code = b'\x66\x0f\xc8' + _jmp_rel32(caller_va + 3, target_va)
+    # Initial `target`: `bswap ax; mov eax, 0x1111; ret` -> placed in Tier-1 (`R1`).
+    target_code = b'\x66\x0f\xc8\xb8\x11\x11\x00\x00\xc3'
+    # Filler blocks without `bswap ax` -> placed in Tier-0 (`R0`), filling Half 0 then Half 1 to trigger Flip 2.
+    filler_one = (b'\x83\xc2\x01' * 75 + b'\xc3').ljust(filler_stride, b'\x90')
+    filler_bytes = filler_one * filler_count
+
+    mem, cr3 = u4.tables(1)
+    funcs = [
+        (caller_va, caller_code),
+        (target_va, target_code),
+        (filler_base, filler_bytes),
+    ]
+    lbl_warm = u4.lab('gfw')
+    lbl_fill = u4.lab('gff')
+    body_text = (
+        '    cli\n    xor r8d, r8d\n    xor r9d, r9d\n    xor edx, edx\n'
+        f'    mov ecx, 20\n{lbl_warm}:\n'
+        f'    mov rax, {caller_va:#x}\n    call rax\n    dec ecx\n    jnz {lbl_warm}\n'
+        # Rewrite `target` to `mov eax, 0x2222; ret` (Tier-0 eligible, invalidating `target` in `R1`).
+        '    mov rax, 0x9090c300002222b8\n'
+        f'    mov qword [{target_va:#x}], rax\n'
+        f'    mov rax, {caller_va:#x}\n    call rax\n'
+        '    mov r8d, eax\n'
+        f'    mov rbx, {filler_base:#x}\n    mov ecx, {filler_count}\n{lbl_fill}:\n'
+        f'    mov rax, rbx\n    call rax\n    add rbx, {filler_stride:#x}\n'
+        f'    dec ecx\n    jnz {lbl_fill}\n'
+        f'    mov rax, {caller_va:#x}\n    call rax\n'
+        '    mov r9d, eax\n'
+    )
+    umem, ucode = u4.user_body(0, body_text)
+    mem += umem
+    bodies = [u4.program(0, cr3[0], ucode)]
+    text, ends = u4.description(1, bodies, cr3, mem, funcs)
+    sets = launch.sets({
+        'debug.translation.guards': True,
+        'debug.translation.pic': 'off',
+        'debug.translation.fast_miss': False,
+        'debug.translation.tier0_wait': True,
+        'debug.translation.check_links': True,
+        'machine.shared_code_mib': 256,
+        'debug.store.region_chunks': 4,
+    })
+    work = a.out / 'work' / 'guard-forward'
+    rc, out, err = s3.driver(
+        host, runtime, a.fexc, text, work, ['--compile-deadline-ms', '30000'],
+        timeout=120, sets=sets, shape=True, launch=a.launch,
+    )
+    problems = []
+    if rc != 0 or not out:
+        problems.append(f'driver exit {rc}: {err.strip()[-600:]}')
+    else:
+        c = out['cpus'][0]
+        if c['stop'] != 'reached' or smp.num(c['rip']) != ends[0]:
+            problems.append(f"stopped {c['stop']} {c['reason']} at {c['rip']} (end {ends[0]:#x})")
+        problems += [f'cpu0 {p}' for p in s3.per_vcpu_checks(c) if 'host requests' not in p]
+        ok_chk, bad_chk = err.count('check_links ok'), err.count('check_links FAILED')
+        if bad_chk or ok_chk != 1:
+            problems.append(f'check_links: {ok_chk} of 1 vCPUs ok, {bad_chk} failed ({err.strip()[-400:]})')
+        g = u4.gprs(c)
+        if g['r8'] != 0x2222 or g['r9'] != 0x2222:
+            problems.append(f"r8={g['r8']:#x} r9={g['r9']:#x}, want 0x2222/0x2222")
+        t0 = c.get('stats', {}).get('k1', {}).get('tier0', {})
+        u = c.get('stats', {}).get('k1', {}).get('unified', {})
+        resets = u.get('resets', {})
+        store_capacity_resets = sum(resets.get(k, 0) for k in ('code', 'records', 'l2', 'wrap'))
+        if t0.get('blocks_full', 0) < 2 or store_capacity_resets != 0:
+            problems.append(
+                f"blocks_full={t0.get('blocks_full', 0)} store_resets={resets}, want >= 2 and no code/records/l2/wrap flush"
+            )
+        if u.get('guard_checked', 0) < 1 or u.get('forward_none', {}).get('far', 0) < 1:
+            problems.append(
+                f"guard_checked={u.get('guard_checked', 0)} forward_none={u.get('forward_none')}, "
+                "want >= 1 checked fallback instead of Tier-1 -> Tier-0 direct guard forward"
+            )
+    name = 'guard-forward'
+    print(f"{name}: {'ok' if not problems else problems}", flush=True)
+    return [{'name': name, 'problems': problems}], [f'{name}: {p}' for p in problems]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
     ap.add_argument('--launch', type=pathlib.Path, required=True)
-    ap.add_argument('--only', choices=['cross-page', 'doorbell'], default='cross-page')
+    ap.add_argument('--only', choices=['cross-page', 'doorbell', 'guard-forward'], default='cross-page')
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     host, runtime = program_harness.release_build()
-    report, failures = {'cross-page': run_cross_page, 'doorbell': run_doorbell}[a.only](a, host, runtime)
+    report, failures = {'cross-page': run_cross_page, 'doorbell': run_doorbell, 'guard-forward': run_guard_forward}[a.only](a, host, runtime)
     (a.out / 'tier0.json').write_text(json.dumps({'only': a.only, 'report': report}, indent=1) + '\n')
     tkr.from_report(report, failures).write(a.out / 'results.json')
     return int(bool(failures))
