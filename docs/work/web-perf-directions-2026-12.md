@@ -136,7 +136,7 @@ Confirming **`adabc852` profiles** (`boot-1` sums on M4; counters from `unified`
 
 ### 4.4 Multi-Mac Correctness Verification (`adabc852`)
 
-- **M3 (`Kawaii-MacAir-3.local`, incl. AFP):**
+- **M3 (with AFP):**
   - `tests/unit -k rust-afp`: `5 passed, 265 skipped, 85 deselected` (`23.17s`)
   - `tests/fp -k "True"`: `2,328 passed, 2,330 deselected` (`146.87s`)
   - `tests/devices`: `56 passed` (`59.13s`)
@@ -204,7 +204,7 @@ Tracks B1 (`e2eb62d0`), C1 (`4ba031b2`), and C2 (`e6be144f`) stacked cleanly on 
 - `guest-sqlite`: `3.809 / 3.547s` -> `3.742 / 3.565s` (`guest 3.73 / 3.55s`)
 
 **Multi-Mac Correctness Verification (`ce945856`):**
-- **M3 (`Kawaii-MacAir-3.local`, incl. AFP):**
+- **M3 (with AFP):**
   - `tests/unit -k rust-afp`: `5 passed, 268 skipped, 85 deselected` (`57.57s`)
   - `tests/fp -k "True"`: `2,328 passed, 2,330 deselected` (`117.49s`)
   - `tests/devices`: `56 passed` (`58.17s`)
