@@ -90,9 +90,7 @@ the repo, and says which case and machine ("bench case `guest-paper`, M2 Max", n
 script is fine while exploring; a number from it is an experiment and is called one, with what ran and where.
 Done when deleting every machine's caches and scratch folders loses nothing but time.
 Machine addresses, host names, user names and credentials never go into git: they stay in machine-local config
-(testkit's `config.toml`, `~/.ssh/config`) or a goal's untracked state file. The machines natemu uses, how to reach
-them and what each is for are in `~/.config/natemu/machines.md` on the owner's Mac (not in git); read it before
-placing work on a machine.
+(testkit's `config.toml`, `~/.ssh/config`) or a goal's untracked state file.
 
 ### Benchmark numbers
 
