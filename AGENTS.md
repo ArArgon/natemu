@@ -89,6 +89,8 @@ that goes into a doc, a commit message or a decision comes from a case the frame
 the repo, and says which case and machine ("bench case `guest-paper`, M2 Max", not a run folder's id). A one-off
 script is fine while exploring; a number from it is an experiment and is called one, with what ran and where.
 Done when deleting every machine's caches and scratch folders loses nothing but time.
+Machine addresses, host names, user names and credentials never go into git: they stay in machine-local config
+(testkit's `config.toml`, `~/.ssh/config`) or a goal's untracked state file.
 
 ### Benchmark numbers
 
