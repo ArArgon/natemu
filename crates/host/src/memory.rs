@@ -419,7 +419,7 @@ pub(crate) fn map_store(memory: &Memory, window: usize, store: usize, layout: na
 /// never executable, backed by window `window`'s page at backing offset `target` (its frame page): one upper-root entry of
 /// each shadow space (an entry below 256, which no shadow uses) links that space's own level-1 and level-2 tables
 /// (`execution::GUEST_STATE_TABLES` for the supervisor space, `GUEST_STATE_USER_TABLES` for the user one, never mapped in
-/// the window), which share the leaf table containing this page (and, when `dl1` is `Some`, the 16 per-vCPU
+/// the window), which share the leaf table containing this page (and, when `dl1` is `Some`, the 8 per-vCPU
 /// `cache::TIER0_COUNTS` counter pages offset past the `va ± 4096` unmapped guard pages). With `dl1` (the backing
 /// offset of the dispatcher's data tables), each space's level 2 also maps its own class's 2 MiB block of them
 /// (`cache::DL1`: block 0 supervisor, block 1 user), EL0 and EL1 read-only, at the same address beside the alias: user
@@ -724,7 +724,7 @@ pub(crate) mod tests {
     fn dispatcher_tables_each_space_maps_only_its_own() {
         use natemu_abi::execution::{FRAME_OFFSET, GUEST_STATE_SLOT, cache::BLOCK as MIB2};
         let dl1 = shadow::POOL_END;
-        for offset in [0, 4096, 494 * 4096, 495 * 4096, (1 << 30) - 4096, 300 << 30] {
+        for offset in [0, 4096, 494 * 4096, 495 * 4096, 502 * 4096, 503 * 4096, (1 << 30) - 4096, 300 << 30] {
             let va = GUEST_STATE_SLOT.start + offset;
             let memory = Memory::with_size(dl1 + 2 * MIB2).unwrap();
             private_space(&memory, 0, &resident_text(0), true);

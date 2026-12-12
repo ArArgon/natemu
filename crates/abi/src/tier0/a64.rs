@@ -725,6 +725,32 @@ impl<'a> CodeBuf<'a> {
         )
     }
 
+    fn mem_indexed(&mut self, bytes: u8, opc: u32, idx_mode: u32, rt: u8, rn: u8, simm9: i16) -> Result<u32, ()> {
+        let sz = Self::size_bits(bytes)?;
+        if rt >= 32 || rn >= 32 || !(-256..=255).contains(&simm9) {
+            return Err(());
+        }
+        self.emit(
+            (sz << 30)
+                | 0x3800_0000
+                | ((opc & 3) << 22)
+                | (((simm9 as u32) & 0x1ff) << 12)
+                | ((idx_mode & 3) << 10)
+                | (u32::from(rn) << 5)
+                | u32::from(rt),
+        )
+    }
+
+    /// `STR rt, [rn, #simm9]!` (pre-index writeback, `idx = 0b11`, `opc = 0b00`).
+    pub fn str_pre(&mut self, bytes: u8, rt: u8, rn: u8, simm9: i16) -> Result<u32, ()> {
+        self.mem_indexed(bytes, 0b00, 0b11, rt, rn, simm9)
+    }
+
+    /// `LDR rt, [rn], #simm9` (post-index writeback, `idx = 0b01`, `opc = 0b01`).
+    pub fn ldr_post(&mut self, bytes: u8, rt: u8, rn: u8, simm9: i16) -> Result<u32, ()> {
+        self.mem_indexed(bytes, 0b01, 0b01, rt, rn, simm9)
+    }
+
     pub fn ldr_reg(&mut self, bytes: u8, rt: u8, rn: u8, rm: u8, shift: u8) -> Result<u32, ()> {
         let sz = Self::size_bits(bytes)?;
         let s_bit = if shift == 0 {

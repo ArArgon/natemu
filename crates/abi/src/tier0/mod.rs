@@ -214,8 +214,8 @@ impl EmitConfig {
     };
 
     /// Runtime Tier-0 emission config: `0` or `u32::MAX` (`K = ∞`) emits zero prologue words
-    /// (`body_offset = 8`); `1..=4096` (rounded up to a power of two `<= 4096` at emit time;
-    /// values `> 4096` clamped) emits the 6-word Candidate B counter prologue
+    /// (`body_offset = 8`); `1..=256` (rounded up to a power of two `<= 256` at emit time;
+    /// values `> 256` clamped) emits the 6-word Candidate B counter prologue
     /// (`body_offset = TIER0_BODY_OFFSET = 32`) targeting `counts_page_off` and PA-keyed by `gpa0`.
     pub const fn for_runtime(tier0_k: u32, counts_page_off: i32, gpa0: u64) -> Self {
         if tier0_k == 0 || tier0_k == u32::MAX {
@@ -230,7 +230,7 @@ impl EmitConfig {
                 sse_enabled: true,
             }
         } else {
-            let k = if tier0_k > 4096 { 4096 } else { tier0_k };
+            let k = if tier0_k > 256 { 256 } else { tier0_k };
             Self {
                 prologue_words: 6,
                 tier0_k: k,

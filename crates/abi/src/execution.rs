@@ -1121,9 +1121,9 @@ pub mod cache {
             <= META_BYTES
     );
     pub const LOOKUP_VA: u64 = PRIVATE + 0x3800_0000;
-    /// Per-vCPU 64 KiB (`16` pages = `32,768` `u16`s) Tier-0 hotness counter table, mapped EL0 read/write in
+    /// Per-vCPU 32 KiB (`8` pages = `32,768` `u8`s) Tier-0 hotness counter table, mapped EL0 read/write in
     /// `guest_state_alias`'s L3 leaf table around `x28` (keeping `va ± 4096` unmapped) and zeroed on flush.
-    pub const TIER0_COUNTS_PAGES: usize = 16;
+    pub const TIER0_COUNTS_PAGES: usize = 8;
     pub const TIER0_COUNTS_ENTRIES: usize = 1 << 15;
     pub const TIER0_COUNTS_BYTES: usize = TIER0_COUNTS_PAGES * 4096;
     pub const TIER0_COUNTS: usize = (ROOT_CACHE + crate::root_cache::BYTES).next_multiple_of(4096);
@@ -1131,11 +1131,11 @@ pub mod cache {
     pub const TIER0_RINGS: usize = (TIER0_COUNTS + TIER0_COUNTS_BYTES).next_multiple_of(4096);
     pub const LOOKUP_BYTES: usize = (TIER0_RINGS + crate::tier0_rings::BYTES).next_multiple_of(BLOCK);
     const _: () = assert!(TIER0_COUNTS_ENTRIES == 1 << 15);
-    const _: () = assert!(TIER0_COUNTS_ENTRIES * 2 == TIER0_COUNTS_BYTES);
+    const _: () = assert!(TIER0_COUNTS_ENTRIES == TIER0_COUNTS_BYTES);
     /// Signed page offset from `guest_state_va` (`x28`) to page 0 of `TIER0_COUNTS` in the shared L3 leaf table.
     pub const fn tier0_counts_page_off(guest_state_va: u64) -> i32 {
         let leaf_idx = (guest_state_va >> 12) & 511;
-        if leaf_idx <= 494 { 2 } else { -17 }
+        if leaf_idx <= 502 { 2 } else { -9 }
     }
     /// Direct-mapped `TIER0_COUNTS` slot (`0..TIER0_COUNTS_ENTRIES`) keyed by `(gpa0 & !0xfff) | (rip & 0xfff)`.
     pub const fn tier0_count_index(gpa0: u64, rip: u64) -> usize {
@@ -2537,7 +2537,7 @@ pub mod cache {
         pub tier0_test: u32,
         /// EL1 Tier-0 synchronous promotion wait (`debug.translation.tier0_wait`; 0: async, 1: wait at promote). Appended.
         pub tier0_wait: u64,
-        /// Signed page offset (`+2` or `-17`) from `guest_state_va` (`x28`) to `TIER0_COUNTS` page 0. Appended.
+        /// Signed page offset (`+2` or `-9`) from `guest_state_va` (`x28`) to `TIER0_COUNTS` page 0. Appended.
         pub tier0_counts_page_off: i32,
         /// Interrupt shadow bits (`1` = `mov_ss`, `2` = `sti_shadow`) preserved across pre-instruction-0 `svc #PROMOTE`.
         pub shadow_entry_kind: u32,
@@ -9640,14 +9640,14 @@ mod tests {
         assert_eq!(core::mem::align_of::<cache::Block>(), 16);
         // (72 MiB: the lookup area lost the zero-store table, the block index and the private page generations in U1.)
         // (78 MiB: U2 piece L doubled the L1 item arena, to 8 MiB, and added the linear heads.)
-        // (82 MiB: added per-slot non-PCID `root_cache` validation records past `CTLB` and 64 KiB `TIER0_COUNTS`.)
+        // (82 MiB: added per-slot non-PCID `root_cache` validation records past `CTLB` and 32 KiB `TIER0_COUNTS`.)
         assert_eq!(cache::LOOKUP_BYTES, 82 * 1024 * 1024);
         assert_eq!(cache::TIER0_COUNTS % 4096, 0);
-        assert_eq!(cache::TIER0_COUNTS_BYTES, 16 * 4096);
+        assert_eq!(cache::TIER0_COUNTS_BYTES, 8 * 4096);
         assert_eq!(cache::tier0_counts_page_off(GUEST_STATE_VA), 2);
-        assert_eq!(cache::tier0_counts_page_off((GUEST_STATE_VA & !0x1f_f000) | (494 << 12)), 2);
-        assert_eq!(cache::tier0_counts_page_off((GUEST_STATE_VA & !0x1f_f000) | (495 << 12)), -17);
-        assert_eq!(cache::tier0_counts_page_off((GUEST_STATE_VA & !0x1f_f000) | (511 << 12)), -17);
+        assert_eq!(cache::tier0_counts_page_off((GUEST_STATE_VA & !0x1f_f000) | (502 << 12)), 2);
+        assert_eq!(cache::tier0_counts_page_off((GUEST_STATE_VA & !0x1f_f000) | (503 << 12)), -9);
+        assert_eq!(cache::tier0_counts_page_off((GUEST_STATE_VA & !0x1f_f000) | (511 << 12)), -9);
         // Block::body_entry_at across Tier-1, zero-prologue Tier-0, and prologue Tier-0.
         let mut blk: cache::Block = unsafe { core::mem::zeroed() };
         blk.code = 0x4000;

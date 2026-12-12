@@ -8,7 +8,8 @@ use super::liveness::{F_CF, F_OF, F_SF, F_ZF, FlagInfo};
 use super::{BlockHeader, BlockPlan, DecodedInsn, EmitConfig, EmitStop, EmittedBlock, MAX_LINK_POINTS, StopReason};
 use crate::code_object::{
     CLASS_FPR, CLASS_GPR, EFFECTS_NONE, EXT_NONE, INTENT_READ, INTENT_WRITE, NONE32, NO_REG,
-    ORD_PLAIN, RMW_LOAD, RMW_NONE, RMW_STORE, SEG_DS, SEG_SS, Site, WB_NONE, kind,
+    ORD_PLAIN, RMW_LOAD, RMW_NONE, RMW_STORE, SEG_DS, SEG_SS, Site, WB_NONE, WB_POST, WB_PRE,
+    kind,
 };
 use crate::execution::{LinkPoint, RELOC_MOVE, SRA, XMM_VREG, cache::MAX_RELOCS, frame, logical_immediate, svc};
 
@@ -99,17 +100,31 @@ struct ExitStub {
 }
 
 #[derive(Clone, Copy)]
-enum ColdStubKind {
-    Guard,
-    Split,
-    Align,
-}
-
-#[derive(Clone, Copy)]
-struct ColdStub {
-    kind: ColdStubKind,
-    branch_off: u32,
-    site: Site,
+enum ColdStub {
+    Guard {
+        branch_off: u32,
+        site: Site,
+    },
+    Align {
+        branch_off: u32,
+        site: Site,
+    },
+    Split {
+        branch_off: u32,
+        resume_off: u32,
+        base_reg: u8,
+        size: u8,
+        imm: i32,
+        site: Site,
+    },
+    PushRun {
+        branch_off: u32,
+        after_hot_off: u32,
+        len: u8,
+        cf_inv: u8,
+        regs: [u8; 6],
+        guest_offs: [u32; 6],
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -323,15 +338,15 @@ impl<'a> Emitter<'a> {
             if cfg.prologue_words != 6 {
                 return Err(());
             }
-            let k = cfg.tier0_k.clamp(1, 4096).next_power_of_two().min(4096);
+            let k = cfg.tier0_k.clamp(1, 256).next_power_of_two().min(256);
             let idx = crate::execution::cache::tier0_count_index(cfg.gpa0, self.rip);
-            let page = (idx >> 11) as i32;
-            let counter_byte_off = ((idx & 0x7ff) * 2) as u32;
+            let page = (idx >> 12) as i32;
+            let counter_byte_off = (idx & 0xfff) as u32;
             let counter_page_delta = cfg.counts_page_off + page;
             Self::emit_page_delta(&mut self.code, 1, counter_page_delta)?;
-            self.code.ldr_uimm(2, 2, 1, counter_byte_off)?;
+            self.code.ldr_uimm(1, 2, 1, counter_byte_off)?;
             self.code.add_imm(false, 2, 2, 1, false)?;
-            self.code.str_uimm(2, 2, 1, counter_byte_off)?;
+            self.code.str_uimm(1, 2, 1, counter_byte_off)?;
             if k == 1 {
                 self.code.movz(false, 1, 0, 0)?;
             } else {
@@ -345,8 +360,14 @@ impl<'a> Emitter<'a> {
         }
         let body_offset = self.code.offset();
 
+        let mut idx = 0usize;
+        let insn_cap = header.count.min(cfg.max_insns);
         let mut ended_by_insn = false;
-        for idx in 0..header.count {
+        while idx < insn_cap {
+            if let Some(run_len) = self.try_emit_push_run(insns, idx, insn_cap)? {
+                idx += run_len;
+                continue;
+            }
             let dec = &insns[idx];
             let fl = live[idx];
             let next_rip = self
@@ -354,6 +375,7 @@ impl<'a> Emitter<'a> {
                 .wrapping_add(u64::from(dec.guest_offset))
                 .wrapping_add(u64::from(dec.insn.len));
             ended_by_insn = self.emit_insn(&dec.insn, u32::from(dec.guest_offset), next_rip, fl)?;
+            idx += 1;
         }
 
         if !ended_by_insn {
@@ -393,18 +415,138 @@ impl<'a> Emitter<'a> {
             (0, 0)
         };
 
-        // Guard (`brk #1`), split (`brk #2`), and alignment (`brk #4`) stubs in exact queue order -> sites strictly ascending.
+        // Guard (`brk #1`), alignment (`brk #4`), cold-filtered split (`brk #2`), and cold push-run
+        // stubs emitted in exact queue order -> `self.sites` stays strictly ascending.
         for k in 0..self.cold_len {
             // SAFETY: `cold_stubs[..cold_len]` was initialized via `push_cold`.
-            let mut stub = unsafe { self.cold_stubs[k].assume_init_read() };
-            let off = match stub.kind {
-                ColdStubKind::Guard => self.code.brk(1)?,
-                ColdStubKind::Split => self.code.brk(2)?,
-                ColdStubKind::Align => self.code.brk(4)?,
-            };
-            self.code.patch_branch(stub.branch_off, off)?;
-            stub.site.native_offset = off;
-            self.push_site(stub.site)?;
+            let stub = unsafe { self.cold_stubs[k].assume_init_read() };
+            match stub {
+                ColdStub::Guard { branch_off, mut site } => {
+                    let off = self.code.brk(1)?;
+                    self.code.patch_branch(branch_off, off)?;
+                    site.native_offset = off;
+                    self.push_site(site)?;
+                }
+                ColdStub::Align { branch_off, mut site } => {
+                    let off = self.code.brk(4)?;
+                    self.code.patch_branch(branch_off, off)?;
+                    site.native_offset = off;
+                    self.push_site(site)?;
+                }
+                ColdStub::Split {
+                    branch_off,
+                    resume_off,
+                    base_reg,
+                    size,
+                    imm,
+                    mut site,
+                } => {
+                    let cold_entry = self.code.offset();
+                    self.code.patch_branch(branch_off, cold_entry)?;
+                    let split_br = if imm == -i32::from(size) {
+                        self.code.and_imm(false, 0, base_reg, u64::from(size) - 1)?;
+                        self.code.cbnz(false, 0, 0)?
+                    } else if imm == 0 {
+                        self.code.add_imm(true, 0, base_reg, u16::from(size - 1), false)?;
+                        self.code.eor_shifted(true, 0, 0, base_reg, Shift::Lsl, 0)?;
+                        self.code.tbnz(0, 12, 0)?
+                    } else {
+                        if imm > 0 {
+                            self.code.add_imm(true, 0, base_reg, imm as u16, false)?;
+                        } else {
+                            self.code.sub_imm(true, 0, base_reg, (-imm) as u16, false)?;
+                        }
+                        self.code.add_imm(true, 1, 0, u16::from(size - 1), false)?;
+                        self.code.eor_shifted(true, 0, 0, 1, Shift::Lsl, 0)?;
+                        self.code.tbnz(0, 12, 0)?
+                    };
+                    let b_resume = self.code.b(0)?;
+                    self.code.patch_branch(b_resume, resume_off)?;
+                    let split_off = self.code.brk(2)?;
+                    self.code.patch_branch(split_br, split_off)?;
+                    site.native_offset = split_off;
+                    self.push_site(site)?;
+                }
+                ColdStub::PushRun {
+                    branch_off,
+                    after_hot_off,
+                    len,
+                    cf_inv,
+                    regs,
+                    guest_offs,
+                } => {
+                    let cold_entry = self.code.offset();
+                    self.code.patch_branch(branch_off, cold_entry)?;
+                    let mut split_info = [(0u32, 0u32); 6];
+                    let rsp = gpr(4);
+                    for j in 0..usize::from(len) {
+                        self.code.and_imm(false, 0, rsp, 0xff8)?;
+                        let split_br = self.code.cbz(false, 0, 0)?;
+                        let rt = gpr(regs[j]);
+                        let str_off = self.code.str_pre(8, rt, rsp, -8)?;
+                        self.push_site(Site {
+                            native_offset: str_off,
+                            guest_offset: guest_offs[j],
+                            guest_offset2: NONE32,
+                            insn_native_offset: str_off,
+                            imm: -8,
+                            kind: kind::PUSH,
+                            width: 8,
+                            intent: INTENT_WRITE,
+                            rmw: RMW_NONE,
+                            segment: SEG_SS,
+                            base_reg: rsp,
+                            index_reg: NO_REG,
+                            extend: EXT_NONE,
+                            shift: 0,
+                            writeback: WB_PRE,
+                            writeback_delta: -8,
+                            data_reg: [rt, 0],
+                            data_class: CLASS_GPR,
+                            nzcv: 0,
+                            cf_inverted: cf_inv,
+                            flags_written_before: 0,
+                            ordering: ORD_PLAIN,
+                            completed_effects: EFFECTS_NONE,
+                            located: 1,
+                        })?;
+                        split_info[j] = (split_br, str_off);
+                    }
+                    let b_ret = self.code.b(0)?;
+                    self.code.patch_branch(b_ret, after_hot_off)?;
+                    for j in 0..usize::from(len) {
+                        let (split_br, str_off) = split_info[j];
+                        let split_off = self.code.brk(2)?;
+                        self.code.patch_branch(split_br, split_off)?;
+                        self.push_site(Site {
+                            native_offset: split_off,
+                            guest_offset: guest_offs[j],
+                            guest_offset2: str_off,
+                            insn_native_offset: str_off,
+                            imm: -8,
+                            kind: kind::SPLIT,
+                            width: 8,
+                            intent: INTENT_WRITE,
+                            rmw: RMW_NONE,
+                            segment: SEG_SS,
+                            base_reg: rsp,
+                            index_reg: NO_REG,
+                            extend: EXT_NONE,
+                            shift: 0,
+                            writeback: WB_PRE,
+                            writeback_delta: -8,
+                            data_reg: [gpr(regs[j]), 0],
+                            data_class: CLASS_GPR,
+                            nzcv: 0,
+                            cf_inverted: cf_inv,
+                            flags_written_before: 0,
+                            ordering: ORD_PLAIN,
+                            completed_effects: EFFECTS_NONE,
+                            located: 1,
+                        })?;
+                    }
+                }
+            }
         }
 
         Ok(EmittedBlock {
@@ -634,6 +776,33 @@ impl<'a> Emitter<'a> {
         Ok(EaMode::DirectImm { base: reg, imm: 0 })
     }
 
+    /// Chooses direct `[base, #imm]` when legal for stores (allowing `imm == -size` or
+    /// `imm % size == 0` with `imm in -256..4096` when `base` is a guest GPR), else computes EA into `SCR_ADDR`.
+    fn prepare_ea_store(
+        &mut self,
+        i: &Insn,
+        size: u8,
+        next_rip: u64,
+        allow_offset: bool,
+    ) -> Result<EaMode, ()> {
+        if size == 1 {
+            return self.prepare_ea(i, 1, next_rip, allow_offset, allow_offset);
+        }
+        if !matches!(i.seg, Seg::Fs | Seg::Gs) && i.base < 16 && i.index == NONE {
+            let base = gpr(i.base);
+            let sd = i.disp as i64;
+            let sz = i64::from(size);
+            if sd == 0 || (allow_offset && sd % sz == 0 && (-256..4096).contains(&sd)) {
+                return Ok(EaMode::DirectImm {
+                    base,
+                    imm: sd as i32,
+                });
+            }
+        }
+        let reg = self.compute_ea(i, next_rip, 0, true)?;
+        Ok(EaMode::DirectImm { base: reg, imm: 0 })
+    }
+
     /// Chooses `[base, #imm]` with `imm % 16 == 0` when encodable for 16-byte aligned SSE operands,
     /// else computes EA into `SCR_ADDR`.
     fn prepare_ea_aligned16(&mut self, i: &Insn, next_rip: u64) -> Result<EaMode, ()> {
@@ -799,16 +968,48 @@ impl<'a> Emitter<'a> {
         is_fpr: bool,
         emit_split_check: bool,
     ) -> Result<Site, ()> {
+        self.emit_store_ea_inner(
+            ea, rt, size, guest_off, insn_nat_off, insn_cf_inv, site_kind, rmw, segment,
+            guest_offset2, is_fpr, emit_split_check, false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_store_ea_inner(
+        &mut self,
+        ea: EaMode,
+        rt: u8,
+        size: u8,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+        site_kind: u8,
+        rmw: u8,
+        segment: u8,
+        guest_offset2: u32,
+        is_fpr: bool,
+        emit_split_check: bool,
+        pre_index: bool,
+    ) -> Result<Site, ()> {
         let mut split_branch = None;
         let (base_reg, index_reg, shift, imm) = match ea {
             EaMode::DirectImm { base, imm } => {
                 if emit_split_check && size > 1 {
-                    debug_assert_eq!(imm, 0);
+                    debug_assert!(matches!(size, 2 | 4 | 8 | 16));
                     debug_assert!(is_fpr || rt > 1);
-                    self.code
-                        .add_imm(true, 0, base, u16::from(size - 1), false)?;
-                    self.code.eor_shifted(true, 0, 0, base, Shift::Lsl, 0)?;
-                    split_branch = Some(self.code.tbnz(0, 12, 0)?);
+                    debug_assert!(base > 1);
+                    debug_assert!(
+                        imm == -i32::from(size)
+                            || (imm % i32::from(size) == 0 && (-256..4096).contains(&imm))
+                    );
+                    if imm == -i32::from(size) {
+                        self.code
+                            .and_imm(false, 0, base, u64::from(0x1000 - u32::from(size)))?;
+                        split_branch = Some(self.code.cbz(false, 0, 0)?);
+                    } else {
+                        self.code.and_imm(false, 0, base, u64::from(size - 1))?;
+                        split_branch = Some(self.code.cbnz(false, 0, 0)?);
+                    }
                 }
                 (base, NO_REG, 0, imm)
             }
@@ -820,7 +1021,10 @@ impl<'a> Emitter<'a> {
 
         let nat_off = match ea {
             EaMode::DirectImm { base, imm } => {
-                if imm == 0 {
+                if pre_index {
+                    debug_assert!(!is_fpr && size == 8 && imm == -8 && base != rt);
+                    self.code.str_pre(8, rt, base, -8)?
+                } else if imm == 0 {
                     if is_fpr {
                         self.code.str_fp_uimm(size, rt, base, 0)?
                     } else {
@@ -865,8 +1069,8 @@ impl<'a> Emitter<'a> {
             index_reg,
             extend: EXT_NONE,
             shift,
-            writeback: WB_NONE,
-            writeback_delta: 0,
+            writeback: if pre_index { WB_PRE } else { WB_NONE },
+            writeback_delta: if pre_index { -8 } else { 0 },
             data_reg: [rt, 0],
             data_class: if is_fpr { CLASS_FPR } else { CLASS_GPR },
             nzcv: 0,
@@ -882,18 +1086,130 @@ impl<'a> Emitter<'a> {
             let split_site = Site {
                 kind: kind::SPLIT,
                 guest_offset2: nat_off,
-                imm: 0,
                 index_reg: NO_REG,
                 shift: 0,
                 ..site
             };
-            self.push_cold(ColdStub {
-                kind: ColdStubKind::Split,
+            self.push_cold(ColdStub::Split {
                 branch_off: br,
+                resume_off: nat_off,
+                base_reg,
+                size,
+                imm,
                 site: split_site,
             })?;
         }
         Ok(site)
+    }
+
+    fn emit_push64_pre(
+        &mut self,
+        rt: u8,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+    ) -> Result<(), ()> {
+        self.emit_store_ea_inner(
+            EaMode::DirectImm {
+                base: gpr(4),
+                imm: -8,
+            },
+            rt,
+            8,
+            guest_off,
+            insn_nat_off,
+            insn_cf_inv,
+            kind::PUSH,
+            RMW_NONE,
+            SEG_SS,
+            NONE32,
+            false,
+            true,
+            true,
+        )?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    const fn is_push64_gpr(i: &Insn) -> Option<u8> {
+        if matches!(i.op, 0x50..=0x57) && (!i.opsize || i.w()) {
+            let r = i.opreg();
+            if r != 4 {
+                return Some(r);
+            }
+        }
+        None
+    }
+
+    fn try_emit_push_run(
+        &mut self,
+        insns: &[DecodedInsn],
+        idx: usize,
+        limit: usize,
+    ) -> Result<Option<usize>, ()> {
+        let max_k = (limit - idx).min(6);
+        let mut regs = [0u8; 6];
+        let mut guest_offs = [0u32; 6];
+        let mut k = 0usize;
+        while k < max_k {
+            let Some(r) = Self::is_push64_gpr(&insns[idx + k].insn) else {
+                break;
+            };
+            regs[k] = r;
+            guest_offs[k] = u32::from(insns[idx + k].guest_offset);
+            k += 1;
+        }
+        let rem_sites = self.sites.len().saturating_sub(self.sites_len);
+        while k >= 2 && rem_sites < 3 * k + 8 {
+            k -= 1;
+        }
+        if k < 2 || self.cold_len >= MAX_COLD_STUBS {
+            return Ok(None);
+        }
+        let rsp = gpr(4);
+        let cf_inv = self.cf_inv as u8;
+        self.code.and_imm(false, 0, rsp, 7)?;
+        let branch_off = self.code.cbnz(false, 0, 0)?;
+        for j in 0..k {
+            let rt = gpr(regs[j]);
+            let nat_off = self.code.str_pre(8, rt, rsp, -8)?;
+            self.push_site(Site {
+                native_offset: nat_off,
+                guest_offset: guest_offs[j],
+                guest_offset2: NONE32,
+                insn_native_offset: nat_off,
+                imm: -8,
+                kind: kind::PUSH,
+                width: 8,
+                intent: INTENT_WRITE,
+                rmw: RMW_NONE,
+                segment: SEG_SS,
+                base_reg: rsp,
+                index_reg: NO_REG,
+                extend: EXT_NONE,
+                shift: 0,
+                writeback: WB_PRE,
+                writeback_delta: -8,
+                data_reg: [rt, 0],
+                data_class: CLASS_GPR,
+                nzcv: 0,
+                cf_inverted: cf_inv,
+                flags_written_before: 0,
+                ordering: ORD_PLAIN,
+                completed_effects: EFFECTS_NONE,
+                located: 1,
+            })?;
+        }
+        let after_hot_off = self.code.offset();
+        self.push_cold(ColdStub::PushRun {
+            branch_off,
+            after_hot_off,
+            len: k as u8,
+            cf_inv,
+            regs,
+            guest_offs,
+        })?;
+        Ok(Some(k))
     }
 
     const fn completion_load(len: u8, reg: u8, high: bool, dest: u8, width: u8, signed: bool) -> u32 {
@@ -1698,51 +2014,68 @@ impl<'a> Emitter<'a> {
             0x50..=0x57 => {
                 let size = if i.opsize && !i.w() { 2 } else { 8 };
                 let r = i.opreg();
-                let val_reg = self.reg_or_tmp(SCR_T2, r, size, i.rex, false)?;
-                self.code.sub_imm(true, SCR_ADDR, gpr(4), u16::from(size), false)?;
-                let ea = EaMode::DirectImm {
-                    base: SCR_ADDR,
-                    imm: 0,
-                };
-                self.emit_store_ea(
-                    ea,
-                    val_reg,
-                    size,
-                    guest_off,
-                    insn_nat_off,
-                    insn_cf_inv,
-                    kind::PUSH,
-                    RMW_NONE,
-                    SEG_SS,
-                    NONE32,
-                )?;
-                self.code.mov_reg(true, gpr(4), SCR_ADDR)?;
+                if size == 8 && r != 4 {
+                    self.emit_push64_pre(gpr(r), guest_off, insn_nat_off, insn_cf_inv)?;
+                } else {
+                    let val_reg = self.reg_or_tmp(SCR_T2, r, size, i.rex, false)?;
+                    self.code.sub_imm(true, SCR_ADDR, gpr(4), u16::from(size), false)?;
+                    let ea = EaMode::DirectImm {
+                        base: SCR_ADDR,
+                        imm: 0,
+                    };
+                    self.emit_store_ea(
+                        ea,
+                        val_reg,
+                        size,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::PUSH,
+                        RMW_NONE,
+                        SEG_SS,
+                        NONE32,
+                    )?;
+                    self.code.mov_reg(true, gpr(4), SCR_ADDR)?;
+                }
             }
 
             // POP r (58..5F)
             0x58..=0x5f => {
                 let size = if i.opsize && !i.w() { 2 } else { 8 };
                 let r = i.opreg();
-                let ea = EaMode::DirectImm {
-                    base: gpr(4),
-                    imm: 0,
-                };
                 if size == 8 && r != 4 {
-                    self.emit_load_ea(
-                        ea,
-                        gpr(r),
-                        8,
-                        guest_off,
-                        insn_nat_off,
-                        insn_cf_inv,
-                        kind::POP,
-                        INTENT_READ,
-                        RMW_NONE,
-                        SEG_SS,
-                        NONE32,
-                    )?;
-                    self.code.add_imm(true, gpr(4), gpr(4), 8, false)?;
+                    let nat_off = self.code.ldr_post(8, gpr(r), gpr(4), 8)?;
+                    self.push_site(Site {
+                        native_offset: nat_off,
+                        guest_offset: guest_off,
+                        guest_offset2: NONE32,
+                        insn_native_offset: insn_nat_off,
+                        imm: 0,
+                        kind: kind::POP,
+                        width: 8,
+                        intent: INTENT_READ,
+                        rmw: RMW_NONE,
+                        segment: SEG_SS,
+                        base_reg: gpr(4),
+                        index_reg: NO_REG,
+                        extend: EXT_NONE,
+                        shift: 0,
+                        writeback: WB_POST,
+                        writeback_delta: 8,
+                        data_reg: [gpr(r), 0],
+                        data_class: CLASS_GPR,
+                        nzcv: 0,
+                        cf_inverted: insn_cf_inv as u8,
+                        flags_written_before: 0,
+                        ordering: ORD_PLAIN,
+                        completed_effects: EFFECTS_NONE,
+                        located: 1,
+                    })?;
                 } else {
+                    let ea = EaMode::DirectImm {
+                        base: gpr(4),
+                        imm: 0,
+                    };
                     self.emit_load_ea(
                         ea,
                         SCR_T1,
@@ -1773,24 +2106,28 @@ impl<'a> Emitter<'a> {
                     self.code.load_u64(SCR_T2, val)?;
                     SCR_T2
                 };
-                self.code.sub_imm(true, SCR_ADDR, gpr(4), u16::from(size), false)?;
-                let ea = EaMode::DirectImm {
-                    base: SCR_ADDR,
-                    imm: 0,
-                };
-                self.emit_store_ea(
-                    ea,
-                    val_reg,
-                    size,
-                    guest_off,
-                    insn_nat_off,
-                    insn_cf_inv,
-                    kind::PUSH,
-                    RMW_NONE,
-                    SEG_SS,
-                    NONE32,
-                )?;
-                self.code.mov_reg(true, gpr(4), SCR_ADDR)?;
+                if size == 8 {
+                    self.emit_push64_pre(val_reg, guest_off, insn_nat_off, insn_cf_inv)?;
+                } else {
+                    self.code.sub_imm(true, SCR_ADDR, gpr(4), u16::from(size), false)?;
+                    let ea = EaMode::DirectImm {
+                        base: SCR_ADDR,
+                        imm: 0,
+                    };
+                    self.emit_store_ea(
+                        ea,
+                        val_reg,
+                        size,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::PUSH,
+                        RMW_NONE,
+                        SEG_SS,
+                        NONE32,
+                    )?;
+                    self.code.mov_reg(true, gpr(4), SCR_ADDR)?;
+                }
             }
 
             // POP r/m (8F /0)
@@ -1960,8 +2297,7 @@ impl<'a> Emitter<'a> {
                     self.mark_non_relocatable();
                     self.code.load_u64(SCR_T1, target)?;
                     let gbr = self.code.b(0)?;
-                    self.push_cold(ColdStub {
-                        kind: ColdStubKind::Guard,
+                    self.push_cold(ColdStub::Guard {
                         branch_off: gbr,
                         site: self.guard_site(guest_off, insn_nat_off, self.cf_inv, SCR_T1),
                     })?;
@@ -2018,8 +2354,7 @@ impl<'a> Emitter<'a> {
             // MOV r/m, r (88 / 89)
             0x88 | 0x89 => {
                 if i.mem() {
-                    let allow_off = bsize == 1;
-                    let ea = self.prepare_ea(i, bsize, next_rip, allow_off, bsize == 1)?;
+                    let ea = self.prepare_ea_store(i, bsize, next_rip, true)?;
                     let val_reg = self.reg_or_tmp(SCR_T2, i.reg, bsize, i.rex, false)?;
                     let comp = Self::completion_store(i.len, bsize);
                     self.emit_store_ea(
@@ -2272,8 +2607,7 @@ impl<'a> Emitter<'a> {
             0xc6 | 0xc7 => {
                 let val = i.imm & size_mask(bsize);
                 if i.mem() {
-                    let allow_off = bsize == 1;
-                    let ea = self.prepare_ea(i, bsize, next_rip, allow_off, bsize == 1)?;
+                    let ea = self.prepare_ea_store(i, bsize, next_rip, true)?;
                     let rt = if val == 0 {
                         XZR
                     } else {
@@ -2369,32 +2703,14 @@ impl<'a> Emitter<'a> {
                 let target = next_rip.wrapping_add(i.imm);
                 if canonical(target) {
                     self.load_rip_reloc(SCR_T2, next_rip)?;
-                    self.code.sub_imm(true, SCR_ADDR, gpr(4), 8, false)?;
-                    let ea = EaMode::DirectImm {
-                        base: SCR_ADDR,
-                        imm: 0,
-                    };
-                    self.emit_store_ea(
-                        ea,
-                        SCR_T2,
-                        8,
-                        guest_off,
-                        insn_nat_off,
-                        insn_cf_inv,
-                        kind::PUSH,
-                        RMW_NONE,
-                        SEG_SS,
-                        NONE32,
-                    )?;
-                    self.code.mov_reg(true, gpr(4), SCR_ADDR)?;
+                    self.emit_push64_pre(SCR_T2, guest_off, insn_nat_off, insn_cf_inv)?;
                     self.ensure_cf_inverted(true)?;
                     self.emit_link_point(target)?;
                 } else {
                     self.mark_non_relocatable();
                     self.code.load_u64(SCR_T1, target)?;
                     let br = self.code.b(0)?;
-                    self.push_cold(ColdStub {
-                        kind: ColdStubKind::Guard,
+                    self.push_cold(ColdStub::Guard {
                         branch_off: br,
                         site: self.guard_site(guest_off, insn_nat_off, insn_cf_inv, SCR_T1),
                     })?;
@@ -2412,8 +2728,7 @@ impl<'a> Emitter<'a> {
                     self.mark_non_relocatable();
                     self.code.load_u64(SCR_T1, target)?;
                     let br = self.code.b(0)?;
-                    self.push_cold(ColdStub {
-                        kind: ColdStubKind::Guard,
+                    self.push_cold(ColdStub::Guard {
                         branch_off: br,
                         site: self.guard_site(guest_off, insn_nat_off, insn_cf_inv, SCR_T1),
                     })?;
@@ -2725,8 +3040,11 @@ impl<'a> Emitter<'a> {
         }
 
         // Unlocked RMW or CMP [mem], rhs
-        let allow_off = size == 1 || !alu.writes_dst();
-        let ea = self.prepare_ea(i, size, next_rip, allow_off, !alu.writes_dst() || size == 1)?;
+        let ea = if alu.writes_dst() {
+            self.prepare_ea_store(i, size, next_rip, true)?
+        } else {
+            self.prepare_ea(i, size, next_rip, true, true)?
+        };
         let intent = if alu.writes_dst() {
             crate::code_object::INTENT_WRITE
         } else {
@@ -2849,7 +3167,7 @@ impl<'a> Emitter<'a> {
                         located: 1,
                     })?;
                 } else if i.mem() {
-                    let ea = self.prepare_ea(i, size, next_rip, size == 1, size == 1)?;
+                    let ea = self.prepare_ea_store(i, size, next_rip, true)?;
                     self.emit_load_ea(
                         ea,
                         SCR_T1,
@@ -2885,7 +3203,7 @@ impl<'a> Emitter<'a> {
             3 => {
                 // NEG r/m
                 if i.mem() {
-                    let ea = self.prepare_ea(i, size, next_rip, size == 1, size == 1)?;
+                    let ea = self.prepare_ea_store(i, size, next_rip, true)?;
                     self.emit_load_ea(
                         ea,
                         SCR_T1,
@@ -3014,7 +3332,7 @@ impl<'a> Emitter<'a> {
                         self.emit_inc_dec_flags(is_dec, size, SCR_T2, SCR_T1, fl)?;
                     }
                 } else if i.mem() {
-                    let ea = self.prepare_ea(i, size, next_rip, size == 1, size == 1)?;
+                    let ea = self.prepare_ea_store(i, size, next_rip, true)?;
                     self.emit_load_ea(
                         ea,
                         SCR_T1,
@@ -3082,24 +3400,7 @@ impl<'a> Emitter<'a> {
                 self.emit_canonical_guard(SCR_T1, guest_off, insn_nat_off, insn_cf_inv)?;
                 if i.group() == 2 {
                     self.load_rip_reloc(SCR_T2, next_rip)?;
-                    self.code.sub_imm(true, SCR_ADDR, gpr(4), 8, false)?;
-                    let push_ea = EaMode::DirectImm {
-                        base: SCR_ADDR,
-                        imm: 0,
-                    };
-                    self.emit_store_ea(
-                        push_ea,
-                        SCR_T2,
-                        8,
-                        guest_off,
-                        insn_nat_off,
-                        insn_cf_inv,
-                        kind::PUSH,
-                        RMW_NONE,
-                        SEG_SS,
-                        NONE32,
-                    )?;
-                    self.code.mov_reg(true, gpr(4), SCR_ADDR)?;
+                    self.emit_push64_pre(SCR_T2, guest_off, insn_nat_off, insn_cf_inv)?;
                 }
                 self.ensure_cf_inverted(true)?;
                 self.code.mov_reg(true, 0, SCR_T1)?;
@@ -3127,24 +3428,28 @@ impl<'a> Emitter<'a> {
                 } else {
                     self.read_reg(SCR_T2, i.rm, psize, i.rex, false)?;
                 }
-                self.code.sub_imm(true, SCR_ADDR, gpr(4), u16::from(psize), false)?;
-                let push_ea = EaMode::DirectImm {
-                    base: SCR_ADDR,
-                    imm: 0,
-                };
-                self.emit_store_ea(
-                    push_ea,
-                    SCR_T2,
-                    psize,
-                    guest_off,
-                    insn_nat_off,
-                    insn_cf_inv,
-                    kind::PUSH,
-                    RMW_NONE,
-                    SEG_SS,
-                    NONE32,
-                )?;
-                self.code.mov_reg(true, gpr(4), SCR_ADDR)?;
+                if psize == 8 {
+                    self.emit_push64_pre(SCR_T2, guest_off, insn_nat_off, insn_cf_inv)?;
+                } else {
+                    self.code.sub_imm(true, SCR_ADDR, gpr(4), u16::from(psize), false)?;
+                    let push_ea = EaMode::DirectImm {
+                        base: SCR_ADDR,
+                        imm: 0,
+                    };
+                    self.emit_store_ea(
+                        push_ea,
+                        SCR_T2,
+                        psize,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::PUSH,
+                        RMW_NONE,
+                        SEG_SS,
+                        NONE32,
+                    )?;
+                    self.code.mov_reg(true, gpr(4), SCR_ADDR)?;
+                }
                 Ok(false)
             }
             _ => Err(()),
@@ -3161,8 +3466,7 @@ impl<'a> Emitter<'a> {
         self.code.sbfx(true, 0, target_reg, 0, 48)?;
         self.code.eor_shifted(true, 0, 0, target_reg, Shift::Lsl, 0)?;
         let br = self.code.cbnz(true, 0, 0)?;
-        self.push_cold(ColdStub {
-            kind: ColdStubKind::Guard,
+        self.push_cold(ColdStub::Guard {
             branch_off: br,
             site: self.guard_site(guest_off, insn_nat_off, insn_cf_inv, target_reg),
         })
@@ -3433,7 +3737,7 @@ impl<'a> Emitter<'a> {
         // Read destination (memory or register) into SCR_T1 before checking count == 0
         // because RMW memory still faults on read-only/unmapped pages when count == 0.
         let mem_ea = if i.mem() {
-            let ea = self.prepare_ea(i, size, next_rip, size == 1, size == 1)?;
+            let ea = self.prepare_ea_store(i, size, next_rip, !by_cl)?;
             self.emit_load_ea(
                 ea,
                 SCR_T1,
@@ -4168,7 +4472,7 @@ impl<'a> Emitter<'a> {
             }
 
             // Unlocked CMPXCHG [mem], r
-            let ea = self.prepare_ea(i, size, next_rip, size == 1, size == 1)?;
+            let ea = self.prepare_ea_store(i, size, next_rip, true)?;
             self.emit_load_ea(
                 ea,
                 SCR_T1,
@@ -4305,7 +4609,7 @@ impl<'a> Emitter<'a> {
             }
 
             // Unlocked XADD [mem], r
-            let ea = self.prepare_ea(i, size, next_rip, size == 1, size == 1)?;
+            let ea = self.prepare_ea_store(i, size, next_rip, true)?;
             self.emit_load_ea(
                 ea,
                 SCR_T1,
@@ -4494,8 +4798,7 @@ impl<'a> Emitter<'a> {
                         NONE32,
                         true,
                     )?;
-                    self.push_cold(ColdStub {
-                        kind: ColdStubKind::Align,
+                    self.push_cold(ColdStub::Align {
                         branch_off: align_br,
                         site: Site {
                             kind: kind::ALIGN,
@@ -4559,8 +4862,7 @@ impl<'a> Emitter<'a> {
                             true,
                             false,
                         )?;
-                        self.push_cold(ColdStub {
-                            kind: ColdStubKind::Align,
+                        self.push_cold(ColdStub::Align {
                             branch_off: align_br,
                             site: Site {
                                 kind: kind::ALIGN,
@@ -4569,7 +4871,7 @@ impl<'a> Emitter<'a> {
                             },
                         })?;
                     } else {
-                        let ea = self.prepare_ea(i, scalar_bytes, next_rip, false, false)?;
+                        let ea = self.prepare_ea_store(i, scalar_bytes, next_rip, true)?;
                         self.emit_store_ea_raw(
                             ea,
                             src,
@@ -4606,8 +4908,7 @@ impl<'a> Emitter<'a> {
                         NONE32,
                         true,
                     )?;
-                    self.push_cold(ColdStub {
-                        kind: ColdStubKind::Align,
+                    self.push_cold(ColdStub::Align {
                         branch_off: align_br,
                         site: Site {
                             kind: kind::ALIGN,
@@ -4686,7 +4987,7 @@ impl<'a> Emitter<'a> {
                     let size = if i.w() { 8u8 } else { 4u8 };
                     let vs = xmm(i.reg);
                     if i.mem() {
-                        let ea = self.prepare_ea(i, size, next_rip, false, false)?;
+                        let ea = self.prepare_ea_store(i, size, next_rip, true)?;
                         self.emit_store_ea_raw(
                             ea,
                             vs,
@@ -4712,7 +5013,7 @@ impl<'a> Emitter<'a> {
             0x1d6 => {
                 let vs = xmm(i.reg);
                 if i.mem() {
-                    let ea = self.prepare_ea(i, 8, next_rip, false, false)?;
+                    let ea = self.prepare_ea_store(i, 8, next_rip, true)?;
                     self.emit_store_ea_raw(
                         ea,
                         vs,

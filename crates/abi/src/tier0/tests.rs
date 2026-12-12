@@ -364,10 +364,29 @@ fn a64_encodes_instructions_and_atomics() {
         (cb.ld_atomic_al(AtomicOp::Set, 1, 21, 22, 20).unwrap(), 0x38f5_3296),
         (cb.casal(4, 22, 21, 20).unwrap(), 0x88f6_fe95),
         (cb.casal(8, 22, 21, 20).unwrap(), 0xc8f6_fe95),
+        // Pre-index STR & post-index LDR writeback forms (`as -arch arm64` verified).
+        (cb.str_pre(8, 4, 8, -8).unwrap(), 0xf81f_8d04),
+        (cb.str_pre(4, 0, 1, 255).unwrap(), 0xb80f_fc20),
+        (cb.str_pre(2, 2, 31, -256).unwrap(), 0x7810_0fe2),
+        (cb.str_pre(1, 3, 30, 1).unwrap(), 0x3800_1fc3),
+        (cb.ldr_post(8, 4, 8, 8).unwrap(), 0xf840_8504),
+        (cb.ldr_post(4, 0, 1, -256).unwrap(), 0xb850_0420),
+        (cb.ldr_post(2, 2, 31, 255).unwrap(), 0x784f_f7e2),
+        (cb.ldr_post(1, 3, 30, -1).unwrap(), 0x385f_f7c3),
     ];
     for &(off, want) in &ops {
         assert_eq!(cb.word_at(off), Ok(want), "off={off}");
     }
+    assert!(cb.str_pre(16, 0, 1, 0).is_err());
+    assert!(cb.ldr_post(16, 0, 1, 0).is_err());
+    assert!(cb.str_pre(8, 0, 1, -257).is_err());
+    assert!(cb.str_pre(8, 0, 1, 256).is_err());
+    assert!(cb.ldr_post(8, 0, 1, -257).is_err());
+    assert!(cb.ldr_post(8, 0, 1, 256).is_err());
+    assert!(cb.str_pre(8, 32, 1, 0).is_err());
+    assert!(cb.str_pre(8, 0, 32, 0).is_err());
+    assert!(cb.ldr_post(8, 32, 1, 0).is_err());
+    assert!(cb.ldr_post(8, 0, 32, 0).is_err());
 
     // Branch placeholder + patching
     let b_off = cb.b(0).unwrap();
@@ -632,7 +651,7 @@ fn liveness_and_prologue_layout() {
 }
 
 fn check_emitted_invariants(rip: u64, bytes: &[u8], cfg: &EmitConfig) -> EmittedBlock {
-    use crate::code_object::{NONE32, SEG_SS, WB_NONE, completion, kind};
+    use crate::code_object::{NONE32, SEG_SS, WB_NONE, WB_POST, WB_PRE, completion, kind};
     use crate::execution::{DISPATCH_PLACEHOLDER, link_point};
     use crate::pic::svc_slot;
 
@@ -699,7 +718,18 @@ fn check_emitted_invariants(rip: u64, bytes: &[u8], cfg: &EmitConfig) -> Emitted
         assert!(s.native_offset >= e.body_offset && s.native_offset < e.code_len);
         assert!(!e.has_prologue || !(e.promote_stub_off..e.promote_stub_end).contains(&s.native_offset));
         assert_eq!(s.native_offset % 4, 0);
-        assert_eq!(s.writeback, WB_NONE);
+        match s.writeback {
+            WB_NONE => assert_eq!(s.writeback_delta, 0),
+            WB_PRE => {
+                assert!(matches!(s.kind, kind::PUSH | kind::SPLIT));
+                assert_eq!((s.width, s.imm, s.writeback_delta), (8, -8, -8));
+            }
+            WB_POST => {
+                assert_eq!(s.kind, kind::POP);
+                assert_eq!((s.width, s.imm, s.writeback_delta), (8, 0, 8));
+            }
+            other => panic!("unexpected writeback {other} on {s:?}"),
+        }
         assert!(s.segment <= SEG_SS);
         assert_eq!(s.located, 1);
         if let Some(prev) = prev_nat {
@@ -719,6 +749,9 @@ fn check_emitted_invariants(rip: u64, bytes: &[u8], cfg: &EmitConfig) -> Emitted
                 assert_eq!(store.width, s.width);
                 assert_eq!(store.data_reg[0], s.data_reg[0]);
                 assert_eq!(store.data_class, s.data_class);
+                assert_eq!(store.writeback, s.writeback);
+                assert_eq!(store.writeback_delta, s.writeback_delta);
+                assert_eq!(store.imm, s.imm);
             }
             kind::ALIGN => {
                 assert_eq!(word_at(u64::from(s.native_offset)), 0xd420_0080);
@@ -1787,8 +1820,9 @@ mod arm64_exec {
         let psite = b_push_split.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
         assert_eq!(psite.kind, kind::SPLIT);
         assert_eq!(psite.segment, SEG_SS);
+        assert_eq!((psite.writeback, psite.writeback_delta, psite.imm), (crate::code_object::WB_PRE, -8, -8));
         assert_eq!(st.gpr[4], rsp_page, "RSP must not be committed before split store completes");
-        assert_eq!(st.read_a64_reg(psite.base_reg), rsp_page - 8);
+        assert_eq!(st.read_a64_reg(psite.base_reg).wrapping_add(psite.imm as i64 as u64), rsp_page - 8);
         assert_eq!(st.read_a64_reg(psite.data_reg[0]), 0xcafe_babe_dead_beef);
 
         // Non-canonical RET: stack top has non-canonical 0x0000_8000_0000_0000 -> GUARD traps BEFORE RSP+=8!
@@ -2115,13 +2149,13 @@ mod arm64_exec {
     #[test]
     fn exec_counter_prologue_triggers_and_preserves_flags() {
         use crate::execution::cache;
-        // Verify EmitConfig::for_runtime layouts (0 / u32::MAX vs clamped 1..=4096) and PA-keyed `tier0_count_index`.
+        // Verify EmitConfig::for_runtime layouts (0 / u32::MAX vs clamped 1..=256) and PA-keyed `tier0_count_index`.
         assert_eq!(EmitConfig::for_runtime(0, 2, 0).prologue_words, 0);
-        assert_eq!(EmitConfig::for_runtime(u32::MAX, -17, 0).prologue_words, 0);
-        let clamped = EmitConfig::for_runtime(9999, -17, 0x1234_5000);
+        assert_eq!(EmitConfig::for_runtime(u32::MAX, -9, 0).prologue_words, 0);
+        let clamped = EmitConfig::for_runtime(9999, -9, 0x1234_5000);
         assert_eq!(
             (clamped.prologue_words, clamped.tier0_k, clamped.counts_page_off, clamped.gpa0),
-            (6, 4096, -17, 0x1234_5000)
+            (6, 256, -9, 0x1234_5000)
         );
         let idx_aslr_a = cache::tier0_count_index(0x10_4000, 0x7ff0_1234_5678);
         let idx_aslr_b = cache::tier0_count_index(0x10_4000, 0xffff_8880_0000_0678);
@@ -2139,9 +2173,9 @@ mod arm64_exec {
 
         let cfg_pos_1 = EmitConfig::for_runtime(1, 2, gpa_pos);
         let cfg_pos_4 = EmitConfig::for_runtime(4, 2, gpa_pos);
-        let cfg_neg_4 = EmitConfig::for_runtime(4, -17, gpa_neg);
+        let cfg_neg_4 = EmitConfig::for_runtime(4, -9, gpa_neg);
         let cfg_pos_5_pow2 = EmitConfig::for_runtime(5, 2, gpa_pos + 0x1000);
-        let cfg_pos_512 = EmitConfig::for_runtime(512, 2, gpa_pos + 0x2000);
+        let cfg_pos_256 = EmitConfig::for_runtime(256, 2, gpa_pos + 0x2000);
 
         // Colliding slot blocks: same (gpa0, rip & 0xfff) under two different VAs share a TIER0_COUNTS slot.
         let gpa_col = 0x30_0000u64;
@@ -2150,8 +2184,8 @@ mod arm64_exec {
         assert_eq!(cache::tier0_count_index(gpa_col, rip_col_a), cache::tier0_count_index(gpa_col, rip_col_b));
         let cfg_col = EmitConfig::for_runtime(4, 2, gpa_col);
 
-        // Structural checks for both +2 and -17 counter prologues.
-        for (rip, cfg) in [(rip_pos, cfg_pos_512), (rip_neg, cfg_neg_4)] {
+        // Structural checks for both +2 and -9 counter prologues.
+        for (rip, cfg) in [(rip_pos, cfg_pos_256), (rip_neg, cfg_neg_4)] {
             let e = check_emitted_invariants(rip, &guest, &cfg);
             assert!(e.has_prologue);
             assert_eq!(e.body_offset, TIER0_BODY_OFFSET);
@@ -2163,37 +2197,36 @@ mod arm64_exec {
         let b_pos_4 = arena.stage(rip_pos, &guest, &cfg_pos_4);
         let b_neg_4 = arena.stage(rip_neg, &guest, &cfg_neg_4);
         let b_pos_5_pow2 = arena.stage(rip_pos, &guest, &cfg_pos_5_pow2);
-        let b_pos_512 = arena.stage(rip_pos, &guest, &cfg_pos_512);
+        let b_pos_256 = arena.stage(rip_pos, &guest, &cfg_pos_256);
         let b_col_a = arena.stage(rip_col_a, &guest, &cfg_col);
         let b_col_b = arena.stage(rip_col_b, &guest, &cfg_col);
         arena.seal();
 
-        // 40-page page-aligned backing: page 20 is fake x28; pages 22..38 (+2..+17) and 3..19 (-17..-2)
-        // serve TIER0_COUNTS, while pages 19 (x28 - 4096) and 21 (x28 + 4096) stay untouched guards.
-        let layout = std::alloc::Layout::from_size_align(40 * 4096, 4096).unwrap();
+        // 32-page page-aligned backing: page 16 is fake x28; pages 18..26 (+2..+9) and 7..15 (-9..-2)
+        // serve TIER0_COUNTS, while pages 15 (x28 - 4096) and 17 (x28 + 4096) stay untouched guards.
+        let layout = std::alloc::Layout::from_size_align(32 * 4096, 4096).unwrap();
         let raw = unsafe { std::alloc::alloc_zeroed(layout) };
         assert!(!raw.is_null());
-        let backing = unsafe { core::slice::from_raw_parts_mut(raw, 40 * 4096) };
-        let frame_base = unsafe { raw.add(20 * 4096) } as u64;
+        let backing = unsafe { core::slice::from_raw_parts_mut(raw, 32 * 4096) };
+        let frame_base = unsafe { raw.add(16 * 4096) } as u64;
 
         let counter_off = |base_off: i32, gpa0: u64, rip: u64| -> usize {
             let idx = cache::tier0_count_index(gpa0, rip);
-            let page = (20 + base_off + (idx >> 11) as i32) as usize;
-            page * 4096 + (idx & 0x7ff) * 2
+            let page = (16 + base_off + (idx >> 12) as i32) as usize;
+            page * 4096 + (idx & 0xfff)
         };
-        let read_counter = |buf: &[u8], base_off: i32, gpa0: u64, rip: u64| -> u16 {
-            let off = counter_off(base_off, gpa0, rip);
-            u16::from_le_bytes([buf[off], buf[off + 1]])
+        let read_counter = |buf: &[u8], base_off: i32, gpa0: u64, rip: u64| -> u8 {
+            buf[counter_off(base_off, gpa0, rip)]
         };
         let guard_bytes_zero = |buf: &[u8]| -> bool {
-            buf[19 * 4096..20 * 4096].iter().all(|&b| b == 0)
-                && buf[21 * 4096..22 * 4096].iter().all(|&b| b == 0)
+            buf[15 * 4096..16 * 4096].iter().all(|&b| b == 0)
+                && buf[17 * 4096..18 * 4096].iter().all(|&b| b == 0)
         };
 
-        // 1. K = 1 (`movz w1, #0`) with base_off = +2 triggers on every hit (`1, 2, 3`), without any `0x8000` latch.
+        // 1. K = 1 (`movz w1, #0`) with base_off = +2 triggers on every hit (`1, 2, 3`).
         let mut fb = [0u8; 0x500];
         let flags_in = 2 | CF | PF | AF | SF | OF;
-        for run in 1..=5u16 {
+        for run in 1..=5u8 {
             let mut st = init_state_with_flags(flags_in, &mut fb);
             st.frame_ptr = frame_base;
             st.gpr[0] = 0x10;
@@ -2206,10 +2239,10 @@ mod arm64_exec {
         }
         assert!(guard_bytes_zero(backing));
 
-        // 2. Periodic K = 4 (`and_imm w1, w2, #3`) with base_off = +2 and -17 triggers cleanly on multiples of 4 (`4, 8, 12`).
+        // 2. Periodic K = 4 (`and_imm w1, w2, #3`) with base_off = +2 and -9 triggers cleanly on multiples of 4 (`4, 8, 12`).
         backing.fill(0);
-        for (blk, gpa0, rip, base_off) in [(&b_pos_4, gpa_pos, rip_pos, 2i32), (&b_neg_4, gpa_neg, rip_neg, -17i32)] {
-            for run in 1..=12u16 {
+        for (blk, gpa0, rip, base_off) in [(&b_pos_4, gpa_pos, rip_pos, 2i32), (&b_neg_4, gpa_neg, rip_neg, -9i32)] {
+            for run in 1..=12u8 {
                 let mut st = init_state_with_flags(flags_in, &mut fb);
                 st.frame_ptr = frame_base;
                 st.gpr[0] = 7;
@@ -2230,7 +2263,7 @@ mod arm64_exec {
 
         // 3. Non-power-of-two `tier0_k = 5` rounds up to periodic power of two `8` (`triggers at 8, 16`).
         backing.fill(0);
-        for run in 1..=16u16 {
+        for run in 1..=16u8 {
             let mut st = init_state_with_flags(flags_in, &mut fb);
             st.frame_ptr = frame_base;
             st.gpr[0] = 1;
@@ -2243,9 +2276,9 @@ mod arm64_exec {
             }
         }
 
-        // 4. Colliding slot recovery: after `b_col_a` triggers at 4 and wraps past 0x7fff, `b_col_b` still triggers every 4 hits.
+        // 4. Colliding slot recovery + u8 wraparound (`0xfe -> 0xff -> 0x00 -> 0x04`): `b_col_b` triggers every 4 hits.
         backing.fill(0);
-        for run in 1..=4u16 {
+        for run in 1..=4u8 {
             let mut st = init_state_with_flags(flags_in, &mut fb);
             st.frame_ptr = frame_base;
             st.gpr[0] = 3;
@@ -2258,7 +2291,7 @@ mod arm64_exec {
             }
         }
         let mut triggers_b = Vec::new();
-        for hit in 1..=8u16 {
+        for hit in 1..=8u8 {
             let mut st = init_state_with_flags(flags_in, &mut fb);
             st.frame_ptr = frame_base;
             st.gpr[0] = 5;
@@ -2271,11 +2304,11 @@ mod arm64_exec {
             }
         }
         assert_eq!(triggers_b, [4, 8], "colliding block must still trigger periodically every K=4 hits");
-        // Seed slot at 0x7ffe (crossing 0x8000) and verify triggering still fires at 0x8000 and 0x8004!
+        // Seed u8 slot at 0xfe (crossing 0xff -> 0x00) and verify triggering at 2 (`0x100 & 3 == 0`) and 6 (`0x04 & 3 == 0`).
         let col_off = counter_off(2, gpa_col, rip_col_b);
-        backing[col_off..col_off + 2].copy_from_slice(&0x7ffeu16.to_le_bytes());
+        backing[col_off] = 0xfe;
         let mut wrap_triggers = Vec::new();
-        for hit in 1..=7u16 {
+        for hit in 1..=7u8 {
             let mut st = init_state_with_flags(flags_in, &mut fb);
             st.frame_ptr = frame_base;
             st.gpr[0] = 5;
@@ -2285,24 +2318,25 @@ mod arm64_exec {
                 wrap_triggers.push(hit);
             }
         }
-        assert_eq!(wrap_triggers, [2, 6], "counter >= 0x8000 must not poison periodic triggering");
+        assert_eq!(wrap_triggers, [2, 6], "u8 counter wraparound past 0xff must stay periodic");
 
-        // 5. K = 512 exact periodic trigger on invocations 512 and 1024 without latching `0x8000`.
+        // 5. K = 256 exact periodic trigger on invocations 256 and 512 (wrapping u8 0xff -> 0x00 cleanly).
         backing.fill(0);
-        for run in 1..=1030u16 {
+        for run in 1..=514u16 {
             let mut st = init_state_with_flags(2 | CF | ZF, &mut fb);
             st.frame_ptr = frame_base;
             st.gpr[0] = 100;
             st.gpr[1] = 23;
-            arena.run_from_entry(&b_pos_512, &mut st);
-            if run % 512 == 0 {
+            arena.run_from_entry(&b_pos_256, &mut st);
+            if run % 256 == 0 {
                 assert_eq!(st.exit_tag, TAG_PROMOTE);
                 assert_eq!(st.gpr[0], 100);
                 assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC, CF | ZF);
-                assert_eq!(read_counter(backing, 2, gpa_pos + 0x2000, rip_pos), run);
+                assert_eq!(read_counter(backing, 2, gpa_pos + 0x2000, rip_pos), 0);
             } else {
                 assert_eq!(st.exit_tag, 0);
                 assert_eq!(st.gpr[0], 123);
+                assert_eq!(read_counter(backing, 2, gpa_pos + 0x2000, rip_pos), (run & 0xff) as u8);
             }
         }
         assert!(guard_bytes_zero(backing));
@@ -2614,6 +2648,259 @@ mod arm64_exec {
             assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC_FLAGS, want_flags, "rcx={rcx_val:#x}");
         }
     }
+
+    #[test]
+    fn exec_split_store_cold_filter_and_push_run_coalescing() {
+        use crate::code_object::{SEG_DS, SEG_SS, WB_POST, WB_PRE, kind};
+
+        let mut ram = HostRam::new(DATA, 16 * 1024);
+        let mut arena = ExecArena::new(64 * 1024);
+        let cfg = EmitConfig::EL1;
+
+        // 1. Case A (`imm = -8` and `imm = -16`) & Case B (`imm = 0`, `imm = +16`, `imm = -16`) split stores.
+        let b_case_a = arena.stage(CODE, &[0x48, 0x89, 0x45, 0xf8], &cfg); // mov [rbp - 8], rax
+        let b_case_a_vec = arena.stage(CODE, &[0x0f, 0x11, 0x45, 0xf0], &cfg); // movups [rbp - 16], xmm0
+        let b_case_b_zero = arena.stage(CODE, &[0x48, 0x89, 0x03], &cfg); // mov [rbx], rax
+        let b_case_b_pos = arena.stage(CODE, &[0x48, 0x89, 0x43, 0x10], &cfg); // mov [rbx + 16], rax
+        let b_case_b_neg = arena.stage(CODE, &[0x48, 0x89, 0x43, 0xf0], &cfg); // mov [rbx - 16], rax (size 8, imm -16)
+
+        // 2. Coalesced PUSH-run (4 pushes: rbx, r12, r13, rbp) followed by add rax, 1 + 4 POPs.
+        let b_push_run = arena.stage(
+            CODE,
+            &[
+                0x53,       // push rbx
+                0x41, 0x54, // push r12
+                0x41, 0x55, // push r13
+                0x55,       // push rbp
+                0x48, 0x83, 0xc0, 0x01, // add rax, 1 (after_hot_run target!)
+            ],
+            &cfg,
+        );
+        let b_pop_run = arena.stage(
+            CODE,
+            &[
+                0x5d,       // pop rbp
+                0x41, 0x5d, // pop r13
+                0x41, 0x5c, // pop r12
+                0x5b,       // pop rbx
+            ],
+            &cfg,
+        );
+        // 3. CALL rel32 & CALL rax using WB_PRE (`str_pre`)
+        let b_call_rel = arena.stage(CODE, &[0xe8, 0x20, 0x00, 0x00, 0x00], &cfg);
+        let b_call_reg = arena.stage(CODE, &[0xff, 0xd0], &cfg);
+
+        arena.seal();
+        let mut fb = [0u8; 0x500];
+        let page1 = (ram.va(0x1000) + 0xfff) & !0xfff;
+        let page1_off = (page1 - ram.va(0)) as usize;
+
+        // Test Case A (`mov [rbp - 8], rax`):
+        // - rbp == page1 (off == 0) -> triggers hot cbz to cold, cold `and w0, w_rbp, #7` == 0 -> `b resume_store` -> completes natively!
+        let mut st = init_state_with_flags(2 | ARITHMETIC_FLAGS, &mut fb);
+        st.gpr[0] = 0x1122_3344_5566_7788;
+        st.gpr[5] = page1;
+        arena.run(&b_case_a, &mut st);
+        assert_eq!(st.exit_tag, 0, "rbp & 0xfff == 0 must NOT false-trap in Case A");
+        assert_eq!(ram.read_u64(page1_off - 8), 0x1122_3344_5566_7788);
+        assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC_FLAGS, ARITHMETIC_FLAGS);
+
+        // - rbp == page1 + 4 -> real split!
+        let mut st = init_state_with_flags(2 | CF, &mut fb);
+        st.gpr[0] = 0xdead_beef_cafe_babe;
+        st.gpr[5] = page1 + 4;
+        arena.run(&b_case_a, &mut st);
+        assert!(st.exit_tag >= TAG_SITE_BASE);
+        let s = b_case_a.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+        assert_eq!((s.kind, s.width, s.imm, s.segment), (kind::SPLIT, 8, -8, SEG_SS));
+        assert_eq!(st.read_a64_reg(s.base_reg), page1 + 4);
+        assert_eq!(st.read_a64_reg(s.data_reg[0]), 0xdead_beef_cafe_babe);
+
+        // Test Case A vector (`movups [rbp - 16], xmm0`):
+        // - rbp == page1 (off == 0) -> completes natively via `b resume_store`!
+        let mut st = init_state_with_flags(2, &mut fb);
+        st.gpr[5] = page1;
+        st.xmm[0] = [0x0102_0304_0506_0708, 0x1112_1314_1516_1718];
+        arena.run(&b_case_a_vec, &mut st);
+        assert_eq!(st.exit_tag, 0);
+        assert_eq!(ram.read_u64(page1_off - 16), 0x0102_0304_0506_0708);
+        assert_eq!(ram.read_u64(page1_off - 8), 0x1112_1314_1516_1718);
+        // - rbp == page1 + 8 -> real split!
+        let mut st = init_state_with_flags(2, &mut fb);
+        st.gpr[5] = page1 + 8;
+        arena.run(&b_case_a_vec, &mut st);
+        assert!(st.exit_tag >= TAG_SITE_BASE);
+        let sv = b_case_a_vec.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+        assert_eq!((sv.kind, sv.width, sv.imm), (kind::SPLIT, 16, -16));
+
+        // Test Case B (`mov [rbx], rax`, `mov [rbx + 16], rax`, `mov [rbx - 16], rax`):
+        // Unaligned non-crossing (`page1 + 0x103`) -> cold filter returns via `b resume_store`!
+        for (blk, disp) in [(&b_case_b_zero, 0isize), (&b_case_b_pos, 16), (&b_case_b_neg, -16)] {
+            let mut st = init_state_with_flags(2 | ZF | OF, &mut fb);
+            st.gpr[0] = 0xfeed_face_1234_5678u64.wrapping_add(disp as u64);
+            st.gpr[3] = page1 + 0x103;
+            arena.run(blk, &mut st);
+            assert_eq!(st.exit_tag, 0, "unaligned intra-page store (disp={disp}) must return natively");
+            assert_eq!(ram.read_u64((page1_off as isize + 0x103 + disp) as usize), st.gpr[0]);
+            assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC_FLAGS, ZF | OF);
+
+            // Real split when `[rbx + disp]` crosses `page1 + 0x1000` (e.g. `rbx + disp == page1 + 0xffc`).
+            let rbx_split = ((page1 as isize) + 0xffc - disp) as u64;
+            let mut st = init_state_with_flags(2, &mut fb);
+            st.gpr[0] = 0x9988_7766_5544_3322;
+            st.gpr[3] = rbx_split;
+            arena.run(blk, &mut st);
+            assert!(st.exit_tag >= TAG_SITE_BASE, "disp={disp} must trap on real page crossing");
+            let sb = blk.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+            assert_eq!((sb.kind, sb.width, sb.imm, sb.segment), (kind::SPLIT, 8, disp as i32, SEG_DS));
+            assert_eq!(st.read_a64_reg(sb.base_reg), rbx_split);
+        }
+
+        // Test Coalesced PUSH-run + POP post-index:
+        // (a) Aligned RSP (hot path) + POP round-trip
+        let mut st = init_state_with_flags(2 | CF | PF | AF | ZF | SF | OF, &mut fb);
+        st.gpr[4] = page1 + 0x400;
+        st.gpr[3] = 0x1111;
+        st.gpr[12] = 0x2222;
+        st.gpr[13] = 0x3333;
+        st.gpr[5] = 0x4444;
+        st.gpr[0] = 10;
+        arena.run(&b_push_run, &mut st);
+        assert_eq!(st.exit_tag, 0);
+        assert_eq!(st.gpr[4], page1 + 0x3e0);
+        assert_eq!(st.gpr[0], 11);
+        assert_eq!(ram.read_u64(page1_off + 0x3f8), 0x1111);
+        assert_eq!(ram.read_u64(page1_off + 0x3f0), 0x2222);
+        assert_eq!(ram.read_u64(page1_off + 0x3e8), 0x3333);
+        assert_eq!(ram.read_u64(page1_off + 0x3e0), 0x4444);
+
+        st.gpr[3] = 0;
+        st.gpr[12] = 0;
+        st.gpr[13] = 0;
+        st.gpr[5] = 0;
+        arena.run(&b_pop_run, &mut st);
+        assert_eq!(st.exit_tag, 0);
+        assert_eq!((st.gpr[3], st.gpr[12], st.gpr[13], st.gpr[5], st.gpr[4]), (0x1111, 0x2222, 0x3333, 0x4444, page1 + 0x400));
+        assert_eq!(b_pop_run.sites.len(), 4);
+        for ps in &b_pop_run.sites {
+            assert_eq!((ps.kind, ps.writeback, ps.writeback_delta, ps.imm), (kind::POP, WB_POST, 8, 0));
+        }
+
+        // (b) Misaligned RSP non-crossing (cold_run completes all 4 pushes and resumes at `add rax, 1`!)
+        let mut st = init_state_with_flags(2 | CF | OF, &mut fb);
+        st.gpr[4] = page1 + 0x403;
+        st.gpr[3] = 0xaaaa;
+        st.gpr[12] = 0xbbbb;
+        st.gpr[13] = 0xcccc;
+        st.gpr[5] = 0xdddd;
+        st.gpr[0] = 99;
+        arena.run(&b_push_run, &mut st);
+        assert_eq!(st.exit_tag, 0);
+        assert_eq!((st.gpr[4], st.gpr[0]), (page1 + 0x3e3, 100));
+        assert_eq!(ram.read_u64(page1_off + 0x3fb), 0xaaaa);
+        assert_eq!(ram.read_u64(page1_off + 0x3f3), 0xbbbb);
+        assert_eq!(ram.read_u64(page1_off + 0x3eb), 0xcccc);
+        assert_eq!(ram.read_u64(page1_off + 0x3e3), 0xdddd);
+
+        // (c) Misaligned RSP crossing mid-run: RSP = page1 + 12 -> push 0 (`rbx` -> +4..+12) commits,
+        // push 1 (`r12` -> -4..+4) crosses page1 boundary and traps at `split_1` BEFORE modifying RSP!
+        let mut st = init_state_with_flags(2, &mut fb);
+        st.gpr[4] = page1 + 12;
+        st.gpr[3] = 0x1010_2020_3030_4040;
+        st.gpr[12] = 0x5050_6060_7070_8080;
+        arena.run(&b_push_run, &mut st);
+        assert!(st.exit_tag >= TAG_SITE_BASE);
+        let ps1 = b_push_run.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+        assert_eq!((ps1.kind, ps1.writeback, ps1.writeback_delta, ps1.imm), (kind::SPLIT, WB_PRE, -8, -8));
+        assert_eq!(ps1.guest_offset, 1, "must report push #1's exact guest_offset");
+        assert_eq!(st.gpr[4], page1 + 4, "push #0 committed, push #1 did NOT decrement RSP yet");
+        assert_eq!(ram.read_u64(page1_off + 4), 0x1010_2020_3030_4040);
+        assert_eq!(st.read_a64_reg(ps1.data_reg[0]), 0x5050_6060_7070_8080);
+
+        // Test CALL rel32 & CALL rax WB_PRE (`str_pre`): aligned completes, crossing traps at SPLIT before RSP -= 8!
+        let mut st = init_state_with_flags(2, &mut fb);
+        st.gpr[4] = page1 + 0x200;
+        arena.run(&b_call_rel, &mut st);
+        assert_eq!((st.exit_tag, st.exit_rip, st.gpr[4]), (0, CODE + 5 + 0x20, page1 + 0x1f8));
+        assert_eq!(ram.read_u64(page1_off + 0x1f8), CODE + 5);
+
+        let mut st = init_state_with_flags(2, &mut fb);
+        st.gpr[4] = page1 + 4;
+        st.gpr[0] = CODE + 0x100;
+        arena.run(&b_call_reg, &mut st);
+        assert!(st.exit_tag >= TAG_SITE_BASE);
+        let cs = b_call_reg.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+        assert_eq!((cs.kind, cs.writeback, cs.writeback_delta, cs.imm), (kind::SPLIT, WB_PRE, -8, -8));
+        assert_eq!(st.gpr[4], page1 + 4);
+    }
+}
+
+#[test]
+fn emit_split_store_and_push_run_site_invariants() {
+    use crate::code_object::{WB_NONE, WB_POST, WB_PRE, kind};
+
+    let cfg = EmitConfig::EL1;
+    let mut code = [0u8; 8192];
+    let mut sites = [unsafe { core::mem::zeroed() }; MAX_SITES];
+    let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
+
+    // 1. 7 consecutive 64-bit PUSHes: coalesced into run of 6 + single PUSH (6*3 + 1*2 = 20 sites).
+    let seven_pushes = [0x50, 0x53, 0x51, 0x52, 0x41, 0x54, 0x41, 0x55, 0x56];
+    let e7 = compile_block(CODE, &seven_pushes, &cfg, &mut code, &mut sites, &mut links).unwrap();
+    let s7 = &sites[..e7.sites_len];
+    assert_eq!(s7.len(), 6 * 3 + 2);
+    assert_eq!(s7.iter().filter(|s| s.kind == kind::PUSH).count(), 6 + 1 + 6);
+    assert_eq!(s7.iter().filter(|s| s.kind == kind::SPLIT).count(), 6 + 1);
+    assert!(s7.iter().all(|s| s.writeback == WB_PRE && s.writeback_delta == -8 && s.imm == -8));
+    check_emitted_invariants(CODE, &seven_pushes, &cfg);
+
+    // 2. PUSH RSP (`0x54`) & 16-bit PUSH (`66 50`) break a run cleanly without WB_PRE.
+    let mixed_pushes = [0x53, 0x55, 0x54, 0x66, 0x50, 0x56, 0x57];
+    check_emitted_invariants(CODE, &mixed_pushes, &cfg);
+    let e_mix = compile_block(CODE, &mixed_pushes, &cfg, &mut code, &mut sites, &mut links).unwrap();
+    let push_sites: Vec<_> = sites[..e_mix.sites_len].iter().filter(|s| s.kind == kind::PUSH).collect();
+    assert_eq!(push_sites.len(), 10);
+    assert_eq!(push_sites.iter().filter(|s| s.writeback == WB_NONE).count(), 2);
+    assert_eq!(push_sites.iter().filter(|s| s.writeback == WB_PRE).count(), 8);
+
+    // 3. POP r (`r != 4`) uses WB_POST; POP RSP (`0x5c`) and 16-bit POP (`66 58`) stay WB_NONE.
+    let pops = [0x58, 0x5c, 0x66, 0x5b, 0x41, 0x5f];
+    check_emitted_invariants(CODE, &pops, &cfg);
+    let e_pops = compile_block(CODE, &pops, &cfg, &mut code, &mut sites, &mut links).unwrap();
+    let pop_sites = &sites[..e_pops.sites_len];
+    assert_eq!(pop_sites.len(), 4);
+    assert_eq!((pop_sites[0].writeback, pop_sites[0].writeback_delta), (WB_POST, 8));
+    assert_eq!((pop_sites[1].writeback, pop_sites[1].writeback_delta), (WB_NONE, 0));
+    assert_eq!((pop_sites[2].writeback, pop_sites[2].writeback_delta), (WB_NONE, 0));
+    assert_eq!((pop_sites[3].writeback, pop_sites[3].writeback_delta), (WB_POST, 8));
+
+    // 4. Multi-byte stores (`size = 2, 4, 8, 16`) with Case A (`-size`), Case B (`0`, `+offset`, `-offset`).
+    let stores: &[&[u8]] = &[
+        &[0x66, 0x89, 0x43, 0xfe], // mov [rbx - 2], ax (Case A, size=2)
+        &[0x89, 0x43, 0xfc],       // mov [rbx - 4], eax (Case A, size=4)
+        &[0x48, 0x89, 0x43, 0xf8], // mov [rbx - 8], rax (Case A, size=8)
+        &[0x0f, 0x11, 0x43, 0xf0], // movups [rbx - 16], xmm0 (Case A, size=16)
+        &[0x48, 0x89, 0x43, 0x18], // mov [rbx + 0x18], rax (Case B, imm=24)
+        &[0x48, 0x89, 0x43, 0xf0], // mov [rbx - 16], rax (Case B, imm=-16)
+        &[0x0f, 0x11, 0x43, 0x20], // movups [rbx + 0x20], xmm0 (Case B, imm=32)
+    ];
+    for &seq in stores {
+        check_emitted_invariants(CODE, seq, &cfg);
+    }
+
+    // 5. `max_insns` truncation mid-run and tight `sites` buffer fallback still emit valid ascending sites.
+    let mut cfg_trunc = EmitConfig::EL1;
+    cfg_trunc.max_insns = 3;
+    check_emitted_invariants(CODE, &seven_pushes, &cfg_trunc);
+    let mut small_sites = [unsafe { core::mem::zeroed() }; 12];
+    let e_small = compile_block(CODE, &seven_pushes[..5], &cfg, &mut code, &mut small_sites, &mut links).unwrap();
+    let mut prev = None;
+    for s in &small_sites[..e_small.sites_len] {
+        if let Some(p) = prev {
+            assert!(s.native_offset > p);
+        }
+        prev = Some(s.native_offset);
+    }
 }
 
 #[test]
@@ -2642,7 +2929,7 @@ fn tier0_footprint_sample() {
     }
     let avg = f64::from(total) / sample.len() as f64;
     std::eprintln!("FOOTPRINT total={total} B, avg={avg:.2} B/block");
-    assert!(total <= 1268, "footprint regressed above 1268 B (was 1356 B before Batch 2B): {total}");
+    assert!(total <= 1288, "footprint regressed above 1288 B: {total}");
 }
 
 #[test]
