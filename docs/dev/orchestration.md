@@ -26,7 +26,8 @@ The owner's standing brief, which they no longer repeat at each goal:
 
 1. Read the plan and this page. A goal without a plan gets one first, reviewed ([workflow](workflow.md#reviews)),
    unless it is an experiment that the plan would only guess at.
-2. Create the goal's **state file** under `.natemu/` (not committed), or read it if it exists: the goal and how it is
+2. Create the goal's **state file** under the main checkout's `.natemu/` (not committed, so worktrees have none of
+   their own), or read it if it exists: the goal and how it is
    measured, the branch it lands on, the machines in use (hosts and roles, as the goal or the owner names them), who
    does what (agent, model, machine, checkout, command, done when), results with the case and machine behind each
    number, and open decisions. Keep it current. Whenever the session is resumed or its history summarized, read the plan
@@ -44,7 +45,8 @@ Check when work is running, not on a fixed timer:
 - **An agent hands back:** at once, check its result, stop its leftover runs and VMs, see which machine is now free,
   and start the next piece.
 - **Nothing long is running:** a sparse check, about every 30 minutes, for an idle machine while work is waiting or an
-  agent silent for half an hour. Act on it; otherwise stay silent.
+  agent silent for half an hour. Act on it; otherwise stay silent. If the owner has started their own recurring check
+  (`/loop` in Claude Code), leave this one off and let theirs do the job.
 - **At every check:** read each active agent's own session or log, not its status line, and catch wasted or wrong steps
   (the wrong cases, a hand-written tool where one exists, a run that cannot show the result). Note how long each agent
   has spent against what it has shown, and each machine's disk and CPU use. Ask whether the target is moving against
