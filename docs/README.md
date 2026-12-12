@@ -28,6 +28,7 @@ Every page, one line each. Keep each section sorted; add a page as one line.
 - [dev/el0-sampler.md](dev/el0-sampler.md): contract of the EL0 sampler cases.
 - [dev/fexc-compile-cost.md](dev/fexc-compile-cost.md): method for measuring fexc compile cost.
 - [dev/interp-cases.md](dev/interp-cases.md): contract of the tests/interp per-instruction cases.
+- [dev/orchestration.md](dev/orchestration.md): how an agent drives a goal through other agents (`/orchestrate`, in Claude Code).
 - [dev/real-code-suites.md](dev/real-code-suites.md): contract of the kvm-unit-tests and OVMF suites.
 - [dev/retrospectives/README.md](dev/retrospectives/README.md): how to write error and learning records.
 - [dev/retrospectives/track03-architecture-drift.md](dev/retrospectives/track03-architecture-drift.md): learning record: architecture framing drift.

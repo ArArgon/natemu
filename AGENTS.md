@@ -39,6 +39,8 @@ and after compaction (`.claude/settings.json`); it ends at the next heading.
 8. **Spare the owner's attention.** Report progress before being asked. Start with the answer, in plain words and short
    sentences, with no internal labels or references the owner would have to look up.
 
+An agent that drives a goal through other agents follows [orchestration](docs/dev/orchestration.md).
+
 ## Lean
 
 Keep the repository lean: delete rather than migrate, and add no machinery or files unless they replace more than they
