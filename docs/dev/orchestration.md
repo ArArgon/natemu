@@ -28,7 +28,7 @@ The owner's standing brief, which they no longer repeat at each goal:
    unless it is an experiment that the plan would only guess at.
 2. Create the goal's **state file** under the main checkout's `.natemu/` (not committed, so worktrees have none of
    their own), or read it if it exists: the goal and how it is
-   measured, the branch it lands on, the machines in use (hosts and roles, as the goal or the owner names them), who
+   measured, the branch it lands on, the machines in use (from `~/.config/natemu/machines.md`), who
    does what (agent, model, machine, checkout, command, done when), results with the case and machine behind each
    number, and open decisions. Keep it current. Whenever the session is resumed or its history summarized, read the plan
    and the state file again before anything else.
