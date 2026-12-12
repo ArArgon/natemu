@@ -950,6 +950,9 @@ impl cache::PlaceHost for State {
 /// step 3 posts this vCPU, and its drain finds the entry on the frames' chains.
 fn admit(s: &mut State, id: u32, rip: u64, missed: u64, may_mark: bool) -> cache::Admit {
     let block = cache::block_by_id(id);
+    if !cache::tier0_chunk_live(block) {
+        return cache::Admit::Stale;
+    }
     let frames = block.source_gpa;
     // (Review M8: the fast paths have no step to fall back to, and no look at the block's first byte: a peer's block
     // that holds one of this vCPU's limits is left to the full path, which runs the instruction alone.)
@@ -986,8 +989,9 @@ fn entered_shared(s: &mut State, t_id: u32, missed: u64) -> bool {
     }
     let t = cache::block_by_id(t_id);
     let unmarked = |g: u64| g != u64::MAX && !cache::marked(g);
-    cache::state_acquire(t) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED)
-        == cache::BLOCK_READY
+    cache::tier0_chunk_live(t)
+        && cache::state_acquire(t) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED)
+            == cache::BLOCK_READY
         && cache::gens_live(t)
         && t.flags & cache::DEAD == 0
         && !t.source_gpa.iter().any(|&g| unmarked(g))
@@ -1156,7 +1160,12 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
         };
         // (A shared translation's exit to an absolute block would be linked checked for good, [`shared_target`].)
         let target = match source {
-            Some(src) if s.generation == generation && s.cpu.rip == exit => {
+            Some(src)
+                if s.generation == generation
+                    && s.cpu.rip == exit
+                    && cache::tier0_chunk_live(cache::block_by_id(src))
+                    && cache::tier0_chunk_live(target) =>
+            {
                 if let Some(t) = shared_target(&mut s, src, exit, target, target_walked) {
                     cache::fill_l1(exit, cache::id_of(t), target_walked);
                     t
@@ -1169,7 +1178,9 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
         let target_id = (target.flags & cache::STEP == 0).then(|| cache::id_of(target));
         // Flushed, or its page invalidated (queued), while the target was found.
         if let Some(src) = source
-            && (s.generation != generation || cache::is_dead(cache::block_by_id(src)))
+            && (s.generation != generation
+                || !cache::tier0_chunk_live(cache::block_by_id(src))
+                || cache::is_dead(cache::block_by_id(src)))
         {
             s.stale_links += 1;
         }
@@ -1181,6 +1192,8 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
             && s.generation == generation
             && s.cpu.rip == exit
             && !at_breakpoint(&s.cpu, s.cpu.rip)
+            && cache::tier0_chunk_live(cache::block_by_id(src))
+            && cache::tier0_chunk_live(cache::block_by_id(tgt))
             && !(target.flags & cache::block_by_id(src).flags & cache::STI_FIRST != 0 && s.cpu.rip == here)
         {
             let p = crate::perf::enter(crate::perf::PATCH);
@@ -1449,7 +1462,8 @@ unsafe fn resolve_fast_target(
     let p = crate::perf::enter(crate::perf::LOOKUP);
     if let Some(id) = cache::l1_current(rip, context) {
         let b = cache::block_by_id(id);
-        if cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED) == cache::BLOCK_READY
+        if cache::tier0_chunk_live(b)
+            && cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED) == cache::BLOCK_READY
             && b.flags & (cache::DEAD | cache::SYSTEM | cache::STEP | cache::TAIL_FLAG | area::INTERPRETED) == 0
             && b.context == context
             && cache::gens_live(b)
@@ -1475,7 +1489,8 @@ unsafe fn resolve_fast_target(
         cache::control().remapped = remapped;
         return None;
     };
-    if cache::state_acquire(target) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED) != cache::BLOCK_READY
+    if !cache::tier0_chunk_live(target)
+        || cache::state_acquire(target) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED) != cache::BLOCK_READY
         || target.flags & (cache::SYSTEM | cache::STEP | cache::DEAD | cache::TAIL_FLAG | area::INTERPRETED) != 0
         || (target.flags & cache::STI_FIRST != 0 && s.cpu.rflags & RFLAGS_IF == 0 && events::held(s))
     {
@@ -1943,7 +1958,8 @@ unsafe fn sys_fast(frame_ptr: *mut NativeFrame, elr: u64) -> SysFastOutcome {
         }
         if let Some(id) = cache::l1_current(rip, context) {
             let b = cache::block_by_id(id);
-            if cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED) == cache::BLOCK_READY
+            if cache::tier0_chunk_live(b)
+                && cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED) == cache::BLOCK_READY
                 && b.flags & (cache::DEAD | cache::SYSTEM | cache::STEP | cache::TAIL_FLAG | area::INTERPRETED) == 0
                 && b.context == context
                 && cache::gens_live(b)
@@ -2129,7 +2145,8 @@ unsafe fn sys_commit(
         let p = crate::perf::enter(crate::perf::LOOKUP);
         let hit = cache::l1_current(s.cpu.rip, context).filter(|&id| {
             let b = cache::block_by_id(id);
-            b.flags & cache::SYSTEM == 0
+            cache::tier0_chunk_live(b)
+                && b.flags & cache::SYSTEM == 0
                 && !(s.cpu.rflags & RFLAGS_RF != 0 && (b.flags & cache::STI_FIRST != 0 || first_test_fires(b)))
         });
         crate::perf::leave(p);
@@ -2161,7 +2178,8 @@ unsafe fn sys_commit(
     crate::perf::leave(p);
     let Some((target, target_walked)) = found
         .filter(|(b, _)| {
-            cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED) == cache::BLOCK_READY
+            cache::tier0_chunk_live(b)
+                && cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED) == cache::BLOCK_READY
                 && b.flags & cache::SYSTEM == 0
                 && !(s.cpu.rflags & RFLAGS_RF != 0 && (b.flags & cache::STI_FIRST != 0 || first_test_fires(b)))
         })
@@ -2506,9 +2524,10 @@ unsafe fn guard_miss_fast(
     }
     let pic = b.flags & cache::PIC != 0;
     let want_flags = cache::GUARDED | if pic { cache::PIC | cache::TRANSLATION } else { 0 };
-    if cache::state_acquire(b)
-        & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED)
-        != cache::BLOCK_READY
+    if !cache::tier0_chunk_live(b)
+        || cache::state_acquire(b)
+            & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED)
+            != cache::BLOCK_READY
         || b.flags
         & (cache::GUARDED
             | cache::DEAD
@@ -2638,6 +2657,7 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
     if ran.flags & (cache::STEP | cache::DEAD | cache::TAIL_FLAG) != 0
         || ran.rep_exit(at)
         || ran.context != context
+        || !cache::tier0_chunk_live(ran)
         || cache::is_dead(ran)
     {
         return;
@@ -2660,7 +2680,8 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
         SysFastOutcome::SkipLinkFast | SysFastOutcome::None => return,
         SysFastOutcome::L1Hit { id, .. } => {
             let b = cache::block_by_id(id);
-            if cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED) != cache::BLOCK_READY
+            if !cache::tier0_chunk_live(b)
+                || cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED) != cache::BLOCK_READY
                 || b.flags & (cache::DEAD | cache::SYSTEM | cache::STEP | cache::TAIL_FLAG | area::INTERPRETED) != 0
                 || b.context != context
                 || !cache::gens_live(b)
@@ -2707,7 +2728,8 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
                 let w = leaves(s, [flags0, f1.unwrap_or(cache::WALK_GLOBAL)]);
                 (cand, w, true, u64::from(hit0) + u64::from(f1.is_some() && hit1))
             };
-            if cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED) != cache::BLOCK_READY
+            if !cache::tier0_chunk_live(b)
+                || cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED) != cache::BLOCK_READY
                 || b.flags & (cache::SYSTEM | cache::STEP | cache::DEAD | cache::TAIL_FLAG | area::INTERPRETED) != 0
                 || (b.flags & cache::STI_FIRST != 0 && s.cpu.rflags & RFLAGS_IF == 0 && events::held(s))
             {
@@ -2738,7 +2760,8 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
             let Some((b, walked)) = found else {
                 return;
             };
-            if cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED) != cache::BLOCK_READY
+            if !cache::tier0_chunk_live(b)
+                || cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED) != cache::BLOCK_READY
                 || b.flags & (cache::SYSTEM | cache::STEP | cache::DEAD | cache::TAIL_FLAG | area::INTERPRETED) != 0
                 || (b.flags & cache::STI_FIRST != 0 && s.cpu.rflags & RFLAGS_IF == 0 && events::held(s))
             {
@@ -2762,6 +2785,8 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
         (target, target_id, from_l1)
     };
     if s.generation != generation
+        || !cache::tier0_chunk_live(ran)
+        || !cache::tier0_chunk_live(target)
         || cache::is_dead(ran)
         || cache::is_dead(target)
         || cache::is_superseded(target)
@@ -3410,6 +3435,8 @@ unsafe fn reused(
         let mut refused = reuse_fences.iter().any(|&f| fenced(f))
             || fenced([s.stop_at, s.stop_at.wrapping_add(1)]);
         let generation = s.generation;
+        let tier0_gen = cache::control().tier0_seen_epoch;
+        let is_tier0 = b.flags & cache::TIER0 != 0;
         if !refused && crosses {
             apply_second(s, (rip & !4095).wrapping_add(4096), true, walks);
         }
@@ -3419,7 +3446,10 @@ unsafe fn reused(
         if crosses && cache::entered_moved(rip, s.fetch[0], Some(s.fetch[1]), false, true) {
             cache::control().remapped += 1;
         }
-        if s.generation != generation || s.generation != missed {
+        if s.generation != generation
+            || s.generation != missed
+            || (is_tier0 && cache::control().tier0_seen_epoch != tier0_gen)
+        {
             unwalk(s);
             crate::perf::leave(p);
             return ReuseOutcome::Flushed;
@@ -4960,6 +4990,11 @@ fn io_checkpoint(s: &mut State) {
 /// can re-dispatch or step.
 #[inline(never)]
 unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
+    if let Some(tid) = target_id
+        && !cache::tier0_chunk_live_id(tid)
+    {
+        return;
+    }
     crate::perf::enter(crate::perf::ENTER);
     uncached_end(s);
     served(s);
@@ -5443,6 +5478,7 @@ unsafe fn promote_fast(frame: &NativeFrame, origin: &'static Block, origin_id: u
     if origin.flags & (cache::TIER0 | cache::TIER0_PROLOGUE) != (cache::TIER0 | cache::TIER0_PROLOGUE)
         || origin.flags & (cache::DEAD | cache::STEP | cache::SYSTEM | cache::TAIL_FLAG) != 0
         || origin.context != s.cpu.code_context()
+        || !cache::tier0_chunk_live(origin)
         || cache::is_dead(origin)
         || (origin.flags & cache::STI_FIRST != 0 && s.cpu.rflags & RFLAGS_IF == 0 && events::held(s))
         || !cache::marked(origin.source_gpa[0])
@@ -5529,7 +5565,7 @@ unsafe fn promote(frame_ptr: *mut NativeFrame, elr: u64, spsr: u64) -> ! {
     take_invalidations(&mut s);
     ask::install(&mut s);
     cache::control().tier0_stats.promotes_triggered += 1;
-    let origin_dead = cache::is_dead_id(origin_id);
+    let origin_dead = cache::is_dead_id(origin_id) || !cache::tier0_chunk_live_id(origin_id);
     let origin_state = cache::state_acquire_id(origin_id);
     if !origin_dead
         && origin_state & (cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED | cache::BLOCK_NO_PROMOTE)
@@ -5547,6 +5583,7 @@ unsafe fn promote(frame_ptr: *mut NativeFrame, elr: u64, spsr: u64) -> ! {
     }
     if cache::control().tier0_k == 1
         && !cache::is_dead_id(origin_id)
+        && cache::tier0_chunk_live_id(origin_id)
         && cache::state_acquire_id(origin_id) & cache::BLOCK_SUPERSEDED == 0
     {
         cache::control().tier0_skip_id = origin_id;
@@ -5575,6 +5612,7 @@ unsafe fn sync_promote_tier0(s: &mut State, origin_id: u32, running_rip: u64) {
         return;
     }
     if cache::is_dead_id(origin_id)
+        || !cache::tier0_chunk_live_id(origin_id)
         || cache::state_acquire_id(origin_id)
             & (cache::BLOCK_DEAD | cache::BLOCK_SUPERSEDED | cache::BLOCK_NO_PROMOTE)
             != 0
@@ -5620,14 +5658,14 @@ unsafe fn sync_promote_tier0(s: &mut State, origin_id: u32, running_rip: u64) {
                 cache::PlaceOutcome::Ready(block) => {
                     let winner_id = cache::id_of(block);
                     if block.flags & cache::TIER0 != 0 {
-                        if !cache::is_dead_id(origin_id) {
+                        if !cache::is_dead_id(origin_id) && cache::tier0_chunk_live_id(origin_id) {
                             cache::clear_promoting_id(origin_id);
                             cache::restore_tier0_prologue_id(origin_id);
                         }
                         return;
                     }
                     cache::control().tier0_stats.promotes_installed += 1;
-                    if !cache::is_dead_id(origin_id) {
+                    if !cache::is_dead_id(origin_id) && cache::tier0_chunk_live_id(origin_id) {
                         if !cache::is_superseded_id(origin_id) {
                             cache::mark_superseded_id(origin_id);
                             cache::control().tier0_stats.promotes_upgraded += 1;
@@ -5656,7 +5694,7 @@ unsafe fn sync_promote_tier0(s: &mut State, origin_id: u32, running_rip: u64) {
                 | cache::PlaceOutcome::Flushed
                 | cache::PlaceOutcome::Full
                 | cache::PlaceOutcome::Tier0Full => {
-                    if !cache::is_dead_id(origin_id) {
+                    if !cache::is_dead_id(origin_id) && cache::tier0_chunk_live_id(origin_id) {
                         cache::mark_sync_promote_id(origin_id);
                         cache::clear_promoting_id(origin_id);
                         cache::restore_tier0_prologue_id(origin_id);
@@ -5672,7 +5710,7 @@ unsafe fn sync_promote_tier0(s: &mut State, origin_id: u32, running_rip: u64) {
 /// Latches permanent `BLOCK_NO_PROMOTE` when synchronous Tier-1 translation refuses a Tier-0 block,
 /// clears `BLOCK_PROMOTING`, bypasses its prologue, and enters the Tier-0 body cleanly when admitted.
 unsafe fn refuse_sync_promote_permanently(s: &mut State, origin_id: u32, running_rip: u64, missed: u64) {
-    if cache::is_dead_id(origin_id) {
+    if cache::is_dead_id(origin_id) || !cache::tier0_chunk_live_id(origin_id) {
         return;
     }
     cache::mark_no_promote_id(origin_id);

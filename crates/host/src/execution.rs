@@ -16601,4 +16601,119 @@ mod tests {
             Some((cache::REGION_HEAD + 0x160, false, true))
         );
     }
+
+    #[test]
+    fn tier0_chunk_epoch_rejects_stale_reclaimed_half_across_flip2() {
+        use super::runtime_cache_s1::tier0_code_chunk_live;
+
+        let regions = 2u64;
+        let valid_in_r = cache::store::CHUNKS_PER_REGION as u32;
+        let byte_cap = cache::store::REGION_CODE;
+        let (h0_start, _) = cache::store::tier0_half_chunk_range(regions, valid_in_r, 0);
+        let (h1_start, _) = cache::store::tier0_half_chunk_range(regions, valid_in_r, 1);
+        let h0_code = (cache::store::row_offset(h0_start * cache::store::CHUNK_BYTES) + 0x40) as u32;
+        let h1_code = (cache::store::row_offset(h1_start * cache::store::CHUNK_BYTES) + 0x40) as u32;
+        let t1_code = (cache::store::row_offset(cache::store::CHUNKS_PER_REGION * cache::store::CHUNK_BYTES) + 0x40) as u32;
+
+        // Flip 1 complete: Half 0 holds epoch 1 (survivor), Half 1 holds epoch 1 (active).
+        let epochs_flip1 = [1u64, 1u64];
+        assert!(tier0_code_chunk_live(
+            cache::TIER0,
+            h0_code,
+            regions,
+            0,
+            u64::from(valid_in_r),
+            byte_cap,
+            |h| epochs_flip1[h],
+            |_| 1,
+        ));
+        assert!(tier0_code_chunk_live(
+            cache::TIER0,
+            h1_code,
+            regions,
+            0,
+            u64::from(valid_in_r),
+            byte_cap,
+            |h| epochs_flip1[h],
+            |_| 1,
+        ));
+
+        // Flip 2 reclaims Half 0: `tier0_half_epoch[0]` bumps 1 -> 2 while Half 1 keeps 1.
+        // Any stale Half-0 ID whose chunk epoch is still 1 (or cleared to 0) is rejected,
+        // while Half-1 survivor chunks at epoch 1 remain live.
+        let epochs_flip2 = [2u64, 1u64];
+        for stale_chunk_epoch in [0u64, 1u64] {
+            assert!(!tier0_code_chunk_live(
+                cache::TIER0,
+                h0_code,
+                regions,
+                0,
+                u64::from(valid_in_r),
+                byte_cap,
+                |h| epochs_flip2[h],
+                |_| stale_chunk_epoch,
+            ));
+        }
+        assert!(tier0_code_chunk_live(
+            cache::TIER0,
+            h0_code,
+            regions,
+            0,
+            u64::from(valid_in_r),
+            byte_cap,
+            |h| epochs_flip2[h],
+            |_| 2,
+        ));
+        assert!(tier0_code_chunk_live(
+            cache::TIER0,
+            h1_code,
+            regions,
+            0,
+            u64::from(valid_in_r),
+            byte_cap,
+            |h| epochs_flip2[h],
+            |_| 1,
+        ));
+        // Uninitialized half (`want == 0`) rejects, non-Tier-0 chunk for TIER0 rejects, Tier-1 / unpartitioned passes.
+        assert!(!tier0_code_chunk_live(
+            cache::TIER0,
+            h1_code,
+            regions,
+            0,
+            u64::from(valid_in_r),
+            byte_cap,
+            |_| 0,
+            |_| 0,
+        ));
+        assert!(!tier0_code_chunk_live(
+            cache::TIER0,
+            t1_code,
+            regions,
+            0,
+            u64::from(valid_in_r),
+            byte_cap,
+            |h| epochs_flip2[h],
+            |_| 2,
+        ));
+        assert!(tier0_code_chunk_live(
+            0,
+            t1_code,
+            regions,
+            0,
+            u64::from(valid_in_r),
+            byte_cap,
+            |_| 0,
+            |_| 0,
+        ));
+        assert!(tier0_code_chunk_live(
+            cache::TIER0,
+            t1_code,
+            1,
+            0,
+            u64::from(valid_in_r),
+            byte_cap,
+            |_| 0,
+            |_| 0,
+        ));
+    }
 }

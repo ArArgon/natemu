@@ -172,15 +172,17 @@ pub(crate) fn promote(s: &mut State, tier0_id: u32, rip: u64) {
     }
     let origin_ptr = cache::block_ptr_by_id(tier0_id);
     // SAFETY: `tier0_id` was validated inside `active_record_limit()`; read fields via raw `*mut Block` (no `&Block`).
-    let (flags, context, origin_gpa0, origin_guest_bytes) = unsafe {
+    let (flags, context, origin_gpa0, origin_guest_bytes, code) = unsafe {
         (
             (*origin_ptr).flags,
             (*origin_ptr).context,
             (*origin_ptr).source_gpa[0],
             (*origin_ptr).guest_bytes,
+            (*origin_ptr).code,
         )
     };
-    if cache::is_dead_id(tier0_id)
+    if !cache::tier0_code_live(flags, code)
+        || cache::is_dead_id(tier0_id)
         || cache::state_acquire_id(tier0_id)
             & (cache::BLOCK_NO_PROMOTE
                 | cache::BLOCK_SUPERSEDED
@@ -212,7 +214,8 @@ pub(crate) fn promote(s: &mut State, tier0_id: u32, rip: u64) {
         cache::control().tier0_stats.promotes_dropped += 1;
         return;
     };
-    if cache::is_dead_id(tier0_id)
+    if !cache::tier0_chunk_live_id(tier0_id)
+        || cache::is_dead_id(tier0_id)
         || cache::state_acquire_id(tier0_id)
             & (cache::BLOCK_NO_PROMOTE
                 | cache::BLOCK_SUPERSEDED
@@ -264,7 +267,8 @@ pub(crate) fn promote(s: &mut State, tier0_id: u32, rip: u64) {
     };
     install(s);
     // Re-check origin currency after page-1 walk and completion drain in case `tier0_id` was already promoted or invalidated.
-    if cache::is_dead_id(tier0_id)
+    if !cache::tier0_chunk_live_id(tier0_id)
+        || cache::is_dead_id(tier0_id)
         || cache::state_acquire_id(tier0_id)
             & (cache::BLOCK_NO_PROMOTE
                 | cache::BLOCK_SUPERSEDED
@@ -334,12 +338,13 @@ pub(crate) fn try_promote_fast(s: &mut State, tier0_id: u32, rip: u64) -> FastPr
     }
     let origin_ptr = cache::block_ptr_by_id(tier0_id);
     // SAFETY: `tier0_id` was validated inside `valid_block_id`; read fields via raw `*mut Block`.
-    let (flags, context, origin_gpa0, origin_guest_bytes) = unsafe {
+    let (flags, context, origin_gpa0, origin_guest_bytes, code) = unsafe {
         (
             (*origin_ptr).flags,
             (*origin_ptr).context,
             (*origin_ptr).source_gpa[0],
             (*origin_ptr).guest_bytes,
+            (*origin_ptr).code,
         )
     };
     const SKIP_STATE: u32 = cache::BLOCK_NO_PROMOTE
@@ -348,6 +353,7 @@ pub(crate) fn try_promote_fast(s: &mut State, tier0_id: u32, rip: u64) -> FastPr
         | cache::BLOCK_PROMOTING
         | cache::BLOCK_SYNC_PROMOTE;
     if flags & cache::TIER0 == 0
+        || !cache::tier0_code_live(flags, code)
         || s.cpu.code_context() != context
         || cache::bits32(context)
         || cache::is_dead_id(tier0_id)
@@ -387,7 +393,8 @@ pub(crate) fn try_promote_fast(s: &mut State, tier0_id: u32, rip: u64) -> FastPr
     if !cache::claim_promoting_id(tier0_id) {
         return FastPromote::Declined;
     }
-    if cache::is_dead_id(tier0_id)
+    if !cache::tier0_chunk_live_id(tier0_id)
+        || cache::is_dead_id(tier0_id)
         || cache::state_acquire_id(tier0_id)
             & (cache::BLOCK_NO_PROMOTE | cache::BLOCK_SUPERSEDED | cache::BLOCK_DEAD | cache::BLOCK_SYNC_PROMOTE)
             != 0
@@ -463,7 +470,10 @@ fn origin_block_id(c: &Completion, current_generation: u64) -> Option<u32> {
     }
     let p = cache::block_ptr_by_id(c.tier0_id);
     // SAFETY: `c.tier0_id` was validated via `cache::valid_block_id`; read immutable identifying fields via raw `*mut Block`.
-    let (flags, rip, context) = unsafe { ((*p).flags, (*p).rip, (*p).context) };
+    let (flags, rip, context, code) = unsafe { ((*p).flags, (*p).rip, (*p).context, (*p).code) };
+    if !cache::tier0_code_live(flags, code) {
+        return None;
+    }
     let same_rip = if flags & cache::TRANSLATION != 0 {
         ((rip ^ c.rip) & ((1 << 63) | 0xfff)) == 0
     } else {

@@ -1938,6 +1938,37 @@ pub const fn valid_region_chunks(region_chunk_cap: u64, byte_cap: u64) -> u32 {
     natemu_abi::execution::cache::store::valid_region_chunks(region_chunk_cap, byte_cap)
 }
 
+/// Returns whether a block record's Tier-0 code chunk matches its active half epoch when partitioned.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub fn tier0_code_chunk_live(
+    flags: u32,
+    code: u32,
+    regions: u64,
+    test_reserved: u64,
+    region_chunk_cap: u64,
+    byte_cap: u64,
+    half_epoch: impl FnOnce(usize) -> u64,
+    chunk_epoch: impl FnOnce(usize) -> u64,
+) -> bool {
+    use natemu_abi::execution::cache::store;
+    if flags & TIER0 == 0 || regions < 2 || test_reserved != 0 {
+        return true;
+    }
+    let off = u64::from(code);
+    if store::in_region(off) < natemu_abi::execution::cache::REGION_HEAD {
+        return false;
+    }
+    let chunk_idx = store::chunk_index(off);
+    if !store::is_tier0_code_chunk(chunk_idx, regions, test_reserved) {
+        return false;
+    }
+    let valid_in_r = valid_region_chunks(region_chunk_cap, byte_cap);
+    let half = store::tier0_code_chunk_half(chunk_idx, regions, valid_in_r);
+    let want = half_epoch(half);
+    want != 0 && chunk_epoch(chunk_idx) == want
+}
+
 /// Pushes one `(t, slot, block_id)` reverse-map node onto `arena` and prepends it to `*head`.
 #[inline(always)]
 pub fn l1_arena_push(

@@ -403,6 +403,37 @@ pub(crate) fn is_tier0_record_id(id: u32) -> bool {
     let h = unsafe { &*store_header() };
     area::store::is_tier0_record_id(id, h.tier0_rec_base, h.total_record_limit)
 }
+pub(crate) fn tier0_code_live(flags: u32, code: u32) -> bool {
+    if flags & TIER0 == 0 || !is_tier0_partitioned() {
+        return true;
+    }
+    let h = unsafe { &*store_header() };
+    crate::cache_s1::tier0_code_chunk_live(
+        flags,
+        code,
+        h.regions,
+        h.test_reserved,
+        h.region_chunk_cap,
+        store_byte_cap(),
+        store_tier0_half_epoch,
+        |chunk_idx| {
+            unsafe { AtomicU64::from_ptr((&raw const (*store_chunk_table(chunk_idx)).epoch).cast_mut()) }
+                .load(Acquire)
+        },
+    )
+}
+pub(crate) fn tier0_chunk_live(b: &Block) -> bool {
+    tier0_code_live(b.flags, b.code)
+}
+pub(crate) fn tier0_chunk_live_id(id: u32) -> bool {
+    if !valid_block_id(id) {
+        return false;
+    }
+    let p = block_ptr_by_id(id);
+    // SAFETY: `id` was validated by `valid_block_id`; read immutable fields via raw `*mut Block`.
+    let (flags, code) = unsafe { ((*p).flags, (*p).code) };
+    tier0_code_live(flags, code)
+}
 pub(crate) fn set_barrier_tier0(e: u64) {
     unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).barrier_tier0).store(e, SeqCst) };
 }
@@ -588,11 +619,14 @@ pub fn spec_admits(spec: u32, rip: u64) -> bool {
 /// U2, sequence A's steps 4 to 7 ([`crate::cache_s1::admit_in`]) for record `id`, whose source frames this vCPU has
 /// marked: ready, not given up, its generations current as read now, and this vCPU's marks still set.
 pub fn admit(id: u32) -> crate::cache_s1::Admit {
-    let (frames, record_gens, state, flags) = {
+    let (frames, record_gens, state, flags, code) = {
         let b = block_by_id(id);
-        (b.source_gpa, b.page_generations, state_acquire(b), b.flags)
+        (b.source_gpa, b.page_generations, state_acquire(b), b.flags, b.code)
     };
-    if state & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY || flags & DEAD != 0 {
+    if !tier0_code_live(flags, code)
+        || state & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
+        || flags & DEAD != 0
+    {
         return crate::cache_s1::Admit::Stale;
     }
     let latch = unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).gen_wrapped) };
@@ -745,7 +779,7 @@ pub fn gens_live(b: &Block) -> bool {
 }
 /// Ready, generation-live, non-dead, non-superseded check for entry/reuse paths.
 pub fn entry_live(b: &Block) -> bool {
-    crate::cache_s1::block_entry_live(b, page_gens(), gen_wrapped())
+    tier0_chunk_live(b) && crate::cache_s1::block_entry_live(b, page_gens(), gen_wrapped())
 }
 /// Whether a `ShareOutcome::Stale` in `reused` should fall through locally rather than forcing `STEP`.
 pub fn share_stale_fallthrough(b: &Block, fetch0_marked: bool, crosses: bool, fetch1_marked: bool, same_epoch: bool) -> bool {
@@ -787,6 +821,9 @@ fn remap_set_and_tag(rip: u64, context: u64) -> (usize, u32) {
     crate::cache_s1::remap_set_and_tag(rip, context)
 }
 fn remap_record(b: &Block, id: u32) {
+    if b.flags & TIER0 != 0 {
+        return;
+    }
     let (set_idx, tag32) = remap_set_and_tag(b.rip, b.context);
     let base = set_idx * area::REMAP_INDEX_WAYS;
     let rec_limit = active_record_limit();
@@ -1677,11 +1714,11 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
                 adopters.fetch_or(bit, SeqCst);
                 control().unified.adoptions += 1;
                 // U6: this vCPU's remap index learns a peer's block once, here, as it learns its own at publication.
-                if flags & (TRANSLATION | area::INTERPRETED | STEP) == 0 {
+                if flags & (TIER0 | TRANSLATION | area::INTERPRETED | STEP) == 0 {
                     remap_record(block_by_id(id), id);
                 }
                 // U7: and its hint table, as at publication: a peer's absolute template is not found by a probe.
-                if flags & (RELOCATABLE | TRANSLATION) == RELOCATABLE {
+                if flags & (TIER0 | RELOCATABLE | TRANSLATION) == RELOCATABLE {
                     unsafe { hint(source_gpa[0], rip, context).write(id) };
                 }
             }
@@ -2065,7 +2102,9 @@ pub fn l1_current(rip: u64, context: u64) -> Option<u32> {
             return None;
         }
         let b = block_by_id(id);
-        if state_acquire(b) & (BLOCK_READY | BLOCK_DEAD | BLOCK_SUPERSEDED) != BLOCK_READY {
+        if !tier0_chunk_live(b)
+            || state_acquire(b) & (BLOCK_READY | BLOCK_DEAD | BLOCK_SUPERSEDED) != BLOCK_READY
+        {
             return None;
         }
         if b.flags & GUARDED != 0 && target == block_guard_entry(code_of(b)) {
@@ -2099,7 +2138,7 @@ pub fn lookup_tier0(rip: u64, context: u64, gpa0: u64) -> Option<&'static Block>
             read += 1;
             let b = block_by_id(cand_id);
             let st = state_acquire(b);
-            if st & BLOCK_DEAD != 0 {
+            if st & BLOCK_DEAD != 0 || !tier0_chunk_live(b) {
                 return natemu_abi::shared::Probe::Dead;
             }
             if st & (BLOCK_READY | BLOCK_SUPERSEDED) != BLOCK_READY {
@@ -2152,7 +2191,8 @@ pub fn find_tier0_for_test(rip: u64, context: u64, gpa0: u64) -> Option<&'static
     if valid_block_id(saved) {
         let b = block_by_id(saved);
         let st = state_acquire(b);
-        if st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+        if tier0_chunk_live(b)
+            && st & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
             && b.flags & (DEAD | TIER0 | STEP | TAIL_FLAG | area::INTERPRETED) == TIER0
             && b.rip == rip
             && b.context == context
@@ -2166,7 +2206,7 @@ pub fn find_tier0_for_test(rip: u64, context: u64, gpa0: u64) -> Option<&'static
         tier0_table_half(half).find(hash, |cand_id| {
             let b = block_by_id(cand_id);
             let st = state_acquire(b);
-            if st & BLOCK_DEAD != 0 || b.flags & DEAD != 0 {
+            if st & BLOCK_DEAD != 0 || b.flags & DEAD != 0 || !tier0_chunk_live(b) {
                 return natemu_abi::shared::Probe::Dead;
             }
             if st & BLOCK_READY != 0
@@ -2212,7 +2252,7 @@ fn lookup_peek_filtered(
         let src_gpa1 = {
             let b = block_by_id(cand_id);
             let st = state_acquire(b);
-            if st & BLOCK_DEAD != 0 {
+            if st & BLOCK_DEAD != 0 || !tier0_chunk_live(b) {
                 return natemu_abi::shared::Probe::Dead;
             }
             if st & (BLOCK_READY | BLOCK_SUPERSEDED) != BLOCK_READY {
@@ -3035,13 +3075,13 @@ fn publish(
             }
             // (U7: the frame key's absolute template for this vCPU's later misses at other addresses,
             // [`template`]. A translation is found in the table.)
-            if winner.flags & (RELOCATABLE | TRANSLATION) == RELOCATABLE {
+            if winner.flags & (TIER0 | RELOCATABLE | TRANSLATION) == RELOCATABLE {
                 unsafe { hint(winner.source_gpa[0], winner.rip, winner.context).write(winner_id) };
             }
             if winner.flags & (SYSTEM | area::INTERPRETED) == SYSTEM {
                 sys_l2_insert(winner);
             }
-            if winner.flags & (TRANSLATION | area::INTERPRETED | STEP) == 0 {
+            if winner.flags & (TIER0 | TRANSLATION | area::INTERPRETED | STEP) == 0 {
                 remap_record(winner, winner_id);
             }
             PlaceOutcome::Ready(winner)
@@ -3535,7 +3575,8 @@ pub fn share(
     let fetch_gen = source_id.is_none().then(|| control().fetch_gen);
     let live_marked = |id: u32| {
         let b = block_by_id(id);
-        state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+        tier0_chunk_live(b)
+            && state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
             && gens_live(b)
             && b.flags & DEAD == 0
             && marked(b.source_gpa[0])
@@ -4647,8 +4688,13 @@ pub fn template(
     // address alone). Where that one does not serve (its second page is another frame here, no slot was made), the
     // one this vCPU last published or adopted for the frame key, from its hint table, which a reset empties, so an
     // entry names a record of this epoch.
-    let hint = Some(unsafe { hint(gpa0, rip, context).read() })
-        .filter(|&id| id != 0 && (u64::from(id) << 4) < active_record_limit());
+    let hint = Some(unsafe { hint(gpa0, rip, context).read() }).filter(|&id| {
+        if id == 0 || (u64::from(id) << 4) >= active_record_limit() {
+            return false;
+        }
+        let b = block_by_id(id);
+        b.flags & TIER0 == 0 && tier0_chunk_live(b)
+    });
     let (read, last) = (core::cell::Cell::new(0u64), core::cell::Cell::new(0u32));
     let (id, saw_wrong_page1) = crate::cache_s1::find_template(
         &shared_table(),
@@ -4667,11 +4713,15 @@ pub fn template(
         &mut page1,
         hint,
     );
+    let id = id.filter(|&id| {
+        let b = block_by_id(id);
+        b.flags & TIER0 == 0 && tier0_chunk_live(b)
+    });
     let (id, saw_wrong_page1) = if id.is_none() && control().tier0_k != 0 {
         let active = store_tier0_active_half();
         let mut probe_t0 = |half: usize| {
             last.set(0);
-            crate::cache_s1::find_template(
+            let (t0_id, wrong) = crate::cache_s1::find_template(
                 &tier0_table_half(half),
                 |id| {
                     if last.replace(id) != id {
@@ -4687,7 +4737,8 @@ pub fn template(
                 &gen_wrapped,
                 &mut page1,
                 None,
-            )
+            );
+            (t0_id.filter(|&tid| tier0_chunk_live(block_by_id(tid))), wrong)
         };
         let (mut t0_id, mut t0_wrong) = probe_t0(active);
         if t0_id.is_none() && is_tier0_partitioned() {
@@ -4713,9 +4764,10 @@ pub fn hinted(rip: u64, gpa: u64, context: u64) -> bool {
         return false;
     }
     let b = block_by_id(id);
-    state_acquire(b) & (BLOCK_READY | BLOCK_DEAD | BLOCK_SUPERSEDED) == BLOCK_READY
+    tier0_chunk_live(b)
+        && state_acquire(b) & (BLOCK_READY | BLOCK_DEAD | BLOCK_SUPERSEDED) == BLOCK_READY
         && gens_live(b)
-        && b.flags & (DEAD | SYSTEM | STEP | RELOCATABLE) == RELOCATABLE
+        && b.flags & (DEAD | SYSTEM | STEP | RELOCATABLE | TIER0) == RELOCATABLE
         && b.source_gpa[0] & !0xfff == gpa & !0xfff
         && b.context == context
         && (b.rip ^ rip) & (1 << 63 | 0xfff) == 0
@@ -5879,12 +5931,13 @@ fn tier0_promotion_enabled() -> bool {
 pub(crate) fn tier0_promotable(code: &Block) -> bool {
     code.flags & TIER0 != 0
         && !bits32(code.context)
+        && tier0_chunk_live(code)
         && !is_dead(code)
         && state_acquire(code) & (BLOCK_NO_PROMOTE | BLOCK_SUPERSEDED | BLOCK_DEAD) == 0
         && tier0_promotion_enabled()
 }
 pub(crate) fn tier0_promotable_id(id: u32) -> bool {
-    if !valid_block_id(id) || !tier0_promotion_enabled() {
+    if !valid_block_id(id) || !tier0_promotion_enabled() || !tier0_chunk_live_id(id) {
         return false;
     }
     if is_dead_id(id)
@@ -6160,7 +6213,8 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
     {
         return 0;
     }
-    if is_dead(source)
+    if !tier0_chunk_live(source)
+        || is_dead(source)
         || source.flags & (STEP | SYSTEM | TRANSLATION | INSTANCE | PIC | DEAD) != 0
         || gen_wrapped() != 0
         || armed_count().load(SeqCst) != 0
@@ -6195,7 +6249,8 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
             source
         } else if let Some(tid) = l1_current(to, source.context) {
             let b = block_by_id(tid);
-            if is_dead(b)
+            if !tier0_chunk_live(b)
+                || is_dead(b)
                 || is_superseded(b)
                 || b.flags & (SYSTEM | STEP | TAIL_FLAG | area::INTERPRETED) != 0
                 || b.context != source.context
@@ -6241,11 +6296,16 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
             }) else {
                 continue;
             };
-            if b.flags & (SYSTEM | STEP | DEAD | TAIL_FLAG | area::INTERPRETED) != 0 {
+            if !tier0_chunk_live(b)
+                || b.flags & (SYSTEM | STEP | DEAD | TAIL_FLAG | area::INTERPRETED) != 0
+            {
                 continue;
             }
             b
         };
+        if !tier0_chunk_live(target) {
+            continue;
+        }
         let Some((facts, form, dest)) = build_link_plan(source, target, here, to) else {
             continue;
         };
@@ -6256,7 +6316,11 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
         let held = direct_limits_held(form, facts.source_pic, target, to);
         let armed = armed_count().load(SeqCst);
         let behind_mask = if code.stamp == 0 { u64::MAX } else { behind(code.stamp) };
-        let target_ready_live = !is_dead(target) && !is_superseded(target) && !is_dead(source);
+        let target_ready_live = tier0_chunk_live(target)
+            && tier0_chunk_live(source)
+            && !is_dead(target)
+            && !is_superseded(target)
+            && !is_dead(source);
         let sti_self_loop = (target.flags & source.flags & STI_FIRST != 0) && to == here;
         if !crate::cache_s1::prelink_direct_allowed(
             form,
@@ -6292,11 +6356,18 @@ fn link_inner(
     use crate::cache_s1::Form;
     let source = block_by_id(source_id);
     let target = block_by_id(target_id);
-    if is_dead(source) || is_dead(target) || is_superseded(target) || source.context != target.context {
+    let code = code_of(target);
+    if !tier0_chunk_live(source)
+        || !tier0_chunk_live(target)
+        || !tier0_chunk_live(code)
+        || is_dead(source)
+        || is_dead(target)
+        || is_superseded(target)
+        || source.context != target.context
+    {
         control().unified.link_none[area::unified::NO_DEAD] += 1;
         return Linked::None;
     }
-    let code = code_of(target);
     let bits32_ctx = bits32(source.context);
     let named = |p: &LinkPoint| p.offset != 0 && pic::moved(p.target, source.rip, here, bits32_ctx) == to;
     let Some((facts, mut form, mut dest)) = build_link_plan(source, target, here, to) else {
@@ -6441,7 +6512,9 @@ pub fn forward_tier0(tier0_id: u32, tier1_id: u32, generation: u64) {
 /// never livelock on `check_stub` after CTLB eviction.
 fn forward_tier0_guard(tier0: &Block, tier1: &Block) {
     const NOP: u32 = 0xd503_201f;
-    if is_superseded(tier1)
+    if !tier0_chunk_live(tier0)
+        || !tier0_chunk_live(tier1)
+        || is_superseded(tier1)
         || is_dead(tier1)
         || (tier0.flags & (GUARDED | PIC)) != (tier1.flags & (GUARDED | PIC))
         || tier0.flags & GUARDED == 0
@@ -6471,7 +6544,7 @@ fn forward_tier0_guard(tier0: &Block, tier1: &Block) {
 /// Returns `true` iff no recorded slot still directly branches to `expected_old_b`.
 fn backpatch_tier0_callers(tier0: &Block, tier1: &Block, direct_forwarded: bool) -> bool {
     use crate::cache_s1::Tier0BackpatchAction;
-    if tier0.hot_size != 0 {
+    if tier0.hot_size != 0 || !tier0_chunk_live(tier0) || !tier0_chunk_live(tier1) {
         return true;
     }
     let row_end = control().store_row_end;
@@ -6496,6 +6569,7 @@ fn backpatch_tier0_callers(tier0: &Block, tier1: &Block, direct_forwarded: bool)
         if is_checked {
             if let Some(source) = block_at(exec_code_va() + at_off)
                 && source.flags & (STEP | TAIL_FLAG | SYSTEM | INSTANCE) == 0
+                && tier0_chunk_live(source)
                 && !is_dead(source)
                 && source.context == tier1.context
                 && let Some(p) = source.links.iter().find(|p| {
@@ -6537,6 +6611,7 @@ fn backpatch_tier0_callers(tier0: &Block, tier1: &Block, direct_forwarded: bool)
                     && let Some(source) = block_at(exec_code_va() + at_off)
                     && source.flags & (STEP | TAIL_FLAG | SYSTEM | INSTANCE) == 0
                     && source.context == tier0.context
+                    && tier0_chunk_live(source)
                     && !is_dead(source)
                 {
                     if source.hot_size != 0 && in_hot(source, at_off) {
@@ -6600,6 +6675,8 @@ fn try_forward_tier0(
         || tier0_id == tier1_id
         || !valid_block_id(tier0_id)
         || !valid_block_id(tier1_id)
+        || !tier0_chunk_live_id(tier0_id)
+        || !tier0_chunk_live_id(tier1_id)
     {
         return ForwardOutcome::Done;
     }
@@ -6829,9 +6906,14 @@ pub fn drain_forwards(generation: u64) {
         if of != generation {
             continue;
         }
+        let tid0 = key as u32;
+        let tid1 = (key >> 32) as u32;
+        if !tier0_chunk_live_id(tid0) || !tier0_chunk_live_id(tid1) {
+            continue;
+        }
         let fallback = tries + 1 >= area::LINK_QUEUE_TRIES;
         if let ForwardOutcome::Deferred(next_stamp) =
-            try_forward_tier0(key as u32, (key >> 32) as u32, far_stamp, fallback)
+            try_forward_tier0(tid0, tid1, far_stamp, fallback)
             && !fallback
         {
             control().forward_queue[k] = [key, of, tries + 1, next_stamp];
@@ -6855,7 +6937,10 @@ pub fn drain_links(generation: u64) -> u64 {
         }
         let src_id = key as u32;
         let mut tgt_id = (key >> 32) as u32;
-        if valid_block_id(tgt_id) {
+        if !tier0_chunk_live_id(src_id) || !tier0_chunk_live_id(tgt_id) {
+            continue;
+        }
+        {
             let t = block_by_id(tgt_id);
             let wrap = |id: u32| {
                 let b = block_by_id(id);
@@ -7306,9 +7391,12 @@ pub(crate) fn reset_tier0_local() {
         c.tier0_skip_id = 0;
     }
     for e in &mut c.forward_queue {
-        let tid0 = e[0] as u32;
-        if tid0 != 0 && purge_id(tid0) {
-            e[0] = 0;
+        if e[0] != 0 {
+            let tid0 = e[0] as u32;
+            let tid1 = (e[0] >> 32) as u32;
+            if purge_id(tid0) || purge_id(tid1) {
+                e[0] = 0;
+            }
         }
     }
     for e in &mut c.link_queue {
