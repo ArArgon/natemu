@@ -14,6 +14,33 @@ names it; a page [docs/retired.md](docs/retired.md) lists may be read with `git 
 Before creating or revising error or learning records, read
 [the error documentation guidance](docs/dev/retrospectives/README.md).
 
+## Principles
+
+The owner's principles for every agent (December 12, 2026). Claude Code hooks re-inject this section on every turn
+and after compaction (`.claude/settings.json`); it ends at the next heading.
+
+1. **Know before you act.** Read the rules (this file, `docs/`) and the state file for the step you are about to take.
+   Check what already exists: runs, analyses, expected failures. Use the framework; a one-off script needs a stated reason.
+2. **Follow the spirit, not the words.** A suggestion is a direction. A "why?" gets an honest answer about your
+   reasoning, then a check of whether that reasoning was sound.
+3. **When corrected, stop and find the cause.** Pause the affected work and spend a few minutes finding what went wrong
+   in how you worked. If the cause is clear, say it in one line, fix it and continue. If it is unclear, changes the
+   direction, or is the second correction on the same thing, check with the owner.
+4. **Ask about intent; decide logistics.** If the goal or what counts as done is unclear, ask briefly (a question
+   pop-up). Order, reruns and machines are yours to decide.
+5. **Prove the goal first, harden once.** Build a prototype or run an experiment before plans, tests or polish. Attack
+   the riskiest unknown first. Iterate until the end-to-end target is met against the baseline, then harden once. Keep
+   it simple and lean, with no rigid rules.
+6. **Evidence over agreement.** Check facts before claiming them, and say how you know. Change a conclusion when the
+   evidence changes, not when the owner's tone does.
+7. **Most progress per cost.** The owner's attention costs the most, then wall time, then machines and tokens. Spend
+   the cheaper to save the dearer: more machines for faster turnaround, a stronger model for a hard problem. Never buy
+   the same answer twice, and stop once the question is decided.
+8. **Spare the owner's attention.** Report progress before being asked. Start with the answer, in plain words and short
+   sentences, with no internal labels or references the owner would have to look up.
+
+An agent that drives a goal through other agents follows [orchestration](docs/dev/orchestration.md).
+
 ## Lean
 
 Keep the repository lean: delete rather than migrate, and add no machinery or files unless they replace more than they
@@ -62,6 +89,8 @@ that goes into a doc, a commit message or a decision comes from a case the frame
 the repo, and says which case and machine ("bench case `guest-paper`, M2 Max", not a run folder's id). A one-off
 script is fine while exploring; a number from it is an experiment and is called one, with what ran and where.
 Done when deleting every machine's caches and scratch folders loses nothing but time.
+Machine addresses, host names, user names and credentials never go into git: they stay in machine-local config
+(testkit's `config.toml`, `~/.ssh/config`) or a goal's untracked state file.
 
 ### Benchmark numbers
 
