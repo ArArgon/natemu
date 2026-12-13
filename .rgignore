@@ -1,0 +1,8 @@
+# Lets rg find the untracked notes under .natemu/ (state files, ledger, research), which
+# .gitignore keeps out of git; worktrees and run outputs there stay hidden.
+!/.natemu/
+/.natemu/*
+!/.natemu/*.md
+!/.natemu/ledger/
+!/.natemu/notes/
+!/.natemu/research/
