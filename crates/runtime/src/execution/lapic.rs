@@ -198,8 +198,10 @@ pub(super) fn timer_irq() -> bool {
 
 /// The interrupt the APIC delivers now (11.8.4), if any: hardware and software enabled, the highest IRR vector above PPR.
 pub(super) fn deliverable(s: &State) -> Option<u64> {
-    let irr = [0, 1, 2, 3].map(|w| irr_word(s.vcpu, w).load(SeqCst));
-    let pending = irr != [0; 4];
+    // Keep the empty-IRR check in registers. Array map and equality generated a loop and a memcmp here.
+    let read = |w| irr_word(s.vcpu, w).load(SeqCst);
+    let irr = [read(0), read(1), read(2), read(3)];
+    let pending = irr[0] | irr[1] | irr[2] | irr[3] != 0;
     if super::hv::has_lazy_eoi(s.vcpu) {
         super::hv::sync_lazy_eoi(s, &mut lapic().isr, false);
     }

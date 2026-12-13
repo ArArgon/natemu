@@ -14,8 +14,9 @@ access runs with no exit and no walk.
 - **Spaces and roots** (`crates/abi/src/shadow.rs`, `crates/runtime/src/tables.rs`). Two spaces per vCPU, one per x86
   privilege class: supervisor (CPL 0-2) and user (CPL 3), each with its own ASID and roots (TTBR0 the lower canonical
   half, TTBR1 the upper; the non-canonical gap is never mapped), plus a compat (32-bit) class. A space shadows only
-  what the software walker granted at its privilege, so a CPL change switches roots, it does not drop shadows. Table
-  pages come from a bounded per-vCPU pool outside the vCPU's 2 MiB window.
+  what the software walker granted at its privilege. `tables::select` chooses the class and its ASID together.
+  A class change switches roots and keeps shadows. The two ISBs protect the root change and `eret` synchronizes
+  the final TCR write. Table pages come from a bounded per-vCPU pool outside the vCPU's 2 MiB window.
 - **The abort path.** A guest data access with no shadow aborts from EL0 into the resident (`abort_fast`, backed by
   `Space::install_returning`), which handles plain shadow misses directly from the EL1 gate frame without saving or
   restoring the 800-byte `State`, walking the guest tables for that page, applying the x86 rights (present, U/S, R/W,
@@ -46,9 +47,30 @@ access runs with no exit and no walk.
   `page_record` entries) is retained either by `CR4.PCIDE` NOFLUSH loads or, when `CR4.PCIDE = 0`, by top-down guest
   table validation (`root_cache`); paging-control changes (CR0.PG/WP, CR4 paging bits, EFER), MTRR writes, remaps, a
   peer's request, a lossy writable map and pool exhaustion reset everything (`reset_shadows`).
+- **Supervisor translations.** [`segments::pages`](../../crates/runtime/src/execution/segments.rs) keeps eight
+  direct-mapped entries per vCPU in `Control::system_tlb` (128 bytes). Each caches a 4 KiB linear-to-physical
+  mapping for implicit descriptor and TSS reads or CPL 0 interrupt-frame accesses. Every access still reads or
+  writes the actual bytes. Only a successful write walk grants writes and establishes the dirty bit. Atomic
+  descriptor updates always walk. Crossing a page, pending uncached ordering, and anything outside a full
+  write-back RAM page use the walker. Hits retain range checks, the configured speculation barrier, split-lock
+  protection and the usual watchpoint and code-write handling. A hit is checked again after waiting because a
+  vCPU can service a remote flush during the wait.
+  Every CR3 load, including NOFLUSH, discards these entries. They never move into a saved PCID slot. INVLPG,
+  #PF and address invalidations discard the whole 2 MiB region to cover slices of a large leaf. Full shadow
+  resets, writable-shadow drops, cache resets and PAT writes clear all eight entries. As with shadows, a guest
+  changing a mapping must invalidate it before relying on the change. The `pcid-controls` stack case exercises
+  descriptor edits, remapping across CR3 and INVPCID, INVLPG before IRET, A/D bits and CR0.WP.
 - **IPA arithmetic.** A guest-RAM page's IPA is computed by the resident as a constant offset (`Control::ram_ipa`)
   instead of translating through the alias; a fallback walks with `AT S1E1R` (see the `high-ram` case in
   `tests/system`).
+
+## Extended state transfers
+
+`execution/xsave.rs` walks and checks the entire store range before `XSAVE` or `XSAVEC` writes any part
+of the image. It stages the upper YMM halves only when requested. The checked stores share the walk's
+split-lock hold. `XRSTOR` reads and validates the header first. It reuses that translation if the image fits
+in the same guest RAM page and no uncached access or fence is active. Otherwise it walks the selected
+ranges separately. Both paths preserve access order and check watchpoints on each range.
 
 ## Page currency
 
@@ -103,7 +125,10 @@ in the history; what follows is the code).
   under three tags: the vCPU's full writer epoch, the slot's writer epoch and `Control::ctlb_gen` (moved by every
   `cache::reset` and `ctlb_clear_all`). Each restored entry is re-admitted as a record is: its frame's code generation
   unchanged and the frame still marked by this vCPU, so a kill while the slot waited leaves it out. Entries filled
-  through a global leaf mark the slot's global filter and `Control::ctlb_globals`.
+  through a global leaf mark the slot's global filter and `Control::ctlb_globals`. On save, a nonempty
+  global filter is merged into the outgoing slot. Taking and clearing each live entry in one pass saves a
+  slot listed twice only once. The normal TLB clear handles skipped saves and lists still too large after
+  compaction.
 - **Check mode** (`NATEMU_PCID_CHECK=on`, tests only, free when off): at every load that keeps or restores a slot, each
   guest-RAM shadow and each restored code-TLB entry is compared with a read-only walk of the guest's tables under the
   loaded CR3, and the slot's label must be the loaded PCID; a difference seen twice is stop `pcid_check` (89). It found

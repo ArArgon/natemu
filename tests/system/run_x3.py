@@ -782,6 +782,22 @@ def cases():
     case('svr-disable-masks', X2_ON + SVR_ON + 'mov ecx, 0x835\nmov eax, 0x700\nxor edx, edx\nwrmsr\nmov ecx, 0x80f\nmov eax, 0xff\nwrmsr\nmov ecx, 0x835\nrdmsr\nmov ebx, eax\n', reached(rbx=0x10700))
     # x2APIC MSRs in xAPIC mode, and xAPIC's page in x2APIC mode (no APIC there: unassigned, all-ones by L3's rule).
     case('x2-msr-in-xapic', 'nop\nmov ecx, 0x803\nrdmsr\n', lambda o: [] if o['stop'] == 'guest_fault' and [smp.num(x) for x in o['fault']] == [13, 0, 0, BASE + 6] else [f"{o['stop']} {o['reason']} {o.get('fault')}"])
+    # Reuse one RDMSR for all eight empty ISR words (ECX selects, high RCX ignored)
+    # and then IA32_APIC_BASE, which must have the x2APIC enable bit set.
+    # Disable the APIC and revisit that decode: #GP(0) at RDMSR with both outputs untouched.
+    isr = X2_ON + 'xor r8d, r8d\nmov rcx, 0x100000810\n1: mov rax, -1\nmov rdx, -1\n'
+    isr_rip = at(isr)
+
+    def isr_fault(o):
+        fault = [smp.num(x) for x in o['fault']]
+        regs = [smp.num(o['gpr'][i]) for i in (0, 1, 2, 8)]
+        ok = (o['stop'] == 'guest_fault' and fault == [13, 0, 0, isr_rip]
+              and regs == [0xffffffffffffffff, 0x100000814, 0xffffffffffffffff, 8])
+        return [] if ok else [f"{o['stop']} fault {fault}, RAX RCX RDX R8 {list(map(hex, regs))}"]
+
+    case('x2-isr-mode-change', isr + 'rdmsr\ncmp ecx, 0x1b\nje 2f\nor rax, rdx\njnz 3f\n'
+         'inc r8d\ninc rcx\ncmp r8d, 8\njb 1b\nja 3f\nmov ecx, 0x1b\njmp 1b\n'
+         '2: test eax, 0x400\njz 3f\nand eax, 0xfffff3ff\nwrmsr\nmov rcx, 0x100000814\njmp 1b\n3:\n', isr_fault)
     case('xapic-page-in-x2', X2_ON + 'movabs eax, dword ptr [0xfee00030]\n', reached(rax=0xffffffff))
     # Timer register writes while it counts (11.5.4): a one-shot count that reached 0 (masked) stays 0 with no expiry when
     # the LVT switches to periodic and unmasks; a divide change keeps the current count (counting on at the new rate).

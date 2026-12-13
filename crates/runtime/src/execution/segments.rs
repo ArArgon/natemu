@@ -2,7 +2,7 @@
 //! LLDT, SLDT, LTR, STR, MOV (segment registers), JMP, CALL, RET, IRET; Vol.3 3.4 "Segment Selectors/Descriptors", 5
 //! "Protection", 8.2.3 and 8.7 (64-bit TSS)), executed as system transactions: every check raises its exception before
 //! any architectural change. Descriptor-table and TSS-descriptor reads and writes are implicit supervisor accesses
-//! through the guest walker (never a shadow: the walk is made at CPL 0 whatever the CPL, so a #PF has U/S = 0 and
+//! through the guest walker or its supervisor TLB (the walk is made at CPL 0 whatever the CPL, so a #PF has U/S = 0 and
 //! CR0.WP decides writes to read-only pages); operand and stack accesses are explicit, at the CPL. The SDM's
 //! accessed-bit write on a segment load and LTR's busy-bit write are real guest writes: a clear A bit in a read-only
 //! GDT page faults, as on hardware. A far transfer reads operands and stack slots in the source mode.
@@ -248,6 +248,8 @@ pub(super) fn wrap(c: &Cpu, v: u64) -> u64 {
 pub(super) enum OperandRange {
     Flat(Exception),
     Based,
+    /// An interrupt frame push or IRET pop, with the same address checks as Flat.
+    Frame(Exception),
 }
 
 impl From<Exception> for OperandRange {
@@ -258,7 +260,7 @@ impl From<Exception> for OperandRange {
 
 impl OperandRange {
     pub(super) fn fault(self) -> Exception {
-        match self { Self::Flat(fault) => fault, Self::Based => GP0 }
+        match self { Self::Flat(fault) | Self::Frame(fault) => fault, Self::Based => GP0 }
     }
 
     fn line(self, c: &Cpu, va: u64) -> u64 {
@@ -446,6 +448,25 @@ pub(super) fn pages(
     }
     let access = if write { Access::Write } else { Access::Read };
     let crosses = (last ^ va) >> 12 != 0;
+    // Only implicit table/TSS reads and supervisor interrupt frames. Use the walk's CPL for
+    // delivery (the old CPL may still be 3). Descriptor writes still get their own walk.
+    let reuse = !crosses && control.cpl == 0
+        && ((supervisor && !write) || matches!(range, OperandRange::Frame(_)));
+    if reuse {
+        let c = cache::control();
+        if c.uncached_count | c.uncached_fence == 0
+            && let Some(pa) = c.system_translation(va, write)
+        {
+            if c.speculation_barriers != 0 {
+                paging::speculation_barrier();
+            }
+            super::split_wait(s, &[pa]);
+            // Waiting can acknowledge a remote TLB flush. Never carry an old hit past it.
+            if cache::control().system_translation(va, write) == Some(pa) {
+                return Ok([pa, 0]);
+            }
+        }
+    }
     let mut gpa = [0u64; 2];
     for (k, at) in [va, range.line(&s.cpu, last & !4095)]
         .into_iter()
@@ -467,8 +488,8 @@ pub(super) fn pages(
                         let c = cache::control();
                         c.uncached_count != 0 || c.uncached_fence != 0
                     };
-                    let uncached = super::mmio::ram(t.gpa)
-                        && cpu::memory_type(msrs(), t.gpa, t.pat) == cpu::memory_type::UC;
+                    let kind = super::mmio::ram(t.gpa).then(|| cpu::memory_type(msrs(), t.gpa, t.pat));
+                    let uncached = kind == Some(cpu::memory_type::UC);
                     if uncached {
                         let c = cache::control();
                         (c.uncached_fence, c.uncached_resident) = (1, c.uncached_resident + 1);
@@ -476,6 +497,10 @@ pub(super) fn pages(
                     if owed || uncached {
                         // SAFETY: a barrier; no other effect.
                         unsafe { asm!("dmb ish") };
+                    } else if reuse && kind == Some(cpu::memory_type::WB)
+                        && guest_ram().range(t.gpa & !4095, 4096).is_some()
+                    {
+                        cache::control().remember_system_page(at, t.gpa, write);
                     }
                     break t.gpa;
                 }
@@ -781,7 +806,8 @@ fn far_return(s: &mut State, i: System) -> Result<u64, Exception> {
     }
     let pops = |s: &mut State, at: u64, n: usize| -> Result<[u64; 5], Exception> {
         let mut b = [0u8; 40];
-        aligned_operand(s, at, &mut b[..n * w as usize], w as usize, w, false, SS0)?;
+        let range = if iret { OperandRange::Frame(SS0) } else { OperandRange::Flat(SS0) };
+        aligned_operand(s, at, &mut b[..n * w as usize], w as usize, w, false, range)?;
         let mut words = [0u64; 5];
         for (k, word) in words.iter_mut().enumerate().take(n) {
             let mut q = [0u8; 8];

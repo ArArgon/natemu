@@ -1,6 +1,6 @@
 //! Exception and software-interrupt delivery through the 64-bit IDT (plan X1a; SDM Vol.3 7.12-7.15, Vol.2 INT n/INTO/
 //! INT3), executed as a resident transaction: every IDT, GDT/LDT and TSS read is an implicit supervisor access through
-//! the walker ([`segments::linear`], never a shadow), the frame is written at the new CPL, and an attempt that faults
+//! the walker or its supervisor TLB ([`segments::linear`]), the frame is written at the new CPL, and an attempt that faults
 //! changes no vCPU state (guest memory may hold an accessed bit or frame bytes on a writable page, as the SDM allows).
 //! A fault detected while delivering is chained per Table 7-5: a second contributory or page fault becomes #DF, a fault
 //! while delivering #DF is a shutdown (`stop::SHUTDOWN`), anything else is delivered serially. `tools/models/
@@ -257,7 +257,7 @@ fn attempt(s: &mut State, event: Event) -> Result<(), Exception> {
         &mut frame[..8 * slots.len()],
         true,
         new_cpl == 0,
-        [12, ext, 0],
+        segments::OperandRange::Frame([12, ext, 0]),
     );
     s.cpu.seg[SREG_CS] = cs;
     written?;

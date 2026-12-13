@@ -94,7 +94,7 @@ MUTATIONS = {
                                   ('pcid-kill', 'arena')),
     'ctlb-global-unmarked': ([(CACHE, '        control().ctlb_globals |= 1 << ((rip >> 21) & 63);\n        crate::tables::mark_global(rip);\n', '')],
                              ('pcid-kill', 'global')),
-    'ctlb-globals-not-saved': ([(CACHE, '    crate::tables::mark_globals(c.ctlb_globals);\n', '')], ('pcid-kill', 'global-capacity')),
+    'ctlb-globals-not-saved': ([(CACHE, '        crate::tables::mark_globals(globals);\n', '')], ('pcid-kill', 'global-capacity')),
     'ctlb-restore-ignores-generation': ([(CACHE, '        if !live(entry) {', '        if false {')], ('pcid-kill', 'base')),
     'writer-elsewhere-ignored': ([(CACHE, '        |slot| elsewhere |= 1 << slot,', '        |_| {},')], ('pcid-smc', 'base')),
     'pf-globals-ignored': ([(EXEC, '    slots_dropped(tables::drop_globals_elsewhere(cr2), area::pcid_switch::DROP_GLOBAL);\n', '')],

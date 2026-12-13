@@ -275,11 +275,48 @@ argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "hackbench3
 [suite.cases.guest-hackbench32-int80-profile.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
 
-# (U7: `guest-mem`'s profile: stress-ng's vm, mmap and fork phases, 1 vCPU.)
-# guest-hackbench-profile: guest-hackbench at 1 vCPU with the `perf` resident and its timing log (from exp-shadow-cost):
+# Matched syscall and pipe handoffs. A profile uses the same guest loop and a perf resident.
+[suite.cases.guest-switch]
+argv = ["python3", "tests/bench/switch_report.py", "--out", "{out}", "--vcpus", "{vcpus}",
+        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--emu", "natemu",
+        "--launch", "{launch}", "--natemu", "{natemu}"]
+[suite.cases.guest-switch.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+
+[suite.cases.guest-switch-profile]
+argv = ["python3", "tests/bench/switch_report.py", "--out", "{out}", "--vcpus", "{vcpus}",
+        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--emu", "natemu",
+        "--launch", "{launch}", "--natemu", "{natemu}", "--perf-log"]
+[suite.cases.guest-switch-profile.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
+
+[suite.cases.guest-switch-pti]
+argv = ["python3", "tests/bench/switch_report.py", "--out", "{out}", "--vcpus", "{vcpus}",
+        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--emu", "natemu",
+        "--launch", "{launch}", "--natemu", "{natemu}", "--pti"]
+[suite.cases.guest-switch-pti.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+
+[suite.cases.guest-switch-pti-profile]
+argv = ["python3", "tests/bench/switch_report.py", "--out", "{out}", "--vcpus", "{vcpus}",
+        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--emu", "natemu",
+        "--launch", "{launch}", "--natemu", "{natemu}", "--pti", "--perf-log"]
+[suite.cases.guest-switch-pti-profile.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
+
+[suite.cases.guest-switch-qemu]
+argv = ["python3", "tests/bench/switch_report.py", "--out", "{out}", "--vcpus", "{vcpus}",
+        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--emu", "qemu-multi", "--qemu", "{qemu_system}"]
+
+[suite.cases.guest-switch-reference]
+remote = true
+argv = ["python3", "tests/bench/switch_report.py", "--out", "{out}", "--vcpus", "{vcpus}",
+        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--emu", "kvm"]
+
+# guest-hackbench-profile: guest-hackbench at {vcpus} with the `perf` resident and its timing log (from exp-shadow-cost):
 # where a process-switching workload's time goes, its CR3 loads by form and its INVPCIDs (PCID stage 2's diagnosis).
 [suite.cases.guest-hackbench-profile]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "hackbench-profile", "--emu", "natemu", "--vcpus", "1",
+argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "hackbench-profile", "--emu", "natemu", "--vcpus", "{vcpus}",
         "--bench", "hackbench", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
         "--natemu", "{natemu}", "--perf-log"]
 [suite.cases.guest-hackbench-profile.launch]
@@ -294,6 +331,7 @@ argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "hackbench-
 [suite.cases.guest-hackbench-pti-profile.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
 
+# (U7: `guest-mem`'s profile: stress-ng's vm, mmap and fork phases, 1 vCPU.)
 [suite.cases.guest-mem-profile]
 argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "mem-profile", "--emu", "natemu", "--vcpus", "1",
         "--bench", "mem", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",

@@ -123,17 +123,19 @@ fn user(cpl: u64) -> bool {
 /// walkable whenever generated code runs. That clear has no `isb` of its own (docs/restructure/isb-eret.md): every caller
 /// goes on to the `eret` into generated code, a context synchronization event (SCTLR_EL1.EOS, checked at start), and
 /// nothing at EL1 in between walks TTBR1 or reads TCR_EL1 but directly: the resident lives in the lower half, IRQs masked.
+#[inline]
 pub fn select(cpl: u64, compat: bool) {
     let root: u64;
     unsafe { asm!("mrs {0}, ttbr0_el1", out(reg) root) };
-    let (loaded, all) = asids(root >> 48);
-    let class = if !user(cpl) { 0 } else if compat { 2 } else { 1 };
+    // Select the ASID with its class. Indexing the three ASIDs dynamically spills all three even on a hit.
+    let (loaded, [supervisor, user64, user32]) = asids(root >> 48);
+    let (class, asid) = if !user(cpl) { (0, supervisor) } else if compat { (2, user32) } else { (1, user64) };
     if loaded == class {
         return;
     }
     let ipa = (root & OUTPUT) - CLASS_ROOTS[loaded][0] as u64;
     let [lower, upper] = CLASS_ROOTS[class];
-    let (ttbr0, ttbr1) = ((ipa + lower as u64) | all[class] << 48, ipa + upper as u64);
+    let (ttbr0, ttbr1) = ((ipa + lower as u64) | asid << 48, ipa + upper as u64);
     unsafe {
         asm!("mrs {t}, tcr_el1", "orr {d}, {t}, #0x800000", "msr tcr_el1, {d}", "isb",
              "msr ttbr1_el1, {t1}", "msr ttbr0_el1, {t0}", "isb", "msr tcr_el1, {t}",
