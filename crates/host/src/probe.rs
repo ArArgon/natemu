@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 const CONFIG_REGISTERS: [u32; ID_REGISTERS.len()] = [2, 3, 7, 4, 5, 6];
 
 /// The startup lines' topics, in print order; `tests/lib/io_common.py` `STARTUP_TOPICS` is the same list (a test compares them).
-pub(crate) const TOPICS: [&str; 5] = ["cpu", "fp", "acceleration", "meltdown", "code cache"];
+pub(crate) const TOPICS: [&str; 6] = ["cpu", "fp", "acceleration", "meltdown", "code cache", "translation"];
 
 /// The launch options that change generated code or its reuse (see [`Probe::lines`]).
 pub(crate) struct Launch {
@@ -27,6 +27,8 @@ pub(crate) struct Launch {
     pub pool: bool,
     /// The disk cache's directory and cap in bytes, when on.
     pub compile_cache: Option<(std::path::PathBuf, u64)>,
+    /// `debug.translation.tier0`: EL1 Tier-0 compiler on miss (no promotion).
+    pub tier0: bool,
 }
 
 /// What the host's vCPU shows: the ID registers and whether Apple's TSO bit (ACTLR_EL1 bit 1) reads back set, and the
@@ -117,6 +119,7 @@ impl Probe {
             accel.join(" "),
             (if launch.speculation_barriers { "speculation barriers" } else { "none" }).into(),
             format!("pool {}, disk {disk}", onoff(launch.pool)),
+            (if launch.tier0 { "tier0 (no promotion)" } else { "fexc" }).into(),
         ];
         TOPICS.iter().zip(values).map(|(topic, value)| format!("natemu: {topic}: {value}")).collect()
     }
@@ -212,7 +215,7 @@ mod tests {
         1 << 44,      // AFP
         1 << 32,      // LSE2
     ];
-    const LAUNCH: Launch = Launch { speculation_barriers: false, accurate_fp: false, pool: true, compile_cache: None };
+    const LAUNCH: Launch = Launch { speculation_barriers: false, accurate_fp: false, pool: true, compile_cache: None, tier0: false };
     fn probe(f: impl FnOnce(&mut Probe)) -> Probe {
         let mut p = Probe { id: FULL, tso: true, forced_off: 0 };
         f(&mut p);
@@ -256,10 +259,12 @@ mod tests {
         );
         assert_eq!(lines[3], "natemu: meltdown: none");
         assert_eq!(lines[4], "natemu: code cache: pool on, disk off");
-        let on = Launch { speculation_barriers: true, accurate_fp: false, pool: false, compile_cache: Some(("/c".into(), 64 << 20)) };
+        assert_eq!(lines[5], "natemu: translation: fexc");
+        let on = Launch { speculation_barriers: true, accurate_fp: false, pool: false, compile_cache: Some(("/c".into(), 64 << 20)), tier0: true };
         let lines = p.lines(&on);
         assert_eq!(lines[3], "natemu: meltdown: speculation barriers");
         assert_eq!(lines[4], "natemu: code cache: pool off, disk 64 MiB at /c");
+        assert_eq!(lines[5], "natemu: translation: tier0 (no promotion)");
         assert_ne!(p.supported() & 1 << index("flagm"), 0);
     }
 

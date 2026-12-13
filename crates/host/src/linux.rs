@@ -1137,6 +1137,7 @@ impl Boot {
                 accurate_fp: self.accurate_fp,
                 pool: self.debug.pool.enabled,
                 compile_cache: self.compile_cache.dir.clone().map(|d| (d, self.compile_cache.cap)),
+                tier0: self.debug.translation.tier0,
             },
             compile_cache: self.compile_cache,
             code_shape: self.code_shape,

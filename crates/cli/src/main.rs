@@ -646,14 +646,6 @@ fn run(launch: &mut Launch, starts: u32) -> natemu::Result<Stop> {
     let summary = network_summary(boot.net, &boot.net_options);
     let vcpus = boot.vcpus;
     let prepared = report_prepared(boot.prepare(), &summary, &mut std::io::stderr().lock())?;
-    eprintln!(
-        "natemu: translation: {}",
-        if cfg.debug.translation.tier0 {
-            "tier0 (no promotion)"
-        } else {
-            "fexc"
-        }
-    );
     // SIGINT/SIGTERM cancel the run (a second one exits at once).
     prepared.canceller().on_signals();
     // EL0 sampler: SIGUSR1 toggles sampling while the VM runs.
