@@ -785,6 +785,7 @@ pub fn reset() {
     unsafe { (*lookup_area::<Block>(area::TAIL_RECORD)).flags = 0 };
     let (had_store_work, clear_pc_hints, now) = {
         let c = control();
+        c.invalidate_system_tlb();
         // (Code: the store's allocator's cursor, so the peak spans its reclamations.)
         for (p, used) in c.peak.iter_mut().zip([c.store_code_used, c.meta_used]) {
             *p = (*p).max(used);
@@ -1756,12 +1757,6 @@ pub fn lookup(
     Ok(Some((b, matched_walked)))
 }
 
-/// U6 ([`Control::sys_current`]): the stamps a system decode's entry carries, as they are now: the TLB's, the
-/// drains' and the flushes'.
-fn sys_current_stamps(global: bool, generation: u64) -> [u64; 3] {
-    let c = control();
-    [if global { c.global_epoch } else { c.epoch }, c.drain_serial, generation]
-}
 /// U6: the system decode this vCPU validated for (`rip`, `context`) and may use again with no lookup: nothing
 /// since has flushed the cache (`generation`, the vCPU's), loaded CR3 (a non-global decode), invalidated its page
 /// (INVLPG, #PF: [`sys_current_invlpg`]) or drained an invalidation of this vCPU. The caller still declines on a
@@ -1778,16 +1773,18 @@ pub fn sys_current(rip: u64, context: u64, generation: u64) -> Option<&'static B
         c.sys_current.swap(set, set + 1);
     }
     let e = &c.sys_current[set];
-    if [e[4], e[6], e[7]] != sys_current_stamps(e[3] != 0, generation) {
+    let epoch = if e[3] != 0 { c.global_epoch } else { c.epoch };
+    if e[4] != epoch || e[6] != c.drain_serial || e[7] != generation {
         return None;
     }
     Some(block_by_id(e[2] as u32))
 }
-/// U6: `b`, the decode at (`rip`, `context`) that a lookup just found and `admit` admitted, fetched through a global
-/// leaf or not, is remembered for [`sys_current`].
+/// U6: remember a one-page SYSTEM decode that passed `fast_sys_cacheable` and `admit`. On a hit
+/// `sys_fast` relies on these immutable properties of the record.
 pub fn sys_current_note(rip: u64, context: u64, b: &Block, global: bool, generation: u64) {
-    let stamps = sys_current_stamps(global, generation);
+    debug_assert!(b.flags & SYSTEM != 0 && b.source_gpa[1] == u64::MAX);
     let c = control();
+    let epoch = if global { c.global_epoch } else { c.epoch };
     let set = area::sys_current_slot(rip);
     // (The first way: a stale entry of this decode there is replaced, [`sys_current`] having moved it there; any
     // other moves to the second way, whose entry, the one used longest ago, goes.)
@@ -1795,7 +1792,7 @@ pub fn sys_current_note(rip: u64, context: u64, b: &Block, global: bool, generat
     if first[2] != 0 && (first[0] != rip || first[1] != context) {
         c.sys_current[set + 1] = first;
     }
-    c.sys_current[set] = [rip, context, u64::from(id_of(b)), u64::from(global), stamps[0], 0, stamps[1], stamps[2]];
+    c.sys_current[set] = [rip, context, u64::from(id_of(b)), u64::from(global), epoch, 0, c.drain_serial, generation];
     c.sys_regions |= area::sys_region_bit(rip);
 }
 /// U7: INVLPG or #PF of `address`: the decodes [`sys_current`] holds in its 2 MiB region go. That is the page's own
@@ -3270,30 +3267,27 @@ const SAVE_TAGS: usize = 1;
 const SAVE_REGIONS: usize = 4;
 const SAVE_GLOBALS: usize = 20;
 const SAVE_SLOTS: usize = 4096;
-/// PCID stage 3 (docs/restructure/pcid-stage3.md): this vCPU's code TLB at a CR3 load that leaves the slot it is for (the
-/// caller empties the table after, as at every load), saved at `save` (up to `cap` entries) with `tags`: the listed
-/// slots' entries (a slot since emptied by an INVLPG, a #PF or a kill is left out) and the region filter; nothing when
-/// the compacted live entries exceed `cap`.
+/// Move this vCPU's live code-TLB entries and filters to the outgoing slot. The following [`tlb`] clears the
+/// filters and, when the compacted list exceeds `cap` and cannot be saved, the table itself.
 pub fn ctlb_save(save: *mut u64, cap: usize, tags: [u64; 3]) {
     use area::pcid_code::*;
-    let c = control();
-    let mut listed = c.ctlb_listed as usize;
+    let mut listed = control().ctlb_listed as usize;
     if listed == 0 {
         unsafe { save.add(SAVE_COUNT).write(u64::MAX) };
         return;
     }
     // (The outgoing slot's filter covers its code TLB's global fills: saved with its record by the switch after.)
-    crate::tables::mark_globals(c.ctlb_globals);
+    let globals = control().ctlb_globals;
+    if globals != 0 {
+        crate::tables::mark_globals(globals);
+    }
+    let c = control();
     if listed > cap {
         compact_ctlb_list(c);
         listed = c.ctlb_listed as usize;
-        if listed == 0 {
+        if listed == 0 || listed > cap {
             unsafe { save.add(SAVE_COUNT).write(u64::MAX) };
-            return;
-        }
-        if listed > cap {
-            unsafe { save.add(SAVE_COUNT).write(u64::MAX) };
-            c.pcid_code[OVERFLOWED] += 1;
+            c.pcid_code[OVERFLOWED] += u64::from(listed > cap);
             return;
         }
     }
@@ -3302,7 +3296,8 @@ pub fn ctlb_save(save: *mut u64, cap: usize, tags: [u64; 3]) {
     let mut n = 0;
     for k in 0..listed {
         let slot = unsafe { ctlb_list().add(k).read() };
-        let entry = unsafe { ctlb_table().add(slot as usize).read() };
+        // A refill after invalidation can list a slot twice. Taking it once also avoids a second pass to clear it.
+        let entry = unsafe { ctlb_table().add(slot as usize).replace(0) };
         if entry != 0 {
             unsafe {
                 slots.add(n).write(slot);
@@ -3318,9 +3313,11 @@ pub fn ctlb_save(save: *mut u64, cap: usize, tags: [u64; 3]) {
         for (i, r) in c.ctlb_regions.into_iter().enumerate() {
             save.add(SAVE_REGIONS + i).write(r);
         }
-        save.add(SAVE_GLOBALS).write(c.ctlb_globals);
+        save.add(SAVE_GLOBALS).write(globals);
         save.add(SAVE_COUNT).write(n as u64);
     }
+    c.ctlb_listed = 0;
+    c.ctlb_clears += 1;
     c.pcid_code[SAVES] += 1;
 }
 /// PCID stage 3: restores the code TLB saved at `save` (up to `cap` entries) into this vCPU's (empty after the load's
@@ -5856,6 +5853,7 @@ fn region(r: u64) -> (usize, u64) {
 /// and global (`L1_GLOBAL_PAGES`, `l1_global_regions`) private filters before walking the page's and its region's linear
 /// chains (piece L), matching `dl1[0]` tag pages (and `L1_LARGE` 2 MiB regions); entries into guard stubs have no items.
 pub fn invlpg(address: u64, fault: bool) {
+    control().invalidate_system_page(address);
     crate::execution::page_record::invalidated(address);
     ctlb_invalidate(address);
     sys_current_invlpg(address);
@@ -6268,6 +6266,7 @@ pub fn writers_dropped(dropped: u64) {
 /// of the page; `false` (nothing done) when the map is lossy: the caller resets every shadow instead.
 pub fn drop_writable(gpa: u64) -> Result<bool, natemu_abi::shadow::Error> {
     use natemu_abi::writers::{count, drop_page};
+    control().invalidate_system_tlb();
     let e = writer_epochs();
     if e.lossy() {
         control().writers[count::LOSSY_RESETS] += 1;

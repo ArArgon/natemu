@@ -102,24 +102,28 @@ pub(super) fn transaction(s: &mut State, i: System) -> Result<(), Exception> {
         }
         system::XSAVE | system::XSAVEC => {
             let compact = i.kind == system::XSAVEC;
+            let x87 = rfbm & 1 != 0;
+            let mx = rfbm & if compact { 2 } else { 6 } != 0;
+            let avx = rfbm & 4 != 0;
+            let header_end = HEADER + if compact { 16 } else { 8 };
             legacy(&s.cpu, &mut img);
-            for q in 0..32 {
-                img[AVX + 8 * q..AVX + 8 * q + 8].copy_from_slice(&ymm_hi(q).to_le_bytes());
+            if avx {
+                for q in 0..2 * xmms {
+                    img[AVX + 8 * q..AVX + 8 * q + 8].copy_from_slice(&ymm_hi(q).to_le_bytes());
+                }
             }
             // The parts RFBM selects (MXCSR and MXCSR_MASK with SSE or, for XSAVE, AVX), then XSTATE_BV (and XSAVEC's
             // XCOMP_BV).
             let parts: [(bool, usize, usize); 6] = [
-                (rfbm & 1 != 0, 0, 24),
-                (rfbm & 1 != 0, 32, 160),
-                (rfbm & if compact { 2 } else { 6 } != 0, 24, 32),
+                (x87, 0, 24),
+                (x87, 32, 160),
+                (mx, 24, 32),
                 (rfbm & 2 != 0, 160, xmm_end),
-                (true, HEADER, HEADER + if compact { 16 } else { 8 }),
-                (rfbm & 4 != 0, AVX, avx_end),
+                (true, HEADER, header_end),
+                (avx, AVX, avx_end),
             ];
-            let (lo, hi) = parts
-                .iter()
-                .filter(|p| p.0)
-                .fold((AREA, 0), |(lo, hi), p| (lo.min(p.1), hi.max(p.2)));
+            let lo = if x87 { 0 } else if mx { 24 } else { HEADER };
+            let hi = if avx { avx_end } else { header_end };
             // Every page the stores reach (both ends of [lo, hi) are stored, so each page in it is) walked for write first;
             // as `linear`, nothing is written unless all of it is guest RAM (M3: a device page stops first).
             let span = Span::walk(s, va.wrapping_add(lo as u64), hi - lo, true, nc)?;
@@ -128,30 +132,24 @@ pub(super) fn transaction(s: &mut State, i: System) -> Result<(), Exception> {
                 img[HEADER + 8..HEADER + 16].copy_from_slice(&(COMPACTED | rfbm).to_le_bytes());
                 rfbm
             } else {
-                span.copy(s, HEADER - lo, &mut img[HEADER..HEADER + 8], false);
+                span.copy_held(s, HEADER - lo, &mut img[HEADER..HEADER + 8], false);
                 word(&img, HEADER) | rfbm
             };
             img[HEADER..HEADER + 8].copy_from_slice(&bv.to_le_bytes());
             for &(on, from, to) in &parts {
                 if on {
-                    span.copy(s, from - lo, &mut img[from..to], true);
+                    span.copy_held(s, from - lo, &mut img[from..to], true);
                 }
             }
         }
         system::XRSTOR => {
-            // The header (all 64 bytes, in the area's first page with the 64-byte alignment) is read first, but its canonical
+            // The header (all 64 bytes, in one page with the 64-byte alignment) is read first, but its canonical
             // check starts at the area's base: a non-canonical base is #GP/#SS before a #PF on the header's page.
             if nc.outside(&s.cpu, va, HEADER as u64 + 64) {
                 return Err(nc.fault());
             }
-            linear(
-                s,
-                va.wrapping_add(HEADER as u64),
-                &mut img[HEADER..AVX],
-                false,
-                false,
-                nc,
-            )?;
+            let header = Span::walk(s, va.wrapping_add(HEADER as u64), AVX - HEADER, false, nc)?;
+            header.copy_held(s, 0, &mut img[HEADER..AVX], false);
             let (bv, comp, reserved) = (
                 word(&img, HEADER),
                 word(&img, HEADER + 8),
@@ -197,25 +195,23 @@ pub(super) fn transaction(s: &mut State, i: System) -> Result<(), Exception> {
             } else {
                 LEGACY
             };
+            // The header walk set A and holds its page against split locks. If the whole image fits,
+            // all reads are aligned and canonical on that page. Still read only the selected ranges, in order.
+            let image = header.same_ram_page(va, avx_end);
+            let mut read = |from: usize, to: usize| {
+                let buf = &mut img[from..to];
+                if let Some(span) = &image {
+                    span.copy_held(s, from, buf, false);
+                    Ok(())
+                } else {
+                    linear(s, va.wrapping_add(from as u64), buf, false, false, nc)
+                }
+            };
             if lo < hi {
-                linear(
-                    s,
-                    va.wrapping_add(lo as u64),
-                    &mut img[lo..hi],
-                    false,
-                    false,
-                    nc,
-                )?;
+                read(lo, hi)?;
             }
             if restore & 4 != 0 {
-                linear(
-                    s,
-                    va.wrapping_add(AVX as u64),
-                    &mut img[AVX..avx_end],
-                    false,
-                    false,
-                    nc,
-                )?;
+                read(AVX, avx_end)?;
             }
             let mxcsr = if mx {
                 Some(mxcsr(&img)?)

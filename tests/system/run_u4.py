@@ -922,7 +922,8 @@ def global_dirty(n, variant, mutate):
 
 def frame_sys(n, variant, mutate):
     """Track 2 (`try_frame_sys` expansion): proves in-frame commit on warm 64-bit loops and verifies CR2/CR8/(V)LDMXCSR/
-    MOV_FROM_SREG edge cases, Compat32 boundaries, `#UD`, and `NOP_RUN` chaining."""
+    MOV_FROM_SREG edge cases, Compat32 boundaries, `#UD`, and `NOP_RUN` chaining. Warm FS/GS base
+    accesses, XSAVEC/XRSTOR and CR3 writes must also stay below the full-linker limits."""
     M = 200
     V55, V56, V70 = 0x55, 0x56, 0x70
     P_MAP, P_UNMAP = 0x220000, 0x221000
@@ -975,7 +976,7 @@ def frame_sys(n, variant, mutate):
     setup = (
         '    xor r8d, r8d\n    xor r9d, r9d\n'
         + f'    mov qword [{d + 0xe0:#x}], 0\n'
-        '    mov rax, cr4\n    or rax, 0x40200\n    mov cr4, rax\n'
+        '    mov rax, cr4\n    or rax, 0x50200\n    mov cr4, rax\n'
         '    xor ecx, ecx\n    xgetbv\n    or eax, 7\n    xor ecx, ecx\n    xsetbv\n'
         f'    mov ecx, {MSR_KERNEL_GS:#x}\n    mov eax, {MX_GS:#x}\n    xor edx, edx\n    wrmsr\n'
         f'    mov rax, cr0\n    mov [{d + 0xc0:#x}], rax\n'
@@ -1006,6 +1007,14 @@ def frame_sys(n, variant, mutate):
         + f'    mov rbx, 0xdeadbeef12340000\n    mov bx, ds\n    mov rcx, 0xdeadbeef12340010\n    cmp rbx, rcx\n' + chk('je', 'w_s1')
         + f'    mov eax, fs\n    test eax, eax\n' + chk('jz', 'w_s2')
         + f'    xor ecx, ecx\n    mov rcx, gs\n    test rcx, rcx\n' + chk('jz', 'w_s3')
+        + f'    mov eax, {d:#x}\n    wrfsbase rax\n    rdfsbase rcx\n    cmp rcx, rax\n' + chk('je', 'w_fs')
+        + '    cmp dword [fs:0], 0x1f80\n' + chk('je', 'w_fs_mem')
+        + '    wrgsbase eax\n    swapgs\n    rdgsbase rbx\n'
+        + f'    cmp rbx, {MX_GS:#x}\n' + chk('je', 'w_gs_swap')
+        + '    swapgs\n    rdgsbase ebx\n    cmp rbx, rax\n' + chk('je', 'w_gs')
+        + '    movd xmm0, r12d\n    mov eax, 7\n    xor edx, edx\n    xsavec [0x230000]\n'
+        + '    pxor xmm0, xmm0\n    xrstor [0x230000]\n    movd ecx, xmm0\n    cmp ecx, r12d\n' + chk('je', 'w_xstate')
+        + f'    mov rax, [{d + 0xc8:#x}]\n    mov cr3, rax\n'
         + f'    inc r8\n    dec r12d\n    jnz {l}_loop\n'
         + '    xor eax, eax\n    mov cr8, rax\n'
         + f'    jmp {l}_after_mx_const\n{l}_mx_daz: dd 0x1fc0\n{l}_after_mx_const:\n'
@@ -1105,7 +1114,7 @@ def frame_sys(n, variant, mutate):
         + '    db 0xb8, 0x00, 0x00, 0x34, 0x12\n'
         + '    db 0x66, 0x8c, 0xe0\n'
         + '    db 0x3d, 0x00, 0x00, 0x34, 0x12\n'
-        + '    je ' + f'{l}_c32_ok\n    bts qword [{d + 0xe0:#x}], 39\n    inc r9\n{l}_c32_ok:\n'
+        + chk('je', 'c32')
         + '    db 0x31, 0xc0\n'
         + '    db 0x8e, 0xd8\n'
         + '    db 0xbb, 0x03, 0x00, 0x00, 0x00\n'

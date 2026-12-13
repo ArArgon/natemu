@@ -1157,6 +1157,13 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
     }
 }
 
+/// The switch instructions need the bank, but can use the admitted decode directly. There is no returning
+/// host request in the transaction. XSAVEC/XRSTOR use resident memory accesses (a device access stops).
+/// A CR3 write goes through the full load and invalidation before looking for the successor.
+#[inline(always)]
+fn switch_system(i: &System) -> bool {
+    matches!(i.kind, system::XSAVEC | system::XRSTOR) || (i.kind == system::MOV_TO_CR && i.cr == 3)
+}
 /// Perf chunk 22: the fast path of a literal exit to a kept SYSCALL or SYSRET (the two resident trips of a guest system
 /// call). It works on the state record in place (no [`load`], no record copy in [`enter`]) and, where [`linker`] and
 /// [`find`] would make two passes (the instruction, then its target), makes the one boundary check before the
@@ -1198,12 +1205,13 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
 /// for the interpreter in `State::debug`; refused compatibility segments; a new code context) is what IRET leaves, and
 /// [`sys_commit`] tests it the same way.
 #[inline(always)]
-fn sys_fast_kind(kind: u32) -> bool {
-    matches!(
-        kind,
+fn sys_fast_kind(i: &System) -> bool {
+    switch_system(i) || matches!(
+        i.kind,
         system::SYSCALL
             | system::SYSRET
             | system::SYSENTER
+            | system::RDMSR
             | system::INT
             | system::IRET
             | system::JMP_FAR
@@ -1239,6 +1247,7 @@ fn frame_sys_kind(i: &System) -> bool {
         return true;
     }
     match i.kind {
+        system::RDFSBASE..=system::WRGSBASE => true,
         system::MOV_FROM_CR => matches!(i.cr, 0 | 2 | 3 | 4 | 8),
         system::MOV_TO_CR => i.cr == 8,
         system::MOV_FROM_SREG => i.memory == 0 && i.cr <= SREG_GS as u32,
@@ -1247,7 +1256,7 @@ fn frame_sys_kind(i: &System) -> bool {
 }
 #[inline(always)]
 fn fast_sys_cacheable(i: &System) -> bool {
-    sys_fast_kind(i.kind) || frame_sys_kind(i)
+    sys_fast_kind(i) || frame_sys_kind(i)
 }
 /// Result passed from [`sys_fast`] to [`link_fast`] so a single `svc::LINK` exit never probes L1/L2 twice.
 enum SysFastOutcome {
@@ -1388,6 +1397,20 @@ unsafe fn fallback_after_frame_commit(
     completed(s);
     unsafe { after_system(ran_id, generation, None) }
 }
+/// As in `bank`, only CPL-0 GS is authoritative in the frame (inline SWAPGS).
+/// Ignore stores through the guest-state alias to FS and user GS.
+fn frame_segment_base(cpu: &Cpu, segment: usize) -> u64 {
+    match segment {
+        SREG_GS if cpu.cpl == 0 => unsafe {
+            // SAFETY: GS_BASE is an aligned u64 in the EL1 mapping of this vCPU's frame.
+            (FRAME_VA as *const u64)
+                .byte_add(frame::GS_BASE as usize)
+                .read_volatile()
+        },
+        SREG_FS | SREG_GS => cpu.seg[segment].base,
+        _ => 0,
+    }
+}
 /// In-frame execution of 64-bit `(V)LDMXCSR` without banking: computes EA using current `rip` and live `GS_BASE`,
 /// verifies shadow Normal WB guest RAM leaf with optional speculation barrier, validates `MXCSR_MASK`, and commits mirrors.
 #[inline(never)]
@@ -1423,17 +1446,7 @@ unsafe fn try_frame_ldmxcsr(frame_ptr: *mut NativeFrame, s: &mut State, rip: u64
     if i.prefixes & system::ADDRESS32 != 0 {
         ea = ea as u32 as u64;
     }
-    let seg_base = match i.segment as usize {
-        SREG_FS => s.cpu.seg[SREG_FS].base,
-        SREG_GS if s.cpu.cpl == 0 => unsafe {
-            (FRAME_VA as *const u64)
-                .byte_add(frame::GS_BASE as usize)
-                .read_volatile()
-        },
-        SREG_GS => s.cpu.seg[SREG_GS].base,
-        _ => 0,
-    };
-    let va = ea.wrapping_add(seg_base);
+    let va = ea.wrapping_add(frame_segment_base(&s.cpu, i.segment as usize));
     if segments::outside(&s.cpu, va, 4)
         || (va & 4095) > 4092
         || (alignment_check(&s.cpu) != 0 && va & 3 != 0)
@@ -1524,7 +1537,7 @@ unsafe fn try_frame_sys(
         };
         let (b, step_pages) = cur;
         let i = cache::system_of(b);
-        if step_idx == 1 && sys_fast_kind(i.kind) {
+        if step_idx == 1 && sys_fast_kind(&i) {
             if ran_id.is_some() {
                 s.linker = s.linker.saturating_sub(1);
             }
@@ -1590,6 +1603,15 @@ unsafe fn try_frame_sys(
                 }
                 if eax_in == 1 {
                     msr_set(cpu::msr(cpu::MSR_UCODE_REV).unwrap(), 0);
+                }
+            }
+            system::RDFSBASE..=system::WRGSBASE => {
+                if compat || i.reg >= 16 {
+                    return decline;
+                }
+                let reg = unsafe { &mut (*frame_ptr).x[SRA[i.reg as usize] as usize] };
+                if syscalls::fsgsbase(&mut s.cpu, &i, Some(reg)).is_err() {
+                    return decline;
                 }
             }
             system::MOV_FROM_CR => {
@@ -1793,20 +1815,23 @@ unsafe fn sys_fast(frame_ptr: *mut NativeFrame, elr: u64) -> SysFastOutcome {
     let generation = s.generation;
     let context = s.cpu.code_context();
     let svc = elr.wrapping_sub(4);
-    let mut cached_ran: Option<(&'static Block, u64)> = None;
+    let mut cached_exit = None;
     // U6: a decode this vCPU validated and nothing has invalidated since ([`cache::sys_current`]) is used as it is
     // (`main` took a current decode the same way): no page record, shared-table probe or `admit`. A peer's decode is
     // still held against this vCPU's limits (review M8), which may have moved.
     let current = cache::sys_current(rip, context, generation)
         .filter(|b| b.owner == s.vcpu as u32 || !debug_refuses(s, rip, b, true));
-    let (sys_block, sys_pages, global) = if let Some(b) = current {
-        (Some(b), 1 + u64::from(b.source_gpa[1] != u64::MAX), false)
+    let (sys_b, sys_pages, i) = if let Some(b) = current {
+        crate::perf::leave(p);
+        // Every sys_current_note admitted a one-page, fast_sys_cacheable SYSTEM record.
+        let i = cache::system_of(b);
+        debug_assert!(fast_sys_cacheable(&i));
+        (b, 1, i)
     } else {
-        let ran = cache::block_at(svc);
-        let at = ran.and_then(|b| link_point_of(b, svc));
-        if let (Some(b), Some(o)) = (ran, at) {
-            cached_ran = Some((b, o));
-            if b.rep_exit(o) {
+        cached_exit = cache::block_at(svc).and_then(|b| link_point_before(b, svc).map(|point| (b, point)));
+        let cached_ran = cached_exit.map(|(b, point)| (b, u64::from(point.offset)));
+        if let Some((b, o)) = cached_ran {
+            if b.rep_exits != 0 && b.rep_exit(o) {
                 crate::perf::leave(p);
                 match unsafe { try_rep_exit_zero(frame_ptr, s, b, o, rip, context, generation) } {
                     FrameSysResult::Enter(entry, ac) => {
@@ -1869,60 +1894,42 @@ unsafe fn sys_fast(frame_ptr: *mut NativeFrame, elr: u64) -> SysFastOutcome {
                 ran: cached_ran,
             };
         }
-        (Some(b), u64::from(hit0) + u64::from(f1.is_some() && hit1), global)
+        let i = cache::system_of(b);
+        // A peer's decode of frames this vCPU has not marked goes the full way, which marks them.
+        if !fast_sys_cacheable(&i) || admit(s, cache::id_of(b), rip, generation, false) != cache::Admit::Yes {
+            declined(s, rip, SysFastDecline::NotCurrent);
+            return SysFastOutcome::SkipLinkFast;
+        }
+        // One page only: a crossing decode's second leaf is not looked at here.
+        if b.source_gpa[1] == u64::MAX {
+            cache::sys_current_note(rip, context, b, global, generation);
+        }
+        (b, u64::from(hit0) + u64::from(f1.is_some() && hit1), i)
     };
-    if current.is_some() {
-        crate::perf::leave(p);
-    }
-    let Some(sys_b) = sys_block
-        .filter(|b| b.flags & cache::SYSTEM != 0)
-        .filter(|b| fast_sys_cacheable(&cache::system_of(b)))
-        // (U2: a peer's decode of frames this vCPU has not marked goes the full way, which marks them.)
-        .filter(|b| {
-            if current.is_some() {
-                return true;
-            }
-            let admitted = admit(s, cache::id_of(b), rip, generation, false) == cache::Admit::Yes;
-            // (One page only: a crossing decode's second leaf is not looked at here.)
-            if admitted && b.source_gpa[1] == u64::MAX {
-                cache::sys_current_note(rip, context, b, global, generation);
-            }
-            admitted
-        })
-    else {
-        declined(s, rip, SysFastDecline::NotCurrent);
-        return SysFastOutcome::SkipLinkFast;
-    };
-    let i = cache::system_of(sys_b);
     // The block that ran the exit and the exit's own link point (the one its `svc` follows), found once: its target (for
     // shared code its translation's, moved to the address it runs for, as in `linker`) must be x0.
-    let (ran, at) = match cached_ran {
+    let (ran, point) = match cached_exit {
         Some(pair) => pair,
         None => {
             let Some(ran) = cache::block_at(svc) else {
                 declined(s, rip, SysFastDecline::Boundary);
                 return SysFastOutcome::SkipLinkFast;
             };
-            let Some(at) = link_point_of(ran, svc) else {
+            let Some(point) = link_point_before(ran, svc) else {
                 declined(s, rip, SysFastDecline::Other);
                 return SysFastOutcome::SkipLinkFast;
             };
-            (ran, at)
+            (ran, point)
         }
     };
     let here = cache::running_rip(ran);
-    let Some(point) = ran
-        .links
-        .iter()
-        .find(|p| u64::from(p.offset) == at)
-        .filter(|p| natemu_abi::pic::moved(p.target, ran.rip, here, cache::bits32(ran.context)) == rip)
-    else {
+    if natemu_abi::pic::moved(point.target, ran.rip, here, cache::bits32(ran.context)) != rip {
         declined(s, rip, SysFastDecline::Other);
         return SysFastOutcome::SkipLinkFast;
-    };
+    }
     if ran.flags & cache::STEP != 0
         || cache::is_dead(ran)
-        || ran.rep_exit(u64::from(point.offset))
+        || (ran.rep_exits != 0 && ran.rep_exit(u64::from(point.offset)))
     {
         declined(s, rip, SysFastDecline::Boundary);
         return SysFastOutcome::SkipLinkFast;
@@ -1969,11 +1976,14 @@ unsafe fn sys_commit(
         && match i.kind {
             system::SYSCALL => sce && s.cpu.code_mode() == Some(CodeMode::Bits64),
             system::SYSRET => sce && s.cpu.cpl == 0 && (i.size != 8 || paging::canonical(s.cpu.gpr[1])),
-            system::SYSENTER => msr_get(cpu::msr(cpu::MSR_SYSENTER_CS).unwrap()) & 0xfffc != 0,
+            system::SYSENTER => msr_get(const { cpu::msr(cpu::MSR_SYSENTER_CS).unwrap() }) & 0xfffc != 0,
+            // Only x2APIC ISR reads. ECX is live on each visit. The resident transaction
+            // still checks x2APIC mode (#GP if disabled) and synchronizes lazy EOI.
+            system::RDMSR => s.cpu.cpl == 0 && matches!(s.cpu.gpr[1] as u32, 0x810..=0x817),
             system::INT | system::IRET => true,
             // (U7, [`sys_fast_kind`]: the far transfers make their own checks and deliver their own faults, as IRET.)
             system::JMP_FAR | system::CALL_FAR | system::RET_FAR => true,
-            _ => false,
+            _ => switch_system(&i),
         };
     if !commits {
         return declined(s, rip, SysFastDecline::Other);
@@ -1984,6 +1994,7 @@ unsafe fn sys_commit(
         c.page_hits += pages;
     }
     let generation = s.generation;
+    let invalidations = s.invalidations;
     s.linker += u64::from(ran.is_some());
     s.l2_hits += 1;
     system(s, i);
@@ -1991,6 +2002,9 @@ unsafe fn sys_commit(
     if s.debug != 0
         || s.cpu.rflags & RFLAGS_TF != 0
         || !events::none(s)
+        // XSAVEC can overwrite code. Resume via find's drain if the transaction wrote code
+        // or a peer requested work while we were accessing the image or switching roots.
+        || (switch_system(&i) && (s.invalidations != invalidations || cache::pending_or_barrier(s.vcpus as usize)))
         || (s.cpu.seg[SREG_CS].attributes & ATTR_L == 0 && s.cpu.compat_refused().is_some())
     {
         declined(s, rip, SysFastDecline::After);
@@ -2270,7 +2284,7 @@ unsafe fn miss_fast(frame_ptr: *mut NativeFrame) {
         crate::perf::leave(p);
         if let Some(b) = current {
             let i = cache::system_of(b);
-            if sys_fast_kind(i.kind) {
+            if sys_fast_kind(&i) {
                 unsafe { sys_commit(s, frame, rip, i, None, None) };
             } else if frame_sys_kind(&i) {
                 match unsafe { try_frame_sys(frame_ptr, s, rip, b, 0, None, s.generation) } {
@@ -2310,7 +2324,7 @@ unsafe fn miss_fast(frame_ptr: *mut NativeFrame) {
             if target.source_gpa[1] == u64::MAX {
                 cache::sys_current_note(rip, context, target, target_walked & cache::WALK_GLOBAL != 0, s.generation);
             }
-            if sys_fast_kind(i.kind) {
+            if sys_fast_kind(&i) {
                 cache::control().page_hits += used_hits;
                 unsafe { sys_commit(s, frame, rip, i, None, None) };
             } else {
@@ -2785,7 +2799,7 @@ fn declined(s: &State, rip: u64, reason: SysFastDecline) {
     {
         let syscall = |b: &Block| {
             b.flags & cache::SYSTEM != 0
-                && sys_fast_kind(cache::system_of(b).kind)
+                && sys_fast_kind(&cache::system_of(b))
         };
         if reason == SysFastDecline::After
             || cache::kept_at(rip, s.cpu.code_context()).is_some_and(syscall)
@@ -4364,8 +4378,7 @@ fn tlb_load(s: &mut State, pcid: u64, keep: bool) {
     // A UC page shadowed for the step block before this instruction is in the outgoing slot: it goes now, not at the
     // next entry (which would look for it in the incoming slot).
     uncached_end(s);
-    // PCID stage 3: the outgoing slot's code TLB is saved before the load empties it (with CR4.PCIDE 0 no load keeps
-    // a slot, so nothing would restore it).
+    // Move the code TLB into the outgoing slot when it can be retained by PCID or by root validation.
     let outgoing = tables::current_slot();
     if (keep || tables::current_label() != pcid + 1)
         && let Some((save, cap)) = tables::code_save(outgoing).filter(|_| {
@@ -4375,6 +4388,8 @@ fn tlb_load(s: &mut State, pcid: u64, keep: bool) {
         cache::ctlb_save(save, cap, code_tags(outgoing));
     }
     cache::tlb(false);
+    // System accesses cache only the active address space. Even NOFLUSH can select a different root.
+    cache::control().invalidate_system_tlb();
     let switch = tables::switch(pcid, keep);
     let kind = match switch {
         shadow::Switch::Reset => RESET,
@@ -4563,6 +4578,7 @@ pub(super) fn page_faulted(s: &mut State, cr2: u64) {
 }
 /// Removes every shadow of this vCPU (both spaces) and its writable bits, and counts the reset.
 fn reset_shadows(s: &mut State) {
+    cache::control().invalidate_system_tlb();
     crate::study::reset();
     pcid_forget(s, None); // (stage 2's reset-all reaches every slot)
     page_record::drop_slots(u64::MAX);
@@ -4691,9 +4707,9 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
     crate::perf::enter(crate::perf::ENTER);
     uncached_end(s);
     served(s);
-    // Every segment/base or mode change that returns to native code comes through this full
-    // entry, including a fast SYSRET. A link, fast miss, or precise retry keeps the same hidden
-    // descriptors; while 64-bit code runs (including inline SWAPGS), neither view is published.
+    // Every change to a compatibility segment view comes through full entry, including a fast
+    // SYSRET. In 64-bit code neither view is published, even across inline SWAPGS or in-frame
+    // WRFSBASE/WRGSBASE. The bases are not part of the 64-bit code context.
     cache::publish_segment_view(s.cpu.compat_segment_records());
     let was_mid_string = s.mid_string != 0;
     s.mid_string = 0; // the next resident entry is at another boundary
@@ -4716,44 +4732,26 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
     };
     s.shadow_entry = if shadowed { pc } else { 0 };
     (s.cpu.mov_ss, s.sti_shadow) = (0, 0);
-    for (at, value) in frame::flag_bytes(s.cpu.rflags) {
-        // SAFETY: the frame page is mapped EL1 read/write at FRAME_VA; `at` lies inside it.
-        unsafe { (FRAME_VA as *mut u8).add(at as usize).write_volatile(value) };
-    }
-    for (at, base) in [
-        (frame::FS_BASE, s.cpu.seg[SREG_FS].base),
-        (frame::GS_BASE, s.cpu.seg[SREG_GS].base),
-    ] {
-        // SAFETY: as above; the fields are 8-byte aligned (abi `guest_state_page_layout`).
-        unsafe {
-            (FRAME_VA as *mut u64)
-                .byte_add(at as usize)
-                .write_volatile(base)
-        };
-    }
+    // SAFETY: FRAME_VA is mapped EL1 read/write. All offsets below are in the frame
+    // and the 64-bit fields are aligned (abi `guest_state_page_layout`).
+    let write8 = |at: u32, value| unsafe { (FRAME_VA as *mut u8).add(at as usize).write_volatile(value) };
+    let write64 = |at: u32, value| unsafe { (FRAME_VA as *mut u64).byte_add(at as usize).write_volatile(value) };
+    frame::flag_bytes(s.cpu.rflags, write8);
+    write64(frame::FS_BASE, s.cpu.seg[SREG_FS].base);
+    write64(frame::GS_BASE, s.cpu.seg[SREG_GS].base);
     // Perf chunk 17: IA32_KERNEL_GS_BASE, which a CPL-0 block's inline SWAPGS exchanges with GS.base (both banked back after
     // CPL-0 code, [`bank`]); 0 at CPL > 0, so a CPL-3 block never finds the kernel's value in the page.
     let kernel_gs = if s.cpu.cpl == 0 {
-        msr_get(cpu::msr(cpu::MSR_KERNEL_GS_BASE).unwrap())
+        msr_get(const { cpu::msr(cpu::MSR_KERNEL_GS_BASE).unwrap() })
     } else {
         0
     };
-    unsafe {
-        (FRAME_VA as *mut u64)
-            .byte_add(frame::KERNEL_GS_BASE as usize)
-            .write_volatile(kernel_gs)
-    };
+    write64(frame::KERNEL_GS_BASE, kernel_gs);
     // Perf chunk 26: CR2 and CPL-0 CR8 cached in the frame page for inline MOV r64, CR2 / MOV CR8; 0 at CPL > 0.
     let cr2 = if s.cpu.cpl == 0 { s.cpu.cr2 } else { 0 };
     let cr8 = if s.cpu.cpl == 0 { s.cpu.cr8 as u8 } else { 0 };
-    unsafe {
-        (FRAME_VA as *mut u64)
-            .byte_add(frame::CR2 as usize)
-            .write_volatile(cr2);
-        (FRAME_VA as *mut u8)
-            .add(frame::CR8 as usize)
-            .write_volatile(cr8);
-    };
+    write64(frame::CR2, cr2);
+    write8(frame::CR8, cr8);
     // Perf P2: the GDT a CPL-0 block's inline VERW reads: base and limit less 7 when every whole descriptor inside the limit
     // lies in one page at a canonical address (base 8-aligned, [base, base + limit] canonical without wrapping), else 0 and
     // 0, as at CPL > 0 (every inline VERW then exits to the resident's). Never read back: GDTR changes only in the resident
@@ -4771,23 +4769,11 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
     } else {
         (0, 0)
     };
-    unsafe {
-        (FRAME_VA as *mut u64)
-            .byte_add(frame::VERW_GDT_BASE as usize)
-            .write_volatile(verw_base)
-    };
-    unsafe {
-        (FRAME_VA as *mut u64)
-            .byte_add(frame::VERW_GDT_LIMIT as usize)
-            .write_volatile(verw_limit)
-    };
+    write64(frame::VERW_GDT_BASE, verw_base);
+    write64(frame::VERW_GDT_LIMIT, verw_limit);
     // Perf chunk 26: IA32_MISC_ENABLE's fast-string bit, which a bulk REP STOS tests (WRMSR is a transaction: an entry follows).
-    let fast = (msr_get(cpu::msr(cpu::MSR_MISC_ENABLE).unwrap()) & 1) as u8;
-    unsafe {
-        (FRAME_VA as *mut u8)
-            .add(frame::FAST_STRINGS as usize)
-            .write_volatile(fast)
-    };
+    let fast = (msr_get(const { cpu::msr(cpu::MSR_MISC_ENABLE).unwrap() }) & 1) as u8;
+    write8(frame::FAST_STRINGS, fast);
     // I6: FCW, which FNSTCW reads there; like the FS base, never read back.
     unsafe {
         (FRAME_VA as *mut u16)
@@ -4802,19 +4788,17 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
             .write_volatile(s.cpu.mxcsr as u32)
     };
     // Perf chunk 15 / RDTSCP: TSC offset and low 32 bits of MSR_TSC_AUX; never read back (WRMSR is a transaction).
+    write64(frame::TSC_OFFSET, msr_get(const { cpu::msr(cpu::MSR_TSC).unwrap() }));
     unsafe {
-        (FRAME_VA as *mut u64)
-            .byte_add(frame::TSC_OFFSET as usize)
-            .write_volatile(msr_get(cpu::msr(cpu::MSR_TSC).unwrap()));
         (FRAME_VA as *mut u32)
             .byte_add(frame::TSC_AUX as usize)
-            .write_volatile(msr_get(cpu::msr(cpu::MSR_TSC_AUX).unwrap()) as u32);
+            .write_volatile(msr_get(const { cpu::msr(cpu::MSR_TSC_AUX).unwrap() }) as u32);
     };
     // I5c: the SIMD flag byte (banked into MXCSR at every resident entry) and the x87 instruction's pending flags (an
     // instruction that did not complete leaves its own there) start empty.
-    for at in [frame::SIMD_FLAGS, frame::X87_PENDING, frame::X87_RUN] {
-        unsafe { (FRAME_VA as *mut u8).add(at as usize).write_volatile(0) };
-    }
+    write8(frame::SIMD_FLAGS, 0);
+    write8(frame::X87_PENDING, 0);
+    write8(frame::X87_RUN, 0);
     post_pending(s, true);
     // The frame generated code is entered with, built in place: these fields are written unconditionally at every
     // entry (never on some paths only: the zero check cannot see a stale one), and nothing writes the others, so they stay zero (zeroed at `start`; the host checks it at every stop, `entry_frame_rest_zero`).
@@ -4822,13 +4806,14 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
     // M2 task 3a: 32-bit code has EAX..EDI zero-extended (FEX uses the whole register as an address); the registers
     // R8..R15 live in are its compiler's scratch registers ([`SRA32`]): zero, and never banked ([`bank`]).
     let compat = s.cpu.code_mode() != Some(CodeMode::Bits64);
-    for (i, (&reg, &value)) in SRA.iter().zip(&s.cpu.gpr).enumerate() {
-        f.x[reg as usize] = match (compat, i < 8) {
+    each_register(|i| {
+        let value = s.cpu.gpr[i];
+        f.x[SRA[i] as usize] = match (compat, i < 8) {
             (false, _) => value,
             (true, true) => value as u32 as u64,
             (true, false) => 0,
         };
-    }
+    });
     let (nzcv, pf, af) = native_flags(s.cpu.rflags);
     f.x[SRA[16] as usize] = pf;
     f.x[SRA[17] as usize] = af;
@@ -6451,6 +6436,7 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
                 0 | 1 if pcid != now => {
                     slots_dropped(tables::drop_pcid(pcid), area::pcid_switch::DROP_INVPCID);
                     if kind == 0 {
+                        cache::control().invalidate_system_page(address);
                         page_record::invalidated_global(address);
                     }
                     pcid_forget(s, Some(pcid));
@@ -6550,6 +6536,7 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
                     // PAT and the MTRRs are recorded: the walker's memory types read them ([`cpu::memory_type`], M2).
                     cpu::MSR_PAT => {
                         msr_set(at, v);
+                        cache::control().invalidate_system_tlb();
                         root_cache::mark_unretainable(tables::current_slot());
                     }
                     _ => msr_set(at, v),
@@ -6559,8 +6546,8 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
                     cache::control().mtrr_gen += 1;
                 }
                 // A change of EFER's paging bits flushes the TLBs (SCE gates only SYSCALL/SYSRET, checked as they run);
-                // an MTRR write invalidates TLBs including global entries (CPU 9; the SDM allows it, Vol.3 5.10.4.1). No
-                // translation or shadow depends on either: a PAT write needs no flush (Vol.3 14.12.4 leaves it to software).
+                // an MTRR write invalidates TLBs including global entries (CPU 9; the SDM allows it, Vol.3 5.10.4.1).
+                // PAT needs only the private WB classification discarded above (Vol.3 14.12.4 leaves flushing to software).
                 (s.cpu.efer ^ c.efer) & (EFER_NXE | EFER_LME | EFER_LMA) != 0 || mtrr
             }
         }
@@ -6647,6 +6634,28 @@ pub fn set_cpl(s: &mut State, cpl: u64) {
     ends_in_mode(s);
 }
 
+/// Expose constant register numbers at the four hot frame transfers. The size-optimized
+/// resident otherwise indexes SRA and branches on the code mode for every register.
+#[inline(always)]
+fn each_register(mut transfer: impl FnMut(usize)) {
+    transfer(0);
+    transfer(1);
+    transfer(2);
+    transfer(3);
+    transfer(4);
+    transfer(5);
+    transfer(6);
+    transfer(7);
+    transfer(8);
+    transfer(9);
+    transfer(10);
+    transfer(11);
+    transfer(12);
+    transfer(13);
+    transfer(14);
+    transfer(15);
+}
+
 /// Guest GPRs and arithmetic flags from the native state: the static-register map,
 /// PF/AF registers and `nzcv` (PSTATE layout) with the given CF inversion.
 /// DF and IF from the guest-state page (`cld`/`std` write DF; perf chunk 15: a CPL-0 block's inline CLI and STI write IF, any
@@ -6661,9 +6670,11 @@ pub fn set_cpl(s: &mut State, cpl: u64) {
 fn bank(cpu: &mut Cpu, f: &NativeFrame, nzcv: u64, cf_inverted: bool, fp_trap_flags: bool) {
     let reg = |i: usize| f.x[SRA[i] as usize];
     let compat = cpu.code_mode() != Some(CodeMode::Bits64);
-    for (i, value) in cpu.gpr.iter_mut().enumerate().take(if compat { 8 } else { 16 }) {
-        *value = if compat { reg(i) as u32 as u64 } else { reg(i) };
-    }
+    each_register(|i| {
+        if !compat || i < 8 {
+            cpu.gpr[i] = if compat { reg(i) as u32 as u64 } else { reg(i) };
+        }
+    });
     // SAFETY: the frame page is mapped EL1 read/write at FRAME_VA.
     let byte = |at: u32| unsafe { (FRAME_VA as *const u8).add(at as usize).read_volatile() };
     let df = if frame::df(byte(frame::DF)) {
@@ -6692,7 +6703,7 @@ fn bank(cpu: &mut Cpu, f: &NativeFrame, nzcv: u64, cf_inverted: bool, fp_trap_fl
         };
         cpu.seg[SREG_GS].base = base(frame::GS_BASE);
         msr_set(
-            cpu::msr(cpu::MSR_KERNEL_GS_BASE).unwrap(),
+            const { cpu::msr(cpu::MSR_KERNEL_GS_BASE).unwrap() },
             base(frame::KERNEL_GS_BASE),
         );
         cpu.cr8 = u64::from(byte(frame::CR8));
@@ -6774,15 +6785,18 @@ fn rep_exited(s: &mut State, b: &Block) {
         s.mid_string = 1;
     }
 }
-/// The native offset of the link point whose `svc #LINK` is at native `svc` in `b`: the last one before the `svc` (each
+/// The link point whose `svc #LINK` is at native `svc` in `b`: the last one before the `svc` (each
 /// is a move of its target into x0 followed by its `svc`, admission).
-fn link_point_of(b: &Block, svc: u64) -> Option<u64> {
+fn link_point_before(b: &Block, svc: u64) -> Option<&LinkPoint> {
     let at = svc.wrapping_sub(cache::block_code_va(b));
     b.links
         .iter()
-        .map(|p| u64::from(p.offset))
-        .filter(|&o| o != 0 && o < at)
-        .max()
+        .rev() // max_by_key takes the last equal item. Keep the first match in record order.
+        .filter(|p| p.offset != 0 && u64::from(p.offset) < at)
+        .max_by_key(|p| p.offset)
+}
+fn link_point_of(b: &Block, svc: u64) -> Option<u64> {
+    link_point_before(b, svc).map(|p| u64::from(p.offset))
 }
 
 /// An x86 exception due at `site`'s guest instruction in `b` (`vector`,

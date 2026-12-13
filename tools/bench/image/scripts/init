@@ -1,6 +1,6 @@
 #!/bin/sh
 # Benchmark initramfs /init (busybox sh). Kernel command line:
-# bench=build|zstd|hackbench|locks|luajit|luajit-interp|mem|cray|cray-strict|7zip|sqlite|avx|hackbench32|cray32|cray32-small|sqlite32|startup32|cray32-strict|cray32-strict-small|cray32-sse2|cray32-sse2-small|scimark|scimark32|scimark32-sse2|sampler-check|coldtrip|repmicro|shell [jobs=N] [natemu.profile=1]
+# bench=build|zstd|hackbench|locks|luajit|luajit-interp|mem|cray|cray-strict|7zip|sqlite|avx|hackbench32|cray32|cray32-small|sqlite32|startup32|cray32-strict|cray32-strict-small|cray32-sse2|cray32-sse2-small|scimark|scimark32|scimark32-sse2|switch|sampler-check|coldtrip|repmicro|shell [jobs=N] [natemu.profile=1]
 # (jobs defaults to the online CPU count). The benchmark runs twice in the one boot: run 1 (cold) and run 2 (warm; same
 # command, outputs removed or overwritten). Each run prints NATEMU-BENCH-START (run 2: START2), the benchmark's own output and
 # timing (busybox time per phase; a NATEMU-BENCH-PHASE / PHASE2 line after each named phase), NATEMU-BENCH-END (END2) with the
@@ -53,6 +53,10 @@ build)     cd $B/zstd-1.5.7
 zstd)      run() { phase compress "zstd -q -f -12 -B4194304 -T$jobs $B/input -o /tmp/out.zst"
                    phase decompress "zstd -q -f -d /tmp/out.zst -o /tmp/out.raw"
                    phase verify "$zverify"; } ;;
+switch)    pti=0
+           grep -qw pti /proc/cpuinfo && pti=1
+           echo "NATEMU-BENCH-SWITCH pti=$pti"
+           run() { phase - "/bench/bin/switch $pti"; } ;;
 hackbench) run() { phase - "hackbench -p -g 4 -l 5000"; } ;;      # fixed work at any jobs; scaling from the vCPU count
 locks)     run() { phase - "locks $jobs $((200000000 / jobs))"; } ;;
 # luajit: LuaJIT 2.1 (static) running 16 of Mike Pall's benchmark programs (LuaJIT-test-cleanup/bench), each its own process;

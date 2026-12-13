@@ -38,9 +38,14 @@ state); the x86 rules are applied in [`events.rs`](../../crates/runtime/src/exec
 - Order: INIT, then NMI, then maskable (SDM Table 7-2). A maskable interrupt (the LAPIC's highest IRR vector above the
   PPR, or an ExtINT from the PIC at LINT0) needs IF and no shadow. An NMI needs NMI blocking clear (released by IRET)
   and no shadow; natemu blocks NMIs in an STI shadow too (the model allows either).
+- `lapic::deliverable` reads all four interrupt request words in order with sequentially consistent loads.
+  It ORs the words to detect an empty queue and synchronizes any lazy EOI even when the queue is empty.
+  Priority selection uses those same four readings.
 - A shadow (STI, MOV SS) ends after exactly one more instruction, which runs alone (a single-instruction block).
-- Delivery is [`delivery.rs`](../../crates/runtime/src/execution/delivery.rs): IDT transaction through the walker, double-fault chaining
-  per Table 7-5, EXT = 1, RF = 1 between REP iterations.
+- [Delivery](../../crates/runtime/src/execution/delivery.rs) and IRET can reuse
+  [supervisor translations](memory.md#shadow-paging) for descriptor tables, TSS and kernel stack frames.
+  They fetch the current gate, descriptors, stack pointer and frame on each use. Delivery chains double
+  faults per Table 7-5 and sets EXT = 1 and RF = 1 between REP iterations.
 - HLT parks the vCPU in `wfi`; a doorbell wakes it, it wakes only for an event it can take. While parked the vCPU's record
   says so, so the watchdog treats it as idle and the host may end the run when no source could wake it.
 - IPIs (ICR writes) send at once (delivery status always idle): fixed and lowest-priority set the target's IRR bit, NMI its bit, then ring the target. Lowest-priority picks the lowest-numbered member.

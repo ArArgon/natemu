@@ -440,6 +440,32 @@ boot times, and the guest benchmarks of [benchmarks](benchmarks.md) (12 programs
 comparison). Each takes the whole machine. Numbers are written per machine, to
 `.natemu/runs/<id>/bench/<machine id>/<benchmark>/`, and never compared across machines.
 
+For the [context switch diagnostic](benchmarks.md#context-switches) run both PTI settings with and without
+profiling on an idle machine. Repeat with `TESTKIT_BENCH_VCPUS=4`. The thread pair and the process rings carry one
+token, so four vCPUs measure the scheduler's placement and wakeups with more CPUs available.
+
+```sh
+tools/natemu-test run --tier bench -k 'guest-switch and not reference'
+tools/natemu-test run tests/system/family.toml::system/k2-cost
+tools/natemu-test run tests/bench/family.toml::bench/guest-hackbench tests/bench/family.toml::bench/guest-hackbench-profile
+TESTKIT_SEED_ANSWERS=1 NATEMU_X86_HOST=user@host tools/natemu-test run tests/bench/family.toml::bench/guest-switch-reference
+```
+
+`guest-switch` and `guest-switch-pti` time each warmed loop with the guest's `CLOCK_MONOTONIC_RAW`.
+Each case's `switch.json` keeps both passes with operation count, elapsed ns and voluntary plus involuntary
+switch-outs summed across the workers (`getrusage(RUSAGE_THREAD)`). The worker counter boundaries can differ from
+the timer by a final wakeup. The guest checks the token on every read and waits for each worker to exit cleanly.
+The report checks the CPU count, kernel's `pti` flag, loop counts and two complete passes.
+
+The `-profile` cases also record `seconds`, `counts` and `entries` for each loop. The guest sleeps 120 ms
+on either side of the loop. The report takes the last `snap` and `snapc` at or before 25 ms after the begin
+marker and 80 ms before the end marker to allow for the host polling the console every 50 ms. These windows
+include a little idle time and timer activity. `busy_s` sums all vCPU seconds except `halted`. Divide each
+counter by `ops` for counts per syscall or hop. `exits_per_op` sums the seven entry reasons from generated code
+(link, miss, division, helper, stop, irq, abort). Shadow walks and system instructions are work inside those
+entries. The `guest` bucket includes the exception gate. For hackbench use the START/END marker pairs and
+the same snapshot differences over each whole pass.
+
 The guest benchmarks' initramfs is built the first time it is needed, from `tools/bench/image` (the reference box's
 recipe, its Debian packages and sources from a fixed snapshot.debian.org date), and then comes from the cache; the kernel is Debian's pinned package. Where it is built is a setting:
 

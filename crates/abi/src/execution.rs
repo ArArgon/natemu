@@ -2388,6 +2388,10 @@ pub mod cache {
         pub tier0: u64,
         /// EL1 Tier-0 compilation, coverage, timing, and `stop_index` counters.
         pub tier0_stats: Tier0Stats,
+        /// Private supervisor translations for descriptor tables, TSS and interrupt frames.
+        /// Each entry holds [linear page | read (1) | write (2), physical page]. Every CR3
+        /// load (including NOFLUSH) discards all entries, so no PCID or global tags are needed.
+        system_tlb: [[u64; 2]; 8],
     }
     /// EL1 Tier-0 compiler counters, stage timings (raw `cntvct_el0` ticks), and fallback `stop_index` histogram.
     #[repr(C)]
@@ -3093,6 +3097,33 @@ pub mod cache {
     pub const CLAIMED_PAGES: usize = 8;
     impl Control {
         #[inline(always)]
+        fn system_slot(&self, va: u64) -> usize {
+            ((va >> 12 ^ va >> 21) as usize) & (self.system_tlb.len() - 1)
+        }
+        #[inline(always)]
+        pub fn system_translation(&self, va: u64, write: bool) -> Option<u64> {
+            let [tag, frame] = self.system_tlb[self.system_slot(va)];
+            let required = if write { 2 } else { 1 };
+            ((tag ^ va) >> 12 == 0 && tag & required != 0).then_some(frame | (va & 4095))
+        }
+        /// Only a successful supervisor write walk proves both write access and D set.
+        #[inline(always)]
+        pub fn remember_system_page(&mut self, va: u64, gpa: u64, write: bool) {
+            let slot = self.system_slot(va);
+            self.system_tlb[slot] = [(va & !4095) | if write { 3 } else { 1 }, gpa & !4095];
+        }
+        pub fn invalidate_system_page(&mut self, address: u64) {
+            // A cached 4 KiB slice may have come from a 2 MiB leaf.
+            for entry in &mut self.system_tlb {
+                if (entry[0] ^ address) >> 21 == 0 {
+                    entry[0] = 0;
+                }
+            }
+        }
+        pub fn invalidate_system_tlb(&mut self) {
+            self.system_tlb.fill([0; 2]);
+        }
+        #[inline(always)]
         pub fn record_sys_fast_decline(&mut self, reason: super::perf::SysFastDecline) {
             self.sys_fast_declined[reason as usize] += 1;
         }
@@ -3105,6 +3136,28 @@ pub mod cache {
             self.claimed_pages[self.claimed_next as usize % CLAIMED_PAGES] = page;
             self.claimed_next = self.claimed_next.wrapping_add(1);
         }
+    }
+    #[cfg(test)]
+    #[test]
+    fn system_tlb_tracks_write_walks_and_invalidates_large_leaf_slices() {
+        // SAFETY: Control is plain integers, zeroed at prepare.
+        let mut c: Control = unsafe { core::mem::zeroed() };
+        assert_eq!(c.system_translation(0, false), None);
+        c.remember_system_page(5, 0x4005, false);
+        assert_eq!(c.system_translation(32, false), Some(0x4020));
+        assert_eq!(c.system_translation(32, true), None);
+        c.remember_system_page(0, 0, true);
+        c.remember_system_page(0x1000, 0xa000, false);
+        c.remember_system_page(0xffff_ffff_ffff_c000, 0xb000, false);
+        assert_eq!(c.system_translation(1, true), Some(1));
+        assert_eq!(c.system_translation(2, false), Some(2));
+        assert_eq!(c.system_translation(0x8000, false), None);
+        c.invalidate_system_page(0x1f_f000);
+        assert_eq!(c.system_translation(0, false), None);
+        assert_eq!(c.system_translation(0x1000, false), None);
+        assert_eq!(c.system_translation(0xffff_ffff_ffff_cfff, false), Some(0xbfff));
+        c.invalidate_system_tlb();
+        assert_eq!(c.system_translation(0xffff_ffff_ffff_cfff, false), None);
     }
     #[cfg(test)]
     #[test]
@@ -3864,31 +3917,22 @@ pub mod frame {
         (X87_FTW, 6),
     ];
     pub const BYTES: usize = 4096;
-    /// RFLAGS bits held in the flag bytes.
-    const BITS: [u32; 10] = [8, 9, 10, 12, 14, 16, 17, 18, 19, 20];
-    /// The flag bytes `(offset, value)` for the bank's `rflags`, written by the resident at every block entry: each
-    /// flag's bit as 0/1 (IOPL its two-bit value; DF as FEX's 1/-1; RF and VM as 0, which `pushf` clears in its image).
-    pub fn flag_bytes(rflags: u64) -> [(u32, u8); 11] {
-        let mut out = [(0, 0); 11];
-        for (slot, &b) in out.iter_mut().zip(BITS.iter().chain(&[21])) {
-            let bit = (rflags >> b & 1) as u8;
-            *slot = (
-                FLAGS + b,
-                match b {
-                    10 => {
-                        if bit == 1 {
-                            0xff
-                        } else {
-                            1
-                        }
-                    }
-                    12 => (rflags >> 12 & 3) as u8,
-                    16 | 17 => 0,
-                    _ => bit,
-                },
-            );
-        }
-        out
+    /// Publish each flag at a fixed offset so full entry needs no temporary array or loop.
+    /// FEX encodes DF as 1/-1. PUSHF clears RF and VM in its image.
+    #[inline(always)]
+    pub fn flag_bytes(rflags: u64, mut write: impl FnMut(u32, u8)) {
+        let bit = |b: u32| (rflags >> b & 1) as u8;
+        write(FLAGS + 8, bit(8));
+        write(IF, bit(9));
+        write(DF, if bit(10) == 0 { 1 } else { 0xff });
+        write(FLAGS + 12, (rflags >> 12 & 3) as u8);
+        write(FLAGS + 14, bit(14));
+        write(FLAGS + 16, 0);
+        write(FLAGS + 17, 0);
+        write(FLAGS + 18, bit(18));
+        write(FLAGS + 19, bit(19));
+        write(FLAGS + 20, bit(20));
+        write(FLAGS + 21, bit(21));
     }
     /// RFLAGS.DF from FEX's DF byte.
     pub fn df(byte: u8) -> bool {
@@ -8122,30 +8166,26 @@ mod tests {
                 && leaf(0x8000_0008, 0)[0] >> 8 & 0xff == 48
         );
         assert!(leaf(7, 1)[0] & 1 << 26 == 0 && crate::cpu_profile::CR4_VALID & 1 << 28 == 0);
-        for rflags in [
-            0x2u64,
-            0x202,
-            0x3202,
-            0x7_7702,
-            0x24_7f02,
-            0x40d02,
-            0x30_0302 | 1 << 14,
-        ] {
+        // Every combination of bits 8..=21, including both IOPL bits in a single byte.
+        for bits in 0..1u64 << 14 {
+            let rflags = (bits << 8) | 2;
             let mut image = 0u64;
-            for (at, v) in frame::flag_bytes(rflags) {
+            let mut written = 0u32;
+            frame::flag_bytes(rflags, |at, v| {
                 assert!(inside(&frame::GUEST_STATE, at), "{at:#x}");
                 let b = at - frame::FLAGS;
+                assert_eq!(written & (1 << b), 0);
+                written |= 1 << b;
                 image |= if b == 10 {
+                    assert_eq!(v, if rflags & 0x400 != 0 { 0xff } else { 1 });
                     u64::from(frame::df(v))
                 } else {
+                    assert!(v <= if b == 12 { 3 } else { 1 }, "flag byte {b} = {v}");
                     u64::from(v)
                 } << b;
-            }
+            });
+            assert_eq!(written, 0x3f_5700);
             assert_eq!(image, rflags & 0x3f_7700 & !(3 << 16), "{rflags:#x}");
-            assert_eq!(
-                frame::df(frame::flag_bytes(rflags)[2].1),
-                rflags & 0x400 != 0
-            );
         }
         assert!(!frame::df(0) && !frame::df(1) && frame::df(0xff));
         // I7: FEX's gs_cached/fs_cached, 8 bytes each right below the flag bytes, readable, never writable.

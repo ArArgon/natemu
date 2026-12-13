@@ -78,6 +78,26 @@ impl Span {
     /// Commit a subrange of a checked span. Split locks and UC ordering still apply at the actual access.
     pub(crate) fn copy(&self, s: &mut State, offset: usize, buf: &mut [u8], write: bool) {
         split_wait(s, &self.gpa[..1 + usize::from(self.first < self.len)]);
+        self.copy_held(s, offset, buf, write);
+    }
+
+    /// Reuse the first translation for a range within its RAM page. The caller checks segment and alignment.
+    /// Leave UC accesses on their individual walks, including their accounting.
+    pub(crate) fn same_ram_page(&self, va: u64, len: usize) -> Option<Self> {
+        let offset = va & 4095;
+        let c = cache::control();
+        if (va ^ self.va) >> 12 != 0 || len > 4096 - offset as usize
+            || self.backing[0] != Backing::Ram || c.uncached_count | c.uncached_fence != 0
+        {
+            return None;
+        }
+        let gpa = (self.gpa[0] & !4095) | offset;
+        guest_ram().range(gpa, len as u64)?;
+        Some(Self { va, len, first: len, gpa: [gpa, 0], backing: self.backing })
+    }
+
+    /// The walk's split-lock hold covers a sequence of copies with no intervening walk, peer service or exit.
+    pub(crate) fn copy_held(&self, s: &mut State, offset: usize, buf: &mut [u8], write: bool) {
         watch::access(
             s,
             self.va.wrapping_add(offset as u64),

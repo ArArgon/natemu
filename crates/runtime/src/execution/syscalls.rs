@@ -59,7 +59,8 @@ const CS32: u16 = 0xc09b;
 const SS_FLAT: u16 = 0xc093;
 const DPL3: u16 = 3 << 5;
 
-fn slot(index: u32) -> usize {
+// Keep the table scan at compile time. Each MSR value is still read from the current vCPU.
+const fn slot(index: u32) -> usize {
     cpu::msr(index).unwrap()
 }
 fn flat(selector: u16, attributes: u16) -> Segment {
@@ -71,17 +72,50 @@ fn flat(selector: u16, attributes: u16) -> Segment {
     }
 }
 
+/// With a live register, keep the base in both places: a fast resume reads the frame,
+/// while a fallback retains the bank's FS and user GS and banks CPL-0 GS from the frame.
+#[inline]
+pub(super) fn fsgsbase(cpu: &mut Cpu, i: &System, frame_reg: Option<&mut u64>) -> Result<(), Exception> {
+    if cpu.cr4 & CR4_FSGSBASE == 0 {
+        return Err(UD);
+    }
+    let mask = if i.size == 8 { u64::MAX } else { 0xffff_ffff };
+    let (sreg, at) = if matches!(i.kind, system::RDFSBASE | system::WRFSBASE) {
+        (SREG_FS, frame::FS_BASE)
+    } else {
+        (SREG_GS, frame::GS_BASE)
+    };
+    if i.kind <= system::RDGSBASE {
+        if let Some(reg) = frame_reg {
+            *reg = frame_segment_base(cpu, sreg) & mask;
+        } else {
+            cpu.gpr[i.reg as usize] = cpu.seg[sreg].base & mask;
+        }
+    } else {
+        let v = *frame_reg.as_deref().unwrap_or(&cpu.gpr[i.reg as usize]) & mask;
+        if !paging::canonical(v) {
+            return Err(GP0);
+        }
+        cpu.seg[sreg].base = v;
+        if frame_reg.is_some() {
+            // SAFETY: both bases are aligned u64 fields in this vCPU's EL1 frame mapping.
+            unsafe { (FRAME_VA as *mut u64).byte_add(at as usize).write_volatile(v) };
+        }
+    }
+    Ok(())
+}
+
 /// Executes `i` (SWAPGS ..= CLFLUSH, SYSENTER, SYSEXIT). `Ok(None)`: committed, RIP moves past it; `Ok(Some(rip))`: SYSCALL or SYSRET
 /// committed to `rip`. On `Err` the transaction has made no change.
 pub(super) fn execute(s: &mut State, i: System) -> Result<Option<u64>, Exception> {
     // Perf chunk 12: the fields read, not a copy of the bank (every value is read before the first write).
-    let (cpl, efer, cr4, rip, rflags) = (s.cpu.cpl, s.cpu.efer, s.cpu.cr4, s.cpu.rip, s.cpu.rflags);
+    let (cpl, efer, rip, rflags) = (s.cpu.cpl, s.cpu.efer, s.cpu.rip, s.cpu.rflags);
     match i.kind {
         system::SWAPGS => {
             if cpl != 0 {
                 return Err(GP0);
             }
-            let at = slot(cpu::MSR_KERNEL_GS_BASE);
+            let at = const { slot(cpu::MSR_KERNEL_GS_BASE) };
             let gs_base = s.cpu.seg[SREG_GS].base;
             s.cpu.seg[SREG_GS].base = msr_get(at);
             msr_set(at, gs_base);
@@ -91,10 +125,10 @@ pub(super) fn execute(s: &mut State, i: System) -> Result<Option<u64>, Exception
             if efer & EFER_SCE == 0 || s.cpu.code_mode() != Some(CodeMode::Bits64) {
                 return Err(UD);
             }
-            let selector = (msr_get(slot(cpu::MSR_STAR)) >> 32) as u16;
+            let selector = (msr_get(const { slot(cpu::MSR_STAR) }) >> 32) as u16;
             s.cpu.gpr[1] = rip.wrapping_add(u64::from(i.length));
             s.cpu.gpr[11] = rflags;
-            s.cpu.rflags = rflags & !msr_get(slot(cpu::MSR_FMASK)) | 2;
+            s.cpu.rflags = rflags & !msr_get(const { slot(cpu::MSR_FMASK) }) | 2;
             s.cpu.seg[SREG_CS] = flat(selector & 0xfffc, CS64);
             s.cpu.seg[SREG_SS] = flat(selector.wrapping_add(8), SS_FLAT);
             set_cpl(s, 0);
@@ -104,7 +138,7 @@ pub(super) fn execute(s: &mut State, i: System) -> Result<Option<u64>, Exception
                 } else {
                     0
                 };
-            return Ok(Some(msr_get(slot(cpu::MSR_LSTAR))));
+            return Ok(Some(msr_get(const { slot(cpu::MSR_LSTAR) })));
         }
         system::SYSRET => {
             if efer & EFER_SCE == 0 {
@@ -123,7 +157,7 @@ pub(super) fn execute(s: &mut State, i: System) -> Result<Option<u64>, Exception
                 return Err(GP0);
             }
             let rflags = s.cpu.gpr[11] & SYSRET_FLAGS | 2;
-            let base = (msr_get(slot(cpu::MSR_STAR)) >> 48) as u16;
+            let base = (msr_get(const { slot(cpu::MSR_STAR) }) >> 48) as u16;
             s.cpu.rflags = rflags;
             s.cpu.seg[SREG_SS] = flat(base.wrapping_add(8) | 3, SS_FLAT | DPL3);
             // SYSRETL (M2 task 3a): CS := STAR[63:48] | 3, a flat 32-bit code segment; RIP := ECX.
@@ -142,19 +176,19 @@ pub(super) fn execute(s: &mut State, i: System) -> Result<Option<u64>, Exception
             return Ok(Some(rip));
         }
         system::SYSENTER => {
-            let cs = msr_get(slot(cpu::MSR_SYSENTER_CS)) as u16 & 0xfffc;
+            let cs = msr_get(const { slot(cpu::MSR_SYSENTER_CS) }) as u16 & 0xfffc;
             if cs == 0 {
                 return Err(GP0);
             }
             s.cpu.rflags = rflags & !(RFLAGS_VM | RFLAGS_IF);
-            s.cpu.gpr[4] = msr_get(slot(cpu::MSR_SYSENTER_ESP));
+            s.cpu.gpr[4] = msr_get(const { slot(cpu::MSR_SYSENTER_ESP) });
             s.cpu.seg[SREG_CS] = flat(cs, CS64);
             s.cpu.seg[SREG_SS] = flat(cs.wrapping_add(8), SS_FLAT);
             set_cpl(s, 0);
-            return Ok(Some(msr_get(slot(cpu::MSR_SYSENTER_EIP))));
+            return Ok(Some(msr_get(const { slot(cpu::MSR_SYSENTER_EIP) })));
         }
         system::SYSEXIT => {
-            let cs = msr_get(slot(cpu::MSR_SYSENTER_CS)) as u16;
+            let cs = msr_get(const { slot(cpu::MSR_SYSENTER_CS) }) as u16;
             if cs & 0xfffc == 0 || cpl != 0 {
                 return Err(GP0);
             }
@@ -171,26 +205,7 @@ pub(super) fn execute(s: &mut State, i: System) -> Result<Option<u64>, Exception
             set_cpl(s, 3);
             return Ok(Some(rip));
         }
-        system::RDFSBASE..=system::WRGSBASE => {
-            if cr4 & CR4_FSGSBASE == 0 {
-                return Err(UD);
-            }
-            let mask = if i.size == 8 { u64::MAX } else { 0xffff_ffff };
-            let sreg = if matches!(i.kind, system::RDFSBASE | system::WRFSBASE) {
-                SREG_FS
-            } else {
-                SREG_GS
-            };
-            if i.kind <= system::RDGSBASE {
-                s.cpu.gpr[i.reg as usize] = s.cpu.seg[sreg].base & mask;
-            } else {
-                let v = s.cpu.gpr[i.reg as usize] & mask;
-                if !paging::canonical(v) {
-                    return Err(GP0);
-                }
-                s.cpu.seg[sreg].base = v;
-            }
-        }
+        system::RDFSBASE..=system::WRGSBASE => fsgsbase(&mut s.cpu, &i, None)?,
         system::LAR..=system::VERW => segments::inspect(s, i)?,
         system::RDRAND => {
             let pool = ENTROPY_VA as *mut Entropy;

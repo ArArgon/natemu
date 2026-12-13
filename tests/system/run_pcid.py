@@ -39,7 +39,8 @@ Cases:
   clear, a CPL-0 fetch from a user page), not the old ones. natemu's policy, stricter than the SDM's minimum (which asks
   for an invalidation only at SMEP 0 to 1, of the current PCID: Vol.3A 5.10.4.1): its shadows bake these rights in, so
   every change of them drops everything (pcid-design.md 3.1, "everything dropped"), and stage 2 keeps that rule for
-  every slot. Not a reference for hardware.
+  every slot. Not a reference for hardware. `stack` changes the interrupt gate, CS descriptor and IST in place,
+  remaps the pushed frame before IRETQ, then checks writes to the new read-only stack as WP changes.
 
 `--mutate` is the negative control (the family's `-mutated` entries): each case's program expects one wrong value (P's
 new frame where Q's is due, no fault where one is due, the interpreter's stop at the next instruction), so its oracle
@@ -524,7 +525,71 @@ def invpcid_all(v):
     return invpcid(2, desc(v, 0, 0, 0)[1])
 
 
+def interrupt_stack(n, mutate):
+    """INT 0x81 switches to IST1. #PF uses the original stack, so a denied push can report its error and CR2."""
+    mem, bodies, checks = [], [], []
+    for v in range(n):
+        m, p4, q4, p1, q1, _ = roots(v)
+        mem += m
+        c = Checks(v, mutate)
+        checks.append(c)
+        ist, access = TSS(v) + 0x24, GDT(v) + 8 + 5
+        # Pick a stack page distinct from the IDT, GDT and TSS in the resident's translation cache.
+        page, slot = CROSS, p1 + 6 * 8
+        a, b = FR(v, FCR), FR(v, FA2D)
+        top = lambda offset: mov('rax', page + offset) + f'    mov [{ist:#x}], rax\n'
+        interrupt = f'    int {VEC_SVC:#x}\n'
+        # The handler returns its stack address. With edx set, switch to the other frame before IRETQ.
+        svc = f'''    mov rax, rsp
+    test edx, edx
+    jz .ret
+    mov [{slot:#x}], rdx
+    invlpg [rsp]
+.ret:
+'''
+        body = (f'    mov qword [{slot:#x}], {a | 3:#x}\n' + top(0x200) + '    invlpg [rax]\n    xor edx, edx\n'
+                + interrupt
+                + f'    mov byte [{IDT(v) + 16 * VEC_SVC + 4:#x}], 1\n    and byte [{access:#x}], -2\n'
+                + c.value(interrupt, [page + 0x200 - 40], 'edited gate selects IST1')
+                + c.value(f'    movzx eax, byte [{access:#x}]\n', [0x9b], 'CS accessed bit set again')
+                + c.value(f'    mov rax, [{slot:#x}]\n', [a | 0x63], 'frame push sets A and D')
+                + top(0x100) + c.value(interrupt, [page + 0x100 - 40], 'new IST1 in the same TSS'))
+        # Same IDTR, different mappings. P selects IST1, Q keeps the ordinary stack.
+        # Slot 3 avoids collisions with the GDT, TSS and both stacks.
+        other = FR(v, FAD)
+        entry = VEC_SVC * 16
+        d, at = desc(v, 0, 1, R)
+        mem.append(d)
+        body += (pte(p1, 3, IDT(v) | LEAF) + pte(q1, 3, other | LEAF)
+                 + ''.join(f'    mov rax, [{IDT(v) + entry + k:#x}]\n    mov [{other + entry + k:#x}], rax\n' for k in (0, 8))
+                 + f'    mov byte [{other + entry + 4:#x}], 0\n'
+                 + mov('rax', R) + f'    mov [{IDTR(v) + 2:#x}], rax\n    lidt [{IDTR(v):#x}]\n'
+                 + cr4_or(PCIDE) + c.value(interrupt, [page + 0x100 - 40], 'IDT under P')
+                 + set_cr3(q4 | 1 | NOFLUSH) + c.value(interrupt, [STACK(v) - 40], 'IDT under Q after NOFLUSH')
+                 + pte(q1, 3, IDT(v) | LEAF) + invpcid(0, at)
+                 + c.value(interrupt, [page + 0x100 - 40], 'remapped IDT after INVPCID')
+                 + set_cr3(p4 | NOFLUSH))
+        # B's prebuilt frame skips the XOR. A's freshly pushed one would execute it.
+        off = 0x100 - 40
+        body += (f'    mov qword [{b + off:#x}], resumed\n'
+                 + ''.join(f'    mov qword [{b + off + 8 * k:#x}], {x:#x}\n' for k, x in enumerate((8, 2, STACK(v), 16), 1))
+                 + mov('edx', b | 1)
+                 + c.value(interrupt + '    xor eax, eax\nresumed:\n', [page + off], 'IRETQ after stack INVLPG')
+                 + c.value(f'    mov rax, [{slot:#x}]\n', [b | 0x21], 'IRETQ sets A but not D')
+                 + '    xor edx, edx\n'
+                 + c.fault(interrupt, 14, 'IRETQ read does not grant a push', error=3, cr2=page + off)
+                 + '    mov rax, cr0\n    btr rax, 16\n    mov cr0, rax\n'
+                 + c.value(interrupt, [page + off], 'read-only stack with WP clear')
+                 + c.value(f'    mov rax, [{slot:#x}]\n', [b | 0x61], 'WP override still sets D')
+                 + '    mov rax, cr0\n    bts rax, 16\n    mov cr0, rax\n'
+                 + c.fault(interrupt, 14, 'WP set again after successful push', error=3, cr2=page + off))
+        bodies.append(program(v, p4, body, svc))
+    return [dict(tag='stack', bodies=bodies, memory=mem, judge=judge_of(checks), counters=[])]
+
+
 def controls(n, variant, mutate):
+    if variant == 'stack':
+        return interrupt_stack(n, mutate)
     K = 30
     mem, bodies, checks = [], [], []
     for v in range(n):
@@ -1351,7 +1416,7 @@ def nonpcid_roots(n, variant, mutate):
 
 
 CASES = {'pcid-arch': ('base', 'user', 'interp-pg', 'interp-cr3', 'interp-nolma'), 'pcid-flush': ('base', 'user'),
-         'pcid-invpcid': ('base',), 'pcid-pcide': ('base',), 'pcid-controls': ('base',),
+         'pcid-invpcid': ('base',), 'pcid-pcide': ('base',), 'pcid-controls': ('base', 'stack'),
          'pcid-recycle': ('base', 'pool'), 'pcid-root-swap': ('base',), 'pcid-global': ('high', 'low', 'pf'),
          'pcid-nonglobal-kept': ('base', 'reset'), 'pcid-smc': ('base', 'peer', 'kept', 'user-upper'),
          'pcid-smp': ('shared', 'swap'), 'pcid-compat': ('base',), 'pcid-kill': ('base', 'global', 'global-capacity', 'arena'),

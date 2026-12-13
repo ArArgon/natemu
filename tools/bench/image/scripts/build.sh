@@ -75,7 +75,7 @@ fetch $MIRROR/pool/main/x/x264/x264_0.164.3108+git31e19f9.orig.tar.gz x264_0.164
 fetch https://media.xiph.org/video/derf/y4m/foreman_cif.y4m foreman_cif.y4m \
       b0e3c35eff9fe1da91521a02eb9f0e3ef4bc5aec341ecef1567cd87f1711267b
 [ -f locks.c ] || cp "$here/../src/locks.c" .
-cp "$here/../src/sampler_check.c" "$here/../src/coldtrip.c" "$here/../src/repmicro.c" .
+cp "$here/../src/switch.c" "$here/../src/sampler_check.c" "$here/../src/coldtrip.c" "$here/../src/repmicro.c" .
 # Input: the Silesia files concatenated in name order, first 64 MiB.
 python3 -I -c "
 import zipfile, sys; z = zipfile.ZipFile('silesia.zip')
@@ -92,6 +92,7 @@ done
 export PATH=$S/usr/bin:$PATH LD_LIBRARY_PATH=$NL
 CC="x86_64-linux-gnu-gcc-14 --sysroot=$S"; CXX="x86_64-linux-gnu-g++-14 --sysroot=$S"
 $CC -O2 -static -pthread -o "$B/out/bin/locks" locks.c
+$CC -O2 -static -pthread -o "$B/out/bin/switch" switch.c
 # The EL0 sampler plan's programs (docs/restructure/el0-sampler-plan.md): its validity phases and chunk 3's trip cost. Their
 # checksums come from native runs here (--sums: the same work, untimed) and go into init with the other expected outputs.
 $CC -O2 -static -o "$B/out/bin/sampler_check" sampler_check.c

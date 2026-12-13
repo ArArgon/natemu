@@ -4,10 +4,10 @@ natemu compared with QEMU TCG, both running the same x86 Linux guest on the same
 
 | | natemu speed-up over QEMU |
 | --- | --- |
-| 64-bit programs, 12 items, 1 vCPU | **6.2×** (geometric mean; 1.6× to 41×) |
-| 64-bit programs, 11 items, 4 vCPUs | **5.6×** (1.7× to 41×) |
-| 64-bit, the 1-vCPU items with the CPython configure and build (4 vCPUs), 14 items | **5.6×** |
-| 32-bit programs, 8 items, 1 vCPU (the CPython build at 4) | **5.9×** (geometric mean; 0.97× to 84×; **4.8×** without the x87 builds) |
+| 64-bit programs, 12 items, 1 vCPU | **6.3×** (geometric mean, 2.0× to 41×) |
+| 64-bit programs, 11 items, 4 vCPUs | **5.7×** (2.1× to 41×) |
+| 64-bit, the 1-vCPU items with the CPython configure and build (4 vCPUs), 14 items | **5.8×** |
+| 32-bit programs, 8 items, 1 vCPU (the CPython build at 4) | **6.2×** (geometric mean, 1.25× to 84×, **5.0×** without the x87 builds) |
 | Debian cloud image: package installs and a build (io5), 4 vCPUs, November 14 | **1.7×** |
 | OpenGL on the CPU (glmark2 on llvmpipe), 4 vCPUs, the glmark2 score | **14×** (AVX2); **23×** (SSE4.1) |
 | Web browsing (Speedometer 3.1 in Firefox), 4 vCPUs, the Speedometer score | **2.7×** |
@@ -28,25 +28,27 @@ much, is in the commit messages and the pages of the work that moved it.
 ## Setup
 
 - **Host:** Apple M4 (4 performance cores, 16 GiB), macOS 26. Each case ran alone on the machine, with no other VM.
-- **natemu:** d56894a0 (November 30, 2026), one run of each bench case, for every table except two: the Debian
+- **natemu:** d56894a0 (November 30, 2026), one run of each bench case, unless a table gives a different setup. The Debian
   cloud-image workload (io5) and the mitigations table keep their November 13-14 builds, which no bench case has
   measured since. The rows that the compile-cost fixes and the address-space switch change
   ([fexc compile cost](fexc-compile-cost.md)) moved are natemu 2306e685 (November 30, 2026, same M4): `build` at 4
-  vCPUs, `hackbench` at 1 vCPU and Speedometer (cold); `build`, `hackbench` and Speedometer are the mean of two runs. The rows that the next batch (string comparisons compiled inline, cheaper translation metadata, links to
-  dead blocks) moved are natemu 3a45a219 (December 1, 2026, same M4): `build` at 1 vCPU, `hackbench` at 4 vCPUs (the
-  mean of two runs), `sqlite` at 1 and 4 vCPUs, `sqlite32` and `startup32`. `mem` at 1 and 4 vCPUs, which cheaper
-  shadow page-table installs moved ([shadow fault cost](../work/shadow-fault-cost.md)), is natemu 56dd2999 (December
-  1, 2026, same M4, the mean of two runs). `mem` at 1 and 4 vCPUs and `build` at 4 vCPUs, which natemu's speculation
-  barriers (on by default since December 2) moved, are natemu c081f2f7 (December 2, 2026, same M4; `mem` at 1 vCPU the
-  mean of two runs). Web browsing (Firefox `speedometer-natemu` and Chromium `desktop-kde-browser`), moved by the
+  vCPUs and Speedometer (cold), both the mean of two runs. The next batch (string comparisons compiled inline,
+  cheaper translation metadata, links to dead blocks) moved `build` at 1 vCPU, `sqlite` at 1 and 4 vCPUs,
+  `sqlite32` and `startup32` (natemu 3a45a219, December 1, 2026, same M4). The `build` row at 4 vCPUs includes
+  speculation barriers (natemu c081f2f7, December 2, 2026, same M4). Web browsing (Firefox `speedometer-natemu`
+  and Chromium `desktop-kde-browser`), moved by the
   dispatch, page-record, shadow-abort, and in-process `fexc` batch ([web-perf-directions-2026-12.md](../work/web-perf-directions-2026-12.md)),
-  is natemu `ce945856` (December 4, 2026, same M4). Every other row is d56894a0, whose cases these changes left level.
-- **QEMU:** 11.1.2, `qemu-system-x86_64 -accel tcg,thread=multi`, on the same M4. Its CPU model is matched to the
-  features natemu offers, so both guests run the same code paths. QEMU's `-cpu max` was slower on 9 of 10 tests we
-  compared, so it is not used. Its numbers are older than natemu's; each table says when they were measured.
+  is natemu `ce945856` (December 4, 2026, same M4). The three hackbench rows, `mem` and the
+  [context switch diagnostic](#context-switches) use `0ccb77bb` plus the switch runtime changes on
+  December 13, 2026. The SHA-256 prefix of `git diff --full-index -- crates/runtime crates/abi` is
+  `2ba7f6c932aa` for 64-bit hackbench and the switch diagnostic, `7713c98d0e83` for `hackbench32` and
+  `84225d956ce4` for `hackbench32-int80` and `mem`. Both `mem` results average the first passes of two boots.
+- **QEMU:** 11.1.2, `qemu-system-x86_64 -accel tcg,thread=multi`, on the same M4. The pinned Haswell model
+  disables PCID and INVPCID, which natemu now offers. QEMU's `-cpu max` was slower on 9 of 10 tests we
+  compared, so it is not used. Each table dates its control.
 - **Real x86:** a Ryzen 7 8845HS (4 cores), the same binaries run natively, or the same guest under KVM for the CPython
-  build.
-- **Guest:** Debian 13 kernel 6.12.107 with `mitigations=off nokaslr` on both emulators. See
+  build and the context switch reference.
+- **Guest:** Debian 13 kernel 6.12.107 with `mitigations=off nokaslr` on both emulators unless the case says otherwise. See
   [mitigations](#cpu-vulnerability-mitigations) for their cost.
 
 ## 64-bit programs
@@ -75,7 +77,8 @@ and 20% and 35% faster for `build`.
 | `scimark` | SciMark 2.0's five kernels (FFT, SOR, Monte Carlo, sparse matrix multiply, LU), each for at least 2 s, in Mflops |
 
 Bench cases `guest-build` to `guest-scimark` (at 4 vCPUs with `TESTKIT_BENCH_VCPUS=4`); Apple M4; natemu d56894a0
-(November 30, 2026, one boot's first run), except the rows named in [Setup](#setup) (2306e685, 3a45a219 and 56dd2999). QEMU 11.1.2 on the same M4: November 14, 2026, the median of 3 boots' first runs
+(November 30, 2026, one boot's first run), except the rows named in [Setup](#setup).
+QEMU 11.1.2 on the same M4, November 14, 2026, the median of 3 boots' first runs
 (`tools/bench/run.py`, the script the bench cases run, before they existed); `cray-strict` and SciMark November 21-22,
 2026, one boot's first run (cases `guest-cray-strict-qemu` and `guest-scimark-qemu`, 1 vCPU). Seconds, lower is better:
 
@@ -83,11 +86,11 @@ Bench cases `guest-build` to `guest-scimark` (at 4 vCPUs with `TESTKIT_BENCH_VCP
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `build` | 6.380 | 29.34 | 4.6× | 3.136 | 12.35 | 3.9× |
 | `zstd` | 2.601 | 29.78 | 11.4× | 1.253 | 11.09 | 8.9× |
-| `hackbench` | 10.431 | 16.34 | 1.6× | 3.110 | 5.39 | 1.7× |
+| `hackbench` | 8.210 | 16.34 | 2.0× | 2.549 | 5.39 | 2.1× |
 | `locks` | 3.555 | 11.08 | 3.1× | 5.881 | 27.55 | 4.7× |
 | `luajit` | 2.931 | 18.38 | 6.3× | 0.992 | 5.32 | 5.4× |
 | `luajit-interp` | 3.620 | 30.34 | 8.4× | 1.022 | 9.05 | 8.9× |
-| `mem` | 7.103 | 16.64 | 2.3× | 2.288 | 4.99 | 2.2× |
+| `mem` | 6.146 | 16.64 | 2.7× | 2.181 | 4.99 | 2.3× |
 | `cray` | 3.077 | 130.35 | 42.4× | 1.028 | 42.14 | 41.0× |
 | `cray-strict` | 3.329 | 132.40 | 39.8× | 1.026 | not run | |
 | `7zip` | 3.635 | 20.80 | 5.7× | 1.545 | 6.44 | 4.2× |
@@ -131,13 +134,14 @@ unless the case says SSE2, run by the same 64-bit kernel at 1 vCPU:
 | `scimark32`, `scimark32-sse2` | SciMark, the x87 and the SSE2 build |
 
 Bench cases `guest-hackbench32` to `guest-scimark32-sse2`; Apple M4; natemu d56894a0 (November 30, 2026, one boot's
-first run; `sqlite32` and `startup32`: 3a45a219, see [Setup](#setup)). QEMU 11.1.2 on the same M4 (the cases with `-qemu`): November 21-22, 2026, one boot's first run,
+first run), except the rows named in [Setup](#setup). QEMU 11.1.2 on the same M4 (the cases with `-qemu`),
+November 21-22, 2026, one boot's first run,
 the small c-ray scenes only. Real x86: the same binary on the Ryzen, November 20-21, 2026, where measured:
 
 | Program | natemu | QEMU | speed-up | real x86 |
 | --- | ---: | ---: | ---: | ---: |
-| `hackbench32` | 10.905 | 17.79 | 1.6× | |
-| `hackbench32-int80` | 25.138 | 24.48 | 0.97× | |
+| `hackbench32` | 9.277 | 17.79 | 1.9× | |
+| `hackbench32-int80` | 19.527 | 24.48 | 1.25× | |
 | `sqlite32` | 5.608 | 33.70 | 6.0× | |
 | `startup32` | 5.049 | 29.15 | 5.8× | |
 | `cray32-small` | 0.669 | 80.92 | 121× | 0.58 |
@@ -148,7 +152,7 @@ the small c-ray scenes only. Real x86: the same binary on the Ryzen, November 20
 | `cray32-sse2` | 3.920 | not run | | 3.91 |
 
 QEMU runs x87 code in software, which is why the x87 rows are so large; they say more about QEMU than about natemu.
-`hackbench32-int80` is level with QEMU: natemu has no fast path yet for system calls made by INT 0x80.
+[`hackbench32-int80`](#why-int-0x80-costs-more) still takes about twice as long as the SYSENTER workload.
 
 SciMark, as for 64-bit code (Mflops, higher is better; per kernel one boot's first run, as QEMU's; real x86 the same
 binaries on the Ryzen, November 20-21, 2026):
@@ -163,6 +167,56 @@ binaries on the Ryzen, November 20-21, 2026):
 | SSE2: QEMU | 149 | 312 | 33 | 297 | 434 |
 | SSE2: speed-up | 18× | 13× | 7.9× | 10× | 16× |
 | SSE2: real x86 | 4098 | 2887 | 796 | 5541 | 10276 |
+
+### Why INT 0x80 costs more
+
+Profile experiment on the Mac mini M4, one vCPU, December 13, 2026, [build `7713c98d0e83`](#setup),
+before the x2APIC dispatch and supervisor translation changes.
+`guest-hackbench32-profile` and `guest-hackbench32-int80-profile` run the same binary. The latter boots
+with `vdso32=0`. The table gives exclusive busy seconds in the first pass. Differences use unrounded
+values. Use the uninstrumented rows above for elapsed time.
+
+| Phase | SYSENTER path | INT 0x80 path | Extra seconds |
+| --- | ---: | ---: | ---: |
+| Interrupt delivery | 0.003 | 7.142 | 7.139 |
+| System instructions excluding delivery | 0.712 | 7.082 | 6.370 |
+| Link | 1.467 | 4.299 | 2.832 |
+| Lookup, misses and revalidation | 0.614 | 3.638 | 3.024 |
+| Guest including exception gate | 5.055 | 6.899 | 1.844 |
+| Entry including frame copies | 1.544 | 2.258 | 0.714 |
+| **Total including smaller phases** | **9.539** | **31.521** | **21.981** |
+
+Delivery and system instructions accounted for about 61.5% of the gap in both passes.
+The whole-boot instruction timers averaged 451 ns for INT and 398 ns for IRET, compared with
+15 ns for SYSENTER and 23 ns for SYSRET. The INT timer includes delivery, so adding it to the
+table would double count that work.
+
+INT and IRET already qualify for `sys_fast`. On the common path, [delivery](../../crates/runtime/src/execution/delivery.rs)
+reads the interrupt gate, kernel code descriptor and kernel stack pointer, then writes a 40-byte
+frame. [IRET](../../crates/runtime/src/execution/segments.rs) reads the frame and both user descriptors.
+
+**Where the time goes within a call.** A separate experiment repeated both profile cases on the
+same M4 on December 13, 2026, with the later `2ba7f6c932aa` runtime from [setup](#setup) and
+temporary counters. Timing [`paging::walk` in `segments::pages`](../../crates/runtime/src/execution/segments.rs)
+by call order on the common single-page path gave about **412–413 ns** for seven walks per
+round trip. The four INT walks took about 62, 56, 55 and 55 ns respectively. The three IRET
+walks took about 67, 62 and 55 ns. These estimates subtract the mean time of adjacent counter
+reads (9 ns) per walk. The return sample includes other kernel IRETs (under 0.1% of returns).
+The walks are already inside the instruction timers.
+
+The pinned kernel's `do_int80_emulation` checks the local APIC in-service bit for vector 0x80.
+Counting successful [x2APIC reads](../../crates/runtime/src/execution/lapic.rs) of MSR `0x814`
+gave exactly as many as user INT 0x80 calls in both passes (16,003,464 and 16,001,067).
+The read alone was near the timer floor. The entire interval in the resident containing that
+read averaged **454 ns** in each pass, from leaving the guest timing bucket to resuming it.
+Over 99.99% entered via a link exit. This interval includes dispatch and resumption and
+excludes the guest-charged exception gate. It overlaps the phase table.
+
+The current runtime uses [fast dispatch](../design/translation.md) for all eight x2APIC in-service
+registers and [reuses supervisor translations](../design/memory.md#shadow-paging) on interrupt entry
+and return. Linux still reads the current APIC state, and every gate, descriptor and frame is read
+from guest memory. The uninstrumented `guest-hackbench32-int80` boot executed 32,004,534 INTs and
+32,004,710 RDMSRs, the same counts as the `2ba7f6c932aa` control.
 
 ## Whole-system workloads
 
@@ -415,10 +469,150 @@ plan](../restructure/kde-desktop-plan.md)), PCID, the hashed dispatcher index, a
 `fexc` batch moved session start, application starts, and Speedometer. UI frame rates stay in the diagnostic record until a presentation counter replaces today's display
 notifications, which are capped at one per 50 ms.
 
+## Context switches
+
+The pipe test passes one four-byte token. A hop is one write and the matching read. A lap takes one hop per worker.
+One task reads its own write, two threads share an address space, and each process has its own.
+A separate loop calls `getpid` through the syscall interface. Each loop warms up for 64 iterations or laps.
+Fork, thread creation and teardown are outside the timer. [Reproduction and counter definitions](testing.md#benchmarks).
+
+Bench cases `guest-switch`, `guest-switch-pti` and `guest-switch-qemu`, Mac mini M4, macOS 26.6.2,
+natemu `0ccb77bb` with the [switch runtime changes](#setup) (default fexc), December 13, 2026.
+QEMU TCG 11.1.2 was measured December 12 on the same M4.
+Microseconds per syscall or hop, mean of two timed loops in one boot. Debian 6.12.107, 2 GiB,
+`nokaslr`, default mitigations with explicit `pti=off` or `pti=on` verified in the guest.
+Each loop has 65,536 hops or 524,288 syscalls with PTI off, 16,384 hops or 32,768 syscalls with it on.
+Column numbers give the vCPU count. QEMU uses the suite's CPU model without PCID, so the control
+measures the two systems as configured.
+
+| Loop | PTI off, 1 | Off, 4 | PTI on, 1 | On, 4 | QEMU off, 1 | QEMU off, 4 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `getpid` | 0.468 | 0.470 | 12.128 | 13.056 | 0.365 | 0.411 |
+| Pipe, one task | 1.724 | 1.723 | 57.160 | 59.041 | 2.730 | 2.785 |
+| 2 threads | 4.557 | 8.766 | 108.137 | 114.470 | 6.695 | 16.821 |
+| 2 processes | 7.634 | 8.340 | 119.945 | 113.790 | 24.066 | 16.671 |
+| 4 processes | 8.173 | 16.087 | 148.334 | 113.368 | 28.220 | 17.421 |
+| 8 processes | 12.213 | 20.017 | 155.952 | 137.442 | 28.600 | 35.500 |
+| 16 processes | 12.086 | 20.910 | 157.534 | 138.379 | 28.441 | 37.706 |
+| 64 processes | 11.830 | 23.620 | 161.460 | 141.035 | 29.075 | 38.011 |
+
+Bench case `guest-switch-reference`, Ryzen 7 8845HS, KVM, December 12, 2026. Same guest image
+and timing method, PTI off, µs per syscall or hop. This is a separate x86 reference.
+
+| Loop | 1 vCPU | 4 vCPUs |
+| --- | ---: | ---: |
+| `getpid` | 0.042 | 0.041 |
+| Pipe, one task | 0.217 | 0.218 |
+| 2 threads | 0.737 | 12.356 |
+| 2 processes | 0.845 | 12.357 |
+| 4 processes | 1.062 | 13.097 |
+| 8 processes | 1.073 | 13.237 |
+| 16 processes | 1.083 | 13.264 |
+| 64 processes | 1.179 | 13.563 |
+
+### Where the time goes
+
+The `guest-switch-profile` and `guest-switch-pti-profile` experiments use the perf resident with the
+same M4, runtime changes, dates and guest. Each entry below averages the two loops on **one vCPU**.
+A switch-out counts a worker leaving the CPU. A runtime entry counts a transfer from generated code
+to the resident. Shadow walks are inside those entries. A CR3 load changes or reloads guest page tables.
+
+Counts and busy µs per syscall or hop, rounded to two decimals. The first four numeric columns count
+events. The remaining columns show time. System and entry combine `system`, `enter` and `enter_copy`.
+Busy includes all buckets except `halted`, including small buckets omitted here. Guest includes the
+exception gate. At one vCPU the pairs and rings recorded 1.000–1.003 switch-outs per hop in the timing
+runs. The single-task loops recorded less than 0.001 per operation.
+
+| Loop | PTI | CR3 | Entries | Misses | Walks | Guest | Link | System and entry | TLB | Miss + lookup | Abort + shadow | Busy |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `getpid` | off | 0.00 | 2.00 | 0.00 | 0.00 | 0.22 | 0.08 | 0.13 | 0.00 | 0.02 | 0.00 | 0.46 |
+| Pipe, one task | off | 0.00 | 4.00 | 0.00 | 0.00 | 0.87 | 0.24 | 0.38 | 0.00 | 0.06 | 0.00 | 1.55 |
+| 2 threads | off | 0.00 | 14.01 | 0.00 | 0.00 | 2.27 | 0.65 | 1.47 | 0.00 | 0.21 | 0.00 | 4.68 |
+| 2 processes | off | 1.00 | 15.01 | 0.00 | 0.00 | 3.53 | 0.87 | 1.90 | 1.04 | 0.42 | 0.00 | 7.77 |
+| 4 processes | off | 1.00 | 15.02 | 0.00 | 0.00 | 4.02 | 0.90 | 1.77 | 1.06 | 0.43 | 0.00 | 8.19 |
+| 8 processes | off | 1.00 | 23.02 | 3.00 | 5.00 | 5.20 | 0.99 | 1.80 | 0.91 | 0.91 | 2.88 | 12.87 |
+| 16 processes | off | 1.00 | 23.02 | 3.00 | 5.00 | 5.16 | 0.97 | 1.79 | 0.90 | 0.88 | 2.82 | 12.71 |
+| 64 processes | off | 1.00 | 23.02 | 3.00 | 5.00 | 5.16 | 0.96 | 1.74 | 0.90 | 0.87 | 2.77 | 12.58 |
+| `getpid` | on | 2.00 | 36.31 | 19.63 | 10.65 | 4.73 | 0.55 | 0.56 | 2.18 | 2.62 | 2.21 | 12.91 |
+| Pipe, one task | on | 4.01 | 198.04 | 131.20 | 54.76 | 24.47 | 1.24 | 1.19 | 5.40 | 16.41 | 11.02 | 59.95 |
+| 2 threads | on | 4.01 | 404.24 | 299.87 | 82.22 | 45.55 | 2.39 | 2.31 | 6.10 | 37.33 | 16.60 | 110.53 |
+| 2 processes | on | 5.01 | 432.31 | 306.27 | 102.87 | 49.25 | 2.68 | 2.38 | 7.38 | 38.53 | 21.96 | 122.49 |
+| 4 processes | on | 5.01 | 550.70 | 398.31 | 129.16 | 61.28 | 2.70 | 2.39 | 8.00 | 49.43 | 28.43 | 152.61 |
+| 8 processes | on | 5.01 | 564.59 | 406.94 | 134.42 | 62.78 | 2.76 | 2.37 | 7.95 | 50.84 | 33.33 | 160.74 |
+| 16 processes | on | 5.01 | 573.58 | 415.36 | 134.98 | 64.19 | 2.81 | 2.42 | 8.00 | 52.36 | 33.67 | 164.16 |
+| 64 processes | on | 5.02 | 588.10 | 424.79 | 140.04 | 65.79 | 2.80 | 2.42 | 8.11 | 53.37 | 34.65 | 167.86 |
+
+- **Shared cost.** A single task reading its own write makes four runtime entries. Passing the token
+  between threads makes 14. Link, system and entry together take 2.12 of the 4.68 busy µs per thread hop.
+- **Changing address spaces.** The profiled process pair spends 3.09 µs more per hop than the threads.
+  It loads CR3 once per hop and spends 1.04 µs in TLB handling. Guest execution and dispatch also take
+  longer, so the full difference cannot be attributed to the CR3 write.
+- **Larger rings.** Moving from four to eight processes adds three dispatcher misses and five shadow
+  walks per hop. Abort and shadow handling take 2.88 µs in the eight-process ring.
+- **PTI.** Each pipe syscall switches page tables on entry and return. Even one task reading its
+  own write goes from 4 to 198 runtime entries. The two-process hop adds 114.72 µs of busy time.
+  Direct TLB handling explains 6.34 µs (5.5%). Misses and lookups add 38.11 µs, aborts and shadow
+  walks 21.96 µs, and guest execution including the exception gate 45.72 µs. The profile cannot
+  separate the gate from guest work or hardware TLB refills.
+
+**Why PTI loses so much work.** Of the 417 extra runtime entries per process hop, about 306 are
+dispatcher misses and 103 are aborts requiring shadow walks. A NOFLUSH load can restore a
+[PCID slot](../design/memory.md#pcid-and-invpcid-on-arm-asids) while still losing non-global
+kernel mappings in the shared supervisor half and non-global dispatcher entries.
+[`Space::switch`](../../crates/abi/src/shadow.rs) removes the listed mappings and invalidates
+the vCPU's three Arm ASIDs. [`cache::tlb(false)`](../../crates/runtime/src/cache.rs) clears
+listed non-global L1 entries. A distinct ASID per slot alone would leave both software costs.
+Before changing retention, measure how many discarded entries return with the same virtual
+address, frame and permissions under a still-valid PCID. Miss counts alone cannot predict the gain.
+
+With **four vCPUs** and PTI off, both pairs had about one switch-out, 24 runtime entries and fewer
+than 0.001 CR3 loads per hop. Linux chooses worker placement. Workers can wake on different vCPUs
+that retain their address spaces. For 4, 8 and 16 processes the CR3 counts rose to 0.371, 0.884 and
+1.000 per hop. At 64 processes there were about 4.7 shadow walks per hop. With PTI on, both pairs saw
+about four CR3 loads per hop. Busy time sums over vCPUs and can exceed elapsed time.
+
+**Repeatability.** An independent M4 run of `guest-switch` at one vCPU measured 4.50 µs for two
+threads, 7.50 µs for two processes, 7.99 µs for four and 12.22 µs for eight. At one vCPU the profiled
+loops took between 10.3% less and 6.3% more time than the corresponding uninstrumented loops.
+Use the uninstrumented runs for latency and the profiles to locate costs.
+
+**Hackbench.** An independent boot of [`guest-hackbench`](#64-bit-programs) measured 8.736 s at one
+vCPU and 2.781 s at four. In `guest-hackbench-profile` on the same build and M4 with `mitigations=off`, the first pass
+at one vCPU recorded 32.35 million link entries and 30,565 CR3 loads. Guest execution took 54.2%
+of busy time, enter 17.9%, link 14.9%, system 7.1%, lookup 4.0% and TLB handling 0.32%.
+At four vCPUs the first pass had 34.22 million link entries and 171,889 CR3 loads, with 1.60% of
+busy time in TLB handling. A repeat at four vCPUs recorded 70,302 CR3 loads. Worker placement varies
+between boots. The process rings exercise address-space switching much more often.
+
+### Which instructions cause the handoff entries?
+
+In `guest-switch-profile` on one vCPU with PTI off, a warm thread hop uses 14 link entries and
+28 lookup phases. A process hop uses 15 and 30. The table explains the rounded totals using the
+[resident paths](../design/translation.md) and instruction identities from a separate trace of
+`0ccb77bb` on the same M4, December 12, 2026. The profile measures the totals. The grouping below
+assumes the same guest instruction sequence as the trace.
+
+| Instruction group | Link entries | Lookup phases | Full system transactions |
+| --- | ---: | ---: | ---: |
+| Two `SYSCALL` and two `SYSRET` | 4 | 8 | 4 |
+| Read the ES, DS, FS and GS selectors | 4 | 8 | 0 |
+| `RDFSBASE`, `RDGSBASE`, `WRFSBASE`, `WRGSBASE` | 4 | 8 | 0 |
+| `XSAVEC` and `XRSTOR` | 2 | 4 | 2 |
+| **Thread pair total** | **14** | **28** | **6** |
+| Write CR3 (process pair only) | 1 | 2 | 1 |
+| **Process pair total** | **15** | **30** | **7** |
+
+Each recurring entry probes the instruction and resolves its continuation. A probe can hit the
+decode cache. FS and GS base operations and selector reads run in the register frame. The other
+instructions use the checked decode for the system transaction. Both pairs average fewer than
+0.02 revalidations per hop. At eight processes the recurring 15 link entries remain, with four
+additional lookup phases per hop.
+
 ## CPU vulnerability mitigations
 
-The numbers above use `mitigations=off`, except the Paper start and the KDE desktop, which keep the default kernel
-command line and turn PTI off with `--speculation-barriers`. Without its speculation barriers natemu reports its virtual
+The switch diagnostic sets `pti` explicitly and keeps other mitigations at their defaults. Paper start and the KDE
+desktop keep the default kernel command line and turn PTI off with `--speculation-barriers`. The remaining Linux
+benchmarks above use `mitigations=off`. Without its speculation barriers natemu reports its virtual
 CPU as affected by Meltdown, so on a default kernel command line Linux turns on page table isolation (PTI). Since
 December 2 the barriers are on by default where the host has FEAT_SB and FEAT_CSV3 (the M4 that measures this page has both);
 the rows the [setup](#setup) dates December 2 are measured with them, every other number before that, with the barriers

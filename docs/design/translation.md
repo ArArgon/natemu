@@ -115,12 +115,29 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
   the L2) declines to `missed`, counted by reason. A guard-stub `svc::MISS` enters `guard_miss_fast`, which validates the
   target record from `frame.x[1]` via `page_record::answer_or_walk`, refills the code TLB (`CTLB_LIST_ENTRIES = 16384`,
   avoiding quadratic overflow scans via `CTLB_OVERFLOW_DIRTY`/`FULL`), checks `stop_at`, and resumes directly without
-  touching L2 or L1. System instructions use a small decode cache (two ways, 32 slots, dropped per 2 MiB region on
-  INVLPG and #PF) and `sys_fast`, which also runs far JMP/CALL/RET, while non-linking in-frame helpers
+  touching L2 or L1.
+- **System decode hits.** Each vCPU caches admitted, single-page system instructions eligible for fast
+  dispatch in 32 two-way sets. INVLPG and #PF drop entries in the affected 2 MiB region. For matching RIP
+  and code context, `sys_current` compares the appropriate TLB epoch, drain serial and generation directly.
+  On a hit `sys_fast` reuses the admission checks for immutable decode properties. It still checks peer
+  debug limits, identifies the source link in one scan and validates its relocated target and liveness.
+  Instruction boundaries and continuation lookup retain their own checks. For RDMSR, only an unlocked
+  CPL 0 read with live ECX in `0x810..=0x817` takes the fast path. The ordinary x2APIC transaction still
+  synchronizes lazy EOI and checks the current APIC mode on each read. The `x3-cases` test changes ECX
+  and then disables the APIC at a single RDMSR site.
+- **In-frame operations.** `sys_fast` also runs far JMP/CALL/RET, while non-linking in-frame helpers
   (`RDTSC`/`RDTSCP`/`CPUID`/`XGETBV`/`NOP_RUN`, 64-bit `MOV_FROM_CR` for `CR0`/`2`/`3`/`4`/`8`, `MOV_TO_CR` for `CR8`,
-  64-bit `(V)LDMXCSR` over Normal-WB guest RAM shadows, and register `MOV_FROM_SREG` for `ES`..`GS` via `try_frame_sys`,
+  `RDFSBASE` through `WRGSBASE` in 64-bit mode, 64-bit `(V)LDMXCSR` over Normal-WB guest RAM shadows,
+  and register `MOV_FROM_SREG` for `ES`..`GS` via `try_frame_sys`,
   with `page_record::answer_or_walk`) and zero-count `REP` exits (`try_rep_exit_zero`, `RCX == 0`) resolve in-frame
   without raising `svc::LINK` moved traps.
+  FS and user GS reads use the CPU bank. Kernel GS reads use the live frame because inline `SWAPGS` can
+  change it. Base writes check canonicality before updating both copies. Faults take the full path.
+- **Switch instructions.** For `XSAVEC`, `XRSTOR` and writes to CR3, `sys_commit` uses the already checked
+  decode to run the normal `system` transaction, including permission checks, faults and invalidations.
+  Only then does it select the resulting code context and look up the continuation. A code invalidation,
+  pending peer work or a barrier sends execution through `after_system` so the dispatcher can drain work
+  before resuming. This also covers an `XSAVEC` that overwrites translated code.
 - **Link forms** (`cache::link`, `link_fast` sharing L1/L2 lookup through `SysFastOutcome`, decided by
   `cache_s1::link_decide`; counted as `unified::FORMS`): **local**, a direct `b` when every page and frame the target
   covers occurs in the source; **guarded**, a direct `b` into the target's guard stub, which checks the target's page,
@@ -157,8 +174,12 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
   `svc #STRING` form is the tests' oracle).
 - **Helpers.** 128/64 division (`svc #DIV_U/#DIV_S`), x87 transcendentals (`svc #X87`) and string compares are resident
   calls; everything else a block cannot do is a system instruction executed by the resident as a transaction.
-- **Resident trips** are kept cheap: the gate resumes from its own frame where it can, and the space switch's last ISB
-  is left to the `eret` (`tables::select`).
+- **Resident trips.** The gate resumes from its own frame where it can. Full exits and entries still transfer
+  every live GPR and XMM register between that frame and the x86 bank. `each_register` gives the compiler fixed
+  offsets. In 32-bit code the upper eight slots are scratch, zeroed on entry and ignored on return.
+  `try_enter` writes the guest flag bytes directly at their ABI offsets on every full entry. It clears
+  supervisor-only fields on entry to user code. The syscall handlers and full entry resolve fixed MSR indices
+  at compile time and read the current vCPU's values at run time.
 
 ## Faults, stops and self-modifying code
 

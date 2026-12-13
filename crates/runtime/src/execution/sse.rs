@@ -23,9 +23,11 @@ pub(super) fn held(c: &Cpu) -> usize {
 }
 /// XMM and MXCSR into the frame generated code is entered with: v16..v31, FPCR from MXCSR, FPSR clear.
 pub(super) fn fill(f: &mut NativeFrame, c: &Cpu, is_step: bool) {
-    for (i, (q, x)) in f.q[XMM_VREG..].iter_mut().zip(&c.xmm).enumerate() {
-        *q = if i < held(c) { (u128::from(x[0]) | u128::from(x[1]) << 64).to_le_bytes() } else { [0; 16] };
-    }
+    let held = held(c);
+    each_register(|i| {
+        let x = c.xmm[i];
+        f.q[XMM_VREG + i] = if i < held { (u128::from(x[0]) | u128::from(x[1]) << 64).to_le_bytes() } else { [0; 16] };
+    });
     if !is_step && trap_flags_mode(c) {
         // SAFETY: the frame page is mapped EL1 read/write at FRAME_VA; x87 flag/shadow fields lie inside it.
         unsafe {
@@ -49,10 +51,12 @@ pub(super) fn fill(f: &mut NativeFrame, c: &Cpu, is_step: bool) {
 /// instructions moved into the SIMD flag byte.
 pub(super) fn bank(c: &mut Cpu, f: &NativeFrame, fp_trap_flags: bool) {
     let held = held(c);
-    for (x, q) in c.xmm.iter_mut().zip(&f.q[XMM_VREG..]).take(held) {
-        let v = u128::from_le_bytes(*q);
-        *x = [v as u64, (v >> 64) as u64];
-    }
+    each_register(|i| {
+        if i < held {
+            let v = u128::from_le_bytes(f.q[XMM_VREG + i]);
+            c.xmm[i] = [v as u64, (v >> 64) as u64];
+        }
+    });
     // SAFETY: the frame page is mapped EL1 read/write at FRAME_VA; the field lies inside it.
     let mxcsr = unsafe { (FRAME_VA as *const u32).byte_add(frame::MXCSR as usize).read_volatile() };
     if fp_trap_flags {
