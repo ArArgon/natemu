@@ -196,5 +196,5 @@ needs = { perf = true }
 # Directed regression test for Tier-0 second-page RMW #PF recovery preserving live arithmetic flags (`cf_inv` = false/true).
 [suite.cases."tier0-rmw-split-flags"]
 argv = ["tests/faults/run_tier0_rmw_fault.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, tier0_test = 1 } }
+launch = { debug.translation = { tier0 = true } }
 smoke = true

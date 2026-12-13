@@ -2386,8 +2386,6 @@ pub mod cache {
         pub root_cache_stats: [u64; root_cache_stat::COUNT],
         /// Synchronous EL1 Tier-0 compiler switch (`debug.translation.tier0`: 0 off, 1 on).
         pub tier0: u64,
-        /// Tier-0 test hook bits (`debug.translation.tier0_test`: bit 0 admits CPL0).
-        pub tier0_test: u64,
         /// EL1 Tier-0 compilation, coverage, timing, and `stop_index` counters.
         pub tier0_stats: Tier0Stats,
     }

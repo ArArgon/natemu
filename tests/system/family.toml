@@ -1011,7 +1011,7 @@ needs = { cores = 2, perf = true }
 # Directed Tier-0-only runtime tests (on vs off).
 [suite.cases."tier0-on"]
 argv = ["tests/system/run_tier0.py", "--mode", "on", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, tier0_test = 1 } }
+launch = { debug.translation = { tier0 = true } }
 smoke = true
 
 [suite.cases."tier0-off"]

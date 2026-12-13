@@ -204,9 +204,8 @@ round trip, FEX IR/register allocation, and host admission for covered 64-bit bl
     return in `try_tier0` and zero layout or fast-path changes.
   - `debug.translation.tier0 = true`: on an L2/reuse miss (after `apply_first` and `template` lookup, before `pooled()`),
     `try_tier0` compiles the block in EL1 and places it into the unified store; anything it declines falls straight
-    through to synchronous blocking `fexc`. By default Tier-0 admits CPL-3 64-bit code only (`debug.translation.tier0_test`
-    bit 0 admits CPL-0 for directed tests) and declines under `REUSE_OFF` / `REUSE_CHECK`, debug/stepping, fences, and
-    non-RAM pages.
+    through to synchronous blocking `fexc`. Admits all 64-bit privilege levels (CPL-0 and CPL-3) and declines under
+    `REUSE_OFF`, debug/stepping, fences, and non-RAM pages.
 - **Subset & ABI contract:** covers core 64-bit integer instructions, `LOCK` atomics / memory `XCHG`, and leaf SSE
   moves/XORs (gated on `CR0.EM`/`CR0.TS`/`CR4.OSFXSR`); cuts `REP` strings, 32-bit mode, FP/SIMD beyond leaf moves,
   and system/page-crossing-0 instructions cleanly to `fexc`. Emits directly to FEX's exact `slice1` register map (`SRA`),

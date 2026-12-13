@@ -3367,10 +3367,9 @@ unsafe fn try_tier0(
     }
     let rip = s.cpu.rip;
     let gpa0 = s.fetch[0];
-    // Tier-0 defaults to user code (CPL3); `debug.translation.tier0_test` bit 0 admits CPL0 for tests.
+    // Admit all 64-bit privilege levels (CPL-0 and CPL-3).
     // `find_from` skips `REUSE_CHECK` byte-comparison against FEX for `TIER0` blocks.
     if gpa0 == u64::MAX
-        || (!cache::user(context) && cache::control().tier0_test & 1 == 0)
         || cache::bits32(context)
         || s.cpu.code_mode() != Some(CodeMode::Bits64)
         || cache::control().pages != natemu_abi::execution::cache::PAGES_ON

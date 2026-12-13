@@ -6551,7 +6551,6 @@ pub(crate) struct ControlWords {
     pub guard_stop: Option<[u64; 4]>,
     pub pool_on: bool,
     pub tier0: u64,
-    pub tier0_test: u64,
 }
 /// [`ControlWords`] of `d` (checked by [`crate::debug::Settings::validate`] when the backing was prepared: a value it refuses
 /// cannot reach here, and the hooks' unparsable values read as off); `driver_pic` is the code sharing the driver chose
@@ -6582,7 +6581,6 @@ pub(crate) fn control_words(d: &crate::debug::Settings, driver_pic: u64) -> Cont
         guard_stop: t.guard_stop_words().ok().flatten(),
         pool_on: d.pool.lookup,
         tier0: u64::from(t.tier0),
-        tier0_test: t.tier0_test,
     }
 }
 
@@ -6621,7 +6619,6 @@ mod control_words_tests {
                 guard_stop: None,
                 pool_on: true,
                 tier0: 0,
-                tier0_test: 0,
             }
         );
         assert_eq!(control_words(&Settings::default(), cache::PIC_USER).pic, cache::PIC_USER);
@@ -6646,7 +6643,6 @@ mod control_words_tests {
         assert_eq!(w(&|d| d.translation.interpreter = false).interpreter_off, 1);
         assert_eq!(w(&|d| d.translation.l1_arena_cap = 7).l1_arena_cap, 7);
         assert_eq!(w(&|d| d.translation.tier0 = true).tier0, 1);
-        assert_eq!(w(&|d| d.translation.tier0_test = 1).tier0_test, 1);
         assert_eq!(w(&|d| d.memory.writable_on_read = false).writable_on_read_off, 1);
         assert_eq!(w(&|d| d.memory.ram_ipa = RamIpa::Check).ram_ipa_mode, cache::RAM_IPA_CHECK);
         assert_eq!(w(&|d| d.memory.ram_ipa = RamIpa::Off).ram_ipa_mode, cache::RAM_IPA_OFF);
@@ -6759,7 +6755,6 @@ pub fn run(
     area.write_record(at(offset_of!(cache::Control, store_test)), w.store_test);
     area.write_record(at(offset_of!(cache::Control, check_block_at)), w.check_block_at);
     area.write_record(at(offset_of!(cache::Control, tier0)), w.tier0);
-    area.write_record(at(offset_of!(cache::Control, tier0_test)), w.tier0_test);
     if !d.store.trampoline_watch.is_empty() {
         area.write_record(at(offset_of!(cache::Control, store_test_watch)), w.store_test_watch);
     }

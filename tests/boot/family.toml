@@ -58,7 +58,7 @@ rerun = true
 argv = ["tests/boot/run_boot_smoke.py", "--only", "startup", "--host", "{natemu_host}", "--launch", "{launch}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
-# Debian kernel + initramfs userland at 2 and 4 vCPUs with EL1 Tier-0 enabled (CPL3 user code).
+# Debian kernel + initramfs userland at 2 and 4 vCPUs with EL1 Tier-0 enabled (CPL0 + CPL3).
 [suite.cases."boot-tier0"]
 argv = ["tests/boot/run_boot_smoke.py", "--only", "startup", "--host", "{natemu_host}", "--launch", "{launch}", "--out", "{out}"]
 launch = { debug.translation = { tier0 = true } }

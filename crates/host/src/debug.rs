@@ -91,8 +91,6 @@ pub struct Translation {
     pub fexc_subprocess: bool,
     /// Enable synchronous EL1 Tier-0 compilation on miss (default off; falls back to fexc).
     pub tier0: bool,
-    /// Tier-0 test hook bits (`0`: off; `1`: also admit supervisor CPL0 code to Tier-0).
-    pub tier0_test: u64,
 }
 impl Default for Translation {
     fn default() -> Self {
@@ -116,7 +114,6 @@ impl Default for Translation {
             record_requests: None,
             fexc_subprocess: false,
             tier0: false,
-            tier0_test: 0,
         }
     }
 }
