@@ -1778,6 +1778,73 @@ pub struct K1 {
     /// U2/U3's counters (docs/restructure/u2-u3-impl.md section 6): every field always written, zeros included (the
     /// `u4-*` cases treat a missing field as skipped).
     unified: K1Unified,
+    /// EL1 Tier-0 compiler stats (`debug.translation.tier0`), omitted when all zero.
+    #[serde(skip_serializing_if = "K1Tier0::is_empty")]
+    tier0: K1Tier0,
+}
+#[derive(Debug, Default, serde::Serialize)]
+struct K1Tier0 {
+    blocks_compiled: u64,
+    blocks_cut: u64,
+    blocks_system: u64,
+    blocks_cross_page: u64,
+    blocks_full: u64,
+    code_bytes: u64,
+    guest_bytes: u64,
+    guest_insns: u64,
+    mark_us: u64,
+    decode_us: u64,
+    emit_us: u64,
+    icache_us: u64,
+    publish_us: u64,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    stop_index: std::collections::BTreeMap<String, u64>,
+}
+impl K1Tier0 {
+    fn new(t: &cache::Tier0Stats) -> Self {
+        let stop_index = t
+            .stop_index
+            .iter()
+            .enumerate()
+            .filter(|&(_, &n)| n != 0)
+            .map(|(i, &n)| {
+                let key = if i >= 256 {
+                    format!("0f_{:02x}", i - 256)
+                } else {
+                    format!("{i:02x}")
+                };
+                (key, n)
+            })
+            .collect();
+        Self {
+            blocks_compiled: t.blocks_compiled,
+            blocks_cut: t.blocks_cut,
+            blocks_system: t.blocks_system,
+            blocks_cross_page: t.blocks_cross_page,
+            blocks_full: t.blocks_full,
+            code_bytes: t.code_bytes,
+            guest_bytes: t.guest_bytes,
+            guest_insns: t.guest_insns,
+            mark_us: ticks_ns(t.mark_ticks) / 1000,
+            decode_us: ticks_ns(t.decode_ticks) / 1000,
+            emit_us: ticks_ns(t.emit_ticks) / 1000,
+            icache_us: ticks_ns(t.icache_ticks) / 1000,
+            publish_us: ticks_ns(t.publish_ticks) / 1000,
+            stop_index,
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.blocks_compiled
+            | self.blocks_cut
+            | self.blocks_system
+            | self.blocks_cross_page
+            | self.blocks_full
+            | self.code_bytes
+            | self.guest_bytes
+            | self.guest_insns
+            == 0
+            && self.stop_index.is_empty()
+    }
 }
 /// [`cache::Unified`] by name.
 #[derive(Debug, serde::Serialize)]
@@ -2390,6 +2457,7 @@ impl K1 {
             block_at_oracle_mismatches: c.block_at_oracle_mismatches,
             unshareable_blocks: 0,
             unified: K1Unified::from(&c.unified),
+            tier0: K1Tier0::new(&c.tier0_stats),
         }
     }
 }
@@ -6482,6 +6550,8 @@ pub(crate) struct ControlWords {
     pub store_test_watch: [u64; 2],
     pub guard_stop: Option<[u64; 4]>,
     pub pool_on: bool,
+    pub tier0: u64,
+    pub tier0_test: u64,
 }
 /// [`ControlWords`] of `d` (checked by [`crate::debug::Settings::validate`] when the backing was prepared: a value it refuses
 /// cannot reach here, and the hooks' unparsable values read as off); `driver_pic` is the code sharing the driver chose
@@ -6511,6 +6581,8 @@ pub(crate) fn control_words(d: &crate::debug::Settings, driver_pic: u64) -> Cont
         store_test_watch: d.store.watch_words().unwrap_or([0; 2]),
         guard_stop: t.guard_stop_words().ok().flatten(),
         pool_on: d.pool.lookup,
+        tier0: u64::from(t.tier0),
+        tier0_test: t.tier0_test,
     }
 }
 
@@ -6548,6 +6620,8 @@ mod control_words_tests {
                 store_test_watch: [0; 2],
                 guard_stop: None,
                 pool_on: true,
+                tier0: 0,
+                tier0_test: 0,
             }
         );
         assert_eq!(control_words(&Settings::default(), cache::PIC_USER).pic, cache::PIC_USER);
@@ -6571,6 +6645,8 @@ mod control_words_tests {
         assert_eq!(w(&|d| d.translation.guard_far_test = true).guard_far_test, 1);
         assert_eq!(w(&|d| d.translation.interpreter = false).interpreter_off, 1);
         assert_eq!(w(&|d| d.translation.l1_arena_cap = 7).l1_arena_cap, 7);
+        assert_eq!(w(&|d| d.translation.tier0 = true).tier0, 1);
+        assert_eq!(w(&|d| d.translation.tier0_test = 1).tier0_test, 1);
         assert_eq!(w(&|d| d.memory.writable_on_read = false).writable_on_read_off, 1);
         assert_eq!(w(&|d| d.memory.ram_ipa = RamIpa::Check).ram_ipa_mode, cache::RAM_IPA_CHECK);
         assert_eq!(w(&|d| d.memory.ram_ipa = RamIpa::Off).ram_ipa_mode, cache::RAM_IPA_OFF);
@@ -6682,6 +6758,8 @@ pub fn run(
     }
     area.write_record(at(offset_of!(cache::Control, store_test)), w.store_test);
     area.write_record(at(offset_of!(cache::Control, check_block_at)), w.check_block_at);
+    area.write_record(at(offset_of!(cache::Control, tier0)), w.tier0);
+    area.write_record(at(offset_of!(cache::Control, tier0_test)), w.tier0_test);
     if !d.store.trampoline_watch.is_empty() {
         area.write_record(at(offset_of!(cache::Control, store_test_watch)), w.store_test_watch);
     }

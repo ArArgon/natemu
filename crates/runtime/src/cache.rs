@@ -22,7 +22,7 @@ pub use natemu_abi::execution::cache::{
     FLUSH, GUARDED, GUARD_LEAD, HV_TLB, INSTANCE, LEAF_DIRTY, MAX_VCPUS, PAGES, PIC,
     PIC_LEAD, PIC_TEST_AND, PIC_TEST_BODY, PIC_TEST_FORGE, PIC_TEST_FORGE_HALF,
     PIC_TEST_FORGE_NONCANONICAL, PIC_TEST_STR, PIC_TEST_SVC, RELOCATABLE, REUSE_CHECK, REUSE_OFF,
-    SHADOWS, STEP, DROPS, DROP_SLOTS, STI_FIRST, SYSTEM, TAIL_FLAG, TRANSLATION, UNSHAREABLE,
+    SHADOWS, STEP, DROPS, DROP_SLOTS, STI_FIRST, SYSTEM, TAIL_FLAG, TIER0, TRANSLATION, UNSHAREABLE,
     WALK_GLOBAL, WALK_LARGE, head_pc, is_dispatch_pc, store,
 };
 use core::sync::atomic::Ordering::{Acquire, Release};
@@ -2718,6 +2718,136 @@ pub fn place(
     };
     publish_and_prelink(id, placed_epoch, missed, StoreCommit::Code { claim, hot_end, rec_end }, host)
 }
+/// Raw `cntvct_el0` timestamp for Tier-0 stage timing counters.
+#[inline(always)]
+pub fn tier0_tick() -> u64 {
+    let t: u64;
+    unsafe { core::arch::asm!("mrs {t}, cntvct_el0", t = out(reg) t, options(nomem, nostack, preserves_flags)) };
+    t
+}
+/// Places a resident-compiled EL1 Tier-0 block linearly (`hot_size = 0`) into the unified code store
+/// via `reserve_store_code(..., 0)`, relocates `dispatch_exit`, builds any guard stub, synchronizes
+/// I-cache, and runs R7 publication into the shared L2.
+#[allow(clippy::too_many_arguments)]
+pub fn place_tier0(
+    rip: u64,
+    code_bytes: &[u8],
+    sites_slice: &[Site],
+    links_slice: &[LinkPoint],
+    relocs_slice: &[u32],
+    emitted: &natemu_abi::tier0::EmittedBlock,
+    context: u64,
+    source_gpa: [u64; 2],
+    fetch_gen: [u32; 2],
+    walked: u32,
+    placed_epoch: u64,
+    missed: u64,
+    host: &mut impl PlaceHost,
+    icache_ticks: &mut u64,
+    publish_ticks: &mut u64,
+) -> PlaceOutcome {
+    if placed_epoch != missed {
+        return PlaceOutcome::Flushed;
+    }
+    let size = emitted.code_len;
+    if code_bytes.len() != size as usize
+        || sites_slice.len() > u32::MAX as usize
+        || links_slice.len() > MAX_LINK_POINTS
+    {
+        return PlaceOutcome::TooBig;
+    }
+    let lead = guard_lead(rip, emitted.guest_bytes, context, source_gpa, walked);
+    let relocatable = emitted.relocatable && relocs_slice.len() <= MAX_RELOCS as usize;
+    let reloc_count = if relocatable { relocs_slice.len() } else { 0 };
+    let sites_bytes = core::mem::size_of_val(sites_slice);
+    let relocs_bytes = 4 * reloc_count;
+    let rec_need = (size_of::<Block>() + sites_bytes + relocs_bytes) as u64;
+    if !fits_empty_store_code(u64::from(size), lead, rec_need) {
+        return PlaceOutcome::TooBig;
+    }
+    let Some(claim) = reserve_store_code(u64::from(size), lead, 0) else {
+        return PlaceOutcome::Full;
+    };
+    let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
+    links[..links_slice.len()].copy_from_slice(links_slice);
+    let record = Block {
+        spec: 0,
+        _pad_spec: 0,
+        stamp: 0,
+        adopters: 0,
+        _pad_adopters: 0,
+        rip,
+        context,
+        source_gpa,
+        code: claim.code as u32,
+        code_size: size,
+        sites_count: sites_slice.len() as u32,
+        guest_bytes: emitted.guest_bytes,
+        owner: vcpu() as u32,
+        flags: TIER0
+            | if lead != 0 { GUARDED } else { 0 }
+            | if relocatable {
+                RELOCATABLE | ((reloc_count as u32) << RELOCS_SHIFT)
+            } else {
+                0
+            },
+        dispatch_exit: emitted.dispatch_exit,
+        rep_exits: 0,
+        links,
+        shared: 0,
+        hot: claim.next_seg.hot_used as u32,
+        hot_size: 0,
+        hot_body: 0,
+        patch: [0; MAX_LINK_POINTS],
+        state: area::BLOCK_UNREADY,
+        page_generations: [
+            fetch_gen[0],
+            if source_gpa[1] == u64::MAX { 0 } else { fetch_gen[1] },
+        ],
+    };
+    unsafe {
+        copy_record(
+            (code_write_va() + claim.code) as *mut u8,
+            code_bytes.as_ptr(),
+            size as usize,
+        );
+    }
+    relocate(claim.code, u64::from(emitted.dispatch_exit), dispatcher_for(context));
+    write_guard(&record);
+    let t_ic0 = tier0_tick();
+    synchronize_code(
+        code_write_va() + claim.start,
+        exec_code_va() + claim.start,
+        (size + lead) as usize,
+    );
+    *icache_ticks = tier0_tick().wrapping_sub(t_ic0);
+    let Some((id, rec_end)) = (unsafe {
+        file_unready_code(
+            record,
+            sites_slice.as_ptr().cast(),
+            sites_bytes,
+            relocs_bytes,
+        )
+    }) else {
+        return PlaceOutcome::Full;
+    };
+    if reloc_count != 0 {
+        unsafe {
+            let reloc_dst = sites(block_by_id(id)).as_ptr_range().end.cast::<u8>().cast_mut();
+            copy_record(reloc_dst, relocs_slice.as_ptr().cast(), relocs_bytes);
+        }
+    }
+    let t_pub0 = tier0_tick();
+    let out = publish_and_prelink(
+        id,
+        placed_epoch,
+        missed,
+        StoreCommit::Code { claim, hot_end: None, rec_end },
+        host,
+    );
+    *publish_ticks = tier0_tick().wrapping_sub(t_pub0);
+    out
+}
 /// PIC study counter `k` ([`count`]).
 fn counted(k: usize) {
     control().pic_counts[k] += 1;
@@ -2902,7 +3032,7 @@ pub fn share(
                 let flags = TRANSLATION
                     | PIC
                     | if guarded { GUARDED } else { 0 }
-                    | t.flags & (RELOCATABLE | MAX_RELOCS << RELOCS_SHIFT | STI_FIRST);
+                    | t.flags & (RELOCATABLE | MAX_RELOCS << RELOCS_SHIFT | STI_FIRST | TIER0);
                 let gens = fetch_gen.unwrap_or(t.page_generations);
                 let record = Block {
                     code: code as u32,
@@ -3888,7 +4018,7 @@ pub fn copy(
     };
     let (start, code, hot) = (claim.start, claim.code, claim.hot);
     let mut links = b.links;
-    let flags = (b.flags & (RELOCATABLE | MAX_RELOCS << RELOCS_SHIFT | STI_FIRST | UNSHAREABLE))
+    let flags = (b.flags & (RELOCATABLE | MAX_RELOCS << RELOCS_SHIFT | STI_FIRST | UNSHAREABLE | TIER0))
         | if state_acquire(b) & BLOCK_UNSHAREABLE != 0 { UNSHAREABLE } else { 0 }
         | if lead != 0 { GUARDED } else { 0 };
     unsafe {

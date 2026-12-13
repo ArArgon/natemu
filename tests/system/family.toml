@@ -1008,6 +1008,16 @@ argv = ["tests/system/run_pcid.py", "--case", "pcid-nonpcid-roots", "--launch", 
 launch = { debug.pcid = { check = true, list_max = 4, subpool_pages = 40, slots = 4 } }
 needs = { cores = 2, perf = true }
 
+# Directed Tier-0-only runtime tests (on vs off).
+[suite.cases."tier0-on"]
+argv = ["tests/system/run_tier0.py", "--mode", "on", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { debug.translation = { tier0 = true, tier0_test = 1 } }
+smoke = true
+
+[suite.cases."tier0-off"]
+argv = ["tests/system/run_tier0.py", "--mode", "off", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+smoke = true
+
 # QEMU's answers for the K1 programs judged by a static expectation (tests/system/k1_expected.py; run_k1.py no longer
 # starts QEMU). Seed-only: excluded from every run but one with TESTKIT_SEED_ANSWERS=1, never in a gate. One case per
 # program (`-k "k1-qemu-reference and (l1 or miss)"` selects a subset; -k matches substrings, so `l1-pair` also takes

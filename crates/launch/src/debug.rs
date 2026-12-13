@@ -166,6 +166,10 @@ keys! {
         |s, t| s.translation.record_requests = path(t);
     translation.fexc_subprocess: Kind::Bool, "false", "use the fexc --serve subprocess instead of in-process libfexc.dylib",
         |s, t| s.translation.fexc_subprocess = boolean(t)?;
+    translation.tier0: Kind::Bool, "false", "enable synchronous EL1 Tier-0 compilation on miss (falls back to fexc)",
+        |s, t| s.translation.tier0 = boolean(t)?;
+    translation.tier0_test: Kind::Unsigned, "0", "Tier-0 test hook bits (0: off; 1: also admit supervisor CPL0 code to Tier-0)",
+        |s, t| s.translation.tier0_test = unsigned(t)?;
 
     store.code_limit: Kind::Unsigned, "", "the store's code limit (unset: the layout's)",
         |s, t| s.store.code_limit = optional(t)?;
@@ -311,7 +315,7 @@ pub(crate) mod tests {
         let mut sorted = declared.clone();
         sorted.sort();
         assert_eq!(found, sorted);
-        assert_eq!(KEYS.len(), 49);
+        assert_eq!(KEYS.len(), 51);
         // Groups appear in one run each (the listing's grouping).
         let mut groups: Vec<&str> = KEYS.iter().map(|k| k.group).collect();
         groups.dedup();

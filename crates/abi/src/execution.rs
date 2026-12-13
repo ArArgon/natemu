@@ -2384,6 +2384,51 @@ pub mod cache {
         pub mtrr_gen: u64,
         /// Non-PCID (`CR4.PCIDE == 0`) slot validation outcomes ([`root_cache_stat`]).
         pub root_cache_stats: [u64; root_cache_stat::COUNT],
+        /// Synchronous EL1 Tier-0 compiler switch (`debug.translation.tier0`: 0 off, 1 on).
+        pub tier0: u64,
+        /// Tier-0 test hook bits (`debug.translation.tier0_test`: bit 0 admits CPL0).
+        pub tier0_test: u64,
+        /// EL1 Tier-0 compilation, coverage, timing, and `stop_index` counters.
+        pub tier0_stats: Tier0Stats,
+    }
+    /// EL1 Tier-0 compiler counters, stage timings (raw `cntvct_el0` ticks), and fallback `stop_index` histogram.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Tier0Stats {
+        pub blocks_compiled: u64,
+        pub blocks_cut: u64,
+        pub blocks_system: u64,
+        pub blocks_cross_page: u64,
+        pub blocks_full: u64,
+        pub code_bytes: u64,
+        pub guest_bytes: u64,
+        pub guest_insns: u64,
+        pub mark_ticks: u64,
+        pub decode_ticks: u64,
+        pub emit_ticks: u64,
+        pub icache_ticks: u64,
+        pub publish_ticks: u64,
+        pub stop_index: [u64; 512],
+    }
+    impl Default for Tier0Stats {
+        fn default() -> Self {
+            Self {
+                blocks_compiled: 0,
+                blocks_cut: 0,
+                blocks_system: 0,
+                blocks_cross_page: 0,
+                blocks_full: 0,
+                code_bytes: 0,
+                guest_bytes: 0,
+                guest_insns: 0,
+                mark_ticks: 0,
+                decode_ticks: 0,
+                emit_ticks: 0,
+                icache_ticks: 0,
+                publish_ticks: 0,
+                stop_index: [0; 512],
+            }
+        }
     }
     /// Non-PCID (`CR4.PCIDE == 0`) slot validation counters ([`Control::root_cache_stats`]).
     pub mod root_cache_stat {
@@ -3209,7 +3254,9 @@ pub mod cache {
     /// it enters the block only if the code TLB holds the block's page and frame ([`ctlb_entry`]), so they outlive CR3 loads.
     /// (Bits 16-23 hold the relocations' count, [`RELOCS_SHIFT`].)
     pub const GUARDED: u32 = 1 << 24;
-    const _: () = assert!(TAIL_FLAG & (GUARDED | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0);
+    /// Block compiled synchronously by the EL1 Tier-0 template compiler (diagnostic/stats flag).
+    pub const TIER0: u32 = 1 << 26;
+    const _: () = assert!(TAIL_FLAG & (GUARDED | TIER0 | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0);
     /// The guard stub's bytes (12 words), before a [`GUARDED`] block's code, keeping it 16-byte aligned.
     pub const GUARD_LEAD: u32 = 64;
     /// Bytes before a position-independent block's `code`: three words left zero (`udf`) and the `and`, keeping FEX's
@@ -7581,7 +7628,7 @@ mod tests {
         assert!((META_BYTES >> 4) < L1_GLOBAL as usize);
         assert_eq!(core::mem::size_of::<Block>() % 16, 0);
         assert_eq!(
-            BLOCK_UNUSED_FLAGS & (DEAD | STEP | SYSTEM | RELOCATABLE | STI_FIRST | PIC | UNSHAREABLE | TRANSLATION | INSTANCE | INTERPRETED | GUARDED | TAIL_FLAG),
+            BLOCK_UNUSED_FLAGS & (DEAD | STEP | SYSTEM | RELOCATABLE | STI_FIRST | PIC | UNSHAREABLE | TRANSLATION | INSTANCE | INTERPRETED | GUARDED | TAIL_FLAG | TIER0),
             0
         );
         // The data tables: two words (the RIP, the address to branch to) per slot, a set's two ways 32 bytes, one 2 MiB

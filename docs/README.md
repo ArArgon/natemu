@@ -63,3 +63,4 @@ Pages not yet confirmed or retired; treat as unreviewed.
 ## Plans and specs
 New work's design specs and implementation plans go in `superpowers/specs/` and `superpowers/plans/` under `docs/` (created with the first one); they are
 retired (listed in retired.md) when the work lands.
+- [superpowers/plans/2026-12-12-tier0-only-migration-plan.md](superpowers/plans/2026-12-12-tier0-only-migration-plan.md): Step 1 clean EL1 Tier-0-only migration plan (no promotion).

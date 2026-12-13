@@ -1,6 +1,6 @@
 # Translation: from x86 bytes to code that runs in the VM
 
-Status: current as of December 4, 2026 (`dir2-dispatch-perf` on top of `main` `aa262cc9`). Written from the code; where an
+Status: current as of December 12, 2026 (`tier0-only` on top of `main` `69bec801`). Written from the code; where an
 older page says otherwise, the code holds. Numbers live on [the benchmarks page](../dev/benchmarks.md); how a compile's
 cost is measured is in [fexc-compile-cost.md](../dev/fexc-compile-cost.md).
 
@@ -192,6 +192,65 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
   precision rules.
 - **Resident instructions.** ARPL, BOUND, PUSHA/POPA and AAM (`execution/compat.rs`); string ops with an FS/GS source
   (`execution/strings.rs`).
+
+## EL1 Tier-0 template compiler (opt-in, no promotion)
+
+`crates/abi/src/tier0/` is a zero-allocation, single-pass x86-64 → ARM64 template compiler that runs synchronously inside
+the EL1 resident (`try_tier0` inside `reused()` in `crates/runtime/src/execution.rs`), avoiding the `hvc #TRANSLATE`
+round trip, FEX IR/register allocation, and host admission for covered 64-bit blocks.
+
+- **Two modes:**
+  - `debug.translation.tier0 = false` (default): `main`'s exact synchronous blocking `fexc` path, with a single early
+    return in `try_tier0` and zero layout or fast-path changes.
+  - `debug.translation.tier0 = true`: on an L2/reuse miss (after `apply_first` and `template` lookup, before `pooled()`),
+    `try_tier0` compiles the block in EL1 and places it into the unified store; anything it declines falls straight
+    through to synchronous blocking `fexc`. By default Tier-0 admits CPL-3 64-bit code only (`debug.translation.tier0_test`
+    bit 0 admits CPL-0 for directed tests) and declines under `REUSE_OFF` / `REUSE_CHECK`, debug/stepping, fences, and
+    non-RAM pages.
+- **Subset & ABI contract:** covers core 64-bit integer instructions, `LOCK` atomics / memory `XCHG`, and leaf SSE
+  moves/XORs (gated on `CR0.EM`/`CR0.TS`/`CR4.OSFXSR`); cuts `REP` strings, 32-bit mode, FP/SIMD beyond leaf moves,
+  and system/page-crossing-0 instructions cleanly to `fexc`. Emits directly to FEX's exact `slice1` register map (`SRA`),
+  boundary flag convention (`NZCV` with `C = !CF`, `x26` PF, `x27` AF), and commit-after-memory `Site` contracts so
+  faults, split stores, split locks, and doorbell `cache::tail` stops work identically to `fexc` blocks.
+- **Unified store integration (R1–R7 unchanged):** single-page blocks only (`source_gpa[1] == u64::MAX`), `hot_size = 0`,
+  body starting directly at `ENTRY_OFFSET` (`code + 4`, no prologue or far-forwarding stub). `cache::place_tier0` calls
+  `reserve_store_code(size, lead, 0)` (linear placement without hot/cold splitting) and `publish_and_prelink` into the
+  normal shared L2, with `RELOC_MOVE` relocations so `cache::share` PIC sharing applies automatically. Tier-0 blocks
+  share the exact same lifetime as `fexc` blocks (R4 page-gen kill, R5 whole-store flush). `Block::flags` bit `TIER0`
+  (`1 << 26`) is diagnostic only.
+- **Counters (`Tier0Stats`, `k1.tier0`):** per-vCPU compilation, refusal, size, stage-tick (`mark`/`decode`/`emit`/`icache`/
+  `publish`), and 512-bucket `stop_index` counters on the slow compile path, omitted from `k1` JSON when all zero.
+
+### Promotion design constraints (for future Step 2 candidates)
+
+Any single-block promotion design built on top of Tier-0 must satisfy all five invariants:
+
+1. **Entry-only hand-over (no partial incoming-caller tracking):** switch traffic at the superseded block's entry
+   (`nop → b` when legal and in reach, lazy trap fallback otherwise); never maintain partial caller lists (`patch[4]`).
+2. **Quiescent bulk reclaim (no live ID reuse):** never reclaim or reuse block IDs or code while any vCPU or table can
+   still reference them; free only whole units (whole store, or whole Tier-0 generations) at a quiescent barrier that
+   drops all private holders wholesale — no selective per-vCPU purge and no scattered epoch/liveness checks.
+3. **Strict lifetime ordering (no long-lived → short-lived links):** a longer-lived block (Tier-1, or an older
+   generation) must never hold a direct link or guard-forward into a shorter-lived block unless both share the exact
+   same lifetime (whole-store flush).
+4. **Near-zero off-path cost and clean fast paths:** when Tier-0 is off, layout and fast paths (`miss_fast`, `link_fast`,
+   `guard_miss_fast`) stay untouched (no R0 reservation); when promotion is on, never drain completions or run promotion
+   bookkeeping on fast paths.
+5. **Branch reach is an optimization, never a correctness invariant (and promote only the hot minority):** never tie
+   safety to `±128 MiB` `b` reach (no far-stub claim races or region-layout fights), and avoid low thresholds (`K = 16`)
+   that compile most blocks twice and shatter Tier-1 hot-zone locality in completion order.
+
+### Ruled-out tiering and tracing designs
+
+- **EL0 interpreter (`el0-interp`):** 3–200 execution dead zone, async queue shattered hot-zone spatial locality
+  (`+8.6%` warm guest regression), `stale_seq` drops, and P-core contention from spinning workers.
+- **Profile-based linear traces (`exp-trace`):** tail duplication doubled user code bytes, hurt PIC sharing, and
+  exploded `l1_miss_traps`.
+- **`el1-tier0` partial-reclaim / caller-patching promotion (five rewrites):** mixing raw 32-bit block IDs with
+  two-half partial reclaim caused stale IDs in `HINTS`/`REMAP_INDEX`, 100+ liveness checks, and barrier/flush races;
+  4-slot caller lists (`patch[4]`) caused a 30× checked-link explosion; cross-tier guard forwards, far stubs, and
+  unconditional R0 reservation regressed Tier-0-off; draining completions on `miss_fast`/`link_fast` at `K = 16` ate
+  the compile-time savings.
 
 ## Open items
 
