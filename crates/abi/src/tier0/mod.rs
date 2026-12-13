@@ -252,7 +252,7 @@ pub const fn is_supported(i: &decode::Insn) -> bool {
         0xc0 | 0xc1 | 0xd0..=0xd3 => !matches!(i.group(), 2 | 3),
         0xc2 | 0xc3 | 0xc9 | 0xe8 | 0xe9 | 0xeb | 0xf5 | 0xf8 | 0xf9 | 0xfc | 0xfd => true,
         0xc6 | 0xc7 => i.group() == 0,
-        0xf6 | 0xf7 => matches!(i.group(), 0 | 1 | 2 | 3 | 4 | 5),
+        0xf6 | 0xf7 => matches!(i.group(), 0 | 2 | 3 | 4 | 5),
         0xfe => i.group() < 2,
         0xff => match i.group() {
             0 | 1 | 6 => true,
