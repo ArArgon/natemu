@@ -3030,10 +3030,13 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
     }
     // The shared probes of page-crossing stores (`natemu_abi::execution::probe`): the head holds exactly every probe's words,
     // and every probing split stub of a block with code of its own (`adr x0` its first word) branches to its store's probe.
-    for i in 0..exec::probe::THUNKS as u32 {
-        let at = exec::probe::offset(i);
-        if let Some(k) = exec::probe::words(i).iter().enumerate().position(|(k, &w)| word(at + 4 * k as u64) != w) {
-            return Err(format!("shared probe {i}: word {k} is {:#010x}", word(at + 4 * k as u64)));
+    // Skip when `control.epoch == 0`: the vCPU was cancelled during startup before finishing `fill_probes()` + `reset()`.
+    if control.epoch != 0 {
+        for i in 0..exec::probe::THUNKS as u32 {
+            let at = exec::probe::offset(i);
+            if let Some(k) = exec::probe::words(i).iter().enumerate().position(|(k, &w)| word(at + 4 * k as u64) != w) {
+                return Err(format!("shared probe {i}: word {k} is {:#010x}", word(at + 4 * k as u64)));
+            }
         }
     }
     for &(_, b, sites_at) in &entries {
