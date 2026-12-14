@@ -3792,8 +3792,8 @@ unsafe fn service_promotion(s: &mut State) -> bool {
         cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return false;
     }
-    // Forced nominations only latch on steady-state refusals (when this vCPU already owns a chunk)
-    // or once claimed, never on transient conditions (unowned chunk, active split_gen, unmapped,
+    // Forced nominations only latch on steady-state refusals (capacity/reach/oracle/budget)
+    // or once claimed, never on transient conditions (active split_gen, unmapped,
     // claim_collisions) so peers/writers can finish and retry; steady-state refusals latch to
     // prevent infinite retry loops when guest execution loops at `promotion_force_rip`.
     match cache::preflight_detached_possible(slot_at, is_pic) {
@@ -3807,9 +3807,8 @@ unsafe fn service_promotion(s: &mut State) -> bool {
             return false;
         }
         Err(crate::cache_s1::DetachedRefuse::PlacementExcluded) => {
-            let has_chunk = cache::control().store_code_chunk != u64::MAX;
             cache::control().promotion_stats.placement_excluded += 1;
-            if is_forced && has_chunk {
+            if is_forced {
                 latch_forced_nomination(epoch, nom.owner_id);
             }
             cache::clear_sample_nomination(nom.owner_id, epoch, false);

@@ -16090,13 +16090,22 @@ mod tests {
             assert!(runtime_cache_s1::classify_entry_in(alias, entry + 8, 0, full, code, entry, run_rip, false).is_none());
         }
 
-        // Detached PIC entry: `entry` is valid (`pic_word = Some(2)`), whereas `entry + 4` and prologue are NOT entry!
+        // Detached PIC entry: `full` (`AND_PAGE`), `code` (`STORE_BASE`), and `entry` are valid entries
+        // (for Lever A L1/indirect bypass), whereas `entry + 4` is NOT entry (`SLOTTED` only)!
         let d_code = cache::CODE_VA + 0x3000;
+        let d_full = d_code - 4;
         let d_entry = d_code + u64::from(exec::ENTRY_OFFSET);
-        let d_hit = runtime_cache_s1::classify_entry_in(&dp, d_entry, 0, d_entry, d_code, d_entry, dp.rip, false)
-            .expect("detached entry");
-        assert_eq!((d_hit.rip, d_hit.pic_word, d_hit.entry_start, d_hit.entry_end), (dp.rip, Some(2), d_entry, d_entry));
-        assert!(runtime_cache_s1::classify_entry_in(&dp, d_entry + 4, 0, d_entry, d_code, d_entry, dp.rip, false).is_none());
+        let d_alias = 0x7777_0020_0120;
+        let d_w0 = runtime_cache_s1::classify_entry_in(&dp, d_full, d_alias, d_full, d_code, d_entry, d_alias, false)
+            .expect("detached PIC full entry");
+        assert_eq!((d_w0.rip, d_w0.pic_word, d_w0.entry_start, d_w0.entry_end), (d_alias, Some(0), d_full, d_entry));
+        let d_w1 = runtime_cache_s1::classify_entry_in(&dp, d_code, d_alias & !0xfff, d_full, d_code, d_entry, d_alias, false)
+            .expect("detached PIC code STORE_BASE entry");
+        assert_eq!((d_w1.rip, d_w1.pic_word, d_w1.entry_start, d_w1.entry_end), (d_alias, Some(1), d_full, d_entry));
+        let d_hit = runtime_cache_s1::classify_entry_in(&dp, d_entry, 0, d_full, d_code, d_entry, d_alias, false)
+            .expect("detached PIC body entry");
+        assert_eq!((d_hit.rip, d_hit.pic_word, d_hit.entry_start, d_hit.entry_end), (d_alias, Some(2), d_full, d_entry));
+        assert!(runtime_cache_s1::classify_entry_in(&dp, d_entry + 4, 0, d_full, d_code, d_entry, d_alias, false).is_none());
     }
 
     #[test]
@@ -16279,5 +16288,77 @@ mod tests {
         runtime_cache_s1::reclaim_promo_store_in(&bytes_counter, &claims, &samples);
         assert_eq!(bytes_counter.load(SeqCst), 0);
         assert!(runtime_cache_s1::try_reserve_promotion_budget_in(&bytes_counter, budget, 128));
+    }
+
+    #[test]
+    fn promotion_peek_next_code_chunk_region_skip_and_limits() {
+        use cache::store::{CHUNK_BYTES, CHUNKS_PER_REGION, REGION_CODE, code_start, row_offset};
+        use runtime_cache_s1::peek_next_code_chunk;
+
+        let regions = 2u64;
+        let code_limit = regions * REGION_CODE;
+
+        // First chunk in region 0 starts at REGION_HEAD.
+        let p0 = peek_next_code_chunk(0, code_limit, CHUNKS_PER_REGION, REGION_CODE, regions, 0)
+            .expect("chunk 0 available");
+        assert_eq!(p0, (0, 0, code_start(0), code_start(0) + CHUNK_BYTES));
+
+        // Region chunk cap skips into region 1 without mutating caller state.
+        let p_skip = peek_next_code_chunk(
+            CHUNK_BYTES * 2,
+            code_limit,
+            2,
+            REGION_CODE,
+            regions,
+            0,
+        )
+        .expect("skips to region 1");
+        assert_eq!(
+            p_skip,
+            (
+                REGION_CODE,
+                CHUNKS_PER_REGION as usize,
+                code_start(1),
+                code_start(1) + CHUNK_BYTES,
+            )
+        );
+
+        // byte_cap clamps row_end and triggers region skip when cur_in_r >= byte_cap.
+        let cap = cache::MIN_REGION_CAP;
+        let p_cap = peek_next_code_chunk(0, code_limit, CHUNKS_PER_REGION, cap, regions, 0)
+            .expect("clamped chunk 0");
+        assert_eq!(p_cap.3, code_start(0) + cap.min(CHUNK_BYTES));
+        let p_cap_skip = peek_next_code_chunk(cap, code_limit, CHUNKS_PER_REGION, cap, regions, 0)
+            .expect("skips past byte_cap to region 1");
+        assert_eq!(p_cap_skip.0, REGION_CODE);
+
+        // test_reserved shifts start +64 on the first chunk of the last region.
+        let p_res = peek_next_code_chunk(
+            REGION_CODE,
+            code_limit,
+            CHUNKS_PER_REGION,
+            REGION_CODE,
+            regions,
+            1,
+        )
+        .expect("last region first chunk reserved");
+        assert_eq!(p_res.2, row_offset(REGION_CODE) + 64);
+
+        // Exhausted code_limit returns None.
+        assert_eq!(
+            peek_next_code_chunk(code_limit, code_limit, CHUNKS_PER_REGION, REGION_CODE, regions, 0),
+            None
+        );
+        assert_eq!(
+            peek_next_code_chunk(
+                code_limit - CHUNK_BYTES + 1,
+                code_limit,
+                CHUNKS_PER_REGION,
+                REGION_CODE,
+                regions,
+                0
+            ),
+            None
+        );
     }
 }

@@ -1648,6 +1648,58 @@ pub fn pc_hint_seed(ways: &mut [u32; 4], id: u32) -> bool {
     false
 }
 
+/// Peeks the next claimable 256 KiB code chunk `(claim_cur, chunk_idx, start, row_end)`
+/// at `code_fill` using the same region-skipping and cap rules as `claim_code_chunk` without mutating.
+#[allow(dead_code)]
+pub const fn peek_next_code_chunk(
+    code_fill: u64,
+    code_limit: u64,
+    region_chunk_cap: u64,
+    byte_cap: u64,
+    regions: u64,
+    test_reserved: u64,
+) -> Option<(u64, usize, u64, u64)> {
+    use natemu_abi::execution::cache::store::{CHUNK_BYTES, CHUNKS_PER_REGION, REGION_CODE, code_start, row_offset};
+    let mut cur = code_fill;
+    while cur < code_limit {
+        let r = cur / REGION_CODE;
+        if r >= regions {
+            return None;
+        }
+        let cur_in_r = cur % REGION_CODE;
+        let in_r_chunk = cur_in_r / CHUNK_BYTES;
+        if in_r_chunk >= region_chunk_cap || cur_in_r >= byte_cap {
+            cur = (r + 1) * REGION_CODE;
+            continue;
+        }
+        let Some(end) = cur.checked_add(CHUNK_BYTES) else {
+            return None;
+        };
+        if end > code_limit {
+            return None;
+        }
+        let idx = (cur / CHUNK_BYTES) as usize;
+        let row_start = row_offset(cur);
+        let region_limit = code_start(r) + byte_cap;
+        let row_end = if row_start + CHUNK_BYTES < region_limit {
+            row_start + CHUNK_BYTES
+        } else {
+            region_limit
+        };
+        let last_chunk = ((regions - 1) * CHUNKS_PER_REGION) as usize;
+        let start = if idx == last_chunk && test_reserved != 0 {
+            row_start + 64
+        } else {
+            row_start
+        };
+        if start >= row_end {
+            return None;
+        }
+        return Some((cur, idx, start, row_end));
+    }
+    None
+}
+
 /// Refusal reason from [`preflight_detached_in`], keeping placement exclusion distinct from branch reach.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2238,8 +2290,9 @@ pub fn clear_sample_nomination_in(
     }
 }
 
-/// Entry classification for `entered_rip` and `doorbell`: recognizes `entry + 4` only on a
-/// `SLOTTED` public record (`!DETACHED`), regardless of whether the slot holds `NOP` or `B`.
+/// Entry classification for `entered_rip` and `doorbell`: recognizes `AND_PAGE`/`STORE_BASE`
+/// prologue entries on all `PIC` blocks (including `DETACHED | PIC`), while keeping `entry + 4`
+/// strictly on `SLOTTED` public records (`!DETACHED`), regardless of whether the slot holds `NOP` or `B`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EntryClass {
     pub rip: u64,
@@ -2261,15 +2314,15 @@ pub fn classify_entry_in(
     in_stub: bool,
 ) -> Option<EntryClass> {
     use natemu_abi::execution::cache::{DETACHED, PIC, SLOTTED};
-    let pic_public = b.flags & (PIC | DETACHED) == PIC;
+    let pic_entry = b.flags & PIC != 0;
     let slotted_public = b.flags & (SLOTTED | DETACHED) == SLOTTED;
-    let entry_start = if pic_public { full } else { entry };
+    let entry_start = if pic_entry { full } else { entry };
     let entry_end = if slotted_public { entry + 4 } else { entry };
     if in_stub {
-        let rip = if b.flags & PIC != 0 { x0 } else { b.rip };
+        let rip = if pic_entry { x0 } else { b.rip };
         return Some(EntryClass { rip, pic_word: None, in_guard: true, entry_start, entry_end });
     }
-    if pic_public && elr == full {
+    if pic_entry && elr == full {
         return Some(EntryClass {
             rip: x0,
             pic_word: Some(0),
@@ -2278,7 +2331,7 @@ pub fn classify_entry_in(
             entry_end,
         });
     }
-    if pic_public && elr == code {
+    if pic_entry && elr == code {
         return Some(EntryClass {
             rip: x0 & !0xfff | b.rip & 0xfff,
             pic_word: Some(1),
@@ -2288,8 +2341,8 @@ pub fn classify_entry_in(
         });
     }
     if elr == entry || (slotted_public && elr == entry + 4) {
-        let rip = if b.flags & PIC != 0 { running_rip } else { b.rip };
-        let pic_word = (b.flags & PIC != 0).then_some(2);
+        let rip = if pic_entry { running_rip } else { b.rip };
+        let pic_word = pic_entry.then_some(2);
         return Some(EntryClass { rip, pic_word, in_guard: false, entry_start, entry_end });
     }
     None
