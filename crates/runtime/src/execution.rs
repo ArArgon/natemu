@@ -454,6 +454,13 @@ unsafe fn find_from(
                 None => continue,
             }
         }
+        cache::drain_deferred_promotions();
+        if cache::control().promotion >= area::store::PROMOTION_IDENTICAL
+            && cache::control().promotion_deferred.active == 0
+            && unsafe { service_promotion(s) }
+        {
+            carry_walks = None;
+        }
         let context = s.cpu.code_context();
         cache::select_l1(context);
         let missed = s.generation;
@@ -1107,6 +1114,7 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
         };
         // U6: the links deferred at earlier trips, before anything of this one changes the cache.
         s.links += cache::drain_links(s.generation);
+        cache::drain_deferred_promotions();
         let generation = s.generation;
         // A target killed as it was placed is neither linked to nor entered: its instruction is stepped.
         let Some((target, _target_walked)) = find(&mut s) else {
@@ -3559,6 +3567,588 @@ unsafe fn try_tier0(
         cache::PlaceOutcome::TooBig => None,
     }
 }
+
+fn handle_detached_outcome(
+    s: &mut State,
+    owner_id: u32,
+    epoch: u64,
+    token: u64,
+    outcome: cache::DetachedOutcome,
+) -> bool {
+    match outcome {
+        cache::DetachedOutcome::Committed {
+            id,
+            branch_word,
+            promo_bytes,
+        } => {
+            let _ = cache::install_or_defer_promotion(
+                owner_id,
+                id,
+                epoch,
+                token,
+                branch_word,
+                promo_bytes,
+            );
+            let _ = s;
+            true
+        }
+        cache::DetachedOutcome::Refused => {
+            cache::release_promotion(token, epoch);
+            false
+        }
+        cache::DetachedOutcome::Stale => {
+            cache::control().promotion_stats.revalidation_failed += 1;
+            cache::release_promotion(token, epoch);
+            false
+        }
+        cache::DetachedOutcome::Flushed => true,
+    }
+}
+
+/// Services at most one promotion nomination (sampled or `promotion_force_rip`) at a slow resident boundary.
+/// Preserves `s.cpu` and continuation; returns `true` when host/store state may have moved so caller resets lookup carry state.
+unsafe fn service_promotion(s: &mut State) -> bool {
+    let context = s.cpu.code_context();
+    let mode = cache::control().promotion;
+    if mode < area::store::PROMOTION_IDENTICAL {
+        return false;
+    }
+    let nom = {
+        let c = cache::control();
+        if c.promotion_nomination.valid != 0 {
+            let n = c.promotion_nomination;
+            c.promotion_nomination.valid = 0;
+            n
+        } else if c.promotion_force_set != 0 && s.cpu.rip == c.promotion_force_rip {
+            if s.debug != 0
+                || s.cpu.rflags & (RFLAGS_TF | RFLAGS_RF) != 0
+                || s.cpu.mov_ss != 0
+                || s.sti_shadow != 0
+                || s.mid_string != 0
+                || cache::bits32(context)
+                || s.cpu.code_mode() != Some(CodeMode::Bits64)
+            {
+                return false;
+            }
+            let force_rip = c.promotion_force_rip;
+            let Some((gpa0, leaf)) = page_record::answer_peek(s, force_rip) else {
+                return false;
+            };
+            if gpa0 == u64::MAX {
+                return false;
+            }
+            let Some((owner_id, is_pic)) = cache::find_slotted_tier0_owner(force_rip, context, gpa0) else {
+                return false;
+            };
+            if is_pic && leaf & area::WALK_GLOBAL != 0 {
+                return false;
+            }
+            let cur_epoch = cache::store_epoch();
+            if c.promotion_last_forced_epoch == cur_epoch
+                && c.promotion_last_forced_owner == u64::from(owner_id)
+            {
+                return false;
+            }
+            c.promotion_last_forced_epoch = cur_epoch;
+            c.promotion_last_forced_owner = u64::from(owner_id);
+            c.promotion_stats.forced_nominations += 1;
+            c.promotion_stats.nominated += 1;
+            area::PromotionNomination {
+                valid: 1,
+                store_epoch: cur_epoch,
+                rip: force_rip,
+                context,
+                owner_id,
+                is_pic: u32::from(is_pic),
+            }
+        } else {
+            return false;
+        }
+    };
+
+    if s.debug != 0
+        || s.cpu.rflags & (RFLAGS_TF | RFLAGS_RF) != 0
+        || s.cpu.mov_ss != 0
+        || s.sti_shadow != 0
+        || s.mid_string != 0
+        || cache::bits32(nom.context)
+        || cache::bits32(context)
+        || s.cpu.code_mode() != Some(CodeMode::Bits64)
+    {
+        cache::control().promotion_stats.unsupported_state_refused += 1;
+        return false;
+    }
+
+    let epoch = cache::store_epoch();
+    if nom.store_epoch != epoch || nom.context != context {
+        cache::control().promotion_stats.stale_refused += 1;
+        return false;
+    }
+    if !cache::valid_store_record_id(nom.owner_id) {
+        cache::control().promotion_stats.placement_excluded += 1;
+        return false;
+    }
+    let owner = cache::block_by_id(nom.owner_id);
+    if cache::is_dead(owner)
+        || cache::state_acquire(owner) & (area::BLOCK_READY | area::BLOCK_DEAD) != area::BLOCK_READY
+    {
+        cache::control().promotion_stats.stale_refused += 1;
+        return false;
+    }
+    let is_pic = nom.is_pic != 0;
+    let slot_at = u64::from(owner.code) + u64::from(ENTRY_OFFSET);
+    if cache::word(slot_at) != NOP {
+        cache::control().promotion_stats.races += 1;
+        return false;
+    }
+    if cache::eligible_slotted_owner_id(owner) != Some(nom.owner_id)
+        || (owner.flags & area::PIC != 0) != is_pic
+        || owner.context != nom.context
+        || (if is_pic {
+            ((owner.rip ^ nom.rip) & ((1 << 63) | 0xfff)) != 0
+        } else {
+            owner.rip != nom.rip
+        })
+        || !canonical(nom.rip)
+        || nom.rip >> 12 != nom.rip.wrapping_add(u64::from(owner.guest_bytes) - 1) >> 12
+    {
+        cache::control().promotion_stats.placement_excluded += 1;
+        return false;
+    }
+
+    let Some((gpa0, leaf)) = page_record::answer_peek(s, nom.rip) else {
+        cache::control().promotion_stats.unmapped_refused += 1;
+        return false;
+    };
+    if gpa0 == u64::MAX
+        || gpa0 != owner.source_gpa[0]
+        || (is_pic && leaf & area::WALK_GLOBAL != 0)
+        || !mmio::ram(gpa0)
+    {
+        cache::control().promotion_stats.unmapped_refused += 1;
+        return false;
+    }
+    if !cache::marked(gpa0) {
+        cache::control().promotion_stats.unmapped_refused += 1;
+        return false;
+    }
+    let sg = cache::split_gen(gpa0);
+    if sg & 1 != 0 {
+        cache::control().promotion_stats.split_gen_refused += 1;
+        return false;
+    }
+    if cache::gen_wrapped() != 0 || !cache::gens_live(owner) {
+        cache::control().promotion_stats.stale_refused += 1;
+        return false;
+    }
+    if cache::promo_store_bytes() >= cache::control().promotion_budget_bytes {
+        cache::control().promotion_stats.budget_refused += 1;
+        return false;
+    }
+    let Some(ram_page) = guest_ram().range(gpa0, 4096) else {
+        cache::control().promotion_stats.unmapped_refused += 1;
+        return false;
+    };
+    let Some(token) = cache::claim_promotion(nom.owner_id) else {
+        cache::control().promotion_stats.claim_collisions += 1;
+        return false;
+    };
+
+    if mode == area::store::PROMOTION_IDENTICAL {
+        unsafe { promote_identical(s, &nom, owner, gpa0, sg, epoch, token, ram_page) }
+    } else {
+        unsafe { promote_fexc(s, &nom, owner, gpa0, sg, epoch, token, ram_page) }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn promote_identical(
+    s: &mut State,
+    nom: &area::PromotionNomination,
+    owner: &'static Block,
+    gpa0: u64,
+    sg: u64,
+    epoch: u64,
+    token: u64,
+    ram_page: *const u8,
+) -> bool {
+    if s.cpu.alignment_check()
+        || s.cpu.cr0 & (1 << 30) != 0
+        || cache::control().uncached_count | cache::control().uncached_fence != 0
+    {
+        cache::control().promotion_stats.unsupported_state_refused += 1;
+        cache::release_promotion(token, epoch);
+        return false;
+    }
+    let page_off = (nom.rip & 4095) as usize;
+    let avail = (4096 - page_off).min(natemu_abi::tier0::MAX_GUEST_BYTES);
+    let end = nom.rip.saturating_add(u64::from(owner.guest_bytes).max(1));
+    let inside = |a: u64| a >= nom.rip && a < end;
+    if inside(s.stop_at)
+        || (s.cpu.dr[5] & DR7_ENABLES != 0 && s.cpu.code_breakpoints().any(inside))
+        || cache::control()
+            .reuse_fences
+            .iter()
+            .any(|&[start, stop]| start < end && nom.rip < stop)
+    {
+        cache::control().promotion_stats.placement_excluded += 1;
+        cache::release_promotion(token, epoch);
+        return false;
+    }
+
+    let t0 = ticks();
+    let scratch = unsafe { &mut *(STAGING_VA as *mut Tier0Scratch) };
+    // SAFETY: `ram_page` spans 4096 bytes and `page_off + avail <= 4096`.
+    let guest_bytes = unsafe { core::slice::from_raw_parts(ram_page.add(page_off), avail) };
+    let cfg = natemu_abi::tier0::EmitConfig {
+        sse_enabled: s.cpu.cr0 & (CR0_EM | CR0_TS) == 0 && s.cpu.cr4 & CR4_OSFXSR != 0,
+        promotion_slot: false,
+        ..natemu_abi::tier0::EmitConfig::default()
+    };
+    let header = match natemu_abi::tier0::decode_block_into(nom.rip, guest_bytes, &cfg, &mut scratch.insns) {
+        Ok(h) => h,
+        Err(_) => {
+            cache::control().promotion_stats.compile_ticks += ticks().wrapping_sub(t0);
+            cache::control().promotion_stats.placement_excluded += 1;
+            cache::release_promotion(token, epoch);
+            return false;
+        }
+    };
+    let decoded = unsafe {
+        core::slice::from_raw_parts(
+            scratch.insns.as_ptr().cast::<natemu_abi::tier0::DecodedInsn>(),
+            header.count,
+        )
+    };
+    natemu_abi::tier0::liveness::analyze_decoded_into(decoded, &mut scratch.live[..header.count]);
+    let live_slice = unsafe {
+        core::slice::from_raw_parts(
+            scratch.live.as_ptr().cast::<natemu_abi::tier0::liveness::FlagInfo>(),
+            header.count,
+        )
+    };
+    let emitted = match natemu_abi::tier0::emit::emit_block_parts(
+        &header,
+        decoded,
+        live_slice,
+        &cfg,
+        &mut scratch.code_buf,
+        &mut scratch.sites_buf,
+        &mut scratch.links_buf,
+        &mut scratch.relocs_buf,
+    ) {
+        Ok(e) => e,
+        Err(_) => {
+            cache::control().promotion_stats.compile_ticks += ticks().wrapping_sub(t0);
+            cache::control().promotion_stats.placement_excluded += 1;
+            cache::release_promotion(token, epoch);
+            return false;
+        }
+    };
+    cache::control().promotion_stats.compile_ticks += ticks().wrapping_sub(t0);
+
+    if cache::store_epoch() != epoch {
+        cache::control().promotion_stats.stale_refused += 1;
+        return true;
+    }
+    if cache::split_gen(gpa0) != sg || sg & 1 != 0 {
+        cache::control().promotion_stats.split_gen_refused += 1;
+        cache::release_promotion(token, epoch);
+        return false;
+    }
+    if cache::gen_wrapped() != 0
+        || !cache::gens_live(owner)
+        || !cache::marked(gpa0)
+        || emitted.guest_bytes != owner.guest_bytes
+        || emitted.promotion_slot
+    {
+        cache::control().promotion_stats.revalidation_failed += 1;
+        cache::release_promotion(token, epoch);
+        return false;
+    }
+    let is_pic = nom.is_pic != 0;
+    if is_pic && !emitted.relocatable {
+        cache::control().promotion_stats.pic_ineligible += 1;
+        cache::release_promotion(token, epoch);
+        return false;
+    }
+    let relocs_slice: &[u32] = if is_pic {
+        &scratch.relocs_buf[..emitted.relocs_len]
+    } else {
+        &[]
+    };
+    let outcome = cache::place_detached(
+        nom.owner_id,
+        token,
+        epoch,
+        nom.rip,
+        &scratch.code_buf[..emitted.code_len as usize],
+        &scratch.sites_buf[..emitted.sites_len],
+        &scratch.links_buf[..emitted.links_len],
+        relocs_slice,
+        emitted.dispatch_exit,
+        0,
+        emitted.guest_bytes,
+        nom.context,
+        [gpa0, u64::MAX],
+        owner.page_generations,
+        is_pic,
+        true,
+        false,
+        0,
+        &mut || {
+            take_invalidations(s);
+            cache::store_epoch()
+        },
+    );
+    handle_detached_outcome(s, nom.owner_id, epoch, token, outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn promote_fexc(
+    s: &mut State,
+    nom: &area::PromotionNomination,
+    owner: &'static Block,
+    gpa0: u64,
+    sg: u64,
+    epoch: u64,
+    token: u64,
+    ram_page: *const u8,
+) -> bool {
+    let page_off = (nom.rip & 4095) as usize;
+    let page_avail = 4096 - page_off;
+    let page_gen = owner.page_generations[0];
+    let pre_hash = {
+        let req = unsafe { &mut *(STAGING_VA as *mut PromoteRequest) };
+        req.rip = nom.rip;
+        req.context = nom.context;
+        req.source_gpa = gpa0;
+        req.page_gen = page_gen;
+        req.bytes_len = page_avail as u32;
+        req.is_pic = nom.is_pic;
+        req._pad = 0;
+        // SAFETY: `ram_page` covers 4096 bytes and `page_off + page_avail == 4096`.
+        let src = unsafe { core::slice::from_raw_parts(ram_page.add(page_off), page_avail) };
+        req.bytes[..page_avail].copy_from_slice(src);
+        natemu_abi::sample::hash(&req.bytes[..page_avail])
+    };
+
+    let prev = cache::barrier_leave_host(s);
+    unsafe {
+        s.request = REQUEST_PROMOTE;
+        s.reply = NONE;
+        write_record(record(), s);
+        let p = crate::perf::enter(crate::perf::HOST);
+        asm!("dsb sy", "hvc #{imm}", imm = const TRANSLATE_HVC);
+        crate::perf::leave(p);
+        *s = load();
+    }
+    cache::barrier_return_host(s, prev);
+    let reply = s.reply;
+    s.request = NONE;
+    s.reply = NONE;
+
+    take_invalidations(s);
+    // Must check full 64-bit store_epoch() before dereferencing any store ID or owner record.
+    if cache::store_epoch() != epoch {
+        cache::control().promotion_stats.stale_refused += 1;
+        return true;
+    }
+    if reply == REPLY_PROMOTE_DECLINED {
+        cache::control().promotion_stats.host_declined += 1;
+        cache::release_promotion(token, epoch);
+        return true;
+    }
+    if reply != REPLY_PROMOTE_READY {
+        cache::release_promotion(token, epoch);
+        halt(s, stop::BAD_REPLY)
+    }
+
+    let rep: PromoteReply = unsafe { read_record(STAGING_VA as *const PromoteReply) };
+    cache::control().promotion_stats.compile_ticks += rep.compile_ticks;
+
+    let obj_len = rep.object_len as usize;
+    if rep.rip != nom.rip
+        || rep.context != nom.context
+        || rep.source_gpa != gpa0
+        || rep.page_gen != page_gen
+        || rep.bytes_len != page_avail as u32
+        || obj_len < size_of::<Header>()
+        || PROMOTE_OBJECT_OFFSET + obj_len > STAGING_BYTES
+    {
+        cache::release_promotion(token, epoch);
+        halt(s, stop::BAD_REPLY)
+    }
+    let obj_base = STAGING_VA + PROMOTE_OBJECT_OFFSET as u64;
+    let h: Header = unsafe { read_record(obj_base as *const Header) };
+    let size = cache::placed_size(&h);
+    let obj_word = |at: u64| -> u32 {
+        unsafe { ((obj_base + u64::from(h.code_offset) + at) as *const u32).read_unaligned() }
+    };
+    let sites_end = (h.sites_offset as usize).checked_add(h.sites_count as usize * size_of::<Site>());
+    let relocs_end =
+        (h.relocs_offset as usize).checked_add(h.relocs_count as usize * size_of::<object::Reloc>());
+    let mut links_len = 0usize;
+    while links_len < rep.link_points.len() && rep.link_points[links_len].offset != 0 {
+        links_len += 1;
+    }
+    let trailing_link = rep.link_points[links_len..].iter().any(|p| p.offset != 0);
+    let links_ok = !trailing_link
+        && rep.link_points[..links_len]
+            .iter()
+            .all(|p| natemu_abi::execution::link_point(|at| obj_word(at), size, p, h.guest_bitness == 32));
+    let dispatch_ok = rep.dispatch_exit == 0
+        || (rep.dispatch_exit.is_multiple_of(4)
+            && rep.dispatch_exit >= ENTRY_OFFSET
+            && rep.dispatch_exit + 4 <= size
+            && obj_word(u64::from(rep.dispatch_exit)) == DISPATCH_PLACEHOLDER);
+    if h.magic != object::MAGIC
+        || h.guest_rip != nom.rip
+        || h.guest_bytes == 0
+        || h.guest_bitness != 64
+        || nom.rip >> 12 != nom.rip.wrapping_add(u64::from(h.guest_bytes) - 1) >> 12
+        || h.code_size as usize > area::MAX_BLOCK_BYTES
+        || size < ENTRY_OFFSET + 4
+        || h.code_offset as usize + h.code_size as usize > obj_len
+        || sites_end.is_none_or(|e| e > obj_len)
+        || relocs_end.is_none_or(|e| e > obj_len)
+        || !links_ok
+        || !dispatch_ok
+    {
+        cache::release_promotion(token, epoch);
+        halt(s, stop::BAD_REPLY)
+    }
+
+    // Reacquire owner and recheck claim, context, mapping, code marks, split/page generations, and source bytes.
+    if !cache::promotion_claim_matches_epoch(nom.owner_id, token, epoch) {
+        cache::control().promotion_stats.revalidation_failed += 1;
+        cache::release_promotion(token, epoch);
+        return true;
+    }
+    let owner_after = cache::block_by_id(nom.owner_id);
+    if cache::is_dead(owner_after)
+        || cache::state_acquire(owner_after) & (area::BLOCK_READY | area::BLOCK_DEAD)
+            != area::BLOCK_READY
+        || owner_after.page_generations != [page_gen, 0]
+        || s.cpu.code_context() != nom.context
+        || cache::gen_wrapped() != 0
+        || !cache::gens_live(owner_after)
+        || !cache::marked(gpa0)
+    {
+        cache::control().promotion_stats.revalidation_failed += 1;
+        cache::release_promotion(token, epoch);
+        return true;
+    }
+    if cache::word(u64::from(owner_after.code) + u64::from(ENTRY_OFFSET)) != NOP {
+        cache::control().promotion_stats.races += 1;
+        cache::release_promotion(token, epoch);
+        return true;
+    }
+    let sg_after = cache::split_gen(gpa0);
+    if sg_after != sg || sg_after & 1 != 0 {
+        cache::control().promotion_stats.split_gen_refused += 1;
+        cache::release_promotion(token, epoch);
+        return true;
+    }
+    let is_pic = nom.is_pic != 0;
+    let Some((cur_gpa, cur_leaf)) = page_record::answer_peek(s, nom.rip) else {
+        cache::control().promotion_stats.revalidation_failed += 1;
+        cache::release_promotion(token, epoch);
+        return true;
+    };
+    if cur_gpa != gpa0 || (is_pic && cur_leaf & area::WALK_GLOBAL != 0) || !mmio::ram(cur_gpa) {
+        cache::control().promotion_stats.revalidation_failed += 1;
+        cache::release_promotion(token, epoch);
+        return true;
+    }
+    let Some(ram_after) = guest_ram().range(gpa0, 4096) else {
+        cache::control().promotion_stats.revalidation_failed += 1;
+        cache::release_promotion(token, epoch);
+        return true;
+    };
+    let post_hash = natemu_abi::sample::hash(unsafe {
+        core::slice::from_raw_parts(ram_after.add(page_off), page_avail)
+    });
+    if post_hash != pre_hash {
+        cache::control().promotion_stats.revalidation_failed += 1;
+        cache::release_promotion(token, epoch);
+        return true;
+    }
+    if rep.sti_first != 0 {
+        cache::control().promotion_stats.placement_excluded += 1;
+        cache::release_promotion(token, epoch);
+        return true;
+    }
+
+    let sites_slice = unsafe {
+        core::slice::from_raw_parts((obj_base + u64::from(h.sites_offset)) as *const Site, h.sites_count as usize)
+    };
+    let mut relocs_buf = [0u32; area::MAX_RELOCS as usize];
+    let mut relocs_len = 0usize;
+    if is_pic {
+        let end_rip = nom.rip.wrapping_add(u64::from(h.guest_bytes) - 1);
+        if !canonical(nom.rip)
+            || !canonical(end_rip)
+            || (nom.rip >> 63) != (end_rip >> 63)
+            || ((owner_after.rip ^ nom.rip) & ((1 << 63) | 0xfff)) != 0
+            || cur_leaf & area::WALK_GLOBAL != 0
+            || rep.relocatable == 0
+            || h.relocs_count > area::MAX_RELOCS
+        {
+            cache::control().promotion_stats.pic_ineligible += 1;
+            cache::release_promotion(token, epoch);
+            return true;
+        }
+        for i in 0..h.relocs_count {
+            let r = unsafe {
+                ((obj_base + u64::from(h.relocs_offset) + u64::from(i) * size_of::<object::Reloc>() as u64)
+                    as *const object::Reloc)
+                    .read_unaligned()
+            };
+            match cache::pack_placed(&r, size) {
+                Some(Some(w)) => {
+                    relocs_buf[relocs_len] = w;
+                    relocs_len += 1;
+                }
+                Some(None) => {}
+                None => {
+                    cache::control().promotion_stats.pic_ineligible += 1;
+                    cache::release_promotion(token, epoch);
+                    return true;
+                }
+            }
+        }
+    }
+    let code_bytes = unsafe {
+        core::slice::from_raw_parts((obj_base + u64::from(h.code_offset)) as *const u8, size as usize)
+    };
+    let outcome = cache::place_detached(
+        nom.owner_id,
+        token,
+        epoch,
+        nom.rip,
+        code_bytes,
+        sites_slice,
+        &rep.link_points[..links_len],
+        &relocs_buf[..relocs_len],
+        rep.dispatch_exit,
+        rep.rep_exits as u32,
+        h.guest_bytes,
+        nom.context,
+        [gpa0, u64::MAX],
+        [page_gen, 0],
+        is_pic,
+        false,
+        false,
+        0,
+        &mut || {
+            take_invalidations(s);
+            cache::store_epoch()
+        },
+    );
+    handle_detached_outcome(s, nom.owner_id, epoch, token, outcome);
+    true
+}
 fn unwalk(s: &mut State) {
     if s.fetch_fault[0] != fetch::NONE && s.fetch[0] != u64::MAX {
         s.fetch_fault = [fetch::NONE; 3];
@@ -4257,6 +4847,9 @@ fn local_flush(s: &mut State) {
     cache::reset();
     let c = cache::control();
     c.flushes += 1;
+    if c.promotion != area::store::PROMOTION_OFF {
+        c.promotion_stats.store_flushes += 1;
+    }
     c.flush_ticks += ticks() - t0;
     // U2: resets by cause (the host's request unless a caller named another), and when, for the pool calls that follow.
     let cause = match c.reset_cause as usize {
@@ -5125,6 +5718,7 @@ unsafe fn missed(frame: &NativeFrame) -> ! {
     s.cpu.rip = frame.x[0];
     // U6: the links deferred at earlier trips.
     s.links += cache::drain_links(s.generation);
+    cache::drain_deferred_promotions();
     #[cfg(feature = "dispatch-study")]
     cache::count_miss(s.cpu.rip, s.cpu.code_context());
     // PIC study (`pic-count` builds only): the miss by what it needs (no walk: as the dispatcher would have found it).
@@ -5604,12 +6198,15 @@ unsafe fn interrupted(frame: &NativeFrame) -> ! {
     if intid >= 1020 {
         unsafe { resume_interrupted(&s, frame, elr, spsr) }
     }
-    // EL0 sampler (`profile` builds): the sample bell is only a sample. It is recorded and ended, and generated code
-    // resumes from the frame as from a spurious INTID: no bank, no stop, no tail unless a stop is already wanted ([`resume_interrupted`]). A pending doorbell is its own INTID,
-    // taken at the `eret`.
+    // EL0 sampler / Tier-0 promotion bell: record profile sample (if `profile` build) and update promotion selection.
+    // Ordinary samples resume generated code intact (`resume_interrupted`); only when a sample crosses the promotion
+    // threshold does it coalesce with an already-pending stop or enter `doorbell(..., Ring::Promote)` cleanly.
     if crate::bell::is(intid) {
-        crate::bell::sample(frame, elr, t0);
+        let promote = crate::bell::sample(frame, elr, t0);
         unsafe { asm!("msr S3_0_C12_C12_1, {i}", "isb", i = in(reg) intid) }; // ICC_EOIR1_EL1
+        if promote && s.stop_wanted == 0 && from_el0(spsr) {
+            unsafe { doorbell(s, frame, elr, spsr, Ring::Promote) }
+        }
         unsafe { resume_interrupted(&s, frame, elr, spsr) }
     }
     if intid == lapic::TIMER_PPI {
@@ -5626,10 +6223,11 @@ unsafe fn interrupted(frame: &NativeFrame) -> ! {
     s.native = [intid, 0, elr];
     unsafe { doorbell(s, frame, elr, spsr, Ring::Irq) }
 }
-/// What rang a [`doorbell`]: an IRQ; a stop test's doorbell, or its second (in the tail); a step of a stop's fallback.
+/// What rang a [`doorbell`]: an IRQ; a promotion threshold bell; a stop test's doorbell, or its second (in the tail); a step of a stop's fallback.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ring {
     Irq,
+    Promote,
     Test,
     Second,
     Step,

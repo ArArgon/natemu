@@ -60,10 +60,23 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 # --- the format (crates/abi/src/sample.rs; test_sample_report.py checks these against it) -------------------------------
 FILE_MAGIC = int.from_bytes(b'NATEMUSA', 'little')
 OBJECTS_MAGIC = int.from_bytes(b'NATEMUOB', 'little')
-VERSION = 2
-VERSIONS = (1, 2)           # 1: before EL0_UNKNOWN (its samples were counted resident); the layout is the same
-RECORD_BYTES = 32
+VERSION = 3
+VERSIONS = (1, 2, 3)        # 1/2: 32-byte records without v3 code_class/detached/block_id/store_epoch
+RECORD_BYTES = 48
+RECORD_BYTES_V1_V2 = 32
+OBJECT_FILE_HEADER_BYTES = 32
 OBJECT_HEADER_BYTES = 56
+CLASS_UNKNOWN, CLASS_TIER0, CLASS_FEXC, CLASS_PIC, CLASS_SPLIT, CLASS_STEP, CLASS_TAIL = range(7)
+CLASSES = {
+    CLASS_UNKNOWN: 'unknown',
+    CLASS_TIER0: 'tier0',
+    CLASS_FEXC: 'fexc',
+    CLASS_PIC: 'pic',
+    CLASS_SPLIT: 'split',
+    CLASS_STEP: 'step',
+    CLASS_TAIL: 'tail',
+}
+DETACHED_BIT = 1
 FILE, EL0, RESIDENT, HALTED, MARK, CLOCK, VCPU, COUNT, TOGGLE, PASS, EL0_UNKNOWN = range(11)
 BLOCK, PROBE, DISPATCH, STEP, HEAD, NO_BLOCK, OUTSIDE = range(1, 8)
 PLACES = {BLOCK: 'block', PROBE: 'probe', DISPATCH: 'dispatch', STEP: 'step', HEAD: 'head', NO_BLOCK: 'no_block',
@@ -83,7 +96,8 @@ M56 = (1 << 56) - 1
 # The code object a served answer is (crates/abi/src/code_object.rs `Header`): the fields the report reads.
 CODE_MAGIC = b'NFXOBJ\0\x01'
 CODE_HEADER = struct.Struct('<8sIIIIQIIIIIII')   # magic .. code_region_end
-REC = struct.Struct('<4Q')
+REC_V12 = struct.Struct('<4Q')
+REC = struct.Struct('<6Q')
 OBJ = struct.Struct('<IBBHQQQQQII')
 KINDS = {EL0: 'el0', EL0_UNKNOWN: 'el0_unknown', RESIDENT: 'resident', HALTED: 'halted'}
 
@@ -93,11 +107,23 @@ class FormatError(Exception):
 
 
 def sample(w):
-    """A resident record ([`Sample::decode`]) as a dict."""
+    """A resident record ([`Sample::decode`]) as a dict (handles v1/v2 4-word and v3 6-word records)."""
     rip = w[1] & ((1 << RIP_BITS) - 1)
     if rip >> (RIP_BITS - 1): rip |= ~((1 << RIP_BITS) - 1) & (2 ** 64 - 1)
+    if len(w) >= 6:
+        raw_id = w[4] & 0xffff_ffff
+        block_id = raw_id if raw_id else None
+        code_class = CLASSES.get((w[4] >> 32) & 0xff, 'unknown')
+        detached = bool((w[4] >> 40) & DETACHED_BIT)
+        store_epoch = w[5]
+    else:
+        block_id = None
+        code_class = 'unknown'
+        detached = None
+        store_epoch = None
     return dict(time=w[0], rip=rip, flushes=w[1] >> 48 & 0xfff, flags=w[1] >> 60, context=w[2] & ((1 << CONTEXT_BITS) - 1),
-                at=w[2] >> 40 & 0xffff, place=w[2] >> 56 & 0xf, kind=w[2] >> 60, frame=w[3] & 0xffff_ffff, since=w[3] >> 32)
+                at=w[2] >> 40 & 0xffff, place=w[2] >> 56 & 0xf, kind=w[2] >> 60, frame=w[3] & 0xffff_ffff, since=w[3] >> 32,
+                block_id=block_id, code_class=code_class, detached=detached, store_epoch=store_epoch)
 
 
 def host(w):
@@ -134,12 +160,12 @@ class Objects:
         size = self.path.stat().st_size
         self.data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) if size else b''
         f.close()
-        if size < RECORD_BYTES: raise FormatError(f'{self.path}: no header')
-        magic, version, _, _ = REC.unpack_from(self.data, 0)
+        if size < OBJECT_FILE_HEADER_BYTES: raise FormatError(f'{self.path}: no header')
+        magic, version, _, _ = REC_V12.unpack_from(self.data, 0)
         if magic != OBJECTS_MAGIC or version & 0xffff_ffff not in VERSIONS or version >> 32 != OBJECT_HEADER_BYTES:
-            raise FormatError(f'{self.path}: not a version 1 or 2 objects file')
+            raise FormatError(f'{self.path}: not a version 1, 2 or 3 objects file')
         self.exact, self.page, self.count = collections.defaultdict(list), collections.defaultdict(list), 0
-        at = RECORD_BYTES
+        at = OBJECT_FILE_HEADER_BYTES
         while at < size:
             if at + OBJECT_HEADER_BYTES > size: raise FormatError(f'{self.path}: record at {at} cut short')
             length, _, _, _, rip, frame0, _, context, _, nobj, nguest = OBJ.unpack_from(self.data, at)
@@ -191,6 +217,7 @@ def locate(objects, s):
     region: a fault the report counts)}. The first candidate is taken; of a page match, the first whose code region holds
     the offset, and None (no object known) when none does."""
     if s['place'] not in (BLOCK, PROBE, STEP): return None
+    if s.get('code_class') == 'tier0': return None
     hits, how = objects.find(s['rip'], s['frame'], s['context'])
     if not hits: return None
     off = offset(s)
@@ -291,12 +318,13 @@ class Attribution:
     def insn(self, info, off):
         return info['insns'][off // 4] if info and off is not None and 0 <= off < 4 * len(info['insns']) else None
 
-    def match_user(self, keys):
-        """Finds the user blocks `keys` in the image's binaries (once each)."""
+    def match_user(self, keys, tier0_only=()):
+        """Finds the user blocks `keys` in the image's binaries (once each), skipping Tier-0-only blocks."""
         if self.image is None: return
+        skip = set(tier0_only)
         queries = {}
         for k in keys:
-            if k in self.user or privilege(k[2], k[0], True) != 'user': continue
+            if k in skip or k in self.user or privilege(k[2], k[0], True) != 'user': continue
             info = self.info(k)
             self.user[k] = None
             if not (info and info['guest']): continue
@@ -335,9 +363,9 @@ class Attribution:
         self.sym_of[(key, g)] = name
         return name
 
-    def words(self, t, key, items=None):
+    def words(self, t, key, items=None, skip_objects=False):
         """[[native offset, role, samples]] of one block in a phase, in offset order (a probe's samples apart)."""
-        info = self.info(key)
+        info = None if skip_objects else self.info(key)
         acc = collections.Counter()
         for off, probe, n in (items if items is not None else [(o, p, n) for (k, o, p), n in t.words.items() if k == key]):
             acc[(NO_OFFSET if off is None else off, roles_mod.role_at(info['roles'] if info else None, off, probe))] += n
@@ -491,14 +519,20 @@ def buckets_between(snap_lines, t0, t1, names):
 # --- the samples file ------------------------------------------------------------------------------------------------
 class Tally:
     """Counts of one (vCPU or all, phase)."""
-    __slots__ = ('kinds', 'places', 'privilege', 'modes', 'calls', 'flags', 'since', 'blocks', 'words', 'back')
+    __slots__ = ('kinds', 'places', 'privilege', 'modes', 'calls', 'flags', 'since', 'blocks', 'words', 'back',
+                 'code_classes', 'detached', 'tier0_blocks', 'tier0_words', 'detached_blocks')
 
     def __init__(self, blocks=False):
         self.kinds, self.places, self.privilege, self.modes = (collections.Counter() for _ in range(4))
         self.back = collections.Counter()
         self.calls, self.flags, self.since = collections.Counter(), collections.Counter(), collections.Counter()
+        self.code_classes = collections.Counter()
+        self.detached = 0
         self.blocks = collections.Counter() if blocks else None
         self.words = collections.Counter() if blocks else None
+        self.tier0_blocks = collections.Counter() if blocks else None
+        self.tier0_words = collections.Counter() if blocks else None
+        self.detached_blocks = collections.Counter() if blocks else None
 
 
 def since_bucket(ticks, freq):
@@ -519,19 +553,24 @@ class Profile:
         size = path.stat().st_size
         data = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) if size else b''
         f.close()
-        if size % RECORD_BYTES: self.problems.append(f'{path.name}: {size} bytes, not a whole number of records')
-        if size < RECORD_BYTES: raise FormatError(f'{path}: no header')
-        size -= size % RECORD_BYTES
-        h = REC.unpack_from(data, 0)
-        if h[0] != FILE_MAGIC or h[1] & 0xffff_ffff not in VERSIONS or h[1] >> 32 != RECORD_BYTES or h[2] >> 60:
-            raise FormatError(f'{path}: not a version 1 or 2 samples file')
-        self.freq, self.vcpus, self.interval_us = h[2], h[3] & 0xffff_ffff, h[3] >> 32
+        if size < RECORD_BYTES_V1_V2: raise FormatError(f'{path}: no header')
+        h0 = REC_V12.unpack_from(data, 0)
+        ver, rec_bytes = h0[1] & 0xffff_ffff, h0[1] >> 32
+        want_bytes = RECORD_BYTES_V1_V2 if ver in (1, 2) else RECORD_BYTES
+        if h0[0] != FILE_MAGIC or ver not in VERSIONS or rec_bytes != want_bytes or h0[2] >> 60:
+            raise FormatError(f'{path}: not a version 1, 2 or 3 samples file')
+        self.version = ver
+        rec_struct = REC_V12 if ver in (1, 2) else REC
+        if size % rec_bytes: self.problems.append(f'{path.name}: {size} bytes, not a whole number of records')
+        size -= size % rec_bytes
+        if size < rec_bytes: raise FormatError(f'{path}: no header')
+        self.freq, self.vcpus, self.interval_us = h0[2], h0[3] & 0xffff_ffff, h0[3] >> 32
         if not self.freq: raise FormatError(f'{path}: frequency 0')
-        view = memoryview(data)[RECORD_BYTES:size]
+        view = memoryview(data)[rec_bytes:size]
         # Pass 1: the host's records (clock pairs, toggles, marks, passes, counters).
         self.clocks, self.toggles, self.marks, self.passes = [], [], [], []
         self.counters = collections.defaultdict(dict)
-        for w in REC.iter_unpack(view):
+        for w in rec_struct.iter_unpack(view):
             k = w[2] >> 60
             if k == CLOCK: self.clocks.append(host(w))
             elif k == TOGGLE: self.toggles.append(host(w))
@@ -568,7 +607,7 @@ class Profile:
         pending, vcpu, bad = 0, 0, 0
         origin, wt, freq, phases_at = self.origin, self.window_ticks, self.freq, self.phases.at
         per, summ, series = self.per, self.sum, self.series
-        for w in REC.iter_unpack(view):
+        for w in rec_struct.iter_unpack(view):
             k = w[2] >> 60
             if pending:
                 pending -= 1
@@ -604,6 +643,8 @@ class Profile:
                 call = CALLS.get(flags >> CALL_SHIFT & 3) if place == DISPATCH else None
                 sb = since_bucket(w[3] >> 32, freq)
                 key = (rip, w[3] & 0xffff_ffff, context) if inblock else None
+                cclass = CLASSES.get((w[4] >> 32) & 0xff, 'unknown') if inblock and len(w) >= 6 else 'unknown'
+                is_det = bool((w[4] >> 40) & DETACHED_BIT) if inblock and len(w) >= 6 else False
                 for p in ps:
                     for t_ in (per[(vcpu, p)], summ[p]):
                         t_.kinds['el0'] += 1; t_.places[pname] += 1; t_.privilege[priv] += 1; t_.since[sb] += 1
@@ -613,9 +654,19 @@ class Profile:
                             if flags & HOT: t_.flags['hot'] += 1
                             if flags & DEAD: t_.flags['dead'] += 1
                             if flags & FAR: t_.flags['far'] += 1
+                            if self.version >= 3:
+                                t_.code_classes[cclass] += 1
+                                if is_det: t_.detached += 1
                     if key:
                         summ[p].blocks[key] += 1
-                        summ[p].words[(key, None if flags & FAR else (w[2] >> 40 & 0xffff) - AT_BIAS, place == PROBE)] += 1
+                        off_w = None if flags & FAR else (w[2] >> 40 & 0xffff) - AT_BIAS
+                        if cclass == 'tier0':
+                            summ[p].tier0_blocks[key] += 1
+                            summ[p].tier0_words[(key, off_w, place == PROBE)] += 1
+                        else:
+                            summ[p].words[(key, off_w, place == PROBE)] += 1
+                        if is_det:
+                            summ[p].detached_blocks[key] += 1
                 s = series[win]; s['el0'] += 1; s[pname] += 1
                 continue
             if k == VCPU:
@@ -665,7 +716,7 @@ class Profile:
         total = sum(t.kinds.values())
         el0 = t.kinds['el0']
         pct = lambda n, d: round(100 * n / d, 2) if d else None
-        return dict(
+        out = dict(
             samples=total, kinds={k: t.kinds[k] for k in KINDS.values()},
             kind_pct={k: pct(t.kinds[k], total) for k in KINDS.values()},
             el0_all_pct=pct(el0 + t.kinds['el0_unknown'], total),
@@ -676,20 +727,30 @@ class Profile:
             dispatch_call_pct={k: pct(t.calls[k], t.places['dispatch']) for k in ('return', 'not_call', 'unknown')},
             hot=t.flags['hot'], dead=t.flags['dead'], far=t.flags['far'],
             since_log2_us={str(k): n for k, n in sorted(t.since.items())})
+        if t.code_classes:
+            out['code_classes'] = dict(t.code_classes)
+            out['detached_samples'] = t.detached
+        return out
 
     def attribute(self, attribution, p, d, top):
         """Phase p's roles and symbols into its dict d; the whole run's top blocks get their words' roles and a symbol."""
         t = self.sum[p]
         ranked = [k for k, _ in t.blocks.most_common(top)]
+        tier0_only = {k for k, n in t.blocks.items() if t.tier0_blocks.get(k, 0) >= n}
         if p == 0:
             attribution.set_reach(t.words)
-            attribution.match_user(t.blocks)
+            attribution.match_user(t.blocks, tier0_only=tier0_only)
             by_key = collections.defaultdict(list)
             for (k, off, probe), n in t.words.items(): by_key[k].append((off, probe, n))
             for row, k in zip(d['blocks']['top'], ranked):
-                row['words'] = attribution.words(t, k, by_key[k])
-                busiest = max(row['words'], key=lambda w: w[2])[0] if row['words'] else None
-                row['symbol'] = attribution.symbol(k, attribution.info(k), busiest)
+                if k in tier0_only:
+                    t0_items = [(off, probe, n) for (k0, off, probe), n in t.tier0_words.items() if k0 == k]
+                    row['words'] = attribution.words(t, k, t0_items, skip_objects=True)
+                    row['symbol'] = attribution.symbol(k, None, None)
+                else:
+                    row['words'] = attribution.words(t, k, by_key[k])
+                    busiest = max(row['words'], key=lambda w: w[2])[0] if row['words'] else None
+                    row['symbol'] = attribution.symbol(k, attribution.info(k), busiest)
         d['attribution'] = a = attribution.phase(t, t.kinds['el0'], set(ranked))
         if p == 0:
             if a['beyond']: self.problems.append(f'{a["beyond"]} block samples past their object\'s code region')
@@ -749,14 +810,21 @@ class Profile:
             cum += n
             row = dict(rip=hex(rip), frame=hex(frame), context=hex(context), samples=n, pct=round(100 * n / total, 2),
                        cum_pct=round(100 * cum / total, 2), privilege=privilege(context, rip, True), mode=mode(context))
+            tier0_n = t.tier0_blocks.get((rip, frame, context), 0)
+            det_n = t.detached_blocks.get((rip, frame, context), 0)
+            if tier0_n: row['tier0_samples'] = tier0_n
+            if det_n: row['detached_samples'] = det_n
             if objects is not None:
-                hits, how = objects.find(rip, frame, context)
-                row['object'] = how
-                if hits:
-                    r = objects.record(hits[0])
-                    row['candidates'] = len(hits)
-                    row['guest_bytes'] = r['guest'][:16].hex()
-                    if r['code']: row.update(guest_insns=r['code']['guest_insns'], code_size=r['code']['code_size'])
+                if tier0_n >= n:
+                    row['object'] = 'tier0'
+                else:
+                    hits, how = objects.find(rip, frame, context)
+                    row['object'] = how
+                    if hits:
+                        r = objects.record(hits[0])
+                        row['candidates'] = len(hits)
+                        row['guest_bytes'] = r['guest'][:16].hex()
+                        if r['code']: row.update(guest_insns=r['code']['guest_insns'], code_size=r['code']['code_size'])
             rows.append(row)
         curve, cum, need = {}, 0, {}
         marks = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000]

@@ -11,23 +11,27 @@ F = 24_000_000          # ticks per second
 
 
 # --- a writer, as crates/abi/src/sample.rs encodes ----------------------------------------------------------------------
-def el0(time, rip, place, context=0, at=None, frame=0, flags=0, flushes=0, since=0, kind=sr.EL0, raw_at=0):
+def el0(time, rip, place, context=0, at=None, frame=0, flags=0, flushes=0, since=0, kind=sr.EL0, raw_at=0,
+        block_id=0, code_class=sr.CLASS_UNKNOWN, detached=0, store_epoch=0):
     """A resident record; `at` a block sample's native offset (recorded + 4, natemu_abi::sample::at), `raw_at` the field."""
     if at is not None: raw_at = at + 4
     return (time, rip & ((1 << 48) - 1) | (flushes & 0xfff) << 48 | (flags & 0xf) << 60,
-            context & ((1 << 40) - 1) | (raw_at & 0xffff) << 40 | (place & 0xf) << 56 | (kind & 0xf) << 60, frame | since << 32)
+            context & ((1 << 40) - 1) | (raw_at & 0xffff) << 40 | (place & 0xf) << 56 | (kind & 0xf) << 60,
+            frame | since << 32,
+            block_id & 0xffff_ffff | (code_class & 0xff) << 32 | (detached & 1) << 40,
+            store_epoch)
 
 
 def hostrec(kind, time=0, value1=0, value2=0, value3=0, value4=0):
-    return (time, value1, value2 & sr.M56 | kind << 60, value3 | value4 << 32)
+    return (time, value1, value2 & sr.M56 | kind << 60, value3 | value4 << 32, 0, 0)
 
 
 def header(vcpus, interval=250):
-    return (sr.FILE_MAGIC, sr.VERSION | 32 << 32, F, vcpus | interval << 32)
+    return (sr.FILE_MAGIC, sr.VERSION | sr.RECORD_BYTES << 32, F, vcpus | interval << 32, 0, 0)
 
 
 def write_samples(path, records):
-    path.write_bytes(b''.join(struct.pack('<4Q', *r) for r in records))
+    path.write_bytes(b''.join(struct.pack('<6Q' if len(r) == 6 else '<4Q', *r) for r in records))
 
 
 def code_object(guest_rip, code, guest_insns=3):
@@ -123,7 +127,8 @@ class Format(unittest.TestCase):
         num = lambda n: int(const[n].replace('_', ''), 0)
         for n in ('FILE', 'EL0', 'RESIDENT', 'EL0_UNKNOWN', 'OLD', 'HALTED', 'MARK', 'CLOCK', 'VCPU', 'COUNT', 'TOGGLE', 'PASS', 'BLOCK', 'PROBE',
                   'DISPATCH', 'STEP', 'HEAD', 'NO_BLOCK', 'OUTSIDE', 'HOT', 'DEAD', 'CALL_SHIFT', 'CALL_YES', 'CALL_NO',
-                  'CALL_UNKNOWN', 'RECORD_BYTES', 'VERSION', 'CONTEXT_BITS', 'FAR', 'AT_BIAS'):
+                  'CALL_UNKNOWN', 'RECORD_BYTES', 'VERSION', 'CONTEXT_BITS', 'FAR', 'AT_BIAS',
+                  'CLASS_UNKNOWN', 'CLASS_TIER0', 'CLASS_FEXC', 'CLASS_PIC', 'CLASS_SPLIT', 'CLASS_STEP', 'CLASS_TAIL', 'DETACHED_BIT'):
             self.assertEqual(getattr(sr, n), num(n), n)
         self.assertEqual(sr.COUNTERS, re.findall(r'"(\w+)"', re.search(r'pub const COUNTERS: \[&str; \d+\] = \[(.*?)\];', text, re.S)[1]))
         for n in sr.COUNTERS: self.assertEqual(sr.COUNTERS.index(n), num('C_' + n.upper()), n)
@@ -140,10 +145,16 @@ class Format(unittest.TestCase):
 
     def test_records_decode_at_their_limits(self):
         w = el0(2 ** 64 - 6, 0xffff_ffff_8100_1234, sr.DISPATCH, context=(1 << 39) | 0x3_0000_0005, raw_at=0xfffc, frame=0x89ab_cdef,
-                flags=sr.HOT | sr.CALL_UNKNOWN << sr.CALL_SHIFT, flushes=0xabc, since=77)
+                flags=sr.HOT | sr.CALL_UNKNOWN << sr.CALL_SHIFT, flushes=0xabc, since=77,
+                block_id=0x1234_5678, code_class=sr.CLASS_PIC, detached=1, store_epoch=0xfeed_face_cafe_beef)
         self.assertEqual(sr.sample(w), dict(time=2 ** 64 - 6, rip=0xffff_ffff_8100_1234, flushes=0xabc, flags=sr.HOT | 3 << 2,
                                             context=(1 << 39) | 0x3_0000_0005, at=0xfffc, place=sr.DISPATCH, kind=sr.EL0,
-                                            frame=0x89ab_cdef, since=77))
+                                            frame=0x89ab_cdef, since=77,
+                                            block_id=0x1234_5678, code_class='pic', detached=True,
+                                            store_epoch=0xfeed_face_cafe_beef))
+        # Version 1/2 4-word records still decode cleanly with v3 fields marked unknown/None.
+        v2 = sr.sample(w[:4])
+        self.assertEqual((v2['block_id'], v2['code_class'], v2['detached'], v2['store_epoch']), (None, 'unknown', None, None))
         self.assertEqual(sr.sample(el0(0, 0x7fff_ffff_f000, sr.BLOCK))['rip'], 0x7fff_ffff_f000)   # a user RIP stays positive
         self.assertEqual(sr.offset(sr.sample(el0(0, 1, sr.BLOCK, at=-4))), -4)            # a PIC block's full entry word
         self.assertEqual(sr.offset(sr.sample(el0(0, 1, sr.BLOCK, raw_at=0xffff, flags=sr.FAR))), None)   # saturated
@@ -190,7 +201,7 @@ class Report(Base):
         resident = [i for i, r in enumerate(recs) if r[2] >> 60 == sr.RESIDENT]
         self.assertEqual(len(resident), 1)
         r = recs[resident[0]]
-        recs[resident[0]] = (r[0], r[1], r[2] & ~(0xf << 60) | 3 << 40 | sr.EL0_UNKNOWN << 60, r[3])   # three stretches back
+        recs[resident[0]] = (r[0], r[1], r[2] & ~(0xf << 60) | 3 << 40 | sr.EL0_UNKNOWN << 60, *r[3:])   # three stretches back
         problems, rep = self.report(markers=self.write(recs, markers, objects))
         self.assertEqual(problems, [])
         s = rep['phases'][0]['summed']
@@ -211,7 +222,7 @@ class Report(Base):
     def test_a_resident_sample_older_than_every_stretch_is_counted(self):
         recs, markers, objects = standard_run()
         i = next(i for i, r in enumerate(recs) if r[2] >> 60 == sr.RESIDENT)
-        recs[i] = (recs[i][0], recs[i][1] | sr.OLD << 60, recs[i][2], recs[i][3])
+        recs[i] = (recs[i][0], recs[i][1] | sr.OLD << 60, *recs[i][2:])
         problems, rep = self.report(markers=self.write(recs, markers, objects))
         self.assertEqual(problems, [])
         s = rep['phases'][0]['summed']
@@ -220,10 +231,75 @@ class Report(Base):
 
     def test_a_version_1_file_still_reads(self):
         recs, markers, objects = standard_run()
-        recs[0] = (sr.FILE_MAGIC, 1 | 32 << 32, F, recs[0][3])
-        problems, rep = self.report(markers=self.write(recs, markers, objects))
+        v1 = [r[:4] for r in recs]
+        v1[0] = (sr.FILE_MAGIC, 1 | 32 << 32, F, v1[0][3])
+        problems, rep = self.report(markers=self.write(v1, markers, objects))
         self.assertEqual(problems, [])
         self.assertEqual(rep['phases'][0]['summed']['el0_all_pct'], round(100 * 12 / 15, 2))
+
+    def test_a_version_2_file_still_reads(self):
+        recs, markers, objects = standard_run()
+        v2 = [r[:4] for r in recs]
+        v2[0] = (sr.FILE_MAGIC, 2 | 32 << 32, F, v2[0][3])
+        problems, rep = self.report(markers=self.write(v2, markers, objects))
+        self.assertEqual(problems, [])
+        self.assertEqual(rep['phases'][0]['summed']['el0_all_pct'], round(100 * 12 / 15, 2))
+        self.assertNotIn('code_classes', rep['phases'][0]['summed'])
+
+    def test_v3_fields_and_tier0_skips_objects_find(self):
+        """Version 3 records track block_id, store_epoch, code_class, detached; Tier-0 samples skip objects.find even when
+        NAME.objects holds a promoted fexc object sharing (rip, frame, context)."""
+        A, T = 0x40_1000, 0x40_9000
+        t = lambda s: T0 + int(s * S)
+        # T runs purely as Tier-0 with offset 0x200 (past a 16-byte fexc object in NAME.objects).
+        # A runs as Tier-0 at offset 0x200 AND then as detached fexc at offset 8 inside the fexc object.
+        v0 = [
+            el0(t(2.1), T, sr.BLOCK, USER64, at=0x200, frame=0x66, block_id=10, code_class=sr.CLASS_TIER0, detached=0, store_epoch=7),
+            el0(t(2.2), A, sr.BLOCK, USER64, at=0x200, frame=0x55, block_id=11, code_class=sr.CLASS_TIER0, detached=0, store_epoch=7),
+            el0(t(2.3), A, sr.BLOCK, USER64, at=8, frame=0x55, block_id=12, code_class=sr.CLASS_FEXC, detached=1, store_epoch=7),
+        ]
+        recs = [
+            header(1),
+            hostrec(sr.CLOCK, T0, value1=1_700_000_000 * 10 ** 9),
+            hostrec(sr.TOGGLE, T0, value1=0, value2=1, value3=0, value4=sr.RUN),
+            hostrec(sr.CLOCK, t(5.0), value1=1, value2=1),
+            hostrec(sr.VCPU, t(5.0), value1=0, value2=3, value3=0, value4=3),
+            *v0,
+            *counts(0, rings=3, written=3, drained=3),
+            *run_counts(),
+        ]
+        objects = [
+            obj_record(T, 0x66_000, USER64, code_object(T, bytes(range(16))), b'\x90' * 12),
+            obj_record(A, 0x55_000, USER64, code_object(A, bytes(range(16))), b'\x90' * 12),
+        ]
+        self.write(recs, objects=objects)
+        o = sr.Objects(self.d / 'case.objects')
+        calls = []
+        orig_find = o.find
+        def tracked_find(rip, frame, context):
+            calls.append((rip, frame, context))
+            return orig_find(rip, frame, context)
+        o.find = tracked_find
+        self.assertIsNone(sr.locate(o, sr.sample(v0[0])), "Tier-0 sample must skip objects.find")
+        self.assertEqual(calls, [], "objects.find must not be invoked for Tier-0 samples")
+        hit = sr.locate(o, sr.sample(v0[2]))
+        self.assertEqual((hit['how'], hit['beyond']), ('exact', False))
+        self.assertEqual(calls, [(A, 0x55, USER64)])
+
+        calls.clear()
+        o2 = sr.Objects(self.d / 'case.objects')
+        o2.find = tracked_find
+        prof = sr.Profile(self.name)
+        rep = prof.report(o2, attribution=sr.attribution_for(o2))
+        self.assertEqual(rep['problems'], [], "Tier-0 offsets past fexc region_end must not trigger beyond")
+        self.assertNotIn((T, 0x66, USER64), calls, "Tier-0-only block must never call objects.find")
+        whole = rep['phases'][0]
+        self.assertEqual(whole['summed']['code_classes'], {'tier0': 2, 'fexc': 1})
+        self.assertEqual(whole['summed']['detached_samples'], 1)
+        by_rip = {row['rip']: row for row in whole['blocks']['top']}
+        self.assertEqual(by_rip[hex(T)]['object'], 'tier0')
+        self.assertEqual(by_rip[hex(A)]['object'], 'exact')
+        self.assertEqual((by_rip[hex(A)]['tier0_samples'], by_rip[hex(A)]['detached_samples']), (1, 1))
 
     def test_phases_come_from_markers_and_marks(self):
         recs, markers, objects = standard_run()
@@ -356,7 +432,7 @@ class Checks(Base):
         self.assertEqual(problems, ['case.objects: missing'])
         self.assertNotIn('object', r['phases'][0]['blocks']['top'][0])
         (self.d / 'case.samples').write_bytes(struct.pack('<4Q', 1, 2, 3, 4))
-        self.assertEqual(sr.report_one(self.name), [f'{self.d / "case.samples"}: not a version 1 or 2 samples file'])
+        self.assertEqual(sr.report_one(self.name), [f'{self.d / "case.samples"}: not a version 1, 2 or 3 samples file'])
         (self.d / 'case.samples').unlink()
         self.assertEqual(sr.report_one(self.name), [f'{self.d / "case.samples"}: missing'])
         write_samples(self.d / 'case.samples', recs)
@@ -548,7 +624,7 @@ class Attribution(Base):
         K = 0xffff_ffff_8100_0040
         # Move K to clear_page_erms + 0x10 under a 4 MiB slide.
         new_k = ts.TEXT + 0x110 + slide
-        recs = [(r[0], new_k & ((1 << 48) - 1) | r[1] & ~((1 << 48) - 1), r[2], r[3])
+        recs = [(r[0], new_k & ((1 << 48) - 1) | r[1] & ~((1 << 48) - 1), *r[2:])
                 if r[2] >> 60 == sr.EL0 and r[1] & ((1 << 48) - 1) == K & ((1 << 48) - 1) else r for r in recs]
         objects[1] = obj_record(0x40_5000 | (new_k & 0xfff), 0x1000_000, KERNEL64,
                                 code_object(new_k, b'\xaa' * 8 + b'\xbb' * 4), b'\xcc' * 12)

@@ -1,12 +1,12 @@
-//! EL0 sampler (`profile` builds; docs/dev/el0-sampler.md section 3, [`natemu_abi::sample`]): the host rings
-//! each vCPU's sample bell (an SPI of its own, its INTID in `Head::bell`); a bell taken from generated code writes one record
-//! to the vCPU's ring and resumes it ([`sample`], `execution::interrupted`): no bank, no stop, no tail. A bell taken in a wait
-//! is only counted ([`wfi`], [`bells_only`], `events::acknowledge`), so it neither wakes the vCPU nor shifts halt polling.
-//! The decisions (where a sample is, what a wait does with a bell) are `natemu_abi::sample`'s, unit-tested there; this
-//! module gives them the cache, guest RAM and the GIC's registers. Without the feature [`Bells`] has no bell and every
-//! function here is empty or constant, adding no code.
+//! Shared sample bell handler (EL0 profiler in `profile` builds and Tier-0 promotion selector across all builds).
+//! Active bell state (`bell_intid`, `bell_held`, `bell_ready`) lives in per-vCPU `cache::Control` so ordinary, `profile`,
+//! and `pcid-study` builds all share one bell source without reserving `PCID_STUDY` outside `profile` builds.
 #[cfg(all(feature = "profile", feature = "pcid-study"))]
 compile_error!("`profile` and `pcid-study` both use the study part of the lookup area (`cache::PCID_STUDY`)");
+
+use crate::cache;
+use natemu_abi::NativeFrame;
+use natemu_abi::execution::cache::{DETACHED, PIC, STEP, TAIL_FLAG, store};
 
 /// The GIC CPU interface's registers (enabled at start).
 pub struct Gic;
@@ -32,13 +32,42 @@ impl natemu_abi::sample::Gic for Gic {
     }
 }
 
+/// This vCPU's bell state in per-vCPU `cache::Control`.
+pub struct Bells;
+impl natemu_abi::sample::Bells for Bells {
+    #[inline(always)]
+    fn bell(&self) -> u64 {
+        cache::control().bell_intid
+    }
+    #[inline(always)]
+    fn held(&mut self) -> Option<u64> {
+        let c = cache::control();
+        let h = c.bell_held;
+        if h == 0 {
+            return None;
+        }
+        c.bell_held = 0;
+        Some(h - 1)
+    }
+    #[inline(always)]
+    fn hold(&mut self, intid: u64) {
+        cache::control().bell_held = intid + 1;
+    }
+    #[inline(always)]
+    fn in_wait(&mut self) {
+        #[cfg(feature = "profile")]
+        on::in_wait();
+    }
+}
+
 #[cfg(feature = "profile")]
 mod on {
     use crate::cache;
     use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
     use natemu_abi::NativeFrame;
-    use natemu_abi::execution::cache::{PCID_STUDY, STEP};
+    use natemu_abi::execution::cache::{DETACHED, PCID_STUDY, PIC, STEP, TAIL_FLAG, TIER0};
     use natemu_abi::sample::{self as sm, BlockView, Head, Places, Ring};
+
     fn word(offset: usize) -> &'static AtomicU64 {
         // SAFETY: this vCPU's study part (its head), shared with the host word by word.
         unsafe { AtomicU64::from_ptr(cache::lookup_area::<u64>(PCID_STUDY + offset)) }
@@ -53,41 +82,41 @@ mod on {
     const BELLS: usize = core::mem::offset_of!(Head, bells);
     const IN_WAIT: usize = core::mem::offset_of!(Head, bells_in_wait);
     const UNKNOWN: usize = core::mem::offset_of!(Head, unknown_calls);
-    const HELD: usize = core::mem::offset_of!(Head, held);
-    /// This vCPU's bell state in its head.
-    pub struct Bells;
-    impl sm::Bells for Bells {
-        #[inline(always)]
-        fn bell(&self) -> u64 {
-            word(sm::HEAD_BELL).load(Relaxed)
-        }
-        #[inline(always)]
-        fn held(&mut self) -> Option<u64> {
-            let h = word(HELD).load(Relaxed);
-            if h == 0 {
-                return None;
-            }
-            word(HELD).store(0, Relaxed);
-            Some(h - 1)
-        }
-        fn hold(&mut self, intid: u64) {
-            word(HELD).store(intid + 1, Relaxed);
-        }
-        fn in_wait(&mut self) {
+
+    pub(super) fn in_wait() {
+        if word(sm::HEAD_MAGIC).load(Relaxed) == sm::MAGIC {
             add(IN_WAIT);
         }
     }
+
     /// The code cache and guest RAM, as `sample::record` asks them.
     struct Here;
     impl Places for Here {
         fn block(&self, pc: u64) -> Option<BlockView> {
             cache::block_at(pc).map(|b| {
                 let offset = cache::native_offset(b, pc);
+                let id = cache::try_id_of(b).unwrap_or(0);
+                let class = if b.flags & STEP != 0 {
+                    sm::CLASS_STEP
+                } else if b.flags & TAIL_FLAG != 0 {
+                    sm::CLASS_TAIL
+                } else if b.hot_size != 0 {
+                    sm::CLASS_SPLIT
+                } else if b.flags & TIER0 != 0 {
+                    sm::CLASS_TIER0
+                } else if b.flags & PIC != 0 {
+                    sm::CLASS_PIC
+                } else {
+                    sm::CLASS_FEXC
+                };
                 BlockView {
                     rip: b.rip,
                     context: b.context,
                     frame: b.source_gpa[0],
                     offset: offset as i64,
+                    id,
+                    class,
+                    detached: b.flags & DETACHED != 0,
                     hot: offset != pc.wrapping_sub(cache::block_code_va(b)),
                     step: b.flags & STEP != 0,
                     dead: cache::is_dead(b),
@@ -104,7 +133,11 @@ mod on {
         fn read(&self, gpa: u64, out: &mut [u8; sm::BEFORE]) -> bool {
             crate::execution::guest_ram().copy_out(gpa, out)
         }
+        fn store_epoch(&self) -> u64 {
+            cache::store_epoch()
+        }
     }
+
     /// A trip out of generated code begins (`finish`, the first Rust every gate calls): the stretch it ends (the last
     /// resume to now) is kept at `HEAD_STRETCHES`, among which a bell taken from generated code finds its ring time
     /// (`sample::record`). Taken after the gate's register save, so a few tens of nanoseconds late: a ring in that window
@@ -116,17 +149,15 @@ mod on {
         unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) now, options(nomem, nostack, preserves_flags)) };
         ring().left(now);
     }
-    /// At the resident's start: from now on the host rings this vCPU.
-    pub fn start() {
+
+    pub(super) fn start() {
         word(sm::HEAD_MAGIC).store(sm::MAGIC, Relaxed);
     }
-    /// `intid` is this vCPU's sample bell.
-    #[inline(always)]
-    pub fn is(intid: u64) -> bool {
-        sm::is_bell(word(sm::HEAD_BELL).load(Relaxed), intid)
-    }
-    /// A bell taken from generated code, interrupted before `elr` at CNTVCT `t0`: one record (`sample::record`).
-    pub fn sample(frame: &NativeFrame, elr: u64, t0: u64) {
+
+    pub(super) fn record_sample(frame: &NativeFrame, elr: u64, t0: u64) {
+        if word(sm::HEAD_MAGIC).load(Relaxed) != sm::MAGIC {
+            return;
+        }
         add(BELLS);
         let d0 = u64::from_le_bytes(frame.q[0][..8].try_into().unwrap_or([0; 8]));
         let s = sm::record(
@@ -145,54 +176,94 @@ mod on {
         ring().push(s.encode());
     }
 }
-#[cfg(feature = "profile")]
-pub use on::*;
 
 #[cfg(not(feature = "profile"))]
 mod off {
-    /// No bell: `natemu_abi::sample::next` is then `acknowledge`'s plain loop.
-    pub struct Bells;
-    impl natemu_abi::sample::Bells for Bells {
-        #[inline(always)]
-        fn bell(&self) -> u64 {
-            0
-        }
-        #[inline(always)]
-        fn held(&mut self) -> Option<u64> {
-            None
-        }
-        #[inline(always)]
-        fn hold(&mut self, _: u64) {}
-        #[inline(always)]
-        fn in_wait(&mut self) {}
-    }
     #[inline(always)]
     pub fn left() {}
-    #[inline(always)]
-    pub fn start() {}
-    #[inline(always)]
-    pub fn is(_: u64) -> bool {
-        false
-    }
-    #[inline(always)]
-    pub fn sample(_: &natemu_abi::NativeFrame, _: u64, _: u64) {}
 }
+
 #[cfg(not(feature = "profile"))]
-pub use off::*;
+pub use off::left;
+#[cfg(feature = "profile")]
+pub use on::left;
+
+/// At the resident's start: from now on the host may ring this vCPU's bell.
+pub fn start() {
+    cache::control().bell_ready = 1;
+    #[cfg(feature = "profile")]
+    on::start();
+}
+
+/// `intid` is this vCPU's sample bell.
+#[inline(always)]
+pub fn is(intid: u64) -> bool {
+    natemu_abi::sample::is_bell(cache::control().bell_intid, intid)
+}
+
+fn nominate_sample(elr: u64) -> bool {
+    if cache::control().promotion < store::PROMOTION_IDENTICAL
+        || cache::is_dispatch_pc(elr)
+        || natemu_abi::execution::probe::at(cache::head_pc(elr)).is_some()
+    {
+        return false;
+    }
+    let Some(b) = cache::block_at(elr) else {
+        return false;
+    };
+    if b.flags & (STEP | TAIL_FLAG) != 0 {
+        return false;
+    }
+    let Some(owner_id) = cache::try_id_of(b) else {
+        return false;
+    };
+    if elr < cache::block_entry(b) {
+        return false;
+    }
+    if b.flags & DETACHED != 0 {
+        cache::control().promotion_stats.detached_samples += 1;
+        return false;
+    }
+    if cache::eligible_slotted_owner_id(b) != Some(owner_id) {
+        return false;
+    }
+    let is_pic = b.flags & PIC != 0;
+    let rip = if is_pic { cache::running_rip(b) } else { b.rip };
+    if rip >> 12 != rip.wrapping_add(u64::from(b.guest_bytes) - 1) >> 12
+        || (is_pic && ((rip ^ b.rip) & ((1 << 63) | 0xfff)) != 0)
+    {
+        return false;
+    }
+    let epoch = cache::store_epoch();
+    cache::record_sample_nomination(owner_id, epoch, rip, b.context, is_pic)
+}
+
+/// Handles one sample bell interrupt at `elr`/`t0`: records profile sample (if `profile` build) and updates promotion
+/// selection (`identical`/`fexc`), returning `true` only when a nomination just crossed threshold and wants boundary exit.
+pub fn sample(frame: &NativeFrame, elr: u64, t0: u64) -> bool {
+    #[cfg(feature = "profile")]
+    on::record_sample(frame, elr, t0);
+    #[cfg(not(feature = "profile"))]
+    let _ = (frame, t0);
+    nominate_sample(elr)
+}
 
 /// In a wait, with an interrupt signalled: every pending sample bell taken and counted; false when another interrupt is
-/// pending (held for `acknowledge`). Always false without the feature (an interrupt signalled is a wake).
+/// pending (held for `acknowledge`). Fast path when `bell_intid == 0`.
 #[inline(always)]
 pub fn bells_only() -> bool {
-    cfg!(feature = "profile") && natemu_abi::sample::bells_only(&mut Gic, &mut Bells)
+    cache::control().bell_intid != 0 && natemu_abi::sample::bells_only(&mut Gic, &mut Bells)
 }
+
 /// `wfi` until something other than a sample bell ended it (each bell taken and counted).
 #[inline(always)]
 pub fn wfi() {
     loop {
         // SAFETY: waits for an interrupt (masked at EL1: it only wakes the PE); no memory effect.
         unsafe { core::arch::asm!("dsb sy", "wfi") };
-        if !cfg!(feature = "profile") || !(natemu_abi::sample::Gic::signalled(&mut Gic) && bells_only()) {
+        if cache::control().bell_intid == 0
+            || !(natemu_abi::sample::Gic::signalled(&mut Gic) && bells_only())
+        {
             return;
         }
     }

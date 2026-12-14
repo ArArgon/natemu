@@ -536,6 +536,21 @@ fn reset_store_header(memory: &Memory, store_offset: usize, store: cache::store:
             }
         }
     }
+    let promo_base = header + cache::store::PROMOTION_OFFSET as usize;
+    if promo_base + size_of::<cache::store::PromotionStore>() <= memory.1 {
+        memory_u64(memory, promo_base + std::mem::offset_of!(cache::store::PromotionStore, bytes)).store(0, SeqCst);
+        let claims_base = promo_base + std::mem::offset_of!(cache::store::PromotionStore, claims);
+        for i in 0..cache::store::PROMO_CLAIMS {
+            memory_u64(memory, claims_base + i * 8).store(0, SeqCst);
+        }
+        let samples_base = promo_base + std::mem::offset_of!(cache::store::PromotionStore, samples);
+        let sample_stride = size_of::<cache::store::PromotionSample>();
+        for i in 0..cache::store::PROMO_SAMPLES {
+            let s = samples_base + i * sample_stride;
+            memory_u64(memory, s + std::mem::offset_of!(cache::store::PromotionSample, epoch)).store(0, SeqCst);
+            memory_u64(memory, s + std::mem::offset_of!(cache::store::PromotionSample, packed)).store(0, SeqCst);
+        }
+    }
     epoch_atom.store(next_epoch, SeqCst);
 }
 
@@ -1789,10 +1804,111 @@ pub struct K1 {
     /// EL1 Tier-0 compiler stats (`debug.translation.tier0`), omitted when all zero.
     #[serde(skip_serializing_if = "K1Tier0::is_empty")]
     tier0: K1Tier0,
+    #[serde(skip_serializing_if = "K1Promotion::is_empty")]
+    promotion: K1Promotion,
     #[serde(skip_serializing_if = "u64_zero")]
     detached_blocks: u64,
     #[serde(skip_serializing_if = "u64_zero")]
     detached_code_bytes: u64,
+}
+#[derive(Debug, Default, serde::Serialize)]
+struct K1Promotion {
+    nominated: u64,
+    distinct_owners: u64,
+    forced_nominations: u64,
+    attempts: u64,
+    installed: u64,
+    placed_detached: u64,
+    detached_samples: u64,
+    stale_refused: u64,
+    unmapped_refused: u64,
+    split_gen_refused: u64,
+    unsupported_state_refused: u64,
+    claim_collisions: u64,
+    host_declined: u64,
+    pic_ineligible: u64,
+    pic_unproved: u64,
+    placement_excluded: u64,
+    branch_out_of_reach: u64,
+    budget_refused: u64,
+    oracle_refused: u64,
+    revalidation_failed: u64,
+    races: u64,
+    compile_us: u64,
+    compile_ticks: u64,
+    committed_bytes: u64,
+    abandoned_bytes: u64,
+    deferred_queued: u64,
+    deferred_expired: u64,
+    store_flushes: u64,
+}
+impl K1Promotion {
+    fn new(p: &cache::PromotionStats) -> Self {
+        Self {
+            nominated: p.nominated,
+            distinct_owners: p.distinct_owners,
+            forced_nominations: p.forced_nominations,
+            attempts: p.attempts,
+            installed: p.installed,
+            placed_detached: p.placed_detached,
+            detached_samples: p.detached_samples,
+            stale_refused: p.stale_refused,
+            unmapped_refused: p.unmapped_refused,
+            split_gen_refused: p.split_gen_refused,
+            unsupported_state_refused: p.unsupported_state_refused,
+            claim_collisions: p.claim_collisions,
+            host_declined: p.host_declined,
+            pic_ineligible: p.pic_ineligible,
+            pic_unproved: p.pic_unproved,
+            placement_excluded: p.placement_excluded,
+            branch_out_of_reach: p.branch_out_of_reach,
+            budget_refused: p.budget_refused,
+            oracle_refused: p.oracle_refused,
+            revalidation_failed: p.revalidation_failed,
+            races: p.races,
+            compile_us: ticks_ns(p.compile_ticks) / 1000,
+            compile_ticks: p.compile_ticks,
+            committed_bytes: p.committed_bytes,
+            abandoned_bytes: p.abandoned_bytes,
+            deferred_queued: p.deferred_queued,
+            deferred_expired: p.deferred_expired,
+            store_flushes: p.store_flushes,
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.nominated
+            | self.distinct_owners
+            | self.forced_nominations
+            | self.attempts
+            | self.installed
+            | self.placed_detached
+            | self.detached_samples
+            | self.stale_refused
+            | self.unmapped_refused
+            | self.split_gen_refused
+            | self.unsupported_state_refused
+            | self.claim_collisions
+            | self.host_declined
+            | self.pic_ineligible
+            | self.pic_unproved
+            | self.placement_excluded
+            | self.branch_out_of_reach
+            | self.budget_refused
+            | self.oracle_refused
+            | self.revalidation_failed
+            | self.races
+            | self.compile_ticks
+            | self.committed_bytes
+            | self.abandoned_bytes
+            | self.deferred_queued
+            | self.deferred_expired
+            | self.store_flushes
+            == 0
+    }
+}
+/// [`cache::PromotionStats`] on one line for `debug.run.counters`.
+pub fn promotion_json(p: &cache::PromotionStats) -> String {
+    serde_json::to_string(&K1Promotion::new(p)).expect("promotion counters serialize")
 }
 #[derive(Debug, Default, serde::Serialize)]
 struct K1Tier0 {
@@ -2470,6 +2586,7 @@ impl K1 {
             unshareable_blocks: 0,
             unified: K1Unified::from(&c.unified),
             tier0: K1Tier0::new(&c.tier0_stats),
+            promotion: K1Promotion::new(&c.promotion_stats),
             detached_blocks: 0,
             detached_code_bytes: 0,
         }
@@ -2974,18 +3091,66 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
         (w >> 26 == 5).then(|| at.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64))
     };
     // Audit promotion slots on `SLOTTED` records and invariants on `DETACHED` records before link checks.
-    for t in blocks.iter().filter(|t| t.flags & (cache::INSTANCE | cache::SYSTEM) == 0 && t.code_size != 0) {
+    for t in &blocks {
         if t.flags & (cache::SLOTTED | cache::DETACHED) == (cache::SLOTTED | cache::DETACHED) {
             return Err(format!("block at {:#x} carries both SLOTTED and DETACHED flags", t.rip));
         }
         if t.flags & cache::DETACHED != 0 {
-            if t.hot_size != 0 || t.flags & (cache::GUARDED | cache::TRANSLATION | cache::INSTANCE | cache::SLOTTED) != 0 {
-                return Err(format!("detached block at {:#x} violates unsplit/non-public invariants", t.rip));
+            if t.hot_size != 0
+                || t.flags
+                    & (cache::GUARDED
+                        | cache::TRANSLATION
+                        | cache::INSTANCE
+                        | cache::SYSTEM
+                        | cache::SLOTTED
+                        | cache::STEP
+                        | cache::TAIL_FLAG
+                        | cache::STI_FIRST
+                        | cache::INTERPRETED)
+                    != 0
+                || t.spec != 0
+                || t.code_size < exec::ENTRY_OFFSET + 4
+                || t.guest_bytes == 0
+                || t.source_gpa[0] == u64::MAX
+                || t.source_gpa[1] != u64::MAX
+                || exec::context_bits32(t.context)
+                || t.rip >> 12 != t.rip.wrapping_add(u64::from(t.guest_bytes) - 1) >> 12
+                || exec::run_test_info(|o| word(u64::from(t.code) + o), u64::from(t.code_size)).is_some()
+            {
+                return Err(format!("detached block at {:#x} violates detached invariants", t.rip));
             }
         }
         if t.flags & cache::SLOTTED != 0 {
-            if t.hot_size != 0 || t.code_size < exec::ENTRY_OFFSET + 4 {
-                return Err(format!("slotted block at {:#x} is split or too small for a slot", t.rip));
+            if t.hot_size != 0
+                || t.flags
+                    & (cache::TIER0
+                        | cache::INSTANCE
+                        | cache::SYSTEM
+                        | cache::STEP
+                        | cache::TAIL_FLAG
+                        | cache::STI_FIRST
+                        | cache::INTERPRETED)
+                    != cache::TIER0
+                || t.spec != 0
+                || t.code_size < exec::ENTRY_OFFSET + 4
+                || t.guest_bytes == 0
+                || t.source_gpa[0] == u64::MAX
+                || t.source_gpa[1] != u64::MAX
+                || exec::context_bits32(t.context)
+                || t.rip >> 12 != t.rip.wrapping_add(u64::from(t.guest_bytes) - 1) >> 12
+                || exec::run_test_info(
+                    |o| {
+                        if o == u64::from(exec::ENTRY_OFFSET) {
+                            exec::NOP
+                        } else {
+                            word(u64::from(t.code) + o)
+                        }
+                    },
+                    u64::from(t.code_size),
+                )
+                .is_some()
+            {
+                return Err(format!("slotted block at {:#x} violates slotted invariants", t.rip));
             }
             let slot_at = t.entry() - cache::CODE_VA;
             let slot_w = word(slot_at);
@@ -7223,6 +7388,15 @@ fn serve(
                 lap(compiler, crate::perf::INTERPRET);
                 continue;
             }
+            exec::REQUEST_PROMOTE => {
+                if cancelled.load(SeqCst) {
+                    return Ok(Stop::Cancelled);
+                }
+                state.reply = promote_translation(area, compiler, &state, hook)?;
+                area.write_record(exec::STATE_OFFSET, state);
+                lap(compiler, crate::perf::TRANSLATE);
+                continue;
+            }
             _ => return Err("translation exit without a request".into()),
         };
         let (began, cr3, rip, gpa, gpa2) = (
@@ -7528,6 +7702,140 @@ fn translation(
     // resident does not read the pool yet.
     compiler.publish(template, state.cpu.code_context(), rip, &block, state.rep_exits);
     Ok(Ok(exec::REPLY_ADMITTED))
+}
+
+/// Serves one [`exec::REQUEST_PROMOTE`] from the snapshot staged at [`exec::STAGING_OFFSET`] without modifying
+/// `state.cpu` or translation staging, returning [`exec::REPLY_PROMOTE_READY`] or [`exec::REPLY_PROMOTE_DECLINED`].
+fn promote_translation(
+    area: Area,
+    compiler: &mut Compiler,
+    state: &State,
+    hook: &mut impl Hook,
+) -> Result<u64> {
+    let req: exec::PromoteRequest = area.read_record(exec::STAGING_OFFSET);
+    let page_off = (req.rip & 4095) as usize;
+    if req.bytes_len == 0
+        || req.bytes_len > 4096
+        || page_off + req.bytes_len as usize > 4096
+        || req.source_gpa == u64::MAX
+        || !req.source_gpa.is_multiple_of(4096)
+        || exec::context_bits32(req.context)
+    {
+        return Err(format!("malformed REQUEST_PROMOTE for {:#x}", req.rip));
+    }
+    if req.context != state.cpu.code_context() {
+        return Ok(exec::REPLY_PROMOTE_DECLINED);
+    }
+    let mut limit: Option<u64> = None;
+    if state.cpu.dr[5] & 0xff != 0 {
+        for b in state.cpu.code_breakpoints() {
+            if b == req.rip {
+                return Ok(exec::REPLY_PROMOTE_DECLINED);
+            }
+            if b > req.rip {
+                limit = Some(limit.map_or(b, |m| m.min(b)));
+            }
+        }
+    }
+    let max_bytes = req.bytes_len as usize;
+    let bytes_len = limit.map_or(max_bytes, |lim| {
+        lim.saturating_sub(req.rip).min(max_bytes as u64) as usize
+    });
+    if bytes_len == 0 {
+        return Ok(exec::REPLY_PROMOTE_DECLINED);
+    }
+
+    compiler.sse_gated = sse_gated(&state.cpu);
+    compiler.avx_gated = avx_gated(&state.cpu);
+    compiler.set_x87(&state.cpu);
+    compiler.x87_guess = 0;
+    compiler.alignment_gated = state.cpu.bit_tests_cut();
+    compiler.bits32 = state.cpu.code_mode() == Some(exec::CodeMode::Compat32);
+    if compiler.bits32 {
+        return Ok(exec::REPLY_PROMOTE_DECLINED);
+    }
+    compiler.null_segments = exec::NULL_SREGS.map(|r| state.cpu.null_segment(r));
+    compiler.limited_segments = exec::LIMITED_SREGS.map(|r| state.cpu.limited_segment(r));
+    compiler.cpl0 = state.cpu.cpl == 0 && !compiler.bits32;
+    compiler.cpl3 = state.cpu.cpl == 3;
+    compiler.tsc = (compiler.cpl0
+        || (compiler.cpl3 && !compiler.bits32 && state.cpu.cr4 & exec::CR4_TSD == 0))
+        && crate::clock::frequency() == 24_000_000;
+    compiler.runtime_code = compiler.cpl3
+        && !compiler.bits32
+        && compiler.disk.is_some()
+        && runtime_code(area, req.rip, bytes_len as u64);
+    compiler.bulk = !compiler.alignment_gated;
+    compiler.push_run = state.cpu.stack_traps < exec::STACK_TRAP_LIMIT;
+    compiler.note_gating(req.context)?;
+
+    let t0 = crate::clock::now();
+    let code = compiler.compile(&req.bytes[..bytes_len], req.rip, false, hook)?;
+    let compile_ticks = crate::clock::now().saturating_sub(t0);
+
+    let block = match code {
+        Code::Block(b)
+            if b.end_reason != natemu_abi::code_object::end_reason::END_OF_INPUT
+                && b.end_reason != natemu_abi::code_object::end_reason::UNSUPPORTED_FORM
+                && !b.sti_first =>
+        {
+            b
+        }
+        Code::Block(_) | Code::System(_) | Code::None(_) => {
+            return Ok(exec::REPLY_PROMOTE_DECLINED);
+        }
+    };
+    if block.guest_bytes == 0
+        || page_off + block.guest_bytes as usize > 4096
+        || exec::PROMOTE_OBJECT_OFFSET
+            .checked_add(block.object.len())
+            .is_none_or(|e| e > exec::STAGING_BYTES)
+    {
+        return Ok(exec::REPLY_PROMOTE_DECLINED);
+    }
+    let last = req.rip.wrapping_add(u64::from(block.guest_bytes) - 1) >> 12;
+    let template = limit.is_none()
+        && !compiler.guess_read
+        && !compiler.halved
+        && compiler.read < bytes_len
+        && req.rip.wrapping_add(compiler.read.max(1) as u64 - 1) >> 12 <= last;
+    if req.is_pic != 0 && !template {
+        return Ok(exec::REPLY_PROMOTE_DECLINED);
+    }
+
+    let mut links = [exec::LinkPoint::NONE; exec::MAX_LINK_POINTS];
+    links[..block.links.len()].copy_from_slice(&block.links);
+    let rep_exits = rep_exit_mask(&block);
+    let reply = exec::PromoteReply {
+        rip: req.rip,
+        context: req.context,
+        source_gpa: req.source_gpa,
+        page_gen: req.page_gen,
+        bytes_len: req.bytes_len,
+        relocatable: u32::from(template),
+        sti_first: u32::from(block.sti_first),
+        dispatch_exit: block.dispatch_exit.unwrap_or(0),
+        object_len: block.object.len() as u32,
+        rep_exits,
+        compile_ticks,
+        link_points: links,
+    };
+    area.write_record(exec::STAGING_OFFSET, reply);
+    area.copy(exec::STAGING_OFFSET + exec::PROMOTE_OBJECT_OFFSET, &block.object);
+    if let Some(objects) = &compiler.objects {
+        let source = &req.bytes[..(block.guest_bytes as usize).min(bytes_len)];
+        objects.served(
+            area.vcpu,
+            false,
+            req.rip,
+            [req.source_gpa, u64::MAX],
+            req.context,
+            &block.object,
+            source,
+        );
+    }
+    compiler.publish(template, req.context, req.rip, &block, rep_exits);
+    Ok(exec::REPLY_PROMOTE_READY)
 }
 
 #[cfg(test)]
@@ -14502,6 +14810,32 @@ mod tests {
         assert_eq!(with_store.memory.read_record::<u32>(gen0_off), 0);
         let ct0_after: cache::store::ChunkTable = with_store.memory.read_record(ct0_off);
         assert_eq!((ct0_after.epoch, ct0_after.count), (0, 0));
+
+        // `host_flush` clears `PromotionStore::{bytes, claims, samples}` while keeping `claim_seq` monotonic.
+        let promo_off = hdr_off + cache::store::PROMOTION_OFFSET as usize;
+        with_store
+            .memory
+            .write_record(promo_off + std::mem::offset_of!(cache::store::PromotionStore, bytes), 4096u64);
+        with_store
+            .memory
+            .write_record(promo_off + std::mem::offset_of!(cache::store::PromotionStore, claim_seq), 77u64);
+        let claims_off = promo_off + std::mem::offset_of!(cache::store::PromotionStore, claims);
+        for i in [0usize, 1, cache::store::PROMO_CLAIMS - 1] {
+            with_store.memory.write_record(claims_off + i * 8, 0x1000u64 + i as u64);
+        }
+        let samples_off = promo_off + std::mem::offset_of!(cache::store::PromotionStore, samples);
+        for i in [0usize, 5, cache::store::PROMO_SAMPLES - 1] {
+            with_store.memory.write_record(
+                samples_off + i * size_of::<cache::store::PromotionSample>(),
+                cache::store::PromotionSample { epoch: 1, packed: 0xdead_beef_0000_0001 },
+            );
+        }
+        with_store.host_flush();
+        let promo_after: cache::store::PromotionStore = with_store.memory.read_record(promo_off);
+        assert_eq!(promo_after.bytes, 0);
+        assert_eq!(promo_after.claim_seq, 77, "claim_seq must stay monotonic across host_flush");
+        assert!(promo_after.claims.iter().all(|&c| c == 0));
+        assert!(promo_after.samples.iter().all(|s| s.epoch == 0 && s.packed == 0));
     }
 
     #[test]
@@ -15116,5 +15450,173 @@ mod tests {
         write_blk(1, d);
         mem.write_record(code_backing(p_slot), b_word(p_slot, d.entry_at(0)));
         assert!(check_links(area).is_err(), "PIC slotted target without PIC flag rejected");
+
+        // Reject malformed DETACHED/SLOTTED records in `check_links`.
+        mem.write_record(code_backing(p_slot), exec::NOP);
+        mem.write_record(code_backing(a_slot), exec::NOP);
+        assert_eq!(check_links(area), Ok((2, 1)));
+        let compat32 = ((exec::CodeMode::Compat32 as u64) << 2) | 3;
+        for bad_d in [
+            cache::Block { flags: d.flags | cache::STEP, ..d },
+            cache::Block { flags: d.flags | cache::TAIL_FLAG, ..d },
+            cache::Block { flags: d.flags | cache::STI_FIRST, ..d },
+            cache::Block { flags: d.flags | cache::INTERPRETED, ..d },
+            cache::Block { spec: 1, ..d },
+            cache::Block { code_size: exec::ENTRY_OFFSET, ..d },
+            cache::Block { guest_bytes: 0, ..d },
+            cache::Block { source_gpa: [0x1000, 0x2000], ..d },
+            cache::Block { context: compat32, ..d },
+        ] {
+            write_blk(1, bad_d);
+            assert!(check_links(area).is_err(), "bad DETACHED flags/invariants should fail");
+        }
+        write_blk(1, d);
+        for bad_a in [
+            cache::Block { flags: a.flags & !cache::TIER0, ..a },
+            cache::Block { flags: a.flags | cache::STI_FIRST, ..a },
+            cache::Block { flags: a.flags | cache::STEP, ..a },
+            cache::Block { flags: a.flags | cache::TAIL_FLAG, ..a },
+            cache::Block { flags: a.flags | cache::INTERPRETED, ..a },
+            cache::Block { spec: 1, ..a },
+            cache::Block { guest_bytes: 0, ..a },
+            cache::Block { source_gpa: [0x1000, 0x2000], ..a },
+            cache::Block { context: compat32, ..a },
+        ] {
+            write_blk(0, bad_a);
+            assert!(check_links(area).is_err(), "bad SLOTTED flags/invariants should fail");
+        }
+    }
+
+    #[test]
+    fn promotion_k1_and_json_report_all_fields() {
+        let mut ctl: cache::Control = unsafe { core::mem::zeroed() };
+        let v0 = serde_json::to_value(K1::new(&ctl)).unwrap();
+        assert!(v0.get("promotion").is_none(), "empty promotion stats omitted from K1");
+
+        ctl.promotion_stats = cache::PromotionStats {
+            nominated: 10,
+            distinct_owners: 4,
+            forced_nominations: 1,
+            attempts: 9,
+            installed: 5,
+            placed_detached: 6,
+            detached_samples: 42,
+            stale_refused: 1,
+            unmapped_refused: 2,
+            split_gen_refused: 3,
+            unsupported_state_refused: 4,
+            claim_collisions: 5,
+            host_declined: 6,
+            pic_ineligible: 7,
+            pic_unproved: 8,
+            placement_excluded: 9,
+            branch_out_of_reach: 10,
+            budget_refused: 11,
+            oracle_refused: 12,
+            revalidation_failed: 13,
+            races: 14,
+            compile_ticks: 24_000,
+            committed_bytes: 4096,
+            abandoned_bytes: 512,
+            deferred_queued: 2,
+            deferred_expired: 1,
+            store_flushes: 3,
+        };
+        let v1 = serde_json::to_value(K1::new(&ctl)).unwrap();
+        let p = v1.get("promotion").expect("non-empty promotion stats included in K1");
+        let parsed: serde_json::Value = serde_json::from_str(&promotion_json(&ctl.promotion_stats)).unwrap();
+        assert_eq!(p, &parsed);
+        for key in [
+            "nominated",
+            "distinct_owners",
+            "forced_nominations",
+            "attempts",
+            "installed",
+            "placed_detached",
+            "detached_samples",
+            "stale_refused",
+            "unmapped_refused",
+            "split_gen_refused",
+            "unsupported_state_refused",
+            "claim_collisions",
+            "host_declined",
+            "pic_ineligible",
+            "pic_unproved",
+            "placement_excluded",
+            "branch_out_of_reach",
+            "budget_refused",
+            "oracle_refused",
+            "revalidation_failed",
+            "races",
+            "compile_us",
+            "compile_ticks",
+            "committed_bytes",
+            "abandoned_bytes",
+            "deferred_queued",
+            "deferred_expired",
+            "store_flushes",
+        ] {
+            assert!(p.get(key).is_some(), "missing promotion telemetry field {key}");
+        }
+        assert_eq!(p["detached_samples"], 42);
+        assert_eq!(p["compile_us"], ticks_ns(24_000) / 1000);
+        assert_eq!(p["store_flushes"], 3);
+    }
+
+    #[test]
+    fn promote_translation_validates_protocol_context_and_breakpoints() {
+        let store = cache::store::Layout::new(1, 2 << 20);
+        let ram = 2 << 20;
+        let store_off = exec::BACKING_BYTES;
+        let mem = Memory::with_size(store_off + store.backing_bytes() as usize + ram).unwrap();
+        let gram = unsafe { GuestRam::new(0, ram as u64, mem.0 as u64 + store_off as u64 + store.backing_bytes() as u64) };
+        let area = Area {
+            memory: &mem,
+            vcpu: 0,
+            vcpus: 1,
+            epoch: 0,
+            base: 0,
+            ram: gram,
+            store,
+            store_offset: store_off,
+            debug: crate::debug::Settings::defaults(),
+        };
+        let mut compiler = Compiler::with_features(Path::new("fexc"), u64::MAX, None);
+        let mut state: State = unsafe { core::mem::zeroed() };
+        state.cpu.cr0 = exec::CR0_PG | exec::CR0_PE;
+        state.cpu.efer = exec::EFER_LMA | exec::EFER_LME;
+        state.cpu.seg[exec::SREG_CS].attributes = exec::ATTR_L | exec::ATTR_P;
+        let ctx = state.cpu.code_context();
+
+        let base_req = exec::PromoteRequest {
+            rip: 0x40_1000,
+            context: ctx,
+            source_gpa: 0x5000,
+            page_gen: 1,
+            bytes_len: 4096,
+            is_pic: 0,
+            _pad: 0,
+            bytes: [0x90; 4096],
+        };
+        // Malformed protocol payloads return Err.
+        for bad in [
+            exec::PromoteRequest { bytes_len: 0, ..base_req },
+            exec::PromoteRequest { rip: 0x40_1800, bytes_len: 2049, ..base_req },
+            exec::PromoteRequest { source_gpa: u64::MAX, ..base_req },
+            exec::PromoteRequest { source_gpa: 0x5004, ..base_req },
+            exec::PromoteRequest { context: ((exec::CodeMode::Compat32 as u64) << 2) | 3, ..base_req },
+        ] {
+            area.write_record(exec::STAGING_OFFSET, bad);
+            assert!(promote_translation(area, &mut compiler, &state, &mut ()).is_err());
+        }
+        // Context mismatch declines cleanly without parking or erroring.
+        area.write_record(exec::STAGING_OFFSET, exec::PromoteRequest { context: ctx ^ (1 << 8), ..base_req });
+        assert_eq!(promote_translation(area, &mut compiler, &state, &mut ()).unwrap(), exec::REPLY_PROMOTE_DECLINED);
+
+        // Armed breakpoint at req.rip declines cleanly before hitting fexc.
+        state.cpu.dr[0] = base_req.rip;
+        state.cpu.dr[5] = 1;
+        area.write_record(exec::STAGING_OFFSET, base_req);
+        assert_eq!(promote_translation(area, &mut compiler, &state, &mut ()).unwrap(), exec::REPLY_PROMOTE_DECLINED);
     }
 }

@@ -562,6 +562,29 @@ pub(crate) fn block_ptr_by_id(id: u32) -> *mut Block {
     debug_assert!(id != 0 && off >= area::FIRST_RECORD_OFFSET && off < store_record_limit());
     (area::store::RECORDS_VA + off) as *mut Block
 }
+pub fn valid_store_record_id(id: u32) -> bool {
+    let off = u64::from(id) << 4;
+    id != 0
+        && u64::from(id) < (1u64 << natemu_abi::shared::RECORD_BITS)
+        && off >= area::FIRST_RECORD_OFFSET
+        && off.is_multiple_of(area::RECORD_ALIGN)
+        && off.saturating_add(size_of::<Block>() as u64) <= store_record_limit()
+}
+pub fn try_id_of(b: &Block) -> Option<u32> {
+    if b.flags & (STEP | TAIL_FLAG) != 0
+        || core::ptr::eq(b, step_block())
+        || core::ptr::eq(b, tail_block())
+    {
+        return None;
+    }
+    let addr = b as *const Block as u64;
+    let off = addr.checked_sub(area::store::RECORDS_VA)?;
+    if !off.is_multiple_of(area::RECORD_ALIGN) {
+        return None;
+    }
+    let id = (off >> 4) as u32;
+    valid_store_record_id(id).then_some(id)
+}
 pub fn block_by_id(id: u32) -> &'static Block {
     unsafe { &*block_ptr_by_id(id) }
 }
@@ -839,6 +862,8 @@ pub fn reset() {
         c.oracle_ids_used = 0;
         c.promotion_nomination = area::PromotionNomination::default();
         c.promotion_deferred = area::PromotionDeferred::default();
+        c.promotion_last_forced_epoch = 0;
+        c.promotion_last_forced_owner = 0;
         let clear_pc_hints = c.pc_hints[0] != 0 || had_store_work;
         c.pc_hints[0] = 0;
         (c.epoch, c.global_epoch) = (c.epoch.max(1), c.global_epoch.max(1));
@@ -5496,9 +5521,6 @@ pub fn queue_link(source_id: u32, target_id: u32, here: u64, to: u64, generation
 /// by generation, the armed count, the limits, `synced`). An entry of another flush generation is dropped (its ids
 /// are that epoch's), as is one tried [`area::LINK_QUEUE_TRIES`] times. The words linked.
 pub fn drain_links(generation: u64) -> u64 {
-    if control().promotion_deferred.active != 0 {
-        drain_deferred_promotions();
-    }
     if control().link_queue.iter().all(|e| e[0] == 0) {
         return 0;
     }
@@ -6736,6 +6758,182 @@ pub fn release_promotion(token: u64, expected_epoch: u64) {
     }
 }
 
+/// Checks whether `owner` is a live, ready, unpatched `SLOTTED | TIER0` record eligible for detached promotion.
+pub fn eligible_slotted_owner_id(owner: &Block) -> Option<u32> {
+    let id = try_id_of(owner)?;
+    if is_dead(owner)
+        || state_acquire(owner) & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
+        || owner.flags
+            & (SLOTTED | TIER0 | DETACHED | INSTANCE | SYSTEM | STEP | TAIL_FLAG | STI_FIRST | area::INTERPRETED)
+            != SLOTTED | TIER0
+        || owner.hot_size != 0
+        || owner.spec != 0
+        || owner.source_gpa[0] == u64::MAX
+        || owner.source_gpa[1] != u64::MAX
+        || bits32(owner.context)
+        || owner.code_size < natemu_abi::execution::ENTRY_OFFSET + 4
+        || owner.guest_bytes == 0
+        || owner.rip >> 12 != owner.rip.wrapping_add(u64::from(owner.guest_bytes) - 1) >> 12
+        || word(u64::from(owner.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET))
+            != natemu_abi::execution::NOP
+    {
+        return None;
+    }
+    Some(id)
+}
+
+/// Non-speculatively finds an eligible, ready, unpatched `SLOTTED | TIER0` owner for `(rip, context, gpa0)` in the store.
+pub fn find_slotted_tier0_owner(rip: u64, context: u64, gpa0: u64) -> Option<(u32, bool)> {
+    let latch = gen_wrapped();
+    let mut mapped = |snap: &BlockSnapshot| {
+        if spec_admits(snap.spec, snap.rip) && snap.paddr == gpa0 && snap.paddr2 == u64::MAX {
+            Mapped::Yes(0)
+        } else {
+            Mapped::No
+        }
+    };
+    if let Ok((Some((id, _)), _)) = crate::cache_s1::find_executable(
+        &shared_table(),
+        block_by_id,
+        rip,
+        gpa0,
+        context,
+        page_gens(),
+        &|| latch,
+        &mut mapped,
+    ) {
+        let owner = code_of(block_by_id(id));
+        if let Some(oid) = eligible_slotted_owner_id(owner) {
+            let is_pic = owner.flags & PIC != 0;
+            let owner_rip_ok = if is_pic {
+                ((owner.rip ^ rip) & ((1 << 63) | 0xfff)) == 0
+            } else {
+                owner.rip == rip
+            };
+            if owner_rip_ok && owner.context == context && owner.source_gpa == [gpa0, u64::MAX] {
+                return Some((oid, is_pic));
+            }
+        }
+    }
+    if control().pic != 0 && !bits32(context) {
+        let hint_id = Some(unsafe { hint(gpa0, rip, context).read() }).filter(|&id| valid_store_record_id(id));
+        let (id, _) = crate::cache_s1::find_template(
+            &shared_table(),
+            block_by_id,
+            rip,
+            gpa0,
+            context,
+            control().pic,
+            page_gens(),
+            &gen_wrapped,
+            &mut |_| crate::cache_s1::MappedPage::No,
+            hint_id,
+        );
+        if let Some(id) = id {
+            let owner = code_of(block_by_id(id));
+            if let Some(oid) = eligible_slotted_owner_id(owner)
+                && owner.flags & PIC != 0
+                && ((owner.rip ^ rip) & ((1 << 63) | 0xfff)) == 0
+                && owner.context == context
+                && owner.source_gpa == [gpa0, u64::MAX]
+            {
+                return Some((oid, true));
+            }
+        }
+    }
+    None
+}
+
+/// Aggregates a sample hit for `(owner_id, epoch)` in `PromotionStore::samples` and captures a nomination
+/// into `Control::promotion_nomination` on threshold crossing. Returns `true` when this call sets a nomination.
+pub fn record_sample_nomination(
+    owner_id: u32,
+    epoch: u64,
+    rip: u64,
+    context: u64,
+    is_pic: bool,
+) -> bool {
+    if !valid_store_record_id(owner_id) || epoch == 0 || store_epoch() != epoch {
+        return false;
+    }
+    let slot = store::promo_sample_slot(owner_id);
+    let ps = promo_store();
+    let epoch_atom = unsafe { AtomicU64::from_ptr(&raw mut (*ps).samples[slot].epoch) };
+    let packed_atom = unsafe { AtomicU64::from_ptr(&raw mut (*ps).samples[slot].packed) };
+    let mut se = epoch_atom.load(Acquire);
+    if se == 0 {
+        match epoch_atom.compare_exchange(0, epoch, SeqCst, Acquire) {
+            Ok(_) => se = epoch,
+            Err(now) => se = now,
+        }
+    }
+    if se != epoch {
+        return false;
+    }
+    let threshold = control().promotion_threshold.max(1);
+    let mut cur = packed_atom.load(Acquire);
+    let (newly_claimed_owner, trigger) = loop {
+        if store_epoch() != epoch || epoch_atom.load(Acquire) != epoch {
+            return false;
+        }
+        let cur_owner = (cur & store::PROMO_SAMPLE_OWNER_MASK) as u32;
+        let cur_count = (cur & store::PROMO_SAMPLE_COUNT_MASK) >> store::PROMO_SAMPLE_COUNT_SHIFT;
+        let already_nominated = cur & store::PROMO_SAMPLE_NOMINATED != 0;
+        let (next, became_owner, should_nominate) = if cur == 0 {
+            let nom = 1 >= threshold;
+            let mut v = u64::from(owner_id) | (1u64 << store::PROMO_SAMPLE_COUNT_SHIFT);
+            if nom && control().promotion_nomination.valid == 0 {
+                v |= store::PROMO_SAMPLE_NOMINATED;
+            }
+            (v, true, nom)
+        } else if cur_owner == owner_id {
+            if already_nominated {
+                return false;
+            }
+            let new_count = cur_count
+                .saturating_add(1)
+                .min(store::PROMO_SAMPLE_MAX_COUNT);
+            let nom = new_count >= threshold;
+            let mut v = u64::from(owner_id) | (new_count << store::PROMO_SAMPLE_COUNT_SHIFT);
+            if nom && control().promotion_nomination.valid == 0 {
+                v |= store::PROMO_SAMPLE_NOMINATED;
+            }
+            (v, false, nom)
+        } else {
+            return false;
+        };
+        match packed_atom.compare_exchange(cur, next, SeqCst, Acquire) {
+            Ok(_) => break (became_owner, should_nominate),
+            Err(now) => cur = now,
+        }
+    };
+    let c = control();
+    if newly_claimed_owner {
+        c.promotion_stats.distinct_owners += 1;
+    }
+    if trigger && c.promotion_nomination.valid == 0 {
+        c.promotion_nomination = area::PromotionNomination {
+            valid: 1,
+            store_epoch: epoch,
+            rip,
+            context,
+            owner_id,
+            is_pic: u32::from(is_pic),
+        };
+        c.promotion_stats.nominated += 1;
+        return true;
+    }
+    false
+}
+
+pub fn promotion_claim_matches_epoch(owner_id: u32, token: u64, expected_epoch: u64) -> bool {
+    promotion_claim_matches(owner_id, token, expected_epoch)
+}
+
+pub fn promo_store_bytes() -> u64 {
+    unsafe { AtomicU64::from_ptr(&raw mut (*promo_store()).bytes) }.load(SeqCst)
+}
+
 fn promotion_claim_matches(owner_id: u32, token: u64, expected_epoch: u64) -> bool {
     if token == 0 || store_epoch() != expected_epoch {
         return false;
@@ -6777,25 +6975,36 @@ pub fn place_detached(
     links_slice: &[LinkPoint],
     relocs_slice: &[u32],
     dispatch_exit: u32,
+    rep_exits: u32,
     guest_bytes: u32,
     context: u64,
     source_gpa: [u64; 2],
     fetch_gen: [u32; 2],
     is_pic: bool,
+    is_tier0: bool,
     sti_first: bool,
     spec: u32,
     drain_epoch: &mut impl FnMut() -> u64,
 ) -> DetachedOutcome {
-    if store_epoch() != placed_epoch || control().promotion < store::PROMOTION_IDENTICAL {
+    if store_epoch() != placed_epoch {
         return DetachedOutcome::Flushed;
     }
+    if control().promotion < store::PROMOTION_IDENTICAL {
+        control().promotion_stats.placement_excluded += 1;
+        return DetachedOutcome::Refused;
+    }
+    if code_bytes.len() > area::MAX_BLOCK_BYTES || !code_bytes.len().is_multiple_of(4) {
+        control().promotion_stats.placement_excluded += 1;
+        return DetachedOutcome::Refused;
+    }
     let size = code_bytes.len() as u32;
-    if code_bytes.len() > u32::MAX as usize
+    if guest_bytes == 0
         || size < natemu_abi::execution::ENTRY_OFFSET + 4
         || links_slice.len() > MAX_LINK_POINTS
         || bits32(context)
+        || source_gpa[0] == u64::MAX
         || source_gpa[1] != u64::MAX
-        || rip >> 12 != rip.wrapping_add(u64::from(guest_bytes).max(1) - 1) >> 12
+        || rip >> 12 != rip.wrapping_add(u64::from(guest_bytes) - 1) >> 12
         || spec != 0
         || sti_first
         || sites_slice.iter().any(|s| {
@@ -6814,7 +7023,17 @@ pub fn place_detached(
             .get(i..i + 4)
             .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     };
-    if natemu_abi::execution::run_test_info(word_in, u64::from(size)).is_some() {
+    if natemu_abi::execution::run_test_info(word_in, u64::from(size)).is_some()
+        || (dispatch_exit != 0
+            && (!dispatch_exit.is_multiple_of(4)
+                || dispatch_exit < natemu_abi::execution::ENTRY_OFFSET
+                || u64::from(dispatch_exit) + 4 > u64::from(size)
+                || word_in(u64::from(dispatch_exit)) != natemu_abi::execution::DISPATCH_PLACEHOLDER))
+    {
+        control().promotion_stats.placement_excluded += 1;
+        return DetachedOutcome::Refused;
+    }
+    if !valid_store_record_id(owner_id) {
         control().promotion_stats.placement_excluded += 1;
         return DetachedOutcome::Refused;
     }
@@ -6822,15 +7041,32 @@ pub fn place_detached(
     if !promotion_claim_matches(owner_id, token, placed_epoch)
         || is_dead(owner)
         || state_acquire(owner) & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
-        || owner.flags & (SLOTTED | DETACHED | INSTANCE | SYSTEM | STEP | TAIL_FLAG) != SLOTTED
-        || ((owner.flags & PIC != 0) != is_pic)
-        || owner.context != context
+    {
+        return DetachedOutcome::Stale;
+    }
+    let owner_rip_ok = if is_pic {
+        ((owner.rip ^ rip) & ((1 << 63) | 0xfff)) == 0
+    } else {
+        owner.rip == rip
+    };
+    if owner.flags
+        & (SLOTTED | TIER0 | DETACHED | INSTANCE | SYSTEM | STEP | TAIL_FLAG | STI_FIRST | area::INTERPRETED)
+        != SLOTTED | TIER0
+        || owner.hot_size != 0
+        || owner.spec != 0
+        || owner.code_size < natemu_abi::execution::ENTRY_OFFSET + 4
+        || owner.guest_bytes == 0
         || owner.source_gpa != source_gpa
-        || owner.page_generations
-            != [
-                fetch_gen[0],
-                if source_gpa[1] == u64::MAX { 0 } else { fetch_gen[1] },
-            ]
+        || bits32(owner.context)
+        || owner.context != context
+        || owner.rip >> 12 != owner.rip.wrapping_add(u64::from(owner.guest_bytes) - 1) >> 12
+        || (owner.flags & PIC != 0) != is_pic
+        || !owner_rip_ok
+    {
+        control().promotion_stats.placement_excluded += 1;
+        return DetachedOutcome::Refused;
+    }
+    if owner.page_generations != [fetch_gen[0], 0]
         || word(u64::from(owner.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET))
             != natemu_abi::execution::NOP
     {
@@ -6839,7 +7075,7 @@ pub fn place_detached(
     let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
     links[..links_slice.len()].copy_from_slice(links_slice);
     if is_pic && pic::eligible(code_bytes, relocs_slice, &links, rip, false).is_err() {
-        control().promotion_stats.placement_excluded += 1;
+        control().promotion_stats.pic_ineligible += 1;
         return DetachedOutcome::Refused;
     }
     let c = control();
@@ -6878,12 +7114,10 @@ pub fn place_detached(
             return DetachedOutcome::Refused;
         }
         Err(crate::cache_s1::DetachedRefuse::OracleExhausted) => {
-            control().promotion_stats.placement_excluded += 1;
             control().promotion_stats.oracle_refused += 1;
             return DetachedOutcome::Refused;
         }
         Err(crate::cache_s1::DetachedRefuse::BudgetExhausted) => {
-            control().promotion_stats.placement_excluded += 1;
             control().promotion_stats.budget_refused += 1;
             return DetachedOutcome::Refused;
         }
@@ -6898,7 +7132,7 @@ pub fn place_detached(
         copy_record(at.as_mut_ptr(), code_bytes.as_ptr(), size as usize);
         if is_pic {
             if pic::rewrite(at, relocs_slice, &mut links, rip, false).is_err() {
-                control().promotion_stats.placement_excluded += 1;
+                control().promotion_stats.pic_ineligible += 1;
                 return DetachedOutcome::Refused;
             }
             relocate(layout.code, u64::from(dispatch_exit), dispatcher_for(context));
@@ -6919,7 +7153,7 @@ pub fn place_detached(
                 dispatch_exit,
                 false,
             ) {
-                control().promotion_stats.placement_excluded += 1;
+                control().promotion_stats.pic_unproved += 1;
                 return DetachedOutcome::Refused;
             }
         } else {
@@ -6948,9 +7182,9 @@ pub fn place_detached(
         sites_count: sites_slice.len() as u32,
         guest_bytes,
         owner: vcpu() as u32,
-        flags: DETACHED | if is_pic { PIC } else { 0 },
+        flags: DETACHED | if is_pic { PIC } else { 0 } | if is_tier0 { TIER0 } else { 0 },
         dispatch_exit,
-        rep_exits: 0,
+        rep_exits,
         links,
         shared: 0,
         hot: layout.next_seg.hot_used as u32,
@@ -6971,11 +7205,16 @@ pub fn place_detached(
             copy_record(at.add(1).cast(), sites_slice.as_ptr().cast(), sites_bytes);
         }
     }
+    let budget_race_refused = core::cell::Cell::new(false);
     let owner_ok = || {
         let owner = block_by_id(owner_id);
         let owner_live = !is_dead(owner)
             && state_acquire(owner) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
-            && owner.flags & (SLOTTED | DETACHED) == SLOTTED
+            && owner.flags
+                & (SLOTTED | TIER0 | DETACHED | INSTANCE | SYSTEM | STEP | TAIL_FLAG | STI_FIRST | area::INTERPRETED)
+                == SLOTTED | TIER0
+            && owner.hot_size == 0
+            && owner.spec == 0
             && gens_live(owner)
             && owner.source_gpa.iter().all(|&g| g == u64::MAX || marked(g))
             && word(owner_slot_at) == natemu_abi::execution::NOP;
@@ -6983,8 +7222,8 @@ pub fn place_detached(
             return false;
         }
         if !try_reserve_promotion_budget(layout.promo_bytes) {
-            control().promotion_stats.placement_excluded += 1;
             control().promotion_stats.budget_refused += 1;
+            budget_race_refused.set(true);
             return false;
         }
         true
@@ -7026,6 +7265,7 @@ pub fn place_detached(
             promo_bytes: layout.promo_bytes,
         },
         Err(PublishOutcome::Flushed) => DetachedOutcome::Flushed,
+        Err(_) if budget_race_refused.get() => DetachedOutcome::Refused,
         Err(_) => DetachedOutcome::Stale,
     }
 }
@@ -7153,8 +7393,8 @@ pub fn install_or_defer_promotion(
             active: 1,
             store_epoch: placed_epoch,
             token,
-            tries: 1,
-            deadline: stamp_now().wrapping_add(area::SYNCED_STUCK_TICKS),
+            tries: 0,
+            queued_at: stamp_now(),
             detached_bytes,
             owner_id,
             detached_id,
@@ -7176,7 +7416,14 @@ pub fn drain_deferred_promotions() {
     if d.store_epoch != store_epoch() {
         return;
     }
-    match try_commit_promotion(
+    if d.tries >= area::LINK_QUEUE_TRIES || stamp_now().wrapping_sub(d.queued_at) >= area::SYNCED_STUCK_TICKS {
+        let c = control();
+        c.promotion_stats.deferred_expired += 1;
+        c.promotion_stats.abandoned_bytes += d.detached_bytes;
+        release_promotion(d.token, d.store_epoch);
+        return;
+    }
+    if let PromoCommit::Deferred = try_commit_promotion(
         d.owner_id,
         d.detached_id,
         d.store_epoch,
@@ -7184,20 +7431,18 @@ pub fn drain_deferred_promotions() {
         d.branch_word,
         d.detached_bytes,
     ) {
-        PromoCommit::Deferred => {
-            if d.tries + 1 < area::LINK_QUEUE_TRIES && stamp_now() < d.deadline {
-                control().promotion_deferred = area::PromotionDeferred {
-                    active: 1,
-                    tries: d.tries + 1,
-                    ..d
-                };
-            } else {
-                let c = control();
-                c.promotion_stats.deferred_expired += 1;
-                c.promotion_stats.abandoned_bytes += d.detached_bytes;
-                release_promotion(d.token, d.store_epoch);
-            }
+        let next_tries = d.tries + 1;
+        if next_tries < area::LINK_QUEUE_TRIES && stamp_now().wrapping_sub(d.queued_at) < area::SYNCED_STUCK_TICKS {
+            control().promotion_deferred = area::PromotionDeferred {
+                active: 1,
+                tries: next_tries,
+                ..d
+            };
+        } else {
+            let c = control();
+            c.promotion_stats.deferred_expired += 1;
+            c.promotion_stats.abandoned_bytes += d.detached_bytes;
+            release_promotion(d.token, d.store_epoch);
         }
-        _ => {}
     }
 }

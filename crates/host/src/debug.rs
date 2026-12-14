@@ -280,6 +280,12 @@ words!(
     Identical = "identical" => cache::store::PROMOTION_IDENTICAL,
     Fexc = "fexc" => cache::store::PROMOTION_FEXC,
 });
+impl Promotion {
+    /// Whether this promotion mode requires periodic sample bells (`identical` and `fexc`, not `off` or `slot`).
+    pub fn needs_bells(self) -> bool {
+        matches!(self, Promotion::Identical | Promotion::Fexc)
+    }
+}
 words!(
     /// `debug.translation.pic` (`user64`: 32-bit code not shared, copied).
     Pic, "off, user, user64 or all", {

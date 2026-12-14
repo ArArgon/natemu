@@ -1396,10 +1396,23 @@ impl Prepared {
         crate::perf::mark("run");
         let (backing, vcpus) = (&self.backing, self.backing.n);
         let mut machine = backing.machine(&self.mapped)?;
-        // EL0 sampler: the sample bells, and each one's INTID in its vCPU's head before any vCPU exists.
-        if let Some(s) = &self.sampler {
+        // Shared sample bells (`--profile` and/or `identical`/`fexc` promotion): allocate one bell per vCPU,
+        // store its INTID into `cache::Control::bell_intid` before any vCPU runs, and initialize sampler if enabled.
+        let need_bells = self.sampler.is_some() || backing.debug.translation.promotion.needs_bells();
+        if need_bells {
             machine.bells()?;
-            s.begin(&backing.blocks(), |v| machine.bell_intid(v));
+            let bell_off = exec::cache::LOOKUP_OFFSET
+                + exec::cache::CONTROL
+                + std::mem::offset_of!(exec::cache::Control, bell_intid);
+            for v in 0..vcpus {
+                backing
+                    .vcpu(v)
+                    .write_record(bell_off, u64::from(machine.bell_intid(v)));
+            }
+            if let Some(s) = &self.sampler {
+                s.set_promotion_bells(backing.debug.translation.promotion.needs_bells());
+                s.begin(&backing.blocks(), |v| machine.bell_intid(v));
+            }
         }
         let machine = machine;
         self.irqs.attach(machine.doorbell());
@@ -1588,12 +1601,15 @@ impl Prepared {
                 }
             }
             let off = Off([&sampling, &sampler_done]);
-            // EL0 sampler: the ringing thread and the drain (`crate::sampler`).
+            // Shared sample bell thread (`--profile` or `identical`/`fexc` promotion), plus sample drain if `--profile`.
             if let Some(s) = &self.sampler {
                 let (blocks, bell, done) = (backing.blocks(), machine.bell(), &sampler_done);
                 scope.spawn(move || s.ring(&blocks, bell, done));
                 let blocks = backing.blocks();
                 scope.spawn(move || s.drain_until(&blocks, done));
+            } else if backing.debug.translation.promotion.needs_bells() {
+                let (blocks, bell, done) = (backing.blocks(), machine.bell(), &sampler_done);
+                scope.spawn(move || crate::sampler::ring_promotion(&blocks, bell, done, vcpus));
             }
             if sampling.load(SeqCst) {
                 let (blocks, sampling) = (backing.blocks(), &sampling);
@@ -1683,6 +1699,7 @@ impl Prepared {
                 // U6: the unified store's counters of this vCPU as the K1 report names them, for the guest benchmarks'
                 // records (`tools/bench/run.py` sums them over the vCPUs).
                 eprintln!("natemu-unified vcpu {v} {}", crate::execution::unified_json(&c.unified));
+                eprintln!("natemu-promotion vcpu {v} {}", crate::execution::promotion_json(&c.promotion_stats));
             }
         }
         if let Some(e) = supervision.error {

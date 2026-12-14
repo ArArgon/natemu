@@ -50,7 +50,16 @@ use core::sync::atomic::{AtomicU64, Ordering::{Acquire, Release}};
 
 /// [`Head::magic`] once a sampling resident has started: the host rings only a vCPU whose head says so.
 pub const MAGIC: u64 = u64::from_le_bytes(*b"EL0SAMPL");
-pub const RECORD_BYTES: usize = 32;
+pub const RECORD_BYTES: usize = 48;
+/// Code-class values recorded in [`Sample::code_class`] (version 3).
+pub const CLASS_UNKNOWN: u8 = 0;
+pub const CLASS_TIER0: u8 = 1;
+pub const CLASS_FEXC: u8 = 2;
+pub const CLASS_PIC: u8 = 3;
+pub const CLASS_SPLIT: u8 = 4;
+pub const CLASS_STEP: u8 = 5;
+pub const CLASS_TAIL: u8 = 6;
+pub const DETACHED_BIT: u8 = 1;
 /// The ring's records start at this offset in the study part, after the head's page.
 pub const RING: usize = 4096;
 /// 1 MiB of records: 8 s at 4 kHz; the host drains every 250 ms.
@@ -231,11 +240,19 @@ pub struct Sample {
     /// [`EL0`]: ticks from the last resume to the interrupt; [`RESIDENT`], [`EL0_UNKNOWN`]: from the ring to the interrupt
     /// (saturated).
     pub since: u32,
+    /// Version 3 explicit store record ID (`0` when outside/step/tail/v1-v2).
+    pub block_id: u32,
+    /// Version 3 code class (`CLASS_*`).
+    pub code_class: u8,
+    /// Version 3 detached status (`1` for `DETACHED` promoted bodies, else `0`).
+    pub detached: u8,
+    /// Version 3 full 64-bit `store_epoch` (`0` for v1/v2).
+    pub store_epoch: u64,
 }
 pub const CONTEXT_BITS: u32 = 40;
 const RIP_BITS: u32 = 48;
 impl Sample {
-    pub const fn encode(&self) -> [u64; 4] {
+    pub const fn encode(&self) -> [u64; 6] {
         [
             self.time,
             self.rip & ((1 << RIP_BITS) - 1) | (self.flushes as u64 & 0xfff) << 48 | (self.flags as u64 & 0xf) << 60,
@@ -244,9 +261,11 @@ impl Sample {
                 | (self.place as u64 & 0xf) << 56
                 | (self.kind as u64 & 0xf) << 60,
             self.frame as u64 | (self.since as u64) << 32,
+            self.block_id as u64 | (self.code_class as u64) << 32 | ((self.detached as u64) & 1) << 40,
+            self.store_epoch,
         ]
     }
-    pub const fn decode(w: [u64; 4]) -> Self {
+    pub const fn decode(w: [u64; 6]) -> Self {
         Sample {
             time: w[0],
             rip: ((w[1] << (64 - RIP_BITS)) as i64 >> (64 - RIP_BITS)) as u64,
@@ -258,7 +277,14 @@ impl Sample {
             kind: (w[2] >> 60) as u8,
             frame: w[3] as u32,
             since: (w[3] >> 32) as u32,
+            block_id: w[4] as u32,
+            code_class: (w[4] >> 32) as u8,
+            detached: ((w[4] >> 40) & 1) as u8,
+            store_epoch: w[5],
         }
+    }
+    pub const fn decode_v2(w: [u64; 4]) -> Self {
+        Self::decode([w[0], w[1], w[2], w[3], 0, 0])
     }
 }
 /// A host record (kinds [`HALTED`] and up), decoded.
@@ -273,15 +299,17 @@ pub struct HostRecord {
     pub value4: u32,
 }
 impl HostRecord {
-    pub const fn encode(&self) -> [u64; 4] {
+    pub const fn encode(&self) -> [u64; 6] {
         [
             self.time,
             self.value1,
             self.value2 & ((1 << 56) - 1) | (self.kind as u64 & 0xf) << 60,
             self.value3 as u64 | (self.value4 as u64) << 32,
+            0,
+            0,
         ]
     }
-    pub const fn decode(w: [u64; 4]) -> Self {
+    pub const fn decode(w: [u64; 6]) -> Self {
         HostRecord {
             kind: (w[2] >> 60) as u8,
             time: w[0],
@@ -293,10 +321,10 @@ impl HostRecord {
     }
 }
 /// The kind of any record (bits 60-63 of word 2).
-pub const fn kind(w: &[u64; 4]) -> u8 {
+pub const fn kind(w: &[u64; 6]) -> u8 {
     (w[2] >> 60) as u8
 }
-pub fn to_bytes(w: &[u64; 4]) -> [u8; RECORD_BYTES] {
+pub fn to_bytes(w: &[u64; 6]) -> [u8; RECORD_BYTES] {
     let mut b = [0; RECORD_BYTES];
     for (k, x) in w.iter().enumerate() {
         b[8 * k..8 * k + 8].copy_from_slice(&x.to_le_bytes());
@@ -306,12 +334,18 @@ pub fn to_bytes(w: &[u64; 4]) -> [u8; RECORD_BYTES] {
 
 pub const FILE_MAGIC: u64 = u64::from_le_bytes(*b"NATEMUSA");
 pub const OBJECTS_MAGIC: u64 = u64::from_le_bytes(*b"NATEMUOB");
-/// 2: the resident writes [`EL0_UNKNOWN`] and [`OLD`] (version 1 counted every sample rung before the last resume
-/// [`RESIDENT`]); the layout is unchanged.
-pub const VERSION: u64 = 2;
+/// 3: 48-byte records adding `block_id`, `code_class`, `detached`, and full 64-bit `store_epoch`.
+pub const VERSION: u64 = 3;
 /// The samples file's first record.
-pub const fn file_header(frequency: u64, vcpus: u32, interval_us: u32) -> [u64; 4] {
-    [FILE_MAGIC, VERSION | (RECORD_BYTES as u64) << 32, frequency, vcpus as u64 | (interval_us as u64) << 32]
+pub const fn file_header(frequency: u64, vcpus: u32, interval_us: u32) -> [u64; 6] {
+    [
+        FILE_MAGIC,
+        VERSION | (RECORD_BYTES as u64) << 32,
+        frequency,
+        vcpus as u64 | (interval_us as u64) << 32,
+        0,
+        0,
+    ]
 }
 
 /// An objects-file record's header, then the object's bytes, the guest bytes and padding to a multiple of 8.
@@ -414,6 +448,9 @@ pub struct BlockView {
     pub frame: u64,
     /// The PC's native offset in its whole code (from its code's first byte: -4 is a PIC block's full entry).
     pub offset: i64,
+    pub id: u32,
+    pub class: u8,
+    pub detached: bool,
     pub hot: bool,
     pub step: bool,
     pub dead: bool,
@@ -428,6 +465,10 @@ pub trait Places {
     fn target(&self, rip: u64, context: u64) -> Option<u64>;
     /// [`BEFORE`] bytes of guest RAM at `gpa` (false: not RAM).
     fn read(&self, gpa: u64, out: &mut [u8; BEFORE]) -> bool;
+    /// Current 64-bit store epoch.
+    fn store_epoch(&self) -> u64 {
+        0
+    }
 }
 /// The vCPU's last stretches of generated code ([`Head::trips`], [`HEAD_STRETCHES`]), as a bell reads them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -550,6 +591,8 @@ pub fn record(rung: u64, st: &Stretches, t0: u64, flushes: u64, elr: u64, x0: u6
         BLOCK
     };
     (s.rip, s.context, s.frame) = (b.rip, b.context, (b.frame >> 12) as u32);
+    (s.block_id, s.code_class, s.detached, s.store_epoch) =
+        (b.id, b.class, u8::from(b.detached), p.store_epoch());
     let (at, far) = at(b.offset);
     s.at = at;
     s.flags = far | if b.hot { HOT } else { 0 } | if b.dead { DEAD } else { 0 };
@@ -645,7 +688,7 @@ impl Ring {
         unsafe { self.base.add(RING + (k % CAPACITY as u64) as usize * RECORD_BYTES).cast() }
     }
     /// The writer: stores `r` unless the ring is full (then counts it in `lost`). Whether it was stored.
-    pub fn push(&self, r: [u64; 4]) -> bool {
+    pub fn push(&self, r: [u64; 6]) -> bool {
         let w = self.word(HEAD_WRITE).load(core::sync::atomic::Ordering::Relaxed);
         if w.wrapping_sub(self.word(HEAD_READ).load(Acquire)) >= CAPACITY as u64 {
             let lost = self.word(HEAD_LOST);
@@ -661,7 +704,7 @@ impl Ring {
         true
     }
     /// The reader: every record written since the last drain, in order, to `each`; how many.
-    pub fn drain(&self, mut each: impl FnMut([u64; 4])) -> u64 {
+    pub fn drain(&self, mut each: impl FnMut([u64; 6])) -> u64 {
         let (r, w) = (self.word(HEAD_READ).load(core::sync::atomic::Ordering::Relaxed), self.word(HEAD_WRITE).load(Acquire));
         for k in r..w {
             let p = self.slot(k);
@@ -1023,11 +1066,17 @@ mod tests {
             kind: EL0,
             frame: 0x89ab_cdef,
             since: 77,
+            block_id: 0x1234_5678,
+            code_class: CLASS_PIC,
+            detached: 1,
+            store_epoch: 0xfeed_face_cafe_beef,
         };
         let w = s.encode();
         assert_eq!(Sample::decode(w), s);
         assert_eq!(kind(&w), EL0);
         assert_eq!(to_bytes(&w)[23] >> 4, EL0, "the kind is the top nibble of byte 23");
+        let v2 = Sample::decode_v2([w[0], w[1], w[2], w[3]]);
+        assert_eq!((v2.block_id, v2.code_class, v2.detached, v2.store_epoch), (0, CLASS_UNKNOWN, 0, 0));
         // A user RIP stays positive; flushes keep their low 12 bits only.
         let u = Sample { rip: 0x7fff_ffff_f000, flushes: 0x1fff & 0xfff, ..s };
         assert_eq!(Sample::decode(u.encode()).rip, 0x7fff_ffff_f000);
@@ -1045,7 +1094,7 @@ mod tests {
     fn the_ring_wraps_and_counts_what_it_loses() {
         let mut memory = std::vec![0u64; BYTES / 8];
         let ring = unsafe { Ring::at(memory.as_mut_ptr().cast()) };
-        let rec = |k: u64| [k, k + 1, k + 2, k + 3];
+        let rec = |k: u64| [k, k + 1, k + 2, k + 3, k + 4, k + 5];
         let mut got = Vec::new();
         // Three quarters, drained; then the rest of a lap and more: the slots wrap.
         for k in 0..(3 * CAPACITY / 4) as u64 {

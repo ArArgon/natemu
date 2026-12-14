@@ -862,7 +862,7 @@ pub mod cache {
             /// Monotonic claim token sequence (`(seq << RECORD_BITS) | owner_id`, seq >= 1).
             pub claim_seq: u64,
             pub _pad: [u64; 6],
-            /// Bounded open-addressed claim slots (`0` = unclaimed; non-zero = owning token).
+            /// Direct-mapped / single-bucket claim slots (`0` = unclaimed; non-zero = owning token).
             pub claims: [u64; PROMO_CLAIMS],
             /// Cross-vCPU owner sample aggregator slots.
             pub samples: [PromotionSample; PROMO_SAMPLES],
@@ -876,6 +876,19 @@ pub mod cache {
         pub const fn promo_claim_slot(owner_id: u32) -> usize {
             ((owner_id as usize).wrapping_mul(0x9e37_79b1) ^ ((owner_id as usize) >> 9)) & (PROMO_CLAIMS - 1)
         }
+
+        /// Sample aggregator bucket index for public record `owner_id`.
+        #[inline]
+        pub const fn promo_sample_slot(owner_id: u32) -> usize {
+            ((owner_id as usize).wrapping_mul(0x9e37_79b1) ^ ((owner_id as usize) >> 9)) & (PROMO_SAMPLES - 1)
+        }
+
+        pub const PROMO_SAMPLE_OWNER_MASK: u64 = (1u64 << crate::shared::RECORD_BITS) - 1;
+        pub const PROMO_SAMPLE_COUNT_SHIFT: u32 = crate::shared::RECORD_BITS;
+        pub const PROMO_SAMPLE_COUNT_BITS: u32 = 63 - crate::shared::RECORD_BITS;
+        pub const PROMO_SAMPLE_MAX_COUNT: u64 = (1u64 << PROMO_SAMPLE_COUNT_BITS) - 1;
+        pub const PROMO_SAMPLE_COUNT_MASK: u64 = PROMO_SAMPLE_MAX_COUNT << PROMO_SAMPLE_COUNT_SHIFT;
+        pub const PROMO_SAMPLE_NOMINATED: u64 = 1u64 << 63;
 
         /// Builds a unique non-zero claim token for `seq` and `owner_id` (requires `owner_id` < `1 << RECORD_BITS`).
         #[inline]
@@ -2452,6 +2465,15 @@ pub mod cache {
         /// Optional directed-test RIP (`promotion_force_rip`, valid iff `promotion_force_set != 0`).
         pub promotion_force_rip: u64,
         pub promotion_force_set: u64,
+        /// Per-vCPU deduplication of `promotion_force_rip` per `(owner_id, store_epoch)` (cleared on `cache::reset`).
+        pub promotion_last_forced_epoch: u64,
+        pub promotion_last_forced_owner: u64,
+        /// Sample bell SPI INTID (`0`: none), set by the host before the vCPU runs.
+        pub bell_intid: u64,
+        /// Held non-bell INTID (`intid + 1`; `0`: none) captured by a wait's bell check for `acknowledge`.
+        pub bell_held: u64,
+        /// Non-zero once this vCPU's GIC/cache state is ready to accept sample bells.
+        pub bell_ready: u64,
         /// Private pending nomination (cleared in `cache::reset`).
         pub promotion_nomination: PromotionNomination,
         /// Private deferred slot installation awaiting peer sync / retry (cleared in `cache::reset`).
@@ -2521,7 +2543,7 @@ pub mod cache {
         pub store_epoch: u64,
         pub token: u64,
         pub tries: u64,
-        pub deadline: u64,
+        pub queued_at: u64,
         pub detached_bytes: u64,
         pub owner_id: u32,
         pub detached_id: u32,
@@ -2533,19 +2555,32 @@ pub mod cache {
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct PromotionStats {
         pub nominated: u64,
+        pub distinct_owners: u64,
+        pub forced_nominations: u64,
         pub attempts: u64,
         pub installed: u64,
         pub placed_detached: u64,
+        pub detached_samples: u64,
+        pub stale_refused: u64,
+        pub unmapped_refused: u64,
+        pub split_gen_refused: u64,
+        pub unsupported_state_refused: u64,
+        pub claim_collisions: u64,
+        pub host_declined: u64,
+        pub pic_ineligible: u64,
+        pub pic_unproved: u64,
         pub placement_excluded: u64,
         pub branch_out_of_reach: u64,
         pub budget_refused: u64,
         pub oracle_refused: u64,
         pub revalidation_failed: u64,
         pub races: u64,
+        pub compile_ticks: u64,
         pub committed_bytes: u64,
         pub abandoned_bytes: u64,
         pub deferred_queued: u64,
         pub deferred_expired: u64,
+        pub store_flushes: u64,
     }
     /// Non-PCID (`CR4.PCIDE == 0`) slot validation counters ([`Control::root_cache_stats`]).
     pub mod root_cache_stat {
@@ -3602,11 +3637,24 @@ pub mod cache {
         same_epoch: bool,
     ) -> bool {
         if !same_epoch
-            || owner.flags & (SLOTTED | DETACHED | INSTANCE | SYSTEM | STEP | TAIL_FLAG) != SLOTTED
+            || owner.flags
+                & (SLOTTED | TIER0 | DETACHED | INSTANCE | SYSTEM | STEP | TAIL_FLAG | STI_FIRST | INTERPRETED)
+                != SLOTTED | TIER0
             || owner.hot_size != 0
+            || owner.code_size < super::ENTRY_OFFSET + 4
+            || owner.guest_bytes == 0
+            || owner.spec != 0
+            || owner.source_gpa[0] == u64::MAX
+            || owner.source_gpa[1] != u64::MAX
+            || super::context_bits32(owner.context)
+            || owner.rip >> 12 != owner.rip.wrapping_add(u64::from(owner.guest_bytes) - 1) >> 12
             || dest.hot_size != 0
-            || dest.code_size == 0
-            || dest.flags & (DETACHED | GUARDED | TRANSLATION | INSTANCE | SLOTTED | SYSTEM | STEP | TAIL_FLAG) != DETACHED
+            || dest.code_size < super::ENTRY_OFFSET + 4
+            || dest.guest_bytes == 0
+            || dest.flags
+                & (DETACHED | GUARDED | TRANSLATION | INSTANCE | SLOTTED | SYSTEM | STEP | TAIL_FLAG | STI_FIRST | INTERPRETED)
+                != DETACHED
+            || (owner.flags & DEAD == 0 && dest.flags & DEAD != 0)
             || dest_state & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
             || dest.entry_at(code_va).wrapping_sub(code_va) != branch_target_off
             || dest.context != owner.context
@@ -3614,6 +3662,7 @@ pub mod cache {
             || dest.page_generations != owner.page_generations
             || (dest.flags ^ owner.flags) & PIC != 0
             || dest.source_gpa != owner.source_gpa
+            || dest.rip >> 12 != dest.rip.wrapping_add(u64::from(dest.guest_bytes) - 1) >> 12
         {
             return false;
         }
@@ -5659,6 +5708,48 @@ pub const REPLY_PORT_POWER: u64 = 0x36;
 /// No guest continuation: the resident services copy windows between nonblocking drain polls.
 pub const REQUEST_POWER_POLL: u64 = 0x36;
 pub const REPLY_POWER_POLL: u64 = 0x36;
+/// Promotion request for an already-placed `SLOTTED | TIER0` owner, staged via [`PromoteRequest`] in [`STAGING_OFFSET`]
+/// without altering `State::cpu` or translation staging.
+pub const REQUEST_PROMOTE: u64 = 0x38;
+pub const REPLY_PROMOTE_READY: u64 = 0x38;
+pub const REPLY_PROMOTE_DECLINED: u64 = 0x39;
+
+/// Snapshot staged at [`STAGING_OFFSET`] for [`REQUEST_PROMOTE`], leaving `State::cpu` and translation staging untouched.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromoteRequest {
+    pub rip: u64,
+    pub context: u64,
+    pub source_gpa: u64,
+    pub page_gen: u32,
+    pub bytes_len: u32,
+    pub is_pic: u32,
+    pub _pad: u32,
+    pub bytes: [u8; 4096],
+}
+
+/// Host reply header staged at [`STAGING_OFFSET`] for [`REPLY_PROMOTE_READY`], followed at
+/// [`STAGING_OFFSET`] + [`PROMOTE_OBJECT_OFFSET`] by `object_len` bytes of admitted code object.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromoteReply {
+    pub rip: u64,
+    pub context: u64,
+    pub source_gpa: u64,
+    pub page_gen: u32,
+    pub bytes_len: u32,
+    pub relocatable: u32,
+    pub sti_first: u32,
+    pub dispatch_exit: u32,
+    pub object_len: u32,
+    pub rep_exits: u64,
+    pub compile_ticks: u64,
+    pub link_points: [LinkPoint; MAX_LINK_POINTS],
+}
+
+pub const PROMOTE_OBJECT_OFFSET: usize = core::mem::size_of::<PromoteReply>().next_multiple_of(8);
+const _: () = assert!(core::mem::size_of::<PromoteRequest>() <= STAGING_BYTES);
+const _: () = assert!(PROMOTE_OBJECT_OFFSET + 4 <= STAGING_BYTES);
 
 /// A request's instruction fetch, walked by the resident (`State::fetch_fault`): why the walk of the last page it walked
 /// failed — kind, then the #PF address and error code for [`fetch::PAGE`].
@@ -9582,5 +9673,106 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn detached_slot_matches_enforces_invariants() {
+        use super::cache::*;
+        use super::ENTRY_OFFSET;
+        let zero: Block = unsafe { core::mem::zeroed() };
+        let base_owner = Block {
+            rip: 0x1000,
+            context: 3,
+            source_gpa: [0x1000, u64::MAX],
+            code: 0x2000,
+            code_size: 32,
+            guest_bytes: 16,
+            flags: SLOTTED | TIER0,
+            page_generations: [1, 0],
+            state: BLOCK_READY,
+            ..zero
+        };
+        let base_dest = Block {
+            rip: 0x1000,
+            context: 3,
+            source_gpa: [0x1000, u64::MAX],
+            code: 0x3000,
+            code_size: 32,
+            guest_bytes: 16,
+            flags: DETACHED,
+            page_generations: [1, 0],
+            state: BLOCK_READY,
+            ..zero
+        };
+        let target = base_dest.entry_at(0);
+        assert!(detached_slot_matches(&base_owner, &base_dest, target, 0, BLOCK_READY, true));
+
+        // Missing TIER0 on owner or forbidden flags on owner/dest reject.
+        assert!(!detached_slot_matches(
+            &Block { flags: SLOTTED, ..base_owner },
+            &base_dest,
+            target,
+            0,
+            BLOCK_READY,
+            true,
+        ));
+        for bad in [STI_FIRST, INTERPRETED] {
+            assert!(!detached_slot_matches(
+                &Block { flags: base_owner.flags | bad, ..base_owner },
+                &base_dest,
+                target,
+                0,
+                BLOCK_READY,
+                true,
+            ));
+            assert!(!detached_slot_matches(
+                &base_owner,
+                &Block { flags: base_dest.flags | bad, ..base_dest },
+                target,
+                0,
+                BLOCK_READY,
+                true,
+            ));
+        }
+        // Live owner cannot point to DEAD dest, while dead-to-dead post-kill matches.
+        assert!(!detached_slot_matches(
+            &base_owner,
+            &Block { flags: base_dest.flags | DEAD, ..base_dest },
+            target,
+            0,
+            BLOCK_READY,
+            true,
+        ));
+        assert!(detached_slot_matches(
+            &Block { flags: base_owner.flags | DEAD, ..base_owner },
+            &Block { flags: base_dest.flags | DEAD, ..base_dest },
+            target,
+            0,
+            BLOCK_READY,
+            true,
+        ));
+        // spec != 0, two-page source_gpa, bits32 context, zero guest_bytes, tiny code_size, page-crossing fail.
+        assert!(!detached_slot_matches(&Block { spec: 1, ..base_owner }, &base_dest, target, 0, BLOCK_READY, true));
+        assert!(!detached_slot_matches(
+            &Block { source_gpa: [0x1000, 0x2000], ..base_owner },
+            &Block { source_gpa: [0x1000, 0x2000], ..base_dest },
+            target,
+            0,
+            BLOCK_READY,
+            true,
+        ));
+        let compat32 = ((super::CodeMode::Compat32 as u64) << 2) | 3;
+        assert!(!detached_slot_matches(
+            &Block { context: compat32, ..base_owner },
+            &Block { context: compat32, ..base_dest },
+            target,
+            0,
+            BLOCK_READY,
+            true,
+        ));
+        assert!(!detached_slot_matches(&base_owner, &Block { code_size: ENTRY_OFFSET, ..base_dest }, target, 0, BLOCK_READY, true));
+        assert!(!detached_slot_matches(&Block { guest_bytes: 0, ..base_owner }, &base_dest, target, 0, BLOCK_READY, true));
+        assert!(!detached_slot_matches(&base_owner, &Block { guest_bytes: 0, ..base_dest }, target, 0, BLOCK_READY, true));
+        assert!(!detached_slot_matches(&Block { rip: 0x1ff8, ..base_owner }, &Block { rip: 0x1ff8, ..base_dest }, target, 0, BLOCK_READY, true));
     }
 }

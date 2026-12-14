@@ -63,11 +63,12 @@ const DRAIN: Duration = Duration::from_millis(250);
 /// A run's sampler: the on/off flag the ringing thread reads, the host's records waiting for the next drain, the files.
 pub struct Sampler {
     on: AtomicBool,
+    promotion_bells: AtomicBool,
     seq: AtomicU64,
     interval_us: u64,
     n: usize,
     /// Host records ([`sample::HALTED`], [`sample::MARK`], [`sample::TOGGLE`], [`sample::PASS`]) for the next drain.
-    pending: Mutex<Vec<[u64; 4]>>,
+    pending: Mutex<Vec<[u64; 6]>>,
     samples: Mutex<Out>,
     pub(crate) objects: Arc<Objects>,
     /// [`Options::objects`]: the compiler writes the answers it serves to `objects`.
@@ -105,7 +106,7 @@ impl Out {
             }
         }
     }
-    fn record(&mut self, w: &[u64; 4]) {
+    fn record(&mut self, w: &[u64; 6]) {
         self.write(&sample::to_bytes(w));
     }
     fn flush(&mut self) {
@@ -134,6 +135,7 @@ impl Sampler {
         let counters = || (0..n).map(|_| AtomicU64::new(0)).collect::<Vec<_>>();
         Ok(Arc::new(Sampler {
             on: AtomicBool::new(options.from_start),
+            promotion_bells: AtomicBool::new(false),
             seq: AtomicU64::new(0),
             interval_us: options.interval_us,
             n,
@@ -153,8 +155,11 @@ impl Sampler {
     pub fn on(&self) -> bool {
         self.on.load(SeqCst)
     }
+    pub(crate) fn set_promotion_bells(&self, enabled: bool) {
+        self.promotion_bells.store(enabled, SeqCst);
+    }
     #[cfg(test)]
-    pub(crate) fn pending_for_tests(&self) -> Vec<[u64; 4]> {
+    pub(crate) fn pending_for_tests(&self) -> Vec<[u64; 6]> {
         self.pending.lock().unwrap().clone()
     }
     fn host(&self, r: HostRecord) {
@@ -191,10 +196,12 @@ impl Sampler {
     }
     /// Before the vCPUs run: each one's bell INTID in its head (`intid(v)`), the first clock pair and the starting state.
     pub(crate) fn begin(&self, blocks: &Blocks, intid: impl Fn(usize) -> u32) {
+        let bell_off =
+            cache::LOOKUP_OFFSET + cache::CONTROL + std::mem::offset_of!(cache::Control, bell_intid);
         for v in 0..self.n {
-            blocks
-                .word(v, study(sample::HEAD_BELL))
-                .store(u64::from(intid(v)), SeqCst);
+            let id = u64::from(intid(v));
+            blocks.word(v, study(sample::HEAD_BELL)).store(id, SeqCst);
+            blocks.word(v, bell_off).store(id, SeqCst);
         }
         self.clock(&mut self.samples.lock().unwrap_or_else(|e| e.into_inner()));
         self.host(HostRecord {
@@ -245,28 +252,36 @@ impl Sampler {
     fn pass(&self, blocks: &Blocks, mut ring: impl FnMut(usize) -> bool, logged: &mut u64) {
         let (seq, start) = (self.seq.load(SeqCst), crate::clock::now());
         let mut rung = 0;
+        let promo_bells = self.promotion_bells.load(SeqCst);
+        let sampling_on = self.on();
+        let ready_off =
+            cache::LOOKUP_OFFSET + cache::CONTROL + std::mem::offset_of!(cache::Control, bell_ready);
         for v in 0..self.n {
-            if !self.on() {
-                break;
-            }
-            if blocks.word(v, study(sample::HEAD_MAGIC)).load(SeqCst) != sample::MAGIC {
+            let profile_on = sampling_on
+                && blocks.word(v, study(sample::HEAD_MAGIC)).load(SeqCst) == sample::MAGIC;
+            let promo_on = promo_bells && blocks.word(v, ready_off).load(SeqCst) != 0;
+            if !profile_on && !promo_on {
                 continue;
             }
             if crate::execution::park_state(blocks.memory(), v).0 != 0 {
-                self.halted[v].fetch_add(1, SeqCst);
-                self.host(HostRecord {
-                    kind: sample::HALTED,
-                    time: crate::clock::now(),
-                    value1: seq,
-                    value3: v as u32,
-                    ..HostRecord::default()
-                });
+                if profile_on {
+                    self.halted[v].fetch_add(1, SeqCst);
+                    self.host(HostRecord {
+                        kind: sample::HALTED,
+                        time: crate::clock::now(),
+                        value1: seq,
+                        value3: v as u32,
+                        ..HostRecord::default()
+                    });
+                }
                 continue;
             }
-            blocks
-                .word(v, study(sample::HEAD_RING_TIME))
-                .store(crate::clock::now(), SeqCst);
-            if ring(v) {
+            if profile_on {
+                blocks
+                    .word(v, study(sample::HEAD_RING_TIME))
+                    .store(crate::clock::now(), SeqCst);
+            }
+            if ring(v) && profile_on {
                 self.rings[v].fetch_add(1, SeqCst);
                 rung += 1;
             }
@@ -391,6 +406,33 @@ impl Sampler {
         self.objects.finish();
     }
 }
+/// Lightweight ringing loop for non-`profile` promotion (`identical` / `fexc`), sharing the same bell and halt checks
+/// without touching `PCID_STUDY`, profile files, or the control port.
+pub(crate) fn ring_promotion(blocks: &Blocks, bell: crate::vm::Bell, done: &AtomicBool, n: usize) {
+    crate::clock::time_constraint();
+    let period = Duration::from_micros(Options::INTERVAL_US);
+    let ready_off =
+        cache::LOOKUP_OFFSET + cache::CONTROL + std::mem::offset_of!(cache::Control, bell_ready);
+    let mut next = Instant::now();
+    while !done.load(SeqCst) {
+        for v in 0..n {
+            if blocks.word(v, ready_off).load(SeqCst) == 0 {
+                continue;
+            }
+            if crate::execution::park_state(blocks.memory(), v).0 != 0 {
+                continue;
+            }
+            let _ = bell.ring(v);
+        }
+        next += period;
+        let now = Instant::now();
+        match next.checked_duration_since(now) {
+            Some(wait) => std::thread::sleep(wait),
+            None => next = now,
+        }
+    }
+}
+
 /// The offset of the sample head's field at `offset` in a vCPU's block.
 fn study(offset: usize) -> usize {
     cache::LOOKUP_OFFSET + cache::PCID_STUDY + offset
@@ -420,12 +462,14 @@ pub struct Objects {
 impl Objects {
     fn create(path: PathBuf) -> crate::Result<Self> {
         let mut out = Out::create(path)?;
-        out.record(&[
+        for w in [
             sample::OBJECTS_MAGIC,
             sample::VERSION | (sample::OBJECT_HEADER_BYTES as u64) << 32,
             0,
             0,
-        ]);
+        ] {
+            out.write(&w.to_le_bytes());
+        }
         Ok(Objects {
             inner: Mutex::new((out, HashSet::new())),
         })
@@ -486,10 +530,10 @@ mod tests {
     }
 
     /// The samples file's records, decoded as host records (the resident's are compared word by word).
-    fn records(path: &std::path::Path) -> Vec<[u64; 4]> {
+    fn records(path: &std::path::Path) -> Vec<[u64; 6]> {
         std::fs::read(path)
             .unwrap()
-            .chunks(32)
+            .chunks(sample::RECORD_BYTES)
             .map(|c| std::array::from_fn(|k| u64::from_le_bytes(c[8 * k..8 * k + 8].try_into().unwrap())))
             .collect()
     }
@@ -535,7 +579,7 @@ mod tests {
         s.drain_until(&blocks, &AtomicBool::new(true)); // the last drain and the counters
         let r = records(&Options::new(&name).file("samples"));
         assert_eq!(r[0], sample::file_header(crate::clock::frequency(), 2, 250));
-        let host = |w: &[u64; 4]| HostRecord::decode(*w);
+        let host = |w: &[u64; 6]| HostRecord::decode(*w);
         let vcpu: Vec<usize> = (0..r.len()).filter(|&i| sample::kind(&r[i]) == sample::VCPU).collect();
         assert_eq!(vcpu.len(), 2, "one per drain with new records");
         let (a, b) = (host(&r[vcpu[0]]), host(&r[vcpu[1]]));
@@ -628,8 +672,8 @@ mod tests {
         out.flush();
         drop(out);
         let bytes = std::fs::read(options.file("samples")).unwrap();
-        let records: Vec<[u64; 4]> = bytes
-            .chunks(32)
+        let records: Vec<[u64; 6]> = bytes
+            .chunks(sample::RECORD_BYTES)
             .map(|c| std::array::from_fn(|k| u64::from_le_bytes(c[8 * k..8 * k + 8].try_into().unwrap())))
             .collect();
         assert_eq!(records[0], sample::file_header(crate::clock::frequency(), 2, 250));
@@ -644,6 +688,48 @@ mod tests {
         assert!(records[2][0] <= records[3][0] && records[3][0] <= records[4][0]);
         for ext in ["samples", "objects"] {
             let _ = std::fs::remove_file(options.file(ext));
+        }
+    }
+
+    #[test]
+    fn promotion_bells_ring_without_pcid_study_magic() {
+        const BLOCK: usize = 2 << 20;
+        let stride = (cache::GLOBAL_OFFSET + cache::GLOBAL_BYTES).next_multiple_of(BLOCK);
+        let memory = Arc::new(crate::memory::Memory::with_size(2 * stride).unwrap());
+        let blocks = Blocks::for_tests(memory.clone(), 2, stride);
+        let name = temp("promo-bells");
+        let mut opts = Options::new(&name);
+        opts.from_start = false;
+        let s = Sampler::new(&opts, 2, None).unwrap();
+        s.set_promotion_bells(true);
+        s.begin(&blocks, |v| 200 + v as u32);
+        let ready_off =
+            cache::LOOKUP_OFFSET + cache::CONTROL + std::mem::offset_of!(cache::Control, bell_ready);
+        blocks.word(0, ready_off).store(1, SeqCst);
+        let (mut rung, mut logged) = (Vec::new(), u64::MAX);
+        s.pass(
+            &blocks,
+            |v| {
+                rung.push(v);
+                true
+            },
+            &mut logged,
+        );
+        assert_eq!(rung, [0], "active non-profile vCPU with bell_ready gets rung even when HEAD_MAGIC != MAGIC and sampler.on() == false");
+        assert_eq!(blocks.word(0, study(sample::HEAD_RING_TIME)).load(SeqCst), 0, "PCID_STUDY untouched when non-profile");
+        crate::execution::set_halted(&memory, 0, 1);
+        rung.clear();
+        s.pass(
+            &blocks,
+            |v| {
+                rung.push(v);
+                true
+            },
+            &mut logged,
+        );
+        assert!(rung.is_empty(), "halted vCPU is skipped for promotion bells");
+        for ext in ["samples", "objects"] {
+            let _ = std::fs::remove_file(opts.file(ext));
         }
     }
 }
