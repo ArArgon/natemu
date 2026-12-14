@@ -1684,30 +1684,157 @@ pub struct DetachedLayout {
     pub promo_bytes: u64,
 }
 
+/// Rounds `v` up to a power-of-two `align` without panicking on overflow.
+const fn align_up_pow2(v: u64, align: u64) -> Option<u64> {
+    let mask = align - 1;
+    match v.checked_add(mask) {
+        Some(n) => Some(n & !mask),
+        None => None,
+    }
+}
+
+/// Checks whether ANY valid detached entry (`code_size >= ENTRY_OFFSET + 4`, `start % 16 == 0`)
+/// placed in `[store_code_used, store_code_end)` of the current owned code chunk can be reached by `b` from `owner_slot_at`.
+#[allow(dead_code)]
+pub const fn chunk_can_reach_slot(
+    owner_slot_at: u64,
+    store_code_used: u64,
+    store_code_end: u64,
+    is_pic: bool,
+) -> bool {
+    let lead = if is_pic { PIC_LEAD as u64 } else { 0 };
+    let min_span = lead + ENTRY_OFFSET as u64 + 4;
+    let Some(min_start) = align_up_pow2(store_code_used, 16) else {
+        return false;
+    };
+    let Some(max_end_base) = store_code_end.checked_sub(min_span) else {
+        return false;
+    };
+    let max_start = max_end_base & !15;
+    if min_start > max_start {
+        return false;
+    }
+    let entry_off = lead + ENTRY_OFFSET as u64;
+    let Some(min_entry) = min_start.checked_add(entry_off) else {
+        return false;
+    };
+    let max_entry = max_start + entry_off;
+    branch_in_reach(owner_slot_at, min_entry).is_some()
+        || branch_in_reach(owner_slot_at, max_entry).is_some()
+        || (owner_slot_at >= min_entry
+            && owner_slot_at <= max_entry
+            && owner_slot_at.is_multiple_of(4))
+}
+
+/// Cursor snapshot and constraints for pure pre-compile detached reach and placement preflight.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DetachedPossibleInput {
+    pub code_chunk_owned: bool,
+    pub chunk_records_count: u32,
+    pub store_code_used: u64,
+    pub store_code_end: u64,
+    pub store_rec_used: u64,
+    pub store_rec_end: u64,
+    pub owner_slot_at: u64,
+    pub is_pic: bool,
+    pub check_block_at: bool,
+    pub oracle_ids_used: u32,
+    pub promo_bytes_used: u64,
+    pub promo_budget_bytes: u64,
+}
+
+const fn preflight_detached_record(
+    code_chunk_owned: bool,
+    chunk_records_count: u32,
+    store_rec_used: u64,
+    store_rec_end: u64,
+    rec_bytes: u64,
+    check_block_at: bool,
+    oracle_ids_used: u32,
+) -> Result<(u64, u64), DetachedRefuse> {
+    if check_block_at && oracle_ids_used as usize >= ORACLE_MAX {
+        return Err(DetachedRefuse::OracleExhausted);
+    }
+    if !code_chunk_owned || chunk_records_count as usize >= CHUNK_MAX_RECORDS || store_rec_end == 0 {
+        return Err(DetachedRefuse::PlacementExcluded);
+    }
+    let Some(rec_offset) = align_up_pow2(store_rec_used, RECORD_ALIGN) else {
+        return Err(DetachedRefuse::PlacementExcluded);
+    };
+    let Some(rec_sum) = rec_offset.checked_add(rec_bytes) else {
+        return Err(DetachedRefuse::PlacementExcluded);
+    };
+    let Some(rec_end) = align_up_pow2(rec_sum, RECORD_ALIGN) else {
+        return Err(DetachedRefuse::PlacementExcluded);
+    };
+    if rec_offset == 0 || rec_end > store_rec_end {
+        return Err(DetachedRefuse::PlacementExcluded);
+    }
+    Ok((rec_offset, rec_end))
+}
+
+/// Pre-compile detached placement and reach check strictly inside the installing vCPU's already-owned chunks.
+/// Never mutates any cursor or claims a new chunk.
+#[allow(dead_code)]
+pub const fn preflight_detached_possible(input: DetachedPossibleInput) -> Result<(), DetachedRefuse> {
+    let (_, rec_end) = match preflight_detached_record(
+        input.code_chunk_owned,
+        input.chunk_records_count,
+        input.store_rec_used,
+        input.store_rec_end,
+        core::mem::size_of::<Block>() as u64,
+        input.check_block_at,
+        input.oracle_ids_used,
+    ) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let lead = if input.is_pic { PIC_LEAD as u64 } else { 0 };
+    let min_total = ENTRY_OFFSET as u64 + 4 + lead;
+    let Some(min_start) = align_up_pow2(input.store_code_used, 16) else {
+        return Err(DetachedRefuse::PlacementExcluded);
+    };
+    let Some(min_code_end) = min_start.checked_add(min_total) else {
+        return Err(DetachedRefuse::PlacementExcluded);
+    };
+    if min_code_end > input.store_code_end {
+        return Err(DetachedRefuse::PlacementExcluded);
+    }
+    let min_promo_bytes = (min_code_end - input.store_code_used) + (rec_end - input.store_rec_used);
+    if input.promo_bytes_used >= input.promo_budget_bytes {
+        return Err(DetachedRefuse::BudgetExhausted);
+    }
+    match input.promo_bytes_used.checked_add(min_promo_bytes) {
+        Some(n) if n <= input.promo_budget_bytes => {}
+        _ => return Err(DetachedRefuse::BudgetExhausted),
+    }
+    if !chunk_can_reach_slot(
+        input.owner_slot_at,
+        input.store_code_used,
+        input.store_code_end,
+        input.is_pic,
+    ) {
+        return Err(DetachedRefuse::BranchOutOfReach);
+    }
+    Ok(())
+}
+
 /// Preflights detached code and record placement strictly inside the installing vCPU's already-owned chunks
 /// on copies of its cursors (`want = 0`, `hot_size = 0`, `lead = 0` abs or `PIC_LEAD` PIC).
 /// Never mutates any caller cursor or claims a new chunk.
 #[allow(dead_code)]
 pub fn preflight_detached_in(input: DetachedPreflightInput) -> Result<DetachedLayout, DetachedRefuse> {
-    if input.check_block_at && input.oracle_ids_used as usize >= ORACLE_MAX {
-        return Err(DetachedRefuse::OracleExhausted);
-    }
-    if !input.code_chunk_owned
-        || input.chunk_records_count as usize >= CHUNK_MAX_RECORDS
-        || input.store_rec_end == 0
-        || input.code_size == 0
-        || input.code_size % 4 != 0
-    {
-        return Err(DetachedRefuse::PlacementExcluded);
-    }
-    let rec_offset = input.store_rec_used.next_multiple_of(RECORD_ALIGN);
-    let Some(rec_end) = rec_offset
-        .checked_add(input.rec_bytes)
-        .map(|n| n.next_multiple_of(RECORD_ALIGN))
-    else {
-        return Err(DetachedRefuse::PlacementExcluded);
-    };
-    if rec_offset == 0 || rec_end > input.store_rec_end {
+    let (rec_offset, rec_end) = preflight_detached_record(
+        input.code_chunk_owned,
+        input.chunk_records_count,
+        input.store_rec_used,
+        input.store_rec_end,
+        input.rec_bytes,
+        input.check_block_at,
+        input.oracle_ids_used,
+    )?;
+    if input.code_size == 0 || input.code_size % 4 != 0 {
         return Err(DetachedRefuse::PlacementExcluded);
     }
     let lead = if input.is_pic { PIC_LEAD } else { 0 };
@@ -1773,6 +1900,7 @@ fn try_increment_sample_slot(
     rip: u64,
     context: u64,
     is_pic: bool,
+    can_nominate: bool,
     threshold: u64,
     nom_slot: &mut PromotionNomination,
     stats: &mut PromotionStats,
@@ -1800,10 +1928,13 @@ fn try_increment_sample_slot(
         let new_count = cur_count
             .saturating_add(1)
             .min(store::PROMO_SAMPLE_MAX_COUNT);
-        let nom = new_count >= threshold && nom_slot.valid == 0;
+        let nom = can_nominate && new_count >= threshold && nom_slot.valid == 0;
         let mut next = u64::from(owner_id) | (new_count << store::PROMO_SAMPLE_COUNT_SHIFT);
         if nom {
             next |= store::PROMO_SAMPLE_NOMINATED;
+        }
+        if next == cur {
+            return SampleInc::Done(false);
         }
         match packed_atom.compare_exchange(cur, next, Ordering::SeqCst, Ordering::Acquire) {
             Ok(_) => {
@@ -1831,8 +1962,8 @@ fn try_increment_sample_slot(
 /// 1) empty or stale-epoch slots,
 /// 2) retired incumbents (`is_retired`: dead or already patched),
 /// 3) cold un-nominated incumbents with `count == 1`.
-/// Only latches `PROMO_SAMPLE_NOMINATED` when `nom_slot.valid == 0` so a pending nomination never locks
-/// out another hot block silently.
+/// Only latches `PROMO_SAMPLE_NOMINATED` when `can_nominate` is true and `nom_slot.valid == 0` so an
+/// out-of-reach vCPU or a pending nomination never locks out an in-reach peer vCPU or another hot block.
 #[allow(dead_code, clippy::too_many_arguments)]
 pub fn record_sample_nomination_in(
     samples: &[[AtomicU64; 2]],
@@ -1841,6 +1972,7 @@ pub fn record_sample_nomination_in(
     rip: u64,
     context: u64,
     is_pic: bool,
+    can_nominate: bool,
     threshold: u64,
     nom_slot: &mut PromotionNomination,
     stats: &mut PromotionStats,
@@ -1871,6 +2003,7 @@ pub fn record_sample_nomination_in(
                 rip,
                 context,
                 is_pic,
+                can_nominate,
                 threshold,
                 nom_slot,
                 stats,
@@ -1915,6 +2048,7 @@ pub fn record_sample_nomination_in(
                     rip,
                     context,
                     is_pic,
+                    can_nominate,
                     threshold,
                     nom_slot,
                     stats,
@@ -1939,7 +2073,7 @@ pub fn record_sample_nomination_in(
             }
         }
 
-        let nom = 1 >= threshold && nom_slot.valid == 0;
+        let nom = can_nominate && 1 >= threshold && nom_slot.valid == 0;
         let mut new_packed = u64::from(owner_id) | (1u64 << store::PROMO_SAMPLE_COUNT_SHIFT);
         if nom {
             new_packed |= store::PROMO_SAMPLE_NOMINATED;

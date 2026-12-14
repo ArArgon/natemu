@@ -243,8 +243,9 @@ fn nominate_sample(elr: u64) -> bool {
     {
         return false;
     }
+    let can_nominate = cache::can_reach_owner_from_current_chunk(b);
     let epoch = cache::store_epoch();
-    cache::record_sample_nomination(owner_id, epoch, rip, b.context, is_pic)
+    cache::record_sample_nomination(owner_id, epoch, rip, b.context, is_pic, can_nominate)
 }
 
 /// Handles one sample bell interrupt at `elr`/`t0`: records profile sample (if `profile` build) and updates promotion

@@ -771,6 +771,7 @@ fn promotion_sample_8way_probing_eviction_and_nomination_reset() {
             0x40_1000 + u64::from(i as u32 * 0x10),
             3,
             false,
+            true,
             3,
             &mut nom,
             &mut stats,
@@ -784,6 +785,7 @@ fn promotion_sample_8way_probing_eviction_and_nomination_reset() {
             0x40_1000 + u64::from(i as u32 * 0x10),
             3,
             false,
+            true,
             3,
             &mut nom,
             &mut stats,
@@ -800,6 +802,7 @@ fn promotion_sample_8way_probing_eviction_and_nomination_reset() {
         0x40_2000,
         3,
         false,
+        true,
         3,
         &mut nom,
         &mut stats,
@@ -816,6 +819,7 @@ fn promotion_sample_8way_probing_eviction_and_nomination_reset() {
         0x40_1000,
         3,
         false,
+        true,
         3,
         &mut nom,
         &mut stats,
@@ -831,6 +835,7 @@ fn promotion_sample_8way_probing_eviction_and_nomination_reset() {
         0x40_1010,
         3,
         false,
+        true,
         3,
         &mut nom,
         &mut stats,
@@ -849,6 +854,7 @@ fn promotion_sample_8way_probing_eviction_and_nomination_reset() {
         0x40_1010,
         3,
         false,
+        true,
         3,
         &mut nom,
         &mut stats,
@@ -866,6 +872,7 @@ fn promotion_sample_8way_probing_eviction_and_nomination_reset() {
         0x40_1000,
         3,
         false,
+        true,
         3,
         &mut nom,
         &mut stats,
@@ -886,6 +893,7 @@ fn promotion_sample_8way_probing_eviction_and_nomination_reset() {
             0x40_1000,
             3,
             false,
+            true,
             3,
             &mut nom,
             &mut stats,
@@ -900,6 +908,7 @@ fn promotion_sample_8way_probing_eviction_and_nomination_reset() {
         0x40_1000,
         3,
         false,
+        true,
         3,
         &mut nom,
         &mut stats,
@@ -924,6 +933,7 @@ fn promotion_sample_8way_probing_eviction_and_nomination_reset() {
         0x40_2000,
         3,
         false,
+        true,
         3,
         &mut nom,
         &mut stats,
@@ -941,6 +951,7 @@ fn promotion_sample_8way_probing_eviction_and_nomination_reset() {
         0x40_2010,
         3,
         false,
+        true,
         3,
         &mut nom,
         &mut stats,
@@ -958,6 +969,7 @@ fn promotion_sample_8way_probing_eviction_and_nomination_reset() {
         0x40_2010,
         3,
         false,
+        true,
         3,
         &mut nom,
         &mut stats,
@@ -972,6 +984,7 @@ fn promotion_sample_8way_probing_eviction_and_nomination_reset() {
         0x40_2020,
         3,
         false,
+        true,
         3,
         &mut nom,
         &mut stats,
@@ -998,6 +1011,7 @@ fn promotion_sample_8way_probing_eviction_and_nomination_reset() {
         0x40_2000,
         3,
         false,
+        true,
         1,
         &mut nom,
         &mut stats,
@@ -1013,6 +1027,7 @@ fn promotion_sample_8way_probing_eviction_and_nomination_reset() {
         0x40_2000,
         3,
         false,
+        true,
         1,
         &mut nom,
         &mut stats,
@@ -1062,6 +1077,7 @@ fn promotion_sample_concurrent_collisions_nominate_at_most_once() {
                                 0x40_1000 + u64::from(id),
                                 3,
                                 false,
+                                true,
                                 16,
                                 &mut nom,
                                 &mut stats,
@@ -1086,4 +1102,140 @@ fn promotion_sample_concurrent_collisions_nominate_at_most_once() {
     assert_eq!(total_noms.len(), ids.len(), "each colliding owner must nominate exactly once");
     let unique: std::collections::HashSet<u32> = total_noms.into_iter().collect();
     assert_eq!(unique.len(), ids.len());
+}
+
+#[test]
+fn promotion_sample_reach_gating_does_not_burn_nomination() {
+    use cache::store::{
+        PROMO_SAMPLE_COUNT_MASK, PROMO_SAMPLE_COUNT_SHIFT, PROMO_SAMPLE_MAX_COUNT,
+        PROMO_SAMPLE_NOMINATED, PROMO_SAMPLES, promo_sample_slot,
+    };
+    let samples: Vec<[AtomicU64; 2]> = (0..PROMO_SAMPLES)
+        .map(|_| [AtomicU64::new(0), AtomicU64::new(0)])
+        .collect();
+    let mut nom = cache::PromotionNomination::default();
+    let mut stats = cache::PromotionStats::default();
+    let epoch = 5u64;
+    let owner_id = 42u32;
+    let slot = promo_sample_slot(owner_id);
+
+    // Out-of-reach samples increment count past threshold=4 without latching PROMO_SAMPLE_NOMINATED.
+    for hit in 1..=6 {
+        assert!(!s1::record_sample_nomination_in(
+            &samples,
+            owner_id,
+            epoch,
+            0x40_5000,
+            3,
+            false,
+            false,
+            4,
+            &mut nom,
+            &mut stats,
+            &|| epoch,
+            &|_| false,
+        ), "out-of-reach hit {hit} must not nominate");
+    }
+    assert_eq!(nom.valid, 0);
+    assert_eq!(stats.nominated, 0);
+    let packed = samples[slot][1].load(SeqCst);
+    assert_eq!(packed & PROMO_SAMPLE_NOMINATED, 0);
+    assert_eq!((packed & PROMO_SAMPLE_COUNT_MASK) >> PROMO_SAMPLE_COUNT_SHIFT, 6);
+
+    // Next sample from an in-reach vCPU immediately claims PROMO_SAMPLE_NOMINATED.
+    assert!(s1::record_sample_nomination_in(
+        &samples,
+        owner_id,
+        epoch,
+        0x40_5000,
+        3,
+        false,
+        true,
+        4,
+        &mut nom,
+        &mut stats,
+        &|| epoch,
+        &|_| false,
+    ));
+    assert_eq!((nom.valid, nom.owner_id, stats.nominated), (1, owner_id, 1));
+    assert_ne!(samples[slot][1].load(SeqCst) & PROMO_SAMPLE_NOMINATED, 0);
+
+    // Threshold=1 with can_nominate=false also withholds nomination until an in-reach hit arrives.
+    nom.valid = 0;
+    let owner2 = 43u32;
+    let slot2 = promo_sample_slot(owner2);
+    assert!(!s1::record_sample_nomination_in(
+        &samples,
+        owner2,
+        epoch,
+        0x40_6000,
+        3,
+        true,
+        false,
+        1,
+        &mut nom,
+        &mut stats,
+        &|| epoch,
+        &|_| false,
+    ));
+    assert_eq!(nom.valid, 0);
+    assert_eq!(samples[slot2][1].load(SeqCst) & PROMO_SAMPLE_NOMINATED, 0);
+    assert!(s1::record_sample_nomination_in(
+        &samples,
+        owner2,
+        epoch,
+        0x40_6000,
+        3,
+        true,
+        true,
+        1,
+        &mut nom,
+        &mut stats,
+        &|| epoch,
+        &|_| false,
+    ));
+    assert_eq!((nom.valid, nom.owner_id, nom.is_pic), (1, owner2, 1));
+
+    // Saturation at PROMO_SAMPLE_MAX_COUNT with can_nominate=false does not wrap or latch.
+    nom.valid = 0;
+    let owner3 = 44u32;
+    let slot3 = promo_sample_slot(owner3);
+    samples[slot3][0].store(epoch, SeqCst);
+    samples[slot3][1].store(
+        u64::from(owner3) | (PROMO_SAMPLE_MAX_COUNT << PROMO_SAMPLE_COUNT_SHIFT),
+        SeqCst,
+    );
+    assert!(!s1::record_sample_nomination_in(
+        &samples,
+        owner3,
+        epoch,
+        0x40_7000,
+        3,
+        false,
+        false,
+        4,
+        &mut nom,
+        &mut stats,
+        &|| epoch,
+        &|_| false,
+    ));
+    assert_eq!(
+        samples[slot3][1].load(SeqCst),
+        u64::from(owner3) | (PROMO_SAMPLE_MAX_COUNT << PROMO_SAMPLE_COUNT_SHIFT)
+    );
+    assert!(s1::record_sample_nomination_in(
+        &samples,
+        owner3,
+        epoch,
+        0x40_7000,
+        3,
+        false,
+        true,
+        4,
+        &mut nom,
+        &mut stats,
+        &|| epoch,
+        &|_| false,
+    ));
+    assert_eq!((nom.valid, nom.owner_id), (1, owner3));
 }

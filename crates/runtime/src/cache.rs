@@ -5217,6 +5217,8 @@ fn patch_matching_exits(
     named: &impl Fn(&LinkPoint) -> bool,
 ) -> (u64, bool) {
     use crate::cache_s1::Form;
+    #[cfg(not(feature = "link-check"))]
+    let _ = code;
     let direct = matches!(form, Form::Local | Form::Guarded | Form::GuardedPic);
     let mut made = 0;
     let mut far = false;
@@ -6722,7 +6724,9 @@ pub enum DetachedOutcome {
         branch_word: u32,
         promo_bytes: u64,
     },
-    Refused,
+    Refused {
+        clear_nomination: bool,
+    },
     Stale,
     Flushed,
 }
@@ -6864,6 +6868,21 @@ fn promo_samples_slice() -> &'static [[AtomicU64; 2]] {
     }
 }
 
+/// Whether any detached body placed in this vCPU's current owned code chunk can reach `owner`'s entry slot.
+pub fn can_reach_owner_from_current_chunk(owner: &Block) -> bool {
+    let c = control();
+    if c.store_code_chunk == u64::MAX || c.store_rec_end == 0 {
+        return false;
+    }
+    let owner_slot_at = u64::from(owner.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET);
+    crate::cache_s1::chunk_can_reach_slot(
+        owner_slot_at,
+        c.store_code_used,
+        c.store_code_end,
+        owner.flags & PIC != 0,
+    )
+}
+
 /// Aggregates a sample hit for `(owner_id, epoch)` in `PromotionStore::samples` using 8-way bounded
 /// linear probing and captures a nomination into `Control::promotion_nomination` on threshold crossing.
 /// Returns `true` when this call sets a nomination.
@@ -6873,6 +6892,7 @@ pub fn record_sample_nomination(
     rip: u64,
     context: u64,
     is_pic: bool,
+    can_nominate: bool,
 ) -> bool {
     if !valid_store_record_id(owner_id) || epoch == 0 || store_epoch() != epoch {
         return false;
@@ -6900,6 +6920,7 @@ pub fn record_sample_nomination(
         rip,
         context,
         is_pic,
+        can_nominate,
         threshold,
         &mut c.promotion_nomination,
         &mut c.promotion_stats,
@@ -6958,6 +6979,43 @@ fn try_reserve_promotion_budget(bytes: u64) -> bool {
     }
 }
 
+fn chunk_preflight_snapshot() -> (bool, usize, u32, u64) {
+    let c = control();
+    let code_chunk_owned = c.store_code_chunk != u64::MAX;
+    let chunk_idx = c.store_code_chunk as usize;
+    let chunk_records_count = if code_chunk_owned {
+        let ct = store_chunk_table(chunk_idx);
+        unsafe { AtomicU32::from_ptr((&raw const (*ct).count).cast_mut()) }.load(Acquire)
+    } else {
+        0
+    };
+    let promo_bytes_used = promo_store_bytes();
+    (code_chunk_owned, chunk_idx, chunk_records_count, promo_bytes_used)
+}
+
+/// Pre-compile detached placement and reach check against this vCPU's currently owned chunks.
+pub fn preflight_detached_possible(
+    owner_slot_at: u64,
+    is_pic: bool,
+) -> Result<(), crate::cache_s1::DetachedRefuse> {
+    let c = control();
+    let (code_chunk_owned, _, chunk_records_count, promo_bytes_used) = chunk_preflight_snapshot();
+    crate::cache_s1::preflight_detached_possible(crate::cache_s1::DetachedPossibleInput {
+        code_chunk_owned,
+        chunk_records_count,
+        store_code_used: c.store_code_used,
+        store_code_end: c.store_code_end,
+        store_rec_used: c.store_rec_used,
+        store_rec_end: c.store_rec_end,
+        owner_slot_at,
+        is_pic,
+        check_block_at: c.check_block_at != 0,
+        oracle_ids_used: c.oracle_ids_used,
+        promo_bytes_used,
+        promo_budget_bytes: c.promotion_budget_bytes,
+    })
+}
+
 /// Preflights and commits an unpublished `DETACHED` replacement body in this vCPU's already-owned
 /// store chunks, registering code, record metadata, chunk PC ownership, and oracle ID before
 /// returning without inserting into L2 lookup, template hints, `REMAP_INDEX`, or sharing tables.
@@ -6989,11 +7047,11 @@ pub fn place_detached(
     }
     if control().promotion < store::PROMOTION_IDENTICAL {
         control().promotion_stats.placement_excluded += 1;
-        return DetachedOutcome::Refused;
+        return DetachedOutcome::Refused { clear_nomination: false };
     }
     if code_bytes.len() > area::MAX_BLOCK_BYTES || !code_bytes.len().is_multiple_of(4) {
         control().promotion_stats.placement_excluded += 1;
-        return DetachedOutcome::Refused;
+        return DetachedOutcome::Refused { clear_nomination: false };
     }
     let size = code_bytes.len() as u32;
     if guest_bytes == 0
@@ -7013,7 +7071,7 @@ pub fn place_detached(
         })
     {
         control().promotion_stats.placement_excluded += 1;
-        return DetachedOutcome::Refused;
+        return DetachedOutcome::Refused { clear_nomination: false };
     }
     let word_in = |o: u64| -> u32 {
         let i = o as usize;
@@ -7029,11 +7087,11 @@ pub fn place_detached(
                 || word_in(u64::from(dispatch_exit)) != natemu_abi::execution::DISPATCH_PLACEHOLDER))
     {
         control().promotion_stats.placement_excluded += 1;
-        return DetachedOutcome::Refused;
+        return DetachedOutcome::Refused { clear_nomination: false };
     }
     if !valid_store_record_id(owner_id) {
         control().promotion_stats.placement_excluded += 1;
-        return DetachedOutcome::Refused;
+        return DetachedOutcome::Refused { clear_nomination: false };
     }
     let owner = block_by_id(owner_id);
     if !promotion_claim_matches(owner_id, token, placed_epoch)
@@ -7062,7 +7120,7 @@ pub fn place_detached(
         || !owner_rip_ok
     {
         control().promotion_stats.placement_excluded += 1;
-        return DetachedOutcome::Refused;
+        return DetachedOutcome::Refused { clear_nomination: false };
     }
     if owner.page_generations != [fetch_gen[0], 0]
         || word(u64::from(owner.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET))
@@ -7077,21 +7135,14 @@ pub fn place_detached(
             || pic::eligible(code_bytes, relocs_slice, &links, rip, false).is_err())
     {
         control().promotion_stats.pic_ineligible += 1;
-        return DetachedOutcome::Refused;
+        return DetachedOutcome::Refused { clear_nomination: false };
     }
     let c = control();
-    let code_chunk_owned = c.store_code_chunk != u64::MAX;
-    let chunk_idx = c.store_code_chunk as usize;
-    let chunk_records_count = if code_chunk_owned {
-        let ct = store_chunk_table(chunk_idx);
-        unsafe { AtomicU32::from_ptr((&raw const (*ct).count).cast_mut()) }.load(Acquire)
-    } else {
-        0
-    };
+    let (code_chunk_owned, chunk_idx, chunk_records_count, promo_bytes_used) =
+        chunk_preflight_snapshot();
     let sites_bytes = core::mem::size_of_val(sites_slice);
     let rec_bytes = (size_of::<Block>() + sites_bytes) as u64;
     let owner_slot_at = u64::from(owner.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET);
-    let promo_bytes_used = unsafe { AtomicU64::from_ptr(&raw mut (*promo_store()).bytes).load(SeqCst) };
     let layout = match crate::cache_s1::preflight_detached_in(crate::cache_s1::DetachedPreflightInput {
         code_chunk_owned,
         chunk_records_count,
@@ -7112,19 +7163,19 @@ pub fn place_detached(
         Ok(l) => l,
         Err(crate::cache_s1::DetachedRefuse::PlacementExcluded) => {
             control().promotion_stats.placement_excluded += 1;
-            return DetachedOutcome::Refused;
+            return DetachedOutcome::Refused { clear_nomination: true };
         }
         Err(crate::cache_s1::DetachedRefuse::OracleExhausted) => {
             control().promotion_stats.oracle_refused += 1;
-            return DetachedOutcome::Refused;
+            return DetachedOutcome::Refused { clear_nomination: false };
         }
         Err(crate::cache_s1::DetachedRefuse::BudgetExhausted) => {
             control().promotion_stats.budget_refused += 1;
-            return DetachedOutcome::Refused;
+            return DetachedOutcome::Refused { clear_nomination: false };
         }
         Err(crate::cache_s1::DetachedRefuse::BranchOutOfReach) => {
             control().promotion_stats.branch_out_of_reach += 1;
-            return DetachedOutcome::Refused;
+            return DetachedOutcome::Refused { clear_nomination: true };
         }
     };
     unsafe {
@@ -7134,7 +7185,7 @@ pub fn place_detached(
         if is_pic {
             if pic::rewrite(at, relocs_slice, &mut links, rip, false).is_err() {
                 control().promotion_stats.pic_ineligible += 1;
-                return DetachedOutcome::Refused;
+                return DetachedOutcome::Refused { clear_nomination: false };
             }
             relocate(layout.code, u64::from(dispatch_exit), dispatcher_for(context));
             ((write_base + layout.code - 16) as *mut [u32; 4]).write_volatile([
@@ -7155,7 +7206,7 @@ pub fn place_detached(
                 false,
             ) {
                 control().promotion_stats.pic_unproved += 1;
-                return DetachedOutcome::Refused;
+                return DetachedOutcome::Refused { clear_nomination: false };
             }
         } else {
             relocate(layout.code, u64::from(dispatch_exit), dispatcher_for(context));
@@ -7266,7 +7317,7 @@ pub fn place_detached(
             promo_bytes: layout.promo_bytes,
         },
         Err(PublishOutcome::Flushed) => DetachedOutcome::Flushed,
-        Err(_) if budget_race_refused.get() => DetachedOutcome::Refused,
+        Err(_) if budget_race_refused.get() => DetachedOutcome::Refused { clear_nomination: false },
         Err(_) => DetachedOutcome::Stale,
     }
 }

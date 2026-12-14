@@ -3609,8 +3609,11 @@ fn handle_detached_outcome(
             let _ = s;
             true
         }
-        cache::DetachedOutcome::Refused => {
+        cache::DetachedOutcome::Refused { clear_nomination } => {
             cache::release_promotion(token, epoch);
+            if clear_nomination {
+                cache::clear_sample_nomination(owner_id, epoch, false);
+            }
             false
         }
         cache::DetachedOutcome::Stale => {
@@ -3770,9 +3773,26 @@ unsafe fn service_promotion(s: &mut State) -> bool {
         cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return false;
     }
-    if cache::promo_store_bytes() >= cache::control().promotion_budget_bytes {
-        cache::control().promotion_stats.budget_refused += 1;
-        return false;
+    match cache::preflight_detached_possible(slot_at, is_pic) {
+        Ok(()) => {}
+        Err(crate::cache_s1::DetachedRefuse::BranchOutOfReach) => {
+            cache::control().promotion_stats.branch_out_of_reach += 1;
+            cache::clear_sample_nomination(nom.owner_id, epoch, false);
+            return false;
+        }
+        Err(crate::cache_s1::DetachedRefuse::PlacementExcluded) => {
+            cache::control().promotion_stats.placement_excluded += 1;
+            cache::clear_sample_nomination(nom.owner_id, epoch, false);
+            return false;
+        }
+        Err(crate::cache_s1::DetachedRefuse::OracleExhausted) => {
+            cache::control().promotion_stats.oracle_refused += 1;
+            return false;
+        }
+        Err(crate::cache_s1::DetachedRefuse::BudgetExhausted) => {
+            cache::control().promotion_stats.budget_refused += 1;
+            return false;
+        }
     }
     let Some(ram_page) = guest_ram().range(gpa0, 4096) else {
         cache::control().promotion_stats.unmapped_refused += 1;

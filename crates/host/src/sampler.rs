@@ -437,11 +437,14 @@ impl Sampler {
         self.objects.finish();
     }
 }
+/// 500 Hz for non-`profile` promotion bells (keeps `--profile` at [`Options::INTERVAL_US`]).
+pub(crate) const PROMOTION_INTERVAL_US: u64 = 2_000;
+
 /// Lightweight ringing loop for non-`profile` promotion (`identical` / `fexc`), sharing the same bell and halt checks
 /// without touching `PCID_STUDY`, profile files, or the control port.
 pub(crate) fn ring_promotion(blocks: &Blocks, bell: crate::vm::Bell, done: &AtomicBool, n: usize) {
     crate::clock::time_constraint();
-    let period = Duration::from_micros(Options::INTERVAL_US);
+    let period = Duration::from_micros(PROMOTION_INTERVAL_US);
     let ready_off =
         cache::LOOKUP_OFFSET + cache::CONTROL + std::mem::offset_of!(cache::Control, bell_ready);
     let mut next = Instant::now();
@@ -747,6 +750,8 @@ mod tests {
             &mut logged,
         );
         assert_eq!(rung, [0], "active non-profile vCPU with bell_ready gets rung even when HEAD_MAGIC != MAGIC and sampler.on() == false");
+        assert_eq!(PROMOTION_INTERVAL_US, 2_000);
+        assert_eq!(Options::INTERVAL_US, 250);
         assert_eq!(blocks.word(0, study(sample::HEAD_RING_TIME)).load(SeqCst), 0, "PCID_STUDY untouched when non-profile");
         crate::execution::set_halted(&memory, 0, 1);
         rung.clear();

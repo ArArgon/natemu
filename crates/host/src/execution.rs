@@ -15304,6 +15304,128 @@ mod tests {
     }
 
     #[test]
+    fn promotion_chunk_reach_and_precompile_preflight() {
+        use super::runtime_cache_s1::{
+            DetachedPossibleInput, DetachedRefuse, chunk_can_reach_slot, preflight_detached_possible,
+        };
+        let chunk_start = cache::REGION_HEAD as u64;
+        let chunk_end = chunk_start + cache::store::CHUNK_BYTES;
+
+        // Same chunk and ±127 MiB reach succeed for both absolute and PIC.
+        for is_pic in [false, true] {
+            assert!(chunk_can_reach_slot(chunk_start + 4, chunk_start, chunk_end, is_pic));
+            assert!(chunk_can_reach_slot(chunk_start + (127 << 20) + 4, chunk_start, chunk_end, is_pic));
+            assert!(chunk_can_reach_slot(
+                chunk_start + (128 << 20) + 4,
+                chunk_start + (1 << 20),
+                chunk_start + (1 << 20) + cache::store::CHUNK_BYTES,
+                is_pic
+            ));
+            // Forward exact reach: min_entry - owner_slot_at == +(1<<27) - 4 fits, +(1<<27) misses.
+            let min_entry = chunk_start + (128 << 20) + u64::from(if is_pic { cache::PIC_LEAD } else { 0 }) + u64::from(exec::ENTRY_OFFSET);
+            assert!(chunk_can_reach_slot(
+                min_entry - ((1 << 27) - 4),
+                chunk_start + (128 << 20),
+                chunk_end + (128 << 20),
+                is_pic
+            ));
+            assert!(!chunk_can_reach_slot(
+                min_entry - (1 << 27),
+                chunk_start + (128 << 20),
+                chunk_end + (128 << 20),
+                is_pic
+            ));
+            // Backward exact reach: max_entry - owner_slot_at == -(1<<27) fits, -(1<<27) - 4 misses.
+            let max_entry = chunk_end - 16 + u64::from(exec::ENTRY_OFFSET);
+            assert!(chunk_can_reach_slot(max_entry + (1 << 27), chunk_start, chunk_end, is_pic));
+            assert!(!chunk_can_reach_slot(max_entry + (1 << 27) + 4, chunk_start, chunk_end, is_pic));
+            // Far chunks (>128 MiB apart) reject.
+            assert!(!chunk_can_reach_slot(chunk_start + (129 << 20) + 4, chunk_start, chunk_end, is_pic));
+        }
+
+        // Minimum space boundary distinguishes abs (ENTRY_OFFSET + 4 = 8) from PIC (PIC_LEAD + 8 = 24).
+        assert!(chunk_can_reach_slot(chunk_start + 4, chunk_start, chunk_start + 8, false));
+        assert!(!chunk_can_reach_slot(chunk_start + 4, chunk_start, chunk_start + 8, true));
+        assert!(chunk_can_reach_slot(chunk_start + 4, chunk_start, chunk_start + 24, true));
+        assert!(!chunk_can_reach_slot(chunk_start + 4, chunk_start + 1, chunk_start + 16, false));
+
+        let base = DetachedPossibleInput {
+            code_chunk_owned: true,
+            chunk_records_count: 1,
+            store_code_used: chunk_start,
+            store_code_end: chunk_end,
+            store_rec_used: cache::FIRST_RECORD_OFFSET,
+            store_rec_end: cache::store::RECORD_CHUNK_BYTES,
+            owner_slot_at: chunk_start + 4,
+            is_pic: false,
+            check_block_at: false,
+            oracle_ids_used: 0,
+            promo_bytes_used: 0,
+            promo_budget_bytes: 1 << 20,
+        };
+        assert_eq!(preflight_detached_possible(base), Ok(()));
+        assert_eq!(preflight_detached_possible(DetachedPossibleInput { is_pic: true, ..base }), Ok(()));
+
+        // Exact refusal classification.
+        assert_eq!(
+            preflight_detached_possible(DetachedPossibleInput {
+                owner_slot_at: chunk_start + (1 << 28),
+                ..base
+            }),
+            Err(DetachedRefuse::BranchOutOfReach)
+        );
+        assert_eq!(
+            preflight_detached_possible(DetachedPossibleInput { code_chunk_owned: false, ..base }),
+            Err(DetachedRefuse::PlacementExcluded)
+        );
+        assert_eq!(
+            preflight_detached_possible(DetachedPossibleInput {
+                chunk_records_count: cache::store::CHUNK_MAX_RECORDS as u32,
+                ..base
+            }),
+            Err(DetachedRefuse::PlacementExcluded)
+        );
+        assert_eq!(
+            preflight_detached_possible(DetachedPossibleInput { store_rec_end: 0, ..base }),
+            Err(DetachedRefuse::PlacementExcluded)
+        );
+        assert_eq!(
+            preflight_detached_possible(DetachedPossibleInput {
+                store_code_end: chunk_start + 8,
+                is_pic: true,
+                ..base
+            }),
+            Err(DetachedRefuse::PlacementExcluded)
+        );
+        assert_eq!(
+            preflight_detached_possible(DetachedPossibleInput {
+                store_rec_used: cache::store::RECORD_CHUNK_BYTES,
+                ..base
+            }),
+            Err(DetachedRefuse::PlacementExcluded)
+        );
+        assert_eq!(
+            preflight_detached_possible(DetachedPossibleInput {
+                check_block_at: true,
+                oracle_ids_used: cache::ORACLE_MAX as u32,
+                ..base
+            }),
+            Err(DetachedRefuse::OracleExhausted)
+        );
+        assert_eq!(
+            preflight_detached_possible(DetachedPossibleInput {
+                promo_bytes_used: 1 << 20,
+                ..base
+            }),
+            Err(DetachedRefuse::BudgetExhausted)
+        );
+        assert_eq!(
+            preflight_detached_possible(DetachedPossibleInput { promo_budget_bytes: 16, ..base }),
+            Err(DetachedRefuse::BudgetExhausted)
+        );
+    }
+
+    #[test]
     fn promotion_check_links_region_evidence_and_k1_audit() {
         let store = cache::store::Layout::new(2, 2 << 20);
         let ram = 2 << 20;
