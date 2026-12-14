@@ -454,15 +454,16 @@ unsafe fn find_from(
                 None => continue,
             }
         }
+        let context = s.cpu.code_context();
+        cache::select_l1(context);
         cache::drain_deferred_promotions();
         if cache::control().promotion >= area::store::PROMOTION_IDENTICAL
             && cache::control().promotion_deferred.active == 0
             && unsafe { service_promotion(s) }
         {
             carry_walks = None;
+            cache::select_l1(context);
         }
-        let context = s.cpu.code_context();
-        cache::select_l1(context);
         let missed = s.generation;
         let (tlb_epoch, invlpg_serial) = {
             let c = cache::control();
@@ -3568,6 +3569,22 @@ unsafe fn try_tier0(
     }
 }
 
+fn promotion_limits_forbid(s: &State, rip: u64, guest_bytes: u32, is_pic: bool) -> bool {
+    let end = rip.saturating_add(u64::from(guest_bytes).max(1));
+    let inside = |a: u64| a >= rip && a < end;
+    (s.stop_at != u64::MAX && inside(s.stop_at))
+        || (s.cpu.dr[5] & DR7_ENABLES != 0 && s.cpu.code_breakpoints().any(inside))
+        || cache::control()
+            .reuse_fences
+            .iter()
+            .any(|&[start, stop]| start < end && rip < stop)
+        || if is_pic {
+            cache::any_limit()
+        } else {
+            cache::limited(rip, guest_bytes)
+        }
+}
+
 fn handle_detached_outcome(
     s: &mut State,
     owner_id: u32,
@@ -3599,6 +3616,7 @@ fn handle_detached_outcome(
         cache::DetachedOutcome::Stale => {
             cache::control().promotion_stats.revalidation_failed += 1;
             cache::release_promotion(token, epoch);
+            cache::clear_sample_nomination(owner_id, epoch, false);
             false
         }
         cache::DetachedOutcome::Flushed => true,
@@ -3676,12 +3694,16 @@ unsafe fn service_promotion(s: &mut State) -> bool {
         || s.cpu.code_mode() != Some(CodeMode::Bits64)
     {
         cache::control().promotion_stats.unsupported_state_refused += 1;
+        cache::clear_sample_nomination(nom.owner_id, nom.store_epoch, false);
         return false;
     }
 
     let epoch = cache::store_epoch();
     if nom.store_epoch != epoch || nom.context != context {
         cache::control().promotion_stats.stale_refused += 1;
+        if nom.store_epoch == epoch {
+            cache::clear_sample_nomination(nom.owner_id, epoch, false);
+        }
         return false;
     }
     if !cache::valid_store_record_id(nom.owner_id) {
@@ -3693,12 +3715,14 @@ unsafe fn service_promotion(s: &mut State) -> bool {
         || cache::state_acquire(owner) & (area::BLOCK_READY | area::BLOCK_DEAD) != area::BLOCK_READY
     {
         cache::control().promotion_stats.stale_refused += 1;
+        cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return false;
     }
     let is_pic = nom.is_pic != 0;
     let slot_at = u64::from(owner.code) + u64::from(ENTRY_OFFSET);
     if cache::word(slot_at) != NOP {
         cache::control().promotion_stats.races += 1;
+        cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return false;
     }
     if cache::eligible_slotted_owner_id(owner) != Some(nom.owner_id)
@@ -3718,6 +3742,7 @@ unsafe fn service_promotion(s: &mut State) -> bool {
 
     let Some((gpa0, leaf)) = page_record::answer_peek(s, nom.rip) else {
         cache::control().promotion_stats.unmapped_refused += 1;
+        cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return false;
     };
     if gpa0 == u64::MAX
@@ -3726,19 +3751,23 @@ unsafe fn service_promotion(s: &mut State) -> bool {
         || !mmio::ram(gpa0)
     {
         cache::control().promotion_stats.unmapped_refused += 1;
+        cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return false;
     }
     if !cache::marked(gpa0) {
         cache::control().promotion_stats.unmapped_refused += 1;
+        cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return false;
     }
     let sg = cache::split_gen(gpa0);
     if sg & 1 != 0 {
         cache::control().promotion_stats.split_gen_refused += 1;
+        cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return false;
     }
     if cache::gen_wrapped() != 0 || !cache::gens_live(owner) {
         cache::control().promotion_stats.stale_refused += 1;
+        cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return false;
     }
     if cache::promo_store_bytes() >= cache::control().promotion_budget_bytes {
@@ -3747,10 +3776,12 @@ unsafe fn service_promotion(s: &mut State) -> bool {
     }
     let Some(ram_page) = guest_ram().range(gpa0, 4096) else {
         cache::control().promotion_stats.unmapped_refused += 1;
+        cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return false;
     };
     let Some(token) = cache::claim_promotion(nom.owner_id) else {
         cache::control().promotion_stats.claim_collisions += 1;
+        cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return false;
     };
 
@@ -3778,19 +3809,18 @@ unsafe fn promote_identical(
     {
         cache::control().promotion_stats.unsupported_state_refused += 1;
         cache::release_promotion(token, epoch);
+        cache::clear_sample_nomination(nom.owner_id, epoch, false);
+        return false;
+    }
+    let is_pic = nom.is_pic != 0;
+    if is_pic && !natemu_abi::pic::reaches(nom.rip & !0xfff) {
+        cache::control().promotion_stats.pic_ineligible += 1;
+        cache::release_promotion(token, epoch);
         return false;
     }
     let page_off = (nom.rip & 4095) as usize;
     let avail = (4096 - page_off).min(natemu_abi::tier0::MAX_GUEST_BYTES);
-    let end = nom.rip.saturating_add(u64::from(owner.guest_bytes).max(1));
-    let inside = |a: u64| a >= nom.rip && a < end;
-    if inside(s.stop_at)
-        || (s.cpu.dr[5] & DR7_ENABLES != 0 && s.cpu.code_breakpoints().any(inside))
-        || cache::control()
-            .reuse_fences
-            .iter()
-            .any(|&[start, stop]| start < end && nom.rip < stop)
-    {
+    if promotion_limits_forbid(s, nom.rip, owner.guest_bytes, is_pic) {
         cache::control().promotion_stats.placement_excluded += 1;
         cache::release_promotion(token, epoch);
         return false;
@@ -3854,6 +3884,7 @@ unsafe fn promote_identical(
     if cache::split_gen(gpa0) != sg || sg & 1 != 0 {
         cache::control().promotion_stats.split_gen_refused += 1;
         cache::release_promotion(token, epoch);
+        cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return false;
     }
     if cache::gen_wrapped() != 0
@@ -3864,10 +3895,10 @@ unsafe fn promote_identical(
     {
         cache::control().promotion_stats.revalidation_failed += 1;
         cache::release_promotion(token, epoch);
+        cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return false;
     }
-    let is_pic = nom.is_pic != 0;
-    if is_pic && !emitted.relocatable {
+    if is_pic && (!emitted.relocatable || !natemu_abi::pic::reaches(nom.rip & !0xfff)) {
         cache::control().promotion_stats.pic_ineligible += 1;
         cache::release_promotion(token, epoch);
         return false;
@@ -3877,6 +3908,7 @@ unsafe fn promote_identical(
     } else {
         &[]
     };
+    let mut drained = false;
     let outcome = cache::place_detached(
         nom.owner_id,
         token,
@@ -3897,11 +3929,12 @@ unsafe fn promote_identical(
         false,
         0,
         &mut || {
+            drained = true;
             take_invalidations(s);
             cache::store_epoch()
         },
     );
-    handle_detached_outcome(s, nom.owner_id, epoch, token, outcome)
+    handle_detached_outcome(s, nom.owner_id, epoch, token, outcome) || drained
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3915,6 +3948,17 @@ unsafe fn promote_fexc(
     token: u64,
     ram_page: *const u8,
 ) -> bool {
+    let is_pic = nom.is_pic != 0;
+    if is_pic && !natemu_abi::pic::reaches(nom.rip & !0xfff) {
+        cache::control().promotion_stats.pic_ineligible += 1;
+        cache::release_promotion(token, epoch);
+        return false;
+    }
+    if promotion_limits_forbid(s, nom.rip, owner.guest_bytes, is_pic) {
+        cache::control().promotion_stats.placement_excluded += 1;
+        cache::release_promotion(token, epoch);
+        return false;
+    }
     let page_off = (nom.rip & 4095) as usize;
     let page_avail = 4096 - page_off;
     let page_gen = owner.page_generations[0];
@@ -4023,6 +4067,7 @@ unsafe fn promote_fexc(
     if !cache::promotion_claim_matches_epoch(nom.owner_id, token, epoch) {
         cache::control().promotion_stats.revalidation_failed += 1;
         cache::release_promotion(token, epoch);
+        cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return true;
     }
     let owner_after = cache::block_by_id(nom.owner_id);
@@ -4037,33 +4082,38 @@ unsafe fn promote_fexc(
     {
         cache::control().promotion_stats.revalidation_failed += 1;
         cache::release_promotion(token, epoch);
+        cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return true;
     }
     if cache::word(u64::from(owner_after.code) + u64::from(ENTRY_OFFSET)) != NOP {
         cache::control().promotion_stats.races += 1;
         cache::release_promotion(token, epoch);
+        cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return true;
     }
     let sg_after = cache::split_gen(gpa0);
     if sg_after != sg || sg_after & 1 != 0 {
         cache::control().promotion_stats.split_gen_refused += 1;
         cache::release_promotion(token, epoch);
+        cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return true;
     }
-    let is_pic = nom.is_pic != 0;
     let Some((cur_gpa, cur_leaf)) = page_record::answer_peek(s, nom.rip) else {
         cache::control().promotion_stats.revalidation_failed += 1;
         cache::release_promotion(token, epoch);
+        cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return true;
     };
     if cur_gpa != gpa0 || (is_pic && cur_leaf & area::WALK_GLOBAL != 0) || !mmio::ram(cur_gpa) {
         cache::control().promotion_stats.revalidation_failed += 1;
         cache::release_promotion(token, epoch);
+        cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return true;
     }
     let Some(ram_after) = guest_ram().range(gpa0, 4096) else {
         cache::control().promotion_stats.revalidation_failed += 1;
         cache::release_promotion(token, epoch);
+        cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return true;
     };
     let post_hash = natemu_abi::sample::hash(unsafe {
@@ -4072,9 +4122,10 @@ unsafe fn promote_fexc(
     if post_hash != pre_hash {
         cache::control().promotion_stats.revalidation_failed += 1;
         cache::release_promotion(token, epoch);
+        cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return true;
     }
-    if rep.sti_first != 0 {
+    if rep.sti_first != 0 || promotion_limits_forbid(s, nom.rip, h.guest_bytes, is_pic) {
         cache::control().promotion_stats.placement_excluded += 1;
         cache::release_promotion(token, epoch);
         return true;
@@ -4090,6 +4141,7 @@ unsafe fn promote_fexc(
         if !canonical(nom.rip)
             || !canonical(end_rip)
             || (nom.rip >> 63) != (end_rip >> 63)
+            || !natemu_abi::pic::reaches(nom.rip & !0xfff)
             || ((owner_after.rip ^ nom.rip) & ((1 << 63) | 0xfff)) != 0
             || cur_leaf & area::WALK_GLOBAL != 0
             || rep.relocatable == 0

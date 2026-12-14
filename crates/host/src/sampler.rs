@@ -83,6 +83,8 @@ pub struct Sampler {
     pub(crate) port_ignored: AtomicU64,
     /// The performance log's snapshot, for a mark's `snap` line.
     snap: Option<Blocks>,
+    /// Shared vCPU control blocks for syncing `Control::profile_active` on start and toggle.
+    blocks: Mutex<Option<Blocks>>,
 }
 /// A file written in order, its first write error kept (reported once at the end).
 struct Out {
@@ -149,6 +151,7 @@ impl Sampler {
             drains: AtomicU64::new(0),
             port_accesses: AtomicU64::new(0),
             port_ignored: AtomicU64::new(0),
+            blocks: Mutex::new(snap.clone()),
             snap,
         }))
     }
@@ -165,10 +168,26 @@ impl Sampler {
     fn host(&self, r: HostRecord) {
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).push(r.encode());
     }
+    fn profile_active_off() -> usize {
+        cache::LOOKUP_OFFSET + cache::CONTROL + std::mem::offset_of!(cache::Control, profile_active)
+    }
+    fn write_profile_active(blocks: &Blocks, n: usize, active: bool) {
+        let off = Self::profile_active_off();
+        let val = u64::from(active);
+        for v in 0..n {
+            blocks.word(v, off).store(val, SeqCst);
+        }
+    }
     /// Turns sampling on or off (`cause`: [`sample::BY_PORT`] and the writing vCPU, or [`sample::BY_SIGNAL`]): the flag,
-    /// then the sequence number, logged with the time of the store.
+    /// `Control::profile_active`, then the sequence number, logged with the time of the store.
     pub(crate) fn set(&self, on: bool, cause: u32, vcpu: u32) {
-        self.on.store(on, SeqCst);
+        {
+            let guard = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+            self.on.store(on, SeqCst);
+            if let Some(blocks) = guard.as_ref() {
+                Self::write_profile_active(blocks, self.n, on);
+            }
+        }
         let seq = self.seq.fetch_add(1, SeqCst) + 1;
         let time = crate::clock::now();
         self.host(HostRecord {
@@ -194,7 +213,7 @@ impl Sampler {
             crate::perf::line(&blocks.snap());
         }
     }
-    /// Before the vCPUs run: each one's bell INTID in its head (`intid(v)`), the first clock pair and the starting state.
+    /// Before the vCPUs run: each one's bell INTID in its head (`intid(v)`), `Control::profile_active`, the first clock pair and the starting state.
     pub(crate) fn begin(&self, blocks: &Blocks, intid: impl Fn(usize) -> u32) {
         let bell_off =
             cache::LOOKUP_OFFSET + cache::CONTROL + std::mem::offset_of!(cache::Control, bell_intid);
@@ -202,6 +221,11 @@ impl Sampler {
             let id = u64::from(intid(v));
             blocks.word(v, study(sample::HEAD_BELL)).store(id, SeqCst);
             blocks.word(v, bell_off).store(id, SeqCst);
+        }
+        {
+            let mut guard = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
+            Self::write_profile_active(blocks, self.n, self.on());
+            *guard = Some(blocks.clone());
         }
         self.clock(&mut self.samples.lock().unwrap_or_else(|e| e.into_inner()));
         self.host(HostRecord {
@@ -253,10 +277,17 @@ impl Sampler {
         let (seq, start) = (self.seq.load(SeqCst), crate::clock::now());
         let mut rung = 0;
         let promo_bells = self.promotion_bells.load(SeqCst);
-        let sampling_on = self.on();
         let ready_off =
             cache::LOOKUP_OFFSET + cache::CONTROL + std::mem::offset_of!(cache::Control, bell_ready);
+        let active_off = Self::profile_active_off();
         for v in 0..self.n {
+            let mut sampling_on = self.on();
+            blocks.word(v, active_off).store(u64::from(sampling_on), SeqCst);
+            let sampling_now = self.on();
+            if sampling_now != sampling_on {
+                sampling_on = sampling_now;
+                blocks.word(v, active_off).store(u64::from(sampling_on), SeqCst);
+            }
             let profile_on = sampling_on
                 && blocks.word(v, study(sample::HEAD_MAGIC)).load(SeqCst) == sample::MAGIC;
             let promo_on = promo_bells && blocks.word(v, ready_off).load(SeqCst) != 0;
@@ -728,6 +759,75 @@ mod tests {
             &mut logged,
         );
         assert!(rung.is_empty(), "halted vCPU is skipped for promotion bells");
+        for ext in ["samples", "objects"] {
+            let _ = std::fs::remove_file(opts.file(ext));
+        }
+    }
+
+    #[test]
+    fn profile_active_tracks_from_start_and_toggles_with_promotion_bells() {
+        const BLOCK: usize = 2 << 20;
+        let stride = (cache::GLOBAL_OFFSET + cache::GLOBAL_BYTES).next_multiple_of(BLOCK);
+        let memory = Arc::new(crate::memory::Memory::with_size(2 * stride).unwrap());
+        let blocks = Blocks::for_tests(memory.clone(), 2, stride);
+        let name = temp("profile-active");
+        let mut opts = Options::new(&name);
+        opts.from_start = false; // `--profile-start guest`
+        let s = Sampler::new(&opts, 2, Some(blocks.clone())).unwrap();
+        s.set_promotion_bells(true);
+        s.begin(&blocks, |v| 200 + v as u32);
+
+        let active_off = Sampler::profile_active_off();
+        let ready_off =
+            cache::LOOKUP_OFFSET + cache::CONTROL + std::mem::offset_of!(cache::Control, bell_ready);
+        for v in 0..2 {
+            blocks.word(v, study(sample::HEAD_MAGIC)).store(sample::MAGIC, SeqCst);
+            blocks.word(v, ready_off).store(1, SeqCst);
+            assert_eq!(blocks.word(v, active_off).load(SeqCst), 0, "off at start with from_start = false");
+        }
+
+        // Promotion bells ring while profile_active stays 0, without writing HEAD_RING_TIME or counting C_RINGS.
+        let (mut rung, mut logged) = (Vec::new(), u64::MAX);
+        s.pass(&blocks, |v| {
+            assert_eq!(blocks.word(v, active_off).load(SeqCst), 0);
+            rung.push(v);
+            true
+        }, &mut logged);
+        assert_eq!(rung, [0, 1]);
+        assert_eq!(blocks.word(0, study(sample::HEAD_RING_TIME)).load(SeqCst), 0);
+        assert_eq!(s.rings[0].load(SeqCst), 0);
+
+        // Guest/signal start immediately flips profile_active to 1 before pass.
+        s.set(true, sample::BY_PORT, 0);
+        for v in 0..2 {
+            assert_eq!(blocks.word(v, active_off).load(SeqCst), 1);
+        }
+        rung.clear();
+        s.pass(&blocks, |v| {
+            assert_eq!(blocks.word(v, active_off).load(SeqCst), 1);
+            rung.push(v);
+            true
+        }, &mut logged);
+        assert_eq!(rung, [0, 1]);
+        assert_ne!(blocks.word(0, study(sample::HEAD_RING_TIME)).load(SeqCst), 0);
+        assert_eq!(s.rings[0].load(SeqCst), 1);
+
+        // Toggling off immediately clears profile_active back to 0.
+        s.set(false, sample::BY_SIGNAL, u32::MAX);
+        for v in 0..2 {
+            assert_eq!(blocks.word(v, active_off).load(SeqCst), 0);
+        }
+        blocks.word(0, study(sample::HEAD_RING_TIME)).store(0, SeqCst);
+        rung.clear();
+        s.pass(&blocks, |v| {
+            assert_eq!(blocks.word(v, active_off).load(SeqCst), 0);
+            rung.push(v);
+            true
+        }, &mut logged);
+        assert_eq!(rung, [0, 1]);
+        assert_eq!(blocks.word(0, study(sample::HEAD_RING_TIME)).load(SeqCst), 0);
+        assert_eq!(s.rings[0].load(SeqCst), 1);
+
         for ext in ["samples", "objects"] {
             let _ = std::fs::remove_file(opts.file(ext));
         }

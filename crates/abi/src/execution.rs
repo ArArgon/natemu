@@ -842,8 +842,9 @@ pub mod cache {
         pub const PROMOTION_FEXC: u64 = 3;
         pub const PROMOTION_THRESHOLD_DEFAULT: u64 = 16;
         pub const PROMOTION_BUDGET_DEFAULT: u64 = 4 << 20;
-        pub const PROMO_CLAIMS: usize = 512;
-        pub const PROMO_SAMPLES: usize = 1024;
+        pub const PROMO_CLAIMS: usize = 1024;
+        pub const PROMO_SAMPLES: usize = 16384;
+        pub const PROMO_SAMPLE_WAYS: usize = 8;
 
         /// Cross-vCPU owner sample aggregator slot (`packed = (count << 32) | owner_id` for single-word atomic updates).
         #[repr(C)]
@@ -2474,6 +2475,9 @@ pub mod cache {
         pub bell_held: u64,
         /// Non-zero once this vCPU's GIC/cache state is ready to accept sample bells.
         pub bell_ready: u64,
+        /// Non-zero while EL0 profiling is active; gates `profile` sample ring writes so promotion bells
+        /// during `--profile-start guest` or toggled-off windows do not emit profile records.
+        pub profile_active: u64,
         /// Private pending nomination (cleared in `cache::reset`).
         pub promotion_nomination: PromotionNomination,
         /// Private deferred slot installation awaiting peer sync / retry (cleared in `cache::reset`).

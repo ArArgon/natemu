@@ -9,9 +9,10 @@ use natemu_abi::{
         ENTRY_OFFSET,
         cache::{
             BLOCK_DEAD, BLOCK_READY, BLOCK_UNREADY, BLOCK_UNSHAREABLE, BLOCK_UNUSED_FLAGS, Block,
-            DEAD, DETACHED, INSTANCE, INTERPRETED, ORACLE_MAX, PIC_LEAD, RECORD_ALIGN, RELOCATABLE,
-            STEP, SYSTEM, SegFill, TAIL_FLAG, TRANSLATION, WALK_GLOBAL, detached_slot_matches,
-            shares, store::{CHUNK_MAX_RECORDS, GEN_ROLLED},
+            DEAD, DETACHED, INSTANCE, INTERPRETED, ORACLE_MAX, PIC_LEAD, PromotionNomination,
+            PromotionStats, RECORD_ALIGN, RELOCATABLE, STEP, SYSTEM, SegFill, TAIL_FLAG,
+            TRANSLATION, WALK_GLOBAL, detached_slot_matches, shares,
+            store::{CHUNK_MAX_RECORDS, GEN_ROLLED},
         },
     },
     fkeys, pic,
@@ -1752,4 +1753,334 @@ pub fn detached_target_matches(
     same_epoch: bool,
 ) -> bool {
     detached_slot_matches(owner, dest, branch_target_off, code_va, state_acquire(dest), same_epoch)
+}
+
+/// Transient exclusive lock value in `PromotionSample::packed` (`owner_id = 0`, `count = 0`,
+/// `PROMO_SAMPLE_NOMINATED` bit set). Disjoint from `0` (empty) and every valid `owner_id != 0` entry.
+#[allow(dead_code)]
+pub const PROMO_SAMPLE_LOCKED: u64 = natemu_abi::execution::cache::store::PROMO_SAMPLE_NOMINATED;
+
+enum SampleInc {
+    Done(bool),
+    NotThisOwner,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_increment_sample_slot(
+    slot: &[AtomicU64; 2],
+    owner_id: u32,
+    epoch: u64,
+    rip: u64,
+    context: u64,
+    is_pic: bool,
+    threshold: u64,
+    nom_slot: &mut PromotionNomination,
+    stats: &mut PromotionStats,
+    get_store_epoch: &impl Fn() -> u64,
+) -> SampleInc {
+    use natemu_abi::execution::cache::store;
+    let epoch_atom = &slot[0];
+    let packed_atom = &slot[1];
+    let mut cur = packed_atom.load(Ordering::Acquire);
+    loop {
+        if cur == 0 || cur == PROMO_SAMPLE_LOCKED {
+            return SampleInc::NotThisOwner;
+        }
+        if epoch_atom.load(Ordering::Acquire) != epoch || get_store_epoch() != epoch {
+            return SampleInc::NotThisOwner;
+        }
+        let cur_owner = (cur & store::PROMO_SAMPLE_OWNER_MASK) as u32;
+        if cur_owner != owner_id {
+            return SampleInc::NotThisOwner;
+        }
+        if cur & store::PROMO_SAMPLE_NOMINATED != 0 {
+            return SampleInc::Done(false);
+        }
+        let cur_count = (cur & store::PROMO_SAMPLE_COUNT_MASK) >> store::PROMO_SAMPLE_COUNT_SHIFT;
+        let new_count = cur_count
+            .saturating_add(1)
+            .min(store::PROMO_SAMPLE_MAX_COUNT);
+        let nom = new_count >= threshold && nom_slot.valid == 0;
+        let mut next = u64::from(owner_id) | (new_count << store::PROMO_SAMPLE_COUNT_SHIFT);
+        if nom {
+            next |= store::PROMO_SAMPLE_NOMINATED;
+        }
+        match packed_atom.compare_exchange(cur, next, Ordering::SeqCst, Ordering::Acquire) {
+            Ok(_) => {
+                if nom {
+                    *nom_slot = PromotionNomination {
+                        valid: 1,
+                        store_epoch: epoch,
+                        rip,
+                        context,
+                        owner_id,
+                        is_pic: u32::from(is_pic),
+                    };
+                    stats.nominated += 1;
+                    return SampleInc::Done(true);
+                }
+                return SampleInc::Done(false);
+            }
+            Err(now) => cur = now,
+        }
+    }
+}
+
+/// Aggregates a sample hit for `(owner_id, epoch)` in `PromotionStore::samples` using 8-way bounded
+/// linear probing (`PROMO_SAMPLE_WAYS`) with priority reuse:
+/// 1) empty or stale-epoch slots,
+/// 2) retired incumbents (`is_retired`: dead or already patched),
+/// 3) cold un-nominated incumbents with `count == 1`.
+/// Only latches `PROMO_SAMPLE_NOMINATED` when `nom_slot.valid == 0` so a pending nomination never locks
+/// out another hot block silently.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn record_sample_nomination_in(
+    samples: &[[AtomicU64; 2]],
+    owner_id: u32,
+    epoch: u64,
+    rip: u64,
+    context: u64,
+    is_pic: bool,
+    threshold: u64,
+    nom_slot: &mut PromotionNomination,
+    stats: &mut PromotionStats,
+    get_store_epoch: &impl Fn() -> u64,
+    is_retired: &impl Fn(u32) -> bool,
+) -> bool {
+    use natemu_abi::execution::cache::store;
+    if owner_id == 0
+        || u64::from(owner_id) > store::PROMO_SAMPLE_OWNER_MASK
+        || epoch == 0
+        || samples.len() != store::PROMO_SAMPLES
+        || get_store_epoch() != epoch
+    {
+        return false;
+    }
+    let threshold = threshold.clamp(1, store::PROMO_SAMPLE_MAX_COUNT);
+    let base = store::promo_sample_slot(owner_id);
+    let mask = store::PROMO_SAMPLES - 1;
+
+    for _attempt in 0..2 {
+        // Pass 1: find an existing `(epoch, owner_id)` entry across the 8 ways and increment it.
+        for step in 0..store::PROMO_SAMPLE_WAYS {
+            let idx = (base + step) & mask;
+            match try_increment_sample_slot(
+                &samples[idx],
+                owner_id,
+                epoch,
+                rip,
+                context,
+                is_pic,
+                threshold,
+                nom_slot,
+                stats,
+                get_store_epoch,
+            ) {
+                SampleInc::Done(triggered) => return triggered,
+                SampleInc::NotThisOwner => {}
+            }
+        }
+
+        // Pass 2: select the highest-priority reusable slot among the 8 ways.
+        let mut pref1: Option<(usize, u64)> = None;
+        let mut pref2: Option<(usize, u64)> = None;
+        let mut pref3: Option<(usize, u64)> = None;
+        let mut saw_locked = false;
+
+        for step in 0..store::PROMO_SAMPLE_WAYS {
+            if get_store_epoch() != epoch {
+                return false;
+            }
+            let idx = (base + step) & mask;
+            let epoch_atom = &samples[idx][0];
+            let packed_atom = &samples[idx][1];
+            let cur = packed_atom.load(Ordering::Acquire);
+            if cur == PROMO_SAMPLE_LOCKED {
+                saw_locked = true;
+                continue;
+            }
+            let cur_epoch = epoch_atom.load(Ordering::Acquire);
+            if cur == 0 || cur_epoch != epoch {
+                if pref1.is_none() {
+                    pref1 = Some((idx, cur));
+                }
+                continue;
+            }
+            let cur_owner = (cur & store::PROMO_SAMPLE_OWNER_MASK) as u32;
+            if cur_owner == owner_id {
+                match try_increment_sample_slot(
+                    &samples[idx],
+                    owner_id,
+                    epoch,
+                    rip,
+                    context,
+                    is_pic,
+                    threshold,
+                    nom_slot,
+                    stats,
+                    get_store_epoch,
+                ) {
+                    SampleInc::Done(triggered) => return triggered,
+                    SampleInc::NotThisOwner => {
+                        saw_locked = true;
+                        continue;
+                    }
+                }
+            }
+            if pref2.is_none() && is_retired(cur_owner) {
+                pref2 = Some((idx, cur));
+            } else if pref3.is_none() {
+                let already_nominated = cur & store::PROMO_SAMPLE_NOMINATED != 0;
+                let cur_count =
+                    (cur & store::PROMO_SAMPLE_COUNT_MASK) >> store::PROMO_SAMPLE_COUNT_SHIFT;
+                if !already_nominated && cur_count == 1 {
+                    pref3 = Some((idx, cur));
+                }
+            }
+        }
+
+        let nom = 1 >= threshold && nom_slot.valid == 0;
+        let mut new_packed = u64::from(owner_id) | (1u64 << store::PROMO_SAMPLE_COUNT_SHIFT);
+        if nom {
+            new_packed |= store::PROMO_SAMPLE_NOMINATED;
+        }
+
+        if let Some((idx, cur)) = pref1 {
+            let epoch_atom = &samples[idx][0];
+            let packed_atom = &samples[idx][1];
+            if packed_atom
+                .compare_exchange(cur, PROMO_SAMPLE_LOCKED, Ordering::SeqCst, Ordering::Acquire)
+                .is_ok()
+            {
+                if get_store_epoch() != epoch {
+                    epoch_atom.store(0, Ordering::SeqCst);
+                    packed_atom.store(0, Ordering::SeqCst);
+                    return false;
+                }
+                epoch_atom.store(epoch, Ordering::SeqCst);
+                packed_atom.store(new_packed, Ordering::SeqCst);
+                stats.distinct_owners += 1;
+                if nom {
+                    *nom_slot = PromotionNomination {
+                        valid: 1,
+                        store_epoch: epoch,
+                        rip,
+                        context,
+                        owner_id,
+                        is_pic: u32::from(is_pic),
+                    };
+                    stats.nominated += 1;
+                    return true;
+                }
+                return false;
+            }
+            continue;
+        }
+
+        if let Some((idx, cur)) = pref2.or(pref3) {
+            let epoch_atom = &samples[idx][0];
+            let packed_atom = &samples[idx][1];
+            if epoch_atom.load(Ordering::Acquire) == epoch
+                && get_store_epoch() == epoch
+                && packed_atom
+                    .compare_exchange(cur, new_packed, Ordering::SeqCst, Ordering::Acquire)
+                    .is_ok()
+            {
+                stats.distinct_owners += 1;
+                if nom {
+                    *nom_slot = PromotionNomination {
+                        valid: 1,
+                        store_epoch: epoch,
+                        rip,
+                        context,
+                        owner_id,
+                        is_pic: u32::from(is_pic),
+                    };
+                    stats.nominated += 1;
+                    return true;
+                }
+                return false;
+            }
+            continue;
+        }
+
+        if !saw_locked {
+            return false;
+        }
+    }
+    false
+}
+
+/// Clears or resets `(owner_id, epoch)` across the 8 sample ways:
+/// - `free_slot == true`: atomically frees the bucket (`epoch = 0, packed = 0`) after successful slot install.
+/// - `free_slot == false`: clears `PROMO_SAMPLE_NOMINATED` and resets count to `0` after a transient decline
+///   so the owner can re-nominate after another `threshold` samples.
+#[allow(dead_code)]
+pub fn clear_sample_nomination_in(
+    samples: &[[AtomicU64; 2]],
+    owner_id: u32,
+    epoch: u64,
+    free_slot: bool,
+    get_store_epoch: &impl Fn() -> u64,
+) {
+    use natemu_abi::execution::cache::store;
+    if owner_id == 0
+        || u64::from(owner_id) > store::PROMO_SAMPLE_OWNER_MASK
+        || epoch == 0
+        || samples.len() != store::PROMO_SAMPLES
+        || get_store_epoch() != epoch
+    {
+        return;
+    }
+    let base = store::promo_sample_slot(owner_id);
+    let mask = store::PROMO_SAMPLES - 1;
+    for step in 0..store::PROMO_SAMPLE_WAYS {
+        let idx = (base + step) & mask;
+        let epoch_atom = &samples[idx][0];
+        let packed_atom = &samples[idx][1];
+        let mut cur = packed_atom.load(Ordering::Acquire);
+        loop {
+            if cur == 0 || cur == PROMO_SAMPLE_LOCKED {
+                break;
+            }
+            if epoch_atom.load(Ordering::Acquire) != epoch || get_store_epoch() != epoch {
+                break;
+            }
+            let cur_owner = (cur & store::PROMO_SAMPLE_OWNER_MASK) as u32;
+            if cur_owner != owner_id {
+                break;
+            }
+            if free_slot {
+                match packed_atom.compare_exchange(
+                    cur,
+                    PROMO_SAMPLE_LOCKED,
+                    Ordering::SeqCst,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        if get_store_epoch() == epoch {
+                            epoch_atom.store(0, Ordering::SeqCst);
+                            packed_atom.store(0, Ordering::SeqCst);
+                        }
+                        break;
+                    }
+                    Err(now) => cur = now,
+                }
+            } else {
+                let next = u64::from(owner_id);
+                if cur == next {
+                    break;
+                }
+                match packed_atom.compare_exchange(
+                    cur,
+                    next,
+                    Ordering::SeqCst,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(now) => cur = now,
+                }
+            }
+        }
+    }
 }

@@ -63,7 +63,10 @@ impl natemu_abi::sample::Bells for Bells {
 #[cfg(feature = "profile")]
 mod on {
     use crate::cache;
-    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use core::sync::atomic::{
+        AtomicU64,
+        Ordering::{Acquire, Relaxed},
+    };
     use natemu_abi::NativeFrame;
     use natemu_abi::execution::cache::{DETACHED, PCID_STUDY, PIC, STEP, TAIL_FLAG, TIER0};
     use natemu_abi::sample::{self as sm, BlockView, Head, Places, Ring};
@@ -83,8 +86,14 @@ mod on {
     const IN_WAIT: usize = core::mem::offset_of!(Head, bells_in_wait);
     const UNKNOWN: usize = core::mem::offset_of!(Head, unknown_calls);
 
+    #[inline(always)]
+    fn profile_active() -> bool {
+        // SAFETY: `Control::profile_active` is a single host-written u64 word in this vCPU's lookup control page.
+        unsafe { AtomicU64::from_ptr(&raw mut cache::control().profile_active) }.load(Acquire) != 0
+    }
+
     pub(super) fn in_wait() {
-        if word(sm::HEAD_MAGIC).load(Relaxed) == sm::MAGIC {
+        if word(sm::HEAD_MAGIC).load(Relaxed) == sm::MAGIC && profile_active() {
             add(IN_WAIT);
         }
     }
@@ -155,7 +164,7 @@ mod on {
     }
 
     pub(super) fn record_sample(frame: &NativeFrame, elr: u64, t0: u64) {
-        if word(sm::HEAD_MAGIC).load(Relaxed) != sm::MAGIC {
+        if word(sm::HEAD_MAGIC).load(Relaxed) != sm::MAGIC || !profile_active() {
             return;
         }
         add(BELLS);

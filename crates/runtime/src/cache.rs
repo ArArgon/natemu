@@ -468,7 +468,7 @@ pub fn direct_links_made() -> bool {
     unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) }.load(SeqCst) != 0
 }
 /// U3: whether a block of `bytes` at `rip` overlaps any vCPU's published limit ([`crate::cache_s1::limited`]).
-fn limited(rip: u64, bytes: u32) -> bool {
+pub fn limited(rip: u64, bytes: u32) -> bool {
     let vcpus = unsafe { (&raw const (*(STATE_VA as *const State)).vcpus).read_volatile() as usize }.min(MAX_VCPUS);
     crate::cache_s1::limited(
         (0..vcpus).flat_map(|v| {
@@ -480,7 +480,7 @@ fn limited(rip: u64, bytes: u32) -> bool {
 }
 /// U6: whether any vCPU has published a limit at all (a link into position-independent code is taken at addresses
 /// the linker cannot list, so one limit anywhere holds it off).
-fn any_limit() -> bool {
+pub fn any_limit() -> bool {
     let vcpus = unsafe { (&raw const (*(STATE_VA as *const State)).vcpus).read_volatile() as usize }.min(MAX_VCPUS);
     (0..vcpus).any(|v| {
         (0..area::store::LIMITS).any(|k| limit_words(v, k)[0].load(SeqCst) < limit_words(v, k)[1].load(SeqCst))
@@ -5755,14 +5755,15 @@ pub(crate) fn reclaim_store_stopped(preclaim: u8) {
         AtomicU64::from_ptr(&raw mut (*h).l2_live).store(0, SeqCst);
         AtomicU64::from_ptr(&raw mut (*h).direct_links).store(0, SeqCst);
         let ps = promo_store();
-        AtomicU64::from_ptr(&raw mut (*ps).bytes).store(0, SeqCst);
+        AtomicU64::from_ptr(&raw mut (*ps).bytes).store(0, core::sync::atomic::Ordering::Relaxed);
         for slot in &mut (*ps).claims {
-            AtomicU64::from_ptr(slot).store(0, SeqCst);
+            AtomicU64::from_ptr(slot).store(0, core::sync::atomic::Ordering::Relaxed);
         }
         for s in &mut (*ps).samples {
-            AtomicU64::from_ptr(&raw mut s.epoch).store(0, SeqCst);
-            AtomicU64::from_ptr(&raw mut s.packed).store(0, SeqCst);
+            AtomicU64::from_ptr(&raw mut s.epoch).store(0, core::sync::atomic::Ordering::Relaxed);
+            AtomicU64::from_ptr(&raw mut s.packed).store(0, core::sync::atomic::Ordering::Relaxed);
         }
+        core::sync::atomic::fence(SeqCst);
         // D10: the VM-wide slot numbers go with the blocks that encode them.
         for slot in vm_slots() {
             slot.store(area::NO_CONTEXT, SeqCst);
@@ -6844,8 +6845,28 @@ pub fn find_slotted_tier0_owner(rip: u64, context: u64, gpa0: u64) -> Option<(u3
     None
 }
 
-/// Aggregates a sample hit for `(owner_id, epoch)` in `PromotionStore::samples` and captures a nomination
-/// into `Control::promotion_nomination` on threshold crossing. Returns `true` when this call sets a nomination.
+const _: () = assert!(
+    core::mem::size_of::<[AtomicU64; 2]>() == core::mem::size_of::<store::PromotionSample>()
+        && core::mem::align_of::<[AtomicU64; 2]>() == core::mem::align_of::<store::PromotionSample>()
+        && core::mem::offset_of!(store::PromotionSample, epoch) == 0
+        && core::mem::offset_of!(store::PromotionSample, packed) == 8
+);
+
+fn promo_samples_slice() -> &'static [[AtomicU64; 2]] {
+    let ps = promo_store();
+    // SAFETY: `PromotionStore::samples` is `[PromotionSample; PROMO_SAMPLES]`, layout-identical to `[AtomicU64; 2]`,
+    // and only accessed atomically.
+    unsafe {
+        core::slice::from_raw_parts(
+            (&raw mut (*ps).samples).cast::<[AtomicU64; 2]>(),
+            store::PROMO_SAMPLES,
+        )
+    }
+}
+
+/// Aggregates a sample hit for `(owner_id, epoch)` in `PromotionStore::samples` using 8-way bounded
+/// linear probing and captures a nomination into `Control::promotion_nomination` on threshold crossing.
+/// Returns `true` when this call sets a nomination.
 pub fn record_sample_nomination(
     owner_id: u32,
     epoch: u64,
@@ -6856,74 +6877,51 @@ pub fn record_sample_nomination(
     if !valid_store_record_id(owner_id) || epoch == 0 || store_epoch() != epoch {
         return false;
     }
-    let slot = store::promo_sample_slot(owner_id);
-    let ps = promo_store();
-    let epoch_atom = unsafe { AtomicU64::from_ptr(&raw mut (*ps).samples[slot].epoch) };
-    let packed_atom = unsafe { AtomicU64::from_ptr(&raw mut (*ps).samples[slot].packed) };
-    let mut se = epoch_atom.load(Acquire);
-    if se == 0 {
-        match epoch_atom.compare_exchange(0, epoch, SeqCst, Acquire) {
-            Ok(_) => se = epoch,
-            Err(now) => se = now,
-        }
-    }
-    if se != epoch {
-        return false;
-    }
-    let threshold = control().promotion_threshold.max(1);
-    let mut cur = packed_atom.load(Acquire);
-    let (newly_claimed_owner, trigger) = loop {
-        if store_epoch() != epoch || epoch_atom.load(Acquire) != epoch {
-            return false;
-        }
-        let cur_owner = (cur & store::PROMO_SAMPLE_OWNER_MASK) as u32;
-        let cur_count = (cur & store::PROMO_SAMPLE_COUNT_MASK) >> store::PROMO_SAMPLE_COUNT_SHIFT;
-        let already_nominated = cur & store::PROMO_SAMPLE_NOMINATED != 0;
-        let (next, became_owner, should_nominate) = if cur == 0 {
-            let nom = 1 >= threshold;
-            let mut v = u64::from(owner_id) | (1u64 << store::PROMO_SAMPLE_COUNT_SHIFT);
-            if nom && control().promotion_nomination.valid == 0 {
-                v |= store::PROMO_SAMPLE_NOMINATED;
-            }
-            (v, true, nom)
-        } else if cur_owner == owner_id {
-            if already_nominated {
-                return false;
-            }
-            let new_count = cur_count
-                .saturating_add(1)
-                .min(store::PROMO_SAMPLE_MAX_COUNT);
-            let nom = new_count >= threshold;
-            let mut v = u64::from(owner_id) | (new_count << store::PROMO_SAMPLE_COUNT_SHIFT);
-            if nom && control().promotion_nomination.valid == 0 {
-                v |= store::PROMO_SAMPLE_NOMINATED;
-            }
-            (v, false, nom)
-        } else {
-            return false;
-        };
-        match packed_atom.compare_exchange(cur, next, SeqCst, Acquire) {
-            Ok(_) => break (became_owner, should_nominate),
-            Err(now) => cur = now,
-        }
-    };
+    let samples = promo_samples_slice();
     let c = control();
-    if newly_claimed_owner {
-        c.promotion_stats.distinct_owners += 1;
+    let threshold = c.promotion_threshold;
+    let store_row_end = c.store_row_end;
+    let is_retired = |cur_owner: u32| -> bool {
+        if !valid_store_record_id(cur_owner) {
+            return true;
+        }
+        let b = block_by_id(cur_owner);
+        if is_dead(b) || b.code_size < natemu_abi::execution::ENTRY_OFFSET + 4 {
+            return true;
+        }
+        let entry_off = b.entry_at(0);
+        entry_off.checked_add(4).is_none_or(|e| e > store_row_end)
+            || word(entry_off) != natemu_abi::execution::NOP
+    };
+    crate::cache_s1::record_sample_nomination_in(
+        samples,
+        owner_id,
+        epoch,
+        rip,
+        context,
+        is_pic,
+        threshold,
+        &mut c.promotion_nomination,
+        &mut c.promotion_stats,
+        &store_epoch,
+        &is_retired,
+    )
+}
+
+/// Clears or resets `(owner_id, epoch)` across the 8 sample ways (`free_slot = true` frees the bucket
+/// after `patch_word` succeeds; `free_slot = false` clears `PROMO_SAMPLE_NOMINATED` and resets count to `0`
+/// on transient declines so the owner can re-nominate after another `threshold` samples).
+pub fn clear_sample_nomination(owner_id: u32, epoch: u64, free_slot: bool) {
+    if !valid_store_record_id(owner_id) || epoch == 0 || store_epoch() != epoch {
+        return;
     }
-    if trigger && c.promotion_nomination.valid == 0 {
-        c.promotion_nomination = area::PromotionNomination {
-            valid: 1,
-            store_epoch: epoch,
-            rip,
-            context,
-            owner_id,
-            is_pic: u32::from(is_pic),
-        };
-        c.promotion_stats.nominated += 1;
-        return true;
-    }
-    false
+    crate::cache_s1::clear_sample_nomination_in(
+        promo_samples_slice(),
+        owner_id,
+        epoch,
+        free_slot,
+        &store_epoch,
+    );
 }
 
 pub fn promotion_claim_matches_epoch(owner_id: u32, token: u64, expected_epoch: u64) -> bool {
@@ -7074,7 +7072,10 @@ pub fn place_detached(
     }
     let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
     links[..links_slice.len()].copy_from_slice(links_slice);
-    if is_pic && pic::eligible(code_bytes, relocs_slice, &links, rip, false).is_err() {
+    if is_pic
+        && (!pic::reaches(rip & !0xfff)
+            || pic::eligible(code_bytes, relocs_slice, &links, rip, false).is_err())
+    {
         control().promotion_stats.pic_ineligible += 1;
         return DetachedOutcome::Refused;
     }
@@ -7310,6 +7311,7 @@ pub fn try_commit_promotion(
         control().promotion_stats.revalidation_failed += 1;
         control().promotion_stats.abandoned_bytes += detached_bytes;
         release_promotion(token, placed_epoch);
+        clear_sample_nomination(owner_id, placed_epoch, false);
         return PromoCommit::Abandon;
     }
     let owner_slot_at = u64::from(owner.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET);
@@ -7317,6 +7319,7 @@ pub fn try_commit_promotion(
         control().promotion_stats.races += 1;
         control().promotion_stats.abandoned_bytes += detached_bytes;
         release_promotion(token, placed_epoch);
+        clear_sample_nomination(owner_id, placed_epoch, false);
         return PromoCommit::Race;
     }
     if crate::cache_s1::branch_in_reach(owner_slot_at, cand_entry) != Some(branch_word) {
@@ -7337,6 +7340,7 @@ pub fn try_commit_promotion(
         control().promotion_stats.revalidation_failed += 1;
         control().promotion_stats.abandoned_bytes += detached_bytes;
         release_promotion(token, placed_epoch);
+        clear_sample_nomination(owner_id, placed_epoch, false);
         return PromoCommit::Abandon;
     }
     let waits = behind(cand.stamp);
@@ -7345,6 +7349,7 @@ pub fn try_commit_promotion(
             control().promotion_stats.revalidation_failed += 1;
             control().promotion_stats.abandoned_bytes += detached_bytes;
             release_promotion(token, placed_epoch);
+            clear_sample_nomination(owner_id, placed_epoch, false);
             return PromoCommit::Abandon;
         }
         return PromoCommit::Deferred;
@@ -7352,11 +7357,13 @@ pub fn try_commit_promotion(
     if patch_word(owner_slot_at, natemu_abi::execution::NOP, branch_word) {
         control().promotion_stats.installed += 1;
         release_promotion(token, placed_epoch);
+        clear_sample_nomination(owner_id, placed_epoch, true);
         PromoCommit::Installed
     } else {
         control().promotion_stats.races += 1;
         control().promotion_stats.abandoned_bytes += detached_bytes;
         release_promotion(token, placed_epoch);
+        clear_sample_nomination(owner_id, placed_epoch, false);
         PromoCommit::Race
     }
 }
@@ -7381,12 +7388,22 @@ pub fn install_or_defer_promotion(
         detached_bytes,
     );
     if res == PromoCommit::Deferred {
-        let c = control();
-        if c.promotion_deferred.active != 0 {
-            if c.promotion_deferred.store_epoch == store_epoch() {
+        let old = {
+            let c = control();
+            if c.promotion_deferred.active != 0 && c.promotion_deferred.store_epoch == store_epoch() {
                 c.promotion_stats.abandoned_bytes += c.promotion_deferred.detached_bytes;
-                release_promotion(c.promotion_deferred.token, c.promotion_deferred.store_epoch);
+                Some((
+                    c.promotion_deferred.owner_id,
+                    c.promotion_deferred.store_epoch,
+                    c.promotion_deferred.token,
+                ))
+            } else {
+                None
             }
+        };
+        if let Some((old_owner, old_epoch, old_token)) = old {
+            release_promotion(old_token, old_epoch);
+            clear_sample_nomination(old_owner, old_epoch, false);
         }
         let c = control();
         c.promotion_deferred = area::PromotionDeferred {
@@ -7421,6 +7438,7 @@ pub fn drain_deferred_promotions() {
         c.promotion_stats.deferred_expired += 1;
         c.promotion_stats.abandoned_bytes += d.detached_bytes;
         release_promotion(d.token, d.store_epoch);
+        clear_sample_nomination(d.owner_id, d.store_epoch, false);
         return;
     }
     if let PromoCommit::Deferred = try_commit_promotion(
@@ -7443,6 +7461,7 @@ pub fn drain_deferred_promotions() {
             c.promotion_stats.deferred_expired += 1;
             c.promotion_stats.abandoned_bytes += d.detached_bytes;
             release_promotion(d.token, d.store_epoch);
+            clear_sample_nomination(d.owner_id, d.store_epoch, false);
         }
     }
 }

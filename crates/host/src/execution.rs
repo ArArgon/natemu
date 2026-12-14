@@ -538,18 +538,22 @@ fn reset_store_header(memory: &Memory, store_offset: usize, store: cache::store:
     }
     let promo_base = header + cache::store::PROMOTION_OFFSET as usize;
     if promo_base + size_of::<cache::store::PromotionStore>() <= memory.1 {
-        memory_u64(memory, promo_base + std::mem::offset_of!(cache::store::PromotionStore, bytes)).store(0, SeqCst);
+        memory_u64(memory, promo_base + std::mem::offset_of!(cache::store::PromotionStore, bytes))
+            .store(0, Relaxed);
         let claims_base = promo_base + std::mem::offset_of!(cache::store::PromotionStore, claims);
         for i in 0..cache::store::PROMO_CLAIMS {
-            memory_u64(memory, claims_base + i * 8).store(0, SeqCst);
+            memory_u64(memory, claims_base + i * 8).store(0, Relaxed);
         }
         let samples_base = promo_base + std::mem::offset_of!(cache::store::PromotionStore, samples);
         let sample_stride = size_of::<cache::store::PromotionSample>();
         for i in 0..cache::store::PROMO_SAMPLES {
             let s = samples_base + i * sample_stride;
-            memory_u64(memory, s + std::mem::offset_of!(cache::store::PromotionSample, epoch)).store(0, SeqCst);
-            memory_u64(memory, s + std::mem::offset_of!(cache::store::PromotionSample, packed)).store(0, SeqCst);
+            memory_u64(memory, s + std::mem::offset_of!(cache::store::PromotionSample, epoch))
+                .store(0, Relaxed);
+            memory_u64(memory, s + std::mem::offset_of!(cache::store::PromotionSample, packed))
+                .store(0, Relaxed);
         }
+        std::sync::atomic::fence(SeqCst);
     }
     epoch_atom.store(next_epoch, SeqCst);
 }
@@ -605,6 +609,7 @@ impl Backing {
 }
 /// Every vCPU's block of the backing, held by its mapping ([`Backing::blocks`]): what the sampler and the performance log's
 /// snapshots read while the vCPUs run.
+#[derive(Clone)]
 pub(crate) struct Blocks {
     memory: Arc<Memory>,
     n: usize,
@@ -7761,10 +7766,8 @@ fn promote_translation(
     compiler.tsc = (compiler.cpl0
         || (compiler.cpl3 && !compiler.bits32 && state.cpu.cr4 & exec::CR4_TSD == 0))
         && crate::clock::frequency() == 24_000_000;
-    compiler.runtime_code = compiler.cpl3
-        && !compiler.bits32
-        && compiler.disk.is_some()
-        && runtime_code(area, req.rip, bytes_len as u64);
+    // Do not read Control::fetched (only populated by ordinary REQUEST_TRANSLATE fetch walks).
+    compiler.runtime_code = false;
     compiler.bulk = !compiler.alignment_gated;
     compiler.push_run = state.cpu.stack_traps < exec::STACK_TRAP_LIMIT;
     compiler.note_gating(req.context)?;
@@ -15618,5 +15621,18 @@ mod tests {
         state.cpu.dr[5] = 1;
         area.write_record(exec::STAGING_OFFSET, base_req);
         assert_eq!(promote_translation(area, &mut compiler, &state, &mut ()).unwrap(), exec::REPLY_PROMOTE_DECLINED);
+
+        // Stale Control::fetched LEAF_DIRTY from an earlier translation must NOT poison REQUEST_PROMOTE.
+        state.cpu.dr[5] = 0;
+        state.cpu.cpl = 3;
+        let cpl3_ctx = state.cpu.code_context();
+        area.write_record(
+            cache::LOOKUP_OFFSET + cache::CONTROL + std::mem::offset_of!(cache::Control, fetched),
+            u64::from(cache::LEAF_DIRTY),
+        );
+        compiler.runtime_code = true;
+        area.write_record(exec::STAGING_OFFSET, exec::PromoteRequest { context: cpl3_ctx, ..base_req });
+        let _ = promote_translation(area, &mut compiler, &state, &mut ());
+        assert!(!compiler.runtime_code, "REQUEST_PROMOTE must not inherit stale Control::fetched");
     }
 }

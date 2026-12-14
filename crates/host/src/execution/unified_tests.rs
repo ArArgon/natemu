@@ -729,3 +729,361 @@ fn pc_hint_set_and_4way_insert_seed_behave_correctly() {
     s1::pc_hint_insert(&mut ways, 99);
     assert_eq!(ways, [99, 30, 10, 20]);
 }
+
+#[test]
+fn promotion_sample_8way_probing_eviction_and_nomination_reset() {
+    use cache::store::{
+        PROMO_SAMPLE_COUNT_MASK, PROMO_SAMPLE_COUNT_SHIFT, PROMO_SAMPLE_NOMINATED,
+        PROMO_SAMPLE_OWNER_MASK, PROMO_SAMPLE_WAYS, PROMO_SAMPLES, promo_sample_slot,
+    };
+    use std::collections::HashSet;
+
+    let make_samples = || -> Vec<[AtomicU64; 2]> {
+        (0..PROMO_SAMPLES)
+            .map(|_| [AtomicU64::new(0), AtomicU64::new(0)])
+            .collect()
+    };
+    let mut colliding = Vec::new();
+    let target_bucket = promo_sample_slot(4);
+    for id in 4u32.. {
+        if promo_sample_slot(id) == target_bucket {
+            colliding.push(id);
+            if colliding.len() == 11 {
+                break;
+            }
+        }
+    }
+    assert_eq!(colliding.len(), 11);
+
+    // 1) 8-way linear probing handles 8 simultaneous hash collisions, handles pending nomination without
+    //    latching PROMO_SAMPLE_NOMINATED, and drops a 9th owner while all 8 hold live unpatched >=2 hits.
+    let samples = make_samples();
+    let mut nom = cache::PromotionNomination::default();
+    let mut stats = cache::PromotionStats::default();
+    let epoch = 7u64;
+    let mut retired: HashSet<u32> = HashSet::new();
+
+    for (i, &id) in colliding[..PROMO_SAMPLE_WAYS].iter().enumerate() {
+        assert!(!s1::record_sample_nomination_in(
+            &samples,
+            id,
+            epoch,
+            0x40_1000 + u64::from(i as u32 * 0x10),
+            3,
+            false,
+            3,
+            &mut nom,
+            &mut stats,
+            &|| epoch,
+            &|o| retired.contains(&o),
+        ));
+        assert!(!s1::record_sample_nomination_in(
+            &samples,
+            id,
+            epoch,
+            0x40_1000 + u64::from(i as u32 * 0x10),
+            3,
+            false,
+            3,
+            &mut nom,
+            &mut stats,
+            &|| epoch,
+            &|o| retired.contains(&o),
+        ));
+    }
+    assert_eq!(stats.distinct_owners, PROMO_SAMPLE_WAYS as u64);
+    // 9th colliding owner cannot evict any of the 8 live unpatched count==2 incumbents.
+    assert!(!s1::record_sample_nomination_in(
+        &samples,
+        colliding[8],
+        epoch,
+        0x40_2000,
+        3,
+        false,
+        3,
+        &mut nom,
+        &mut stats,
+        &|| epoch,
+        &|o| retired.contains(&o),
+    ));
+    assert_eq!(stats.distinct_owners, PROMO_SAMPLE_WAYS as u64);
+
+    // Trigger nomination for colliding[0], then keep nom.valid == 1 while colliding[1] crosses threshold.
+    assert!(s1::record_sample_nomination_in(
+        &samples,
+        colliding[0],
+        epoch,
+        0x40_1000,
+        3,
+        false,
+        3,
+        &mut nom,
+        &mut stats,
+        &|| epoch,
+        &|o| retired.contains(&o),
+    ));
+    assert_eq!((nom.valid, nom.owner_id), (1, colliding[0]));
+    // colliding[1] hits threshold=3 while nom.valid==1: must NOT drop silently or latch NOMINATED!
+    assert!(!s1::record_sample_nomination_in(
+        &samples,
+        colliding[1],
+        epoch,
+        0x40_1010,
+        3,
+        false,
+        3,
+        &mut nom,
+        &mut stats,
+        &|| epoch,
+        &|o| retired.contains(&o),
+    ));
+    let c1_packed = samples[(target_bucket + 1) & (PROMO_SAMPLES - 1)][1].load(SeqCst);
+    assert_eq!(c1_packed & PROMO_SAMPLE_NOMINATED, 0, "must not latch NOMINATED while another nomination is pending");
+    assert_eq!((c1_packed & PROMO_SAMPLE_COUNT_MASK) >> PROMO_SAMPLE_COUNT_SHIFT, 3);
+    // Once nom.valid is consumed, the next hit on colliding[1] immediately nominates it.
+    nom.valid = 0;
+    assert!(s1::record_sample_nomination_in(
+        &samples,
+        colliding[1],
+        epoch,
+        0x40_1010,
+        3,
+        false,
+        3,
+        &mut nom,
+        &mut stats,
+        &|| epoch,
+        &|o| retired.contains(&o),
+    ));
+    assert_eq!((nom.valid, nom.owner_id), (1, colliding[1]));
+
+    // 2) Permanent decline (not calling clear_sample_nomination_in) stays latched across future samples.
+    nom.valid = 0;
+    assert!(!s1::record_sample_nomination_in(
+        &samples,
+        colliding[0],
+        epoch,
+        0x40_1000,
+        3,
+        false,
+        3,
+        &mut nom,
+        &mut stats,
+        &|| epoch,
+        &|o| retired.contains(&o),
+    ));
+    assert_eq!(nom.valid, 0);
+
+    // 3) Transient decline (free_slot = false) clears NOMINATED & resets count to 0 for retry after threshold hits.
+    s1::clear_sample_nomination_in(&samples, colliding[0], epoch, false, &|| epoch);
+    let c0_packed = samples[target_bucket][1].load(SeqCst);
+    assert_eq!(c0_packed, u64::from(colliding[0]));
+    for step in 1..=2 {
+        assert!(!s1::record_sample_nomination_in(
+            &samples,
+            colliding[0],
+            epoch,
+            0x40_1000,
+            3,
+            false,
+            3,
+            &mut nom,
+            &mut stats,
+            &|| epoch,
+            &|o| retired.contains(&o),
+        ), "hit {step} after transient reset must not re-nominate yet");
+    }
+    assert!(s1::record_sample_nomination_in(
+        &samples,
+        colliding[0],
+        epoch,
+        0x40_1000,
+        3,
+        false,
+        3,
+        &mut nom,
+        &mut stats,
+        &|| epoch,
+        &|o| retired.contains(&o),
+    ), "3rd hit after transient reset re-nominates");
+    assert_eq!((nom.valid, nom.owner_id), (1, colliding[0]));
+    nom.valid = 0;
+
+    // 4) Install completion (free_slot = true) clears both epoch and packed to 0 so the slot is immediately freed.
+    s1::clear_sample_nomination_in(&samples, colliding[0], epoch, true, &|| epoch);
+    assert_eq!(samples[target_bucket][0].load(SeqCst), 0);
+    assert_eq!(samples[target_bucket][1].load(SeqCst), 0);
+
+    // 5) Eviction priority: empty/stale > retired (dead or already patched) > cold un-nominated count == 1.
+    // Fill bucket: way 0 empty (from step 4), ways 1..7 hold colliding[1..8] (live count >= 2).
+    // Give colliding[8] one hit -> fills way 0 (count == 1).
+    assert!(!s1::record_sample_nomination_in(
+        &samples,
+        colliding[8],
+        epoch,
+        0x40_2000,
+        3,
+        false,
+        3,
+        &mut nom,
+        &mut stats,
+        &|| epoch,
+        &|o| retired.contains(&o),
+    ));
+    assert_eq!((samples[target_bucket][1].load(SeqCst) & PROMO_SAMPLE_OWNER_MASK) as u32, colliding[8]);
+    // Mark colliding[5] (at way 5) as retired (dead/patched) while way 0 holds live cold count == 1.
+    // Preference 2 (retired way 5) must be chosen BEFORE preference 3 (cold count == 1 at way 0)!
+    retired.insert(colliding[5]);
+    assert!(!s1::record_sample_nomination_in(
+        &samples,
+        colliding[9],
+        epoch,
+        0x40_2010,
+        3,
+        false,
+        3,
+        &mut nom,
+        &mut stats,
+        &|| epoch,
+        &|o| retired.contains(&o),
+    ));
+    assert_eq!((samples[(target_bucket + 5) & (PROMO_SAMPLES - 1)][1].load(SeqCst) & PROMO_SAMPLE_OWNER_MASK) as u32, colliding[9]);
+    assert_eq!((samples[target_bucket][1].load(SeqCst) & PROMO_SAMPLE_OWNER_MASK) as u32, colliding[8]);
+    // Now mark colliding[9] count=1 and verify when no retired/empty slots exist, cold count==1 at way 0 is evicted!
+    // Bump colliding[9] to count=2 so only way 0 has count==1.
+    assert!(!s1::record_sample_nomination_in(
+        &samples,
+        colliding[9],
+        epoch,
+        0x40_2010,
+        3,
+        false,
+        3,
+        &mut nom,
+        &mut stats,
+        &|| epoch,
+        &|o| retired.contains(&o),
+    ));
+    // Hot colliding[10] replaces cold 1-hit colliding[8] at way 0!
+    assert!(!s1::record_sample_nomination_in(
+        &samples,
+        colliding[10],
+        epoch,
+        0x40_2020,
+        3,
+        false,
+        3,
+        &mut nom,
+        &mut stats,
+        &|| epoch,
+        &|o| retired.contains(&o),
+    ));
+    assert_eq!((samples[target_bucket][1].load(SeqCst) & PROMO_SAMPLE_OWNER_MASK) as u32, colliding[10]);
+
+    // Stale-epoch slot takes priority 1 over retired/count-1 incumbents, and count==1|NOMINATED is never evicted.
+    let samples2 = make_samples();
+    for step in 0..PROMO_SAMPLE_WAYS {
+        let idx = (target_bucket + step) & (PROMO_SAMPLES - 1);
+        samples2[idx][0].store(epoch, SeqCst);
+        samples2[idx][1].store(
+            u64::from(colliding[step]) | (1u64 << PROMO_SAMPLE_COUNT_SHIFT) | PROMO_SAMPLE_NOMINATED,
+            SeqCst,
+        );
+    }
+    // All 8 have count==1 WITH PROMO_SAMPLE_NOMINATED: must NOT evict any.
+    assert!(!s1::record_sample_nomination_in(
+        &samples2,
+        colliding[8],
+        epoch,
+        0x40_2000,
+        3,
+        false,
+        1,
+        &mut nom,
+        &mut stats,
+        &|| epoch,
+        &|_| false,
+    ));
+    // Make way 6 stale-epoch: preference 1 claims way 6 and nominates immediately at threshold = 1.
+    samples2[(target_bucket + 6) & (PROMO_SAMPLES - 1)][0].store(epoch - 1, SeqCst);
+    assert!(s1::record_sample_nomination_in(
+        &samples2,
+        colliding[8],
+        epoch,
+        0x40_2000,
+        3,
+        false,
+        1,
+        &mut nom,
+        &mut stats,
+        &|| epoch,
+        &|_| false,
+    ));
+    assert_eq!((nom.valid, nom.owner_id), (1, colliding[8]));
+    assert_eq!(samples2[(target_bucket + 6) & (PROMO_SAMPLES - 1)][0].load(SeqCst), epoch);
+    assert_eq!(
+        (samples2[(target_bucket + 6) & (PROMO_SAMPLES - 1)][1].load(SeqCst) & PROMO_SAMPLE_OWNER_MASK) as u32,
+        colliding[8]
+    );
+}
+
+#[test]
+fn promotion_sample_concurrent_collisions_nominate_at_most_once() {
+    use cache::store::{PROMO_SAMPLES, promo_sample_slot};
+    let samples: Vec<[AtomicU64; 2]> = (0..PROMO_SAMPLES)
+        .map(|_| [AtomicU64::new(0), AtomicU64::new(0)])
+        .collect();
+    let base = promo_sample_slot(100);
+    let mut ids = Vec::new();
+    for id in 4u32.. {
+        if promo_sample_slot(id) == base {
+            ids.push(id);
+            if ids.len() == 6 {
+                break;
+            }
+        }
+    }
+    let epoch = 3u64;
+    let total_noms = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let ids = &ids;
+                let samples = &samples;
+                s.spawn(move || {
+                    let mut nom = cache::PromotionNomination::default();
+                    let mut stats = cache::PromotionStats::default();
+                    let mut got = Vec::new();
+                    for _ in 0..20 {
+                        for &id in ids {
+                            if s1::record_sample_nomination_in(
+                                samples,
+                                id,
+                                epoch,
+                                0x40_1000 + u64::from(id),
+                                3,
+                                false,
+                                16,
+                                &mut nom,
+                                &mut stats,
+                                &|| epoch,
+                                &|_| false,
+                            ) {
+                                got.push(nom.owner_id);
+                                nom.valid = 0;
+                            }
+                        }
+                    }
+                    got
+                })
+            })
+            .collect();
+        let mut all = Vec::new();
+        for h in handles {
+            all.extend(h.join().unwrap());
+        }
+        all
+    });
+    assert_eq!(total_noms.len(), ids.len(), "each colliding owner must nominate exactly once");
+    let unique: std::collections::HashSet<u32> = total_noms.into_iter().collect();
+    assert_eq!(unique.len(), ids.len());
+}
