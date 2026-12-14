@@ -379,7 +379,7 @@ impl Machine {
         self.doorbell().ring(v)
     }
     /// vCPU `v`'s sample bell, from any thread ([`Machine::bells`]).
-    pub(crate) fn bell(&self) -> Bell {
+    pub fn bell(&self) -> Bell {
         Bell { intid: self.bell_intid(0) }
     }
     /// The doorbells alone (X2: what a vCPU's service loop rings for a test driver's event source).
@@ -418,12 +418,12 @@ impl Doorbell {
 }
 /// The VM's sample bells ([`Machine::bells`]); valid while the machine exists.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Bell {
+pub struct Bell {
     intid: u32,
 }
 impl Bell {
     /// Rings vCPU `v`'s sample bell (an edge on its SPI).
-    pub(crate) fn ring(&self, v: usize) -> Result<()> {
+    pub fn ring(&self, v: usize) -> Result<()> {
         let _gic = gic();
         unsafe { hv(hv_gic_set_spi(self.intid + v as u32, true), "hv_gic_set_spi") }
     }

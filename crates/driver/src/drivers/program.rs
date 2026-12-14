@@ -1878,6 +1878,7 @@ pub(crate) const PROGRAM_USES: &[&str] = &[
     "debug.memory",
     "debug.run.perf_log",
     "debug.run.watchdog",
+    "debug.run.counters",
 ];
 
 /// The template pool: off in run-program unless the launch gives `debug.pool.enabled` (natemu's default is on).
@@ -2477,7 +2478,20 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
         }
     }
 
-    let machine = backing.machine(&mapped.iter().map(|m| m.1.clone()).collect::<Vec<_>>())?;
+    let mut machine = backing.machine(&mapped.iter().map(|m| m.1.clone()).collect::<Vec<_>>())?;
+    let promotion_bells = debug.translation.promotion.needs_bells();
+    if promotion_bells {
+        machine.bells()?;
+        let bell_off = exec::cache::LOOKUP_OFFSET
+            + exec::cache::CONTROL
+            + std::mem::offset_of!(exec::cache::Control, bell_intid);
+        for v in 0..n {
+            backing
+                .vcpu(v)
+                .write_record(bell_off, u64::from(machine.bell_intid(v)));
+        }
+    }
+    let machine = machine;
     // Every region's entry, before any vCPU runs (a table never published has no region: `mmio::mapped`).
     for (i, (gpa, memory, _)) in mapped.iter().enumerate() {
         backing.mapped_regions().publish(
@@ -2640,6 +2654,7 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
         args.io_windows.is_some() || args.io_pending || args.io_quiet || args.io_stress,
     );
     let cancelled = AtomicBool::new(false);
+    let promotion_done = AtomicBool::new(false);
     if s3b_spec.as_ref().is_some_and(|s| s.mode == "store-epoch-rollover") {
         backing.set_store_epoch(u64::MAX);
     }
@@ -2654,6 +2669,17 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
     }
     let (kicked, supervision, io_result, disk_result, network_result, s3b_result) =
         std::thread::scope(|scope| {
+            struct BellDone<'a>(&'a AtomicBool);
+            impl Drop for BellDone<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, SeqCst);
+                }
+            }
+            let bell_off = BellDone(&promotion_done);
+            let promotion_bell = promotion_bells.then(|| {
+                let (blocks, bell, done) = (backing.blocks(), machine.bell(), &promotion_done);
+                scope.spawn(move || natemu::sampler::ring_promotion(&blocks, bell, done, n))
+            });
             let network_worker = io_net.as_ref().map(|net| {
                 scope.spawn(|| {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2954,6 +2980,10 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
                 Ok(())
             });
             let supervision = owners::supervise(n, &prepare, &body, &cancelled);
+            drop(bell_off);
+            if let Some(t) = promotion_bell {
+                let _ = t.join();
+            }
             if let Some(report) = backing.pool_report() {
                 eprintln!("{report}");
             }
@@ -3027,6 +3057,9 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
     board.stop();
     let destroyed = machine.destroy();
     eprintln!("{}", teardown(n, supervision.as_ref().ok(), destroyed));
+    if debug.run.counters {
+        backing.report_counters();
+    }
     if let Some(control) = &io_control {
         eprintln!(
             "io-disk: {}",

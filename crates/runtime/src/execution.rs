@@ -3590,6 +3590,7 @@ fn handle_detached_outcome(
     owner_id: u32,
     epoch: u64,
     token: u64,
+    is_forced: bool,
     outcome: cache::DetachedOutcome,
 ) -> bool {
     match outcome {
@@ -3620,9 +3621,28 @@ fn handle_detached_outcome(
             cache::control().promotion_stats.revalidation_failed += 1;
             cache::release_promotion(token, epoch);
             cache::clear_sample_nomination(owner_id, epoch, false);
+            if is_forced {
+                unlatch_forced_nomination(epoch);
+            }
             false
         }
         cache::DetachedOutcome::Flushed => true,
+    }
+}
+
+fn latch_forced_nomination(epoch: u64, owner_id: u32) {
+    let c = cache::control();
+    c.promotion_last_forced_epoch = epoch;
+    c.promotion_last_forced_owner = u64::from(owner_id);
+    c.promotion_stats.forced_nominations += 1;
+    c.promotion_stats.nominated += 1;
+}
+
+fn unlatch_forced_nomination(expected_epoch: u64) {
+    let c = cache::control();
+    if c.promotion_last_forced_epoch == expected_epoch {
+        c.promotion_last_forced_epoch = 0;
+        c.promotion_last_forced_owner = 0;
     }
 }
 
@@ -3634,12 +3654,12 @@ unsafe fn service_promotion(s: &mut State) -> bool {
     if mode < area::store::PROMOTION_IDENTICAL {
         return false;
     }
-    let nom = {
+    let (nom, is_forced) = {
         let c = cache::control();
         if c.promotion_nomination.valid != 0 {
             let n = c.promotion_nomination;
             c.promotion_nomination.valid = 0;
-            n
+            (n, false)
         } else if c.promotion_force_set != 0 && s.cpu.rip == c.promotion_force_rip {
             if s.debug != 0
                 || s.cpu.rflags & (RFLAGS_TF | RFLAGS_RF) != 0
@@ -3670,18 +3690,17 @@ unsafe fn service_promotion(s: &mut State) -> bool {
             {
                 return false;
             }
-            c.promotion_last_forced_epoch = cur_epoch;
-            c.promotion_last_forced_owner = u64::from(owner_id);
-            c.promotion_stats.forced_nominations += 1;
-            c.promotion_stats.nominated += 1;
-            area::PromotionNomination {
-                valid: 1,
-                store_epoch: cur_epoch,
-                rip: force_rip,
-                context,
-                owner_id,
-                is_pic: u32::from(is_pic),
-            }
+            (
+                area::PromotionNomination {
+                    valid: 1,
+                    store_epoch: cur_epoch,
+                    rip: force_rip,
+                    context,
+                    owner_id,
+                    is_pic: u32::from(is_pic),
+                },
+                true,
+            )
         } else {
             return false;
         }
@@ -3773,24 +3792,42 @@ unsafe fn service_promotion(s: &mut State) -> bool {
         cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return false;
     }
+    // Forced nominations only latch on steady-state refusals (when this vCPU already owns a chunk)
+    // or once claimed, never on transient conditions (unowned chunk, active split_gen, unmapped,
+    // claim_collisions) so peers/writers can finish and retry; steady-state refusals latch to
+    // prevent infinite retry loops when guest execution loops at `promotion_force_rip`.
     match cache::preflight_detached_possible(slot_at, is_pic) {
         Ok(()) => {}
         Err(crate::cache_s1::DetachedRefuse::BranchOutOfReach) => {
             cache::control().promotion_stats.branch_out_of_reach += 1;
+            if is_forced {
+                latch_forced_nomination(epoch, nom.owner_id);
+            }
             cache::clear_sample_nomination(nom.owner_id, epoch, false);
             return false;
         }
         Err(crate::cache_s1::DetachedRefuse::PlacementExcluded) => {
+            let has_chunk = cache::control().store_code_chunk != u64::MAX;
             cache::control().promotion_stats.placement_excluded += 1;
+            if is_forced && has_chunk {
+                latch_forced_nomination(epoch, nom.owner_id);
+            }
             cache::clear_sample_nomination(nom.owner_id, epoch, false);
             return false;
         }
         Err(crate::cache_s1::DetachedRefuse::OracleExhausted) => {
             cache::control().promotion_stats.oracle_refused += 1;
+            if is_forced {
+                latch_forced_nomination(epoch, nom.owner_id);
+            }
+            cache::clear_sample_nomination(nom.owner_id, epoch, false);
             return false;
         }
         Err(crate::cache_s1::DetachedRefuse::BudgetExhausted) => {
             cache::control().promotion_stats.budget_refused += 1;
+            if is_forced {
+                latch_forced_nomination(epoch, nom.owner_id);
+            }
             return false;
         }
     }
@@ -3804,11 +3841,14 @@ unsafe fn service_promotion(s: &mut State) -> bool {
         cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return false;
     };
+    if is_forced {
+        latch_forced_nomination(epoch, nom.owner_id);
+    }
 
     if mode == area::store::PROMOTION_IDENTICAL {
-        unsafe { promote_identical(s, &nom, owner, gpa0, sg, epoch, token, ram_page) }
+        unsafe { promote_identical(s, &nom, owner, gpa0, sg, epoch, token, is_forced, ram_page) }
     } else {
-        unsafe { promote_fexc(s, &nom, owner, gpa0, sg, epoch, token, ram_page) }
+        unsafe { promote_fexc(s, &nom, owner, gpa0, sg, epoch, token, is_forced, ram_page) }
     }
 }
 
@@ -3821,6 +3861,7 @@ unsafe fn promote_identical(
     sg: u64,
     epoch: u64,
     token: u64,
+    is_forced: bool,
     ram_page: *const u8,
 ) -> bool {
     if s.cpu.alignment_check()
@@ -3843,6 +3884,7 @@ unsafe fn promote_identical(
     if promotion_limits_forbid(s, nom.rip, owner.guest_bytes, is_pic) {
         cache::control().promotion_stats.placement_excluded += 1;
         cache::release_promotion(token, epoch);
+        cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return false;
     }
 
@@ -3905,6 +3947,9 @@ unsafe fn promote_identical(
         cache::control().promotion_stats.split_gen_refused += 1;
         cache::release_promotion(token, epoch);
         cache::clear_sample_nomination(nom.owner_id, epoch, false);
+        if is_forced {
+            unlatch_forced_nomination(epoch);
+        }
         return false;
     }
     if cache::gen_wrapped() != 0
@@ -3916,6 +3961,9 @@ unsafe fn promote_identical(
         cache::control().promotion_stats.revalidation_failed += 1;
         cache::release_promotion(token, epoch);
         cache::clear_sample_nomination(nom.owner_id, epoch, false);
+        if is_forced {
+            unlatch_forced_nomination(epoch);
+        }
         return false;
     }
     if is_pic && (!emitted.relocatable || !natemu_abi::pic::reaches(nom.rip & !0xfff)) {
@@ -3954,7 +4002,7 @@ unsafe fn promote_identical(
             cache::store_epoch()
         },
     );
-    handle_detached_outcome(s, nom.owner_id, epoch, token, outcome) || drained
+    handle_detached_outcome(s, nom.owner_id, epoch, token, is_forced, outcome) || drained
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3966,6 +4014,7 @@ unsafe fn promote_fexc(
     sg: u64,
     epoch: u64,
     token: u64,
+    is_forced: bool,
     ram_page: *const u8,
 ) -> bool {
     let is_pic = nom.is_pic != 0;
@@ -3977,6 +4026,7 @@ unsafe fn promote_fexc(
     if promotion_limits_forbid(s, nom.rip, owner.guest_bytes, is_pic) {
         cache::control().promotion_stats.placement_excluded += 1;
         cache::release_promotion(token, epoch);
+        cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return false;
     }
     let page_off = (nom.rip & 4095) as usize;
@@ -4088,6 +4138,9 @@ unsafe fn promote_fexc(
         cache::control().promotion_stats.revalidation_failed += 1;
         cache::release_promotion(token, epoch);
         cache::clear_sample_nomination(nom.owner_id, epoch, false);
+        if is_forced {
+            unlatch_forced_nomination(epoch);
+        }
         return true;
     }
     let owner_after = cache::block_by_id(nom.owner_id);
@@ -4103,6 +4156,9 @@ unsafe fn promote_fexc(
         cache::control().promotion_stats.revalidation_failed += 1;
         cache::release_promotion(token, epoch);
         cache::clear_sample_nomination(nom.owner_id, epoch, false);
+        if is_forced {
+            unlatch_forced_nomination(epoch);
+        }
         return true;
     }
     if cache::word(u64::from(owner_after.code) + u64::from(ENTRY_OFFSET)) != NOP {
@@ -4116,24 +4172,36 @@ unsafe fn promote_fexc(
         cache::control().promotion_stats.split_gen_refused += 1;
         cache::release_promotion(token, epoch);
         cache::clear_sample_nomination(nom.owner_id, epoch, false);
+        if is_forced {
+            unlatch_forced_nomination(epoch);
+        }
         return true;
     }
     let Some((cur_gpa, cur_leaf)) = page_record::answer_peek(s, nom.rip) else {
         cache::control().promotion_stats.revalidation_failed += 1;
         cache::release_promotion(token, epoch);
         cache::clear_sample_nomination(nom.owner_id, epoch, false);
+        if is_forced {
+            unlatch_forced_nomination(epoch);
+        }
         return true;
     };
     if cur_gpa != gpa0 || (is_pic && cur_leaf & area::WALK_GLOBAL != 0) || !mmio::ram(cur_gpa) {
         cache::control().promotion_stats.revalidation_failed += 1;
         cache::release_promotion(token, epoch);
         cache::clear_sample_nomination(nom.owner_id, epoch, false);
+        if is_forced {
+            unlatch_forced_nomination(epoch);
+        }
         return true;
     }
     let Some(ram_after) = guest_ram().range(gpa0, 4096) else {
         cache::control().promotion_stats.revalidation_failed += 1;
         cache::release_promotion(token, epoch);
         cache::clear_sample_nomination(nom.owner_id, epoch, false);
+        if is_forced {
+            unlatch_forced_nomination(epoch);
+        }
         return true;
     };
     let post_hash = natemu_abi::sample::hash(unsafe {
@@ -4143,11 +4211,17 @@ unsafe fn promote_fexc(
         cache::control().promotion_stats.revalidation_failed += 1;
         cache::release_promotion(token, epoch);
         cache::clear_sample_nomination(nom.owner_id, epoch, false);
+        if is_forced {
+            unlatch_forced_nomination(epoch);
+        }
         return true;
     }
     if rep.sti_first != 0 || promotion_limits_forbid(s, nom.rip, h.guest_bytes, is_pic) {
         cache::control().promotion_stats.placement_excluded += 1;
         cache::release_promotion(token, epoch);
+        if rep.sti_first == 0 {
+            cache::clear_sample_nomination(nom.owner_id, epoch, false);
+        }
         return true;
     }
 
@@ -4218,7 +4292,7 @@ unsafe fn promote_fexc(
             cache::store_epoch()
         },
     );
-    handle_detached_outcome(s, nom.owner_id, epoch, token, outcome);
+    handle_detached_outcome(s, nom.owner_id, epoch, token, is_forced, outcome);
     true
 }
 fn unwalk(s: &mut State) {

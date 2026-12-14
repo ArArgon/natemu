@@ -7266,7 +7266,7 @@ pub fn place_detached(
         }
         Err(crate::cache_s1::DetachedRefuse::OracleExhausted) => {
             control().promotion_stats.oracle_refused += 1;
-            return DetachedOutcome::Refused { clear_nomination: false };
+            return DetachedOutcome::Refused { clear_nomination: true };
         }
         Err(crate::cache_s1::DetachedRefuse::BudgetExhausted) => {
             control().promotion_stats.budget_refused += 1;

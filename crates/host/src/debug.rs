@@ -563,7 +563,7 @@ mod tests {
         assert_eq!((d.pcid.low_cr3.word(), d.memory.ram_ipa.word()), (0, 0));
         assert_eq!((d.translation.pic_test.word(), d.translation.stop_at.word()), (0, 0));
         assert_eq!(d.profile.start, ProfileStart::Run);
-        assert_eq!(d.translation.promotion_threshold, 4);
+        assert_eq!(d.translation.promotion_threshold, 8);
         d.validate().unwrap();
     }
 

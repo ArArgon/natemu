@@ -597,7 +597,7 @@ pub fn record_pending_word(memory: &Memory, v: usize) -> u64 {
 }
 impl Backing {
     /// The vCPUs' blocks, owned (for threads that outlive a borrow of the backing: the sampler's, a device's).
-    pub(crate) fn blocks(&self) -> Blocks {
+    pub fn blocks(&self) -> Blocks {
         Blocks {
             memory: self.memory.clone(),
             n: self.n,
@@ -606,11 +606,35 @@ impl Backing {
             store_offset: self.store_offset,
         }
     }
+    /// Reports each vCPU's diagnostic counters on stderr when `debug.run.counters` is enabled.
+    pub fn report_counters(&self) {
+        for v in 0..self.n {
+            let c: cache::Control = self
+                .vcpu(v)
+                .read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
+            eprintln!(
+                "natemu-fp-traps vcpu {v} traps {} steps {} hist {:?}",
+                c.fp_traps, c.fp_steps, c.fp_hist
+            );
+            let kinds: Vec<String> = (0..128)
+                .filter(|&k| c.system_counts[k] != 0)
+                .map(|k| format!("{k:x}:{}", c.system_counts[k]))
+                .collect();
+            eprintln!(
+                "natemu-system-counts vcpu {v} stack {} kinds {} cold_exits {}",
+                c.stack_checks,
+                kinds.join(","),
+                c.cold_exits
+            );
+            eprintln!("natemu-unified vcpu {v} {}", unified_json(&c.unified));
+            eprintln!("natemu-promotion vcpu {v} {}", promotion_json(&c.promotion_stats));
+        }
+    }
 }
 /// Every vCPU's block of the backing, held by its mapping ([`Backing::blocks`]): what the sampler and the performance log's
 /// snapshots read while the vCPUs run.
 #[derive(Clone)]
-pub(crate) struct Blocks {
+pub struct Blocks {
     memory: Arc<Memory>,
     n: usize,
     stride: usize,

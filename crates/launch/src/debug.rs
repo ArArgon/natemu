@@ -171,7 +171,7 @@ keys! {
         |s, t| s.translation.tier0 = boolean(t)?;
     translation.promotion: Kind::Choice(PROMOTION), "off", "Tier-0 promotion mode (requires translation.tier0)",
         |s, t| s.translation.promotion = word(t)?;
-    translation.promotion_threshold: Kind::Unsigned, "4", "positive samples per owner before promotion nomination",
+    translation.promotion_threshold: Kind::Unsigned, "8", "positive samples per owner before promotion nomination",
         |s, t| s.translation.promotion_threshold = unsigned(t)?;
     translation.promotion_budget_bytes: Kind::Unsigned, "4194304", "per-store-epoch byte budget for detached promotion bodies",
         |s, t| s.translation.promotion_budget_bytes = unsigned(t)?;

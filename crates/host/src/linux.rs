@@ -1689,18 +1689,7 @@ impl Prepared {
         // AFP accurate plan chunk 6: `debug.run.counters` (the old `NATEMU_FP_TRAP_COUNTS=1`) reports each vCPU's trapped-FP
         // counts on stderr after the run, for `tools/bench/run.py` (`fp_hist`: cause * 8 + class, see `cache::Control`).
         if backing.debug.run.counters {
-            for v in 0..vcpus {
-                let c: exec::cache::Control = backing.vcpu(v).read_record(exec::cache::LOOKUP_OFFSET + exec::cache::CONTROL);
-                eprintln!("natemu-fp-traps vcpu {v} traps {} steps {} hist {:?}", c.fp_traps, c.fp_steps, c.fp_hist);
-                // M2 task 4: system instructions the resident ran, by kind (hex, `execution::system`), and stack-check firings;
-                // split-check plan step A: linker entries through a split block's cold code (`cold_exits`).
-                let kinds: Vec<String> = (0..128).filter(|&k| c.system_counts[k] != 0).map(|k| format!("{k:x}:{}", c.system_counts[k])).collect();
-                eprintln!("natemu-system-counts vcpu {v} stack {} kinds {} cold_exits {}", c.stack_checks, kinds.join(","), c.cold_exits);
-                // U6: the unified store's counters of this vCPU as the K1 report names them, for the guest benchmarks'
-                // records (`tools/bench/run.py` sums them over the vCPUs).
-                eprintln!("natemu-unified vcpu {v} {}", crate::execution::unified_json(&c.unified));
-                eprintln!("natemu-promotion vcpu {v} {}", crate::execution::promotion_json(&c.promotion_stats));
-            }
+            backing.report_counters();
         }
         if let Some(e) = supervision.error {
             return Err(e);

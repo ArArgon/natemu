@@ -1970,7 +1970,7 @@ fn try_increment_sample_slot(
 /// linear probing (`PROMO_SAMPLE_WAYS`) with priority reuse:
 /// 1) empty or stale-epoch slots,
 /// 2) retired incumbents (`is_retired`: dead or already patched),
-/// 3) cold un-nominated incumbents with `count == 1`.
+/// 3) cold un-nominated incumbents with `count <= 1`.
 /// Only latches `PROMO_SAMPLE_NOMINATED` when `can_nominate` is true and `nom_slot.valid == 0` so an
 /// out-of-reach vCPU or a pending nomination never locks out an in-reach peer vCPU or another hot block.
 #[allow(dead_code, clippy::too_many_arguments)]
@@ -2076,7 +2076,7 @@ pub fn record_sample_nomination_in(
                 let already_nominated = cur & store::PROMO_SAMPLE_NOMINATED != 0;
                 let cur_count =
                     (cur & store::PROMO_SAMPLE_COUNT_MASK) >> store::PROMO_SAMPLE_COUNT_SHIFT;
-                if !already_nominated && cur_count == 1 {
+                if !already_nominated && cur_count <= 1 {
                     pref3 = Some((idx, cur));
                 }
             }
@@ -2201,10 +2201,8 @@ pub fn clear_sample_nomination_in(
                     Ordering::Acquire,
                 ) {
                     Ok(_) => {
-                        if get_store_epoch() == epoch {
-                            epoch_atom.store(0, Ordering::SeqCst);
-                            packed_atom.store(0, Ordering::SeqCst);
-                        }
+                        epoch_atom.store(0, Ordering::Release);
+                        packed_atom.store(0, Ordering::Release);
                         break;
                     }
                     Err(now) => cur = now,

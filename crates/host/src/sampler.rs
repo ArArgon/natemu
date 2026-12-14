@@ -442,7 +442,7 @@ pub(crate) const PROMOTION_INTERVAL_US: u64 = 2_000;
 
 /// Lightweight ringing loop for non-`profile` promotion (`identical` / `fexc`), sharing the same bell and halt checks
 /// without touching `PCID_STUDY`, profile files, or the control port.
-pub(crate) fn ring_promotion(blocks: &Blocks, bell: crate::vm::Bell, done: &AtomicBool, n: usize) {
+pub fn ring_promotion(blocks: &Blocks, bell: crate::vm::Bell, done: &AtomicBool, n: usize) {
     crate::clock::time_constraint();
     let period = Duration::from_micros(PROMOTION_INTERVAL_US);
     let ready_off =

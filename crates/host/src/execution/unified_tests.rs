@@ -1272,3 +1272,114 @@ fn promotion_sample_reach_gating_does_not_burn_nomination() {
     ));
     assert_eq!((nom.valid, nom.owner_id), (1, owner3));
 }
+
+#[test]
+fn promotion_sample_transient_decline_remains_evictable() {
+    use cache::store::{
+        PROMO_SAMPLE_COUNT_MASK, PROMO_SAMPLE_COUNT_SHIFT, PROMO_SAMPLE_NOMINATED,
+        PROMO_SAMPLE_OWNER_MASK, PROMO_SAMPLE_WAYS, PROMO_SAMPLES, promo_sample_slot,
+    };
+    let samples: Vec<[AtomicU64; 2]> = (0..PROMO_SAMPLES)
+        .map(|_| [AtomicU64::new(0), AtomicU64::new(0)])
+        .collect();
+    let target_bucket = promo_sample_slot(4);
+    let mut colliding = Vec::new();
+    for id in 4u32.. {
+        if promo_sample_slot(id) == target_bucket {
+            colliding.push(id);
+            if colliding.len() == PROMO_SAMPLE_WAYS + 1 {
+                break;
+            }
+        }
+    }
+    let epoch = 9u64;
+    let mut nom = cache::PromotionNomination::default();
+    let mut stats = cache::PromotionStats::default();
+
+    // Fill all 8 ways, hit threshold on each, and transiently decline each (count == 0, !NOMINATED).
+    for &id in &colliding[..PROMO_SAMPLE_WAYS] {
+        assert!(s1::record_sample_nomination_in(
+            &samples,
+            id,
+            epoch,
+            0x40_1000,
+            3,
+            false,
+            true,
+            1,
+            &mut nom,
+            &mut stats,
+            &|| epoch,
+            &|_| false,
+        ));
+        nom.valid = 0;
+        s1::clear_sample_nomination_in(&samples, id, epoch, false, &|| epoch);
+    }
+    for step in 0..PROMO_SAMPLE_WAYS {
+        let idx = (target_bucket + step) & (PROMO_SAMPLES - 1);
+        let packed = samples[idx][1].load(SeqCst);
+        assert_eq!(packed & PROMO_SAMPLE_NOMINATED, 0);
+        assert_eq!((packed & PROMO_SAMPLE_COUNT_MASK) >> PROMO_SAMPLE_COUNT_SHIFT, 0);
+    }
+
+    // A 9th live colliding owner must evict one of the count == 0 slots instead of getting locked out.
+    let ninth = colliding[PROMO_SAMPLE_WAYS];
+    assert!(s1::record_sample_nomination_in(
+        &samples,
+        ninth,
+        epoch,
+        0x40_2000,
+        3,
+        false,
+        true,
+        1,
+        &mut nom,
+        &mut stats,
+        &|| epoch,
+        &|_| false,
+    ));
+    assert_eq!((nom.valid, nom.owner_id), (1, ninth));
+    assert_eq!(stats.distinct_owners, (PROMO_SAMPLE_WAYS + 1) as u64);
+    let present = (0..PROMO_SAMPLE_WAYS).any(|step| {
+        let idx = (target_bucket + step) & (PROMO_SAMPLES - 1);
+        (samples[idx][1].load(SeqCst) & PROMO_SAMPLE_OWNER_MASK) as u32 == ninth
+    });
+    assert!(present, "9th colliding owner must evict a transient count==0 entry");
+}
+
+#[test]
+fn promotion_sample_free_slot_clears_lock_on_epoch_change() {
+    use cache::store::{PROMO_SAMPLE_COUNT_SHIFT, PROMO_SAMPLE_NOMINATED, PROMO_SAMPLES, promo_sample_slot};
+    use std::sync::atomic::AtomicUsize;
+
+    let samples: Vec<[AtomicU64; 2]> = (0..PROMO_SAMPLES)
+        .map(|_| [AtomicU64::new(0), AtomicU64::new(0)])
+        .collect();
+    let owner_id = 77u32;
+    let slot = promo_sample_slot(owner_id);
+    let epoch = 11u64;
+    samples[slot][0].store(epoch, SeqCst);
+    samples[slot][1].store(
+        u64::from(owner_id) | (4u64 << PROMO_SAMPLE_COUNT_SHIFT) | PROMO_SAMPLE_NOMINATED,
+        SeqCst,
+    );
+
+    // Calls 1 (entry check) and 2 (slot loop check) see `epoch`; any later read sees `epoch + 1`.
+    let calls = AtomicUsize::new(0);
+    let get_epoch = || {
+        if calls.fetch_add(1, SeqCst) < 2 {
+            epoch
+        } else {
+            epoch + 1
+        }
+    };
+    s1::clear_sample_nomination_in(&samples, owner_id, epoch, true, &get_epoch);
+
+    assert_eq!(samples[slot][0].load(SeqCst), 0, "epoch word must be cleared after winning lock");
+    assert_eq!(
+        samples[slot][1].load(SeqCst),
+        0,
+        "PROMO_SAMPLE_LOCKED must never leak across an epoch change"
+    );
+    assert_ne!(s1::PROMO_SAMPLE_LOCKED, 0);
+}

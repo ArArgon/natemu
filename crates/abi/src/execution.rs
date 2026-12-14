@@ -840,8 +840,8 @@ pub mod cache {
         pub const PROMOTION_SLOT: u64 = 1;
         pub const PROMOTION_IDENTICAL: u64 = 2;
         pub const PROMOTION_FEXC: u64 = 3;
-        /// Default positive sample threshold per owner (4 * 2 ms = 8 ms at 500 Hz promotion bell rate).
-        pub const PROMOTION_THRESHOLD_DEFAULT: u64 = 4;
+        /// Default positive sample threshold per owner (8 * 2 ms = 16 ms at 500 Hz promotion bell rate).
+        pub const PROMOTION_THRESHOLD_DEFAULT: u64 = 8;
         pub const PROMOTION_BUDGET_DEFAULT: u64 = 4 << 20;
         pub const PROMO_CLAIMS: usize = 1024;
         pub const PROMO_SAMPLES: usize = 16384;
@@ -9599,7 +9599,7 @@ mod tests {
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
         assert_eq!(MODE, 66);
-        assert_eq!(cache::store::PROMOTION_THRESHOLD_DEFAULT, 4);
+        assert_eq!(cache::store::PROMOTION_THRESHOLD_DEFAULT, 8);
         // Promotion shared store lies aligned after `limits_at(MAX_VCPUS)` and fits within the header block.
         assert!(cache::store::PROMOTION_OFFSET >= cache::store::limits_at(cache::MAX_VCPUS));
         assert_eq!(cache::store::PROMOTION_OFFSET % 64, 0);
