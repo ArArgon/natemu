@@ -60,7 +60,10 @@ use crate::{
 /// probe and every slot index the resident and the host compute.
 /// 64: private dirty-group bitmaps in [`cache::Control`] (`l1_dirty_any`, `l1_dirty`, `gtlb_dirty`) and `global_epoch`-tagged [`cache::LIN_GLOBAL`].
 /// 65: partition-wide Hyper-V synthetic MSRs (`cache::HV_MSRS`) in `GLOBAL_VA`.
-pub const MODE: u64 = 65;
+/// 66: Tier-0 promotion foundation (`Control::promotion`, `promotion_threshold`, `promotion_budget_bytes`,
+/// `promotion_force_rip*`, `promotion_nomination`, `promotion_deferred`, `promotion_stats`,
+/// `store::PromotionStore` at `PROMOTION_OFFSET`, `Block::flags` `SLOTTED` / `DETACHED`).
+pub const MODE: u64 = 66;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -832,10 +835,62 @@ pub mod cache {
         pub const fn limits_at(v: usize) -> u64 {
             LIMITS_OFFSET + (16 * LIMITS * v) as u64
         }
+        /// Promotion mode values (`Control::promotion`): off, slot-only, identical re-emission, or synchronous fexc.
+        pub const PROMOTION_OFF: u64 = 0;
+        pub const PROMOTION_SLOT: u64 = 1;
+        pub const PROMOTION_IDENTICAL: u64 = 2;
+        pub const PROMOTION_FEXC: u64 = 3;
+        pub const PROMOTION_THRESHOLD_DEFAULT: u64 = 16;
+        pub const PROMOTION_BUDGET_DEFAULT: u64 = 4 << 20;
+        pub const PROMO_CLAIMS: usize = 512;
+        pub const PROMO_SAMPLES: usize = 1024;
+
+        /// Cross-vCPU owner sample aggregator slot (`packed = (count << 32) | owner_id` for single-word atomic updates).
+        #[repr(C)]
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct PromotionSample {
+            pub epoch: u64,
+            pub packed: u64,
+        }
+
+        /// Shared store promotion state, cache-line aligned after `limits_at(MAX_VCPUS)` and ending within `BLOCK`.
+        #[repr(C, align(64))]
+        #[derive(Clone, Copy, Debug)]
+        pub struct PromotionStore {
+            /// Committed plus abandoned detached/promotion bytes in the current store epoch.
+            pub bytes: u64,
+            /// Monotonic claim token sequence (`(seq << RECORD_BITS) | owner_id`, seq >= 1).
+            pub claim_seq: u64,
+            pub _pad: [u64; 6],
+            /// Bounded open-addressed claim slots (`0` = unclaimed; non-zero = owning token).
+            pub claims: [u64; PROMO_CLAIMS],
+            /// Cross-vCPU owner sample aggregator slots.
+            pub samples: [PromotionSample; PROMO_SAMPLES],
+        }
+
+        /// Byte offset in the store lookup span where [`PromotionStore`] resides (64-byte aligned).
+        pub const PROMOTION_OFFSET: u64 = (limits_at(super::MAX_VCPUS) + 63) & !63;
+
+        /// Claim hash bucket index for public record `owner_id`.
+        #[inline]
+        pub const fn promo_claim_slot(owner_id: u32) -> usize {
+            ((owner_id as usize).wrapping_mul(0x9e37_79b1) ^ ((owner_id as usize) >> 9)) & (PROMO_CLAIMS - 1)
+        }
+
+        /// Builds a unique non-zero claim token for `seq` and `owner_id` (requires `owner_id` < `1 << RECORD_BITS`).
+        #[inline]
+        pub const fn promo_claim_token(seq: u64, owner_id: u32) -> u64 {
+            let s = if seq == 0 { 1 } else { seq };
+            (s << crate::shared::RECORD_BITS) | (owner_id as u64 & ((1u64 << crate::shared::RECORD_BITS) - 1))
+        }
+
         const _: () = assert!(
             core::mem::size_of::<Header>() as u64 <= SYNCED_OFFSET
                 && SYNCED_OFFSET + SYNCED_STRIDE * super::MAX_VCPUS as u64 <= BLOCK as u64
-                && limits_at(super::MAX_VCPUS) <= BLOCK as u64
+                && limits_at(super::MAX_VCPUS) <= PROMOTION_OFFSET
+                && PROMOTION_OFFSET.is_multiple_of(64)
+                && core::mem::align_of::<PromotionStore>() >= 64
+                && PROMOTION_OFFSET + core::mem::size_of::<PromotionStore>() as u64 <= BLOCK as u64
         );
         /// Where the test hook's trampoline lies: the first code word of the last region (`regions` regions).
         pub const fn trampoline(regions: u64) -> u64 {
@@ -2388,6 +2443,21 @@ pub mod cache {
         pub tier0: u64,
         /// EL1 Tier-0 compilation, coverage, timing, and `stop_index` counters.
         pub tier0_stats: Tier0Stats,
+        /// Tier-0 promotion mode (`store::PROMOTION_*`).
+        pub promotion: u64,
+        /// Positive per-owner sample threshold before nominating for promotion.
+        pub promotion_threshold: u64,
+        /// Per-store-epoch byte budget for detached promotion bodies and recovery/site metadata.
+        pub promotion_budget_bytes: u64,
+        /// Optional directed-test RIP (`promotion_force_rip`, valid iff `promotion_force_set != 0`).
+        pub promotion_force_rip: u64,
+        pub promotion_force_set: u64,
+        /// Private pending nomination (cleared in `cache::reset`).
+        pub promotion_nomination: PromotionNomination,
+        /// Private deferred slot installation awaiting peer sync / retry (cleared in `cache::reset`).
+        pub promotion_deferred: PromotionDeferred,
+        /// Promotion handover counters (kept separate from `links_lost`).
+        pub promotion_stats: PromotionStats,
         /// Private supervisor translations for descriptor tables, TSS and interrupt frames.
         /// Each entry holds [linear page | read (1) | write (2), physical page]. Every CR3
         /// load (including NOFLUSH) discards all entries, so no PCID or global tags are needed.
@@ -2431,6 +2501,51 @@ pub mod cache {
                 stop_index: [0; 512],
             }
         }
+    }
+    /// Private vCPU promotion nomination captured at sample boundary; cleared on `cache::reset`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct PromotionNomination {
+        pub valid: u64,
+        pub store_epoch: u64,
+        pub rip: u64,
+        pub context: u64,
+        pub owner_id: u32,
+        pub is_pic: u32,
+    }
+    /// Private deferred promotion handover awaiting peer quiescent stamps; cleared on `cache::reset`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct PromotionDeferred {
+        pub active: u64,
+        pub store_epoch: u64,
+        pub token: u64,
+        pub tries: u64,
+        pub deadline: u64,
+        pub detached_bytes: u64,
+        pub owner_id: u32,
+        pub detached_id: u32,
+        pub branch_word: u32,
+        pub _pad: u32,
+    }
+    /// Promotion placement, handover, race and budget counters.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct PromotionStats {
+        pub nominated: u64,
+        pub attempts: u64,
+        pub installed: u64,
+        pub placed_detached: u64,
+        pub placement_excluded: u64,
+        pub branch_out_of_reach: u64,
+        pub budget_refused: u64,
+        pub oracle_refused: u64,
+        pub revalidation_failed: u64,
+        pub races: u64,
+        pub committed_bytes: u64,
+        pub abandoned_bytes: u64,
+        pub deferred_queued: u64,
+        pub deferred_expired: u64,
     }
     /// Non-PCID (`CR4.PCIDE == 0`) slot validation counters ([`Control::root_cache_stats`]).
     pub mod root_cache_stat {
@@ -3307,7 +3422,15 @@ pub mod cache {
     pub const GUARDED: u32 = 1 << 24;
     /// Block compiled synchronously by the EL1 Tier-0 template compiler (diagnostic/stats flag).
     pub const TIER0: u32 = 1 << 26;
-    const _: () = assert!(TAIL_FLAG & (GUARDED | TIER0 | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0);
+    /// Public Tier-0 entry carrying an aligned `NOP` promotion slot at `ENTRY_OFFSET`.
+    pub const SLOTTED: u32 = 1 << 27;
+    /// Detached promoted implementation body: in chunks & PC ownership (`ChunkTable`), never in guest lookup/L2/public maps.
+    pub const DETACHED: u32 = 1 << 28;
+    const _: () = assert!(
+        TAIL_FLAG & (GUARDED | TIER0 | SLOTTED | DETACHED | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0
+            && SLOTTED & (GUARDED | TAIL_FLAG | TIER0 | DETACHED | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0
+            && DETACHED & (GUARDED | TAIL_FLAG | TIER0 | SLOTTED | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0
+    );
     /// The guard stub's bytes (12 words), before a [`GUARDED`] block's code, keeping it 16-byte aligned.
     pub const GUARD_LEAD: u32 = 64;
     /// Bytes before a position-independent block's `code`: three words left zero (`udf`) and the `and`, keeping FEX's
@@ -3466,6 +3589,38 @@ pub mod cache {
                 .iter()
                 .enumerate()
                 .any(|(k, p)| self.rep_exits >> k & 1 != 0 && p.offset != 0 && p.target == self.rip)
+        }
+    }
+    /// Validates whether `dest` (having observed `dest_state`) is a ready [`DETACHED`] target
+    /// at exact code offset `branch_target_off` matching `owner`'s identity, context, generations, and ABI.
+    pub fn detached_slot_matches(
+        owner: &Block,
+        dest: &Block,
+        branch_target_off: u64,
+        code_va: u64,
+        dest_state: u32,
+        same_epoch: bool,
+    ) -> bool {
+        if !same_epoch
+            || owner.flags & (SLOTTED | DETACHED | INSTANCE | SYSTEM | STEP | TAIL_FLAG) != SLOTTED
+            || owner.hot_size != 0
+            || dest.hot_size != 0
+            || dest.code_size == 0
+            || dest.flags & (DETACHED | GUARDED | TRANSLATION | INSTANCE | SLOTTED | SYSTEM | STEP | TAIL_FLAG) != DETACHED
+            || dest_state & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
+            || dest.entry_at(code_va).wrapping_sub(code_va) != branch_target_off
+            || dest.context != owner.context
+            || dest.spec != owner.spec
+            || dest.page_generations != owner.page_generations
+            || (dest.flags ^ owner.flags) & PIC != 0
+            || dest.source_gpa != owner.source_gpa
+        {
+            return false;
+        }
+        if owner.flags & PIC != 0 {
+            ((dest.rip ^ owner.rip) & ((1 << 63) | 0xfff)) == 0
+        } else {
+            dest.rip == owner.rip
         }
     }
     /// Invalidation requests to one vCPU, drained at each of its resident entries. Producers only set bits (atomic
@@ -7670,7 +7825,7 @@ mod tests {
         assert!((META_BYTES >> 4) < L1_GLOBAL as usize);
         assert_eq!(core::mem::size_of::<Block>() % 16, 0);
         assert_eq!(
-            BLOCK_UNUSED_FLAGS & (DEAD | STEP | SYSTEM | RELOCATABLE | STI_FIRST | PIC | UNSHAREABLE | TRANSLATION | INSTANCE | INTERPRETED | GUARDED | TAIL_FLAG | TIER0),
+            BLOCK_UNUSED_FLAGS & (DEAD | STEP | SYSTEM | RELOCATABLE | STI_FIRST | PIC | UNSHAREABLE | TRANSLATION | INSTANCE | INTERPRETED | GUARDED | TAIL_FLAG | TIER0 | SLOTTED | DETACHED),
             0
         );
         // The data tables: two words (the RIP, the address to branch to) per slot, a set's two ways 32 bytes, one 2 MiB
@@ -9347,7 +9502,15 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 65);
+        assert_eq!(MODE, 66);
+        // Promotion shared store lies aligned after `limits_at(MAX_VCPUS)` and fits within the header block.
+        assert!(cache::store::PROMOTION_OFFSET >= cache::store::limits_at(cache::MAX_VCPUS));
+        assert_eq!(cache::store::PROMOTION_OFFSET % 64, 0);
+        assert!(
+            cache::store::PROMOTION_OFFSET + core::mem::size_of::<cache::store::PromotionStore>() as u64
+                <= cache::BLOCK as u64
+        );
+        assert!(cache::store::promo_claim_token(1, 0) != 0);
         // U7: one filter bit a 2 MiB region, whatever the address inside it (an INVLPG of any page of a large leaf).
         assert_eq!(cache::sys_region_bit(0xffff_ffff_8120_0000), cache::sys_region_bit(0xffff_ffff_813f_ffff));
         assert_eq!(cache::sys_region_bit(0x40_1000).count_ones(), 1);

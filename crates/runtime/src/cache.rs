@@ -18,12 +18,12 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 use natemu_abi::code_object::{Header, Reloc, Site};
 pub use crate::cache_s1::{MappedPage, PublishOutcome, state_acquire};
 pub use natemu_abi::execution::cache::{
-    BLOCK_DEAD, BLOCK_READY, BLOCK_UNSHAREABLE, Block, CODE_VA, DEAD, DISPATCH, DISPATCH_MISS,
-    FLUSH, GUARDED, GUARD_LEAD, HV_TLB, INSTANCE, LEAF_DIRTY, MAX_VCPUS, PAGES, PIC,
-    PIC_LEAD, PIC_TEST_AND, PIC_TEST_BODY, PIC_TEST_FORGE, PIC_TEST_FORGE_HALF,
+    BLOCK_DEAD, BLOCK_READY, BLOCK_UNSHAREABLE, Block, CODE_VA, DEAD, DETACHED, DISPATCH,
+    DISPATCH_MISS, FLUSH, GUARDED, GUARD_LEAD, HV_TLB, INSTANCE, LEAF_DIRTY, MAX_VCPUS, PAGES,
+    PIC, PIC_LEAD, PIC_TEST_AND, PIC_TEST_BODY, PIC_TEST_FORGE, PIC_TEST_FORGE_HALF,
     PIC_TEST_FORGE_NONCANONICAL, PIC_TEST_STR, PIC_TEST_SVC, RELOCATABLE, REUSE_CHECK, REUSE_OFF,
-    SHADOWS, STEP, DROPS, DROP_SLOTS, STI_FIRST, SYSTEM, TAIL_FLAG, TIER0, TRANSLATION, UNSHAREABLE,
-    WALK_GLOBAL, WALK_LARGE, head_pc, is_dispatch_pc, store,
+    SHADOWS, SLOTTED, STEP, DROPS, DROP_SLOTS, STI_FIRST, SYSTEM, TAIL_FLAG, TIER0, TRANSLATION,
+    UNSHAREABLE, WALK_GLOBAL, WALK_LARGE, head_pc, is_dispatch_pc, store,
 };
 use core::sync::atomic::Ordering::{Acquire, Release};
 use natemu_abi::execution::cache::{MAX_RELOCS, RELOCS_SHIFT};
@@ -107,6 +107,9 @@ fn split_point(
 /// entered: the words written are above the hot fill point) when a word has no moved form. `sites` are the block's (the
 /// record is not filed yet): its probing split stubs' returns are re-pointed at the hot copy ([`probe_returns`]).
 fn split(b: &mut Block, sites: impl Iterator<Item = Site>) -> bool {
+    if b.flags & (SLOTTED | DETACHED) != 0 {
+        return false;
+    }
     b.hot_body = b.hot_body_for();
     let (code, h, body) = (u64::from(b.code), u64::from(b.hot_size), b.hot_body());
     // (Word `h` of the body is written only by an exit's trampoline: a branch to a non-exit word there has no moved form.)
@@ -211,12 +214,38 @@ pub fn cold_exit(b: &Block, offset: u64) -> bool {
     b.hot_size != 0
         && b.links.iter().any(|p| p.offset != 0 && u64::from(p.offset) == offset && word(b.link_at(p.offset)) != b.admitted_at(p))
 }
+/// Canonical (admitted) word at byte offset `o` within `b`'s placed code, normalizing
+/// a [`SLOTTED`] public entry's `ENTRY_OFFSET` slot word to `NOP` even after redirection.
+#[inline(always)]
+pub(crate) fn canonical_code_word(b: &Block, o: u64) -> u32 {
+    if b.flags & SLOTTED != 0 && o == u64::from(natemu_abi::execution::ENTRY_OFFSET) {
+        natemu_abi::execution::NOP
+    } else {
+        word(u64::from(b.code) + o)
+    }
+}
+/// Copies placed code bytes into `dst`, splitting around a [`SLOTTED`] block's mutable
+/// `ENTRY_OFFSET` slot and writing `NOP` explicitly so a concurrent patch is never copied.
+unsafe fn copy_code_normalized(dst: *mut u8, src_b: &Block) {
+    let size = src_b.code_size as usize;
+    let src = (code_write_va() + u64::from(src_b.code)) as *const u8;
+    let slot = natemu_abi::execution::ENTRY_OFFSET as usize;
+    unsafe {
+        if src_b.flags & SLOTTED != 0 && size >= slot + 4 {
+            copy_record(dst, src, slot);
+            dst.add(slot).cast::<u32>().write_volatile(natemu_abi::execution::NOP);
+            copy_record(dst.add(slot + 4), src.add(slot + 4), size - (slot + 4));
+        } else {
+            copy_record(dst, src, size);
+        }
+    }
+}
 /// M2 task 4 and reuse: for a block that begins with the test for an open x87 run, the offset of its run end's return
 /// word, the word as admitted (`b` to the block's third word) and, if the block is split, the word [`split`] put there
 /// (`b` to its hot copy's third word).
 pub fn run_return(b: &Block) -> Option<(u64, u32, Option<u32>)> {
     let code = u64::from(b.code);
-    let (_, ret) = natemu_abi::execution::run_test_info(|o| word(code + o), u64::from(b.code_size))?;
+    let (_, ret) = natemu_abi::execution::run_test_info(|o| canonical_code_word(b, o), u64::from(b.code_size))?;
     let at = code + ret;
     let hot = (b.hot_size != 0).then(|| branch(at, b.hot_body() + u64::from(natemu_abi::execution::ENTRY_OFFSET) + 8));
     Some((ret, natemu_abi::execution::run_return_word_at(ret), hot))
@@ -808,6 +837,8 @@ pub fn reset() {
         c.last_placed_id = 0;
         c.l1_arena_used = 0;
         c.oracle_ids_used = 0;
+        c.promotion_nomination = area::PromotionNomination::default();
+        c.promotion_deferred = area::PromotionDeferred::default();
         let clear_pc_hints = c.pc_hints[0] != 0 || had_store_work;
         c.pc_hints[0] = 0;
         (c.epoch, c.global_epoch) = (c.epoch.max(1), c.global_epoch.max(1));
@@ -2722,6 +2753,16 @@ pub fn tier0_tick() -> u64 {
     unsafe { core::arch::asm!("mrs {t}, cntvct_el0", t = out(reg) t, options(nomem, nostack, preserves_flags)) };
     t
 }
+/// Shared store promotion state at `PROMOTION_OFFSET` in the lookup span.
+fn promo_store() -> *mut store::PromotionStore {
+    (area::store::LOOKUP_VA + store::PROMOTION_OFFSET) as *mut store::PromotionStore
+}
+
+/// Whether `context` and `source_gpa` permit emitting a public promotion slot for Tier-0.
+pub fn tier0_wants_slot(context: u64, source_gpa: [u64; 2]) -> bool {
+    control().promotion != store::PROMOTION_OFF && !bits32(context) && source_gpa[1] == u64::MAX
+}
+
 /// Places a resident-compiled EL1 Tier-0 block linearly (`hot_size = 0`) into the unified code store
 /// via `reserve_store_code(..., 0)`, relocates `dispatch_exit`, builds any guard stub, synchronizes
 /// I-cache, and runs R7 publication into the shared L2.
@@ -2753,6 +2794,24 @@ pub fn place_tier0(
     {
         return PlaceOutcome::TooBig;
     }
+    let entry_word = |o: u64| -> u32 {
+        let i = o as usize;
+        code_bytes
+            .get(i..i + 4)
+            .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let slotted_eligible = tier0_wants_slot(context, source_gpa)
+        && rip >> 12 == rip.wrapping_add(u64::from(emitted.guest_bytes).max(1) - 1) >> 12
+        && !sites_slice.iter().any(|s| {
+            matches!(
+                s.kind,
+                natemu_abi::code_object::kind::DENORM | natemu_abi::code_object::kind::X87GUESS
+            )
+        })
+        && size >= natemu_abi::execution::ENTRY_OFFSET + 4
+        && entry_word(u64::from(natemu_abi::execution::ENTRY_OFFSET)) == natemu_abi::execution::NOP
+        && natemu_abi::execution::run_test_info(entry_word, u64::from(size)).is_none();
+    assert_eq!(emitted.promotion_slot, slotted_eligible);
     let lead = guard_lead(rip, emitted.guest_bytes, context, source_gpa, walked);
     let relocatable = emitted.relocatable && relocs_slice.len() <= MAX_RELOCS as usize;
     let reloc_count = if relocatable { relocs_slice.len() } else { 0 };
@@ -2783,6 +2842,7 @@ pub fn place_tier0(
         owner: vcpu() as u32,
         flags: TIER0
             | if lead != 0 { GUARDED } else { 0 }
+            | if emitted.promotion_slot { SLOTTED } else { 0 }
             | if relocatable {
                 RELOCATABLE | ((reloc_count as u32) << RELOCS_SHIFT)
             } else {
@@ -2908,7 +2968,7 @@ pub fn share(
         return ShareOutcome::Stale;
     }
     let t0 = block_by_id(t_id);
-    if run_tested(t0) {
+    if t0.flags & (DETACHED | TAIL_FLAG | INSTANCE | SYSTEM | STEP) != 0 || run_tested(t0) {
         unsafe { crate::cache_s1::mark_unshareable(block_ptr_by_id(t_id)) };
         return ShareOutcome::Ineligible;
     }
@@ -2965,17 +3025,13 @@ pub fn share(
             admitted
                 .iter()
                 .find(|&&(at, _)| at == o as u64)
-                .map_or_else(|| word(from + o as u64), |&(_, w)| w)
+                .map_or_else(|| canonical_code_word(t, o as u64), |&(_, w)| w)
         };
         let mut links = t.links;
         unsafe {
             let write_base = code_write_va();
             let at = core::slice::from_raw_parts_mut((write_base + code) as *mut u8, size);
-            copy_record(
-                at.as_mut_ptr(),
-                (write_base + from) as *const u8,
-                size,
-            );
+            copy_code_normalized(at.as_mut_ptr(), t);
             for &(o, w) in admitted.iter().filter(|(o, _)| *o != u64::MAX) {
                 at[o as usize..o as usize + 4].copy_from_slice(&w.to_le_bytes());
             }
@@ -3026,9 +3082,27 @@ pub fn share(
                     return ShareOutcome::Ineligible;
                 }
                 point_probes(code, sites(t).iter().copied(), t.context);
+                let slot_off = natemu_abi::execution::ENTRY_OFFSET as usize;
+                let slotted = control().promotion != store::PROMOTION_OFF
+                    && !bits32
+                    && t.flags & (SLOTTED | TIER0 | STI_FIRST | DETACHED | TAIL_FLAG | INSTANCE | SYSTEM | STEP)
+                        == SLOTTED | TIER0
+                    && t.spec == 0
+                    && t.hot_size == 0
+                    && t.source_gpa[1] == u64::MAX
+                    && !sites(t).iter().any(|s| {
+                        matches!(
+                            s.kind,
+                            natemu_abi::code_object::kind::DENORM | natemu_abi::code_object::kind::X87GUESS
+                        )
+                    })
+                    && !run_tested(t)
+                    && size >= slot_off + 4
+                    && rewritten(slot_off) == natemu_abi::execution::NOP;
                 let flags = TRANSLATION
                     | PIC
                     | if guarded { GUARDED } else { 0 }
+                    | if slotted { SLOTTED } else { 0 }
                     | t.flags & (RELOCATABLE | MAX_RELOCS << RELOCS_SHIFT | STI_FIRST | TIER0);
                 let gens = fetch_gen.unwrap_or(t.page_generations);
                 let record = Block {
@@ -3042,6 +3116,8 @@ pub fn share(
                     hot_body: 0,
                     patch: [0; MAX_LINK_POINTS],
                     state: area::BLOCK_UNREADY,
+                    stamp: 0,
+                    adopters: 0,
                     page_generations: [
                         gens[0],
                         if t.source_gpa[1] == u64::MAX { 0 } else { gens[1] },
@@ -3806,6 +3882,9 @@ fn l1_filter_clear_all() {
 /// for every link point, `svc #LINK` after the move): what its static proof reads ([`pic::proved`]) while links patch it.
 pub fn unlinked_word(t: &Block, o: usize) -> u32 {
     let o = o as u64;
+    if t.flags & SLOTTED != 0 && o == u64::from(natemu_abi::execution::ENTRY_OFFSET) {
+        return natemu_abi::execution::NOP;
+    }
     for p in t.links.iter().filter(|p| p.offset != 0) {
         if o == u64::from(p.offset) {
             return p.word;
@@ -3822,7 +3901,7 @@ pub fn unlinked_word(t: &Block, o: usize) -> u32 {
     if let Some(w) = admitted_adr(t, o) {
         return w;
     }
-    word(u64::from(t.code) + o)
+    canonical_code_word(t, o)
 }
 /// The word at code-area offset `at` is a `b` into the shared probes: a probing split stub's second word as the resident
 /// points it ([`point_probes`]; every other branch of a block goes inside it, to a block or to the dispatcher). (In the
@@ -3991,17 +4070,17 @@ pub fn copy(
     {
         return Ok(PlaceOutcome::Stale);
     }
-    if b.flags & PIC != 0 {
-        return Err(natemu_abi::execution::refusal::PLACE); // a translation is shared, not copied
+    if b.flags & (PIC | DETACHED) != 0 {
+        return Err(natemu_abi::execution::refusal::PLACE); // translations are shared; detached blocks are never copied
     }
     let run = run_return(b);
     if run.is_some_and(|(o, admitted, split)| {
-        let w = word(u64::from(b.code) + o);
+        let w = canonical_code_word(b, o);
         w != admitted && Some(w) != split
     }) {
         return Err(natemu_abi::execution::refusal::PLACE);
     }
-    let (h_at, want) = split_point(|o| word(u64::from(b.code) + o), &b.links, b.dispatch_exit, b.code_size, |o| {
+    let (h_at, want) = split_point(|o| canonical_code_word(b, o), &b.links, b.dispatch_exit, b.code_size, |o| {
         sites(b).iter().any(|s| natemu_abi::code_object::kind::is_stub_kind(s.kind) && u64::from(s.native_offset) == o)
     });
     let lead = guard_lead(rip, b.guest_bytes, b.context, source_gpa, walked);
@@ -4020,11 +4099,7 @@ pub fn copy(
         | if lead != 0 { GUARDED } else { 0 };
     unsafe {
         let write_base = code_write_va();
-        copy_record(
-            (write_base + code) as *mut u8,
-            (write_base + u64::from(b.code)) as *const u8,
-            b.code_size as usize,
-        );
+        copy_code_normalized((write_base + code) as *mut u8, b);
         let at = core::slice::from_raw_parts_mut(
             (write_base + code) as *mut u8,
             b.code_size as usize,
@@ -4053,11 +4128,14 @@ pub fn copy(
         owner: vcpu() as u32,
         flags,
         links,
+        shared: 0,
         hot: if hot != u64::MAX { hot as u32 } else { claim.next_seg.hot_used as u32 },
         hot_size: 0,
         hot_body: 0,
         patch: [0; MAX_LINK_POINTS],
         state: area::BLOCK_UNREADY,
+        stamp: 0,
+        adopters: 0,
         page_generations: [
             fetch_gen[0],
             if source_gpa[1] == u64::MAX { 0 } else { fetch_gen[1] },
@@ -4941,7 +5019,7 @@ pub fn tail(b: &Block, all: bool) -> Option<&'static Block> {
         let w = if stop(o) {
             STOP_WORD
         } else {
-            match natemu_abi::execution::tail_word(word(code + o), code + o, to + o, map, || {
+            match natemu_abi::execution::tail_word(canonical_code_word(b, o), code + o, to + o, map, || {
                 o + 8 <= size && stub_return(b, o + 4).is_some()
             }) {
                 Some(w) => w,
@@ -4956,7 +5034,7 @@ pub fn tail(b: &Block, all: bool) -> Option<&'static Block> {
     synchronize_code(area::TAIL_WRITE_VA, exec_code_va() + to, size as usize);
     let mut r = *b;
     (r.code, r.hot, r.hot_size, r.hot_body, r.patch) = (to as u32, 0, 0, 0, [0; MAX_LINK_POINTS]);
-    r.flags = b.flags & !(RELOCATABLE | GUARDED | MAX_RELOCS << RELOCS_SHIFT) | TAIL_FLAG;
+    r.flags = b.flags & !(RELOCATABLE | GUARDED | SLOTTED | DETACHED | (MAX_RELOCS << RELOCS_SHIFT)) | TAIL_FLAG;
     let run = run_tested(b);
     let split = sites(b).iter().any(|s| {
         s.kind == natemu_abi::code_object::kind::SPLIT && probe_branch(code + u64::from(s.native_offset) + 4)
@@ -5024,23 +5102,31 @@ pub enum Linked {
 /// in every build). One compare-and-swap of the aligned word through the write alias: a word a peer linked first is
 /// left alone (false). Then the word is made visible to every vCPU's instruction fetch (`ic ivau` and `dsb ish` are
 /// broadcast, and the address is the one every vCPU runs at); no `isb` is owed on the cores executing it.
-fn patch(at: u64, admitted: u32, new: u32) -> bool {
-    if !natemu_abi::shared::patchable(admitted, new) || at % 4 != 0 {
-        crate::execution::halt_native([at, u64::from(admitted), u64::from(new)], natemu_abi::execution::stop::BAD_LINK);
+/// Atomically compares and swaps `expected -> new` at `at` through the write alias, enforcing
+/// alignment and [`natemu_abi::shared::patchable`] checks, and synchronizes code on success.
+fn patch_word(at: u64, expected: u32, new: u32) -> bool {
+    if !natemu_abi::shared::patchable(expected, new) || at % 4 != 0 {
+        crate::execution::halt_native([at, u64::from(expected), u64::from(new)], natemu_abi::execution::stop::BAD_LINK);
     }
     let word = unsafe { AtomicU32::from_ptr(write_ptr_for_offset(at).cast()) };
-    if word.compare_exchange(admitted, new, SeqCst, SeqCst).is_err() {
-        control().unified.links_lost += 1;
+    if word.compare_exchange(expected, new, SeqCst, SeqCst).is_err() {
         return false;
     }
     synchronize_code(write_ptr_for_offset(at) as u64, exec_code_va() + at, 4);
+    true
+}
+fn patch(at: u64, admitted: u32, new: u32) -> bool {
+    if !patch_word(at, admitted, new) {
+        control().unified.links_lost += 1;
+        return false;
+    }
     true
 }
 /// Where a direct link from `source`'s code enters `code` (a code-area offset): its body entry, or, from a block that
 /// leaves with no x87 run open into a block that begins with the test for one, the word after the test's two
 /// ([`run_tested`]: the test would find nothing). A property of the two blocks' words alone, so the same for every vCPU.
 fn link_entry(source: &Block, code: &Block) -> u64 {
-    let skip = if run_tested(code_of(source)) && run_tested(code) { 8 } else { 0 };
+    let skip = if code.flags & SLOTTED == 0 && run_tested(code_of(source)) && run_tested(code) { 8 } else { 0 };
     block_entry(code) - exec_code_va() + skip
 }
 /// U3 (docs/restructure/u2-u3-impl.md, sequence G): links the exits of `source` that leave for `to` (it ran at `here`)
@@ -5410,6 +5496,9 @@ pub fn queue_link(source_id: u32, target_id: u32, here: u64, to: u64, generation
 /// by generation, the armed count, the limits, `synced`). An entry of another flush generation is dropped (its ids
 /// are that epoch's), as is one tried [`area::LINK_QUEUE_TRIES`] times. The words linked.
 pub fn drain_links(generation: u64) -> u64 {
+    if control().promotion_deferred.active != 0 {
+        drain_deferred_promotions();
+    }
     if control().link_queue.iter().all(|e| e[0] == 0) {
         return 0;
     }
@@ -5601,8 +5690,8 @@ fn check_patch(source: &Block, code: &Block, form: crate::cache_s1::Form, dest: 
 /// (The word after a conditional branch is a word the block reaches anyway: entering there needs no trust in the rest.)
 fn run_tested(code: &Block) -> bool {
     code.code_size != 0
-        && code.flags & (SYSTEM | STEP) == 0
-        && natemu_abi::execution::run_test_info(|o| word(u64::from(code.code) + o), u64::from(code.code_size)).is_some()
+        && code.flags & (SYSTEM | STEP | SLOTTED) == 0
+        && natemu_abi::execution::run_test_info(|o| canonical_code_word(code, o), u64::from(code.code_size)).is_some()
 }
 /// S4a `STOP_TEST_FLUSH` handoff: record retired `origin` before `finish_invalidations` / `flush`.
 pub(crate) fn publish_test_retired_origin(origin: &Block) {
@@ -5643,6 +5732,15 @@ pub(crate) fn reclaim_store_stopped(preclaim: u8) {
         (*h).record_fill = 0;
         AtomicU64::from_ptr(&raw mut (*h).l2_live).store(0, SeqCst);
         AtomicU64::from_ptr(&raw mut (*h).direct_links).store(0, SeqCst);
+        let ps = promo_store();
+        AtomicU64::from_ptr(&raw mut (*ps).bytes).store(0, SeqCst);
+        for slot in &mut (*ps).claims {
+            AtomicU64::from_ptr(slot).store(0, SeqCst);
+        }
+        for s in &mut (*ps).samples {
+            AtomicU64::from_ptr(&raw mut s.epoch).store(0, SeqCst);
+            AtomicU64::from_ptr(&raw mut s.packed).store(0, SeqCst);
+        }
         // D10: the VM-wide slot numbers go with the blocks that encode them.
         for slot in vm_slots() {
             slot.store(area::NO_CONTEXT, SeqCst);
@@ -6580,4 +6678,526 @@ pub fn drain() -> u64 {
         }
     }
     crate::cache_s1::drain_pending_with_rollover(pending, wrapped)
+}
+
+/// Outcome of attempting to commit a detached promotion slot branch ([`try_commit_promotion`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromoCommit {
+    Installed,
+    Deferred,
+    Race,
+    Abandon,
+    Flushed,
+}
+
+/// Outcome of detached placement preflight and commit ([`place_detached`]).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetachedOutcome {
+    Committed {
+        id: u32,
+        branch_word: u32,
+        promo_bytes: u64,
+    },
+    Refused,
+    Stale,
+    Flushed,
+}
+
+/// Claims the shared promotion hash bucket for public record `owner_id` (`0` -> unique non-zero token).
+/// Declines (`None`) on any bucket collision without overwriting an active claim.
+#[allow(dead_code)]
+pub fn claim_promotion(owner_id: u32) -> Option<u64> {
+    let ps = promo_store();
+    let slot = store::promo_claim_slot(owner_id);
+    unsafe {
+        let seq = AtomicU64::from_ptr(&raw mut (*ps).claim_seq)
+            .fetch_add(1, SeqCst)
+            .wrapping_add(1);
+        let token = store::promo_claim_token(seq, owner_id);
+        AtomicU64::from_ptr(&raw mut (*ps).claims[slot])
+            .compare_exchange(0, token, SeqCst, SeqCst)
+            .ok()
+            .map(|_| token)
+    }
+}
+
+/// Releases `token` by compare-and-swap only when the current store epoch matches `expected_epoch`.
+pub fn release_promotion(token: u64, expected_epoch: u64) {
+    if token == 0 || store_epoch() != expected_epoch {
+        return;
+    }
+    let owner_id = (token & ((1u64 << natemu_abi::shared::RECORD_BITS) - 1)) as u32;
+    let slot = store::promo_claim_slot(owner_id);
+    let ps = promo_store();
+    unsafe {
+        let _ = AtomicU64::from_ptr(&raw mut (*ps).claims[slot])
+            .compare_exchange(token, 0, SeqCst, SeqCst);
+    }
+}
+
+fn promotion_claim_matches(owner_id: u32, token: u64, expected_epoch: u64) -> bool {
+    if token == 0 || store_epoch() != expected_epoch {
+        return false;
+    }
+    let slot = store::promo_claim_slot(owner_id);
+    let ps = promo_store();
+    unsafe { AtomicU64::from_ptr(&raw mut (*ps).claims[slot]).load(SeqCst) == token }
+}
+
+#[allow(dead_code)]
+fn try_reserve_promotion_budget(bytes: u64) -> bool {
+    let budget = control().promotion_budget_bytes;
+    let ps = promo_store();
+    let counter = unsafe { AtomicU64::from_ptr(&raw mut (*ps).bytes) };
+    let mut cur = counter.load(SeqCst);
+    loop {
+        let Some(next) = cur.checked_add(bytes).filter(|&n| n <= budget) else {
+            return false;
+        };
+        match counter.compare_exchange(cur, next, SeqCst, SeqCst) {
+            Ok(_) => return true,
+            Err(now) => cur = now,
+        }
+    }
+}
+
+/// Preflights and commits an unpublished `DETACHED` replacement body in this vCPU's already-owned
+/// store chunks, registering code, record metadata, chunk PC ownership, and oracle ID before
+/// returning without inserting into L2 lookup, template hints, `REMAP_INDEX`, or sharing tables.
+#[allow(dead_code)]
+#[allow(clippy::too_many_arguments)]
+pub fn place_detached(
+    owner_id: u32,
+    token: u64,
+    placed_epoch: u64,
+    rip: u64,
+    code_bytes: &[u8],
+    sites_slice: &[Site],
+    links_slice: &[LinkPoint],
+    relocs_slice: &[u32],
+    dispatch_exit: u32,
+    guest_bytes: u32,
+    context: u64,
+    source_gpa: [u64; 2],
+    fetch_gen: [u32; 2],
+    is_pic: bool,
+    sti_first: bool,
+    spec: u32,
+    drain_epoch: &mut impl FnMut() -> u64,
+) -> DetachedOutcome {
+    if store_epoch() != placed_epoch || control().promotion < store::PROMOTION_IDENTICAL {
+        return DetachedOutcome::Flushed;
+    }
+    let size = code_bytes.len() as u32;
+    if code_bytes.len() > u32::MAX as usize
+        || size < natemu_abi::execution::ENTRY_OFFSET + 4
+        || links_slice.len() > MAX_LINK_POINTS
+        || bits32(context)
+        || source_gpa[1] != u64::MAX
+        || rip >> 12 != rip.wrapping_add(u64::from(guest_bytes).max(1) - 1) >> 12
+        || spec != 0
+        || sti_first
+        || sites_slice.iter().any(|s| {
+            matches!(
+                s.kind,
+                natemu_abi::code_object::kind::DENORM | natemu_abi::code_object::kind::X87GUESS
+            )
+        })
+    {
+        control().promotion_stats.placement_excluded += 1;
+        return DetachedOutcome::Refused;
+    }
+    let word_in = |o: u64| -> u32 {
+        let i = o as usize;
+        code_bytes
+            .get(i..i + 4)
+            .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    if natemu_abi::execution::run_test_info(word_in, u64::from(size)).is_some() {
+        control().promotion_stats.placement_excluded += 1;
+        return DetachedOutcome::Refused;
+    }
+    let owner = block_by_id(owner_id);
+    if !promotion_claim_matches(owner_id, token, placed_epoch)
+        || is_dead(owner)
+        || state_acquire(owner) & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
+        || owner.flags & (SLOTTED | DETACHED | INSTANCE | SYSTEM | STEP | TAIL_FLAG) != SLOTTED
+        || ((owner.flags & PIC != 0) != is_pic)
+        || owner.context != context
+        || owner.source_gpa != source_gpa
+        || owner.page_generations
+            != [
+                fetch_gen[0],
+                if source_gpa[1] == u64::MAX { 0 } else { fetch_gen[1] },
+            ]
+        || word(u64::from(owner.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET))
+            != natemu_abi::execution::NOP
+    {
+        return DetachedOutcome::Stale;
+    }
+    let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
+    links[..links_slice.len()].copy_from_slice(links_slice);
+    if is_pic && pic::eligible(code_bytes, relocs_slice, &links, rip, false).is_err() {
+        control().promotion_stats.placement_excluded += 1;
+        return DetachedOutcome::Refused;
+    }
+    let c = control();
+    let code_chunk_owned = c.store_code_chunk != u64::MAX;
+    let chunk_idx = c.store_code_chunk as usize;
+    let chunk_records_count = if code_chunk_owned {
+        let ct = store_chunk_table(chunk_idx);
+        unsafe { AtomicU32::from_ptr((&raw const (*ct).count).cast_mut()) }.load(Acquire)
+    } else {
+        0
+    };
+    let sites_bytes = core::mem::size_of_val(sites_slice);
+    let rec_bytes = (size_of::<Block>() + sites_bytes) as u64;
+    let owner_slot_at = u64::from(owner.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET);
+    let promo_bytes_used = unsafe { AtomicU64::from_ptr(&raw mut (*promo_store()).bytes).load(SeqCst) };
+    let layout = match crate::cache_s1::preflight_detached_in(crate::cache_s1::DetachedPreflightInput {
+        code_chunk_owned,
+        chunk_records_count,
+        seg: c.store_seg,
+        store_code_used: c.store_code_used,
+        store_code_end: c.store_code_end,
+        store_rec_used: c.store_rec_used,
+        store_rec_end: c.store_rec_end,
+        owner_slot_at,
+        code_size: size,
+        rec_bytes,
+        is_pic,
+        check_block_at: c.check_block_at != 0,
+        oracle_ids_used: c.oracle_ids_used,
+        promo_bytes_used,
+        promo_budget_bytes: c.promotion_budget_bytes,
+    }) {
+        Ok(l) => l,
+        Err(crate::cache_s1::DetachedRefuse::PlacementExcluded) => {
+            control().promotion_stats.placement_excluded += 1;
+            return DetachedOutcome::Refused;
+        }
+        Err(crate::cache_s1::DetachedRefuse::OracleExhausted) => {
+            control().promotion_stats.placement_excluded += 1;
+            control().promotion_stats.oracle_refused += 1;
+            return DetachedOutcome::Refused;
+        }
+        Err(crate::cache_s1::DetachedRefuse::BudgetExhausted) => {
+            control().promotion_stats.placement_excluded += 1;
+            control().promotion_stats.budget_refused += 1;
+            return DetachedOutcome::Refused;
+        }
+        Err(crate::cache_s1::DetachedRefuse::BranchOutOfReach) => {
+            control().promotion_stats.branch_out_of_reach += 1;
+            return DetachedOutcome::Refused;
+        }
+    };
+    unsafe {
+        let write_base = code_write_va();
+        let at = core::slice::from_raw_parts_mut((write_base + layout.code) as *mut u8, size as usize);
+        copy_record(at.as_mut_ptr(), code_bytes.as_ptr(), size as usize);
+        if is_pic {
+            if pic::rewrite(at, relocs_slice, &mut links, rip, false).is_err() {
+                control().promotion_stats.placement_excluded += 1;
+                return DetachedOutcome::Refused;
+            }
+            relocate(layout.code, u64::from(dispatch_exit), dispatcher_for(context));
+            ((write_base + layout.code - 16) as *mut [u32; 4]).write_volatile([
+                0,
+                0,
+                0,
+                pic::AND_PAGE,
+            ]);
+            let rewritten = |o: usize| u32::from_le_bytes(at[o..o + 4].try_into().unwrap_or([0; 4]));
+            if !pic::proved(
+                |o| word_in(o as u64),
+                rewritten,
+                size as usize,
+                relocs_slice,
+                &links,
+                rip,
+                dispatch_exit,
+                false,
+            ) {
+                control().promotion_stats.placement_excluded += 1;
+                return DetachedOutcome::Refused;
+            }
+        } else {
+            relocate(layout.code, u64::from(dispatch_exit), dispatcher_for(context));
+        }
+        point_probes(layout.code, sites_slice.iter().copied(), context);
+    }
+    synchronize_code(
+        code_write_va() + layout.start,
+        exec_code_va() + layout.start,
+        (layout.code_end - layout.start) as usize,
+    );
+    let new_id = record_id(layout.rec_offset);
+    let stamp = stamp_now();
+    let record = Block {
+        spec: 0,
+        _pad_spec: 0,
+        stamp,
+        adopters: 0,
+        _pad_adopters: 0,
+        rip,
+        context,
+        source_gpa,
+        code: layout.code as u32,
+        code_size: size,
+        sites_count: sites_slice.len() as u32,
+        guest_bytes,
+        owner: vcpu() as u32,
+        flags: DETACHED | if is_pic { PIC } else { 0 },
+        dispatch_exit,
+        rep_exits: 0,
+        links,
+        shared: 0,
+        hot: layout.next_seg.hot_used as u32,
+        hot_size: 0,
+        hot_body: 0,
+        patch: [0; MAX_LINK_POINTS],
+        state: area::BLOCK_UNREADY,
+        page_generations: [
+            fetch_gen[0],
+            if source_gpa[1] == u64::MAX { 0 } else { fetch_gen[1] },
+        ],
+    };
+    unsafe {
+        let at = (area::store::RECORDS_VA + layout.rec_offset) as *mut Block;
+        assert!(record.flags & area::BLOCK_UNUSED_FLAGS == 0);
+        at.write(record);
+        if sites_bytes != 0 {
+            copy_record(at.add(1).cast(), sites_slice.as_ptr().cast(), sites_bytes);
+        }
+    }
+    let owner_ok = || {
+        let owner = block_by_id(owner_id);
+        let owner_live = !is_dead(owner)
+            && state_acquire(owner) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+            && owner.flags & (SLOTTED | DETACHED) == SLOTTED
+            && gens_live(owner)
+            && owner.source_gpa.iter().all(|&g| g == u64::MAX || marked(g))
+            && word(owner_slot_at) == natemu_abi::execution::NOP;
+        if !owner_live || !promotion_claim_matches(owner_id, token, placed_epoch) {
+            return false;
+        }
+        if !try_reserve_promotion_budget(layout.promo_bytes) {
+            control().promotion_stats.placement_excluded += 1;
+            control().promotion_stats.budget_refused += 1;
+            return false;
+        }
+        true
+    };
+    let outcome = crate::cache_s1::commit_unready_record(
+        block_by_id,
+        block_ptr_by_id,
+        page_gens(),
+        &gen_wrapped,
+        new_id,
+        placed_epoch,
+        placed_epoch,
+        marked,
+        owner_ok,
+        drain_epoch,
+        || {
+            record_oracle_id(new_id);
+            let ct = store_chunk_table_ptr(chunk_idx);
+            unsafe {
+                let k = AtomicU32::from_ptr(&raw mut (*ct).count).load(Acquire) as usize;
+                (*ct).records[k] = new_id;
+                AtomicU32::from_ptr(&raw mut (*ct).count).store((k + 1) as u32, Release);
+            }
+            let c = control();
+            c.store_seg = layout.next_seg;
+            c.store_code_used = layout.code_end;
+            c.store_rec_used = layout.rec_end;
+            c.last_placed_id = new_id;
+            c.promotion_stats.placed_detached += 1;
+            c.promotion_stats.committed_bytes += layout.promo_bytes;
+        },
+        |ready_id| seed_pc_hints(block_by_id(ready_id)),
+        |loser_id| unsafe { crate::cache_s1::mark_block_dead(block_ptr_by_id(loser_id)) },
+    );
+    match outcome {
+        Ok(()) => DetachedOutcome::Committed {
+            id: new_id,
+            branch_word: layout.branch_word,
+            promo_bytes: layout.promo_bytes,
+        },
+        Err(PublishOutcome::Flushed) => DetachedOutcome::Flushed,
+        Err(_) => DetachedOutcome::Stale,
+    }
+}
+
+/// Revalidates `owner_id`, `detached_id`, generations, direct-link limits/armed checks, and peer
+/// `synced` stamps, then performs the single `SeqCst` CAS (`NOP -> branch_word`) via [`patch_word`].
+pub fn try_commit_promotion(
+    owner_id: u32,
+    detached_id: u32,
+    placed_epoch: u64,
+    token: u64,
+    branch_word: u32,
+    detached_bytes: u64,
+) -> PromoCommit {
+    if store_epoch() != placed_epoch {
+        return PromoCommit::Flushed;
+    }
+    let owner = block_by_id(owner_id);
+    let cand = block_by_id(detached_id);
+    let owner_live = !is_dead(owner)
+        && state_acquire(owner) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+        && gens_live(owner)
+        && owner.source_gpa.iter().all(|&g| g == u64::MAX || marked(g));
+    let cand_live = !is_dead(cand)
+        && state_acquire(cand) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+        && gens_live(cand)
+        && cand.source_gpa.iter().all(|&g| g == u64::MAX || marked(g))
+        && cand.stamp != 0;
+    let cand_entry = u64::from(cand.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET);
+    if !owner_live
+        || !cand_live
+        || gen_wrapped() != 0
+        || !promotion_claim_matches(owner_id, token, placed_epoch)
+        || !crate::cache_s1::detached_target_matches(
+            owner,
+            cand,
+            cand_entry,
+            0,
+            true,
+        )
+    {
+        control().promotion_stats.revalidation_failed += 1;
+        control().promotion_stats.abandoned_bytes += detached_bytes;
+        release_promotion(token, placed_epoch);
+        return PromoCommit::Abandon;
+    }
+    let owner_slot_at = u64::from(owner.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET);
+    if word(owner_slot_at) != natemu_abi::execution::NOP {
+        control().promotion_stats.races += 1;
+        control().promotion_stats.abandoned_bytes += detached_bytes;
+        release_promotion(token, placed_epoch);
+        return PromoCommit::Race;
+    }
+    if crate::cache_s1::branch_in_reach(owner_slot_at, cand_entry) != Some(branch_word) {
+        control().promotion_stats.branch_out_of_reach += 1;
+        control().promotion_stats.abandoned_bytes += detached_bytes;
+        release_promotion(token, placed_epoch);
+        return PromoCommit::Abandon;
+    }
+    // Same direct-link ordering: raise `direct_links` (`SeqCst`) before reading `armed` and published limits.
+    unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) }.fetch_add(1, SeqCst);
+    let armed = armed_count().load(SeqCst);
+    let limit_held = if cand.flags & PIC != 0 {
+        any_limit()
+    } else {
+        limited(cand.rip, cand.guest_bytes)
+    };
+    if armed != 0 || limit_held {
+        control().promotion_stats.revalidation_failed += 1;
+        control().promotion_stats.abandoned_bytes += detached_bytes;
+        release_promotion(token, placed_epoch);
+        return PromoCommit::Abandon;
+    }
+    let waits = behind(cand.stamp);
+    if waits != 0 {
+        if nudge_behind(waits) {
+            control().promotion_stats.revalidation_failed += 1;
+            control().promotion_stats.abandoned_bytes += detached_bytes;
+            release_promotion(token, placed_epoch);
+            return PromoCommit::Abandon;
+        }
+        return PromoCommit::Deferred;
+    }
+    if patch_word(owner_slot_at, natemu_abi::execution::NOP, branch_word) {
+        control().promotion_stats.installed += 1;
+        release_promotion(token, placed_epoch);
+        PromoCommit::Installed
+    } else {
+        control().promotion_stats.races += 1;
+        control().promotion_stats.abandoned_bytes += detached_bytes;
+        release_promotion(token, placed_epoch);
+        PromoCommit::Race
+    }
+}
+
+/// Attempts handover or queues the single per-vCPU deferred promotion install awaiting peer sync.
+#[allow(dead_code)]
+pub fn install_or_defer_promotion(
+    owner_id: u32,
+    detached_id: u32,
+    placed_epoch: u64,
+    token: u64,
+    branch_word: u32,
+    detached_bytes: u64,
+) -> PromoCommit {
+    control().promotion_stats.attempts += 1;
+    let res = try_commit_promotion(
+        owner_id,
+        detached_id,
+        placed_epoch,
+        token,
+        branch_word,
+        detached_bytes,
+    );
+    if res == PromoCommit::Deferred {
+        let c = control();
+        if c.promotion_deferred.active != 0 {
+            if c.promotion_deferred.store_epoch == store_epoch() {
+                c.promotion_stats.abandoned_bytes += c.promotion_deferred.detached_bytes;
+                release_promotion(c.promotion_deferred.token, c.promotion_deferred.store_epoch);
+            }
+        }
+        let c = control();
+        c.promotion_deferred = area::PromotionDeferred {
+            active: 1,
+            store_epoch: placed_epoch,
+            token,
+            tries: 1,
+            deadline: stamp_now().wrapping_add(area::SYNCED_STUCK_TICKS),
+            detached_bytes,
+            owner_id,
+            detached_id,
+            branch_word,
+            _pad: 0,
+        };
+        c.promotion_stats.deferred_queued += 1;
+    }
+    res
+}
+
+/// Retries a queued per-vCPU deferred promotion at slow boundaries, bounded by `LINK_QUEUE_TRIES` and expiry.
+pub fn drain_deferred_promotions() {
+    let d = control().promotion_deferred;
+    if d.active == 0 {
+        return;
+    }
+    control().promotion_deferred.active = 0;
+    if d.store_epoch != store_epoch() {
+        return;
+    }
+    match try_commit_promotion(
+        d.owner_id,
+        d.detached_id,
+        d.store_epoch,
+        d.token,
+        d.branch_word,
+        d.detached_bytes,
+    ) {
+        PromoCommit::Deferred => {
+            if d.tries + 1 < area::LINK_QUEUE_TRIES && stamp_now() < d.deadline {
+                control().promotion_deferred = area::PromotionDeferred {
+                    active: 1,
+                    tries: d.tries + 1,
+                    ..d
+                };
+            } else {
+                let c = control();
+                c.promotion_stats.deferred_expired += 1;
+                c.promotion_stats.abandoned_bytes += d.detached_bytes;
+                release_promotion(d.token, d.store_epoch);
+            }
+        }
+        _ => {}
+    }
 }

@@ -623,6 +623,7 @@ fn liveness_and_prologue_layout() {
     let e0 = compile_block(CODE, &block_bytes, &EmitConfig::default(), &mut code, &mut sites, &mut links).unwrap();
     assert_eq!(e0.body_offset, 4);
     assert_eq!(&code[0..4], &[0, 0, 0, 0]);
+    assert!(!EmitConfig::default().promotion_slot);
 
     // Liveness: check dead PF/AF elides x26/x27 writes on insn 0, INC skips mrs/rmif before ADD
     let plan = decode_block(CODE, &[0x48, 0xff, 0xc0, 0x48, 0x01, 0xc8], &EmitConfig::default()).unwrap();
@@ -2667,4 +2668,62 @@ fn sse_enabled_gating_and_site_metadata() {
     assert_eq!((s_dqu[0].kind, s_dqu[0].width, s_dqu[0].data_class, s_dqu[0].data_reg[0]), (kind::STORE, 16, CLASS_FPR, 25));
     assert_eq!((s_dqu[1].kind, s_dqu[1].width, s_dqu[1].data_class, s_dqu[1].guest_offset2), (kind::SPLIT, 16, CLASS_FPR, s_dqu[0].native_offset));
     assert_eq!(NONE32, u32::MAX);
+}
+
+#[test]
+fn promotion_slot_emission_and_identity() {
+    use crate::execution::{ENTRY_OFFSET, NOP};
+
+    // Exercises header, instruction body, cold exit stub, RIP-relative literal relocation, link point, and memory site.
+    let guest: &[u8] = &[
+        0x48, 0x8b, 0x03, // mov rax, [rbx] -> site
+        0x74, 0x05,       // je +5          -> link point + cold stub
+        0x48, 0x83, 0xc0, 0x01, // add rax, 1 -> fallthrough link point
+    ];
+
+    let mut cfg_off = EmitConfig::default();
+    cfg_off.promotion_slot = false;
+    let mut cfg_on = EmitConfig::default();
+    cfg_on.promotion_slot = true;
+
+    let mut code0 = [0u8; 4096];
+    let mut sites0 = [unsafe { core::mem::zeroed() }; MAX_SITES];
+    let mut links0 = [LinkPoint::NONE; MAX_LINK_POINTS];
+    let mut relocs0 = [0u32; crate::execution::cache::MAX_RELOCS as usize];
+
+    let mut code1 = [0u8; 4096];
+    let mut sites1 = [unsafe { core::mem::zeroed() }; MAX_SITES];
+    let mut links1 = [LinkPoint::NONE; MAX_LINK_POINTS];
+    let mut relocs1 = [0u32; crate::execution::cache::MAX_RELOCS as usize];
+
+    let e_def = compile_block_with_relocs(CODE, guest, &EmitConfig::default(), &mut code0, &mut sites0, &mut links0, &mut relocs0).unwrap();
+    let e_off = check_emitted_invariants(CODE, guest, &cfg_off);
+    let e_on = check_emitted_invariants(CODE, guest, &cfg_on);
+
+    assert_eq!(e_def, e_off);
+    assert!(!e_off.promotion_slot && e_on.promotion_slot);
+    assert_eq!(e_off.body_offset, ENTRY_OFFSET);
+    assert_eq!(e_on.body_offset, ENTRY_OFFSET);
+    assert_eq!(e_on.code_len, e_off.code_len + 4);
+    assert_eq!((e_on.sites_len, e_on.links_len, e_on.relocs_len), (e_off.sites_len, e_off.links_len, e_off.relocs_len));
+
+    let e1 = compile_block_with_relocs(CODE, guest, &cfg_on, &mut code1, &mut sites1, &mut links1, &mut relocs1).unwrap();
+    assert_eq!(e1, e_on);
+    assert_eq!(&code1[0..4], &[0, 0, 0, 0]);
+    assert_eq!(u32::from_le_bytes(code1[4..8].try_into().unwrap()), NOP);
+    assert_eq!(&code1[8..e1.code_len as usize], &code0[4..e_def.code_len as usize]);
+
+    for (s0, s1) in sites0[..e_def.sites_len].iter().zip(&sites1[..e1.sites_len]) {
+        assert_eq!(s1.native_offset, s0.native_offset + 4);
+        assert_eq!(s1.insn_native_offset, s0.insn_native_offset + 4);
+    }
+    for (l0, l1) in links0[..e_def.links_len].iter().zip(&links1[..e1.links_len]) {
+        assert_eq!(l1.offset, l0.offset + 4);
+        assert_eq!(l1.target, l0.target);
+        assert_eq!(l1.word, l0.word);
+    }
+    for (&r0, &r1) in relocs0[..e_def.relocs_len].iter().zip(&relocs1[..e1.relocs_len]) {
+        assert_eq!(r1 >> 6, (r0 >> 6) + 1);
+        assert_eq!(r1 & 0x3f, r0 & 0x3f);
+    }
 }

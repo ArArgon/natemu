@@ -1610,9 +1610,10 @@ pub fn k1_stats(area: Area) -> K1 {
         }
     }
     // Code-size study: the live translations with code of their own at the end (blocks, guest bytes, native bytes; hot/cold
-    // layout: bytes entered, a split block's hot copy or the whole code, and blocks split).
+    // layout: bytes entered, a split block's hot copy or the whole code, and blocks split). Detached promotion bodies
+    // are accounted separately so guest entries are not double-counted.
     for b in placed_blocks(area) {
-        if b.flags & (cache::INSTANCE | cache::SYSTEM | cache::STEP | cache::DEAD) == 0
+        if b.flags & (cache::INSTANCE | cache::SYSTEM | cache::STEP | cache::DEAD | cache::DETACHED) == 0
             && b.code_size != 0
             && b.state & (cache::BLOCK_READY | cache::BLOCK_DEAD) == cache::BLOCK_READY
         {
@@ -1624,6 +1625,13 @@ pub fn k1_stats(area: Area) -> K1 {
             if b.state & cache::BLOCK_UNSHAREABLE != 0 {
                 k.unshareable_blocks += 1;
             }
+        } else if b.flags & (cache::INSTANCE | cache::SYSTEM | cache::STEP | cache::DEAD | cache::DETACHED)
+            == cache::DETACHED
+            && b.code_size != 0
+            && b.state & (cache::BLOCK_READY | cache::BLOCK_DEAD) == cache::BLOCK_READY
+        {
+            k.detached_blocks += 1;
+            k.detached_code_bytes += u64::from(b.code_size);
         }
     }
     k
@@ -1781,6 +1789,10 @@ pub struct K1 {
     /// EL1 Tier-0 compiler stats (`debug.translation.tier0`), omitted when all zero.
     #[serde(skip_serializing_if = "K1Tier0::is_empty")]
     tier0: K1Tier0,
+    #[serde(skip_serializing_if = "u64_zero")]
+    detached_blocks: u64,
+    #[serde(skip_serializing_if = "u64_zero")]
+    detached_code_bytes: u64,
 }
 #[derive(Debug, Default, serde::Serialize)]
 struct K1Tier0 {
@@ -2458,6 +2470,8 @@ impl K1 {
             unshareable_blocks: 0,
             unified: K1Unified::from(&c.unified),
             tier0: K1Tier0::new(&c.tier0_stats),
+            detached_blocks: 0,
+            detached_code_bytes: 0,
         }
     }
 }
@@ -2503,7 +2517,7 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
     let mut by_key: HashMap<(u64, u64), Option<u64>> = HashMap::new();
     let mut guarded_targets = Vec::new();
     for t in blocks.iter() {
-        if t.flags & (cache::SYSTEM | cache::DEAD) != 0 {
+        if t.flags & (cache::SYSTEM | cache::DEAD | cache::DETACHED) != 0 {
             continue;
         }
         let body = body_block(&blocks, &id_to_index, t);
@@ -2535,12 +2549,16 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
     let mut entries_at: HashMap<u64, u64> = HashMap::new();
     let mut stubs_at: HashMap<u64, u64> = HashMap::new();
     for t in (0..area.vcpus).flat_map(|v| placed_entries(Area { vcpu: v, ..area })).map(|(_, b, _)| b) {
-        if t.flags & (cache::INSTANCE | cache::SYSTEM | cache::DEAD) != 0 || t.code_size == 0 {
+        if t.flags & (cache::INSTANCE | cache::SYSTEM | cache::DEAD | cache::DETACHED) != 0 || t.code_size == 0 {
             continue;
         }
         let e = t.entry() - cache::CODE_VA;
         entries_at.insert(e, t.rip);
-        entries_at.insert(e + 8, t.rip);
+        if t.flags & cache::SLOTTED == 0
+            && exec::run_test_info(|o| word(u64::from(t.code) + o), u64::from(t.code_size)).is_some()
+        {
+            entries_at.insert(e + 8, t.rip);
+        }
         if t.flags & cache::GUARDED != 0 {
             stubs_at.insert(u64::from(t.code) - u64::from(t.guard_lead()), t.rip);
         }
@@ -2898,10 +2916,13 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
     let every_guarded: Vec<cache::Block> = (0..area.vcpus)
         .flat_map(|v| placed_entries(Area { vcpu: v, ..area }))
         .map(|(_, b, _)| b)
-        .filter(|b| b.flags & cache::GUARDED != 0)
+        .filter(|b| b.flags & (cache::GUARDED | cache::DETACHED) == cache::GUARDED)
         .collect();
     // Frame-keyed plan 8.2: each guarded block's stub is the one its record makes (review S4: the host recomputes it).
-    for t in blocks.iter().filter(|t| t.flags & cache::GUARDED != 0 && t.flags & cache::DEAD == 0) {
+    for t in blocks
+        .iter()
+        .filter(|t| t.flags & (cache::GUARDED | cache::DETACHED | cache::DEAD) == cache::GUARDED)
+    {
         // (U6: a position-independent translation's is `guard_words_pic`'s, before its own lead.)
         let at = u64::from(t.code) - u64::from(t.guard_lead());
         let want = t.guard_stub(control.guest_state_va);
@@ -2948,19 +2969,53 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
     // (Any vCPU's blocks: a link is made by whichever vCPU first takes the exit, into a block any of them placed.)
     let every: Vec<cache::Block> =
         (0..area.vcpus).flat_map(|v| placed_entries(Area { vcpu: v, ..area })).map(|(_, b, _)| b).collect();
-    let link_targets: std::collections::HashSet<u64> = every
-        .iter()
-        .filter(|t| t.flags & (cache::INSTANCE | cache::SYSTEM) == 0 && t.code_size != 0)
-        .flat_map(|t| {
-            let e = t.entry() - cache::CODE_VA;
-            let stub = (t.flags & cache::GUARDED != 0).then(|| u64::from(t.code) - u64::from(t.guard_lead()));
-            [Some(e), Some(e + 8), stub].into_iter().flatten()
-        })
-        .collect();
     let branch = |at: u64| {
         let w = word(at);
         (w >> 26 == 5).then(|| at.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64))
     };
+    // Audit promotion slots on `SLOTTED` records and invariants on `DETACHED` records before link checks.
+    for t in blocks.iter().filter(|t| t.flags & (cache::INSTANCE | cache::SYSTEM) == 0 && t.code_size != 0) {
+        if t.flags & (cache::SLOTTED | cache::DETACHED) == (cache::SLOTTED | cache::DETACHED) {
+            return Err(format!("block at {:#x} carries both SLOTTED and DETACHED flags", t.rip));
+        }
+        if t.flags & cache::DETACHED != 0 {
+            if t.hot_size != 0 || t.flags & (cache::GUARDED | cache::TRANSLATION | cache::INSTANCE | cache::SLOTTED) != 0 {
+                return Err(format!("detached block at {:#x} violates unsplit/non-public invariants", t.rip));
+            }
+        }
+        if t.flags & cache::SLOTTED != 0 {
+            if t.hot_size != 0 || t.code_size < exec::ENTRY_OFFSET + 4 {
+                return Err(format!("slotted block at {:#x} is split or too small for a slot", t.rip));
+            }
+            let slot_at = t.entry() - cache::CODE_VA;
+            let slot_w = word(slot_at);
+            if slot_w != exec::NOP {
+                let valid_dest = branch(slot_at).is_some_and(|to| {
+                    every
+                        .iter()
+                        .any(|d| cache::detached_slot_matches(t, d, to, cache::CODE_VA, d.state, true))
+                });
+                if !valid_dest {
+                    return Err(format!(
+                        "promotion slot at {:#x} of slotted block at {:#x} has invalid word {slot_w:#010x}",
+                        slot_at, t.rip
+                    ));
+                }
+            }
+        }
+    }
+    let link_targets: std::collections::HashSet<u64> = every
+        .iter()
+        .filter(|t| t.flags & (cache::INSTANCE | cache::SYSTEM | cache::DETACHED) == 0 && t.code_size != 0)
+        .flat_map(|t| {
+            let e = t.entry() - cache::CODE_VA;
+            let skip = (t.flags & cache::SLOTTED == 0
+                && exec::run_test_info(|o| word(u64::from(t.code) + o), u64::from(t.code_size)).is_some())
+                .then_some(e + 8);
+            let stub = (t.flags & cache::GUARDED != 0).then(|| u64::from(t.code) - u64::from(t.guard_lead()));
+            [Some(e), skip, stub].into_iter().flatten()
+        })
+        .collect();
     let slot = |from: u64, to: u64| {
         let head = cache::store::in_region(to);
         cache::store::region(to) == cache::store::region(from)
@@ -3018,7 +3073,7 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
     }
     // M2 task 4: the one word of a block's code the resident changes besides its link points: the return of the run's end
     // of a top x87 run test, to the third word of the copy the block is entered at (its hot copy's when it has one).
-    for b in blocks.iter().filter(|b| b.flags & (cache::INSTANCE | cache::SYSTEM) == 0 && b.code_size != 0) {
+    for b in blocks.iter().filter(|b| b.flags & (cache::INSTANCE | cache::SYSTEM | cache::SLOTTED) == 0 && b.code_size != 0) {
         if let Some((_, ret)) = exec::run_test_info(|o| word(u64::from(b.code) + o), u64::from(b.code_size)) {
             let at = u64::from(b.code) + ret;
             let w = word(at);
@@ -6554,6 +6609,11 @@ pub(crate) struct ControlWords {
     pub guard_stop: Option<[u64; 4]>,
     pub pool_on: bool,
     pub tier0: u64,
+    pub promotion: u64,
+    pub promotion_threshold: u64,
+    pub promotion_budget_bytes: u64,
+    pub promotion_force_rip: u64,
+    pub promotion_force_set: u64,
 }
 /// [`ControlWords`] of `d` (checked by [`crate::debug::Settings::validate`] when the backing was prepared: a value it refuses
 /// cannot reach here, and the hooks' unparsable values read as off); `driver_pic` is the code sharing the driver chose
@@ -6584,13 +6644,18 @@ pub(crate) fn control_words(d: &crate::debug::Settings, driver_pic: u64) -> Cont
         guard_stop: t.guard_stop_words().ok().flatten(),
         pool_on: d.pool.lookup,
         tier0: u64::from(t.tier0),
+        promotion: t.promotion.word(),
+        promotion_threshold: t.promotion_threshold,
+        promotion_budget_bytes: t.promotion_budget_bytes,
+        promotion_force_rip: t.promotion_force_rip.unwrap_or(0),
+        promotion_force_set: u64::from(t.promotion_force_rip.is_some()),
     }
 }
 
 #[cfg(test)]
 mod control_words_tests {
     use super::*;
-    use crate::debug::{FaultAround, LowCr3, Pic, PicTest, RamIpa, Settings, StopAt};
+    use crate::debug::{FaultAround, LowCr3, Pic, PicTest, Promotion, RamIpa, Settings, StopAt};
 
     /// What `run` wrote with no variable set.
     #[test]
@@ -6622,6 +6687,11 @@ mod control_words_tests {
                 guard_stop: None,
                 pool_on: true,
                 tier0: 0,
+                promotion: cache::store::PROMOTION_OFF,
+                promotion_threshold: cache::store::PROMOTION_THRESHOLD_DEFAULT,
+                promotion_budget_bytes: cache::store::PROMOTION_BUDGET_DEFAULT,
+                promotion_force_rip: 0,
+                promotion_force_set: 0,
             }
         );
         assert_eq!(control_words(&Settings::default(), cache::PIC_USER).pic, cache::PIC_USER);
@@ -6646,6 +6716,11 @@ mod control_words_tests {
         assert_eq!(w(&|d| d.translation.interpreter = false).interpreter_off, 1);
         assert_eq!(w(&|d| d.translation.l1_arena_cap = 7).l1_arena_cap, 7);
         assert_eq!(w(&|d| d.translation.tier0 = true).tier0, 1);
+        assert_eq!(w(&|d| d.translation.promotion = Promotion::Fexc).promotion, cache::store::PROMOTION_FEXC);
+        assert_eq!(w(&|d| d.translation.promotion_threshold = 32).promotion_threshold, 32);
+        assert_eq!(w(&|d| d.translation.promotion_budget_bytes = 8 << 20).promotion_budget_bytes, 8 << 20);
+        let forced = w(&|d| d.translation.promotion_force_rip = Some(0x401000));
+        assert_eq!((forced.promotion_force_rip, forced.promotion_force_set), (0x401000, 1));
         assert_eq!(w(&|d| d.memory.writable_on_read = false).writable_on_read_off, 1);
         assert_eq!(w(&|d| d.memory.ram_ipa = RamIpa::Check).ram_ipa_mode, cache::RAM_IPA_CHECK);
         assert_eq!(w(&|d| d.memory.ram_ipa = RamIpa::Off).ram_ipa_mode, cache::RAM_IPA_OFF);
@@ -6758,6 +6833,11 @@ pub fn run(
     area.write_record(at(offset_of!(cache::Control, store_test)), w.store_test);
     area.write_record(at(offset_of!(cache::Control, check_block_at)), w.check_block_at);
     area.write_record(at(offset_of!(cache::Control, tier0)), w.tier0);
+    area.write_record(at(offset_of!(cache::Control, promotion)), w.promotion);
+    area.write_record(at(offset_of!(cache::Control, promotion_threshold)), w.promotion_threshold);
+    area.write_record(at(offset_of!(cache::Control, promotion_budget_bytes)), w.promotion_budget_bytes);
+    area.write_record(at(offset_of!(cache::Control, promotion_force_rip)), w.promotion_force_rip);
+    area.write_record(at(offset_of!(cache::Control, promotion_force_set)), w.promotion_force_set);
     if !d.store.trampoline_watch.is_empty() {
         area.write_record(at(offset_of!(cache::Control, store_test_watch)), w.store_test_watch);
     }
@@ -8596,7 +8676,8 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 65);
+        assert_eq!(exec::MODE, 66);
+        assert!(!exec::mode_accepted(65));
         assert!(!exec::mode_accepted(64));
         assert!(!exec::mode_accepted(63));
         assert!(!exec::mode_accepted(62));
@@ -14741,5 +14822,299 @@ mod tests {
             ),
             Probe::Dead
         );
+    }
+
+    #[test]
+    fn promotion_detached_preflight_and_commit_invariants() {
+        use super::runtime_cache_s1::{
+            DetachedPreflightInput, DetachedRefuse, PublishOutcome, commit_unready_record, preflight_detached_in,
+            state_acquire,
+        };
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+
+        let mut base_seg = cache::SegFill::default();
+        base_seg.reset(cache::REGION_HEAD as u64);
+        let base = DetachedPreflightInput {
+            code_chunk_owned: true,
+            chunk_records_count: 1,
+            seg: base_seg,
+            store_code_used: cache::REGION_HEAD as u64,
+            store_code_end: cache::REGION_HEAD as u64 + cache::store::CHUNK_BYTES,
+            store_rec_used: cache::FIRST_RECORD_OFFSET,
+            store_rec_end: cache::store::RECORD_CHUNK_BYTES,
+            owner_slot_at: cache::REGION_HEAD as u64 + 4,
+            code_size: 32,
+            rec_bytes: std::mem::size_of::<cache::Block>() as u64,
+            is_pic: false,
+            check_block_at: false,
+            oracle_ids_used: 0,
+            promo_bytes_used: 0,
+            promo_budget_bytes: 1 << 20,
+        };
+        let input_copy = base;
+        let abs = preflight_detached_in(base).unwrap();
+        assert_eq!(base, input_copy, "preflight must not mutate caller snapshot");
+        assert_eq!(abs.code, abs.start, "abs detached body uses zero lead");
+        assert_eq!(abs.code_end, abs.code + 32);
+        assert_eq!(abs.next_seg.hot_used, base.seg.hot_used, "want=0 never opens hot segment");
+        let pic = preflight_detached_in(DetachedPreflightInput { is_pic: true, ..base }).unwrap();
+        assert_eq!(pic.code, pic.start + u64::from(cache::PIC_LEAD), "pic detached body uses PIC_LEAD");
+
+        // Distinct refusal classes.
+        assert_eq!(
+            preflight_detached_in(DetachedPreflightInput { code_chunk_owned: false, ..base }),
+            Err(DetachedRefuse::PlacementExcluded)
+        );
+        assert_eq!(
+            preflight_detached_in(DetachedPreflightInput {
+                chunk_records_count: cache::store::CHUNK_MAX_RECORDS as u32,
+                ..base
+            }),
+            Err(DetachedRefuse::PlacementExcluded)
+        );
+        assert_eq!(
+            preflight_detached_in(DetachedPreflightInput {
+                check_block_at: true,
+                oracle_ids_used: cache::ORACLE_MAX as u32,
+                ..base
+            }),
+            Err(DetachedRefuse::OracleExhausted)
+        );
+        assert_eq!(
+            preflight_detached_in(DetachedPreflightInput { promo_budget_bytes: 16, ..base }),
+            Err(DetachedRefuse::BudgetExhausted)
+        );
+        assert_eq!(
+            preflight_detached_in(DetachedPreflightInput {
+                owner_slot_at: base.store_code_used + (1u64 << 28),
+                ..base
+            }),
+            Err(DetachedRefuse::BranchOutOfReach)
+        );
+
+        // Checked commit stops after on_ready without publishing into L2.
+        let gens = [const { AtomicU32::new(1) }; 4];
+        let mut blk = test_block(0x1000, 0x1000, u64::MAX, 3, cache::DETACHED, [1, 0], cache::BLOCK_UNREADY);
+        let events = Cell::new(0u32);
+        let blk_ptr: *mut cache::Block = &raw mut blk;
+        assert_eq!(
+            commit_unready_record(
+                |_| unsafe { &*blk_ptr },
+                |_| blk_ptr,
+                &gens,
+                &|| 0,
+                1,
+                1,
+                1,
+                |_| true,
+                || true,
+                || 1,
+                || events.set(events.get() | 1),
+                |id| {
+                    assert_eq!(id, 1);
+                    assert_eq!(state_acquire(unsafe { &*blk_ptr }), cache::BLOCK_READY);
+                    events.set(events.get() | 2);
+                },
+                |_| panic!("unexpected retire"),
+            ),
+            Ok(())
+        );
+        assert_eq!(events.get(), 3);
+        let mut stalled = test_block(0x1000, 0x1000, u64::MAX, 3, cache::DETACHED, [1, 0], cache::BLOCK_UNREADY);
+        let st_ptr: *mut cache::Block = &raw mut stalled;
+        let retired = Cell::new(false);
+        assert_eq!(
+            commit_unready_record(
+                |_| unsafe { &*st_ptr },
+                |_| st_ptr,
+                &gens,
+                &|| 0,
+                1,
+                1,
+                1,
+                |_| false,
+                || true,
+                || 1,
+                || panic!("on_commit must not run on stale mark"),
+                |_| panic!("on_ready must not run on stale mark"),
+                |_| retired.set(true),
+            ),
+            Err(PublishOutcome::Stale)
+        );
+        assert!(retired.get());
+        let mut flushed_blk = test_block(0x1000, 0x1000, u64::MAX, 3, cache::DETACHED, [1, 0], cache::BLOCK_UNREADY);
+        let fl_ptr: *mut cache::Block = &raw mut flushed_blk;
+        assert_eq!(
+            commit_unready_record(
+                |_| unsafe { &*fl_ptr },
+                |_| fl_ptr,
+                &gens,
+                &|| 0,
+                1,
+                1,
+                1,
+                |_| true,
+                || true,
+                || 2,
+                || panic!("on_commit must not run on flushed epoch"),
+                |_| panic!("on_ready must not run on flushed epoch"),
+                |_| panic!("flushed must not touch block record"),
+            ),
+            Err(PublishOutcome::Flushed)
+        );
+        assert_eq!(gens[0].load(SeqCst), 1);
+    }
+
+    #[test]
+    fn promotion_check_links_region_evidence_and_k1_audit() {
+        let store = cache::store::Layout::new(2, 2 << 20);
+        let ram = 2 << 20;
+        let store_off = exec::BACKING_BYTES;
+        let mem = Memory::with_size(store_off + store.backing_bytes() as usize + ram).unwrap();
+        let gram = unsafe { GuestRam::new(0, ram as u64, mem.0 as u64 + store_off as u64 + store.backing_bytes() as u64) };
+        let area = Area {
+            memory: &mem,
+            vcpu: 0,
+            vcpus: 1,
+            epoch: 0,
+            base: 0,
+            ram: gram,
+            store,
+            store_offset: store_off,
+            debug: crate::debug::Settings::defaults(),
+        };
+        let hdr_off = store_off + store.lookup_at() as usize;
+        let mut hdr: cache::store::Header = unsafe { std::mem::zeroed() };
+        (hdr.regions, hdr.guest_pages, hdr.epoch, hdr.code_limit, hdr.record_limit) =
+            (2, store.guest_pages, 1, store.code_bytes(), store.records_bytes());
+        mem.write_record(hdr_off, hdr);
+        let mut ctl: cache::Control = unsafe { std::mem::zeroed() };
+        ctl.store_regions = 2;
+        ctl.slot_contexts = [cache::NO_CONTEXT; cache::DISPATCH_SLOTS];
+        ctl.slot_contexts[1] = 3;
+        area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, ctl);
+        for i in 0..exec::probe::THUNKS as u32 {
+            let at = exec::probe::offset(i);
+            for (k, &w) in exec::probe::words(i).iter().enumerate() {
+                area.write_record(cache::code_at(at + 4 * k as u64), w);
+            }
+        }
+        let b_word = |from: u64, to: u64| -> u32 {
+            0x1400_0000u32 | ((((to.wrapping_sub(from) as i64) >> 2) as u32) & 0x03ff_ffff)
+        };
+        let code_backing = |row_off: u64| store_off + cache::store::backing(row_off) as usize;
+
+        // Place 6 records in chunk 0 (region 0):
+        // 0: public SLOTTED abs `a` (rip=0x1000)
+        // 1: DETACHED abs `d` (rip=0x1000, outgoing link -> `u`)
+        // 2: public SLOTTED | PIC | TRANSLATION `p` (rip=0x1200)
+        // 3: DETACHED | PIC `dp` (rip=0x3200, alias sharing identity with `p`)
+        // 4: public unslotted `u` (rip=0x4000, link point at offset 8)
+        // 5: public unslotted x87 run-test block `ux` (rip=0x5000)
+        let rec_base = store_off + store.records_at() as usize;
+        let c0 = cache::REGION_HEAD as u64;
+        let rec_stride = std::mem::size_of::<cache::Block>().next_multiple_of(16) as u64;
+        let mut ids = [0u32; 6];
+        for i in 0..6 {
+            ids[i] = ((cache::FIRST_RECORD_OFFSET + i as u64 * rec_stride) >> 4) as u32;
+        }
+        let ct = rec_base + store.chunks_offset() as usize;
+        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, epoch), 1u64);
+        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, owner), 0u32);
+        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, count), 6u32);
+        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, records), ids);
+
+        let write_blk = |idx: usize, blk: cache::Block| {
+            mem.write_record(rec_base + (u64::from(ids[idx]) << 4) as usize, blk);
+        };
+        let mut a = test_block(0x1000, 0x1000, u64::MAX, 3, cache::TIER0 | cache::SLOTTED, [1, 0], cache::BLOCK_READY);
+        (a.code, a.code_size, a.owner) = (c0 as u32, 32, 0);
+        let mut d = test_block(0x1000, 0x1000, u64::MAX, 3, cache::DETACHED, [1, 0], cache::BLOCK_READY);
+        (d.code, d.code_size, d.owner) = ((c0 + 0x40) as u32, 32, 0);
+        let mut p = test_block(0x1200, 0x2000, u64::MAX, 3, cache::TIER0 | cache::SLOTTED | cache::PIC | cache::TRANSLATION, [1, 0], cache::BLOCK_READY);
+        (p.code, p.code_size, p.owner) = ((c0 + 0xa0) as u32, 32, 0);
+        let mut dp = test_block(0x3200, 0x2000, u64::MAX, 3, cache::DETACHED | cache::PIC, [1, 0], cache::BLOCK_READY);
+        (dp.code, dp.code_size, dp.owner) = ((c0 + 0xe0) as u32, 48, 0);
+        let mut u = test_block(0x4000, 0x4000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        (u.code, u.code_size, u.owner) = ((c0 + 0x140) as u32, 32, 0);
+        u.links[0] = exec::LinkPoint { offset: 8, target: 0x1000, word: 0xd280_0000 };
+        let mut ux = test_block(0x5000, 0x5000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        (ux.code, ux.code_size, ux.owner) = ((c0 + 0x180) as u32, 64, 0);
+
+        d.links[0] = exec::LinkPoint { offset: 8, target: 0x4000, word: 0xd280_0000 };
+        // Populate NOP slots, SVC words, PIC prologues, and x87 run test words.
+        mem.write_record(code_backing(u64::from(a.code) + 4), exec::NOP);
+        mem.write_record(code_backing(u64::from(p.code) - 4), natemu_abi::pic::AND_PAGE);
+        mem.write_record(code_backing(u64::from(p.code)), natemu_abi::pic::STORE_BASE);
+        mem.write_record(code_backing(u64::from(p.code) + 4), exec::NOP);
+        mem.write_record(code_backing(u64::from(dp.code) - 4), natemu_abi::pic::AND_PAGE);
+        mem.write_record(code_backing(u64::from(dp.code)), natemu_abi::pic::STORE_BASE);
+        mem.write_record(code_backing(u64::from(d.code) + 8), 0xd280_0000u32);
+        mem.write_record(code_backing(u64::from(d.code) + 12), b_word(u64::from(d.code) + 12, u.entry_at(0)));
+        mem.write_record(code_backing(u64::from(u.code) + 8), 0xd280_0000u32);
+        mem.write_record(code_backing(u64::from(u.code) + 12), natemu_abi::pic::SVC_LINK);
+        // Valid x87 run test in `ux`: `ldrb w0, [x28, #X87_RUN]; cbnz w0, +12` (e=20), `RUN_END_TRAP` (20..44), `b entry+8` (44).
+        let ldrb_x87 = 0x3940_0380u32 | (exec::frame::X87_RUN << 10);
+        mem.write_record(code_backing(u64::from(ux.code) + 4), ldrb_x87);
+        mem.write_record(code_backing(u64::from(ux.code) + 8), 0x3500_0060u32);
+        for (k, &w) in exec::RUN_END_TRAP.iter().enumerate() {
+            mem.write_record(code_backing(u64::from(ux.code) + 20 + 4 * k as u64), w);
+        }
+        mem.write_record(code_backing(u64::from(ux.code) + 44), exec::run_return_word_at(44));
+
+        for (idx, blk) in [a, d, p, dp, u, ux].into_iter().enumerate() {
+            write_blk(idx, blk);
+        }
+        assert_eq!(check_links(area), Ok((2, 1)), "NOP slots and valid detached outgoing link pass");
+
+        // Patch both slotted entries to exact detached targets: passes audit!
+        let a_slot = u64::from(a.code) + 4;
+        let p_slot = u64::from(p.code) + 4;
+        mem.write_record(code_backing(a_slot), b_word(a_slot, d.entry_at(0)));
+        mem.write_record(code_backing(p_slot), b_word(p_slot, dp.entry_at(0)));
+        assert_eq!(check_links(area), Ok((2, 1)), "valid SLOTTED -> DETACHED abs and PIC pass");
+
+        // Occupancy & region_evidence accounting: detached excluded from code_size/public maps, counted separately!
+        let stats = k1_stats(area);
+        assert_eq!(stats.code_size[0], 4, "only public code blocks count in code_size");
+        assert_eq!(stats.detached_blocks, 2);
+        assert_eq!(stats.detached_code_bytes, 32 + 48);
+        let ev = region_evidence(area).unwrap();
+        assert_eq!(ev.local_edges.len(), 1, "detached outgoing local link still recorded");
+        assert_eq!(
+            (ev.local_edges[0].source_rip, ev.local_edges[0].target_rip),
+            (0x1000, 0x4000)
+        );
+        // Even linking to ux.entry + 8 works, while unslotted-no-runtest (u2) and slotted (a) entry + 8 fail!
+        let u_svc = u64::from(u.code) + 12;
+        mem.write_record(code_backing(u_svc), b_word(u_svc, ux.entry_at(0) + 8));
+        assert_eq!(check_links(area), Ok((2, 2)), "verified x87 run-test skip admits entry + 8");
+        mem.write_record(code_backing(u_svc), b_word(u_svc, u.entry_at(0) + 8));
+        assert!(check_links(area).is_err(), "untested block entry + 8 must NOT be admitted");
+        mem.write_record(code_backing(u_svc), b_word(u_svc, a.entry_at(0) + 8));
+        assert!(check_links(area).is_err(), "SLOTTED entry + 8 must NEVER be admitted");
+        // Ordinary link to detached target must fail!
+        mem.write_record(code_backing(u_svc), b_word(u_svc, d.entry_at(0)));
+        assert!(check_links(area).is_err(), "ordinary link must not target DETACHED record");
+        mem.write_record(code_backing(u_svc), natemu_abi::pic::SVC_LINK);
+
+        // Invalid slot targets must all fail:
+        mem.write_record(code_backing(a_slot), b_word(a_slot, d.entry_at(0) + 4));
+        assert!(check_links(area).is_err(), "branch into middle of detached rejected");
+        mem.write_record(code_backing(a_slot), b_word(a_slot, u.entry_at(0)));
+        assert!(check_links(area).is_err(), "slot branch to public record rejected");
+        let mut d_bad = d;
+        d_bad.rip = 0x9000;
+        write_blk(1, d_bad);
+        mem.write_record(code_backing(a_slot), b_word(a_slot, d.entry_at(0)));
+        assert!(check_links(area).is_err(), "abs rip mismatch rejected");
+        d_bad = d;
+        d_bad.page_generations = [2, 0];
+        write_blk(1, d_bad);
+        assert!(check_links(area).is_err(), "generation mismatch rejected");
+        write_blk(1, d);
+        mem.write_record(code_backing(p_slot), b_word(p_slot, d.entry_at(0)));
+        assert!(check_links(area).is_err(), "PIC slotted target without PIC flag rejected");
     }
 }

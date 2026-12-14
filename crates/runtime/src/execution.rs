@@ -708,7 +708,7 @@ unsafe fn find_from(
             continue;
         }
         if (s.cpu.rflags & RFLAGS_RF != 0 || s.cpu.mov_ss != 0 || s.sti_shadow != 0)
-            && first_test_fires(block)
+            && (cache::code_of(block).flags & cache::SLOTTED != 0 || first_test_fires(block))
         {
             match unsafe { step_here(s) } {
                 Some(block) => return Some((block, 0)),
@@ -2017,13 +2017,17 @@ unsafe fn sys_commit(
     // against the code TLB here, as the stub would): generated code enters it from a computed exit with no further
     // check, and so does this. No shared-table lookup, no walk, no `admit`, no fill. (`main`'s `sys_fast` took a
     // current block the same way.) Anything else goes the long way below, which fills the entry.
+    let rf = s.cpu.rflags & RFLAGS_RF != 0;
+    let shadowed = s.cpu.mov_ss != 0 || s.sti_shadow != 0;
+    let fast_declines = |b: &Block| {
+        b.flags & cache::SYSTEM != 0
+            || (rf && (b.flags & cache::STI_FIRST != 0 || first_test_fires(b)))
+            || ((rf || shadowed)
+                && (b.flags & cache::SLOTTED != 0 || cache::code_of(b).flags & cache::SLOTTED != 0))
+    };
     if s.cpu.rip != s.stop_at {
         let p = crate::perf::enter(crate::perf::LOOKUP);
-        let hit = cache::l1_current(s.cpu.rip, context).filter(|&id| {
-            let b = cache::block_by_id(id);
-            b.flags & cache::SYSTEM == 0
-                && !(s.cpu.rflags & RFLAGS_RF != 0 && (b.flags & cache::STI_FIRST != 0 || first_test_fires(b)))
-        });
+        let hit = cache::l1_current(s.cpu.rip, context).filter(|&id| !fast_declines(cache::block_by_id(id)));
         crate::perf::leave(p);
         if let Some(target_id) = hit {
             s.l2_hits += 1;
@@ -2051,11 +2055,7 @@ unsafe fn sys_commit(
         }
     };
     crate::perf::leave(p);
-    let Some((target, target_walked)) = found
-        .filter(|(b, _)| {
-            b.flags & cache::SYSTEM == 0
-                && !(s.cpu.rflags & RFLAGS_RF != 0 && (b.flags & cache::STI_FIRST != 0 || first_test_fires(b)))
-        })
+    let Some((target, target_walked)) = found.filter(|(b, _)| !fast_declines(b))
     else {
         declined(s, rip, SysFastDecline::After);
         let (tlb_epoch, invlpg_serial) = {
@@ -3428,6 +3428,7 @@ unsafe fn try_tier0(
     let guest_bytes = unsafe { core::slice::from_raw_parts(ram_page.add(page_off), avail) };
     let cfg = natemu_abi::tier0::EmitConfig {
         sse_enabled: s.cpu.cr0 & (CR0_EM | CR0_TS) == 0 && s.cpu.cr4 & CR4_OSFXSR != 0,
+        promotion_slot: cache::tier0_wants_slot(context, [gpa0, u64::MAX]),
         ..natemu_abi::tier0::EmitConfig::default()
     };
 
@@ -4728,6 +4729,11 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
         if !is_step {
             cache::check_entry(code);
         }
+        assert!(
+            is_step
+                || (!((s.cpu.rflags & RFLAGS_RF != 0 || shadowed) && code.flags & cache::SLOTTED != 0)
+                    && code.flags & cache::DETACHED == 0)
+        );
         (is_step, code_id, cache::block_entry(code))
     };
     s.shadow_entry = if shadowed { pc } else { 0 };
@@ -5240,30 +5246,59 @@ fn in_stub(b: &Block, elr: u64) -> bool {
     let stub = cache::block_guard_entry(b);
     b.flags & cache::GUARDED != 0 && elr >= stub && elr < stub + u64::from(natemu_abi::execution::cache::GUARD_LEAD)
 }
-/// Target guest RIP for an entry stop at `elr` in `b`, plus the PIC entry slot index (`0..=2`) if `b` is shared.
-fn entered_rip(frame: &NativeFrame, b: &Block, elr: u64) -> (u64, Option<usize>) {
+#[derive(Clone, Copy)]
+struct EntryClass {
+    rip: u64,
+    pic_word: Option<usize>,
+    in_guard: bool,
+    entry_start: u64,
+    entry_end: u64,
+}
+
+/// Shared entry classification for `entered_rip` and `doorbell`:
+/// recognizes `entry + 4` only on a `SLOTTED` public record (`!DETACHED`), regardless of whether the
+/// slot is currently `NOP` or `B`, using `running_rip` and PIC body bucket `ENTRY_STOPS + 2`.
+fn classify_entry(frame: &NativeFrame, b: &Block, elr: u64) -> Option<EntryClass> {
     let full = cache::block_full_entry(b);
     let code = cache::block_code_va(b);
     let entry = cache::block_entry(b);
-    // U6: in a position-independent translation's guard stub nothing of the block ran and x0 is the RIP it was
-    // entered for (no stub word writes x0).
-    if b.flags & (cache::PIC | cache::GUARDED) == cache::PIC | cache::GUARDED && in_stub(b, elr) {
-        return (frame.x[0], None);
+    let pic_public = b.flags & (cache::PIC | cache::DETACHED) == cache::PIC;
+    let slotted_public = b.flags & (cache::SLOTTED | cache::DETACHED) == cache::SLOTTED;
+    let entry_start = if pic_public { full } else { entry };
+    let entry_end = if slotted_public { entry + 4 } else { entry };
+    if in_stub(b, elr) {
+        let rip = if b.flags & cache::PIC != 0 { frame.x[0] } else { b.rip };
+        return Some(EntryClass { rip, pic_word: None, in_guard: true, entry_start, entry_end });
     }
-    if b.flags & cache::PIC != 0 && [full, code, entry].contains(&elr) {
-        let word = [full, code, entry]
-            .iter()
-            .position(|&e| e == elr)
-            .unwrap_or(2);
-        let rip = match word {
-            0 => frame.x[0],
-            1 => frame.x[0] & !0xfff | b.rip & 0xfff,
-            _ => cache::running_rip(b),
-        };
-        (rip, Some(word))
-    } else {
-        (b.rip, None)
+    if pic_public && elr == full {
+        return Some(EntryClass {
+            rip: frame.x[0],
+            pic_word: Some(0),
+            in_guard: false,
+            entry_start,
+            entry_end,
+        });
     }
+    if pic_public && elr == code {
+        return Some(EntryClass {
+            rip: frame.x[0] & !0xfff | b.rip & 0xfff,
+            pic_word: Some(1),
+            in_guard: false,
+            entry_start,
+            entry_end,
+        });
+    }
+    if elr == entry || (slotted_public && elr == entry + 4) {
+        let rip = if b.flags & cache::PIC != 0 { cache::running_rip(b) } else { b.rip };
+        let pic_word = (b.flags & cache::PIC != 0).then_some(2);
+        return Some(EntryClass { rip, pic_word, in_guard: false, entry_start, entry_end });
+    }
+    None
+}
+
+/// Target guest RIP for an entry stop at `elr` in `b`, plus the PIC entry slot index (`0..=2`) if `b` is shared.
+fn entered_rip(frame: &NativeFrame, b: &Block, elr: u64) -> (u64, Option<usize>) {
+    classify_entry(frame, b, elr).map_or((b.rip, None), |e| (e.rip, e.pic_word))
 }
 /// Resumes generated code at `elr` after an interrupt that asks nothing of it (a spurious INTID, a sample bell), from the
 /// captured frame. A stop still wanted is kept as [`resume`] keeps it: dispatcher and guard-stub boundaries stop at once
@@ -5705,35 +5740,32 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
     // the shadow was cleared at that entry, so the event is taken after at least one more instruction.
     // PIC study: a shared translation's full entry (its `and`, x0 = the address; its `str`, x0 = the page base) is its first
     // word too, and at its body entry the page base is in the slot: the stop is at the address entered.
-    let (entered, pic_word) = entered_rip(frame, b, elr);
-    if let Some(word) = pic_word {
+    let entry_cls = classify_entry(frame, b, elr);
+    if let Some(word) = entry_cls.and_then(|e| e.pic_word) {
         cache::control().pic_counts[natemu_abi::pic::count::ENTRY_STOPS + word] += 1;
     }
-    // D6: an interrupt shadow blocks stops across every word of a shared PIC entry (`full_entry()..=entry()`),
+    // D6: an interrupt shadow blocks stops across every word of a shared PIC entry (`full_entry()..=entry_end`),
     // not only the exact `shadow_entry` word the block was entered at.
-    let full = cache::block_full_entry(b);
-    let entry = cache::block_entry(b);
-    let shadowed_entry = s.shadow_entry != 0
-        && (s.shadow_entry == elr
-            || (b.flags & cache::PIC != 0
-                && s.shadow_entry >= full
-                && s.shadow_entry <= entry
+    let (entered, in_guard, at_entry, shadowed_entry, rf_entry) = match entry_cls {
+        Some(e) => {
+            let shadowed = s.shadow_entry != 0
+                && s.shadow_entry >= e.entry_start
+                && s.shadow_entry <= e.entry_end
                 && elr >= s.shadow_entry
-                && elr <= entry));
-    // (Frame-keyed plan 8.2, D5: a guarded block's stub is before its first word: nothing of it ran, the RIP is its own.)
-    let in_guard = in_stub(b, elr);
-    let at_entry = elr == entry || (b.flags & cache::PIC != 0 && elr < entry && elr >= full);
-    let rf_pc = cache::control().rf_entry_pc;
-    let rf_entry = at_entry
-        && s.mid_string == 0
-        && s.cpu.rflags & RFLAGS_RF != 0
-        && rf_pc != 0
-        && (rf_pc == elr
-            || (b.flags & cache::PIC != 0
-                && rf_pc >= full
-                && rf_pc <= entry
+                && elr <= e.entry_end;
+            let rf_pc = cache::control().rf_entry_pc;
+            let rf = !e.in_guard
+                && s.mid_string == 0
+                && s.cpu.rflags & RFLAGS_RF != 0
+                && rf_pc != 0
+                && rf_pc >= e.entry_start
+                && rf_pc <= e.entry_end
                 && elr >= rf_pc
-                && elr <= entry));
+                && elr <= e.entry_end;
+            (e.rip, e.in_guard, !e.in_guard, shadowed, rf)
+        }
+        None => (b.rip, false, false, false, false),
+    };
     let linked_entry = at_entry
         && s.mid_string == 0
         && s.cpu.rflags & RFLAGS_RF != 0

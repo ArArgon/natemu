@@ -27,8 +27,13 @@ pub(crate) struct Launch {
     pub pool: bool,
     /// The disk cache's directory and cap in bytes, when on.
     pub compile_cache: Option<(std::path::PathBuf, u64)>,
-    /// `debug.translation.tier0`: EL1 Tier-0 compiler on miss (no promotion).
+    /// `debug.translation.tier0`: EL1 Tier-0 compiler on miss.
     pub tier0: bool,
+    /// `debug.translation.promotion`: Tier-0 promotion mode.
+    pub promotion: crate::debug::Promotion,
+    pub promotion_threshold: u64,
+    pub promotion_budget_bytes: u64,
+    pub promotion_force_rip: Option<u64>,
 }
 
 /// What the host's vCPU shows: the ID registers and whether Apple's TSO bit (ACTLR_EL1 bit 1) reads back set, and the
@@ -113,13 +118,38 @@ impl Probe {
             }
             None => "off".into(),
         };
+        let format_budget = |b: u64| -> String {
+            if b.is_multiple_of(1 << 20) {
+                format!("{} MiB", b >> 20)
+            } else if b.is_multiple_of(1024) {
+                format!("{} KiB", b >> 10)
+            } else {
+                format!("{b} B")
+            }
+        };
+        let translation = if !launch.tier0 {
+            "fexc".into()
+        } else if launch.promotion == crate::debug::Promotion::Off {
+            "tier0 (no promotion)".into()
+        } else {
+            let mut s = format!(
+                "tier0 (promotion {}, threshold {}, budget {})",
+                launch.promotion.name(),
+                launch.promotion_threshold,
+                format_budget(launch.promotion_budget_bytes)
+            );
+            if let Some(rip) = launch.promotion_force_rip {
+                s.push_str(&format!(", force_rip {rip:#x}"));
+            }
+            s
+        };
         let values = [
             cpu,
             fp,
             accel.join(" "),
             (if launch.speculation_barriers { "speculation barriers" } else { "none" }).into(),
             format!("pool {}, disk {disk}", onoff(launch.pool)),
-            (if launch.tier0 { "tier0 (no promotion)" } else { "fexc" }).into(),
+            translation,
         ];
         TOPICS.iter().zip(values).map(|(topic, value)| format!("natemu: {topic}: {value}")).collect()
     }
@@ -215,7 +245,17 @@ mod tests {
         1 << 44,      // AFP
         1 << 32,      // LSE2
     ];
-    const LAUNCH: Launch = Launch { speculation_barriers: false, accurate_fp: false, pool: true, compile_cache: None, tier0: false };
+    const LAUNCH: Launch = Launch {
+        speculation_barriers: false,
+        accurate_fp: false,
+        pool: true,
+        compile_cache: None,
+        tier0: false,
+        promotion: crate::debug::Promotion::Off,
+        promotion_threshold: natemu_abi::execution::cache::store::PROMOTION_THRESHOLD_DEFAULT,
+        promotion_budget_bytes: natemu_abi::execution::cache::store::PROMOTION_BUDGET_DEFAULT,
+        promotion_force_rip: None,
+    };
     fn probe(f: impl FnOnce(&mut Probe)) -> Probe {
         let mut p = Probe { id: FULL, tso: true, forced_off: 0 };
         f(&mut p);
@@ -260,11 +300,32 @@ mod tests {
         assert_eq!(lines[3], "natemu: meltdown: none");
         assert_eq!(lines[4], "natemu: code cache: pool on, disk off");
         assert_eq!(lines[5], "natemu: translation: fexc");
-        let on = Launch { speculation_barriers: true, accurate_fp: false, pool: false, compile_cache: Some(("/c".into(), 64 << 20)), tier0: true };
+        let on = Launch {
+            speculation_barriers: true,
+            accurate_fp: false,
+            pool: false,
+            compile_cache: Some(("/c".into(), 64 << 20)),
+            tier0: true,
+            promotion: crate::debug::Promotion::Off,
+            promotion_threshold: 16,
+            promotion_budget_bytes: 4 << 20,
+            promotion_force_rip: None,
+        };
         let lines = p.lines(&on);
         assert_eq!(lines[3], "natemu: meltdown: speculation barriers");
         assert_eq!(lines[4], "natemu: code cache: pool off, disk 64 MiB at /c");
         assert_eq!(lines[5], "natemu: translation: tier0 (no promotion)");
+        let promo = Launch {
+            promotion: crate::debug::Promotion::Fexc,
+            promotion_threshold: 8,
+            promotion_budget_bytes: 2 << 20,
+            promotion_force_rip: Some(0x401234),
+            ..on
+        };
+        assert_eq!(
+            p.lines(&promo)[5],
+            "natemu: translation: tier0 (promotion fexc, threshold 8, budget 2 MiB), force_rip 0x401234"
+        );
         assert_ne!(p.supported() & 1 << index("flagm"), 0);
     }
 

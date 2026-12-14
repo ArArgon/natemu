@@ -109,6 +109,7 @@ macro_rules! keys {
 }
 
 const PAGE_CURRENCY: &[&str] = &["on", "off", "check", "check-halt"];
+const PROMOTION: &[&str] = &["off", "slot", "identical", "fexc"];
 const PIC: &[&str] = &["off", "user", "user64", "all"];
 const PIC_TEST: &[&str] = &["none", "and", "str", "body", "svc", "forge", "forge-noncanonical", "forge-half"];
 const STOP_AT: &[&str] =
@@ -168,6 +169,14 @@ keys! {
         |s, t| s.translation.fexc_subprocess = boolean(t)?;
     translation.tier0: Kind::Bool, "false", "enable synchronous EL1 Tier-0 compilation on miss (falls back to fexc)",
         |s, t| s.translation.tier0 = boolean(t)?;
+    translation.promotion: Kind::Choice(PROMOTION), "off", "Tier-0 promotion mode (requires translation.tier0)",
+        |s, t| s.translation.promotion = word(t)?;
+    translation.promotion_threshold: Kind::Unsigned, "16", "positive samples per owner before promotion nomination",
+        |s, t| s.translation.promotion_threshold = unsigned(t)?;
+    translation.promotion_budget_bytes: Kind::Unsigned, "4194304", "per-store-epoch byte budget for detached promotion bodies",
+        |s, t| s.translation.promotion_budget_bytes = unsigned(t)?;
+    translation.promotion_force_rip: Kind::Unsigned, "", "optional guest RIP forced to nominate for promotion (tests)",
+        |s, t| s.translation.promotion_force_rip = optional(t)?;
 
     store.code_limit: Kind::Unsigned, "", "the store's code limit (unset: the layout's)",
         |s, t| s.store.code_limit = optional(t)?;
@@ -313,7 +322,7 @@ pub(crate) mod tests {
         let mut sorted = declared.clone();
         sorted.sort();
         assert_eq!(found, sorted);
-        assert_eq!(KEYS.len(), 50);
+        assert_eq!(KEYS.len(), 54);
         // Groups appear in one run each (the listing's grouping).
         let mut groups: Vec<&str> = KEYS.iter().map(|k| k.group).collect();
         groups.dedup();

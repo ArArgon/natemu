@@ -5,10 +5,14 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use natemu_abi::{
-    execution::cache::{
-        BLOCK_DEAD, BLOCK_READY, BLOCK_UNREADY, BLOCK_UNSHAREABLE, BLOCK_UNUSED_FLAGS, Block, DEAD,
-        INSTANCE, INTERPRETED, RELOCATABLE, STEP, SYSTEM, TAIL_FLAG, TRANSLATION, WALK_GLOBAL,
-        shares, store::GEN_ROLLED,
+    execution::{
+        ENTRY_OFFSET,
+        cache::{
+            BLOCK_DEAD, BLOCK_READY, BLOCK_UNREADY, BLOCK_UNSHAREABLE, BLOCK_UNUSED_FLAGS, Block,
+            DEAD, DETACHED, INSTANCE, INTERPRETED, ORACLE_MAX, PIC_LEAD, RECORD_ALIGN, RELOCATABLE,
+            STEP, SYSTEM, SegFill, TAIL_FLAG, TRANSLATION, WALK_GLOBAL, detached_slot_matches,
+            shares, store::{CHUNK_MAX_RECORDS, GEN_ROLLED},
+        },
     },
     fkeys, pic,
     shared::{Probe, Published, Table},
@@ -134,16 +138,17 @@ pub fn link_facts_for(
         && (code.source_gpa[1] == u64::MAX || code.source_gpa[1] == source.source_gpa[1]);
     LinkFacts {
         source_pic,
-        target_absolute: target.flags & (INSTANCE | TRANSLATION | PIC | SYSTEM | STEP) == 0
+        target_absolute: target.flags & (INSTANCE | TRANSLATION | PIC | SYSTEM | STEP | DETACHED) == 0
             && target.code_size != 0
             && target.rip == to,
         local: local_pairs(target.rip, target.source_gpa, source.rip, source.source_gpa),
         pic_local: code.flags & (PIC | TRANSLATION) != 0
+            && code.flags & DETACHED == 0
             && code.code_size != 0
             && same_frames
             && to >> 12 == here >> 12,
-        target_guarded: code.flags & (GUARDED | PIC) == GUARDED,
-        target_pic_guarded: code.flags & (GUARDED | PIC | TAIL_FLAG) == GUARDED | PIC
+        target_guarded: code.flags & (GUARDED | PIC | DETACHED) == GUARDED,
+        target_pic_guarded: code.flags & (GUARDED | PIC | TAIL_FLAG | DETACHED) == GUARDED | PIC
             && code.code_size != 0
             && (code.rip ^ to) & 0xfff == 0,
         spec_ok: code.spec == 0 || code.spec == source.spec,
@@ -522,7 +527,7 @@ pub fn execute_match<'a>(
             return ExecuteStep::Other { remapped: false };
         }
         assert!(b.flags & BLOCK_UNUSED_FLAGS == 0);
-        if b.flags & (DEAD | TRANSLATION | STEP | TAIL_FLAG | INTERPRETED) != 0
+        if b.flags & (DEAD | TRANSLATION | STEP | TAIL_FLAG | INTERPRETED | DETACHED) != 0
             || b.rip != rip
             || b.context != context
             || b.source_gpa[0] != page0
@@ -559,7 +564,7 @@ pub fn execute_match<'a>(
         return ExecuteStep::Dead;
     }
     if st_after & BLOCK_READY == 0
-        || b.flags & (DEAD | TRANSLATION | STEP | TAIL_FLAG | INTERPRETED) != 0
+        || b.flags & (DEAD | TRANSLATION | STEP | TAIL_FLAG | INTERPRETED | DETACHED) != 0
     {
         return ExecuteStep::Other { remapped: false };
     }
@@ -592,7 +597,7 @@ pub fn template_match<'a>(
         if st & BLOCK_READY == 0 {
             return Probe::Other;
         }
-        if b.flags & (STEP | TAIL_FLAG | INTERPRETED | INSTANCE | SYSTEM) != 0
+        if b.flags & (STEP | TAIL_FLAG | INTERPRETED | INSTANCE | SYSTEM | DETACHED) != 0
             || b.flags & (TRANSLATION | RELOCATABLE) == 0
         {
             return Probe::Other;
@@ -868,7 +873,8 @@ pub fn record_key(b: &Block) -> u64 {
 /// U7: a record [`template_match`] can give as an absolute template (relocatable, placed code that runs at its own
 /// address).
 pub fn is_template(b: &Block) -> bool {
-    b.flags & (TRANSLATION | STEP | TAIL_FLAG | INTERPRETED | INSTANCE | SYSTEM | DEAD | RELOCATABLE) == RELOCATABLE
+    b.flags & (TRANSLATION | STEP | TAIL_FLAG | INTERPRETED | INSTANCE | SYSTEM | DEAD | DETACHED | RELOCATABLE)
+        == RELOCATABLE
 }
 /// U7: what `cand` is to `new`'s slot under the frame's key: a live template of the same frames, context, page
 /// offset and half and x87 guess is the key's template already (`Match`: `new` takes no slot); a dead record's slot
@@ -896,6 +902,53 @@ pub fn template_probe(new: &Block, cand: &Block, gens: &[AtomicU32], gen_wrapped
     }
 }
 
+/// R7 steps 1-5: drains invalidations, checks flush BEFORE touching `new_id`, checks marks, generations,
+/// and `extra_live`, runs `on_commit()`, stores `BLOCK_READY` (`Release`), and runs `on_ready(new_id)`.
+/// Shared by public [`publish_record_capped`] and detached publication (which stops before L2/hint insertion).
+#[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
+pub fn commit_unready_record<'a>(
+    block_by_id: impl Fn(u32) -> &'a Block,
+    block_ptr_by_id: impl Fn(u32) -> *mut Block,
+    gens: &[AtomicU32],
+    gen_wrapped: &impl Fn() -> u64,
+    new_id: u32,
+    placed_epoch: u64,
+    missed: u64,
+    marked_ok: impl Fn(u64) -> bool,
+    extra_live: impl Fn() -> bool,
+    mut drain_epoch: impl FnMut() -> u64,
+    mut on_commit: impl FnMut(),
+    mut on_ready: impl FnMut(u32),
+    mut retire: impl FnMut(u32),
+) -> Result<(), PublishOutcome> {
+    let now_epoch = drain_epoch();
+    if now_epoch != placed_epoch || now_epoch != missed {
+        return Err(PublishOutcome::Flushed);
+    }
+    {
+        let b = block_by_id(new_id);
+        debug_assert_eq!(state_acquire(b), BLOCK_UNREADY);
+        let marks_live = b
+            .source_gpa
+            .iter()
+            .all(|&g| g == u64::MAX || marked_ok(g));
+        if !marks_live
+            || !gens_live_in(gens, b, gen_wrapped())
+            || b.flags & DEAD != 0
+            || !extra_live()
+        {
+            retire(new_id);
+            return Err(PublishOutcome::Stale);
+        }
+    }
+    on_commit();
+    // SAFETY: `new_id` is owned by the current arena, `now_epoch == placed_epoch`, and no `&Block` borrow is live.
+    unsafe { store_ready(block_ptr_by_id(new_id)) };
+    on_ready(new_id);
+    Ok(())
+}
+
 /// R7 steps 3-5: drains invalidations, checks flush BEFORE touching `new_id`, checks marks and generations, stores
 /// `BLOCK_READY` (`Release`), and publishes `new_id` into `table` (validating any adopted winner).
 #[allow(clippy::too_many_arguments)]
@@ -911,36 +964,29 @@ pub fn publish_record_capped<'a>(
     l2_cap: Option<(&AtomicU64, u64)>,
     marked_ok: impl Fn(u64) -> bool,
     extra_live: impl Fn() -> bool,
-    mut drain_epoch: impl FnMut() -> u64,
-    mut on_commit: impl FnMut(),
-    mut on_ready: impl FnMut(u32),
+    drain_epoch: impl FnMut() -> u64,
+    on_commit: impl FnMut(),
+    on_ready: impl FnMut(u32),
     mut retire: impl FnMut(u32),
 ) -> PublishOutcome {
-    let now_epoch = drain_epoch();
-    if now_epoch != placed_epoch || now_epoch != missed {
-        return PublishOutcome::Flushed;
+    if let Err(outcome) = commit_unready_record(
+        &block_by_id,
+        block_ptr_by_id,
+        gens,
+        gen_wrapped,
+        new_id,
+        placed_epoch,
+        missed,
+        &marked_ok,
+        &extra_live,
+        drain_epoch,
+        on_commit,
+        on_ready,
+        &mut retire,
+    ) {
+        return outcome;
     }
-    let key = {
-        let b = block_by_id(new_id);
-        debug_assert_eq!(state_acquire(b), BLOCK_UNREADY);
-        let marks_live = b
-            .source_gpa
-            .iter()
-            .all(|&g| g == u64::MAX || marked_ok(g));
-        if !marks_live
-            || !gens_live_in(gens, b, gen_wrapped())
-            || b.flags & DEAD != 0
-            || !extra_live()
-        {
-            retire(new_id);
-            return PublishOutcome::Stale;
-        }
-        record_key(b)
-    };
-    on_commit();
-    // SAFETY: `new_id` is owned by the current arena, `now_epoch == placed_epoch`, and no `&Block` borrow is live.
-    unsafe { store_ready(block_ptr_by_id(new_id)) };
-    on_ready(new_id);
+    let key = record_key(block_by_id(new_id));
     let published = {
         let b = block_by_id(new_id);
         let probe = |cand_id| publish_probe(b, block_by_id(cand_id), gens, gen_wrapped());
@@ -1226,7 +1272,7 @@ pub fn remap_check_in<'a>(
     let page0 = gpa0 & !0xfff;
     let is_remapped = |b: &Block| {
         state_acquire(b) == BLOCK_READY
-            && b.flags & (DEAD | TRANSLATION | INTERPRETED | STEP) == 0
+            && b.flags & (DEAD | TRANSLATION | INTERPRETED | STEP | DETACHED) == 0
             && b.rip == rip
             && b.context == context
             && b.source_gpa[0] != page0
@@ -1545,7 +1591,7 @@ pub fn sys_l2_find_in<'a>(
             && key == rip
             && b.rip == rip
             && b.context == context
-            && b.flags & (DEAD | TRANSLATION | INTERPRETED) == 0
+            && b.flags & (DEAD | TRANSLATION | INTERPRETED | DETACHED) == 0
             && gens_live_in(gens, b, gen_wrapped)
         {
             return Some(b);
@@ -1590,4 +1636,120 @@ pub fn pc_hint_seed(ways: &mut [u32; 4], id: u32) -> bool {
         }
     }
     false
+}
+
+/// Refusal reason from [`preflight_detached_in`], keeping placement exclusion distinct from branch reach.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetachedRefuse {
+    PlacementExcluded,
+    OracleExhausted,
+    BudgetExhausted,
+    BranchOutOfReach,
+}
+
+/// Cursor snapshot and constraints for pure non-mutating detached placement preflight.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DetachedPreflightInput {
+    pub code_chunk_owned: bool,
+    pub chunk_records_count: u32,
+    pub seg: SegFill,
+    pub store_code_used: u64,
+    pub store_code_end: u64,
+    pub store_rec_used: u64,
+    pub store_rec_end: u64,
+    pub owner_slot_at: u64,
+    pub code_size: u32,
+    pub rec_bytes: u64,
+    pub is_pic: bool,
+    pub check_block_at: bool,
+    pub oracle_ids_used: u32,
+    pub promo_bytes_used: u64,
+    pub promo_budget_bytes: u64,
+}
+
+/// Verified detached placement geometry produced by [`preflight_detached_in`].
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DetachedLayout {
+    pub start: u64,
+    pub code: u64,
+    pub code_end: u64,
+    pub rec_offset: u64,
+    pub rec_end: u64,
+    pub next_seg: SegFill,
+    pub branch_word: u32,
+    pub promo_bytes: u64,
+}
+
+/// Preflights detached code and record placement strictly inside the installing vCPU's already-owned chunks
+/// on copies of its cursors (`want = 0`, `hot_size = 0`, `lead = 0` abs or `PIC_LEAD` PIC).
+/// Never mutates any caller cursor or claims a new chunk.
+#[allow(dead_code)]
+pub fn preflight_detached_in(input: DetachedPreflightInput) -> Result<DetachedLayout, DetachedRefuse> {
+    if input.check_block_at && input.oracle_ids_used as usize >= ORACLE_MAX {
+        return Err(DetachedRefuse::OracleExhausted);
+    }
+    if !input.code_chunk_owned
+        || input.chunk_records_count as usize >= CHUNK_MAX_RECORDS
+        || input.store_rec_end == 0
+        || input.code_size == 0
+        || input.code_size % 4 != 0
+    {
+        return Err(DetachedRefuse::PlacementExcluded);
+    }
+    let rec_offset = input.store_rec_used.next_multiple_of(RECORD_ALIGN);
+    let Some(rec_end) = rec_offset
+        .checked_add(input.rec_bytes)
+        .map(|n| n.next_multiple_of(RECORD_ALIGN))
+    else {
+        return Err(DetachedRefuse::PlacementExcluded);
+    };
+    if rec_offset == 0 || rec_end > input.store_rec_end {
+        return Err(DetachedRefuse::PlacementExcluded);
+    }
+    let lead = if input.is_pic { PIC_LEAD } else { 0 };
+    let total = u64::from(input.code_size) + u64::from(lead);
+    let mut seg = input.seg;
+    let mut code_used = input.store_code_used;
+    let Some((start, _)) = seg.reserve(&mut code_used, input.store_code_end, 0, total, 0) else {
+        return Err(DetachedRefuse::PlacementExcluded);
+    };
+    let code = start + u64::from(lead);
+    let code_end = start + total;
+    let promo_bytes = (code_end - input.store_code_used) + (rec_end - input.store_rec_used);
+    if input
+        .promo_bytes_used
+        .checked_add(promo_bytes)
+        .is_none_or(|n| n > input.promo_budget_bytes)
+    {
+        return Err(DetachedRefuse::BudgetExhausted);
+    }
+    let detached_entry = code + u64::from(ENTRY_OFFSET);
+    let Some(branch_word) = branch_in_reach(input.owner_slot_at, detached_entry) else {
+        return Err(DetachedRefuse::BranchOutOfReach);
+    };
+    Ok(DetachedLayout {
+        start,
+        code,
+        code_end,
+        rec_offset,
+        rec_end,
+        next_seg: seg,
+        branch_word,
+        promo_bytes,
+    })
+}
+
+/// Validates whether a `SLOTTED` record's `DETACHED` target preserves identity, context, lifetime, and ABI.
+#[allow(dead_code)]
+pub fn detached_target_matches(
+    owner: &Block,
+    dest: &Block,
+    branch_target_off: u64,
+    code_va: u64,
+    same_epoch: bool,
+) -> bool {
+    detached_slot_matches(owner, dest, branch_target_off, code_va, state_acquire(dest), same_epoch)
 }

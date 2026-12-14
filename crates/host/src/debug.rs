@@ -91,6 +91,14 @@ pub struct Translation {
     pub fexc_subprocess: bool,
     /// Enable synchronous EL1 Tier-0 compilation on miss (default off; falls back to fexc).
     pub tier0: bool,
+    /// Tier-0 promotion mode (`off`, `slot`, `identical`, `fexc`; requires `tier0 = true`).
+    pub promotion: Promotion,
+    /// Positive execution sample count per owner before promotion nomination.
+    pub promotion_threshold: u64,
+    /// Per-store-epoch byte budget for detached promotion code and metadata.
+    pub promotion_budget_bytes: u64,
+    /// Directed-test guest RIP to force-nominate on its first execution (optional).
+    pub promotion_force_rip: Option<u64>,
 }
 impl Default for Translation {
     fn default() -> Self {
@@ -114,6 +122,10 @@ impl Default for Translation {
             record_requests: None,
             fexc_subprocess: false,
             tier0: false,
+            promotion: Promotion::Off,
+            promotion_threshold: cache::store::PROMOTION_THRESHOLD_DEFAULT,
+            promotion_budget_bytes: cache::store::PROMOTION_BUDGET_DEFAULT,
+            promotion_force_rip: None,
         }
     }
 }
@@ -259,6 +271,14 @@ words!(
     Off = "off" => cache::PAGES_OFF,
     Check = "check" => cache::PAGES_CHECK,
     CheckHalt = "check-halt" => cache::PAGES_CHECK_HALT,
+});
+words!(
+    /// `debug.translation.promotion`: Tier-0 promotion mode (`off`, `slot`, `identical`, `fexc`).
+    Promotion, "off, slot, identical or fexc", {
+    Off = "off" | "" => cache::store::PROMOTION_OFF,
+    Slot = "slot" => cache::store::PROMOTION_SLOT,
+    Identical = "identical" => cache::store::PROMOTION_IDENTICAL,
+    Fexc = "fexc" => cache::store::PROMOTION_FEXC,
 });
 words!(
     /// `debug.translation.pic` (`user64`: 32-bit code not shared, copied).
@@ -505,6 +525,15 @@ impl Settings {
             }
             self.translation.guard_stop_words().map_err(|e| key("translation.guard_stop", e))?;
         }
+        if self.translation.promotion != Promotion::Off && !self.translation.tier0 {
+            return Err(key("translation.promotion", "requires debug.translation.tier0 = true".into()));
+        }
+        if self.translation.promotion_threshold == 0 {
+            return Err(key("translation.promotion_threshold", "must be positive".into()));
+        }
+        if self.translation.promotion_budget_bytes == 0 {
+            return Err(key("translation.promotion_budget_bytes", "must be positive".into()));
+        }
         self.translation.hidden().map_err(|e| key("translation.hide_features", e))?;
         Ok(())
     }
@@ -558,6 +587,11 @@ mod tests {
         refused(&|d| d.translation.guard_stop = Some("1,2,5,0".into()), "translation.guard_stop");
         refused(&|d| d.translation.guard_stop = Some("1,2,3".into()), "translation.guard_stop");
         refused(&|d| d.translation.hide_features = vec!["no-such-feature".into()], "translation.hide_features");
+        refused(&|d| d.translation.promotion = Promotion::Slot, "translation.promotion");
+        refused(&|d| (d.translation.tier0, d.translation.promotion) = (false, Promotion::Identical), "translation.promotion");
+        refused(&|d| (d.translation.tier0, d.translation.promotion) = (false, Promotion::Fexc), "translation.promotion");
+        refused(&|d| d.translation.promotion_threshold = 0, "translation.promotion_threshold");
+        refused(&|d| d.translation.promotion_budget_bytes = 0, "translation.promotion_budget_bytes");
         refused(&|d| d.memory.fault_around = FaultAround(3), "memory.fault_around");
         // And what they accepted.
         let mut d = Settings::default();
@@ -566,6 +600,9 @@ mod tests {
         d.store.trampoline_watch = vec!["0x1000".into(), "ffff".into()];
         (d.pool.ring_kib, d.pool.index_slots) = (Some(64), Some(8));
         d.translation.hide_features = vec!["afp".into()];
+        (d.translation.tier0, d.translation.promotion) = (true, Promotion::Fexc);
+        (d.translation.promotion_threshold, d.translation.promotion_budget_bytes) = (8, 1 << 20);
+        d.translation.promotion_force_rip = Some(0x401000);
         d.validate().unwrap();
         if cfg!(feature = "io-test-hooks") {
             d.translation.guard_stop = Some("1,2,3,0".into());
@@ -589,6 +626,17 @@ mod tests {
             }
             assert!("bogus".parse::<T>().is_err());
         }
+        all(
+            &[
+                ("", Promotion::Off, cache::store::PROMOTION_OFF),
+                ("off", Promotion::Off, cache::store::PROMOTION_OFF),
+                ("slot", Promotion::Slot, cache::store::PROMOTION_SLOT),
+                ("identical", Promotion::Identical, cache::store::PROMOTION_IDENTICAL),
+                ("fexc", Promotion::Fexc, cache::store::PROMOTION_FEXC),
+            ],
+            Promotion::word,
+            Promotion::name,
+        );
         all(
             &[
                 ("on", PageCurrency::On, cache::PAGES_ON),

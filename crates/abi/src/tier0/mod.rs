@@ -177,6 +177,8 @@ pub struct EmitConfig {
     pub max_guest_bytes: usize,
     pub max_link_points: usize,
     pub sse_enabled: bool,
+    /// Reserve a 4-byte `NOP` promotion slot at `ENTRY_OFFSET` before the first body instruction.
+    pub promotion_slot: bool,
 }
 
 impl Default for EmitConfig {
@@ -186,6 +188,7 @@ impl Default for EmitConfig {
             max_guest_bytes: MAX_GUEST_BYTES,
             max_link_points: MAX_LINK_POINTS,
             sse_enabled: true,
+            promotion_slot: false,
         }
     }
 }
@@ -204,6 +207,8 @@ pub struct EmittedBlock {
     pub guest_insns: u32,
     pub end_reason: u8,
     pub next_stop_index: Option<u16>,
+    /// Whether `NOP` promotion slot was emitted at `ENTRY_OFFSET`.
+    pub promotion_slot: bool,
 }
 
 /// Whether `i` is a conditional branch (`Jcc rel8 / rel32`).

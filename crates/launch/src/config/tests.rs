@@ -38,6 +38,14 @@ fn grouped_debug_tables_set_the_settings() {
     // A value out of range: refused by the checks, naming the key.
     let (_, c) = file("[debug.pcid]\nslots = 0\n");
     assert!(validate_settings(&c.unwrap()).unwrap_err().contains("debug.pcid.slots"));
+    let (_, c) = file("[debug.translation]\npromotion = \"fexc\"\npromotion_threshold = 8\npromotion_budget_bytes = 1048576\npromotion_force_rip = 0x401000\n");
+    assert!(validate_settings(&c.unwrap()).unwrap_err().contains("debug.translation.promotion"));
+    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"fexc\"\npromotion_threshold = 0\n");
+    assert!(validate_settings(&c.unwrap()).unwrap_err().contains("debug.translation.promotion_threshold"));
+    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"fexc\"\npromotion_threshold = 8\npromotion_budget_bytes = 1048576\npromotion_force_rip = 0x401000\n");
+    let c = c.unwrap();
+    validate_settings(&c).unwrap();
+    assert_eq!(c.debug.translation.promotion_force_rip, Some(0x401000));
     // Unknown groups, keys and words name their path.
     for (toml, path) in [
         ("[debug.pcids]\n", "debug.pcids: unknown field `pcids`"),
