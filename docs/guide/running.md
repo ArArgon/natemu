@@ -14,9 +14,12 @@ this Mac:
 - `natemu: meltdown:` `speculation barriers` when natemu protects the guest against the Meltdown CPU flaw itself, or
   `none` (see [Performance](performance.md)).
 - `natemu: code cache:` whether translated code is kept between runs, and where.
+- `natemu: translation:` the translator mode (`fexc`, `tier0 (no promotion)`, or `tier0 (promotion ..., threshold ..., budget ...)`).
 
 After that, the guest's serial console appears on standard output. Anything natemu has to say later, such as a network
-problem (`natemu: network: ...`) or a report of where a processor stopped, goes to standard error.
+problem (`natemu: network: ...`), a report of where a processor stopped, or end-of-run `natemu-fp-traps` /
+`natemu-system-counts` / `natemu-unified` / `natemu-promotion` lines when `debug.run.counters = true` is set, goes to
+standard error.
 
 ## How a run ends
 

@@ -286,15 +286,15 @@ for any P2 or P3 item that slipped from M1–M3, and the owner can reorder what 
 
 - **P1** A Linux desktop session usable end to end: display, keyboard and mouse,
   clipboard (needs a guest-side helper agent).
-- **P1** **Desktop experience & tiered translation** (revised December 13, 2026):
+- **P1** **Desktop experience & tiered translation** (updated December 14, 2026):
   - **Goals:**
     - Responsive experience: faster boot time and snappy application launches.
     - Better browser performance hindered by synchronous compilation.
     - **[stretch goal]** Better peak hot performance achieved by PGO.
   - **Three-step strategy:**
-    1. **Step 1 — Tier-0-only mode (no promotion):** publish a correct, reasonably performing synchronous EL1 Tier-0 template compiler (`debug.translation.tier0 = true`) alongside the existing synchronous blocking `fexc` mode (`false`, default), sharing `main`'s unified code store and R1–R7 lifetime, plus lightweight compilation/coverage counters (`Tier0Stats`).
-    2. **Promotion foundation.** Follow the [implementation plan](superpowers/plans/2026-12-13-promotion-foundation.md) for one [end-to-end prototype](superpowers/specs/2026-12-13-promotion-foundation.md) with sampled selection, SMP and synchronous fexc promotion of absolute and shared PIC entries. Use identical re-emission to isolate handover cost. Tune coverage from measured results. Keep the [five promotion constraints](design/translation.md#promotion-design-constraints-for-future-step-2-candidates).
-    3. **Multiblock and profile-guided optimization.** Evaluate larger regions under the same entry, invalidation and recovery contract if profiling warrants it.
+    1. **Step 1 — Tier-0-only mode (built, opt-in):** synchronous EL1 Tier-0 template compiler (`debug.translation.tier0 = true`, default `false`) alongside the existing synchronous blocking `fexc` path, sharing the unified code store and R1–R7 lifetime, plus `Tier0Stats` (`k1.tier0`).
+    2. **Step 2 — Promotion foundation (built, opt-in):** landed behind `debug.translation.promotion = "fexc"` (alongside `"slot"` and `"identical"` controls; default `"off"`, requires `debug.translation.tier0 = true`), covering sampled cross-vCPU selection (500 Hz shared sample bell, 16K 8-way sample table, 1024-slot claim table), synchronous `REQUEST_PROMOTE` via in-process `libfexc.dylib`, `SLOTTED` → `DETACHED` entry-slot handover for absolute and shared PIC entries, `Form::Local` direct-link bypass, and R4/R5 unified-store lifetime under the [five promotion constraints](design/translation.md#promotion-design-constraints) with zero disabled overhead (`off`).
+    3. **Step 3 — Multiblock, async workers, and profile-guided optimization (future work):** evaluate larger multiblock regions, background worker compilation, internal-loop recovery maps, and PGO tuning under the same entry, invalidation, and recovery contract if profiling warrants it.
   - **Non-regression bar & exit evidence:** Tier-0-off stays within measurement noise of `main` (aspirationally zero cost), and Tier-0 / promotion must not regress warm steady-state workloads. Measured on the Mac mini M4 with `desktop-kde-browser` (boot + Chromium/Firefox first launch), `speedometer-natemu`, and the 1-vCPU standard guest suite, alongside `Tier0Stats` coverage and `stop_index`. (Synchronous compilation is only ~1/5 of busy vCPU time on `desktop-kde-browser` and ~6% on `web-tooling`; shadow paging and inline check / L1i density are separate buckets.)
 - **P3** Audio (if not done in M2).
 - **P2** A 64-bit PCI memory window above RAM (backlog, owner November 24, 2026): today every memory BAR is placed in

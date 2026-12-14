@@ -1,6 +1,6 @@
 # Translation: from x86 bytes to code that runs in the VM
 
-Status: current as of December 12, 2026 (`tier0-only` on top of `main` `69bec801`). Written from the code; where an
+Status: current as of December 14, 2026 (`promotion-foundation` `125f2862`, `MODE = 66`). Written from the code; where an
 older page says otherwise, the code holds. Numbers live on [the benchmarks page](../dev/benchmarks.md); how a compile's
 cost is measured is in [fexc-compile-cost.md](../dev/fexc-compile-cost.md).
 
@@ -147,7 +147,8 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
   `x87_varied` blocks) only once every peer has passed through its resident since the target's code was synchronized
   (`synced` against the block's `stamp`) and while no breakpoint is armed; links are never undone before a flush. A dead
   block's guard stub forwards to its successor (`cache::forward`). Plain links across pages are unsound in a shared store
-  and are not made.
+  and are not made. When a `SLOTTED` Tier-0 owner already branches to an active `DETACHED` replacement (`active_detached_target`),
+  new same-page `Form::Local` direct links bypass the slot and target the `DETACHED` body's `ENTRY_OFFSET`.
 - **Position-independent code** (`cache::share`, `Control::pic`, default user code): a template with no absolute
   dependence is rewritten once into a form that reads its page base at run time, and every address shares it.
 
@@ -214,7 +215,7 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
 - **Resident instructions.** ARPL, BOUND, PUSHA/POPA and AAM (`execution/compat.rs`); string ops with an FS/GS source
   (`execution/strings.rs`).
 
-## EL1 Tier-0 template compiler (opt-in, no promotion)
+## EL1 Tier-0 template compiler (opt-in)
 
 `crates/abi/src/tier0/` is a zero-allocation, single-pass x86-64 → ARM64 template compiler that runs synchronously inside
 the EL1 resident (`try_tier0` inside `reused()` in `crates/runtime/src/execution.rs`), avoiding the `hvc #TRANSLATE`
@@ -233,17 +234,85 @@ round trip, FEX IR/register allocation, and host admission for covered 64-bit bl
   boundary flag convention (`NZCV` with `C = !CF`, `x26` PF, `x27` AF), and commit-after-memory `Site` contracts so
   faults, split stores, split locks, and doorbell `cache::tail` stops work identically to `fexc` blocks.
 - **Unified store integration (R1–R7 unchanged):** single-page blocks only (`source_gpa[1] == u64::MAX`), `hot_size = 0`,
-  body starting directly at `ENTRY_OFFSET` (`code + 4`, no prologue or far-forwarding stub). `cache::place_tier0` calls
-  `reserve_store_code(size, lead, 0)` (linear placement without hot/cold splitting) and `publish_and_prelink` into the
-  normal shared L2, with `RELOC_MOVE` relocations so `cache::share` PIC sharing applies automatically. Tier-0 blocks
-  share the exact same lifetime as `fexc` blocks (R4 page-gen kill, R5 whole-store flush). `Block::flags` bit `TIER0`
-  (`1 << 26`) is diagnostic only.
+  body starting at `ENTRY_OFFSET` (`code + 4`; with `debug.translation.promotion = "off"`, no prologue, slot, or
+  far-forwarding stub). `cache::place_tier0` calls `reserve_store_code(size, lead, 0)` (linear placement without hot/cold
+  splitting) and `publish_and_prelink` into the normal shared L2, with `RELOC_MOVE` relocations so `cache::share` PIC
+  sharing applies automatically. Tier-0 blocks share the exact same lifetime as `fexc` blocks (R4 page-gen kill, R5
+  whole-store flush). `Block::flags` bit `TIER0` (`1 << 26`) is diagnostic only.
 - **Counters (`Tier0Stats`, `k1.tier0`):** per-vCPU compilation, refusal, size, stage-tick (`mark`/`decode`/`emit`/`icache`/
   `publish`), and 512-bucket `stop_index` counters on the slow compile path, omitted from `k1` JSON when all zero.
 
-### Promotion design constraints (for future Step 2 candidates)
+### Tier-0 promotion foundation (opt-in)
 
-Any single-block promotion design built on top of Tier-0 must satisfy all five invariants:
+Hot single-page 64-bit `SLOTTED | TIER0` blocks can be selectively replaced at their entry slot by unsplit, unguarded
+`DETACHED` bodies under `debug.translation.promotion` (`"off"` default, `"slot"`, `"identical"`, `"fexc"`; enabled modes
+require `debug.translation.tier0 = true`). With `"off"`, `tier0_wants_slot` is false, `EmitConfig::promotion_slot` stays
+false, and fast paths (`miss_fast`, `link_fast`, `guard_miss_fast`) and Tier-0 codegen are untouched.
+
+- **Slot & detached layout (`SLOTTED`, `DETACHED`):** disjoint `Block::flags` bits (`SLOTTED = 1 << 27`,
+  `DETACHED = 1 << 28`). `"slot"` and active modes emit a 4-byte `NOP` redirect slot at `ENTRY_OFFSET` (`code + 4`)
+  before body words, sites, links, and relocations in eligible single-page 64-bit Tier-0 blocks (`hot_size = 0`,
+  `spec = 0`, no `STI_FIRST`, no `DENORM`/`X87GUESS` sites, no x87 `run_test_info`). `SLOTTED` blocks are never split
+  (`cache::split`), and `link_entry` skips the x87 `entry + 8` shortcut when `SLOTTED != 0` so all callers enter at
+  `ENTRY_OFFSET`. Canonical word normalization (`canonical_code_word`, `unlinked_word`, `copy_code_normalized`) reports
+  `NOP` at `ENTRY_OFFSET` for scans, splits raw byte copies around the slot in `cache::share`/`cache::copy`, and strips
+  `SLOTTED | DETACHED` from private `cache::tail` copies (`tail` keeps its origin for ownership). `cache::place_detached`
+  places replacements strictly inside the installing vCPU's already-owned code and record chunks (`want = 0`,
+  `hot_size = 0`, `GUARDED = 0`, zero lead for absolute, `PIC_LEAD` = 16 B for `PIC`), commits via
+  `cache_s1::commit_unready_record` into `ChunkTable` and optional `check_block_at` oracle (`ORACLE_MAX`), and stops before
+  L2, template hints, `REMAP_INDEX`, or sharing tables. Public lookup still returns only the `SLOTTED` owner, while
+  `block_at`, fault recovery, and profiling resolve PCs inside either body; R4 physical generation invalidation
+  (`page_generations`, `PAGE_GENS`) and R5 quiescent `store_epoch` reclamation kill and free both together.
+- **`Form::Local` bypass & host audit:** `cache::build_link_plan` (`active_detached_target`) routes new same-page
+  `Form::Local` exits directly to a `SLOTTED` owner's proven, live, synchronized `DETACHED` `ENTRY_OFFSET` (checking
+  `direct_limits_held` against the `DETACHED` body's extent or `any_limit()` for PIC). Host `check_links` and
+  `region_evidence` (`crates/host/src/execution.rs`) validate `SLOTTED`/`DETACHED` invariants and `detached_slot_matches`,
+  reject `SLOTTED` `entry + 8`, exclude `DETACHED` records from `every_guarded`, ordinary `link_targets`, and public
+  destination maps, audit `DETACHED` outgoing links, and account `detached_blocks`/`detached_code_bytes` separately in `K1`.
+- **Shared PIC promotion across aliases:** `cache::share` preserves `SLOTTED` on a fresh public `PIC | TRANSLATION`
+  template when `NOP` survives `pic::rewrite` (`spec = 0`, `hot_size = 0`, single-page 64-bit, no `DENORM`/`X87GUESS` or
+  run test). All aliases share one `NOP -> B` slot at `ENTRY_OFFSET` after the 8-byte PIC prologue (`AND_PAGE` at `code - 4`,
+  `STORE_BASE` at `code` writing `frame::PAGE_BASE` at offset `0x18`, which `try_enter` also writes directly). `"fexc"`
+  promotion requires a `relocatable` (`template`) reply, runs `placed_size` + `pack_placed`, and in `place_detached`
+  verifies `pic::reaches`, `pic::eligible`, `pic::rewrite`, dispatcher relocation, `PIC_LEAD` header, and `pic::proved`
+  against canonical pre-probe words before `point_probes`. Aliases resolve their executing address via `cache::running_rip`
+  (`PAGE_BASE` + page offset) and `pic::moved`, share `classify_entry_in` for `entry`/`entry + 4` recovery (charging
+  `ENTRY_STOPS + 2`), and enforce `any_limit()` on direct handover because callers can enter at any alias.
+- **Sampling & selection:** a single `bell_intid` in per-vCPU `cache::Control` (`bell_intid`, `bell_held`, `bell_ready`,
+  `profile_active`) serves both the EL0 profiler (`250 us` in `profile` builds) and promotion (`PROMOTION_INTERVAL_US = 2_000`
+  us, 500 Hz via `sampler::ring_promotion` or shared `Sampler` passes; `profile_active` gates `PCID_STUDY` ring writes).
+  Halted vCPUs (`Events::halted` / `park_state`) are skipped on the host, and `bell::bells_only`/`bell::wfi` consume
+  pending bells without waking or charging guest IRQs, holding real INTIDs in `bell_held` for `acknowledge`.
+  `store::PromotionStore` at 64-byte-aligned `PROMOTION_OFFSET` holds a 16K (`PROMO_SAMPLES`) 8-way (`PROMO_SAMPLE_WAYS = 8`)
+  cross-vCPU sample table (`PromotionSample { epoch, packed }`, evicting empty/stale -> retired -> cold `count <= 1`), a
+  1024-slot (`PROMO_CLAIMS`) atomic claim table keyed by `promo_claim_slot(owner_id)` with monotonic `claim_seq` tokens, and
+  an epoch `bytes` counter bounded by `promotion_budget_bytes` (default `4 MiB`). `bell::sample` (`nomination_gate_in`)
+  excludes dispatch/probe/`STEP`/`TAIL_FLAG`/guard/prologue PCs, counts `DETACHED` samples separately (`detached_samples`),
+  reach-gates threshold crossing (`can_reach_owner_from_current_chunk`, default `promotion_threshold = 8`, 16 ms at 500 Hz),
+  and enters `doorbell(..., Ring::Promote)` cleanly from EL0 (coalescing with an already-pending stop).
+- **Synchronous promotion & handover:** pre-HVC preflight (`preflight_detached_possible`) checks chunk ownership,
+  `CHUNK_MAX_RECORDS`, code/record cursor room, `ORACLE_MAX` (under `check_block_at`), budget, and `chunk_can_reach_slot`
+  before claiming. At slow boundary `find_from`, `service_promotion` processes at most one sampled or `promotion_force_rip`
+  nomination, preserves `State::cpu` and continuation RIP, validates 64-bit non-debug/non-shadowed state and current
+  mapping (`page_record::answer_peek`, `marked`, even `split_gen`, live `page_generations`), and either re-emits Tier-0
+  (`"identical"`, `promotion_slot = false`) or sends `REQUEST_PROMOTE` (`0x38`) via `STAGING_OFFSET`. Host
+  `promote_translation` validates `req.context == state.cpu.code_context()` and armed code breakpoints, compiles synchronously
+  via in-process `libfexc.dylib` with normal admission, and returns `REPLY_PROMOTE_READY` (`0x38`) or
+  `REPLY_PROMOTE_DECLINED` (`0x39`) without parking or halting. On return, the resident drains barriers/invalidations,
+  rechecks full 64-bit `store_epoch()` before touching any ID, revalidates owner/claim/mapping/generations/source-bytes
+  hash, calls `place_detached`, and hands over via `try_commit_promotion`: Dekker `SeqCst` increment of
+  `store::Header::direct_links` before reading `armed_count` and `limited`/`any_limit()`, peer sync check via
+  `behind`/`nudge_behind` (queuing at most one per-vCPU `promotion_deferred` entry drained in `find_from`, `linker`,
+  `missed` within `LINK_QUEUE_TRIES`/`SYNCED_STUCK_TICKS`), and final `SeqCst` CAS (`patch_word`: `NOP -> B`) +
+  `synchronize_code`. `find_from` and both `sys_commit` continuations step once rather than entering any `SLOTTED` block
+  directly under `RFLAGS.RF` or an `MOV SS`/`STI` shadow (asserted in `try_enter`).
+- **Diagnostics (`MODE = 66`):** `Sample` v3 (`crates/abi/src/sample.rs`, `VERSION = 3`, 48-byte records carrying `block_id`,
+  `code_class`, `detached`, and full 64-bit `store_epoch`), `K1.promotion` (`K1Promotion`, omitted when all zero) plus
+  `detached_blocks`/`detached_code_bytes`, and per-vCPU `natemu-promotion` JSON lines on stderr under `debug.run.counters`.
+
+### Promotion design constraints
+
+Every single-block promotion mechanism (and future multiblock or worker follow-up) adheres to these five invariants:
 
 1. **Entry-only hand-over (no partial incoming-caller tracking):** switch traffic at the superseded block's entry
    (`nop → b` when legal and in reach, lazy trap fallback otherwise); never maintain partial caller lists (`patch[4]`).

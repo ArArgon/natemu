@@ -115,7 +115,7 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `vram_mib` | `32` | The display's video memory in MiB: 4, 8, 16, 32 or 64 |
 | | `width`, `height` | `1024`, `768` | The picture size the display tells the guest it prefers |
 
-Debug settings (tests and measurements only; the defaults are right for normal use): run `natemu --help-debug`.
+Debug settings (tests and measurements only; the defaults are right for normal use): run `natemu --help-debug` ([below](#debug-tier-0-promotion-profiling-and-counters)).
 
 `[boot]` must name exactly one boot method: `[boot.kernel]`, `[boot.uefi]` or `[boot.firmware]`.
 
@@ -398,6 +398,34 @@ appear as `/dev/vda`, `/dev/vdb`, and so on; SATA hard disks (`bus = "sata"`) ap
 and ATAPI CD-ROMs (`media = "cdrom"`, which defaults to `bus = "sata"`) appear as `/dev/sr0`, `/dev/sr1`, and so on.
 Inserting a disk in the middle renumbers later devices of that class, so a `root=` on the command line must follow the
 list. Name devices by `id` only in the file and in `--set`; the guest never sees ids.
+
+### Debug: Tier-0, promotion, profiling and counters
+
+These keys live under `[debug.translation]`, `[debug.run]`, and `[debug.profile]` (or `--set debug.<group>.<key>=VALUE`):
+
+| Key | Type & values | Default | Meaning |
+| --- | --- | --- | --- |
+| `debug.translation.tier0` | `bool` | `false` | Enable synchronous EL1 Tier-0 compilation on miss (falls back to `fexc`) |
+| `debug.translation.promotion` | `"off"`, `"slot"`, `"identical"`, `"fexc"` | `"off"` | Tier-0 promotion mode (`"slot"`, `"identical"`, and `"fexc"` require `debug.translation.tier0 = true`) |
+| `debug.translation.promotion_threshold` | `unsigned` (> 0) | `8` | Positive samples per `SLOTTED` Tier-0 owner before promotion nomination (16 ms at 500 Hz) |
+| `debug.translation.promotion_budget_bytes` | `unsigned` (> 0) | `4194304` (4 MiB) | Per-store-epoch byte budget for detached promotion bodies and metadata |
+| `debug.translation.promotion_force_rip` | `unsigned` (optional) | unset | Guest RIP forced to nominate on execution at that RIP (directed tests) |
+| `debug.run.counters` | `bool` | `false` | Print per-vCPU `natemu-fp-traps`, `natemu-system-counts`, `natemu-unified` JSON, and `natemu-promotion` JSON on stderr at exit |
+| `debug.profile.name` | `path` (optional) | unset | Write `NAME.samples` and `NAME.objects` (`profile`-feature resident builds) |
+| `debug.profile.interval_us` | `unsigned` (optional) | unset (`250`) | Sampler bell interval in microseconds |
+| `debug.profile.start` | `"run"`, `"guest"` | `"run"` | Start sampling at VM start (`"run"`) or guest control port `F8H` (`"guest"`) |
+| `debug.profile.objects` | `bool` | `true` | Write every admitted object served to `NAME.objects` |
+
+With `debug.run.counters = true`, each vCPU prints a `natemu-promotion vcpu <N> <json>` line on standard error alongside
+`natemu-fp-traps`, `natemu-system-counts`, and `natemu-unified`, reporting promotion nominations, distinct owners, forced
+nominations, attempts, installations, detached placements and samples, refusals by reason, compile time (`compile_us`,
+`compile_ticks`), committed and abandoned bytes, deferred retries/expirations, and store flushes (the same structure
+omitted from `K1` stats JSON when all zero).
+
+`debug.profile.name` writes `Sample` format version 3 (`48`-byte records) into `NAME.samples`, adding explicit `block_id`,
+`code_class` (`unknown`, `tier0`, `fexc`, `pic`, `split`, `step`, `tail`), `detached` status, and full 64-bit
+`store_epoch` alongside the v1/v2 fields. When Tier-0 promotion (`"identical"` or `"fexc"`) runs without `--profile`,
+the host rings the shared sample bell at `500 Hz` (`2,000 us`) without writing `PCID_STUDY` or `NAME.samples`/`NAME.objects`.
 
 ## Overriding with `--set`
 
