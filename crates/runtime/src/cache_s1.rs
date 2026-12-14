@@ -1754,8 +1754,9 @@ const fn align_up_pow2(v: u64, align: u64) -> Option<u64> {
     }
 }
 
-/// Checks whether ANY valid detached entry (`code_size >= ENTRY_OFFSET + 4`, `start % 16 == 0`)
-/// placed in `[store_code_used, store_code_end)` of the current owned code chunk can be reached by `b` from `owner_slot_at`.
+/// Checks whether a detached entry (`code_size >= ENTRY_OFFSET + 4`, `start % 16 == 0`) placed at
+/// the next linear allocation (`min_entry`) in `[store_code_used, store_code_end)` can be reached
+/// by `b` from `owner_slot_at`.
 #[allow(dead_code)]
 pub const fn chunk_can_reach_slot(
     owner_slot_at: u64,
@@ -1779,12 +1780,7 @@ pub const fn chunk_can_reach_slot(
     let Some(min_entry) = min_start.checked_add(entry_off) else {
         return false;
     };
-    let max_entry = max_start + entry_off;
     branch_in_reach(owner_slot_at, min_entry).is_some()
-        || branch_in_reach(owner_slot_at, max_entry).is_some()
-        || (owner_slot_at >= min_entry
-            && owner_slot_at <= max_entry
-            && owner_slot_at.is_multiple_of(4))
 }
 
 /// Cursor snapshot and constraints for pure pre-compile detached reach and placement preflight.

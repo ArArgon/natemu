@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Directed promotion hardening tests (SMP PIC aliasing & races, PIC stops, private exclusions,
-negative budget/limits, and ordinary/`profile`/`pcid-study` runtime compatibility).
+negative budget/limits, L1/indirect bypass + same-page relink, and ordinary/`profile`/`pcid-study`
+runtime compatibility).
 
 Writes DIR/promotion.json and DIR/results.json; exit status 1 on any failure.
 """
@@ -819,13 +820,132 @@ def _run_runtime_variant(a, host, runtime, lf):
     return problems
 
 
+def _run_l1_relink(a, host, runtime):
+    """Indirect `call rbx`/`jmp rbx` L1 bypass + same-page `A_detached -> B_slotted` relink to `B_detached`."""
+    prog = P.asm(f"""org {CODE:#x}
+    mov rsp, {STACK_TOP:#x}
+    xor r8d, r8d
+    xor r9d, r9d
+    xor r10d, r10d
+    xor r11d, r11d
+    xor r12d, r12d
+
+    ; Seed B_slotted once before Phase 1 so A_detached links `A_detached -> B_slotted` first.
+    mov rbx, .loop_b
+    call rbx
+
+    ; Phase 1 (~80 ms): A runs 16384 iters per outer call while B runs 1 iter; A promotes first
+    ; (`A_detached`), executes via `call rbx` L1 bypass, and links `A_detached -> B_slotted`.
+    mov rbx, .loop_a
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    mov r13, rax
+.p1:
+    call rbx
+    cmp r8, 5000000
+    jb .p1
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    sub rax, r13
+    cmp rax, 80000000
+    jb .p1
+
+    ; Phase 2 (~80 ms): B runs 16384 iters per outer call; B promotes second (`B_detached`),
+    ; triggering `relink_promo_chunk_local` upgrading `A_detached -> B_detached`, plus `call rbx` L1 dispatch.
+    mov r12d, 0x3fff
+    mov rbx, .loop_b
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    mov r13, rax
+.p2:
+    call rbx
+    cmp r10, 5000000
+    jb .p2
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    sub rax, r13
+    cmp rax, 80000000
+    jb .p2
+
+    ; Phase 3: execute `A -> B` through the upgraded `A_detached -> B_detached` local link
+    ; via both `call rbx` and `jmp rbx` indirect dispatch.
+    mov r12d, 0xff
+    mov rbx, .loop_a
+    mov ecx, 16
+.p3:
+    call rbx
+    dec ecx
+    jnz .p3
+    lea rax, [rel .after_jmp]
+    push rax
+    jmp rbx
+.after_jmp:
+    jmp .done
+
+.loop_a:
+    inc r8
+    add r9, r8
+    test r8d, 0x3fff
+    jnz .loop_a
+.loop_b:
+    inc r10
+    add r11, r10
+    test r10d, r12d
+    jnz .loop_b
+    ret
+.done:
+""")
+    assert len(prog) <= 0x1000, f'expected single-page program, got {len(prog)} bytes'
+    end_rip = CODE + len(prog)
+    lines = [
+        'identity',
+        f'body {CODE:#x} {prog.hex()}',
+        f'region {STACK_TOP - 0x1000:#x} 0x1000',
+        'cpu',
+        f'rip {CODE:#x}',
+        'rflags 0x2',
+        'cpl 0',
+        'if 0',
+        'gpr ' + ' '.join(hex(STACK_TOP) if r == 'rsp' else '0x0' for r in P.REGS),
+    ]
+    rc, out, err = s3.driver(host, runtime, a.fexc, '\n'.join(lines) + '\n', a.out / 'l1-relink',
+                             ['--compile-deadline-ms', '30000'], timeout=60, shape=True, launch=a.launch)
+    if rc != 0 or not out:
+        return [f'l1-relink exit {rc}: {err.strip()[-500:]}']
+    c = out['cpus'][0]
+    problems = []
+    if c['stop'] != 'reached' or smp.num(c['rip']) != end_rip:
+        problems.append(f"l1-relink stopped {c['stop']} {c['reason']} at {c['rip']} (want {end_rip:#x})")
+        return problems
+    g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
+    if g['r8'] < 5_000_000 or (g['r8'] & 0x3fff) != 0 or g['r9'] != _sum_from(1, g['r8']):
+        problems.append(f"l1-relink loop A mismatch r8={g['r8']:#x} r9={g['r9']:#x} want {_sum_from(1, g['r8']):#x}")
+    if g['r10'] < 5_000_000 or (g['r10'] & 0xff) != 0 or g['r11'] != _sum_from(1, g['r10']):
+        problems.append(f"l1-relink loop B mismatch r10={g['r10']:#x} r11={g['r11']:#x} want {_sum_from(1, g['r10']):#x}")
+    if g['rcx'] != 0:
+        problems.append(f"l1-relink Phase 3 rcx={g['rcx']} (want 0)")
+    k1 = c['stats']['k1']
+    promo = k1.get('promotion') or {}
+    if promo.get('installed', 0) < 2 or promo.get('placed_detached', 0) < 2 or promo.get('detached_samples', 0) < 1:
+        problems.append(f"l1-relink expected installed >= 2, placed_detached >= 2, detached_samples >= 1: {promo}")
+    if k1.get('block_at_oracle_mismatches', 0) != 0:
+        problems.append(f"l1-relink block_at_oracle_mismatches={k1.get('block_at_oracle_mismatches')}")
+    if c.get('links_check') != 'ok' or 'check_links ok' not in err:
+        problems.append(f"l1-relink links_check={c.get('links_check')} stderr_ok={'check_links ok' in err}")
+    return problems
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
     ap.add_argument('--launch', type=pathlib.Path, required=True)
     ap.add_argument('--case', choices=('smp-pic', 'smp-flush', 'pic-stops', 'private-exclude',
-                                       'neg-budget', 'neg-limits', 'profile-rt', 'pcid-on', 'pcid-off'), required=True)
+                                       'neg-budget', 'neg-limits', 'l1-relink', 'profile-rt', 'pcid-on', 'pcid-off'), required=True)
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     host, runtime, lf = _runtime(a)
@@ -841,6 +961,8 @@ def main():
         problems = _run_neg_budget(a, host, runtime)
     elif a.case == 'neg-limits':
         problems = _run_neg_limits(a, host, runtime)
+    elif a.case == 'l1-relink':
+        problems = _run_l1_relink(a, host, runtime)
     else:
         problems = _run_runtime_variant(a, host, runtime, lf)
     print(f"promotion-{a.case}: {'ok' if not problems else problems}", flush=True)

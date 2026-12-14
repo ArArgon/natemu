@@ -257,18 +257,30 @@ false, and fast paths (`miss_fast`, `link_fast`, `guard_miss_fast`) and Tier-0 c
   `ENTRY_OFFSET`. Canonical word normalization (`canonical_code_word`, `unlinked_word`, `copy_code_normalized`) reports
   `NOP` at `ENTRY_OFFSET` for scans, splits raw byte copies around the slot in `cache::share`/`cache::copy`, and strips
   `SLOTTED | DETACHED` from private `cache::tail` copies (`tail` keeps its origin for ownership). `cache::place_detached`
-  places replacements strictly inside the installing vCPU's already-owned code and record chunks (`want = 0`,
-  `hot_size = 0`, `GUARDED = 0`, zero lead for absolute, `PIC_LEAD` = 16 B for `PIC`), commits via
-  `cache_s1::commit_unready_record` into `ChunkTable` and optional `check_block_at` oracle (`ORACLE_MAX`), and stops before
-  L2, template hints, `REMAP_INDEX`, or sharing tables. Public lookup still returns only the `SLOTTED` owner, while
-  `block_at`, fault recovery, and profiling resolve PCs inside either body; R4 physical generation invalidation
-  (`page_generations`, `PAGE_GENS`) and R5 quiescent `store_epoch` reclamation kill and free both together.
-- **`Form::Local` bypass & host audit:** `cache::build_link_plan` (`active_detached_target`) routes new same-page
-  `Form::Local` exits directly to a `SLOTTED` owner's proven, live, synchronized `DETACHED` `ENTRY_OFFSET` (checking
-  `direct_limits_held` against the `DETACHED` body's extent or `any_limit()` for PIC). Host `check_links` and
-  `region_evidence` (`crates/host/src/execution.rs`) validate `SLOTTED`/`DETACHED` invariants and `detached_slot_matches`,
-  reject `SLOTTED` `entry + 8`, exclude `DETACHED` records from `every_guarded`, ordinary `link_targets`, and public
-  destination maps, audit `DETACHED` outgoing links, and account `detached_blocks`/`detached_code_bytes` separately in `K1`.
+  densely packs `DETACHED` bodies into a dedicated per-vCPU 256 KiB `promo_code_chunk` tracked by `PromoCodeCursors`
+  in the unused alignment space of `LOOKUP_VA` (between `Control` and `L1_OWNERS`, keeping `MODE = 66`; reset in
+  `cache::reset()` and `fill_head()`): `select_promo_code_chunk` lazily CAS-claims a fresh chunk from
+  `Header::code_fill` when reachable (`chunk_can_reach_slot` checking `min_entry`) and falls back cleanly to
+  already-owned `store_code_chunk` on tight region limits, placing `want = 0`, `hot_size = 0`, `GUARDED = 0` (zero
+  lead for absolute, `PIC_LEAD` = 16 B for `PIC`) and `hot = layout.next_seg.hot_used as u32` to preserve `Block::start()`
+  and `Block::hot` monotonicity in `ChunkTable::records`. It commits via `cache_s1::commit_unready_record` and optional
+  `check_block_at` oracle (`ORACLE_MAX`), stopping before L2, template hints, `REMAP_INDEX`, or sharing tables. Public
+  lookup still returns only the `SLOTTED` owner, while `block_at`, fault recovery, and profiling resolve PCs inside
+  either body; R4 physical generation invalidation (`page_generations`, `PAGE_GENS`) and R5 quiescent `store_epoch`
+  reclamation kill and free both together.
+- **`Form::Local`, L1/indirect bypass, relink, & host audit:** `cache::build_link_plan` (`active_detached_target`) routes
+  new same-page `Form::Local` exits directly to a `SLOTTED` owner's proven, live, synchronized `DETACHED` `ENTRY_OFFSET`
+  (checking `direct_limits_held` against the `DETACHED` body's extent or `any_limit()` for PIC). `fill_l1` bypasses
+  `SLOTTED` owners to `block_full_entry(cand)` while keeping `owner_id` in `L1_OWNERS` (after checking `behind == 0`
+  and Dekker `direct_links` / `armed_count` / limit checks), gated on `low_cr3()` when `entry == guard_va` so high-CR3
+  workloads retain CR3-surviving guard stubs. On `PromoCommit::Installed`, `refresh_l1_after_promotion` upgrades matching
+  local L1 slots to `block_full_entry(cand)` (or empties `low_cr3()` guard-stub slots for clean `lin_add` refill), and
+  `relink_promo_chunk_local` runs a bounded scan (up to the last 512 records of `cand`'s chunk) upgrading already-linked
+  same-page `Form::Local` `A_detached -> B_slotted` branches to `B_detached` via `patch_word` CAS. Host `check_links`
+  and `region_evidence` (`crates/host/src/execution.rs`) validate `SLOTTED`/`DETACHED` invariants and
+  `detached_slot_matches`, reject `SLOTTED` `entry + 8`, exclude `DETACHED` records from `every_guarded`, ordinary
+  `link_targets`, and public destination maps, audit `DETACHED` outgoing links, and account
+  `detached_blocks`/`detached_code_bytes` separately in `K1`.
 - **Shared PIC promotion across aliases:** `cache::share` preserves `SLOTTED` on a fresh public `PIC | TRANSLATION`
   template when `NOP` survives `pic::rewrite` (`spec = 0`, `hot_size = 0`, single-page 64-bit, no `DENORM`/`X87GUESS` or
   run test). All aliases share one `NOP -> B` slot at `ENTRY_OFFSET` after the 8-byte PIC prologue (`AND_PAGE` at `code - 4`,
@@ -276,8 +288,9 @@ false, and fast paths (`miss_fast`, `link_fast`, `guard_miss_fast`) and Tier-0 c
   promotion requires a `relocatable` (`template`) reply, runs `placed_size` + `pack_placed`, and in `place_detached`
   verifies `pic::reaches`, `pic::eligible`, `pic::rewrite`, dispatcher relocation, `PIC_LEAD` header, and `pic::proved`
   against canonical pre-probe words before `point_probes`. Aliases resolve their executing address via `cache::running_rip`
-  (`PAGE_BASE` + page offset) and `pic::moved`, share `classify_entry_in` for `entry`/`entry + 4` recovery (charging
-  `ENTRY_STOPS + 2`), and enforce `any_limit()` on direct handover because callers can enter at any alias.
+  (`PAGE_BASE` + page offset) and `pic::moved`, share `classify_entry_in` for `entry`/`entry + 4` recovery on `SLOTTED`
+  owners and `full`/`code`/`entry` prologue/body entry classification across all `PIC` blocks including `DETACHED | PIC`
+  (charging `ENTRY_STOPS + 2`), and enforce `any_limit()` on direct handover because callers can enter at any alias.
 - **Sampling & selection:** a single `bell_intid` in per-vCPU `cache::Control` (`bell_intid`, `bell_held`, `bell_ready`,
   `profile_active`) serves both the EL0 profiler (`250 us` in `profile` builds) and promotion (`PROMOTION_INTERVAL_US = 2_000`
   us, 500 Hz via `sampler::ring_promotion` or shared `Sampler` passes; `profile_active` gates `PCID_STUDY` ring writes).
@@ -291,8 +304,9 @@ false, and fast paths (`miss_fast`, `link_fast`, `guard_miss_fast`) and Tier-0 c
   reach-gates threshold crossing (`can_reach_owner_from_current_chunk`, default `promotion_threshold = 8`, 16 ms at 500 Hz),
   and enters `doorbell(..., Ring::Promote)` cleanly from EL0 (coalescing with an already-pending stop).
 - **Synchronous promotion & handover:** pre-HVC preflight (`preflight_detached_possible`) checks chunk ownership,
-  `CHUNK_MAX_RECORDS`, code/record cursor room, `ORACLE_MAX` (under `check_block_at`), budget, and `chunk_can_reach_slot`
-  before claiming. At slow boundary `find_from`, `service_promotion` processes at most one sampled or `promotion_force_rip`
+  `CHUNK_MAX_RECORDS`, code/record window room, `ORACLE_MAX` (under `check_block_at`), budget, and `chunk_can_reach_slot`
+  (`min_entry` reach against active `promo_code_chunk`, claimable `Header::code_fill`, or fallback `store_code_chunk`) before
+  claiming. At slow boundary `find_from`, `service_promotion` processes at most one sampled or `promotion_force_rip`
   nomination, preserves `State::cpu` and continuation RIP, validates 64-bit non-debug/non-shadowed state and current
   mapping (`page_record::answer_peek`, `marked`, even `split_gen`, live `page_generations`), and either re-emits Tier-0
   (`"identical"`, `promotion_slot = false`) or sends `REQUEST_PROMOTE` (`0x38`) via `STAGING_OFFSET`. Host

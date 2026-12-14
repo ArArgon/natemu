@@ -1082,6 +1082,11 @@ argv = ["tests/system/run_promotion.py", "--case", "neg-limits", "--launch", "{l
 launch = { debug.translation = { tier0 = true, promotion = "fexc", promotion_force_rip = 0x110200, check_links = true }, debug.run.counters = true }
 needs = { cores = 2 }
 
+[suite.cases."promotion-l1-relink"]
+argv = ["tests/system/run_promotion.py", "--case", "l1-relink", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { debug.translation = { tier0 = true, promotion = "fexc", promotion_threshold = 4, check_block_at = true, check_links = true }, debug.run.counters = true }
+needs = { perf = true }
+
 [suite.cases."promotion-profile"]
 argv = ["tests/system/run_promotion.py", "--case", "profile-rt", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 launch = { engine = { runtime = "{runtime_profile}" }, debug.translation = { tier0 = true, promotion = "fexc", promotion_threshold = 4, check_links = true }, debug.run.counters = true }

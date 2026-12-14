@@ -7637,7 +7637,7 @@ pub fn place_detached(
         rep_exits,
         links,
         shared: 0,
-        hot: 0,
+        hot: layout.next_seg.hot_used as u32,
         hot_size: 0,
         hot_body: 0,
         patch: [0; MAX_LINK_POINTS],

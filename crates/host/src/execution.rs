@@ -15415,10 +15415,10 @@ mod tests {
                 chunk_end + (128 << 20),
                 is_pic
             ));
-            // Backward exact reach: max_entry - owner_slot_at == -(1<<27) fits, -(1<<27) - 4 misses.
-            let max_entry = chunk_end - 16 + u64::from(exec::ENTRY_OFFSET);
-            assert!(chunk_can_reach_slot(max_entry + (1 << 27), chunk_start, chunk_end, is_pic));
-            assert!(!chunk_can_reach_slot(max_entry + (1 << 27) + 4, chunk_start, chunk_end, is_pic));
+            // Backward exact reach: min_entry - owner_slot_at == -(1<<27) fits, -(1<<27) - 4 misses.
+            let min_entry_0 = chunk_start + u64::from(if is_pic { cache::PIC_LEAD } else { 0 }) + u64::from(exec::ENTRY_OFFSET);
+            assert!(chunk_can_reach_slot(min_entry_0 + (1 << 27), chunk_start, chunk_end, is_pic));
+            assert!(!chunk_can_reach_slot(min_entry_0 + (1 << 27) + 4, chunk_start, chunk_end, is_pic));
             // Far chunks (>128 MiB apart) reject.
             assert!(!chunk_can_reach_slot(chunk_start + (129 << 20) + 4, chunk_start, chunk_end, is_pic));
         }
@@ -16360,5 +16360,133 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn promotion_chunk_can_reach_slot_requires_min_entry_reach() {
+        use super::runtime_cache_s1::{
+            DetachedPossibleInput, DetachedRefuse, branch_in_reach, chunk_can_reach_slot,
+            preflight_detached_possible,
+        };
+
+        let chunk_start = 0x0020_0000u64;
+        let chunk_end = 0x0024_0000u64;
+        let owner_slot_at = 0x0822_0004u64;
+
+        // `max_entry` (0x0023_fff4) is within -128 MiB of `owner_slot_at`, whereas `min_entry`
+        // at chunk start (0x0020_0004 abs / 0x0020_0014 PIC) is out of reach.
+        assert!(branch_in_reach(owner_slot_at, 0x0023_fff4).is_some());
+        for (is_pic, min_entry, just_short_used, exact_reach_used) in [
+            (false, 0x0020_0004u64, 0x0021_fff0u64, 0x0022_0000u64),
+            (true, 0x0020_0014u64, 0x0021_ffe0u64, 0x0021_fff0u64),
+        ] {
+            assert!(branch_in_reach(owner_slot_at, min_entry).is_none());
+            assert!(!chunk_can_reach_slot(owner_slot_at, chunk_start, chunk_end, is_pic));
+            assert!(!chunk_can_reach_slot(owner_slot_at, just_short_used, chunk_end, is_pic));
+            assert!(chunk_can_reach_slot(owner_slot_at, exact_reach_used, chunk_end, is_pic));
+
+            let input = DetachedPossibleInput {
+                code_chunk_owned: true,
+                chunk_records_count: 1,
+                store_code_used: chunk_start,
+                store_code_end: chunk_end,
+                store_rec_used: cache::FIRST_RECORD_OFFSET,
+                store_rec_end: cache::store::RECORD_CHUNK_BYTES,
+                owner_slot_at,
+                is_pic,
+                check_block_at: false,
+                oracle_ids_used: 0,
+                promo_bytes_used: 0,
+                promo_budget_bytes: 1 << 20,
+            };
+            assert_eq!(preflight_detached_possible(input), Err(DetachedRefuse::BranchOutOfReach));
+            assert_eq!(
+                preflight_detached_possible(DetachedPossibleInput {
+                    store_code_used: exact_reach_used,
+                    ..input
+                }),
+                Ok(())
+            );
+        }
+    }
+
+    #[test]
+    fn promotion_preflight_detached_preserves_hot_used_monotonicity() {
+        use super::runtime_cache_s1::{DetachedPreflightInput, preflight_detached_in};
+
+        let chunk_start = cache::REGION_HEAD as u64;
+        let chunk_end = chunk_start + cache::store::CHUNK_BYTES;
+        let mut seg = cache::SegFill::default();
+        seg.reset(chunk_start);
+        let mut code_used = chunk_start;
+
+        // Open a split segment (`S0`) in `store_code_chunk` so `seg.hot_used` advances into the hot zone.
+        let (s0_code, s0_hot) = seg
+            .reserve(&mut code_used, chunk_end, cache::store::REGION_CODE, 256, 64)
+            .expect("split segment opens");
+        assert_ne!(s0_hot, u64::MAX);
+        seg.hot_used = s0_hot + 64;
+        code_used = s0_code + 256;
+
+        // Subsequent detached fallback placements (`want = 0`) must keep `next_seg.hot_used >= seg.hot_used`
+        // so `Block::hot` stays monotonically non-decreasing in `ChunkTable::records` for `block_at_lookup`.
+        let layout1 = preflight_detached_in(DetachedPreflightInput {
+            code_chunk_owned: true,
+            chunk_records_count: 1,
+            seg,
+            store_code_used: code_used,
+            store_code_end: chunk_end,
+            store_rec_used: cache::FIRST_RECORD_OFFSET,
+            store_rec_end: cache::store::RECORD_CHUNK_BYTES,
+            owner_slot_at: s0_code + 4,
+            code_size: 48,
+            rec_bytes: std::mem::size_of::<cache::Block>() as u64,
+            is_pic: false,
+            check_block_at: false,
+            oracle_ids_used: 0,
+            promo_bytes_used: 0,
+            promo_budget_bytes: 1 << 20,
+        })
+        .expect("abs detached fallback preflight");
+        assert!(layout1.next_seg.hot_used >= seg.hot_used);
+        assert_eq!(layout1.next_seg.hot_used, seg.hot_used);
+
+        let layout2 = preflight_detached_in(DetachedPreflightInput {
+            code_chunk_owned: true,
+            chunk_records_count: 2,
+            seg: layout1.next_seg,
+            store_code_used: layout1.code_end,
+            store_code_end: chunk_end,
+            store_rec_used: layout1.rec_end,
+            store_rec_end: cache::store::RECORD_CHUNK_BYTES,
+            owner_slot_at: s0_code + 4,
+            code_size: 48,
+            rec_bytes: std::mem::size_of::<cache::Block>() as u64,
+            is_pic: true,
+            check_block_at: false,
+            oracle_ids_used: 0,
+            promo_bytes_used: layout1.promo_bytes,
+            promo_budget_bytes: 1 << 20,
+        })
+        .expect("pic detached fallback preflight");
+        assert!(layout2.next_seg.hot_used >= layout1.next_seg.hot_used);
+
+        let hot_table = [
+            s0_hot as u32,
+            layout1.next_seg.hot_used as u32,
+            layout2.next_seg.hot_used as u32,
+        ];
+        assert!(hot_table.windows(2).all(|w| w[0] <= w[1]));
+        let (mut lo, mut hi) = (0usize, hot_table.len());
+        let query = (s0_hot + 4) as u32;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if hot_table[mid] <= query {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        assert_eq!(lo.checked_sub(1), Some(0), "binary search finds split S0 hot copy");
     }
 }
