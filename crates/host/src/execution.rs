@@ -16074,7 +16074,7 @@ mod tests {
             assert_eq!((w0.rip, w0.pic_word, w0.in_guard), (alias_rip, Some(0), false));
             assert_eq!((w0.entry_start, w0.entry_end), (full, entry + 4));
 
-            // `entry - 4` (`STORE_BASE` prologue word): pic_word = Some(1)
+            // `entry - 4` (page-base store prologue word): pic_word = Some(1)
             let w1 = runtime_cache_s1::classify_entry_in(alias, code, alias_rip & !0xfff, full, code, entry, run_rip, false)
                 .expect("prologue word 1");
             assert_eq!((w1.rip, w1.pic_word, w1.in_guard), (alias_rip, Some(1), false));
@@ -16090,7 +16090,7 @@ mod tests {
             assert!(runtime_cache_s1::classify_entry_in(alias, entry + 8, 0, full, code, entry, run_rip, false).is_none());
         }
 
-        // Detached PIC entry: `full` (`AND_PAGE`), `code` (`STORE_BASE`), and `entry` are valid entries
+        // Detached PIC entry: `full` (`AND_PAGE`), `code` (page-base store), and `entry` are valid entries
         // (for Lever A L1/indirect bypass), whereas `entry + 4` is NOT entry (`SLOTTED` only)!
         let d_code = cache::CODE_VA + 0x3000;
         let d_full = d_code - 4;
@@ -16100,7 +16100,7 @@ mod tests {
             .expect("detached PIC full entry");
         assert_eq!((d_w0.rip, d_w0.pic_word, d_w0.entry_start, d_w0.entry_end), (d_alias, Some(0), d_full, d_entry));
         let d_w1 = runtime_cache_s1::classify_entry_in(&dp, d_code, d_alias & !0xfff, d_full, d_code, d_entry, d_alias, false)
-            .expect("detached PIC code STORE_BASE entry");
+            .expect("detached PIC code base-store entry");
         assert_eq!((d_w1.rip, d_w1.pic_word, d_w1.entry_start, d_w1.entry_end), (d_alias, Some(1), d_full, d_entry));
         let d_hit = runtime_cache_s1::classify_entry_in(&dp, d_entry, 0, d_full, d_code, d_entry, d_alias, false)
             .expect("detached PIC body entry");
