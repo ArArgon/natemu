@@ -3877,6 +3877,8 @@ unsafe fn promote_identical(
     if is_pic && !natemu_abi::pic::reaches(nom.rip & !0xfff) {
         cache::control().promotion_stats.pic_ineligible += 1;
         cache::release_promotion(token, epoch);
+        // Alias-dependent reach failure: clear shared sample nomination so an in-range VA alias can still promote.
+        cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return false;
     }
     let page_off = (nom.rip & 4095) as usize;
@@ -3885,6 +3887,9 @@ unsafe fn promote_identical(
         cache::control().promotion_stats.placement_excluded += 1;
         cache::release_promotion(token, epoch);
         cache::clear_sample_nomination(nom.owner_id, epoch, false);
+        if is_forced {
+            unlatch_forced_nomination(epoch);
+        }
         return false;
     }
 
@@ -3903,6 +3908,7 @@ unsafe fn promote_identical(
             cache::control().promotion_stats.compile_ticks += ticks().wrapping_sub(t0);
             cache::control().promotion_stats.placement_excluded += 1;
             cache::release_promotion(token, epoch);
+            // Keep latched: guest-code decode failure is invariant across aliases; avoid compile loops.
             return false;
         }
     };
@@ -3934,6 +3940,7 @@ unsafe fn promote_identical(
             cache::control().promotion_stats.compile_ticks += ticks().wrapping_sub(t0);
             cache::control().promotion_stats.placement_excluded += 1;
             cache::release_promotion(token, epoch);
+            // Keep latched: guest-code emit failure is invariant across aliases; avoid compile loops.
             return false;
         }
     };
@@ -3969,6 +3976,9 @@ unsafe fn promote_identical(
     if is_pic && (!emitted.relocatable || !natemu_abi::pic::reaches(nom.rip & !0xfff)) {
         cache::control().promotion_stats.pic_ineligible += 1;
         cache::release_promotion(token, epoch);
+        if emitted.relocatable {
+            cache::clear_sample_nomination(nom.owner_id, epoch, false);
+        }
         return false;
     }
     let relocs_slice: &[u32] = if is_pic {
@@ -4021,12 +4031,17 @@ unsafe fn promote_fexc(
     if is_pic && !natemu_abi::pic::reaches(nom.rip & !0xfff) {
         cache::control().promotion_stats.pic_ineligible += 1;
         cache::release_promotion(token, epoch);
+        // Alias-dependent reach failure: clear shared sample nomination so an in-range VA alias can still promote.
+        cache::clear_sample_nomination(nom.owner_id, epoch, false);
         return false;
     }
     if promotion_limits_forbid(s, nom.rip, owner.guest_bytes, is_pic) {
         cache::control().promotion_stats.placement_excluded += 1;
         cache::release_promotion(token, epoch);
         cache::clear_sample_nomination(nom.owner_id, epoch, false);
+        if is_forced {
+            unlatch_forced_nomination(epoch);
+        }
         return false;
     }
     let page_off = (nom.rip & 4095) as usize;
@@ -4221,6 +4236,9 @@ unsafe fn promote_fexc(
         cache::release_promotion(token, epoch);
         if rep.sti_first == 0 {
             cache::clear_sample_nomination(nom.owner_id, epoch, false);
+            if is_forced {
+                unlatch_forced_nomination(epoch);
+            }
         }
         return true;
     }
@@ -4232,17 +4250,20 @@ unsafe fn promote_fexc(
     let mut relocs_len = 0usize;
     if is_pic {
         let end_rip = nom.rip.wrapping_add(u64::from(h.guest_bytes) - 1);
-        if !canonical(nom.rip)
+        let alias_pic_bad = !canonical(nom.rip)
             || !canonical(end_rip)
             || (nom.rip >> 63) != (end_rip >> 63)
             || !natemu_abi::pic::reaches(nom.rip & !0xfff)
             || ((owner_after.rip ^ nom.rip) & ((1 << 63) | 0xfff)) != 0
-            || cur_leaf & area::WALK_GLOBAL != 0
-            || rep.relocatable == 0
-            || h.relocs_count > area::MAX_RELOCS
-        {
+            || cur_leaf & area::WALK_GLOBAL != 0;
+        let code_pic_bad = rep.relocatable == 0 || h.relocs_count > area::MAX_RELOCS;
+        if alias_pic_bad || code_pic_bad {
             cache::control().promotion_stats.pic_ineligible += 1;
             cache::release_promotion(token, epoch);
+            // Only clear nomination for alias-specific failures; non-relocatable code stays latched to avoid compile loops.
+            if alias_pic_bad && !code_pic_bad {
+                cache::clear_sample_nomination(nom.owner_id, epoch, false);
+            }
             return true;
         }
         for i in 0..h.relocs_count {

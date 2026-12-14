@@ -1038,10 +1038,12 @@ launch = { debug.translation = { tier0 = true, promotion = "fexc", promotion_for
 [suite.cases."tier0-sampled-identical"]
 argv = ["tests/system/run_tier0.py", "--mode", "sampled-identical", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 launch = { debug.translation = { tier0 = true, promotion = "identical", promotion_threshold = 4, check_block_at = true, check_links = true }, debug.run.counters = true }
+needs = { perf = true }
 
 [suite.cases."tier0-sampled-fexc"]
 argv = ["tests/system/run_tier0.py", "--mode", "sampled-fexc", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 launch = { debug.translation = { tier0 = true, promotion = "fexc", promotion_threshold = 4, check_block_at = true, check_links = true }, debug.run.counters = true }
+needs = { perf = true }
 
 [suite.cases."tier0-iret-rf"]
 argv = ["tests/system/run_tier0.py", "--mode", "iret-rf", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]

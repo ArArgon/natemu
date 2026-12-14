@@ -1898,6 +1898,7 @@ pub const PROMO_SAMPLE_LOCKED: u64 = natemu_abi::execution::cache::store::PROMO_
 
 enum SampleInc {
     Done(bool),
+    Locked,
     NotThisOwner,
 }
 
@@ -1920,8 +1921,11 @@ fn try_increment_sample_slot(
     let packed_atom = &slot[1];
     let mut cur = packed_atom.load(Ordering::Acquire);
     loop {
-        if cur == 0 || cur == PROMO_SAMPLE_LOCKED {
+        if cur == 0 {
             return SampleInc::NotThisOwner;
+        }
+        if cur == PROMO_SAMPLE_LOCKED {
+            return SampleInc::Locked;
         }
         if epoch_atom.load(Ordering::Acquire) != epoch || get_store_epoch() != epoch {
             return SampleInc::NotThisOwner;
@@ -2001,7 +2005,8 @@ pub fn record_sample_nomination_in(
     let base = store::promo_sample_slot(owner_id);
     let mask = store::PROMO_SAMPLES - 1;
 
-    for _attempt in 0..2 {
+    for _attempt in 0..4 {
+        let mut saw_locked = false;
         // Pass 1: find an existing `(epoch, owner_id)` entry across the 8 ways and increment it.
         for step in 0..store::PROMO_SAMPLE_WAYS {
             let idx = (base + step) & mask;
@@ -2019,6 +2024,7 @@ pub fn record_sample_nomination_in(
                 get_store_epoch,
             ) {
                 SampleInc::Done(triggered) => return triggered,
+                SampleInc::Locked => saw_locked = true,
                 SampleInc::NotThisOwner => {}
             }
         }
@@ -2027,7 +2033,6 @@ pub fn record_sample_nomination_in(
         let mut pref1: Option<(usize, u64)> = None;
         let mut pref2: Option<(usize, u64)> = None;
         let mut pref3: Option<(usize, u64)> = None;
-        let mut saw_locked = false;
 
         for step in 0..store::PROMO_SAMPLE_WAYS {
             if get_store_epoch() != epoch {
@@ -2064,7 +2069,7 @@ pub fn record_sample_nomination_in(
                     get_store_epoch,
                 ) {
                     SampleInc::Done(triggered) => return triggered,
-                    SampleInc::NotThisOwner => {
+                    SampleInc::Locked | SampleInc::NotThisOwner => {
                         saw_locked = true;
                         continue;
                     }
@@ -2080,6 +2085,13 @@ pub fn record_sample_nomination_in(
                     pref3 = Some((idx, cur));
                 }
             }
+        }
+
+        // Never insert into an alternate way while another way in this bucket is locked, as the
+        // locker may be publishing this same `(owner_id, epoch)`.
+        if saw_locked {
+            core::hint::spin_loop();
+            continue;
         }
 
         let nom = can_nominate && 1 >= threshold && nom_slot.valid == 0;
@@ -2117,6 +2129,7 @@ pub fn record_sample_nomination_in(
                 }
                 return false;
             }
+            core::hint::spin_loop();
             continue;
         }
 
@@ -2144,12 +2157,11 @@ pub fn record_sample_nomination_in(
                 }
                 return false;
             }
+            core::hint::spin_loop();
             continue;
         }
 
-        if !saw_locked {
-            return false;
-        }
+        return false;
     }
     false
 }
@@ -2469,8 +2481,8 @@ pub fn try_commit_promotion_in(
     owner_slot_word: u32,
     claims: &[AtomicU64],
     direct_links: &AtomicU64,
-    armed: u64,
-    limit_held: bool,
+    armed_now: impl FnOnce() -> u64,
+    limit_held_now: impl FnOnce() -> bool,
     stats: &mut PromotionStats,
     behind: impl FnOnce(u64) -> u64,
     nudge_behind: impl FnOnce(u64) -> bool,
@@ -2515,10 +2527,11 @@ pub fn try_commit_promotion_in(
         stats.branch_out_of_reach += 1;
         stats.abandoned_bytes += detached_bytes;
         release_promotion_in(claims, token, current_epoch, placed_epoch);
+        clear_nomination(owner_id, placed_epoch, false);
         return PromoCommit::Abandon;
     }
     direct_links.fetch_add(1, Ordering::SeqCst);
-    if armed != 0 || limit_held {
+    if armed_now() != 0 || limit_held_now() {
         stats.revalidation_failed += 1;
         stats.abandoned_bytes += detached_bytes;
         release_promotion_in(claims, token, current_epoch, placed_epoch);

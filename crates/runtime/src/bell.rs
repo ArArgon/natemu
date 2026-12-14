@@ -210,6 +210,9 @@ pub fn is(intid: u64) -> bool {
 }
 
 fn nominate_sample(elr: u64) -> bool {
+    if cache::control().promotion < natemu_abi::execution::cache::store::PROMOTION_IDENTICAL {
+        return false;
+    }
     let b = cache::block_at(elr);
     let owner_id = b.and_then(cache::try_id_of);
     let (block_entry, running_rip, gens_live, slot_word) = match b {

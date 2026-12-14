@@ -626,46 +626,60 @@ def _run_neg_budget(a, host, runtime):
 
 def _run_neg_limits(a, host, runtime):
     """Peer stop_at (`0x110203`) inside forced block (`0x110200`) refuses wider replacement cleanly."""
-    # vCPU 0 publishes stop_at = 0x110203 (end of its body 0x110180) and waits ~1.5s;
-    # vCPU 1 runs in its own space at 0x110000 -> loop_rip = 0x110200 (forced), hits
-    # promotion_limits_forbid via cache::limited -> placement_excluded >= 1, installed == 0.
+    # Shared identity space: vCPU 0 enters wait_body (`0x110180`, after find() publishes stop_at = 0x110203),
+    # sets `[SYNC_BASE] = 1`, and waits for vCPU 1's `[SYNC_BASE + 8] = 1` (with an rdtsc safety bound) before
+    # jumping to `0x110203`. vCPU 1 spins on `[SYNC_BASE] == 1` before running `0x110200` and taking its single
+    # `cpuid` exit (`0x1101fe`) into `service_promotion(0x110200)`, guaranteeing limit visibility.
     limit_base = 0x110180
     limit_end = 0x110203
+    loop_rip = 0x110200
+    cpuid_rip = loop_rip - 2
+    v1_code = 0x111000
+    v1_stack = STACK_TOP + 0x1000
+
     wait_body = P.asm(f"""org {limit_base:#x}
+    mov dword [{SYNC_BASE:#x}], 1
     rdtsc
     shl rdx, 32
     or rax, rdx
     mov r13, rax
 .w:
+    cmp dword [{SYNC_BASE + 8:#x}], 1
+    je .exit
     pause
     rdtsc
     shl rdx, 32
     or rax, rdx
     sub rax, r13
-    cmp rax, 36000000
+    cmp rax, 240000000
     jb .w
+.exit:
+    jmp {limit_end:#x}
 """)
-    assert len(wait_body) <= limit_end - limit_base
-    wait_full = wait_body + b'\x90' * (limit_end - limit_base - len(wait_body))
+    assert len(wait_body) <= cpuid_rip - limit_base
 
-    loop_rip = 0x110200
-    forced_text, forced_end = _forced_loop_desc()
-    forced_body_hex = forced_text.splitlines()[1].split()[2]
-    # Replace FORCE_LOOP_RIP (`0x110040`) jump target in `_forced_loop_desc` with a dedicated `0x110200` block:
-    prefix = P.asm(f"""org {CODE:#x}
-    mov rsp, {STACK_TOP:#x}
+    v1_head = P.asm(f"""org {v1_code:#x}
+    mov rsp, {v1_stack:#x}
+    mov r8, 0xffff
+    xor r9, r9
+    xor r12d, r12d
+.wait_v0:
+    pause
+    cmp dword [{SYNC_BASE:#x}], 1
+    jb .wait_v0
     rdtsc
     shl rdx, 32
     or rax, rdx
     mov r13, rax
-    mov r8, 0xffff
-    xor r9, r9
-    xor r12d, r12d
     jmp {loop_rip:#x}
 """)
-    cpuid_off = loop_rip - CODE - 2
-    assert len(prefix) <= cpuid_off
-    head = prefix + b'\x90' * (cpuid_off - len(prefix)) + b'\x0f\xa2'
+    v1_finish = v1_code + len(v1_head)
+    v1_tail = P.asm(f"""org {v1_finish:#x}
+    mov dword [{SYNC_BASE + 8:#x}], 1
+""")
+    v1_body = v1_head + v1_tail
+    end1 = v1_code + len(v1_body)
+
     loop_bytes = P.asm(f"""org {loop_rip:#x}
 .lt:
     inc r8
@@ -675,39 +689,44 @@ def _run_neg_limits(a, host, runtime):
     test r12d, r12d
     jnz .ct
     mov r12d, 1
-    jmp {loop_rip - 2:#x}
+    jmp {cpuid_rip:#x}
 .ct:
     rdtsc
     shl rdx, 32
     or rax, rdx
     sub rax, r13
-    cmp rax, 12000000
+    cmp rax, 960000
     jae .done
     cmp r8, 200000000
     jb .lt
 .done:
+    jmp {v1_finish:#x}
 """)
-    full1 = head + loop_bytes
-    end1 = CODE + len(full1)
-    _ = forced_body_hex, forced_end
-    gprs = ' '.join(hex(STACK_TOP) if r == 'rsp' else '0x0' for r in P.REGS)
+    assert loop_bytes[:3] == b'\x49\xff\xc0', f"expected `inc r8` (3 bytes) at {loop_rip:#x}, got {loop_bytes[:3].hex()}"
+    wait_full = wait_body + b'\x90' * (cpuid_rip - limit_base - len(wait_body)) + b'\x0f\xa2' + loop_bytes[:3]
+    assert len(wait_full) == limit_end - limit_base
+
+    gprs0 = ' '.join(hex(STACK_TOP) if r == 'rsp' else '0x0' for r in P.REGS)
+    gprs1 = ' '.join(hex(v1_stack) if r == 'rsp' else '0x0' for r in P.REGS)
     text = '\n'.join([
-        'cpu',
+        'identity',
+        f'region {SYNC_BASE:#x} 0x1000',
+        f'region {STACK_TOP - 0x1000:#x} 0x2000',
         f'body {limit_base:#x} {wait_full.hex()}',
-        f'region {STACK_TOP - 0x1000:#x} 0x1000',
+        f'body {limit_end:#x} {loop_bytes[3:].hex()}',
+        f'body {v1_code:#x} {v1_body.hex()}',
+        'cpu',
         f'rip {limit_base:#x}',
         'rflags 0x2',
         'cpl 0',
         'if 0',
-        f'gpr {gprs}',
+        f'gpr {gprs0}',
         'cpu',
-        f'body {CODE:#x} {full1.hex()}',
-        f'region {STACK_TOP - 0x1000:#x} 0x1000',
-        f'rip {CODE:#x}',
+        f'rip {v1_code:#x}',
         'rflags 0x2',
         'cpl 0',
         'if 0',
-        f'gpr {gprs}',
+        f'gpr {gprs1}',
     ]) + '\n'
     rc, out, err = s3.driver(host, runtime, a.fexc, text, a.out / 'neg-limits',
                              ['--compile-deadline-ms', '30000'], timeout=60, shape=False, launch=a.launch)

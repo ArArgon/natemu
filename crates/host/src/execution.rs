@@ -16182,25 +16182,16 @@ mod tests {
         use cache::store::{PROMO_CLAIMS, PROMO_SAMPLES};
         use runtime_cache_s1::{DetachedPreflightInput, DetachedRefuse, preflight_detached_in};
 
-        let mut ctl: cache::Control = unsafe { core::mem::zeroed() };
-        ctl.store_code_chunk = 2;
-        ctl.store_code_used = 0x10_1000;
-        ctl.store_code_end = 0x10_2000;
-        ctl.store_rec_used = 0x2000;
-        ctl.store_rec_end = 0x4000;
-        ctl.store_seg = cache::SegFill { hot_used: 128, hot_end: 512, seg_end: 4096, ..Default::default() };
-        ctl.full = [3, 4, 5];
-        ctl.reset_cause = 9;
-        let snap = (ctl.store_code_used, ctl.store_rec_used, ctl.store_seg, ctl.full, ctl.reset_cause);
-
+        let mut seg = cache::SegFill::default();
+        seg.reset(0x10_1000);
         let base = DetachedPreflightInput {
             code_chunk_owned: true,
             chunk_records_count: 1,
-            seg: ctl.store_seg,
-            store_code_used: ctl.store_code_used,
-            store_code_end: ctl.store_code_end,
-            store_rec_used: ctl.store_rec_used,
-            store_rec_end: ctl.store_rec_end,
+            seg,
+            store_code_used: 0x10_1000,
+            store_code_end: 0x10_2000,
+            store_rec_used: 0x2000,
+            store_rec_end: 0x4000,
             owner_slot_at: 0x10_0400,
             code_size: 128,
             rec_bytes: 128,
@@ -16210,24 +16201,31 @@ mod tests {
             promo_bytes_used: 0,
             promo_budget_bytes: 512,
         };
-        for bad in [
-            DetachedPreflightInput { code_chunk_owned: false, ..base },
-            DetachedPreflightInput { oracle_ids_used: cache::ORACLE_MAX as u32, check_block_at: true, ..base },
-            DetachedPreflightInput { promo_budget_bytes: 64, ..base },
-            DetachedPreflightInput { owner_slot_at: base.store_code_used + (1 << 28), ..base },
+        let snap = base;
+        let ok = preflight_detached_in(base).expect("valid preflight succeeds");
+        assert_eq!(base, snap, "preflight takes snapshot by value without mutating caller input");
+        assert_eq!(ok.code_end, base.store_code_used + 128);
+        assert_eq!(ok.rec_end, base.store_rec_used + 128);
+        assert_eq!(ok.promo_bytes, 256);
+        assert_eq!(ok.next_seg.stats[3], base.seg.stats[3] + 128);
+
+        for (bad, want) in [
+            (DetachedPreflightInput { code_chunk_owned: false, ..base }, DetachedRefuse::PlacementExcluded),
+            (
+                DetachedPreflightInput { store_code_used: 0x10_1fc0, ..base },
+                DetachedRefuse::PlacementExcluded,
+            ),
+            (
+                DetachedPreflightInput { oracle_ids_used: cache::ORACLE_MAX as u32, check_block_at: true, ..base },
+                DetachedRefuse::OracleExhausted,
+            ),
+            (DetachedPreflightInput { promo_budget_bytes: 64, ..base }, DetachedRefuse::BudgetExhausted),
+            (
+                DetachedPreflightInput { owner_slot_at: base.store_code_used + (1 << 28), ..base },
+                DetachedRefuse::BranchOutOfReach,
+            ),
         ] {
-            assert!(matches!(
-                preflight_detached_in(bad),
-                Err(DetachedRefuse::PlacementExcluded
-                    | DetachedRefuse::OracleExhausted
-                    | DetachedRefuse::BudgetExhausted
-                    | DetachedRefuse::BranchOutOfReach)
-            ));
-            assert_eq!(
-                (ctl.store_code_used, ctl.store_rec_used, ctl.store_seg, ctl.full, ctl.reset_cause),
-                snap,
-                "failed preflight must leave cursors and full/reset_cause untouched"
-            );
+            assert_eq!(preflight_detached_in(bad), Err(want));
         }
 
         // Reserve budget + commit refusal after commit (Abandon via armed != 0):
@@ -16264,8 +16262,8 @@ mod tests {
             exec::NOP,
             &claims,
             &direct_links,
-            1, // armed != 0 forces Abandon after commit!
-            false,
+            || 1, // armed != 0 forces Abandon after commit!
+            || false,
             &mut stats,
             |_| 0,
             |_| false,
@@ -16273,6 +16271,7 @@ mod tests {
             |_, _, _| {},
         );
         assert_eq!(res, runtime_cache_s1::PromoCommit::Abandon);
+        assert_eq!(direct_links.load(SeqCst), 1);
         assert_eq!(stats.abandoned_bytes, 192);
         assert_eq!(bytes_counter.load(SeqCst), 192, "abandoned bytes remain charged until flush/reclaim");
         assert!(!runtime_cache_s1::try_reserve_promotion_budget_in(&bytes_counter, budget, 128), "retained charge blocks new reserve beyond budget");

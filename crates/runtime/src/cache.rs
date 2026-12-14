@@ -7186,12 +7186,9 @@ pub fn place_detached(
     }
     let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
     links[..links_slice.len()].copy_from_slice(links_slice);
-    if is_pic
-        && (!pic::reaches(rip & !0xfff)
-            || pic::eligible(code_bytes, relocs_slice, &links, rip, false).is_err())
-    {
+    if is_pic && (!pic::reaches(rip & !0xfff) || pic::eligible(code_bytes, relocs_slice, &links, rip, false).is_err()) {
         control().promotion_stats.pic_ineligible += 1;
-        return DetachedOutcome::Refused { clear_nomination: false };
+        return DetachedOutcome::Refused { clear_nomination: !pic::reaches(rip & !0xfff) };
     }
     let c = control();
     let (code_chunk_owned, chunk_idx, chunk_records_count, promo_bytes_used) =
@@ -7399,12 +7396,9 @@ pub fn try_commit_promotion(
         0
     };
     let direct_links = unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) };
-    let armed = armed_count().load(SeqCst);
-    let limit_held = if cand.flags & PIC != 0 {
-        any_limit()
-    } else {
-        limited(cand.rip, cand.guest_bytes)
-    };
+    let is_pic = cand.flags & PIC != 0;
+    let cand_rip = cand.rip;
+    let cand_guest_bytes = cand.guest_bytes;
     let mut stats = control().promotion_stats;
     let res = crate::cache_s1::try_commit_promotion_in(
         owner_id,
@@ -7423,8 +7417,8 @@ pub fn try_commit_promotion(
         owner_slot_word,
         promo_claims_slice(),
         direct_links,
-        armed,
-        limit_held,
+        || armed_count().load(SeqCst),
+        || if is_pic { any_limit() } else { limited(cand_rip, cand_guest_bytes) },
         &mut stats,
         behind,
         nudge_behind,

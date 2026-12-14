@@ -1466,8 +1466,8 @@ fn promotion_lagging_peer_nudge_defer_sync_and_stuck_expiry_token_cas() {
                 slot_word.load(SeqCst),
                 &claims,
                 &direct_links,
-                0,
-                false,
+                || 0,
+                || false,
                 s,
                 |_| 0b10,
                 |w| {
@@ -1511,8 +1511,8 @@ fn promotion_lagging_peer_nudge_defer_sync_and_stuck_expiry_token_cas() {
                 slot_word.load(SeqCst),
                 &claims,
                 &direct_links,
-                0,
-                false,
+                || 0,
+                || false,
                 s,
                 |_| 0b10,
                 |w| {
@@ -1553,8 +1553,8 @@ fn promotion_lagging_peer_nudge_defer_sync_and_stuck_expiry_token_cas() {
                 slot_word.load(SeqCst),
                 &claims,
                 &direct_links,
-                0,
-                false,
+                || 0,
+                || false,
                 s,
                 |_| 0,
                 |_| false,
@@ -1612,8 +1612,8 @@ fn promotion_lagging_peer_nudge_defer_sync_and_stuck_expiry_token_cas() {
                 slot_word2.load(SeqCst),
                 &claims,
                 &direct_links,
-                0,
-                false,
+                || 0,
+                || false,
                 s,
                 |_| 0b10,
                 |_| false,
@@ -1663,7 +1663,7 @@ fn promotion_lagging_peer_nudge_defer_sync_and_stuck_expiry_token_cas() {
 
 #[test]
 fn promotion_stale_epoch_matching_low12_bits_and_reused_owner_id() {
-    use cache::store::{PROMO_CLAIMS, PROMO_SAMPLES};
+    use cache::store::{PROMO_CLAIMS, PROMO_SAMPLE_COUNT_SHIFT, PROMO_SAMPLES, promo_sample_slot};
     use std::sync::atomic::AtomicU32;
 
     let epoch1 = (1u64 << 12) | 0xabc;
@@ -1671,6 +1671,7 @@ fn promotion_stale_epoch_matching_low12_bits_and_reused_owner_id() {
     assert_eq!(epoch1 & 0xfff, epoch2 & 0xfff, "low 12 bits intentionally collide");
 
     let owner_id = 42u32;
+    let slot = promo_sample_slot(owner_id);
     let claims: Vec<AtomicU64> = (0..PROMO_CLAIMS).map(|_| AtomicU64::new(0)).collect();
     let samples: Vec<[AtomicU64; 2]> = (0..PROMO_SAMPLES).map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect();
     let claim_seq = AtomicU64::new(0);
@@ -1683,17 +1684,20 @@ fn promotion_stale_epoch_matching_low12_bits_and_reused_owner_id() {
     assert!(!s1::record_sample_nomination_in(
         &samples,
         owner_id,
-        4,
-        3,
         epoch1,
+        0x40_1000,
+        3,
         false,
         true,
-        0x40_1000,
+        4,
         &mut nom1,
         &mut stats1,
         &|| epoch1,
         &|_| false,
     ));
+    assert_eq!((stats1.distinct_owners, stats1.nominated, nom1.valid), (1, 0, 0));
+    assert_eq!(samples[slot][0].load(SeqCst), epoch1);
+    assert_eq!(samples[slot][1].load(SeqCst), u64::from(owner_id) | (1u64 << PROMO_SAMPLE_COUNT_SHIFT));
 
     // Flush occurs: store_epoch advances from epoch1 -> epoch2 with matching low 12 bits, same owner_id reused!
     s1::reclaim_promo_store_in(&bytes, &claims, &samples);
@@ -1704,24 +1708,25 @@ fn promotion_stale_epoch_matching_low12_bits_and_reused_owner_id() {
     assert!(s1::promotion_claim_matches_in(&claims, owner_id, token2, epoch2, epoch2));
     assert!(!s1::promotion_claim_matches_in(&claims, owner_id, token1, epoch2, epoch1));
 
-    // Stale sample nomination carrying epoch1 under current epoch2 is rejected (nominated == 0).
+    // Stale sample nomination carrying epoch1 under current epoch2 is rejected (nominated == 0, samples untouched).
     let mut nom_stale = cache::PromotionNomination::default();
     let mut stats_stale = cache::PromotionStats::default();
     assert!(!s1::record_sample_nomination_in(
         &samples,
         owner_id,
-        1,
-        3,
         epoch1,
+        0x40_1000,
+        3,
         false,
         true,
-        0x40_1000,
+        1,
         &mut nom_stale,
         &mut stats_stale,
         &|| epoch2,
         &|_| false,
     ));
-    assert_eq!((stats_stale.nominated, nom_stale.valid), (0, 0));
+    assert_eq!((stats_stale.distinct_owners, stats_stale.nominated, nom_stale.valid), (0, 0, 0));
+    assert_eq!((samples[slot][0].load(SeqCst), samples[slot][1].load(SeqCst)), (0, 0));
 
     // Stale commit / drain carrying placed_epoch = epoch1 under current_epoch = epoch2 returns Flushed and never patches!
     let mut owner: cache::Block = unsafe { std::mem::zeroed() };
@@ -1749,8 +1754,8 @@ fn promotion_stale_epoch_matching_low12_bits_and_reused_owner_id() {
         slot_word.load(SeqCst),
         &claims,
         &direct_links,
-        0,
-        false,
+        || 0,
+        || false,
         &mut stats_stale,
         |_| 0,
         |_| false,
@@ -1822,5 +1827,201 @@ fn promotion_concurrent_claim_race_and_token_cas_release() {
         assert!(s1::promotion_claim_matches_in(&claims, owner_id, winner, 5, 5));
         s1::release_promotion_in(&claims, winner, 5, 5);
         assert!(!s1::promotion_claim_matches_in(&claims, owner_id, winner, 5, 5));
+    }
+}
+
+#[test]
+fn promotion_commit_dekker_order_and_branch_out_of_reach_clears_nomination() {
+    use cache::store::PROMO_CLAIMS;
+
+    let owner_id = 33u32;
+    let epoch = 9u64;
+    let claims: Vec<AtomicU64> = (0..PROMO_CLAIMS).map(|_| AtomicU64::new(0)).collect();
+    let seq = AtomicU64::new(0);
+    let mut owner: cache::Block = unsafe { std::mem::zeroed() };
+    (owner.code, owner.code_size, owner.rip, owner.context, owner.source_gpa, owner.guest_bytes, owner.page_generations, owner.flags, owner.state) =
+        (0x2000, 64, 0x40_1000, 3, [0x5000, u64::MAX], 8, [1, 0], cache::TIER0 | cache::SLOTTED, cache::BLOCK_READY);
+    let mut cand: cache::Block = unsafe { std::mem::zeroed() };
+    (cand.code, cand.code_size, cand.rip, cand.context, cand.source_gpa, cand.guest_bytes, cand.page_generations, cand.flags, cand.state, cand.stamp) =
+        (0x2100, 64, 0x40_1000, 3, [0x5000, u64::MAX], 8, [1, 0], cache::DETACHED, cache::BLOCK_READY, 1);
+    let branch_word = s1::branch_in_reach(0x2000 + 4, 0x2100 + 4).unwrap();
+
+    // 1) armed_now and limit_held_now must observe direct_links already incremented (Dekker ordering).
+    let direct_links = AtomicU64::new(0);
+    let tok1 = s1::claim_promotion_in(&claims, &seq, owner_id).unwrap();
+    let mut stats1 = cache::PromotionStats::default();
+    let mut cleared1 = Vec::new();
+    let res1 = s1::try_commit_promotion_in(
+        owner_id,
+        &owner,
+        &cand,
+        true,
+        true,
+        true,
+        true,
+        0,
+        epoch,
+        epoch,
+        tok1,
+        branch_word,
+        64,
+        natemu_abi::execution::NOP,
+        &claims,
+        &direct_links,
+        || {
+            assert_eq!(direct_links.load(SeqCst), 1, "armed_now must observe incremented direct_links");
+            0
+        },
+        || {
+            assert_eq!(direct_links.load(SeqCst), 1, "limit_held_now must observe incremented direct_links");
+            true
+        },
+        &mut stats1,
+        |_| 0,
+        |_| false,
+        |_, _, _| panic!("limit_held must prevent patching"),
+        |oid, ep, free| cleared1.push((oid, ep, free)),
+    );
+    assert_eq!(res1, s1::PromoCommit::Abandon);
+    assert_eq!(direct_links.load(SeqCst), 1);
+    assert_eq!((stats1.revalidation_failed, stats1.abandoned_bytes), (1, 64));
+    assert_eq!(cleared1, [(owner_id, epoch, false)]);
+    assert!(!s1::promotion_claim_matches_in(&claims, owner_id, tok1, epoch, epoch));
+
+    // 2) branch_in_reach failure clears nomination so another reachable vCPU is not starved.
+    let direct_links2 = AtomicU64::new(0);
+    let tok2 = s1::claim_promotion_in(&claims, &seq, owner_id).unwrap();
+    let mut stats2 = cache::PromotionStats::default();
+    let mut cleared2 = Vec::new();
+    let res2 = s1::try_commit_promotion_in(
+        owner_id,
+        &owner,
+        &cand,
+        true,
+        true,
+        true,
+        true,
+        0,
+        epoch,
+        epoch,
+        tok2,
+        branch_word ^ 1, // mismatches branch_in_reach
+        96,
+        natemu_abi::execution::NOP,
+        &claims,
+        &direct_links2,
+        || panic!("armed_now should not run on branch_out_of_reach"),
+        || panic!("limit_held_now should not run on branch_out_of_reach"),
+        &mut stats2,
+        |_| 0,
+        |_| false,
+        |_, _, _| unreachable!(),
+        |oid, ep, free| cleared2.push((oid, ep, free)),
+    );
+    assert_eq!(res2, s1::PromoCommit::Abandon);
+    assert_eq!(direct_links2.load(SeqCst), 0);
+    assert_eq!((stats2.branch_out_of_reach, stats2.abandoned_bytes), (1, 96));
+    assert_eq!(cleared2, [(owner_id, epoch, false)]);
+    assert!(!s1::promotion_claim_matches_in(&claims, owner_id, tok2, epoch, epoch));
+}
+
+#[test]
+fn promotion_sample_locked_way_never_inserts_duplicate_slot() {
+    use cache::store::{
+        PROMO_SAMPLE_OWNER_MASK, PROMO_SAMPLE_WAYS, PROMO_SAMPLES, promo_sample_slot,
+    };
+
+    let samples: Vec<[AtomicU64; 2]> = (0..PROMO_SAMPLES)
+        .map(|_| [AtomicU64::new(0), AtomicU64::new(0)])
+        .collect();
+    let owner_id = 55u32;
+    let base = promo_sample_slot(owner_id);
+    let mask = PROMO_SAMPLES - 1;
+    let epoch = 7u64;
+    let mut nom = cache::PromotionNomination::default();
+    let mut stats = cache::PromotionStats::default();
+
+    // Case A: way 0 holds PROMO_SAMPLE_LOCKED while ways 1..7 are empty -> must drop without inserting at way 1!
+    samples[base][1].store(s1::PROMO_SAMPLE_LOCKED, SeqCst);
+    assert!(!s1::record_sample_nomination_in(
+        &samples,
+        owner_id,
+        epoch,
+        0x40_1000,
+        3,
+        false,
+        true,
+        1,
+        &mut nom,
+        &mut stats,
+        &|| epoch,
+        &|_| false,
+    ));
+    assert_eq!((stats.distinct_owners, stats.nominated, nom.valid), (0, 0, 0));
+    for step in 1..PROMO_SAMPLE_WAYS {
+        let idx = (base + step) & mask;
+        assert_eq!((samples[idx][0].load(SeqCst), samples[idx][1].load(SeqCst)), (0, 0));
+    }
+
+    // Case B: way 0 is empty and way 1 holds PROMO_SAMPLE_LOCKED -> Pass 1 sees lock and suppresses insert at way 0!
+    samples[base][1].store(0, SeqCst);
+    samples[(base + 1) & mask][1].store(s1::PROMO_SAMPLE_LOCKED, SeqCst);
+    assert!(!s1::record_sample_nomination_in(
+        &samples,
+        owner_id,
+        epoch,
+        0x40_1000,
+        3,
+        false,
+        true,
+        1,
+        &mut nom,
+        &mut stats,
+        &|| epoch,
+        &|_| false,
+    ));
+    assert_eq!((stats.distinct_owners, stats.nominated, nom.valid), (0, 0, 0));
+    assert_eq!((samples[base][0].load(SeqCst), samples[base][1].load(SeqCst)), (0, 0));
+
+    // Concurrent race on fresh owner_id across threads: owner_id must occupy at most 1 way per epoch.
+    for round in 1u64..=32 {
+        for s in &samples {
+            s[0].store(0, SeqCst);
+            s[1].store(0, SeqCst);
+        }
+        let b = std::sync::Barrier::new(4);
+        std::thread::scope(|sc| {
+            let b_ref = &b;
+            let samples_ref = &samples;
+            for _ in 0..4 {
+                sc.spawn(move || {
+                    let mut n = cache::PromotionNomination::default();
+                    let mut st = cache::PromotionStats::default();
+                    b_ref.wait();
+                    let _ = s1::record_sample_nomination_in(
+                        samples_ref,
+                        owner_id,
+                        round,
+                        0x40_1000,
+                        3,
+                        false,
+                        true,
+                        16,
+                        &mut n,
+                        &mut st,
+                        &|| round,
+                        &|_| false,
+                    );
+                });
+            }
+        });
+        let matches: usize = (0..PROMO_SAMPLE_WAYS)
+            .filter(|&step| {
+                let idx = (base + step) & mask;
+                samples[idx][0].load(SeqCst) == round
+                    && (samples[idx][1].load(SeqCst) & PROMO_SAMPLE_OWNER_MASK) as u32 == owner_id
+            })
+            .count();
+        assert_eq!(matches, 1, "round {round}: concurrent fresh owner must occupy exactly one way");
     }
 }
