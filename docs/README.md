@@ -65,3 +65,5 @@ Pages not yet confirmed or retired; treat as unreviewed.
 New work's design specs and implementation plans go in `superpowers/specs/` and `superpowers/plans/` under `docs/` (created with the first one); they are
 retired (listed in retired.md) when the work lands.
 - [superpowers/plans/2026-12-12-tier0-only-migration-plan.md](superpowers/plans/2026-12-12-tier0-only-migration-plan.md): Step 1 clean EL1 Tier-0-only migration plan (no promotion).
+- [Tier-0 promotion implementation plan](superpowers/plans/2026-12-13-promotion-foundation.md) covers the first end-to-end build, M4 comparison and SMP checks.
+- [Promotion in the unified code store](superpowers/specs/2026-12-13-promotion-foundation.md) proposes promotion of absolute and shared PIC entries and a future compiler contract for multiblock execution and precise stops.
