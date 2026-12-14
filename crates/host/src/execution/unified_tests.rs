@@ -1383,3 +1383,444 @@ fn promotion_sample_free_slot_clears_lock_on_epoch_change() {
     );
     assert_ne!(s1::PROMO_SAMPLE_LOCKED, 0);
 }
+
+#[test]
+fn promotion_lagging_peer_nudge_defer_sync_and_stuck_expiry_token_cas() {
+    use cache::store::{PROMO_CLAIMS, PROMO_SAMPLES};
+    use std::sync::atomic::AtomicU32;
+
+    let owner_id = 10u32;
+    let cand_id = 11u32;
+    let mut owner: cache::Block = unsafe { std::mem::zeroed() };
+    owner.code = 0x2000;
+    owner.code_size = 64;
+    owner.rip = 0x40_1000;
+    owner.context = 3;
+    owner.source_gpa = [0x5000, u64::MAX];
+    owner.guest_bytes = 8;
+    owner.page_generations = [1, 0];
+    owner.flags = cache::TIER0 | cache::SLOTTED;
+    owner.state = cache::BLOCK_READY;
+
+    let mut cand: cache::Block = unsafe { std::mem::zeroed() };
+    cand.code = 0x2200;
+    cand.code_size = 64;
+    cand.rip = 0x40_1000;
+    cand.context = 3;
+    cand.source_gpa = [0x5000, u64::MAX];
+    cand.guest_bytes = 8;
+    cand.page_generations = [1, 0];
+    cand.flags = cache::DETACHED;
+    cand.state = cache::BLOCK_READY;
+    cand.stamp = 500;
+
+    let owner_slot_at = u64::from(owner.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET);
+    let cand_entry = u64::from(cand.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET);
+    let branch_word = s1::branch_in_reach(owner_slot_at, cand_entry).unwrap();
+
+    let claims: Vec<AtomicU64> = (0..PROMO_CLAIMS).map(|_| AtomicU64::new(0)).collect();
+    let samples: Vec<[AtomicU64; 2]> = (0..PROMO_SAMPLES).map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect();
+    let claim_seq = AtomicU64::new(0);
+    let direct_links = AtomicU64::new(0);
+    let bytes_used = AtomicU64::new(0);
+    let epoch = 7u64;
+
+    // Path 1: Peer lags behind cand.stamp -> nudge -> Deferred -> peer syncs -> drain commits Installed + releases token.
+    let token = s1::claim_promotion_in(&claims, &claim_seq, owner_id).unwrap();
+    assert!(s1::try_reserve_promotion_budget_in(&bytes_used, 4096, 64));
+    let slot_word = AtomicU32::new(natemu_abi::execution::NOP);
+    let mut deferred = cache::PromotionDeferred::default();
+    let mut stats = cache::PromotionStats::default();
+    let cleared = std::cell::RefCell::new(Vec::new());
+    let mut clear_fn = |oid: u32, ep: u64, free: bool| cleared.borrow_mut().push((oid, ep, free));
+    let mut nudged = Vec::new();
+
+    let res = s1::install_or_defer_promotion_in(
+        &mut deferred,
+        &mut stats,
+        &claims,
+        epoch,
+        1000,
+        owner_id,
+        cand_id,
+        epoch,
+        token,
+        branch_word,
+        64,
+        &mut clear_fn,
+        |s| {
+            s1::try_commit_promotion_in(
+                owner_id,
+                &owner,
+                &cand,
+                true,
+                true,
+                true,
+                true,
+                0,
+                epoch,
+                epoch,
+                token,
+                branch_word,
+                64,
+                slot_word.load(SeqCst),
+                &claims,
+                &direct_links,
+                0,
+                false,
+                s,
+                |_| 0b10,
+                |w| {
+                    nudged.push(w);
+                    false
+                },
+                |_, _, _| panic!("must defer while peer lags"),
+                |oid, ep, free| cleared.borrow_mut().push((oid, ep, free)),
+            )
+        },
+    );
+    assert_eq!(res, s1::PromoCommit::Deferred);
+    assert_eq!(nudged, [0b10]);
+    assert_eq!((deferred.active, stats.deferred_queued, stats.installed), (1, 1, 0));
+    assert_eq!(slot_word.load(SeqCst), natemu_abi::execution::NOP);
+    assert!(s1::promotion_claim_matches_in(&claims, owner_id, token, epoch, epoch));
+
+    // One retry while peer still behind increments `tries` without installing.
+    s1::drain_deferred_promotions_in(
+        &mut deferred,
+        &mut stats,
+        &claims,
+        epoch,
+        1200,
+        &mut clear_fn,
+        |d, s| {
+            s1::try_commit_promotion_in(
+                d.owner_id,
+                &owner,
+                &cand,
+                true,
+                true,
+                true,
+                true,
+                0,
+                epoch,
+                d.store_epoch,
+                d.token,
+                d.branch_word,
+                d.detached_bytes,
+                slot_word.load(SeqCst),
+                &claims,
+                &direct_links,
+                0,
+                false,
+                s,
+                |_| 0b10,
+                |w| {
+                    nudged.push(w);
+                    false
+                },
+                |_, _, _| unreachable!(),
+                |oid, ep, free| cleared.borrow_mut().push((oid, ep, free)),
+            )
+        },
+    );
+    assert_eq!((deferred.active, deferred.tries), (1, 1));
+    assert_eq!(nudged, [0b10, 0b10]);
+
+    // Peer catches up (`behind == 0`): next drain patches NOP -> branch_word, clears claim by token CAS.
+    s1::drain_deferred_promotions_in(
+        &mut deferred,
+        &mut stats,
+        &claims,
+        epoch,
+        1300,
+        &mut clear_fn,
+        |d, s| {
+            s1::try_commit_promotion_in(
+                d.owner_id,
+                &owner,
+                &cand,
+                true,
+                true,
+                true,
+                true,
+                0,
+                epoch,
+                d.store_epoch,
+                d.token,
+                d.branch_word,
+                d.detached_bytes,
+                slot_word.load(SeqCst),
+                &claims,
+                &direct_links,
+                0,
+                false,
+                s,
+                |_| 0,
+                |_| false,
+                |_, old, new| slot_word.compare_exchange(old, new, SeqCst, SeqCst).is_ok(),
+                |oid, ep, free| cleared.borrow_mut().push((oid, ep, free)),
+            )
+        },
+    );
+    assert_eq!((deferred.active, stats.installed, stats.deferred_expired), (0, 1, 0));
+    assert_eq!(slot_word.load(SeqCst), branch_word);
+    assert!(!s1::promotion_claim_matches_in(&claims, owner_id, token, epoch, epoch));
+    assert_eq!(*cleared.borrow(), [(owner_id, epoch, true)]);
+
+    // Path 2: Peer stuck past LINK_QUEUE_TRIES -> deferred_expired, abandoned_bytes accounted, token released.
+    let token2 = s1::claim_promotion_in(&claims, &claim_seq, owner_id).unwrap();
+    assert!(s1::try_reserve_promotion_budget_in(&bytes_used, 4096, 64));
+    let slot_word2 = AtomicU32::new(natemu_abi::execution::NOP);
+    let mut deferred2 = cache::PromotionDeferred {
+        active: 1,
+        store_epoch: epoch,
+        token: token2,
+        tries: cache::LINK_QUEUE_TRIES - 1,
+        queued_at: 2000,
+        detached_bytes: 64,
+        owner_id,
+        detached_id: cand_id,
+        branch_word,
+        _pad: 0,
+    };
+    let mut stats2 = cache::PromotionStats::default();
+    let cleared2 = std::cell::RefCell::new(Vec::new());
+    let mut clear2 = |oid: u32, ep: u64, free: bool| cleared2.borrow_mut().push((oid, ep, free));
+    s1::drain_deferred_promotions_in(
+        &mut deferred2,
+        &mut stats2,
+        &claims,
+        epoch,
+        2100,
+        &mut clear2,
+        |d, s| {
+            s1::try_commit_promotion_in(
+                d.owner_id,
+                &owner,
+                &cand,
+                true,
+                true,
+                true,
+                true,
+                0,
+                epoch,
+                d.store_epoch,
+                d.token,
+                d.branch_word,
+                d.detached_bytes,
+                slot_word2.load(SeqCst),
+                &claims,
+                &direct_links,
+                0,
+                false,
+                s,
+                |_| 0b10,
+                |_| false,
+                |_, _, _| unreachable!(),
+                |oid, ep, free| cleared2.borrow_mut().push((oid, ep, free)),
+            )
+        },
+    );
+    assert_eq!((deferred2.active, stats2.deferred_expired, stats2.abandoned_bytes), (0, 1, 64));
+    assert_eq!(slot_word2.load(SeqCst), natemu_abi::execution::NOP);
+    assert!(!s1::promotion_claim_matches_in(&claims, owner_id, token2, epoch, epoch));
+    assert_eq!(*cleared2.borrow(), [(owner_id, epoch, false)]);
+
+    // Path 3: Peer stuck past SYNCED_STUCK_TICKS (`queued_at` elapsed) -> deferred_expired + token released.
+    let token3 = s1::claim_promotion_in(&claims, &claim_seq, owner_id).unwrap();
+    let mut deferred3 = cache::PromotionDeferred {
+        active: 1,
+        store_epoch: epoch,
+        token: token3,
+        tries: 0,
+        queued_at: 10_000,
+        detached_bytes: 128,
+        owner_id,
+        detached_id: cand_id,
+        branch_word,
+        _pad: 0,
+    };
+    let mut stats3 = cache::PromotionStats::default();
+    let mut cleared3 = Vec::new();
+    let mut clear3 = |oid: u32, ep: u64, free: bool| cleared3.push((oid, ep, free));
+    s1::drain_deferred_promotions_in(
+        &mut deferred3,
+        &mut stats3,
+        &claims,
+        epoch,
+        10_000 + cache::SYNCED_STUCK_TICKS,
+        &mut clear3,
+        |_, _| panic!("must expire before calling try_commit"),
+    );
+    assert_eq!((deferred3.active, stats3.deferred_expired, stats3.abandoned_bytes), (0, 1, 128));
+    assert!(!s1::promotion_claim_matches_in(&claims, owner_id, token3, epoch, epoch));
+    assert_eq!(cleared3, [(owner_id, epoch, false)]);
+    assert_eq!(bytes_used.load(SeqCst), 128);
+    s1::reclaim_promo_store_in(&bytes_used, &claims, &samples);
+    assert_eq!(bytes_used.load(SeqCst), 0);
+}
+
+#[test]
+fn promotion_stale_epoch_matching_low12_bits_and_reused_owner_id() {
+    use cache::store::{PROMO_CLAIMS, PROMO_SAMPLES};
+    use std::sync::atomic::AtomicU32;
+
+    let epoch1 = (1u64 << 12) | 0xabc;
+    let epoch2 = (2u64 << 12) | 0xabc;
+    assert_eq!(epoch1 & 0xfff, epoch2 & 0xfff, "low 12 bits intentionally collide");
+
+    let owner_id = 42u32;
+    let claims: Vec<AtomicU64> = (0..PROMO_CLAIMS).map(|_| AtomicU64::new(0)).collect();
+    let samples: Vec<[AtomicU64; 2]> = (0..PROMO_SAMPLES).map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect();
+    let claim_seq = AtomicU64::new(0);
+    let bytes = AtomicU64::new(0);
+    let direct_links = AtomicU64::new(0);
+
+    let token1 = s1::claim_promotion_in(&claims, &claim_seq, owner_id).unwrap();
+    let mut nom1 = cache::PromotionNomination::default();
+    let mut stats1 = cache::PromotionStats::default();
+    assert!(!s1::record_sample_nomination_in(
+        &samples,
+        owner_id,
+        4,
+        3,
+        epoch1,
+        false,
+        true,
+        0x40_1000,
+        &mut nom1,
+        &mut stats1,
+        &|| epoch1,
+        &|_| false,
+    ));
+
+    // Flush occurs: store_epoch advances from epoch1 -> epoch2 with matching low 12 bits, same owner_id reused!
+    s1::reclaim_promo_store_in(&bytes, &claims, &samples);
+    let token2 = s1::claim_promotion_in(&claims, &claim_seq, owner_id).unwrap();
+
+    // Old release_promotion_in from epoch1 must NOT touch epoch2's claim!
+    s1::release_promotion_in(&claims, token1, epoch2, epoch1);
+    assert!(s1::promotion_claim_matches_in(&claims, owner_id, token2, epoch2, epoch2));
+    assert!(!s1::promotion_claim_matches_in(&claims, owner_id, token1, epoch2, epoch1));
+
+    // Stale sample nomination carrying epoch1 under current epoch2 is rejected (nominated == 0).
+    let mut nom_stale = cache::PromotionNomination::default();
+    let mut stats_stale = cache::PromotionStats::default();
+    assert!(!s1::record_sample_nomination_in(
+        &samples,
+        owner_id,
+        1,
+        3,
+        epoch1,
+        false,
+        true,
+        0x40_1000,
+        &mut nom_stale,
+        &mut stats_stale,
+        &|| epoch2,
+        &|_| false,
+    ));
+    assert_eq!((stats_stale.nominated, nom_stale.valid), (0, 0));
+
+    // Stale commit / drain carrying placed_epoch = epoch1 under current_epoch = epoch2 returns Flushed and never patches!
+    let mut owner: cache::Block = unsafe { std::mem::zeroed() };
+    (owner.code, owner.code_size, owner.rip, owner.context, owner.source_gpa, owner.guest_bytes, owner.page_generations, owner.flags, owner.state) =
+        (0x2000, 64, 0x40_1000, 3, [0x5000, u64::MAX], 8, [1, 0], cache::TIER0 | cache::SLOTTED, cache::BLOCK_READY);
+    let mut cand: cache::Block = unsafe { std::mem::zeroed() };
+    (cand.code, cand.code_size, cand.rip, cand.context, cand.source_gpa, cand.guest_bytes, cand.page_generations, cand.flags, cand.state, cand.stamp) =
+        (0x2100, 64, 0x40_1000, 3, [0x5000, u64::MAX], 8, [1, 0], cache::DETACHED, cache::BLOCK_READY, 100);
+    let slot_word = AtomicU32::new(natemu_abi::execution::NOP);
+    let branch_word = s1::branch_in_reach(0x2000 + 4, 0x2100 + 4).unwrap();
+    let res = s1::try_commit_promotion_in(
+        owner_id,
+        &owner,
+        &cand,
+        true,
+        true,
+        true,
+        true,
+        0,
+        epoch2,
+        epoch1,
+        token1,
+        branch_word,
+        64,
+        slot_word.load(SeqCst),
+        &claims,
+        &direct_links,
+        0,
+        false,
+        &mut stats_stale,
+        |_| 0,
+        |_| false,
+        |_, _, _| panic!("stale low-12-bit epoch must never patch slot"),
+        |_, _, _| panic!("stale epoch must not clear epoch2 nomination"),
+    );
+    assert_eq!(res, s1::PromoCommit::Flushed);
+    assert_eq!(slot_word.load(SeqCst), natemu_abi::execution::NOP);
+    assert!(s1::promotion_claim_matches_in(&claims, owner_id, token2, epoch2, epoch2));
+
+    let mut deferred = cache::PromotionDeferred {
+        active: 1,
+        store_epoch: epoch1,
+        token: token1,
+        tries: 0,
+        queued_at: 100,
+        detached_bytes: 64,
+        owner_id,
+        detached_id: 43,
+        branch_word,
+        _pad: 0,
+    };
+    let mut clear_called = false;
+    s1::drain_deferred_promotions_in(
+        &mut deferred,
+        &mut stats_stale,
+        &claims,
+        epoch2,
+        200,
+        &mut |_, _, _| clear_called = true,
+        |_, _| panic!("stale deferred work across epoch2 must not run"),
+    );
+    assert_eq!((deferred.active, clear_called), (0, false));
+    assert!(s1::promotion_claim_matches_in(&claims, owner_id, token2, epoch2, epoch2));
+}
+
+#[test]
+fn promotion_concurrent_claim_race_and_token_cas_release() {
+    use cache::store::PROMO_CLAIMS;
+    use std::sync::{Arc, Barrier};
+
+    let claims: Arc<Vec<AtomicU64>> =
+        Arc::new((0..PROMO_CLAIMS).map(|_| AtomicU64::new(0)).collect());
+    let seq = Arc::new(AtomicU64::new(0));
+    let owner_id = 123u32;
+    let threads = 4;
+
+    for _round in 0..8 {
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::new();
+        for _ in 0..threads {
+            let c = claims.clone();
+            let s = seq.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let tok = s1::claim_promotion_in(&c, &s, owner_id);
+                if let Some(t) = tok {
+                    // Bogus token release must NEVER clear winner's claim!
+                    s1::release_promotion_in(&c, t ^ (1 << 40), 5, 5);
+                    assert!(s1::promotion_claim_matches_in(&c, owner_id, t, 5, 5));
+                }
+                tok
+            }));
+        }
+        let tokens: Vec<u64> = handles.into_iter().filter_map(|h| h.join().unwrap()).collect();
+        assert_eq!(tokens.len(), 1, "exactly one contender must win claim per round");
+        let winner = tokens[0];
+        assert!(s1::promotion_claim_matches_in(&claims, owner_id, winner, 5, 5));
+        s1::release_promotion_in(&claims, winner, 5, 5);
+        assert!(!s1::promotion_claim_matches_in(&claims, owner_id, winner, 5, 5));
+    }
+}

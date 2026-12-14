@@ -15505,6 +15505,13 @@ mod tests {
         );
     }
 
+    fn rewritten_pic_header() -> u32 {
+        let mut buf = [0u8; 4];
+        let mut links = [exec::LinkPoint { offset: 0, target: 0, word: 0 }; exec::MAX_LINK_POINTS];
+        natemu_abi::pic::rewrite(&mut buf, &[], &mut links, 0, false).expect("header rewrite");
+        u32::from_le_bytes(buf)
+    }
+
     #[test]
     fn promotion_check_links_region_evidence_and_k1_audit() {
         let store = cache::store::Layout::new(2, 2 << 20);
@@ -15585,10 +15592,10 @@ mod tests {
         // Populate NOP slots, SVC words, PIC prologues, and x87 run test words.
         mem.write_record(code_backing(u64::from(a.code) + 4), exec::NOP);
         mem.write_record(code_backing(u64::from(p.code) - 4), natemu_abi::pic::AND_PAGE);
-        mem.write_record(code_backing(u64::from(p.code)), natemu_abi::pic::STORE_BASE);
+        mem.write_record(code_backing(u64::from(p.code)), rewritten_pic_header());
         mem.write_record(code_backing(u64::from(p.code) + 4), exec::NOP);
         mem.write_record(code_backing(u64::from(dp.code) - 4), natemu_abi::pic::AND_PAGE);
-        mem.write_record(code_backing(u64::from(dp.code)), natemu_abi::pic::STORE_BASE);
+        mem.write_record(code_backing(u64::from(dp.code)), rewritten_pic_header());
         mem.write_record(code_backing(u64::from(d.code) + 8), 0xd280_0000u32);
         mem.write_record(code_backing(u64::from(d.code) + 12), b_word(u64::from(d.code) + 12, u.entry_at(0)));
         mem.write_record(code_backing(u64::from(u.code) + 8), 0xd280_0000u32);
@@ -15796,12 +15803,12 @@ mod tests {
         // Populate admitted code/slots/stubs.
         mem.write_record(code_backing(a_slot), b_word(a_slot, d.entry_at(0)));
         mem.write_record(code_backing(u64::from(p.code) - 4), natemu_abi::pic::AND_PAGE);
-        mem.write_record(code_backing(u64::from(p.code)), natemu_abi::pic::STORE_BASE);
+        mem.write_record(code_backing(u64::from(p.code)), rewritten_pic_header());
         mem.write_record(code_backing(p_slot), b_word(p_slot, dp.entry_at(0)));
         mem.write_record(code_backing(u64::from(dp.code) - 4), natemu_abi::pic::AND_PAGE);
-        mem.write_record(code_backing(u64::from(dp.code)), natemu_abi::pic::STORE_BASE);
+        mem.write_record(code_backing(u64::from(dp.code)), rewritten_pic_header());
         mem.write_record(code_backing(u64::from(s_pic.code) - 4), natemu_abi::pic::AND_PAGE);
-        mem.write_record(code_backing(u64::from(s_pic.code)), natemu_abi::pic::STORE_BASE);
+        mem.write_record(code_backing(u64::from(s_pic.code)), rewritten_pic_header());
 
         for (base, first) in [
             (u64::from(d.code), 0xd280_0000u32),
@@ -15997,8 +16004,13 @@ mod tests {
             area.write_record(exec::STAGING_OFFSET, bad);
             assert!(promote_translation(area, &mut compiler, &state, &mut ()).is_err());
         }
-        // Context mismatch declines cleanly without parking or erroring.
+        // Context mismatch declines cleanly (both generic mismatch and CPL3 -> CPL0 shift) without parking or erroring.
         area.write_record(exec::STAGING_OFFSET, exec::PromoteRequest { context: ctx ^ (1 << 8), ..base_req });
+        assert_eq!(promote_translation(area, &mut compiler, &state, &mut ()).unwrap(), exec::REPLY_PROMOTE_DECLINED);
+        state.cpu.cpl = 3;
+        let cpl3_ctx = state.cpu.code_context();
+        state.cpu.cpl = 0;
+        area.write_record(exec::STAGING_OFFSET, exec::PromoteRequest { context: cpl3_ctx, ..base_req });
         assert_eq!(promote_translation(area, &mut compiler, &state, &mut ()).unwrap(), exec::REPLY_PROMOTE_DECLINED);
 
         // Armed breakpoint at req.rip declines cleanly before hitting fexc.
@@ -16019,5 +16031,254 @@ mod tests {
         area.write_record(exec::STAGING_OFFSET, exec::PromoteRequest { context: cpl3_ctx, ..base_req });
         let _ = promote_translation(area, &mut compiler, &state, &mut ());
         assert!(!compiler.runtime_code, "REQUEST_PROMOTE must not inherit stale Control::fetched");
+    }
+
+    #[test]
+    fn promotion_classify_entry_pic_aliases_and_post_nop_after_slot_patch() {
+        let b1 = test_block(
+            0x5555_0010_0120,
+            0x9000,
+            u64::MAX,
+            3,
+            cache::TIER0 | cache::SLOTTED | cache::PIC | cache::GUARDED,
+            [1, 0],
+            cache::BLOCK_READY,
+        );
+        let mut b2 = b1;
+        b2.rip = 0x7777_0020_0120;
+        let dp = test_block(
+            0x5555_0010_0120,
+            0x9000,
+            u64::MAX,
+            3,
+            cache::DETACHED | cache::PIC,
+            [1, 0],
+            cache::BLOCK_READY,
+        );
+
+        let full = cache::CODE_VA + 0x2000 - 4;
+        let code = cache::CODE_VA + 0x2000;
+        let entry = cache::CODE_VA + 0x2000 + u64::from(exec::ENTRY_OFFSET);
+        let stub = full - u64::from(cache::GUARD_LEAD);
+
+        for (alias, alias_rip) in [(&b1, b1.rip), (&b2, b2.rip)] {
+            let run_rip = (alias.rip & !0xfff) | (alias.rip & 0xfff);
+            // Guard stub (before full entry): x0 = alias_rip
+            let g = runtime_cache_s1::classify_entry_in(alias, stub, alias_rip, full, code, entry, run_rip, true)
+                .expect("guard stub classified");
+            assert_eq!((g.rip, g.pic_word, g.in_guard), (alias_rip, None, true));
+
+            // Full PIC entry (`entry - 8`, `AND_PAGE`): pic_word = Some(0)
+            let w0 = runtime_cache_s1::classify_entry_in(alias, full, alias_rip, full, code, entry, run_rip, false)
+                .expect("full PIC entry");
+            assert_eq!((w0.rip, w0.pic_word, w0.in_guard), (alias_rip, Some(0), false));
+            assert_eq!((w0.entry_start, w0.entry_end), (full, entry + 4));
+
+            // `entry - 4` (`STORE_BASE` prologue word): pic_word = Some(1)
+            let w1 = runtime_cache_s1::classify_entry_in(alias, code, alias_rip & !0xfff, full, code, entry, run_rip, false)
+                .expect("prologue word 1");
+            assert_eq!((w1.rip, w1.pic_word, w1.in_guard), (alias_rip, Some(1), false));
+
+            // Slot (`entry`, whether NOP or already patched to B) AND post-NOP (`entry + 4`):
+            // both yield pic_word = Some(2) (`ENTRY_STOPS + 2`) and `running_rip`.
+            for pc in [entry, entry + 4] {
+                let w2 = runtime_cache_s1::classify_entry_in(alias, pc, 0xdead_beef, full, code, entry, run_rip, false)
+                    .expect("slot and post-NOP entry+4 stay classified on SLOTTED PIC owner");
+                assert_eq!((w2.rip, w2.pic_word, w2.in_guard), (run_rip, Some(2), false));
+                assert_eq!((w2.entry_start, w2.entry_end), (full, entry + 4));
+            }
+            assert!(runtime_cache_s1::classify_entry_in(alias, entry + 8, 0, full, code, entry, run_rip, false).is_none());
+        }
+
+        // Detached PIC entry: `entry` is valid (`pic_word = Some(2)`), whereas `entry + 4` and prologue are NOT entry!
+        let d_code = cache::CODE_VA + 0x3000;
+        let d_entry = d_code + u64::from(exec::ENTRY_OFFSET);
+        let d_hit = runtime_cache_s1::classify_entry_in(&dp, d_entry, 0, d_entry, d_code, d_entry, dp.rip, false)
+            .expect("detached entry");
+        assert_eq!((d_hit.rip, d_hit.pic_word, d_hit.entry_start, d_hit.entry_end), (dp.rip, Some(2), d_entry, d_entry));
+        assert!(runtime_cache_s1::classify_entry_in(&dp, d_entry + 4, 0, d_entry, d_code, d_entry, dp.rip, false).is_none());
+    }
+
+    #[test]
+    fn promotion_sampling_exclusions_step_tail_guard_and_pic_prologue() {
+        use runtime_cache_s1::{NominationGate, nomination_gate_in};
+
+        let mut owner = test_block(
+            0x5555_0010_0120,
+            0x9000,
+            u64::MAX,
+            3,
+            cache::TIER0 | cache::SLOTTED | cache::PIC | cache::GUARDED,
+            [1, 0],
+            cache::BLOCK_READY,
+        );
+        owner.code = 0x2000;
+        owner.code_size = 64;
+        owner.guest_bytes = 8;
+        let entry = cache::CODE_VA + 0x2000 + u64::from(exec::ENTRY_OFFSET);
+        let full = cache::CODE_VA + 0x2000 - 4;
+        let stub = full - u64::from(cache::GUARD_LEAD);
+
+        // Excluded: promotion off/slot (< PROMOTION_IDENTICAL), dispatch PC, probe PC, no block.
+        assert_eq!(
+            nomination_gate_in(cache::store::PROMOTION_SLOT, false, false, Some(&owner), Some(7), entry, entry, owner.rip, true, exec::NOP),
+            NominationGate::Excluded
+        );
+        assert_eq!(
+            nomination_gate_in(cache::store::PROMOTION_FEXC, true, false, Some(&owner), Some(7), entry, entry, owner.rip, true, exec::NOP),
+            NominationGate::Excluded
+        );
+        assert_eq!(
+            nomination_gate_in(cache::store::PROMOTION_FEXC, false, true, Some(&owner), Some(7), entry, entry, owner.rip, true, exec::NOP),
+            NominationGate::Excluded
+        );
+        assert_eq!(
+            nomination_gate_in(cache::store::PROMOTION_FEXC, false, false, None, None, entry, entry, owner.rip, true, exec::NOP),
+            NominationGate::Excluded
+        );
+
+        // Excluded: STEP and TAIL_FLAG private blocks.
+        let step_blk = cache::Block { flags: owner.flags | cache::STEP, ..owner };
+        let tail_blk = cache::Block { flags: owner.flags | cache::TAIL_FLAG, ..owner };
+        assert_eq!(
+            nomination_gate_in(cache::store::PROMOTION_FEXC, false, false, Some(&step_blk), Some(7), entry, entry, owner.rip, true, exec::NOP),
+            NominationGate::Excluded
+        );
+        assert_eq!(
+            nomination_gate_in(cache::store::PROMOTION_FEXC, false, false, Some(&tail_blk), Some(7), entry, entry, owner.rip, true, exec::NOP),
+            NominationGate::Excluded
+        );
+
+        // Excluded: guard stub (`elr < entry`) and PIC prologues (`entry - 8`, `entry - 4`, stale PAGE_BASE).
+        for pre_pc in [stub, stub + 4, full, full + 4] {
+            assert_eq!(
+                nomination_gate_in(cache::store::PROMOTION_FEXC, false, false, Some(&owner), Some(7), pre_pc, entry, 0xdead_0120, true, exec::NOP),
+                NominationGate::Excluded
+            );
+        }
+
+        // Detached block hits count DetachedHit, never nominate.
+        let det_blk = cache::Block { flags: cache::DETACHED | cache::PIC, ..owner };
+        assert_eq!(
+            nomination_gate_in(cache::store::PROMOTION_FEXC, false, false, Some(&det_blk), Some(7), entry, entry, owner.rip, true, 0xd503_201f),
+            NominationGate::DetachedHit
+        );
+
+        // Already patched owner slot (`slot_word != NOP`) is excluded.
+        assert_eq!(
+            nomination_gate_in(cache::store::PROMOTION_FEXC, false, false, Some(&owner), Some(7), entry, entry, owner.rip, true, 0x1400_0001),
+            NominationGate::Excluded
+        );
+
+        // Eligible at `entry` or `entry + 4` with `running_rip` sharing low 12 bits!
+        assert_eq!(
+            nomination_gate_in(cache::store::PROMOTION_FEXC, false, false, Some(&owner), Some(7), entry + 4, entry, 0x7777_0020_0120, true, exec::NOP),
+            NominationGate::Eligible { owner_id: 7, rip: 0x7777_0020_0120, context: 3, is_pic: true }
+        );
+    }
+
+    #[test]
+    fn promotion_preflight_refusal_preserves_cursors_and_post_commit_retains_bytes() {
+        use cache::store::{PROMO_CLAIMS, PROMO_SAMPLES};
+        use runtime_cache_s1::{DetachedPreflightInput, DetachedRefuse, preflight_detached_in};
+
+        let mut ctl: cache::Control = unsafe { core::mem::zeroed() };
+        ctl.store_code_chunk = 2;
+        ctl.store_code_used = 0x10_1000;
+        ctl.store_code_end = 0x10_2000;
+        ctl.store_rec_used = 0x2000;
+        ctl.store_rec_end = 0x4000;
+        ctl.store_seg = cache::SegFill { hot_used: 128, hot_end: 512, seg_end: 4096, ..Default::default() };
+        ctl.full = [3, 4, 5];
+        ctl.reset_cause = 9;
+        let snap = (ctl.store_code_used, ctl.store_rec_used, ctl.store_seg, ctl.full, ctl.reset_cause);
+
+        let base = DetachedPreflightInput {
+            code_chunk_owned: true,
+            chunk_records_count: 1,
+            seg: ctl.store_seg,
+            store_code_used: ctl.store_code_used,
+            store_code_end: ctl.store_code_end,
+            store_rec_used: ctl.store_rec_used,
+            store_rec_end: ctl.store_rec_end,
+            owner_slot_at: 0x10_0400,
+            code_size: 128,
+            rec_bytes: 128,
+            is_pic: false,
+            check_block_at: true,
+            oracle_ids_used: 4,
+            promo_bytes_used: 0,
+            promo_budget_bytes: 512,
+        };
+        for bad in [
+            DetachedPreflightInput { code_chunk_owned: false, ..base },
+            DetachedPreflightInput { oracle_ids_used: cache::ORACLE_MAX as u32, check_block_at: true, ..base },
+            DetachedPreflightInput { promo_budget_bytes: 64, ..base },
+            DetachedPreflightInput { owner_slot_at: base.store_code_used + (1 << 28), ..base },
+        ] {
+            assert!(matches!(
+                preflight_detached_in(bad),
+                Err(DetachedRefuse::PlacementExcluded
+                    | DetachedRefuse::OracleExhausted
+                    | DetachedRefuse::BudgetExhausted
+                    | DetachedRefuse::BranchOutOfReach)
+            ));
+            assert_eq!(
+                (ctl.store_code_used, ctl.store_rec_used, ctl.store_seg, ctl.full, ctl.reset_cause),
+                snap,
+                "failed preflight must leave cursors and full/reset_cause untouched"
+            );
+        }
+
+        // Reserve budget + commit refusal after commit (Abandon via armed != 0):
+        // byte charge remains in PromoStore::bytes (`abandoned_bytes` accounted) until `reclaim_promo_store_in`.
+        let claims: Vec<AtomicU64> = (0..PROMO_CLAIMS).map(|_| AtomicU64::new(0)).collect();
+        let samples: Vec<[AtomicU64; 2]> = (0..PROMO_SAMPLES).map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect();
+        let seq = AtomicU64::new(0);
+        let bytes_counter = AtomicU64::new(0);
+        let direct_links = AtomicU64::new(0);
+        let budget = 256u64;
+
+        let tok = runtime_cache_s1::claim_promotion_in(&claims, &seq, 5).unwrap();
+        assert!(runtime_cache_s1::try_reserve_promotion_budget_in(&bytes_counter, budget, 192));
+        let mut owner = test_block(0x1000, 0x1000, u64::MAX, 3, cache::TIER0 | cache::SLOTTED, [1, 0], cache::BLOCK_READY);
+        (owner.code, owner.code_size, owner.guest_bytes) = (0x2000, 64, 8);
+        let mut cand = test_block(0x1000, 0x1000, u64::MAX, 3, cache::DETACHED, [1, 0], cache::BLOCK_READY);
+        (cand.code, cand.code_size, cand.guest_bytes, cand.stamp) = (0x2100, 64, 8, 1);
+        let branch = runtime_cache_s1::branch_in_reach(0x2000 + 4, 0x2100 + 4).unwrap();
+        let mut stats = cache::PromotionStats::default();
+        let res = runtime_cache_s1::try_commit_promotion_in(
+            5,
+            &owner,
+            &cand,
+            true,
+            true,
+            true,
+            true,
+            0,
+            1,
+            1,
+            tok,
+            branch,
+            192,
+            exec::NOP,
+            &claims,
+            &direct_links,
+            1, // armed != 0 forces Abandon after commit!
+            false,
+            &mut stats,
+            |_| 0,
+            |_| false,
+            |_, _, _| unreachable!(),
+            |_, _, _| {},
+        );
+        assert_eq!(res, runtime_cache_s1::PromoCommit::Abandon);
+        assert_eq!(stats.abandoned_bytes, 192);
+        assert_eq!(bytes_counter.load(SeqCst), 192, "abandoned bytes remain charged until flush/reclaim");
+        assert!(!runtime_cache_s1::try_reserve_promotion_budget_in(&bytes_counter, budget, 128), "retained charge blocks new reserve beyond budget");
+
+        runtime_cache_s1::reclaim_promo_store_in(&bytes_counter, &claims, &samples);
+        assert_eq!(bytes_counter.load(SeqCst), 0);
+        assert!(runtime_cache_s1::try_reserve_promotion_budget_in(&bytes_counter, budget, 128));
     }
 }

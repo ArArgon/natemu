@@ -5986,54 +5986,22 @@ fn in_stub(b: &Block, elr: u64) -> bool {
     let stub = cache::block_guard_entry(b);
     b.flags & cache::GUARDED != 0 && elr >= stub && elr < stub + u64::from(natemu_abi::execution::cache::GUARD_LEAD)
 }
-#[derive(Clone, Copy)]
-struct EntryClass {
-    rip: u64,
-    pic_word: Option<usize>,
-    in_guard: bool,
-    entry_start: u64,
-    entry_end: u64,
-}
+type EntryClass = crate::cache_s1::EntryClass;
 
 /// Shared entry classification for `entered_rip` and `doorbell`:
 /// recognizes `entry + 4` only on a `SLOTTED` public record (`!DETACHED`), regardless of whether the
 /// slot is currently `NOP` or `B`, using `running_rip` and PIC body bucket `ENTRY_STOPS + 2`.
 fn classify_entry(frame: &NativeFrame, b: &Block, elr: u64) -> Option<EntryClass> {
-    let full = cache::block_full_entry(b);
-    let code = cache::block_code_va(b);
-    let entry = cache::block_entry(b);
-    let pic_public = b.flags & (cache::PIC | cache::DETACHED) == cache::PIC;
-    let slotted_public = b.flags & (cache::SLOTTED | cache::DETACHED) == cache::SLOTTED;
-    let entry_start = if pic_public { full } else { entry };
-    let entry_end = if slotted_public { entry + 4 } else { entry };
-    if in_stub(b, elr) {
-        let rip = if b.flags & cache::PIC != 0 { frame.x[0] } else { b.rip };
-        return Some(EntryClass { rip, pic_word: None, in_guard: true, entry_start, entry_end });
-    }
-    if pic_public && elr == full {
-        return Some(EntryClass {
-            rip: frame.x[0],
-            pic_word: Some(0),
-            in_guard: false,
-            entry_start,
-            entry_end,
-        });
-    }
-    if pic_public && elr == code {
-        return Some(EntryClass {
-            rip: frame.x[0] & !0xfff | b.rip & 0xfff,
-            pic_word: Some(1),
-            in_guard: false,
-            entry_start,
-            entry_end,
-        });
-    }
-    if elr == entry || (slotted_public && elr == entry + 4) {
-        let rip = if b.flags & cache::PIC != 0 { cache::running_rip(b) } else { b.rip };
-        let pic_word = (b.flags & cache::PIC != 0).then_some(2);
-        return Some(EntryClass { rip, pic_word, in_guard: false, entry_start, entry_end });
-    }
-    None
+    crate::cache_s1::classify_entry_in(
+        b,
+        elr,
+        frame.x[0],
+        cache::block_full_entry(b),
+        cache::block_code_va(b),
+        cache::block_entry(b),
+        cache::running_rip(b),
+        in_stub(b, elr),
+    )
 }
 
 /// Target guest RIP for an entry stop at `elr` in `b`, plus the PIC entry slot index (`0..=2`) if `b` is shared.

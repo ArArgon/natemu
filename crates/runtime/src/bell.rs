@@ -6,7 +6,6 @@ compile_error!("`profile` and `pcid-study` both use the study part of the lookup
 
 use crate::cache;
 use natemu_abi::NativeFrame;
-use natemu_abi::execution::cache::{DETACHED, PIC, STEP, TAIL_FLAG, store};
 
 /// The GIC CPU interface's registers (enabled at start).
 pub struct Gic;
@@ -211,41 +210,44 @@ pub fn is(intid: u64) -> bool {
 }
 
 fn nominate_sample(elr: u64) -> bool {
-    if cache::control().promotion < store::PROMOTION_IDENTICAL
-        || cache::is_dispatch_pc(elr)
-        || natemu_abi::execution::probe::at(cache::head_pc(elr)).is_some()
-    {
-        return false;
-    }
-    let Some(b) = cache::block_at(elr) else {
-        return false;
+    let b = cache::block_at(elr);
+    let owner_id = b.and_then(cache::try_id_of);
+    let (block_entry, running_rip, gens_live, slot_word) = match b {
+        Some(blk) => (
+            cache::block_entry(blk),
+            cache::running_rip(blk),
+            cache::gens_live(blk),
+            if blk.code_size >= natemu_abi::execution::ENTRY_OFFSET + 4 {
+                cache::word(u64::from(blk.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET))
+            } else {
+                0
+            },
+        ),
+        None => (0, 0, false, 0),
     };
-    if b.flags & (STEP | TAIL_FLAG) != 0 {
-        return false;
+    match crate::cache_s1::nomination_gate_in(
+        cache::control().promotion,
+        cache::is_dispatch_pc(elr),
+        natemu_abi::execution::probe::at(cache::head_pc(elr)).is_some(),
+        b,
+        owner_id,
+        elr,
+        block_entry,
+        running_rip,
+        gens_live,
+        slot_word,
+    ) {
+        crate::cache_s1::NominationGate::DetachedHit => {
+            cache::control().promotion_stats.detached_samples += 1;
+            false
+        }
+        crate::cache_s1::NominationGate::Excluded => false,
+        crate::cache_s1::NominationGate::Eligible { owner_id, rip, context, is_pic } => {
+            let can_nominate = cache::can_reach_owner_from_current_chunk(b.unwrap());
+            let epoch = cache::store_epoch();
+            cache::record_sample_nomination(owner_id, epoch, rip, context, is_pic, can_nominate)
+        }
     }
-    let Some(owner_id) = cache::try_id_of(b) else {
-        return false;
-    };
-    if elr < cache::block_entry(b) {
-        return false;
-    }
-    if b.flags & DETACHED != 0 {
-        cache::control().promotion_stats.detached_samples += 1;
-        return false;
-    }
-    if cache::eligible_slotted_owner_id(b) != Some(owner_id) {
-        return false;
-    }
-    let is_pic = b.flags & PIC != 0;
-    let rip = if is_pic { cache::running_rip(b) } else { b.rip };
-    if rip >> 12 != rip.wrapping_add(u64::from(b.guest_bytes) - 1) >> 12
-        || (is_pic && ((rip ^ b.rip) & ((1 << 63) | 0xfff)) != 0)
-    {
-        return false;
-    }
-    let can_nominate = cache::can_reach_owner_from_current_chunk(b);
-    let epoch = cache::store_epoch();
-    cache::record_sample_nomination(owner_id, epoch, rip, b.context, is_pic, can_nominate)
 }
 
 /// Handles one sample bell interrupt at `elr`/`t0`: records profile sample (if `profile` build) and updates promotion

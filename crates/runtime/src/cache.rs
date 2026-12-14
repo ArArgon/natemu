@@ -5856,14 +5856,11 @@ pub(crate) fn reclaim_store_stopped(preclaim: u8) {
         AtomicU64::from_ptr(&raw mut (*h).l2_live).store(0, SeqCst);
         AtomicU64::from_ptr(&raw mut (*h).direct_links).store(0, SeqCst);
         let ps = promo_store();
-        AtomicU64::from_ptr(&raw mut (*ps).bytes).store(0, core::sync::atomic::Ordering::Relaxed);
-        for slot in &mut (*ps).claims {
-            AtomicU64::from_ptr(slot).store(0, core::sync::atomic::Ordering::Relaxed);
-        }
-        for s in &mut (*ps).samples {
-            AtomicU64::from_ptr(&raw mut s.epoch).store(0, core::sync::atomic::Ordering::Relaxed);
-            AtomicU64::from_ptr(&raw mut s.packed).store(0, core::sync::atomic::Ordering::Relaxed);
-        }
+        let (bytes, claims) = (
+            AtomicU64::from_ptr(&raw mut (*ps).bytes),
+            core::slice::from_raw_parts((&raw mut (*ps).claims).cast::<AtomicU64>(), store::PROMO_CLAIMS),
+        );
+        crate::cache_s1::reclaim_promo_store_in(bytes, claims, promo_samples_slice());
         core::sync::atomic::fence(SeqCst);
         // D10: the VM-wide slot numbers go with the blocks that encode them.
         for slot in vm_slots() {
@@ -6804,15 +6801,7 @@ pub fn drain() -> u64 {
     crate::cache_s1::drain_pending_with_rollover(pending, wrapped)
 }
 
-/// Outcome of attempting to commit a detached promotion slot branch ([`try_commit_promotion`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PromoCommit {
-    Installed,
-    Deferred,
-    Race,
-    Abandon,
-    Flushed,
-}
+pub use crate::cache_s1::PromoCommit;
 
 /// Outcome of detached placement preflight and commit ([`place_detached`]).
 #[allow(dead_code)]
@@ -6830,60 +6819,37 @@ pub enum DetachedOutcome {
     Flushed,
 }
 
+fn promo_claims_slice() -> &'static [AtomicU64] {
+    let ps = promo_store();
+    // SAFETY: `PromotionStore::claims` is `[u64; PROMO_CLAIMS]`, layout-identical to `[AtomicU64]`.
+    unsafe {
+        core::slice::from_raw_parts((&raw mut (*ps).claims).cast::<AtomicU64>(), store::PROMO_CLAIMS)
+    }
+}
+
 /// Claims the shared promotion hash bucket for public record `owner_id` (`0` -> unique non-zero token).
 /// Declines (`None`) on any bucket collision without overwriting an active claim.
 #[allow(dead_code)]
 pub fn claim_promotion(owner_id: u32) -> Option<u64> {
     let ps = promo_store();
-    let slot = store::promo_claim_slot(owner_id);
-    unsafe {
-        let seq = AtomicU64::from_ptr(&raw mut (*ps).claim_seq)
-            .fetch_add(1, SeqCst)
-            .wrapping_add(1);
-        let token = store::promo_claim_token(seq, owner_id);
-        AtomicU64::from_ptr(&raw mut (*ps).claims[slot])
-            .compare_exchange(0, token, SeqCst, SeqCst)
-            .ok()
-            .map(|_| token)
-    }
+    let seq = unsafe { AtomicU64::from_ptr(&raw mut (*ps).claim_seq) };
+    crate::cache_s1::claim_promotion_in(promo_claims_slice(), seq, owner_id)
 }
 
 /// Releases `token` by compare-and-swap only when the current store epoch matches `expected_epoch`.
 pub fn release_promotion(token: u64, expected_epoch: u64) {
-    if token == 0 || store_epoch() != expected_epoch {
-        return;
-    }
-    let owner_id = (token & ((1u64 << natemu_abi::shared::RECORD_BITS) - 1)) as u32;
-    let slot = store::promo_claim_slot(owner_id);
-    let ps = promo_store();
-    unsafe {
-        let _ = AtomicU64::from_ptr(&raw mut (*ps).claims[slot])
-            .compare_exchange(token, 0, SeqCst, SeqCst);
-    }
+    crate::cache_s1::release_promotion_in(promo_claims_slice(), token, store_epoch(), expected_epoch);
 }
 
 /// Checks whether `owner` is a live, ready, unpatched `SLOTTED | TIER0` record eligible for detached promotion.
 pub fn eligible_slotted_owner_id(owner: &Block) -> Option<u32> {
     let id = try_id_of(owner)?;
-    if is_dead(owner)
-        || state_acquire(owner) & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
-        || owner.flags
-            & (SLOTTED | TIER0 | DETACHED | INSTANCE | SYSTEM | STEP | TAIL_FLAG | STI_FIRST | area::INTERPRETED)
-            != SLOTTED | TIER0
-        || owner.hot_size != 0
-        || owner.spec != 0
-        || owner.source_gpa[0] == u64::MAX
-        || owner.source_gpa[1] != u64::MAX
-        || bits32(owner.context)
-        || owner.code_size < natemu_abi::execution::ENTRY_OFFSET + 4
-        || owner.guest_bytes == 0
-        || owner.rip >> 12 != owner.rip.wrapping_add(u64::from(owner.guest_bytes) - 1) >> 12
-        || word(u64::from(owner.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET))
-            != natemu_abi::execution::NOP
-    {
-        return None;
-    }
-    Some(id)
+    let slot_word = if owner.code_size >= natemu_abi::execution::ENTRY_OFFSET + 4 {
+        word(u64::from(owner.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET))
+    } else {
+        0
+    };
+    crate::cache_s1::eligible_slotted_owner_in(owner, Some(id), gens_live(owner), slot_word)
 }
 
 /// Non-speculatively finds an eligible, ready, unpatched `SLOTTED | TIER0` owner for `(rip, context, gpa0)` in the store.
@@ -7053,29 +7019,20 @@ pub fn promo_store_bytes() -> u64 {
 }
 
 fn promotion_claim_matches(owner_id: u32, token: u64, expected_epoch: u64) -> bool {
-    if token == 0 || store_epoch() != expected_epoch {
-        return false;
-    }
-    let slot = store::promo_claim_slot(owner_id);
-    let ps = promo_store();
-    unsafe { AtomicU64::from_ptr(&raw mut (*ps).claims[slot]).load(SeqCst) == token }
+    crate::cache_s1::promotion_claim_matches_in(
+        promo_claims_slice(),
+        owner_id,
+        token,
+        store_epoch(),
+        expected_epoch,
+    )
 }
 
 #[allow(dead_code)]
 fn try_reserve_promotion_budget(bytes: u64) -> bool {
-    let budget = control().promotion_budget_bytes;
     let ps = promo_store();
     let counter = unsafe { AtomicU64::from_ptr(&raw mut (*ps).bytes) };
-    let mut cur = counter.load(SeqCst);
-    loop {
-        let Some(next) = cur.checked_add(bytes).filter(|&n| n <= budget) else {
-            return false;
-        };
-        match counter.compare_exchange(cur, next, SeqCst, SeqCst) {
-            Ok(_) => return true,
-            Err(now) => cur = now,
-        }
-    }
+    crate::cache_s1::try_reserve_promotion_budget_in(counter, control().promotion_budget_bytes, bytes)
 }
 
 fn chunk_preflight_snapshot() -> (bool, usize, u32, u64) {
@@ -7431,91 +7388,51 @@ pub fn try_commit_promotion(
     branch_word: u32,
     detached_bytes: u64,
 ) -> PromoCommit {
-    if store_epoch() != placed_epoch {
-        return PromoCommit::Flushed;
-    }
     let owner = block_by_id(owner_id);
     let cand = block_by_id(detached_id);
-    let owner_live = !is_dead(owner)
-        && state_acquire(owner) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
-        && gens_live(owner)
-        && owner.source_gpa.iter().all(|&g| g == u64::MAX || marked(g));
-    let cand_live = !is_dead(cand)
-        && state_acquire(cand) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
-        && gens_live(cand)
-        && cand.source_gpa.iter().all(|&g| g == u64::MAX || marked(g))
-        && cand.stamp != 0;
-    let cand_entry = u64::from(cand.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET);
-    if !owner_live
-        || !cand_live
-        || gen_wrapped() != 0
-        || !promotion_claim_matches(owner_id, token, placed_epoch)
-        || !crate::cache_s1::detached_target_matches(
-            owner,
-            cand,
-            cand_entry,
-            0,
-            true,
-        )
-    {
-        control().promotion_stats.revalidation_failed += 1;
-        control().promotion_stats.abandoned_bytes += detached_bytes;
-        release_promotion(token, placed_epoch);
-        clear_sample_nomination(owner_id, placed_epoch, false);
-        return PromoCommit::Abandon;
-    }
+    let owner_pages_marked = owner.source_gpa.iter().all(|&g| g == u64::MAX || marked(g));
+    let cand_pages_marked = cand.source_gpa.iter().all(|&g| g == u64::MAX || marked(g));
     let owner_slot_at = u64::from(owner.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET);
-    if word(owner_slot_at) != natemu_abi::execution::NOP {
-        control().promotion_stats.races += 1;
-        control().promotion_stats.abandoned_bytes += detached_bytes;
-        release_promotion(token, placed_epoch);
-        clear_sample_nomination(owner_id, placed_epoch, false);
-        return PromoCommit::Race;
-    }
-    if crate::cache_s1::branch_in_reach(owner_slot_at, cand_entry) != Some(branch_word) {
-        control().promotion_stats.branch_out_of_reach += 1;
-        control().promotion_stats.abandoned_bytes += detached_bytes;
-        release_promotion(token, placed_epoch);
-        return PromoCommit::Abandon;
-    }
-    // Same direct-link ordering: raise `direct_links` (`SeqCst`) before reading `armed` and published limits.
-    unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) }.fetch_add(1, SeqCst);
+    let owner_slot_word = if owner.code_size >= natemu_abi::execution::ENTRY_OFFSET + 4 {
+        word(owner_slot_at)
+    } else {
+        0
+    };
+    let direct_links = unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) };
     let armed = armed_count().load(SeqCst);
     let limit_held = if cand.flags & PIC != 0 {
         any_limit()
     } else {
         limited(cand.rip, cand.guest_bytes)
     };
-    if armed != 0 || limit_held {
-        control().promotion_stats.revalidation_failed += 1;
-        control().promotion_stats.abandoned_bytes += detached_bytes;
-        release_promotion(token, placed_epoch);
-        clear_sample_nomination(owner_id, placed_epoch, false);
-        return PromoCommit::Abandon;
-    }
-    let waits = behind(cand.stamp);
-    if waits != 0 {
-        if nudge_behind(waits) {
-            control().promotion_stats.revalidation_failed += 1;
-            control().promotion_stats.abandoned_bytes += detached_bytes;
-            release_promotion(token, placed_epoch);
-            clear_sample_nomination(owner_id, placed_epoch, false);
-            return PromoCommit::Abandon;
-        }
-        return PromoCommit::Deferred;
-    }
-    if patch_word(owner_slot_at, natemu_abi::execution::NOP, branch_word) {
-        control().promotion_stats.installed += 1;
-        release_promotion(token, placed_epoch);
-        clear_sample_nomination(owner_id, placed_epoch, true);
-        PromoCommit::Installed
-    } else {
-        control().promotion_stats.races += 1;
-        control().promotion_stats.abandoned_bytes += detached_bytes;
-        release_promotion(token, placed_epoch);
-        clear_sample_nomination(owner_id, placed_epoch, false);
-        PromoCommit::Race
-    }
+    let mut stats = control().promotion_stats;
+    let res = crate::cache_s1::try_commit_promotion_in(
+        owner_id,
+        owner,
+        cand,
+        gens_live(owner),
+        gens_live(cand),
+        owner_pages_marked,
+        cand_pages_marked,
+        gen_wrapped(),
+        store_epoch(),
+        placed_epoch,
+        token,
+        branch_word,
+        detached_bytes,
+        owner_slot_word,
+        promo_claims_slice(),
+        direct_links,
+        armed,
+        limit_held,
+        &mut stats,
+        behind,
+        nudge_behind,
+        patch_word,
+        clear_sample_nomination,
+    );
+    control().promotion_stats = stats;
+    res
 }
 
 /// Attempts handover or queues the single per-vCPU deferred promotion install awaiting peer sync.
@@ -7528,90 +7445,76 @@ pub fn install_or_defer_promotion(
     branch_word: u32,
     detached_bytes: u64,
 ) -> PromoCommit {
-    control().promotion_stats.attempts += 1;
-    let res = try_commit_promotion(
+    let c = control();
+    let (mut deferred, mut stats) = (c.promotion_deferred, c.promotion_stats);
+    let epoch = store_epoch();
+    let now = stamp_now();
+    let claims = promo_claims_slice();
+    let res = crate::cache_s1::install_or_defer_promotion_in(
+        &mut deferred,
+        &mut stats,
+        claims,
+        epoch,
+        now,
         owner_id,
         detached_id,
         placed_epoch,
         token,
         branch_word,
         detached_bytes,
+        &mut clear_sample_nomination,
+        |s| {
+            control().promotion_stats = *s;
+            let r = try_commit_promotion(
+                owner_id,
+                detached_id,
+                placed_epoch,
+                token,
+                branch_word,
+                detached_bytes,
+            );
+            *s = control().promotion_stats;
+            r
+        },
     );
-    if res == PromoCommit::Deferred {
-        let old = {
-            let c = control();
-            if c.promotion_deferred.active != 0 && c.promotion_deferred.store_epoch == store_epoch() {
-                c.promotion_stats.abandoned_bytes += c.promotion_deferred.detached_bytes;
-                Some((
-                    c.promotion_deferred.owner_id,
-                    c.promotion_deferred.store_epoch,
-                    c.promotion_deferred.token,
-                ))
-            } else {
-                None
-            }
-        };
-        if let Some((old_owner, old_epoch, old_token)) = old {
-            release_promotion(old_token, old_epoch);
-            clear_sample_nomination(old_owner, old_epoch, false);
-        }
-        let c = control();
-        c.promotion_deferred = area::PromotionDeferred {
-            active: 1,
-            store_epoch: placed_epoch,
-            token,
-            tries: 0,
-            queued_at: stamp_now(),
-            detached_bytes,
-            owner_id,
-            detached_id,
-            branch_word,
-            _pad: 0,
-        };
-        c.promotion_stats.deferred_queued += 1;
-    }
+    let c = control();
+    c.promotion_deferred = deferred;
+    c.promotion_stats = stats;
     res
 }
 
 /// Retries a queued per-vCPU deferred promotion at slow boundaries, bounded by `LINK_QUEUE_TRIES` and expiry.
 pub fn drain_deferred_promotions() {
-    let d = control().promotion_deferred;
-    if d.active == 0 {
+    let c = control();
+    let (mut deferred, mut stats) = (c.promotion_deferred, c.promotion_stats);
+    if deferred.active == 0 {
         return;
     }
-    control().promotion_deferred.active = 0;
-    if d.store_epoch != store_epoch() {
-        return;
-    }
-    if d.tries >= area::LINK_QUEUE_TRIES || stamp_now().wrapping_sub(d.queued_at) >= area::SYNCED_STUCK_TICKS {
-        let c = control();
-        c.promotion_stats.deferred_expired += 1;
-        c.promotion_stats.abandoned_bytes += d.detached_bytes;
-        release_promotion(d.token, d.store_epoch);
-        clear_sample_nomination(d.owner_id, d.store_epoch, false);
-        return;
-    }
-    if let PromoCommit::Deferred = try_commit_promotion(
-        d.owner_id,
-        d.detached_id,
-        d.store_epoch,
-        d.token,
-        d.branch_word,
-        d.detached_bytes,
-    ) {
-        let next_tries = d.tries + 1;
-        if next_tries < area::LINK_QUEUE_TRIES && stamp_now().wrapping_sub(d.queued_at) < area::SYNCED_STUCK_TICKS {
-            control().promotion_deferred = area::PromotionDeferred {
-                active: 1,
-                tries: next_tries,
-                ..d
-            };
-        } else {
-            let c = control();
-            c.promotion_stats.deferred_expired += 1;
-            c.promotion_stats.abandoned_bytes += d.detached_bytes;
-            release_promotion(d.token, d.store_epoch);
-            clear_sample_nomination(d.owner_id, d.store_epoch, false);
-        }
-    }
+    let epoch = store_epoch();
+    let now = stamp_now();
+    let claims = promo_claims_slice();
+    crate::cache_s1::drain_deferred_promotions_in(
+        &mut deferred,
+        &mut stats,
+        claims,
+        epoch,
+        now,
+        &mut clear_sample_nomination,
+        |d, s| {
+            control().promotion_stats = *s;
+            let r = try_commit_promotion(
+                d.owner_id,
+                d.detached_id,
+                d.store_epoch,
+                d.token,
+                d.branch_word,
+                d.detached_bytes,
+            );
+            *s = control().promotion_stats;
+            r
+        },
+    );
+    let c = control();
+    c.promotion_deferred = deferred;
+    c.promotion_stats = stats;
 }

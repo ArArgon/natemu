@@ -1172,4 +1172,104 @@ mod tests {
         assert_eq!(hash(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(hash(b"a"), 0xaf63_dc4c_8601_ec8c);
     }
+
+    #[test]
+    fn sample_v3_detached_record_and_bell_irq_coalescing() {
+        struct DetachedPlaces;
+        impl Places for DetachedPlaces {
+            fn block(&self, pc: u64) -> Option<BlockView> {
+                (pc == BLOCK_PC + 8).then_some(BlockView {
+                    rip: 0x40_1000,
+                    context: 0x13,
+                    frame: 0x22_0000,
+                    offset: 8,
+                    id: 91,
+                    class: CLASS_FEXC,
+                    detached: true,
+                    hot: true,
+                    step: false,
+                    dead: false,
+                })
+            }
+            fn slot_context(&self, _: usize) -> u64 {
+                NO_CONTEXT
+            }
+            fn target(&self, _: u64, _: u64) -> Option<u64> {
+                None
+            }
+            fn read(&self, _: u64, _: &mut [u8; BEFORE]) -> bool {
+                false
+            }
+            fn store_epoch(&self) -> u64 {
+                0x1_0005
+            }
+        }
+        let st = stretches(&[(100, 200)]);
+        let s = record(150, &st, 150, 4, BLOCK_PC + 8, 0, 0, &DetachedPlaces);
+        let decoded = Sample::decode(s.encode());
+        assert_eq!(decoded.place, BLOCK);
+        assert_eq!(decoded.code_class, CLASS_FEXC);
+        assert_eq!(decoded.detached, 1);
+        assert_eq!(decoded.block_id, 91);
+        assert_eq!(decoded.store_epoch, 0x1_0005);
+        let v2 = Sample::decode_v2([150, 0x40_1000, 0x13, (2 << 24) | 8]);
+        assert_eq!((v2.block_id, v2.code_class, v2.detached, v2.store_epoch), (0, 0, 0, 0));
+
+        struct MockGic {
+            pending: std::collections::VecDeque<u64>,
+            ended: Vec<u64>,
+        }
+        impl Gic for MockGic {
+            fn signalled(&mut self) -> bool {
+                !self.pending.is_empty()
+            }
+            fn acknowledge(&mut self) -> u64 {
+                self.pending.pop_front().unwrap_or(1023)
+            }
+            fn end(&mut self, intid: u64) {
+                self.ended.push(intid);
+            }
+        }
+        struct MockBells {
+            bell: u64,
+            held: Option<u64>,
+            waits: u64,
+        }
+        impl Bells for MockBells {
+            fn bell(&self) -> u64 {
+                self.bell
+            }
+            fn held(&mut self) -> Option<u64> {
+                self.held.take()
+            }
+            fn hold(&mut self, intid: u64) {
+                self.held = Some(intid);
+            }
+            fn in_wait(&mut self) {
+                self.waits += 1;
+            }
+        }
+        // Coalesced bells before and between real IRQs: bells end in wait, real IRQs stay held/delivered once.
+        let mut g = MockGic {
+            pending: [200, 200, 33, 200, 34, 1023].into(),
+            ended: Vec::new(),
+        };
+        let mut b = MockBells { bell: 200, held: None, waits: 0 };
+        assert!(!bells_only(&mut g, &mut b));
+        assert_eq!(b.held, Some(33));
+        assert_eq!(b.waits, 2);
+        assert_eq!(next(&mut g, &mut b), Some(33));
+        assert_eq!(next(&mut g, &mut b), Some(34));
+        assert_eq!(b.waits, 3);
+        assert!(bells_only(&mut g, &mut b), "trailing spurious 1023 is bell-only/no-wake");
+        assert_eq!(next(&mut g, &mut b), None);
+        assert_eq!(g.ended, [200, 200, 200]);
+
+        // With bell == 0 (disabled), INTID 200 is treated as a real IRQ.
+        let mut g0 = MockGic { pending: [200].into(), ended: Vec::new() };
+        let mut b0 = MockBells { bell: 0, held: None, waits: 0 };
+        assert!(!bells_only(&mut g0, &mut b0));
+        assert_eq!(next(&mut g0, &mut b0), Some(200));
+        assert_eq!(b0.waits, 0);
+    }
 }

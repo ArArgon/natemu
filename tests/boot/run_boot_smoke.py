@@ -273,6 +273,10 @@ def startup(a, n, mailbox):
         initrd.write_bytes(base + bytes(-len(base) % 4) + newc([('natemu-sparse', 0o100755, prog.read_bytes())]))
         cmdline = STARTUP_CMDLINE.replace('echo natemu-script=done;', '/natemu-sparse; echo natemu-sparse-rc=$?; echo natemu-script=done;')
         assert cmdline != STARTUP_CMDLINE
+    prof_base = lf.get('debug.profile.name')
+    if prof_base:
+        prof_base = f'{prof_base}-{name}'
+        lf.set('debug.profile.name', prof_base)
     lf.set('boot.kernel.image', str(a.kernel)).set('boot.kernel.initrd', str(initrd)).set('boot.kernel.cmdline', cmdline)
     lf.set('machine.vcpus', n).set('machine.mailbox', mailbox).set('serial.output', str(serial))
     launch = lf.save(a.out / f'{name}.launch.toml')
@@ -315,6 +319,42 @@ def startup(a, n, mailbox):
                       or (regions['flushes'] or 0) < 2 or len(code_resets) != n or sum(code_resets) < 1):
         diffs.append(f'regions {regions!r}: want a row of {a.regions}, code placed past {(a.regions - 1) * REGION_BYTES:#x} (the last region), '
                      f'and a flush of the full row on some vCPU (code_resets, one per vCPU, summing to 1 or more)')
+    if lf.get('debug.translation.promotion') in ('identical', 'fexc'):
+        promo = [json.loads(line.split(' ', 3)[3]) for line in err.splitlines() if line.startswith('natemu-promotion vcpu ')]
+        if len(promo) != n or sum(p.get('installed', 0) for p in promo) < 1 or sum(p.get('placed_detached', 0) for p in promo) < 1:
+            diffs.append(f'promotion counters {promo!r}: want {n} entries with sum(installed) >= 1 and sum(placed_detached) >= 1')
+    if prof_base:
+        sys.path.insert(0, str(ROOT / 'tests/bench'))
+        import sample_report  # noqa: E402
+        rep_problems = sample_report.report_one(prof_base)
+        if rep_problems:
+            diffs.append(f'sample_report problems: {rep_problems}')
+        else:
+            prof_rep = json.loads((pathlib.Path(prof_base).with_name(pathlib.Path(prof_base).name + '.report.json')).read_text())
+            s0 = prof_rep['phases'][0]['summed']
+            if s0.get('samples', 0) < 1:
+                diffs.append(f'profile boot collected 0 samples: {s0}')
+            else:
+                # Verify Sample v3 decoding directly on the emitted file.
+                with open(f'{prof_base}.samples', 'rb') as sf:
+                    hdr = sample_report.REC_V12.unpack_from(sf.read(48), 0)
+                    ver, rec_bytes = hdr[1] & 0xffff_ffff, hdr[1] >> 32
+                    if ver != 3 or rec_bytes != 48:
+                        diffs.append(f'samples header version={ver} rec_bytes={rec_bytes}, want (3, 48)')
+                    else:
+                        has_v3 = False
+                        while True:
+                            chunk = sf.read(48)
+                            if len(chunk) < 48:
+                                break
+                            w = sample_report.REC.unpack_from(chunk, 0)
+                            if w[2] >> 60 == sample_report.EL0:
+                                srec = sample_report.sample(w)
+                                if srec.get('store_epoch') is not None and srec.get('code_class') != 'unknown':
+                                    has_v3 = True
+                                    break
+                        if not has_v3:
+                            diffs.append('no v3 EL0 block sample with code_class and store_epoch found in .samples')
     cmos = {x['port']: [x['reads'], x['writes']] for x in rep.get('ports', []) if x['port'] in ('0x70', '0x71')}
     return dict(case=name, vcpus=n, mailbox=mailbox, ok=not diffs, diffs=diffs, wall_s=wall, evictions=evictions, code=regions,
                 run_s=rep.get('stats', {}).get('seconds'), uptime_s=fields.get('uptime'),

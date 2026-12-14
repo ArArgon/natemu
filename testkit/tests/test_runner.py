@@ -141,3 +141,7 @@ launch = { boot = { kernel = { image = "{raw}/vmlinuz" } }, machine = { vcpus = 
         'debug': {'translation': {'hide_features': ['afp']}}}
     log = (tmp_path / 'run' / 'runner' / 'c.log').read_text()
     assert f'# launch.toml: {out}/launch.toml' in log and '#   vcpus = 2' in log
+
+
+def test_runner_supports_runtime_pcid_placeholder():
+    assert 'runtime_pcid' in runner.NAMES and 'runtime_profile' in runner.NAMES

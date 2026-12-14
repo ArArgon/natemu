@@ -93,7 +93,7 @@ def resolve_target(req) -> list:
 
 # The placeholders a runner case's argv and launch table may use besides {launch}, {compile_cache} and the matrix.
 NAMES = frozenset({'fexc', 'out', 'natemu_entry', 'natemu_host', 'natemu_stub', 'natemu_runtime', 'raw', 'fex_asm',
-                   'fexc_base', 'runtime_profile'})
+                   'fexc_base', 'runtime_profile', 'runtime_pcid'})
 
 
 def placement_settings(it) -> dict:
@@ -192,6 +192,7 @@ class Runner:
             # {runtime_profile}: the resident built with its `perf` and `profile` features (the static stack check of the
             # sampler's IRQ path); built at its case's turn, as {fexc_base}.
             if uses('runtime_profile'): extra['runtime_profile'] = artifacts.profile_runtime()
+            if uses('runtime_pcid'): extra['runtime_pcid'] = artifacts.pcid_runtime()
             vals = dict(fexc=fexc, out=o, natemu_entry=n.entry, natemu_host=n.host, natemu_stub=n.stub, natemu_runtime=n.runtime,
                         raw=root, **extra)
             write_launch = None

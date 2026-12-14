@@ -2225,3 +2225,410 @@ pub fn clear_sample_nomination_in(
         }
     }
 }
+
+/// Entry classification for `entered_rip` and `doorbell`: recognizes `entry + 4` only on a
+/// `SLOTTED` public record (`!DETACHED`), regardless of whether the slot holds `NOP` or `B`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntryClass {
+    pub rip: u64,
+    pub pic_word: Option<usize>,
+    pub in_guard: bool,
+    pub entry_start: u64,
+    pub entry_end: u64,
+}
+
+#[inline(always)]
+pub fn classify_entry_in(
+    b: &Block,
+    elr: u64,
+    x0: u64,
+    full: u64,
+    code: u64,
+    entry: u64,
+    running_rip: u64,
+    in_stub: bool,
+) -> Option<EntryClass> {
+    use natemu_abi::execution::cache::{DETACHED, PIC, SLOTTED};
+    let pic_public = b.flags & (PIC | DETACHED) == PIC;
+    let slotted_public = b.flags & (SLOTTED | DETACHED) == SLOTTED;
+    let entry_start = if pic_public { full } else { entry };
+    let entry_end = if slotted_public { entry + 4 } else { entry };
+    if in_stub {
+        let rip = if b.flags & PIC != 0 { x0 } else { b.rip };
+        return Some(EntryClass { rip, pic_word: None, in_guard: true, entry_start, entry_end });
+    }
+    if pic_public && elr == full {
+        return Some(EntryClass {
+            rip: x0,
+            pic_word: Some(0),
+            in_guard: false,
+            entry_start,
+            entry_end,
+        });
+    }
+    if pic_public && elr == code {
+        return Some(EntryClass {
+            rip: x0 & !0xfff | b.rip & 0xfff,
+            pic_word: Some(1),
+            in_guard: false,
+            entry_start,
+            entry_end,
+        });
+    }
+    if elr == entry || (slotted_public && elr == entry + 4) {
+        let rip = if b.flags & PIC != 0 { running_rip } else { b.rip };
+        let pic_word = (b.flags & PIC != 0).then_some(2);
+        return Some(EntryClass { rip, pic_word, in_guard: false, entry_start, entry_end });
+    }
+    None
+}
+
+/// Checks whether `owner` is a live, ready, unpatched `SLOTTED | TIER0` record eligible for promotion.
+#[inline(always)]
+pub fn eligible_slotted_owner_in(
+    owner: &Block,
+    owner_id: Option<u32>,
+    gens_live: bool,
+    slot_word: u32,
+) -> Option<u32> {
+    use natemu_abi::execution::{NOP, cache::{PIC, SLOTTED, STI_FIRST, TIER0}, context_bits32};
+    let _ = PIC;
+    let id = owner_id?;
+    if owner.flags & DEAD != 0
+        || state_acquire(owner) & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
+        || !gens_live
+        || owner.flags
+            & (SLOTTED | TIER0 | DETACHED | INSTANCE | SYSTEM | STEP | TAIL_FLAG | STI_FIRST | INTERPRETED)
+            != SLOTTED | TIER0
+        || owner.hot_size != 0
+        || owner.spec != 0
+        || owner.source_gpa[0] == u64::MAX
+        || owner.source_gpa[1] != u64::MAX
+        || context_bits32(owner.context)
+        || owner.code_size < ENTRY_OFFSET + 4
+        || owner.guest_bytes == 0
+        || owner.rip >> 12 != owner.rip.wrapping_add(u64::from(owner.guest_bytes) - 1) >> 12
+        || slot_word != NOP
+    {
+        return None;
+    }
+    Some(id)
+}
+
+/// Outcome of checking whether a sample bell at `elr` may nominate an owner for promotion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NominationGate {
+    Eligible { owner_id: u32, rip: u64, context: u64, is_pic: bool },
+    DetachedHit,
+    Excluded,
+}
+
+/// Evaluates all private/guard/prologue/detached sample gating rules for one sample bell tick.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn nomination_gate_in(
+    promotion: u64,
+    is_dispatch_pc: bool,
+    is_probe_pc: bool,
+    b: Option<&Block>,
+    owner_id: Option<u32>,
+    elr: u64,
+    block_entry: u64,
+    running_rip: u64,
+    gens_live: bool,
+    slot_word: u32,
+) -> NominationGate {
+    use natemu_abi::execution::cache::{PIC, store::PROMOTION_IDENTICAL};
+    if promotion < PROMOTION_IDENTICAL || is_dispatch_pc || is_probe_pc {
+        return NominationGate::Excluded;
+    }
+    let Some(b) = b else {
+        return NominationGate::Excluded;
+    };
+    if b.flags & (STEP | TAIL_FLAG) != 0 {
+        return NominationGate::Excluded;
+    }
+    let Some(oid) = owner_id else {
+        return NominationGate::Excluded;
+    };
+    if elr < block_entry {
+        return NominationGate::Excluded;
+    }
+    if b.flags & DETACHED != 0 {
+        return NominationGate::DetachedHit;
+    }
+    if eligible_slotted_owner_in(b, Some(oid), gens_live, slot_word) != Some(oid) {
+        return NominationGate::Excluded;
+    }
+    let is_pic = b.flags & PIC != 0;
+    let rip = if is_pic { running_rip } else { b.rip };
+    if rip >> 12 != rip.wrapping_add(u64::from(b.guest_bytes) - 1) >> 12
+        || (is_pic && ((rip ^ b.rip) & ((1 << 63) | 0xfff)) != 0)
+    {
+        return NominationGate::Excluded;
+    }
+    NominationGate::Eligible { owner_id: oid, rip, context: b.context, is_pic }
+}
+
+/// Outcome of attempting to commit a detached promotion slot branch (`try_commit_promotion`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromoCommit {
+    Installed,
+    Deferred,
+    Race,
+    Abandon,
+    Flushed,
+}
+
+#[inline(always)]
+pub fn claim_promotion_in(claims: &[AtomicU64], claim_seq: &AtomicU64, owner_id: u32) -> Option<u64> {
+    use natemu_abi::execution::cache::store;
+    let slot = store::promo_claim_slot(owner_id);
+    if slot >= claims.len() {
+        return None;
+    }
+    let seq = claim_seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let token = store::promo_claim_token(seq, owner_id);
+    claims[slot]
+        .compare_exchange(0, token, Ordering::SeqCst, Ordering::SeqCst)
+        .ok()
+        .map(|_| token)
+}
+
+#[inline(always)]
+pub fn release_promotion_in(claims: &[AtomicU64], token: u64, current_epoch: u64, expected_epoch: u64) {
+    use natemu_abi::execution::cache::store;
+    if token == 0 || current_epoch != expected_epoch {
+        return;
+    }
+    let owner_id = (token & ((1u64 << natemu_abi::shared::RECORD_BITS) - 1)) as u32;
+    let slot = store::promo_claim_slot(owner_id);
+    if slot < claims.len() {
+        let _ = claims[slot].compare_exchange(token, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
+#[inline(always)]
+pub fn promotion_claim_matches_in(
+    claims: &[AtomicU64],
+    owner_id: u32,
+    token: u64,
+    current_epoch: u64,
+    expected_epoch: u64,
+) -> bool {
+    use natemu_abi::execution::cache::store;
+    if token == 0 || current_epoch != expected_epoch {
+        return false;
+    }
+    let slot = store::promo_claim_slot(owner_id);
+    slot < claims.len() && claims[slot].load(Ordering::SeqCst) == token
+}
+
+#[inline(always)]
+pub fn try_reserve_promotion_budget_in(counter: &AtomicU64, budget: u64, bytes: u64) -> bool {
+    let mut cur = counter.load(Ordering::SeqCst);
+    loop {
+        let Some(next) = cur.checked_add(bytes).filter(|&n| n <= budget) else {
+            return false;
+        };
+        match counter.compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(now) => cur = now,
+        }
+    }
+}
+
+/// Resets shared promotion store accounting and tables while all vCPUs are stopped on reclamation.
+#[inline(always)]
+pub fn reclaim_promo_store_in(bytes: &AtomicU64, claims: &[AtomicU64], samples: &[[AtomicU64; 2]]) {
+    bytes.store(0, Ordering::Relaxed);
+    for slot in claims {
+        slot.store(0, Ordering::Relaxed);
+    }
+    for s in samples {
+        s[0].store(0, Ordering::Relaxed);
+        s[1].store(0, Ordering::Relaxed);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn try_commit_promotion_in(
+    owner_id: u32,
+    owner: &Block,
+    cand: &Block,
+    owner_gens_live: bool,
+    cand_gens_live: bool,
+    owner_pages_marked: bool,
+    cand_pages_marked: bool,
+    gen_wrapped: u64,
+    current_epoch: u64,
+    placed_epoch: u64,
+    token: u64,
+    branch_word: u32,
+    detached_bytes: u64,
+    owner_slot_word: u32,
+    claims: &[AtomicU64],
+    direct_links: &AtomicU64,
+    armed: u64,
+    limit_held: bool,
+    stats: &mut PromotionStats,
+    behind: impl FnOnce(u64) -> u64,
+    nudge_behind: impl FnOnce(u64) -> bool,
+    patch_slot: impl FnOnce(u64, u32, u32) -> bool,
+    clear_nomination: impl FnOnce(u32, u64, bool),
+) -> PromoCommit {
+    use natemu_abi::execution::NOP;
+    if current_epoch != placed_epoch {
+        return PromoCommit::Flushed;
+    }
+    let owner_live = owner.flags & DEAD == 0
+        && state_acquire(owner) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+        && owner_gens_live
+        && owner_pages_marked;
+    let cand_live = cand.flags & DEAD == 0
+        && state_acquire(cand) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
+        && cand_gens_live
+        && cand_pages_marked
+        && cand.stamp != 0;
+    let cand_entry = u64::from(cand.code) + u64::from(ENTRY_OFFSET);
+    if !owner_live
+        || !cand_live
+        || gen_wrapped != 0
+        || !promotion_claim_matches_in(claims, owner_id, token, current_epoch, placed_epoch)
+        || !detached_target_matches(owner, cand, cand_entry, 0, true)
+    {
+        stats.revalidation_failed += 1;
+        stats.abandoned_bytes += detached_bytes;
+        release_promotion_in(claims, token, current_epoch, placed_epoch);
+        clear_nomination(owner_id, placed_epoch, false);
+        return PromoCommit::Abandon;
+    }
+    let owner_slot_at = u64::from(owner.code) + u64::from(ENTRY_OFFSET);
+    if owner_slot_word != NOP {
+        stats.races += 1;
+        stats.abandoned_bytes += detached_bytes;
+        release_promotion_in(claims, token, current_epoch, placed_epoch);
+        clear_nomination(owner_id, placed_epoch, false);
+        return PromoCommit::Race;
+    }
+    if branch_in_reach(owner_slot_at, cand_entry) != Some(branch_word) {
+        stats.branch_out_of_reach += 1;
+        stats.abandoned_bytes += detached_bytes;
+        release_promotion_in(claims, token, current_epoch, placed_epoch);
+        return PromoCommit::Abandon;
+    }
+    direct_links.fetch_add(1, Ordering::SeqCst);
+    if armed != 0 || limit_held {
+        stats.revalidation_failed += 1;
+        stats.abandoned_bytes += detached_bytes;
+        release_promotion_in(claims, token, current_epoch, placed_epoch);
+        clear_nomination(owner_id, placed_epoch, false);
+        return PromoCommit::Abandon;
+    }
+    let waits = behind(cand.stamp);
+    if waits != 0 {
+        if nudge_behind(waits) {
+            stats.revalidation_failed += 1;
+            stats.abandoned_bytes += detached_bytes;
+            release_promotion_in(claims, token, current_epoch, placed_epoch);
+            clear_nomination(owner_id, placed_epoch, false);
+            return PromoCommit::Abandon;
+        }
+        return PromoCommit::Deferred;
+    }
+    if patch_slot(owner_slot_at, NOP, branch_word) {
+        stats.installed += 1;
+        release_promotion_in(claims, token, current_epoch, placed_epoch);
+        clear_nomination(owner_id, placed_epoch, true);
+        PromoCommit::Installed
+    } else {
+        stats.races += 1;
+        stats.abandoned_bytes += detached_bytes;
+        release_promotion_in(claims, token, current_epoch, placed_epoch);
+        clear_nomination(owner_id, placed_epoch, false);
+        PromoCommit::Race
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn install_or_defer_promotion_in(
+    deferred: &mut natemu_abi::execution::cache::PromotionDeferred,
+    stats: &mut PromotionStats,
+    claims: &[AtomicU64],
+    current_epoch: u64,
+    now: u64,
+    owner_id: u32,
+    detached_id: u32,
+    placed_epoch: u64,
+    token: u64,
+    branch_word: u32,
+    detached_bytes: u64,
+    clear_nomination: &mut impl FnMut(u32, u64, bool),
+    try_commit: impl FnOnce(&mut PromotionStats) -> PromoCommit,
+) -> PromoCommit {
+    use natemu_abi::execution::cache::PromotionDeferred;
+    stats.attempts += 1;
+    let res = try_commit(stats);
+    if res == PromoCommit::Deferred {
+        if deferred.active != 0 && deferred.store_epoch == current_epoch {
+            stats.abandoned_bytes += deferred.detached_bytes;
+            let (old_owner, old_epoch, old_token) =
+                (deferred.owner_id, deferred.store_epoch, deferred.token);
+            release_promotion_in(claims, old_token, current_epoch, old_epoch);
+            clear_nomination(old_owner, old_epoch, false);
+        }
+        *deferred = PromotionDeferred {
+            active: 1,
+            store_epoch: placed_epoch,
+            token,
+            tries: 0,
+            queued_at: now,
+            detached_bytes,
+            owner_id,
+            detached_id,
+            branch_word,
+            _pad: 0,
+        };
+        stats.deferred_queued += 1;
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn drain_deferred_promotions_in(
+    deferred: &mut natemu_abi::execution::cache::PromotionDeferred,
+    stats: &mut PromotionStats,
+    claims: &[AtomicU64],
+    current_epoch: u64,
+    now: u64,
+    clear_nomination: &mut impl FnMut(u32, u64, bool),
+    try_commit: impl FnOnce(&natemu_abi::execution::cache::PromotionDeferred, &mut PromotionStats) -> PromoCommit,
+) {
+    use natemu_abi::execution::cache::{LINK_QUEUE_TRIES, PromotionDeferred, SYNCED_STUCK_TICKS};
+    let d = *deferred;
+    if d.active == 0 {
+        return;
+    }
+    deferred.active = 0;
+    if d.store_epoch != current_epoch {
+        return;
+    }
+    if d.tries >= LINK_QUEUE_TRIES || now.wrapping_sub(d.queued_at) >= SYNCED_STUCK_TICKS {
+        stats.deferred_expired += 1;
+        stats.abandoned_bytes += d.detached_bytes;
+        release_promotion_in(claims, d.token, current_epoch, d.store_epoch);
+        clear_nomination(d.owner_id, d.store_epoch, false);
+        return;
+    }
+    if let PromoCommit::Deferred = try_commit(&d, stats) {
+        let next_tries = d.tries + 1;
+        if next_tries < LINK_QUEUE_TRIES && now.wrapping_sub(d.queued_at) < SYNCED_STUCK_TICKS {
+            *deferred = PromotionDeferred { active: 1, tries: next_tries, ..d };
+        } else {
+            stats.deferred_expired += 1;
+            stats.abandoned_bytes += d.detached_bytes;
+            release_promotion_in(claims, d.token, current_epoch, d.store_epoch);
+            clear_nomination(d.owner_id, d.store_epoch, false);
+        }
+    }
+}

@@ -837,4 +837,60 @@ mod tests {
             let _ = std::fs::remove_file(opts.file(ext));
         }
     }
+
+    #[test]
+    fn bell_only_wait_and_halted_profile_vcpu_do_not_wake_or_charge_rings() {
+        const BLOCK: usize = 2 << 20;
+        let stride = (cache::GLOBAL_OFFSET + cache::GLOBAL_BYTES).next_multiple_of(BLOCK);
+        let memory = Arc::new(crate::memory::Memory::with_size(2 * stride).unwrap());
+        let blocks = Blocks::for_tests(memory.clone(), 2, stride);
+        let name = temp("bell-wait-halted");
+        let mut opts = Options::new(&name);
+        opts.from_start = false;
+        let s = Sampler::new(&opts, 2, Some(blocks.clone())).unwrap();
+        s.set_promotion_bells(true);
+        s.begin(&blocks, |v| 200 + v as u32);
+        let ready_off =
+            cache::LOOKUP_OFFSET + cache::CONTROL + std::mem::offset_of!(cache::Control, bell_ready);
+        // vCPU 0: non-profile (`HEAD_MAGIC == 0`), active (`bell_ready = 1`).
+        // vCPU 1: profile (`HEAD_MAGIC == MAGIC`), active bell_ready, currently HALTED.
+        blocks.word(0, ready_off).store(1, SeqCst);
+        blocks.word(1, ready_off).store(1, SeqCst);
+        blocks.word(1, study(sample::HEAD_MAGIC)).store(sample::MAGIC, SeqCst);
+        crate::execution::set_halted(&memory, 1, 1);
+
+        let (mut rung, mut logged) = (Vec::new(), u64::MAX);
+        s.pass(
+            &blocks,
+            |v| {
+                rung.push(v);
+                true
+            },
+            &mut logged,
+        );
+        assert_eq!(rung, [0], "halted vCPU 1 must not be woken by sample/promotion bell");
+        assert_eq!(s.rings[0].load(SeqCst), 0);
+        assert_eq!(s.rings[1].load(SeqCst), 0);
+        assert_eq!(s.halted[1].load(SeqCst), 0, "profile_active is off so halted profile counter is uncharged");
+
+        s.set(true, sample::BY_PORT, 0);
+        rung.clear();
+        s.pass(
+            &blocks,
+            |v| {
+                rung.push(v);
+                true
+            },
+            &mut logged,
+        );
+        assert_eq!(rung, [0], "halted vCPU 1 still never receives a bell when halted");
+        assert_eq!(s.rings[0].load(SeqCst), 0, "non-profile vCPU 0 does not charge C_RINGS");
+        assert_eq!(s.halted[1].load(SeqCst), 1, "active sampler counts halted skip for profile vCPU 1");
+        assert_eq!(blocks.word(0, study(sample::HEAD_BELL)).load(SeqCst), 200);
+        assert_eq!(blocks.word(1, study(sample::HEAD_BELL)).load(SeqCst), 201);
+
+        for ext in ["samples", "objects"] {
+            let _ = std::fs::remove_file(opts.file(ext));
+        }
+    }
 }
