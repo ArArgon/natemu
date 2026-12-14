@@ -1465,8 +1465,8 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
     // U6 (u6-locks): decided before anything of the table is read, since a period's start clears the user tables.
     // (The rule is asked at every fill, a supervisor block's too: a vCPU whose user code no longer misses would
     // otherwise never learn that its period began.)
+    let low = low_cr3();
     let direct = {
-        let low = low_cr3();
         let f = block_by_id(id).flags;
         low && f & GUARDED != 0 && f & (PIC | TRANSLATION | INSTANCE) == 0 && !area::guard_global(rip)
     };
@@ -1506,7 +1506,8 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
         }
         return;
     }
-    if let Some(cand) = active_detached_target(code_blk)
+    if (flags & GUARDED == 0 || entry != guard_va || low)
+        && let Some(cand) = active_detached_target(code_blk)
         && !is_dead(cand)
         && gens_live(cand)
         && cand.stamp != 0
@@ -7800,7 +7801,9 @@ fn refresh_l1_after_promotion(owner_id: u32, rip: u64, cand: &'static Block) {
             continue;
         }
         if guarded_owner && cur_target == guard_va {
-            empty_l1(t, w);
+            if low_cr3() {
+                empty_l1(t, w);
+            }
         } else if !is_dead(cand)
             && gens_live(cand)
             && cand.stamp != 0
