@@ -3093,7 +3093,39 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
         (0..area.vcpus).flat_map(|v| placed_entries(Area { vcpu: v, ..area })).map(|(_, b, _)| b).collect();
     let branch = |at: u64| {
         let w = word(at);
-        (w >> 26 == 5).then(|| at.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64))
+        (w & 0xfc00_0000 == 0x1400_0000)
+            .then(|| at.checked_add_signed((((w << 6) as i32 >> 6) as i64) * 4))
+            .flatten()
+    };
+    let valid_slotted_record = |t: &cache::Block| -> bool {
+        t.hot_size == 0
+            && t.flags
+                & (cache::TIER0
+                    | cache::INSTANCE
+                    | cache::SYSTEM
+                    | cache::STEP
+                    | cache::TAIL_FLAG
+                    | cache::STI_FIRST
+                    | cache::INTERPRETED)
+                == cache::TIER0
+            && t.spec == 0
+            && t.code_size >= exec::ENTRY_OFFSET + 4
+            && t.guest_bytes != 0
+            && t.source_gpa[0] != u64::MAX
+            && t.source_gpa[1] == u64::MAX
+            && !exec::context_bits32(t.context)
+            && t.rip >> 12 == t.rip.wrapping_add(u64::from(t.guest_bytes) - 1) >> 12
+            && exec::run_test_info(
+                |o| {
+                    if o == u64::from(exec::ENTRY_OFFSET) {
+                        exec::NOP
+                    } else {
+                        word(u64::from(t.code) + o)
+                    }
+                },
+                u64::from(t.code_size),
+            )
+            .is_none()
     };
     // Audit promotion slots on `SLOTTED` records and invariants on `DETACHED` records before link checks.
     for t in &blocks {
@@ -3126,35 +3158,7 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
             }
         }
         if t.flags & cache::SLOTTED != 0 {
-            if t.hot_size != 0
-                || t.flags
-                    & (cache::TIER0
-                        | cache::INSTANCE
-                        | cache::SYSTEM
-                        | cache::STEP
-                        | cache::TAIL_FLAG
-                        | cache::STI_FIRST
-                        | cache::INTERPRETED)
-                    != cache::TIER0
-                || t.spec != 0
-                || t.code_size < exec::ENTRY_OFFSET + 4
-                || t.guest_bytes == 0
-                || t.source_gpa[0] == u64::MAX
-                || t.source_gpa[1] != u64::MAX
-                || exec::context_bits32(t.context)
-                || t.rip >> 12 != t.rip.wrapping_add(u64::from(t.guest_bytes) - 1) >> 12
-                || exec::run_test_info(
-                    |o| {
-                        if o == u64::from(exec::ENTRY_OFFSET) {
-                            exec::NOP
-                        } else {
-                            word(u64::from(t.code) + o)
-                        }
-                    },
-                    u64::from(t.code_size),
-                )
-                .is_some()
-            {
+            if !valid_slotted_record(t) {
                 return Err(format!("slotted block at {:#x} violates slotted invariants", t.rip));
             }
             let slot_at = t.entry() - cache::CODE_VA;
@@ -3174,6 +3178,23 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
             }
         }
     }
+    // Collect active redirected `(cand_entry_off -> cand)` targets proven by live `SLOTTED` owners.
+    let mut active_detached: std::collections::HashMap<u64, &cache::Block> = std::collections::HashMap::new();
+    for t in every.iter().filter(|t| {
+        t.flags & (cache::SLOTTED | cache::DETACHED | cache::DEAD) == cache::SLOTTED
+            && t.state & (cache::BLOCK_READY | cache::BLOCK_DEAD) == cache::BLOCK_READY
+            && valid_slotted_record(t)
+    }) {
+        let slot_at = t.entry() - cache::CODE_VA;
+        if word(slot_at) != exec::NOP
+            && let Some(to) = branch(slot_at)
+            && let Some(cand) = every
+                .iter()
+                .find(|d| cache::detached_slot_matches(t, d, to, cache::CODE_VA, d.state, true))
+        {
+            active_detached.insert(to, cand);
+        }
+    }
     let link_targets: std::collections::HashSet<u64> = every
         .iter()
         .filter(|t| t.flags & (cache::INSTANCE | cache::SYSTEM | cache::DETACHED) == 0 && t.code_size != 0)
@@ -3186,6 +3207,32 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
             [Some(e), skip, stub].into_iter().flatten()
         })
         .collect();
+    let valid_detached_local_target = |b: &cache::Block, p: &exec::LinkPoint, to: u64| -> bool {
+        let Some(&cand) = active_detached.get(&to) else {
+            return false;
+        };
+        if b.context != cand.context
+            || cand.source_gpa[0] == u64::MAX
+            || cand.source_gpa[1] != u64::MAX
+        {
+            return false;
+        }
+        let source_pic = b.flags & (cache::PIC | cache::TRANSLATION) != 0;
+        let cand_pic = cand.flags & cache::PIC != 0;
+        if source_pic != cand_pic {
+            return false;
+        }
+        if cand_pic {
+            b.source_gpa[0] == cand.source_gpa[0]
+                && p.target >> 12 == b.rip >> 12
+                && ((p.target ^ cand.rip) & ((1 << 63) | 0xfff)) == 0
+        } else {
+            let (tp, sp) = (cand.rip >> 12, b.rip >> 12);
+            p.target == cand.rip
+                && ((tp == sp && b.source_gpa[0] == cand.source_gpa[0])
+                    || (tp == sp.wrapping_add(1) && b.source_gpa[1] == cand.source_gpa[0]))
+        }
+    };
     let slot = |from: u64, to: u64| {
         let head = cache::store::in_region(to);
         cache::store::region(to) == cache::store::region(from)
@@ -3215,8 +3262,12 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
             let at = b.link_at(p.offset);
             let w = word(at);
             if w != b.admitted_at(p) {
-                // L-b: only where the admitted word is itself a `b` (a trampoline), and only to a block's entry or stub.
-                let direct = natemu_abi::shared::patchable(b.admitted_at(p), w) && branch(at).is_some_and(|to| link_targets.contains(&to));
+                // L-b: only where the admitted word is itself a `b` (a trampoline), and only to a block's entry or stub,
+                // or a same-page Form::Local bypass to an actively redirected DETACHED target.
+                let direct = natemu_abi::shared::patchable(b.admitted_at(p), w)
+                    && branch(at).is_some_and(|to| {
+                        link_targets.contains(&to) || valid_detached_local_target(b, p, to)
+                    });
                 if !direct {
                     return Err(format!(
                         "link point patched at {:#x} of block at {:#x}: word {w:#010x} (admitted {:#010x}) is no link to a block's entry",
@@ -3230,8 +3281,13 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
             let svc = u64::from(b.code) + natemu_abi::pic::svc_slot(|o| word(u64::from(b.code) + o), p);
             let w = word(svc);
             if w != natemu_abi::pic::SVC_LINK {
-                // L-s: a direct link, or a checked one into a dispatcher slot of the block's own region.
-                if !branch(svc).is_some_and(|to| link_targets.contains(&to) || slot(svc, to)) {
+                // L-s: a direct link, a checked one into a dispatcher slot of the block's own region, or a
+                // Form::Local bypass to an actively redirected DETACHED target.
+                if !branch(svc).is_some_and(|to| {
+                    link_targets.contains(&to)
+                        || slot(svc, to)
+                        || valid_detached_local_target(b, p, to)
+                }) {
                     return Err(format!(
                         "exit patched at {:#x} of block at {:#x}: word {w:#010x} is neither SVC_LINK nor a link",
                         p.offset, b.rip
@@ -15610,6 +15666,189 @@ mod tests {
             write_blk(0, bad_a);
             assert!(check_links(area).is_err(), "bad SLOTTED flags/invariants should fail");
         }
+    }
+
+    #[test]
+    fn promotion_check_links_form_local_detached_bypass() {
+        let store = cache::store::Layout::new(2, 2 << 20);
+        let ram = 2 << 20;
+        let store_off = exec::BACKING_BYTES;
+        let mem = Memory::with_size(store_off + store.backing_bytes() as usize + ram).unwrap();
+        let gram = unsafe { GuestRam::new(0, ram as u64, mem.0 as u64 + store_off as u64 + store.backing_bytes() as u64) };
+        let area = Area {
+            memory: &mem,
+            vcpu: 0,
+            vcpus: 1,
+            epoch: 0,
+            base: 0,
+            ram: gram,
+            store,
+            store_offset: store_off,
+            debug: crate::debug::Settings::defaults(),
+        };
+        let hdr_off = store_off + store.lookup_at() as usize;
+        let mut hdr: cache::store::Header = unsafe { std::mem::zeroed() };
+        (hdr.regions, hdr.guest_pages, hdr.epoch, hdr.code_limit, hdr.record_limit) =
+            (2, store.guest_pages, 1, store.code_bytes(), store.records_bytes());
+        mem.write_record(hdr_off, hdr);
+        let mut ctl: cache::Control = unsafe { std::mem::zeroed() };
+        ctl.store_regions = 2;
+        ctl.slot_contexts = [cache::NO_CONTEXT; cache::DISPATCH_SLOTS];
+        ctl.slot_contexts[1] = 3;
+        area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, ctl);
+        for i in 0..exec::probe::THUNKS as u32 {
+            let at = exec::probe::offset(i);
+            for (k, &w) in exec::probe::words(i).iter().enumerate() {
+                area.write_record(cache::code_at(at + 4 * k as u64), w);
+            }
+        }
+        let b_word = |from: u64, to: u64| -> u32 {
+            0x1400_0000u32 | ((((to.wrapping_sub(from) as i64) >> 2) as u32) & 0x03ff_ffff)
+        };
+        let code_backing = |row_off: u64| store_off + cache::store::backing(row_off) as usize;
+
+        // Records in chunk 0:
+        // 0: SLOTTED abs `a` (rip=0x1000, gpa=0x1000)
+        // 1: DETACHED abs `d` (rip=0x1000, gpa=0x1000, self-loop link point at 8 -> 0x1000)
+        // 2: SLOTTED | PIC | TRANSLATION `p` (rip=0x1200, gpa=0x2000)
+        // 3: DETACHED | PIC `dp` (rip=0x3200, gpa=0x2000)
+        // 4: same-page abs `s_abs` (rip=0x1080, gpa=0x1000, link -> 0x1000)
+        // 5: same-page PIC | TRANSLATION `s_pic` (rip=0x7280, gpa=0x2000, link -> 0x7200)
+        // 6: cross-page abs `s_cross` (rip=0x4000, gpa=0x4000, link -> 0x1000)
+        // 7: 2-page abs `s_two` (rip=0x0ff0, gpa=[0x9000, 0x1000], link -> 0x1000)
+        // 8: GUARDED abs `g` (rip=0x1000, gpa=0x1000, dead gen [0, 0] for forward test)
+        let rec_base = store_off + store.records_at() as usize;
+        let c0 = cache::REGION_HEAD as u64;
+        let rec_stride = std::mem::size_of::<cache::Block>().next_multiple_of(16) as u64;
+        let mut ids = [0u32; 9];
+        for i in 0..9 {
+            ids[i] = ((cache::FIRST_RECORD_OFFSET + i as u64 * rec_stride) >> 4) as u32;
+        }
+        let ct = rec_base + store.chunks_offset() as usize;
+        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, epoch), 1u64);
+        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, owner), 0u32);
+        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, count), 9u32);
+        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, records), ids);
+
+        let write_blk = |idx: usize, blk: cache::Block| {
+            mem.write_record(rec_base + (u64::from(ids[idx]) << 4) as usize, blk);
+        };
+        let mut a = test_block(0x1000, 0x1000, u64::MAX, 3, cache::TIER0 | cache::SLOTTED, [1, 0], cache::BLOCK_READY);
+        (a.code, a.code_size, a.owner) = (c0 as u32, 32, 0);
+        let mut d = test_block(0x1000, 0x1000, u64::MAX, 3, cache::DETACHED, [1, 0], cache::BLOCK_READY);
+        (d.code, d.code_size, d.owner) = ((c0 + 0x40) as u32, 32, 0);
+        d.links[0] = exec::LinkPoint { offset: 8, target: 0x1000, word: 0xd280_0000 };
+        let mut p = test_block(0x1200, 0x2000, u64::MAX, 3, cache::TIER0 | cache::SLOTTED | cache::PIC | cache::TRANSLATION, [1, 0], cache::BLOCK_READY);
+        (p.code, p.code_size, p.owner) = ((c0 + 0xa0) as u32, 32, 0);
+        let mut dp = test_block(0x3200, 0x2000, u64::MAX, 3, cache::DETACHED | cache::PIC, [1, 0], cache::BLOCK_READY);
+        (dp.code, dp.code_size, dp.owner) = ((c0 + 0xe0) as u32, 48, 0);
+        dp.links[0] = exec::LinkPoint { offset: 8, target: 0x3200, word: natemu_abi::pic::load_base(0) };
+        let mut s_abs = test_block(0x1080, 0x1000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        (s_abs.code, s_abs.code_size, s_abs.owner) = ((c0 + 0x140) as u32, 32, 0);
+        s_abs.links[0] = exec::LinkPoint { offset: 8, target: 0x1000, word: 0xd280_0000 };
+        let mut s_pic = test_block(0x7280, 0x2000, u64::MAX, 3, cache::PIC | cache::TRANSLATION, [1, 0], cache::BLOCK_READY);
+        (s_pic.code, s_pic.code_size, s_pic.owner) = ((c0 + 0x1a0) as u32, 32, 0);
+        s_pic.links[0] = exec::LinkPoint { offset: 8, target: 0x7200, word: natemu_abi::pic::load_base(0) };
+        let mut s_cross = test_block(0x4000, 0x4000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
+        (s_cross.code, s_cross.code_size, s_cross.owner) = ((c0 + 0x200) as u32, 32, 0);
+        s_cross.links[0] = exec::LinkPoint { offset: 8, target: 0x1000, word: 0xd280_0000 };
+        let mut s_two = test_block(0x0ff0, 0x9000, 0x1000, 3, 0, [1, 1], cache::BLOCK_READY);
+        (s_two.code, s_two.code_size, s_two.owner) = ((c0 + 0x240) as u32, 32, 0);
+        s_two.guest_bytes = 32;
+        s_two.links[0] = exec::LinkPoint { offset: 8, target: 0x1000, word: 0xd280_0000 };
+        let mut g = test_block(0x1000, 0x1000, u64::MAX, 3, cache::GUARDED, [0, 0], cache::BLOCK_READY);
+        (g.code, g.code_size, g.owner) = ((c0 + 0x300) as u32, 32, 0);
+
+        let a_slot = u64::from(a.code) + 4;
+        let p_slot = u64::from(p.code) + 4;
+        let d_svc = u64::from(d.code) + 12;
+        let dp_svc = u64::from(dp.code) + 12;
+        let s_abs_svc = u64::from(s_abs.code) + 12;
+        let s_pic_svc = u64::from(s_pic.code) + 12;
+        let s_cross_svc = u64::from(s_cross.code) + 12;
+        let s_two_svc = u64::from(s_two.code) + 12;
+        let g_stub = u64::from(g.code) - u64::from(g.guard_lead());
+
+        // Populate admitted code/slots/stubs.
+        mem.write_record(code_backing(a_slot), b_word(a_slot, d.entry_at(0)));
+        mem.write_record(code_backing(u64::from(p.code) - 4), natemu_abi::pic::AND_PAGE);
+        mem.write_record(code_backing(u64::from(p.code)), natemu_abi::pic::STORE_BASE);
+        mem.write_record(code_backing(p_slot), b_word(p_slot, dp.entry_at(0)));
+        mem.write_record(code_backing(u64::from(dp.code) - 4), natemu_abi::pic::AND_PAGE);
+        mem.write_record(code_backing(u64::from(dp.code)), natemu_abi::pic::STORE_BASE);
+        mem.write_record(code_backing(u64::from(s_pic.code) - 4), natemu_abi::pic::AND_PAGE);
+        mem.write_record(code_backing(u64::from(s_pic.code)), natemu_abi::pic::STORE_BASE);
+
+        for (base, first) in [
+            (u64::from(d.code), 0xd280_0000u32),
+            (u64::from(dp.code), natemu_abi::pic::load_base(0)),
+            (u64::from(s_abs.code), 0xd280_0000u32),
+            (u64::from(s_pic.code), natemu_abi::pic::load_base(0)),
+            (u64::from(s_cross.code), 0xd280_0000u32),
+            (u64::from(s_two.code), 0xd280_0000u32),
+        ] {
+            mem.write_record(code_backing(base + 8), first);
+            mem.write_record(code_backing(base + 12), natemu_abi::pic::SVC_LINK);
+        }
+        let g_words = g.guard_stub(ctl.guest_state_va);
+        for (k, &w) in g_words.iter().enumerate() {
+            mem.write_record(code_backing(g_stub + 4 * k as u64), w);
+        }
+        for (idx, blk) in [a, d, p, dp, s_abs, s_pic, s_cross, s_two, g].into_iter().enumerate() {
+            write_blk(idx, blk);
+        }
+
+        // Valid same-page Form::Local links (abs, abs self-loop, 2-page abs page-2, PIC, PIC self-loop) pass!
+        mem.write_record(code_backing(d_svc), b_word(d_svc, d.entry_at(0)));
+        mem.write_record(code_backing(s_abs_svc), b_word(s_abs_svc, d.entry_at(0)));
+        mem.write_record(code_backing(s_two_svc), b_word(s_two_svc, d.entry_at(0)));
+        mem.write_record(code_backing(dp_svc), b_word(dp_svc, dp.entry_at(0)));
+        mem.write_record(code_backing(s_pic_svc), b_word(s_pic_svc, dp.entry_at(0)));
+        assert_eq!(check_links(area), Ok((6, 5)), "active DETACHED abs + PIC Form::Local links pass");
+
+        // Unredirected DETACHED target must be rejected (both abs and PIC).
+        mem.write_record(code_backing(a_slot), exec::NOP);
+        assert!(check_links(area).is_err(), "link to unredirected abs DETACHED rejected");
+        mem.write_record(code_backing(a_slot), b_word(a_slot, d.entry_at(0)));
+        mem.write_record(code_backing(p_slot), exec::NOP);
+        assert!(check_links(area).is_err(), "link to unredirected PIC DETACHED rejected");
+        mem.write_record(code_backing(p_slot), b_word(p_slot, dp.entry_at(0)));
+        assert_eq!(check_links(area), Ok((6, 5)));
+
+        // Middle of DETACHED record (+4) rejected.
+        mem.write_record(code_backing(s_abs_svc), b_word(s_abs_svc, d.entry_at(0) + 4));
+        assert!(check_links(area).is_err(), "branch into middle of DETACHED rejected");
+        mem.write_record(code_backing(s_abs_svc), b_word(s_abs_svc, d.entry_at(0)));
+
+        // Cross-page abs link to active DETACHED rejected.
+        mem.write_record(code_backing(s_cross_svc), b_word(s_cross_svc, d.entry_at(0)));
+        assert!(check_links(area).is_err(), "cross-page abs link to DETACHED rejected");
+        mem.write_record(code_backing(s_cross_svc), natemu_abi::pic::SVC_LINK);
+
+        // Cross-page PIC link (even with matching page offset & frame!) rejected.
+        let mut s_pic_cross = s_pic;
+        s_pic_cross.links[0].target = 0x8200;
+        write_blk(5, s_pic_cross);
+        assert!(check_links(area).is_err(), "cross-page PIC link to DETACHED rejected");
+        write_blk(5, s_pic);
+
+        // Cross-context link to active DETACHED rejected.
+        write_blk(4, cache::Block { context: 4, ..s_abs });
+        assert!(check_links(area).is_err(), "cross-context link to DETACHED rejected");
+        write_blk(4, s_abs);
+
+        // entry + 8 on SLOTTED rejected.
+        mem.write_record(code_backing(s_abs_svc), b_word(s_abs_svc, a.entry_at(0) + 8));
+        assert!(check_links(area).is_err(), "entry + 8 on SLOTTED rejected");
+        mem.write_record(code_backing(s_abs_svc), b_word(s_abs_svc, d.entry_at(0)));
+
+        // Guard forward to DETACHED record rejected.
+        mem.write_record(code_backing(g_stub), b_word(g_stub, d.entry_at(0)));
+        assert!(check_links(area).is_err(), "guard forward to DETACHED entry rejected");
+        mem.write_record(code_backing(g_stub), b_word(g_stub, u64::from(d.code)));
+        assert!(check_links(area).is_err(), "guard forward to DETACHED code base rejected");
+        mem.write_record(code_backing(g_stub), g_words[0]);
+        assert_eq!(check_links(area), Ok((6, 5)));
     }
 
     #[test]

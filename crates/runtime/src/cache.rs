@@ -5154,6 +5154,39 @@ fn link_entry(source: &Block, code: &Block) -> u64 {
     let skip = if code.flags & SLOTTED == 0 && run_tested(code_of(source)) && run_tested(code) { 8 } else { 0 };
     block_entry(code) - exec_code_va() + skip
 }
+/// Resolves an actively redirected `DETACHED` replacement for `SLOTTED` `owner`, if its slot
+/// currently branches to a ready, live, matching `DETACHED` record.
+fn active_detached_target(owner: &Block) -> Option<&'static Block> {
+    if owner.flags & (SLOTTED | DETACHED) != SLOTTED
+        || is_dead(owner)
+        || owner.code_size < natemu_abi::execution::ENTRY_OFFSET + 4
+    {
+        return None;
+    }
+    let owner_slot_at = u64::from(owner.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET);
+    if !owner_slot_at.is_multiple_of(4)
+        || owner_slot_at
+            .checked_add(4)
+            .is_none_or(|end| end > control().store_row_end)
+    {
+        return None;
+    }
+    let slot_word =
+        unsafe { AtomicU32::from_ptr(write_ptr_for_offset(owner_slot_at).cast()) }.load(Acquire);
+    if slot_word == natemu_abi::execution::NOP {
+        return None;
+    }
+    let cand_entry_off = crate::cache_s1::decode_branch_target(owner_slot_at, slot_word)?;
+    let cand = exec_code_va().checked_add(cand_entry_off).and_then(block_at)?;
+    if is_dead(cand)
+        || cand.stamp == 0
+        || !gens_live(cand)
+        || !crate::cache_s1::detached_target_matches(owner, cand, cand_entry_off, 0, true)
+    {
+        return None;
+    }
+    Some(cand)
+}
 /// U3 (docs/restructure/u2-u3-impl.md, sequence G): links the exits of `source` that leave for `to` (it ran at `here`)
 /// to `target`, which this vCPU found and admitted for `to`. Lock-free and without a record: nothing is ever undone
 /// before the flush, and a link into or out of a block that dies meanwhile is harmless (shared-code plan section 6).
@@ -5168,7 +5201,7 @@ fn build_link_plan(
     target: &Block,
     here: u64,
     to: u64,
-) -> Option<(crate::cache_s1::LinkFacts, crate::cache_s1::Form, u64)> {
+) -> Option<(crate::cache_s1::LinkFacts, crate::cache_s1::Form, u64, &'static Block)> {
     use crate::cache_s1::Form;
     let code = code_of(target);
     let facts = crate::cache_s1::link_facts_for(
@@ -5181,19 +5214,34 @@ fn build_link_plan(
         true,
     );
     let form = crate::cache_s1::link_decide(facts);
-    let dest = match form {
-        Form::Local => link_entry(source, code),
-        Form::Guarded | Form::GuardedPic => block_guard_entry(code) - exec_code_va(),
+    let (dest, effective_code) = match form {
+        Form::Local => {
+            if let Some(cand) = active_detached_target(code) {
+                (
+                    u64::from(cand.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET),
+                    cand,
+                )
+            } else {
+                (link_entry(source, code), code)
+            }
+        }
+        Form::Guarded | Form::GuardedPic => (block_guard_entry(code) - exec_code_va(), code),
         Form::Checked => match vm_slot(source.context) {
             0 => return None,
-            k => area::head_at(u64::from(source.code), slot_at(k)),
+            k => (area::head_at(u64::from(source.code), slot_at(k)), code),
         },
         Form::None => return None,
     };
-    Some((facts, form, dest))
+    Some((facts, form, dest, effective_code))
 }
 
-fn direct_limits_held(form: crate::cache_s1::Form, source_pic: bool, target: &Block, to: u64) -> bool {
+fn direct_limits_held(
+    form: crate::cache_s1::Form,
+    source_pic: bool,
+    target: &Block,
+    effective_code: &Block,
+    to: u64,
+) -> bool {
     use crate::cache_s1::Form;
     // (Counted before the limits are read: a vCPU that publishes new limits and then reads 0 here knows no direct
     // link was made under the old ones, [`direct_links_made`].)
@@ -5202,23 +5250,32 @@ fn direct_limits_held(form: crate::cache_s1::Form, source_pic: bool, target: &Bl
     // are cut there, and a link is everyone's.)
     // (U6: a position-independent target runs at the exit's RIP, and from a position-independent source at
     // addresses the linker cannot list.)
-    match form {
-        Form::GuardedPic if source_pic => any_limit(),
-        Form::GuardedPic => limited(to, target.guest_bytes),
-        _ => limited(target.rip, target.guest_bytes),
+    if effective_code.flags & DETACHED != 0 {
+        if effective_code.flags & PIC != 0 {
+            any_limit()
+        } else {
+            limited(effective_code.rip, effective_code.guest_bytes)
+        }
+    } else {
+        match form {
+            Form::GuardedPic if source_pic => any_limit(),
+            Form::GuardedPic => limited(to, target.guest_bytes),
+            _ => limited(target.rip, target.guest_bytes),
+        }
     }
 }
 
 fn patch_matching_exits(
     source: &Block,
     code: &Block,
+    effective_code: &Block,
     form: crate::cache_s1::Form,
     dest: u64,
     named: &impl Fn(&LinkPoint) -> bool,
 ) -> (u64, bool) {
     use crate::cache_s1::Form;
     #[cfg(not(feature = "link-check"))]
-    let _ = code;
+    let (_, _) = (code, effective_code);
     let direct = matches!(form, Form::Local | Form::Guarded | Form::GuardedPic);
     let mut made = 0;
     let mut far = false;
@@ -5231,7 +5288,7 @@ fn patch_matching_exits(
             match crate::cache_s1::branch_in_reach(at_b, dest) {
                 Some(b) => {
                     #[cfg(feature = "link-check")]
-                    check_patch(source, code, form, dest);
+                    check_patch(source, code, effective_code, form, dest);
                     made += u64::from(patch(at_b, admitted, b));
                 }
                 None => far = true,
@@ -5244,7 +5301,7 @@ fn patch_matching_exits(
             match crate::cache_s1::branch_in_reach(at_s, dest) {
                 Some(b) => {
                     #[cfg(feature = "link-check")]
-                    check_patch(source, code, form, dest);
+                    check_patch(source, code, effective_code, form, dest);
                     made += u64::from(patch(at_s, pic::SVC_LINK, b));
                 }
                 None => far = true,
@@ -5409,22 +5466,26 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
             }
             b
         };
-        let Some((facts, form, dest)) = build_link_plan(source, target, here, to) else {
+        let Some((facts, form, dest, effective_code)) = build_link_plan(source, target, here, to) else {
             continue;
         };
         if !matches!(form, Form::Local | Form::Guarded | Form::GuardedPic) {
             continue;
         }
         let code = code_of(target);
-        let held = direct_limits_held(form, facts.source_pic, target, to);
+        let held = direct_limits_held(form, facts.source_pic, target, effective_code, to);
         let armed = armed_count().load(SeqCst);
-        let behind_mask = if code.stamp == 0 { u64::MAX } else { behind(code.stamp) };
-        let target_ready_live = !is_dead(target) && !is_dead(source);
-        let sti_self_loop = (target.flags & source.flags & STI_FIRST != 0) && to == here;
+        let behind_mask = if effective_code.stamp == 0 {
+            u64::MAX
+        } else {
+            behind(effective_code.stamp)
+        };
+        let target_ready_live = !is_dead(target) && !is_dead(effective_code) && !is_dead(source);
+        let sti_self_loop = (effective_code.flags & source.flags & STI_FIRST != 0) && to == here;
         if !crate::cache_s1::prelink_direct_allowed(
             form,
             target_ready_live,
-            code.stamp,
+            effective_code.stamp,
             behind_mask,
             armed,
             held,
@@ -5433,7 +5494,7 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
             continue;
         }
         let named = |q: &LinkPoint| q.offset != 0 && pic::moved(q.target, source.rip, here, bits32_ctx) == to;
-        let (made, far) = patch_matching_exits(source, code, form, dest, &named);
+        let (made, far) = patch_matching_exits(source, code, effective_code, form, dest, &named);
         if made != 0 {
             record_link_stats(source, target, form, &facts, made, false, far);
             total_made += made;
@@ -5453,20 +5514,28 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
     let code = code_of(target);
     let bits32_ctx = bits32(source.context);
     let named = |p: &LinkPoint| p.offset != 0 && pic::moved(p.target, source.rip, here, bits32_ctx) == to;
-    let Some((facts, mut form, mut dest)) = build_link_plan(source, target, here, to) else {
+    let Some((facts, mut form, mut dest, effective_code)) = build_link_plan(source, target, here, to) else {
         control().unified.link_none[area::unified::NO_FORM] += 1;
         return Linked::None;
     };
+    if is_dead(effective_code) {
+        control().unified.link_none[area::unified::NO_DEAD] += 1;
+        return Linked::None;
+    }
     let mut direct = matches!(form, Form::Local | Form::Guarded | Form::GuardedPic);
     let mut stuck = false;
     if direct {
-        let held = direct_limits_held(form, facts.source_pic, target, to);
+        let held = direct_limits_held(form, facts.source_pic, target, effective_code, to);
         if armed_count().load(SeqCst) != 0 || held {
             control().unified.links_armed += 1;
             return Linked::Armed;
         }
-        let waits = if code.stamp == 0 { 0 } else { behind(code.stamp) };
-        if code.stamp == 0 || waits != 0 {
+        let waits = if effective_code.stamp == 0 {
+            0
+        } else {
+            behind(effective_code.stamp)
+        };
+        if effective_code.stamp == 0 || waits != 0 {
             control().unified.links_deferred_synced += 1;
             // A peer that stays behind long after its kick (its doorbell is off, or its thread is not running) would
             // hold this exit at a linker trip a pass for as long as it does: the exit is made checked instead (it
@@ -5479,7 +5548,7 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
             dest = area::head_at(u64::from(source.code), slot_at(slot));
         }
     }
-    let (mut made, far) = patch_matching_exits(source, code, form, dest, &named);
+    let (mut made, far) = patch_matching_exits(source, code, effective_code, form, dest, &named);
     // A direct link's target out of `b` reach (another region): the exit is made checked instead, in its `svc` word.
     if far && direct && made == 0 && !facts.rep_exit {
         let k = vm_slot(source.context);
@@ -5671,28 +5740,55 @@ pub fn sample_transfer(b: &Block, offset: u64) {
 /// are ready, and the destination is what the form says (the target's entry for frames the source has, its stub at
 /// offset 0, or the source context's VM-wide slot in the source's region).
 #[cfg(feature = "link-check")]
-fn check_patch(source: &Block, code: &Block, form: crate::cache_s1::Form, dest: u64) {
+fn check_patch(
+    source: &Block,
+    code: &Block,
+    effective_code: &Block,
+    form: crate::cache_s1::Form,
+    dest: u64,
+) {
     use crate::cache_s1::Form;
     let ready = |b: &Block| state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY;
     let ok = ready(source)
         && ready(code)
+        && ready(effective_code)
         && match form {
             Form::Local => {
-                behind(code.stamp) == 0
+                behind(effective_code.stamp) == 0
                     && armed_count().load(SeqCst) == 0
-                    && (in_hot(code, dest)
-                        || (dest >= u64::from(code.code) && dest < u64::from(code.code) + u64::from(code.code_size)))
-                    && source.source_gpa.contains(&code.source_gpa[0])
+                    && if effective_code.flags & DETACHED != 0 {
+                        effective_code.flags & DEAD == 0
+                            && effective_code.stamp != 0
+                            && dest
+                                == u64::from(effective_code.code)
+                                    + u64::from(natemu_abi::execution::ENTRY_OFFSET)
+                            && crate::cache_s1::detached_target_matches(
+                                code,
+                                effective_code,
+                                dest,
+                                0,
+                                true,
+                            )
+                            && source.source_gpa.contains(&effective_code.source_gpa[0])
+                    } else {
+                        core::ptr::eq(effective_code, code)
+                            && (in_hot(code, dest)
+                                || (dest >= u64::from(code.code)
+                                    && dest < u64::from(code.code) + u64::from(code.code_size)))
+                            && source.source_gpa.contains(&code.source_gpa[0])
+                    }
             }
             Form::Guarded => {
-                behind(code.stamp) == 0
+                core::ptr::eq(effective_code, code)
+                    && behind(code.stamp) == 0
                     && armed_count().load(SeqCst) == 0
                     && code.flags & (GUARDED | PIC) == GUARDED
                     && source.flags & (PIC | TRANSLATION | INSTANCE) == 0
                     && dest == u64::from(code.code) - u64::from(GUARD_LEAD)
             }
             Form::GuardedPic => {
-                behind(code.stamp) == 0
+                core::ptr::eq(effective_code, code)
+                    && behind(code.stamp) == 0
                     && armed_count().load(SeqCst) == 0
                     && code.flags & (GUARDED | PIC) == GUARDED | PIC
                     && dest == u64::from(code.code) - u64::from(code.guard_lead())
@@ -5704,7 +5800,10 @@ fn check_patch(source: &Block, code: &Block, form: crate::cache_s1::Form, dest: 
             Form::None => false,
         };
     if !ok {
-        crate::execution::halt_native([u64::from(id_of(source)), u64::from(id_of(code)), dest], natemu_abi::execution::stop::LINK_CHECK);
+        crate::execution::halt_native(
+            [u64::from(id_of(source)), u64::from(id_of(effective_code)), dest],
+            natemu_abi::execution::stop::LINK_CHECK,
+        );
     }
 }
 /// M2 task 4, the second entry: whether `code` (a block with code) begins with the test for an open x87 run (`ldrb w0,

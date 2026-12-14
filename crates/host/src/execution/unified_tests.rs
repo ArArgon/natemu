@@ -436,6 +436,39 @@ fn every_link_word_pair_is_patchable_and_a_movz_is_not() {
     assert_eq!(s1::branch_in_reach(0, 6), None);
 }
 
+#[test]
+fn decode_branch_target_roundtrips_and_rejects_invalid() {
+    // Forward, self, and backward B instructions.
+    assert_eq!(s1::decode_branch_target(0x10_0000, 0x1400_0000), Some(0x10_0000));
+    let fwd = s1::branch_in_reach(0x10_0000, 0x10_4000).unwrap();
+    assert_eq!(s1::decode_branch_target(0x10_0000, fwd), Some(0x10_4000));
+    let bwd = s1::branch_in_reach(0x10_4000, 0x10_0000).unwrap();
+    assert_eq!(s1::decode_branch_target(0x10_4000, bwd), Some(0x10_0000));
+
+    // Maximum ±128 MiB offsets.
+    let max_fwd = s1::branch_in_reach(0, (1 << 27) - 4).unwrap();
+    assert_eq!(s1::decode_branch_target(0, max_fwd), Some((1 << 27) - 4));
+    let max_bwd = s1::branch_in_reach(1 << 27, 0).unwrap();
+    assert_eq!(s1::decode_branch_target(1 << 27, max_bwd), Some(0));
+
+    // Reject negative target offsets and u64 overflow.
+    assert_eq!(s1::decode_branch_target((1 << 27) - 4, max_bwd), None);
+    assert_eq!(s1::decode_branch_target(0, 0x17ff_ffff), None);
+    assert_eq!(s1::decode_branch_target(u64::MAX - 3, 0x1400_0001), None);
+    assert_eq!(s1::decode_branch_target(u64::MAX - 3, 0x1400_0000), Some(u64::MAX - 3));
+
+    // Reject non-B instructions (NOP, BL, B.cond, SVC, MOVZ).
+    for non_b in [
+        natemu_abi::execution::NOP,
+        0x9400_0001,
+        0x5400_0000,
+        natemu_abi::pic::SVC_LINK,
+        0xd280_0000,
+    ] {
+        assert_eq!(s1::decode_branch_target(0x10_0000, non_b), None, "word {non_b:#010x} must be rejected");
+    }
+}
+
 /// Piece 8 (guard A, sequence E): a frame's chain lists its L1 entries and the code-TLB slots it was filled into. Its
 /// drain empties each slot that still holds the frame, and no other; the mutation (the code-TLB items skipped) leaves
 /// an entry that an old stub passes.

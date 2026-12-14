@@ -226,6 +226,15 @@ pub const fn branch_in_reach(at: u64, to: u64) -> Option<u32> {
     let d = to.wrapping_sub(at) as i64;
     if d % 4 == 0 && d >= -(1 << 27) && d < (1 << 27) { Some(0x1400_0000 | (d >> 2) as u32 & 0x03ff_ffff) } else { None }
 }
+/// Decodes an unconditional ARM64 `B` instruction (`word & 0xfc00_0000 == 0x1400_0000`) at
+/// code-area offset `at` into its target code-area offset, rejecting negative or overflowing offsets.
+pub const fn decode_branch_target(at: u64, word: u32) -> Option<u64> {
+    if word & 0xfc00_0000 != 0x1400_0000 {
+        return None;
+    }
+    let delta = (((word << 6) as i32 >> 6) as i64) * 4;
+    at.checked_add_signed(delta)
+}
 
 /// U2 (docs/restructure/u2-u3-impl.md, sequence A): what [`admit_in`] says of a record a lookup found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
