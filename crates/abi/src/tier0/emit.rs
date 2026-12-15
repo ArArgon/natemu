@@ -1060,6 +1060,22 @@ impl<'a> Emitter<'a> {
         Ok(site)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn emit_mov_store(
+        &mut self, i: &Insn, ea: EaMode, rt: u8, size: u8, next_rip: u64,
+        guest_off: u32, insn_nat_off: u32, insn_cf_inv: bool,
+    ) -> Result<(), ()> {
+        // Both cache_s1::find_template and shared PIC preserve RIP's page offset.
+        // Hence the last byte stays on this page at every alias of a RIP-relative MOV.
+        let within_page = i.base == RIP && i.index == NONE && !matches!(i.seg, Seg::Fs | Seg::Gs)
+            && (next_rip.wrapping_add(i.disp) & 4095) <= 4096 - u64::from(size);
+        self.emit_store_ea_raw(
+            ea, rt, size, guest_off, insn_nat_off, insn_cf_inv, kind::STORE, RMW_NONE,
+            Self::mem_segment(i), Self::completion_store(i.len, size), false, size > 1 && !within_page,
+        )?;
+        Ok(())
+    }
+
     /// Consecutive MOV stores leave the common base and all sources unchanged. A single
     /// alignment check proves that none of these naturally spaced stores can straddle a page.
     fn try_emit_store_run(&mut self, insns: &[DecodedInsn]) -> Result<Option<usize>, ()> {
@@ -2417,19 +2433,7 @@ impl<'a> Emitter<'a> {
                 if i.mem() {
                     let ea = self.prepare_ea_store(i, bsize, next_rip, true)?;
                     let val_reg = self.reg_or_tmp(SCR_T2, i.reg, bsize, i.rex, false)?;
-                    let comp = Self::completion_store(i.len, bsize);
-                    self.emit_store_ea(
-                        ea,
-                        val_reg,
-                        bsize,
-                        guest_off,
-                        insn_nat_off,
-                        insn_cf_inv,
-                        kind::STORE,
-                        RMW_NONE,
-                        Self::mem_segment(i),
-                        comp,
-                    )?;
+                    self.emit_mov_store(i, ea, val_reg, bsize, next_rip, guest_off, insn_nat_off, insn_cf_inv)?;
                 } else {
                     let src = self.reg_or_tmp(SCR_T1, i.reg, bsize, i.rex, false)?;
                     self.write_reg(i.rm, bsize, i.rex, src)?;
@@ -2675,19 +2679,7 @@ impl<'a> Emitter<'a> {
                         self.code.load_u64(SCR_T2, val)?;
                         SCR_T2
                     };
-                    let comp = Self::completion_store(i.len, bsize);
-                    self.emit_store_ea(
-                        ea,
-                        rt,
-                        bsize,
-                        guest_off,
-                        insn_nat_off,
-                        insn_cf_inv,
-                        kind::STORE,
-                        RMW_NONE,
-                        Self::mem_segment(i),
-                        comp,
-                    )?;
+                    self.emit_mov_store(i, ea, rt, bsize, next_rip, guest_off, insn_nat_off, insn_cf_inv)?;
                 } else {
                     if bsize >= 4 {
                         self.code.load_u64(gpr(i.rm), val)?;
