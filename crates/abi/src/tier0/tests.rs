@@ -2088,6 +2088,58 @@ mod arm64_exec {
     }
 
     #[test]
+    fn exec_taken_and_fallthrough_flags() {
+        // A NOP between producer and branch forces the eager template. Start it one
+        // byte earlier so both versions have identical exit addresses.
+        let mut arena = ExecArena::new(256 * 1024);
+        let mut pairs = Vec::new();
+        let ops: &[&[u8]] = &[
+            &[0x85, 0xc0],                         // test eax,eax
+            &[0x48, 0x85, 0xc0],                   // test rax,rax
+            &[0x84, 0xe4],                         // test ah,ah
+            &[0x85, 0xc8],                         // test eax,ecx
+            &[0xa9, 0x10, 0, 0, 0],                // test eax,16
+            &[0xf6, 0x07, 0x80],                   // test byte [rdi],128
+            &[0x39, 0xc8],                         // cmp eax,ecx
+            &[0x48, 0x3b, 0x07],                   // cmp rax,[rdi]
+            &[0x39, 0x0f],                         // cmp [rdi],ecx
+            &[0x48, 0x83, 0x3f, 0xff],             // cmp qword [rdi],-1
+            &[0x3d, 0x10, 0, 0, 0],                // cmp eax,16
+            &[0x81, 0xf8, 0x78, 0x56, 0x34, 0x12], // cmp eax,0x12345678
+        ];
+        let cfg = EmitConfig::default();
+        for &op in ops {
+            for cc in 0..16 {
+                let mut code = vec![0x83, 0xc2, 1]; // ADD leaves non-inverted carry
+                code.extend_from_slice(op);
+                let before = code.len();
+                code.extend_from_slice(&[0x70 + cc, 32, 0x31, 0xd2]); // Jcc / xor edx,edx
+                let fused = arena.stage(CODE + 1, &code, &cfg);
+                code.insert(before, 0x90);
+                let eager = arena.stage(CODE, &code, &cfg);
+                assert_eq!(fused.sites.len(), eager.sites.len());
+                pairs.push((code, fused, eager));
+            }
+        }
+        arena.seal();
+        let mut fb = [0; 0x500];
+        for (code, fused, eager) in pairs {
+            for a in [0, 1, 15, 16, 0x8000, 0x8000_0000, 0xffff_ffff_0000_0000, u64::MAX] {
+                let mem = a ^ 0x91;
+                let mut st = init_state_with_flags(2 | ARITHMETIC, &mut fb);
+                st.gpr[0] = a;
+                st.gpr[1] = 17;
+                st.gpr[7] = core::ptr::from_ref(&mem) as u64;
+                let mut expected = st.clone();
+                arena.run(&eager, &mut expected);
+                arena.run(&fused, &mut st);
+                let result = |s: &JitState| (s.exit_rip, s.gpr, guest_flags(2, s.nzcv, s.pf, s.af, true));
+                assert_eq!(result(&st), result(&expected), "{code:x?} a={a:x}");
+            }
+        }
+    }
+
+    #[test]
     fn exec_direct_operands_and_folded_moves() {
         let a = 0xffff_ffff_0000_8010;
         let b = 0xffff_ffff_8000_0001;
@@ -2695,6 +2747,38 @@ fn emit_split_store_and_push_run_site_invariants() {
         }
         prev = Some(s.native_offset);
     }
+}
+
+#[test]
+fn deferred_flags_stay_on_the_taken_edge() {
+    let words = |bytes: &[u8]| {
+        let mut code = [0; 256];
+        let mut sites = [unsafe { core::mem::zeroed() }; MAX_SITES];
+        let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
+        let e = compile_block(CODE, bytes, &EmitConfig::default(), &mut code, &mut sites, &mut links).unwrap();
+        assert_eq!(e.guest_bytes as usize, bytes.len());
+        let start = e.body_offset as usize;
+        let first = u32::from_le_bytes(code[start..start + 4].try_into().unwrap());
+        (first, (links[0].offset - e.body_offset) / 4)
+    };
+    // TEST EAX,EAX / JZ / CMP EDX,ECX. The last CMP contributes two instructions.
+    let (first, n) = words(&[0x85, 0xc0, 0x74, 32, 0x39, 0xca]);
+    assert_eq!((first >> 24, n), (0x34, 3)); // CBZ Wn
+    let (first, n) = words(&[0x48, 0x85, 0xc0, 0x0f, 0x85, 32, 0, 0, 0, 0x39, 0xca]);
+    assert_eq!((first >> 24, n), (0xb5, 3)); // CBNZ Xn
+    assert_eq!(words(&[0x39, 0xc8, 0x72, 32, 0x39, 0xca]).1, 4); // SUBS, B.CC, CMP pair
+    for tail in [
+        &[][..], &[0x8b, 0x07], &[0x0f, 0x9a, 0xc1, 0x39, 0xca], &[0x11, 0xca],
+    ] {
+        // Block end, a fault site, SETP and ADC need flags on fallthrough.
+        let seq = [&[0x85, 0xc0, 0x74, 32][..], tail].concat();
+        assert_ne!(words(&seq).0 >> 24, 0x34);
+    }
+    let two = [0x85, 0xc0, 0x74, 32, 0x83, 0xf9, 16, 0x72, 32, 0x39, 0xca];
+    let e = check_emitted_invariants(CODE, &two, &EmitConfig { promotion_slot: true, ..Default::default() });
+    assert_eq!(e.links_len, 3);
+    let e = check_emitted_invariants(NONCANONICAL - 16, &two, &EmitConfig::default());
+    assert!(!e.relocatable);
 }
 
 #[test]
