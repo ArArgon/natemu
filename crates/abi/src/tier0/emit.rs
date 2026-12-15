@@ -117,6 +117,11 @@ enum ColdStub {
         imm: i32,
         site: Site,
     },
+    StoreRun {
+        branch_off: u32,
+        first_site: usize,
+        len: usize,
+    },
     PushRun {
         branch_off: u32,
         after_hot_off: u32,
@@ -335,6 +340,12 @@ impl<'a> Emitter<'a> {
                 continue;
             }
             let dec = &insns[idx];
+            if matches!(dec.insn.op, 0x89 | 0xc7)
+                && let Some(len) = self.try_emit_store_run(&insns[idx..insn_cap])?
+            {
+                idx += len;
+                continue;
+            }
             let fl = live[idx];
             let next_rip = self
                 .rip
@@ -413,6 +424,10 @@ impl<'a> Emitter<'a> {
                     self.code.patch_branch(split_br, split_off)?;
                     site.native_offset = split_off;
                     self.push_site(site)?;
+                }
+                ColdStub::StoreRun { branch_off, first_site, len } => {
+                    self.code.patch_branch(branch_off, self.code.offset())?;
+                    self.emit_unaligned_stores(first_site, len)?;
                 }
                 ColdStub::PushRun {
                     branch_off,
@@ -1043,6 +1058,80 @@ impl<'a> Emitter<'a> {
             })?;
         }
         Ok(site)
+    }
+
+    /// Consecutive MOV stores leave the common base and all sources unchanged. A single
+    /// alignment check proves that none of these naturally spaced stores can straddle a page.
+    fn try_emit_store_run(&mut self, insns: &[DecodedInsn]) -> Result<Option<usize>, ()> {
+        let first = &insns[0].insn;
+        let size = first.osz();
+        if size < 4 || first.base >= 16 || insns.len() < 2 || self.cold_len == MAX_COLD_STUBS {
+            return Ok(None);
+        }
+        let mut len = 0;
+        for dec in insns.iter().take(4) {
+            let i = &dec.insn;
+            if !(i.op == 0x89 || (i.op == 0xc7 && i.imm == 0))
+                || !i.mem() || i.lock || i.osz() != size || i.base != first.base
+                || i.index != NONE || matches!(i.seg, Seg::Fs | Seg::Gs)
+                || i.disp & u64::from(size - 1) != 0 || !(-256..4096).contains(&(i.disp as i64))
+            {
+                break;
+            }
+            len += 1;
+        }
+        // Hot stores, cold stores (except the last), and one split trap per access.
+        if len < 2 || self.sites.len() - self.sites_len < 3 * len - 1 {
+            return Ok(None);
+        }
+        let first_site = self.sites_len;
+        let base = gpr(first.base);
+        self.code.and_imm(false, 0, base, u64::from(size - 1))?;
+        let branch_off = self.code.cbnz(false, 0, 0)?;
+        for dec in &insns[..len] {
+            let i = &dec.insn;
+            self.emit_store_ea_raw(
+                EaMode::DirectImm { base, imm: i.disp as i32 },
+                if i.op == 0x89 { gpr(i.reg) } else { XZR },
+                size, u32::from(dec.guest_offset), self.code.offset(), self.cf_inv,
+                kind::STORE, RMW_NONE, Self::mem_segment(i), Self::completion_store(i.len, size),
+                false, false,
+            )?;
+        }
+        self.push_cold(ColdStub::StoreRun { branch_off, first_site, len })?;
+        Ok(Some(len))
+    }
+
+    fn emit_unaligned_stores(&mut self, first: usize, len: usize) -> Result<(), ()> {
+        for j in 0..len {
+            let hot = self.sites[first + j];
+            let start = self.code.offset();
+            // The guard proved EA % width != 0. The access splits iff the exclusive
+            // end is in the first width bytes of a page. Only its low 12 bits matter.
+            let add = ((hot.imm + i32::from(hot.width)) & 4095) as u16;
+            let mut end = hot.base_reg;
+            if add != 0 {
+                self.code.add_imm(false, 0, end, add, false)?;
+                end = 0;
+            }
+            self.code.and_imm(false, 0, end, 4096 - u64::from(hot.width))?;
+            let safe = self.code.cbnz(false, 0, 0)?;
+            let trap = self.code.brk(2)?;
+            // A completed split resumes after its paired STR. Keep all but the last
+            // store here so that every later access still executes its own check.
+            let last = j + 1 == len;
+            let store = if last { hot.native_offset } else { self.code.offset() };
+            self.code.patch_branch(safe, store)?;
+            self.push_site(Site {
+                native_offset: trap, insn_native_offset: start, kind: kind::SPLIT,
+                guest_offset2: store, ..hot
+            })?;
+            if !last {
+                self.code.emit(self.code.word_at(hot.native_offset)?)?;
+                self.push_site(Site { native_offset: store, insn_native_offset: start, ..hot })?;
+            }
+        }
+        Ok(())
     }
 
     fn emit_push64_pre(
