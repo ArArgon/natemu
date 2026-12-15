@@ -233,6 +233,17 @@ round trip, FEX IR/register allocation, and host admission for covered 64-bit bl
   and system/page-crossing-0 instructions cleanly to `fexc`. Emits directly to FEX's exact `slice1` register map (`SRA`),
   boundary flag convention (`NZCV` with `C = !CF`, `x26` PF, `x27` AF), and commit-after-memory `Site` contracts so
   faults, split stores, split locks, and doorbell `cache::tail` stops work identically to `fexc` blocks.
+- **Local instruction selection and fusion.** The emitter uses the existing flag liveness results to choose the
+  destination of a compare or test and to avoid copies on constant shifts and rotates. A 32- or 64-bit register
+  `MOV` can supply the source of the next same-width register shift, rotate, or simple ALU operation if it overwrites
+  the copied register. Both instructions must be free of fault sites and exits. The emitter substitutes both reads
+  when the second instruction reads its destination twice. These choices add no block pass or allocation.
+- **MOV store checks.** Two to four consecutive 4- or 8-byte stores can share a base alignment test when all use
+  the same width, a plain common base, and displacements divisible by the width. The aligned path issues the stores
+  in guest order. The unaligned path checks each access in turn, so a completed split resumes before any later
+  check. This costs one extra `Site` per store except the last, whose original store instruction is reused.
+  A RIP-relative store can omit the split test if its last byte fits on the same page as its first. Template reuse
+  and PIC sharing preserve the page offset. Neither optimization applies to FS or GS overrides.
 - **Unified store integration (R1–R7 unchanged):** single-page blocks only (`source_gpa[1] == u64::MAX`), `hot_size = 0`,
   body starting at `ENTRY_OFFSET` (`code + 4`; with `debug.translation.promotion = "off"`, no prologue, slot, or
   far-forwarding stub). `cache::place_tier0` calls `reserve_store_code(size, lead, 0)` (linear placement without hot/cold
