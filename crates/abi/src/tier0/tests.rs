@@ -2088,6 +2088,46 @@ mod arm64_exec {
     }
 
     #[test]
+    fn exec_direct_operands_and_folded_moves() {
+        let a = 0xffff_ffff_0000_8010;
+        let b = 0xffff_ffff_8000_0001;
+        let cases: &[(&[u8], u64, u64)] = &[
+            (&[0x83, 0x3f, 0xff], a, CF | AF),                       // cmp dword [rdi],-1
+            (&[0x83, 0x3f, 0x10], a, CF | SF | PF),                  // cmp dword [rdi],16
+            (&[0xa8, 0x10], a, 0),                                  // test al,16
+            (&[0xf6, 0xc4, 0x80], a, SF),                            // test ah,128
+            (&[0x66, 0xa9, 0, 0x80], a, PF | SF),                    // test ax,0x8000
+            (&[0x89, 0xd8, 0x01, 0xc0], 2, CF | OF),                 // mov eax,ebx / add eax,eax
+            (&[0x8b, 0xc3, 0x83, 0xe8, 1], 0x8000_0000, PF | SF),   // sub eax,1
+            (&[0x89, 0xd8, 0x25, 0xff, 0, 0, 0], 1, 0),             // and eax,255
+            (&[0x48, 0x89, 0xd8, 0x48, 0x33, 0xc0], 0, PF | ZF),     // xor rax,rax
+            (&[0x48, 0x89, 0xd8, 0x48, 0x83, 0xc8, 0], b, SF),       // or rax,0
+            (&[0x89, 0xd8, 0xd1, 0xe8], 0x4000_0000, CF | PF | OF),  // shr eax,1
+            (&[0x89, 0xd8, 0xd1, 0xc8], 0xc000_0000, ARITHMETIC ^ OF), // ror eax,1
+            (&[0x89, 0xd8, 0xc1, 0xe0, 32], b as u32 as u64, ARITHMETIC), // masked count zero
+            (&[0x89, 0xd8, 0x48, 0xd1, 0xe8], 0x4000_0000, CF | PF), // differing width: shr rax,1
+            (&[0x89, 0xd8, 0x83, 0xd0, 1], 0x8000_0003, SF | PF),    // carry input: adc eax,1
+        ];
+        let mut arena = ExecArena::new(32 * 1024);
+        let blocks: Vec<_> = cases.iter().map(|(code, ..)| arena.stage(CODE, code, &EmitConfig::default())).collect();
+        arena.seal();
+        let mut fb = [0u8; 0x500];
+        let mem = 0u32;
+        for (&(code, value, flags), block) in cases.iter().zip(&blocks) {
+            let mut st = init_state_with_flags(2 | ARITHMETIC, &mut fb);
+            st.gpr[0] = a;
+            st.gpr[3] = b;
+            st.gpr[7] = core::ptr::from_ref(&mem) as u64;
+            let mut expected = st.gpr;
+            expected[0] = value;
+            arena.run(block, &mut st);
+            assert_eq!(st.exit_rip, CODE + code.len() as u64, "{code:x?}");
+            assert_eq!(st.gpr, expected, "{code:x?}");
+            assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC, flags, "{code:x?}");
+        }
+    }
+
+    #[test]
     fn exec_sse_f6_f7_group1_and_batch2b_fast_paths() {
         let mut arena = ExecArena::new(64 * 1024);
         let cfg = EmitConfig::default();
@@ -2567,6 +2607,33 @@ fn emit_split_store_and_push_run_site_invariants() {
         }
         prev = Some(s.native_offset);
     }
+}
+
+#[test]
+fn direct_operand_and_mov_pair_footprints() {
+    let mut code = [0u8; 256];
+    let mut sites = [unsafe { core::mem::zeroed() }; MAX_SITES];
+    let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
+    // A trailing CMP kills the preceding flags and contributes two instructions.
+    let cases: &[(&[u8], u32)] = &[
+        (&[0x83, 0x38, 1], 3),                         // cmp dword [rax],1
+        (&[0xf6, 0xc2, 0x10], 3),                      // test dl,16
+        (&[0x48, 0x39, 0xca], 2),                      // cmp rdx,rcx
+        (&[0xc1, 0xc8, 8, 0x39, 0xc8], 3),             // ror eax,8 / cmp
+        (&[0x89, 0xd8, 0xc1, 0xe8, 4, 0x39, 0xc8], 3), // mov eax,ebx / shr eax,4 / cmp
+        (&[0x89, 0xd8, 0x03, 0xc1, 0x39, 0xc8], 3),    // mov eax,ebx / add eax,ecx / cmp
+        (&[0x89, 0xd8, 0x83, 0xe0, 7, 0x39, 0xc8], 3), // mov eax,ebx / and eax,7 / cmp
+    ];
+    for &(bytes, words) in cases {
+        let e = compile_block(CODE, bytes, &EmitConfig::default(), &mut code, &mut sites, &mut links).unwrap();
+        assert_eq!(e.guest_bytes as usize, bytes.len());
+        assert!(links[0].offset - e.body_offset <= words * 4, "{bytes:x?}");
+    }
+    // A fault on the second instruction must observe the copied destination.
+    let bytes = [0x89, 0xd8, 0x03, 0x07]; // mov eax,ebx / add eax,[rdi]
+    let e = compile_block(CODE, &bytes, &EmitConfig::default(), &mut code, &mut sites, &mut links).unwrap();
+    assert_eq!(e.sites_len, 1);
+    assert_eq!((sites[0].guest_offset, sites[0].native_offset), (2, e.body_offset + 4));
 }
 
 #[test]
