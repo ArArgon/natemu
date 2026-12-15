@@ -324,6 +324,12 @@ impl<'a> Emitter<'a> {
         let insn_cap = header.count.min(cfg.max_insns);
         let mut ended_by_insn = false;
         while idx < insn_cap {
+            if matches!(insns[idx].insn.op, 0x89 | 0x8b) && idx + 1 < insn_cap
+                && self.try_emit_mov_pair(&insns[idx].insn, &insns[idx + 1].insn, live[idx + 1])?
+            {
+                idx += 2;
+                continue;
+            }
             if let Some(run_len) = self.try_emit_push_run(insns, idx, insn_cap)? {
                 idx += run_len;
                 continue;
@@ -1180,7 +1186,9 @@ impl<'a> Emitter<'a> {
         if !fl.need_pf_or_af() {
             return Ok(());
         }
-        self.code.mov_reg(false, PF_REG, res)?;
+        if res != PF_REG {
+            self.code.mov_reg(false, PF_REG, res)?;
+        }
         if fl.need_af() {
             self.code.mov_reg(false, AF_REG, PF_REG)?;
         }
@@ -1236,7 +1244,10 @@ impl<'a> Emitter<'a> {
                     }
                     self.emit_pf_af_arith(fl, res_out, lhs, rhs)?;
                 } else {
-                    if need_res && fl.need_af() {
+                    // CMP has no guest destination. Keep the difference directly in the
+                    // PF register (AF also uses its bit 4), or discard it for NZCV alone.
+                    let res_out = if op.writes_dst() { res_out } else if need_res { PF_REG } else { XZR };
+                    if fl.need_af() {
                         self.code.eor_shifted(false, AF_REG, lhs, rhs, Shift::Lsl, 0)?;
                     }
                     if is_sub {
@@ -1252,7 +1263,7 @@ impl<'a> Emitter<'a> {
                     } else {
                         self.code.add_shifted(w, res_out, lhs, rhs, Shift::Lsl, 0)?;
                     }
-                    if fl.need_pf_or_af() {
+                    if op.writes_dst() && fl.need_pf_or_af() {
                         self.code.mov_reg(false, PF_REG, res_out)?;
                     }
                 }
@@ -1375,62 +1386,54 @@ impl<'a> Emitter<'a> {
         imm: u64,
         fl: FlagInfo,
     ) -> Result<(), ()> {
+        let src = self.reg_or_tmp(SCR_T1, dst_x86, size, rex, size < 4)?;
+        let dst = if size >= 4 { gpr(dst_x86) } else { SCR_T2 };
+        self.emit_alu_imm(alu, size, src, dst, imm, fl)?;
+        if size < 4 && alu.writes_dst() {
+            self.write_reg(dst_x86, size, rex, dst)?;
+        }
+        Ok(())
+    }
+
+    // Native input and output may differ for a folded MOV. CMP ignores the output.
+    fn emit_alu_imm(
+        &mut self,
+        alu: AluOp,
+        size: u8,
+        src: u8,
+        d: u8,
+        imm: u64,
+        fl: FlagInfo,
+    ) -> Result<(), ()> {
         let w = wide(size);
         if size >= 4 {
-            let d = gpr(dst_x86);
             if matches!(alu, AluOp::Add | AluOp::Sub | AluOp::Cmp)
                 && let Some((neg, imm12, shift12)) = Self::encode_add_sub_imm12(w, imm)
             {
-                let need_pf_af = fl.need_pf_or_af();
-                if !alu.writes_dst() {
-                    let dst = if need_pf_af { SCR_T2 } else { XZR };
-                    if fl.need_af() {
-                        if imm & 0x10 != 0 {
-                            self.code.eor_imm(false, AF_REG, d, 0x10)?;
-                        } else {
-                            self.code.mov_reg(false, AF_REG, d)?;
-                        }
-                    }
-                    if fl.need_nzcv() {
-                        if neg {
-                            self.code.adds_imm(w, dst, d, imm12, shift12)?;
-                        } else {
-                            self.code.subs_imm(w, dst, d, imm12, shift12)?;
-                        }
-                        self.cf_inv = true;
-                    } else if need_pf_af {
-                        if neg {
-                            self.code.add_imm(w, dst, d, imm12, shift12)?;
-                        } else {
-                            self.code.sub_imm(w, dst, d, imm12, shift12)?;
-                        }
-                    }
-                    if need_pf_af {
-                        self.code.mov_reg(false, PF_REG, dst)?;
-                    }
-                    return Ok(());
-                }
                 if fl.need_af() {
                     if imm & 0x10 != 0 {
-                        self.code.eor_imm(false, AF_REG, d, 0x10)?;
+                        self.code.eor_imm(false, AF_REG, src, 0x10)?;
                     } else {
-                        self.code.mov_reg(false, AF_REG, d)?;
+                        self.code.mov_reg(false, AF_REG, src)?;
                     }
                 }
-                let eff_sub = matches!(alu, AluOp::Sub) ^ neg;
+                let dst = if alu.writes_dst() { d } else if fl.need_pf_or_af() { PF_REG } else { XZR };
+                let sub = !matches!(alu, AluOp::Add);
                 if fl.need_nzcv() {
-                    if eff_sub {
-                        self.code.subs_imm(w, d, d, imm12, shift12)?;
+                    if sub ^ neg {
+                        self.code.subs_imm(w, dst, src, imm12, shift12)?;
                     } else {
-                        self.code.adds_imm(w, d, d, imm12, shift12)?;
+                        self.code.adds_imm(w, dst, src, imm12, shift12)?;
                     }
-                    self.cf_inv = matches!(alu, AluOp::Sub);
-                } else if eff_sub {
-                    self.code.sub_imm(w, d, d, imm12, shift12)?;
-                } else {
-                    self.code.add_imm(w, d, d, imm12, shift12)?;
+                    self.cf_inv = sub;
+                } else if dst != XZR {
+                    if sub ^ neg {
+                        self.code.sub_imm(w, dst, src, imm12, shift12)?;
+                    } else {
+                        self.code.add_imm(w, dst, src, imm12, shift12)?;
+                    }
                 }
-                if need_pf_af {
+                if alu.writes_dst() && fl.need_pf_or_af() {
                     self.code.mov_reg(false, PF_REG, d)?;
                 }
                 return Ok(());
@@ -1453,7 +1456,7 @@ impl<'a> Emitter<'a> {
                             }
                         }
                         (AluOp::Xor, false) => {
-                            self.code.mvn_reg(w, d, d)?;
+                            self.code.mvn_reg(w, d, src)?;
                             if fl.need_nzcv() {
                                 self.code.cmp_imm(w, d, 0, false)?;
                                 self.cf_inv = true;
@@ -1469,8 +1472,8 @@ impl<'a> Emitter<'a> {
                             self.emit_pf_af_logic(fl, d)?;
                         }
                         _ => {
-                            if !w {
-                                self.code.mov_reg(false, d, d)?;
+                            if !w || d != src {
+                                self.code.mov_reg(w, d, src)?;
                             }
                             if fl.need_nzcv() {
                                 self.code.cmp_imm(w, d, 0, false)?;
@@ -1484,13 +1487,13 @@ impl<'a> Emitter<'a> {
                 if logical_immediate(imm, if w { 64 } else { 32 }).is_some() {
                     match alu {
                         AluOp::And => {
-                            self.code.and_imm(w, d, d, imm)?;
+                            self.code.and_imm(w, d, src, imm)?;
                         }
                         AluOp::Or => {
-                            self.code.orr_imm(w, d, d, imm)?;
+                            self.code.orr_imm(w, d, src, imm)?;
                         }
                         _ => {
-                            self.code.eor_imm(w, d, d, imm)?;
+                            self.code.eor_imm(w, d, src, imm)?;
                         }
                     }
                     if fl.need_nzcv() {
@@ -1509,14 +1512,7 @@ impl<'a> Emitter<'a> {
             self.code.load_u64(SCR_T3, imm)?;
             SCR_T3
         };
-        let lhs = self.reg_or_tmp(SCR_T1, dst_x86, size, rex, size < 4)?;
-        let direct = alu.writes_dst() && size >= 4;
-        let res_out = if direct { gpr(dst_x86) } else { SCR_T2 };
-        self.emit_alu_compute(alu, size, lhs, rhs, res_out, fl)?;
-        if alu.writes_dst() && !direct {
-            self.write_reg(dst_x86, size, rex, SCR_T2)?;
-        }
-        Ok(())
+        self.emit_alu_compute(alu, size, src, rhs, d, fl)
     }
 
     fn emit_test_imm(&mut self, size: u8, lhs: u8, imm: u64, fl: FlagInfo) -> Result<(), ()> {
@@ -1536,9 +1532,9 @@ impl<'a> Emitter<'a> {
         let w = wide(size);
         if size >= 4 && logical_immediate(imm, if w { 64 } else { 32 }).is_some() {
             if fl.need_pf_or_af() {
-                self.code.ands_imm(w, SCR_T2, lhs, imm)?;
+                self.code.ands_imm(w, PF_REG, lhs, imm)?;
                 self.cf_inv = false;
-                self.emit_pf_af_logic(fl, SCR_T2)?;
+                self.emit_pf_af_logic(fl, PF_REG)?;
             } else if fl.need_nzcv() {
                 self.code.tst_imm(w, lhs, imm)?;
                 self.cf_inv = false;
@@ -1547,20 +1543,21 @@ impl<'a> Emitter<'a> {
         }
         if size < 4 {
             let sh = shift_amt(size);
-            if !fl.need_pf_or_af() && fl.need_nzcv() && logical_immediate(imm << sh, 32).is_some() {
-                self.code.lsl_imm(false, SCR_T4, lhs, sh)?;
-                self.code.tst_imm(false, SCR_T4, imm << sh)?;
-                self.cf_inv = false;
-                return Ok(());
-            }
             if logical_immediate(imm, 32).is_some() {
-                self.code.and_imm(false, SCR_T2, lhs, imm)?;
+                // The immediate masks off all higher bits. SF is already clear when it
+                // also masks off the guest sign bit.
+                let res = if fl.need_pf_or_af() { PF_REG } else { SCR_T2 };
+                self.code.and_imm(false, res, lhs, imm)?;
                 if fl.need_nzcv() {
-                    self.code.lsl_imm(false, SCR_T4, SCR_T2, sh)?;
-                    self.code.cmp_imm(false, SCR_T4, 0, false)?;
+                    if imm & (1 << (31 - sh)) != 0 {
+                        self.code.lsl_imm(false, SCR_T4, res, sh)?;
+                        self.code.cmp_imm(false, SCR_T4, 0, false)?;
+                    } else {
+                        self.code.cmp_imm(false, res, 0, false)?;
+                    }
                     self.cf_inv = true;
                 }
-                self.emit_pf_af_logic(fl, SCR_T2)?;
+                self.emit_pf_af_logic(fl, res)?;
                 return Ok(());
             }
         }
@@ -1771,6 +1768,44 @@ impl<'a> Emitter<'a> {
 
     // ---- Main Instruction Dispatcher ----
 
+    /// Fold a register copy into a matching full-width write. Neither instruction
+    /// has a fault site or an exit, so there is no observable intermediate state.
+    fn try_emit_mov_pair(&mut self, mov: &Insn, i: &Insn, fl: FlagInfo) -> Result<bool, ()> {
+        let size = mov.osz();
+        if size < 4 || mov.mem() || i.mem() || i.osz() != size {
+            return Ok(false);
+        }
+        let (dst, src) = if mov.op == 0x89 { (mov.rm, mov.reg) } else { (mov.reg, mov.rm) };
+        if matches!(i.op, 0xc1 | 0xd1) && i.rm == dst {
+            self.emit_wide_shift(i, size, gpr(src), fl)?;
+            return Ok(true);
+        }
+        let (alu, out, rhs) = match i.op {
+            0x81 | 0x83 => (AluOp::from_bits(i.group()), i.rm, None),
+            0x00..=0x35 => {
+                let alu = AluOp::from_bits(i.op as u8 >> 3);
+                match i.op & 7 {
+                    1 => (alu, i.rm, Some(i.reg)),
+                    3 => (alu, i.reg, Some(i.rm)),
+                    5 => (alu, 0, None),
+                    _ => return Ok(false),
+                }
+            }
+            _ => return Ok(false),
+        };
+        if out != dst || matches!(alu, AluOp::Adc | AluOp::Sbb | AluOp::Cmp) {
+            return Ok(false);
+        }
+        if let Some(rhs) = rhs {
+            // Both reads see the copied value for e.g. MOV EAX,EBX / ADD EAX,EAX.
+            let rhs = if rhs == dst { src } else { rhs };
+            self.emit_alu_compute(alu, size, gpr(src), gpr(rhs), gpr(dst), fl)?;
+        } else {
+            self.emit_alu_imm(alu, size, gpr(src), gpr(dst), i.imm & size_mask(size), fl)?;
+        }
+        Ok(true)
+    }
+
     /// Emits one instruction. Returns `Ok(true)` if the instruction unconditionally ends the block.
     fn emit_insn(
         &mut self,
@@ -1943,7 +1978,7 @@ impl<'a> Emitter<'a> {
             }
             0xa8 | 0xa9 => {
                 let imm = i.imm & size_mask(bsize);
-                let lhs = self.reg_or_tmp(SCR_T1, 0, bsize, 1, bsize < 4)?;
+                let lhs = gpr(0);
                 self.emit_test_imm(bsize, lhs, imm, fl)?;
             }
 
@@ -3001,6 +3036,9 @@ impl<'a> Emitter<'a> {
             seg,
             NONE32,
         )?;
+        if matches!(alu, AluOp::Cmp) && let Some(imm) = imm_opt {
+            return self.emit_alu_imm(alu, size, SCR_T1, SCR_T2, imm, fl);
+        }
         let rhs = if rhs_is_reg {
             self.reg_or_tmp(SCR_T3, i.reg, size, i.rex, size < 4)?
         } else {
@@ -3063,7 +3101,7 @@ impl<'a> Emitter<'a> {
                     )?;
                     SCR_T1
                 } else {
-                    self.reg_or_tmp(SCR_T1, i.rm, size, i.rex, size < 4)?
+                    self.reg_or_tmp(SCR_T1, i.rm, size, i.rex, false)?
                 };
                 self.emit_test_imm(size, lhs, imm, fl)?;
             }
@@ -3648,6 +3686,27 @@ impl<'a> Emitter<'a> {
 
     // ---- Shifts & Rotates ----
 
+    /// Constant-count register shifts and rotates, optionally reading a folded MOV.
+    fn emit_wide_shift(&mut self, i: &Insn, size: u8, src: u8, fl: FlagInfo) -> Result<(), ()> {
+        let count = if i.op == 0xd1 { 1 } else { i.imm as u32 & if size == 8 { 63 } else { 31 } };
+        let dst = gpr(i.rm);
+        if count == 0 {
+            // Even a masked zero count clears the high half of a 32-bit destination.
+            return self.write_reg(i.rm, size, i.rex, src);
+        }
+        // Rotates compute flags from the result alone. Shifts may still need the input.
+        let g = i.group();
+        let res = if src == dst && g >= 4 && fl.need_nzcv() { SCR_T2 } else { dst };
+        self.emit_shift_const_val(g, size, count, src, res)?;
+        if fl.live_out != 0 {
+            self.emit_shift_const_flags(g, size, count, src, res, fl)?;
+        }
+        if res != dst {
+            self.code.mov_reg(wide(size), dst, res)?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_shift_rotate(
         &mut self,
@@ -3663,6 +3722,9 @@ impl<'a> Emitter<'a> {
         let seg = Self::mem_segment(i);
         let cmask: u32 = if size == 8 { 63 } else { 31 };
         let by_cl = matches!(i.op, 0xd2 | 0xd3);
+        if !by_cl && !i.mem() && size >= 4 {
+            return self.emit_wide_shift(i, size, gpr(i.rm), fl);
+        }
         let const_cnt = if by_cl {
             0
         } else if matches!(i.op, 0xd0 | 0xd1) {
