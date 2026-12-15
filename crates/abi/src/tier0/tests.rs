@@ -2110,15 +2110,19 @@ mod arm64_exec {
         let cfg = EmitConfig::default();
         for &op in ops {
             for cc in 0..16 {
-                let mut code = vec![0x83, 0xc2, 1]; // ADD leaves non-inverted carry
-                code.extend_from_slice(op);
-                let before = code.len();
-                code.extend_from_slice(&[0x70 + cc, 32, 0x31, 0xd2]); // Jcc / xor edx,edx
-                let fused = arena.stage(CODE + 1, &code, &cfg);
-                code.insert(before, 0x90);
-                let eager = arena.stage(CODE, &code, &cfg);
-                assert_eq!(fused.sites.len(), eager.sites.len());
-                pairs.push((code, fused, eager));
+                // XOR kills all flags. ADC still needs the producer's carry.
+                for tail in [[0x31, 0xd2], [0x11, 0xca]] {
+                    let mut code = vec![0x83, 0xc2, 1]; // ADD leaves non-inverted carry
+                    code.extend_from_slice(op);
+                    let before = code.len();
+                    code.extend_from_slice(&[0x70 + cc, 32]);
+                    code.extend_from_slice(&tail);
+                    let fused = arena.stage(CODE + 1, &code, &cfg);
+                    code.insert(before, 0x90);
+                    let eager = arena.stage(CODE, &code, &cfg);
+                    assert_eq!(fused.sites.len(), eager.sites.len());
+                    pairs.push((code, fused, eager));
+                }
             }
         }
         arena.seal();
