@@ -238,6 +238,12 @@ round trip, FEX IR/register allocation, and host admission for covered 64-bit bl
   `MOV` can supply the source of the next same-width register shift, rotate, or simple ALU operation if it overwrites
   the copied register. Both instructions must be free of fault sites and exits. The emitter substitutes both reads
   when the second instruction reads its destination twice. These choices add no block pass or allocation.
+- **Flags on conditional exits.** An adjacent `TEST` or 32/64-bit `CMP` can move flag setup into the taken
+  exit stub when the branch target is canonical, the condition does not read parity, and neither PF nor AF is
+  live on fallthrough. A wide self-`TEST` followed by `JZ` or `JNZ` can use `CBZ` or `CBNZ` if all fallthrough
+  flags are dead. Other compares keep the difference in the parity register and defer only the auxiliary-carry
+  calculation. The stub restores flags before the patchable link. Memory operands retain their original fault
+  site and the stub uses the loaded value, so no memory access is repeated.
 - **MOV store checks.** Two to four consecutive 4- or 8-byte stores can share a base alignment test when all use
   the same width, a plain common base, and displacements divisible by the width. The aligned path issues the stores
   in guest order. The unaligned path checks each access in turn, so a completed split resumes before any later
