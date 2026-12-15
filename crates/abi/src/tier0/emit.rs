@@ -4,7 +4,7 @@ use core::mem::MaybeUninit;
 
 use super::a64::{AtomicOp, CodeBuf, Cond, Extend, Shift, XZR};
 use super::decode::{Insn, NONE, RIP, Seg, canonical};
-use super::liveness::{F_CF, F_OF, F_SF, F_ZF, FlagInfo};
+use super::liveness::{F_CF, F_NZCV, F_OF, F_PF, F_SF, F_ZF, FlagInfo};
 use super::{BlockHeader, BlockPlan, DecodedInsn, EmitConfig, EmitStop, EmittedBlock, MAX_LINK_POINTS, StopReason};
 use crate::code_object::{
     CLASS_FPR, CLASS_GPR, EFFECTS_NONE, EXT_NONE, INTENT_READ, INTENT_WRITE, NONE32, NO_REG,
@@ -93,10 +93,19 @@ impl AluOp {
 }
 
 #[derive(Clone, Copy)]
+enum ExitFlags {
+    Ready,
+    Test { src: u8, cmp_wide: Option<bool> },
+    CmpReg { lhs: u8, rhs: u8 },
+    CmpImm { lhs: u8, bit4: bool },
+}
+
+#[derive(Clone, Copy)]
 struct ExitStub {
     branch_off: u32,
     target: u64,
     needs_cfinv: bool,
+    flags: ExitFlags,
 }
 
 #[derive(Clone, Copy)]
@@ -249,14 +258,15 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    fn push_exit_stub(&mut self, branch_off: u32, target: u64, needs_cfinv: bool) -> Result<(), ()> {
+    fn push_exit_stub(&mut self, branch_off: u32, target: u64, flags: ExitFlags) -> Result<(), ()> {
         if self.exits_len >= MAX_LINK_POINTS {
             return Err(());
         }
         self.exits[self.exits_len].write(ExitStub {
             branch_off,
             target,
-            needs_cfinv,
+            needs_cfinv: !self.cf_inv,
+            flags,
         });
         self.exits_len += 1;
         Ok(())
@@ -346,6 +356,13 @@ impl<'a> Emitter<'a> {
                 idx += len;
                 continue;
             }
+            if idx + 1 < insn_cap && super::is_cond_branch(&insns[idx + 1].insn)
+                && !live[idx + 1].need_pf_or_af()
+                && self.try_emit_flag_exit(dec, &insns[idx + 1], live[idx + 1])?
+            {
+                idx += 2;
+                continue;
+            }
             let fl = live[idx];
             let next_rip = self
                 .rip
@@ -367,6 +384,25 @@ impl<'a> Emitter<'a> {
             let ex = unsafe { self.exits[k].assume_init_read() };
             let stub_off = self.code.offset();
             self.code.patch_branch(ex.branch_off, stub_off)?;
+            // Restore the taken edge before its patchable link, including on direct links.
+            match ex.flags {
+                ExitFlags::Ready => {}
+                ExitFlags::Test { src, cmp_wide } => {
+                    if let Some(w) = cmp_wide {
+                        self.code.cmp_imm(w, src, 0, false)?;
+                    }
+                    if src != PF_REG {
+                        self.code.mov_reg(false, PF_REG, src)?;
+                    }
+                    self.code.mov_reg(false, AF_REG, src)?;
+                }
+                ExitFlags::CmpReg { lhs, rhs } => {
+                    self.code.eor_shifted(false, AF_REG, lhs, rhs, Shift::Lsl, 0)?;
+                }
+                ExitFlags::CmpImm { lhs, bit4 } => {
+                    self.emit_af_imm(lhs, bit4)?;
+                }
+            }
             if ex.needs_cfinv {
                 self.code.cfinv()?;
             }
@@ -1516,11 +1552,7 @@ impl<'a> Emitter<'a> {
                 && let Some((neg, imm12, shift12)) = Self::encode_add_sub_imm12(w, imm)
             {
                 if fl.need_af() {
-                    if imm & 0x10 != 0 {
-                        self.code.eor_imm(false, AF_REG, src, 0x10)?;
-                    } else {
-                        self.code.mov_reg(false, AF_REG, src)?;
-                    }
+                    self.emit_af_imm(src, imm & 0x10 != 0)?;
                 }
                 let dst = if alu.writes_dst() { d } else if fl.need_pf_or_af() { PF_REG } else { XZR };
                 let sub = !matches!(alu, AluOp::Add);
@@ -1872,6 +1904,76 @@ impl<'a> Emitter<'a> {
     }
 
     // ---- Main Instruction Dispatcher ----
+
+    fn emit_af_imm(&mut self, src: u8, bit4: bool) -> Result<(), ()> {
+        if bit4 {
+            self.code.eor_imm(false, AF_REG, src, 0x10)?;
+        } else {
+            self.code.mov_reg(false, AF_REG, src)?;
+        }
+        Ok(())
+    }
+
+    /// The caller checked that neither PF nor AF is live on fallthrough. Only the
+    /// adjacent taken edge can observe the deferred values, before any register reuse.
+    fn try_emit_flag_exit(&mut self, dec: &DecodedInsn, jcc: &DecodedInsn, fall: FlagInfo) -> Result<bool, ()> {
+        let i = &dec.insn;
+        let cc = jcc.insn.op as u8 & 15;
+        if matches!(cc, 10 | 11) {
+            return Ok(false);
+        }
+        let next = self.rip.wrapping_add(u64::from(jcc.guest_offset));
+        let target = next.wrapping_add(u64::from(jcc.insn.len)).wrapping_add(jcc.insn.imm);
+        if !canonical(target) {
+            return Ok(false);
+        }
+
+        let size = i.osz();
+        let flags = match i.op {
+            0x85 if !i.mem() && i.reg == i.rm && size >= 4 => {
+                let src = gpr(i.rm);
+                // CBZ leaves NZCV untouched. Only the taken path needs the TEST flags.
+                if matches!(cc, 4 | 5) && fall.live_out == 0 {
+                    let br = if cc == 4 {
+                        self.code.cbz(wide(size), src, 0)?
+                    } else {
+                        self.code.cbnz(wide(size), src, 0)?
+                    };
+                    self.cf_inv = true; // taken CMP sets C = !CF, fallthrough carry is dead
+                    self.push_exit_stub(br, target, ExitFlags::Test { src, cmp_wide: Some(wide(size)) })?;
+                    return Ok(true);
+                }
+                self.code.cmp_imm(wide(size), src, 0, false)?;
+                self.cf_inv = true;
+                self.emit_cond_exit(cc, target, ExitFlags::Test { src, cmp_wide: None })?;
+                return Ok(true);
+            }
+            0x84 | 0x85 | 0xa8 | 0xa9 => ExitFlags::Test { src: PF_REG, cmp_wide: None },
+            0xf6 | 0xf7 if i.group() == 0 => ExitFlags::Test { src: PF_REG, cmp_wide: None },
+            0x39 | 0x3b if size >= 4 => ExitFlags::CmpReg {
+                lhs: gpr(i.reg),
+                rhs: if i.mem() { SCR_T1 } else { gpr(i.rm) },
+            },
+            0x3d | 0x81 | 0x83 if size >= 4 && (i.op == 0x3d || i.group() == 7) => ExitFlags::CmpImm {
+                lhs: if i.op == 0x3d { gpr(0) } else if i.mem() { SCR_T1 } else { gpr(i.rm) },
+                bit4: i.imm & 0x10 != 0,
+            },
+            _ => return Ok(false),
+        };
+        // A wide CMP writes its difference straight into PF_REG. Memory forms keep
+        // the one original load (and its Site) in SCR_T1 across the adjacent branch.
+        self.emit_insn(i, u32::from(dec.guest_offset), next, FlagInfo { live_out: F_NZCV | F_PF })?;
+        self.emit_cond_exit(cc, target, flags)?;
+        Ok(true)
+    }
+
+    fn emit_cond_exit(&mut self, cc: u8, target: u64, flags: ExitFlags) -> Result<(), ()> {
+        if matches!(cc, 6 | 7) {
+            self.ensure_cf_inverted(true)?;
+        }
+        let br = self.code.b_cond(self.cond_a64(cc), 0)?;
+        self.push_exit_stub(br, target, flags)
+    }
 
     /// Fold a register copy into a matching full-width write. Neither instruction
     /// has a fault site or an exit, so there is no observable intermediate state.
@@ -2347,14 +2449,9 @@ impl<'a> Emitter<'a> {
                         } else {
                             self.code.tbnz(SCR_T3, 0, 0)?
                         };
-                        self.push_exit_stub(br, target, !self.cf_inv)?;
+                        self.push_exit_stub(br, target, ExitFlags::Ready)?;
                     } else {
-                        if cc == 6 || cc == 7 {
-                            self.ensure_cf_inverted(true)?;
-                        }
-                        let cond = self.cond_a64(cc);
-                        let br = self.code.b_cond(cond, 0)?;
-                        self.push_exit_stub(br, target, !self.cf_inv)?;
+                        self.emit_cond_exit(cc, target, ExitFlags::Ready)?;
                     }
                 } else {
                     if cc == 6 || cc == 7 {
