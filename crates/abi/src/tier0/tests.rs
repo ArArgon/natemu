@@ -2356,6 +2356,50 @@ mod arm64_exec {
     }
 
     #[test]
+    fn exec_mov_store_run_split_and_resume() {
+        let mut ram = HostRam::new(DATA, 16 * 1024);
+        let mut arena = ExecArena::new(4096);
+        let block = arena.stage(CODE, &[
+            0x48, 0x89, 0x43, 0xf8,             // [rbx-8] = rax
+            0x48, 0x89, 0x0b,                   // [rbx] = rcx
+            0x48, 0xc7, 0x43, 8, 0, 0, 0, 0,    // [rbx+8] = 0
+            0x48, 0x89, 0x53, 16,               // [rbx+16] = rdx
+        ], &EmitConfig::default());
+        arena.seal();
+        let mut fb = [0; 0x500];
+        let values = [1, 2, 0, 3];
+        let page = ((ram.va(0x1000) + 4095) & !4095) - ram.va(0);
+        // All offsets around the boundary, including aligned, unaligned in-page,
+        // and a real split at each store. A trap must leave later stores untouched.
+        for start in (page as usize - 32)..=(page as usize + 8) {
+            let mut st = init_state_with_flags(2 | ARITHMETIC_FLAGS, &mut fb);
+            st.gpr[..4].copy_from_slice(&[1, 2, 3, ram.va(start + 8)]);
+            for j in 0..4 {
+                ram.write_u64(start + 8 * j, u64::MAX);
+            }
+            arena.run(&block, &mut st);
+            if let Some(k) = (0..4).find(|j| (ram.va(start + 8 * j) & 4095) > 4088) {
+                assert!(st.exit_tag >= TAG_SITE_BASE);
+                let split = block.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+                assert_eq!((split.kind, split.guest_offset), (kind::SPLIT, [0, 4, 7, 15][k]));
+                for (j, &val) in values.iter().enumerate() {
+                    assert_eq!(ram.read_u64(start + 8 * j), if j < k { val } else { u64::MAX });
+                }
+                // Model execution::split completing the store and resuming at paired STR + 4.
+                ram.write_u64(start + 8 * k, st.read_a64_reg(split.data_reg[0]));
+                let mut tail = block.clone();
+                tail.entry_off += split.guest_offset2 as usize; // entry was at code + 4
+                arena.run(&tail, &mut st);
+            }
+            assert_eq!(st.exit_tag, 0);
+            assert_eq!(guest_flags(2, st.nzcv, st.pf, st.af, true) & ARITHMETIC_FLAGS, ARITHMETIC_FLAGS);
+            for (j, &val) in values.iter().enumerate() {
+                assert_eq!(ram.read_u64(start + 8 * j), val);
+            }
+        }
+    }
+
+    #[test]
     fn exec_split_store_cold_filter_and_push_run_coalescing() {
         use crate::code_object::{SEG_DS, SEG_SS, WB_POST, WB_PRE, kind};
 
@@ -2538,6 +2582,30 @@ mod arm64_exec {
         let cs = b_call_reg.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
         assert_eq!((cs.kind, cs.writeback, cs.writeback_delta, cs.imm), (kind::SPLIT, WB_PRE, -8, -8));
         assert_eq!(st.gpr[4], page1 + 4);
+    }
+}
+
+#[test]
+fn mov_store_run_eligibility() {
+    let cfg = EmitConfig::default();
+    let pair = [0x89, 0x03, 0x89, 0x4b, 4]; // [rbx] = eax, [rbx+4] = ecx
+    assert_eq!(check_emitted_invariants(CODE, &pair, &cfg).sites_len, 5);
+    let mut sites = [unsafe { core::mem::zeroed() }; 4];
+    let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
+    let e = compile_block(CODE, &pair, &cfg, &mut [0; 256], &mut sites, &mut links).unwrap();
+    assert_eq!(e.sites_len, 4); // tight buffer falls back to separate checks
+    for second in [
+        &[0x89, 0x0a][..],          // different base
+        &[0x89, 0x4b, 2],           // misaligned displacement
+        &[0x89, 0x0c, 0x03],        // index
+        &[0x64, 0x89, 0x0b],        // FS
+        &[0x65, 0x89, 0x0b],        // GS
+        &[0x48, 0x89, 0x0b],        // mixed width
+        &[0xc7, 0x03, 1, 0, 0, 0],  // nonzero immediate
+    ] {
+        let seq = [&pair[..2], second].concat();
+        let e = check_emitted_invariants(CODE, &seq, &cfg);
+        assert_eq!((e.guest_insns, e.sites_len), (2, 4));
     }
 }
 
