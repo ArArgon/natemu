@@ -2586,6 +2586,26 @@ mod arm64_exec {
 }
 
 #[test]
+fn rip_store_checks_follow_the_page_offset() {
+    let cfg = EmitConfig::default();
+    // mov [rip + 0xff1], rax. Relative to page base the effective address is 0xff8.
+    let store = [0x48, 0x89, 0x05, 0xf1, 0x0f, 0, 0];
+    for base in [CODE, CODE + 0x4000] {
+        for (delta, sites) in [(0, 1), (1, 2), (7, 2), (8, 1), (9, 1)] {
+            let e = check_emitted_invariants(base + delta, &store, &cfg);
+            assert!(e.relocatable);
+            assert_eq!(e.sites_len, sites);
+        }
+    }
+    let imm = [0xc7, 0x05, 0, 0, 0, 0, 3, 0, 0, 0];
+    assert_eq!(check_emitted_invariants(CODE, &imm, &cfg).sites_len, 1);
+    for seg in [0x64, 0x65] {
+        let seq = [&[seg][..], &imm].concat();
+        assert_eq!(check_emitted_invariants(CODE, &seq, &cfg).sites_len, 2);
+    }
+}
+
+#[test]
 fn mov_store_run_eligibility() {
     let cfg = EmitConfig::default();
     let pair = [0x89, 0x03, 0x89, 0x4b, 4]; // [rbx] = eax, [rbx+4] = ecx
