@@ -847,10 +847,10 @@ pub mod cache {
         /// Default positive sample threshold per owner (8 * 2 ms = 16 ms at 500 Hz promotion bell rate).
         pub const PROMOTION_THRESHOLD_DEFAULT: u64 = 8;
         pub const PROMOTION_BUDGET_DEFAULT: u64 = 4 << 20;
-        /// Stage 1 hot-page promotion defaults (100 Hz = 10_000 us, Warm K=2, Persistently Hot K=3, fallback F=2).
+        /// Stage 1 hot-page promotion defaults (100 Hz = 10_000 us, Warm K=12, Persistently Hot K=20, fallback F=2).
         pub const PROMOTION_HOT_PAGE_INTERVAL_US_DEFAULT: u64 = 10_000;
-        pub const PROMOTION_WARM_THRESHOLD_DEFAULT: u64 = 2;
-        pub const PROMOTION_HOT_THRESHOLD_DEFAULT: u64 = 3;
+        pub const PROMOTION_WARM_THRESHOLD_DEFAULT: u64 = 12;
+        pub const PROMOTION_HOT_THRESHOLD_DEFAULT: u64 = 20;
         pub const PROMOTION_FALLBACK_SAMPLES_DEFAULT: u64 = 2;
         pub const PROMO_CLAIMS: usize = 1024;
         pub const PROMO_SAMPLES: usize = 16384;
@@ -9714,8 +9714,8 @@ mod tests {
         assert_eq!(MODE, 67);
         assert_eq!(cache::store::PROMOTION_THRESHOLD_DEFAULT, 8);
         assert_eq!(cache::store::PROMOTION_HOT_PAGE_INTERVAL_US_DEFAULT, 10_000);
-        assert_eq!(cache::store::PROMOTION_WARM_THRESHOLD_DEFAULT, 2);
-        assert_eq!(cache::store::PROMOTION_HOT_THRESHOLD_DEFAULT, 3);
+        assert_eq!(cache::store::PROMOTION_WARM_THRESHOLD_DEFAULT, 12);
+        assert_eq!(cache::store::PROMOTION_HOT_THRESHOLD_DEFAULT, 20);
         assert_eq!(cache::store::PROMOTION_FALLBACK_SAMPLES_DEFAULT, 2);
         assert_eq!(core::mem::size_of::<cache::store::HotPageEntry>(), 32);
         assert_eq!(core::mem::align_of::<cache::store::HotPageEntry>(), 32);

@@ -606,8 +606,8 @@ mod tests {
         assert_eq!(d.profile.start, ProfileStart::Run);
         assert_eq!(d.translation.promotion_threshold, 8);
         assert_eq!(d.translation.promotion_interval_us, None);
-        assert_eq!(d.translation.promotion_warm_threshold, 2);
-        assert_eq!(d.translation.promotion_hot_threshold, 3);
+        assert_eq!(d.translation.promotion_warm_threshold, 12);
+        assert_eq!(d.translation.promotion_hot_threshold, 20);
         assert_eq!(d.translation.promotion_fallback_samples, 2);
         assert_eq!(Promotion::Fexc.default_interval_us(), 2_000);
         assert_eq!(Promotion::HotPage.default_interval_us(), 10_000);

@@ -358,7 +358,7 @@ unslotted `"hot-page"`; enabled modes require `debug.translation.tier0 = true`).
   `hot_page_set_locks` try-lock bitset serializing rare Pass-2 allocations while Pass-1 updates and readers stay 100%
   lock-free, inside the existing 2 MiB store header block, cleared on quiescent `reclaim_store_stopped` / `host_flush`
   and expired automatically by `Header::epoch`).
-  Two-level thresholds (`promotion_warm_threshold`, default `2`; `promotion_hot_threshold`, default `3`, `0` = Warm-only;
+  Two-level thresholds (`promotion_warm_threshold`, default `12`; `promotion_hot_threshold`, default `20`, `0` = Warm-only;
   `promotion_fallback_samples`, default `2`): `Warm` publishes `prefer_fexc` immediately (no stop/invalidation) so
   `reused()` passes `allow_tier0 = !cache::page_prefers_fexc(gpa0, fetch_gen[0])` into `cache::template_filtered` ->
   `cache_s1::template_match` and `try_tier0()` skips Tier-0 (fast paths untouched); `Persistently Hot` enqueues
