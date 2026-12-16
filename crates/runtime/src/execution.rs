@@ -735,8 +735,10 @@ unsafe fn find_from(
             );
             continue;
         }
-        if (s.cpu.rflags & RFLAGS_RF != 0 || s.cpu.mov_ss != 0 || s.sti_shadow != 0)
-            && (cache::code_of(block).flags & (cache::SLOTTED | cache::REGION) != 0 || first_test_fires(block))
+        let code_flags = cache::code_of(block).flags;
+        let step_for_shadow = s.cpu.rflags & RFLAGS_RF != 0 || s.cpu.mov_ss != 0 || s.sti_shadow != 0;
+        if (step_for_shadow && (code_flags & cache::SLOTTED != 0 || first_test_fires(block)))
+            || (region_needs_step(s) && code_flags & cache::REGION != 0)
         {
             match unsafe { step_here(s) } {
                 Some(block) => return Some((block, 0)),
@@ -837,6 +839,18 @@ fn trap_due(s: &mut State) -> bool {
         },
     );
     true
+}
+/// Whether a `cache::REGION` block must fall back to a 1-instruction `step_here` instead of entering directly.
+/// Plain `RFLAGS.RF` (set on every `#PF` exception frame before `IRETQ`) with no armed breakpoints/TF/debug, and
+/// `sti_shadow` (without `mov_ss`), can enter `REGION` directly; `doorbell` handles any interrupt at an entry
+/// `RegionStop` while `shadow_entry`/`rf_entry_pc` is active.
+#[inline(always)]
+fn region_needs_step(s: &State) -> bool {
+    s.cpu.mov_ss != 0
+        || (s.cpu.rflags & RFLAGS_RF != 0
+            && (s.cpu.dr[5] & DR7_ENABLES != 0
+                || s.cpu.rflags & RFLAGS_TF != 0
+                || s.debug != 0))
 }
 /// M2 task 4: whether `block`, entered now, would leave at its first instruction before anything ran: its test of the
 /// x87 stack top and tags it was compiled for would miss (the pair in the guest-state page against the test's constant,
@@ -2107,12 +2121,14 @@ unsafe fn sys_commit(
     // current block the same way.) Anything else goes the long way below, which fills the entry.
     let rf = s.cpu.rflags & RFLAGS_RF != 0;
     let shadowed = s.cpu.mov_ss != 0 || s.sti_shadow != 0;
+    let region_step = region_needs_step(s);
     let fast_declines = |b: &Block| {
         b.flags & cache::SYSTEM != 0
-            || (rf && (b.flags & cache::STI_FIRST != 0 || first_test_fires(b)))
+            || ((rf || shadowed) && (b.flags & cache::STI_FIRST != 0 || first_test_fires(b)))
             || ((rf || shadowed)
-                && (b.flags & (cache::SLOTTED | cache::REGION) != 0
-                    || cache::code_of(b).flags & (cache::SLOTTED | cache::REGION) != 0))
+                && (b.flags & cache::SLOTTED != 0 || cache::code_of(b).flags & cache::SLOTTED != 0))
+            || (region_step
+                && (b.flags & cache::REGION != 0 || cache::code_of(b).flags & cache::REGION != 0))
     };
     if s.cpu.rip != s.stop_at {
         let p = crate::perf::enter(crate::perf::LOOKUP);
@@ -5641,8 +5657,8 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
         }
         assert!(
             is_step
-                || (!((s.cpu.rflags & RFLAGS_RF != 0 || shadowed)
-                    && code.flags & (cache::SLOTTED | cache::REGION) != 0)
+                || (!((s.cpu.rflags & RFLAGS_RF != 0 || shadowed) && code.flags & cache::SLOTTED != 0)
+                    && !(region_needs_step(s) && code.flags & cache::REGION != 0)
                     && code.flags & cache::DETACHED == 0)
         );
         (is_step, code_id, cache::block_entry(code))
@@ -6682,6 +6698,49 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
         }
         unsafe { dispatch(&mut s) }
     }
+    let offset = cache::native_offset(b, pc);
+    // Variant C loop-header region entered under `sti_shadow` or `RFLAGS.RF`: `cache::tail(b, true)` patches
+    // `stops[0]` (`PrivateAOffset`) to `STOP_WORD`, which would stop before guest instruction 0 executes. At any
+    // word in `[ENTRY_OFFSET..=stops[0].native_offset]` (entry NOP + hoisted constant loads + entry stop), guest
+    // state is canonical at `b.rip`; bank and single-step one instruction via `step_here` (preserving `sti_shadow`
+    // if active, clearing `shadow_entry` and `rf_entry_pc` so progress is strictly bounded even if reached via a
+    // backedge on a later iteration).
+    let entry_stop_off = if b.flags & cache::REGION != 0 {
+        let entry_goff = (b.rip & 0xfff) as u32;
+        cache::region_stops(b)
+            .first()
+            .filter(|st| st.guest_offset == entry_goff)
+            .map(|st| u64::from(st.native_offset))
+    } else {
+        None
+    };
+    let entry_va = cache::block_entry(b);
+    let had_sti_shadow = s.shadow_entry == entry_va;
+    let had_rf_entry = s.mid_string == 0
+        && s.cpu.rflags & RFLAGS_RF != 0
+        && cache::control().rf_entry_pc == entry_va;
+    if entry_stop_off.is_some_and(|stop_off| {
+        (had_sti_shadow || had_rf_entry)
+            && pc == elr
+            && offset >= u64::from(ENTRY_OFFSET)
+            && offset <= stop_off
+    }) {
+        let mut s = at_once(s, b.rip);
+        s.shadow_entry = 0;
+        cache::control().rf_entry_pc = 0;
+        if had_sti_shadow {
+            s.sti_shadow = 1;
+        }
+        s.stops_entry += 1;
+        take_invalidations(&mut s);
+        match unsafe { step_here(&mut s) } {
+            Some(_) => unsafe {
+                try_enter(&mut s, None);
+                dispatch(&mut s)
+            },
+            None => unsafe { dispatch(&mut s) },
+        }
+    }
     // (A fallback step's stop is wanted already: its first doorbell's.)
     if ring != Ring::Step {
         want(&mut s, b.flags & cache::STEP != 0);
@@ -6696,7 +6755,6 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
     if random_stop && cache::control().stop_rounds % 8 == 4 {
         resume(&s, elr)
     }
-    let offset = cache::native_offset(b, pc);
     // At an exit word or a Variant C canonical `RegionStop` (not from a probe): stop at once.
     if pc == elr {
         if exit_boundary(b, offset, frame).is_some() {

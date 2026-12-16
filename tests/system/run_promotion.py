@@ -2267,6 +2267,287 @@ def _run_region_b1_irred_and_split(a, host, runtime):
     return problems
 
 
+def _run_region_rf_sti_shadow(a, host, runtime):
+    """Fix 1 regression test:
+    - Phase 1: qualify `loop_rip` (`hot_pa + 1`) as a loop-header `REGION` (`stops[0]` at `PrivateAOffset`).
+    - Phase 2: 500x `#PF -> IRETQ (RFLAGS.RF=1, DR7=0)` returning directly to `loop_rip`: must NOT trigger a
+      `REQUEST_STEP` host-exit storm, must confirm `#PF` frame has `RF=1`, and must clear `RF` on exit (`INT 0x41`).
+    - Phase 3: 500x `STI` (`hot_pa`, falling straight into `loop_rip` with `sti_shadow=1`) under concurrent async
+      x2APIC IPIs (vector 0x50) from CPU 1 + 20x pending self-IPIs: must NOT trigger a `REQUEST_STEP` storm and
+      must NEVER deliver an IRQ at `loop_rip` before guest instruction 0 (`mov [rsi], r8`) executes."""
+    hot_pa = 0x2a0000
+    idt_pa = 0x2b1000
+    pf_pa = 0x2b2000
+    trap_pa = 0x2b2400
+    irq_pa = 0x2b2800
+    state_pa = 0x2b3000  # +0: pf_count, +8: rf_leaked, +16: irq_count, +24: bad_shadow, +32: pf_had_rf
+    sync_pa = 0x2b3800   # +0: phase flag (0=wait, 1=send IPIs, 2=stop), +8: cpu1 done
+    kstack0_pa = 0x2b4000
+    kstack1_pa = 0x2b5000
+    idtr_pa = 0x2b6000
+    gdt_pa = 0x2b7000
+    gdtr_pa = 0x2b7100
+    rw_pa = 0x2b8000
+    ro_va = 0x1_0000_1000
+
+    hot_bytes = P.asm(f"""org {hot_pa:#x}
+.sti_enter:
+    sti
+.loop:
+    mov [rsi], r8
+    inc r8
+    dec rcx
+    jnz .loop
+    jmp r14
+""")
+    assert len(hot_bytes) <= 0x1000 and hot_bytes[0] == 0xfb
+    loop_rip = hot_pa + 1
+
+    # #PF handler (vector 14: [rsp]=err, [rsp+8]=RIP, [rsp+16]=CS, [rsp+24]=RFLAGS).
+    # Verifies RF=1 is set in stacked RFLAGS, switches RSI to writable rw_pa, and IRETQs directly back to loop_rip.
+    pf_bytes = P.asm(f"""org {pf_pa:#x}
+    push rax
+    inc qword [{state_pa:#x}]
+    mov rax, [rsp + 32]
+    test eax, 0x10000
+    jz .no_rf
+    inc qword [{state_pa + 32:#x}]
+.no_rf:
+    mov rsi, {rw_pa:#x}
+    pop rax
+    add rsp, 8
+    iretq
+""")
+    # INT 0x41 trap handler: verifies RFLAGS.RF is clear on exit from the REGION.
+    trap_bytes = P.asm(f"""org {trap_pa:#x}
+    push rax
+    mov rax, [rsp + 24]
+    test eax, 0x10000
+    jz .clean
+    inc qword [{state_pa + 8:#x}]
+.clean:
+    pop rax
+    iretq
+""")
+    # Vector 0x50 IRQ handler: counts IRQs, checks that RIP == loop_rip never occurs with [rw_pa] == 0
+    # (which would mean delivery before guest instruction 0 executed under STI shadow), then sends x2APIC EOI.
+    irq_bytes = P.asm(f"""org {irq_pa:#x}
+    push rax
+    push rcx
+    push rdx
+    inc qword [{state_pa + 16:#x}]
+    mov rax, [rsp + 24]
+    cmp rax, {loop_rip:#x}
+    jne .ok
+    cmp qword [{rw_pa:#x}], 0
+    jne .ok
+    inc qword [{state_pa + 24:#x}]
+.ok:
+    mov ecx, 0x80b
+    xor eax, eax
+    xor edx, edx
+    wrmsr
+    pop rdx
+    pop rcx
+    pop rax
+    iretq
+""")
+
+    idt = bytearray(0x1000)
+    idt[14 * 16:14 * 16 + 16] = _make_idt_gate64(pf_pa)
+    idt[0x41 * 16:0x41 * 16 + 16] = _make_idt_gate64(trap_pa)
+    idt[0x50 * 16:0x50 * 16 + 16] = _make_idt_gate64(irq_pa)
+    idtr_mem = (0xfff).to_bytes(2, 'little') + idt_pa.to_bytes(8, 'little')
+    gdt_mem, gdtr_mem = _make_gdt64(gdt_pa)
+
+    p1_iters = 25_000_000
+    p2_rounds = 500
+    p2_inner = 4
+    p3_rounds = 500
+    p3_inner = 400
+    p3b_rounds = 20
+    p3b_inner = 4
+
+    code0_va = P.SYS_CODE(0)
+    main0_bytes = P.asm(f"""org {code0_va:#x}
+    mov rsp, {kstack0_pa + 0x1000:#x}
+    lgdt [{gdtr_pa:#x}]
+    lidt [{idtr_pa:#x}]
+    ; Enable x2APIC on BSP (APIC ID 0).
+    mov ecx, 0x1b
+    mov eax, 0xfee00d00
+    xor edx, edx
+    wrmsr
+    mov ecx, 0x80f
+    mov eax, 0x1ff
+    xor edx, edx
+    wrmsr
+    cli
+    mov r8, 1
+
+    ; Phase 1: qualify loop_rip (hot_pa + 1) as a loop-header REGION.
+    mov rsi, {rw_pa:#x}
+    mov rcx, {p1_iters}
+    lea r14, [rel .p2]
+    mov rbp, {loop_rip:#x}
+    jmp rbp
+.p2:
+    ; Phase 2: 500x #PF -> IRETQ (RF=1, DR7=0) landing directly on loop_rip.
+    mov rbx, {p2_rounds}
+.p2_loop:
+    mov rsi, {ro_va:#x}
+    mov rcx, {p2_inner}
+    lea r14, [rel .p2_after]
+    mov rbp, {loop_rip:#x}
+    jmp rbp
+.p2_after:
+    int 0x41
+    dec rbx
+    jnz .p2_loop
+
+    ; Phase 3a: 500x STI -> loop_rip under concurrent async IPIs from CPU 1.
+    mov qword [{sync_pa:#x}], 1
+    mov rbx, {p3_rounds}
+.p3_loop:
+    cli
+    mov qword [{rw_pa:#x}], 0
+    mov rsi, {rw_pa:#x}
+    mov rcx, {p3_inner}
+    lea r14, [rel .p3_after]
+    mov rbp, {hot_pa:#x}
+    jmp rbp
+.p3_after:
+    dec rbx
+    jnz .p3_loop
+    cli
+    mov qword [{sync_pa:#x}], 2
+.wait_c1:
+    cmp qword [{sync_pa + 8:#x}], 1
+    jne .wait_c1
+
+    ; Phase 3b: 20x STI -> loop_rip with an already-pending self-IPI vector 0x50.
+    mov rbx, {p3b_rounds}
+.p3b_loop:
+    cli
+    mov ecx, 0x830
+    mov eax, 0x00040050
+    xor edx, edx
+    wrmsr
+    mov qword [{rw_pa:#x}], 0
+    mov rsi, {rw_pa:#x}
+    mov rcx, {p3b_inner}
+    lea r14, [rel .p3b_after]
+    mov rbp, {hot_pa:#x}
+    jmp rbp
+.p3b_after:
+    dec rbx
+    jnz .p3b_loop
+
+    cli
+    mov r9,  [{state_pa:#x}]
+    mov r10, [{state_pa + 8:#x}]
+    mov r11, [{state_pa + 16:#x}]
+    mov r12, [{state_pa + 24:#x}]
+    mov r13, [{state_pa + 32:#x}]
+    hlt
+""")
+    halt0_rip = code0_va + len(main0_bytes)
+
+    code1_va = P.SYS_CODE(1)
+    main1_bytes = P.asm(f"""org {code1_va:#x}
+    mov rsp, {kstack1_pa + 0x1000:#x}
+    cli
+    mov ecx, 0x1b
+    mov eax, 0xfee00c00
+    xor edx, edx
+    wrmsr
+    mov ecx, 0x80f
+    mov eax, 0x1ff
+    xor edx, edx
+    wrmsr
+.wait_start:
+    mov rax, [{sync_pa:#x}]
+    test rax, rax
+    jz .wait_start
+.send_loop:
+    cmp qword [{sync_pa:#x}], 2
+    je .done
+    mov ecx, 0x830
+    mov eax, 0x50
+    xor edx, edx
+    wrmsr
+    mov ecx, 250
+.spin:
+    dec ecx
+    jnz .spin
+    jmp .send_loop
+.done:
+    mov qword [{sync_pa + 8:#x}], 1
+    hlt
+""")
+    halt1_rip = code1_va + len(main1_bytes)
+
+    ro_leaf = rw_pa | (P.LEAF & ~P.RW)
+    bodies = [
+        {'addr': f'{code0_va:#x}', 'code': main0_bytes.hex()},
+        {'addr': f'{code1_va:#x}', 'code': main1_bytes.hex()},
+        {'addr': f'{hot_pa:#x}', 'code': hot_bytes.hex()},
+        {'addr': f'{pf_pa:#x}', 'code': pf_bytes.hex()},
+        {'addr': f'{trap_pa:#x}', 'code': trap_bytes.hex()},
+        {'addr': f'{irq_pa:#x}', 'code': irq_bytes.hex()},
+    ]
+    mem = _sys_tables_all(2, {}, hi_overrides={ro_va: ro_leaf}) + [
+        {'addr': f'{idt_pa:#x}', 'data': bytes(idt).hex(), 'capture': False},
+        {'addr': f'{idtr_pa:#x}', 'data': idtr_mem.hex(), 'capture': False},
+        {'addr': f'{gdt_pa:#x}', 'data': gdt_mem.hex(), 'capture': False},
+        {'addr': f'{gdtr_pa:#x}', 'data': gdtr_mem.hex(), 'capture': False},
+        dict(P.zero(rw_pa, 0x1000), capture=False),
+        dict(P.zero(state_pa, 0x1000), capture=False),
+        dict(P.zero(kstack0_pa, 0x1000), capture=False),
+        dict(P.zero(kstack1_pa, 0x1000), capture=False),
+    ]
+    c0 = {**P.cpu(0, code0_va), 'cpl': 0, 'rflags': '0x2', 'cr3': P.SYS_T(0, 0)}
+    c1 = {**P.cpu(1, code1_va), 'cpl': 0, 'rflags': '0x2', 'cr3': P.SYS_T(1, 0)}
+    rc, out, err = s3.driver(
+        host, runtime, a.fexc, _machine_desc(bodies, mem, [c0, c1]), a.out / 'region-rf-sti-shadow',
+        ['--compile-deadline-ms', '30000'], timeout=60, shape=True, launch=a.launch,
+    )
+    if rc != 0 or not out:
+        return [f'region-rf-sti-shadow exit {rc}: {err.strip()[-500:]}']
+    c = out['cpus'][0]
+    c1_out = out['cpus'][1]
+    problems = []
+    if c['stop'] != 'resident' or 'halted' not in c.get('reason', '') or smp.num(c['rip']) != halt0_rip:
+        return [f"region-rf-sti-shadow cpu0 stopped {c['stop']} {c['reason']} at {c['rip']} (want {halt0_rip:#x})"]
+    if c1_out['stop'] != 'resident' or 'halted' not in c1_out.get('reason', '') or smp.num(c1_out['rip']) != halt1_rip:
+        return [f"region-rf-sti-shadow cpu1 stopped {c1_out['stop']} {c1_out['reason']} at {c1_out['rip']} (want {halt1_rip:#x})"]
+    g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
+    want_r8 = 1 + p1_iters + p2_rounds * p2_inner + p3_rounds * p3_inner + p3b_rounds * p3b_inner
+    if g['r8'] != want_r8:
+        problems.append(f"r8 mismatch {g['r8']} (want {want_r8})")
+    if g['r9'] != p2_rounds or g['r13'] != p2_rounds:
+        problems.append(f"#PF/RF mismatch pf_count={g['r9']} pf_had_rf={g['r13']} (want {p2_rounds})")
+    if g['r10'] != 0:
+        problems.append(f"RFLAGS.RF leaked after REGION exit: rf_leaked={g['r10']}")
+    if g['r11'] < p3b_rounds:
+        problems.append(f"expected irq_count >= {p3b_rounds}, got {g['r11']}")
+    if g['r12'] != 0:
+        problems.append(f"STI shadow violated (IRQ delivered at loop_rip before insn 0): bad_shadow={g['r12']}")
+    stats = c['stats']
+    if stats.get('region_compiles', 0) < 1 or stats.get('region_admission_failures', 0) != 0:
+        problems.append(f"expected region_compiles >= 1 and region_admission_failures == 0: stats={stats}")
+    # Before Fix 1, 500 IRETQ(RF=1) + 500 STI entries onto loop_rip forced >= 1000 REQUEST_STEP exits.
+    # After Fix 1, only the 20 pending-self-IPI STI shadows + rare doorbell-at-entry-shadow races step.
+    if stats.get('steps', 0) >= 250:
+        problems.append(f"REQUEST_STEP storm regressed: steps={stats.get('steps')} (want < 250 across 1000 RF+STI entries)")
+    k1 = stats['k1']
+    if k1.get('block_at_oracle_mismatches', 0) != 0:
+        problems.append(f"oracle_mismatches={k1.get('block_at_oracle_mismatches')}")
+    if c.get('links_check') != 'ok' or 'check_links ok' not in err:
+        problems.append(f"links_check={c.get('links_check')} stderr_ok={'check_links ok' in err}")
+    return problems
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
@@ -2277,7 +2558,8 @@ def main():
                                        'hot-page-loop', 'hot-page-smp-smc', 'hot-page-pic-forward',
                                        'region-hot-page-qual', 'region-loop-stop-fault',
                                        'region-sse-avx', 'region-rf-breakpoint',
-                                       'region-b1-exits-and-rmw', 'region-b1-irred-and-split'), required=True)
+                                       'region-b1-exits-and-rmw', 'region-b1-irred-and-split',
+                                       'region-rf-sti-shadow'), required=True)
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     host, runtime, lf = _runtime(a)
@@ -2313,6 +2595,8 @@ def main():
         problems = _run_region_b1_exits_and_rmw(a, host, runtime)
     elif a.case == 'region-b1-irred-and-split':
         problems = _run_region_b1_irred_and_split(a, host, runtime)
+    elif a.case == 'region-rf-sti-shadow':
+        problems = _run_region_rf_sti_shadow(a, host, runtime)
     else:
         problems = _run_runtime_variant(a, host, runtime, lf)
     print(f"promotion-{a.case}: {'ok' if not problems else problems}", flush=True)

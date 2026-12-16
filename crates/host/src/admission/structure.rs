@@ -2716,6 +2716,41 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// Whether `target` is reachable from decoded guest instruction `g` directly (one architectural step) or via a
+    /// cycle-free, bounded same-page chain of pure x86 NOPs (`x86_nop`) and unconditional direct near `jmp`s
+    /// (`0xeb` / `0xe9`). Used identically by both release `verify_region_literal_exit` and debug/test
+    /// `verify_region_iced`.
+    fn region_target_reachable_from(&self, g: u32, target: u64) -> bool {
+        use iced_x86::{Decoder, DecoderOptions, FlowControl};
+
+        let bytes = self.guest_insn(g);
+        let rip = self.c.address(u64::from(g));
+        let page_base = self.c.guest_base();
+        let mut dec = Decoder::with_ip(64, bytes, rip, DecoderOptions::NONE);
+        let insn = dec.decode();
+        if insn.is_invalid() || insn.len() != bytes.len() {
+            return false;
+        }
+        let end_rip = rip.wrapping_add(bytes.len() as u64);
+        match insn.flow_control() {
+            FlowControl::Next => trivial_chain_reaches(self.c.source, page_base, end_rip, target),
+            FlowControl::ConditionalBranch => {
+                let taken_ok = super::branch_target(bytes, end_rip) == Some(insn.near_branch_target())
+                    && trivial_chain_reaches(self.c.source, page_base, insn.near_branch_target(), target);
+                taken_ok || trivial_chain_reaches(self.c.source, page_base, end_rip, target)
+            }
+            FlowControl::UnconditionalBranch => {
+                super::branch_target(bytes, end_rip) == Some(insn.near_branch_target())
+                    && trivial_chain_reaches(self.c.source, page_base, insn.near_branch_target(), target)
+            }
+            FlowControl::Call => {
+                super::branch_target(bytes, end_rip) == Some(insn.near_branch_target())
+                    && insn.near_branch_target() == target
+            }
+            _ => false,
+        }
+    }
+
     /// Mandatory verification for every literal exit in a `SETTING_REGION` object (both `LinkPoint`s ending in
     /// `svc #LINK` and cold `ComputedExit::Literal` sequences ending in `b dispatch`).
     fn verify_region_literal_exit(&self, at: u32, offset: u32, target: u64) -> Result<(), String> {
@@ -2730,25 +2765,6 @@ impl<'a> Verifier<'a> {
         let at_exit = self.instruction(offset);
         let srcs = &self.branches[self.branches.partition_point(|&(_, t)| t < offset)
             ..self.branches.partition_point(|&(_, t)| t <= offset)];
-        let valid_guest_step = |g: u32, dest: u64| -> bool {
-            let insn = self.guest_insn(g);
-            let end = self.c.address(u64::from(g) + insn.len() as u64);
-            let direct = super::branch_target(insn, end);
-            let (o, _) = crate::system::opcode_at(insn);
-            let no_fallthrough = matches!(insn.get(o), Some(0xeb | 0xe9 | 0xe8 | 0xc2 | 0xc3));
-            direct == Some(dest) || (dest == end && !no_fallthrough)
-        };
-        let direct_jmp_to = |g: u32, dest: u64| -> bool {
-            let insn = self.guest_insn(g);
-            let end = self.c.address(u64::from(g) + insn.len() as u64);
-            let (o, _) = crate::system::opcode_at(insn);
-            matches!(insn.get(o), Some(0xeb | 0xe9)) && super::branch_target(insn, end) == Some(dest)
-        };
-        let pcs_at = |off: u32| -> &[PcEntry] {
-            let lo = self.c.pcs.partition_point(|p| p.native_offset < off);
-            let hi = self.c.pcs.partition_point(|p| p.native_offset <= off);
-            &self.c.pcs[lo..hi]
-        };
         let falls = offset > ENTRY_OFFSET && self.insn(offset - 4).is_some_and(|i| i.falls_through());
         let fall_owner = falls.then(|| match at_exit {
             Some((g, _)) if g < span_hi => at_exit,
@@ -2771,45 +2787,7 @@ impl<'a> Verifier<'a> {
                 }
                 continue;
             }
-            let direct_ok = valid_guest_step(g, target);
-            // Allow a zero-width chain of pure x86 NOPs (and/or a trailing direct `jmp`) recorded in `pcs_at(offset)`
-            // when FEX elides consecutive NOPs or a direct `jmp` directly into a shared literal exit.
-            let chain_ok = !direct_ok && {
-                let mut cur = g;
-                let mut ok = false;
-                let entries = pcs_at(offset);
-                let mut visited = vec![false; entries.len()];
-                for _ in 0..entries.len().min(64) {
-                    let Some((idx, p)) = entries.iter().enumerate().find(|&(i, p)| {
-                        let g_next = p.guest_offset;
-                        !visited[i]
-                            && g_next != cur
-                            && g_next >= self.c.span_lo
-                            && g_next < span_hi
-                            && valid_guest_step(cur, self.c.address(u64::from(g_next)))
-                    }) else {
-                        break;
-                    };
-                    visited[idx] = true;
-                    let g_next = p.guest_offset;
-                    let insn_next = self.guest_insn(g_next);
-                    if direct_jmp_to(g_next, target) {
-                        ok = true;
-                        break;
-                    }
-                    if x86_nop(insn_next) {
-                        if self.c.address(u64::from(g_next) + insn_next.len() as u64) == target {
-                            ok = true;
-                            break;
-                        }
-                        cur = g_next;
-                        continue;
-                    }
-                    break;
-                }
-                ok
-            };
-            if !direct_ok && !chain_ok {
+            if !self.region_target_reachable_from(g, target) {
                 let insn = self.guest_insn(g);
                 return Err(format!(
                     "exit at {at:#x}: literal {target:#x} is not a valid target of guest {insn:02x?} at {:#x} (branch at {})",
@@ -3963,7 +3941,6 @@ impl Verifier<'_> {
 
         let mut decoded: BTreeMap<u32, u32> = BTreeMap::new(); // g -> g_end
         let mut valid_edges: BTreeSet<(u32, u32)> = BTreeSet::new();
-        let mut ext_targets: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
         let mut work = vec![entry];
         let mut queued: BTreeSet<u32> = BTreeSet::new();
         queued.insert(entry);
@@ -3982,9 +3959,7 @@ impl Verifier<'_> {
             }
             let g_end = g + len;
             decoded.insert(g, g_end);
-            let end_rip = page_base.wrapping_add(u64::from(g_end));
-            let add_target = |target_rip: u64, ext: &mut Vec<u64>, edges: &mut BTreeSet<(u32, u32)>, q: &mut BTreeSet<u32>, w: &mut Vec<u32>| {
-                ext.push(target_rip);
+            let add_target = |target_rip: u64, edges: &mut BTreeSet<(u32, u32)>, q: &mut BTreeSet<u32>, w: &mut Vec<u32>| {
                 let rel = target_rip.wrapping_sub(page_base);
                 if rel < 4096 {
                     let t_off = rel as u32;
@@ -3996,10 +3971,8 @@ impl Verifier<'_> {
                     }
                 }
             };
-            let ext = ext_targets.entry(g).or_default();
             match insn.flow_control() {
                 FlowControl::Next => {
-                    ext.push(end_rip);
                     if g_end < hi && in_starts(g_end) {
                         valid_edges.insert((g, g_end));
                         if queued.insert(g_end) {
@@ -4008,8 +3981,7 @@ impl Verifier<'_> {
                     }
                 }
                 FlowControl::ConditionalBranch => {
-                    add_target(insn.near_branch_target(), ext, &mut valid_edges, &mut queued, &mut work);
-                    ext.push(end_rip);
+                    add_target(insn.near_branch_target(), &mut valid_edges, &mut queued, &mut work);
                     if g_end < hi && in_starts(g_end) {
                         valid_edges.insert((g, g_end));
                         if queued.insert(g_end) {
@@ -4018,12 +3990,10 @@ impl Verifier<'_> {
                     }
                 }
                 FlowControl::UnconditionalBranch => {
-                    add_target(insn.near_branch_target(), ext, &mut valid_edges, &mut queued, &mut work);
+                    add_target(insn.near_branch_target(), &mut valid_edges, &mut queued, &mut work);
                 }
-                FlowControl::Call => {
-                    ext.push(insn.near_branch_target());
-                }
-                FlowControl::Return
+                FlowControl::Call
+                | FlowControl::Return
                 | FlowControl::IndirectBranch
                 | FlowControl::IndirectCall
                 | FlowControl::Exception
@@ -4136,41 +4106,7 @@ impl Verifier<'_> {
                     let &target = literal_targets
                         .get(&nxt)
                         .ok_or_else(|| format!("region iced-x86 check: missing link at {nxt:#x}"))?;
-                    // Either `g_u` itself exits directly to `target`, or `u` transitions into a guest instruction
-                    // `g_link` starting at `nxt` (e.g. `jmp ext_target`) whose own exit is `target`.
-                    let direct_ok = g_u < hi
-                        && ext_targets
-                            .get(&g_u)
-                            .is_some_and(|ts| ts.contains(&target));
-                    let next_insn_ok = !direct_ok && {
-                        let entries = pcs_at(nxt);
-                        let mut cur = g_u;
-                        let mut ok = false;
-                        let mut visited = vec![false; entries.len()];
-                        for _ in 0..entries.len().min(64) {
-                            let Some((idx, pv)) = entries.iter().enumerate().find(|&(i, pv)| {
-                                let g_l = pv.guest_offset;
-                                !visited[i]
-                                    && g_l < hi
-                                    && (cur == g_l || valid_edges.contains(&(cur, g_l)))
-                            }) else {
-                                break;
-                            };
-                            visited[idx] = true;
-                            let g_l = pv.guest_offset;
-                            if ext_targets.get(&g_l).is_some_and(|ts| ts.contains(&target)) {
-                                ok = true;
-                                break;
-                            }
-                            if x86_nop(self.guest_insn(g_l)) {
-                                cur = g_l;
-                                continue;
-                            }
-                            break;
-                        }
-                        ok
-                    };
-                    if !direct_ok && !next_insn_ok {
+                    if !(g_u < hi && self.region_target_reachable_from(g_u, target)) {
                         return Err(format!(
                             "region iced-x86 check: link at {nxt:#x} target {target:#x} not valid for guest {g_u:#x}"
                         ));
@@ -4245,6 +4181,92 @@ fn x86_nop(insn: &[u8]) -> bool {
         return (rex & 1) == 0 && !prefixes.contains(&0xf3);
     }
     insn.get(o..o + 2) == Some(&[0x0f, 0x1f])
+}
+
+const MAX_TRIVIAL_CHAIN_STEPS: usize = 16;
+
+/// Single step of a side-effect-free same-page chain at guest offset `off`: accepts ONLY a pure x86 NOP
+/// (`Mnemonic::Nop && x86_nop`) or an unconditional direct near `jmp` (`0xeb` / `0xe9`, 64-bit rel8/rel32),
+/// returning its architectural next RIP. Any other instruction returns `None` immediately.
+fn trivial_chain_step(source: &[u8], page_base: u64, off: u32) -> Option<u64> {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic};
+
+    let rip = page_base.wrapping_add(u64::from(off));
+    let mut dec = Decoder::with_ip(64, source.get(off as usize..)?, rip, DecoderOptions::NONE);
+    let insn = dec.decode();
+    let len = insn.len();
+    if insn.is_invalid() || len == 0 || off as usize + len > source.len() {
+        return None;
+    }
+    let bytes = &source[off as usize..off as usize + len];
+    let end_rip = rip.wrapping_add(len as u64);
+    if insn.mnemonic() == Mnemonic::Nop && x86_nop(bytes) {
+        return Some(end_rip);
+    }
+    let (o, _) = crate::system::opcode_at(bytes);
+    if insn.flow_control() == FlowControl::UnconditionalBranch
+        && matches!(bytes.get(o), Some(0xeb | 0xe9))
+        && !bytes[..o].contains(&0x66)
+        && super::branch_target(bytes, end_rip) == Some(insn.near_branch_target())
+    {
+        return Some(insn.near_branch_target());
+    }
+    None
+}
+
+/// Whether `target` equals `start_rip` or is reached from `start_rip` by following a cycle-free, bounded
+/// (`<= MAX_TRIVIAL_CHAIN_STEPS`) same-page chain of pure x86 NOPs and unconditional direct near `jmp`s
+/// (allowing the final `jmp` or `nop` to land off-page at `target`).
+fn trivial_chain_reaches(source: &[u8], page_base: u64, start_rip: u64, target: u64) -> bool {
+    if start_rip == target {
+        return true;
+    }
+    let mut cur = start_rip;
+    let mut visited = [0u32; MAX_TRIVIAL_CHAIN_STEPS];
+    for step in 0..MAX_TRIVIAL_CHAIN_STEPS {
+        let rel = cur.wrapping_sub(page_base);
+        if rel >= source.len() as u64 {
+            return false;
+        }
+        let off = rel as u32;
+        if visited[..step].contains(&off) {
+            return false;
+        }
+        visited[step] = off;
+        let Some(next) = trivial_chain_step(source, page_base, off) else {
+            return false;
+        };
+        if next == target {
+            return true;
+        }
+        cur = next;
+    }
+    false
+}
+
+/// Appends every canonical (or page-end) RIP reachable from `start_rip` along a cycle-free, bounded
+/// same-page trivial `nop` / direct-`jmp` chain to `out`.
+pub(super) fn push_trivial_chain_targets(source: &[u8], page_base: u64, start_rip: u64, out: &mut Vec<u64>) {
+    let mut cur = start_rip;
+    let mut visited = [0u32; MAX_TRIVIAL_CHAIN_STEPS];
+    for step in 0..MAX_TRIVIAL_CHAIN_STEPS {
+        let rel = cur.wrapping_sub(page_base);
+        if rel >= source.len() as u64 {
+            return;
+        }
+        let off = rel as u32;
+        if visited[..step].contains(&off) {
+            return;
+        }
+        visited[step] = off;
+        let Some(next) = trivial_chain_step(source, page_base, off) else {
+            return;
+        };
+        if canonical(next) || next == page_base.wrapping_add(4096) {
+            out.push(next);
+        }
+        cur = next;
+    }
 }
 
 /// Legacy prefixes including LOCK (and REX bytes, [`crate::system::opcode_at`]), then cmpxchg (0f b0/b1) or cmpxchg8b/16b (0f c7 /1).
@@ -8147,9 +8169,9 @@ mod tests {
                 vm[vc + br_03 as usize..][..4].copy_from_slice(&new_w.to_le_bytes());
                 admit_both_refuse(&vm, 0x10_0000, &vpage, "not a valid target", "over64_pc_entries_no_panic_nonchain");
 
-                // Also verify >64 `PcEntry` items reaching `verify_region_iced` directly (70 duplicate `0x07` entries
-                // before `0x0f: jmp +0x2000` at `lp_off` -> passes `exits()` at idx >= 70 with zero panic, then refused
-                // cleanly by `verify_region_iced` without panicking).
+                // Also verify >64 `PcEntry` items reaching `verify_region_iced` directly (70 duplicate `0x00` entries
+                // before `0x0f: jmp +0x2000` at `tlp_off` -> `0x00 -> 0x0f` is not a decoded edge, refused cleanly
+                // by `verify_region_iced` without panicking).
                 let mut tpage2 = vec![0x90u8; 4096];
                 let tcode2: &[u8] = &[
                     0x48, 0x83, 0xc0, 0x01, // 0x00: add rax, 1
@@ -8166,11 +8188,10 @@ mod tests {
                 let tm2 = super::super::with_pc_entries(&tobj2, |ps| {
                     let pos = ps.partition_point(|pe| pe.native_offset < tlp_off);
                     for _ in 0..70 {
-                        ps.insert(pos, PcEntry { native_offset: tlp_off, guest_offset: 0x07 });
+                        ps.insert(pos, PcEntry { native_offset: tlp_off, guest_offset: 0x00 });
                     }
                 });
-                // Passes `exits()` (hitting idx >= 70 on `0x0f`) and then `verify_region_iced` sees `0x07` at idx 0
-                // (not a NOP) and refuses cleanly without any panic!
+                // Refused cleanly by `verify_region_iced` (`0x00 -> 0x0f` invalid zero-width edge) with zero panic!
                 admit_both_refuse(&tm2, 0x10_0000, &tpage2, "iced-x86", "over64_pc_entries_no_panic_iced");
             }
 
@@ -8194,6 +8215,144 @@ mod tests {
                     m[c6 + branch_at as usize..][..4].copy_from_slice(&b_back.to_le_bytes());
                     admit_both_refuse(&m, base, &p, "not exactly a link point", label);
                 }
+            }
+
+            // 20. Unified bounded direct-jmp / nop chain target folding (all 3 real Track A Batch 1 sequences +
+            //     negative tamper tests under both `shape = false` and `shape = true`).
+            {
+                let admit_both_ok = |obj: &[u8], rip: u64, page_b: &[u8]| -> super::super::Admitted {
+                    let a_rel = super::super::admit_mode(obj, rip, page_b, u64::MAX, false, false, false)
+                        .expect("expected release (shape=false) admission");
+                    let _a_dbg = super::super::admit_mode(obj, rip, page_b, u64::MAX, true, false, false)
+                        .expect("expected debug (shape=true) admission");
+                    a_rel
+                };
+                // 20a. Real Track A #1: `io/net-linux` (`forward-n2` at 0xffffffff811d6fb0 & 0xffffffff811d6f60):
+                //      `jne` fallthrough -> `eb 31` (`jmp short`) -> `e9 e7 b4 ff ff` (`jmp rel32 0xffffffff811d24e0`).
+                let mut net_page = vec![0x90u8; 4096];
+                let net_fb0: &[u8] = &[
+                    0x66, 0x0f, 0x1f, 0x00, 0x0f, 0x1f, 0x44, 0x00, 0x00, 0x48, 0x89, 0xf0,
+                    0x48, 0x85, 0xf6, 0x75, 0x2e, 0xeb, 0x31, 0x66, 0x66, 0x2e, 0x0f, 0x1f,
+                    0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84,
+                    0x00, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00,
+                    0x81, 0x48, 0x50, 0x00, 0x00, 0x02, 0x00, 0x48, 0x05, 0xd8, 0x00, 0x00,
+                    0x00, 0x74, 0x05, 0x80, 0x38, 0x00, 0x75, 0xec, 0xe9, 0xe7, 0xb4, 0xff,
+                    0xff,
+                ];
+                net_page[0xfb0..0xfb0 + net_fb0.len()].copy_from_slice(net_fb0);
+                let obj_net1 = compile_region_obj(&net_page, 0xffff_ffff_811d_6fb0, &[]).unwrap();
+                let adm_net1 = admit_both_ok(&obj_net1, 0xffff_ffff_811d_6fb0, &net_page);
+                assert!(adm_net1.links.iter().any(|l| l.target == 0xffff_ffff_811d_24e0));
+
+                let mut net_page2 = vec![0x90u8; 4096];
+                let net_f60: &[u8] = &[
+                    0x66, 0x0f, 0x1f, 0x00, 0x0f, 0x1f, 0x44, 0x00, 0x00, 0x48, 0x89, 0xf0,
+                    0x48, 0x85, 0xf6, 0x75, 0x1e, 0xeb, 0x21, 0x66, 0x66, 0x2e, 0x0f, 0x1f,
+                    0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x66, 0x90, 0x81, 0x48, 0x50, 0x00,
+                    0x00, 0x01, 0x00, 0x48, 0x05, 0xd8, 0x00, 0x00, 0x00, 0x74, 0x05, 0x80,
+                    0x38, 0x00, 0x75, 0xec, 0xe9, 0x47, 0xb5, 0xff, 0xff,
+                ];
+                net_page2[0xf60..0xf60 + net_f60.len()].copy_from_slice(net_f60);
+                let obj_net2 = compile_region_obj(&net_page2, 0xffff_ffff_811d_6f60, &[]).unwrap();
+                let adm_net2 = admit_both_ok(&obj_net2, 0xffff_ffff_811d_6f60, &net_page2);
+                assert!(adm_net2.links.iter().any(|l| l.target == 0xffff_ffff_811d_24e0));
+
+                // 20b. Real Track A #2: `system/k2-cr2` (`smp-None` at 0x100012):
+                //      `jne 0x10000e` -> fallthrough `eb 1e` (`jmp short 0x100037`) -> `90` (`nop`) -> `0x100038` (cut).
+                let mut cr2_page = vec![0x90u8; 4096];
+                // 0x0e: add rax, 1 (4 bytes -> 0x12)
+                cr2_page[0x0e..0x12].copy_from_slice(&[0x48, 0x83, 0xc0, 0x01]);
+                // 0x12: sub rcx, 1 (3 bytes? use 48 ff c9 = dec rcx, 3 bytes -> 0x15)
+                cr2_page[0x12..0x15].copy_from_slice(&[0x48, 0xff, 0xc9]);
+                // 0x15: 75 f7 (jne 0x0e); 0x17: eb 1e (jmp short 0x37)
+                cr2_page[0x15..0x19].copy_from_slice(&[0x75, 0xf7, 0xeb, 0x1e]);
+                // 0x37: 90 (nop); 0x38: f4 (hlt -> cut at 0x38)
+                cr2_page[0x37..0x39].copy_from_slice(&[0x90, 0xf4]);
+                let obj_cr2 = compile_region_obj(&cr2_page, 0x10_0012, &[]).unwrap();
+                let adm_cr2 = admit_both_ok(&obj_cr2, 0x10_0012, &cr2_page);
+                assert!(adm_cr2.links.iter().any(|l| l.target == 0x10_0038));
+
+                // 20c. Real Track A #3: `system/pcid-recycle` (`0x113537`, `0x113563: e9 18 04 00 00`):
+                //      `jmp 0x113980` -> `90` (`nop`) -> `0x113981` (cut).
+                let mut pcid_page = vec![0x90u8; 4096];
+                // 0x537: loop with branch to 0x563
+                let pcid_head: &[u8] = &[
+                    0x48, 0x83, 0xc0, 0x01, // 0x537: add rax, 1
+                    0x48, 0x83, 0xe9, 0x01, // 0x53b: sub rcx, 1
+                    0x75, 0xf6,             // 0x53f: jne 0x537
+                    0xeb, 0x20,             // 0x541: jmp short 0x563
+                ];
+                pcid_page[0x537..0x537 + pcid_head.len()].copy_from_slice(pcid_head);
+                // 0x563: e9 18 04 00 00 (jmp 0x568 + 0x418 = 0x980)
+                pcid_page[0x563..0x568].copy_from_slice(&[0xe9, 0x18, 0x04, 0x00, 0x00]);
+                // 0x980: 90 (nop); 0x981: f4 (hlt -> cut at 0x981)
+                pcid_page[0x980..0x982].copy_from_slice(&[0x90, 0xf4]);
+                let obj_pcid = compile_region_obj(&pcid_page, 0x11_3537, &[]).unwrap();
+                let adm_pcid = admit_both_ok(&obj_pcid, 0x11_3537, &pcid_page);
+                assert!(adm_pcid.links.iter().any(|l| l.target == 0x11_3981));
+
+                // 20d. Direct unit checks on `trivial_chain_reaches` / `trivial_chain_step`:
+                //      bounded <= 16 steps, cycle detection, side-effecting insn rejection, non-NOP rejection.
+                let mut chain_pg = vec![0x90u8; 4096];
+                let pg_base = 0x20_0000u64;
+                // 16 NOPs at 0x00..0x10 -> 0x10 is reachable, 0x11 (17 NOPs) is NOT.
+                assert!(trivial_chain_reaches(&chain_pg, pg_base, pg_base, pg_base + 16));
+                assert!(!trivial_chain_reaches(&chain_pg, pg_base, pg_base, pg_base + 17));
+                // Self-cycle `eb fe` at 0x100: must not loop or reach anything else.
+                chain_pg[0x100..0x102].copy_from_slice(&[0xeb, 0xfe]);
+                assert!(!trivial_chain_reaches(&chain_pg, pg_base, pg_base + 0x100, pg_base + 0x102));
+                // 2-cycle: 0x110 `eb 02` (-> 0x114), 0x114 `eb fa` (-> 0x110).
+                chain_pg[0x110..0x116].copy_from_slice(&[0xeb, 0x02, 0x90, 0x90, 0xeb, 0xfa]);
+                assert!(!trivial_chain_reaches(&chain_pg, pg_base, pg_base + 0x110, pg_base + 0x116));
+                // Side-effecting instruction (`48 ff c0` = inc rax) breaks chain.
+                chain_pg[0x120..0x125].copy_from_slice(&[0x90, 0x48, 0xff, 0xc0, 0x90]);
+                assert!(!trivial_chain_reaches(&chain_pg, pg_base, pg_base + 0x120, pg_base + 0x125));
+                // Non-NOP encodings (`f3 90` PAUSE, `41 90` xchg r8d, eax, `f0 0f 1f 00` lock nop, `66 e9` rel16 jmp).
+                chain_pg[0x130..0x132].copy_from_slice(&[0xf3, 0x90]);
+                assert_eq!(trivial_chain_step(&chain_pg, pg_base, 0x130), None);
+                chain_pg[0x134..0x136].copy_from_slice(&[0x41, 0x90]);
+                assert_eq!(trivial_chain_step(&chain_pg, pg_base, 0x134), None);
+                chain_pg[0x138..0x13c].copy_from_slice(&[0xf0, 0x0f, 0x1f, 0x00]);
+                assert_eq!(trivial_chain_step(&chain_pg, pg_base, 0x138), None);
+                chain_pg[0x140..0x144].copy_from_slice(&[0x66, 0xe9, 0x10, 0x00]);
+                assert_eq!(trivial_chain_step(&chain_pg, pg_base, 0x140), None);
+
+                // 20e. Negative admission tamper tests under BOTH `shape = false` and `shape = true`:
+                //      (i) Side-effecting instruction inserted into the `k2-cr2` chain (`0x37: 40` -> `48 ff c0` inc rax
+                //          at 0x35..0x38? Replace `0x37: 90` with `50` = `push rax`, 1 byte -> target 0x100038 is NOT
+                //          reachable via a trivial chain anymore!).
+                let mut cr2_side_effect = cr2_page.clone();
+                cr2_side_effect[0x37] = 0x50; // push rax (side-effecting 1-byte insn!)
+                admit_both_refuse(&obj_cr2, 0x10_0012, &cr2_side_effect, "not a valid target", "trivial_chain_side_effect");
+
+                //      (ii) Cycle of `jmp`s in the `net-linux` chain: replace `0xff4: e9 ...` with `eb fe` (jmp .)
+                //           plus padding so `0xffffffff811d24e0` is no longer reachable through the cycle.
+                let mut net_cycle = net_page.clone();
+                net_cycle[0xff4..0xff9].copy_from_slice(&[0xeb, 0xfe, 0x90, 0x90, 0x90]);
+                admit_both_refuse(&obj_net1, 0xffff_ffff_811d_6fb0, &net_cycle, "neither the block end nor its branch target", "trivial_chain_jmp_cycle");
+
+                //      (iii) Forged unrelated target in `obj_cr2`'s LinkPoint: patch reloc + movz immediate to 0x10_0050.
+                let mut cr2_forged = obj_cr2.clone();
+                let h_cr2: Header = super::super::record(&cr2_forged, 0);
+                let c_cr2 = h_cr2.code_offset as usize;
+                let r_off = h_cr2.relocs_offset as usize;
+                for ri in 0..h_cr2.relocs_count as usize {
+                    let off = r_off + ri * size_of::<Reloc>();
+                    let mut r: Reloc = super::super::record(&cr2_forged, off);
+                    if r.kind == object::RELOC_GUEST_RIP_MOVE && r.value == 0x10_0038 {
+                        r.value = 0x10_0050;
+                        let rbytes = unsafe {
+                            std::slice::from_raw_parts((&r as *const Reloc).cast::<u8>(), size_of::<Reloc>())
+                        };
+                        cr2_forged[off..off + size_of::<Reloc>()].copy_from_slice(rbytes);
+                        // Also patch the movz x0, #0x0038 -> #0x0050 at r.offset.
+                        let w_at = c_cr2 + r.offset as usize;
+                        let old_w = u32::from_le_bytes(cr2_forged[w_at..w_at + 4].try_into().unwrap());
+                        let new_w = (old_w & !(0xffff << 5)) | (0x0050 << 5);
+                        cr2_forged[w_at..w_at + 4].copy_from_slice(&new_w.to_le_bytes());
+                    }
+                }
+                admit_both_refuse(&cr2_forged, 0x10_0012, &cr2_page, "neither the block end nor its branch target", "trivial_chain_forged_target");
             }
         }
     }

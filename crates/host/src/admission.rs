@@ -1327,13 +1327,21 @@ fn admit_records(
         for &(g, g_end) in &insn_ends {
             let insn = &source[g as usize..g_end as usize];
             let end_rip = guest_base.wrapping_add(u64::from(g_end));
-            if let Some(t) = branch_target(insn, end_rip)
-                && structure::canonical(t)
-            {
-                targets.push(t);
+            let (o, _) = crate::system::opcode_at(insn);
+            let is_call = matches!(insn.get(o), Some(0xe8));
+            if let Some(t) = branch_target(insn, end_rip) {
+                if structure::canonical(t) {
+                    targets.push(t);
+                }
+                if !is_call {
+                    structure::push_trivial_chain_targets(source, guest_base, t, &mut targets);
+                }
             }
             if structure::canonical(end_rip) || g_end == 4096 {
                 targets.push(end_rip);
+            }
+            if !is_call {
+                structure::push_trivial_chain_targets(source, guest_base, end_rip, &mut targets);
             }
         }
         targets.sort_unstable();
