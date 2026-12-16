@@ -226,6 +226,91 @@ pub const fn branch_in_reach(at: u64, to: u64) -> Option<u32> {
     let d = to.wrapping_sub(at) as i64;
     if d % 4 == 0 && d >= -(1 << 27) && d < (1 << 27) { Some(0x1400_0000 | (d >> 2) as u32 & 0x03ff_ffff) } else { None }
 }
+/// Decision for `cache::forward` when a guard miss came from `dead` at code-area offset `stub` and
+/// the resident just admitted `live`.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardPlan {
+    /// `dead` is not a ready, dead-by-generation guarded stub at `stub` (or equals `live`): count `forward_none[0]` only.
+    Skip,
+    /// `dead` is a valid dead guarded stub, but `live` is not a direct-forward successor (e.g. PIC vs non-PIC
+    /// mismatch, unguarded, context/RIP/spec mismatch): count `forward_none[0]` and convert `dead` via `check_stub`.
+    CheckNotSuccessor,
+    /// `live` is a valid successor, but out of `b` reach (or `guard_far_test`): count `forward_none[4]` and `check_stub`.
+    CheckFar,
+    /// `live` is a valid in-reach successor: patch `stub` (`NOP -> branch_word`) after limit & peer sync checks.
+    Direct(u32),
+}
+
+/// Pure planning predicate for `cache::forward`: separates `dead_ok` (whether `dead` may be converted to a
+/// checked dispatcher branch via `check_stub`) from `successor` (whether `dead` may forward directly to `live`'s stub).
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn plan_guard_forward_in(
+    dead: &Block,
+    stub: u64,
+    live: &Block,
+    dead_gens_live: bool,
+    live_dead: bool,
+    guard_far_test: bool,
+) -> ForwardPlan {
+    use natemu_abi::execution::cache::{GUARDED, PIC};
+    let pic = dead.flags & PIC != 0;
+    let dead_ok = dead.flags & (GUARDED | TAIL_FLAG) == GUARDED
+        && stub == u64::from(dead.code).wrapping_sub(u64::from(dead.guard_lead()))
+        && state_acquire(dead) & BLOCK_READY != 0
+        && !dead_gens_live;
+    if core::ptr::eq(dead, live) || !dead_ok {
+        return ForwardPlan::Skip;
+    }
+    let successor = live.flags & (GUARDED | TAIL_FLAG | INSTANCE) == GUARDED
+        && live.flags & PIC == dead.flags & PIC
+        && (if pic {
+            (dead.rip ^ live.rip) & 0xfff == 0
+        } else {
+            dead.rip == live.rip
+        })
+        && dead.context == live.context
+        && (live.spec == 0 || live.spec == dead.spec)
+        && !live_dead;
+    if !successor {
+        return ForwardPlan::CheckNotSuccessor;
+    }
+    if guard_far_test {
+        return ForwardPlan::CheckFar;
+    }
+    let to = u64::from(live.code).wrapping_sub(u64::from(live.guard_lead()));
+    match branch_in_reach(stub, to) {
+        Some(b) => ForwardPlan::Direct(b),
+        None => ForwardPlan::CheckFar,
+    }
+}
+
+/// Converts a dead guard stub's final `b GUARD_MISS` word (at `stub + 60` for PIC, `stub + 56` for non-PIC)
+/// into `b` the dispatcher slot of `dead.context` in the stub's own region head.
+/// Returns `true` iff the patch succeeded (caller increments `guard_checked`).
+#[allow(dead_code)]
+pub fn check_stub_in(
+    dead: &Block,
+    stub: u64,
+    vm_slot: usize,
+    word_at: impl Fn(u64) -> u32,
+    mut patch_word: impl FnMut(u64, u32, u32) -> bool,
+) -> bool {
+    use natemu_abi::execution::cache::{DISPATCH, DISPATCH_SLOT_BYTES, GUARD_MISS, PIC, store::head_at};
+    if vm_slot == 0 {
+        return false;
+    }
+    let at = stub + if dead.flags & PIC != 0 { 60 } else { 56 };
+    let slot_off = (DISPATCH + vm_slot * DISPATCH_SLOT_BYTES) as u64;
+    let Some(miss) = branch_in_reach(at, head_at(at, GUARD_MISS as u64)) else {
+        return false;
+    };
+    let Some(slot) = branch_in_reach(at, head_at(at, slot_off)) else {
+        return false;
+    };
+    word_at(at) == miss && patch_word(at, miss, slot)
+}
+
 /// Decodes an unconditional ARM64 `B` instruction (`word & 0xfc00_0000 == 0x1400_0000`) at
 /// code-area offset `at` into its target code-area offset, rejecting negative or overflowing offsets.
 pub const fn decode_branch_target(at: u64, word: u32) -> Option<u64> {

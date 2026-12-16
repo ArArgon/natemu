@@ -3334,13 +3334,17 @@ fn ctlb_list() -> *mut u32 {
 /// U6: `rip` is the address the block is entered at: its own, or for a position-independent translation the
 /// address of this entry (its page is the one the stub will ask for).
 pub fn ctlb_fill(b: &Block, rip: u64, walked: u32) {
-    if b.flags & GUARDED == 0 || b.flags & DEAD != 0 || !guards_on() {
+    // U6: always consume `guard_dead_stub` so it never leaks to a later unrelated block, and convert
+    // a dead stub via `check_stub` even when the replacement block is unguarded or dead.
+    let dead = core::mem::take(&mut control().guard_dead_stub);
+    if !guards_on() {
         return;
     }
-    // U6: the dead stub the last guard miss came from forwards to this block, if it is its successor.
-    let dead = core::mem::take(&mut control().guard_dead_stub);
     if dead != 0 {
         forward(dead, b);
+    }
+    if b.flags & GUARDED == 0 || b.flags & DEAD != 0 {
+        return;
     }
     if area::guard_global(b.rip) {
         return gtlb_fill(b, walked);
@@ -3628,11 +3632,28 @@ pub fn guard_missed(x1: u64) -> Option<&'static Block> {
     }
     Some(b)
 }
+/// Whether `Control::guard_dead_stub` currently names a ready, dead-by-generation `GUARDED | PIC`
+/// guard stub (inspects without clearing it so `ctlb_fill` -> `forward` still consumes it).
+pub fn dead_stub_is_pic() -> bool {
+    let stub = control().guard_dead_stub;
+    if stub == 0 {
+        return false;
+    }
+    let Some(dead) = block_at(exec_code_va() + stub) else {
+        return false;
+    };
+    dead.flags & (GUARDED | TAIL_FLAG | PIC) == GUARDED | PIC
+        && stub == u64::from(dead.code).wrapping_sub(u64::from(dead.guard_lead()))
+        && state_acquire(dead) & BLOCK_READY != 0
+        && !gens_live(dead)
+}
 /// U6 (plan U3, forwarding): the guard stub at code-area offset `stub` belongs to a block that is dead by generation,
 /// and `live` is the block this vCPU just admitted after a miss there. If `live` is its successor (the same RIP and
 /// context, guarded, and of an x87 guess every source linked to the dead block admits), the stub's first word, the
 /// reserved `nop`, becomes `b live's stub`: a source still linked to the dead block then reaches the live one's check
-/// with no resident trip.
+/// with no resident trip. If `live` is not a direct-forward successor (e.g. a non-PIC replacement for a dead PIC
+/// stub, or an unguarded block), `check_stub` patches the dead stub's `b GUARD_MISS` to `dead.context`'s dispatcher
+/// slot so callers never keep trapping into the resident.
 ///
 /// Sound: whoever branches to the dead stub runs in its context to enter its RIP (a link's source is of the target's
 /// context; the dead block's L1 entries are drained and never filled again), and the live stub checks everything
@@ -3644,36 +3665,30 @@ pub fn guard_missed(x1: u64) -> Option<&'static Block> {
 fn forward(stub: u64, live: &Block) {
     let live = code_of(live);
     let Some(dead) = block_at(exec_code_va() + stub) else { return };
-    let to = u64::from(live.code).wrapping_sub(u64::from(live.guard_lead()));
-    // (U6: stub to stub of one kind. An absolute block's forwards to the live block of its RIP. A
-    // position-independent translation's, which is entered with x0 = the RIP to run at, forwards to the live
-    // translation of its page offset: that stub checks x0's page against its own frame. Never across kinds: an
-    // absolute stub is reached by trampolines that leave no RIP in x0, and checks one page only.)
     let pic = dead.flags & PIC != 0;
-    let successor = dead.flags & (GUARDED | TAIL_FLAG) == GUARDED
-        && stub == u64::from(dead.code) - u64::from(dead.guard_lead())
-        && live.flags & (GUARDED | TAIL_FLAG | INSTANCE) == GUARDED
-        && live.flags & PIC == dead.flags & PIC
-        && (if pic { (dead.rip ^ live.rip) & 0xfff == 0 } else { dead.rip == live.rip })
-        && dead.context == live.context
-        && (live.spec == 0 || live.spec == dead.spec)
-        && !core::ptr::eq(dead, live)
-        // (Dead by generation, which is for good: a record that is ready and whose frame was written since. Not one
-        // that is merely not ready, as a record placed at this offset after a reclamation could be.)
-        && state_acquire(dead) & BLOCK_READY != 0
-        && !gens_live(dead)
-        && !is_dead(live);
-    if !successor {
-        control().unified.forward_none[0] += 1;
-        return;
-    }
-    // (Out of reach first: the checked word is no direct link, and needs neither the limits nor the peers' sync, as a
-    // checked link does not in [`link`]. `debug.translation.guard_far_test` takes every successor as out of reach.)
-    let reach = if control().guard_far_test != 0 { None } else { crate::cache_s1::branch_in_reach(stub, to) };
-    let Some(b) = reach else {
-        control().unified.forward_none[4] += 1;
-        check_stub(dead, stub);
-        return;
+    let b = match crate::cache_s1::plan_guard_forward_in(
+        dead,
+        stub,
+        live,
+        gens_live(dead),
+        is_dead(live),
+        control().guard_far_test != 0,
+    ) {
+        crate::cache_s1::ForwardPlan::Skip => {
+            control().unified.forward_none[0] += 1;
+            return;
+        }
+        crate::cache_s1::ForwardPlan::CheckNotSuccessor => {
+            control().unified.forward_none[0] += 1;
+            check_stub(dead, stub);
+            return;
+        }
+        crate::cache_s1::ForwardPlan::CheckFar => {
+            control().unified.forward_none[4] += 1;
+            check_stub(dead, stub);
+            return;
+        }
+        crate::cache_s1::ForwardPlan::Direct(b) => b,
     };
     // (As [`link`]: counted before the limits are read.)
     unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) }.fetch_add(1, SeqCst);
@@ -3696,8 +3711,8 @@ fn forward(stub: u64, live: &Block) {
         u.forward_none[3] += 1;
     }
 }
-/// U6: dead guard stub `stub` (of `dead`, a successor's forward found out of `b` reach: the store placed the page's
-/// new code in another region) is made checked: its miss's last word, `b GUARD_MISS` (x0 the RIP by then, x1 and x2
+/// U6: dead guard stub `stub` (of `dead`, whose successor is out of `b` reach or not a direct-forward successor such
+/// as a non-PIC replacement) is made checked: its miss's last word, `b GUARD_MISS` (x0 the RIP by then, x1 and x2
 /// scratch), becomes `b` the dispatcher slot of `dead`'s context in the head of the stub's own region. Its sources
 /// then look the RIP up in the arriving vCPU's L1, as a checked exit does, instead of a resident trip at every pass.
 ///
@@ -3714,17 +3729,8 @@ fn forward(stub: u64, live: &Block) {
 /// moment to land) may go round slot -> its L1 entry -> the dead stub's guard miss -> slot for as long as that kick
 /// takes, microseconds; the kick stops it, its resident drains the entry, and the next pass misses to the resident.
 fn check_stub(dead: &Block, stub: u64) {
-    let at = stub + if dead.flags & PIC != 0 { 60 } else { 56 };
     let k = vm_slot(dead.context);
-    if k == 0 {
-        return;
-    }
-    let reach = crate::cache_s1::branch_in_reach;
-    if let (Some(miss), Some(slot)) =
-        (reach(at, area::head_at(at, area::GUARD_MISS as u64)), reach(at, area::head_at(at, slot_at(k))))
-        && word(at) == miss
-        && patch(at, miss, slot)
-    {
+    if crate::cache_s1::check_stub_in(dead, stub, k, word, patch) {
         control().unified.guard_checked += 1;
     }
 }

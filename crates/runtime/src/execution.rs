@@ -552,7 +552,12 @@ unsafe fn find_from(
                                 }
                             }
                         }
-                        (cache::block_by_id(copy_id), walked(s))
+                        let copy = cache::block_by_id(copy_id);
+                        let copy_walked = walked(s);
+                        let Some(block) = maybe_promote_placed_to_pic(s, copy, copy_walked, missed) else {
+                            return None;
+                        };
+                        (block, copy_walked)
                     }
                     ReuseOutcome::Stale => return None,
                     ReuseOutcome::Flushed => {
@@ -611,7 +616,14 @@ unsafe fn find_from(
                             halt(s, stop::REUSE_MISMATCH)
                         }
                         match outcome {
-                            cache::PlaceOutcome::Ready(block) => (block, block_walked),
+                            cache::PlaceOutcome::Ready(block) => {
+                                let Some(block) =
+                                    maybe_promote_placed_to_pic(s, block, block_walked, missed)
+                                else {
+                                    return None;
+                                };
+                                (block, block_walked)
+                            }
                             cache::PlaceOutcome::Stale | cache::PlaceOutcome::Flushed => return None,
                             cache::PlaceOutcome::TooBig => halt(s, stop::BAD_REPLY),
                             cache::PlaceOutcome::Full => {
@@ -952,6 +964,62 @@ fn admit(s: &mut State, id: u32, rip: u64, missed: u64, may_mark: bool) -> cache
     outcome
 }
 
+/// Slow-path Part B: when a newly placed non-PIC block replaces a dead `GUARDED | PIC` guard stub
+/// (e.g. fresh `fexc` or `pooled()` after hot-page turnover retires a shared `PIC | TIER0` block),
+/// immediately promote it to a shared `TRANSLATION | PIC` block before `fill_l1`/`ctlb_fill` so
+/// `cache::forward` patches the dead `PIC` stub directly to the new `PIC` stub. Falls back cleanly
+/// to `placed` (where Part A's `check_stub` eliminates repeated traps) on any ineligibility or refusal.
+fn maybe_promote_placed_to_pic(
+    s: &mut State,
+    placed: &'static Block,
+    block_walked: u32,
+    missed: u64,
+) -> Option<&'static Block> {
+    if !cache::dead_stub_is_pic() || cache::control().reuse != area::REUSE_ON {
+        return Some(placed);
+    }
+    let rip = s.cpu.rip;
+    let reuse_fences = cache::control().reuse_fences;
+    let page_fenced = |f| natemu_abi::execution::reuse_fenced(rip & !4095, true, f);
+    let limited = s.cpu.dr[5] & DR7_ENABLES != 0
+        || reuse_fences.iter().any(|&f| page_fenced(f))
+        || page_fenced([s.stop_at, s.stop_at.wrapping_add(1)]);
+    let need_share = !limited
+        && placed.flags
+            & (cache::TRANSLATION
+                | cache::INSTANCE
+                | cache::STEP
+                | cache::SYSTEM
+                | cache::TAIL_FLAG
+                | cache::DETACHED)
+            == 0
+        && placed.flags & cache::RELOCATABLE != 0
+        && !cache::is_unshareable(placed)
+        && block_walked & cache::WALK_GLOBAL == 0
+        && cache::shares(placed.context);
+    if !need_share {
+        return Some(placed);
+    }
+    match cache::share(s, None, cache::id_of(placed), false) {
+        cache::ShareOutcome::Ready(t_id) => {
+            if !entered_shared(s, t_id, missed) {
+                unwalk(s);
+                return None;
+            }
+            match cache::shared_at(cache::block_by_id(t_id), rip, block_walked) {
+                Ok(shared) => Some(shared),
+                Err(_) => Some(placed),
+            }
+        }
+        cache::ShareOutcome::Stale | cache::ShareOutcome::Flushed => {
+            unwalk(s);
+            None
+        }
+        cache::ShareOutcome::Ineligible
+        | cache::ShareOutcome::Full
+        | cache::ShareOutcome::TooBig => Some(placed),
+    }
+}
 /// Frame-keyed plan step 1b: shared translation `t_id` entered at `s.cpu.rip` with no record.
 fn entered_shared(s: &mut State, t_id: u32, missed: u64) -> bool {
     take_invalidations(s);

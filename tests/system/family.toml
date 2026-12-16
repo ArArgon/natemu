@@ -1111,6 +1111,11 @@ argv = ["tests/system/run_promotion.py", "--case", "hot-page-smp-smc", "--launch
 launch = { debug.translation = { tier0 = true, promotion = "hot-page", promotion_interval_us = 2000, promotion_warm_threshold = 2, promotion_hot_threshold = 3, promotion_fallback_samples = 1, check_links = true }, debug.run.counters = true }
 needs = { cores = 2, perf = true }
 
+[suite.cases."promotion-hot-page-pic-forward"]
+argv = ["tests/system/run_promotion.py", "--case", "hot-page-pic-forward", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { debug.translation = { tier0 = true, promotion = "hot-page", promotion_interval_us = 2000, promotion_warm_threshold = 2, promotion_hot_threshold = 3, promotion_fallback_samples = 2, check_links = true }, debug.run.counters = true }
+needs = { perf = true }
+
 # QEMU's answers for the K1 programs judged by a static expectation (tests/system/k1_expected.py; run_k1.py no longer
 # starts QEMU). Seed-only: excluded from every run but one with TESTKIT_SEED_ANSWERS=1, never in a gate. One case per
 # program (`-k "k1-qemu-reference and (l1 or miss)"` selects a subset; -k matches substrings, so `l1-pair` also takes

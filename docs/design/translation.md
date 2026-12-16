@@ -146,9 +146,15 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
   Direct links are written by `link_fast` or pre-linked at placement (`prelink_placed`, honoring `peek_spec_ok` for
   `x87_varied` blocks) only once every peer has passed through its resident since the target's code was synchronized
   (`synced` against the block's `stamp`) and while no breakpoint is armed; links are never undone before a flush. A dead
-  block's guard stub forwards to its successor (`cache::forward`). Plain links across pages are unsound in a shared store
-  and are not made. When a `SLOTTED` Tier-0 owner already branches to an active `DETACHED` replacement (`active_detached_target`),
-  new same-page `Form::Local` direct links bypass the slot and target the `DETACHED` body's `ENTRY_OFFSET`.
+  block's guard stub forwards to its successor (`cache::forward`, `cache_s1::plan_guard_forward_in`), or converts its
+  final `b GUARD_MISS` word to `b dispatcher_slot` (`check_stub`) whenever the replacement is out of reach or not a
+  direct-forward successor (such as a non-`PIC` or unguarded replacement); `ctlb_fill` always consumes
+  `guard_dead_stub` so it never leaks. When a slow-path host compile or pooled copy replaces a dead `GUARDED | PIC`
+  stub (`cache::dead_stub_is_pic`), `maybe_promote_placed_to_pic` immediately promotes the fresh block to
+  `TRANSLATION | PIC` before `fill_l1` so `forward` patches the dead `PIC` stub directly to the new `PIC` stub. Plain
+  links across pages are unsound in a shared store and are not made. When a `SLOTTED` Tier-0 owner already branches to
+  an active `DETACHED` replacement (`active_detached_target`), new same-page `Form::Local` direct links bypass the slot
+  and target the `DETACHED` body's `ENTRY_OFFSET`.
 - **Position-independent code** (`cache::share`, `Control::pic`, default user code): a template with no absolute
   dependence is rewritten once into a form that reads its page base at run time, and every address shares it.
 

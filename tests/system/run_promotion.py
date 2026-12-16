@@ -1123,6 +1123,272 @@ def _run_hot_page_smp_smc(a, host, runtime):
     return problems
 
 
+def _run_hot_page_pic_forward(a, host, runtime):
+    """CPL-3 shared PIC | TIER0 pages with guarded direct links undergo hot-page turnover to fexc:
+    - Phase 1 (Part B): fresh fexc replaces dead PIC stub directly via immediate PIC promotion (`guard_forwards >= 1`).
+    - Phase 2 (Part A): dead PIC stub hitting an existing ABS fexc block converts via `check_stub` (`guard_checked >= 1`).
+    Both phases execute tens of thousands of cross-page calls while keeping `guard_miss_dead` and `forward_none.other` tiny."""
+    # Physical pages for CPL-3 shared PIC targets, callers, and CPL-0 tables (all inside sys_tables'
+    # identity-mapped `0x280000..0x2c0000` window).
+    gdt_pa, tss_pa, idt_pa, kstack_pa, khalt_pa = 0x280000, 0x281000, 0x282000, 0x283000, 0x284000
+    pic_pa_b, pic_pa_a = 0x2a0000, 0x2a1000
+    caller_pa_b, caller_pa_a = 0x2a2000, 0x2a3000
+    user_code_pa = 0x2a4000
+    ustack_pa = 0x2a5000
+
+    # Aliased user VAs (`>= 0x1_0000_0000`, non-global `P.LEAF`).
+    va_b1, va_b2 = 0x1_0000_1000, 0x1_0000_2000
+    va_a1, va_a2 = 0x1_0000_3000, 0x1_0000_4000
+    va_caller_b, va_caller_a = 0x1_0000_5000, 0x1_0000_6000
+    va_user = 0x1_0000_7000
+    va_ustack = 0x1_0000_9000  # top of user stack page at 0x1_0000_8000
+
+    # Target B (Part B): Tier-0-covered PIC function with inner loop + RIP-relative address check.
+    pic_b_bytes = P.asm(f"""org {pic_pa_b:#x}
+    lea rax, [rel .tag_b]
+.inner_b:
+    inc r8
+    add r9, r8
+    dec ecx
+    jnz .inner_b
+    jmp r14
+    times 0x40 - ($ - $$) nop
+.tag_b:
+    dq 0x1122334455667788
+""")
+    # Target A (Part A): identical structure using r10/r11.
+    pic_a_bytes = P.asm(f"""org {pic_pa_a:#x}
+    lea rax, [rel .tag_a]
+.inner_a:
+    inc r10
+    add r11, r10
+    dec ecx
+    jnz .inner_a
+    jmp r14
+    times 0x40 - ($ - $$) nop
+.tag_a:
+    dq 0x8877665544332211
+""")
+    # Cross-page callers that establish `Form::Guarded` direct links to `va_b1` and `va_a1` PIC guard stubs.
+    caller_b_bytes = P.asm(f"""org {va_caller_b:#x}
+    jmp {va_b1:#x}
+""")
+    caller_a_bytes = P.asm(f"""org {va_caller_a:#x}
+    jmp {va_a1:#x}
+""")
+    # CPL-0 int 0x80 handler: halts cleanly at known `halt_rip`.
+    khalt_bytes = P.asm(f"""org {khalt_pa:#x}
+    cli
+    hlt
+""")
+    halt_rip = khalt_pa + len(khalt_bytes)
+
+    # User-mode CPL-3 driver body at `va_user`:
+    user_bytes = P.asm(f"""org {va_user:#x}
+    xor r8d, r8d
+    xor r9d, r9d
+    xor r10d, r10d
+    xor r11d, r11d
+
+    ; Seed PIC | TIER0 for Target B: run `va_b2` first (creates ABS template), then `va_b1`
+    ; (reuses template -> promotes to `TRANSLATION | PIC | TIER0`), so `va_b1` runs via the PIC guard stub.
+    mov ecx, 1
+    lea r14, [rel .sb2]
+    mov rsi, {va_b2:#x}
+    jmp rsi
+.sb2:
+    mov r13, rax
+    mov ecx, 1
+    lea r14, [rel .sb1]
+    mov rsi, {va_b1:#x}
+    jmp rsi
+.sb1:
+    mov r12, rax
+
+    ; Phase 1 (Part B): 25,000 cross-page calls through `va_caller_b -> va_b1` (guarded PIC stub).
+    ; Each call runs 1,024 iterations (~25.6M iters total, ~30-50 ms -> triggers hot-page turnover!).
+    ; After turnover, the very next call via `va_caller_b` misses dead PIC stub -> Part B promotes fresh
+    ; fexc directly to PIC -> `forward()` patches `dead_pic_stub -> new_pic_stub` (`guard_forwards >= 1`).
+    mov ebx, 25000
+.p1_loop:
+    mov ecx, 1024
+    lea r14, [rel .p1_ret]
+    mov rsi, {va_caller_b:#x}
+    jmp rsi
+.p1_ret:
+    dec ebx
+    jnz .p1_loop
+
+    ; Seed PIC | TIER0 for Target A: `va_a2` first (ABS template), then `va_a1` (promotes to `TRANSLATION | PIC | TIER0`),
+    ; then link `va_caller_a -> va_a1` guarded PIC stub.
+    mov ecx, 1
+    lea r14, [rel .sa2]
+    mov rsi, {va_a2:#x}
+    jmp rsi
+.sa2:
+    mov ecx, 1
+    lea r14, [rel .sa1]
+    mov rsi, {va_a1:#x}
+    jmp rsi
+.sa1:
+    mov ecx, 1
+    lea r14, [rel .sa_link]
+    mov rsi, {va_caller_a:#x}
+    jmp rsi
+.sa_link:
+
+    ; Phase 2a: call `va_a1` via indirect jump (NOT `va_caller_a`!) across 25,000 calls so `pic_pa_a`
+    ; hits hot-page turnover AND `va_a1 + 0` is subsequently compiled as an ABS (non-PIC) `fexc` block
+    ; while `guard_dead_stub == 0`.
+    mov ebx, 25000
+.p2a_loop:
+    mov ecx, 1024
+    lea r14, [rel .p2a_ret]
+    mov rsi, {va_a1:#x}
+    jmp rsi
+.p2a_ret:
+    dec ebx
+    jnz .p2a_loop
+
+    ; Phase 2b (Part A): 20,000 cross-page calls through `va_caller_a -> dead_pic_stub_a`.
+    ; Call #1 hits L2 ABS `fexc` -> `forward()` sees PIC != ABS -> Part A converts `dead_pic_stub_a`
+    ; via `check_stub` (`guard_checked >= 1`), so calls #2..20,000 never trap again!
+    mov ebx, 20000
+.p2_loop:
+    mov ecx, 1
+    lea r14, [rel .p2_ret]
+    mov rsi, {va_caller_a:#x}
+    jmp rsi
+.p2_ret:
+    dec ebx
+    jnz .p2_loop
+
+    int 0x80
+""")
+
+    # GDT: 0x08 code64 DPL 0, 0x10 data DPL 0, 0x18 data DPL 3, 0x20 code64 DPL 3, 0x30 64-bit TSS.
+    gdt = bytearray(0x40)
+    for sel, raw in {
+        0x08: 0x00af_9a00_0000_ffff,
+        0x10: 0x00cf_9200_0000_ffff,
+        0x18: 0x00cf_f200_0000_ffff,
+        0x20: 0x00af_fa00_0000_ffff,
+    }.items():
+        gdt[sel:sel + 8] = raw.to_bytes(8, 'little')
+    tss_lo = (
+        0x67
+        | ((tss_pa & 0xff_ffff) << 16)
+        | (0x89 << 40)
+        | (((tss_pa >> 24) & 0xff) << 56)
+    )
+    gdt[0x30:0x40] = tss_lo.to_bytes(8, 'little') + (tss_pa >> 32).to_bytes(8, 'little')
+    gdtr_mem = (0x3f).to_bytes(2, 'little') + gdt_pa.to_bytes(8, 'little')
+
+    tss = bytearray(0x68)
+    tss[4:12] = (kstack_pa + 0x1000).to_bytes(8, 'little')
+
+    # IDT: vector 0x80 (interrupt gate, DPL 3, CS = 0x08 -> khalt_pa).
+    idt = bytearray(0x1000)
+    gate = (
+        (khalt_pa & 0xffff)
+        | (0x08 << 16)
+        | (0xee00 << 32)  # P=1, DPL=3, type=0xe (64-bit interrupt gate)
+        | (((khalt_pa >> 16) & 0xffff) << 48)
+    ).to_bytes(8, 'little') + (khalt_pa >> 32).to_bytes(8, 'little')
+    idt[0x80 * 16:0x80 * 16 + 16] = gate
+    idtr_mem = (0xfff).to_bytes(2, 'little') + idt_pa.to_bytes(8, 'little')
+
+    # CPL-0 bootstrap enters CPL-3 at `va_user` via `iretq`.
+    boot_va = P.SYS_CODE(0)
+    boot_bytes = P.asm(f"""org {boot_va:#x}
+    mov rsp, {kstack_pa + 0x1000:#x}
+    lgdt [{gdt_pa + 0x100:#x}]
+    lidt [{gdt_pa + 0x120:#x}]
+    mov eax, 0x30
+    ltr ax
+    push 0x1b
+    mov rax, {va_ustack:#x}
+    push rax
+    push 0x2
+    push 0x23
+    mov rax, {va_user:#x}
+    push rax
+    iretq
+""")
+
+    bodies = [
+        {'addr': f'{boot_va:#x}', 'code': boot_bytes.hex()},
+        {'addr': f'{pic_pa_b:#x}', 'code': pic_b_bytes.hex()},
+        {'addr': f'{pic_pa_a:#x}', 'code': pic_a_bytes.hex()},
+        {'addr': f'{caller_pa_b:#x}', 'code': caller_b_bytes.hex()},
+        {'addr': f'{caller_pa_a:#x}', 'code': caller_a_bytes.hex()},
+        {'addr': f'{user_code_pa:#x}', 'code': user_bytes.hex()},
+        {'addr': f'{khalt_pa:#x}', 'code': khalt_bytes.hex()},
+    ]
+    hi_overrides = {
+        va_b1: pic_pa_b | P.LEAF,
+        va_b2: pic_pa_b | P.LEAF,
+        va_a1: pic_pa_a | P.LEAF,
+        va_a2: pic_pa_a | P.LEAF,
+        va_caller_b: caller_pa_b | P.LEAF,
+        va_caller_a: caller_pa_a | P.LEAF,
+        va_user: user_code_pa | P.LEAF,
+        va_ustack - 0x1000: ustack_pa | P.LEAF,
+    }
+    mem = _sys_tables_all(1, {}, hi_overrides=hi_overrides) + [
+        {'addr': f'{gdt_pa:#x}', 'data': bytes(gdt).hex(), 'capture': False},
+        {'addr': f'{gdt_pa + 0x100:#x}', 'data': gdtr_mem.hex(), 'capture': False},
+        {'addr': f'{gdt_pa + 0x120:#x}', 'data': idtr_mem.hex(), 'capture': False},
+        {'addr': f'{tss_pa:#x}', 'data': bytes(tss).hex(), 'capture': False},
+        {'addr': f'{idt_pa:#x}', 'data': bytes(idt).hex(), 'capture': False},
+        dict(P.zero(kstack_pa, 0x1000), capture=False),
+        dict(P.zero(ustack_pa, 0x1000), capture=False),
+    ]
+    c = P.cpu(0, boot_va)
+    c['cpl'] = 0
+    c['rflags'] = '0x2'
+    c['cr3'] = P.SYS_T(0, 0)
+
+    rc, out, err = s3.driver(host, runtime, a.fexc, _machine_desc(bodies, mem, [c]), a.out / 'hot-page-pic-forward',
+                             ['--compile-deadline-ms', '30000'], timeout=60, shape=False, launch=a.launch)
+    if rc != 0 or not out:
+        return [f'hot-page-pic-forward exit {rc}: {err.strip()[-500:]}']
+    cpu = out['cpus'][0]
+    problems = []
+    if cpu['stop'] != 'resident' or 'halted' not in cpu.get('reason', '') or smp.num(cpu['rip']) != halt_rip:
+        return [f"hot-page-pic-forward stopped {cpu['stop']} {cpu['reason']} at {cpu['rip']} (want halted at {halt_rip:#x})"]
+    if cpu.get('links_check') != 'ok':
+        problems.append(f"hot-page-pic-forward links_check={cpu.get('links_check')}")
+    g = {r: smp.num(cpu['gpr'][idx]) for idx, r in enumerate(P.REGS)}
+    want_r8 = 2 + 25_000 * 1024
+    want_r10 = 3 + 25_000 * 1024 + 20_000
+    if g['r8'] != want_r8 or g['r9'] != _sum_from(1, want_r8):
+        problems.append(f"Phase 1 (Part B) mismatch: r8={g['r8']} (want {want_r8}) r9={g['r9']} (want {_sum_from(1, want_r8)})")
+    if g['r10'] != want_r10 or g['r11'] != _sum_from(1, want_r10):
+        problems.append(f"Phase 2 (Part A) mismatch: r10={g['r10']} (want {want_r10}) r11={g['r11']} (want {_sum_from(1, want_r10)})")
+    if g['r12'] != va_b1 + 0x40 or g['r13'] != va_b2 + 0x40:
+        problems.append(f"PIC RIP-rel mismatch: r12={g['r12']:#x} (want {va_b1 + 0x40:#x}) r13={g['r13']:#x} (want {va_b2 + 0x40:#x})")
+    k1 = cpu['stats']['k1']
+    promo = k1.get('promotion') or {}
+    uni = k1.get('unified') or {}
+    fn = uni.get('forward_none') or {}
+    if promo.get('warm_pages', 0) < 2 or promo.get('turnover_committed', 0) < 2:
+        problems.append(f"expected warm_pages >= 2 and turnover_committed >= 2: {promo}")
+    if promo.get('placed_detached', 0) != 0 or promo.get('installed', 0) != 0 or k1.get('detached_blocks', 0) != 0:
+        problems.append(f"expected zero detached blocks: promo={promo} detached={k1.get('detached_blocks')}")
+    if uni.get('links_guarded_pic', 0) < 2:
+        problems.append(f"expected links_guarded_pic >= 2: unified={uni}")
+    if uni.get('guard_forwards', 0) < 1:
+        problems.append(f"Part B expected guard_forwards >= 1 (immediate PIC promotion): unified={uni}")
+    if uni.get('guard_checked', 0) < 1:
+        problems.append(f"Part A expected guard_checked >= 1 (dead PIC -> ABS check_stub fallback): unified={uni}")
+    if uni.get('guard_miss_dead', 0) > 64:
+        problems.append(f"dead guard stub trap storm: guard_miss_dead={uni.get('guard_miss_dead')} (want <= 64): unified={uni}")
+    if fn.get('other', 0) > 64:
+        problems.append(f"forward_none.other exploded: {fn.get('other')} (want <= 64): unified={uni}")
+    return problems
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
@@ -1130,7 +1396,7 @@ def main():
     ap.add_argument('--launch', type=pathlib.Path, required=True)
     ap.add_argument('--case', choices=('smp-pic', 'smp-flush', 'pic-stops', 'private-exclude',
                                        'neg-budget', 'neg-limits', 'l1-relink', 'profile-rt', 'pcid-on', 'pcid-off',
-                                       'hot-page-loop', 'hot-page-smp-smc'), required=True)
+                                       'hot-page-loop', 'hot-page-smp-smc', 'hot-page-pic-forward'), required=True)
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     host, runtime, lf = _runtime(a)
@@ -1152,6 +1418,8 @@ def main():
         problems = _run_hot_page_loop(a, host, runtime)
     elif a.case == 'hot-page-smp-smc':
         problems = _run_hot_page_smp_smc(a, host, runtime)
+    elif a.case == 'hot-page-pic-forward':
+        problems = _run_hot_page_pic_forward(a, host, runtime)
     else:
         problems = _run_runtime_variant(a, host, runtime, lf)
     print(f"promotion-{a.case}: {'ok' if not problems else problems}", flush=True)

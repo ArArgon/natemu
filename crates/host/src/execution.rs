@@ -17420,4 +17420,119 @@ mod tests {
         verifier.join().unwrap();
         assert!(locks2.iter().all(|w| w.load(SeqCst) == 0));
     }
+
+    #[test]
+    fn guard_forward_checks_dead_pic_stub_on_mismatch_and_never_patches_live() {
+        use super::runtime_cache_s1::{ForwardPlan, branch_in_reach, check_stub_in, plan_guard_forward_in};
+
+        let make_guarded = |rip: u64, code: u32, flags: u32| -> cache::Block {
+            let mut b = test_block(rip, 0x2a_0000, u64::MAX, 3, flags, [1, 0], cache::BLOCK_READY);
+            b.code = code;
+            b.code_size = 64;
+            b.guest_bytes = 16;
+            b
+        };
+
+        // Region 0 code offsets (`REGION_HEAD = 0x20_0000`, `guard_lead()` = 80 for PIC, 64 for ABS).
+        let dead_pic_code = (cache::REGION_HEAD as u32) + 0x1000;
+        let dead_pic = make_guarded(
+            0x1_0000_1000,
+            dead_pic_code,
+            cache::GUARDED | cache::TRANSLATION | cache::PIC | cache::TIER0,
+        );
+        let dead_pic_stub = u64::from(dead_pic_code) - u64::from(dead_pic.guard_lead());
+
+        let dead_abs_code = (cache::REGION_HEAD as u32) + 0x2000;
+        let dead_abs = make_guarded(0x1_0000_1000, dead_abs_code, cache::GUARDED | cache::TIER0);
+        let dead_abs_stub = u64::from(dead_abs_code) - u64::from(dead_abs.guard_lead());
+
+        let live_abs = make_guarded(0x1_0000_1000, (cache::REGION_HEAD as u32) + 0x3000, cache::GUARDED);
+        let live_pic = make_guarded(
+            0x1_0000_2000,
+            (cache::REGION_HEAD as u32) + 0x4000,
+            cache::GUARDED | cache::TRANSLATION | cache::PIC,
+        );
+        let live_unguarded = make_guarded(0x1_0000_1000, (cache::REGION_HEAD as u32) + 0x5000, 0);
+
+        // 1) Dead PIC stub + live non-PIC (ABS) block -> CheckNotSuccessor (Part A fallback).
+        assert_eq!(
+            plan_guard_forward_in(&dead_pic, dead_pic_stub, &live_abs, false, false, false),
+            ForwardPlan::CheckNotSuccessor
+        );
+        // 2) Dead non-PIC stub + live PIC block -> CheckNotSuccessor.
+        assert_eq!(
+            plan_guard_forward_in(&dead_abs, dead_abs_stub, &live_pic, false, false, false),
+            ForwardPlan::CheckNotSuccessor
+        );
+        // 3) Dead PIC stub + live unguarded block -> CheckNotSuccessor.
+        assert_eq!(
+            plan_guard_forward_in(&dead_pic, dead_pic_stub, &live_unguarded, false, false, false),
+            ForwardPlan::CheckNotSuccessor
+        );
+        // 4) Dead PIC stub + live PIC block (in reach) -> Direct(b live_pic_stub).
+        let live_pic_stub = u64::from(live_pic.code) - u64::from(live_pic.guard_lead());
+        assert_eq!(
+            plan_guard_forward_in(&dead_pic, dead_pic_stub, &live_pic, false, false, false),
+            ForwardPlan::Direct(branch_in_reach(dead_pic_stub, live_pic_stub).unwrap())
+        );
+        // 5) Dead PIC stub + live PIC block under guard_far_test -> CheckFar.
+        assert_eq!(
+            plan_guard_forward_in(&dead_pic, dead_pic_stub, &live_pic, false, false, true),
+            ForwardPlan::CheckFar
+        );
+        // 6) LIVE (not dead by generation) PIC stub + live non-PIC -> Skip (never patch live stub!).
+        assert_eq!(
+            plan_guard_forward_in(&dead_pic, dead_pic_stub, &live_abs, true, false, false),
+            ForwardPlan::Skip
+        );
+        // 7) Same block (`dead == live`) -> Skip (never patch).
+        assert_eq!(
+            plan_guard_forward_in(&dead_pic, dead_pic_stub, &dead_pic, false, false, false),
+            ForwardPlan::Skip
+        );
+
+        // 8) Verify `check_stub_in` patches `b GUARD_MISS` at `stub + 60` (PIC) and `stub + 56` (ABS) to `b slot_at(k)`,
+        //    and is idempotent on repeat calls.
+        let k = 2usize;
+        let slot_off = (cache::DISPATCH + k * cache::DISPATCH_SLOT_BYTES) as u64;
+        for (blk, stub, miss_off) in [(&dead_pic, dead_pic_stub, 60u64), (&dead_abs, dead_abs_stub, 56u64)] {
+            let at = stub + miss_off;
+            let miss_word =
+                branch_in_reach(at, cache::store::head_at(at, cache::GUARD_MISS as u64)).unwrap();
+            let slot_word = branch_in_reach(at, cache::store::head_at(at, slot_off)).unwrap();
+            let stored = std::sync::atomic::AtomicU32::new(miss_word);
+            let patched = check_stub_in(
+                blk,
+                stub,
+                k,
+                |addr| if addr == at { stored.load(std::sync::atomic::Ordering::SeqCst) } else { 0 },
+                |addr, expected, new_word| {
+                    addr == at
+                        && stored
+                            .compare_exchange(
+                                expected,
+                                new_word,
+                                std::sync::atomic::Ordering::SeqCst,
+                                std::sync::atomic::Ordering::SeqCst,
+                            )
+                            .is_ok()
+                },
+            );
+            assert!(patched, "check_stub_in must patch b GUARD_MISS at offset +{miss_off}");
+            assert_eq!(
+                stored.load(std::sync::atomic::Ordering::SeqCst),
+                slot_word,
+                "patched word must branch to dispatcher slot {k}"
+            );
+            // Second call sees `slot_word != miss_word` and is a no-op (does not double-count `guard_checked`).
+            let patched_again = check_stub_in(
+                blk,
+                stub,
+                k,
+                |addr| if addr == at { stored.load(std::sync::atomic::Ordering::SeqCst) } else { 0 },
+                |_, _, _| panic!("must not patch already-checked stub"),
+            );
+            assert!(!patched_again);
+        }
+    }
 }
