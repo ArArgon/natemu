@@ -63,7 +63,10 @@ use crate::{
 /// 66: Tier-0 promotion foundation (`Control::promotion`, `promotion_threshold`, `promotion_budget_bytes`,
 /// `promotion_force_rip*`, `promotion_nomination`, `promotion_deferred`, `promotion_stats`,
 /// `store::PromotionStore` at `PROMOTION_OFFSET`, `Block::flags` `SLOTTED` / `DETACHED`).
-pub const MODE: u64 = 66;
+/// 67: Stage 1 hot-page Tier-0 promotion (`store::PROMOTION_HOT_PAGE`, `PromotionStore::hot_pages`,
+/// `Control::promotion_warm_threshold`, `promotion_hot_threshold`, `promotion_fallback_samples`,
+/// `hot_page_queue`, and `PromotionStats::{warm_pages, turnover_*, fallback_stops}`).
+pub const MODE: u64 = 67;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -835,17 +838,72 @@ pub mod cache {
         pub const fn limits_at(v: usize) -> u64 {
             LIMITS_OFFSET + (16 * LIMITS * v) as u64
         }
-        /// Promotion mode values (`Control::promotion`): off, slot-only, identical re-emission, or synchronous fexc.
+        /// Promotion mode values (`Control::promotion`): off, slot-only, identical re-emission, synchronous fexc, or unslotted hot-page promotion.
         pub const PROMOTION_OFF: u64 = 0;
         pub const PROMOTION_SLOT: u64 = 1;
         pub const PROMOTION_IDENTICAL: u64 = 2;
         pub const PROMOTION_FEXC: u64 = 3;
+        pub const PROMOTION_HOT_PAGE: u64 = 4;
         /// Default positive sample threshold per owner (8 * 2 ms = 16 ms at 500 Hz promotion bell rate).
         pub const PROMOTION_THRESHOLD_DEFAULT: u64 = 8;
         pub const PROMOTION_BUDGET_DEFAULT: u64 = 4 << 20;
+        /// Stage 1 hot-page promotion defaults (100 Hz = 10_000 us, Warm K=2, Persistently Hot K=3, fallback F=2).
+        pub const PROMOTION_HOT_PAGE_INTERVAL_US_DEFAULT: u64 = 10_000;
+        pub const PROMOTION_WARM_THRESHOLD_DEFAULT: u64 = 2;
+        pub const PROMOTION_HOT_THRESHOLD_DEFAULT: u64 = 3;
+        pub const PROMOTION_FALLBACK_SAMPLES_DEFAULT: u64 = 2;
         pub const PROMO_CLAIMS: usize = 1024;
         pub const PROMO_SAMPLES: usize = 16384;
         pub const PROMO_SAMPLE_WAYS: usize = 8;
+        /// Shared 4 KiB page-hotness table (16,384 entries * 32 B = 512 KiB inside the existing 2 MiB `Header` block).
+        pub const HOT_PAGES: usize = 16384;
+        pub const HOT_PAGE_WAYS: usize = 8;
+        /// Hot-page compiler-selection states (`state` bits `[34:32]` of `HotPageEntry::meta`).
+        pub const HOT_PAGE_STATE_COLD: u8 = 0;
+        pub const HOT_PAGE_STATE_WARM: u8 = 1;
+        pub const HOT_PAGE_STATE_TURNOVER_PENDING: u8 = 2;
+        pub const HOT_PAGE_STATE_CLAIMED: u8 = 3;
+        pub const HOT_PAGE_STATE_PROMOTED: u8 = 4;
+        /// Exclusive writer lock sentinel in `HotPageEntry::meta` (uses impossible `state = 7`).
+        pub const HOT_PAGE_LOCKED: u64 = u64::MAX;
+        pub const HOT_PAGE_STATE_SHIFT: u32 = 32;
+        pub const HOT_PAGE_STATE_MASK: u64 = 0x7;
+        pub const HOT_PAGE_SAMPLES_SHIFT: u32 = 35;
+        pub const HOT_PAGE_SAMPLES_MASK: u64 = 0xffff;
+        pub const HOT_PAGE_SAMPLES_MAX: u16 = u16::MAX;
+        pub const HOT_PAGE_VER_SHIFT: u32 = 51;
+        pub const HOT_PAGE_VER_MASK: u64 = 0x1fff;
+
+        /// Packs `(expected_gen, state, samples, ver)` into `HotPageEntry::meta`.
+        #[inline]
+        pub const fn hot_page_pack(expected_gen: u32, state: u8, samples: u16, ver: u16) -> u64 {
+            (expected_gen as u64)
+                | (((state as u64) & HOT_PAGE_STATE_MASK) << HOT_PAGE_STATE_SHIFT)
+                | ((samples as u64) << HOT_PAGE_SAMPLES_SHIFT)
+                | (((ver as u64) & HOT_PAGE_VER_MASK) << HOT_PAGE_VER_SHIFT)
+        }
+        #[inline]
+        pub const fn hot_page_gen(meta: u64) -> u32 {
+            meta as u32
+        }
+        #[inline]
+        pub const fn hot_page_state(meta: u64) -> u8 {
+            ((meta >> HOT_PAGE_STATE_SHIFT) & HOT_PAGE_STATE_MASK) as u8
+        }
+        #[inline]
+        pub const fn hot_page_samples(meta: u64) -> u16 {
+            ((meta >> HOT_PAGE_SAMPLES_SHIFT) & HOT_PAGE_SAMPLES_MASK) as u16
+        }
+        #[inline]
+        pub const fn hot_page_ver(meta: u64) -> u16 {
+            ((meta >> HOT_PAGE_VER_SHIFT) & HOT_PAGE_VER_MASK) as u16
+        }
+        #[inline]
+        pub const fn hot_page_slot(frame: u64) -> usize {
+            let pfn = frame >> 12;
+            ((pfn.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - HOT_PAGES.trailing_zeros())) as usize)
+                & (HOT_PAGES - 1)
+        }
 
         /// Cross-vCPU owner sample aggregator slot (`packed = (count << 32) | owner_id` for single-word atomic updates).
         #[repr(C)]
@@ -853,6 +911,18 @@ pub mod cache {
         pub struct PromotionSample {
             pub epoch: u64,
             pub packed: u64,
+        }
+
+        /// Shared 4 KiB page-hotness metadata entry (32 bytes = 2 entries per 64-byte cache line).
+        /// `seq` is a seqlock version (even = stable, odd = writer installing/evicting `(epoch, frame)`);
+        /// `meta` embeds `(seq >> 1) & 0x1fff` in bits `[63:51]` so in-place CASes never suffer slot-eviction ABA.
+        #[repr(C, align(32))]
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct HotPageEntry {
+            pub seq: u64,
+            pub epoch: u64,
+            pub frame: u64,
+            pub meta: u64,
         }
 
         /// Shared store promotion state, cache-line aligned after `limits_at(MAX_VCPUS)` and ending within `BLOCK`.
@@ -868,6 +938,8 @@ pub mod cache {
             pub claims: [u64; PROMO_CLAIMS],
             /// Cross-vCPU owner sample aggregator slots.
             pub samples: [PromotionSample; PROMO_SAMPLES],
+            /// Cross-vCPU 4 KiB page-hotness metadata table for `PROMOTION_HOT_PAGE`.
+            pub hot_pages: [HotPageEntry; HOT_PAGES],
         }
 
         /// Byte offset in the store lookup span where [`PromotionStore`] resides (64-byte aligned).
@@ -2467,6 +2539,10 @@ pub mod cache {
         /// Optional directed-test RIP (`promotion_force_rip`, valid iff `promotion_force_set != 0`).
         pub promotion_force_rip: u64,
         pub promotion_force_set: u64,
+        /// Stage 1 hot-page thresholds (`K_warm`, `K_hot` where `0` = Warm-only, fallback extra samples `F`).
+        pub promotion_warm_threshold: u64,
+        pub promotion_hot_threshold: u64,
+        pub promotion_fallback_samples: u64,
         /// Per-vCPU deduplication of `promotion_force_rip` per `(owner_id, store_epoch)` (cleared on `cache::reset`).
         pub promotion_last_forced_epoch: u64,
         pub promotion_last_forced_owner: u64,
@@ -2483,6 +2559,8 @@ pub mod cache {
         pub promotion_nomination: PromotionNomination,
         /// Private deferred slot installation awaiting peer sync / retry (cleared in `cache::reset`).
         pub promotion_deferred: PromotionDeferred,
+        /// Private Stage 1 hot-page deferred turnover buffer + fallback stop slot (cleared in `cache::reset`).
+        pub hot_page_queue: HotPageQueue,
         /// Promotion handover counters (kept separate from `links_lost`).
         pub promotion_stats: PromotionStats,
         /// Private supervisor translations for descriptor tables, TSS and interrupt frames.
@@ -2555,6 +2633,25 @@ pub mod cache {
         pub branch_word: u32,
         pub _pad: u32,
     }
+    /// One queued Stage 1 hot-page turnover entry `(store_epoch, frame, expected_gen)`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct HotPagePending {
+        pub store_epoch: u64,
+        pub frame: u64,
+        pub expected_gen: u32,
+        pub valid: u32,
+    }
+    /// Capacity of per-vCPU coalesced deferred hot-page turnover buffer.
+    pub const HOT_PAGE_QUEUE_CAP: usize = 16;
+    /// Per-vCPU bounded pending-turnover buffer plus fallback stop slot; cleared on `cache::reset`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct HotPageQueue {
+        pub fallback: HotPagePending,
+        pub count: u64,
+        pub entries: [HotPagePending; HOT_PAGE_QUEUE_CAP],
+    }
     /// Promotion placement, handover, race and budget counters.
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2586,6 +2683,11 @@ pub mod cache {
         pub deferred_queued: u64,
         pub deferred_expired: u64,
         pub store_flushes: u64,
+        pub warm_pages: u64,
+        pub turnover_attempts: u64,
+        pub turnover_committed: u64,
+        pub turnover_aborted: u64,
+        pub fallback_stops: u64,
     }
     /// Non-PCID (`CR4.PCIDE == 0`) slot validation counters ([`Control::root_cache_stats`]).
     pub mod root_cache_stat {
@@ -9598,8 +9700,25 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 66);
+        assert_eq!(MODE, 67);
         assert_eq!(cache::store::PROMOTION_THRESHOLD_DEFAULT, 8);
+        assert_eq!(cache::store::PROMOTION_HOT_PAGE_INTERVAL_US_DEFAULT, 10_000);
+        assert_eq!(cache::store::PROMOTION_WARM_THRESHOLD_DEFAULT, 2);
+        assert_eq!(cache::store::PROMOTION_HOT_THRESHOLD_DEFAULT, 3);
+        assert_eq!(cache::store::PROMOTION_FALLBACK_SAMPLES_DEFAULT, 2);
+        assert_eq!(core::mem::size_of::<cache::store::HotPageEntry>(), 32);
+        assert_eq!(core::mem::align_of::<cache::store::HotPageEntry>(), 32);
+        let packed = cache::store::hot_page_pack(
+            0x1234_5678,
+            cache::store::HOT_PAGE_STATE_PROMOTED,
+            42,
+            0x1abc,
+        );
+        assert_ne!(packed, cache::store::HOT_PAGE_LOCKED);
+        assert_eq!(cache::store::hot_page_gen(packed), 0x1234_5678);
+        assert_eq!(cache::store::hot_page_state(packed), cache::store::HOT_PAGE_STATE_PROMOTED);
+        assert_eq!(cache::store::hot_page_samples(packed), 42);
+        assert_eq!(cache::store::hot_page_ver(packed), 0x1abc);
         // Promotion shared store lies aligned after `limits_at(MAX_VCPUS)` and fits within the header block.
         assert!(cache::store::PROMOTION_OFFSET >= cache::store::limits_at(cache::MAX_VCPUS));
         assert_eq!(cache::store::PROMOTION_OFFSET % 64, 0);

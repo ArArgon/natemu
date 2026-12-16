@@ -91,7 +91,7 @@ pub struct Translation {
     pub fexc_subprocess: bool,
     /// Enable synchronous EL1 Tier-0 compilation on miss (default off; falls back to fexc).
     pub tier0: bool,
-    /// Tier-0 promotion mode (`off`, `slot`, `identical`, `fexc`; requires `tier0 = true`).
+    /// Tier-0 promotion mode (`off`, `slot`, `identical`, `fexc`, `hot-page`; requires `tier0 = true`).
     pub promotion: Promotion,
     /// Positive execution sample count per owner before promotion nomination.
     pub promotion_threshold: u64,
@@ -99,6 +99,21 @@ pub struct Translation {
     pub promotion_budget_bytes: u64,
     /// Directed-test guest RIP to force-nominate on its first execution (optional).
     pub promotion_force_rip: Option<u64>,
+    /// Optional sample bell interval in microseconds for non-profile promotion (`None`: 10_000 for `hot-page`, 2_000 for `identical`/`fexc`).
+    pub promotion_interval_us: Option<u64>,
+    /// Stage 1 hot-page `Warm` threshold (`K_warm`, default 2).
+    pub promotion_warm_threshold: u64,
+    /// Stage 1 hot-page `Persistently Hot` threshold (`K_hot`, default 3; `0` = Warm-only mode with zero forced turnover).
+    pub promotion_hot_threshold: u64,
+    /// Stage 1 hot-page bounded fallback stop extra samples (`F`, default 2; fallback stop at `K_hot + F`).
+    pub promotion_fallback_samples: u64,
+}
+impl Translation {
+    /// Effective non-profile promotion bell interval in microseconds.
+    pub fn effective_promotion_interval_us(&self) -> u64 {
+        self.promotion_interval_us
+            .unwrap_or_else(|| self.promotion.default_interval_us())
+    }
 }
 impl Default for Translation {
     fn default() -> Self {
@@ -126,6 +141,10 @@ impl Default for Translation {
             promotion_threshold: cache::store::PROMOTION_THRESHOLD_DEFAULT,
             promotion_budget_bytes: cache::store::PROMOTION_BUDGET_DEFAULT,
             promotion_force_rip: None,
+            promotion_interval_us: None,
+            promotion_warm_threshold: cache::store::PROMOTION_WARM_THRESHOLD_DEFAULT,
+            promotion_hot_threshold: cache::store::PROMOTION_HOT_THRESHOLD_DEFAULT,
+            promotion_fallback_samples: cache::store::PROMOTION_FALLBACK_SAMPLES_DEFAULT,
         }
     }
 }
@@ -273,17 +292,25 @@ words!(
     CheckHalt = "check-halt" => cache::PAGES_CHECK_HALT,
 });
 words!(
-    /// `debug.translation.promotion`: Tier-0 promotion mode (`off`, `slot`, `identical`, `fexc`).
-    Promotion, "off, slot, identical or fexc", {
+    /// `debug.translation.promotion`: Tier-0 promotion mode (`off`, `slot`, `identical`, `fexc`, `hot-page`).
+    Promotion, "off, slot, identical, fexc or hot-page", {
     Off = "off" | "" => cache::store::PROMOTION_OFF,
     Slot = "slot" => cache::store::PROMOTION_SLOT,
     Identical = "identical" => cache::store::PROMOTION_IDENTICAL,
     Fexc = "fexc" => cache::store::PROMOTION_FEXC,
+    HotPage = "hot-page" => cache::store::PROMOTION_HOT_PAGE,
 });
 impl Promotion {
-    /// Whether this promotion mode requires periodic sample bells (`identical` and `fexc`, not `off` or `slot`).
+    /// Whether this promotion mode requires periodic sample bells (`identical`, `fexc`, `hot-page`).
     pub fn needs_bells(self) -> bool {
-        matches!(self, Promotion::Identical | Promotion::Fexc)
+        matches!(self, Promotion::Identical | Promotion::Fexc | Promotion::HotPage)
+    }
+    /// Default non-profile sample bell period in microseconds (`10_000` us for `hot-page`, `2_000` us for legacy modes).
+    pub fn default_interval_us(self) -> u64 {
+        match self {
+            Promotion::HotPage => cache::store::PROMOTION_HOT_PAGE_INTERVAL_US_DEFAULT,
+            _ => crate::sampler::PROMOTION_INTERVAL_US,
+        }
     }
 }
 words!(
@@ -540,6 +567,20 @@ impl Settings {
         if self.translation.promotion_budget_bytes == 0 {
             return Err(key("translation.promotion_budget_bytes", "must be positive".into()));
         }
+        if self.translation.promotion_interval_us == Some(0) {
+            return Err(key("translation.promotion_interval_us", "must be positive".into()));
+        }
+        if self.translation.promotion_warm_threshold == 0 {
+            return Err(key("translation.promotion_warm_threshold", "must be positive".into()));
+        }
+        if self.translation.promotion_hot_threshold != 0
+            && self.translation.promotion_hot_threshold < self.translation.promotion_warm_threshold
+        {
+            return Err(key(
+                "translation.promotion_hot_threshold",
+                "must be 0 (Warm-only) or >= debug.translation.promotion_warm_threshold".into(),
+            ));
+        }
         self.translation.hidden().map_err(|e| key("translation.hide_features", e))?;
         Ok(())
     }
@@ -564,6 +605,13 @@ mod tests {
         assert_eq!((d.translation.pic_test.word(), d.translation.stop_at.word()), (0, 0));
         assert_eq!(d.profile.start, ProfileStart::Run);
         assert_eq!(d.translation.promotion_threshold, 8);
+        assert_eq!(d.translation.promotion_interval_us, None);
+        assert_eq!(d.translation.promotion_warm_threshold, 2);
+        assert_eq!(d.translation.promotion_hot_threshold, 3);
+        assert_eq!(d.translation.promotion_fallback_samples, 2);
+        assert_eq!(Promotion::Fexc.default_interval_us(), 2_000);
+        assert_eq!(Promotion::HotPage.default_interval_us(), 10_000);
+        assert!(Promotion::HotPage.needs_bells());
         d.validate().unwrap();
     }
 
@@ -597,8 +645,15 @@ mod tests {
         refused(&|d| d.translation.promotion = Promotion::Slot, "translation.promotion");
         refused(&|d| (d.translation.tier0, d.translation.promotion) = (false, Promotion::Identical), "translation.promotion");
         refused(&|d| (d.translation.tier0, d.translation.promotion) = (false, Promotion::Fexc), "translation.promotion");
+        refused(&|d| (d.translation.tier0, d.translation.promotion) = (false, Promotion::HotPage), "translation.promotion");
         refused(&|d| d.translation.promotion_threshold = 0, "translation.promotion_threshold");
         refused(&|d| d.translation.promotion_budget_bytes = 0, "translation.promotion_budget_bytes");
+        refused(&|d| d.translation.promotion_interval_us = Some(0), "translation.promotion_interval_us");
+        refused(&|d| d.translation.promotion_warm_threshold = 0, "translation.promotion_warm_threshold");
+        refused(
+            &|d| (d.translation.promotion_warm_threshold, d.translation.promotion_hot_threshold) = (3, 2),
+            "translation.promotion_hot_threshold",
+        );
         refused(&|d| d.memory.fault_around = FaultAround(3), "memory.fault_around");
         // And what they accepted.
         let mut d = Settings::default();
@@ -611,6 +666,15 @@ mod tests {
         (d.translation.promotion_threshold, d.translation.promotion_budget_bytes) = (8, 1 << 20);
         d.translation.promotion_force_rip = Some(0x401000);
         d.validate().unwrap();
+        d.translation.promotion = Promotion::HotPage;
+        d.translation.promotion_interval_us = Some(5_000);
+        d.translation.promotion_warm_threshold = 2;
+        d.translation.promotion_hot_threshold = 0; // Warm-only mode allowed
+        d.translation.promotion_fallback_samples = 0;
+        d.validate().unwrap();
+        assert_eq!(d.translation.effective_promotion_interval_us(), 5_000);
+        d.translation.promotion_interval_us = None;
+        assert_eq!(d.translation.effective_promotion_interval_us(), 10_000);
         if cfg!(feature = "io-test-hooks") {
             d.translation.guard_stop = Some("1,2,3,0".into());
             d.validate().unwrap();
@@ -640,6 +704,7 @@ mod tests {
                 ("slot", Promotion::Slot, cache::store::PROMOTION_SLOT),
                 ("identical", Promotion::Identical, cache::store::PROMOTION_IDENTICAL),
                 ("fexc", Promotion::Fexc, cache::store::PROMOTION_FEXC),
+                ("hot-page", Promotion::HotPage, cache::store::PROMOTION_HOT_PAGE),
             ],
             Promotion::word,
             Promotion::name,

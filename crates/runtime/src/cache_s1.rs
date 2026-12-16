@@ -9,9 +9,9 @@ use natemu_abi::{
         ENTRY_OFFSET,
         cache::{
             BLOCK_DEAD, BLOCK_READY, BLOCK_UNREADY, BLOCK_UNSHAREABLE, BLOCK_UNUSED_FLAGS, Block,
-            DEAD, DETACHED, INSTANCE, INTERPRETED, ORACLE_MAX, PIC_LEAD, PromotionNomination,
-            PromotionStats, RECORD_ALIGN, RELOCATABLE, STEP, SYSTEM, SegFill, TAIL_FLAG,
-            TRANSLATION, WALK_GLOBAL, detached_slot_matches, shares,
+            DEAD, DETACHED, HotPagePending, HotPageQueue, INSTANCE, INTERPRETED, ORACLE_MAX,
+            PIC_LEAD, PromotionNomination, PromotionStats, RECORD_ALIGN, RELOCATABLE, STEP, SYSTEM,
+            SegFill, TAIL_FLAG, TIER0, TRANSLATION, WALK_GLOBAL, detached_slot_matches, shares,
             store::{CHUNK_MAX_RECORDS, GEN_ROLLED},
         },
     },
@@ -461,6 +461,36 @@ pub fn invalidate_store_gen(gens: &[AtomicU32], gpa: u64, gen_wrapped: &AtomicU6
     }
 }
 
+/// Code-only page retirement for hot-page promotion: conditionally bumps `gens[page]` from `old_gen`
+/// to `old_gen + 1` with a single `SeqCst` CAS, leaving `CODE_PAGES` intact, and following R4 ordering
+/// (`SeqCst` CAS -> `fence(SeqCst)` -> load `CODE_PAGES` mask).
+///
+/// Returns `Some(code_mask)` on success, or `None` if `old_gen` is at/near `GEN_ROLLED`, would wrap
+/// the low 16 bits to `0`, `page` is out of range, or the CAS lost to an external write / peer turnover.
+#[allow(dead_code)]
+#[inline(always)]
+pub fn retire_page_for_promotion_in(
+    gens: &[AtomicU32],
+    gpa: u64,
+    old_gen: u32,
+    load_code_mask: impl FnOnce() -> u64,
+) -> Option<u64> {
+    if old_gen >= GEN_ROLLED - 1 {
+        return None;
+    }
+    let next_gen = old_gen + 1;
+    if next_gen & 0xffff == 0 {
+        return None;
+    }
+    let page = (gpa >> 12) as usize;
+    let g = gens.get(page)?;
+    if g.compare_exchange(old_gen, next_gen, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return None;
+    }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    Some(load_code_mask())
+}
+
 /// Applies the `gen_wrapped` rollover latch to a drained `pending` word so a `u32` `PAGE_GENS` wrap
 /// triggers a full cache flush in the same drain.
 #[inline(always)]
@@ -584,6 +614,8 @@ pub fn execute_match<'a>(
 
 /// Probe predicate for `cache::template`: prefers a matching `TRANSLATION`, falling back to the first live `RELOCATABLE`
 /// absolute template (`best_abs`) after verifying post-walk liveness and generation currency.
+/// When `allow_tier0` is `false`, `TIER0` records are skipped during candidate selection so they never mask a valid
+/// `fexc` `best_abs` in the same bucket while preserving `fexc` template reuse.
 #[allow(clippy::too_many_arguments)]
 pub fn template_match<'a>(
     block_by_id: impl Fn(u32) -> &'a Block,
@@ -597,6 +629,7 @@ pub fn template_match<'a>(
     mut page1: impl FnMut(u64) -> MappedPage,
     best_abs: &mut Option<u32>,
     saw_wrong_page1: &mut bool,
+    allow_tier0: bool,
 ) -> Probe {
     let src_gpa1 = {
         let b = block_by_id(id);
@@ -608,6 +641,7 @@ pub fn template_match<'a>(
             return Probe::Other;
         }
         if b.flags & (STEP | TAIL_FLAG | INTERPRETED | INSTANCE | SYSTEM | DETACHED) != 0
+            || (!allow_tier0 && b.flags & TIER0 != 0)
             || b.flags & (TRANSLATION | RELOCATABLE) == 0
         {
             return Probe::Other;
@@ -681,6 +715,7 @@ pub fn find_template<'a>(
     gen_wrapped: &impl Fn() -> u64,
     mut page1: impl FnMut(u64) -> MappedPage,
     hint: Option<u32>,
+    allow_tier0: bool,
 ) -> (Option<u32>, bool) {
     let mut best_abs = None;
     let mut saw_wrong_page1 = false;
@@ -697,6 +732,7 @@ pub fn find_template<'a>(
             &mut page1,
             &mut best_abs,
             &mut saw_wrong_page1,
+            allow_tier0,
         )
     });
     if let Some(id) = found {
@@ -716,6 +752,7 @@ pub fn find_template<'a>(
             &mut page1,
             &mut best_abs,
             &mut saw_wrong_page1,
+            allow_tier0,
         ) == Probe::Match
         {
             return (Some(id), saw_wrong_page1);
@@ -2399,8 +2436,8 @@ pub fn nomination_gate_in(
     gens_live: bool,
     slot_word: u32,
 ) -> NominationGate {
-    use natemu_abi::execution::cache::{PIC, store::PROMOTION_IDENTICAL};
-    if promotion < PROMOTION_IDENTICAL || is_dispatch_pc || is_probe_pc {
+    use natemu_abi::execution::cache::{PIC, store::{PROMOTION_FEXC, PROMOTION_IDENTICAL}};
+    if !matches!(promotion, PROMOTION_IDENTICAL | PROMOTION_FEXC) || is_dispatch_pc || is_probe_pc {
         return NominationGate::Excluded;
     }
     let Some(b) = b else {
@@ -2501,7 +2538,12 @@ pub fn try_reserve_promotion_budget_in(counter: &AtomicU64, budget: u64, bytes: 
 
 /// Resets shared promotion store accounting and tables while all vCPUs are stopped on reclamation.
 #[inline(always)]
-pub fn reclaim_promo_store_in(bytes: &AtomicU64, claims: &[AtomicU64], samples: &[[AtomicU64; 2]]) {
+pub fn reclaim_promo_store_in(
+    bytes: &AtomicU64,
+    claims: &[AtomicU64],
+    samples: &[[AtomicU64; 2]],
+    hot_pages: &[[AtomicU64; 4]],
+) {
     bytes.store(0, Ordering::Relaxed);
     for slot in claims {
         slot.store(0, Ordering::Relaxed);
@@ -2510,6 +2552,574 @@ pub fn reclaim_promo_store_in(bytes: &AtomicU64, claims: &[AtomicU64], samples: 
         s[0].store(0, Ordering::Relaxed);
         s[1].store(0, Ordering::Relaxed);
     }
+    for hp in hot_pages {
+        hp[0].store(0, Ordering::Relaxed);
+        hp[1].store(0, Ordering::Relaxed);
+        hp[2].store(0, Ordering::Relaxed);
+        hp[3].store(0, Ordering::Relaxed);
+    }
+}
+
+/// Dedicated Stage 1 hot-page sampling gate (decoupled from `SLOTTED` / `nomination_gate_in`).
+/// Accepts any live, ready `TIER0` block with `STEP | TAIL_FLAG | SYSTEM | INTERPRETED == 0`
+/// (including copied `TIER0` blocks with `hot_size != 0` and `TRANSLATION | PIC | TIER0` blocks)
+/// and returns `(frame, sampled_gen)` directly from `b.source_gpa[0]` and `b.page_generations[0]`.
+#[allow(dead_code)]
+#[inline(always)]
+pub fn hot_page_sample_gate_in(
+    promotion: u64,
+    is_dispatch_pc: bool,
+    is_probe_pc: bool,
+    b: Option<&Block>,
+    gens_live: bool,
+) -> Option<(u64, u32)> {
+    use natemu_abi::execution::cache::store::PROMOTION_HOT_PAGE;
+    if promotion != PROMOTION_HOT_PAGE || is_dispatch_pc || is_probe_pc {
+        return None;
+    }
+    let b = b?;
+    if b.flags & DEAD != 0
+        || state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
+        || !gens_live
+        || b.flags & TIER0 == 0
+        || b.flags & (STEP | TAIL_FLAG | SYSTEM | INTERPRETED) != 0
+        || b.source_gpa[0] == u64::MAX
+        || b.page_generations[0] == GEN_ROLLED
+    {
+        return None;
+    }
+    Some((b.source_gpa[0] & !0xfff, b.page_generations[0]))
+}
+
+#[inline(always)]
+const fn hot_page_can_retire_gen(g: u32) -> bool {
+    g < GEN_ROLLED - 1 && (g + 1) & 0xffff != 0
+}
+
+#[inline(always)]
+const fn hot_page_state_for_samples(samples: u16, sampled_gen: u32, warm_thr: u64, hot_thr: u64) -> u8 {
+    use natemu_abi::execution::cache::store::{
+        HOT_PAGE_STATE_COLD, HOT_PAGE_STATE_TURNOVER_PENDING, HOT_PAGE_STATE_WARM,
+    };
+    let s = samples as u64;
+    if s >= warm_thr {
+        if hot_thr > 0 && s >= hot_thr && hot_page_can_retire_gen(sampled_gen) {
+            HOT_PAGE_STATE_TURNOVER_PENDING
+        } else {
+            HOT_PAGE_STATE_WARM
+        }
+    } else {
+        HOT_PAGE_STATE_COLD
+    }
+}
+
+/// Coalesces `(epoch, frame, expected_gen)` into this vCPU's bounded pending-turnover buffer.
+#[allow(dead_code)]
+pub fn hot_page_enqueue_pending(queue: &mut HotPageQueue, epoch: u64, frame: u64, expected_gen: u32) {
+    let frame = frame & !0xfff;
+    let mut n = (queue.count as usize).min(queue.entries.len());
+    // Drop stale-epoch entries if the store epoch advanced.
+    let mut write = 0;
+    for read in 0..n {
+        let e = queue.entries[read];
+        if e.valid != 0 && e.store_epoch == epoch {
+            queue.entries[write] = e;
+            write += 1;
+        }
+    }
+    n = write;
+    queue.count = n as u64;
+    for e in &mut queue.entries[..n] {
+        if e.frame == frame {
+            if expected_gen > e.expected_gen {
+                e.expected_gen = expected_gen;
+            }
+            return;
+        }
+    }
+    if n < queue.entries.len() {
+        queue.entries[n] = HotPagePending { store_epoch: epoch, frame, expected_gen, valid: 1 };
+        queue.count = (n + 1) as u64;
+    }
+}
+
+/// Arms this vCPU's fallback stop slot for `(epoch, frame, expected_gen)`.
+/// Returns `true` when freshly armed (for `fallback_stops` accounting), `false` if already armed for the same entry.
+#[allow(dead_code)]
+pub fn hot_page_arm_fallback(queue: &mut HotPageQueue, epoch: u64, frame: u64, expected_gen: u32) -> bool {
+    let frame = frame & !0xfff;
+    let fb = queue.fallback;
+    if fb.valid != 0 && fb.store_epoch == epoch && fb.frame == frame && fb.expected_gen == expected_gen {
+        return false;
+    }
+    queue.fallback = HotPagePending { store_epoch: epoch, frame, expected_gen, valid: 1 };
+    true
+}
+
+/// Lock-free seqlock reader checking whether `(store_epoch, gpa, current_gen)` prefers `fexc`.
+/// Active iff `entry.epoch == store_epoch` and (`current_gen == entry.expected_gen` in
+/// `{Warm, TurnoverPending, Claimed, Promoted}` or `current_gen + 1 == entry.expected_gen` in
+/// `{Claimed, Promoted}`). Readers never write to the table.
+#[allow(dead_code)]
+pub fn hot_page_prefers_fexc_in(
+    entries: &[[AtomicU64; 4]],
+    gpa: u64,
+    current_gen: u32,
+    store_epoch: u64,
+) -> bool {
+    use natemu_abi::execution::cache::store;
+    if store_epoch == 0 || gpa == u64::MAX || current_gen == GEN_ROLLED || entries.len() != store::HOT_PAGES {
+        return false;
+    }
+    let frame = gpa & !0xfff;
+    let base = store::hot_page_slot(frame);
+    let mask = store::HOT_PAGES - 1;
+    for step in 0..store::HOT_PAGE_WAYS {
+        let slot = &entries[(base + step) & mask];
+        for _retry in 0..3 {
+            let s1 = slot[0].load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let ep = slot[1].load(Ordering::Relaxed);
+            let fr = slot[2].load(Ordering::Relaxed);
+            let meta = slot[3].load(Ordering::Acquire);
+            core::sync::atomic::fence(Ordering::Acquire);
+            let s2 = slot[0].load(Ordering::Relaxed);
+            if s1 != s2 {
+                continue;
+            }
+            if ep != store_epoch || fr != frame {
+                break;
+            }
+            if meta == store::HOT_PAGE_LOCKED {
+                break;
+            }
+            let expected_ver = ((s1 >> 1) & store::HOT_PAGE_VER_MASK) as u16;
+            if store::hot_page_ver(meta) != expected_ver {
+                continue;
+            }
+            let expected_gen = store::hot_page_gen(meta);
+            let state = store::hot_page_state(meta);
+            let active = (current_gen == expected_gen
+                && matches!(
+                    state,
+                    store::HOT_PAGE_STATE_WARM
+                        | store::HOT_PAGE_STATE_TURNOVER_PENDING
+                        | store::HOT_PAGE_STATE_CLAIMED
+                        | store::HOT_PAGE_STATE_PROMOTED
+                ))
+                || (current_gen.checked_add(1) == Some(expected_gen)
+                    && matches!(
+                        state,
+                        store::HOT_PAGE_STATE_CLAIMED | store::HOT_PAGE_STATE_PROMOTED
+                    ));
+            return active;
+        }
+    }
+    false
+}
+
+/// Records one `TIER0` sample for `(epoch, frame, sampled_gen)` in `PromotionStore::hot_pages`.
+/// Publishes `Warm` immediately (no stop), enqueues `Persistently Hot` (`TurnoverPending`) into `queue`
+/// for deferred servicing at `find_from`, and returns `true` (arming `queue.fallback`) only when
+/// `samples >= hot_threshold + fallback_samples` so tight loops hit a bounded fallback `Ring::Promote` stop.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn record_hot_page_sample_in(
+    entries: &[[AtomicU64; 4]],
+    frame: u64,
+    sampled_gen: u32,
+    epoch: u64,
+    warm_threshold: u64,
+    hot_threshold: u64,
+    fallback_samples: u64,
+    queue: &mut HotPageQueue,
+    stats: &mut PromotionStats,
+    get_store_epoch: &impl Fn() -> u64,
+    current_page_gen: &impl Fn(u64) -> Option<u32>,
+) -> bool {
+    use natemu_abi::execution::cache::store;
+    if epoch == 0
+        || frame == u64::MAX
+        || sampled_gen == GEN_ROLLED
+        || entries.len() != store::HOT_PAGES
+        || get_store_epoch() != epoch
+    {
+        return false;
+    }
+    let frame = frame & !0xfff;
+    let warm_thr = warm_threshold.max(1);
+    let hot_thr = if hot_threshold == 0 { 0 } else { hot_threshold.max(warm_thr) };
+    let base = store::hot_page_slot(frame);
+    let mask = store::HOT_PAGES - 1;
+
+    for _attempt in 0..4 {
+        let mut saw_locked = false;
+        // Pass 1: find an existing `(epoch, frame)` slot across the 8 ways and update it in-place.
+        for step in 0..store::HOT_PAGE_WAYS {
+            if get_store_epoch() != epoch {
+                return false;
+            }
+            let slot = &entries[(base + step) & mask];
+            let s1 = slot[0].load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                saw_locked = true;
+                continue;
+            }
+            let ep = slot[1].load(Ordering::Relaxed);
+            let fr = slot[2].load(Ordering::Relaxed);
+            let mut cur = slot[3].load(Ordering::Acquire);
+            core::sync::atomic::fence(Ordering::Acquire);
+            let s2 = slot[0].load(Ordering::Relaxed);
+            if s1 != s2 || cur == store::HOT_PAGE_LOCKED {
+                saw_locked = true;
+                continue;
+            }
+            if ep != epoch || fr != frame {
+                continue;
+            }
+            let expected_ver = ((s1 >> 1) & store::HOT_PAGE_VER_MASK) as u16;
+            loop {
+                if get_store_epoch() != epoch {
+                    return false;
+                }
+                if cur == store::HOT_PAGE_LOCKED || store::hot_page_ver(cur) != expected_ver {
+                    saw_locked = true;
+                    break;
+                }
+                let expected_gen = store::hot_page_gen(cur);
+                let cur_state = store::hot_page_state(cur);
+                let cur_samples = store::hot_page_samples(cur);
+
+                // Never overwrite `<` (e.g. publish-to-bump window `sampled_gen + 1 == expected_gen`)
+                // or an already `Claimed`/`Promoted` generation.
+                if sampled_gen < expected_gen {
+                    return false;
+                }
+                let (next_gen, next_samples, next_state, became_warm) = if sampled_gen == expected_gen {
+                    if matches!(cur_state, store::HOT_PAGE_STATE_CLAIMED | store::HOT_PAGE_STATE_PROMOTED) {
+                        return false;
+                    }
+                    let ns = cur_samples.saturating_add(1);
+                    let mut st = hot_page_state_for_samples(ns, sampled_gen, warm_thr, hot_thr);
+                    if cur_state == store::HOT_PAGE_STATE_TURNOVER_PENDING {
+                        st = store::HOT_PAGE_STATE_TURNOVER_PENDING;
+                    }
+                    let warm_now = cur_state == store::HOT_PAGE_STATE_COLD
+                        && st != store::HOT_PAGE_STATE_COLD;
+                    (sampled_gen, ns, st, warm_now)
+                } else {
+                    // Genuine external write moved `PAGE_GENS` past `expected_gen`: reset in-place.
+                    let st = hot_page_state_for_samples(1, sampled_gen, warm_thr, hot_thr);
+                    let warm_now = st != store::HOT_PAGE_STATE_COLD;
+                    (sampled_gen, 1, st, warm_now)
+                };
+
+                let next = store::hot_page_pack(next_gen, next_state, next_samples, expected_ver);
+                match slot[3].compare_exchange(cur, next, Ordering::SeqCst, Ordering::Acquire) {
+                    Ok(_) => {
+                        if became_warm {
+                            stats.warm_pages += 1;
+                        }
+                        if next_state == store::HOT_PAGE_STATE_TURNOVER_PENDING {
+                            hot_page_enqueue_pending(queue, epoch, frame, next_gen);
+                            if hot_thr > 0 && u64::from(next_samples) >= hot_thr.saturating_add(fallback_samples) {
+                                if hot_page_arm_fallback(queue, epoch, frame, next_gen) {
+                                    stats.fallback_stops += 1;
+                                }
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    Err(now) => cur = now,
+                }
+            }
+        }
+
+        // Pass 2: select a victim slot among the 8 ways:
+        // 1) empty or stale-epoch, 2) externally expired (`current_gen > expected_gen`), 3) cold (`samples <= 1`).
+        let mut pref1: Option<(usize, u64, u64)> = None;
+        let mut pref2: Option<(usize, u64, u64)> = None;
+        let mut pref3: Option<(usize, u64, u64)> = None;
+        for step in 0..store::HOT_PAGE_WAYS {
+            if get_store_epoch() != epoch {
+                return false;
+            }
+            let idx = (base + step) & mask;
+            let slot = &entries[idx];
+            let s1 = slot[0].load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                saw_locked = true;
+                continue;
+            }
+            let ep = slot[1].load(Ordering::Relaxed);
+            let fr = slot[2].load(Ordering::Relaxed);
+            let cur = slot[3].load(Ordering::Acquire);
+            core::sync::atomic::fence(Ordering::Acquire);
+            let s2 = slot[0].load(Ordering::Relaxed);
+            if s1 != s2 || cur == store::HOT_PAGE_LOCKED {
+                saw_locked = true;
+                continue;
+            }
+            if ep == 0 || ep != epoch {
+                if pref1.is_none() {
+                    pref1 = Some((idx, s1, cur));
+                }
+                continue;
+            }
+            if fr == frame {
+                saw_locked = true;
+                continue;
+            }
+            let expected_gen = store::hot_page_gen(cur);
+            let st = store::hot_page_state(cur);
+            let samples = store::hot_page_samples(cur);
+            if pref2.is_none() && current_page_gen(fr).is_some_and(|g| g > expected_gen) {
+                pref2 = Some((idx, s1, cur));
+            } else if pref3.is_none() && st == store::HOT_PAGE_STATE_COLD && samples <= 1 {
+                pref3 = Some((idx, s1, cur));
+            }
+        }
+
+        if saw_locked {
+            core::hint::spin_loop();
+            continue;
+        }
+
+        let Some((idx, s1, cur)) = pref1.or(pref2).or(pref3) else {
+            return false;
+        };
+        let slot = &entries[idx];
+        if slot[0].load(Ordering::Acquire) != s1 {
+            core::hint::spin_loop();
+            continue;
+        }
+        if slot[3]
+            .compare_exchange(cur, store::HOT_PAGE_LOCKED, Ordering::SeqCst, Ordering::Acquire)
+            .is_err()
+        {
+            core::hint::spin_loop();
+            continue;
+        }
+        let odd = s1.wrapping_add(1);
+        let even = s1.wrapping_add(2);
+        if get_store_epoch() != epoch {
+            slot[0].store(odd, Ordering::Release);
+            core::sync::atomic::fence(Ordering::SeqCst);
+            slot[1].store(0, Ordering::Relaxed);
+            slot[2].store(0, Ordering::Relaxed);
+            core::sync::atomic::fence(Ordering::Release);
+            slot[0].store(even, Ordering::Release);
+            slot[3].store(0, Ordering::SeqCst);
+            return false;
+        }
+        let initial_state = hot_page_state_for_samples(1, sampled_gen, warm_thr, hot_thr);
+        let new_ver = ((even >> 1) & store::HOT_PAGE_VER_MASK) as u16;
+        let new_meta = store::hot_page_pack(sampled_gen, initial_state, 1, new_ver);
+        slot[0].store(odd, Ordering::Release);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        slot[1].store(epoch, Ordering::Relaxed);
+        slot[2].store(frame, Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::Release);
+        slot[0].store(even, Ordering::Release);
+        slot[3].store(new_meta, Ordering::SeqCst);
+
+        if initial_state != store::HOT_PAGE_STATE_COLD {
+            stats.warm_pages += 1;
+        }
+        if initial_state == store::HOT_PAGE_STATE_TURNOVER_PENDING {
+            hot_page_enqueue_pending(queue, epoch, frame, sampled_gen);
+            if hot_thr > 0 && 1 >= hot_thr.saturating_add(fallback_samples) {
+                if hot_page_arm_fallback(queue, epoch, frame, sampled_gen) {
+                    stats.fallback_stops += 1;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+    false
+}
+
+/// Services one hot-page turnover `(epoch, frame, expected_gen)` using publish-before-bump single-winner
+/// CAS with rollback to `Cold` if `retire(frame, expected_gen)` returns `false`.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn service_hot_page_entry_in(
+    entries: &[[AtomicU64; 4]],
+    epoch: u64,
+    frame: u64,
+    expected_gen: u32,
+    stats: &mut PromotionStats,
+    get_store_epoch: &impl Fn() -> u64,
+    retire: impl FnOnce(u64, u32) -> bool,
+) -> bool {
+    use natemu_abi::execution::cache::store;
+    let Some(next_gen) = expected_gen.checked_add(1) else {
+        return false;
+    };
+    if epoch == 0
+        || frame == u64::MAX
+        || entries.len() != store::HOT_PAGES
+        || get_store_epoch() != epoch
+    {
+        return false;
+    }
+    let frame = frame & !0xfff;
+    let base = store::hot_page_slot(frame);
+    let mask = store::HOT_PAGES - 1;
+
+    for step in 0..store::HOT_PAGE_WAYS {
+        let slot = &entries[(base + step) & mask];
+        for _retry in 0..4 {
+            if get_store_epoch() != epoch {
+                return false;
+            }
+            let s1 = slot[0].load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let ep = slot[1].load(Ordering::Relaxed);
+            let fr = slot[2].load(Ordering::Relaxed);
+            let mut cur = slot[3].load(Ordering::Acquire);
+            core::sync::atomic::fence(Ordering::Acquire);
+            let s2 = slot[0].load(Ordering::Relaxed);
+            if s1 != s2 {
+                continue;
+            }
+            if ep != epoch || fr != frame {
+                break;
+            }
+            let expected_ver = ((s1 >> 1) & store::HOT_PAGE_VER_MASK) as u16;
+            loop {
+                if get_store_epoch() != epoch {
+                    return false;
+                }
+                if cur == store::HOT_PAGE_LOCKED || store::hot_page_ver(cur) != expected_ver {
+                    break;
+                }
+                let cur_gen = store::hot_page_gen(cur);
+                let cur_state = store::hot_page_state(cur);
+                if cur_gen != expected_gen
+                    || !matches!(
+                        cur_state,
+                        store::HOT_PAGE_STATE_WARM | store::HOT_PAGE_STATE_TURNOVER_PENDING
+                    )
+                {
+                    return false;
+                }
+                let samples = store::hot_page_samples(cur);
+                let claimed =
+                    store::hot_page_pack(next_gen, store::HOT_PAGE_STATE_CLAIMED, samples, expected_ver);
+                match slot[3].compare_exchange(cur, claimed, Ordering::SeqCst, Ordering::Acquire) {
+                    Ok(_) => {
+                        stats.turnover_attempts += 1;
+                        if retire(frame, expected_gen) {
+                            let promoted = store::hot_page_pack(
+                                next_gen,
+                                store::HOT_PAGE_STATE_PROMOTED,
+                                samples,
+                                expected_ver,
+                            );
+                            let _ = slot[3].compare_exchange(
+                                claimed,
+                                promoted,
+                                Ordering::SeqCst,
+                                Ordering::Acquire,
+                            );
+                            stats.turnover_committed += 1;
+                            return true;
+                        } else {
+                            // Roll back to `Cold` so `prefer_fexc` never leaks across SMC/OS page reuse.
+                            let cold = store::hot_page_pack(
+                                0,
+                                store::HOT_PAGE_STATE_COLD,
+                                0,
+                                expected_ver,
+                            );
+                            let _ = slot[3].compare_exchange(
+                                claimed,
+                                cold,
+                                Ordering::SeqCst,
+                                Ordering::Acquire,
+                            );
+                            stats.turnover_aborted += 1;
+                            return false;
+                        }
+                    }
+                    Err(now) => cur = now,
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Drains this vCPU's fallback slot and coalesced pending-turnover buffer at `find_from`.
+/// Discards entries whose `store_epoch != epoch` or `current_page_gen(frame) != Some(expected_gen)`.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn service_hot_page_queue_in(
+    entries: &[[AtomicU64; 4]],
+    queue: &mut HotPageQueue,
+    epoch: u64,
+    stats: &mut PromotionStats,
+    get_store_epoch: &impl Fn() -> u64,
+    current_page_gen: &impl Fn(u64) -> Option<u32>,
+    mut retire: impl FnMut(u64, u32) -> bool,
+) -> bool {
+    let fb = queue.fallback;
+    let count = (queue.count as usize).min(queue.entries.len());
+    if fb.valid == 0 && count == 0 {
+        return false;
+    }
+    let mut local = [HotPagePending::default(); natemu_abi::execution::cache::HOT_PAGE_QUEUE_CAP];
+    local[..count].copy_from_slice(&queue.entries[..count]);
+    queue.fallback = HotPagePending::default();
+    queue.count = 0;
+
+    let mut retired_any = false;
+    let mut fb_frame = u64::MAX;
+    if fb.valid != 0 && fb.store_epoch == epoch {
+        fb_frame = fb.frame & !0xfff;
+        if current_page_gen(fb_frame) == Some(fb.expected_gen)
+            && service_hot_page_entry_in(
+                entries,
+                epoch,
+                fb_frame,
+                fb.expected_gen,
+                stats,
+                get_store_epoch,
+                &mut retire,
+            )
+        {
+            retired_any = true;
+        }
+    }
+    for e in &local[..count] {
+        if e.valid == 0 || e.store_epoch != epoch {
+            continue;
+        }
+        let f = e.frame & !0xfff;
+        if f == fb_frame {
+            continue;
+        }
+        if current_page_gen(f) == Some(e.expected_gen)
+            && service_hot_page_entry_in(
+                entries,
+                epoch,
+                f,
+                e.expected_gen,
+                stats,
+                get_store_epoch,
+                &mut retire,
+            )
+        {
+            retired_any = true;
+        }
+    }
+    retired_any
 }
 
 #[allow(clippy::too_many_arguments)]

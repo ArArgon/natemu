@@ -622,7 +622,7 @@ fn u7_a_frames_aliases_are_not_one_probe_chain() {
     assert!(absent <= 1, "a miss read {absent} records");
     // A template for that address, for any vCPU: the key's shared one (the first alias published), read alone.
     let template = |hint: Option<u32>, pic: u64| {
-        s1::find_template(&table, block_by_id, rip_of(ALIASES + 7), gpa0, context, pic, &gens, &|| 0, |_| MappedPage::Unknown, hint).0
+        s1::find_template(&table, block_by_id, rip_of(ALIASES + 7), gpa0, context, pic, &gens, &|| 0, |_| MappedPage::Unknown, hint, true).0
     };
     assert_eq!(reads(&mut || assert_eq!(template(None, cache::PIC_USER), Some(1))), 1);
     assert_eq!(template(Some(5), cache::PIC_USER), Some(1), "the shared template before the vCPU's own hint");
@@ -1657,7 +1657,7 @@ fn promotion_lagging_peer_nudge_defer_sync_and_stuck_expiry_token_cas() {
     assert!(!s1::promotion_claim_matches_in(&claims, owner_id, token3, epoch, epoch));
     assert_eq!(cleared3, [(owner_id, epoch, false)]);
     assert_eq!(bytes_used.load(SeqCst), 128);
-    s1::reclaim_promo_store_in(&bytes_used, &claims, &samples);
+    s1::reclaim_promo_store_in(&bytes_used, &claims, &samples, &[]);
     assert_eq!(bytes_used.load(SeqCst), 0);
 }
 
@@ -1700,7 +1700,7 @@ fn promotion_stale_epoch_matching_low12_bits_and_reused_owner_id() {
     assert_eq!(samples[slot][1].load(SeqCst), u64::from(owner_id) | (1u64 << PROMO_SAMPLE_COUNT_SHIFT));
 
     // Flush occurs: store_epoch advances from epoch1 -> epoch2 with matching low 12 bits, same owner_id reused!
-    s1::reclaim_promo_store_in(&bytes, &claims, &samples);
+    s1::reclaim_promo_store_in(&bytes, &claims, &samples, &[]);
     let token2 = s1::claim_promotion_in(&claims, &claim_seq, owner_id).unwrap();
 
     // Old release_promotion_in from epoch1 must NOT touch epoch2's claim!

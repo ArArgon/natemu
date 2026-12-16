@@ -209,8 +209,27 @@ pub fn is(intid: u64) -> bool {
     natemu_abi::sample::is_bell(cache::control().bell_intid, intid)
 }
 
+fn hot_page_sample(elr: u64) -> bool {
+    let b = cache::block_at(elr);
+    let gens_live = b.is_some_and(cache::gens_live);
+    let Some((frame, sampled_gen)) = crate::cache_s1::hot_page_sample_gate_in(
+        cache::control().promotion,
+        cache::is_dispatch_pc(elr),
+        natemu_abi::execution::probe::at(cache::head_pc(elr)).is_some(),
+        b,
+        gens_live,
+    ) else {
+        return false;
+    };
+    cache::record_hot_page_sample(frame, sampled_gen)
+}
+
 fn nominate_sample(elr: u64) -> bool {
-    if cache::control().promotion < natemu_abi::execution::cache::store::PROMOTION_IDENTICAL {
+    use natemu_abi::execution::cache::store;
+    if !matches!(
+        cache::control().promotion,
+        store::PROMOTION_IDENTICAL | store::PROMOTION_FEXC
+    ) {
         return false;
     }
     let b = cache::block_at(elr);
@@ -254,13 +273,19 @@ fn nominate_sample(elr: u64) -> bool {
 }
 
 /// Handles one sample bell interrupt at `elr`/`t0`: records profile sample (if `profile` build) and updates promotion
-/// selection (`identical`/`fexc`), returning `true` only when a nomination just crossed threshold and wants boundary exit.
+/// selection (`identical`/`fexc` or Stage 1 `hot-page`), returning `true` only when a boundary exit (`Ring::Promote`)
+/// is requested.
 pub fn sample(frame: &NativeFrame, elr: u64, t0: u64) -> bool {
     #[cfg(feature = "profile")]
     on::record_sample(frame, elr, t0);
     #[cfg(not(feature = "profile"))]
     let _ = (frame, t0);
-    nominate_sample(elr)
+    match cache::control().promotion {
+        natemu_abi::execution::cache::store::PROMOTION_HOT_PAGE => hot_page_sample(elr),
+        natemu_abi::execution::cache::store::PROMOTION_IDENTICAL
+        | natemu_abi::execution::cache::store::PROMOTION_FEXC => nominate_sample(elr),
+        _ => false,
+    }
 }
 
 /// In a wait, with an interrupt signalled: every pending sample bell taken and counted; false when another interrupt is

@@ -46,6 +46,29 @@ fn grouped_debug_tables_set_the_settings() {
     let c = c.unwrap();
     validate_settings(&c).unwrap();
     assert_eq!(c.debug.translation.promotion_force_rip, Some(0x401000));
+    // Stage 1 hot-page promotion parsing and validation.
+    let (_, c) = file("[debug.translation]\npromotion = \"hot-page\"\n");
+    assert!(validate_settings(&c.unwrap()).unwrap_err().contains("debug.translation.promotion"));
+    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"hot-page\"\npromotion_interval_us = 0\n");
+    assert!(validate_settings(&c.unwrap()).unwrap_err().contains("debug.translation.promotion_interval_us"));
+    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"hot-page\"\npromotion_warm_threshold = 0\n");
+    assert!(validate_settings(&c.unwrap()).unwrap_err().contains("debug.translation.promotion_warm_threshold"));
+    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"hot-page\"\npromotion_warm_threshold = 3\npromotion_hot_threshold = 2\n");
+    assert!(validate_settings(&c.unwrap()).unwrap_err().contains("debug.translation.promotion_hot_threshold"));
+    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"hot-page\"\npromotion_interval_us = 5000\npromotion_warm_threshold = 2\npromotion_hot_threshold = 4\npromotion_fallback_samples = 1\n");
+    let c = c.unwrap();
+    validate_settings(&c).unwrap();
+    assert_eq!(c.debug.translation.promotion, natemu::debug::Promotion::HotPage);
+    assert_eq!(c.debug.translation.promotion_interval_us, Some(5000));
+    assert_eq!(c.debug.translation.effective_promotion_interval_us(), 5000);
+    assert_eq!(c.debug.translation.promotion_warm_threshold, 2);
+    assert_eq!(c.debug.translation.promotion_hot_threshold, 4);
+    assert_eq!(c.debug.translation.promotion_fallback_samples, 1);
+    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"hot-page\"\npromotion_hot_threshold = 0\n");
+    let c = c.unwrap();
+    validate_settings(&c).unwrap();
+    assert_eq!(c.debug.translation.promotion_hot_threshold, 0);
+    assert_eq!(c.debug.translation.effective_promotion_interval_us(), 10_000);
     // Unknown groups, keys and words name their path.
     for (toml, path) in [
         ("[debug.pcids]\n", "debug.pcids: unknown field `pcids`"),

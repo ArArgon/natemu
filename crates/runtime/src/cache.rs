@@ -897,6 +897,7 @@ pub fn reset() {
         c.oracle_ids_used = 0;
         c.promotion_nomination = area::PromotionNomination::default();
         c.promotion_deferred = area::PromotionDeferred::default();
+        c.hot_page_queue = area::HotPageQueue::default();
         c.promotion_last_forced_epoch = 0;
         c.promotion_last_forced_owner = 0;
         let clear_pc_hints = c.pc_hints[0] != 0 || had_store_work;
@@ -2839,8 +2840,13 @@ fn promo_store() -> *mut store::PromotionStore {
 }
 
 /// Whether `context` and `source_gpa` permit emitting a public promotion slot for Tier-0.
+/// `PROMOTION_HOT_PAGE` is unslotted (zero `NOP` slot / zero detached tax).
 pub fn tier0_wants_slot(context: u64, source_gpa: [u64; 2]) -> bool {
-    control().promotion != store::PROMOTION_OFF && !bits32(context) && source_gpa[1] == u64::MAX
+    matches!(
+        control().promotion,
+        store::PROMOTION_SLOT | store::PROMOTION_IDENTICAL | store::PROMOTION_FEXC
+    ) && !bits32(context)
+        && source_gpa[1] == u64::MAX
 }
 
 /// Places a resident-compiled EL1 Tier-0 block linearly (`hot_size = 0`) into the unified code store
@@ -3163,7 +3169,10 @@ pub fn share(
                 }
                 point_probes(code, sites(t).iter().copied(), t.context);
                 let slot_off = natemu_abi::execution::ENTRY_OFFSET as usize;
-                let slotted = control().promotion != store::PROMOTION_OFF
+                let slotted = matches!(
+                    control().promotion,
+                    store::PROMOTION_SLOT | store::PROMOTION_IDENTICAL | store::PROMOTION_FEXC
+                )
                     && !bits32
                     && t.flags & (SLOTTED | TIER0 | STI_FIRST | DETACHED | TAIL_FLAG | INSTANCE | SYSTEM | STEP)
                         == SLOTTED | TIER0
@@ -4071,11 +4080,22 @@ fn l2_probed(k: usize, read: u64) {
     u.l2_finds[k] += 1;
     u.l2_read[k] += read;
 }
-/// Unified `shared::Table` template/translation lookup for `(rip, gpa0, context)`.
+/// Unified `shared::Table` template/translation lookup for `(rip, gpa0, context)` allowing `TIER0` templates
+/// (used by fast paths such as `shared_fast`).
 pub fn template(
     rip: u64,
     gpa0: u64,
     context: u64,
+    page1: impl FnMut(u64) -> MappedPage,
+) -> (Option<&'static Block>, bool) {
+    template_filtered(rip, gpa0, context, true, page1)
+}
+/// Unified `shared::Table` template/translation lookup with explicit `allow_tier0` filtering for slow-path reuse.
+pub fn template_filtered(
+    rip: u64,
+    gpa0: u64,
+    context: u64,
+    allow_tier0: bool,
     mut page1: impl FnMut(u64) -> MappedPage,
 ) -> (Option<&'static Block>, bool) {
     // U7: the frame's probe chain holds one absolute template a key (every other alias is filed under its own
@@ -4101,6 +4121,7 @@ pub fn template(
         &gen_wrapped,
         &mut page1,
         hint,
+        allow_tier0,
     );
     l2_probed(area::unified::L2_TEMPLATE, read.get());
     (id.map(block_by_id), saw_wrong_page1)
@@ -5915,7 +5936,12 @@ pub(crate) fn reclaim_store_stopped(preclaim: u8) {
             AtomicU64::from_ptr(&raw mut (*ps).bytes),
             core::slice::from_raw_parts((&raw mut (*ps).claims).cast::<AtomicU64>(), store::PROMO_CLAIMS),
         );
-        crate::cache_s1::reclaim_promo_store_in(bytes, claims, promo_samples_slice());
+        crate::cache_s1::reclaim_promo_store_in(
+            bytes,
+            claims,
+            promo_samples_slice(),
+            promo_hot_pages_slice(),
+        );
         core::sync::atomic::fence(SeqCst);
         // D10: the VM-wide slot numbers go with the blocks that encode them.
         for slot in vm_slots() {
@@ -5981,6 +6007,33 @@ pub fn rechecked(gpa: u64) {
             post(m_peers, gpa);
         }
     }
+}
+/// Code-only page retirement for hot-page promotion: conditionally bumps `PAGE_GENS[gpa]` from
+/// `old_gen` to `old_gen + 1` via a single `SeqCst` CAS without clearing `CODE_PAGES`, following
+/// `recheck_after_store`'s R4 ordering (`SeqCst` CAS -> `fence(SeqCst)` -> load `CODE_PAGES[gpa]` ->
+/// `post(peers & !own(), gpa)` + local `invalidate(gpa)`).
+pub fn retire_page_for_promotion(gpa: u64, old_gen: u32) -> bool {
+    let gpa = gpa & !0xfff;
+    let cp = code_page(gpa);
+    let Some(mask_word) = crate::cache_s1::retire_page_for_promotion_in(
+        page_gens(),
+        gpa,
+        old_gen,
+        || match cp {
+            Some((m, _)) => m.load(SeqCst),
+            None => 0,
+        },
+    ) else {
+        return false;
+    };
+    if let Some((_, shift)) = cp {
+        let m_peers = peers(mask_word, shift) & !own();
+        if m_peers != 0 {
+            post(m_peers, gpa);
+        }
+    }
+    invalidate(gpa);
+    true
 }
 /// Posts `gpa`'s page to the vCPUs whose bits are set in `peers` and kicks them.
 fn post(peers: CpuMask, gpa: u64) {
@@ -6953,6 +7006,7 @@ pub fn find_slotted_tier0_owner(rip: u64, context: u64, gpa0: u64) -> Option<(u3
             &gen_wrapped,
             &mut |_| crate::cache_s1::MappedPage::No,
             hint_id,
+            true,
         );
         if let Some(id) = id {
             let owner = code_of(block_by_id(id));
@@ -6975,6 +7029,101 @@ const _: () = assert!(
         && core::mem::offset_of!(store::PromotionSample, epoch) == 0
         && core::mem::offset_of!(store::PromotionSample, packed) == 8
 );
+
+const _: () = assert!(
+    core::mem::size_of::<[AtomicU64; 4]>() == core::mem::size_of::<store::HotPageEntry>()
+        && core::mem::align_of::<[AtomicU64; 4]>() <= core::mem::align_of::<store::HotPageEntry>()
+        && core::mem::offset_of!(store::HotPageEntry, seq) == 0
+        && core::mem::offset_of!(store::HotPageEntry, epoch) == 8
+        && core::mem::offset_of!(store::HotPageEntry, frame) == 16
+        && core::mem::offset_of!(store::HotPageEntry, meta) == 24
+);
+
+fn promo_hot_pages_slice() -> &'static [[AtomicU64; 4]] {
+    let ps = promo_store();
+    // SAFETY: `PromotionStore::hot_pages` is `[HotPageEntry; HOT_PAGES]`, layout-identical to `[AtomicU64; 4]`,
+    // and only accessed atomically.
+    unsafe {
+        core::slice::from_raw_parts(
+            (&raw mut (*ps).hot_pages).cast::<[AtomicU64; 4]>(),
+            store::HOT_PAGES,
+        )
+    }
+}
+
+/// Slow-path compiler-selection hint: whether `(gpa, current_gen)` currently prefers `fexc` over Tier-0
+/// in `PROMOTION_HOT_PAGE` mode. Lock-free reader; never writes to shared state.
+pub fn page_prefers_fexc(gpa: u64, current_gen: u32) -> bool {
+    if control().promotion != store::PROMOTION_HOT_PAGE || gpa == u64::MAX {
+        return false;
+    }
+    crate::cache_s1::hot_page_prefers_fexc_in(
+        promo_hot_pages_slice(),
+        gpa,
+        current_gen,
+        store_epoch(),
+    )
+}
+
+/// Records one `TIER0` bell sample for `(frame, sampled_gen)` in `PROMOTION_HOT_PAGE` mode.
+/// Returns `true` only when the bounded fallback stop threshold (`K_hot + F`) requests `Ring::Promote`.
+pub fn record_hot_page_sample(frame: u64, sampled_gen: u32) -> bool {
+    if control().promotion != store::PROMOTION_HOT_PAGE || gen_wrapped() != 0 {
+        return false;
+    }
+    let epoch = store_epoch();
+    let c = control();
+    let warm_thr = c.promotion_warm_threshold;
+    let hot_thr = c.promotion_hot_threshold;
+    let fallback_samples = c.promotion_fallback_samples;
+    let current_page_gen = |f: u64| -> Option<u32> {
+        let page = (f >> 12) as usize;
+        page_gens().get(page).map(|g| g.load(Acquire))
+    };
+    crate::cache_s1::record_hot_page_sample_in(
+        promo_hot_pages_slice(),
+        frame,
+        sampled_gen,
+        epoch,
+        warm_thr,
+        hot_thr,
+        fallback_samples,
+        &mut c.hot_page_queue,
+        &mut c.promotion_stats,
+        &store_epoch,
+        &current_page_gen,
+    )
+}
+
+/// Services this vCPU's deferred hot-page turnover queue (and fallback stop slot) at `find_from`.
+pub fn service_hot_page_queue() -> bool {
+    if control().promotion != store::PROMOTION_HOT_PAGE || gen_wrapped() != 0 {
+        return false;
+    }
+    let c = control();
+    if c.hot_page_queue.fallback.valid == 0 && c.hot_page_queue.count == 0 {
+        return false;
+    }
+    let epoch = store_epoch();
+    let current_page_gen = |f: u64| -> Option<u32> {
+        let page = (f >> 12) as usize;
+        page_gens().get(page).map(|g| g.load(Acquire))
+    };
+    let mut queue = c.hot_page_queue;
+    let mut stats = c.promotion_stats;
+    c.hot_page_queue = area::HotPageQueue::default();
+    let retired = crate::cache_s1::service_hot_page_queue_in(
+        promo_hot_pages_slice(),
+        &mut queue,
+        epoch,
+        &mut stats,
+        &store_epoch,
+        &current_page_gen,
+        |f, g| retire_page_for_promotion(f, g),
+    );
+    control().promotion_stats = stats;
+    retired
+}
 
 fn promo_samples_slice() -> &'static [[AtomicU64; 2]] {
     let ps = promo_store();
@@ -7400,7 +7549,10 @@ pub fn place_detached(
     if store_epoch() != placed_epoch {
         return DetachedOutcome::Flushed;
     }
-    if control().promotion < store::PROMOTION_IDENTICAL {
+    if !matches!(
+        control().promotion,
+        store::PROMOTION_IDENTICAL | store::PROMOTION_FEXC
+    ) {
         control().promotion_stats.placement_excluded += 1;
         return DetachedOutcome::Refused { clear_nomination: false };
     }

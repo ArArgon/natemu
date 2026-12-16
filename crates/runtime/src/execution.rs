@@ -457,8 +457,12 @@ unsafe fn find_from(
         let context = s.cpu.code_context();
         cache::select_l1(context);
         cache::drain_deferred_promotions();
-        if cache::control().promotion >= area::store::PROMOTION_IDENTICAL
-            && cache::control().promotion_deferred.active == 0
+        let promo_mode = cache::control().promotion;
+        if (promo_mode == area::store::PROMOTION_HOT_PAGE
+            || (matches!(
+                promo_mode,
+                area::store::PROMOTION_IDENTICAL | area::store::PROMOTION_FEXC
+            ) && cache::control().promotion_deferred.active == 0))
             && unsafe { service_promotion(s) }
         {
             carry_walks = None;
@@ -3207,9 +3211,11 @@ unsafe fn reused(
         .iter()
         .any(|&f| natemu_abi::execution::reuse_fenced(rip, true, f))
         || natemu_abi::execution::reuse_fenced(rip, true, [s.stop_at, s.stop_at.wrapping_add(1)]);
+    let allow_tier0 = s.fetch[0] == u64::MAX
+        || !cache::page_prefers_fexc(s.fetch[0], cache::control().fetch_gen[0]);
     let (template, wrong_page1) =
         if reuse_mode != cache::REUSE_OFF && s.fetch[0] != u64::MAX && s.cpu.dr[5] & DR7_ENABLES == 0 {
-            cache::template(rip, s.fetch[0], context, |va| {
+            cache::template_filtered(rip, s.fetch[0], context, allow_tier0, |va| {
                 if cross_fenced {
                     return cache::MappedPage::No;
                 }
@@ -3419,6 +3425,8 @@ unsafe fn try_tier0(
         cache::control().fetch_gen[0] = sample_fetch_gen(s, gpa0, false);
         mark(s, gpa0);
         split_wait(s, &[gpa0]);
+    } else if cache::page_prefers_fexc(gpa0, cache::control().fetch_gen[0]) {
+        return None;
     }
     unsafe { asm!("dmb ish", options(nostack)) };
     let t_mark = cache::tier0_tick().wrapping_sub(t_mark0);
@@ -3429,6 +3437,9 @@ unsafe fn try_tier0(
     if !cache::marked(gpa0) {
         unwalk(s);
         return Some(ReuseOutcome::Stale);
+    }
+    if cache::page_prefers_fexc(gpa0, cache::control().fetch_gen[0]) {
+        return None;
     }
     let page_off = (rip & 4095) as usize;
     let avail = (4096 - page_off).min(natemu_abi::tier0::MAX_GUEST_BYTES);
@@ -3651,8 +3662,10 @@ fn unlatch_forced_nomination(expected_epoch: u64) {
 unsafe fn service_promotion(s: &mut State) -> bool {
     let context = s.cpu.code_context();
     let mode = cache::control().promotion;
-    if mode < area::store::PROMOTION_IDENTICAL {
-        return false;
+    match mode {
+        area::store::PROMOTION_HOT_PAGE => return cache::service_hot_page_queue(),
+        area::store::PROMOTION_IDENTICAL | area::store::PROMOTION_FEXC => {}
+        _ => return false,
     }
     let (nom, is_forced) = {
         let c = cache::control();

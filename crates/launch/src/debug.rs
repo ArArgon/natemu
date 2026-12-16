@@ -109,7 +109,7 @@ macro_rules! keys {
 }
 
 const PAGE_CURRENCY: &[&str] = &["on", "off", "check", "check-halt"];
-const PROMOTION: &[&str] = &["off", "slot", "identical", "fexc"];
+const PROMOTION: &[&str] = &["off", "slot", "identical", "fexc", "hot-page"];
 const PIC: &[&str] = &["off", "user", "user64", "all"];
 const PIC_TEST: &[&str] = &["none", "and", "str", "body", "svc", "forge", "forge-noncanonical", "forge-half"];
 const STOP_AT: &[&str] =
@@ -177,6 +177,18 @@ keys! {
         |s, t| s.translation.promotion_budget_bytes = unsigned(t)?;
     translation.promotion_force_rip: Kind::Unsigned, "", "optional guest RIP forced to nominate for promotion (tests)",
         |s, t| s.translation.promotion_force_rip = optional(t)?;
+    translation.promotion_interval_us: Kind::Unsigned, "",
+        "non-profile promotion bell interval in microseconds (unset: 10000 for hot-page, 2000 for identical/fexc)",
+        |s, t| s.translation.promotion_interval_us = optional(t)?;
+    translation.promotion_warm_threshold: Kind::Unsigned, "2",
+        "TIER0 samples on a 4 KiB page before marking it Warm (prefer fexc on new misses)",
+        |s, t| s.translation.promotion_warm_threshold = unsigned(t)?;
+    translation.promotion_hot_threshold: Kind::Unsigned, "3",
+        "TIER0 samples on a 4 KiB page before queuing deferred page turnover (0: Warm-only)",
+        |s, t| s.translation.promotion_hot_threshold = unsigned(t)?;
+    translation.promotion_fallback_samples: Kind::Unsigned, "2",
+        "extra TIER0 samples beyond promotion_hot_threshold before forcing a bounded fallback stop",
+        |s, t| s.translation.promotion_fallback_samples = unsigned(t)?;
 
     store.code_limit: Kind::Unsigned, "", "the store's code limit (unset: the layout's)",
         |s, t| s.store.code_limit = optional(t)?;
@@ -322,7 +334,7 @@ pub(crate) mod tests {
         let mut sorted = declared.clone();
         sorted.sort();
         assert_eq!(found, sorted);
-        assert_eq!(KEYS.len(), 54);
+        assert_eq!(KEYS.len(), 58);
         // Groups appear in one run each (the listing's grouping).
         let mut groups: Vec<&str> = KEYS.iter().map(|k| k.group).collect();
         groups.dedup();

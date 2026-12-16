@@ -553,6 +553,15 @@ fn reset_store_header(memory: &Memory, store_offset: usize, store: cache::store:
             memory_u64(memory, s + std::mem::offset_of!(cache::store::PromotionSample, packed))
                 .store(0, Relaxed);
         }
+        let hot_base = promo_base + std::mem::offset_of!(cache::store::PromotionStore, hot_pages);
+        let hot_stride = size_of::<cache::store::HotPageEntry>();
+        for i in 0..cache::store::HOT_PAGES {
+            let h = hot_base + i * hot_stride;
+            memory_u64(memory, h + std::mem::offset_of!(cache::store::HotPageEntry, seq)).store(0, Relaxed);
+            memory_u64(memory, h + std::mem::offset_of!(cache::store::HotPageEntry, epoch)).store(0, Relaxed);
+            memory_u64(memory, h + std::mem::offset_of!(cache::store::HotPageEntry, frame)).store(0, Relaxed);
+            memory_u64(memory, h + std::mem::offset_of!(cache::store::HotPageEntry, meta)).store(0, Relaxed);
+        }
         std::sync::atomic::fence(SeqCst);
     }
     epoch_atom.store(next_epoch, SeqCst);
@@ -1870,6 +1879,11 @@ struct K1Promotion {
     deferred_queued: u64,
     deferred_expired: u64,
     store_flushes: u64,
+    warm_pages: u64,
+    turnover_attempts: u64,
+    turnover_committed: u64,
+    turnover_aborted: u64,
+    fallback_stops: u64,
 }
 impl K1Promotion {
     fn new(p: &cache::PromotionStats) -> Self {
@@ -1902,6 +1916,11 @@ impl K1Promotion {
             deferred_queued: p.deferred_queued,
             deferred_expired: p.deferred_expired,
             store_flushes: p.store_flushes,
+            warm_pages: p.warm_pages,
+            turnover_attempts: p.turnover_attempts,
+            turnover_committed: p.turnover_committed,
+            turnover_aborted: p.turnover_aborted,
+            fallback_stops: p.fallback_stops,
         }
     }
     fn is_empty(&self) -> bool {
@@ -1932,6 +1951,11 @@ impl K1Promotion {
             | self.deferred_queued
             | self.deferred_expired
             | self.store_flushes
+            | self.warm_pages
+            | self.turnover_attempts
+            | self.turnover_committed
+            | self.turnover_aborted
+            | self.fallback_stops
             == 0
     }
 }
@@ -6864,6 +6888,9 @@ pub(crate) struct ControlWords {
     pub promotion_budget_bytes: u64,
     pub promotion_force_rip: u64,
     pub promotion_force_set: u64,
+    pub promotion_warm_threshold: u64,
+    pub promotion_hot_threshold: u64,
+    pub promotion_fallback_samples: u64,
 }
 /// [`ControlWords`] of `d` (checked by [`crate::debug::Settings::validate`] when the backing was prepared: a value it refuses
 /// cannot reach here, and the hooks' unparsable values read as off); `driver_pic` is the code sharing the driver chose
@@ -6899,6 +6926,9 @@ pub(crate) fn control_words(d: &crate::debug::Settings, driver_pic: u64) -> Cont
         promotion_budget_bytes: t.promotion_budget_bytes,
         promotion_force_rip: t.promotion_force_rip.unwrap_or(0),
         promotion_force_set: u64::from(t.promotion_force_rip.is_some()),
+        promotion_warm_threshold: t.promotion_warm_threshold,
+        promotion_hot_threshold: t.promotion_hot_threshold,
+        promotion_fallback_samples: t.promotion_fallback_samples,
     }
 }
 
@@ -6942,6 +6972,9 @@ mod control_words_tests {
                 promotion_budget_bytes: cache::store::PROMOTION_BUDGET_DEFAULT,
                 promotion_force_rip: 0,
                 promotion_force_set: 0,
+                promotion_warm_threshold: cache::store::PROMOTION_WARM_THRESHOLD_DEFAULT,
+                promotion_hot_threshold: cache::store::PROMOTION_HOT_THRESHOLD_DEFAULT,
+                promotion_fallback_samples: cache::store::PROMOTION_FALLBACK_SAMPLES_DEFAULT,
             }
         );
         assert_eq!(control_words(&Settings::default(), cache::PIC_USER).pic, cache::PIC_USER);
@@ -6967,6 +7000,10 @@ mod control_words_tests {
         assert_eq!(w(&|d| d.translation.l1_arena_cap = 7).l1_arena_cap, 7);
         assert_eq!(w(&|d| d.translation.tier0 = true).tier0, 1);
         assert_eq!(w(&|d| d.translation.promotion = Promotion::Fexc).promotion, cache::store::PROMOTION_FEXC);
+        assert_eq!(w(&|d| d.translation.promotion = Promotion::HotPage).promotion, cache::store::PROMOTION_HOT_PAGE);
+        assert_eq!(w(&|d| d.translation.promotion_warm_threshold = 4).promotion_warm_threshold, 4);
+        assert_eq!(w(&|d| d.translation.promotion_hot_threshold = 0).promotion_hot_threshold, 0);
+        assert_eq!(w(&|d| d.translation.promotion_fallback_samples = 5).promotion_fallback_samples, 5);
         assert_eq!(w(&|d| d.translation.promotion_threshold = 32).promotion_threshold, 32);
         assert_eq!(w(&|d| d.translation.promotion_budget_bytes = 8 << 20).promotion_budget_bytes, 8 << 20);
         let forced = w(&|d| d.translation.promotion_force_rip = Some(0x401000));
@@ -7088,6 +7125,9 @@ pub fn run(
     area.write_record(at(offset_of!(cache::Control, promotion_budget_bytes)), w.promotion_budget_bytes);
     area.write_record(at(offset_of!(cache::Control, promotion_force_rip)), w.promotion_force_rip);
     area.write_record(at(offset_of!(cache::Control, promotion_force_set)), w.promotion_force_set);
+    area.write_record(at(offset_of!(cache::Control, promotion_warm_threshold)), w.promotion_warm_threshold);
+    area.write_record(at(offset_of!(cache::Control, promotion_hot_threshold)), w.promotion_hot_threshold);
+    area.write_record(at(offset_of!(cache::Control, promotion_fallback_samples)), w.promotion_fallback_samples);
     if !d.store.trampoline_watch.is_empty() {
         area.write_record(at(offset_of!(cache::Control, store_test_watch)), w.store_test_watch);
     }
@@ -9067,7 +9107,8 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 66);
+        assert_eq!(exec::MODE, 67);
+        assert!(!exec::mode_accepted(66));
         assert!(!exec::mode_accepted(65));
         assert!(!exec::mode_accepted(64));
         assert!(!exec::mode_accepted(63));
@@ -9262,6 +9303,7 @@ mod tests {
                 &|| gen_wrapped,
                 |_| MappedPage::Unknown,
                 Some(abs_id),
+                true,
             ),
             (Some(trans_id), false)
         );
@@ -9277,6 +9319,7 @@ mod tests {
                 &|| gen_wrapped,
                 |_| MappedPage::Unknown,
                 Some(abs_id),
+                true,
             ),
             (Some(abs_id), false)
         );
@@ -9327,6 +9370,7 @@ mod tests {
                 &|| gen_wrapped,
                 |_| MappedPage::Unknown,
                 None,
+                true,
             ),
             (Some(trans_only_id), false)
         );
@@ -9481,6 +9525,7 @@ mod tests {
                 &|| gen_wrapped,
                 |_| panic!("NC3a violated: page1 walked on BLOCK_UNREADY translation record"),
                 None,
+                true,
             ),
             (Some(live_trans_id), false)
         );
@@ -9512,6 +9557,7 @@ mod tests {
                 |_| panic!("NC3a: direct template_match walked page1 on BLOCK_UNREADY"),
                 &mut best_abs,
                 &mut saw_wrong_page1,
+                true,
             ),
             Probe::Other
         );
@@ -9591,6 +9637,7 @@ mod tests {
                 &|| gen_wrapped,
                 |_| MappedPage::Ok(18 << 12, 0),
                 Some(cross_id),
+                true,
             ),
             (None, true)
         );
@@ -9672,6 +9719,7 @@ mod tests {
                 &|| gen_wrapped,
                 |_| MappedPage::Ok(gpa1, 0),
                 Some(cross_id),
+                true,
             ),
             (Some(cross_t1), false)
         );
@@ -9687,6 +9735,7 @@ mod tests {
                 &|| gen_wrapped,
                 |_| MappedPage::Ok(gpa1_alt, 0),
                 Some(cross_id),
+                true,
             ),
             (Some(cross_t2), true)
         );
@@ -9705,6 +9754,7 @@ mod tests {
                 &|| gen_wrapped,
                 |_| MappedPage::Unknown,
                 Some(abs_id),
+                true,
             ),
             (Some(abs_id), false)
         );
@@ -9731,6 +9781,7 @@ mod tests {
                 &|| gen_wrapped,
                 |_| MappedPage::Unknown,
                 Some(abs_id),
+                true,
             ),
             (None, false),
             "stale PAGE_GENS must suppress template_match"
@@ -10269,6 +10320,7 @@ mod tests {
                         MappedPage::Ok(gpa_b, 0)
                     },
                     None,
+                    true,
                 ),
                 (None, false),
                 "rollover on unrelated page during page1 walk must reject template hit"
@@ -14913,12 +14965,43 @@ mod tests {
                 cache::store::PromotionSample { epoch: 1, packed: 0xdead_beef_0000_0001 },
             );
         }
+        let hot_off = promo_off + std::mem::offset_of!(cache::store::PromotionStore, hot_pages);
+        for i in [0usize, 7, cache::store::HOT_PAGES - 1] {
+            with_store.memory.write_record(
+                hot_off + i * size_of::<cache::store::HotPageEntry>(),
+                cache::store::HotPageEntry {
+                    seq: 4,
+                    epoch: 1,
+                    frame: 0x10_0000,
+                    meta: cache::store::hot_page_pack(3, cache::store::HOT_PAGE_STATE_PROMOTED, 5, 2),
+                },
+            );
+        }
         with_store.host_flush();
-        let promo_after: cache::store::PromotionStore = with_store.memory.read_record(promo_off);
-        assert_eq!(promo_after.bytes, 0);
-        assert_eq!(promo_after.claim_seq, 77, "claim_seq must stay monotonic across host_flush");
-        assert!(promo_after.claims.iter().all(|&c| c == 0));
-        assert!(promo_after.samples.iter().all(|s| s.epoch == 0 && s.packed == 0));
+        let bytes_after: u64 = with_store
+            .memory
+            .read_record(promo_off + std::mem::offset_of!(cache::store::PromotionStore, bytes));
+        let claim_seq_after: u64 = with_store
+            .memory
+            .read_record(promo_off + std::mem::offset_of!(cache::store::PromotionStore, claim_seq));
+        assert_eq!(bytes_after, 0);
+        assert_eq!(claim_seq_after, 77, "claim_seq must stay monotonic across host_flush");
+        for i in 0..cache::store::PROMO_CLAIMS {
+            let c: u64 = with_store.memory.read_record(claims_off + i * 8);
+            assert_eq!(c, 0);
+        }
+        for i in 0..cache::store::PROMO_SAMPLES {
+            let s: cache::store::PromotionSample = with_store
+                .memory
+                .read_record(samples_off + i * size_of::<cache::store::PromotionSample>());
+            assert_eq!((s.epoch, s.packed), (0, 0));
+        }
+        for i in 0..cache::store::HOT_PAGES {
+            let h: cache::store::HotPageEntry = with_store
+                .memory
+                .read_record(hot_off + i * size_of::<cache::store::HotPageEntry>());
+            assert_eq!((h.seq, h.epoch, h.frame, h.meta), (0, 0, 0, 0));
+        }
     }
 
     #[test]
@@ -15235,7 +15318,7 @@ mod tests {
         let (mut best, mut wrong_p1) = (None, false);
         assert_eq!(
             template_match(
-                |_| &t, 1, 0x1000, 0x1000, 3, cache::PIC_ALL, &gens, &|| 0, |_| MappedPage::No, &mut best, &mut wrong_p1,
+                |_| &t, 1, 0x1000, 0x1000, 3, cache::PIC_ALL, &gens, &|| 0, |_| MappedPage::No, &mut best, &mut wrong_p1, true,
             ),
             Probe::Dead
         );
@@ -15916,6 +15999,11 @@ mod tests {
             deferred_queued: 2,
             deferred_expired: 1,
             store_flushes: 3,
+            warm_pages: 4,
+            turnover_attempts: 5,
+            turnover_committed: 3,
+            turnover_aborted: 2,
+            fallback_stops: 1,
         };
         let v1 = serde_json::to_value(K1::new(&ctl)).unwrap();
         let p = v1.get("promotion").expect("non-empty promotion stats included in K1");
@@ -15950,12 +16038,22 @@ mod tests {
             "deferred_queued",
             "deferred_expired",
             "store_flushes",
+            "warm_pages",
+            "turnover_attempts",
+            "turnover_committed",
+            "turnover_aborted",
+            "fallback_stops",
         ] {
             assert!(p.get(key).is_some(), "missing promotion telemetry field {key}");
         }
         assert_eq!(p["detached_samples"], 42);
         assert_eq!(p["compile_us"], ticks_ns(24_000) / 1000);
         assert_eq!(p["store_flushes"], 3);
+        assert_eq!(p["warm_pages"], 4);
+        assert_eq!(p["turnover_attempts"], 5);
+        assert_eq!(p["turnover_committed"], 3);
+        assert_eq!(p["turnover_aborted"], 2);
+        assert_eq!(p["fallback_stops"], 1);
     }
 
     #[test]
@@ -16285,8 +16383,12 @@ mod tests {
         assert_eq!(bytes_counter.load(SeqCst), 192, "abandoned bytes remain charged until flush/reclaim");
         assert!(!runtime_cache_s1::try_reserve_promotion_budget_in(&bytes_counter, budget, 128), "retained charge blocks new reserve beyond budget");
 
-        runtime_cache_s1::reclaim_promo_store_in(&bytes_counter, &claims, &samples);
+        let hot_pages: Vec<[AtomicU64; 4]> = (0..cache::store::HOT_PAGES)
+            .map(|_| [AtomicU64::new(2), AtomicU64::new(1), AtomicU64::new(0x1000), AtomicU64::new(1)])
+            .collect();
+        runtime_cache_s1::reclaim_promo_store_in(&bytes_counter, &claims, &samples, &hot_pages);
         assert_eq!(bytes_counter.load(SeqCst), 0);
+        assert!(hot_pages.iter().all(|h| h.iter().all(|w| w.load(SeqCst) == 0)));
         assert!(runtime_cache_s1::try_reserve_promotion_budget_in(&bytes_counter, budget, 128));
     }
 
@@ -16488,5 +16590,470 @@ mod tests {
             }
         }
         assert_eq!(lo.checked_sub(1), Some(0), "binary search finds split S0 hot copy");
+    }
+
+    #[test]
+    fn retire_page_for_promotion_cas_guards_and_r4_ordering() {
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+        use super::runtime_cache_s1::retire_page_for_promotion_in;
+
+        let gens = [
+            AtomicU32::new(7),
+            AtomicU32::new(0xffff),
+            AtomicU32::new(0x0001_ffff),
+            AtomicU32::new(cache::store::GEN_ROLLED - 1),
+            AtomicU32::new(cache::store::GEN_ROLLED),
+        ];
+        let code_pages = AtomicU64::new(0b1011);
+
+        // 1) CAS success: bumps 7 -> 8, leaves CODE_PAGES intact, and loads CODE_PAGES strictly AFTER bump.
+        let mut gen_seen_during_mask_load = 0u32;
+        let mask = retire_page_for_promotion_in(&gens, 0x0000, 7, || {
+            gen_seen_during_mask_load = gens[0].load(SeqCst);
+            code_pages.load(SeqCst)
+        });
+        assert_eq!(mask, Some(0b1011));
+        assert_eq!(gen_seen_during_mask_load, 8, "R4 ordering: PAGE_GENS bump must precede CODE_PAGES load");
+        assert_eq!(gens[0].load(SeqCst), 8);
+        assert_eq!(code_pages.load(SeqCst), 0b1011, "CODE_PAGES must remain intact");
+
+        // 2) Concurrent external write moved 8 -> 9: CAS expecting 8 fails without double-bumping.
+        gens[0].store(9, SeqCst);
+        let res = retire_page_for_promotion_in(&gens, 0x0000, 8, || {
+            panic!("must not load CODE_PAGES when CAS fails")
+        });
+        assert_eq!(res, None);
+        assert_eq!(gens[0].load(SeqCst), 9, "failed CAS must never bump PAGE_GENS");
+
+        // 3) 16-bit wrap guard: `(old_gen + 1) & 0xffff == 0` aborts without bumping.
+        assert_eq!(retire_page_for_promotion_in(&gens, 0x1000, 0xffff, || 1), None);
+        assert_eq!(gens[1].load(SeqCst), 0xffff);
+        assert_eq!(retire_page_for_promotion_in(&gens, 0x2000, 0x0001_ffff, || 1), None);
+        assert_eq!(gens[2].load(SeqCst), 0x0001_ffff);
+
+        // 4) `GEN_ROLLED - 1` and `GEN_ROLLED` guards abort without bumping.
+        assert_eq!(
+            retire_page_for_promotion_in(&gens, 0x3000, cache::store::GEN_ROLLED - 1, || 1),
+            None
+        );
+        assert_eq!(gens[3].load(SeqCst), cache::store::GEN_ROLLED - 1);
+        assert_eq!(
+            retire_page_for_promotion_in(&gens, 0x4000, cache::store::GEN_ROLLED, || 1),
+            None
+        );
+        assert_eq!(gens[4].load(SeqCst), cache::store::GEN_ROLLED);
+    }
+
+    #[test]
+    fn hot_page_state_machine_lifetime_rollback_and_expiry() {
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+        use super::runtime_cache_s1::{
+            hot_page_prefers_fexc_in, record_hot_page_sample_in, retire_page_for_promotion_in,
+            service_hot_page_entry_in, service_hot_page_queue_in,
+        };
+
+        let entries: Vec<[AtomicU64; 4]> = (0..cache::store::HOT_PAGES)
+            .map(|_| [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)])
+            .collect();
+        let gens: Vec<AtomicU32> = (0..16).map(|_| AtomicU32::new(5)).collect();
+        let cur_gen = |f: u64| gens.get((f >> 12) as usize).map(|g| g.load(SeqCst));
+        let epoch = AtomicU64::new(1);
+        let get_epoch = || epoch.load(SeqCst);
+
+        let frame_a = 0x2000u64; // page 2, gen = 5
+        let mut q0 = cache::HotPageQueue::default();
+        let mut q1 = cache::HotPageQueue::default();
+        let mut stats0 = cache::PromotionStats::default();
+        let mut stats1 = cache::PromotionStats::default();
+
+        // Sample 1: Cold (no prefer_fexc, no stop, no queue).
+        assert!(!record_hot_page_sample_in(
+            &entries, frame_a, 5, 1, 2, 3, 2, &mut q0, &mut stats0, &get_epoch, &cur_gen
+        ));
+        assert!(!hot_page_prefers_fexc_in(&entries, frame_a, 5, 1));
+        assert_eq!((stats0.warm_pages, q0.count, q0.fallback.valid), (0, 0, 0));
+
+        // Sample 2: Warm (immediate prefer_fexc, no stop, no turnover queued).
+        assert!(!record_hot_page_sample_in(
+            &entries, frame_a, 5, 1, 2, 3, 2, &mut q0, &mut stats0, &get_epoch, &cur_gen
+        ));
+        assert!(hot_page_prefers_fexc_in(&entries, frame_a, 5, 1));
+        assert!(!hot_page_prefers_fexc_in(&entries, frame_a, 4, 1), "Warm must not match G - 1");
+        assert!(!hot_page_prefers_fexc_in(&entries, frame_a, 6, 1), "Warm must not match G + 1");
+        assert_eq!((stats0.warm_pages, q0.count, q0.fallback.valid), (1, 0, 0));
+
+        // Sample 3 on vCPU 0 (K_hot = 3): TurnoverPending queued on vCPU 0, no fallback stop yet.
+        assert!(!record_hot_page_sample_in(
+            &entries, frame_a, 5, 1, 2, 3, 2, &mut q0, &mut stats0, &get_epoch, &cur_gen
+        ));
+        assert!(hot_page_prefers_fexc_in(&entries, frame_a, 5, 1));
+        assert_eq!((q0.count, q0.fallback.valid, stats0.fallback_stops), (1, 0, 0));
+
+        // Simulate vCPU 0 halted while vCPU 1 runs tight Tier-0 loop on frame_a:
+        // Sample 4 on vCPU 1: still < K_hot + F (5), enqueues on vCPU 1, no fallback stop.
+        assert!(!record_hot_page_sample_in(
+            &entries, frame_a, 5, 1, 2, 3, 2, &mut q1, &mut stats1, &get_epoch, &cur_gen
+        ));
+        assert_eq!((q1.count, q1.fallback.valid, stats1.fallback_stops), (1, 0, 0));
+
+        // Sample 5 on vCPU 1 (K_hot + F = 5): arms vCPU 1's fallback slot and requests Ring::Promote!
+        assert!(record_hot_page_sample_in(
+            &entries, frame_a, 5, 1, 2, 3, 2, &mut q1, &mut stats1, &get_epoch, &cur_gen
+        ));
+        assert_eq!((q1.fallback.valid, q1.fallback.frame, q1.fallback.expected_gen), (1, frame_a, 5));
+        assert_eq!(stats1.fallback_stops, 1);
+
+        // Repeat sample 6 on vCPU 1 while fallback still armed: still returns true, does not double-count fallback_stops.
+        assert!(record_hot_page_sample_in(
+            &entries, frame_a, 5, 1, 2, 3, 2, &mut q1, &mut stats1, &get_epoch, &cur_gen
+        ));
+        assert_eq!(stats1.fallback_stops, 1);
+
+        // Service on vCPU 1: verify publish-before-bump reader visibility inside `retire` callback!
+        let mut saw_claimed_at_g = false;
+        let mut saw_claimed_at_g1 = false;
+        let mut saw_claimed_at_g2 = true;
+        let retired = service_hot_page_queue_in(
+            &entries,
+            &mut q1,
+            1,
+            &mut stats1,
+            &get_epoch,
+            &cur_gen,
+            |f, g| {
+                // Before PAGE_GENS bumps: slot is already `Claimed` at expected_gen = g + 1!
+                saw_claimed_at_g = hot_page_prefers_fexc_in(&entries, f, g, 1);
+                saw_claimed_at_g1 = hot_page_prefers_fexc_in(&entries, f, g + 1, 1);
+                saw_claimed_at_g2 = hot_page_prefers_fexc_in(&entries, f, g + 2, 1);
+                retire_page_for_promotion_in(&gens, f, g, || 0).is_some()
+            },
+        );
+        assert!(retired);
+        assert!(saw_claimed_at_g, "Claimed(G+1) must be visible to reader at G during publish-to-bump window");
+        assert!(saw_claimed_at_g1, "Claimed(G+1) must be visible to reader at G+1");
+        assert!(!saw_claimed_at_g2, "Claimed(G+1) must expire at G+2");
+        assert_eq!(gens[2].load(SeqCst), 6);
+        assert_eq!((stats1.turnover_attempts, stats1.turnover_committed, stats1.turnover_aborted), (1, 1, 0));
+
+        // Promoted(6): active at 5 (brief window) and 6, expired at 7 (genuine external write).
+        assert!(hot_page_prefers_fexc_in(&entries, frame_a, 5, 1));
+        assert!(hot_page_prefers_fexc_in(&entries, frame_a, 6, 1));
+        assert!(!hot_page_prefers_fexc_in(&entries, frame_a, 7, 1));
+
+        // vCPU 0's stale queued entry (expected_gen=5 != cur_gen=6) is discarded without retiring again.
+        assert!(!service_hot_page_queue_in(
+            &entries,
+            &mut q0,
+            1,
+            &mut stats0,
+            &get_epoch,
+            &cur_gen,
+            |_, _| panic!("stale queue entry must be discarded before retire"),
+        ));
+        assert_eq!(stats0.turnover_attempts, 0);
+
+        // External write moves frame_a from 6 -> 7: new TIER0 sample at 7 resets slot cleanly to Cold(7, samples=1).
+        gens[2].store(7, SeqCst);
+        assert!(!hot_page_prefers_fexc_in(&entries, frame_a, 7, 1));
+        assert!(!record_hot_page_sample_in(
+            &entries, frame_a, 7, 1, 2, 3, 2, &mut q0, &mut stats0, &get_epoch, &cur_gen
+        ));
+        assert!(!hot_page_prefers_fexc_in(&entries, frame_a, 7, 1), "sample 1 at new gen 7 must stay Cold");
+
+        // Rollback test on frame_b (page 3, gen = 5): external write wins PAGE_GENS -> retire returns false -> rolls back to Cold!
+        let frame_b = 0x3000u64;
+        for _ in 0..3 {
+            let _ = record_hot_page_sample_in(
+                &entries, frame_b, 5, 1, 2, 3, 2, &mut q0, &mut stats0, &get_epoch, &cur_gen
+            );
+        }
+        assert!(hot_page_prefers_fexc_in(&entries, frame_b, 5, 1));
+        // Simulate external write bumping PAGE_GENS[3] to 6 right as service_hot_page_entry runs.
+        gens[3].store(6, SeqCst);
+        let ok = service_hot_page_entry_in(
+            &entries,
+            1,
+            frame_b,
+            5,
+            &mut stats0,
+            &get_epoch,
+            |f, g| retire_page_for_promotion_in(&gens, f, g, || 0).is_some(),
+        );
+        assert!(!ok);
+        assert_eq!((stats0.turnover_attempts, stats0.turnover_committed, stats0.turnover_aborted), (1, 0, 1));
+        assert!(!hot_page_prefers_fexc_in(&entries, frame_b, 5, 1), "rollback to Cold must clear prefer_fexc at G");
+        assert!(!hot_page_prefers_fexc_in(&entries, frame_b, 6, 1), "rollback to Cold must never leak prefer_fexc to G+1");
+
+        // Warm-only mode (`hot_threshold = 0`) on frame_c (page 4, gen = 5): becomes Warm at 2, never queues turnover or fallback stop.
+        let frame_c = 0x4000u64;
+        let mut q_warm = cache::HotPageQueue::default();
+        let mut st_warm = cache::PromotionStats::default();
+        for _ in 0..10 {
+            assert!(!record_hot_page_sample_in(
+                &entries, frame_c, 5, 1, 2, 0, 2, &mut q_warm, &mut st_warm, &get_epoch, &cur_gen
+            ));
+        }
+        assert!(hot_page_prefers_fexc_in(&entries, frame_c, 5, 1));
+        assert_eq!((st_warm.warm_pages, q_warm.count, q_warm.fallback.valid, st_warm.fallback_stops), (1, 0, 0, 0));
+
+        // Store epoch increment expires all entries automatically without writing to the table.
+        epoch.store(2, SeqCst);
+        assert!(!hot_page_prefers_fexc_in(&entries, frame_c, 5, 2));
+        assert!(!hot_page_prefers_fexc_in(&entries, frame_a, 6, 2));
+    }
+
+    #[test]
+    fn hot_page_multi_vcpu_single_winner_cas() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicU32, AtomicU64, Ordering::SeqCst},
+        };
+        use super::runtime_cache_s1::{record_hot_page_sample_in, service_hot_page_entry_in};
+
+        let entries: Arc<Vec<[AtomicU64; 4]>> = Arc::new(
+            (0..cache::store::HOT_PAGES)
+                .map(|_| [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)])
+                .collect(),
+        );
+        let frame = 0x5000u64;
+        let mut q = cache::HotPageQueue::default();
+        let mut st = cache::PromotionStats::default();
+        for _ in 0..3 {
+            let _ = record_hot_page_sample_in(
+                &entries, frame, 10, 1, 2, 3, 2, &mut q, &mut st, &|| 1, &|_| Some(10),
+            );
+        }
+
+        let threads = 8usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let retire_calls = Arc::new(AtomicU32::new(0));
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let entries = Arc::clone(&entries);
+            let barrier = Arc::clone(&barrier);
+            let retire_calls = Arc::clone(&retire_calls);
+            handles.push(std::thread::spawn(move || {
+                let mut local_stats = cache::PromotionStats::default();
+                barrier.wait();
+                let won = service_hot_page_entry_in(
+                    &entries,
+                    1,
+                    frame,
+                    10,
+                    &mut local_stats,
+                    &|| 1,
+                    |_, _| {
+                        retire_calls.fetch_add(1, SeqCst);
+                        true
+                    },
+                );
+                (won, local_stats)
+            }));
+        }
+        let mut winners = 0u64;
+        let mut total_attempts = 0u64;
+        let mut total_committed = 0u64;
+        for h in handles {
+            let (won, s) = h.join().unwrap();
+            winners += u64::from(won);
+            total_attempts += s.turnover_attempts;
+            total_committed += s.turnover_committed;
+        }
+        assert_eq!(winners, 1, "exactly one vCPU may win turnover for (epoch, F, G)");
+        assert_eq!(retire_calls.load(SeqCst), 1);
+        assert_eq!((total_attempts, total_committed), (1, 1));
+    }
+
+    #[test]
+    fn hot_page_template_match_filters_tier0_without_masking_fexc() {
+        use std::cell::UnsafeCell;
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+        use super::runtime_cache_s1::{MappedPage, find_template};
+
+        let context = 3u64;
+        let gpa0 = 0x20_0000u64;
+        let rip_tier0 = 0x0000_0000_1000_0100u64;
+        let rip_fexc = 0x0000_0000_2000_0100u64;
+        let rip_query = 0x0000_0000_3000_0100u64;
+        let gens: Vec<AtomicU32> = (0..=(gpa0 >> 12) + 2).map(|_| AtomicU32::new(1)).collect();
+
+        let blocks: Vec<UnsafeCell<cache::Block>> = vec![
+            UnsafeCell::new(test_block(0, u64::MAX, u64::MAX, 0, 0, [0, 0], cache::BLOCK_UNREADY)),
+            // id 1: TIER0 | RELOCATABLE (placed first in bucket!)
+            UnsafeCell::new(test_block(
+                rip_tier0,
+                gpa0,
+                u64::MAX,
+                context,
+                cache::RELOCATABLE | cache::TIER0,
+                [1, 0],
+                cache::BLOCK_READY,
+            )),
+            // id 2: fexc RELOCATABLE (placed behind TIER0 in same bucket!)
+            UnsafeCell::new(test_block(
+                rip_fexc,
+                gpa0,
+                u64::MAX,
+                context,
+                cache::RELOCATABLE,
+                [1, 0],
+                cache::BLOCK_READY,
+            )),
+            // id 3: TIER0 | TRANSLATION | PIC
+            UnsafeCell::new(test_block(
+                rip_tier0,
+                gpa0,
+                u64::MAX,
+                context,
+                cache::TRANSLATION | cache::PIC | cache::TIER0,
+                [1, 0],
+                cache::BLOCK_READY,
+            )),
+            // id 4: fexc TRANSLATION | PIC
+            UnsafeCell::new(test_block(
+                rip_fexc,
+                gpa0,
+                u64::MAX,
+                context,
+                cache::TRANSLATION | cache::PIC,
+                [1, 0],
+                cache::BLOCK_READY,
+            )),
+        ];
+        let block_by_id = |id: u32| unsafe { &*blocks[id as usize].get() };
+
+        let slots: Vec<AtomicU64> = (0..64).map(|_| AtomicU64::new(0)).collect();
+        let table = natemu_abi::shared::Table { slots: &slots, epoch: 1, window: 64 };
+        let h = natemu_abi::fkeys::hash(gpa0, rip_query, context);
+        let tag = natemu_abi::shared::tag_of(h);
+        // Put TIER0 abs (1) AHEAD of fexc abs (2) in the same bucket.
+        let i0 = (h as usize) & 63;
+        let i1 = (i0 + 1) & 63;
+        slots[i0].store(natemu_abi::shared::slot(1, 1, tag), SeqCst);
+        slots[i1].store(natemu_abi::shared::slot(2, 1, tag), SeqCst);
+
+        // With allow_tier0 = true: first abs template (TIER0 id 1) wins.
+        assert_eq!(
+            find_template(&table, block_by_id, rip_query, gpa0, context, cache::PIC_USER, &gens, &|| 0, |_| MappedPage::No, None, true),
+            (Some(1), false)
+        );
+        // With allow_tier0 = false: TIER0 id 1 is skipped and does NOT mask fexc best_abs id 2!
+        assert_eq!(
+            find_template(&table, block_by_id, rip_query, gpa0, context, cache::PIC_USER, &gens, &|| 0, |_| MappedPage::No, None, false),
+            (Some(2), false)
+        );
+
+        // Add TIER0 | TRANSLATION (id 3) ahead of fexc abs (id 2): allow_tier0 = false skips id 3 and still finds id 2.
+        let i2 = (i0 + 2) & 63;
+        slots[i2].store(natemu_abi::shared::slot(3, 1, tag), SeqCst);
+        assert_eq!(
+            find_template(&table, block_by_id, rip_query, gpa0, context, cache::PIC_USER, &gens, &|| 0, |_| MappedPage::No, None, true),
+            (Some(3), false)
+        );
+        assert_eq!(
+            find_template(&table, block_by_id, rip_query, gpa0, context, cache::PIC_USER, &gens, &|| 0, |_| MappedPage::No, None, false),
+            (Some(2), false)
+        );
+
+        // Add fexc TRANSLATION (id 4): allow_tier0 = false matches fexc TRANSLATION id 4.
+        let i3 = (i0 + 3) & 63;
+        slots[i3].store(natemu_abi::shared::slot(4, 1, tag), SeqCst);
+        assert_eq!(
+            find_template(&table, block_by_id, rip_query, gpa0, context, cache::PIC_USER, &gens, &|| 0, |_| MappedPage::No, None, false),
+            (Some(4), false)
+        );
+
+        // Hint check on empty table: TIER0 hint skipped when allow_tier0 = false, fexc hint honored.
+        let empty_slots: Vec<AtomicU64> = (0..64).map(|_| AtomicU64::new(0)).collect();
+        let empty_table = natemu_abi::shared::Table { slots: &empty_slots, epoch: 1, window: 64 };
+        assert_eq!(
+            find_template(&empty_table, block_by_id, rip_query, gpa0, context, cache::PIC_USER, &gens, &|| 0, |_| MappedPage::No, Some(1), false),
+            (None, false)
+        );
+        assert_eq!(
+            find_template(&empty_table, block_by_id, rip_query, gpa0, context, cache::PIC_USER, &gens, &|| 0, |_| MappedPage::No, Some(2), false),
+            (Some(2), false)
+        );
+    }
+
+    #[test]
+    fn hot_page_sampling_gate_and_legacy_decoupling() {
+        use super::runtime_cache_s1::{NominationGate, hot_page_sample_gate_in, nomination_gate_in};
+
+        let make_blk = |flags: u32, hot_size: u32, gpa0: u64, gen0: u32| -> cache::Block {
+            let mut b = test_block(0x40_1000, gpa0, u64::MAX, 3, flags, [gen0, 0], cache::BLOCK_READY);
+            b.hot_size = hot_size;
+            b.code_size = 64;
+            b.guest_bytes = 12;
+            b
+        };
+
+        let plain_tier0 = make_blk(cache::TIER0 | cache::RELOCATABLE, 0, 0x11_0000, 4);
+        let copied_split_tier0 = make_blk(cache::TIER0 | cache::RELOCATABLE, 32, 0x12_0000, 5);
+        let pic_tier0 = make_blk(cache::TRANSLATION | cache::PIC | cache::TIER0, 0, 0x13_0000, 6);
+        let fexc_blk = make_blk(cache::RELOCATABLE, 0, 0x14_0000, 7);
+
+        // Accepts plain TIER0, copied/split TIER0 (hot_size != 0), and TRANSLATION | PIC | TIER0.
+        assert_eq!(
+            hot_page_sample_gate_in(cache::store::PROMOTION_HOT_PAGE, false, false, Some(&plain_tier0), true),
+            Some((0x11_0000, 4))
+        );
+        assert_eq!(
+            hot_page_sample_gate_in(cache::store::PROMOTION_HOT_PAGE, false, false, Some(&copied_split_tier0), true),
+            Some((0x12_0000, 5))
+        );
+        assert_eq!(
+            hot_page_sample_gate_in(cache::store::PROMOTION_HOT_PAGE, false, false, Some(&pic_tier0), true),
+            Some((0x13_0000, 6))
+        );
+
+        // Rejects fexc (non-TIER0), dispatch/probe PCs, stale gens, non-hot-page mode, and STEP/TAIL/SYSTEM/INTERPRETED.
+        assert_eq!(
+            hot_page_sample_gate_in(cache::store::PROMOTION_HOT_PAGE, false, false, Some(&fexc_blk), true),
+            None
+        );
+        assert_eq!(
+            hot_page_sample_gate_in(cache::store::PROMOTION_FEXC, false, false, Some(&plain_tier0), true),
+            None
+        );
+        assert_eq!(
+            hot_page_sample_gate_in(cache::store::PROMOTION_HOT_PAGE, true, false, Some(&plain_tier0), true),
+            None
+        );
+        assert_eq!(
+            hot_page_sample_gate_in(cache::store::PROMOTION_HOT_PAGE, false, true, Some(&plain_tier0), true),
+            None
+        );
+        assert_eq!(
+            hot_page_sample_gate_in(cache::store::PROMOTION_HOT_PAGE, false, false, Some(&plain_tier0), false),
+            None
+        );
+        for bad_flag in [cache::STEP, cache::TAIL_FLAG, cache::SYSTEM, cache::INTERPRETED, cache::DEAD] {
+            let b = make_blk(cache::TIER0 | bad_flag, 0, 0x15_0000, 1);
+            assert_eq!(
+                hot_page_sample_gate_in(cache::store::PROMOTION_HOT_PAGE, false, false, Some(&b), true),
+                None,
+                "bad flag {bad_flag:#x} must be rejected"
+            );
+        }
+
+        // Legacy `nomination_gate_in` explicitly rejects `PROMOTION_HOT_PAGE` even on a SLOTTED block.
+        let slotted = make_blk(cache::TIER0 | cache::SLOTTED, 0, 0x16_0000, 1);
+        let entry = u64::from(slotted.code) + u64::from(exec::ENTRY_OFFSET);
+        assert_eq!(
+            nomination_gate_in(
+                cache::store::PROMOTION_HOT_PAGE,
+                false,
+                false,
+                Some(&slotted),
+                Some(7),
+                entry,
+                entry,
+                slotted.rip,
+                true,
+                exec::NOP
+            ),
+            NominationGate::Excluded
+        );
     }
 }

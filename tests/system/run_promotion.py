@@ -939,13 +939,198 @@ def _run_l1_relink(a, host, runtime):
     return problems
 
 
+def _run_hot_page_loop(a, host, runtime):
+    """Tight Tier-0 loop on one 4 KiB page (never hitting find_from on its own) hits bounded fallback stop
+    and promotes to fexc without detached blocks."""
+    iters = 80_000_000
+    prog = P.asm(f"""org {CODE:#x}
+    mov rsp, {STACK_TOP:#x}
+    mov r8, 0xffff
+    xor r9, r9
+    mov rcx, {iters}
+    jmp .inner
+.inner:
+    inc r8
+    add r9, r8
+    dec rcx
+    jnz .inner
+.after:
+    cpuid
+.done:
+""")
+    assert len(prog) <= 0x1000, f'expected single-page program, got {len(prog)} bytes'
+    end_rip = CODE + len(prog)
+    lines = [
+        'identity',
+        f'body {CODE:#x} {prog.hex()}',
+        f'region {STACK_TOP - 0x1000:#x} 0x1000',
+        'cpu',
+        f'rip {CODE:#x}',
+        'rflags 0x2',
+        'cpl 0',
+        'if 0',
+        'gpr ' + ' '.join(hex(STACK_TOP) if r == 'rsp' else '0x0' for r in P.REGS),
+    ]
+    rc, out, err = s3.driver(host, runtime, a.fexc, '\n'.join(lines) + '\n', a.out / 'hot-page-loop',
+                             ['--compile-deadline-ms', '30000'], timeout=60, shape=True, launch=a.launch)
+    if rc != 0 or not out:
+        return [f'hot-page-loop exit {rc}: {err.strip()[-500:]}']
+    c = out['cpus'][0]
+    problems = []
+    if c['stop'] != 'reached' or smp.num(c['rip']) != end_rip:
+        problems.append(f"hot-page-loop stopped {c['stop']} {c['reason']} at {c['rip']} (want {end_rip:#x})")
+        return problems
+    g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
+    want_r8 = 0xffff + iters
+    if g['r8'] != want_r8 or g['r9'] != _sum_from(0x10000, want_r8):
+        problems.append(f"hot-page-loop checksum mismatch r8={g['r8']:#x} r9={g['r9']:#x} want r8={want_r8:#x} r9={_sum_from(0x10000, want_r8):#x}")
+    k1 = c['stats']['k1']
+    promo = k1.get('promotion') or {}
+    tier0 = k1.get('tier0') or {}
+    if tier0.get('blocks_compiled', 0) < 1:
+        problems.append(f"hot-page-loop expected tier0.blocks_compiled >= 1: {tier0}")
+    if promo.get('warm_pages', 0) < 1:
+        problems.append(f"hot-page-loop expected warm_pages >= 1: {promo}")
+    if promo.get('fallback_stops', 0) < 1:
+        problems.append(f"hot-page-loop expected fallback_stops >= 1 (bounded fallback stop): {promo}")
+    if promo.get('turnover_attempts', 0) < 1 or promo.get('turnover_committed', 0) < 1:
+        problems.append(f"hot-page-loop expected turnover_attempts >= 1 and turnover_committed >= 1: {promo}")
+    if promo.get('installed', 0) != 0 or promo.get('placed_detached', 0) != 0 or k1.get('detached_blocks', 0) != 0:
+        problems.append(f"hot-page-loop must emit zero detached/slotted blocks: promo={promo} detached={k1.get('detached_blocks')}")
+    if c['stats'].get('compiles', 0) < 2:
+        problems.append(f"hot-page-loop expected fexc compile of hot loop after turnover (compiles >= 2): stats={c['stats']}")
+    if k1.get('block_at_oracle_mismatches', 0) != 0:
+        problems.append(f"hot-page-loop block_at_oracle_mismatches={k1.get('block_at_oracle_mismatches')}")
+    if c.get('links_check') != 'ok' or 'check_links ok' not in err:
+        problems.append(f"hot-page-loop links_check={c.get('links_check')} stderr_ok={'check_links ok' in err}")
+    promo_lines = [json.loads(line.split(' ', 3)[3]) for line in err.splitlines() if line.startswith('natemu-promotion vcpu ')]
+    if not promo_lines or promo_lines[0].get('turnover_committed', 0) < 1 or promo_lines[0].get('fallback_stops', 0) < 1:
+        problems.append(f"hot-page-loop expected natemu-promotion stderr line with turnover_committed & fallback_stops >= 1: {promo_lines}")
+    return problems
+
+
+def _run_hot_page_smp_smc(a, host, runtime):
+    """2-vCPU SMP hot-page turnover racing with concurrent SMC (`cache::written`) on the same 4 KiB page."""
+    smc_page = 0x2a0000
+    smc_data = smc_page + 0xf00
+
+    # Shared hot code page: tight Tier-0 loop adding `imm32` (at `.patch_imm`) into r9 for rcx iterations.
+    smc_bytes = P.asm(f"""org {smc_page:#x}
+.loop_fn:
+    mov eax, 1
+.inner:
+    add r9, rax
+    dec rcx
+    jnz .inner
+    jmp r14
+""")
+    # `mov eax, imm32` is `b8 <imm32>` at offset 0 -> immediate sits at smc_page + 1.
+    assert smc_bytes[0] == 0xb8 and int.from_bytes(smc_bytes[1:5], 'little') == 1
+    patch_imm_addr = smc_page + 1
+
+    bodies = [{'addr': f'{smc_page:#x}', 'code': smc_bytes.hex()}]
+    cpus = []
+    halt_rips = []
+    for i in range(2):
+        code_va = P.SYS_CODE(i)
+        if i == 0:
+            asm_text = (
+                '    xor r8d, r8d\n    xor r9d, r9d\n    xor r10d, r10d\n    xor r11d, r11d\n'
+                + _make_barrier(i, 2, 0)
+                # Phase 1 (~40 ms): both vCPUs run tight Tier-0 loop on smc_page -> triggers hot-page turnover.
+                + '    rdtsc\n    shl rdx, 32\n    or rax, rdx\n    mov r15, rax\n'
+                + '.p1_0:\n    mov rcx, 0x100000\n    add r8, rcx\n'
+                + f'    lea r14, [rel .p1_ret_0]\n    mov rsi, {smc_page:#x}\n    jmp rsi\n.p1_ret_0:\n'
+                + '    rdtsc\n    shl rdx, 32\n    or rax, rdx\n    sub rax, r15\n'
+                + '    cmp rax, 40000000\n    jb .p1_0\n'
+                + _make_barrier(i, 2, 0x40)
+                # Phase 2 (~60 ms): vCPU 0 runs hot loop on smc_page while vCPU 1 hammers smc_page+0xf00 with SMC writes.
+                + '    rdtsc\n    shl rdx, 32\n    or rax, rdx\n    mov r15, rax\n'
+                + '.p2_0:\n    mov rcx, 0x80000\n    add r8, rcx\n'
+                + f'    lea r14, [rel .p2_ret_0]\n    mov rsi, {smc_page:#x}\n    jmp rsi\n.p2_ret_0:\n'
+                + '    rdtsc\n    shl rdx, 32\n    or rax, rdx\n    sub rax, r15\n'
+                + '    cmp rax, 60000000\n    jb .p2_0\n'
+                + f'    mov qword [{SYNC_BASE + 0x100:#x}], 1\n'
+                + _make_barrier(i, 2, 0x80)
+                # Wait for vCPU 1 to patch imm32 from 1 -> 7.
+                + _make_barrier(i, 2, 0xc0)
+                # Phase 3: verify newly patched code bytes (imm32 = 7) execute cleanly.
+                + '    mov r10, r9\n    xor r9d, r9d\n    mov rcx, 200000\n'
+                + f'    lea r14, [rel .p3_ret_0]\n    mov rsi, {smc_page:#x}\n    jmp rsi\n.p3_ret_0:\n'
+                + '    mov r11, r9\n    cli\n    hlt\n'
+            )
+        else:
+            asm_text = (
+                '    xor r8d, r8d\n    xor r9d, r9d\n    xor r10d, r10d\n    xor r11d, r11d\n'
+                + _make_barrier(i, 2, 0)
+                # Phase 1 (~40 ms): also run smc_page tightly to exercise SMP turnover + peer kick.
+                + '    rdtsc\n    shl rdx, 32\n    or rax, rdx\n    mov r15, rax\n'
+                + '.p1_1:\n    mov rcx, 0x100000\n    add r8, rcx\n'
+                + f'    lea r14, [rel .p1_ret_1]\n    mov rsi, {smc_page:#x}\n    jmp rsi\n.p1_ret_1:\n'
+                + '    rdtsc\n    shl rdx, 32\n    or rax, rdx\n    sub rax, r15\n'
+                + '    cmp rax, 40000000\n    jb .p1_1\n'
+                + _make_barrier(i, 2, 0x40)
+                # Phase 2: repeatedly write smc_data (same 4 KiB page!) while vCPU 0 runs smc_page.
+                + '.p2_1:\n'
+                + f'    inc qword [{smc_data:#x}]\n'
+                + '    mov ecx, 0x4000\n.delay_1:\n    pause\n    dec ecx\n    jnz .delay_1\n'
+                + f'    cmp qword [{SYNC_BASE + 0x100:#x}], 0\n    je .p2_1\n'
+                + _make_barrier(i, 2, 0x80)
+                # Patch immediate in smc_page from 1 -> 7.
+                + f'    mov dword [{patch_imm_addr:#x}], 7\n'
+                + _make_barrier(i, 2, 0xc0)
+                # Phase 3: verify vCPU 1 also sees imm32 = 7.
+                + '    mov r10, r9\n    xor r9d, r9d\n    mov rcx, 200000\n'
+                + f'    lea r14, [rel .p3_ret_1]\n    mov rsi, {smc_page:#x}\n    jmp rsi\n.p3_ret_1:\n'
+                + '    mov r11, r9\n    cli\n    hlt\n'
+            )
+        code_bytes = P.asm(f'org {code_va:#x}\n' + asm_text)
+        bodies.append({'addr': f'{code_va:#x}', 'code': code_bytes.hex()})
+        c = P.cpu(i, code_va)
+        c['cpl'] = 0
+        c['rflags'] = '0x2'
+        c['cr3'] = P.SYS_T(i, 0)
+        cpus.append(c)
+        halt_rips.append(code_va + len(code_bytes))
+
+    mem = _sys_tables_all(2, {}) + [dict(P.zero(SYNC_BASE, 0x1000), capture=False)]
+    rc, out, err = s3.driver(host, runtime, a.fexc, _machine_desc(bodies, mem, cpus), a.out / 'hot-page-smp-smc',
+                             ['--compile-deadline-ms', '30000'], timeout=60, shape=False, launch=a.launch)
+    if rc != 0 or not out:
+        return [f'hot-page-smp-smc exit {rc}: {err.strip()[-500:]}']
+    problems = []
+    warm_total, committed_total, detached_total = 0, 0, 0
+    for i, c in enumerate(out['cpus']):
+        if c['stop'] != 'resident' or 'halted' not in c.get('reason', '') or smp.num(c['rip']) != halt_rips[i]:
+            problems.append(f"cpu {i} stopped {c['stop']} {c['reason']} at {c['rip']} (want halted at {halt_rips[i]:#x})")
+            continue
+        if c.get('links_check') != 'ok':
+            problems.append(f"cpu {i} links_check={c.get('links_check')}")
+        g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
+        if g['r10'] != g['r8']:
+            problems.append(f"cpu {i} Phase 1+2 sum mismatch: r8={g['r8']:#x} r10={g['r10']:#x}")
+        if g['r11'] != 200_000 * 7:
+            problems.append(f"cpu {i} Phase 3 post-SMC sum mismatch: r11={g['r11']} want {200_000 * 7}")
+        k1 = c['stats']['k1']
+        promo = k1.get('promotion') or {}
+        warm_total += promo.get('warm_pages', 0)
+        committed_total += promo.get('turnover_committed', 0)
+        detached_total += promo.get('placed_detached', 0) + promo.get('installed', 0) + k1.get('detached_blocks', 0)
+    if warm_total < 1 or committed_total < 1:
+        problems.append(f"hot-page-smp-smc expected warm_pages >= 1 and turnover_committed >= 1: warm={warm_total} committed={committed_total}")
+    if detached_total != 0:
+        problems.append(f"hot-page-smp-smc must emit zero detached/slotted blocks: detached_total={detached_total}")
+    return problems
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
     ap.add_argument('--launch', type=pathlib.Path, required=True)
     ap.add_argument('--case', choices=('smp-pic', 'smp-flush', 'pic-stops', 'private-exclude',
-                                       'neg-budget', 'neg-limits', 'l1-relink', 'profile-rt', 'pcid-on', 'pcid-off'), required=True)
+                                       'neg-budget', 'neg-limits', 'l1-relink', 'profile-rt', 'pcid-on', 'pcid-off',
+                                       'hot-page-loop', 'hot-page-smp-smc'), required=True)
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     host, runtime, lf = _runtime(a)
@@ -963,6 +1148,10 @@ def main():
         problems = _run_neg_limits(a, host, runtime)
     elif a.case == 'l1-relink':
         problems = _run_l1_relink(a, host, runtime)
+    elif a.case == 'hot-page-loop':
+        problems = _run_hot_page_loop(a, host, runtime)
+    elif a.case == 'hot-page-smp-smc':
+        problems = _run_hot_page_smp_smc(a, host, runtime)
     else:
         problems = _run_runtime_variant(a, host, runtime, lf)
     print(f"promotion-{a.case}: {'ok' if not problems else problems}", flush=True)

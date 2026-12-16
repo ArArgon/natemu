@@ -1,6 +1,6 @@
 # Translation: from x86 bytes to code that runs in the VM
 
-Status: current as of December 14, 2026 (`promotion-foundation` `125f2862`, `MODE = 66`). Written from the code; where an
+Status: current as of December 16, 2026 (`multiblock-opt-v2`, `MODE = 67`). Written from the code; where an
 older page says otherwise, the code holds. Numbers live on [the benchmarks page](../dev/benchmarks.md); how a compile's
 cost is measured is in [fexc-compile-cost.md](../dev/fexc-compile-cost.md).
 
@@ -262,9 +262,10 @@ round trip, FEX IR/register allocation, and host admission for covered 64-bit bl
 ### Tier-0 promotion foundation (opt-in)
 
 Hot single-page 64-bit `SLOTTED | TIER0` blocks can be selectively replaced at their entry slot by unsplit, unguarded
-`DETACHED` bodies under `debug.translation.promotion` (`"off"` default, `"slot"`, `"identical"`, `"fexc"`; enabled modes
-require `debug.translation.tier0 = true`). With `"off"`, `tier0_wants_slot` is false, `EmitConfig::promotion_slot` stays
-false, and fast paths (`miss_fast`, `link_fast`, `guard_miss_fast`) and Tier-0 codegen are untouched.
+`DETACHED` bodies under `debug.translation.promotion` (`"off"` default, `"slot"`, `"identical"`, `"fexc"`, or Stage 1
+unslotted `"hot-page"`; enabled modes require `debug.translation.tier0 = true`). With `"off"` or `"hot-page"`,
+`tier0_wants_slot` is false, `EmitConfig::promotion_slot` stays false, and fast paths (`shared_fast`, `miss_fast`,
+`link_fast`, `guard_miss_fast`, `sys_fast`) and Tier-0 codegen are untouched.
 
 - **Slot & detached layout (`SLOTTED`, `DETACHED`):** disjoint `Block::flags` bits (`SLOTTED = 1 << 27`,
   `DETACHED = 1 << 28`). `"slot"` and active modes emit a 4-byte `NOP` redirect slot at `ENTRY_OFFSET` (`code + 4`)
@@ -337,9 +338,31 @@ false, and fast paths (`miss_fast`, `link_fast`, `guard_miss_fast`) and Tier-0 c
   `missed` within `LINK_QUEUE_TRIES`/`SYNCED_STUCK_TICKS`), and final `SeqCst` CAS (`patch_word`: `NOP -> B`) +
   `synchronize_code`. `find_from` and both `sys_commit` continuations step once rather than entering any `SLOTTED` block
   directly under `RFLAGS.RF` or an `MOV SS`/`STI` shadow (asserted in `try_enter`).
-- **Diagnostics (`MODE = 66`):** `Sample` v3 (`crates/abi/src/sample.rs`, `VERSION = 3`, 48-byte records carrying `block_id`,
-  `code_class`, `detached`, and full 64-bit `store_epoch`), `K1.promotion` (`K1Promotion`, omitted when all zero) plus
+- **Diagnostics (`MODE = 67`):** `Sample` v3 (`crates/abi/src/sample.rs`, `VERSION = 3`, 48-byte records carrying `block_id`,
+  `code_class`, `detached`, and full 64-bit `store_epoch`), `K1.promotion` (`K1Promotion`, omitted when all zero; includes
+  hot-page counters `warm_pages`, `turnover_attempts`, `turnover_committed`, `turnover_aborted`, `fallback_stops`) plus
   `detached_blocks`/`detached_code_bytes`, and per-vCPU `natemu-promotion` JSON lines on stderr under `debug.run.counters`.
+- **Stage 1 unslotted hot-page promotion (`debug.translation.promotion = "hot-page"`, `PROMOTION_HOT_PAGE`):**
+  decouples sampling and promotion from `SLOTTED` / `DETACHED` (`tier0_wants_slot == false`, zero `NOP` slots, zero
+  detached bodies). Non-profile bells default to `10_000 us` (`100 Hz`, configurable via
+  `debug.translation.promotion_interval_us`). `bell::hot_page_sample` (`hot_page_sample_gate_in`) counts only live
+  `TIER0` blocks with `STEP | TAIL_FLAG | SYSTEM | INTERPRETED == 0` (including split/copied `TIER0` and
+  `TRANSLATION | PIC | TIER0`), aggregating per 4 KiB frame `(store_epoch, frame)` in the 16K 8-way lock-free seqlock
+  table `PromotionStore::hot_pages` (32-byte `HotPageEntry`, 512 KiB inside the existing 2 MiB store header block,
+  cleared on quiescent `reclaim_store_stopped` / `host_flush` and expired automatically by `Header::epoch`).
+  Two-level thresholds (`promotion_warm_threshold`, default `2`; `promotion_hot_threshold`, default `3`, `0` = Warm-only;
+  `promotion_fallback_samples`, default `2`): `Warm` publishes `prefer_fexc` immediately (no stop/invalidation) so
+  `reused()` passes `allow_tier0 = !cache::page_prefers_fexc(gpa0, fetch_gen[0])` into `cache::template_filtered` ->
+  `cache_s1::template_match` and `try_tier0()` skips Tier-0 (fast paths untouched); `Persistently Hot` enqueues
+  `(store_epoch, frame, expected_gen)` into the per-vCPU bounded coalesced `Control::hot_page_queue` serviced at
+  `find_from`, and reaching `K_hot + F` arms `hot_page_queue.fallback` + `Ring::Promote` for bounded tight-loop
+  progress. Servicing enforces a single turnover winner per `(store_epoch, F, G)` via publish-before-bump CAS
+  `(Warm|TurnoverPending, G) -> (Claimed, G + 1)` before calling `cache::retire_page_for_promotion(F, G)` (single
+  conditional `SeqCst` CAS on `PAGE_GENS` with `GEN_ROLLED - 1` and 16-bit wrap guards, keeping `CODE_PAGES` intact
+  under `recheck_after_store`'s R4 ordering), promoting `Claimed -> Promoted` on success or rolling back to `Cold` on
+  failure so `prefer_fexc` never leaks across SMC/OS page reuse. Lock-free readers treat `prefer_fexc` as active iff
+  `entry.epoch == store_epoch` and (`current_gen == expected_gen` in `{Warm, TurnoverPending, Claimed, Promoted}` or
+  `current_gen + 1 == expected_gen` in `{Claimed, Promoted}`).
 
 ### Promotion design constraints
 

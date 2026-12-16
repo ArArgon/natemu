@@ -1142,6 +1142,10 @@ impl Boot {
                 promotion_threshold: self.debug.translation.promotion_threshold,
                 promotion_budget_bytes: self.debug.translation.promotion_budget_bytes,
                 promotion_force_rip: self.debug.translation.promotion_force_rip,
+                promotion_interval_us: self.debug.translation.effective_promotion_interval_us(),
+                promotion_warm_threshold: self.debug.translation.promotion_warm_threshold,
+                promotion_hot_threshold: self.debug.translation.promotion_hot_threshold,
+                promotion_fallback_samples: self.debug.translation.promotion_fallback_samples,
             },
             compile_cache: self.compile_cache,
             code_shape: self.code_shape,
@@ -1609,7 +1613,10 @@ impl Prepared {
                 scope.spawn(move || s.drain_until(&blocks, done));
             } else if backing.debug.translation.promotion.needs_bells() {
                 let (blocks, bell, done) = (backing.blocks(), machine.bell(), &sampler_done);
-                scope.spawn(move || crate::sampler::ring_promotion(&blocks, bell, done, vcpus));
+                let interval_us = backing.debug.translation.effective_promotion_interval_us();
+                scope.spawn(move || {
+                    crate::sampler::ring_promotion(&blocks, bell, done, vcpus, interval_us)
+                });
             }
             if sampling.load(SeqCst) {
                 let (blocks, sampling) = (backing.blocks(), &sampling);

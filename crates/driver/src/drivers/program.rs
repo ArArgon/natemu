@@ -2678,7 +2678,10 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
             let bell_off = BellDone(&promotion_done);
             let promotion_bell = promotion_bells.then(|| {
                 let (blocks, bell, done) = (backing.blocks(), machine.bell(), &promotion_done);
-                scope.spawn(move || natemu::sampler::ring_promotion(&blocks, bell, done, n))
+                let interval_us = debug.translation.effective_promotion_interval_us();
+                scope.spawn(move || {
+                    natemu::sampler::ring_promotion(&blocks, bell, done, n, interval_us)
+                })
             });
             let network_worker = io_net.as_ref().map(|net| {
                 scope.spawn(|| {

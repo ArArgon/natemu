@@ -437,14 +437,21 @@ impl Sampler {
         self.objects.finish();
     }
 }
-/// 500 Hz for non-`profile` promotion bells (keeps `--profile` at [`Options::INTERVAL_US`]).
+/// 500 Hz default for legacy non-`profile` promotion bells (`identical`/`fexc`); `hot-page` defaults to
+/// 100 Hz (`PROMOTION_HOT_PAGE_INTERVAL_US_DEFAULT = 10_000`). Keeps `--profile` at [`Options::INTERVAL_US`].
 pub(crate) const PROMOTION_INTERVAL_US: u64 = 2_000;
 
-/// Lightweight ringing loop for non-`profile` promotion (`identical` / `fexc`), sharing the same bell and halt checks
-/// without touching `PCID_STUDY`, profile files, or the control port.
-pub fn ring_promotion(blocks: &Blocks, bell: crate::vm::Bell, done: &AtomicBool, n: usize) {
+/// Lightweight ringing loop for non-`profile` promotion (`identical` / `fexc` / `hot-page`), sharing the same
+/// bell and halt checks without touching `PCID_STUDY`, profile files, or the control port.
+pub fn ring_promotion(
+    blocks: &Blocks,
+    bell: crate::vm::Bell,
+    done: &AtomicBool,
+    n: usize,
+    interval_us: u64,
+) {
     crate::clock::time_constraint();
-    let period = Duration::from_micros(PROMOTION_INTERVAL_US);
+    let period = Duration::from_micros(interval_us.max(1));
     let ready_off =
         cache::LOOKUP_OFFSET + cache::CONTROL + std::mem::offset_of!(cache::Control, bell_ready);
     let mut next = Instant::now();

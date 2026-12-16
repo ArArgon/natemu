@@ -34,6 +34,10 @@ pub(crate) struct Launch {
     pub promotion_threshold: u64,
     pub promotion_budget_bytes: u64,
     pub promotion_force_rip: Option<u64>,
+    pub promotion_interval_us: u64,
+    pub promotion_warm_threshold: u64,
+    pub promotion_hot_threshold: u64,
+    pub promotion_fallback_samples: u64,
 }
 
 /// What the host's vCPU shows: the ID registers and whether Apple's TSO bit (ACTLR_EL1 bit 1) reads back set, and the
@@ -131,6 +135,20 @@ impl Probe {
             "fexc".into()
         } else if launch.promotion == crate::debug::Promotion::Off {
             "tier0 (no promotion)".into()
+        } else if launch.promotion == crate::debug::Promotion::HotPage {
+            let hot = if launch.promotion_hot_threshold == 0 {
+                "off".into()
+            } else {
+                format!("{}", launch.promotion_hot_threshold)
+            };
+            format!(
+                "tier0 (promotion {}, interval {} us, warm {}, hot {}, fallback {})",
+                launch.promotion.name(),
+                launch.promotion_interval_us,
+                launch.promotion_warm_threshold,
+                hot,
+                launch.promotion_fallback_samples
+            )
         } else {
             let mut s = format!(
                 "tier0 (promotion {}, threshold {}, budget {})",
@@ -255,6 +273,10 @@ mod tests {
         promotion_threshold: natemu_abi::execution::cache::store::PROMOTION_THRESHOLD_DEFAULT,
         promotion_budget_bytes: natemu_abi::execution::cache::store::PROMOTION_BUDGET_DEFAULT,
         promotion_force_rip: None,
+        promotion_interval_us: crate::sampler::PROMOTION_INTERVAL_US,
+        promotion_warm_threshold: natemu_abi::execution::cache::store::PROMOTION_WARM_THRESHOLD_DEFAULT,
+        promotion_hot_threshold: natemu_abi::execution::cache::store::PROMOTION_HOT_THRESHOLD_DEFAULT,
+        promotion_fallback_samples: natemu_abi::execution::cache::store::PROMOTION_FALLBACK_SAMPLES_DEFAULT,
     };
     fn probe(f: impl FnOnce(&mut Probe)) -> Probe {
         let mut p = Probe { id: FULL, tso: true, forced_off: 0 };
@@ -310,6 +332,10 @@ mod tests {
             promotion_threshold: 16,
             promotion_budget_bytes: 4 << 20,
             promotion_force_rip: None,
+            promotion_interval_us: 2_000,
+            promotion_warm_threshold: 2,
+            promotion_hot_threshold: 3,
+            promotion_fallback_samples: 2,
         };
         let lines = p.lines(&on);
         assert_eq!(lines[3], "natemu: meltdown: speculation barriers");
@@ -325,6 +351,18 @@ mod tests {
         assert_eq!(
             p.lines(&promo)[5],
             "natemu: translation: tier0 (promotion fexc, threshold 8, budget 2 MiB), force_rip 0x401234"
+        );
+        let hot_page = Launch {
+            promotion: crate::debug::Promotion::HotPage,
+            promotion_interval_us: 10_000,
+            promotion_warm_threshold: 2,
+            promotion_hot_threshold: 3,
+            promotion_fallback_samples: 2,
+            ..promo
+        };
+        assert_eq!(
+            p.lines(&hot_page)[5],
+            "natemu: translation: tier0 (promotion hot-page, interval 10000 us, warm 2, hot 3, fallback 2)"
         );
         assert_ne!(p.supported() & 1 << index("flagm"), 0);
     }
