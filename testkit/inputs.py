@@ -261,14 +261,17 @@ def _in_container(name: str, recipe: pathlib.Path, work: pathlib.Path, memory: s
         repin = [f for f in ('packages.txt', 'debs.sha256', 'sources.sha256') if (work / f).is_file()]
         tree = work / 'repin'
         repin += sorted(f'repin/{p.relative_to(tree).as_posix()}' for p in tree.rglob('*') if p.is_file()) if tree.is_dir() else []
+        # a recipe that found its pins copies them to /work as well: only what its pins lack is new
+        pins = pins_to or recipe
+        repin = [f for f in repin if not (p := pins / f.removeprefix('repin/')).is_file() or p.read_bytes() != (work / f).read_bytes()]
         if repin:                    # re-pinning: keep the new pins before the failed entry is deleted
             keep = paths.state_dir() / 'repin' / name; keep.mkdir(parents=True, exist_ok=True)
             for f in repin:
                 dest = keep / f.removeprefix('repin/'); dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(work / f, dest)
             shown = [f.removeprefix('repin/') for f in repin]
-            raise BuildFailure(name, f'no pins in {pins_to or recipe}: new ones written to {keep} ({", ".join(shown)}); check '
-                                     f'them, copy them into {pins_to or recipe} and build again')
+            raise BuildFailure(name, f'no pins in {pins}: new ones written to {keep} ({", ".join(shown)}); check '
+                                     f'them, copy them into {pins} and build again')
         if re.search(r'Failed to fetch|Could not resolve|Temporary failure resolving|Unable to connect|Unable to fetch', tail):
             raise resources.Unpreparable(name, tail)
         raise BuildFailure(name, tail)

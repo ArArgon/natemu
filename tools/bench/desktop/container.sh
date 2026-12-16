@@ -179,14 +179,16 @@ cp /boot/initrd.img-$KVER /work/initrd.img
 rm -rf /var/cache/apt/archives/*.deb /var/lib/apt/lists/* /build-packages.txt /boot/initrd.img-* /boot/vmlinuz-*
 
 # The root file system: this container's, without the container runtime's mounts and files, as an ext4 image (mke2fs -d
-# keeps owners, modes, hard links and extended attributes such as file capabilities).
-mkdir /work/root
-cp -ax / /work/root/
-rm -rf /work/root/work /work/root/recipe /work/root/.dockerenv
-for d in proc sys dev run tmp; do rm -rf "/work/root/$d"; mkdir -p "/work/root/$d"; done
-chmod 1777 /work/root/tmp
-cp /etc/hosts /etc/hostname /work/root/etc/
-python3 - /work/root /work/elves.list <<'EOF'
+# keeps owners, modes, hard links and extended attributes such as file capabilities). It is put together on the
+# container's own disk: /work can be a Mac's folder, whose file system takes names that differ only in case (the kernel's
+# xt_DSCP.ko.xz and xt_dscp.ko.xz) for one file.
+mkdir /.image-root
+find / -mindepth 1 -maxdepth 1 ! -name .image-root ! -name work ! -name recipe ! -name .dockerenv \
+  ! -name proc ! -name sys ! -name dev ! -name run ! -name tmp -exec cp -ax -t /.image-root {} +
+mkdir /.image-root/{proc,sys,dev,run,tmp}
+chmod 1777 /.image-root/tmp
+cp /etc/hosts /etc/hostname /.image-root/etc/
+python3 - /.image-root /work/elves.list <<'EOF'
 import os, sys
 root, out = sys.argv[1], sys.argv[2]
 names = []
@@ -198,8 +200,8 @@ for d, subs, files in os.walk(root):
             if h.read(4) == b'\x7fELF': names.append(os.path.relpath(p, root))
 open(out, 'w').write('\n'.join(sorted(names)) + '\n')
 EOF
-(cd /work/root && cpio -o -H newc --quiet < /work/elves.list) | zstd -q -T0 -10 -o /work/elves.cpio.zst
+(cd /.image-root && cpio -o -H newc --quiet < /work/elves.list) | zstd -q -T0 -10 -o /work/elves.cpio.zst
 rm /work/elves.list
-mke2fs -q -t ext4 -L desktop -E root_owner=0:0 -d /work/root /work/disk.raw ${DISK_GIB}G
-rm -rf /work/root
+mke2fs -q -t ext4 -L desktop -E root_owner=0:0 -d /.image-root /work/disk.raw ${DISK_GIB}G
+rm -rf /.image-root
 zstd -q -T0 -10 --rm /work/disk.raw -o /work/disk.raw.zst

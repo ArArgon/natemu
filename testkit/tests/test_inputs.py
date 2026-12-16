@@ -113,6 +113,22 @@ def test_container_build_timeout_is_a_build_failure(monkeypatch, tmp_path):
     assert ['container', 'kill'] in calls                 # the container is stopped, not only its client
 
 
+@pytest.mark.parametrize('pinned', ['a 1\n', 'a 0\n', None])
+def test_only_pins_the_recipe_lacks_are_reported_as_new(monkeypatch, tmp_path, pinned):
+    """A recipe copies its own pins to /work too: a build that fails after that says why, not `no pins`."""
+    monkeypatch.setattr(inputs.paths, 'state_dir', lambda: tmp_path / 'state')
+    monkeypatch.setattr(inputs.shutil, 'which', lambda n: '/usr/bin/true')
+    monkeypatch.setattr(inputs.subprocess, 'run', lambda *a, **k: subprocess.CompletedProcess(a, 1, '', "cp: cannot create 'x': File exists\n"))
+    recipe, work = tmp_path / 'r', tmp_path / 'w'
+    recipe.mkdir(); work.mkdir()
+    (work / 'packages.txt').write_text('a 1\n')
+    if pinned: (recipe / 'packages.txt').write_text(pinned)
+    with pytest.raises(BuildFailure) as e:
+        inputs._in_container('desktop', recipe, work)
+    if pinned == 'a 1\n': assert 'File exists' in str(e.value) and not (tmp_path / 'state').exists()
+    else: assert 'no pins' in str(e.value) and (tmp_path / 'state/repin/desktop/packages.txt').read_text() == 'a 1\n'
+
+
 def test_stress_ng_entry_has_binary_source_and_provenance(monkeypatch, tmp_path):
     monkeypatch.setenv('NATEMU_TEST_CACHE', str(tmp_path / 'c'))
     seen = []
