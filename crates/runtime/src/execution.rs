@@ -505,6 +505,7 @@ unsafe fn find_from(
                     cache::control().system_chained += chained as u64;
                     chained = true;
                 }
+                cache::control().guard_dead_stub = 0;
                 match unsafe { executed(s, i) } {
                     Some(block) => return Some((block, 0)),
                     None => continue,
@@ -704,12 +705,14 @@ unsafe fn find_from(
                                 return None;
                             }
                         }
+                        cache::control().guard_dead_stub = 0;
                         match unsafe { executed(s, instruction) } {
                             Some(block) => return Some((block, 0)),
                             None => continue,
                         }
                     }
                     ReuseOutcome::Ask(Reply::Fault(fault)) => {
+                        cache::control().guard_dead_stub = 0;
                         deliver(s, Event::Exception(fault));
                         continue;
                     }
@@ -721,6 +724,7 @@ unsafe fn find_from(
                 || s.cpu.rflags & RFLAGS_RF != 0
                 || s.cpu.rflags & RFLAGS_IF == 0 && events::held(s))
         {
+            cache::control().guard_dead_stub = 0;
             system(
                 s,
                 System {
@@ -2366,13 +2370,16 @@ unsafe fn miss_fast(frame_ptr: *mut NativeFrame) {
         if let Some(b) = current {
             let i = cache::system_of(b);
             if sys_fast_kind(&i) {
+                cache::control().guard_dead_stub = 0;
                 unsafe { sys_commit(s, frame, rip, i, None, None) };
             } else if frame_sys_kind(&i) {
                 match unsafe { try_frame_sys(frame_ptr, s, rip, b, 0, None, s.generation) } {
                     FrameSysResult::Enter(entry, ac) => {
+                        cache::control().guard_dead_stub = 0;
                         unsafe { resume_exception(frame_ptr, entry, BLOCK_SPSR | (*frame_ptr).nzcv, ac) }
                     }
                     FrameSysResult::Fallback(next_rip) => {
+                        cache::control().guard_dead_stub = 0;
                         unsafe { fallback_after_frame_commit(frame_ptr, next_rip, None, s.generation) }
                     }
                     FrameSysResult::Declined => {}
@@ -2406,14 +2413,17 @@ unsafe fn miss_fast(frame_ptr: *mut NativeFrame) {
                 cache::sys_current_note(rip, context, target, target_walked & cache::WALK_GLOBAL != 0, s.generation);
             }
             if sys_fast_kind(&i) {
+                cache::control().guard_dead_stub = 0;
                 cache::control().page_hits += used_hits;
                 unsafe { sys_commit(s, frame, rip, i, None, None) };
             } else {
                 match unsafe { try_frame_sys(frame_ptr, s, rip, target, used_hits, None, s.generation) } {
                     FrameSysResult::Enter(entry, ac) => {
+                        cache::control().guard_dead_stub = 0;
                         unsafe { resume_exception(frame_ptr, entry, BLOCK_SPSR | (*frame_ptr).nzcv, ac) }
                     }
                     FrameSysResult::Fallback(next_rip) => {
+                        cache::control().guard_dead_stub = 0;
                         unsafe { fallback_after_frame_commit(frame_ptr, next_rip, None, s.generation) }
                     }
                     FrameSysResult::Declined => {}
@@ -5545,6 +5555,7 @@ fn io_checkpoint(s: &mut State) {
 /// can re-dispatch or step.
 #[inline(never)]
 unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
+    cache::control().guard_dead_stub = 0;
     crate::perf::enter(crate::perf::ENTER);
     uncached_end(s);
     served(s);
@@ -5902,6 +5913,7 @@ pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u6
                 linker(frame, elr)
             }
             svc::MISS if head == miss => {
+                cache::control().guard_dead_stub = 0;
                 if cache::control().store_test_armed != 0 {
                     cache::store_test_missed(elr, &mut (*frame_ptr).x[0]);
                 }

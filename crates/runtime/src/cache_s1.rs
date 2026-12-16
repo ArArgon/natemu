@@ -269,6 +269,7 @@ pub fn plan_guard_forward_in(
         } else {
             dead.rip == live.rip
         })
+        && dead.source_gpa == live.source_gpa
         && dead.context == live.context
         && (live.spec == 0 || live.spec == dead.spec)
         && !live_dead;

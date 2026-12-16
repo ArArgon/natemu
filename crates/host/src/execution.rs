@@ -17490,6 +17490,31 @@ mod tests {
             plan_guard_forward_in(&dead_pic, dead_pic_stub, &dead_pic, false, false, false),
             ForwardPlan::Skip
         );
+        // 7b) Mismatched `source_gpa[0]` or `source_gpa[1]` -> CheckNotSuccessor (never direct-forward across GPAs!).
+        let mut live_pic_other_gpa0 = live_pic;
+        live_pic_other_gpa0.source_gpa[0] = 0x2b_0000;
+        assert_eq!(
+            plan_guard_forward_in(&dead_pic, dead_pic_stub, &live_pic_other_gpa0, false, false, false),
+            ForwardPlan::CheckNotSuccessor
+        );
+        let mut live_pic_other_gpa1 = live_pic;
+        live_pic_other_gpa1.source_gpa[1] = 0x2b_0000;
+        assert_eq!(
+            plan_guard_forward_in(&dead_pic, dead_pic_stub, &live_pic_other_gpa1, false, false, false),
+            ForwardPlan::CheckNotSuccessor
+        );
+        let mut live_abs_other_gpa0 = live_abs;
+        live_abs_other_gpa0.source_gpa[0] = 0x2b_0000;
+        assert_eq!(
+            plan_guard_forward_in(&dead_abs, dead_abs_stub, &live_abs_other_gpa0, false, false, false),
+            ForwardPlan::CheckNotSuccessor
+        );
+        let mut live_abs_other_gpa1 = live_abs;
+        live_abs_other_gpa1.source_gpa[1] = 0x2b_0000;
+        assert_eq!(
+            plan_guard_forward_in(&dead_abs, dead_abs_stub, &live_abs_other_gpa1, false, false, false),
+            ForwardPlan::CheckNotSuccessor
+        );
 
         // 8) Verify `check_stub_in` patches `b GUARD_MISS` at `stub + 60` (PIC) and `stub + 56` (ABS) to `b slot_at(k)`,
         //    and is idempotent on repeat calls.
