@@ -4214,13 +4214,10 @@ fn trivial_chain_step(source: &[u8], page_base: u64, off: u32) -> Option<u64> {
     None
 }
 
-/// Whether `target` equals `start_rip` or is reached from `start_rip` by following a cycle-free, bounded
-/// (`<= MAX_TRIVIAL_CHAIN_STEPS`) same-page chain of pure x86 NOPs and unconditional direct near `jmp`s
-/// (allowing the final `jmp` or `nop` to land off-page at `target`).
-fn trivial_chain_reaches(source: &[u8], page_base: u64, start_rip: u64, target: u64) -> bool {
-    if start_rip == target {
-        return true;
-    }
+/// Walks a cycle-free, bounded (`<= MAX_TRIVIAL_CHAIN_STEPS`) same-page chain of pure x86 NOPs and
+/// unconditional direct near `jmp`s starting at `start_rip`, invoking `visit(next_rip)` after each step;
+/// returns `true` immediately if `visit` returns `true`, else `false` when the chain stops or hits a cycle/bound.
+fn walk_trivial_chain(source: &[u8], page_base: u64, start_rip: u64, mut visit: impl FnMut(u64) -> bool) -> bool {
     let mut cur = start_rip;
     let mut visited = [0u32; MAX_TRIVIAL_CHAIN_STEPS];
     for step in 0..MAX_TRIVIAL_CHAIN_STEPS {
@@ -4236,7 +4233,7 @@ fn trivial_chain_reaches(source: &[u8], page_base: u64, start_rip: u64, target: 
         let Some(next) = trivial_chain_step(source, page_base, off) else {
             return false;
         };
-        if next == target {
+        if visit(next) {
             return true;
         }
         cur = next;
@@ -4244,29 +4241,22 @@ fn trivial_chain_reaches(source: &[u8], page_base: u64, start_rip: u64, target: 
     false
 }
 
+/// Whether `target` equals `start_rip` or is reached from `start_rip` by following a cycle-free, bounded
+/// (`<= MAX_TRIVIAL_CHAIN_STEPS`) same-page chain of pure x86 NOPs and unconditional direct near `jmp`s
+/// (allowing the final `jmp` or `nop` to land off-page at `target`).
+fn trivial_chain_reaches(source: &[u8], page_base: u64, start_rip: u64, target: u64) -> bool {
+    start_rip == target || walk_trivial_chain(source, page_base, start_rip, |next| next == target)
+}
+
 /// Appends every canonical (or page-end) RIP reachable from `start_rip` along a cycle-free, bounded
 /// same-page trivial `nop` / direct-`jmp` chain to `out`.
 pub(super) fn push_trivial_chain_targets(source: &[u8], page_base: u64, start_rip: u64, out: &mut Vec<u64>) {
-    let mut cur = start_rip;
-    let mut visited = [0u32; MAX_TRIVIAL_CHAIN_STEPS];
-    for step in 0..MAX_TRIVIAL_CHAIN_STEPS {
-        let rel = cur.wrapping_sub(page_base);
-        if rel >= source.len() as u64 {
-            return;
-        }
-        let off = rel as u32;
-        if visited[..step].contains(&off) {
-            return;
-        }
-        visited[step] = off;
-        let Some(next) = trivial_chain_step(source, page_base, off) else {
-            return;
-        };
+    walk_trivial_chain(source, page_base, start_rip, |next| {
         if canonical(next) || next == page_base.wrapping_add(4096) {
             out.push(next);
         }
-        cur = next;
-    }
+        false
+    });
 }
 
 /// Legacy prefixes including LOCK (and REX bytes, [`crate::system::opcode_at`]), then cmpxchg (0f b0/b1) or cmpxchg8b/16b (0f c7 /1).

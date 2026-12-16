@@ -6,7 +6,7 @@ runtime compatibility).
 Writes DIR/promotion.json and DIR/results.json; exit status 1 on any failure.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-from testkit import program_harness  # noqa: E402
+from testkit import launch as tk_launch, program_harness  # noqa: E402
 from testkit.launchfile import LaunchFile  # noqa: E402
 import testkit.results as tkr  # noqa: E402
 import argparse, json, struct
@@ -2268,19 +2268,23 @@ def _run_region_b1_irred_and_split(a, host, runtime):
 
 
 def _run_region_rf_sti_shadow(a, host, runtime):
-    """Fix 1 regression test:
+    """Fix 1 + [B-RF-STEP]/[B-SHADOW-RESUME] regression test:
     - Phase 1: qualify `loop_rip` (`hot_pa + 1`) as a loop-header `REGION` (`stops[0]` at `PrivateAOffset`).
-    - Phase 2: 500x `#PF -> IRETQ (RFLAGS.RF=1, DR7=0)` returning directly to `loop_rip`: must NOT trigger a
-      `REQUEST_STEP` host-exit storm, must confirm `#PF` frame has `RF=1`, and must clear `RF` on exit (`INT 0x41`).
-    - Phase 3: 500x `STI` (`hot_pa`, falling straight into `loop_rip` with `sti_shadow=1`) under concurrent async
-      x2APIC IPIs (vector 0x50) from CPU 1 + 20x pending self-IPIs: must NOT trigger a `REQUEST_STEP` storm and
-      must NEVER deliver an IRQ at `loop_rip` before guest instruction 0 (`mov [rsi], r8`) executes."""
+    - Phase 2: `#PF -> IRETQ (RFLAGS.RF=1, DR7=0)` returning directly to `loop_rip` WITH concurrent async x2APIC IPIs
+      from CPU 1 (`IF=1`, `[rw_pa]=0` set in `#PF` before `IRETQ`): must NOT trigger a `REQUEST_STEP` storm, must
+      confirm `#PF` frame has `RF=1`, must clear `RF` on exit (`INT 0x41`), and must NEVER deliver an IRQ at `loop_rip`
+      before guest instruction 0 (`mov [rsi], r8`) executes.
+    - Phase 3: `STI` (`hot_pa`, falling straight into `loop_rip` with `sti_shadow=1`) under concurrent async x2APIC
+      IPIs from CPU 1 + pending self-IPIs: must NOT trigger a `REQUEST_STEP` storm and must NEVER deliver an IRQ at
+      `loop_rip` before guest instruction 0 executes.
+    - Also runs two stop-test sub-cases (`debug.translation.stop_at = "spurious"` and `"tail"`) directly exercising
+      `resume_interrupted` (`[B-SHADOW-RESUME]`) and `step_taken` (`[B-RF-STEP]`)."""
     hot_pa = 0x2a0000
     idt_pa = 0x2b1000
     pf_pa = 0x2b2000
     trap_pa = 0x2b2400
     irq_pa = 0x2b2800
-    state_pa = 0x2b3000  # +0: pf_count, +8: rf_leaked, +16: irq_count, +24: bad_shadow, +32: pf_had_rf
+    state_pa = 0x2b3000  # +0: pf_count, +8: rf_leaked, +16: irq_count, +24: bad_shadow, +32: pf_had_rf, +40: phase (2=RF, 3=STI), +48: bad_rf_clear
     sync_pa = 0x2b3800   # +0: phase flag (0=wait, 1=send IPIs, 2=stop), +8: cpu1 done
     kstack0_pa = 0x2b4000
     kstack1_pa = 0x2b5000
@@ -2304,7 +2308,8 @@ def _run_region_rf_sti_shadow(a, host, runtime):
     loop_rip = hot_pa + 1
 
     # #PF handler (vector 14: [rsp]=err, [rsp+8]=RIP, [rsp+16]=CS, [rsp+24]=RFLAGS).
-    # Verifies RF=1 is set in stacked RFLAGS, switches RSI to writable rw_pa, and IRETQs directly back to loop_rip.
+    # Verifies RF=1 is set in stacked RFLAGS, clears [rw_pa] to detect any premature IRQ delivery before insn 0
+    # executes on IRETQ(RF=1), switches RSI to writable rw_pa, and IRETQs directly back to loop_rip.
     pf_bytes = P.asm(f"""org {pf_pa:#x}
     push rax
     inc qword [{state_pa:#x}]
@@ -2313,6 +2318,7 @@ def _run_region_rf_sti_shadow(a, host, runtime):
     jz .no_rf
     inc qword [{state_pa + 32:#x}]
 .no_rf:
+    mov qword [{rw_pa:#x}], 0
     mov rsi, {rw_pa:#x}
     pop rax
     add rsp, 8
@@ -2329,8 +2335,10 @@ def _run_region_rf_sti_shadow(a, host, runtime):
     pop rax
     iretq
 """)
-    # Vector 0x50 IRQ handler: counts IRQs, checks that RIP == loop_rip never occurs with [rw_pa] == 0
-    # (which would mean delivery before guest instruction 0 executed under STI shadow), then sends x2APIC EOI.
+    # Vector 0x50 IRQ handler:
+    # - In Phase 3 (STI shadow): RIP == loop_rip with [rw_pa] == 0 is an STI shadow violation (`bad_shadow += 1`).
+    # - In Phase 2 (IRETQ RF=1): RIP == loop_rip with [rw_pa] == 0 is legal only with stacked RFLAGS.RF=1 preserved
+    #   (never prematurely cleared at stops[0]: if RF==0, `bad_rf_clear += 1`).
     irq_bytes = P.asm(f"""org {irq_pa:#x}
     push rax
     push rcx
@@ -2341,6 +2349,16 @@ def _run_region_rf_sti_shadow(a, host, runtime):
     jne .ok
     cmp qword [{rw_pa:#x}], 0
     jne .ok
+    cmp qword [{state_pa + 40:#x}], 3
+    je .sti_viol
+    cmp qword [{state_pa + 40:#x}], 2
+    jne .ok
+    mov rax, [rsp + 40]
+    test eax, 0x10000
+    jnz .ok
+    inc qword [{state_pa + 48:#x}]
+    jmp .ok
+.sti_viol:
     inc qword [{state_pa + 24:#x}]
 .ok:
     mov ecx, 0x80b
@@ -2359,17 +2377,12 @@ def _run_region_rf_sti_shadow(a, host, runtime):
     idt[0x50 * 16:0x50 * 16 + 16] = _make_idt_gate64(irq_pa)
     idtr_mem = (0xfff).to_bytes(2, 'little') + idt_pa.to_bytes(8, 'little')
     gdt_mem, gdtr_mem = _make_gdt64(gdt_pa)
+    ro_leaf = rw_pa | (P.LEAF & ~P.RW)
 
-    p1_iters = 25_000_000
-    p2_rounds = 500
-    p2_inner = 4
-    p3_rounds = 500
-    p3_inner = 400
-    p3b_rounds = 20
-    p3b_inner = 4
-
-    code0_va = P.SYS_CODE(0)
-    main0_bytes = P.asm(f"""org {code0_va:#x}
+    def _run_one(tag, p1_iters, p2_rounds, p2_inner, p3_rounds, p3_inner, p3b_rounds, p3b_inner,
+                 extra_sets=None, max_steps=None):
+        code0_va = P.SYS_CODE(0)
+        main0_bytes = P.asm(f"""org {code0_va:#x}
     mov rsp, {kstack0_pa + 0x1000:#x}
     lgdt [{gdtr_pa:#x}]
     lidt [{idtr_pa:#x}]
@@ -2392,9 +2405,13 @@ def _run_region_rf_sti_shadow(a, host, runtime):
     mov rbp, {loop_rip:#x}
     jmp rbp
 .p2:
-    ; Phase 2: 500x #PF -> IRETQ (RF=1, DR7=0) landing directly on loop_rip.
+    ; Phase 2: #PF -> IRETQ (RF=1, DR7=0) landing directly on loop_rip with concurrent async IPIs from CPU 1.
+    mov qword [{state_pa + 40:#x}], 2
+    mov qword [{sync_pa:#x}], 1
+    sti
     mov rbx, {p2_rounds}
 .p2_loop:
+    mov qword [{rw_pa:#x}], 1
     mov rsi, {ro_va:#x}
     mov rcx, {p2_inner}
     lea r14, [rel .p2_after]
@@ -2405,8 +2422,9 @@ def _run_region_rf_sti_shadow(a, host, runtime):
     dec rbx
     jnz .p2_loop
 
-    ; Phase 3a: 500x STI -> loop_rip under concurrent async IPIs from CPU 1.
-    mov qword [{sync_pa:#x}], 1
+    ; Phase 3a: STI -> loop_rip under concurrent async IPIs from CPU 1.
+    cli
+    mov qword [{state_pa + 40:#x}], 3
     mov rbx, {p3_rounds}
 .p3_loop:
     cli
@@ -2425,7 +2443,7 @@ def _run_region_rf_sti_shadow(a, host, runtime):
     cmp qword [{sync_pa + 8:#x}], 1
     jne .wait_c1
 
-    ; Phase 3b: 20x STI -> loop_rip with an already-pending self-IPI vector 0x50.
+    ; Phase 3b: STI -> loop_rip with an already-pending self-IPI vector 0x50.
     mov rbx, {p3b_rounds}
 .p3b_loop:
     cli
@@ -2449,12 +2467,13 @@ def _run_region_rf_sti_shadow(a, host, runtime):
     mov r11, [{state_pa + 16:#x}]
     mov r12, [{state_pa + 24:#x}]
     mov r13, [{state_pa + 32:#x}]
+    mov r15, [{state_pa + 48:#x}]
     hlt
 """)
-    halt0_rip = code0_va + len(main0_bytes)
+        halt0_rip = code0_va + len(main0_bytes)
 
-    code1_va = P.SYS_CODE(1)
-    main1_bytes = P.asm(f"""org {code1_va:#x}
+        code1_va = P.SYS_CODE(1)
+        main1_bytes = P.asm(f"""org {code1_va:#x}
     mov rsp, {kstack1_pa + 0x1000:#x}
     cli
     mov ecx, 0x1b
@@ -2485,66 +2504,83 @@ def _run_region_rf_sti_shadow(a, host, runtime):
     mov qword [{sync_pa + 8:#x}], 1
     hlt
 """)
-    halt1_rip = code1_va + len(main1_bytes)
+        halt1_rip = code1_va + len(main1_bytes)
 
-    ro_leaf = rw_pa | (P.LEAF & ~P.RW)
-    bodies = [
-        {'addr': f'{code0_va:#x}', 'code': main0_bytes.hex()},
-        {'addr': f'{code1_va:#x}', 'code': main1_bytes.hex()},
-        {'addr': f'{hot_pa:#x}', 'code': hot_bytes.hex()},
-        {'addr': f'{pf_pa:#x}', 'code': pf_bytes.hex()},
-        {'addr': f'{trap_pa:#x}', 'code': trap_bytes.hex()},
-        {'addr': f'{irq_pa:#x}', 'code': irq_bytes.hex()},
-    ]
-    mem = _sys_tables_all(2, {}, hi_overrides={ro_va: ro_leaf}) + [
-        {'addr': f'{idt_pa:#x}', 'data': bytes(idt).hex(), 'capture': False},
-        {'addr': f'{idtr_pa:#x}', 'data': idtr_mem.hex(), 'capture': False},
-        {'addr': f'{gdt_pa:#x}', 'data': gdt_mem.hex(), 'capture': False},
-        {'addr': f'{gdtr_pa:#x}', 'data': gdtr_mem.hex(), 'capture': False},
-        dict(P.zero(rw_pa, 0x1000), capture=False),
-        dict(P.zero(state_pa, 0x1000), capture=False),
-        dict(P.zero(kstack0_pa, 0x1000), capture=False),
-        dict(P.zero(kstack1_pa, 0x1000), capture=False),
-    ]
-    c0 = {**P.cpu(0, code0_va), 'cpl': 0, 'rflags': '0x2', 'cr3': P.SYS_T(0, 0)}
-    c1 = {**P.cpu(1, code1_va), 'cpl': 0, 'rflags': '0x2', 'cr3': P.SYS_T(1, 0)}
-    rc, out, err = s3.driver(
-        host, runtime, a.fexc, _machine_desc(bodies, mem, [c0, c1]), a.out / 'region-rf-sti-shadow',
-        ['--compile-deadline-ms', '30000'], timeout=60, shape=True, launch=a.launch,
-    )
-    if rc != 0 or not out:
-        return [f'region-rf-sti-shadow exit {rc}: {err.strip()[-500:]}']
-    c = out['cpus'][0]
-    c1_out = out['cpus'][1]
+        bodies = [
+            {'addr': f'{code0_va:#x}', 'code': main0_bytes.hex()},
+            {'addr': f'{code1_va:#x}', 'code': main1_bytes.hex()},
+            {'addr': f'{hot_pa:#x}', 'code': hot_bytes.hex()},
+            {'addr': f'{pf_pa:#x}', 'code': pf_bytes.hex()},
+            {'addr': f'{trap_pa:#x}', 'code': trap_bytes.hex()},
+            {'addr': f'{irq_pa:#x}', 'code': irq_bytes.hex()},
+        ]
+        mem = _sys_tables_all(2, {}, hi_overrides={ro_va: ro_leaf}) + [
+            {'addr': f'{idt_pa:#x}', 'data': bytes(idt).hex(), 'capture': False},
+            {'addr': f'{idtr_pa:#x}', 'data': idtr_mem.hex(), 'capture': False},
+            {'addr': f'{gdt_pa:#x}', 'data': gdt_mem.hex(), 'capture': False},
+            {'addr': f'{gdtr_pa:#x}', 'data': gdtr_mem.hex(), 'capture': False},
+            dict(P.zero(rw_pa, 0x1000), capture=False),
+            dict(P.zero(state_pa, 0x1000), capture=False),
+            dict(P.zero(kstack0_pa, 0x1000), capture=False),
+            dict(P.zero(kstack1_pa, 0x1000), capture=False),
+        ]
+        c0 = {**P.cpu(0, code0_va), 'cpl': 0, 'rflags': '0x2', 'cr3': P.SYS_T(0, 0)}
+        c1 = {**P.cpu(1, code1_va), 'cpl': 0, 'rflags': '0x2', 'cr3': P.SYS_T(1, 0)}
+        sets = tk_launch.sets(extra_sets) if extra_sets else ()
+        rc, out, err = s3.driver(
+            host, runtime, a.fexc, _machine_desc(bodies, mem, [c0, c1]), a.out / tag,
+            ['--compile-deadline-ms', '30000'], timeout=90, shape=True, launch=a.launch, sets=sets,
+        )
+        if rc != 0 or not out:
+            return [f'{tag} exit {rc}: {err.strip()[-500:]}']
+        c = out['cpus'][0]
+        c1_out = out['cpus'][1]
+        probs = []
+        if c['stop'] != 'resident' or 'halted' not in c.get('reason', '') or smp.num(c['rip']) != halt0_rip:
+            return [f"{tag} cpu0 stopped {c['stop']} {c['reason']} at {c['rip']} (want {halt0_rip:#x})"]
+        if c1_out['stop'] != 'resident' or 'halted' not in c1_out.get('reason', '') or smp.num(c1_out['rip']) != halt1_rip:
+            return [f"{tag} cpu1 stopped {c1_out['stop']} {c1_out['reason']} at {c1_out['rip']} (want {halt1_rip:#x})"]
+        g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
+        want_r8 = 1 + p1_iters + p2_rounds * p2_inner + p3_rounds * p3_inner + p3b_rounds * p3b_inner
+        if g['r8'] != want_r8:
+            probs.append(f"{tag}: r8 mismatch {g['r8']} (want {want_r8})")
+        if g['r9'] != p2_rounds or g['r13'] != p2_rounds:
+            probs.append(f"{tag}: #PF/RF mismatch pf_count={g['r9']} pf_had_rf={g['r13']} (want {p2_rounds})")
+        if g['r10'] != 0:
+            probs.append(f"{tag}: RFLAGS.RF leaked after REGION exit: rf_leaked={g['r10']}")
+        if g['r11'] < p3b_rounds:
+            probs.append(f"{tag}: expected irq_count >= {p3b_rounds}, got {g['r11']}")
+        if g['r12'] != 0:
+            probs.append(f"{tag}: STI shadow violated (IRQ delivered at loop_rip before insn 0): bad_shadow={g['r12']}")
+        if g['r15'] != 0:
+            probs.append(f"{tag}: RFLAGS.RF prematurely cleared at loop_rip before insn 0: bad_rf_clear={g['r15']}")
+        stats = c['stats']
+        if stats.get('region_compiles', 0) < 1 or stats.get('region_admission_failures', 0) != 0:
+            probs.append(f"{tag}: expected region_compiles >= 1 and region_admission_failures == 0: stats={stats}")
+        if max_steps is not None and stats.get('steps', 0) >= max_steps:
+            probs.append(f"{tag}: REQUEST_STEP storm regressed: steps={stats.get('steps')} (want < {max_steps})")
+        k1 = stats['k1']
+        if k1.get('block_at_oracle_mismatches', 0) != 0:
+            probs.append(f"{tag}: oracle_mismatches={k1.get('block_at_oracle_mismatches')}")
+        if c.get('links_check') != 'ok' or 'check_links ok' not in err:
+            probs.append(f"{tag}: links_check={c.get('links_check')} stderr_ok={'check_links ok' in err}")
+        return probs
+
     problems = []
-    if c['stop'] != 'resident' or 'halted' not in c.get('reason', '') or smp.num(c['rip']) != halt0_rip:
-        return [f"region-rf-sti-shadow cpu0 stopped {c['stop']} {c['reason']} at {c['rip']} (want {halt0_rip:#x})"]
-    if c1_out['stop'] != 'resident' or 'halted' not in c1_out.get('reason', '') or smp.num(c1_out['rip']) != halt1_rip:
-        return [f"region-rf-sti-shadow cpu1 stopped {c1_out['stop']} {c1_out['reason']} at {c1_out['rip']} (want {halt1_rip:#x})"]
-    g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
-    want_r8 = 1 + p1_iters + p2_rounds * p2_inner + p3_rounds * p3_inner + p3b_rounds * p3b_inner
-    if g['r8'] != want_r8:
-        problems.append(f"r8 mismatch {g['r8']} (want {want_r8})")
-    if g['r9'] != p2_rounds or g['r13'] != p2_rounds:
-        problems.append(f"#PF/RF mismatch pf_count={g['r9']} pf_had_rf={g['r13']} (want {p2_rounds})")
-    if g['r10'] != 0:
-        problems.append(f"RFLAGS.RF leaked after REGION exit: rf_leaked={g['r10']}")
-    if g['r11'] < p3b_rounds:
-        problems.append(f"expected irq_count >= {p3b_rounds}, got {g['r11']}")
-    if g['r12'] != 0:
-        problems.append(f"STI shadow violated (IRQ delivered at loop_rip before insn 0): bad_shadow={g['r12']}")
-    stats = c['stats']
-    if stats.get('region_compiles', 0) < 1 or stats.get('region_admission_failures', 0) != 0:
-        problems.append(f"expected region_compiles >= 1 and region_admission_failures == 0: stats={stats}")
-    # Before Fix 1, 500 IRETQ(RF=1) + 500 STI entries onto loop_rip forced >= 1000 REQUEST_STEP exits.
-    # After Fix 1, only the 20 pending-self-IPI STI shadows + rare doorbell-at-entry-shadow races step.
-    if stats.get('steps', 0) >= 250:
-        problems.append(f"REQUEST_STEP storm regressed: steps={stats.get('steps')} (want < 250 across 1000 RF+STI entries)")
-    k1 = stats['k1']
-    if k1.get('block_at_oracle_mismatches', 0) != 0:
-        problems.append(f"oracle_mismatches={k1.get('block_at_oracle_mismatches')}")
-    if c.get('links_check') != 'ok' or 'check_links ok' not in err:
-        problems.append(f"links_check={c.get('links_check')} stderr_ok={'check_links ok' in err}")
+    # Main run: 500x IRETQ(RF=1, DR7=0) + 500x STI onto loop_rip under concurrent async IPIs.
+    # Before Fix 1, this forced >= 1000 REQUEST_STEP exits; after Fix 1, steps stays well below 250.
+    problems += _run_one('region-rf-sti-shadow', 25_000_000, 500, 4, 500, 400, 20, 4, max_steps=250)
+    # Stop-test sub-runs exercising [B-SHADOW-RESUME] (STOP_TEST_SPURIOUS) and [B-RF-STEP] (STOP_TEST_TAIL).
+    fast_promo = {
+        'debug.translation.promotion_interval_us': 500,
+        'debug.translation.promotion_warm_threshold': 1,
+        'debug.translation.promotion_hot_threshold': 1,
+        'debug.translation.promotion_region_threshold': 1,
+    }
+    problems += _run_one('region-rf-sti-spurious', 2_000_000, 30, 4, 30, 40, 10, 4,
+                         extra_sets={**fast_promo, 'debug.translation.stop_at': 'spurious'})
+    problems += _run_one('region-rf-sti-tail', 50_000, 20, 4, 20, 20, 10, 4,
+                         extra_sets={**fast_promo, 'debug.translation.stop_at': 'tail'})
     return problems
 
 

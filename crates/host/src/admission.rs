@@ -1337,10 +1337,10 @@ fn admit_records(
                     structure::push_trivial_chain_targets(source, guest_base, t, &mut targets);
                 }
             }
-            if structure::canonical(end_rip) || g_end == 4096 {
-                targets.push(end_rip);
-            }
             if !is_call {
+                if structure::canonical(end_rip) || g_end == 4096 {
+                    targets.push(end_rip);
+                }
                 structure::push_trivial_chain_targets(source, guest_base, end_rip, &mut targets);
             }
         }

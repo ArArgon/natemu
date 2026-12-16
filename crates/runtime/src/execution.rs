@@ -857,12 +857,17 @@ fn region_needs_step(s: &State) -> bool {
 /// read from its `orr w0, w1, w0, lsl #8; sub w0, w0, #V`; not found: taken as a miss), or a denormal is pending for
 /// its check. The resident does not enter such a block with RF set ([`find_from`]).
 fn first_test_fires(block: &Block) -> bool {
-    if block.flags & (cache::STEP | cache::SYSTEM | cache::REGION) != 0 {
+    if block.flags & (cache::STEP | cache::SYSTEM) != 0 {
         return false;
     }
     let code = cache::code_of(block);
+    let entry_goff = if code.flags & cache::REGION != 0 {
+        (block.rip & 0xfff) as u32
+    } else {
+        0
+    };
     let word = |o: u32| unsafe { ((cache::block_code_va(code) + u64::from(o)) as *const u32).read() };
-    cache::sites(code).iter().filter(|x| x.guest_offset == 0).any(|x| match x.kind {
+    cache::sites(code).iter().filter(|x| x.guest_offset == entry_goff).any(|x| match x.kind {
         // SAFETY: the frame page is mapped EL1 read/write at FRAME_VA; the byte lies inside it.
         object::kind::DENORM => unsafe { (FRAME_VA as *const u8).add(frame::DE_PENDING as usize).read_volatile() != 0 },
         object::kind::X87GUESS => {
@@ -6197,6 +6202,75 @@ fn classify_entry(frame: &NativeFrame, b: &Block, elr: u64) -> Option<EntryClass
 fn entered_rip(frame: &NativeFrame, b: &Block, elr: u64) -> (u64, Option<usize>) {
     classify_entry(frame, b, elr).map_or((b.rip, None), |e| (e.rip, e.pic_word))
 }
+/// Native offset of `b`'s entry `RegionStop` (`stops[0]` at `PrivateAOffset` when `b` is a loop-header `REGION`).
+#[inline]
+fn region_entry_stop_offset(b: &Block) -> Option<u64> {
+    if b.flags & cache::REGION == 0 || b.flags & cache::TAIL_FLAG != 0 {
+        return None;
+    }
+    let entry_goff = (b.rip & 0xfff) as u32;
+    cache::region_stops(b)
+        .first()
+        .filter(|st| st.guest_offset == entry_goff)
+        .map(|st| u64::from(st.native_offset))
+}
+/// If `b` is a Variant C loop-header `REGION` entered under `sti_shadow` (`shadow_entry`) or `RFLAGS.RF`
+/// (`rf_entry_pc`) and interrupted in `[ENTRY_OFFSET..=stops[0].native_offset]` (where `cache::tail(b, true)`
+/// would patch `stops[0]` to `STOP_WORD` and trap before guest instruction 0 executes), banks canonical state
+/// at `b.rip`, clears `stepping`/`shadow_entry`/`rf_entry_pc`, restores `sti_shadow` if active, and steps 1
+/// instruction via `step_here` (never returning). Returns normally if the condition does not hold.
+unsafe fn try_step_region_entry_shadow(
+    s: &State,
+    frame: &NativeFrame,
+    b: &Block,
+    pc: u64,
+    elr: u64,
+    count_merged: bool,
+) {
+    let Some(stop_off) = region_entry_stop_offset(b) else {
+        return;
+    };
+    if pc != elr {
+        return;
+    }
+    let offset = cache::native_offset(b, pc);
+    if offset < u64::from(ENTRY_OFFSET) || offset > stop_off {
+        return;
+    }
+    let entry_va = cache::block_entry(b);
+    let had_sti_shadow = s.shadow_entry == entry_va;
+    let had_rf_entry = s.mid_string == 0
+        && s.cpu.rflags & RFLAGS_RF != 0
+        && cache::control().rf_entry_pc == entry_va;
+    if !had_sti_shadow && !had_rf_entry {
+        return;
+    }
+    let c = cache::control();
+    (c.stepping, c.step_left) = (0, 0);
+    step_ss(false);
+    c.rf_entry_pc = 0;
+    let mut s = *s;
+    if count_merged && s.stop_wanted != 0 {
+        s.merged += 1;
+    }
+    bank(&mut s.cpu, frame, frame.nzcv, true, s.fp_trap_flags != 0);
+    s.cpu.rip = b.rip;
+    s.shadow_entry = 0;
+    if had_sti_shadow {
+        s.sti_shadow = 1;
+    }
+    s.stop_wanted = 0;
+    taken(&mut s);
+    s.stops_entry += 1;
+    take_invalidations(&mut s);
+    match unsafe { step_here(&mut s) } {
+        Some(_) => unsafe {
+            try_enter(&mut s, None);
+            dispatch(&mut s)
+        },
+        None => unsafe { dispatch(&mut s) },
+    }
+}
 /// Resumes generated code at `elr` after an interrupt that asks nothing of it (a spurious INTID, a sample bell), from the
 /// captured frame. A stop still wanted is kept as [`resume`] keeps it: dispatcher and guard-stub boundaries stop at once
 /// (just as in `doorbell`, without counting `merged` since no IRQ was counted); otherwise the block at `probe_returns_to`
@@ -6212,6 +6286,7 @@ unsafe fn resume_interrupted(s: &State, frame: &NativeFrame, elr: u64, spsr: u64
         if pc == elr && in_stub(b, elr) {
             unsafe { resume_boundary(*s, frame, elr, entered_rip(frame, b, elr).0, false) }
         }
+        unsafe { try_step_region_entry_shadow(s, frame, b, pc, elr, false) };
         cache::control().rearms += 1;
         if b.flags & (cache::TAIL_FLAG | cache::STEP) == 0 {
             match cache::tail(b, true) {
@@ -6378,9 +6453,14 @@ unsafe fn step_taken(frame: &NativeFrame, elr: u64, spsr: u64) -> ! {
                 && cache::sites(b)
                     .iter()
                     .any(|s| s.guest_offset == 0 && u64::from(s.native_offset) >= cache::native_offset(b, elr));
+            let in_region_entry = prev_rf_pc == entry
+                && region_entry_stop_offset(b).is_some_and(|stop_off| {
+                    let off = cache::native_offset(b, elr);
+                    off >= u64::from(ENTRY_OFFSET) && off <= stop_off
+                });
             if in_pic_prologue {
                 cache::control().rf_entry_pc = elr;
-            } else if in_first_guest_insn {
+            } else if in_first_guest_insn || in_region_entry {
                 cache::control().rf_entry_pc = prev_rf_pc;
             }
         }
@@ -6698,49 +6778,8 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
         }
         unsafe { dispatch(&mut s) }
     }
+    unsafe { try_step_region_entry_shadow(&s, frame, b, pc, elr, ring == Ring::Irq) };
     let offset = cache::native_offset(b, pc);
-    // Variant C loop-header region entered under `sti_shadow` or `RFLAGS.RF`: `cache::tail(b, true)` patches
-    // `stops[0]` (`PrivateAOffset`) to `STOP_WORD`, which would stop before guest instruction 0 executes. At any
-    // word in `[ENTRY_OFFSET..=stops[0].native_offset]` (entry NOP + hoisted constant loads + entry stop), guest
-    // state is canonical at `b.rip`; bank and single-step one instruction via `step_here` (preserving `sti_shadow`
-    // if active, clearing `shadow_entry` and `rf_entry_pc` so progress is strictly bounded even if reached via a
-    // backedge on a later iteration).
-    let entry_stop_off = if b.flags & cache::REGION != 0 {
-        let entry_goff = (b.rip & 0xfff) as u32;
-        cache::region_stops(b)
-            .first()
-            .filter(|st| st.guest_offset == entry_goff)
-            .map(|st| u64::from(st.native_offset))
-    } else {
-        None
-    };
-    let entry_va = cache::block_entry(b);
-    let had_sti_shadow = s.shadow_entry == entry_va;
-    let had_rf_entry = s.mid_string == 0
-        && s.cpu.rflags & RFLAGS_RF != 0
-        && cache::control().rf_entry_pc == entry_va;
-    if entry_stop_off.is_some_and(|stop_off| {
-        (had_sti_shadow || had_rf_entry)
-            && pc == elr
-            && offset >= u64::from(ENTRY_OFFSET)
-            && offset <= stop_off
-    }) {
-        let mut s = at_once(s, b.rip);
-        s.shadow_entry = 0;
-        cache::control().rf_entry_pc = 0;
-        if had_sti_shadow {
-            s.sti_shadow = 1;
-        }
-        s.stops_entry += 1;
-        take_invalidations(&mut s);
-        match unsafe { step_here(&mut s) } {
-            Some(_) => unsafe {
-                try_enter(&mut s, None);
-                dispatch(&mut s)
-            },
-            None => unsafe { dispatch(&mut s) },
-        }
-    }
     // (A fallback step's stop is wanted already: its first doorbell's.)
     if ring != Ring::Step {
         want(&mut s, b.flags & cache::STEP != 0);
