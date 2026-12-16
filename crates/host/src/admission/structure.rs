@@ -3483,6 +3483,18 @@ impl Verifier<'_> {
         if let Some(disp) = self.dispatch {
             stop_forbidden[(disp / 4) as usize] = true;
         }
+        for (at, _) in self.computed_exits()? {
+            let idx = (at / 4) as usize;
+            if idx < nwords {
+                stop_forbidden[idx] = true;
+            }
+            if at >= 4 {
+                let prev = ((at - 4) / 4) as usize;
+                if prev < nwords {
+                    stop_forbidden[prev] = true;
+                }
+            }
+        }
         for lp in &self.links {
             let Some((_, svc_off)) = self.link_point(lp.offset) else {
                 return Err(format!("region link point at {:#x} malformed", lp.offset));
@@ -3632,15 +3644,29 @@ impl Verifier<'_> {
             if !reachable[idx] {
                 return Err(format!("region stop at {:#x} is unreachable", st.native_offset));
             }
-            // If a faulting access sits directly at a canonical RegionStop, its state must be canonical pre-instruction.
-            if let Ok(k) = self.c.accesses.binary_search_by_key(&st.native_offset, |s| s.native_offset) {
-                let acc = &self.c.accesses[k];
-                if acc.nzcv != object::NZCV_PSTATE || acc.cf_inverted != 1 {
+        }
+        // Any site (access, FMA, or stub) whose instruction starts at a canonical RegionStop must have canonical
+        // pre-instruction CF polarity (`cf_inverted == 1`), since `stop_at_region` unconditionally decodes PSTATE
+        // with `cf_inverted = true`; if a faulting access sits directly at the stop word, its NZCV must also be
+        // live in PSTATE (`NZCV_PSTATE`).
+        for s in self.c.accesses.iter().chain(self.c.fma).chain(self.c.stubs) {
+            if s.insn_native_offset % 4 == 0 {
+                let insn_idx = (s.insn_native_offset / 4) as usize;
+                if insn_idx < nwords && is_stop[insn_idx] && s.cf_inverted != 1 {
                     return Err(format!(
-                        "region stop at {:#x} on non-canonical access site",
-                        st.native_offset
+                        "region stop at {:#x} on non-canonical site (cf_inverted={})",
+                        s.insn_native_offset, s.cf_inverted
                     ));
                 }
+            }
+        }
+        for acc in self.c.accesses {
+            let idx = (acc.native_offset / 4) as usize;
+            if idx < nwords && is_stop[idx] && (acc.nzcv != object::NZCV_PSTATE || acc.cf_inverted != 1) {
+                return Err(format!(
+                    "region stop at {:#x} on non-canonical access site",
+                    acc.native_offset
+                ));
             }
         }
         // 3-color DFS + DP longest-path `<= 256` retired native words from every reachable word to a stop or sink.
@@ -6746,6 +6772,21 @@ mod tests {
         nzcv_page[..nzcv_code.len()].copy_from_slice(nzcv_code);
         let obj_nzcv = compile_region_obj(&nzcv_page, 0x10_0000, &["--simd-unmasked", "0x1"]).unwrap();
         check_both(&obj_nzcv, 0x10_0000, &nzcv_page, "simd_unmasked_nzcv_saved");
+
+        // 7. B1 closure: bottom-tested loop where entry `A` is a bare `jmp hdr` (0 hoisted constants, 0 body words)
+        //    falling straight into `hdr`. Must compile to `SETTING_REGION` and pass `admit_request` for both shapes.
+        let mut bt_page = vec![0x90u8; 4096];
+        // 0x00: jmp 0x06 (eb 04); 0x02: add rax, 1 (48 83 c0 01); 0x06: sub rcx, 1 (48 83 e9 01); jne 0x02 (75 f6); ret (c3)
+        let bt_code: &[u8] = &[0xeb, 0x04, 0x48, 0x83, 0xc0, 0x01, 0x48, 0x83, 0xe9, 0x01, 0x75, 0xf6, 0xc3];
+        bt_page[..bt_code.len()].copy_from_slice(bt_code);
+        let obj_bt = compile_region_obj(&bt_page, 0x10_0000, &[]).unwrap();
+        let h_bt: Header = super::super::record(&obj_bt, 0);
+        assert_ne!(h_bt.settings & object::SETTING_REGION, 0);
+        assert_eq!(h_bt.stops_count, 1);
+        let stop_bt: object::RegionStop = super::super::record(&obj_bt, h_bt.stops_offset as usize);
+        assert!(stop_bt.native_offset >= ENTRY_OFFSET + 4);
+        assert_eq!(stop_bt.guest_offset, 0x06);
+        check_both(&obj_bt, 0x10_0000, &bt_page, "bottom_tested_entry_jmp_fallthrough");
     }
 
     /// Stage 2 Slice 2 negative tamper tests: every forbidden tamper must fail admission with the right reason.
@@ -6892,6 +6933,65 @@ mod tests {
             m2[so2..so2 + 4].copy_from_slice(&disp_off.to_le_bytes());
             m2[so2 + 4..so2 + 8].copy_from_slice(&0x4du32.to_le_bytes());
             refuse(admit_rel(&m2, 0x10_0040, &rpage), "forbidden", "stop_on_dispatch_exit");
+
+            // B2 closure: RegionStop placed on a shared computed exit's `b dispatch` (`src`) AND its preceding
+            // `mov x0, xR` (`src - 4`) must be rejected by release `admit_request` (`shape = false`).
+            let rc = rh.code_offset as usize;
+            let comp_src = (ENTRY_OFFSET..rh.code_region_end)
+                .step_by(4)
+                .find(|&o| {
+                    o != disp_off
+                        && matches!(
+                            decode(u32::from_le_bytes(robj[rc + o as usize..][..4].try_into().unwrap()), o),
+                            Some(Insn::B(t)) if t == i64::from(disp_off)
+                        )
+                })
+                .expect("branch to shared dispatch_exit");
+            for (label, bad_off) in [
+                ("stop_on_shared_computed_exit_branch", comp_src),
+                ("stop_on_shared_computed_exit_mov", comp_src - 4),
+            ] {
+                let mut mc = super::super::with_pc_entries(&robj, |ps| {
+                    let pos = ps.partition_point(|p| p.native_offset <= bad_off);
+                    ps.insert(pos, PcEntry { native_offset: bad_off, guest_offset: 0x4d });
+                });
+                let hmc: Header = super::super::record(&mc, 0);
+                let soc = hmc.stops_offset as usize;
+                mc[soc..soc + 4].copy_from_slice(&bad_off.to_le_bytes());
+                mc[soc + 4..soc + 8].copy_from_slice(&0x4du32.to_le_bytes());
+                refuse(admit_rel(&mc, 0x10_0040, &rpage), "forbidden", label);
+            }
+        }
+
+        // B2 closure: RegionStop placed on an instruction start (`site.insn_native_offset`) whose multi-word
+        // `access` site (with 0 stubs) has `cf_inverted == 0` must be rejected by release `admit_request` (`shape = false`).
+        {
+            let mut lpage = vec![0x90u8; 4096];
+            // 0x00: mov rax, [rdi + 0x12345] (48 8b 87 45 23 01 00, 7 B -> multi-word address calc + ldr, 0 stubs)
+            // 0x07: sub rcx, 1 (48 83 e9 01, 4 B); 0x0b: jne 0x00 (75 f3, 2 B); 0x0d: ret (c3)
+            let lcode: &[u8] = &[0x48, 0x8b, 0x87, 0x45, 0x23, 0x01, 0x00, 0x48, 0x83, 0xe9, 0x01, 0x75, 0xf3, 0xc3];
+            lpage[..lcode.len()].copy_from_slice(lcode);
+            let lobj = compile_region_obj(&lpage, 0x10_0000, &[]).unwrap();
+            admit_rel(&lobj, 0x10_0000, &lpage).unwrap();
+            let lh: Header = super::super::record(&lobj, 0);
+            let lsites_off = lh.sites_offset as usize;
+            let lstops_off = lh.stops_offset as usize;
+            let lsites: Vec<Site> = (0..lh.sites_count as usize)
+                .map(|i| super::super::record(&lobj, lsites_off + i * size_of::<Site>()))
+                .collect();
+            let (acc_idx, acc_site) = lsites
+                .iter()
+                .enumerate()
+                .find(|(_, s)| !object::kind::is_stub_kind(s.kind) && s.kind != object::kind::FMA && s.native_offset > s.insn_native_offset)
+                .expect("multi-word load access site");
+            let mut ma = lobj.clone();
+            let mut bad_acc = *acc_site;
+            bad_acc.cf_inverted = 0;
+            let raw_acc = unsafe { std::slice::from_raw_parts((&raw const bad_acc).cast::<u8>(), size_of::<Site>()) };
+            ma[lsites_off + acc_idx * size_of::<Site>()..][..size_of::<Site>()].copy_from_slice(raw_acc);
+            ma[lstops_off..lstops_off + 4].copy_from_slice(&acc_site.insn_native_offset.to_le_bytes());
+            ma[lstops_off + 4..lstops_off + 8].copy_from_slice(&acc_site.guest_offset.to_le_bytes());
+            refuse(admit_rel(&ma, 0x10_0000, &lpage), "non-canonical", "stop_on_multiword_access_cf_not_inverted");
         }
 
         // 3. Duplicate SPLIT probe return offsets: find two probing SPLIT stubs and point the 2nd's `adr x0` at the 1st's return.
@@ -6965,6 +7065,17 @@ mod tests {
             let mut m3 = nobj.clone();
             m3[ncode + mid as usize..][..4].copy_from_slice(&MRS_PRE_NZCV.to_le_bytes());
             refuse(admit_rel(&m3, 0x10_0000, &nzcv_page), "stale overwrite", "stale_second_mrs_x25");
+            // 4d. B2 closure: RegionStop placed on `saved_site.insn_native_offset` (standalone `SIMD` stub, 0 accesses)
+            //     when `saved_site.cf_inverted == 0` -> refused by release `admit_request` (`shape = false`)!
+            let mut m4 = nobj.clone();
+            let mut s4 = *saved_site;
+            s4.cf_inverted = 0;
+            let raw4 = unsafe { std::slice::from_raw_parts((&raw const s4).cast::<u8>(), size_of::<Site>()) };
+            m4[nsites_off + idx * size_of::<Site>()..][..size_of::<Site>()].copy_from_slice(raw4);
+            let nstops_off = nh.stops_offset as usize;
+            m4[nstops_off..nstops_off + 4].copy_from_slice(&saved_site.insn_native_offset.to_le_bytes());
+            m4[nstops_off + 4..nstops_off + 8].copy_from_slice(&saved_site.guest_offset.to_le_bytes());
+            refuse(admit_rel(&m4, 0x10_0000, &nzcv_page), "non-canonical", "stop_on_stub_insn_start_cf_not_inverted");
         }
 
         // 5. Out-of-`[lo, hi)` `Site` and `RegionStop` guest offset.

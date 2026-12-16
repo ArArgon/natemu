@@ -1451,6 +1451,21 @@ def _run_region_hot_page_qual(a, host, runtime):
 .next:
     dec rcx
     jnz .loop
+    ; B1 closure: call a bottom-tested loop on the already-promoted hot page whose entry `A` is a bare
+    ; `jmp .bt_hdr` (0 hoisted constants, 0 body words) falling straight into `.bt_hdr`.
+    xor r10d, r10d
+    mov rcx, 100
+    call .bt_entry
+    jmp .done
+.bt_entry:
+    jmp .bt_hdr
+.bt_body:
+    inc r10
+.bt_hdr:
+    dec rcx
+    jnz .bt_body
+    ret
+.done:
     cpuid
 """)
     assert len(prog) <= 0x1000
@@ -1476,8 +1491,10 @@ def _run_region_hot_page_qual(a, host, runtime):
         return [f"region-hot-page-qual stopped {c['stop']} {c['reason']} at {c['rip']} (want {end_rip:#x})"]
     g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
     want_r9 = (iters // 2) ** 2 + iters * (iters // 2 + 1)
-    if g['r8'] != iters or g['r9'] != want_r9:
-        problems.append(f"checksum mismatch r8={g['r8']:#x} r9={g['r9']:#x} want r8={iters:#x} r9={want_r9:#x}")
+    if g['r8'] != iters or g['r9'] != want_r9 or g['r10'] != 99:
+        problems.append(
+            f"checksum mismatch r8={g['r8']:#x} r9={g['r9']:#x} r10={g['r10']} want r8={iters:#x} r9={want_r9:#x} r10=99"
+        )
     stats = c['stats']
     k1 = stats['k1']
     promo = k1.get('promotion') or {}
@@ -1488,10 +1505,10 @@ def _run_region_hot_page_qual(a, host, runtime):
         problems.append(f"expected warm_pages >= 1 and fallback_stops >= 1: {promo}")
     if promo.get('turnover_attempts', 0) != 1 or promo.get('turnover_committed', 0) != 1:
         problems.append(f"expected exactly 1 turnover (zero double-turnover / zero re-turnover): {promo}")
-    if stats.get('region_compiles', 0) < 1 or stats.get('region_admission_failures', 0) != 0:
-        problems.append(f"expected region_compiles >= 1 and region_admission_failures == 0: stats={stats}")
-    if k1.get('region_blocks', 0) < 1:
-        problems.append(f"expected k1.region_blocks >= 1: k1={k1}")
+    if stats.get('region_compiles', 0) < 2 or stats.get('region_admission_failures', 0) != 0:
+        problems.append(f"expected region_compiles >= 2 and region_admission_failures == 0: stats={stats}")
+    if k1.get('region_blocks', 0) < 2:
+        problems.append(f"expected k1.region_blocks >= 2: k1={k1}")
     reg_lines = _parse_region_lines(err)
     if not reg_lines or reg_lines[0]['compiles'] < 1 or reg_lines[0]['admission_failures'] != 0:
         problems.append(f"expected natemu-region stderr line with compiles >= 1: {reg_lines}")

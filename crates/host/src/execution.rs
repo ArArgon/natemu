@@ -6456,6 +6456,50 @@ impl Compiler {
             arg(body, fmt_dec(&mut dec, n));
         }
         body.extend_from_slice(&self.feature_args);
+        self.write_common_body_suffix(body, bytes);
+    }
+    /// Stage 2 Variant C region request body: `--profile slice1 --rip <rip> --region [--region-cuts ...]`, feature
+    /// overrides (without `--ext-conds`), gating flags, and the 4096-byte page snapshot.
+    fn write_region_body_into(&self, body: &mut Vec<u8>, page: &[u8], rip: u64, cuts: &[u16]) {
+        debug_assert!(!self.bits32, "Stage 2 Variant C regions are 64-bit only");
+        body.clear();
+        body.extend([0; 4]);
+        let arg = |body: &mut Vec<u8>, a: &[u8]| {
+            body.extend_from_slice(a);
+            body.push(0);
+        };
+        let mut rip_buf = [0u8; 20];
+        for a in [
+            &b"--profile"[..],
+            b"slice1",
+            b"--rip",
+            fmt_hex(&mut rip_buf, rip),
+            b"--region",
+        ] {
+            arg(body, a);
+        }
+        if !cuts.is_empty() {
+            arg(body, b"--region-cuts");
+            let mut dec = [0u8; 12];
+            for (i, &c) in cuts.iter().enumerate() {
+                if i != 0 {
+                    body.push(b',');
+                }
+                body.extend_from_slice(fmt_dec(&mut dec, u32::from(c)));
+            }
+            body.push(0);
+        }
+        let feature_only = &self.feature_args[..self.feature_args.len() - TRANSLATION_ARGS.len()];
+        body.extend_from_slice(feature_only);
+        self.write_common_body_suffix(body, page);
+    }
+    /// Common `fexc` CLI flag suffix, argument-length header, and raw guest payload shared by single-block
+    /// (`write_body_into`) and Stage 2 Variant C region (`write_region_body_into`) requests so flags cannot drift.
+    fn write_common_body_suffix(&self, body: &mut Vec<u8>, payload: &[u8]) {
+        let arg = |body: &mut Vec<u8>, a: &[u8]| {
+            body.extend_from_slice(a);
+            body.push(0);
+        };
         if self.push_run {
             arg(body, b"--push-run");
         }
@@ -6507,98 +6551,12 @@ impl Compiler {
             arg(body, b"--x87-guess");
             arg(body, fmt_hex(&mut hex, self.x87_guess));
         }
-        for (on, a) in [(self.cpl0, &b"--cpl0"[..]), (self.tsc, b"--tsc"), (self.bulk, b"--bulk"), (!self.inline_gather, b"--no-inline-gather"), (self.bits32 && self.fp_trap_flags, b"--fp-trap-flags"), (!self.inline_string, b"--string-svc")] {
-            if on {
-                arg(body, a);
-            }
-        }
-        let n = (body.len() - 4) as u32;
-        body[..4].copy_from_slice(&n.to_le_bytes());
-        body.extend_from_slice(bytes);
-    }
-    /// Stage 2 Variant C region request body: `--profile slice1 --rip <rip> --region [--region-cuts ...]`, feature
-    /// overrides (without `--ext-conds`), gating flags, and the 4096-byte page snapshot.
-    fn write_region_body_into(&self, body: &mut Vec<u8>, page: &[u8], rip: u64, cuts: &[u16]) {
-        body.clear();
-        body.extend([0; 4]);
-        let arg = |body: &mut Vec<u8>, a: &[u8]| {
-            body.extend_from_slice(a);
-            body.push(0);
-        };
-        let mut rip_buf = [0u8; 20];
-        for a in [
-            &b"--profile"[..],
-            b"slice1",
-            b"--rip",
-            fmt_hex(&mut rip_buf, rip),
-            b"--region",
-        ] {
-            arg(body, a);
-        }
-        if !cuts.is_empty() {
-            arg(body, b"--region-cuts");
-            let mut dec = [0u8; 12];
-            for (i, &c) in cuts.iter().enumerate() {
-                if i != 0 {
-                    body.push(b',');
-                }
-                body.extend_from_slice(fmt_dec(&mut dec, u32::from(c)));
-            }
-            body.push(0);
-        }
-        let feature_only = &self.feature_args[..self.feature_args.len() - TRANSLATION_ARGS.len()];
-        body.extend_from_slice(feature_only);
-        if self.push_run {
-            arg(body, b"--push-run");
-        }
-        arg(body, b"--narrow-cmp");
-        for (on, a) in [
-            (self.sse_gated, &b"--sse-gated"[..]),
-            (self.avx_gated, b"--avx-gated"),
-            (self.alignment_gated, b"--alignment-gated"),
-        ] {
-            if on {
-                arg(body, a);
-            }
-        }
-        if self.x87.is_empty() {
-            let x = self.x87_fast;
-            if x.x87_gated {
-                arg(body, b"--x87-gated");
-            }
-            if x.wait_gated {
-                arg(body, b"--wait-gated");
-            }
-            let mut hex = [0u8; 20];
-            if x.fpcr != 0 {
-                arg(body, b"--x87-fpcr");
-                arg(body, fmt_hex(&mut hex, x.fpcr));
-            }
-            for (name, unmasked) in [(&b"--simd-unmasked"[..], x.simd_unmasked), (b"--x87-unmasked", x.x87_unmasked)] {
-                if unmasked != 0 {
-                    arg(body, name);
-                    arg(body, fmt_hex(&mut hex, unmasked));
-                }
-            }
-            if x.daz {
-                arg(body, b"--daz");
-            }
-            if x.ftz {
-                arg(body, b"--ftz");
-            }
-            if x.accurate {
-                arg(body, b"--accurate");
-            }
-        } else {
-            for a in &self.x87 {
-                arg(body, a.as_bytes());
-            }
-        }
         for (on, a) in [
             (self.cpl0, &b"--cpl0"[..]),
             (self.tsc, b"--tsc"),
             (self.bulk, b"--bulk"),
             (!self.inline_gather, b"--no-inline-gather"),
+            (self.bits32 && self.fp_trap_flags, b"--fp-trap-flags"),
             (!self.inline_string, b"--string-svc"),
         ] {
             if on {
@@ -6607,7 +6565,7 @@ impl Compiler {
         }
         let n = (body.len() - 4) as u32;
         body[..4].copy_from_slice(&n.to_le_bytes());
-        body.extend_from_slice(page);
+        body.extend_from_slice(payload);
     }
     /// Compiles and admits one 64-bit Stage 2 Variant C single-page region directly from the 4096-byte page snapshot
     /// `page` (skipping `answers`, `disk`, and template publication). Returns `Ok(None)` when `fexc` declines (or on

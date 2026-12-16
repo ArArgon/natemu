@@ -282,9 +282,12 @@ class FexcRegionVariantC(unittest.TestCase):
             self.assertGreater(stop_native, 4)
             self.assertEqual(stop_guest, 0x10)
 
-            # A has no incoming internal edge -> +4 must NOT be a NOP (0xd503201f).
+            # Stage 2 Variant C (B1/S1): +4 entry NOP is always emitted in region mode, and every canonical stop
+            # emits an unconditional NOP at `stop_native >= 8` (> ENTRY_OFFSET).
             w = words_in(d['code']['hex'], d['code']['layout']['code_region_end'])
-            self.assertNotEqual(w[1], 0xd503201f)
+            self.assertEqual(w[1], 0xd503201f)
+            self.assertGreaterEqual(stop_native, 8)
+            self.assertEqual(w[stop_native // 4], 0xd503201f)
 
             # Verify SEG_SS on RSP/RBP loads and MMIO records attached via FexcGuestBase().
             by_goff = {s['guest_offset']: s for s in d['sites'] if s['kind'] == 'load'}
@@ -443,6 +446,29 @@ class FexcRegionVariantC(unittest.TestCase):
             self.assertEqual(d.get('status'), 'declined', (name, d))
             self.assertEqual(d.get('reason'), want_reason, (name, d))
             self.assertIsNone(obj_bytes, name)
+
+    def test_bottom_tested_loop_entry_jmp_fallthrough(self):
+        # B1 closure: entry `A` is a bare `jmp hdr` (0 hoisted constants, 0 body words) falling straight into
+        # loop header `hdr` (Block 1 in IR order). With unconditional `+4` entry NOP and unconditional stop NOP,
+        # `hdr` binds at `StopOff >= 8` (> ENTRY_OFFSET) and compiles cleanly without `invalid_stop_layout`.
+        # 0x00 (A):    eb 04        jmp 0x06
+        # 0x02 (body): 48 83 c0 01  add rax, 1
+        # 0x06 (hdr):  48 83 e9 01  sub rcx, 1
+        # 0x0a:        75 f6        jne 0x02
+        # 0x0c:        c3           ret
+        code = bytes.fromhex('eb044883c0014883e90175f6c3')
+        d, rc, obj_bytes = run_region_bytes(code, 0x100000)
+        self.assertEqual(rc, 0, d)
+        self.assertEqual(d.get('status'), 'ok', d)
+        self.assertIsNotNone(obj_bytes)
+        w = words_in(d['code']['hex'], d['code']['layout']['code_region_end'])
+        self.assertEqual(w[1], 0xd503201f)
+        stops = d['region']['stops']
+        self.assertEqual(len(stops), 1)
+        stop_off = stops[0]['native_offset']
+        self.assertGreaterEqual(stop_off, 8)
+        self.assertEqual(stops[0]['guest_offset'], 0x06)
+        self.assertEqual(w[stop_off // 4], 0xd503201f)
 
 
 if __name__ == '__main__':
