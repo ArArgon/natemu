@@ -2596,7 +2596,9 @@ impl<'a> Verifier<'a> {
             }
             for &(src, t) in &self.branches {
                 let idx = (t / 4) as usize;
-                if idx < n && t <= src {
+                // Only clear at actual backward branch instructions (`b` / `b.cond` / `cbz` / `tbz`), not
+                // `Insn::ProbeBranch` return edges from out-of-line `SPLIT` stubs back into the middle of a block.
+                if idx < n && t <= src && matches!(self.insn(src), Some(Insn::B(_) | Insn::Cond(_))) {
                     clear_at[idx] = true;
                 }
             }
@@ -2745,6 +2747,12 @@ impl<'a> Verifier<'a> {
                     let no_fallthrough = matches!(insn.get(o), Some(0xeb | 0xe9 | 0xe8 | 0xc2 | 0xc3));
                     direct == Some(dest) || (dest == end && !no_fallthrough)
                 };
+                let direct_jmp_to = |g: u32, dest: u64| -> bool {
+                    let insn = self.guest_insn(g);
+                    let end = self.c.address(u64::from(g) + insn.len() as u64);
+                    let (o, _) = crate::system::opcode_at(insn);
+                    matches!(insn.get(o), Some(0xeb | 0xe9)) && super::branch_target(insn, end) == Some(dest)
+                };
                 let pcs_at = |off: u32| -> &[PcEntry] {
                     let lo = self.c.pcs.partition_point(|p| p.native_offset < off);
                     let hi = self.c.pcs.partition_point(|p| p.native_offset <= off);
@@ -2784,7 +2792,7 @@ impl<'a> Verifier<'a> {
                                 && g_exit >= self.c.span_lo
                                 && g_exit < span_hi
                                 && valid_guest_step(g, self.c.address(u64::from(g_exit)))
-                                && valid_guest_step(g_exit, target)
+                                && direct_jmp_to(g_exit, target)
                         });
                     if !direct_ok && !two_hop_ok {
                         let insn = self.guest_insn(g);
@@ -6876,6 +6884,34 @@ mod tests {
             .count();
         assert_eq!(stack_stubs, 1, "forward diamond should carry rsp alignment and emit only 1 STACK stub");
         check_both(&obj_align, 0x10_0000, &align_page, "forward_carried_stack_alignment");
+
+        // 11. B3 closure: single `STACK` check propagates across a probing `SPLIT` store (`Insn::ProbeBranch` return
+        //     edge in `self.branches` must NOT clear alignment mid-block!) and through a forward diamond + join.
+        let mut probe_align_page = vec![0x90u8; 4096];
+        let probe_align_code: &[u8] = &[
+            0x48, 0x89, 0x44, 0x24, 0x08, // 0x00: mov [rsp+8], rax (1st STACK stub -> rsp aligned)
+            0x48, 0x89, 0x1f, // 0x05: mov [rdi], rbx (probing SPLIT store -> ProbeBranch returns here!)
+            0x48, 0x85, 0xf6, // 0x08: test rsi, rsi
+            0x74, 0x07, // 0x0b: je 0x14
+            0x48, 0x89, 0x4c, 0x24, 0x10, // 0x0d: mov [rsp+16], rcx (carried across ProbeBranch!)
+            0xeb, 0x05, // 0x12: jmp 0x19
+            0x48, 0x89, 0x54, 0x24, 0x18, // 0x14: mov [rsp+24], rdx (carried across ProbeBranch + forward branch!)
+            0x4c, 0x89, 0x44, 0x24, 0x20, // 0x19: mov [rsp+32], r8 (join: carried from both arms!)
+            0x49, 0x83, 0xe9, 0x01, // 0x1e: sub r9, 1
+            0x75, 0xdc, // 0x22: jne 0x00
+            0xc3, // 0x24: ret
+        ];
+        probe_align_page[..probe_align_code.len()].copy_from_slice(probe_align_code);
+        let obj_pa = compile_region_obj(&probe_align_page, 0x10_0000, &["--push-run"]).unwrap();
+        let pah: Header = super::super::record(&obj_pa, 0);
+        let pa_sites: Vec<Site> = (0..pah.sites_count as usize)
+            .map(|i| super::super::record::<Site>(&obj_pa, pah.sites_offset as usize + i * size_of::<Site>()))
+            .collect();
+        let pa_stack = pa_sites.iter().filter(|s| s.kind == object::kind::STACK).count();
+        let pa_split = pa_sites.iter().filter(|s| s.kind == object::kind::SPLIT).count();
+        assert_eq!(pa_stack, 1, "B3: rsp alignment must carry across probing SPLIT store and forward diamond (1 STACK stub)");
+        assert_eq!(pa_split, 1, "B3: expected 1 probing SPLIT stub in fixture");
+        check_both(&obj_pa, 0x10_0000, &probe_align_page, "forward_carried_alignment_across_probe_branch");
     }
 
     /// Stage 2 Slice 2 negative tamper tests: every forbidden tamper must fail admission with the right reason.
@@ -7438,6 +7474,126 @@ mod tests {
                 super::super::admit_mode(&sm, 0x10_0000, &spage, u64::MAX, true, false, false),
                 "stack alignment check",
                 "alignment_must_not_leak_across_region_stop",
+            );
+        }
+
+        // 11. B3 closure: unaligned modification of `rsp` (`sub rsp, 1`) on one arm of a forward diamond clears
+        //     alignment at the join, requiring a fresh 2nd `STACK` check; stripping that 2nd check must be refused!
+        {
+            let mut upage = vec![0x90u8; 4096];
+            let ucode: &[u8] = &[
+                0x48, 0x89, 0x44, 0x24, 0x08, // 0x00: mov [rsp+8], rax (1st STACK stub -> rsp aligned)
+                0x48, 0x85, 0xf6, // 0x05: test rsi, rsi
+                0x74, 0x06, // 0x08: je 0x10
+                0x48, 0x83, 0xec, 0x01, // 0x0a: sub rsp, 1 (clears rsp alignment on arm 1!)
+                0xeb, 0x05, // 0x0e: jmp 0x15
+                0x48, 0x89, 0x4c, 0x24, 0x10, // 0x10: mov [rsp+16], rcx (arm 2: still aligned, 0 extra check!)
+                0x48, 0x89, 0x54, 0x24, 0x18, // 0x15: mov [rsp+24], rdx (join: arm 1 unaligned -> 2nd STACK stub!)
+                0x49, 0x83, 0xe9, 0x01, // 0x1a: sub r9, 1
+                0x75, 0xe0, // 0x1e: jne 0x00
+                0xc3, // 0x20: ret
+            ];
+            upage[..ucode.len()].copy_from_slice(ucode);
+            let uobj = compile_region_obj(&upage, 0x10_0000, &["--push-run"]).unwrap();
+            super::super::admit_mode(&uobj, 0x10_0000, &upage, u64::MAX, true, false, false).unwrap();
+            let uh: Header = super::super::record(&uobj, 0);
+            let uc = uh.code_offset as usize;
+            let usites_off = uh.sites_offset as usize;
+            let usites: Vec<Site> = (0..uh.sites_count as usize)
+                .map(|i| super::super::record(&uobj, usites_off + i * size_of::<Site>()))
+                .collect();
+            let ustack_idxs: Vec<usize> = usites
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.kind == object::kind::STACK)
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(ustack_idxs.len(), 2, "B3: unaligned diamond arm must force a 2nd STACK stub at the join");
+            let join_stub_idx = *ustack_idxs
+                .iter()
+                .find(|&&i| usites[i].guest_offset == 0x15)
+                .expect("2nd STACK stub at join 0x15");
+            let join_stub = usites[join_stub_idx];
+            let cbnz_off = (ENTRY_OFFSET..uh.code_region_end)
+                .step_by(4)
+                .find(|&o| {
+                    let w = u32::from_le_bytes(uobj[uc + o as usize..][..4].try_into().unwrap());
+                    matches!(decode(w, o), Some(Insn::Cond(t)) if t == i64::from(join_stub.native_offset))
+                })
+                .expect("cbnz to join STACK stub");
+            let mut um = uobj.clone();
+            let nop_b = natemu_abi::execution::NOP.to_le_bytes();
+            let ustop0: object::RegionStop = super::super::record(&uobj, uh.stops_offset as usize);
+            let b_delta = (i64::from(ustop0.native_offset) - i64::from(join_stub.native_offset)) / 4;
+            let b_to_stop = 0x1400_0000u32 | ((b_delta as u32) & 0x03ff_ffff);
+            um[uc + (cbnz_off - 4) as usize..][..4].copy_from_slice(&nop_b);
+            um[uc + cbnz_off as usize..][..4].copy_from_slice(&nop_b);
+            um[uc + join_stub.native_offset as usize..][..4].copy_from_slice(&b_to_stop.to_le_bytes());
+            let kept: Vec<Site> = usites
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != join_stub_idx)
+                .map(|(_, &s)| s)
+                .collect();
+            let new_cnt = kept.len() as u32;
+            for (i, s) in kept.iter().enumerate() {
+                let raw = unsafe { std::slice::from_raw_parts((s as *const Site).cast::<u8>(), size_of::<Site>()) };
+                um[usites_off + i * size_of::<Site>()..][..size_of::<Site>()].copy_from_slice(raw);
+            }
+            um[std::mem::offset_of!(Header, sites_count)..][..4].copy_from_slice(&new_cnt.to_le_bytes());
+            refuse(
+                super::super::admit_mode(&um, 0x10_0000, &upage, u64::MAX, true, false, false),
+                "stack alignment check",
+                "unaligned_diamond_arm_join_requires_stack_check",
+            );
+        }
+
+        // 12. NB-D1 closure: two-hop exit skip through a NON-`jmp` side-effecting instruction (`0x0b: add rax, 1`
+        //     falling through to cut target `0x0f`) must be REFUSED even if a `PcEntry` for `0x0b` is placed at the
+        //     link point! Only unconditional direct `jmp` (`0xeb` / `0xe9`) may serve as the elided second hop.
+        {
+            let mut npage = vec![0x90u8; 4096];
+            let ncode: &[u8] = &[
+                0x48, 0x85, 0xff, // 0x00: test rdi, rdi
+                0x74, 0x06, // 0x03: je 0x0b
+                0x48, 0x83, 0xe9, 0x01, // 0x05: sub rcx, 1
+                0x75, 0xf5, // 0x09: jne 0x00 (0x0b - 0x0b = 0x00)
+                0x48, 0x83, 0xc0, 0x01, // 0x0b: add rax, 1 (cut at 0x0f -> falls through to literal exit 0x10_000f!)
+                0xc3, // 0x0f: ret (caller-cut so 0x0b exits via literal LinkPoint to 0x10_000f)
+            ];
+            npage[..ncode.len()].copy_from_slice(ncode);
+            let nobj = compile_region_obj(&npage, 0x10_0000, &["--region-cuts", "0xf"]).unwrap();
+            let nadm = admit_rel(&nobj, 0x10_0000, &npage).unwrap();
+            assert_eq!(nadm.links.len(), 1);
+            assert_eq!(nadm.links[0].target, 0x10_000f);
+            let lp_off = nadm.links[0].offset;
+            // Add `PcEntry { native_offset: lp_off, guest_offset: 0x0b }` and retarget `0x03: je 0x0b`'s branch
+            // straight to `lp_off` (skipping `0x0b: add rax, 1`!).
+            let mut nm = super::super::with_pc_entries(&nobj, |ps| {
+                let pos = ps.partition_point(|p| p.native_offset <= lp_off);
+                ps.insert(pos, PcEntry { native_offset: lp_off, guest_offset: 0x0b });
+            });
+            let nh: Header = super::super::record(&nm, 0);
+            let nc = nh.code_offset as usize;
+            let mut npcs = Vec::new();
+            object::pc_entries(&nm[nc..nc + nh.code_size as usize], nh.code_region_end, |p| npcs.push(p)).unwrap();
+            let pc_03 = npcs.iter().find(|p| p.guest_offset == 0x03).unwrap().native_offset;
+            let br_03 = (pc_03..nh.code_region_end)
+                .step_by(4)
+                .find(|&o| {
+                    let w = u32::from_le_bytes(nm[nc + o as usize..][..4].try_into().unwrap());
+                    matches!(decode(w, o), Some(Insn::Cond(_)))
+                })
+                .expect("cond branch for 0x03: je 0x0b");
+            let old_w = u32::from_le_bytes(nm[nc + br_03 as usize..][..4].try_into().unwrap());
+            let delta = (i64::from(lp_off) - i64::from(br_03)) / 4;
+            let new_w = (old_w & !0x00ff_ffe0) | (((delta as u32) & 0x7_ffff) << 5);
+            nm[nc + br_03 as usize..][..4].copy_from_slice(&new_w.to_le_bytes());
+            refuse(admit_rel(&nm, 0x10_0000, &npage), "not a valid target", "forged_two_hop_skip_side_effect_rel");
+            refuse(
+                super::super::admit_mode(&nm, 0x10_0000, &npage, u64::MAX, true, false, false),
+                "not a valid target",
+                "forged_two_hop_skip_side_effect_shape",
             );
         }
     }
