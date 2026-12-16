@@ -3,14 +3,17 @@
 
 Covers alias write, split-store (`add`, `xadd`, `cmpxchg`), and split-lock (`lock add`, `lock xadd`, `lock cmpxchg`)
 crossing `0x200ffe..0x201002` (or VA alias `0x240ffe..0x241002`) with page 1 read-only or unmapped and all 6 live
-arithmetic flags right after `add` (`cf_inv = false`) and `sub` (`cf_inv = true`).
+arithmetic flags right after `add` (`cf_inv = false`) and `sub` (`cf_inv = true`). The RMW's block ends at a `jmp` with
+those flags live; `pushfq`, which would send the whole block to `fexc`, reads them in the next one. The requests `fexc` got
+(`debug.translation.record_requests`) show which compiler made each.
 
 Writes DIR/tier0_rmw_fault.json and DIR/results.json; exit status 1 on any failure.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 from testkit import program_harness  # noqa: E402
+from testkit.launch import sets  # noqa: E402
 import testkit.results as tkr  # noqa: E402
-import argparse, json
+import argparse, json, struct
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
@@ -18,6 +21,7 @@ import programs as P, run_slice3_vm as s3, smp  # noqa: E402
 
 CODE = 0x110000
 FN_ADDR = 0x120000
+FLAGS_ADDR = FN_ADDR + 0x40     # the block after the RMW's: saves the flags
 PF_ADDR = 0x121000
 DATA0, DATA1 = 0x200000, 0x201000
 ALIAS_RW_RO0 = 0x240000         # maps DATA0 writable (0x67), +0x1000 maps DATA1 RO/unmapped
@@ -86,6 +90,18 @@ def _page_tables(fault_mode):
 def _gate(addr):
     lo = addr & 0xffff | 0x08 << 16 | 0x8e << 40 | (addr >> 16 & 0xffff) << 48
     return lo.to_bytes(8, 'little') + (addr >> 32).to_bytes(8, 'little')
+
+
+def _requested_rips(stream):
+    """The RIPs of the requests in a `debug.translation.record_requests` stream: per request u32 length, u32 length of the
+    NUL-terminated arguments, the arguments, the guest bytes."""
+    data, at, rips = stream.read_bytes() if stream.exists() else b'', 0, set()
+    while at < len(data):
+        size, n = struct.unpack_from('<II', data, at)
+        args = data[at + 8:at + 8 + n].split(b'\0')
+        rips.add(int(args[args.index(b'--rip') + 1], 16))
+        at += 4 + size
+    return rips
 
 
 def _expected_rmw(op, init_val, operand, eax_in):
@@ -164,8 +180,10 @@ def main():
             f'    {pre_insn}\n'
             f'rmw_at:\n'
             f'    {rmw_asm[op]}\n'
-            f'    pushfq\n    pop rbx\n    ret\n'
+            f'    jmp {FLAGS_ADDR:#x}\n'
         )
+        assert len(fn_bytes) <= FLAGS_ADDR - FN_ADDR
+        fn_bytes = fn_bytes.ljust(FLAGS_ADDR - FN_ADDR, b'\xcc') + P.asm(f'org {FLAGS_ADDR:#x}\n    pushfq\n    pop rbx\n    ret\n')
         rmw_rip = FN_ADDR + len(P.asm(f'org {FN_ADDR:#x}\n    {pre_insn}\n'))
 
         main_src = f"""org {CODE:#x}
@@ -250,8 +268,10 @@ def main():
         ]
         text = '\n'.join(lines) + '\n'
         work = a.out / 'work' / tag.replace('/', '-')
-        rc, out, err = s3.driver(host, runtime, a.fexc, text, work, ['--compile-deadline-ms', '30000'],
-                                 timeout=60, shape=True, launch=a.launch)
+        stream = (work / 'requests.stream').resolve()
+        stream.unlink(missing_ok=True)
+        rc, out, err = s3.driver(host, runtime, a.fexc, text, work, ['--compile-deadline-ms', '30000'], timeout=60, shape=True,
+                                 launch=a.launch, sets=sets({'debug.translation.record_requests': stream}))
         problems = []
         if rc != 0 or not out:
             problems.append(f'driver exit {rc}: {err.strip()[-600:]}')
@@ -288,10 +308,12 @@ def main():
                         f"post-recovery RFLAGS={g['r9'] & ARITH_MASK:#x}, want {want_post_flags:#x}"
                     )
                 t0 = c['stats']['k1'].get('tier0', {})
-                if t0.get('blocks_compiled', 0) < 1:
-                    problems.append(f'tier0={t0}, want blocks_compiled >= 1')
-                if c['stats'].get('translates', 0) != 0:
-                    problems.append(f"translates={c['stats'].get('translates')}, want 0 (all blocks Tier-0)")
+                asked = _requested_rips(stream)
+                # Tier-0 makes 7 blocks, the RMW's among them, and fexc never sees that one. (`pushfq` is always fexc's: its
+                # request shows that the stream records.)
+                if FN_ADDR in asked or FLAGS_ADDR not in asked or t0.get('blocks_compiled') != 7 or c['stats']['steps'] != 0:
+                    problems.append(f"the RMW block {FN_ADDR:#x} is not Tier-0's: asked of fexc {sorted(map(hex, asked))}, "
+                                    f"steps={c['stats']['steps']}, tier0={t0} (want 7 blocks compiled)")
         print(f"{tag}: {'ok' if not problems else problems}", flush=True)
         report.append({'name': tag, 'problems': problems})
         failures += [f'{tag}: {p}' for p in problems]

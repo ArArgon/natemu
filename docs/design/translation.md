@@ -260,7 +260,9 @@ round trip, FEX IR/register allocation, and host admission for covered 64-bit bl
   rest. The decision uses the decode loop's state at the stop; nothing has been emitted or placed. The block is still cut
   before that instruction when a conditional exit precedes it (it may never run), and before what would not join: system
   instructions, `REP` strings and `LOCK NEG` (they can restart at their own RIP), and forms `fexc` cuts or the resident
-  runs. `blocks_cut` counts declined blocks and `stop_index` the instruction that caused each.
+  runs. `blocks_cut` counts every block Tier-0 declined but for a first system instruction (`blocks_system`) or one that
+  crosses the page (`blocks_cross_page`): handoffs, an unsupported first instruction, truncated bytes, a full emission
+  buffer. `stop_index` counts the instruction each of those stopped at, and also the one that ended a block Tier-0 compiled.
 - **Local instruction selection and fusion.** The emitter uses the existing flag liveness results to choose the
   destination of a compare or test and to avoid copies on constant shifts and rotates. A 32- or 64-bit register
   `MOV` can supply the source of the next same-width register shift, rotate, or simple ALU operation if it overwrites

@@ -333,6 +333,7 @@ fn straight_line_handoff() {
         &[0x48, 0x0f, 0xc7, 0x0b],                   // cmpxchg16b [rbx]
         &[0x0f, 0xae, 0xf0],                         // mfence
         &[0xf0, 0x11, 0x0b],                         // lock adc [rbx], ecx
+        &[0xf0, 0x19, 0x0b],                         // lock sbb [rbx], ecx
         &[0xf0, 0x83, 0x1b, 0x01],                   // lock sbb dword [rbx], 1
     ];
     for &seq in fp.iter().chain(int) {

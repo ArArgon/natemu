@@ -286,7 +286,8 @@ pub const fn is_supported_for(i: &decode::Insn, sse_enabled: bool) -> bool {
 /// Whether `fexc` translates the instruction at the start of `bytes`, which Tier-0 does not, into the same block as the
 /// instructions before it. False for what `fexc` cuts or leaves to the resident (system instructions, FXSAVE, MASKMOV,
 /// FP/SIMD under `CR0.EM`/`CR0.TS`, ...) and for `REP` strings and `LOCK NEG`, which can restart at their own RIP. Only a
-/// choice of compiler: a wrong answer costs time, never correctness. The forms are `tools/fexc/shim/fexc_slice1.inc`'s.
+/// choice of compiler: whatever the answer, the block then runs as it does with Tier-0 off. The forms are
+/// `tools/fexc/shim/fexc_slice1.inc`'s.
 fn fexc_joins(bytes: &[u8], sse_enabled: bool) -> bool {
     let (mut opsize, mut rep, mut lock) = (false, false, false);
     let mut i = 0;
