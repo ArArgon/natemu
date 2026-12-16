@@ -909,8 +909,9 @@ fn admit_records(
     }
     let (mut sites, mut pcs, mut relocs) = (emptied(&mut s.sites), emptied(&mut s.pcs), emptied(&mut s.relocs));
     table(&mut sites, bytes, h.sites_offset, h.sites_count, code_end, bytes.len())?;
-    // The PC entries: FEX's RIP-reconstruction stream in the code's tail (object version 5: no table of its own).
-    if h.reserved_pcs != [0; 2] {
+    // The PC entries: FEX's RIP-reconstruction stream in the code's tail (object version 6: no table of its own;
+    // words 72..80 hold RegionStop table for SETTING_REGION, 0 for single-block objects).
+    if h.stops_offset != 0 || h.stops_count != 0 || h.span_lo != 0 {
         return fail("PC table");
     }
     if let Err(e) = object::pc_entries(&bytes[code..code_end], region, |p| pcs.push(p)) {
@@ -1446,7 +1447,8 @@ mod tests {
             spill_bytes: 0,
             sites_offset: sites_offset as u32,
             sites_count: sites.len() as u32,
-            reserved_pcs: [0; 2],
+            stops_offset: 0,
+            stops_count: 0,
             relocs_offset: tables as u32,
             relocs_count: 1,
             sra_gpr: [
@@ -1459,7 +1461,7 @@ mod tests {
             feature_bits: 1 << 8,
             feature_count: 32,
             dcache_line_log2: 4,
-            reserved: [0; 2],
+            span_lo: 0,
             pre_nzcv_register: u32::from(PRE_NZCV_REG),
         };
         let mut out = vec![0; h.total_size as usize];

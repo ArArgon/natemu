@@ -206,7 +206,7 @@ class FexcStructure(unittest.TestCase):
             self.assertEqual(rc, 0)
             f = o.read_bytes()
             magic, version, hsize, total, bitness, rip = struct.unpack_from('<8sIIIIQ', f, 0)
-            self.assertEqual((magic, version, hsize, total, bitness, rip), (b'NFXOBJ\0\x01', 5, 128, len(f), 64, 0x102000))
+            self.assertEqual((magic, version, hsize, total, bitness, rip), (b'NFXOBJ\0\x01', 6, 128, len(f), 64, 0x102000))
             sys.path.insert(0, str(HERE))
             import check_sites
             obj = check_sites.read_object(o)
@@ -219,6 +219,230 @@ class FexcStructure(unittest.TestCase):
             self.assertEqual(f[code_off:code_off + code_size].hex(), d['code']['hex'])
             self.assertEqual(scount, len(d['sites']))
             self.assertEqual(struct.unpack_from('<I', f, soff)[0], d['sites'][0]['native_offset'])
+
+
+def run_region_bytes(page_bytes, rip, *extra):
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / 'page.bin'
+        o = Path(tmp) / 'out.nfx'
+        p.write_bytes(page_bytes)
+        r = subprocess.run(
+            [FEXC, '--file', str(p), '--rip', hex(rip), '--bitness', '64',
+             '--profile', 'slice1', '--region', '--object', str(o), *extra],
+            capture_output=True, text=True, timeout=120,
+        )
+        d = json.loads(r.stdout) if r.stdout.strip() else {}
+        obj_bytes = o.read_bytes() if o.exists() else None
+        return d, r.returncode, obj_bytes
+
+
+def words_in(code_hex, end):
+    raw = bytes.fromhex(code_hex)
+    return [int.from_bytes(raw[o:o + 4], 'little') for o in range(0, end, 4)]
+
+
+@unittest.skipUnless(os.access(FEXC, os.X_OK), f'fexc binary not built or not executable: {FEXC} (set $FEXC or run tools/fexc/build.sh)')
+class FexcRegionVariantC(unittest.TestCase):
+    def test_zstd_loop_diamond_h_lt_a_and_top_canonical_page(self):
+        import struct, tempfile
+        sys.path.insert(0, str(HERE))
+        import check_sites
+        # H at 0x10 < A at 0x40: loop with internal diamond + two RETs + RSP/RBP SEG_SS + MMIO loads.
+        page = bytearray(b'\x90' * 4096)
+        # 0x10 (H): movzx eax, byte [rdi]; add rdi, 1; test eax, eax; je 0x20
+        # 0x1b:     add rdx, rax; jmp 0x24
+        # 0x20:     add rdx, 1
+        # 0x24:     cmp rdi, rsi; jb 0x10; ret
+        h_code = bytes.fromhex('0fb6074883c70185c074054801c2eb044883c2014839f772e7c3')
+        page[0x10:0x10 + len(h_code)] = h_code
+        # 0x40 (A): mov rax, [rsp+8]; mov r8, [rbp-8]; mov ecx, [rdi]; cmp rdi, rsi; jb 0x10; ret
+        # offsets: 0x40 (+5) -> 0x45 (+4) -> 0x49 (+2) -> 0x4b (+3) -> 0x4e (72 c0: 0x50 - 0x40 = 0x10!) -> 0x50: c3
+        a_code = bytes.fromhex('488b4424084c8b45f88b0f4839f772c0c3')
+        page[0x40:0x40 + len(a_code)] = a_code
+
+        for rip in (0x100040, 0xfffffffffffff040):
+            d, rc, obj_bytes = run_region_bytes(bytes(page), rip)
+            self.assertEqual(rc, 0, (hex(rip), d))
+            self.assertEqual(d['status'], 'ok')
+            self.assertIsNotNone(obj_bytes)
+
+            # Verify NFXOBJ v6 binary header and RegionStop table.
+            with tempfile.TemporaryDirectory() as tmp:
+                op = Path(tmp) / 'r.nfx'
+                op.write_bytes(obj_bytes)
+                obj = check_sites.read_object(op)
+            self.assertEqual(obj['version'], 6)
+            self.assertEqual(obj['settings'] & 16, 16)
+            self.assertEqual(obj['span_lo'], 0x10)
+            self.assertEqual(obj['gbytes'], (0x40 + len(a_code)) - 0x10)
+            self.assertEqual(obj['spill'], 0)
+            self.assertEqual(len(obj['stops']), 1)
+            stop_native, stop_guest = obj['stops'][0]
+            self.assertGreater(stop_native, 4)
+            self.assertEqual(stop_guest, 0x10)
+
+            # A has no incoming internal edge -> +4 must NOT be a NOP (0xd503201f).
+            w = words_in(d['code']['hex'], d['code']['layout']['code_region_end'])
+            self.assertNotEqual(w[1], 0xd503201f)
+
+            # Verify SEG_SS on RSP/RBP loads and MMIO records attached via FexcGuestBase().
+            by_goff = {s['guest_offset']: s for s in d['sites'] if s['kind'] == 'load'}
+            self.assertEqual(by_goff[0x40]['segment'], 'ss')
+            self.assertIsNotNone(by_goff[0x40].get('mmio'))
+            self.assertEqual(by_goff[0x45]['segment'], 'ss')
+            self.assertIsNotNone(by_goff[0x45].get('mmio'))
+            self.assertEqual(by_goff[0x49]['segment'], 'ds')
+            self.assertIsNotNone(by_goff[0x49].get('mmio'))
+            self.assertEqual(by_goff[0x10]['segment'], 'ds')
+            self.assertIsNotNone(by_goff[0x10].get('mmio'))
+
+            # Multi-RET shares exactly ONE RELOC_DISPATCH_BRANCH (`b .`), and both RETs branch to it.
+            disp = [r for r in d['code']['relocations'] if r['kind'] == 'dispatch_branch']
+            self.assertEqual(len(disp), 1)
+            disp_off = disp[0]['offset']
+            self.assertEqual(w[disp_off // 4], 0x14000000)
+            b_to_disp = [
+                i * 4 for i, ins in enumerate(w)
+                if i * 4 != disp_off and (ins & 0xfc000000) == 0x14000000
+                and i * 4 + ((((ins << 6) & 0xffffffff) - (1 << 32 if ins & 0x02000000 else 0)) >> 6) * 4 == disp_off
+            ]
+            self.assertEqual(len(b_to_disp), 2, f'expected 2 RET branches to shared dispatch word {disp_off:#x}, got {b_to_disp}')
+
+            # Non-stop diamond arm eliminates dead flags: `add rdx, 1` emits flagless `add` (0x910004..), not `adds` (0xb10004..).
+            adds_imm1 = [ins for ins in w if (ins & 0xffc00000) == 0xb1000000]
+            add_imm1 = [ins for ins in w if (ins & 0xffc00000) == 0x91000000]
+            self.assertEqual(adds_imm1, [], 'non-stop diamond adds should be flagless')
+            self.assertGreaterEqual(len(add_imm1), 2)
+
+    def test_backedge_to_a_dynamic_header_and_flag_preservation_b6(self):
+        # Backedge directly to A (0x00), where A clobbers all flags (`add rax, 1; cmp rax, rbx`)
+        # and latch sets flags right before jumping to A (`add rcx, 1; jmp A`).
+        code = bytes.fromhex('4883c0014839d873064883c101ebf1c3')
+        d, rc, obj_bytes = run_region_bytes(code, 0x100000)
+        self.assertEqual(rc, 0, d)
+        w = words_in(d['code']['hex'], d['code']['layout']['code_region_end'])
+        # Public +4 NOP -> PrivateAOffset >= 8.
+        self.assertEqual(w[1], 0xd503201f)
+        stops = d['region']['stops']
+        self.assertEqual(len(stops), 1)
+        priv_a = stops[0]['native_offset']
+        self.assertGreaterEqual(priv_a, 8)
+        self.assertEqual(stops[0]['guest_offset'], 0)
+        # Backedge branches to PrivateAOffset (not +4), and latch preserves flags (`adds` + `cfinv` = 0xd500401f).
+        back_branches = [
+            i * 4 for i, ins in enumerate(w)
+            if (ins & 0xfc000000) == 0x14000000
+            and i * 4 + ((((ins << 6) & 0xffffffff) - (1 << 32 if ins & 0x02000000 else 0)) >> 6) * 4 == priv_a
+        ]
+        self.assertEqual(len(back_branches), 1)
+        latch_b = back_branches[0] // 4
+        # `cfinv` (0xd500401f) and `adds imm #1` (0xb1000400 mask) must precede the backedge to canonical stop A!
+        latch_window = w[max(priv_a // 4, latch_b - 6):latch_b]
+        self.assertIn(0xd500401f, latch_window, 'cfinv must be preserved before canonical RegionStop')
+        self.assertTrue(any((ins & 0xffc00000) == 0xb1000000 for ins in latch_window),
+                        'latch adds must preserve flags before canonical RegionStop even though header overwrites all flags')
+
+        # FoldBranch forbidden when target is canonical stop: `cmp rdi, 0; jne H` into loop header H must NOT fold to cbnz.
+        # 0x00: 48 83 c0 01  add rax, 1
+        # 0x04: 48 83 ff 00  cmp rdi, 0
+        # 0x08: 75 f6        jne 0x00 (0x0a - 10 = 0x00)
+        # 0x0a: c3           ret
+        code_fold = bytes.fromhex('4883c0014883ff0075f6c3')
+        d2, rc2, _ = run_region_bytes(code_fold, 0x100000)
+        self.assertEqual(rc2, 0, d2)
+        w2 = words_in(d2['code']['hex'], d2['code']['layout']['code_region_end'])
+        # No cbz/cbnz (0x34/0x35/0xb4/0xb5) branching to PrivateAOffset!
+        priv2 = d2['region']['stops'][0]['native_offset']
+        for i, ins in enumerate(w2):
+            if (ins & 0x7e000000) == 0x34000000:
+                imm = ((((ins >> 5) & 0x7ffff) - (1 << 19 if ins & (1 << 23) else 0)) * 4)
+                self.assertNotEqual(i * 4 + imm, priv2, 'FoldBranch must not fold compare into cbz/cbnz targeting canonical stop')
+
+    def test_non_afp_accurate_sse_avx_fma_loop(self):
+        # sqrtss + roundss (inexact imm8=0) + vfmadd213ss + sub rcx, 1; jne 0x00; ret
+        code = bytes.fromhex('f30f51c0660f3a0ac000c4e271a9c24883e90175ebc3')
+        d, rc, obj_bytes = run_region_bytes(code, 0x100000, '--feature', 'afp=0', '--accurate')
+        self.assertEqual(rc, 0, d)
+        self.assertIsNotNone(obj_bytes)
+        self.assertEqual(d['code']['layout']['spill_bytes'], 0)
+        w = words_in(d['code']['hex'], d['code']['layout']['code_region_end'])
+        self.assertEqual(w[1], 0xd503201f)
+        self.assertGreaterEqual(d['region']['stops'][0]['native_offset'], 8)
+        fma_sites = [s for s in d['sites'] if s['kind'] == 'fma']
+        self.assertEqual(len(fma_sites), 1)
+        self.assertEqual(fma_sites[0]['guest_offset'], 10)
+
+    def test_stop_bound_relower_and_decline(self):
+        # 1. Giant single-block loop (> 256 native words in one block -> unsplittable, must decline).
+        # Inline `pcmpistri xmm0, xmm1, 0` (66 0f 3a 63 c1 00, 6 B) emits ~70+ native words each without svc #STRING.
+        one_block = bytes.fromhex('660f3a63c100' * 6 + '4883e90175') + bytes([(-6 * 6 - 6) & 0xff]) + b'\xc3'
+        d, rc, obj_bytes = run_region_bytes(one_block, 0x100000)
+        self.assertEqual(rc, 1, d)
+        self.assertEqual(d.get('status'), 'declined')
+        self.assertEqual(d.get('reason'), 'stop_bound_exceeded')
+        self.assertIsNone(obj_bytes)
+
+        # 2. Multi-block loop whose initial body exceeds 256 words with only the header stopped,
+        # split across 4 blocks (~85 words each with 16-bit `pcmpistri`, imm8=1) so re-lower inserts
+        # an extra interior canonical stop and succeeds with <= 256 words!
+        body = bytearray()
+        exit_off = 4 * (6 + 3 + 6) + 6
+        for _ in range(4):
+            body += bytes.fromhex('660f3a63c101')  # inline 16-bit pcmpistri (~80 native words)
+            body += bytes.fromhex('4839f8')        # cmp rax, rdi (3 B)
+            rel = exit_off - (len(body) + 6)
+            body += b'\x0f\x84' + rel.to_bytes(4, 'little', signed=True)  # je exit_off (6 B)
+        # Latch: sub rcx, 1 (4 B) + jne 0x00 (2 B) -> 6 B
+        body += bytes.fromhex('4883e901')
+        back_rel = 0 - (len(body) + 2)
+        body += b'\x75' + bytes([back_rel & 0xff])
+        assert len(body) == exit_off
+        body += b'\xc3'  # ret
+        d2, rc2, obj2 = run_region_bytes(bytes(body), 0x100000)
+        self.assertEqual(rc2, 0, d2)
+        self.assertIsNotNone(obj2)
+        self.assertGreaterEqual(len(d2['region']['stops']), 2, 're-lower should insert an extra canonical stop')
+        self.assertLessEqual(d2['region']['max_words_to_stop'], 256)
+
+    def test_parity_fixed_point_b6(self):
+        # Header (0x0e, canonical stop) reads PF (`jp 0x15`), while pre-entry and latch write 0/1 to PF via `comiss`.
+        # `OptimizeParity` must force Full=true at canonical stop `H` (keeping the 3-step `eor lsr #4/#2/#1` parity tree)
+        # and converge cleanly across the CFG!
+        code = bytes.fromhex('0f2fc17a090f2fc1eb04909090907a050f2fc1ebf9c3')
+        d, rc, obj_bytes = run_region_bytes(code, 0x100000)
+        self.assertEqual(rc, 0, d)
+        self.assertIsNotNone(obj_bytes)
+        w = words_in(d['code']['hex'], d['code']['layout']['code_region_end'])
+        # At H's RegionStop, `jp` reads full 8-bit PF via `eor w..., w26, w26, lsr #4` (0x4a5a1340): must NOT be dropped!
+        stop_off = d['region']['stops'][0]['native_offset']
+        self.assertEqual(d['region']['stops'][0]['guest_offset'], 0x0e)
+        h_words = w[stop_off // 4:stop_off // 4 + 8]
+        # `eor Wd, Wn, Wm, lsr #4`: opc=0x4a400000, imm6=4 (bit 10..15 == 4 << 10 = 0x1000)
+        self.assertTrue(any((ins & 0xffc0fc00) == 0x4a401000 for ins in h_words),
+                        f'OptimizeParity must keep full 8-bit parity reduction (eor lsr #4) at canonical stop header H; got {[hex(x) for x in h_words]}')
+
+    def test_declines_and_cuts(self):
+        loop = bytes.fromhex('4883c0014839d872fa' + 'c3')
+        cases = [
+            ('no_multiblock_gain', bytes.fromhex('4883c0014883c301c3'), [], 'no_multiblock_gain'),
+            ('x87', bytes.fromhex('d9e8dec1c3'), [], 'root_cut:x87'),
+            ('mmx', bytes.fromhex('0f77c3'), [], 'root_cut:mmx'),
+            ('irreducible', bytes.fromhex('85ff74064883c001eb044883c301ebfa'), [], 'irreducible_cfg'),
+            ('sti_cpl0', bytes.fromhex('fb4883c001ebfbc3'), ['--cpl0'], 'root_cut:system'),
+            ('verw_cpl0', bytes.fromhex('0f00284883c001ebf9c3'), ['--cpl0'], 'root_cut:system'),
+            ('mov_cr8_cpl0', bytes.fromhex('440f22c04883c001ebf8c3'), ['--cpl0'], 'root_cut:system'),
+            ('call_plus_0', bytes.fromhex('e800000000c3'), [], 'root_cut:call_plus_zero'),
+            # Valid VEX.128.66.0F38.W0 90: vpgatherdd xmm0, [rdi + xmm1*4], xmm2 (dst=0, idx=1, mask=2 distinct)
+            ('gather_bulk', bytes.fromhex('c4e26990048fc3'), ['--bulk'], 'root_cut:gather'),
+            ('caller_cut', loop, ['--region-cuts', '0x0'], 'root_cut:caller_cut'),
+        ]
+        for name, b, extra, want_reason in cases:
+            d, rc, obj_bytes = run_region_bytes(b, 0x100000, *extra)
+            self.assertEqual(rc, 1, (name, d))
+            self.assertEqual(d.get('status'), 'declined', (name, d))
+            self.assertEqual(d.get('reason'), want_reason, (name, d))
+            self.assertIsNone(obj_bytes, name)
 
 
 if __name__ == '__main__':

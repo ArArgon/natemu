@@ -163,7 +163,7 @@ const FexcOpNames& FexcNamesByOp() {
 // I5a: RCPPS/RCPSS/RSQRTPS/RSQRTSS raise no SIMD exception on x86; FEX's exact division would (ZE, PE, IE): FPSR around it.
 bool Arm64JITCore::FexcQuietOp(const IR::IROp_Header* IROp) {
   using IR::IROps;
-  return fexc_slice1 && FexcNamesByOp().quiet[IROp->Op] && fexc_fp_quiet.count(Entry + FexcGuest);   // (FexcQuietOpCase)
+  return fexc_slice1 && FexcNamesByOp().quiet[IROp->Op] && fexc_fp_quiet.count(FexcGuestBase(Entry) + FexcGuest);   // (FexcQuietOpCase)
 }
 // The same instructions' fixed results (Intel SDM, RCPPS/RSQRTPS; tools/run_approx_special.py): FEX computes 1/x and 1/sqrt(x)
 // exactly, but x86 treats a denormal source as 0.0 of its sign (RCP and RSQRT give the infinity of that sign) and RCP flushes a tiny
@@ -198,10 +198,10 @@ static bool FexcApproxRecp(const IR::IROp_Header* IROp) {
 // I5a: ROUND* with imm8 bit 3 clear (PE when inexact): `frintx`, under the instruction's own rounding mode when it names one
 // (FPCR.RMode switched around it: x2 keeps FPCR, x3 the temporary value). Returns whether to emit frintx.
 bool Arm64JITCore::FexcRoundBegin(IR::RoundMode Mode) {
-  if (!fexc_slice1 || !fexc_round_inexact.count(Entry + FexcGuest)) return false;
+  if (!fexc_slice1 || !fexc_round_inexact.count(FexcGuestBase(Entry) + FexcGuest)) return false;
   // x2/x3 hold the x87 wrapper's saved FPCR/FPSR around an x87 instruction's op (FexcX87Begin): x87 rounding ops (FRNDINT,
   // FISTP m64) use the host mode only, which switches nothing here.
-  if (Mode != IR::RoundMode::Host && fexc_x87.count(Entry + FexcGuest)) std::abort();   // a hard check (LOGMAN asserts compile out)
+  if (Mode != IR::RoundMode::Host && fexc_x87.count(FexcGuestBase(Entry) + FexcGuest)) std::abort();   // a hard check (LOGMAN asserts compile out)
   if (Mode != IR::RoundMode::Host) {
     const uint64_t RMode = Mode == IR::RoundMode::Nearest ? 0 : Mode == IR::RoundMode::PosInfinity ? 1 : Mode == IR::RoundMode::NegInfinity ? 2 : 3;
     if (FexcX87TrapFlags()) {
@@ -234,7 +234,7 @@ void Arm64JITCore::FexcRoundEnd(IR::RoundMode Mode) {
 // (x3 keeps MXCSR's flags) and, when the host gave one, under the x87 FPCR (x2 keeps MXCSR's); after it, its FPSR flags go into
 // pending flags committed at instruction completion (x0, x1 are free between ops). None uses x0..x3 itself (FEX's TMP1..TMP4).
 bool Arm64JITCore::FexcX87Op(const IR::IROp_Header* IROp) {   // (the ops: FexcX87OpCase)
-  return fexc_slice1 && FexcNamesByOp().x87[IROp->Op] && fexc_x87.count(Entry + FexcGuest);
+  return fexc_slice1 && FexcNamesByOp().x87[IROp->Op] && fexc_x87.count(FexcGuestBase(Entry) + FexcGuest);
 }
 // M2 task 4 (fexc_hook.h, "x87 runs"): whether x87 ops run in runs here; the start and the end of a run (x0 and x1 are free
 // before an op). `fexc_x87_run`: what is known at the emit cursor, FEXC_RUN_CLOSED, _OPEN, or (32-bit code, at an IR block's
@@ -1166,7 +1166,7 @@ DEF_OP(FexcGatherLoad) {
 // multiply operation, in the order of their execution"; the multiply has its own check op, PlaceFPChecks): the two sums'
 // exact-tiny test and their check. Nothing of the instruction is committed yet, so the state before it holds here too.
 void Arm64JITCore::FexcSimdStep(ARMEmitter::VRegister R) {
-  if (fexc_simd_checked.count(Entry + FexcGuest)) {
+  if (fexc_simd_checked.count(FexcGuestBase(Entry) + FexcGuest)) {
     FexcTinyLanes(R, 4, 2, uint64_t(fexc_simd_unmasked));
     FexcSimdCheckWords(FexcPrecision::SimdCheckMask());
   }
@@ -1182,7 +1182,7 @@ void Arm64JITCore::FexcSimdStep(ARMEmitter::VRegister R) {
 void Arm64JITCore::FexcDenormalStep(ARMEmitter::VRegister V, uint32_t Elem) {
   // (unmasked DE: the check that follows takes the flag; masked DE, accurate mode: `fexc_simd_de_masked`, nothing follows, FPSR keeps it)
   if (!fexc_no_afp) return;
-  const uint64_t Rip = Entry + FexcGuest;
+  const uint64_t Rip = FexcGuestBase(Entry) + FexcGuest;
   if (!(fexc_simd_checked.count(Rip) && (uint64_t(fexc_simd_unmasked) >> 1 & 1)) && !fexc_simd_de_masked.count(Rip)) return;
   const bool Dbl = Elem == 8;
   const auto Sz = Dbl ? ARMEmitter::SubRegSize::i64Bit : ARMEmitter::SubRegSize::i32Bit;
@@ -1293,7 +1293,7 @@ DEF_OP(FexcFlush) {
 // DPPS's first add level (VFAddV's two `faddp`): its four sums are inputs of the second level and results of the first, so the
 // flush the keys ask for runs between them, in place (DAZ alone: no flag; FTZ alone: UFC and IXC), where the IR cannot reach.
 void Arm64JITCore::FexcFlushStep(ARMEmitter::VRegister R) {
-  if (!fexc_no_afp || fexc_x87.count(Entry + FexcGuest)) return;
+  if (!fexc_no_afp || fexc_x87.count(FexcGuestBase(Entry) + FexcGuest)) return;
   const bool Daz = fexc_daz, Ftz = fexc_ftz;
   if (Daz != Ftz) FexcFlushWords(R, R, 4, true, false, Ftz);
 }
@@ -1314,7 +1314,7 @@ void Arm64JITCore::FexcX87CheckWords(IR::OrderedNodeWrapper Fault, IR::OrderedNo
   orr(ARMEmitter::Size::i32Bit, TMP1, TMP1, GetReg(Tiny), ARMEmitter::ShiftType::LSL, 11);
   movz(ARMEmitter::Size::i32Bit, TMP2, Mask);
   and_(ARMEmitter::Size::i32Bit, TMP2, TMP1, TMP2);
-  const auto it = fexc_x87_length.find(Entry + FexcGuest);
+  const auto it = fexc_x87_length.find(FexcGuestBase(Entry) + FexcGuest);
   if (it == fexc_x87_length.end()) ERROR_AND_DIE_FMT("fexc slice1 (I5c): an x87 check outside an x87 instruction");
   auto* L = FexcStub(FEXC_SITE_X87, false);
   fexc_sites.back().width = it->second;
@@ -1353,7 +1353,7 @@ void Arm64JITCore::FexcPendingCheck() {
 void Arm64JITCore::FexcTinyCheck(const IR::IROp_Header* IROp, IR::Ref Node) {
   using IR::IROps;
   if (!FexcNamesByOp().tiny[IROp->Op]) return;   // (no case of the switch below: FexcTinyOpCase)
-  const uint64_t Rip = Entry + FexcGuest;
+  const uint64_t Rip = FexcGuestBase(Entry) + FexcGuest;
   const bool X87 = fexc_x87.count(Rip) != 0;
   if (X87 ? !fexc_x87_store.count(Rip) : !fexc_simd_checked.count(Rip)) return;
   uint32_t Elem = IR::OpSizeToSize(IROp->ElementSize), Lanes = 0, First = 0;
@@ -1482,7 +1482,7 @@ void Arm64JITCore::FexcAfterOp(const IR::IROp_Header* IROp, IR::Ref Node, uint32
   if (FexcX87Op(IROp)) FexcX87End();
   if (FexcX87Op(IROp) && !fexc_no_afp) {
     using IR::IROps;
-    const uint64_t Rip = Entry + FexcGuest;
+    const uint64_t Rip = FexcGuestBase(Entry) + FexcGuest;
     const bool Cmp = IROp->Op == IROps::OP_FCMP;
     if (IROp->Op == IROps::OP_FLOAT_FTOF) {
       if (IR::OpSizeToSize(IROp->C<IR::IROp_Float_FToF>()->SrcElementSize) == 4) fexc_x87_m32.insert(Rip);
@@ -1592,8 +1592,8 @@ void Arm64JITCore::FexcRecordOp(const IR::IROp_Header* IROp, IR::Ref Node, uint3
     fexc_insns.push_back({FexcGuest, Begin, FexcCf});
     FexcX87HoldEnd(*this);   // M2 task 4: the instruction before is complete
     fexc_x87_fp_seen = false;
-    fexc_x87_hold_wanted = (fexc_x87_hold_all ? fexc_x87.count(Op->GuestEntryOffset + Entry) : fexc_x87_hold.count(Op->GuestEntryOffset + Entry)) != 0 && !FexcX87TrapFlags() && FexcX87Lazy();   // (the set first: FexcX87TrapFlags and FexcX87Lazy read request arguments)
-    if (fexc_slice1 && fexc_x87_waiting.count(Op->GuestEntryOffset + Entry)) FexcPendingCheck();   // I5c: #MF before it runs
+    fexc_x87_hold_wanted = (fexc_x87_hold_all ? fexc_x87.count(Op->GuestEntryOffset + FexcGuestBase(Entry)) : fexc_x87_hold.count(Op->GuestEntryOffset + FexcGuestBase(Entry))) != 0 && !FexcX87TrapFlags() && FexcX87Lazy();   // (the set first: FexcX87TrapFlags and FexcX87Lazy read request arguments)
+    if (fexc_slice1 && fexc_x87_waiting.count(Op->GuestEntryOffset + FexcGuestBase(Entry))) FexcPendingCheck();   // I5c: #MF before it runs
     if (fexc_slice1 && fexc_pre_nzcv.count(Op->GuestEntryOffset)) {
       static_assert(FexcPrecision::PreNzcvReg == 25);
       mrs(ARMEmitter::XReg::x25, ARMEmitter::SystemRegister::NZCV);   // the incoming NZCV (patch 5)
@@ -1780,7 +1780,7 @@ void Arm64JITCore::FexcRecordOp(const IR::IROp_Header* IROp, IR::Ref Node, uint3
   const int Index = int(fexc_sites.size());
   if (S.kind == FEXC_SITE_LOAD) { FexcLoadSite = Index; }
   else if ((S.kind == FEXC_SITE_STORE || S.kind == FEXC_SITE_ATOMIC) && FexcLoadSite >= 0 && fexc_sites[FexcLoadSite].width == S.width &&
-           !fexc_movs.count(Entry + FexcGuest)) {
+           !fexc_movs.count(FexcGuestBase(Entry) + FexcGuest)) {
     fexc_sites[FexcLoadSite].rmw = 1; fexc_sites[FexcLoadSite].intent = 1; S.rmw = 2;
   }
   if (S.kind == FEXC_SITE_PUSH_PAIR || S.kind == FEXC_SITE_POP_PAIR) FexcPendingFused.push_back(size_t(Index));
@@ -1835,7 +1835,7 @@ void Arm64JITCore::FexcRecordOp(const IR::IROp_Header* IROp, IR::Ref Node, uint3
     return;
   }
   // M2 task 4 (fexc_hook.h): the store of a FISTP m64 that stores its block's FILD m64's integer.
-  if (S.kind == FEXC_SITE_STORE && S.width == 8 && S.data_class == 0 && fexc_x87_int_pair.count(Entry + FexcGuest)) S.guest_offset2 = FEXC_X87_INT64;
+  if (S.kind == FEXC_SITE_STORE && S.width == 8 && S.data_class == 0 && fexc_x87_int_pair.count(FexcGuestBase(Entry) + FexcGuest)) S.guest_offset2 = FEXC_X87_INT64;
   FexcX87SiteCheck();
   fexc_sites.push_back(S);
 }
@@ -1919,7 +1919,7 @@ void Arm64JITCore::FexcBeforeOp(const IR::IROp_Header* IROp, IR::Ref Node) {
     FexcX87HoldEnd(*this);   // (an x87 instruction that ends its IR block)
   const bool Leaves = IROp->Op == IROps::OP_JUMP || IROp->Op == IROps::OP_CONDJUMP || IROp->Op == IROps::OP_EXITFUNCTION || IROp->Op == IROps::OP_BREAK;
   if (fexc_x87_run != FEXC_RUN_CLOSED || FexcX87Op(IROp)) {   // M2 task 4: where an x87 run ends (fexc_hook.h)
-    const bool X87 = fexc_x87.count(Entry + FexcGuest) != 0;
+    const bool X87 = fexc_x87.count(FexcGuestBase(Entry) + FexcGuest) != 0;
     fexc_x87_m32_convert = X87 && IROp->Op == IROps::OP_FLOAT_FTOF && IR::OpSizeToSize(IROp->C<IR::IROp_Float_FToF>()->SrcElementSize) == 4;
     // (The x87 map's ops emit nothing and stand at the end of any instruction, an integer one too: no end of a run.)
     const bool Other = !X87 && FexcRunSensitive(IROp->Op);
@@ -2028,8 +2028,8 @@ void Arm64JITCore::FexcBeforeOp(const IR::IROp_Header* IROp, IR::Ref Node) {
   // aligned 16-byte operand never crosses a page). FEX may load fewer bytes than the x86 operand (e.g. punpcklbw's low
   // half); the check is on the operand's address all the same.
   // I8: VMOVAPS/VMOVAPD/VMOVDQA/VMOVNT* ymm: 32-byte alignment (`and x0, A, #31`); their VEX.128 forms are fexc_align16's.
-  const bool Align32 = fexc_slice1 && fexc_align32.count(Entry + FexcGuest);
-  const bool Align = fexc_slice1 && (Offset || Pair) && FexcLoadSite < 0 && !FexcStoreSeen && (Align32 || fexc_align16.count(Entry + FexcGuest));
+  const bool Align32 = fexc_slice1 && fexc_align32.count(FexcGuestBase(Entry) + FexcGuest);
+  const bool Align = fexc_slice1 && (Offset || Pair) && FexcLoadSite < 0 && !FexcStoreSeen && (Align32 || fexc_align16.count(FexcGuestBase(Entry) + FexcGuest));
   const uint64_t AlignMask = Align32 ? 31 : 15;
   const bool Split = Store && W >= 2;
   if (!Align && !Split) return;
@@ -2175,7 +2175,7 @@ void Arm64JITCore::FexcEmitStubs() {
 void Arm64JITCore::FexcDivCheck(const IR::IROp_Header* IROp) {
   using ARMEmitter::ExtendedType;
   using Sz = ARMEmitter::Size;
-  const auto it = fexc_div_width.find(Entry + FexcGuest);
+  const auto it = fexc_div_width.find(FexcGuestBase(Entry) + FexcGuest);
   if (it == fexc_div_width.end()) ERROR_AND_DIE_FMT("fexc slice1: a divide op outside a guest div/idiv");
   const bool Signed = IROp->Op == IR::IROps::OP_DIV;
   IR::OrderedNodeWrapper Lower, Upper, Divisor;
@@ -2242,7 +2242,7 @@ void Arm64JITCore::FexcLockNeg(const IR::IROp_Header* IROp, IR::Ref Node) {
   sub(EmitSize, TMP3, TMP2, TMP4);
   ARMEmitter::ForwardLabel Done;
   (void)cbz(EmitSize, TMP3, &Done);
-  InsertGuestRIPMove(TMP1, Entry + FexcGuest);
+  InsertGuestRIPMove(TMP1, FexcGuestBase(Entry) + FexcGuest);
   svc(FEXC_SVC_LINK);
   (void)Bind(&Done);
   mov(EmitSize, GetReg(Node), TMP2.R());
@@ -2251,6 +2251,11 @@ void Arm64JITCore::FexcLockNeg(const IR::IROp_Header* IROp, IR::Ref Node) {
 // A computed exit (its RIP already in x0) branches to the resident's dispatcher: a placeholder `b .` the resident
 // relocates when it places the block (its offset is exported as a `dispatch_branch` relocation).
 void Arm64JITCore::FexcDispatchExit() {
+  if (fexc_region) {
+    FexcSharedDispatchUsed = true;
+    b_OrRestart(&FexcSharedDispatchLabel);
+    return;
+  }
   fexc_dispatch_exits.push_back(uint32_t(GetCursorAddress<uint8_t*>() - CodeData.BlockBegin));
   dc32(0x14000000);
 }

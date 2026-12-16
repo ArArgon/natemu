@@ -51,6 +51,7 @@
 #include <vector>
 
 using namespace FEXCore;
+#include <fexc_slice1.inc>
 
 // ---------------------------------------------------------------- features
 // The ONE place that defines the target CPU feature set handed to FEX. Today a
@@ -98,6 +99,7 @@ struct Settings {
   bool multiblock = false;     // follow branches into further blocks inside the input window
   bool dense_pc = true;        // guest-PC table entry for every guest instruction (sites need it: see --sparse-pc)
   bool end_marker = true;      // FEX's InstCount marker (udf #0x420f) after the block body
+  bool region = false;         // Stage 2 Variant C single-page multiblock region (--region)
   int64_t max_insts = 0;       // 0 = FEX default
   int ext_conds = 0;           // extended blocks, up to N conditional branches per unit (fexc_hook.h)
   uint32_t dcache_line_log2 = 4;
@@ -196,12 +198,13 @@ struct Capture {
   std::vector<FexcSiteInfo> sites;
   std::vector<FexcX87MapInfo> x87_maps;
   std::vector<FexcInsnInfo> insn_info;
+  std::vector<FexcRegionStop> region_stops;
   uint32_t spill_bytes = 0;
   // Emptied for the next request with every vector's storage kept (a fresh Capture freed and regrew them all each time).
   void Clear() {
     fired = false; info = {}; spill_bytes = 0;
     code.clear(); pcs.clear(); subblocks.clear(); prologues.clear(); relocs.clear(); dispatch_exits.clear(); probe_branches.clear(); sra_gpr.clear(); sra_fpr.clear();
-    insts.clear(); blocks.clear(); sites.clear(); x87_maps.clear(); insn_info.clear();
+    insts.clear(); blocks.clear(); sites.clear(); x87_maps.clear(); insn_info.clear(); region_stops.clear();
   }
 } Cap;
 
@@ -405,6 +408,7 @@ void Hook(Core::InternalThreadState* t, const FexcCompileInfo& info, const uint8
   Cap.sites = fexc_sites;
   Cap.x87_maps = fexc_x87_maps;
   Cap.insn_info = fexc_insns;
+  Cap.region_stops = fexc_region_stops;
   Cap.spill_bytes = fexc_spill_bytes;
   const auto* bi = t->FrontendDecoder->GetDecodedBlockInfo();
   for (auto& b : bi->Blocks) {
@@ -497,6 +501,7 @@ static void ResetGlobals() {
   fexc_x87_gated = false; fexc_wait_gated = false; fexc_cpl0 = false; fexc_tsc = false; fexc_bulk = false; fexc_no_bulk_movs = false; fexc_no_inline_gather = false; fexc_fp_trap_flags = false; fexc_string_svc = false; fexc_x87_fpcr = 0; fexc_x87.clear();
   fexc_simd_unmasked = 0; fexc_x87_unmasked = 0; fexc_x87_guess = 0; fexc_daz = false; fexc_ftz = false; fexc_no_afp = false; fexc_accurate = false; fexc_x87_waiting.clear(); fexc_x87_store.clear(); fexc_x87_m32.clear(); fexc_x87_length.clear(); fexc_x87_quiet.clear(); fexc_x87_int_pair.clear(); fexc_x87_fp.clear(); fexc_x87_hold.clear(); fexc_x87_hold_wanted = fexc_x87_held = fexc_x87_fp_seen = fexc_x87_hold_missing = fexc_x87_hold_all = false; fexc_simd_checked.clear(); fexc_simd_de_masked.clear(); fexc_x87_extra.clear(); FexcKeepList.clear();
   fexc_args_read = 0; Extent = 0; fexc_null_segments = 0; fexc_limited_segments = 0; fexc_x87_run = FEXC_RUN_CLOSED; fexc_probe_branches.clear();
+  fexc_region = false; fexc_region_cut = false; fexc_region_edges.clear(); fexc_region_stop_guest_offs.clear(); fexc_region_stop_blocks.clear(); fexc_region_stops.clear();
   fexc_request_arena.release();   // (after the clears above: every table on the arena is empty now)
 }
 
@@ -521,6 +526,7 @@ struct Setup {
   uint64_t x87_fpcr = 0, simd_unmasked = 0, x87_unmasked = 0, x87_guess = 0;
   uint8_t limited_segments = 0;   // M2 checkpoint C (--fs-limited 1, --gs-limited 2): 32-bit code only
   uint8_t null_segments = 0;   // M2 task 3a (--fs-null 1, --gs-null 2, --ds-null 4, --es-null 8): 32-bit code only
+  std::vector<uint32_t> region_cuts;   // --region-cuts: caller-supplied page offsets in [0, 4096) to cut at
   std::vector<std::pair<Config::ConfigOption, std::string>> sets;   // the Config values (ParseArgs)
   // Configure:
   HostFeatures hf {};
@@ -546,6 +552,23 @@ static int ParseArgs(const std::vector<std::string>& args, Setup& s, bool serve)
       else if (st.profile != "default") return Fail("--profile must be default or slice1");
     }
     else if (a == "--multiblock") st.multiblock = true;
+    else if (a == "--region") st.region = true;
+    else if (a == "--region-cuts") {
+      std::string list = next();
+      size_t pos = 0;
+      while (pos < list.size()) {
+        size_t comma = list.find(',', pos);
+        std::string tok = list.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        if (!tok.empty()) {
+          char* endp = nullptr;
+          unsigned long v = strtoul(tok.c_str(), &endp, 0);
+          if (!endp || *endp != '\0' || v >= 4096) return Fail("--region-cuts values must be offsets in 0..4095");
+          s.region_cuts.push_back(uint32_t(v));
+        }
+        if (comma == std::string::npos) break;
+        pos = comma + 1;
+      }
+    }
     else if (a == "--ext-conds") st.ext_conds = int(strtol(next(), nullptr, 0));   // extended blocks (slice1 only; the host always asks for 4)
     else if (a == "--dense-pc") st.dense_pc = true; // default since v2
     else if (a == "--sparse-pc") { st.dense_pc = false; s.sparse_flag = true; } // diagnostic only: an instruction without a GuestOpcode (e.g. moffs movabs) is then attributed to the previous one
@@ -593,6 +616,9 @@ static int ParseArgs(const std::vector<std::string>& args, Setup& s, bool serve)
   if ((s.cpl0 || s.tsc) && s.bitness != 64) return Fail("--cpl0 and --tsc are 64-bit only");
   if (s.limited_segments && s.bitness != 32) return Fail("--fs-limited and --gs-limited are 32-bit only");
   if (st.ext_conds && (!s.slice1 || st.ext_conds < 0 || st.ext_conds > 8)) return Fail("--ext-conds needs profile slice1 and N in 0..8");
+  if (st.region && (!s.slice1 || s.bitness != 64 || st.multiblock || st.ext_conds != 0 || st.max_insts != 0))
+    return Fail("--region needs profile slice1, 64-bit mode, no --multiblock, no --ext-conds, and no --max-insts");
+  if (!s.region_cuts.empty() && !st.region) return Fail("--region-cuts requires --region");
   if (s.slice1 && s.sparse_flag) return Fail("profile slice1 needs the dense PC table (sites would be attributed to the previous instruction)");
   if (s.slice1 && (st.tso || st.multiblock || st.end_marker)) return Fail("profile slice1 fixes TSO emulation off, multiblock off and no end marker");
   for (auto& c : s.configs) {   // slice1 (I6): x87 runs in reduced precision only (the resident's state model is doubles)
@@ -611,10 +637,21 @@ static int ParseArgs(const std::vector<std::string>& args, Setup& s, bool serve)
 }
 
 // The input window must lie inside the guest address space of the chosen mode: 0, or Fail's code.
-static int CheckWindow(uint64_t rip, uint64_t bitness, size_t size) {
+static bool IsCanonical64(uint64_t addr) {
+  return uint64_t(int64_t(addr << 16) >> 16) == addr;
+}
+static int CheckWindow(uint64_t rip, uint64_t bitness, size_t size, bool region = false) {
+  if (region) {
+    if (bitness != 64) return Fail("--region is 64-bit only");
+    if (size == 0 || size > 4096) return Fail("--region input must be 1..4096 bytes");
+    const uint64_t page_base = rip & ~0xfffULL;
+    if (!IsCanonical64(page_base) || (rip & 4095) >= size)
+      return Fail("--region RIP page is non-canonical or entry offset exceeds input size");
+    return 0;
+  }
   if (size == 0 || size > 65536) return Fail("input must be 1..65536 bytes");
   if (bitness == 32 ? (rip > 0xffffffffull || size > 0x100000000ull - rip)
-                    : (size > UINT64_MAX - rip || (rip >> 47 != 0 && rip >> 47 != 0x1ffff) ||
+                    : (size - 1 > UINT64_MAX - rip || (rip >> 47 != 0 && rip >> 47 != 0x1ffff) ||
                        ((rip + size - 1) >> 47 != 0 && (rip + size - 1) >> 47 != 0x1ffff) || ((rip >> 47) != ((rip + size - 1) >> 47))))
     return Fail("RIP window is outside the guest address space (non-canonical, wraps, or exceeds 32 bits)");
   return 0;
@@ -659,7 +696,7 @@ static void ApplyConfig(const std::vector<std::pair<Config::ConfigOption, std::s
 // Everything process-wide a request's compile (and, on a setup's first request, the context's creation) reads: the guest window,
 // the shim's state (Arm) and FEX's Config. Run once per request, before Configure and CompileRequest.
 static void Prepare(const Setup& s, uint64_t rip, const uint8_t* data, size_t size) {
-  W = {rip, size, data};
+  W = {s.st.region ? (rip & ~0xfffULL) : rip, size, data};
   Arm(s);
   ApplyConfig(s.sets);
 }
@@ -795,6 +832,802 @@ static bool Attempt(Context::ContextImpl* impl, Core::InternalThreadState* threa
   return true;
 }
 
+// ---------------------------------------------------------------- Stage 2 Variant C region discovery & stop bound
+namespace {
+constexpr uint32_t kRegionNoOff = 0xFFFFFFFFu;
+constexpr uint32_t kRegionMaxBlocks = 16;
+constexpr uint32_t kRegionMaxInsns = 128;
+constexpr uint32_t kRegionMaxLiteralExits = 4;
+constexpr uint32_t kRegionMaxWordsToSink = 256;
+constexpr uint32_t kRegionMaxBlockBytes = 32768;
+
+enum RegionInsnKind : uint8_t {
+  REG_INSN_FALLTHROUGH = 0,
+  REG_INSN_JMP = 1,
+  REG_INSN_JCC = 2,
+  REG_INSN_CALL_DIRECT = 3,
+  REG_INSN_COMPUTED = 4,
+};
+
+struct RegionClassifiedInsn {
+  bool ok = false;
+  const char* cut_why = "";
+  uint8_t len = 0;
+  uint8_t kind = REG_INSN_FALLTHROUGH;
+  uint32_t target_off = kRegionNoOff;
+  uint64_t target_rip = 0;
+  X86Tables::DecodedInst decoded {};
+};
+
+static RegionClassifiedInsn ClassifyRegionInsn(Frontend::Decoder* decoder, uint64_t page_base, const uint8_t* page_bytes,
+                                               uint32_t window_hi, uint32_t off, const uint64_t cut_mask[64]) {
+  using S = Frontend::Decoder::DecodedBlockStatus;
+  using namespace X86Tables;
+  RegionClassifiedInsn out {};
+  if (off >= window_hi) { out.cut_why = "page_boundary"; return out; }
+  if ((cut_mask[off >> 6] >> (off & 63)) & 1ULL) { out.cut_why = "caller_cut"; return out; }
+
+  auto res = decoder->DecodeSinglePageOffset(true, page_bytes, 0, window_hi, off, page_base);
+  if (res.Status != S::SUCCESS) {
+    out.cut_why = (res.Status == S::PARTIAL_DECODE_INST || res.Status == S::NOEXEC_INST) ? "page_boundary" : "decoder_error";
+    return out;
+  }
+  const auto& d = res.Inst;
+  if (d.InstSize == 0 || uint64_t(off) + d.InstSize > window_hi) { out.cut_why = "page_boundary"; return out; }
+  for (uint32_t b = off; b < off + d.InstSize; ++b) {
+    if ((cut_mask[b >> 6] >> (b & 63)) & 1ULL) { out.cut_why = "caller_cut"; return out; }
+  }
+  out.len = uint8_t(d.InstSize);
+  out.decoded = d;
+
+  // Classify via slice1 allowlist: automatically cuts SYSTEM, UNSUPPORTED, XSave/XRstor, STI, VERW, MOV CR8, etc.
+  const FexcSlice1::Verdict v = FexcSlice1::Classify(d, true);
+  if (v.kind != FexcSlice1::ALLOW) {
+    out.cut_why = v.kind == FexcSlice1::SYSTEM ? "system" : "unsupported_form";
+    return out;
+  }
+  // Cut x87, MMX, and MMX-register forms; admit standard SSE/SSE2/SSSE3/SSE4/AVX/AVX2/FMA (!mmreg).
+  if (v.x87 != 0 || v.mmx || v.mmreg) {
+    out.cut_why = v.x87 ? "x87" : "mmx";
+    return out;
+  }
+
+  const uint8_t op = d.OPRaw;
+  const uint8_t map = d.FexcMap;
+  const uint32_t f = d.Flags;
+  const bool has_modrm = (f & DecodeFlags::FLAG_DECODED_MODRM) != 0;
+  const uint8_t mod = (d.ModRM >> 6) & 3;
+  const uint8_t reg = (d.ModRM >> 3) & 7;
+  const bool is_mem = has_modrm && mod != 3;
+  const bool rex_w = (f & DecodeFlags::FLAG_REX_WIDENING) != 0;
+
+  // Cut AVX2 gathers (even when --bulk is active).
+  if (map == FEXC_MAP_VEX && (d.FexcVex & 3) == 2 && ((d.FexcVex >> 2) & 3) == 1 && d.FexcVexOp >= 0x90 && d.FexcVexOp <= 0x93) {
+    out.cut_why = "gather";
+    return out;
+  }
+  // Cut inline LDMXCSR / VLDMXCSR (changes MXCSR control/masks mid-region).
+  if ((map >= FEXC_MAP_TWO && map <= FEXC_MAP_TWO_66 && op == 0xAE && is_mem && reg == 2) ||
+      (map == FEXC_MAP_VEX && (d.FexcVex & 3) == 1 && ((d.FexcVex >> 2) & 3) == 0 && d.FexcVexOp == 0xAE && is_mem && reg == 2)) {
+    out.cut_why = "ldmxcsr";
+    return out;
+  }
+  // Allow inline PCMPxSTRx only when not forced through svc #STRING.
+  if (fexc_string_svc &&
+      ((map == FEXC_MAP_0F3A && op >= 0x60 && op <= 0x63) ||
+       (map == FEXC_MAP_VEX && (d.FexcVex & 3) == 3 && d.FexcVexOp >= 0x60 && d.FexcVexOp <= 0x63))) {
+    out.cut_why = "string_svc";
+    return out;
+  }
+  // Cut LOCK and atomic/RMW operations.
+  if ((f & DecodeFlags::FLAG_LOCK) != 0) { out.cut_why = "lock"; return out; }
+  if (map == FEXC_MAP_PRIMARY && (op == 0x86 || op == 0x87) && is_mem) { out.cut_why = "rmw_lock"; return out; }
+  if (map == FEXC_MAP_TWO && (op == 0xB0 || op == 0xB1 || op == 0xC0 || op == 0xC1 || op == 0xC7)) { out.cut_why = "rmw_lock"; return out; }
+  const bool rmw_primary = map == FEXC_MAP_PRIMARY && is_mem && (
+    (op < 0x38 && (op & 7) < 2) ||
+    ((op == 0x80 || op == 0x81 || op == 0x83) && reg != 7) ||
+    (op == 0xC0 || op == 0xC1 || op == 0xD0 || op == 0xD1 || op == 0xD2 || op == 0xD3) ||
+    ((op == 0xF6 || op == 0xF7) && (reg == 2 || reg == 3)) ||
+    op == 0xFE ||
+    (op == 0xFF && reg <= 1));
+  const bool rmw_two = map == FEXC_MAP_TWO && is_mem && (
+    op == 0xA4 || op == 0xA5 || op == 0xAC || op == 0xAD ||
+    op == 0xAB || op == 0xB3 || op == 0xBB ||
+    (op == 0xBA && reg >= 5));
+  if (rmw_primary || rmw_two) { out.cut_why = "rmw"; return out; }
+  // Cut string / REP operations.
+  if (map == FEXC_MAP_PRIMARY && ((op >= 0xA4 && op <= 0xA7) || (op >= 0xAA && op <= 0xAF))) { out.cut_why = "rep_string"; return out; }
+  // Cut helper-based 64-bit DIV / IDIV.
+  if (map == FEXC_MAP_PRIMARY && op == 0xF7 && (reg == 6 || reg == 7) && rex_w) { out.cut_why = "helper_div"; return out; }
+  // Cut multi-access forms (PUSH m, POP m, CALL m, ENTER).
+  if (map == FEXC_MAP_PRIMARY && (
+        (op == 0xFF && is_mem && (reg == 6 || reg == 2)) ||
+        (op == 0x8F && is_mem && reg == 0) ||
+        op == 0xC8)) {
+    out.cut_why = "multi_access";
+    return out;
+  }
+
+  // Classify control flow.
+  const bool is_jmp = map == FEXC_MAP_PRIMARY && (op == 0xEB || op == 0xE9);
+  const bool is_loop_jrcxz = map == FEXC_MAP_PRIMARY && (op >= 0xE0 && op <= 0xE3);
+  const bool is_jcc = (map == FEXC_MAP_PRIMARY && (op >= 0x70 && op <= 0x7F)) ||
+                      is_loop_jrcxz ||
+                      (map == FEXC_MAP_TWO && (op >= 0x80 && op <= 0x8F));
+  const bool is_call_direct = map == FEXC_MAP_PRIMARY && op == 0xE8;
+  const bool is_ret = map == FEXC_MAP_PRIMARY && (op == 0xC2 || op == 0xC3);
+  const bool is_indirect_jmp = map == FEXC_MAP_PRIMARY && op == 0xFF && reg == 4;
+  const bool is_indirect_call = map == FEXC_MAP_PRIMARY && op == 0xFF && reg == 2 && !is_mem;
+
+  if (is_jmp || is_jcc || is_call_direct) {
+    const int64_t rel = int64_t(d.Src[0].Literal());
+    if (is_call_direct && rel == 0) {
+      out.cut_why = "call_plus_zero";
+      return out;
+    }
+    const int64_t delta = int64_t(off) + int64_t(d.InstSize) + rel;
+    const uint64_t target_rip = page_base + uint64_t(delta);
+    if (!IsCanonical64(target_rip)) {
+      out.cut_why = "noncanonical_target";
+      return out;
+    }
+    out.target_rip = target_rip;
+    out.target_off = (delta >= 0 && delta < int64_t(window_hi)) ? uint32_t(delta) : kRegionNoOff;
+    out.kind = is_jmp ? REG_INSN_JMP : (is_jcc ? REG_INSN_JCC : REG_INSN_CALL_DIRECT);
+  } else if (is_ret || is_indirect_jmp || is_indirect_call) {
+    out.kind = REG_INSN_COMPUTED;
+  } else {
+    out.kind = REG_INSN_FALLTHROUGH;
+  }
+
+  out.ok = true;
+  return out;
+}
+
+struct DiscoveredRegion {
+  bool ok = false;
+  std::string decline_reason;
+  uint32_t span_lo = 0;
+  uint32_t span_hi = 0;
+  uint32_t closed_cycles = 0;
+  uint32_t join_count = 0;
+  uint32_t internal_taken = 0;
+  std::vector<X86Tables::DecodedInst> insts;
+  std::vector<Frontend::Decoder::RegionBlockDesc> blocks;
+  std::vector<FexcRegionEdge> internal_edges;
+  std::vector<uint32_t> initial_stop_offs;
+};
+
+static DiscoveredRegion DiscoverRegion(Frontend::Decoder* decoder, uint64_t rip, const uint8_t* page_bytes,
+                                       uint32_t window_hi, const std::vector<uint32_t>& region_cuts) {
+  DiscoveredRegion out {};
+  const uint64_t page_base = rip & ~0xfffULL;
+  const uint32_t entry_off = uint32_t(rip & 4095);
+  uint64_t cut_mask[64] {};
+  for (uint32_t c : region_cuts) {
+    if (c < 4096) cut_mask[c >> 6] |= 1ULL << (c & 63);
+  }
+
+  struct WorkInsn {
+    uint32_t off = 0;
+    uint8_t len = 0;
+    X86Tables::DecodedInst decoded {};
+  };
+  struct OutEdge {
+    uint8_t is_taken = 0;
+    uint32_t src_insn_off = 0;
+    uint32_t target_off = kRegionNoOff;
+    uint64_t target_rip = 0;
+    bool is_call = false;
+    bool is_computed = false;
+    bool is_cut = false;
+  };
+  struct WorkBlock {
+    uint32_t start = 0;
+    uint32_t end = 0;
+    std::vector<WorkInsn> insns;
+    std::vector<OutEdge> outs;
+  };
+  struct Cand {
+    int prio = 0;
+    uint32_t dist = 0;
+    uint32_t target_off = 0;
+    int seq = 0;
+  };
+  struct EvalResult {
+    bool reducible = false;
+    bool profitable = false;
+    uint32_t merged_literal_exits = 0;
+    uint32_t closed_cycles = 0;
+    uint32_t join_count = 0;
+    uint32_t internal_taken = 0;
+    bool is_header[kRegionMaxBlocks] {};
+    bool is_join[kRegionMaxBlocks] {};
+  };
+
+  auto evaluate = [&](const std::vector<WorkBlock>& blks) -> EvalResult {
+    EvalResult er {};
+    const size_t N = blks.size();
+    if (N == 0 || N > kRegionMaxBlocks) return er;
+    auto find_start = [&](uint32_t st) -> int {
+      for (size_t i = 0; i < N; ++i) if (blks[i].start == st) return int(i);
+      return -1;
+    };
+    std::vector<std::vector<uint8_t>> succs(N), preds(N);
+    uint8_t in_deg[kRegionMaxBlocks] {};
+    std::vector<uint64_t> ext_targets;
+    uint32_t call_exits = 0;
+
+    for (size_t bi = 0; bi < N; ++bi) {
+      for (const auto& e : blks[bi].outs) {
+        if (e.is_computed) continue;
+        if (e.is_call) {
+          call_exits++;
+          continue;
+        }
+        int dst = (!e.is_cut && e.target_off != kRegionNoOff) ? find_start(e.target_off) : -1;
+        if (dst >= 0) {
+          succs[bi].push_back(uint8_t(dst));
+          preds[dst].push_back(uint8_t(bi));
+          in_deg[dst]++;
+          if (e.is_taken) er.internal_taken++;
+        } else {
+          if (std::find(ext_targets.begin(), ext_targets.end(), e.target_rip) == ext_targets.end()) {
+            ext_targets.push_back(e.target_rip);
+          }
+        }
+      }
+    }
+    er.merged_literal_exits = uint32_t(ext_targets.size()) + call_exits;
+
+    // Bitmask dominators for N <= 16 blocks (block 0 is root).
+    uint16_t dom[kRegionMaxBlocks] {};
+    const uint16_t all_mask = uint16_t((1u << N) - 1u);
+    dom[0] = 1u;
+    for (size_t i = 1; i < N; ++i) dom[i] = all_mask;
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (size_t i = 1; i < N; ++i) {
+        if (preds[i].empty()) {
+          if (dom[i] != uint16_t(1u << i)) { dom[i] = uint16_t(1u << i); changed = true; }
+          continue;
+        }
+        uint16_t d = all_mask;
+        for (uint8_t p : preds[i]) d &= dom[p];
+        d |= uint16_t(1u << i);
+        if (d != dom[i]) { dom[i] = d; changed = true; }
+      }
+    }
+    for (size_t i = 0; i < N; ++i) {
+      if ((dom[i] & 1u) == 0) return er; // unreachable block
+    }
+
+    std::vector<std::vector<uint8_t>> dag_succ(N);
+    uint32_t backedges = 0;
+    for (size_t u = 0; u < N; ++u) {
+      for (uint8_t v : succs[u]) {
+        if ((dom[u] >> v) & 1u) {
+          backedges++;
+          er.is_header[v] = true;
+        } else {
+          dag_succ[u].push_back(v);
+        }
+      }
+    }
+    uint8_t color[kRegionMaxBlocks] {};
+    bool reducible = true;
+    std::function<void(uint8_t)> dfs = [&](uint8_t u) {
+      color[u] = 1;
+      for (uint8_t v : dag_succ[u]) {
+        if (color[v] == 1) { reducible = false; return; }
+        if (color[v] == 0) dfs(v);
+      }
+      color[u] = 2;
+    };
+    for (size_t i = 0; i < N && reducible; ++i) if (color[i] == 0) dfs(uint8_t(i));
+
+    uint32_t joins = 0;
+    for (size_t i = 0; i < N; ++i) {
+      const uint32_t eff_in = uint32_t(in_deg[i]) + (i == 0 ? 1u : 0u);
+      er.is_join[i] = eff_in >= 2;
+      if (er.is_join[i]) joins++;
+    }
+    er.reducible = reducible;
+    er.closed_cycles = reducible ? backedges : 0;
+    er.join_count = joins;
+    er.profitable = reducible && (er.closed_cycles > 0 || (er.internal_taken > 0 && er.join_count > 0));
+    return er;
+  };
+
+  std::vector<WorkBlock> blocks;
+  blocks.reserve(kRegionMaxBlocks);
+  std::vector<uint32_t> byte_owner(4096, kRegionNoOff);
+  std::vector<bool> visited_start(4096, false);
+  std::vector<Cand> worklist;
+  uint32_t total_insns = 0;
+  int next_seq = 0;
+
+  std::vector<WorkBlock> best_blocks;
+  EvalResult best_eval {};
+
+  auto maybe_snapshot = [&]() {
+    EvalResult er = evaluate(blocks);
+    if (er.reducible && er.profitable && er.merged_literal_exits <= kRegionMaxLiteralExits) {
+      best_blocks = blocks;
+      best_eval = er;
+    }
+  };
+
+  auto find_block_by_start = [&](uint32_t st) -> int {
+    for (size_t i = 0; i < blocks.size(); ++i) if (blocks[i].start == st) return int(i);
+    return -1;
+  };
+  auto find_block_owning = [&](uint32_t off) -> int {
+    for (size_t i = 0; i < blocks.size(); ++i) {
+      if (off >= blocks[i].start && off < blocks[i].end) {
+        for (const auto& ins : blocks[i].insns) if (ins.off == off) return int(i);
+      }
+    }
+    return -1;
+  };
+  auto split_block_at = [&](uint32_t target_off) -> int {
+    int bi = find_block_by_start(target_off);
+    if (bi >= 0) return bi;
+    bi = find_block_owning(target_off);
+    if (bi < 0 || blocks.size() >= kRegionMaxBlocks) return -1;
+    size_t split_i = 0;
+    for (; split_i < blocks[bi].insns.size(); ++split_i) {
+      if (blocks[bi].insns[split_i].off == target_off) break;
+    }
+    if (split_i == 0 || split_i >= blocks[bi].insns.size()) return bi;
+    WorkBlock tail;
+    tail.start = target_off;
+    tail.end = blocks[bi].end;
+    tail.insns.assign(blocks[bi].insns.begin() + split_i, blocks[bi].insns.end());
+    tail.outs = std::move(blocks[bi].outs);
+
+    blocks[bi].insns.resize(split_i);
+    blocks[bi].end = target_off;
+    blocks[bi].outs.clear();
+    OutEdge ft {};
+    ft.is_taken = 0;
+    ft.src_insn_off = blocks[bi].insns.back().off;
+    ft.target_off = target_off;
+    ft.target_rip = page_base + target_off;
+    blocks[bi].outs.push_back(ft);
+
+    blocks.push_back(std::move(tail));
+    return int(blocks.size() - 1);
+  };
+  auto enqueue_edge = [&](const OutEdge& e) {
+    if (e.is_call || e.is_computed || e.is_cut) return;
+    if (e.target_off == kRegionNoOff || e.target_off >= window_hi) return;
+    Cand c;
+    c.target_off = e.target_off;
+    c.seq = next_seq++;
+    if (byte_owner[e.target_off] == e.target_off) {
+      c.prio = 0; c.dist = 0;
+    } else if (e.target_off < e.src_insn_off) {
+      c.prio = 1; c.dist = e.src_insn_off - e.target_off;
+    } else if (!e.is_taken) {
+      c.prio = 2; c.dist = 0;
+    } else {
+      c.prio = 3; c.dist = e.target_off - e.src_insn_off;
+    }
+    worklist.push_back(c);
+  };
+
+  const char* root_cut = "";
+  auto build_block = [&](uint32_t start_off, const char*& out_cut) -> int {
+    out_cut = "";
+    if (blocks.size() >= kRegionMaxBlocks) { out_cut = "budget_blocks"; return -1; }
+    if (total_insns >= kRegionMaxInsns) { out_cut = "budget_insns"; return -1; }
+    WorkBlock blk;
+    blk.start = start_off;
+    blk.end = start_off;
+    uint32_t cur = start_off;
+
+    while (true) {
+      if (cur == window_hi) {
+        if (blk.insns.empty()) { out_cut = "page_boundary"; return -1; }
+        OutEdge ft {};
+        ft.is_taken = 0; ft.is_cut = true;
+        ft.src_insn_off = blk.insns.back().off;
+        ft.target_rip = page_base + uint64_t(cur);
+        blk.outs.push_back(ft);
+        break;
+      }
+      if (byte_owner[cur] != kRegionNoOff) {
+        if (byte_owner[cur] == cur && !blk.insns.empty()) {
+          OutEdge ft {};
+          ft.is_taken = 0;
+          ft.src_insn_off = blk.insns.back().off;
+          ft.target_off = cur;
+          ft.target_rip = page_base + cur;
+          blk.outs.push_back(ft);
+          break;
+        }
+        if (blk.insns.empty()) { out_cut = "overlap"; return -1; }
+        OutEdge cut {};
+        cut.is_taken = 0; cut.is_cut = true;
+        cut.src_insn_off = blk.insns.back().off;
+        cut.target_rip = page_base + cur;
+        blk.outs.push_back(cut);
+        break;
+      }
+      if (total_insns >= kRegionMaxInsns) {
+        if (blk.insns.empty()) { out_cut = "budget_insns"; return -1; }
+        OutEdge cut {};
+        cut.is_taken = 0; cut.is_cut = true;
+        cut.src_insn_off = blk.insns.back().off;
+        cut.target_rip = page_base + cur;
+        blk.outs.push_back(cut);
+        break;
+      }
+
+      RegionClassifiedInsn ci = ClassifyRegionInsn(decoder, page_base, page_bytes, window_hi, cur, cut_mask);
+      if (!ci.ok) {
+        if (blk.insns.empty()) { out_cut = ci.cut_why; return -1; }
+        OutEdge cut {};
+        cut.is_taken = 0; cut.is_cut = true;
+        cut.src_insn_off = blk.insns.back().off;
+        cut.target_rip = page_base + cur;
+        blk.outs.push_back(cut);
+        break;
+      }
+      bool overlaps = false;
+      for (uint32_t b = cur; b < cur + ci.len; ++b) {
+        if (byte_owner[b] != kRegionNoOff) { overlaps = true; break; }
+      }
+      if (overlaps) {
+        if (blk.insns.empty()) { out_cut = "overlap"; return -1; }
+        OutEdge cut {};
+        cut.is_taken = 0; cut.is_cut = true;
+        cut.src_insn_off = blk.insns.back().off;
+        cut.target_rip = page_base + cur;
+        blk.outs.push_back(cut);
+        break;
+      }
+
+      WorkInsn wi {cur, ci.len, ci.decoded};
+      blk.insns.push_back(wi);
+      for (uint32_t b = cur; b < cur + ci.len; ++b) byte_owner[b] = cur;
+      total_insns++;
+      const uint32_t next_off = cur + ci.len;
+      blk.end = next_off;
+
+      if (ci.kind == REG_INSN_FALLTHROUGH) {
+        cur = next_off;
+        continue;
+      }
+      if (ci.kind == REG_INSN_JMP) {
+        OutEdge e {};
+        e.is_taken = 1; e.src_insn_off = cur;
+        e.target_off = ci.target_off; e.target_rip = ci.target_rip;
+        blk.outs.push_back(e);
+        break;
+      }
+      if (ci.kind == REG_INSN_JCC) {
+        OutEdge taken {};
+        taken.is_taken = 1; taken.src_insn_off = cur;
+        taken.target_off = ci.target_off; taken.target_rip = ci.target_rip;
+        blk.outs.push_back(taken);
+
+        OutEdge ft {};
+        ft.is_taken = 0; ft.src_insn_off = cur;
+        ft.target_off = next_off < window_hi ? next_off : kRegionNoOff;
+        ft.target_rip = page_base + uint64_t(next_off);
+        ft.is_cut = next_off >= window_hi;
+        blk.outs.push_back(ft);
+        break;
+      }
+      if (ci.kind == REG_INSN_CALL_DIRECT) {
+        OutEdge e {};
+        e.is_taken = 1; e.is_call = true; e.src_insn_off = cur;
+        e.target_off = ci.target_off; e.target_rip = ci.target_rip;
+        blk.outs.push_back(e);
+        break;
+      }
+      if (ci.kind == REG_INSN_COMPUTED) {
+        OutEdge e {};
+        e.is_taken = 1; e.is_computed = true; e.src_insn_off = cur;
+        blk.outs.push_back(e);
+        break;
+      }
+      break;
+    }
+
+    blocks.push_back(std::move(blk));
+    return int(blocks.size() - 1);
+  };
+
+  visited_start[entry_off] = true;
+  int root = build_block(entry_off, root_cut);
+  if (root < 0) {
+    out.decline_reason = std::string("root_cut:") + root_cut;
+    return out;
+  }
+  for (const auto& e : blocks[root].outs) enqueue_edge(e);
+  maybe_snapshot();
+
+  while (!worklist.empty()) {
+    size_t best_idx = 0;
+    for (size_t i = 1; i < worklist.size(); ++i) {
+      const auto& a = worklist[i];
+      const auto& b = worklist[best_idx];
+      if (a.prio != b.prio ? a.prio < b.prio : (a.dist != b.dist ? a.dist < b.dist : a.seq < b.seq)) {
+        best_idx = i;
+      }
+    }
+    Cand c = worklist[best_idx];
+    worklist.erase(worklist.begin() + best_idx);
+    if (find_block_by_start(c.target_off) >= 0) continue;
+
+    if (byte_owner[c.target_off] != kRegionNoOff) {
+      if (byte_owner[c.target_off] == c.target_off) {
+        if (split_block_at(c.target_off) >= 0) maybe_snapshot();
+      }
+      continue;
+    }
+    if (visited_start[c.target_off]) continue;
+    visited_start[c.target_off] = true;
+    const char* cut = "";
+    int bi = build_block(c.target_off, cut);
+    if (bi >= 0) {
+      for (const auto& e : blocks[bi].outs) enqueue_edge(e);
+      maybe_snapshot();
+    }
+  }
+
+  EvalResult final_eval = evaluate(blocks);
+  const std::vector<WorkBlock>* chosen = nullptr;
+  EvalResult chosen_eval {};
+  if (final_eval.reducible && final_eval.profitable && final_eval.merged_literal_exits <= kRegionMaxLiteralExits) {
+    chosen = &blocks;
+    chosen_eval = final_eval;
+  } else if (!best_blocks.empty()) {
+    chosen = &best_blocks;
+    chosen_eval = best_eval;
+  } else {
+    if (!final_eval.reducible) out.decline_reason = "irreducible_cfg";
+    else if (final_eval.merged_literal_exits > kRegionMaxLiteralExits) out.decline_reason = "too_many_literal_exits";
+    else out.decline_reason = "no_multiblock_gain";
+    return out;
+  }
+
+  // Finalize blocks (Block 0 is guaranteed to be `entry_off` with IsEntryPoint = true).
+  const auto& B = *chosen;
+  const size_t N = B.size();
+  auto find_chosen = [&](uint32_t st) -> int {
+    for (size_t i = 0; i < N; ++i) if (B[i].start == st) return int(i);
+    return -1;
+  };
+  uint32_t lo = 4096, hi = 0;
+  for (size_t bi = 0; bi < N; ++bi) {
+    lo = std::min(lo, B[bi].start);
+    hi = std::max(hi, B[bi].end);
+    Frontend::Decoder::RegionBlockDesc desc {};
+    desc.Entry = page_base + B[bi].start;
+    desc.Size = B[bi].end - B[bi].start;
+    desc.FirstInst = uint32_t(out.insts.size());
+    desc.NumInstructions = uint32_t(B[bi].insns.size());
+    desc.IsEntryPoint = (bi == 0);
+    for (const auto& ins : B[bi].insns) out.insts.push_back(ins.decoded);
+    out.blocks.push_back(desc);
+
+    for (const auto& e : B[bi].outs) {
+      if (e.is_call || e.is_computed || e.is_cut || e.target_off == kRegionNoOff) continue;
+      if (find_chosen(e.target_off) >= 0) {
+        out.internal_edges.push_back({page_base + e.src_insn_off, page_base + e.target_off, e.is_taken});
+      }
+    }
+    if (chosen_eval.is_header[bi]) {
+      out.initial_stop_offs.push_back(B[bi].start);
+    }
+  }
+  // Every SETTING_REGION object requires stops_count > 0: on an acyclic diamond (no backedges),
+  // mark the first non-entry join block (or block 1) as a canonical RegionStop.
+  if (out.initial_stop_offs.empty()) {
+    uint32_t pick = B.size() > 1 ? B[1].start : B[0].start;
+    for (size_t bi = 1; bi < N; ++bi) {
+      if (chosen_eval.is_join[bi]) { pick = B[bi].start; break; }
+    }
+    out.initial_stop_offs.push_back(pick);
+  }
+
+  if (lo > entry_off || entry_off >= hi || hi > window_hi || hi - lo == 0) {
+    out.decline_reason = "invalid_span";
+    return out;
+  }
+  out.ok = true;
+  out.span_lo = lo;
+  out.span_hi = hi;
+  out.closed_cycles = chosen_eval.closed_cycles;
+  out.join_count = chosen_eval.join_count;
+  out.internal_taken = chosen_eval.internal_taken;
+  return out;
+}
+
+struct StopBoundResult {
+  bool ok = false;
+  bool acyclic = false;
+  uint32_t max_words = 0;
+  uint32_t argmax_off = 0;
+  std::vector<uint32_t> best_next; // indexed by word index (off / 4), kRegionNoOff if sink/stop
+};
+
+// Verify native CFG acyclicity (with edges severed at RegionStops and external exits) and compute exact
+// longest-path-to-sink in retired native words from every word in [4, tail_off).
+static StopBoundResult AnalyzeRegionStopBound(const std::vector<uint8_t>& code, uint32_t tail_off,
+                                              const std::vector<FexcRegionStop>& stops,
+                                              const std::vector<uint32_t>& dispatch_exits,
+                                              const std::vector<std::pair<uint32_t, uint32_t>>& probe_branches) {
+  StopBoundResult res {};
+  if (tail_off < 8 || tail_off > code.size() || (tail_off & 3) != 0) return res;
+  const uint32_t nwords = tail_off / 4;
+  std::vector<uint8_t> is_stop(nwords, 0);
+  std::vector<uint8_t> is_dispatch(nwords, 0);
+  std::vector<uint32_t> probe_ret(nwords, kRegionNoOff);
+
+  for (const auto& s : stops) {
+    if ((s.native_offset & 3) != 0 || s.native_offset <= 4 || s.native_offset >= tail_off) return res;
+    if (is_stop[s.native_offset / 4]) return res; // duplicate stop
+    is_stop[s.native_offset / 4] = 1;
+  }
+  for (uint32_t o : dispatch_exits) {
+    if ((o & 3) != 0 || o < 4 || o >= tail_off) return res;
+    is_dispatch[o / 4] = 1;
+  }
+  for (auto [o, _] : probe_branches) {
+    if ((o & 3) != 0 || o < 8 || o >= tail_off) return res;
+    // Preceding word is `adr x0, <Back>`.
+    uint32_t pw = 0;
+    std::memcpy(&pw, code.data() + o - 4, 4);
+    if ((pw & 0x9f000000u) != 0x10000000u) return res;
+    const uint32_t immlo = (pw >> 29) & 3u;
+    const uint32_t immhi = (pw >> 5) & 0x7ffffu;
+    const int32_t simm = int32_t((immhi << 2 | immlo) << 11) >> 11;
+    const int64_t back = int64_t(o - 4) + int64_t(simm);
+    if (back < 4 || back >= int64_t(tail_off) || (back & 3) != 0) return res;
+    probe_ret[o / 4] = uint32_t(back / 4);
+  }
+
+  // Decode outgoing edges (succ_word, edge_weight_words) for words in [4, tail_off).
+  // Note: FEX's `Align(alignof(JITCodeTail))` may place a single unreachable 0x00000000 padding word at tail_off - 4.
+  struct Edge { uint32_t to; uint32_t wt; };
+  std::vector<std::array<Edge, 2>> adj(nwords);
+  std::vector<uint8_t> deg(nwords, 0);
+  std::vector<uint8_t> is_sink(nwords, 0);
+  std::vector<uint8_t> invalid_word(nwords, 0);
+
+  for (uint32_t i = 1; i < nwords; ++i) {
+    const uint32_t off = i * 4;
+    uint32_t w = 0;
+    std::memcpy(&w, code.data() + off, 4);
+    auto add = [&](int64_t target_off, uint32_t wt) -> bool {
+      if (target_off < 4 || target_off >= int64_t(tail_off) || (target_off & 3) != 0) return false;
+      adj[i][deg[i]++] = {uint32_t(target_off / 4), wt};
+      return true;
+    };
+    if (is_dispatch[i]) {
+      if (is_stop[i]) return res;
+      is_sink[i] = 1;
+      continue;
+    }
+    if (probe_ret[i] != kRegionNoOff) {
+      if (is_stop[i]) return res;
+      adj[i][deg[i]++] = {probe_ret[i], 12}; // shared probe thunk + branch back
+      continue;
+    }
+    if ((w & 0xffe0001fu) == 0xd4200000u) { // brk #imm
+      if (is_stop[i]) return res;
+      is_sink[i] = 1;
+      continue;
+    }
+    if (w == (0xd4000001u | (uint32_t(FEXC_SVC_LINK) << 5))) { // svc #LINK
+      if (is_stop[i]) return res;
+      is_sink[i] = 1;
+      continue;
+    }
+    if ((w & 0xffe0001fu) == 0xd4000001u) { // other svc (never a RegionStop)
+      if (is_stop[i]) return res;
+      if (!add(int64_t(off) + 4, 1)) invalid_word[i] = 1;
+      continue;
+    }
+    if ((w & 0xfc000000u) == 0x14000000u) { // b imm26
+      const int64_t imm = int64_t(int32_t(w << 6) >> 6) * 4;
+      if (!add(int64_t(off) + imm, 1)) invalid_word[i] = 1;
+      continue;
+    }
+    if ((w & 0xff000010u) == 0x54000000u || (w & 0x7e000000u) == 0x34000000u) { // b.cond / cbz / cbnz
+      const int64_t imm = int64_t(int32_t((w >> 5) << 13) >> 13) * 4;
+      if (!add(int64_t(off) + 4, 1) || !add(int64_t(off) + imm, 1)) invalid_word[i] = 1;
+      continue;
+    }
+    if ((w & 0x7e000000u) == 0x36000000u) { // tbz / tbnz
+      const int64_t imm = int64_t(int32_t((w >> 5) << 18) >> 18) * 4;
+      if (!add(int64_t(off) + 4, 1) || !add(int64_t(off) + imm, 1)) invalid_word[i] = 1;
+      continue;
+    }
+    if (w == 0) {
+      invalid_word[i] = 1; // alignment padding or invalid udf #0
+      continue;
+    }
+    if (i + 1 < nwords) {
+      adj[i][deg[i]++] = {i + 1, 1};
+    } else {
+      invalid_word[i] = 1;
+    }
+  }
+
+  // BFS reachability from entry (+4 = word 1): every reachable word must be valid, and every RegionStop must be reachable.
+  std::vector<uint8_t> reachable(nwords, 0);
+  std::vector<uint32_t> q;
+  q.push_back(1);
+  reachable[1] = 1;
+  for (size_t qi = 0; qi < q.size(); ++qi) {
+    const uint32_t u = q[qi];
+    if (invalid_word[u]) return res;
+    for (uint8_t k = 0; k < deg[u]; ++k) {
+      const uint32_t v = adj[u][k].to;
+      if (!reachable[v]) {
+        reachable[v] = 1;
+        q.push_back(v);
+      }
+    }
+  }
+  for (const auto& s : stops) {
+    if (!reachable[s.native_offset / 4]) return res;
+  }
+
+  // DFS over reachable words to check acyclicity and compute DP longest path to sink/stop.
+  // Edges INTO a stop/sink node terminate with edge weight (never recurse into a stop node),
+  // while starting from a stop node itself measures the full distance until the next stop/sink.
+  std::vector<uint8_t> color(nwords, 0);
+  std::vector<uint32_t> dp(nwords, 0);
+  res.best_next.assign(nwords, kRegionNoOff);
+  bool acyclic = true;
+
+  std::function<uint32_t(uint32_t)> solve = [&](uint32_t u) -> uint32_t {
+    if (is_sink[u]) return 0;
+    if (color[u] == 2) return dp[u];
+    if (color[u] == 1) { acyclic = false; return 0; }
+    color[u] = 1;
+    uint32_t best = 0;
+    uint32_t bnext = kRegionNoOff;
+    for (uint8_t k = 0; k < deg[u]; ++k) {
+      const auto [v, wt] = adj[u][k];
+      uint32_t cand = wt;
+      if (!is_stop[v] && !is_sink[v]) {
+        cand += solve(v);
+        if (!acyclic) return 0;
+      }
+      if (cand > best) {
+        best = cand;
+        bnext = (!is_stop[v] && !is_sink[v]) ? v : kRegionNoOff;
+      }
+    }
+    color[u] = 2;
+    dp[u] = best;
+    res.best_next[u] = bnext;
+    return best;
+  };
+
+  uint32_t max_w = 0, argmax = 4;
+  for (uint32_t i = 1; i < nwords && acyclic; ++i) {
+    if (!reachable[i]) continue;
+    uint32_t d = solve(i);
+    if (d > max_w) { max_w = d; argmax = i * 4; }
+  }
+  res.ok = true;
+  res.acyclic = acyclic;
+  res.max_words = max_w;
+  res.argmax_off = argmax;
+  return res;
+}
+} // namespace
+
 // One compile of `size` guest bytes at `rip` under the configured setup `s` (ResetGlobals has run; ParseArgs, CheckWindow,
 // Prepare and Configure passed). `rep` collects the outputs instead of stdout/--out/--object (set only by --serve).
 static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, size_t size, Reply* rep) {
@@ -822,7 +1655,122 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
     state.cs_cached = Core::CPUState::CalculateGDTBase(*g);
     g->L = bitness == 64; g->D = bitness != 64;
   }
-  {
+  uint32_t region_lo = 0, region_hi = 0, region_max_words = 0;
+  std::string region_decline;
+  if (st.region) {
+    auto* impl = static_cast<Context::ContextImpl*>(kc->ctx.get());
+    DiscoveredRegion dr = DiscoverRegion(thread->FrontendDecoder.get(), rip, data, uint32_t(size), s.region_cuts);
+    if (!dr.ok) {
+      region_decline = dr.decline_reason;
+    } else {
+      region_lo = dr.span_lo;
+      region_hi = dr.span_hi;
+      std::vector<uint32_t> stop_offs = dr.initial_stop_offs;
+      const uint64_t page_base = rip & ~0xfffULL;
+      for (int pass = 0; pass < 2; ++pass) {
+        const Window w = W; const uint64_t extent = Extent; const uint32_t read = fexc_args_read;
+        ResetGlobals();
+        W = w; Extent = extent; fexc_args_read = read;
+        Arm(s);
+        fexc_no_afp = !hf.SupportsAFP;
+        fexc_region = true;
+        fexc_region_cut = false;
+        fexc_ext_conds = 0;
+        fexc_ext_stop = -1;
+        for (const auto& e : dr.internal_edges) fexc_region_edges.insert(e);
+        for (uint32_t so : stop_offs) fexc_region_stop_guest_offs.insert(so);
+        fexc_x87_run = fexc_x87_run_entry = FEXC_RUN_CLOSED;
+
+        thread->FrontendDecoder->SetupDecodedRegion(
+          rip, page_base + region_lo, page_base + region_hi, true,
+          dr.insts.data(), dr.insts.size(), dr.blocks.data(), dr.blocks.size());
+        int blocks = 0, links = 0;
+        (void)Attempt(impl, thread, rip, 0, false, blocks, links);
+        thread->CPUBackend->ClearRelocations();
+        impl->GetLatest()->Reset();
+
+        if (!Cap.fired || fexc_region_cut) { region_decline = "region_lowering_cut"; break; }
+        if (Cap.spill_bytes != 0) { region_decline = "spill"; break; }
+        if (Cap.code.size() > kRegionMaxBlockBytes) { region_decline = "exceeds_max_block_bytes"; break; }
+        if (Cap.dispatch_exits.size() > 1) { region_decline = "too_many_dispatch_exits"; break; }
+        if (Cap.region_stops.empty()) { region_decline = "no_region_stops"; break; }
+
+        uint32_t tail_off = 0;
+        if (Cap.code.size() < 8) { region_decline = "bad_layout"; break; }
+        std::memcpy(&tail_off, Cap.code.data(), 4);
+        if (tail_off < 8 || tail_off > Cap.code.size()) { region_decline = "bad_layout"; break; }
+
+        int lit_exits = 0;
+        for (size_t o = 4; o + 4 <= tail_off; o += 4) {
+          uint32_t word; std::memcpy(&word, Cap.code.data() + o, 4);
+          lit_exits += word == (0xd4000001u | uint32_t(FEXC_SVC_LINK) << 5);
+        }
+        if (lit_exits > int(kRegionMaxLiteralExits)) { region_decline = "too_many_literal_exits"; break; }
+
+        std::sort(Cap.region_stops.begin(), Cap.region_stops.end(),
+                  [](const FexcRegionStop& a, const FexcRegionStop& b) { return a.native_offset < b.native_offset; });
+
+        StopBoundResult sb = AnalyzeRegionStopBound(Cap.code, tail_off, Cap.region_stops, Cap.dispatch_exits, Cap.probe_branches);
+        if (sb.ok && sb.acyclic && sb.max_words <= kRegionMaxWordsToSink) {
+          region_max_words = sb.max_words;
+          Extent = std::max<uint64_t>(Extent, region_hi);
+          region_decline.clear();
+          break;
+        }
+        if (pass == 0 && sb.ok && sb.acyclic && sb.max_words > kRegionMaxWordsToSink) {
+          // Trace longest path and insert an extra canonical stop on the interior guest block closest to midpoint.
+          std::vector<uint32_t> path_offs;
+          uint32_t cur = sb.argmax_off / 4;
+          while (cur != kRegionNoOff && cur < sb.best_next.size() && path_offs.size() <= sb.max_words + 1) {
+            path_offs.push_back(cur * 4);
+            cur = sb.best_next[cur];
+          }
+          const size_t target_step = path_offs.size() / 2;
+          uint32_t best_blk_off = kRegionNoOff;
+          size_t best_dist = SIZE_MAX;
+          auto already_stop = [&](uint32_t goff) {
+            return std::find(stop_offs.begin(), stop_offs.end(), goff) != stop_offs.end();
+          };
+          for (size_t step = 0; step < path_offs.size(); ++step) {
+            const uint32_t noff = path_offs[step];
+            // Find owning PC entry <= noff.
+            uint32_t goff = kRegionNoOff;
+            for (const auto& p : Cap.pcs) {
+              if (p.second <= noff) goff = uint32_t(p.first);
+              else break;
+            }
+            if (goff == kRegionNoOff) continue;
+            // Find owning discovered block.
+            for (size_t bi = 0; bi < dr.blocks.size(); ++bi) {
+              const uint32_t bstart = uint32_t(dr.blocks[bi].Entry - page_base);
+              const uint32_t bend = bstart + uint32_t(dr.blocks[bi].Size);
+              if (goff >= bstart && goff < bend && !already_stop(bstart)) {
+                const size_t dist = step > target_step ? step - target_step : target_step - step;
+                if (dist < best_dist) { best_dist = dist; best_blk_off = bstart; }
+                break;
+              }
+            }
+          }
+          if (best_blk_off != kRegionNoOff) {
+            stop_offs.push_back(best_blk_off);
+            continue;
+          }
+        }
+        region_decline = !sb.ok ? "invalid_stop_layout" : (!sb.acyclic ? "unstopped_cycle" : "stop_bound_exceeded");
+        break;
+      }
+      fexc_region = false;
+    }
+    if (!region_decline.empty()) {
+      Cap.fired = false;
+      Json j;
+      j.open('{');
+      j.kv("status", "declined").kv("reason", region_decline);
+      j.end_obj();
+      Emit(j, rep, s.out);
+      return 1;
+    }
+  } else {
     // FEX's CompileBlock without its caches: the block is never entered into the context's lookup cache (which would answer
     // a later request at this RIP with this block), its relocations are cleared and its code buffer is emptied (the hook
     // has copied the code), so the context holds nothing of this request afterwards.
@@ -902,6 +1850,7 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
     j.obj("settings").kv("profile", st.profile).kv("block_cutting", slice1 ? "allowlist" : "none")
      .kv("exits", slice1 ? "dispatcher_gate" : "linked").kv("tso", st.tso).kv("multiblock", st.multiblock).kv("dense_pc_table", st.dense_pc).kv("end_marker", st.end_marker)
      .kv("fresh_context_per_request", true);   // (a kept context holds nothing of earlier requests: see the compile above)
+    if (st.region) j.kv("region", true);
     if (!configs.empty()) {   // only when given: output without --config is unchanged
       j.obj("config");
       for (auto& c : configs) j.kv(c.first.c_str(), c.second);
@@ -922,13 +1871,21 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
       CutJson(j);
       j.end_obj();
     }
+    if (st.region) {
+      j.obj("region").kv("span_lo", region_lo).kv("span_hi", region_hi).kv("guest_bytes", region_hi - region_lo)
+       .kv("max_words_to_stop", region_max_words);
+      j.arr("stops");
+      for (auto& rs : Cap.region_stops) j.elem_obj().kv("native_offset", rs.native_offset).kv("guest_offset", rs.guest_offset).end_obj();
+      j.end_arr().end_obj();
+    }
     j.arr("diagnostics"); for (auto& d : Diagnostics) { j.sep(); j.s += '"' + Json::esc(d) + '"'; } j.end_arr();
     j.end_obj();
     Emit(j, rep, s.out);
     return 1;
   }
 
-  JoinSites(rip);
+  const uint64_t guest_base = st.region ? (rip & ~0xfffULL) : rip;
+  JoinSites(guest_base);
   std::string end_reason_str;   // guest.end.reason, also recorded in the binary object
   {
     const auto by_native = [](const FexcSiteInfo& a, const FexcSiteInfo& b) { return a.native_offset < b.native_offset; };
@@ -959,13 +1916,16 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
   }
   // Why translation stopped (guest.end; its reason is also in the object).
   std::string end_detail;
-  const uint64_t end_rip = rip + Cap.info.TotalLength;
+  const uint64_t end_rip = st.region ? (guest_base + region_hi) : (rip + Cap.info.TotalLength);
   {
     const auto& lb = Cap.blocks.back();
     std::string& reason = end_reason_str;
     std::string& detail = end_detail;
     // FEX appends a placeholder "instruction" (no table entry) for whatever stopped the decode.
-    if (fexc_cut.reason) {
+    if (st.region) {
+      reason = "block_ending_instruction"; detail = "region";
+    }
+    else if (fexc_cut.reason) {
       reason = CutReasonName(); detail = CutDetail();
     }
     else if (Cap.info.TotalInstructions < Cap.insts.size()) {
@@ -1117,8 +2077,8 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
     j.arr("instructions");
     uint64_t idx = 0;
     for (auto& i : Cap.insts) {
-      j.elem_obj().kv("translated", idx++ < Cap.info.TotalInstructions).kv("rip", Hex64(i.pc)).kv("offset", i.pc - rip).kv("size", i.size).kv("name", i.name).kv("ends_block", i.block_end).kv("sets_rip", i.sets_rip);
-      if (dumps && InWindow(i.pc, i.size)) j.kv("bytes_hex", Hex(W.bytes + (i.pc - rip), i.size));
+      j.elem_obj().kv("translated", idx++ < Cap.info.TotalInstructions).kv("rip", Hex64(i.pc)).kv("offset", i.pc - guest_base).kv("size", i.size).kv("name", i.name).kv("ends_block", i.block_end).kv("sets_rip", i.sets_rip);
+      if (dumps && InWindow(i.pc, i.size)) j.kv("bytes_hex", Hex(W.bytes + (i.pc - W.base), i.size));
       j.end_obj();
     }
     j.end_arr();
@@ -1152,7 +2112,7 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
     for (auto& s : Cap.sites) {
       j.elem_obj().kv("native_offset", s.native_offset).kv("guest_offset", s.guest_offset);
       if (s.guest_offset2 != FEXC_NONE32) j.kv("guest_offset2", s.guest_offset2); else j.null("guest_offset2");
-      if (const uint32_t m = MmioRecord(s, rip)) j.kv("mmio", m);   // M3
+      if (const uint32_t m = MmioRecord(s, guest_base)) j.kv("mmio", m);   // M3
       j.kv("insn_native_offset", s.insn_native_offset).kv("ir_op", s.ir_op).kv("kind", KindName[s.kind]).kv("width", int(s.width))
        .kv("intent", s.intent ? "write" : "read").kv("rmw", RmwName[s.rmw]).kv("segment", s.segment == 4 ? "fs" : s.segment == 5 ? "gs" : s.segment ? "ss" : "ds")
        .kv("base_reg", int(s.base_reg));
@@ -1170,7 +2130,7 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
         if (s.access_native_offset != FEXC_NONE32) j.kv("access_native_offset", s.access_native_offset); else j.null("access_native_offset");
       }
       const Capture::Inst* in = nullptr;
-      for (auto& i : Cap.insts) if (i.pc - rip == s.guest_offset) { if (i.mem.present) in = &i; break; }
+      for (auto& i : Cap.insts) if (i.pc - guest_base == s.guest_offset) { if (i.mem.present) in = &i; break; }
       if (in && (s.kind == FEXC_SITE_LOAD || s.kind == FEXC_SITE_STORE || s.kind == FEXC_SITE_SWAP || s.kind == FEXC_SITE_ATOMIC)) {
         const auto* m = &in->mem;
         j.obj("x86").kv("rip_relative", m->rip_relative).kv("base", m->base).kv("index", m->index).kv("scale", m->scale).kv("disp", m->disp);
@@ -1198,6 +2158,13 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
     j.kv("note", slice1 ? "Sites are recorded from the final IR after register allocation, so each is exact for the emitted code. Profile slice1 adds the precision patches, block cutting, single-gate exits, branch-target and split stubs."
                          : "Sites are recorded from the final IR after register allocation, so each is exact for the emitted code. What is still absent is the guarantee that guest state at a site equals the state before its guest instruction (slice-1 chunk S1b), the address guard and split-store check, and block cutting/exits (S1c).");
     j.end_obj();
+    if (st.region) {
+      j.obj("region").kv("span_lo", region_lo).kv("span_hi", region_hi).kv("guest_bytes", region_hi - region_lo)
+       .kv("max_words_to_stop", region_max_words);
+      j.arr("stops");
+      for (auto& rs : Cap.region_stops) j.elem_obj().kv("native_offset", rs.native_offset).kv("guest_offset", rs.guest_offset).end_obj();
+      j.end_arr().end_obj();
+    }
     j.arr("diagnostics");
     for (auto& d : Diagnostics) { j.sep(); j.s += '"' + Json::esc(d) + '"'; }
     j.end_arr();
@@ -1216,8 +2183,8 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
     auto pad = [&](size_t a) { while (f.size() % a) f.push_back(0); };
     auto push = [&](uint64_t v, int n) { for (int i = 0; i < n; ++i) f.push_back(uint8_t(v >> (8 * i))); };
     memcpy(f.data(), "NFXOBJ\0\x01", 8);
-    put(8, bitness == 32 ? 8 : 5, 4); put(12, 128, 4); put(20, bitness, 4); put(24, rip, 8);
-    put(32, Cap.info.TotalLength, 4); put(36, Cap.info.TotalInstructions, 4);
+    put(8, bitness == 32 ? 8 : 6, 4); put(12, 128, 4); put(20, bitness, 4); put(24, rip, 8);
+    put(32, st.region ? (region_hi - region_lo) : Cap.info.TotalLength, 4); put(36, Cap.info.TotalInstructions, 4);
     put(40, f.size(), 4); put(44, code.size(), 4);
     put(48, Cap.prologues[0].second, 4); put(52, marker == UINT64_MAX ? 0xFFFFFFFFull : marker, 4);
     put(56, tail_off, 4); put(60, Cap.spill_bytes, 4);
@@ -1247,7 +2214,7 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
     for (auto& s : rows) {
       uint8_t* p = f.data() + at; at += 40;
       const bool stub = s.kind == FEXC_SITE_SEGMENT || s.kind == FEXC_SITE_GUARD || s.kind == FEXC_SITE_SPLIT || s.kind == FEXC_SITE_ALIGN || s.kind == FEXC_SITE_STACK;   // a stub's guest_offset2 is its access site
-      const uint32_t mmio = stub || s.kind == FEXC_SITE_X87MAP ? 0 : MmioRecord(s, rip);
+      const uint32_t mmio = stub || s.kind == FEXC_SITE_X87MAP ? 0 : MmioRecord(s, guest_base);
       put32(p, s.native_offset); put32(p + 4, s.guest_offset); put32(p + 8, stub ? s.access_native_offset : mmio ? mmio : s.guest_offset2);
       put32(p + 12, s.insn_native_offset); put32(p + 16, uint32_t(s.imm));
       const uint8_t b[20] = {s.kind, s.width, s.intent, s.rmw, s.segment, s.base_reg, s.index_reg, s.extend, s.shift, s.writeback,
@@ -1256,8 +2223,12 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
       std::memcpy(p + 20, b, 20);
     }
     pad(8);
-    // (Object versions 5 and 8: no PC table. Words 72 and 76, its offset and count until then, stay 0: the PC entries are FEX's
-    // RIP-reconstruction stream in the code's tail, the same DebugData.GuestOpcodes, which the consumers decode.)
+    // Object version 6 (32-bit: 8): words 72 and 76 hold stops_offset / stops_count for SETTING_REGION objects (0 otherwise).
+    if (st.region && !Cap.region_stops.empty()) {
+      put(72, f.size(), 4); put(76, Cap.region_stops.size(), 4);
+      for (auto& rs : Cap.region_stops) { push(rs.native_offset, 4); push(rs.guest_offset, 4); }
+      pad(8);
+    }
     put(80, f.size(), 4); put(84, Cap.relocs.size() + Cap.dispatch_exits.size() + Cap.probe_branches.size(), 4);
     for (auto& r : Cap.relocs) {
       using T = CPU::RelocationTypes;
@@ -1277,10 +2248,11 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
     // Profile, end reason, settings and the feature profile (same values as the JSON `settings`, `guest.end` and `features`).
     f[109] = slice1 ? 1 : 0;
     f[110] = EndReasonCode(end_reason_str);
-    f[111] = uint8_t((st.tso ? 1 : 0) | (st.multiblock ? 2 : 0) | (st.dense_pc ? 4 : 0) | (st.end_marker ? 8 : 0));
+    f[111] = uint8_t((st.tso ? 1 : 0) | (st.multiblock ? 2 : 0) | (st.dense_pc ? 4 : 0) | (st.end_marker ? 8 : 0) | (st.region ? 16 : 0));
     uint64_t fbits = 0;   // bit i = FeatureTable() entry i = the i-th member of JSON features.host_features
     for (size_t i = 0; i < table.size() && i < 64; ++i) if (table[i].get(hf)) fbits |= 1ull << i;
     put(112, fbits, 8); f[120] = uint8_t(table.size()); f[121] = uint8_t(st.dcache_line_log2);
+    put(122, st.region ? region_lo : 0, 2);
     put(124, slice1 ? 25u : 0xFFFFFFFFu, 4);   // = JSON natemu_pre_nzcv_register
     put(16, f.size(), 4);
     if (!rep) std::ofstream(s.object, std::ios::binary).write(reinterpret_cast<const char*>(f.data()), std::streamsize(f.size()));
@@ -1419,17 +2391,17 @@ static void Compile(const char* a, size_t alen, const uint8_t* bytes, size_t siz
   if (kept) {
     s = kept;
     rip = strtoull(a + vo, nullptr, 0);
-    if ((r.code = CheckWindow(rip, s->bitness, size))) { Served = nullptr; return; }
+    if ((r.code = CheckWindow(rip, s->bitness, size, s->st.region))) { Served = nullptr; return; }
     Prepare(*s, rip, bytes, size);
   } else {
     std::vector<std::string> args {"fexc"};
     for (size_t i = 0; i < alen; i += args.back().size() + 1) args.push_back(a + i);
     Setup fresh;
-    if ((r.code = ParseArgs(args, fresh, true)) || (r.code = CheckWindow(fresh.rip, fresh.bitness, size))) { Served = nullptr; return; }
+    if ((r.code = ParseArgs(args, fresh, true)) || (r.code = CheckWindow(fresh.rip, fresh.bitness, size, fresh.st.region))) { Served = nullptr; return; }
     Prepare(fresh, fresh.rip, bytes, size);
     if ((r.code = Configure(fresh))) { Served = nullptr; return; }
     rip = fresh.rip;
-    if (vo != SIZE_MAX && fresh.rip_arg == guess) { s = last = &Setups.emplace(key, std::move(fresh)).first->second; last_key = key; }
+    if (vo != SIZE_MAX && fresh.rip_arg == guess && fresh.region_cuts.empty()) { s = last = &Setups.emplace(key, std::move(fresh)).first->second; last_key = key; }
     else { static auto& once = *new Setup(); once = std::move(fresh); s = &once; }
   }
   r.code = CompileRequest(*s, rip, bytes, size, &r);
@@ -1550,7 +2522,7 @@ int main(int argc, char** argv) {
       bytes.push_back(uint8_t(v));
     }
   }
-  if (!code) code = CheckWindow(s.rip, s.bitness, bytes.size());
+  if (!code) code = CheckWindow(s.rip, s.bitness, bytes.size(), s.st.region);
   if (!code) { Prepare(s, s.rip, bytes.data(), bytes.size()); code = Configure(s); }
   if (!code) code = CompileRequest(s, s.rip, bytes.data(), bytes.size(), nullptr);
   // Do not tear the context down: FEX's destructors assume a running emulator thread.

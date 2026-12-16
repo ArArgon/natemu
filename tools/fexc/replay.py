@@ -652,7 +652,7 @@ def _match_inline_sys(old, new, code):
         if olo != 0 or p_new is None:
             return None, 'unexpected RDTSCP entry reply'
         Hb, cb = p_new[2], p_new[3]
-        if (u32(Hb, 8) != 5 or u32(Hb, 20) != 64 or Hb[109] != 1
+        if (u32(Hb, 8) not in (5, 6) or u32(Hb, 20) != 64 or Hb[109] != 1
                 or len(cb) < 4 or not (4 <= u32(cb, 0) <= len(cb) - 40)):
             return None, 'unexpected RDTSCP entry object header'
         if (arn & (1 << 9)) == 0 or code[:3] != b'\x0f\x01\xf9' or not _has_word(cb, lambda w: (w & 0xffff_ffe0) == 0xb940_4b80):

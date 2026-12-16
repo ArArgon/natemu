@@ -238,11 +238,16 @@ def run(hexs, rip, tmp, *extra):
 
 def read_object(path):
     f = Path(path).read_bytes()
-    h = struct.unpack_from('<8sIIIIQ14I20sBBBBQBB2sI', f, 0)
-    assert h[0] == b'NFXOBJ\0\x01' and h[1] in (5, 8) and h[2] == 128 and h[3] == len(f)   # 5 (32-bit code 8): no PC table, the PC entries are FEX's RIP stream
-    (_, _, _, _, bitness, rip, gbytes, ginsns, coff, csize, body, marker, region_end, spill, soff, scount, poff, pcount, roff, rcount,
-     sra, nsra, profile, end_reason, settings, fbits, fcount, dcache, _, pre_nzcv) = h
-    assert (poff, pcount) == (0, 0)
+    h = struct.unpack_from('<8sIIIIQ14I20sBBBBQBBHI', f, 0)
+    assert h[0] == b'NFXOBJ\0\x01' and h[1] in (6, 8) and h[2] == 128 and h[3] == len(f)   # 6 (32-bit code 8): no PC table, the PC entries are FEX's RIP stream; SETTING_REGION carries RegionStop table
+    (_, _, _, _, bitness, rip, gbytes, ginsns, coff, csize, body, marker, region_end, spill, soff, scount, stop_off, stop_count, roff, rcount,
+     sra, nsra, profile, end_reason, settings, fbits, fcount, dcache, span_lo, pre_nzcv) = h
+    if settings & 16:
+        assert stop_count > 0 and stop_off >= 128 and stop_off + 8 * stop_count <= len(f)
+        stops = [struct.unpack_from('<II', f, stop_off + 8 * i) for i in range(stop_count)]
+    else:
+        assert (stop_off, stop_count, span_lo) == (0, 0, 0)
+        stops = []
     sites = [struct.unpack_from('<IIIIi20B', f, soff + 40 * i) for i in range(scount)]
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from replay import rip_entries
@@ -251,7 +256,8 @@ def read_object(path):
     pcs, end = rip_entries(code, region_end + at, n)
     assert pcs is not None, 'RIP entries past the code'
     return dict(code=code, sites=sites, body=body, spill=spill, rip=rip, bitness=bitness, nsra=nsra, pcs=pcs, relocs=rcount,
-                gbytes=gbytes, ginsns=ginsns, profile=profile, end_reason=end_reason, settings=settings, fbits=fbits, fcount=fcount, dcache=dcache, pre_nzcv=pre_nzcv, version=h[1])
+                gbytes=gbytes, ginsns=ginsns, profile=profile, end_reason=end_reason, settings=settings, fbits=fbits, fcount=fcount,
+                dcache=dcache, span_lo=span_lo, stops=stops, pre_nzcv=pre_nzcv, version=h[1])
 
 
 END_REASONS = ['', 'end_of_input', 'block_ending_instruction', 'max_instructions', 'fex_instruction_limit', 'system_instruction',

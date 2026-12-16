@@ -605,7 +605,7 @@ template<class Emitter> inline void PlaceFPChecks(Emitter* IREmit) {   // (a tem
   SimdSkips = 0;   // (this attempt's IR: only this pass places FexcSimdSkip ops)
   auto IR = IREmit->ViewIR();
   if (!AnyFpWork(IR)) return;   // (every instruction's Finish would return at once: no floating-point op, no x87 instruction)
-  const uint64_t Rip0 = IR.GetHeader()->OriginalRIP;
+  const uint64_t Rip0 = FexcGuestBase(IR.GetHeader()->OriginalRIP);
   // In-block skip of the masked DE screen (accurate mode, no AFP, DE masked, DAZ and FTZ clear): an operand lane that is the result of an
   // earlier floating-point arithmetic op of an earlier guest instruction in the block, at the same element size and lanes (as PlaceFlushes'
   // `Produced`: the result, or a load of the guest XMM register it was stored to), is never a denormal the screen could find, for every tiny
@@ -950,7 +950,7 @@ template<class Emitter> inline void PlaceFlushes(Emitter* IREmit) {
   if (!fexc_no_afp) return;
   auto IR = IREmit->ViewIR();
   if (!AnyFpWork(IR)) return;   // (no op FlushRuleOf names: `Ops` would stay empty)
-  const uint64_t Rip0 = IR.GetHeader()->OriginalRIP;
+  const uint64_t Rip0 = FexcGuestBase(IR.GetHeader()->OriginalRIP);
   struct Found { Ref Node; uint64_t Rip; Ref Block; };
   std::vector<Found> Ops;
   // DAZ dedupe (accurate mode): `Canon` names the value a static XMM register load reads (the earlier load or stored value it equals, by the
@@ -1080,7 +1080,7 @@ template<class Emitter> inline void PlaceFmaSanitize(Emitter* IREmit) {
   FexcMade.clear();   // (node addresses are reused from one compile to the next)
   auto IR = IREmit->ViewIR();
   if (!AnyFpWork(IR)) return;   // (no FMA)
-  const uint64_t Rip0 = IR.GetHeader()->OriginalRIP;
+  const uint64_t Rip0 = FexcGuestBase(IR.GetHeader()->OriginalRIP);
   std::vector<Ref> Ops;
   uint64_t Rip = ~0ull;
   for (auto [BlockNode, BlockHeader] : IR.GetBlocks()) {
@@ -1130,7 +1130,7 @@ template<class Emitter> inline void PlaceFmaChecks(Emitter* IREmit) {
   if (!fexc_no_afp) return;
   auto IR = IREmit->ViewIR();
   if (!AnyFpWork(IR)) return;   // (no FMA)
-  const uint64_t Rip0 = IR.GetHeader()->OriginalRIP;
+  const uint64_t Rip0 = FexcGuestBase(IR.GetHeader()->OriginalRIP);
   std::vector<Ref> Ops;
   uint64_t Rip = ~0ull;
   for (auto [BlockNode, BlockHeader] : IR.GetBlocks()) {

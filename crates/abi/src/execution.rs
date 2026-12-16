@@ -66,7 +66,9 @@ use crate::{
 /// 67: Stage 1 hot-page Tier-0 promotion (`store::PROMOTION_HOT_PAGE`, `PromotionStore::hot_pages`,
 /// `Control::promotion_warm_threshold`, `promotion_hot_threshold`, `promotion_fallback_samples`,
 /// `hot_page_queue`, and `PromotionStats::{warm_pages, turnover_*, fallback_stops}`).
-pub const MODE: u64 = 67;
+/// 68: Stage 2 Variant C multiblock regions (`Block::REGION = 1 << 29`, `Block::{span_lo, region_stops}`,
+/// `State::region_request`, `NFXOBJ` v6 `RegionStop`).
+pub const MODE: u64 = 68;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -3497,7 +3499,11 @@ pub mod cache {
         /// test fired at its RIP ([`Control::x87_varied`]) never uses it again: it places a copy without a guess, and both
         /// stay in the L2 under one key.
         pub spec: u32,
-        pub _pad_spec: u32,
+        /// Stage 2 Variant C (`REGION`): lowest guest page offset (`0..4096`) covered by the region; 0 otherwise.
+        pub span_lo: u16,
+        /// Stage 2 Variant C (`REGION`): count of [`crate::code_object::RegionStop`] entries stored right after `Site[]`
+        /// (mutually exclusive with `RELOCATABLE` `Reloc[]`); 0 otherwise.
+        pub region_stops: u16,
         /// U3: the counter read after its code's synchronization completed (shared-code plan section 4): a direct link
         /// into it is written only when every other vCPU's `synced` is beyond it.
         pub stamp: u64,
@@ -3579,10 +3585,13 @@ pub mod cache {
     pub const SLOTTED: u32 = 1 << 27;
     /// Detached promoted implementation body: in chunks & PC ownership (`ChunkTable`), never in guest lookup/L2/public maps.
     pub const DETACHED: u32 = 1 << 28;
+    /// Stage 2 Variant C single-page multiblock region (`RELOCATABLE = 0` mandatory; `RegionStop[]` follows `Site[]`).
+    pub const REGION: u32 = 1 << 29;
     const _: () = assert!(
-        TAIL_FLAG & (GUARDED | TIER0 | SLOTTED | DETACHED | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0
-            && SLOTTED & (GUARDED | TAIL_FLAG | TIER0 | DETACHED | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0
-            && DETACHED & (GUARDED | TAIL_FLAG | TIER0 | SLOTTED | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0
+        TAIL_FLAG & (GUARDED | TIER0 | SLOTTED | DETACHED | REGION | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0
+            && SLOTTED & (GUARDED | TAIL_FLAG | TIER0 | DETACHED | REGION | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0
+            && DETACHED & (GUARDED | TAIL_FLAG | TIER0 | SLOTTED | REGION | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0
+            && REGION & (GUARDED | TAIL_FLAG | TIER0 | SLOTTED | DETACHED | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0
     );
     /// The guard stub's bytes (12 words), before a [`GUARDED`] block's code, keeping it 16-byte aligned.
     pub const GUARD_LEAD: u32 = 64;
@@ -6743,6 +6752,9 @@ pub struct State {
     pub x87_guess: u64,
     /// Fix 2 (trap-once sticky FP flags): 1 while running a 32-bit masked fast-mode block entered under `--fp-trap-flags`.
     pub fp_trap_flags: u64,
+    /// Stage 2 Variant C: set to 1 on `REQUEST_TRANSLATE` when a hot 64-bit page prefers single-page region compilation
+    /// (host reads the 4 KiB page directly from `Area::ram` at `fetch[0]` without staging copies).
+    pub region_request: u64,
 }
 /// The default of [`State::halt_poll_max_us`]. Measured on an M2 Max (November 14, 2026; depth-1 4 KiB direct reads over
 /// virtio-PCI, host CPU per request in brackets). At 2 vCPUs, without polling: 68-70 MB/s (68-70 us). 15 us: 74-85 MB/s
@@ -6882,6 +6894,7 @@ impl State {
             halt_poll: 0,
             x87_guess: 0,
             fp_trap_flags: 0,
+            region_request: 0,
         }
     }
 }
@@ -8034,7 +8047,7 @@ mod tests {
         assert!((META_BYTES >> 4) < L1_GLOBAL as usize);
         assert_eq!(core::mem::size_of::<Block>() % 16, 0);
         assert_eq!(
-            BLOCK_UNUSED_FLAGS & (DEAD | STEP | SYSTEM | RELOCATABLE | STI_FIRST | PIC | UNSHAREABLE | TRANSLATION | INSTANCE | INTERPRETED | GUARDED | TAIL_FLAG | TIER0 | SLOTTED | DETACHED),
+            BLOCK_UNUSED_FLAGS & (DEAD | STEP | SYSTEM | RELOCATABLE | STI_FIRST | PIC | UNSHAREABLE | TRANSLATION | INSTANCE | INTERPRETED | GUARDED | TAIL_FLAG | TIER0 | SLOTTED | DETACHED | REGION),
             0
         );
         // The data tables: two words (the RIP, the address to branch to) per slot, a set's two ways 32 bytes, one 2 MiB
@@ -9711,7 +9724,11 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 67);
+        assert_eq!(MODE, 68);
+        assert_eq!(cache::REGION, 1 << 29);
+        assert_eq!(core::mem::offset_of!(cache::Block, span_lo), core::mem::offset_of!(cache::Block, spec) + 4);
+        assert_eq!(core::mem::offset_of!(cache::Block, region_stops), core::mem::offset_of!(cache::Block, spec) + 6);
+        assert_eq!(State::new(0, crate::power_on::reset()).region_request, 0);
         assert_eq!(cache::store::PROMOTION_THRESHOLD_DEFAULT, 8);
         assert_eq!(cache::store::PROMOTION_HOT_PAGE_INTERVAL_US_DEFAULT, 10_000);
         assert_eq!(cache::store::PROMOTION_WARM_THRESHOLD_DEFAULT, 12);

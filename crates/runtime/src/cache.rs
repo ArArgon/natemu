@@ -2748,7 +2748,7 @@ pub fn place(
         return PlaceOutcome::Full;
     };
     let (start, code, hot) = (claim.start, claim.code, claim.hot);
-    let mut record = Block { spec: guess_spec(staged_sites.iter().copied()), _pad_spec: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
+    let mut record = Block { spec: guess_spec(staged_sites.iter().copied()), span_lo: 0, region_stops: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
         rip: h.guest_rip,
         context,
         source_gpa,
@@ -2914,7 +2914,7 @@ pub fn place_tier0(
     links[..links_slice.len()].copy_from_slice(links_slice);
     let record = Block {
         spec: 0,
-        _pad_spec: 0,
+        span_lo: 0, region_stops: 0,
         stamp: 0,
         adopters: 0,
         _pad_adopters: 0,
@@ -4362,7 +4362,7 @@ pub fn copy_pooled(
         relocate(code, u64::from(e.dispatch_exit), dispatcher_for(context));
         point_probes(code, (0..e.sites_count()).map(|i| e.site(i)), context);
     }
-    let mut record = Block { spec: guess_spec((0..e.sites_count()).map(|i| e.site(i))), _pad_spec: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
+    let mut record = Block { spec: guess_spec((0..e.sites_count()).map(|i| e.site(i))), span_lo: 0, region_stops: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
         rip,
         context,
         source_gpa,
@@ -4435,7 +4435,7 @@ pub fn place_system(
     }
     let code = 0;
     let links = [LinkPoint::NONE; MAX_LINK_POINTS];
-    let record = Block { spec: 0, _pad_spec: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
+    let record = Block { spec: 0, span_lo: 0, region_stops: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
         rip,
         context,
         source_gpa,
@@ -4484,7 +4484,7 @@ pub fn place_interpreted(linear: u64, key: u64, i: &Insn) -> Option<()> {
         control().reset_cause = 3;
         return None;
     }
-    let record = Block { spec: 0, _pad_spec: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
+    let record = Block { spec: 0, span_lo: 0, region_stops: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
         rip: linear,
         context: key,
         source_gpa: [u64::MAX; 2],
@@ -4647,7 +4647,7 @@ pub fn place_step(
     {
         return None;
     }
-    let record = Block { spec: 0, _pad_spec: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
+    let record = Block { spec: 0, span_lo: 0, region_stops: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
         rip: h.guest_rip,
         context,
         source_gpa,
@@ -7792,7 +7792,7 @@ pub fn place_detached(
     let stamp = stamp_now();
     let record = Block {
         spec: 0,
-        _pad_spec: 0,
+        span_lo: 0, region_stops: 0,
         stamp,
         adopters: 0,
         _pad_adopters: 0,

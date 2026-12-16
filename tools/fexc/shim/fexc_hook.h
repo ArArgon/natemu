@@ -499,3 +499,37 @@ inline FexcSetT<uint64_t> fexc_simd_checked;
 // AFP accurate plan, chunk 2 (B): the instructions (RIPs) whose software DE flag is set with DE masked (accurate mode, no AFP, MXCSR.DM set, no
 // DAZ): PlaceFPChecks fills it, FexcDenormalStep (DPPS/DPPD's add levels, inside the JIT) reads it.
 inline FexcSetT<uint64_t> fexc_simd_de_masked;
+
+// ---------------------------------------------------------------------------------------------
+// Stage 2 Variant C multiblock regions (--region): single-page reducible CFG with selective canonical stops.
+// Guest offsets (GuestOpcode, CodeBlock::GuestEntryOffset, Site::guest_offset, RegionStop::guest_offset) are
+// relative to PageBase (`Entry & ~0xfffULL`) in region mode so `H < A` never underflows u32; signed i64
+// EntrypointOffset / InlineEntrypointOffset stay relative to `Entry` (`A`).
+// ---------------------------------------------------------------------------------------------
+inline bool fexc_region = false;
+inline bool fexc_region_cut = false;
+inline uint64_t FexcGuestBase(uint64_t Entry) { return fexc_region ? (Entry & ~0xfffULL) : Entry; }
+struct FexcRegionEdge {
+  uint64_t src_pc;
+  uint64_t target_rip;
+  uint8_t is_taken;
+  bool operator<(const FexcRegionEdge& o) const {
+    if (src_pc != o.src_pc) return src_pc < o.src_pc;
+    if (target_rip != o.target_rip) return target_rip < o.target_rip;
+    return is_taken < o.is_taken;
+  }
+};
+inline FexcSetT<FexcRegionEdge> fexc_region_edges;
+inline bool FexcRegionHasInternalEdge(uint64_t SrcPC, uint64_t TargetRIP, bool IsTaken) {
+  return fexc_region_edges.count({SrcPC, TargetRIP, uint8_t(IsTaken ? 1 : 0)}) != 0;
+}
+inline FexcSetT<uint32_t> fexc_region_stop_guest_offs;
+inline std::vector<uint8_t> fexc_region_stop_blocks;
+inline bool FexcIsCanonicalStop(uint32_t BlockID) {
+  return fexc_region && BlockID < fexc_region_stop_blocks.size() && fexc_region_stop_blocks[BlockID] != 0;
+}
+struct FexcRegionStop {
+  uint32_t native_offset;
+  uint32_t guest_offset;
+};
+inline std::vector<FexcRegionStop> fexc_region_stops;

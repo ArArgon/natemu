@@ -1,4 +1,4 @@
-//! Binary code object written by `tools/fexc --object` (JSON format `natemu-fexc-v2`, object version 5; 32-bit code 8).
+//! Binary code object written by `tools/fexc --object` (JSON format `natemu-fexc-v2`, object version 6; 32-bit code 8).
 //!
 //! Little-endian, fixed-width, no pointers. One file: [`Header`], the FEX block's code bytes (relocation
 //! literal slots zeroed), then the [`Site`] and [`Reloc`] tables at the offsets the header names. The PC entries (where each
@@ -11,8 +11,9 @@
 //! Numeric codes are shared with `tools/fexc/shim/fexc_hook.h`; keep them in sync.
 
 pub const MAGIC: [u8; 8] = *b"NFXOBJ\0\x01";
+/// 6: Stage 2 Variant C multiblock regions (`SETTING_REGION`, `Header::{stops_offset, stops_count, span_lo}`, [`RegionStop`]).
 /// 5: no PC table (lazy-exceptions A0: the PC entries are read from FEX's stream, [`pc_entries`]); 4 had one.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 /// 32-bit objects: 8 is 7 without the PC table (as [`VERSION`] 5); 7 is the generic FS/GS operand check (M2 checkpoint C: one [`kind::SEGMENT`] check per instruction under a
 /// limited segment, FS/GS tags on access sites); 6 was the per-opcode check.
 pub const COMPAT_VERSION: u32 = 8;
@@ -202,6 +203,10 @@ pub const SETTING_TSO: u8 = 1;
 pub const SETTING_MULTIBLOCK: u8 = 2;
 pub const SETTING_DENSE_PC: u8 = 4;
 pub const SETTING_END_MARKER: u8 = 8;
+/// Stage 2 Variant C single-page multiblock region (`--region`): guest offsets are page-relative (`guest_rip & !0xfff`),
+/// `Header::span_lo` gives the lowest byte offset in the page, `Header::guest_bytes == span_hi - span_lo`, and
+/// `Header::{stops_offset, stops_count}` names the sorted [`RegionStop`] table.
+pub const SETTING_REGION: u8 = 16;
 
 /// [`Header::end_reason`]: why translation of the block ended. Names are the JSON `guest.end.reason` strings.
 pub mod end_reason {
@@ -261,8 +266,9 @@ pub struct Header {
     pub spill_bytes: u32,
     pub sites_offset: u32,
     pub sites_count: u32,
-    /// Zero (until version 4, the PC table's offset and count).
-    pub reserved_pcs: [u32; 2],
+    /// [`SETTING_REGION`]: byte offset and entry count of the sorted [`RegionStop`] table; both 0 otherwise.
+    pub stops_offset: u32,
+    pub stops_count: u32,
     pub relocs_offset: u32,
     pub relocs_count: u32,
     /// Native register numbers of RAX..R15, PF, AF in x86 order (first `sra_count` entries).
@@ -279,7 +285,8 @@ pub struct Header {
     /// Entries in that table.
     pub feature_count: u8,
     pub dcache_line_log2: u8,
-    pub reserved: [u8; 2],
+    /// [`SETTING_REGION`]: lowest guest page offset (`0..4096`) covered by the region (`span_lo <= (guest_rip & 4095)`); 0 otherwise.
+    pub span_lo: u16,
     /// The register in which an [`NZCV_SAVED`] site finds its instruction's incoming NZCV (PSTATE layout);
     /// [`NONE32`] if the compile has no such sites (default profile).
     pub pre_nzcv_register: u32,
@@ -391,6 +398,39 @@ pub fn pc_entries(code: &[u8], region: u32, mut each: impl FnMut(PcEntry)) -> Re
         at += size;
     }
     Ok(count)
+}
+
+/// One canonical preemption stop point inside a [`SETTING_REGION`] block, sorted by `native_offset`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct RegionStop {
+    /// Native offset from the block's code start (`> ENTRY_OFFSET`, 4-byte aligned).
+    pub native_offset: u32,
+    /// Guest page offset (`0..4096`) relative to `guest_rip & !0xfff`.
+    pub guest_offset: u32,
+}
+
+/// Parses the [`RegionStop`] table named by `header` from a raw `NFXOBJ` byte buffer `bytes` into `each`.
+/// Validates bounds and alignment; does not check native CFG acyclicity or instruction-level stop rules (admission's job).
+pub fn region_stops(bytes: &[u8], header: &Header, mut each: impl FnMut(RegionStop)) -> Result<u32, &'static str> {
+    if header.stops_count == 0 {
+        return if header.stops_offset == 0 { Ok(0) } else { Err("nonzero stops_offset with zero stops_count") };
+    }
+    let off = header.stops_offset as usize;
+    let count = header.stops_count as usize;
+    let byte_len = count.checked_mul(core::mem::size_of::<RegionStop>()).ok_or("stops table overflow")?;
+    let end = off.checked_add(byte_len).ok_or("stops table overflow")?;
+    if off % 4 != 0 || off < core::mem::size_of::<Header>() || end > bytes.len() {
+        return Err("stops table out of bounds");
+    }
+    for i in 0..count {
+        let p = &bytes[off + i * 8..off + i * 8 + 8];
+        each(RegionStop {
+            native_offset: u32::from_le_bytes(p[0..4].try_into().unwrap()),
+            guest_offset: u32::from_le_bytes(p[4..8].try_into().unwrap()),
+        });
+    }
+    Ok(header.stops_count)
 }
 
 #[repr(C)]
@@ -567,9 +607,11 @@ pub fn pc_delta_bytes(native: i64, guest: i64) -> ([u8; 17], usize) {
 
 const _: () = assert!(core::mem::size_of::<Header>() == 128);
 const _: () = assert!(core::mem::size_of::<Site>() == 40);
+const _: () = assert!(core::mem::size_of::<RegionStop>() == 8);
 const _: () = assert!(core::mem::size_of::<Reloc>() == 16);
 const _: () = assert!(core::mem::align_of::<Header>() == 8);
 const _: () = assert!(core::mem::align_of::<Site>() == 4);
+const _: () = assert!(core::mem::align_of::<RegionStop>() == 4);
 const _: () = assert!(core::mem::align_of::<Reloc>() == 8);
 
 #[cfg(test)]
@@ -597,7 +639,8 @@ mod tests {
         assert_eq!(offset_of!(Header, spill_bytes), 60);
         assert_eq!(offset_of!(Header, sites_offset), 64);
         assert_eq!(offset_of!(Header, sites_count), 68);
-        assert_eq!(offset_of!(Header, reserved_pcs), 72);
+        assert_eq!(offset_of!(Header, stops_offset), 72);
+        assert_eq!(offset_of!(Header, stops_count), 76);
         assert_eq!(offset_of!(Header, relocs_offset), 80);
         assert_eq!(offset_of!(Header, relocs_count), 84);
         assert_eq!(offset_of!(Header, sra_gpr), 88);
@@ -608,7 +651,7 @@ mod tests {
         assert_eq!(offset_of!(Header, feature_bits), 112);
         assert_eq!(offset_of!(Header, feature_count), 120);
         assert_eq!(offset_of!(Header, dcache_line_log2), 121);
-        assert_eq!(offset_of!(Header, reserved), 122);
+        assert_eq!(offset_of!(Header, span_lo), 122);
         assert_eq!(offset_of!(Header, pre_nzcv_register), 124);
     }
 
@@ -795,6 +838,8 @@ mod tests {
 
     #[test]
     fn table_entry_layout() {
+        assert_eq!(offset_of!(RegionStop, native_offset), 0);
+        assert_eq!(offset_of!(RegionStop, guest_offset), 4);
         assert_eq!(offset_of!(Reloc, offset), 0);
         assert_eq!(offset_of!(Reloc, kind), 4);
         assert_eq!(offset_of!(Reloc, register), 5);
@@ -805,7 +850,47 @@ mod tests {
     #[test]
     fn magic_and_version() {
         assert_eq!(&MAGIC[..6], b"NFXOBJ");
-        assert_eq!(VERSION, 5);
+        assert_eq!(VERSION, 6);
+        assert_eq!(COMPAT_VERSION, 8);
+        assert_eq!(SETTING_REGION, 16);
+    }
+
+    #[test]
+    fn region_stops_parse_and_bounds() {
+        let mut h: Header = unsafe { core::mem::zeroed() };
+        h.magic = MAGIC;
+        h.version = VERSION;
+        h.header_size = 128;
+        let mut buf = vec![0u8; 160];
+        let mut out = Vec::new();
+        assert_eq!(region_stops(&buf, &h, |s| out.push(s)), Ok(0));
+        assert!(out.is_empty());
+
+        // Nonzero offset with zero count refused.
+        h.stops_offset = 128;
+        assert!(region_stops(&buf, &h, |_| {}).is_err());
+
+        // Two stops at offset 128.
+        h.stops_count = 2;
+        buf[128..132].copy_from_slice(&12u32.to_le_bytes());
+        buf[132..136].copy_from_slice(&0x10u32.to_le_bytes());
+        buf[136..140].copy_from_slice(&44u32.to_le_bytes());
+        buf[140..144].copy_from_slice(&0x40u32.to_le_bytes());
+        assert_eq!(region_stops(&buf, &h, |s| out.push(s)), Ok(2));
+        assert_eq!(
+            out,
+            vec![
+                RegionStop { native_offset: 12, guest_offset: 0x10 },
+                RegionStop { native_offset: 44, guest_offset: 0x40 },
+            ]
+        );
+
+        // Truncated, misaligned, or inside header refused.
+        assert!(region_stops(&buf[..143], &h, |_| {}).is_err());
+        h.stops_offset = 130;
+        assert!(region_stops(&buf, &h, |_| {}).is_err());
+        h.stops_offset = 64;
+        assert!(region_stops(&buf, &h, |_| {}).is_err());
     }
 
     fn encode(out: &mut Vec<u8>, dn: i64, dg: i64) {
