@@ -15,15 +15,15 @@
 use super::*;
 use core::mem::align_of;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
-use natemu_abi::code_object::{Header, Reloc, Site};
+use natemu_abi::code_object::{Header, RegionStop, Reloc, Site};
 pub use crate::cache_s1::{MappedPage, PublishOutcome, state_acquire};
 pub use natemu_abi::execution::cache::{
     BLOCK_DEAD, BLOCK_READY, BLOCK_UNSHAREABLE, Block, CODE_VA, DEAD, DETACHED, DISPATCH,
     DISPATCH_MISS, FLUSH, GUARDED, GUARD_LEAD, HV_TLB, INSTANCE, LEAF_DIRTY, MAX_VCPUS, PAGES,
     PIC, PIC_LEAD, PIC_TEST_AND, PIC_TEST_BODY, PIC_TEST_FORGE, PIC_TEST_FORGE_HALF,
-    PIC_TEST_FORGE_NONCANONICAL, PIC_TEST_STR, PIC_TEST_SVC, RELOCATABLE, REUSE_CHECK, REUSE_OFF,
-    SHADOWS, SLOTTED, STEP, DROPS, DROP_SLOTS, STI_FIRST, SYSTEM, TAIL_FLAG, TIER0, TRANSLATION,
-    UNSHAREABLE, WALK_GLOBAL, WALK_LARGE, head_pc, is_dispatch_pc, store,
+    PIC_TEST_FORGE_NONCANONICAL, PIC_TEST_STR, PIC_TEST_SVC, REGION, RELOCATABLE, REUSE_CHECK,
+    REUSE_OFF, SHADOWS, SLOTTED, STEP, DROPS, DROP_SLOTS, STI_FIRST, SYSTEM, TAIL_FLAG, TIER0,
+    TRANSLATION, UNSHAREABLE, WALK_GLOBAL, WALK_LARGE, head_pc, is_dispatch_pc, store,
 };
 use core::sync::atomic::Ordering::{Acquire, Release};
 use natemu_abi::execution::cache::{MAX_RELOCS, RELOCS_SHIFT};
@@ -286,6 +286,29 @@ pub fn relocs(b: &Block) -> &'static [u32] {
     unsafe { core::slice::from_raw_parts(at, n as usize) }
 }
 const _: () = assert!(size_of::<Site>() % 4 == 0);
+const _: () = assert!(size_of::<Site>() % align_of::<RegionStop>() == 0);
+
+/// Stage 2 Variant C: returns `b`'s sorted [`RegionStop`] slice (stored right after `Site[]`,
+/// mutually exclusive with `RELOCATABLE` `Reloc[]`). For a `TAIL_FLAG` copy, reads through
+/// epoch-checked [`tail_origin_checked`], returning an empty slice if the origin epoch expired.
+pub fn region_stops(b: &Block) -> &'static [RegionStop] {
+    if b.flags & REGION == 0 || b.region_stops == 0 {
+        return &[];
+    }
+    let origin = if b.flags & TAIL_FLAG != 0 {
+        let Some(o) = tail_origin_checked(b) else {
+            return &[];
+        };
+        o
+    } else {
+        b
+    };
+    if origin.flags & REGION == 0 || origin.region_stops == 0 {
+        return &[];
+    }
+    let at = sites(origin).as_ptr_range().end.cast::<RegionStop>();
+    unsafe { core::slice::from_raw_parts(at, origin.region_stops as usize) }
+}
 
 pub(crate) fn lookup_area<T>(offset: usize) -> *mut T {
     (area::LOOKUP_VA + offset as u64) as *mut T
@@ -500,16 +523,26 @@ pub fn publish_limits(stop_at: u64) -> bool {
 pub fn direct_links_made() -> bool {
     unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) }.load(SeqCst) != 0
 }
-/// U3: whether a block of `bytes` at `rip` overlaps any vCPU's published limit ([`crate::cache_s1::limited`]).
-pub fn limited(rip: u64, bytes: u32) -> bool {
+/// U3 / Stage 2 (B4): whether inclusive linear byte span `[first, last]` overlaps any vCPU's published limit.
+pub fn limited_span(first: u64, last: u64) -> bool {
     let vcpus = unsafe { (&raw const (*(STATE_VA as *const State)).vcpus).read_volatile() as usize }.min(MAX_VCPUS);
-    crate::cache_s1::limited(
+    crate::cache_s1::limited_span(
         (0..vcpus).flat_map(|v| {
             (0..area::store::LIMITS).map(move |k| [limit_words(v, k)[0].load(SeqCst), limit_words(v, k)[1].load(SeqCst)])
         }),
-        rip,
-        bytes,
+        first,
+        last,
     )
+}
+/// U3 / Stage 2 (B4): whether block `b`'s inclusive linear span overlaps any vCPU's published limit.
+pub fn limited_block(b: &Block) -> bool {
+    let (first, last) = crate::cache_s1::block_span(b);
+    limited_span(first, last)
+}
+/// U3: whether a single-block span of `bytes` at `rip` overlaps any vCPU's published limit ([`crate::cache_s1::limited`]).
+pub fn limited(rip: u64, bytes: u32) -> bool {
+    let (first, last) = crate::cache_s1::span_of(rip, bytes, 0, false);
+    limited_span(first, last)
 }
 /// U6: whether any vCPU has published a limit at all (a link into position-independent code is taken at addresses
 /// the linker cannot list, so one limit anywhere holds it off).
@@ -1021,11 +1054,11 @@ fn lin_clear(local_too: bool) {
         }
     }
 }
-/// U2 piece L: puts L1 entry `(t, slot)` (tagged `rip`, holding `id`) on its linear chains.
-fn lin_add(t: usize, slot: usize, id: u32, rip: u64, guest_bytes: u32, global: bool, large: bool) {
+/// U2 piece L / Stage 2 (B4): puts L1 entry `(t, slot)` covering inclusive `[first, last]` on its linear chains.
+fn lin_add(t: usize, slot: usize, id: u32, first: u64, last: u64, global: bool, large: bool) {
     let arena = unsafe { core::slice::from_raw_parts_mut(l1_arena_item(0), area::L1_ARENA_ITEMS) };
     let epoch = lin_epoch(global);
-    for key in crate::cache_s1::lin_keys(rip, guest_bytes, large).into_iter().flatten() {
+    for key in crate::cache_s1::lin_keys_span(first, last, large).into_iter().flatten() {
         let at = lin_head(global, key);
         let (mut h, mut used) = (unsafe { at.read() }, control().l1_arena_used);
         crate::cache_s1::lin_push(&mut h, epoch, arena, &mut used, t, slot, id);
@@ -1401,16 +1434,18 @@ fn compact_l1_arena(need: u64) -> bool {
         let [tag, target] = unsafe { dl1(t, i).read() };
         let b = block_by_id(id);
         let stub = b.flags & GUARDED != 0 && target == block_guard_entry(code_of(b));
-        (o & (area::L1_LISTED | area::L1_GLOBAL) != 0 && !stub)
-            .then(|| (tag, b.guest_bytes, o & area::L1_GLOBAL != 0, o & area::L1_LARGE != 0))
+        (o & (area::L1_LISTED | area::L1_GLOBAL) != 0 && !stub).then(|| {
+            let (first, last) = crate::cache_s1::span_of(tag, b.guest_bytes, b.span_lo, b.flags & REGION != 0);
+            (first, last, o & area::L1_GLOBAL != 0, o & area::L1_LARGE != 0)
+        })
     };
     let mut total = need;
     for t in 0..area::L1_TABLES {
         for i in 0..area::L1_ENTRIES {
             if let Some(id) = live(t, i) {
                 total += arena_pages(block_by_id(id).source_gpa, pages_cap).iter().flatten().count() as u64;
-                if let Some((tag, bytes, _, large)) = linear(t, i, id) {
-                    total += crate::cache_s1::lin_keys(tag, bytes, large).iter().flatten().count() as u64;
+                if let Some((first, last, _, large)) = linear(t, i, id) {
+                    total += crate::cache_s1::lin_keys_span(first, last, large).iter().flatten().count() as u64;
                 }
             }
         }
@@ -1433,8 +1468,8 @@ fn compact_l1_arena(need: u64) -> bool {
                 unsafe { head(page).write(h) };
             }
             control().l1_arena_used = used;
-            if let Some((tag, bytes, global, large)) = linear(t, i, id) {
-                lin_add(t, i, id, tag, bytes, global, large);
+            if let Some((first, last, global, large)) = linear(t, i, id) {
+                lin_add(t, i, id, first, last, global, large);
             }
             used = control().l1_arena_used;
         }
@@ -1471,15 +1506,17 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
         let f = block_by_id(id).flags;
         low && f & GUARDED != 0 && f & (PIC | TRANSLATION | INSTANCE) == 0 && !area::guard_global(rip)
     };
-    let (context, flags, guest_bytes, source_gpa, mut entry, guard_va, code_blk) = {
+    let (context, flags, span_first, span_last, source_gpa, mut entry, guard_va, code_blk) = {
         let b = block_by_id(id);
         assert!(b.flags & area::BLOCK_UNUSED_FLAGS == 0);
         ctlb_fill(b, rip, walked);
         let code_blk = code_of(b);
+        let (first, last) = crate::cache_s1::span_of(rip, b.guest_bytes, b.span_lo, b.flags & REGION != 0);
         (
             b.context,
             b.flags,
-            b.guest_bytes,
+            first,
+            last,
             b.source_gpa,
             // (U6: a global page's guarded block is entered at its body, as an unguarded global block is: this
             // entry is listed and emptied as global entries are, and only direct links use the stub.)
@@ -1519,7 +1556,7 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
         let limit_held = if cand.flags & PIC != 0 {
             any_limit()
         } else {
-            limited(rip, cand.guest_bytes)
+            limited_block(cand)
         };
         if armed_count().load(SeqCst) == 0 && !limit_held {
             entry = block_full_entry(cand);
@@ -1565,7 +1602,7 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
             && old_target == entry
             && [o0, o1][f.way] & lin_mask == lin_bits);
     let lin_need = if lin_fresh {
-        crate::cache_s1::lin_keys(rip, guest_bytes, large_bit != 0).iter().flatten().count() as u64
+        crate::cache_s1::lin_keys_span(span_first, span_last, large_bit != 0).iter().flatten().count() as u64
     } else {
         0
     };
@@ -1668,7 +1705,7 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
     let flip = if f.victim { area::L1_NEXT } else { 0 };
     let old_listed = [o0, o1][f.way] & area::L1_LISTED;
     if !guarded_incoming {
-        l1_filter_mark(global_bit != 0, large_bit != 0, rip, guest_bytes);
+        l1_filter_mark(global_bit != 0, large_bit != 0, span_first, span_last);
     }
     // U7 (u7-cr3): the list is the set a CR3 load empties: the entries that enter a non-global body. A global entry
     // survives CR3 loads (SDM Vol.3 4.10.4.1) and is found for INVLPG by its linear chain, so it is not listed: a CR3
@@ -1702,7 +1739,7 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
         control().unified.l1_direct_fills += 1;
     }
     if lin_fresh {
-        lin_add(t, i, id, rip, guest_bytes, global_bit != 0, large_bit != 0);
+        lin_add(t, i, id, span_first, span_last, global_bit != 0, large_bit != 0);
     }
     let epoch = control().epoch;
     crate::study::on_fill_l1(id, rip, context, global_bit != 0, epoch);
@@ -2165,7 +2202,10 @@ pub fn tlb(global: bool) {
                     unsafe { l1_owner(t, i).write(o & !area::L1_LISTED) };
                 } else {
                     #[cfg(feature = "pcid-study")]
-                    let guest_bytes = block_by_id(id).guest_bytes;
+                    let guest_bytes = {
+                        let b = block_by_id(id);
+                        if b.flags & REGION != 0 { 1 } else { b.guest_bytes }
+                    };
                     #[cfg(not(feature = "pcid-study"))]
                     let guest_bytes = 0;
                     crate::study::note_cr3_evict(
@@ -2306,7 +2346,8 @@ fn check_l1_lists() {
                     if o & (area::L1_LISTED | area::L1_GLOBAL) == 0 {
                         bad = Some(i);
                     }
-                    let last = tag.wrapping_add(u64::from(b.guest_bytes).max(1) - 1);
+                    let (first, last) =
+                        crate::cache_s1::span_of(tag, b.guest_bytes, b.span_lo, b.flags & REGION != 0);
                     let is_global = o & area::L1_GLOBAL != 0;
                     let base = if is_global { area::L1_GLOBAL_PAGES } else { area::L1_PAGES };
                     let any = if is_global { c.l1_global_any } else { c.l1_any };
@@ -2314,13 +2355,13 @@ fn check_l1_lists() {
                     if any == 0 {
                         bad = Some(i);
                     }
-                    for page in [tag >> 12, last >> 12] {
+                    for page in [first >> 12, last >> 12] {
                         if unsafe { *l1_word(base, page) } & l1_bit(page) == 0 {
                             bad = Some(i);
                         }
                     }
                     if o & area::L1_LARGE != 0 {
-                        for r in [tag >> 21, last >> 21] {
+                        for r in [first >> 21, last >> 21] {
                             let (w, bit) = region(r);
                             if regs[w] & bit == 0 {
                                 bad = Some(i);
@@ -2721,7 +2762,9 @@ pub fn place(
         (0..h.relocs_count)
             .filter_map(move |i| pack_placed(&reloc(i), size)?)
     };
-    let relocatable = relocatable
+    let is_region = h.settings & natemu_abi::code_object::SETTING_REGION != 0;
+    let relocatable = !is_region
+        && relocatable
         && control().reuse != REUSE_OFF
         && h.relocs_count <= MAX_RELOCS
         && (0..h.relocs_count)
@@ -2731,16 +2774,27 @@ pub fn place(
     } else {
         0
     };
+    let stops_count = if is_region { h.stops_count as usize } else { 0 };
     let staged = |o: u64| unsafe { object.add(h.code_offset as usize + o as usize).cast::<u32>().read_unaligned() };
     let staged_sites = unsafe { core::slice::from_raw_parts(object.add(h.sites_offset as usize).cast::<Site>(), h.sites_count as usize) };
-    let (h_at, want) = split_point(staged, &links, dispatch_exit as u32, size, |o| {
-        staged_sites.iter().any(|s| natemu_abi::code_object::kind::is_stub_kind(s.kind) && u64::from(s.native_offset) == o)
-    });
+    // Stage 2 (B4): skip hot/cold split on `REGION` (`hot_size = 0`).
+    let (h_at, want) = if is_region {
+        (0, 0)
+    } else {
+        split_point(staged, &links, dispatch_exit as u32, size, |o| {
+            staged_sites.iter().any(|s| natemu_abi::code_object::kind::is_stub_kind(s.kind) && u64::from(s.native_offset) == o)
+        })
+    };
     // Frame-keyed plan 8.2: a guarded block's stub before its code.
-    let lead = guard_lead(h.guest_rip, h.guest_bytes, context, source_gpa, walked);
+    let lead = guard_lead(h.guest_rip, h.guest_bytes, is_region, context, source_gpa, walked);
+    let extra = if is_region {
+        size_of::<RegionStop>() * stops_count
+    } else {
+        4 * count as usize
+    };
     let rec_need = (size_of::<Block>()
         + size_of::<Site>() * h.sites_count as usize
-        + 4 * count as usize) as u64;
+        + extra) as u64;
     if !fits_empty_store_code(u64::from(size), lead, rec_need) {
         return PlaceOutcome::TooBig;
     }
@@ -2748,7 +2802,13 @@ pub fn place(
         return PlaceOutcome::Full;
     };
     let (start, code, hot) = (claim.start, claim.code, claim.hot);
-    let mut record = Block { spec: guess_spec(staged_sites.iter().copied()), span_lo: 0, region_stops: 0, stamp: 0, adopters: 0, _pad_adopters: 0,
+    let mut record = Block {
+        spec: guess_spec(staged_sites.iter().copied()),
+        span_lo: if is_region { h.span_lo } else { 0 },
+        region_stops: if is_region { h.stops_count as u16 } else { 0 },
+        stamp: 0,
+        adopters: 0,
+        _pad_adopters: 0,
         rip: h.guest_rip,
         context,
         source_gpa,
@@ -2762,7 +2822,8 @@ pub fn place(
         } else {
             0
         } | if sti_first { STI_FIRST } else { 0 }
-            | if lead != 0 { GUARDED } else { 0 },
+            | if lead != 0 { GUARDED } else { 0 }
+            | if is_region { REGION } else { 0 },
         dispatch_exit: dispatch_exit as u32,
         rep_exits: rep_exits as u32,
         links,
@@ -2796,7 +2857,6 @@ pub fn place(
         write_guard(&record);
         synchronize_code(code_write_va() + start, exec_code_va() + start, (size + lead) as usize);
         let tail_bytes = size_of::<Site>() * h.sites_count as usize;
-        let extra = 4 * count as usize;
         let Some((id, rec_end)) = file_unready_code(
             record,
             object.add(h.sites_offset as usize),
@@ -2806,15 +2866,20 @@ pub fn place(
             return PlaceOutcome::Full;
         };
         let placed = block_by_id(id);
-        // In increasing order (insertion sort: at most 255; fexc lists them in emission order already).
-        let table = sites(placed).as_ptr_range().end.cast::<u32>().cast_mut();
-        for (i, r) in packed().take(count as usize).enumerate() {
-            let mut j = i;
-            while j > 0 && table.add(j - 1).read() > r {
-                table.add(j).write(table.add(j - 1).read());
-                j -= 1;
+        if is_region {
+            let dst = sites(placed).as_ptr_range().end.cast::<u8>().cast_mut();
+            copy_record(dst, object.add(h.stops_offset as usize), extra);
+        } else {
+            // In increasing order (insertion sort: at most 255; fexc lists them in emission order already).
+            let table = sites(placed).as_ptr_range().end.cast::<u32>().cast_mut();
+            for (i, r) in packed().take(count as usize).enumerate() {
+                let mut j = i;
+                while j > 0 && table.add(j - 1).read() > r {
+                    table.add(j).write(table.add(j - 1).read());
+                    j -= 1;
+                }
+                table.add(j).write(r);
             }
-            table.add(j).write(r);
         }
         // PIC study counts (`pic-count` builds only).
         #[cfg(feature = "pic-count")]
@@ -2898,7 +2963,7 @@ pub fn place_tier0(
         && entry_word(u64::from(natemu_abi::execution::ENTRY_OFFSET)) == natemu_abi::execution::NOP
         && natemu_abi::execution::run_test_info(entry_word, u64::from(size)).is_none();
     assert_eq!(emitted.promotion_slot, slotted_eligible);
-    let lead = guard_lead(rip, emitted.guest_bytes, context, source_gpa, walked);
+    let lead = guard_lead(rip, emitted.guest_bytes, false, context, source_gpa, walked);
     let relocatable = emitted.relocatable && relocs_slice.len() <= MAX_RELOCS as usize;
     let reloc_count = if relocatable { relocs_slice.len() } else { 0 };
     let sites_bytes = core::mem::size_of_val(sites_slice);
@@ -3692,7 +3757,7 @@ fn forward(stub: u64, live: &Block) {
     };
     // (As [`link`]: counted before the limits are read.)
     unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) }.fetch_add(1, SeqCst);
-    if armed_count().load(SeqCst) != 0 || if pic { any_limit() } else { limited(live.rip, live.guest_bytes) } {
+    if armed_count().load(SeqCst) != 0 || if pic { any_limit() } else { limited_block(live) } {
         control().unified.forward_none[1] += 1;
         return;
     }
@@ -3862,8 +3927,15 @@ fn ctlb_invalidate(address: u64) {
 /// Frame-keyed plan 8.2: the guard stub's bytes for a block placed now for `rip` (`guest_bytes` long, from `source_gpa`,
 /// `walked` its fetch translation's flags) under `context`: [`GUARD_LEAD`] for an absolute block of a user context on one
 /// linear page through a non-global leaf whose frame and address an entry can say ([`area::ctlb_frame_ok`]); else 0.
-fn guard_lead(rip: u64, guest_bytes: u32, context: u64, source_gpa: [u64; 2], walked: u32) -> u32 {
-    let one_page = rip >> 12 == rip.wrapping_add(u64::from(guest_bytes).max(1) - 1) >> 12;
+fn guard_lead(
+    rip: u64,
+    guest_bytes: u32,
+    is_region: bool,
+    context: u64,
+    source_gpa: [u64; 2],
+    walked: u32,
+) -> u32 {
+    let one_page = is_region || rip >> 12 == rip.wrapping_add(u64::from(guest_bytes).max(1) - 1) >> 12;
     let fits = guards_on()
         && user(context)
         && walked & WALK_GLOBAL == 0
@@ -3937,21 +4009,20 @@ fn l1_word(base: usize, page: u64) -> *mut u64 {
 fn l1_bit(page: u64) -> u64 {
     1 << (page % 64)
 }
-/// Marks `rip`'s page(s) (and 2 MiB region(s) when `large`) in the non-global (`L1_PAGES`/`l1_regions`) or global
-/// (`L1_GLOBAL_PAGES`/`l1_global_regions`) private filter.
-fn l1_filter_mark(global: bool, large: bool, rip: u64, guest_bytes: u32) {
-    let last = rip.wrapping_add(u64::from(guest_bytes).max(1) - 1);
+/// Marks inclusive linear span `[first, last]`'s page(s) (and 2 MiB region(s) when `large`) in the non-global
+/// (`L1_PAGES`/`l1_regions`) or global (`L1_GLOBAL_PAGES`/`l1_global_regions`) private filter.
+fn l1_filter_mark(global: bool, large: bool, first: u64, last: u64) {
     let c = control();
     let (base, regions, any) = if global {
         (area::L1_GLOBAL_PAGES, &mut c.l1_global_regions, &mut c.l1_global_any)
     } else {
         (area::L1_PAGES, &mut c.l1_regions, &mut c.l1_any)
     };
-    for page in [rip >> 12, last >> 12] {
+    for page in [first >> 12, last >> 12] {
         unsafe { *l1_word(base, page) |= l1_bit(page) };
     }
     if large {
-        for r in [rip >> 21, last >> 21] {
+        for r in [first >> 21, last >> 21] {
             let (w, bit) = region(r);
             regions[w] |= bit;
         }
@@ -4190,7 +4261,7 @@ pub fn copy(
     let (h_at, want) = split_point(|o| canonical_code_word(b, o), &b.links, b.dispatch_exit, b.code_size, |o| {
         sites(b).iter().any(|s| natemu_abi::code_object::kind::is_stub_kind(s.kind) && u64::from(s.native_offset) == o)
     });
-    let lead = guard_lead(rip, b.guest_bytes, b.context, source_gpa, walked);
+    let lead = guard_lead(rip, b.guest_bytes, false, b.context, source_gpa, walked);
     let tail = size_of::<Site>() * b.sites_count as usize + 4 * relocs(b).len();
     let rec_need = (size_of::<Block>() + tail) as u64;
     if !fits_empty_store_code(u64::from(b.code_size), lead, rec_need) {
@@ -4323,7 +4394,7 @@ pub fn copy_pooled(
         len as u32,
         |o| (0..e.sites_count()).any(|i| natemu_abi::code_object::kind::is_stub_kind(e.site(i).kind) && u64::from(e.site(i).native_offset) == o),
     );
-    let lead = guard_lead(rip, e.guest_bytes, context, source_gpa, walked);
+    let lead = guard_lead(rip, e.guest_bytes, false, context, source_gpa, walked);
     let tables = e.tables();
     let rec_need = (size_of::<Block>() + tables.len()) as u64;
     if !fits_empty_store_code(code_size, lead, rec_need) {
@@ -5108,9 +5179,14 @@ pub fn tail(b: &Block, all: bool) -> Option<&'static Block> {
     if !all && !svc_linked {
         return None;
     }
+    let stops = if all && b.flags & REGION != 0 { region_stops(b) } else { &[] };
     let stop = |o: u64| {
         points().any(|p| (all && u64::from(p.offset) == o) || svc_slot(b, p) == o)
             || (all && b.dispatch_exit != 0 && u64::from(b.dispatch_exit) == o)
+            || (!stops.is_empty()
+                && u32::try_from(o).ok().is_some_and(|off| {
+                    stops.binary_search_by_key(&off, |s| s.native_offset).is_ok()
+                }))
     };
     // (A word of the hot copy: the code word it stands for, a trampoline its exit word.)
     let map = |t: u64| {
@@ -5175,6 +5251,18 @@ pub fn stub_return(b: &Block, offset: u64) -> Option<u64> {
 pub fn tail_origin(t: &Block) -> &'static Block {
     debug_assert!(t.flags & TAIL_FLAG != 0);
     unsafe { &*(control().tail_origin as *const Block) }
+}
+/// Epoch-checked [`tail_origin`]: returns `Some(origin)` iff `t` is a `TAIL_FLAG` record whose
+/// `tail_origin` belongs to the current store epoch.
+pub fn tail_origin_checked(t: &Block) -> Option<&'static Block> {
+    if t.flags & TAIL_FLAG == 0 {
+        return None;
+    }
+    let c = control();
+    if c.tail_origin == 0 || c.tail_origin_epoch != store_epoch() {
+        return None;
+    }
+    Some(unsafe { &*(c.tail_origin as *const Block) })
 }
 /// Native address `pc` lies in the active tail's executable region alias.
 pub fn in_tail(pc: u64) -> bool {
@@ -5336,13 +5424,13 @@ fn direct_limits_held(
         if effective_code.flags & PIC != 0 {
             any_limit()
         } else {
-            limited(effective_code.rip, effective_code.guest_bytes)
+            limited_block(effective_code)
         }
     } else {
         match form {
             Form::GuardedPic if source_pic => any_limit(),
             Form::GuardedPic => limited(to, target.guest_bytes),
-            _ => limited(target.rip, target.guest_bytes),
+            _ => limited_block(target),
         }
     }
 }
@@ -6283,10 +6371,11 @@ fn check_invlpg(address: u64) {
             if b.flags & GUARDED != 0 && target == block_guard_entry(code_of(b)) {
                 continue;
             }
-            let last = tag.wrapping_add(u64::from(b.guest_bytes).max(1) - 1);
-            if tag >> 12 == page
+            let (first, last) =
+                crate::cache_s1::span_of(tag, b.guest_bytes, b.span_lo, b.flags & REGION != 0);
+            if first >> 12 == page
                 || last >> 12 == page
-                || o & area::L1_LARGE != 0 && (tag >> 21 == r || last >> 21 == r)
+                || o & area::L1_LARGE != 0 && (first >> 21 == r || last >> 21 == r)
             {
                 crate::execution::halt_native([address, tag, u64::from(o)], natemu_abi::execution::stop::LINK_CHECK);
             }
@@ -7070,6 +7159,13 @@ fn promo_hot_pages_slice() -> &'static [[AtomicU64; 4]] {
     }
 }
 
+/// Whether Stage 2 Variant C multiblock is enabled on this vCPU (`PROMOTION_HOT_PAGE` + `MULTIBLOCK_VARIANT_C`).
+#[inline(always)]
+pub fn multiblock_enabled() -> bool {
+    let c = control();
+    c.promotion == store::PROMOTION_HOT_PAGE && c.multiblock == store::MULTIBLOCK_VARIANT_C
+}
+
 /// Slow-path compiler-selection hint: whether `(gpa, current_gen)` currently prefers `fexc` over Tier-0
 /// in `PROMOTION_HOT_PAGE` mode. Lock-free reader; never writes to shared state.
 pub fn page_prefers_fexc(gpa: u64, current_gen: u32) -> bool {
@@ -7084,9 +7180,42 @@ pub fn page_prefers_fexc(gpa: u64, current_gen: u32) -> bool {
     )
 }
 
-/// Records one `TIER0` bell sample for `(frame, sampled_gen)` in `PROMOTION_HOT_PAGE` mode.
-/// Returns `true` only when the bounded fallback stop threshold (`K_hot + F`) requests `Ring::Promote`.
-pub fn record_hot_page_sample(frame: u64, sampled_gen: u32) -> bool {
+/// Slow-path compiler-selection hint: whether `(gpa, current_gen)` currently prefers Stage 2 Variant C regions.
+/// Lock-free reader; never writes to shared state.
+pub fn page_prefers_region(gpa: u64, current_gen: u32) -> bool {
+    let c = control();
+    if c.promotion != store::PROMOTION_HOT_PAGE
+        || c.multiblock != store::MULTIBLOCK_VARIANT_C
+        || gpa == u64::MAX
+    {
+        return false;
+    }
+    crate::cache_s1::hot_page_prefers_region_in(
+        promo_hot_pages_slice(),
+        c.multiblock,
+        gpa,
+        current_gen,
+        store_epoch(),
+    )
+}
+
+/// Convenience helper for `shared_fast` (guarded behind [`multiblock_enabled`]): reads `PAGE_GENS` for `gpa`
+/// and checks [`page_prefers_region`].
+pub fn page_prefers_region_live(gpa: u64) -> bool {
+    if gpa == u64::MAX {
+        return false;
+    }
+    let page = (gpa >> 12) as usize;
+    let Some(g) = page_gens().get(page) else {
+        return false;
+    };
+    page_prefers_region(gpa, g.load(Acquire))
+}
+
+/// Records one `TIER0` (`is_tier0 == true`) or non-`REGION` `fexc` (`is_tier0 == false`) bell sample for
+/// `(frame, sampled_gen)` in `PROMOTION_HOT_PAGE` mode.
+/// Returns `true` only when the bounded fallback stop threshold requests `Ring::Promote`.
+pub fn record_hot_page_sample(frame: u64, sampled_gen: u32, is_tier0: bool) -> bool {
     if control().promotion != store::PROMOTION_HOT_PAGE || gen_wrapped() != 0 {
         return false;
     }
@@ -7094,6 +7223,7 @@ pub fn record_hot_page_sample(frame: u64, sampled_gen: u32) -> bool {
     let c = control();
     let warm_thr = c.promotion_warm_threshold;
     let hot_thr = c.promotion_hot_threshold;
+    let region_thr = c.promotion_region_threshold;
     let fallback_samples = c.promotion_fallback_samples;
     let current_page_gen = |f: u64| -> Option<u32> {
         let page = (f >> 12) as usize;
@@ -7104,9 +7234,11 @@ pub fn record_hot_page_sample(frame: u64, sampled_gen: u32) -> bool {
         promo_hot_page_set_locks_slice(),
         frame,
         sampled_gen,
+        is_tier0,
         epoch,
         warm_thr,
         hot_thr,
+        region_thr,
         fallback_samples,
         &mut c.hot_page_queue,
         &mut c.promotion_stats,
@@ -7125,6 +7257,7 @@ pub fn service_hot_page_queue() -> bool {
         return false;
     }
     let epoch = store_epoch();
+    let multiblock = c.multiblock;
     let current_page_gen = |f: u64| -> Option<u32> {
         let page = (f >> 12) as usize;
         page_gens().get(page).map(|g| g.load(Acquire))
@@ -7134,6 +7267,7 @@ pub fn service_hot_page_queue() -> bool {
     c.hot_page_queue = area::HotPageQueue::default();
     let retired = crate::cache_s1::service_hot_page_queue_in(
         promo_hot_pages_slice(),
+        multiblock,
         &mut queue,
         epoch,
         &mut stats,

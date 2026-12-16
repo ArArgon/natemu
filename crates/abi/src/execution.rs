@@ -874,6 +874,7 @@ pub mod cache {
         pub const HOT_PAGE_STATE_TURNOVER_PENDING: u8 = 2;
         pub const HOT_PAGE_STATE_CLAIMED: u8 = 3;
         pub const HOT_PAGE_STATE_PROMOTED: u8 = 4;
+        pub const HOT_PAGE_STATE_REGION: u8 = 5;
         /// Exclusive writer lock sentinel in `HotPageEntry::meta` (uses impossible `state = 7`).
         pub const HOT_PAGE_LOCKED: u64 = u64::MAX;
         pub const HOT_PAGE_STATE_SHIFT: u32 = 32;
@@ -9758,6 +9759,16 @@ mod tests {
         assert_eq!(cache::store::hot_page_state(packed), cache::store::HOT_PAGE_STATE_PROMOTED);
         assert_eq!(cache::store::hot_page_samples(packed), 42);
         assert_eq!(cache::store::hot_page_ver(packed), 0x1abc);
+        let packed_region = cache::store::hot_page_pack(
+            0x1234_5679,
+            cache::store::HOT_PAGE_STATE_REGION,
+            99,
+            0x1abc,
+        );
+        assert_ne!(packed_region, cache::store::HOT_PAGE_LOCKED);
+        assert_eq!(cache::store::hot_page_state(packed_region), cache::store::HOT_PAGE_STATE_REGION);
+        assert_eq!(cache::store::hot_page_gen(packed_region), 0x1234_5679);
+        assert_eq!(cache::store::hot_page_samples(packed_region), 99);
         // Promotion shared store lies aligned after `limits_at(MAX_VCPUS)` and fits within the header block.
         assert!(cache::store::PROMOTION_OFFSET >= cache::store::limits_at(cache::MAX_VCPUS));
         assert_eq!(cache::store::PROMOTION_OFFSET % 64, 0);

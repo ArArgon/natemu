@@ -9,7 +9,7 @@ import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().par
 from testkit import program_harness  # noqa: E402
 from testkit.launchfile import LaunchFile  # noqa: E402
 import testkit.results as tkr  # noqa: E402
-import argparse, json
+import argparse, json, struct
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
@@ -1389,6 +1389,526 @@ def _run_hot_page_pic_forward(a, host, runtime):
     return problems
 
 
+def _make_gdt64(gdt_pa):
+    """Returns (gdt_bytes, gdtr_bytes) with 64-bit kernel CS=0x08 and DS/SS=0x10."""
+    gdt = (
+        (0).to_bytes(8, 'little')
+        + (0x00af9a000000ffff).to_bytes(8, 'little')  # 0x08: 64-bit kernel code
+        + (0x00cf92000000ffff).to_bytes(8, 'little')  # 0x10: 64-bit kernel data
+    )
+    gdtr = (len(gdt) - 1).to_bytes(2, 'little') + gdt_pa.to_bytes(8, 'little')
+    return gdt, gdtr
+
+
+def _make_idt_gate64(handler_va, cs=0x08, attr=0x8e00):
+    """Encodes a 16-byte 64-bit IDT interrupt gate descriptor."""
+    lo = (
+        (handler_va & 0xffff)
+        | (cs << 16)
+        | (attr << 32)
+        | (((handler_va >> 16) & 0xffff) << 48)
+    )
+    hi = handler_va >> 32
+    return lo.to_bytes(8, 'little') + hi.to_bytes(8, 'little')
+
+
+def _parse_region_lines(err):
+    """Parses `natemu-region vcpu <v> compiles <c> declined <d> admission_failures <f>` lines from stderr."""
+    out = []
+    for line in err.splitlines():
+        if line.startswith('natemu-region vcpu '):
+            parts = line.split()
+            if len(parts) >= 9:
+                out.append({
+                    'vcpu': int(parts[2]),
+                    'compiles': int(parts[4]),
+                    'declined': int(parts[6]),
+                    'admission_failures': int(parts[8]),
+                })
+    return out
+
+
+def _run_region_hot_page_qual(a, host, runtime):
+    """Hot integer diamond-loop on one 4 KiB page under `promotion = hot-page`, `multiblock = variant-c`:
+    verifies Tier-0 -> Warm -> single turnover -> REGION (zero double-turnover, zero re-turnover),
+    compiles >= 1 Variant C region, and produces exact checksum."""
+    iters = 40_000_000
+    prog = P.asm(f"""org {CODE:#x}
+    mov rsp, {STACK_TOP:#x}
+    xor r8d, r8d
+    xor r9d, r9d
+    mov rcx, {iters}
+    jmp .loop
+.loop:
+    inc r8
+    test r8b, 1
+    jz .even
+    add r9, r8
+    jmp .next
+.even:
+    lea rax, [r8 + r8]
+    add r9, rax
+.next:
+    dec rcx
+    jnz .loop
+    cpuid
+""")
+    assert len(prog) <= 0x1000
+    end_rip = CODE + len(prog)
+    lines = [
+        'identity',
+        f'body {CODE:#x} {prog.hex()}',
+        f'region {STACK_TOP - 0x1000:#x} 0x1000',
+        'cpu',
+        f'rip {CODE:#x}',
+        'rflags 0x2',
+        'cpl 0',
+        'if 0',
+        'gpr ' + ' '.join(hex(STACK_TOP) if r == 'rsp' else '0x0' for r in P.REGS),
+    ]
+    rc, out, err = s3.driver(host, runtime, a.fexc, '\n'.join(lines) + '\n', a.out / 'region-hot-page-qual',
+                             ['--compile-deadline-ms', '30000'], timeout=60, shape=True, launch=a.launch)
+    if rc != 0 or not out:
+        return [f'region-hot-page-qual exit {rc}: {err.strip()[-500:]}']
+    c = out['cpus'][0]
+    problems = []
+    if c['stop'] != 'reached' or smp.num(c['rip']) != end_rip:
+        return [f"region-hot-page-qual stopped {c['stop']} {c['reason']} at {c['rip']} (want {end_rip:#x})"]
+    g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
+    want_r9 = (iters // 2) ** 2 + iters * (iters // 2 + 1)
+    if g['r8'] != iters or g['r9'] != want_r9:
+        problems.append(f"checksum mismatch r8={g['r8']:#x} r9={g['r9']:#x} want r8={iters:#x} r9={want_r9:#x}")
+    stats = c['stats']
+    k1 = stats['k1']
+    promo = k1.get('promotion') or {}
+    tier0 = k1.get('tier0') or {}
+    if tier0.get('blocks_compiled', 0) < 1:
+        problems.append(f"expected tier0.blocks_compiled >= 1: {tier0}")
+    if promo.get('warm_pages', 0) < 1 or promo.get('fallback_stops', 0) < 1:
+        problems.append(f"expected warm_pages >= 1 and fallback_stops >= 1: {promo}")
+    if promo.get('turnover_attempts', 0) != 1 or promo.get('turnover_committed', 0) != 1:
+        problems.append(f"expected exactly 1 turnover (zero double-turnover / zero re-turnover): {promo}")
+    if stats.get('region_compiles', 0) < 1 or stats.get('region_admission_failures', 0) != 0:
+        problems.append(f"expected region_compiles >= 1 and region_admission_failures == 0: stats={stats}")
+    if k1.get('region_blocks', 0) < 1:
+        problems.append(f"expected k1.region_blocks >= 1: k1={k1}")
+    reg_lines = _parse_region_lines(err)
+    if not reg_lines or reg_lines[0]['compiles'] < 1 or reg_lines[0]['admission_failures'] != 0:
+        problems.append(f"expected natemu-region stderr line with compiles >= 1: {reg_lines}")
+    if k1.get('detached_blocks', 0) != 0 or k1.get('block_at_oracle_mismatches', 0) != 0:
+        problems.append(f"detached={k1.get('detached_blocks')} oracle_mismatches={k1.get('block_at_oracle_mismatches')}")
+    if c.get('links_check') != 'ok' or 'check_links ok' not in err:
+        problems.append(f"links_check={c.get('links_check')} stderr_ok={'check_links ok' in err}")
+    return problems
+
+
+def _run_region_loop_stop_fault(a, host, runtime):
+    """Single-page `H < A` backward-header loop under `variant-c`: exercises doorbell preemption stop at
+    `RegionStop`, mid-region `#PF` page-base recovery (`(rip & !0xfff) + site.guest_offset`), and SMC
+    invalidation on the same 4 KiB page."""
+    hot_pa = 0x2a0000
+    data_pa = 0x2b0000
+    idt_pa = 0x2b1000
+    pf_pa = 0x2b2000
+    state_pa = 0x2b3000
+    kstack_pa = 0x2b4000
+    idtr_pa = 0x2b5000
+    gdt_pa = 0x2b6000
+    gdtr_pa = 0x2b6100
+    unmapped_va = 0x5000_0000
+
+    hot_bytes = P.asm(f"""org {hot_pa:#x}
+    times 0x10 nop
+.hdr:
+    inc r8
+    mov eax, 1
+    add r9, rax
+    cmp rcx, 1000
+    jne .no_fault
+    mov rdx, [rsi]
+    add r10, rdx
+.no_fault:
+    dec rcx
+    jnz .hdr
+    jmp r14
+    times 0x60 - ($ - $$) nop
+.entry:
+    jmp .hdr
+""")
+    assert len(hot_bytes) <= 0x1000
+    # Locate exact offsets of `mov eax, 1` (SMC target) and `mov rdx, [rsi]` (mid-region #PF site).
+    assert hot_bytes.count(b'\xb8\x01\x00\x00\x00') == 1
+    smc_imm_addr = hot_pa + hot_bytes.index(b'\xb8\x01\x00\x00\x00') + 1
+    assert hot_bytes.count(b'\x48\x8b\x16') == 1
+    fault_rip = hot_pa + hot_bytes.index(b'\x48\x8b\x16')
+    entry_rip = hot_pa + 0x60
+    assert fault_rip < entry_rip, f"expected fault_rip {fault_rip:#x} < entry_rip {entry_rip:#x} (H < A)"
+
+    # #PF handler (vector 14, pushes error code at [rsp], RIP at [rsp+8]).
+    pf_bytes = P.asm(f"""org {pf_pa:#x}
+    push rax
+    mov rax, [rsp + 16]
+    mov [{state_pa:#x}], rax
+    mov rax, cr2
+    mov [{state_pa + 8:#x}], rax
+    mov [{state_pa + 16:#x}], r8
+    inc qword [{state_pa + 24:#x}]
+    mov rsi, {data_pa:#x}
+    pop rax
+    add rsp, 8
+    iretq
+""")
+    idt = bytearray(0x1000)
+    idt[14 * 16:14 * 16 + 16] = _make_idt_gate64(pf_pa)
+    idtr_mem = (0xfff).to_bytes(2, 'little') + idt_pa.to_bytes(8, 'little')
+    gdt_mem, gdtr_mem = _make_gdt64(gdt_pa)
+
+    p1_iters = 40_000_000
+    p2_iters = 10_000
+    p3_iters = 1_000
+    code_va = P.SYS_CODE(0)
+    main_bytes = P.asm(f"""org {code_va:#x}
+    mov rsp, {kstack_pa + 0x1000:#x}
+    lgdt [{gdtr_pa:#x}]
+    lidt [{idtr_pa:#x}]
+    xor r8d, r8d
+    xor r9d, r9d
+    xor r10d, r10d
+    ; Phase 1: qualify hot_pa as H < A REGION and run under host doorbells (preemption stops at RegionStop).
+    mov rsi, {data_pa:#x}
+    mov rcx, {p1_iters}
+    lea r14, [rel .p2]
+    mov rax, {entry_rip:#x}
+    jmp rax
+.p2:
+    ; Phase 2: trigger mid-region #PF at fault_rip (< entry_rip) when rcx == 1000.
+    mov rsi, {unmapped_va:#x}
+    mov rcx, {p2_iters}
+    lea r14, [rel .p3]
+    mov rax, {entry_rip:#x}
+    jmp rax
+.p3:
+    ; Phase 3: SMC write to hot_pa (`mov eax, 1` -> `mov eax, 7`) invalidates the REGION block.
+    mov dword [{smc_imm_addr:#x}], 7
+    mov rsi, {data_pa:#x}
+    mov rcx, {p3_iters}
+    lea r14, [rel .done]
+    mov rax, {entry_rip:#x}
+    jmp rax
+.done:
+    mov r11, [{state_pa:#x}]
+    mov r12, [{state_pa + 8:#x}]
+    mov r13, [{state_pa + 16:#x}]
+    mov r15, [{state_pa + 24:#x}]
+    cli
+    hlt
+""")
+    halt_rip = code_va + len(main_bytes)
+    data_init = (0x1234).to_bytes(8, 'little') + bytes(0x1000 - 8)
+    bodies = [
+        {'addr': f'{code_va:#x}', 'code': main_bytes.hex()},
+        {'addr': f'{hot_pa:#x}', 'code': hot_bytes.hex()},
+        {'addr': f'{pf_pa:#x}', 'code': pf_bytes.hex()},
+    ]
+    mem = _sys_tables_all(1, {}) + [
+        {'addr': f'{data_pa:#x}', 'data': data_init.hex(), 'capture': False},
+        {'addr': f'{idt_pa:#x}', 'data': bytes(idt).hex(), 'capture': False},
+        {'addr': f'{idtr_pa:#x}', 'data': idtr_mem.hex(), 'capture': False},
+        {'addr': f'{gdt_pa:#x}', 'data': gdt_mem.hex(), 'capture': False},
+        {'addr': f'{gdtr_pa:#x}', 'data': gdtr_mem.hex(), 'capture': False},
+        dict(P.zero(state_pa, 0x1000), capture=False),
+        dict(P.zero(kstack_pa, 0x1000), capture=False),
+    ]
+    c0 = {**P.cpu(0, code_va), 'cpl': 0, 'rflags': '0x2', 'cr3': P.SYS_T(0, 0)}
+    rc, out, err = s3.driver(
+        host, runtime, a.fexc, _machine_desc(bodies, mem, [c0]), a.out / 'region-loop-stop-fault',
+        ['--compile-deadline-ms', '30000', '--kick-vcpu', '0', '--kicks', '128', '--kick-every-us', '150'],
+        timeout=60, shape=True, launch=a.launch,
+    )
+    if rc != 0 or not out:
+        return [f'region-loop-stop-fault exit {rc}: {err.strip()[-500:]}']
+    c = out['cpus'][0]
+    problems = []
+    if c['stop'] != 'resident' or 'halted' not in c.get('reason', '') or smp.num(c['rip']) != halt_rip:
+        return [f"region-loop-stop-fault stopped {c['stop']} {c['reason']} at {c['rip']} (want {halt_rip:#x})"]
+    g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
+    want_r8 = p1_iters + p2_iters + p3_iters
+    want_r9 = p1_iters + p2_iters + 7 * p3_iters
+    want_r10 = 3 * 0x1234  # rcx==1000 hits once in each of phases 1, 2 (resumed after #PF), and 3
+    want_pf_r8 = p1_iters + (p2_iters - 1000) + 1
+    if g['r8'] != want_r8 or g['r9'] != want_r9 or g['r10'] != want_r10:
+        problems.append(
+            f"loop/SMC mismatch r8={g['r8']} (want {want_r8}) r9={g['r9']} (want {want_r9}) r10={g['r10']:#x} (want {want_r10:#x})"
+        )
+    if g['r11'] != fault_rip or g['r12'] != unmapped_va or g['r13'] != want_pf_r8 or g['r15'] != 1:
+        problems.append(
+            f"#PF recovery mismatch rip={g['r11']:#x} (want {fault_rip:#x}) cr2={g['r12']:#x} (want {unmapped_va:#x}) "
+            f"r8_at_pf={g['r13']} (want {want_pf_r8}) count={g['r15']} (want 1)"
+        )
+    stats = c['stats']
+    k1 = stats['k1']
+    kicks = c.get('kicks') or {}
+    if stats.get('region_compiles', 0) < 1 or stats.get('region_admission_failures', 0) != 0:
+        problems.append(f"expected region_compiles >= 1 and region_admission_failures == 0: stats={stats}")
+    if kicks.get('stops', 0) < 1 or kicks.get('stops_exit', 0) < 1:
+        problems.append(f"expected doorbell preemption stop inside REGION (stops_exit >= 1): kicks={kicks}")
+    if k1.get('block_at_oracle_mismatches', 0) != 0:
+        problems.append(f"oracle_mismatches={k1.get('block_at_oracle_mismatches')}")
+    if c.get('links_check') != 'ok' or 'check_links ok' not in err:
+        problems.append(f"links_check={c.get('links_check')} stderr_ok={'check_links ok' in err}")
+    return problems
+
+
+def _run_region_sse_avx(a, host, runtime):
+    """Pure SSE/AVX hot page (which declines Tier-0 at its very first instruction!) qualifies via `fexc`
+    samples -> `REGION`, compiles >= 1 Variant C SSE/AVX region, and produces bit-exact IEEE-754 output."""
+    hot_pa = 0x2a0000
+    data_pa = 0x2b0000
+    out_pa = 0x2b1000
+    kstack_pa = 0x2b2000
+
+    hot_bytes = P.asm(f"""org {hot_pa:#x}
+.loop:
+    vaddpd ymm0, ymm0, ymm1
+    test ecx, 1
+    jz .skip
+    vaddpd ymm2, ymm2, ymm0
+.skip:
+    dec rcx
+    jnz .loop
+    vmovupd [rdi], ymm0
+    vmovupd [rdi + 32], ymm2
+    jmp r14
+""")
+    assert len(hot_bytes) <= 0x1000
+
+    inner_iters = 5_000_000
+    rounds = 6
+    code_va = P.SYS_CODE(0)
+    main_bytes = P.asm(f"""org {code_va:#x}
+    mov rsp, {kstack_pa + 0x1000:#x}
+    ; Enable SSE + AVX (CR0.MP=1, CR0.EM=0, CR0.TS=0; CR4.OSFXSR|OSXMMEXCPT|OSXSAVE; XCR0=7).
+    mov rax, cr0
+    or rax, 2
+    and rax, ~0xc
+    mov cr0, rax
+    mov rax, cr4
+    or rax, 0x40600
+    mov cr4, rax
+    xor ecx, ecx
+    mov eax, 7
+    xor edx, edx
+    xsetbv
+    vmovupd ymm1, [{data_pa:#x}]
+    mov rbx, {rounds}
+    mov rdi, {out_pa:#x}
+.round:
+    vxorpd ymm0, ymm0, ymm0
+    vxorpd ymm2, ymm2, ymm2
+    mov rcx, {inner_iters}
+    lea r14, [rel .after]
+    mov rax, {hot_pa:#x}
+    jmp rax
+.after:
+    dec rbx
+    jnz .round
+    mov r8, [{out_pa:#x}]
+    mov r9, [{out_pa + 8:#x}]
+    mov r10, [{out_pa + 16:#x}]
+    mov r11, [{out_pa + 24:#x}]
+    mov r12, [{out_pa + 32:#x}]
+    mov r13, [{out_pa + 40:#x}]
+    mov r14, [{out_pa + 48:#x}]
+    mov r15, [{out_pa + 56:#x}]
+    cli
+    hlt
+""")
+    halt_rip = code_va + len(main_bytes)
+    step_vals = (0.25, 0.5, 1.0, 2.0)
+    data_init = b''.join(struct.pack('<d', v) for v in step_vals) + bytes(0x1000 - 32)
+    bodies = [
+        {'addr': f'{code_va:#x}', 'code': main_bytes.hex()},
+        {'addr': f'{hot_pa:#x}', 'code': hot_bytes.hex()},
+    ]
+    mem = _sys_tables_all(1, {}) + [
+        {'addr': f'{data_pa:#x}', 'data': data_init.hex(), 'capture': False},
+        dict(P.zero(out_pa, 0x1000), capture=False),
+        dict(P.zero(kstack_pa, 0x1000), capture=False),
+    ]
+    c0 = {**P.cpu(0, code_va), 'cpl': 0, 'rflags': '0x2', 'cr3': P.SYS_T(0, 0)}
+    rc, out, err = s3.driver(host, runtime, a.fexc, _machine_desc(bodies, mem, [c0]), a.out / 'region-sse-avx',
+                             ['--compile-deadline-ms', '30000'], timeout=60, shape=True, launch=a.launch)
+    if rc != 0 or not out:
+        return [f'region-sse-avx exit {rc}: {err.strip()[-500:]}']
+    c = out['cpus'][0]
+    problems = []
+    if c['stop'] != 'resident' or 'halted' not in c.get('reason', '') or smp.num(c['rip']) != halt_rip:
+        return [f"region-sse-avx stopped {c['stop']} {c['reason']} at {c['rip']} (want {halt_rip:#x})"]
+    g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
+    # Even `inner_iters`: `ecx` is odd on steps k = 2, 4, ..., inner_iters (sum = (N/2)*(N/2 + 1)).
+    odd_step_sum = (inner_iters // 2) * (inner_iters // 2 + 1)
+    want_y0 = [struct.unpack('<Q', struct.pack('<d', inner_iters * v))[0] for v in step_vals]
+    want_y2 = [struct.unpack('<Q', struct.pack('<d', odd_step_sum * v))[0] for v in step_vals]
+    got_y0 = [g['r8'], g['r9'], g['r10'], g['r11']]
+    got_y2 = [g['r12'], g['r13'], g['r14'], g['r15']]
+    if got_y0 != want_y0 or got_y2 != want_y2:
+        problems.append(f"SSE/AVX bit-exact mismatch y0={got_y0} (want {want_y0}) y2={got_y2} (want {want_y2})")
+    stats = c['stats']
+    k1 = stats['k1']
+    promo = k1.get('promotion') or {}
+    if promo.get('turnover_committed', 0) < 1:
+        problems.append(f"expected pure-fexc SSE/AVX page turnover_committed >= 1: promo={promo}")
+    if stats.get('region_compiles', 0) < 1 or stats.get('region_admission_failures', 0) != 0:
+        problems.append(f"expected region_compiles >= 1 and region_admission_failures == 0: stats={stats}")
+    if k1.get('region_blocks', 0) < 1:
+        problems.append(f"expected k1.region_blocks >= 1: k1={k1}")
+    if c.get('links_check') != 'ok' or 'check_links ok' not in err:
+        problems.append(f"links_check={c.get('links_check')} stderr_ok={'check_links ok' in err}")
+    return problems
+
+
+def _run_region_rf_breakpoint(a, host, runtime):
+    """Hardware `DR0` execution breakpoint & `RFLAGS.RF` inside a `REGION` (both at `lo < entry` and at
+    `entry`), verifying exact hit counts, exact recorded RIPs, and no mis-owned `RF`."""
+    hot_pa = 0x2a0000
+    idt_pa = 0x2b1000
+    db_pa = 0x2b2000
+    state_pa = 0x2b3000
+    kstack_pa = 0x2b4000
+    idtr_pa = 0x2b5000
+    gdt_pa = 0x2b6000
+    gdtr_pa = 0x2b6100
+
+    hot_bytes = P.asm(f"""org {hot_pa:#x}
+    times 0x10 nop
+.hdr:
+    inc r8
+    add r9, r8
+    dec rcx
+    jnz .hdr
+    jmp r14
+    times 0x60 - ($ - $$) nop
+.entry:
+    jmp .hdr
+""")
+    assert len(hot_bytes) <= 0x1000
+    hdr_rip = hot_pa + 0x10
+    entry_rip = hot_pa + 0x60
+
+    # #DB handler (vector 1, no error code: [rsp]=RIP, [rsp+8]=CS, [rsp+16]=RFLAGS).
+    # Records each hit's RIP into state_pa[8 + count*8], increments state_pa[0], sets RF=1 in stacked RFLAGS.
+    db_bytes = P.asm(f"""org {db_pa:#x}
+    push rax
+    push rbx
+    mov rbx, [{state_pa:#x}]
+    mov rax, [rsp + 16]
+    mov [{state_pa + 8:#x} + rbx*8], rax
+    inc rbx
+    mov [{state_pa:#x}], rbx
+    or qword [rsp + 32], 0x10000
+    xor eax, eax
+    mov dr6, rax
+    pop rbx
+    pop rax
+    iretq
+""")
+    idt = bytearray(0x1000)
+    idt[1 * 16:1 * 16 + 16] = _make_idt_gate64(db_pa)
+    idtr_mem = (0xfff).to_bytes(2, 'little') + idt_pa.to_bytes(8, 'little')
+    gdt_mem, gdtr_mem = _make_gdt64(gdt_pa)
+
+    p1_iters = 30_000_000
+    code_va = P.SYS_CODE(0)
+    main_bytes = P.asm(f"""org {code_va:#x}
+    mov rsp, {kstack_pa + 0x1000:#x}
+    lgdt [{gdtr_pa:#x}]
+    lidt [{idtr_pa:#x}]
+    xor r8d, r8d
+    xor r9d, r9d
+    ; Phase 1: qualify hot_pa as H < A REGION with no breakpoints armed.
+    mov rcx, {p1_iters}
+    lea r14, [rel .p2]
+    mov rax, {entry_rip:#x}
+    jmp rax
+.p2:
+    ; Phase 2: arm DR0 at H < A (hdr_rip), run 5 iterations -> must hit #DB exactly 5 times.
+    mov rax, {hdr_rip:#x}
+    mov dr0, rax
+    mov eax, 1
+    mov dr7, rax
+    mov rcx, 5
+    lea r14, [rel .p2_done]
+    mov rax, {entry_rip:#x}
+    jmp rax
+.p2_done:
+    mov r10, [{state_pa:#x}]
+    ; Phase 3: arm DR0 at entry A (entry_rip), enter 3 times (4 iters each) -> must hit #DB 3 more times.
+    mov rax, {entry_rip:#x}
+    mov dr0, rax
+    mov rbx, 3
+.p3_loop:
+    mov rcx, 4
+    lea r14, [rel .p3_next]
+    mov rax, {entry_rip:#x}
+    jmp rax
+.p3_next:
+    dec rbx
+    jnz .p3_loop
+    mov r11, [{state_pa:#x}]
+    ; Phase 4: disarm DR7 and run 10 more iterations -> #DB count must remain 8.
+    xor eax, eax
+    mov dr7, rax
+    mov rcx, 10
+    lea r14, [rel .done]
+    mov rax, {entry_rip:#x}
+    jmp rax
+.done:
+    mov r12, [{state_pa:#x}]
+    mov r13, [{state_pa + 8:#x}]
+    mov r15, [{state_pa + 8 + 7 * 8:#x}]
+    cli
+    hlt
+""")
+    halt_rip = code_va + len(main_bytes)
+    bodies = [
+        {'addr': f'{code_va:#x}', 'code': main_bytes.hex()},
+        {'addr': f'{hot_pa:#x}', 'code': hot_bytes.hex()},
+        {'addr': f'{db_pa:#x}', 'code': db_bytes.hex()},
+    ]
+    mem = _sys_tables_all(1, {}) + [
+        {'addr': f'{idt_pa:#x}', 'data': bytes(idt).hex(), 'capture': False},
+        {'addr': f'{idtr_pa:#x}', 'data': idtr_mem.hex(), 'capture': False},
+        {'addr': f'{gdt_pa:#x}', 'data': gdt_mem.hex(), 'capture': False},
+        {'addr': f'{gdtr_pa:#x}', 'data': gdtr_mem.hex(), 'capture': False},
+        dict(P.zero(state_pa, 0x1000), capture=False),
+        dict(P.zero(kstack_pa, 0x1000), capture=False),
+    ]
+    c0 = {**P.cpu(0, code_va), 'cpl': 0, 'rflags': '0x2', 'cr3': P.SYS_T(0, 0)}
+    rc, out, err = s3.driver(host, runtime, a.fexc, _machine_desc(bodies, mem, [c0]), a.out / 'region-rf-breakpoint',
+                             ['--compile-deadline-ms', '30000'], timeout=60, shape=True, launch=a.launch)
+    if rc != 0 or not out:
+        return [f'region-rf-breakpoint exit {rc}: {err.strip()[-500:]}']
+    c = out['cpus'][0]
+    problems = []
+    if c['stop'] != 'resident' or 'halted' not in c.get('reason', '') or smp.num(c['rip']) != halt_rip:
+        return [f"region-rf-breakpoint stopped {c['stop']} {c['reason']} at {c['rip']} (want {halt_rip:#x})"]
+    g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
+    want_r8 = p1_iters + 5 + 3 * 4 + 10
+    want_r9 = _sum_from(1, want_r8)
+    if g['r8'] != want_r8 or g['r9'] != want_r9:
+        problems.append(f"checksum mismatch r8={g['r8']} (want {want_r8}) r9={g['r9']} (want {want_r9})")
+    if (g['r10'], g['r11'], g['r12']) != (5, 8, 8):
+        problems.append(f"#DB hit counts mismatch p2={g['r10']} p3={g['r11']} p4={g['r12']} (want 5, 8, 8)")
+    if g['r13'] != hdr_rip or g['r15'] != entry_rip:
+        problems.append(f"#DB RIPs mismatch first={g['r13']:#x} (want {hdr_rip:#x}) last={g['r15']:#x} (want {entry_rip:#x})")
+    stats = c['stats']
+    if stats.get('region_compiles', 0) < 1 or stats.get('region_admission_failures', 0) != 0:
+        problems.append(f"expected region_compiles >= 1 and region_admission_failures == 0: stats={stats}")
+    if c.get('links_check') != 'ok' or 'check_links ok' not in err:
+        problems.append(f"links_check={c.get('links_check')} stderr_ok={'check_links ok' in err}")
+    return problems
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
@@ -1396,7 +1916,9 @@ def main():
     ap.add_argument('--launch', type=pathlib.Path, required=True)
     ap.add_argument('--case', choices=('smp-pic', 'smp-flush', 'pic-stops', 'private-exclude',
                                        'neg-budget', 'neg-limits', 'l1-relink', 'profile-rt', 'pcid-on', 'pcid-off',
-                                       'hot-page-loop', 'hot-page-smp-smc', 'hot-page-pic-forward'), required=True)
+                                       'hot-page-loop', 'hot-page-smp-smc', 'hot-page-pic-forward',
+                                       'region-hot-page-qual', 'region-loop-stop-fault',
+                                       'region-sse-avx', 'region-rf-breakpoint'), required=True)
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     host, runtime, lf = _runtime(a)
@@ -1420,6 +1942,14 @@ def main():
         problems = _run_hot_page_smp_smc(a, host, runtime)
     elif a.case == 'hot-page-pic-forward':
         problems = _run_hot_page_pic_forward(a, host, runtime)
+    elif a.case == 'region-hot-page-qual':
+        problems = _run_region_hot_page_qual(a, host, runtime)
+    elif a.case == 'region-loop-stop-fault':
+        problems = _run_region_loop_stop_fault(a, host, runtime)
+    elif a.case == 'region-sse-avx':
+        problems = _run_region_sse_avx(a, host, runtime)
+    elif a.case == 'region-rf-breakpoint':
+        problems = _run_region_rf_breakpoint(a, host, runtime)
     else:
         problems = _run_runtime_variant(a, host, runtime, lf)
     print(f"promotion-{a.case}: {'ok' if not problems else problems}", flush=True)

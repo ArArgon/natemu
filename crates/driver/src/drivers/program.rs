@@ -1384,6 +1384,9 @@ impl execution::Hook for ProgramHook {
 struct Ran {
     stop: Stop,
     compiles: u64,
+    region_compiles: u64,
+    region_declined: u64,
+    region_admission_failures: u64,
     slowest: std::time::Duration,
     blocks: u64,
     ordinary_blocks: u64,
@@ -2624,6 +2627,9 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
         Ok(Ran {
             stop,
             compiles: compiler.compiles,
+            region_compiles: compiler.region_compiles,
+            region_declined: compiler.region_declined,
+            region_admission_failures: compiler.region_admission_failures,
             slowest: compiler.slowest,
             blocks: requests.blocks,
             ordinary_blocks: requests.ordinary_blocks,
@@ -3062,6 +3068,20 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
     eprintln!("{}", teardown(n, supervision.as_ref().ok(), destroyed));
     if debug.run.counters {
         backing.report_counters();
+        if let Ok(sup) = &supervision {
+            for (v, out) in sup.outputs.iter().enumerate() {
+                if let Some(ran) = out
+                    && (debug.translation.multiblock != natemu::debug::Multiblock::Off
+                        || (ran.region_compiles | ran.region_declined | ran.region_admission_failures)
+                            != 0)
+                {
+                    eprintln!(
+                        "natemu-region vcpu {v} compiles {} declined {} admission_failures {}",
+                        ran.region_compiles, ran.region_declined, ran.region_admission_failures,
+                    );
+                }
+            }
+        }
     }
     if let Some(control) = &io_control {
         eprintln!(
@@ -3597,6 +3617,9 @@ fn report(
             host_requests: ran.blocks,
             flushes: s.generation,
             compiles: ran.compiles,
+            region_compiles: ran.region_compiles,
+            region_declined: ran.region_declined,
+            region_admission_failures: ran.region_admission_failures,
             compile_max_us: ran.slowest.as_micros(),
             steps: s.steps,
             shootdowns: s.shootdowns,
@@ -3824,6 +3847,12 @@ struct CpuStats {
     host_requests: u64,
     flushes: u64,
     compiles: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    region_compiles: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    region_declined: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    region_admission_failures: u64,
     compile_max_us: u128,
     steps: u64,
     shootdowns: u64,
@@ -3860,6 +3889,9 @@ struct CpuStats {
     decodes: Members<String, u64>,
     entropy_exits: u64,
     k1: execution::K1,
+}
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 #[derive(Serialize)]
 struct Delivered {
@@ -4372,6 +4404,9 @@ mod json_tests {
                 host_requests: next(),
                 flushes: next(),
                 compiles: next(),
+                region_compiles: 0,
+                region_declined: 0,
+                region_admission_failures: 0,
                 compile_max_us: 123_456,
                 steps: next(),
                 shootdowns: next(),

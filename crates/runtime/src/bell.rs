@@ -212,8 +212,10 @@ pub fn is(intid: u64) -> bool {
 fn hot_page_sample(elr: u64) -> bool {
     let b = cache::block_at(elr);
     let gens_live = b.is_some_and(cache::gens_live);
-    let Some((frame, sampled_gen)) = crate::cache_s1::hot_page_sample_gate_in(
-        cache::control().promotion,
+    let c = cache::control();
+    let Some((frame, sampled_gen, is_tier0)) = crate::cache_s1::hot_page_sample_gate_in(
+        c.promotion,
+        c.multiblock,
         cache::is_dispatch_pc(elr),
         natemu_abi::execution::probe::at(cache::head_pc(elr)).is_some(),
         b,
@@ -221,7 +223,7 @@ fn hot_page_sample(elr: u64) -> bool {
     ) else {
         return false;
     };
-    cache::record_hot_page_sample(frame, sampled_gen)
+    cache::record_hot_page_sample(frame, sampled_gen, is_tier0)
 }
 
 fn nominate_sample(elr: u64) -> bool {

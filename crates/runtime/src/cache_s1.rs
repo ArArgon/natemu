@@ -10,8 +10,9 @@ use natemu_abi::{
         cache::{
             BLOCK_DEAD, BLOCK_READY, BLOCK_UNREADY, BLOCK_UNSHAREABLE, BLOCK_UNUSED_FLAGS, Block,
             DEAD, DETACHED, HotPagePending, HotPageQueue, INSTANCE, INTERPRETED, ORACLE_MAX,
-            PIC_LEAD, PromotionNomination, PromotionStats, RECORD_ALIGN, RELOCATABLE, STEP, SYSTEM,
-            SegFill, TAIL_FLAG, TIER0, TRANSLATION, WALK_GLOBAL, detached_slot_matches, shares,
+            PIC_LEAD, PromotionNomination, PromotionStats, RECORD_ALIGN, REGION, RELOCATABLE, STEP,
+            SYSTEM, SegFill, TAIL_FLAG, TIER0, TRANSLATION, WALK_GLOBAL, detached_slot_matches,
+            shares,
             store::{CHUNK_MAX_RECORDS, GEN_ROLLED},
         },
     },
@@ -213,13 +214,63 @@ pub const fn exit_form(computed: bool, trampoline: Option<(bool, bool)>, svc: Op
         (None, None) => UNLINKED,
     }
 }
-/// U3: whether a block of `bytes` guest bytes at `rip` overlaps one of `limits` (ranges `[start, stop)`; `start >=
-/// stop`: none): some vCPU's stop RIP or host fence, its first byte included (a direct link skips the lookup that
-/// would stop a vCPU at a limit on the block's first instruction).
-pub fn limited(limits: impl Iterator<Item = [u64; 2]>, rip: u64, bytes: u32) -> bool {
-    let end = rip.wrapping_add(if bytes == 0 { 1 } else { bytes as u64 });
+/// Inclusive `(first, last)` linear byte span of a block at `rip` (`is_region`: single-page `REGION`
+/// starting at `(rip & !0xfff) + span_lo`; otherwise single-block starting at `rip`).
+/// Never wraps past `u64::MAX` on the top canonical page (`0xffff_ffff_ffff_f000..=0xffff_ffff_ffff_ffff`).
+#[inline(always)]
+pub const fn span_of(rip: u64, guest_bytes: u32, span_lo: u16, is_region: bool) -> (u64, u64) {
+    let first = if is_region {
+        (rip & !0xfff) + span_lo as u64
+    } else {
+        rip
+    };
+    let len = if guest_bytes == 0 { 1 } else { guest_bytes as u64 };
+    let last = first.saturating_add(len - 1);
+    (first, last)
+}
+
+/// Inclusive `(first, last)` linear byte span of `b` (at `b.rip`).
+#[inline(always)]
+pub const fn block_span(b: &Block) -> (u64, u64) {
+    span_of(b.rip, b.guest_bytes, b.span_lo, b.flags & REGION != 0)
+}
+
+/// U3 / Stage 2 (B4): whether inclusive linear byte span `[first, last]` overlaps one of `limits`
+/// (half-open ranges `[start, stop)`; `start >= stop`: empty): some vCPU's stop RIP or host fence.
+/// Never wraps on the top canonical page (`last == u64::MAX`).
+pub fn limited_span(limits: impl Iterator<Item = [u64; 2]>, first: u64, last: u64) -> bool {
     let mut limits = limits;
-    limits.any(|[start, stop]| start < stop && start < end && rip < stop)
+    limits.any(|[start, stop]| start < stop && start <= last && first < stop)
+}
+
+/// U3: whether a single-block span of `bytes` guest bytes at `rip` overlaps one of `limits` (ranges `[start, stop)`;
+/// `start >= stop`: none): some vCPU's stop RIP or host fence, its first byte included (a direct link skips the lookup
+/// that would stop a vCPU at a limit on the block's first instruction).
+pub fn limited(limits: impl Iterator<Item = [u64; 2]>, rip: u64, bytes: u32) -> bool {
+    let (first, last) = span_of(rip, bytes, 0, false);
+    limited_span(limits, first, last)
+}
+
+/// U2 / Stage 2 (B4): pure predicate for `debug_refuses`: whether `block` at entry `rip` holds one of this vCPU's
+/// limits inside its inclusive linear span `[first, last]` (excluding `a == rip` when `!at_start` because the caller
+/// already checked limits at entry `rip`; for a `REGION` with `span_lo < (rip & 4095)`, addresses in `first..rip`
+/// ARE inside even when `!at_start`).
+pub fn debug_refuses_in(
+    rip: u64,
+    block: &Block,
+    at_start: bool,
+    breakpoints_enabled: bool,
+    mut breakpoints: impl Iterator<Item = u64>,
+    stop_at: u64,
+    reuse_fences: &[[u64; 2]],
+) -> bool {
+    let (first, last) = span_of(rip, block.guest_bytes, block.span_lo, block.flags & REGION != 0);
+    let inside = |a: u64| first <= a && a <= last && (at_start || a != rip);
+    (breakpoints_enabled && breakpoints.any(inside))
+        || (stop_at != u64::MAX && inside(stop_at))
+        || reuse_fences
+            .iter()
+            .any(|&[start, stop]| start < stop && start <= last && first < stop)
 }
 /// U3: `b` from code-area offset `at` to `to`, if in reach (±128 MiB).
 pub const fn branch_in_reach(at: u64, to: u64) -> Option<u32> {
@@ -726,7 +777,7 @@ pub fn template_match<'a>(
         if st & BLOCK_READY == 0 {
             return Probe::Other;
         }
-        if b.flags & (STEP | TAIL_FLAG | INTERPRETED | INSTANCE | SYSTEM | DETACHED) != 0
+        if b.flags & (STEP | TAIL_FLAG | INTERPRETED | INSTANCE | SYSTEM | DETACHED | REGION) != 0
             || (!allow_tier0 && b.flags & TIER0 != 0)
             || b.flags & (TRANSLATION | RELOCATABLE) == 0
         {
@@ -1628,15 +1679,23 @@ pub fn lin_walk(
     *head = lin_head(epoch, first);
     visited
 }
-/// U2 piece L: the keys of the linear chains an L1 entry tagged `rip` for a block of `guest_bytes` belongs on: its
-/// 2 MiB regions when it was filled through a large leaf (an INVLPG anywhere in the region drops it), else its pages.
+/// U2 piece L / Stage 2 (B4): the keys of the linear chains an L1 entry covering inclusive `[first, last]` belongs on:
+/// its 2 MiB regions when filled through a large leaf (an INVLPG anywhere in the region drops it), else its pages.
+#[inline(always)]
+pub const fn lin_keys_span(first: u64, last: u64, large: bool) -> [Option<u64>; 2] {
+    use natemu_abi::execution::cache::LIN_REGION;
+    let (a, b) = if large {
+        (LIN_REGION | first >> 21, LIN_REGION | last >> 21)
+    } else {
+        (first >> 12, last >> 12)
+    };
+    [Some(a), if a != b { Some(b) } else { None }]
+}
+/// U2 piece L: the keys of the linear chains an L1 entry tagged `rip` for a single-block of `guest_bytes` belongs on.
 #[inline(always)]
 pub const fn lin_keys(rip: u64, guest_bytes: u32, large: bool) -> [Option<u64>; 2] {
-    use natemu_abi::execution::cache::LIN_REGION;
-    let bytes = if guest_bytes == 0 { 1 } else { guest_bytes as u64 };
-    let last = rip.wrapping_add(bytes - 1);
-    let (a, b) = if large { (LIN_REGION | rip >> 21, LIN_REGION | last >> 21) } else { (rip >> 12, last >> 12) };
-    [Some(a), if a != b { Some(b) } else { None }]
+    let (first, last) = span_of(rip, guest_bytes, 0, false);
+    lin_keys_span(first, last, large)
 }
 /// U2 piece L: whether an entry tagged `tag` (`large`: filled through a large leaf) may cover `key`'s page or region.
 /// The second page is taken for covered whether or not the block reaches it (no record is read): emptying an entry
@@ -2650,20 +2709,27 @@ pub fn reclaim_promo_store_in(
     }
 }
 
-/// Dedicated Stage 1 hot-page sampling gate (decoupled from `SLOTTED` / `nomination_gate_in`).
-/// Accepts any live, ready `TIER0` block with `STEP | TAIL_FLAG | SYSTEM | INTERPRETED == 0`
-/// (including copied `TIER0` blocks with `hot_size != 0` and `TRANSLATION | PIC | TIER0` blocks)
-/// and returns `(frame, sampled_gen)` directly from `b.source_gpa[0]` and `b.page_generations[0]`.
+/// Dedicated Stage 1 / Stage 2 hot-page sampling gate (decoupled from `SLOTTED` / `nomination_gate_in`).
+/// - Always accepts any live, ready `TIER0` block with `STEP | TAIL_FLAG | SYSTEM | INTERPRETED == 0`
+///   (returning `is_tier0 = true`).
+/// - When `multiblock == MULTIBLOCK_VARIANT_C`, also accepts live, ready 64-bit non-`TIER0`, non-`REGION`,
+///   non-`DETACHED` `fexc` blocks with `STEP | TAIL_FLAG | SYSTEM | INTERPRETED == 0` (returning `is_tier0 = false`)
+///   so pure-FP/SIMD pages and mixed Tier-0/`fexc` pages qualify for Variant C regions.
+/// Returns `Some((frame, sampled_gen, is_tier0))` directly from `b.source_gpa[0]` and `b.page_generations[0]`.
 #[allow(dead_code)]
 #[inline(always)]
 pub fn hot_page_sample_gate_in(
     promotion: u64,
+    multiblock: u64,
     is_dispatch_pc: bool,
     is_probe_pc: bool,
     b: Option<&Block>,
     gens_live: bool,
-) -> Option<(u64, u32)> {
-    use natemu_abi::execution::cache::store::PROMOTION_HOT_PAGE;
+) -> Option<(u64, u32, bool)> {
+    use natemu_abi::execution::{
+        cache::store::{MULTIBLOCK_VARIANT_C, PROMOTION_HOT_PAGE},
+        context_bits32,
+    };
     if promotion != PROMOTION_HOT_PAGE || is_dispatch_pc || is_probe_pc {
         return None;
     }
@@ -2671,14 +2737,21 @@ pub fn hot_page_sample_gate_in(
     if b.flags & DEAD != 0
         || state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
         || !gens_live
-        || b.flags & TIER0 == 0
         || b.flags & (STEP | TAIL_FLAG | SYSTEM | INTERPRETED) != 0
         || b.source_gpa[0] == u64::MAX
         || b.page_generations[0] == GEN_ROLLED
     {
         return None;
     }
-    Some((b.source_gpa[0] & !0xfff, b.page_generations[0]))
+    let is_tier0 = b.flags & TIER0 != 0;
+    if !is_tier0
+        && (multiblock != MULTIBLOCK_VARIANT_C
+            || b.flags & (REGION | DETACHED) != 0
+            || context_bits32(b.context))
+    {
+        return None;
+    }
+    Some((b.source_gpa[0] & !0xfff, b.page_generations[0], is_tier0))
 }
 
 #[inline(always)]
@@ -2687,7 +2760,7 @@ const fn hot_page_can_retire_gen(g: u32) -> bool {
 }
 
 #[inline(always)]
-const fn hot_page_state_for_samples(samples: u16, sampled_gen: u32, warm_thr: u64, hot_thr: u64) -> u8 {
+const fn hot_page_state_for_tier0(samples: u16, sampled_gen: u32, warm_thr: u64, hot_thr: u64) -> u8 {
     use natemu_abi::execution::cache::store::{
         HOT_PAGE_STATE_COLD, HOT_PAGE_STATE_TURNOVER_PENDING, HOT_PAGE_STATE_WARM,
     };
@@ -2700,6 +2773,18 @@ const fn hot_page_state_for_samples(samples: u16, sampled_gen: u32, warm_thr: u6
         }
     } else {
         HOT_PAGE_STATE_COLD
+    }
+}
+
+#[inline(always)]
+const fn hot_page_state_for_fexc(cur_state: u8, samples: u16, sampled_gen: u32, region_thr: u64) -> u8 {
+    use natemu_abi::execution::cache::store::HOT_PAGE_STATE_TURNOVER_PENDING;
+    let s = samples as u64;
+    if region_thr > 0 && s >= region_thr && hot_page_can_retire_gen(sampled_gen) {
+        HOT_PAGE_STATE_TURNOVER_PENDING
+    } else {
+        // Stay in `Cold` (do NOT needlessly transition `Cold -> Warm`) or stay in `Warm` if already warm.
+        cur_state
     }
 }
 
@@ -2772,8 +2857,8 @@ impl Drop for HotPageSetLockGuard<'_> {
 
 /// Lock-free seqlock reader checking whether `(store_epoch, gpa, current_gen)` prefers `fexc`.
 /// Active iff `entry.epoch == store_epoch` and (`current_gen == entry.expected_gen` in
-/// `{Warm, TurnoverPending, Claimed, Promoted}` or `current_gen + 1 == entry.expected_gen` in
-/// `{Claimed, Promoted}`). Readers never write to the table.
+/// `{Warm, TurnoverPending, Claimed, Promoted, Region}` or `current_gen + 1 == entry.expected_gen` in
+/// `{Claimed, Promoted, Region}`). Readers never write to the table.
 #[allow(dead_code)]
 pub fn hot_page_prefers_fexc_in(
     entries: &[[AtomicU64; 4]],
@@ -2821,11 +2906,14 @@ pub fn hot_page_prefers_fexc_in(
                         | store::HOT_PAGE_STATE_TURNOVER_PENDING
                         | store::HOT_PAGE_STATE_CLAIMED
                         | store::HOT_PAGE_STATE_PROMOTED
+                        | store::HOT_PAGE_STATE_REGION
                 ))
                 || (current_gen.checked_add(1) == Some(expected_gen)
                     && matches!(
                         state,
-                        store::HOT_PAGE_STATE_CLAIMED | store::HOT_PAGE_STATE_PROMOTED
+                        store::HOT_PAGE_STATE_CLAIMED
+                            | store::HOT_PAGE_STATE_PROMOTED
+                            | store::HOT_PAGE_STATE_REGION
                     ));
             return active;
         }
@@ -2833,21 +2921,85 @@ pub fn hot_page_prefers_fexc_in(
     false
 }
 
-/// Records one `TIER0` sample for `(epoch, frame, sampled_gen)` in `PromotionStore::hot_pages`.
+/// Lock-free seqlock reader checking whether `(store_epoch, gpa, current_gen)` prefers Stage 2 Variant C regions.
+/// Active iff `multiblock == MULTIBLOCK_VARIANT_C`, `entry.epoch == store_epoch`, `state` is in `{Claimed, Region}`,
+/// and `current_gen == expected_gen || current_gen + 1 == expected_gen` (covering the publish-to-bump window).
+#[allow(dead_code)]
+pub fn hot_page_prefers_region_in(
+    entries: &[[AtomicU64; 4]],
+    multiblock: u64,
+    gpa: u64,
+    current_gen: u32,
+    store_epoch: u64,
+) -> bool {
+    use natemu_abi::execution::cache::store;
+    if multiblock != store::MULTIBLOCK_VARIANT_C
+        || store_epoch == 0
+        || gpa == u64::MAX
+        || current_gen == GEN_ROLLED
+        || entries.len() != store::HOT_PAGES
+    {
+        return false;
+    }
+    let frame = gpa & !0xfff;
+    let base = store::hot_page_slot(frame);
+    for step in 0..store::HOT_PAGE_WAYS {
+        let slot = &entries[base + step];
+        for _retry in 0..8 {
+            let s1 = slot[0].load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let ep = slot[1].load(Ordering::Acquire);
+            let fr = slot[2].load(Ordering::Acquire);
+            let meta = slot[3].load(Ordering::Acquire);
+            core::sync::atomic::fence(Ordering::Acquire);
+            let s2 = slot[0].load(Ordering::Acquire);
+            if s1 != s2 || meta == store::HOT_PAGE_LOCKED {
+                core::hint::spin_loop();
+                continue;
+            }
+            if ep != store_epoch || fr != frame {
+                break;
+            }
+            let expected_ver = ((s1 >> 1) & store::HOT_PAGE_VER_MASK) as u16;
+            if store::hot_page_ver(meta) != expected_ver {
+                core::hint::spin_loop();
+                continue;
+            }
+            let expected_gen = store::hot_page_gen(meta);
+            let state = store::hot_page_state(meta);
+            let active = matches!(
+                state,
+                store::HOT_PAGE_STATE_CLAIMED | store::HOT_PAGE_STATE_REGION
+            ) && (current_gen == expected_gen
+                || current_gen.checked_add(1) == Some(expected_gen));
+            return active;
+        }
+    }
+    false
+}
+
+/// Records one `TIER0` (`is_tier0 == true`) or non-`REGION` `fexc` (`is_tier0 == false`, Stage 2 Variant C) sample
+/// for `(epoch, frame, sampled_gen)` in `PromotionStore::hot_pages`.
 /// Pass 1 (in-place update) is 100% lock-free; Pass 2 (new frame allocation/eviction) serializes per
 /// disjoint 8-way set via `set_locks` try-lock (re-scanning the set under the lock so duplicate
-/// `(epoch, frame)` slots are never inserted). Publishes `Warm` immediately (no stop), enqueues
-/// `Persistently Hot` (`TurnoverPending`) into `queue` for deferred servicing at `find_from`, and
-/// returns `true` (arming `queue.fallback`) only when `samples >= hot_threshold + fallback_samples`.
+/// `(epoch, frame)` slots are never inserted). Publishes `Warm` immediately for `TIER0` (no stop),
+/// keeps `Cold` on `fexc` samples below `K_region`, enqueues `TurnoverPending` into `queue` for deferred
+/// servicing at `find_from`, and returns `true` (arming `queue.fallback`) only when `samples` reaches the
+/// bounded fallback stop threshold (`K_hot + F` for `TIER0`, `K_region + F` for `fexc`).
 #[allow(dead_code, clippy::too_many_arguments)]
 pub fn record_hot_page_sample_in(
     entries: &[[AtomicU64; 4]],
     set_locks: &[AtomicU64],
     frame: u64,
     sampled_gen: u32,
+    is_tier0: bool,
     epoch: u64,
     warm_threshold: u64,
     hot_threshold: u64,
+    region_threshold: u64,
     fallback_samples: u64,
     queue: &mut HotPageQueue,
     stats: &mut PromotionStats,
@@ -2867,6 +3019,8 @@ pub fn record_hot_page_sample_in(
     let frame = frame & !0xfff;
     let warm_thr = warm_threshold.max(1);
     let hot_thr = if hot_threshold == 0 { 0 } else { hot_threshold.max(warm_thr) };
+    let region_thr = region_threshold;
+    let fallback_thr = if is_tier0 { hot_thr } else { region_thr };
     let set_idx = store::hot_page_set(frame);
     let base = set_idx * store::HOT_PAGE_WAYS;
 
@@ -2905,26 +3059,40 @@ pub fn record_hot_page_sample_in(
                 let cur_samples = store::hot_page_samples(cur);
 
                 // Never overwrite `<` (e.g. publish-to-bump window `sampled_gen + 1 == expected_gen`)
-                // or an already `Claimed`/`Promoted` generation.
+                // or an already `Claimed`/`Promoted`/`Region` generation.
                 if sampled_gen < expected_gen {
                     return false;
                 }
                 let (next_gen, next_samples, next_state, became_warm) = if sampled_gen == expected_gen {
-                    if matches!(cur_state, store::HOT_PAGE_STATE_CLAIMED | store::HOT_PAGE_STATE_PROMOTED) {
+                    if matches!(
+                        cur_state,
+                        store::HOT_PAGE_STATE_CLAIMED
+                            | store::HOT_PAGE_STATE_PROMOTED
+                            | store::HOT_PAGE_STATE_REGION
+                    ) {
                         return false;
                     }
                     let ns = cur_samples.saturating_add(1);
-                    let mut st = hot_page_state_for_samples(ns, sampled_gen, warm_thr, hot_thr);
+                    let mut st = if is_tier0 {
+                        hot_page_state_for_tier0(ns, sampled_gen, warm_thr, hot_thr)
+                    } else {
+                        hot_page_state_for_fexc(cur_state, ns, sampled_gen, region_thr)
+                    };
                     if cur_state == store::HOT_PAGE_STATE_TURNOVER_PENDING {
                         st = store::HOT_PAGE_STATE_TURNOVER_PENDING;
                     }
-                    let warm_now = cur_state == store::HOT_PAGE_STATE_COLD
+                    let warm_now = is_tier0
+                        && cur_state == store::HOT_PAGE_STATE_COLD
                         && st != store::HOT_PAGE_STATE_COLD;
                     (sampled_gen, ns, st, warm_now)
                 } else {
                     // Genuine external write moved `PAGE_GENS` past `expected_gen`: reset in-place.
-                    let st = hot_page_state_for_samples(1, sampled_gen, warm_thr, hot_thr);
-                    let warm_now = st != store::HOT_PAGE_STATE_COLD;
+                    let st = if is_tier0 {
+                        hot_page_state_for_tier0(1, sampled_gen, warm_thr, hot_thr)
+                    } else {
+                        hot_page_state_for_fexc(store::HOT_PAGE_STATE_COLD, 1, sampled_gen, region_thr)
+                    };
+                    let warm_now = is_tier0 && st != store::HOT_PAGE_STATE_COLD;
                     (sampled_gen, 1, st, warm_now)
                 };
 
@@ -2936,7 +3104,9 @@ pub fn record_hot_page_sample_in(
                         }
                         if next_state == store::HOT_PAGE_STATE_TURNOVER_PENDING {
                             hot_page_enqueue_pending(queue, epoch, frame, next_gen);
-                            if hot_thr > 0 && u64::from(next_samples) >= hot_thr.saturating_add(fallback_samples) {
+                            if fallback_thr > 0
+                                && u64::from(next_samples) >= fallback_thr.saturating_add(fallback_samples)
+                            {
                                 if hot_page_arm_fallback(queue, epoch, frame, next_gen) {
                                     stats.fallback_stops += 1;
                                 }
@@ -3024,7 +3194,11 @@ pub fn record_hot_page_sample_in(
             slot[0].store(even, Ordering::Release);
             return false;
         }
-        let initial_state = hot_page_state_for_samples(1, sampled_gen, warm_thr, hot_thr);
+        let initial_state = if is_tier0 {
+            hot_page_state_for_tier0(1, sampled_gen, warm_thr, hot_thr)
+        } else {
+            hot_page_state_for_fexc(store::HOT_PAGE_STATE_COLD, 1, sampled_gen, region_thr)
+        };
         let new_ver = ((even >> 1) & store::HOT_PAGE_VER_MASK) as u16;
         let new_meta = store::hot_page_pack(sampled_gen, initial_state, 1, new_ver);
         slot[1].store(epoch, Ordering::Release);
@@ -3034,12 +3208,12 @@ pub fn record_hot_page_sample_in(
         slot[0].store(even, Ordering::Release);
         drop(_set_guard);
 
-        if initial_state != store::HOT_PAGE_STATE_COLD {
+        if is_tier0 && initial_state != store::HOT_PAGE_STATE_COLD {
             stats.warm_pages += 1;
         }
         if initial_state == store::HOT_PAGE_STATE_TURNOVER_PENDING {
             hot_page_enqueue_pending(queue, epoch, frame, sampled_gen);
-            if hot_thr > 0 && 1 >= hot_thr.saturating_add(fallback_samples) {
+            if fallback_thr > 0 && 1 >= fallback_thr.saturating_add(fallback_samples) {
                 if hot_page_arm_fallback(queue, epoch, frame, sampled_gen) {
                     stats.fallback_stops += 1;
                 }
@@ -3053,9 +3227,12 @@ pub fn record_hot_page_sample_in(
 
 /// Services one hot-page turnover `(epoch, frame, expected_gen)` using publish-before-bump single-winner
 /// CAS with rollback to `Cold` if `retire(frame, expected_gen)` returns `false`.
+/// Commits `HOT_PAGE_STATE_REGION` directly when `multiblock == MULTIBLOCK_VARIANT_C` (zero double-turnover!),
+/// else `HOT_PAGE_STATE_PROMOTED`.
 #[allow(dead_code, clippy::too_many_arguments)]
 pub fn service_hot_page_entry_in(
     entries: &[[AtomicU64; 4]],
+    multiblock: u64,
     epoch: u64,
     frame: u64,
     expected_gen: u32,
@@ -3076,6 +3253,11 @@ pub fn service_hot_page_entry_in(
     }
     let frame = frame & !0xfff;
     let base = store::hot_page_slot(frame);
+    let committed_state = if multiblock == store::MULTIBLOCK_VARIANT_C {
+        store::HOT_PAGE_STATE_REGION
+    } else {
+        store::HOT_PAGE_STATE_PROMOTED
+    };
 
     for step in 0..store::HOT_PAGE_WAYS {
         let slot = &entries[base + step];
@@ -3125,22 +3307,22 @@ pub fn service_hot_page_entry_in(
                     Ok(_) => {
                         stats.turnover_attempts += 1;
                         if retire(frame, expected_gen) {
-                            let promoted = store::hot_page_pack(
+                            let committed = store::hot_page_pack(
                                 next_gen,
-                                store::HOT_PAGE_STATE_PROMOTED,
+                                committed_state,
                                 samples,
                                 expected_ver,
                             );
                             let _ = slot[3].compare_exchange(
                                 claimed,
-                                promoted,
+                                committed,
                                 Ordering::SeqCst,
                                 Ordering::Acquire,
                             );
                             stats.turnover_committed += 1;
                             return true;
                         } else {
-                            // Roll back to `Cold` so `prefer_fexc` never leaks across SMC/OS page reuse.
+                            // Roll back to `Cold` so `prefer_fexc`/`prefer_region` never leak across SMC/OS page reuse.
                             let cold = store::hot_page_pack(
                                 0,
                                 store::HOT_PAGE_STATE_COLD,
@@ -3170,6 +3352,7 @@ pub fn service_hot_page_entry_in(
 #[allow(dead_code, clippy::too_many_arguments)]
 pub fn service_hot_page_queue_in(
     entries: &[[AtomicU64; 4]],
+    multiblock: u64,
     queue: &mut HotPageQueue,
     epoch: u64,
     stats: &mut PromotionStats,
@@ -3194,6 +3377,7 @@ pub fn service_hot_page_queue_in(
         if current_page_gen(fb_frame) == Some(fb.expected_gen)
             && service_hot_page_entry_in(
                 entries,
+                multiblock,
                 epoch,
                 fb_frame,
                 fb.expected_gen,
@@ -3216,6 +3400,7 @@ pub fn service_hot_page_queue_in(
         if current_page_gen(f) == Some(e.expected_gen)
             && service_hot_page_entry_in(
                 entries,
+                multiblock,
                 epoch,
                 f,
                 e.expected_gen,

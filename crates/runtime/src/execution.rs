@@ -736,7 +736,7 @@ unsafe fn find_from(
             continue;
         }
         if (s.cpu.rflags & RFLAGS_RF != 0 || s.cpu.mov_ss != 0 || s.sti_shadow != 0)
-            && (cache::code_of(block).flags & cache::SLOTTED != 0 || first_test_fires(block))
+            && (cache::code_of(block).flags & (cache::SLOTTED | cache::REGION) != 0 || first_test_fires(block))
         {
             match unsafe { step_here(s) } {
                 Some(block) => return Some((block, 0)),
@@ -843,7 +843,7 @@ fn trap_due(s: &mut State) -> bool {
 /// read from its `orr w0, w1, w0, lsl #8; sub w0, w0, #V`; not found: taken as a miss), or a denormal is pending for
 /// its check. The resident does not enter such a block with RF set ([`find_from`]).
 fn first_test_fires(block: &Block) -> bool {
-    if block.flags & (cache::STEP | cache::SYSTEM) != 0 {
+    if block.flags & (cache::STEP | cache::SYSTEM | cache::REGION) != 0 {
         return false;
     }
     let code = cache::code_of(block);
@@ -907,12 +907,15 @@ fn debug_exception(s: &mut State, hits: u64, event: Event) {
 /// byte: a limit at its start is taken before the lookup): an armed instruction breakpoint, the stop RIP, or a host
 /// fence (any overlap: the host would have cut there).
 fn debug_refuses(s: &State, rip: u64, block: &Block, at_start: bool) -> bool {
-    let end = rip.wrapping_add(u64::from(block.guest_bytes).max(1));
-    // (`at_start`: the caller has not looked for a limit at the block's first byte, as the full lookup does.)
-    let inside = |a: u64| (a > rip || at_start && a == rip) && a < end;
-    (s.cpu.dr[5] & DR7_ENABLES != 0 && s.cpu.code_breakpoints().any(inside))
-        || inside(s.stop_at)
-        || cache::control().reuse_fences.iter().any(|&[start, stop]| start < end && rip < stop)
+    crate::cache_s1::debug_refuses_in(
+        rip,
+        block,
+        at_start,
+        s.cpu.dr[5] & DR7_ENABLES != 0,
+        s.cpu.code_breakpoints(),
+        s.stop_at,
+        &cache::control().reuse_fences,
+    )
 }
 impl cache::PlaceHost for State {
     fn drain_epoch(&mut self) -> u64 {
@@ -2108,7 +2111,8 @@ unsafe fn sys_commit(
         b.flags & cache::SYSTEM != 0
             || (rf && (b.flags & cache::STI_FIRST != 0 || first_test_fires(b)))
             || ((rf || shadowed)
-                && (b.flags & cache::SLOTTED != 0 || cache::code_of(b).flags & cache::SLOTTED != 0))
+                && (b.flags & (cache::SLOTTED | cache::REGION) != 0
+                    || cache::code_of(b).flags & (cache::SLOTTED | cache::REGION) != 0))
     };
     if s.cpu.rip != s.stop_at {
         let p = crate::perf::enter(crate::perf::LOOKUP);
@@ -2794,6 +2798,12 @@ fn shared_fast(
         *unknown = true;
         return None;
     }
+    if cache::multiblock_enabled()
+        && !cache::bits32(context)
+        && cache::page_prefers_region_live(page)
+    {
+        return None;
+    }
     let mut local_second: Option<(u64, u32, bool)> = pre_second.as_deref().and_then(|o| *o);
     let mut cached_second: Option<(u64, u32)> = local_second.map(|(g, f, _)| (g, f));
     let mut resolve_second = |va: u64, walks: &mut Option<&mut WalkCache>, unknown: &mut bool| -> cache::MappedPage {
@@ -3148,8 +3158,18 @@ unsafe fn try_ask_with_walks(
     mut sg: [u64; 2],
 ) -> Option<Reply> {
     let block = matches!(kind, REQUEST_TRANSLATE | REQUEST_CHECK_TRANSLATE);
+    let bits32 = s.cpu.code_mode() != Some(CodeMode::Bits64);
     let page = s.cpu.rip & !4095;
     s.x87_guess = 0;
+    s.region_request = if kind == REQUEST_TRANSLATE
+        && !bits32
+        && s.fetch[0] != u64::MAX
+        && cache::page_prefers_region(s.fetch[0], cache::control().fetch_gen[0])
+    {
+        1
+    } else {
+        0
+    };
     if block && s.cpu.code_mode() == Some(CodeMode::Compat32) {
         let (word, bit) = natemu_abi::execution::cache::x87_varied_bit(s.cpu.rip);
         if cache::control().x87_varied[word] & bit == 0 {
@@ -3197,6 +3217,7 @@ unsafe fn try_ask_with_walks(
             for (k, &g) in s.fetch.iter().enumerate() {
                 if g != u64::MAX && (sg[k] & 1 != 0 || cache::split_gen(g) != sg[k]) {
                     s.request = NONE;
+                    s.region_request = 0;
                     return None;
                 }
             }
@@ -3207,6 +3228,7 @@ unsafe fn try_ask_with_walks(
     }
     if s.reply == REPLY_FETCH_FAULT {
         s.request = NONE;
+        s.region_request = 0;
         return Some(Reply::Fault(match fetch::decode(s.fetch_fault) {
             Some(Fault::Page { address, error }) => [14, error, address],
             Some(Fault::Noncanonical) => [13, 0, 0],
@@ -3221,6 +3243,7 @@ unsafe fn try_ask_with_walks(
         // The pages its bytes came from (the next one only when the decode needed it, [`REPLY_NEXT_PAGE`]).
         s.source_gpa = s.fetch;
         s.request = NONE;
+        s.region_request = 0;
         return Some(Reply::System(s.system));
     }
     let h = staged();
@@ -3229,9 +3252,30 @@ unsafe fn try_ask_with_walks(
     // (Perf chunk 10: a template's relocations are read from the staged table too.)
     let relocs_end = (h.relocs_offset as usize)
         .checked_add(h.relocs_count as usize * size_of::<object::Reloc>());
-    let crosses = (s.cpu.rip & 4095) + u64::from(h.guest_bytes) > 4096;
+    let is_region = h.settings & object::SETTING_REGION != 0;
+    let region_ok = if is_region {
+        let stops_bytes = (h.stops_count as usize).checked_mul(size_of::<object::RegionStop>());
+        let stops_end = stops_bytes.and_then(|n| (h.stops_offset as usize).checked_add(n));
+        kind == REQUEST_TRANSLATE
+            && !bits32
+            && s.relocatable == 0
+            && u64::from(h.span_lo) <= (s.cpu.rip & 4095)
+            && usize::from(h.span_lo) + h.guest_bytes as usize <= 4096
+            && h.stops_count > 0
+            && h.stops_count <= u32::from(u16::MAX)
+            && h.stops_offset % 4 == 0
+            && stops_end.is_some_and(|end| end <= STAGING_BYTES)
+    } else {
+        true
+    };
+    let crosses = if is_region {
+        false
+    } else {
+        (s.cpu.rip & 4095) + u64::from(h.guest_bytes) > 4096
+    };
     s.source_gpa = [s.fetch[0], if crosses { s.fetch[1] } else { u64::MAX }];
     if s.reply != REPLY_ADMITTED
+        || !region_ok
         || h.guest_rip != s.cpu.rip
         || h.guest_bytes == 0
         || s.source_gpa[0] == u64::MAX
@@ -3252,6 +3296,7 @@ unsafe fn try_ask_with_walks(
         halt(s, stop::BAD_REPLY)
     }
     s.request = NONE;
+    s.region_request = 0;
     Some(Reply::Block(h))
 }
 /// Perf chunk 10, reuse inside the resident: after RIP's page is walked and marked (as for a request), the block for
@@ -3284,6 +3329,20 @@ unsafe fn reused(
     let global = leaves(s, [fetched as u32 & 0xff, cache::WALK_GLOBAL]) & cache::WALK_GLOBAL != 0;
     if cache::entered_moved(rip, s.fetch[0], None, s.fetch[0] != u64::MAX && global, true) {
         cache::control().remapped += 1;
+    }
+    let prefer_region = !cache::bits32(context)
+        && s.fetch[0] != u64::MAX
+        && cache::page_prefers_region(s.fetch[0], cache::control().fetch_gen[0]);
+    if prefer_region {
+        return ReuseOutcome::Ask(
+            match unsafe { try_ask_with_walks(s, REQUEST_TRANSLATE, walks, [0; 2]) } {
+                Some(reply) => reply,
+                None => {
+                    *walks = WalkCache::new();
+                    unsafe { request_with_walks(s, REQUEST_TRANSLATE, walks) }
+                }
+            },
+        );
     }
     let cross_fenced = reuse_fences
         .iter()
@@ -5582,7 +5641,8 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
         }
         assert!(
             is_step
-                || (!((s.cpu.rflags & RFLAGS_RF != 0 || shadowed) && code.flags & cache::SLOTTED != 0)
+                || (!((s.cpu.rflags & RFLAGS_RF != 0 || shadowed)
+                    && code.flags & (cache::SLOTTED | cache::REGION) != 0)
                     && code.flags & cache::DETACHED == 0)
         );
         (is_step, code_id, cache::block_entry(code))
@@ -6293,6 +6353,7 @@ unsafe fn step_taken(frame: &NativeFrame, elr: u64, spsr: u64) -> ! {
                 && prev_rf_pc < elr
                 && elr <= entry;
             let in_first_guest_insn = stepping == area::STEPPING_STOP
+                && b.flags & cache::REGION == 0
                 && elr > entry
                 && (prev_rf_pc == entry
                     || (b.flags & cache::PIC != 0
@@ -6636,10 +6697,16 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
         resume(&s, elr)
     }
     let offset = cache::native_offset(b, pc);
-    // At an exit word (not from a probe: the block's word after a split check is none): the stop is there.
-    if pc == elr && exit_boundary(b, offset, frame).is_some() {
-        cache::control().tails[tail::AT_EXIT] += 1;
-        unsafe { stop_at_exit(s, frame, b, offset) }
+    // At an exit word or a Variant C canonical `RegionStop` (not from a probe): stop at once.
+    if pc == elr {
+        if exit_boundary(b, offset, frame).is_some() {
+            cache::control().tails[tail::AT_EXIT] += 1;
+            unsafe { stop_at_exit(s, frame, b, offset) }
+        }
+        if let Some(rip) = region_stop_boundary(b, offset) {
+            cache::control().tails[tail::AT_EXIT] += 1;
+            unsafe { stop_at_region(s, frame, rip) }
+        }
     }
     let Some(t) = cache::tail(b, true) else {
         unsafe { step_stop(&s, &raw const (*shared()).captured, elr, spsr) }
@@ -6678,27 +6745,52 @@ fn exit_boundary(b: &Block, offset: u64, frame: &NativeFrame) -> Option<(u64, bo
     }
     (b.dispatch_exit != 0 && offset == u64::from(b.dispatch_exit)).then_some((frame.x[0], false))
 }
-/// A precise stop at a tail's exit: a [`STOP_WORD`] trap in the tail ([`cache::tail`]) at one of its exit words, from EL0.
-/// The state is the exit's (static registers, NZCV with CF inverted); RIP is [`exit_boundary`]'s. Drains and re-dispatches.
-/// Anything else halts: a stop word anywhere else is not a stop.
+/// Stage 2 Variant C: if `b` is a `REGION` block (or its `TAIL_FLAG` copy) and `offset` matches one of its
+/// sorted [`object::RegionStop`] entries, returns the canonical guest RIP `(b.rip & !0xfff) + stop.guest_offset`.
+fn region_stop_boundary(b: &Block, offset: u64) -> Option<u64> {
+    if b.flags & cache::REGION == 0 {
+        return None;
+    }
+    let off = u32::try_from(offset).ok()?;
+    let stops = cache::region_stops(b);
+    let idx = stops.binary_search_by_key(&off, |s| s.native_offset).ok()?;
+    Some(guest_rip_at(b, stops[idx].guest_offset))
+}
+/// A precise stop at a tail's exit or a Variant C `RegionStop`: a [`STOP_WORD`] trap in the tail ([`cache::tail`])
+/// from EL0. Banks canonical state (`cf_inverted = true`), drains and re-dispatches. Anything else halts.
 #[inline(never)] // its frame stays out of `returned` (the nested-entry stack bound)
 unsafe fn stopped(frame: &NativeFrame, elr: u64, spsr: u64) -> ! {
     let mut s = unsafe { load() };
-    let b = cache::block_at(elr).filter(|b| b.flags & cache::TAIL_FLAG != 0 && from_el0(spsr));
-    let Some((b, offset)) = b
-        .map(|b| (b, cache::native_offset(b, elr)))
-        .filter(|&(b, offset)| exit_boundary(b, offset, frame).is_some())
-    else {
+    let Some(b) = cache::block_at(elr).filter(|b| b.flags & cache::TAIL_FLAG != 0 && from_el0(spsr)) else {
         s.native = [0, 0, elr];
         halt(&s, stop::BAD_STOP)
     };
-    cache::control().tails[tail::STOPS] += 1;
-    // (PIC study: a stop at the `svc` word of a link point linked there, checked.)
-    let origin = cache::tail_origin(b);
-    if b.links.iter().any(|p| p.offset != 0 && cache::svc_slot(b, p) == offset && cache::linked_svc(origin, p)) {
-        cache::control().pic_counts[natemu_abi::pic::count::SVC_STOPS] += 1;
+    let offset = cache::native_offset(b, elr);
+    if exit_boundary(b, offset, frame).is_some() {
+        cache::control().tails[tail::STOPS] += 1;
+        // (PIC study: a stop at the `svc` word of a link point linked there, checked.)
+        let origin = cache::tail_origin(b);
+        if b.links.iter().any(|p| p.offset != 0 && cache::svc_slot(b, p) == offset && cache::linked_svc(origin, p)) {
+            cache::control().pic_counts[natemu_abi::pic::count::SVC_STOPS] += 1;
+        }
+        unsafe { stop_at_exit(s, frame, b, offset) }
     }
-    unsafe { stop_at_exit(s, frame, b, offset) }
+    if let Some(rip) = region_stop_boundary(b, offset) {
+        cache::control().tails[tail::STOPS] += 1;
+        unsafe { stop_at_region(s, frame, rip) }
+    }
+    s.native = [0, 0, elr];
+    halt(&s, stop::BAD_STOP)
+}
+/// Stops at a Variant C `RegionStop` canonical boundary (directly from `doorbell` or via `STOP_WORD` in the tail).
+unsafe fn stop_at_region(mut s: State, frame: &NativeFrame, rip: u64) -> ! {
+    bank(&mut s.cpu, frame, frame.nzcv, true, s.fp_trap_flags != 0);
+    s.cpu.rip = rip;
+    completed(&mut s);
+    s.stop_wanted = 0;
+    s.stops_exit += 1;
+    taken(&mut s);
+    unsafe { dispatch(&mut s) }
 }
 /// The stop at exit word `offset` of `b` ([`exit_boundary`]): banks the exit's state, the REP string's boundary at its
 /// self-exit (X2: between two of its iterations), and re-dispatches.
@@ -7684,6 +7776,17 @@ fn guest_fault(
     deliver(&mut s, Event::Exception([vector, error, cr2]));
     unsafe { dispatch(&mut s) }
 }
+/// Converts a `Site` / `RegionStop` `guest_offset` in `b` to its exact guest RIP:
+/// page-relative (`(b.rip & !0xfff) + guest_offset`) for `REGION` blocks, else `running_rip(b) + guest_offset`.
+#[inline(always)]
+fn guest_rip_at(b: &Block, guest_offset: u32) -> u64 {
+    if b.flags & cache::REGION != 0 {
+        (b.rip & !0xfff) + u64::from(guest_offset)
+    } else {
+        cache::running_rip(b).wrapping_add(u64::from(guest_offset))
+    }
+}
+
 /// Owned recovery information for one native site. The frame belongs to this vCPU, but
 /// the placed record and its x87 companion sites may be retired during a host exit.
 struct BankSite {
@@ -7709,7 +7812,7 @@ impl BankSite {
             Some(site)
         };
         Self {
-            rip: cache::running_rip(b).wrapping_add(u64::from(site.guest_offset)),
+            rip: guest_rip_at(b, site.guest_offset),
             saved_nzcv: site.nzcv == object::NZCV_SAVED,
             cf_inverted: site.cf_inverted != 0,
             x87,
@@ -7783,7 +7886,8 @@ pub(super) unsafe fn step_fp_site(f: *const NativeFrame, elr: u64, b: &'static B
     };
     let rf_pc = cache::control().rf_entry_pc;
     let rf_owns = s.mid_string != 0
-        || (site.guest_offset == 0
+        || (origin.flags & cache::REGION == 0
+            && site.guest_offset == 0
             && (origin.flags & cache::STEP != 0
                 || (rf_pc != 0
                     && (rf_pc == cache::block_entry(origin)
@@ -8398,7 +8502,8 @@ unsafe fn aborted_slow(f: &NativeFrame, esr: u64, far: u64, elr: u64, spsr: u64)
         };
         let rf_pc = cache::control().rf_entry_pc;
         let rf_owns = s.mid_string != 0
-            || (site.guest_offset == 0
+            || (origin.flags & cache::REGION == 0
+                && site.guest_offset == 0
                 && (origin.flags & cache::STEP != 0
                     || (rf_pc != 0
                         && (rf_pc == cache::block_entry(origin)
@@ -8421,7 +8526,7 @@ unsafe fn aborted_slow(f: &NativeFrame, esr: u64, far: u64, elr: u64, spsr: u64)
         {
             // The interrupted instance's actual RIP before its slot is retired. Two aliases can execute identical
             // guest instructions and converge on the same final state even if the wrong alias is stepped here.
-            let rip = cache::running_rip(b).wrapping_add(u64::from(site.guest_offset));
+            let rip = guest_rip_at(b, site.guest_offset);
             cache::publish_test_retired_origin(origin);
             pending |= cache::FLUSH;
             Some(rip)

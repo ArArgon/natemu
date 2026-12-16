@@ -1531,6 +1531,9 @@ impl Prepared {
                     stops: s.stops,
                     shadow_resets: execution::shadow_resets(area),
                     compiles: compiler.compiles,
+                    region_compiles: compiler.region_compiles,
+                    region_declined: compiler.region_declined,
+                    region_admission_failures: compiler.region_admission_failures,
                     hits: compiler.hits,
                     disk_hits: compiler.disk_hits,
                     relocated: compiler.relocated,
@@ -1553,6 +1556,20 @@ impl Prepared {
                 };
                 (log, end, fexc, state)
             });
+            if self.backing.debug.run.counters
+                && (self.backing.debug.translation.multiblock != crate::debug::Multiblock::Off
+                    || (compiler.region_compiles
+                        | compiler.region_declined
+                        | compiler.region_admission_failures)
+                        != 0)
+            {
+                eprintln!(
+                    "natemu-region vcpu {v} compiles {} declined {} admission_failures {}",
+                    compiler.region_compiles,
+                    compiler.region_declined,
+                    compiler.region_admission_failures,
+                );
+            }
             Ok((stop?, compiler.compiles, perf_pending))
         };
         // Perf chunk 14: with the log on, every 5 ms each vCPU's resident time so far by bucket (the current one counted to
@@ -2428,6 +2445,12 @@ struct VcpuState {
     stops: u64,
     shadow_resets: u64,
     compiles: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    region_compiles: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    region_declined: u64,
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    region_admission_failures: u64,
     hits: u64,
     disk_hits: u64,
     relocated: u64,
@@ -2444,6 +2467,10 @@ struct VcpuState {
     admissions: crate::report::Members<&'static str, u64>,
     /// The template pool's lookups, copies and refusals (cross-vCPU reuse plan chunk 3; zero without a pool).
     pool: execution::K1Pool,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 #[cfg(test)]
@@ -2474,6 +2501,9 @@ mod report_tests {
             stops: next(),
             shadow_resets: next(),
             compiles: next(),
+            region_compiles: 0,
+            region_declined: 0,
+            region_admission_failures: 0,
             hits: next(),
             disk_hits: next(),
             relocated: next(),
