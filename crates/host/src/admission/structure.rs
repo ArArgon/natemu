@@ -1713,7 +1713,12 @@ impl<'a> Verifier<'a> {
             r.kind == object::RELOC_GUEST_RIP_MOVE && r.offset == at && r.register == 0
         })?;
         let (words, value) = self.rip_move(at, 0)?;
-        (value == r.value && self.word(words.end) == SVC_LINK && self.sealed(at, at, words.end))
+        let sealed = if self.c.region {
+            self.branches_into(at, words.end).next().is_none()
+        } else {
+            self.sealed(at, at, words.end)
+        };
+        (value == r.value && self.word(words.end) == SVC_LINK && sealed)
             .then_some((value, words.end))
     }
     /// The word at `at` is a 128/64 division's `svc`.
@@ -2772,12 +2777,12 @@ impl<'a> Verifier<'a> {
             let chain_ok = !direct_ok && {
                 let mut cur = g;
                 let mut ok = false;
-                let mut visited_mask = 0u64;
                 let entries = pcs_at(offset);
+                let mut visited = vec![false; entries.len()];
                 for _ in 0..entries.len().min(64) {
                     let Some((idx, p)) = entries.iter().enumerate().find(|&(i, p)| {
                         let g_next = p.guest_offset;
-                        (visited_mask >> i) & 1 == 0
+                        !visited[i]
                             && g_next != cur
                             && g_next >= self.c.span_lo
                             && g_next < span_hi
@@ -2785,7 +2790,7 @@ impl<'a> Verifier<'a> {
                     }) else {
                         break;
                     };
-                    visited_mask |= 1u64 << idx;
+                    visited[idx] = true;
                     let g_next = p.guest_offset;
                     let insn_next = self.guest_insn(g_next);
                     if direct_jmp_to(g_next, target) {
@@ -4141,17 +4146,17 @@ impl Verifier<'_> {
                         let entries = pcs_at(nxt);
                         let mut cur = g_u;
                         let mut ok = false;
-                        let mut visited_mask = 0u64;
+                        let mut visited = vec![false; entries.len()];
                         for _ in 0..entries.len().min(64) {
                             let Some((idx, pv)) = entries.iter().enumerate().find(|&(i, pv)| {
                                 let g_l = pv.guest_offset;
-                                (visited_mask >> i) & 1 == 0
+                                !visited[i]
                                     && g_l < hi
                                     && (cur == g_l || valid_edges.contains(&(cur, g_l)))
                             }) else {
                                 break;
                             };
-                            visited_mask |= 1u64 << idx;
+                            visited[idx] = true;
                             let g_l = pv.guest_offset;
                             if ext_targets.get(&g_l).is_some_and(|ts| ts.contains(&target)) {
                                 ok = true;
@@ -8100,6 +8105,95 @@ mod tests {
                 sobj[stops_offset..stops_offset + 8].copy_from_slice(raw_bytes2(&stop));
                 sobj[relocs_offset..relocs_offset + size_of::<Reloc>()].copy_from_slice(raw_bytes2(&reloc));
                 admit_both_refuse(&sobj, 0x10_0000, &spage, "does not follow `mov x0, xR`", "literal_fallthrough_into_dispatch");
+            }
+
+            // 18. [B1-VISITED] >64 `PcEntry` items at one `native_offset` must never shift-overflow/panic and must
+            //     properly refuse crafted non-chain entries under both `shape = false` and `shape = true`.
+            {
+                let mut vpage = vec![0x90u8; 4096];
+                let vcode: &[u8] = &[
+                    0x48, 0x85, 0xff, // 0x00: test rdi, rdi
+                    0x74, 0x06, // 0x03: je 0x0b
+                    0x48, 0x83, 0xe9, 0x01, // 0x05: sub rcx, 1
+                    0x75, 0xf5, // 0x09: jne 0x00
+                    0x48, 0x83, 0xc0, 0x01, // 0x0b: add rax, 1 (falls through to cut 0x0f)
+                    0xc3, // 0x0f: ret (caller-cut -> LinkPoint to 0x10_000f)
+                ];
+                vpage[..vcode.len()].copy_from_slice(vcode);
+                let vobj = compile_region_obj(&vpage, 0x10_0000, &["--region-cuts", "0xf"]).unwrap();
+                let vadm = admit_rel(&vobj, 0x10_0000, &vpage).unwrap();
+                let lp_off = vadm.links[0].offset;
+                // Insert 70 non-matching `PcEntry`s (guest 0x00) BEFORE `0x0b` at `lp_off` so `0x0b` sits at idx >= 70 (> 63).
+                let mut vm = super::super::with_pc_entries(&vobj, |ps| {
+                    let pos = ps.partition_point(|pe| pe.native_offset < lp_off);
+                    for _ in 0..70 {
+                        ps.insert(pos, PcEntry { native_offset: lp_off, guest_offset: 0x00 });
+                    }
+                    let pos_end = ps.partition_point(|pe| pe.native_offset <= lp_off);
+                    ps.insert(pos_end, PcEntry { native_offset: lp_off, guest_offset: 0x0b });
+                });
+                let vh: Header = super::super::record(&vm, 0);
+                let vc = vh.code_offset as usize;
+                let mut vpcs = Vec::new();
+                object::pc_entries(&vm[vc..vc + vh.code_size as usize], vh.code_region_end, |pe| vpcs.push(pe)).unwrap();
+                let pc_03 = vpcs.iter().find(|pe| pe.guest_offset == 0x03).unwrap().native_offset;
+                let br_03 = (pc_03..vh.code_region_end)
+                    .step_by(4)
+                    .find(|&o| matches!(decode(u32::from_le_bytes(vm[vc + o as usize..][..4].try_into().unwrap()), o), Some(Insn::Cond(_))))
+                    .expect("cond branch for 0x03: je 0x0b");
+                let old_w = u32::from_le_bytes(vm[vc + br_03 as usize..][..4].try_into().unwrap());
+                let delta = (i64::from(lp_off) - i64::from(br_03)) / 4;
+                let new_w = (old_w & !0x00ff_ffe0) | (((delta as u32) & 0x7_ffff) << 5);
+                vm[vc + br_03 as usize..][..4].copy_from_slice(&new_w.to_le_bytes());
+                admit_both_refuse(&vm, 0x10_0000, &vpage, "not a valid target", "over64_pc_entries_no_panic_nonchain");
+
+                // Also verify >64 `PcEntry` items reaching `verify_region_iced` directly (70 duplicate `0x07` entries
+                // before `0x0f: jmp +0x2000` at `lp_off` -> passes `exits()` at idx >= 70 with zero panic, then refused
+                // cleanly by `verify_region_iced` without panicking).
+                let mut tpage2 = vec![0x90u8; 4096];
+                let tcode2: &[u8] = &[
+                    0x48, 0x83, 0xc0, 0x01, // 0x00: add rax, 1
+                    0x48, 0x39, 0xd8, // 0x04: cmp rax, rbx
+                    0x74, 0x06, // 0x07: je 0x0f
+                    0x48, 0x83, 0xe9, 0x01, // 0x09: sub rcx, 1
+                    0x75, 0xf1, // 0x0d: jne 0x00
+                    0xe9, 0x00, 0x20, 0x00, 0x00, // 0x0f: jmp +0x2000
+                ];
+                tpage2[..tcode2.len()].copy_from_slice(tcode2);
+                let tobj2 = compile_region_obj(&tpage2, 0x10_0000, &[]).unwrap();
+                let tadm2 = admit_rel(&tobj2, 0x10_0000, &tpage2).unwrap();
+                let tlp_off = tadm2.links[0].offset;
+                let tm2 = super::super::with_pc_entries(&tobj2, |ps| {
+                    let pos = ps.partition_point(|pe| pe.native_offset < tlp_off);
+                    for _ in 0..70 {
+                        ps.insert(pos, PcEntry { native_offset: tlp_off, guest_offset: 0x07 });
+                    }
+                });
+                // Passes `exits()` (hitting idx >= 70 on `0x0f`) and then `verify_region_iced` sees `0x07` at idx 0
+                // (not a NOP) and refuses cleanly without any panic!
+                admit_both_refuse(&tm2, 0x10_0000, &tpage2, "iced-x86", "over64_pc_entries_no_panic_iced");
+            }
+
+            // 19. Hardening: backward branch from AFTER `svc #LINK` into `(lp.offset, svc_off]` must be refused in
+            //     `SETTING_REGION` mode under BOTH `shape = false` and `shape = true`!
+            {
+                let lp0 = adm6.links[0];
+                let svc0 = (lp0.offset..h6.code_region_end)
+                    .step_by(4)
+                    .find(|&o| read_w(&obj6, o) == SVC_LINK)
+                    .expect("svc #LINK for lp0");
+                assert!(svc0 >= lp0.offset + 8, "expected multi-word movz+movk LinkPoint");
+                assert!(branch_at > svc0, "expected a branch strictly after svc0");
+                for (label, target_off) in [
+                    ("bwd_branch_into_linkpoint_movk", lp0.offset + 4),
+                    ("bwd_branch_into_linkpoint_svc", svc0),
+                ] {
+                    let delta = (i64::from(target_off) - i64::from(branch_at)) / 4;
+                    let b_back = 0x1400_0000u32 | ((delta as u32) & 0x03ff_ffff);
+                    let mut m = obj6.clone();
+                    m[c6 + branch_at as usize..][..4].copy_from_slice(&b_back.to_le_bytes());
+                    admit_both_refuse(&m, base, &p, "not exactly a link point", label);
+                }
             }
         }
     }
