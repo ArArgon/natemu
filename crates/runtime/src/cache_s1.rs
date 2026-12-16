@@ -2542,6 +2542,7 @@ pub fn reclaim_promo_store_in(
     bytes: &AtomicU64,
     claims: &[AtomicU64],
     samples: &[[AtomicU64; 2]],
+    hot_page_set_locks: &[AtomicU64],
     hot_pages: &[[AtomicU64; 4]],
 ) {
     bytes.store(0, Ordering::Relaxed);
@@ -2551,6 +2552,9 @@ pub fn reclaim_promo_store_in(
     for s in samples {
         s[0].store(0, Ordering::Relaxed);
         s[1].store(0, Ordering::Relaxed);
+    }
+    for lock in hot_page_set_locks {
+        lock.store(0, Ordering::Relaxed);
     }
     for hp in hot_pages {
         hp[0].store(0, Ordering::Relaxed);
@@ -2656,6 +2660,30 @@ pub fn hot_page_arm_fallback(queue: &mut HotPageQueue, epoch: u64, frame: u64, e
     true
 }
 
+/// RAII guard for one disjoint 8-way set allocation lock bit in `PromotionStore::hot_page_set_locks`.
+struct HotPageSetLockGuard<'a> {
+    word: &'a AtomicU64,
+    bit: u64,
+}
+impl<'a> HotPageSetLockGuard<'a> {
+    #[inline(always)]
+    fn try_lock(set_locks: &'a [AtomicU64], set_idx: usize) -> Option<Self> {
+        let word = set_locks.get(set_idx / 64)?;
+        let bit = 1u64 << (set_idx % 64);
+        if word.fetch_or(bit, Ordering::Acquire) & bit == 0 {
+            Some(Self { word, bit })
+        } else {
+            None
+        }
+    }
+}
+impl Drop for HotPageSetLockGuard<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.word.fetch_and(!self.bit, Ordering::Release);
+    }
+}
+
 /// Lock-free seqlock reader checking whether `(store_epoch, gpa, current_gen)` prefers `fexc`.
 /// Active iff `entry.epoch == store_epoch` and (`current_gen == entry.expected_gen` in
 /// `{Warm, TurnoverPending, Claimed, Promoted}` or `current_gen + 1 == entry.expected_gen` in
@@ -2673,31 +2701,29 @@ pub fn hot_page_prefers_fexc_in(
     }
     let frame = gpa & !0xfff;
     let base = store::hot_page_slot(frame);
-    let mask = store::HOT_PAGES - 1;
     for step in 0..store::HOT_PAGE_WAYS {
-        let slot = &entries[(base + step) & mask];
-        for _retry in 0..3 {
+        let slot = &entries[base + step];
+        for _retry in 0..8 {
             let s1 = slot[0].load(Ordering::Acquire);
             if s1 & 1 != 0 {
                 core::hint::spin_loop();
                 continue;
             }
-            let ep = slot[1].load(Ordering::Relaxed);
-            let fr = slot[2].load(Ordering::Relaxed);
+            let ep = slot[1].load(Ordering::Acquire);
+            let fr = slot[2].load(Ordering::Acquire);
             let meta = slot[3].load(Ordering::Acquire);
             core::sync::atomic::fence(Ordering::Acquire);
-            let s2 = slot[0].load(Ordering::Relaxed);
-            if s1 != s2 {
+            let s2 = slot[0].load(Ordering::Acquire);
+            if s1 != s2 || meta == store::HOT_PAGE_LOCKED {
+                core::hint::spin_loop();
                 continue;
             }
             if ep != store_epoch || fr != frame {
                 break;
             }
-            if meta == store::HOT_PAGE_LOCKED {
-                break;
-            }
             let expected_ver = ((s1 >> 1) & store::HOT_PAGE_VER_MASK) as u16;
             if store::hot_page_ver(meta) != expected_ver {
+                core::hint::spin_loop();
                 continue;
             }
             let expected_gen = store::hot_page_gen(meta);
@@ -2722,12 +2748,15 @@ pub fn hot_page_prefers_fexc_in(
 }
 
 /// Records one `TIER0` sample for `(epoch, frame, sampled_gen)` in `PromotionStore::hot_pages`.
-/// Publishes `Warm` immediately (no stop), enqueues `Persistently Hot` (`TurnoverPending`) into `queue`
-/// for deferred servicing at `find_from`, and returns `true` (arming `queue.fallback`) only when
-/// `samples >= hot_threshold + fallback_samples` so tight loops hit a bounded fallback `Ring::Promote` stop.
+/// Pass 1 (in-place update) is 100% lock-free; Pass 2 (new frame allocation/eviction) serializes per
+/// disjoint 8-way set via `set_locks` try-lock (re-scanning the set under the lock so duplicate
+/// `(epoch, frame)` slots are never inserted). Publishes `Warm` immediately (no stop), enqueues
+/// `Persistently Hot` (`TurnoverPending`) into `queue` for deferred servicing at `find_from`, and
+/// returns `true` (arming `queue.fallback`) only when `samples >= hot_threshold + fallback_samples`.
 #[allow(dead_code, clippy::too_many_arguments)]
 pub fn record_hot_page_sample_in(
     entries: &[[AtomicU64; 4]],
+    set_locks: &[AtomicU64],
     frame: u64,
     sampled_gen: u32,
     epoch: u64,
@@ -2744,6 +2773,7 @@ pub fn record_hot_page_sample_in(
         || frame == u64::MAX
         || sampled_gen == GEN_ROLLED
         || entries.len() != store::HOT_PAGES
+        || set_locks.len() != store::HOT_PAGE_SET_LOCK_WORDS
         || get_store_epoch() != epoch
     {
         return false;
@@ -2751,29 +2781,26 @@ pub fn record_hot_page_sample_in(
     let frame = frame & !0xfff;
     let warm_thr = warm_threshold.max(1);
     let hot_thr = if hot_threshold == 0 { 0 } else { hot_threshold.max(warm_thr) };
-    let base = store::hot_page_slot(frame);
-    let mask = store::HOT_PAGES - 1;
+    let set_idx = store::hot_page_set(frame);
+    let base = set_idx * store::HOT_PAGE_WAYS;
 
     for _attempt in 0..4 {
-        let mut saw_locked = false;
-        // Pass 1: find an existing `(epoch, frame)` slot across the 8 ways and update it in-place.
+        // Pass 1 (100% lock-free): find an existing `(epoch, frame)` slot across the 8 ways and update it in-place.
         for step in 0..store::HOT_PAGE_WAYS {
             if get_store_epoch() != epoch {
                 return false;
             }
-            let slot = &entries[(base + step) & mask];
+            let slot = &entries[base + step];
             let s1 = slot[0].load(Ordering::Acquire);
             if s1 & 1 != 0 {
-                saw_locked = true;
                 continue;
             }
-            let ep = slot[1].load(Ordering::Relaxed);
-            let fr = slot[2].load(Ordering::Relaxed);
+            let ep = slot[1].load(Ordering::Acquire);
+            let fr = slot[2].load(Ordering::Acquire);
             let mut cur = slot[3].load(Ordering::Acquire);
             core::sync::atomic::fence(Ordering::Acquire);
-            let s2 = slot[0].load(Ordering::Relaxed);
+            let s2 = slot[0].load(Ordering::Acquire);
             if s1 != s2 || cur == store::HOT_PAGE_LOCKED {
-                saw_locked = true;
                 continue;
             }
             if ep != epoch || fr != frame {
@@ -2785,7 +2812,6 @@ pub fn record_hot_page_sample_in(
                     return false;
                 }
                 if cur == store::HOT_PAGE_LOCKED || store::hot_page_ver(cur) != expected_ver {
-                    saw_locked = true;
                     break;
                 }
                 let expected_gen = store::hot_page_gen(cur);
@@ -2838,8 +2864,17 @@ pub fn record_hot_page_sample_in(
             }
         }
 
-        // Pass 2: select a victim slot among the 8 ways:
-        // 1) empty or stale-epoch, 2) externally expired (`current_gen > expected_gen`), 3) cold (`samples <= 1`).
+        // Pass 2: acquire the disjoint 8-way set's try-lock bit before allocating/evicting.
+        // If another writer currently holds the set lock, retry Pass 1 after a brief pause (never spin-deadlock).
+        let Some(_set_guard) = HotPageSetLockGuard::try_lock(set_locks, set_idx) else {
+            core::hint::spin_loop();
+            continue;
+        };
+
+        // Re-scan all 8 ways under the set lock:
+        // - If `(epoch, frame)` was just inserted by the previous lock holder, drop the lock and retry Pass 1.
+        // - Otherwise select a victim: 1) empty/stale-epoch, 2) externally expired, 3) cold (`samples <= 1`).
+        let mut found_existing = false;
         let mut pref1: Option<(usize, u64, u64)> = None;
         let mut pref2: Option<(usize, u64, u64)> = None;
         let mut pref3: Option<(usize, u64, u64)> = None;
@@ -2847,30 +2882,21 @@ pub fn record_hot_page_sample_in(
             if get_store_epoch() != epoch {
                 return false;
             }
-            let idx = (base + step) & mask;
+            let idx = base + step;
             let slot = &entries[idx];
+            // Under the set lock no other allocator/evictor can mutate `seq`/`epoch`/`frame` in this set.
             let s1 = slot[0].load(Ordering::Acquire);
-            if s1 & 1 != 0 {
-                saw_locked = true;
-                continue;
-            }
-            let ep = slot[1].load(Ordering::Relaxed);
-            let fr = slot[2].load(Ordering::Relaxed);
+            let ep = slot[1].load(Ordering::Acquire);
+            let fr = slot[2].load(Ordering::Acquire);
             let cur = slot[3].load(Ordering::Acquire);
-            core::sync::atomic::fence(Ordering::Acquire);
-            let s2 = slot[0].load(Ordering::Relaxed);
-            if s1 != s2 || cur == store::HOT_PAGE_LOCKED {
-                saw_locked = true;
-                continue;
+            if ep == epoch && fr == frame {
+                found_existing = true;
+                break;
             }
             if ep == 0 || ep != epoch {
                 if pref1.is_none() {
                     pref1 = Some((idx, s1, cur));
                 }
-                continue;
-            }
-            if fr == frame {
-                saw_locked = true;
                 continue;
             }
             let expected_gen = store::hot_page_gen(cur);
@@ -2883,8 +2909,8 @@ pub fn record_hot_page_sample_in(
             }
         }
 
-        if saw_locked {
-            core::hint::spin_loop();
+        if found_existing {
+            drop(_set_guard);
             continue;
         }
 
@@ -2892,39 +2918,35 @@ pub fn record_hot_page_sample_in(
             return false;
         };
         let slot = &entries[idx];
-        if slot[0].load(Ordering::Acquire) != s1 {
-            core::hint::spin_loop();
-            continue;
-        }
+        // Lock `slot[3]` against concurrent lock-free Pass 1 / service_hot_page_entry_in CASes on the victim.
         if slot[3]
             .compare_exchange(cur, store::HOT_PAGE_LOCKED, Ordering::SeqCst, Ordering::Acquire)
             .is_err()
         {
+            drop(_set_guard);
             core::hint::spin_loop();
             continue;
         }
         let odd = s1.wrapping_add(1);
         let even = s1.wrapping_add(2);
+        slot[0].store(odd, Ordering::Release);
+        core::sync::atomic::fence(Ordering::SeqCst);
         if get_store_epoch() != epoch {
-            slot[0].store(odd, Ordering::Release);
-            core::sync::atomic::fence(Ordering::SeqCst);
-            slot[1].store(0, Ordering::Relaxed);
-            slot[2].store(0, Ordering::Relaxed);
-            core::sync::atomic::fence(Ordering::Release);
+            slot[1].store(0, Ordering::Release);
+            slot[2].store(0, Ordering::Release);
+            slot[3].store(0, Ordering::Release);
             slot[0].store(even, Ordering::Release);
-            slot[3].store(0, Ordering::SeqCst);
             return false;
         }
         let initial_state = hot_page_state_for_samples(1, sampled_gen, warm_thr, hot_thr);
         let new_ver = ((even >> 1) & store::HOT_PAGE_VER_MASK) as u16;
         let new_meta = store::hot_page_pack(sampled_gen, initial_state, 1, new_ver);
-        slot[0].store(odd, Ordering::Release);
-        core::sync::atomic::fence(Ordering::SeqCst);
-        slot[1].store(epoch, Ordering::Relaxed);
-        slot[2].store(frame, Ordering::Relaxed);
-        core::sync::atomic::fence(Ordering::Release);
+        slot[1].store(epoch, Ordering::Release);
+        slot[2].store(frame, Ordering::Release);
+        // Publish `meta` strictly BEFORE `even` seq so readers never observe `(s1 == s2 == even, meta == HOT_PAGE_LOCKED)`.
+        slot[3].store(new_meta, Ordering::Release);
         slot[0].store(even, Ordering::Release);
-        slot[3].store(new_meta, Ordering::SeqCst);
+        drop(_set_guard);
 
         if initial_state != store::HOT_PAGE_STATE_COLD {
             stats.warm_pages += 1;
@@ -2968,11 +2990,10 @@ pub fn service_hot_page_entry_in(
     }
     let frame = frame & !0xfff;
     let base = store::hot_page_slot(frame);
-    let mask = store::HOT_PAGES - 1;
 
     for step in 0..store::HOT_PAGE_WAYS {
-        let slot = &entries[(base + step) & mask];
-        for _retry in 0..4 {
+        let slot = &entries[base + step];
+        for _retry in 0..8 {
             if get_store_epoch() != epoch {
                 return false;
             }
@@ -2981,12 +3002,13 @@ pub fn service_hot_page_entry_in(
                 core::hint::spin_loop();
                 continue;
             }
-            let ep = slot[1].load(Ordering::Relaxed);
-            let fr = slot[2].load(Ordering::Relaxed);
+            let ep = slot[1].load(Ordering::Acquire);
+            let fr = slot[2].load(Ordering::Acquire);
             let mut cur = slot[3].load(Ordering::Acquire);
             core::sync::atomic::fence(Ordering::Acquire);
-            let s2 = slot[0].load(Ordering::Relaxed);
-            if s1 != s2 {
+            let s2 = slot[0].load(Ordering::Acquire);
+            if s1 != s2 || cur == store::HOT_PAGE_LOCKED {
+                core::hint::spin_loop();
                 continue;
             }
             if ep != epoch || fr != frame {

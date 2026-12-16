@@ -35,6 +35,8 @@ pub(crate) struct Launch {
     pub promotion_budget_bytes: u64,
     pub promotion_force_rip: Option<u64>,
     pub promotion_interval_us: u64,
+    /// When `--profile` is active, the profiler drives the shared sample bell at this interval.
+    pub profile_interval_us: Option<u64>,
     pub promotion_warm_threshold: u64,
     pub promotion_hot_threshold: u64,
     pub promotion_fallback_samples: u64,
@@ -141,10 +143,14 @@ impl Probe {
             } else {
                 format!("{}", launch.promotion_hot_threshold)
             };
+            let interval = match launch.profile_interval_us {
+                Some(us) => format!("{us} us [profile]"),
+                None => format!("{} us", launch.promotion_interval_us),
+            };
             format!(
-                "tier0 (promotion {}, interval {} us, warm {}, hot {}, fallback {})",
+                "tier0 (promotion {}, interval {}, warm {}, hot {}, fallback {})",
                 launch.promotion.name(),
-                launch.promotion_interval_us,
+                interval,
                 launch.promotion_warm_threshold,
                 hot,
                 launch.promotion_fallback_samples
@@ -274,6 +280,7 @@ mod tests {
         promotion_budget_bytes: natemu_abi::execution::cache::store::PROMOTION_BUDGET_DEFAULT,
         promotion_force_rip: None,
         promotion_interval_us: crate::sampler::PROMOTION_INTERVAL_US,
+        profile_interval_us: None,
         promotion_warm_threshold: natemu_abi::execution::cache::store::PROMOTION_WARM_THRESHOLD_DEFAULT,
         promotion_hot_threshold: natemu_abi::execution::cache::store::PROMOTION_HOT_THRESHOLD_DEFAULT,
         promotion_fallback_samples: natemu_abi::execution::cache::store::PROMOTION_FALLBACK_SAMPLES_DEFAULT,
@@ -333,6 +340,7 @@ mod tests {
             promotion_budget_bytes: 4 << 20,
             promotion_force_rip: None,
             promotion_interval_us: 2_000,
+            profile_interval_us: None,
             promotion_warm_threshold: 2,
             promotion_hot_threshold: 3,
             promotion_fallback_samples: 2,
@@ -363,6 +371,14 @@ mod tests {
         assert_eq!(
             p.lines(&hot_page)[5],
             "natemu: translation: tier0 (promotion hot-page, interval 10000 us, warm 2, hot 3, fallback 2)"
+        );
+        let hot_page_profile = Launch {
+            profile_interval_us: Some(250),
+            ..hot_page
+        };
+        assert_eq!(
+            p.lines(&hot_page_profile)[5],
+            "natemu: translation: tier0 (promotion hot-page, interval 250 us [profile], warm 2, hot 3, fallback 2)"
         );
         assert_ne!(p.supported() & 1 << index("flagm"), 0);
     }

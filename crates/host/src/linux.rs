@@ -1143,6 +1143,12 @@ impl Boot {
                 promotion_budget_bytes: self.debug.translation.promotion_budget_bytes,
                 promotion_force_rip: self.debug.translation.promotion_force_rip,
                 promotion_interval_us: self.debug.translation.effective_promotion_interval_us(),
+                profile_interval_us: sampler.as_ref().map(|_| {
+                    self.debug
+                        .profile
+                        .interval_us
+                        .unwrap_or(crate::sampler::Options::INTERVAL_US)
+                }),
                 promotion_warm_threshold: self.debug.translation.promotion_warm_threshold,
                 promotion_hot_threshold: self.debug.translation.promotion_hot_threshold,
                 promotion_fallback_samples: self.debug.translation.promotion_fallback_samples,

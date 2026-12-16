@@ -347,9 +347,11 @@ unslotted `"hot-page"`; enabled modes require `debug.translation.tier0 = true`).
   detached bodies). Non-profile bells default to `10_000 us` (`100 Hz`, configurable via
   `debug.translation.promotion_interval_us`). `bell::hot_page_sample` (`hot_page_sample_gate_in`) counts only live
   `TIER0` blocks with `STEP | TAIL_FLAG | SYSTEM | INTERPRETED == 0` (including split/copied `TIER0` and
-  `TRANSLATION | PIC | TIER0`), aggregating per 4 KiB frame `(store_epoch, frame)` in the 16K 8-way lock-free seqlock
-  table `PromotionStore::hot_pages` (32-byte `HotPageEntry`, 512 KiB inside the existing 2 MiB store header block,
-  cleared on quiescent `reclaim_store_stopped` / `host_flush` and expired automatically by `Header::epoch`).
+  `TRANSLATION | PIC | TIER0`), aggregating per 4 KiB frame `(store_epoch, frame)` in the 16K disjoint 8-way lock-free
+  seqlock table `PromotionStore::hot_pages` (2,048 disjoint 8-way sets of 32-byte `HotPageEntry`, 512 KiB plus 256 B
+  `hot_page_set_locks` try-lock bitset serializing rare Pass-2 allocations while Pass-1 updates and readers stay 100%
+  lock-free, inside the existing 2 MiB store header block, cleared on quiescent `reclaim_store_stopped` / `host_flush`
+  and expired automatically by `Header::epoch`).
   Two-level thresholds (`promotion_warm_threshold`, default `2`; `promotion_hot_threshold`, default `3`, `0` = Warm-only;
   `promotion_fallback_samples`, default `2`): `Warm` publishes `prefer_fexc` immediately (no stop/invalidation) so
   `reused()` passes `allow_tier0 = !cache::page_prefers_fexc(gpa0, fetch_gen[0])` into `cache::template_filtered` ->

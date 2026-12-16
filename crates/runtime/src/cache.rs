@@ -5940,6 +5940,7 @@ pub(crate) fn reclaim_store_stopped(preclaim: u8) {
             bytes,
             claims,
             promo_samples_slice(),
+            promo_hot_page_set_locks_slice(),
             promo_hot_pages_slice(),
         );
         core::sync::atomic::fence(SeqCst);
@@ -7039,6 +7040,18 @@ const _: () = assert!(
         && core::mem::offset_of!(store::HotPageEntry, meta) == 24
 );
 
+fn promo_hot_page_set_locks_slice() -> &'static [AtomicU64] {
+    let ps = promo_store();
+    // SAFETY: `PromotionStore::hot_page_set_locks` is `[u64; HOT_PAGE_SET_LOCK_WORDS]`, layout-identical
+    // to `[AtomicU64]`, and only accessed atomically.
+    unsafe {
+        core::slice::from_raw_parts(
+            (&raw mut (*ps).hot_page_set_locks).cast::<AtomicU64>(),
+            store::HOT_PAGE_SET_LOCK_WORDS,
+        )
+    }
+}
+
 fn promo_hot_pages_slice() -> &'static [[AtomicU64; 4]] {
     let ps = promo_store();
     // SAFETY: `PromotionStore::hot_pages` is `[HotPageEntry; HOT_PAGES]`, layout-identical to `[AtomicU64; 4]`,
@@ -7082,6 +7095,7 @@ pub fn record_hot_page_sample(frame: u64, sampled_gen: u32) -> bool {
     };
     crate::cache_s1::record_hot_page_sample_in(
         promo_hot_pages_slice(),
+        promo_hot_page_set_locks_slice(),
         frame,
         sampled_gen,
         epoch,

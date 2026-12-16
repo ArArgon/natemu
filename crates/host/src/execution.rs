@@ -553,6 +553,11 @@ fn reset_store_header(memory: &Memory, store_offset: usize, store: cache::store:
             memory_u64(memory, s + std::mem::offset_of!(cache::store::PromotionSample, packed))
                 .store(0, Relaxed);
         }
+        let hot_locks_base =
+            promo_base + std::mem::offset_of!(cache::store::PromotionStore, hot_page_set_locks);
+        for i in 0..cache::store::HOT_PAGE_SET_LOCK_WORDS {
+            memory_u64(memory, hot_locks_base + i * 8).store(0, Relaxed);
+        }
         let hot_base = promo_base + std::mem::offset_of!(cache::store::PromotionStore, hot_pages);
         let hot_stride = size_of::<cache::store::HotPageEntry>();
         for i in 0..cache::store::HOT_PAGES {
@@ -14965,6 +14970,11 @@ mod tests {
                 cache::store::PromotionSample { epoch: 1, packed: 0xdead_beef_0000_0001 },
             );
         }
+        let hot_locks_off =
+            promo_off + std::mem::offset_of!(cache::store::PromotionStore, hot_page_set_locks);
+        for i in [0usize, cache::store::HOT_PAGE_SET_LOCK_WORDS - 1] {
+            with_store.memory.write_record(hot_locks_off + i * 8, u64::MAX);
+        }
         let hot_off = promo_off + std::mem::offset_of!(cache::store::PromotionStore, hot_pages);
         for i in [0usize, 7, cache::store::HOT_PAGES - 1] {
             with_store.memory.write_record(
@@ -14995,6 +15005,10 @@ mod tests {
                 .memory
                 .read_record(samples_off + i * size_of::<cache::store::PromotionSample>());
             assert_eq!((s.epoch, s.packed), (0, 0));
+        }
+        for i in 0..cache::store::HOT_PAGE_SET_LOCK_WORDS {
+            let lock_w: u64 = with_store.memory.read_record(hot_locks_off + i * 8);
+            assert_eq!(lock_w, 0);
         }
         for i in 0..cache::store::HOT_PAGES {
             let h: cache::store::HotPageEntry = with_store
@@ -16383,11 +16397,15 @@ mod tests {
         assert_eq!(bytes_counter.load(SeqCst), 192, "abandoned bytes remain charged until flush/reclaim");
         assert!(!runtime_cache_s1::try_reserve_promotion_budget_in(&bytes_counter, budget, 128), "retained charge blocks new reserve beyond budget");
 
+        let hot_set_locks: Vec<AtomicU64> = (0..cache::store::HOT_PAGE_SET_LOCK_WORDS)
+            .map(|_| AtomicU64::new(u64::MAX))
+            .collect();
         let hot_pages: Vec<[AtomicU64; 4]> = (0..cache::store::HOT_PAGES)
             .map(|_| [AtomicU64::new(2), AtomicU64::new(1), AtomicU64::new(0x1000), AtomicU64::new(1)])
             .collect();
-        runtime_cache_s1::reclaim_promo_store_in(&bytes_counter, &claims, &samples, &hot_pages);
+        runtime_cache_s1::reclaim_promo_store_in(&bytes_counter, &claims, &samples, &hot_set_locks, &hot_pages);
         assert_eq!(bytes_counter.load(SeqCst), 0);
+        assert!(hot_set_locks.iter().all(|w| w.load(SeqCst) == 0));
         assert!(hot_pages.iter().all(|h| h.iter().all(|w| w.load(SeqCst) == 0)));
         assert!(runtime_cache_s1::try_reserve_promotion_budget_in(&bytes_counter, budget, 128));
     }
@@ -16655,6 +16673,9 @@ mod tests {
         let entries: Vec<[AtomicU64; 4]> = (0..cache::store::HOT_PAGES)
             .map(|_| [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)])
             .collect();
+        let set_locks: Vec<AtomicU64> = (0..cache::store::HOT_PAGE_SET_LOCK_WORDS)
+            .map(|_| AtomicU64::new(0))
+            .collect();
         let gens: Vec<AtomicU32> = (0..16).map(|_| AtomicU32::new(5)).collect();
         let cur_gen = |f: u64| gens.get((f >> 12) as usize).map(|g| g.load(SeqCst));
         let epoch = AtomicU64::new(1);
@@ -16668,14 +16689,14 @@ mod tests {
 
         // Sample 1: Cold (no prefer_fexc, no stop, no queue).
         assert!(!record_hot_page_sample_in(
-            &entries, frame_a, 5, 1, 2, 3, 2, &mut q0, &mut stats0, &get_epoch, &cur_gen
+            &entries, &set_locks, frame_a, 5, 1, 2, 3, 2, &mut q0, &mut stats0, &get_epoch, &cur_gen
         ));
         assert!(!hot_page_prefers_fexc_in(&entries, frame_a, 5, 1));
         assert_eq!((stats0.warm_pages, q0.count, q0.fallback.valid), (0, 0, 0));
 
         // Sample 2: Warm (immediate prefer_fexc, no stop, no turnover queued).
         assert!(!record_hot_page_sample_in(
-            &entries, frame_a, 5, 1, 2, 3, 2, &mut q0, &mut stats0, &get_epoch, &cur_gen
+            &entries, &set_locks, frame_a, 5, 1, 2, 3, 2, &mut q0, &mut stats0, &get_epoch, &cur_gen
         ));
         assert!(hot_page_prefers_fexc_in(&entries, frame_a, 5, 1));
         assert!(!hot_page_prefers_fexc_in(&entries, frame_a, 4, 1), "Warm must not match G - 1");
@@ -16684,7 +16705,7 @@ mod tests {
 
         // Sample 3 on vCPU 0 (K_hot = 3): TurnoverPending queued on vCPU 0, no fallback stop yet.
         assert!(!record_hot_page_sample_in(
-            &entries, frame_a, 5, 1, 2, 3, 2, &mut q0, &mut stats0, &get_epoch, &cur_gen
+            &entries, &set_locks, frame_a, 5, 1, 2, 3, 2, &mut q0, &mut stats0, &get_epoch, &cur_gen
         ));
         assert!(hot_page_prefers_fexc_in(&entries, frame_a, 5, 1));
         assert_eq!((q0.count, q0.fallback.valid, stats0.fallback_stops), (1, 0, 0));
@@ -16692,20 +16713,20 @@ mod tests {
         // Simulate vCPU 0 halted while vCPU 1 runs tight Tier-0 loop on frame_a:
         // Sample 4 on vCPU 1: still < K_hot + F (5), enqueues on vCPU 1, no fallback stop.
         assert!(!record_hot_page_sample_in(
-            &entries, frame_a, 5, 1, 2, 3, 2, &mut q1, &mut stats1, &get_epoch, &cur_gen
+            &entries, &set_locks, frame_a, 5, 1, 2, 3, 2, &mut q1, &mut stats1, &get_epoch, &cur_gen
         ));
         assert_eq!((q1.count, q1.fallback.valid, stats1.fallback_stops), (1, 0, 0));
 
         // Sample 5 on vCPU 1 (K_hot + F = 5): arms vCPU 1's fallback slot and requests Ring::Promote!
         assert!(record_hot_page_sample_in(
-            &entries, frame_a, 5, 1, 2, 3, 2, &mut q1, &mut stats1, &get_epoch, &cur_gen
+            &entries, &set_locks, frame_a, 5, 1, 2, 3, 2, &mut q1, &mut stats1, &get_epoch, &cur_gen
         ));
         assert_eq!((q1.fallback.valid, q1.fallback.frame, q1.fallback.expected_gen), (1, frame_a, 5));
         assert_eq!(stats1.fallback_stops, 1);
 
         // Repeat sample 6 on vCPU 1 while fallback still armed: still returns true, does not double-count fallback_stops.
         assert!(record_hot_page_sample_in(
-            &entries, frame_a, 5, 1, 2, 3, 2, &mut q1, &mut stats1, &get_epoch, &cur_gen
+            &entries, &set_locks, frame_a, 5, 1, 2, 3, 2, &mut q1, &mut stats1, &get_epoch, &cur_gen
         ));
         assert_eq!(stats1.fallback_stops, 1);
 
@@ -16756,7 +16777,7 @@ mod tests {
         gens[2].store(7, SeqCst);
         assert!(!hot_page_prefers_fexc_in(&entries, frame_a, 7, 1));
         assert!(!record_hot_page_sample_in(
-            &entries, frame_a, 7, 1, 2, 3, 2, &mut q0, &mut stats0, &get_epoch, &cur_gen
+            &entries, &set_locks, frame_a, 7, 1, 2, 3, 2, &mut q0, &mut stats0, &get_epoch, &cur_gen
         ));
         assert!(!hot_page_prefers_fexc_in(&entries, frame_a, 7, 1), "sample 1 at new gen 7 must stay Cold");
 
@@ -16764,7 +16785,7 @@ mod tests {
         let frame_b = 0x3000u64;
         for _ in 0..3 {
             let _ = record_hot_page_sample_in(
-                &entries, frame_b, 5, 1, 2, 3, 2, &mut q0, &mut stats0, &get_epoch, &cur_gen
+                &entries, &set_locks, frame_b, 5, 1, 2, 3, 2, &mut q0, &mut stats0, &get_epoch, &cur_gen
             );
         }
         assert!(hot_page_prefers_fexc_in(&entries, frame_b, 5, 1));
@@ -16790,7 +16811,7 @@ mod tests {
         let mut st_warm = cache::PromotionStats::default();
         for _ in 0..10 {
             assert!(!record_hot_page_sample_in(
-                &entries, frame_c, 5, 1, 2, 0, 2, &mut q_warm, &mut st_warm, &get_epoch, &cur_gen
+                &entries, &set_locks, frame_c, 5, 1, 2, 0, 2, &mut q_warm, &mut st_warm, &get_epoch, &cur_gen
             ));
         }
         assert!(hot_page_prefers_fexc_in(&entries, frame_c, 5, 1));
@@ -16815,12 +16836,15 @@ mod tests {
                 .map(|_| [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)])
                 .collect(),
         );
+        let set_locks: Vec<AtomicU64> = (0..cache::store::HOT_PAGE_SET_LOCK_WORDS)
+            .map(|_| AtomicU64::new(0))
+            .collect();
         let frame = 0x5000u64;
         let mut q = cache::HotPageQueue::default();
         let mut st = cache::PromotionStats::default();
         for _ in 0..3 {
             let _ = record_hot_page_sample_in(
-                &entries, frame, 10, 1, 2, 3, 2, &mut q, &mut st, &|| 1, &|_| Some(10),
+                &entries, &set_locks, frame, 10, 1, 2, 3, 2, &mut q, &mut st, &|| 1, &|_| Some(10),
             );
         }
 
@@ -17055,5 +17079,345 @@ mod tests {
             ),
             NominationGate::Excluded
         );
+    }
+
+    #[test]
+    fn hot_page_concurrent_insert_never_duplicates_frame() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicU32, AtomicU64, Ordering::SeqCst},
+        };
+        use super::runtime_cache_s1::{record_hot_page_sample_in, service_hot_page_entry_in};
+
+        // Find 9 distinct frames mapping to the exact same disjoint 8-way set.
+        let target_set = cache::store::hot_page_set(0x10_0000);
+        let base = target_set * cache::store::HOT_PAGE_WAYS;
+        let mut same_set_frames = Vec::new();
+        for pfn in 1u64..100_000 {
+            let f = pfn << 12;
+            if cache::store::hot_page_set(f) == target_set {
+                same_set_frames.push(f);
+                if same_set_frames.len() == 9 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(same_set_frames.len(), 9);
+        let target_frame = same_set_frames[8];
+
+        let entries: Arc<Vec<[AtomicU64; 4]>> = Arc::new(
+            (0..cache::store::HOT_PAGES)
+                .map(|_| [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)])
+                .collect(),
+        );
+        let set_locks: Arc<Vec<AtomicU64>> = Arc::new(
+            (0..cache::store::HOT_PAGE_SET_LOCK_WORDS)
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+        );
+
+        let threads = 8usize;
+        for round in 0u64..40 {
+            let epoch = round + 1;
+            // Alternate between:
+            // - even rounds: empty 8-way set (all ways are pref1 victims)
+            // - odd rounds: 7 ways pre-filled with Warm frames + way 0 transitioning via pref2 / rollback-to-Cold
+            if round % 2 == 1 {
+                let mut q = cache::HotPageQueue::default();
+                let mut st = cache::PromotionStats::default();
+                for &f in &same_set_frames[0..8] {
+                    for _ in 0..2 {
+                        let _ = record_hot_page_sample_in(
+                            &entries, &set_locks, f, 5, epoch, 2, 3, 2, &mut q, &mut st, &|| epoch, &|_| Some(5),
+                        );
+                    }
+                }
+            }
+
+            let way0_gen = Arc::new(AtomicU32::new(5));
+            let barrier = Arc::new(Barrier::new(threads));
+            let mut handles = Vec::with_capacity(threads);
+            for t in 0..threads {
+                let entries = Arc::clone(&entries);
+                let set_locks = Arc::clone(&set_locks);
+                let way0_gen = Arc::clone(&way0_gen);
+                let barrier = Arc::clone(&barrier);
+                let way0_frame = same_set_frames[0];
+                handles.push(std::thread::spawn(move || {
+                    let mut q = cache::HotPageQueue::default();
+                    let mut st = cache::PromotionStats::default();
+                    barrier.wait();
+                    if round % 2 == 1 && t == 0 {
+                        // Concurrently make way 0 evictable (either pref2 external-write or rolled-back Cold).
+                        if round % 4 == 1 {
+                            way0_gen.store(6, SeqCst);
+                        } else {
+                            let _ = service_hot_page_entry_in(
+                                &entries,
+                                epoch,
+                                way0_frame,
+                                5,
+                                &mut st,
+                                &|| epoch,
+                                |_, _| false,
+                            );
+                        }
+                    } else {
+                        for _ in 0..4 {
+                            let _ = record_hot_page_sample_in(
+                                &entries,
+                                &set_locks,
+                                target_frame,
+                                5,
+                                epoch,
+                                2,
+                                3,
+                                2,
+                                &mut q,
+                                &mut st,
+                                &|| epoch,
+                                &|f| {
+                                    if f == way0_frame {
+                                        Some(way0_gen.load(SeqCst))
+                                    } else {
+                                        Some(5)
+                                    }
+                                },
+                            );
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+
+            // Invariant: at most 1 slot in the 8-way set ever holds `(epoch, target_frame)`.
+            let mut matches = 0usize;
+            for step in 0..cache::store::HOT_PAGE_WAYS {
+                let s = &entries[base + step];
+                if s[1].load(SeqCst) == epoch && s[2].load(SeqCst) == target_frame {
+                    matches += 1;
+                }
+            }
+            assert!(
+                matches <= 1,
+                "round {round}: duplicate (epoch={epoch}, frame={target_frame:#x}) slots found: {matches}"
+            );
+            if round % 2 == 0 {
+                assert_eq!(matches, 1, "round {round}: expected target_frame to be inserted into empty set");
+            }
+            assert!(
+                set_locks.iter().all(|w| w.load(SeqCst) == 0),
+                "round {round}: leaked set lock bit"
+            );
+        }
+    }
+
+    #[test]
+    fn hot_page_seqlock_publish_order_never_exposes_locked_or_misses_warm() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, SeqCst}},
+        };
+        use super::runtime_cache_s1::{hot_page_prefers_fexc_in, record_hot_page_sample_in};
+
+        // Find 9 distinct frames in the same disjoint 8-way set:
+        // - frames[0..6] stay permanently Warm in ways 2..8
+        // - frames[6] is permanently Warm (K_warm = 1) in way 0
+        // - frames[7] and frames[8] churn way 1 repeatedly so readers probe an actively churning set!
+        let target_set = cache::store::hot_page_set(0x20_0000);
+        let base = target_set * cache::store::HOT_PAGE_WAYS;
+        let mut same_set = Vec::new();
+        for pfn in 1u64..100_000 {
+            let f = pfn << 12;
+            if cache::store::hot_page_set(f) == target_set {
+                same_set.push(f);
+                if same_set.len() == 9 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(same_set.len(), 9);
+        let warm_pinned = same_set[6];
+        let churn_a = same_set[7];
+        let churn_b = same_set[8];
+
+        let entries: Arc<Vec<[AtomicU64; 4]>> = Arc::new(
+            (0..cache::store::HOT_PAGES)
+                .map(|_| [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)])
+                .collect(),
+        );
+        let set_locks: Arc<Vec<AtomicU64>> = Arc::new(
+            (0..cache::store::HOT_PAGE_SET_LOCK_WORDS)
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+        );
+        let epoch = 1u64;
+        let mut q = cache::HotPageQueue::default();
+        let mut st = cache::PromotionStats::default();
+        // Pre-fill ways 0..6 with Warm frames (K_warm = 1), leaving way 7 as the churning victim slot.
+        for &f in &same_set[0..6] {
+            let _ = record_hot_page_sample_in(
+                &entries, &set_locks, f, 5, epoch, 1, 0, 2, &mut q, &mut st, &|| epoch, &|_| Some(5),
+            );
+        }
+        // Install `warm_pinned` at way 6 with `K_warm = 1`.
+        let _ = record_hot_page_sample_in(
+            &entries, &set_locks, warm_pinned, 5, epoch, 1, 0, 2, &mut q, &mut st, &|| epoch, &|_| Some(5),
+        );
+        assert!(hot_page_prefers_fexc_in(&entries, warm_pinned, 5, epoch));
+
+        let done = Arc::new(AtomicBool::new(false));
+        let gen_a = Arc::new(AtomicU32::new(5));
+        let gen_b = Arc::new(AtomicU32::new(5));
+        let barrier = Arc::new(Barrier::new(3));
+
+        // Writer thread: repeatedly installs `churn_a` (K_warm = 1), expires it, installs `churn_b` (K_warm = 1), expires it
+        // in way 7 (same 8-way set!), constantly exercising `HOT_PAGE_LOCKED -> odd -> write -> meta -> even`.
+        let w_entries = Arc::clone(&entries);
+        let w_locks = Arc::clone(&set_locks);
+        let w_done = Arc::clone(&done);
+        let w_gen_a = Arc::clone(&gen_a);
+        let w_gen_b = Arc::clone(&gen_b);
+        let w_bar = Arc::clone(&barrier);
+        let writer = std::thread::spawn(move || {
+            let mut q = cache::HotPageQueue::default();
+            let mut st = cache::PromotionStats::default();
+            w_bar.wait();
+            for iter in 0u32..10_000 {
+                let (frame, g_atom, other_atom) = if iter % 2 == 0 {
+                    (churn_a, &w_gen_a, &w_gen_b)
+                } else {
+                    (churn_b, &w_gen_b, &w_gen_a)
+                };
+                // Expire the incumbent in way 7 so `frame` evicts and overwrites way 7.
+                let other_next = other_atom.fetch_add(1, SeqCst) + 1;
+                let g = g_atom.load(SeqCst);
+                let _ = record_hot_page_sample_in(
+                    &w_entries,
+                    &w_locks,
+                    frame,
+                    g,
+                    epoch,
+                    1,
+                    0,
+                    2,
+                    &mut q,
+                    &mut st,
+                    &|| epoch,
+                    &|f| {
+                        if f == churn_a {
+                            Some(w_gen_a.load(SeqCst))
+                        } else if f == churn_b {
+                            Some(w_gen_b.load(SeqCst))
+                        } else {
+                            Some(5)
+                        }
+                    },
+                );
+                let _ = other_next;
+                // Immediately after K_warm = 1 install returns, reader must see Warm!
+                assert!(
+                    hot_page_prefers_fexc_in(&w_entries, frame, g, epoch),
+                    "K_warm = 1 frame must be visible immediately after install (iter {iter})"
+                );
+            }
+            w_done.store(true, SeqCst);
+        });
+
+        // Reader 1: continuously probes pinned `K_warm = 1` frame during 10,000 concurrent churns in the same 8-way set.
+        let r1_entries = Arc::clone(&entries);
+        let r1_done = Arc::clone(&done);
+        let r1_bar = Arc::clone(&barrier);
+        let reader1 = std::thread::spawn(move || {
+            r1_bar.wait();
+            while !r1_done.load(Acquire) {
+                assert!(
+                    hot_page_prefers_fexc_in(&r1_entries, warm_pinned, 5, epoch),
+                    "K_warm = 1 pinned frame spuriously missed Warm under concurrent set churn"
+                );
+            }
+        });
+
+        // Reader 2: continuously probes both churning frames while writer installs/evicts way 7; verifies
+        // `hot_page_prefers_fexc_in` never panics/hangs and observes Warm hits across retries.
+        let r2_entries = Arc::clone(&entries);
+        let r2_done = Arc::clone(&done);
+        let r2_bar = Arc::clone(&barrier);
+        let reader2 = std::thread::spawn(move || {
+            let mut hits = 0u64;
+            r2_bar.wait();
+            while !r2_done.load(Acquire) {
+                if hot_page_prefers_fexc_in(&r2_entries, churn_a, 5, epoch)
+                    || hot_page_prefers_fexc_in(&r2_entries, churn_b, 5, epoch)
+                {
+                    hits += 1;
+                }
+            }
+            hits
+        });
+
+        writer.join().unwrap();
+        reader1.join().unwrap();
+        let _ = reader2.join().unwrap();
+        assert!(set_locks.iter().all(|w| w.load(SeqCst) == 0));
+
+        // Deterministic unlock-order test (zero pre-odd false positives):
+        // Each round writes into a single slot via `record_hot_page_sample_in` (K_warm = 1) and does NOT begin
+        // the next eviction until the reader observes the new `even` seq and verifies `slot[3] != HOT_PAGE_LOCKED`.
+        let entries2: Arc<Vec<[AtomicU64; 4]>> = Arc::new(
+            (0..cache::store::HOT_PAGES)
+                .map(|_| [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)])
+                .collect(),
+        );
+        let locks2: Arc<Vec<AtomicU64>> = Arc::new(
+            (0..cache::store::HOT_PAGE_SET_LOCK_WORDS)
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+        );
+        let rounds = 2_000u64;
+        let round_gate = Arc::new(AtomicU64::new(0));
+        let r_entries2 = Arc::clone(&entries2);
+        let r_gate = Arc::clone(&round_gate);
+        let verifier = std::thread::spawn(move || {
+            let slot = &r_entries2[base];
+            for r in 1..=rounds {
+                let want_even = r * 2;
+                while slot[0].load(Acquire) < want_even {
+                    std::hint::spin_loop();
+                }
+                let s1 = slot[0].load(Acquire);
+                let meta = slot[3].load(Acquire);
+                assert_eq!(s1, want_even);
+                assert_ne!(
+                    meta,
+                    cache::store::HOT_PAGE_LOCKED,
+                    "round {r}: observed HOT_PAGE_LOCKED after even seq {want_even} was published"
+                );
+                assert_eq!(
+                    cache::store::hot_page_state(meta),
+                    cache::store::HOT_PAGE_STATE_WARM,
+                    "round {r}: K_warm = 1 must be Warm as soon as even seq {want_even} is published"
+                );
+                assert!(
+                    hot_page_prefers_fexc_in(&r_entries2, churn_a, 5, r),
+                    "round {r}: hot_page_prefers_fexc_in missed K_warm = 1 immediately after publish"
+                );
+                r_gate.store(r, SeqCst);
+            }
+        });
+        let mut q2 = cache::HotPageQueue::default();
+        let mut st2 = cache::PromotionStats::default();
+        for r in 1..=rounds {
+            let _ = record_hot_page_sample_in(
+                &entries2, &locks2, churn_a, 5, r, 1, 0, 2, &mut q2, &mut st2, &|| r, &|_| Some(5),
+            );
+            while round_gate.load(Acquire) < r {
+                std::hint::spin_loop();
+            }
+        }
+        verifier.join().unwrap();
+        assert!(locks2.iter().all(|w| w.load(SeqCst) == 0));
     }
 }

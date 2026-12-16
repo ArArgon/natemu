@@ -855,9 +855,12 @@ pub mod cache {
         pub const PROMO_CLAIMS: usize = 1024;
         pub const PROMO_SAMPLES: usize = 16384;
         pub const PROMO_SAMPLE_WAYS: usize = 8;
-        /// Shared 4 KiB page-hotness table (16,384 entries * 32 B = 512 KiB inside the existing 2 MiB `Header` block).
+        /// Shared 4 KiB page-hotness table (16,384 entries = 2,048 disjoint 8-way sets * 32 B = 512 KiB
+        /// inside the existing 2 MiB `Header` block).
         pub const HOT_PAGES: usize = 16384;
         pub const HOT_PAGE_WAYS: usize = 8;
+        pub const HOT_PAGE_SETS: usize = HOT_PAGES / HOT_PAGE_WAYS;
+        pub const HOT_PAGE_SET_LOCK_WORDS: usize = HOT_PAGE_SETS / 64;
         /// Hot-page compiler-selection states (`state` bits `[34:32]` of `HotPageEntry::meta`).
         pub const HOT_PAGE_STATE_COLD: u8 = 0;
         pub const HOT_PAGE_STATE_WARM: u8 = 1;
@@ -898,11 +901,17 @@ pub mod cache {
         pub const fn hot_page_ver(meta: u64) -> u16 {
             ((meta >> HOT_PAGE_VER_SHIFT) & HOT_PAGE_VER_MASK) as u16
         }
+        /// Disjoint 8-way set index (`0..HOT_PAGE_SETS`) for 4 KiB physical `frame`.
+        #[inline]
+        pub const fn hot_page_set(frame: u64) -> usize {
+            let pfn = frame >> 12;
+            ((pfn.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - HOT_PAGE_SETS.trailing_zeros())) as usize)
+                & (HOT_PAGE_SETS - 1)
+        }
+        /// Base entry index (`set * HOT_PAGE_WAYS`) of `frame`'s disjoint 8-way set in `PromotionStore::hot_pages`.
         #[inline]
         pub const fn hot_page_slot(frame: u64) -> usize {
-            let pfn = frame >> 12;
-            ((pfn.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - HOT_PAGES.trailing_zeros())) as usize)
-                & (HOT_PAGES - 1)
+            hot_page_set(frame) * HOT_PAGE_WAYS
         }
 
         /// Cross-vCPU owner sample aggregator slot (`packed = (count << 32) | owner_id` for single-word atomic updates).
@@ -938,6 +947,8 @@ pub mod cache {
             pub claims: [u64; PROMO_CLAIMS],
             /// Cross-vCPU owner sample aggregator slots.
             pub samples: [PromotionSample; PROMO_SAMPLES],
+            /// Per-set allocation try-lock bitset (1 bit per disjoint 8-way set; Pass 1 & readers stay lock-free).
+            pub hot_page_set_locks: [u64; HOT_PAGE_SET_LOCK_WORDS],
             /// Cross-vCPU 4 KiB page-hotness metadata table for `PROMOTION_HOT_PAGE`.
             pub hot_pages: [HotPageEntry; HOT_PAGES],
         }
@@ -9708,6 +9719,9 @@ mod tests {
         assert_eq!(cache::store::PROMOTION_FALLBACK_SAMPLES_DEFAULT, 2);
         assert_eq!(core::mem::size_of::<cache::store::HotPageEntry>(), 32);
         assert_eq!(core::mem::align_of::<cache::store::HotPageEntry>(), 32);
+        assert_eq!(cache::store::HOT_PAGE_SETS * cache::store::HOT_PAGE_WAYS, cache::store::HOT_PAGES);
+        assert_eq!(cache::store::HOT_PAGE_SET_LOCK_WORDS * 64, cache::store::HOT_PAGE_SETS);
+        assert_eq!(cache::store::hot_page_slot(0x1234_5000) % cache::store::HOT_PAGE_WAYS, 0);
         let packed = cache::store::hot_page_pack(
             0x1234_5678,
             cache::store::HOT_PAGE_STATE_PROMOTED,
