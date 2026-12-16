@@ -1,6 +1,6 @@
 # Translation: from x86 bytes to code that runs in the VM
 
-Status: current as of December 16, 2026 (`multiblock-opt-v2`, `MODE = 67`). Written from the code; where an
+Status: current as of December 16, 2026 (`multiblock-opt-v2`, `MODE = 68`, FEX `6f5b5c2`). Written from the code; where an
 older page says otherwise, the code holds. Numbers live on [the benchmarks page](../dev/benchmarks.md); how a compile's
 cost is measured is in [fexc-compile-cost.md](../dev/fexc-compile-cost.md).
 
@@ -47,7 +47,8 @@ in `crates/host/src/admission.rs` and `admission/structure.rs` before it reaches
 profile against the vCPU's ID registers, sorted access sites of known kinds, check stubs, relocations; and the code:
 x28 (FEX's guest-state base) is never written and reaches only the guest-state fields listed in `frame::GUEST_STATE`;
 x25 is written only by the pre-NZCV save; the only `svc`s are `#LINK`, `#DIV_U`, `#DIV_S`, `#X87`, `#STRING`; direct
-branches go forward inside the region (except a bulk REP STOS loop and a probing split stub's return); every path ends
+branches go forward inside the region (except a bulk REP STOS loop, a probing split stub's return, and Stage 2
+`SETTING_REGION` loops verified by `verify_region()`); every path ends
 at a link point, the one computed exit (`mov x0, xR; b .`) or a check stub. The **code-shape check** (that fexc emitted
 exactly the x86 checks and nothing else) is a debug option (`--code-shape`, on in the test suites).
 
@@ -146,12 +147,14 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
   Direct links are written by `link_fast` or pre-linked at placement (`prelink_placed`, honoring `peek_spec_ok` for
   `x87_varied` blocks) only once every peer has passed through its resident since the target's code was synchronized
   (`synced` against the block's `stamp`) and while no breakpoint is armed; links are never undone before a flush. A dead
-  block's guard stub forwards to its successor (`cache::forward`, `cache_s1::plan_guard_forward_in`), or converts its
-  final `b GUARD_MISS` word to `b dispatcher_slot` (`check_stub`) whenever the replacement is out of reach or not a
-  direct-forward successor (such as a non-`PIC` or unguarded replacement); `ctlb_fill` always consumes
-  `guard_dead_stub` so it never leaks. When a slow-path host compile or pooled copy replaces a dead `GUARDED | PIC`
-  stub (`cache::dead_stub_is_pic`), `maybe_promote_placed_to_pic` immediately promotes the fresh block to
-  `TRANSLATION | PIC` before `fill_l1` so `forward` patches the dead `PIC` stub directly to the new `PIC` stub. Plain
+  block's guard stub forwards to its successor (`cache::forward`, `cache_s1::plan_guard_forward_in`, requiring matching
+  `source_gpa` for direct forwarding), or converts its final `b GUARD_MISS` word to `b dispatcher_slot` (`check_stub`)
+  whenever the replacement is out of reach or not a direct-forward successor (such as a non-`PIC`, cross-`source_gpa`,
+  or unguarded replacement); `ctlb_fill` always consumes `guard_dead_stub` and non-`fill_l1` exits (`svc::MISS`, cold
+  `SYSTEM` commits, `find_from` continues, `try_enter`) clear it so a dead stub never leaks across RIPs. When a
+  slow-path host compile or pooled copy replaces a dead `GUARDED | PIC` stub (`cache::dead_stub_is_pic`),
+  `maybe_promote_placed_to_pic` immediately promotes the fresh block to `TRANSLATION | PIC` before `fill_l1` so
+  `forward` patches the dead `PIC` stub directly to the new `PIC` stub. Plain
   links across pages are unsound in a shared store and are not made. When a `SLOTTED` Tier-0 owner already branches to
   an active `DETACHED` replacement (`active_detached_target`), new same-page `Form::Local` direct links bypass the slot
   and target the `DETACHED` body's `ENTRY_OFFSET`.
@@ -344,7 +347,7 @@ unslotted `"hot-page"`; enabled modes require `debug.translation.tier0 = true`).
   `missed` within `LINK_QUEUE_TRIES`/`SYNCED_STUCK_TICKS`), and final `SeqCst` CAS (`patch_word`: `NOP -> B`) +
   `synchronize_code`. `find_from` and both `sys_commit` continuations step once rather than entering any `SLOTTED` block
   directly under `RFLAGS.RF` or an `MOV SS`/`STI` shadow (asserted in `try_enter`).
-- **Diagnostics (`MODE = 67`):** `Sample` v3 (`crates/abi/src/sample.rs`, `VERSION = 3`, 48-byte records carrying `block_id`,
+- **Diagnostics (`MODE = 68`):** `Sample` v3 (`crates/abi/src/sample.rs`, `VERSION = 3`, 48-byte records carrying `block_id`,
   `code_class`, `detached`, and full 64-bit `store_epoch`), `K1.promotion` (`K1Promotion`, omitted when all zero; includes
   hot-page counters `warm_pages`, `turnover_attempts`, `turnover_committed`, `turnover_aborted`, `fallback_stops`) plus
   `detached_blocks`/`detached_code_bytes`, and per-vCPU `natemu-promotion` JSON lines on stderr under `debug.run.counters`.
@@ -356,7 +359,7 @@ unslotted `"hot-page"`; enabled modes require `debug.translation.tier0 = true`).
   `TRANSLATION | PIC | TIER0`), aggregating per 4 KiB frame `(store_epoch, frame)` in the 16K disjoint 8-way lock-free
   seqlock table `PromotionStore::hot_pages` (2,048 disjoint 8-way sets of 32-byte `HotPageEntry`, 512 KiB plus 256 B
   `hot_page_set_locks` try-lock bitset serializing rare Pass-2 allocations while Pass-1 updates and readers stay 100%
-  lock-free, inside the existing 2 MiB store header block, cleared on quiescent `reclaim_store_stopped` / `host_flush`
+  lock-free, inside the existing 2 MiB store `Header`, cleared on quiescent `reclaim_store_stopped` / `host_flush`
   and expired automatically by `Header::epoch`).
   Two-level thresholds (`promotion_warm_threshold`, default `12`; `promotion_hot_threshold`, default `20`, `0` = Warm-only;
   `promotion_fallback_samples`, default `2`): `Warm` publishes `prefer_fexc` immediately (no stop/invalidation) so
@@ -365,12 +368,79 @@ unslotted `"hot-page"`; enabled modes require `debug.translation.tier0 = true`).
   `(store_epoch, frame, expected_gen)` into the per-vCPU bounded coalesced `Control::hot_page_queue` serviced at
   `find_from`, and reaching `K_hot + F` arms `hot_page_queue.fallback` + `Ring::Promote` for bounded tight-loop
   progress. Servicing enforces a single turnover winner per `(store_epoch, F, G)` via publish-before-bump CAS
-  `(Warm|TurnoverPending, G) -> (Claimed, G + 1)` before calling `cache::retire_page_for_promotion(F, G)` (single
+  `(Warm|TurnoverPending, G) -> (Claimed, G + 1)` before calling `cache::retire_page_for_promotion(F, G)` (code-only
   conditional `SeqCst` CAS on `PAGE_GENS` with `GEN_ROLLED - 1` and 16-bit wrap guards, keeping `CODE_PAGES` intact
   under `recheck_after_store`'s R4 ordering), promoting `Claimed -> Promoted` on success or rolling back to `Cold` on
   failure so `prefer_fexc` never leaks across SMC/OS page reuse. Lock-free readers treat `prefer_fexc` as active iff
   `entry.epoch == store_epoch` and (`current_gen == expected_gen` in `{Warm, TurnoverPending, Claimed, Promoted}` or
   `current_gen + 1 == expected_gen` in `{Claimed, Promoted}`).
+
+### Stage 2 lean multiblock Variant C (opt-in)
+
+`debug.translation.multiblock = "variant-c"` (default `"off"`; requires `promotion = "hot-page"`, `tier0 = true`,
+`promotion_hot_threshold > 0`, and `promotion_region_threshold > 0`, default `20`) compiles persistently hot single-page
+64-bit CFGs (including SSE/AVX) directly into the unified code store with zero `SLOTTED`/`DETACHED` machinery and zero
+double-turnover. All fast paths (`shared_fast`, `miss_fast`, `guard_miss_fast`, `link_fast`, `sys_fast`) remain
+untouched when `multiblock = "off"`.
+
+- **ABI (`MODE = 68`, `NFXOBJ` v6):** `code_object::Header` (128 B unchanged) adds `SETTING_REGION = 16`,
+  `stops_offset: u32`, `stops_count: u32`, and `span_lo: u16` (lowest covered guest page offset,
+  `guest_bytes == span_hi - span_lo`), naming a sorted table of 8-byte `RegionStop { native_offset, guest_offset }`
+  records. `cache::Block` (size and 16 B alignment unchanged) adds `Block::REGION = 1 << 29` (`RELOCATABLE = 0`
+  mandatory), reuses `_pad_spec` as `(span_lo: u16, region_stops: u16)`, and stores `[RegionStop]` in `extra`
+  immediately after `Site[]` (mutually exclusive with `Reloc[]`).
+- **Qualification & single turnover (`HOT_PAGE_STATE_REGION = 5`):** reuses `HOT_PAGE_STATE_TURNOVER_PENDING` with no
+  extra pending state. `TIER0` samples advance `Cold -> Warm (K_warm = 12) -> TurnoverPending (K_hot = 20, fallback at
+  K_hot + F)` and commit `Claimed -> HOT_PAGE_STATE_REGION` directly on the single page turnover. Non-`TIER0`,
+  non-`REGION` `fexc` samples count in both `Cold` and `Warm` (covering pure-`fexc` FP/SIMD pages and mixed
+  `TIER0`/`fexc` pages) toward `K_region = 20 -> TurnoverPending` (fallback at `K_region + F`), also committing
+  `Claimed -> HOT_PAGE_STATE_REGION`. Once in `HOT_PAGE_STATE_REGION`, neither `TIER0` nor `fexc` samples re-trigger
+  turnover (even if a cold entry falls back to single-block `fexc`). `page_prefers_region(gpa0, gen)` is active in
+  `HOT_PAGE_STATE_REGION` (and `Claimed` during publish-before-bump), while `page_prefers_fexc` remains active across
+  `{Warm, TurnoverPending, Claimed, Promoted, Region}`.
+- **Template bypass & direct host RAM snapshot:** when `page_prefers_region(s.fetch[0], fetch_gen[0])` is true,
+  `reused()` skips `template_filtered`, `try_tier0`, and `pooled`, and `shared_fast()` declines so single-block `fexc`
+  templates never suppress region compilation. On a 64-bit non-step `REQUEST_TRANSLATE` miss on a region-preferred page,
+  the resident sets the 1-word `State::region_request = 1` (keeping `STAGING_VA` host-to-resident write-only, with no
+  4 KiB guest memcpy); the host reads the 4 KiB page directly from `Area::ram` at `s.fetch[0]` and falls back cleanly to
+  ordinary single-block `fexc` on compiler decline, spill, or unexpected release admission refusal.
+- **Variant C (+ SSE/AVX) CFG compiler (`tools/fexc/fexc.cpp` `DiscoverRegion` & FEX `6f5b5c2`):** discovers reducible
+  single-page `[0, 4096)` CFGs within budgets of `<= 16` blocks, `<= 128` instructions, and `<= 4` merged external
+  literal exits (`CALL` exits never merge), requiring at least one closed loop or internal taken edge plus join. Admits
+  integer plus standard SSE/SSE2/SSSE3/SSE4/AVX/AVX2/FMA scalar/vector ops (cutting `x87`, `MMX`, `mmreg`, gathers,
+  `XSAVE`/`XRSTOR`, `LOCK`/RMW, `REP`/strings, helper `DIV`/`IDIV`, `SYSTEM`, CPL-0 inline self-exits, `CALL +0`
+  fallthrough, and any host breakpoint/limit/fence on the page). Multiple `RET`/computed exits share one
+  `RELOC_DISPATCH_BRANCH` (`b .`) tail word (each exit loads its target RIP into `x0` and branches there). Finalized
+  blocks are emitted in hot-trace / fallthrough-chain order (entry first, in-cycle chains contiguous, cold blocks last),
+  with a `loop_core` fallback when cold post-loop tails exceed stop-bound, spill, byte, or literal-exit budgets.
+  `FexcCarried` alignment propagation runs forward-only across non-stop forward edges and clears at every `RegionStop`
+  and backward branch (`JIT.cpp`). Every region emits an unconditional `+4` entry `NOP` and a `NOP` at each canonical
+  `RegionStop` header, with `FLAG_ALL` pinned on canonical stops in `RedundantFlagCalculationElimination`, `FoldBranch`
+  forbidden into canonical stops, and `OptimizeParity` iterated to fixed point across the CFG.
+- **Mandatory release admission & debug `iced-x86` cross-check (`crates/host/src/admission.rs`, `structure.rs`):**
+  `verify_region()` runs unconditionally in release builds (independent of `--code-shape`) and enforces:
+  `0 <= span_lo <= (rip & 4095) < hi <= 4096`, `guest_bytes == hi - span_lo`, `spill_bytes == 0`, `RELOCATABLE == 0`,
+  `stops_count > 0`; `RegionStop` exclusion from `+0`/`+4`/exits/`svc`/`dispatch`/stubs/FMA/interior sealed moves and
+  access-site instructions; reachability and 3-color DFS acyclicity after cutting at `RegionStop`s and external sinks;
+  DP longest-path `<= 256` retired native words from every reachable interruptible word (including inside probes via
+  their return offset) to a stop or sink; `NZCV_SAVED`/`NZCV_PSTATE`/`cf_inverted` proof across all paths to sites,
+  stubs, and computed exits; two-hop elided-`jmp` literal exits restricted strictly to unconditional direct `jmp`
+  (`0xeb`/`0xe9`) targeting the literal exit; and `ProbeBranch`-safe alignment checks (`aligned()` clears alignment masks
+  at `RegionStop`s and actual backward branches `Insn::B | Insn::Cond` without wiping on `Insn::ProbeBranch` return
+  edges). Debug/test builds and `--code-shape` additionally run an independent `iced-x86` decode over `snapshot[lo..hi]`
+  verifying instruction boundaries and CFG edge fidelity.
+- **Resident execution, inclusive span, bounded stops & guards (`crates/runtime/src/cache.rs`, `cache_s1.rs`,
+  `execution.rs`):** `REGION` blocks place unsplit (`hot_size = 0`) with single-page `guard_lead` (`crosses = false`).
+  All span consumers (`limited`, `debug_refuses`, `lin_keys`, `l1_filter_mark`, `check_l1_lists`, `check_invlpg`,
+  `direct_limits_held`, `forward`, `check_links`, `region_evidence`) use inclusive `(first, last)` `block_span`
+  (`last = first + guest_bytes - 1`, preventing wrap on the top canonical page). Private tail copies preserve
+  `TAIL_FLAG | REGION` and `span_lo` (reading `RegionStop[]` through epoch-checked `tail_origin`); `cache::tail` arms
+  every `RegionStop.native_offset` with `STOP_WORD`, and `doorbell`/`stopped` recognize `region_stop_boundary` to bank
+  canonical architectural state (`cf_inverted = true`). Fault, MMIO, step, and diagnostic paths resolve RIPs via
+  page-base `guest_rip_at(b, guest_offset)` (`(rip & !0xfff) + guest_offset` when `REGION` is set). `find_from`,
+  `sys_commit`, and `try_enter` step once rather than entering `SLOTTED | REGION` blocks under `RFLAGS.RF` or an
+  `MOV SS`/`STI` shadow, and `aborted_slow`/`step_fp_site`/`step_taken` exclude `REGION` origins from first-site `RF`
+  ownership.
 
 ### Promotion design constraints
 

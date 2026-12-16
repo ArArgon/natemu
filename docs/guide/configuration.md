@@ -406,10 +406,16 @@ These keys live under `[debug.translation]`, `[debug.run]`, and `[debug.profile]
 | Key | Type & values | Default | Meaning |
 | --- | --- | --- | --- |
 | `debug.translation.tier0` | `bool` | `false` | Enable synchronous EL1 Tier-0 compilation on miss (falls back to `fexc`) |
-| `debug.translation.promotion` | `"off"`, `"slot"`, `"identical"`, `"fexc"` | `"off"` | Tier-0 promotion mode (`"slot"`, `"identical"`, and `"fexc"` require `debug.translation.tier0 = true`) |
+| `debug.translation.promotion` | `"off"`, `"slot"`, `"identical"`, `"fexc"`, `"hot-page"` | `"off"` | Tier-0 promotion mode (enabled modes require `debug.translation.tier0 = true`) |
 | `debug.translation.promotion_threshold` | `unsigned` (> 0) | `8` | Positive samples per `SLOTTED` Tier-0 owner before promotion nomination (16 ms at 500 Hz) |
 | `debug.translation.promotion_budget_bytes` | `unsigned` (> 0) | `4194304` (4 MiB) | Per-store-epoch byte budget for detached promotion bodies and metadata |
 | `debug.translation.promotion_force_rip` | `unsigned` (optional) | unset | Guest RIP forced to nominate on execution at that RIP (directed tests) |
+| `debug.translation.promotion_interval_us` | `unsigned` (optional) | unset (`10000` for `hot-page`, `2000` for `identical`/`fexc`) | Non-profile promotion bell interval in microseconds |
+| `debug.translation.promotion_warm_threshold` | `unsigned` (> 0) | `12` | `TIER0` samples on a 4 KiB page before marking it `Warm` (`prefer_fexc` on new misses) |
+| `debug.translation.promotion_hot_threshold` | `unsigned` | `20` | `TIER0` samples on a 4 KiB page before queuing deferred page turnover (`0` = `Warm`-only) |
+| `debug.translation.promotion_fallback_samples` | `unsigned` | `2` | Extra samples past the turnover threshold before forcing a bounded fallback stop |
+| `debug.translation.multiblock` | `"off"`, `"variant-c"` | `"off"` | Stage 2 single-page multiblock mode (`"variant-c"` requires `promotion = "hot-page"` and positive hot/region thresholds) |
+| `debug.translation.promotion_region_threshold` | `unsigned` | `20` | `fexc` samples on a 4 KiB page before queuing Stage 2 region turnover |
 | `debug.run.counters` | `bool` | `false` | Print per-vCPU `natemu-fp-traps`, `natemu-system-counts`, `natemu-unified` JSON, and `natemu-promotion` JSON on stderr at exit |
 | `debug.profile.name` | `path` (optional) | unset | Write `NAME.samples` and `NAME.objects` (`profile`-feature resident builds) |
 | `debug.profile.interval_us` | `unsigned` (optional) | unset (`250`) | Sampler bell interval in microseconds |
@@ -424,8 +430,10 @@ omitted from `K1` stats JSON when all zero).
 
 `debug.profile.name` writes `Sample` format version 3 (`48`-byte records) into `NAME.samples`, adding explicit `block_id`,
 `code_class` (`unknown`, `tier0`, `fexc`, `pic`, `split`, `step`, `tail`), `detached` status, and full 64-bit
-`store_epoch` alongside the v1/v2 fields. When Tier-0 promotion (`"identical"` or `"fexc"`) runs without `--profile`,
-the host rings the shared sample bell at `500 Hz` (`2,000 us`) without writing `PCID_STUDY` or `NAME.samples`/`NAME.objects`.
+`store_epoch` alongside the v1/v2 fields. When Tier-0 promotion (`"hot-page"`, `"identical"`, or `"fexc"`) runs without
+`--profile`, the host rings the shared sample bell at `100 Hz` (`10,000 us` default for `"hot-page"`) or `500 Hz`
+(`2,000 us` default for `"identical"`/`"fexc"`, overridden by `promotion_interval_us`) without writing `PCID_STUDY` or
+`NAME.samples`/`NAME.objects`.
 
 ## Overriding with `--set`
 
