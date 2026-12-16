@@ -1,7 +1,7 @@
 """Self-test of tools/fexc/replay.py's only_moves (32-bit code's one guest-RIP move form) on synthetic replies, with a
 non-zero shift: OLD's two-word move against NEW's three-word twin, a cbz over the move. The real streams' self-check
-(fexc-replay-order) compares a compiler with itself, where every shift is 0. And of without_pc_table (lazy-exceptions A0:
-a version-4 reply rewritten without its PC table only when the table is the tail's RIP stream)."""
+(fexc-replay-order) compares a compiler with itself, where every shift is 0. Also tests without_pc_table
+(lazy-exceptions A0: version 4 -> 5) and with_v6_version (Stage 2 Variant C: 64-bit non-region version 5 -> 6)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import importlib.util, struct, unittest
 
@@ -102,6 +102,58 @@ class WithoutPcTable(unittest.TestCase):
         for other in (versioned(OLD, 4, (4, 0)), versioned(OLD, 4, (8, 1)), versioned(OLD, 5), versioned(OLD, 3, (4, 1))):
             self.assertEqual(r.without_pc_table(other), other)
         self.assertNotEqual(r.without_pc_table(versioned(OLD, 4, (4, 0))), versioned(OLD, 5))
+
+
+def v6_reply(version, bitness=64, *, stops_offset=0, stops_count=0, span_lo=0, settings=0, patch_obj=None, patch_head=None):
+    """A 64-bit (by default) version-5/6 reply without a PC table, for testing `with_v6_version`."""
+    base = bytearray(versioned(OLD, version))
+    at = 20 + struct.unpack_from('<I', base, 4)[0]
+    struct.pack_into('<I', base, at + 20, bitness)
+    struct.pack_into('<II', base, at + 72, stops_offset, stops_count)
+    base[at + 111] = settings
+    struct.pack_into('<H', base, at + 122, span_lo)
+    if patch_obj is not None:
+        off, val = patch_obj
+        struct.pack_into('<I', base, at + off, val)
+    if patch_head is not None:
+        off, val = patch_head
+        struct.pack_into('<I', base, off, val)
+    return bytes(base)
+
+
+class WithV6Version(unittest.TestCase):
+    def test_v5_to_v6_64bit_non_region_is_normalized(self):
+        v5, v6 = v6_reply(5), v6_reply(6)
+        self.assertNotEqual(v5, v6)
+        self.assertEqual(r.with_v6_version(v5, v6), v6)
+
+    def test_non_version_or_region_diffs_are_rejected(self):
+        v5, v6 = v6_reply(5), v6_reply(6)
+        cases = [
+            ('non-version header word (+32 guest_bytes)', v5, v6_reply(6, patch_obj=(32, 99))),
+            ('non-version header word (+112 feature_bits)', v5, v6_reply(6, patch_obj=(112, 1))),
+            ('code word differs', v5, v6_reply(6, patch_obj=(128 + 4, 0xdeadbeef))),
+            ('head args_read differs', v5, v6_reply(6, patch_head=(16, 1))),
+            ('NEW stops_offset nonzero', v5, v6_reply(6, stops_offset=128)),
+            ('NEW stops_count nonzero', v5, v6_reply(6, stops_count=1)),
+            ('NEW span_lo nonzero', v5, v6_reply(6, span_lo=16)),
+            ('NEW SETTING_REGION set', v5, v6_reply(6, settings=r.SETTING_REGION)),
+            ('OLD stops_offset nonzero', v6_reply(5, stops_offset=128), v6_reply(6, stops_offset=128)),
+            ('OLD stops_count nonzero', v6_reply(5, stops_count=1), v6_reply(6, stops_count=1)),
+            ('OLD span_lo nonzero', v6_reply(5, span_lo=16), v6_reply(6, span_lo=16)),
+            ('OLD SETTING_REGION set', v6_reply(5, settings=r.SETTING_REGION), v6_reply(6, settings=r.SETTING_REGION)),
+            ('32-bit bitness', v6_reply(5, bitness=32), v6_reply(6, bitness=32)),
+            ('OLD version 4', v6_reply(4), v6),
+            ('NEW version 7', v5, v6_reply(7)),
+        ]
+        for label, old, new in cases:
+            with self.subTest(label):
+                res = r.with_v6_version(old, new)
+                self.assertEqual(res, old)
+                self.assertNotEqual(res, new)
+        # Same-version replies are returned unchanged.
+        self.assertEqual(r.with_v6_version(v5, v5), v5)
+        self.assertEqual(r.with_v6_version(v6, v6), v6)
 
 
 if __name__ == '__main__':

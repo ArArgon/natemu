@@ -276,6 +276,37 @@ def without_pc_table(reply):
     return bytes(head) + bytes(new)
 
 
+SETTING_REGION = 16   # crates/abi code_object::SETTING_REGION
+
+
+def with_v6_version(old, new):
+    """Stage 2 Variant C regions (object version 6): an intended version bump of 64-bit objects, bounded here.
+    Rewrites OLD's 64-bit header word +8 from 5 to 6 only when OLD is version 5, NEW is version 6, both are 64-bit,
+    both have zero region fields (`stops_offset`, `stops_count`, `span_lo`, and `settings & SETTING_REGION`), and
+    every other byte of the reply (head, JSON, header, code, sites, relocations) is identical. Any other reply is
+    returned unchanged, so any real difference is still reported."""
+    u32 = lambda b, o: struct.unpack_from('<I', b, o)[0]
+    u16 = lambda b, o: struct.unpack_from('<H', b, o)[0]
+    if len(old) < 20 or len(old) != len(new) or u32(old, 0) != 0 or old[:20] != new[:20]:
+        return old
+    at = 20 + u32(old, 4)
+    if old[20:at] != new[20:at]:
+        return old
+    oo, on = old[at:], new[at:]
+    if len(oo) < 128 or oo[:8] != MAGIC or on[:8] != MAGIC or len(oo) != u32(old, 8):
+        return old
+    if u32(oo, 8) != 5 or u32(on, 8) != 6 or u32(oo, 20) != 64 or u32(on, 20) != 64:
+        return old
+    if (u32(oo, 72) or u32(oo, 76) or u16(oo, 122) or oo[111] & SETTING_REGION or
+            u32(on, 72) or u32(on, 76) or u16(on, 122) or on[111] & SETTING_REGION):
+        return old
+    if oo[:8] != on[:8] or oo[12:] != on[12:]:
+        return old
+    out = bytearray(old)
+    struct.pack_into('<I', out, at + 8, 6)
+    return bytes(out)
+
+
 def parse(reply):
     """A reply's parts (fexc.cpp --serve): its 20-byte head, JSON, object header, code and the site, PC and relocation
     tables as records; None for a reply with no object."""
@@ -977,7 +1008,7 @@ def main():
     stream = a.stream or record(a)
     old, new = serve(a.old), serve(a.fexc)
     old32 = serve(a.old32) if a.old32 else None
-    n = differ = n32 = probes = movs = stos = stos_uncaught = gathers = strings = str_mmio = str_mmio_uncaught = inline_sys = inline_sys_uncaught = 0
+    n = differ = n32 = v6_version = probes = movs = stos = stos_uncaught = gathers = strings = str_mmio = str_mmio_uncaught = inline_sys = inline_sys_uncaught = 0
     same32 = moves32 = differ32 = uncaught = 0
     size32 = [0, 0]   # the 32-bit replies' code bytes, OLD32's and NEW's
     code_size = lambda r: (lambda p: len(p[3]) if p else 0)(parse(r))
@@ -1006,6 +1037,11 @@ def main():
                             if uncaught <= 5: print(f'request {n} (32-bit): mutations {missed} not reported')
                 continue
             ro, rn = without_pc_table(answer(old, rec)), answer(new, rec)
+            if ro != rn:
+                ro_v6 = with_v6_version(ro, rn)
+                if ro_v6 != ro:
+                    v6_version += 1
+                    ro = ro_v6
             if ro != rn and b'--bulk\0' in args and only_bulk_movs(ro, rn, lambda: answer(new, with_arg(rec, b'--no-bulk-movs\0'))) is None:
                 movs += 1
                 continue
@@ -1060,6 +1096,7 @@ def main():
         if p: p.stdin.close(); p.wait()
     same = os.path.realpath(a.old) == os.path.realpath(a.fexc)
     print(f'replay: {n} requests ({stream.stat().st_size >> 20} MiB), {differ} differences' +
+          (f'; {v6_version} normalized for object version 5->6 (with_v6_version)' if v6_version else '') +
           (f'; {probes} more replies differ only by split stubs that probe (M2 task 4: only_probes)' if probes else '') +
           (f'; {movs} more differ only by bulk REP MOVS (only_bulk_movs, only_bulk_read)' if movs else '') +
           (f'; {stos} more differ only by 64B bulk REP STOS (only_bulk_stos, {stos_uncaught} uncaught mutations)' if stos else '') +
