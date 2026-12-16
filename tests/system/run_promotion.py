@@ -1926,6 +1926,347 @@ def _run_region_rf_breakpoint(a, host, runtime):
     return problems
 
 
+def _run_region_b1_exits_and_rmw(a, host, runtime):
+    """Track B1 end-to-end VM test (Part 1):
+    - `>4` external literal exits (4 hot `svc #LINK` + 2 cold `dispatch_exit` + doorbell preemption),
+    - Plain non-LOCK memory RMW (`add qword [rsi], rax`) hitting RO `#PF` with live incoming `CF=1` (`NZCV_SAVED`
+      verified via stacked RFLAGS in `#PF` handler) AND 4 KiB page-crossing `SPLIT` RMW carrying `CF=1` into `adc`."""
+    hot_exits_pa = 0x2a0000
+    hot_rmw_pa = 0x2a1000
+    stubs_pa = 0x2a4000
+    idt_pa = 0x2b1000
+    pf_pa = 0x2b2000
+    state_pa = 0x2b3000
+    kstack_pa = 0x2b4000
+    idtr_pa = 0x2b5000
+    gdt_pa = 0x2b6000
+    gdtr_pa = 0x2b6100
+    rw_pa = 0x2b7000
+    split_pa = 0x2b8000  # 2 contiguous pages: 0x2b8000 + 0x2b9000
+    ro_va = 0x1_0000_1000
+
+    # 6 external stub targets at stubs_pa + i*0x40
+    tags = (1, 10, 100, 1000, 10000, 100000)
+    stubs_buf = bytearray(b'\x90' * (6 * 0x40))
+    for i, tag in enumerate(tags):
+        sb = P.asm(f"""org {stubs_pa + i * 0x40:#x}
+    add r10, {tag}
+    jmp r14
+""")
+        assert len(sb) <= 0x40
+        stubs_buf[i * 0x40:i * 0x40 + len(sb)] = sb
+
+    hot_exits_bytes = P.asm(f"""org {hot_exits_pa:#x}
+.loop:
+    inc r8
+    cmp rcx, 1
+    jne .next
+    cmp rbx, 1
+    je {stubs_pa + 0x00:#x}
+    cmp rbx, 2
+    je {stubs_pa + 0x40:#x}
+    cmp rbx, 3
+    je {stubs_pa + 0x80:#x}
+    cmp rbx, 4
+    je {stubs_pa + 0xc0:#x}
+    cmp rbx, 5
+    je {stubs_pa + 0x100:#x}
+    cmp rbx, 6
+    je {stubs_pa + 0x140:#x}
+.next:
+    dec rcx
+    jnz .loop
+    jmp r14
+""")
+    assert len(hot_exits_bytes) <= 0x1000
+
+    hot_rmw_bytes = P.asm(f"""org {hot_rmw_pa:#x}
+.loop:
+    cmp rdx, 1
+    add qword [rsi], rax
+    adc r11, 0
+    dec rcx
+    jnz .loop
+    jmp r14
+""")
+    assert len(hot_rmw_bytes) <= 0x1000
+    assert hot_rmw_bytes.count(b'\x48\x01\x06') == 1
+    rmw_rip = hot_rmw_pa + hot_rmw_bytes.index(b'\x48\x01\x06')
+
+    # #PF handler (vector 14: [rsp]=err, [rsp+8]=RIP, [rsp+16]=CS, [rsp+24]=RFLAGS).
+    # Records RIP, CR2, stacked RFLAGS.CF (bit 0), count, then switches RSI to writable `rw_pa` and resumes.
+    pf_bytes = P.asm(f"""org {pf_pa:#x}
+    push rax
+    mov rax, [rsp + 16]
+    mov [{state_pa:#x}], rax
+    mov rax, cr2
+    mov [{state_pa + 8:#x}], rax
+    mov rax, [rsp + 32]
+    and eax, 1
+    mov [{state_pa + 16:#x}], rax
+    inc qword [{state_pa + 24:#x}]
+    mov rsi, {rw_pa:#x}
+    pop rax
+    add rsp, 8
+    iretq
+""")
+    idt = bytearray(0x1000)
+    idt[14 * 16:14 * 16 + 16] = _make_idt_gate64(pf_pa)
+    idtr_mem = (0xfff).to_bytes(2, 'little') + idt_pa.to_bytes(8, 'little')
+    gdt_mem, gdtr_mem = _make_gdt64(gdt_pa)
+
+    p1_iters = 25_000_000
+    rmw_qual_iters = 15_000_000
+    code_va = P.SYS_CODE(0)
+    main_bytes = P.asm(f"""org {code_va:#x}
+    mov rsp, {kstack_pa + 0x1000:#x}
+    lgdt [{gdtr_pa:#x}]
+    lidt [{idtr_pa:#x}]
+    xor r8d, r8d
+    xor r10d, r10d
+    xor r11d, r11d
+
+    ; Part A1: qualify hot_exits_pa (>4 literal exits) under host doorbells.
+    xor ebx, ebx
+    mov rcx, {p1_iters}
+    lea r14, [rel .a2]
+    mov rax, {hot_exits_pa:#x}
+    jmp rax
+.a2:
+    ; Part A2: exercise all 6 external literal exits (4 hot svc #LINK + 2 cold dispatch_exit).
+    mov rbx, 1
+.a2_loop:
+    mov rcx, 10
+    lea r14, [rel .a2_next]
+    mov rax, {hot_exits_pa:#x}
+    jmp rax
+.a2_next:
+    inc rbx
+    cmp rbx, 6
+    jbe .a2_loop
+
+    ; Part B1: qualify hot_rmw_pa (plain non-LOCK RMW) on writable rw_pa.
+    xor edx, edx
+    mov eax, 1
+    mov rsi, {rw_pa:#x}
+    mov rcx, {rmw_qual_iters}
+    lea r14, [rel .b2]
+    mov rbp, {hot_rmw_pa:#x}
+    jmp rbp
+.b2:
+    ; Part B2: RO #PF on `add [rsi], rax` with live incoming CF=1 (`cmp rdx, 1`, rdx=0).
+    xor edx, edx
+    mov eax, 1
+    mov rsi, {ro_va:#x}
+    mov rcx, 5
+    lea r14, [rel .b3]
+    mov rbp, {hot_rmw_pa:#x}
+    jmp rbp
+.b3:
+    ; Part B3: 4 KiB page-crossing SPLIT RMW at split_pa + 0xffc (starts at -2, adds 1 four times -> wraps to 2, CF=1 once).
+    xor edx, edx
+    mov eax, 1
+    mov rsi, {split_pa + 0xffc:#x}
+    mov rcx, 4
+    lea r14, [rel .done]
+    mov rbp, {hot_rmw_pa:#x}
+    jmp rbp
+.done:
+    mov r9, [{rw_pa:#x}]
+    mov r12, [{split_pa + 0xffc:#x}]
+    mov r13, [{state_pa:#x}]
+    mov r14, [{state_pa + 8:#x}]
+    mov r15, [{state_pa + 16:#x}]
+    mov rbx, [{state_pa + 24:#x}]
+    cli
+    hlt
+""")
+    halt_rip = code_va + len(main_bytes)
+    split_init = bytearray(0x2000)
+    split_init[0xffc:0x1004] = (0xffff_ffff_ffff_fffe).to_bytes(8, 'little')
+    ro_leaf = rw_pa | (P.LEAF & ~P.RW)
+    bodies = [
+        {'addr': f'{code_va:#x}', 'code': main_bytes.hex()},
+        {'addr': f'{hot_exits_pa:#x}', 'code': hot_exits_bytes.hex()},
+        {'addr': f'{hot_rmw_pa:#x}', 'code': hot_rmw_bytes.hex()},
+        {'addr': f'{stubs_pa:#x}', 'code': bytes(stubs_buf).hex()},
+        {'addr': f'{pf_pa:#x}', 'code': pf_bytes.hex()},
+    ]
+    mem = _sys_tables_all(1, {}, hi_overrides={ro_va: ro_leaf}) + [
+        {'addr': f'{idt_pa:#x}', 'data': bytes(idt).hex(), 'capture': False},
+        {'addr': f'{idtr_pa:#x}', 'data': idtr_mem.hex(), 'capture': False},
+        {'addr': f'{gdt_pa:#x}', 'data': gdt_mem.hex(), 'capture': False},
+        {'addr': f'{gdtr_pa:#x}', 'data': gdtr_mem.hex(), 'capture': False},
+        {'addr': f'{split_pa:#x}', 'data': bytes(split_init).hex(), 'capture': False},
+        dict(P.zero(rw_pa, 0x1000), capture=False),
+        dict(P.zero(state_pa, 0x1000), capture=False),
+        dict(P.zero(kstack_pa, 0x1000), capture=False),
+    ]
+    c0 = {**P.cpu(0, code_va), 'cpl': 0, 'rflags': '0x2', 'cr3': P.SYS_T(0, 0)}
+    rc, out, err = s3.driver(
+        host, runtime, a.fexc, _machine_desc(bodies, mem, [c0]), a.out / 'region-b1-exits-and-rmw',
+        ['--compile-deadline-ms', '30000', '--kick-vcpu', '0', '--kicks', '128', '--kick-every-us', '150'],
+        timeout=60, shape=True, launch=a.launch,
+    )
+    if rc != 0 or not out:
+        return [f'region-b1-exits-and-rmw exit {rc}: {err.strip()[-500:]}']
+    c = out['cpus'][0]
+    problems = []
+    if c['stop'] != 'resident' or 'halted' not in c.get('reason', '') or smp.num(c['rip']) != halt_rip:
+        return [f"region-b1-exits-and-rmw stopped {c['stop']} {c['reason']} at {c['rip']} (want {halt_rip:#x})"]
+    g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
+    want_r8 = p1_iters + 6 * 10
+    want_r10 = sum(tags)
+    want_r9 = rmw_qual_iters + 5
+    if g['r8'] != want_r8 or g['r10'] != want_r10:
+        problems.append(f">4 exits mismatch r8={g['r8']} (want {want_r8}) r10={g['r10']} (want {want_r10})")
+    if g['r9'] != want_r9 or g['r12'] != 2 or g['r11'] != 1:
+        problems.append(f"RMW/SPLIT mismatch rw={g['r9']} (want {want_r9}) split={g['r12']:#x} (want 2) carry_cnt={g['r11']} (want 1)")
+    if g['r13'] != rmw_rip or g['r14'] != ro_va or g['r15'] != 1 or g['rbx'] != 1:
+        problems.append(
+            f"RMW RO #PF mismatch rip={g['r13']:#x} (want {rmw_rip:#x}) cr2={g['r14']:#x} (want {ro_va:#x}) "
+            f"saved_cf={g['r15']} (want 1) pf_cnt={g['rbx']} (want 1)"
+        )
+    stats = c['stats']
+    k1 = stats['k1']
+    kicks = c.get('kicks') or {}
+    if stats.get('region_compiles', 0) < 2 or stats.get('region_admission_failures', 0) != 0:
+        problems.append(f"expected region_compiles >= 2 and region_admission_failures == 0: stats={stats}")
+    if kicks.get('stops', 0) < 1 or kicks.get('stops_exit', 0) < 1:
+        problems.append(f"expected doorbell preemption stop inside REGION (stops_exit >= 1): kicks={kicks}")
+    if k1.get('block_at_oracle_mismatches', 0) != 0:
+        problems.append(f"oracle_mismatches={k1.get('block_at_oracle_mismatches')}")
+    if c.get('links_check') != 'ok' or 'check_links ok' not in err:
+        problems.append(f"links_check={c.get('links_check')} stderr_ok={'check_links ok' in err}")
+    return problems
+
+
+def _run_region_b1_irred_and_split(a, host, runtime):
+    """Track B1 end-to-end VM test (Part 2):
+    - Irreducible 2-entry loop entered through BOTH cycle headers,
+    - Oversized single-block loop (>256 native words, 3x inline `pcmpistri`) split mid-block with doorbell preemption."""
+    hot_irred_pa = 0x2a2000
+    hot_split_pa = 0x2a3000
+    data_pa = 0x2b0000
+    kstack_pa = 0x2b4000
+
+    hot_irred_bytes = P.asm(f"""org {hot_irred_pa:#x}
+    test edi, 1
+    jnz .b2
+.b1:
+    inc r8
+    add r9, 3
+    dec rcx
+    jz .done
+.b2:
+    inc r8
+    add r9, 5
+    dec rcx
+    jnz .b1
+.done:
+    jmp r14
+""")
+    assert len(hot_irred_bytes) <= 0x1000
+
+    hot_split_bytes = P.asm(f"""org {hot_split_pa:#x}
+.loop:
+    pcmpistri xmm0, xmm1, 0
+    add r10, rcx
+    pcmpistri xmm0, xmm1, 0
+    add r10, rcx
+    pcmpistri xmm0, xmm1, 0
+    add r10, rcx
+    dec rbx
+    jnz .loop
+    jmp r14
+""")
+    assert len(hot_split_bytes) <= 0x1000
+
+    irred_p1 = 20_000_000
+    irred_p2 = 10_001
+    split_iters = 200_000
+    code_va = P.SYS_CODE(0)
+    main_bytes = P.asm(f"""org {code_va:#x}
+    mov rsp, {kstack_pa + 0x1000:#x}
+    ; Enable SSE (CR0.MP=1, EM=0, TS=0; CR4.OSFXSR|OSXMMEXCPT).
+    mov rax, cr0
+    or rax, 2
+    and rax, ~0xc
+    mov cr0, rax
+    mov rax, cr4
+    or rax, 0x600
+    mov cr4, rax
+    xor r8d, r8d
+    xor r9d, r9d
+    xor r10d, r10d
+
+    ; Part A: irreducible 2-entry loop entered via .b1 (edi=0), then via .b2 (edi=1).
+    xor edi, edi
+    mov rcx, {irred_p1}
+    lea r14, [rel .a2]
+    mov rax, {hot_irred_pa:#x}
+    jmp rax
+.a2:
+    mov edi, 1
+    mov rcx, {irred_p2}
+    lea r14, [rel .b1]
+    mov rax, {hot_irred_pa:#x}
+    jmp rax
+.b1:
+    ; Part B: >256w single-block loop split mid-block (`pcmpistri xmm0, xmm1, 0` returns ecx=6 each time).
+    movdqu xmm0, [{data_pa:#x}]
+    movdqu xmm1, [{data_pa + 16:#x}]
+    mov rbx, {split_iters}
+    lea r14, [rel .done]
+    mov rax, {hot_split_pa:#x}
+    jmp rax
+.done:
+    cli
+    hlt
+""")
+    halt_rip = code_va + len(main_bytes)
+    # xmm0 = "B\0..." (matches byte 'B'); xmm1 = "AAAAAAB\0..." ('B' at index 6 -> pcmpistri imm8=0 sets rcx=6).
+    data_init = b'B\x00' + b'\x00' * 14 + b'AAAAAAB\x00' + b'\x00' * 8 + bytes(0x1000 - 32)
+    bodies = [
+        {'addr': f'{code_va:#x}', 'code': main_bytes.hex()},
+        {'addr': f'{hot_irred_pa:#x}', 'code': hot_irred_bytes.hex()},
+        {'addr': f'{hot_split_pa:#x}', 'code': hot_split_bytes.hex()},
+    ]
+    mem = _sys_tables_all(1, {}) + [
+        {'addr': f'{data_pa:#x}', 'data': data_init.hex(), 'capture': False},
+        dict(P.zero(kstack_pa, 0x1000), capture=False),
+    ]
+    c0 = {**P.cpu(0, code_va), 'cpl': 0, 'rflags': '0x2', 'cr3': P.SYS_T(0, 0)}
+    rc, out, err = s3.driver(
+        host, runtime, a.fexc, _machine_desc(bodies, mem, [c0]), a.out / 'region-b1-irred-and-split',
+        ['--compile-deadline-ms', '30000', '--kick-vcpu', '0', '--kicks', '128', '--kick-every-us', '150'],
+        timeout=60, shape=True, launch=a.launch,
+    )
+    if rc != 0 or not out:
+        return [f'region-b1-irred-and-split exit {rc}: {err.strip()[-500:]}']
+    c = out['cpus'][0]
+    problems = []
+    if c['stop'] != 'resident' or 'halted' not in c.get('reason', '') or smp.num(c['rip']) != halt_rip:
+        return [f"region-b1-irred-and-split stopped {c['stop']} {c['reason']} at {c['rip']} (want {halt_rip:#x})"]
+    g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
+    want_r8 = irred_p1 + irred_p2
+    want_r9 = (irred_p1 // 2) * (3 + 5) + ((irred_p2 + 1) // 2) * 5 + (irred_p2 // 2) * 3
+    want_r10 = split_iters * 3 * 6
+    if g['r8'] != want_r8 or g['r9'] != want_r9:
+        problems.append(f"irreducible loop mismatch r8={g['r8']} (want {want_r8}) r9={g['r9']} (want {want_r9})")
+    if g['r10'] != want_r10:
+        problems.append(f"mid-block split pcmpistri mismatch r10={g['r10']} (want {want_r10})")
+    stats = c['stats']
+    k1 = stats['k1']
+    if stats.get('region_compiles', 0) < 2 or stats.get('region_admission_failures', 0) != 0:
+        problems.append(f"expected region_compiles >= 2 and region_admission_failures == 0: stats={stats}")
+    if k1.get('block_at_oracle_mismatches', 0) != 0:
+        problems.append(f"oracle_mismatches={k1.get('block_at_oracle_mismatches')}")
+    if c.get('links_check') != 'ok' or 'check_links ok' not in err:
+        problems.append(f"links_check={c.get('links_check')} stderr_ok={'check_links ok' in err}")
+    return problems
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
@@ -1935,7 +2276,8 @@ def main():
                                        'neg-budget', 'neg-limits', 'l1-relink', 'profile-rt', 'pcid-on', 'pcid-off',
                                        'hot-page-loop', 'hot-page-smp-smc', 'hot-page-pic-forward',
                                        'region-hot-page-qual', 'region-loop-stop-fault',
-                                       'region-sse-avx', 'region-rf-breakpoint'), required=True)
+                                       'region-sse-avx', 'region-rf-breakpoint',
+                                       'region-b1-exits-and-rmw', 'region-b1-irred-and-split'), required=True)
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     host, runtime, lf = _runtime(a)
@@ -1967,6 +2309,10 @@ def main():
         problems = _run_region_sse_avx(a, host, runtime)
     elif a.case == 'region-rf-breakpoint':
         problems = _run_region_rf_breakpoint(a, host, runtime)
+    elif a.case == 'region-b1-exits-and-rmw':
+        problems = _run_region_b1_exits_and_rmw(a, host, runtime)
+    elif a.case == 'region-b1-irred-and-split':
+        problems = _run_region_b1_irred_and_split(a, host, runtime)
     else:
         problems = _run_runtime_variant(a, host, runtime, lf)
     print(f"promotion-{a.case}: {'ok' if not problems else problems}", flush=True)

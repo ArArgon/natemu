@@ -524,6 +524,9 @@ inline bool FexcRegionHasInternalEdge(uint64_t SrcPC, uint64_t TargetRIP, bool I
   return fexc_region_edges.count({SrcPC, TargetRIP, uint8_t(IsTaken ? 1 : 0)}) != 0;
 }
 inline FexcSetT<uint32_t> fexc_region_stop_guest_offs;
+inline bool fexc_region_limit_links = false;
+inline FexcSetT<uint64_t> fexc_region_link_targets;
+inline FexcSetT<uint64_t> fexc_region_link_calls;
 inline std::vector<uint8_t> fexc_region_stop_blocks;
 inline bool FexcIsCanonicalStop(uint32_t BlockID) {
   return fexc_region && BlockID < fexc_region_stop_blocks.size() && fexc_region_stop_blocks[BlockID] != 0;

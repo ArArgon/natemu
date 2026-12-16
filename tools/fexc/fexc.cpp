@@ -501,7 +501,7 @@ static void ResetGlobals() {
   fexc_x87_gated = false; fexc_wait_gated = false; fexc_cpl0 = false; fexc_tsc = false; fexc_bulk = false; fexc_no_bulk_movs = false; fexc_no_inline_gather = false; fexc_fp_trap_flags = false; fexc_string_svc = false; fexc_x87_fpcr = 0; fexc_x87.clear();
   fexc_simd_unmasked = 0; fexc_x87_unmasked = 0; fexc_x87_guess = 0; fexc_daz = false; fexc_ftz = false; fexc_no_afp = false; fexc_accurate = false; fexc_x87_waiting.clear(); fexc_x87_store.clear(); fexc_x87_m32.clear(); fexc_x87_length.clear(); fexc_x87_quiet.clear(); fexc_x87_int_pair.clear(); fexc_x87_fp.clear(); fexc_x87_hold.clear(); fexc_x87_hold_wanted = fexc_x87_held = fexc_x87_fp_seen = fexc_x87_hold_missing = fexc_x87_hold_all = false; fexc_simd_checked.clear(); fexc_simd_de_masked.clear(); fexc_x87_extra.clear(); FexcKeepList.clear();
   fexc_args_read = 0; Extent = 0; fexc_null_segments = 0; fexc_limited_segments = 0; fexc_x87_run = FEXC_RUN_CLOSED; fexc_probe_branches.clear();
-  fexc_region = false; fexc_region_cut = false; fexc_region_edges.clear(); fexc_region_stop_guest_offs.clear(); fexc_region_stop_blocks.clear(); fexc_region_stops.clear();
+  fexc_region = false; fexc_region_cut = false; fexc_region_edges.clear(); fexc_region_stop_guest_offs.clear(); fexc_region_limit_links = false; fexc_region_link_targets.clear(); fexc_region_link_calls.clear(); fexc_region_stop_blocks.clear(); fexc_region_stops.clear();
   fexc_request_arena.release();   // (after the clears above: every table on the arena is empty now)
 }
 
@@ -919,22 +919,10 @@ static RegionClassifiedInsn ClassifyRegionInsn(Frontend::Decoder* decoder, uint6
     out.cut_why = "string_svc";
     return out;
   }
-  // Cut LOCK and atomic/RMW operations.
+  // Cut LOCK and implicitly-atomic memory operations; plain (non-LOCK) memory RMWs stay inside Variant C regions.
   if ((f & DecodeFlags::FLAG_LOCK) != 0) { out.cut_why = "lock"; return out; }
   if (map == FEXC_MAP_PRIMARY && (op == 0x86 || op == 0x87) && is_mem) { out.cut_why = "rmw_lock"; return out; }
-  if (map == FEXC_MAP_TWO && (op == 0xB0 || op == 0xB1 || op == 0xC0 || op == 0xC1 || op == 0xC7)) { out.cut_why = "rmw_lock"; return out; }
-  const bool rmw_primary = map == FEXC_MAP_PRIMARY && is_mem && (
-    (op < 0x38 && (op & 7) < 2) ||
-    ((op == 0x80 || op == 0x81 || op == 0x83) && reg != 7) ||
-    (op == 0xC0 || op == 0xC1 || op == 0xD0 || op == 0xD1 || op == 0xD2 || op == 0xD3) ||
-    ((op == 0xF6 || op == 0xF7) && (reg == 2 || reg == 3)) ||
-    op == 0xFE ||
-    (op == 0xFF && reg <= 1));
-  const bool rmw_two = map == FEXC_MAP_TWO && is_mem && (
-    op == 0xA4 || op == 0xA5 || op == 0xAC || op == 0xAD ||
-    op == 0xAB || op == 0xB3 || op == 0xBB ||
-    (op == 0xBA && reg >= 5));
-  if (rmw_primary || rmw_two) { out.cut_why = "rmw"; return out; }
+  if (map == FEXC_MAP_TWO && (op == 0xB0 || op == 0xB1 || op == 0xC0 || op == 0xC1 || op == 0xC7) && is_mem) { out.cut_why = "rmw_lock"; return out; }
   // Cut string / REP operations.
   if (map == FEXC_MAP_PRIMARY && ((op >= 0xA4 && op <= 0xA7) || (op >= 0xAA && op <= 0xAF))) { out.cut_why = "rep_string"; return out; }
   // Cut helper-based 64-bit DIV / IDIV.
@@ -997,6 +985,9 @@ struct DiscoveredRegion {
   std::vector<Frontend::Decoder::RegionBlockDesc> blocks;
   std::vector<FexcRegionEdge> internal_edges;
   std::vector<uint32_t> initial_stop_offs;
+  bool limit_links = false;
+  std::vector<uint64_t> link_targets;
+  std::vector<uint64_t> link_calls;
 };
 
 static DiscoveredRegion DiscoverRegion(Frontend::Decoder* decoder, uint64_t rip, const uint8_t* page_bytes,
@@ -1055,12 +1046,13 @@ static DiscoveredRegion DiscoverRegion(Frontend::Decoder* decoder, uint64_t rip,
       for (size_t i = 0; i < N; ++i) if (blks[i].start == st) return int(i);
       return -1;
     };
-    std::vector<std::vector<uint8_t>> succs(N), preds(N);
+    std::vector<std::vector<uint8_t>> succs(N);
     uint8_t in_deg[kRegionMaxBlocks] {};
     std::vector<uint64_t> ext_targets;
     uint32_t call_exits = 0;
 
     for (size_t bi = 0; bi < N; ++bi) {
+      std::vector<uint8_t> taken_succs;
       for (const auto& e : blks[bi].outs) {
         if (e.is_computed) continue;
         if (e.is_call) {
@@ -1069,65 +1061,44 @@ static DiscoveredRegion DiscoverRegion(Frontend::Decoder* decoder, uint64_t rip,
         }
         int dst = (!e.is_cut && e.target_off != kRegionNoOff) ? find_start(e.target_off) : -1;
         if (dst >= 0) {
-          succs[bi].push_back(uint8_t(dst));
-          preds[dst].push_back(uint8_t(bi));
+          if (e.is_taken) {
+            taken_succs.push_back(uint8_t(dst));
+            er.internal_taken++;
+          } else {
+            succs[bi].push_back(uint8_t(dst));
+          }
           in_deg[dst]++;
-          if (e.is_taken) er.internal_taken++;
         } else {
           if (std::find(ext_targets.begin(), ext_targets.end(), e.target_rip) == ext_targets.end()) {
             ext_targets.push_back(e.target_rip);
           }
         }
       }
+      for (uint8_t dst : taken_succs) succs[bi].push_back(dst);
     }
     er.merged_literal_exits = uint32_t(ext_targets.size()) + call_exits;
 
-    // Bitmask dominators for N <= 16 blocks (block 0 is root).
-    uint16_t dom[kRegionMaxBlocks] {};
-    const uint16_t all_mask = uint16_t((1u << N) - 1u);
-    dom[0] = 1u;
-    for (size_t i = 1; i < N; ++i) dom[i] = all_mask;
-    bool changed = true;
-    while (changed) {
-      changed = false;
-      for (size_t i = 1; i < N; ++i) {
-        if (preds[i].empty()) {
-          if (dom[i] != uint16_t(1u << i)) { dom[i] = uint16_t(1u << i); changed = true; }
-          continue;
-        }
-        uint16_t d = all_mask;
-        for (uint8_t p : preds[i]) d &= dom[p];
-        d |= uint16_t(1u << i);
-        if (d != dom[i]) { dom[i] = d; changed = true; }
-      }
-    }
-    for (size_t i = 0; i < N; ++i) {
-      if ((dom[i] & 1u) == 0) return er; // unreachable block
-    }
-
-    std::vector<std::vector<uint8_t>> dag_succ(N);
-    uint32_t backedges = 0;
-    for (size_t u = 0; u < N; ++u) {
-      for (uint8_t v : succs[u]) {
-        if ((dom[u] >> v) & 1u) {
-          backedges++;
-          er.is_header[v] = true;
-        } else {
-          dag_succ[u].push_back(v);
-        }
-      }
-    }
+    // 3-color DFS from block 0 (fallthroughs ordered before taken branches): verifies all N blocks are
+    // reachable and marks every DFS backedge target as a canonical loop-header RegionStop (cuts all cycles
+    // on both reducible and irreducible multi-entry CFGs).
     uint8_t color[kRegionMaxBlocks] {};
-    bool reducible = true;
+    uint32_t visited = 0;
+    uint32_t cycle_edges = 0;
     std::function<void(uint8_t)> dfs = [&](uint8_t u) {
       color[u] = 1;
-      for (uint8_t v : dag_succ[u]) {
-        if (color[v] == 1) { reducible = false; return; }
-        if (color[v] == 0) dfs(v);
+      visited++;
+      for (uint8_t v : succs[u]) {
+        if (color[v] == 1) {
+          cycle_edges++;
+          er.is_header[v] = true;
+        } else if (color[v] == 0) {
+          dfs(v);
+        }
       }
       color[u] = 2;
     };
-    for (size_t i = 0; i < N && reducible; ++i) if (color[i] == 0) dfs(uint8_t(i));
+    dfs(0);
+    if (visited != N) return er; // unreachable block
 
     uint32_t joins = 0;
     for (size_t i = 0; i < N; ++i) {
@@ -1135,10 +1106,10 @@ static DiscoveredRegion DiscoverRegion(Frontend::Decoder* decoder, uint64_t rip,
       er.is_join[i] = eff_in >= 2;
       if (er.is_join[i]) joins++;
     }
-    er.reducible = reducible;
-    er.closed_cycles = reducible ? backedges : 0;
+    er.reducible = true;
+    er.closed_cycles = cycle_edges;
     er.join_count = joins;
-    er.profitable = reducible && (er.closed_cycles > 0 || (er.internal_taken > 0 && er.join_count > 0));
+    er.profitable = (er.closed_cycles > 0 || (er.internal_taken > 0 && er.join_count > 0));
     return er;
   };
 
@@ -1155,7 +1126,7 @@ static DiscoveredRegion DiscoverRegion(Frontend::Decoder* decoder, uint64_t rip,
 
   auto maybe_snapshot = [&]() {
     EvalResult er = evaluate(blocks);
-    if (er.reducible && er.profitable && er.merged_literal_exits <= kRegionMaxLiteralExits) {
+    if (er.reducible && er.profitable) {
       best_blocks = blocks;
       best_eval = er;
     }
@@ -1434,7 +1405,7 @@ static DiscoveredRegion DiscoverRegion(Frontend::Decoder* decoder, uint64_t rip,
     }
     if (cand.size() >= n) return false;
     EvalResult er = evaluate(cand);
-    if (er.reducible && er.profitable && er.merged_literal_exits <= kRegionMaxLiteralExits) {
+    if (er.reducible && er.profitable) {
       core_out = std::move(cand);
       core_eval = er;
       return true;
@@ -1445,18 +1416,16 @@ static DiscoveredRegion DiscoverRegion(Frontend::Decoder* decoder, uint64_t rip,
   EvalResult final_eval = evaluate(blocks);
   std::vector<WorkBlock> B;
   EvalResult chosen_eval {};
-  if (final_eval.reducible && final_eval.profitable && final_eval.merged_literal_exits <= kRegionMaxLiteralExits) {
+  if (final_eval.reducible && final_eval.profitable) {
     B = blocks;
     chosen_eval = final_eval;
   } else if (!best_blocks.empty()) {
     B = best_blocks;
     chosen_eval = best_eval;
   } else if (extract_loop_core(blocks, B, chosen_eval)) {
-    // Rescued by trimming post-loop cold blocks that exceeded the literal-exit budget.
+    // Rescued by trimming post-loop cold blocks.
   } else {
-    if (!final_eval.reducible) out.decline_reason = "irreducible_cfg";
-    else if (final_eval.merged_literal_exits > kRegionMaxLiteralExits) out.decline_reason = "too_many_literal_exits";
-    else out.decline_reason = "no_multiblock_gain";
+    out.decline_reason = "no_multiblock_gain";
     return out;
   }
 
@@ -1575,6 +1544,95 @@ static DiscoveredRegion DiscoverRegion(Frontend::Decoder* decoder, uint64_t rip,
     for (size_t i = 0; i < N; ++i) if (B[i].start == st) return int(i);
     return -1;
   };
+
+  // If total external literal exits exceed the 4 `svc #LINK` slots, select the hottest 4 slots in priority order
+  // and route all colder external literal exits through `FexcSharedDispatchLabel` (0 relocs, 0 link slots).
+  if (chosen_eval.merged_literal_exits > kRegionMaxLiteralExits) {
+    uint16_t reach[kRegionMaxBlocks] {};
+    std::vector<std::vector<uint8_t>> adj(N);
+    for (size_t u = 0; u < N; ++u) {
+      for (const auto& e : B[u].outs) {
+        if (e.is_call || e.is_computed || e.is_cut || e.target_off == kRegionNoOff) continue;
+        const int v = find_chosen(e.target_off);
+        if (v >= 0) {
+          reach[u] |= uint16_t(1u << v);
+          adj[u].push_back(uint8_t(v));
+        }
+      }
+    }
+    for (size_t k = 0; k < N; ++k) {
+      for (size_t i = 0; i < N; ++i) {
+        if ((reach[i] >> k) & 1u) reach[i] |= reach[k];
+      }
+    }
+    bool in_cycle[kRegionMaxBlocks] {};
+    for (size_t u = 0; u < N; ++u) in_cycle[u] = ((reach[u] >> u) & 1u) != 0;
+
+    uint32_t bfs_dist[kRegionMaxBlocks];
+    for (size_t u = 0; u < N; ++u) bfs_dist[u] = UINT32_MAX;
+    std::vector<uint8_t> bq;
+    bq.push_back(0);
+    bfs_dist[0] = 0;
+    for (size_t qi = 0; qi < bq.size(); ++qi) {
+      const uint8_t u = bq[qi];
+      for (uint8_t v : adj[u]) {
+        if (bfs_dist[v] == UINT32_MAX) {
+          bfs_dist[v] = bfs_dist[u] + 1;
+          bq.push_back(v);
+        }
+      }
+    }
+
+    struct ExitCand {
+      uint32_t tier;
+      uint32_t sub1;
+      uint32_t sub2;
+      uint32_t bi;
+      bool is_call;
+      uint64_t key; // target_rip for non-call, Op->PC for call
+    };
+    std::vector<ExitCand> cands;
+    for (size_t bi = 0; bi < N; ++bi) {
+      for (const auto& e : B[bi].outs) {
+        if (e.is_computed) continue;
+        if (e.is_call) {
+          cands.push_back({3u, in_cycle[bi] ? 0u : 1u, bfs_dist[bi], uint32_t(bi), true, page_base + e.src_insn_off});
+          continue;
+        }
+        const int dst = (!e.is_cut && e.target_off != kRegionNoOff) ? find_chosen(e.target_off) : -1;
+        if (dst >= 0) continue;
+        if (!e.is_cut && in_cycle[bi]) {
+          // 1) non-is_cut non-call exits from in_cycle blocks (fallthrough before taken)
+          cands.push_back({1u, e.is_taken ? 1u : 0u, bfs_dist[bi], uint32_t(bi), false, e.target_rip});
+        } else if (!e.is_cut) {
+          // 2) non-is_cut non-call exits from non-cycle blocks by BFS hop distance from block 0
+          cands.push_back({2u, bfs_dist[bi], e.is_taken ? 1u : 0u, uint32_t(bi), false, e.target_rip});
+        } else {
+          // 4) is_cut exits
+          cands.push_back({4u, in_cycle[bi] ? 0u : 1u, bfs_dist[bi], uint32_t(bi), false, e.target_rip});
+        }
+      }
+    }
+    std::stable_sort(cands.begin(), cands.end(), [](const ExitCand& a, const ExitCand& b) {
+      if (a.tier != b.tier) return a.tier < b.tier;
+      if (a.sub1 != b.sub1) return a.sub1 < b.sub1;
+      if (a.sub2 != b.sub2) return a.sub2 < b.sub2;
+      return a.bi < b.bi;
+    });
+    out.limit_links = true;
+    for (const auto& c : cands) {
+      if (out.link_targets.size() + out.link_calls.size() >= kRegionMaxLiteralExits) break;
+      if (c.is_call) {
+        if (std::find(out.link_calls.begin(), out.link_calls.end(), c.key) == out.link_calls.end()) {
+          out.link_calls.push_back(c.key);
+        }
+      } else {
+        if (std::find(out.link_targets.begin(), out.link_targets.end(), c.key) == out.link_targets.end()) {
+          out.link_targets.push_back(c.key);
+        }
+      }
+    }
+  }
   uint32_t lo = 4096, hi = 0;
   for (size_t bi = 0; bi < N; ++bi) {
     lo = std::min(lo, B[bi].start);
@@ -1627,6 +1685,7 @@ struct StopBoundResult {
   uint32_t max_words = 0;
   uint32_t argmax_off = 0;
   std::vector<uint32_t> best_next; // indexed by word index (off / 4), kRegionNoOff if sink/stop
+  std::vector<uint32_t> dp;        // indexed by word index (off / 4), longest distance to sink/stop
 };
 
 // Verify native CFG acyclicity (with edges severed at RegionStops and external exits) and compute exact
@@ -1796,6 +1855,7 @@ static StopBoundResult AnalyzeRegionStopBound(const std::vector<uint8_t>& code, 
   res.acyclic = acyclic;
   res.max_words = max_w;
   res.argmax_off = argmax;
+  res.dp = std::move(dp);
   return res;
 }
 } // namespace
@@ -1843,7 +1903,7 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
       std::vector<uint32_t> stop_offs = dr.initial_stop_offs;
       const uint64_t page_base = rip & ~0xfffULL;
       region_decline.clear();
-      for (int pass = 0; pass < 2; ++pass) {
+      for (int pass = 0; pass < 4; ++pass) {
         const Window w = W; const uint64_t extent = Extent; const uint32_t read = fexc_args_read;
         ResetGlobals();
         W = w; Extent = extent; fexc_args_read = read;
@@ -1855,6 +1915,9 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
         fexc_ext_stop = -1;
         for (const auto& e : dr.internal_edges) fexc_region_edges.insert(e);
         for (uint32_t so : stop_offs) fexc_region_stop_guest_offs.insert(so);
+        fexc_region_limit_links = dr.limit_links;
+        for (uint64_t t : dr.link_targets) fexc_region_link_targets.insert(t);
+        for (uint64_t c : dr.link_calls) fexc_region_link_calls.insert(c);
         fexc_x87_run = fexc_x87_run_entry = FEXC_RUN_CLOSED;
 
         thread->FrontendDecoder->SetupDecodedRegion(
@@ -1893,8 +1956,9 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
           region_decline.clear();
           break;
         }
-        if (pass == 0 && sb.ok && sb.acyclic && sb.max_words > kRegionMaxWordsToSink) {
-          // Trace longest path and insert an extra canonical stop on the interior guest block closest to midpoint.
+        if (pass < 3 && sb.ok && sb.acyclic && sb.max_words > kRegionMaxWordsToSink) {
+          // Trace longest path and insert an extra canonical stop on the interior guest block closest to midpoint,
+          // or split an oversized block mid-block at the instruction boundary closest to weighted midpoint.
           std::vector<uint32_t> path_offs;
           uint32_t cur = sb.argmax_off / 4;
           while (cur != kRegionNoOff && cur < sb.best_next.size() && path_offs.size() <= sb.max_words + 1) {
@@ -1907,28 +1971,96 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
           auto already_stop = [&](uint32_t goff) {
             return std::find(stop_offs.begin(), stop_offs.end(), goff) != stop_offs.end();
           };
-          for (size_t step = 0; step < path_offs.size(); ++step) {
-            const uint32_t noff = path_offs[step];
-            // Find owning PC entry <= noff.
+          auto owner_goff = [&](uint32_t noff) -> uint32_t {
             uint32_t goff = kRegionNoOff;
             for (const auto& p : Cap.pcs) {
               if (p.second <= noff) goff = uint32_t(p.first);
               else break;
             }
+            return goff;
+          };
+          size_t start_bi = SIZE_MAX;
+          if (!path_offs.empty()) {
+            const uint32_t sgoff = owner_goff(path_offs[0]);
+            if (sgoff != kRegionNoOff) {
+              for (size_t bi = 0; bi < dr.blocks.size(); ++bi) {
+                const uint32_t bstart = uint32_t(dr.blocks[bi].Entry - page_base);
+                const uint32_t bend = bstart + uint32_t(dr.blocks[bi].Size);
+                if (sgoff >= bstart && sgoff < bend) { start_bi = bi; break; }
+              }
+            }
+          }
+          for (size_t step = 0; step < path_offs.size(); ++step) {
+            const uint32_t goff = owner_goff(path_offs[step]);
             if (goff == kRegionNoOff) continue;
-            // Find owning discovered block.
+            // Find owning discovered block (skipping `start_bi`, whose block-start precedes `argmax_off` and cannot shorten the path).
             for (size_t bi = 0; bi < dr.blocks.size(); ++bi) {
               const uint32_t bstart = uint32_t(dr.blocks[bi].Entry - page_base);
               const uint32_t bend = bstart + uint32_t(dr.blocks[bi].Size);
-              if (goff >= bstart && goff < bend && !already_stop(bstart)) {
-                const size_t dist = step > target_step ? step - target_step : target_step - step;
-                if (dist < best_dist) { best_dist = dist; best_blk_off = bstart; }
+              if (goff >= bstart && goff < bend) {
+                if (bi != start_bi && !already_stop(bstart)) {
+                  const size_t dist = step > target_step ? step - target_step : target_step - step;
+                  if (dist < best_dist) { best_dist = dist; best_blk_off = bstart; }
+                }
                 break;
               }
             }
           }
           if (best_blk_off != kRegionNoOff) {
             stop_offs.push_back(best_blk_off);
+            continue;
+          }
+          // Mid-block stop split: find the interior instruction boundary on `path_offs` closest to `sb.max_words / 2`.
+          const uint32_t half_w = sb.max_words / 2;
+          std::vector<uint8_t> on_path(sb.dp.size(), 0);
+          std::vector<uint32_t> cum_w(sb.dp.size(), 0);
+          for (uint32_t noff : path_offs) {
+            const uint32_t wi = noff / 4;
+            if (wi < on_path.size()) {
+              on_path[wi] = 1;
+              cum_w[wi] = sb.max_words - sb.dp[wi];
+            }
+          }
+          size_t best_bi = SIZE_MAX;
+          uint32_t best_split_idx = 0;
+          uint32_t best_goff = kRegionNoOff;
+          uint32_t best_diff = UINT32_MAX;
+          for (size_t bi = 0; bi < dr.blocks.size(); ++bi) {
+            const auto& blk = dr.blocks[bi];
+            for (uint32_t si = 1; si < blk.NumInstructions; ++si) {
+              const uint32_t goff = uint32_t(dr.insts[blk.FirstInst + si].PC - page_base);
+              if (already_stop(goff)) continue;
+              for (const auto& p : Cap.pcs) {
+                if (uint32_t(p.first) != goff) continue;
+                const uint32_t wi = uint32_t(p.second) / 4;
+                if (wi < on_path.size() && on_path[wi]) {
+                  const uint32_t w = cum_w[wi];
+                  const uint32_t diff = w > half_w ? w - half_w : half_w - w;
+                  if (diff < best_diff) {
+                    best_diff = diff;
+                    best_bi = bi;
+                    best_split_idx = si;
+                    best_goff = goff;
+                  }
+                }
+              }
+            }
+          }
+          if (best_bi != SIZE_MAX) {
+            const auto orig = dr.blocks[best_bi];
+            const uint64_t split_pc = dr.insts[orig.FirstInst + best_split_idx].PC;
+            const uint32_t head_size = uint32_t(split_pc - orig.Entry);
+            Frontend::Decoder::RegionBlockDesc tail {};
+            tail.Entry = split_pc;
+            tail.Size = orig.Size - head_size;
+            tail.FirstInst = orig.FirstInst + best_split_idx;
+            tail.NumInstructions = orig.NumInstructions - best_split_idx;
+            tail.IsEntryPoint = false;
+            dr.blocks[best_bi].Size = head_size;
+            dr.blocks[best_bi].NumInstructions = best_split_idx;
+            dr.blocks.insert(dr.blocks.begin() + best_bi + 1, tail);
+            dr.internal_edges.push_back({dr.insts[orig.FirstInst + best_split_idx - 1].PC, split_pc, 0});
+            stop_offs.push_back(best_goff);
             continue;
           }
         }

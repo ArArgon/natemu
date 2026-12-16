@@ -811,6 +811,14 @@ use natemu_abi::execution::{RUN_END, RUN_END_TRAP, run_return_word_at, run_test_
 
 /// How a stub is reached: the words `start..=end` end in its branch; `cond` is the normalized conditional branch
 /// (the far form `!cond +8; b stub` normalized to `cond`), `None` for a plain `b`.
+/// A verified computed-exit site feeding `self.dispatch` (either a dynamic register RIP `mov x0, xR; b dispatch`,
+/// or — in `SETTING_REGION` — a cold external literal RIP `movz/movn/orr (+ movk*) x0; b dispatch`).
+#[derive(Clone, Copy, Debug)]
+enum ComputedExit {
+    Register { branch_at: u32, mov_at: u32, reg: u8 },
+    Literal { branch_at: u32, move_start: u32, target: u64 },
+}
+
 #[derive(Clone, Copy)]
 struct Check {
     start: u32,
@@ -2657,7 +2665,7 @@ impl<'a> Verifier<'a> {
                         if t > at && ((t / 4) as usize) < n {
                             let p = &mut pending[(t / 4) as usize];
                             *p = Some(p.map_or(m, |p| p & m));
-                        } else if t <= at {
+                        } else if t <= at && !self.c.region {
                             let loop_writes = (t..at).step_by(4).fold(0, |a, o| a | self.insn(o).map_or(!0, |x| x.writes()));
                             next &= !loop_writes;
                         }
@@ -2703,8 +2711,114 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// Mandatory verification for every literal exit in a `SETTING_REGION` object (both `LinkPoint`s ending in
+    /// `svc #LINK` and cold `ComputedExit::Literal` sequences ending in `b dispatch`).
+    fn verify_region_literal_exit(&self, at: u32, offset: u32, target: u64) -> Result<(), String> {
+        let span_hi = self.c.span_lo + self.c.guest_bytes;
+        if !self.c.targets.contains(&target)
+            || !(canonical(target) || target == self.c.address(u64::from(span_hi)))
+        {
+            return Err(format!(
+                "exit at {at:#x}: literal {target:#x} is neither the block end nor its branch target"
+            ));
+        }
+        let at_exit = self.instruction(offset);
+        let srcs = &self.branches[self.branches.partition_point(|&(_, t)| t < offset)
+            ..self.branches.partition_point(|&(_, t)| t <= offset)];
+        let valid_guest_step = |g: u32, dest: u64| -> bool {
+            let insn = self.guest_insn(g);
+            let end = self.c.address(u64::from(g) + insn.len() as u64);
+            let direct = super::branch_target(insn, end);
+            let (o, _) = crate::system::opcode_at(insn);
+            let no_fallthrough = matches!(insn.get(o), Some(0xeb | 0xe9 | 0xe8 | 0xc2 | 0xc3));
+            direct == Some(dest) || (dest == end && !no_fallthrough)
+        };
+        let direct_jmp_to = |g: u32, dest: u64| -> bool {
+            let insn = self.guest_insn(g);
+            let end = self.c.address(u64::from(g) + insn.len() as u64);
+            let (o, _) = crate::system::opcode_at(insn);
+            matches!(insn.get(o), Some(0xeb | 0xe9)) && super::branch_target(insn, end) == Some(dest)
+        };
+        let pcs_at = |off: u32| -> &[PcEntry] {
+            let lo = self.c.pcs.partition_point(|p| p.native_offset < off);
+            let hi = self.c.pcs.partition_point(|p| p.native_offset <= off);
+            &self.c.pcs[lo..hi]
+        };
+        let falls = offset > ENTRY_OFFSET && self.insn(offset - 4).is_some_and(|i| i.falls_through());
+        let fall_owner = falls.then(|| match at_exit {
+            Some((g, _)) if g < span_hi => at_exit,
+            _ => self.instruction(offset - 4).or(at_exit),
+        });
+        if srcs.is_empty() && !falls {
+            return Err(format!("exit at {at:#x}: unreachable literal exit"));
+        }
+        for (src, owner) in srcs
+            .iter()
+            .map(|&(s, _)| (Some(s), self.instruction(s)))
+            .chain(fall_owner.into_iter().map(|o| (None, o)))
+        {
+            let Some((g, _)) = owner else {
+                return Err(format!("exit at {at:#x}: its branch is outside the PC table"));
+            };
+            if g >= span_hi {
+                if target != self.c.address(u64::from(g)) {
+                    return Err(format!("exit at {at:#x}: end target mismatch {target:#x}"));
+                }
+                continue;
+            }
+            let direct_ok = valid_guest_step(g, target);
+            // Allow a zero-width chain of pure x86 NOPs (and/or a trailing direct `jmp`) recorded in `pcs_at(offset)`
+            // when FEX elides consecutive NOPs or a direct `jmp` directly into a shared literal exit.
+            let chain_ok = !direct_ok && {
+                let mut cur = g;
+                let mut ok = false;
+                let mut visited_mask = 0u64;
+                let entries = pcs_at(offset);
+                for _ in 0..entries.len().min(64) {
+                    let Some((idx, p)) = entries.iter().enumerate().find(|&(i, p)| {
+                        let g_next = p.guest_offset;
+                        (visited_mask >> i) & 1 == 0
+                            && g_next != cur
+                            && g_next >= self.c.span_lo
+                            && g_next < span_hi
+                            && valid_guest_step(cur, self.c.address(u64::from(g_next)))
+                    }) else {
+                        break;
+                    };
+                    visited_mask |= 1u64 << idx;
+                    let g_next = p.guest_offset;
+                    let insn_next = self.guest_insn(g_next);
+                    if direct_jmp_to(g_next, target) {
+                        ok = true;
+                        break;
+                    }
+                    if x86_nop(insn_next) {
+                        if self.c.address(u64::from(g_next) + insn_next.len() as u64) == target {
+                            ok = true;
+                            break;
+                        }
+                        cur = g_next;
+                        continue;
+                    }
+                    break;
+                }
+                ok
+            };
+            if !direct_ok && !chain_ok {
+                let insn = self.guest_insn(g);
+                return Err(format!(
+                    "exit at {at:#x}: literal {target:#x} is not a valid target of guest {insn:02x?} at {:#x} (branch at {})",
+                    self.c.address(u64::from(g)),
+                    src.map_or("fallthrough".into(), |s| format!("{s:#x}"))
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Every exit: each `svc #LINK` ends a link point to a proven RIP; the dispatch branch follows `mov x0, xR` (or, for
-    /// a `SETTING_REGION` shared dispatch word, is reached exclusively by `mov x0, xR; b dispatch` computed exits).
+    /// a `SETTING_REGION` shared dispatch word, is reached exclusively by `mov x0, xR; b dispatch` computed exits or
+    /// verified `movz/movn/orr (+ movk*) x0; b dispatch` cold literal exits).
     fn exits(&mut self) -> Result<(), String> {
         // The link point at each relocation's offset ([`Self::link_point`]: the same for every exit), in the relocations'
         // order, found once for the block at its first exit; and the unit's last instruction.
@@ -2714,7 +2828,6 @@ impl<'a> Verifier<'a> {
                 .filter(|&g| g < self.c.guest_bytes)
                 .max()
         }).flatten();
-        let span_hi = self.c.span_lo + self.c.guest_bytes;
         for at in (ENTRY_OFFSET..self.c.code.len() as u32).step_by(4) {
             if !matches!(self.insn(at), Some(Insn::Svc(svc::LINK))) {
                 continue;
@@ -2730,80 +2843,17 @@ impl<'a> Verifier<'a> {
                     "exit at {at:#x}: a literal exit is not exactly a link point"
                 ));
             };
-            if !self.c.targets.contains(&target) {
-                return Err(format!(
-                    "exit at {at:#x}: literal {target:#x} is neither the block end nor its branch target"
-                ));
-            }
-            let at_exit = self.instruction(offset);
-            let srcs = &self.branches
-                [self.branches.partition_point(|&(_, t)| t < offset)..self.branches.partition_point(|&(_, t)| t <= offset)];
             if self.c.region {
-                let valid_guest_step = |g: u32, dest: u64| -> bool {
-                    let insn = self.guest_insn(g);
-                    let end = self.c.address(u64::from(g) + insn.len() as u64);
-                    let direct = super::branch_target(insn, end);
-                    let (o, _) = crate::system::opcode_at(insn);
-                    let no_fallthrough = matches!(insn.get(o), Some(0xeb | 0xe9 | 0xe8 | 0xc2 | 0xc3));
-                    direct == Some(dest) || (dest == end && !no_fallthrough)
-                };
-                let direct_jmp_to = |g: u32, dest: u64| -> bool {
-                    let insn = self.guest_insn(g);
-                    let end = self.c.address(u64::from(g) + insn.len() as u64);
-                    let (o, _) = crate::system::opcode_at(insn);
-                    matches!(insn.get(o), Some(0xeb | 0xe9)) && super::branch_target(insn, end) == Some(dest)
-                };
-                let pcs_at = |off: u32| -> &[PcEntry] {
-                    let lo = self.c.pcs.partition_point(|p| p.native_offset < off);
-                    let hi = self.c.pcs.partition_point(|p| p.native_offset <= off);
-                    &self.c.pcs[lo..hi]
-                };
-                let falls = offset > ENTRY_OFFSET
-                    && self.insn(offset - 4).is_some_and(|i| i.falls_through());
-                let fall_owner = falls.then(|| {
-                    match at_exit {
-                        Some((g, _)) if g < span_hi => at_exit,
-                        _ => self.instruction(offset - 4).or(at_exit),
-                    }
-                });
-                if srcs.is_empty() && !falls {
-                    return Err(format!("exit at {at:#x}: unreachable literal exit"));
-                }
-                for (src, owner) in srcs
-                    .iter()
-                    .map(|&(s, _)| (Some(s), self.instruction(s)))
-                    .chain(fall_owner.into_iter().map(|o| (None, o)))
-                {
-                    let Some((g, _)) = owner else {
-                        return Err(format!("exit at {at:#x}: its branch is outside the PC table"));
-                    };
-                    if g >= span_hi {
-                        if target != self.c.address(u64::from(g)) {
-                            return Err(format!("exit at {at:#x}: end target mismatch {target:#x}"));
-                        }
-                        continue;
-                    }
-                    let direct_ok = valid_guest_step(g, target);
-                    let two_hop_ok = !direct_ok
-                        && src.is_some()
-                        && pcs_at(offset).iter().any(|p| {
-                            let g_exit = p.guest_offset;
-                            g_exit != g
-                                && g_exit >= self.c.span_lo
-                                && g_exit < span_hi
-                                && valid_guest_step(g, self.c.address(u64::from(g_exit)))
-                                && direct_jmp_to(g_exit, target)
-                        });
-                    if !direct_ok && !two_hop_ok {
-                        let insn = self.guest_insn(g);
-                        return Err(format!(
-                            "exit at {at:#x}: literal {target:#x} is not a valid target of guest {insn:02x?} at {:#x} (branch at {})",
-                            self.c.address(u64::from(g)),
-                            src.map_or("fallthrough".into(), |s| format!("{s:#x}"))
-                        ));
-                    }
-                }
+                self.verify_region_literal_exit(at, offset, target)?;
             } else {
+                if !self.c.targets.contains(&target) {
+                    return Err(format!(
+                        "exit at {at:#x}: literal {target:#x} is neither the block end nor its branch target"
+                    ));
+                }
+                let at_exit = self.instruction(offset);
+                let srcs = &self.branches
+                    [self.branches.partition_point(|&(_, t)| t < offset)..self.branches.partition_point(|&(_, t)| t <= offset)];
                 // An exit a branch inside the unit reaches is the exit of one guest instruction: the one whose code starts at the
                 // exit if the branch comes from the instruction right before it (its skip branch), else the branch's own (a conditional's taken
                 // exit, placed after the last instruction). Only the unit's last instruction may exit to the whole set (end,
@@ -2849,7 +2899,11 @@ impl<'a> Verifier<'a> {
                 target,
             });
         }
-        let _ = self.computed_exits()?;
+        for ce in self.computed_exits()? {
+            if let ComputedExit::Literal { branch_at, move_start, target } = ce {
+                self.verify_region_literal_exit(branch_at, move_start, target)?;
+            }
+        }
         Ok(())
     }
     /// The dispatch branch and the register R of the `mov x0, xR` before it (single-block or direct dispatch).
@@ -2862,23 +2916,24 @@ impl<'a> Verifier<'a> {
         mov.map(|w| (at, (w >> 16 & 31) as u8))
             .filter(|&(_, r)| r != 0 && r != 31)
     }
-    /// Every computed-exit site `(branch_or_dispatch_at, reg)`: for single-block code at most one (the dispatch word
-    /// itself); for `SETTING_REGION` with a shared `dispatch_exit`, every `mov x0, xR; b dispatch` site reaching it.
-    fn computed_exits(&self) -> Result<Vec<(u32, u8)>, String> {
+    /// Every computed-exit site: for single-block code at most one `Register` (the dispatch word itself); for
+    /// `SETTING_REGION` with a shared `dispatch_exit`, every `mov x0, xR; b dispatch` or sealed literal
+    /// `movz/movn/orr (+ movk*) x0; b dispatch` site reaching it.
+    fn computed_exits(&self) -> Result<Vec<ComputedExit>, String> {
         let Some(disp) = self.dispatch else {
             return Ok(Vec::new());
         };
         if !self.c.region {
             return self
                 .computed_exit()
-                .map(|x| vec![x])
+                .map(|(at, reg)| vec![ComputedExit::Register { branch_at: at, mov_at: at - 4, reg }])
                 .ok_or_else(|| format!("exit at {disp:#x}: the dispatch branch does not follow `mov x0, xR`"));
         }
         let srcs: Vec<u32> = self.branches_into(disp - 1, disp).map(|(s, _)| s).collect();
         if srcs.is_empty() {
             return self
                 .computed_exit()
-                .map(|x| vec![x])
+                .map(|(at, reg)| vec![ComputedExit::Register { branch_at: at, mov_at: at - 4, reg }])
                 .ok_or_else(|| format!("exit at {disp:#x}: the dispatch branch does not follow `mov x0, xR`"));
         }
         if disp > ENTRY_OFFSET && self.insn(disp - 4).is_some_and(|i| i.falls_through()) {
@@ -2893,19 +2948,55 @@ impl<'a> Verifier<'a> {
             }
             let w = self.word(src - 4);
             let r = (w >> 16 & 31) as u8;
-            if w & 0xffe0_ffff != 0xaa00_03e0 || r == 0 || r == 31 {
+            if w & 0xffe0_ffff == 0xaa00_03e0 && r != 0 && r != 31 {
+                out.push(ComputedExit::Register {
+                    branch_at: src,
+                    mov_at: src - 4,
+                    reg: r,
+                });
+                continue;
+            }
+            // Walk back 0..=3 `movk x0/w0` words to find the start of the literal load into x0.
+            let mut move_start = src - 4;
+            let mut movk_steps = 0u32;
+            while movk_steps < 3
+                && move_start > ENTRY_OFFSET
+                && self.word(move_start) & 0x7f80_001f == 0x7280_0000
+            {
+                move_start -= 4;
+                movk_steps += 1;
+            }
+            let Some((_, target)) = (move_start > ENTRY_OFFSET)
+                .then(|| self.move_sequence(move_start, 0))
+                .flatten()
+                .filter(|(words, _)| words.end == src)
+            else {
                 return Err(format!(
-                    "exit at {src:#x}: branch to shared dispatch does not follow `mov x0, xR`"
+                    "exit at {src:#x}: branch to shared dispatch does not follow `mov x0, xR` or literal move into x0"
+                ));
+            };
+            // No forward OR backward branch may jump into `(move_start, src]` (skipping any word of the literal load).
+            if self.branches_into(move_start, src).next().is_some() {
+                return Err(format!(
+                    "exit at {src:#x}: branch enters interior of literal dispatch exit {move_start:#x}..={src:#x}"
                 ));
             }
-            out.push((src, r));
+            out.push(ComputedExit::Literal {
+                branch_at: src,
+                move_start,
+                target,
+            });
         }
         Ok(out)
     }
     /// Code shape: every computed exit's xR is checked canonical by a branch-target stub in its instruction (x86 raises
-    /// #GP at the branch, before any push, pop or RIP change).
+    /// #GP at the branch, before any push, pop or RIP change). Cold literal exits carry verified constant RIPs and need
+    /// no dynamic guard stub.
     fn branch_target(&mut self) -> Result<(), String> {
-        for (at, r) in self.computed_exits()? {
+        for ce in self.computed_exits()? {
+            let ComputedExit::Register { branch_at: at, reg: r, .. } = ce else {
+                continue;
+            };
             let Some((g, lo)) = self.instruction(at) else {
                 return Err(format!("exit at {at:#x} outside the PC table"));
             };
@@ -3508,15 +3599,23 @@ impl Verifier<'_> {
         if let Some(disp) = self.dispatch {
             stop_forbidden[(disp / 4) as usize] = true;
         }
-        for (at, _) in self.computed_exits()? {
-            let idx = (at / 4) as usize;
-            if idx < nwords {
-                stop_forbidden[idx] = true;
-            }
-            if at >= 4 {
-                let prev = ((at - 4) / 4) as usize;
-                if prev < nwords {
-                    stop_forbidden[prev] = true;
+        for ce in self.computed_exits()? {
+            match ce {
+                ComputedExit::Register { branch_at, mov_at, .. } => {
+                    for off in [mov_at, branch_at] {
+                        let idx = (off / 4) as usize;
+                        if idx < nwords {
+                            stop_forbidden[idx] = true;
+                        }
+                    }
+                }
+                ComputedExit::Literal { branch_at, move_start, .. } => {
+                    for off in (move_start..=branch_at).step_by(4) {
+                        let idx = (off / 4) as usize;
+                        if idx < nwords {
+                            stop_forbidden[idx] = true;
+                        }
+                    }
                 }
             }
         }
@@ -3961,14 +4060,25 @@ impl Verifier<'_> {
             }
             pi = pj;
         }
-        // Build reachability + link-point word mask to check every reachable native cross-instruction edge.
+        // Build reachability + link-point/literal-dispatch-exit word mask to check every reachable native cross-instruction edge.
         let nwords = self.c.code.len() / 4;
         let mut is_link_start = vec![false; nwords];
         let mut in_link = vec![false; nwords];
+        let mut literal_targets: BTreeMap<u32, u64> = BTreeMap::new();
         for lp in &self.links {
             is_link_start[(lp.offset / 4) as usize] = true;
+            literal_targets.insert(lp.offset, lp.target);
             if let Some((_, svc_off)) = self.link_point(lp.offset) {
                 for off in (lp.offset..=svc_off).step_by(4) {
+                    in_link[(off / 4) as usize] = true;
+                }
+            }
+        }
+        for ce in self.computed_exits()? {
+            if let ComputedExit::Literal { branch_at, move_start, target } = ce {
+                is_link_start[(move_start / 4) as usize] = true;
+                literal_targets.insert(move_start, target);
+                for off in (move_start..=branch_at).step_by(4) {
                     in_link[(off / 4) as usize] = true;
                 }
             }
@@ -4018,29 +4128,46 @@ impl Verifier<'_> {
                     continue;
                 }
                 if is_link_start[ni] {
-                    let lp = self
-                        .links
-                        .iter()
-                        .find(|l| l.offset == nxt)
+                    let &target = literal_targets
+                        .get(&nxt)
                         .ok_or_else(|| format!("region iced-x86 check: missing link at {nxt:#x}"))?;
-                    // Either `g_u` itself exits directly to `lp.target`, or `u` transitions into a guest instruction
-                    // `g_link` starting at `nxt` (e.g. `jmp ext_target`) whose own exit is `lp.target`.
+                    // Either `g_u` itself exits directly to `target`, or `u` transitions into a guest instruction
+                    // `g_link` starting at `nxt` (e.g. `jmp ext_target`) whose own exit is `target`.
                     let direct_ok = g_u < hi
                         && ext_targets
                             .get(&g_u)
-                            .is_some_and(|ts| ts.contains(&lp.target));
-                    let next_insn_ok = pcs_at(nxt).iter().any(|pv| {
-                        let g_l = pv.guest_offset;
-                        g_l < hi
-                            && (g_u == g_l || valid_edges.contains(&(g_u, g_l)))
-                            && ext_targets
-                                .get(&g_l)
-                                .is_some_and(|ts| ts.contains(&lp.target))
-                    });
+                            .is_some_and(|ts| ts.contains(&target));
+                    let next_insn_ok = !direct_ok && {
+                        let entries = pcs_at(nxt);
+                        let mut cur = g_u;
+                        let mut ok = false;
+                        let mut visited_mask = 0u64;
+                        for _ in 0..entries.len().min(64) {
+                            let Some((idx, pv)) = entries.iter().enumerate().find(|&(i, pv)| {
+                                let g_l = pv.guest_offset;
+                                (visited_mask >> i) & 1 == 0
+                                    && g_l < hi
+                                    && (cur == g_l || valid_edges.contains(&(cur, g_l)))
+                            }) else {
+                                break;
+                            };
+                            visited_mask |= 1u64 << idx;
+                            let g_l = pv.guest_offset;
+                            if ext_targets.get(&g_l).is_some_and(|ts| ts.contains(&target)) {
+                                ok = true;
+                                break;
+                            }
+                            if x86_nop(self.guest_insn(g_l)) {
+                                cur = g_l;
+                                continue;
+                            }
+                            break;
+                        }
+                        ok
+                    };
                     if !direct_ok && !next_insn_ok {
                         return Err(format!(
-                            "region iced-x86 check: link at {nxt:#x} target {:#x} not valid for guest {g_u:#x}",
-                            lp.target
+                            "region iced-x86 check: link at {nxt:#x} target {target:#x} not valid for guest {g_u:#x}"
                         ));
                     }
                     continue;
@@ -4103,6 +4230,16 @@ fn writes_nzcv(w: u32) -> bool {
         || w == 0xd500_403f // xaflag
         || w & 0xff20_fc07 == 0x1e20_2000 // fcmp/fcmpe
         || w & 0xff20_0c00 == 0x1e20_0400 // fccmp/fccmpe
+}
+
+/// Pure side-effect-free x86-64 NOP (`90` without `f3` / REX.B, or multi-byte `0f 1f`).
+fn x86_nop(insn: &[u8]) -> bool {
+    let (o, rex) = crate::system::opcode_at(insn);
+    let prefixes = &insn[..o];
+    if insn.get(o) == Some(&0x90) && o + 1 == insn.len() {
+        return (rex & 1) == 0 && !prefixes.contains(&0xf3);
+    }
+    insn.get(o..o + 2) == Some(&[0x0f, 0x1f])
 }
 
 /// Legacy prefixes including LOCK (and REX bytes, [`crate::system::opcode_at`]), then cmpxchg (0f b0/b1) or cmpxchg8b/16b (0f c7 /1).
@@ -6912,6 +7049,152 @@ mod tests {
         assert_eq!(pa_stack, 1, "B3: rsp alignment must carry across probing SPLIT store and forward diamond (1 STACK stub)");
         assert_eq!(pa_split, 1, "B3: expected 1 probing SPLIT stub in fixture");
         check_both(&obj_pa, 0x10_0000, &probe_align_page, "forward_carried_alignment_across_probe_branch");
+
+        // 12. Track B1 Item 1: >4 external literal exits (4 hot `svc #LINK` + 2 cold literal exits via `dispatch_exit`).
+        {
+            let mut p = vec![0x90u8; 4096];
+            let base = 0x10_0000u64;
+            let mut cur = 0usize;
+            let emit_jcc32 = |buf: &mut [u8], pos: &mut usize, op2: u8, target: u64| {
+                let rel = (target as i64 - (base as i64 + *pos as i64 + 6)) as i32;
+                buf[*pos] = 0x0f;
+                buf[*pos + 1] = op2;
+                buf[*pos + 2..*pos + 6].copy_from_slice(&rel.to_le_bytes());
+                *pos += 6;
+            };
+            for i in 0..6u8 {
+                p[cur..cur + 4].copy_from_slice(&[0x48, 0x83, 0xf8, i + 1]); // cmp rax, i+1
+                cur += 4;
+                emit_jcc32(&mut p, &mut cur, 0x84, 0x10_2000 + u64::from(i) * 0x100);
+            }
+            p[cur..cur + 4].copy_from_slice(&[0x48, 0x83, 0xe9, 0x01]); // sub rcx, 1
+            cur += 4;
+            let back = (0i64 - (cur as i64 + 2)) as i8;
+            p[cur] = 0x75;
+            p[cur + 1] = back as u8;
+            cur += 2;
+            p[cur] = 0xc3; // ret
+            let obj6 = compile_region_obj(&p, base, &[]).unwrap();
+            let adm6 = super::super::admit_mode(&obj6, base, &p, u64::MAX, true, false, false).unwrap();
+            assert_eq!(adm6.links.len(), 4, "expected 4 hot LinkPoints");
+            assert!(adm6.dispatch_exit.is_some(), "expected shared dispatch_exit for >4 cold literal exits");
+            check_both(&obj6, base, &p, "b1_gt4_literal_exits");
+        }
+
+        // 13. Track B1 Item 1: >4 with excess CALL exits (5 CALLs + 1 cut exit -> all 4 LinkPoints go to CALLs,
+        //     5th CALL and cut exit route via `dispatch_exit`).
+        {
+            let mut p = vec![0x90u8; 4096];
+            let base = 0x10_0000u64;
+            let mut cur = 0usize;
+            for i in 0..5u8 {
+                p[cur..cur + 4].copy_from_slice(&[0x48, 0x83, 0xf8, i + 1]);
+                cur += 4;
+                let call_off = 0x80 + usize::from(i) * 8;
+                let rel = (call_off as i64 - (cur as i64 + 6)) as i32;
+                p[cur] = 0x0f;
+                p[cur + 1] = 0x84;
+                p[cur + 2..cur + 6].copy_from_slice(&rel.to_le_bytes());
+                cur += 6;
+                let crel = ((0x10_2000i64 + i64::from(i) * 0x100) - (base as i64 + call_off as i64 + 5)) as i32;
+                p[call_off] = 0xe8;
+                p[call_off + 1..call_off + 5].copy_from_slice(&crel.to_le_bytes());
+            }
+            p[cur..cur + 4].copy_from_slice(&[0x48, 0x83, 0xe9, 0x01]);
+            cur += 4;
+            let back = (0i64 - (cur as i64 + 2)) as i8;
+            p[cur] = 0x75;
+            p[cur + 1] = back as u8;
+            cur += 2;
+            p[cur..cur + 5].copy_from_slice(&[0xf0, 0x48, 0x01, 0x07, 0xc3]); // lock add (cut!)
+            let obj_calls = compile_region_obj(&p, base, &[]).unwrap();
+            let adm_calls = super::super::admit_mode(&obj_calls, base, &p, u64::MAX, true, false, false).unwrap();
+            assert_eq!(adm_calls.links.len(), 4);
+            assert!(adm_calls.dispatch_exit.is_some());
+            check_both(&obj_calls, base, &p, "b1_gt4_excess_calls");
+        }
+
+        // 14. Track B1 Item 2: plain non-LOCK memory RMWs (`add [rdi], rax` with SPLIT + `NZCV_SAVED`, plus
+        //     in-page and page-crossing RIP-relative RMW `add [rip+disp], rax` with `NZCV_SAVED`).
+        {
+            let mut p = vec![0x90u8; 4096];
+            // 0x00: add [rdi], rax (48 01 07)
+            // 0x03: add [rip + 0x100], rax (48 01 05 00 01 00 00) -> 0x10_010a (in-page)
+            // 0x0a: add [rip + 0xfeb], rax (48 01 05 eb 0f 00 00) -> 0x10_0ffc (crosses 4 KiB boundary!)
+            // 0x11: sub rcx, 1 (48 83 e9 01); jne 0x00 (75 e9); ret (c3)
+            let code: &[u8] = &[
+                0x48, 0x01, 0x07,
+                0x48, 0x01, 0x05, 0x00, 0x01, 0x00, 0x00,
+                0x48, 0x01, 0x05, 0xeb, 0x0f, 0x00, 0x00,
+                0x48, 0x83, 0xe9, 0x01,
+                0x75, 0xe9,
+                0xc3,
+            ];
+            p[..code.len()].copy_from_slice(code);
+            let obj_rmw = compile_region_obj(&p, 0x10_0000, &[]).unwrap();
+            let rh: Header = super::super::record(&obj_rmw, 0);
+            let rsites: Vec<Site> = (0..rh.sites_count as usize)
+                .map(|i| super::super::record::<Site>(&obj_rmw, rh.sites_offset as usize + i * size_of::<Site>()))
+                .collect();
+            assert!(rsites.iter().any(|s| s.rmw == object::RMW_STORE && s.nzcv == object::NZCV_SAVED),
+                    "expected plain RMW store site with NZCV_SAVED");
+            assert!(rsites.iter().filter(|s| s.kind == object::kind::SPLIT).count() >= 2,
+                    "expected SPLIT stubs for [rdi] and page-crossing RIP-relative RMW");
+            check_both(&obj_rmw, 0x10_0000, &p, "b1_plain_rmw_and_rip_rel_split");
+        }
+
+        // 15. Track B1 Item 3: non-root EVEX cuts (branch-to-EVEX and fallthrough-to-EVEX).
+        {
+            let mut p = vec![0x90u8; 4096];
+            let code: &[u8] = &[
+                0x48, 0x83, 0xc0, 0x01, // 0x00: add rax, 1
+                0x48, 0x85, 0xff, // 0x04: test rdi, rdi
+                0x74, 0x11, // 0x07: je 0x1a (branch-to-EVEX)
+                0x48, 0x83, 0xe9, 0x01, // 0x09: sub rcx, 1
+                0x75, 0xf1, // 0x0d: jne 0x00
+                0x48, 0x83, 0xc2, 0x01, // 0x0f: add rdx, 1 (fallthrough-to-EVEX at 0x13)
+                0x62, 0xf1, 0x7c, 0x48, 0x58, 0xc1, 0xc3, // 0x13: EVEX vaddps zmm0, zmm0, zmm1; ret
+                0x62, 0xf1, 0x7c, 0x48, 0x58, 0xc2, 0xc3, // 0x1a: EVEX vaddps zmm0, zmm0, zmm2; ret
+            ];
+            p[..code.len()].copy_from_slice(code);
+            let obj_evex = compile_region_obj(&p, 0x10_0000, &[]).unwrap();
+            let adm_evex = super::super::admit_mode(&obj_evex, 0x10_0000, &p, u64::MAX, true, false, false).unwrap();
+            assert_eq!(adm_evex.links.len(), 2);
+            check_both(&obj_evex, 0x10_0000, &p, "b1_non_root_evex_cuts");
+        }
+
+        // 16. Track B1 Item 4: irreducible 2-entry loop.
+        {
+            let mut p = vec![0x90u8; 4096];
+            let code: &[u8] = &[
+                0x85, 0xff, // 0x00: test edi, edi
+                0x74, 0x08, // 0x02: je 0x0c (2nd cycle entry)
+                0x48, 0x83, 0xc0, 0x01, // 0x04: add rax, 1 (1st cycle entry)
+                0x48, 0x83, 0xe9, 0x01, // 0x08: sub rcx, 1
+                0x48, 0x83, 0xc3, 0x01, // 0x0c: add rbx, 1 (2nd cycle entry)
+                0x48, 0x85, 0xc9, // 0x10: test rcx, rcx
+                0x75, 0xef, // 0x13: jne 0x04
+                0xc3, // 0x15: ret
+            ];
+            p[..code.len()].copy_from_slice(code);
+            let obj_irred = compile_region_obj(&p, 0x10_0000, &[]).unwrap();
+            check_both(&obj_irred, 0x10_0000, &p, "b1_irreducible_2entry_loop");
+        }
+
+        // 17. Track B1 Item 5: oversized >256w single-block loop split mid-block (3x `pcmpistri` + `add rdx, rcx`, >= 2 stops).
+        {
+            let mut p = vec![0x90u8; 4096];
+            let mut code = Vec::new();
+            for _ in 0..3 {
+                code.extend_from_slice(&[0x66, 0x0f, 0x3a, 0x63, 0xc1, 0x00, 0x48, 0x01, 0xca]); // pcmpistri; add rdx, rcx
+            }
+            code.extend_from_slice(&[0x48, 0x83, 0xef, 0x01, 0x75, (-(code.len() as i32 + 6)) as u8, 0xc3]);
+            p[..code.len()].copy_from_slice(&code);
+            let obj_split = compile_region_obj(&p, 0x10_0000, &[]).unwrap();
+            let sh: Header = super::super::record(&obj_split, 0);
+            assert!(sh.stops_count >= 2, "mid-block split must emit >= 2 stops");
+            check_both(&obj_split, 0x10_0000, &p, "b1_mid_block_stop_split");
+        }
     }
 
     /// Stage 2 Slice 2 negative tamper tests: every forbidden tamper must fail admission with the right reason.
@@ -7595,6 +7878,229 @@ mod tests {
                 "not a valid target",
                 "forged_two_hop_skip_side_effect_shape",
             );
+        }
+
+        // 13-17. Track B1 Item 1 negative tamper tests on cold literal `dispatch_exit` sequences
+        //        (tested under BOTH `shape = false` and `shape = true`!).
+        {
+            let admit_both_refuse = |obj: &[u8], rip: u64, page_b: &[u8], needle: &str, label: &str| {
+                refuse(
+                    super::super::admit_mode(obj, rip, page_b, u64::MAX, false, false, false),
+                    needle,
+                    &format!("{label}_rel"),
+                );
+                refuse(
+                    super::super::admit_mode(obj, rip, page_b, u64::MAX, true, false, false),
+                    needle,
+                    &format!("{label}_shape"),
+                );
+            };
+            let mut p = vec![0x90u8; 4096];
+            let base = 0x10_0000u64;
+            let mut cur = 0usize;
+            for i in 0..6u8 {
+                p[cur..cur + 4].copy_from_slice(&[0x48, 0x83, 0xf8, i + 1]);
+                cur += 4;
+                let target = 0x10_2000u64 + u64::from(i) * 0x100;
+                let rel = (target as i64 - (base as i64 + cur as i64 + 6)) as i32;
+                p[cur] = 0x0f;
+                p[cur + 1] = 0x84;
+                p[cur + 2..cur + 6].copy_from_slice(&rel.to_le_bytes());
+                cur += 6;
+            }
+            p[cur..cur + 4].copy_from_slice(&[0x48, 0x83, 0xe9, 0x01]);
+            cur += 4;
+            let back = (0i64 - (cur as i64 + 2)) as i8;
+            p[cur] = 0x75;
+            p[cur + 1] = back as u8;
+            cur += 2;
+            p[cur] = 0xc3;
+
+            let obj6 = compile_region_obj(&p, base, &[]).unwrap();
+            let adm6 = super::super::admit_mode(&obj6, base, &p, u64::MAX, true, false, false).unwrap();
+            let disp_off = adm6.dispatch_exit.expect("shared dispatch_exit");
+            let h6: Header = super::super::record(&obj6, 0);
+            let c6 = h6.code_offset as usize;
+            let read_w = |buf: &[u8], off: u32| u32::from_le_bytes(buf[c6 + off as usize..][..4].try_into().unwrap());
+            // Find a literal `b disp_off` (preceded by `movz w0` + `movk w0`, NOT `mov x0, xR`).
+            let (branch_at, move_start) = (ENTRY_OFFSET + 8..h6.code_region_end)
+                .step_by(4)
+                .filter_map(|o| {
+                    if o == disp_off { return None; }
+                    if !matches!(decode(read_w(&obj6, o), o), Some(Insn::B(t)) if t == i64::from(disp_off)) {
+                        return None;
+                    }
+                    let prev = read_w(&obj6, o - 4);
+                    if prev & 0xffe0_ffff == 0xaa00_03e0 { return None; } // Register exit (RET)
+                    let mut ms = o - 4;
+                    while ms > ENTRY_OFFSET && read_w(&obj6, ms) & 0x7f80_001f == 0x7280_0000 {
+                        ms -= 4;
+                    }
+                    Some((o, ms))
+                })
+                .next()
+                .expect("literal dispatch exit sequence");
+            assert!(branch_at >= move_start + 8, "expected multi-word movz+movk literal load for 0x10_2xxx");
+
+            // 13. Forged literal target (`movz w0, #0xdead` -> unproven target RIP).
+            {
+                let mut m = obj6.clone();
+                let bad_movz = (read_w(&obj6, move_start) & !0x001f_ffe0) | (0xdead << 5);
+                m[c6 + move_start as usize..][..4].copy_from_slice(&bad_movz.to_le_bytes());
+                admit_both_refuse(&m, base, &p, "neither the block end nor its branch target", "forged_literal_dispatch");
+            }
+
+            // 14. Forward branch jumping into `(move_start, branch_at]` (`movk` at `move_start + 4` and `b disp` at `branch_at`).
+            {
+                let fwd_br = (ENTRY_OFFSET..move_start)
+                    .step_by(4)
+                    .find(|&o| matches!(decode(read_w(&obj6, o), o), Some(Insn::Cond(t)) if t == i64::from(move_start)))
+                    .expect("forward cond branch to literal exit");
+                let old_w = read_w(&obj6, fwd_br);
+                for (label, target_off) in [
+                    ("fwd_branch_into_movk", move_start + 4),
+                    ("fwd_branch_into_b_dispatch", branch_at),
+                ] {
+                    let delta = (i64::from(target_off) - i64::from(fwd_br)) / 4;
+                    let patched = (old_w & !0x00ff_ffe0) | (((delta as u32) & 0x7_ffff) << 5);
+                    let mut m = obj6.clone();
+                    m[c6 + fwd_br as usize..][..4].copy_from_slice(&patched.to_le_bytes());
+                    admit_both_refuse(&m, base, &p, "interior of literal dispatch exit", label);
+                }
+            }
+
+            // 15. Backward branch jumping into `(move_start, branch_at]` (proves `branches_into` catches backward
+            //     branches from AFTER `branch_at`, which `sealed()` would miss!).
+            {
+                // Find the other literal dispatch exit's `b disp_off` AFTER `branch_at` (or if none, find the second one).
+                let all_lit_branches: Vec<(u32, u32)> = (ENTRY_OFFSET + 8..h6.code_region_end)
+                    .step_by(4)
+                    .filter_map(|o| {
+                        if o == disp_off { return None; }
+                        if !matches!(decode(read_w(&obj6, o), o), Some(Insn::B(t)) if t == i64::from(disp_off)) {
+                            return None;
+                        }
+                        let prev = read_w(&obj6, o - 4);
+                        if prev & 0xffe0_ffff == 0xaa00_03e0 { return None; }
+                        let mut ms = o - 4;
+                        while ms > ENTRY_OFFSET && read_w(&obj6, ms) & 0x7f80_001f == 0x7280_0000 {
+                            ms -= 4;
+                        }
+                        Some((o, ms))
+                    })
+                    .collect();
+                assert!(all_lit_branches.len() >= 2, "expected >= 2 literal dispatch exits");
+                let (b0, ms0) = all_lit_branches[0];
+                let (b1, _) = all_lit_branches[1];
+                assert!(b1 > b0);
+                for (label, target_off) in [
+                    ("bwd_branch_into_movk", ms0 + 4),
+                    ("bwd_branch_into_b_dispatch", b0),
+                ] {
+                    let delta = (i64::from(target_off) - i64::from(b1)) / 4;
+                    let b_back = 0x1400_0000u32 | ((delta as u32) & 0x03ff_ffff);
+                    let mut m = obj6.clone();
+                    m[c6 + b1 as usize..][..4].copy_from_slice(&b_back.to_le_bytes());
+                    admit_both_refuse(&m, base, &p, "interior of literal dispatch exit", label);
+                }
+            }
+
+            // 16. `RegionStop` placed on `movz`, `movk`, and `b dispatch` of a literal `dispatch_exit`.
+            for (label, bad_off) in [
+                ("stop_on_lit_disp_movz", move_start),
+                ("stop_on_lit_disp_movk", move_start + 4),
+                ("stop_on_lit_disp_branch", branch_at),
+            ] {
+                let mut m = super::super::with_pc_entries(&obj6, |ps| {
+                    let pos = ps.partition_point(|pe| pe.native_offset <= bad_off);
+                    ps.insert(pos, PcEntry { native_offset: bad_off, guest_offset: 0 });
+                });
+                let hm: Header = super::super::record(&m, 0);
+                let so = hm.stops_offset as usize;
+                m[so..so + 4].copy_from_slice(&bad_off.to_le_bytes());
+                m[so + 4..so + 8].copy_from_slice(&0u32.to_le_bytes());
+                admit_both_refuse(&m, base, &p, "forbidden", label);
+            }
+
+            // 17. Literal fallthrough directly into `dispatch` (`srcs.is_empty()` in a synthetic `SETTING_REGION`
+            //     object where `movz w0, #0x0002; movk w0, #0x10, lsl #16` falls directly into `DISPATCH_PLACEHOLDER`).
+            {
+                let mut spage = vec![0x90u8; 4096];
+                spage[0] = 0x90;
+                spage[1] = 0x90;
+                let words: Vec<u32> = vec![
+                    24, // region end
+                    natemu_abi::execution::NOP, // +4: entry NOP
+                    natemu_abi::execution::NOP, // +8: RegionStop
+                    0x5280_0040, // +12: movz w0, #2
+                    0x72a0_0200, // +16: movk w0, #0x10, lsl #16
+                    DISPATCH_PLACEHOLDER, // +20: b . (dispatch relocation, srcs.is_empty()!)
+                ];
+                let region = (words.len() * 4) as u32;
+                let mut code_bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                code_bytes.resize(region as usize + object::TAIL_BYTES, 0);
+                code_bytes[region as usize + object::TAIL_ENTRY_COUNT..][..4].copy_from_slice(&2u32.to_le_bytes());
+                code_bytes[region as usize + object::TAIL_ENTRY_OFFSET..][..4]
+                    .copy_from_slice(&(object::TAIL_BYTES as u32).to_le_bytes());
+                let (b0, k0) = object::pc_delta_bytes(4, 0);
+                let (b1, k1) = object::pc_delta_bytes(4, 1);
+                code_bytes.extend_from_slice(&b0[..k0]);
+                code_bytes.extend_from_slice(&b1[..k1]);
+                code_bytes.resize(code_bytes.len().next_multiple_of(16), 0);
+                let stops_offset = 128 + code_bytes.len();
+                let stop = object::RegionStop { native_offset: 8, guest_offset: 1 };
+                let relocs_offset = stops_offset + 8;
+                let reloc = Reloc {
+                    offset: 20,
+                    kind: object::RELOC_DISPATCH_BRANCH,
+                    register: 0,
+                    size: 0,
+                    reserved: 0,
+                    value: 0,
+                };
+                let total_size = relocs_offset + size_of::<Reloc>();
+                let sh = Header {
+                    magic: object::MAGIC,
+                    version: object::VERSION,
+                    header_size: 128,
+                    total_size: total_size as u32,
+                    guest_bitness: 64,
+                    guest_rip: 0x10_0000,
+                    guest_bytes: 2,
+                    guest_insns: 2,
+                    code_offset: 128,
+                    code_size: code_bytes.len() as u32,
+                    body_offset: 4,
+                    end_marker_offset: object::NONE32,
+                    code_region_end: region,
+                    spill_bytes: 0,
+                    sites_offset: stops_offset as u32,
+                    sites_count: 0,
+                    stops_offset: stops_offset as u32,
+                    stops_count: 1,
+                    relocs_offset: relocs_offset as u32,
+                    relocs_count: 1,
+                    sra_gpr: [4, 7, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 29, 26, 27, 0, 0],
+                    sra_count: 18,
+                    profile: object::PROFILE_SLICE1,
+                    end_reason: object::end_reason::END_OF_INPUT,
+                    settings: object::SETTING_DENSE_PC | object::SETTING_REGION,
+                    feature_bits: 1 << 8,
+                    feature_count: 32,
+                    dcache_line_log2: 4,
+                    span_lo: 0,
+                    pre_nzcv_register: u32::from(PRE_NZCV_REG),
+                };
+                let mut sobj = vec![0u8; total_size];
+                fn raw_bytes2<T>(v: &T) -> &[u8] {
+                    unsafe { std::slice::from_raw_parts((v as *const T).cast(), size_of::<T>()) }
+                }
+                sobj[..128].copy_from_slice(raw_bytes2(&sh));
+                sobj[128..128 + code_bytes.len()].copy_from_slice(&code_bytes);
+                sobj[stops_offset..stops_offset + 8].copy_from_slice(raw_bytes2(&stop));
+                sobj[relocs_offset..relocs_offset + size_of::<Reloc>()].copy_from_slice(raw_bytes2(&reloc));
+                admit_both_refuse(&sobj, 0x10_0000, &spage, "does not follow `mov x0, xR`", "literal_fallthrough_into_dispatch");
+            }
         }
     }
 }

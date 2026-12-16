@@ -377,14 +377,34 @@ class FexcRegionVariantC(unittest.TestCase):
         self.assertEqual(fma_sites[0]['guest_offset'], 10)
 
     def test_stop_bound_relower_and_decline(self):
-        # 1. Giant single-block loop (> 256 native words in one block -> unsplittable, must decline).
-        # Inline `pcmpistri xmm0, xmm1, 0` (66 0f 3a 63 c1 00, 6 B) emits ~70+ native words each without svc #STRING.
-        one_block = bytes.fromhex('660f3a63c100' * 6 + '4883e90175') + bytes([(-6 * 6 - 6) & 0xff]) + b'\xc3'
-        d, rc, obj_bytes = run_region_bytes(one_block, 0x100000)
-        self.assertEqual(rc, 1, d)
-        self.assertEqual(d.get('status'), 'declined')
-        self.assertEqual(d.get('reason'), 'stop_bound_exceeded')
-        self.assertIsNone(obj_bytes)
+        # 1a. Oversized ~270w+ single-block loop (3x inline `pcmpistri xmm0, xmm1, 0` with live `add rdx, rcx`):
+        #     mid-block stop split divides the single block and succeeds with >= 2 stops and <= 256 words!
+        # Each `pcmpistri xmm0, xmm1, 0` (6B) + `add rdx, rcx` (3B) = 9B; 3x = 27B; `sub rdi, 1; jne 0x00` = 6B -> -33.
+        step_insn = '660f3a63c100' + '4801ca'
+        blk_270 = bytes.fromhex(step_insn * 3 + '4883ef0175') + bytes([(-3 * 9 - 6) & 0xff]) + b'\xc3'
+        d, rc, obj_bytes = run_region_bytes(blk_270, 0x100000)
+        self.assertEqual(rc, 0, d)
+        self.assertIsNotNone(obj_bytes)
+        self.assertGreaterEqual(len(d['region']['stops']), 2, 'mid-block split must add an interior stop')
+        self.assertLessEqual(d['region']['max_words_to_stop'], 256)
+
+        # 1b. Oversized ~550w+ single-block loop (6x inline `pcmpistri xmm0, xmm1, 0` + `add rdx, rcx`):
+        #     multi-pass mid-block stop split divides across passes and succeeds with >= 3 stops and <= 256 words!
+        blk_550 = bytes.fromhex(step_insn * 6 + '4883ef0175') + bytes([(-6 * 9 - 6) & 0xff]) + b'\xc3'
+        d1b, rc1b, obj1b = run_region_bytes(blk_550, 0x100000)
+        self.assertEqual(rc1b, 0, d1b)
+        self.assertIsNotNone(obj1b)
+        self.assertGreaterEqual(len(d1b['region']['stops']), 3, '~550w block must split into >= 3 stops')
+        self.assertLessEqual(d1b['region']['max_words_to_stop'], 256)
+
+        # 1c. Single >256w instruction (`vdpps ymm0, ymm1, [fs:rdi+rsi*4+0x123456], 0xff` under `--feature afp=0
+        #     --accurate --simd-unmasked 0x3f` emits >256 words for one instruction): unsplittable, declines `stop_bound_exceeded`.
+        one_huge_insn = bytes.fromhex('64c4e3754084b756341200ff' + '4883e90175ee' + 'c3')
+        d1c, rc1c, obj1c = run_region_bytes(one_huge_insn, 0x100000, '--feature', 'afp=0', '--accurate', '--simd-unmasked', '0x3f')
+        self.assertEqual(rc1c, 1, d1c)
+        self.assertEqual(d1c.get('status'), 'declined')
+        self.assertEqual(d1c.get('reason'), 'stop_bound_exceeded')
+        self.assertIsNone(obj1c)
 
         # 2. Multi-block loop whose initial body exceeds 256 words with only the header stopped,
         # split across 4 blocks (~85 words each with 16-bit `pcmpistri`, imm8=1) so re-lower inserts
@@ -431,7 +451,10 @@ class FexcRegionVariantC(unittest.TestCase):
             ('no_multiblock_gain', bytes.fromhex('4883c0014883c301c3'), [], 'no_multiblock_gain'),
             ('x87', bytes.fromhex('d9e8dec1c3'), [], 'root_cut:x87'),
             ('mmx', bytes.fromhex('0f77c3'), [], 'root_cut:mmx'),
-            ('irreducible', bytes.fromhex('85ff74064883c001eb044883c301ebfa'), [], 'irreducible_cfg'),
+            ('evex_root', bytes.fromhex('62f17c4858c1c3'), [], 'root_cut:decoder_error'),
+            ('lock_add_root', bytes.fromhex('f0480107c3'), [], 'root_cut:lock'),
+            ('xchg_mem_root', bytes.fromhex('488707c3'), [], 'root_cut:rmw_lock'),
+            ('cmpxchg_mem_root', bytes.fromhex('480fb107c3'), [], 'root_cut:rmw_lock'),
             ('sti_cpl0', bytes.fromhex('fb4883c001ebfbc3'), ['--cpl0'], 'root_cut:system'),
             ('verw_cpl0', bytes.fromhex('0f00284883c001ebf9c3'), ['--cpl0'], 'root_cut:system'),
             ('mov_cr8_cpl0', bytes.fromhex('440f22c04883c001ebf8c3'), ['--cpl0'], 'root_cut:system'),
@@ -495,11 +518,9 @@ class FexcRegionVariantC(unittest.TestCase):
         self.assertEqual(entries[:4], ['0x10001b', '0x100000', '0x100009', '0x100012'])
         self.assertEqual(entries[-1], '0x100028')
 
-        # 2. Tight 4-insn loop followed by a giant cold post-loop tail (6x inline `pcmpistri` > 256 words):
-        #    must succeed via `loop_core` fallback instead of declining with `stop_bound_exceeded`!
-        # 0x00: add rax, 1 (4B); sub rcx, 1 (4B); jne 0x00 (2B) -> 10 B loop
-        # 0x0a: 6x pcmpistri xmm0, xmm1, 0 (36 B, > 256 native words) + ret
-        giant_tail = bytes.fromhex('4883c0014883e90175f6' + '660f3a63c100' * 6 + 'c3')
+        # 2. Tight 3-insn loop followed by a giant cold post-loop tail (10x inline `pcmpistri` > 1024 words, exceeding
+        #    even 3 mid-block splits): must succeed via `loop_core` fallback instead of declining `stop_bound_exceeded`!
+        giant_tail = bytes.fromhex('4883c0014883e90175f6' + '660f3a63c100' * 10 + 'c3')
         d2, rc2, obj2 = run_region_bytes(giant_tail, 0x100000)
         self.assertEqual(rc2, 0, d2)
         self.assertEqual(d2.get('status'), 'ok', d2)
@@ -534,6 +555,181 @@ class FexcRegionVariantC(unittest.TestCase):
         self.assertEqual(rc2, 0, d2)
         stack_sites2 = [s for s in d2['sites'] if s['kind'] == 'stack']
         self.assertEqual(len(stack_sites2), 2, f'expected 2 STACK stubs (reset at RegionStop), got {stack_sites2}')
+
+    def test_region_more_than_4_literal_exits_and_priority_ranking(self):
+        # 1. Loop with 6 external literal exits spanning priority tiers:
+        #    - Tier 1 (in-cycle non-cut): taken to 0x102000, taken to 0x103000, fallthrough to 0x100040 (cold block)
+        #    - Tier 2 (non-cycle non-cut, BFS dist 1): taken to 0x104000, taken to 0x105000
+        #    - Tier 3 (CALL): call 0x106000
+        #    - Tier 4 (is_cut): fallthrough into `lock add [rdi], rax` (0x100060)
+        #    Top 4 slots MUST go to the 2 in-cycle exits + 2 BFS-dist-1 non-cycle exits; CALL + is_cut route via dispatch!
+        def jcc32(op2, cur, target):
+            rel = target - (cur + 6)
+            return bytes([0x0f, op2]) + rel.to_bytes(4, 'little', signed=True)
+        def jmp32(cur, target):
+            rel = target - (cur + 5)
+            return b'\xe9' + rel.to_bytes(4, 'little', signed=True)
+        def call32(cur, target):
+            rel = target - (cur + 5)
+            return b'\xe8' + rel.to_bytes(4, 'little', signed=True)
+
+        page = bytearray(b'\x90' * 4096)
+        base = 0x100000
+        # Block 0 (in_cycle, 0x00): cmp rax, 1; je 0x102000 (tier 1)
+        p = 0x00
+        c = bytes.fromhex('4883f801') + jcc32(0x84, base + p + 4, 0x102000)
+        page[p:p + len(c)] = c; p += len(c)
+        # Block 1 (in_cycle): cmp rax, 2; je 0x103000 (tier 1)
+        c = bytes.fromhex('4883f802') + jcc32(0x84, base + p + 4, 0x103000)
+        page[p:p + len(c)] = c; p += len(c)
+        # Block 2 (in_cycle): sub rcx, 1; jne 0x00; falls through to non-cycle block 3
+        c = bytes.fromhex('4883e901') + b'\x75' + bytes([(0 - (p + 6)) & 0xff])
+        page[p:p + len(c)] = c; p += len(c)
+        # Block 3 (non-cycle, BFS dist 1 from cycle): cmp rbx, 1; je 0x104000 (tier 2)
+        c = bytes.fromhex('4883fb01') + jcc32(0x84, base + p + 4, 0x104000)
+        page[p:p + len(c)] = c; p += len(c)
+        # Block 4 (non-cycle, BFS dist 2): cmp rbx, 2; je 0x105000 (tier 2)
+        c = bytes.fromhex('4883fb02') + jcc32(0x84, base + p + 4, 0x105000)
+        page[p:p + len(c)] = c; p += len(c)
+        # Block 5 (non-cycle, BFS dist 3): cmp rbx, 3; je blk_call (tier 3), fallthrough -> blk_cut (tier 4)
+        blk_cut_off = p + 4 + 6
+        blk_call_off = blk_cut_off + 9
+        c = bytes.fromhex('4883fb03') + jcc32(0x84, base + p + 4, base + blk_call_off)
+        page[p:p + len(c)] = c; p += len(c)
+        # blk_cut (tier 4, fallthrough of Block 5): add rdx, 1 (4 B); lock add [rdi], rax (4 B, cut!); ret (1 B)
+        assert p == blk_cut_off
+        cut_rip = base + p + 4
+        c = bytes.fromhex('4883c201' + 'f0480107' + 'c3')
+        page[p:p + len(c)] = c; p += len(c)
+        # blk_call (tier 3, taken target of Block 5): call 0x106000
+        assert p == blk_call_off
+        c = call32(base + p, 0x106000)
+        page[p:p + len(c)] = c; p += len(c)
+
+        d, rc, obj = run_region_bytes(bytes(page), base)
+        self.assertEqual(rc, 0, d)
+        self.assertIsNotNone(obj)
+        link_relocs = [r for r in d['code']['relocations'] if r['kind'] == 'guest_rip_move' and r.get('register') == 0]
+        disp_relocs = [r for r in d['code']['relocations'] if r['kind'] == 'dispatch_branch']
+        self.assertEqual(len(link_relocs), 4, f'expected exactly 4 svc #LINK relocs, got {link_relocs}')
+        self.assertEqual(len(disp_relocs), 1, f'expected 1 shared dispatch_branch for >4 cold exits, got {disp_relocs}')
+        linked_targets = {int(r['guest_rip'], 16) for r in link_relocs}
+        self.assertEqual(linked_targets, {0x102000, 0x103000, 0x104000, 0x105000},
+                         f'priority ranking must give 4 link slots to tier 1+2 exits, not CALL/cut; got {linked_targets}')
+        # Verify the cold CALL (0x106000) and cut exit (cut_rip) both branch to shared dispatch_branch!
+        w = words_in(d['code']['hex'], d['code']['layout']['code_region_end'])
+        disp_off = disp_relocs[0]['offset']
+        b_to_disp = [
+            i * 4 for i, ins in enumerate(w)
+            if i * 4 != disp_off and (ins & 0xfc000000) == 0x14000000
+            and i * 4 + ((((ins << 6) & 0xffffffff) - (1 << 32 if ins & 0x02000000 else 0)) >> 6) * 4 == disp_off
+        ]
+        self.assertEqual(len(b_to_disp), 2, f'expected 2 cold literal exits branching to shared dispatch, got {b_to_disp}')
+
+        # 2. 5 CALL exits + 1 cut exit: all 4 link slots go to CALLs (`fexc_region_link_targets` empty,
+        #    `fexc_region_limit_links` MUST still route the 5th CALL and the cut exit via shared dispatch!).
+        page2 = bytearray(b'\x90' * 4096)
+        p = 0x00
+        # Loop header 0x00: cmp rax, k; je call_k (k=1..5); sub rcx, 1; jne 0x00; lock add [rdi], rax
+        call_offs = [0x80 + i * 8 for i in range(5)]
+        for idx in range(5):
+            c = bytes([0x48, 0x83, 0xf8, idx + 1]) + jcc32(0x84, base + p + 4, base + call_offs[idx])
+            page2[p:p + len(c)] = c; p += len(c)
+        c = bytes.fromhex('4883e901') + b'\x75' + bytes([(0 - (p + 6)) & 0xff])
+        page2[p:p + len(c)] = c; p += len(c)
+        page2[p:p + 5] = bytes.fromhex('f0480107c3')  # cut at lock add
+        for idx, co in enumerate(call_offs):
+            page2[co:co + 5] = call32(base + co, 0x102000 + idx * 0x100)
+        d2, rc2, obj2 = run_region_bytes(bytes(page2), base)
+        self.assertEqual(rc2, 0, d2)
+        self.assertIsNotNone(obj2)
+        link_relocs2 = [r for r in d2['code']['relocations'] if r['kind'] == 'guest_rip_move' and r.get('register') == 0]
+        disp_relocs2 = [r for r in d2['code']['relocations'] if r['kind'] == 'dispatch_branch']
+        self.assertEqual(len(link_relocs2), 4)
+        self.assertEqual(len(disp_relocs2), 1)
+
+    def test_region_plain_rmw_allowed_and_lock_still_cut(self):
+        # Plain non-LOCK memory RMWs (`add [rdi], rax; inc dword [rsi]; xor [rdx], rbx`) stay inside the region,
+        # while a non-root `lock add [rdi], rax` or `xchg [rdi], rax` is cleanly cut to an external literal exit.
+        # 0x00: add [rdi], rax (48 01 07)
+        # 0x03: inc dword [rsi] (ff 06)
+        # 0x05: xor [rdx], rbx (48 31 1a)
+        # 0x08: test r8, r8 (4d 85 c0)
+        # 0x0b: je 0x13 (74 06) -> non-root lock add
+        # 0x0d: sub rcx, 1 (48 83 e9 01)
+        # 0x11: jne 0x00 (75 ed)
+        # 0x13: lock add [rdi], rax (f0 48 01 07) -> cut!
+        # 0x17: ret (c3)
+        code = bytes.fromhex('480107ff0648311a4d85c074064883e90175edf0480107c3')
+        d, rc, obj = run_region_bytes(code, 0x100000)
+        self.assertEqual(rc, 0, d)
+        self.assertIsNotNone(obj)
+        goffs = {i['offset'] for i in d['guest']['instructions']}
+        self.assertTrue({0x00, 0x03, 0x05}.issubset(goffs), f'plain RMWs must stay inside region; got {goffs}')
+        self.assertNotIn(0x13, goffs, 'non-root lock add must be cut')
+        # Verify the cut target 0x100013 appears as an external literal exit.
+        link_targets = {int(r['guest_rip'], 16) for r in d['code']['relocations'] if r['kind'] == 'guest_rip_move' and r.get('register') == 0}
+        self.assertIn(0x100013, link_targets)
+
+        # Also check non-root `xchg [rdi], rax` (48 87 07) is cut:
+        code_xchg = bytes.fromhex('4801074d85c074064883e90175f2488707c3')
+        dx, rcx, _ = run_region_bytes(code_xchg, 0x100000)
+        self.assertEqual(rcx, 0, dx)
+        self.assertNotIn(0x0e, {i['offset'] for i in dx['guest']['instructions']})
+
+    def test_region_non_root_evex_cuts(self):
+        # Loop with both branch-to-EVEX (0x14) and fallthrough-to-EVEX (0x1a): both must cleanly cut to external exits.
+        # 0x00: add rax, 1 (48 83 c0 01)
+        # 0x04: test rdi, rdi (48 85 ff)
+        # 0x07: je 0x14 (74 0b) -> branch-to-EVEX
+        # 0x09: sub rcx, 1 (48 83 e9 01)
+        # 0x0d: jne 0x00 (75 f1)
+        # 0x0f: add rdx, 1 (48 83 c2 01) -> falls through into EVEX at 0x13? Put EVEX at 0x13 & 0x1a.
+        # Let's keep exact offsets:
+        # 0x00: 48 83 c0 01       add rax, 1
+        # 0x04: 48 85 ff          test rdi, rdi
+        # 0x07: 74 11             je 0x1a (branch-to-EVEX)
+        # 0x09: 48 83 e9 01       sub rcx, 1
+        # 0x0d: 75 f1             jne 0x00
+        # 0x0f: 48 83 c2 01       add rdx, 1 (falls through into EVEX at 0x13!)
+        # 0x13: 62 f1 7c 48 58 c1 vaddps zmm0, zmm0, zmm1 (6 B, end 0x19)
+        # 0x19: c3                ret
+        # 0x1a: 62 f1 7c 48 58 c2 vaddps zmm0, zmm0, zmm2 (6 B)
+        # 0x20: c3                ret
+        code = bytes.fromhex('4883c0014885ff74114883e90175f14883c201' + '62f17c4858c1c3' + '62f17c4858c2c3')
+        d, rc, obj = run_region_bytes(code, 0x100000)
+        self.assertEqual(rc, 0, d)
+        self.assertIsNotNone(obj)
+        goffs = {i['offset'] for i in d['guest']['instructions']}
+        self.assertIn(0x0f, goffs)
+        self.assertNotIn(0x13, goffs)
+        self.assertNotIn(0x1a, goffs)
+        link_targets = {int(r['guest_rip'], 16) for r in d['code']['relocations'] if r['kind'] == 'guest_rip_move' and r.get('register') == 0}
+        self.assertEqual(link_targets, {0x100013, 0x10001a})
+
+    def test_region_irreducible_multi_entry_loop(self):
+        # Classic 2-entry irreducible cycle (previously declined as `irreducible_cfg`):
+        # 0x00: 85 ff        test edi, edi
+        # 0x02: 74 08        je 0x0c (entry 2 of cycle!)
+        # 0x04: 48 83 c0 01  add rax, 1 (entry 1 of cycle!)
+        # 0x08: 48 83 e9 01  sub rcx, 1
+        # 0x0c: 48 83 c3 01  add rbx, 1 (entry 2 of cycle!)
+        # 0x10: 48 85 c9     test rcx, rcx
+        # 0x13: 75 ef        jne 0x04
+        # 0x15: c3           ret
+        code = bytes.fromhex('85ff74084883c0014883e9014883c3014885c975efc3')
+        d, rc, obj = run_region_bytes(code, 0x100000)
+        self.assertEqual(rc, 0, d)
+        self.assertIsNotNone(obj)
+        self.assertGreaterEqual(len(d['region']['stops']), 1)
+        self.assertLessEqual(d['region']['max_words_to_stop'], 256)
+        # Also test the original two-entry cycle with zero exit: `85ff74064883c001eb044883c301ebfa`
+        code2 = bytes.fromhex('85ff74064883c001eb044883c301ebfa')
+        d2, rc2, obj2 = run_region_bytes(code2, 0x100000)
+        self.assertEqual(rc2, 0, d2)
+        self.assertIsNotNone(obj2)
+        self.assertGreaterEqual(len(d2['region']['stops']), 1)
+        self.assertLessEqual(d2['region']['max_words_to_stop'], 256)
 
 
 if __name__ == '__main__':

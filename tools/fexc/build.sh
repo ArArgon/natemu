@@ -12,7 +12,7 @@ case $build in /*) ;; *) build=$PWD/$build ;; esac   # git -C below would resolv
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 fex=$root/third_party/FEX
-pin=6f5b5c24d78c615741ec4f4aa7cabb75eed01b48   # == third_party/FEX gitlink: Stage 2 Variant C forward-only FexcCarried alignment propagation in region mode on c5d0f48
+pin=03299ee5c789284939ca3adb9bf1b208c12b27a8   # == third_party/FEX gitlink: Stage 2 Variant C cold >4 literal exit routing via FexcSharedDispatchLabel on 6f5b5c2
 # FEXC_PIN and FEXC_TOOLS (testkit's fexc_at): another revision's compiler, from its FEX pin and a copy of its tools/fexc;
 # the pin is then not this checkout's gitlink, and that copy's smoke check (which reads the checkout around it) is not run.
 other=${FEXC_PIN:+1}
