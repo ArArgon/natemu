@@ -1023,6 +1023,10 @@ smoke = true
 argv = ["tests/system/run_tier0.py", "--mode", "off", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 smoke = true
 
+[suite.cases."tier0-handoff"]
+argv = ["tests/system/run_tier0.py", "--mode", "handoff", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { debug.translation = { tier0 = true } }
+
 [suite.cases."tier0-slot"]
 argv = ["tests/system/run_tier0.py", "--mode", "slot", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 launch = { debug.translation = { tier0 = true, promotion = "slot", check_block_at = true, check_links = true }, debug.run.counters = true }

@@ -249,10 +249,18 @@ round trip, FEX IR/register allocation, and host admission for covered 64-bit bl
     through to synchronous blocking `fexc`. Admits all 64-bit privilege levels (CPL-0 and CPL-3) and declines under
     `REUSE_OFF`, debug/stepping, fences, and non-RAM pages.
 - **Subset & ABI contract:** covers core 64-bit integer instructions, `LOCK` atomics / memory `XCHG`, and leaf SSE
-  moves/XORs (gated on `CR0.EM`/`CR0.TS`/`CR4.OSFXSR`); cuts `REP` strings, 32-bit mode, FP/SIMD beyond leaf moves,
-  and system/page-crossing-0 instructions cleanly to `fexc`. Emits directly to FEX's exact `slice1` register map (`SRA`),
-  boundary flag convention (`NZCV` with `C = !CF`, `x26` PF, `x27` AF), and commit-after-memory `Site` contracts so
-  faults, split stores, split locks, and doorbell `cache::tail` stops work identically to `fexc` blocks.
+  moves/XORs (gated on `CR0.EM`/`CR0.TS`/`CR4.OSFXSR`); leaves the rest (`REP` strings, 32-bit mode, FP/SIMD beyond leaf
+  moves, system instructions, a first instruction that crosses the page) to `fexc`. Emits directly to FEX's exact
+  `slice1` register map (`SRA`), boundary flag convention (`NZCV` with `C = !CF`, `x26` PF, `x27` AF), and
+  commit-after-memory `Site` contracts so faults, split stores, split locks, and doorbell `cache::tail` stops work
+  identically to `fexc` blocks.
+- **Whole-block handoff.** Where straight-line code reaches an instruction Tier-0 does not support but `fexc` translates
+  inside a block (FP/SIMD while SSE is enabled; DIV, SHLD, POPCNT, PUSHF, fences and the like: `fexc_joins` in
+  `tier0/mod.rs`), Tier-0 declines the whole block, so `fexc` makes one block instead of a Tier-0 prefix and a `fexc`
+  rest. The decision uses the decode loop's state at the stop; nothing has been emitted or placed. The block is still cut
+  before that instruction when a conditional exit precedes it (it may never run), and before what would not join: system
+  instructions, `REP` strings and `LOCK NEG` (they can restart at their own RIP), and forms `fexc` cuts or the resident
+  runs. `blocks_cut` counts declined blocks and `stop_index` the instruction that caused each.
 - **Local instruction selection and fusion.** The emitter uses the existing flag liveness results to choose the
   destination of a compare or test and to avoid copies on constant shifts and rotates. A 32- or 64-bit register
   `MOV` can supply the source of the next same-width register shift, rotate, or simple ALU operation if it overwrites

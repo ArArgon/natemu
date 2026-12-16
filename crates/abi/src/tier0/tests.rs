@@ -302,6 +302,70 @@ fn lockable_and_stop_index_helpers() {
     assert_eq!(stop_index(&[0x66, 0x0f, 0x38, 0x00, 0xc0]), 256 + 0x38);
 }
 
+/// Straight-line code up to an instruction `fexc` compiles is left to it whole; anything else is cut as before.
+#[test]
+fn straight_line_handoff() {
+    use crate::code_object::end_reason::{SYSTEM_INSTRUCTION, UNSUPPORTED_FORM};
+    let on = EmitConfig::default();
+    let off = EmitConfig { sse_enabled: false, ..on };
+    let after = |prefix: &[u8], seq: &[u8], cfg: &EmitConfig| decode_block(CODE, &[prefix, seq].concat(), cfg);
+    let fp: &[&[u8]] = &[
+        &[0xf2, 0x0f, 0x58, 0xc1],             // addsd xmm0, xmm1
+        &[0xf2, 0x48, 0x0f, 0x2a, 0xc0],       // cvtsi2sd xmm0, rax
+        &[0x66, 0x44, 0x0f, 0xfe, 0xc1],       // paddd xmm8, xmm1
+        &[0x66, 0x0f, 0x38, 0x00, 0xc1],       // pshufb xmm0, xmm1
+        &[0x66, 0x0f, 0x3a, 0x0f, 0xc1, 0x08], // palignr xmm0, xmm1, 8
+        &[0xc5, 0xf5, 0x58, 0xc2],             // vaddpd ymm0, ymm1, ymm2
+        &[0xd8, 0xc1],                         // fadd st0, st1
+        &[0x0f, 0x6f, 0x03],                   // movq mm0, [rbx]
+    ];
+    let int: &[&[u8]] = &[
+        &[0xf7, 0xf1],                               // div ecx
+        &[0x48, 0xf7, 0x3b],                         // idiv qword [rbx]
+        &[0xd1, 0xd0],                               // rcl eax, 1
+        &[0x9c],                                     // pushf
+        &[0x48, 0xab],                               // stosq
+        &[0xe2, 0xfe],                               // loop $
+        &[0x0f, 0xa4, 0xc8, 0x05],                   // shld eax, ecx, 5
+        &[0xf3, 0x48, 0x0f, 0xb8, 0xc1],             // popcnt rax, rcx
+        &[0x48, 0x0f, 0xc3, 0x03],                   // movnti [rbx], rax
+        &[0xf0, 0x48, 0x0f, 0xc7, 0x0b],             // lock cmpxchg16b [rbx]
+        &[0x48, 0x0f, 0xc7, 0x0b],                   // cmpxchg16b [rbx]
+        &[0x0f, 0xae, 0xf0],                         // mfence
+        &[0xf0, 0x11, 0x0b],                         // lock adc [rbx], ecx
+        &[0xf0, 0x83, 0x1b, 0x01],                   // lock sbb dword [rbx], 1
+    ];
+    for &seq in fp.iter().chain(int) {
+        let stop = after(&[0x90], seq, &on).unwrap_err();
+        assert_eq!((stop.reason, stop.is_system), (StopReason::Handoff, false), "{seq:02x?}");
+        assert_eq!(usize::from(stop.stop_index), stop_index(seq), "{seq:02x?}");
+        // As the first instruction it is refused as ever, and after a conditional exit the prefix stays Tier-0's.
+        assert_eq!(after(&[], seq, &on).unwrap_err().reason, StopReason::Unsupported, "{seq:02x?}");
+        let p = after(&[0x90, 0x74, 0x10], seq, &on).unwrap();
+        assert_eq!((p.count, p.end_reason), (2, UNSUPPORTED_FORM), "{seq:02x?}");
+    }
+    // Under CR0.EM/TS or without CR4.OSFXSR fexc cuts before the FP/SIMD forms (#UD, #NM), so nothing would be joined.
+    for &seq in fp {
+        let p = after(&[0x90], seq, &off).unwrap();
+        assert_eq!((p.count, p.end_reason), (1, UNSUPPORTED_FORM), "{seq:02x?}");
+    }
+    let cut: &[(&[u8], u8)] = &[
+        (&[0xf3, 0x48, 0xab], UNSUPPORTED_FORM),       // rep stosq
+        (&[0xf2, 0xae], UNSUPPORTED_FORM),             // repne scasb
+        (&[0xf0, 0xf7, 0x1b], UNSUPPORTED_FORM),       // lock neg dword [rbx]
+        (&[0xd3, 0x13], UNSUPPORTED_FORM),             // rcl dword [rbx], cl: the resident's
+        (&[0x9d], UNSUPPORTED_FORM),                   // popf
+        (&[0x0f, 0xae, 0x03], UNSUPPORTED_FORM),       // fxsave [rbx]
+        (&[0x66, 0x0f, 0xf7, 0xc1], UNSUPPORTED_FORM), // maskmovdqu xmm0, xmm1
+        (&[0x66, 0x0f, 0xa5, 0xc8], UNSUPPORTED_FORM), // shld ax, cx, cl
+        (&[0xfa], SYSTEM_INSTRUCTION),                 // cli
+    ];
+    for &(seq, reason) in cut {
+        let p = after(&[0x90], seq, &on).unwrap();
+        assert_eq!((p.count, p.end_reason), (1, reason), "{seq:02x?}");
+    }
+}
+
 #[test]
 fn random_bytes_never_panic() {
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
@@ -468,20 +532,15 @@ fn decode_block_boundaries_limits_and_stops() {
     let p_jcc = decode_block(CODE, &four_jcc, &cfg).unwrap();
     assert_eq!((p_jcc.count, p_jcc.guest_bytes), (6, 12));
 
-    // Clean stops before System, Stop, REP string, illegal LOCK, LOCK ADC/SBB/NEG
+    // Clean stops before what fexc would not join to the block either, and before REP strings and LOCK NEG
     let cuts: &[(&[u8], bool, u8)] = &[
         (&[0x90, 0x0f, 0xa2], true, crate::code_object::end_reason::SYSTEM_INSTRUCTION), // cpuid
         (&[0x90, 0x0f, 0x05], true, crate::code_object::end_reason::SYSTEM_INSTRUCTION), // syscall
         (&[0x90, 0xf3, 0xa4], false, crate::code_object::end_reason::UNSUPPORTED_FORM),  // rep movsb
         (&[0x90, 0xf3, 0xaa], false, crate::code_object::end_reason::UNSUPPORTED_FORM),  // rep stosb
         (&[0x90, 0x8c, 0xc0], false, crate::code_object::end_reason::UNSUPPORTED_FORM),  // mov ax, es
-        (&[0x90, 0x9c], false, crate::code_object::end_reason::UNSUPPORTED_FORM),        // pushf
-        (&[0x90, 0xf7, 0xf1], false, crate::code_object::end_reason::UNSUPPORTED_FORM),  // div ecx
-        (&[0x90, 0xd1, 0xd0], false, crate::code_object::end_reason::UNSUPPORTED_FORM),  // rcl eax, 1
         (&[0x90, 0x66, 0x0f, 0xc8], false, crate::code_object::end_reason::UNSUPPORTED_FORM), // 16-bit bswap
         (&[0x90, 0xf0, 0x01, 0xc8], false, crate::code_object::end_reason::UNSUPPORTED_FORM), // lock add reg, reg
-        (&[0x90, 0xf0, 0x11, 0x0b], false, crate::code_object::end_reason::UNSUPPORTED_FORM), // lock adc [rbx], ecx
-        (&[0x90, 0xf0, 0x19, 0x0b], false, crate::code_object::end_reason::UNSUPPORTED_FORM), // lock sbb [rbx], ecx
         (&[0x90, 0xf0, 0xf7, 0x1b], false, crate::code_object::end_reason::UNSUPPORTED_FORM), // lock neg [rbx]
     ];
     for &(seq, is_sys, er) in cuts {

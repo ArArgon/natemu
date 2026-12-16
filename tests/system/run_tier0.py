@@ -2,6 +2,8 @@
 """Directed Tier-0 and Tier-0 promotion runtime tests:
 
 - `on` / `off`: baseline EL1 Tier-0-only compilation vs `fexc`-only fallback.
+- `handoff`: straight-line blocks with an instruction only `fexc` compiles (FP, DIV) go to it whole: exact results,
+  entered at the top and at the FP instruction, and no Tier-0 block for the integer prefix.
 - `slot`: Tier-0 `SLOTTED` placement (`promotion = "slot"`) with `check_block_at` and `check_links`.
 - `forced-identical` / `forced-fexc`: deterministic `promotion_force_rip` replacement, verifying exact
   architectural results, `installed >= 1`, `placed_detached >= 1`, `detached_samples >= 1`,
@@ -69,6 +71,59 @@ def _build_program():
         'cpl 0',
         'if 0',
         'gpr ' + ' '.join(hex(STACK_TOP) if r == 'rsp' else '0x0' for r in P.REGS),
+    ]
+    return '\n'.join(lines) + '\n', end_rip
+
+
+def _build_handoff_program():
+    # Each `jmp` starts a block; `fp`, `mid` and `quot` have integer instructions, then one Tier-0 does not translate.
+    main_bytes = P.asm(f"""org {CODE:#x}
+    mov rax, cr4
+    or rax, 0x200
+    mov cr4, rax
+    mov rcx, 100
+    xorps xmm0, xmm0
+    jmp .fp
+.fp:
+    mov rax, rcx
+    add rbx, rax
+    cvtsi2sd xmm1, rax
+    addsd xmm0, xmm1
+    dec rcx
+    jnz .fp
+    mov rsi, 50
+    jmp .quot
+.quot:
+    lea rax, [rsi + rsi*8]
+    xor edx, edx
+    mov r9d, 7
+    div r9
+    add r10, rax
+    add r11, rdx
+    dec rsi
+    jnz .quot
+    mov r8, 3
+    jmp .mid
+.top:
+    add r12, 5
+    mov rax, r8
+.mid:
+    cvtsi2sd xmm1, r8
+    addsd xmm0, xmm1
+    dec r8
+    jnz .top
+    cvttsd2si r13, xmm0
+""")
+    end_rip = CODE + len(main_bytes)
+    lines = [
+        'identity',
+        f'body {CODE:#x} {main_bytes.hex()}',
+        'cpu',
+        f'rip {CODE:#x}',
+        'rflags 0x2',
+        'cpl 0',
+        'if 0',
+        'gpr ' + ' '.join('0x0' for _ in P.REGS),
     ]
     return '\n'.join(lines) + '\n', end_rip
 
@@ -220,7 +275,7 @@ def main():
     ap.add_argument('--launch', type=pathlib.Path, required=True)
     ap.add_argument(
         '--mode',
-        choices=('on', 'off', 'slot', 'forced-identical', 'forced-fexc', 'sampled-identical', 'sampled-fexc', 'iret-rf'),
+        choices=('on', 'off', 'handoff', 'slot', 'forced-identical', 'forced-fexc', 'sampled-identical', 'sampled-fexc', 'iret-rf'),
         required=True,
     )
     a = ap.parse_args()
@@ -232,6 +287,8 @@ def main():
 
     if a.mode in ('on', 'off', 'slot'):
         text, end_rip = _build_program()
+    elif a.mode == 'handoff':
+        text, end_rip = _build_handoff_program()
     elif a.mode in ('forced-identical', 'forced-fexc'):
         text, end_rip = _build_promo_program(150_000_000)
     elif a.mode in ('sampled-identical', 'sampled-fexc'):
@@ -271,6 +328,15 @@ def main():
                             problems.append(f"block_at checks={k1.get('block_at_oracle_checks')} mismatches={k1.get('block_at_oracle_mismatches')}")
                         if c.get('links_check') != 'ok' or 'check_links ok' not in err:
                             problems.append(f"links_check={c.get('links_check')} check_links_in_err={'check_links ok' in err}")
+            elif a.mode == 'handoff':
+                want = {'rbx': 5050, 'r10': sum(9 * i // 7 for i in range(1, 51)), 'r11': sum(9 * i % 7 for i in range(1, 51)),
+                        'r12': 10, 'r13': 5056}
+                wrong = {r: (g[r], v) for r, v in want.items() if g[r] != v}
+                if wrong:
+                    problems.append(f'wrong results (got, want): {wrong}')
+                # Tier-0 compiles the two setup blocks; a third would be the integer prefix of `fp`, `quot` or `top`.
+                if not t0 or t0['blocks_compiled'] != 2 or t0['stop_index'].get('0f_2a') != 3 or t0['stop_index'].get('f7') != 1:
+                    problems.append(f'tier0={t0}, want blocks_compiled 2 and the stops 0f_2a 3 (fp, top, mid), f7 1 (quot)')
             elif a.mode in ('forced-identical', 'forced-fexc', 'sampled-identical', 'sampled-fexc'):
                 n = g['r8']
                 if n < 0x10000:

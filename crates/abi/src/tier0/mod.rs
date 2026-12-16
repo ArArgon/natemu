@@ -160,6 +160,8 @@ pub enum StopReason {
     Unsupported,
     Fault(Fault),
     BufferTooSmall,
+    /// `fexc` compiles the block whole ([`fexc_joins`]).
+    Handoff,
 }
 
 /// Refusal returned when Tier-0 cannot emit a block starting at `rip`.
@@ -281,9 +283,58 @@ pub const fn is_supported_for(i: &decode::Insn, sse_enabled: bool) -> bool {
     (!is_sse(i) || sse_enabled) && is_supported(i)
 }
 
-/// Decodes a single-page basic block starting at `rip` using fixed stack storage.
-/// Continues past not-taken `Jcc` up to `max_link_points` total literal exits, stopping cleanly
-/// before page crossings, unsupported/system/`REP` opcodes, or exceeding `max_insns`/`max_guest_bytes`.
+/// Whether `fexc` translates the instruction at the start of `bytes`, which Tier-0 does not, into the same block as the
+/// instructions before it. False for what `fexc` cuts or leaves to the resident (system instructions, FXSAVE, MASKMOV,
+/// FP/SIMD under `CR0.EM`/`CR0.TS`, ...) and for `REP` strings and `LOCK NEG`, which can restart at their own RIP. Only a
+/// choice of compiler: a wrong answer costs time, never correctness. The forms are `tools/fexc/shim/fexc_slice1.inc`'s.
+fn fexc_joins(bytes: &[u8], sse_enabled: bool) -> bool {
+    let (mut opsize, mut rep, mut lock) = (false, false, false);
+    let mut i = 0;
+    while let Some(&p) = bytes.get(i) {
+        match p {
+            0x66 => opsize = true,
+            0xf2 | 0xf3 => rep = true,
+            0xf0 => lock = true,
+            0x26 | 0x2e | 0x36 | 0x3e | 0x40..=0x4f | 0x64 | 0x65 | 0x67 => {}
+            _ => break,
+        }
+        i += 1;
+    }
+    let at = |k: usize| bytes.get(i + k).copied().unwrap_or(0);
+    let is_reg = |modrm: u8| modrm >> 6 == 3;
+    let group = |modrm: u8| modrm >> 3 & 7;
+    if lock {
+        // ADC, SBB and CMPXCHG8B/16B with a memory destination.
+        return match at(0) {
+            0x0f => at(1) == 0xc7 && !opsize && !is_reg(at(2)) && group(at(2)) == 1,
+            0x10 | 0x11 | 0x18 | 0x19 => !is_reg(at(1)),
+            0x80 | 0x81 | 0x83 => !is_reg(at(1)) && matches!(group(at(1)), 2 | 3),
+            _ => false,
+        };
+    }
+    match at(0) {
+        // VEX (AVX, FMA, BMI) and x87.
+        0xc4 | 0xc5 | 0xd8..=0xdf => sse_enabled,
+        // DIV, IDIV; RCL, RCR of a register; PUSHF, SAHF, LAHF, XLAT; LOOPcc, JRCXZ; a string instruction without REP.
+        0xf6 | 0xf7 => group(at(1)) >= 6,
+        0xc0 | 0xc1 | 0xd0..=0xd3 => is_reg(at(1)),
+        0x9c | 0x9e | 0x9f | 0xa4..=0xa7 | 0xaa..=0xaf | 0xd7 | 0xe0..=0xe3 => !rep,
+        0x0f => match at(1) {
+            // MMX and SSE to SSE4.2, AES, SHA, and the general-register forms of the three-byte maps.
+            0x12..=0x17 | 0x2a..=0x2f | 0x38 | 0x3a | 0x50..=0x77 | 0x7c..=0x7f => sse_enabled,
+            0xc2 | 0xc4..=0xc6 | 0xd0..=0xf6 | 0xf8..=0xfe => sse_enabled,
+            // SHLD, SHRD; POPCNT; MOVNTI; CMPXCHG8B/16B; LFENCE, MFENCE, SFENCE.
+            0xa4 | 0xa5 | 0xac | 0xad => !opsize && !rep,
+            0xb8 => rep,
+            0xc3 => !opsize && !rep,
+            0xc7 => !opsize && !rep && !is_reg(at(2)) && group(at(2)) == 1,
+            0xae => !opsize && !rep && is_reg(at(2)) && group(at(2)) >= 5,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 use core::mem::MaybeUninit;
 
 /// Metadata summary returned by [`decode_block_into`].
@@ -297,7 +348,8 @@ pub struct BlockHeader {
 }
 
 /// Decodes a single-page basic block starting at `rip` directly into `insns_out[..count]` without
-/// initializing unused entries, returning its compact [`BlockHeader`].
+/// initializing unused entries, returning its compact [`BlockHeader`]. Straight-line code that stops at an
+/// instruction `fexc` compiles ([`fexc_joins`]) is refused ([`StopReason::Handoff`]), so `fexc` makes one block of both.
 pub fn decode_block_into(
     rip: u64,
     bytes: &[u8],
@@ -439,6 +491,14 @@ pub fn decode_block_into(
         }
     }
 
+    // (After a conditional exit the unsupported instruction may never run, so that block is still cut before it.)
+    if reason == end_reason::UNSUPPORTED_FORM && cond_exits == 0 && fexc_joins(&bytes[off..limit], cfg.sse_enabled) {
+        return Err(EmitStop {
+            stop_index: stop_index(&bytes[off..limit]) as u16,
+            is_system: false,
+            reason: StopReason::Handoff,
+        });
+    }
     if count == max_insns && reason == end_reason::END_OF_INPUT {
         reason = end_reason::MAX_INSTRUCTIONS;
     }
