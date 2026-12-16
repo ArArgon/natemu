@@ -2584,8 +2584,8 @@ impl<'a> Verifier<'a> {
             .collect();
         // (32-bit code: multiples of 4, and the 32-bit forms `add|sub{s} wD, wN, #imm` and `mov wD, wN` too: the low bits are the same.)
         let (slot, sf) = (self.slot() as i64, if self.c.bits32 { 0x7fff_ffffu32 } else { !0 });
-        // Stage 2 Variant C (B8): clear alignment masks at every `RegionStop`, every backward-branch target, and every
-        // cross-instruction branch target so alignment facts never leak across guest block boundaries.
+        // Stage 2 Variant C: clear alignment masks at every `RegionStop` (preemption/resume starts with unknown
+        // alignment) and every backward-branch target, matching `JIT.cpp`'s forward-only `FexcCarried` propagation.
         let mut clear_at = vec![false; n];
         if self.c.region {
             for st in self.c.stops {
@@ -2596,10 +2596,7 @@ impl<'a> Verifier<'a> {
             }
             for &(src, t) in &self.branches {
                 let idx = (t / 4) as usize;
-                if idx < n
-                    && (t <= src
-                        || self.instruction(src).map(|x| x.0) != self.instruction(t).map(|x| x.0))
-                {
+                if idx < n && t <= src {
                     clear_at[idx] = true;
                 }
             }
@@ -2740,6 +2737,19 @@ impl<'a> Verifier<'a> {
             let srcs = &self.branches
                 [self.branches.partition_point(|&(_, t)| t < offset)..self.branches.partition_point(|&(_, t)| t <= offset)];
             if self.c.region {
+                let valid_guest_step = |g: u32, dest: u64| -> bool {
+                    let insn = self.guest_insn(g);
+                    let end = self.c.address(u64::from(g) + insn.len() as u64);
+                    let direct = super::branch_target(insn, end);
+                    let (o, _) = crate::system::opcode_at(insn);
+                    let no_fallthrough = matches!(insn.get(o), Some(0xeb | 0xe9 | 0xe8 | 0xc2 | 0xc3));
+                    direct == Some(dest) || (dest == end && !no_fallthrough)
+                };
+                let pcs_at = |off: u32| -> &[PcEntry] {
+                    let lo = self.c.pcs.partition_point(|p| p.native_offset < off);
+                    let hi = self.c.pcs.partition_point(|p| p.native_offset <= off);
+                    &self.c.pcs[lo..hi]
+                };
                 let falls = offset > ENTRY_OFFSET
                     && self.insn(offset - 4).is_some_and(|i| i.falls_through());
                 let fall_owner = falls.then(|| {
@@ -2765,12 +2775,19 @@ impl<'a> Verifier<'a> {
                         }
                         continue;
                     }
-                    let insn = self.guest_insn(g);
-                    let end = self.c.address(u64::from(g) + insn.len() as u64);
-                    let direct = super::branch_target(insn, end);
-                    let (o, _) = crate::system::opcode_at(insn);
-                    let no_fallthrough = matches!(insn.get(o), Some(0xeb | 0xe9 | 0xe8 | 0xc2 | 0xc3));
-                    if direct != Some(target) && !(target == end && !no_fallthrough) {
+                    let direct_ok = valid_guest_step(g, target);
+                    let two_hop_ok = !direct_ok
+                        && src.is_some()
+                        && pcs_at(offset).iter().any(|p| {
+                            let g_exit = p.guest_offset;
+                            g_exit != g
+                                && g_exit >= self.c.span_lo
+                                && g_exit < span_hi
+                                && valid_guest_step(g, self.c.address(u64::from(g_exit)))
+                                && valid_guest_step(g_exit, target)
+                        });
+                    if !direct_ok && !two_hop_ok {
+                        let insn = self.guest_insn(g);
                         return Err(format!(
                             "exit at {at:#x}: literal {target:#x} is not a valid target of guest {insn:02x?} at {:#x} (branch at {})",
                             self.c.address(u64::from(g)),
@@ -6787,6 +6804,78 @@ mod tests {
         assert!(stop_bt.native_offset >= ENTRY_OFFSET + 4);
         assert_eq!(stop_bt.guest_offset, 0x06);
         check_both(&obj_bt, 0x10_0000, &bt_page, "bottom_tested_entry_jmp_fallthrough");
+
+        // 8. Stage 2 P0 regression: exact 257-byte KDE/Chromium `hp-desktop-vc` function (`0x5586389ee7d0`),
+        //    compiled with full hot-path flags (`--push-run --narrow-cmp --bulk`), passing both release and shape.
+        let kde_fn: &[u8] = &[
+            0x48, 0x85, 0xf6, 0x0f, 0x84, 0xb0, 0x00, 0x00, 0x00, 0x48, 0x83, 0xfe, 0x08, 0x72, 0x1c, 0x48,
+            0x8d, 0x04, 0x37, 0x48, 0x8d, 0x4a, 0x04, 0x48, 0x39, 0xf9, 0x0f, 0x97, 0xc1, 0x48, 0x39, 0xd0,
+            0x0f, 0x97, 0xc0, 0x84, 0xc1, 0x0f, 0x84, 0x8f, 0x00, 0x00, 0x00, 0x48, 0x89, 0xf8, 0x48, 0x89,
+            0xf1, 0x55, 0x48, 0x89, 0xe5, 0x48, 0x8d, 0x71, 0xff, 0x49, 0x89, 0xc8, 0x49, 0x83, 0xe0, 0x07,
+            0x74, 0x24, 0x31, 0xff, 0x66, 0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x44, 0x0f, 0xb6, 0x0a, 0x44, 0x88, 0x0c, 0x38, 0x48, 0xff, 0xc7, 0x49, 0x39, 0xf8, 0x75, 0xf0,
+            0x48, 0x01, 0xf8, 0x48, 0x29, 0xf9, 0x48, 0x83, 0xfe, 0x07, 0x72, 0x4c, 0x31, 0xf6, 0x66, 0x90,
+            0x0f, 0xb6, 0x3a, 0x40, 0x88, 0x3c, 0x30, 0x0f, 0xb6, 0x3a, 0x40, 0x88, 0x7c, 0x30, 0x01, 0x0f,
+            0xb6, 0x3a, 0x40, 0x88, 0x7c, 0x30, 0x02, 0x0f, 0xb6, 0x3a, 0x40, 0x88, 0x7c, 0x30, 0x03, 0x0f,
+            0xb6, 0x3a, 0x40, 0x88, 0x7c, 0x30, 0x04, 0x0f, 0xb6, 0x3a, 0x40, 0x88, 0x7c, 0x30, 0x05, 0x0f,
+            0xb6, 0x3a, 0x40, 0x88, 0x7c, 0x30, 0x06, 0x0f, 0xb6, 0x3a, 0x40, 0x88, 0x7c, 0x30, 0x07, 0x48,
+            0x83, 0xc6, 0x08, 0x48, 0x39, 0xf1, 0x75, 0xb8, 0x5d, 0xc3, 0x49, 0x89, 0xf0, 0x49, 0x83, 0xe0,
+            0xf8, 0x4a, 0x8d, 0x04, 0x07, 0x89, 0xf1, 0x83, 0xe1, 0x07, 0x66, 0x0f, 0x6e, 0x02, 0x66, 0x0f,
+            0x60, 0xc0, 0xf2, 0x0f, 0x70, 0xc0, 0x00, 0x45, 0x31, 0xc9, 0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00,
+            0x66, 0x42, 0x0f, 0x7e, 0x04, 0x0f, 0x66, 0x42, 0x0f, 0x7e, 0x44, 0x0f, 0x04, 0x49, 0x83, 0xc1,
+            0x08, 0x4d, 0x39, 0xc8, 0x75, 0xea, 0x49, 0x39, 0xf0, 0x0f, 0x85, 0x32, 0xff, 0xff, 0xff, 0xeb,
+            0xb8,
+        ];
+        assert_eq!(kde_fn.len(), 257);
+        let mut kde_page = vec![0xccu8; 4096];
+        let kde_rip = 0x5586_389e_e7d0u64;
+        kde_page[0x7d0..0x7d0 + kde_fn.len()].copy_from_slice(kde_fn);
+        let obj_kde = compile_region_obj(&kde_page, kde_rip, &["--push-run", "--narrow-cmp", "--bulk"]).unwrap();
+        check_both(&obj_kde, kde_rip, &kde_page, "kde_hp_desktop_vc_257b");
+
+        // 9. Two-hop elided-`jmp` exit validation: `0x07: je 0x0f` branches directly to `0x0f: jmp +0x2000`'s
+        //    literal exit LinkPoint (`0x10_2014`) where `pcs_at(offset)` records `g_exit = 0x0f`.
+        let mut twohop_page = vec![0x90u8; 4096];
+        let twohop_code: &[u8] = &[
+            0x48, 0x83, 0xc0, 0x01, // 0x00: add rax, 1
+            0x48, 0x39, 0xd8, // 0x04: cmp rax, rbx
+            0x74, 0x06, // 0x07: je 0x0f (branches straight to elided-jmp exit!)
+            0x48, 0x83, 0xe9, 0x01, // 0x09: sub rcx, 1
+            0x75, 0xf1, // 0x0d: jne 0x00
+            0xe9, 0x00, 0x20, 0x00, 0x00, // 0x0f: jmp +0x2000 -> 0x10_2014
+        ];
+        twohop_page[..twohop_code.len()].copy_from_slice(twohop_code);
+        let obj_twohop = compile_region_obj(&twohop_page, 0x10_0000, &[]).unwrap();
+        let adm_twohop = super::super::admit_mode(&obj_twohop, 0x10_0000, &twohop_page, u64::MAX, true, false, false).unwrap();
+        assert_eq!(adm_twohop.links.len(), 1);
+        assert_eq!(adm_twohop.links[0].target, 0x10_2014);
+        check_both(&obj_twohop, 0x10_0000, &twohop_page, "two_hop_elided_jmp_exit");
+
+        // 10. Forward-only `FexcCarried` alignment propagation in region mode (`--push-run`): stack store at the loop
+        //     header establishes 8-byte `rsp` alignment, carried across both diamond arms into the join so only ONE
+        //     `STACK` stub is emitted for all four stores!
+        let mut align_page = vec![0x90u8; 4096];
+        let align_code: &[u8] = &[
+            0x48, 0x89, 0x44, 0x24, 0x08, // 0x00: mov [rsp+8], rax
+            0x48, 0x85, 0xff, // 0x05: test rdi, rdi
+            0x74, 0x07, // 0x08: je 0x11
+            0x48, 0x89, 0x5c, 0x24, 0x10, // 0x0a: mov [rsp+16], rbx
+            0xeb, 0x05, // 0x0f: jmp 0x16
+            0x48, 0x89, 0x4c, 0x24, 0x18, // 0x11: mov [rsp+24], rcx
+            0x48, 0x89, 0x54, 0x24, 0x20, // 0x16: mov [rsp+32], rdx
+            0x48, 0x83, 0xee, 0x01, // 0x1b: sub rsi, 1
+            0x75, 0xdf, // 0x1f: jne 0x00
+            0xc3, // 0x21: ret
+        ];
+        align_page[..align_code.len()].copy_from_slice(align_code);
+        let obj_align = compile_region_obj(&align_page, 0x10_0000, &["--push-run"]).unwrap();
+        let ah: Header = super::super::record(&obj_align, 0);
+        let stack_stubs = (0..ah.sites_count as usize)
+            .map(|i| super::super::record::<Site>(&obj_align, ah.sites_offset as usize + i * size_of::<Site>()))
+            .filter(|s| s.kind == object::kind::STACK)
+            .count();
+        assert_eq!(stack_stubs, 1, "forward diamond should carry rsp alignment and emit only 1 STACK stub");
+        check_both(&obj_align, 0x10_0000, &align_page, "forward_carried_stack_alignment");
     }
 
     /// Stage 2 Slice 2 negative tamper tests: every forbidden tamper must fail admission with the right reason.
@@ -7247,6 +7336,109 @@ mod tests {
             sobj[stops_offset..stops_offset + 8].copy_from_slice(raw_bytes(&stop));
             sobj[relocs_offset..relocs_offset + size_of::<Reloc>()].copy_from_slice(raw_bytes(&reloc));
             refuse(admit_rel(&sobj, 0x10_0000, &spage), "stop bound", "exceeds_256_word_stop_bound");
+        }
+
+        // 9. Forged two-hop exit skip: retarget a word belonging to `0x00: add rax, 1` (which does NOT transition to
+        //    `g_exit = 0x0f`) to branch directly to `0x0f`'s literal exit LinkPoint -> must be refused!
+        {
+            let mut tpage = vec![0x90u8; 4096];
+            let tcode: &[u8] = &[
+                0x48, 0x83, 0xc0, 0x01, // 0x00: add rax, 1 (next = 0x04, NOT 0x0f!)
+                0x48, 0x39, 0xd8, // 0x04: cmp rax, rbx
+                0x74, 0x06, // 0x07: je 0x0f
+                0x48, 0x83, 0xe9, 0x01, // 0x09: sub rcx, 1
+                0x75, 0xf1, // 0x0d: jne 0x00
+                0xe9, 0x00, 0x20, 0x00, 0x00, // 0x0f: jmp +0x2000
+            ];
+            tpage[..tcode.len()].copy_from_slice(tcode);
+            let tobj = compile_region_obj(&tpage, 0x10_0000, &[]).unwrap();
+            let tadm = admit_rel(&tobj, 0x10_0000, &tpage).unwrap();
+            let th: Header = super::super::record(&tobj, 0);
+            let tc = th.code_offset as usize;
+            let mut tpcs = Vec::new();
+            object::pc_entries(&tobj[tc..tc + th.code_size as usize], th.code_region_end, |p| tpcs.push(p)).unwrap();
+            let lp_off = tadm.links[0].offset;
+            // Find the native word of `0x00: add rax, 1` inside the loop body (after RegionStop NOP at `0x00`).
+            let pc_00_stop = tpcs.iter().rev().find(|p| p.guest_offset == 0x00).unwrap().native_offset;
+            let patch_off = pc_00_stop + 4;
+            let delta = (i64::from(lp_off) - i64::from(patch_off)) / 4;
+            // `b.eq lp_off` so `0x00` still falls through to `0x04` (keeping the rest of the CFG reachable).
+            let beq_lp = 0x5400_0000u32 | (((delta as u32) & 0x7_ffff) << 5);
+            let mut tm = tobj.clone();
+            tm[tc + patch_off as usize..][..4].copy_from_slice(&beq_lp.to_le_bytes());
+            refuse(admit_rel(&tm, 0x10_0000, &tpage), "not a valid target", "forged_two_hop_exit_skip_rel");
+            refuse(
+                super::super::admit_mode(&tm, 0x10_0000, &tpage, u64::MAX, true, false, false),
+                "not a valid target",
+                "forged_two_hop_exit_skip_shape",
+            );
+        }
+
+        // 10. `RegionStop` clears `FexcCarried` alignment: pre-header `0x00` stores `[rsp+8]` (establishing `rsp`
+        //     alignment), then falls into loop header `0x05` (a `RegionStop`) which stores `[rsp+16]`. `fexc --push-run`
+        //     must emit a fresh `STACK` check at `0x05`; stripping that 2nd `STACK` check must fail admission!
+        {
+            let mut spage = vec![0x90u8; 4096];
+            let scode: &[u8] = &[
+                0x48, 0x89, 0x44, 0x24, 0x08, // 0x00: mov [rsp+8], rax (pre-header)
+                0x48, 0x89, 0x5c, 0x24, 0x10, // 0x05: mov [rsp+16], rbx (loop header = RegionStop!)
+                0x48, 0x83, 0xe9, 0x01, // 0x0a: sub rcx, 1
+                0x75, 0xf5, // 0x0e: jne 0x05
+                0xc3, // 0x10: ret
+            ];
+            spage[..scode.len()].copy_from_slice(scode);
+            let sobj = compile_region_obj(&spage, 0x10_0000, &["--push-run"]).unwrap();
+            admit_rel(&sobj, 0x10_0000, &spage).unwrap();
+            let sh: Header = super::super::record(&sobj, 0);
+            let sc = sh.code_offset as usize;
+            let ssites_off = sh.sites_offset as usize;
+            let ssites: Vec<Site> = (0..sh.sites_count as usize)
+                .map(|i| super::super::record(&sobj, ssites_off + i * size_of::<Site>()))
+                .collect();
+            let stack_idxs: Vec<usize> = ssites
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.kind == object::kind::STACK)
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(stack_idxs.len(), 2, "expected fresh STACK stub after RegionStop (alignment must not leak across stop)");
+            let second_stub = ssites[stack_idxs[1]];
+            assert_eq!(second_stub.guest_offset, 0x05);
+            // Locate the `cbnz x0, second_stub` + preceding `and x0, x8, #7`, replace both with `nop`, and delete
+            // the 2nd STACK stub site + its `brk` word so admission checks `aligned_before` at the store!
+            let cbnz_off = (ENTRY_OFFSET..sh.code_region_end)
+                .step_by(4)
+                .find(|&o| {
+                    let w = u32::from_le_bytes(sobj[sc + o as usize..][..4].try_into().unwrap());
+                    matches!(decode(w, o), Some(Insn::Cond(t)) if t == i64::from(second_stub.native_offset))
+                })
+                .expect("cbnz to 2nd STACK stub");
+            let mut sm = sobj.clone();
+            let nop_b = natemu_abi::execution::NOP.to_le_bytes();
+            let sstop0: object::RegionStop = super::super::record(&sobj, sh.stops_offset as usize);
+            let b_delta = (i64::from(sstop0.native_offset) - i64::from(second_stub.native_offset)) / 4;
+            let b_to_stop = 0x1400_0000u32 | ((b_delta as u32) & 0x03ff_ffff);
+            sm[sc + (cbnz_off - 4) as usize..][..4].copy_from_slice(&nop_b);
+            sm[sc + cbnz_off as usize..][..4].copy_from_slice(&nop_b);
+            sm[sc + second_stub.native_offset as usize..][..4].copy_from_slice(&b_to_stop.to_le_bytes());
+            // Also drop the 2nd STACK site from the sites table (shifting remaining sites left and decrementing sites_count).
+            let kept_sites: Vec<Site> = ssites
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != stack_idxs[1])
+                .map(|(_, &s)| s)
+                .collect();
+            let new_cnt = kept_sites.len() as u32;
+            for (i, s) in kept_sites.iter().enumerate() {
+                let raw = unsafe { std::slice::from_raw_parts((s as *const Site).cast::<u8>(), size_of::<Site>()) };
+                sm[ssites_off + i * size_of::<Site>()..][..size_of::<Site>()].copy_from_slice(raw);
+            }
+            sm[std::mem::offset_of!(Header, sites_count)..][..4].copy_from_slice(&new_cnt.to_le_bytes());
+            refuse(
+                super::super::admit_mode(&sm, 0x10_0000, &spage, u64::MAX, true, false, false),
+                "stack alignment check",
+                "alignment_must_not_leak_across_region_stop",
+            );
         }
     }
 }

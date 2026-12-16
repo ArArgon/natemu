@@ -986,6 +986,7 @@ static RegionClassifiedInsn ClassifyRegionInsn(Frontend::Decoder* decoder, uint6
 
 struct DiscoveredRegion {
   bool ok = false;
+  bool has_loop_core_fallback = false;
   std::string decline_reason;
   uint32_t span_lo = 0;
   uint32_t span_hi = 0;
@@ -999,7 +1000,8 @@ struct DiscoveredRegion {
 };
 
 static DiscoveredRegion DiscoverRegion(Frontend::Decoder* decoder, uint64_t rip, const uint8_t* page_bytes,
-                                       uint32_t window_hi, const std::vector<uint32_t>& region_cuts) {
+                                       uint32_t window_hi, const std::vector<uint32_t>& region_cuts,
+                                       bool loop_core_only = false) {
   DiscoveredRegion out {};
   const uint64_t page_base = rip & ~0xfffULL;
   const uint32_t entry_off = uint32_t(rip & 4095);
@@ -1351,13 +1353,30 @@ static DiscoveredRegion DiscoverRegion(Frontend::Decoder* decoder, uint64_t rip,
   for (const auto& e : blocks[root].outs) enqueue_edge(e);
   maybe_snapshot();
 
+  auto cand_eff_prio = [&](const Cand& c) -> int {
+    if (byte_owner[c.target_off] == c.target_off) return 0;
+    if (c.target_off < window_hi && page_bytes[c.target_off] == 0xC3) return 0;
+    uint32_t incoming = 0;
+    for (const auto& blk : blocks) {
+      for (const auto& e : blk.outs) {
+        if (!e.is_call && !e.is_computed && !e.is_cut && e.target_off == c.target_off) {
+          if (++incoming >= 2) return 0;
+        }
+      }
+    }
+    return c.prio;
+  };
+
   while (!worklist.empty()) {
     size_t best_idx = 0;
+    int best_prio = cand_eff_prio(worklist[0]);
     for (size_t i = 1; i < worklist.size(); ++i) {
       const auto& a = worklist[i];
       const auto& b = worklist[best_idx];
-      if (a.prio != b.prio ? a.prio < b.prio : (a.dist != b.dist ? a.dist < b.dist : a.seq < b.seq)) {
+      const int ap = cand_eff_prio(a);
+      if (ap != best_prio ? ap < best_prio : (a.dist != b.dist ? a.dist < b.dist : a.seq < b.seq)) {
         best_idx = i;
+        best_prio = ap;
       }
     }
     Cand c = worklist[best_idx];
@@ -1380,15 +1399,60 @@ static DiscoveredRegion DiscoverRegion(Frontend::Decoder* decoder, uint64_t rip,
     }
   }
 
+  auto extract_loop_core = [&](const std::vector<WorkBlock>& src, std::vector<WorkBlock>& core_out,
+                               EvalResult& core_eval) -> bool {
+    const size_t n = src.size();
+    if (n <= 1 || n > kRegionMaxBlocks) return false;
+    auto find_idx = [&](uint32_t st) -> int {
+      for (size_t i = 0; i < n; ++i) if (src[i].start == st) return int(i);
+      return -1;
+    };
+    uint16_t reach[kRegionMaxBlocks] {};
+    for (size_t u = 0; u < n; ++u) {
+      for (const auto& e : src[u].outs) {
+        if (e.is_call || e.is_computed || e.is_cut || e.target_off == kRegionNoOff) continue;
+        const int v = find_idx(e.target_off);
+        if (v >= 0) reach[u] |= uint16_t(1u << v);
+      }
+    }
+    for (size_t k = 0; k < n; ++k) {
+      for (size_t i = 0; i < n; ++i) {
+        if ((reach[i] >> k) & 1u) reach[i] |= reach[k];
+      }
+    }
+    uint16_t cycle_mask = 0;
+    for (size_t u = 0; u < n; ++u) {
+      if ((reach[u] >> u) & 1u) cycle_mask |= uint16_t(1u << u);
+    }
+    if (cycle_mask == 0) return false;
+    std::vector<WorkBlock> cand;
+    cand.reserve(n);
+    for (size_t u = 0; u < n; ++u) {
+      if (u == 0 || ((cycle_mask >> u) & 1u) || (reach[u] & cycle_mask) != 0) {
+        cand.push_back(src[u]);
+      }
+    }
+    if (cand.size() >= n) return false;
+    EvalResult er = evaluate(cand);
+    if (er.reducible && er.profitable && er.merged_literal_exits <= kRegionMaxLiteralExits) {
+      core_out = std::move(cand);
+      core_eval = er;
+      return true;
+    }
+    return false;
+  };
+
   EvalResult final_eval = evaluate(blocks);
-  const std::vector<WorkBlock>* chosen = nullptr;
+  std::vector<WorkBlock> B;
   EvalResult chosen_eval {};
   if (final_eval.reducible && final_eval.profitable && final_eval.merged_literal_exits <= kRegionMaxLiteralExits) {
-    chosen = &blocks;
+    B = blocks;
     chosen_eval = final_eval;
   } else if (!best_blocks.empty()) {
-    chosen = &best_blocks;
+    B = best_blocks;
     chosen_eval = best_eval;
+  } else if (extract_loop_core(blocks, B, chosen_eval)) {
+    // Rescued by trimming post-loop cold blocks that exceeded the literal-exit budget.
   } else {
     if (!final_eval.reducible) out.decline_reason = "irreducible_cfg";
     else if (final_eval.merged_literal_exits > kRegionMaxLiteralExits) out.decline_reason = "too_many_literal_exits";
@@ -1396,8 +1460,116 @@ static DiscoveredRegion DiscoverRegion(Frontend::Decoder* decoder, uint64_t rip,
     return out;
   }
 
+  // Record whether a strictly smaller valid loop-core exists (used as a fallback if lowering the full region
+  // with cold post-loop tails exceeds the stop bound, block bytes, spill, or literal-exit budget).
+  {
+    std::vector<WorkBlock> core_B;
+    EvalResult core_eval {};
+    if (extract_loop_core(B, core_B, core_eval)) {
+      if (loop_core_only) {
+        B = std::move(core_B);
+        chosen_eval = core_eval;
+      } else {
+        out.has_loop_core_fallback = true;
+      }
+    }
+  }
+
+  // Hot-trace / fallthrough-chain block ordering (keeping Block 0 as `entry_off`):
+  // keep in-cycle blocks contiguous along their fallthrough chains, then place cold/non-cycle blocks last.
+  {
+    const size_t n = B.size();
+    if (n > 1) {
+      auto find_b = [&](uint32_t st) -> int {
+        for (size_t i = 0; i < n; ++i) if (B[i].start == st) return int(i);
+        return -1;
+      };
+      int fall_dst[kRegionMaxBlocks];
+      int taken_dst[kRegionMaxBlocks];
+      uint16_t reach[kRegionMaxBlocks] {};
+      for (size_t u = 0; u < n; ++u) {
+        fall_dst[u] = -1;
+        taken_dst[u] = -1;
+        for (const auto& e : B[u].outs) {
+          if (e.is_call || e.is_computed || e.is_cut || e.target_off == kRegionNoOff) continue;
+          const int v = find_b(e.target_off);
+          if (v < 0) continue;
+          reach[u] |= uint16_t(1u << v);
+          if (e.is_taken) {
+            if (taken_dst[u] < 0) taken_dst[u] = v;
+          } else {
+            if (fall_dst[u] < 0) fall_dst[u] = v;
+          }
+        }
+      }
+      for (size_t k = 0; k < n; ++k) {
+        for (size_t i = 0; i < n; ++i) {
+          if ((reach[i] >> k) & 1u) reach[i] |= reach[k];
+        }
+      }
+      bool in_cycle[kRegionMaxBlocks] {};
+      uint16_t cycle_mask = 0;
+      for (size_t u = 0; u < n; ++u) {
+        in_cycle[u] = ((reach[u] >> u) & 1u) != 0;
+        if (in_cycle[u]) cycle_mask |= uint16_t(1u << u);
+      }
+
+      bool placed[kRegionMaxBlocks] {};
+      std::vector<size_t> order;
+      order.reserve(n);
+      auto has_unplaced_fall_pred = [&](int v, bool want_cycle) -> bool {
+        for (size_t p = 0; p < n; ++p) {
+          if (!placed[p] && in_cycle[p] == want_cycle && fall_dst[p] == v) return true;
+        }
+        return false;
+      };
+      auto can_reach_cycle = [&](int v) -> bool {
+        return v >= 0 && (in_cycle[v] || (reach[v] & cycle_mask) != 0);
+      };
+      auto follow_chain = [&](int cur, bool restrict_cycle, bool prefer_cycle_entry) {
+        while (cur >= 0 && !placed[cur]) {
+          placed[cur] = true;
+          order.push_back(size_t(cur));
+          const bool stay_in_cycle = restrict_cycle || in_cycle[cur];
+          const int f = fall_dst[cur];
+          const int t = taken_dst[cur];
+          if (f >= 0 && !placed[f] && (!stay_in_cycle || in_cycle[f]) &&
+              (!prefer_cycle_entry || can_reach_cycle(f))) {
+            cur = f;
+          } else if (t >= 0 && !placed[t] && (!stay_in_cycle || in_cycle[t]) &&
+                     (!prefer_cycle_entry || can_reach_cycle(t)) &&
+                     !has_unplaced_fall_pred(t, in_cycle[t])) {
+            cur = t;
+          } else {
+            break;
+          }
+          prefer_cycle_entry = false;
+        }
+      };
+
+      follow_chain(0, in_cycle[0], !in_cycle[0] && cycle_mask != 0);
+
+      std::vector<size_t> by_off(n);
+      for (size_t i = 0; i < n; ++i) by_off[i] = i;
+      std::sort(by_off.begin(), by_off.end(), [&](size_t a, size_t b) { return B[a].start < B[b].start; });
+      for (size_t u : by_off) {
+        if (!placed[u] && in_cycle[u]) follow_chain(int(u), true, false);
+      }
+      for (size_t u : by_off) {
+        if (!placed[u]) follow_chain(int(u), false, false);
+      }
+
+      if (order.size() == n && order[0] == 0) {
+        std::vector<WorkBlock> reordered;
+        reordered.reserve(n);
+        for (size_t idx : order) reordered.push_back(std::move(B[idx]));
+        B = std::move(reordered);
+        chosen_eval = evaluate(B);
+      }
+    }
+  }
+
   // Finalize blocks (Block 0 is guaranteed to be `entry_off` with IsEntryPoint = true).
-  const auto& B = *chosen;
   const size_t N = B.size();
   auto find_chosen = [&](uint32_t st) -> int {
     for (size_t i = 0; i < N; ++i) if (B[i].start == st) return int(i);
@@ -1659,14 +1831,18 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
   std::string region_decline;
   if (st.region) {
     auto* impl = static_cast<Context::ContextImpl*>(kc->ctx.get());
-    DiscoveredRegion dr = DiscoverRegion(thread->FrontendDecoder.get(), rip, data, uint32_t(size), s.region_cuts);
-    if (!dr.ok) {
-      region_decline = dr.decline_reason;
-    } else {
+    for (int core_attempt = 0; core_attempt < 2; ++core_attempt) {
+      DiscoveredRegion dr = DiscoverRegion(thread->FrontendDecoder.get(), rip, data, uint32_t(size), s.region_cuts,
+                                           core_attempt == 1);
+      if (!dr.ok) {
+        region_decline = dr.decline_reason;
+        break;
+      }
       region_lo = dr.span_lo;
       region_hi = dr.span_hi;
       std::vector<uint32_t> stop_offs = dr.initial_stop_offs;
       const uint64_t page_base = rip & ~0xfffULL;
+      region_decline.clear();
       for (int pass = 0; pass < 2; ++pass) {
         const Window w = W; const uint64_t extent = Extent; const uint32_t read = fexc_args_read;
         ResetGlobals();
@@ -1760,6 +1936,12 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
         break;
       }
       fexc_region = false;
+      if (region_decline.empty()) break;
+      const bool retry_core =
+        core_attempt == 0 && dr.has_loop_core_fallback &&
+        (region_decline == "stop_bound_exceeded" || region_decline == "spill" ||
+         region_decline == "exceeds_max_block_bytes" || region_decline == "too_many_literal_exits");
+      if (!retry_core) break;
     }
     if (!region_decline.empty()) {
       Cap.fired = false;

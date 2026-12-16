@@ -470,6 +470,71 @@ class FexcRegionVariantC(unittest.TestCase):
         self.assertEqual(stops[0]['guest_offset'], 0x06)
         self.assertEqual(w[stop_off // 4], 0xd503201f)
 
+    def test_hot_trace_block_ordering_and_loop_core_fallback(self):
+        # 1. Loop with a backward body + cold side exit: `0x20` (entry) branches back to `0x00`, which falls through
+        #    `0x00 -> 0x0b -> 0x16 -> 0x20`, while cold exit `0x28` is pushed after all cycle blocks!
+        page = bytearray(b'\x90' * 4096)
+        # 0x00: add rax, 1 (4B); cmp rax, rbx (3B); je 0x28 (2B -> +0x1f)  [size=9, end=0x09]
+        # 0x09: add rdx, 1 (4B); cmp rdx, rsi (3B); je 0x28 (2B -> +0x16)  [size=9, end=0x12]
+        # 0x12: add r8, 1  (4B); cmp r8, r9   (3B); je 0x28 (2B -> +0x0d)  [size=9, end=0x1b]
+        # 0x1b: sub rcx, 1 (4B); jne 0x00     (2B -> -0x21 = 0xdf)         [size=6, end=0x21]
+        # 0x21: nop*7 -> 0x28: ret
+        blk0 = bytes.fromhex('4883c0014839d8741f')
+        blk1 = bytes.fromhex('4883c2014839f27416')
+        blk2 = bytes.fromhex('4983c0014d39c8740d')
+        blk3 = bytes.fromhex('4883e90175df')
+        body = blk0 + blk1 + blk2 + blk3
+        assert len(body) == 0x21
+        page[0x00:0x21] = body
+        page[0x28] = 0xc3
+        d, rc, obj_bytes = run_region_bytes(bytes(page), 0x10001b)
+        self.assertEqual(rc, 0, d)
+        self.assertIsNotNone(obj_bytes)
+        entries = [b['entry'] for b in d['guest']['blocks']]
+        # Entry block 0x1b first, then hot fallthrough chain 0x00 -> 0x09 -> 0x12 contiguous, cold 0x28 last!
+        self.assertEqual(entries[:4], ['0x10001b', '0x100000', '0x100009', '0x100012'])
+        self.assertEqual(entries[-1], '0x100028')
+
+        # 2. Tight 4-insn loop followed by a giant cold post-loop tail (6x inline `pcmpistri` > 256 words):
+        #    must succeed via `loop_core` fallback instead of declining with `stop_bound_exceeded`!
+        # 0x00: add rax, 1 (4B); sub rcx, 1 (4B); jne 0x00 (2B) -> 10 B loop
+        # 0x0a: 6x pcmpistri xmm0, xmm1, 0 (36 B, > 256 native words) + ret
+        giant_tail = bytes.fromhex('4883c0014883e90175f6' + '660f3a63c100' * 6 + 'c3')
+        d2, rc2, obj2 = run_region_bytes(giant_tail, 0x100000)
+        self.assertEqual(rc2, 0, d2)
+        self.assertEqual(d2.get('status'), 'ok', d2)
+        self.assertIsNotNone(obj2)
+        self.assertEqual(len(d2['guest']['blocks']), 1)
+        self.assertEqual(d2['guest']['instructions_translated'], 3)
+
+    def test_region_forward_carried_stack_alignment_and_stop_reset(self):
+        # 1. Forward diamond inside a loop with `--push-run`: 4 stack stores share ONE STACK stub!
+        diamond = bytes.fromhex(
+            '4889442408'      # 0x00: mov [rsp+8], rax
+            '4885ff7407'      # 0x05: test rdi, rdi; je 0x11
+            '48895c2410eb05'  # 0x0a: mov [rsp+16], rbx; jmp 0x16
+            '48894c2418'      # 0x11: mov [rsp+24], rcx
+            '4889542420'      # 0x16: mov [rsp+32], rdx
+            '4883ee0175df'    # 0x1b: sub rsi, 1; jne 0x00
+            'c3'              # 0x21: ret
+        )
+        d, rc, _ = run_region_bytes(diamond, 0x100000, '--push-run')
+        self.assertEqual(rc, 0, d)
+        stack_sites = [s for s in d['sites'] if s['kind'] == 'stack']
+        self.assertEqual(len(stack_sites), 1, f'expected 1 STACK stub via forward FexcCarried, got {stack_sites}')
+
+        # 2. Pre-header store before canonical RegionStop header: alignment MUST reset at RegionStop (2 STACK stubs)!
+        pre_stop = bytes.fromhex(
+            '4889442408'      # 0x00: mov [rsp+8], rax
+            '48895c2410'      # 0x05: mov [rsp+16], rbx (loop header = RegionStop)
+            '4883e90175f5'    # 0x0a: sub rcx, 1; jne 0x05
+            'c3'              # 0x10: ret
+        )
+        d2, rc2, _ = run_region_bytes(pre_stop, 0x100000, '--push-run')
+        self.assertEqual(rc2, 0, d2)
+        stack_sites2 = [s for s in d2['sites'] if s['kind'] == 'stack']
+        self.assertEqual(len(stack_sites2), 2, f'expected 2 STACK stubs (reset at RegionStop), got {stack_sites2}')
+
 
 if __name__ == '__main__':
     unittest.main()
