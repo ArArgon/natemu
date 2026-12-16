@@ -854,6 +854,11 @@ pub mod cache {
         pub const PROMOTION_WARM_THRESHOLD_DEFAULT: u64 = 12;
         pub const PROMOTION_HOT_THRESHOLD_DEFAULT: u64 = 20;
         pub const PROMOTION_FALLBACK_SAMPLES_DEFAULT: u64 = 2;
+        /// Stage 2 multiblock mode (`Control::multiblock`): off or Variant C single-page regions.
+        pub const MULTIBLOCK_OFF: u64 = 0;
+        pub const MULTIBLOCK_VARIANT_C: u64 = 1;
+        /// Stage 2 hot-page fexc sample threshold before queuing region turnover (`K_region`, default 20).
+        pub const PROMOTION_REGION_THRESHOLD_DEFAULT: u64 = 20;
         pub const PROMO_CLAIMS: usize = 1024;
         pub const PROMO_SAMPLES: usize = 16384;
         pub const PROMO_SAMPLE_WAYS: usize = 8;
@@ -2556,6 +2561,9 @@ pub mod cache {
         pub promotion_warm_threshold: u64,
         pub promotion_hot_threshold: u64,
         pub promotion_fallback_samples: u64,
+        /// Stage 2 multiblock mode (`store::MULTIBLOCK_*`) and fexc hot-page threshold (`K_region`).
+        pub multiblock: u64,
+        pub promotion_region_threshold: u64,
         /// Per-vCPU deduplication of `promotion_force_rip` per `(owner_id, store_epoch)` (cleared on `cache::reset`).
         pub promotion_last_forced_epoch: u64,
         pub promotion_last_forced_owner: u64,

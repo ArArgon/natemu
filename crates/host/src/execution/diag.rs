@@ -320,7 +320,9 @@ fn locate(area: Area, pc: u64, x0: Option<u64>) -> Option<(u64, String)> {
                     let origin: cache::Block = area.memory.read_record(rec_off);
                     let same = control.tail_origin_epoch == hdr.epoch
                         && origin.rip == tail.rip
-                        && origin.sites_count == tail.sites_count;
+                        && origin.sites_count == tail.sites_count
+                        && (origin.flags & cache::REGION) == (tail.flags & cache::REGION)
+                        && origin.span_lo == tail.span_lo;
                     same.then_some(rec_off + size_of::<cache::Block>())
                 });
             (valid_at, valid_at.is_none())
@@ -425,10 +427,21 @@ fn locate(area: Area, pc: u64, x0: Option<u64>) -> Option<(u64, String)> {
             .collect(),
         None => Vec::new(),
     };
+    let is_region = b.flags & cache::REGION != 0;
+    let page_base = if is_region { base & !0xfff } else { base };
+    let span_start = if is_region { page_base.saturating_add(u64::from(b.span_lo)) } else { base };
+    let span_last = span_start.saturating_add(u64::from(b.guest_bytes).saturating_sub(1));
     let end = base.wrapping_add(u64::from(b.guest_bytes));
     let tail_note = if reclaimed_note { " (origin reclaimed across store epoch)" } else { "" };
-    let block = format!("in the {prefix}block at {base:#x} ({} guest bytes){tail_note}", b.guest_bytes);
-    let at = |s: &Site| base.wrapping_add(u64::from(s.guest_offset));
+    let block = if is_region {
+        format!(
+            "in the {prefix}region at {base:#x} (span [{span_start:#x}, {span_last:#x}], {} guest bytes){tail_note}",
+            b.guest_bytes
+        )
+    } else {
+        format!("in the {prefix}block at {base:#x} ({} guest bytes){tail_note}", b.guest_bytes)
+    };
+    let at = |s: &Site| page_base.wrapping_add(u64::from(s.guest_offset));
     // Check stubs sit after the body (their native offset in the cold tail, their instruction's start in the body): a PC at
     // or past the first one is in the stub it follows, which stands for its instruction with the state before it.
     let (stubs, inline): (Vec<&Site>, Vec<&Site>) =
@@ -445,6 +458,18 @@ fn locate(area: Area, pc: u64, x0: Option<u64>) -> Option<(u64, String)> {
             .any(|s| s.insn_native_offset == f.insn_native_offset && native <= u64::from(s.native_offset))
     {
         return Some((at(f), format!("exact: in this instruction, before its memory access, {block}")));
+    }
+    if is_region {
+        let approx = from.map_or(base, |s| at(s));
+        let between = if sites.is_empty() {
+            "the region has no access sites"
+        } else {
+            "between access sites/blocks"
+        };
+        return Some((
+            approx,
+            format!("approximate: unknown instruction in region [{span_start:#x}, {span_last:#x}], {between}, {block}"),
+        ));
     }
     let to = inline.iter().filter(|s| u64::from(s.insn_native_offset) > native).min_by_key(|s| s.insn_native_offset);
     let (low, high) = (from.map_or(base, |s| at(s)), to.map_or(end, |s| at(s)));
@@ -600,5 +625,86 @@ mod tests {
         let (t_rip, t_note) = locate(area, cache::store::CODE_VA + cache::TAIL as u64 + 4, None).unwrap();
         assert_eq!(t_rip, 0x7000);
         assert!(t_note.contains("origin reclaimed across store epoch"), "{t_note}");
+    }
+
+    #[test]
+    fn locate_region_and_tail_region_blocks() {
+        let store = cache::store::Layout::new(4, 2 << 20);
+        let ram_bytes = 2 << 20;
+        let store_offset = exec::BACKING_BYTES;
+        let ram_offset = store_offset + store.backing_bytes() as usize;
+        let memory = Memory::with_size(ram_offset + ram_bytes).unwrap();
+        let ram = unsafe { GuestRam::new(0, ram_bytes as u64, memory.0 as u64 + ram_offset as u64) };
+        let area = Area {
+            memory: &memory,
+            vcpu: 0,
+            vcpus: 1,
+            epoch: 0,
+            base: 0,
+            ram,
+            store,
+            store_offset,
+            debug: crate::debug::Settings::defaults(),
+        };
+        let hdr_off = store_offset + store.lookup_at() as usize;
+        let mut hdr: cache::store::Header = unsafe { std::mem::zeroed() };
+        hdr.regions = store.regions;
+        hdr.guest_pages = store.guest_pages;
+        hdr.epoch = 5;
+        hdr.code_limit = store.code_bytes();
+        hdr.record_limit = store.records_bytes();
+        memory.write_record(hdr_off, hdr);
+
+        // Top canonical page `0xffff_ffff_ffff_f000`, entry `A = 0xf040`, `span_lo = 0x10`, `guest_bytes = 0xff0`
+        // (covers up to `0xffff_ffff_ffff_ffff` inclusive without wrapping!), site at `guest_offset = 0x10` (`lo < A`).
+        let rec_off = cache::FIRST_RECORD_OFFSET;
+        let id = (rec_off >> 4) as u32;
+        let mut b: cache::Block = unsafe { std::mem::zeroed() };
+        b.rip = 0xffff_ffff_ffff_f040;
+        b.code = cache::REGION_HEAD as u32;
+        b.code_size = 0x60;
+        b.sites_count = 1;
+        b.guest_bytes = 0xff0;
+        b.span_lo = 0x10;
+        b.region_stops = 1;
+        b.flags = cache::REGION;
+        b.state = cache::BLOCK_READY;
+        b.owner = 0;
+        let rec_mem = store_offset + store.records_at() as usize + rec_off as usize;
+        memory.write_record(rec_mem, b);
+        let mut s: Site = unsafe { std::mem::zeroed() };
+        (s.insn_native_offset, s.native_offset, s.guest_offset, s.kind) = (0x20, 0x28, 0x10, 0);
+        memory.write_record(rec_mem + size_of::<cache::Block>(), s);
+
+        let ct_off = store_offset + store.records_at() as usize + store.chunks_offset() as usize;
+        memory.write_record(ct_off + std::mem::offset_of!(cache::store::ChunkTable, epoch), 5u64);
+        memory.write_record(ct_off + std::mem::offset_of!(cache::store::ChunkTable, owner), 0u32);
+        memory.write_record(ct_off + std::mem::offset_of!(cache::store::ChunkTable, count), 1u32);
+        memory.write_record(ct_off + std::mem::offset_of!(cache::store::ChunkTable, records), id);
+
+        // Exact site hit uses `page_base + guest_offset` (`0xffff_ffff_ffff_f010`, even though `lo < A`).
+        let pc_exact = cache::store::CODE_VA + u64::from(b.code) + 0x24;
+        let (rip, note) = locate(area, pc_exact, None).unwrap();
+        assert_eq!(rip, 0xffff_ffff_ffff_f010);
+        assert!(note.starts_with("exact") && note.contains("0xfffffffffffffff"), "{note}");
+
+        // Between sites/blocks in a region reports inclusive span without bogus `[low, high)`.
+        let pc_between = cache::store::CODE_VA + u64::from(b.code) + 0x34;
+        let (rip_b, note_b) = locate(area, pc_between, None).unwrap();
+        assert_eq!(rip_b, 0xffff_ffff_ffff_f010);
+        assert!(note_b.contains("unknown instruction in region [0xfffffffffffff010, 0xffffffffffffffff]"), "{note_b}");
+
+        // `TAIL_FLAG | REGION` preserving `span_lo` resolves exact site through its epoch-checked origin.
+        let mut tail = b;
+        tail.code = cache::TAIL as u32;
+        tail.flags = cache::TAIL_FLAG | cache::REGION;
+        area.write_record(cache::LOOKUP_OFFSET + cache::TAIL_RECORD, tail);
+        let mut ctl: cache::Control = area.read_record(cache::LOOKUP_OFFSET + cache::CONTROL);
+        ctl.tail_origin = cache::store::RECORDS_VA + rec_off;
+        ctl.tail_origin_epoch = 5;
+        area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, ctl);
+        let (t_rip, t_note) = locate(area, cache::store::CODE_VA + cache::TAIL as u64 + 0x24, None).unwrap();
+        assert_eq!(t_rip, 0xffff_ffff_ffff_f010);
+        assert!(t_note.starts_with("exact") && t_note.contains("tail region"), "{t_note}");
     }
 }

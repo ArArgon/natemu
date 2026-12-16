@@ -837,10 +837,20 @@ pub(super) struct Code<'a> {
     /// The FMA NaN checks (AFP accurate plan chunk 4), in the body.
     pub fma: &'a [Site],
     pub pcs: &'a [PcEntry],
+    /// Stage 2 Variant C canonical preemption stop points (`SETTING_REGION`), empty otherwise.
+    pub stops: &'a [object::RegionStop],
+    /// Sorted unique guest instruction starts in `span_lo..span_lo + guest_bytes`.
+    pub starts: &'a [u32],
+    /// For `SETTING_REGION`: sorted `(guest_offset, guest_end)` pairs from independent 64-bit decode.
+    pub insn_ends: &'a [(u32, u32)],
     pub relocs: &'a [Reloc],
-    /// Guest bytes given to fexc, at `rip`; the block translated `guest_bytes` of them.
+    /// Guest bytes given to fexc (at `rip`, or full page from `rip & !0xfff` for `region`); the block translated `guest_bytes` of them.
     pub source: &'a [u8],
     pub rip: u64,
+    /// Stage 2 Variant C single-page multiblock region (`SETTING_REGION`).
+    pub region: bool,
+    /// Lowest page offset (`0..4096`) covered by a region; 0 for single-block objects.
+    pub span_lo: u32,
     pub guest_bytes: u32,
     /// The guest RIPs a literal exit may go to: the block end, and the direct target of the branch ending it.
     pub targets: &'a [u64],
@@ -860,13 +870,17 @@ pub(super) struct Code<'a> {
 }
 
 impl Code<'_> {
-    /// The guest address `offset` bytes into the block.
+    /// Guest base address for `guest_offset`: page base (`rip & !0xfff`) for `SETTING_REGION`, else `rip`.
+    fn guest_base(&self) -> u64 {
+        if self.region { self.rip & !0xfff } else { self.rip }
+    }
+    /// The guest address `offset` bytes from [`Self::guest_base`].
     fn address(&self, offset: u64) -> u64 {
-        super::wrap(self.rip.wrapping_add(offset), self.bits32)
+        super::wrap(self.guest_base().wrapping_add(offset), self.bits32)
     }
 }
 
-pub(super) fn canonical(a: u64) -> bool {
+pub(crate) fn canonical(a: u64) -> bool {
     a >> 47 == 0 || a >> 47 == 0x1ffff
 }
 
@@ -936,6 +950,13 @@ impl Verifier<'_> {
         v.segment_bases(operands)?;
         v.words()?;
         v.exits()?;
+        if c.region {
+            // Mandatory release invariants for `SETTING_REGION` (B8), independent of `c.shape`.
+            v.verify_region()?;
+            if c.shape || cfg!(any(debug_assertions, feature = "testing")) {
+                v.verify_region_iced()?;
+            }
+        }
         // Gather plan (2.5): an inline gather's element loads exist only in `--bulk` code; such an object is a bulk one,
         // which a request without `--bulk` (a step) refuses, so a step never holds one (the resident's STEP guard is the other half).
         let gather = c.accesses.iter().any(object::gather_element);
@@ -986,7 +1007,7 @@ struct SegmentOperand {
 fn segment_operands(c: &Code) -> Result<Vec<SegmentOperand>, String> {
     use iced_x86::{Decoder, DecoderOptions, InstructionInfoFactory, OpAccess, Register};
     use object::kind::*;
-    let src = &c.source[..c.guest_bytes as usize];
+    let src = &c.source[c.span_lo as usize..(c.span_lo + c.guest_bytes) as usize];
     let tagged = |s: &Site| matches!(s.segment, object::SEG_FS | object::SEG_GS);
     let mut found = Vec::new();
     if !c.bits32 || !src.iter().any(|b| matches!(b, 0x64 | 0x65)) {
@@ -1223,8 +1244,10 @@ impl<'a> Verifier<'a> {
             let pad = c.bits32
                 && w == natemu_abi::execution::NOP
                 && c.relocs.iter().any(|r| r.kind == object::RELOC_GUEST_RIP_MOVE && r.offset as usize + 8 == i * 4);
+            let region_nop = c.region && w == natemu_abi::execution::NOP;
             *slot = Some(match decode(w, i as u32 * 4) {
                 _ if pad => Insn::MovePad,
+                _ if region_nop => Insn::Data(None),
                 Some(insn) => insn,
                 None if !c.shape && screened(w) => Insn::Other,
                 None => {
@@ -1276,6 +1299,18 @@ impl<'a> Verifier<'a> {
         back.clear();
         for &(at, t) in &all {
             match u32::try_from(t) {
+                Ok(t) if c.region => {
+                    // Stage 2 Variant C: internal forward or backward branches may target any valid instruction
+                    // strictly past `ENTRY_OFFSET` (`+4`), never self or `+4`. Cycles and `<= 256`-word bounds
+                    // are verified by `verify_region()`.
+                    if t > ENTRY_OFFSET && t != at && insns.get(t as usize / 4).is_some_and(|x| x.is_some()) {
+                        branches.push((at, t));
+                    } else {
+                        return Err(format!(
+                            "region branch at {at:#x} to {t:#x}: invalid target (must be > ENTRY_OFFSET, != self, in code)"
+                        ));
+                    }
+                }
                 Ok(t) if t > at && insns.get(t as usize / 4).is_some_and(|x| x.is_some()) => {
                     branches.push((at, t))
                 }
@@ -1383,9 +1418,7 @@ impl<'a> Verifier<'a> {
     /// the `ldr`. (Which lane and mask register the `umov` reads are temporaries' and cannot be named here: fexc's tests
     /// and the system family's gathers cover them.)
     fn gathers(&self) -> Result<(), String> {
-        let mut starts: Vec<u32> = self.c.pcs.iter().map(|p| p.guest_offset).filter(|&g| g < self.c.guest_bytes).collect();
-        starts.dedup();
-        for g in starts {
+        for &g in self.c.starts {
             let fail = |what: &str| Err(format!("gather at guest offset {g:#x}: {what}"));
             let sites: Vec<&Site> = self.c.accesses.iter().filter(|s| s.guest_offset == g).collect();
             let Some((ew, n)) = x86_gather(self.guest_insn(g), self.c.bits32) else {
@@ -1641,7 +1674,14 @@ impl<'a> Verifier<'a> {
         })
     }
     fn guest_insn(&self, g: u32) -> &[u8] {
-        let end = super::next_boundary(self.c.pcs, g, self.c.guest_bytes);
+        let end = if self.c.region {
+            self.c
+                .insn_ends
+                .binary_search_by_key(&g, |&(s, _)| s)
+                .map_or(self.c.span_lo + self.c.guest_bytes, |i| self.c.insn_ends[i].1)
+        } else {
+            super::next_boundary(self.c.pcs, g, self.c.guest_bytes)
+        };
         &self.c.source[g as usize..end as usize]
     }
     /// A cbz/cbnz/tbz/tbnz at `at` (or the far form `inverse +8; b target`), normalized, and its target.
@@ -2544,14 +2584,38 @@ impl<'a> Verifier<'a> {
             .collect();
         // (32-bit code: multiples of 4, and the 32-bit forms `add|sub{s} wD, wN, #imm` and `mov wD, wN` too: the low bits are the same.)
         let (slot, sf) = (self.slot() as i64, if self.c.bits32 { 0x7fff_ffffu32 } else { !0 });
+        // Stage 2 Variant C (B8): clear alignment masks at every `RegionStop`, every backward-branch target, and every
+        // cross-instruction branch target so alignment facts never leak across guest block boundaries.
+        let mut clear_at = vec![false; n];
+        if self.c.region {
+            for st in self.c.stops {
+                let idx = (st.native_offset / 4) as usize;
+                if idx < n {
+                    clear_at[idx] = true;
+                }
+            }
+            for &(src, t) in &self.branches {
+                let idx = (t / 4) as usize;
+                if idx < n
+                    && (t <= src
+                        || self.instruction(src).map(|x| x.0) != self.instruction(t).map(|x| x.0))
+                {
+                    clear_at[idx] = true;
+                }
+            }
+        }
         let (mut m, mut dead) = (0u32, false);
         for i in ENTRY_OFFSET as usize / 4..n {
             let at = i as u32 * 4;
-            m = match (pending[i], dead) {
-                (Some(p), true) => p,
-                (Some(p), false) => m & p,
-                (None, true) => 0,
-                (None, false) => m,
+            m = if clear_at[i] {
+                0
+            } else {
+                match (pending[i], dead) {
+                    (Some(p), true) => p,
+                    (Some(p), false) => m & p,
+                    (None, true) => 0,
+                    (None, false) => m,
+                }
             };
             dead = false;
             before[i] = m;
@@ -2640,14 +2704,18 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    /// Every exit: each `svc #LINK` ends a link point to a proven RIP; the dispatch branch follows `mov x0, xR`.
+    /// Every exit: each `svc #LINK` ends a link point to a proven RIP; the dispatch branch follows `mov x0, xR` (or, for
+    /// a `SETTING_REGION` shared dispatch word, is reached exclusively by `mov x0, xR; b dispatch` computed exits).
     fn exits(&mut self) -> Result<(), String> {
         // The link point at each relocation's offset ([`Self::link_point`]: the same for every exit), in the relocations'
         // order, found once for the block at its first exit; and the unit's last instruction.
         let mut points: Option<Vec<(u32, Option<(u64, u32)>)>> = None;
-        let last = (self.c.pcs.iter().map(|p| p.guest_offset))
-            .filter(|&g| g < self.c.guest_bytes)
-            .max();
+        let last = (!self.c.region).then(|| {
+            (self.c.pcs.iter().map(|p| p.guest_offset))
+                .filter(|&g| g < self.c.guest_bytes)
+                .max()
+        }).flatten();
+        let span_hi = self.c.span_lo + self.c.guest_bytes;
         for at in (ENTRY_OFFSET..self.c.code.len() as u32).step_by(4) {
             if !matches!(self.insn(at), Some(Insn::Svc(svc::LINK))) {
                 continue;
@@ -2668,47 +2736,86 @@ impl<'a> Verifier<'a> {
                     "exit at {at:#x}: literal {target:#x} is neither the block end nor its branch target"
                 ));
             }
-            // An exit a branch inside the unit reaches is the exit of one guest instruction: the one whose code starts at the
-            // exit if the branch comes from the instruction right before it (its skip branch), else the branch's own (a conditional's taken
-            // exit, placed after the last instruction). Only the unit's last instruction may exit to the whole set (end,
-            // ...); another goes to its own direct target (or retries at its own RIP: only an STI and a VERW, [`super::retries_own_rip`]; CLI and
-            // SWAPGS never exit).
             let at_exit = self.instruction(offset);
-            // (The branches are sorted by target: those to the exit are one slice of them, in their order. The PC table's
-            // guest offsets ascend: the instruction before the exit's is the last entry below its guest offset.)
             let srcs = &self.branches
                 [self.branches.partition_point(|&(_, t)| t < offset)..self.branches.partition_point(|&(_, t)| t <= offset)];
-            let before = at_exit.and_then(|(g, _)| {
-                let pcs = self.c.pcs;
-                pcs[..pcs.partition_point(|p| p.guest_offset < g)].last().map(|p| p.guest_offset)
-            });
-            // An exit no branch reaches is entered by falling through: it belongs to the instruction holding it.
-            for src in srcs.iter().map(|&(s, _)| Some(s)).chain(srcs.is_empty().then_some(None)) {
-                let owner = match (at_exit, src.map(|s| self.instruction(s))) {
-                    (Some((g, start)), Some(Some((s, _))))
-                        if start == offset
-                            && Some(s) == before
-                            && super::branch_target(self.guest_insn(s), 0).is_none() =>
-                    {
-                        Some(g)
+            if self.c.region {
+                let falls = offset > ENTRY_OFFSET
+                    && self.insn(offset - 4).is_some_and(|i| i.falls_through());
+                let fall_owner = falls.then(|| {
+                    match at_exit {
+                        Some((g, _)) if g < span_hi => at_exit,
+                        _ => self.instruction(offset - 4).or(at_exit),
                     }
-                    (_, Some(s)) => s.map(|(g, _)| g),
-                    (at_exit, None) => at_exit.map(|(g, _)| g),
-                };
-                let Some(g) = owner else {
-                    return Err(format!("exit at {at:#x}: its branch is outside the PC table"));
-                };
-                let insn = self.guest_insn(g);
-                let end = self.c.address(g as u64 + insn.len() as u64);
-                let own = self.c.address(g as u64);
-                // (An exit owned by the unit's end, past the last instruction, goes to the end RIP: `own` there.)
-                let retry = target == own && (g >= self.c.guest_bytes || super::retries_own_rip(insn));
-                let direct = super::branch_target(insn, end).map(|t| super::wrap(t, self.c.bits32));
-                if Some(g) != last && !retry && direct != Some(target) {
-                    return Err(format!(
-                        "exit at {at:#x}: literal {target:#x} is not the direct target of the branch instruction reaching it (guest {insn:02x?} at {own:#x}, branch at {})",
-                        src.map_or("none: reached by falling through".into(), |s| format!("{s:#x}"))
-                    ));
+                });
+                if srcs.is_empty() && !falls {
+                    return Err(format!("exit at {at:#x}: unreachable literal exit"));
+                }
+                for (src, owner) in srcs
+                    .iter()
+                    .map(|&(s, _)| (Some(s), self.instruction(s)))
+                    .chain(fall_owner.into_iter().map(|o| (None, o)))
+                {
+                    let Some((g, _)) = owner else {
+                        return Err(format!("exit at {at:#x}: its branch is outside the PC table"));
+                    };
+                    if g >= span_hi {
+                        if target != self.c.address(u64::from(g)) {
+                            return Err(format!("exit at {at:#x}: end target mismatch {target:#x}"));
+                        }
+                        continue;
+                    }
+                    let insn = self.guest_insn(g);
+                    let end = self.c.address(u64::from(g) + insn.len() as u64);
+                    let direct = super::branch_target(insn, end);
+                    let (o, _) = crate::system::opcode_at(insn);
+                    let no_fallthrough = matches!(insn.get(o), Some(0xeb | 0xe9 | 0xe8 | 0xc2 | 0xc3));
+                    if direct != Some(target) && !(target == end && !no_fallthrough) {
+                        return Err(format!(
+                            "exit at {at:#x}: literal {target:#x} is not a valid target of guest {insn:02x?} at {:#x} (branch at {})",
+                            self.c.address(u64::from(g)),
+                            src.map_or("fallthrough".into(), |s| format!("{s:#x}"))
+                        ));
+                    }
+                }
+            } else {
+                // An exit a branch inside the unit reaches is the exit of one guest instruction: the one whose code starts at the
+                // exit if the branch comes from the instruction right before it (its skip branch), else the branch's own (a conditional's taken
+                // exit, placed after the last instruction). Only the unit's last instruction may exit to the whole set (end,
+                // ...); another goes to its own direct target (or retries at its own RIP: only an STI and a VERW, [`super::retries_own_rip`]; CLI and
+                // SWAPGS never exit).
+                let before = at_exit.and_then(|(g, _)| {
+                    let pcs = self.c.pcs;
+                    pcs[..pcs.partition_point(|p| p.guest_offset < g)].last().map(|p| p.guest_offset)
+                });
+                // An exit no branch reaches is entered by falling through: it belongs to the instruction holding it.
+                for src in srcs.iter().map(|&(s, _)| Some(s)).chain(srcs.is_empty().then_some(None)) {
+                    let owner = match (at_exit, src.map(|s| self.instruction(s))) {
+                        (Some((g, start)), Some(Some((s, _))))
+                            if start == offset
+                                && Some(s) == before
+                                && super::branch_target(self.guest_insn(s), 0).is_none() =>
+                        {
+                            Some(g)
+                        }
+                        (_, Some(s)) => s.map(|(g, _)| g),
+                        (at_exit, None) => at_exit.map(|(g, _)| g),
+                    };
+                    let Some(g) = owner else {
+                        return Err(format!("exit at {at:#x}: its branch is outside the PC table"));
+                    };
+                    let insn = self.guest_insn(g);
+                    let end = self.c.address(g as u64 + insn.len() as u64);
+                    let own = self.c.address(g as u64);
+                    // (An exit owned by the unit's end, past the last instruction, goes to the end RIP: `own` there.)
+                    let retry = target == own && (g >= self.c.guest_bytes || super::retries_own_rip(insn));
+                    let direct = super::branch_target(insn, end).map(|t| super::wrap(t, self.c.bits32));
+                    if Some(g) != last && !retry && direct != Some(target) {
+                        return Err(format!(
+                            "exit at {at:#x}: literal {target:#x} is not the direct target of the branch instruction reaching it (guest {insn:02x?} at {own:#x}, branch at {})",
+                            src.map_or("none: reached by falling through".into(), |s| format!("{s:#x}"))
+                        ));
+                    }
                 }
             }
             self.links.push(LinkPoint {
@@ -2717,15 +2824,10 @@ impl<'a> Verifier<'a> {
                 target,
             });
         }
-        if self.dispatch.is_some() && self.computed_exit().is_none() {
-            return Err(format!(
-                "exit at {:#x}: the dispatch branch does not follow `mov x0, xR`",
-                self.dispatch.unwrap()
-            ));
-        }
+        let _ = self.computed_exits()?;
         Ok(())
     }
-    /// The dispatch branch and the register R of the `mov x0, xR` before it.
+    /// The dispatch branch and the register R of the `mov x0, xR` before it (single-block or direct dispatch).
     fn computed_exit(&self) -> Option<(u32, u8)> {
         let at = self.dispatch?;
         let mov = at
@@ -2735,34 +2837,74 @@ impl<'a> Verifier<'a> {
         mov.map(|w| (at, (w >> 16 & 31) as u8))
             .filter(|&(_, r)| r != 0 && r != 31)
     }
-    /// Code shape: the computed exit's xR is checked canonical by a branch-target stub in its instruction (x86 raises
+    /// Every computed-exit site `(branch_or_dispatch_at, reg)`: for single-block code at most one (the dispatch word
+    /// itself); for `SETTING_REGION` with a shared `dispatch_exit`, every `mov x0, xR; b dispatch` site reaching it.
+    fn computed_exits(&self) -> Result<Vec<(u32, u8)>, String> {
+        let Some(disp) = self.dispatch else {
+            return Ok(Vec::new());
+        };
+        if !self.c.region {
+            return self
+                .computed_exit()
+                .map(|x| vec![x])
+                .ok_or_else(|| format!("exit at {disp:#x}: the dispatch branch does not follow `mov x0, xR`"));
+        }
+        let srcs: Vec<u32> = self.branches_into(disp - 1, disp).map(|(s, _)| s).collect();
+        if srcs.is_empty() {
+            return self
+                .computed_exit()
+                .map(|x| vec![x])
+                .ok_or_else(|| format!("exit at {disp:#x}: the dispatch branch does not follow `mov x0, xR`"));
+        }
+        if disp > ENTRY_OFFSET && self.insn(disp - 4).is_some_and(|i| i.falls_through()) {
+            return Err(format!("exit at {disp:#x}: fall-through into shared dispatch branch"));
+        }
+        let mut out = Vec::with_capacity(srcs.len());
+        for src in srcs {
+            if !matches!(self.insn(src), Some(Insn::B(_))) || src < ENTRY_OFFSET + 4 {
+                return Err(format!(
+                    "exit at {src:#x}: shared dispatch branch must be reached by unconditional `b`"
+                ));
+            }
+            let w = self.word(src - 4);
+            let r = (w >> 16 & 31) as u8;
+            if w & 0xffe0_ffff != 0xaa00_03e0 || r == 0 || r == 31 {
+                return Err(format!(
+                    "exit at {src:#x}: branch to shared dispatch does not follow `mov x0, xR`"
+                ));
+            }
+            out.push((src, r));
+        }
+        Ok(out)
+    }
+    /// Code shape: every computed exit's xR is checked canonical by a branch-target stub in its instruction (x86 raises
     /// #GP at the branch, before any push, pop or RIP change).
     fn branch_target(&mut self) -> Result<(), String> {
-        let Some((at, r)) = self.computed_exit() else {
-            return Ok(());
-        };
-        let Some((g, lo)) = self.instruction(at) else {
-            return Err(format!("exit at {at:#x} outside the PC table"));
-        };
-        let found = (0..self.c.stubs.len()).find(|&i| {
-            let (st, c) = (&self.c.stubs[i], self.checks[i]);
-            let eor = c.start.wrapping_sub(4);
-            st.kind == object::kind::GUARD
-                && st.guest_offset2 == object::NONE32
-                && st.guest_offset == g
-                && c.cond == Some(TBNZ_X0_63)
-                && eor >= lo
-                && c.end < at - 4
-                && self.word(eor) == eor_guard(st.base_reg as u32)
-                && self.holds(st.base_reg, c.end + 4, at - 4, r)
-                && self.sealed(eor, c.end, at)
-        });
-        match found {
-            Some(i) => self.claimed[i] = true,
-            None => {
-                return Err(format!(
-                    "exit at {at:#x}: x{r} is not checked by a branch-target guard in its instruction"
-                ));
+        for (at, r) in self.computed_exits()? {
+            let Some((g, lo)) = self.instruction(at) else {
+                return Err(format!("exit at {at:#x} outside the PC table"));
+            };
+            let found = (0..self.c.stubs.len()).find(|&i| {
+                let (st, c) = (&self.c.stubs[i], self.checks[i]);
+                let eor = c.start.wrapping_sub(4);
+                !self.claimed[i]
+                    && st.kind == object::kind::GUARD
+                    && st.guest_offset2 == object::NONE32
+                    && st.guest_offset == g
+                    && c.cond == Some(TBNZ_X0_63)
+                    && eor >= lo
+                    && c.end < at - 4
+                    && self.word(eor) == eor_guard(st.base_reg as u32)
+                    && self.holds(st.base_reg, c.end + 4, at - 4, r)
+                    && self.sealed(eor, c.end, at)
+            });
+            match found {
+                Some(i) => self.claimed[i] = true,
+                None => {
+                    return Err(format!(
+                        "exit at {at:#x}: x{r} is not checked by a branch-target guard in its instruction"
+                    ));
+                }
             }
         }
         Ok(())
@@ -2884,15 +3026,7 @@ impl<'a> Verifier<'a> {
             found.push((st.guest_offset, kind, start, c.end, d, h));
             self.claimed[i] = true;
         }
-        let mut guest: Vec<u32> = self
-            .c
-            .pcs
-            .iter()
-            .map(|p| p.guest_offset)
-            .filter(|&g| g < self.c.guest_bytes)
-            .collect();
-        guest.dedup();
-        for g in guest {
+        for &g in self.c.starts {
             let Some((signed, width)) = x86_divide(self.guest_insn(g)) else {
                 continue;
             };
@@ -2918,17 +3052,10 @@ impl<'a> Verifier<'a> {
                 return fail("overflow check does not follow its zero check");
             }
             // FEX's divide: a udiv/sdiv into another register than the check's scratch x0, or the division `svc`.
-            let lo = self
-                .c
-                .pcs
-                .iter()
-                .find(|p| p.guest_offset == g)
-                .map_or(0, |p| p.native_offset);
-            let hi = self
-                .c
-                .pcs
-                .iter()
-                .find(|p| p.guest_offset > g)
+            let first = self.c.pcs.iter().position(|p| p.guest_offset == g);
+            let lo = first.map_or(0, |i| self.c.pcs[i].native_offset);
+            let hi = first
+                .and_then(|i| self.c.pcs[i..].iter().find(|p| p.guest_offset != g))
                 .map_or(self.c.code.len() as u32, |p| p.native_offset);
             let divide = (lo..hi).step_by(4).find(|&o| {
                 let w = self.word(o);
@@ -3326,6 +3453,605 @@ impl Verifier<'_> {
         }
         Ok(())
     }
+
+    /// Mandatory release verification for `SETTING_REGION` objects (B8, always on independent of `c.shape`):
+    /// - `RegionStop` placement (reachable, never on `+0`/`+4`/exits/`svc`/`dispatch`/stubs/FMA/inside sealed moves or checks),
+    /// - Reachability BFS from `+4` (all reachable words valid; unreachable `Align(8)` `0x00000000` padding skipped),
+    /// - Acyclicity after cutting at `RegionStop`s and external exits/sinks (3-color DFS),
+    /// - DP longest-path `<= 256` retired native words from every reachable interruptible word to a stop or sink,
+    /// - `NZCV_SAVED`/`NZCV_PSTATE`/`cf_inverted` proof on all paths to every site and stub.
+    fn verify_region(&self) -> Result<(), String> {
+        const REGION_MAX_WORDS_TO_STOP: u32 = 256;
+        let nwords = self.c.code.len() / 4;
+        if nwords < 2 {
+            return Err("region code shorter than entry".into());
+        }
+        let mut is_stop = vec![false; nwords];
+        for st in self.c.stops {
+            let idx = (st.native_offset / 4) as usize;
+            if idx <= 1 || idx >= nwords {
+                return Err(format!("region stop at {:#x} out of bounds", st.native_offset));
+            }
+            is_stop[idx] = true;
+        }
+        // Collect forbidden word ranges for `RegionStop`s: all LinkPoint words (`offset..=svc`), interior of any
+        // non-exit `RELOC_GUEST_RIP_MOVE` sequence, all stub words (including probing SPLIT's 2nd word), FMA sites,
+        // and any word strictly inside an access site's instruction `(insn_native_offset, native_offset]`.
+        let mut stop_forbidden = vec![false; nwords];
+        stop_forbidden[0] = true;
+        stop_forbidden[1] = true;
+        if let Some(disp) = self.dispatch {
+            stop_forbidden[(disp / 4) as usize] = true;
+        }
+        for lp in &self.links {
+            let Some((_, svc_off)) = self.link_point(lp.offset) else {
+                return Err(format!("region link point at {:#x} malformed", lp.offset));
+            };
+            for off in (lp.offset..=svc_off).step_by(4) {
+                stop_forbidden[(off / 4) as usize] = true;
+            }
+        }
+        for (words, _, _) in &self.moves {
+            // First word of a non-exit move at a guest instruction start is pre-instruction; interior words are sealed.
+            for off in (words.start + 4..words.end).step_by(4) {
+                if (off / 4) as usize >= nwords {
+                    break;
+                }
+                stop_forbidden[(off / 4) as usize] = true;
+            }
+        }
+        for st in self.c.stubs {
+            let idx = (st.native_offset / 4) as usize;
+            stop_forbidden[idx] = true;
+            if self.probing(st.native_offset).is_some() && idx + 1 < nwords {
+                stop_forbidden[idx + 1] = true;
+            }
+        }
+        for fma in self.c.fma {
+            stop_forbidden[(fma.native_offset / 4) as usize] = true;
+        }
+        for acc in self.c.accesses {
+            if acc.native_offset > acc.insn_native_offset {
+                for off in (acc.insn_native_offset + 4..=acc.native_offset).step_by(4) {
+                    stop_forbidden[(off / 4) as usize] = true;
+                }
+            }
+        }
+        // Build native CFG adjacency + sink/invalid tables.
+        let mut is_sink = vec![false; nwords];
+        let mut invalid = vec![false; nwords];
+        let mut adj: Vec<([Option<(u32, u32)>; 2], usize)> = vec![([None, None], 0); nwords];
+        let mut probe_ret = vec![u32::MAX; nwords];
+        for st in self.c.stubs {
+            let at = st.native_offset + 4;
+            if matches!(self.insn(at), Some(Insn::ProbeBranch)) {
+                let t = natemu_abi::execution::probe::adr_x0_target(
+                    self.word(st.native_offset),
+                    u64::from(st.native_offset),
+                )
+                .and_then(|t| u32::try_from(t).ok())
+                .ok_or_else(|| format!("region probing split stub at {:#x}: missing return", st.native_offset))?;
+                probe_ret[(at / 4) as usize] = t / 4;
+            }
+        }
+        for i in 1..nwords {
+            let off = i as u32 * 4;
+            let Some(insn) = self.insn(off) else {
+                invalid[i] = true;
+                if is_stop[i] {
+                    return Err(format!("region stop at {off:#x} on data/literal word"));
+                }
+                continue;
+            };
+            if is_stop[i] && stop_forbidden[i] {
+                return Err(format!("region stop at {off:#x} on forbidden exit/stub/sealed word"));
+            }
+            if is_stop[i] && matches!(self.insn(off - 4), Some(Insn::DmbIsh)) {
+                return Err(format!("region stop at {off:#x} inside dmb/cas pair"));
+            }
+            match insn {
+                Insn::Dispatch | Insn::Brk | Insn::Svc(svc::LINK) => {
+                    if is_stop[i] {
+                        return Err(format!("region stop at {off:#x} on exit/stub sink"));
+                    }
+                    is_sink[i] = true;
+                }
+                Insn::ProbeBranch => {
+                    if is_stop[i] {
+                        return Err(format!("region stop at {off:#x} on probe branch"));
+                    }
+                    let ret_w = probe_ret[i];
+                    if ret_w == u32::MAX || (ret_w as usize) >= nwords {
+                        return Err(format!("region probe branch at {off:#x} has invalid return"));
+                    }
+                    adj[i] = ([Some((ret_w, 12)), None], 1);
+                }
+                Insn::Svc(_) => {
+                    if is_stop[i] {
+                        return Err(format!("region stop at {off:#x} on helper svc"));
+                    }
+                    if i + 1 < nwords {
+                        adj[i] = ([Some(((i + 1) as u32, 1)), None], 1);
+                    } else {
+                        invalid[i] = true;
+                    }
+                }
+                Insn::B(t) => {
+                    let dst = (t as u32) / 4;
+                    adj[i] = ([Some((dst, 1)), None], 1);
+                }
+                Insn::Cond(t) => {
+                    let dst = (t as u32) / 4;
+                    if i + 1 < nwords {
+                        adj[i] = ([Some(((i + 1) as u32, 1)), Some((dst, 1))], 2);
+                    } else {
+                        invalid[i] = true;
+                    }
+                }
+                Insn::Udf => {
+                    invalid[i] = true;
+                    if is_stop[i] {
+                        return Err(format!("region stop at {off:#x} on udf/padding word"));
+                    }
+                }
+                _ => {
+                    if i + 1 < nwords {
+                        adj[i] = ([Some(((i + 1) as u32, 1)), None], 1);
+                    } else {
+                        invalid[i] = true;
+                    }
+                }
+            }
+        }
+        // BFS reachability from `+4` (word 1): every reachable word must be valid, and every RegionStop reachable.
+        let mut reachable = vec![false; nwords];
+        let mut queue = Vec::with_capacity(nwords);
+        reachable[1] = true;
+        queue.push(1usize);
+        let mut qi = 0;
+        while qi < queue.len() {
+            let u = queue[qi];
+            qi += 1;
+            if invalid[u] {
+                return Err(format!("region reachable invalid/udf word at {:#x}", u * 4));
+            }
+            let (edges, deg) = adj[u];
+            for edge in edges.into_iter().take(deg).flatten() {
+                let v = edge.0 as usize;
+                if v <= 1 || v >= nwords {
+                    return Err(format!("region edge from {:#x} to invalid target {:#x}", u * 4, v * 4));
+                }
+                if !reachable[v] {
+                    reachable[v] = true;
+                    queue.push(v);
+                }
+            }
+        }
+        for st in self.c.stops {
+            let idx = (st.native_offset / 4) as usize;
+            if !reachable[idx] {
+                return Err(format!("region stop at {:#x} is unreachable", st.native_offset));
+            }
+            // If a faulting access sits directly at a canonical RegionStop, its state must be canonical pre-instruction.
+            if let Ok(k) = self.c.accesses.binary_search_by_key(&st.native_offset, |s| s.native_offset) {
+                let acc = &self.c.accesses[k];
+                if acc.nzcv != object::NZCV_PSTATE || acc.cf_inverted != 1 {
+                    return Err(format!(
+                        "region stop at {:#x} on non-canonical access site",
+                        st.native_offset
+                    ));
+                }
+            }
+        }
+        // 3-color DFS + DP longest-path `<= 256` retired native words from every reachable word to a stop or sink.
+        // Edges INTO a stop/sink terminate with their weight (never recurse into a stop); starting from a stop node
+        // itself measures its distance to the next stop or sink.
+        let mut color = vec![0u8; nwords];
+        let mut dp = vec![0u32; nwords];
+        fn solve(
+            u: usize,
+            adj: &[([Option<(u32, u32)>; 2], usize)],
+            is_stop: &[bool],
+            is_sink: &[bool],
+            color: &mut [u8],
+            dp: &mut [u32],
+        ) -> Result<u32, String> {
+            if is_sink[u] {
+                return Ok(0);
+            }
+            if color[u] == 2 {
+                return Ok(dp[u]);
+            }
+            if color[u] == 1 {
+                return Err(format!("region contains an unstopped native cycle at {:#x}", u * 4));
+            }
+            color[u] = 1;
+            let mut best = 0u32;
+            let (edges, deg) = adj[u];
+            for edge in edges.into_iter().take(deg).flatten() {
+                let (v, wt) = (edge.0 as usize, edge.1);
+                let mut cand = wt;
+                if !is_stop[v] && !is_sink[v] {
+                    cand = cand.saturating_add(solve(v, adj, is_stop, is_sink, color, dp)?);
+                }
+                if cand > best {
+                    best = cand;
+                }
+            }
+            color[u] = 2;
+            dp[u] = best;
+            Ok(best)
+        }
+        for i in 1..nwords {
+            if !reachable[i] {
+                continue;
+            }
+            let d = solve(i, &adj, &is_stop, &is_sink, &mut color, &mut dp)?;
+            if d > REGION_MAX_WORDS_TO_STOP {
+                return Err(format!(
+                    "region exceeds {REGION_MAX_WORDS_TO_STOP}-word stop bound ({d} words from {:#x})",
+                    i * 4
+                ));
+            }
+        }
+        // Mandatory release `NZCV_SAVED` / `NZCV_PSTATE` / `cf_inverted` proof on all paths to every site and stub.
+        let check_site_nzcv = |s: &Site, target: u32| -> Result<(), String> {
+            let lo = s.insn_native_offset;
+            if s.cf_inverted > 1 || s.flags_written_before > 1 {
+                return Err(format!("region site at {:#x}: invalid flag metadata", s.native_offset));
+            }
+            if s.flags_written_before != 0 && s.nzcv != object::NZCV_SAVED {
+                return Err(format!(
+                    "region site at {:#x}: flags written before site without NZCV_SAVED",
+                    s.native_offset
+                ));
+            }
+            if !super::pc_entry(self.c.pcs, lo, s.guest_offset) || lo > target {
+                return Err(format!(
+                    "region site at {:#x}: insn_native_offset {lo:#x} invalid for target {target:#x}",
+                    s.native_offset
+                ));
+            }
+            // No branch from outside `[lo, target]` may enter `(lo, target]` (bypassing `lo` or `mrs x25, nzcv`),
+            // except a probing split stub returning to its own store.
+            for (src, _) in self.branches_into(lo, target) {
+                let own_probe_return = self.probing(src).is_some_and(|(idx, k)| {
+                    k == 4 && self.c.stubs[idx].guest_offset2 == s.native_offset
+                });
+                if (src < lo || src > target) && !own_probe_return {
+                    return Err(format!(
+                        "region site at {:#x}: branch from {src:#x} bypasses instruction start {lo:#x}",
+                        s.native_offset
+                    ));
+                }
+            }
+            if s.nzcv == object::NZCV_SAVED {
+                if self.word(lo) != MRS_PRE_NZCV {
+                    return Err(format!(
+                        "region site at {:#x}: NZCV_SAVED without `mrs x25, nzcv` at {lo:#x}",
+                        s.native_offset
+                    ));
+                }
+                for off in (lo + 4..target).step_by(4) {
+                    if self.word(off) == MRS_PRE_NZCV {
+                        return Err(format!(
+                            "region site at {:#x}: stale overwrite of x25 (`mrs x25, nzcv`) at {off:#x}",
+                            s.native_offset
+                        ));
+                    }
+                }
+            } else {
+                // `NZCV_PSTATE`: no word on any path inside `[lo, target)` starting from `lo` may modify PSTATE.NZCV.
+                let mut vis = vec![false; ((target - lo) / 4) as usize];
+                let mut stack = Vec::new();
+                if lo < target {
+                    vis[0] = true;
+                    stack.push(lo);
+                }
+                while let Some(cur) = stack.pop() {
+                    let w = self.word(cur);
+                    if writes_nzcv(w) {
+                        return Err(format!(
+                            "region site at {:#x}: NZCV modified at {cur:#x} before NZCV_PSTATE site",
+                            s.native_offset
+                        ));
+                    }
+                    let (edges, deg) = adj[(cur / 4) as usize];
+                    for edge in edges.into_iter().take(deg).flatten() {
+                        let nxt = edge.0 * 4;
+                        if nxt >= lo && nxt < target {
+                            let k = ((nxt - lo) / 4) as usize;
+                            if !vis[k] {
+                                vis[k] = true;
+                                stack.push(nxt);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        for acc in self.c.accesses {
+            check_site_nzcv(acc, acc.native_offset)?;
+        }
+        for fma in self.c.fma {
+            check_site_nzcv(fma, fma.native_offset)?;
+        }
+        for st in self.c.stubs {
+            let srcs: Vec<u32> = self
+                .branches_into(st.native_offset - 1, st.native_offset)
+                .map(|(s, _)| s)
+                .collect();
+            if srcs.is_empty() {
+                return Err(format!("region stub at {:#x}: reached by no branch", st.native_offset));
+            }
+            for src in srcs {
+                check_site_nzcv(st, src)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Debug / test-only independent `iced-x86` cross-check for `SETTING_REGION` (B8):
+    /// walks the x86-64 CFG from `entry = rip & 4095` over `source[span_lo..span_hi]`, verifies every `PcEntry`
+    /// lands on a reachable exact x86 instruction start (zero mid-instruction jumps or overlap), every cross-instruction
+    /// native branch/fallthrough matches a decoded x86 edge, and every `LinkPoint::target` matches a decoded x86 exit.
+    fn verify_region_iced(&self) -> Result<(), String> {
+        use iced_x86::{Decoder, DecoderOptions, FlowControl};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let page_base = self.c.guest_base();
+        let entry = (self.c.rip & 4095) as u32;
+        let lo = self.c.span_lo;
+        let hi = lo + self.c.guest_bytes;
+        let in_starts = |g: u32| self.c.starts.binary_search(&g).is_ok();
+
+        let mut decoded: BTreeMap<u32, u32> = BTreeMap::new(); // g -> g_end
+        let mut valid_edges: BTreeSet<(u32, u32)> = BTreeSet::new();
+        let mut ext_targets: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+        let mut work = vec![entry];
+        let mut queued: BTreeSet<u32> = BTreeSet::new();
+        queued.insert(entry);
+
+        while let Some(g) = work.pop() {
+            let mut dec = Decoder::with_ip(
+                64,
+                &self.c.source[g as usize..hi as usize],
+                page_base.wrapping_add(u64::from(g)),
+                DecoderOptions::NONE,
+            );
+            let insn = dec.decode();
+            let len = insn.len() as u32;
+            if insn.is_invalid() || len == 0 || g + len > hi {
+                return Err(format!("region iced-x86 check: invalid instruction at {g:#x}"));
+            }
+            let g_end = g + len;
+            decoded.insert(g, g_end);
+            let end_rip = page_base.wrapping_add(u64::from(g_end));
+            let add_target = |target_rip: u64, ext: &mut Vec<u64>, edges: &mut BTreeSet<(u32, u32)>, q: &mut BTreeSet<u32>, w: &mut Vec<u32>| {
+                ext.push(target_rip);
+                let rel = target_rip.wrapping_sub(page_base);
+                if rel < 4096 {
+                    let t_off = rel as u32;
+                    if t_off >= lo && t_off < hi && in_starts(t_off) {
+                        edges.insert((g, t_off));
+                        if q.insert(t_off) {
+                            w.push(t_off);
+                        }
+                    }
+                }
+            };
+            let ext = ext_targets.entry(g).or_default();
+            match insn.flow_control() {
+                FlowControl::Next => {
+                    ext.push(end_rip);
+                    if g_end < hi && in_starts(g_end) {
+                        valid_edges.insert((g, g_end));
+                        if queued.insert(g_end) {
+                            work.push(g_end);
+                        }
+                    }
+                }
+                FlowControl::ConditionalBranch => {
+                    add_target(insn.near_branch_target(), ext, &mut valid_edges, &mut queued, &mut work);
+                    ext.push(end_rip);
+                    if g_end < hi && in_starts(g_end) {
+                        valid_edges.insert((g, g_end));
+                        if queued.insert(g_end) {
+                            work.push(g_end);
+                        }
+                    }
+                }
+                FlowControl::UnconditionalBranch => {
+                    add_target(insn.near_branch_target(), ext, &mut valid_edges, &mut queued, &mut work);
+                }
+                FlowControl::Call => {
+                    ext.push(insn.near_branch_target());
+                }
+                FlowControl::Return
+                | FlowControl::IndirectBranch
+                | FlowControl::IndirectCall
+                | FlowControl::Exception
+                | FlowControl::Interrupt
+                | FlowControl::XbeginXabortXend => {}
+            }
+        }
+        // Every PC entry start must be reachable from `entry` and disjoint in byte span.
+        for &g in self.c.starts {
+            if !decoded.contains_key(&g) {
+                return Err(format!(
+                    "region iced-x86 check: PC entry {g:#x} is unreachable from entry {entry:#x}"
+                ));
+            }
+        }
+        let mut prev_end = lo;
+        for (&g, &g_end) in &decoded {
+            if g < prev_end {
+                return Err(format!(
+                    "region iced-x86 check: overlapping instruction at {g:#x} (previous ended at {prev_end:#x})"
+                ));
+            }
+            prev_end = g_end;
+        }
+        // Zero-native-byte PC entry runs (multiple `PcEntry` at the same `native_offset`) must follow valid edges.
+        let mut pi = 0;
+        while pi < self.c.pcs.len() {
+            let nat = self.c.pcs[pi].native_offset;
+            let mut pj = pi + 1;
+            while pj < self.c.pcs.len() && self.c.pcs[pj].native_offset == nat {
+                let g0 = self.c.pcs[pj - 1].guest_offset;
+                let g1 = self.c.pcs[pj].guest_offset;
+                if g0 != g1 && g1 < hi && !valid_edges.contains(&(g0, g1)) {
+                    return Err(format!(
+                        "region iced-x86 check: invalid zero-width PC transition {g0:#x} -> {g1:#x} at {nat:#x}"
+                    ));
+                }
+                pj += 1;
+            }
+            pi = pj;
+        }
+        // Build reachability + link-point word mask to check every reachable native cross-instruction edge.
+        let nwords = self.c.code.len() / 4;
+        let mut is_link_start = vec![false; nwords];
+        let mut in_link = vec![false; nwords];
+        for lp in &self.links {
+            is_link_start[(lp.offset / 4) as usize] = true;
+            if let Some((_, svc_off)) = self.link_point(lp.offset) {
+                for off in (lp.offset..=svc_off).step_by(4) {
+                    in_link[(off / 4) as usize] = true;
+                }
+            }
+        }
+        let is_stub_off = |off: u32| {
+            self.c.stubs.binary_search_by_key(&off, |s| s.native_offset).is_ok()
+                || self.probing(off).is_some()
+        };
+        let pcs_at = |off: u32| -> &[PcEntry] {
+            let lo = self.c.pcs.partition_point(|p| p.native_offset < off);
+            let hi = self.c.pcs.partition_point(|p| p.native_offset <= off);
+            &self.c.pcs[lo..hi]
+        };
+        // Reachability BFS from `+4` (skipping into stubs/dispatch/links since those terminate or return to store).
+        let mut reachable = vec![false; nwords];
+        let mut q = vec![1usize];
+        reachable[1] = true;
+        let mut qi = 0;
+        while qi < q.len() {
+            let u = q[qi];
+            qi += 1;
+            let off = u as u32 * 4;
+            if is_stub_off(off) || self.dispatch == Some(off) || in_link[u] {
+                continue;
+            }
+            let Some(insn) = self.insn(off) else { continue };
+            let mut nexts = [None; 2];
+            match insn {
+                Insn::B(t) => nexts[0] = Some(t as u32),
+                Insn::Cond(t) => {
+                    nexts[0] = Some(off + 4);
+                    nexts[1] = Some(t as u32);
+                }
+                Insn::Dispatch | Insn::Brk | Insn::Svc(svc::LINK) | Insn::ProbeBranch | Insn::Udf => {}
+                _ => nexts[0] = Some(off + 4),
+            }
+            let g_u = self
+                .instruction(off)
+                .map(|(g, _)| g)
+                .ok_or_else(|| format!("region iced-x86 check: word at {off:#x} outside PC table"))?;
+            for nxt in nexts.into_iter().flatten() {
+                let ni = (nxt / 4) as usize;
+                if ni >= nwords {
+                    continue;
+                }
+                if is_stub_off(nxt) || self.dispatch == Some(nxt) {
+                    continue;
+                }
+                if is_link_start[ni] {
+                    let lp = self
+                        .links
+                        .iter()
+                        .find(|l| l.offset == nxt)
+                        .ok_or_else(|| format!("region iced-x86 check: missing link at {nxt:#x}"))?;
+                    // Either `g_u` itself exits directly to `lp.target`, or `u` transitions into a guest instruction
+                    // `g_link` starting at `nxt` (e.g. `jmp ext_target`) whose own exit is `lp.target`.
+                    let direct_ok = g_u < hi
+                        && ext_targets
+                            .get(&g_u)
+                            .is_some_and(|ts| ts.contains(&lp.target));
+                    let next_insn_ok = pcs_at(nxt).iter().any(|pv| {
+                        let g_l = pv.guest_offset;
+                        g_l < hi
+                            && (g_u == g_l || valid_edges.contains(&(g_u, g_l)))
+                            && ext_targets
+                                .get(&g_l)
+                                .is_some_and(|ts| ts.contains(&lp.target))
+                    });
+                    if !direct_ok && !next_insn_ok {
+                        return Err(format!(
+                            "region iced-x86 check: link at {nxt:#x} target {:#x} not valid for guest {g_u:#x}",
+                            lp.target
+                        ));
+                    }
+                    continue;
+                }
+                if !reachable[ni] {
+                    reachable[ni] = true;
+                    q.push(ni);
+                }
+                let g_v_last = self
+                    .instruction(nxt)
+                    .map(|(g, _)| g)
+                    .ok_or_else(|| format!("region iced-x86 check: target {nxt:#x} outside PC table"))?;
+                if g_u != g_v_last {
+                    let at_nxt = pcs_at(nxt);
+                    if at_nxt.is_empty() {
+                        return Err(format!(
+                            "region iced-x86 check: native edge {off:#x} (guest {g_u:#x}) -> {nxt:#x} lands mid-instruction in guest {g_v_last:#x}"
+                        ));
+                    }
+                    // When a zero-width instruction (e.g. an elided `jmp`) shares `nxt` with its target block's first
+                    // instruction, any PC entry at `nxt` matching a decoded edge from `g_u` (or any PC entry at `off`)
+                    // proves the native transition lands on a valid x86 instruction start and edge.
+                    let at_off = pcs_at(off);
+                    let edge_ok = at_nxt.iter().any(|pv| {
+                        let g_v = pv.guest_offset;
+                        g_v >= hi
+                            || g_u == g_v
+                            || valid_edges.contains(&(g_u, g_v))
+                            || at_off
+                                .iter()
+                                .any(|pu| pu.guest_offset == g_v || valid_edges.contains(&(pu.guest_offset, g_v)))
+                    });
+                    if !edge_ok {
+                        let g_v = at_nxt[0].guest_offset;
+                        return Err(format!(
+                            "region iced-x86 check: native edge {off:#x} -> {nxt:#x} ({g_u:#x} -> {g_v:#x}) is not a decoded x86 edge"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether ARM64 instruction word `w` modifies PSTATE.NZCV.
+fn writes_nzcv(w: u32) -> bool {
+    w & 0x3f80_0000 == 0x3100_0000 // adds/subs (imm)
+        || w & 0x3f20_0000 == 0x2b00_0000 // adds/subs (shifted reg)
+        || w & 0x3fe0_0000 == 0x2b20_0000 // adds/subs (extended reg)
+        || w & 0x7f80_0000 == 0x7200_0000 // ands (imm)
+        || w & 0x7f00_0000 == 0x6a00_0000 // ands/bics (shifted reg)
+        || w & 0x3fe0_fc00 == 0x3a00_0000 // adcs/sbcs
+        || w & 0x3fe0_0410 == 0x3a40_0000 // ccmp/ccmn
+        || w & 0xffff_ffe0 == 0xd51b_4200 // msr nzcv, xT
+        || w == 0xd500_401f // cfinv
+        || w & 0xffe0_7c10 == 0xba00_0400 // rmif
+        || w & 0xffff_bc1f == 0x3a00_080d // setf8/setf16
+        || w == 0xd500_405f // axflag
+        || w == 0xd500_403f // xaflag
+        || w & 0xff20_fc07 == 0x1e20_2000 // fcmp/fcmpe
+        || w & 0xff20_0c00 == 0x1e20_0400 // fccmp/fccmpe
 }
 
 /// Legacy prefixes including LOCK (and REX bytes, [`crate::system::opcode_at`]), then cmpxchg (0f b0/b1) or cmpxchg8b/16b (0f c7 /1).
@@ -4587,6 +5313,8 @@ mod tests {
                     targets.push(r.value);
                 }
             }
+            let mut starts: Vec<u32> = pcs.iter().map(|p| p.guest_offset).filter(|&g| g < h.guest_bytes).collect();
+            starts.dedup();
             let mut c = Code {
                 code: &code_buf,
                 literals: &literals,
@@ -4594,9 +5322,14 @@ mod tests {
                 stubs: &sites[split..],
                 fma: &[],
                 pcs: &pcs,
+                stops: &[],
+                starts: &starts,
+                insn_ends: &[],
                 relocs: &relocs,
                 source: f.1,
                 rip: h.guest_rip,
+                region: false,
+                span_lo: 0,
                 guest_bytes: h.guest_bytes,
                 targets: &targets,
                 shape: false,
@@ -5852,4 +6585,557 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Helper: compiles `page` at `rip` with `fexc --region --profile slice1 --bitness 64` (requires `FEXC`).
+    fn compile_region_obj(page: &[u8], rip: u64, extra: &[&str]) -> Option<Vec<u8>> {
+        let fexc = std::env::var_os("FEXC")?;
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "natemu-region-admit-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let page_path = dir.join("page.bin");
+        let obj_path = dir.join("out.nfx");
+        std::fs::write(&page_path, page).unwrap();
+        let out = std::process::Command::new(&fexc)
+            .args([
+                "--file",
+                page_path.to_str().unwrap(),
+                "--rip",
+                &format!("{rip:#x}"),
+                "--bitness",
+                "64",
+                "--profile",
+                "slice1",
+                "--region",
+                "--object",
+                obj_path.to_str().unwrap(),
+            ])
+            .args(extra)
+            .output()
+            .unwrap();
+        let bytes = if out.status.success() {
+            Some(std::fs::read(&obj_path).unwrap())
+        } else {
+            panic!(
+                "fexc --region failed at {rip:#x}: status={:?}\nstdout={}\nstderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        bytes
+    }
+
+    /// Stage 2 Slice 2 positive tests: real `fexc --region` objects pass both release (`shape = false`) and
+    /// `--code-shape` (`shape = true`) admission + debug `iced-x86` cross-check.
+    #[test]
+    fn region_variant_c_positive_admission_and_code_shape() {
+        if std::env::var_os("FEXC").is_none() {
+            return;
+        }
+        let check_both = |obj: &[u8], rip: u64, page: &[u8], label: &str| {
+            for shape in [false, true] {
+                super::super::admit_mode(obj, rip, page, u64::MAX, shape, false, false)
+                    .unwrap_or_else(|e| panic!("{label} (shape={shape}) refused: {e}"));
+            }
+        };
+
+        // 1. Integer loop with `lo < A` (non-monotonic `pcs`), internal diamond, multi-`RET` shared `dispatch_exit`,
+        //    `RSP`/`RBP` `SEG_SS`, MMIO loads — at both ordinary user RIP and top canonical page `0xffff_ffff_ffff_f040`.
+        let mut page = vec![0x90u8; 4096];
+        let h_code: &[u8] = &[
+            0x0f, 0xb6, 0x07, // movzx eax, byte [rdi]
+            0x48, 0x83, 0xc7, 0x01, // add rdi, 1
+            0x85, 0xc0, // test eax, eax
+            0x74, 0x05, // je +5 (0x20)
+            0x48, 0x01, 0xc2, // add rdx, rax
+            0xeb, 0x04, // jmp +4 (0x24)
+            0x48, 0x83, 0xc2, 0x01, // add rdx, 1
+            0x48, 0x39, 0xf7, // cmp rdi, rsi
+            0x72, 0xe7, // jb 0x10
+            0xc3, // ret
+        ];
+        page[0x10..0x10 + h_code.len()].copy_from_slice(h_code);
+        let a_code: &[u8] = &[
+            0x48, 0x8b, 0x44, 0x24, 0x08, // mov rax, [rsp+8]
+            0x4c, 0x8b, 0x45, 0xf8, // mov r8, [rbp-8]
+            0x8b, 0x0f, // mov ecx, [rdi]
+            0x48, 0x39, 0xf7, // cmp rdi, rsi
+            0x72, 0xc0, // jb 0x10
+            0xc3, // ret
+        ];
+        page[0x40..0x40 + a_code.len()].copy_from_slice(a_code);
+        for rip in [0x10_0040u64, 0xffff_ffff_ffff_f040u64] {
+            let obj = compile_region_obj(&page, rip, &[]).unwrap();
+            let a = super::super::admit_mode(&obj, rip, &page, u64::MAX, true, false, false).unwrap();
+            assert!(a.dispatch_exit.is_some(), "expected shared dispatch_exit at {rip:#x}");
+            check_both(&obj, rip, &page, &format!("zstd_h_lt_a@{rip:#x}"));
+        }
+
+        // 2. `A & 0xfff != 0` RIP-relative access (`displacement_ok` must use `PageBase = rip & !0xfff`).
+        let mut riprel_page = vec![0x90u8; 4096];
+        // 0x40: lea rdx, [rip+0x100] (48 8d 15 00 01 00 00) -> 7 B
+        // 0x47: add rax, [rip+0x200] (48 03 05 00 02 00 00) -> 7 B
+        // 0x4e: sub rcx, 1 (48 83 e9 01) -> 4 B
+        // 0x52: jne 0x40 (75 ec) -> 2 B
+        // 0x54: ret (c3)
+        let riprel_code: &[u8] = &[
+            0x48, 0x8d, 0x15, 0x00, 0x01, 0x00, 0x00,
+            0x48, 0x03, 0x05, 0x00, 0x02, 0x00, 0x00,
+            0x48, 0x83, 0xe9, 0x01,
+            0x75, 0xec,
+            0xc3,
+        ];
+        riprel_page[0x40..0x40 + riprel_code.len()].copy_from_slice(riprel_code);
+        let obj = compile_region_obj(&riprel_page, 0x10_0040, &[]).unwrap();
+        check_both(&obj, 0x10_0040, &riprel_page, "rip_relative_nonzero_offset");
+
+        // 3. Backedge to `A` (`+4 NOP` -> private `A` stop) + external literal `CALL` exit.
+        let mut back_a_page = vec![0x90u8; 4096];
+        // 0x00: add rax, 1; cmp rax, rbx; jae +6; add rcx, 1; jmp 0x00; ret
+        let back_a: &[u8] = &[0x48, 0x83, 0xc0, 0x01, 0x48, 0x39, 0xd8, 0x73, 0x06, 0x48, 0x83, 0xc1, 0x01, 0xeb, 0xf1, 0xc3];
+        back_a_page[..back_a.len()].copy_from_slice(back_a);
+        let obj = compile_region_obj(&back_a_page, 0x10_0000, &[]).unwrap();
+        check_both(&obj, 0x10_0000, &back_a_page, "backedge_to_a");
+
+        // 4. SSE/AVX FP loop (`sqrtss` + `roundss` + `vfmadd213ss`, both default AFP and non-AFP `--accurate`).
+        let mut fp_page = vec![0x90u8; 4096];
+        let fp_code: &[u8] = &[
+            0xf3, 0x0f, 0x51, 0xc0, // sqrtss xmm0, xmm0
+            0x66, 0x0f, 0x3a, 0x0a, 0xc0, 0x00, // roundss xmm0, xmm0, 0
+            0xc4, 0xe2, 0x71, 0xa9, 0xc2, // vfmadd213ss xmm0, xmm1, xmm2
+            0x48, 0x83, 0xe9, 0x01, // sub rcx, 1
+            0x75, 0xeb, // jne 0x00
+            0xc3, // ret
+        ];
+        fp_page[..fp_code.len()].copy_from_slice(fp_code);
+        let obj_afp = compile_region_obj(&fp_page, 0x10_0000, &[]).unwrap();
+        check_both(&obj_afp, 0x10_0000, &fp_page, "sse_avx_fma_afp");
+        let obj_no_afp = compile_region_obj(&fp_page, 0x10_0000, &["--feature", "afp=0", "--accurate"]).unwrap();
+        check_both(&obj_no_afp, 0x10_0000, &fp_page, "sse_avx_fma_no_afp_accurate");
+
+        // 5. `SPLIT` probes inside a loop + external literal exit, and `comiss` with `--simd-unmasked 0x1` (`NZCV_SAVED`).
+        let mut split_page = vec![0x90u8; 4096];
+        // 0x00: mov [rdi], rax (48 89 07, 3 B)
+        // 0x03: mov [rdx], rbx (48 89 1a, 3 B)
+        // 0x06: add rdi, 8 (48 83 c7 08, 4 B)
+        // 0x0a: sub rcx, 1 (48 83 e9 01, 4 B)
+        // 0x0e: jne 0x00 (75 f0, 2 B)
+        // 0x10: jmp +0x2000 (e9 fb 1f 00 00, 5 B) -- external literal LinkPoint exit!
+        let split_code: &[u8] = &[
+            0x48, 0x89, 0x07,
+            0x48, 0x89, 0x1a,
+            0x48, 0x83, 0xc7, 0x08,
+            0x48, 0x83, 0xe9, 0x01,
+            0x75, 0xf0,
+            0xe9, 0xfb, 0x1f, 0x00, 0x00,
+        ];
+        split_page[..split_code.len()].copy_from_slice(split_code);
+        let obj_split = compile_region_obj(&split_page, 0x10_0000, &[]).unwrap();
+        let admitted_split = super::super::admit_mode(&obj_split, 0x10_0000, &split_page, u64::MAX, true, false, false).unwrap();
+        assert_eq!(admitted_split.links.len(), 1, "expected 1 external literal LinkPoint");
+        check_both(&obj_split, 0x10_0000, &split_page, "split_probe_in_loop");
+
+        // 6. `comiss xmm0, xmm1` with `--simd-unmasked 0x1` emits `mrs x25, nzcv` (`NZCV_SAVED`) before `fcmp` + SIMD stub!
+        let mut nzcv_page = vec![0x90u8; 4096];
+        // 0x00: comiss xmm0, xmm1 (0f 2f c1, 3 B); sub rcx, 1 (48 83 e9 01, 4 B); jne 0x00 (75 f7, 2 B); ret (c3)
+        let nzcv_code: &[u8] = &[0x0f, 0x2f, 0xc1, 0x48, 0x83, 0xe9, 0x01, 0x75, 0xf7, 0xc3];
+        nzcv_page[..nzcv_code.len()].copy_from_slice(nzcv_code);
+        let obj_nzcv = compile_region_obj(&nzcv_page, 0x10_0000, &["--simd-unmasked", "0x1"]).unwrap();
+        check_both(&obj_nzcv, 0x10_0000, &nzcv_page, "simd_unmasked_nzcv_saved");
+    }
+
+    /// Stage 2 Slice 2 negative tamper tests: every forbidden tamper must fail admission with the right reason.
+    #[test]
+    fn region_variant_c_negative_tamper_tests() {
+        if std::env::var_os("FEXC").is_none() {
+            return;
+        }
+        let admit_rel = |obj: &[u8], rip: u64, page: &[u8]| {
+            super::super::admit_mode(obj, rip, page, u64::MAX, false, false, false)
+        };
+        let refuse = |r: Result<super::super::Admitted, String>, needle: &str, label: &str| {
+            let e = r.expect_err(label);
+            assert!(e.contains(needle), "{label}: expected {needle:?}, got {e:?}");
+        };
+
+        // Base fixture A: loop with 2 probing SPLIT stores + non-loop exit block (`0x10: add rax, 1; 0x14: jmp +0x2000`).
+        let mut page = vec![0x90u8; 4096];
+        let code: &[u8] = &[
+            0x48, 0x89, 0x07, // 0x00: mov [rdi], rax
+            0x48, 0x89, 0x1a, // 0x03: mov [rdx], rbx
+            0x48, 0x83, 0xc7, 0x08, // 0x06: add rdi, 8
+            0x48, 0x83, 0xe9, 0x01, // 0x0a: sub rcx, 1
+            0x75, 0xf0, // 0x0e: jne 0x00
+            0x48, 0x83, 0xc0, 0x01, // 0x10: add rax, 1 (outside the cycle, non-exit!)
+            0xe9, 0xf7, 0x1f, 0x00, 0x00, // 0x14: jmp +0x2000 (external LinkPoint)
+        ];
+        page[..code.len()].copy_from_slice(code);
+        let base_obj = compile_region_obj(&page, 0x10_0000, &[]).unwrap();
+        let admitted = admit_rel(&base_obj, 0x10_0000, &page).unwrap();
+        let h: Header = super::super::record(&base_obj, 0);
+        assert!(h.stops_count >= 1);
+        let stops_off = h.stops_offset as usize;
+        let code_off = h.code_offset as usize;
+        let sites_off = h.sites_offset as usize;
+        let stop0: object::RegionStop = super::super::record(&base_obj, stops_off);
+
+        // 1. Native cycle with RegionStop moved off the loop (to non-cycle, non-exit PC entry at 0x10, leaving loop unstopped).
+        let mut pcs = Vec::new();
+        object::pc_entries(&base_obj[code_off..code_off + h.code_size as usize], h.code_region_end, |p| pcs.push(p)).unwrap();
+        let post_loop_pc = pcs.iter().find(|p| p.guest_offset == 0x10).expect("pc for 0x10");
+        {
+            let mut m = base_obj.clone();
+            let bad_stop = object::RegionStop { native_offset: post_loop_pc.native_offset, guest_offset: 0x10 };
+            m[stops_off..stops_off + 8].copy_from_slice(&[
+                bad_stop.native_offset.to_le_bytes(),
+                bad_stop.guest_offset.to_le_bytes(),
+            ].concat());
+            refuse(admit_rel(&m, 0x10_0000, &page), "unstopped native cycle", "unstopped_cycle");
+        }
+
+        // 2. RegionStop placed on +0, +4, LinkPoint start, LinkPoint svc, and CheckStub.
+        for (label, nat, goff, needle) in [
+            ("stop_at_0", 0u32, 0u32, "region stops"),
+            ("stop_at_4", ENTRY_OFFSET, 0u32, "region stops"),
+        ] {
+            let mut m = base_obj.clone();
+            m[stops_off..stops_off + 4].copy_from_slice(&nat.to_le_bytes());
+            m[stops_off + 4..stops_off + 8].copy_from_slice(&goff.to_le_bytes());
+            refuse(admit_rel(&m, 0x10_0000, &page), needle, label);
+        }
+        // Place a RegionStop on the LinkPoint start (`lp.offset`) AND on `svc #LINK` (with matching PC entries so
+        // they reach `verify_region`'s `stop_forbidden` check).
+        {
+            let lp_off = admitted.links[0].offset;
+            let mut m_lp = super::super::with_pc_entries(&base_obj, |ps| {
+                let pos = ps.partition_point(|p| p.native_offset <= lp_off);
+                ps.insert(pos, PcEntry { native_offset: lp_off, guest_offset: 0x14 });
+            });
+            let hm_lp: Header = super::super::record(&m_lp, 0);
+            let so_lp = hm_lp.stops_offset as usize;
+            m_lp[so_lp..so_lp + 4].copy_from_slice(&lp_off.to_le_bytes());
+            m_lp[so_lp + 4..so_lp + 8].copy_from_slice(&0x14u32.to_le_bytes());
+            refuse(admit_rel(&m_lp, 0x10_0000, &page), "forbidden", "stop_on_link_start");
+
+            let svc_off = (lp_off..h.code_region_end)
+                .step_by(4)
+                .find(|&o| u32::from_le_bytes(base_obj[code_off + o as usize..][..4].try_into().unwrap()) == SVC_LINK)
+                .expect("svc #LINK");
+            let mut m = super::super::with_pc_entries(&base_obj, |ps| {
+                let pos = ps.partition_point(|p| p.native_offset <= svc_off);
+                ps.insert(pos, PcEntry { native_offset: svc_off, guest_offset: 0x14 });
+            });
+            let hm: Header = super::super::record(&m, 0);
+            let so = hm.stops_offset as usize;
+            m[so..so + 4].copy_from_slice(&svc_off.to_le_bytes());
+            m[so + 4..so + 8].copy_from_slice(&0x14u32.to_le_bytes());
+            refuse(admit_rel(&m, 0x10_0000, &page), "forbidden", "stop_on_svc_link");
+        }
+        // Place a RegionStop on a CheckStub word (adding a matching PC entry so it reaches verify_region).
+        let sites: Vec<Site> = (0..h.sites_count as usize)
+            .map(|i| super::super::record(&base_obj, sites_off + i * size_of::<Site>()))
+            .collect();
+        let first_stub = sites.iter().find(|s| object::kind::is_stub_kind(s.kind)).expect("a stub");
+        {
+            let mut m = super::super::with_pc_entries(&base_obj, |ps| {
+                let pos = ps.partition_point(|p| p.native_offset <= first_stub.native_offset);
+                ps.insert(pos, PcEntry { native_offset: first_stub.native_offset, guest_offset: first_stub.guest_offset });
+            });
+            let hm: Header = super::super::record(&m, 0);
+            let so = hm.stops_offset as usize;
+            m[so..so + 4].copy_from_slice(&first_stub.native_offset.to_le_bytes());
+            m[so + 4..so + 8].copy_from_slice(&first_stub.guest_offset.to_le_bytes());
+            refuse(admit_rel(&m, 0x10_0000, &page), "forbidden", "stop_on_stub");
+        }
+        // Place a RegionStop inside a sealed `RELOC_GUEST_RIP_MOVE` sequence and on shared `dispatch_exit`.
+        {
+            let mut rpage = vec![0x90u8; 4096];
+            let rcode: &[u8] = &[
+                0x48, 0x8d, 0x15, 0x00, 0x01, 0x00, 0x00, // 0x40: lea rdx, [rip+0x100]
+                0x48, 0x83, 0xe9, 0x01, // 0x47: sub rcx, 1
+                0x75, 0xf3, // 0x4b: jne 0x40
+                0xc3, // 0x4d: ret (shared dispatch_exit)
+            ];
+            rpage[0x40..0x40 + rcode.len()].copy_from_slice(rcode);
+            let robj = compile_region_obj(&rpage, 0x10_0040, &[]).unwrap();
+            let radm = admit_rel(&robj, 0x10_0040, &rpage).unwrap();
+            let rh: Header = super::super::record(&robj, 0);
+            let relocs: Vec<Reloc> = (0..rh.relocs_count as usize)
+                .map(|i| super::super::record(&robj, rh.relocs_offset as usize + i * size_of::<Reloc>()))
+                .collect();
+            let mv_reloc = relocs
+                .iter()
+                .find(|r| r.kind == object::RELOC_GUEST_RIP_MOVE && r.register != 0)
+                .expect("non-exit guest-RIP move");
+            let mid_mv = mv_reloc.offset + 4;
+            let mut m = super::super::with_pc_entries(&robj, |ps| {
+                let pos = ps.partition_point(|p| p.native_offset <= mid_mv);
+                ps.insert(pos, PcEntry { native_offset: mid_mv, guest_offset: 0x40 });
+            });
+            let hm: Header = super::super::record(&m, 0);
+            let so = hm.stops_offset as usize;
+            m[so..so + 4].copy_from_slice(&mid_mv.to_le_bytes());
+            m[so + 4..so + 8].copy_from_slice(&0x40u32.to_le_bytes());
+            refuse(admit_rel(&m, 0x10_0040, &rpage), "forbidden", "stop_inside_sealed_rip_move");
+
+            let disp_off = radm.dispatch_exit.expect("shared dispatch_exit");
+            let mut m2 = super::super::with_pc_entries(&robj, |ps| {
+                let pos = ps.partition_point(|p| p.native_offset <= disp_off);
+                ps.insert(pos, PcEntry { native_offset: disp_off, guest_offset: 0x4d });
+            });
+            let hm2: Header = super::super::record(&m2, 0);
+            let so2 = hm2.stops_offset as usize;
+            m2[so2..so2 + 4].copy_from_slice(&disp_off.to_le_bytes());
+            m2[so2 + 4..so2 + 8].copy_from_slice(&0x4du32.to_le_bytes());
+            refuse(admit_rel(&m2, 0x10_0040, &rpage), "forbidden", "stop_on_dispatch_exit");
+        }
+
+        // 3. Duplicate SPLIT probe return offsets: find two probing SPLIT stubs and point the 2nd's `adr x0` at the 1st's return.
+        {
+            let probing_stubs: Vec<&Site> = sites
+                .iter()
+                .filter(|s| {
+                    s.kind == object::kind::SPLIT
+                        && u32::from_le_bytes(base_obj[code_off + s.native_offset as usize + 4..][..4].try_into().unwrap())
+                            == DISPATCH_PLACEHOLDER
+                })
+                .collect();
+            assert!(probing_stubs.len() >= 2, "expected >= 2 probing SPLIT stubs");
+            let ret0 = natemu_abi::execution::probe::adr_x0_target(
+                u32::from_le_bytes(base_obj[code_off + probing_stubs[0].native_offset as usize..][..4].try_into().unwrap()),
+                u64::from(probing_stubs[0].native_offset),
+            )
+            .unwrap();
+            let s1_off = probing_stubs[1].native_offset;
+            let delta = (ret0 as i64) - (s1_off as i64);
+            let immlo = (delta as u32) & 3;
+            let immhi = ((delta >> 2) as u32) & 0x7_ffff;
+            let adr_x0 = 0x1000_0000 | (immlo << 29) | (immhi << 5);
+            let mut m = base_obj.clone();
+            m[code_off + s1_off as usize..][..4].copy_from_slice(&adr_x0.to_le_bytes());
+            refuse(admit_rel(&m, 0x10_0000, &page), "duplicate split probe return offset", "dup_split_probe_return");
+        }
+
+        // 4. Missing / stale `NZCV_SAVED` on a faulting site (`comiss xmm0, xmm1` with `--simd-unmasked 0x1` emits
+        //    `mrs x25, nzcv` before `fcmp` + `SIMD` stub with `s.nzcv = NZCV_SAVED`!).
+        {
+            let mut nzcv_page = vec![0x90u8; 4096];
+            let nzcv_code: &[u8] = &[0x0f, 0x2f, 0xc1, 0x48, 0x83, 0xe9, 0x01, 0x75, 0xf7, 0xc3];
+            nzcv_page[..nzcv_code.len()].copy_from_slice(nzcv_code);
+            let nobj = compile_region_obj(&nzcv_page, 0x10_0000, &["--simd-unmasked", "0x1"]).unwrap();
+            admit_rel(&nobj, 0x10_0000, &nzcv_page).unwrap();
+            let nh: Header = super::super::record(&nobj, 0);
+            let ncode = nh.code_offset as usize;
+            let nsites_off = nh.sites_offset as usize;
+            let nsites: Vec<Site> = (0..nh.sites_count as usize)
+                .map(|i| super::super::record(&nobj, nsites_off + i * size_of::<Site>()))
+                .collect();
+            let (idx, saved_site) = nsites
+                .iter()
+                .enumerate()
+                .find(|(_, s)| s.nzcv == object::NZCV_SAVED)
+                .expect("expected an NZCV_SAVED site for `comiss` with `--simd-unmasked 0x1`");
+            // 4a. Patch `mrs x25, nzcv` at `insn_native_offset` to `nop` -> refused!
+            let mut m = nobj.clone();
+            m[ncode + saved_site.insn_native_offset as usize..][..4]
+                .copy_from_slice(&natemu_abi::execution::NOP.to_le_bytes());
+            refuse(admit_rel(&m, 0x10_0000, &nzcv_page), "NZCV_SAVED", "missing_mrs_pre_nzcv");
+            // 4b. Flip `s.nzcv` to `NZCV_PSTATE` (and clear `flags_written_before`) when `fcmp` wrote NZCV -> refused!
+            let mut m2 = nobj.clone();
+            let mut s2 = *saved_site;
+            s2.nzcv = object::NZCV_PSTATE;
+            s2.flags_written_before = 0;
+            let raw = unsafe { std::slice::from_raw_parts((&raw const s2).cast::<u8>(), size_of::<Site>()) };
+            m2[nsites_off + idx * size_of::<Site>()..][..size_of::<Site>()].copy_from_slice(raw);
+            refuse(admit_rel(&m2, 0x10_0000, &nzcv_page), "NZCV modified", "stale_nzcv_pstate");
+            // 4c. Overwrite an intermediate word inside `(lo, branch_to_stub)` with stale `mrs x25, nzcv` -> refused!
+            let br_to_stub = (saved_site.insn_native_offset..nh.code_region_end)
+                .step_by(4)
+                .find(|&o| {
+                    let w = u32::from_le_bytes(nobj[ncode + o as usize..][..4].try_into().unwrap());
+                    matches!(decode(w, o), Some(Insn::Cond(t) | Insn::B(t)) if t == i64::from(saved_site.native_offset))
+                })
+                .expect("branch to SIMD stub");
+            let mid = saved_site.insn_native_offset + 4;
+            assert!(mid < br_to_stub);
+            let mut m3 = nobj.clone();
+            m3[ncode + mid as usize..][..4].copy_from_slice(&MRS_PRE_NZCV.to_le_bytes());
+            refuse(admit_rel(&m3, 0x10_0000, &nzcv_page), "stale overwrite", "stale_second_mrs_x25");
+        }
+
+        // 5. Out-of-`[lo, hi)` `Site` and `RegionStop` guest offset.
+        {
+            let mut m = base_obj.clone();
+            let mut bad_site = sites[0];
+            bad_site.guest_offset = u32::from(h.span_lo) + h.guest_bytes;
+            let raw = unsafe { std::slice::from_raw_parts((&raw const bad_site).cast::<u8>(), size_of::<Site>()) };
+            m[sites_off..sites_off + size_of::<Site>()].copy_from_slice(raw);
+            refuse(admit_rel(&m, 0x10_0000, &page), "access site", "site_guest_offset_oob");
+
+            let mut m2 = base_obj.clone();
+            let oob_g = u32::from(h.span_lo) + h.guest_bytes;
+            m2[stops_off + 4..stops_off + 8].copy_from_slice(&oob_g.to_le_bytes());
+            refuse(admit_rel(&m2, 0x10_0000, &page), "region stops", "stop_guest_offset_oob");
+        }
+
+        // 6. Native branch targeting `ENTRY_OFFSET` (`+4`) -> refused!
+        {
+            let back_br = (stop0.native_offset..h.code_region_end)
+                .step_by(4)
+                .find(|&o| {
+                    let w = u32::from_le_bytes(base_obj[code_off + o as usize..][..4].try_into().unwrap());
+                    matches!(decode(w, o), Some(Insn::Cond(t) | Insn::B(t)) if t == i64::from(stop0.native_offset))
+                })
+                .expect("backedge branch");
+            let delta = (i64::from(ENTRY_OFFSET) - i64::from(back_br)) / 4;
+            let b_to_4 = 0x1400_0000u32 | ((delta as u32) & 0x03ff_ffff);
+            let mut m = base_obj.clone();
+            m[code_off + back_br as usize..][..4].copy_from_slice(&b_to_4.to_le_bytes());
+            refuse(admit_rel(&m, 0x10_0000, &page), "invalid target", "branch_to_entry_offset_4");
+        }
+
+        // 7. `iced-x86` mid-instruction native branch tamper in debug/test mode: retarget an internal diamond branch
+        //    to land mid-instruction inside `0x13: sub rcx, 1` (not a PC entry start, and not a valid x86 edge!).
+        {
+            let mut dpage = vec![0x90u8; 4096];
+            // 0x00: 48 85 ff       test rdi, rdi (3 B)
+            // 0x03: 74 06          je 0x0b (2 B)
+            // 0x05: 48 83 c0 01    add rax, 1 (4 B)
+            // 0x09: eb 04          jmp 0x0f (2 B)
+            // 0x0b: 48 83 c3 01    add rbx, 1 (4 B)
+            // 0x0f: 48 83 c2 05    add rdx, 5 (4 B)
+            // 0x13: 48 83 e9 01    sub rcx, 1 (4 B -> subs + cfinv = >= 2 native words)
+            // 0x17: 75 e7          jne 0x00 (2 B)
+            // 0x19: c3             ret (1 B)
+            let dcode: &[u8] = &[
+                0x48, 0x85, 0xff,
+                0x74, 0x06,
+                0x48, 0x83, 0xc0, 0x01,
+                0xeb, 0x04,
+                0x48, 0x83, 0xc3, 0x01,
+                0x48, 0x83, 0xc2, 0x05,
+                0x48, 0x83, 0xe9, 0x01,
+                0x75, 0xe7,
+                0xc3,
+            ];
+            dpage[..dcode.len()].copy_from_slice(dcode);
+            let dobj = compile_region_obj(&dpage, 0x10_0000, &[]).unwrap();
+            admit_rel(&dobj, 0x10_0000, &dpage).unwrap();
+            let dh: Header = super::super::record(&dobj, 0);
+            let dc = dh.code_offset as usize;
+            let mut dpcs = Vec::new();
+            object::pc_entries(&dobj[dc..dc + dh.code_size as usize], dh.code_region_end, |p| dpcs.push(p)).unwrap();
+            let pc_0f = dpcs.iter().find(|p| p.guest_offset == 0x0f).unwrap().native_offset;
+            let pc_13 = dpcs.iter().find(|p| p.guest_offset == 0x13).unwrap().native_offset;
+            let pc_17 = dpcs.iter().find(|p| p.guest_offset == 0x17).unwrap().native_offset;
+            assert!(pc_17 >= pc_13 + 8, "expected multi-word lowering for sub rcx, 1");
+            let mid_13 = pc_13 + 4;
+            let arm_jmp = (ENTRY_OFFSET..dh.code_region_end)
+                .step_by(4)
+                .find(|&o| {
+                    let w = u32::from_le_bytes(dobj[dc + o as usize..][..4].try_into().unwrap());
+                    matches!(decode(w, o), Some(Insn::B(t)) if t == i64::from(pc_0f))
+                })
+                .expect("diamond arm branch to 0x0f");
+            let delta = (i64::from(mid_13) - i64::from(arm_jmp)) / 4;
+            let b_mid = 0x1400_0000u32 | ((delta as u32) & 0x03ff_ffff);
+            let mut dm = dobj.clone();
+            dm[dc + arm_jmp as usize..][..4].copy_from_slice(&b_mid.to_le_bytes());
+            refuse(admit_rel(&dm, 0x10_0000, &dpage), "iced-x86", "iced_mid_instruction_branch");
+        }
+
+        // 8. Acyclic path exceeding 256 retired native words to stop/exit (synthetic `SETTING_REGION` with 260 NOPs
+        //    before its exit `LinkPoint` -> must fail release admission with `"stop bound"`!).
+        {
+            const NOPS: usize = 260;
+            // Guest: `90` (nop) at 0x00, `eb 00`? Use 2-byte `90 90` (`nop; nop`) with RegionStop at word 2 (native 8),
+            // followed by 260 native NOPs and `movz x0, #0x1002; movk x0, #0x10, lsl #16; svc #LINK`.
+            let mut spage = vec![0x90u8; 4096];
+            spage[0] = 0x90;
+            spage[1] = 0x90;
+            let mut words: Vec<u32> = Vec::with_capacity(NOPS + 8);
+            words.push(0); // word 0: patched with `region` below
+            words.push(natemu_abi::execution::NOP); // +4: guest 0x00
+            words.push(natemu_abi::execution::NOP); // +8: guest 0x01 (RegionStop here!)
+            for _ in 0..NOPS {
+                words.push(natemu_abi::execution::NOP);
+            }
+            let link_off = (words.len() * 4) as u32;
+            // movz x0, #0x0002; movk x0, #0x0010, lsl #16; svc #LINK (target 0x10_0002)
+            words.push(0xd280_0040); // movz x0, #2
+            words.push(0xf2a0_0200); // movk x0, #0x10, lsl #16
+            words.push(SVC_LINK);
+            let region = (words.len() * 4) as u32;
+            words[0] = region;
+            let mut code_bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            // Append FEX tail (40 B) + RIP stream: (4, 0), (8, 1).
+            code_bytes.resize(region as usize + object::TAIL_BYTES, 0);
+            code_bytes[region as usize + object::TAIL_ENTRY_COUNT..][..4].copy_from_slice(&2u32.to_le_bytes());
+            code_bytes[region as usize + object::TAIL_ENTRY_OFFSET..][..4]
+                .copy_from_slice(&(object::TAIL_BYTES as u32).to_le_bytes());
+            let (b0, k0) = object::pc_delta_bytes(4, 0);
+            let (b1, k1) = object::pc_delta_bytes(4, 1);
+            code_bytes.extend_from_slice(&b0[..k0]);
+            code_bytes.extend_from_slice(&b1[..k1]);
+            code_bytes.resize(code_bytes.len().next_multiple_of(16), 0);
+
+            let stops_offset = 128 + code_bytes.len();
+            let stop = object::RegionStop { native_offset: 8, guest_offset: 1 };
+            let relocs_offset = stops_offset + 8;
+            let reloc = Reloc {
+                offset: link_off,
+                kind: object::RELOC_GUEST_RIP_MOVE,
+                register: 0,
+                size: 0,
+                reserved: 0,
+                value: 0x10_0002,
+            };
+            let total_size = relocs_offset + size_of::<Reloc>();
+            let sh = Header {
+                magic: object::MAGIC,
+                version: object::VERSION,
+                header_size: 128,
+                total_size: total_size as u32,
+                guest_bitness: 64,
+                guest_rip: 0x10_0000,
+                guest_bytes: 2,
+                guest_insns: 2,
+                code_offset: 128,
+                code_size: code_bytes.len() as u32,
+                body_offset: 4,
+                end_marker_offset: object::NONE32,
+                code_region_end: region,
+                spill_bytes: 0,
+                sites_offset: stops_offset as u32,
+                sites_count: 0,
+                stops_offset: stops_offset as u32,
+                stops_count: 1,
+                relocs_offset: relocs_offset as u32,
+                relocs_count: 1,
+                sra_gpr: [4, 7, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 29, 26, 27, 0, 0],
+                sra_count: 18,
+                profile: object::PROFILE_SLICE1,
+                end_reason: object::end_reason::END_OF_INPUT,
+                settings: object::SETTING_DENSE_PC | object::SETTING_REGION,
+                feature_bits: 1 << 8,
+                feature_count: 32,
+                dcache_line_log2: 4,
+                span_lo: 0,
+                pre_nzcv_register: u32::from(PRE_NZCV_REG),
+            };
+            let mut sobj = vec![0u8; total_size];
+            fn raw_bytes<T>(v: &T) -> &[u8] {
+                unsafe { std::slice::from_raw_parts((v as *const T).cast(), size_of::<T>()) }
+            }
+            sobj[..128].copy_from_slice(raw_bytes(&sh));
+            sobj[128..128 + code_bytes.len()].copy_from_slice(&code_bytes);
+            sobj[stops_offset..stops_offset + 8].copy_from_slice(raw_bytes(&stop));
+            sobj[relocs_offset..relocs_offset + size_of::<Reloc>()].copy_from_slice(raw_bytes(&reloc));
+            refuse(admit_rel(&sobj, 0x10_0000, &spage), "stop bound", "exceeds_256_word_stop_bound");
+        }
+    }
 }

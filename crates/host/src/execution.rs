@@ -5217,6 +5217,10 @@ pub struct Compiler {
     pub disk: Option<std::sync::Arc<crate::compile_cache::DiskCache>>,
     /// Requests that reached fexc.
     pub compiles: u64,
+    /// Stage 2 Variant C single-page region compile outcomes (attempts, declines, unexpected admission failures).
+    pub region_compiles: u64,
+    pub region_declined: u64,
+    pub region_admission_failures: u64,
     /// Requests answered from the cache in memory, and from the persistent one.
     pub(crate) hits: u64,
     pub(crate) disk_hits: u64,
@@ -5540,6 +5544,9 @@ impl Compiler {
             vcpu: 0,
             disk: None,
             compiles: 0,
+            region_compiles: 0,
+            region_declined: 0,
+            region_admission_failures: 0,
             hits: 0,
             disk_hits: 0,
             hits_by_source: [0; cache::MAX_VCPUS],
@@ -6472,6 +6479,212 @@ impl Compiler {
         body[..4].copy_from_slice(&n.to_le_bytes());
         body.extend_from_slice(bytes);
     }
+    /// Stage 2 Variant C region request body: `--profile slice1 --rip <rip> --region [--region-cuts ...]`, feature
+    /// overrides (without `--ext-conds`), gating flags, and the 4096-byte page snapshot.
+    fn write_region_body_into(&self, body: &mut Vec<u8>, page: &[u8], rip: u64, cuts: &[u16]) {
+        body.clear();
+        body.extend([0; 4]);
+        let arg = |body: &mut Vec<u8>, a: &[u8]| {
+            body.extend_from_slice(a);
+            body.push(0);
+        };
+        let mut rip_buf = [0u8; 20];
+        for a in [
+            &b"--profile"[..],
+            b"slice1",
+            b"--rip",
+            fmt_hex(&mut rip_buf, rip),
+            b"--region",
+        ] {
+            arg(body, a);
+        }
+        if !cuts.is_empty() {
+            arg(body, b"--region-cuts");
+            let mut dec = [0u8; 12];
+            for (i, &c) in cuts.iter().enumerate() {
+                if i != 0 {
+                    body.push(b',');
+                }
+                body.extend_from_slice(fmt_dec(&mut dec, u32::from(c)));
+            }
+            body.push(0);
+        }
+        let feature_only = &self.feature_args[..self.feature_args.len() - TRANSLATION_ARGS.len()];
+        body.extend_from_slice(feature_only);
+        if self.push_run {
+            arg(body, b"--push-run");
+        }
+        arg(body, b"--narrow-cmp");
+        for (on, a) in [
+            (self.sse_gated, &b"--sse-gated"[..]),
+            (self.avx_gated, b"--avx-gated"),
+            (self.alignment_gated, b"--alignment-gated"),
+        ] {
+            if on {
+                arg(body, a);
+            }
+        }
+        if self.x87.is_empty() {
+            let x = self.x87_fast;
+            if x.x87_gated {
+                arg(body, b"--x87-gated");
+            }
+            if x.wait_gated {
+                arg(body, b"--wait-gated");
+            }
+            let mut hex = [0u8; 20];
+            if x.fpcr != 0 {
+                arg(body, b"--x87-fpcr");
+                arg(body, fmt_hex(&mut hex, x.fpcr));
+            }
+            for (name, unmasked) in [(&b"--simd-unmasked"[..], x.simd_unmasked), (b"--x87-unmasked", x.x87_unmasked)] {
+                if unmasked != 0 {
+                    arg(body, name);
+                    arg(body, fmt_hex(&mut hex, unmasked));
+                }
+            }
+            if x.daz {
+                arg(body, b"--daz");
+            }
+            if x.ftz {
+                arg(body, b"--ftz");
+            }
+            if x.accurate {
+                arg(body, b"--accurate");
+            }
+        } else {
+            for a in &self.x87 {
+                arg(body, a.as_bytes());
+            }
+        }
+        for (on, a) in [
+            (self.cpl0, &b"--cpl0"[..]),
+            (self.tsc, b"--tsc"),
+            (self.bulk, b"--bulk"),
+            (!self.inline_gather, b"--no-inline-gather"),
+            (!self.inline_string, b"--string-svc"),
+        ] {
+            if on {
+                arg(body, a);
+            }
+        }
+        let n = (body.len() - 4) as u32;
+        body[..4].copy_from_slice(&n.to_le_bytes());
+        body.extend_from_slice(page);
+    }
+    /// Compiles and admits one 64-bit Stage 2 Variant C single-page region directly from the 4096-byte page snapshot
+    /// `page` (skipping `answers`, `disk`, and template publication). Returns `Ok(None)` when `fexc` declines (or on
+    /// unexpected admission failure in non-test release mode) so `translation()` falls back seamlessly to single-block.
+    #[cfg_attr(not(feature = "testing"), allow(unused_variables))]
+    fn compile_region(
+        &mut self,
+        page: &[u8],
+        rip: u64,
+        cuts: &[u16],
+        hook: &mut impl Hook,
+    ) -> Result<Option<admission::Admitted>> {
+        let mut body = std::mem::take(&mut self.body_buf);
+        self.write_region_body_into(&mut body, page, rip, cuts);
+        self.record_request(&body);
+        let t = self.stamp();
+        #[cfg(feature = "testing")]
+        let force_subprocess = hook.needs_subprocess();
+        #[cfg(not(feature = "testing"))]
+        let force_subprocess = false;
+        let lib = if force_subprocess { None } else { self.in_process()? };
+        let reply = if let Some(lib) = lib {
+            let began = Instant::now();
+            let reply = lib.compile(&body);
+            self.body_buf = body;
+            let reply = reply?;
+            self.slowest = self.slowest.max(began.elapsed());
+            self.compiles += 1;
+            self.region_compiles += 1;
+            self.charge(crate::perf::FEXC, t);
+            if let Some(r) = &mut self.perf {
+                r.sources[2] += 1;
+            }
+            reply
+        } else {
+            if self.server.is_none() {
+                self.server = Some(Server::start(&self.fexc)?);
+            }
+            let server = self.server.as_mut().unwrap();
+            #[cfg(feature = "testing")]
+            hook.before_compile(self.compiles, server.child.id());
+            let began = Instant::now();
+            #[cfg(feature = "testing")]
+            let pid = server.child.id();
+            let response = server.request_with_posted(&body, began + self.deadline, || {
+                #[cfg(feature = "testing")]
+                hook.compiler_posted(self.compiles, rip, pid)?;
+                Ok(())
+            });
+            self.body_buf = body;
+            let reply = match response {
+                Ok(reply) => reply,
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    let _ = server.child.kill();
+                    return Err(format!("{}: no reply within {:?}, killed", server.failed(e), self.deadline));
+                }
+                Err(e) => return Err(server.failed(e)),
+            };
+            self.slowest = self.slowest.max(began.elapsed());
+            self.compiles += 1;
+            self.region_compiles += 1;
+            self.charge(crate::perf::FEXC, t);
+            if let Some(r) = &mut self.perf {
+                r.sources[2] += 1;
+            }
+            reply
+        };
+        if reply.code >= 2 {
+            return Err(format!(
+                "fexc region failed at {rip:#x}: {}",
+                String::from_utf8_lossy(&reply.json)
+            ));
+        }
+        if reply.code != 0 || reply.object.is_empty() {
+            self.region_declined += 1;
+            return Ok(None);
+        }
+        let t = self.stamp();
+        let admitted = admission::admit_request(
+            &reply.object,
+            rip,
+            page,
+            self.supported,
+            self.shape,
+            self.cpl0,
+            self.tsc,
+            false,
+            admission::User32 { cpl3: self.cpl3, limited: [false; 2] },
+        )
+        .and_then(|a| {
+            if a.bulk && !self.bulk {
+                Err(format!("object refused: bulk loop/gather in region without --bulk at {rip:#x}"))
+            } else {
+                Ok(a)
+            }
+        });
+        self.charge(crate::perf::ADMIT, t);
+        match admitted {
+            Ok(mut block) => {
+                #[cfg(feature = "testing")]
+                hook.admitted(&mut block.object);
+                Ok(Some(block))
+            }
+            Err(e) => {
+                self.region_admission_failures += 1;
+                eprint!("{}", admission::format_refused(&e, rip, false, self.cpl0, page, &reply.object));
+                if self.shape || cfg!(any(debug_assertions, feature = "testing")) {
+                    Err(format!("region admission failed at {rip:#x}: {e}"))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+    }
     /// fexc's reply to the request for `bytes` at `rip` and the RIP it was compiled at: from the persistent cache when `disk`
     /// (an answer for any RIP of that half and offset, stored with its RIP), else from the server (then stored); the
     /// persistent cache only at CPL 3 (`cpl3`) and for code that is not run-time generated (`runtime_code`).
@@ -6896,6 +7109,8 @@ pub(crate) struct ControlWords {
     pub promotion_warm_threshold: u64,
     pub promotion_hot_threshold: u64,
     pub promotion_fallback_samples: u64,
+    pub multiblock: u64,
+    pub promotion_region_threshold: u64,
 }
 /// [`ControlWords`] of `d` (checked by [`crate::debug::Settings::validate`] when the backing was prepared: a value it refuses
 /// cannot reach here, and the hooks' unparsable values read as off); `driver_pic` is the code sharing the driver chose
@@ -6934,13 +7149,15 @@ pub(crate) fn control_words(d: &crate::debug::Settings, driver_pic: u64) -> Cont
         promotion_warm_threshold: t.promotion_warm_threshold,
         promotion_hot_threshold: t.promotion_hot_threshold,
         promotion_fallback_samples: t.promotion_fallback_samples,
+        multiblock: t.multiblock.word(),
+        promotion_region_threshold: t.promotion_region_threshold,
     }
 }
 
 #[cfg(test)]
 mod control_words_tests {
     use super::*;
-    use crate::debug::{FaultAround, LowCr3, Pic, PicTest, Promotion, RamIpa, Settings, StopAt};
+    use crate::debug::{FaultAround, LowCr3, Multiblock, Pic, PicTest, Promotion, RamIpa, Settings, StopAt};
 
     /// What `run` wrote with no variable set.
     #[test]
@@ -6980,6 +7197,8 @@ mod control_words_tests {
                 promotion_warm_threshold: cache::store::PROMOTION_WARM_THRESHOLD_DEFAULT,
                 promotion_hot_threshold: cache::store::PROMOTION_HOT_THRESHOLD_DEFAULT,
                 promotion_fallback_samples: cache::store::PROMOTION_FALLBACK_SAMPLES_DEFAULT,
+                multiblock: cache::store::MULTIBLOCK_OFF,
+                promotion_region_threshold: cache::store::PROMOTION_REGION_THRESHOLD_DEFAULT,
             }
         );
         assert_eq!(control_words(&Settings::default(), cache::PIC_USER).pic, cache::PIC_USER);
@@ -7009,6 +7228,8 @@ mod control_words_tests {
         assert_eq!(w(&|d| d.translation.promotion_warm_threshold = 4).promotion_warm_threshold, 4);
         assert_eq!(w(&|d| d.translation.promotion_hot_threshold = 0).promotion_hot_threshold, 0);
         assert_eq!(w(&|d| d.translation.promotion_fallback_samples = 5).promotion_fallback_samples, 5);
+        assert_eq!(w(&|d| d.translation.multiblock = Multiblock::VariantC).multiblock, cache::store::MULTIBLOCK_VARIANT_C);
+        assert_eq!(w(&|d| d.translation.promotion_region_threshold = 15).promotion_region_threshold, 15);
         assert_eq!(w(&|d| d.translation.promotion_threshold = 32).promotion_threshold, 32);
         assert_eq!(w(&|d| d.translation.promotion_budget_bytes = 8 << 20).promotion_budget_bytes, 8 << 20);
         let forced = w(&|d| d.translation.promotion_force_rip = Some(0x401000));
@@ -7133,6 +7354,8 @@ pub fn run(
     area.write_record(at(offset_of!(cache::Control, promotion_warm_threshold)), w.promotion_warm_threshold);
     area.write_record(at(offset_of!(cache::Control, promotion_hot_threshold)), w.promotion_hot_threshold);
     area.write_record(at(offset_of!(cache::Control, promotion_fallback_samples)), w.promotion_fallback_samples);
+    area.write_record(at(offset_of!(cache::Control, multiblock)), w.multiblock);
+    area.write_record(at(offset_of!(cache::Control, promotion_region_threshold)), w.promotion_region_threshold);
     if !d.store.trampoline_watch.is_empty() {
         area.write_record(at(offset_of!(cache::Control, store_test_watch)), w.store_test_watch);
     }
@@ -7579,6 +7802,63 @@ fn mapping_frames(rip: u64, guest_bytes: u32, fetch: [u64; 2]) -> [u64; 2] {
     let crosses = (rip & 4095) as usize + guest_bytes as usize > 4096;
     [fetch[0], if crosses { fetch[1] } else { u64::MAX }]
 }
+/// Collects all host-side cut page offsets in `[0, 4096)` for `page_base = rip & !0xfff` (armed code breakpoints,
+/// `stop_at`, `hook.boundary`, and `hook.fences`). Uses inclusive `page_last = page_base | 0xfff` so the top canonical
+/// page `0xffff_ffff_ffff_f000` never wraps. Returns `None` if a cut lands at `entry = (rip & 4095) as u16` or if a
+/// large fence range spans `> 64` bytes on this page (caller falls back to ordinary single-block translation).
+fn region_cuts_in_page(
+    rip: u64,
+    state: &State,
+    stop_at: Option<u64>,
+    hook: &impl Hook,
+) -> Option<Vec<u16>> {
+    let page_base = rip & !0xfff;
+    let page_last = page_base | 0xfff;
+    let entry = (rip & 4095) as u16;
+    let in_page = |addr: u64| (addr >= page_base && addr <= page_last).then(|| (addr - page_base) as u16);
+    let mut cuts = Vec::new();
+    if state.cpu.dr[5] & 0xff != 0 {
+        for b in state.cpu.code_breakpoints() {
+            if let Some(o) = in_page(b) {
+                cuts.push(o);
+            }
+        }
+    }
+    if let Some(o) = stop_at.and_then(in_page) {
+        cuts.push(o);
+    }
+    for range in hook.fences() {
+        if range.is_empty() || range.start > page_last || range.end <= page_base {
+            continue;
+        }
+        let lo = if range.start < page_base { 0u16 } else { (range.start - page_base) as u16 };
+        let hi = if range.end > page_last { 4096u16 } else { (range.end - page_base) as u16 };
+        if (lo <= entry && entry < hi) || hi - lo > 64 {
+            return None;
+        }
+        for o in lo..hi {
+            cuts.push(o);
+        }
+    }
+    let mut cursor = Some(page_base.saturating_sub(1));
+    while let Some(c) = cursor {
+        let Some(b) = hook.boundary(c) else { break };
+        if b <= c || b > page_last {
+            break;
+        }
+        if b >= page_base {
+            cuts.push((b - page_base) as u16);
+        }
+        cursor = (b < page_last).then_some(b);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    if cuts.binary_search(&entry).is_ok() {
+        return None;
+    }
+    Some(cuts)
+}
+
 /// Serves one request: stages the admitted block, or decodes the system instruction at RIP, and fills `state`'s
 /// reply fields (returns the reply); or asks for the next page ([`exec::REPLY_NEXT_PAGE`]) when the bytes of RIP's
 /// page ran out before the block or its first instruction ended; or returns the vCPU's stop.
@@ -7605,6 +7885,88 @@ fn translation(
             return Ok(Ok(exec::REPLY_SYSTEM));
         }
         None => {}
+    }
+    // Stage 2 Variant C direct-RAM region request path (L2): read the 4096-byte page snapshot directly from
+    // `area.ram` at `state.fetch[0]` (zero memcpy through `STAGING_VA`), compile & admit with `RELOCATABLE = 0`,
+    // and fall back seamlessly to ordinary single-block `fetched()` + `compiler.compile()` if declined or ineligible.
+    if state.region_request != 0
+        && !step
+        && !is_check
+        && compiler.max_instructions.is_none()
+        && state.cpu.code_mode() == Some(exec::CodeMode::Bits64)
+        && state.fetch[0] != u64::MAX
+        && state.fetch[0] & 4095 == 0
+        && admission::canonical(rip)
+    {
+        if let Some(cuts) = region_cuts_in_page(rip, state, stop_at, hook) {
+            let t = compiler.stamp();
+            let mut page = Vec::with_capacity(4096);
+            let ok_ram = copy_out(&area.ram, state.fetch[0], 4096, &mut page);
+            compiler.charge(crate::perf::FETCH, t);
+            if ok_ram {
+                compiler.sse_gated = sse_gated(&state.cpu);
+                compiler.avx_gated = avx_gated(&state.cpu);
+                compiler.set_x87(&state.cpu);
+                compiler.x87_guess = 0;
+                compiler.alignment_gated = state.cpu.bit_tests_cut();
+                compiler.bits32 = false;
+                compiler.null_segments = [false; 4];
+                compiler.limited_segments = [false; 2];
+                compiler.cpl0 = state.cpu.cpl == 0;
+                compiler.cpl3 = state.cpu.cpl == 3;
+                compiler.tsc = (compiler.cpl0
+                    || (compiler.cpl3 && state.cpu.cr4 & exec::CR4_TSD == 0))
+                    && crate::clock::frequency() == 24_000_000;
+                compiler.runtime_code = false;
+                compiler.bulk = !compiler.alignment_gated;
+                compiler.push_run = state.cpu.stack_traps < exec::STACK_TRAP_LIMIT;
+                compiler.note_gating(state.cpu.code_context())?;
+                if let Some(block) = compiler.compile_region(&page, rip, &cuts, hook)? {
+                    state.relocatable = 0;
+                    let t = compiler.stamp();
+                    area.copy(exec::STAGING_OFFSET, &block.object);
+                    if let Some(objects) = &compiler.objects {
+                        let span_lo = if block.object.len() >= size_of::<natemu_abi::code_object::Header>() {
+                            let h: natemu_abi::code_object::Header =
+                                unsafe { std::ptr::read_unaligned(block.object.as_ptr().cast()) };
+                            usize::from(h.span_lo)
+                        } else {
+                            0
+                        };
+                        let hi = (span_lo + block.guest_bytes as usize).min(page.len());
+                        objects.served(
+                            area.vcpu,
+                            false,
+                            rip,
+                            [state.fetch[0], u64::MAX],
+                            state.cpu.code_context(),
+                            &block.object,
+                            &page[span_lo..hi],
+                        );
+                    }
+                    state.system = exec::System::NONE;
+                    requests.blocks += 1;
+                    if let Some(rips) = &mut requests.rips {
+                        rips.insert(rip);
+                    }
+                    requests.ordinary_blocks += 1;
+                    if let Some(mappings) = &mut requests.mappings {
+                        mappings.insert((
+                            rip,
+                            state.cpu.code_context(),
+                            [state.fetch[0], u64::MAX],
+                        ));
+                    }
+                    state.link_points = [exec::LinkPoint::NONE; exec::MAX_LINK_POINTS];
+                    state.link_points[..block.links.len()].copy_from_slice(&block.links);
+                    state.dispatch_exit = block.dispatch_exit.map_or(0, u64::from);
+                    state.rep_exits = 0;
+                    state.sti_first = 0;
+                    compiler.charge(crate::perf::STAGE, t);
+                    return Ok(Ok(exec::REPLY_ADMITTED));
+                }
+            }
+        }
     }
     // Blocks end at the stop RIP and at the hook's next RIP.
     let hooks = hook
@@ -14198,6 +14560,175 @@ mod tests {
         assert_eq!(reply, exec::REPLY_ADMITTED);
         assert!(p.is_off());
         assert_eq!(published(&p), 0);
+    }
+
+    /// Stage 2 Slice 2 (L2): host direct-RAM `REQUEST_TRANSLATE` region path (`state.region_request = 1`) reads the
+    /// 4 KiB page directly from `Area::ram`, compiles and admits with `RELOCATABLE = 0` (never publishing to the
+    /// template pool), and falls back seamlessly to ordinary single-block `fexc` on decline (`NOP_RUN` / straight-line /
+    /// cut at entry). Also covers top canonical page `0xffff_ffff_ffff_f040` and `region_cuts_in_page`.
+    #[test]
+    fn translation_direct_ram_region_and_fallback() {
+        let Some(fexc) = std::env::var_os("FEXC") else {
+            return;
+        };
+        let memory = Memory::with_size(exec::BACKING_BYTES + (2 << 20)).unwrap();
+        let ram =
+            unsafe { GuestRam::new(0, 2 << 20, memory.0 as u64 + exec::BACKING_BYTES as u64) };
+        let area = Area {
+            memory: &memory,
+            vcpu: 0,
+            vcpus: 1,
+            epoch: 0,
+            base: 0,
+            ram,
+            store: cache::store::Layout::new(1, 0),
+            store_offset: 0,
+            debug: crate::debug::Settings::defaults(),
+        };
+        let mut page = vec![0x90u8; 4096];
+        // `lo < A` loop: H at 0x10, A at 0x40.
+        let h_code: &[u8] = &[
+            0x0f, 0xb6, 0x07, // movzx eax, byte [rdi]
+            0x48, 0x83, 0xc7, 0x01, // add rdi, 1
+            0x48, 0x01, 0xc2, // add rdx, rax
+            0x48, 0x39, 0xf7, // cmp rdi, rsi
+            0x72, 0xf1, // jb 0x10
+            0xc3, // ret
+        ];
+        page[0x10..0x10 + h_code.len()].copy_from_slice(h_code);
+        let a_code: &[u8] = &[
+            0x48, 0x39, 0xf7, // cmp rdi, rsi
+            0x72, 0xcb, // jb 0x10
+            0xc3, // ret
+        ];
+        page[0x40..0x40 + a_code.len()].copy_from_slice(a_code);
+        assert!(ram.copy_in(0x5000, &page));
+
+        // Straight-line page at 0x6000 (fexc --region declines with `no_multiblock_gain` -> seamless single-block fallback).
+        let mut plain = vec![0x90u8; 4096];
+        plain[..4].copy_from_slice(&[0x48, 0x01, 0xd8, 0xc3]); // add rax, rbx; ret
+        assert!(ram.copy_in(0x6000, &plain));
+
+        // `nop; hlt` page at 0x7000 -> region declines, fallback preserves `NOP_RUN` (`REPLY_SYSTEM`).
+        let mut nop_hlt = vec![0x90u8; 4096];
+        nop_hlt[..2].copy_from_slice(&[0x90, 0xf4]);
+        assert!(ram.copy_in(0x7000, &nop_hlt));
+
+        let mut c = Compiler::with_features(Path::new(&fexc), u64::MAX, None);
+        c.shape = true;
+        let layout = natemu_abi::pool::Layout {
+            index_slots: 64,
+            ring_bytes: 1 << 20,
+            control_bytes: 128,
+        };
+        let pool_mem = Arc::new(Memory::with_size(layout.span_bytes()).unwrap());
+        let pool = Arc::new(crate::publisher::Publisher::with_layout(pool_mem, 0, layout));
+        c.pool = Some(pool.clone());
+
+        // 1. Direct-RAM region compile on `0x40_1040` (zero bytes staged into STAGING_OFFSET beforehand!).
+        area.copy(exec::STAGING_OFFSET, &[0u8; 256]);
+        let mut s = State::new(0, test_cpu(0x40_1040));
+        s.fetch = [0x5000, u64::MAX];
+        s.region_request = 1;
+        let reply = translation(area, &mut c, &mut s, false, false, None, &mut Requests::default(), &mut ())
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply, exec::REPLY_ADMITTED);
+        assert_eq!(s.relocatable, 0, "REGION must set RELOCATABLE = 0");
+        assert!(s.dispatch_exit != 0);
+        assert_eq!((c.region_compiles, c.region_declined, c.region_admission_failures), (1, 0, 0));
+        let staged: natemu_abi::code_object::Header = area.read_record(exec::STAGING_OFFSET);
+        assert_eq!(staged.settings & natemu_abi::code_object::SETTING_REGION, natemu_abi::code_object::SETTING_REGION);
+        assert_eq!(staged.span_lo, 0x10);
+        assert!(staged.stops_count >= 1);
+        let report: serde_json::Value =
+            serde_json::from_str(pool.report().strip_prefix("pool ").unwrap()).unwrap();
+        assert_eq!(report["published"].as_u64().unwrap(), 0, "REGION must never publish to template pool");
+
+        // 2. Top canonical page `0xffff_ffff_ffff_f040` with direct-RAM region compile.
+        let mut s_top = State::new(0, test_cpu(0xffff_ffff_ffff_f040));
+        s_top.fetch = [0x5000, u64::MAX];
+        s_top.region_request = 1;
+        let reply_top = translation(area, &mut c, &mut s_top, false, false, None, &mut Requests::default(), &mut ())
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply_top, exec::REPLY_ADMITTED);
+        let staged_top: natemu_abi::code_object::Header = area.read_record(exec::STAGING_OFFSET);
+        assert_eq!(staged_top.settings & natemu_abi::code_object::SETTING_REGION, natemu_abi::code_object::SETTING_REGION);
+        assert_eq!(staged_top.guest_rip, 0xffff_ffff_ffff_f040);
+
+        // 3. Decline (`no_multiblock_gain`) falls back seamlessly to ordinary single-block `fexc`.
+        let mut s_plain = State::new(0, test_cpu(0x40_2000));
+        s_plain.fetch = [0x6000, u64::MAX];
+        s_plain.region_request = 1;
+        let reply_plain = translation(area, &mut c, &mut s_plain, false, false, None, &mut Requests::default(), &mut ())
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply_plain, exec::REPLY_ADMITTED);
+        assert_eq!(c.region_declined, 1);
+        let staged_plain: natemu_abi::code_object::Header = area.read_record(exec::STAGING_OFFSET);
+        assert_eq!(staged_plain.settings & natemu_abi::code_object::SETTING_REGION, 0);
+
+        // 4. Decline on `nop; hlt` preserves `NOP_RUN` (`REPLY_SYSTEM`).
+        let mut s_nop = State::new(0, test_cpu(0x40_3000));
+        s_nop.fetch = [0x7000, u64::MAX];
+        s_nop.region_request = 1;
+        let reply_nop = translation(area, &mut c, &mut s_nop, false, false, None, &mut Requests::default(), &mut ())
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply_nop, exec::REPLY_SYSTEM);
+        assert_eq!(s_nop.system.kind, exec::system::NOP_RUN);
+        assert_eq!(s_nop.system.length, 1);
+
+        // 5. Armed breakpoint at `0x40_1010` (loop header H) passed via `--region-cuts` cuts the loop -> declines and falls back!
+        let mut s_bp = State::new(0, test_cpu(0x40_1040));
+        s_bp.fetch = [0x5000, u64::MAX];
+        s_bp.region_request = 1;
+        s_bp.cpu.dr[0] = 0x40_1010;
+        s_bp.cpu.dr[5] = 1; // DR7 L0 armed, exec breakpoint
+        let declined_before = c.region_declined;
+        let reply_bp = translation(area, &mut c, &mut s_bp, false, false, None, &mut Requests::default(), &mut ())
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply_bp, exec::REPLY_ADMITTED);
+        assert_eq!(c.region_declined, declined_before + 1);
+        let staged_bp: natemu_abi::code_object::Header = area.read_record(exec::STAGING_OFFSET);
+        assert_eq!(staged_bp.settings & natemu_abi::code_object::SETTING_REGION, 0);
+    }
+
+    #[test]
+    fn region_cuts_in_page_handles_top_canonical_page_and_hooks() {
+        struct FenceHook {
+            fences: Vec<std::ops::Range<u64>>,
+            bounds: Vec<u64>,
+        }
+        impl Hook for FenceHook {
+            fn boundary(&self, rip: u64) -> Option<u64> {
+                self.bounds.iter().copied().filter(|&b| b > rip).min()
+            }
+            fn fences(&self) -> Vec<std::ops::Range<u64>> {
+                self.fences.clone()
+            }
+        }
+        let base = 0xffff_ffff_ffff_f000u64;
+        let mut s = State::new(0, test_cpu(base + 0x40));
+        s.cpu.dr[0] = base + 0x10;
+        s.cpu.dr[1] = base + 0xfff;
+        s.cpu.dr[5] = 0b0101; // L0 and L1 exec breakpoints
+        let hook = FenceHook {
+            fences: vec![base + 0x20..base + 0x23],
+            bounds: vec![base + 0x00, base + 0x80],
+        };
+        let cuts = region_cuts_in_page(base + 0x40, &s, Some(base + 0x50), &hook).unwrap();
+        assert_eq!(cuts, vec![0x00, 0x10, 0x20, 0x21, 0x22, 0x50, 0x80, 0xfff]);
+        // Cut right at `entry` (`0x40`) bails out (`None`) so `translation()` falls back to single-block.
+        assert_eq!(region_cuts_in_page(base + 0x40, &s, Some(base + 0x40), &hook), None);
+        // Oversized fence (> 64 bytes) on the page also bails out (`None`).
+        let big_hook = FenceHook {
+            fences: vec![base + 0x100..base + 0x200],
+            bounds: vec![],
+        };
+        assert_eq!(region_cuts_in_page(base + 0x40, &s, None, &big_hook), None);
     }
     fn test_context() -> u64 {
         test_cpu(0).code_context()

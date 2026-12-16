@@ -19,6 +19,8 @@ mod structure;
 #[cfg(test)]
 mod corpus;
 
+pub(crate) use structure::canonical;
+
 /// The vCPU ID registers features are checked against, in the order of [`Detect::Fields`]' register index. MMFR2 (LSE2) joined for the startup
 /// probe ([`crate::probe`]); no fexc feature reads it.
 pub(crate) const ID_REGISTERS: [(&str, u16); 6] = [
@@ -296,7 +298,7 @@ pub(crate) fn with_pc_entries(object: &[u8], f: impl FnOnce(&mut Vec<PcEntry>)) 
     let mut h2 = h;
     h2.code_size += grow as u32;
     h2.total_size += grow as u32;
-    for at in [&mut h2.sites_offset, &mut h2.relocs_offset] {
+    for at in [&mut h2.sites_offset, &mut h2.stops_offset, &mut h2.relocs_offset] {
         if *at as usize >= code + size {
             *at += grow as u32;
         }
@@ -486,9 +488,12 @@ struct Scratch {
     fma: Vec<Site>,
     rest: Vec<Site>,
     pcs: Vec<PcEntry>,
+    stops: Vec<object::RegionStop>,
     relocs: Vec<Reloc>,
     literals: Vec<std::ops::Range<usize>>,
     starts: Vec<u32>,
+    insn_ends: Vec<(u32, u32)>,
+    probe_returns: Vec<u64>,
     targets: Vec<u64>,
     code: structure::Scratch,
 }
@@ -498,8 +503,32 @@ thread_local! {
 impl Scratch {
     /// `parts`' tables, back for the next object.
     fn keep(&mut self, parts: Parts) {
-        let Parts { header: _, fma, rest, split: _, pcs, relocs, literals, targets } = parts;
-        (self.fma, self.rest, self.pcs, self.relocs, self.literals, self.targets) = (fma, rest, pcs, relocs, literals, targets);
+        let Parts {
+            header: _,
+            region: _,
+            span_lo: _,
+            fma,
+            rest,
+            split: _,
+            pcs,
+            stops,
+            relocs,
+            literals,
+            starts,
+            insn_ends,
+            targets,
+        } = parts;
+        (
+            self.fma,
+            self.rest,
+            self.pcs,
+            self.stops,
+            self.relocs,
+            self.literals,
+            self.starts,
+            self.insn_ends,
+            self.targets,
+        ) = (fma, rest, pcs, stops, relocs, literals, starts, insn_ends, targets);
     }
 }
 /// A buffer of `s`, emptied.
@@ -536,9 +565,14 @@ fn admit_in(
             stubs,
             fma,
             pcs: &parts.pcs,
+            stops: &parts.stops,
+            starts: &parts.starts,
+            insn_ends: &parts.insn_ends,
             relocs: &parts.relocs,
             source,
             rip,
+            region: parts.region,
+            span_lo: parts.span_lo,
             guest_bytes: h.guest_bytes,
             targets: &parts.targets,
             shape,
@@ -585,12 +619,23 @@ pub(crate) fn format_refused(
     let mut x86_len = source.len();
     if object.len() >= size_of::<Header>() {
         let h: Header = record(object, 0);
-        if h.guest_bytes > 0 && (h.guest_bytes as usize) <= source.len() {
+        let is_region = h.settings & object::SETTING_REGION != 0;
+        let x86_start = if is_region { usize::from(h.span_lo).min(source.len()) } else { 0 };
+        let x86_slice = if is_region
+            && h.guest_bytes > 0
+            && x86_start.saturating_add(h.guest_bytes as usize) <= source.len()
+        {
             x86_len = h.guest_bytes as usize;
-        }
+            &source[x86_start..x86_start + x86_len]
+        } else {
+            if h.guest_bytes > 0 && (h.guest_bytes as usize) <= source.len() {
+                x86_len = h.guest_bytes as usize;
+            }
+            &source[..x86_len]
+        };
         let shown_x86 = x86_len.min(256);
         let _ = write!(out, "  x86 ({x86_len} bytes, input {}): ", source.len());
-        for (i, b) in source[..shown_x86].iter().enumerate() {
+        for (i, b) in x86_slice[..shown_x86].iter().enumerate() {
             let _ = write!(out, "{}{b:02x}", if i == 0 { "" } else { " " });
         }
         if x86_len > shown_x86 {
@@ -598,11 +643,12 @@ pub(crate) fn format_refused(
         }
         let _ = writeln!(
             out,
-            "\n  object ({} bytes): version={} bitness={} guest_rip={:#x} guest_bytes={} insns={} code={:#x}+{:#x} region_end={:#x} spill={} sites={}@{} relocs={}@{} end_reason={} profile={} settings={:#x}",
+            "\n  object ({} bytes): version={} bitness={} guest_rip={:#x} span_lo={:#x} guest_bytes={} insns={} code={:#x}+{:#x} region_end={:#x} spill={} sites={}@{} stops={}@{} relocs={}@{} end_reason={} profile={} settings={:#x}",
             object.len(),
             h.version,
             h.guest_bitness,
             h.guest_rip,
+            h.span_lo,
             h.guest_bytes,
             h.guest_insns,
             h.code_offset,
@@ -611,6 +657,8 @@ pub(crate) fn format_refused(
             h.spill_bytes,
             h.sites_count,
             h.sites_offset,
+            h.stops_count,
+            h.stops_offset,
             h.relocs_count,
             h.relocs_offset,
             h.end_reason,
@@ -727,14 +775,21 @@ pub fn corpus(dir: &std::path::Path, cpl0: bool) -> (String, Vec<String>) {
 /// The records of an object [`admit_records`] accepted.
 struct Parts {
     header: Header,
+    region: bool,
+    span_lo: u32,
     /// The FMA check sites, and the other sites (not the x87 maps) split at the first check stub.
     fma: Vec<Site>,
     rest: Vec<Site>,
     split: usize,
     pcs: Vec<PcEntry>,
+    stops: Vec<object::RegionStop>,
     relocs: Vec<Reloc>,
     /// Literal slots in the code (offsets from the code start).
     literals: Vec<std::ops::Range<usize>>,
+    /// Sorted unique guest instruction starts in `span_lo..span_lo + guest_bytes`.
+    starts: Vec<u32>,
+    /// For `SETTING_REGION`: sorted `(guest_offset, guest_end)` pairs from independent 64-bit decode.
+    insn_ends: Vec<(u32, u32)>,
     /// The block end and the direct target of the branch ending it (when it is one).
     targets: Vec<u64>,
 }
@@ -814,6 +869,45 @@ fn interrupt_flag(
     Ok(sti)
 }
 
+/// Stage 2 Variant C region variant of [`interrupt_flag`]: checks each decoded `(g, g_end)` instruction in the region
+/// (across arbitrary holes) for RDTSC/SWAPGS/CLI; STI and VERW are cut in Variant C regions and refused here.
+fn interrupt_flag_region(
+    source: &[u8],
+    insn_ends: &[(u32, u32)],
+    cpl0: bool,
+    tsc: bool,
+) -> Result<(), String> {
+    for &(g, next) in insn_ends {
+        let insn = &source[g as usize..next as usize];
+        let (o, _) = crate::system::opcode_at(insn);
+        if insn.get(o..o + 2) == Some(&[0x0f, 0x31]) && (!tsc || insn.len() != 2) {
+            return Err(format!(
+                "object refused: RDTSC translated at guest offset {g:#x} without --tsc or with a prefix"
+            ));
+        }
+        if insn.get(o..o + 3) == Some(&[0x0f, 0x01, 0xf8]) && (!cpl0 || insn.len() != 3) {
+            return Err(format!(
+                "object refused: SWAPGS translated at guest offset {g:#x} outside a CPL-0 block or with a prefix"
+            ));
+        }
+        if insn.get(o..o + 2) == Some(&[0x0f, 0x00])
+            && insn.get(o + 2).is_some_and(|m| m >> 3 & 7 == 5)
+        {
+            return Err(format!(
+                "object refused: VERW translated at guest offset {g:#x} in a region"
+            ));
+        }
+        if matches!(insn.get(o), Some(0xfa | 0xfb)) {
+            if insn.get(o) == Some(&0xfb) || !cpl0 || insn.len() != 1 {
+                return Err(format!(
+                    "object refused: CLI/STI translated at guest offset {g:#x} outside a CPL-0 block, STI in region, or with a prefix"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether a translated instruction retries at its own RIP: an STI (an exit taken when an event is pending) or a VERW (when the
 /// resident must decide), the two [`interrupt_flag`] returns RIPs for. CLI and SWAPGS never exit.
 fn retries_own_rip(insn: &[u8]) -> bool {
@@ -828,10 +922,14 @@ pub(super) fn next_boundary(pcs: &[PcEntry], g: u32, end: u32) -> u32 {
     pcs.get(pcs.partition_point(|p| p.guest_offset <= g)).map_or(end, |p| p.guest_offset)
 }
 
-/// The accepted PC table `pcs` holds the entry (native offset, guest offset): both ascend together, so the entries are in
-/// that pair's order and a binary search finds it.
+/// The accepted PC table `pcs` holds the entry `(native, guest)`: `pcs` is monotonic in `native_offset` (not necessarily
+/// `guest_offset` in a `SETTING_REGION` object), so search by `native_offset` and scan the matching native-offset run.
 pub(super) fn pc_entry(pcs: &[PcEntry], native: u32, guest: u32) -> bool {
-    pcs.binary_search_by(|p| (p.native_offset, p.guest_offset).cmp(&(native, guest))).is_ok()
+    let i = pcs.partition_point(|p| p.native_offset < native);
+    pcs[i..]
+        .iter()
+        .take_while(|p| p.native_offset == native)
+        .any(|p| p.guest_offset == guest)
 }
 
 /// Everything but the code: header, tables, site records, relocations.
@@ -858,9 +956,15 @@ fn admit_records(
     {
         return fail("magic, version or size");
     }
+    let is_region = h.settings & object::SETTING_REGION != 0;
+    let valid_settings = if is_region {
+        !bits32 && h.settings == (object::SETTING_DENSE_PC | object::SETTING_REGION)
+    } else {
+        h.settings == object::SETTING_DENSE_PC
+    };
     if h.guest_bitness != if bits32 { 32 } else { 64 }
         || h.profile != object::PROFILE_SLICE1
-        || h.settings != object::SETTING_DENSE_PC
+        || !valid_settings
     {
         return fail("profile or settings");
     }
@@ -878,6 +982,31 @@ fn admit_records(
         .checked_add(h.code_size as usize)
         .filter(|&end| end <= bytes.len());
     let region = h.code_region_end;
+    let (guest_base, span_lo, span_hi, entry_off) = if is_region {
+        let entry = (rip & 4095) as u32;
+        let lo = u32::from(h.span_lo);
+        let Some(hi) = lo.checked_add(h.guest_bytes) else {
+            return fail("code layout");
+        };
+        if !structure::canonical(rip)
+            || h.guest_bytes == 0
+            || lo > entry
+            || entry >= hi
+            || hi > 4096
+            || source.len() > 4096
+            || (hi as usize) > source.len()
+            || h.stops_count == 0
+            || h.stops_count > u32::from(u16::MAX)
+        {
+            return fail("code layout");
+        }
+        (rip & !0xfff, lo, hi, entry)
+    } else {
+        if h.guest_bytes == 0 || h.guest_bytes as usize > source.len() {
+            return fail("code layout");
+        }
+        (rip, 0, h.guest_bytes, 0)
+    };
     if code < size_of::<Header>()
         || code % 16 != 0
         || code_end.is_none()
@@ -892,8 +1021,6 @@ fn admit_records(
         // prologue/epilogue and spill-slot accesses verified on every path. The host retries such a block with fewer
         // instructions first and stops `spill_area` at one ([`retry`]), so this refusal is reached only through a tamper.
         || h.spill_bytes != 0
-        || h.guest_bytes == 0
-        || h.guest_bytes as usize > source.len()
         || h.pre_nzcv_register != u32::from(PRE_NZCV_REG)
     {
         return fail("code layout");
@@ -907,11 +1034,30 @@ fn admit_records(
     if h.sra_gpr.get(..h.sra_count as usize) != Some(if bits32 { &SRA32[..] } else { &SRA[..] }) {
         return fail("static register map");
     }
-    let (mut sites, mut pcs, mut relocs) = (emptied(&mut s.sites), emptied(&mut s.pcs), emptied(&mut s.relocs));
+    let (mut sites, mut pcs, mut stops, mut relocs) = (
+        emptied(&mut s.sites),
+        emptied(&mut s.pcs),
+        emptied(&mut s.stops),
+        emptied(&mut s.relocs),
+    );
     table(&mut sites, bytes, h.sites_offset, h.sites_count, code_end, bytes.len())?;
     // The PC entries: FEX's RIP-reconstruction stream in the code's tail (object version 6: no table of its own;
     // words 72..80 hold RegionStop table for SETTING_REGION, 0 for single-block objects).
-    if h.stops_offset != 0 || h.stops_count != 0 || h.span_lo != 0 {
+    if is_region {
+        table(&mut stops, bytes, h.stops_offset, h.stops_count, code_end, bytes.len())?;
+        if stops.is_empty()
+            || !stops.windows(2).all(|w| w[0].native_offset < w[1].native_offset)
+            || stops.iter().any(|st| {
+                st.native_offset % 4 != 0
+                    || st.native_offset <= ENTRY_OFFSET
+                    || st.native_offset >= region
+                    || st.guest_offset < span_lo
+                    || st.guest_offset >= span_hi
+            })
+        {
+            return fail("region stops");
+        }
+    } else if h.stops_offset != 0 || h.stops_count != 0 || h.span_lo != 0 {
         return fail("PC table");
     }
     if let Err(e) = object::pc_entries(&bytes[code..code_end], region, |p| pcs.push(p)) {
@@ -925,23 +1071,90 @@ fn admit_records(
         code_end,
         bytes.len(),
     )?;
-    // Dense, in emission order: the block entry, every guest instruction, and the
-    // block end when code follows the last instruction (guest offset = guest bytes). (Each in the code region: the stream is
-    // FEX's, but nothing in it is trusted.)
-    // (Perf chunk 25: the first entry is the block's start, guest offset 0, so an STI there is always seen and marked.)
-    if pcs.len() <= h.guest_insns as usize
-        || pcs.first().map(|p| p.guest_offset) != Some(0)
-        || pcs.windows(2).any(|w| {
-            w[0].native_offset > w[1].native_offset || w[0].guest_offset > w[1].guest_offset
-        })
-        || pcs.iter().any(|p| {
-            p.native_offset < ENTRY_OFFSET
-                || p.native_offset >= region
-                || p.guest_offset > h.guest_bytes
-        })
-    {
-        return fail("PC table");
+    if is_region {
+        // Region PC table (B8): monotonic in `native_offset` ONLY (internal jumps and `lo < entry` make `guest_offset`
+        // non-monotonic in native order). First entry is `entry_off`; every entry lies in `[span_lo, span_hi]`.
+        if pcs.is_empty()
+            || pcs.first().map(|p| p.guest_offset) != Some(entry_off)
+            || pcs.windows(2).any(|w| w[0].native_offset > w[1].native_offset)
+            || pcs.iter().any(|p| {
+                p.native_offset < ENTRY_OFFSET
+                    || p.native_offset >= region
+                    || p.native_offset % 4 != 0
+                    || p.guest_offset < span_lo
+                    || p.guest_offset > span_hi
+            })
+        {
+            return fail("PC table");
+        }
+        if stops.iter().any(|st| !pc_entry(&pcs, st.native_offset, st.guest_offset)) {
+            return fail("region stop not at a PC entry");
+        }
+    } else {
+        // Dense, in emission order: the block entry, every guest instruction, and the
+        // block end when code follows the last instruction (guest offset = guest bytes). (Each in the code region: the stream is
+        // FEX's, but nothing in it is trusted.)
+        // (Perf chunk 25: the first entry is the block's start, guest offset 0, so an STI there is always seen and marked.)
+        if pcs.len() <= h.guest_insns as usize
+            || pcs.first().map(|p| p.guest_offset) != Some(0)
+            || pcs.windows(2).any(|w| {
+                w[0].native_offset > w[1].native_offset || w[0].guest_offset > w[1].guest_offset
+            })
+            || pcs.iter().any(|p| {
+                p.native_offset < ENTRY_OFFSET
+                    || p.native_offset >= region
+                    || p.guest_offset > h.guest_bytes
+            })
+        {
+            return fail("PC table");
+        }
     }
+    let mut starts = emptied(&mut s.starts);
+    starts.extend(
+        pcs.iter()
+            .map(|p| p.guest_offset)
+            .filter(|&g| g >= span_lo && g < span_hi),
+    );
+    if is_region {
+        starts.sort_unstable();
+    }
+    starts.dedup();
+    let mut insn_ends = emptied(&mut s.insn_ends);
+    if is_region {
+        use iced_x86::{Decoder, DecoderOptions};
+        if starts.is_empty() || starts.binary_search(&entry_off).is_err() {
+            return fail("PC table");
+        }
+        let mut prev_end = span_lo;
+        for &g in &starts {
+            if g < prev_end {
+                return fail("region overlapping guest instructions");
+            }
+            let mut dec = Decoder::with_ip(
+                64,
+                &source[g as usize..span_hi as usize],
+                guest_base.wrapping_add(u64::from(g)),
+                DecoderOptions::NONE,
+            );
+            let insn = dec.decode();
+            let len = insn.len() as u32;
+            if insn.is_invalid() || len == 0 || g.checked_add(len).is_none_or(|e| e > span_hi) {
+                return fail(&format!("region invalid guest instruction at {g:#x}"));
+            }
+            let g_end = g + len;
+            insn_ends.push((g, g_end));
+            prev_end = g_end;
+        }
+    }
+    let insn_end_of = |g: u32| -> u32 {
+        if is_region {
+            insn_ends
+                .binary_search_by_key(&g, |&(s, _)| s)
+                .map_or(span_hi, |i| insn_ends[i].1)
+        } else {
+            next_boundary(&pcs, g, h.guest_bytes).min(h.guest_bytes)
+        }
+    };
     if !sites.windows(2).all(|w| w[0].native_offset < w[1].native_offset) {
         return fail("access sites not sorted");
     }
@@ -960,7 +1173,8 @@ fn admit_records(
     s.sites = sites;
     for s in &maps {
         if object::x87_map(s).is_none()
-            || s.guest_offset >= h.guest_bytes
+            || s.guest_offset < span_lo
+            || s.guest_offset >= span_hi
             || !pc_entry(&pcs, s.insn_native_offset, s.guest_offset)
         {
             return fail(&format!("x87 map at native offset {:#x}", s.native_offset));
@@ -968,7 +1182,7 @@ fn admit_records(
     }
     s.maps = maps;
     for s in &fma {
-        if !site_fields_valid(s, &h, region) || !fma_site_ok(s) {
+        if !site_fields_valid(s, &h, region, span_lo, span_hi) || !fma_site_ok(s) {
             return fail(&format!("FMA check site at native offset {:#x}", s.native_offset));
         }
     }
@@ -977,7 +1191,7 @@ fn admit_records(
     for s in accesses {
         let boundary_ok = |len: u8| {
             let end = s.guest_offset + u32::from(len);
-            end == next_boundary(&pcs, s.guest_offset, h.guest_bytes).min(h.guest_bytes)
+            end == insn_end_of(s.guest_offset)
         };
         let completion_ok = if s.guest_offset2 == object::NONE32 {
             true
@@ -1004,7 +1218,7 @@ fn admit_records(
         } else {
             false
         };
-        if !site_fields_valid(s, &h, region)
+        if !site_fields_valid(s, &h, region, span_lo, span_hi)
             // M3: a load or store site (or string site) may carry its instruction's completion record: its length must end
             // at the next instruction boundary of the PC table, or at the block's end.
             || !completion_ok
@@ -1039,61 +1253,115 @@ fn admit_records(
                 .unwrap(),
         )
     };
-    for s in stubs {
+    let mut probe_returns = emptied(&mut s.probe_returns);
+    for st in stubs {
         let access = accesses
-            .binary_search_by_key(&s.guest_offset2, |a| a.native_offset)
+            .binary_search_by_key(&st.guest_offset2, |a| a.native_offset)
             .ok()
             .map(|i| &accesses[i]);
         // I5c: an x87 stub's width is its instruction's length (the resident resumes after it): to the next PC-table entry.
-        let length = next_boundary(&pcs, s.guest_offset, h.guest_bytes) - s.guest_offset;
+        let length = if is_region {
+            insn_end_of(st.guest_offset).saturating_sub(st.guest_offset)
+        } else {
+            next_boundary(&pcs, st.guest_offset, h.guest_bytes) - st.guest_offset
+        };
         // A split stub is its `brk`, or two words that go to the shared probe of its store and say where to come back
         // (`natemu_abi::execution::probe`; the resident takes a fault at a probe, and its `brk`, as the stub's `brk`):
         // `adr x0, R` with R a word at or before the access, then the placeholder `b .` at a `probe_branch` relocation whose
         // value is the probe of exactly this store (bitness, the site's address register and width; no index or offset:
         // the probe writes [xA]).
-        let probing = || {
+        let probe_back = || -> Option<u64> {
             use natemu_abi::execution::probe;
-            let at = s.native_offset;
-            let back = probe::adr_x0_target(word(at), u64::from(at));
-            let index = probe::index(bits32, s.base_reg, u32::from(s.width));
-            s.kind == object::kind::SPLIT
-                && (s.imm, s.index_reg) == (0, object::NO_REG)
+            let at = st.native_offset;
+            let back = probe::adr_x0_target(word(at), u64::from(at))?;
+            let index = probe::index(bits32, st.base_reg, u32::from(st.width))?;
+            (st.kind == object::kind::SPLIT
+                && (st.imm, st.index_reg) == (0, object::NO_REG)
                 && at + 8 <= region
-                && back.is_some_and(|t| {
-                    t % 4 == 0 && t >= u64::from(ENTRY_OFFSET) && access.is_some_and(|a| t <= u64::from(a.native_offset))
-                })
+                && back % 4 == 0
+                && back >= u64::from(ENTRY_OFFSET)
+                && access.is_some_and(|a| back <= u64::from(a.native_offset))
                 && word(at + 4) == natemu_abi::execution::DISPATCH_PLACEHOLDER
-                && index.is_some_and(|i| {
-                    relocs.iter().any(|r| r.kind == object::RELOC_PROBE_BRANCH && r.offset == at + 4 && r.value == u64::from(i))
-                })
+                && relocs.iter().any(|r| {
+                    r.kind == object::RELOC_PROBE_BRANCH
+                        && r.offset == at + 4
+                        && r.value == u64::from(index)
+                }))
+            .then_some(back)
         };
-        if !is_stub(s)
-            || !site_fields_valid(s, &h, region)
-            || (word(s.native_offset) != stub_word(s.kind) && !probing())
-            || !stub_matches(s, access)
-            || (s.kind == object::kind::X87 && u32::from(s.width) != length)
+        let mut back_opt = None;
+        let word_ok = if !is_stub(st) || !site_fields_valid(st, &h, region, span_lo, span_hi) {
+            false
+        } else if word(st.native_offset) == stub_word(st.kind) {
+            true
+        } else if let Some(back) = probe_back() {
+            back_opt = Some(back);
+            true
+        } else {
+            false
+        };
+        if !word_ok
+            || !stub_matches(st, access)
+            || (st.kind == object::kind::X87 && u32::from(st.width) != length)
         {
             return fail(&format!(
                 "check stub at native offset {:#x}",
-                s.native_offset
+                st.native_offset
             ));
         }
+        if let Some(back) = back_opt {
+            probe_returns.push(back);
+        }
     }
+    if is_region && probe_returns.len() > 1 {
+        probe_returns.sort_unstable();
+        if probe_returns.windows(2).any(|w| w[0] == w[1]) {
+            s.probe_returns = probe_returns;
+            return fail("duplicate split probe return offset");
+        }
+    }
+    s.probe_returns = probe_returns;
+    let mut targets = emptied(&mut s.targets);
+    let (end, last, target) = if is_region {
+        let last = starts.last().copied().unwrap_or(entry_off) as usize;
+        for &(g, g_end) in &insn_ends {
+            let insn = &source[g as usize..g_end as usize];
+            let end_rip = guest_base.wrapping_add(u64::from(g_end));
+            if let Some(t) = branch_target(insn, end_rip)
+                && structure::canonical(t)
+            {
+                targets.push(t);
+            }
+            if structure::canonical(end_rip) || g_end == 4096 {
+                targets.push(end_rip);
+            }
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        (guest_base.wrapping_add(u64::from(span_hi)), last, None)
+    } else {
+        let end = wrap(rip.wrapping_add(h.guest_bytes as u64), bits32);
+        let last = pcs
+            .iter()
+            .map(|p| p.guest_offset)
+            .filter(|&g| g < h.guest_bytes)
+            .max()
+            .unwrap_or(0) as usize;
+        let target = (h.end_reason == object::end_reason::BLOCK_ENDING_INSTRUCTION)
+            .then(|| branch_target(&source[last..h.guest_bytes as usize], end))
+            .flatten()
+            .map(|t| wrap(t, bits32));
+        (end, last, target)
+    };
     // Literal values: the block's own RIP (FEX's tail), its end, or the direct target
-    // of a branch that ends it.
-    let end = wrap(rip.wrapping_add(h.guest_bytes as u64), bits32);
-    let last = pcs
-        .iter()
-        .map(|p| p.guest_offset)
-        .filter(|&g| g < h.guest_bytes)
-        .max()
-        .unwrap_or(0) as usize;
-    let target = (h.end_reason == object::end_reason::BLOCK_ENDING_INSTRUCTION)
-        .then(|| branch_target(&source[last..h.guest_bytes as usize], end))
-        .flatten()
-        .map(|t| wrap(t, bits32));
+    // of a branch that ends it (or any proven region target in `SETTING_REGION`).
     let plausible = |v: u64| {
-        (v == rip || v == end || Some(v) == target) && (structure::canonical(v) || v == end)
+        if is_region {
+            (v == rip || targets.binary_search(&v).is_ok())
+                && (structure::canonical(v) || v == end)
+        } else {
+            (v == rip || v == end || Some(v) == target) && (structure::canonical(v) || v == end)
+        }
     };
     let mut out = bytes.to_vec();
     let mut literals = emptied(&mut s.literals);
@@ -1125,6 +1393,26 @@ fn admit_records(
             _ => return fail(&format!("relocation at {at:#x}")),
         }
     }
+    let (rep_self, sti_first) = if is_region {
+        interrupt_flag_region(source, &insn_ends, cpl0, tsc)?;
+        (None, false)
+    } else {
+        let tail = &source[last..h.guest_bytes as usize];
+        let own = (rep_string(tail) || lock_neg(tail)).then_some(rip.wrapping_add(last as u64));
+        let rep_self = own.filter(|_| rep_string(tail));
+        let sti = interrupt_flag(source, &starts, h.guest_bytes, rip, cpl0, tsc)?;
+        let sti_first = sti.first() == Some(&rip);
+        // Extended blocks (fexc --ext-conds): the direct target of a branch inside the block (a conditional branch
+        // whose fall-through the unit goes on with) is proven like the last instruction's. A plain block has none.
+        let inner = starts.iter().enumerate().filter_map(|(i, &g)| {
+            // (the last instruction too: a unit whose last branch's fall-through is a cut ends `system_instruction`)
+            let next = starts.get(i + 1).copied().unwrap_or(h.guest_bytes);
+            branch_target(&source[g as usize..next as usize], rip.wrapping_add(u64::from(next)))
+                .map(|t| wrap(t, bits32))
+        });
+        targets.extend([Some(end), target, own].into_iter().flatten().chain(sti).chain(inner));
+        (rep_self, sti_first)
+    };
     let admitted = Admitted {
         object: out,
         guest_bytes: h.guest_bytes,
@@ -1132,46 +1420,26 @@ fn admit_records(
         end_reason: h.end_reason,
         links: Vec::new(),
         dispatch_exit: None,
-        rep_self: None,
-        sti_first: false,
+        rep_self,
+        sti_first,
         bulk: false,
         last: last as u32,
     };
-    let tail = &source[last..h.guest_bytes as usize];
-    let own = (rep_string(tail) || lock_neg(tail)).then_some(rip.wrapping_add(last as u64));
-    let admitted = Admitted {
-        rep_self: own.filter(|_| rep_string(tail)),
-        ..admitted
-    };
-    let mut starts = emptied(&mut s.starts);
-    starts.extend(pcs.iter().map(|p| p.guest_offset).filter(|&g| g < h.guest_bytes));
-    starts.dedup();
-    let sti = interrupt_flag(source, &starts, h.guest_bytes, rip, cpl0, tsc)?;
-    let admitted = Admitted {
-        sti_first: sti.first() == Some(&rip),
-        ..admitted
-    };
-    // Extended blocks (fexc --ext-conds): the direct target of a branch inside the block (a conditional branch
-    // whose fall-through the unit goes on with) is proven like the last instruction's. A plain block has none.
-    let inner = starts.iter().enumerate().filter_map(|(i, &g)| {
-        // (the last instruction too: a unit whose last branch's fall-through is a cut ends `system_instruction`)
-        let next = starts.get(i + 1).copied().unwrap_or(h.guest_bytes);
-        branch_target(&source[g as usize..next as usize], rip.wrapping_add(u64::from(next)))
-            .map(|t| wrap(t, bits32))
-    });
-    let mut targets = emptied(&mut s.targets);
-    targets.extend([Some(end), target, own].into_iter().flatten().chain(sti).chain(inner));
-    s.starts = starts;
     Ok((
         admitted,
         Parts {
             header: h,
+            region: is_region,
+            span_lo,
             fma,
             rest,
             split,
             pcs,
+            stops,
             relocs,
             literals,
+            starts,
+            insn_ends,
             targets,
         },
     ))
@@ -1192,13 +1460,14 @@ fn intent(s: &Site) -> u8 {
 }
 
 /// Fields every site (access or stub) must satisfy.
-fn site_fields_valid(s: &Site, h: &Header, region: u32) -> bool {
+fn site_fields_valid(s: &Site, h: &Header, region: u32, span_lo: u32, span_hi: u32) -> bool {
     let register = |r: u8| r < 31 && r != 28;
     s.native_offset % 4 == 0
         && s.native_offset >= h.body_offset
         && s.native_offset < region
         && s.insn_native_offset <= s.native_offset
-        && s.guest_offset < h.guest_bytes
+        && s.guest_offset >= span_lo
+        && s.guest_offset < span_hi
         && (s.segment <= object::SEG_SS || h.guest_bitness == 32 && matches!(s.segment, object::SEG_FS | object::SEG_GS))
         && (register(s.base_reg)
             || s.base_reg == 31

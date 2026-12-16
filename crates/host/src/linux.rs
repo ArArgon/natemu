@@ -1152,6 +1152,8 @@ impl Boot {
                 promotion_warm_threshold: self.debug.translation.promotion_warm_threshold,
                 promotion_hot_threshold: self.debug.translation.promotion_hot_threshold,
                 promotion_fallback_samples: self.debug.translation.promotion_fallback_samples,
+                multiblock: self.debug.translation.multiblock,
+                promotion_region_threshold: self.debug.translation.promotion_region_threshold,
             },
             compile_cache: self.compile_cache,
             code_shape: self.code_shape,
