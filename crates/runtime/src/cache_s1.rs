@@ -1780,27 +1780,6 @@ pub fn l1_arena_drain_page(
     *head = 0;
 }
 
-/// Scans only the committed `[0..entry.count)` prefixes of allocated `SYS_REC_CHUNKS` in reverse order.
-#[allow(dead_code)]
-#[inline(always)]
-pub fn sys_rec_chunks_find<'a>(
-    chunks: &[natemu_abi::execution::cache::SysRecChunk],
-    block_by_id: impl Fn(u32) -> &'a Block,
-    matches: impl Fn(&Block) -> bool,
-) -> Option<&'a Block> {
-    use natemu_abi::execution::cache::store::SYS_RECORD_STRIDE;
-    for entry in chunks.iter().rev() {
-        for k in (0..entry.count).rev() {
-            let off = u64::from(entry.chunk_off) + u64::from(k) * SYS_RECORD_STRIDE;
-            let b = block_by_id((off >> 4) as u32);
-            if matches(b) {
-                return Some(b);
-            }
-        }
-    }
-    None
-}
-
 /// Probes `table` (`SYS_L2`) for `(rip, context)` and returns the matching ready, live, non-translation block.
 #[allow(dead_code)]
 pub fn sys_l2_find_in<'a>(

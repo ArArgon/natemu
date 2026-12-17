@@ -1,6 +1,6 @@
 # Translation: from x86 bytes to code that runs in the VM
 
-Status: current as of December 17, 2026 (`multiblock-opt-v2`, `MODE = 68`, FEX `03299ee`). Written from the code; where an
+Status: current as of December 17, 2026 (`MODE = 69`, FEX `03299ee`). Written from the code; where an
 older page says otherwise, the code holds. Numbers live on [the benchmarks page](../dev/benchmarks.md); how a compile's
 cost is measured is in [fexc-compile-cost.md](../dev/fexc-compile-cost.md).
 

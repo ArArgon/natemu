@@ -84,13 +84,7 @@ pub mod count {
     pub const INSTANCES: usize = 26;
     pub const INSTANCE_REFUSED: usize = 27;
     pub const CHECKED_LINKS: usize = 28;
-    /// `pic-count` resident builds only: dispatcher misses (L1 had no entry for x0) by what the resident then needed: none
-    /// (the block was current in L2: an L1 conflict or a table given away), a revalidation (cached, not current), a new
-    /// block (nothing cached: a host request or an in-resident copy or instance).
-    pub const MISS_CURRENT: usize = 29;
-    pub const MISS_REVALIDATE: usize = 30;
-    pub const MISS_NEW: usize = 31;
-    pub const COUNTS: usize = 32;
+    pub const COUNTS: usize = 29;
 }
 
 /// The class of a link (source, target): both position-independent and the target starting on the source's start

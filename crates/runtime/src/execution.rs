@@ -2263,8 +2263,8 @@ fn fast_boundary_decline(s: &mut State) -> Option<usize> {
     if cache::control().uncached_count | cache::control().uncached_fence != 0 {
         return Some(fast_decline::UNCACHED);
     }
-    // The tests' and studies' builds count (or perturb) every miss by what it needs: they take the full path.
-    if cache::control().pic_test != 0 || cfg!(any(feature = "pic-count", feature = "dispatch-study")) {
+    // The PIC test modes perturb every miss: they take the full path.
+    if cache::control().pic_test != 0 {
         return Some(fast_decline::STUDY);
     }
     None
@@ -6059,19 +6059,6 @@ unsafe fn missed(frame: &NativeFrame) -> ! {
     // U6: the links deferred at earlier trips.
     s.links += cache::drain_links(s.generation);
     cache::drain_deferred_promotions();
-    #[cfg(feature = "dispatch-study")]
-    cache::count_miss(s.cpu.rip, s.cpu.code_context());
-    // PIC study (`pic-count` builds only): the miss by what it needs (no walk: as the dispatcher would have found it).
-    #[cfg(feature = "pic-count")]
-    {
-        let context = s.cpu.code_context();
-        let k = if cache::kept_at(s.cpu.rip, context).is_some() {
-            natemu_abi::pic::count::MISS_REVALIDATE
-        } else {
-            natemu_abi::pic::count::MISS_NEW
-        };
-        cache::control().pic_counts[k] += 1;
-    }
     unsafe { dispatch(&mut s) }
 }
 /// Halts with `native` in the record.
@@ -6656,15 +6643,6 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
         if elr >= cache::exec_code_va() + natemu_abi::execution::cache::REGION_BYTES {
             cache::control().irq_dispatch_sample = [elr, s.cpu.rip, s.stops_dispatch];
         }
-        unsafe { dispatch(&mut s) }
-    }
-    // PIC study (`pic-count` builds): in a link's counting stub, the exit's state: the vCPU stops at the target's start.
-    #[cfg(feature = "pic-count")]
-    if let Some(b) = cache::stub_target(elr) {
-        let rip = b.map_or(frame.x[0], cache::running_rip);
-        let mut s = at_once(s, rip);
-        completed(&mut s);
-        s.stops_entry += 1;
         unsafe { dispatch(&mut s) }
     }
     // In a page-crossing store's shared probe (`natemu_abi::execution::probe`): the block it returns to (the word after

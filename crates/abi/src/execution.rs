@@ -68,7 +68,9 @@ use crate::{
 /// `hot_page_queue`, and `PromotionStats::{warm_pages, turnover_*, fallback_stops}`).
 /// 68: Stage 2 Variant C multiblock regions (`Block::REGION = 1 << 29`, `Block::{span_lo, region_stops}`,
 /// `State::region_request`, `NFXOBJ` v6 `RegionStop`).
-pub const MODE: u64 = 68;
+/// 69: Removed dead `pic-count` and `dispatch-study` features, `PIC_FRAMES` lookup area, and dead `Control` fields
+/// (`computed_stubs`, `tl1_walked`, `fkey_entries`, `fkey_full`, `slot_rebinds`, and `pic::count::MISS_*`).
+pub const MODE: u64 = 69;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -1679,13 +1681,9 @@ pub mod cache {
     /// [`RELOCATABLE`] block placed. Templates are found through [`FKEYS`]; a hint is only compared with what that finds.
     pub const HINTS: usize = PAGE_L1_HEADS + 4 * super::MAX_GUEST_PAGES;
     pub const HINT_ENTRIES: usize = 1 << 18;
-    /// PIC study stage 1 (counting, `crate::pic::count`): the linear page each frame was last met at as a user block's first
-    /// source page, by a hash of the frame ([`PIC_FRAME_ENTRIES`] of {frame page + 1 (u32), epoch's low 32 bits, linear page}).
-    pub const PIC_FRAMES: usize = HINTS + 4 * HINT_ENTRIES;
-    pub const PIC_FRAME_ENTRIES: usize = 1 << 16;
     /// Page-currency plan: the vCPU's record of fetch-walk results ([`crate::page_study::ENTRIES`] records of 32 bytes, 256
-    /// KiB), after the PIC study's frames. Written by a `page-study` resident only (chunk 0); untouched, so unbacked, otherwise.
-    pub const PAGE_STAMPS: usize = PIC_FRAMES + 16 * PIC_FRAME_ENTRIES;
+    /// KiB), after the hint table. Written by a `page-study` resident only (chunk 0); untouched, so unbacked, otherwise.
+    pub const PAGE_STAMPS: usize = HINTS + 4 * HINT_ENTRIES;
 
     /// Global area layout, shared by all vCPUs and updated only by atomic read-modify-writes (host and resident): one
     /// shadow-reset counter (u64) per vCPU and the per-vCPU [`Events`] in its first 64 KiB; then the per-page structures,
@@ -2140,9 +2138,6 @@ pub mod cache {
         /// own doorbell rung (a stop at that word); [`PIC_TEST_SVC`] arms only the `svc`-word links of any block (a stop there);
         /// [`PIC_TEST_FORGE`] writes another page's base in the slot (the guest's corruption of its own state). 0: none.
         pub pic_test: u64,
-        /// PIC study (`pic-count` resident builds only): per 16 bytes of the dispatcher (its slots and the miss), the
-        /// code-area offset of the stub counting computed exits into it (0: none yet), taken from the code area's top.
-        pub computed_stubs: [u32; DISPATCH_BYTES / 16],
         /// PIC study forge tests ([`PIC_TEST_FORGE`] and its variants): entries made with a forged slot so far; only the
         /// run's first [`PIC_FORGES`] are (the programs then run clean, their values exact again).
         pub pic_forged: u64,
@@ -2152,7 +2147,7 @@ pub mod cache {
         /// (four, packed); `trip_count` counts them all. The host prints them at the vCPU's end.
         pub trip: [[u64; 8]; TRIP_ENTRIES],
         pub trip_count: u64,
-        /// Dispatch study counters (`dispatch-study` resident builds only, zero otherwise; [`L1_EVICTED`] and the rest). Appended.
+        /// L1 replacement counters (`perf` resident builds only, zero otherwise; [`L1_NEW_CONFLICT`]). Appended.
         pub l1_counts: [u64; L1_COUNTS],
         /// CTR_EL0, read once by the resident at start-up (`cache::read_ctr_el0`) for code synchronization. Appended.
         pub ctr_el0: u64,
@@ -2252,14 +2247,11 @@ pub mod cache {
         /// `machine.shadow_pool_pages` caps it, never below [`crate::shadow::POOL_MIN_PAGES`]
         /// ([`crate::shadow::pool_pages_valid`]; the resident does not start with another value). Appended.
         pub shadow_pool_pages: u64,
-        /// Frame-keyed plan step 1a: live entries of [`FKEYS`]; templates found there (by [`crate::execution`]'s reuse path), and of
+        /// Frame-keyed plan step 1a: templates found in the shared L2 (by [`crate::execution`]'s reuse path), and of
         /// them those the old hint table would not have given (its entry overwritten). Plain counters in every build.
         /// Appended.
-        pub fkey_entries: u64,
         pub fkey_found: u64,
         pub fkey_lost: u64,
-        /// Templates not entered in [`FKEYS`] because it held [`FKEY_MAX`] entries. Appended.
-        pub fkey_full: u64,
         /// S3: separate non-global (`l1_regions`, `l1_any`; cleared on `tlb(false)`/`tlb(true)`/`reset`) and global
         /// (`l1_global_regions`, `l1_global_any`; cleared only on `tlb(true)`/`reset`) 2 MiB region filters for active
         /// unguarded `L1_LARGE` entries; INVLPG and #PF scans of `L1_LISTS`, slots examined, and entries emptied.
@@ -2267,7 +2259,6 @@ pub mod cache {
         pub l1_any: u64,
         pub l1_global_regions: [u64; 16],
         pub l1_global_any: u64,
-        pub tl1_walked: u64,
         pub tl1_scans: u64,
         pub tl1_scanned: u64,
         pub tl1_emptied: u64,
@@ -2445,8 +2436,6 @@ pub mod cache {
         pub table_epoch: u64,
         /// The counter at this vCPU's last cache reset ([`Unified::pool_calls_after_reset`]).
         pub reset_at: u64,
-        /// D10: dispatcher slots bound again after a reset took them ([`Control::slots_full`]'s neighbour).
-        pub slot_rebinds: u64,
         /// U3: this vCPU's limits as it last published them (`store::limits_at`).
         pub limits: [[u64; 2]; store::LIMITS],
         /// U3: the address of this vCPU's `synced` word (`store::synced_at`), which the resident's `eret` path stores the
@@ -3327,21 +3316,9 @@ pub mod cache {
             "debug", "boundary", "pending", "io", "lapic", "event", "uncached", "study", "no_block", "unknown", "system", "step",
         ];
     }
-    /// [`Control::l1_counts`]: `fill_l1` entered a block over an entry owned by another block (eviction).
-    pub const L1_EVICTED: usize = 0;
-    /// `fill_l1` entered nothing because the table's context is not the block's.
-    pub const L1_SKIPPED: usize = 1;
-    /// Dispatcher misses by the two ways of the RIP's set in the current table: one of them an entry for this RIP (should
-    /// not happen; [`MISS_SAME`]), else a way empty ([`MISS_EMPTY`]), else both holding other blocks' entries
-    /// ([`MISS_OTHER`]: the set's conflict),
-    pub const MISS_EMPTY: usize = 2;
-    pub const MISS_OTHER: usize = 3;
-    pub const MISS_SAME: usize = 4;
-    /// or the table serves another code context than the guest's (its entry says nothing).
-    pub const MISS_CONTEXT: usize = 5;
-    /// (`perf` builds and above: one increment per replacement.) `fill_l1` replaced a way whose RIP differs from the filled
-    /// RIP in bits 14:0: a conflict of the hashed index ([`l1_set_of`]) that the plain 15-bit index (RIP bits 14:0) did
-    /// not have. Read from the victim's tag, a line the fill writes anyway.
+    /// [`Control::l1_counts`] (`perf` builds only: one increment per replacement): `fill_l1` replaced a way whose RIP
+    /// differs from the filled RIP in bits 14:0: a conflict of the hashed index ([`l1_set_of`]) that the plain 15-bit
+    /// index (RIP bits 14:0) did not have. Read from the victim's tag, a line the fill writes anyway.
     pub const L1_NEW_CONFLICT: usize = 6;
     pub const L1_COUNTS: usize = 7;
     pub const PIC_TEST_AND: u64 = 1;
@@ -3963,8 +3940,7 @@ pub mod cache {
     const _: () = assert!(
         WRITABLE_SUMMARY + SUMMARY_BYTES <= PAGE_L1_HEADS
             && PAGE_L1_HEADS + 4 * super::MAX_GUEST_PAGES <= HINTS
-            && HINTS + 4 * HINT_ENTRIES <= PIC_FRAMES
-            && PIC_FRAMES + 16 * PIC_FRAME_ENTRIES <= PAGE_STAMPS
+            && HINTS + 4 * HINT_ENTRIES <= PAGE_STAMPS
             && PAGE_STAMPS % 64 == 0
             && PAGE_STAMPS + crate::page_study::BYTES <= L1_PAGES
             && L1_PAGES + L1_FILTER_BYTES <= L1_GLOBAL_PAGES
@@ -9728,7 +9704,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 68);
+        assert_eq!(MODE, 69);
         assert_eq!(cache::REGION, 1 << 29);
         assert_eq!(core::mem::offset_of!(cache::Block, span_lo), core::mem::offset_of!(cache::Block, spec) + 4);
         assert_eq!(core::mem::offset_of!(cache::Block, region_stops), core::mem::offset_of!(cache::Block, spec) + 6);

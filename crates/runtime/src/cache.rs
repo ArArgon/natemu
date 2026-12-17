@@ -69,8 +69,6 @@ pub fn pack_placed(r: &Reloc, size: u32) -> Option<Option<u32>> {
 /// Hot/cold layout: a block's words up to its first exit are copied, their branches out
 /// re-encoded, into a dense hot stream where it is entered; its whole code (`Block::code`) stays below in its segment and
 /// is what every exit, link, stop, site and resume names ([`split`]).
-#[cfg(feature = "pic-count")]
-compile_error!("pic-count is not available: the hot/cold layout does not mirror its counting stubs (the study's stubs would have to be placed in the hot stream as well)");
 /// Hot/cold: where block's hot copy ends ([`natemu_abi::execution::body_end`]: its body's end, its exit words and check
 /// stubs' first words being where it stops; `word` reads its code as admitted, `stub` says whether a word is a check stub's
 /// first) and the bytes it takes in the hot zone past its first word (which is the block before's last): the trampolines of
@@ -1355,7 +1353,6 @@ pub fn select_l1(context: u64) {
         if c.l1_contexts[now] == context {
             // (D10: its slot went with the last reset, [`reset`].)
             if c.l1_slots[now] == 0 && c.slots_full == 0 {
-                c.slot_rebinds += 1;
                 bind_slot(now, context);
             }
             return;
@@ -1367,7 +1364,6 @@ pub fn select_l1(context: u64) {
             // as on the path above. Otherwise the context's computed exits miss for the rest of the epoch, and every
             // block placed for it meanwhile bakes the miss in for every vCPU that adopts it.)
             if c.l1_slots[t] == 0 && c.slots_full == 0 {
-                c.slot_rebinds += 1;
                 bind_slot(t, context);
             }
             (Some(t), 0, 0)
@@ -1533,10 +1529,6 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
     // (PIC study test [`PIC_TEST_SVC`]: none, so every computed exit and checked link enters the resident, which then
     // enters blocks in a tail after their links are made.)
     if control().l1_contexts[t] != context || control().pic_test == PIC_TEST_SVC {
-        #[cfg(feature = "dispatch-study")]
-        {
-            control().l1_counts[area::L1_SKIPPED] += 1;
-        }
         return;
     }
     if (flags & GUARDED == 0 || entry != guard_va || low)
@@ -1689,10 +1681,6 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
         }
     }
     let i = [w0, w1][f.way];
-    #[cfg(feature = "dispatch-study")]
-    if f.victim {
-        control().l1_counts[area::L1_EVICTED] += 1;
-    }
     #[cfg(feature = "perf")]
     if f.victim && (unsafe { dl1(t, i).read()[0] } ^ rip) & area::L1_SET_MASK != 0 {
         control().l1_counts[area::L1_NEW_CONFLICT] += 1;
@@ -1740,76 +1728,19 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
     crate::study::on_fill_l1(id, rip, context, global_bit != 0, epoch);
 }
 
-/// Dispatch study (`dispatch-study` builds only: its loads and stores cost measurable time in the `perf` gate builds):
-/// counts a dispatcher miss for `rip` in code `context` by what the current L1 table's entry at its index holds
-/// ([`area::MISS_EMPTY`] and the rest).
-#[cfg(feature = "dispatch-study")]
-pub fn count_miss(rip: u64, context: u64) {
-    let c = control();
-    let t = c.l1_table as usize;
-    let (w0, w1) = area::l1_slots_of(rip);
-    let owners = [l1_block(t, w0), l1_block(t, w1)];
-    c.l1_counts[if c.l1_contexts[t] != context {
-        area::MISS_CONTEXT
-    } else if owners.iter().any(|&o| o != 0 && block_by_id(o).rip == rip) {
-        area::MISS_SAME
-    } else if owners.contains(&0) {
-        area::MISS_EMPTY
-    } else {
-        area::MISS_OTHER
-    }] += 1;
-}
-
-/// Diagnostics only (`perf` accounting; `pic-count` miss split): walk-free lookup of a ready, live block for
-/// `(rip, context)`, checking `SYS_L2` (O(1) in `perf`), then the store's chunks on `pic-count`.
-#[cfg(any(feature = "perf", feature = "pic-count"))]
+/// Diagnostics only (`perf` accounting): walk-free O(1) lookup of a ready, live block for `(rip, context)` in `SYS_L2`.
+#[cfg(feature = "perf")]
 pub fn kept_at(rip: u64, context: u64) -> Option<&'static Block> {
     let table = unsafe { core::slice::from_raw_parts(sys_l2_ptr(), area::SYS_L2_ENTRIES) };
     let gw = gen_wrapped();
-    if let Some(b) = crate::cache_s1::sys_l2_find_in(
+    crate::cache_s1::sys_l2_find_in(
         table,
         rip,
         context,
         block_by_id,
         page_gens(),
         gw,
-    ) {
-        return Some(b);
-    }
-    #[cfg(feature = "pic-count")]
-    {
-        let matches = |b: &Block| {
-            state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
-                && b.rip == rip
-                && b.context == context
-                && b.flags & (DEAD | TRANSLATION | area::INTERPRETED) == 0
-                && gens_live(b)
-        };
-        let chunks_used = control().sys_rec_chunks_used as usize;
-        let sys_chunks = unsafe {
-            core::slice::from_raw_parts(lookup_area::<area::SysRecChunk>(area::SYS_REC_CHUNKS), chunks_used)
-        };
-        if let Some(b) = crate::cache_s1::sys_rec_chunks_find(sys_chunks, block_by_id, matches) {
-            return Some(b);
-        }
-        let epoch = store_epoch();
-        let num_chunks = (store_regions() * area::store::CHUNKS_PER_REGION) as usize;
-        for idx in (0..num_chunks).rev() {
-            let ct = store_chunk_table(idx);
-            if unsafe { AtomicU64::from_ptr((&raw const (*ct).epoch).cast_mut()) }.load(Acquire) != epoch {
-                continue;
-            }
-            let count = (unsafe { AtomicU32::from_ptr((&raw const (*ct).count).cast_mut()) }.load(Acquire) as usize)
-                .min(area::store::CHUNK_MAX_RECORDS);
-            for k in (0..count).rev() {
-                let b = block_by_id(ct.records[k]);
-                if matches(b) {
-                    return Some(b);
-                }
-            }
-        }
-    }
-    None
+    )
 }
 /// Whether `shared_table()` or `REMAP_INDEX` holds a ready executable block for `(rip, context)` (`page-study`).
 #[cfg_attr(not(feature = "page-study"), allow(dead_code))]
@@ -2877,12 +2808,6 @@ pub fn place(
                 table.add(j).write(r);
             }
         }
-        // PIC study counts (`pic-count` builds only).
-        #[cfg(feature = "pic-count")]
-        placed_pic(
-            placed,
-            core::slice::from_raw_parts(object.add(h.code_offset as usize), size as usize),
-        );
         let hot_end = (placed.hot_size != 0).then(|| placed.hot_body() + u64::from(placed.hot_size));
         (id, rec_end, hot_end)
     };
@@ -3057,29 +2982,8 @@ fn counted(k: usize) {
     control().pic_counts[k] += 1;
 }
 /// A user (CPL 3) context ([`natemu_abi::execution::Cpu::code_context`]'s CPL bits).
-#[cfg_attr(not(feature = "pic-count"), allow(dead_code))]
 pub(crate) fn user(context: u64) -> bool {
     context & 3 == 3
-}
-/// PIC study (`pic-count` builds), a block placed from the host's answer (`admitted`, its code as admitted): counted by
-/// what sharing could do with it. Its first frame and linear page are noted ([`frame_met`]).
-#[cfg(feature = "pic-count")]
-fn placed_pic(b: &Block, admitted: &[u8]) {
-    let u = user(b.context);
-    if u {
-        counted(count::HOST);
-        frame_met(b);
-    }
-    if b.flags & RELOCATABLE == 0 {
-        if u {
-            counted(count::NOT_TEMPLATE);
-        }
-        return;
-    }
-    let k = pic::eligible(admitted, relocs(b), &b.links, b.rip, bits32(b.context))
-        .err()
-        .unwrap_or(count::ELIGIBLE);
-    counted(if u { k } else { count::KERNEL_TEMPLATES });
 }
 /// PIC study stage 3: whether templates of `context` are shared ([`Control::pic`]: user code, or every privilege level).
 pub fn shares(context: u64) -> bool {
@@ -3373,15 +3277,14 @@ pub fn virtual_instance(t: &Block, rip: u64, source_gpa: [u64; 2], _walked: u32)
         ..*t
     }
 }
-/// Frame-keyed plan 8.2: guarded blocks are placed (the host did not turn them off, and no check or study mode compares or
-/// counts what plain links would do: the reuse check, a page-record check mode, the PIC tests and `pic-count`).
+/// Frame-keyed plan 8.2: guarded blocks are placed (the host did not turn them off, and no check mode compares what
+/// plain links would do: the reuse check, a page-record check mode, and the PIC tests).
 pub fn guards_on() -> bool {
     let c = control();
     c.guards_off == 0
         && c.reuse != REUSE_CHECK
         && c.pages == natemu_abi::execution::cache::PAGES_ON
         && c.pic_test == 0
-        && !cfg!(feature = "pic-count")
 }
 fn ctlb_table() -> *mut u64 {
     lookup_area::<u64>(area::CTLB)
@@ -4131,22 +4034,6 @@ pub fn trip(b: &Block, rip: u64, vector: u64, cr2: u64, cr3: u64) {
 }
 /// [`poison`]'s value.
 pub const POISON: u64 = 0x8000_dead_beef_0000;
-/// PIC study (`pic-count` builds): a user block's first frame met at its first linear page in this TLB epoch (one address space): counted
-/// ([`count::ALIASES`]) when the frame was last met at another linear page in the same epoch ([`area::PIC_FRAMES`]).
-#[cfg(feature = "pic-count")]
-pub fn frame_met(b: &Block) {
-    let c = control();
-    let frame = b.source_gpa[0] >> 12;
-    let i = (frame.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        >> (64 - area::PIC_FRAME_ENTRIES.trailing_zeros())) as usize;
-    let at = lookup_area::<[u64; 2]>(area::PIC_FRAMES).wrapping_add(i);
-    let now = [(frame + 1) | (c.epoch & 0xffff_ffff) << 32, b.rip >> 12];
-    let [key, page] = unsafe { at.read() };
-    if key == now[0] && page != now[1] {
-        counted(count::ALIASES);
-    }
-    unsafe { at.write(now) };
-}
 /// U7: one probe of the shared L2 of kind `k` ([`area::unified::L2_PROBES`]) that read `read` records.
 fn l2_probed(k: usize, read: u64) {
     let u = &mut control().unified;
@@ -4346,18 +4233,6 @@ pub fn copy(
         StoreCommit::Code { claim, hot_end: placed_hot_end, rec_end },
         host,
     );
-    #[cfg(feature = "pic-count")]
-    if let PlaceOutcome::Ready(p) = out {
-        if user(p.context) {
-            counted(count::COPIES);
-            if !is_unshareable(p) {
-                counted(count::COPIES_COVERED);
-            }
-            frame_met(p);
-        } else {
-            counted(count::KERNEL_COPIES);
-        }
-    }
     Ok(out)
 }
 /// Cross-vCPU reuse (chunk 3): places a block for `rip` under `context` from pool entry `e`, running the R7 publish sequence.
@@ -5013,7 +4888,7 @@ fn cntvct_now() -> u64 {
     t
 }
 fn low_cr3_disabled(c: &Control) -> bool {
-    c.low_cr3_off == 1 || c.guards_off != 0 || c.pic_test != 0 || cfg!(feature = "pic-count")
+    c.low_cr3_off == 1 || c.guards_off != 0 || c.pic_test != 0
 }
 /// U6 (docs/restructure/u6-locks.md): this vCPU is in a low-CR3 period ([`area::LowCr3`]: few CR3 loads lately, past
 /// its warm-up, not switched off by `debug.pcid.low_cr3=off`): [`fill_l1`] then enters a user guarded block at its body.
@@ -5546,7 +5421,7 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
     let c = control();
     if c.reuse == REUSE_CHECK
         || (c.pic_test | c.store_test | c.stop_test) != 0
-        || cfg!(any(feature = "pic-count", feature = "dispatch-study", feature = "io-test-hooks"))
+        || cfg!(feature = "io-test-hooks")
     {
         return 0;
     }

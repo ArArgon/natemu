@@ -1647,7 +1647,6 @@ pub fn k1_stats(area: Area) -> K1 {
     if perf.magic == exec::perf::MAGIC {
         k.dispatch_misses = perf.count[exec::perf::MISS as usize];
     }
-    k.pic_transitions = pic_transitions(area);
     // EL0 sampler (`profile` residents, `natemu_abi::sample`): the ring's counters; the samples themselves go to the
     // `--profile` files.
     {
@@ -1692,18 +1691,6 @@ pub fn k1_stats(area: Area) -> K1 {
 fn pcid_study_empty(c: &[u64; natemu_abi::execution::cache::pcid_study::COUNT]) -> bool {
     c.iter().all(|&v| v == 0)
 }
-/// PIC study: a `pic-count` resident's linked transitions by class (same page, cross-page, position-independent into
-/// absolute, absolute into position-independent), counted in four guest-state fields no generated code uses (the
-/// resident's `cache::stub`), then its computed exits (32 bits, wrapping: FEX's flag bytes 28-31, `cache::computed`); zero
-/// from other residents.
-fn pic_transitions(area: Area) -> [u64; 5] {
-    let mut t = [0x0, 0x8, 0x10, 0xb0, 0]
-        .map(|at| u64::from_le_bytes(area.read::<8>(exec::FRAME_OFFSET + at)));
-    t[4] = u64::from(u32::from_le_bytes(
-        area.read::<4>(exec::FRAME_OFFSET + exec::frame::FLAGS as usize + 28),
-    ));
-    t
-}
 /// [`k1_stats`]: a vCPU's TLB, code-cache and system-instruction counters (times in us).
 #[derive(Debug, Default, serde::Serialize)]
 pub struct K1 {
@@ -1738,15 +1725,14 @@ pub struct K1 {
     pool: K1Pool,
     slot_writes: u64,
     kept_resets: u64,
-    /// Dispatch study (`natemu_abi::execution::cache::L1_EVICTED` and the rest; `dispatch-study` resident builds only).
+    /// L1 replacement counters (`natemu_abi::execution::cache::L1_NEW_CONFLICT`; `perf` resident builds only).
     l1_counts: [u64; natemu_abi::execution::cache::L1_COUNTS],
     /// Dispatcher misses entered (the `perf` bucket `miss`'s entry count; 0 from a resident built without `perf`). K1's
     /// L1 programs take it as the difference between two runs of one program at different round counts.
     dispatch_misses: u64,
     systems: K1Systems,
-    /// PIC study counters (`natemu_abi::pic::count`) and linked transitions by class ([`pic_transitions`]).
+    /// PIC study counters (`natemu_abi::pic::count`).
     pic: [u64; natemu_abi::pic::count::COUNTS],
-    pic_transitions: [u64; 5],
     /// Shared-code plan chunk 3: the private tail's counters (`natemu_abi::execution::cache::tail`).
     tail: [u64; natemu_abi::execution::cache::tail::COUNTS],
     /// Page-currency chunk 0 (`page-study` resident builds only: absent when every counter is zero).
@@ -2237,14 +2223,12 @@ impl K1Mapped {
 fn writers_empty(w: &[u64; natemu_abi::writers::count::COUNT]) -> bool {
     w.iter().all(|&n| n == 0)
 }
-/// The frame-keyed plan's counters (docs/work/frame-keyed-plan.md): the frame-keyed table's live entries, templates
-/// found there, of them those the old hint table had lost, and templates not entered (the table at its cap).
+/// The frame-keyed plan's counters (docs/work/frame-keyed-plan.md): templates found in the shared L2 and of them those
+/// the old hint table had lost.
 #[derive(Debug, Default, serde::Serialize)]
 struct K1Fkeys {
-    entries: u64,
     found: u64,
     lost: u64,
-    full: u64,
     /// Step 1b: INVLPG and #PF scans of the L1 fill lists for shared translations' entries, the list slots looked at, the
     /// entries emptied.
     tl1_scans: u64,
@@ -2261,10 +2245,8 @@ struct K1Fkeys {
 }
 impl K1Fkeys {
     fn is_empty(&self) -> bool {
-        self.entries
-            | self.found
+        self.found
             | self.lost
-            | self.full
             | self.tl1_scans
             | self.tl1_scanned
             | self.tl1_emptied
@@ -2559,7 +2541,6 @@ impl K1 {
                 dropped: c.sys_l2_dropped,
             },
             pic: c.pic_counts,
-            pic_transitions: [0; 5],
             tail: c.tails,
             page_study: K1PageStudy::new(&c.page_study),
             pcid_study: c.pcid_study,
@@ -2589,10 +2570,8 @@ impl K1 {
                     .collect(),
             },
             fkeys: K1Fkeys {
-                entries: c.fkey_entries,
                 found: c.fkey_found,
                 lost: c.fkey_lost,
-                full: c.fkey_full,
                 tl1_scans: c.tl1_scans,
                 tl1_scanned: c.tl1_scanned,
                 tl1_emptied: c.tl1_emptied,
@@ -8456,7 +8435,7 @@ mod tests {
             })
             .collect();
         format!(
-            "{{\"cr3_loads\":{},\"global_flushes\":{},\"invlpgs\":{},\"revalidated\":{},\"remapped\":{},\"capacity_flushes\":{},\"killed\":{},\"unvalidated\":{},\"tlb_us\":{},\"invlpg_us\":{},\"page_faults\":{},\"page_fault_us\":{},\"scanned\":{},\"memory_types\":{{{}}},\"uncached\":{{\"steps\":{},\"resident\":{}}},\"l1_switches\":{},\"l1_clears\":{},\"flushes\":{},\"flush_us\":{},\"full\":{:?},\"used\":[{},{}],\"peak\":{:?},\"capacity\":[{},{}],\"reuse\":{{\"copies\":{},\"refused\":{:?},\"checks\":{}}},\"slot_writes\":{},\"kept_resets\":{},\"l1_counts\":{:?},\"dispatch_misses\":0,\"systems\":{{\"kinds\":{{{}}},\"from\":{{{}}},\"chained\":{},\"declined\":{{{}}}}},\"pic\":{:?},\"pic_transitions\":{:?}}}",
+            "{{\"cr3_loads\":{},\"global_flushes\":{},\"invlpgs\":{},\"revalidated\":{},\"remapped\":{},\"capacity_flushes\":{},\"killed\":{},\"unvalidated\":{},\"tlb_us\":{},\"invlpg_us\":{},\"page_faults\":{},\"page_fault_us\":{},\"scanned\":{},\"memory_types\":{{{}}},\"uncached\":{{\"steps\":{},\"resident\":{}}},\"l1_switches\":{},\"l1_clears\":{},\"flushes\":{},\"flush_us\":{},\"full\":{:?},\"used\":[{},{}],\"peak\":{:?},\"capacity\":[{},{}],\"reuse\":{{\"copies\":{},\"refused\":{:?},\"checks\":{}}},\"slot_writes\":{},\"kept_resets\":{},\"l1_counts\":{:?},\"dispatch_misses\":0,\"systems\":{{\"kinds\":{{{}}},\"from\":{{{}}},\"chained\":{},\"declined\":{{{}}}}},\"pic\":{:?}}}",
             c.cr3_loads,
             c.global_flushes,
             c.invlpgs,
@@ -8493,8 +8472,7 @@ mod tests {
             from.join(","),
             c.system_chained,
             declined.join(","),
-            c.pic_counts,
-            pic_transitions(area)
+            c.pic_counts
         )
     }
 
@@ -9496,7 +9474,8 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 68);
+        assert_eq!(exec::MODE, 69);
+        assert!(!exec::mode_accepted(68));
         assert!(!exec::mode_accepted(67));
         assert!(!exec::mode_accepted(66));
         assert!(!exec::mode_accepted(65));
@@ -15650,7 +15629,6 @@ mod tests {
         use super::runtime_cache_s1::{
             PublishOutcome, fits_empty_store_code_in, fits_empty_store_system_in,
             l1_arena_drain_page, l1_arena_push, publish_record_capped, state_acquire,
-            sys_rec_chunks_find,
         };
         use natemu_abi::shared::Table;
         use std::cell::UnsafeCell;
@@ -15736,26 +15714,6 @@ mod tests {
         assert_eq!(head, 0);
         // Guard against SEGMENT_SLOTS eviction: `segment_slot` never collides with valid user entries.
         assert!(cache::segment_slot(cache::SEGMENT_TABLE, cache::SEGMENT_SLOTS[0]));
-
-        // 4) `SYS_REC_CHUNKS` committed-prefix scan ignores unallocated suffix (`count..`).
-        let stride_ids = (cache::store::SYS_RECORD_STRIDE >> 4) as u32;
-        let base_id = (cache::FIRST_RECORD_OFFSET >> 4) as u32;
-        let sys_blocks = vec![
-            test_block(0, u64::MAX, u64::MAX, 0, 0, [0, 0], 0);
-            (base_id + 3 * stride_ids) as usize
-        ];
-        let mut sb0 = test_block(0x5000, 0x1000, u64::MAX, 3, cache::SYSTEM, [1, 0], cache::BLOCK_READY);
-        sb0.owner = 0;
-        let mut sb1_uncommitted = test_block(0x6000, 0x1000, u64::MAX, 3, cache::SYSTEM, [1, 0], cache::BLOCK_READY);
-        sb1_uncommitted.owner = 0;
-        let mut vec_blocks = sys_blocks;
-        vec_blocks[base_id as usize] = sb0;
-        vec_blocks[(base_id + stride_ids) as usize] = sb1_uncommitted;
-        let chunks = [
-            cache::SysRecChunk { chunk_off: cache::FIRST_RECORD_OFFSET as u32, count: 1 },
-        ];
-        assert!(sys_rec_chunks_find(&chunks, |id| &vec_blocks[id as usize], |b| b.rip == 0x5000).is_some());
-        assert!(sys_rec_chunks_find(&chunks, |id| &vec_blocks[id as usize], |b| b.rip == 0x6000).is_none());
 
         // 5) `check_links` in the store: no link is made yet (U3), so every literal exit keeps `SVC_LINK` as admitted.
         let store_1 = cache::store::Layout::new(1, 2 << 20);
