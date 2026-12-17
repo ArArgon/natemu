@@ -109,7 +109,7 @@ in the history; what follows is the code).
   follow the SDM pseudocode order (type 0 does INVLPG's work, 1 and 3 a CR3 load's flush, 2 the global flush). INVPCID in
   the boot-time interpreter (protected mode) is a typed stop: Linux issues it only in 64-bit mode.
 - **Shadow slots** (stage 2; `Space::switch` in `crates/abi/src/shadow.rs`, `execution::tlb_load`). K slots per vCPU
-  (`NATEMU_PCID_SLOTS`, default 8; 1 is the pre-PCID layout), each with a fixed sub-pool of the shadow pool and its own
+  (`debug.pcid.slots`, default 8; 1 is the pre-PCID layout), each with a fixed sub-pool of the shadow pool and its own
   roots; the kept half is shared by every slot. A load with bit 63 and a slot holding the PCID keeps its tables; else
   the PCID's slot starts empty (or a free or least-recently-used one). **One-ASID form:** every switch invalidates the
   vCPU's three ASIDs after its stores, so the Arm TLB never holds a waiting slot and a waiting slot is walked by
@@ -129,12 +129,12 @@ in the history; what follows is the code).
   global filter is merged into the outgoing slot. Taking and clearing each live entry in one pass saves a
   slot listed twice only once. The normal TLB clear handles skipped saves and lists still too large after
   compaction.
-- **Check mode** (`NATEMU_PCID_CHECK=on`, tests only, free when off): at every load that keeps or restores a slot, each
+- **Check mode** (`debug.pcid.check = true`, tests only, free when off): at every load that keeps or restores a slot, each
   guest-RAM shadow and each restored code-TLB entry is compared with a read-only walk of the guest's tables under the
   loaded CR3, and the slot's label must be the loaded PCID; a difference seen twice is stop `pcid_check` (89). It found
   the stage-2 bug in which a load that reset every shadow left the emptied slot labelled with the outgoing PCID (one
   process read another's frames); `Space::reset` now takes the current PCID so the label is correct by construction.
-  Small limits for tests: `NATEMU_PCID_LIST_MAX`, `NATEMU_PCID_SUBPOOL`. Cases: `tests/system` `pcid-*` (and their
+  Small limits for tests: `debug.pcid.list_max`, `debug.pcid.subpool_pages`. Cases: `tests/system` `pcid-*` (and their
   `-check` variants), `tests/io` `io-coverage-pcid-check`, `tests/boot` `boot-startup-pcid-check`.
 - **Not built:** user L1 tables per slot (so `l1_emptied.cr3` stays at about 4 M a boot), the `clear` mark and arena
   items carrying their slot (a saved code TLB is refused after any arena rebuild), and a per-slot kept half for PTI

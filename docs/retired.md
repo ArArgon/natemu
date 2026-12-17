@@ -12,6 +12,7 @@ One line per page, sorted within its section, so that appends from parallel task
 - `docs/superpowers/plans/2026-12-04-ahci-sata-cdrom.md`: AHCI 1.3.1 SATA hard disks and ATAPI CD-ROMs plan; done (in commit 10bdb7b3).
 - `docs/superpowers/plans/2026-12-05-global-tlb-and-frame-sys-perf.md`: O(dirty) global TLB flush and expanded try_frame_sys fast path plan; done (in commit 180848d5).
 - `docs/superpowers/plans/2026-12-05-string-mmio.md`: x86 string MMIO completion implementation plan; done (in commit c0cce4c7).
+- `docs/superpowers/plans/2026-12-12-tier0-only-migration-plan.md`: Step 1 clean EL1 Tier-0-only migration plan; done (in commit 1e920d12).
 - `docs/superpowers/plans/2026-12-13-promotion-foundation.md`: Tier-0 promotion foundation implementation plan; done (in commit 125f2862).
 - `docs/superpowers/specs/2026-09-02-research-reset-design.md`: research reset design of September 2, 2026; done.
 - `docs/superpowers/specs/2026-12-02-docs-cleanup-design.md`: MU docs clean-up design; done (in commit dc047a4c).
@@ -98,6 +99,10 @@ One line per page, sorted within its section, so that appends from parallel task
 - `docs/restructure/u7-scimark.md` — U7 record: SciMark
 - `docs/restructure/u7-small.md` — U7 record: small benchmarks
 - `docs/restructure/vm-map.md` — code map of October 26
+- `docs/work/amx-sme-avx-candidates.md` — AMX/SME/AVX lowering candidate assessment, November 6 (in `1e920d12`)
+- `docs/work/flag-words-plan.md` — parked flag-words reduction plan, November 23 (in `1e920d12`)
+- `docs/work/perf-findings-2026-12.md` — November 30–December 1 performance findings record; superseded (in `1e920d12`)
+- `docs/work/web-perf-directions-2026-12.md` — December 4 web performance directions and Direction-2 execution record; superseded (in `1e920d12`)
 
 ## Memory
 - `docs/research/investigations/INV-01-30.md` — Track01 investigation; conclusions kept in the feasibility charter
@@ -209,6 +214,9 @@ One line per page, sorted within its section, so that appends from parallel task
 - `docs/superpowers/plans/2026-11-18-campaign-onboarding.md` — campaign onboarding plan; done
 - `docs/superpowers/plans/2026-11-18-full-migration.md` — migration of every test to the framework; done
 - `docs/superpowers/specs/2026-11-17-test-framework-design.md` — test framework design; built
+- `docs/work/contracts.md` — October 26 validation contract inventory; superseded (in `1e920d12`)
+- `docs/work/correctness-backlog.md` — November 7 CPU/RAM correctness backlog; superseded (in `1e920d12`)
+- `docs/work/programs.md` — October 26 validation suite program inventory; superseded (in `1e920d12`)
 
 ## Guide
 

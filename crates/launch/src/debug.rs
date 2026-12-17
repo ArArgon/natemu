@@ -93,7 +93,7 @@ fn word<T: FromStr<Err = String>>(text: &str) -> Res<T> {
 
 macro_rules! keys {
     ($( $group:ident . $name:ident : $kind:expr, $default:literal, $help:literal, |$s:ident, $t:ident| $body:expr; )*) => {
-        /// Every debug key (49), by group, in [`Settings`]' order.
+        /// Every debug key (60), by group, in [`Settings`]' order.
         pub const KEYS: &[Key] = &[$(Key {
             group: stringify!($group),
             name: stringify!($name),

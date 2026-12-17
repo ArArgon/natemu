@@ -40,21 +40,14 @@ Every page, one line each. Keep each section sorted; add a page as one line.
 
 ## Work in flight
 Pages not yet confirmed or retired; treat as unreviewed.
-- [work/amx-sme-avx-candidates.md](work/amx-sme-avx-candidates.md): AMX/SME/AVX lowering candidates (uncertain).
-- [work/contracts.md](work/contracts.md): contract inventory (uncertain).
-- [work/correctness-backlog.md](work/correctness-backlog.md): CPU/RAM correctness backlog (uncertain).
-- [work/flag-words-plan.md](work/flag-words-plan.md): parked flag-words design (uncertain).
 - [work/flush-policy-plan.md](work/flush-policy-plan.md): parked flush-policy design (uncertain).
 - [work/frame-keyed-plan.md](work/frame-keyed-plan.md): frame-keyed user code design, not built (uncertain).
 - [work/m2-x87-int64-survey.md](work/m2-x87-int64-survey.md): x87 64-bit integer copy survey, awaiting owner.
 - [work/multiblock-v2-findings-2026-12.md](work/multiblock-v2-findings-2026-12.md): December 2026 Stage 1 hot-page promotion and Stage 2 Variant C experimental findings.
-- [work/perf-findings-2026-12.md](work/perf-findings-2026-12.md): December 2026 performance findings and leads.
-- [work/programs.md](work/programs.md): October program inventory of the validation suite (uncertain).
 - [work/questions.md](work/questions.md): open questions.
 - [work/root-retention-plan.md](work/root-retention-plan.md): parked CR3 root retention plan (no Speedometer gain).
 - [work/shadow-fault-cost.md](work/shadow-fault-cost.md): December 1 shadow fault cost experiment and leads.
 - [work/test-migration-findings.md](work/test-migration-findings.md): open bugs from the test migration.
-- [work/web-perf-directions-2026-12.md](work/web-perf-directions-2026-12.md): December 2026 web performance directions and Direction-2 execution record.
 
 ## Roadmap
 - [roadmap.md](roadmap.md): what comes next.
@@ -65,4 +58,3 @@ Pages not yet confirmed or retired; treat as unreviewed.
 ## Plans and specs
 New work's design specs and implementation plans go in `superpowers/specs/` and `superpowers/plans/` under `docs/` (created with the first one); they are
 retired (listed in retired.md) when the work lands.
-- [superpowers/plans/2026-12-12-tier0-only-migration-plan.md](superpowers/plans/2026-12-12-tier0-only-migration-plan.md): Step 1 clean EL1 Tier-0-only migration plan (no promotion).

@@ -14,6 +14,7 @@ ELSEWHERE = {    # paths that are not pages of this tree
     'docs/restructure/syscall-inline.md': 'an unlanded branch',
     'docs/research/32-bit-execution-cost.md': 'Track01 archive',
     'docs/x.md': 'testkit/tests fixture text',
+    'docs/superpowers/plans': 'created on demand for plans in flight (docs/README.md)',
 }
 IN_FLIGHT = (    # specs and plans of work in flight; they name pages that do not exist yet
 )

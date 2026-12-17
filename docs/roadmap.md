@@ -294,7 +294,7 @@ for any P2 or P3 item that slipped from M1–M3, and the owner can reorder what 
   - **Three-step strategy:**
     1. **Step 1 — Tier-0-only mode (built, opt-in):** synchronous EL1 Tier-0 template compiler (`debug.translation.tier0 = true`, default `false`) alongside the existing synchronous blocking `fexc` path, sharing the unified code store and R1–R7 lifetime, plus `Tier0Stats` (`k1.tier0`).
     2. **Step 2 — Promotion foundation (built, opt-in):** landed behind `debug.translation.promotion = "fexc"` (alongside `"slot"` and `"identical"` controls; default `"off"`, requires `debug.translation.tier0 = true`), covering sampled cross-vCPU selection (500 Hz shared sample bell, 16K 8-way sample table, 1024-slot claim table), synchronous `REQUEST_PROMOTE` via in-process `libfexc.dylib`, `SLOTTED` → `DETACHED` entry-slot handover for absolute and shared PIC entries, `Form::Local` direct-link bypass, and R4/R5 unified-store lifetime under the [five promotion constraints](design/translation.md#promotion-design-constraints) with zero disabled overhead (`off`).
-    3. **Step 3 — Multiblock, async workers, and profile-guided optimization (future work):** evaluate larger multiblock regions, background worker compilation, internal-loop recovery maps, and PGO tuning under the same entry, invalidation, and recovery contract if profiling warrants it.
+    3. **Step 3 — Multiblock, async workers, and profile-guided optimization (single-page multiblock built, opt-in; rest future work):** Stage 1 hot-page promotion (`debug.translation.promotion = "hot-page"`) and Stage 2 single-page Variant C multiblock regions (`debug.translation.multiblock = true`, default `false`; findings in [multiblock-v2-findings-2026-12.md](work/multiblock-v2-findings-2026-12.md)) are built; cross-page regions, background worker compilation, internal-loop recovery maps, and PGO tuning remain future work if profiling warrants them.
   - **Non-regression bar & exit evidence:** Tier-0-off stays within measurement noise of `main` (aspirationally zero cost), and Tier-0 / promotion must not regress warm steady-state workloads. Measured on the Mac mini M4 with `desktop-kde-browser` (boot + Chromium/Firefox first launch), `speedometer-natemu`, and the 1-vCPU standard guest suite, alongside `Tier0Stats` coverage and `stop_index`. (Synchronous compilation is only ~1/5 of busy vCPU time on `desktop-kde-browser` and ~6% on `web-tooling`; shadow paging and inline check / L1i density are separate buckets.)
 - **P3** Audio (if not done in M2).
 - **P2** A 64-bit PCI memory window above RAM (backlog, owner November 24, 2026): today every memory BAR is placed in
@@ -315,7 +315,8 @@ for any P2 or P3 item that slipped from M1–M3, and the owner can reorder what 
   controller from M2 is solid.
 - **P3** Whole-VM save/restore, last and only if cheap; not a priority.
 - **P3** A management interface (control API) if it turns out easy; front ends build on it. Built November 24,
-  2026: JSON-RPC 2.0 over a Unix socket ([control-api.md](guide/control-api.md)); a minimal viewer is the next front end.
+  2026: JSON-RPC 2.0 over a Unix socket ([control-api.md](guide/control-api.md)); a minimal display viewer is built on
+  it (`crates/viewer`, [guide/viewer.md](guide/viewer.md)).
 - **Exit:** the P1 desktop session works and every P2/P3 item is done or explicitly
   deferred.
 

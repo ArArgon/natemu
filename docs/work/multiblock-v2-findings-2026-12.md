@@ -1,8 +1,8 @@
 # Multiblock v2 findings (December 2026): Stage 1 hot-page promotion and Stage 2 Variant C
 
-Status: **experimental findings record** (December 15–17, 2026, branch `multiblock-opt-v2`, HEAD `8341dc6c`, FEX
+Status: **experimental findings record** (December 15–17, 2026, `main` `1e920d12`, FEX
 `03299ee`). Default launch settings remain `debug.translation.tier0 = false`, `debug.translation.promotion = "off"`,
-and `debug.translation.multiblock = "off"`; `docs/dev/benchmarks.md` is unchanged. All Stage 1, Stage 2, Track B1,
+and `debug.translation.multiblock = false`; `docs/dev/benchmarks.md` is unchanged. All Stage 1, Stage 2, Track B1,
 Track A, offline sweep, and Geekbench 7 numbers below are **observed experiments** (run through experimental `hp-*`
 bench cases, offline ELF sweeps, or standalone reference experiments overriding `debug.translation.*`).
 Every table and ratio compares runs on **one machine only** (Mac mini M4, Rented M4, and M2 Max are never mixed).

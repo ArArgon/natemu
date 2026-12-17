@@ -30,7 +30,7 @@ interpreter delivers no exception into the guest: a fault the instruction raises
 and error code), and so are events (interrupts, NMI), TF and breakpoints, device pages, gates and task switches,
 privilege changes, and legacy/PAE paging. The record layout is in `stop::INTERP_FAULT`'s documentation
 (`crates/abi/src/execution.rs`); the host's report (`diag::report`) names the mode, bytes and operation.
-`NATEMU_INTERPRETER=off` (`Control::interpreter_off`) turns the interpreter off so a CPU start-up test can observe the
+`debug.translation.interpreter = false` (`Control::interpreter_off`) turns the interpreter off so a CPU start-up test can observe the
 state at its entry: the vCPU then stops there as the resident did before the interpreter existed.
 
 ## Where the pieces live
