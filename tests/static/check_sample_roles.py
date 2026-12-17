@@ -122,7 +122,7 @@ WANT = {'afp': {}, 'no_afp': {
     'mov [rdi+8],rax; mov [rdi],ecx; jmp':
         'entry split_check*4 fex_mem split_check*3 fex_mem exit_literal*3 split_stub*4 literal',
     'mov rax,[rdi+8]; ret':
-        'entry fex_mem*2 guard_check*2 fex_alu exit_computed*2 stub',
+        'entry fex_mem*2 guard_check*2 fex_alu exit_computed*2 stub literal',
     'call rel32':
         'entry fex_const*2 stack_check*2 fex_mem exit_literal*3 stub',
     'add dword [rdi+8],1; dec rcx; jnz':
@@ -144,14 +144,14 @@ WANT = {'afp': {}, 'no_afp': {
         'entry fex_state fex_mem fex_simd*2 fex_state fex_const*4 fex_simd fex_const*4 fex_simd*13 fex_alu*2 '
         'fex_mem guard_check*2 fex_alu exit_computed*2 stub literal',
     'pop rbx; jmp rax':
-        'entry fex_mem guard_check*2 exit_computed*2 stub',
+        'entry fex_mem load_move guard_check*2 exit_computed*2 stub',
     'cmp al,0x37; sete cl; ret':
         'entry flags fex_const fex_alu flags*2 fex_alu fex_mem guard_check*2 fex_alu exit_computed*2 stub',
     'mov rax,fs:[0x28]; ret':
-        'entry fex_state fex_mem*2 guard_check*2 fex_alu exit_computed*2 stub literal',
+        'entry fex_state fex_mem*2 guard_check*2 fex_alu exit_computed*2 stub',
     'movsd xmm0,[rdi]; mulsd; movsd [rdi],xmm0; ret':
         'entry fex_mem fex_simd split_check*3 fex_mem*2 guard_check*2 fex_alu exit_computed*2 '
-        'split_stub*2 stub literal',
+        'split_stub*2 stub',
     'kernel: rdtsc; ret':
         'entry fex_other*2 fex_const*4 fex_alu*2 fex_const fex_alu*2 fex_const fex_alu*3 fex_const fex_alu*2 '
         'fex_state fex_alu*3 fex_mem guard_check*2 fex_alu exit_computed*2 stub',
@@ -173,10 +173,10 @@ WANT = {'afp': {}, 'no_afp': {
     '32: mov [ebx+8],eax; ret':
         'entry split_check*4 fex_mem*2 guard_check*2 fex_alu exit_computed*2 split_stub*2 stub literal',
     '32: mov eax,[ebx+4]; ret':
-        'entry fex_mem*2 guard_check*2 fex_alu exit_computed*2 stub',
+        'entry fex_mem*2 guard_check*2 fex_alu exit_computed*2 stub literal',
     '32: mov eax,fs:[0x14]; ret (limited FS)':
-        'entry x87_run*2 fex_const segment_check*11 fex_alu*2 fex_mem load_move fex_mem guard_check*2 fex_alu '
-        'exit_computed*2 x87_run*10 stub*2 literal',
+        'entry x87_run*2 fex_const segment_check*11 fex_alu*2 fex_mem*2 guard_check*2 fex_alu '
+        'exit_computed*2 x87_run*10 stub*2',
     '32: fld dword [eax]; faddp; fstp dword [eax]; ret':
         'entry fex_state fex_alu*3 fex_state x87_check*2 fex_mem x87_run*18 fex_simd fex_state*2 fex_alu '
         'fex_state fex_const fex_alu*2 fex_state x87_check*2 fex_alu fex_state fex_simd fex_state fex_alu '

@@ -1482,9 +1482,10 @@ impl<'a> Verifier<'a> {
                     && self.instruction(at - 8).is_some_and(|(h, _)| h == g)
                     && self.branches_into(at - 8, at).next().is_none();
                 // All-ones gather peephole (FEX PR #6011): unconditional 1-word `ldr s|d` with no preceding
-                // `tbz`/`tbnz` and no branch targeting `at`.
+                // branch (`tbz`/`tbnz`/`cbz`/`cbnz`/`b.cond`/`b`) and no branch targeting `at`.
                 let unmasked_ok = at >= ENTRY_OFFSET
-                    && (at < ENTRY_OFFSET + 4 || self.word(at - 4) & 0x7e00_0000 != 0x3600_0000)
+                    && (at < ENTRY_OFFSET + 4
+                        || !matches!(self.insn(at - 4), Some(Insn::Cond(_) | Insn::B(_))))
                     && self.instruction(at).is_some_and(|(h, _)| h == g)
                     && self.branches_into(at.saturating_sub(4), at).next().is_none();
                 if !(ldr_ok && (masked_ok || unmasked_ok)) {
@@ -8964,7 +8965,13 @@ mod tests {
         let e = super::super::admit(&bad_tbz, 0x10000, &src_bytes, u64::MAX, true, false).unwrap_err();
         assert!(e.contains("gather at guest offset 0x4"), "tampered tbz: {e}");
 
-        // Negative tamper 2: corrupt lane 0 `ldr s` immediate offset (`+4`) -> REFUSED!
+        // Negative tamper 2: inject a bogus `cbz w0, +8` right before lane 0 `ldr s` -> REFUSED!
+        let mut bad_cbz = obj.clone();
+        bad_cbz[code_at + at0 - 4..][..4].copy_from_slice(&0x3400_0040u32.to_le_bytes());
+        let e = super::super::admit(&bad_cbz, 0x10000, &src_bytes, u64::MAX, true, false).unwrap_err();
+        assert!(e.contains("gather at guest offset 0x4"), "tampered cbz: {e}");
+
+        // Negative tamper 3: corrupt lane 0 `ldr s` immediate offset (`+4`) -> REFUSED!
         let mut bad_ldr = obj.clone();
         let orig_ldr = u32::from_le_bytes(obj[code_at + at0..][..4].try_into().unwrap());
         bad_ldr[code_at + at0..][..4].copy_from_slice(&(orig_ldr | (1 << 10)).to_le_bytes());

@@ -1,6 +1,6 @@
 # Translation: from x86 bytes to code that runs in the VM
 
-Status: current as of December 17, 2026 (`MODE = 69`, FEX `03299ee`). Written from the code; where an
+Status: current as of December 17, 2026 (`MODE = 69`, FEX `5f7ee31`). Written from the code; where an
 older page says otherwise, the code holds. Numbers live on [the benchmarks page](../dev/benchmarks.md); how a compile's
 cost is measured is in [fexc-compile-cost.md](../dev/fexc-compile-cost.md).
 
@@ -180,15 +180,22 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
 - **Stack checks.** `--push-run` checks page crossing once per run of stack stores on a base known aligned; when it
   fires the instruction runs alone in a step block, and after 16 firings the vCPU's code context changes to code with
   one check per store.
-- **Page-crossing stores.** A store that may cross a page has a split check; the stub may probe (`FexcProbes`) and
-  return to its store; the resident completes split stores from the site record.
+- **Page-crossing stores & direct-to-SRA loads.** A store that may cross a page has a split check; the stub may probe
+  (`FexcProbes`) and return to its store; the resident completes split stores from the site record. Naturally aligned
+  16-byte SSE/AVX stores (`MOVAPS`/`MOVAPD`/`MOVDQA`/`VMOVAPS`/`VMOVAPD`/`VMOVDQA`) and 32-byte aligned AVX stores
+  elide the redundant split check once aligned (16-byte aligned stores still carry `#GP` alignment checks where required).
+  32-, 64-, and 128-bit `OP_LOADMEM`/`OP_LOADMEMTSO` loads write directly into the destination SRA register (`x4..x29`
+  or `v16..v31`) when the load cannot fault after partial destination corruption (verified by the EL0 4 KiB page-crossing
+  fault test `tests/faults/run_fexc_load_sra_fault.py`), and unlocked memory RMWs (`ADD`/`SUB`/`AND`/`OR`/`XOR`/`INC`/
+  `DEC`/`NEG`/`NOT` to memory) commit their store before clobbering guest flags (`FEX 5f7ee31`) while pure-ALU ops
+  preserve `RegToSSA` values across block IR.
 - **REP strings.** With `--bulk`, REP STOS (64-byte `Loop64` `dup v0.2d, xD` + two `stp q0, q0, [x11]` rounds ahead of a
   16-byte `Loop16` tail in 64-bit mode, pinned in `admission/structure.rs:bulk_loop` and bounded in
   `tools/fexc/replay.py:only_bulk_stos`) and REP MOVSB/MOVSQ move the part inside the page(s) in bulk, each store a site
   at an iteration boundary; a step runs one element. When any string instruction (`MOVS`/`STOS`/`LODS`/`CMPS`/`SCAS`,
   with or without `REP*`, single-element or bulk) reaches non-RAM/MMIO, `fexc` tags the site with a `StringCompletion`
   record and the resident completes that iteration cleanly in `execution/strings.rs` ([memory](memory.md)).
-- **Gathers, masked moves, and string compares.** AVX2 gathers run inside a `--bulk` block (64-bit or 32-bit without `0x67`, `FS`, or `GS`), one load per element, and fall back
+- **Gathers, masked moves, and string compares.** AVX2 gathers run inside a `--bulk` block (64-bit or 32-bit without `0x67`, `FS`, or `GS`), one load per element (with an all-ones mask peephole omitting the per-lane `umov`/`tbz` when the mask is provably all-ones, admitted as unconditional `ldr s|d` with no preceding branch), and fall back
   to the resident's transaction (`execution/gather.rs`) at a fault or an unusual page. `VMASKMOVPS/PD` and `VPMASKMOVD/Q`
   likewise run inside `--bulk` blocks and Variant C regions (64-bit or 32-bit without `0x67` or segment overrides): loads
   emit per-element `FexcMaskLoad` (`MASKMOV_ELEMENT`) sites and mask off inactive lanes after the last load, while stores
@@ -437,27 +444,28 @@ untouched when `multiblock = false`.
   the resident sets the 1-word `State::region_request = 1` (keeping `STAGING_VA` host-to-resident write-only, with no
   4 KiB guest memcpy); the host reads the 4 KiB page directly from `Area::ram` at `s.fetch[0]` and falls back cleanly to
   ordinary single-block `fexc` on compiler decline, spill, or unexpected release admission refusal.
-- **Variant C (+ SSE/AVX) CFG compiler (`tools/fexc/fexc.cpp` `DiscoverRegion` & FEX `03299ee`):** discovers
+- **Variant C (+ SSE/AVX) CFG compiler (`tools/fexc/fexc.cpp` `DiscoverRegion` & FEX `5f7ee31`):** discovers
   single-page `[0, 4096)` CFGs (both reducible and irreducible multi-entry loops) within budgets of `<= 16` blocks and
   `<= 128` instructions, requiring at least one closed loop or internal taken edge plus join. `MAX_LINK_POINTS = 4` is
   preserved unchanged by ranking the hottest 4 external literal exits into `svc #LINK` slots (in-cycle non-cut
   fallthrough/taken -> non-cycle non-cut by BFS hop -> `CALL` -> cut; `CALL` exits never merge) and routing any `>4`
   colder external literal exits through `FexcSharedDispatchLabel` (`LoadConstant` + `FexcDispatchExit()`, 0 relocs,
-  0 link slots; `fexc_region_limit_links`). Admits integer, plain non-`LOCK` memory RMWs, and standard
-  SSE/SSE2/SSSE3/SSE4/AVX/AVX2/FMA scalar/vector ops (cutting `x87`, `MMX`, `mmreg`, gathers, `XSAVE`/`XRSTOR`,
-  `LOCK`/memory `XCHG`/`CMPXCHG`/`XADD`, `REP`/strings, helper `DIV`/`IDIV`, `SYSTEM`, CPL-0 inline self-exits,
-  `CALL +0` fallthrough, non-root `EVEX`/`decoder_error` as external exits while declining root `EVEX`, and any host
-  breakpoint/limit/fence on the page). Multiple `RET`/computed exits and `>4` cold literal exits share one
-  `RELOC_DISPATCH_BRANCH` (`b .`) tail word (each exit loads its target RIP into `x0` and branches there). Irreducible
-  multi-entry loops are handled via 3-color DFS from block 0 (fallthroughs ordered before taken edges), marking every
-  DFS backedge target as a canonical `RegionStop` header. Finalized blocks are emitted in hot-trace / fallthrough-chain
-  order (entry first, in-cycle chains contiguous, cold blocks last), with a `loop_core` fallback when cold post-loop
-  tails exceed stop-bound, spill, byte, or exit budgets, and mid-block `RegionStop` splitting across up to 4 lowering
-  passes (`AnalyzeRegionStopBound` weighted DP) when a single block exceeds 256 native words. `FexcCarried` alignment
-  propagation runs forward-only across non-stop forward edges and clears at every `RegionStop` and backward branch
-  (`JIT.cpp`). Every region emits an unconditional `+4` entry `NOP` and a `NOP` at each canonical `RegionStop` header,
-  with `FLAG_ALL` pinned on canonical stops in `RedundantFlagCalculationElimination`, `FoldBranch` forbidden into
-  canonical stops, and `OptimizeParity` iterated to fixed point across the CFG.
+  0 link slots; `fexc_region_limit_links`). Admits integer, plain non-`LOCK` memory RMWs, `CALL [mem]`/`PUSH [mem]`/
+  `POP [mem]`, and standard SSE/SSE2/SSSE3/SSE4/AVX/AVX2/FMA/`VMASKMOV*` scalar/vector ops (cutting `x87`, `MMX`,
+  `mmreg`, gathers, `XSAVE`/`XRSTOR`, `LOCK`/memory `XCHG`/`CMPXCHG`/`XADD`, `REP`/strings, helper `DIV`/`IDIV`,
+  `SYSTEM`, CPL-0 inline self-exits, `CALL +0` fallthrough, non-root `EVEX`/`decoder_error` as external exits while
+  declining root `EVEX`, and any host breakpoint/limit/fence on the page). Multiple `RET`/computed exits and `>4` cold
+  literal exits share one `RELOC_DISPATCH_BRANCH` (`b .`) tail word (each exit loads its target RIP into `x0` and
+  branches there). Irreducible multi-entry loops are handled via 3-color DFS from block 0 (fallthroughs ordered before
+  taken edges), marking every DFS backedge target as a canonical `RegionStop` header. Finalized blocks are emitted in
+  hot-trace / fallthrough-chain order (entry first, in-cycle chains contiguous, cold blocks last), with a `loop_core`
+  fallback when cold post-loop tails exceed stop-bound, spill, byte, or exit budgets, and mid-block `RegionStop`
+  splitting across up to 4 lowering passes (`AnalyzeRegionStopBound` weighted DP) when a single block exceeds 256 native
+  words. `FexcAlignedMask` alignment propagation runs as a monotone fixed point across the CFG (including non-entry
+  `RegionStop`s and loop backedges, intersecting incoming masks at joins in `JIT.cpp`). Every region emits an
+  unconditional `+4` entry `NOP` and a `NOP` at each canonical `RegionStop` header, with `FLAG_ALL` pinned on canonical
+  stops in `RedundantFlagCalculationElimination`, `FoldBranch` forbidden into canonical stops, and `OptimizeParity`
+  iterated to fixed point across the CFG.
 - **Mandatory release admission & debug `iced-x86` cross-check (`crates/host/src/admission.rs`, `structure.rs`):**
   `verify_region()` runs unconditionally in release builds (independent of `--code-shape`) and enforces:
   `0 <= span_lo <= (rip & 4095) < hi <= 4096`, `guest_bytes == hi - span_lo`, `spill_bytes == 0`, `RELOCATABLE == 0`,
@@ -471,9 +479,9 @@ untouched when `multiblock = false`.
   stubs, and computed exits; unified 16-step cycle-safe `walk_trivial_chain` (accepting only pure architectural x86
   NOPs and 64-bit unconditional direct near `jmp`s `0xeb`/`0xe9` without `0x66`) shared by `trivial_chain_reaches`,
   `push_trivial_chain_targets`, and `verify_region_iced` (with a dynamic `vec![false; entries.len()]` visited bitset so
-  `>64` `PcEntry` items at one `native_offset` cannot shift-overflow); and `ProbeBranch`-safe alignment checks
-  (`aligned()` clears alignment masks at `RegionStop`s and actual backward branches `Insn::B | Insn::Cond` without
-  wiping on `Insn::ProbeBranch` return edges or single-block bulk-loop backward fallthroughs). Debug/test builds and
+  `>64` `PcEntry` items at one `native_offset` cannot shift-overflow); and monotone fixed-point alignment proof
+  (`Verifier::aligned()`, intersecting incoming masks across non-entry `RegionStop`s and loop backedges while preserving
+  `ProbeBranch` return edges). Debug/test builds and
   `--code-shape` additionally run an independent `iced-x86` decode over `snapshot[lo..hi]` verifying instruction
   boundaries and CFG edge fidelity.
 - **Resident execution, inclusive span, bounded stops & guards (`crates/runtime/src/cache.rs`, `cache_s1.rs`,
