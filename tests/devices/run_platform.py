@@ -309,9 +309,12 @@ VM_SECONDS = 120
 CMDLINE = 'console=ttyS0 earlyprintk=serial mitigations=off nokaslr'
 PVPANIC_CAPABILITY = '/sys/bus/platform/devices/QEMU0001:00/capability'
 # platform: the SMBIOS identity natemu's tables give (crates/host/src/boot/smbios.rs) and the structure types they hold,
-# each once but type 4 (one per vCPU); with the runner's 2 GiB of RAM one type 17 and one type 19.
-DMI_IDS = {'sys_vendor': 'natemu', 'product_name': 'natemu x86-64', 'bios_vendor': 'natemu'}
+# each once except type 4 (one per vCPU) and type 7 (L1d, L1i, L2 caches from host passthrough); with the runner's 2 GiB
+# of RAM one type 17 and one type 19.
+DMI_FIXED = {'sys_vendor': 'natemu', 'bios_vendor': 'natemu'}
+PRODUCT_RE = re.compile(r'^natemu \([^()]+\)$')
 SMBIOS_TYPES = (0, 1, 3, 16, 17, 19, 32, 127)
+SMBIOS_CACHE_COUNT = 3
 BIOS_DATE = '11/23/2026'
 # platform, PS/2: the stock i8042 driver finds the 8042 through ACPI (PNP0303 and PNP0F13) and the built-in atkbd binds
 # the keyboard on serio0 (translated by the controller); the psmouse module binds the mouse on serio1.
@@ -489,6 +492,13 @@ case_platform() {
   done
   test -d /sys/firmware/dmi/entries || fail "/sys/firmware/dmi/entries missing (no DMI)"
   echo PLATFORM-ENTRIES $(ls /sys/firmware/dmi/entries)
+  model=$(sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo | head -n 1)
+  echo "PLATFORM-CPU-MODEL $model"
+  for c in /sys/devices/system/cpu/cpu0/cache/index*; do
+    test -d "$c" || continue
+    echo "PLATFORM-CACHE level=$(cat "$c/level") type=$(cat "$c/type") size=$(cat "$c/size") line=$(cat "$c/coherency_line_size") shared=$(cat "$c/shared_cpu_list")"
+  done
+  dmesg | grep -i -e 'tsc:' -e 'clocksource' | while read -r line; do echo "PLATFORM-TSC $line"; done
   modprobe psmouse || fail modprobe-psmouse
   n=0
   until grep -q '@MOUSE_PHYS@' /proc/bus/input/devices || test $n -ge 20; do sleep 1; n=$((n + 1)); done
@@ -909,18 +919,30 @@ def judge_platform(run: Run) -> list:
     dmesg = [re.sub(r'^\[[^]]*\] ?', '', l) for l in re.findall(r'^PLATFORM-DMESG (.*)$', run.serial, re.M)]
     if 'SMBIOS 3.0.0 present.' not in dmesg:
         errors.append(f'no "SMBIOS 3.0.0 present." in dmesg (its SMBIOS lines: {[l for l in dmesg if "SMBIOS" in l]})')
-    ids = [l for l in dmesg if l.startswith('DMI: ') and not l.startswith('DMI: Memory')]
-    if len(ids) != 1 or not (ids[0].startswith('DMI: natemu natemu x86-64, BIOS natemu ') and ids[0].endswith(' ' + BIOS_DATE)):
-        errors.append(f'DMI identity line {ids}, expected one "DMI: natemu natemu x86-64, BIOS natemu VERSION {BIOS_DATE}"')
     got = dict(re.findall(r'^PLATFORM-DMI (\w+)=(.*)$', run.serial, re.M))
-    if got != DMI_IDS: errors.append(f'/sys/class/dmi/id {got}, expected {DMI_IDS}')
+    prod = got.get('product_name', '')
+    if {k: got.get(k) for k in DMI_FIXED} != DMI_FIXED or not PRODUCT_RE.fullmatch(prod):
+        errors.append(f'/sys/class/dmi/id {got}, expected {DMI_FIXED} and product_name matching {PRODUCT_RE.pattern!r}')
+    ids = [l for l in dmesg if l.startswith('DMI: ') and not l.startswith('DMI: Memory')]
+    want_prefix = f'DMI: natemu {prod}, BIOS natemu ' if prod else 'DMI: natemu natemu ('
+    if len(ids) != 1 or not (ids[0].startswith(want_prefix) and ids[0].endswith(' ' + BIOS_DATE)):
+        errors.append(f'DMI identity line {ids}, expected one "{want_prefix}VERSION {BIOS_DATE}"')
     entries = re.findall(r'^PLATFORM-ENTRIES(.*)$', run.serial, re.M)
     counts = {}
     for e in (entries[0].split() if entries else []):
         counts[int(e.split('-')[0])] = counts.get(int(e.split('-')[0]), 0) + 1
-    want = dict(sorted(({t: 1 for t in SMBIOS_TYPES} | {4: run.vcpus}).items()))
+    want = dict(sorted(({t: 1 for t in SMBIOS_TYPES} | {4: run.vcpus, 7: SMBIOS_CACHE_COUNT}).items()))
     if dict(sorted(counts.items())) != want:
         errors.append(f'/sys/firmware/dmi/entries by type {dict(sorted(counts.items())) if entries else "not listed"}, expected {want}')
+    models = re.findall(r'^PLATFORM-CPU-MODEL (.*)$', run.serial, re.M)
+    if len(models) != 1 or not models[0].endswith(' (natemu)'):
+        errors.append(f'/proc/cpuinfo model name {models}, expected one ending in " (natemu)"')
+    caches = re.findall(r'^PLATFORM-CACHE level=(\d+) type=(\w+) size=(\S+) line=(\d+) shared=(\S+)$', run.serial, re.M)
+    got_caches = [(lvl, kind) for lvl, kind, _, _, _ in caches]
+    if got_caches != [('1', 'Data'), ('1', 'Instruction'), ('2', 'Unified')]:
+        errors.append(f'sysfs CPU0 caches {caches}, expected L1 Data, L1 Instruction, L2 Unified')
+    elif any(line != '64' for _, _, _, line, _ in caches):
+        errors.append(f'sysfs CPU0 cache line size not 64 B: {caches}')
     errors += judge_ps2(run)
     errors += stopped(run, 'natemu: Power(1)', 0)
     return errors
@@ -1172,14 +1194,18 @@ def self_check():
     assert any('missing' in e for e in judge(bad['guest failure'])), judge(bad['guest failure'])
     assert any('timed out' in e for e in judge(bad['timeout'])), judge(bad['timeout'])
     # platform, at 2 vCPUs: a passing log, then one break of each thing it checks.
-    entries = '0-0 1-0 127-0 16-0 17-0 19-0 3-0 32-0 4-0 4-1'
+    entries = '0-0 1-0 127-0 16-0 17-0 19-0 3-0 32-0 4-0 4-1 7-0 7-1 7-2'
     serial = (f'PLATFORM-BEGIN case=platform cpus=2 kernel={KVER}\n'
               '[    0.000000] PLATFORM-DMESG-NOT-THIS SMBIOS 2.8 present.\n'
               'PLATFORM-DMESG [    0.000000] SMBIOS 3.0.0 present.\n'
-              f'PLATFORM-DMESG [    0.000000] DMI: natemu natemu x86-64, BIOS natemu 0.1.0 {BIOS_DATE}\n'
+              f'PLATFORM-DMESG [    0.000000] DMI: natemu natemu (Mac14,5), BIOS natemu 0.1.0 {BIOS_DATE}\n'
               'PLATFORM-DMESG [    0.012345] DMI: Memory slots populated: 1/1\n'
-              'PLATFORM-DMI sys_vendor=natemu\nPLATFORM-DMI product_name=natemu x86-64\nPLATFORM-DMI bios_vendor=natemu\n'
+              'PLATFORM-DMI sys_vendor=natemu\nPLATFORM-DMI product_name=natemu (Mac14,5)\nPLATFORM-DMI bios_vendor=natemu\n'
               f'PLATFORM-ENTRIES {entries}\n'
+              'PLATFORM-CPU-MODEL Apple M2 Max (natemu)\n'
+              'PLATFORM-CACHE level=1 type=Data size=128K line=64 shared=0\n'
+              'PLATFORM-CACHE level=1 type=Instruction size=192K line=64 shared=0\n'
+              'PLATFORM-CACHE level=2 type=Unified size=16384K line=64 shared=0-1\n'
               'PLATFORM-INPUT I: Bus=0019 Vendor=0000 Product=0001 Version=0000\nPLATFORM-INPUT N: Name="Power Button"\n'
               'PLATFORM-INPUT P: Phys=LNXPWRBN/button/input0\nPLATFORM-INPUT \n'
               'PLATFORM-INPUT I: Bus=0011 Vendor=0001 Product=0001 Version=ab41\n'
@@ -1199,16 +1225,21 @@ def self_check():
     swap = lambda old, new: dataclasses.replace(good, serial=good.serial.replace(old, new))
     platform_bad = {'no SMBIOS line': swap('SMBIOS 3.0.0 present.', 'Booting'),
                     'SMBIOS 3.2.0': swap('SMBIOS 3.0.0', 'SMBIOS 3.2.0'),
-                    'other product': swap('natemu natemu x86-64, BIOS', 'natemu natemu, BIOS'),
+                    'other product': swap('natemu natemu (Mac14,5), BIOS', 'natemu natemu, BIOS'),
+                    'bad product_name': swap('product_name=natemu (Mac14,5)', 'product_name=natemu'),
                     'other date': swap(f'0.1.0 {BIOS_DATE}', '0.1.0 01/01/2026'),
                     'no DMI line': swap('DMI: natemu', 'XMI: natemu'),
                     'sysfs vendor': swap('sys_vendor=natemu', 'sys_vendor=QEMU'),
                     'sysfs missing': swap('PLATFORM-DMI bios_vendor=natemu\n', ''),
                     'one type 4': swap(' 4-1', ''),
+                    'missing type 7': swap(' 7-2', ''),
                     'no type 32': swap(' 32-0', ''),
                     'no type 127': swap('127-0 ', ''),
                     'extra type 11': swap(' 4-0', ' 11-0 4-0'),
                     'no entries': swap(f'PLATFORM-ENTRIES {entries}\n', ''),
+                    'bad cpu model': swap('Apple M2 Max (natemu)', 'Natemu Virtual x86-64 CPU'),
+                    'missing l2 cache': swap('PLATFORM-CACHE level=2 type=Unified size=16384K line=64 shared=0-1\n', ''),
+                    'bad cache line': swap('size=128K line=64', 'size=128K line=128'),
                     'guest failure': swap('PLATFORM-PASS', 'PLATFORM-FAIL /sys/firmware/dmi/entries missing (no DMI)'),
                     'one vCPU': dataclasses.replace(good, vcpus=1),
                     'panic': dataclasses.replace(good, stderr='natemu: Power(4)\n', returncode=2),

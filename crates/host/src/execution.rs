@@ -140,6 +140,12 @@ impl Backing {
     pub fn mapped_regions(&self) -> &cache::MappedRegions {
         mapped_regions(&self.memory)
     }
+    /// Writes the VM-wide host CPU identity overrides into `GLOBAL_VA + cache::HOST_CPU` before any vCPU runs.
+    /// `HostCpu::NONE` (all zeros) leaves the static CPU profile unchanged.
+    pub fn set_host_cpu(&self, host: natemu_abi::cpu::HostCpu) {
+        self.memory
+            .write_record(cache::GLOBAL_OFFSET + cache::HOST_CPU, host);
+    }
     /// The region table as an owned handle (it keeps the backing mapped): for a device that publishes from its handler
     /// (the PCI bus, a test device). A publish made in a vCPU's port or device exit is what the resident's remap trigger
     /// sees (`seq` moved across the exit); one made by any other thread is not.
@@ -9889,7 +9895,8 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 69);
+        assert_eq!(exec::MODE, 70);
+        assert!(!exec::mode_accepted(69));
         assert!(!exec::mode_accepted(68));
         assert!(!exec::mode_accepted(67));
         assert!(!exec::mode_accepted(66));

@@ -426,6 +426,119 @@ pub const fn power_on_msrs(bsp: bool) -> Msrs {
     out
 }
 
+/// Optional host CPU identity overrides passed from host to resident (zero-init = disabled: static profile).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct HostCpu {
+    /// Nonzero when overriding CPUID `0x80000002..=0x80000004` (at most 47 printable ASCII bytes + NUL padding).
+    pub brand: [u8; 48],
+    /// CPUID leaf `0x16` processor base frequency in MHz (`0`: leaf `0x16` absent, `MAX_BASIC_LEAF = 0x15`).
+    pub base_mhz: u32,
+    /// CPUID leaf `0x16` maximum frequency in MHz.
+    pub max_mhz: u32,
+    /// CPUID leaf `0x16` bus (reference) frequency in MHz (e.g. `100`).
+    pub bus_mhz: u32,
+    /// L1 data cache size in KiB (`0`: static profile caches).
+    pub l1d_kib: u32,
+    /// L1 instruction cache size in KiB (`0`: static profile caches).
+    pub l1i_kib: u32,
+    /// L2 unified cache size in KiB (`0`: static profile caches).
+    pub l2_kib: u32,
+    /// L3 unified cache size in KiB (`0`: no L3 when L1/L2 are overridden; L2 is then shared across vCPUs).
+    pub l3_kib: u32,
+    /// Padding to 80 bytes (16-byte size multiple; `HOST_CPU` is 64-byte aligned in `GLOBAL_VA`).
+    pub _pad: u32,
+}
+
+impl Default for HostCpu {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl HostCpu {
+    /// All-zero disabled state: `cpuid_with_host` matches the static profile identically.
+    pub const NONE: Self = Self {
+        brand: [0; 48],
+        base_mhz: 0,
+        max_mhz: 0,
+        bus_mhz: 0,
+        l1d_kib: 0,
+        l1i_kib: 0,
+        l2_kib: 0,
+        l3_kib: 0,
+        _pad: 0,
+    };
+    pub const fn has_brand(&self) -> bool {
+        self.brand[0] != 0
+    }
+    pub const fn has_freq(&self) -> bool {
+        self.base_mhz != 0
+    }
+    pub const fn has_caches(&self) -> bool {
+        self.l1d_kib != 0 && self.l1i_kib != 0 && self.l2_kib != 0
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<HostCpu>() == 80 && core::mem::align_of::<HostCpu>() == 4);
+
+/// Factors `size_kib` KiB of 64-byte cache lines into `(ways, sets)` with `1 <= ways <= 1024`, `sets >= 1`,
+/// `ways * sets * 64 == size_kib * 1024`, and power-of-two `sets` whenever the odd factor of the line count fits in
+/// `1024` (covering non-power-of-two sizes like 192 KiB -> 6 ways × 512 sets, 12 MiB -> 12 ways × 16384 sets).
+pub const fn cache_ways_and_sets(size_kib: u32, target_ways: u32) -> (u32, u32) {
+    let lines = (size_kib as u64) * 16; // 1 KiB / 64 B = 16 lines
+    if lines == 0 {
+        return (1, 1);
+    }
+    let k = lines.trailing_zeros();
+    let odd = lines >> k;
+    if odd <= 1024 {
+        let mut ways = odd;
+        let mut sets = 1u64 << k;
+        let target = if target_ways == 0 { 1 } else { target_ways as u64 };
+        while ways * 2 <= target && ways * 2 <= 1024 && sets > 1 {
+            ways *= 2;
+            sets >>= 1;
+        }
+        while sets > u32::MAX as u64 && ways * 2 <= 1024 {
+            ways *= 2;
+            sets >>= 1;
+        }
+        (ways as u32, sets as u32)
+    } else if lines <= u32::MAX as u64 {
+        (1, lines as u32)
+    } else {
+        (1024, ((lines + 1023) / 1024) as u32)
+    }
+}
+
+/// Encodes `(EBX, ECX)` for CPUID leaf `0x4` with 64-byte lines (`LineSize = 63`, `Partitions = 0`).
+pub const fn encode_cache_leaf4(size_kib: u32, target_ways: u32) -> (u32, u32) {
+    let (ways, sets) = cache_ways_and_sets(size_kib, target_ways);
+    let ebx = ((ways - 1) << 22) | 63;
+    let ecx = sets - 1;
+    (ebx, ecx)
+}
+
+/// Encodes `ECX` for CPUID leaf `0x80000006` (L2 size in KiB, SDM Vol.2A Table 3-17 associativity code, 64-byte line).
+pub const fn encode_l2_ext(size_kib: u32, ways: u32) -> u32 {
+    let assoc = match ways {
+        0 => 0x0,
+        1 => 0x1,
+        2..=3 => 0x2,
+        4..=7 => 0x4,
+        8..=15 => 0x6,
+        16..=31 => 0x8,
+        32..=47 => 0xa,
+        48..=63 => 0xb,
+        64..=95 => 0xc,
+        96..=127 => 0xd,
+        _ => 0xe,
+    };
+    let kib = if size_kib > 0xffff { 0xffff } else { size_kib };
+    (kib << 16) | (assoc << 12) | 64
+}
+
 /// The state CPUID's dynamic fields follow (CPU 16): the vCPU count and number (initial APIC ID = x2APIC ID = vCPU
 /// number), CR4 (OSXSAVE), IA32_APIC_BASE (EN), IA32_MISC_ENABLE (bit 22) and XCR0.
 #[derive(Clone, Copy, Debug)]
@@ -437,11 +550,18 @@ pub struct Dynamic {
     pub misc_enable: u64,
     pub xcr0: u64,
 }
-/// CPUID(EAX = `leaf`, ECX = `sub`) in 64-bit mode: [EAX, EBX, ECX, EDX]. Above the maximum, a basic or extended leaf
-/// returns the highest basic leaf's data; holes and subleaves past the last return zero.
+/// CPUID(EAX = `leaf`, ECX = `sub`) in 64-bit mode with no host overrides: [EAX, EBX, ECX, EDX]. Above the maximum, a
+/// basic or extended leaf returns the highest basic leaf's data; holes and subleaves past the last return zero.
 pub fn cpuid(leaf: u32, sub: u32, d: &Dynamic) -> [u32; 4] {
+    cpuid_with_host(leaf, sub, d, &HostCpu::NONE)
+}
+/// CPUID(EAX = `leaf`, ECX = `sub`) in 64-bit mode with optional host identity overrides (`host`). Leaf `0x15` (TSC /
+/// crystal ratio) and leaf `0x1` `EBX[15:8]` (64-byte CLFLUSH line) are never altered.
+pub fn cpuid_with_host(leaf: u32, sub: u32, d: &Dynamic, host: &HostCpu) -> [u32; 4] {
     let max_basic = if d.misc_enable >> 22 & 1 != 0 {
         profile::MAX_BASIC_LEAF_LIMITED
+    } else if host.has_freq() {
+        profile::MAX_BASIC_LEAF.max(0x16)
     } else {
         profile::MAX_BASIC_LEAF
     };
@@ -451,6 +571,45 @@ pub fn cpuid(leaf: u32, sub: u32, d: &Dynamic) -> [u32; 4] {
         0x8000_0000.. if leaf <= profile::MAX_EXT_LEAF => leaf,
         _ => leaf.min(max_basic),
     };
+    if l == 0x16 && host.has_freq() {
+        return [
+            host.base_mhz & 0xffff,
+            host.max_mhz & 0xffff,
+            host.bus_mhz & 0xffff,
+            0,
+        ];
+    }
+    if host.has_brand() && (0x8000_0002..=0x8000_0004).contains(&l) {
+        let base = ((l - 0x8000_0002) as usize) * 16;
+        let word = |o: usize| {
+            u32::from_le_bytes([
+                host.brand[base + o],
+                host.brand[base + o + 1],
+                host.brand[base + o + 2],
+                host.brand[base + o + 3],
+            ])
+        };
+        return [word(0), word(4), word(8), word(12)];
+    }
+    if host.has_caches() {
+        if l == 4 {
+            let n = d.vcpus as u32;
+            let (kind_level, size_kib, target_ways, shared) = match sub {
+                0 => (0x121, host.l1d_kib, 8, false),
+                1 => (0x122, host.l1i_kib, 8, false),
+                2 => (0x143, host.l2_kib, 16, host.l3_kib == 0),
+                3 if host.l3_kib != 0 => (0x163, host.l3_kib, 16, true),
+                _ => return [0; 4],
+            };
+            let (ebx, ecx) = encode_cache_leaf4(size_kib, target_ways);
+            let eax = kind_level | ((n - 1) << 26) | if shared { (n - 1) << 14 } else { 0 };
+            return [eax, ebx, ecx, 0x1];
+        }
+        if l == 0x8000_0006 {
+            let (ways, _) = cache_ways_and_sets(host.l2_kib, 16);
+            return [0, 0, encode_l2_ext(host.l2_kib, ways), 0];
+        }
+    }
     let find = |s: u32| {
         profile::CPUID
             .iter()
@@ -954,5 +1113,84 @@ mod tests {
         assert_eq!(cpuid(0x4000_0003, 0, &d), [0x0000_0a7e, 0, 0, 0x0008_0100]);
         assert_eq!(cpuid(0x4000_0004, 0, &d), [0x0000_062c, 0x0000_0fff, 0, 0]);
         assert_eq!(cpuid(0x4000_0006, 0, &d), [0; 4]);
+    }
+
+    #[test]
+    fn cpuid_host_overrides_brand_freq_and_caches() {
+        let mut brand = [0u8; 48];
+        let s = b"Apple M2 Max (natemu)";
+        brand[..s.len()].copy_from_slice(s);
+        let host = HostCpu {
+            brand,
+            base_mhz: 3504,
+            max_mhz: 3504,
+            bus_mhz: 100,
+            l1d_kib: 128,
+            l1i_kib: 192,
+            l2_kib: 16384,
+            l3_kib: 0,
+            _pad: 0,
+        };
+        let d = Dynamic {
+            vcpus: 4,
+            vcpu: 1,
+            cr4: 0,
+            apic_base: 0xfee0_0800,
+            misc_enable: 0x1801,
+            xcr0: 1,
+        };
+        // Leaf 0 exposes 0x16 when freq is set; leaf 1 CLFLUSH line stays 64 B (EBX[15:8] = 8); leaf 0x15 untouched.
+        assert_eq!(cpuid_with_host(0, 0, &d, &host)[0], 0x16);
+        assert_eq!((cpuid_with_host(1, 0, &d, &host)[1] >> 8) & 0xff, 8);
+        assert_eq!(cpuid_with_host(0x15, 0, &d, &host), [3, 125, 24_000_000, 0]);
+        assert_eq!(cpuid_with_host(0x16, 0, &d, &host), [3504, 3504, 100, 0]);
+        // Out-of-range leaves clamp to max_basic (0x16).
+        assert_eq!(cpuid_with_host(0x17, 0, &d, &host), [3504, 3504, 100, 0]);
+        assert_eq!(cpuid_with_host(0x8000_0009, 0, &d, &host), [3504, 3504, 100, 0]);
+        // IA32_MISC_ENABLE bit 22 still clamps max_basic to 0x2.
+        let lim = Dynamic { misc_enable: 0x401801, ..d };
+        assert_eq!(cpuid_with_host(0, 0, &lim, &host)[0], 2);
+        assert_eq!(cpuid_with_host(0x16, 0, &lim, &host), cpuid(2, 0, &lim));
+        assert_eq!(cpuid_with_host(4, 0, &lim, &host), cpuid(2, 0, &lim));
+        // Brand string in 0x80000002..=0x80000004.
+        let mut got_brand = [0u8; 48];
+        for k in 0..3u32 {
+            let regs = cpuid_with_host(0x8000_0002 + k, 0, &d, &host);
+            for (j, r) in regs.into_iter().enumerate() {
+                got_brand[(k as usize) * 16 + j * 4..(k as usize) * 16 + (j + 1) * 4]
+                    .copy_from_slice(&r.to_le_bytes());
+            }
+        }
+        assert_eq!(got_brand, brand);
+        // Leaf 4 cache geometry: exact byte sizes, 64 B line size, L2 shared across 4 vCPUs, no L3.
+        for (sub, want_kib, want_type, want_level, want_shared) in [
+            (0, 128u64, 1u32, 1u32, 0u32),
+            (1, 192, 2, 1, 0),
+            (2, 16384, 3, 2, 3),
+        ] {
+            let [eax, ebx, ecx, edx] = cpuid_with_host(4, sub, &d, &host);
+            assert_eq!(eax & 0x1f, want_type);
+            assert_eq!((eax >> 5) & 7, want_level);
+            assert_eq!((eax >> 14) & 0xfff, want_shared);
+            assert_eq!((eax >> 26) & 0x3f, 3);
+            let line = (ebx & 0xfff) + 1;
+            let parts = ((ebx >> 12) & 0x3ff) + 1;
+            let ways = ((ebx >> 22) & 0x3ff) + 1;
+            let sets = ecx as u64 + 1;
+            assert_eq!((line, parts, edx), (64, 1, 1));
+            assert_eq!(ways as u64 * parts as u64 * line as u64 * sets, want_kib * 1024);
+        }
+        assert_eq!(cpuid_with_host(4, 3, &d, &host), [0; 4]);
+        // Leaf 0x80000006: 16384 KiB, 16-way (0x8), 64 B line (0x40).
+        assert_eq!(cpuid_with_host(0x8000_0006, 0, &d, &host), [0, 0, (16384 << 16) | (0x8 << 12) | 64, 0]);
+        // Non-power-of-two cache sizes (e.g., M1 12 MiB L2 = 12288 KiB, 192 KiB L1i).
+        for kib in [32u32, 64, 128, 192, 256, 384, 4096, 12288, 16384, 24576, 32768] {
+            let (ebx, ecx) = encode_cache_leaf4(kib, 16);
+            let line = (ebx & 0xfff) + 1;
+            let ways = ((ebx >> 22) & 0x3ff) + 1;
+            let sets = ecx as u64 + 1;
+            assert_eq!(line, 64);
+            assert_eq!(ways as u64 * 64 * sets, kib as u64 * 1024, "{kib} KiB");
+        }
     }
 }

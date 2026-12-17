@@ -1159,6 +1159,27 @@ fn smbios_key_parses_and_set_turns_it_off() {
     assert!(err(load_old(&["--set", "machine.smbios=maybe"])).contains("--set machine.smbios: bad boolean"));
 }
 
+/// `machine.host_info`: on by default, off from the file or with `--set machine.host_info=false`, and the launch follows.
+#[test]
+fn host_info_key_parses_and_set_turns_it_off() {
+    let _env = lock();
+    let boot = |c: &Config| to_boot(c, "r".into(), Vec::new(), None).unwrap().host_info;
+    let c = load_old(&[]).unwrap();
+    assert!(c.host_info && boot(&c));
+    let c = load_old(&["--set", "machine.host_info=false"]).unwrap();
+    assert!(!c.host_info && !boot(&c));
+    let (_, c) = load_file(&format!("[machine]\nhost_info = false\n{MIN}"), &[]);
+    let c = c.unwrap();
+    assert!(!c.host_info && !boot(&c));
+    let (_, c) = load_file(
+        &format!("[machine]\nhost_info = false\n{MIN}"),
+        &["--set", "machine.host_info=on"],
+    );
+    assert!(c.unwrap().host_info, "--set wins over the file");
+    assert!(err(load_file(&format!("[machine]\nhost_info = \"no\"\n{MIN}"), &[]).1).contains("machine.host_info"));
+    assert!(err(load_old(&["--set", "machine.host_info=maybe"])).contains("--set machine.host_info: bad boolean"));
+}
+
 /// `machine.mailbox`: on by default, off from the file or with `--set machine.mailbox=false`, and the launch follows.
 #[test]
 fn mailbox_key_parses_and_set_turns_it_off() {

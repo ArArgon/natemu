@@ -41,6 +41,7 @@ const BIOS_INFORMATION: u8 = 0;
 const SYSTEM_INFORMATION: u8 = 1;
 const SYSTEM_ENCLOSURE: u8 = 3;
 const PROCESSOR_INFORMATION: u8 = 4;
+const CACHE_INFORMATION: u8 = 7;
 const OEM_STRINGS: u8 = 11;
 const PHYSICAL_MEMORY_ARRAY: u8 = 16;
 const MEMORY_DEVICE: u8 = 17;
@@ -64,6 +65,17 @@ const PROCESSOR_STATUS_ENABLED: u8 = 0x41;
 /// Processor characteristics: bit 1 "Unknown".
 const PROCESSOR_CHARACTERISTICS_UNKNOWN: u16 = 0x02;
 const SPEED_MHZ: u16 = 2000;
+/// Type 7 cache configuration (DSP0134 3.0.0 Table 34): internal, enabled (bit 7), write-back (bits 9:8 = 01), level - 1.
+const CACHE_CONFIG_L1: u16 = 0x0180;
+const CACHE_CONFIG_L2: u16 = 0x0181;
+/// Type 7 SRAM type: bit 5, Synchronous (DSP0134 7.8.1).
+const CACHE_SRAM_SYNCHRONOUS: u16 = 0x0020;
+/// Type 7 error correction type: Unknown (DSP0134 7.8.2).
+const CACHE_ECC_UNKNOWN: u8 = 0x02;
+/// Type 7 system cache types (DSP0134 7.8.3): Instruction, Data, Unified.
+const CACHE_TYPE_INSTRUCTION: u8 = 0x03;
+const CACHE_TYPE_DATA: u8 = 0x04;
+const CACHE_TYPE_UNIFIED: u8 = 0x05;
 /// No cache structure (the L1-L3 cache handles).
 const NO_HANDLE: u16 = 0xFFFF;
 /// "Not provided": no memory error information structure (7.17.4).
@@ -81,9 +93,32 @@ const DIMM_BYTES: u64 = 16 << 30;
 const KIB: u64 = 1 << 10;
 const MIB: u64 = 1 << 20;
 
+/// Optional host hardware identity passed through into SMBIOS types 1, 4 and 7.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SmbiosHost<'a> {
+    /// Host machine model (e.g. `"Mac14,5"`): type 1 product name becomes `"natemu (<model>)"`.
+    pub model: Option<&'a str>,
+    /// Guest-facing CPU brand string (e.g. `"Apple M2 Max (natemu)"`): type 4 processor version.
+    pub brand: Option<&'a str>,
+    /// Host P-core maximum frequency in MHz: type 4 max/current speed.
+    pub max_mhz: Option<u16>,
+    /// Host P-core cache sizes in KiB `(l1d_kib, l1i_kib, l2_kib)`: emits type 7 records linked from type 4.
+    pub caches: Option<(u32, u32, u32)>,
+}
+impl<'a> SmbiosHost<'a> {
+    pub fn from_host_info(info: &'a crate::host_info::HostInfo) -> Self {
+        Self {
+            model: info.model.as_deref(),
+            brand: info.brand.as_deref(),
+            max_mhz: info.max_mhz.filter(|&m| m > 0).map(|m| m.min(u32::from(u16::MAX)) as u16),
+            caches: info.caches(),
+        }
+    }
+}
+
 /// What the tables describe.
 #[derive(Clone, Copy, Debug)]
-pub struct SmbiosInput {
+pub struct SmbiosInput<'a> {
     /// vCPUs: one type 4 structure each.
     pub vcpus: usize,
     /// The CPU profile's CPUID leaf 1 EAX and EDX (`natemu_abi::cpu::cpuid` at the boot processor's start): type 4's ID.
@@ -92,6 +127,8 @@ pub struct SmbiosInput {
     pub layout: Layout,
     /// natemu's version (the crate version): types 0 and 1.
     pub version: &'static str,
+    /// Optional host identity overrides for types 1, 4 and 7 (`None`: deterministic static identity).
+    pub host: Option<SmbiosHost<'a>>,
 }
 
 /// The structure table (for the guest-physical address [`build`] was given) and its entry point.
@@ -244,6 +281,25 @@ struct SmbiosProcessor {
     thread_count2: u16,
 }
 
+/// Cache Information (Type 7), DSP0134 3.0.0 7.8: its 2.1..3.0 length (0x13 bytes; 0x1B extended sizes were added in 3.1).
+#[repr(C, packed)]
+#[derive(Default, Copy, Clone)]
+struct SmbiosCacheInfo {
+    r#type: u8,
+    length: u8,
+    handle: u16,
+    socket_designation: u8,
+    cache_configuration: u16,
+    maximum_cache_size: u16,
+    installed_size: u16,
+    supported_sram_type: u16,
+    current_sram_type: u16,
+    cache_speed: u8,
+    error_correction_type: u8,
+    system_cache_type: u8,
+    associativity: u8,
+}
+
 /// Physical Memory Array (Type 16), 7.17: the 2.7 length (0x17, Extended Maximum Capacity included).
 #[repr(C, packed)]
 #[derive(Default, Copy, Clone)]
@@ -338,6 +394,8 @@ unsafe impl ByteValued for SmbiosChassis {}
 // SAFETY: data structure only contain a series of integers
 unsafe impl ByteValued for SmbiosProcessor {}
 // SAFETY: data structure only contain a series of integers
+unsafe impl ByteValued for SmbiosCacheInfo {}
+// SAFETY: data structure only contain a series of integers
 unsafe impl ByteValued for SmbiosMemoryArray {}
 // SAFETY: data structure only contain a series of integers
 unsafe impl ByteValued for SmbiosMemoryDevice {}
@@ -353,6 +411,7 @@ const _: () = assert!(
         && size_of::<SmbiosSysInfo>() == 0x1b
         && size_of::<SmbiosChassis>() == 0x15
         && size_of::<SmbiosProcessor>() == 0x30
+        && size_of::<SmbiosCacheInfo>() == 0x13
         && size_of::<SmbiosMemoryArray>() == 0x17
         && size_of::<SmbiosMemoryDevice>() == 0x28
         && size_of::<SmbiosMappedAddress>() == 0x1f
@@ -425,12 +484,44 @@ fn write_type11_oem_strings(w: &mut Writer, handle: &mut u16, oem_strings: &[&st
     w.structure(smbios_oemstrings, oem_strings);
 }
 
+/// Encodes a cache size in KiB for SMBIOS 3.0 Type 7 (DSP0134 7.8: bit 15 = 0 for 1K granularity, bit 15 = 1 for 64K).
+fn encode_cache_size(kib: u32) -> u16 {
+    if kib <= 0x7FFF {
+        kib as u16
+    } else {
+        0x8000 | ((kib / 64).min(0x7FFF) as u16)
+    }
+}
+
+/// Maps cache associativity ways to DSP0134 7.8.4's byte code.
+fn cache_associativity(ways: u32) -> u8 {
+    match ways {
+        1 => 0x03,  // Direct Mapped
+        2 => 0x04,  // 2-way
+        4 => 0x05,  // 4-way
+        8 => 0x07,  // 8-way
+        16 => 0x08, // 16-way
+        12 => 0x09, // 12-way
+        24 => 0x0a, // 24-way
+        32 => 0x0b, // 32-way
+        48 => 0x0c, // 48-way
+        64 => 0x0d, // 64-way
+        20 => 0x0e, // 20-way
+        _ => 0x01,  // Other
+    }
+}
+
 /// The tables of a direct boot with `vcpus` processors over `layout`, after the ACPI tables `acpi` (16-byte aligned, as
 /// both load paths place them: `linux::Boot::prepare` and the test driver's load-only dump). Type 4's processor ID is the
 /// CPU profile's CPUID leaf 1 EAX and EDX as the boot processor reads them at its start (`natemu_abi::cpu::cpuid` with the
 /// virtual firmware's MSRs, `cpu::reset_msrs`: the local APIC enabled; CR4 and XCR0 at their start values).
-pub fn for_board(vcpus: usize, layout: Layout, acpi: &super::acpi::Tables) -> Smbios {
-    build(&board_input(vcpus, layout), acpi.end().next_multiple_of(16))
+pub fn for_board(
+    vcpus: usize,
+    layout: Layout,
+    acpi: &super::acpi::Tables,
+    host: Option<&crate::host_info::HostInfo>,
+) -> Smbios {
+    build(&board_input(vcpus, layout, host), acpi.end().next_multiple_of(16))
 }
 
 /// The tables of a firmware boot (OVMF plan P6), served through fw_cfg (`etc/smbios/smbios-tables` and
@@ -438,12 +529,20 @@ pub fn for_board(vcpus: usize, layout: Layout, acpi: &super::acpi::Tables) -> Sm
 /// firmware describes itself (OVMF's `SmbiosPlatformDxe` adds its own BIOS information, vendor and version
 /// from its build, when the table has none), and with handles from 1 as always. The entry point's table address is 0: OVMF reads only its anchor string,
 /// version and maximum size (`DetectSmbiosVersion`) and publishes its own entry point.
-pub fn for_firmware(vcpus: usize, layout: Layout) -> Smbios {
-    build_with(&board_input(vcpus, layout), 0, false)
+pub fn for_firmware(
+    vcpus: usize,
+    layout: Layout,
+    host: Option<&crate::host_info::HostInfo>,
+) -> Smbios {
+    build_with(&board_input(vcpus, layout, host), 0, false)
 }
 
 /// [`for_board`]'s input: type 4's processor ID as the boot processor reads it at its start.
-fn board_input(vcpus: usize, layout: Layout) -> SmbiosInput {
+fn board_input<'a>(
+    vcpus: usize,
+    layout: Layout,
+    host: Option<&'a crate::host_info::HostInfo>,
+) -> SmbiosInput<'a> {
     use natemu_abi::cpu;
     let msrs = cpu::reset_msrs(true);
     let d = cpu::Dynamic {
@@ -455,18 +554,24 @@ fn board_input(vcpus: usize, layout: Layout) -> SmbiosInput {
         xcr0: natemu_abi::cpu_profile::XCR0_RESET,
     };
     let [eax, _, _, edx] = cpu::cpuid(1, 0, &d);
-    SmbiosInput { vcpus, cpuid_1: (eax, edx), layout, version: env!("CARGO_PKG_VERSION") }
+    SmbiosInput {
+        vcpus,
+        cpuid_1: (eax, edx),
+        layout,
+        version: env!("CARGO_PKG_VERSION"),
+        host: host.map(SmbiosHost::from_host_info),
+    }
 }
 
 /// The SMBIOS 3.0 structure table for `input`, to lie at guest-physical `table_at`, and its entry point (DSP0134 5.2.2:
 /// anchor `_SM3_`, length 18H, version 3.0.0, entry point revision 1, the table's maximum size and address, checksummed
 /// to zero).
-pub fn build(input: &SmbiosInput, table_at: u64) -> Smbios {
+pub fn build(input: &SmbiosInput<'_>, table_at: u64) -> Smbios {
     build_with(input, table_at, true)
 }
 
 /// [`build`], with type 0 (BIOS information) only if `bios`.
-fn build_with(input: &SmbiosInput, table_at: u64, bios: bool) -> Smbios {
+fn build_with(input: &SmbiosInput<'_>, table_at: u64, bios: bool) -> Smbios {
     let mut w = Writer(Vec::new());
     let mut handle = 0u16;
     let ram = input.layout.low_end + input.layout.high;
@@ -491,7 +596,13 @@ fn build_with(input: &SmbiosInput, table_at: u64, bios: bool) -> Smbios {
 
     {
         handle += 1;
-        let (manufacturer, product, version, family) = ("natemu", "natemu x86-64", input.version, "natemu");
+        let product_owned = input
+            .host
+            .and_then(|h| h.model)
+            .filter(|m| !m.is_empty())
+            .map(|m| format!("natemu ({m})"));
+        let product = product_owned.as_deref().unwrap_or("natemu x86-64");
+        let (manufacturer, version, family) = ("natemu", input.version, "natemu");
         let mut next = 1u8;
         let sys = SmbiosSysInfo {
             r#type: SYSTEM_INFORMATION,
@@ -532,6 +643,44 @@ fn build_with(input: &SmbiosInput, table_at: u64, bios: bool) -> Smbios {
         w.structure(ch, &["natemu"]);
     }
 
+    let (l1_cache, l2_cache) = if let Some((l1d_kib, l1i_kib, l2_kib)) = input.host.and_then(|h| h.caches) {
+        let mut emit_cache = |label: &str, config: u16, kib: u32, cache_type: u8, target_ways: u32| -> u16 {
+            handle += 1;
+            let (ways, _) = natemu_abi::cpu::cache_ways_and_sets(kib, target_ways);
+            let encoded_size = encode_cache_size(kib);
+            let mut next = 1u8;
+            let c = SmbiosCacheInfo {
+                r#type: CACHE_INFORMATION,
+                length: size_of::<SmbiosCacheInfo>() as u8,
+                handle,
+                socket_designation: alloc_index(&mut next, true),
+                cache_configuration: config,
+                maximum_cache_size: encoded_size,
+                installed_size: encoded_size,
+                supported_sram_type: CACHE_SRAM_SYNCHRONOUS,
+                current_sram_type: CACHE_SRAM_SYNCHRONOUS,
+                cache_speed: 0,
+                error_correction_type: CACHE_ECC_UNKNOWN,
+                system_cache_type: cache_type,
+                associativity: cache_associativity(ways),
+            };
+            w.structure(c, &[label]);
+            handle
+        };
+        let l1d = emit_cache("L1 Data Cache", CACHE_CONFIG_L1, l1d_kib, CACHE_TYPE_DATA, 8);
+        let _l1i = emit_cache("L1 Instruction Cache", CACHE_CONFIG_L1, l1i_kib, CACHE_TYPE_INSTRUCTION, 8);
+        let l2 = emit_cache("L2 Cache", CACHE_CONFIG_L2, l2_kib, CACHE_TYPE_UNIFIED, 16);
+        (l1d, l2)
+    } else {
+        (NO_HANDLE, NO_HANDLE)
+    };
+
+    let brand = input.host.and_then(|h| h.brand).filter(|b| !b.is_empty());
+    let speed_mhz = input
+        .host
+        .and_then(|h| h.max_mhz)
+        .filter(|&m| m > 0)
+        .unwrap_or(SPEED_MHZ);
     for n in 0..input.vcpus {
         handle += 1;
         let socket = format!("CPU {n}");
@@ -545,12 +694,13 @@ fn build_with(input: &SmbiosInput, table_at: u64, bios: bool) -> Smbios {
             family: PROCESSOR_FAMILY_OTHER,
             manufacturer: alloc_index(&mut next, true),
             processor_id: [input.cpuid_1.0, input.cpuid_1.1],
-            max_speed: SPEED_MHZ,
-            current_speed: SPEED_MHZ,
+            version: alloc_index(&mut next, brand.is_some()),
+            max_speed: speed_mhz,
+            current_speed: speed_mhz,
             status: PROCESSOR_STATUS_ENABLED,
             upgrade: PROCESSOR_UPGRADE_OTHER,
-            l1_cache: NO_HANDLE,
-            l2_cache: NO_HANDLE,
+            l1_cache,
+            l2_cache,
             l3_cache: NO_HANDLE,
             core_count: 1,
             core_enabled: 1,
@@ -562,7 +712,11 @@ fn build_with(input: &SmbiosInput, table_at: u64, bios: bool) -> Smbios {
             thread_count2: 1,
             ..Default::default()
         };
-        w.structure(cpu, &[&socket, "natemu"]);
+        if let Some(b) = brand {
+            w.structure(cpu, &[&socket, "natemu", b]);
+        } else {
+            w.structure(cpu, &[&socket, "natemu"]);
+        }
     }
 
     handle += 1;
@@ -691,7 +845,7 @@ mod tests {
 
     const AT: u64 = 0x60_8000;
 
-    fn input(vcpus: usize, ram: u64) -> SmbiosInput {
+    fn input(vcpus: usize, ram: u64) -> SmbiosInput<'static> {
         SmbiosInput {
             vcpus,
             cpuid_1: (0x0009_06a3, 0x178b_fbff),
@@ -701,6 +855,7 @@ mod tests {
                 pci: false,
             },
             version: "0.1.0",
+            host: None,
         }
     }
     fn u16_at(b: &[u8], o: usize) -> u16 {
@@ -763,7 +918,7 @@ mod tests {
     fn firmware_tables_leave_type_0_to_the_firmware() {
         for (vcpus, ram) in [(1, 256 << 20), (4, 3 << 30), (8, 6 << 30)] {
             let layout = input(vcpus, ram).layout;
-            let s = for_firmware(vcpus, layout);
+            let s = for_firmware(vcpus, layout, None);
             let e = &s.entry;
             assert_eq!((e.len(), &e[0..5], e[7]), (24, &b"_SM3_"[..], 3));
             assert_eq!(u32_at(e, 12) as usize, s.table.len());
@@ -773,7 +928,7 @@ mod tests {
             assert_eq!(fw.last().unwrap().kind, END_OF_TABLE);
             let handles: std::collections::BTreeSet<u16> = fw.iter().map(|t| u16_at(&t.formatted, 2)).collect();
             assert_eq!(handles.len(), fw.len());
-            let kernel = parse(&build(&board_input(vcpus, layout), AT).table);
+            let kernel = parse(&build(&board_input(vcpus, layout, None), AT).table);
             assert_eq!(kernel[0].kind, BIOS_INFORMATION);
             assert_eq!(kernel.len(), fw.len() + 1);
             // Handles move down by one; types 17 and 19 name the memory array (type 16) by its handle.
@@ -956,5 +1111,66 @@ mod tests {
         assert!(at >= ACPI_NVS.0 && at + s.table.len() as u64 <= ACPI_NVS.1, "{at:#x} + {:#x}", s.table.len());
         assert_eq!(parse(&s.table).iter().filter(|x| x.kind == PROCESSOR_INFORMATION).count(), 64);
         assert_eq!(s.table_at(), at);
+    }
+
+    #[test]
+    fn host_info_populates_type1_type4_and_type7_caches() {
+        let host = SmbiosHost {
+            model: Some("Mac14,5"),
+            brand: Some("Apple M2 Max (natemu)"),
+            max_mhz: Some(3504),
+            caches: Some((128, 192, 16384)),
+        };
+        let mut inp = input(2, 2 << 30);
+        inp.host = Some(host);
+        let s = build(&inp, AT);
+        let all = parse(&s.table);
+        let kinds: Vec<u8> = all.iter().map(|x| x.kind).collect();
+        assert_eq!(kinds, [0, 1, 3, 7, 7, 7, 4, 4, 16, 17, 19, 32, 127]);
+
+        // Type 1: product_name carries host model.
+        let t1 = &all[1];
+        assert_eq!(t1.string(t1.formatted[5]), Some("natemu (Mac14,5)"));
+
+        // Type 7: L1d (128 KiB), L1i (192 KiB), L2 (16384 KiB), each 0x13 bytes.
+        let caches: Vec<&Structure> = all.iter().filter(|x| x.kind == CACHE_INFORMATION).collect();
+        assert_eq!(caches.len(), 3);
+        let l1d_handle = u16_at(&caches[0].formatted, 2);
+        let l2_handle = u16_at(&caches[2].formatted, 2);
+        for (c, want_label, want_cfg, want_size, want_type) in [
+            (caches[0], "L1 Data Cache", CACHE_CONFIG_L1, 128u16, CACHE_TYPE_DATA),
+            (caches[1], "L1 Instruction Cache", CACHE_CONFIG_L1, 192, CACHE_TYPE_INSTRUCTION),
+            (caches[2], "L2 Cache", CACHE_CONFIG_L2, 16384, CACHE_TYPE_UNIFIED),
+        ] {
+            let f = &c.formatted;
+            assert_eq!(f[1], 0x13, "SMBIOS 3.0 Type 7 length");
+            assert_eq!(c.string(f[4]), Some(want_label));
+            assert_eq!(u16_at(f, 5), want_cfg);
+            assert_eq!(u16_at(f, 7), want_size);
+            assert_eq!(u16_at(f, 9), want_size);
+            assert_eq!(f[0x11], want_type);
+        }
+
+        // Type 4: brand version, host max speed, linked L1/L2 cache handles.
+        let cpus: Vec<&Structure> = all.iter().filter(|x| x.kind == PROCESSOR_INFORMATION).collect();
+        assert_eq!(cpus.len(), 2);
+        for c in cpus {
+            let f = &c.formatted;
+            assert_eq!(c.string(f[0x10]), Some("Apple M2 Max (natemu)"));
+            assert_eq!((u16_at(f, 0x14), u16_at(f, 0x16)), (3504, 3504));
+            assert_eq!((u16_at(f, 0x1a), u16_at(f, 0x1c), u16_at(f, 0x1e)), (l1d_handle, l2_handle, NO_HANDLE));
+        }
+
+        // 64K granularity encoding for caches >= 32 MiB (e.g., 48 MiB = 49152 KiB -> 0x8000 | 768).
+        assert_eq!(encode_cache_size(49152), 0x8000 | 768);
+        assert_eq!(encode_cache_size(16384), 16384);
+
+        // 64 vCPUs with host info still fits inside ACPI_NVS.
+        let tables = acpi::build_tables(64, ACPI_NVS.0, &[], None, true, acpi::Board { pvpanic: true, ps2: true });
+        let at = tables.end().next_multiple_of(16);
+        let mut big = input(64, exec::MAX_GUEST_RAM_BYTES as u64);
+        big.host = Some(host);
+        let big_s = build(&big, at);
+        assert!(at + big_s.table.len() as u64 <= ACPI_NVS.1);
     }
 }

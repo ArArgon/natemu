@@ -23,6 +23,7 @@ pub mod display;
 mod disk;
 pub mod execution;
 pub mod fw_cfg;
+pub mod host_info;
 mod interp;
 mod ioapic;
 pub mod irq;

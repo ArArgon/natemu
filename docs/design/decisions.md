@@ -246,9 +246,9 @@ Each one is known and kept; the code or test named pins it. The floating-point l
 Source: `tools/models/cpu_profile.json` (generated into `crates/abi/src/cpu_profile.rs`); the guest features a host gets
 come from the feature table in `crates/host/src/admission.rs` (`FEATURES`, each with its Arm needs and `floor` flag).
 
-- **Identity:** GenuineIntel, family 6 model 0x3c stepping 3 (Haswell-class), brand "Natemu Virtual x86-64 CPU",
-  hypervisor leaf "Microsoft Hv"; 40-bit physical and 48-bit linear addresses; TSC 1 GHz (crystal 24 MHz).
-- **CPUID leaves:** 0x0-0x2, 0x4 (caches), 0x6, 0x7.0, 0xB, 0xD.0-2, 0x15, 0x40000000-0x40000005 (`Microsoft Hv`,
+- **Identity:** GenuineIntel, family 6 model 0x3c stepping 3 (Haswell-class), brand "Natemu Virtual x86-64 CPU" (with `machine.host_info` on, default in the `natemu` CLI: `"<host brand> (natemu)"`, CPUID leaf `0x16` P-core MHz, leaf `0x4`/`0x80000006` P-core cache sizes at 64-byte lines, and SMBIOS types 1/4/7 host model/brand/MHz/caches),
+  hypervisor leaf "Microsoft Hv"; 40-bit physical and 48-bit linear addresses; TSC 1 GHz (crystal 24 MHz, leaf `0x15` always unchanged).
+- **CPUID leaves:** 0x0-0x2, 0x4 (caches), 0x6, 0x7.0, 0xB, 0xD.0-2, 0x15 (and 0x16 when `machine.host_info` provides host frequency), 0x40000000-0x40000005 (`Microsoft Hv`,
   interface `Hv#1`: `0x40000003` EAX `0xa7e` / EDX `0x80100`, `0x40000004` EAX `0x62c` / EBX `0xfff`, up to 64
   vCPUs), 0x80000000-0x80000008. Leaves 0x40000006-0x4fffffff return zero; above basic/extended maxima, a leaf
   returns the highest basic leaf's data. Leaf 7 adds SHA, ADX, CLFLUSHOPT, CLWB, SMEP, UMIP to the Haswell set;

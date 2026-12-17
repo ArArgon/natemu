@@ -62,6 +62,13 @@ use natemu_abi::{
     tiny,
 };
 
+#[inline(always)]
+fn host_cpu() -> &'static cpu::HostCpu {
+    // SAFETY: `GLOBAL_VA + area::HOST_CPU` is 64-byte aligned, mapped EL1 RW inside `GLOBAL_VA`,
+    // and written once by the host before any vCPU runs (read-only during execution).
+    unsafe { &*((area::GLOBAL_VA + area::HOST_CPU as u64) as *const cpu::HostCpu) }
+}
+
 unsafe extern "C" {
     fn enter_allocated(frame: *const NativeFrame, pc: u64, spsr: u64, alignment: u64) -> !;
     fn resume_exception(frame: *const NativeFrame, pc: u64, spsr: u64, alignment: u64) -> !;
@@ -1736,7 +1743,7 @@ unsafe fn try_frame_sys(
                     misc_enable: msr_get(cpu::msr(cpu::MSR_MISC_ENABLE).unwrap()),
                     xcr0: s.cpu.xcr0,
                 };
-                let [eax, ebx, ecx, edx] = cpu::cpuid(eax_in, ecx_in, &d);
+                let [eax, ebx, ecx, edx] = cpu::cpuid_with_host(eax_in, ecx_in, &d, host_cpu());
                 for (r, v) in [0, 3, 1, 2].into_iter().zip([eax, ebx, ecx, edx]) {
                     unsafe { (*frame_ptr).x[SRA[r] as usize] = u64::from(v) };
                 }
@@ -7644,7 +7651,7 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
                 misc_enable: msr_get(slot(cpu::MSR_MISC_ENABLE)),
                 xcr0: c.xcr0,
             };
-            let [eax, ebx, ecx, edx] = cpu::cpuid(gpr(0) as u32, gpr(1) as u32, &d);
+            let [eax, ebx, ecx, edx] = cpu::cpuid_with_host(gpr(0) as u32, gpr(1) as u32, &d, host_cpu());
             [0, 3, 1, 2]
                 .into_iter()
                 .zip([eax, ebx, ecx, edx])

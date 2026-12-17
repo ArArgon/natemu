@@ -636,6 +636,11 @@ pub struct Boot {
     /// host input handle is [`Prepared::ps2`]. Without it port 64H is `pm`'s reset-only register. Default
     /// off (the `natemu` CLI turns it on, `machine.ps2`).
     pub ps2: bool,
+    /// Pass host CPU brand, P-core frequency (CPUID `0x16` + SMBIOS type 4), P-core cache sizes (CPUID `0x4`,
+    /// `0x80000006` + SMBIOS type 7) and machine model (SMBIOS type 1) into the guest ([`crate::host_info`]).
+    /// Leaf `0x15` (1 GHz TSC) and 64-byte cache-line size are never changed. Default off (the `natemu` CLI turns it
+    /// on, `machine.host_info`).
+    pub host_info: bool,
     /// The display (`[display] device = "bochs"`, [`crate::display`]): QEMU's `bochs-display` as function 0 of the lowest
     /// PCI slot still free (after the test functions), no INTx line; BAR0 its framebuffer of `vram_mib` MiB of mapped
     /// device memory, the EDID's preferred mode `width` x `height` ([`crate::display::Spec::check`] refuses others). It
@@ -698,6 +703,7 @@ impl Boot {
             pvpanic: false,
             smbios: false,
             ps2: false,
+            host_info: false,
             display: None,
             profile: None,
             firmware: None,
@@ -817,6 +823,10 @@ impl Boot {
             self.shared_code_mib,
             self.debug.clone(),
         )?;
+        let host = self.host_info.then(crate::host_info::host_info);
+        if let Some(info) = host {
+            backing.set_host_cpu(info.to_abi());
+        }
         let plan = plan_tables_with(
             self.vcpus,
             self.rsdp,
@@ -827,7 +837,7 @@ impl Boot {
         )?;
         let (layout, tables, io_window) = (plan.layout, plan.tables, plan.io_window);
         let smbios = (self.smbios && !boot::is_multiboot(&self.kernel))
-            .then(|| boot::smbios::for_board(self.vcpus, layout, &tables));
+            .then(|| boot::smbios::for_board(self.vcpus, layout, &tables, host));
         let inputs = Inputs {
             image: &self.kernel,
             cmdline: &self.cmdline,
@@ -915,6 +925,9 @@ impl Boot {
             self.shared_code_mib,
             self.debug.clone(),
         )?;
+        if self.host_info {
+            backing.set_host_cpu(crate::host_info::host_info().to_abi());
+        }
         let loaded = boot::firmware::loaded(&firmware);
         let lost = self.lost_ticks;
         for v in 0..self.vcpus {
@@ -1001,7 +1014,8 @@ impl Boot {
             let tables = boot::acpi::build_firmware(self.vcpus, Some(root), acpi_board);
             fw.add_acpi(&tables)?;
             if self.smbios {
-                fw.add_smbios(&boot::smbios::for_firmware(self.vcpus, layout))?;
+                let host = self.host_info.then(crate::host_info::host_info);
+                fw.add_smbios(&boot::smbios::for_firmware(self.vcpus, layout, host))?;
             }
             fw.install(&mut devices)?;
         }

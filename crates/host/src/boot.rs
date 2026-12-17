@@ -1188,7 +1188,7 @@ pub(crate) mod tests {
         use LoadError::BadTables;
         let ok = image(0x1000);
         let tables = acpi::build(2, ACPI_NVS.0);
-        let input = smbios::SmbiosInput { vcpus: 2, cpuid_1: (1, 2), layout: SMALL, version: "0" };
+        let input = smbios::SmbiosInput { vcpus: 2, cpuid_1: (1, 2), layout: SMALL, version: "0", host: None };
         let table = smbios::build(&input, tables.end().next_multiple_of(16));
         let load_with = |t: Option<&smbios::Smbios>| {
             let (v, r) = ram(SMALL.low_end);

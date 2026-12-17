@@ -70,7 +70,8 @@ use crate::{
 /// `State::region_request`, `NFXOBJ` v6 `RegionStop`).
 /// 69: Removed dead `pic-count` and `dispatch-study` features, `PIC_FRAMES` lookup area, and dead `Control` fields
 /// (`computed_stubs`, `tl1_walked`, `fkey_entries`, `fkey_full`, `slot_rebinds`, and `pic::count::MISS_*`).
-pub const MODE: u64 = 69;
+/// 70: Partition-wide host CPU identity overrides (`cache::HOST_CPU`, [`crate::cpu::HostCpu`]) in `GLOBAL_VA`.
+pub const MODE: u64 = 70;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -1911,6 +1912,9 @@ pub mod cache {
     }
 
     const _: () = assert!(HV_MSRS + core::mem::size_of::<HvGlobal>() <= CODE_PAGES && HV_MSRS % 64 == 0);
+    /// Partition-wide host CPU identity overrides (`crate::cpu::HostCpu`), written once by the host before vCPUs start.
+    pub const HOST_CPU: usize = (HV_MSRS + core::mem::size_of::<HvGlobal>()).next_multiple_of(64);
+    const _: () = assert!(HOST_CPU + core::mem::size_of::<crate::cpu::HostCpu>() <= CODE_PAGES && HOST_CPU % 64 == 0);
     /// One region as [`MappedRegions::read`] gives it: its guest-physical `base` and `len` (bytes), the resident's alias
     /// of its first byte (`alias`, at [`super::MAPPED_VA`] or above) and whether it decodes (`enabled` nonzero).
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -9795,7 +9799,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 69);
+        assert_eq!(MODE, 70);
         assert_eq!(cache::REGION, 1 << 29);
         assert_eq!(core::mem::offset_of!(cache::Block, span_lo), core::mem::offset_of!(cache::Block, spec) + 4);
         assert_eq!(core::mem::offset_of!(cache::Block, region_stops), core::mem::offset_of!(cache::Block, spec) + 6);
@@ -9850,6 +9854,8 @@ mod tests {
         assert!(cache::MAPPED + core::mem::size_of::<cache::MappedRegions>() <= cache::CODE_PAGES);
         assert!(cache::HV_MSRS + core::mem::size_of::<cache::HvGlobal>() <= cache::CODE_PAGES);
         assert_eq!(cache::HV_MSRS % 64, 0);
+        assert!(cache::HOST_CPU + core::mem::size_of::<crate::cpu::HostCpu>() <= cache::CODE_PAGES);
+        assert_eq!(cache::HOST_CPU % 64, 0);
         assert!(cache::io_test::MARK_AWAY_WAITS + 8 <= cache::io_test::STRIDE);
     }
 

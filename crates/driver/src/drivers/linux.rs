@@ -139,6 +139,7 @@ pub(crate) const LINUX_USES: &[&str] = &[
     "machine.pvpanic",
     "machine.smbios",
     "machine.ps2",
+    "machine.host_info",
     "machine.mailbox",
     "machine.transport",
     "serial.output",
@@ -189,8 +190,12 @@ fn transports(cfg: &Config) -> Transports {
 pub(crate) fn run(resident: &str, args: Args, cfg: &Config) -> Result<()> {
     let Args { rsdp, code_bytes, load_only, dump, stop_at, save, max_block, code_shape, strict, lost, trace, debug_exit } =
         args;
-    let (pvpanic, smbios, ps2) =
-        (cfg.gave("machine.pvpanic") && cfg.pvpanic, cfg.gave("machine.smbios") && cfg.smbios, cfg.gave("machine.ps2") && cfg.ps2);
+    let (pvpanic, smbios, ps2, host_info) = (
+        cfg.gave("machine.pvpanic") && cfg.pvpanic,
+        cfg.gave("machine.smbios") && cfg.smbios,
+        cfg.gave("machine.ps2") && cfg.ps2,
+        cfg.gave("machine.host_info") && cfg.host_info,
+    );
     let (mailbox, rng, transports) = (cfg.mailbox, !cfg.rngs.is_empty(), transports(cfg));
     let firmware = cfg.firmware.is_some();
     let (initrd, cmdline) = (cfg.initrd.clone(), cfg.cmdline.clone());
@@ -261,7 +266,9 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &Config) -> Result<()> {
             ..natemu::linux::Boot::new(resident, fexc, Vec::new())
         }
         .tables()?;
-        let smbios = (smbios && !boot::is_multiboot(&image)).then(|| boot::smbios::for_board(vcpus, layout, &tables));
+        let host = host_info.then(natemu::host_info::host_info);
+        let smbios = (smbios && !boot::is_multiboot(&image))
+            .then(|| boot::smbios::for_board(vcpus, layout, &tables, host));
         let inputs = Inputs {
             image: &image,
             cmdline: &cmdline,
@@ -312,6 +319,7 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &Config) -> Result<()> {
         pvpanic,
         smbios,
         ps2,
+        host_info,
         transports,
         debug: std::sync::Arc::new(cfg.debug.clone()),
         profile: natemu_launch::config::profile(&cfg.debug),
