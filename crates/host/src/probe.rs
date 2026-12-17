@@ -40,7 +40,7 @@ pub(crate) struct Launch {
     pub promotion_warm_threshold: u64,
     pub promotion_hot_threshold: u64,
     pub promotion_fallback_samples: u64,
-    pub multiblock: crate::debug::Multiblock,
+    pub multiblock: bool,
     pub promotion_region_threshold: u64,
 }
 
@@ -149,8 +149,8 @@ impl Probe {
                 Some(us) => format!("{us} us [profile]"),
                 None => format!("{} us", launch.promotion_interval_us),
             };
-            let mb = if launch.multiblock == crate::debug::Multiblock::VariantC {
-                format!(", multiblock variant-c (region {})", launch.promotion_region_threshold)
+            let mb = if launch.multiblock {
+                format!(", multiblock (region {})", launch.promotion_region_threshold)
             } else {
                 String::new()
             };
@@ -292,7 +292,7 @@ mod tests {
         promotion_warm_threshold: natemu_abi::execution::cache::store::PROMOTION_WARM_THRESHOLD_DEFAULT,
         promotion_hot_threshold: natemu_abi::execution::cache::store::PROMOTION_HOT_THRESHOLD_DEFAULT,
         promotion_fallback_samples: natemu_abi::execution::cache::store::PROMOTION_FALLBACK_SAMPLES_DEFAULT,
-        multiblock: crate::debug::Multiblock::Off,
+        multiblock: false,
         promotion_region_threshold: natemu_abi::execution::cache::store::PROMOTION_REGION_THRESHOLD_DEFAULT,
     };
     fn probe(f: impl FnOnce(&mut Probe)) -> Probe {
@@ -354,7 +354,7 @@ mod tests {
             promotion_warm_threshold: 2,
             promotion_hot_threshold: 3,
             promotion_fallback_samples: 2,
-            multiblock: crate::debug::Multiblock::Off,
+            multiblock: false,
             promotion_region_threshold: 20,
         };
         let lines = p.lines(&on);

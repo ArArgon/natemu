@@ -414,7 +414,7 @@ These keys live under `[debug.translation]`, `[debug.run]`, and `[debug.profile]
 | `debug.translation.promotion_warm_threshold` | `unsigned` (> 0) | `12` | `TIER0` samples on a 4 KiB page before marking it `Warm` (`prefer_fexc` on new misses) |
 | `debug.translation.promotion_hot_threshold` | `unsigned` | `20` | `TIER0` samples on a 4 KiB page before queuing deferred page turnover (`0` = `Warm`-only) |
 | `debug.translation.promotion_fallback_samples` | `unsigned` | `2` | Extra samples past the turnover threshold before forcing a bounded fallback stop |
-| `debug.translation.multiblock` | `"off"`, `"variant-c"` | `"off"` | Stage 2 single-page multiblock mode (`"variant-c"` requires `promotion = "hot-page"` and positive hot/region thresholds) |
+| `debug.translation.multiblock` | `bool` | `false` | Enable single-page multiblock region compilation (requires `promotion = "hot-page"` and positive hot/region thresholds) |
 | `debug.translation.promotion_region_threshold` | `unsigned` | `20` | `fexc` samples on a 4 KiB page before queuing Stage 2 region turnover |
 | `debug.run.counters` | `bool` | `false` | Print per-vCPU `natemu-fp-traps`, `natemu-system-counts`, `natemu-unified` JSON, and `natemu-promotion` JSON on stderr at exit |
 | `debug.profile.name` | `path` (optional) | unset | Write `NAME.samples` and `NAME.objects` (`profile`-feature resident builds) |

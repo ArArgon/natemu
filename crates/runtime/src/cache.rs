@@ -1297,7 +1297,6 @@ fn vm_slots() -> &'static [AtomicU64] {
     }
 }
 /// D10: `context`'s VM-wide dispatcher slot, claimed if it has none ([`crate::cache_s1::claim_slot`]); 0: none is free.
-#[allow(dead_code)]
 fn vm_slot(context: u64) -> usize {
     crate::cache_s1::claim_slot(vm_slots(), context)
 }
@@ -7155,11 +7154,11 @@ fn promo_hot_pages_slice() -> &'static [[AtomicU64; 4]] {
     }
 }
 
-/// Whether Stage 2 Variant C multiblock is enabled on this vCPU (`PROMOTION_HOT_PAGE` + `MULTIBLOCK_VARIANT_C`).
+/// Whether Stage 2 multiblock is enabled on this vCPU (`PROMOTION_HOT_PAGE` + `MULTIBLOCK_ON`).
 #[inline(always)]
 pub fn multiblock_enabled() -> bool {
     let c = control();
-    c.promotion == store::PROMOTION_HOT_PAGE && c.multiblock == store::MULTIBLOCK_VARIANT_C
+    c.promotion == store::PROMOTION_HOT_PAGE && c.multiblock == store::MULTIBLOCK_ON
 }
 
 /// Slow-path compiler-selection hint: whether `(gpa, current_gen)` currently prefers `fexc` over Tier-0
@@ -7176,12 +7175,12 @@ pub fn page_prefers_fexc(gpa: u64, current_gen: u32) -> bool {
     )
 }
 
-/// Slow-path compiler-selection hint: whether `(gpa, current_gen)` currently prefers Stage 2 Variant C regions.
+/// Slow-path compiler-selection hint: whether `(gpa, current_gen)` currently prefers Stage 2 multiblock regions.
 /// Lock-free reader; never writes to shared state.
 pub fn page_prefers_region(gpa: u64, current_gen: u32) -> bool {
     let c = control();
     if c.promotion != store::PROMOTION_HOT_PAGE
-        || c.multiblock != store::MULTIBLOCK_VARIANT_C
+        || c.multiblock != store::MULTIBLOCK_ON
         || gpa == u64::MAX
     {
         return false;

@@ -1557,7 +1557,7 @@ impl Prepared {
                 (log, end, fexc, state)
             });
             if self.backing.debug.run.counters
-                && (self.backing.debug.translation.multiblock != crate::debug::Multiblock::Off
+                && (self.backing.debug.translation.multiblock
                     || (compiler.region_compiles
                         | compiler.region_declined
                         | compiler.region_admission_failures)

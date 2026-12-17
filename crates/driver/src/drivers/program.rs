@@ -3071,7 +3071,7 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
         if let Ok(sup) = &supervision {
             for (v, out) in sup.outputs.iter().enumerate() {
                 if let Some(ran) = out
-                    && (debug.translation.multiblock != natemu::debug::Multiblock::Off
+                    && (debug.translation.multiblock
                         || (ran.region_compiles | ran.region_declined | ran.region_admission_failures)
                             != 0)
                 {

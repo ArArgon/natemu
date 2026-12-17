@@ -2796,7 +2796,7 @@ pub fn reclaim_promo_store_in(
 /// Dedicated Stage 1 / Stage 2 hot-page sampling gate (decoupled from `SLOTTED` / `nomination_gate_in`).
 /// - Always accepts any live, ready `TIER0` block with `STEP | TAIL_FLAG | SYSTEM | INTERPRETED == 0`
 ///   (returning `is_tier0 = true`).
-/// - When `multiblock == MULTIBLOCK_VARIANT_C`, also accepts live, ready 64-bit non-`TIER0`, non-`REGION`,
+/// - When `multiblock == MULTIBLOCK_ON`, also accepts live, ready 64-bit non-`TIER0`, non-`REGION`,
 ///   non-`DETACHED` `fexc` blocks with `STEP | TAIL_FLAG | SYSTEM | INTERPRETED == 0` (returning `is_tier0 = false`)
 ///   so pure-FP/SIMD pages and mixed Tier-0/`fexc` pages qualify for Variant C regions.
 /// Returns `Some((frame, sampled_gen, is_tier0))` directly from `b.source_gpa[0]` and `b.page_generations[0]`.
@@ -2811,7 +2811,7 @@ pub fn hot_page_sample_gate_in(
     gens_live: bool,
 ) -> Option<(u64, u32, bool)> {
     use natemu_abi::execution::{
-        cache::store::{MULTIBLOCK_VARIANT_C, PROMOTION_HOT_PAGE},
+        cache::store::{MULTIBLOCK_ON, PROMOTION_HOT_PAGE},
         context_bits32,
     };
     if promotion != PROMOTION_HOT_PAGE || is_dispatch_pc || is_probe_pc {
@@ -2829,7 +2829,7 @@ pub fn hot_page_sample_gate_in(
     }
     let is_tier0 = b.flags & TIER0 != 0;
     if !is_tier0
-        && (multiblock != MULTIBLOCK_VARIANT_C
+        && (multiblock != MULTIBLOCK_ON
             || b.flags & (REGION | DETACHED) != 0
             || context_bits32(b.context))
     {
@@ -3006,7 +3006,7 @@ pub fn hot_page_prefers_fexc_in(
 }
 
 /// Lock-free seqlock reader checking whether `(store_epoch, gpa, current_gen)` prefers Stage 2 Variant C regions.
-/// Active iff `multiblock == MULTIBLOCK_VARIANT_C`, `entry.epoch == store_epoch`, `state` is in `{Claimed, Region}`,
+/// Active iff `multiblock == MULTIBLOCK_ON`, `entry.epoch == store_epoch`, `state` is in `{Claimed, Region}`,
 /// and `current_gen == expected_gen || current_gen + 1 == expected_gen` (covering the publish-to-bump window).
 #[allow(dead_code)]
 pub fn hot_page_prefers_region_in(
@@ -3017,7 +3017,7 @@ pub fn hot_page_prefers_region_in(
     store_epoch: u64,
 ) -> bool {
     use natemu_abi::execution::cache::store;
-    if multiblock != store::MULTIBLOCK_VARIANT_C
+    if multiblock != store::MULTIBLOCK_ON
         || store_epoch == 0
         || gpa == u64::MAX
         || current_gen == GEN_ROLLED
@@ -3311,7 +3311,7 @@ pub fn record_hot_page_sample_in(
 
 /// Services one hot-page turnover `(epoch, frame, expected_gen)` using publish-before-bump single-winner
 /// CAS with rollback to `Cold` if `retire(frame, expected_gen)` returns `false`.
-/// Commits `HOT_PAGE_STATE_REGION` directly when `multiblock == MULTIBLOCK_VARIANT_C` (zero double-turnover!),
+/// Commits `HOT_PAGE_STATE_REGION` directly when `multiblock == MULTIBLOCK_ON` (zero double-turnover!),
 /// else `HOT_PAGE_STATE_PROMOTED`.
 #[allow(dead_code, clippy::too_many_arguments)]
 pub fn service_hot_page_entry_in(
@@ -3337,7 +3337,7 @@ pub fn service_hot_page_entry_in(
     }
     let frame = frame & !0xfff;
     let base = store::hot_page_slot(frame);
-    let committed_state = if multiblock == store::MULTIBLOCK_VARIANT_C {
+    let committed_state = if multiblock == store::MULTIBLOCK_ON {
         store::HOT_PAGE_STATE_REGION
     } else {
         store::HOT_PAGE_STATE_PROMOTED

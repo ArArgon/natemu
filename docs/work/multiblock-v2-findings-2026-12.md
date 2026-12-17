@@ -263,14 +263,28 @@ Observed in a standalone **reference experiment** running `geekbench_avx2` (Geek
   **`33.5%` of SC Ray Tracer**, **`38.8%` of MC Ray Tracer**, **`19–22%` of Asset Compression**, **`21%` of Photo
   Editor**, and **`24%` of Video Player** — motivating inline ARM64 `VMASKMOV*` lowering as the next clean AVX2 slice.
 
-## 9. Deferred and open items
+## 9. Track C `tier0-fp-handoff`, M2 Max Geekbench 7.1.2 verification, and wrap-up
 
-- **Inline `VMASKMOV*` lowering (next clean AVX2 slice):** lower `VMASKMOVPS/PD` and `VPMASKMOVD/Q` inline in `fexc`
+- **Track C `tier0-fp-handoff` (`48ce0d45` + `316c2e48`, cherry-picked onto `multiblock-opt-v2` as `bc088d6b` + `0da6a0f6`) on Rented M4 (experiment):**
+  handing straight-line blocks that Tier-0 cannot finish (FP/SIMD, `DIV`, `SHLD`, `PUSHF`, …) to `fexc` whole moved:
+  - **SciMark 2:** `4,130 -> 4,375 Mflops` (`+6.0%`; FFT `3,213 / 3,216`, LU `8,819`, Sparse `4,766`)
+  - **`guest-zstd`:** `2.415 / 2.255 s` (`-2.9% / -2.1%`)
+  - **`guest-luajit`:** `2.751 s` (`-1.8%` warm)
+  - **`guest-cray`:** `2.907 s`
+  - **Firefox Speedometer:** `5.157` (`+0.97%` paired vs `off`; both t-CI `-0.43..+2.40%` and bootstrap `-1.49..+3.43%` include `0`, with `guest_s = 63.35 s < off 63.60 s`).
+- **M2 Max Geekbench 7.1.2 reference experiment (`65e0e3c6`, 4 vCPUs, 8 GiB RAM, AC Power):**
+  - Pure `fexc` (`tier0 = false`): **`867 SC / 2411 MC`** (`2.78×` scaling, peak RSS `7,566 MiB`, clean).
+  - Multiblock (`tier0 = true`, `promotion = "hot-page"`, `multiblock = true`): **`817 SC / 2345 MC`** (`2.87×` scaling, peak RSS `6,501 MiB`, **`-1.04 GiB`** RSS; ran back-to-back with laptop power clamp `+150 s` in) — confirms healthy Multi-Core scaling and full resolution of the earlier MC collapse.
+- **Config wrap-up (owner ruling, December 17, 2026):** `debug.translation.multiblock` is simplified from `"off" | "variant-c"` to a plain boolean (`false` / `true`, default `false`; ABI wire constant `MULTIBLOCK_ON = 1`, `MODE = 68` unchanged) while keeping `tier0`, `promotion`, and `multiblock` opt-in for merge.
+
+## 10. Deferred and open items
+
+- **Inline `VMASKMOV*` lowering (deferred to a follow-up slice):** lower `VMASKMOVPS/PD` and `VPMASKMOVD/Q` inline in `fexc`
   instead of trapping through `system::MASKMOV` (`252.8M` traps in the Geekbench 7 experiment; no AVX2→SSE downgrade
   tricks).
-- **Track C (`tier0-fp-handoff` evaluation, ~46 `fexc`-only test updates, and default-flip decision — open):** keep
-  `tier0` + `hot-page` + `variant-c` opt-in under `debug.translation.*` pending owner decision, Track C `tier0-fp-handoff`
-  evaluation, and reconciling the ~46 `fexc`-only test expectations catalogued in Track A Batch 1.
+- **Default-flip & `fexc`-only test expectation updates (deferred):** keep `tier0`, `hot-page`, and `multiblock` opt-in
+  under `debug.translation.*` pending owner decision and reconciling the ~46 `fexc`-only test expectations catalogued in
+  Track A Batch 1.
 - **Async compilation ring (deferred):** live `host.translate` is only `986.6 ms` across 4 vCPUs on Firefox
   Speedometer and `< 48 ms` on 1-vCPU compute workloads; compile latency is not currently a bottleneck worth ring
   complexity.

@@ -1429,7 +1429,7 @@ def _parse_region_lines(err):
 
 
 def _run_region_hot_page_qual(a, host, runtime):
-    """Hot integer diamond-loop on one 4 KiB page under `promotion = hot-page`, `multiblock = variant-c`:
+    """Hot integer diamond-loop on one 4 KiB page under `promotion = hot-page`, `multiblock = true`:
     verifies Tier-0 -> Warm -> single turnover -> REGION (zero double-turnover, zero re-turnover),
     compiles >= 1 Variant C region, and produces exact checksum."""
     iters = 40_000_000
@@ -1520,7 +1520,7 @@ def _run_region_hot_page_qual(a, host, runtime):
 
 
 def _run_region_loop_stop_fault(a, host, runtime):
-    """Single-page `H < A` backward-header loop under `variant-c`: exercises doorbell preemption stop at
+    """Single-page `H < A` backward-header loop under `multiblock = true`: exercises doorbell preemption stop at
     `RegionStop`, mid-region `#PF` page-base recovery (`(rip & !0xfff) + site.guest_offset`), and SMC
     invalidation on the same 4 KiB page."""
     hot_pa = 0x2a0000

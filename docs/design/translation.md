@@ -396,13 +396,13 @@ unslotted `"hot-page"`; enabled modes require `debug.translation.tier0 = true`).
   `entry.epoch == store_epoch` and (`current_gen == expected_gen` in `{Warm, TurnoverPending, Claimed, Promoted}` or
   `current_gen + 1 == expected_gen` in `{Claimed, Promoted}`).
 
-### Stage 2 lean multiblock Variant C (opt-in)
+### Stage 2 lean multiblock (opt-in)
 
-`debug.translation.multiblock = "variant-c"` (default `"off"`; requires `promotion = "hot-page"`, `tier0 = true`,
+`debug.translation.multiblock = true` (default `false`; requires `promotion = "hot-page"`, `tier0 = true`,
 `promotion_hot_threshold > 0`, and `promotion_region_threshold > 0`, default `20`) compiles persistently hot single-page
 64-bit CFGs (including SSE/AVX) directly into the unified code store with zero `SLOTTED`/`DETACHED` machinery and zero
 double-turnover. All fast paths (`shared_fast`, `miss_fast`, `guard_miss_fast`, `link_fast`, `sys_fast`) remain
-untouched when `multiblock = "off"`.
+untouched when `multiblock = false`.
 
 - **ABI (`MODE = 68`, `NFXOBJ` v6):** `code_object::Header` (128 B unchanged) adds `SETTING_REGION = 16`,
   `stops_offset: u32`, `stops_count: u32`, and `span_lo: u16` (lowest covered guest page offset,

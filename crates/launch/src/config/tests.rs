@@ -69,19 +69,19 @@ fn grouped_debug_tables_set_the_settings() {
     validate_settings(&c).unwrap();
     assert_eq!(c.debug.translation.promotion_hot_threshold, 0);
     assert_eq!(c.debug.translation.effective_promotion_interval_us(), 10_000);
-    // Stage 2 multiblock Variant C parsing and validation (B3).
-    let (_, c) = file("[debug.translation]\nmultiblock = \"variant-c\"\n");
+    // Stage 2 multiblock parsing and validation (B3).
+    let (_, c) = file("[debug.translation]\nmultiblock = true\n");
     assert!(validate_settings(&c.unwrap()).unwrap_err().contains("debug.translation.multiblock"));
-    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"fexc\"\nmultiblock = \"variant-c\"\n");
+    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"fexc\"\nmultiblock = true\n");
     assert!(validate_settings(&c.unwrap()).unwrap_err().contains("debug.translation.multiblock"));
-    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"hot-page\"\npromotion_hot_threshold = 0\nmultiblock = \"variant-c\"\n");
+    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"hot-page\"\npromotion_hot_threshold = 0\nmultiblock = true\n");
     assert!(validate_settings(&c.unwrap()).unwrap_err().contains("debug.translation.multiblock"));
-    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"hot-page\"\npromotion_region_threshold = 0\nmultiblock = \"variant-c\"\n");
+    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"hot-page\"\npromotion_region_threshold = 0\nmultiblock = true\n");
     assert!(validate_settings(&c.unwrap()).unwrap_err().contains("debug.translation.promotion_region_threshold"));
-    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"hot-page\"\nmultiblock = \"variant-c\"\npromotion_region_threshold = 15\n");
+    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"hot-page\"\nmultiblock = true\npromotion_region_threshold = 15\n");
     let c = c.unwrap();
     validate_settings(&c).unwrap();
-    assert_eq!(c.debug.translation.multiblock, natemu::debug::Multiblock::VariantC);
+    assert!(c.debug.translation.multiblock);
     assert_eq!(c.debug.translation.promotion_region_threshold, 15);
     // Unknown groups, keys and words name their path.
     for (toml, path) in [

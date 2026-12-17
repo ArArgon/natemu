@@ -107,8 +107,8 @@ pub struct Translation {
     pub promotion_hot_threshold: u64,
     /// Stage 1 hot-page bounded fallback stop extra samples (`F`, default 2; fallback stop at `K_hot + F`).
     pub promotion_fallback_samples: u64,
-    /// Stage 2 single-page multiblock compilation mode (`off` or `variant-c`; requires `promotion = "hot-page"`).
-    pub multiblock: Multiblock,
+    /// Stage 2 single-page multiblock region compilation (requires `promotion = "hot-page"` and positive hot/region thresholds).
+    pub multiblock: bool,
     /// Stage 2 hot-page `fexc` sample threshold (`K_region`, default 20) before queuing region turnover.
     pub promotion_region_threshold: u64,
 }
@@ -149,7 +149,7 @@ impl Default for Translation {
             promotion_warm_threshold: cache::store::PROMOTION_WARM_THRESHOLD_DEFAULT,
             promotion_hot_threshold: cache::store::PROMOTION_HOT_THRESHOLD_DEFAULT,
             promotion_fallback_samples: cache::store::PROMOTION_FALLBACK_SAMPLES_DEFAULT,
-            multiblock: Multiblock::Off,
+            multiblock: false,
             promotion_region_threshold: cache::store::PROMOTION_REGION_THRESHOLD_DEFAULT,
         }
     }
@@ -305,12 +305,6 @@ words!(
     Identical = "identical" => cache::store::PROMOTION_IDENTICAL,
     Fexc = "fexc" => cache::store::PROMOTION_FEXC,
     HotPage = "hot-page" => cache::store::PROMOTION_HOT_PAGE,
-});
-words!(
-    /// `debug.translation.multiblock`: Stage 2 single-page multiblock mode (`off` or `variant-c`).
-    Multiblock, "off or variant-c", {
-    Off = "off" | "" => cache::store::MULTIBLOCK_OFF,
-    VariantC = "variant-c" => cache::store::MULTIBLOCK_VARIANT_C,
 });
 impl Promotion {
     /// Whether this promotion mode requires periodic sample bells (`identical`, `fexc`, `hot-page`).
@@ -596,7 +590,7 @@ impl Settings {
         if self.translation.promotion_region_threshold == 0 {
             return Err(key("translation.promotion_region_threshold", "must be positive".into()));
         }
-        if self.translation.multiblock == Multiblock::VariantC {
+        if self.translation.multiblock {
             if self.translation.promotion != Promotion::HotPage {
                 return Err(key(
                     "translation.multiblock",
@@ -638,7 +632,7 @@ mod tests {
         assert_eq!(d.translation.promotion_warm_threshold, 12);
         assert_eq!(d.translation.promotion_hot_threshold, 20);
         assert_eq!(d.translation.promotion_fallback_samples, 2);
-        assert_eq!(d.translation.multiblock, Multiblock::Off);
+        assert!(!d.translation.multiblock);
         assert_eq!(d.translation.promotion_region_threshold, 20);
         assert_eq!(Promotion::Fexc.default_interval_us(), 2_000);
         assert_eq!(Promotion::HotPage.default_interval_us(), 10_000);
@@ -687,13 +681,13 @@ mod tests {
         );
         refused(&|d| d.translation.promotion_region_threshold = 0, "translation.promotion_region_threshold");
         refused(
-            &|d| d.translation.multiblock = Multiblock::VariantC,
+            &|d| d.translation.multiblock = true,
             "translation.multiblock",
         );
         refused(
             &|d| {
                 (d.translation.tier0, d.translation.promotion, d.translation.multiblock) =
-                    (true, Promotion::Fexc, Multiblock::VariantC);
+                    (true, Promotion::Fexc, true);
             },
             "translation.multiblock",
         );
@@ -704,7 +698,7 @@ mod tests {
                     d.translation.promotion,
                     d.translation.promotion_hot_threshold,
                     d.translation.multiblock,
-                ) = (true, Promotion::HotPage, 0, Multiblock::VariantC);
+                ) = (true, Promotion::HotPage, 0, true);
             },
             "translation.multiblock",
         );
@@ -715,7 +709,7 @@ mod tests {
                     d.translation.promotion,
                     d.translation.promotion_region_threshold,
                     d.translation.multiblock,
-                ) = (true, Promotion::HotPage, 0, Multiblock::VariantC);
+                ) = (true, Promotion::HotPage, 0, true);
             },
             "translation.promotion_region_threshold",
         );
@@ -742,7 +736,7 @@ mod tests {
         assert_eq!(d.translation.effective_promotion_interval_us(), 10_000);
         d.translation.promotion_hot_threshold = 4;
         d.translation.promotion_region_threshold = 15;
-        d.translation.multiblock = Multiblock::VariantC;
+        d.translation.multiblock = true;
         d.validate().unwrap();
         if cfg!(feature = "io-test-hooks") {
             d.translation.guard_stop = Some("1,2,3,0".into());
@@ -777,15 +771,6 @@ mod tests {
             ],
             Promotion::word,
             Promotion::name,
-        );
-        all(
-            &[
-                ("", Multiblock::Off, cache::store::MULTIBLOCK_OFF),
-                ("off", Multiblock::Off, cache::store::MULTIBLOCK_OFF),
-                ("variant-c", Multiblock::VariantC, cache::store::MULTIBLOCK_VARIANT_C),
-            ],
-            Multiblock::word,
-            Multiblock::name,
         );
         all(
             &[

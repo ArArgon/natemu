@@ -110,7 +110,6 @@ macro_rules! keys {
 
 const PAGE_CURRENCY: &[&str] = &["on", "off", "check", "check-halt"];
 const PROMOTION: &[&str] = &["off", "slot", "identical", "fexc", "hot-page"];
-const MULTIBLOCK: &[&str] = &["off", "variant-c"];
 const PIC: &[&str] = &["off", "user", "user64", "all"];
 const PIC_TEST: &[&str] = &["none", "and", "str", "body", "svc", "forge", "forge-noncanonical", "forge-half"];
 const STOP_AT: &[&str] =
@@ -190,9 +189,9 @@ keys! {
     translation.promotion_fallback_samples: Kind::Unsigned, "2",
         "extra TIER0 samples beyond promotion_hot_threshold before forcing a bounded fallback stop",
         |s, t| s.translation.promotion_fallback_samples = unsigned(t)?;
-    translation.multiblock: Kind::Choice(MULTIBLOCK), "off",
-        "Stage 2 single-page multiblock mode (requires promotion = hot-page and positive hot/region thresholds)",
-        |s, t| s.translation.multiblock = word(t)?;
+    translation.multiblock: Kind::Bool, "false",
+        "enable single-page multiblock region compilation (requires promotion = hot-page and positive hot/region thresholds)",
+        |s, t| s.translation.multiblock = boolean(t)?;
     translation.promotion_region_threshold: Kind::Unsigned, "20",
         "fexc samples on a 4 KiB page before queuing Stage 2 region turnover",
         |s, t| s.translation.promotion_region_threshold = unsigned(t)?;

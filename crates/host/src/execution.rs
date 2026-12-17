@@ -7184,7 +7184,11 @@ pub(crate) fn control_words(d: &crate::debug::Settings, driver_pic: u64) -> Cont
         promotion_warm_threshold: t.promotion_warm_threshold,
         promotion_hot_threshold: t.promotion_hot_threshold,
         promotion_fallback_samples: t.promotion_fallback_samples,
-        multiblock: t.multiblock.word(),
+        multiblock: if t.multiblock {
+            cache::store::MULTIBLOCK_ON
+        } else {
+            cache::store::MULTIBLOCK_OFF
+        },
         promotion_region_threshold: t.promotion_region_threshold,
     }
 }
@@ -7192,7 +7196,7 @@ pub(crate) fn control_words(d: &crate::debug::Settings, driver_pic: u64) -> Cont
 #[cfg(test)]
 mod control_words_tests {
     use super::*;
-    use crate::debug::{FaultAround, LowCr3, Multiblock, Pic, PicTest, Promotion, RamIpa, Settings, StopAt};
+    use crate::debug::{FaultAround, LowCr3, Pic, PicTest, Promotion, RamIpa, Settings, StopAt};
 
     /// What `run` wrote with no variable set.
     #[test]
@@ -7263,7 +7267,7 @@ mod control_words_tests {
         assert_eq!(w(&|d| d.translation.promotion_warm_threshold = 4).promotion_warm_threshold, 4);
         assert_eq!(w(&|d| d.translation.promotion_hot_threshold = 0).promotion_hot_threshold, 0);
         assert_eq!(w(&|d| d.translation.promotion_fallback_samples = 5).promotion_fallback_samples, 5);
-        assert_eq!(w(&|d| d.translation.multiblock = Multiblock::VariantC).multiblock, cache::store::MULTIBLOCK_VARIANT_C);
+        assert_eq!(w(&|d| d.translation.multiblock = true).multiblock, cache::store::MULTIBLOCK_ON);
         assert_eq!(w(&|d| d.translation.promotion_region_threshold = 15).promotion_region_threshold, 15);
         assert_eq!(w(&|d| d.translation.promotion_threshold = 32).promotion_threshold, 32);
         assert_eq!(w(&|d| d.translation.promotion_budget_bytes = 8 << 20).promotion_budget_bytes, 8 << 20);
@@ -18081,10 +18085,10 @@ mod tests {
             service_hot_page_queue_in,
         };
 
-        let mb_vc = cache::store::MULTIBLOCK_VARIANT_C;
+        let mb_vc = cache::store::MULTIBLOCK_ON;
         let mb_off = cache::store::MULTIBLOCK_OFF;
 
-        // 1) Sampling gate under MULTIBLOCK_VARIANT_C: accepts 64-bit fexc (not REGION/DETACHED/bits32), rejects REGION.
+        // 1) Sampling gate under MULTIBLOCK_ON: accepts 64-bit fexc (not REGION/DETACHED/bits32), rejects REGION.
         let make_blk = |flags: u32, ctx: u64, gpa0: u64, gen0: u32| -> cache::Block {
             let mut b = test_block(0x40_1000, gpa0, u64::MAX, ctx, flags, [gen0, 0], cache::BLOCK_READY);
             b.code_size = 64;

@@ -854,9 +854,9 @@ pub mod cache {
         pub const PROMOTION_WARM_THRESHOLD_DEFAULT: u64 = 12;
         pub const PROMOTION_HOT_THRESHOLD_DEFAULT: u64 = 20;
         pub const PROMOTION_FALLBACK_SAMPLES_DEFAULT: u64 = 2;
-        /// Stage 2 multiblock mode (`Control::multiblock`): off or Variant C single-page regions.
+        /// Stage 2 multiblock mode (`Control::multiblock`): off or single-page regions.
         pub const MULTIBLOCK_OFF: u64 = 0;
-        pub const MULTIBLOCK_VARIANT_C: u64 = 1;
+        pub const MULTIBLOCK_ON: u64 = 1;
         /// Stage 2 hot-page fexc sample threshold before queuing region turnover (`K_region`, default 20).
         pub const PROMOTION_REGION_THRESHOLD_DEFAULT: u64 = 20;
         pub const PROMO_CLAIMS: usize = 1024;
