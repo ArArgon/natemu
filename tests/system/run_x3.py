@@ -393,8 +393,11 @@ finished:"""
                     resets.append(k1['flushes'])
                     if i == 0 and count < 2:
                         problems.append(f'leader ran out of capacity {count} times, expected at least twice')
-                    if i and count:
-                        problems.append(f'cpu{i} exhausted its own capacity {count} times')
+                    # Under the shared 2 MiB code store (8 x 256 KiB chunks), the leader can finish
+                    # its jump chain with all chunks claimed; a peer waking afterwards may then trigger
+                    # at most 1 boundary capacity flush when claiming its first post-barrier chunk.
+                    if i and count > 1:
+                        problems.append(f'cpu{i} exhausted shared capacity {count} times (at most 1 boundary flush)')
                     if k1['store'][0] < 1:
                         problems.append(f'cpu{i} store regions={k1["store"][0]} < 1')
                     if i == 0 and fp is not None:
