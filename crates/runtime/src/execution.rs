@@ -3607,6 +3607,7 @@ unsafe fn try_tier0(
     let cfg = natemu_abi::tier0::EmitConfig {
         sse_enabled: s.cpu.cr0 & (CR0_EM | CR0_TS) == 0 && s.cpu.cr4 & CR4_OSFXSR != 0,
         promotion_slot: cache::tier0_wants_slot(context, [gpa0, u64::MAX]),
+        push_run_ok: s.cpu.stack_traps < natemu_abi::execution::STACK_TRAP_LIMIT,
         ..natemu_abi::tier0::EmitConfig::default()
     };
 
@@ -4070,6 +4071,7 @@ unsafe fn promote_identical(
     let cfg = natemu_abi::tier0::EmitConfig {
         sse_enabled: s.cpu.cr0 & (CR0_EM | CR0_TS) == 0 && s.cpu.cr4 & CR4_OSFXSR != 0,
         promotion_slot: false,
+        push_run_ok: owner.context & (1 << 33) == 0,
         ..natemu_abi::tier0::EmitConfig::default()
     };
     let header = match natemu_abi::tier0::decode_block_into(nom.rip, guest_bytes, &cfg, &mut scratch.insns) {

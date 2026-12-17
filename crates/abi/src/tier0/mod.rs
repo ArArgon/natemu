@@ -181,6 +181,10 @@ pub struct EmitConfig {
     pub sse_enabled: bool,
     /// Reserve a 4-byte `NOP` promotion slot at `ENTRY_OFFSET` before the first body instruction.
     pub promotion_slot: bool,
+    /// Allow speculative 8-byte `RSP` alignment checks (`kind::STACK`, `brk #10`) to elide
+    /// redundant split checks across aligned stack/frame stores in the block.
+    /// Set to `false` once a vCPU hits `STACK_TRAP_LIMIT` stack alignment traps.
+    pub push_run_ok: bool,
 }
 
 impl Default for EmitConfig {
@@ -191,6 +195,7 @@ impl Default for EmitConfig {
             max_link_points: MAX_LINK_POINTS,
             sse_enabled: true,
             promotion_slot: false,
+            push_run_ok: true,
         }
     }
 }

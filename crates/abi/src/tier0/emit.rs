@@ -118,6 +118,10 @@ enum ColdStub {
         branch_off: u32,
         site: Site,
     },
+    Stack {
+        branch_off: u32,
+        site: Site,
+    },
     Split {
         branch_off: u32,
         resume_off: u32,
@@ -204,6 +208,8 @@ pub fn emit_block_parts(
         relocs_min_off: 0,
         relocatable: true,
         sse_enabled: cfg.sse_enabled,
+        push_run_ok: cfg.push_run_ok,
+        aligned_mask: 0,
         cf_inv: true,
         exits: [const { MaybeUninit::uninit() }; MAX_LINK_POINTS],
         exits_len: 0,
@@ -231,6 +237,9 @@ struct Emitter<'a> {
     relocs_min_off: u32,
     relocatable: bool,
     sse_enabled: bool,
+    push_run_ok: bool,
+    /// Bitmask of x86 GPRs (`0..16`) currently proven 8-byte aligned along the straight-line body.
+    aligned_mask: u16,
     cf_inv: bool,
     exits: [MaybeUninit<ExitStub>; MAX_LINK_POINTS],
     exits_len: usize,
@@ -342,10 +351,14 @@ impl<'a> Emitter<'a> {
             if matches!(insns[idx].insn.op, 0x89 | 0x8b) && idx + 1 < insn_cap
                 && self.try_emit_mov_pair(&insns[idx].insn, &insns[idx + 1].insn, live[idx + 1])?
             {
+                self.update_aligned_after_insn(&insns[idx].insn);
+                self.update_aligned_after_insn(&insns[idx + 1].insn);
                 idx += 2;
                 continue;
             }
-            if let Some(run_len) = self.try_emit_push_run(insns, idx, insn_cap)? {
+            if !self.push_run_ok && !self.is_aligned(4)
+                && let Some(run_len) = self.try_emit_push_run(insns, idx, insn_cap)?
+            {
                 idx += run_len;
                 continue;
             }
@@ -369,6 +382,9 @@ impl<'a> Emitter<'a> {
                 .wrapping_add(u64::from(dec.guest_offset))
                 .wrapping_add(u64::from(dec.insn.len));
             ended_by_insn = self.emit_insn(&dec.insn, u32::from(dec.guest_offset), next_rip, fl)?;
+            if !ended_by_insn {
+                self.update_aligned_after_insn(&dec.insn);
+            }
             idx += 1;
         }
 
@@ -423,6 +439,12 @@ impl<'a> Emitter<'a> {
                 }
                 ColdStub::Align { branch_off, mut site } => {
                     let off = self.code.brk(4)?;
+                    self.code.patch_branch(branch_off, off)?;
+                    site.native_offset = off;
+                    self.push_site(site)?;
+                }
+                ColdStub::Stack { branch_off, mut site } => {
+                    let off = self.code.brk(10)?;
                     self.code.patch_branch(branch_off, off)?;
                     site.native_offset = off;
                     self.push_site(site)?;
@@ -561,6 +583,340 @@ impl<'a> Emitter<'a> {
             next_stop_index: header.next_stop_index,
             promotion_slot: cfg.promotion_slot,
         })
+    }
+
+    // ---- 8-Byte Alignment Tracking & Stack Check Helpers ----
+
+    #[inline(always)]
+    fn is_aligned(&self, x86_reg: u8) -> bool {
+        x86_reg < 16 && (self.aligned_mask & (1u16 << x86_reg)) != 0
+    }
+
+    #[inline(always)]
+    fn set_aligned(&mut self, x86_reg: u8) {
+        if x86_reg < 16 {
+            self.aligned_mask |= 1u16 << x86_reg;
+        }
+    }
+
+    #[inline(always)]
+    fn clear_aligned(&mut self, x86_reg: u8) {
+        if x86_reg < 16 {
+            self.aligned_mask &= !(1u16 << x86_reg);
+        }
+    }
+
+    #[inline(always)]
+    fn copy_aligned(&mut self, dst: u8, src: u8) {
+        if self.is_aligned(src) {
+            self.set_aligned(dst);
+        } else {
+            self.clear_aligned(dst);
+        }
+    }
+
+    #[inline(always)]
+    fn clear_x86_reg(&mut self, r: u8, size: u8, rex: u8) {
+        let real = if is_high8(size, rex, r) { r - 4 } else { r };
+        self.clear_aligned(real);
+    }
+
+    fn store_known_aligned(&self, i: &Insn, size: u8) -> bool {
+        matches!(size, 2 | 4 | 8)
+            && !matches!(i.seg, Seg::Fs | Seg::Gs)
+            && i.base < 16
+            && self.is_aligned(i.base)
+            && (i.disp & u64::from(size - 1)) == 0
+            && (i.index == NONE
+                || (i.index < 16
+                    && (((1u8 << i.scale) & (size - 1)) == 0 || self.is_aligned(i.index))))
+    }
+
+    fn store_can_stack_check(&self, i: &Insn, size: u8) -> bool {
+        self.push_run_ok
+            && matches!(size, 2 | 4 | 8)
+            && !matches!(i.seg, Seg::Fs | Seg::Gs)
+            && i.base == 4
+            && !self.is_aligned(4)
+            && (i.disp & u64::from(size - 1)) == 0
+            && (i.index == NONE
+                || (i.index < 16
+                    && (((1u8 << i.scale) & (size - 1)) == 0 || self.is_aligned(i.index))))
+    }
+
+    /// Emits `and x0, xRSP, #7; cbnz x0, cold_stack` (`kind::STACK`, `brk #10`) and marks `RSP`
+    /// 8-byte aligned on the fall-through path.
+    fn emit_stack_check(
+        &mut self,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+        size: u8,
+    ) -> Result<(), ()> {
+        let rsp = gpr(4);
+        self.code.and_imm(true, 0, rsp, 7)?;
+        let branch_off = self.code.cbnz(true, 0, 0)?;
+        self.push_cold(ColdStub::Stack {
+            branch_off,
+            site: Site {
+                native_offset: 0,
+                guest_offset: guest_off,
+                guest_offset2: NONE32,
+                insn_native_offset: insn_nat_off,
+                imm: 0,
+                kind: kind::STACK,
+                width: size,
+                intent: INTENT_WRITE,
+                rmw: RMW_NONE,
+                segment: SEG_SS,
+                base_reg: rsp,
+                index_reg: NO_REG,
+                extend: EXT_NONE,
+                shift: 0,
+                writeback: WB_NONE,
+                writeback_delta: 0,
+                data_reg: [0, 0],
+                data_class: CLASS_GPR,
+                nzcv: 0,
+                cf_inverted: insn_cf_inv as u8,
+                flags_written_before: 0,
+                ordering: ORD_PLAIN,
+                completed_effects: EFFECTS_NONE,
+                located: 1,
+            },
+        })?;
+        self.set_aligned(4);
+        Ok(())
+    }
+
+    fn resolve_store_split_check(
+        &mut self,
+        i: &Insn,
+        size: u8,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+    ) -> Result<bool, ()> {
+        if size <= 1 || self.store_known_aligned(i, size) {
+            return Ok(false);
+        }
+        if self.store_can_stack_check(i, size) {
+            self.emit_stack_check(guest_off, insn_nat_off, insn_cf_inv, size)?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn update_alu_reg(
+        &mut self,
+        alu: AluOp,
+        size: u8,
+        dst: u8,
+        rex: u8,
+        rhs_reg: Option<u8>,
+        rhs_imm: Option<u64>,
+    ) {
+        if size != 8 {
+            self.clear_x86_reg(dst, size, rex);
+            return;
+        }
+        let aligned = match (alu, rhs_reg, rhs_imm) {
+            (AluOp::Add | AluOp::Sub, _, Some(imm)) => self.is_aligned(dst) && (imm & 7) == 0,
+            (AluOp::Add | AluOp::Sub, Some(r), _) => self.is_aligned(dst) && self.is_aligned(r),
+            (AluOp::And, _, Some(imm)) => (imm & 7) == 0 || self.is_aligned(dst),
+            (AluOp::And, Some(r), _) => self.is_aligned(dst) || self.is_aligned(r),
+            (AluOp::Or | AluOp::Xor, _, Some(imm)) => self.is_aligned(dst) && (imm & 7) == 0,
+            (AluOp::Or | AluOp::Xor, Some(r), _) => self.is_aligned(dst) && self.is_aligned(r),
+            _ => false,
+        };
+        if aligned {
+            self.set_aligned(dst);
+        } else {
+            self.clear_aligned(dst);
+        }
+    }
+
+    /// Updates `aligned_mask` after executing non-terminating instruction `i`.
+    /// Any write not guaranteed to preserve 8-byte alignment clears the destination bit;
+    /// any unrecognized opcode conservatively clears the entire mask.
+    fn update_aligned_after_insn(&mut self, i: &Insn) {
+        let osz = i.osz();
+        let bsize = if i.op & 1 == 0 { 1 } else { osz };
+        match i.op {
+            0x00..=0x3f => {
+                let alu = AluOp::from_bits(i.op as u8 >> 3);
+                if !alu.writes_dst() {
+                    return;
+                }
+                match i.op & 7 {
+                    0 | 1 => {
+                        if !i.mem() {
+                            self.update_alu_reg(alu, bsize, i.rm, i.rex, Some(i.reg), None);
+                        }
+                    }
+                    2 | 3 => {
+                        if i.mem() {
+                            self.clear_x86_reg(i.reg, bsize, i.rex);
+                        } else {
+                            self.update_alu_reg(alu, bsize, i.reg, i.rex, Some(i.rm), None);
+                        }
+                    }
+                    _ => {
+                        self.update_alu_reg(alu, bsize, 0, 1, None, Some(i.imm & size_mask(bsize)));
+                    }
+                }
+            }
+            0x80 | 0x81 | 0x83 => {
+                let alu = AluOp::from_bits(i.group());
+                if !i.mem() && alu.writes_dst() {
+                    let size = if i.op == 0x80 { 1 } else { osz };
+                    self.update_alu_reg(alu, size, i.rm, i.rex, None, Some(i.imm & size_mask(size)));
+                }
+            }
+            0x84 | 0x85 | 0xa8 | 0xa9 => {}
+            0x50..=0x57 | 0x68 | 0x6a => {
+                if i.opsize && !i.w() {
+                    self.clear_aligned(4);
+                }
+            }
+            0x58..=0x5f => {
+                self.clear_aligned(i.opreg());
+                if i.opsize && !i.w() {
+                    self.clear_aligned(4);
+                }
+            }
+            0x8f => {
+                if !i.mem() {
+                    self.clear_aligned(i.rm);
+                }
+                if i.opsize && !i.w() {
+                    self.clear_aligned(4);
+                }
+            }
+            0x63 | 0x69 | 0x6b | 0x1af | 0x140..=0x14f | 0x1b6 | 0x1b7 | 0x1be | 0x1bf | 0x1bc | 0x1bd => {
+                self.clear_aligned(i.reg);
+            }
+            0x70..=0x7f | 0x180..=0x18f => {}
+            0x86 | 0x87 => {
+                self.clear_x86_reg(i.reg, bsize, i.rex);
+                if !i.mem() {
+                    self.clear_x86_reg(i.rm, bsize, i.rex);
+                }
+            }
+            0x88 | 0x89 => {
+                if !i.mem() {
+                    if bsize == 8 {
+                        self.copy_aligned(i.rm, i.reg);
+                    } else {
+                        self.clear_x86_reg(i.rm, bsize, i.rex);
+                    }
+                }
+            }
+            0x8a | 0x8b => {
+                if !i.mem() && bsize == 8 {
+                    self.copy_aligned(i.reg, i.rm);
+                } else {
+                    self.clear_x86_reg(i.reg, bsize, i.rex);
+                }
+            }
+            0x8d => {
+                let aligned = osz == 8
+                    && !matches!(i.seg, Seg::Fs | Seg::Gs)
+                    && i.base < 16
+                    && self.is_aligned(i.base)
+                    && (i.disp & 7) == 0
+                    && (i.index == NONE || i.scale == 3 || (i.index < 16 && self.is_aligned(i.index)));
+                if aligned {
+                    self.set_aligned(i.reg);
+                } else {
+                    self.clear_aligned(i.reg);
+                }
+            }
+            0x90..=0x97 => {
+                let r = i.opreg();
+                if r != 0 {
+                    self.clear_aligned(0);
+                    self.clear_aligned(r);
+                }
+            }
+            0x98 => self.clear_aligned(0),
+            0x99 => self.clear_aligned(2),
+            0xa0..=0xa3 => {
+                if i.op < 0xa2 {
+                    self.clear_aligned(0);
+                }
+            }
+            0xb0..=0xb7 => self.clear_x86_reg(i.opreg(), 1, i.rex),
+            0xb8..=0xbf => self.clear_aligned(i.opreg()),
+            0xc6 | 0xc7 | 0xc0 | 0xc1 | 0xd0..=0xd3 => {
+                if !i.mem() {
+                    self.clear_x86_reg(i.rm, bsize, i.rex);
+                }
+            }
+            0xc9 => {
+                // LEAVE: RSP = RBP + 8; RBP = [RBP].
+                self.copy_aligned(4, 5);
+                self.clear_aligned(5);
+            }
+            0xf5 | 0xf8 | 0xf9 | 0xfc | 0xfd | 0x10d | 0x118..=0x11f => {}
+            0xf6 | 0xf7 => match i.group() {
+                0 | 1 => {}
+                2 | 3 => {
+                    if !i.mem() {
+                        self.clear_x86_reg(i.rm, bsize, i.rex);
+                    }
+                }
+                4 | 5 => {
+                    self.clear_aligned(0);
+                    self.clear_aligned(2);
+                }
+                _ => self.aligned_mask = 0,
+            },
+            0xfe | 0xff => match i.group() {
+                0 | 1 => {
+                    if !i.mem() {
+                        self.clear_x86_reg(i.rm, bsize, i.rex);
+                    }
+                }
+                6 => {
+                    if i.opsize && !i.w() {
+                        self.clear_aligned(4);
+                    }
+                }
+                _ => self.aligned_mask = 0,
+            },
+            0x110 | 0x111 | 0x128 | 0x129 | 0x157 | 0x16e | 0x16f | 0x17f | 0x1d6 | 0x1ef => {}
+            0x17e => {
+                if i.rep != 0xf3 && !i.mem() {
+                    self.clear_aligned(i.rm);
+                }
+            }
+            0x190..=0x19f => {
+                if !i.mem() {
+                    self.clear_x86_reg(i.rm, 1, i.rex);
+                }
+            }
+            0x1a3 | 0x1ab | 0x1b3 | 0x1bb | 0x1ba => {
+                let writes = i.op != 0x1a3 && !(i.op == 0x1ba && i.group() == 4);
+                if writes && !i.mem() {
+                    self.clear_aligned(i.rm);
+                }
+            }
+            0x1b0 | 0x1b1 => {
+                self.clear_aligned(0);
+                if !i.mem() {
+                    self.clear_x86_reg(i.rm, bsize, i.rex);
+                }
+            }
+            0x1c0 | 0x1c1 => {
+                self.clear_x86_reg(i.reg, bsize, i.rex);
+                if !i.mem() {
+                    self.clear_x86_reg(i.rm, bsize, i.rex);
+                }
+            }
+            0x1c8..=0x1cf => self.clear_aligned(i.opreg()),
+            _ => self.aligned_mask = 0,
+        }
     }
 
     // ---- Register Read / Write ----
@@ -1097,6 +1453,39 @@ impl<'a> Emitter<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn emit_store_ea_for_insn(
+        &mut self,
+        i: &Insn,
+        ea: EaMode,
+        rt: u8,
+        size: u8,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+        site_kind: u8,
+        rmw: u8,
+        segment: u8,
+        guest_offset2: u32,
+        is_fpr: bool,
+    ) -> Result<Site, ()> {
+        let need_split = self.resolve_store_split_check(i, size, guest_off, insn_nat_off, insn_cf_inv)?;
+        self.emit_store_ea_raw(
+            ea,
+            rt,
+            size,
+            guest_off,
+            insn_nat_off,
+            insn_cf_inv,
+            site_kind,
+            rmw,
+            segment,
+            guest_offset2,
+            is_fpr,
+            need_split,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn emit_mov_store(
         &mut self, i: &Insn, ea: EaMode, rt: u8, size: u8, next_rip: u64,
         guest_off: u32, insn_nat_off: u32, insn_cf_inv: bool,
@@ -1105,9 +1494,14 @@ impl<'a> Emitter<'a> {
         // Hence the last byte stays on this page at every alias of a RIP-relative MOV.
         let within_page = i.base == RIP && i.index == NONE && !matches!(i.seg, Seg::Fs | Seg::Gs)
             && (next_rip.wrapping_add(i.disp) & 4095) <= 4096 - u64::from(size);
+        let need_split = if size <= 1 || within_page {
+            false
+        } else {
+            self.resolve_store_split_check(i, size, guest_off, insn_nat_off, insn_cf_inv)?
+        };
         self.emit_store_ea_raw(
             ea, rt, size, guest_off, insn_nat_off, insn_cf_inv, kind::STORE, RMW_NONE,
-            Self::mem_segment(i), Self::completion_store(i.len, size), false, size > 1 && !within_page,
+            Self::mem_segment(i), Self::completion_store(i.len, size), false, need_split,
         )?;
         Ok(())
     }
@@ -1117,7 +1511,13 @@ impl<'a> Emitter<'a> {
     fn try_emit_store_run(&mut self, insns: &[DecodedInsn]) -> Result<Option<usize>, ()> {
         let first = &insns[0].insn;
         let size = first.osz();
-        if size < 4 || first.base >= 16 || insns.len() < 2 || self.cold_len == MAX_COLD_STUBS {
+        if size < 4
+            || first.base >= 16
+            || self.is_aligned(first.base)
+            || (first.base == 4 && self.push_run_ok)
+            || insns.len() < 2
+            || self.cold_len == MAX_COLD_STUBS
+        {
             return Ok(None);
         }
         let mut len = 0;
@@ -1193,6 +1593,14 @@ impl<'a> Emitter<'a> {
         insn_nat_off: u32,
         insn_cf_inv: bool,
     ) -> Result<(), ()> {
+        let emit_split = if self.is_aligned(4) {
+            false
+        } else if self.push_run_ok {
+            self.emit_stack_check(guest_off, insn_nat_off, insn_cf_inv, 8)?;
+            false
+        } else {
+            true
+        };
         self.emit_store_ea_inner(
             EaMode::DirectImm {
                 base: gpr(4),
@@ -1208,7 +1616,7 @@ impl<'a> Emitter<'a> {
             SEG_SS,
             NONE32,
             false,
-            true,
+            emit_split,
             true,
         )?;
         Ok(())
@@ -2197,12 +2605,20 @@ impl<'a> Emitter<'a> {
                     self.emit_push64_pre(gpr(r), guest_off, insn_nat_off, insn_cf_inv)?;
                 } else {
                     let val_reg = self.reg_or_tmp(SCR_T2, r, size, i.rex, false)?;
+                    let need_split = if self.is_aligned(4) {
+                        false
+                    } else if size == 8 && self.push_run_ok {
+                        self.emit_stack_check(guest_off, insn_nat_off, insn_cf_inv, 8)?;
+                        false
+                    } else {
+                        true
+                    };
                     self.code.sub_imm(true, SCR_ADDR, gpr(4), u16::from(size), false)?;
                     let ea = EaMode::DirectImm {
                         base: SCR_ADDR,
                         imm: 0,
                     };
-                    self.emit_store_ea(
+                    self.emit_store_ea_raw(
                         ea,
                         val_reg,
                         size,
@@ -2213,6 +2629,8 @@ impl<'a> Emitter<'a> {
                         RMW_NONE,
                         SEG_SS,
                         NONE32,
+                        false,
+                        need_split,
                     )?;
                     self.code.mov_reg(true, gpr(4), SCR_ADDR)?;
                 }
@@ -2288,12 +2706,13 @@ impl<'a> Emitter<'a> {
                 if size == 8 {
                     self.emit_push64_pre(val_reg, guest_off, insn_nat_off, insn_cf_inv)?;
                 } else {
+                    let need_split = !self.is_aligned(4);
                     self.code.sub_imm(true, SCR_ADDR, gpr(4), u16::from(size), false)?;
                     let ea = EaMode::DirectImm {
                         base: SCR_ADDR,
                         imm: 0,
                     };
-                    self.emit_store_ea(
+                    self.emit_store_ea_raw(
                         ea,
                         val_reg,
                         size,
@@ -2304,6 +2723,8 @@ impl<'a> Emitter<'a> {
                         RMW_NONE,
                         SEG_SS,
                         NONE32,
+                        false,
+                        need_split,
                     )?;
                     self.code.mov_reg(true, gpr(4), SCR_ADDR)?;
                 }
@@ -2336,7 +2757,8 @@ impl<'a> Emitter<'a> {
                         base: dst_base,
                         imm: 0,
                     };
-                    self.emit_store_ea(
+                    self.emit_store_ea_for_insn(
+                        i,
                         dst_ea,
                         SCR_T2,
                         size,
@@ -2347,6 +2769,7 @@ impl<'a> Emitter<'a> {
                         RMW_NONE,
                         Self::mem_segment(i),
                         NONE32,
+                        false,
                     )?;
                     self.code.add_imm(true, gpr(4), gpr(4), u16::from(size), false)?;
                 } else {
@@ -3225,7 +3648,8 @@ impl<'a> Emitter<'a> {
         };
         if alu.writes_dst() {
             self.emit_alu_value_only(alu, size, SCR_T1, rhs, SCR_T2)?;
-            self.emit_store_ea(
+            self.emit_store_ea_for_insn(
+                i,
                 ea,
                 SCR_T2,
                 size,
@@ -3236,6 +3660,7 @@ impl<'a> Emitter<'a> {
                 RMW_STORE,
                 seg,
                 NONE32,
+                false,
             )?;
             if fl.live_out != 0 {
                 self.emit_alu_compute(alu, size, SCR_T1, rhs, SCR_T2, fl)?;
@@ -3335,7 +3760,8 @@ impl<'a> Emitter<'a> {
                         NONE32,
                     )?;
                     self.code.mvn_reg(wide(size), SCR_T2, SCR_T1)?;
-                    self.emit_store_ea(
+                    self.emit_store_ea_for_insn(
+                        i,
                         ea,
                         SCR_T2,
                         size,
@@ -3346,6 +3772,7 @@ impl<'a> Emitter<'a> {
                         RMW_STORE,
                         seg,
                         NONE32,
+                        false,
                     )?;
                 } else {
                     let src = self.reg_or_tmp(SCR_T1, i.rm, size, i.rex, false)?;
@@ -3371,7 +3798,8 @@ impl<'a> Emitter<'a> {
                         NONE32,
                     )?;
                     self.code.neg(wide(size), SCR_T2, SCR_T1)?;
-                    self.emit_store_ea(
+                    self.emit_store_ea_for_insn(
+                        i,
                         ea,
                         SCR_T2,
                         size,
@@ -3382,6 +3810,7 @@ impl<'a> Emitter<'a> {
                         RMW_STORE,
                         seg,
                         NONE32,
+                        false,
                     )?;
                     if fl.live_out != 0 {
                         self.emit_neg_flags(size, SCR_T1, SCR_T2, fl)?;
@@ -3504,7 +3933,8 @@ impl<'a> Emitter<'a> {
                     } else {
                         self.code.add_imm(wide(size), SCR_T2, SCR_T1, 1, false)?;
                     }
-                    self.emit_store_ea(
+                    self.emit_store_ea_for_insn(
+                        i,
                         ea,
                         SCR_T2,
                         size,
@@ -3515,6 +3945,7 @@ impl<'a> Emitter<'a> {
                         RMW_STORE,
                         seg,
                         NONE32,
+                        false,
                     )?;
                     if fl.live_out != 0 {
                         self.emit_inc_dec_flags(is_dec, size, SCR_T1, SCR_T2, fl)?;
@@ -3584,12 +4015,13 @@ impl<'a> Emitter<'a> {
                 if psize == 8 {
                     self.emit_push64_pre(SCR_T2, guest_off, insn_nat_off, insn_cf_inv)?;
                 } else {
+                    let need_split = !self.is_aligned(4);
                     self.code.sub_imm(true, SCR_ADDR, gpr(4), u16::from(psize), false)?;
                     let push_ea = EaMode::DirectImm {
                         base: SCR_ADDR,
                         imm: 0,
                     };
-                    self.emit_store_ea(
+                    self.emit_store_ea_raw(
                         push_ea,
                         SCR_T2,
                         psize,
@@ -3600,6 +4032,8 @@ impl<'a> Emitter<'a> {
                         RMW_NONE,
                         SEG_SS,
                         NONE32,
+                        false,
+                        need_split,
                     )?;
                     self.code.mov_reg(true, gpr(4), SCR_ADDR)?;
                 }
@@ -3937,7 +4371,8 @@ impl<'a> Emitter<'a> {
         if !by_cl {
             if const_cnt == 0 {
                 if let Some(ea) = mem_ea {
-                    self.emit_store_ea(
+                    self.emit_store_ea_for_insn(
+                        i,
                         ea,
                         SCR_T1,
                         size,
@@ -3948,6 +4383,7 @@ impl<'a> Emitter<'a> {
                         RMW_STORE,
                         seg,
                         NONE32,
+                        false,
                     )?;
                 } else if size == 4 {
                     self.write_reg(i.rm, size, i.rex, SCR_T1)?;
@@ -3956,7 +4392,8 @@ impl<'a> Emitter<'a> {
             }
             self.emit_shift_const_val(g, size, const_cnt, SCR_T1, SCR_T2)?;
             if let Some(ea) = mem_ea {
-                self.emit_store_ea(
+                self.emit_store_ea_for_insn(
+                    i,
                     ea,
                     SCR_T2,
                     size,
@@ -3967,6 +4404,7 @@ impl<'a> Emitter<'a> {
                     RMW_STORE,
                     seg,
                     NONE32,
+                    false,
                 )?;
                 if fl.live_out != 0 {
                     self.emit_shift_const_flags(g, size, const_cnt, SCR_T1, SCR_T2, fl)?;
@@ -3987,7 +4425,8 @@ impl<'a> Emitter<'a> {
         self.emit_shift_cl_val(g, size, SCR_T1, 1, SCR_T2)?;
 
         if let Some(ea) = mem_ea {
-            self.emit_store_ea(
+            self.emit_store_ea_for_insn(
+                i,
                 ea,
                 SCR_T2,
                 size,
@@ -3998,6 +4437,7 @@ impl<'a> Emitter<'a> {
                 RMW_STORE,
                 seg,
                 NONE32,
+                false,
             )?;
         }
 
@@ -4675,7 +5115,8 @@ impl<'a> Emitter<'a> {
             self.code.mov_reg(wide(size), SCR_T2, src_val)?;
             let store_lbl = self.code.offset();
             self.code.patch_branch(store_br, store_lbl)?;
-            self.emit_store_ea(
+            self.emit_store_ea_for_insn(
+                i,
                 ea,
                 SCR_T2,
                 size,
@@ -4686,6 +5127,7 @@ impl<'a> Emitter<'a> {
                 RMW_STORE,
                 seg,
                 NONE32,
+                false,
             )?;
             self.emit_alu_compute(
                 AluOp::Cmp,
@@ -4802,7 +5244,8 @@ impl<'a> Emitter<'a> {
             )?;
             self.read_reg(SCR_T3, i.reg, size, i.rex, size < 4)?;
             self.code.add_shifted(wide(size), SCR_T2, SCR_T1, SCR_T3, Shift::Lsl, 0)?;
-            self.emit_store_ea(
+            self.emit_store_ea_for_insn(
+                i,
                 ea,
                 SCR_T2,
                 size,
@@ -4813,6 +5256,7 @@ impl<'a> Emitter<'a> {
                 RMW_STORE,
                 seg,
                 NONE32,
+                false,
             )?;
             if fl.live_out != 0 {
                 self.emit_alu_compute(AluOp::Add, size, SCR_T1, SCR_T3, SCR_T2, fl)?;
@@ -5049,7 +5493,8 @@ impl<'a> Emitter<'a> {
                         })?;
                     } else {
                         let ea = self.prepare_ea_store(i, scalar_bytes, next_rip, true)?;
-                        self.emit_store_ea_raw(
+                        self.emit_store_ea_for_insn(
+                            i,
                             ea,
                             src,
                             scalar_bytes,
@@ -5060,7 +5505,6 @@ impl<'a> Emitter<'a> {
                             RMW_NONE,
                             seg,
                             NONE32,
-                            true,
                             true,
                         )?;
                     }
@@ -5165,7 +5609,8 @@ impl<'a> Emitter<'a> {
                     let vs = xmm(i.reg);
                     if i.mem() {
                         let ea = self.prepare_ea_store(i, size, next_rip, true)?;
-                        self.emit_store_ea_raw(
+                        self.emit_store_ea_for_insn(
+                            i,
                             ea,
                             vs,
                             size,
@@ -5176,7 +5621,6 @@ impl<'a> Emitter<'a> {
                             RMW_NONE,
                             seg,
                             NONE32,
-                            true,
                             true,
                         )?;
                     } else if size == 8 {
@@ -5191,7 +5635,8 @@ impl<'a> Emitter<'a> {
                 let vs = xmm(i.reg);
                 if i.mem() {
                     let ea = self.prepare_ea_store(i, 8, next_rip, true)?;
-                    self.emit_store_ea_raw(
+                    self.emit_store_ea_for_insn(
+                        i,
                         ea,
                         vs,
                         8,
@@ -5202,7 +5647,6 @@ impl<'a> Emitter<'a> {
                         RMW_NONE,
                         seg,
                         NONE32,
-                        true,
                         true,
                     )?;
                 } else {

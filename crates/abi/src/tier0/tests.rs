@@ -774,6 +774,12 @@ fn check_emitted_invariants(rip: u64, bytes: &[u8], cfg: &EmitConfig) -> Emitted
 
         match s.kind {
             kind::GUARD => assert_eq!(word_at(u64::from(s.native_offset)), 0xd420_0020),
+            kind::STACK => {
+                assert_eq!(word_at(u64::from(s.native_offset)), 0xd420_0140);
+                assert_eq!(s.base_reg, crate::execution::SRA[4]);
+                assert_eq!(s.imm, 0);
+                assert_eq!(s.writeback, WB_NONE);
+            }
             kind::SPLIT => {
                 assert_eq!(word_at(u64::from(s.native_offset)), 0xd420_0040);
                 assert!(s.width > 1);
@@ -1120,7 +1126,7 @@ mod arm64_exec {
             }
 
             for (s_idx, s) in sites_arr[..emitted.sites_len].iter().enumerate() {
-                if matches!(s.kind, kind::GUARD | kind::SPLIT | kind::ALIGN) {
+                if matches!(s.kind, kind::GUARD | kind::SPLIT | kind::ALIGN | kind::STACK) {
                     write_stub(
                         self.ptr,
                         &mut cursor,
@@ -1723,8 +1729,12 @@ mod arm64_exec {
             0x01, 0x44, 0x24, 0x08, // add [rsp+8], eax (dummy 4B store)
             0x48, 0x89, 0x1f,       // mov [rdi], rbx -> splits if rdi & 0xfff >= 0xff9!
         ], &cfg);
+        let cfg_no_stack = EmitConfig { push_run_ok: false, ..cfg };
         let b_push_split = arena.stage(CODE, &[
-            0x50, // push rax -> splits if rsp & 0xfff in 1..=7!
+            0x50, // push rax -> splits if rsp & 0xfff in 1..=7 (with push_run_ok=false)!
+        ], &cfg_no_stack);
+        let b_push_stack = arena.stage(CODE, &[
+            0x50, // push rax -> traps kind::STACK if rsp & 7 != 0 (with push_run_ok=true)!
         ], &cfg);
 
         // 2. Non-canonical GUARD on RET and CALL reg (must fault BEFORE popping/pushing RSP!)
@@ -1766,6 +1776,16 @@ mod arm64_exec {
         assert_eq!(st.gpr[4], rsp_page, "RSP must not be committed before split store completes");
         assert_eq!(st.read_a64_reg(psite.base_reg).wrapping_add(psite.imm as i64 as u64), rsp_page - 8);
         assert_eq!(st.read_a64_reg(psite.data_reg[0]), 0xcafe_babe_dead_beef);
+
+        // PUSH with push_run_ok=true: misaligned RSP traps kind::STACK BEFORE decrementing RSP!
+        let mut st = init_state_with_flags(2, &mut fb);
+        st.gpr[4] = rsp_page;
+        st.gpr[0] = 0xcafe_babe_dead_beef;
+        arena.run(&b_push_stack, &mut st);
+        assert!(st.exit_tag >= TAG_SITE_BASE);
+        let ssite = b_push_stack.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+        assert_eq!((ssite.kind, ssite.segment, ssite.imm), (kind::STACK, SEG_SS, 0));
+        assert_eq!(st.gpr[4], rsp_page, "RSP must not be committed when STACK check traps");
 
         // Non-canonical RET: stack top has non-canonical 0x0000_8000_0000_0000 -> GUARD traps BEFORE RSP+=8!
         let sp_off = 0x400usize;
@@ -2521,7 +2541,8 @@ mod arm64_exec {
 
         let ram = HostRam::new(DATA, 16 * 1024);
         let mut arena = ExecArena::new(64 * 1024);
-        let cfg = EmitConfig::default();
+        let cfg = EmitConfig { push_run_ok: false, ..EmitConfig::default() };
+        let cfg_stack = EmitConfig::default();
 
         // 1. Case A (`imm = -8` and `imm = -16`) & Case B (`imm = 0`, `imm = +16`, `imm = -16`) split stores.
         let b_case_a = arena.stage(CODE, &[0x48, 0x89, 0x45, 0xf8], &cfg); // mov [rbp - 8], rax
@@ -2541,6 +2562,20 @@ mod arm64_exec {
                 0x48, 0x83, 0xc0, 0x01, // add rax, 1 (after_hot_run target!)
             ],
             &cfg,
+        );
+        let b_push_stack = arena.stage(
+            CODE,
+            &[
+                0x53,       // push rbx
+                0x41, 0x54, // push r12
+                0x41, 0x55, // push r13
+                0x55,       // push rbp
+                0x48, 0x89, 0xe5, // mov rbp, rsp
+                0x48, 0x83, 0xec, 0x20, // sub rsp, 0x20
+                0x48, 0x89, 0x45, 0xf8, // mov [rbp - 8], rax
+                0x48, 0x89, 0x4c, 0x24, 0x08, // mov [rsp + 8], rcx
+            ],
+            &cfg_stack,
         );
         let b_pop_run = arena.stage(
             CODE,
@@ -2698,6 +2733,39 @@ mod arm64_exec {
         let cs = b_call_reg.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
         assert_eq!((cs.kind, cs.writeback, cs.writeback_delta, cs.imm), (kind::SPLIT, WB_PRE, -8, -8));
         assert_eq!(st.gpr[4], page1 + 4);
+
+        // Test `push_run_ok = true` stack check + alignment propagation:
+        // (a) Aligned RSP completes all 4 pushes + frame stores natively with 1 STACK site and 0 SPLIT sites.
+        assert_eq!(b_push_stack.sites.iter().filter(|s| s.kind == kind::STACK).count(), 1);
+        assert_eq!(b_push_stack.sites.iter().filter(|s| s.kind == kind::SPLIT).count(), 0);
+        let mut st = init_state_with_flags(2 | CF | OF, &mut fb);
+        st.gpr[4] = page1 + 0x500;
+        st.gpr[3] = 0x1111;
+        st.gpr[12] = 0x2222;
+        st.gpr[13] = 0x3333;
+        st.gpr[5] = 0x4444;
+        st.gpr[0] = 0x5555;
+        st.gpr[1] = 0x6666;
+        arena.run(&b_push_stack, &mut st);
+        assert_eq!(st.exit_tag, 0);
+        assert_eq!(st.gpr[5], page1 + 0x4e0);
+        assert_eq!(st.gpr[4], page1 + 0x4c0);
+        assert_eq!(ram.read_u64(page1_off + 0x4f8), 0x1111);
+        assert_eq!(ram.read_u64(page1_off + 0x4e0), 0x4444);
+        assert_eq!(ram.read_u64(page1_off + 0x4d8), 0x5555);
+        assert_eq!(ram.read_u64(page1_off + 0x4c8), 0x6666);
+
+        // (b) Misaligned RSP traps at kind::STACK (brk #10) BEFORE mutating RSP or memory.
+        let mut st = init_state_with_flags(2 | ZF, &mut fb);
+        st.gpr[4] = page1 + 0x504;
+        st.gpr[3] = 0xdead_beef;
+        ram.write_u64(page1_off + 0x4fc, 0x0bad_f00d);
+        arena.run(&b_push_stack, &mut st);
+        assert!(st.exit_tag >= TAG_SITE_BASE);
+        let ss = b_push_stack.sites[(st.exit_tag - TAG_SITE_BASE) as usize];
+        assert_eq!((ss.kind, ss.guest_offset, ss.imm), (kind::STACK, 0, 0));
+        assert_eq!(st.gpr[4], page1 + 0x504, "RSP must be untouched when STACK check traps");
+        assert_eq!(ram.read_u64(page1_off + 0x4fc), 0x0bad_f00d, "stack memory must be untouched");
     }
 }
 
@@ -2749,12 +2817,15 @@ fn mov_store_run_eligibility() {
 fn emit_split_store_and_push_run_site_invariants() {
     use crate::code_object::{WB_NONE, WB_POST, WB_PRE, kind};
 
-    let cfg = EmitConfig::default();
+    let cfg = EmitConfig { push_run_ok: false, ..EmitConfig::default() };
+    let cfg_stack = EmitConfig::default();
     let mut code = [0u8; 8192];
     let mut sites = [unsafe { core::mem::zeroed() }; MAX_SITES];
     let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
 
-    // 1. 7 consecutive 64-bit PUSHes: coalesced into run of 6 + single PUSH (6*3 + 1*2 = 20 sites).
+    // 1. 7 consecutive 64-bit PUSHes:
+    // - with push_run_ok = false: coalesced into run of 6 + single PUSH (6*3 + 1*2 = 20 sites).
+    // - with push_run_ok = true: 1 STACK + 7 PUSH = 8 sites, 0 SPLIT!
     let seven_pushes = [0x50, 0x53, 0x51, 0x52, 0x41, 0x54, 0x41, 0x55, 0x56];
     let e7 = compile_block(CODE, &seven_pushes, &cfg, &mut code, &mut sites, &mut links).unwrap();
     let s7 = &sites[..e7.sites_len];
@@ -2763,6 +2834,15 @@ fn emit_split_store_and_push_run_site_invariants() {
     assert_eq!(s7.iter().filter(|s| s.kind == kind::SPLIT).count(), 6 + 1);
     assert!(s7.iter().all(|s| s.writeback == WB_PRE && s.writeback_delta == -8 && s.imm == -8));
     check_emitted_invariants(CODE, &seven_pushes, &cfg);
+
+    let e7s = compile_block(CODE, &seven_pushes, &cfg_stack, &mut code, &mut sites, &mut links).unwrap();
+    let s7s = &sites[..e7s.sites_len];
+    assert_eq!(s7s.len(), 8);
+    assert_eq!(s7s.iter().filter(|s| s.kind == kind::PUSH).count(), 7);
+    assert_eq!(s7s.iter().filter(|s| s.kind == kind::STACK).count(), 1);
+    assert_eq!(s7s.iter().filter(|s| s.kind == kind::SPLIT).count(), 0);
+    assert!(e7s.code_len < e7.code_len);
+    check_emitted_invariants(CODE, &seven_pushes, &cfg_stack);
 
     // 2. PUSH RSP (`0x54`) & 16-bit PUSH (`66 50`) break a run cleanly without WB_PRE.
     let mixed_pushes = [0x53, 0x55, 0x54, 0x66, 0x50, 0x56, 0x57];
@@ -3029,4 +3109,119 @@ fn promotion_slot_emission_and_identity() {
         assert_eq!(r1 >> 6, (r0 >> 6) + 1);
         assert_eq!(r1 & 0x3f, r0 & 0x3f);
     }
+}
+
+#[test]
+fn aligned_mask_propagation_clearing_and_stack_fallback() {
+    use crate::code_object::kind;
+
+    let mut code = [0u8; 4096];
+    let mut sites = [unsafe { core::mem::zeroed() }; MAX_SITES];
+    let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
+    let cfg_on = EmitConfig::default();
+    let cfg_off = EmitConfig { push_run_ok: false, ..cfg_on };
+
+    let counts = |bytes: &[u8], cfg: &EmitConfig| -> (u32, usize, usize, usize) {
+        let mut code = [0u8; 4096];
+        let mut sites = [unsafe { core::mem::zeroed() }; MAX_SITES];
+        let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
+        let e = compile_block(CODE, bytes, cfg, &mut code, &mut sites, &mut links).unwrap();
+        check_emitted_invariants(CODE, bytes, cfg);
+        let s = &sites[..e.sites_len];
+        let stacks = s.iter().filter(|x| x.kind == kind::STACK).count();
+        let splits = s.iter().filter(|x| x.kind == kind::SPLIT).count();
+        (e.code_len, e.sites_len, stacks, splits)
+    };
+
+    // 1. Typical prologue: push rbp; mov rbp, rsp; sub rsp, 0x30; mov [rbp-8], rdi; mov [rbp-16], rsi; call +0x20.
+    let prologue = [
+        0x55,                         // push rbp
+        0x48, 0x89, 0xe5,             // mov rbp, rsp
+        0x48, 0x83, 0xec, 0x30,       // sub rsp, 0x30
+        0x48, 0x89, 0x7d, 0xf8,       // mov [rbp - 8], rdi
+        0x48, 0x89, 0x75, 0xf0,       // mov [rbp - 16], rsi
+        0xe8, 0x20, 0x00, 0x00, 0x00, // call +0x20
+    ];
+    let (len_on, sites_on, stacks_on, splits_on) = counts(&prologue, &cfg_on);
+    let (len_off, sites_off, stacks_off, splits_off) = counts(&prologue, &cfg_off);
+    assert_eq!((stacks_on, splits_on, sites_on), (1, 0, 5)); // 2 PUSH + 2 STORE + 1 STACK
+    assert_eq!(stacks_off, 0);
+    assert!(splits_off >= 3, "fallback must keep split checks when push_run_ok=false");
+    assert!(len_on + 64 <= len_off, "prologue must save >=64 B ({len_on} vs {len_off})");
+    assert!(sites_on < sites_off);
+
+    // 2. Soundness: clobbering RBP clears alignment -> subsequent [rbp-8] store MUST emit SPLIT!
+    // push rbp; mov rbp, rsp; mov rbp, rdi; mov [rbp-8], rax
+    let rbp_clobber = [
+        0x55,
+        0x48, 0x89, 0xe5,
+        0x48, 0x89, 0xfd,       // mov rbp, rdi (unaligned!)
+        0x48, 0x89, 0x45, 0xf8, // mov [rbp-8], rax -> MUST emit SPLIT
+    ];
+    let (_, _, stacks, splits) = counts(&rbp_clobber, &cfg_on);
+    assert_eq!((stacks, splits), (1, 1));
+
+    // 3. Soundness: 32-bit partial write `mov ebp, esp` clears RBP alignment -> [rbp-8] MUST emit SPLIT!
+    let partial32 = [
+        0x55,
+        0x89, 0xe5,             // mov ebp, esp (32-bit!)
+        0x48, 0x89, 0x45, 0xf8, // mov [rbp-8], rax -> MUST emit SPLIT
+    ];
+    let (_, _, stacks, splits) = counts(&partial32, &cfg_on);
+    assert_eq!((stacks, splits), (1, 1));
+
+    // 4. Soundness: `sub rsp, 4` clears RSP alignment -> next `push rax` re-checks STACK or SPLIT (here STACK
+    // since push_run_ok=true), and with push_run_ok=false emits SPLIT; `pop rbp` clears RBP alignment.
+    let pop_rbp = [
+        0x55,
+        0x48, 0x89, 0xe5,       // mov rbp, rsp (rbp aligned)
+        0x5d,                   // pop rbp (clears rbp!)
+        0x48, 0x89, 0x45, 0xf8, // mov [rbp-8], rax -> MUST emit SPLIT
+    ];
+    let (_, _, stacks, splits) = counts(&pop_rbp, &cfg_on);
+    assert_eq!((stacks, splits), (1, 1));
+
+    // 5. Soundness: 16-bit `push ax` clears RSP alignment; unaligned disp `[rbp-4]` for 8B store keeps SPLIT;
+    // unaligned index `[rbp + rcx*4]` for 8B store keeps SPLIT; FS override keeps SPLIT; 16B movups keeps SPLIT!
+    let unaligned_disp = [0x55, 0x48, 0x89, 0xe5, 0x48, 0x89, 0x45, 0xfc]; // mov [rbp-4], rax
+    assert_eq!(counts(&unaligned_disp, &cfg_on).3, 1);
+    let unaligned_idx = [0x55, 0x48, 0x89, 0xe5, 0x48, 0x89, 0x44, 0x8d, 0x00]; // mov [rbp+rcx*4], rax
+    assert_eq!(counts(&unaligned_idx, &cfg_on).3, 1);
+    let aligned_idx = [0x55, 0x48, 0x89, 0xe5, 0x48, 0x89, 0x44, 0xcd, 0x08]; // mov [rbp+rcx*8+8], rax
+    assert_eq!(counts(&aligned_idx, &cfg_on).3, 0);
+    let fs_store = [0x55, 0x48, 0x89, 0xe5, 0x64, 0x48, 0x89, 0x45, 0xf8]; // mov fs:[rbp-8], rax
+    assert_eq!(counts(&fs_store, &cfg_on).3, 1);
+    let vec16_store = [0x55, 0x0f, 0x11, 0x04, 0x24]; // push rbp; movups [rsp], xmm0 (16B != 8B aligned!)
+    assert_eq!(counts(&vec16_store, &cfg_on).3, 1);
+    let push16 = [0x55, 0x66, 0x50, 0x48, 0x89, 0x04, 0x24]; // push rbp; push ax; mov [rsp], rax
+    // push rbp sets aligned(4); push ax skips split (rsp was 8B aligned) and clears aligned(4);
+    // mov [rsp], rax sees aligned(4)==0 and emits a second STACK check (or with cfg_off, SPLIT).
+    assert_eq!(counts(&push16, &cfg_on).2, 2);
+    assert_eq!(counts(&push16, &cfg_off).2, 0);
+    assert_eq!(counts(&push16, &cfg_off).3, 3);
+
+    // 6. `try_emit_mov_pair` interaction: `mov rbp, rsp; sub rbp, 0x10` preserves alignment,
+    // `mov rbp, rsp; sub rbp, 4` clears alignment, `mov ebp, esp; sub ebp, 0x10` clears alignment.
+    let pair_ok = [0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xed, 0x10, 0x48, 0x89, 0x45, 0x00];
+    assert_eq!(counts(&pair_ok, &cfg_on).3, 0);
+    let pair_misaligned = [0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xed, 0x04, 0x48, 0x89, 0x45, 0x00];
+    assert_eq!(counts(&pair_misaligned, &cfg_on).3, 1);
+    let pair_32 = [0x55, 0x89, 0xe5, 0x83, 0xed, 0x10, 0x48, 0x89, 0x45, 0x00];
+    assert_eq!(counts(&pair_32, &cfg_on).3, 1);
+
+    // 7. `and rsp, -16` aligns RSP deterministically even when `push_run_ok == false` (0 STACK, 0 SPLIT!).
+    let and_rsp = [0x48, 0x83, 0xe4, 0xf0, 0x48, 0x89, 0x44, 0x24, 0x08]; // and rsp, -16; mov [rsp+8], rax
+    assert_eq!(counts(&and_rsp, &cfg_off).2, 0);
+    assert_eq!(counts(&and_rsp, &cfg_off).3, 0);
+
+    // 8. `lea rdi, [rbp - 0x20]` propagates alignment; `lea rdi, [rbp - 4]` does not.
+    let lea_ok = [0x55, 0x48, 0x89, 0xe5, 0x48, 0x8d, 0x7d, 0xe0, 0x48, 0x89, 0x07]; // mov [rdi], rax
+    assert_eq!(counts(&lea_ok, &cfg_on).3, 0);
+    let lea_bad = [0x55, 0x48, 0x89, 0xe5, 0x48, 0x8d, 0x7d, 0xfc, 0x48, 0x89, 0x07];
+    assert_eq!(counts(&lea_bad, &cfg_on).3, 1);
+
+    // 9. Verify exact `and x0, x8, #7` encoding (`0x9240_0900`) on first stack check.
+    let e = compile_block(CODE, &prologue, &cfg_on, &mut code, &mut sites, &mut links).unwrap();
+    assert_eq!(u32::from_le_bytes(code[4..8].try_into().unwrap()), 0x9240_0900);
+    assert!(e.code_len > 8);
 }
