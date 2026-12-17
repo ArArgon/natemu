@@ -8850,4 +8850,49 @@ mod tests {
         assert_eq!(count_kind(&obj, object::kind::ALIGN), 1);
         assert_eq!(count_kind(&obj, object::kind::SPLIT), 1);
     }
+
+    #[test]
+    fn region_call_push_pop_mem_admission_and_tamper() {
+        let Some(fexc) = std::env::var_os("FEXC").map(std::path::PathBuf::from) else {
+            return;
+        };
+        // 0x00: push [rdi] (ff 37); 0x02: pop [rsi] (8f 06); 0x04: test rdx,rdx (48 85 d2);
+        // 0x07: jz 0x0f (74 06); 0x09: dec rcx (48 ff c9); 0x0c: jnz 0x00 (75 f2);
+        // 0x0e: ret (c3); 0x0f: call [rax] (ff 10)
+        let hx = "ff378f064885d2740648ffc975f2c3ff10";
+        let reg_path = std::env::temp_dir().join(format!("natemu-callmem-reg-{}.obj", std::process::id()));
+        let out = std::process::Command::new(&fexc)
+            .args(["--hex", hx, "--rip", "0x20000", "--profile", "slice1", "--bulk", "--push-run", "--region", "--object"])
+            .arg(&reg_path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "region compile failed: {}", String::from_utf8_lossy(&out.stderr));
+        let reg_obj = std::fs::read(&reg_path).unwrap();
+        let _ = std::fs::remove_file(&reg_path);
+        let mut page = vec![0u8; 4096];
+        let raw: Vec<u8> = (0..hx.len()).step_by(2).map(|i| u8::from_str_radix(&hx[i..i + 2], 16).unwrap()).collect();
+        page[..raw.len()].copy_from_slice(&raw);
+        super::super::admit(&reg_obj, 0x20000, &page, u64::MAX, true, false)
+            .expect("Variant C region with CALL [mem], PUSH [mem], POP [mem] must admit");
+
+        // Negative tamper: corrupt CALL [rax] canonical target guard `eor x0, xT, xT, lsl #16` -> `mov x0, #0`
+        let h: Header = super::super::record(&reg_obj, 0);
+        let code_at = h.code_offset as usize;
+        let sz = size_of::<object::Site>();
+        let call_guard = (0..h.sites_count as usize)
+            .map(|i| super::super::record::<object::Site>(&reg_obj, h.sites_offset as usize + i * sz))
+            .find(|s| s.kind == object::kind::GUARD && s.guest_offset == 0xf)
+            .expect("CALL [rax] GUARD stub");
+        let eor_off = (call_guard.insn_native_offset as usize..h.code_region_end as usize)
+            .step_by(4)
+            .find(|&o| {
+                let w = u32::from_le_bytes(reg_obj[code_at + o..code_at + o + 4].try_into().unwrap());
+                w & 0xffe0_fc1f == 0xca00_4000
+            })
+            .expect("CALL [rax] canonical guard eor");
+        let mut bad = reg_obj.clone();
+        bad[code_at + eor_off..code_at + eor_off + 4].copy_from_slice(&MOV_X0.to_le_bytes());
+        let e = super::super::admit(&bad, 0x20000, &page, u64::MAX, true, false).unwrap_err();
+        assert!(e.contains("branch-target check") || e.contains("guard") || e.contains("exit"), "tampered call [mem] guard: {e}");
+    }
 }

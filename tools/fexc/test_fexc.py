@@ -569,6 +569,39 @@ class FexcRegionVariantC(unittest.TestCase):
         stack_sites3 = [s for s in d3['sites'] if s['kind'] == 'stack']
         self.assertEqual(len(stack_sites3), 2, f'expected 2 STACK stubs when loop misaligns RSP, got {stack_sites3}')
 
+    def test_region_call_push_pop_mem_admitted(self):
+        # Loop containing PUSH [rdi], POP [rsi], and a conditional branch to CALL [rax] (computed exit):
+        #   0x00: push qword ptr [rdi]      (ff 37)
+        #   0x02: pop  qword ptr [rsi]      (8f 06)
+        #   0x04: test rdx, rdx             (48 85 d2)
+        #   0x07: jz   0x0d                 (74 04)
+        #   0x09: dec  rcx                  (48 ff c9)
+        #   0x0c: jnz  0x00                 (75 f2)
+        #   0x0e: ret                       (c3)
+        #   0x0f: call qword ptr [rax]      (ff 10)  -- targeted by jz (+6 -> 0x0f!)
+        code = bytes.fromhex(
+            'ff37'          # 0x00: push [rdi]
+            '8f06'          # 0x02: pop [rsi]
+            '4885d2'        # 0x04: test rdx, rdx
+            '7406'          # 0x07: jz 0x0f (call [rax])
+            '48ffc9'        # 0x09: dec rcx
+            '75f2'          # 0x0c: jnz 0x00
+            'c3'            # 0x0e: ret
+            'ff10'          # 0x0f: call [rax]
+        )
+        d, rc, _ = run_region_bytes(code, 0x100000, '--push-run')
+        self.assertEqual(rc, 0, d)
+        self.assertEqual(d['region']['span_hi'], 17)
+        # Verify CALL [rax] is inside the region (guest offset 0xf appears in pc_table) and has its guard + push sites.
+        goffs = {e['guest_offset'] for e in d['pc_table']['entries']}
+        self.assertIn(0x0, goffs)
+        self.assertIn(0x2, goffs)
+        self.assertIn(0xf, goffs)
+        call_sites = [s['kind'] for s in d['sites'] if s['guest_offset'] == 0xf]
+        self.assertIn('load', call_sites)
+        self.assertIn('push', call_sites)
+        self.assertIn('guard', call_sites)
+
     def test_region_more_than_4_literal_exits_and_priority_ranking(self):
         # 1. Loop with 6 external literal exits spanning priority tiers:
         #    - Tier 1 (in-cycle non-cut): taken to 0x102000, taken to 0x103000, fallthrough to 0x100040 (cold block)

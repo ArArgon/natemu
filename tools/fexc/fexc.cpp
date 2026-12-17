@@ -928,11 +928,8 @@ static RegionClassifiedInsn ClassifyRegionInsn(Frontend::Decoder* decoder, uint6
   if (map == FEXC_MAP_PRIMARY && ((op >= 0xA4 && op <= 0xA7) || (op >= 0xAA && op <= 0xAF))) { out.cut_why = "rep_string"; return out; }
   // Cut helper-based 64-bit DIV / IDIV.
   if (map == FEXC_MAP_PRIMARY && op == 0xF7 && (reg == 6 || reg == 7) && rex_w) { out.cut_why = "helper_div"; return out; }
-  // Cut multi-access forms (PUSH m, POP m, CALL m, ENTER).
-  if (map == FEXC_MAP_PRIMARY && (
-        (op == 0xFF && is_mem && (reg == 6 || reg == 2)) ||
-        (op == 0x8F && is_mem && reg == 0) ||
-        op == 0xC8)) {
+  // Cut ENTER (SYSTEM anyway); CALL [mem], PUSH [mem], POP [mem] are admitted in Variant C regions.
+  if (map == FEXC_MAP_PRIMARY && op == 0xC8) {
     out.cut_why = "multi_access";
     return out;
   }
@@ -946,7 +943,7 @@ static RegionClassifiedInsn ClassifyRegionInsn(Frontend::Decoder* decoder, uint6
   const bool is_call_direct = map == FEXC_MAP_PRIMARY && op == 0xE8;
   const bool is_ret = map == FEXC_MAP_PRIMARY && (op == 0xC2 || op == 0xC3);
   const bool is_indirect_jmp = map == FEXC_MAP_PRIMARY && op == 0xFF && reg == 4;
-  const bool is_indirect_call = map == FEXC_MAP_PRIMARY && op == 0xFF && reg == 2 && !is_mem;
+  const bool is_indirect_call = map == FEXC_MAP_PRIMARY && op == 0xFF && reg == 2;
 
   if (is_jmp || is_jcc || is_call_direct) {
     const int64_t rel = int64_t(d.Src[0].Literal());
