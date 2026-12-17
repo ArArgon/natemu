@@ -88,7 +88,7 @@ def main():
         ("mov-eax-cross", "mov eax, dword ptr [rsi]", "8b06", 0x200ffe, "ldr w4, "),
         ("movups-xmm0-cross", "movups xmm0, xmmword ptr [rsi]", "0f1006", 0x200ff8, "ldr q16, "),
         ("mov-rax-self-cross", "mov rax, qword ptr [rax]", "488b00", 0x200ffc, "ldr x4, "),
-        ("pop-rbx-cross", "pop rbx", "5b", 0x200ffc, "ldr x6, "),
+        ("movsd-xmm0-cross", "movsd xmm0, qword ptr [rsi]", "f20f1006", 0x200ffc, "ldr d16, "),
     ]
 
     report, failures = [], []
@@ -100,12 +100,19 @@ def main():
 
         # Build main setup at CODE -> jumps to FN_ADDR -> executes faulting load -> jumps to DONE_ADDR -> hlt.
         setup = [
+            "mov rax, cr0",
+            "and rax, -5",          # clear CR0.EM (bit 2)
+            "or rax, 2",            # set CR0.MP (bit 1)
+            "mov cr0, rax",
+            "mov rax, cr4",
+            "or rax, 0x600",        # set CR4.OSFXSR (bit 9) | CR4.OSXMMEXCPT (bit 10)
+            "mov cr4, rax",
             f"mov rax, {IDTR:#x}",
             "lidt [rax]",
             f"mov rax, {TABLES:#x}",
             "mov cr3, rax",
         ]
-        if name == "movups-xmm0-cross":
+        if name in ("movups-xmm0-cross", "movsd-xmm0-cross"):
             setup += [
                 f"mov rax, {LOG + 0x100:#x}",
                 "movups xmm0, xmmword ptr [rax]",
@@ -123,16 +130,13 @@ def main():
                 f"mov rax, {CANARY64:#x}",
                 f"mov rsi, {addr:#x}",
             ]
-        setup += [f"mov rdx, {FN_ADDR:#x}", "jmp rdx"]
+        setup += [f"mov rdx, {FN_ADDR:#x}", "call rdx"]
+        if name in ("movups-xmm0-cross", "movsd-xmm0-cross"):
+            setup += [f"mov r12, {LOG + 0x80:#x}", "movups xmmword ptr [r12], xmm0"]
         main_bytes = ref.assemble("; ".join(setup))
 
-        fn_bytes = ref.assemble(f"{asm_insn}; mov rdx, {DONE_ADDR:#x}; jmp rdx")
-        done_insns = []
-        if name == "movups-xmm0-cross":
-            done_insns += [f"mov r12, {LOG + 0x80:#x}", "movups xmmword ptr [r12], xmm0"]
-        done_insns += ["hlt"]
-        done_bytes = ref.assemble("; ".join(done_insns))
-        end_rip = DONE_ADDR + len(done_bytes) - 1
+        fn_bytes = ref.assemble(f"{asm_insn}; ret")
+        end_rip = CODE + len(main_bytes)
 
         # #PF handler at PF_ADDR: capture pre-fault registers BEFORE clobbering any of them!
         # Save r15 first to LOG+0xf8? We never use r15 in FN_ADDR, so use r15 as LOG pointer!
@@ -193,7 +197,6 @@ def main():
             "identity",
             f"body {CODE:#x} {main_bytes.hex()}",
             f"body {FN_ADDR:#x} {fn_bytes.hex()}",
-            f"body {DONE_ADDR:#x} {done_bytes.hex()}",
             f"body {PF_ADDR:#x} {pf_bytes.hex()}",
         ] + [f"memory {a_:#x} {b_.hex()}" for a_, b_ in mem] + [
             f"region {STACK_TOP - 0x1000:#x} 0x1000",
@@ -245,11 +248,11 @@ def main():
                         problems.append(f"pre-#PF self-base clobbered: rax={pf_rax:#x} want {addr:#x}")
                     if g["rax"] != WANT64:
                         problems.append("post-recovery rax=%#x want %#x" % (g["rax"], WANT64))
-                elif name == "pop-rbx-cross":
-                    if pf_rbx != CANARY64 or pf_rsp != addr:
-                        problems.append(f"pre-#PF pop clobbered: rbx={pf_rbx:#x} rsp={pf_rsp:#x} (want {addr:#x})")
-                    if g["rbx"] != WANT64 or g["rsp"] != addr + 8:
-                        problems.append("post-recovery rbx=%#x rsp=%#x (want %#x, %#x)" % (g["rbx"], g["rsp"], WANT64, addr + 8))
+                elif name == "movsd-xmm0-cross":
+                    if pf_xmm0 != CANARY128 or pf_rsi != addr:
+                        problems.append(f"pre-#PF movsd xmm0 clobbered: {tuple(map(hex, pf_xmm0))} rsi={pf_rsi:#x}")
+                    if post_xmm0 != (WANT64, 0):
+                        problems.append(f"post-recovery movsd xmm0={tuple(map(hex, post_xmm0))} want ({WANT64:#x}, 0x0)")
         print("%s: %s" % (name, "ok" if not problems else problems), flush=True)
         report.append({"name": name, "problems": problems})
         failures += [f"{name}: {p}" for p in problems]
