@@ -3096,7 +3096,7 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
         // (U6: the miss's last word, `b GUARD_MISS`, may be a `b` to a dispatcher slot of the stub's own region: a dead
         // stub whose successor was out of reach, made checked. Only a stub dead by generation, and only to its own
         // context's slot, the store header's `slot_contexts`.)
-        let miss = if t.flags & cache::PIC != 0 { 15 } else { 14 };
+        let miss = if t.flags & cache::PIC != 0 { 13 } else { 14 };
         let checked = |k: usize| {
             let (from, w) = (at + 4 * k as u64, word(at + 4 * k as u64));
             let to = from.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64);
@@ -15836,7 +15836,7 @@ mod tests {
             }
             let gen1 = hdr_off + store.generations_offset() as usize + 4;
             mem.write_record(gen1, 1u32);
-            let miss = if pic { 15 } else { 14 };
+            let miss = if pic { 13 } else { 14 };
             let b = |k: usize, slot: usize| {
                 let from = stub + 4 * k as u64;
                 let to = cache::store::head_at(from, (cache::DISPATCH + slot * cache::DISPATCH_SLOT_BYTES) as u64);
@@ -18356,11 +18356,11 @@ mod tests {
             ForwardPlan::CheckNotSuccessor
         );
 
-        // 8) Verify `check_stub_in` patches `b GUARD_MISS` at `stub + 60` (PIC) and `stub + 56` (ABS) to `b slot_at(k)`,
+        // 8) Verify `check_stub_in` patches `b GUARD_MISS` at `stub + 52` (PIC) and `stub + 56` (ABS) to `b slot_at(k)`,
         //    and is idempotent on repeat calls.
         let k = 2usize;
         let slot_off = (cache::DISPATCH + k * cache::DISPATCH_SLOT_BYTES) as u64;
-        for (blk, stub, miss_off) in [(&dead_pic, dead_pic_stub, 60u64), (&dead_abs, dead_abs_stub, 56u64)] {
+        for (blk, stub, miss_off) in [(&dead_pic, dead_pic_stub, 52u64), (&dead_abs, dead_abs_stub, 56u64)] {
             let at = stub + miss_off;
             let miss_word =
                 branch_in_reach(at, cache::store::head_at(at, cache::GUARD_MISS as u64)).unwrap();

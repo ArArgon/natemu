@@ -430,7 +430,7 @@ pub fn check_stub_in(
     if vm_slot == 0 {
         return false;
     }
-    let at = stub + if dead.flags & PIC != 0 { 60 } else { 56 };
+    let at = stub + if dead.flags & PIC != 0 { 52 } else { 56 };
     let slot_off = (DISPATCH + vm_slot * DISPATCH_SLOT_BYTES) as u64;
     let Some(miss) = branch_in_reach(at, head_at(at, GUARD_MISS as u64)) else {
         return false;

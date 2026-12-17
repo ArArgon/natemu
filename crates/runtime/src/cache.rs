@@ -97,7 +97,8 @@ fn split_point(
         return (0, 0);
     }
     let after = e[..n].iter().filter(|&&x| u64::from(x) > h).count() as u64;
-    (h as u32, 4 * after + h)
+    // +4 bytes headroom for 8-byte alignment of `hot_body + ENTRY_OFFSET` in `hot_body_for()`.
+    (h as u32, 4 * after + h + 4)
 }
 /// Hot/cold: makes the hot copy of the block `b` (its record as it will be filed: `code`, `hot`, `hot_size`, links and
 /// computed exit; its code placed and relocated), each branch going where its target is now (a word of its body or its first
@@ -133,6 +134,9 @@ fn split(b: &mut Block, sites: impl Iterator<Item = Site>) -> bool {
     }
     if lost.get() {
         return false;
+    }
+    if body != u64::from(b.hot) {
+        unsafe { ((code_write_va() + body) as *mut u32).write_volatile(natemu_abi::execution::NOP) };
     }
     let mut patch = [0; MAX_LINK_POINTS];
     for (e, at) in b.trampolines() {
@@ -2962,7 +2966,7 @@ pub fn place_tier0(
         let (e, n) = natemu_abi::execution::exit_offsets(&links, emitted.dispatch_exit);
         if n > 0 {
             let after = e[..n].iter().filter(|&&x| x > emitted.hot_body_end).count() as u64;
-            (emitted.hot_body_end, 4 * after + u64::from(emitted.hot_body_end))
+            (emitted.hot_body_end, 4 * after + u64::from(emitted.hot_body_end) + 4)
         } else {
             (0, 0)
         }
@@ -4251,7 +4255,7 @@ pub fn copy(
         if b.hot_size != 0 {
             let (e, n) = natemu_abi::execution::exit_offsets(&b.links, b.dispatch_exit);
             let after = e[..n].iter().filter(|&&x| x > b.hot_size).count() as u64;
-            (b.hot_size, 4 * after + u64::from(b.hot_size))
+            (b.hot_size, 4 * after + u64::from(b.hot_size) + 4)
         } else {
             (0, 0)
         }

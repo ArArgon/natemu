@@ -1276,7 +1276,7 @@ pub mod cache {
     /// U3 (guard A): the stub's word (its offset) whose `adr x1, .` names the stub to the resident at a miss.
     pub const GUARD_MISS_ADR: u64 = 40;
     /// U6: the same word of a position-independent translation's stub ([`guard_words_pic`]).
-    pub const GUARD_MISS_ADR_PIC: u64 = 56;
+    pub const GUARD_MISS_ADR_PIC: u64 = 48;
     /// U6: the 16 words of the guard stub of a guarded position-independent translation of the frame at `gpa` (under
     /// its code `generation`), placed at code-area offset `at`, whose full entry (`and x0, x0, #!0xfff`) is at
     /// code-area offset `entry`. It is entered with x0 = the RIP to run at (an L1 entry's dispatcher slot, or a link
@@ -1292,26 +1292,32 @@ pub mod cache {
     ///  +8 add/sub x2, x28, #pages, lsl #12
     /// +12 add x2, x2, x1, lsl #3
     /// +16 ldr x1, [x2, #off]
-    /// +20 movz x2, #c0;  movk x2, #c1, lsl #16;  movk x2, #c2, lsl #32;  movk x2, #g16, lsl #48
-    ///                                           c = frame + 1 | 1 << 27: the entry less the page's tag
-    /// +36 eor x1, x1, x2
-    /// +40 lsr x2, x0, #27
-    /// +44 eor x1, x1, x2, lsl #28               0 iff the slot is that entry with x0's tag
-    /// +48 cbnz x1, +56
-    /// +52 b entry
-    /// +56 adr x1, .                             names the stub to the resident ([`GUARD_MISS_ADR_PIC`]); x0 is the RIP
-    /// +60 b GUARD_MISS
+    /// +20 movz x2, #c0;  movk x2, #c1, lsl #16;  movk x2, #g16, lsl #48
+    ///                                           c = frame + 1 | 1 << 27: bits 32..47 are always 0
+    /// +32 eor x1, x1, x2
+    /// +36 lsr x2, x0, #27
+    /// +40 eor x1, x1, x2, lsl #28               0 iff the slot is that entry with x0's tag
+    /// +44 cbz x1, entry                         1 branch on pass path into PIC_LEAD (`and` at code - 4)
+    /// +48 adr x1, .                             names the stub to the resident ([`GUARD_MISS_ADR_PIC`]); x0 is the RIP
+    /// +52 b GUARD_MISS
+    /// +56 0; +60 0
     /// ```
     pub const fn guard_words_pic(at: u64, entry: u64, gpa: u64, generation: u32, guest_state_va: u64) -> [u32; 16] {
         let a = ctlb_delta(guest_state_va);
         let off = a.rem_euclid(4096) as u32;
         let pages = if a >= 0 { 0x9140_0000u32 | ((a >> 12) as u32) << 10 } else { 0xd140_0000 | (((off as i64 - a) >> 12) as u32) << 10 };
         let c = ((gpa >> 12) + 1) | 1 << 27 | (generation as u64 & 0xffff) << 48;
+        assert!((c >> 32) & 0xffff == 0);
         const fn mov(keep: bool, hw: u32, v: u64) -> u32 {
             (if keep { 0xf280_0000u32 } else { 0xd280_0000 }) | hw << 21 | ((v >> (16 * hw)) as u32 & 0xffff) << 5 | 2
         }
         const fn b(from: u64, to: u64) -> u32 {
             0x1400_0000 | (to.wrapping_sub(from) >> 2) as u32 & 0x03ff_ffff
+        }
+        const fn cbz_x1(from: u64, to: u64) -> u32 {
+            let d = (to.wrapping_sub(from) as i64) >> 2;
+            assert!(d >= -(1 << 18) && d < (1 << 18));
+            0xb400_0001 | ((d as u32) & 0x7_ffff) << 5
         }
         [
             0xd503_201f,
@@ -1321,15 +1327,15 @@ pub mod cache {
             0xf940_0000 | (off >> 3) << 10 | 2 << 5 | 1,   // ldr x1, [x2, #off]
             mov(false, 0, c),
             mov(true, 1, c),
-            mov(true, 2, c),
             mov(true, 3, c),
             0xca02_0021,                                   // eor x1, x1, x2
             0xd35b_fc02,                                   // lsr x2, x0, #27 (ubfm immr 27, imms 63)
             0xca02_7021,                                   // eor x1, x1, x2, lsl #28
-            0xb500_0001 | 2 << 5,                          // cbnz x1, +8
-            b(at + 52, entry),
-            0x1000_0001,
-            b(at + 60, head_at(at + 60, GUARD_MISS as u64)),
+            cbz_x1(at + 44, entry),                        // cbz x1, entry
+            0x1000_0001,                                   // adr x1, .
+            b(at + 52, head_at(at + 52, GUARD_MISS as u64)),
+            0,
+            0,
         ]
     }
     /// Frame-keyed plan 8.2, U3 guard A: the 16 words of the guard stub of a guarded block at `rip` (frame `gpa`, under its code `generation`), placed at code-area
@@ -3662,9 +3668,11 @@ pub mod cache {
             u64::from(self.hot_body)
         }
         /// The value [`Block::hot_body`] holds for a block split at `hot_size` with its hot copy at `hot`.
+        /// Aligns the hot entry PC (`hot_body + ENTRY_OFFSET`) to an 8-byte boundary (0 or 4 bytes of padding).
         pub fn hot_body_for(&self) -> u32 {
             let (e, n) = self.exits();
-            self.hot + 4 * e[..n].iter().filter(|&&x| x > self.hot_size).count() as u32
+            let base = self.hot + 4 * e[..n].iter().filter(|&&x| x > self.hot_size).count() as u32;
+            if (base + super::ENTRY_OFFSET) & 7 != 0 { base + 4 } else { base }
         }
         /// Hot/cold, a split block: each exit word's code-area offset and its trampoline's: in place for an exit in its body
         /// or right after it (`hot_body + offset`), else one of the words before its body, in exit order.
@@ -7216,6 +7224,19 @@ mod tests {
         let body = b.hot_body();
         assert_eq!(b.probe_return_admitted(body + 0x40), 0x2_0040, "an exit's trampoline in place at hot_size");
         assert_eq!(b.probe_return_admitted(body + 0x44), body + 0x44);
+        // 8-byte hot entry alignment across both hot % 8 parities and 0..=4 trailing exits.
+        for hot in [0x1000u32, 0x1004] {
+            for after in 0..=4usize {
+                let mut a: super::cache::Block = unsafe { core::mem::zeroed() };
+                (a.code, a.code_size, a.hot, a.hot_size) = (0x2_0000, 0x80, hot, 0x40);
+                for k in 0..after {
+                    a.links[k] = super::LinkPoint { offset: 0x50 + 4 * k as u32, word: 0, target: 1 + k as u64 };
+                }
+                a.hot_body = a.hot_body_for();
+                assert_eq!((a.hot_body + super::ENTRY_OFFSET) & 7, 0, "hot={hot:#x} after={after}");
+                assert!(a.hot_body >= hot + 4 * after as u32 && a.hot_body <= hot + 4 * after as u32 + 4);
+            }
+        }
     }
     /// Every shared probe of a page-crossing store ([`super::probe`]), decoded field by field: for each (bitness, address
     /// register, width) the probe saves the return in d0, sends an armed breakpoint and (64-bit) a wrapping store or (32-bit)
@@ -7731,26 +7752,30 @@ mod tests {
         let (at, entry, gpa, generation) = (0x3_0000u64, 0x3_0000 + 76, 0x1234_5000u64, 0x1_0007u32);
         let w = guard_words_pic(at, entry, gpa, generation, gsv);
         assert_eq!(w[0], 0xd503_201f);
-        assert!((1..16).all(|k| !crate::shared::patchable(w[k], 0x1400_0000) || k == 13 || k == 15));
-        // The words' meaning: decoded here by their fixed fields.
+        assert!((1..16).all(|k| !crate::shared::patchable(w[k], 0x1400_0000) || k == 13));
+        // The words' meaning: decoded here by their fixed fields (12 insns + 1 branch on pass path).
         assert_eq!(w[1], 0xd34c_6801, "ubfx x1, x0, #12, #15");
         assert_eq!(w[3], 0x8b01_0c42, "add x2, x2, x1, lsl #3");
         assert_eq!(w[4] & 0xffc0_03ff, 0xf940_0041, "ldr x1, [x2, #off]");
-        assert_eq!(w[9], 0xca02_0021);
-        assert_eq!(w[10], 0xd35b_fc02, "lsr x2, x0, #27");
-        assert_eq!(w[11], 0xca02_7021, "eor x1, x1, x2, lsl #28");
-        assert_eq!(w[12], 0xb500_0041, "cbnz x1 to the miss words");
-        assert_eq!(at + 48 + 8, at + GUARD_MISS_ADR_PIC);
-        assert_eq!(w[14], 0x1000_0001, "adr x1, .");
+        assert_eq!(w[8], 0xca02_0021);
+        assert_eq!(w[9], 0xd35b_fc02, "lsr x2, x0, #27");
+        assert_eq!(w[10], 0xca02_7021, "eor x1, x1, x2, lsl #28");
+        assert_eq!(w[11] & 0xff00_001f, 0xb400_0001, "cbz x1, entry");
+        let cbz_delta = ((((w[11] >> 5) & 0x7_ffff) << 13) as i32 >> 13) as i64 * 4;
+        assert_eq!((at + 44).wrapping_add(cbz_delta as u64), entry);
+        assert_eq!(at + 48, at + GUARD_MISS_ADR_PIC);
+        assert_eq!(w[12], 0x1000_0001, "adr x1, .");
         let branch = |w: u32, from: u64| from.wrapping_add((((w << 6) as i32 >> 6) as i64 * 4) as u64);
-        assert_eq!(branch(w[13], at + 52), entry);
-        assert_eq!(branch(w[15], at + 60), head_at(at + 60, GUARD_MISS as u64));
-        // The table's address from x28, and the constant.
+        assert_eq!(branch(w[13], at + 52), head_at(at + 52, GUARD_MISS as u64));
+        assert_eq!((w[14], w[15]), (0, 0));
+        // The table's address from x28, and the constant (hw 0, 1, 3; hw 2 is omitted because always 0).
         let pages = u64::from(w[2] >> 10 & 0xfff) << 12;
         let base = if w[2] & 0xff00_0000 == 0x9100_0000 { gsv.wrapping_add(pages) } else { gsv.wrapping_sub(pages) };
         let table = base + u64::from(w[4] >> 10 & 0xfff) * 8;
         assert_eq!(table as i64 - gsv as i64, ctlb_delta(gsv));
-        let c = (5..9).fold(0u64, |v, k| v | u64::from(w[k] >> 5 & 0xffff) << (16 * (k - 5)));
+        let c = u64::from(w[5] >> 5 & 0xffff)
+            | u64::from(w[6] >> 5 & 0xffff) << 16
+            | u64::from(w[7] >> 5 & 0xffff) << 48;
         // The model: passes iff the eor chain leaves 0.
         let passes = |x0: u64, slot_of: &dyn Fn(u64) -> u64| {
             let x1 = x0 >> 12 & (CTLB_ENTRIES as u64 - 1);
