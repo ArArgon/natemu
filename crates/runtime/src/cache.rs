@@ -1297,46 +1297,36 @@ fn vm_slots() -> &'static [AtomicU64] {
     }
 }
 /// D10: `context`'s VM-wide dispatcher slot, claimed if it has none ([`crate::cache_s1::claim_slot`]); 0: none is free.
+#[allow(dead_code)]
 fn vm_slot(context: u64) -> usize {
     crate::cache_s1::claim_slot(vm_slots(), context)
 }
 /// Perf chunk 12: table `t` now holds `context`'s entries: its slot (bound before, else a free one; none free: 0, its
 /// blocks exit to the miss) names `t`.
 fn bind_slot(t: usize, context: u64) {
-    // D10: the slot's number is the VM's ([`vm_slot`]); which table it names here is this vCPU's.
-    // Once `slots_full != 0`, still look up contexts that already own a VM slot (read-only) rather than
-    // falling back to `DISPATCH_MISS`, which would disagree with peers holding that slot.
-    let k = if control().slots_full != 0 {
-        crate::cache_s1::find_slot(vm_slots(), context)
-    } else {
-        vm_slot(context)
-    };
-    {
+    // D10: the slot's number is the VM's ([`crate::cache_s1::bind_slot_in`]); which table it names here is this vCPU's.
+    let (writes, count) = {
         let c = control();
-        if k != 0 {
-            #[cfg(feature = "link-check")]
-            if c.slot_contexts[k] != area::NO_CONTEXT && c.slot_contexts[k] != context {
+        crate::cache_s1::bind_slot_in(
+            vm_slots(),
+            &c.l1_contexts,
+            &mut c.l1_slots,
+            &mut c.slot_contexts,
+            &mut c.slots_full,
+            t,
+            context,
+            |_k, _prev, _ctx| {
+                #[cfg(feature = "link-check")]
                 crate::execution::halt_native(
-                    [k as u64, c.slot_contexts[k], context],
+                    [_k as u64, _prev, _ctx],
                     natemu_abi::execution::stop::LINK_CHECK,
                 );
-            }
-            c.slot_contexts[k] = context;
-        } else {
-            c.slots_full = 1;
-        }
+            },
+        )
+    };
+    for &(k, tbl) in &writes[..count] {
+        write_slot(k, Some(tbl));
     }
-    if k != 0 {
-        write_slot(k, Some(t));
-        // No other table names it any more (a context holds one table).
-        let c = control();
-        for other in (0..area::L1_TABLES).filter(|&o| o != t) {
-            if c.l1_slots[other] == k as u64 {
-                c.l1_slots[other] = 0;
-            }
-        }
-    }
-    control().l1_slots[t] = k as u64;
 }
 /// Perf chunk 12: the head offset a computed exit of a block of `context` placed now branches to (in the head alias of
 /// its own region, [`area::head_at`]): the slot of the current table's context when that is `context` ([`select_l1`] ran

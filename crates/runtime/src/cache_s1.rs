@@ -53,6 +53,78 @@ pub fn find_slot(slots: &[AtomicU64], context: u64) -> usize {
     0
 }
 
+/// D10 (`[B-SELECT-L1-POST-RESET]`): binds `context` to table `t` using VM-wide `vm_slots` and this vCPU's
+/// per-table/per-slot tracking (`l1_contexts`, `l1_slots`, `slot_contexts`, `slots_full`), returning the
+/// `(slot, table)` pairs whose dispatcher slot code must be rewritten via `write_slot(k, Some(tbl))`.
+///
+/// - When `*slots_full == 0`, claims via `claim_slot`; when `*slots_full != 0`, looks up read-only via `find_slot`
+///   so contexts already owning a VM slot keep binding it instead of falling back to `DISPATCH_MISS`.
+/// - On the single `k == 0 && *slots_full == 0` transition per epoch (before setting `*slots_full = 1`), resolves
+///   every other live table `o != t` that still has `l1_slots[o] == 0` (e.g. retained across `cache::reset()`) via
+///   read-only `find_slot`, so `select_l1` can keep its O(1) `slots_full == 0` fast-path guard without leaving any
+///   already-slotted context stranded on `DISPATCH_MISS`.
+#[allow(clippy::too_many_arguments)]
+pub fn bind_slot_in(
+    vm_slots: &[AtomicU64],
+    l1_contexts: &[u64; natemu_abi::execution::cache::L1_TABLES],
+    l1_slots: &mut [u64; natemu_abi::execution::cache::L1_TABLES],
+    slot_contexts: &mut [u64; natemu_abi::execution::cache::DISPATCH_SLOTS],
+    slots_full: &mut u64,
+    t: usize,
+    context: u64,
+    mut check_slot: impl FnMut(usize, u64, u64),
+) -> ([(usize, usize); natemu_abi::execution::cache::L1_TABLES], usize) {
+    use natemu_abi::execution::cache::{L1_TABLES, NO_CONTEXT};
+    let mut writes = [(0usize, 0usize); L1_TABLES];
+    let mut count = 0usize;
+    let was_full = *slots_full != 0;
+    let k = if was_full {
+        find_slot(vm_slots, context)
+    } else {
+        claim_slot(vm_slots, context)
+    };
+    if k != 0 {
+        if slot_contexts[k] != NO_CONTEXT && slot_contexts[k] != context {
+            check_slot(k, slot_contexts[k], context);
+        }
+        slot_contexts[k] = context;
+        for (other, slot) in l1_slots.iter_mut().enumerate() {
+            if other != t && *slot == k as u64 {
+                *slot = 0;
+            }
+        }
+        l1_slots[t] = k as u64;
+        writes[count] = (k, t);
+        count += 1;
+        return (writes, count);
+    }
+    l1_slots[t] = 0;
+    if !was_full {
+        for (o, &ctx_o) in l1_contexts.iter().enumerate() {
+            if o == t || l1_slots[o] != 0 || ctx_o == NO_CONTEXT {
+                continue;
+            }
+            let k2 = find_slot(vm_slots, ctx_o);
+            if k2 != 0 {
+                if slot_contexts[k2] != NO_CONTEXT && slot_contexts[k2] != ctx_o {
+                    check_slot(k2, slot_contexts[k2], ctx_o);
+                }
+                slot_contexts[k2] = ctx_o;
+                for (other, slot) in l1_slots.iter_mut().enumerate() {
+                    if other != o && *slot == k2 as u64 {
+                        *slot = 0;
+                    }
+                }
+                l1_slots[o] = k2 as u64;
+                writes[count] = (k2, o);
+                count += 1;
+            }
+        }
+        *slots_full = 1;
+    }
+    (writes, count)
+}
+
 /// Result of resolving a candidate block's mapping in `find_executable` / `execute_match`.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

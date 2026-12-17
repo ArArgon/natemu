@@ -67,6 +67,76 @@ fn d10_find_slot_returns_existing_slot_when_full_and_zero_for_extra() {
     assert_eq!(s1::find_slot(&table, extra), 0);
 }
 
+/// D10 (`[B-SELECT-L1-POST-RESET]`): after `cache::reset()`, retained table `now` still holds `l1_contexts[now] = A`
+/// with `l1_slots[now] = 0` and `slots_full = 0`. If peers fill slots `1..=127` (with `A` owning slot `k`) and this
+/// vCPU binds an unslotted context `B` to another table `t_B != now`, the single `slots_full: 0 -> 1` transition
+/// resolves `l1_slots[now]` to `k` (and records `slot_contexts[k] = A` + returns `(k, now)` for `write_slot`) so
+/// later O(1) `select_l1(A)` hits never strand `A` on `DISPATCH_MISS`.
+#[test]
+fn d10_post_reset_retained_table_resolves_slot_on_slots_full_transition() {
+    let vm_slots = slots();
+    // Peers fill all 127 VM slots (`0..127`), with `ctx_a = 42` owning slot `43` and `ctx_c = 7` owning slot `8`.
+    for c in 0..cache::DISPATCH_SLOTS as u64 - 1 {
+        assert_eq!(s1::claim_slot(&vm_slots, c), c as usize + 1);
+    }
+    let ctx_a = 42u64;
+    let ctx_b = 99_999u64; // unslotted (128th context)
+    let ctx_c = 7u64;
+    let ctx_unslotted_retained = 88_888u64;
+
+    // Post-reset per-vCPU state: tables 0, 2, 3 retained contexts across reset with `l1_slots == 0`, `slots_full == 0`.
+    let mut l1_contexts = [cache::NO_CONTEXT; cache::L1_TABLES];
+    let mut l1_slots = [0u64; cache::L1_TABLES];
+    let mut slot_contexts = [cache::NO_CONTEXT; cache::DISPATCH_SLOTS];
+    let mut slots_full = 0u64;
+    l1_contexts[0] = ctx_a;
+    l1_contexts[1] = ctx_b;
+    l1_contexts[2] = ctx_c;
+    l1_contexts[3] = ctx_unslotted_retained;
+
+    // Binding unslotted `B` onto table 1 triggers the one-time `slots_full: 0 -> 1` transition.
+    let (writes, count) = s1::bind_slot_in(
+        &vm_slots,
+        &l1_contexts,
+        &mut l1_slots,
+        &mut slot_contexts,
+        &mut slots_full,
+        1,
+        ctx_b,
+        |k, prev, ctx| panic!("unexpected slot conflict k={k} prev={prev} ctx={ctx}"),
+    );
+    assert_eq!(slots_full, 1);
+    assert_eq!(l1_slots[1], 0, "unslotted B gets slot 0 (DISPATCH_MISS)");
+    assert_eq!(l1_slots[0], 43, "retained table 0 (A) must resolve to its peer slot 43");
+    assert_eq!(l1_slots[2], 8, "retained table 2 (C) must resolve to its peer slot 8");
+    assert_eq!(l1_slots[3], 0, "unslotted retained table 3 stays 0");
+    assert_eq!(slot_contexts[43], ctx_a);
+    assert_eq!(slot_contexts[8], ctx_c);
+    assert_eq!(&writes[..count], &[(43, 0), (8, 2)]);
+
+    // Simulate `dispatcher_for(A)` on table 0 without calling `bind_slot` again (since `slots_full == 1`):
+    let k_a = l1_slots[0] as usize;
+    assert!(k_a == 43 && l1_contexts[0] == ctx_a && slot_contexts[k_a] == ctx_a);
+
+    // Subsequent bind of another already-slotted context `ctx_d = 100` onto table 1 while `slots_full == 1`
+    // uses read-only `find_slot` and binds slot 101 directly.
+    let ctx_d = 100u64;
+    l1_contexts[1] = ctx_d;
+    let (writes2, count2) = s1::bind_slot_in(
+        &vm_slots,
+        &l1_contexts,
+        &mut l1_slots,
+        &mut slot_contexts,
+        &mut slots_full,
+        1,
+        ctx_d,
+        |k, prev, ctx| panic!("unexpected slot conflict k={k} prev={prev} ctx={ctx}"),
+    );
+    assert_eq!(l1_slots[1], 101);
+    assert_eq!(slot_contexts[101], ctx_d);
+    assert_eq!(&writes2[..count2], &[(101, 1)]);
+}
+
 /// Piece L: a model of the resident's linear index over an L1 of `(tag, block, large)` entries by `(table, slot)`.
 struct Lin {
     arena: Vec<cache::L1FrameItem>,
