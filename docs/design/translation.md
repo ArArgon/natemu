@@ -1,6 +1,6 @@
 # Translation: from x86 bytes to code that runs in the VM
 
-Status: current as of December 16, 2026 (`multiblock-opt-v2`, `MODE = 68`, FEX `6f5b5c2`). Written from the code; where an
+Status: current as of December 17, 2026 (`multiblock-opt-v2`, `MODE = 68`, FEX `03299ee`). Written from the code; where an
 older page says otherwise, the code holds. Numbers live on [the benchmarks page](../dev/benchmarks.md); how a compile's
 cost is measured is in [fexc-compile-cost.md](../dev/fexc-compile-cost.md).
 
@@ -105,7 +105,14 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
 
 - **L1.** Each code context has a dispatcher slot (VM-wide numbering, `vm_slot`) that hashes the RIP (bits 14:0 folded
   with 29:15 and 44:30) into a two-way data table (`cache::DL1`; `dispatch_template` in `crates/runtime/src/gates.S`)
-  and branches to the entry found, or to `svc #MISS`. Filling or emptying an entry is two stores. A CR3 load empties
+  and branches to the entry found, or to `svc #MISS`. Filling or emptying an entry is two stores. `cache::bind_slot`
+  delegates to `cache_s1::bind_slot_in`: while `slots_full == 0` it claims a VM slot via `claim_slot`; once
+  `slots_full != 0` it falls back to read-only `cache_s1::find_slot` (`SeqCst` scan without `compare_exchange`) so
+  contexts that already own a VM slot keep binding it instead of disagreeing with peer vCPUs via `DISPATCH_MISS`. On
+  the single `k == 0 && slots_full == 0` transition per epoch (before setting `slots_full = 1`), `bind_slot_in` also
+  scans all other live L1 tables (`l1_contexts[o] != NO_CONTEXT && l1_slots[o] == 0`, such as tables retained across
+  `cache::reset()`) and binds any peer-owned VM slot via `find_slot`, keeping `select_l1`'s O(1) `c.slots_full == 0`
+  fast-path guard intact. A CR3 load empties
   the non-global entries (`cache::tlb`); global ones stay. A global flush clears L1 and GTLB through private EL1-only
   128-byte dirty-group bitmaps (`Control::l1_dirty_any`, `l1_dirty`, `gtlb_dirty`) and tags `LIN_GLOBAL` chains with
   `global_epoch`.
@@ -200,7 +207,11 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
   interrupted block runs from a private copy whose exits are `STOP_WORD` (`cache::tail`), so no shared word is patched;
   a block with no tail form is stepped to its next exit.
 - **Self-modifying code.** A write to a page holding translations kills its blocks (R4); when the running block came from
-  that page, the writing instruction runs alone in the step slot (`code_written`).
+  that page, the writing instruction runs alone in the step slot (`code_written`). Host instruction fetches in
+  `crates/host/src/execution.rs:copy_out` read naturally aligned 8-byte words via `AtomicU64::load(Relaxed)` (falling
+  back to aligned `AtomicU32`/`AtomicU8` only at sub-8-byte end-of-RAM edges, with `gpa.checked_add(length)`), so
+  concurrent naturally aligned 4-byte/8-byte cross-modifying code stores (such as x86 `xchgl` -> ARM64 `SWPAL`) are
+  never torn across unaligned prefix/suffix fetches.
 - **No stop for guest instructions.** No instruction a guest can execute stops the machine: it gets x86 behaviour or a
   recorded, guest-visible deviation (owner rule, November 6).
 
@@ -404,31 +415,45 @@ untouched when `multiblock = "off"`.
   the resident sets the 1-word `State::region_request = 1` (keeping `STAGING_VA` host-to-resident write-only, with no
   4 KiB guest memcpy); the host reads the 4 KiB page directly from `Area::ram` at `s.fetch[0]` and falls back cleanly to
   ordinary single-block `fexc` on compiler decline, spill, or unexpected release admission refusal.
-- **Variant C (+ SSE/AVX) CFG compiler (`tools/fexc/fexc.cpp` `DiscoverRegion` & FEX `6f5b5c2`):** discovers reducible
-  single-page `[0, 4096)` CFGs within budgets of `<= 16` blocks, `<= 128` instructions, and `<= 4` merged external
-  literal exits (`CALL` exits never merge), requiring at least one closed loop or internal taken edge plus join. Admits
-  integer plus standard SSE/SSE2/SSSE3/SSE4/AVX/AVX2/FMA scalar/vector ops (cutting `x87`, `MMX`, `mmreg`, gathers,
-  `XSAVE`/`XRSTOR`, `LOCK`/RMW, `REP`/strings, helper `DIV`/`IDIV`, `SYSTEM`, CPL-0 inline self-exits, `CALL +0`
-  fallthrough, and any host breakpoint/limit/fence on the page). Multiple `RET`/computed exits share one
-  `RELOC_DISPATCH_BRANCH` (`b .`) tail word (each exit loads its target RIP into `x0` and branches there). Finalized
-  blocks are emitted in hot-trace / fallthrough-chain order (entry first, in-cycle chains contiguous, cold blocks last),
-  with a `loop_core` fallback when cold post-loop tails exceed stop-bound, spill, byte, or literal-exit budgets.
-  `FexcCarried` alignment propagation runs forward-only across non-stop forward edges and clears at every `RegionStop`
-  and backward branch (`JIT.cpp`). Every region emits an unconditional `+4` entry `NOP` and a `NOP` at each canonical
-  `RegionStop` header, with `FLAG_ALL` pinned on canonical stops in `RedundantFlagCalculationElimination`, `FoldBranch`
-  forbidden into canonical stops, and `OptimizeParity` iterated to fixed point across the CFG.
+- **Variant C (+ SSE/AVX) CFG compiler (`tools/fexc/fexc.cpp` `DiscoverRegion` & FEX `03299ee`):** discovers
+  single-page `[0, 4096)` CFGs (both reducible and irreducible multi-entry loops) within budgets of `<= 16` blocks and
+  `<= 128` instructions, requiring at least one closed loop or internal taken edge plus join. `MAX_LINK_POINTS = 4` is
+  preserved unchanged by ranking the hottest 4 external literal exits into `svc #LINK` slots (in-cycle non-cut
+  fallthrough/taken -> non-cycle non-cut by BFS hop -> `CALL` -> cut; `CALL` exits never merge) and routing any `>4`
+  colder external literal exits through `FexcSharedDispatchLabel` (`LoadConstant` + `FexcDispatchExit()`, 0 relocs,
+  0 link slots; `fexc_region_limit_links`). Admits integer, plain non-`LOCK` memory RMWs, and standard
+  SSE/SSE2/SSSE3/SSE4/AVX/AVX2/FMA scalar/vector ops (cutting `x87`, `MMX`, `mmreg`, gathers, `XSAVE`/`XRSTOR`,
+  `LOCK`/memory `XCHG`/`CMPXCHG`/`XADD`, `REP`/strings, helper `DIV`/`IDIV`, `SYSTEM`, CPL-0 inline self-exits,
+  `CALL +0` fallthrough, non-root `EVEX`/`decoder_error` as external exits while declining root `EVEX`, and any host
+  breakpoint/limit/fence on the page). Multiple `RET`/computed exits and `>4` cold literal exits share one
+  `RELOC_DISPATCH_BRANCH` (`b .`) tail word (each exit loads its target RIP into `x0` and branches there). Irreducible
+  multi-entry loops are handled via 3-color DFS from block 0 (fallthroughs ordered before taken edges), marking every
+  DFS backedge target as a canonical `RegionStop` header. Finalized blocks are emitted in hot-trace / fallthrough-chain
+  order (entry first, in-cycle chains contiguous, cold blocks last), with a `loop_core` fallback when cold post-loop
+  tails exceed stop-bound, spill, byte, or exit budgets, and mid-block `RegionStop` splitting across up to 4 lowering
+  passes (`AnalyzeRegionStopBound` weighted DP) when a single block exceeds 256 native words. `FexcCarried` alignment
+  propagation runs forward-only across non-stop forward edges and clears at every `RegionStop` and backward branch
+  (`JIT.cpp`). Every region emits an unconditional `+4` entry `NOP` and a `NOP` at each canonical `RegionStop` header,
+  with `FLAG_ALL` pinned on canonical stops in `RedundantFlagCalculationElimination`, `FoldBranch` forbidden into
+  canonical stops, and `OptimizeParity` iterated to fixed point across the CFG.
 - **Mandatory release admission & debug `iced-x86` cross-check (`crates/host/src/admission.rs`, `structure.rs`):**
   `verify_region()` runs unconditionally in release builds (independent of `--code-shape`) and enforces:
   `0 <= span_lo <= (rip & 4095) < hi <= 4096`, `guest_bytes == hi - span_lo`, `spill_bytes == 0`, `RELOCATABLE == 0`,
   `stops_count > 0`; `RegionStop` exclusion from `+0`/`+4`/exits/`svc`/`dispatch`/stubs/FMA/interior sealed moves and
-  access-site instructions; reachability and 3-color DFS acyclicity after cutting at `RegionStop`s and external sinks;
+  access-site instructions; `ComputedExit::Literal` verification (0..=3 `movk` walkback, `move_sequence`, empty
+  `branches_into(move_start, src)`, `stop_forbidden` on `move_start..=branch_at`, skipping `GUARD` for literals);
+  region `link_point` sealing via `branches_into(at, words.end)` blocking backward branches from after `svc #LINK` into
+  `(lp.offset, svc_off]`; reachability and 3-color DFS acyclicity after cutting at `RegionStop`s and external sinks;
   DP longest-path `<= 256` retired native words from every reachable interruptible word (including inside probes via
   their return offset) to a stop or sink; `NZCV_SAVED`/`NZCV_PSTATE`/`cf_inverted` proof across all paths to sites,
-  stubs, and computed exits; two-hop elided-`jmp` literal exits restricted strictly to unconditional direct `jmp`
-  (`0xeb`/`0xe9`) targeting the literal exit; and `ProbeBranch`-safe alignment checks (`aligned()` clears alignment masks
-  at `RegionStop`s and actual backward branches `Insn::B | Insn::Cond` without wiping on `Insn::ProbeBranch` return
-  edges). Debug/test builds and `--code-shape` additionally run an independent `iced-x86` decode over `snapshot[lo..hi]`
-  verifying instruction boundaries and CFG edge fidelity.
+  stubs, and computed exits; unified 16-step cycle-safe `walk_trivial_chain` (accepting only pure architectural x86
+  NOPs and 64-bit unconditional direct near `jmp`s `0xeb`/`0xe9` without `0x66`) shared by `trivial_chain_reaches`,
+  `push_trivial_chain_targets`, and `verify_region_iced` (with a dynamic `vec![false; entries.len()]` visited bitset so
+  `>64` `PcEntry` items at one `native_offset` cannot shift-overflow); and `ProbeBranch`-safe alignment checks
+  (`aligned()` clears alignment masks at `RegionStop`s and actual backward branches `Insn::B | Insn::Cond` without
+  wiping on `Insn::ProbeBranch` return edges or single-block bulk-loop backward fallthroughs). Debug/test builds and
+  `--code-shape` additionally run an independent `iced-x86` decode over `snapshot[lo..hi]` verifying instruction
+  boundaries and CFG edge fidelity.
 - **Resident execution, inclusive span, bounded stops & guards (`crates/runtime/src/cache.rs`, `cache_s1.rs`,
   `execution.rs`):** `REGION` blocks place unsplit (`hot_size = 0`) with single-page `guard_lead` (`crosses = false`).
   All span consumers (`limited`, `debug_refuses`, `lin_keys`, `l1_filter_mark`, `check_l1_lists`, `check_invlpg`,
@@ -437,10 +462,17 @@ untouched when `multiblock = "off"`.
   `TAIL_FLAG | REGION` and `span_lo` (reading `RegionStop[]` through epoch-checked `tail_origin`); `cache::tail` arms
   every `RegionStop.native_offset` with `STOP_WORD`, and `doorbell`/`stopped` recognize `region_stop_boundary` to bank
   canonical architectural state (`cf_inverted = true`). Fault, MMIO, step, and diagnostic paths resolve RIPs via
-  page-base `guest_rip_at(b, guest_offset)` (`(rip & !0xfff) + guest_offset` when `REGION` is set). `find_from`,
-  `sys_commit`, and `try_enter` step once rather than entering `SLOTTED | REGION` blocks under `RFLAGS.RF` or an
-  `MOV SS`/`STI` shadow, and `aborted_slow`/`step_fp_site`/`step_taken` exclude `REGION` origins from first-site `RF`
-  ownership.
+  page-base `guest_rip_at(b, guest_offset)` (`(rip & !0xfff) + guest_offset` when `REGION` is set). Under `RFLAGS.RF`
+  or interrupt shadows, `region_needs_step(s)` only forces single-stepping on `REGION` blocks when `mov_ss != 0`, or
+  when `RFLAGS.RF` is set alongside active debug breakpoints (`DR7_ENABLES != 0`), `RFLAGS.TF`, or `s.debug != 0` —
+  plain `RF` (set on `#PF` `IRETQ` frames with `DR7 == 0`) and `sti_shadow` (without `mov_ss`) enter `REGION` directly
+  (`first_test_fires` checks `entry_goff = (block.rip & 0xfff) as u32` for `!AFP` `DENORM` checks at region entry).
+  When a loop-header `REGION` entered under `sti_shadow` (`shadow_entry`) or `RFLAGS.RF` (`rf_entry_pc`) is interrupted
+  in `[ENTRY_OFFSET..=stops[0].native_offset]`, shared `try_step_region_entry_shadow` (invoked by both `doorbell` and
+  `resume_interrupted` before `cache::tail(b, true)`) banks canonical state at `b.rip`, clears stepping state, restores
+  `sti_shadow` if active, and steps one instruction via `step_here`; `step_taken` preserves `rf_entry_pc` while `elr`
+  remains within `[ENTRY_OFFSET..=stops[0].native_offset]` and clears it once past `stops[0]`. `aborted_slow`,
+  `step_fp_site`, and `step_taken` continue to exclude `REGION` origins from first-site `RF` ownership.
 
 ### Promotion design constraints
 
