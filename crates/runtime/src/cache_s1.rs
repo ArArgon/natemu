@@ -415,7 +415,7 @@ pub fn plan_guard_forward_in(
     }
 }
 
-/// Converts a dead guard stub's final `b GUARD_MISS` word (at `stub + 60` for PIC, `stub + 56` for non-PIC)
+/// Converts a dead guard stub's final `b GUARD_MISS` word (at `stub + 52` for PIC, `stub + 56` for non-PIC)
 /// into `b` the dispatcher slot of `dead.context` in the stub's own region head.
 /// Returns `true` iff the patch succeeded (caller increments `guard_checked`).
 #[allow(dead_code)]

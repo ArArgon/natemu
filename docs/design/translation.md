@@ -149,8 +149,9 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
 - **Link forms** (`cache::link`, `link_fast` sharing L1/L2 lookup through `SysFastOutcome`, decided by
   `cache_s1::link_decide`; counted as `unified::FORMS`): **local**, a direct `b` when every page and frame the target
   covers occurs in the source; **guarded**, a direct `b` into the target's guard stub, which checks the target's page,
-  frame and generation in the vCPU's code TLB (guard A, `ctlb_fill`, `guard_missed`; kernel one-page targets through the
-  global-page code TLB, `gtlb_*`); **checked**, through the dispatcher slot; **computed**, the block's one indirect exit.
+  frame and generation in the vCPU's code TLB (guard A, `ctlb_fill`, `guard_missed`; `guard_words_pic` runs 12
+  instructions / 1 pass-path branch with `GUARD_MISS_ADR_PIC = 48` and miss branch at `+52`; kernel one-page targets
+  through the global-page code TLB, `gtlb_*`); **checked**, through the dispatcher slot; **computed**, the block's one indirect exit.
   Direct links are written by `link_fast` or pre-linked at placement (`prelink_placed`, honoring `peek_spec_ok` for
   `x87_varied` blocks) only once every peer has passed through its resident since the target's code was synchronized
   (`synced` against the block's `stamp`) and while no breakpoint is armed; links are never undone before a flush. A dead
@@ -173,7 +174,8 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
 - **Units.** `--ext-conds 4` continues a conditional branch's fall-through, up to 4 conditional exits; single entry,
   forward only.
 - **Hot/cold layout** (`cache::split`, `SegFill::zone`): the words up to a block's first exit are copied into a dense
-  hot zone at the start of a 32 KiB segment and entered there; exits, metadata and the rest stay in the cold copy,
+  hot zone at the start of a 32 KiB segment and entered there; `Block::hot_body_for()` pads by 0 or 4 bytes (`NOP`) so
+  the hot entry PC (`hot_body + ENTRY_OFFSET`) is 8-byte aligned; exits, metadata and the rest stay in the cold copy,
   which every exit, link, stop and site names.
 - **Stack checks.** `--push-run` checks page crossing once per run of stack stores on a base known aligned; when it
   fires the instruction runs alone in a step block, and after 16 firings the vCPU's code context changes to code with
@@ -274,18 +276,23 @@ round trip, FEX IR/register allocation, and host admission for covered 64-bit bl
   flags are dead. Other compares keep the difference in the parity register and defer only the auxiliary-carry
   calculation. The stub restores flags before the patchable link. Memory operands retain their original fault
   site and the stub uses the loaded value, so no memory access is repeated.
-- **MOV store checks.** Two to four consecutive 4- or 8-byte stores can share a base alignment test when all use
+- **MOV & stack store checks.** Forward per-block 8-byte GPR alignment tracking (`aligned_mask`, gated by
+  `EmitConfig::push_run_ok` bound to `stack_traps < STACK_TRAP_LIMIT`) lets the first naturally aligned 2/4/8-byte `RSP`
+  store emit `fexc`'s 2-word `kind::STACK` check (`and x0, x8, #7; cbnz x0, brk #10`) and propagate alignment across
+  stack/frame instructions. Two to four consecutive 4- or 8-byte stores can share a base alignment test when all use
   the same width, a plain common base, and displacements divisible by the width. The aligned path issues the stores
   in guest order. The unaligned path checks each access in turn, so a completed split resumes before any later
   check. This costs one extra `Site` per store except the last, whose original store instruction is reused.
   A RIP-relative store can omit the split test if its last byte fits on the same page as its first. Template reuse
   and PIC sharing preserve the page offset. Neither optimization applies to FS or GS overrides.
-- **Unified store integration (R1–R7 unchanged):** single-page blocks only (`source_gpa[1] == u64::MAX`), `hot_size = 0`,
-  body starting at `ENTRY_OFFSET` (`code + 4`; with `debug.translation.promotion = "off"`, no prologue, slot, or
-  far-forwarding stub). `cache::place_tier0` calls `reserve_store_code(size, lead, 0)` (linear placement without hot/cold
-  splitting) and `publish_and_prelink` into the normal shared L2, with `RELOC_MOVE` relocations so `cache::share` PIC
-  sharing applies automatically. Tier-0 blocks share the exact same lifetime as `fexc` blocks (R4 page-gen kill, R5
-  whole-store flush). `Block::flags` bit `TIER0` (`1 << 26`) is diagnostic only.
+- **Unified store integration (R1–R7 unchanged):** single-page blocks only (`source_gpa[1] == u64::MAX`), body starting
+  at `ENTRY_OFFSET` (`code + 4`; with `debug.translation.promotion = "off"` or `"hot-page"`, no prologue, slot, or
+  far-forwarding stub). `EmittedBlock::hot_body_end` gives the exact hot/cold split point so unslotted Tier-0 blocks
+  split in `cache::place_tier0` and `cache::copy` (`cache::split` re-points cold `kind::SPLIT` stub returns to
+  `hot_at()`, restored by `admitted_tier0_return()` in `unlinked_word`/`share`/`copy`; `SLOTTED` blocks keep
+  `hot_size = 0`), publishing via `publish_and_prelink` into the normal shared L2, with `RELOC_MOVE` relocations so
+  `cache::share` PIC sharing applies automatically. Tier-0 blocks share the exact same lifetime as `fexc` blocks
+  (R4 page-gen kill, R5 whole-store flush). `Block::flags` bit `TIER0` (`1 << 26`) is diagnostic only.
 - **Counters (`Tier0Stats`, `k1.tier0`):** per-vCPU compilation, refusal, size, stage-tick (`mark`/`decode`/`emit`/`icache`/
   `publish`), and 512-bucket `stop_index` counters on the slow compile path, omitted from `k1` JSON when all zero.
 

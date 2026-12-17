@@ -630,27 +630,38 @@ impl<'a> Emitter<'a> {
         self.clear_aligned(real);
     }
 
-    fn store_known_aligned(&self, i: &Insn, size: u8) -> bool {
+    fn store_has_aligned_offset(&self, i: &Insn, size: u8) -> bool {
         matches!(size, 2 | 4 | 8)
             && !matches!(i.seg, Seg::Fs | Seg::Gs)
-            && i.base < 16
-            && self.is_aligned(i.base)
             && (i.disp & u64::from(size - 1)) == 0
             && (i.index == NONE
                 || (i.index < 16
                     && (((1u8 << i.scale) & (size - 1)) == 0 || self.is_aligned(i.index))))
     }
 
+    fn store_known_aligned(&self, i: &Insn, size: u8) -> bool {
+        self.store_has_aligned_offset(i, size) && i.base < 16 && self.is_aligned(i.base)
+    }
+
     fn store_can_stack_check(&self, i: &Insn, size: u8) -> bool {
-        self.push_run_ok
-            && matches!(size, 2 | 4 | 8)
-            && !matches!(i.seg, Seg::Fs | Seg::Gs)
-            && i.base == 4
-            && !self.is_aligned(4)
-            && (i.disp & u64::from(size - 1)) == 0
-            && (i.index == NONE
-                || (i.index < 16
-                    && (((1u8 << i.scale) & (size - 1)) == 0 || self.is_aligned(i.index))))
+        self.push_run_ok && i.base == 4 && !self.is_aligned(4) && self.store_has_aligned_offset(i, size)
+    }
+
+    fn push_need_split(
+        &mut self,
+        size: u8,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+    ) -> Result<bool, ()> {
+        if self.is_aligned(4) {
+            return Ok(false);
+        }
+        if size == 8 && self.push_run_ok {
+            self.emit_stack_check(guest_off, insn_nat_off, insn_cf_inv, 8)?;
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// Emits `and x0, xRSP, #7; cbnz x0, cold_stack` (`kind::STACK`, `brk #10`) and marks `RSP`
@@ -1602,14 +1613,7 @@ impl<'a> Emitter<'a> {
         insn_nat_off: u32,
         insn_cf_inv: bool,
     ) -> Result<(), ()> {
-        let emit_split = if self.is_aligned(4) {
-            false
-        } else if self.push_run_ok {
-            self.emit_stack_check(guest_off, insn_nat_off, insn_cf_inv, 8)?;
-            false
-        } else {
-            true
-        };
+        let emit_split = self.push_need_split(8, guest_off, insn_nat_off, insn_cf_inv)?;
         self.emit_store_ea_inner(
             EaMode::DirectImm {
                 base: gpr(4),
@@ -2614,14 +2618,7 @@ impl<'a> Emitter<'a> {
                     self.emit_push64_pre(gpr(r), guest_off, insn_nat_off, insn_cf_inv)?;
                 } else {
                     let val_reg = self.reg_or_tmp(SCR_T2, r, size, i.rex, false)?;
-                    let need_split = if self.is_aligned(4) {
-                        false
-                    } else if size == 8 && self.push_run_ok {
-                        self.emit_stack_check(guest_off, insn_nat_off, insn_cf_inv, 8)?;
-                        false
-                    } else {
-                        true
-                    };
+                    let need_split = self.push_need_split(size, guest_off, insn_nat_off, insn_cf_inv)?;
                     self.code.sub_imm(true, SCR_ADDR, gpr(4), u16::from(size), false)?;
                     let ea = EaMode::DirectImm {
                         base: SCR_ADDR,

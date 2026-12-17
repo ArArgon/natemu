@@ -47,7 +47,7 @@ Cases (vCPU 0 is the writer or coordinator; the others are readers):
   vCPU (a stub's first misses, before it is made checked; without it every call through the dead stub is one) and
   `guard_miss_dead` at most 4 per kill and vCPU; `debug.translation.check_links` set, every vCPU's `check_links` must pass (the host accepts the checked word only at a
   dead stub, to its own context's slot). `far-pic` the same over `pic`'s layout (the position-independent stub's
-  miss word, +60); `far-global` at CPL 0 with A's and B's frames at upper-half addresses through global leaves (CR4.PGE
+  miss word, +52); `far-global` at CPL 0 with A's and B's frames at upper-half addresses through global leaves (CR4.PGE
   set), so A's link to B is guarded by the global-page code TLB and the dead stubs are global ones.
 - `xas-link`: every vCPU has its own CR3; S (`jmp T`, T on the next page) maps the same frame in every space, T's page
   another frame per vCPU (`mov eax, 0x5000 + v; ret`): each vCPU calls S K times and gets its own T every time. `base`

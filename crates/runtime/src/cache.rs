@@ -135,7 +135,9 @@ fn split(b: &mut Block, sites: impl Iterator<Item = Site>) -> bool {
     if lost.get() {
         return false;
     }
-    if body != u64::from(b.hot) {
+    let (e, n) = b.exits();
+    let base = u64::from(b.hot) + 4 * e[..n].iter().filter(|&&x| x > b.hot_size).count() as u64;
+    if body != base {
         unsafe { ((code_write_va() + body) as *mut u32).write_volatile(natemu_abi::execution::NOP) };
     }
     let mut patch = [0; MAX_LINK_POINTS];
