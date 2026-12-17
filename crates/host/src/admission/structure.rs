@@ -1473,16 +1473,22 @@ impl<'a> Verifier<'a> {
             for s in sites {
                 let at = s.native_offset;
                 let w = self.word(at);
-                let ok = at >= ENTRY_OFFSET + 8
-                    && (s.width, s.data_class, s.imm, s.index_reg) == (ew, object::CLASS_FPR, 0, object::NO_REG)
+                let ldr_ok = (s.width, s.data_class, s.imm, s.index_reg) == (ew, object::CLASS_FPR, 0, object::NO_REG)
+                    && w & 0xffff_fc00 == ldr
+                    && (w >> 5 & 31, w & 31) == (u32::from(s.base_reg), u32::from(s.data_reg[0]));
+                let masked_ok = at >= ENTRY_OFFSET + 8
                     && self.word(at - 8) & umov.0 == umov.1
                     && self.word(at - 4) == tbz
-                    && w & 0xffff_fc00 == ldr
-                    && (w >> 5 & 31, w & 31) == (u32::from(s.base_reg), u32::from(s.data_reg[0]))
                     && self.instruction(at - 8).is_some_and(|(h, _)| h == g)
                     && self.branches_into(at - 8, at).next().is_none();
-                if !ok {
-                    return fail(&format!("its element load at {at:#x} is not `umov w0|x0; tbz w0|x0, #31|#63, +8; ldr s|d` as recorded"));
+                // All-ones gather peephole (FEX PR #6011): unconditional 1-word `ldr s|d` with no preceding
+                // `tbz`/`tbnz` and no branch targeting `at`.
+                let unmasked_ok = at >= ENTRY_OFFSET
+                    && (at < ENTRY_OFFSET + 4 || self.word(at - 4) & 0x7e00_0000 != 0x3600_0000)
+                    && self.instruction(at).is_some_and(|(h, _)| h == g)
+                    && self.branches_into(at.saturating_sub(4), at).next().is_none();
+                if !(ldr_ok && (masked_ok || unmasked_ok)) {
+                    return fail(&format!("its element load at {at:#x} is not `umov w0|x0; tbz w0|x0, #31|#63, +8; ldr s|d` or unconditional `ldr s|d` as recorded"));
                 }
             }
         }
@@ -7440,8 +7446,8 @@ mod tests {
             let rsites: Vec<Site> = (0..rh.sites_count as usize)
                 .map(|i| super::super::record::<Site>(&obj_rmw, rh.sites_offset as usize + i * size_of::<Site>()))
                 .collect();
-            assert!(rsites.iter().any(|s| s.rmw == object::RMW_STORE && s.nzcv == object::NZCV_SAVED),
-                    "expected plain RMW store site with NZCV_SAVED");
+            assert!(rsites.iter().any(|s| s.rmw == object::RMW_STORE && s.nzcv == object::NZCV_PSTATE),
+                    "expected plain unlocked RMW store site with NZCV_PSTATE (store-before-flags, no mrs nzcv)");
             assert!(rsites.iter().filter(|s| s.kind == object::kind::SPLIT).count() >= 2,
                     "expected SPLIT stubs for [rdi] and page-crossing RIP-relative RMW");
             check_both(&obj_rmw, 0x10_0000, &p, "b1_plain_rmw_and_rip_rel_split");
@@ -8002,12 +8008,33 @@ mod tests {
         //     must emit a fresh `STACK` check at `0x05`; stripping that 2nd `STACK` check must fail admission!
         {
             let mut spage = vec![0x90u8; 4096];
-            let scode: &[u8] = &[
+            // First verify RSP-preserving loop carries alignment across the backedge & RegionStop (1 STACK stub).
+            let preserve_code: &[u8] = &[
                 0x48, 0x89, 0x44, 0x24, 0x08, // 0x00: mov [rsp+8], rax (pre-header)
                 0x48, 0x89, 0x5c, 0x24, 0x10, // 0x05: mov [rsp+16], rbx (loop header = RegionStop!)
                 0x48, 0x83, 0xe9, 0x01, // 0x0a: sub rcx, 1
                 0x75, 0xf5, // 0x0e: jne 0x05
                 0xc3, // 0x10: ret
+            ];
+            spage[..preserve_code.len()].copy_from_slice(preserve_code);
+            let pobj = compile_region_obj(&spage, 0x10_0000, &["--push-run"]).unwrap();
+            admit_rel(&pobj, 0x10_0000, &spage).unwrap();
+            let ph: Header = super::super::record(&pobj, 0);
+            let pstacks = (0..ph.sites_count as usize)
+                .filter(|&i| super::super::record::<Site>(&pobj, ph.sites_offset as usize + i * size_of::<Site>()).kind == object::kind::STACK)
+                .count();
+            assert_eq!(pstacks, 1, "expected 1 STACK stub via fixed-point backedge alignment");
+
+            // Now misalign RSP inside the loop (`sub rsp, 4`): fixed-point MUST emit a 2nd STACK stub at 0x05,
+            // and removing it MUST fail admission under --code-shape!
+            spage.fill(0x90);
+            let scode: &[u8] = &[
+                0x48, 0x89, 0x44, 0x24, 0x08, // 0x00: mov [rsp+8], rax (pre-header)
+                0x48, 0x89, 0x5c, 0x24, 0x10, // 0x05: mov [rsp+16], rbx (loop header = RegionStop!)
+                0x48, 0x83, 0xec, 0x04, // 0x0a: sub rsp, 4 (misaligns RSP on backedge!)
+                0x48, 0x83, 0xe9, 0x01, // 0x0e: sub rcx, 1
+                0x75, 0xf1, // 0x12: jne 0x05
+                0xc3, // 0x14: ret
             ];
             spage[..scode.len()].copy_from_slice(scode);
             let sobj = compile_region_obj(&spage, 0x10_0000, &["--push-run"]).unwrap();
@@ -8024,7 +8051,7 @@ mod tests {
                 .filter(|(_, s)| s.kind == object::kind::STACK)
                 .map(|(i, _)| i)
                 .collect();
-            assert_eq!(stack_idxs.len(), 2, "expected fresh STACK stub after RegionStop (alignment must not leak across stop)");
+            assert_eq!(stack_idxs.len(), 2, "expected fresh STACK stub when loop backedge misaligns RSP");
             let second_stub = ssites[stack_idxs[1]];
             assert_eq!(second_stub.guest_offset, 0x05);
             // Locate the `cbnz x0, second_stub` + preceding `and x0, x8, #7`, replace both with `nop`, and delete
@@ -8894,5 +8921,54 @@ mod tests {
         bad[code_at + eor_off..code_at + eor_off + 4].copy_from_slice(&MOV_X0.to_le_bytes());
         let e = super::super::admit(&bad, 0x20000, &page, u64::MAX, true, false).unwrap_err();
         assert!(e.contains("branch-target check") || e.contains("guard") || e.contains("exit"), "tampered call [mem] guard: {e}");
+    }
+
+    #[test]
+    fn all_ones_gather_peephole_admission_and_tamper() {
+        let Some(fexc) = std::env::var_os("FEXC").map(std::path::PathBuf::from) else {
+            return;
+        };
+        // vpcmpeqd ymm2, ymm2, ymm2 (c5 ed 76 d2); vpgatherdd ymm0, [rdi + ymm1*4], ymm2 (c4 e2 6d 90 04 8f); ret (c3)
+        let hx = "c5ed76d2c4e26d90048fc3";
+        let p = std::env::temp_dir().join(format!("natemu-gather-allones-{}.obj", std::process::id()));
+        let out = std::process::Command::new(&fexc)
+            .args(["--hex", hx, "--rip", "0x10000", "--profile", "slice1", "--bulk", "--push-run", "--object"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "fexc failed: {}", String::from_utf8_lossy(&out.stderr));
+        let obj = std::fs::read(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        let src_bytes: Vec<u8> = (0..hx.len()).step_by(2).map(|i| u8::from_str_radix(&hx[i..i + 2], 16).unwrap()).collect();
+        let a = super::super::admit(&obj, 0x10000, &src_bytes, u64::MAX, true, false).expect("all-ones gather must admit");
+        assert!(a.bulk, "all-ones gather must remain bulk");
+
+        let h: Header = super::super::record(&obj, 0);
+        let code_at = h.code_offset as usize;
+        let sz = size_of::<object::Site>();
+        let elems: Vec<object::Site> = (0..h.sites_count as usize)
+            .map(|i| super::super::record::<object::Site>(&obj, h.sites_offset as usize + i * sz))
+            .filter(|s| object::gather_element(s))
+            .collect();
+        assert_eq!(elems.len(), 8, "vpgatherdd ymm must emit 8 GATHER_ELEMENT sites");
+        // Verify none of the 8 lanes has a `tbz` right before its `ldr s`!
+        for s in &elems {
+            let prev = u32::from_le_bytes(obj[code_at + s.native_offset as usize - 4..][..4].try_into().unwrap());
+            assert_ne!(prev & 0x7e00_0000, 0x3600_0000, "all-ones gather lane at {:#x} must skip tbz", s.native_offset);
+        }
+
+        // Negative tamper 1: inject a bogus `tbz w0, #31, +8` right before lane 0 `ldr s` (without `umov` at at-8) -> REFUSED!
+        let mut bad_tbz = obj.clone();
+        let at0 = elems[0].native_offset as usize;
+        bad_tbz[code_at + at0 - 4..][..4].copy_from_slice(&0x36f8_0040u32.to_le_bytes());
+        let e = super::super::admit(&bad_tbz, 0x10000, &src_bytes, u64::MAX, true, false).unwrap_err();
+        assert!(e.contains("gather at guest offset 0x4"), "tampered tbz: {e}");
+
+        // Negative tamper 2: corrupt lane 0 `ldr s` immediate offset (`+4`) -> REFUSED!
+        let mut bad_ldr = obj.clone();
+        let orig_ldr = u32::from_le_bytes(obj[code_at + at0..][..4].try_into().unwrap());
+        bad_ldr[code_at + at0..][..4].copy_from_slice(&(orig_ldr | (1 << 10)).to_le_bytes());
+        let e = super::super::admit(&bad_ldr, 0x10000, &src_bytes, u64::MAX, true, false).unwrap_err();
+        assert!(e.contains("does not describe") || e.contains("gather"), "tampered ldr: {e}");
     }
 }

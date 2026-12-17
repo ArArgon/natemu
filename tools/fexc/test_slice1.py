@@ -3239,6 +3239,18 @@ class GatherInline(unittest.TestCase):
 
 
 
+    def test_all_ones_gather_peephole(self):
+        # vpcmpeqd ymm2, ymm2, ymm2; vpgatherdd ymm0, [rdi + ymm1*4], ymm2; ret
+        d, rc = run("c5ed76d2c4e26d90048fc3", RIP, "--bulk", "--push-run")
+        self.assertEqual(rc, 0)
+        elems = [s for s in d["sites"] if s.get("guest_offset2") == GATHER_ELEMENT]
+        self.assertEqual(len(elems), 8)
+        dis = self.words(d)
+        # No umov/tbz/bsl for the all-ones mask!
+        self.assertEqual(sum(1 for t in dis.values() if t.startswith("tbz")), 0, dis)
+        self.assertEqual(sum(1 for t in dis.values() if t.startswith("bsl")), 0, dis)
+
+
 MASKMOV_ELEMENT = 0xC000_0003
 
 

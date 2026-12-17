@@ -1149,11 +1149,18 @@ DEF_OP(FexcRepMovs) {
 //   umov w0|x0, vM.s|d[lane]; tbz w0|x0, #31|#63, 1f; ldr s|d<out>, [xA]; 1:
 DEF_OP(FexcGatherLoad) {
   const auto Op = IROp->C<IR::IROp_FexcGatherLoad>();
-  const auto Dst = GetVReg(Node), Mask = GetVReg(Op->Mask);
+  const auto Dst = GetVReg(Node);
   const auto Addr = GetReg(Op->Addr);
   const bool Dbl = IROp->Size == IR::OpSize::i64Bit;
   // (AVX128_VPGATHER emits 4- and 8-byte elements only. No assertion here: fexc builds FEX without ASSERTIONS_ENABLED, so a
   // LOGMAN_THROW_A_FMT would compile to nothing; admission refuses a marked site of another width.)
+  if (Op->MaskAllOnes) {
+    // All-ones mask peephole (FEX PR #6011): every lane is active, emit unconditional 1-word `ldr s|d`.
+    if (Dbl) ldr(Dst.D(), Addr, 0);
+    else ldr(Dst.S(), Addr, 0);
+    return;
+  }
+  const auto Mask = GetVReg(Op->Mask);
   ARMEmitter::ForwardLabel Skip;
   if (Dbl) umov<ARMEmitter::SubRegSize::i64Bit>(TMP1, Mask, Op->Lane);
   else umov<ARMEmitter::SubRegSize::i32Bit>(TMP1, Mask, Op->Lane);
