@@ -205,6 +205,9 @@ impl Default for EmitConfig {
 pub struct EmittedBlock {
     pub code_len: u32,
     pub body_offset: u32,
+    /// Byte offset where the hot straight-line body ends (the terminating exit offset for
+    /// fallthrough / `JMP` / `CALL` / `RET`, or the end of the body before cold exit stubs).
+    pub hot_body_end: u32,
     pub sites_len: usize,
     pub links_len: usize,
     pub relocs_len: usize,

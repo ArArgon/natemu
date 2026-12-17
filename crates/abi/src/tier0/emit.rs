@@ -388,11 +388,19 @@ impl<'a> Emitter<'a> {
             idx += 1;
         }
 
-        if !ended_by_insn {
+        let hot_body_end = if !ended_by_insn {
             self.ensure_cf_inverted(true)?;
+            let lp_off = self.code.offset();
             let fall_target = self.rip.wrapping_add(u64::from(header.guest_bytes));
             self.emit_link_point(fall_target)?;
-        }
+            lp_off
+        } else if self.dispatch_exit != 0 {
+            self.dispatch_exit
+        } else if self.links_len != 0 {
+            self.links[self.links_len - 1].offset
+        } else {
+            self.code.offset()
+        };
 
         // Cold literal exit stubs for conditional branches.
         for k in 0..self.exits_len {
@@ -572,6 +580,7 @@ impl<'a> Emitter<'a> {
         Ok(EmittedBlock {
             code_len: self.code.offset(),
             body_offset,
+            hot_body_end,
             sites_len: self.sites_len,
             links_len: self.links_len,
             relocs_len: if self.relocatable { self.relocs_len } else { 0 },

@@ -715,6 +715,8 @@ fn check_emitted_invariants(rip: u64, bytes: &[u8], cfg: &EmitConfig) -> Emitted
     let e = compile_block_with_relocs(rip, bytes, cfg, &mut code, &mut sites, &mut links, &mut relocs).unwrap();
     assert_eq!(e.code_len % 4, 0);
     assert_eq!(e.body_offset, 4);
+    assert_eq!(e.hot_body_end % 4, 0);
+    assert!(e.hot_body_end >= e.body_offset && e.hot_body_end < e.code_len);
     assert!(e.sites_len <= MAX_SITES);
     assert!(e.links_len <= cfg.max_link_points);
     if e.dispatch_exit != 0 {
@@ -3088,6 +3090,7 @@ fn promotion_slot_emission_and_identity() {
     assert_eq!(e_off.body_offset, ENTRY_OFFSET);
     assert_eq!(e_on.body_offset, ENTRY_OFFSET);
     assert_eq!(e_on.code_len, e_off.code_len + 4);
+    assert_eq!(e_on.hot_body_end, e_off.hot_body_end + 4);
     assert_eq!((e_on.sites_len, e_on.links_len, e_on.relocs_len), (e_off.sites_len, e_off.links_len, e_off.relocs_len));
 
     let e1 = compile_block_with_relocs(CODE, guest, &cfg_on, &mut code1, &mut sites1, &mut links1, &mut relocs1).unwrap();
@@ -3224,4 +3227,83 @@ fn aligned_mask_propagation_clearing_and_stack_fallback() {
     let e = compile_block(CODE, &prologue, &cfg_on, &mut code, &mut sites, &mut links).unwrap();
     assert_eq!(u32::from_le_bytes(code[4..8].try_into().unwrap()), 0x9240_0900);
     assert!(e.code_len > 8);
+}
+
+#[test]
+fn hot_body_end_and_cold_return_invariants() {
+    use crate::code_object::kind;
+    use crate::execution::{ENTRY_OFFSET, exit_offsets, falls_through, moved_word};
+
+    let mut code = [0u8; 4096];
+    let mut sites = [unsafe { core::mem::zeroed() }; MAX_SITES];
+    let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
+
+    // Shapes covering fallthrough, CALL rel, JMP rel, RET, indirect CALL, sunk-flag Jcc,
+    // ColdStub::Split, ColdStub::StoreRun, and ColdStub::PushRun (push_run_ok=false).
+    let cases: &[(&str, &[u8], bool)] = &[
+        ("fallthrough_sunk_jcc", &[0x48, 0x85, 0xc0, 0x74, 0x10, 0x48, 0x83, 0xc0, 0x01], true),
+        ("single_jmp", &[0xeb, 0x10], true),
+        ("ret", &[0x48, 0x83, 0xc0, 0x01, 0xc3], true),
+        ("call_rel", &[0x55, 0xe8, 0x20, 0x00, 0x00, 0x00], true),
+        ("call_reg", &[0xff, 0xd0], true),
+        ("split_stub", &[0x48, 0x89, 0x03, 0x48, 0x83, 0xc0, 0x01], true),
+        ("store_run", &[0x48, 0x89, 0x03, 0x48, 0x89, 0x4b, 0x08, 0xc3], true),
+        ("push_run_cold", &[0x53, 0x41, 0x54, 0x48, 0x83, 0xc0, 0x01], false),
+        ("push_run_at_exit", &[0x53, 0x41, 0x54], false),
+    ];
+
+    for &(name, bytes, push_run_ok) in cases {
+        let cfg = EmitConfig { push_run_ok, ..EmitConfig::default() };
+        let e = compile_block(CODE, bytes, &cfg, &mut code, &mut sites, &mut links).unwrap();
+        check_emitted_invariants(CODE, bytes, &cfg);
+        let h = e.hot_body_end;
+        assert!(h >= ENTRY_OFFSET && h < e.code_len, "{name}: h={h} code_len={}", e.code_len);
+        let word = |o: u32| u32::from_le_bytes(code[o as usize..o as usize + 4].try_into().unwrap());
+        let mut lp_arr = [LinkPoint::NONE; MAX_LINK_POINTS];
+        lp_arr[..e.links_len].copy_from_slice(&links[..e.links_len]);
+        let (exits, n) = exit_offsets(&lp_arr, e.dispatch_exit);
+        let exit_at_h = exits[..n].contains(&h);
+        assert!(
+            exit_at_h || (h > ENTRY_OFFSET && !falls_through(word(h - 4))),
+            "{name}: hot_body_end={h} must end at an exit or non-fallthrough branch"
+        );
+        // No cold exit or cold stub site may be swallowed into [ENTRY_OFFSET..h).
+        for lp in &links[..e.links_len] {
+            assert!(lp.offset >= h, "{name}: link point at {} inside hot body < {h}", lp.offset);
+        }
+        for s in &sites[..e.sites_len] {
+            if matches!(s.kind, kind::GUARD | kind::ALIGN | kind::STACK | kind::SPLIT) {
+                assert!(s.native_offset >= h, "{name}: cold stub site {:?} inside hot body < {h}", s.kind);
+            }
+        }
+        // Every word in [ENTRY_OFFSET..h) must be movable by `moved_word`.
+        let fake_code = 0x4000u64;
+        let fake_hot = 0x0100u64;
+        for o in (ENTRY_OFFSET..h).step_by(4) {
+            assert!(
+                moved_word(word(o), fake_code + u64::from(o), fake_hot + u64::from(o), |t| t).is_some(),
+                "{name}: unmovable hot word at {o:#x}"
+            );
+        }
+        // Every cold SPLIT site preceded by a cold-to-hot return branch (`b` or `cbnz`) must target
+        // an offset in [ENTRY_OFFSET..=h] (and == h only when exit_at_h).
+        for s in &sites[..e.sites_len] {
+            if s.kind == kind::SPLIT && s.native_offset >= h + 4 {
+                let ret_off = s.native_offset - 4;
+                let w = word(ret_off);
+                let target = if w & 0xfc00_0000 == 0x1400_0000 {
+                    let imm = ((w << 6) as i32 >> 6) as i64;
+                    Some((i64::from(ret_off) + imm * 4) as u32)
+                } else if w & 0x7f00_0000 == 0x3500_0000 {
+                    let imm = (((w >> 5) & 0x7_ffff) << 13) as i32 >> 13;
+                    Some((i64::from(ret_off) + i64::from(imm) * 4) as u32)
+                } else {
+                    None
+                };
+                if let Some(t) = target && t <= h {
+                    assert!(t >= ENTRY_OFFSET && (t < h || exit_at_h), "{name}: bad cold return {t} (h={h})");
+                }
+            }
+        }
+    }
 }

@@ -154,7 +154,11 @@ fn split(b: &mut Block, sites: impl Iterator<Item = Site>) -> bool {
             rewrite(code + ret, branch(code + ret, body + u64::from(natemu_abi::execution::ENTRY_OFFSET) + 8));
         }
     }
-    probe_returns(b, sites);
+    if b.flags & TIER0 != 0 {
+        tier0_cold_returns(b, sites);
+    } else {
+        probe_returns(b, sites);
+    }
     true
 }
 /// Split-check plan step A: the hot copy's word for code offset `o` of split block `b` (a code-area offset): its body's
@@ -204,6 +208,70 @@ pub fn admitted_adr(b: &Block, o: u64) -> Option<u32> {
     }
     sites(b).iter().any(|s| s.kind == natemu_abi::code_object::kind::SPLIT && u64::from(s.native_offset) == o).then(|| ())?;
     probe::adr_x0(at, admitted)
+}
+/// Target code-area offset of a Tier-0 cold-to-hot return branch (`b` from `ColdStub::Split` /
+/// `ColdStub::PushRun`, or `cbnz` from the last store of `ColdStub::StoreRun`) at `at`.
+fn tier0_return_target(w: u32, at: u64) -> Option<u64> {
+    if w & 0xfc00_0000 == 0x1400_0000 {
+        let imm = ((w << 6) as i32 >> 6) as i64;
+        Some(at.wrapping_add((imm * 4) as u64))
+    } else if w & 0x7f00_0000 == 0x3500_0000 {
+        let imm = (((w >> 5) & 0x7_ffff) << 13) as i32 >> 13;
+        Some(at.wrapping_add((i64::from(imm) * 4) as u64))
+    } else {
+        None
+    }
+}
+/// Hot/cold splitting for Tier-0 blocks: re-points cold-to-hot return branches immediately before
+/// cold `kind::SPLIT` sites (`ColdStub::Split`, `ColdStub::PushRun`, last `ColdStub::StoreRun`)
+/// from cold body offsets to their moved hot-copy addresses (`hot_at`), so cold stubs return
+/// into the hot copy and never leak into cold exits.
+fn tier0_cold_returns(b: &Block, sites: impl Iterator<Item = Site>) {
+    if b.flags & TIER0 == 0 || b.hot_size == 0 {
+        return;
+    }
+    let code = u64::from(b.code);
+    let h = u64::from(b.hot_size);
+    let entry = u64::from(natemu_abi::execution::ENTRY_OFFSET);
+    for s in sites.filter(|s| s.kind == natemu_abi::code_object::kind::SPLIT) {
+        let split_off = u64::from(s.native_offset);
+        if split_off < h + 4 {
+            continue;
+        }
+        let at = code + split_off - 4;
+        let w = word(at);
+        let Some(t) = tier0_return_target(w, at) else {
+            continue;
+        };
+        if t < code + entry || t > code + h {
+            continue;
+        }
+        if let Some(hot_t) = hot_at(b, t - code)
+            && let Some(new_w) = natemu_abi::execution::moved_word(w, at, at, |_| hot_t)
+        {
+            rewrite(at, new_w);
+        }
+    }
+}
+/// Admitted form of a Tier-0 cold-to-hot return branch at code offset `o` rewritten by
+/// [`tier0_cold_returns`], mapping its hot-zone target back to its original cold-body offset.
+pub fn admitted_tier0_return(b: &Block, o: u64) -> Option<u32> {
+    if b.flags & TIER0 == 0 || b.hot_size == 0 || o < u64::from(b.hot_size) {
+        return None;
+    }
+    let code = u64::from(b.code);
+    let at = code + o;
+    let w = word(at);
+    let t = tier0_return_target(w, at)?;
+    let admitted = b.probe_return_admitted(t);
+    if admitted == t {
+        return None;
+    }
+    sites(b)
+        .iter()
+        .any(|s| s.kind == natemu_abi::code_object::kind::SPLIT && u64::from(s.native_offset) == o + 4)
+        .then(|| ())?;
+    natemu_abi::execution::moved_word(w, at, at, |_| admitted)
 }
 /// Split-check plan step A, the `cold_exits` count: a linker entry from `b`'s link point at native offset `offset` (its
 /// code's) came through the cold code of a split block: the point's trampoline is linked (no longer its admitted word), so
@@ -2835,8 +2903,9 @@ pub fn tier0_wants_slot(context: u64, source_gpa: [u64; 2]) -> bool {
         && source_gpa[1] == u64::MAX
 }
 
-/// Places a resident-compiled EL1 Tier-0 block linearly (`hot_size = 0`) into the unified code store
-/// via `reserve_store_code(..., 0)`, relocates `dispatch_exit`, builds any guard stub, synchronizes
+/// Places a resident-compiled EL1 Tier-0 block into the unified code store via `reserve_store_code`,
+/// hot/cold splitting unslotted blocks at `emitted.hot_body_end` (re-pointing cold-to-hot return
+/// branches into the hot copy), relocates `dispatch_exit`, builds any guard stub, synchronizes
 /// I-cache, and runs R7 publication into the shared L2.
 #[allow(clippy::too_many_arguments)]
 pub fn place_tier0(
@@ -2884,6 +2953,22 @@ pub fn place_tier0(
         && entry_word(u64::from(natemu_abi::execution::ENTRY_OFFSET)) == natemu_abi::execution::NOP
         && natemu_abi::execution::run_test_info(entry_word, u64::from(size)).is_none();
     assert_eq!(emitted.promotion_slot, slotted_eligible);
+    let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
+    links[..links_slice.len()].copy_from_slice(links_slice);
+    let (h_at, want) = if !emitted.promotion_slot
+        && emitted.hot_body_end >= natemu_abi::execution::ENTRY_OFFSET
+        && emitted.hot_body_end < size
+    {
+        let (e, n) = natemu_abi::execution::exit_offsets(&links, emitted.dispatch_exit);
+        if n > 0 {
+            let after = e[..n].iter().filter(|&&x| x > emitted.hot_body_end).count() as u64;
+            (emitted.hot_body_end, 4 * after + u64::from(emitted.hot_body_end))
+        } else {
+            (0, 0)
+        }
+    } else {
+        (0, 0)
+    };
     let lead = guard_lead(rip, emitted.guest_bytes, false, context, source_gpa, walked);
     let relocatable = emitted.relocatable && relocs_slice.len() <= MAX_RELOCS as usize;
     let reloc_count = if relocatable { relocs_slice.len() } else { 0 };
@@ -2893,12 +2978,10 @@ pub fn place_tier0(
     if !fits_empty_store_code(u64::from(size), lead, rec_need) {
         return PlaceOutcome::TooBig;
     }
-    let Some(claim) = reserve_store_code(u64::from(size), lead, 0) else {
+    let Some(claim) = reserve_store_code(u64::from(size), lead, want) else {
         return PlaceOutcome::Full;
     };
-    let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
-    links[..links_slice.len()].copy_from_slice(links_slice);
-    let record = Block {
+    let mut record = Block {
         spec: 0,
         span_lo: 0, region_stops: 0,
         stamp: 0,
@@ -2924,7 +3007,7 @@ pub fn place_tier0(
         rep_exits: 0,
         links,
         shared: 0,
-        hot: claim.next_seg.hot_used as u32,
+        hot: if claim.hot != u64::MAX { claim.hot as u32 } else { claim.next_seg.hot_used as u32 },
         hot_size: 0,
         hot_body: 0,
         patch: [0; MAX_LINK_POINTS],
@@ -2942,8 +3025,15 @@ pub fn place_tier0(
         );
     }
     relocate(claim.code, u64::from(emitted.dispatch_exit), dispatcher_for(context));
-    write_guard(&record);
     let t_ic0 = tier0_tick();
+    if claim.hot != u64::MAX {
+        (record.hot, record.hot_size) = (claim.hot as u32, h_at);
+        if !split(&mut record, sites_slice.iter().copied()) {
+            (record.hot, record.hot_size, record.hot_body, record.patch) =
+                (claim.next_seg.hot_used as u32, 0, 0, [0; MAX_LINK_POINTS]);
+        }
+    }
+    write_guard(&record);
     synchronize_code(
         code_write_va() + claim.start,
         exec_code_va() + claim.start,
@@ -2966,12 +3056,16 @@ pub fn place_tier0(
             copy_record(reloc_dst, relocs_slice.as_ptr().cast(), relocs_bytes);
         }
     }
+    let hot_end = {
+        let placed = block_by_id(id);
+        (placed.hot_size != 0).then(|| placed.hot_body() + u64::from(placed.hot_size))
+    };
     let t_pub0 = tier0_tick();
     let out = publish_and_prelink(
         id,
         placed_epoch,
         missed,
-        StoreCommit::Code { claim, hot_end: None, rec_end },
+        StoreCommit::Code { claim, hot_end, rec_end },
         host,
     );
     *publish_ticks = tier0_tick().wrapping_sub(t_pub0);
@@ -3073,6 +3167,9 @@ pub fn share(
             if let Some(w) = admitted_adr(t, o as u64) {
                 return w;
             }
+            if let Some(w) = admitted_tier0_return(t, o as u64) {
+                return w;
+            }
             admitted
                 .iter()
                 .find(|&&(at, _)| at == o as u64)
@@ -3092,6 +3189,12 @@ pub fn share(
             for o in sites(t).iter().map(|s| u64::from(s.native_offset)).filter(|&o| o + 4 <= size as u64) {
                 if let Some(w) = admitted_adr(t, o) {
                     at[o as usize..o as usize + 4].copy_from_slice(&w.to_le_bytes());
+                }
+                if o >= 4
+                    && let Some(w) = admitted_tier0_return(t, o - 4)
+                {
+                    let p = (o - 4) as usize;
+                    at[p..p + 4].copy_from_slice(&w.to_le_bytes());
                 }
             }
             let bits32 = bits32(t.context);
@@ -3966,6 +4069,9 @@ pub fn unlinked_word(t: &Block, o: usize) -> u32 {
     if let Some(w) = admitted_adr(t, o) {
         return w;
     }
+    if let Some(w) = admitted_tier0_return(t, o) {
+        return w;
+    }
     canonical_code_word(t, o)
 }
 /// The word at code-area offset `at` is a `b` into the shared probes: a probing split stub's second word as the resident
@@ -4141,9 +4247,19 @@ pub fn copy(
     }) {
         return Err(natemu_abi::execution::refusal::PLACE);
     }
-    let (h_at, want) = split_point(|o| canonical_code_word(b, o), &b.links, b.dispatch_exit, b.code_size, |o| {
-        sites(b).iter().any(|s| natemu_abi::code_object::kind::is_stub_kind(s.kind) && u64::from(s.native_offset) == o)
-    });
+    let (h_at, want) = if b.flags & TIER0 != 0 {
+        if b.hot_size != 0 {
+            let (e, n) = natemu_abi::execution::exit_offsets(&b.links, b.dispatch_exit);
+            let after = e[..n].iter().filter(|&&x| x > b.hot_size).count() as u64;
+            (b.hot_size, 4 * after + u64::from(b.hot_size))
+        } else {
+            (0, 0)
+        }
+    } else {
+        split_point(|o| canonical_code_word(b, o), &b.links, b.dispatch_exit, b.code_size, |o| {
+            sites(b).iter().any(|s| natemu_abi::code_object::kind::is_stub_kind(s.kind) && u64::from(s.native_offset) == o)
+        })
+    };
     let lead = guard_lead(rip, b.guest_bytes, false, b.context, source_gpa, walked);
     let tail = size_of::<Site>() * b.sites_count as usize + 4 * relocs(b).len();
     let rec_need = (size_of::<Block>() + tail) as u64;
@@ -4175,6 +4291,12 @@ pub fn copy(
         for o in sites(b).iter().map(|s| u64::from(s.native_offset)) {
             if let Some(w) = admitted_adr(b, o) {
                 at[o as usize..o as usize + 4].copy_from_slice(&w.to_le_bytes());
+            }
+            if o >= 4
+                && let Some(w) = admitted_tier0_return(b, o - 4)
+            {
+                let p = (o - 4) as usize;
+                at[p..p + 4].copy_from_slice(&w.to_le_bytes());
             }
         }
         let bits32 = natemu_abi::execution::context_bits32(b.context);
