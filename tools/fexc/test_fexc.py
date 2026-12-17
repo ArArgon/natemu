@@ -544,7 +544,7 @@ class FexcRegionVariantC(unittest.TestCase):
         stack_sites = [s for s in d['sites'] if s['kind'] == 'stack']
         self.assertEqual(len(stack_sites), 1, f'expected 1 STACK stub via forward FexcCarried, got {stack_sites}')
 
-        # 2. Pre-header store before canonical RegionStop header: alignment MUST reset at RegionStop (2 STACK stubs)!
+        # 2. Pre-header store before canonical RegionStop header whose loop preserves RSP: fixed-point carries alignment (1 STACK stub)!
         pre_stop = bytes.fromhex(
             '4889442408'      # 0x00: mov [rsp+8], rax
             '48895c2410'      # 0x05: mov [rsp+16], rbx (loop header = RegionStop)
@@ -554,7 +554,20 @@ class FexcRegionVariantC(unittest.TestCase):
         d2, rc2, _ = run_region_bytes(pre_stop, 0x100000, '--push-run')
         self.assertEqual(rc2, 0, d2)
         stack_sites2 = [s for s in d2['sites'] if s['kind'] == 'stack']
-        self.assertEqual(len(stack_sites2), 2, f'expected 2 STACK stubs (reset at RegionStop), got {stack_sites2}')
+        self.assertEqual(len(stack_sites2), 1, f'expected 1 STACK stub via fixed-point backedge alignment, got {stack_sites2}')
+
+        # 3. Loop body that misaligns RSP (`sub rsp, 4`) MUST restart fixed-point and emit 2 STACK stubs!
+        misalign_loop = bytes.fromhex(
+            '4889442408'      # 0x00: mov [rsp+8], rax
+            '48895c2410'      # 0x05: mov [rsp+16], rbx (loop header = RegionStop)
+            '4883ec04'        # 0x0a: sub rsp, 4 (misaligns RSP on backedge!)
+            '4883e90175f1'    # 0x0e: sub rcx, 1; jne 0x05
+            'c3'              # 0x14: ret
+        )
+        d3, rc3, _ = run_region_bytes(misalign_loop, 0x100000, '--push-run')
+        self.assertEqual(rc3, 0, d3)
+        stack_sites3 = [s for s in d3['sites'] if s['kind'] == 'stack']
+        self.assertEqual(len(stack_sites3), 2, f'expected 2 STACK stubs when loop misaligns RSP, got {stack_sites3}')
 
     def test_region_more_than_4_literal_exits_and_priority_ranking(self):
         # 1. Loop with 6 external literal exits spanning priority tiers:

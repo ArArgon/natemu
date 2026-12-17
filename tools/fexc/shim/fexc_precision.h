@@ -80,6 +80,7 @@ inline constexpr auto OpClasses = [] {
 }();
 inline bool GuestMemOp(FEXCore::IR::IROps Op) { return OpClasses[Op] & OpGuestMem; }
 inline bool LoadsInto(FEXCore::IR::IROps Op) { return OpClasses[Op] & OpLoadsInto; }
+inline bool LoadsInto(const FEXCore::IR::IROp_Header* IROp) { return LoadsInto(IROp->Op); }
 inline bool CheckOp(FEXCore::IR::IROps Op) { return OpClasses[Op] & OpCheck; }
 inline bool StaticBarrier(FEXCore::IR::IROps Op) { return OpClasses[Op] & OpStaticBarrier; }
 inline bool FaultPoint(FEXCore::IR::IROps Op) { return OpClasses[Op] & OpFaultPoint; }

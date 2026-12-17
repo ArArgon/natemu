@@ -2854,46 +2854,9 @@ impl<'a> Verifier<'a> {
                 }
             }
         }
-        // Stage 2 Variant C: clear alignment masks at every `RegionStop` (preemption/resume starts with unknown
-        // alignment) and every backward-branch target, matching `JIT.cpp`'s forward-only `FexcCarried` propagation.
-        let mut clear_at = vec![false; n];
-        if self.c.region {
-            for st in self.c.stops {
-                let idx = (st.native_offset / 4) as usize;
-                if idx < n {
-                    clear_at[idx] = true;
-                }
-            }
-            for &(src, t) in &self.branches {
-                let idx = (t / 4) as usize;
-                // Only clear at actual backward branch instructions (`b` / `b.cond` / `cbz` / `tbz`), not
-                // `Insn::ProbeBranch` return edges from out-of-line `SPLIT` stubs back into the middle of a block.
-                if idx < n && t <= src && matches!(self.insn(src), Some(Insn::B(_) | Insn::Cond(_))) {
-                    clear_at[idx] = true;
-                }
-            }
-        }
-        let (mut m, mut dead) = (0u32, false);
-        for i in ENTRY_OFFSET as usize / 4..n {
-            let at = i as u32 * 4;
-            m = if clear_at[i] {
-                0
-            } else {
-                match (pending[i], dead) {
-                    (Some(p), true) => p,
-                    (Some(p), false) => m & p,
-                    (None, true) => 0,
-                    (None, false) => m,
-                }
-            };
-            dead = false;
-            before[i] = m;
+        let bit = |r: u32| if r < 31 { 1u32 << r } else { 0 };
+        let step = |at: u32, m: u32, insn: Insn| -> u32 {
             let w = self.word(at);
-            let Some(insn) = self.insn(at) else {
-                m = 0;
-                continue;
-            };
-            let bit = |r: u32| if r < 31 { 1u32 << r } else { 0 };
             let mut next = m & !insn.writes();
             match insn {
                 Insn::Mem(x) if matches!(x.form, Form::Pre | Form::Post) => {
@@ -2921,13 +2884,80 @@ impl<'a> Verifier<'a> {
                     next |= bit(u32::from(r));
                 }
             }
+            next & !3 & !(1 << 31)
+        };
+        if self.c.region {
+            // Stage 2 Variant C: fixed-point meet over the region CFG. Entry starts at 0; non-entry RegionStops are
+            // preemption exits in `tail` (never direct entry points), so alignment flows across loop backedges whenever
+            // the loop preserves it.
+            let entry = ENTRY_OFFSET as usize / 4;
+            let mut state: Vec<Option<u32>> = vec![None; n];
+            if entry < n {
+                state[entry] = Some(0);
+            }
+            let meet = |slot: &mut Option<u32>, val: u32| -> bool {
+                match *slot {
+                    None => {
+                        *slot = Some(val);
+                        true
+                    }
+                    Some(old) => {
+                        let new = old & val;
+                        if new != old {
+                            *slot = Some(new);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                }
+            };
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for i in entry..n {
+                    let Some(m) = state[i] else { continue };
+                    let at = i as u32 * 4;
+                    let Some(insn) = self.insn(at) else { continue };
+                    let next = step(at, m, insn);
+                    if let Insn::B(t) | Insn::Cond(t) = insn {
+                        if let Ok(t) = u32::try_from(t) {
+                            let ti = (t / 4) as usize;
+                            if t >= ENTRY_OFFSET && ti < n {
+                                changed |= meet(&mut state[ti], m);
+                            }
+                        }
+                    }
+                    if insn.falls_through() && !matches!(insn, Insn::B(_)) && i + 1 < n {
+                        changed |= meet(&mut state[i + 1], next);
+                    }
+                }
+            }
+            return state.into_iter().map(|s| s.unwrap_or(0)).collect();
+        }
+        let (mut m, mut dead) = (0u32, false);
+        for i in ENTRY_OFFSET as usize / 4..n {
+            let at = i as u32 * 4;
+            m = match (pending[i], dead) {
+                (Some(p), true) => p,
+                (Some(p), false) => m & p,
+                (None, true) => 0,
+                (None, false) => m,
+            };
+            dead = false;
+            before[i] = m;
+            let Some(insn) = self.insn(at) else {
+                m = 0;
+                continue;
+            };
+            let mut next = step(at, m, insn);
             match insn {
                 Insn::B(t) | Insn::Cond(t) => {
                     if let Ok(t) = u32::try_from(t) {
                         if t > at && ((t / 4) as usize) < n {
                             let p = &mut pending[(t / 4) as usize];
                             *p = Some(p.map_or(m, |p| p & m));
-                        } else if t <= at && !self.c.region {
+                        } else if t <= at {
                             let loop_writes = (t..at).step_by(4).fold(0, |a, o| a | self.insn(o).map_or(!0, |x| x.writes()));
                             next &= !loop_writes;
                         }

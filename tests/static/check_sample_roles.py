@@ -65,7 +65,9 @@ CORPUS = {
                              None, {}),
     'call rel32': (64, [], U64, 'e800000000', {'fex_const', 'stack_check', 'exit_literal'},
                    None, {}),
-    'add dword [rdi+8],1; dec rcx; jnz': (64, [], U64, '8347080148ffc975f7', {'nzcv_save', 'split_check', 'flags'},
+    'add dword [rdi+8],1; dec rcx; jnz': (64, [], U64, '8347080148ffc975f7', {'split_check', 'flags'},
+                                          None, {}),
+    'adc dword [rdi+8],1; ret': (64, [], U64, '83570801c3', {'nzcv_save', 'split_check'},
                                           None, {}),
     'cmp rax,rbx; sete al; ret': (64, [], U64, '4839d80f94c0c3', {'flags', 'fex_alu'}, None, {}),
     'movaps xmm0,[rdi]; lock add [rdi],eax; ret': (64, [], U64, '0f2807f00107c3', {'align_check', 'load_move', 'flags'},
@@ -94,7 +96,7 @@ CORPUS = {
                                  {0: 'stos'}),
     '32: push ebx; call +0; ret': (32, [], U64, '53e800000000c3', {'stack_check', 'fex_const', 'guard_check'},
                                    None, {}),
-    '32: add dword [ebx+8],1; dec ecx; jnz': (32, [], U64, '834308014975f7', {'nzcv_save', 'split_check', 'flags'},
+    '32: add dword [ebx+8],1; dec ecx; jnz': (32, [], U64, '834308014975f7', {'split_check', 'flags'},
                                              None, {}),
     '32: fld; faddp; fstp (x87 guess)': (32, ['--x87-guess', '0x1000'], U64, 'd900dec1d918c3', {'x87_check', 'x87_run'}, None, {}),
     '32: mov [ebx+8],eax; ret': (32, [], U64, '894308c3', {'split_check'},
@@ -124,7 +126,7 @@ WANT = {'afp': {}, 'no_afp': {
     'call rel32':
         'entry fex_const*2 stack_check*2 fex_mem exit_literal*3 stub',
     'add dword [rdi+8],1; dec rcx; jnz':
-        'entry nzcv_save fex_mem fex_alu split_check*4 fex_mem flags fex_alu flags*2 fex_alu fex_branch '
+        'entry fex_mem fex_alu split_check*4 fex_mem fex_alu flags fex_alu flags*2 fex_alu fex_branch '
         'exit_literal*6 split_stub*2 literal',
     'cmp rax,rbx; sete al; ret':
         'entry flags fex_alu flags fex_alu fex_mem guard_check*2 fex_alu exit_computed*2 stub',
@@ -161,7 +163,7 @@ WANT = {'afp': {}, 'no_afp': {
         'entry stack_check*2 fex_mem fex_const*2 fex_other fex_mem*2 guard_check*2 fex_alu exit_computed*2 '
         'stub*2',
     '32: add dword [ebx+8],1; dec ecx; jnz':
-        'entry nzcv_save fex_mem fex_alu split_check*4 fex_mem flags fex_alu flags*2 fex_alu fex_branch '
+        'entry fex_mem fex_alu split_check*4 fex_mem fex_alu flags fex_alu flags*2 fex_alu fex_branch '
         'exit_literal*8 split_stub*2 literal',
     '32: fld; faddp; fstp (x87 guess)':
         'entry x87_check*5 fex_mem x87_run*18 fex_simd fex_state fex_const fex_state*2 fex_const fex_state '
@@ -199,10 +201,10 @@ HAND = {
                                             (0xb900_0167, 'fex_mem', 'str w7, [x11]: the second store, ECX')],
     'mov rax,[rdi+8]; ret': [(0xf940_0574, 'fex_mem', 'ldr x20, [x11, #8]: the load into the temporary'),
                              (0xaa14_03e4, 'load_move', 'mov x4, x20: into RAX')],
-    'add dword [rdi+8],1; dec rcx; jnz': [(0xd53b_4219, 'nzcv_save', 'mrs x25, nzcv: the RMW site\'s incoming flags'),
-                                          (0xb940_0974, 'fex_mem', 'ldr w20, [x11, #8]: the load half'),
-                                          (0x3100_0694, 'fex_alu', 'adds w20, w20, #1: the add and its flags'),
-                                          (0xb900_0974, 'fex_mem', 'str w20, [x11, #8]: the store half'),
+    'add dword [rdi+8],1; dec rcx; jnz': [(0xb940_0974, 'fex_mem', 'ldr w20, [x11, #8]: the load half'),
+                                          (0x1100_0695, 'fex_alu', 'add w21, w20, #1: flag-free add before store'),
+                                          (0xb900_0975, 'fex_mem', 'str w21, [x11, #8]: the store half'),
+                                          (0x3100_069f, 'fex_alu', 'cmn w20, #1: flags set after store'),
                                           (0xf100_04fa, 'fex_alu', 'subs x26, x7, #1: dec\'s result and flags (PF\'s register)'),
                                           (0xba1f_8682, 'flags', 'rmif: dec keeps CF'),
                                           (0xaa07_03fb, 'flags', 'mov x27, x7: AF\'s operand'),

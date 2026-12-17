@@ -1968,9 +1968,14 @@ constexpr uint32_t FexcBrkGuard = 1, FexcBrkSplit = 2, FexcBrkDivide = 3, FexcBr
 // A new guard/split site for the current guest instruction, recorded like an access site at this point (width, intent,
 // segment and data registers are copied from the linked access by fexc; the caller sets the address). Returns its label.
 void Arm64JITCore::FexcCarryJump(IR::OrderedNodeWrapper Target) {
-  auto& C = FexcCarried[IR->GetOp<IR::IROp_CodeBlock>(Target)->ID];
+  const uint32_t ID = IR->GetOp<IR::IROp_CodeBlock>(Target)->ID;
+  auto& C = FexcCarried[ID];
   C.Mask = C.Seen ? C.Mask & FexcAlignedMask : FexcAlignedMask;
   C.Seen = true;
+  if (fexc_region && ID < FexcAlignEmitted.size() && FexcAlignEmitted[ID] && (FexcAlignIn[ID] & ~FexcAlignedMask)) {
+    FexcAlignSeed[ID] &= FexcAlignedMask;
+    FexcAlignRestart = true;
+  }
 }
 ARMEmitter::ForwardLabel* Arm64JITCore::FexcStub(uint8_t Kind, bool Link) {
   FexcSiteInfo S {};
