@@ -2521,6 +2521,22 @@ class Slice1Exits(unittest.TestCase):
         print(f'\nfixtures: {full} translate completely, {cut} are cut (unsupported_form)')
         self.assertEqual((full, cut), (64, 0))
 
+    def test_aligned_stores_skip_split_check(self):
+        cases = [
+            ("movaps [rdi], xmm0", "0f2907c3", 1, 0),
+            ("movdqa [rsp+16], xmm0; mov [rsp+8], rdx", "660f7f4424104889542408c3", 1, 0),
+            ("vmovaps [rdi], ymm0", "c5fc2907c3", 1, 0),
+            ("movaps xmm0, [rdi]; mov [rdi+8], rax", "0f280748894708c3", 1, 0),
+            ("movaps xmm0, [rdi+4]; mov [rdi+8], rax", "0f28470448894708c3", 1, 1),
+        ]
+        for name, hx, want_align, want_split in cases:
+            with self.subTest(name):
+                d, rc = run(hx, RIP, "--push-run")
+                self.assertEqual(rc, 0, name)
+                kinds = [s["kind"] for s in d["sites"]]
+                self.assertEqual(kinds.count("align"), want_align, (name, kinds))
+                self.assertEqual(kinds.count("split"), want_split, (name, kinds))
+
 
 
 @unittest.skipUnless(os.access(FEXC, os.X_OK), f'fexc not built: {FEXC} (set $FEXC)')

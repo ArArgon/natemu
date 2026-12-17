@@ -2679,6 +2679,7 @@ impl<'a> Verifier<'a> {
             // The alignment check (I5a), before the split check: `and x0, xA, #15; cbnz x0, A` on exactly the access's address,
             // then only x0/x1 written and at most the access's split check; `#31` for a 32-byte access (I8: VMOVAPS ymm and
             // the like). (Which SSE/AVX instructions need one is the producer's table, FexcSlice1::Sse/Avx: not re-derived here.)
+            let mut aligned_by_check = false;
             match &aligns[..] {
                 [] => {}
                 &[x] => {
@@ -2714,6 +2715,7 @@ impl<'a> Verifier<'a> {
                         );
                     }
                     self.claim(st.native_offset);
+                    aligned_by_check = true;
                 }
                 _ => return fail("several alignment stubs"),
             }
@@ -2724,6 +2726,11 @@ impl<'a> Verifier<'a> {
                 && !bulk
             {
                 return fail("a bulk string completion outside a bulk REP loop");
+            }
+            // An access already proven 16- or 32-byte aligned by `ALIGN` cannot cross a 4 KiB page when `size` fits
+            // within the checked alignment (`size <= 16` or `size == 32`), so no split check is required.
+            if aligned_by_check && splits.is_empty() && (size <= 16 || size == 32) {
+                continue;
             }
             // Stack check runs (fexc --push-run): a store of 2, 4 or 8 bytes at base + k*width, its base known 8-byte aligned
             // ([`Verifier::aligned`]), is naturally aligned and stays inside its page: it may have instead of the split check
@@ -2812,12 +2819,41 @@ impl<'a> Verifier<'a> {
         let n = self.c.code.len() / 4;
         let mut before = vec![0u32; n];
         let mut pending: Vec<Option<u32>> = vec![None; n + 1];
-        let checks: Vec<(u32, u8)> = (0..self.c.stubs.len())
+        // (32-bit code: multiples of 4, and the 32-bit forms `add|sub{s} wD, wN, #imm` and `mov wD, wN` too: the low bits are the same.)
+        let (slot, sf) = (self.slot() as i64, if self.c.bits32 { 0x7fff_ffffu32 } else { !0 });
+        let mut checks: Vec<(u32, u8)> = (0..self.c.stubs.len())
             .filter(|&i| self.stack_check(i).is_some())
             .map(|i| (self.checks[i].end, self.c.stubs[i].base_reg))
             .collect();
-        // (32-bit code: multiples of 4, and the 32-bit forms `add|sub{s} wD, wN, #imm` and `mov wD, wN` too: the low bits are the same.)
-        let (slot, sf) = (self.slot() as i64, if self.c.bits32 { 0x7fff_ffffu32 } else { !0 });
+        // An `ALIGN` check (`and x0, xA, #15|#31; cbnz x0, stub`) on `Base + k*slot` also proves `Base` is `slot`-aligned.
+        for i in 0..self.c.stubs.len() {
+            let Some((st, c)) = self.checks.get(i).map(|c| (self.c.stubs[i], *c)) else { continue };
+            if st.kind != object::kind::ALIGN || st.imm != 0 || c.cond != Some(CBNZ_X) || c.start != c.end {
+                continue;
+            }
+            let Some(and) = c.start.checked_sub(4) else { continue };
+            let a = u32::from(st.base_reg);
+            let w = self.word(and);
+            if w != (0x9240_0c00 | (a << 5)) && w != (0x9240_1000 | (a << 5)) {
+                continue;
+            }
+            if st.base_reg >= 2 && st.base_reg < 31 {
+                checks.push((c.end, st.base_reg));
+            } else if st.base_reg == 1 {
+                let lo = st.insn_native_offset;
+                if let Some((addr, from)) = self.address_in(1, lo, and) {
+                    if addr.index.is_none()
+                        && addr.imm % slot == 0
+                        && addr.base >= 2
+                        && addr.base < 31
+                        && !self.written(1 << addr.base, from, c.end)
+                        && self.branches_into(from, c.end).next().is_none()
+                    {
+                        checks.push((c.end, addr.base));
+                    }
+                }
+            }
+        }
         // Stage 2 Variant C: clear alignment masks at every `RegionStop` (preemption/resume starts with unknown
         // alignment) and every backward-branch target, matching `JIT.cpp`'s forward-only `FexcCarried` propagation.
         let mut clear_at = vec![false; n];
@@ -8717,5 +8753,71 @@ mod tests {
         page[..loop_bytes.len()].copy_from_slice(&loop_bytes);
         let a = super::super::admit(&reg_obj, 0x20000, &page, u64::MAX, true, false).expect("Variant C maskmov loop must admit");
         assert!(a.bulk, "Variant C maskmov loop must set Admitted.bulk == true");
+    }
+
+    #[test]
+    fn aligned_stores_skip_split_check_and_propagate_alignment() {
+        let Some(fexc) = std::env::var_os("FEXC").map(std::path::PathBuf::from) else {
+            return;
+        };
+        let compile = |hex: &str, rip: u64| -> (Vec<u8>, Vec<u8>) {
+            let p = std::env::temp_dir().join(format!("natemu-align-{}-{}.obj", std::process::id(), hex.len()));
+            let out = std::process::Command::new(&fexc)
+                .args(["--hex", hex, "--rip", &format!("{rip:#x}"), "--profile", "slice1", "--push-run", "--object"])
+                .arg(&p)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "fexc failed for {hex}: {}", String::from_utf8_lossy(&out.stderr));
+            let obj = std::fs::read(&p).unwrap();
+            let _ = std::fs::remove_file(&p);
+            let src: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+            (obj, src)
+        };
+        let sz = size_of::<object::Site>();
+        let count_kind = |obj: &[u8], kind: u8| -> usize {
+            let h: Header = super::super::record(obj, 0);
+            (0..h.sites_count as usize)
+                .filter(|&i| super::super::record::<object::Site>(obj, h.sites_offset as usize + i * sz).kind == kind)
+                .count()
+        };
+
+        // 1. movaps [rdi], xmm0; ret (0f 29 07 c3) -> 1 ALIGN stub, 0 SPLIT stubs
+        let (obj, src_bytes) = compile("0f2907c3", 0x10000);
+        super::super::admit(&obj, 0x10000, &src_bytes, u64::MAX, true, false).expect("movaps store must admit");
+        assert_eq!(count_kind(&obj, object::kind::ALIGN), 1);
+        assert_eq!(count_kind(&obj, object::kind::SPLIT), 0);
+
+        // Negative tamper: corrupt `and x0, x11, #15` in movaps store -> must be refused under shape=true
+        let h: Header = super::super::record(&obj, 0);
+        let code = h.code_offset as usize;
+        let and_off = (0..h.code_region_end as usize)
+            .step_by(4)
+            .find(|&o| u32::from_le_bytes(obj[code + o..code + o + 4].try_into().unwrap()) & 0xffff_fc1f == 0x9240_0c00)
+            .expect("align `and` word");
+        let mut bad = obj.clone();
+        bad[code + and_off..code + and_off + 4].copy_from_slice(&MOV_X0.to_le_bytes());
+        let e = super::super::admit(&bad, 0x10000, &src_bytes, u64::MAX, true, false).unwrap_err();
+        assert!(e.contains("alignment check"), "tampered align check: {e}");
+
+        // 2. vmovaps [rdi], ymm0; ret (c5 fc 29 07 c3) -> 1 ALIGN stub, 0 SPLIT stubs
+        let (obj, src_bytes) = compile("c5fc2907c3", 0x10000);
+        super::super::admit(&obj, 0x10000, &src_bytes, u64::MAX, true, false).expect("vmovaps ymm store must admit");
+        assert_eq!(count_kind(&obj, object::kind::ALIGN), 1);
+        assert_eq!(count_kind(&obj, object::kind::SPLIT), 0);
+
+        // 3. movaps xmm0, [rdi]; mov [rdi+8], rax; ret (0f 28 07 48 89 47 08 c3)
+        //    ALIGN on [rdi] proves rdi is 8-byte aligned -> mov [rdi+8], rax needs 0 SPLIT and 0 STACK stubs!
+        let (obj, src_bytes) = compile("0f280748894708c3", 0x10000);
+        super::super::admit(&obj, 0x10000, &src_bytes, u64::MAX, true, false).expect("align-propagated store must admit");
+        assert_eq!(count_kind(&obj, object::kind::ALIGN), 1);
+        assert_eq!(count_kind(&obj, object::kind::SPLIT), 0);
+        assert_eq!(count_kind(&obj, object::kind::STACK), 0);
+
+        // 4. movaps xmm0, [rdi+4]; mov [rdi+8], rax; ret (0f 28 47 04 48 89 47 08 c3)
+        //    Imm=4 is not a multiple of 8 -> rdi is NOT 8-byte aligned -> mov [rdi+8], rax keeps its SPLIT stub!
+        let (obj, src_bytes) = compile("0f28470448894708c3", 0x10000);
+        super::super::admit(&obj, 0x10000, &src_bytes, u64::MAX, true, false).expect("unaligned-imm store must admit");
+        assert_eq!(count_kind(&obj, object::kind::ALIGN), 1);
+        assert_eq!(count_kind(&obj, object::kind::SPLIT), 1);
     }
 }

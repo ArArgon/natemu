@@ -550,6 +550,19 @@ def guards(d, dis, order):
     SLOT, XW = (4, '[xw]') if d['input']['bitness'] == 32 else (8, 'x')
     aligned_at = {}
     est = {tx: x['base_reg'] for x in stubs.values() if x['kind'] == 'stack' for tx in [stack_check(x)] if tx is not None}
+    for x in stubs.values():
+        if x['kind'] != 'align' or x['imm'] != 0:
+            continue
+        tx = check_at.get(x['native_offset'])
+        A = x['base_reg']
+        if tx is None or dis.get(tx) != f'cbnz x0, {x["native_offset"]:#x}' or dis.get(tx - 4) not in (f'and x0, x{A}, #0xf', f'and x0, x{A}, #0x1f'):
+            continue
+        if 2 <= A < 31:
+            est[tx] = A
+        elif A == 1:
+            ce = checked_expr(1, x['insn_native_offset'], tx - 4, dis, order)
+            if ce is not None and ce[1] is None and ce[4] % SLOT == 0 and 2 <= ce[0] < 31 and not written(ce[0], x['insn_native_offset'], tx):
+                est[tx] = ce[0]
     pend, mm, dead = {}, 0, False
     for o in order:
         if o in pend: mm = pend.pop(o) if dead else mm & pend.pop(o)
@@ -658,6 +671,10 @@ def guards(d, dis, order):
                     ok.add(t)
             elif not (aligned_at.get(at, 0) >> b & 1):
                 out.append(f'{tag}: store with neither a split check nor a stack alignment check covering its base')
+        # Aligned SSE/AVX store: the alignment check already proves it stays within one 4 KiB page (no split check).
+        elif pure and len(al) == 1 and (s['width'] <= 16 or s['width'] == 32):
+            if sp:
+                out.append(f'{tag}: aligned store of {s["width"]} bytes has redundant {len(sp)} split stub(s)')
         # P8 split check
         elif pure:
             if len(sp) != 1:

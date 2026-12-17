@@ -2190,6 +2190,11 @@ void Arm64JITCore::FexcBeforeOp(const IR::IROp_Header* IROp, IR::Ref Node) {
   if (Align) {
     and_(ARMEmitter::Size::i64Bit, TMP1, A, AlignMask);
     cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, Stub(A, 0, FEXC_SITE_ALIGN));
+    if (fexc_push_run && !fexc_step_unit && !Index && Imm % int64_t(FexcSlot()) == 0) {
+      const uint32_t R = Base.Idx();
+      if (R > 1 && R < 31) FexcAlignedMask |= 1u << R;
+    }
+    if (W <= AlignMask + 1) return;   // aligned to AlignMask+1 (16 or 32), which divides 4096: cannot cross a page
   }
   if (!Split) return;
   add(ARMEmitter::Size::i64Bit, TMP1, A, W - 1);
