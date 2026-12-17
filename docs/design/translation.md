@@ -368,7 +368,7 @@ unslotted `"hot-page"`; enabled modes require `debug.translation.tier0 = true`).
   `missed` within `LINK_QUEUE_TRIES`/`SYNCED_STUCK_TICKS`), and final `SeqCst` CAS (`patch_word`: `NOP -> B`) +
   `synchronize_code`. `find_from` and both `sys_commit` continuations step once rather than entering any `SLOTTED` block
   directly under `RFLAGS.RF` or an `MOV SS`/`STI` shadow (asserted in `try_enter`).
-- **Diagnostics (`MODE = 68`):** `Sample` v3 (`crates/abi/src/sample.rs`, `VERSION = 3`, 48-byte records carrying `block_id`,
+- **Diagnostics (since `MODE = 68`):** `Sample` v3 (`crates/abi/src/sample.rs`, `VERSION = 3`, 48-byte records carrying `block_id`,
   `code_class`, `detached`, and full 64-bit `store_epoch`), `K1.promotion` (`K1Promotion`, omitted when all zero; includes
   hot-page counters `warm_pages`, `turnover_attempts`, `turnover_committed`, `turnover_aborted`, `fallback_stops`) plus
   `detached_blocks`/`detached_code_bytes`, and per-vCPU `natemu-promotion` JSON lines on stderr under `debug.run.counters`.
@@ -404,7 +404,7 @@ unslotted `"hot-page"`; enabled modes require `debug.translation.tier0 = true`).
 double-turnover. All fast paths (`shared_fast`, `miss_fast`, `guard_miss_fast`, `link_fast`, `sys_fast`) remain
 untouched when `multiblock = false`.
 
-- **ABI (`MODE = 68`, `NFXOBJ` v6):** `code_object::Header` (128 B unchanged) adds `SETTING_REGION = 16`,
+- **ABI (since `MODE = 68`, `NFXOBJ` v6):** `code_object::Header` (128 B unchanged) adds `SETTING_REGION = 16`,
   `stops_offset: u32`, `stops_count: u32`, and `span_lo: u16` (lowest covered guest page offset,
   `guest_bytes == span_hi - span_lo`), naming a sorted table of 8-byte `RegionStop { native_offset, guest_offset }`
   records. `cache::Block` (size and 16 B alignment unchanged) adds `Block::REGION = 1 << 29` (`RELOCATABLE = 0`

@@ -42,8 +42,8 @@ MUTATIONS = {
     'm9-off-ignored': ([(FILL, 'let w = cache::control().fault_around;', 'let w = 16;')], 'fa-fill-counts'),
     'm14-ignores-present': ([(RULE, 'if entry & 1 == 0 {\n        return Err(count::NOT_PRESENT);', 'if false {\n        return Err(count::NOT_PRESENT);')], 'fa-fill-none'),
     'm14-ignores-reserved': ([(RULE, 'if entry & 0x000f_ff00_0000_0000 != 0 || (c.nxe == 0 && entry >> 63 != 0) {', 'if false {')], 'fa-fill-none'),
-    'm15-wrong-space': ([(FILL, 'let _ = tables::fill_table(cpl, table, region, &mut batch[..n]);', 'let _ = tables::fill(3, region, &mut batch[..n]);')], 'fa-fill-user'),
-    'm15-both-spaces': ([(FILL, 'let _ = tables::fill_table(cpl, table, region, &mut batch[..n]);', 'let _ = tables::fill(3, region, &mut batch[..n]);\n    let _ = tables::fill_table(cpl, table, region, &mut batch[..n]);')], 'fa-fill-user'),
+    'm15-wrong-space': ([(FILL, 'let _ = tables::fill_table(cpl, table, region, &mut batch[..n]);', 'if let Ok(Some((t, _))) = tables::valid_table(3, region, 0..512) { let _ = tables::fill_table(3, t, region, &mut batch[..n]); }')], 'fa-fill-user'),
+    'm15-both-spaces': ([(FILL, 'let _ = tables::fill_table(cpl, table, region, &mut batch[..n]);', 'if let Ok(Some((t, _))) = tables::valid_table(3, region, 0..512) { let _ = tables::fill_table(3, t, region, &mut batch[..n]); }\n    let _ = tables::fill_table(cpl, table, region, &mut batch[..n]);')], 'fa-fill-user'),
     'b2-supervisor-writable': ([(FILL, '                if page.writable && !user && !fa::SUPERVISOR_WRITABLE {', '                if false {')], 'fa-fill-user'),   # (counter-only: the rule is not guest-visible)
     'm3-kept-non-global': ([(FILL, 'if !user && nva >> 47 != 0 && !global {', 'if false {'), (SHADOW, '&& !(kept && !e.global)', '&& true')], 'fa-fill-kept'),
     'batch-skips-tlbi': ([(TABLES, '                unsafe { asm!("tlbi vae1, {0}", in(reg) page | self.asid) };\n', '')], 'fa-fill-invlpg'),
