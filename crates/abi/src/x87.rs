@@ -523,7 +523,7 @@ mod tests {
     #[test]
     fn mmx_values_round_trip() {
         let mut v = 0x9e37_79b9_7f4a_7c15u64;
-        let mut check = |d: u64| {
+        let check = |d: u64| {
             let (m, se) = to_f80(d);
             for rc in 0..4 {
                 assert_eq!(from_f80(m, se, rc), d, "{d:#x} rc {rc}");

@@ -881,7 +881,6 @@ pub mod cache {
         pub const HOT_PAGE_STATE_MASK: u64 = 0x7;
         pub const HOT_PAGE_SAMPLES_SHIFT: u32 = 35;
         pub const HOT_PAGE_SAMPLES_MASK: u64 = 0xffff;
-        pub const HOT_PAGE_SAMPLES_MAX: u16 = u16::MAX;
         pub const HOT_PAGE_VER_SHIFT: u32 = 51;
         pub const HOT_PAGE_VER_MASK: u64 = 0x1fff;
 
@@ -5098,8 +5097,6 @@ pub const XMM_VREG: usize = 16;
 pub const MXCSR_RESET: u64 = 0x1f80;
 /// MXCSR bits LDMXCSR may set (MXCSR_MASK of a processor with DAZ, SDM Vol.1 11.6.6): a 1 above is #GP(0).
 pub const MXCSR_MASK: u64 = 0xffff;
-/// MXCSR exception masks (IM DM ZM OM UM PM, bits 12:7).
-pub const MXCSR_MASKS: u64 = 0x1f80;
 /// FPCR for generated code under `mxcsr` (FEX compiles with FEAT_AFP, DDI0487 FPCR): AH (x86 NaN and min/max rules) and NEP
 /// (scalar results keep the vector's upper lanes) always; FIZ = DAZ, FZ = FTZ (with AH, an output flush only) unless the
 /// underflow exception is unmasked (I5c: "If the underflow exception is not masked, the flush-to-zero bit is ignored", SDM
@@ -5121,8 +5118,6 @@ pub const fn fpcr(mxcsr: u64, no_afp: bool) -> u64 {
 pub const FPCR_UFE: u64 = 1 << 11;
 /// FPCR.IOE: trapped invalid operation (every IOC case raises EC 0x2C with the destination and FPSR unchanged).
 pub const FPCR_IOE: u64 = 1 << 8;
-/// FPCR.{IOE,DZE,OFE,UFE,IXE}: the five sticky cumulative exception trap enables.
-pub const FPCR_STICKY_TRAPS: u64 = 0x1f00;
 /// Trap-once sticky FP flag tracking: active for 32-bit masked fast-mode code without FEAT_AFP, DAZ, or effective FTZ.
 pub fn trap_flags_mode(c: &Cpu) -> bool {
     matches!(c.code_mode(), Some(CodeMode::Compat32))

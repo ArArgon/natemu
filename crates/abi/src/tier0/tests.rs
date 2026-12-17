@@ -2519,7 +2519,7 @@ mod arm64_exec {
     fn exec_split_store_cold_filter_and_push_run_coalescing() {
         use crate::code_object::{SEG_DS, SEG_SS, WB_POST, WB_PRE, kind};
 
-        let mut ram = HostRam::new(DATA, 16 * 1024);
+        let ram = HostRam::new(DATA, 16 * 1024);
         let mut arena = ExecArena::new(64 * 1024);
         let cfg = EmitConfig::default();
 

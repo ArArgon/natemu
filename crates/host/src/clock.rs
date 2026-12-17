@@ -13,7 +13,7 @@
 //! take that policy: they block between events and compute for microseconds per event.
 use crate::devices::Device;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex};
 
 unsafe extern "C" {
     fn mach_absolute_time() -> u64;
@@ -134,10 +134,6 @@ impl<T: Timed + 'static> Timer<T> {
     /// A handle for another thread's accesses to the device ([`Inner::access`]).
     pub(crate) fn inner(&self) -> Arc<Inner<T>> {
         self.inner.clone()
-    }
-    /// The device, locked (its thread waits meanwhile).
-    pub(crate) fn lock(&self) -> MutexGuard<'_, T> {
-        self.inner.device.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 impl<T: Timed + 'static> Inner<T> {

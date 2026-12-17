@@ -1117,7 +1117,6 @@ impl Boot {
         devices.strict = self.strict_unassigned;
         Ok(Prepared {
             backing,
-            ram: self.ram,
             mapped: mapped.regions,
             mapped_publishes: mapped.publishes,
             loaded,
@@ -1198,9 +1197,6 @@ fn sampler(
 /// A loaded VM, ready to run.
 pub struct Prepared {
     backing: Backing,
-    /// The guest's RAM in bytes.
-    #[allow(dead_code)]
-    ram: u64,
     /// Mapped device memory, in the region table's order (the bus's (slot, function, BAR) order, `pci::Mapped::regions`):
     /// the VM maps each above the backing and every window aliases it at `MAPPED_VA` (`vm::mapping_plan`). Empty: none,
     /// the default launch.

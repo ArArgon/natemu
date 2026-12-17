@@ -51,9 +51,7 @@ pub struct Backing {
     pub(crate) n: usize,
     stride: usize,
     /// The store (`cache::store`): its size and its backing's offset (after the last vCPU's block, before the pool).
-    #[allow(dead_code)]
     pub(crate) store: cache::store::Layout,
-    #[allow(dead_code)]
     pub(crate) store_offset: usize,
     /// Shared answer-cache byte allowance across all vCPU maps for this backing (D9).
     pub(crate) answers: Arc<AnswerAllowance>,
@@ -616,8 +614,6 @@ impl Backing {
             memory: self.memory.clone(),
             n: self.n,
             stride: self.stride,
-            store: self.store,
-            store_offset: self.store_offset,
         }
     }
     /// Reports each vCPU's diagnostic counters on stderr when `debug.run.counters` is enabled.
@@ -652,10 +648,6 @@ pub struct Blocks {
     memory: Arc<Memory>,
     n: usize,
     stride: usize,
-    #[allow(dead_code)]
-    store: cache::store::Layout,
-    #[allow(dead_code)]
-    store_offset: usize,
 }
 impl Blocks {
     /// Test seam: `n` blocks of `stride` bytes in `memory` (the global area at its offset in the first).
@@ -665,8 +657,6 @@ impl Blocks {
             memory,
             n,
             stride,
-            store: cache::store::Layout::new(1, 0),
-            store_offset: 0,
         }
     }
     pub(crate) fn memory(&self) -> &Memory {
@@ -5971,13 +5961,6 @@ impl Compiler {
     pub fn share(&mut self, answers: &std::sync::OnceLock<Arc<Answers>>) {
         let own = self.answers.clone();
         self.share_made(answers, || own, None);
-    }
-    /// [`Compiler::share`] for a boot whose guest has `guest_ram` bytes of RAM: the first compiler makes the run's map with
-    /// the cap for that guest ([`answer_cap`]).
-    #[allow(dead_code)]
-    pub fn share_for(&mut self, answers: &std::sync::OnceLock<Arc<Answers>>, guest_ram: u64) {
-        let supported = self.supported;
-        self.share_made(answers, || Answers::with_cap(supported, cap_bytes(Some(guest_ram)), CAP_ANSWERS), None);
     }
     /// Shares or creates the run's answer map governed by `backing`'s unified D9 [`AnswerAllowance`].
     pub fn share_for_backing(&mut self, answers: &std::sync::OnceLock<Arc<Answers>>, backing: &Backing) {
@@ -14063,7 +14046,7 @@ mod tests {
         let mut bytes = vec![0x48, 0x01, 0xd8, 0xc3];
         bytes.resize(64, 0x90);
         let context = 7;
-        let mut block = |c: &mut Compiler, rip| {
+        let block = |c: &mut Compiler, rip| {
             c.note_gating(context).unwrap();
             let Code::Block(b) = c.compile(&bytes, rip, false, &mut ()).unwrap() else {
                 panic!()
@@ -14987,13 +14970,13 @@ mod tests {
         });
         // The executable PT_LOAD.
         let (phoff, phnum) = (u(32, 8) as usize, u(56, 2) as usize);
-        let (mut text, mut vaddr) = (&data[..0], 0u64);
+        let mut text = &data[..0];
         for i in 0..phnum {
             let h = phoff + 56 * i;
             if u(h, 4) == 1 && u(h + 4, 4) & 1 != 0 {
-                let (off, va, sz) = (u(h + 8, 8) as usize, u(h + 16, 8), u(h + 32, 8) as usize);
+                let (off, sz) = (u(h + 8, 8) as usize, u(h + 32, 8) as usize);
                 if sz > text.len() {
-                    (text, vaddr) = (&data[off..off + sz], va);
+                    text = &data[off..off + sz];
                 }
             }
         }
@@ -18272,7 +18255,7 @@ mod tests {
     #[test]
     fn stage2_inclusive_block_span_and_top_canonical_page() {
         use super::runtime_cache_s1::{
-            block_span, debug_refuses_in, limited, limited_span, lin_keys, lin_keys_span, span_of,
+            block_span, debug_refuses_in, limited_span, lin_keys_span, span_of,
         };
 
         // 1) Normal REGION with backward header H < A: rip=0x40_1040, span_lo=0x10, guest_bytes=0x50 -> [0x40_1010, 0x40_105f].
@@ -18314,9 +18297,10 @@ mod tests {
         assert!(!debug_refuses_in(top_rip, &top_reg, false, true, [0xffff_ffff_ffff_f00f].into_iter(), u64::MAX, &[]));
 
         // 3) Single-block on top canonical page ending at u64::MAX also never wraps.
-        assert_eq!(span_of(0xffff_ffff_ffff_fff0, 16, 0, false), (0xffff_ffff_ffff_fff0, u64::MAX));
-        assert!(limited([[0xffff_ffff_ffff_fff4, 0xffff_ffff_ffff_fff5]].into_iter(), 0xffff_ffff_ffff_fff0, 16));
-        assert_eq!(lin_keys(0xffff_ffff_ffff_fff0, 16, false), [Some(0xffff_ffff_ffff_f), None]);
+        let (sf, sl) = span_of(0xffff_ffff_ffff_fff0, 16, 0, false);
+        assert_eq!((sf, sl), (0xffff_ffff_ffff_fff0, u64::MAX));
+        assert!(limited_span([[0xffff_ffff_ffff_fff4, 0xffff_ffff_ffff_fff5]].into_iter(), sf, sl));
+        assert_eq!(lin_keys_span(sf, sl, false), [Some(0xffff_ffff_ffff_f), None]);
     }
 
     #[test]

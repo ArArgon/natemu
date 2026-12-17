@@ -20,7 +20,7 @@ use super::*;
 use natemu_abi::fault_around::{self as fa, count};
 use natemu_abi::shadow::Fill;
 
-/// Neighbours installed per [`tables::fill`] (one publish each): a window of up to 64 pages is one batch.
+/// Neighbours installed per [`tables::fill_table`] (one publish each): a window of up to 64 pages is one batch.
 const BATCH: usize = 64;
 
 /// After the demand install of `va` (walk `t`) by block `b`: installs the window's justified neighbours. Nothing in a

@@ -157,7 +157,8 @@ impl Lin {
     }
     fn fill(&mut self, t: usize, slot: usize, tag: u64, id: u32, bytes: u32, large: bool) {
         self.entries.insert((t, slot), (tag, id, large));
-        for key in s1::lin_keys(tag, bytes, large).into_iter().flatten() {
+        let (first, last) = s1::span_of(tag, bytes, 0, false);
+        for key in s1::lin_keys_span(first, last, large).into_iter().flatten() {
             s1::lin_push(&mut self.heads[cache::lin_bucket(key)], self.epoch, &mut self.arena, &mut self.used, t, slot, id);
         }
     }
@@ -613,11 +614,15 @@ fn guard_a_a_frames_drain_empties_its_code_tlb_slots() {
 #[test]
 fn a_block_overlapping_any_vcpus_limit_takes_no_direct_link() {
     let limits = || [[0x1010u64, 0x1011], [0, 0], [0x3000, 0x4000], [5, 5]].into_iter();
-    assert!(s1::limited(limits(), 0x1000, 0x20), "the stop RIP inside");
-    assert!(s1::limited(limits(), 0x1010, 4), "at its first byte: a link skips the lookup that stops there");
-    assert!(!s1::limited(limits(), 0x1011, 4) && !s1::limited(limits(), 0x1000, 0x10), "beside it");
-    assert!(s1::limited(limits(), 0x2ff0, 0x20) && s1::limited(limits(), 0x3ffc, 8), "a fence's edges");
-    assert!(!s1::limited(limits(), 0x4000, 8) && !s1::limited(limits(), 0, 0x1000), "empty ranges limit nothing");
+    let limited = |rip, bytes| {
+        let (first, last) = s1::span_of(rip, bytes, 0, false);
+        s1::limited_span(limits(), first, last)
+    };
+    assert!(limited(0x1000, 0x20), "the stop RIP inside");
+    assert!(limited(0x1010, 4), "at its first byte: a link skips the lookup that stops there");
+    assert!(!limited(0x1011, 4) && !limited(0x1000, 0x10), "beside it");
+    assert!(limited(0x2ff0, 0x20) && limited(0x3ffc, 8), "a fence's edges");
+    assert!(!limited(0x4000, 8) && !limited(0, 0x1000), "empty ranges limit nothing");
 }
 
 /// U7 (docs/restructure/u7-io5.md): the aliases of one frame (the same code at another address in each process

@@ -735,6 +735,8 @@ fn store_header_barrier_slicing_and_atomics() {
     };
     let vcpus = 3usize;
     assert!(vcpus < MAX_VCPUS);
+    // Inactive slots beyond `..vcpus` remain untouched even if zeroed (never polled by `stopped`).
+    header.away[vcpus] = 0;
     let b = unsafe {
         Barrier {
             request: AtomicU64::from_ptr(&raw mut header.request),
@@ -743,8 +745,6 @@ fn store_header_barrier_slicing_and_atomics() {
             away: core::slice::from_raw_parts((&raw const header.away).cast::<AtomicU64>(), vcpus),
         }
     };
-    // Inactive slots beyond `..vcpus` remain untouched even if zeroed (never polled by `stopped`).
-    header.away[vcpus] = 0;
     assert_eq!(b.away.len(), vcpus);
     assert_eq!(b.ack.len(), vcpus);
     assert_eq!(b.back(0, 0), None);

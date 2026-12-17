@@ -1846,6 +1846,7 @@ pub fn has_lookup_candidate(rip: u64, gpa0: u64, context: u64) -> bool {
 pub use crate::cache_s1::{Admit, BlockSnapshot, LookupBail, Mapped};
 
 /// Verifies `snap.page_generations` against `PAGE_GENS` using active `gen_wrapped`.
+#[cfg(feature = "io-test-hooks")]
 pub fn gens_live_snap(snap: &BlockSnapshot) -> bool {
     crate::cache_s1::pages_live_in(page_gens(), [snap.paddr, snap.paddr2], snap.page_generations, gen_wrapped())
 }
@@ -7624,13 +7625,6 @@ fn select_promo_code_chunk(
         }
     }
     Err(ded_err)
-}
-
-#[allow(dead_code)]
-pub fn ensure_promo_code_chunk(owner_slot_at: u64, min_bytes: u64, is_pic: bool) -> Option<(u64, u64, u64)> {
-    select_promo_code_chunk(owner_slot_at, min_bytes, is_pic, true)
-        .ok()
-        .map(|cand| (cand.chunk_idx as u64, cand.used, cand.end))
 }
 
 /// Pre-compile detached placement and reach check against this vCPU's active `promo_code_chunk`,

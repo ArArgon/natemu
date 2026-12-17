@@ -276,14 +276,9 @@ pub fn mark_globals(mask: u64) {
 pub fn ipa(ram: &GuestRam, gpa: u64) -> Option<u64> {
     native(ram.range(gpa & !4095, 4096)? as u64)
 }
-/// Fault-around plan 3.4: installs the neighbour shadows `entries` (targets from [`ipa`]) in the leaf table of `va`'s 2 MiB
-/// region in the space of `cpl`, which the demand install of `va` has just made ([`Space::fill`]: empty slots only, no
+/// Fault-around plan 3.4: installs the neighbour shadows `entries` (targets from [`ipa`]) in the leaf table offset
+/// returned by [`valid_table`] for `va`'s 2 MiB region in the space of `cpl` ([`Space::fill_in`]: empty slots only, no
 /// allocation, one publish).
-#[allow(dead_code)]
-pub fn fill(cpl: u64, va: u64, entries: &mut [Fill]) -> Result<usize, Error> {
-    space(user(cpl)).fill(va, entries)
-}
-/// Same as [`fill`], using the leaf table offset returned by [`valid_table`].
 pub fn fill_table(cpl: u64, table: usize, va: u64, entries: &mut [Fill]) -> usize {
     space(user(cpl)).fill_in(table, va, entries)
 }

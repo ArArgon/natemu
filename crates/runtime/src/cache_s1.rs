@@ -280,6 +280,8 @@ pub fn local_pairs(t_rip: u64, t_gpa: [u64; 2], s_rip: u64, s_gpa: [u64; 2]) -> 
 /// exit; else by the exit's trampoline (`trampoline`: its word differs from the admitted one, and where it leads) and
 /// its `svc` word (`svc`: the same). A branch `into_head` is a checked link, one to a guard `stub` a guarded link,
 /// any other a local one. A linked trampoline is what runs, so it decides first.
+// Used by runtime; unused when cache_s1.rs is #[path]-included in host tests.
+#[allow(dead_code)]
 pub const fn exit_form(computed: bool, trampoline: Option<(bool, bool)>, svc: Option<(bool, bool)>) -> usize {
     use natemu_abi::execution::cache::unified::{CHECKED, COMPUTED, GUARDED, LOCAL, UNLINKED};
     if computed {
@@ -325,14 +327,6 @@ pub const fn block_span(b: &Block) -> (u64, u64) {
 pub fn limited_span(limits: impl Iterator<Item = [u64; 2]>, first: u64, last: u64) -> bool {
     let mut limits = limits;
     limits.any(|[start, stop]| start < stop && start <= last && first < stop)
-}
-
-/// U3: whether a single-block span of `bytes` guest bytes at `rip` overlaps one of `limits` (ranges `[start, stop)`;
-/// `start >= stop`: none): some vCPU's stop RIP or host fence, its first byte included (a direct link skips the lookup
-/// that would stop a vCPU at a limit on the block's first instruction).
-pub fn limited(limits: impl Iterator<Item = [u64; 2]>, rip: u64, bytes: u32) -> bool {
-    let (first, last) = span_of(rip, bytes, 0, false);
-    limited_span(limits, first, last)
 }
 
 /// U2 / Stage 2 (B4): pure predicate for `debug_refuses`: whether `block` at entry `rip` holds one of this vCPU's
@@ -651,35 +645,6 @@ pub fn recheck_after_store(mask: &AtomicU64, bits: u64, bump: impl FnOnce(), bet
     bump();
     between();
     mask.fetch_and(!bits, Ordering::SeqCst) & bits
-}
-
-/// S4a saturating `store::PAGE_GENS` bump (`SeqCst` CAS loop saturating at `GEN_ROLLED = u32::MAX`).
-/// Returns `true` when the page reaches or is already at `GEN_ROLLED` (latching `gen_wrapped = 1`).
-#[allow(dead_code)]
-#[inline(always)]
-pub fn invalidate_store_gen(gens: &[AtomicU32], gpa: u64, gen_wrapped: &AtomicU64) -> bool {
-    let page = (gpa >> 12) as usize;
-    let Some(g) = gens.get(page) else {
-        return false;
-    };
-    let mut cur = g.load(Ordering::SeqCst);
-    loop {
-        if cur == GEN_ROLLED {
-            gen_wrapped.store(1, Ordering::SeqCst);
-            return true;
-        }
-        let next = cur + 1;
-        match g.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => {
-                if next == GEN_ROLLED {
-                    gen_wrapped.store(1, Ordering::SeqCst);
-                    return true;
-                }
-                return false;
-            }
-            Err(now) => cur = now,
-        }
-    }
 }
 
 /// Code-only page retirement for hot-page promotion: conditionally bumps `gens[page]` from `old_gen`
@@ -1774,12 +1739,6 @@ pub const fn lin_keys_span(first: u64, last: u64, large: bool) -> [Option<u64>; 
         (first >> 12, last >> 12)
     };
     [Some(a), if a != b { Some(b) } else { None }]
-}
-/// U2 piece L: the keys of the linear chains an L1 entry tagged `rip` for a single-block of `guest_bytes` belongs on.
-#[inline(always)]
-pub const fn lin_keys(rip: u64, guest_bytes: u32, large: bool) -> [Option<u64>; 2] {
-    let (first, last) = span_of(rip, guest_bytes, 0, false);
-    lin_keys_span(first, last, large)
 }
 /// U2 piece L: whether an entry tagged `tag` (`large`: filled through a large leaf) may cover `key`'s page or region.
 /// The second page is taken for covered whether or not the block reaches it (no record is read): emptying an entry

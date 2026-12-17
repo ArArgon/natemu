@@ -184,13 +184,6 @@ pub(super) fn commit_walk(
     sample.result
 }
 
-/// A fetch walk of `va` for `who` ([`ps::REVAL`], [`ps::PLACE`]), with the record probed before it and compared after it.
-#[allow(dead_code)]
-pub(super) fn translate(s: &mut State, va: u64, who: usize) -> Result<(u64, u32), [u64; 3]> {
-    let mut sample = walk_once(s, va, who);
-    commit_walk(s, &mut sample, who)
-}
-
 /// Records a walk's answer: `gpa` is the 4 KiB page `va` is fetched from, `flags` the leaf's.
 fn record(
     va: u64,

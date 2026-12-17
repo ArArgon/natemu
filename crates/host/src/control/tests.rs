@@ -584,7 +584,7 @@ fn power_button_presses() {
     let r = rig_with(true, true);
     let pm = r.pm.as_ref().unwrap();
     let mut c = r.client();
-    let status = || crate::devices::Device::read(&mut *pm.lock(), 0, 0, 2).unwrap();
+    let status = || pm.inner().access(|d| crate::devices::Device::read(d, 0, 0, 2)).unwrap();
     assert_eq!(status() & 1 << 8, 0);
     let v = c.call(1, "power_button", json!({}));
     assert_eq!(v["result"], json!({}), "{v}");
@@ -593,7 +593,7 @@ fn power_button_presses() {
     assert_eq!(c.call(2, "power_button", json!({}))["result"], json!({}));
     assert_eq!(c.status(3)["state"], "running");
     // While stopping: -32002, and nothing more is pressed.
-    assert!(crate::devices::Device::write(&mut *pm.lock(), 0, 0, 2, 1 << 8));
+    assert!(pm.inner().access(|d| crate::devices::Device::write(d, 0, 0, 2, 1 << 8)));
     assert_eq!(c.call(4, "quit", json!({}))["result"], json!({}));
     let v = c.call(5, "power_button", json!({}));
     assert_eq!(v["error"]["code"], json!(-32002), "{v}");
