@@ -335,9 +335,8 @@ a long tail of platform-compatibility fixes.
 - **P1** Windows starts extra CPUs through its own real-mode stub (from the M2 boot-time
   execution item).
 - **P1** A Windows CPU-requirements audit early in M4: CPU identification bits and
-  model-specific registers against Windows' needs. For example, the extended CPUID
-  leaf does not report PREFETCHW today, which 64-bit Windows 8.1 and later require
-  (whether it checks the bit or just runs the instruction is unverified).
+  model-specific registers against Windows' needs (PREFETCHW is now advertised in
+  leaf `0x80000001`).
 - **P3** VHD/VHDX image support (a stock-ISO install onto qcow2 or raw does not need it).
 - **P1** Timers and interrupt plumbing Windows needs (local APIC timer, RTC, ACPI
   power-management timer), PAT/MTRR behaviour. **P3** HPET (promote to P1 if the boot needs it): I believe Windows runs

@@ -322,8 +322,6 @@ def cases():
          lambda: sc.fsgsbase(state(0, cr4=0x10020, gpr={'rax': NONCANONICAL}), 'wrfsbase', 'rax'), 0),
         ('wrgsbase-noncanonical-cpl3', CR4FS, f'    mov rax, {NONCANONICAL:#x}\n', 'wrgsbase rax',
          lambda: sc.fsgsbase(state(3, cr4=0x10020, gpr={'rax': NONCANONICAL}), 'wrgsbase', 'rax'), 3),
-        ('rdseed', '', None, 'rdseed rax', lambda: sc.rdseed(state(0), 'rax'), 0),
-        ('rdpid-cpl3', '', '', 'rdpid rax', lambda: sc.rdpid(state(3), 'rax'), 3),
         ('wbinvd-cpl3', '', '', 'wbinvd', lambda: sc.cache(state(3), 'wbinvd'), 3),
         ('invd-cpl3', '', '', 'invd', lambda: sc.cache(state(3), 'invd'), 3),
         ('clflush-noncanonical', f'    mov rax, {NONCANONICAL:#x}\n', None, 'clflush [rax]', lambda: sc.clflush(state(0), NONCANONICAL), 0),

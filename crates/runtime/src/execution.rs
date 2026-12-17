@@ -1328,6 +1328,7 @@ fn sys_fast_kind(i: &System) -> bool {
 }
 const FRAME_SYS_STEP1_KINDS: u128 = (1u128 << system::RDTSC)
     | (1u128 << system::RDTSCP)
+    | (1u128 << system::RDPID)
     | (1u128 << system::CPUID)
     | (1u128 << system::XGETBV)
     | (1u128 << system::NOP_RUN);
@@ -1338,6 +1339,7 @@ const FRAME_SYS_UNCOND_KINDS: u128 =
 const _: () = assert!(
     system::RDTSC < 128
         && system::RDTSCP < 128
+        && system::RDPID < 128
         && system::CPUID < 128
         && system::XGETBV < 128
         && system::NOP_RUN < 128
@@ -1675,6 +1677,15 @@ unsafe fn try_frame_sys(
                         (*frame_ptr).x[SRA[1] as usize] =
                             msr_get(cpu::msr(cpu::MSR_TSC_AUX).unwrap()) & 0xffff_ffff;
                     }
+                }
+            }
+            system::RDPID => {
+                if i.reg >= if compat { 8 } else { 16 } {
+                    return decline;
+                }
+                unsafe {
+                    (*frame_ptr).x[SRA[i.reg as usize] as usize] =
+                        msr_get(cpu::msr(cpu::MSR_TSC_AUX).unwrap()) & 0xffff_ffff;
                 }
             }
             system::XGETBV => {
@@ -7196,7 +7207,7 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
         // S3: each checks its own privilege ([`syscalls`]); SYSCALL/SYSRET commit to their target RIP. Perf chunk 12: each
         // makes every check before its first write, so an exception leaves the bank as it was, but LAR..VERW, which
         // `segments::inspect` may fail after a write: only they keep a copy of the bank to restore.
-        system::SWAPGS..=system::CLFLUSH | system::SYSENTER | system::SYSEXIT => {
+        system::SWAPGS..=system::CLFLUSH | system::RDSEED | system::SYSENTER | system::SYSEXIT => {
             let saved = matches!(i.kind, system::LAR..=system::VERW).then_some(s.cpu);
             return match syscalls::execute(s, i) {
                 Ok(None) => Ok(commit(s, i, false)),
@@ -7223,6 +7234,11 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
             if i.kind == system::RDTSCP {
                 s.cpu.gpr[1] = msr_get(cpu::msr(cpu::MSR_TSC_AUX).unwrap()) & 0xffff_ffff;
             }
+            return Ok(commit(s, i, false));
+        }
+        // RDPID reads IA32_TSC_AUX[31:0] zero-extended to 64 bits at any CPL, ignoring CR4.TSD (SDM Vol.2B RDPID).
+        system::RDPID => {
+            s.cpu.gpr[i.reg as usize] = msr_get(cpu::msr(cpu::MSR_TSC_AUX).unwrap()) & 0xffff_ffff;
             return Ok(commit(s, i, false));
         }
         _ => {}

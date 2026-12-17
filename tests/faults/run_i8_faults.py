@@ -190,9 +190,9 @@ def cases():
         out.append(case(f'nan2-{name}', insn, [f'memory {D + 0x400:#x} {data}'], ['reg', 1, want], ymmh=False,
                         prelude=[f'vmovdqu ymm1, ymmword ptr [{D + 0x400}]']))
     # I8 review: an encoding x86 makes #UD stays an encoding #UD under the gating too (not #NM; I10: delivered, was refused): VPGATHERDD with a register
-    # operand (the reviewer's c4e27d90c1), VAESENC with VEX.L = 1 (VAES not advertised), under TS and without OSXSAVE.
+    # operand (the reviewer's c4e27d90c1), VAESIMC with VEX.L = 1 (128-bit only), under TS and without OSXSAVE.
     # (I8 re-review: a gather without a SIB byte, and one whose destination and mask are the same register, likewise.)
-    for tag, b in [('gather-reg', '0xc4, 0xe2, 0x7d, 0x90, 0xc1'), ('vaesenc-l1', '0xc4, 0xe2, 0x7d, 0xdc, 0xc2'),
+    for tag, b in [('gather-reg', '0xc4, 0xe2, 0x7d, 0x90, 0xc1'), ('vaesimc-l1', '0xc4, 0xe2, 0x7d, 0xdb, 0xc2'),
                    ('gather-nosib', '0xc4, 0xe2, 0x7d, 0x90, 0x00'), ('gather-same-dst-mask', '0xc4, 0xe2, 0x7d, 0x90, 0x04, 0x0f'),
                    ('gather-same-dst-index', '0xc4, 0xe2, 0x6d, 0x90, 0x0c, 0x08')]:
         out.append(case(f'ts-invalid-{tag}', f'.byte {b}', [], UD, prelude=ts, cpl=0))

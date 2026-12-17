@@ -98,8 +98,8 @@ UD = {
     # X1c: 0f 0d with a register operand (PREFETCHW takes m8; pinned QEMU: #UD)
     'prefetchw reg': '0f0dc8', '66 0f 0d reg': '660f0dc0',
     'psllq mm /3': '0f73d801', 'psrlw mm, m (mmx shift, memory)': '0f7110', 'pi2fd (3DNow!)': '0f0fc10d',
-    'vaesenc L=1 (VAES)': 'c4e275dcc2', 'vpclmulqdq L=1': 'c4e37544c200', 'vpcmpistri L=1': 'c4e37d63c112', 'vmovd L=1': 'c5fd6ec6',
-    'vpermq L=0': 'c4e3f900c11b', 'vpermq W0': 'c4e37d00c11b', 'vmovaps vvvv': 'c5f428c1', 'vpdpbusd (VNNI)': 'c4e27950e1',
+    'vaesimc L=1 (128-bit only)': 'c4e27ddbc2', 'vpdpbusd W=1': 'c4e2f950e1', 'vgf2p8mulb (GFNI)': 'c4e279cfe1', 'vpcmpistri L=1': 'c4e37d63c112', 'vmovd L=1': 'c5fd6ec6',
+    'vpermq L=0': 'c4e3f900c11b', 'vpermq W0': 'c4e37d00c11b', 'vmovaps vvvv': 'c5f428c1',
     'andn L=1': 'c4e27cf2c1', 'blsr /0': 'c4e278f3c1', 'vmovhlps L=1': 'c5fc12c1', 'f3 movbe': 'f30f38f000', 'f3 movbe store': 'f30f38f108',
     'vprotd (XOP)': '8fe878c2c005', 'pop /1 (reserved)': '8fc8', 'evex vpxord': '62f17d48efc0', 'xbegin (RTM)': 'c7f800000000',
     'xabort (RTM)': 'c6f805', 'mov /1 (reserved)': 'c708', 'xstorerng (PadLock)': '0fa7c0', 'rep xcryptecb (PadLock)': 'f30fa7c8',
@@ -151,6 +151,11 @@ ALLOWED = {
     'aesenc xmm1,xmm2': '660f38dcca', 'aesdeclast xmm1,[rax]': '660f38df08', 'aesimc': '660f38dbca', 'aeskeygenassist': '660f3adfca07',
     'pclmulqdq': '660f3a44ca11', 'vaesenc': 'c4e271dcc2', 'vaesimc': 'c4e279dbca', 'vpclmulqdq': 'c4e37144c201',
     'vaeskeygenassist': 'c4e379dfca07', 'pdep': 'c4e2fbf5c1', 'pext': 'c4e2faf5c1', 'pext ecx,edx,[rax]': 'c4e26af508', 'ffreep st1': 'dfc1',
+    # VAES (CPUID.7.0:ECX[9]), VPCLMULQDQ (CPUID.7.0:ECX[10]), AVX_VNNI (CPUID.7.1:EAX[4])
+    'vaesenc ymm': 'c4e275dcc2', 'vaesenclast ymm': 'c4e275ddc2', 'vaesdec ymm': 'c4e275dec2', 'vaesdeclast ymm': 'c4e275dfc2',
+    'vaesenc ymm,[rax]': 'c4e275dc00', 'vpclmulqdq ymm': 'c4e37544c200', 'vpclmulqdq ymm,[rax]': 'c4e375440011',
+    'vpdpbusd xmm': 'c4e27950e1', 'vpdpbusd ymm': 'c4e27d50e1', 'vpdpbusds ymm,[rax]': 'c4e27d5120',
+    'vpdpwssd xmm': 'c4e27952e1', 'vpdpwssds ymm': 'c4e27d53e1',
     # ADX (November 3, CPUID.7.0:EBX.ADX[19] advertised): ADCX/ADOX r32/r64, register and memory, 0x67, a segment prefix
     'adcx eax,ecx': '660f38f6c1', 'adcx rax,rcx': '66480f38f6c1', 'adcx r9,[rax]': '664c0f38f608', 'adox edx,[rbx+8]': 'f30f38f65308',
     'adox rax,rcx': 'f3480f38f6c1', 'adox r15d,[eax] addr32': '67f3440f38f638', 'gs adcx rcx,[rax]': '6566480f38f608',
@@ -308,12 +313,13 @@ class Slice1Cutting(unittest.TestCase):
                 self.assertIn('not lockable (#UD)', d['guest']['end']['detail'], name)
 
     def test_invalid_avx_encodings_are_not_gated(self):
-        # I8 review: an encoding x86 makes #UD (VPGATHERDD with a register operand, VAESENC with VEX.L = 1) is refused under
-        # the AVX gating too, never a gated cut (#NM under TS would be wrong); a valid refused form is gated.
+        # I8 review: an encoding x86 makes #UD (VPGATHERDD with a register operand, VAESIMC with VEX.L = 1) is refused under
+        # the AVX gating too, never a gated cut (#NM under TS would be wrong); a valid form is gated (VAESENC L=1, VPDPBUSD).
         # (I8 re-review: VPGATHERDD without a SIB byte, or with two of destination, mask and index the same register: #UD too.)
         # I10: those encodings are delivered #UD (`cut_ud`), still never gated.
-        for hexs, gated in (('c4e27d90c1', False), ('c4e27ddcc2', False), ('c4e27d9000', False), ('c4e27d90040f', False),
-                            ('c4e26d900c08', False), ('c4e26d901410', False), ('c4e26d900408', True), ('c4e279dcc2', True)):
+        for hexs, gated in (('c4e27d90c1', False), ('c4e27ddbc2', False), ('c4e2f950e1', False), ('c4e27d9000', False), ('c4e27d90040f', False),
+                            ('c4e26d900c08', False), ('c4e26d901410', False), ('c4e26d900408', True), ('c4e279dcc2', True),
+                            ('c4e27ddcc2', True), ('c4e27d50e1', True)):
             with self.subTest(hexs):
                 d, _ = run(hexs + '90', RIP, '--avx-gated')
                 e = d['guest']['end']

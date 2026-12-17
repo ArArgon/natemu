@@ -862,8 +862,6 @@ QEMU_DIFFERS = {'sysfault-rdpmc@1': 'QEMU raises #UD for RDPMC at CPL 0 (unimple
                 'sc-sysret-noncanonical@1': "QEMU commits SYSRET and faults at the fetch of the non-canonical RIP (AMD's behaviour); Intel SDM SYSRET: #GP(0) at CPL 0 before the switch (syscall_model C4)",
                 'sc-wrfsbase-noncanonical@1': 'QEMU loads a non-canonical FS base; SDM WRFSBASE: #GP(0)',
                 'sc-wrgsbase-noncanonical-cpl3@1': "QEMU loads a non-canonical GS base and its stub's fault handler, which uses GS, does not finish; SDM WRGSBASE: #GP(0)",
-                'sc-rdseed@1': 'QEMU -cpu max implements RDSEED; the profile does not advertise it (CPUID.7.0:EBX.RDSEED = 0): #UD',
-                'sc-rdpid-cpl3@1': 'QEMU -cpu max implements RDPID; the profile does not advertise it (CPUID.7.0:ECX.RDPID = 0): #UD',
                 'sc-clflushopt-noncanonical@1': 'QEMU makes no access for CLFLUSHOPT; SDM CLFLUSHOPT (faults of a byte load): #GP(0) for a non-canonical address',
                 'sc-clflushopt-supervisor-cpl3@1': 'QEMU makes no access for CLFLUSHOPT; SDM CLFLUSHOPT: #PF(5) for a CPL 3 byte load of a supervisor page',
                 'sc-clwb-noncanonical-rbp@1': 'QEMU makes no access for CLWB; SDM CLWB: #SS(0) for a non-canonical address through RBP',

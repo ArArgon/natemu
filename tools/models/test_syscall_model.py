@@ -218,8 +218,14 @@ class Misc(unittest.TestCase):
         for width, value, rax, flags in cases:
             u = done(self, m.rdrand(s, 'rax', width, value))
             self.assertEqual((u['gpr']['rax'], u['rflags']), (rax, flags), (width, value))
-        self.assertEqual(m.rdseed(s, 'rax')['fault'], UD)
-        self.assertEqual(m.rdpid(s, 'rax')['fault'], UD)
+            u2 = done(self, m.rdseed(s, 'rax', width, value))
+            self.assertEqual((u2['gpr']['rax'], u2['rflags']), (rax, flags), ('rdseed', width, value))
+        p = machine(cpl=3)
+        p['cr4'] = 1 << 2
+        p['rflags'] = 0x8d7
+        p['msrs']['tsc_aux'] = 0xdead_beef_1234_5678
+        up = done(self, m.rdpid(p, 'rax'))
+        self.assertEqual((up['gpr']['rax'], up['rflags']), (0x1234_5678, 0x8d7))
 
     def test_cache(self):
         for op in ('wbinvd', 'invd', 'wbnoinvd'):

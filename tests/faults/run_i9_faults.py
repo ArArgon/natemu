@@ -50,6 +50,12 @@ FORMS = [('movbe16', 'movbe cx, word ptr [{a}]', 2, 0, False), ('movbe32', 'movb
          ('aesenc', 'aesenc xmm1, xmmword ptr [{a}]', 16, 16, False), ('aeskeygenassist', 'aeskeygenassist xmm1, xmmword ptr [{a}], 7', 16, 16, False),
          ('pclmulqdq', 'pclmulqdq xmm1, xmmword ptr [{a}], 0x11', 16, 16, False),
          ('vaesdec', 'vaesdec xmm1, xmm2, xmmword ptr [{a}]', 16, 0, False), ('vpclmulqdq', 'vpclmulqdq xmm1, xmm2, xmmword ptr [{a}], 1', 16, 0, False),
+         ('vaesenc-y', 'vaesenc ymm1, ymm2, ymmword ptr [{a}]', 32, 0, False), ('vaesdec-y', 'vaesdec ymm1, ymm2, ymmword ptr [{a}]', 32, 0, False),
+         ('vpclmulqdq-y', 'vpclmulqdq ymm1, ymm2, ymmword ptr [{a}], 1', 32, 0, False),
+         ('vpdpbusd', '{{vex}} vpdpbusd xmm1, xmm2, xmmword ptr [{a}]', 16, 0, False),
+         ('vpdpbusds-y', '{{vex}} vpdpbusds ymm1, ymm2, ymmword ptr [{a}]', 32, 0, False),
+         ('vpdpwssd', '{{vex}} vpdpwssd xmm1, xmm2, xmmword ptr [{a}]', 16, 0, False),
+         ('vpdpwssds-y', '{{vex}} vpdpwssds ymm1, ymm2, ymmword ptr [{a}]', 32, 0, False),
          ('pdep64', 'pdep rcx, rdx, qword ptr [{a}]', 8, 0, False), ('pext32', 'pext ecx, edx, dword ptr [{a}]', 4, 0, False)] + [
          (g.split()[0], g, 16, 16, False) for g in ['sha1nexte xmm1, xmmword ptr [{a}]', 'sha1msg1 xmm1, xmmword ptr [{a}]',
          'sha1msg2 xmm1, xmmword ptr [{a}]', 'sha256rnds2 xmm1, xmmword ptr [{a}]', 'sha256msg1 xmm1, xmmword ptr [{a}]',
@@ -128,6 +134,10 @@ def cases():
     out.append(case('em-sha1nexte', 'sha1nexte xmm1, xmm2', [], UD, prelude=em, cpl=0))
     out.append(case('ts-vaesenc', 'vaesenc xmm1, xmm2, xmm3', [], NM, prelude=ts, cpl=0))
     out.append(case('noosxsave-vaesenc', 'vaesenc xmm1, xmm2, xmm3', [], UD, xcr0=0))
+    for tag, g in [('vaesenc-y', 'vaesenc ymm1, ymm2, ymm3'), ('vpclmulqdq-y', 'vpclmulqdq ymm1, ymm2, ymm3, 1'),
+                   ('vpdpbusd-y', '{vex} vpdpbusd ymm1, ymm2, ymm3'), ('vpdpwssd-x', '{vex} vpdpwssd xmm1, xmm2, xmm3')]:
+        out.append(case(f'ts-{tag}', g, [], NM, prelude=ts, cpl=0))
+        out.append(case(f'noosxsave-{tag}', g, [], UD, xcr0=0))
     for g in ['movbe ecx, dword ptr [rax]', 'pdep rcx, rdx, rsi', 'pext ecx, edx, esi', 'adcx rcx, qword ptr [rax]', 'adox ecx, edx']:
         out.append(case(f'ts-em-{g.split()[0]}-runs', g, [], None, prelude=emts, cpl=0))
     out.append(case('ts-ffreep', 'ffreep st(0)', [], NM, prelude=['fld1'] + ts, cpl=0))

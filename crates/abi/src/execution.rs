@@ -6029,6 +6029,10 @@ pub mod system {
     /// "Exceeding the instruction length limit of 15 bytes"; `length` is not used). A fetch fault within its first 15 bytes
     /// comes first (fexc reports `partial_decode` there); the 16th byte is never fetched (natemu policy).
     pub const TOO_LONG: u32 = 48;
+    /// RDSEED `reg` (`0f c7 /7`, register; `size` 2, 4 or 8): a value of the entropy service ([`super::Entropy`]).
+    pub const RDSEED: u32 = 54;
+    /// RDPID `reg` (`f3 0f c7 /7`, register; `size` 4 or 8): `IA32_TSC_AUX[31:0]` zero-extended (no CR4.TSD check).
+    pub const RDPID: u32 = 55;
     /// M2 task 3a: an access through FS, GS, DS or ES while it holds a null selector, in 32-bit code (fexc cut it,
     /// `--fs-null` .. `--es-null`): #GP(0) (SDM Vol.3 3.4.4). `cr` 1: a REP string instruction of `length` bytes, which
     /// makes no access and completes when ECX is 0; else `cr` is 0 and `length` is not used.
@@ -6324,11 +6328,17 @@ pub mod system {
                     }
                     LAR | LSL => rm && reg(self.cr) && matches!(self.size, 2 | 4 | 8),
                     VERR | VERW => rm,
-                    RDRAND => {
+                    RDRAND | RDSEED => {
                         self.memory == 0
                             && reg(self.reg)
                             && self.segment == 0
                             && matches!(self.size, 2 | 4 | 8)
+                    }
+                    RDPID => {
+                        self.memory == 0
+                            && reg(self.reg)
+                            && self.segment == 0
+                            && matches!(self.size, 4 | 8)
                     }
                     CLFLUSH => self.memory == 1 && address,
                     CLI | STI | HLT => true,

@@ -207,7 +207,7 @@ pub(super) fn execute(s: &mut State, i: System) -> Result<Option<u64>, Exception
         }
         system::RDFSBASE..=system::WRGSBASE => fsgsbase(&mut s.cpu, &i, None)?,
         system::LAR..=system::VERW => segments::inspect(s, i)?,
-        system::RDRAND => {
+        system::RDRAND | system::RDSEED => {
             let pool = ENTROPY_VA as *mut Entropy;
             // SAFETY: the pool is this vCPU's own record in its state page (EL1 read/write); the host writes it only while
             // the vCPU is in the host.

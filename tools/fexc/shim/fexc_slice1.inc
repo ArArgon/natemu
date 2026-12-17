@@ -285,8 +285,8 @@ inline Verdict Avx(uint8_t map, uint8_t pp, uint8_t L, uint8_t W, uint8_t vvvv, 
     else if (op >= 0x90 && op <= 0x93) { r = LL | MEM; gather = true; }      // vpgatherdd/dq/qd/qq, vgatherdps/dpd/qps/qpd
     else if (op == 0xdb) r = L0 | NOV;                                           // vaesimc (I9)
     else if (op >= 0xdc && op <= 0xdf) r = GF_VAES ? LL : L0;                    // vaesenc/last, vaesdec/last (I9; the ymm form is VAES's)
-    // The AVX-VNNI and GFNI rows below are placeholders: unreachable while the validator refuses advertising them unbuilt.
-    else if (GF_AVX_VNNI && op >= 0x50 && op <= 0x53) { r = LL | W0; refuse = "AVX-VNNI: not built"; }   // vpdpbusd/s, vpdpwssd/s
+    else if (GF_AVX_VNNI && op >= 0x50 && op <= 0x53) r = LL | W0;               // vpdpbusd/s, vpdpwssd/s (AVX-VNNI)
+    // The GFNI row below is a placeholder: unreachable while the validator refuses advertising it unbuilt.
     else if (GF_GFNI && op == 0xcf) { r = LL | W0; refuse = "GFNI: not built"; }                          // vgf2p8mulb
   } else if (map == 3 && pp == 1) {
     if (op == 0x00 || op == 0x01) r = L1 | W1 | NOV;                             // vpermq, vpermpd
@@ -304,11 +304,11 @@ inline Verdict Avx(uint8_t map, uint8_t pp, uint8_t L, uint8_t W, uint8_t vvvv, 
     else if (op == 0xdf) r = L0 | NOV;                                           // vaeskeygenassist (I9)
   }
   // I10: the encodings x86 makes #UD are delivered (`Ud`, before any gating: decode faults come first, SDM Vol.3 Table 6-2):
-  // a VEX form the four advertised features do not define (AVX-VNNI, VAES/VPCLMULQDQ ymm, GFNI, AVX-512 mask forms, AMX...),
+  // a VEX form the advertised features do not define (GFNI, AVX-512 mask forms, AMX...),
   // reserved VEX.L, VEX.W, VEX.vvvv or operand kind. No-stop change: a scalar LIG form with VEX.L = 1 runs as with L = 0
   // (SDM "LIG": VEX.L is ignored; the reference AMD machine gives the same results, natemu-raw/nostop-20261106-01/probe),
   // FEX's tables ignoring L for every one (FLAGS_VEX_L_IGNORE; VROUNDSS/SD since FEX `natemu-nostop` 20ff20257).
-  if (r == NONE) return Ud("VEX form the advertised AVX/AVX2/FMA/F16C/BMI1/BMI2/AES/PCLMULQDQ do not define (#UD)");
+  if (r == NONE) return Ud("VEX form the advertised AVX/AVX2/FMA/F16C/BMI1/BMI2/AES/PCLMULQDQ/VAES/VPCLMULQDQ/AVX-VNNI do not define (#UD)");
   if (!(r & (L ? L1 : L0))) {
     const bool lig = L && in(op, {0x10, 0x11, 0x2a, 0x2c, 0x2d, 0x2e, 0x2f, 0x51, 0x52, 0x53, 0x58, 0x59, 0x5a, 0x5c, 0x5d, 0x5e, 0x5f, 0xc2}) &&
                      map == 1 && (pp >= 2 || ((op == 0x2e || op == 0x2f) && pp <= 1));

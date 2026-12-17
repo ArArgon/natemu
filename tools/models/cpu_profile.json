@@ -1255,9 +1255,9 @@
   {
    "leaf": "0x7",
    "subleaf": 0,
-   "eax": "0x0",
-   "ebx": "0x218805a9",
-   "ecx": "0x4",
+   "eax": "0x1",
+   "ebx": "0x218c05a9",
+   "ecx": "0x2400604",
    "edx": "0x20000000",
    "source": "CPU 16 (CLM-03-01-16); ECX.UMIP by owner decision November 3 (boot-features plan, Built (UMIP)); EDX.ARCH_CAPABILITIES[29] by the PCID plan P1 (owner policy: accurate not-vulnerable bits, November 5)",
    "fields": {
@@ -1440,9 +1440,17 @@
      },
      "18": {
       "name": "RDSEED",
-      "state": "clear",
+      "state": "advertised",
       "gates": [
        "system"
+      ],
+      "exceptions": [
+       "GP"
+      ],
+      "simd_fp": false,
+      "tests": [
+       "tools/fexc/test_slice1.py",
+       "tests/system/run_k2.py"
       ]
      },
      "19": {
@@ -1654,8 +1662,7 @@
      },
      "9": {
       "name": "VAES",
-      "state": "clear",
-      "built": false,
+      "state": "advertised",
       "requires": [
        "AVX",
        "AES"
@@ -1672,12 +1679,15 @@
        "VEX Type 4"
       ],
       "simd_fp": false,
-      "source": "SDM Vol.2A CPUID 07H ECX[9]; requires: SDM Vol.1 ch.12-14 and Vol.2A CPUID 01H/07H/0DH enumeration text (each feature is detected on top of the one it names); host: plan docs/restructure/cpu-features-plan.md appendix, what the core guest features rely on; catalogue entry for a feature natemu does not build (decision November 15, cpu-features plan sec. 2.1): stays clear"
+      "tests": [
+       "tools/fexc/test_slice1.py",
+       "tests/faults/run_i9_faults.py"
+      ],
+      "source": "SDM Vol.2A CPUID 07H ECX[9]; requires: SDM Vol.1 ch.12-14 and Vol.2A CPUID 01H/07H/0DH enumeration text (each feature is detected on top of the one it names); host: AES crypto instructions (floor, Required); FEX lowers VEX.256 VAESENC/VAESENCLAST/VAESDEC/VAESDECLAST via AVX128_VAES*"
      },
      "10": {
       "name": "VPCLMULQDQ",
-      "state": "clear",
-      "built": false,
+      "state": "advertised",
       "requires": [
        "AVX",
        "PCLMULQDQ"
@@ -1694,7 +1704,11 @@
        "VEX Type 4"
       ],
       "simd_fp": false,
-      "source": "SDM Vol.2A CPUID 07H ECX[10]; requires: SDM Vol.1 ch.12-14 and Vol.2A CPUID 01H/07H/0DH enumeration text (each feature is detected on top of the one it names); host: plan docs/restructure/cpu-features-plan.md appendix, what the core guest features rely on; catalogue entry for a feature natemu does not build (decision November 15, cpu-features plan sec. 2.1): stays clear"
+      "tests": [
+       "tools/fexc/test_slice1.py",
+       "tests/faults/run_i9_faults.py"
+      ],
+      "source": "SDM Vol.2A CPUID 07H ECX[10]; requires: SDM Vol.1 ch.12-14 and Vol.2A CPUID 01H/07H/0DH enumeration text (each feature is detected on top of the one it names); host: PMULL128 (floor, Required); FEX lowers VEX.256 VPCLMULQDQ via AVX128_VPCLMULQDQ"
      },
      "13": {
       "name": "TME_EN",
@@ -1710,9 +1724,17 @@
      },
      "22": {
       "name": "RDPID",
-      "state": "clear",
+      "state": "advertised",
       "gates": [
        "system"
+      ],
+      "exceptions": [
+       "GP"
+      ],
+      "simd_fp": false,
+      "tests": [
+       "tools/fexc/test_slice1.py",
+       "tests/system/run_k2.py"
       ]
      },
      "23": {
@@ -1732,7 +1754,15 @@
      },
      "25": {
       "name": "CLDEMOTE",
-      "state": "clear"
+      "state": "advertised",
+      "exceptions": [
+       "GP"
+      ],
+      "simd_fp": false,
+      "tests": [
+       "tools/fexc/test_slice1.py",
+       "tests/system/run_x1.py"
+      ]
      },
      "27": {
       "name": "MOVDIRI",
@@ -1876,12 +1906,23 @@
       "name": "SSBD",
       "state": "clear"
      }
-    },
-    "1.eax": {
+    }
+   },
+   "note": "EAX (max subleaf) = 1 (subleaf 1 advertises AVX_VNNI). Other subleaves: all zero (hole). EBX.SHA[29] advertised by owner decision Nov 3 (boot-features plan, Built (SHA)): SHA1*/SHA256* run through FEX's Arm FEAT_SHA1/FEAT_SHA256 lowering. EBX.ADX[19] advertised by owner decision Nov 3 (boot-features plan, Built (ADX)): ADCX/ADOX through FEX's ADC with CF/OF routing. EBX.CLFLUSHOPT[23] and EBX.CLWB[24] advertised by owner decision Nov 3 (Built (CLFLUSHOPT, CLWB)): the resident's CLFLUSH transaction (a byte load's faults; RAM is coherent, nothing to flush). EBX.RDSEED[18], ECX.VAES[9], ECX.VPCLMULQDQ[10], ECX.RDPID[22], ECX.CLDEMOTE[25] advertised."
+  },
+  {
+   "leaf": "0x7",
+   "subleaf": 1,
+   "eax": "0x10",
+   "ebx": "0x0",
+   "ecx": "0x0",
+   "edx": "0x0",
+   "source": "SDM Vol.2A CPUID 07H subleaf 1; EAX.AVX_VNNI[4] advertised (FEX lowers with USDOT on FEAT_I8MM, SDOT on FEAT_DotProd, else plain SIMD)",
+   "fields": {
+    "eax": {
      "4": {
       "name": "AVX_VNNI",
-      "state": "clear",
-      "built": false,
+      "state": "advertised",
       "requires": [
        "AVX"
       ],
@@ -1899,11 +1940,14 @@
        "VEX Type 4"
       ],
       "simd_fp": false,
-      "source": "SDM Vol.2A CPUID 07H subleaf 1 EAX[4]; requires: SDM Vol.1 ch.12-14 and Vol.2A CPUID 01H/07H/0DH enumeration text (each feature is detected on top of the one it names); host: plan docs/restructure/cpu-features-plan.md appendix, what the core guest features rely on; no Arm feature is required: FEX lowers it with USDOT (I8MM), else SDOT plus a correction (DotProd), else plain SIMD (OpcodeDispatcher/Vector.cpp); catalogue entry for a feature natemu does not build (decision November 15, cpu-features plan sec. 2.1): stays clear"
+      "tests": [
+       "tools/fexc/test_slice1.py",
+       "tests/faults/run_i9_faults.py"
+      ],
+      "source": "SDM Vol.2A CPUID 07H subleaf 1 EAX[4]; requires: SDM Vol.1 ch.12-14 and Vol.2A CPUID 01H/07H/0DH enumeration text (each feature is detected on top of the one it names); no Arm feature is required: FEX lowers it with USDOT (I8MM), else SDOT plus a correction (DotProd), else plain SIMD (OpcodeDispatcher/Vector.cpp)"
      }
     }
-   },
-   "note": "EAX (max subleaf) = 0: \"no further structured-feature subleaf\" (CPU 16). Other subleaves: all zero (hole). EBX.SHA[29] advertised by owner decision Nov 3 (boot-features plan, Built (SHA)): SHA1*/SHA256* run through FEX's Arm FEAT_SHA1/FEAT_SHA256 lowering. EBX.ADX[19] advertised by owner decision Nov 3 (boot-features plan, Built (ADX)): ADCX/ADOX through FEX's ADC with CF/OF routing. EBX.CLFLUSHOPT[23] and EBX.CLWB[24] advertised by owner decision Nov 3 (Built (CLFLUSHOPT, CLWB)): the resident's CLFLUSH transaction (a byte load's faults; RAM is coherent, nothing to flush)."
+   }
   },
   {
    "leaf": "0xb",
@@ -2155,7 +2199,7 @@
    "subleaf": null,
    "eax": "0x306c3",
    "ebx": "0x0",
-   "ecx": "0x21",
+   "ecx": "0x121",
    "edx": "0x28100000",
    "source": "CPU 16 (CLM-03-01-16), Intel Vol.2A leaf 80000001H",
    "dynamic": {
@@ -2196,7 +2240,15 @@
      },
      "8": {
       "name": "PREFETCHW",
-      "state": "clear"
+      "state": "advertised",
+      "exceptions": [
+       "GP"
+      ],
+      "simd_fp": false,
+      "tests": [
+       "tools/fexc/test_slice1.py",
+       "tests/system/run_x1.py"
+      ]
      },
      "11": {
       "name": "XOP",

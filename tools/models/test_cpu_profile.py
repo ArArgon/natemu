@@ -55,8 +55,8 @@ class Cpuid(unittest.TestCase):
         self.assertEqual(P.cpuid(0xB, 9, vcpu=2), (0, 0, 9, 2))
 
     def test_leaf7_and_extended_state(self):
-        self.assertEqual(P.cpuid(7, 0), (0, bitset(0, 3, 5, 7, 8, 10, 19, 23, 24, 29), bitset(2), bitset(29)))   # FSGSBASE BMI1 AVX2 SMEP BMI2 INVPCID ADX CLFLUSHOPT CLWB SHA; UMIP; ARCH_CAPABILITIES only
-        self.assertEqual(P.cpuid(7, 1), (0, 0, 0, 0))
+        self.assertEqual(P.cpuid(7, 0), (1, bitset(0, 3, 5, 7, 8, 10, 18, 19, 23, 24, 29), bitset(2, 9, 10, 22, 25), bitset(29)))   # FSGSBASE BMI1 AVX2 SMEP BMI2 INVPCID RDSEED ADX CLFLUSHOPT CLWB SHA; UMIP VAES VPCLMULQDQ RDPID CLDEMOTE; ARCH_CAPABILITIES
+        self.assertEqual(P.cpuid(7, 1), (bitset(4), 0, 0, 0))   # AVX_VNNI
         self.assertEqual(P.cpuid(0xD, 0, xcr0=7), (7, 832, 832, 0))
         self.assertEqual(P.cpuid(0xD, 0, xcr0=3)[1], 576)
         self.assertEqual(P.cpuid(0xD, 1, xcr0=7), (3, 832, 0, 0))   # XSAVEOPT, XSAVEC; XSAVEC's size for XCR0
@@ -78,7 +78,7 @@ class Cpuid(unittest.TestCase):
         self.assertEqual(P.cpuid(0x4fffffff), (0, 0, 0, 0))
         self.assertEqual(P.cpuid(0x80000000)[0], 0x80000008)
         _, _, ecx, edx = P.cpuid(0x80000001)
-        self.assertEqual(ecx, bitset(0, 5))                                  # LAHF, LZCNT only (no PREFETCHW)
+        self.assertEqual(ecx, bitset(0, 5, 8))                               # LAHF, LZCNT, PREFETCHW
         self.assertEqual(edx, bitset(20, 27, 29) | 1 << 11)                  # NX RDTSCP LM, SYSCALL in 64-bit mode
         self.assertEqual(P.cpuid(0x80000001, mode64=False)[3], bitset(20, 27, 29))
         brand = b''.join(r.to_bytes(4, 'little') for l in (2, 3, 4) for r in P.cpuid(0x80000000 + l))
@@ -244,8 +244,8 @@ class Consistency(unittest.TestCase):
         self.assertTrue(any('TSC_DEADLINE' in m for m in self.mutate(g)))
 
     def test_unnamed_or_misdescribed_bit(self):
-        def f(d): self.leaf(d, 7, 0)['ebx'] = hex(int(self.leaf(d, 7, 0)['ebx'], 16) | 1 << 18)   # RDSEED set, field says clear
-        self.assertTrue(any('RDSEED' in m for m in self.mutate(f)))
+        def f(d): self.leaf(d, 7, 0)['ebx'] = hex(int(self.leaf(d, 7, 0)['ebx'], 16) | 1 << 20)   # SMAP set, field says clear
+        self.assertTrue(any('SMAP' in m for m in self.mutate(f)))
 
     def test_kernel_site_would_fault(self):
         def f(d): d['absent_msrs'].append({'index': '0xc0000103', 'name': 'x'}); d['msrs'] = [m for m in d['msrs'] if m['index'] != '0xc0000103']
@@ -344,14 +344,17 @@ class Catalogue(unittest.TestCase):
 
     def test_candidates_classify_themselves(self):
         feats = {n: dict(f[0], built=True) for n, f in P.features().items()}
-        for n in ('VAES', 'VPCLMULQDQ', 'AVX_VNNI'): self.assertTrue(P.core(feats[n]), n)   # AES, PMULL: in the floor; AVX-VNNI needs no Arm feature (FEX has a plain-SIMD fallback)
+        for n in ('VAES', 'VPCLMULQDQ', 'AVX_VNNI'):
+            self.assertTrue(P.core(feats[n]), n)   # AES, PMULL: in the floor; AVX-VNNI needs no Arm feature (FEX has a plain-SIMD fallback)
+            self.assertTrue(P.features()[n][0]['built'], n)
+            self.assertEqual(P.features()[n][0]['state'], 'advertised', n)
         self.assertFalse(P.core(feats['WAITPKG']))                                          # WFxT is above the floor: optional
-        for n in ('VAES', 'VPCLMULQDQ', 'AVX_VNNI', 'WAITPKG'): self.assertFalse(P.features()[n][0]['built'], n)
+        self.assertFalse(P.features()['WAITPKG'][0]['built'])
         self.assertEqual(P.features()['AVX_VNNI'][0]['sub'], 1)
-        self.assertEqual(P.cpuid(7, 1), (0, 0, 0, 0))
+        self.assertEqual(P.cpuid(7, 1), (bitset(4), 0, 0, 0))
 
     def test_requires_not_advertised(self):
-        self.fires(self.mutate('AES', requires=['VAES']), 'AES', 'requires VAES', 'not advertised')
+        self.fires(self.mutate('AES', requires=['GFNI']), 'AES', 'requires GFNI', 'not advertised')
         self.fires(self.clear('XSAVE'), 'AVX', 'requires XSAVE', 'not advertised')
 
     def test_state_is_one_of_the_three(self):
@@ -390,7 +393,9 @@ class Catalogue(unittest.TestCase):
 
     def test_remote_key_needs_the_subleaf_to_have_no_entry(self):
         d = copy.deepcopy(RAW)
-        d['cpuid'].append({'leaf': '0x7', 'subleaf': 1, 'eax': '0x0', 'ebx': '0x0', 'ecx': '0x0', 'edx': '0x0', 'source': 'test'})
+        l7_0 = next(e for e in d['cpuid'] if e['leaf'] == '0x7' and e['subleaf'] == 0)
+        l7_1 = next(e for e in d['cpuid'] if e['leaf'] == '0x7' and e['subleaf'] == 1)
+        l7_0['fields']['1.eax'] = l7_1['fields'].pop('eax')
         self.fires(cp.Profile(d).problems(), 'AVX_VNNI', 'move it there')
 
     def test_unknown_gate_consumer(self):
@@ -398,10 +403,10 @@ class Catalogue(unittest.TestCase):
 
     def test_leaf7_max_subleaf(self):
         d = copy.deepcopy(RAW)
-        next(e for e in d['cpuid'] if e['leaf'] == '0x7')['eax'] = '0x1'
+        next(e for e in d['cpuid'] if e['leaf'] == '0x7' and e['subleaf'] == 0)['eax'] = '0x2'
         self.fires(cp.Profile(d).problems(), 'leaf 7 max subleaf')
         d = copy.deepcopy(RAW)                    # AVX-VNNI advertised without leaf 7's EAX saying subleaf 1 exists
-        self.field(d, 'AVX_VNNI')[3].update(state='advertised', built=True)
+        next(e for e in d['cpuid'] if e['leaf'] == '0x7' and e['subleaf'] == 0)['eax'] = '0x0'
         self.fires(cp.Profile(d).problems(), 'leaf 7 max subleaf')
 
     def test_msr_listed_under_a_clear_feature_is_defined(self):
@@ -458,8 +463,9 @@ class Catalogue(unittest.TestCase):
         self.fires(self.mutate('NX', baseline=1), 'NX', 'baseline')
 
     def test_generated_lists(self):
-        self.assertEqual(P.startup_names(), ['adx', 'aes', 'clflushopt', 'clwb', 'fsgsbase', 'invpcid', 'pcid', 'pclmulqdq', 'rdrand', 'rdtscp', 'sha',
-                                            'smep', 'umip', 'xsavec', 'xsaveopt'])
+        self.assertEqual(P.startup_names(), ['adx', 'aes', 'avx_vnni', 'cldemote', 'clflushopt', 'clwb', 'fsgsbase', 'invpcid', 'pcid', 'pclmulqdq',
+                                            'prefetchw', 'rdpid', 'rdrand', 'rdseed', 'rdtscp', 'sha', 'smep', 'umip', 'vaes', 'vpclmulqdq',
+                                            'xsavec', 'xsaveopt'])
         self.assertEqual(P.host_required(), ['aes', 'atomics_lse', 'crc32', 'pmull128', 'sha'])     # built features only: not wfxt
         self.assertEqual({f['name'] for f in P.gated('resident')}, set())
 

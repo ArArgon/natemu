@@ -291,13 +291,21 @@ def rdrand(state, reg, width=8, value=None):
 
 
 def rdseed(state, reg, width=8, value=None):
-    """Vol. 2B RDSEED: #UD (CPUID.07H:EBX.RDSEED = 0 in the profile)."""
-    return _run(state, lambda s, bus, alts: _ud_unless('7.0.ebx.RDSEED'))
+    """Vol. 2B RDSEED: reg := `value`, CF := 1; `value` None = no random seed: reg := 0, CF := 0; OF SF ZF AF PF := 0.
+    Writes gpr[reg], rflags."""
+    def body(s, bus, alts):
+        _ud_unless('7.0.ebx.RDSEED')
+        _set(s, reg, value or 0, width)
+        s['rflags'] = s['rflags'] & ~(CF | PF_FLAG | AF | ZF | SF | OF) | (CF if value is not None else 0)
+    return _run(state, body)
 
 
 def rdpid(state, reg):
-    """Vol. 2B RDPID: #UD (CPUID.07H:ECX.RDPID = 0 in the profile)."""
-    return _run(state, lambda s, bus, alts: _ud_unless('7.0.ecx.RDPID'))
+    """Vol. 2B RDPID: reg := IA32_TSC_AUX[31:0] zero-extended to 64 bits; ignores CR4.TSD and leaves RFLAGS unchanged."""
+    def body(s, bus, alts):
+        _ud_unless('7.0.ecx.RDPID')
+        _set(s, reg, s.get('msrs', {}).get('tsc_aux', 0) & 0xffffffff, 8)
+    return _run(state, body)
 
 
 # ---- cache control ----------------------------------------------------------------------------------------------

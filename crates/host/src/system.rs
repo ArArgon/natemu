@@ -164,6 +164,8 @@ pub(crate) fn decode(bytes: &[u8], bitness: u32) -> Result<Option<System>, Trunc
         Xgetbv => (XGETBV, 0),
         Xsetbv => (XSETBV, 0),
         Syscall => (SYSCALL, 0),
+        // 66 on RDPID is #UD (SDM Vol.2B RDPID: "If the 66H prefix is used").
+        Rdpid_r32 | Rdpid_r64 if bytes[..opcode_at(bytes).0].contains(&0x66) => return Ok(ud),
         // 66 on SYSRET (without REX.W) and RDFSBASE..WRGSBASE: iced ignores it, the SDM defines no 16-bit form (not decoded).
         Sysretd | Rdfsbase_r32 | Rdfsbase_r64 | Rdgsbase_r32 | Rdgsbase_r64 | Wrfsbase_r32
         | Wrfsbase_r64 | Wrgsbase_r32 | Wrgsbase_r64
@@ -441,13 +443,16 @@ pub(crate) fn decode(bytes: &[u8], bitness: u32) -> Result<Option<System>, Trunc
         // CLFLUSH, CLFLUSHOPT and CLWB: the same transaction, the faults of a byte load (SDM Vol.2 each).
         Clflush_m8 | Clflushopt_m8 | Clwb_m8 => (CLFLUSH, 0),
         Rdfsbase_r32 | Rdfsbase_r64 | Rdgsbase_r32 | Rdgsbase_r64 | Wrfsbase_r32 | Wrfsbase_r64
-        | Wrgsbase_r32 | Wrgsbase_r64 | Rdrand_r16 | Rdrand_r32 | Rdrand_r64 => {
+        | Wrgsbase_r32 | Wrgsbase_r64 | Rdrand_r16 | Rdrand_r32 | Rdrand_r64 | Rdseed_r16
+        | Rdseed_r32 | Rdseed_r64 | Rdpid_r32 | Rdpid_r64 => {
             s.reg = gpr(0);
             let kind = match i.mnemonic() {
                 Mnemonic::Rdfsbase => RDFSBASE,
                 Mnemonic::Rdgsbase => RDGSBASE,
                 Mnemonic::Wrfsbase => WRFSBASE,
                 Mnemonic::Wrgsbase => WRGSBASE,
+                Mnemonic::Rdseed => RDSEED,
+                Mnemonic::Rdpid => RDPID,
                 _ => RDRAND,
             };
             (kind, width(0))
@@ -1177,9 +1182,7 @@ mod x1c_tests {
         let kind = |hex: &str| super::dec(&b(hex), 64).map(|s| s.kind);
         let mut checked = 0;
         for (hex, features) in [
-            ("0fc7f8", &[GF_RDSEED][..]),
-            ("f30fc7f8", &[GF_RDPID]),
-            ("0fc72b", &[GF_XSAVES]),
+            ("0fc72b", &[GF_XSAVES][..]),
             ("0fc71b", &[GF_XSAVES]),
             ("660f388000", &[GF_VMX]),
             ("660f388100", &[GF_VMX]),
@@ -1216,6 +1219,8 @@ mod x1c_tests {
             ("0f01f9", GF_RDTSCP, system::RDTSCP),
             ("f3480faec0", GF_FSGSBASE, system::RDFSBASE),
             ("0fc7f0", GF_RDRAND, system::RDRAND),
+            ("0fc7f8", GF_RDSEED, system::RDSEED),
+            ("f30fc7f8", GF_RDPID, system::RDPID),
             ("660f388200", GF_INVPCID, system::INVPCID),
         ] {
             let got = kind(hex);
@@ -2832,9 +2837,17 @@ mod tests {
         assert_eq!(d("0fc7f0"), base(RDRAND, 0, 4, 3));
         assert_eq!(d("660fc7f1"), base(RDRAND, 1, 2, 4));
         assert_eq!(d("490fc7f7"), base(RDRAND, 15, 8, 4));
-        for hex in ["0fc7f8", "f30fc7f8", "f30fc7f0"] {
-            assert_eq!(d(hex), k(UD, hex.len() as u32 / 2), "{hex}"); // rdseed, rdpid, f3 rdrand
-        }
+        assert_eq!(d("0fc7f8"), base(RDSEED, 0, 4, 3));
+        assert_eq!(d("660fc7f9"), base(RDSEED, 1, 2, 4));
+        assert_eq!(d("490fc7ff"), base(RDSEED, 15, 8, 4));
+        assert_eq!(d("f30fc7f8"), base(RDPID, 0, 8, 4));
+        assert_eq!(d("f3410fc7ff"), base(RDPID, 15, 8, 5));
+        assert_eq!(d("f3480fc7f8"), base(RDPID, 0, 8, 5));
+        assert_eq!(super::dec(&[0xf3, 0x0f, 0xc7, 0xf8], 32), base(RDPID, 0, 4, 4));
+        assert_eq!(d("66f30fc7f8").map(|s| s.kind), Some(UD));
+        assert_eq!(d("f3660fc7f8").map(|s| s.kind), Some(UD));
+        assert_eq!(d("f20fc7f8").map(|s| s.kind), Some(UD));
+        assert_eq!(d("f30fc7f0"), k(UD, 4)); // f3 rdrand
         assert_eq!(d("0fc708"), None); // cmpxchg8b: admitted, never cut
         assert_eq!(d("0f09"), k(WBINVD, 2));
         assert_eq!(d("f30f09"), k(WBINVD, 3)); // wbnoinvd

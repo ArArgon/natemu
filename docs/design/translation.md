@@ -134,7 +134,7 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
   synchronizes lazy EOI and checks the current APIC mode on each read. The `x3-cases` test changes ECX
   and then disables the APIC at a single RDMSR site.
 - **In-frame operations.** `sys_fast` also runs far JMP/CALL/RET, while non-linking in-frame helpers
-  (`RDTSC`/`RDTSCP`/`CPUID`/`XGETBV`/`NOP_RUN`, 64-bit `MOV_FROM_CR` for `CR0`/`2`/`3`/`4`/`8`, `MOV_TO_CR` for `CR8`,
+  (`RDTSC`/`RDTSCP`/`RDPID`/`CPUID`/`XGETBV`/`NOP_RUN`, 64-bit `MOV_FROM_CR` for `CR0`/`2`/`3`/`4`/`8`, `MOV_TO_CR` for `CR8`,
   `RDFSBASE` through `WRGSBASE` in 64-bit mode, 64-bit `(V)LDMXCSR` over Normal-WB guest RAM shadows,
   and register `MOV_FROM_SREG` for `ES`..`GS` via `try_frame_sys`,
   with `page_record::answer_or_walk`) and zero-count `REP` exits (`try_rep_exit_zero`, `RCX == 0`) resolve in-frame

@@ -257,6 +257,122 @@ def rdrand(a, report):
             failures.append(f"rdrand: stop {out['stop']} {out['reason']} successes {g[10]} of {n}, or {g[11]:#x}, stats {st['entropy_exits']} entropy, {st['decode_exits']} decodes")
         report['rdrand'] = {'n': n, 'successes': g[10], 'entropy_exits': st['entropy_exits'], 'decode_exits': st['decode_exits']}
         print(report['rdrand'], flush=True)
+    # RDSEED: 16-bit merge, 32-bit zero-extend, flags cleared except CF=1, and loop beyond ENTROPY_WORDS.
+    n_seed = 100
+    seed_code = ref.assemble("""
+        mov rax, 0x1122334455667788
+        mov rbx, -1
+        cmp ebx, 1
+        rdseed ax
+        pushfq
+        pop rcx
+        and ecx, 0x8d5
+        shr rax, 16
+        mov rdx, -1
+        rdseed edx
+        shr rdx, 32
+        rdseed r9
+        mov r12, r9
+    1:  rdseed r13
+        adc r10, 0
+        xor r13, r12
+        or r11, r13
+        dec r8
+        jnz 1b
+    """)
+    _, out, err = driver(a, f'rip {CODE:#x}\nrflags 0x2\n{gprs({8: n_seed, 4: STACK})}\nregion 0x3e0000 0x10000\ncode {seed_code.hex()}\n', a.out / 'rdseed')
+    if out is None: failures.append(f'rdseed: driver {err}')
+    else:
+        g = [int(v, 0) for v in out['gpr']]
+        if out['stop'] != 'reached' or g[0] != 0x112233445566 or g[1] != 1 or g[2] != 0 or g[10] != n_seed or g[11] == 0:
+            failures.append(f"rdseed: stop {out['stop']} {out['reason']} rax>>16={g[0]:#x} flags={g[1]:#x} rdx>>32={g[2]:#x} ok={g[10]}/{n_seed} or={g[11]:#x}")
+    # RDPID: reads IA32_TSC_AUX[31:0] zero-extended, preserves RFLAGS, and runs at CPL 3 even with CR4.TSD = 1; 66 prefix #UDs.
+    pid_code = ref.assemble(
+        wrmsr(0xc0000103, 0x13579bdf)
+        + 'mov ecx, 0xc0000080\nrdmsr\nor eax, 1\nwrmsr\n'
+        + wrmsr(0xc0000081, 0x23 << 48 | 0x10 << 32)
+        + """
+        mov rax, cr4
+        or rax, 4
+        mov cr4, rax
+        mov r15, -1
+        mov r9d, 0x80000000
+        cmp r9d, 1
+        pushfq
+        pop r10
+        rdpid r15
+        pushfq
+        pop r13
+        and r10d, 0x8d5
+        and r13d, 0x8d5
+        mov r14, -1
+        lea rcx, [rip + user]
+        mov r11d, 0x8d7
+        sysretq
+    user:
+        rdpid r14
+        pushfq
+        pop r12
+        and r12d, 0x8d5
+    """)
+    _, out, err = driver(a, f'rip {CODE:#x}\nrflags 0x2\ncpl 0\n{gprs({4: STACK})}\nregion 0x3e0000 0x10000\ncode {pid_code.hex()}\n', a.out / 'rdpid')
+    if out is None: failures.append(f'rdpid: driver {err}')
+    else:
+        g = [int(v, 0) for v in out['gpr']]
+        if out['stop'] != 'reached' or g[15] != 0x13579bdf or g[10] != g[13] or g[14] != 0x13579bdf or g[12] != 0x8d5:
+            failures.append(f"rdpid: stop {out['stop']} {out['reason']} r15={g[15]:#x} r14={g[14]:#x} flags0={g[10]:#x}->{g[13]:#x} flags3={g[12]:#x}")
+    _, out, err = driver(a, f'rip {CODE:#x}\nrflags 0x2\ncpl 3\ncode 66f30fc7f8\n', a.out / 'rdpid-66-ud')
+    if out is None or out['stop'] != 'guest_fault' or [int(x, 0) for x in out.get('fault', [])[:3]] != [6, 0, 0]:
+        failures.append(f"rdpid-66-ud: {err if out is None else (out['stop'], out.get('fault'))}")
+    # CPUID bits + execution of PREFETCHW, CLDEMOTE, VAES, VPCLMULQDQ, AVX_VNNI (including exact VPDPBUSD/VPDPWSSD math).
+    feat_code = ref.assemble("""
+        mov eax, 7
+        xor ecx, ecx
+        cpuid
+        mov r8d, eax
+        mov r9d, ebx
+        mov r10d, ecx
+        mov eax, 7
+        mov ecx, 1
+        cpuid
+        mov r11d, eax
+        mov eax, 0x80000001
+        xor ecx, ecx
+        cpuid
+        mov r12d, ecx
+        prefetchw [rsi]
+        cldemote [rsi]
+        vmovdqu ymm0, ymmword ptr [rsi]
+        vmovdqu ymm1, ymmword ptr [rsi + 32]
+        vmovdqu ymm2, ymmword ptr [rsi + 64]
+        vaesenc ymm3, ymm0, ymm1
+        vaesdec ymm3, ymm3, ymm1
+        vpclmulqdq ymm4, ymm0, ymm1, 0x00
+        vmovdqu ymm5, ymm2
+        {vex} vpdpbusd ymm5, ymm0, ymm1
+        vmovdqu ymm6, ymm2
+        {vex} vpdpwssd ymm6, ymm0, ymm1
+        vmovdqu ymmword ptr [rsi + 96], ymm4
+        vmovdqu ymmword ptr [rsi + 128], ymm5
+        vmovdqu ymmword ptr [rsi + 160], ymm6
+    """)
+    # ymm0: 32 bytes of 2; ymm1: 32 bytes of 3 (as i16: 0x0303 = 771, ymm0 as i16: 0x0202 = 514); ymm2: 8 dwords of 10.
+    # vpdpbusd per dword: 10 + 4 * (2 * 3) = 34.
+    # vpdpwssd per dword: 10 + 2 * (514 * 771) = 10 + 2 * 396294 = 792598.
+    # vpclmulqdq (imm=0, low qwords 0x0202... * 0x0303...): check both 128-bit lanes equal!
+    buf = bytes([2] * 32 + [3] * 32) + b''.join((10).to_bytes(4, 'little') for _ in range(8)) + bytes(96)
+    _, out, err = driver(a, f'rip {CODE:#x}\nrflags 0x2\ncpl 3\nxcr0 7\n{gprs({6: DATA})}\nmemory {DATA:#x} {buf.hex()}\ncode {feat_code.hex()}\n', a.out / 'new-cpu-features')
+    if out is None: failures.append(f'new-cpu-features: driver {err}')
+    else:
+        g = [int(v, 0) for v in out['gpr']]
+        mem = next((bytes.fromhex(m['data']) for m in out.get('memory', []) if int(m['addr'], 0) == DATA), b'')
+        vpcl = mem[96:128]
+        busd = [int.from_bytes(mem[128 + 4 * i:132 + 4 * i], 'little') for i in range(8)] if len(mem) >= 192 else []
+        wssd = [int.from_bytes(mem[160 + 4 * i:164 + 4 * i], 'little') for i in range(8)] if len(mem) >= 192 else []
+        cpuid_ok = (g[8] >= 1 and (g[9] >> 18 & 1) and (g[10] >> 9 & 1) and (g[10] >> 10 & 1)
+                    and (g[10] >> 22 & 1) and (g[10] >> 25 & 1) and (g[11] >> 4 & 1) and (g[12] >> 8 & 1))
+        if out['stop'] != 'reached' or not cpuid_ok or len(vpcl) != 32 or vpcl[:16] != vpcl[16:] or vpcl[:16] == bytes(16) or busd != [34] * 8 or wssd != [792598] * 8:
+            failures.append(f"new-cpu-features: stop {out['stop']} {out['reason']} cpuid={cpuid_ok} ({g[8]:#x},{g[9]:#x},{g[10]:#x},{g[11]:#x},{g[12]:#x}) busd={busd} wssd={wssd}")
     report.setdefault('rdrand', {})['failures'] = failures
     return failures
 

@@ -329,7 +329,7 @@ mod tests {
         let lines = p.lines(&LAUNCH);
         assert_eq!(
             lines[0],
-            "natemu: cpu: x86-64-v3 +adx +aes +clflushopt +clwb +fsgsbase +invpcid +pcid +pclmulqdq +rdrand +rdtscp +sha +smep +umip +xsavec +xsaveopt"
+            "natemu: cpu: x86-64-v3 +adx +aes +avx_vnni +cldemote +clflushopt +clwb +fsgsbase +invpcid +pcid +pclmulqdq +prefetchw +rdpid +rdrand +rdseed +rdtscp +sha +smep +umip +vaes +vpclmulqdq +xsavec +xsaveopt"
         );
         assert_eq!(lines[1], "natemu: fp: fast mode");
         assert_eq!(

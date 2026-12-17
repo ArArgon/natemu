@@ -2201,6 +2201,85 @@ mod tests {
         }
     }
 
+    /// With `FEXC` set: VAES (256-bit), VPCLMULQDQ (256-bit), and AVX-VNNI (`vpdpbusd/s`, `vpdpwssd/s`)
+    /// compile and pass full admission (including `--code-shape`) across all three host tiers:
+    /// `i8mm=1` (USDOT), `i8mm=0,dotprod=1` (SDOT), and `i8mm=0,dotprod=0` (plain SIMD).
+    #[test]
+    fn admits_vaes_vpclmulqdq_avx_vnni_across_host_tiers() {
+        let Some(fexc) = std::env::var_os("FEXC") else {
+            return;
+        };
+        let cases: &[(&str, &str, &[u8])] = &[
+            ("vaesenc-ymm", "c4e275dcc2c3", &[0xc4, 0xe2, 0x75, 0xdc, 0xc2, 0xc3]),
+            ("vaesdec-ymm", "c4e275dec2c3", &[0xc4, 0xe2, 0x75, 0xde, 0xc2, 0xc3]),
+            ("vpclmulqdq-ymm", "c4e37544c200c3", &[0xc4, 0xe3, 0x75, 0x44, 0xc2, 0x00, 0xc3]),
+            (
+                "avx-vnni-all",
+                "c4e27d50e1c4e27951e1c4e27d52e9c4e27953e9c3",
+                &[
+                    0xc4, 0xe2, 0x7d, 0x50, 0xe1,
+                    0xc4, 0xe2, 0x79, 0x51, 0xe1,
+                    0xc4, 0xe2, 0x7d, 0x52, 0xe9,
+                    0xc4, 0xe2, 0x79, 0x53, 0xe9,
+                    0xc3,
+                ],
+            ),
+        ];
+        let tiers: &[(&str, &[&str], u64)] = &[
+            ("i8mm", &[], ALL),
+            ("dotprod", &["--feature", "i8mm=0"], ALL & !(1u64 << index("i8mm"))),
+            (
+                "plain-simd",
+                &["--feature", "i8mm=0", "--feature", "dotprod=0"],
+                ALL & !(1u64 << index("i8mm")) & !(1u64 << index("dotprod")),
+            ),
+        ];
+        for (tier, extra, mask) in tiers {
+            for (name, hex, src) in cases {
+                let path = std::env::temp_dir().join(format!(
+                    "natemu-admit-feat-{tier}-{name}-{}",
+                    std::process::id()
+                ));
+                let out = std::process::Command::new(&fexc)
+                    .args(["--hex", hex, "--rip", "0x1000", "--profile", "slice1", "--object"])
+                    .arg(&path)
+                    .args(*extra)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "{tier}/{name} fexc failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let obj = std::fs::read(&path).unwrap();
+                let _ = std::fs::remove_file(&path);
+                let admitted = super::admit(&obj, 0x1000, src, *mask, true, false)
+                    .unwrap_or_else(|e| panic!("{tier}/{name} admission failed: {e}"));
+                if *name == "avx-vnni-all" {
+                    let words = |b: &[u8]| {
+                        b.chunks_exact(4)
+                            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            .collect::<Vec<_>>()
+                    };
+                    let h: Header = record(&admitted.object, 0);
+                    let insns = words(
+                        &admitted.object[h.code_offset as usize
+                            ..h.code_offset as usize + h.code_region_end as usize],
+                    );
+                    let has_usdot = insns.iter().any(|&w| w & 0xbfe0_fc00 == 0x0e80_9c00);
+                    let has_sdot = insns.iter().any(|&w| w & 0xbfe0_fc00 == 0x0e80_9400);
+                    if *tier == "i8mm" {
+                        assert!(has_usdot, "expected USDOT under i8mm");
+                    } else if *tier == "dotprod" {
+                        assert!(!has_usdot && has_sdot, "expected SDOT without USDOT under dotprod");
+                    } else {
+                        assert!(!has_usdot && !has_sdot, "expected plain SIMD without USDOT/SDOT");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn intent_follows_the_site_kind() {
         let at = record::<Header>(&object(), 0).sites_offset as usize;

@@ -59,14 +59,13 @@ GPR = {'RAX': 0, 'RCX': 1, 'RDX': 2, 'RBX': 3, 'RSP': 4, 'RBP': 5, 'RSI': 6, 'RD
 # returns through IRETQ/far JMP without descriptor checks and answers SGDT with a fixed GDTR. natemu executes these
 # instructions architecturally (plan S2b) against the driver's start-up descriptor tables (GDTR base 0, limit FFFFH), so the
 # selectors fault or SGDT reads other values: counted unsupported with this reason.
-NOT_ADVERTISED = {'rdpid', 'rdseed', 'clflushopt', 'clzero', 'clwb', 'serialize', 'rdpkru', 'wrpkru', 'monitorx', 'mwaitx', 'rdpru',
-                  # (I9's ADX and SHA, CPUID.7.0:EBX bits 19 and 29, are advertised since November 3)
-                  # I10: delivered #UD (not refused): 3DNow! (CPUID.80000001H:EDX[31] = 0), VAES/VPCLMULQDQ at 256 bits (their VEX.128
-                  # forms run: a #UD at these names is the VEX.L = 1 one), AVX-VNNI (objdump prints its VEX form as `{vex} vpdp...`)
+NOT_ADVERTISED = {'clflushopt', 'clzero', 'clwb', 'serialize', 'rdpkru', 'wrpkru', 'monitorx', 'mwaitx', 'rdpru',
+                  # (I9's ADX and SHA, CPUID.7.0:EBX bits 19 and 29, are advertised since November 3;
+                  # VAES, VPCLMULQDQ, AVX-VNNI, RDSEED, RDPID are advertised)
+                  # I10: delivered #UD (not refused): 3DNow! (CPUID.80000001H:EDX[31] = 0)
                   'pi2fw', 'pi2fd', 'pf2iw', 'pf2id', 'pfrcpv', 'pfrsqrtv', 'pfnacc', 'pfpnacc', 'pfcmpge', 'pfmin', 'pfrcp', 'pfrsqrt',
                   'pfsub', 'pfadd', 'pfcmpgt', 'pfmax', 'pfrcpit1', 'pfrsqit1', 'pfsubr', 'pfacc', 'pfcmpeq', 'pfmul', 'pfrcpit2',
-                  'pmulhrwa', 'pswapd', 'pavgusb', 'femms', 'vaesenc', 'vaesenclast', 'vaesdec', 'vaesdeclast', 'vpclmullqlqdq',
-                  'vpclmulhqlqdq', 'vpclmullqhqdq', 'vpclmulhqhqdq', 'vpclmulqdq', '{vex}',
+                  'pmulhrwa', 'pswapd', 'pavgusb', 'femms',
                   # X1c: AMD's SSE4a MOVNTSS/MOVNTSD (F3/F2 0f 2b), EXTRQ/INSERTQ (66/F2 0f 78/79; CPUID.80000001H:ECX.SSE4A[6] = 0):
                   # blank cells of Intel's Table A-3 on the GenuineIntel profile
                   'movntss', 'movntsd', 'extrq', 'insertq'}
