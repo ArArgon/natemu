@@ -1201,6 +1201,10 @@ fn admit_records(
                 && s.kind == object::kind::LOAD
                 && matches!(s.width, 4 | 8)
                 && s.data_class == object::CLASS_FPR)
+            || (s.guest_offset2 == object::MASKMOV_ELEMENT
+                && matches!(s.kind, object::kind::LOAD | object::kind::STORE)
+                && matches!(s.width, 4 | 8)
+                && s.data_class == object::CLASS_FPR)
         {
             true
         } else if let Some(c) = object::completion(s) {
@@ -1532,6 +1536,7 @@ fn addressless(s: &Site) -> bool {
             | object::kind::X87GUESS
             | object::kind::LDMXCSR
             | object::kind::CR8
+            | object::kind::MASKMOV
     )
 }
 /// `brk #1` (branch target), `brk #2` (split), `brk #3` (divide), `brk #4` (alignment, I5a), and (I5c) `brk #5` (SIMD
@@ -1553,6 +1558,7 @@ pub(crate) fn stub_word(kind: u8) -> u32 {
         object::kind::X87GUESS => 13,
         object::kind::LDMXCSR => 15,
         object::kind::CR8 => 16,
+        object::kind::MASKMOV => 17,
         _ => 3,
     };
     0xd420_0000 | imm << 5

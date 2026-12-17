@@ -729,6 +729,34 @@ fn x86_gather(insn: &[u8], bits32: bool) -> Option<(u8, u32)> {
     let (ew, iw) = (if p2 & 0x80 != 0 { 8 } else { 4 }, if op & 1 != 0 { 8 } else { 4 });
     Some((ew as u8, (16u32 << (p2 >> 2 & 1)) / ew.max(iw)))
 }
+/// Inline `VMASKMOVPS/PD` (`2C..2F`) and `VPMASKMOVD/Q` (`8C/8E`): `C4 p1 p2 op modrm` with no legacy/segment/`0x67`
+/// prefix, map 0F38, pp 66, `mod != 3`, `W == 0` on `2C..2F`, and in 32-bit mode `p1 >> 6 == 3` (not `LES`).
+/// Returns `(element_width, element_count, is_store)`.
+fn x86_maskmov(insn: &[u8], bits32: bool) -> Option<(u8, u32, bool)> {
+    let o = if bits32 {
+        0
+    } else {
+        insn.iter().position(|b| !matches!(b, 0x26 | 0x2e | 0x36 | 0x3e))?
+    };
+    let &[0xc4, p1, p2, op, modrm, ..] = &insn[o..] else {
+        return None;
+    };
+    if (bits32 && p1 >> 6 != 3) || p1 & 0x1f != 2 || p2 & 3 != 1 || modrm >> 6 == 3 {
+        return None;
+    }
+    let w = p2 & 0x80 != 0;
+    let (ew, store) = match op {
+        0x2c if !w => (4u8, false),
+        0x2d if !w => (8u8, false),
+        0x2e if !w => (4u8, true),
+        0x2f if !w => (8u8, true),
+        0x8c => (if w { 8 } else { 4 }, false),
+        0x8e => (if w { 8 } else { 4 }, true),
+        _ => return None,
+    };
+    let n = (16u32 << (p2 >> 2 & 1)) / u32::from(ew);
+    Some((ew, n, store))
+}
 /// Bulk REP plan (section 14): how a word of [`bulk_movs_words`] is compared: exactly, or as a cbz/cbnz/tbnz to the sequence's
 /// end (S), to its element loop's entry (E), or back to the rounds' `ldp` (B) or the element `ldr` (L).
 #[derive(Clone, Copy, PartialEq)]
@@ -968,6 +996,8 @@ impl Verifier<'_> {
         // Gather plan (2.5): an inline gather's element loads exist only in `--bulk` code; such an object is a bulk one,
         // which a request without `--bulk` (a step) refuses, so a step never holds one (the resident's STEP guard is the other half).
         let gather = c.accesses.iter().any(object::gather_element);
+        let maskmov = c.accesses.iter().any(object::maskmov_element)
+            || c.stubs.iter().any(|s| s.kind == object::kind::MASKMOV);
         let bulk_string = c.accesses.iter().any(|s| {
             matches!(s.kind, object::kind::LOAD_PAIR | object::kind::STORE_PAIR)
                 && object::string_completion(s).is_some()
@@ -978,6 +1008,7 @@ impl Verifier<'_> {
         if c.shape {
             v.gathers()?;
             v.stub_checks()?;
+            v.maskmovs()?;
             v.aligned_before = v.aligned();
             v.sites()?;
             v.branch_target()?;
@@ -991,7 +1022,7 @@ impl Verifier<'_> {
                 ));
             }
         }
-        Ok(gather || bulk_string)
+        Ok(gather || bulk_string || maskmov)
     }
 }
 
@@ -1453,6 +1484,192 @@ impl<'a> Verifier<'a> {
                 if !ok {
                     return fail(&format!("its element load at {at:#x} is not `umov w0|x0; tbz w0|x0, #31|#63, +8; ldr s|d` as recorded"));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Code shape for inline `VMASKMOVPS/PD` and `VPMASKMOVD/Q` loads (`FexcMaskLoad`) and stores (`FexcMaskStore`).
+    fn maskmovs(&mut self) -> Result<(), String> {
+        let umov_fixed = |dbl: bool, lane: u32| -> u32 {
+            if dbl {
+                0x4e00_3c00 | (((lane << 4) | 8) << 16)
+            } else {
+                0x0e00_3c00 | (((lane << 3) | 4) << 16)
+            }
+        };
+        let tbz_word = |dbl: bool, words: u32| -> u32 {
+            (if dbl { 0xb6f8_0000 } else { 0x36f8_0000 }) | (words << 5)
+        };
+        let dup_word = |dbl: bool, lane: u32, d: u32| -> u32 {
+            let imm5 = if dbl { (lane << 4) | 8 } else { (lane << 3) | 4 };
+            0x5e00_0400 | (imm5 << 16) | (d << 5)
+        };
+        let mem_word = |store: bool, dbl: bool, off: u32, base: u8, rt: u8| -> u32 {
+            let imm12 = off / if dbl { 8 } else { 4 };
+            let op = match (store, dbl) {
+                (false, false) => 0xbd40_0000,
+                (false, true) => 0xfd40_0000,
+                (true, false) => 0xbd00_0000,
+                (true, true) => 0xfd00_0000,
+            };
+            op | (imm12 << 10) | (u32::from(base) << 5) | u32::from(rt)
+        };
+
+        for &g in self.c.starts {
+            let fail = |what: &str| Err(format!("maskmov at guest offset {g:#x}: {what}"));
+            let sites: Vec<&Site> = self.c.accesses.iter().filter(|s| s.guest_offset == g).collect();
+            let mask_stubs: Vec<usize> = (0..self.c.stubs.len())
+                .filter(|&i| self.c.stubs[i].guest_offset == g && self.c.stubs[i].kind == object::kind::MASKMOV)
+                .collect();
+            let Some((ew, n, store)) = x86_maskmov(self.guest_insn(g), self.c.bits32) else {
+                if sites.iter().any(|s| object::maskmov_element(s)) || !mask_stubs.is_empty() {
+                    return fail("a maskmov site or stub in an instruction that is no inline masked move");
+                }
+                continue;
+            };
+            let want_kind = if store { object::kind::STORE } else { object::kind::LOAD };
+            if sites.len() != n as usize
+                || !sites.iter().all(|s| {
+                    object::maskmov_element(s)
+                        && s.kind == want_kind
+                        && (s.width, s.data_class, s.index_reg) == (ew, object::CLASS_FPR, object::NO_REG)
+                })
+            {
+                return fail(&format!("{} access sites, not its {n} maskmov element sites", sites.len()));
+            }
+            for s in &sites {
+                for kind in [object::kind::SPLIT, object::kind::ALIGN, object::kind::STACK, object::kind::GUARD] {
+                    if !self.linked(s.native_offset, kind).is_empty() {
+                        return fail("a maskmov element site has a forbidden linked stub");
+                    }
+                }
+            }
+            let base = sites[0].base_reg;
+            if base >= 31 || base == 28 || base < 2 {
+                return fail("invalid base register for inline maskmov");
+            }
+            for (i, s) in sites.iter().enumerate() {
+                if s.base_reg != base || s.imm != (i as i32) * i32::from(ew) {
+                    return fail("inconsistent base register or lane offset across maskmov elements");
+                }
+            }
+            let dbl = ew == 8;
+            let per_half = 16 / u32::from(ew);
+            let is_256 = n > per_half;
+            if !store {
+                if !mask_stubs.is_empty() {
+                    return fail("maskmov load has a MASKMOV stub");
+                }
+                let (mut mask_lo, mut mask_hi) = (None, None);
+                for (i, s) in sites.iter().enumerate() {
+                    let at = s.native_offset;
+                    let hi = (i as u32) >= per_half;
+                    let lane = (i as u32) % per_half;
+                    let off = (i as u32) * u32::from(ew);
+                    if at < ENTRY_OFFSET + 8 {
+                        return fail("element load too close to block start");
+                    }
+                    let uw = self.word(at - 8);
+                    let m = (uw >> 5) & 31;
+                    let slot = if hi { &mut mask_hi } else { &mut mask_lo };
+                    let mask_ok = match *slot {
+                        None => { *slot = Some(m); true }
+                        Some(prev) => prev == m,
+                    };
+                    let ok = mask_ok
+                        && uw & 0xffff_fc1f == umov_fixed(dbl, lane)
+                        && self.word(at - 4) == tbz_word(dbl, 2)
+                        && self.word(at) == mem_word(false, dbl, off, base, s.data_reg[0])
+                        && self.instruction(at - 8).is_some_and(|(h, _)| h == g)
+                        && self.branches_into(at - 8, at).next().is_none();
+                    if !ok {
+                        return fail(&format!("its element load at {at:#x} is not `umov w0|x0; tbz #31|#63, +8; ldr s|d` as recorded"));
+                    }
+                }
+            } else {
+                let &[si] = &mask_stubs[..] else {
+                    return fail(&format!("maskmov store has {} MASKMOV stubs, expected 1", mask_stubs.len()));
+                };
+                let (st, chk) = (self.c.stubs[si], self.checks[si]);
+                if chk.cond != Some(CBNZ_W) || !(chk.end == chk.start || chk.end == chk.start + 4) {
+                    return fail("MASKMOV stub is not reached by `cbnz w0`");
+                }
+                let mut cur = chk.end + 4;
+                let (mut mask_lo, mut mask_hi, mut data_lo, mut data_hi) = (0u32, 0u32, 0u32, 0u32);
+                let mut internal_tbz: Vec<(u32, u32)> = Vec::with_capacity(n as usize);
+                for (i, s) in sites.iter().enumerate() {
+                    let hi = (i as u32) >= per_half;
+                    let lane = (i as u32) % per_half;
+                    let off = (i as u32) * u32::from(ew);
+                    let uw = self.word(cur);
+                    if uw & 0xffff_fc1f != umov_fixed(dbl, lane) {
+                        return fail(&format!("store lane {i} missing exact `umov` at {cur:#x}"));
+                    }
+                    let m = (uw >> 5) & 31;
+                    if lane == 0 {
+                        if hi { mask_hi = m; } else { mask_lo = m; }
+                        if self.word(cur + 4) != tbz_word(dbl, 2)
+                            || s.native_offset != cur + 8
+                            || s.data_reg[0] == 0
+                            || self.word(cur + 8) != mem_word(true, dbl, off, base, s.data_reg[0])
+                        {
+                            return fail(&format!("store lane {i} at {cur:#x} does not match `umov; tbz +8; str`"));
+                        }
+                        if hi { data_hi = u32::from(s.data_reg[0]); } else { data_lo = u32::from(s.data_reg[0]); }
+                        if i + 1 < sites.len() {
+                            internal_tbz.push((cur + 4, cur + 12));
+                        }
+                        cur += 12;
+                    } else {
+                        let expect_m = if hi { mask_hi } else { mask_lo };
+                        let expect_d = if hi { data_hi } else { data_lo };
+                        if m != expect_m
+                            || self.word(cur + 4) != tbz_word(dbl, 3)
+                            || self.word(cur + 8) != dup_word(dbl, lane, expect_d)
+                            || s.native_offset != cur + 12
+                            || s.data_reg[0] != 0
+                            || self.word(cur + 12) != mem_word(true, dbl, off, base, 0)
+                        {
+                            return fail(&format!("store lane {i} at {cur:#x} does not match `umov; tbz +12; dup; str`"));
+                        }
+                        if i + 1 < sites.len() {
+                            internal_tbz.push((cur + 4, cur + 16));
+                        }
+                        cur += 16;
+                    }
+                }
+                let done = cur;
+                let last_str = sites[n as usize - 1].native_offset;
+                let vec_bytes = n * u32::from(ew);
+                let pre_len = if is_256 { 40u32 } else { 36u32 };
+                if chk.start < ENTRY_OFFSET + pre_len {
+                    return fail("maskmov store preflight too close to block start");
+                }
+                let seq_start = chk.start - pre_len;
+                let shrn_rn = if is_256 { 0 } else { mask_lo };
+                let pre_ok = (!is_256 || self.word(seq_start) == (0x4ea0_1c00 | (mask_hi << 16) | (mask_lo << 5)))
+                    && self.word(chk.start - 36) == ((if dbl { 0x0f20_8400 } else { 0x0f10_8400 }) | (shrn_rn << 5))
+                    && self.word(chk.start - 32) == 0x9e66_0000
+                    && self.word(chk.start - 28) == if dbl { 0x9201_0000 } else { 0x9201_8000 }
+                    && self.word(chk.start - 24) == with_offset(CBZ_X, i64::from(done) - i64::from(chk.start - 24))
+                    && self.word(chk.start - 20) == (0x9100_0000 | ((vec_bytes - 1) << 10) | (u32::from(base) << 5))
+                    && self.word(chk.start - 16) == (0xca00_0000 | (u32::from(base) << 16))
+                    && self.word(chk.start - 12) == 0x9274_0000
+                    && self.word(chk.start - 8) == (0x3940_0000 | (frame::WATCH_ARMED << 10) | (28 << 5) | 1)
+                    && self.word(chk.start - 4) == 0x2a01_0000
+                    && self.instruction(seq_start).is_some_and(|(h, _)| h == g)
+                    && self.instruction(last_str).is_some_and(|(h, _)| h == g);
+                if !pre_ok {
+                    return fail("maskmov store preflight sequence does not match exact expected words");
+                }
+                for (src, tgt) in self.branches_into(seq_start, last_str) {
+                    let far_bounce = chk.end == chk.start + 4 && src == chk.start && tgt == chk.end + 4;
+                    if !far_bounce && !internal_tbz.contains(&(src, tgt)) {
+                        return fail(&format!("unexpected branch {src:#x} -> {tgt:#x} into maskmov store sequence"));
+                    }
+                }
+                self.claim(st.native_offset);
             }
         }
         Ok(())
@@ -2393,6 +2610,10 @@ impl<'a> Verifier<'a> {
                 ),
                 _ => return fail("no memory access of its kind there"),
             };
+            // Inline masked moves are verified completely by `maskmovs()` (including preflight, stub, and sealing).
+            if object::maskmov_element(s) {
+                continue;
+            }
             let splits = self.linked(at, object::kind::SPLIT);
             let aligns = self.linked(at, object::kind::ALIGN);
             // Guest-RIP-addressed: the base was last written by a guest-RIP move.
@@ -8345,5 +8566,156 @@ mod tests {
                 admit_both_refuse(&cr2_forged, 0x10_0012, &cr2_page, "neither the block end nor its branch target", "trivial_chain_forged_target");
             }
         }
+    }
+
+    #[test]
+    fn maskmov_inline_loads_and_stores_are_pinned() {
+        // Pure decoder edge checks (independent of FEXC).
+        assert_eq!(super::x86_maskmov(&[0xc4, 0xe2, 0x71, 0x2c, 0x07], false), Some((4, 4, false)));
+        assert_eq!(super::x86_maskmov(&[0xc4, 0xe2, 0x75, 0x2e, 0x07], false), Some((4, 8, true)));
+        assert_eq!(super::x86_maskmov(&[0xc4, 0xe2, 0xf5, 0x8e, 0x07], false), Some((8, 4, true)));
+        assert_eq!(super::x86_maskmov(&[0xc4, 0xe2, 0xf1, 0x2c, 0x07], false), None); // W=1 on 2C (#UD)
+        assert_eq!(super::x86_maskmov(&[0xc4, 0xe2, 0x71, 0x2c, 0xc0], false), None); // mod=3 (#UD)
+        assert_eq!(super::x86_maskmov(&[0x67, 0xc4, 0xe2, 0x71, 0x2c, 0x07], false), None); // 0x67
+        assert_eq!(super::x86_maskmov(&[0x64, 0xc4, 0xe2, 0x71, 0x2c, 0x07], false), None); // FS
+        assert_eq!(super::x86_maskmov(&[0x65, 0xc4, 0xe2, 0x71, 0x2c, 0x07], false), None); // GS
+        assert_eq!(super::x86_maskmov(&[0x3e, 0xc4, 0xe2, 0x71, 0x2c, 0x07], false), Some((4, 4, false))); // 64-bit DS ignored
+        assert_eq!(super::x86_maskmov(&[0x3e, 0xc4, 0xe2, 0x71, 0x2c, 0x07], true), None); // 32-bit DS sets FLAG_SEGMENTS
+        assert_eq!(super::x86_maskmov(&[0xc4, 0x62, 0x71, 0x2c, 0x07], true), None); // 32-bit LES (p1>>6 != 3)
+
+        let Some(fexc) = std::env::var_os("FEXC") else {
+            return;
+        };
+        let compile = |hex: &str, rip: u64, bits32: bool| -> (Vec<u8>, Vec<u8>) {
+            let path = std::env::temp_dir().join(format!("natemu-maskmov-{}-{}-{}.obj", std::process::id(), hex, bits32 as u8));
+            let mut cmd = std::process::Command::new(&fexc);
+            cmd.args(["--hex", hex, "--rip", &format!("{rip:#x}"), "--profile", "slice1", "--bulk", "--push-run", "--object"])
+                .arg(&path);
+            if bits32 {
+                cmd.args(["--bitness", "32"]);
+            }
+            let out = cmd.output().unwrap();
+            assert!(out.status.success(), "{hex} bits32={bits32}: {}", String::from_utf8_lossy(&out.stderr));
+            let obj = std::fs::read(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            let src: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+            (obj, src)
+        };
+
+        // Positive cases: 64-bit & 32-bit, 128-bit & 256-bit, loads & stores, [rdi], [rsp+0x10], RIP-relative.
+        let cases: &[(&str, u64, bool, u8, usize, bool)] = &[
+            ("c4e2712c07", 0x10000, false, 4, 4, false),           // vmaskmovps xmm0, xmm1, [rdi]
+            ("c4e2752c07", 0x10000, false, 4, 8, false),           // vmaskmovps ymm0, ymm1, [rdi]
+            ("c4e2752d07", 0x10000, false, 8, 4, false),           // vmaskmovpd ymm0, ymm1, [rdi]
+            ("c4e2712e07", 0x10000, false, 4, 4, true),            // vmaskmovps [rdi], xmm1, xmm0
+            ("c4e2752e07", 0x10000, false, 4, 8, true),            // vmaskmovps [rdi], ymm1, ymm0
+            ("c4e2f58e07", 0x10000, false, 8, 4, true),            // vpmaskmovq [rdi], ymm1, ymm0
+            ("c4e2752e442410", 0x10000, false, 4, 8, true),        // vmaskmovps [rsp+0x10], ymm1, ymm0
+            ("c4e2752e0500010000", 0x10000, false, 4, 8, true),    // vmaskmovps [rip+0x100], ymm1, ymm0
+            ("c4e2752e05f00f0000", 0x10000, false, 4, 8, true),    // RIP-relative page-crossing store
+            ("c4e2712c07", 0x8048000, true, 4, 4, false),          // 32-bit vmaskmovps load
+            ("c4e2f58e07", 0x8048000, true, 8, 4, true),           // 32-bit vpmaskmovq store
+            ("c4e2712e442410", 0x8048000, true, 4, 4, true),       // 32-bit [esp+0x10] store
+        ];
+        for &(hex, rip, bits32, ew, n, store) in cases {
+            let (obj, src) = compile(hex, rip, bits32);
+            for shape in [true, false] {
+                let a = super::super::admit_mode(&obj, rip, &src, u64::MAX, shape, false, bits32).unwrap_or_else(|e| {
+                    panic!("{hex} bits32={bits32} shape={shape}: {e}")
+                });
+                assert!(a.bulk, "{hex} must mark Admitted.bulk == true");
+            }
+            let h: Header = super::super::record(&obj, 0);
+            let sz = size_of::<object::Site>();
+            let site = |i: usize| super::super::record::<object::Site>(&obj, h.sites_offset as usize + i * sz);
+            let elems: Vec<usize> = (0..h.sites_count as usize).filter(|&i| object::maskmov_element(&site(i))).collect();
+            let mstubs: Vec<usize> = (0..h.sites_count as usize).filter(|&i| site(i).kind == object::kind::MASKMOV).collect();
+            assert_eq!(elems.len(), n);
+            assert_eq!(mstubs.len(), usize::from(store));
+            assert!(elems.iter().all(|&i| (site(i).width, site(i).data_class) == (ew, object::CLASS_FPR)));
+        }
+
+        // Negative tamper mutations on a 256-bit store (`vmaskmovps [rdi], ymm1, ymm0`).
+        let (st_obj, st_src) = compile("c4e2752e07", 0x10000, false);
+        let h: Header = super::super::record(&st_obj, 0);
+        let sz = size_of::<object::Site>();
+        let site = |buf: &[u8], i: usize| super::super::record::<object::Site>(buf, h.sites_offset as usize + i * sz);
+        let word = |buf: &[u8], at: u32| u32::from_le_bytes(buf[h.code_offset as usize + at as usize..][..4].try_into().unwrap());
+        let patch_word = |at: u32, new_w: u32| -> Vec<u8> {
+            let mut o = st_obj.clone();
+            o[h.code_offset as usize + at as usize..][..4].copy_from_slice(&new_w.to_le_bytes());
+            o
+        };
+        let elems: Vec<usize> = (0..h.sites_count as usize).filter(|&i| object::maskmov_element(&site(&st_obj, i))).collect();
+        let mstub = (0..h.sites_count as usize).find(|&i| site(&st_obj, i).kind == object::kind::MASKMOV).unwrap();
+        let lane0_str = site(&st_obj, elems[0]).native_offset;
+        let cbnz_off = lane0_str - 12; // preflight ends with `cbnz w0, Stub` right before lane0 `umov; tbz; str`
+        // 1. Corrupt `ldrb w1, [x28, #WATCH_ARMED]` -> `mov w1, #0` (0x5280_0001).
+        let e = super::super::admit(&patch_word(cbnz_off - 8, 0x5280_0001), 0x10000, &st_src, u64::MAX, true, false).unwrap_err();
+        assert!(e.contains("maskmov at guest offset 0x0"), "watch tamper: {e}");
+        // 2. Corrupt `and x0, x0, #0x1000` -> `mov x0, #0` (0xd280_0000).
+        let e = super::super::admit(&patch_word(cbnz_off - 12, 0xd280_0000), 0x10000, &st_src, u64::MAX, true, false).unwrap_err();
+        assert!(e.contains("maskmov at guest offset 0x0"), "page-cross tamper: {e}");
+        // 3. Corrupt `cbz x0, Done` target by -4 bytes (lands inside store sequence instead of Done).
+        let e = super::super::admit(&patch_word(cbnz_off - 24, word(&st_obj, cbnz_off - 24) - (1 << 5)), 0x10000, &st_src, u64::MAX, true, false).unwrap_err();
+        assert!(e.contains("maskmov at guest offset 0x0"), "cbz target tamper: {e}");
+        // 4. Corrupt lane 1 `tbz` skip offset.
+        let lane1_str = site(&st_obj, elems[1]).native_offset;
+        let e = super::super::admit(&patch_word(lane1_str - 8, word(&st_obj, lane1_str - 8) + (1 << 5)), 0x10000, &st_src, u64::MAX, true, false).unwrap_err();
+        assert!(e.contains("maskmov at guest offset 0x0"), "lane1 tbz tamper: {e}");
+        // 5. Corrupt stub `brk #17` -> `brk #16`.
+        let st_off = site(&st_obj, mstub).native_offset;
+        let e = super::super::admit(&patch_word(st_off, 0xd420_0200), 0x10000, &st_src, u64::MAX, true, false).unwrap_err();
+        assert!(e.contains("check stub"), "brk imm tamper: {e}");
+        // 6. Unmark MASKMOV_ELEMENT on lane 0 -> refused under shape=true.
+        let mut unmarked = st_obj.clone();
+        let g2_off = h.sites_offset as usize + elems[0] * sz + std::mem::offset_of!(object::Site, guest_offset2);
+        unmarked[g2_off..g2_off + 4].copy_from_slice(&object::NONE32.to_le_bytes());
+        let e = super::super::admit(&unmarked, 0x10000, &st_src, u64::MAX, true, false).unwrap_err();
+        assert!(e.contains("maskmov at guest offset 0x0"), "unmarked tamper: {e}");
+        // 7. Forge width=16 or data_class=CLASS_GPR -> refused even with shape=false.
+        for (off, val) in [(std::mem::offset_of!(object::Site, width), 16u8), (std::mem::offset_of!(object::Site, data_class), object::CLASS_GPR)] {
+            let mut bad = st_obj.clone();
+            bad[h.sites_offset as usize + elems[0] * sz + off] = val;
+            let e = super::super::admit(&bad, 0x10000, &st_src, u64::MAX, false, false).unwrap_err();
+            assert!(e.contains("access site"), "field tamper: {e}");
+        }
+        // 8. Non-maskmov guest bytes (`c4e2759807`: vfmadd132ps) -> refused under shape=true.
+        let mut fake_src = st_src.clone();
+        fake_src[3] = 0x98;
+        let e = super::super::admit(&st_obj, 0x10000, &fake_src, u64::MAX, true, false).unwrap_err();
+        assert!(e.contains("maskmov at guest offset 0x0"), "non-maskmov src tamper: {e}");
+        // 9. External branch jumping past preflight into lane 0 (`cbnz_off - 40` is `orr`, overwrite `ldr q3` at `cbnz_off - 44` with `b lane0_umov`).
+        let pre_start = cbnz_off - 40;
+        if pre_start >= ENTRY_OFFSET + 4 {
+            let b_delta = ((lane0_str - 8) - (pre_start - 4)) / 4;
+            let e = super::super::admit(&patch_word(pre_start - 4, 0x1400_0000 | b_delta), 0x10000, &st_src, u64::MAX, true, false).unwrap_err();
+            assert!(e.contains("maskmov at guest offset 0x0") || e.contains("branch"), "bypass tamper: {e}");
+        }
+
+        // Variant C region containing a loop with inline `vmaskmovps` load + store!
+        // Loop:
+        //   0x00: vmaskmovps ymm0, ymm1, [rdi]   (c4 e2 75 2c 07)
+        //   0x05: vmaskmovps [rsi], ymm1, ymm0   (c4 e2 75 2e 06)
+        //   0x0a: add rdi, 32                    (48 83 c7 20)
+        //   0x0e: add rsi, 32                    (48 83 c6 20)
+        //   0x12: dec rcx                        (48 ff c9)
+        //   0x15: jnz 0x00                       (75 e9)
+        //   0x17: ret                            (c3)
+        let loop_hex = "c4e2752c07c4e2752e064883c7204883c62048ffc975e9c3";
+        let reg_path = std::env::temp_dir().join(format!("natemu-maskmov-reg-{}.obj", std::process::id()));
+        let out = std::process::Command::new(&fexc)
+            .args(["--hex", loop_hex, "--rip", "0x20000", "--profile", "slice1", "--bulk", "--push-run", "--region", "--object"])
+            .arg(&reg_path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "region compile failed: {}", String::from_utf8_lossy(&out.stderr));
+        let reg_obj = std::fs::read(&reg_path).unwrap();
+        let _ = std::fs::remove_file(&reg_path);
+        let mut page = vec![0u8; 4096];
+        let loop_bytes: Vec<u8> = (0..loop_hex.len()).step_by(2).map(|i| u8::from_str_radix(&loop_hex[i..i + 2], 16).unwrap()).collect();
+        page[..loop_bytes.len()].copy_from_slice(&loop_bytes);
+        let a = super::super::admit(&reg_obj, 0x20000, &page, u64::MAX, true, false).expect("Variant C maskmov loop must admit");
+        assert!(a.bulk, "Variant C maskmov loop must set Admitted.bulk == true");
     }
 }

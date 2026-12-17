@@ -188,9 +188,14 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
   at an iteration boundary; a step runs one element. When any string instruction (`MOVS`/`STOS`/`LODS`/`CMPS`/`SCAS`,
   with or without `REP*`, single-element or bulk) reaches non-RAM/MMIO, `fexc` tags the site with a `StringCompletion`
   record and the resident completes that iteration cleanly in `execution/strings.rs` ([memory](memory.md)).
-- **Gathers and string compares.** AVX2 gathers run inside a `--bulk` block (64-bit or 32-bit without `0x67`, `FS`, or `GS`), one load per element, and fall back
-  to the resident's transaction (`execution/gather.rs`) at a fault or an unusual page; PCMPxSTRx runs inline (the
-  `svc #STRING` form is the tests' oracle).
+- **Gathers, masked moves, and string compares.** AVX2 gathers run inside a `--bulk` block (64-bit or 32-bit without `0x67`, `FS`, or `GS`), one load per element, and fall back
+  to the resident's transaction (`execution/gather.rs`) at a fault or an unusual page. `VMASKMOVPS/PD` and `VPMASKMOVD/Q`
+  likewise run inside `--bulk` blocks and Variant C regions (64-bit or 32-bit without `0x67` or segment overrides): loads
+  emit per-element `FexcMaskLoad` (`MASKMOV_ELEMENT`) sites and mask off inactive lanes after the last load, while stores
+  emit one self-contained `FexcMaskStore` with an all-zero-mask fast exit and a single-branch watchpoint + 4 KiB page-cross
+  preflight to a `kind::MASKMOV` (`brk #17`) stub before any store executes; faults, non-RAM pages, page crossings, or armed
+  watchpoints step through `execution/maskmov.rs` (`MASKMOVQ`/`MASKMOVDQU`/`VMASKMOVDQU` stay on `system::MASKMOV`).
+  PCMPxSTRx runs inline (the `svc #STRING` form is the tests' oracle).
 - **Helpers.** 128/64 division (`svc #DIV_U/#DIV_S`), x87 transcendentals (`svc #X87`) and string compares are resident
   calls; everything else a block cannot do is a system instruction executed by the resident as a transaction.
 - **Resident trips.** The gate resumes from its own frame where it can. Full exits and entries still transfer

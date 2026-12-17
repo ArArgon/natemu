@@ -7858,7 +7858,7 @@ fn guest_fault(
     // of it is written before its last element's load) runs the gather alone, through the resident's transaction, which
     // completes the elements below the faulting one before the fault is delivered (SDM VPGATHERDD and the like). A step block
     // never holds such a site (admission's bulk rule; `aborted` halts at one).
-    if object::gather_element(site) && b.flags & cache::STEP == 0 {
+    if (object::gather_element(site) || object::maskmov_element(site)) && b.flags & cache::STEP == 0 {
         step_from(s, f, b, site)
     }
     bank_at(&mut s, f, b, site);
@@ -8543,6 +8543,7 @@ unsafe fn aborted_slow(f: &NativeFrame, esr: u64, far: u64, elr: u64, spsr: u64)
                     object::kind::X87GUESS => brk(13),
                     object::kind::LDMXCSR => brk(15),
                     object::kind::CR8 => brk(16),
+                    object::kind::MASKMOV => brk(17),
                     // S4: a watchpoint (EC 0x34, from EL0) at an access site: FAR names a watched byte, not necessarily the access's.
                     _ if esr >> 26 == 0x34 => !matches!(site.kind, object::kind::OTHER),
                     _ => {
@@ -8649,7 +8650,7 @@ unsafe fn aborted_slow(f: &NativeFrame, esr: u64, far: u64, elr: u64, spsr: u64)
         }
         // Gather plan (2.4): an inline gather's element load in a step block would step into itself; admission keeps it out
         // of every non-bulk object, so one here is the producer's or the host's error.
-        if object::gather_element(&site) && b.flags & cache::STEP != 0 {
+        if (object::gather_element(&site) || object::maskmov_element(&site)) && b.flags & cache::STEP != 0 {
             halt(&s, stop::SITE_MISMATCH)
         }
         // A flat segment's end precedes the alignment or watchpoint decision. Data aborts and split
@@ -8722,7 +8723,7 @@ unsafe fn aborted_slow(f: &NativeFrame, esr: u64, far: u64, elr: u64, spsr: u64)
             }
             // M2 task 4: a translated FLDCW whose word changes the exception masks (or inline LDMXCSR / CR8 fallback):
             // the instruction runs alone, as the resident's transaction (a one-instruction unit cuts it).
-            object::kind::FLDCW | object::kind::LDMXCSR | object::kind::CR8
+            object::kind::FLDCW | object::kind::LDMXCSR | object::kind::CR8 | object::kind::MASKMOV
                 if b.flags & cache::STEP == 0 =>
             {
                 step_from(s, f, b, &site)
@@ -8959,7 +8960,7 @@ unsafe fn access_aborted(
     // read shadowed onto the all-ones page, or a mapped region's page already shadowed, is read by the element's plain load
     // as any plain x86 load reads it (execution/gather.rs: which of the two a guest sees depends on shadow history). Device
     // pages are never shadowed, so their elements always reach the transaction.
-    if object::gather_element(site) && (device != [None; 2] || mapped) && b.flags & cache::STEP == 0 {
+    if (object::gather_element(site) || object::maskmov_element(site)) && (device != [None; 2] || mapped) && b.flags & cache::STEP == 0 {
         step_from(s, f, b, site)
     }
     // L3 (amendment): a read whose non-RAM pages are all unassigned shadows them onto the all-ones page and retries, so

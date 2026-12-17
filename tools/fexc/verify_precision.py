@@ -315,7 +315,7 @@ def df_stores(d, insns, dis, order):
 
 STUBS = check_sites.STUBS
 BRANCH = re.compile(r'(b|b\.\w+|cbz|cbnz|tbz|tbnz)\s+(?:([wx]\d+),\s+)?(?:#(0x[0-9a-f]+|\d+),\s+)?0x([0-9a-f]+)$')
-STUB_WORD = {'guard': 'brk #0x1', 'split': 'brk #0x2', 'divide': 'brk #0x3', 'align': 'brk #0x4', 'stack': 'brk #0xa', 'fldcw': 'brk #0xb', 'x87tag': 'brk #0xc', 'x87guess': 'brk #0xd', 'segment': 'brk #0xe', 'ldmxcsr': 'brk #0xf', 'cr8': 'brk #0x10'}
+STUB_WORD = {'guard': 'brk #0x1', 'split': 'brk #0x2', 'divide': 'brk #0x3', 'align': 'brk #0x4', 'stack': 'brk #0xa', 'fldcw': 'brk #0xb', 'x87tag': 'brk #0xc', 'x87guess': 'brk #0xd', 'segment': 'brk #0xe', 'ldmxcsr': 'brk #0xf', 'cr8': 'brk #0x10', 'maskmov': 'brk #0x11'}
 M64 = (1 << 64) - 1
 
 
@@ -489,6 +489,15 @@ def guards(d, dis, order):
                 out.append(f'stub +{at} (cr8): its check is not the CR8 check')
             elif s['kind'] == 'cr8':
                 ok.add(t)
+            if s['kind'] == 'maskmov':
+                t_chk = t - 4 if dis.get(t) == f'b {at:#x}' and re.fullmatch(rf'cbz w0, {t + 4:#x}', dis.get(t - 4, '')) else t
+                branch_ok = (t_chk == t and dis.get(t) == f'cbnz w0, {at:#x}') or t_chk == t - 4
+                if not (branch_ok and dis.get(t_chk - 4) == 'orr w0, w0, w1' and dis.get(t_chk - 8) == 'ldrb w1, [x28, #0xb4]' and
+                        dis.get(t_chk - 12) == 'and x0, x0, #0x1000' and re.fullmatch(r'eor x0, x0, x\d+', dis.get(t_chk - 16, '')) and
+                        re.fullmatch(r'add x0, x\d+, #0x(?:f|1f)', dis.get(t_chk - 20, ''))):
+                    out.append(f'stub +{at} (maskmov): its check is not the watchpoint + page-cross check')
+                else:
+                    ok.add(t)
     cost['stub'] = len(stubs)
     stub_words = set(stubs) | {o for words in probes.values() for o in words}
     if {o for o in order if dis[o].startswith('brk')} != (set(stubs) - set(probes)) | {o for words in probes.values() for o in words if dis[o].startswith('brk')}:
@@ -574,6 +583,12 @@ def guards(d, dis, order):
         at, lo = s['native_offset'], s['insn_native_offset']
         tag = f'site +{at} ({s["kind"]}, guest +{s["guest_offset"]})'
         mine = linked.get(at, [])
+        if s['guest_offset2'] == MASKMOV_ELEMENT:
+            if mine:
+                out.append(f'{tag}: maskmov element has linked stubs {[x["kind"] for x in mine]}')
+            if s['kind'] == 'store' and not any(x['kind'] == 'maskmov' and x['guest_offset'] == s['guest_offset'] for x in stubs.values()):
+                out.append(f'{tag}: maskmov store has no maskmov stub')
+            continue
         gs = [x for x in mine if x['kind'] == 'guard']
         sp = [x for x in mine if x['kind'] == 'split']
         b, ix = s['base_reg'], s['index_reg']
@@ -964,6 +979,7 @@ def verify(d, tmp, insns=None):
     out += gout
     out += entry_and_branches(d, dis, order)   # P12, P13
     by_insn = {}
+    mm_stores = {(x['guest_offset'], x['native_offset']) for x in d['sites'] if x['kind'] == 'store' and x['guest_offset2'] == MASKMOV_ELEMENT}
     for s in d['sites']:
         g, at, start = s['guest_offset'], s['native_offset'], s['insn_native_offset']
         tag = f'site +{at} ({s["kind"]}, guest +{g})'
@@ -1000,6 +1016,8 @@ def verify(d, tmp, insns=None):
             elif acc and acc[:6] == ('store', 4, 'x28', None, X87_FOLD[-1][1], 'none') and \
                     [dis.get(off - 4 * k, '').lower().split(';')[0].strip() for k in (4, 3, 2, 1)] == [t for t, _ in X87_FOLD[:-1]] and text.lower().strip() == X87_FOLD[-1][0]:
                 pass   # M2 task 4, lazy x87 flags: FPSR's flags of completed x87 instructions or-ed into the exception word (X87_FOLD)
+            elif acc and acc[0] == 'store' and s['kind'] == 'store' and s['guest_offset2'] == MASKMOV_ELEMENT and (g, off) in mm_stores:
+                pass   # inline masked store: earlier lane stores on the same 4 KiB page (first active lane faults before any write)
             elif acc and acc[0] == 'store':
                 out.append(f'{tag}: store +{off} "{text}" before the site')
             bad = dests & sra
@@ -1036,7 +1054,7 @@ def verify(d, tmp, insns=None):
                 out.append(f'x87 map +{start}: +{off} "{dis[off]}" writes a register the map names before the instruction\'s last fault point')
     for g, ss in by_insn.items():
         stores = [s for s in ss if s['kind'] in ('store', 'store_pair', 'push', 'push_pair', 'swap', 'atomic')]
-        if len(stores) > 1:
+        if len(stores) > 1 and not all(s['kind'] == 'store' and s['guest_offset2'] == MASKMOV_ELEMENT for s in stores):
             out.append(f'guest +{g}: {len(stores)} store sites')
         if stores and stores[-1]['native_offset'] != max(s['native_offset'] for s in ss):
             out.append(f'guest +{g}: the store site +{stores[-1]["native_offset"]} is not the last access of the instruction')
@@ -1054,11 +1072,26 @@ def verify(d, tmp, insns=None):
     # P5 (gather plan): an inline gather's element load (a FexcGatherLoad site, `guest_offset2` GATHER_ELEMENT) is skipped,
     # with no access, when its mask element's sign bit is clear (SDM: a masked-off element is not read): `tbz w0|x0, #31|#63`
     # right before the site's word to the word after it, the site's width selecting the bit.
-    element = {x['native_offset']: x for x in d['sites'] if x['kind'] == 'load' and x['guest_offset2'] == GATHER_ELEMENT}
+    element = {x['native_offset']: x for x in d['sites']
+               if (x['kind'] == 'load' and x['guest_offset2'] in (GATHER_ELEMENT, MASKMOV_ELEMENT))
+               or (x['kind'] == 'store' and x['guest_offset2'] == MASKMOV_ELEMENT)}
+    mm_store_end = {}
+    for x in d['sites']:
+        if x['kind'] == 'store' and x['guest_offset2'] == MASKMOV_ELEMENT:
+            mm_store_end[x['guest_offset']] = max(mm_store_end.get(x['guest_offset'], 0), x['native_offset'] + 4)
     def mask_skip(s):
         e = element.get(s[3])
-        return e is not None and s[1] == s[3] - 4 and s[2] == s[3] + 4 and \
-            s[4] == {4: 'tbz w0, #0x1f, ', 8: 'tbz x0, #0x3f, '}.get(e['width'], '?') + hex(s[2])
+        if e is None:
+            return False
+        tbz = {4: 'tbz w0, #0x1f, ', 8: 'tbz x0, #0x3f, '}.get(e['width'], '?') + hex(s[2])
+        if s[2] == s[3] + 4 and s[4] == tbz:
+            if s[1] == s[3] - 4:
+                return True
+            if e['kind'] == 'store' and e['guest_offset2'] == MASKMOV_ELEMENT and s[1] == s[3] - 8:
+                return True
+        if e['kind'] == 'store' and e['guest_offset2'] == MASKMOV_ELEMENT and s[2] == mm_store_end.get(s[0]) and s[4] == f'cbz x0, {s[2]:#x}':
+            return True
+        return False
     out += [f'skippable site: {s}' for s in scan_skips.skips(d, tmp)
             if not (s[4].startswith(('cbz x7,', 'cbz w7,')) and s[2] in ends.get(s[0], ())) and not mask_skip(s)]
     if insns:
@@ -1076,6 +1109,7 @@ def cost(d, tmp):
 
 BITS = []          # ['--bitness', '32'] under --bits32
 GATHER_ELEMENT = 0xC000_0002   # crates/abi code_object::GATHER_ELEMENT: an inline gather's element load (P5)
+MASKMOV_ELEMENT = 0xC000_0003  # crates/abi code_object::MASKMOV_ELEMENT: an inline masked move element (P4/P5/P8)
 
 
 def compile_(fexc, hexs, rip, extra=()):
@@ -1215,6 +1249,8 @@ def corpora32():
               for g in (0x1000, 0x1700, 0x15e0, 0x13ff)]   # empty at TOP 0 and 7; three registers at TOP 5; full at TOP 3 (a push overflows)
     for gather_asm in gathers(bits32=True):
         progs.append({'name': f'32b {gather_asm[0]}', 'code': ref.assemble('.code32\n' + '\n'.join(gather_asm)).hex(), 'rip': '0x8048000', 'extra': ['--bulk']})
+    for mm_asm in maskmovs(bits32=True):
+        progs.append({'name': f'32b {mm_asm[0]}', 'code': ref.assemble('.code32\n' + '\n'.join(mm_asm)).hex(), 'rip': '0x8048000', 'extra': ['--bulk']})
     return [('matrix32', matrix), ('programs32', progs)]
 
 
@@ -1228,6 +1264,8 @@ def adversarial():
     for name, (rip, asm, fixture_rules) in GUARDED.items():
         progs.append({'name': name, 'code': ref.assemble('\n'.join(asm)).hex(), 'rip': rip} | ({'asm': asm} if fixture_rules else {}))
     for asm in gathers(bits32=False):   # the gather plan's inline gathers (`--bulk`), compared with check_sites' gather model too
+        progs.append({'name': asm[0], 'code': ref.assemble('\n'.join(asm)).hex(), 'rip': '0x102000', 'asm': asm, 'extra': ['--bulk']})
+    for asm in maskmovs(bits32=False):  # inline masked moves (`--bulk`), compared with check_sites' maskmov model too
         progs.append({'name': asm[0], 'code': ref.assemble('\n'.join(asm)).hex(), 'rip': '0x102000', 'asm': asm, 'extra': ['--bulk']})
     return progs
 
@@ -1250,6 +1288,29 @@ def gathers(bits32=False):
             for k, (d, x, m, addr) in enumerate(addrs):
                 g = f'{mn} {dw}{d}, [{addr.format(x=f"{xw}{x}")}], {dw}{m}'
                 out.append([pre, g, post] if k == 3 else [g])
+    return out
+
+
+def maskmovs(bits32=False):
+    """Inline VMASKMOVPS/PD and VPMASKMOVD/Q loads and stores (`--bulk`), including dst == mask, data == mask,
+    [rsp]/[rbp], RIP-relative (64-bit), and live NZCV across the instruction."""
+    out = []
+    if bits32:
+        addrs = ('[edi]', '[esp + 0x10]', '[ebp - 0x20]')
+        pre, post = 'sub eax, ecx', 'adc edx, 0'
+    else:
+        addrs = ('[rdi]', '[rsp + 0x10]', '[rbp - 0x20]', '[rip + 0x100]')
+        pre, post = 'sub rax, rcx', 'adc rdx, 0'
+    for mn in ('vmaskmovps', 'vmaskmovpd', 'vpmaskmovd', 'vpmaskmovq'):
+        for r in ('xmm', 'ymm'):
+            for k, addr in enumerate(addrs):
+                ld = f'{mn} {r}0, {r}1, {addr}'
+                st = f'{mn} {addr}, {r}1, {r}0'
+                out.append([pre, ld, post] if k == 0 else [ld])
+                out.append([pre, st, post] if k == 0 else [st])
+            # dst == mask (load) and data == mask (store)
+            out.append([f'{mn} {r}2, {r}2, {addrs[0]}'])
+            out.append([f'{mn} {addrs[0]}, {r}2, {r}2'])
     return out
 
 

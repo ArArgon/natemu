@@ -208,6 +208,182 @@ def maskmov(a, report):
             log = entries(out)
             if [(e[0], e[3]) for e in log] != [(vector, CODE + lab['g'])]: problems.append(f'log {log}, want #{vector} at g')
         r.record(name, problems)
+    # Inline hot-path verification: all 6 VEX opcodes (128/256 loads & stores) on same-page RW memory,
+    # all-0 mask on unmapped & non-canonical VA, and partial-mask load with masked-off lanes on unmapped page
+    # must execute completely inline with ZERO 0x7c (system::MASKMOV) decodes!
+    hot_buf, hot_unmap, hot_res = 0x500000, 0x501000, 0x502000
+    hot_body = (
+        f'lea rax, [rip + done]\nmov [{RESUME:#x}], rax\n'
+        f'vmovdqu ymm4, [{hot_res + 0x200:#x}]\n'   # mask = all-1s
+        f'vmovdqu ymm5, [{hot_res + 0x220:#x}]\n'   # mask = all-0s
+        f'vmovdqu ymm6, [{hot_res + 0x240:#x}]\n'   # mask = low-half on (lanes 0..1 / 0..3)
+        f'vmovdqu ymm7, [{hot_res + 0x260:#x}]\n'   # data pattern
+        f'mov rdi, {hot_buf:#x}\n'
+        # All 6 opcodes x 128/256 same-page inline stores & loads
+        f'vmaskmovps [rdi], ymm4, ymm7\n'
+        f'vmaskmovps ymm0, ymm4, [rdi]\n'
+        f'vmovdqu [{hot_res + 0x00:#x}], ymm0\n'
+        f'vmaskmovpd [rdi + 0x40], xmm4, xmm7\n'
+        f'vmaskmovpd xmm0, xmm4, [rdi + 0x40]\n'
+        f'vmovdqu [{hot_res + 0x20:#x}], ymm0\n'
+        f'vpmaskmovd [rdi + 0x80], ymm6, ymm7\n'
+        f'vpmaskmovd ymm0, ymm6, [rdi + 0x80]\n'
+        f'vmovdqu [{hot_res + 0x40:#x}], ymm0\n'
+        f'vpmaskmovq [rdi + 0xc0], ymm4, ymm7\n'
+        f'vpmaskmovq ymm0, ymm4, [rdi + 0xc0]\n'
+        f'vmovdqu [{hot_res + 0x60:#x}], ymm0\n'
+        f'vmaskmovps [rdi + 0x100], xmm4, xmm7\n'
+        f'vmaskmovps xmm0, xmm4, [rdi + 0x100]\n'
+        f'vmovdqu [{hot_res + 0x80:#x}], ymm0\n'
+        f'vmaskmovpd [rdi + 0x140], ymm4, ymm7\n'
+        f'vmaskmovpd ymm0, ymm4, [rdi + 0x140]\n'
+        f'vmovdqu [{hot_res + 0xa0:#x}], ymm0\n'
+        # All-0 mask on unmapped & non-canonical VA (both load & store -> 0 faults, 0 system::MASKMOV!)
+        f'mov rdi, {hot_unmap:#x}\n'
+        f'vmaskmovps ymm0, ymm5, [rdi]\n'
+        f'vmaskmovps [rdi], ymm5, ymm7\n'
+        f'mov rdi, 0xdeadbeef00000000\n'
+        f'vpmaskmovq ymm0, ymm5, [rdi]\n'
+        f'vpmaskmovq [rdi], ymm5, ymm7\n'
+        f'vmovdqu [{hot_res + 0xc0:#x}], ymm0\n'
+        # Partial-mask load straddling into unmapped page: low 16B on mapped page, high 16B masked off on unmapped page!
+        f'mov rdi, {hot_unmap - 16:#x}\n'
+        f'vmaskmovps ymm0, ymm6, [rdi]\n'
+        f'vmovdqu [{hot_res + 0xe0:#x}], ymm0\n'
+    )
+    pat = bytes(range(0x11, 0x31))
+    all1 = bytes([0xff] * 32)
+    all0 = bytes(32)
+    low_half = bytes([0xff] * 16 + [0x00] * 16)
+    buf_init = bytearray(0x1000)
+    buf_init[0xff0:0x1000] = pat[:16]
+    res_init = bytearray(0x300)
+    res_init[0x200:0x220] = all1
+    res_init[0x220:0x240] = all0
+    res_init[0x240:0x260] = low_half
+    res_init[0x260:0x280] = pat
+    text, _ = harness(hot_body, 3)
+    text += f'memory {hot_buf:#x} {(bytes(buf_init) + bytes(0x1000)).hex()}\nunmap {hot_unmap:#x}\nmemory {hot_res:#x} {res_init.hex()}\n'
+    _, out, err = driver(a, text, a.out / 'maskmov' / 'inline-hot')
+    problems = stopped(out, err)
+    if out and not problems:
+        if entries(out):
+            problems.append(f'unexpected faults: {entries(out)}')
+        if out['stats']['decodes'].get(f'{0x7c:#x}', 0) != 0:
+            problems.append(f'inline hot path decoded system::MASKMOV {out["stats"]["decodes"][f"{0x7c:#x}"]} times')
+        checks = [
+            (0x00, pat),
+            (0x20, pat[:16] + bytes(16)),
+            (0x40, pat[:16] + bytes(16)),
+            (0x60, pat),
+            (0x80, pat[:16] + bytes(16)),
+            (0xa0, pat),
+            (0xc0, bytes(32)),
+            (0xe0, pat[:16] + bytes(16)),
+        ]
+        for off, want in checks:
+            got = mem(out, hot_res + off, 32)
+            if got != want:
+                problems.append(f'inline-hot +{off:#x}: got {got.hex()}, want {want.hex()}')
+    r.record('inline-hot', problems)
+
+    # Targeted edge cases:
+    # 1) dst == mask faulting load (lane 0 valid, lane 1 unmapped -> ymm0 100% unmodified at #PF handler!)
+    # 2) Store lane 0 masked off on unmapped P0, lane 1 active on mapped P1 -> succeeds via brk #17 fallback with 0 faults!
+    # 3) Store lane 0 active on mapped P2, lane 1 active on unmapped P3 -> #PF at lane 1 with P2 100% unmodified!
+    # 4) Code-page SMC via inline vmaskmovps store: overwrites `mov eax, 1` with `mov eax, 2`!
+    # 5) Hardware DR0 watchpoint (write R/W=01 and read/write R/W=11) on lane 1 of inline vmaskmovps load & store!
+    p0, p1, p2, p3, smc_pg, wp_pg, ed_res = 0x510000, 0x511000, 0x512000, 0x513000, 0x514000, 0x515000, 0x516000
+    mask_l01 = struct.pack('<8I', 0x80000000, 0x80000000, 0, 0, 0, 0, 0, 0)
+    mask_l1  = struct.pack('<8I', 0, 0x80000000, 0, 0, 0, 0, 0, 0)
+    # SMC payload: lane 0 = b8 02 00 00, lane 1 = 00 c3 90 90 (`mov eax, 2; ret; nop; nop`)
+    smc_new  = bytes([0xb8, 0x02, 0x00, 0x00, 0x00, 0xc3, 0x90, 0x90]) + bytes(24)
+    ed_body = (
+        # (1) dst == mask faulting load (lane 0 at p3-4 mapped, lane 1 at p3 unmapped -> ymm0 unmodified at #PF!)
+        f'lea rax, [rip + after_dm]\nmov [{RESUME:#x}], rax\n'
+        f'vmovdqu ymm0, [{ed_res + 0x200:#x}]\n'
+        f'mov rdi, {p3 - 4:#x}\n'
+        f'g_dm: vmaskmovps ymm0, ymm0, [rdi]\n'
+        f'after_dm: vmovdqu [{ed_res + 0x00:#x}], ymm0\n'
+        # (2) Store lane 0 masked off on unmapped p0, lane 1 active on mapped p1 -> succeeds with 0 faults
+        f'lea rax, [rip + done]\nmov [{RESUME:#x}], rax\n'
+        f'vmovdqu ymm1, [{ed_res + 0x220:#x}]\n'
+        f'vmovdqu ymm2, [{ed_res + 0x240:#x}]\n'
+        f'mov rdi, {p1 - 4:#x}\n'
+        f'vmaskmovps [rdi], ymm1, ymm2\n'
+        # (3) Store lane 0 active on mapped p2, lane 1 active on unmapped p3 -> #PF at p3, p2-4 untouched
+        f'lea rax, [rip + after_stf]\nmov [{RESUME:#x}], rax\n'
+        f'vmovdqu ymm1, [{ed_res + 0x200:#x}]\n'
+        f'mov rdi, {p3 - 4:#x}\n'
+        f'g_stf: vmaskmovps [rdi], ymm1, ymm2\n'
+        f'after_stf: lea rax, [rip + done]\nmov [{RESUME:#x}], rax\n'
+        # (4) Same-page code SMC via inline vmaskmovps store
+        f'call smc_fn\nmov [{ed_res + 0x20:#x}], eax\n'
+        f'vmovdqu ymm1, [{ed_res + 0x200:#x}]\n'
+        f'vmovdqu ymm2, [{ed_res + 0x260:#x}]\n'
+        f'lea rdi, [rip + smc_fn]\n'
+        f'vmaskmovps [rdi], ymm1, ymm2\n'
+        f'call smc_fn\nmov [{ed_res + 0x24:#x}], eax\n'
+        # (5) Hardware DR0 watchpoint on lane 1 (wp_pg + 4): first write watchpoint (R/W=01, LEN=11), then R/W=11 on load
+        f'mov rax, {wp_pg + 4:#x}\nmov dr0, rax\n'
+        f'xor eax, eax\nmov dr6, rax\n'
+        f'mov rax, 0x000d0002\nmov dr7, rax\n'
+        f'lea rax, [rip + after_wp_st]\nmov [{RESUME:#x}], rax\n'
+        f'vmovdqu ymm1, [{ed_res + 0x200:#x}]\n'
+        f'vmovdqu ymm2, [{ed_res + 0x240:#x}]\n'
+        f'mov rdi, {wp_pg:#x}\n'
+        f'vmaskmovps [rdi], ymm1, ymm2\n'
+        f'after_wp_st: mov rax, dr6\nmov [{ed_res + 0x30:#x}], rax\n'
+        f'xor eax, eax\nmov dr6, rax\n'
+        f'mov rax, 0x000f0002\nmov dr7, rax\n'
+        f'lea rax, [rip + after_wp_ld]\nmov [{RESUME:#x}], rax\n'
+        f'vmaskmovps ymm0, ymm1, [rdi]\n'
+        f'after_wp_ld: mov rax, dr6\nmov [{ed_res + 0x38:#x}], rax\n'
+        f'xor eax, eax\nmov dr7, rax\n'
+        f'vmovdqu [{ed_res + 0x40:#x}], ymm0\n'
+        f'jmp ed_end\n'
+        f'.balign 32\nsmc_fn: .byte 0xb8, 0x01, 0x00, 0x00, 0x00, 0xc3, 0x90, 0x90\n'
+        f'ed_end: nop\n'
+    )
+    ed_init = bytearray(0x300)
+    ed_init[0x200:0x220] = mask_l01
+    ed_init[0x220:0x240] = mask_l1
+    ed_init[0x240:0x260] = pat
+    ed_init[0x260:0x280] = smc_new
+    p2_init = bytearray([0xaa] * 0x1000)
+    text, lab = harness(ed_body, 0)
+    text += (f'entry {CODE:#x} 1 set 2\nmemory {p0:#x} {bytes(0x2000).hex()}\nunmap {p0:#x}\n'
+             f'memory {p2:#x} {(bytes(p2_init) + bytes(0x1000)).hex()}\nunmap {p3:#x}\n'
+             f'memory {wp_pg:#x} {bytes(0x1000).hex()}\n'
+             f'memory {ed_res:#x} {ed_init.hex()}\n')
+    _, out, err = driver(a, text, a.out / 'maskmov' / 'inline-edges')
+    problems = stopped(out, err)
+    if out and not problems:
+        log = entries(out)
+        want_log = [
+            (14, 0, p3, CODE + lab['g_dm']),
+            (14, 2, p3, CODE + lab['g_stf']),
+            (1, 0, p3, CODE + lab['after_wp_st']),
+            (1, 0, p3, CODE + lab['after_wp_ld']),
+        ]
+        # Note: CR2 is unchanged by #DB so entries 2 & 3 keep CR2 == p3
+        if [(e[0], e[1], e[3]) for e in log] != [(w[0], w[1], w[3]) for w in want_log] or log[0][2] != p3 or log[1][2] != p3:
+            problems.append(f'log {log}, want {want_log}')
+        if mem(out, ed_res + 0x00, 32) != mask_l01:
+            problems.append(f'dst==mask corrupted on #PF: {mem(out, ed_res, 32).hex()}')
+        if mem(out, p1, 4) != pat[4:8]:
+            problems.append(f'partial store to p1 failed: {mem(out, p1, 4).hex()}')
+        if mem(out, p3 - 4, 4) != bytes([0xaa] * 4):
+            problems.append(f'faulting store modified p2: {mem(out, p3 - 4, 4).hex()}')
+        smc_vals = struct.unpack('<II', mem(out, ed_res + 0x20, 8))
+        if smc_vals != (1, 2):
+            problems.append(f'SMC values {smc_vals}, want (1, 2)')
+        dr6_st, dr6_ld = struct.unpack('<QQ', mem(out, ed_res + 0x30, 16))
+        if not (dr6_st & 1) or not (dr6_ld & 1):
+            problems.append(f'DR6 watchpoint bits not set: st={dr6_st:#x}, ld={dr6_ld:#x}')
+        if mem(out, ed_res + 0x40, 32) != pat[:8] + bytes(24):
+            problems.append(f'watchpoint load mismatch: {mem(out, ed_res + 0x40, 32).hex()}')
+    r.record('inline-edges', problems)
     report['maskmov'] = r.__dict__
     return r.failures
 

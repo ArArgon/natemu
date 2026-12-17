@@ -372,6 +372,23 @@ def only_inline_gather(old, new, answer_without):
     return None if only_probes(old, without) is None else 'differs without the inline gathers too'
 
 
+MASKMOV_ELEMENT = 0xC000_0003   # crates/abi code_object::MASKMOV_ELEMENT
+
+
+def has_inline_maskmov(reply) -> bool:
+    """The reply's object holds an inline masked move element site (guest_offset2 == MASKMOV_ELEMENT)."""
+    p = parse(reply)
+    return bool(p) and any(struct.unpack_from('<I', site, 8)[0] == MASKMOV_ELEMENT for site in p[4])
+
+
+def only_inline_maskmov(old, new, answer_without):
+    """Inline VMASKMOV/VPMASKMOV: bounded change when NEW holds MASKMOV_ELEMENT sites and --no-inline-maskmov matches OLD."""
+    if not has_inline_maskmov(new): return 'no inline maskmov in the new reply'
+    without = answer_without()
+    if without == old: return None
+    return None if only_probes(old, without) is None else 'differs without the inline maskmovs too'
+
+
 SVC_STRING = 0xd400_0001 | 6 << 5   # `svc #STRING` (fexc_hook.h FEXC_SVC_STRING; crates/host admission's SVC_STRING)
 
 
@@ -1008,7 +1025,7 @@ def main():
     stream = a.stream or record(a)
     old, new = serve(a.old), serve(a.fexc)
     old32 = serve(a.old32) if a.old32 else None
-    n = differ = n32 = v6_version = probes = movs = stos = stos_uncaught = gathers = strings = str_mmio = str_mmio_uncaught = inline_sys = inline_sys_uncaught = 0
+    n = differ = n32 = v6_version = probes = movs = stos = stos_uncaught = gathers = maskmovs = strings = str_mmio = str_mmio_uncaught = inline_sys = inline_sys_uncaught = 0
     same32 = moves32 = differ32 = uncaught = 0
     size32 = [0, 0]   # the 32-bit replies' code bytes, OLD32's and NEW's
     code_size = lambda r: (lambda p: len(p[3]) if p else 0)(parse(r))
@@ -1061,6 +1078,9 @@ def main():
             if ro != rn and b'--bulk\0' in args and only_inline_gather(ro, rn, lambda: answer(new, with_arg(rec, b'--no-inline-gather\0'))) is None:
                 gathers += 1
                 continue
+            if ro != rn and b'--bulk\0' in args and only_inline_maskmov(ro, rn, lambda: answer(new, with_arg(rec, b'--no-inline-maskmov\0'))) is None:
+                maskmovs += 1
+                continue
             if ro != rn and only_inline_string(ro, rn, lambda: answer(new, with_arg(rec, b'--string-svc\0'))) is None:
                 strings += 1
                 continue
@@ -1101,6 +1121,7 @@ def main():
           (f'; {movs} more differ only by bulk REP MOVS (only_bulk_movs, only_bulk_read)' if movs else '') +
           (f'; {stos} more differ only by 64B bulk REP STOS (only_bulk_stos, {stos_uncaught} uncaught mutations)' if stos else '') +
           (f'; {gathers} more differ only by inline gathers (only_inline_gather)' if gathers else '') +
+          (f'; {maskmovs} more differ only by inline masked moves (only_inline_maskmov)' if maskmovs else '') +
           (f'; {strings} more differ only by inline string compares (only_inline_string)' if strings else '') +
           (f'; {str_mmio} more differ only by StringCompletion MMIO tags (only_string_mmio, {str_mmio_uncaught} uncaught mutations)' if str_mmio else '') +
           (f'; {inline_sys} more differ only by inline RDTSCP/CR8/LDMXCSR (only_inline_sys, {inline_sys_uncaught} uncaught mutations)' if inline_sys else '') + (' (OLD is NEW: the self-check only)' if same else '') +

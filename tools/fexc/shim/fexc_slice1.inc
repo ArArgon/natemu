@@ -740,6 +740,17 @@ inline Verdict Classify(const DecodedInst& d, bool decoded) {
         v = Allow();
         v.avx = true;
       }
+      // Inline VMASKMOVPS/PD (2C..2F) and VPMASKMOVD/Q (8C/8E) under --bulk (64-bit or 32-bit, no 0x67, no segment
+      // override, no --no-inline-maskmov). fexc_bulk is evaluated last so non-maskmov compiles do not set FEXC_ARG_BULK.
+      if (x.map == 2 && x.pp == 1 &&
+          (d.FexcVexOp == 0x2C || d.FexcVexOp == 0x2D || d.FexcVexOp == 0x2E || d.FexcVexOp == 0x2F ||
+           d.FexcVexOp == 0x8C || d.FexcVexOp == 0x8E) &&
+          v.kind == SYSTEM && !v.ud && !v.gated && !(f & DecodeFlags::FLAG_ADDRESS_SIZE) &&
+          !(f & DecodeFlags::FLAG_SEGMENTS) && !(fexc_bits32 && fexc_null_segments) &&
+          !fexc_no_inline_maskmov && fexc_bulk) {
+        v = Allow();
+        v.avx = true;
+      }
     }
     break;
   }

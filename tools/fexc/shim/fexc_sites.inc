@@ -1162,6 +1162,84 @@ DEF_OP(FexcGatherLoad) {
   else ldr(Dst.S(), Addr, 0);
   (void)Bind(&Skip);
 }
+// Inline VMASKMOVPS/PD and VPMASKMOVD/Q load element (`FexcMaskLoad`, AVX128_VMASKMOVImpl under `--bulk`):
+//   umov w0|x0, vM.s|d[lane]; tbz w0|x0, #31|#63, +8; ldr s|d<out>, [xBase, #Offset]
+DEF_OP(FexcMaskLoad) {
+  const auto Op = IROp->C<IR::IROp_FexcMaskLoad>();
+  const auto Dst = GetVReg(Node), Mask = GetVReg(Op->Mask);
+  const auto Addr = GetReg(Op->Addr);
+  const bool Dbl = IROp->ElementSize == IR::OpSize::i64Bit;
+  ARMEmitter::ForwardLabel Skip;
+  if (Dbl) umov<ARMEmitter::SubRegSize::i64Bit>(TMP1, Mask, Op->Lane);
+  else umov<ARMEmitter::SubRegSize::i32Bit>(TMP1, Mask, Op->Lane);
+  (void)tbz(TMP1, Dbl ? 63 : 31, &Skip);
+  if (Dbl) ldr(Dst.D(), Addr, uint32_t(Op->Offset));
+  else ldr(Dst.S(), Addr, uint32_t(Op->Offset));
+  (void)Bind(&Skip);
+}
+// Inline VMASKMOVPS/PD and VPMASKMOVD/Q store (`FexcMaskStore`, AVX128_VMASKMOVImpl under `--bulk`):
+// 1. All-masked-off early exit with zero memory accesses.
+// 2. Single-branch watchpoint + 4 KiB page-cross / 4 GiB / 2^64 wrap preflight to FEXC_SITE_MASKMOV (brk #17).
+// 3. Per-lane conditional stores on the same 4 KiB page (all-or-nothing fault/MMIO/SMC precision).
+DEF_OP(FexcMaskStore) {
+  const auto Op = IROp->C<IR::IROp_FexcMaskStore>();
+  const auto Base = GetReg(Op->Addr).X();
+  const auto MaskLo = GetVReg(Op->MaskLo), DataLo = GetVReg(Op->DataLo);
+  const bool Is256 = IROp->Size == IR::OpSize::i256Bit;
+  const bool Dbl = IROp->ElementSize == IR::OpSize::i64Bit;
+  const uint32_t VecBytes = Is256 ? 32u : 16u;
+  const uint32_t Ew = Dbl ? 8u : 4u;
+  const uint32_t PerData = 16u / Ew;
+  const uint32_t N = VecBytes / Ew;
+  const auto MaskHi = Is256 ? GetVReg(Op->MaskHi) : MaskLo;
+  const auto DataHi = Is256 ? GetVReg(Op->DataHi) : DataLo;
+  ARMEmitter::ForwardLabel Done;
+
+  auto Mcomb = MaskLo;
+  if (Is256) {
+    orr(VTMP1.Q(), MaskLo.Q(), MaskHi.Q());
+    Mcomb = VTMP1;
+  }
+  if (Dbl) {
+    shrn(ARMEmitter::SubRegSize::i32Bit, VTMP1.D(), Mcomb.D(), 32);
+    fmov(ARMEmitter::Size::i64Bit, TMP1, VTMP1.D());
+    and_(ARMEmitter::Size::i64Bit, TMP1, TMP1, 0x8000'0000'8000'0000ULL);
+  } else {
+    shrn(ARMEmitter::SubRegSize::i16Bit, VTMP1.D(), Mcomb.D(), 16);
+    fmov(ARMEmitter::Size::i64Bit, TMP1, VTMP1.D());
+    and_(ARMEmitter::Size::i64Bit, TMP1, TMP1, 0x8000'8000'8000'8000ULL);
+  }
+  (void)cbz(ARMEmitter::Size::i64Bit, TMP1, &Done);
+
+  add(ARMEmitter::Size::i64Bit, TMP1, Base, VecBytes - 1);
+  eor(ARMEmitter::Size::i64Bit, TMP1, TMP1, Base);
+  and_(ARMEmitter::Size::i64Bit, TMP1, TMP1, 0x1000ULL);
+  ldrb(TMP2.W(), STATE, int32_t(FEXC_WATCH_ARMED));
+  orr(ARMEmitter::Size::i32Bit, TMP1, TMP1, TMP2);
+  cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, FexcStub(FEXC_SITE_MASKMOV, false));
+
+  for (uint32_t i = 0; i < N; ++i) {
+    const bool Hi = i >= PerData;
+    const uint32_t Lane = i % PerData;
+    const uint32_t Off = i * Ew;
+    const auto M = Hi ? MaskHi : MaskLo;
+    const auto D = Hi ? DataHi : DataLo;
+    ARMEmitter::ForwardLabel Skip;
+    if (Dbl) umov<ARMEmitter::SubRegSize::i64Bit>(TMP1, M, Lane);
+    else umov<ARMEmitter::SubRegSize::i32Bit>(TMP1, M, Lane);
+    (void)tbz(TMP1, Dbl ? 63 : 31, &Skip);
+    if (Lane == 0) {
+      if (Dbl) str(D.D(), Base, Off);
+      else str(D.S(), Base, Off);
+    } else {
+      dup(Dbl ? ARMEmitter::ScalarRegSize::i64Bit : ARMEmitter::ScalarRegSize::i32Bit, VTMP1, D, Lane);
+      if (Dbl) str(VTMP1.D(), Base, Off);
+      else str(VTMP1.S(), Base, Off);
+    }
+    (void)Bind(&Skip);
+  }
+  (void)Bind(&Done);
+}
 // DPPS's first add level, between VFAddV's two `faddp` (SDM DPPS: "Exceptions are determined separately for each add and
 // multiply operation, in the order of their execution"; the multiply has its own check op, PlaceFPChecks): the two sums'
 // exact-tiny test and their check. Nothing of the instruction is committed yet, so the state before it holds here too.
@@ -1728,6 +1806,14 @@ void Arm64JITCore::FexcRecordOp(const IR::IROp_Header* IROp, IR::Ref Node, uint3
     S.kind = FEXC_SITE_LOAD; S.width = Size; S.data_class = 1; S.data_reg[0] = GetVReg(Node).Idx();
     S.guest_offset2 = FEXC_GATHER_ELEMENT;
     break;
+  case IROps::OP_FEXCMASKLOAD:
+    S.kind = FEXC_SITE_LOAD; S.width = uint8_t(IR::OpSizeToSize(IROp->ElementSize)); S.data_class = 1; S.data_reg[0] = GetVReg(Node).Idx();
+    S.guest_offset2 = FEXC_MASKMOV_ELEMENT;
+    break;
+  case IROps::OP_FEXCMASKSTORE:
+    S.kind = FEXC_SITE_STORE; S.width = uint8_t(IR::OpSizeToSize(IROp->ElementSize)); S.intent = 1; S.data_class = 1;
+    S.guest_offset2 = FEXC_MASKMOV_ELEMENT;
+    break;
   case IROps::OP_ATOMICFETCHNEG: {
     if (!fexc_slice1) { S.kind = FEXC_SITE_OTHER; break; }   // FEX's CAS loop
     // FexcLockNeg: `ldr` (the read-modify-write load, recorded here) then `casal` (the atomic site, found below).
@@ -1834,6 +1920,22 @@ void Arm64JITCore::FexcRecordOp(const IR::IROp_Header* IROp, IR::Ref Node, uint3
     }
     return;
   }
+  // Inline masked store: emit all N conditional `str s|d` sites in native order (skipping `ldrb w1, [x28, #WATCH_ARMED]`).
+  if (IROp->Op == IROps::OP_FEXCMASKSTORE) {
+    for (uint32_t off = Begin; off < End; off += 4) {
+      uint32_t w;
+      std::memcpy(&w, CodeData.BlockBegin + off, 4);
+      const uint32_t rn = (w >> 5) & 31;
+      if (!FexcIsMemWord(w) || rn == 28 || rn == 31) continue;
+      FexcSiteInfo T = S;
+      T.native_offset = off; T.base_reg = uint8_t(rn); T.located = 1; T.index_reg = 0xff; T.extend = 0; T.shift = 0;
+      T.writeback = 0; T.writeback_delta = 0; T.data_class = 1; T.data_reg[0] = uint8_t(w & 31); T.data_reg[1] = 0;
+      const FexcAddr A = FexcDecodeAddr(w);
+      T.imm = A.imm_form ? A.imm : 0;
+      fexc_sites.push_back(T);
+    }
+    return;
+  }
   // M2 task 4 (fexc_hook.h): the store of a FISTP m64 that stores its block's FILD m64's integer.
   if (S.kind == FEXC_SITE_STORE && S.width == 8 && S.data_class == 0 && fexc_x87_int_pair.count(FexcGuestBase(Entry) + FexcGuest)) S.guest_offset2 = FEXC_X87_INT64;
   FexcX87SiteCheck();
@@ -1860,7 +1962,7 @@ void Arm64JITCore::FexcRecordOp(const IR::IROp_Header* IROp, IR::Ref Node, uint3
 // ---------------------------------------------------------------------------------------------
 namespace {
 constexpr bool FexcCanonical(uint64_t A) { return uint64_t(int64_t(A << 16) >> 16) == A; }
-constexpr uint32_t FexcBrkGuard = 1, FexcBrkSplit = 2, FexcBrkDivide = 3, FexcBrkAlign = 4, FexcBrkSimd = 5, FexcBrkX87 = 7, FexcBrkPending = 8, FexcBrkDenorm = 9, FexcBrkStack = 10, FexcBrkFldcw = 11, FexcBrkX87Tag = 12, FexcBrkX87Guess = 13, FexcBrkSegment = 14, FexcBrkLdmxcsr = 15, FexcBrkCr8 = 16;   // brk immediates (the runtime keys on the PC); 1: branch target (6 is the resident's stop word)
+constexpr uint32_t FexcBrkGuard = 1, FexcBrkSplit = 2, FexcBrkDivide = 3, FexcBrkAlign = 4, FexcBrkSimd = 5, FexcBrkX87 = 7, FexcBrkPending = 8, FexcBrkDenorm = 9, FexcBrkStack = 10, FexcBrkFldcw = 11, FexcBrkX87Tag = 12, FexcBrkX87Guess = 13, FexcBrkSegment = 14, FexcBrkLdmxcsr = 15, FexcBrkCr8 = 16, FexcBrkMaskmov = 17;   // brk immediates (the runtime keys on the PC); 1: branch target (6 is the resident's stop word)
 } // namespace
 
 // A new guard/split site for the current guest instruction, recorded like an access site at this point (width, intent,
@@ -1885,7 +1987,7 @@ ARMEmitter::ForwardLabel* Arm64JITCore::FexcStub(uint8_t Kind, bool Link) {
   S.access_native_offset = FEXC_NONE32;
   S.ir_op = Kind == FEXC_SITE_SEGMENT ? "segment" : Kind == FEXC_SITE_SPLIT ? "split" : Kind == FEXC_SITE_DIVIDE ? "divide" : Kind == FEXC_SITE_ALIGN ? "align" :
             Kind == FEXC_SITE_SIMD ? "simd" : Kind == FEXC_SITE_X87 ? "x87" : Kind == FEXC_SITE_PENDING ? "pending" : Kind == FEXC_SITE_DENORM ? "denorm" : Kind == FEXC_SITE_STACK ? "stack" : Kind == FEXC_SITE_FLDCW ? "fldcw" : Kind == FEXC_SITE_X87TAG ? "x87tag" : Kind == FEXC_SITE_X87GUESS ? "x87guess" :
-            Kind == FEXC_SITE_LDMXCSR ? "ldmxcsr" : Kind == FEXC_SITE_CR8 ? "cr8" : "guard";
+            Kind == FEXC_SITE_LDMXCSR ? "ldmxcsr" : Kind == FEXC_SITE_CR8 ? "cr8" : Kind == FEXC_SITE_MASKMOV ? "maskmov" : "guard";
   const size_t Index = fexc_sites.size();
   FexcX87SiteCheck();
   fexc_sites.push_back(S);
@@ -2153,7 +2255,7 @@ void Arm64JITCore::FexcEmitStubs() {
     const uint8_t K = fexc_sites[Index].kind;
     brk(K == FEXC_SITE_SEGMENT ? FexcBrkSegment : K == FEXC_SITE_X87GUESS ? FexcBrkX87Guess : K == FEXC_SITE_X87TAG ? FexcBrkX87Tag : K == FEXC_SITE_FLDCW ? FexcBrkFldcw : K == FEXC_SITE_STACK ? FexcBrkStack : K == FEXC_SITE_SPLIT ? FexcBrkSplit : K == FEXC_SITE_DIVIDE ? FexcBrkDivide : K == FEXC_SITE_ALIGN ? FexcBrkAlign :
         K == FEXC_SITE_SIMD ? FexcBrkSimd : K == FEXC_SITE_X87 ? FexcBrkX87 : K == FEXC_SITE_PENDING ? FexcBrkPending : K == FEXC_SITE_DENORM ? FexcBrkDenorm :
-        K == FEXC_SITE_LDMXCSR ? FexcBrkLdmxcsr : K == FEXC_SITE_CR8 ? FexcBrkCr8 : FexcBrkGuard);
+        K == FEXC_SITE_LDMXCSR ? FexcBrkLdmxcsr : K == FEXC_SITE_CR8 ? FexcBrkCr8 : K == FEXC_SITE_MASKMOV ? FexcBrkMaskmov : FexcBrkGuard);
   }
 }
 

@@ -179,3 +179,6 @@ argv = ["env", "FEXC={fexc}", "python3", "-B", "-m", "unittest", "--durations", 
 argv = ["env", "FEXC={fexc}", "python3", "-B", "-m", "unittest", "--durations", "0", "tools.fexc.test_slice1.ApproxSdm"]
 [suite.cases."fexc-slice1-gather-inline"]
 argv = ["env", "FEXC={fexc}", "python3", "-B", "-m", "unittest", "--durations", "0", "tools.fexc.test_slice1.GatherInline"]
+
+[suite.cases."fexc-slice1-maskmov"]
+argv = ["env", "FEXC={fexc}", "python3", "-B", "-m", "unittest", "--durations", "0", "tools.fexc.test_slice1.Slice1InlineMaskmov"]

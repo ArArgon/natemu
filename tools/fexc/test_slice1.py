@@ -3222,5 +3222,86 @@ class GatherInline(unittest.TestCase):
 
 
 
+
+MASKMOV_ELEMENT = 0xC000_0003
+
+
+class Slice1InlineMaskmov(unittest.TestCase):
+    """Inline VMASKMOVPS/PD (2C..2F) and VPMASKMOVD/Q (8C/8E) under --bulk."""
+
+    def words(self, d):
+        with tempfile.TemporaryDirectory() as t:
+            return check_sites.disassemble(bytes.fromhex(d['code']['hex']), d['code']['layout']['code_region_end'],
+                                           Path(t), [(r['offset'], r['size']) for r in d['code']['relocations'] if r['size']])
+
+    def test_all_forms_inline_64_and_32(self):
+        forms = [
+            ('vmaskmovps', 4, False), ('vmaskmovpd', 8, False),
+            ('vmaskmovps', 4, True), ('vmaskmovpd', 8, True),
+            ('vpmaskmovd', 4, False), ('vpmaskmovq', 8, False),
+            ('vpmaskmovd', 4, True), ('vpmaskmovq', 8, True),
+        ]
+        for bits32 in (False, True):
+            extra = ('--bitness', '32', '--bulk') if bits32 else ('--bulk',)
+            rip = 0x8048000 if bits32 else RIP
+            mem = '[edi]' if bits32 else '[rdi]'
+            for mn, ew, store in forms:
+                for L, reg in ((0, 'xmm'), (1, 'ymm')):
+                    n = (16 << L) // ew
+                    text = f'{mn} {mem}, {reg}1, {reg}0' if store else f'{mn} {reg}0, {reg}1, {mem}'
+                    with self.subTest((bits32, mn, L, store)):
+                        code = x86_asm((['.code32'] if bits32 else []) + [text])
+                        d, rc = run(code, rip, *extra)
+                        self.assertEqual((rc, d['status'], d['guest']['instructions_translated']), (0, 'ok', 1), d.get('guest'))
+                        elems = [s for s in d['sites'] if s['guest_offset2'] == MASKMOV_ELEMENT]
+                        stubs = [s for s in d['sites'] if s['kind'] == 'maskmov']
+                        self.assertEqual(len(elems), n)
+                        self.assertEqual(len(stubs), 1 if store else 0)
+                        want_kind = 'store' if store else 'load'
+                        self.assertEqual([(s['kind'], s['width'], s['data_class'], s['imm']) for s in elems],
+                                         [(want_kind, ew, 'fpr', i * ew) for i in range(n)])
+                        if store:
+                            dis = self.words(d)
+                            self.assertEqual(dis[stubs[0]['native_offset']], 'brk #0x11')
+
+    def test_cuts_and_ud_preserved(self):
+        ld = x86_asm(['vmaskmovps ymm0, ymm1, [rdi]'])
+        st = x86_asm(['vmaskmovps [rdi], ymm1, ymm0'])
+        for name, h, extra in [
+            ('load no --bulk', ld, ()),
+            ('store no --bulk', st, ()),
+            ('load --no-inline-maskmov', ld, ('--bulk', '--no-inline-maskmov')),
+            ('store --no-inline-maskmov', st, ('--bulk', '--no-inline-maskmov')),
+            ('0x67', '67' + st, ('--bulk',)),
+            ('fs', '64' + st, ('--bulk',)),
+            ('gs', '65' + st, ('--bulk',)),
+            ('maskmovdqu', x86_asm(['maskmovdqu xmm0, xmm1']), ('--bulk',)),
+            ('vmaskmovdqu', x86_asm(['vmaskmovdqu xmm0, xmm1']), ('--bulk',)),
+            ('maskmovq', x86_asm(['maskmovq mm0, mm1']), ('--bulk',)),
+        ]:
+            with self.subTest(name):
+                d, rc = run(PRE + h + PRE, RIP, *extra)
+                g = d['guest']
+                self.assertEqual((rc, g['instructions_translated'], g['end']['reason']), (0, 2, 'system_instruction'), (name, g['end']))
+                self.assertFalse([s for s in d['sites'] if s['guest_offset2'] == MASKMOV_ELEMENT], name)
+        # AVX gating and 32-bit null DS stay cut.
+        d, _ = run(st + PRE, RIP, '--bulk', '--avx-gated')
+        self.assertEqual((d['guest']['instructions_translated'], d['guest']['end'].get('cut_gated', False)), (0, True))
+        # In 64-bit mode DS (0x3e) is ignored (inline); in 32-bit mode it sets FLAG_SEGMENTS (cut).
+        d, rc = run(PRE + '3e' + st + PRE, RIP, '--bulk')
+        self.assertEqual((rc, d['guest']['instructions_translated']), (0, 5))
+        d, rc = run('01d83e' + st + '01d8', 0x2000, '--bitness', '32', '--bulk')
+        self.assertEqual((rc, d['guest']['instructions_translated'], d['guest']['end']['reason']), (0, 1, 'system_instruction'))
+        d, _ = run(st + '01d8', 0x2000, '--bitness', '32', '--bulk', '--ds-null')
+        self.assertEqual((d['guest']['instructions_translated'], d['guest']['end']['reason'], d['guest']['end'].get('cut_gated', False)),
+                         (0, 'system_instruction', False), d['guest']['end'])
+        self.assertIn('masked move', d['guest']['end']['detail'])
+        # #UD encodings: W=1 on 2C..2F, mod=3 register operand, LOCK/66 before VEX.
+        for h in ('c4e2f12c07', 'c4e2f52e07', 'c4e2712cc0', 'c4e2758ec0'):
+            d, _ = run(h + PRE, RIP, '--bulk')
+            e = d['guest']['end']
+            self.assertEqual((d['guest']['instructions_translated'], e['reason'], e.get('cut_ud', False)), (0, 'system_instruction', True), (h, e))
+
+
 if __name__ == '__main__':
     unittest.main()

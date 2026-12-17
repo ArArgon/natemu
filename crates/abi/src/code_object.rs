@@ -46,7 +46,7 @@ pub const NO_REG: u8 = 0xff;
 pub mod kind {
     /// A check stub's site (its native offset is the stub's first word): the kinds admission takes as stubs.
     pub const fn is_stub_kind(k: u8) -> bool {
-        matches!(k, SEGMENT | GUARD | SPLIT | DIVIDE | ALIGN | SIMD | X87 | PENDING | DENORM | STACK | FLDCW | X87TAG | X87GUESS | LDMXCSR | CR8)
+        matches!(k, SEGMENT | GUARD | SPLIT | DIVIDE | ALIGN | SIMD | X87 | PENDING | DENORM | STACK | FLDCW | X87TAG | X87GUESS | LDMXCSR | CR8 | MASKMOV)
     }
     pub const LOAD: u8 = 0;
     pub const STORE: u8 = 1;
@@ -115,6 +115,8 @@ pub mod kind {
     pub const LDMXCSR: u8 = 26;
     /// Inline MOV CR8, r64 fallback (`brk #16`, value >= 16 or lowering TPR with IRR pending): steps the instruction.
     pub const CR8: u8 = 27;
+    /// Inline VMASKMOVPS/PD or VPMASKMOVD/Q store fallback (`brk #17`, 4 KiB page crossing or watchpoint armed): steps the instruction.
+    pub const MASKMOV: u8 = 28;
 }
 /// [`Site::segment`] of an access through FS or GS in a 32-bit object (the x86 segment register numbers); 64-bit objects
 /// have only [`SEG_DS`] and [`SEG_SS`].
@@ -134,6 +136,14 @@ pub const GATHER_ELEMENT: u32 = 0xC000_0002;
 /// Whether `site` is an element load of an inline gather ([`GATHER_ELEMENT`]).
 pub fn gather_element(site: &Site) -> bool {
     site.guest_offset2 == GATHER_ELEMENT && site.kind == kind::LOAD
+}
+/// In the `guest_offset2` slot of a 4- or 8-byte FPR load or store site: one element of an inline `VMASKMOVPS/PD` or
+/// `VPMASKMOVD/Q` inside a `--bulk` object (`FexcMaskLoad` / `FexcMaskStore`). A guest fault or non-RAM page runs the
+/// instruction alone through `system::MASKMOV`. No [`Completion`] has these top bits.
+pub const MASKMOV_ELEMENT: u32 = 0xC000_0003;
+/// Whether `site` is an element load or store of an inline masked move ([`MASKMOV_ELEMENT`]).
+pub fn maskmov_element(site: &Site) -> bool {
+    site.guest_offset2 == MASKMOV_ELEMENT && matches!(site.kind, kind::LOAD | kind::STORE)
 }
 /// An [`kind::X87MAP`] record: x87 register r (its number) is the low 64 bits of host register v`reg[r]` (`NO_REG`: as the
 /// guest-state page holds it), TOP is `top` and the abridged tag byte `tags`. Numbers, not changes: applying it again
@@ -896,6 +906,23 @@ mod tests {
     fn encode(out: &mut Vec<u8>, dn: i64, dg: i64) {
         let (b, n) = pc_delta_bytes(dn, dg);
         out.extend(&b[..n]);
+    }
+
+    #[test]
+    fn maskmov_element_and_stub_kind() {
+        assert!(kind::is_stub_kind(kind::MASKMOV));
+        assert_eq!(kind::MASKMOV, 28);
+        let mut s = unsafe { std::mem::zeroed::<Site>() };
+        s.guest_offset2 = MASKMOV_ELEMENT;
+        assert!(completion(&s).is_none());
+        assert!(string_completion(&s).is_none());
+        s.kind = kind::LOAD;
+        assert!(maskmov_element(&s));
+        assert!(!gather_element(&s));
+        s.kind = kind::STORE;
+        assert!(maskmov_element(&s));
+        s.kind = kind::PUSH;
+        assert!(!maskmov_element(&s));
     }
 
     #[test]

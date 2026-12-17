@@ -52,10 +52,11 @@ RMW_DST = {'add', 'adc', 'sub', 'sbb', 'and', 'or', 'xor', 'inc', 'dec', 'neg', 
 LOAD_DST = {'cmp', 'test', 'bt'}
 LOAD_ONLY_1OP = {'mul', 'imul', 'div', 'idiv'}
 WORD_REGS = {'ax', 'cx', 'dx', 'bx', 'sp', 'bp', 'si', 'di'} | {f'r{i}w' for i in range(8, 16)}
-STUBS = ('guard', 'split', 'divide', 'align', 'stack', 'fldcw', 'x87tag', 'x87guess', 'segment', 'ldmxcsr', 'cr8')   # slice1 check stubs (brk words after the body), not accesses: verify_precision.py checks them
+STUBS = ('guard', 'split', 'divide', 'align', 'stack', 'fldcw', 'x87tag', 'x87guess', 'segment', 'ldmxcsr', 'cr8', 'maskmov')   # slice1 check stubs (brk words after the body), not accesses: verify_precision.py checks them
 
 
-GATHER = re.compile(r'v(?:p)?gather(d|q)(d|q|ps|pd)')   # (index size, element: d/ps 4 bytes, q/pd 8)
+GATHER = re.compile(r'v(?:p)?gather(d|q)(d|q|ps|pd)')
+MASKMOV = re.compile(r'v(?:p)?maskmov(ps|pd|d|q)')   # (index size, element: d/ps 4 bytes, q/pd 8)
 STRING = re.compile(r'(?:(?:rep|repe|repne)\s+)?(movs|stos|lods|scas|cmps)([bwdq]?)\b(.*)')
 # I2: one element's accesses (movs: [RSI] then [RDI]; cmps: [RDI] then [RSI]).
 STRING_ACCESSES = {'movs': ['load', 'store'], 'stos': ['store'], 'lods': ['load'], 'scas': ['load'], 'cmps': ['load', 'load']}
@@ -106,6 +107,11 @@ def expected(asm):
     if (g := GATHER.fullmatch(mn)):
         ew, iw = (8 if g[2] in ('q', 'pd') else 4), (8 if g[1] == 'q' else 4)
         return [('load', ew)] * ((32 if 'ymm' in rest else 16) // max(ew, iw))
+    if (mm := MASKMOV.fullmatch(mn)):
+        ew = 8 if mm[1] in ('pd', 'q') else 4
+        n = (32 if 'ymm' in rest else 16) // ew
+        first_op = rest.split(',', 1)[0]
+        return [('store' if '[' in first_op else 'load', ew)] * n
     ops = [o.strip() for o in rest.split(',')] if rest else []
     mem = [i for i, o in enumerate(ops) if '[' in o]
     ptr = lambda o: dict(WIDTH, xmmword=16, ymmword=32)[o.split(' ptr')[0].split()[-1]]
@@ -453,7 +459,7 @@ def check_program(p, tmp):
     if o['code'] != code or o['spill'] != d['code']['layout']['spill_bytes'] or len(o['sites']) != len(sites) or o['rip'] != int(p['rip'], 16):
         problems.append(('ERROR', 'object header/code disagrees with the JSON'))
     kinds = ['load', 'store', 'load_pair', 'store_pair', 'push', 'pop', 'guard', 'split', 'push_pair', 'pop_pair', 'other', 'divide', 'swap', 'atomic', 'align',
-             'simd', 'x87', 'pending', 'fma', 'denorm', 'stack', 'fldcw', 'x87tag', 'x87guess', 'x87map', 'segment', 'ldmxcsr', 'cr8']
+             'simd', 'x87', 'pending', 'fma', 'denorm', 'stack', 'fldcw', 'x87tag', 'x87guess', 'x87map', 'segment', 'ldmxcsr', 'cr8', 'maskmov']
     for rec, s in zip(o['sites'], sites):
         if (rec[0], rec[1], kinds[rec[5]], rec[6]) != (s['native_offset'], s['guest_offset'], s['kind'], s['width']):
             problems.append(('ERROR', f'object site {rec[:4]} disagrees with JSON {s["native_offset"]}'))

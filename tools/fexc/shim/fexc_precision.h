@@ -30,6 +30,7 @@ constexpr bool GuestMemOpCase(FEXCore::IR::IROps Op) {
   // access no value is coalesced into a static register across it, and the incoming flags stay live there.
   case OP_FEXCREPSTOS: case OP_FEXCREPMOVS: return true;   // (bulk REP plan: REP MOVS too, and RSI's static register)
   case OP_FEXCGATHERLOAD: return true;   // gather plan: an inline gather's element load (a site)
+  case OP_FEXCMASKLOAD: case OP_FEXCMASKSTORE: return true;   // inline masked move element load/store sites
   // LOCK read-modify-writes (I3)
   case OP_ATOMICFETCHADD: case OP_ATOMICFETCHSUB: case OP_ATOMICFETCHAND: case OP_ATOMICFETCHCLR: case OP_ATOMICFETCHOR:
   case OP_ATOMICFETCHXOR: case OP_ATOMICFETCHNEG: case OP_CAS: case OP_CASPAIR: return true;
@@ -46,6 +47,7 @@ constexpr bool LoadsIntoCase(FEXCore::IR::IROps Op) {
   case OP_LOADMEM: case OP_LOADMEMTSO: case OP_ATOMICSWAP: case OP_ATOMICFETCHADD: case OP_ATOMICFETCHSUB: case OP_ATOMICFETCHAND:
   case OP_ATOMICFETCHCLR: case OP_ATOMICFETCHOR: case OP_ATOMICFETCHXOR: return true;
   case OP_FEXCGATHERLOAD: return true;   // (gather plan: its `ldr s|d`)
+  case OP_FEXCMASKLOAD: return true;     // (inline masked load: its `ldr s|d`)
   default: return false;
   }
 }
@@ -520,7 +522,7 @@ inline bool Commits(FEXCore::IR::IROps Op) {
   case OP_ADDWITHFLAGS: case OP_ADDNZCV: case OP_SETSMALLNZV: case OP_CARRYINVERT: case OP_AXFLAG: case OP_RMIFNZCV: case OP_CONDADDNZCV:
   case OP_CONDSUBNZCV: case OP_ADCWITHFLAGS: case OP_ADCZEROWITHFLAGS: case OP_SBBWITHFLAGS: case OP_ADCNZCV: case OP_SBBNZCV:
   case OP_SUBWITHFLAGS: case OP_CMPPAIRZ: case OP_SUBNZCV: case OP_ANDWITHFLAGS: case OP_TESTNZ: case OP_TESTZ: case OP_SHIFTFLAGS:
-  case OP_ROTATEFLAGS: case OP_FEXCFLUSH: case OP_FEXCSEGMENTBASE: case OP_FEXCGATHERLOAD: return false;   // (the operand check of a limited FS or GS: a fault point, no effect)
+  case OP_ROTATEFLAGS: case OP_FEXCFLUSH: case OP_FEXCSEGMENTBASE: case OP_FEXCGATHERLOAD: case OP_FEXCMASKLOAD: return false;   // (the operand check of a limited FS or GS: a fault point, no effect)
   default: return HasSideEffects(Op);
   }
 }
@@ -1224,7 +1226,7 @@ inline bool KeepsStaticFPRs(FEXCore::IR::IROps Op) {
   case OP_ADCNZCV: case OP_SBBNZCV: case OP_SUBWITHFLAGS: case OP_CMPPAIRZ: case OP_SUBNZCV: case OP_ANDWITHFLAGS: case OP_TESTNZ:
   case OP_TESTZ: case OP_SHIFTFLAGS: case OP_ROTATEFLAGS: case OP_FCMP: case OP_FEXCSIMDCHECK: case OP_FEXCX87CHECK:
   case OP_FEXCSIMDCHECKDE: case OP_FEXCX87CHECKDE: case OP_FEXCKEEP: case OP_FEXCFLUSH: case OP_FEXCMXCSR: case OP_FEXCREPSTOS: case OP_FEXCREPMOVS: case OP_FEXCX87SVC:
-  case OP_FEXCFMACHECK: case OP_FEXCGATHERLOAD: case OP_FEXCLDMXCSR: case OP_FEXCCR8WRITE:
+  case OP_FEXCFMACHECK: case OP_FEXCGATHERLOAD: case OP_FEXCMASKLOAD: case OP_FEXCMASKSTORE: case OP_FEXCLDMXCSR: case OP_FEXCCR8WRITE:
     return true;
   default: return false;
   }
