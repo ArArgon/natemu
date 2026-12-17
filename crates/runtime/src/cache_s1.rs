@@ -41,6 +41,18 @@ pub fn claim_slot(slots: &[AtomicU64], context: u64) -> usize {
     0
 }
 
+/// D10: read-only lookup of `context`'s already-claimed VM-wide dispatcher slot (1 and up) in `slots` without
+/// attempting to claim a free slot (`0` when `context` holds no slot). Used once `slots_full != 0` so contexts
+/// that already own a slot keep binding it instead of falling back to `DISPATCH_MISS`.
+pub fn find_slot(slots: &[AtomicU64], context: u64) -> usize {
+    for (k, slot) in slots.iter().enumerate().skip(1) {
+        if slot.load(Ordering::SeqCst) == context {
+            return k;
+        }
+    }
+    0
+}
+
 /// Result of resolving a candidate block's mapping in `find_executable` / `execute_match`.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

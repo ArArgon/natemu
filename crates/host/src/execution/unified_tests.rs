@@ -47,6 +47,26 @@ fn d10_exhaustion_gives_no_slot_and_a_reclamation_frees_them() {
     assert_eq!(s1::claim_slot(&table, 9999), 1);
 }
 
+/// D10: once slots are full, `find_slot` returns existing contexts' slots read-only and `0` for unslotted contexts
+/// without ever claiming an empty slot.
+#[test]
+fn d10_find_slot_returns_existing_slot_when_full_and_zero_for_extra() {
+    let table = slots();
+    // Before filling: `find_slot` must never claim an empty slot.
+    assert_eq!(s1::find_slot(&table, 42), 0);
+    assert_eq!(table[1].load(SeqCst), cache::NO_CONTEXT);
+
+    for c in 0..cache::DISPATCH_SLOTS as u64 - 1 {
+        assert_eq!(s1::claim_slot(&table, c), c as usize + 1);
+    }
+    let extra = 99_999u64;
+    assert_eq!(s1::claim_slot(&table, extra), 0);
+    for c in [0u64, 5, 63, cache::DISPATCH_SLOTS as u64 - 2] {
+        assert_eq!(s1::find_slot(&table, c), c as usize + 1);
+    }
+    assert_eq!(s1::find_slot(&table, extra), 0);
+}
+
 /// Piece L: a model of the resident's linear index over an L1 of `(tag, block, large)` entries by `(table, slot)`.
 struct Lin {
     arena: Vec<cache::L1FrameItem>,

@@ -6953,27 +6953,63 @@ fn fetched(
         cut,
     }))
 }
-/// Appends guest RAM's `length` bytes at `gpa` to `out` (false: not all RAM), as `GuestRam::copy_out` reads them (volatile
-/// loads: other vCPUs may write them) but eight at a time where aligned (perf chunk 7: its byte loop and the zeroed buffer
-/// were about 0.4 us a request).
+/// Appends guest RAM's `length` bytes at `gpa` to `out` (false: not all RAM), reading naturally aligned 8-byte
+/// words with volatile loads so concurrent aligned 32-bit/64-bit cross-modifying code stores (e.g. x86 `xchgl` ->
+/// ARM64 `SWPAL`) are never torn into mixed old/new bytes across unaligned prefix/suffix instruction fetches.
 fn copy_out(ram: &GuestRam, gpa: u64, length: u64, out: &mut Vec<u8>) -> bool {
     let Some(p) = ram.range(gpa, length) else {
         return false;
     };
+    if length == 0 {
+        return true;
+    }
     let n = length as usize;
-    let head = (p as usize).wrapping_neg() % 8;
-    let words = n.saturating_sub(head) / 8;
     out.reserve(n);
-    // SAFETY: `range` gives `n` bytes of the RAM's mapping at `p`, word-aligned from `p + head`.
-    unsafe {
-        let byte = |i: usize| std::ptr::read_volatile(p.add(i));
-        out.extend((0..head.min(n)).map(byte));
-        for w in 0..words {
-            out.extend_from_slice(
-                &std::ptr::read_volatile(p.add(head + 8 * w).cast::<u64>()).to_ne_bytes(),
-            );
+    let end = gpa + length;
+    let mut pos = gpa;
+    while pos < end {
+        let w_gpa = pos & !7;
+        let start_in_w = (pos - w_gpa) as usize;
+        let take = (w_gpa.checked_add(8).map_or(end, |w_end| w_end.min(end)) - pos) as usize;
+        if let Some(wp) = ram.range(w_gpa, 8)
+            && (wp as usize) % 8 == 0
+        {
+            if start_in_w == 0 && take == 8 {
+                let full_words = ((end - pos) / 8) as usize;
+                // SAFETY: `ram.range(gpa, length)` covers `[pos, pos + 8 * full_words)`, and `wp` is 8-byte aligned.
+                unsafe {
+                    for w in 0..full_words {
+                        out.extend_from_slice(
+                            &std::ptr::read_volatile(wp.add(8 * w).cast::<u64>()).to_ne_bytes(),
+                        );
+                    }
+                }
+                pos += (full_words as u64) * 8;
+                continue;
+            }
+            // SAFETY: `ram.range(w_gpa, 8)` guarantees 8 valid bytes at 8-byte-aligned `wp`.
+            let word = unsafe { std::ptr::read_volatile(wp.cast::<u64>()) };
+            out.extend_from_slice(&word.to_ne_bytes()[start_in_w..start_in_w + take]);
+            pos += take as u64;
+        } else {
+            // Sub-8-byte edge straddling end-of-RAM outside an 8-byte boundary: prefer aligned u32, else u8.
+            let w4_gpa = pos & !3;
+            let start_in_w4 = (pos - w4_gpa) as usize;
+            let take4 = (w4_gpa.checked_add(4).map_or(end, |w_end| w_end.min(end)) - pos) as usize;
+            if let Some(wp4) = ram.range(w4_gpa, 4)
+                && (wp4 as usize) % 4 == 0
+            {
+                // SAFETY: `ram.range(w4_gpa, 4)` guarantees 4 valid bytes at 4-byte-aligned `wp4`.
+                let word4 = unsafe { std::ptr::read_volatile(wp4.cast::<u32>()) };
+                out.extend_from_slice(&word4.to_ne_bytes()[start_in_w4..start_in_w4 + take4]);
+                pos += take4 as u64;
+            } else {
+                let off = (pos - gpa) as usize;
+                // SAFETY: `ram.range(gpa, length)` guarantees `[pos, pos + 1)` is valid.
+                out.push(unsafe { std::ptr::read_volatile(p.add(off)) });
+                pos += 1;
+            }
         }
-        out.extend((head.min(n) + 8 * words..n).map(byte));
     }
     true
 }
@@ -15249,6 +15285,64 @@ mod tests {
             assert_eq!(words[1..], bytes[..]);
         }
         assert!(!copy_out(&ram, (2 << 20) - 4, 8, &mut vec![]));
+        // Exact end-of-RAM edge reads (0-byte, 1..=7-byte suffix at RAM end).
+        for n in 0..=8u64 {
+            let mut w = Vec::new();
+            assert!(copy_out(&ram, (2 << 20) - n, n, &mut w) && w.len() == n as usize);
+        }
+    }
+
+    #[test]
+    fn copy_out_never_tears_aligned_words_under_concurrent_writes() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+
+        let memory = Memory::with_size(2 << 20).unwrap();
+        let ram = unsafe { GuestRam::new(0, 2 << 20, memory.0 as u64) };
+        // Exercise an unaligned-to-8 prefix (`gpa = 0x7004`, 4 mod 8 — exact alignment of cross-modifying `xchgl`)
+        // followed immediately by an 8-byte aligned word (`gpa = 0x7008`).
+        let a32: u32 = 0x0102_0304;
+        let b32: u32 = 0xfefd_fcfb;
+        let a64: u64 = 0x1122_3344_5566_7788;
+        let b64: u64 = 0xeedd_ccbb_aa99_8877;
+        assert!(ram.copy_in(0x7004, &a32.to_ne_bytes()));
+        assert!(ram.copy_in(0x7008, &a64.to_ne_bytes()));
+
+        let p32 = ram.range(0x7004, 4).unwrap() as usize;
+        let p64 = ram.range(0x7008, 8).unwrap() as usize;
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let writer = s.spawn(|| {
+                // SAFETY: `p32` and `p64` point into live, naturally aligned guest RAM for the scope's duration.
+                let w32 = unsafe { &*(p32 as *const AtomicU32) };
+                let w64 = unsafe { &*(p64 as *const AtomicU64) };
+                let mut flip = false;
+                while !stop.load(Relaxed) {
+                    flip = !flip;
+                    w32.store(if flip { b32 } else { a32 }, Relaxed);
+                    w64.store(if flip { b64 } else { a64 }, Relaxed);
+                }
+            });
+            let mut buf = Vec::with_capacity(16);
+            for _ in 0..200_000 {
+                // 12 bytes starting at 4 mod 8: 4-byte unaligned-to-8 prefix + 8-byte aligned word.
+                buf.clear();
+                assert!(copy_out(&ram, 0x7004, 12, &mut buf));
+                let got32 = u32::from_ne_bytes(buf[0..4].try_into().unwrap());
+                let got64 = u64::from_ne_bytes(buf[4..12].try_into().unwrap());
+                assert!(got32 == a32 || got32 == b32, "torn u32 at 4 mod 8: {got32:#010x}");
+                assert!(got64 == a64 || got64 == b64, "torn u64 at 0 mod 8: {got64:#018x}");
+                // Sub-word 3-byte read inside the 4 mod 8 word (`0x7005..0x7008`).
+                buf.clear();
+                assert!(copy_out(&ram, 0x7005, 3, &mut buf));
+                assert!(
+                    buf[..] == a32.to_ne_bytes()[1..4] || buf[..] == b32.to_ne_bytes()[1..4],
+                    "torn sub-word at 5 mod 8: {:02x?}",
+                    buf
+                );
+            }
+            stop.store(true, Relaxed);
+            writer.join().unwrap();
+        });
     }
 
     #[test]

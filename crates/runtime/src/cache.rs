@@ -1304,7 +1304,13 @@ fn vm_slot(context: u64) -> usize {
 /// blocks exit to the miss) names `t`.
 fn bind_slot(t: usize, context: u64) {
     // D10: the slot's number is the VM's ([`vm_slot`]); which table it names here is this vCPU's.
-    let k = if control().slots_full != 0 { 0 } else { vm_slot(context) };
+    // Once `slots_full != 0`, still look up contexts that already own a VM slot (read-only) rather than
+    // falling back to `DISPATCH_MISS`, which would disagree with peers holding that slot.
+    let k = if control().slots_full != 0 {
+        crate::cache_s1::find_slot(vm_slots(), context)
+    } else {
+        vm_slot(context)
+    };
     {
         let c = control();
         if k != 0 {
