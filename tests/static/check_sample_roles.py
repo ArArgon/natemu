@@ -61,7 +61,7 @@ CORPUS = {
                       None, {}),
     'mov [rdi+8],rax; mov [rdi],ecx; jmp': (64, [], U64, '48894708890feb00', {'split_check', 'split_stub', 'exit_literal'},
                                             None, {}),
-    'mov rax,[rdi+8]; ret': (64, [], U64, '488b4708c3', {'load_move'},
+    'mov rax,[rdi+8]; ret': (64, [], U64, '488b4708c3', {'fex_mem', 'guard_check'},
                              None, {}),
     'call rel32': (64, [], U64, 'e800000000', {'fex_const', 'stack_check', 'exit_literal'},
                    None, {}),
@@ -80,14 +80,14 @@ CORPUS = {
                      None, {}),
     'vpcmpeqb ymm1,ymm0,[rdi]; vpmovmskb eax,ymm1; ret': (64, [], U64, 'c5fd740fc5fdd7c1c3', {'fex_state', 'fex_simd'},
                                                           None, {0: 'vex256', 4: 'vex256'}),
-    'pop rbx; jmp rax': (64, [], U64, '5bffe0', {'load_move', 'guard_check', 'exit_computed'},
+    'pop rbx; jmp rax': (64, [], U64, '5bffe0', {'fex_mem', 'guard_check', 'exit_computed'},
                          None, {}),
     'cmp al,0x37; sete cl; ret': (64, [], U64, '3c370f94c1c3', {'flags'},
                                   None, {}),
-    'mov rax,fs:[0x28]; ret': (64, [], U64, '64488b042528000000c3', {'fex_state', 'load_move'},
+    'mov rax,fs:[0x28]; ret': (64, [], U64, '64488b042528000000c3', {'fex_state', 'fex_mem'},
                                None,
                                {}),
-    'movsd xmm0,[rdi]; mulsd; movsd [rdi],xmm0; ret': (64, [], U64, 'f20f1007f20f59c1f20f1107c3', {'load_move', 'split_check'},
+    'movsd xmm0,[rdi]; mulsd; movsd [rdi],xmm0; ret': (64, [], U64, 'f20f1007f20f59c1f20f1107c3', {'fex_mem', 'split_check'},
                                                        None, {}),
     'kernel: rdtsc; ret': (64, KERNEL, K64, '0f31c3', {'fex_other'},
                            None, {}),
@@ -101,7 +101,7 @@ CORPUS = {
     '32: fld; faddp; fstp (x87 guess)': (32, ['--x87-guess', '0x1000'], U64, 'd900dec1d918c3', {'x87_check', 'x87_run'}, None, {}),
     '32: mov [ebx+8],eax; ret': (32, [], U64, '894308c3', {'split_check'},
                                  None, {}),
-    '32: mov eax,[ebx+4]; ret': (32, [], U64, '8b4304c3', {'load_move'},
+    '32: mov eax,[ebx+4]; ret': (32, [], U64, '8b4304c3', {'fex_mem', 'guard_check'},
                                  None, {}),
     '32: mov eax,fs:[0x14]; ret (limited FS)': (32, ['--fs-limited'], U64, '64a114000000c3', {'segment_check'},
                                                 None,
@@ -122,7 +122,7 @@ WANT = {'afp': {}, 'no_afp': {
     'mov [rdi+8],rax; mov [rdi],ecx; jmp':
         'entry split_check*4 fex_mem split_check*3 fex_mem exit_literal*3 split_stub*4 literal',
     'mov rax,[rdi+8]; ret':
-        'entry fex_mem load_move fex_mem guard_check*2 fex_alu exit_computed*2 stub',
+        'entry fex_mem*2 guard_check*2 fex_alu exit_computed*2 stub',
     'call rel32':
         'entry fex_const*2 stack_check*2 fex_mem exit_literal*3 stub',
     'add dword [rdi+8],1; dec rcx; jnz':
@@ -144,13 +144,13 @@ WANT = {'afp': {}, 'no_afp': {
         'entry fex_state fex_mem fex_simd*2 fex_state fex_const*4 fex_simd fex_const*4 fex_simd*13 fex_alu*2 '
         'fex_mem guard_check*2 fex_alu exit_computed*2 stub literal',
     'pop rbx; jmp rax':
-        'entry fex_mem load_move guard_check*2 exit_computed*2 stub',
+        'entry fex_mem guard_check*2 exit_computed*2 stub',
     'cmp al,0x37; sete cl; ret':
         'entry flags fex_const fex_alu flags*2 fex_alu fex_mem guard_check*2 fex_alu exit_computed*2 stub',
     'mov rax,fs:[0x28]; ret':
-        'entry fex_state fex_mem load_move fex_mem guard_check*2 fex_alu exit_computed*2 stub literal',
+        'entry fex_state fex_mem*2 guard_check*2 fex_alu exit_computed*2 stub literal',
     'movsd xmm0,[rdi]; mulsd; movsd [rdi],xmm0; ret':
-        'entry fex_mem load_move fex_simd split_check*3 fex_mem*2 guard_check*2 fex_alu exit_computed*2 '
+        'entry fex_mem fex_simd split_check*3 fex_mem*2 guard_check*2 fex_alu exit_computed*2 '
         'split_stub*2 stub literal',
     'kernel: rdtsc; ret':
         'entry fex_other*2 fex_const*4 fex_alu*2 fex_const fex_alu*2 fex_const fex_alu*3 fex_const fex_alu*2 '
@@ -173,7 +173,7 @@ WANT = {'afp': {}, 'no_afp': {
     '32: mov [ebx+8],eax; ret':
         'entry split_check*4 fex_mem*2 guard_check*2 fex_alu exit_computed*2 split_stub*2 stub literal',
     '32: mov eax,[ebx+4]; ret':
-        'entry fex_mem load_move fex_mem guard_check*2 fex_alu exit_computed*2 stub',
+        'entry fex_mem*2 guard_check*2 fex_alu exit_computed*2 stub',
     '32: mov eax,fs:[0x14]; ret (limited FS)':
         'entry x87_run*2 fex_const segment_check*11 fex_alu*2 fex_mem load_move fex_mem guard_check*2 fex_alu '
         'exit_computed*2 x87_run*10 stub*2 literal',
@@ -199,8 +199,7 @@ HAND = {
                                             (0xca01_0000, 'split_check', 'eor x0, x0, x1: same page?'),
                                             (0xf900_0564, 'fex_mem', 'str x4, [x11, #8]: the store'),
                                             (0xb900_0167, 'fex_mem', 'str w7, [x11]: the second store, ECX')],
-    'mov rax,[rdi+8]; ret': [(0xf940_0574, 'fex_mem', 'ldr x20, [x11, #8]: the load into the temporary'),
-                             (0xaa14_03e4, 'load_move', 'mov x4, x20: into RAX')],
+    'mov rax,[rdi+8]; ret': [(0xf940_0564, 'fex_mem', 'ldr x4, [x11, #8]: direct load into RAX')],
     'add dword [rdi+8],1; dec rcx; jnz': [(0xb940_0974, 'fex_mem', 'ldr w20, [x11, #8]: the load half'),
                                           (0x1100_0695, 'fex_alu', 'add w21, w20, #1: flag-free add before store'),
                                           (0xb900_0975, 'fex_mem', 'str w21, [x11, #8]: the store half'),

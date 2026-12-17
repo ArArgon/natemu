@@ -202,3 +202,9 @@ smoke = true
 [suite.cases."tier0-rmw-split-flags-promo"]
 argv = ["tests/faults/run_tier0_rmw_fault.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 launch = { debug.translation = { tier0 = true, promotion = "fexc", check_links = true }, debug.run.counters = true }
+
+# Directed regression test for direct-to-SRA 4 KiB page-crossing load #PF recovery in fexc.
+[suite.cases."fexc-load-sra-fault"]
+argv = ["tests/faults/run_fexc_load_sra_fault.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { debug.translation = { tier0 = false } }
+smoke = true

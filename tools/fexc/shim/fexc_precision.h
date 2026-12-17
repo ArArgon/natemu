@@ -80,7 +80,17 @@ inline constexpr auto OpClasses = [] {
 }();
 inline bool GuestMemOp(FEXCore::IR::IROps Op) { return OpClasses[Op] & OpGuestMem; }
 inline bool LoadsInto(FEXCore::IR::IROps Op) { return OpClasses[Op] & OpLoadsInto; }
-inline bool LoadsInto(const FEXCore::IR::IROp_Header* IROp) { return LoadsInto(IROp->Op); }
+// Plain single-register 32/64/128-bit loads (`OP_LOADMEM`, `OP_LOADMEMTSO` with Size >= i32Bit) load directly into
+// their destination static register: Apple Silicon preserves Rt and Rn on data abort, including 4 KiB page-crossing
+// faults (verified natively on M2 Max / M4 and in-VM by tests/faults/run_fexc_load_sra_fault.py). Sub-32-bit loads,
+// pair loads, gather/maskmov element loads, and swap/fetch-and-op atomics stay conservative.
+inline bool LoadsInto(const FEXCore::IR::IROp_Header* IROp) {
+  using namespace FEXCore::IR;
+  if ((IROp->Op == OP_LOADMEM || IROp->Op == OP_LOADMEMTSO) && IROp->Size >= OpSize::i32Bit) {
+    return false;
+  }
+  return LoadsInto(IROp->Op);
+}
 inline bool CheckOp(FEXCore::IR::IROps Op) { return OpClasses[Op] & OpCheck; }
 inline bool StaticBarrier(FEXCore::IR::IROps Op) { return OpClasses[Op] & OpStaticBarrier; }
 inline bool FaultPoint(FEXCore::IR::IROps Op) { return OpClasses[Op] & OpFaultPoint; }

@@ -1047,7 +1047,19 @@ def verify(d, tmp, insns=None):
         acc = check_sites.native_access(dis.get(at, ''))   # P3 from the disassembly at the site, not from fexc's data_regs
         if acc and acc[0] == 'load' and s['kind'] not in STUBS:
             bad = loaded_regs(dis[at]) & sra
-            if bad:
+            # Plain single-register 32/64/128-bit loads (`ldr w/x/s/d/q`, non-pair, non-gather, non-maskmov) may target
+            # their destination static register directly (Apple Silicon preserves Rt/Rn on fault, including 4 KiB
+            # page-crossing faults). P3 stays enforced for sub-32-bit loads (`ldrb`/`ldrh`), pair loads (`ldp`),
+            # gather/maskmov element loads, and atomics/swaps (below).
+            mn_at = dis[at].split()[0]
+            plain_single_ldr = (
+                s['kind'] in ('load', 'pop')
+                and s['guest_offset2'] not in (GATHER_ELEMENT, MASKMOV_ELEMENT)
+                and mn_at in ('ldr', 'ldur')
+                and acc[1] >= 4
+                and len(loaded_regs(dis[at])) == 1
+            )
+            if bad and not plain_single_ldr:
                 out.append(f'{tag}: load destination {",".join(sorted(map(name, bad)))} of "{dis[at]}" is a static register')
         # I3: a swap or fetch-and-op atomic loads into Rt, UNKNOWN after an abort like any load; CAS/CASP restore their
         # compared-and-loaded register on an abort (DDI0487 C6.2 CAS, CASP), so it may be a static register.
