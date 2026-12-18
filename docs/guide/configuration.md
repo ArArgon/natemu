@@ -77,7 +77,8 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `transport` | all `pci` with a file or in a UEFI boot | `disk`, `nic`, `rng`, `console`, each `"mmio"` or `"pci"` |
 | | `pvpanic` | `true` | The pvpanic device (ACPI `QEMU0001`, port 505H): a guest kernel panic ends the run (`natemu: Power(4)`, exit status 2) |
 | | `smbios` | `true` | SMBIOS 3.0 tables naming the machine `natemu` (what `dmidecode` and `/sys/class/dmi/id` show), the entry point at F0000H; a firmware boot or a Multiboot kernel ignores it |
-| | `ps2` | `true` | An 8042 controller with a PS/2 keyboard and mouse (no host input reaches them yet); `false` leaves port 64H a reset-only register |
+| | `ps2` | `true` | An 8042 controller with a PS/2 keyboard and mouse (input comes through the [control API](control-api.md)); `false` leaves port 64H a reset-only register |
+| | `tablet` | `false` | A virtio tablet: an absolute pointer, so the [viewer](viewer.md) needs no mouse capture ([below](#a-tablet)) |
 | | `host_info` | `true` | Pass host CPU brand, P-core frequency (CPUID `0x16` and SMBIOS type 4), P-core cache sizes (CPUID `0x4`/`0x80000006` and SMBIOS type 7) and machine model (SMBIOS type 1) into the guest; `false` keeps the static profile (`Natemu Virtual x86-64 CPU`, `natemu x86-64`, no type 7). Leaf `0x15` (1 GHz TSC) and 64-byte cache-line size are unchanged |
 | | `mailbox` | `true` | The ACPI wakeup mailbox in the MADT: the other processors wait on it and the OS starts each by writing it, with no 16-bit code; `false` leaves it out, and each processor waits for INIT and a start-up IPI, as on a PC (Linux 5.19 and earlier ignore the mailbox and do that anyway) |
 | | `on_reset` | `"restart"` in a UEFI boot, `"exit"` otherwise | What a guest reset does: `"restart"` starts the machine again, `"exit"` ends natemu with status 2 ([below](#when-the-guest-resets)) |
@@ -241,7 +242,8 @@ partition (the Debian cloud image has one).
 does not look for virtio-mmio devices; a UEFI boot's transport default is `pci`, and a device put on `mmio` is
 refused, the message naming `machine.transport = "pci"`); COM1; the PS/2 keyboard and the pvpanic device
 (`machine.ps2`, `machine.pvpanic`); natemu's SMBIOS tables (`machine.smbios`), which the firmware passes on with its
-own BIOS entry; the display when `[display] device = "bochs"` is set; and the debug console and the test functions of
+own BIOS entry; the display when `[display] device = "bochs"` is set; the tablet with `machine.tablet` (the firmware
+has no driver for it); and the debug console and the test functions of
 the debug settings. `machine.mailbox` does nothing here: the firmware starts the other processors itself. On the PCI bus the
 network device is in slot 2, the entropy device in slot 3 and the first disk in slot 4, and the firmware places the
 devices' memory from C0000000H when the machine has more than 2 GiB of RAM below 4 GiB and from 80000000H
@@ -386,6 +388,23 @@ These limits are checked when natemu starts, even with `device = "none"`.
 device = "bochs"
 width = 1280
 height = 800
+```
+
+### A tablet
+
+`machine.tablet = true` gives the guest a tablet, a pointing device that reports where the pointer is rather than how
+far it moved: the device QEMU calls `virtio-tablet`, which Linux's `virtio_input` driver and Windows' `vioinput` driver
+(from the virtio-win drivers) run. With it the [viewer](viewer.md) is meant to move the guest's pointer straight to
+the Mac pointer's place, with no capture (unit-tested; its first interactive check is pending), and control clients
+send `pointer_position` ([the control API](control-api.md#input-events)).
+It is a PCI device, at the lowest PCI slot no other device uses (after the display), with an interrupt line after
+every other device's, so turning it on moves no other device; a UEFI boot or a kernel boot with every other device on
+`mmio` gets a PCI bus for it. The PS/2 mouse stays: until the guest's tablet driver runs (in the firmware, the
+installer, a guest without the driver) the viewer falls back to capturing the mouse.
+
+```toml
+[machine]
+tablet = true
 ```
 
 ### Serial: `stdout` as a keyword and as a file name

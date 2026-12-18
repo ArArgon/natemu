@@ -62,8 +62,12 @@ pub(crate) trait Model: Send + Sync {
     fn features(&self) -> u64;
     /// The device's feature dependencies: whether the driver may accept `accepted` (offered bits, VERSION_1 among them).
     fn accepts(&self, accepted: u64) -> bool;
-    /// Device configuration space, read-only to the guest.
+    /// Device configuration space. Read-only on the MMIO transport; on PCI a write goes to [`Model::config_write`].
     fn config(&self) -> Vec<u8>;
+    /// A driver's 1-, 2- or 4-byte write at `offset` inside [`Model::config`] (PCI only; virtio-input's `select` and
+    /// `subsel`). Default: ignored, as for block and network. Runs on the vCPU's thread without the state lock; it only
+    /// records.
+    fn config_write(&self, _offset: u64, _bytes: &[u8]) {}
     /// 1..=[`super::MAX_QUEUES`] queues.
     fn queues(&self) -> &[QueueSpec];
     /// Class and subclass for the PCI transport.
@@ -154,6 +158,52 @@ impl ModelPort {
             device.wake.ring();
         }
         taken
+    }
+    /// For a message DeviceWrites queue: every one of `messages` into the backlog, each a message of its own, or none
+    /// (virtio 1.2 §5.8.6.2: a device buffers or drops a whole event sequence, never part of it). True when all were
+    /// taken; false after the device was reset, on a stream queue, or when the backlog has no room for all of them.
+    pub fn deliver_all(&self, queue: u16, messages: &[&[u8]]) -> bool {
+        let Some(device) = self.device.upgrade() else {
+            return false;
+        };
+        let Profile::Model(hosted) = &device.profile else {
+            return false;
+        };
+        let q = usize::from(queue);
+        let Some(spec) = hosted.model.queues().get(q).copied() else {
+            return false;
+        };
+        let total: usize = messages.iter().map(|m| m.len()).sum();
+        if spec.direction != Direction::DeviceWrites
+            || spec.stream
+            || messages.is_empty()
+            || messages.iter().any(|m| m.is_empty())
+        {
+            return false;
+        }
+        let mut s = device.lock();
+        let id = s.identity(q);
+        if s.generation != self.generation || !s.current(id) || !s.accepting(q) {
+            return false;
+        }
+        let backlog = &mut s.received[q];
+        let held: usize = backlog
+            .iter()
+            .map(|(_, data)| match data {
+                Arrival::Bytes(bytes) => bytes.len(),
+                Arrival::Packet(_) => 0,
+            })
+            .sum();
+        if backlog.len() + messages.len() > MESSAGES || held + total > BACKLOG {
+            return false;
+        }
+        backlog.extend(messages.iter().map(|m| (id, Arrival::Bytes(m.to_vec()))));
+        if !s.notified[q] && !s.queue_active(q) && !s.rx_starved[q] {
+            s.notified[q] = true;
+            device.busy(&mut s);
+            device.wake.ring();
+        }
+        true
     }
     /// `ready` runs (under the device lock: it must only signal) when backlog room frees after a delivery, a receive
     /// queue becomes ready, DRIVER_OK, and at stop or drain, so a model's thread can wait for those instead of
@@ -758,7 +808,7 @@ pub(super) mod tests {
             write(&self.d, reg::STATUS, 15);
         }
         /// A device reset (waiting for it to retire), then a fresh driver: rings cleared, [`Self::init`].
-        fn reinit(&self) {
+        pub(in super::super) fn reinit(&self) {
             match self.d.access(0, reg::STATUS, 4, Some(0)) {
                 Access::Completed(0) => {}
                 Access::Deferred(token) => until("reset retired", || {

@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::PhysicalKey;
@@ -27,6 +27,78 @@ const MAX_STEP: i64 = 65535;
 /// Trackpad scrolling: logical pixels per wheel step.
 const PIXELS_PER_STEP: f64 = 24.0;
 const TITLE: &str = "natemu";
+/// After a click or wheel step stalled on the tablet (the guest stopped draining it), how long the window stays out of
+/// absolute mode before it tries positions again (a guest that stays stuck costs at most one 5-second stall per
+/// interval).
+const ABSOLUTE_RETRY: Duration = Duration::from_secs(10);
+
+/// How the Mac pointer reaches the guest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pointer {
+    /// The guest's tablet runs: the window sends where the pointer is; no capture.
+    Absolute,
+    /// "Click to capture": nothing goes to the guest until a click captures the pointer.
+    Free,
+    /// Captured: hidden and locked, its movement sent as relative motion to the PS/2 mouse.
+    Captured,
+}
+
+/// The hand-over between absolute pointing and capture (docs/guide/viewer.md): absolute while the guest's tablet driver
+/// runs; free (click to capture) when it does not, when a position is refused, or for [`ABSOLUTE_RETRY`] after a click
+/// or wheel step stalled on the tablet, after which positions are tried again and the first one taken returns to
+/// absolute mode.
+#[derive(Debug)]
+struct Handover {
+    mode: Pointer,
+    tablet_live: bool,
+    /// Free after a stall: positions are tried again from this time.
+    retry_at: Option<Instant>,
+}
+
+impl Handover {
+    fn new() -> Handover {
+        Handover { mode: Pointer::Free, tablet_live: false, retry_at: None }
+    }
+    /// The tablet's liveness (`query_status` at connect, then `tablet_changed`): live goes absolute from any mode (the
+    /// caller releases a capture first); not live leaves absolute mode.
+    fn tablet(&mut self, live: bool) {
+        self.tablet_live = live;
+        self.retry_at = None;
+        if live {
+            self.mode = Pointer::Absolute;
+        } else if self.mode == Pointer::Absolute {
+            self.mode = Pointer::Free;
+        }
+    }
+    /// A position was refused (-32001): the tablet is gone; free until `tablet_changed` says it is back.
+    fn position_refused(&mut self) {
+        self.tablet_live = false;
+        self.retry_at = None;
+        if self.mode == Pointer::Absolute {
+            self.mode = Pointer::Free;
+        }
+    }
+    /// A click or wheel step stalled on the tablet (-32003) in absolute mode: free, positions tried again after
+    /// [`ABSOLUTE_RETRY`].
+    fn stalled(&mut self, now: Instant) {
+        if self.mode == Pointer::Absolute {
+            self.mode = Pointer::Free;
+            self.retry_at = Some(now + ABSOLUTE_RETRY);
+        }
+    }
+    /// A position was answered `{}`: a retry that was due returns to absolute mode.
+    fn position_taken(&mut self, now: Instant) {
+        if self.mode == Pointer::Free && self.tablet_live && self.retry_at.is_some_and(|t| now >= t) {
+            self.mode = Pointer::Absolute;
+            self.retry_at = None;
+        }
+    }
+    /// Whether pointer movement goes out as positions: in absolute mode, and while a due retry waits for its answer.
+    fn sends_positions(&self, now: Instant) -> bool {
+        self.mode == Pointer::Absolute
+            || (self.mode == Pointer::Free && self.tablet_live && self.retry_at.is_some_and(|t| now >= t))
+    }
+}
 
 /// What the display connection publishes: the mapped framebuffer and the mode the guest shows in it.
 #[derive(Default)]
@@ -40,14 +112,20 @@ enum Note {
     Mode(Option<Mode>),
     /// The run ended (`Ok`: natemu stopped, the reason) or the viewer cannot go on (`Err`): say so and exit.
     Gone(Result<String, String>),
-    /// The guest stopped taking mouse input (no mouse driver?): let the mouse go, or its bytes hold up the keyboard.
-    MouseUnread,
+    /// The tablet's liveness changed (or was first learnt).
+    Tablet(bool),
+    /// A `send_input` failed with `code` (for -32001, the device named in `data`); it held a position (`position`) or
+    /// a button, wheel or motion event (`mouse`).
+    Failed { code: i64, device: Option<String>, position: bool, mouse: bool },
+    /// A `send_input` with a position was answered `{}`.
+    PositionTaken,
 }
 
 /// natemu-viewer: a window on a running natemu's display, with its keyboard and mouse.
 ///
-/// Click in the window to capture the mouse; Control-Option, pressed and let go on its own, releases it. Closing the
-/// window leaves the VM running. See docs/guide/viewer.md.
+/// With the guest's tablet driver running the Mac pointer moves in and out of the window freely; otherwise click in the
+/// window to capture the mouse, and Control-Option, pressed and let go on its own, releases it. Closing the window
+/// leaves the VM running. See docs/guide/viewer.md.
 #[derive(clap::Parser)]
 #[command(name = "natemu-viewer")]
 struct Args {
@@ -117,9 +195,16 @@ fn run(args: &Args) -> Result<Option<String>, String> {
 /// -32004) already stale. A change seen while the request is pending therefore asks again once the answer is in.
 fn follow_display(mut c: Connection, picture: &Mutex<Picture>, proxy: &EventLoopProxy<Note>) -> Result<String, String> {
     let io = |e: std::io::Error| format!("display connection: {e}");
+    // The tablet's liveness at connect; `tablet_changed` (on this connection) follows it.
+    let status = c.request("query_status", None).map_err(io)?;
     let mut pending = Some(c.request("framebuffer", None).map_err(io)?);
     let mut changed_while_pending = false;
     while let Some(msg) = c.next().map_err(io)? {
+        if msg.get("id").and_then(Value::as_u64) == Some(status) {
+            let live = msg.pointer("/result/devices/tablet").and_then(Value::as_bool).unwrap_or(false);
+            let _ = proxy.send_event(Note::Tablet(live));
+            continue;
+        }
         if let Some(id) = msg.get("id") {
             if pending.is_none() || id.as_u64() != pending {
                 continue;
@@ -166,6 +251,10 @@ fn follow_display(mut c: Connection, picture: &Mutex<Picture>, proxy: &EventLoop
                     pending = Some(c.request("framebuffer", None).map_err(io)?);
                 }
             }
+            Some("tablet_changed") => {
+                let live = msg.pointer("/params/live").and_then(Value::as_bool).unwrap_or(false);
+                let _ = proxy.send_event(Note::Tablet(live));
+            }
             Some("stopped") => {
                 let reason = msg.pointer("/params/reason").and_then(Value::as_str).unwrap_or("stopped");
                 return Ok(format!("the VM stopped ({reason})"));
@@ -188,9 +277,10 @@ const MOUSE_QUIET: Duration = Duration::from_secs(1);
 ///
 /// When a request fails, natemu has dropped its events from the first one the guest did not take, so a release among
 /// them never reached the guest and the key would stay held: the releases of that request are sent again on their own
-/// (a release of something not held changes nothing). A failure with mouse events in it (-32003: the guest stopped
-/// taking input) tells the window to let the mouse go, since the keyboard and mouse share one queue (as on a real
-/// 8042) and mouse bytes a guest never reads (no mouse driver) would hold up every key after them.
+/// (a release of something not held changes nothing). Every failure goes to the window ([`Note::Failed`]), which
+/// decides: with the mouse captured, -32003 lets it go, since the keyboard and mouse share one queue (as on a real
+/// 8042) and mouse bytes a guest never reads (no mouse driver) would hold up every key after them; in absolute mode
+/// -32003 (the tablet not drained) or -32001 on a position (no tablet driver) leave absolute mode.
 fn send_input(c: Connection, rx: Receiver<Value>, proxy: EventLoopProxy<Note>) -> std::io::Result<()> {
     let (answers_tx, answers) = channel();
     let mut reader = c.try_clone()?;
@@ -229,12 +319,21 @@ fn send_input(c: Connection, rx: Receiver<Value>, proxy: EventLoopProxy<Note>) -
             if batch.is_empty() {
                 continue;
             }
-            let Some(err) = call(&batch)? else { continue };
+            let position = batch.iter().any(|e| e["type"] == "pointer_position");
+            let Some(err) = call(&batch)? else {
+                if position {
+                    let _ = proxy.send_event(Note::PositionTaken);
+                }
+                continue;
+            };
             eprintln!("natemu-viewer: send_input: {}", describe_error(&err));
-            if err.get("code").and_then(Value::as_i64) == Some(-32003) && batch.iter().any(|e| e["type"] != "key") {
+            let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
+            let mouse = batch.iter().any(|e| e["type"] != "key" && e["type"] != "pointer_position");
+            if code == -32003 && mouse {
                 quiet_until = Instant::now() + MOUSE_QUIET;
-                let _ = proxy.send_event(Note::MouseUnread);
             }
+            let device = err.pointer("/data/device").and_then(Value::as_str).map(str::to_owned);
+            let _ = proxy.send_event(Note::Failed { code, device, position, mouse });
             let releases = final_releases(&batch);
             if !releases.is_empty() {
                 if let Some(err) = call(&releases)? {
@@ -267,10 +366,16 @@ fn final_releases(events: &[Value]) -> Vec<Value> {
     last.into_iter().filter(|(_, e)| e["pressed"] == false).map(|(_, e)| e.clone()).collect()
 }
 
-/// Adjacent `pointer_motion` events as one (within the per-event bound).
+/// Adjacent `pointer_motion` events as one (within the per-event bound), adjacent `pointer_position` events as the last.
 fn merge_motion(events: Vec<Value>) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::with_capacity(events.len());
     for e in events {
+        if e["type"] == "pointer_position" {
+            if let Some(last) = out.last_mut().filter(|l| l["type"] == "pointer_position") {
+                *last = e;
+                continue;
+            }
+        }
         if e["type"] == "pointer_motion" {
             if let Some(last) = out.last_mut().filter(|l| l["type"] == "pointer_motion") {
                 let dx = last["dx"].as_i64().unwrap_or(0) + e["dx"].as_i64().unwrap_or(0);
@@ -292,7 +397,12 @@ struct App {
     window: Option<Rc<Window>>,
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
     shown: Option<(u32, u32)>,
-    captured: bool,
+    /// Absolute, free or captured, and the tablet's liveness.
+    handover: Handover,
+    /// The Mac cursor is hidden over the picture (absolute mode).
+    cursor_hidden: bool,
+    /// The pointer's last place in the window (physical pixels), while it is in the window.
+    cursor: Option<PhysicalPosition<f64>>,
     /// Control and Option are down together with nothing else since (a release of either lets the mouse go).
     release_armed: bool,
     keys: HashSet<&'static str>,
@@ -319,7 +429,9 @@ impl App {
             window: None,
             surface: None,
             shown: None,
-            captured: false,
+            handover: Handover::new(),
+            cursor_hidden: false,
+            cursor: None,
             release_armed: false,
             keys: HashSet::new(),
             buttons: HashSet::new(),
@@ -347,13 +459,22 @@ impl App {
             Some((w, h)) => format!("{w} x {h}"),
             None => "no picture".into(),
         };
-        let hint = if self.captured { "Control-Option releases the mouse" } else { "click to capture the mouse" };
+        let hint = match self.handover.mode {
+            Pointer::Captured => "Control-Option releases the mouse",
+            Pointer::Free => "click to capture the mouse",
+            Pointer::Absolute => "absolute pointer",
+        };
         format!("{TITLE} — {size} — {hint}")
+    }
+
+    fn captured(&self) -> bool {
+        self.handover.mode == Pointer::Captured
     }
 
     fn set_captured(&mut self, on: bool) {
         let Some(w) = self.window.clone() else { return };
         if on {
+            self.show_cursor(true);
             if w.set_cursor_grab(CursorGrabMode::Locked).or_else(|_| w.set_cursor_grab(CursorGrabMode::Confined)).is_err() {
                 eprintln!("natemu-viewer: cannot capture the mouse on this system");
                 return;
@@ -366,9 +487,82 @@ impl App {
                 self.send(json!({"type": "button", "button": b, "pressed": false}));
             }
         }
-        self.captured = on;
+        self.handover.mode = if on { Pointer::Captured } else { Pointer::Free };
         self.motion = (0.0, 0.0);
         w.set_title(&self.title());
+    }
+
+    /// Shows or hides the Mac cursor (absolute mode hides it over the picture: the guest draws its own).
+    fn show_cursor(&mut self, show: bool) {
+        if self.cursor_hidden == show {
+            if let Some(w) = &self.window {
+                w.set_cursor_visible(show);
+            }
+            self.cursor_hidden = !show;
+        }
+    }
+
+    /// Lets go of the buttons held in absolute mode.
+    fn release_buttons(&mut self) {
+        for b in std::mem::take(&mut self.buttons) {
+            self.send(json!({"type": "button", "button": b, "pressed": false}));
+        }
+    }
+
+    /// Applies a hand-over change: `before` is the mode it left. Leaving absolute mode lets the buttons go and shows
+    /// the cursor; entering it from capture releases the capture first.
+    fn handed_over(&mut self, before: Pointer) {
+        let now = self.handover.mode;
+        if before == now {
+            return;
+        }
+        if before == Pointer::Captured {
+            // Release the capture (and the buttons it held), then take up the mode the hand-over chose.
+            self.set_captured(false);
+            self.handover.mode = now;
+        }
+        if before == Pointer::Absolute {
+            self.release_buttons();
+            self.show_cursor(true);
+        }
+        if let Some(w) = &self.window {
+            w.set_title(&self.title());
+        }
+        if now == Pointer::Absolute {
+            if let Some(p) = self.cursor {
+                self.pointer_at(p, true);
+            }
+        }
+    }
+
+    /// Whether `p` (window pixels) is over the picture.
+    fn over_picture(&self, p: PhysicalPosition<f64>) -> bool {
+        let (Some(window), Some((mw, mh))) = (self.window.as_ref(), self.picture.lock().unwrap().mode.map(|m| (m.width, m.height))) else {
+            return false;
+        };
+        let size = window.inner_size();
+        picture::to_picture(p.x, p.y, mw, mh, size.width, size.height).is_some_and(|(_, _, inside)| inside)
+    }
+
+    /// The pointer is at `p` (window pixels): with positions going out, sends where it is on the picture. Over the
+    /// picture the Mac cursor hides in absolute mode; outside it (letterbox, title bar) it shows, and nothing is sent
+    /// unless a button is held (then the clamped position, so drags reach the edges) or `force` asks for it.
+    fn pointer_at(&mut self, p: PhysicalPosition<f64>, force: bool) {
+        self.cursor = Some(p);
+        if !self.handover.sends_positions(Instant::now()) {
+            return;
+        }
+        let (Some(window), Some((mw, mh))) = (self.window.as_ref(), self.picture.lock().unwrap().mode.map(|m| (m.width, m.height))) else {
+            return;
+        };
+        let size = window.inner_size();
+        let Some((fx, fy, inside)) = picture::to_picture(p.x, p.y, mw, mh, size.width, size.height) else { return };
+        if self.handover.mode == Pointer::Absolute {
+            self.show_cursor(!inside);
+        }
+        if inside || force || !self.buttons.is_empty() {
+            self.send(json!({"type": "pointer_position", "x": fx, "y": fy}));
+        }
     }
 
     /// Lets go of every key and button this window holds in the guest (focus lost: the releases would go elsewhere).
@@ -377,9 +571,10 @@ impl App {
         for k in std::mem::take(&mut self.keys) {
             self.send(json!({"type": "key", "code": k, "pressed": false}));
         }
-        if self.captured {
+        if self.captured() {
             self.set_captured(false);
         }
+        self.release_buttons();
     }
 
     fn key(&mut self, event: &KeyEvent) {
@@ -405,7 +600,7 @@ impl App {
             let control = self.keys.contains("ControlLeft") || self.keys.contains("ControlRight");
             let option = self.keys.contains("AltLeft") || self.keys.contains("AltRight");
             self.release_armed = pair(name) && control && option && self.keys.iter().all(|k| pair(k));
-        } else if pair(name) && std::mem::take(&mut self.release_armed) && self.captured {
+        } else if pair(name) && std::mem::take(&mut self.release_armed) && self.captured() {
             self.set_captured(false);
         }
     }
@@ -482,11 +677,33 @@ impl ApplicationHandler<Note> for App {
                     }
                 }
             }
-            Note::MouseUnread => {
-                if self.captured {
-                    eprintln!("natemu-viewer: the guest is not reading the mouse (no mouse driver?); mouse released");
-                    self.set_captured(false);
+            Note::Tablet(live) => {
+                let before = self.handover.mode;
+                self.handover.tablet(live);
+                self.handed_over(before);
+            }
+            Note::Failed { code, device, position, mouse } => {
+                let before = self.handover.mode;
+                match (before, code) {
+                    (Pointer::Captured, -32003) if mouse => {
+                        eprintln!("natemu-viewer: the guest is not reading the mouse (no mouse driver?); mouse released");
+                        self.set_captured(false);
+                    }
+                    (Pointer::Absolute, -32003) if mouse => {
+                        eprintln!("natemu-viewer: the guest is not draining the tablet; click to capture the mouse");
+                        self.handover.stalled(Instant::now());
+                    }
+                    // Only a refusal naming the tablet ends absolute mode (a key batched with a position on a
+                    // machine without PS/2 names ps2).
+                    (_, -32001) if position && device.as_deref() == Some("tablet") => self.handover.position_refused(),
+                    _ => {}
                 }
+                self.handed_over(before);
+            }
+            Note::PositionTaken => {
+                let before = self.handover.mode;
+                self.handover.position_taken(Instant::now());
+                self.handed_over(before);
             }
             Note::Gone(end) => {
                 self.gone = Some(end);
@@ -501,12 +718,26 @@ impl ApplicationHandler<Note> for App {
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::Focused(false) => self.release_all(),
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => self.key(&event),
+            WindowEvent::CursorMoved { position, .. } => self.pointer_at(position, false),
+            WindowEvent::CursorLeft { .. } => {
+                self.cursor = None;
+                self.show_cursor(true);
+            }
             WindowEvent::MouseInput { state, button, .. } => {
-                if !self.captured {
+                if self.handover.mode == Pointer::Free {
                     if state == ElementState::Pressed && button == MouseButton::Left {
                         self.set_captured(true);
                     }
                     return;
+                }
+                if self.handover.mode == Pointer::Absolute && state == ElementState::Pressed && self.buttons.is_empty() {
+                    // A press that starts outside the picture (the black bars) is dropped, so a click there never
+                    // hits the guest's edge; its release finds the button not held and sends nothing. One that
+                    // starts inside lands where the pointer is; a drag from it is clamped to the edge.
+                    match self.cursor.filter(|&p| self.over_picture(p)) {
+                        Some(p) => self.pointer_at(p, true),
+                        None => return,
+                    }
                 }
                 let name = match button {
                     MouseButton::Left => "left",
@@ -520,7 +751,7 @@ impl ApplicationHandler<Note> for App {
                     self.send(json!({"type": "button", "button": name, "pressed": pressed}));
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } if self.captured => {
+            WindowEvent::MouseWheel { delta, .. } if self.handover.mode != Pointer::Free => {
                 // winit: positive y scrolls up; send_input: positive dy scrolls down.
                 self.scroll += match delta {
                     MouseScrollDelta::LineDelta(_, y) => -y as f64,
@@ -538,7 +769,7 @@ impl ApplicationHandler<Note> for App {
 
     fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
-            if !self.captured {
+            if !self.captured() {
                 return;
             }
             self.motion.0 += dx;
@@ -575,6 +806,53 @@ mod tests {
         let click = json!({"type": "button", "button": "left", "pressed": true});
         let out = merge_motion(vec![m(1, 2), m(3, -1), click.clone(), m(5, 5), m(MAX_STEP, 0)]);
         assert_eq!(out, vec![m(4, 1), click, m(5, 5), m(MAX_STEP, 0)]);
+    }
+
+    #[test]
+    fn positions_merge_to_the_last() {
+        let p = |x: f64| json!({"type": "pointer_position", "x": x, "y": 0.5});
+        let click = json!({"type": "button", "button": "left", "pressed": true});
+        assert_eq!(merge_motion(vec![p(0.1), p(0.2), click.clone(), p(0.3)]), vec![p(0.2), click, p(0.3)]);
+    }
+
+    /// The hand-over rules: live goes absolute (from capture too), not live or a refused position goes free, a stall
+    /// goes free for ABSOLUTE_RETRY, after which positions go out again and the first one taken returns to absolute.
+    #[test]
+    fn hand_over_between_absolute_and_capture() {
+        let t0 = Instant::now();
+        let mut h = Handover::new();
+        assert_eq!(h.mode, Pointer::Free);
+        assert!(!h.sends_positions(t0));
+        h.tablet(true);
+        assert_eq!(h.mode, Pointer::Absolute);
+        assert!(h.sends_positions(t0));
+        h.tablet(false);
+        assert_eq!(h.mode, Pointer::Free);
+        h.mode = Pointer::Captured;
+        h.tablet(true);
+        assert_eq!(h.mode, Pointer::Absolute, "live releases a capture");
+        h.position_refused();
+        assert_eq!((h.mode, h.tablet_live), (Pointer::Free, false));
+        h.position_taken(t0 + ABSOLUTE_RETRY);
+        assert_eq!(h.mode, Pointer::Free, "no retry without a stall");
+        // A stall: free; no positions until the interval passed; then the first one taken goes absolute.
+        h.tablet(true);
+        h.stalled(t0);
+        assert_eq!(h.mode, Pointer::Free);
+        assert!(!h.sends_positions(t0 + Duration::from_secs(9)));
+        h.position_taken(t0 + Duration::from_secs(9));
+        assert_eq!(h.mode, Pointer::Free, "an answer before the interval does not count");
+        assert!(h.sends_positions(t0 + ABSOLUTE_RETRY));
+        h.position_taken(t0 + ABSOLUTE_RETRY);
+        assert_eq!(h.mode, Pointer::Absolute);
+        // A stall, then tablet_changed live: absolute at once.
+        h.stalled(t0);
+        h.tablet(true);
+        assert_eq!(h.mode, Pointer::Absolute);
+        // A stall while captured changes nothing here (the window lets the capture go).
+        h.mode = Pointer::Captured;
+        h.stalled(t0);
+        assert_eq!(h.mode, Pointer::Captured);
     }
 
     #[test]

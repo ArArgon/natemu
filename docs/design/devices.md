@@ -63,6 +63,10 @@ the concurrency contract).
 - **Reset.** Deferred reset closes admission, cancels the pending copy permit and waits until no request of the old
   incarnation is in flight and no window is open. The owner thread is joined before IRQ detach or VM destruction.
 - **Entropy** (`mod.rs`): one 8-entry queue, one request in flight, at most 256 bytes returned.
+- **Hosted models** (`model.rs`): a device written as a `Model` (the console, the tablet) gets the generic queue engine.
+  Its device configuration is `Model::config`; on PCI a 1, 2 or 4-byte write inside it goes to `Model::config_write`
+  (block and network ignore such writes; MMIO refuses them). `ModelPort::deliver_all` queues a group of messages whole
+  or not at all.
 
 ### Block (`virtio/block.rs`, `disk/`)
 
@@ -143,6 +147,13 @@ so a PCI bus exists even when every other device is MMIO.
   `machine.ps2`; with it, port 64H FEH is the 8042's reset. Host input (`Ps2Input`) queues from any thread and drives
   the IRQ from the caller, so a key reaches a vCPU halted in HLT. `keyboard`/`mouse` lose what does not fit; the control
   API uses `try_*`/`wait_*`, which queue whole keys or packets or nothing and retry when the guest reads 60H.
+- **Tablet** (`virtio/input.rs`, `machine.tablet`, default off): a virtio-input device (ID 18) on virtio-PCI only, with
+  QEMU's virtio-tablet identity (bus 6, vendor 0627H, product 3, version 2) so the guest's stock driver (Linux
+  `virtio_input`, Windows `vioinput`) runs it: ABS_X/ABS_Y 0-32767, left, right and middle buttons, REL_WHEEL. It sits at
+  the lowest PCI slot free after the display and takes its INTx line after every other function's, so turning it on
+  moves nothing. Queue 0 carries events (8 bytes each), one report delivered whole or not at all and ending with
+  SYN_REPORT; queue 1 (status, LEDs) is read and ignored. Live means the driver set DRIVER_OK; every start and reset bumps
+  a change counter, which `TabletInput` reports and waits on.
 - **pvpanic** (`pvpanic.rs`): port 505H, QEMU's contract; PANICKED ends the run `Power(4)` after the usual quiesce;
   CRASH_LOADED is counted and the run continues.
 - **SMBIOS 3.0** (`boot.rs`): entry point in a read-only legacy ROM page at F0000H, built only for a bzImage direct boot.
@@ -154,8 +165,13 @@ The wire format and methods are the [guide](../guide/control-api.md); `control/p
 0600 socket inside a fresh 0700 folder and renames it into place; one listener thread, at most `MAX_CLIENTS`; each
 connection has a reader and a writer thread, the writer with a send timeout and an `OUTPUT_CAP` on queued bytes, so a
 client that stops reading is dropped and never blocks the server. The server holds an `Irqs::busy` guard so a guest idle
-in HLT waiting for input is not ended as idle. A disconnect releases held keys and buttons. `control/ps2.rs` turns input
-events into 8042 bytes with flow control. With a display, one thread follows the change counter and sends
+in HLT waiting for input is not ended as idle. A disconnect releases held keys and buttons. `control/input.rs` turns input
+events into 8042 bytes or tablet reports with flow control: one delivery thread per device (keyboard, mouse, tablet).
+Positions are latest-wins: one pending position, which never waits; buttons and the wheel go to the device of each
+client's last pointer event (a position the tablet took, or `pointer_motion`), each tablet report carrying that client's
+position; held buttons are counted per device, and a driver restart (a new change count) forgets the tablet's and routes
+every client back to PS/2. With a tablet, one thread follows its change counter and sends `tablet_changed` when liveness
+changes, at most once per 50 ms. With a display, one thread follows the change counter and sends
 `display_changed` at most once per `DISPLAY_CHANGED_EVERY`, always ending with the latest state; a large `snapshot`
 answer is bounded separately so it never delays that notification. `stopped` is queued to every client at shutdown.
 
@@ -166,6 +182,9 @@ answer is bounded separately so it never delays that notification. `stopped` is 
   can still run translations of the old bytes. Needs two concurrent writers to one page with live translations and the
   guest executing device-written bytes within microseconds. Proposed fix: a sequence word odd between clear and post,
   rechecked before publishing; it changes the resident's write protocol, so it needs the gate.
+- Windows (vioinput) ignored a tablet report at exactly (0, 0) (Windows proof, December 18, 2026), so the control
+  server sends (0, 0) as units (1, 0); that Windows moves its pointer for (1, 0) is to be confirmed at the next Windows
+  proof run.
 - virtio-gpu, NVMe and IDE are not built (multi-BAR PCI exists for them).
 - IPv6 and a separate contained network process are not built.
 - qcow2 compression is not supported.

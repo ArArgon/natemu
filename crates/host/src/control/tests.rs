@@ -85,6 +85,7 @@ fn rig_full(ps2: bool, pm: bool, display: Option<Arc<Display>>) -> Rig {
         status: StatusSource { vcpus: 2, started: Instant::now() },
         irqs: board.irqs.clone(),
         display,
+        tablet: None,
     };
     let server = serve(&path, target).unwrap();
     Rig { dir, path, board, cancel, pm, server: Some(server) }
@@ -353,6 +354,32 @@ fn input_without_device_is_an_error() {
     assert!(!r.cancel.cancelled());
 }
 
+/// `pointer_position` on a machine without the tablet: -32001 naming the tablet (also with the 8042, whose events in
+/// the same request are then not sent); out of range or not a number: -32602 naming the field, before any device check.
+#[test]
+fn positions_without_a_tablet_or_out_of_range() {
+    for ps2 in [false, true] {
+        let r = rig(ps2);
+        let mut c = r.client();
+        let at = |x: Value, y: Value| json!({"type": "pointer_position", "x": x, "y": y});
+        let v = c.call(1, "send_input", json!({"events": [at(json!(0.5), json!(0.5))]}));
+        assert_eq!((&v["error"]["code"], &v["error"]["data"]), (&json!(-32001), &json!({"device": "tablet"})), "{v}");
+        for (i, (x, y, field)) in [(json!(1.5), json!(0), "x"), (json!(0), json!(-0.1), "y")].into_iter().enumerate() {
+            let v = c.call(2, "send_input", json!({"events": [key("KeyA", true), at(x, y)]}));
+            assert_eq!(v["error"]["code"], -32602, "{i}: {v}");
+            assert_eq!(v["error"]["data"], json!(format!("events[1].{field}: a number from 0 to 1")));
+        }
+        let v = c.call(3, "send_input", json!({"events": [at(json!("left"), json!(0))]}));
+        assert_eq!(v["error"]["code"], -32602, "{v}");
+        let s = c.status(4);
+        assert_eq!(s["devices"], json!({"ps2": ps2}), "no tablet key without the tablet");
+        if ps2 {
+            let (kbd, _) = r.collect(0, 0);
+            assert!(kbd.is_empty(), "nothing of a refused request reached the keyboard: {kbd:?}");
+        }
+    }
+}
+
 /// `quit` cancels the run (as Ctrl-A x): answered `{}`, the canceller set, the state `stopping`; a `quit` notification
 /// quits too.
 #[test]
@@ -546,6 +573,7 @@ fn socket_rules() {
         status: StatusSource { vcpus: 1, started: Instant::now() },
         irqs: r.board.irqs.clone(),
         display: None,
+        tablet: None,
     };
     let e = serve(&r.path, target()).err().expect("a live socket is refused");
     assert!(e.contains("another program listens on this socket"), "{e}");
