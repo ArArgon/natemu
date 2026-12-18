@@ -532,8 +532,8 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    /// A writer publishing as natemu does (odd `seq`, release fence, the fields, even `seq` with release) as fast as it
-    /// can (200 µs apart: 5000 publications a second, more than any guest flushes), every field a function of one counter, the mode and the
+    /// A writer publishing as natemu does (odd `seq`, release fence, the fields, even `seq` with release) 200 µs
+    /// apart ( 5000 publications a second, more than any guest flushes), every field a function of one counter, the mode and the
     /// damage union changing each
     /// time, the cursor image every 16th; a reader never takes a header whose fields disagree, nor an image of another
     /// shape.

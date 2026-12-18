@@ -402,7 +402,9 @@ so a still screen costs nothing to watch. Resizing the [viewer](viewer.md)'s win
 installed (run `vgpusrv.exe -i` from the viogpudo folder copied to the disk). natemu keeps the shown picture in memory of
 `max_width` x `max_height` x 4 bytes plus 64 KiB, about 33 MB at the default 3840 x 2160; `max_width` and `max_height` are
 at least `width` and `height` and at most 4095, with the same signal limit as `width` and `height`. Windows draws its
-own mouse pointer unless the driver's `HWCursor` registry value is set to 1.
+own mouse pointer unless the driver's `HWCursor` registry value is set to 1. The fallback still needs two pictures of
+`width` x `height` in `vram_mib`: at the 16 MiB default that allows up to 1920 x 1080, so a larger preferred size
+needs a larger `vram_mib`.
 
 ```toml
 [display]

@@ -1,6 +1,6 @@
 # virtio-gpu 2D: build plan (December 18, 2026)
 
-Status: in progress.
+Status: done (outcome at the end); step 6 open.
 
 Builds [the virtio-gpu 2D design](../specs/2026-12-18-virtio-gpu-2d-design.md) on branch `dd-tablet-gpu` (the tablet
 and `shared.rs` are already in it). Machine: the M2 Max (builds, unit tests, framework runs); the Windows proof is an
@@ -55,3 +55,18 @@ one defect: viogpudo attaches its whole 16 MiB segment to a 1024x768 resource, w
 refused; the cap is now QEMU's 16384 entries. `virtio-gpu-cursor` was folded into `virtio-gpu`. The viewer's present
 path is unit-tested only; its first run against a live guest is open. Deviations from the design are in the commit
 messages and `docs/design/devices.md`.
+
+**Deviations from the design**, each in `docs/design/devices.md`: the model lives in `display/virtio_gpu.rs`;
+`Model::reset` publishes the fallback itself (the design had the owner publish); a flush reads into a scratch buffer
+and then writes the present object (the design read straight into it); the header is written by the owner thread or,
+at a reset, by the resetting thread, one at a time under the writer lock; a too-short request answers `ERR_UNSPEC`;
+`SET_SCANOUT` resource 0 keeps the last picture (the design's table said it disables; only a reset returns to the
+fallback); a cursor in an X format keeps its fourth byte as alpha; the per-resource backing cap is 16384 entries; the
+viewer redraws the whole window on a change; the virtio-gpu INTx line comes after the tablet's and audio's.
+
+**Open (from the code review, none blocking):** the viewer in absolute mode carries the guest's cursor image over the
+letterbox too, does not scale the 64 x 64 image with the picture, and redraws on cursor moves it ignores; `snapshot`
+reads the present pixels through a byte slice the owner may be writing (a raw-pointer copy, as the viewer's, would
+avoid the formal data race); `UPDATE_CURSOR` and `MOVE_CURSOR` take any `scanout_id` as scanout 0; the composite
+function's configuration space has no unit test (the VM cases cover it); the perf `gpu` line is checked by no case;
+the viewer has not run against a live guest; the Debian KDE desktop (step 6).

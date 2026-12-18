@@ -95,7 +95,8 @@ pub(crate) trait Model: Send + Sync {
     }
     /// DRIVER_OK: `port` serves this incarnation. Under the state lock: record and signal only (never a port call).
     fn started(&self, port: ModelPort);
-    /// Device reset. Under the state lock: record and signal only.
+    /// Device reset. Under the state lock, with no request of the incarnation in flight: record and signal, or publish
+    /// what needs no port and no guest memory (virtio-gpu returns its picture to the fallback).
     fn reset(&self);
     /// Power-off drain: true once every accepted transmit byte has reached its backend. Polled, never waits; turns
     /// true within the model's own grace, discarding (and counting) what its backend did not take by then.
@@ -109,7 +110,7 @@ pub(crate) enum Read {
     Done,
     /// A reset or stop overtook the request: nothing more may be read or published for it.
     Canceled,
-    /// An extent is not wholly installed guest RAM: nothing was read (the model answers the guest an error).
+    /// An extent is not wholly installed guest RAM: nothing was read (the model decides the answer; virtio-gpu's flush answers OK_NODATA and keeps the picture).
     Outside,
 }
 /// Read-only guest RAM for one model request ([`Model::request_with`]): windowless copies under the request's

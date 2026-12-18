@@ -399,6 +399,9 @@ pub struct VirtioGpu {
     /// Told the shown virtio mode, or `None` when the picture returns to the fallback.
     shown: Box<dyn Fn(Option<Mode>) + Send + Sync>,
     pub stats: Stats,
+    /// Tests only: the time flushes see (`None`, the default, is the clock), so a damage union's age is not wall time.
+    #[cfg(test)]
+    frozen: Mutex<Option<Instant>>,
 }
 
 fn u32_at(b: &[u8], at: usize) -> u32 {
@@ -430,6 +433,8 @@ impl VirtioGpu {
             present: Arc::new(Present::new(max)?),
             shown,
             stats: Stats::default(),
+            #[cfg(test)]
+            frozen: Mutex::new(None),
         }))
     }
     pub fn present(&self) -> &Arc<Present> {
@@ -649,7 +654,7 @@ impl VirtioGpu {
         self.stats.flushes.fetch_add(1, Relaxed);
         let damage = Rect { x: area.x - sc.rect.x, y: area.y - sc.rect.y, w: area.w, h: area.h };
         let big = o.resources[&id].big_endian();
-        if let Some(mode) = self.present.publish_flush(sc.rect.w, sc.rect.h, big, damage, Instant::now()) {
+        if let Some(mode) = self.present.publish_flush(sc.rect.w, sc.rect.h, big, damage, self.now()) {
             (self.shown)(Some(mode));
         }
     }
@@ -720,6 +725,16 @@ fn reply(b: &[u8], kind: u32) -> Vec<u8> {
         r[8..24].copy_from_slice(&b[8..24]);
     }
     r
+}
+
+impl VirtioGpu {
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(t) = *lock(&self.frozen) {
+            return t;
+        }
+        Instant::now()
+    }
 }
 
 impl Model for VirtioGpu {
@@ -1073,6 +1088,8 @@ mod tests {
         assert_eq!(r.shown.lock().unwrap().as_slice(), [Some(r.gpu.present.mode(256, 128, false))]);
         // the guest changes pixels everywhere; a flush of a small rectangle copies only it
         r.paint(300, 200, BASE, |x, y| pat(x, y) ^ 0xff);
+        let t0 = Instant::now();
+        *r.gpu.frozen.lock().unwrap() = Some(t0);
         let seq = r.word(24);
         r.ok(cmd::RESOURCE_FLUSH, &[20, 30, 4, 3, 1, 0]);
         assert_eq!(r.pixel(10, 10), pat(20, 30) ^ 0xff);
@@ -1088,7 +1105,7 @@ mod tests {
         r.ok(cmd::RESOURCE_FLUSH, &[280, 180, 10, 10, 1, 0]);
         assert_eq!(r.word(24), seq);
         // after 100 ms a new union starts at this flush
-        std::thread::sleep(UNION_AGE + Duration::from_millis(20));
+        *r.gpu.frozen.lock().unwrap() = Some(t0 + UNION_AGE + Duration::from_millis(1));
         let seq = r.word(24);
         r.ok(cmd::RESOURCE_FLUSH, &[20, 30, 4, 3, 1, 0]);
         assert_eq!(damage(&r), [seq, 10, 10, 4, 3]);

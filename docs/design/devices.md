@@ -159,7 +159,11 @@ BAR2 its registers, as above, so firmware and boot screens use the Bochs path (O
 BAR2; `Virtio10Dxe` skips it); BAR4 (32 KiB) holds the virtio structures and MSI-X; it has an INTx line. The model is
 2D only, one scanout: control queue 256, cursor queue 16; VERSION_1 and EDID; `GET_DISPLAY_INFO`, `GET_EDID`,
 `RESOURCE_CREATE_2D` (B8G8R8X8, B8G8R8A8, X8R8G8B8, A8R8G8B8), `UNREF`, `ATTACH_BACKING`, `DETACH_BACKING`,
-`SET_SCANOUT`, `TRANSFER_TO_HOST_2D`, `RESOURCE_FLUSH`, `UPDATE_CURSOR`, `MOVE_CURSOR`. Resources are their guest
+`SET_SCANOUT`, `TRANSFER_TO_HOST_2D`, `RESOURCE_FLUSH`, `UPDATE_CURSOR`, `MOVE_CURSOR`. `SET_SCANOUT` with resource 0
+unbinds the scanout but keeps the last picture showing (in the viewer and in `snapshot`), as do a detach and an unref;
+only a device reset returns to the fallback. A flush reads the rows into a scratch buffer first and then writes them
+to the present object, so a canceled read publishes nothing; `Model::reset` publishes the fallback itself (no request
+is in flight then). Resources are their guest
 backing only: a transfer is a no-op beyond its checks, and a flush of the scanout's resource reads the flushed rows from
 guest RAM into the **present object** (a shared object, below), which then is the picture `snapshot` and `framebuffer`
 give. Caps: 1024 resources, 2^20 backing entries in all and 16384 per resource (QEMU's limit; Windows' viogpudo attaches
@@ -224,7 +228,8 @@ apart. Its header, after the common words: `enabled`, `width`, `height`, `format
 the damage union (`since`, x, y, w, h: every flush published after sequence `since`; a new union starts when the old
 one is older than 100 ms or covers the whole picture, or the mode changed), the cursor (`shape` counting image changes,
 `visible`, the hot spot's `x` and `y`, `hot_x`, `hot_y`), `max_width`, `max_height`, and the 64 x 64 cursor image (B, G,
-R, A) at 4096. The sequence word is a seqlock: odd while the owner thread writes the header (pixels are written before,
+R, A) at 4096. The sequence word is a seqlock: odd while natemu writes the header (the owner thread at a flush or cursor change, the resetting thread at a device
+reset, one at a time under the present object's writer lock; pixels are written by the owner thread only, before,
 outside it, and may tear), even after; a reader takes a header only when `seq` was even and the same before and after
 it. The layout is the [control API's `framebuffer`](../guide/control-api.md). natemu never waits for a reader.
 
