@@ -3654,10 +3654,23 @@ unsafe fn try_tier0(
     let scratch = unsafe { &mut *(STAGING_VA as *mut Tier0Scratch) };
     // SAFETY: `ram_page` covers 4096 bytes of guest RAM and `page_off + avail <= 4096`.
     let guest_bytes = unsafe { core::slice::from_raw_parts(ram_page.add(page_off), avail) };
-    let cfg = natemu_abi::tier0::EmitConfig {
+    let reuse_fences = cache::control().reuse_fences;
+    let page_fenced = |f| natemu_abi::execution::reuse_fenced(rip & !4095, true, f);
+    let can_pic = cache::shares(context)
+        && !cache::bits32(context)
+        && cache::user(context)
+        && walked(s) & cache::WALK_GLOBAL == 0
+        && natemu_abi::pic::reaches(rip & !0xfff)
+        && cache::control().reuse == area::REUSE_ON
+        && !cache::tier0_wants_slot(context, [gpa0, u64::MAX])
+        && !page_fenced([s.stop_at, s.stop_at.wrapping_add(1)])
+        && !reuse_fences.iter().any(|&f| page_fenced(f))
+        && (cache::control().pic_test | cache::control().stop_test | cache::control().store_test) == 0;
+    let mut cfg = natemu_abi::tier0::EmitConfig {
         sse_enabled: s.cpu.cr0 & (CR0_EM | CR0_TS) == 0 && s.cpu.cr4 & CR4_OSFXSR != 0,
         promotion_slot: cache::tier0_wants_slot(context, [gpa0, u64::MAX]),
         push_run_ok: s.cpu.stack_traps < natemu_abi::execution::STACK_TRAP_LIMIT,
+        pic: can_pic,
         ..natemu_abi::tier0::EmitConfig::default()
     };
 
@@ -3719,6 +3732,29 @@ unsafe fn try_tier0(
         &mut scratch.relocs_buf,
     ) {
         Ok(e) => e,
+        Err(stop) if stop.reason == natemu_abi::tier0::StopReason::PicReach && cfg.pic => {
+            cache::control().pic_counts[natemu_abi::pic::count::REACH] += 1;
+            cfg.pic = false;
+            match natemu_abi::tier0::emit::emit_block_parts(
+                &header,
+                decoded,
+                live_slice,
+                &cfg,
+                &mut scratch.code_buf,
+                &mut scratch.sites_buf,
+                &mut scratch.links_buf,
+                &mut scratch.relocs_buf,
+            ) {
+                Ok(e) => e,
+                Err(stop) => {
+                    let stats = &mut cache::control().tier0_stats;
+                    stats.blocks_cut += 1;
+                    let idx = usize::from(stop.stop_index).min(stats.stop_index.len() - 1);
+                    stats.stop_index[idx] += 1;
+                    return None;
+                }
+            }
+        }
         Err(stop) => {
             let stats = &mut cache::control().tier0_stats;
             stats.blocks_cut += 1;
@@ -3757,6 +3793,17 @@ unsafe fn try_tier0(
     );
     match out {
         cache::PlaceOutcome::Ready(placed) => {
+            let placed = if placed.flags & cache::TRANSLATION != 0 {
+                match cache::shared_at(placed, rip, block_walked) {
+                    Ok(shared) => shared,
+                    Err(_) => {
+                        unwalk(s);
+                        return Some(ReuseOutcome::Stale);
+                    }
+                }
+            } else {
+                placed
+            };
             let stats = &mut cache::control().tier0_stats;
             stats.blocks_compiled += 1;
             stats.code_bytes += u64::from(emitted.code_len);
@@ -5881,7 +5928,7 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
         // shared translation entered with no record does not say it.)
         match test {
             cache::PIC_TEST_AND => (f.x[0], pc) = (s.cpu.rip, cache::block_full_entry(code)),
-            cache::PIC_TEST_STR => (f.x[0], pc) = (s.cpu.rip & !0xfff, cache::block_code_va(code)),
+            cache::PIC_TEST_STR => (f.x[0], pc) = (s.cpu.rip & !0xfff, cache::block_store_base_va(code)),
             _ => {}
         }
         if matches!(
@@ -6230,7 +6277,7 @@ fn classify_entry(frame: &NativeFrame, b: &Block, elr: u64) -> Option<EntryClass
         elr,
         frame.x[0],
         cache::block_full_entry(b),
-        cache::block_code_va(b),
+        cache::block_store_base_va(b),
         cache::block_entry(b),
         cache::running_rip(b),
         in_stub(b, elr),

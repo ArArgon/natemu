@@ -406,7 +406,7 @@ fn locate(area: Area, pc: u64, x0: Option<u64>) -> Option<(u64, String)> {
         let native = if hot(&b, offset) {
             match b.trampolines().find(|&(_, t)| t == offset) {
                 Some((e, _)) => e - u64::from(b.code),
-                None => offset - b.hot_body(),
+                None => offset.wrapping_sub(b.hot_body()),
             }
         } else {
             offset.wrapping_sub(u64::from(b.code))
@@ -442,6 +442,9 @@ fn locate(area: Area, pc: u64, x0: Option<u64>) -> Option<(u64, String)> {
         format!("in the {prefix}block at {base:#x} ({} guest bytes){tail_note}", b.guest_bytes)
     };
     let at = |s: &Site| page_base.wrapping_add(u64::from(s.guest_offset));
+    if native >= u64::from(b.code_size) {
+        return Some((base, format!("exact: before block entry, {block}")));
+    }
     // Check stubs sit after the body (their native offset in the cold tail, their instruction's start in the body): a PC at
     // or past the first one is in the stub it follows, which stands for its instruction with the state before it.
     let (stubs, inline): (Vec<&Site>, Vec<&Site>) =

@@ -136,8 +136,16 @@ fn split(b: &mut Block, sites: impl Iterator<Item = Site>) -> bool {
         return false;
     }
     let (e, n) = b.exits();
-    let base = u64::from(b.hot) + 4 * e[..n].iter().filter(|&&x| x > b.hot_size).count() as u64;
-    if body != base {
+    let is_pic = b.flags & PIC != 0;
+    let pic_pad = if is_pic { 8 } else { 0 };
+    let base = u64::from(b.hot) + 4 * e[..n].iter().filter(|&&x| x > b.hot_size).count() as u64 + pic_pad;
+    if is_pic {
+        if body != base {
+            unsafe { ((code_write_va() + body - 8) as *mut u32).write_volatile(natemu_abi::execution::NOP) };
+        }
+        unsafe { ((code_write_va() + body - 4) as *mut u32).write_volatile(pic::AND_PAGE) };
+        unsafe { ((code_write_va() + body) as *mut u32).write_volatile(pic::STORE_BASE) };
+    } else if body != base {
         unsafe { ((code_write_va() + body) as *mut u32).write_volatile(natemu_abi::execution::NOP) };
     }
     let mut patch = [0; MAX_LINK_POINTS];
@@ -331,7 +339,7 @@ pub fn native_offset(b: &Block, pc: u64) -> u64 {
     }
     match b.trampolines().find(|&(_, t)| t == x) {
         Some((e, _)) => e - u64::from(b.code),
-        None => x - b.hot_body(),
+        None => x.wrapping_sub(b.hot_body()),
     }
 }
 /// Code-area offset `x` is in `b`'s hot copy (its trampolines and body words).
@@ -462,6 +470,9 @@ pub fn block_entry(b: &Block) -> u64 {
 }
 pub fn block_full_entry(b: &Block) -> u64 {
     b.full_entry_at(exec_code_va())
+}
+pub fn block_store_base_va(b: &Block) -> u64 {
+    b.store_base_at(exec_code_va())
 }
 pub fn block_guard_entry(b: &Block) -> u64 {
     b.guard_entry_at(exec_code_va())
@@ -3049,6 +3060,7 @@ pub fn place_tier0(
     assert_eq!(emitted.promotion_slot, slotted_eligible);
     let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
     links[..links_slice.len()].copy_from_slice(links_slice);
+    let is_pic = emitted.pic;
     let (h_at, want) = if !emitted.promotion_slot
         && emitted.hot_body_end >= natemu_abi::execution::ENTRY_OFFSET
         && emitted.hot_body_end < size
@@ -3056,15 +3068,28 @@ pub fn place_tier0(
         let (e, n) = natemu_abi::execution::exit_offsets(&links, emitted.dispatch_exit);
         if n > 0 {
             let after = e[..n].iter().filter(|&&x| x > emitted.hot_body_end).count() as u64;
-            (emitted.hot_body_end, 4 * after + u64::from(emitted.hot_body_end) + 4)
+            let pic_pad = if is_pic { 8 } else { 0 };
+            (emitted.hot_body_end, 4 * after + pic_pad + u64::from(emitted.hot_body_end) + 4)
         } else {
             (0, 0)
         }
     } else {
         (0, 0)
     };
-    let lead = guard_lead(rip, emitted.guest_bytes, false, context, source_gpa, walked);
-    let relocatable = emitted.relocatable && relocs_slice.len() <= MAX_RELOCS as usize;
+    // Separate `guarded` from `lead != 0` because an unguarded `PIC` block still carries `PIC_LEAD = 16`.
+    let (guarded, lead) = if is_pic {
+        let g = guards_on()
+            && user(context)
+            && !bits32(context)
+            && walked & WALK_GLOBAL == 0
+            && source_gpa[1] == u64::MAX
+            && area::ctlb_frame_ok(0, source_gpa[0]);
+        (g, PIC_LEAD + if g { GUARD_LEAD } else { 0 })
+    } else {
+        let l = guard_lead(rip, emitted.guest_bytes, false, context, source_gpa, walked);
+        (l != 0, l)
+    };
+    let relocatable = !is_pic && emitted.relocatable && relocs_slice.len() <= MAX_RELOCS as usize;
     let reloc_count = if relocatable { relocs_slice.len() } else { 0 };
     let sites_bytes = core::mem::size_of_val(sites_slice);
     let relocs_bytes = 4 * reloc_count;
@@ -3090,7 +3115,8 @@ pub fn place_tier0(
         guest_bytes: emitted.guest_bytes,
         owner: vcpu() as u32,
         flags: TIER0
-            | if lead != 0 { GUARDED } else { 0 }
+            | if guarded { GUARDED } else { 0 }
+            | if is_pic { TRANSLATION | PIC } else { 0 }
             | if emitted.promotion_slot { SLOTTED } else { 0 }
             | if relocatable {
                 RELOCATABLE | ((reloc_count as u32) << RELOCS_SHIFT)
@@ -3112,6 +3138,14 @@ pub fn place_tier0(
         ],
     };
     unsafe {
+        if is_pic {
+            ((code_write_va() + claim.code - 16) as *mut [u32; 4]).write_volatile([
+                0,
+                0,
+                0,
+                pic::AND_PAGE,
+            ]);
+        }
         copy_record(
             (code_write_va() + claim.code) as *mut u8,
             code_bytes.as_ptr(),

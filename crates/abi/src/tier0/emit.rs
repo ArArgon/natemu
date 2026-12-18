@@ -206,7 +206,9 @@ pub fn emit_block_parts(
         relocs: relocs_buf,
         relocs_len: 0,
         relocs_min_off: 0,
-        relocatable: true,
+        relocatable: !cfg.pic,
+        pic: cfg.pic,
+        pic_reach: false,
         sse_enabled: cfg.sse_enabled,
         push_run_ok: cfg.push_run_ok,
         aligned_mask: 0,
@@ -221,7 +223,11 @@ pub fn emit_block_parts(
     e.emit_all(header, insns, live, cfg).map_err(|_| EmitStop {
         stop_index: 0,
         is_system: false,
-        reason: StopReason::BufferTooSmall,
+        reason: if e.pic_reach {
+            StopReason::PicReach
+        } else {
+            StopReason::BufferTooSmall
+        },
     })
 }
 
@@ -236,6 +242,8 @@ struct Emitter<'a> {
     relocs_len: usize,
     relocs_min_off: u32,
     relocatable: bool,
+    pic: bool,
+    pic_reach: bool,
     sse_enabled: bool,
     push_run_ok: bool,
     /// Bitmask of x86 GPRs (`0..16`) currently proven 8-byte aligned along the straight-line body.
@@ -284,9 +292,31 @@ impl<'a> Emitter<'a> {
     fn mark_non_relocatable(&mut self) {
         self.relocatable = false;
         self.relocs_len = 0;
+        if self.pic {
+            self.pic_reach = true;
+        }
     }
 
     fn load_rip_reloc(&mut self, rd: u8, val: u64) -> Result<u32, ()> {
+        if self.pic {
+            let base = self.rip & !0xfff;
+            let k = val.wrapping_sub(base) as i64;
+            let abs = k.unsigned_abs();
+            if abs >= crate::pic::REACH || rd == 28 {
+                self.pic_reach = true;
+                return Err(());
+            }
+            let n = if abs < 4096 || (abs & 0xfff) == 0 { 2 } else { 3 };
+            let Some(words) = crate::pic::form(n, u32::from(rd & 31), k, false) else {
+                self.pic_reach = true;
+                return Err(());
+            };
+            let at_off = self.code.offset();
+            for &w in &words[..n] {
+                self.code.emit(w)?;
+            }
+            return Ok(at_off);
+        }
         let at_off = self.code.load_rip_u64(rd, val)?;
         let n_words = if val >> 48 != 0 { 4 } else { 3 };
         if self.relocatable {
@@ -337,8 +367,8 @@ impl<'a> Emitter<'a> {
         live: &[FlagInfo],
         cfg: &EmitConfig,
     ) -> Result<EmittedBlock, ()> {
-        // 4-byte JITCodeHeader slot (0..4); entry body begins at `ENTRY_OFFSET` (4).
-        self.code.emit(0)?;
+        // 4-byte JITCodeHeader slot (0..4): `STORE_BASE` for PIC, `0` for absolute; entry body begins at `ENTRY_OFFSET` (4).
+        self.code.emit(if self.pic { crate::pic::STORE_BASE } else { 0 })?;
         let body_offset = self.code.offset();
         if cfg.promotion_slot {
             self.code.nop()?;
@@ -577,6 +607,9 @@ impl<'a> Emitter<'a> {
             }
         }
 
+        if self.pic_reach {
+            return Err(());
+        }
         Ok(EmittedBlock {
             code_len: self.code.offset(),
             body_offset,
@@ -591,6 +624,7 @@ impl<'a> Emitter<'a> {
             end_reason: header.end_reason,
             next_stop_index: header.next_stop_index,
             promotion_slot: cfg.promotion_slot,
+            pic: self.pic,
         })
     }
 
@@ -2883,6 +2917,10 @@ impl<'a> Emitter<'a> {
                         self.emit_cond_exit(cc, target, ExitFlags::Ready)?;
                     }
                 } else {
+                    if self.pic {
+                        self.pic_reach = true;
+                        return Err(());
+                    }
                     if cc == 6 || cc == 7 {
                         self.ensure_cf_inverted(true)?;
                     }
@@ -3286,6 +3324,10 @@ impl<'a> Emitter<'a> {
                     self.ensure_cf_inverted(true)?;
                     self.emit_link_point(target)?;
                 } else {
+                    if self.pic {
+                        self.pic_reach = true;
+                        return Err(());
+                    }
                     self.mark_non_relocatable();
                     self.code.load_u64(SCR_T1, target)?;
                     let br = self.code.b(0)?;
@@ -3304,6 +3346,10 @@ impl<'a> Emitter<'a> {
                     self.ensure_cf_inverted(true)?;
                     self.emit_link_point(target)?;
                 } else {
+                    if self.pic {
+                        self.pic_reach = true;
+                        return Err(());
+                    }
                     self.mark_non_relocatable();
                     self.code.load_u64(SCR_T1, target)?;
                     let br = self.code.b(0)?;

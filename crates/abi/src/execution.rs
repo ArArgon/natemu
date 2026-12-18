@@ -3617,11 +3617,24 @@ pub mod cache {
         /// Where an entry with x0 = its RIP enters in executable code base `base`.
         pub fn full_entry_at(&self, base: u64) -> u64 {
             if self.flags & PIC != 0 {
-                self.code_va_at(base) - 4
+                if self.hot_size != 0 {
+                    base + self.hot_body() - 4
+                } else {
+                    self.code_va_at(base) - 4
+                }
             } else if self.flags & GUARDED != 0 {
                 self.guard_entry_at(base)
             } else {
                 self.entry_at(base)
+            }
+        }
+        /// Where a [`PIC`] block's `STORE_BASE` (`str x0, [x28, #PAGE_BASE]`) sits in executable code base `base`
+        /// (`hot_body` when split, else `code`); equals `code_va_at(base)` for non-PIC blocks.
+        pub fn store_base_at(&self, base: u64) -> u64 {
+            if self.flags & PIC != 0 && self.hot_size != 0 {
+                base + self.hot_body()
+            } else {
+                self.code_va_at(base)
             }
         }
         /// Where an entry with x0 = its RIP enters (an L1 entry, an `svc`-word link): a [`PIC`] block's `and x0, x0,
@@ -3647,7 +3660,12 @@ pub mod cache {
         pub fn guard_stub(&self, guest_state_va: u64) -> [u32; 16] {
             let at = self.code as u64 - self.guard_lead() as u64;
             if self.flags & PIC != 0 {
-                guard_words_pic(at, self.code as u64 - 4, self.source_gpa[0], self.page_generations[0], guest_state_va)
+                let target = if self.hot_size != 0 {
+                    self.hot_body() - 4
+                } else {
+                    self.code as u64 - 4
+                };
+                guard_words_pic(at, target, self.source_gpa[0], self.page_generations[0], guest_state_va)
             } else {
                 guard_words(at, self.entry() - CODE_VA, self.rip, self.source_gpa[0], self.page_generations[0], guest_state_va)
             }
@@ -3671,7 +3689,8 @@ pub mod cache {
         /// Aligns the hot entry PC (`hot_body + ENTRY_OFFSET`) to an 8-byte boundary (0 or 4 bytes of padding).
         pub fn hot_body_for(&self) -> u32 {
             let (e, n) = self.exits();
-            let base = self.hot + 4 * e[..n].iter().filter(|&&x| x > self.hot_size).count() as u32;
+            let pic_pad = if self.flags & PIC != 0 { 8 } else { 0 };
+            let base = self.hot + 4 * e[..n].iter().filter(|&&x| x > self.hot_size).count() as u32 + pic_pad;
             if (base + super::ENTRY_OFFSET) & 7 != 0 { base + 4 } else { base }
         }
         /// Hot/cold, a split block: each exit word's code-area offset and its trampoline's: in place for an exit in its body
