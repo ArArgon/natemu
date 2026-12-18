@@ -260,9 +260,10 @@ def test_control_inputs_runs_the_control_prepare(monkeypatch, tmp_path):
 
 def test_new_paths_are_components(monkeypatch, tmp_path):
     stub = {n: tmp_path / n for n in ('fio_prep', 'stress_ng', 'block_inputs', 'network_rootfs', 'qemu_user', 'corpus', 'fetch',
-                                      'matrix_inputs', 'platform_inputs', 'console_inputs', 'control_inputs', 'display_inputs')}
+                                      'matrix_inputs', 'platform_inputs', 'console_inputs', 'control_inputs', 'display_inputs',
+                                      'audio_inputs')}
     for n in ('fio_prep', 'stress_ng', 'block_inputs', 'network_rootfs', 'matrix_inputs', 'platform_inputs', 'console_inputs',
-              'control_inputs', 'display_inputs'):
+              'control_inputs', 'display_inputs', 'audio_inputs'):
         monkeypatch.setattr(inputs, n, lambda n=n: stub[n])
     monkeypatch.setattr(inputs, 'corpus', lambda g, *a: stub['corpus'])
     monkeypatch.setattr(inputs.artifacts, 'qemu_user', lambda: stub['qemu_user'])
@@ -272,7 +273,7 @@ def test_new_paths_are_components(monkeypatch, tmp_path):
     assert parts[inputs.FIO_PREP] == stub['fio_prep'] and parts[inputs.STRESS] == stub['stress_ng']
     assert parts[inputs.MATRIX] == stub['matrix_inputs'] and parts[inputs.PLATFORM] == stub['platform_inputs']
     assert parts[inputs.CONSOLE] == stub['console_inputs'] and parts[inputs.CONTROL] == stub['control_inputs']
-    assert parts[inputs.DISPLAY] == stub['display_inputs']
+    assert parts[inputs.DISPLAY] == stub['display_inputs'] and parts[inputs.AUDIO] == stub['audio_inputs']
 
 
 # ---------------------------------------------------------------- IO5 inputs (stubbed prepare)
@@ -459,6 +460,47 @@ def test_display_inputs_runs_the_display_prepare(monkeypatch, tmp_path):
                                                            '--kms-pattern': tmp_path / 'kms' / 'kms_pattern'}
     assert d.name == 'display' and (d / 'inputs.json').exists()
     assert inputs.DISPLAY == 'devices-display/display' and inputs.DISPLAY in inputs.PATHS
+
+
+def test_pcm_tone_builds_like_kms_pattern(monkeypatch, tmp_path):
+    """static_program('pcm_tone'): the same recipe as kms_pattern, its /recipe holding pcm_tone.c instead; the entry is
+    named after the source."""
+    monkeypatch.setenv('NATEMU_TEST_CACHE', str(tmp_path / 'c'))
+    monkeypatch.setattr(inputs.artifacts, 'build_env', lambda: 'env')
+    monkeypatch.setattr(inputs.artifacts, 'build_env_described', lambda: {'builder': 'test'})
+    seen = []
+    def fake(name, recipe, work, script='container.sh', pins_to=None, **kw):
+        seen.append((name, sorted(p.name for p in recipe.iterdir()), script))
+        (work / 'pcm_tone').write_bytes(_static_elf()); (work / 'build.log').write_text('ok')
+    monkeypatch.setattr(inputs, '_in_container', fake)
+    d = inputs.static_program('pcm_tone')
+    assert seen == [('pcm-tone', ['debs.sha256', 'kms_pattern.sh', 'packages.txt', 'pcm_tone.c'], 'kms_pattern.sh')]
+    assert sorted(p.name for p in d.iterdir()) == ['build.log', 'pcm_tone', 'provenance.json']
+
+
+def test_audio_inputs_runs_the_audio_prepare(monkeypatch, tmp_path):
+    """tests/devices/run_audio.py prepare, from pcm_tone and the platform runner's three downloads; the input root holds
+    it at devices-audio/audio."""
+    monkeypatch.setenv('NATEMU_TEST_CACHE', str(tmp_path / 'c'))
+    files = {n: tmp_path / n for n in ('debian-netboot-linux', 'debian-kernel-deb', 'busybox-static-deb')}
+    for f in files.values(): f.write_text(f.name)
+    (tmp_path / 'tone').mkdir(); (tmp_path / 'tone' / 'pcm_tone').write_text('elf')
+    monkeypatch.setattr(inputs.resources, 'fetch', lambda n: files[n])
+    monkeypatch.setattr(inputs, 'static_program', lambda source: tmp_path / 'tone')
+    calls = []
+    def runner(script, *args):
+        a = dict(zip(args[1::2], args[2::2])); calls.append((script, args[0], a))
+        a['--out'].mkdir(); (a['--out'] / 'inputs.json').write_text('{}')
+    monkeypatch.setattr(inputs, '_runner', runner)
+    d = inputs.audio_inputs()
+    script, command, a = calls[0]
+    assert script.as_posix().endswith('tests/devices/run_audio.py') and command == 'prepare'
+    assert {k: v for k, v in a.items() if k != '--out'} == {'--kernel': str(files['debian-netboot-linux']),
+                                                           '--kernel-deb': str(files['debian-kernel-deb']),
+                                                           '--busybox-deb': str(files['busybox-static-deb']),
+                                                           '--pcm-tone': tmp_path / 'tone' / 'pcm_tone'}
+    assert d.name == 'audio' and (d / 'inputs.json').exists()
+    assert inputs.AUDIO == 'devices-audio/audio' and inputs.AUDIO in inputs.PATHS
 
 
 def test_glmark2_inputs_record_the_userland_and_refuse_an_unpadded_one(monkeypatch, tmp_path):

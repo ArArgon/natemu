@@ -80,6 +80,8 @@ pub struct Target {
     pub irqs: Irqs,
     /// The display (`None`: `snapshot` and `framebuffer` are -32001).
     pub display: Option<Arc<Display>>,
+    /// The audio controller (`None`: `audio` is -32001).
+    pub audio: Option<Arc<crate::hda::Hda>>,
 }
 
 /// What the client threads share.
@@ -89,6 +91,7 @@ struct Shared {
     cancel: Canceller,
     status: StatusSource,
     display: Option<Arc<Display>>,
+    audio: Option<Arc<crate::hda::Hda>>,
     /// `quit` was asked or the run ended.
     stopping: AtomicBool,
 }
@@ -158,6 +161,7 @@ pub fn serve(path: &Path, target: Target) -> crate::Result<Server> {
         cancel: target.cancel,
         status: target.status,
         display: target.display,
+        audio: target.audio,
         stopping: AtomicBool::new(false),
     });
     let clients = Arc::new(Mutex::new(Vec::new()));
@@ -650,10 +654,12 @@ impl Shared {
     /// Carries out one call for `client`, with the descriptors its answer carries.
     fn call(&self, client: ps2::ClientId, call: &Call) -> Answer {
         match call {
-            Call::Framebuffer => match self.framebuffer() {
-                Ok((value, fd)) => Answer { outcome: Ok(value), fds: vec![fd] },
-                Err(e) => Answer { outcome: Err(e), fds: Vec::new() },
-            },
+            Call::Framebuffer | Call::Audio => {
+                match if *call == Call::Audio { self.audio() } else { self.framebuffer() } {
+                    Ok((value, fd)) => Answer { outcome: Ok(value), fds: vec![fd] },
+                    Err(e) => Answer { outcome: Err(e), fds: Vec::new() },
+                }
+            }
             call => Answer { outcome: self.call_plain(client, call), fds: Vec::new() },
         }
     }
@@ -668,6 +674,16 @@ impl Shared {
         let mut value = mode_json(&mode);
         value["size"] = json!(display.vram().len());
         Ok((value, fd))
+    }
+
+    /// `audio`: the ring's kind, version and size, and a duplicate of its read-only descriptor.
+    fn audio(&self) -> Result<(Value, OwnedFd), Error> {
+        let hda = self.audio.as_ref().ok_or_else(|| Error::no_device("audio"))?;
+        let ring = hda.ring();
+        let fd = ring.fd().try_clone_to_owned().map_err(|e| {
+            Error::new(ErrorCode::NoDevice).with_data(json!({"device": "audio", "error": e.to_string()}))
+        })?;
+        Ok((json!({"kind": "audio", "version": crate::hda::RING_VERSION, "size": ring.len()}), fd))
     }
 
     /// `snapshot`: the picture as a base64 PNG.
@@ -688,7 +704,7 @@ impl Shared {
     /// The calls whose answers carry no descriptor.
     fn call_plain(&self, client: ps2::ClientId, call: &Call) -> Result<Value, Error> {
         match call {
-            Call::Framebuffer => unreachable!("answered by call"),
+            Call::Framebuffer | Call::Audio => unreachable!("answered by call"),
             Call::Snapshot(_) => self.snapshot(),
             Call::SendInput(p) => {
                 check_motion(&p.events)?;

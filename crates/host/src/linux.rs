@@ -196,6 +196,8 @@ struct Wanted {
     mapped_testdev: bool,
     /// The display ([`Boot::display`]).
     display: bool,
+    /// The audio controller ([`Boot::audio`]).
+    audio: bool,
     /// The slot the machine type's chipset functions hold (a firmware boot: `pci::chipset::SLOT`), which no device here
     /// may take (never the network or entropy device's fixed slot); `None` in a kernel boot, whose board has no chipset
     /// functions.
@@ -215,6 +217,7 @@ impl Wanted {
             testdev: false,
             mapped_testdev: false,
             display: false,
+            audio: false,
             chipset: None,
         }
     }
@@ -233,6 +236,8 @@ enum Kind {
     MappedTestDev,
     /// The display ([`crate::display`]): function 0 of its slot, no INTx line.
     Display,
+    /// The audio controller ([`crate::hda`]): function 0 of its slot, an INTx line.
+    Audio,
 }
 /// Where one device lives: both the ACPI tables and the device wiring in `prepare` read this, so they cannot disagree.
 #[derive(Clone, Copy, Debug)]
@@ -427,6 +432,25 @@ fn place_lines(w: &Wanted, shared: bool) -> Result<Vec<Placed>> {
                 gsi: 0,
             },
             intx: 0,
+        });
+    }
+    // The audio controller last: the lowest slot still free, so turning it on moves no other function, and the next
+    // line of the same round robin (a line of its own in the fallback).
+    if w.audio {
+        let held: Vec<u8> = out.iter().filter(|p| p.pci).map(|p| p.slot).collect();
+        let slot = (1..32u8)
+            .find(|s| !held.contains(s) && Some(*s) != w.chipset)
+            .ok_or("audio.device: PCI slots 1-31 are all used")?;
+        let i = if shared { next % pool.len().max(1) } else { next };
+        let intx = *pool.get(i).ok_or_else(|| {
+            format!("no interrupt line left for PCI slot {slot} (lines 16-23 are all held)")
+        })?;
+        out.push(Placed {
+            kind: Kind::Audio,
+            pci: true,
+            slot,
+            res: BLOCK_RESOURCE,
+            intx,
         });
     }
     Ok(out)
@@ -646,6 +670,10 @@ pub struct Boot {
     /// device memory, the EDID's preferred mode `width` x `height` ([`crate::display::Spec::check`] refuses others). It
     /// installs the bus even when every virtio device is on MMIO. Default none.
     pub display: Option<crate::display::Spec>,
+    /// The audio controller (`[audio] device = "hda"`, [`crate::hda`]): an Intel HDA controller (ICH6) with one output
+    /// stream, at the lowest PCI slot still free after the display, on an INTx line. Its output goes to the ring the
+    /// control method `audio` hands out, and to `debug.io.audio_wav`. Default off.
+    pub audio: bool,
     /// EL0 sampler (docs/dev/el0-sampler.md; default none): ring each vCPU's sample bell and write
     /// `NAME.samples` and `NAME.objects` ([`crate::sampler`]), with the guest's control port at F8H-FBH
     /// ([`crate::profile_port`]). Only a resident built with its `profile` feature samples; others are never rung.
@@ -705,6 +733,7 @@ impl Boot {
             ps2: false,
             host_info: false,
             display: None,
+            audio: false,
             profile: None,
             firmware: None,
         }
@@ -731,6 +760,7 @@ impl Boot {
             testdev: self.debug.io.pci_testdev,
             mapped_testdev: self.debug.io.mapped_testdev,
             display: self.display.is_some(),
+            audio: self.audio,
             chipset: self.firmware.is_some().then_some(crate::pci::chipset::SLOT),
         })
     }
@@ -1033,6 +1063,7 @@ impl Boot {
         }
         let mut net = None;
         let mut display = None;
+        let mut hda = None;
         for p in placed {
             if p.kind == Kind::TestDev {
                 bus.add(p.slot, 0, crate::pci::testdev::TestDev::new(0))?;
@@ -1052,6 +1083,16 @@ impl Boot {
                 continue;
             }
             let gsi = if p.pci { p.intx } else { p.res.gsi } as usize;
+            if p.kind == Kind::Audio {
+                let wav = match &self.debug.io.audio_wav {
+                    Some(path) => Some(crate::hda::wav::Wav::open(path)?),
+                    None => None,
+                };
+                let controller = crate::hda::Hda::new(Arc::new(irqs.clone()), gsi, p.slot, wav)?;
+                bus.add(p.slot, 0, controller.clone())?;
+                hda = Some(controller);
+                continue;
+            }
             if p.kind == Kind::Ahci {
                 let mut ports = Vec::new();
                 for d in self.disks.iter().filter(|d| d.bus == DiskBus::Sata) {
@@ -1079,7 +1120,7 @@ impl Boot {
                     }
                     disk
                 }
-                Kind::TestDev | Kind::MappedTestDev | Kind::Display | Kind::Ahci => {
+                Kind::TestDev | Kind::MappedTestDev | Kind::Display | Kind::Ahci | Kind::Audio => {
                     unreachable!("added above")
                 }
                 Kind::Net => {
@@ -1140,6 +1181,7 @@ impl Boot {
             board,
             virtio,
             ahci,
+            hda,
             net: Mutex::new(net),
             fexc: self.fexc,
             max_block: self.max_block,
@@ -1224,6 +1266,8 @@ pub struct Prepared {
     board: clock::Board,
     virtio: Vec<Arc<crate::virtio::Virtio>>,
     ahci: Option<Arc<crate::ahci::Ahci>>,
+    /// [`Boot::audio`]: the audio controller.
+    hda: Option<Arc<crate::hda::Hda>>,
     /// The network backend, taken by the run.
     net: Mutex<Option<crate::virtio::Slirp>>,
     fexc: PathBuf,
@@ -1512,6 +1556,9 @@ impl Prepared {
             if let Some(controller) = &self.ahci {
                 controller.stop();
             }
+            if let Some(controller) = &self.hda {
+                controller.stop();
+            }
             stops.end(v);
             // X4: one vCPU's end ends the machine's run; the first to end (not cancelled) is reported as the run's cause.
             if !matches!(stop, Ok(Stop::Cancelled)) {
@@ -1620,6 +1667,19 @@ impl Prepared {
                     result
                 })
             });
+            // The audio controller's owner thread: the CORB/RIRB exchange and the stream's fetches.
+            let hda_thread = self.hda.as_ref().map(|controller| {
+                scope.spawn(|| {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        controller.run(backing, &machine, &stops, &self.cancel)
+                    }))
+                    .unwrap_or_else(|_| Err("hda owner panicked".into()));
+                    if result.is_err() {
+                        owners::cancel_owners(&self.cancel);
+                    }
+                    result
+                })
+            });
             // The network backend ends once the device stops or drains.
             let net = self.net.lock().unwrap().take().map(|backend| {
                 scope.spawn(|| {
@@ -1673,8 +1733,11 @@ impl Prepared {
             if let Some(controller) = &self.ahci {
                 controller.stop();
             }
+            if let Some(controller) = &self.hda {
+                controller.stop();
+            }
             let mut io_result = Ok(());
-            for thread in io.into_iter().chain(ahci_thread).chain(net) {
+            for thread in io.into_iter().chain(ahci_thread).chain(hda_thread).chain(net) {
                 let result = thread
                     .join()
                     .unwrap_or_else(|_| Err("device owner panicked".into()));
@@ -1734,6 +1797,9 @@ impl Prepared {
         // counts on stderr after the run, for `tools/bench/run.py` (`fp_hist`: cause * 8 + class, see `cache::Control`).
         if backing.debug.run.counters {
             backing.report_counters();
+            if let Some(controller) = &self.hda {
+                eprintln!("natemu-hda {}", controller.report());
+            }
         }
         if let Some(e) = supervision.error {
             return Err(e);
@@ -1848,6 +1914,10 @@ impl Prepared {
     /// [`crate::irq::Irqs::busy`] guard while input can still arrive ([`crate::ps2`]).
     pub fn ps2(&self) -> Option<&crate::ps2::Ps2Input> {
         self.ps2.as_ref()
+    }
+    /// [`Boot::audio`]: the audio controller (`None` without one).
+    pub fn audio(&self) -> Option<Arc<crate::hda::Hda>> {
+        self.hda.clone()
     }
     /// [`Boot::display`]: the display function, its framebuffer and published mode (`None` without a display).
     pub fn display(&self) -> Option<Arc<crate::display::Display>> {
@@ -2586,6 +2656,7 @@ mod placement_tests {
             testdev: false,
             mapped_testdev: false,
             display: false,
+            audio: false,
             chipset: None,
         }
     }
@@ -2799,7 +2870,7 @@ mod placement_tests {
         for (w, slot) in [
             (wanted(&[], Mmio), 1),
             (wanted(&[Mmio; 3], Mmio), 1),
-            (Wanted { rng: Some(Pci), disks: vec![], net: None, consoles: vec![], ahci: false, testdev: false, mapped_testdev: false, display: false, chipset: None }, 1),
+            (Wanted { rng: Some(Pci), disks: vec![], net: None, consoles: vec![], ahci: false, testdev: false, mapped_testdev: false, display: false, audio: false, chipset: None }, 1),
             (wanted(&[], Pci), 1),
             (wanted(&[Pci], Pci), 4),
             (wanted(&[Pci; 3], Pci), 6),
@@ -2846,6 +2917,29 @@ mod placement_tests {
         assert_eq!(
             place(&Wanted { display: true, ..wanted(&[Pci; 29], Pci) }).unwrap_err(),
             "display.device: PCI slots 1-31 are all used"
+        );
+    }
+    /// The audio controller: the lowest slot still free after the display, on the next line of the shared round robin
+    /// (a _PRT entry); nothing else moves.
+    #[test]
+    fn audio_takes_the_lowest_free_slot_after_the_display() {
+        for (w, slot, line) in [
+            (wanted(&[], Mmio), 1, 16),
+            (Wanted { display: true, ..wanted(&[], Mmio) }, 2, 16),
+            (Wanted { display: true, ..wanted(&[Pci], Pci) }, 5, 16),
+            (Wanted { display: true, ahci: true, ..wanted(&[Pci], Pci) }, 6, 17),
+        ] {
+            let before = place(&w).unwrap();
+            let p = place(&Wanted { audio: true, ..w }).unwrap();
+            let a = p.last().unwrap();
+            assert_eq!((a.kind, a.pci, a.slot, a.intx), (Kind::Audio, true, slot, line));
+            assert_eq!(format!("{:?}", &p[..p.len() - 1]), format!("{before:?}"), "nothing else moves");
+            let plan = plan_tables(1, boot::ACPI_NVS.0, &p, 1 << 30).unwrap();
+            assert!(plan.functions.contains(&(slot, line)), "a _PRT entry");
+        }
+        assert_eq!(
+            place(&Wanted { audio: true, ..wanted(&[Pci; 29], Pci) }).unwrap_err(),
+            "audio.device: PCI slots 1-31 are all used"
         );
     }
     /// An MMIO disk after the PCI disks have taken every disk slot (29 in a kernel boot, 28 with the chipset's slot kept)

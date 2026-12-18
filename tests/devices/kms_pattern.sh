@@ -1,9 +1,9 @@
 #!/bin/bash
-# kms_pattern.sh: build tests/devices/kms_pattern.c as one static x86-64 binary in the amd64 Debian builder;
-# testkit/inputs.py kms_pattern() runs it with /recipe holding kms_pattern.c, this script, and the sysroot pins it
-# shares with the stress-ng recipe (tools/io/stress-ng/packages.txt and debs.sha256: Debian trixie's gcc 14, glibc
-# 2.41 and linux-libc-dev 6.12.107, the guest kernel's own UAPI headers, from snapshot SNAP). /work gets kms_pattern
-# and build.log.
+# kms_pattern.sh: build the one C source in /recipe (tests/devices/kms_pattern.c or pcm_tone.c) as one static x86-64
+# binary named after it, in the amd64 Debian builder; testkit/inputs.py static_program() runs it with /recipe holding that
+# source, this script, and the sysroot pins it shares with the stress-ng recipe (tools/io/stress-ng/packages.txt and
+# debs.sha256: Debian trixie's gcc 14, glibc 2.41 and linux-libc-dev 6.12.107, the guest kernel's own UAPI headers, from
+# snapshot SNAP). /work gets the binary and build.log.
 #
 # The sysroot is tools/io/stress-ng/container.sh's: a private apt with an empty package database downloads exactly
 # the pinned archives, checked against debs.sha256, and dpkg -x unpacks them into $S; the compiler runs from there.
@@ -40,6 +40,9 @@ for f in "$S"/usr/lib/x86_64-linux-gnu/*.so*; do
 done
 export PATH=$S/usr/bin:$PATH LD_LIBRARY_PATH=$NL
 # Fixed target flags (no -march=native): the build does not depend on the machine it runs on.
-x86_64-linux-gnu-gcc-14 --sysroot="$S" -static -O2 -march=x86-64 -Wall -Wextra -Werror -o /work/kms_pattern \
-    /recipe/kms_pattern.c > /work/build.log 2>&1 || { cat /work/build.log >&2; exit 1; }
+SRC=$(ls /recipe/*.c)
+[ "$(printf '%s\n' "$SRC" | wc -l)" = 1 ] || { echo "expected one C source in /recipe, found: $SRC" >&2; exit 1; }
+NAME=$(basename "$SRC" .c)
+x86_64-linux-gnu-gcc-14 --sysroot="$S" -static -O2 -march=x86-64 -Wall -Wextra -Werror -o "/work/$NAME" \
+    "$SRC" -lm > /work/build.log 2>&1 || { cat /work/build.log >&2; exit 1; }
 x86_64-linux-gnu-gcc-14 --version | head -1 >> /work/build.log

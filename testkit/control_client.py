@@ -158,6 +158,17 @@ class Control:
             raise RuntimeError(f'framebuffer: {len(fds)} descriptors came with the answer, expected 1')
         return r, fds[0]
 
+    def audio(self, timeout: float | None = None) -> tuple:
+        """The audio ring's kind, version and size, and its descriptor, which the caller maps read-only and closes
+        (docs/guide/control-api.md#audio)."""
+        for fd in self.take_fds(): os.close(fd)
+        r = self.call('audio', None, timeout)
+        fds = self.take_fds()
+        if len(fds) != 1:
+            for fd in fds: os.close(fd)
+            raise RuntimeError(f'audio: {len(fds)} descriptors came with the answer, expected 1')
+        return r, fds[0]
+
     def display_changes(self) -> list:
         """The `display_changed` notifications' params received so far, in order."""
         return [m.get('params') for m in self.notifications if isinstance(m, dict) and m.get('method') == 'display_changed']

@@ -65,6 +65,10 @@ fn rig_with(ps2: bool, pm: bool) -> Rig {
 }
 
 fn rig_full(ps2: bool, pm: bool, display: Option<Arc<Display>>) -> Rig {
+    rig_audio(ps2, pm, display, false)
+}
+
+fn rig_audio(ps2: bool, pm: bool, display: Option<Arc<Display>>, audio: bool) -> Rig {
     let dir = Dir::new();
     let path = dir.path("c.sock");
     let board = board();
@@ -85,6 +89,7 @@ fn rig_full(ps2: bool, pm: bool, display: Option<Arc<Display>>) -> Rig {
         status: StatusSource { vcpus: 2, started: Instant::now() },
         irqs: board.irqs.clone(),
         display,
+        audio: audio.then(|| crate::hda::Hda::new(Arc::new(board.irqs.clone()), 16, 5, None).unwrap()),
     };
     let server = serve(&path, target).unwrap();
     Rig { dir, path, board, cancel, pm, server: Some(server) }
@@ -546,6 +551,7 @@ fn socket_rules() {
         status: StatusSource { vcpus: 1, started: Instant::now() },
         irqs: r.board.irqs.clone(),
         display: None,
+        audio: None,
     };
     let e = serve(&r.path, target()).err().expect("a live socket is refused");
     assert!(e.contains("another program listens on this socket"), "{e}");
@@ -685,6 +691,32 @@ fn display_methods_need_the_display() {
     assert_eq!(c.status(3)["devices"], json!({"ps2": true}), "as before the display existed");
     let v = c.call(4, "snapshot", json!({"format": "jpeg"}));
     assert_eq!(v["error"]["code"], -32602, "{v}");
+}
+
+/// `audio`: -32001 naming the device without the controller; with it, the ring's kind, version and size and one
+/// descriptor, which maps read-only (not writable) and starts with the shared-object header of kind audio.
+#[test]
+fn audio_passes_the_ring() {
+    let r = rig(true);
+    let v = r.client().call(1, "audio", Value::Null);
+    assert_eq!(v["error"], json!({"code": -32001, "message": "Device absent", "data": {"device": "audio"}}), "{v}");
+    let r = rig_audio(true, false, None, true);
+    let mut c = FdClient::connect(&r.path);
+    c.send(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"audio\"}\n");
+    let (v, fds) = c.answer();
+    let size = 16384 + 65536 * 4;
+    assert_eq!(v["result"], json!({"kind": "audio", "version": 1, "size": size}), "{v}");
+    assert_eq!(fds.len(), 1);
+    let fd = fds[0].as_raw_fd();
+    let rw = unsafe { libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd, 0) };
+    assert_eq!(rw, libc::MAP_FAILED, "not writable");
+    let base = unsafe { libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ, libc::MAP_SHARED, fd, 0) };
+    assert_ne!(base, libc::MAP_FAILED);
+    let words = unsafe { std::slice::from_raw_parts(base.cast::<u64>(), 10) };
+    assert_eq!(words[0], crate::shared::MAGIC);
+    assert_eq!(words[1], u64::from(crate::shared::KIND_AUDIO) | 1 << 32);
+    assert_eq!((words[2], words[6], words[7], words[8], words[9]), (16384, 48000, 2, 2, 65536));
+    unsafe { libc::munmap(base, size) };
 }
 
 /// Before the guest enables the display (and after it disables it): -32004, never an empty picture; query_status says

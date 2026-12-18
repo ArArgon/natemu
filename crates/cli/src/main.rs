@@ -684,6 +684,7 @@ fn run(launch: &mut Launch, starts: u32) -> natemu::Result<Stop> {
                 },
                 irqs: prepared.irqs().clone(),
                 display: prepared.display(),
+                audio: prepared.audio(),
             },
         )?),
         None => None,

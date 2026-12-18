@@ -124,6 +124,8 @@ pub struct Config {
     pub display_on: bool,
     /// `[display] vram_mib`, `width`, `height` (32, 1024, 768); checked by `natemu::display::Spec::check`.
     pub display: natemu::display::Spec,
+    /// The audio controller (`[audio] device = "hda"`, default `"none"`): an Intel HDA controller on the PCI bus.
+    pub audio_on: bool,
     /// The keys the file or `--set` assigned (`machine.ram`, `debug.pcid.slots`; a listed device as `disk.ID`): a caller
     /// whose own default differs from the format's keeps its default for a key not given ([`Config::gave`]).
     pub given: BTreeSet<String>,
@@ -234,6 +236,7 @@ impl Config {
             control_socket: None,
             display_on: false,
             display: natemu::display::Spec::default(),
+            audio_on: false,
             given: BTreeSet::new(),
         }
     }
@@ -357,6 +360,15 @@ fn display_device(v: &str) -> Res<bool> {
     }
 }
 
+/// `[audio] device`: `"hda"` (the audio controller on) or `"none"`.
+fn audio_device(v: &str) -> Res<bool> {
+    match v {
+        "hda" => Ok(true),
+        "none" => Ok(false),
+        _ => Err(format!("unknown audio device {v:?}: hda or none")),
+    }
+}
+
 fn disk_bus(v: &str) -> Res<DiskBus> {
     match v {
         "virtio" => Ok(DiskBus::Virtio),
@@ -392,6 +404,12 @@ struct FileConfig {
     console: Vec<FConsole>,
     control: Option<FControl>,
     display: Option<FDisplay>,
+    audio: Option<FAudio>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FAudio {
+    device: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -578,7 +596,7 @@ pub fn load_file(path: &Path) -> Res<Config> {
     let base = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     apply_file(&mut cfg, parsed, base)?;
     if let Some(mut d) = debug {
-        for p in [&mut d.run.perf_log, &mut d.io.debugcon, &mut d.profile.name, &mut d.translation.record_requests] {
+        for p in [&mut d.run.perf_log, &mut d.io.debugcon, &mut d.io.audio_wav, &mut d.profile.name, &mut d.translation.record_requests] {
             if let Some(path) = p.as_mut() {
                 *path = rel(base, path);
             }
@@ -756,6 +774,9 @@ fn apply_file(cfg: &mut Config, f: FileConfig, base: &Path) -> Res<()> {
         cfg.display.width = d.width.unwrap_or(cfg.display.width);
         cfg.display.height = d.height.unwrap_or(cfg.display.height);
     }
+    if let Some(v) = f.audio.and_then(|a| a.device) {
+        cfg.audio_on = audio_device(&v).map_err(|e| format!("{who}: audio.device: {e}"))?;
+    }
     Ok(())
 }
 
@@ -763,7 +784,7 @@ fn apply_file(cfg: &mut Config, f: FileConfig, base: &Path) -> Res<()> {
 
 /// Every setting name `--set` accepts besides the debug keys ([`crate::debug::KEYS`]) and the per-device `disk.ID.*` and
 /// `nic.ID.*` (`set_key` has a handler for each; a test walks this table).
-pub const KEYS: [&str; 37] = [
+pub const KEYS: [&str; 38] = [
     "machine.ram",
     "machine.vcpus",
     "machine.transport",
@@ -801,6 +822,7 @@ pub const KEYS: [&str; 37] = [
     "display.vram_mib",
     "display.width",
     "display.height",
+    "audio.device",
 ];
 const DEVICE_KEYS: &str = "disk.ID.{path,readonly,backing,snapshot,bus,media}, nic.ID.{forward,host_loopback}";
 
@@ -926,6 +948,7 @@ fn set_key(cfg: &mut Config, key: &str, text: &str) -> Res<()> {
         "display.vram_mib" => cfg.display.vram_mib = text.parse().map_err(|_| count())?,
         "display.width" => cfg.display.width = text.parse().map_err(|_| count())?,
         "display.height" => cfg.display.height = text.parse().map_err(|_| count())?,
+        "audio.device" => cfg.audio_on = audio_device(text)?,
         _ => return Err("internal error: no handler for this key".into()),
     }
     Ok(())
@@ -1177,6 +1200,7 @@ pub fn to_boot(cfg: &Config, runtime: PathBuf, kernel: Vec<u8>, initrd: Option<V
         .collect();
     boot.debug = std::sync::Arc::new(cfg.debug.clone());
     boot.display = cfg.display_on.then_some(cfg.display);
+    boot.audio = cfg.audio_on;
     boot.profile = profile(&cfg.debug);
     boot.transports = cfg.transports;
     boot.pvpanic = cfg.pvpanic;

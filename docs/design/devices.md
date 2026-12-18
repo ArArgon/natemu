@@ -121,6 +121,47 @@ descriptor for a client to map. `Spec::check` refuses video memory with fewer th
 (Linux drops modes over half of video memory). No VNC; virtio-gpu is deferred. The device sits at the lowest free PCI slot,
 so a PCI bus exists even when every other device is MMIO.
 
+## Audio (`hda/`)
+
+`[audio] device = "hda"`: an Intel HDA 1.0a controller as the ICH6's (`8086:2668`, rev 1, class `04:03:00`, subsystem
+`1AF4:1100`) with one output stream (`GCAP` OSS 1, ISS 0, 64-bit), one codec and no input. It takes the lowest PCI slot
+still free after the display and the next INTx line of the shared round robin (`linux.rs` places it last, so turning it
+on moves nothing). BAR0 is 16 KiB (`Mem32`, 1-, 2- and 4-byte naturally aligned accesses; others read 0); a PCI Power
+Management capability at 40H (Linux's TCSEL write to 44H lands in PMCSR's low byte as 0, harmless).
+
+- **Registers** (`hda/mod.rs`): the global block, CORB/RIRB (256 entries only, size registers read-only), DPLBASE,
+  stream descriptor 0 at 80H with LPIB's alias at 2084H and WALCLK's at 2030H. A write is a dword with byte enables.
+  WALCLK and LPIB are computed from the Mac's clock (V, `mach_absolute_time`) at the read; nothing ticks.
+- **Codec** (`hda/codec.rs`): address 0, vendor `1AF4:E001`; root, AFG (NID 1), DAC (2: 48 kHz, 16-bit PCM only), pin
+  (3: line out, default `0x01014110`), no amplifiers. Verbs to other addresses get no response.
+- **Owner thread** (`hda`, time-constraint policy). The CORB/RIRB exchange and the stream's DMA run on it, through
+  `Backing::copy_guest_windowless` with a cancelable `CopyPermit` gated on Bus Master (one permit for commands, one for
+  the stream, so stopping a stream never cancels a verb). Per turn: CORB entries read in one batch, answers written in
+  one batch, then RIRBWP, CORBRP, RINTFL.
+- **Stream clock.** The stream's position is `base + frames(V - V0) x 4 mod CBL` (`natemu_abi::clock`), 48 kHz from
+  RUN 0→1. The thread wakes each 1 ms, or at the next IOC buffer end. It fetches up to the position plus FIFOS (256
+  bytes) in one batch of sample reads, followed by the position buffer write as the publication; BCIS is raised only
+  for IOC ends at or before the published position. A stream more than one buffer behind skips to the position, plays
+  silence for the gap and counts `late_fetch`. The BDL is read once per run (`LVI + 1` entries) at its start.
+- **Stops.** RUN 1→0, SRST 0→1, CRST 1→0, a DPLBASE change and Bus Master off cancel a pending copy; a copy already
+  granted finishes first and the polled bit keeps its old value until it has (the lag), so the guest never sees a stop
+  take effect while natemu still writes its memory.
+- **Interrupts**: `Irqs::wired`, level, `GIE && ((SIS && SIE0) || (CIS && CIE))`, gated on INTX_DISABLE; an
+  `Irqs::busy` guard held only while an interrupt can still come (a stream running with IOC, a CORB entry pending).
+- **Output.** Played frames go to the audio ring (below) and, with `debug.io.audio_wav`, to a WAV writer thread
+  (`hda/wav.rs`: silence from the first stream start where nothing played; one sink per path in the process).
+  `debug.run.counters` prints a `natemu-hda` JSON line: register accesses by name, verbs, frames, IOCs, late fetches,
+  the longest lag and stream seconds.
+
+## Shared objects (`shared.rs`)
+
+Host-to-viewer memory: an unlinked POSIX shared-memory object natemu maps read-write and hands out once as a read-only
+descriptor through the control API (`SCM_RIGHTS`). A common header of 32 bytes (magic `NTMSHM01`, kind, version,
+header length, a sequence word), the header whole 16 KiB pages, then the data. Kind 1 is the audio ring: position
+(frames ever written, stored with release after the data) as the sequence word, then epoch, running, rate, channels,
+sample bytes and capacity (65536 frames); the layout is the [control API's `audio`](../guide/control-api.md#audio).
+Kind 2 is reserved for virtio-gpu's present object. natemu never waits for a reader.
+
 ## Input, platform devices
 
 - **PS/2** (`ps2.rs`, `ps2/`): an 8042 at 60H/64H with a keyboard (set 2) and mouse, IRQ 1 and 12, installed only with
@@ -150,6 +191,10 @@ answer is bounded separately so it never delays that notification. `stopped` is 
   can still run translations of the old bytes. Needs two concurrent writers to one page with live translations and the
   guest executing device-written bytes within microseconds. Proposed fix: a sequence word odd between clear and post,
   rechecked before publishing; it changes the resident's write protocol, so it needs the gate.
+- HDA: no input stream, no amplifiers or volume, 48 kHz 16-bit stereo only; the BDL is read once per run, so a guest
+  that rewrites BDL entries of a running stream is not followed (Linux does not; the Windows trial played cleanly). The counters' `bdl_mismatch`
+  counts runs whose BDL does not add up to CBL, `format_mismatch` runs started with another format (played as 48 kHz
+  16-bit stereo all the same).
 - virtio-gpu, NVMe and IDE are not built (multi-BAR PCI exists for them).
 - IPv6 and a separate contained network process are not built.
 - qcow2 compression is not supported.

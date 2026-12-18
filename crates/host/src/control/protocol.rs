@@ -20,6 +20,8 @@ pub enum Call {
     Snapshot(Snapshot),
     /// `framebuffer`: the mode and the framebuffer's descriptor.
     Framebuffer,
+    /// `audio`: the audio ring's kind, version and size, and its descriptor.
+    Audio,
 }
 
 /// `snapshot`'s parameters: `format`, `"png"` (the default, and the only one).
@@ -280,6 +282,7 @@ impl Request {
                 _ => return Err(bad_params("snapshot takes params {\"format\": \"png\"}".into())),
             },
             "framebuffer" => none(Call::Framebuffer)?,
+            "audio" => none(Call::Audio)?,
             _ => return Err(Rejected::new(id, ErrorCode::MethodNotFound)),
         };
         Ok(Request { id, call })
@@ -404,6 +407,7 @@ mod tests {
             assert_eq!(request(&line).unwrap_err().error.code, ErrorCode::InvalidParams, "{line}");
         }
         assert_eq!(request(r#"{"jsonrpc":"2.0","id":5,"method":"framebuffer"}"#).unwrap().call, Call::Framebuffer);
+        assert_eq!(request(r#"{"jsonrpc":"2.0","id":6,"method":"audio"}"#).unwrap().call, Call::Audio);
         assert_eq!(
             notification("display_changed", serde_json::json!({"enabled": false})),
             r#"{"jsonrpc":"2.0","method":"display_changed","params":{"enabled":false}}"#

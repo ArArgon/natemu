@@ -246,6 +246,8 @@ keys! {
         |s, t| s.io.mapped_testdev = boolean(t)?;
     io.debugcon: Kind::Path, "", "the debug console at port 402H, written to this file",
         |s, t| s.io.debugcon = path(t);
+    io.audio_wav: Kind::Path, "", "the HDA controller's output as a 48 kHz 16-bit stereo WAV (192 KB/s from the first stream start)",
+        |s, t| s.io.audio_wav = path(t);
 
     profile.name: Kind::Path, "", "sample every vCPU into NAME.samples and NAME.objects (a resident built with profile)",
         |s, t| s.profile.name = path(t);
@@ -340,7 +342,7 @@ pub(crate) mod tests {
         let mut sorted = declared.clone();
         sorted.sort();
         assert_eq!(found, sorted);
-        assert_eq!(KEYS.len(), 60);
+        assert_eq!(KEYS.len(), 61);
         // Groups appear in one run each (the listing's grouping).
         let mut groups: Vec<&str> = KEYS.iter().map(|k| k.group).collect();
         groups.dedup();

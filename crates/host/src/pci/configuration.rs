@@ -105,7 +105,7 @@ pub trait PciSubclass {
 /// Subclasses of the MultimediaController class.
 #[expect(dead_code)]
 #[derive(Copy, Clone)]
-enum PciMultimediaSubclass {
+pub(crate) enum PciMultimediaSubclass {
     VideoController = 0x00,
     AudioController = 0x01,
     TelephonyDevice = 0x02,
