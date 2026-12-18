@@ -32,3 +32,33 @@ and the design pages updated with the change.
 
 Mapping host memory into a BAR while the guest runs, bridges, hotplug, expansion ROMs, Q35, raising the 256 MiB mapped
 total, a launch key for the window, any CPUID change.
+
+## Deviations found while building
+
+- **A firmware boot keeps the display's BAR0 32-bit at every size** (the design's fallback, for another cause than
+  Windows). With a 64-bit BAR0, OVMF placed it at 0x800000000 and enabled it, but its console driver (`QemuVideoDxe`)
+  asks for the registers as `PciIo` BAR index 2, the third BAR *resource*: a 64-bit BAR0 is one resource, so index 2
+  is register 1CH, not 18H. It logs `No mmio bar, fallback to port io`, finds no VBE ports and draws nothing, so
+  Windows would have no display (case `fw-shell-natemu-4k`, M2 Max, the first build). OVMF's 32-bit window (960 MiB
+  with 3 GiB of RAM) holds 256 MiB, and the shell draws at 3840 x 2160 there. The 64-bit window in firmware boots is
+  proved with the mapped test function's 64-bit BAR instead (`--high-bar`). Moving the registers to BAR3 would suit
+  OVMF but not Linux's `bochs` driver, which reads them from BAR2.
+- **4K needs 128 MiB for a compositor's buffers, not for `Spec::check`**: 64 MiB already holds two 3840 x 2160 frames.
+- **OVMF dumps two apertures**: `MemAbove4G` (the window) and an empty `PMemAbove4G` (`CombineMemPMem`). The firmware
+  check also reads `AddressWidthInitialization: Pci64Base=... Pci64Size=...`, which OVMF prints whether or not a BAR
+  goes high.
+
+## Windows 10 proof (experiment, M2 Max, December 18, 2026)
+
+The owner's Windows 10 VM's devices on a qcow2 overlay of its disk, a copy of its variables, the owner's debug OVMF
+image; deleted afterwards. Not a framework case: an experiment the owner allowed.
+
+- **Baseline**, the owner's workspace build (main `c3059cd9`), 1024 x 768, 32 MiB: desktop at 1024 x 768 in about
+  three minutes; the display's region enabled at C0000000H.
+- **Prototype**, this branch after the fallback, 3840 x 2160, `vram_mib = 128`, plus `debug.io.mapped_testdev`: OVMF
+  put the display's 128 MiB BAR0 at C0000000H (32-bit) and the test function's 64-bit BAR at 800000000H; its console
+  ran at 3840 x 2160. Windows reached its desktop at **3840 x 2160**, and natemu's report at the end showed both regions
+  enabled: the test function's at 32 GiB (Windows kept the firmware's placement in the 64-bit window and turned on its
+  decoding), the display's at C0000000H. No outside-the-windows warning.
+- So Windows accepts a BAR in the 64-bit window. A 64-bit display BAR0 was not tried under Windows: OVMF's console
+  cannot drive it (above), and Windows draws through that console's framebuffer.

@@ -16,12 +16,21 @@ the concurrency contract).
   PIIX3 ISA bridge, PIIX4 PM function (PMBA fixed, writes dropped) and CF9H reset. Another machine type would be a sibling
   module.
 - **BAR placement** is done once at launch (`pci/place.rs`), since natemu has no firmware to assign them in a kernel boot
-  (a UEFI boot's guest firmware assigns within the machine type's window): function 0's BAR0 of at most 64 KiB keeps a
-  64 KiB stride over the window's first 2 MiB (virtio layouts do not move); every other memory BAR goes above, naturally
-  aligned, largest first. A BAR that does not fit is a launch error naming it.
-- **The window.** A kernel boot's 32-bit PCI memory window is E0000000H-EFFFFFFFH, 256 MiB (`platform::Window::KERNEL`);
-  firmware boots take the machine type's. Hence `[display] vram_mib` tops out at 64: a 128 MiB BAR would leave the rest of
-  the window unplaceable.
+  (a UEFI boot's guest firmware assigns within the machine type's windows): function 0's BAR0 of at most 64 KiB keeps a
+  64 KiB stride over the 32-bit window's first 2 MiB whatever its kind (virtio layouts do not move); every other 32-bit
+  memory BAR goes above, every other 64-bit memory BAR goes to the 64-bit window, each naturally aligned, largest first.
+  A BAR that does not fit is a launch error naming it.
+- **The windows.** Two memory windows, both forwarded by the bus (one registered range each), both declared by the root
+  bridge's `_CRS`. The 32-bit one: E0000000H-EFFFFFFFH, 256 MiB, in a kernel boot (`platform::Window::KERNEL`); the
+  machine type's in a firmware boot. The 64-bit one, 32 GiB above RAM in both boots (`platform::Window64::above_ram`):
+  OVMF's classic rule (`MemDetect.c`, `PlatformGetFirstNonAddress`; natemu's CPUID width is one OVMF does not trust, so
+  OVMF does not use its dynamic window): start at the end of RAM above 4 GiB (at least 4 GiB), aligned to 1 GiB, then to
+  32 GiB. So 32-64 GiB for RAM up to 31 GiB, 64-96 GiB above. A firmware boot tells OVMF the size through fw_cfg
+  (`opt/ovmf/X-PciMmio64Mb` = `32768`, today also OVMF's default), so the firmware and natemu compute the same window
+  from the same `etc/e820`. Every 64-bit BAR goes there, as OVMF puts them; natemu's 64-bit BARs are all prefetchable.
+  A configuration write that makes a memory BAR decode outside both windows (a firmware with another rule) prints one
+  stderr line naming the BAR (`pci::Outside`): such a BAR does not decode. Neither window is in any memory map, as on
+  QEMU; the 64-bit window costs no IPA bits (memory.md, mapped device memory).
 - **Multi-BAR, multi-function.** Any function may have several memory and I/O BARs; the bus routes a window access to the
   function whose BAR currently decodes it.
 - **Mapped BARs** (`pci/memory.rs`, `DeviceMemory`): a function may return host shared memory (one POSIX shm object,
@@ -113,10 +122,17 @@ one port per SATA device (`CAP.NP = ports - 1`, up to 32 ports).
 ## Display (`display/`)
 
 A Bochs display PCI function (QEMU's `bochs-display`, vendor 1234H device 1111H; Linux's `bochs` DRM driver runs it).
-BAR0 is the framebuffer, mapped device memory of `vram_mib` MiB (default 32); BAR2 holds the EDID and the DISPI
+BAR0 is the framebuffer, mapped device memory of `vram_mib` MiB (default 32, at most 256; 128 holds a 4K desktop's
+buffers; 256 fills the mapped total alone, so a launch refuses it beside the mapped test function). It is a 32-bit
+prefetchable BAR up to 64 MiB, as it always was. Above, a kernel boot makes it 64-bit prefetchable, in the 64-bit
+window, since the 256 MiB kernel window cannot hold it beside the others; a firmware boot keeps it 32-bit, which OVMF
+places in its 32-bit window (960 MiB with 3 GiB of RAM). OVMF's console driver (`QemuVideoDxe`) asks for the registers
+as the function's third BAR *resource* (`PciIo` index 2), which a 64-bit BAR0 moves from register 18H to 1CH, and then
+falls back to VBE ports natemu does not have: no firmware console, so no Windows display. BAR2 holds the EDID and the DISPI
 registers (`display/bochs.rs`). A register write only stores; the host reads the published `Mode` (geometry, stride,
 offset, byte order) under one lock with its change counter. `Display::snapshot` copies the picture into an RGB frame
-(PNG via a crate; a row may be part old, part new, as scan-out); `Display::framebuffer` hands the mode with a read-only
+(PNG via a crate; a row may be part old, part new, as scan-out; at most 3840 x 2160, `SNAPSHOT_MAX`, whose answer is one
+line of up to about 32 MiB of base64); `Display::framebuffer` hands the mode with a read-only
 descriptor for a client to map. `Spec::check` refuses video memory with fewer than two frames of the preferred size
 (Linux drops modes over half of video memory). No VNC; virtio-gpu is deferred. The device sits at the lowest free PCI slot,
 so a PCI bus exists even when every other device is MMIO.

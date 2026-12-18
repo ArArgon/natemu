@@ -113,7 +113,7 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `socket` | none | A Unix socket natemu listens on: a program that connects talks to the guest's console (see below) |
 | `[control]` | `socket` | none | A Unix socket natemu listens on for programs that drive the VM: keyboard and mouse input, quit, status ([the control API](control-api.md)) |
 | `[display]` | `device` | `"none"` | `"bochs"` gives the guest a display (see below) |
-| | `vram_mib` | `32` | The display's video memory in MiB: 4, 8, 16, 32 or 64 |
+| | `vram_mib` | `32` | The display's video memory in MiB: 4, 8, 16, 32, 64, 128 or 256 |
 | | `width`, `height` | `1024`, `768` | The picture size the display tells the guest it prefers |
 
 Debug settings (tests and measurements only; the defaults are right for normal use): run `natemu --help-debug` ([below](#debug-tier-0-promotion-profiling-and-counters)).
@@ -367,16 +367,18 @@ programs reach the display through the [control API](control-api.md#snapshot) (`
 take pictures of the screen (PNG) or map the video memory. The console stays on the serial port unless the kernel
 command line also names the screen (`console=tty0`).
 
-`vram_mib` is the size of the video memory: a power of two from 4 to 64. 64 is the most because natemu places
-every PCI device's memory in one 256 MiB range, largest first, and a 128 MiB one would fill the part of that range
-it lands in. `width` and `height` are the picture size the display reports as its preferred one (in its EDID, the
+`vram_mib` is the size of the video memory: a power of two from 4 to 256. With a Linux kernel started directly, 128
+and 256 put the video memory above the guest's RAM, at 32 GiB or more (a guest sees a 64-bit PCI resource); with UEFI
+firmware it stays below 4 GiB at every size, where the firmware's own display driver can use it. 256 is the most
+natemu maps for devices in all, so it cannot go with `debug.io.mapped_testdev`. `width` and `height` are the picture size the display reports as its preferred one (in its EDID, the
 description a monitor gives its computer), with 800 x 600 and 640 x 480 as the other sizes it offers. Each must be
 at least 64 and at most 4095, and very large sizes are refused (at 60 pictures a second they would need a faster
 signal than an EDID can describe; 4095 x 2048 is accepted). natemu refuses video memory that cannot hold two pictures
 of the preferred size (`vram_mib` MiB at least 2 x width x height x 4 bytes), because Linux offers only sizes that fit
 twice. A graphical desktop needs more: a compositor (Weston, for example) keeps two buffers of its own besides the text
-console's, each a little taller than the picture, so give it 32 for 1920 x 1080 and 64 for 2560 x 1600 (with 16 at
-1920 x 1080 it fails to allocate its second buffer and the screen stays black). The default, 32, covers 1920 x 1080.
+console's, each a little taller than the picture, so give it 32 for 1920 x 1080, 64 for 2560 x 1600 and 128 for
+3840 x 2160 (with 16 at 1920 x 1080 it fails to allocate its second buffer and the screen stays black). The default, 32,
+covers 1920 x 1080.
 These limits are checked when natemu starts, even with `device = "none"`.
 
 ```toml
@@ -502,7 +504,8 @@ none) and the key. All of these are found before the VM starts, and the process 
 | `console "log": no interrupt line left on mmio (lines 16-23 are all held); use pci` | Every MMIO interrupt line is taken (6 MMIO disks with the NIC and entropy device) |
 | `console "log": PCI slots 1-31 are all used; use mmio or fewer disks on pci` | 29 disks on PCI leave no slot |
 | `c.toml: display.device: unknown display device "vga": bochs or none` | Only the Bochs display exists |
-| `c.toml: display.vram_mib: 3: a power of two from 4 to 64 (MiB)` | `vram_mib` is not 4, 8, 16, 32 or 64 |
+| `c.toml: display.vram_mib: 3: a power of two from 4 to 256 (MiB)` | `vram_mib` is not 4, 8, 16, 32, 64, 128 or 256 |
+| `display.vram_mib: 256 MiB beside debug.io.mapped_testdev: mapped device memory is at most 256 MiB together` | 256 MiB of video memory leaves no room for the test function's memory |
 | `c.toml: display.width, display.height: 63 x 768: not a mode the EDID can describe (...)` | A side under 64 or over 4095, or a size too large for 60 pictures a second |
 | `c.toml: display.vram_mib: 4 MiB holds fewer than two 1024 x 768 frames; 1024 x 768 needs at least 8` | The video memory is too small for the preferred size |
 | `--set bad: expected key=value` | `--set` without `=` |
