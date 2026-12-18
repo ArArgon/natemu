@@ -755,10 +755,8 @@ fn flush_targets(
     }
 }
 
-fn hypercall(s: &mut State) -> u64 {
-    let rcx = s.cpu.gpr[1];
-    let rdx = s.cpu.gpr[2];
-    let r8 = s.cpu.gpr[8];
+#[inline(never)]
+pub(super) fn hypercall_regs(s: &mut State, rcx: u64, rdx: u64, r8: u64) -> u64 {
     let code = (rcx & 0xffff) as u16;
     let fast = (rcx >> 16) & 1 != 0;
     match code {
@@ -882,10 +880,14 @@ fn hypercall(s: &mut State) -> u64 {
     }
 }
 
+pub(super) fn hypercall_msr() -> u64 {
+    atomic(&raw const global().hypercall).load(SeqCst)
+}
+
 /// Checks whether a CPL-0 `#UD` occurred at offset 0 of the enabled Hyper-V hypercall page;
 /// if so, executes the hypercall and advances `RIP` past `ud2` onto `ret`.
 pub(super) fn try_hypercall(s: &mut State) -> bool {
-    let hc = atomic(&raw const global().hypercall).load(SeqCst);
+    let hc = hypercall_msr();
     if hc & 1 == 0 {
         return false;
     }
@@ -896,6 +898,6 @@ pub(super) fn try_hypercall(s: &mut State) -> bool {
     if t.gpa != (hc & !0xfff) {
         return false;
     }
-    s.cpu.gpr[0] = hypercall(s);
+    s.cpu.gpr[0] = hypercall_regs(s, s.cpu.gpr[1], s.cpu.gpr[2], s.cpu.gpr[8]);
     true
 }

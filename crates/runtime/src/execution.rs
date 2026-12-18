@@ -1363,7 +1363,8 @@ const FRAME_SYS_STEP1_KINDS: u128 = (1u128 << system::RDTSC)
     | (1u128 << system::SYSCALL)
     | (1u128 << system::SYSRET)
     | (1u128 << system::XSAVEC)
-    | (1u128 << system::XRSTOR);
+    | (1u128 << system::XRSTOR)
+    | (1u128 << system::UD);
 
 const FRAME_SYS_UNCOND_KINDS: u128 =
     FRAME_SYS_STEP1_KINDS | (1u128 << system::LDMXCSR) | (1u128 << system::VLDMXCSR);
@@ -1379,6 +1380,7 @@ const _: () = assert!(
         && system::SYSRET < 128
         && system::XSAVEC < 128
         && system::XRSTOR < 128
+        && system::UD < 128
         && system::LDMXCSR < 128
         && system::VLDMXCSR < 128
 );
@@ -1727,6 +1729,7 @@ unsafe fn try_frame_sys(
         }
         let mut cr8_old_tpr: Option<u64> = None;
         let mut recheck_context = false;
+        let mut force_fallback = false;
         let mut next_rip_override: Option<u64> = None;
         match i.kind {
             system::RDTSC | system::RDTSCP => {
@@ -1958,6 +1961,33 @@ unsafe fn try_frame_sys(
                 post_pending(s, true);
                 next_rip_override = Some(next_rip);
             }
+            system::UD => {
+                if compat || s.cpu.cpl != 0 || i.length != 2 || (rip & 4095) != 0 {
+                    return decline;
+                }
+                let hc = hv::hypercall_msr();
+                if hc & 1 == 0 || b.source_gpa[0] != (hc & !0xfff) {
+                    return decline;
+                }
+                let prev_invalidations = s.invalidations;
+                let (rcx, rdx, r8) = unsafe {
+                    (
+                        (*frame_ptr).x[SRA[1] as usize],
+                        (*frame_ptr).x[SRA[2] as usize],
+                        (*frame_ptr).x[SRA[8] as usize],
+                    )
+                };
+                let status = hv::hypercall_regs(s, rcx, rdx, r8);
+                unsafe { (*frame_ptr).x[SRA[0] as usize] = status };
+                if !events::none(s)
+                    || lapic::due()
+                    || io_pending(s)
+                    || s.invalidations != prev_invalidations
+                    || cache::pending_or_barrier(s.vcpus as usize)
+                {
+                    force_fallback = true;
+                }
+            }
             system::NOP_RUN => {}
             _ => unreachable!(),
         }
@@ -1993,6 +2023,9 @@ unsafe fn try_frame_sys(
             }
         }
         if recheck_context && s.cpu.code_context() != context {
+            return FrameSysResult::Fallback(rip);
+        }
+        if force_fallback {
             return FrameSysResult::Fallback(rip);
         }
         if i.kind != system::NOP_RUN {
