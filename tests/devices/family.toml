@@ -312,8 +312,8 @@ argv = ["tests/devices/run_control.py", "run", "--natemu", "{natemu_stub}", "--l
         "--inputs", "{raw}/devices-control/control", "--out", "{out}", "--case", "control-power-button", "--vcpus", "1"]
 smoke = true
 
-# With machine.ps2=false: query_status while running (no ps2), send_input is -32001 naming ps2, quit ends the run with
-# stopped cancelled and exit status 2.
+# With machine.ps2=false (and no tablet): query_status while running (no ps2, no tablet), send_input is -32001 naming
+# ps2, a pointer_position -32001 naming the tablet, quit ends the run with stopped cancelled and exit status 2.
 [suite.cases."control-status"]
 argv = ["tests/devices/run_control.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
         "--inputs", "{raw}/devices-control/control", "--out", "{out}", "--case", "control-status", "--vcpus", "1"]
@@ -326,6 +326,21 @@ launch = { machine = { ps2 = false } }
 [suite.cases."control-tablet"]
 argv = ["tests/devices/run_control.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
         "--inputs", "{raw}/devices-control/control", "--out", "{out}", "--case", "control-tablet", "--vcpus", "1"]
+launch = { machine = { tablet = true } }
+
+[suite.cases."control-tablet[2]"]
+argv = ["tests/devices/run_control.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
+        "--inputs", "{raw}/devices-control/control", "--out", "{out}", "--case", "control-tablet", "--vcpus", "2"]
+launch = { machine = { tablet = true } }
+needs = { cores = 2, perf = true }
+
+# The driver restarts: once the first position (0.5, 0.25) is reported the init unbinds virtio_input; tablet_changed
+# live false arrives, query_status says tablet false and a position is -32001 naming the tablet. The runner's
+# power_button tells the init to bind it again, as a new event device: tablet_changed live true, and a position (0.25,
+# 0.75) reaches the new device. Ends with quit.
+[suite.cases."control-tablet-unbind"]
+argv = ["tests/devices/run_control.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
+        "--inputs", "{raw}/devices-control/control", "--out", "{out}", "--case", "control-tablet-unbind", "--vcpus", "1"]
 launch = { machine = { tablet = true } }
 
 # run_control.py's self-check: the init's shell syntax and device lookup, KEY_CODES against protocol.rs, the event

@@ -390,6 +390,17 @@ mod tests {
         let r = request(&line).unwrap();
         assert_eq!(r, Request { id: Some(json!(1)), call: Call::SendInput(SendInput { events: events.to_vec() }) });
         assert_eq!(r.answer(Ok(json!({}))).unwrap().to_line(), r#"{"jsonrpc":"2.0","id":1,"result":{}}"#);
+        let position = r#"{"type":"pointer_position","x":0.5,"y":0.25}"#;
+        assert_eq!(serde_json::from_str::<InputEvent>(position).unwrap(), InputEvent::PointerPosition { x: 0.5, y: 0.25 });
+        assert_eq!(serde_json::to_string(&InputEvent::PointerPosition { x: 0.5, y: 0.25 }).unwrap(), position);
+        // Integers are numbers too; a missing coordinate or a string is -32602 (the range is the server's check).
+        assert_eq!(
+            serde_json::from_str::<InputEvent>(r#"{"type":"pointer_position","x":1,"y":0}"#).unwrap(),
+            InputEvent::PointerPosition { x: 1.0, y: 0.0 }
+        );
+        for bad in [r#"{"type":"pointer_position","x":0.5}"#, r#"{"type":"pointer_position","x":"0.5","y":0}"#] {
+            assert!(serde_json::from_str::<InputEvent>(bad).is_err(), "{bad}");
+        }
         let scroll = r#"{"type":"scroll","dy":2}"#;
         assert_eq!(serde_json::from_str::<InputEvent>(scroll).unwrap(), InputEvent::Scroll { dy: 2 });
         for (m, call) in [("power_button", Call::PowerButton), ("quit", Call::Quit), ("query_status", Call::QueryStatus)] {

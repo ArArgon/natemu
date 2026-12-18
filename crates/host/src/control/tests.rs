@@ -354,6 +354,32 @@ fn input_without_device_is_an_error() {
     assert!(!r.cancel.cancelled());
 }
 
+/// `pointer_position` on a machine without the tablet: -32001 naming the tablet (also with the 8042, whose events in
+/// the same request are then not sent); out of range or not a number: -32602 naming the field, before any device check.
+#[test]
+fn positions_without_a_tablet_or_out_of_range() {
+    for ps2 in [false, true] {
+        let r = rig(ps2);
+        let mut c = r.client();
+        let at = |x: Value, y: Value| json!({"type": "pointer_position", "x": x, "y": y});
+        let v = c.call(1, "send_input", json!({"events": [at(json!(0.5), json!(0.5))]}));
+        assert_eq!((&v["error"]["code"], &v["error"]["data"]), (&json!(-32001), &json!({"device": "tablet"})), "{v}");
+        for (i, (x, y, field)) in [(json!(1.5), json!(0), "x"), (json!(0), json!(-0.1), "y")].into_iter().enumerate() {
+            let v = c.call(2, "send_input", json!({"events": [key("KeyA", true), at(x, y)]}));
+            assert_eq!(v["error"]["code"], -32602, "{i}: {v}");
+            assert_eq!(v["error"]["data"], json!(format!("events[1].{field}: a number from 0 to 1")));
+        }
+        let v = c.call(3, "send_input", json!({"events": [at(json!("left"), json!(0))]}));
+        assert_eq!(v["error"]["code"], -32602, "{v}");
+        let s = c.status(4);
+        assert_eq!(s["devices"], json!({"ps2": ps2}), "no tablet key without the tablet");
+        if ps2 {
+            let (kbd, _) = r.collect(0, 0);
+            assert!(kbd.is_empty(), "nothing of a refused request reached the keyboard: {kbd:?}");
+        }
+    }
+}
+
 /// `quit` cancels the run (as Ctrl-A x): answered `{}`, the canceller set, the state `stopping`; a `quit` notification
 /// quits too.
 #[test]

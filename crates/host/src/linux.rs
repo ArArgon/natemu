@@ -2888,6 +2888,37 @@ mod placement_tests {
             "display.device: PCI slots 1-31 are all used"
         );
     }
+    /// The tablet: the lowest slot still free after the display, its INTx line after every other function's (shared:
+    /// the round robin's next line; one line each: the lowest no one holds), a `_PRT` entry; nothing else moves.
+    #[test]
+    fn the_tablet_comes_last_and_moves_nothing() {
+        for (w, shared, slot, line) in [
+            (wanted(&[], Mmio), true, 1, 16),
+            (Wanted { display: true, ..wanted(&[], Mmio) }, true, 2, 16),
+            (Wanted { testdev: true, display: true, ..wanted(&[Pci; 3], Pci) }, true, 8, 18),
+            (Wanted { testdev: true, display: true, ..wanted(&[Pci; 3], Pci) }, false, 8, 21),
+            // Slots 4-29 took 26 lines round robin over 16-23: the next is 16 + 26 % 8.
+            (Wanted { display: true, ..wanted(&[Pci; 27], Pci) }, true, 31, 18),
+        ] {
+            let before = place_lines(&w, shared).unwrap();
+            let p = place_lines(&Wanted { tablet: true, ..w }, shared).unwrap();
+            let t = p.last().unwrap();
+            assert_eq!((t.kind, t.pci, t.slot, t.intx), (Kind::Tablet, true, slot, line));
+            assert_eq!(format!("{:?}", &p[..p.len() - 1]), format!("{before:?}"), "nothing else moves");
+            assert!(p[..p.len() - 1].iter().all(|q| !q.pci || q.slot != slot), "a slot of its own");
+            let plan = plan_tables(1, boot::ACPI_NVS.0, &p, 1 << 30).unwrap();
+            assert!(plan.functions.contains(&(slot, line)), "a _PRT entry");
+        }
+        // One line each, all held: the tablet has none.
+        assert_eq!(
+            place_lines(&Wanted { tablet: true, ..wanted(&[Pci; 6], Pci) }, false).unwrap_err(),
+            "machine.tablet: no interrupt line left for the tablet (lines 16-23 are all held)"
+        );
+        assert_eq!(
+            place(&Wanted { display: true, tablet: true, ..wanted(&[Pci; 28], Pci) }).unwrap_err(),
+            "machine.tablet: PCI slots 1-31 are all used"
+        );
+    }
     /// An MMIO disk after the PCI disks have taken every disk slot (29 in a kernel boot, 28 with the chipset's slot kept)
     /// places, at the first MMIO disk's page and line, as at the base (a placement once looked up a slot past the last
     /// for it and panicked).
