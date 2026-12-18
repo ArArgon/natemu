@@ -43,6 +43,7 @@ pub mod profile_port;
 mod relocation;
 pub mod report;
 mod rtc;
+pub mod shared;
 pub mod sampler;
 mod system;
 pub mod uart;
