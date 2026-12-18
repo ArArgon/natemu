@@ -3192,10 +3192,7 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
         if t.flags & cache::REGION != 0 {
             if t.hot_size != 0
                 || t.flags
-                    & (cache::RELOCATABLE
-                        | cache::PIC
-                        | cache::TRANSLATION
-                        | cache::INSTANCE
+                    & (cache::INSTANCE
                         | cache::SYSTEM
                         | cache::SLOTTED
                         | cache::DETACHED
@@ -3204,6 +3201,7 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
                         | cache::TAIL_FLAG
                         | cache::INTERPRETED)
                     != 0
+                || (t.flags & cache::PIC != 0) != (t.flags & cache::TRANSLATION != 0)
                 || t.code_size < exec::ENTRY_OFFSET + 4
                 || t.guest_bytes == 0
                 || u64::from(t.span_lo) > (t.rip & 4095)
@@ -4687,6 +4685,190 @@ pub struct Answers {
     /// cleared; a stale or shared one costs a probe).
     moved_masks: Box<[AtomicU32]>,
     moved_short: Box<[AtomicU32]>,
+    /// Stage 2 Variant C host region cache: admitted regions share `AnswerAllowance`; declined regions live in a
+    /// standalone bounded ring per shard (`REGION_DECLINED_CAP = 65_536` total).
+    region_admitted: [Mutex<RegionAdmittedShard>; SHARDS],
+    region_declined: [Mutex<RegionDeclinedShard>; SHARDS],
+}
+const REGION_DECLINED_CAP: usize = 1 << 16;
+const REGION_DECLINED_SHARD_CAP: usize = REGION_DECLINED_CAP / SHARDS;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct RegionKey {
+    half: u8,
+    inline_flags: u8,
+    page_off: u16,
+    page_sha256: [u8; 32],
+}
+struct RegionAdmittedEntry {
+    rip: u64,
+    read: u32,
+    gating: [u64; GATING],
+    object: Vec<u8>,
+    kept: std::sync::OnceLock<Box<Kept>>,
+}
+impl RegionAdmittedEntry {
+    fn size(&self) -> usize {
+        size_of::<Self>()
+            + BOOKKEEPING
+            + self.object.len()
+            + size_of::<Kept>()
+            + exec::MAX_LINK_POINTS * size_of::<exec::LinkPoint>()
+    }
+    fn matches(&self, gating: &[u64; GATING]) -> bool {
+        self.read >> GATING == 0
+            && (0..GATING).all(|i| self.read & (1 << i) == 0 || self.gating[i] == gating[i])
+    }
+}
+struct RegionAdmittedSlot {
+    entry: Arc<RegionAdmittedEntry>,
+    used: u64,
+    size: u32,
+    hit: bool,
+}
+#[derive(Default)]
+struct RegionAdmittedShard {
+    cache: HashMap<RegionKey, Vec<RegionAdmittedSlot>, Universal>,
+    count: usize,
+    bytes: usize,
+    clock: u64,
+}
+impl RegionAdmittedShard {
+    fn find(&self, key: &RegionKey, rip: u64, gating: &[u64; GATING]) -> Option<usize> {
+        let v = self.cache.get(key)?;
+        let mut first = None;
+        for (i, s) in v.iter().enumerate() {
+            if !s.entry.matches(gating) {
+                continue;
+            }
+            if s.entry.rip == rip {
+                return Some(i);
+            }
+            first = first.or(Some(i));
+        }
+        first
+    }
+    fn take(&mut self, key: &RegionKey, i: usize) -> Arc<RegionAdmittedEntry> {
+        let clock = self.clock;
+        let s = &mut self.cache.get_mut(key).unwrap()[i];
+        s.used = clock;
+        s.hit = true;
+        s.entry.clone()
+    }
+    fn insert(&mut self, key: RegionKey, entry: Arc<RegionAdmittedEntry>, cap: (usize, usize)) -> Vec<Arc<RegionAdmittedEntry>> {
+        self.clock += 1;
+        let size = u32::try_from(entry.size()).unwrap_or(u32::MAX);
+        self.bytes += size as usize;
+        self.count += 1;
+        self.cache.entry(key).or_insert_with(|| Vec::with_capacity(1)).push(RegionAdmittedSlot {
+            entry,
+            used: self.clock,
+            size,
+            hit: false,
+        });
+        if self.bytes > cap.0 || self.count > cap.1 {
+            self.sweep_to(cap.0 / 4 * 3, cap.1 / 4 * 3)
+        } else {
+            Vec::new()
+        }
+    }
+    fn sweep_to(&mut self, want_bytes: usize, want_count: usize) -> Vec<Arc<RegionAdmittedEntry>> {
+        let bonus = self.count as u64 / 2;
+        let rank = |s: &RegionAdmittedSlot| s.used + if s.hit { bonus } else { 0 };
+        let mut ranks: Vec<(u64, usize)> = self.cache.values().flatten().map(|s| (rank(s), s.size as usize)).collect();
+        ranks.sort_unstable();
+        let (mut bytes, mut count, mut n) = (self.bytes, self.count, 0usize);
+        for &(_, size) in &ranks {
+            if bytes <= want_bytes && count <= want_count {
+                break;
+            }
+            (bytes, count, n) = (bytes - size, count - 1, n + 1);
+        }
+        let (last, mut ties) = match n.checked_sub(1) {
+            Some(i) => (ranks[i].0, ranks[..n].iter().rev().take_while(|r| r.0 == ranks[i].0).count()),
+            None => (0, 0),
+        };
+        let mut dropped = Vec::new();
+        self.cache.retain(|_, v| {
+            let mut i = 0;
+            while i < v.len() {
+                let r = rank(&v[i]);
+                if n > 0 && (r < last || (r == last && ties > 0)) {
+                    ties -= usize::from(r == last);
+                    let s = v.swap_remove(i);
+                    self.bytes -= s.size as usize;
+                    self.count -= 1;
+                    dropped.push(s.entry);
+                } else {
+                    i += 1;
+                }
+            }
+            !v.is_empty()
+        });
+        dropped
+    }
+}
+struct RegionDeclinedEntry {
+    seq: u64,
+    read: u32,
+    gating: Option<Box<[u64; GATING]>>,
+}
+impl RegionDeclinedEntry {
+    fn matches(&self, gating: &[u64; GATING]) -> bool {
+        if self.read >> GATING != 0 {
+            return false;
+        }
+        if self.read == 0 {
+            return true;
+        }
+        self.gating
+            .as_deref()
+            .is_some_and(|g| (0..GATING).all(|i| self.read & (1 << i) == 0 || g[i] == gating[i]))
+    }
+}
+#[derive(Default)]
+struct RegionDeclinedShard {
+    map: HashMap<RegionKey, Vec<RegionDeclinedEntry>, Universal>,
+    order: VecDeque<(RegionKey, u64)>,
+    next_seq: u64,
+    count: usize,
+}
+impl RegionDeclinedShard {
+    fn contains(&self, key: &RegionKey, gating: &[u64; GATING]) -> bool {
+        self.map
+            .get(key)
+            .is_some_and(|v| v.iter().any(|e| e.matches(gating)))
+    }
+    fn insert(&mut self, key: RegionKey, read: u32, gating: [u64; GATING]) {
+        if read >> GATING != 0 || self.contains(&key, &gating) {
+            return;
+        }
+        while self.count >= REGION_DECLINED_SHARD_CAP {
+            let Some((old_key, old_seq)) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(v) = self.map.get_mut(&old_key) {
+                if let Some(pos) = v.iter().position(|e| e.seq == old_seq) {
+                    v.swap_remove(pos);
+                    self.count -= 1;
+                }
+                if v.is_empty() {
+                    self.map.remove(&old_key);
+                }
+            }
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.order.push_back((key, seq));
+        self.map
+            .entry(key)
+            .or_insert_with(|| Vec::with_capacity(1))
+            .push(RegionDeclinedEntry {
+                seq,
+                read,
+                gating: (read != 0).then(|| Box::new(gating)),
+            });
+        self.count += 1;
+    }
 }
 struct LargeMovedBucket {
     slots: Vec<MovedSlot>,
@@ -4822,6 +5004,15 @@ impl Drop for Answers {
         for m in &self.moved {
             m.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
+        for r in &self.region_admitted {
+            r.lock().unwrap_or_else(|e| e.into_inner()).cache.clear();
+        }
+        for r in &self.region_declined {
+            let mut g = r.lock().unwrap_or_else(|e| e.into_inner());
+            g.map.clear();
+            g.order.clear();
+            g.count = 0;
+        }
         // 2. Unregister weak pointer and decrement allowance.maps under registry lock.
         self.allowance.unregister();
         // 3. Test hook strictly before refunding own_bytes.
@@ -4874,6 +5065,8 @@ impl Answers {
             moved: std::array::from_fn(|_| Mutex::default()),
             moved_masks: (0..MOVED_MASKS).map(|_| AtomicU32::new(0)).collect(),
             moved_short: (0..MOVED_SHORT).map(|_| AtomicU32::new(0)).collect(),
+            region_admitted: std::array::from_fn(|_| Mutex::default()),
+            region_declined: std::array::from_fn(|_| Mutex::default()),
         });
         allowance.register(&map);
         map
@@ -5063,7 +5256,71 @@ impl Answers {
             self.refund(freed);
             rem = rem.saturating_sub(freed);
         }
+        for r in &self.region_admitted {
+            if rem == 0 {
+                break;
+            }
+            let mut shard = r.lock().unwrap_or_else(|e| e.into_inner());
+            if shard.bytes == 0 {
+                continue;
+            }
+            let want = shard.bytes.saturating_sub(rem);
+            let dropped = shard.sweep_to(want, usize::MAX);
+            let freed: usize = dropped.iter().map(|e| e.size()).sum();
+            drop(shard);
+            drop(dropped);
+            self.refund(freed);
+            rem = rem.saturating_sub(freed);
+        }
         need - rem
+    }
+    fn region_shard(&self, key: &RegionKey) -> usize {
+        std::hash::BuildHasher::hash_one(&self.pick, key) as usize % SHARDS
+    }
+    fn find_region_declined(&self, key: &RegionKey, gating: &[u64; GATING]) -> bool {
+        let i = self.region_shard(key);
+        let shard = self.region_declined[i].lock().unwrap_or_else(|e| e.into_inner());
+        shard.contains(key, gating)
+    }
+    fn insert_region_declined(&self, key: RegionKey, read: u32, gating: [u64; GATING]) {
+        let i = self.region_shard(&key);
+        let mut shard = self.region_declined[i].lock().unwrap_or_else(|e| e.into_inner());
+        shard.insert(key, read, gating);
+    }
+    fn find_region_admitted(
+        &self,
+        key: &RegionKey,
+        rip: u64,
+        gating: &[u64; GATING],
+    ) -> Option<Arc<RegionAdmittedEntry>> {
+        let i = self.region_shard(key);
+        let mut shard = self.region_admitted[i].lock().unwrap_or_else(|e| e.into_inner());
+        let pos = shard.find(key, rip, gating)?;
+        Some(shard.take(key, pos))
+    }
+    fn insert_region_admitted(&self, key: RegionKey, entry: Arc<RegionAdmittedEntry>) {
+        if entry.read >> GATING != 0 {
+            return;
+        }
+        let size = entry.size();
+        if !self.reserve(size) {
+            return;
+        }
+        let i = self.region_shard(&key);
+        let mut shard = self.region_admitted[i].lock().unwrap_or_else(|e| e.into_inner());
+        if shard
+            .find(&key, entry.rip, &entry.gating)
+            .is_some_and(|pos| shard.cache[&key][pos].entry.rip == entry.rip)
+        {
+            drop(shard);
+            self.refund(size);
+            return;
+        }
+        let dropped = shard.insert(key, entry, self.shard_cap());
+        drop(shard);
+        let freed: usize = dropped.iter().map(|e| e.size()).sum();
+        drop(dropped);
+        self.refund(freed);
     }
     /// [`Answers::insert`]; `index`: also in the moved index when [`movable`] (not for a moved answer's copy, whose
     /// original is there).
@@ -5223,9 +5480,11 @@ pub struct Compiler {
     pub disk: Option<std::sync::Arc<crate::compile_cache::DiskCache>>,
     /// Requests that reached fexc.
     pub compiles: u64,
-    /// Stage 2 Variant C single-page region compile outcomes (attempts, declines, unexpected admission failures).
+    /// Stage 2 Variant C single-page region compile outcomes (attempts, declines, cache hits, negative hits, unexpected admission failures).
     pub region_compiles: u64,
     pub region_declined: u64,
+    pub region_cache_hits: u64,
+    pub region_neg_hits: u64,
     pub region_admission_failures: u64,
     /// Requests answered from the cache in memory, and from the persistent one.
     pub(crate) hits: u64,
@@ -5552,6 +5811,8 @@ impl Compiler {
             compiles: 0,
             region_compiles: 0,
             region_declined: 0,
+            region_cache_hits: 0,
+            region_neg_hits: 0,
             region_admission_failures: 0,
             hits: 0,
             disk_hits: 0,
@@ -6529,9 +6790,10 @@ impl Compiler {
         body[..4].copy_from_slice(&n.to_le_bytes());
         body.extend_from_slice(payload);
     }
-    /// Compiles and admits one 64-bit Stage 2 Variant C single-page region directly from the 4096-byte page snapshot
-    /// `page` (skipping `answers`, `disk`, and template publication). Returns `Ok(None)` when `fexc` declines (or on
-    /// unexpected admission failure in non-test release mode) so `translation()` falls back seamlessly to single-block.
+    /// Compiles and admits one 64-bit Stage 2 Variant C single-page region from the 4096-byte page snapshot `page`,
+    /// backed by `Answers`'s sharded positive/negative `RegionAnswers` cache whenever `cuts.is_empty() && safe_32bit_window`.
+    /// Returns `Ok(None)` when `fexc` declines (or on unexpected admission failure in non-test release mode) so
+    /// `translation()` falls back seamlessly to single-block.
     #[cfg_attr(not(feature = "testing"), allow(unused_variables))]
     fn compile_region(
         &mut self,
@@ -6540,14 +6802,115 @@ impl Compiler {
         cuts: &[u16],
         hook: &mut impl Hook,
     ) -> Result<Option<admission::Admitted>> {
-        let mut body = std::mem::take(&mut self.body_buf);
-        self.write_region_body_into(&mut body, page, rip, cuts);
-        self.record_request(&body);
-        let t = self.stamp();
         #[cfg(feature = "testing")]
         let force_subprocess = hook.needs_subprocess();
         #[cfg(not(feature = "testing"))]
         let force_subprocess = false;
+        let can_cache = !force_subprocess
+            && cuts.is_empty()
+            && page.len() == 4096
+            && exec::safe_32bit_window(rip & !0xfff);
+        let gating = if can_cache { self.gating() } else { [0; GATING] };
+        let cache_key = can_cache.then(|| RegionKey {
+            half: (rip >> 63) as u8,
+            inline_flags: u8::from(self.inline_string) | (u8::from(self.inline_gather) << 1),
+            page_off: (rip & 0xfff) as u16,
+            page_sha256: crate::compile_cache::sha256(&[page]),
+        });
+        if let Some(key) = cache_key {
+            if self.answers.find_region_declined(&key, &gating) {
+                self.region_neg_hits += 1;
+                return Ok(None);
+            }
+            if let Some(entry) = self.answers.find_region_admitted(&key, rip, &gating) {
+                let moved_obj = if entry.rip == rip {
+                    Some(entry.object.clone())
+                } else {
+                    crate::relocation::object(&entry.object, entry.rip, rip)
+                };
+                if let Some(obj) = moved_obj {
+                    let kept_match = entry
+                        .kept
+                        .get()
+                        .filter(|k| {
+                            k.cpl0 == self.cpl0
+                                && k.tsc == self.tsc
+                                && k.bulk == self.bulk
+                                && k.shape == self.shape
+                        })
+                        .and_then(|k| crate::relocation::kept(&k.form, &entry.object, entry.rip, &obj, rip));
+                    let admitted = match kept_match {
+                        Some(a) if !self.check_reuse => Ok(a),
+                        skipped => {
+                            let t = self.stamp();
+                            let a = admission::admit_request(
+                                &obj,
+                                rip,
+                                page,
+                                self.supported,
+                                self.shape,
+                                self.cpl0,
+                                self.tsc,
+                                false,
+                                admission::User32 { cpl3: self.cpl3, limited: [false; 2] },
+                            )
+                            .and_then(|a| {
+                                if a.bulk && !self.bulk {
+                                    Err(format!(
+                                        "object refused: bulk loop/gather in region without --bulk at {rip:#x}"
+                                    ))
+                                } else {
+                                    Ok(a)
+                                }
+                            });
+                            self.charge(crate::perf::ADMIT, t);
+                            if let Ok(ref a) = a {
+                                if skipped.is_some_and(|s| s != *a) {
+                                    return Err(format!(
+                                        "reuse check: the kept admitted region form at {rip:#x} is not admission's"
+                                    ));
+                                }
+                                if entry.rip == rip {
+                                    let form = admission::Admitted {
+                                        object: Vec::new(),
+                                        links: a.links.clone(),
+                                        guest_bytes: a.guest_bytes,
+                                        guest_insns: a.guest_insns,
+                                        end_reason: a.end_reason,
+                                        dispatch_exit: a.dispatch_exit,
+                                        rep_self: a.rep_self,
+                                        sti_first: a.sti_first,
+                                        bulk: a.bulk,
+                                        last: a.last,
+                                    };
+                                    let _ = entry.kept.set(Box::new(Kept {
+                                        cpl0: self.cpl0,
+                                        tsc: self.tsc,
+                                        bulk: self.bulk,
+                                        shape: self.shape,
+                                        form,
+                                    }));
+                                }
+                            }
+                            a
+                        }
+                    };
+                    if let Ok(mut block) = admitted {
+                        self.region_cache_hits += 1;
+                        if entry.rip != rip {
+                            self.relocated += 1;
+                        }
+                        #[cfg(feature = "testing")]
+                        hook.admitted(&mut block.object);
+                        return Ok(Some(block));
+                    }
+                }
+            }
+        }
+        let mut body = std::mem::take(&mut self.body_buf);
+        self.write_region_body_into(&mut body, page, rip, cuts);
+        self.record_request(&body);
+        let t = self.stamp();
         let lib = if force_subprocess { None } else { self.in_process()? };
         let reply = if let Some(lib) = lib {
             let began = Instant::now();
@@ -6603,6 +6966,9 @@ impl Compiler {
         }
         if reply.code != 0 || reply.object.is_empty() {
             self.region_declined += 1;
+            if let Some(key) = cache_key {
+                self.answers.insert_region_declined(key, reply.read, gating);
+            }
             return Ok(None);
         }
         let t = self.stamp();
@@ -6627,6 +6993,38 @@ impl Compiler {
         self.charge(crate::perf::ADMIT, t);
         match admitted {
             Ok(mut block) => {
+                if let Some(key) = cache_key {
+                    let form = admission::Admitted {
+                        object: Vec::new(),
+                        links: block.links.clone(),
+                        guest_bytes: block.guest_bytes,
+                        guest_insns: block.guest_insns,
+                        end_reason: block.end_reason,
+                        dispatch_exit: block.dispatch_exit,
+                        rep_self: block.rep_self,
+                        sti_first: block.sti_first,
+                        bulk: block.bulk,
+                        last: block.last,
+                    };
+                    let kept = std::sync::OnceLock::new();
+                    let _ = kept.set(Box::new(Kept {
+                        cpl0: self.cpl0,
+                        tsc: self.tsc,
+                        bulk: self.bulk,
+                        shape: self.shape,
+                        form,
+                    }));
+                    self.answers.insert_region_admitted(
+                        key,
+                        Arc::new(RegionAdmittedEntry {
+                            rip,
+                            read: reply.read,
+                            gating,
+                            object: reply.object,
+                            kept,
+                        }),
+                    );
+                }
                 #[cfg(feature = "testing")]
                 hook.admitted(&mut block.object);
                 Ok(Some(block))
@@ -7923,7 +8321,7 @@ fn translation(
                 compiler.push_run = state.cpu.stack_traps < exec::STACK_TRAP_LIMIT;
                 compiler.note_gating(state.cpu.code_context())?;
                 if let Some(block) = compiler.compile_region(&page, rip, &cuts, hook)? {
-                    state.relocatable = 0;
+                    state.relocatable = u64::from(cuts.is_empty() && exec::safe_32bit_window(rip & !0xfff));
                     let t = compiler.stamp();
                     area.copy(exec::STAGING_OFFSET, &block.object);
                     if let Some(objects) = &compiler.objects {

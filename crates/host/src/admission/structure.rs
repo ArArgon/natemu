@@ -1425,10 +1425,17 @@ impl<'a> Verifier<'a> {
             let (words, value) = v
                 .rip_move(r.offset, r.register)
                 .ok_or_else(|| format!("guest-RIP move at {:#x}", r.offset))?;
-            // A literal exit's move (into x0, right before `svc #LINK`) holds its target, which `exits` checks.
-            let exit = r.register == 0
+            // A literal exit's move (into x0, right before `svc #LINK`, or a region cold literal exit right before
+            // `b dispatch`) holds its target, which `exits` checks.
+            let link_exit = r.register == 0
                 && v.c.code.get(words.end as usize..words.end as usize + 4)
                     == Some(&SVC_LINK.to_le_bytes()[..]);
+            let region_cold_exit = v.c.region
+                && r.register == 0
+                && v.dispatch.is_some_and(|disp| {
+                    matches!(v.insn(words.end), Some(Insn::B(t)) if t == i64::from(disp))
+                });
+            let exit = link_exit || region_cold_exit;
             // x0 is FEX's scratch: fexc moves a guest RIP into it only for a literal exit.
             if r.register == 0 && !exit {
                 return Err(format!(
@@ -3256,6 +3263,17 @@ impl<'a> Verifier<'a> {
             if self.branches_into(move_start, src).next().is_some() {
                 return Err(format!(
                     "exit at {src:#x}: branch enters interior of literal dispatch exit {move_start:#x}..={src:#x}"
+                ));
+            }
+            let has_reloc = self.c.relocs.iter().any(|r| {
+                r.kind == object::RELOC_GUEST_RIP_MOVE
+                    && r.offset == move_start
+                    && r.register == 0
+                    && r.value == target
+            });
+            if !has_reloc {
+                return Err(format!(
+                    "exit at {src:#x}: literal dispatch exit at {move_start:#x} lacks matching RELOC_GUEST_RIP_MOVE"
                 ));
             }
             out.push(ComputedExit::Literal {

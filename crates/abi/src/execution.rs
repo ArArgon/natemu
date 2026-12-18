@@ -4732,6 +4732,15 @@ pub fn relocate_code(
 pub fn context_bits32(context: u64) -> bool {
     context >> 2 & 7 == CodeMode::Compat32 as u64
 }
+/// Whether every signed 32-bit RIP-relative displacement (`[-2^31, 2^31 - 1]`) from any instruction on the 4 KiB
+/// page starting at `base` stays strictly canonical, making region discovery and relocation VA-invariant.
+pub const fn safe_32bit_window(base: u64) -> bool {
+    const W: u64 = 1u64 << 31;
+    // Lower canonical half: [2 GiB, 2^47 - 2 GiB - 4 KiB)
+    (base >= W && base.saturating_add(W + 4096) < (1u64 << 47))
+        // Upper canonical half: [0xffff_8000_8000_0000, 0xffff_ffff_7fff_f000]
+        || (base >= 0xffff_8000_0000_0000u64 + W && base <= u64::MAX - W - 4096)
+}
 /// A guest address range of 32-bit code that relocation moves: `[at, at + guest_bytes]` below 4 GiB (the block's end may
 /// be 4 GiB itself only as a wrapped 0, which fexc decides: refused).
 pub fn in_32_bits(at: u64, guest_bytes: u32) -> bool {
@@ -4750,10 +4759,38 @@ pub fn relocate_code_mode(
     guest_bytes: u32,
     bits32: bool,
 ) -> Result<(), usize> {
+    relocate_code_span(code, relocs, links, from, to, guest_bytes, 0, false, bits32)
+}
+/// [`relocate_code_mode`] with single-page `SETTING_REGION` span bounds (`span_lo`, `is_region`).
+#[allow(clippy::too_many_arguments)]
+pub fn relocate_code_span(
+    code: &mut [u8],
+    relocs: &[u32],
+    links: &mut [LinkPoint; MAX_LINK_POINTS],
+    from: u64,
+    to: u64,
+    guest_bytes: u32,
+    span_lo: u16,
+    is_region: bool,
+    bits32: bool,
+) -> Result<(), usize> {
     let d = to.wrapping_sub(from);
+    let span_ok = if is_region {
+        !bits32
+            && guest_bytes > 0
+            && u64::from(span_lo) <= (to & 0xfff)
+            && usize::from(span_lo) + guest_bytes as usize <= 4096
+            && {
+                let first = (to & !0xfff) + u64::from(span_lo);
+                let last = first.saturating_add(u64::from(guest_bytes - 1));
+                canonical(first) && canonical(last)
+            }
+    } else {
+        to.checked_add(guest_bytes.into()).is_some_and(canonical)
+    };
     if (from ^ to) & (1 << 63 | 0xfff) != 0
         || !canonical(to)
-        || !to.checked_add(guest_bytes.into()).is_some_and(canonical)
+        || !span_ok
         || (bits32 && !(in_32_bits(from, guest_bytes) && in_32_bits(to, guest_bytes)))
     {
         return Err(refusal::PLACE);

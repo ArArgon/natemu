@@ -826,7 +826,7 @@ pub fn template_match<'a>(
         if st & BLOCK_READY == 0 {
             return Probe::Other;
         }
-        if b.flags & (STEP | TAIL_FLAG | INTERPRETED | INSTANCE | SYSTEM | DETACHED | REGION) != 0
+        if b.flags & (STEP | TAIL_FLAG | INTERPRETED | INSTANCE | SYSTEM | DETACHED) != 0
             || (!allow_tier0 && b.flags & TIER0 != 0)
             || b.flags & (TRANSLATION | RELOCATABLE) == 0
         {
@@ -1063,6 +1063,14 @@ pub fn shared_at_ok(t: &Block, rip: u64, walked: u32) -> bool {
     let bits32 = natemu_abi::execution::context_bits32(t.context);
     let place = if bits32 {
         natemu_abi::execution::in_32_bits(rip, t.guest_bytes)
+    } else if t.flags & REGION != 0 {
+        let (first, last) = span_of(rip, t.guest_bytes, t.span_lo, true);
+        pic::reaches(rip & !0xfff)
+            && t.guest_bytes > 0
+            && u64::from(t.span_lo) <= (rip & 0xfff)
+            && usize::from(t.span_lo) + t.guest_bytes as usize <= 4096
+            && natemu_abi::execution::canonical(first)
+            && natemu_abi::execution::canonical(last)
     } else {
         pic::reaches(rip & !0xfff)
             && rip
@@ -2943,17 +2951,28 @@ pub fn hot_page_prefers_fexc_in(
     false
 }
 
-/// Lock-free seqlock reader checking whether `(store_epoch, gpa, current_gen)` prefers Stage 2 Variant C regions.
-/// Active iff `multiblock == MULTIBLOCK_ON`, `entry.epoch == store_epoch`, `state` is in `{Claimed, Region}`,
-/// and `current_gen == expected_gen || current_gen + 1 == expected_gen` (covering the publish-to-bump window).
+/// Three-state Stage 2 Variant C hot-page mode for `(store_epoch, gpa, current_gen)`:
+/// - `Claimed`: turnover is in flight (`HOT_PAGE_STATE_CLAIMED`, or `HOT_PAGE_STATE_REGION` observed before
+///   `PAGE_GENS` bumps: `current_gen + 1 == expected_gen`). Fast paths must decline so slow path waits/compiles at the bumped gen.
+/// - `Active`: turnover has already bumped `PAGE_GENS` to `expected_gen` (`HOT_PAGE_STATE_REGION && current_gen == expected_gen`).
+///   Any `gens_live` non-`TIER0` `TRANSLATION` is post-turnover and directly servable via `shared_fast`.
+/// - `None`: page is not in Variant C region mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotPageRegionMode {
+    None,
+    Claimed,
+    Active,
+}
+
+/// Lock-free seqlock reader returning the [`HotPageRegionMode`] for `(store_epoch, gpa, current_gen)`.
 #[allow(dead_code)]
-pub fn hot_page_prefers_region_in(
+pub fn hot_page_region_mode_in(
     entries: &[[AtomicU64; 4]],
     multiblock: u64,
     gpa: u64,
     current_gen: u32,
     store_epoch: u64,
-) -> bool {
+) -> HotPageRegionMode {
     use natemu_abi::execution::cache::store;
     if multiblock != store::MULTIBLOCK_ON
         || store_epoch == 0
@@ -2961,7 +2980,7 @@ pub fn hot_page_prefers_region_in(
         || current_gen == GEN_ROLLED
         || entries.len() != store::HOT_PAGES
     {
-        return false;
+        return HotPageRegionMode::None;
     }
     let frame = gpa & !0xfff;
     let base = store::hot_page_slot(frame);
@@ -2992,15 +3011,31 @@ pub fn hot_page_prefers_region_in(
             }
             let expected_gen = store::hot_page_gen(meta);
             let state = store::hot_page_state(meta);
-            let active = matches!(
-                state,
-                store::HOT_PAGE_STATE_CLAIMED | store::HOT_PAGE_STATE_REGION
-            ) && (current_gen == expected_gen
-                || current_gen.checked_add(1) == Some(expected_gen));
-            return active;
+            let pre_bump = current_gen.checked_add(1) == Some(expected_gen);
+            return if state == store::HOT_PAGE_STATE_REGION && current_gen == expected_gen {
+                HotPageRegionMode::Active
+            } else if (state == store::HOT_PAGE_STATE_CLAIMED && (current_gen == expected_gen || pre_bump))
+                || (state == store::HOT_PAGE_STATE_REGION && pre_bump)
+            {
+                HotPageRegionMode::Claimed
+            } else {
+                HotPageRegionMode::None
+            };
         }
     }
-    false
+    HotPageRegionMode::None
+}
+
+/// Lock-free seqlock reader checking whether `(store_epoch, gpa, current_gen)` prefers Stage 2 Variant C regions.
+#[allow(dead_code)]
+pub fn hot_page_prefers_region_in(
+    entries: &[[AtomicU64; 4]],
+    multiblock: u64,
+    gpa: u64,
+    current_gen: u32,
+    store_epoch: u64,
+) -> bool {
+    hot_page_region_mode_in(entries, multiblock, gpa, current_gen, store_epoch) != HotPageRegionMode::None
 }
 
 /// Records one `TIER0` (`is_tier0 == true`) or non-`REGION` `fexc` (`is_tier0 == false`, Stage 2 Variant C) sample

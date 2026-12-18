@@ -347,11 +347,18 @@ pub fn sites(b: &Block) -> &'static [Site] {
     unsafe { core::slice::from_raw_parts(at, b.sites_count as usize) }
 }
 const _: () = assert!(size_of::<Block>() % align_of::<Site>() == 0);
-/// A [`RELOCATABLE`] block's packed guest-RIP relocations (perf chunk 10; they follow its sites).
+/// A [`RELOCATABLE`] block's packed guest-RIP relocations (perf chunk 10; they follow its sites and, for `REGION`,
+/// its `RegionStop[]`).
 pub fn relocs(b: &Block) -> &'static [u32] {
-    let at = sites(b).as_ptr_range().end.cast::<u32>();
-    let n = if b.flags & RELOCATABLE != 0 {
-        b.flags >> RELOCS_SHIFT & MAX_RELOCS
+    let origin = if b.flags & TAIL_FLAG != 0 { tail_origin(b) } else { b };
+    let after_sites = sites(origin).as_ptr_range().end;
+    let at = if origin.flags & REGION != 0 {
+        unsafe { after_sites.cast::<RegionStop>().add(origin.region_stops as usize).cast::<u32>() }
+    } else {
+        after_sites.cast::<u32>()
+    };
+    let n = if origin.flags & RELOCATABLE != 0 {
+        origin.flags >> RELOCS_SHIFT & MAX_RELOCS
     } else {
         0
     };
@@ -1567,9 +1574,13 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
     // (The rule is asked at every fill, a supervisor block's too: a vCPU whose user code no longer misses would
     // otherwise never learn that its period began.)
     let low = low_cr3();
-    let direct = {
+    let (direct, direct_pic) = {
         let f = block_by_id(id).flags;
-        low && f & GUARDED != 0 && f & (PIC | TRANSLATION | INSTANCE) == 0 && !area::guard_global(rip)
+        let non_global = !area::guard_global(rip);
+        (
+            low && f & GUARDED != 0 && f & (PIC | TRANSLATION | INSTANCE) == 0 && non_global,
+            low && f & (GUARDED | PIC) == GUARDED | PIC && non_global,
+        )
     };
     let (context, flags, span_first, span_last, source_gpa, mut entry, guard_va, code_blk) = {
         let b = block_by_id(id);
@@ -1585,11 +1596,15 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
             b.source_gpa,
             // (U6: a global page's guarded block is entered at its body, as an unguarded global block is: this
             // entry is listed and emptied as global entries are, and only direct links use the stub.)
-            // (U6: a guarded position-independent translation's at its stub, which takes the page from x0.)
+            // (U6: a guarded position-independent translation's at its stub, which takes the page from x0;
+            // in a low-CR3 period, enter directly at `AND_PAGE; STORE_BASE` (`block_full_entry`), listed on
+            // `LIN_LOCAL` and emptied on CR3 load / INVLPG / #PF / R4 kill.)
             // (U6, u6-locks: an absolute user guarded block's at its body too in a low-CR3 period: listed and
             // emptied as an unguarded block's entry, in this vCPU's own table.)
-            if b.flags & GUARDED != 0 && (area::guard_global(b.rip) || direct) {
+            if b.flags & (GUARDED | PIC) == GUARDED && (area::guard_global(b.rip) || direct) {
                 block_entry(code_blk)
+            } else if direct_pic {
+                block_full_entry(code_blk)
             } else if b.flags & (GUARDED | PIC) == GUARDED | PIC {
                 block_guard_entry(code_blk)
             } else {
@@ -2739,11 +2754,12 @@ pub fn place(
     source_gpa: [u64; 2],
     fetch_gen: [u32; 2],
     walked: u32,
-    links: [LinkPoint; MAX_LINK_POINTS],
+    mut links: [LinkPoint; MAX_LINK_POINTS],
     dispatch_exit: u64,
     rep_exits: u64,
     relocatable: bool,
     sti_first: bool,
+    page_limited: bool,
     placed_epoch: u64,
     missed: u64,
     host: &mut impl PlaceHost,
@@ -2752,7 +2768,7 @@ pub fn place(
         return PlaceOutcome::Flushed;
     }
     let size = placed_size(h);
-    // Perf chunk 10: a template keeps its guest-RIP relocations (packed after its sites); one that cannot be packed is none.
+    // Perf chunk 10: a template keeps its guest-RIP relocations (packed after its sites, or after `RegionStop[]` for `REGION`).
     let reloc = |i: u32| unsafe {
         object
             .add(h.relocs_offset as usize + i as usize * size_of::<Reloc>())
@@ -2764,20 +2780,53 @@ pub fn place(
             .filter_map(move |i| pack_placed(&reloc(i), size)?)
     };
     let is_region = h.settings & natemu_abi::code_object::SETTING_REGION != 0;
-    let relocatable = !is_region
-        && relocatable
+    let relocatable = relocatable
         && control().reuse != REUSE_OFF
         && h.relocs_count <= MAX_RELOCS
         && (0..h.relocs_count)
             .all(|i| pack_placed(&reloc(i), size).is_some());
-    let count = if relocatable {
-        packed().count() as u32
-    } else {
-        0
-    };
+    // In increasing order (insertion sort: at most 255; fexc lists them in emission order already).
+    let mut packed_buf = [0u32; MAX_RELOCS as usize];
+    let mut count = 0u32;
+    if relocatable {
+        for r in packed() {
+            let i = count as usize;
+            if i >= MAX_RELOCS as usize {
+                break;
+            }
+            let mut j = i;
+            while j > 0 && packed_buf[j - 1] > r {
+                packed_buf[j] = packed_buf[j - 1];
+                j -= 1;
+            }
+            packed_buf[j] = r;
+            count += 1;
+        }
+    }
     let stops_count = if is_region { h.stops_count as usize } else { 0 };
     let staged = |o: u64| unsafe { object.add(h.code_offset as usize + o as usize).cast::<u32>().read_unaligned() };
+    let staged_code = unsafe { core::slice::from_raw_parts(object.add(h.code_offset as usize), size as usize) };
     let staged_sites = unsafe { core::slice::from_raw_parts(object.add(h.sites_offset as usize).cast::<Site>(), h.sites_count as usize) };
+    let want_direct_pic = is_region
+        && relocatable
+        && control().reuse == area::REUSE_ON
+        && shares(context)
+        && !bits32(context)
+        && walked & WALK_GLOBAL == 0
+        && !page_limited
+        && pic::reaches(h.guest_rip & !0xfff)
+        && control().pic_test == 0;
+    let direct_pic = if want_direct_pic {
+        match pic::eligible(staged_code, &packed_buf[..count as usize], &links, h.guest_rip, false) {
+            Ok(()) => true,
+            Err(why) => {
+                counted(why);
+                false
+            }
+        }
+    } else {
+        false
+    };
     // Stage 2 (B4): skip hot/cold split on `REGION` (`hot_size = 0`).
     let (h_at, want) = if is_region {
         (0, 0)
@@ -2786,13 +2835,23 @@ pub fn place(
             staged_sites.iter().any(|s| natemu_abi::code_object::kind::is_stub_kind(s.kind) && u64::from(s.native_offset) == o)
         })
     };
-    // Frame-keyed plan 8.2: a guarded block's stub before its code.
-    let lead = guard_lead(h.guest_rip, h.guest_bytes, is_region, context, source_gpa, walked);
-    let extra = if is_region {
-        size_of::<RegionStop>() * stops_count
+    // Frame-keyed plan 8.2: a guarded block's stub before its code (separate `guarded` from `lead != 0` because
+    // an unguarded `PIC` block still carries `PIC_LEAD = 16`).
+    let (guarded, lead) = if direct_pic {
+        let g = guards_on()
+            && user(context)
+            && !bits32(context)
+            && walked & WALK_GLOBAL == 0
+            && source_gpa[1] == u64::MAX
+            && area::ctlb_frame_ok(0, source_gpa[0]);
+        (g, PIC_LEAD + if g { GUARD_LEAD } else { 0 })
     } else {
-        4 * count as usize
+        let l = guard_lead(h.guest_rip, h.guest_bytes, is_region, context, source_gpa, walked);
+        (l != 0, l)
     };
+    let stops_bytes = size_of::<RegionStop>() * stops_count;
+    let relocs_bytes = 4 * count as usize;
+    let extra = stops_bytes + relocs_bytes;
     let rec_need = (size_of::<Block>()
         + size_of::<Site>() * h.sites_count as usize
         + extra) as u64;
@@ -2823,8 +2882,9 @@ pub fn place(
         } else {
             0
         } | if sti_first { STI_FIRST } else { 0 }
-            | if lead != 0 { GUARDED } else { 0 }
-            | if is_region { REGION } else { 0 },
+            | if guarded { GUARDED } else { 0 }
+            | if is_region { REGION } else { 0 }
+            | if direct_pic { TRANSLATION | PIC } else { 0 },
         dispatch_exit: dispatch_exit as u32,
         rep_exits: rep_exits as u32,
         links,
@@ -2840,23 +2900,50 @@ pub fn place(
         ],
     };
     let (id, rec_end, hot_end) = unsafe {
+        let write_base = code_write_va();
         // Copied above the fill point first: nothing refers to it until the record is filed.
         copy_record(
-            (code_write_va() + code) as *mut u8,
+            (write_base + code) as *mut u8,
             object.add(h.code_offset as usize),
             size as usize,
         );
-        relocate(code, dispatch_exit, dispatcher_for(context));
-        point_probes(code, staged_sites.iter().copied(), context);
-        if hot != u64::MAX {
-            (record.hot, record.hot_size) = (hot as u32, h_at);
-            if !split(&mut record, staged_sites.iter().copied()) {
-                (record.hot, record.hot_size, record.hot_body, record.patch) =
-                    (claim.next_seg.hot_used as u32, 0, 0, [0; MAX_LINK_POINTS]);
+        if direct_pic {
+            let at = core::slice::from_raw_parts_mut((write_base + code) as *mut u8, size as usize);
+            if pic::rewrite(at, &packed_buf[..count as usize], &mut links, h.guest_rip, false).is_err() {
+                counted(count::UNPROVED);
+                return PlaceOutcome::Stale;
+            }
+            ((write_base + code - 16) as *mut [u32; 4]).write_volatile([0, 0, 0, pic::AND_PAGE]);
+            relocate(code, dispatch_exit, dispatcher_for(context));
+            let rewritten = |o: usize| u32::from_le_bytes(at[o..o + 4].try_into().unwrap_or([0; 4]));
+            if !pic::proved(
+                |o| staged(o as u64),
+                rewritten,
+                size as usize,
+                &packed_buf[..count as usize],
+                &links,
+                h.guest_rip,
+                dispatch_exit as u32,
+                false,
+            ) {
+                counted(count::UNPROVED);
+                return PlaceOutcome::Stale;
+            }
+            record.links = links;
+            point_probes(code, staged_sites.iter().copied(), context);
+        } else {
+            relocate(code, dispatch_exit, dispatcher_for(context));
+            point_probes(code, staged_sites.iter().copied(), context);
+            if hot != u64::MAX {
+                (record.hot, record.hot_size) = (hot as u32, h_at);
+                if !split(&mut record, staged_sites.iter().copied()) {
+                    (record.hot, record.hot_size, record.hot_body, record.patch) =
+                        (claim.next_seg.hot_used as u32, 0, 0, [0; MAX_LINK_POINTS]);
+                }
             }
         }
         write_guard(&record);
-        synchronize_code(code_write_va() + start, exec_code_va() + start, (size + lead) as usize);
+        synchronize_code(write_base + start, exec_code_va() + start, (size + lead) as usize);
         let tail_bytes = size_of::<Site>() * h.sites_count as usize;
         let Some((id, rec_end)) = file_unready_code(
             record,
@@ -2867,19 +2954,20 @@ pub fn place(
             return PlaceOutcome::Full;
         };
         let placed = block_by_id(id);
-        if is_region {
+        if stops_bytes != 0 {
             let dst = sites(placed).as_ptr_range().end.cast::<u8>().cast_mut();
-            copy_record(dst, object.add(h.stops_offset as usize), extra);
-        } else {
-            // In increasing order (insertion sort: at most 255; fexc lists them in emission order already).
-            let table = sites(placed).as_ptr_range().end.cast::<u32>().cast_mut();
-            for (i, r) in packed().take(count as usize).enumerate() {
-                let mut j = i;
-                while j > 0 && table.add(j - 1).read() > r {
-                    table.add(j).write(table.add(j - 1).read());
-                    j -= 1;
-                }
-                table.add(j).write(r);
+            copy_record(dst, object.add(h.stops_offset as usize), stops_bytes);
+        }
+        if relocs_bytes != 0 {
+            let table = sites(placed)
+                .as_ptr_range()
+                .end
+                .cast::<u8>()
+                .add(stops_bytes)
+                .cast::<u32>()
+                .cast_mut();
+            for (i, &r) in packed_buf[..count as usize].iter().enumerate() {
+                table.add(i).write(r);
             }
         }
         let hot_end = (placed.hot_size != 0).then(|| placed.hot_body() + u64::from(placed.hot_size));
@@ -3129,17 +3217,23 @@ pub fn share(
         let t = block_by_id(t_id);
         // (Not 32-bit code: its translations may run below 16 MiB, where the entry's bit for position-independent
         // code, a 64-bit rule, is clear and the stub would miss every time.)
+        let is_region = t.flags & REGION != 0;
         guards_on()
             && user(t.context)
             && !bits32(t.context)
             && t.source_gpa[1] == u64::MAX
-            && t.rip >> 12 == t.rip.wrapping_add(u64::from(t.guest_bytes).max(1) - 1) >> 12
+            && (is_region || t.rip >> 12 == t.rip.wrapping_add(u64::from(t.guest_bytes).max(1) - 1) >> 12)
             && area::ctlb_frame_ok(0, t.source_gpa[0])
     };
     let pic_lead = PIC_LEAD + if guarded { GUARD_LEAD } else { 0 };
     let (claim, start, code, code_end, from, size, tail_bytes) = {
         let t = block_by_id(t_id);
-        let tail_bytes = size_of::<Site>() * t.sites_count as usize + 4 * relocs(t).len();
+        let stops_bytes = if t.flags & REGION != 0 {
+            size_of::<RegionStop>() * t.region_stops as usize
+        } else {
+            0
+        };
+        let tail_bytes = size_of::<Site>() * t.sites_count as usize + stops_bytes + 4 * relocs(t).len();
         let rec_need = (size_of::<Block>() + tail_bytes) as u64;
         if !fits_empty_store_code(u64::from(t.code_size), pic_lead, rec_need) {
             return ShareOutcome::TooBig;
@@ -3266,7 +3360,7 @@ pub fn share(
                     | PIC
                     | if guarded { GUARDED } else { 0 }
                     | if slotted { SLOTTED } else { 0 }
-                    | t.flags & (RELOCATABLE | MAX_RELOCS << RELOCS_SHIFT | STI_FIRST | TIER0);
+                    | t.flags & (RELOCATABLE | MAX_RELOCS << RELOCS_SHIFT | STI_FIRST | TIER0 | REGION);
                 let gens = fetch_gen.unwrap_or(t.page_generations);
                 let record = Block {
                     code: code as u32,
@@ -4152,16 +4246,6 @@ fn l2_probed(k: usize, read: u64) {
     u.l2_finds[k] += 1;
     u.l2_read[k] += read;
 }
-/// Unified `shared::Table` template/translation lookup for `(rip, gpa0, context)` allowing `TIER0` templates
-/// (used by fast paths such as `shared_fast`).
-pub fn template(
-    rip: u64,
-    gpa0: u64,
-    context: u64,
-    page1: impl FnMut(u64) -> MappedPage,
-) -> (Option<&'static Block>, bool) {
-    template_filtered(rip, gpa0, context, true, page1)
-}
 /// Unified `shared::Table` template/translation lookup with explicit `allow_tier0` filtering for slow-path reuse.
 pub fn template_filtered(
     rip: u64,
@@ -4253,7 +4337,10 @@ pub fn copy(
     }) {
         return Err(natemu_abi::execution::refusal::PLACE);
     }
-    let (h_at, want) = if b.flags & TIER0 != 0 {
+    let is_region = b.flags & REGION != 0;
+    let (h_at, want) = if is_region {
+        (0, 0)
+    } else if b.flags & TIER0 != 0 {
         if b.hot_size != 0 {
             let (e, n) = natemu_abi::execution::exit_offsets(&b.links, b.dispatch_exit);
             let after = e[..n].iter().filter(|&&x| x > b.hot_size).count() as u64;
@@ -4266,8 +4353,13 @@ pub fn copy(
             sites(b).iter().any(|s| natemu_abi::code_object::kind::is_stub_kind(s.kind) && u64::from(s.native_offset) == o)
         })
     };
-    let lead = guard_lead(rip, b.guest_bytes, false, b.context, source_gpa, walked);
-    let tail = size_of::<Site>() * b.sites_count as usize + 4 * relocs(b).len();
+    let lead = guard_lead(rip, b.guest_bytes, is_region, b.context, source_gpa, walked);
+    let stops_bytes = if is_region {
+        size_of::<RegionStop>() * b.region_stops as usize
+    } else {
+        0
+    };
+    let tail = size_of::<Site>() * b.sites_count as usize + stops_bytes + 4 * relocs(b).len();
     let rec_need = (size_of::<Block>() + tail) as u64;
     if !fits_empty_store_code(u64::from(b.code_size), lead, rec_need) {
         return Ok(PlaceOutcome::TooBig);
@@ -4277,7 +4369,7 @@ pub fn copy(
     };
     let (start, code, hot) = (claim.start, claim.code, claim.hot);
     let mut links = b.links;
-    let flags = (b.flags & (RELOCATABLE | MAX_RELOCS << RELOCS_SHIFT | STI_FIRST | UNSHAREABLE | TIER0))
+    let flags = (b.flags & (RELOCATABLE | MAX_RELOCS << RELOCS_SHIFT | STI_FIRST | UNSHAREABLE | TIER0 | REGION))
         | if state_acquire(b) & BLOCK_UNSHAREABLE != 0 { UNSHAREABLE } else { 0 }
         | if lead != 0 { GUARDED } else { 0 };
     unsafe {
@@ -4306,7 +4398,7 @@ pub fn copy(
             }
         }
         let bits32 = natemu_abi::execution::context_bits32(b.context);
-        natemu_abi::execution::relocate_code_mode(at, relocs(b), &mut links, b.rip, rip, b.guest_bytes, bits32)?;
+        natemu_abi::execution::relocate_code_span(at, relocs(b), &mut links, b.rip, rip, b.guest_bytes, b.span_lo, is_region, bits32)?;
         relocate(code, u64::from(b.dispatch_exit), dispatcher_for(b.context));
         point_probes(code, sites(b).iter().copied(), b.context);
     }
@@ -5426,10 +5518,12 @@ fn direct_limits_held(
             limited_block(effective_code)
         }
     } else {
-        match form {
-            Form::GuardedPic if source_pic => any_limit(),
-            Form::GuardedPic => limited(to, target.guest_bytes),
-            _ => limited_block(target),
+        if source_pic {
+            any_limit()
+        } else if form == Form::GuardedPic {
+            limited(to, target.guest_bytes)
+        } else {
+            limited_block(target)
         }
     }
 }
@@ -7179,17 +7273,18 @@ pub fn page_prefers_fexc(gpa: u64, current_gen: u32) -> bool {
     )
 }
 
-/// Slow-path compiler-selection hint: whether `(gpa, current_gen)` currently prefers Stage 2 multiblock regions.
-/// Lock-free reader; never writes to shared state.
-pub fn page_prefers_region(gpa: u64, current_gen: u32) -> bool {
+pub use crate::cache_s1::HotPageRegionMode;
+
+/// Lock-free reader returning the Stage 2 Variant C [`HotPageRegionMode`] for `(gpa, current_gen)`.
+pub fn page_region_mode(gpa: u64, current_gen: u32) -> HotPageRegionMode {
     let c = control();
     if c.promotion != store::PROMOTION_HOT_PAGE
         || c.multiblock != store::MULTIBLOCK_ON
         || gpa == u64::MAX
     {
-        return false;
+        return HotPageRegionMode::None;
     }
-    crate::cache_s1::hot_page_prefers_region_in(
+    crate::cache_s1::hot_page_region_mode_in(
         promo_hot_pages_slice(),
         c.multiblock,
         gpa,
@@ -7198,17 +7293,23 @@ pub fn page_prefers_region(gpa: u64, current_gen: u32) -> bool {
     )
 }
 
+/// Slow-path compiler-selection hint: whether `(gpa, current_gen)` currently prefers Stage 2 multiblock regions.
+/// Lock-free reader; never writes to shared state.
+pub fn page_prefers_region(gpa: u64, current_gen: u32) -> bool {
+    page_region_mode(gpa, current_gen) != HotPageRegionMode::None
+}
+
 /// Convenience helper for `shared_fast` (guarded behind [`multiblock_enabled`]): reads `PAGE_GENS` for `gpa`
-/// and checks [`page_prefers_region`].
-pub fn page_prefers_region_live(gpa: u64) -> bool {
+/// and returns [`page_region_mode`].
+pub fn page_region_mode_live(gpa: u64) -> HotPageRegionMode {
     if gpa == u64::MAX {
-        return false;
+        return HotPageRegionMode::None;
     }
     let page = (gpa >> 12) as usize;
     let Some(g) = page_gens().get(page) else {
-        return false;
+        return HotPageRegionMode::None;
     };
-    page_prefers_region(gpa, g.load(Acquire))
+    page_region_mode(gpa, g.load(Acquire))
 }
 
 /// Records one `TIER0` (`is_tier0 == true`) or non-`REGION` `fexc` (`is_tier0 == false`) bell sample for

@@ -6,7 +6,7 @@
 use natemu_abi::code_object::{self as object, Header, Reloc};
 use crate::admission::Admitted;
 use natemu_abi::execution::{
-    LinkPoint, MAX_LINK_POINTS, cache::MAX_RELOCS, canonical, in_32_bits, pack_reloc, relocate_code_mode,
+    LinkPoint, MAX_LINK_POINTS, cache::MAX_RELOCS, canonical, in_32_bits, pack_reloc, relocate_code_span,
     relocate_move_mode,
 };
 
@@ -42,6 +42,9 @@ pub(crate) fn object(o: &[u8], from: u64, to: u64) -> Option<Vec<u8>> {
 /// cross a page alike at both RIPs; else `None`.
 pub(crate) fn object_moved(o: &[u8], from: u64, to: u64) -> Option<Vec<u8>> {
     let h: Header = read(o, 0)?;
+    if h.settings & object::SETTING_REGION != 0 {
+        return None;
+    }
     let in_page = |r: u64| (r & 0xfff) + u64::from(h.guest_bytes) <= 4096;
     if (from ^ to) >> 63 != 0 || h.guest_bitness != 64 || !in_page(from) || !in_page(to) {
         return None;
@@ -101,14 +104,27 @@ fn moved(o: &[u8], from: u64, to: u64) -> Option<Vec<u8>> {
     {
         return None;
     }
-    if !canonical(to) || !canonical(to.wrapping_add(h.guest_bytes.into())) {
-        return None;
-    }
+    let is_region = h.settings & object::SETTING_REGION != 0;
     let bits32 = match h.guest_bitness {
         64 => false,
-        32 if in_32_bits(from, h.guest_bytes) && in_32_bits(to, h.guest_bytes) => true,
+        32 if !is_region && in_32_bits(from, h.guest_bytes) && in_32_bits(to, h.guest_bytes) => true,
         _ => return None,
     };
+    let span_ok = if is_region {
+        h.guest_bytes > 0
+            && u64::from(h.span_lo) <= (to & 0xfff)
+            && usize::from(h.span_lo) + h.guest_bytes as usize <= 4096
+            && {
+                let first = (to & !0xfff) + u64::from(h.span_lo);
+                let last = first.saturating_add(u64::from(h.guest_bytes - 1));
+                canonical(first) && canonical(last)
+            }
+    } else {
+        to.checked_add(h.guest_bytes.into()).is_some_and(canonical)
+    };
+    if !canonical(to) || !span_ok {
+        return None;
+    }
     let (code, size) = (h.code_offset as usize, h.code_size as usize);
     let mut out = o.to_vec();
     out[24..32].copy_from_slice(&to.to_le_bytes());
@@ -194,7 +210,8 @@ pub(crate) fn kept(
         .to_vec();
     let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
     links[..form.links.len()].copy_from_slice(&form.links);
-    relocate_code_mode(&mut code, &relocs, &mut links, from, to, h.guest_bytes, h.guest_bitness == 32).ok()?;
+    let is_region = h.settings & object::SETTING_REGION != 0;
+    relocate_code_span(&mut code, &relocs, &mut links, from, to, h.guest_bytes, h.span_lo, is_region, h.guest_bitness == 32).ok()?;
     // Safety does not rest on two relocators agreeing: the code is the moved object's.
     if rest.object.get(h.code_offset as usize..)?.get(..h.code_size as usize)? != code {
         return None;

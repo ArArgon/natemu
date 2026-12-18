@@ -1560,10 +1560,12 @@ impl Prepared {
                         != 0)
             {
                 eprintln!(
-                    "natemu-region vcpu {v} compiles {} declined {} admission_failures {}",
+                    "natemu-region vcpu {v} compiles {} declined {} admission_failures {} cache_hits {} neg_hits {}",
                     compiler.region_compiles,
                     compiler.region_declined,
                     compiler.region_admission_failures,
+                    compiler.region_cache_hits,
+                    compiler.region_neg_hits,
                 );
             }
             Ok((stop?, compiler.compiles, perf_pending))

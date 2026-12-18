@@ -594,6 +594,11 @@ unsafe fn find_from(
                         let p = crate::perf::enter(crate::perf::PLACE);
                         let block_walked = walked(s);
                         let placed_epoch = s.generation;
+                        let reuse_fences = cache::control().reuse_fences;
+                        let page_fenced = |f| natemu_abi::execution::reuse_fenced(h.guest_rip & !4095, true, f);
+                        let page_limited = s.cpu.dr[5] & DR7_ENABLES != 0
+                            || reuse_fences.iter().any(|&f| page_fenced(f))
+                            || page_fenced([s.stop_at, s.stop_at.wrapping_add(1)]);
                         let outcome = cache::place(
                             &h,
                             STAGING_VA as *const u8,
@@ -606,6 +611,7 @@ unsafe fn find_from(
                             s.rep_exits,
                             s.relocatable != 0,
                             s.sti_first != 0,
+                            page_limited,
                             placed_epoch,
                             missed,
                             s,
@@ -618,10 +624,25 @@ unsafe fn find_from(
                         }
                         match outcome {
                             cache::PlaceOutcome::Ready(block) => {
-                                let Some(block) =
-                                    maybe_promote_placed_to_pic(s, block, block_walked, missed)
-                                else {
-                                    return None;
+                                let block = if block.flags & cache::TRANSLATION != 0 {
+                                    if !entered_shared(s, cache::id_of(block), missed) {
+                                        unwalk(s);
+                                        return None;
+                                    }
+                                    match cache::shared_at(block, s.cpu.rip, block_walked) {
+                                        Ok(shared) => shared,
+                                        Err(_) => {
+                                            unwalk(s);
+                                            return None;
+                                        }
+                                    }
+                                } else {
+                                    let Some(block) =
+                                        maybe_promote_placed_to_pic(s, block, block_walked, missed)
+                                    else {
+                                        return None;
+                                    };
+                                    block
                                 };
                                 (block, block_walked)
                             }
@@ -2830,12 +2851,15 @@ fn shared_fast(
         *unknown = true;
         return None;
     }
-    if cache::multiblock_enabled()
-        && !cache::bits32(context)
-        && cache::page_prefers_region_live(page)
-    {
+    let region_mode = if cache::multiblock_enabled() && !cache::bits32(context) {
+        cache::page_region_mode_live(page)
+    } else {
+        cache::HotPageRegionMode::None
+    };
+    if region_mode == cache::HotPageRegionMode::Claimed {
         return None;
     }
+    let allow_tier0 = region_mode == cache::HotPageRegionMode::None;
     let mut local_second: Option<(u64, u32, bool)> = pre_second.as_deref().and_then(|o| *o);
     let mut cached_second: Option<(u64, u32)> = local_second.map(|(g, f, _)| (g, f));
     let mut resolve_second = |va: u64, walks: &mut Option<&mut WalkCache>, unknown: &mut bool| -> cache::MappedPage {
@@ -2869,16 +2893,18 @@ fn shared_fast(
             }
         }
     };
-    let t = cache::template(rip, page, context, |va| resolve_second(va, &mut walks, unknown))
-        .0
-        .filter(|t| t.flags & cache::TRANSLATION != 0);
+    let t = cache::template_filtered(rip, page, context, allow_tier0, |va| {
+        resolve_second(va, &mut walks, unknown)
+    })
+    .0
+    .filter(|t| t.flags & cache::TRANSLATION != 0);
     let Some(t) = t else {
         if let Some(slot) = pre_second.as_deref_mut() {
             *slot = local_second;
         }
         return None;
     };
-    let crosses = (rip & 4095) + u64::from(t.guest_bytes) > 4096;
+    let crosses = t.flags & cache::REGION == 0 && (rip & 4095) + u64::from(t.guest_bytes) > 4096;
     let second = if crosses {
         let va1 = (rip & !4095).wrapping_add(4096);
         let mapped = match resolve_second(va1, &mut walks, unknown) {
@@ -3290,7 +3316,6 @@ unsafe fn try_ask_with_walks(
         let stops_end = stops_bytes.and_then(|n| (h.stops_offset as usize).checked_add(n));
         kind == REQUEST_TRANSLATE
             && !bits32
-            && s.relocatable == 0
             && u64::from(h.span_lo) <= (s.cpu.rip & 4095)
             && usize::from(h.span_lo) + h.guest_bytes as usize <= 4096
             && h.stops_count > 0
@@ -3362,10 +3387,12 @@ unsafe fn reused(
     if cache::entered_moved(rip, s.fetch[0], None, s.fetch[0] != u64::MAX && global, true) {
         cache::control().remapped += 1;
     }
-    let prefer_region = !cache::bits32(context)
-        && s.fetch[0] != u64::MAX
-        && cache::page_prefers_region(s.fetch[0], cache::control().fetch_gen[0]);
-    if prefer_region {
+    let region_mode = if !cache::bits32(context) && s.fetch[0] != u64::MAX {
+        cache::page_region_mode(s.fetch[0], cache::control().fetch_gen[0])
+    } else {
+        cache::HotPageRegionMode::None
+    };
+    if region_mode == cache::HotPageRegionMode::Claimed {
         return ReuseOutcome::Ask(
             match unsafe { try_ask_with_walks(s, REQUEST_TRANSLATE, walks, [0; 2]) } {
                 Some(reply) => reply,
@@ -3380,8 +3407,9 @@ unsafe fn reused(
         .iter()
         .any(|&f| natemu_abi::execution::reuse_fenced(rip, true, f))
         || natemu_abi::execution::reuse_fenced(rip, true, [s.stop_at, s.stop_at.wrapping_add(1)]);
-    let allow_tier0 = s.fetch[0] == u64::MAX
-        || !cache::page_prefers_fexc(s.fetch[0], cache::control().fetch_gen[0]);
+    let allow_tier0 = region_mode == cache::HotPageRegionMode::None
+        && (s.fetch[0] == u64::MAX
+            || !cache::page_prefers_fexc(s.fetch[0], cache::control().fetch_gen[0]));
     let (template, wrong_page1) =
         if reuse_mode != cache::REUSE_OFF && s.fetch[0] != u64::MAX && s.cpu.dr[5] & DR7_ENABLES == 0 {
             cache::template_filtered(rip, s.fetch[0], context, allow_tier0, |va| {
@@ -3413,7 +3441,7 @@ unsafe fn reused(
             cache::control().fkey_lost += 1;
         }
         let p = crate::perf::enter(crate::perf::REUSE);
-        let crosses = (rip & 4095) + u64::from(guest_bytes) > 4096;
+        let crosses = b.flags & cache::REGION == 0 && (rip & 4095) + u64::from(guest_bytes) > 4096;
         let fenced = |fence| natemu_abi::execution::reuse_fenced(rip, crosses, fence);
         let mut refused = reuse_fences.iter().any(|&f| fenced(f))
             || fenced([s.stop_at, s.stop_at.wrapping_add(1)]);
@@ -3522,6 +3550,17 @@ unsafe fn reused(
         }
         unwalk(s);
         crate::perf::leave(p);
+    }
+    if region_mode == cache::HotPageRegionMode::Active {
+        return ReuseOutcome::Ask(
+            match unsafe { try_ask_with_walks(s, REQUEST_TRANSLATE, walks, [0; 2]) } {
+                Some(reply) => reply,
+                None => {
+                    *walks = WalkCache::new();
+                    unsafe { request_with_walks(s, REQUEST_TRANSLATE, walks) }
+                }
+            },
+        );
     }
     if let Some(outcome) = unsafe { try_tier0(s, context, missed) } {
         return outcome;
@@ -6254,7 +6293,7 @@ unsafe fn try_step_region_entry_shadow(
         s.merged += 1;
     }
     bank(&mut s.cpu, frame, frame.nzcv, true, s.fp_trap_flags != 0);
-    s.cpu.rip = b.rip;
+    s.cpu.rip = cache::running_rip(b);
     s.shadow_entry = 0;
     if had_sti_shadow {
         s.sti_shadow = 1;
@@ -7874,7 +7913,7 @@ fn guest_fault(
 #[inline(always)]
 fn guest_rip_at(b: &Block, guest_offset: u32) -> u64 {
     if b.flags & cache::REGION != 0 {
-        (b.rip & !0xfff) + u64::from(guest_offset)
+        (cache::running_rip(b) & !0xfff) + u64::from(guest_offset)
     } else {
         cache::running_rip(b).wrapping_add(u64::from(guest_offset))
     }
