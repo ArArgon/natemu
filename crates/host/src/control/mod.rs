@@ -1,7 +1,7 @@
 //! The control API (`docs/restructure/control-api-plan.md`, client reference `docs/guide/control-api.md`): a program on the
-//! Mac drives the VM through JSON-RPC 2.0 requests on a Unix socket. [`protocol`] is the wire format; [`ps2`] turns
-//! input events into the 8042's keyboard and mouse bytes, with flow control so no input is lost; this module is the
-//! server.
+//! Mac drives the VM through JSON-RPC 2.0 requests on a Unix socket. [`protocol`] is the wire format; [`input`] turns
+//! input events into the 8042's keyboard and mouse bytes and the virtio tablet's reports, with flow control so no
+//! input is lost; this module is the server.
 //!
 //! **Server.** [`serve`] makes the socket (mode 0600: bound inside a fresh 0700 folder beside the path, then renamed
 //! into place; the console's rules for a stale or live socket, `crate::virtio::claim_socket_path`) and starts one
@@ -9,7 +9,7 @@
 //! once). Each connection has a reader thread (`control-client`: reads lines, decodes, dispatches, waits while its input
 //! is delivered) and a writer thread (`control-write`), which writes the responses queued for it with a send timeout
 //! ([`SEND_TIMEOUT`]); a client whose queue grows beyond [`OUTPUT_CAP`] or whose write times out is disconnected, so a
-//! client that stops reading never blocks the server. A disconnect releases what the client held ([`ps2::Input::release`]).
+//! client that stops reading never blocks the server. A disconnect releases what the client held ([`input::Input::release`]).
 //! While the listener exists the server holds an [`Irqs::busy`] guard: a guest idle in HLT waiting for input is not ended
 //! as idle. [`Server::stopped`] queues the `stopped` notification for every client, waits for the writers at most
 //! [`SEND_TIMEOUT`], shuts every connection down and joins every thread; dropping the server does the same without the
@@ -24,13 +24,18 @@
 //! lines up to [`OUTPUT_CAP`] long (notifications, ordinary answers) together, and a longer one alone (at most one
 //! waits). So a large answer being written never costs the client a `display_changed` sent meanwhile; a client that does
 //! not read is still dropped once its waiting lines pass the cap, or by the send timeout.
+//!
+//! **Tablet.** With a tablet ([`Target::tablet`]), `query_status` reports `devices.tablet` (whether the guest's driver
+//! runs it) and one thread (`control-tablet-watch`) follows its change counter and sends every client `tablet_changed`
+//! with the same rules as `display_changed`.
+pub mod input;
 pub mod protocol;
-pub mod ps2;
 
 use crate::irq::{Busy, Irqs};
 use crate::linux::Canceller;
 use crate::display::{Display, Mode, SnapshotError};
 use crate::ps2::Ps2Input;
+use crate::virtio::TabletInput;
 use protocol::{Call, Error, ErrorCode, Incoming, InputEvent, Request, Response, StopReason};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -56,7 +61,7 @@ pub const OUTPUT_CAP: usize = 1 << 20;
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(1);
 /// The largest |dx| and |dy| of a `pointer_motion` and |dy| of a `scroll`: beyond it, -32602.
 pub const MAX_MOTION: u32 = 65535;
-/// The least time between two `display_changed` notifications.
+/// The least time between two `display_changed` (or two `tablet_changed`) notifications.
 pub const DISPLAY_CHANGED_EVERY: Duration = Duration::from_millis(50);
 
 /// What `query_status` reports besides the devices and the state.
@@ -80,11 +85,16 @@ pub struct Target {
     pub irqs: Irqs,
     /// The display (`None`: `snapshot` and `framebuffer` are -32001).
     pub display: Option<Arc<Display>>,
+    /// The virtio tablet's host input (`None` without `machine.tablet`: `pointer_position` is -32001).
+    pub tablet: Option<TabletInput>,
 }
 
 /// What the client threads share.
 struct Shared {
-    input: Option<ps2::Input>,
+    /// The 8042 is present (`devices.ps2`).
+    ps2: bool,
+    /// With the 8042 or the tablet (or both).
+    input: Option<input::Input>,
     power_button: Option<crate::pm::PowerButton>,
     cancel: Canceller,
     status: StatusSource,
@@ -116,6 +126,8 @@ struct Running {
     listener: JoinHandle<()>,
     /// The `display_changed` thread, with a display.
     watcher: Option<JoinHandle<()>>,
+    /// The `tablet_changed` thread, with a tablet.
+    tablet_watcher: Option<JoinHandle<()>>,
     _busy: Busy,
 }
 
@@ -134,14 +146,17 @@ pub fn serve(path: &Path, target: Target) -> crate::Result<Server> {
     crate::virtio::claim_socket_path(path).map_err(fail)?;
     let listener = bind_private(path).map_err(fail)?;
     // From here on the socket is in place: a failure removes it.
-    let ps2 = target.ps2;
+    let (ps2, tablet) = (target.ps2, target.tablet);
+    let has_ps2 = ps2.is_some();
     let placed = (|| {
         let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
         let (bell, ring) = UnixStream::pair().map_err(|e| e.to_string())?;
         no_sigpipe(&bell).map_err(|e| e.to_string())?;
-        let input = match ps2 {
-            Some(p) => Some(ps2::Input::start(p, ps2::STALL).map_err(|e| format!("an input thread: {e}"))?),
-            None => None,
+        let input = match (ps2, tablet) {
+            (None, None) => None,
+            (ps2, tablet) => {
+                Some(input::Input::start(ps2, tablet, input::STALL).map_err(|e| format!("an input thread: {e}"))?)
+            }
         };
         Ok::<_, String>((meta, bell, ring, input))
     })();
@@ -153,6 +168,7 @@ pub fn serve(path: &Path, target: Target) -> crate::Result<Server> {
         }
     };
     let shared = Arc::new(Shared {
+        ps2: has_ps2,
         input,
         power_button: target.power_button,
         cancel: target.cancel,
@@ -172,23 +188,29 @@ pub fn serve(path: &Path, target: Target) -> crate::Result<Server> {
             return Err(fail(e.to_string()));
         }
     };
-    let watcher = match shared.display.clone() {
-        None => None,
-        Some(display) => {
-            let (s, c) = (shared.clone(), clients.clone());
-            let started = std::thread::Builder::new()
-                .name("control-display".into())
-                .spawn(move || watch_display(&display, &s, &c));
-            match started {
-                Ok(t) => Some(t),
-                Err(e) => {
-                    shared.stopping.store(true, SeqCst);
-                    let _ = (&bell).write(&[1]);
-                    let _ = listener.join();
-                    let _ = std::fs::remove_file(path);
-                    return Err(fail(e.to_string()));
-                }
+    let spawn = |name: &str, watch: Box<dyn FnOnce() + Send>| {
+        std::thread::Builder::new().name(name.into()).spawn(watch).map_err(|e| e.to_string())
+    };
+    let watcher = shared.display.clone().map(|display| {
+        let (s, c) = (shared.clone(), clients.clone());
+        spawn("control-display", Box::new(move || watch_display(&display, &s, &c)))
+    });
+    let tablet_watcher = shared.input.as_ref().and_then(|i| i.tablet().cloned()).map(|tablet| {
+        let (s, c) = (shared.clone(), clients.clone());
+        spawn("control-tablet-watch", Box::new(move || watch_tablet(&tablet, &s, &c)))
+    });
+    let (watcher, tablet_watcher) = match (watcher.transpose(), tablet_watcher.transpose()) {
+        (Ok(w), Ok(t)) => (w, t),
+        (w, t) => {
+            let e = [w.as_ref().err(), t.as_ref().err()].into_iter().flatten().next().cloned().unwrap_or_default();
+            shared.stopping.store(true, SeqCst);
+            let _ = (&bell).write(&[1]);
+            let _ = listener.join();
+            for w in [w.ok().flatten(), t.ok().flatten()].into_iter().flatten() {
+                let _ = w.join();
             }
+            let _ = std::fs::remove_file(path);
+            return Err(fail(e));
         }
     };
     Ok(Server {
@@ -197,7 +219,7 @@ pub fn serve(path: &Path, target: Target) -> crate::Result<Server> {
         shared,
         bell,
         clients,
-        running: Mutex::new(Some(Running { listener, watcher, _busy: target.irqs.busy() })),
+        running: Mutex::new(Some(Running { listener, watcher, tablet_watcher, _busy: target.irqs.busy() })),
     })
 }
 
@@ -275,7 +297,7 @@ fn bind_private(path: &Path) -> std::result::Result<UnixListener, String> {
 
 /// The listener thread: accepts connections until the bell rings.
 fn listen(listener: UnixListener, bell: UnixStream, shared: Arc<Shared>, clients: Arc<Mutex<Vec<Slot>>>) {
-    let mut next: ps2::ClientId = 0;
+    let mut next: input::ClientId = 0;
     loop {
         let mut fds = [
             libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 },
@@ -343,6 +365,37 @@ fn watch_display(display: &Display, shared: &Shared, clients: &Mutex<Vec<Slot>>)
     }
 }
 
+/// The `control-tablet-watch` thread: each change of the tablet's liveness is sent to every client as `tablet_changed`
+/// (`{"live": bool}`), at most once per [`DISPLAY_CHANGED_EVERY`], the last always the current state, until the server
+/// stops. A start and a reset within one window that leave liveness as it was send nothing.
+fn watch_tablet(tablet: &TabletInput, shared: &Shared, clients: &Mutex<Vec<Slot>>) {
+    let mut seen = tablet.changes();
+    let mut live = tablet.is_live();
+    let poll = Duration::from_millis(100);
+    while !shared.stopping.load(SeqCst) {
+        let now = tablet.wait_change(seen, poll);
+        if now == seen {
+            continue;
+        }
+        seen = now;
+        let is = tablet.is_live();
+        if is == live {
+            continue;
+        }
+        live = is;
+        let line = protocol::notification("tablet_changed", json!({"live": live}));
+        let clients: Vec<Arc<Client>> = lock(clients).iter().filter_map(|s| s.client.upgrade()).collect();
+        for c in &clients {
+            c.push(line.clone(), Vec::new());
+        }
+        drop(clients);
+        let end = Instant::now() + DISPLAY_CHANGED_EVERY;
+        while !shared.stopping.load(SeqCst) && Instant::now() < end {
+            std::thread::sleep((end - Instant::now()).min(Duration::from_millis(10)));
+        }
+    }
+}
+
 /// `display_changed`'s parameters for the published mode `mode`.
 fn display_changed(mode: Option<Mode>) -> Value {
     match mode {
@@ -388,7 +441,7 @@ struct Out {
 
 /// One connection's socket and writer state.
 struct Client {
-    id: ps2::ClientId,
+    id: input::ClientId,
     stream: UnixStream,
     out: Mutex<Out>,
     /// Notified when a line is queued, the queue empties or the client dies.
@@ -397,7 +450,7 @@ struct Client {
 
 impl Client {
     /// Sets the socket up and starts the reader thread (which starts the writer); none if either fails.
-    fn start(id: ps2::ClientId, stream: UnixStream, shared: Arc<Shared>) -> Option<Slot> {
+    fn start(id: input::ClientId, stream: UnixStream, shared: Arc<Shared>) -> Option<Slot> {
         // An accepted socket inherits the listener's O_NONBLOCK.
         stream.set_nonblocking(false).ok()?;
         stream.set_write_timeout(Some(SEND_TIMEOUT)).ok()?;
@@ -648,7 +701,7 @@ fn send_fds(stream: &UnixStream, line: &[u8], fds: &[OwnedFd]) -> std::io::Resul
 
 impl Shared {
     /// Carries out one call for `client`, with the descriptors its answer carries.
-    fn call(&self, client: ps2::ClientId, call: &Call) -> Answer {
+    fn call(&self, client: input::ClientId, call: &Call) -> Answer {
         match call {
             Call::Framebuffer => match self.framebuffer() {
                 Ok((value, fd)) => Answer { outcome: Ok(value), fds: vec![fd] },
@@ -686,13 +739,16 @@ impl Shared {
     }
 
     /// The calls whose answers carry no descriptor.
-    fn call_plain(&self, client: ps2::ClientId, call: &Call) -> Result<Value, Error> {
+    fn call_plain(&self, client: input::ClientId, call: &Call) -> Result<Value, Error> {
         match call {
             Call::Framebuffer => unreachable!("answered by call"),
             Call::Snapshot(_) => self.snapshot(),
             Call::SendInput(p) => {
-                check_motion(&p.events)?;
-                let input = self.input.as_ref().ok_or_else(|| Error::no_device("ps2"))?;
+                check_events(&p.events)?;
+                let input = self.input.as_ref().ok_or_else(|| {
+                    let tablet = matches!(p.events.first(), Some(InputEvent::PointerPosition { .. }));
+                    Error::no_device(if tablet { "tablet" } else { "ps2" })
+                })?;
                 if self.stopping.load(SeqCst) {
                     return Err(Error::new(ErrorCode::Stopping));
                 }
@@ -719,12 +775,16 @@ impl Shared {
                     "state": if stopping { "stopping" } else { "running" },
                     "vcpus": self.status.vcpus,
                     "uptime_ms": self.status.started.elapsed().as_millis() as u64,
-                    "devices": { "ps2": self.input.is_some() },
+                    "devices": { "ps2": self.ps2 },
                 });
                 // With a display: its mode, null while none is published. Without one the member is absent, so a VM
                 // without a display answers as before the display existed.
                 if let Some(d) = &self.display {
                     status["devices"]["display"] = d.mode().map_or(Value::Null, |m| mode_json(&m));
+                }
+                // With a tablet: whether the guest's driver runs it. Absent without one, as the display.
+                if let Some(t) = self.input.as_ref().and_then(|i| i.tablet()) {
+                    status["devices"]["tablet"] = json!(t.is_live());
                 }
                 Ok(status)
             }
@@ -732,9 +792,16 @@ impl Shared {
     }
 }
 
-/// The motion cap, over every event before any is applied: -32602 naming the first field beyond it.
-fn check_motion(events: &[InputEvent]) -> Result<(), Error> {
+/// The motion cap and the position range, over every event before any is applied: -32602 naming the first field
+/// beyond them.
+fn check_events(events: &[InputEvent]) -> Result<(), Error> {
     for (i, event) in events.iter().enumerate() {
+        if let InputEvent::PointerPosition { x, y } = event {
+            if let Some((name, _)) = [("x", *x), ("y", *y)].into_iter().find(|(_, v)| !(0.0..=1.0).contains(v)) {
+                return Err(Error::new(ErrorCode::InvalidParams)
+                    .with_data(json!(format!("events[{i}].{name}: a number from 0 to 1"))));
+            }
+        }
         let fields: &[(&str, i32)] = match event {
             InputEvent::PointerMotion { dx, dy } => &[("dx", *dx), ("dy", *dy)],
             InputEvent::Scroll { dy } => &[("dy", *dy)],
@@ -756,13 +823,13 @@ impl Server {
     }
 
     fn close(&self, reason: Option<StopReason>) {
-        let Some(Running { listener, watcher, _busy: busy }) = lock(&self.running).take() else { return };
+        let Some(Running { listener, watcher, tablet_watcher, _busy: busy }) = lock(&self.running).take() else { return };
         self.shared.stopping.store(true, SeqCst);
         // No new connection; the listener's socket closes with its thread.
         let _ = (&self.bell).write(&[1]);
         let _ = listener.join();
         // No more display_changed (the thread sees `stopping` within its poll).
-        if let Some(w) = watcher {
+        for w in [watcher, tablet_watcher].into_iter().flatten() {
             let _ = w.join();
         }
         let slots = std::mem::take(&mut *lock(&self.clients));

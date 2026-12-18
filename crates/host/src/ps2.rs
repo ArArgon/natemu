@@ -76,7 +76,7 @@
 //! run whose vCPUs are all halted ends before the key.
 //!
 //! **Flow control.** `keyboard` and `mouse` lose what does not fit (the keyboard marks OVERRUN, the mouse's FIFO drops
-//! the packet). A producer that must not lose input (the control API, `crate::control::ps2`) uses `try_keyboard` and
+//! the packet). A producer that must not lose input (the control API, `crate::control::input`) uses `try_keyboard` and
 //! `try_mouse`, which queue a whole key or packet or nothing, and `wait_keyboard` and `wait_mouse`, which retry under
 //! the controller's lock each time the guest reads or writes 60H (a condition variable the vCPU notifies while it holds
 //! the lock it already takes), so the waiting thread never misses the read that makes room and never blocks a vCPU.
@@ -596,7 +596,7 @@ pub(crate) fn install(devices: &mut Devices, irqs: &Irqs) -> crate::Result<Ps2In
     Ok(Ps2Input::new(controller))
 }
 
-/// A test 8042 without a VM, for this module's tests and the control API's (`crate::control::ps2`).
+/// A test 8042 without a VM, for this module's tests and the control API's (`crate::control::input`).
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;

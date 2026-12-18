@@ -40,7 +40,7 @@ covers = ["crates/host/src/pvpanic.rs", "crates/host/src/boot/smbios.rs", "crate
           "crates/host/src/devices.rs", "crates/host/src/irq.rs", "crates/host/src/execution.rs", "crates/host/src/boot/**",
           "tests/devices/**", "tests/lib/**", "testkit/control_client.py", "testkit/inputs.py",
           "crates/host/src/pci/**", "crates/host/src/virtio/pci.rs", "crates/host/src/virtio/console.rs",
-          "crates/host/src/virtio/model.rs", "crates/host/src/virtio/mod.rs",
+          "crates/host/src/virtio/model.rs", "crates/host/src/virtio/mod.rs", "crates/host/src/virtio/input.rs",
           "crates/host/src/control/**", "crates/host/src/display/**"]
 
 [[suite]]
@@ -318,6 +318,15 @@ smoke = true
 argv = ["tests/devices/run_control.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
         "--inputs", "{raw}/devices-control/control", "--out", "{out}", "--case", "control-status", "--vcpus", "1"]
 launch = { machine = { ps2 = false } }
+
+# machine.tablet: query_status says tablet false before the init loads virtio_input and true after, with one
+# tablet_changed live true; positions (0.5, 0.25), (0, 0), (1, 1) are ABS_X/ABS_Y 16384/8192, 0/0, 32767/32767, a left
+# click BTN_LEFT 1 and 0, scroll dy 3 REL_WHEEL -3, each report ended by SYN_REPORT; a click after pointer_motion goes
+# to the PS/2 mouse, after a position to the tablet only. Ends with quit.
+[suite.cases."control-tablet"]
+argv = ["tests/devices/run_control.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
+        "--inputs", "{raw}/devices-control/control", "--out", "{out}", "--case", "control-tablet", "--vcpus", "1"]
+launch = { machine = { tablet = true } }
 
 # run_control.py's self-check: the init's shell syntax and device lookup, KEY_CODES against protocol.rs, the event
 # format, the modules, the judges' negative controls; no VM.

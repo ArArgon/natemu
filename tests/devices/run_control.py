@@ -46,6 +46,16 @@ Cases (each ends as the judge expects: `quit`, so `stopped: cancelled` and exit 
   report KEY_POWER down and up, then the init powers off: `stopped: power_off`, `natemu: Power(1)`, exit status 0.
 - control-status (with --set machine.ps2=false): `query_status` while running (protocol 1, running, the vCPUs, no
   ps2), `send_input` is -32001 naming the device ps2 (with events and empty), then `quit`.
+- control-tablet (machine.tablet): the virtio tablet (docs/guide/control-api.md, `pointer_position`). `query_status`
+  says `tablet: false` at connect (long before the init loads virtio_input), then the init loads virtio_input and finds
+  the tablet by Name; `tablet_changed` `live: true` arrives and `query_status` says `tablet: true`. Positions (0.5,
+  0.25), (0, 0), (1, 1), each after the guest reported the one before, are ABS_X/ABS_Y 16384/8192, 0/0, 32767/32767
+  (units of 32768 per picture, the last clamped to 32767; (0, 0) does not go first because the input core drops an
+  axis value equal to the one it holds, 0 at the start); a left click is BTN_LEFT 1 then 0, scroll dy 3 is REL_WHEEL
+  -3 (positive up), each report ended by SYN_REPORT (the ABS_X/ABS_Y a button report carries equal the last ones and
+  are dropped by the input core). Routing per client: after `pointer_motion` dx 10 a left click goes to the PS/2 mouse
+  (REL_X 10, BTN_LEFT 1, 0 there) and nothing to the tablet; after a position (0.25, 0.75) the next click goes to the
+  tablet only (ABS_X/ABS_Y 8192/24576, BTN_LEFT 1, 0).
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import testkit.results as tkr  # noqa: E402
@@ -75,7 +85,7 @@ from run_platform import KERNEL_DEB_SHA, KERNEL_SHA, KVER, busybox_from, busybox
 
 # Stock modules (run_platform.py's module_closure: each with what its depends= names). The self-check fails if one of
 # these is missing or the init loads one that is not here.
-MODULES = ('evdev', 'psmouse', 'button')
+MODULES = ('evdev', 'psmouse', 'button', 'virtio_input')
 APPLETS = ('sh', 'mount', 'nproc', 'uname', 'modprobe', 'cat', 'grep', 'ls', 'readlink', 'dmesg', 'sync', 'poweroff',
            'sleep', 'stty', 'hexdump', 'dd', 'tail')
 VM_SECONDS = 240
@@ -86,13 +96,15 @@ KEYBOARD_PHYS = 'isa0060/serio0/input0'
 MOUSE_PHYS = 'isa0060/serio1/input0'
 POWER_NAME = 'Power Button'
 POWER_PHYS = 'LNXPWRBN/button/input0'   # drivers/acpi/button.c: the fixed power button (ACPI_BUTTON_HID_POWERF)
+TABLET_NAME = 'natemu Virtio Tablet'    # crates/host/src/virtio/input.rs: ID_NAME
 READY_SECONDS = 150             # boot, modprobe and the readers, at most
 KEYS_PER_SEND = 6               # 12 transitions, 36 events (and a lock key's EV_LED): within evdev's 64 per reader
 QUIET_SECONDS = 20              # how long the runner waits for an expected event before it gives up
 
 # Linux UAPI constants (include/uapi/linux/input-event-codes.h, Linux 6.12): event types and codes.
-EV_SYN, EV_KEY, EV_REL, EV_MSC = 0x00, 0x01, 0x02, 0x04
+EV_SYN, EV_KEY, EV_REL, EV_ABS, EV_MSC = 0x00, 0x01, 0x02, 0x03, 0x04
 REL_X, REL_Y, REL_WHEEL = 0x00, 0x01, 0x08
+ABS_X, ABS_Y = 0x00, 0x01
 SYN_DROPPED = 3
 BTN_LEFT, BTN_RIGHT, BTN_MIDDLE = 0x110, 0x111, 0x112
 KEY_POWER, KEY_LEFTSHIFT = 116, 42
@@ -144,6 +156,22 @@ MOUSE_STEPS = [
     *[([{'type': 'button', 'button': b, 'pressed': p}], [(EV_KEY, code, int(p))])
       for b, code in (('left', BTN_LEFT), ('right', BTN_RIGHT), ('middle', BTN_MIDDLE)) for p in (True, False)],
     ([{'type': 'scroll', 'dy': -3}], [(EV_REL, REL_WHEEL, 3)]),
+]
+# control-tablet: each step (one send_input) and what the tablet's and the PS/2 mouse's event devices report for it,
+# SYN_REPORTs included for the tablet (each report ends with one).
+SYN = (EV_SYN, 0, 0)
+def _pos(x, y): return [{'type': 'pointer_position', 'x': x, 'y': y}]
+def _click(): return [{'type': 'button', 'button': 'left', 'pressed': p} for p in (True, False)]
+TABLET_STEPS = [
+    (_pos(0.5, 0.25), [(EV_ABS, ABS_X, 16384), (EV_ABS, ABS_Y, 8192), SYN], []),
+    (_pos(0, 0), [(EV_ABS, ABS_X, 0), (EV_ABS, ABS_Y, 0), SYN], []),
+    (_pos(1, 1), [(EV_ABS, ABS_X, 32767), (EV_ABS, ABS_Y, 32767), SYN], []),
+    (_click(), [(EV_KEY, BTN_LEFT, 1), SYN, (EV_KEY, BTN_LEFT, 0), SYN], []),
+    ([{'type': 'scroll', 'dy': 3}], [(EV_REL, REL_WHEEL, -3), SYN], []),
+    ([{'type': 'pointer_motion', 'dx': 10, 'dy': 0}, *_click()], [], [(EV_REL, REL_X, 10), (EV_KEY, BTN_LEFT, 1), (EV_KEY, BTN_LEFT, 0)]),
+    # Its own step, so the position's report is in before the click (sent together, the click's report may carry it).
+    (_pos(0.25, 0.75), [(EV_ABS, ABS_X, 8192), (EV_ABS, ABS_Y, 24576), SYN], []),
+    (_click(), [(EV_KEY, BTN_LEFT, 1), SYN, (EV_KEY, BTN_LEFT, 0), SYN], []),
 ]
 # The sentinels: sent by a fresh client once everything else arrived, they must end the stream (an extra event before
 # them fails the case).
@@ -248,6 +276,22 @@ case_control_power_button() {
   pass
 }
 
+# control-tablet: the tablet's and the PS/2 mouse's events; virtio_input is loaded only here, so the runner sees the
+# tablet not live first.
+case_control_tablet() {
+  modprobe evdev || fail modprobe-evdev
+  modprobe psmouse || fail modprobe-psmouse
+  find_event mouse 'P: Phys=@MOUSE_PHYS@'
+  echo CONTROL-PREBIND
+  modprobe virtio_input || fail modprobe-virtio_input
+  find_event tablet 'N: Name="@TABLET_NAME@"'
+  listing
+  watch mouse "$mouse"
+  watch tablet "$tablet"
+  echo CONTROL-READY
+  idle
+}
+
 # control-status: nothing in the guest (machine.ps2=false); the runner quits.
 case_control_status() {
   echo CONTROL-READY
@@ -259,12 +303,13 @@ case "$name" in
   control-mouse) case_control_mouse;;
   control-power-button) case_control_power_button;;
   control-status) case_control_status;;
+  control-tablet) case_control_tablet;;
   *) fail "unknown case '$name'";;
 esac
 fail "case $name returned"
 '''
 for _k, _v in {'KVER': KVER, 'FORMAT': EVENT_FORMAT, 'KEYBOARD_PHYS': KEYBOARD_PHYS, 'MOUSE_PHYS': MOUSE_PHYS,
-               'POWER_NAME': POWER_NAME, 'KEY_POWER': KEY_POWER}.items():
+               'POWER_NAME': POWER_NAME, 'KEY_POWER': KEY_POWER, 'TABLET_NAME': TABLET_NAME}.items():
     INIT = INIT.replace(f'@{_k}@', str(_v))
 
 
@@ -354,7 +399,7 @@ def common(run: Run) -> list:
         errors.append(f'kernel error: {bad.group(0)!r}')
     if run.timeout: errors.append(f'timed out: no stop within {VM_SECONDS} s, or the VM ran on after the driver ended')
     if run.control.get('error'): errors.append(f'driver: {run.control["error"]}')
-    for device in ('keyboard', 'mouse', 'power'):
+    for device in ('keyboard', 'mouse', 'power', 'tablet'):
         if (EV_SYN, SYN_DROPPED) in [e[:2] for e in events(run.serial, device)]:
             errors.append(f'{device}: evdev dropped events (SYN_DROPPED): the guest\'s reader fell behind')
     return errors
@@ -434,6 +479,34 @@ def judge_status(run: Run) -> list:
     return errors + cancelled(run)
 
 
+def tablet_events(serial: str) -> list:
+    """The tablet's EV_ABS, EV_KEY (presses and releases), EV_REL and SYN_REPORT events, in order."""
+    return [e for e in events(serial, 'tablet') if e[0] in (EV_ABS, EV_REL) or (e[0] == EV_KEY and e[2] in (0, 1)) or e == SYN]
+
+
+def tablet_expected() -> tuple:
+    """(the tablet's events, the PS/2 mouse's merged events) of every step."""
+    return [e for _, t, _ in TABLET_STEPS for e in t], [e for _, _, m in TABLET_STEPS for e in m]
+
+
+def judge_tablet(run: Run) -> list:
+    errors = common(run)
+    if [p for n, p in input_devices(run.serial) if n == TABLET_NAME] == []:
+        errors.append(f'no "{TABLET_NAME}" input device listed')
+    if run.control.get('before') is not False:
+        errors.append(f'query_status devices.tablet at connect was {run.control.get("before")!r}, expected false (no driver yet)')
+    if run.control.get('after') != {'ps2': True, 'tablet': True}:
+        errors.append(f'query_status devices after the driver bound: {run.control.get("after")!r}, expected ps2 and tablet true')
+    if run.control.get('changed') != [{'live': True}]:
+        errors.append(f'tablet_changed notifications {run.control.get("changed")!r}, expected one, live true')
+    answers = run.control.get('steps', [])
+    if answers != [{}] * len(TABLET_STEPS): errors.append(f'the steps answered {answers}, expected {{}} each')
+    want_tablet, want_mouse = tablet_expected()
+    errors += compare(tablet_events(run.serial), want_tablet, 'tablet events')
+    errors += compare(merged(events(run.serial, 'mouse')), want_mouse, 'PS/2 mouse EV_KEY and summed EV_REL')
+    return errors + cancelled(run)
+
+
 @dataclasses.dataclass(frozen=True)
 class Case:
     words: tuple                    # kernel command line words beyond CMDLINE and control_case=NAME
@@ -446,6 +519,7 @@ CASES = {
     'control-mouse': Case((), judge_mouse, 'drive_mouse'),
     'control-power-button': Case((), judge_power_button, 'drive_power_button'),
     'control-status': Case((), judge_status, 'drive_status'),
+    'control-tablet': Case((), judge_tablet, 'drive_tablet'),
 }
 
 
@@ -539,6 +613,23 @@ def drive_status(d: Driver):
     d.control['status'] = answer(lambda: vm.call('query_status'))
     d.control['input'] = answer(lambda: vm.send_input(tap('KeyA')))
     d.control['empty'] = answer(lambda: vm.send_input([]))
+    vm.close()
+    d.quit()
+
+
+def drive_tablet(d: Driver):
+    vm = d.connect()
+    d.control['before'] = vm.call('query_status')['devices'].get('tablet')
+    d.until(lambda t: re.search(r'^CONTROL-READY$', t, re.M), READY_SECONDS, 'CONTROL-READY from the guest')
+    d.control['steps'] = []
+    for step, want_tablet, want_mouse in TABLET_STEPS:
+        tablet_before, mouse_before = len(tablet_events(d.text())), len(merged(events(d.text(), 'mouse')))
+        d.control['steps'].append(answer(lambda s=step: vm.send_input(s)))
+        d.until(lambda t: len(tablet_events(t)) >= tablet_before + len(want_tablet)
+                and len(merged(events(t, 'mouse'))) >= mouse_before + len(want_mouse), QUIET_SECONDS, f'{step} from the guest')
+    time.sleep(0.5)                 # anything extra the last step caused is in the log before the judge reads it
+    d.control['after'] = answer(lambda: vm.call('query_status'))['devices']
+    d.control['changed'] = [m.get('params') for m in vm.notifications if isinstance(m, dict) and m.get('method') == 'tablet_changed']
     vm.close()
     d.quit()
 

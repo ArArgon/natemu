@@ -196,6 +196,8 @@ struct Wanted {
     mapped_testdev: bool,
     /// The display ([`Boot::display`]).
     display: bool,
+    /// The virtio tablet ([`Boot::tablet`]).
+    tablet: bool,
     /// The slot the machine type's chipset functions hold (a firmware boot: `pci::chipset::SLOT`), which no device here
     /// may take (never the network or entropy device's fixed slot); `None` in a kernel boot, whose board has no chipset
     /// functions.
@@ -215,6 +217,7 @@ impl Wanted {
             testdev: false,
             mapped_testdev: false,
             display: false,
+            tablet: false,
             chipset: None,
         }
     }
@@ -233,6 +236,8 @@ enum Kind {
     MappedTestDev,
     /// The display ([`crate::display`]): function 0 of its slot, no INTx line.
     Display,
+    /// The virtio tablet ([`crate::virtio::Tablet`]): virtio-PCI only, after the display, with an INTx line.
+    Tablet,
 }
 /// Where one device lives: both the ACPI tables and the device wiring in `prepare` read this, so they cannot disagree.
 #[derive(Clone, Copy, Debug)]
@@ -263,7 +268,9 @@ struct Placed {
 /// ([`Wanted::mapped_testdev`]) comes next, at the lowest slot still free (its function 0; no INTx line, no `_PRT` entry),
 /// and the display ([`Wanted::display`]) last, the same way. Each later one takes a slot no earlier one wanted, so a
 /// launch without the display (every launch before it existed) keeps every slot it had, and turning the display on
-/// moves no other function.
+/// moves no other function. The tablet ([`Wanted::tablet`]) comes after the display, at the lowest slot still free, and
+/// takes its INTx line after every other function has its own, so no line moves: with shared lines, the round robin's
+/// next line; else the lowest of 16-23 no one holds (none left is a launch error naming `machine.tablet`).
 ///
 /// Per-disk transports exist only in the library: the CLI and the config file have one `transport.disk` for all disks
 /// (`Boot::transports.disk` is read only there, to fill each `DiskSpec::transport`). Which names (`vda`..) Linux gives
@@ -408,6 +415,7 @@ fn place_lines(w: &Wanted, shared: bool) -> Result<Vec<Placed>> {
         (w.testdev, Kind::TestDev, "debug.pci_testdev"),
         (w.mapped_testdev, Kind::MappedTestDev, "debug.mapped_testdev"),
         (w.display, Kind::Display, "display.device"),
+        (w.tablet, Kind::Tablet, "machine.tablet"),
     ] {
         if !on {
             continue;
@@ -420,7 +428,8 @@ fn place_lines(w: &Wanted, shared: bool) -> Result<Vec<Placed>> {
             kind,
             pci: true,
             slot,
-            // Unused: `res` is read only off PCI, and the test functions and the display have no INTx line.
+            // Unused: `res` is read only off PCI; the test functions and the display have no INTx line, the tablet's
+            // is set below.
             res: boot::acpi::VirtioMmio {
                 uid: 0,
                 base: 0,
@@ -428,6 +437,17 @@ fn place_lines(w: &Wanted, shared: bool) -> Result<Vec<Placed>> {
             },
             intx: 0,
         });
+    }
+    // The tablet's line, after every other function's.
+    if let Some(i) = out.iter().position(|p| p.kind == Kind::Tablet) {
+        let line = if shared {
+            pool.get(next % pool.len().max(1)).copied()
+        } else {
+            let assigned: Vec<u32> = out.iter().filter(|p| p.pci).map(|p| p.intx).collect();
+            pool.iter().copied().find(|l| !assigned.contains(l))
+        };
+        out[i].intx =
+            line.ok_or("machine.tablet: no interrupt line left for the tablet (lines 16-23 are all held)")?;
     }
     Ok(out)
 }
@@ -641,6 +661,10 @@ pub struct Boot {
     /// Leaf `0x15` (1 GHz TSC) and 64-byte cache-line size are never changed. Default off (the `natemu` CLI turns it
     /// on, `machine.host_info`).
     pub host_info: bool,
+    /// The virtio tablet (virtio-input, [`crate::virtio::Tablet`]): an absolute pointer on virtio-PCI at the lowest slot
+    /// free after the display, with an INTx line after every other function's ([`place`]); its host input handle is
+    /// [`Prepared::tablet`]. Default off (`machine.tablet`).
+    pub tablet: bool,
     /// The display (`[display] device = "bochs"`, [`crate::display`]): QEMU's `bochs-display` as function 0 of the lowest
     /// PCI slot still free (after the test functions), no INTx line; BAR0 its framebuffer of `vram_mib` MiB of mapped
     /// device memory, the EDID's preferred mode `width` x `height` ([`crate::display::Spec::check`] refuses others). It
@@ -704,6 +728,7 @@ impl Boot {
             smbios: false,
             ps2: false,
             host_info: false,
+            tablet: false,
             display: None,
             profile: None,
             firmware: None,
@@ -731,6 +756,7 @@ impl Boot {
             testdev: self.debug.io.pci_testdev,
             mapped_testdev: self.debug.io.mapped_testdev,
             display: self.display.is_some(),
+            tablet: self.tablet,
             chipset: self.firmware.is_some().then_some(crate::pci::chipset::SLOT),
         })
     }
@@ -1033,6 +1059,7 @@ impl Boot {
         }
         let mut net = None;
         let mut display = None;
+        let mut tablet_input = None;
         for p in placed {
             if p.kind == Kind::TestDev {
                 bus.add(p.slot, 0, crate::pci::testdev::TestDev::new(0))?;
@@ -1081,6 +1108,11 @@ impl Boot {
                 }
                 Kind::TestDev | Kind::MappedTestDev | Kind::Display | Kind::Ahci => {
                     unreachable!("added above")
+                }
+                Kind::Tablet => {
+                    let (tablet, input) = crate::virtio::Tablet::new();
+                    tablet_input = Some(input);
+                    crate::virtio::Virtio::model(irqs.clone(), gsi, tablet)
                 }
                 Kind::Net => {
                     let (v, port) = crate::virtio::Virtio::network(
@@ -1178,6 +1210,7 @@ impl Boot {
             pvpanic,
             ps2,
             display,
+            tablet: tablet_input,
             sampler,
         })
     }
@@ -1249,6 +1282,8 @@ pub struct Prepared {
     ps2: Option<crate::ps2::Ps2Input>,
     /// [`Boot::display`]: the display function.
     display: Option<Arc<crate::display::Display>>,
+    /// [`Boot::tablet`]: the tablet's host input.
+    tablet: Option<crate::virtio::TabletInput>,
     /// [`Boot::profile`]'s sampler.
     sampler: Option<Arc<crate::sampler::Sampler>>,
 }
@@ -1848,6 +1883,10 @@ impl Prepared {
     /// [`crate::irq::Irqs::busy`] guard while input can still arrive ([`crate::ps2`]).
     pub fn ps2(&self) -> Option<&crate::ps2::Ps2Input> {
         self.ps2.as_ref()
+    }
+    /// [`Boot::tablet`]: the tablet's host input (`None` without the device).
+    pub fn tablet(&self) -> Option<crate::virtio::TabletInput> {
+        self.tablet.clone()
     }
     /// [`Boot::display`]: the display function, its framebuffer and published mode (`None` without a display).
     pub fn display(&self) -> Option<Arc<crate::display::Display>> {
@@ -2586,6 +2625,7 @@ mod placement_tests {
             testdev: false,
             mapped_testdev: false,
             display: false,
+            tablet: false,
             chipset: None,
         }
     }
@@ -2799,7 +2839,7 @@ mod placement_tests {
         for (w, slot) in [
             (wanted(&[], Mmio), 1),
             (wanted(&[Mmio; 3], Mmio), 1),
-            (Wanted { rng: Some(Pci), disks: vec![], net: None, consoles: vec![], ahci: false, testdev: false, mapped_testdev: false, display: false, chipset: None }, 1),
+            (Wanted { rng: Some(Pci), disks: vec![], net: None, consoles: vec![], ahci: false, testdev: false, mapped_testdev: false, display: false, tablet: false, chipset: None }, 1),
             (wanted(&[], Pci), 1),
             (wanted(&[Pci], Pci), 4),
             (wanted(&[Pci; 3], Pci), 6),

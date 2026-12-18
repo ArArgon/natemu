@@ -536,12 +536,22 @@ impl bus::Function for PciFunction {
                 None => done,
             },
             ISR if size == 1 && value.is_none() => d.locked_access(vcpu, private(ISR, 1), None),
-            // Device-specific configuration: read-only here, so a write is ignored (the spec's choice).
+            // Device-specific configuration: a model may take writes ([`super::Model::config_write`]); block and
+            // network ignore them (the spec's choice).
             DEVICE..NOTIFY if value.is_none() => {
                 match d.config_access(reg::CONFIG + offset - DEVICE, size, None) {
                     Some(Access::Completed(v)) => Access::Completed(v),
                     _ => done,
                 }
+            }
+            DEVICE..NOTIFY => {
+                if let (Profile::Model(hosted), Some(v)) = (&d.profile, value) {
+                    let at = offset - DEVICE;
+                    if matches!(size, 1 | 2 | 4) && at + size <= hosted.model.config().len() as u64 {
+                        hosted.model.config_write(at, &v.to_le_bytes()[..size as usize]);
+                    }
+                }
+                done
             }
             // Queue q's notification, a write of any width (virtio 1.2 4.1.4.4): the lock-free kick while its gate is
             // open, else the locked QueueNotify.
@@ -1276,6 +1286,38 @@ mod tests {
         rig.write(DEVICE + 4, 1, 0xff);
         assert_eq!(rig.read(DEVICE, 4), mac);
         assert_eq!(rig.read(DEVICE + 4, 2), 0x0100);
+    }
+    /// A model's device configuration takes writes over PCI: the tablet answers the (select, subsel) the driver wrote,
+    /// one byte each as Linux and vioinput write them; a write beyond the configuration or of another width is
+    /// dropped, and a reset sets both back to 0.
+    #[test]
+    fn a_model_takes_device_config_writes() {
+        let (tablet, _) = crate::virtio::Tablet::new();
+        let rig = attach(Virtio::model(device().irqs.clone(), 16, tablet));
+        let union = |rig: &Driver, len: usize| -> Vec<u8> {
+            (0..len as u64).map(|i| rig.read(DEVICE + 8 + i, 1) as u8).collect()
+        };
+        assert_eq!((rig.read(DEVICE, 1), rig.read(DEVICE + 2, 1)), (0, 0), "size 0 for select 0");
+        rig.write(DEVICE, 1, 0x01);
+        rig.write(DEVICE + 1, 1, 0);
+        assert_eq!(rig.read(DEVICE + 2, 1), 20);
+        assert_eq!(union(&rig, 20), b"natemu Virtio Tablet");
+        rig.write(DEVICE, 1, 0x11);
+        rig.write(DEVICE + 1, 1, 0x03);
+        assert_eq!((rig.read(DEVICE, 1), rig.read(DEVICE + 1, 1)), (0x11, 0x03), "select and subsel read back");
+        assert_eq!(rig.read(DEVICE + 2, 1), 1);
+        assert_eq!(union(&rig, 1), [0b11], "ABS_X and ABS_Y");
+        // A two-byte write sets both.
+        rig.write(DEVICE, 2, 0x0112);
+        assert_eq!(rig.read(DEVICE + 2, 1), 20);
+        assert_eq!(rig.read(DEVICE + 8 + 4, 4), 32767, "ABS_INFO max");
+        // Beyond the configuration (136 bytes) or an odd width: dropped.
+        rig.write(DEVICE + 136, 1, 0x01);
+        rig.write(DEVICE, 8, 0x01);
+        assert_eq!(rig.read(DEVICE, 1), 0x12);
+        // Device reset: select and subsel 0.
+        rig.write(0x14, 1, 0);
+        assert_eq!((rig.read(DEVICE, 1), rig.read(DEVICE + 1, 1), rig.read(DEVICE + 2, 1)), (0, 0, 0));
     }
     #[test]
     fn a_failed_device_delivers_the_config_vector() {

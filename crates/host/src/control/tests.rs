@@ -85,6 +85,7 @@ fn rig_full(ps2: bool, pm: bool, display: Option<Arc<Display>>) -> Rig {
         status: StatusSource { vcpus: 2, started: Instant::now() },
         irqs: board.irqs.clone(),
         display,
+        tablet: None,
     };
     let server = serve(&path, target).unwrap();
     Rig { dir, path, board, cancel, pm, server: Some(server) }
@@ -546,6 +547,7 @@ fn socket_rules() {
         status: StatusSource { vcpus: 1, started: Instant::now() },
         irqs: r.board.irqs.clone(),
         display: None,
+        tablet: None,
     };
     let e = serve(&r.path, target()).err().expect("a live socket is refused");
     assert!(e.contains("another program listens on this socket"), "{e}");

@@ -24,6 +24,10 @@
 //! that no client holds, and a client's leaving ([`Input::release`]) sends only the transitions its leaving causes.
 use super::protocol::{Error, ErrorCode, InputEvent, KeyCode, MouseButton};
 use crate::ps2::{Ps2Input, LEFT, MIDDLE, RIGHT};
+use crate::virtio::TabletInput;
+use crate::virtio::input::{
+    ABS_MAX, ABS_X, ABS_Y, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, EV_ABS, EV_KEY, EV_REL, Event, REL_WHEEL, Report,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -204,6 +208,10 @@ fn bit(button: MouseButton) -> u8 {
     }
 }
 
+/// Which device's button mask: the PS/2 mouse's or the tablet's.
+const PS2: usize = 0;
+const TABLET: usize = 1;
+
 /// The server-wide held state: what the clients hold, and what the guest was sent (see the module documentation).
 #[derive(Default)]
 pub struct Held {
@@ -211,10 +219,11 @@ pub struct Held {
     keys: BTreeMap<KeyCode, BTreeSet<ClientId>>,
     /// The keys whose make reached the 8042 and whose break has not.
     guest_keys: BTreeSet<KeyCode>,
-    /// Each client's buttons.
-    buttons: BTreeMap<ClientId, u8>,
-    /// The buttons of the last packet sent.
-    guest_buttons: u8,
+    /// Each client's buttons, per pointing device (`PS2`, `TABLET`): a press holds a button on the device it went to;
+    /// a release lets it go on both.
+    buttons: BTreeMap<ClientId, [u8; 2]>,
+    /// Per pointing device, the buttons of the last packet or report sent.
+    guest_buttons: [u8; 2],
 }
 
 impl Held {
@@ -231,17 +240,18 @@ impl Held {
         }
         changed
     }
-    /// A client's press or release of a button: whether its mask changed.
-    pub fn button(&mut self, client: ClientId, button: MouseButton, pressed: bool) -> bool {
-        let mask = self.buttons.entry(client).or_default();
-        let old = *mask;
+    /// A client's press (on pointing device `device`) or release (on both) of a button: whether its masks changed.
+    pub fn button(&mut self, client: ClientId, device: usize, button: MouseButton, pressed: bool) -> bool {
+        let masks = self.buttons.entry(client).or_default();
+        let old = *masks;
         if pressed {
-            *mask |= bit(button);
+            masks[device] |= bit(button);
         } else {
-            *mask &= !bit(button);
+            masks[PS2] &= !bit(button);
+            masks[TABLET] &= !bit(button);
         }
-        let changed = *mask != old;
-        if *mask == 0 {
+        let changed = *masks != old;
+        if *masks == [0, 0] {
             self.buttons.remove(&client);
         }
         changed
@@ -253,9 +263,22 @@ impl Held {
             !holders.is_empty()
         });
     }
-    /// A client leaves: it holds no button.
-    pub fn release_buttons(&mut self, client: ClientId) {
-        self.buttons.remove(&client);
+    /// A client leaves: it holds no button on `device`.
+    pub fn release_buttons(&mut self, client: ClientId, device: usize) {
+        if let Some(masks) = self.buttons.get_mut(&client) {
+            masks[device] = 0;
+            if *masks == [0, 0] {
+                self.buttons.remove(&client);
+            }
+        }
+    }
+    /// The tablet's driver restarted: nothing is held on it, and it was sent nothing.
+    fn forget_tablet(&mut self) {
+        self.buttons.retain(|_, masks| {
+            masks[TABLET] = 0;
+            masks[PS2] != 0
+        });
+        self.guest_buttons[TABLET] = 0;
     }
     /// The next key transition the guest is owed: a break for a key it has down that nobody holds, or a make for a key
     /// held that it does not have down (true), in key code order.
@@ -271,17 +294,17 @@ impl Held {
             self.guest_keys.remove(&code);
         }
     }
-    /// The buttons the guest should see: every client's, ORed.
-    pub fn mask(&self) -> u8 {
-        self.buttons.values().fold(0, |m, b| m | b)
+    /// The buttons `device` should report: every client's on it, ORed.
+    pub fn mask(&self, device: usize) -> u8 {
+        self.buttons.values().fold(0, |m, b| m | b[device])
     }
-    /// The mask the guest is owed, if its last packet's differs.
-    pub fn owed_buttons(&self) -> Option<u8> {
-        Some(self.mask()).filter(|&m| m != self.guest_buttons)
+    /// The mask `device` is owed, if its last packet's differs.
+    pub fn owed_buttons(&self, device: usize) -> Option<u8> {
+        Some(self.mask(device)).filter(|&m| m != self.guest_buttons[device])
     }
-    /// A packet with `mask` reached the 8042.
-    pub fn buttons_sent(&mut self, mask: u8) {
-        self.guest_buttons = mask;
+    /// A packet or report with `mask` reached `device`.
+    pub fn buttons_sent(&mut self, device: usize, mask: u8) {
+        self.guest_buttons[device] = mask;
     }
 }
 
@@ -292,14 +315,17 @@ pub enum SendError {
     Stalled,
     /// The run is stopping (-32002).
     Stopping,
+    /// The device the event goes to is absent, or (the tablet) its driver is not running (-32001 naming it).
+    NoDevice(&'static str),
 }
 
 impl From<SendError> for Error {
     fn from(e: SendError) -> Error {
-        Error::new(match e {
-            SendError::Stalled => ErrorCode::InputStalled,
-            SendError::Stopping => ErrorCode::Stopping,
-        })
+        match e {
+            SendError::Stalled => Error::new(ErrorCode::InputStalled),
+            SendError::Stopping => Error::new(ErrorCode::Stopping),
+            SendError::NoDevice(device) => Error::no_device(device),
+        }
     }
 }
 
@@ -307,15 +333,20 @@ impl From<SendError> for Error {
 enum Device {
     Keyboard = 0,
     Mouse = 1,
+    Tablet = 2,
 }
 
-impl Device {
-    fn of(event: &InputEvent) -> Device {
-        match event {
-            InputEvent::Key { .. } => Device::Keyboard,
-            _ => Device::Mouse,
-        }
-    }
+/// A tablet position in device units (0..=[`ABS_MAX`]), and the order it was accepted in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Position {
+    x: i32,
+    y: i32,
+    seq: u64,
+}
+
+/// A fraction of the picture (0 to 1) in device units: `min(floor(f * 32768), 32767)`.
+pub fn tablet_units(f: f64) -> i32 {
+    ((f * f64::from(ABS_MAX + 1)).floor() as i64).clamp(0, i64::from(ABS_MAX)) as i32
 }
 
 enum Work {
@@ -329,19 +360,54 @@ struct Job {
     ticket: Option<u64>,
     client: ClientId,
     work: Work,
+    /// A tablet job: the client's last accepted position when it was queued, which its report carries.
+    at: Option<Position>,
 }
 
 #[derive(Default)]
 struct State {
     held: Held,
-    queues: [VecDeque<Job>; 2],
+    queues: [VecDeque<Job>; 3],
     /// Results of finished events, by ticket.
     done: HashMap<u64, Result<(), SendError>>,
     next: u64,
+    /// The tablet incarnation (`TabletInput::changes`) the tablet state below belongs to.
+    incarnation: u64,
+    /// Each client's last position the tablet took: a client with one is routed to the tablet (`button`, `scroll`).
+    positions: HashMap<ClientId, Position>,
+    /// The newest position not yet reported (latest wins).
+    pending: Option<Position>,
+    /// The last position a report carried (for transitions owed with no client's position).
+    reported: Option<Position>,
+    next_seq: u64,
 }
 
-/// When the item being delivered must be in the 8042, and how far each delivered item moves that: the stall time for
-/// a job, [`RETRY`] while the thread only retries what the guest is owed (so a job queued meanwhile waits at most
+impl State {
+    /// A new tablet incarnation (a start or reset since the last look): every route goes back to PS/2, the pending
+    /// and last positions are dropped, and nothing is held on the tablet or was sent to it.
+    fn follow(&mut self, tablet: &TabletInput) {
+        let now = tablet.changes();
+        if now != self.incarnation {
+            self.incarnation = now;
+            self.positions.clear();
+            self.pending = None;
+            self.reported = None;
+            self.held.forget_tablet();
+        }
+    }
+    /// A report carrying `at` was taken: it is the tablet's last position, and supersedes an older pending one.
+    fn reported(&mut self, at: Option<Position>) {
+        if let Some(at) = at {
+            self.reported = Some(at);
+            if self.pending.is_some_and(|p| p.seq <= at.seq) {
+                self.pending = None;
+            }
+        }
+    }
+}
+
+/// When the item being delivered must be in the device, and how far each delivered item moves that: the stall time
+/// for a job, [`RETRY`] while the thread only retries what the guest is owed (so a job queued meanwhile waits at most
 /// that long before its own stall time starts).
 struct Deadline {
     at: Instant,
@@ -355,61 +421,107 @@ impl Deadline {
 }
 
 struct Inner {
-    ps2: Ps2Input,
+    ps2: Option<Ps2Input>,
+    tablet: Option<TabletInput>,
     stall: Duration,
     /// Set (under `state`'s lock) once the delivery stops.
     stop: AtomicBool,
     state: Mutex<State>,
-    /// Notified when a job is queued, an event finishes or the delivery stops.
+    /// Notified when a job is queued, an event finishes, a position is accepted or the delivery stops.
     changed: Condvar,
 }
 
-/// The server's input delivery into the 8042 (see the module documentation): one per server, shared by its clients.
-/// Dropping it stops it.
+/// The server's input delivery into the 8042 and the tablet (see the module documentation): one per server, shared by
+/// its clients. Dropping it stops it.
 pub struct Input {
     inner: Arc<Inner>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl Input {
-    /// Starts the keyboard's and the mouse's delivery threads; `stall` is how long a device may take nothing before
-    /// events fail ([`STALL`] in the server; shorter in tests). If a thread cannot be started, the one already
-    /// started is stopped and the error returned.
-    pub fn start(ps2: Ps2Input, stall: Duration) -> std::io::Result<Input> {
+    /// Starts the delivery threads of the devices present: the keyboard's and the mouse's with `ps2`, the tablet's with
+    /// `tablet`; `stall` is how long a device may take nothing before events fail ([`STALL`] in the server; shorter in
+    /// tests). If a thread cannot be started, those already started are stopped and the error returned.
+    pub fn start(ps2: Option<Ps2Input>, tablet: Option<TabletInput>, stall: Duration) -> std::io::Result<Input> {
+        let mut devices = Vec::new();
+        if ps2.is_some() {
+            devices.extend([(Device::Keyboard, "control-keyboard"), (Device::Mouse, "control-mouse")]);
+        }
+        if tablet.is_some() {
+            devices.push((Device::Tablet, "control-tablet"));
+        }
+        let state = State { incarnation: tablet.as_ref().map_or(0, TabletInput::changes), ..State::default() };
         let inner = Arc::new(Inner {
             ps2,
+            tablet,
             stall,
             stop: AtomicBool::new(false),
-            state: Mutex::new(State::default()),
+            state: Mutex::new(state),
             changed: Condvar::new(),
         });
         let input = Input { inner: inner.clone(), threads: Mutex::new(Vec::new()) };
-        for (device, name) in [(Device::Keyboard, "control-keyboard"), (Device::Mouse, "control-mouse")] {
+        for (device, name) in devices {
             let inner = inner.clone();
-            // On an error `input` is dropped, which stops and joins the thread already started.
+            // On an error `input` is dropped, which stops and joins the threads already started.
             let thread = std::thread::Builder::new().name(name.into()).spawn(move || inner.run(device))?;
             input.threads.lock().unwrap_or_else(|e| e.into_inner()).push(thread);
         }
         Ok(input)
     }
 
-    /// Delivers `client`'s events in order, each once the previous one is wholly in the 8042, and returns once the
-    /// last is: the calling (client) thread waits, never a vCPU. On an error the events not yet delivered are
-    /// discarded.
+    /// The tablet's host input, with a tablet.
+    pub fn tablet(&self) -> Option<&TabletInput> {
+        self.inner.tablet.as_ref()
+    }
+
+    /// Delivers `client`'s events in order, each once the previous one is wholly in its device, and returns once the
+    /// last is: the calling (client) thread waits, never a vCPU. A `pointer_position` only replaces the tablet's
+    /// pending position (it never waits). On an error the events not yet delivered are discarded.
     pub fn send(&self, client: ClientId, events: &[InputEvent]) -> Result<(), SendError> {
         let inner = &*self.inner;
+        // Keys and relative motion need the 8042: refused before anything is applied.
+        if inner.ps2.is_none() && events.iter().any(|e| matches!(e, InputEvent::Key { .. } | InputEvent::PointerMotion { .. })) {
+            return Err(SendError::NoDevice("ps2"));
+        }
         for &event in events {
             let mut st = inner.lock();
             if inner.stop.load(SeqCst) {
                 return Err(SendError::Stopping);
             }
+            if let Some(tablet) = &inner.tablet {
+                st.follow(tablet);
+            }
+            let device = match event {
+                InputEvent::Key { .. } => Device::Keyboard,
+                InputEvent::PointerMotion { .. } => {
+                    st.positions.remove(&client);
+                    Device::Mouse
+                }
+                InputEvent::PointerPosition { x, y } => {
+                    let tablet = inner.tablet.as_ref().filter(|t| t.is_live());
+                    // Live at the incarnation `follow` saw (a start or reset since makes the next look drop it).
+                    if tablet.is_none_or(|t| t.changes() != st.incarnation) {
+                        st.positions.remove(&client);
+                        return Err(SendError::NoDevice("tablet"));
+                    }
+                    st.next_seq += 1;
+                    let at = Position { x: tablet_units(x), y: tablet_units(y), seq: st.next_seq };
+                    st.positions.insert(client, at);
+                    st.pending = Some(at);
+                    inner.changed.notify_all();
+                    continue;
+                }
+                InputEvent::Button { .. } | InputEvent::Scroll { .. } => {
+                    if st.positions.contains_key(&client) { Device::Tablet } else { Device::Mouse }
+                }
+            };
+            if device == Device::Mouse && inner.ps2.is_none() {
+                return Err(SendError::NoDevice("ps2"));
+            }
             let ticket = st.next;
             st.next += 1;
-            st.queues[Device::of(&event) as usize].push_back(Job {
-                ticket: Some(ticket),
-                client,
-                work: Work::Event(event),
-            });
+            let at = (device == Device::Tablet).then(|| st.positions.get(&client).copied()).flatten();
+            st.queues[device as usize].push_back(Job { ticket: Some(ticket), client, work: Work::Event(event), at });
             inner.changed.notify_all();
             loop {
                 if let Some(result) = st.done.remove(&ticket) {
@@ -422,7 +534,7 @@ impl Input {
         Ok(())
     }
 
-    /// `client` left: the keys and buttons it held are let go, and the guest is sent the breaks and the button mask
+    /// `client` left: the keys and buttons it held are let go, and the guest is sent the breaks and the button masks
     /// its leaving causes (after any event of its still queued). Returns at once.
     pub fn release(&self, client: ClientId) {
         let inner = &*self.inner;
@@ -430,8 +542,9 @@ impl Input {
         if inner.stop.load(SeqCst) {
             return;
         }
-        for queue in &mut st.queues {
-            queue.push_back(Job { ticket: None, client, work: Work::Release });
+        st.positions.remove(&client);
+        for device in inner.devices() {
+            st.queues[device as usize].push_back(Job { ticket: None, client, work: Work::Release, at: None });
         }
         inner.changed.notify_all();
     }
@@ -444,7 +557,12 @@ impl Input {
             self.inner.stop.store(true, SeqCst);
             self.inner.changed.notify_all();
         }
-        self.inner.ps2.wake();
+        if let Some(ps2) = &self.inner.ps2 {
+            ps2.wake();
+        }
+        if let Some(tablet) = &self.inner.tablet {
+            tablet.wake();
+        }
         let threads = std::mem::take(&mut *self.threads.lock().unwrap_or_else(|e| e.into_inner()));
         for t in threads {
             let _ = t.join();
@@ -463,8 +581,27 @@ impl Inner {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn devices(&self) -> Vec<Device> {
+        let mut d = Vec::new();
+        if self.ps2.is_some() {
+            d.extend([Device::Keyboard, Device::Mouse]);
+        }
+        if self.tablet.is_some() {
+            d.push(Device::Tablet);
+        }
+        d
+    }
+
+    fn ps2(&self) -> &Ps2Input {
+        self.ps2.as_ref().expect("a PS/2 thread runs only with the 8042")
+    }
+
+    fn tablet(&self) -> &TabletInput {
+        self.tablet.as_ref().expect("the tablet thread runs only with the tablet")
+    }
+
     /// A device's thread: takes its queue's jobs in order; while none waits and the guest is owed a transition,
-    /// retries it.
+    /// retries it; the tablet's also reports the pending position whenever the device has room.
     fn run(&self, device: Device) {
         let mut st = self.lock();
         loop {
@@ -476,6 +613,9 @@ impl Inner {
                 self.changed.notify_all();
                 return;
             }
+            if device == Device::Tablet {
+                st.follow(self.tablet());
+            }
             if let Some(job) = st.queues[device as usize].pop_front() {
                 drop(st);
                 let result = self.process(device, &job);
@@ -483,55 +623,74 @@ impl Inner {
                 if let Some(t) = job.ticket {
                     st.done.insert(t, result);
                 }
-                if result == Err(SendError::Stalled) {
-                    // The device took nothing for the stall time: every event waiting on it fails too; a leaving
-                    // client still lets go (its transitions stay owed).
+                if let Err(e @ (SendError::Stalled | SendError::NoDevice(_))) = result {
+                    // The device took nothing for the stall time (or went away): every event waiting on it fails too;
+                    // a leaving client still lets go (its transitions stay owed).
                     let queue = std::mem::take(&mut st.queues[device as usize]);
                     for j in queue {
                         match (j.ticket, j.work) {
                             (Some(t), _) => {
-                                st.done.insert(t, Err(SendError::Stalled));
+                                st.done.insert(t, Err(e));
                             }
-                            (None, _) => Self::let_go(&mut st.held, device, j.client),
+                            (None, _) => Self::let_go(&mut st, device, j.client),
                         }
                     }
                 }
                 self.changed.notify_all();
                 continue;
             }
-            if Self::owed(&st.held, device) {
+            if Self::owed(&st, device) {
                 drop(st);
-                let _ = self.settle(device, &mut Deadline::new(RETRY));
+                let _ = self.settle(device, &mut Deadline::new(RETRY), None);
                 st = self.lock();
                 continue;
+            }
+            if device == Device::Tablet {
+                if let Some(at) = st.pending {
+                    let incarnation = st.incarnation;
+                    drop(st);
+                    let report = [abs(ABS_X, at.x), abs(ABS_Y, at.y), Event::SYN];
+                    let r = self.tablet().wait_report(incarnation, &report, Instant::now() + RETRY, &self.stop);
+                    st = self.lock();
+                    match r {
+                        Report::Taken => st.reported(Some(at)),
+                        // Dropped with its incarnation (`follow` clears the rest).
+                        Report::Gone => st.pending = st.pending.filter(|p| p.seq != at.seq),
+                        Report::Full => {}
+                    }
+                    continue;
+                }
             }
             st = self.changed.wait(st).unwrap_or_else(|e| e.into_inner());
         }
     }
 
-    fn let_go(held: &mut Held, device: Device, client: ClientId) {
+    fn let_go(st: &mut State, device: Device, client: ClientId) {
         match device {
-            Device::Keyboard => held.release_keys(client),
-            Device::Mouse => held.release_buttons(client),
+            Device::Keyboard => st.held.release_keys(client),
+            Device::Mouse => st.held.release_buttons(client, PS2),
+            Device::Tablet => st.held.release_buttons(client, TABLET),
         }
     }
 
-    fn owed(held: &Held, device: Device) -> bool {
+    fn owed(st: &State, device: Device) -> bool {
         match device {
-            Device::Keyboard => held.owed_key().is_some(),
-            Device::Mouse => held.owed_buttons().is_some(),
+            Device::Keyboard => st.held.owed_key().is_some(),
+            Device::Mouse => st.held.owed_buttons(PS2).is_some(),
+            Device::Tablet => st.held.owed_buttons(TABLET).is_some(),
         }
     }
 
-    /// One job: first what the guest is owed, then the job's own bytes. Each item delivered moves the deadline to the
-    /// stall time from then.
+    /// One job: first what the guest is owed, then the job's own bytes or report. Each item delivered moves the
+    /// deadline to the stall time from then.
     fn process(&self, device: Device, job: &Job) -> Result<(), SendError> {
         let deadline = &mut Deadline::new(self.stall);
-        self.settle(device, deadline)?;
+        self.settle(device, deadline, job.at)?;
+        let pointer = if device == Device::Tablet { TABLET } else { PS2 };
         match job.work {
             Work::Release => {
-                Self::let_go(&mut self.lock().held, device, job.client);
-                self.settle(device, deadline)
+                Self::let_go(&mut self.lock(), device, job.client);
+                self.settle(device, deadline, job.at)
             }
             Work::Event(InputEvent::Key { code: KeyCode::Pause, pressed }) => match pressed {
                 true => self.keyboard(KeyCode::Pause.set2(), deadline),
@@ -539,7 +698,7 @@ impl Inner {
             },
             Work::Event(InputEvent::Key { code, pressed }) => {
                 let changed = self.lock().held.key(job.client, code, pressed);
-                let result = self.settle(device, deadline);
+                let result = self.settle(device, deadline, None);
                 if result.is_err() && pressed && changed {
                     // The make did not reach the guest: the press is discarded.
                     self.lock().held.key(job.client, code, false);
@@ -547,26 +706,32 @@ impl Inner {
                 result
             }
             Work::Event(InputEvent::Button { button, pressed }) => {
-                let changed = self.lock().held.button(job.client, button, pressed);
-                let result = self.settle(device, deadline);
+                let changed = self.lock().held.button(job.client, pointer, button, pressed);
+                let result = self.settle(device, deadline, job.at);
                 if result.is_err() && pressed && changed {
-                    self.lock().held.button(job.client, button, false);
+                    self.lock().held.button(job.client, pointer, button, false);
                 }
                 result
             }
             Work::Event(InputEvent::PointerMotion { dx, dy }) => {
-                let mask = self.lock().held.guest_buttons;
+                let mask = self.lock().held.guest_buttons[PS2];
                 motion_steps(dx, dy).try_for_each(|(x, y)| self.mouse(x, y, 0, mask, deadline))
             }
+            Work::Event(InputEvent::Scroll { dy }) if device == Device::Tablet => {
+                // REL_WHEEL is positive up; the API's dy positive down.
+                self.report(&[Event { kind: EV_REL, code: REL_WHEEL, value: dy.saturating_neg() }], job.at, None, deadline)
+            }
             Work::Event(InputEvent::Scroll { dy }) => {
-                let mask = self.lock().held.guest_buttons;
+                let mask = self.lock().held.guest_buttons[PS2];
                 scroll_steps(dy).try_for_each(|z| self.mouse(0, 0, z, mask, deadline))
             }
+            Work::Event(InputEvent::PointerPosition { .. }) => unreachable!("a position is never a job"),
         }
     }
 
-    /// Sends the guest every transition it is owed on `device`.
-    fn settle(&self, device: Device, deadline: &mut Deadline) -> Result<(), SendError> {
+    /// Sends the guest every transition it is owed on `device`; a tablet report carries `at` (the job's position) or
+    /// else the tablet's last reported one.
+    fn settle(&self, device: Device, deadline: &mut Deadline, at: Option<Position>) -> Result<(), SendError> {
         loop {
             match device {
                 Device::Keyboard => {
@@ -578,11 +743,55 @@ impl Inner {
                     self.lock().held.key_sent(code, down);
                 }
                 Device::Mouse => {
-                    let Some(mask) = self.lock().held.owed_buttons() else { return Ok(()) };
+                    let Some(mask) = self.lock().held.owed_buttons(PS2) else { return Ok(()) };
                     self.mouse(0, 0, 0, mask, deadline)?;
-                    self.lock().held.buttons_sent(mask);
+                    self.lock().held.buttons_sent(PS2, mask);
+                }
+                Device::Tablet => {
+                    let (sent, mask) = {
+                        let st = self.lock();
+                        let Some(mask) = st.held.owed_buttons(TABLET) else { return Ok(()) };
+                        (st.held.guest_buttons[TABLET], mask)
+                    };
+                    let keys: Vec<Event> = [(LEFT, BTN_LEFT), (RIGHT, BTN_RIGHT), (MIDDLE, BTN_MIDDLE)]
+                        .into_iter()
+                        .filter(|&(b, _)| (sent ^ mask) & b != 0)
+                        .map(|(b, code)| Event { kind: EV_KEY, code, value: i32::from(mask & b != 0) })
+                        .collect();
+                    self.report(&keys, at, Some(mask), deadline)?;
                 }
             }
+        }
+    }
+
+    /// One tablet report: ABS_X and ABS_Y of `at` (else of the last report), `events`, SYN_REPORT, whole or not at
+    /// all, waiting for room until the deadline. Taken, it records `mask` as the tablet's buttons (when given) and the
+    /// position as the last reported.
+    fn report(&self, events: &[Event], at: Option<Position>, mask: Option<u8>, deadline: &mut Deadline) -> Result<(), SendError> {
+        let (incarnation, at) = {
+            let st = self.lock();
+            (st.incarnation, at.or(st.reported))
+        };
+        let mut report: Vec<Event> = at.map(|p| [abs(ABS_X, p.x), abs(ABS_Y, p.y)]).into_iter().flatten().collect();
+        report.extend_from_slice(events);
+        report.push(Event::SYN);
+        match self.tablet().wait_report(incarnation, &report, deadline.at, &self.stop) {
+            Report::Taken => {
+                deadline.at = Instant::now() + deadline.step;
+                let mut st = self.lock();
+                if let Some(mask) = mask {
+                    st.held.buttons_sent(TABLET, mask);
+                }
+                st.reported(at);
+                Ok(())
+            }
+            Report::Gone => {
+                // A new incarnation: nothing is owed to it (`follow`).
+                self.lock().follow(self.tablet());
+                Err(SendError::NoDevice("tablet"))
+            }
+            Report::Full if self.stop.load(SeqCst) => Err(SendError::Stopping),
+            Report::Full => Err(SendError::Stalled),
         }
     }
 
@@ -598,14 +807,18 @@ impl Inner {
     }
 
     fn keyboard(&self, set2: &[u8], deadline: &mut Deadline) -> Result<(), SendError> {
-        let delivered = self.ps2.wait_keyboard(set2, deadline.at, &self.stop);
+        let delivered = self.ps2().wait_keyboard(set2, deadline.at, &self.stop);
         self.outcome(delivered, deadline)
     }
 
     fn mouse(&self, dx: i16, dy: i16, dz: i8, mask: u8, deadline: &mut Deadline) -> Result<(), SendError> {
-        let delivered = self.ps2.wait_mouse(dx, dy, dz, mask, deadline.at, &self.stop);
+        let delivered = self.ps2().wait_mouse(dx, dy, dz, mask, deadline.at, &self.stop);
         self.outcome(delivered, deadline)
     }
+}
+
+fn abs(code: u16, value: i32) -> Event {
+    Event { kind: EV_ABS, code, value }
 }
 
 #[cfg(test)]
@@ -633,7 +846,7 @@ mod tests {
         let b = board();
         b.command_with(0x60, 0x07);
         assert_eq!(b.mouse(&[0xf4]), [0xfa]);
-        let input = Input::start(b.input.clone(), stall).unwrap();
+        let input = Input::start(Some(b.input.clone()), None, stall).unwrap();
         (b, input)
     }
 
@@ -969,5 +1182,138 @@ mod tests {
         let took = start.elapsed();
         assert!(took >= stall, "{took:?}");
         assert!(took < stall + Duration::from_millis(600), "{took:?}: the retry's deadline was moved by the stall time");
+    }
+
+    fn pos(x: f64, y: f64) -> InputEvent {
+        InputEvent::PointerPosition { x, y }
+    }
+    /// The tablet's reports: its events split after each SYN_REPORT (a report without one is not done).
+    fn reports(events: &[Event]) -> Vec<Vec<Event>> {
+        let mut out = vec![Vec::new()];
+        for &e in events {
+            out.last_mut().unwrap().push(e);
+            if e == Event::SYN {
+                out.push(Vec::new());
+            }
+        }
+        out.pop();
+        out
+    }
+    fn key_events(events: &[Event]) -> Vec<(u16, i32)> {
+        events.iter().filter(|e| e.kind == EV_KEY).map(|e| (e.code, e.value)).collect()
+    }
+    /// The test 8042 and the delivery on it and `tablet`.
+    fn setup_both(tablet: &TabletInput, stall: Duration) -> (Board, Input) {
+        let b = board();
+        b.command_with(0x60, 0x07);
+        assert_eq!(b.mouse(&[0xf4]), [0xfa]);
+        let input = Input::start(Some(b.input.clone()), Some(tablet.clone()), stall).unwrap();
+        (b, input)
+    }
+
+    #[test]
+    fn positions_become_device_units() {
+        assert_eq!([0.0, 0.25, 0.5, 1.0 - 1e-9, 1.0].map(tablet_units), [0, 8192, 16384, 32767, 32767]);
+    }
+
+    /// Buttons and the wheel follow each client's last pointer event: after `pointer_motion` they go to the PS/2 mouse,
+    /// after a position the tablet took, to the tablet, each report with the client's position (latest wins: the
+    /// position's own report may be merged into the click's). The held button state is per device.
+    #[test]
+    fn buttons_follow_each_clients_last_pointer_event() {
+        crate::virtio::input::testing::run(|t, guest| {
+            guest.post(64);
+            let (b, input) = setup_both(t, STALL);
+            input.send(A, &[motion(5, 0), button(MouseButton::Left, true), button(MouseButton::Left, false)]).unwrap();
+            assert_eq!(collect(&b, 0, 9).1, [0x08, 5, 0, 0x09, 0, 0, 0x08, 0, 0], "A's click on the PS/2 mouse");
+            input.send(B, &[pos(0.5, 0.25), button(MouseButton::Left, true), button(MouseButton::Left, false)]).unwrap();
+            input.send(B, &[InputEvent::Scroll { dy: 3 }]).unwrap();
+            assert_eq!(collect(&b, 0, 0), (vec![], vec![]), "B's click and wheel are not on the PS/2 mouse");
+            // Done once the wheel's report (the last) is in.
+            let end = Instant::now() + Duration::from_secs(5);
+            let got = loop {
+                let got = guest.events();
+                if got.iter().any(|e| e.kind == EV_REL) && got.last() == Some(&Event::SYN) {
+                    break got;
+                }
+                assert!(Instant::now() < end, "timed out: {got:?}");
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            let r = reports(&got);
+            assert!((3..=4).contains(&r.len()), "{got:?}");
+            for report in &r {
+                assert_eq!(report[..2], [abs(ABS_X, 16384), abs(ABS_Y, 8192)], "every report carries B's position");
+            }
+            assert_eq!(key_events(&got), [(BTN_LEFT, 1), (BTN_LEFT, 0)]);
+            assert_eq!(r.last().unwrap()[2], Event { kind: EV_REL, code: REL_WHEEL, value: -3 }, "positive up");
+            // A is still on the PS/2 mouse; B goes back to it with a motion.
+            input.send(A, &[button(MouseButton::Right, true), button(MouseButton::Right, false)]).unwrap();
+            input.send(B, &[motion(0, 0), button(MouseButton::Middle, true)]).unwrap();
+            assert_eq!(collect(&b, 0, 9).1, [0x0a, 0, 0, 0x08, 0, 0, 0x0c, 0, 0]);
+            assert_eq!(guest.events().len(), got.len(), "nothing more on the tablet");
+            // A client's leaving lifts its buttons on the device that has them.
+            input.release(B);
+            assert_eq!(collect(&b, 0, 3).1, [0x08, 0, 0]);
+        });
+    }
+
+    /// A position needs a live tablet: none, or one whose driver has not started it, is -32001 naming the tablet,
+    /// and the client's buttons stay on the PS/2 mouse. A driver restart sends every client back to the PS/2 mouse
+    /// until its next position.
+    #[test]
+    fn a_position_needs_a_live_tablet() {
+        let (b, input) = setup(STALL);
+        assert_eq!(input.send(A, &[pos(0.5, 0.5)]), Err(SendError::NoDevice("tablet")));
+        assert_eq!(Error::from(SendError::NoDevice("tablet")).data, Some(serde_json::json!({"device": "tablet"})));
+        drop((b, input));
+        let (_, idle) = crate::virtio::Tablet::new();
+        let (b, input) = setup_both(&idle, STALL);
+        assert_eq!(input.send(A, &[pos(0.5, 0.5)]), Err(SendError::NoDevice("tablet")));
+        input.send(A, &[button(MouseButton::Left, true)]).unwrap();
+        assert_eq!(collect(&b, 0, 3).1, [0x09, 0, 0], "on the PS/2 mouse");
+        drop(input);
+        crate::virtio::input::testing::run(|t, guest| {
+            guest.post(8);
+            let (b, input) = setup_both(t, STALL);
+            input.send(A, &[pos(1.0, 1.0)]).unwrap();
+            assert_eq!(guest.wait(3), [abs(ABS_X, 32767), abs(ABS_Y, 32767), Event::SYN]);
+            guest.restart();
+            guest.post(8);
+            input.send(A, &[button(MouseButton::Left, true), button(MouseButton::Left, false)]).unwrap();
+            assert_eq!(collect(&b, 0, 6).1, [0x09, 0, 0, 0x08, 0, 0], "after the restart, on the PS/2 mouse");
+            assert!(guest.events().is_empty());
+        });
+    }
+
+    /// A guest that stops draining the tablet: positions still complete at once (each replaces the pending one), a
+    /// click's report waits, fails with -32003 at the stall time and nothing of it is taken; the keyboard is not held
+    /// up meanwhile.
+    #[test]
+    fn a_stalled_tablet_fails_clicks_not_positions() {
+        crate::virtio::input::testing::run(|t, guest| {
+            let stall = Duration::from_millis(100);
+            let (b, input) = setup_both(t, stall);
+            let at = t.changes();
+            let wheel = Event { kind: EV_REL, code: REL_WHEEL, value: 1 };
+            for _ in 0..20 {
+                assert_eq!(t.try_report(at, &[wheel, wheel, Event::SYN]), Report::Taken);
+            }
+            assert_eq!(t.try_report(at, &[Event::SYN]), Report::Taken, "61 of 64 messages held");
+            let start = Instant::now();
+            for i in 0..50 {
+                input.send(A, &[pos(f64::from(i) / 50.0, 0.5)]).unwrap();
+            }
+            assert!(start.elapsed() < stall, "positions never wait: {:?}", start.elapsed());
+            std::thread::sleep(Duration::from_millis(50));
+            let start = Instant::now();
+            assert_eq!(input.send(A, &[button(MouseButton::Left, true)]), Err(SendError::Stalled));
+            assert!(start.elapsed() >= stall);
+            input.send(B, &[key(KeyCode::KeyA, true)]).unwrap();
+            assert_eq!(collect(&b, 1, 0).0, [0x1c], "the keyboard goes on");
+            guest.post(64);
+            let got = guest.wait(64);
+            assert!(key_events(&got).is_empty(), "nothing of the stalled click: {got:?}");
+            assert_eq!(got[61..].iter().filter(|e| e.kind == EV_ABS).count(), 2, "one position fitted");
+        });
     }
 }

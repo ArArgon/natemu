@@ -118,6 +118,20 @@ pub fn fit(sw: u32, sh: u32, dw: u32, dh: u32) -> (u32, u32, u32, u32) {
     ((dw - ow) / 2, (dh - oh) / 2, ow, oh)
 }
 
+/// Where a window point (`px`, `py`, in the window's pixels, the space [`fit`] works in) falls on a `sw` x `sh` picture
+/// drawn by [`fit`] in a `dw` x `dh` window: fractions of the picture (0 its left/top edge, 1 its right/bottom),
+/// clamped to 0..1, and whether the point is inside it. `None` while nothing is drawn.
+pub fn to_picture(px: f64, py: f64, sw: u32, sh: u32, dw: u32, dh: u32) -> Option<(f64, f64, bool)> {
+    let (ox, oy, ow, oh) = fit(sw, sh, dw, dh);
+    if ow == 0 || oh == 0 {
+        return None;
+    }
+    let fx = (px - f64::from(ox)) / f64::from(ow);
+    let fy = (py - f64::from(oy)) / f64::from(oh);
+    let inside = (0.0..1.0).contains(&fx) && (0.0..1.0).contains(&fy);
+    Some((fx.clamp(0.0, 1.0), fy.clamp(0.0, 1.0), inside))
+}
+
 /// Draws a picture copied by [`Framebuffer::copy`] (`mode`'s width x height raw words) into `out` (`dw` x `dh` pixels,
 /// 0RGB words), scaled to fit with its shape kept (nearest pixel, so integer scales stay sharp), black around it.
 pub fn draw(src: &[u32], mode: &Mode, out: &mut [u32], dw: u32, dh: u32) {
@@ -168,6 +182,23 @@ mod tests {
         assert_eq!(fit(1024, 768, 2048, 1536), (0, 0, 2048, 1536));
         assert_eq!(fit(1024, 768, 2048, 1636), (0, 50, 2048, 1536));
         assert_eq!(fit(640, 480, 100, 480), (0, 202, 100, 75));
+    }
+
+    /// The inverse of `fit`: a window point to fractions of the picture, at scale 1, scaled, and letterboxed; outside
+    /// the picture clamped and flagged.
+    #[test]
+    fn window_points_map_to_picture_fractions() {
+        // 1024 x 768 in a 2048 x 1636 window: scale 2, 50 pixels of letterbox above and below.
+        let at = |x, y| to_picture(x, y, 1024, 768, 2048, 1636).unwrap();
+        assert_eq!(at(0.0, 50.0), (0.0, 0.0, true));
+        assert_eq!(at(1024.0, 50.0 + 384.0), (0.5, 0.25, true));
+        assert_eq!(at(2047.0, 1585.0), (2047.0 / 2048.0, 1535.0 / 1536.0, true));
+        assert_eq!(at(1024.0, 10.0), (0.5, 0.0, false), "in the letterbox above");
+        assert_eq!(at(3000.0, 2000.0), (1.0, 1.0, false));
+        // Unscaled: guest pixel x at window pixel x.
+        let (fx, fy, inside) = to_picture(640.0, 480.0, 1280, 960, 1280, 960).unwrap();
+        assert_eq!(((fx * 32768.0) as u32, (fy * 32768.0) as u32, inside), (16384, 16384, true));
+        assert_eq!(to_picture(1.0, 1.0, 0, 0, 100, 100), None);
     }
 
     #[test]

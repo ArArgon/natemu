@@ -72,6 +72,8 @@ pub struct Config {
     pub smbios: bool,
     /// The 8042 with a PS/2 keyboard and mouse (`machine.ps2`, default on); off, port 64H only resets.
     pub ps2: bool,
+    /// The virtio tablet, an absolute pointer (`machine.tablet`, default off).
+    pub tablet: bool,
     /// Host CPU/frequency/cache/SMBIOS pass-through (`machine.host_info`, default on); off keeps the static profile.
     pub host_info: bool,
     /// The ACPI multiprocessor wakeup mailbox (`machine.mailbox`, default on): the other processors wait on it; off,
@@ -201,6 +203,7 @@ impl Config {
             pvpanic: true,
             smbios: true,
             ps2: true,
+            tablet: false,
             host_info: true,
             mailbox: true,
             shadow_pool_pages: None,
@@ -402,6 +405,7 @@ struct FMachine {
     pvpanic: Option<bool>,
     smbios: Option<bool>,
     ps2: Option<bool>,
+    tablet: Option<bool>,
     host_info: Option<bool>,
     mailbox: Option<bool>,
     on_reset: Option<String>,
@@ -605,6 +609,7 @@ fn apply_file(cfg: &mut Config, f: FileConfig, base: &Path) -> Res<()> {
         cfg.pvpanic = m.pvpanic.unwrap_or(cfg.pvpanic);
         cfg.smbios = m.smbios.unwrap_or(cfg.smbios);
         cfg.ps2 = m.ps2.unwrap_or(cfg.ps2);
+        cfg.tablet = m.tablet.unwrap_or(cfg.tablet);
         cfg.host_info = m.host_info.unwrap_or(cfg.host_info);
         cfg.mailbox = m.mailbox.unwrap_or(cfg.mailbox);
         if let Some(v) = m.on_reset {
@@ -763,7 +768,7 @@ fn apply_file(cfg: &mut Config, f: FileConfig, base: &Path) -> Res<()> {
 
 /// Every setting name `--set` accepts besides the debug keys ([`crate::debug::KEYS`]) and the per-device `disk.ID.*` and
 /// `nic.ID.*` (`set_key` has a handler for each; a test walks this table).
-pub const KEYS: [&str; 37] = [
+pub const KEYS: [&str; 38] = [
     "machine.ram",
     "machine.vcpus",
     "machine.transport",
@@ -774,6 +779,7 @@ pub const KEYS: [&str; 37] = [
     "machine.pvpanic",
     "machine.smbios",
     "machine.ps2",
+    "machine.tablet",
     "machine.host_info",
     "machine.mailbox",
     "machine.on_reset",
@@ -898,6 +904,7 @@ fn set_key(cfg: &mut Config, key: &str, text: &str) -> Res<()> {
         "machine.pvpanic" => cfg.pvpanic = boolish(text)?,
         "machine.smbios" => cfg.smbios = boolish(text)?,
         "machine.ps2" => cfg.ps2 = boolish(text)?,
+        "machine.tablet" => cfg.tablet = boolish(text)?,
         "machine.host_info" => cfg.host_info = boolish(text)?,
         "machine.mailbox" => cfg.mailbox = boolish(text)?,
         "machine.on_reset" => cfg.on_reset = Some(OnReset::parse(text)?),
@@ -1182,6 +1189,7 @@ pub fn to_boot(cfg: &Config, runtime: PathBuf, kernel: Vec<u8>, initrd: Option<V
     boot.pvpanic = cfg.pvpanic;
     boot.smbios = cfg.smbios;
     boot.ps2 = cfg.ps2;
+    boot.tablet = cfg.tablet;
     boot.host_info = cfg.host_info;
     boot.mailbox = cfg.mailbox;
     if let Some(pages) = cfg.shadow_pool_pages {
