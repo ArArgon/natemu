@@ -40,6 +40,7 @@ Every page, one line each. Keep each section sorted; add a page as one line.
 
 ## Work in flight
 Pages not yet confirmed or retired; treat as unreviewed.
+- [work/code-cache-lifecycle.md](work/code-cache-lifecycle.md): draft requirements for a generational code cache lifecycle (ideation).
 - [work/flush-policy-plan.md](work/flush-policy-plan.md): parked flush-policy design (uncertain).
 - [work/frame-keyed-plan.md](work/frame-keyed-plan.md): frame-keyed user code design, not built (uncertain).
 - [work/m2-x87-int64-survey.md](work/m2-x87-int64-survey.md): x87 64-bit integer copy survey, awaiting owner.
