@@ -33,7 +33,24 @@ Cases (each ends with `quit`: `stopped: cancelled`, `natemu: Cancelled`, exit st
   must show the root bridge's 64-bit window (`[mem 0x800000000-0xfffffffff window]`, the suite's 2 GiB) and the driver's
   framebuffer at 0x800000000 with the video memory's size (the answer's `size`, at least 128 MiB); natemu's `natemu:
   mapped` report must show the region enabled at 0x800000000.
-- display-off (no `[display]`): `snapshot` and `framebuffer` are -32001 naming the display, query_status has no
+- virtio-gpu (`[display] device = "virtio-gpu"`, docs/superpowers/specs/2026-12-18-virtio-gpu-2d-design.md): after
+  `modprobe virtio_gpu` kms_pattern's `virtio` mode shows the pattern at 640 x 480 in a buffer of that size (offset 0)
+  and sets a 64 x 64 ARGB cursor (KMS-CURSOR), then READY. The runner takes `framebuffer`: the present object (`kind`
+  present, `version` 1, offset 65536, stride max_width x 4 = 15360, x8r8g8b8), maps it and compares every visible
+  pixel with the pattern, and reads the header: magic, kind and version, enabled, the mode, the cursor visible at
+  (100, 50) with hot spot (4, 5) and its image as kms_pattern drew it (B, G, R, A); `seq` must stand still over two
+  seconds of an idle desktop (the guest polls its connector, nothing flushes the scanout). A `snapshot`
+  ({out}/virtio-gpu.png) shows the pattern; display_changed and query_status carry the mode with kind and version;
+  `display_resizable` is true.
+- virtio-gpu-resize (`max_width` 1920, `max_height` 1080): from READY, `set_display_size` 1600 x 900 makes the guest
+  take that size (kms_pattern sees its connector's new preferred mode: KMS-RESIZED 1600x900), display_changed
+  announces it and a snapshot ({out}/resize-1600x900.png) shows the pattern at that size; then 63 x 900 and 1921 x
+  900 are -32602 naming the limits, the same size again is `{}` and changes nothing, and 1024 x 768 is taken as well.
+- virtio-gpu-rebind: from READY, `set_display_size` 800 x 600 tells kms_pattern (`virtio-once`) to exit; the init
+  unbinds virtio_gpu (a device reset: the picture returns to the fallback, which has no mode on a kernel boot, so
+  display_changed says disabled and query_status's display is null), binds it again and runs kms_pattern `virtio`
+  again: the present object shows the pattern once more (the reset's state forgotten, a fresh incarnation).
+- display-off (no `[display]`): `snapshot`, `framebuffer` and `set_display_size` are -32001 naming the display, query_status has no
   display member, the guest's PCI bus has no 1234:1111 function and `modprobe bochs` makes no /dev/dri/card0.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
@@ -56,7 +73,7 @@ import run_control
 from run_control import Run, answer, cancelled
 from run_platform import KVER
 
-MODULES = ('bochs', 'drm_kms_helper')
+MODULES = ('bochs', 'drm_kms_helper', 'virtio_gpu')
 APPLETS = ('sh', 'mount', 'nproc', 'uname', 'modprobe', 'cat', 'ls', 'readlink', 'basename', 'dmesg', 'sync', 'poweroff',
            'sleep', 'stty')
 KMS_PATTERN = 'bin/kms_pattern'
@@ -64,6 +81,16 @@ VM_SECONDS = 240
 READY_SECONDS = 150
 CMDLINE = 'console=ttyS0 earlyprintk=serial mitigations=off nokaslr'
 DISPLAY_ID = '0x1234 0x1111'
+# The virtio-gpu cases (crates/host/src/display/virtio_gpu.rs): the present object's header fields and layout.
+PRESENT_HEADER = 65536
+MAGIC = int.from_bytes(b'NTMSHM01', 'little')
+KIND_PRESENT = 2
+FIELD = {'enabled': 32, 'width': 40, 'height': 48, 'format': 56, 'stride': 64, 'shape': 112, 'visible': 120, 'x': 128,
+         'y': 136, 'hot_x': 144, 'hot_y': 152, 'max_width': 160, 'max_height': 168}
+CURSOR_IMAGE = 4096
+CURSOR = {'visible': 1, 'x': 100, 'y': 50, 'hot_x': 4, 'hot_y': 5}     # kms_pattern.c CURSOR_X.. (self-checked)
+MAX_DEFAULT = (3840, 2160)
+MAX_RESIZE = (1920, 1080)          # virtio-gpu-resize's launch
 # kms_pattern's geometry (tests/devices/kms_pattern.c; self-check reads them from the source): the framebuffer, the
 # dumb buffer's width (its pitch is BUF_W x 4) and the rows before the framebuffer (offsets[0] = Y0 x pitch).
 WIDTH, HEIGHT, BUF_W, Y0 = 640, 480, 800, 16
@@ -178,12 +205,42 @@ case_display_bench() {
   /@KMS_PATTERN@ bench "$bytes" || fail "kms_pattern bench exited ($?)"
 }
 
+# virtio-gpu, virtio-gpu-resize: kms_pattern's virtio mode (pattern, cursor, READY, then it follows the preferred mode).
+case_virtio_gpu() {
+  modprobe virtio_gpu || fail modprobe-virtio_gpu
+  wait_for /dev/dri/card0
+  /@KMS_PATTERN@ virtio || fail "kms_pattern exited ($?)"
+}
+case_virtio_gpu_resize() {
+  case_virtio_gpu
+}
+
+# virtio-gpu-rebind: kms_pattern until the runner's size change, then unbind and bind the driver and show it again.
+case_virtio_gpu_rebind() {
+  modprobe virtio_gpu || fail modprobe-virtio_gpu
+  wait_for /dev/dri/card0
+  /@KMS_PATTERN@ virtio-once || fail "kms_pattern exited ($?)"
+  dev=
+  for d in /sys/bus/virtio/drivers/virtio_gpu/virtio*; do dev=$(basename "$d"); done
+  test -n "$dev" || fail 'no virtio_gpu device'
+  echo "$dev" > /sys/bus/virtio/drivers/virtio_gpu/unbind || fail unbind
+  echo DISPLAY-UNBOUND
+  sleep 5
+  echo "$dev" > /sys/bus/virtio/drivers/virtio_gpu/bind || fail bind
+  echo DISPLAY-BOUND
+  wait_for /dev/dri/card0
+  /@KMS_PATTERN@ virtio || fail "kms_pattern exited ($?)"
+}
+
 case "$name" in
   display-bench) case_display_bench;;
   display) case_display;;
   display-boot-console) case_display_boot_console;;
   display-4k) case_display_4k;;
   display-off) case_display_off;;
+  virtio-gpu) case_virtio_gpu;;
+  virtio-gpu-resize) case_virtio_gpu_resize;;
+  virtio-gpu-rebind) case_virtio_gpu_rebind;;
   *) fail "unknown case '$name'";;
 esac
 fail "case $name returned"
@@ -293,6 +350,9 @@ def judge_display(run: Run) -> list:
     if dict(mode, enabled=True) not in changes:
         errors.append(f'no display_changed for the mode set ({dict(mode, enabled=True)}); got {changes[-4:]}')
     if c.get('status_display') != mode: errors.append(f'query_status display {c.get("status_display")!r}, expected {mode}')
+    if c.get('resizable') is not False: errors.append(f'display_resizable {c.get("resizable")!r} on Bochs, expected false')
+    gpu = {'code': -32001, 'data': {'device': 'virtio-gpu'}}
+    if c.get('set_display_size') != gpu: errors.append(f'set_display_size on Bochs answered {c.get("set_display_size")!r}, expected {gpu}')
     return errors + cancelled(run)
 
 
@@ -348,10 +408,191 @@ def judge_off(run: Run) -> list:
         errors.append(f'a display function at {found} although [display] is off')
     if re.findall(r'^DISPLAY-CARD (\S+)$', run.serial, re.M) != ['absent']: errors.append('/dev/dri/card0 present (or not reported) with the display off')
     absent = {'code': -32001, 'data': {'device': 'display'}}
-    for what in ('snapshot', 'framebuffer'):
+    for what in ('snapshot', 'framebuffer', 'set_display_size'):
         if run.control.get(what) != absent: errors.append(f'{what} gave {run.control.get(what)!r}, expected {absent}')
     devices = run.control.get('devices')
     if devices != {'ps2': True}: errors.append(f'query_status devices {devices!r}, expected {{"ps2": true}} (no display member)')
+    return errors + cancelled(run)
+
+
+# ---------------------------------------------------------------- virtio-gpu
+
+def cursor_px(x: int, y: int) -> int:
+    """kms_pattern.c's cursor_px: the ARGB8888 word, which the header holds as B, G, R, A bytes (the same word)."""
+    return ((0x80 if x & 1 else 0xff) << 24 | (x * 4) << 16 | (y * 4) << 8 | 0x5a) & 0xffffffff
+
+
+def present_header(m) -> dict:
+    """The present object's header words (crates/host/src/display/virtio_gpu.rs `field`) from a mapping."""
+    word = lambda at: int.from_bytes(m[at:at + 8], 'little')
+    h = {k: word(at) for k, at in FIELD.items()}
+    h.update(magic=word(0), kind=word(8) & 0xffffffff, version=word(8) >> 32, header_len=word(16), seq=word(24))
+    image = m[CURSOR_IMAGE:CURSOR_IMAGE + 64 * 64 * 4]
+    h['image_mismatch'] = sum(1 for y in range(64) for x in range(64)
+                              if int.from_bytes(image[(y * 64 + x) * 4:(y * 64 + x) * 4 + 4], 'little') != cursor_px(x, y))
+    return h
+
+
+def sized_mismatches(rgb: bytes, width: int, height: int, step: int = 7) -> int:
+    """A snapshot of width x height against the pattern, every `step`-th row: how many sampled pixels differ."""
+    if len(rgb) != 3 * width * height: return width * height
+    bad = 0
+    for y in range(0, height, step):
+        want = bytes(c for x in range(width) for c in pattern(x, y))
+        row = rgb[3 * width * y:3 * width * (y + 1)]
+        if row != want: bad += sum(1 for x in range(width) if row[3 * x:3 * x + 3] != want[3 * x:3 * x + 3])
+    return bad
+
+
+def present_mode(width: int, height: int, max_width: int) -> dict:
+    return {'width': width, 'height': height, 'stride': 4 * max_width, 'offset': PRESENT_HEADER, 'format': 'x8r8g8b8',
+            'kind': 'present', 'version': 1}
+
+
+def read_present(d, vm: Control, key: str):
+    """`framebuffer` of the present object: the answer, the pattern comparison and the header, into d.control[key]."""
+    fb, fd = vm.framebuffer(timeout=30)
+    note = {'framebuffer': fb}
+    try:
+        with mmap.mmap(fd, fb['size'], flags=mmap.MAP_SHARED, prot=mmap.PROT_READ) as m:
+            note['header'] = present_header(m)
+            if fb.get('width') == WIDTH and fb.get('height') == HEIGHT:
+                note['fb_mismatch'] = list(framebuffer_mismatches(m, fb['offset'], fb['stride']))
+    finally:
+        os.close(fd)
+    d.control[key] = note
+    return fb
+
+
+def drive_virtio(d):
+    vm = d.connect()
+    d.until('READY')
+    read_present(d, vm, 'present')
+    d.control['snapshot_mismatch'] = list(rgb_mismatches(snap(d, vm, 'virtio-gpu.png').rgb))
+    status = vm.call('query_status', timeout=30)['devices']
+    d.control['status_display'], d.control['resizable'] = status.get('display'), status.get('display_resizable')
+    # idle: seq read twice, two seconds apart
+    _, fd = vm.framebuffer(timeout=30)
+    try:
+        with mmap.mmap(fd, PRESENT_HEADER, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ) as m:
+            first = present_header(m)['seq']
+            time.sleep(2)
+            d.control['idle_seq'] = [first, present_header(m)['seq']]
+    finally:
+        os.close(fd)
+    d.control['display_changed'] = vm.display_changes()
+    d.quit_with(vm)
+
+
+def drive_resize(d):
+    vm = d.connect()
+    d.until('READY')
+    sizes = d.control['sizes'] = {}
+    for w, h in ((1600, 900), (1024, 768)):
+        sizes[f'{w}x{h}'] = answer(lambda: vm.call('set_display_size', {'width': w, 'height': h}, timeout=30))
+        d.until(f'KMS-RESIZED {w}x{h}', 60)
+        deadline = time.monotonic() + 10
+        while (vm.call('query_status', timeout=30)['devices'].get('display') or {}).get('width') != w and time.monotonic() < deadline:
+            time.sleep(0.1)
+        img = snap(d, vm, f'resize-{w}x{h}.png')
+        d.control[f'snapshot_{w}x{h}'] = [img.width, img.height, sized_mismatches(img.rgb, img.width, img.height)]
+        if w == 1600:
+            for bad in ((63, 900), (1921, 900)):
+                sizes[f'{bad[0]}x{bad[1]}'] = answer(lambda: vm.call('set_display_size', {'width': bad[0], 'height': bad[1]}, timeout=30))
+            sizes['again'] = answer(lambda: vm.call('set_display_size', {'width': w, 'height': h}, timeout=30))
+    d.control['display_changed'] = vm.display_changes()
+    d.quit_with(vm)
+
+
+def drive_rebind(d):
+    vm = d.connect()
+    d.until('READY')
+    read_present(d, vm, 'before')
+    d.control['signal'] = answer(lambda: vm.call('set_display_size', {'width': 800, 'height': 600}, timeout=30))
+    d.until('DISPLAY-UNBOUND', 60)
+    deadline, status = time.monotonic() + 4, None
+    while time.monotonic() < deadline:
+        status = vm.call('query_status', timeout=30)['devices'].get('display')
+        if status is None: break
+        time.sleep(0.1)
+    d.control['unbound_display'] = status
+    d.until(r'DISPLAY-BOUND(?:.|\n)*^READY', 90)
+    read_present(d, vm, 'after')
+    d.control['display_changed'] = vm.display_changes()
+    d.quit_with(vm)
+
+
+def check_present(note, max_width: int, errors: list, what: str):
+    if not isinstance(note, dict): return errors.append(f'{what}: no framebuffer answer')
+    fb, h = note.get('framebuffer') or {}, note.get('header') or {}
+    want = dict(present_mode(WIDTH, HEIGHT, max_width), size=PRESENT_HEADER + 4 * max_width * (MAX_RESIZE[1] if max_width == MAX_RESIZE[0] else MAX_DEFAULT[1]))
+    if fb != want: errors.append(f'{what}: framebuffer answered {fb!r}, expected {want}')
+    if note.get('fb_mismatch') != [0, []]: errors.append(f'{what}: the present object differs from the pattern at {note.get("fb_mismatch")}')
+    hw = {k: h.get(k) for k in ('magic', 'kind', 'version', 'header_len', 'enabled', 'width', 'height', 'format', 'stride')}
+    want_h = {'magic': MAGIC, 'kind': KIND_PRESENT, 'version': 1, 'header_len': PRESENT_HEADER, 'enabled': 1, 'width': WIDTH,
+              'height': HEIGHT, 'format': 0, 'stride': 4 * max_width}
+    if hw != want_h: errors.append(f'{what}: header {hw}, expected {want_h}')
+    if h.get('seq', 1) % 2: errors.append(f'{what}: header seq {h.get("seq")} odd (a publication never finished)')
+
+
+def check_cursor(note, errors: list):
+    h = (note or {}).get('header') or {}
+    got = {k: h.get(k) for k in CURSOR}
+    if got != CURSOR: errors.append(f'cursor fields {got}, expected {CURSOR}')
+    if h.get('image_mismatch') != 0 or not h.get('shape'): errors.append(f'cursor image: {h.get("image_mismatch")} pixels differ, shape {h.get("shape")}')
+
+
+def judge_virtio(run: Run) -> list:
+    errors = common(run)
+    if len(re.findall(r'^READY$', run.serial, re.M)) != 1: errors.append('kms_pattern never reported READY')
+    if len(re.findall(r'^KMS-CURSOR ', run.serial, re.M)) != 1: errors.append('kms_pattern set no cursor')
+    if re.search(r'^KMS-RESIZED ', run.serial, re.M): errors.append('the guest changed size although nobody asked')
+    c = run.control
+    check_present(c.get('present'), MAX_DEFAULT[0], errors, 'present')
+    check_cursor(c.get('present'), errors)
+    if c.get('snapshot') != [WIDTH, HEIGHT] or c.get('snapshot_mismatch') != [0, []]:
+        errors.append(f'snapshot {c.get("snapshot")} differs from the pattern at {c.get("snapshot_mismatch")}')
+    mode = present_mode(WIDTH, HEIGHT, MAX_DEFAULT[0])
+    if c.get('status_display') != mode: errors.append(f'query_status display {c.get("status_display")!r}, expected {mode}')
+    if c.get('resizable') is not True: errors.append(f'display_resizable {c.get("resizable")!r}, expected true')
+    if dict(mode, enabled=True) not in (c.get('display_changed') or []): errors.append(f'no display_changed for {mode}: {c.get("display_changed")}')
+    idle = c.get('idle_seq')
+    if not (isinstance(idle, list) and len(idle) == 2 and idle[0] == idle[1]): errors.append(f'seq moved while the desktop was idle: {idle}')
+    return errors + cancelled(run)
+
+
+def judge_resize(run: Run) -> list:
+    errors = common(run)
+    c = run.control
+    sizes = c.get('sizes') or {}
+    limits = {'code': -32602, 'data': {'min_width': 64, 'min_height': 64, 'max_width': MAX_RESIZE[0], 'max_height': MAX_RESIZE[1]}}
+    want = {'1600x900': {}, '63x900': limits, '1921x900': limits, 'again': {}, '1024x768': {}}
+    if sizes != want: errors.append(f'set_display_size answered {sizes}, expected {want}')
+    changed = c.get('display_changed') or []
+    for w, h in ((1600, 900), (1024, 768)):
+        if len(re.findall(rf'^KMS-RESIZED {w}x{h}$', run.serial, re.M)) != 1: errors.append(f'the guest never took {w} x {h} (KMS-RESIZED)')
+        if dict(present_mode(w, h, MAX_RESIZE[0]), enabled=True) not in changed: errors.append(f'no display_changed for {w} x {h}')
+        if c.get(f'snapshot_{w}x{h}') != [w, h, 0]: errors.append(f'snapshot at {w} x {h}: {c.get(f"snapshot_{w}x{h}")} (width, height, pixels off)')
+    if len(re.findall(r'^KMS-RESIZED ', run.serial, re.M)) != 2: errors.append('the guest resized other than twice (the same size again must change nothing)')
+    return errors + cancelled(run)
+
+
+def judge_rebind(run: Run) -> list:
+    errors = common(run)
+    c = run.control
+    check_present(c.get('before'), MAX_DEFAULT[0], errors, 'before the unbind')
+    check_present(c.get('after'), MAX_DEFAULT[0], errors, 'after the rebind')
+    if c.get('signal') != {}: errors.append(f'set_display_size (the signal) answered {c.get("signal")!r}')
+    if len(re.findall(r'^KMS-CHANGED 800x600$', run.serial, re.M)) != 1: errors.append('kms_pattern did not see the size change')
+    for m in ('DISPLAY-UNBOUND', 'DISPLAY-BOUND'):
+        if len(re.findall(rf'^{m}$', run.serial, re.M)) != 1: errors.append(f'no {m}')
+    if c.get('unbound_display', 'missing') is not None: errors.append(f'after the unbind query_status display {c.get("unbound_display")!r}, expected null (the fallback, no mode)')
+    changed = c.get('display_changed') or []
+    off = [i for i, m in enumerate(changed) if m.get('enabled') is False]
+    on = [i for i, m in enumerate(changed) if m.get('kind') == 'present']
+    if not (off and on and on[0] < off[-1] < on[-1]): errors.append(f'display_changed did not go present, disabled, present: {changed}')
+    seqs = [((c.get(k) or {}).get('header') or {}).get('seq', 0) for k in ('before', 'after')]
+    if not seqs[1] > seqs[0]: errors.append(f'seq did not move on across the reset: {seqs}')
     return errors + cancelled(run)
 
 
@@ -394,6 +635,8 @@ def drive_display(d: Driver):
     # the display_changed for the mode set: sent within 50 ms of it, so long before READY was seen; a last call reads it
     status = vm.call('query_status', timeout=30)
     d.control['status_display'] = status['devices'].get('display')
+    d.control['resizable'] = status['devices'].get('display_resizable')
+    d.control['set_display_size'] = answer(lambda: vm.call('set_display_size', {'width': 800, 'height': 600}, timeout=30))
     d.control['display_changed'] = vm.display_changes()
     d.quit_with(vm)
 
@@ -427,6 +670,7 @@ def drive_off(d: Driver):
     d.until('DISPLAY-OFF-READY')
     d.control['snapshot'] = answer(lambda: vm.call('snapshot', {'format': 'png'}, timeout=30))
     d.control['framebuffer'] = answer(lambda: vm.call('framebuffer', None, timeout=30))
+    d.control['set_display_size'] = answer(lambda: vm.call('set_display_size', {'width': 800, 'height': 600}, timeout=30))
     d.control['devices'] = vm.call('query_status', timeout=30)['devices']
     d.quit_with(vm)
 
@@ -442,6 +686,9 @@ CASES = {
     'display-boot-console': Case(judge_boot_console, drive_boot_console),
     'display-4k': Case(judge_4k, drive_4k),
     'display-off': Case(judge_off, drive_off),
+    'virtio-gpu': Case(judge_virtio, drive_virtio),
+    'virtio-gpu-resize': Case(judge_resize, drive_resize),
+    'virtio-gpu-rebind': Case(judge_rebind, drive_rebind),
 }
 
 
@@ -528,6 +775,9 @@ def self_check():
     for name in CASES:
         assert f'\n  {name}) case_{name.replace("-", "_")};;\n' in INIT, f'{name}: no dispatch line in INIT'
         assert f'\ncase_{name.replace("-", "_")}() {{\n' in INIT, f'{name}: no case function in INIT'
+    assert all(re.search(rf'^#define {k} {v}\b', (Path(__file__).resolve().parent / 'kms_pattern.c').read_text(), re.M)
+               for k, v in (('CURSOR_X', CURSOR['x']), ('CURSOR_Y', CURSOR['y']), ('CURSOR_HX', CURSOR['hot_x']), ('CURSOR_HY', CURSOR['hot_y'])))
+    assert 'return (x & 1 ? 0x80u : 0xffu) << 24 | (x * 4) << 16 | (y * 4) << 8 | 0x5a;' in (Path(__file__).resolve().parent / 'kms_pattern.c').read_text()
     loaded = set(re.findall(r'modprobe (\w+)', INIT))
     assert loaded and loaded <= set(MODULES), f'the init loads {sorted(loaded - set(MODULES))}, not in MODULES'
     # kms_pattern.c's geometry and pattern are the runner's.
@@ -601,7 +851,8 @@ def self_check_judges() -> int:
     mode = {k: fb[k] for k in ('width', 'height', 'stride', 'offset', 'format')}
     good_display = Run('display', 1, serial('display', 'KMS-MODE connector=35 crtc=34 fb=36\nREADY\n'), host, 2, False,
                        dict(quit, framebuffer=fb, descriptors=1, fb_mismatch=[0, []], snapshot=[WIDTH, HEIGHT],
-                            snapshot_mismatch=[0, []], status_display=mode,
+                            snapshot_mismatch=[0, []], status_display=mode, resizable=False,
+                            set_display_size={'code': -32001, 'data': {'device': 'virtio-gpu'}},
                             display_changed=[{'enabled': True, 'width': 1024, 'height': 768, 'stride': 4096, 'offset': 0, 'format': 'x8r8g8b8'},
                                              dict(mode, enabled=True)]))
     good_console = Run('display-boot-console', 1, serial('display-boot-console', 'DISPLAY-MODE 1024x768\nDISPLAY-CONSOLE-READY\n'), host, 2,
@@ -610,7 +861,7 @@ def self_check_judges() -> int:
     absent = {'code': -32001, 'data': {'device': 'display'}}
     good_off = Run('display-off', 1, serial('display-off', 'DISPLAY-PCI 0000:00:00.0 0x8086 0x29c0\nDISPLAY-PCI-END\n'
                                                            'DISPLAY-CARD absent\nDISPLAY-OFF-READY\n'), host, 2, False,
-                   dict(quit, snapshot=absent, framebuffer=absent, devices={'ps2': True}))
+                   dict(quit, snapshot=absent, framebuffer=absent, set_display_size=absent, devices={'ps2': True}))
     vram = 128 << 20
     fb4k = {'width': 3840, 'height': 2160, 'stride': 15360, 'offset': 0, 'format': 'x8r8g8b8', 'size': vram}
     dmesg4k = ('DISPLAY-DMESG [    0.200000] pci_bus 0000:00: root bus resource [mem 0x800000000-0xfffffffff window]\n'
@@ -619,7 +870,28 @@ def self_check_judges() -> int:
     good_4k = Run('display-4k', 1, serial('display-4k', 'DISPLAY-MODE 3840x2160\n' + dmesg4k + 'DISPLAY-4K-READY\n'),
                   report() + host, 2, False,
                   dict(quit, snapshot=[3840, 2160], colours=2, text_share=0.004, framebuffer=fb4k, fb_vs_snapshot=[0, []]))
-    for good in (good_display, good_console, good_off, good_4k):
+    pmode = present_mode(WIDTH, HEIGHT, MAX_DEFAULT[0])
+    header = dict(magic=MAGIC, kind=KIND_PRESENT, version=1, header_len=PRESENT_HEADER, enabled=1, width=WIDTH, height=HEIGHT,
+                  format=0, stride=4 * MAX_DEFAULT[0], seq=40, shape=3, max_width=MAX_DEFAULT[0], max_height=MAX_DEFAULT[1],
+                  image_mismatch=0, **CURSOR)
+    note = {'framebuffer': dict(pmode, size=PRESENT_HEADER + 4 * MAX_DEFAULT[0] * MAX_DEFAULT[1]), 'header': header,
+            'fb_mismatch': [0, []]}
+    good_virtio = Run('virtio-gpu', 1, serial('virtio-gpu', 'KMS-MODE connector=35 crtc=34 fb=36\nKMS-CURSOR x=100 y=50 hot=4,5\nREADY\n'),
+                      host, 2, False, dict(quit, present=note, snapshot=[WIDTH, HEIGHT], snapshot_mismatch=[0, []],
+                                           status_display=pmode, resizable=True, idle_seq=[40, 40],
+                                           display_changed=[dict(pmode, enabled=True)]))
+    limits = {'code': -32602, 'data': {'min_width': 64, 'min_height': 64, 'max_width': MAX_RESIZE[0], 'max_height': MAX_RESIZE[1]}}
+    good_resize = Run('virtio-gpu-resize', 1, serial('virtio-gpu-resize', 'READY\nKMS-RESIZED 1600x900\nKMS-RESIZED 1024x768\n'),
+                      host, 2, False, dict(quit, sizes={'1600x900': {}, '63x900': limits, '1921x900': limits, 'again': {}, '1024x768': {}},
+                                           display_changed=[dict(present_mode(w, h, MAX_RESIZE[0]), enabled=True)
+                                                            for w, h in ((640, 480), (1600, 900), (1024, 768))],
+                                           **{'snapshot_1600x900': [1600, 900, 0], 'snapshot_1024x768': [1024, 768, 0]}))
+    after = dict(note, header=dict(header, seq=90))
+    good_rebind = Run('virtio-gpu-rebind', 1, serial('virtio-gpu-rebind', 'READY\nKMS-CHANGED 800x600\nDISPLAY-UNBOUND\n'
+                                                                          'DISPLAY-BOUND\nREADY\n'),
+                      host, 2, False, dict(quit, before=note, after=after, signal={}, unbound_display=None,
+                                           display_changed=[dict(pmode, enabled=True), {'enabled': False}, dict(pmode, enabled=True)]))
+    for good in (good_display, good_console, good_off, good_4k, good_virtio, good_resize, good_rebind):
         assert not CASES[good.case].judge(good), (good.case, CASES[good.case].judge(good))
     ctl = lambda r, **kw: dataclasses.replace(r, control=dict(r.control, **kw))
     swap = lambda r, old, new: dataclasses.replace(r, serial=r.serial.replace(old, new, 1))
@@ -666,11 +938,47 @@ def self_check_judges() -> int:
         'off: snapshot answered': ctl(good_off, snapshot={'width': 1, 'height': 1, 'png': ''}),
         'off: -32004': ctl(good_off, framebuffer={'code': -32004, 'data': None}),
         'off: display member': ctl(good_off, devices={'ps2': True, 'display': None}),
+        'off: set_display_size answered': ctl(good_off, set_display_size={}),
+        'bochs: resizable': ctl(good_display, resizable=True),
+        'bochs: set_display_size taken': ctl(good_display, set_display_size={}),
+        'virtio: pixels': ctl(good_virtio, present=dict(note, fb_mismatch=[3, []])),
+        'virtio: offset': ctl(good_virtio, present=dict(note, framebuffer=dict(note['framebuffer'], offset=0))),
+        'virtio: not present': ctl(good_virtio, present=dict(note, framebuffer={k: v for k, v in note['framebuffer'].items() if k != 'kind'})),
+        'virtio: magic': ctl(good_virtio, present=dict(note, header=dict(header, magic=0))),
+        'virtio: big-endian': ctl(good_virtio, present=dict(note, header=dict(header, format=1))),
+        'virtio: torn': ctl(good_virtio, present=dict(note, header=dict(header, seq=41))),
+        'virtio: disabled': ctl(good_virtio, present=dict(note, header=dict(header, enabled=0))),
+        'virtio: cursor hidden': ctl(good_virtio, present=dict(note, header=dict(header, visible=0))),
+        'virtio: cursor hot spot': ctl(good_virtio, present=dict(note, header=dict(header, hot_x=0))),
+        'virtio: cursor at the hot spot': ctl(good_virtio, present=dict(note, header=dict(header, x=104, y=55))),
+        'virtio: cursor image': ctl(good_virtio, present=dict(note, header=dict(header, image_mismatch=2048))),
+        'virtio: no cursor line': swap(good_virtio, 'KMS-CURSOR x=100 y=50 hot=4,5\n', ''),
+        'virtio: snapshot': ctl(good_virtio, snapshot_mismatch=[1, []]),
+        'virtio: not resizable': ctl(good_virtio, resizable=False),
+        'virtio: status without kind': ctl(good_virtio, status_display=dict(pmode, kind=None)),
+        'virtio: no display_changed': ctl(good_virtio, display_changed=[]),
+        'virtio: busy while idle': ctl(good_virtio, idle_seq=[40, 42]),
+        'virtio: resized': swap(good_virtio, 'READY\n', 'READY\nKMS-RESIZED 1024x768\n'),
+        'resize: not followed': swap(good_resize, 'KMS-RESIZED 1600x900\n', ''),
+        'resize: refused': ctl(good_resize, sizes=dict(good_resize.control['sizes'], **{'1600x900': limits})),
+        'resize: limits taken': ctl(good_resize, sizes=dict(good_resize.control['sizes'], **{'1921x900': {}})),
+        'resize: limits other': ctl(good_resize, sizes=dict(good_resize.control['sizes'], **{'63x900': dict(limits, data={})})),
+        'resize: same size resized': swap(good_resize, 'KMS-RESIZED 1024x768\n', 'KMS-RESIZED 1600x900\nKMS-RESIZED 1024x768\n'),
+        'resize: snapshot size': ctl(good_resize, snapshot_1600x900=[640, 480, 0]),
+        'resize: snapshot pixels': ctl(good_resize, snapshot_1024x768=[1024, 768, 9]),
+        'resize: no display_changed': ctl(good_resize, display_changed=good_resize.control['display_changed'][:2]),
+        'rebind: never disabled': ctl(good_rebind, display_changed=[dict(pmode, enabled=True)]),
+        'rebind: still shown': ctl(good_rebind, unbound_display=pmode),
+        'rebind: not back': ctl(good_rebind, after=dict(note, fb_mismatch=[640 * 480, []])),
+        'rebind: seq back': ctl(good_rebind, after=dict(note, header=dict(header, seq=2))),
+        'rebind: no unbind': swap(good_rebind, 'DISPLAY-UNBOUND\n', ''),
     }
     for what, r in bad.items(): assert CASES[r.case].judge(r), f'{what}: passed'
     expect = {'snapshot mismatch': 'snapshot_matches_guest_pattern', 'offset under 16 rows': 'at least 16 rows',
               '4k: BAR0 low': 'the bochs driver at BAR0', '4k: region off': 'mapped report',
-              'no display_changed': 'no display_changed', 'uniform console': 'shows no text'}
+              'no display_changed': 'no display_changed', 'uniform console': 'shows no text',
+              'virtio: busy while idle': 'seq moved', 'resize: same size resized': 'other than twice',
+              'rebind: still shown': 'expected null'}
     for what, words in expect.items():
         assert any(words in e for e in CASES[bad[what].case].judge(bad[what])), (what, CASES[bad[what].case].judge(bad[what]))
     return len(bad)

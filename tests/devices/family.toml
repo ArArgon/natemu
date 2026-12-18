@@ -40,7 +40,7 @@ covers = ["crates/host/src/pvpanic.rs", "crates/host/src/boot/smbios.rs", "crate
           "crates/host/src/devices.rs", "crates/host/src/irq.rs", "crates/host/src/execution.rs", "crates/host/src/boot/**",
           "tests/devices/**", "tests/lib/**", "testkit/control_client.py", "testkit/inputs.py",
           "crates/host/src/pci/**", "crates/host/src/virtio/pci.rs", "crates/host/src/virtio/console.rs",
-          "crates/host/src/virtio/model.rs", "crates/host/src/virtio/mod.rs", "crates/host/src/virtio/input.rs",
+          "crates/host/src/virtio/model.rs", "crates/host/src/virtio/mod.rs", "crates/host/src/virtio/input.rs", "crates/host/src/shared.rs",
           "crates/host/src/control/**", "crates/host/src/display/**"]
 
 [[suite]]
@@ -203,6 +203,26 @@ launch = { display = { device = "bochs", vram_mib = 256, width = 3840, height = 
 [suite.cases."display-off"]
 argv = ["tests/devices/run_display.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
         "--inputs", "{raw}/devices-display/display", "--out", "{out}", "--case", "display-off", "--vcpus", "1"]
+
+# virtio-gpu 2D (run_display.py's docstring): kms_pattern's 640 x 480 pattern through virtio_gpu, read from the
+# present object (framebuffer and snapshot, {out}/virtio-gpu.png) with its header, the cursor and an idle seq; quit.
+[suite.cases."virtio-gpu"]
+argv = ["tests/devices/run_display.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
+        "--inputs", "{raw}/devices-display/display", "--out", "{out}", "--case", "virtio-gpu", "--vcpus", "1"]
+launch = { display = { device = "virtio-gpu" } }
+smoke = true
+
+# set_display_size 1600 x 900 and 1024 x 768 under max 1920 x 1080: the guest follows each, the limits refuse; quit.
+[suite.cases."virtio-gpu-resize"]
+argv = ["tests/devices/run_display.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
+        "--inputs", "{raw}/devices-display/display", "--out", "{out}", "--case", "virtio-gpu-resize", "--vcpus", "1"]
+launch = { display = { device = "virtio-gpu", max_width = 1920, max_height = 1080 } }
+
+# virtio_gpu unbound (a device reset: the display goes disabled) and bound again: the pattern returns; quit.
+[suite.cases."virtio-gpu-rebind"]
+argv = ["tests/devices/run_display.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
+        "--inputs", "{raw}/devices-display/display", "--out", "{out}", "--case", "virtio-gpu-rebind", "--vcpus", "1"]
+launch = { display = { device = "virtio-gpu" } }
 
 # run_display.py's self-check: the init's shell syntax, kms_pattern.c's geometry and pattern, the pixel comparisons'
 # and the judges' negative controls; no VM (and no display input).

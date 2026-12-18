@@ -289,6 +289,18 @@ timeout = 420
 [suite.cases."fw-shell-natemu-4k-256".launch]
 display = { device = "bochs", vram_mib = 256, width = 3840, height = 2160 }
 
+# The same with the virtio-gpu display (docs/superpowers/specs/2026-12-18-virtio-gpu-2d-design.md): OVMF's QemuVideoDxe
+# drives the VGA-compatible virtio function (1AF4:1050, class 030000H) through its Bochs registers in BAR2 and its
+# fallback framebuffer in BAR0 (Virtio10Dxe leaves it alone), so the shell shows on the display as with Bochs.
+[suite.cases."fw-shell-natemu-virtio-gpu"]
+argv = ["tests/boot/run_fw_shell.py", "--natemu", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}",
+        "--end", "poweroff"]
+needs = { cores = 1, perf = true }
+timeout = 420
+
+[suite.cases."fw-shell-natemu-virtio-gpu".launch]
+display = { device = "virtio-gpu" }
+
 # The same with 2 GiB: low RAM ends at 2 GiB, so the firmware's PCI window starts at 80000000H instead of C0000000H
 # (plan P5, unknown U4): the display's mapped framebuffer and the shell work there too. Then the shell's `reset` (the
 # firmware's reset through CF9H): natemu starts the machine again in the same process (a UEFI boot's default,

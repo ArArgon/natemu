@@ -28,7 +28,7 @@ Pass:
   root-bridge dump's `MemAbove4G:` line name it, and every 64-bit BAR the resource map places (`Type = Mem64`/`PMem64`
   lines with a `Base`) lies inside it; with `--high-bar` some function's BAR is one of them (the mapped test function's)
   and natemu's `natemu: mapped` report shows a region enabled at its base;
-- the display's BAR0 (the function PciBus discovers as `VID = 0x1234, DID = 0x1111`), where the resource map places
+- the display's BAR0 (the function PciBus discovers as `VID = 0x1234, DID = 0x1111`, or `0x1AF4, 0x1050` for virtio-gpu), where the resource map places
   it, decodes: natemu's
   `natemu: mapped` report shows its region enabled at that base (a firmware boot keeps a 32-bit BAR0 at any size,
   crates/host/src/display/bochs.rs `requests`);
@@ -101,9 +101,10 @@ PCI64 = re.compile(r'AddressWidthInitialization: Pci64Base=0x([0-9A-Fa-f]+) Pci6
 # A resource map line with a base: the aperture's (`Type =  Mem64; Base = 0x...`) or a BAR's (`Base = 0x...; ...; Owner =
 # PCI [bus|dev|fn:offset]; Type = PMem64`).
 MEM64_BASE = re.compile(r'Type = +P?Mem64; Base = (0x[0-9A-Fa-f]+)|Base = (0x[0-9A-Fa-f]+);.*Type = +P?Mem64')
-# The display by its identity (QEMU's bochs-display, crates/host/src/display/bochs.rs), wherever placement put it: PciBus's
-# discovery line names its slot, whose BAR0 (offset 10H) is the framebuffer.
-DISPLAY = re.compile(r'Discovered PCI @ \[([0-9A-Fa-f]{2}\|[0-9A-Fa-f]{2}\|[0-9A-Fa-f]{2})\] +\[VID = 0x1234, DID = 0x1111\]')
+# The display by its identity (QEMU's bochs-display 1234:1111, crates/host/src/display/bochs.rs, or the virtio-gpu
+# display 1AF4:1050, crates/host/src/display/mod.rs), wherever placement put it: PciBus's discovery line names its slot,
+# whose BAR0 (offset 10H) is the framebuffer.
+DISPLAY = re.compile(r'Discovered PCI @ \[([0-9A-Fa-f]{2}\|[0-9A-Fa-f]{2}\|[0-9A-Fa-f]{2})\] +\[VID = 0x(?:1234, DID = 0x1111|1[Aa][Ff]4, DID = 0x1050)\]')
 BAR_BASE = re.compile(r'Base = (0x[0-9A-Fa-f]+);.*Owner = PCI \[')
 MAPPED = re.compile(r'^natemu: mapped (\{.*\})$', re.M)
 
@@ -146,7 +147,7 @@ def check_window64(debug: str, window: tuple, high_bar: bool, stderr: str) -> li
         d.append(f'natemu\'s mapped report {regions!r}: no region enabled at the 64-bit BAR {high[-1]:#x}')
     slots = set(DISPLAY.findall(debug))
     owner = f'Owner = PCI [{next(iter(slots))}:10]' if len(slots) == 1 else None
-    if not owner: d.append(f'the debug log does not name one display function (PCI 1234:1111): {sorted(slots)}')
+    if not owner: d.append(f'the debug log does not name one display function (PCI 1234:1111 or 1AF4:1050): {sorted(slots)}')
     display = [int(m.group(1), 16) for l in debug.splitlines() if owner and owner in l and (m := BAR_BASE.search(l))]
     if owner and not display: d.append(f'the resource map does not place the display\'s BAR0 ({owner})')
     if display and not enabled(display[-1]):

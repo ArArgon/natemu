@@ -117,7 +117,7 @@ pub mod field {
     pub const CURSOR_HOT_Y: u64 = 152;
     pub const MAX_WIDTH: u64 = 160;
     pub const MAX_HEIGHT: u64 = 168;
-    /// The 64 x 64 cursor image, B, G, R, A in memory (alpha as the guest wrote it; 255 for a format without alpha).
+    /// The 64 x 64 cursor image, B, G, R, A in memory (alpha as the guest wrote it, in an X format as well).
     pub const CURSOR_IMAGE: u64 = 4096;
 }
 pub const VERSION: u32 = 1;
@@ -689,11 +689,11 @@ impl VirtioGpu {
                 for row in 0..h as usize {
                     for col in 0..w as usize {
                         let p = &rows[(row * w as usize + col) * 4..][..4];
+                        // The fourth byte is alpha even in an X format: Linux's virtio_gpu makes every dumb buffer,
+                        // its cursor's too, B8G8R8X8 and puts ARGB8888 pixels in it (QEMU keeps the byte as well).
                         let bgra = match r.format {
-                            format::B8G8R8A8 => [p[0], p[1], p[2], p[3]],
-                            format::B8G8R8X8 => [p[0], p[1], p[2], 0xff],
-                            format::A8R8G8B8 => [p[3], p[2], p[1], p[0]],
-                            _ => [p[3], p[2], p[1], 0xff],
+                            format::B8G8R8A8 | format::B8G8R8X8 => [p[0], p[1], p[2], p[3]],
+                            _ => [p[3], p[2], p[1], p[0]],
                         };
                         image[(row * CURSOR as usize + col) * 4..][..4].copy_from_slice(&bgra);
                     }
@@ -1224,6 +1224,17 @@ mod tests {
         assert_eq!(r.word(field::CURSOR_VISIBLE), 0);
         assert_eq!(u32_at(&r.raw(CURSORQ, &cur(cmd::UPDATE_CURSOR, 0, 0, 77, 0, 0)), 0), cmd::ERR_INVALID_RESOURCE_ID);
         assert_eq!(r.gpu.stats.cursor_updates.load(Relaxed), 3);
+        // an X format keeps the fourth byte as alpha (Linux's cursor: ARGB8888 pixels in a B8G8R8X8 dumb buffer)
+        r.ok(cmd::RESOURCE_CREATE_2D, &[4, format::B8G8R8X8, 64, 64]);
+        let mut b = hdr(cmd::RESOURCE_ATTACH_BACKING, None);
+        words(&mut b, &[4, 1]);
+        b.extend((BASE + 16384).to_le_bytes());
+        b.extend(16384u32.to_le_bytes());
+        b.extend(0u32.to_le_bytes());
+        r.raw(CONTROLQ, &b);
+        r.ram.poke(BASE + 16384, &[1, 2, 3, 0x80].repeat(64 * 64));
+        r.raw(CURSORQ, &cur(cmd::UPDATE_CURSOR, 0, 0, 4, 0, 0));
+        assert_eq!(&px(&r, 2, 3)[..4], [1, 2, 3, 0x80]);
     }
 
     /// Field offsets are the documented ones, the common header is the helper's, and the object is readable through

@@ -5,6 +5,14 @@
  *   kms_pattern bench N    a BENCH_W x BENCH_H buffer and mode (the EDID's preferred), then copy full frames into
  *                          the mapped buffer until N bytes went, and the same into a buffer in guest RAM; print both
  *                          times (BENCH ...), then READY, and hold the mode (the pattern) as above
+ *   kms_pattern virtio     virtio-gpu (run_display.py's virtio-gpu cases): the pattern at WIDTH x HEIGHT in a buffer
+ *                          of exactly that size (offsets[0] 0: virtio_gpu transfers from the plane's pitch only), a
+ *                          64 x 64 ARGB cursor (cursor_px) at CURSOR_X, CURSOR_Y with hot spot CURSOR_HX, CURSOR_HY
+ *                          (KMS-CURSOR), READY; then every 200 ms re-probe the connector and, when its preferred mode
+ *                          changes size (from the EDID's at the start), show the pattern at the new preferred size
+ *                          (KMS-RESIZED WxH), until killed
+ *   kms_pattern virtio-once  as virtio, but at the first preferred size change print KMS-CHANGED WxH and exit (the
+ *                          rebind case's signal to unbind the driver)
  *
  * The buffer (pattern mode): a dumb buffer BUF_W x BUF_H (32 bpp, pitch BUF_W x 4 = 3200 bytes), mapped through the card
  * (DRM_IOCTL_MODE_MAP_DUMB: the buffer's own mapping, the BAR the guest writes natively, not fbdev's shadow); a
@@ -35,11 +43,20 @@
 #define FILL 0x00ff00ffu            /* magenta: outside the framebuffer */
 #define BENCH_W 1024                /* bench: the framebuffer is the whole buffer */
 #define BENCH_H 768
+#define CURSOR_X 100                /* virtio: the cursor's position and hot spot */
+#define CURSOR_Y 50
+#define CURSOR_HX 4
+#define CURSOR_HY 5
 
 /* The pattern: each channel a function of x and y, R and B different almost everywhere (so a swap shows). */
 static uint32_t pattern(uint32_t x, uint32_t y) {
     uint32_t r = (x * 3 + y) & 0xff, g = (y * 5 + (x >> 4)) & 0xff, b = (x ^ (y * 7)) & 0xff;
     return r << 16 | g << 8 | b;
+}
+
+/* The cursor's ARGB8888 pixel: alpha FFH on even columns, 80H on odd, the colour a function of x and y. */
+static uint32_t cursor_px(uint32_t x, uint32_t y) {
+    return (x & 1 ? 0x80u : 0xffu) << 24 | (x * 4) << 16 | (y * 4) << 8 | 0x5a;
 }
 
 static void die(const char *what) {
@@ -73,10 +90,83 @@ static uint64_t copy_frames(uint8_t *dst, uint32_t pitch, uint32_t offset, const
     return now_ns() - start;
 }
 
+/* The first connected connector after a probe: its id and its modes (into `modes`, at most 256); the count. */
+static uint32_t probe(int fd, uint32_t connector, struct drm_mode_modeinfo *modes) {
+    struct drm_mode_get_connector conn = {.connector_id = connector};
+    if (ioc(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) < 0) die("GETCONNECTOR (probe)");
+    if (conn.count_modes > 256) { errno = E2BIG; die("modes"); }
+    uint32_t room = conn.count_modes;
+    conn.modes_ptr = (uintptr_t)modes;
+    conn.count_props = conn.count_encoders = 0;
+    if (ioc(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) < 0) die("GETCONNECTOR (probe modes)");
+    return conn.count_modes > room ? 0 : conn.count_modes;
+}
+
+/* virtio: a w x h dumb buffer holding the pattern (offsets[0] 0), its framebuffer, and the CRTC set to `mode`. */
+static void show(int fd, uint32_t crtc_id, uint32_t connector, struct drm_mode_modeinfo mode) {
+    uint32_t w = mode.hdisplay, h = mode.vdisplay;
+    struct drm_mode_create_dumb create = {.width = w, .height = h, .bpp = 32};
+    if (ioc(fd, DRM_IOCTL_MODE_CREATE_DUMB, &create) < 0) die("CREATE_DUMB (virtio)");
+    struct drm_mode_map_dumb map = {.handle = create.handle};
+    if (ioc(fd, DRM_IOCTL_MODE_MAP_DUMB, &map) < 0) die("MAP_DUMB (virtio)");
+    uint8_t *buf = mmap(NULL, create.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, map.offset);
+    if (buf == MAP_FAILED) die("mmap (virtio)");
+    for (uint32_t y = 0; y < h; y++) {
+        uint32_t *row = (uint32_t *)(buf + y * create.pitch);
+        for (uint32_t x = 0; x < w; x++) row[x] = pattern(x, y);
+    }
+    struct drm_mode_fb_cmd2 fb = {.width = w, .height = h, .pixel_format = DRM_FORMAT_XRGB8888};
+    fb.handles[0] = create.handle;
+    fb.pitches[0] = create.pitch;
+    if (ioc(fd, DRM_IOCTL_MODE_ADDFB2, &fb) < 0) die("ADDFB2 (virtio)");
+    struct drm_mode_crtc crtc = {.crtc_id = crtc_id, .fb_id = fb.fb_id, .set_connectors_ptr = (uintptr_t)&connector,
+                                 .count_connectors = 1, .mode = mode, .mode_valid = 1};
+    if (ioc(fd, DRM_IOCTL_MODE_SETCRTC, &crtc) < 0) die("SETCRTC (virtio)");
+    munmap(buf, create.size);
+}
+
+/* kms_pattern virtio [once] (the usage above). */
+static int virtio(int fd, uint32_t crtc_id, uint32_t connector, struct drm_mode_modeinfo mode, int once) {
+    static struct drm_mode_modeinfo modes[256];
+    show(fd, crtc_id, connector, mode);
+    uint32_t w = 0, h = 0;                  /* the preferred mode's size at the start */
+    for (uint32_t m = 0, n = probe(fd, connector, modes); m < n; m++)
+        if (modes[m].type & DRM_MODE_TYPE_PREFERRED) { w = modes[m].hdisplay, h = modes[m].vdisplay; break; }
+    if (!w) { errno = ENOENT; die("a preferred mode"); }
+    struct drm_mode_create_dumb create = {.width = 64, .height = 64, .bpp = 32};
+    if (ioc(fd, DRM_IOCTL_MODE_CREATE_DUMB, &create) < 0) die("CREATE_DUMB (cursor)");
+    struct drm_mode_map_dumb map = {.handle = create.handle};
+    if (ioc(fd, DRM_IOCTL_MODE_MAP_DUMB, &map) < 0) die("MAP_DUMB (cursor)");
+    uint8_t *img = mmap(NULL, create.size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, map.offset);
+    if (img == MAP_FAILED) die("mmap (cursor)");
+    for (uint32_t y = 0; y < 64; y++)
+        for (uint32_t x = 0; x < 64; x++) ((uint32_t *)(img + y * create.pitch))[x] = cursor_px(x, y);
+    struct drm_mode_cursor2 cursor = {.flags = DRM_MODE_CURSOR_BO | DRM_MODE_CURSOR_MOVE, .crtc_id = crtc_id,
+                                      .x = CURSOR_X, .y = CURSOR_Y, .width = 64, .height = 64, .handle = create.handle,
+                                      .hot_x = CURSOR_HX, .hot_y = CURSOR_HY};
+    if (ioc(fd, DRM_IOCTL_MODE_CURSOR2, &cursor) < 0) die("CURSOR2");
+    printf("KMS-CURSOR x=%d y=%d hot=%d,%d\n", CURSOR_X, CURSOR_Y, CURSOR_HX, CURSOR_HY);
+    printf("READY\n");
+    for (;;) {
+        usleep(200000);
+        uint32_t n = probe(fd, connector, modes);
+        for (uint32_t m = 0; m < n; m++) {
+            if (!(modes[m].type & DRM_MODE_TYPE_PREFERRED)) continue;
+            if (modes[m].hdisplay == w && modes[m].vdisplay == h) break;
+            w = modes[m].hdisplay, h = modes[m].vdisplay;
+            if (once) { printf("KMS-CHANGED %ux%u\n", w, h); return 0; }
+            show(fd, crtc_id, connector, modes[m]);
+            printf("KMS-RESIZED %ux%u\n", w, h);
+            break;
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     uint64_t bench = 0;
+    int virt = argc == 2 && strcmp(argv[1], "virtio") == 0 ? 1 : argc == 2 && strcmp(argv[1], "virtio-once") == 0 ? 2 : 0;
     if (argc == 3 && strcmp(argv[1], "bench") == 0) bench = strtoull(argv[2], NULL, 0);
-    if (argc != 1 && !bench) { fprintf(stderr, "usage: kms_pattern [bench BYTES]\n"); return 2; }
+    if (argc != 1 && !bench && !virt) { fprintf(stderr, "usage: kms_pattern [bench BYTES | virtio | virtio-once]\n"); return 2; }
     setvbuf(stdout, NULL, _IONBF, 0);
     /* The geometry: the framebuffer w x h, Y0 rows into a buffer bw x bh. */
     const uint32_t w = bench ? BENCH_W : WIDTH, h = bench ? BENCH_H : HEIGHT;
@@ -115,6 +205,7 @@ int main(int argc, char **argv) {
             if (modes[m].hdisplay == w && modes[m].vdisplay == h) { mode = modes[m]; found = 1; break; }
     }
     if (!found) { errno = ENOENT; die("a connected connector with the mode"); }
+    if (virt) return virtio(fd, crtcs[0], conn.connector_id, mode, virt == 2);
 
     /* The dumb buffer, its mapping and the pattern. */
     struct drm_mode_create_dumb create = {.width = bw, .height = bh, .bpp = 32};
