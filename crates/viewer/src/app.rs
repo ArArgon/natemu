@@ -1,5 +1,5 @@
 //! The window (macOS): see the crate root.
-use crate::{control, keys, picture};
+use crate::{audio, control, keys, picture};
 use control::{Connection, describe_error};
 use picture::{Framebuffer, Mode};
 use serde_json::{Value, json};
@@ -85,6 +85,12 @@ fn run(args: &Args) -> Result<Option<String>, String> {
     let what = |e: std::io::Error| format!("control socket {}: {e}", socket.display());
     let display = Connection::open(socket).map_err(what)?;
     let input = Connection::open(socket).map_err(what)?;
+    let sound = Connection::open(socket).map_err(what)?;
+    std::thread::spawn(move || {
+        if let Err(e) = play_audio(sound) {
+            eprintln!("natemu-viewer: audio: {e}; no sound");
+        }
+    });
 
     let event_loop = EventLoop::<Note>::with_user_event().build().map_err(|e| e.to_string())?;
     let picture = Arc::new(Mutex::new(Picture::default()));
@@ -174,6 +180,35 @@ fn follow_display(mut c: Connection, picture: &Mutex<Picture>, proxy: &EventLoop
         }
     }
     Err("natemu closed the connection".into())
+}
+
+/// The audio connection: `audio` once; with a sound card, its ring played through the Mac's default output until the
+/// connection ends (the VM stopped). The connection is read all along, as natemu expects of every client. Without a
+/// sound card (-32001) the viewer stays silent and says nothing.
+fn play_audio(mut c: Connection) -> Result<(), String> {
+    let io = |e: std::io::Error| e.to_string();
+    let id = c.request("audio", None).map_err(io)?;
+    let mut output = None;
+    while let Some(msg) = c.next().map_err(io)? {
+        if msg.get("id").and_then(Value::as_u64) != Some(id) {
+            continue;
+        }
+        if let Some(result) = msg.get("result") {
+            let fd = c.take_fd().ok_or("natemu answered `audio` without its descriptor")?;
+            let size = result.get("size").and_then(Value::as_u64).ok_or("`audio` answer without size")?;
+            let ring = audio::Mapped::map(&fd, size).map_err(|e| format!("mapping the ring: {e}"))?;
+            output = Some(audio::Output::start(ring)?);
+        } else if let Some(err) = msg.get("error") {
+            return match err.get("code").and_then(Value::as_i64) {
+                Some(-32001) => Ok(()),
+                _ => Err(describe_error(err)),
+            };
+        }
+    }
+    if let Some(o) = output {
+        eprintln!("natemu-viewer: audio: {} underruns while the guest played", o.underruns());
+    }
+    Ok(())
 }
 
 /// The most events one `send_input` carries (a line of them stays far below natemu's 1 MiB bound).

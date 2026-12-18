@@ -200,8 +200,8 @@ weeks for a first demonstration.
   M3 provides PS/2 for firmware and installer input; promote it if PS/2 is dropped.
 - **P3** Translation-glue and exit-cost work, and warm start through the persistent code
   cache, measured in this milestone's benchmark round.
-- **P3** Audio through an Intel-HDA-class device; shared folders. Both are testable on
-  Debian today and independent of the CPU work.
+- **P3** Shared folders: testable on Debian today and independent of the CPU work. (Audio is done: an HDA sound card,
+  [Sound](guide/configuration.md#sound).)
 - **First check:** confirm the Debian 13 guest kernel has 32-bit program support enabled
   and that its i386 multiarch toolchain packages exist; the earlier note did not verify
   either. The 4–8 week estimate covered flat segments only, so expect it to grow with
@@ -296,7 +296,6 @@ for any P2 or P3 item that slipped from M1–M3, and the owner can reorder what 
     2. **Step 2 — Promotion foundation (built, opt-in):** landed behind `debug.translation.promotion = "fexc"` (alongside `"slot"` and `"identical"` controls; default `"off"`, requires `debug.translation.tier0 = true`), covering sampled cross-vCPU selection (500 Hz shared sample bell, 16K 8-way sample table, 1024-slot claim table), synchronous `REQUEST_PROMOTE` via in-process `libfexc.dylib`, `SLOTTED` → `DETACHED` entry-slot handover for absolute and shared PIC entries, `Form::Local` direct-link bypass, and R4/R5 unified-store lifetime under the [five promotion constraints](design/translation.md#promotion-design-constraints) with zero disabled overhead (`off`).
     3. **Step 3 — Multiblock, async workers, and profile-guided optimization (single-page multiblock built, opt-in; rest future work):** Stage 1 hot-page promotion (`debug.translation.promotion = "hot-page"`) and Stage 2 single-page Variant C multiblock regions (`debug.translation.multiblock = true`, default `false`; findings in [multiblock-v2-findings-2026-12.md](work/multiblock-v2-findings-2026-12.md)) are built; cross-page regions, background worker compilation, internal-loop recovery maps, and PGO tuning remain future work if profiling warrants them.
   - **Non-regression bar & exit evidence:** Tier-0-off stays within measurement noise of `main` (aspirationally zero cost), and Tier-0 / promotion must not regress warm steady-state workloads. Measured on the Mac mini M4 with `desktop-kde-browser` (boot + Chromium/Firefox first launch), `speedometer-natemu`, and the 1-vCPU standard guest suite, alongside `Tier0Stats` coverage and `stop_index`. (Synchronous compilation is only ~1/5 of busy vCPU time on `desktop-kde-browser` and ~6% on `web-tooling`; shadow paging and inline check / L1i density are separate buckets.)
-- **P3** Audio (if not done in M2).
 - **P2** A 64-bit PCI memory window above RAM (backlog, owner November 24, 2026): today every memory BAR is placed in
   one 256 MiB window below 4 GiB, which caps the display's `vram_mib` at 64 (a 128 MiB BAR fills the window under the
   launch placement, `pci/place.rs`); a 4K desktop needs 128, and virtio-gpu's host-visible memory needs 64-bit BARs.

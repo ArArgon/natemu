@@ -34,6 +34,10 @@ cheaper to draw. `natemu-viewer --help` lists the options.
   window also lets go of the mouse and of every key the viewer held down, so nothing stays stuck in the guest. If the
   guest has no mouse driver (Debian's `psmouse` module not loaded), the mouse movement it never reads would hold up the
   keyboard behind it: the viewer notices after natemu's 5-second limit, lets the mouse go and says so.
+- **Sound:** with a sound card in the VM (`[audio] device = "hda"`, [Sound](configuration.md#sound)) the viewer plays
+  the guest's sound through the Mac's default output, about 40 ms behind the guest. When the VM stops it says how
+  many times the sound ran dry while the guest played (an underrun is a short gap you hear). Without a sound card it
+  stays silent.
 - **Closing the window** closes the viewer only; the VM keeps running. When the VM stops, the viewer closes and says
   why. It exits with status 0 then and when you close it, and 1 when it cannot go on (no such socket, a VM without a
   display, a lost connection).
@@ -53,6 +57,15 @@ connections are read all the time, since natemu disconnects a client that leaves
 request fails partway (the guest stopped reading input), natemu has dropped its remaining events, so the viewer sends
 that request's key and button releases again: a key let go meanwhile never stays down in the guest.
 
+A third connection asks for `audio` once and maps the ring of the guest's last frames read-only
+([control API](control-api.md#audio)); Core Audio's default output unit calls the viewer for frames, and the viewer
+copies them from the ring, keeping its own place 40 ms behind natemu's. natemu plays by the Mac's clock and the output
+by the sound hardware's, so the viewer speeds up or slows down by at most 0.2 % (interpolating between frames) to stay
+there. If the ring has fewer frames than asked, it plays what is there and then silence, counted as an underrun while
+the guest's stream runs, and starts again 40 ms behind once frames come. More than 250 ms behind (the Mac was busy),
+it jumps ahead; when the guest restarts its stream, it starts again without counting. The calls into Core Audio are a
+dozen written in the viewer itself, with no added crate.
+
 The guest's mouse is a PS/2 mouse, which reports movement, not positions, so the Mac pointer cannot simply be placed
 over the guest's: the viewer captures it instead and sends relative motion. How far the guest's pointer moves then
 depends on the guest's mouse acceleration.
@@ -65,7 +78,7 @@ It is built on [winit](https://github.com/rust-windowing/winit) (the window and 
 - Caps Lock (see above).
 - Absolute pointing (a tablet device in the guest), which would let the Mac pointer move straight into the guest
   without capture.
-- Clipboard, audio, a menu (snapshot, reset, quit the VM).
+- Clipboard, a menu (snapshot, reset, quit the VM).
 - virtio-gpu: with its 2D path the guest says what it changed and when, so the viewer neither looks nor redraws more
   than that; with 3D the picture is a
   GPU surface shared through Metal, which the viewer would add beside today's shared-memory path.
