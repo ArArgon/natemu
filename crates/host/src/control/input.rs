@@ -1,5 +1,5 @@
-//! Input events to the 8042's PS/2 keyboard and mouse (`docs/restructure/control-api-plan.md`, Translation to PS/2),
-//! delivered without loss.
+//! Input events to the 8042's PS/2 keyboard and mouse (`docs/restructure/control-api-plan.md`, Translation to PS/2)
+//! and to the virtio tablet (`docs/superpowers/specs/2026-12-18-virtio-tablet-design.md`), delivered without loss.
 //!
 //! **Translation.** A key is its set 2 make code ([`KeyCode::set2`], Microsoft's "USB HID to PS/2 Scan Code
 //! Translation Table") and its break, F0 before the make's last byte (`Pause` has none). A pointer motion is split into
@@ -22,6 +22,15 @@
 //! whose make was not delivered is undone (the guest never saw it), a release is kept and its break stays owed, sent
 //! once the guest reads again (the thread retries while nothing else is queued). So no key is left down in the guest
 //! that no client holds, and a client's leaving ([`Input::release`]) sends only the transitions its leaving causes.
+//!
+//! **Tablet.** A third thread (`control-tablet`) delivers reports through [`TabletInput::wait_report`], each a whole
+//! virtio-input report ending with SYN_REPORT. Positions are latest-wins: a `pointer_position` sets the one pending
+//! position and returns at once; the thread sends it when nothing older is owed, so positions never wait and never
+//! stall. Buttons and the wheel follow each client's last pointer event: after a position the tablet took they go to
+//! the tablet, each report carrying that client's position (ABS_X/ABS_Y first, as the click is where the client put the
+//! pointer), after a `pointer_motion` to the PS/2 mouse. Held buttons are kept per device ([`Held::button`]); a
+//! release lets go on both. The tablet's change counter is its incarnation: a driver restart (a new count) forgets what
+//! the tablet held and was sent, and every client's route goes back to PS/2 until its next position.
 use super::protocol::{Error, ErrorCode, InputEvent, KeyCode, MouseButton};
 use crate::ps2::{Ps2Input, LEFT, MIDDLE, RIGHT};
 use crate::virtio::TabletInput;

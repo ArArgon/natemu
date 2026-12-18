@@ -90,7 +90,7 @@ answered with
 
 ### `send_input`
 
-Sends keyboard and mouse events to the guest's PS/2 keyboard and mouse, in order.
+Sends keyboard and mouse events to the guest's PS/2 keyboard and mouse, and pointer positions to its tablet, in order.
 
 ```json
 {"jsonrpc":"2.0","id":3,"method":"send_input","params":{"events":[{"type":"key","code":"KeyA","pressed":true},{"type":"key","code":"KeyA","pressed":false}]}}
@@ -98,8 +98,10 @@ Sends keyboard and mouse events to the guest's PS/2 keyboard and mouse, in order
 
 Result: `{}`, once every event is in the keyboard controller, ready for the guest to read. An empty `events` list is
 allowed and answered `{}` at once. The events are described under [Input events](#input-events). Errors: -32602 for
-an unknown event or key, a missing field, or a motion beyond the limit; -32001 when the VM has no PS/2 devices
-(`machine.ps2 = false`); -32003 when the guest stopped reading; -32002 when the run is stopping.
+an unknown event or key, a missing field, a motion beyond the limit, or a position outside 0 to 1; -32001 when the
+VM has no PS/2 devices (`machine.ps2 = false`, `data` `{"device": "ps2"}`), or for a `pointer_position` when the
+guest's tablet driver does not run (`{"device": "tablet"}`); -32003 when the guest stopped reading; -32002 when the run
+is stopping.
 
 ### `quit`
 
@@ -120,6 +122,8 @@ No parameters. Result:
 - `vcpus`: the number of processors the VM has.
 - `uptime_ms`: milliseconds since the socket was made.
 - `devices.ps2`: whether the VM has the PS/2 keyboard and mouse that `send_input` needs.
+- `devices.tablet`: only when the VM has a tablet ([`machine.tablet`](configuration.md)): whether the guest's tablet
+  driver runs, so `pointer_position` is taken. A VM without a tablet has no `tablet` member.
 - `devices.display`: only when the VM has a display: `null` while the guest shows no picture, else the mode, as
   [`framebuffer`](#framebuffer) reports it without `size`
   (`{"width":1024,"height":768,"stride":4096,"offset":0,"format":"x8r8g8b8"}`). A VM without a display has no
@@ -180,6 +184,7 @@ screen: a positive `dy` is downward, for the pointer and for the wheel.
 | --- | --- | --- |
 | `key` | `code` (a key name, below), `pressed` (true: down, false: up) | `{"type":"key","code":"ShiftLeft","pressed":true}` |
 | `pointer_motion` | `dx`, `dy`: integers, how far to move right and down | `{"type":"pointer_motion","dx":10,"dy":-3}` |
+| `pointer_position` | `x`, `y`: numbers from 0 to 1, where on the screen (0, 0 its top left) | `{"type":"pointer_position","x":0.5,"y":0.25}` |
 | `button` | `button`: `"left"`, `"right"` or `"middle"`; `pressed` | `{"type":"button","button":"left","pressed":true}` |
 | `scroll` | `dy`: integer, wheel steps; positive scrolls down (the content moves up) | `{"type":"scroll","dy":1}` |
 
@@ -194,6 +199,21 @@ Each `dx` and `dy` of a `pointer_motion`, and each `dy` of a `scroll`, may be at
 A larger one makes the whole request fail with -32602, whose `data` names the field (for example
 `events[1].dx: at most 65535 in magnitude`), and none of its events is applied: natemu checks the whole list before it
 sends anything.
+
+`pointer_position` goes to the tablet ([`machine.tablet`](configuration.md)), a virtio input device that reports
+positions: the guest's pointer goes where the position says, whatever its acceleration, with no capture of the Mac
+pointer. `x` and `y` are fractions of the guest's screen; natemu turns them into the tablet's units (0 to 32767,
+`floor(x * 32768)`, so 1 is the last unit). Positions are never queued behind one another: only the latest one not yet
+taken by the guest is kept, so a client streaming every mouse movement never waits, and a position is answered `{}`
+at once. It is taken only while the guest's driver runs (Linux `virtio_input`, Windows `vioinput` from the virtio-win
+drivers); otherwise it is -32001 naming the tablet, and the client goes on with `pointer_motion`. One quirk seen in
+Windows: a position of exactly (0, 0) does not move its pointer; any other does.
+
+Buttons and the wheel go where the client's last pointer event went: after a `pointer_position` the guest took, to
+the tablet (each of its reports carries that client's position, so a click lands where the client last put the
+pointer); after a `pointer_motion`, or before any pointer event, to the PS/2 mouse. When the guest's tablet driver
+stops or restarts, every client is back on the PS/2 mouse until its next position. A tablet report that the guest does
+not take for 5 seconds fails the `send_input` with -32003, as for the PS/2 mouse; a position alone never does.
 
 The wheel works once the guest has switched the mouse to its wheel mode (Linux does so when it finds the mouse).
 Before that, a `scroll` is accepted and has no effect.
@@ -228,7 +248,8 @@ over all of them:
 - A key is down in the guest while at least one client holds it. Each client either holds a key or not: a client that
   presses a key it already holds changes nothing, and one release from that client lets go of it. The guest sees the
   press when the first client takes the key and the release when the last one lets go.
-- A mouse button is down while any client holds it.
+- A mouse button is down while any client holds it, counted per device: a button pressed on the tablet is released on
+  the tablet, one pressed on the PS/2 mouse on the PS/2 mouse (a client's release lets go of its button on both).
 - When a client disconnects, for any reason, everything it held is let go: the guest sees the releases of the keys
   and buttons nobody else holds. A client that crashes never leaves a key stuck, and never releases what another
   client holds.
@@ -291,6 +312,18 @@ mode as it is then, so the last notification always gives the current state. A g
 therefore costs a client at most 20 lines a second. Only changes after a client connected are announced; ask
 `query_status` for the state when you connect.
 
+## The `tablet_changed` notification
+
+With a tablet, every connected client is told when the guest's tablet driver starts or stops (it loads, is unbound,
+the guest resets):
+
+```json
+{"jsonrpc":"2.0","method":"tablet_changed","params":{"live":true}}
+```
+
+`live` is what `query_status` reports as `devices.tablet`. At most one is sent every 50 ms, always ending with the
+current state; only changes after a client connected are announced, so ask `query_status` when you connect.
+
 ## Errors
 
 | Code | Meaning |
@@ -299,7 +332,7 @@ therefore costs a client at most 20 lines a second. Only changes after a client 
 | -32600 | Invalid request: not a request object, `jsonrpc` not `"2.0"`, `method` not a string, `params` neither object nor array, an id that is not a number, string or null, an unknown member, an empty batch |
 | -32601 | Method not found |
 | -32602 | Invalid params: wrong or missing parameters, an unknown event type or key name, a motion beyond 65535; `data` says what |
-| -32001 | The device the request needs is absent: `data` is `{"device": "ps2"}`, `{"device": "power_button"}` or `{"device": "display"}` |
+| -32001 | The device the request needs is absent: `data` is `{"device": "ps2"}`, `{"device": "tablet"}`, `{"device": "power_button"}` or `{"device": "display"}` |
 | -32002 | The run is stopping: the request was not carried out |
 | -32003 | The guest took no input for 5 seconds; the events not yet delivered were dropped |
 | -32004 | The display shows no picture: the guest has not turned it on (`snapshot`, `framebuffer`) |
@@ -324,7 +357,8 @@ An error's `message` is a short English phrase; programs should look at `code`.
 This is protocol 1, reported by `query_status`. Names on the wire do not change: renaming a method, a field, an event
 type or a key name would be a new protocol version. New methods, new event types, new key names, new members in a
 result and new notifications may be added within protocol 1, so a client should ignore members and notifications it
-does not know. The display's methods, error codes and notification were added this way.
+does not know. The display's methods, error codes and notification, and the tablet's event, status member and
+notification were added this way.
 
 ## Examples
 

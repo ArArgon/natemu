@@ -1,5 +1,7 @@
 # virtio tablet: build plan (December 18, 2026)
 
+Status: done (see [Outcome](#outcome)).
+
 Builds [the virtio tablet design](../specs/2026-12-18-virtio-tablet-design.md) on branch `dd-tablet-gpu`. Machine: the
 M2 Max (builds, unit tests, framework runs); the Windows proof is an experiment on the same Mac.
 
@@ -36,3 +38,39 @@ M2 Max (builds, unit tests, framework runs); the Windows proof is an experiment 
 A virtio keyboard, multitouch, pens, horizontal wheel, side buttons, several screens, an MMIO tablet, a host-drawn
 guest cursor (the design's non-goals); the gate (pooled by the orchestrator); a Windows regression case (its image is
 not framework-built).
+
+## Outcome
+
+All six steps are built. Runs on the M2 Max through `tools/natemu-test`: devices `control-tablet`, `control-tablet[2]`,
+`control-tablet-unbind`, `control-status` (which now covers the absent tablet) and `control-selfcheck` (71 negative
+judge controls) pass; the unit suites (`rust`, `rust-viewer`) pass. The gate is the orchestrator's.
+
+Deviations from the design:
+- Positions in `control-tablet` go (0.5, 0.25), (0, 0), (1, 1): Linux's input core drops an axis value equal to the
+  one it holds (0 at the start), so (0, 0) first reports nothing; likewise the ABS values a button report repeats are
+  not seen in evdev. A position and a click sent in one `send_input` may share one report (latest wins), so the routing
+  check sends them as two steps.
+- The absent-tablet case is folded into `control-status` (a `pointer_position` there is -32001 naming the tablet, and
+  `query_status` lists no tablet) rather than a VM case of its own.
+- The unbind case's power button tells the guest when to bind again; the new input device may reuse the old eventN.
+- A `send_input` without PS/2 refuses key and motion events up front (-32001 ps2); buttons routed to an absent PS/2
+  give the same.
+- The Windows proof ran from `natemu-run/tablet-proof/`, as the orchestrator named, not the design's `vms/tablet-proof/`.
+- The KDE by-eye check of the viewer was not run.
+
+Windows proof (an experiment, December 18, 2026, M2 Max): the owner's Windows 10 IoT Enterprise LTSC 2021 disk as the
+base of a qcow2 overlay (the base never written), 8 vCPUs, `machine.tablet = true`, Bochs display 1024 x 768, the
+natemu binary the framework built from this branch. `vioinput` was already installed on that disk, so no `pnputil
+/add-driver` was needed: `pnputil /enum-devices` lists `PCI\VEN_1AF4&DEV_1052...` as "VirtIO Input Driver", Started,
+and a "HID-compliant mouse" beside the "PS/2 Compatible Mouse". `query_status` said `tablet: false` from the start
+(firmware, boot) and `true` about 12 seconds into the watch, with one `tablet_changed` `live: true`. Positions (0.25,
+0.25), (0.75, 0.75), (1, 0), (0, 1), (1, 1), (0.5, 0.5), (0, 0.5), (0.5, 0) and (0.001, 0.001) put the pointer's tip at
+the expected pixel in snapshots (for example (0.25, 0.25) at 256, 192). A position of exactly (0, 0) did not move the
+pointer (twice, from two places); (0.001, 0.001) did, so the corner is reachable. A right click after a tablet position
+and a `pointer_motion` opened the desktop menu where the PS/2 motion had left the pointer (not back at the tablet's
+position); a right click after a position opened it at the position; a wheel of `dy -5` scrolled a command prompt up
+15 lines. A driver restart (`pnputil /restart-device`) needs an elevated prompt and was not tried; the Linux unbind
+case covers restarts. The VM was stopped, the lock removed and the folder deleted.
+
+Left open: the (0, 0) quirk in Windows (a guest-side behaviour; whether QEMU's tablet shows it too is not checked);
+the viewer's absolute mode is unit-tested only (no by-eye run).
