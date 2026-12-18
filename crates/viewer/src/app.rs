@@ -1,7 +1,7 @@
 //! The window (macOS): see the crate root.
 use crate::{audio, control, keys, picture};
 use control::{Connection, describe_error};
-use picture::{Framebuffer, Mode};
+use picture::{Framebuffer, Header, Mode};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::num::NonZeroU32;
@@ -15,13 +15,17 @@ use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::PhysicalKey;
-use winit::window::{CursorGrabMode, Window, WindowId};
+use winit::window::{CursorGrabMode, CustomCursor, Window, WindowId};
 
 const FRAME: Duration = Duration::from_micros(16_667);
 /// How often the picture is checked once nothing changed and no input went out for [`QUIET_AFTER`]: looking costs a read
 /// of the whole picture (the Bochs display does not say when the guest drew), so a still screen is looked at less.
 const QUIET_FRAME: Duration = Duration::from_millis(50);
 const QUIET_AFTER: Duration = Duration::from_secs(1);
+/// How long after the last resize of the window its size goes to the guest (`set_display_size`).
+const RESIZE_DEBOUNCE: Duration = Duration::from_millis(150);
+/// The ids of `set_display_size` requests, on a handle of the display connection: far above `follow_display`'s own.
+const RESIZE_IDS: u64 = 1 << 40;
 /// The size of one `pointer_motion` or `scroll` field (docs/guide/control-api.md: at most 65535 in magnitude).
 const MAX_STEP: i64 = 65535;
 /// Trackpad scrolling: logical pixels per wheel step.
@@ -105,6 +109,8 @@ impl Handover {
 struct Picture {
     framebuffer: Option<Framebuffer>,
     mode: Option<Mode>,
+    /// The last mode shown from this framebuffer (which source it is: the present object or the fallback).
+    kind: Option<Mode>,
 }
 
 enum Note {
@@ -119,6 +125,8 @@ enum Note {
     Failed { code: i64, device: Option<String>, position: bool, mouse: bool },
     /// A `send_input` with a position was answered `{}`.
     PositionTaken,
+    /// The display takes the window's size (`display_resizable`, virtio-gpu).
+    Resizable(bool),
 }
 
 /// natemu-viewer: a window on a running natemu's display, with its keyboard and mouse.
@@ -162,6 +170,7 @@ fn run(args: &Args) -> Result<Option<String>, String> {
     let socket = &args.socket;
     let what = |e: std::io::Error| format!("control socket {}: {e}", socket.display());
     let display = Connection::open(socket).map_err(what)?;
+    let resize = display.try_clone().map_err(what)?.ids_from(RESIZE_IDS);
     let input = Connection::open(socket).map_err(what)?;
     let sound = Connection::open(socket).map_err(what)?;
     std::thread::spawn(move || {
@@ -188,7 +197,7 @@ fn run(args: &Args) -> Result<Option<String>, String> {
         }
     });
 
-    let mut app = App::new(picture, tx, args.scale);
+    let mut app = App::new(picture, tx, args.scale, resize);
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
     app.gone.transpose()
 }
@@ -209,6 +218,8 @@ fn follow_display(mut c: Connection, picture: &Mutex<Picture>, proxy: &EventLoop
         if msg.get("id").and_then(Value::as_u64) == Some(status) {
             let live = msg.pointer("/result/devices/tablet").and_then(Value::as_bool).unwrap_or(false);
             let _ = proxy.send_event(Note::Tablet(live));
+            let resizable = msg.pointer("/result/devices/display_resizable").and_then(Value::as_bool).unwrap_or(false);
+            let _ = proxy.send_event(Note::Resizable(resizable));
             continue;
         }
         if let Some(id) = msg.get("id") {
@@ -224,6 +235,7 @@ fn follow_display(mut c: Connection, picture: &Mutex<Picture>, proxy: &EventLoop
                 let mut p = picture.lock().unwrap();
                 p.framebuffer = Some(fb);
                 p.mode = mode;
+                p.kind = mode;
                 drop(p);
                 let _ = proxy.send_event(Note::Mode(mode));
             } else if let Some(err) = msg.get("error") {
@@ -248,7 +260,12 @@ fn follow_display(mut c: Connection, picture: &Mutex<Picture>, proxy: &EventLoop
                 let params = msg.get("params").cloned().unwrap_or(Value::Null);
                 let mode = Mode::parse(&params);
                 let mut p = picture.lock().unwrap();
-                if p.framebuffer.is_some() {
+                // Another picture source (the present object or the fallback) comes with another descriptor.
+                let other_kind = mode.zip(p.mode.or(p.kind)).is_some_and(|(new, old)| new.present != old.present);
+                if p.framebuffer.is_some() && !other_kind {
+                    if mode.is_some() {
+                        p.kind = mode;
+                    }
                     p.mode = mode;
                     drop(p);
                     let _ = proxy.send_event(Note::Mode(mode));
@@ -454,10 +471,21 @@ struct App {
     /// When the picture last changed or input last went out (the window then checks at full rate).
     active: Instant,
     gone: Option<Result<String, String>>,
+    /// The present object's last header used (its `seq` the last used sequence), and the cursor image of its shape.
+    header: Option<Header>,
+    cursor_image: Vec<u8>,
+    /// The Mac pointer made from the guest's cursor image, and the shape it shows.
+    mac_cursor: Option<(u64, CustomCursor)>,
+    /// The display takes the window's size: after the first mode the window keeps the user's size, and a resize goes to
+    /// the guest once [`RESIZE_DEBOUNCE`] passed since the last one.
+    resizable: bool,
+    sized: bool,
+    resize_at: Option<Instant>,
+    resize: Connection,
 }
 
 impl App {
-    fn new(picture: Arc<Mutex<Picture>>, input: Sender<Value>, scale: f64) -> App {
+    fn new(picture: Arc<Mutex<Picture>>, input: Sender<Value>, scale: f64, resize: Connection) -> App {
         App {
             picture,
             input,
@@ -479,6 +507,13 @@ impl App {
             drawn: None,
             active: Instant::now(),
             gone: None,
+            header: None,
+            cursor_image: Vec::new(),
+            mac_cursor: None,
+            resizable: false,
+            sized: false,
+            resize_at: None,
+            resize,
         }
     }
 
@@ -593,7 +628,8 @@ impl App {
         let size = window.inner_size();
         let Some((fx, fy, inside)) = picture::to_picture(p.x, p.y, mw, mh, size.width, size.height) else { return };
         if self.handover.mode == Pointer::Absolute {
-            self.show_cursor(!inside);
+            // Over the picture the guest's cursor shows: its image as the Mac pointer, or the guest draws its own.
+            self.show_cursor(!inside || self.mac_cursor.is_some());
         }
         if inside || force || !self.buttons.is_empty() {
             self.send(json!({"type": "pointer_position", "x": fx, "y": fy}));
@@ -643,7 +679,13 @@ impl App {
     /// Copies the guest's picture and, when it, its mode or the window's size changed since the last frame, draws and
     /// presents it. Presenting is most of the cost (Core Animation copies the whole image), so an unchanged picture
     /// costs only the copy and a comparison.
-    fn redraw(&mut self) {
+    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+        if self.picture.lock().unwrap().mode.is_some_and(|m| m.present) {
+            return self.redraw_present(event_loop);
+        }
+        if self.header.take().is_some() {
+            self.set_hardware_cursor(event_loop, None);
+        }
         let (Some(window), Some(surface)) = (self.window.as_ref(), self.surface.as_mut()) else { return };
         let size = window.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
@@ -670,6 +712,88 @@ impl App {
             self.active = Instant::now();
             self.drawn = Some(frame);
             std::mem::swap(&mut self.copy, &mut self.last);
+        }
+    }
+
+    /// A frame tick on the present object: nothing while `seq` stands still and the window kept its size; else copy
+    /// what the guest flushed into the kept picture, draw it, and apply the cursor rule.
+    fn redraw_present(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(window) = self.window.as_ref() else { return };
+        let size = window.inner_size();
+        let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
+        let mut p = self.picture.lock().unwrap();
+        let Some(fb) = p.framebuffer.as_ref() else { return };
+        let used = self.header;
+        if used.is_some_and(|u| u.seq == fb.seq()) && self.drawn.is_some_and(|d| (d.1, d.2) == (w, h)) {
+            return;
+        }
+        let shape = used.map_or(u64::MAX, |u| u.cursor.shape);
+        let Some(header) = fb.header(shape, &mut self.cursor_image) else { return };
+        let offset = p.mode.map_or(0, |m| m.offset);
+        // Off: the virtio picture is gone; display_changed brings the fallback's mode and descriptor.
+        let Some(mode) = header.mode(offset) else { return };
+        let kept = used.and_then(|u| u.mode(offset));
+        match header.area(used.map(|u| u.seq), kept.as_ref()).filter(|_| self.last.len() == (mode.width * mode.height) as usize) {
+            Some(rect) => fb.copy_rect(&mode, rect, &mut self.last),
+            None => fb.copy(&mode, &mut self.last),
+        }
+        // The header is the newer word on the mode: display_changed may still be on its way.
+        p.mode = Some(mode);
+        drop(p);
+        self.header = Some(header);
+        let cursor = header.cursor.visible.then_some(header.cursor);
+        if cursor.is_none_or(|c| self.mac_cursor.as_ref().is_none_or(|(s, _)| *s != c.shape)) {
+            self.set_hardware_cursor(event_loop, cursor);
+        }
+        let Some(surface) = self.surface.as_mut() else { return };
+        if surface.resize(w, h).is_err() {
+            return;
+        }
+        let Ok(mut buffer) = surface.buffer_mut() else { return };
+        picture::draw(&self.last, &mode, &mut buffer, w.get(), h.get());
+        if self.handover.mode == Pointer::Captured {
+            if let Some(c) = cursor {
+                picture::draw_cursor(&self.cursor_image, &c, &mode, &mut buffer, w.get(), h.get());
+            }
+        }
+        if buffer.present().is_ok() {
+            self.active = Instant::now();
+            self.drawn = Some((Some(mode), w, h));
+        }
+    }
+
+    /// The cursor rule for the guest's hardware cursor: in absolute mode its image (with its hot spot) is the Mac
+    /// pointer over the picture, so the pointer never lags; without one (`None`) the Mac pointer hides over the picture
+    /// and the guest draws its own. Captured, the picture carries it ([`picture::draw_cursor`]).
+    fn set_hardware_cursor(&mut self, event_loop: &ActiveEventLoop, cursor: Option<picture::Cursor>) {
+        self.mac_cursor = cursor.and_then(|c| {
+            let rgba: Vec<u8> = self.cursor_image.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+            let (hx, hy) = (c.hot_x.min(picture::CURSOR as u32 - 1) as u16, c.hot_y.min(picture::CURSOR as u32 - 1) as u16);
+            let source = CustomCursor::from_rgba(rgba, picture::CURSOR as u16, picture::CURSOR as u16, hx, hy).ok()?;
+            Some((c.shape, event_loop.create_custom_cursor(source)))
+        });
+        let Some(window) = self.window.clone() else { return };
+        match &self.mac_cursor {
+            Some((_, custom)) => window.set_cursor(custom.clone()),
+            None => window.set_cursor(winit::window::CursorIcon::Default),
+        }
+        if self.handover.mode == Pointer::Absolute {
+            if let Some(p) = self.cursor {
+                let inside = self.over_picture(p);
+                self.show_cursor(!inside || self.mac_cursor.is_some());
+            }
+        }
+    }
+
+    /// The window's size in guest pixels (its points over `--scale`), sent to the guest once the debounce passed.
+    fn send_size(&mut self) {
+        let Some(window) = &self.window else { return };
+        let size = window.inner_size().to_logical::<f64>(window.scale_factor());
+        let (max_w, max_h) = self.header.map_or((u32::MAX, u32::MAX), |h| h.max);
+        let width = ((size.width / self.scale).round() as u32).clamp(64, max_w.max(64));
+        let height = ((size.height / self.scale).round() as u32).clamp(64, max_h.max(64));
+        if let Err(e) = self.resize.request("set_display_size", Some(json!({"width": width, "height": height}))) {
+            eprintln!("natemu-viewer: set_display_size: {e}");
         }
     }
 }
@@ -704,8 +828,10 @@ impl ApplicationHandler<Note> for App {
                 let shown = mode.map(|m| (m.width, m.height));
                 if shown != self.shown {
                     self.shown = shown;
-                    if let (Some(w), Some((mw, mh))) = (&self.window, shown) {
+                    // Resizable: only the first mode sizes the window; then the window's size is the user's.
+                    if let (Some(w), Some((mw, mh)), false) = (&self.window, shown, self.resizable && self.sized) {
                         let _ = w.request_inner_size(LogicalSize::new(mw as f64 * self.scale, mh as f64 * self.scale));
+                        self.sized = true;
                     }
                     if let Some(w) = &self.window {
                         w.set_title(&self.title());
@@ -735,6 +861,7 @@ impl ApplicationHandler<Note> for App {
                 }
                 self.handed_over(before);
             }
+            Note::Resizable(on) => self.resizable = on,
             Note::PositionTaken => {
                 let before = self.handover.mode;
                 self.handover.position_taken(Instant::now());
@@ -750,7 +877,8 @@ impl ApplicationHandler<Note> for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::RedrawRequested => self.redraw(),
+            WindowEvent::RedrawRequested => self.redraw(event_loop),
+            WindowEvent::Resized(_) if self.resizable && self.sized => self.resize_at = Some(Instant::now() + RESIZE_DEBOUNCE),
             WindowEvent::Focused(false) => self.release_all(),
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => self.key(&event),
             WindowEvent::CursorMoved { position, .. } => self.pointer_at(position, false),
@@ -821,13 +949,18 @@ impl ApplicationHandler<Note> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        if self.resize_at.is_some_and(|t| now >= t) {
+            self.resize_at = None;
+            self.send_size();
+        }
         if now >= self.next_frame {
             if let Some(w) = &self.window {
                 w.request_redraw();
             }
             self.next_frame = now + if now.duration_since(self.active) > QUIET_AFTER { QUIET_FRAME } else { FRAME };
         }
-        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame));
+        let wake = self.resize_at.map_or(self.next_frame, |t| t.min(self.next_frame));
+        event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
     }
 }
 

@@ -30,6 +30,12 @@ impl Connection {
         Ok(Connection { stream: self.stream.try_clone()?, buf: Vec::new(), fds: VecDeque::new(), next_id: 1 })
     }
 
+    /// The same handle numbering its requests from `first`, so its answers cannot be taken for another handle's.
+    pub fn ids_from(mut self, first: u64) -> Connection {
+        self.next_id = first;
+        self
+    }
+
     /// Sends a request and returns its id.
     pub fn request(&mut self, method: &str, params: Option<Value>) -> io::Result<u64> {
         let id = self.next_id;
