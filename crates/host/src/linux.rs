@@ -1066,7 +1066,8 @@ impl Boot {
             if p.kind == Kind::Display {
                 let spec = self.display.expect("placed only with a display");
                 let vram = crate::pci::DeviceMemory::new(spec.vram_mib << 20)?;
-                let d = crate::display::Display::new(vram, (spec.width, spec.height));
+                // A firmware boot keeps a 32-bit BAR0 for OVMF's console (`bochs::requests`).
+                let d = crate::display::Display::new(vram, (spec.width, spec.height), bus_use != BusUse::Firmware);
                 bus.add(p.slot, 0, d.clone())?;
                 display = Some(d);
                 continue;

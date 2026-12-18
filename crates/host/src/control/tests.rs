@@ -616,7 +616,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 /// A display with a framebuffer of `mib` MiB.
 fn display(mib: u64) -> Arc<Display> {
-    Display::new(DeviceMemory::new(mib << 20).unwrap(), (1024, 768))
+    Display::new(DeviceMemory::new(mib << 20).unwrap(), (1024, 768), true)
 }
 fn dispi(d: &Display, index: usize, value: u16) {
     d.bar_access(0, 2, DISPI + 2 * index as u64, 2, Some(value.into()));

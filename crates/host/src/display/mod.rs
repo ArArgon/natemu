@@ -115,10 +115,11 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Display {
-    /// The function with `vram` as its framebuffer (BAR0) and an EDID whose preferred mode is `preferred` (width,
-    /// height); its BARs at 0 until the bus places them, no mode published.
-    pub fn new(vram: Arc<DeviceMemory>, preferred: (u32, u32)) -> Arc<Self> {
-        let requests = bochs::requests(vram.len());
+    /// The function with `vram` as its framebuffer (BAR0; a 64-bit BAR above 64 MiB when `bar0_64`, [`bochs::requests`])
+    /// and an EDID whose preferred mode is `preferred` (width, height); its BARs at 0 until the bus places them, no mode
+    /// published.
+    pub fn new(vram: Arc<DeviceMemory>, preferred: (u32, u32), bar0_64: bool) -> Arc<Self> {
+        let requests = bochs::requests(vram.len(), bar0_64);
         let config = bochs::configuration(&requests);
         let bars = Bars::new(&requests);
         bars.publish(&config);
@@ -305,7 +306,7 @@ mod tests {
     const MIB: u64 = 1 << 20;
 
     fn display(vram_mib: u64) -> Arc<Display> {
-        Display::new(DeviceMemory::new(vram_mib * MIB).unwrap(), (1024, 768))
+        Display::new(DeviceMemory::new(vram_mib * MIB).unwrap(), (1024, 768), true)
     }
     fn completed(a: Access) -> u64 {
         match a {
@@ -376,10 +377,27 @@ mod tests {
         }
         // the framebuffer is the one given
         let vram = DeviceMemory::new(4 * MIB).unwrap();
-        let d = Display::new(vram.clone(), (1024, 768));
+        let d = Display::new(vram.clone(), (1024, 768), true);
         assert!(Arc::ptr_eq(d.vram(), &vram));
         assert_eq!(d.bar_requests()[0], (0, BarKind::Mem32, 4 * MIB));
         assert_eq!(d.mode(), None, "nothing published at first");
+    }
+
+    /// BAR0 above 64 MiB: 64-bit prefetchable in a kernel boot (sizing reads 0CH in the low half, all-ones in the upper),
+    /// still 32-bit in a firmware boot (OVMF's console, `bochs::requests`); 64 MiB stays 32-bit in both.
+    #[test]
+    fn a_large_framebuffer_is_64_bit_in_a_kernel_boot_only() {
+        for (mib, bar0_64, kind) in [(128, true, BarKind::Mem64), (128, false, BarKind::Mem32), (64, true, BarKind::Mem32)] {
+            assert_eq!(bochs::requests(mib * MIB, bar0_64)[0], (0, kind, mib * MIB), "{mib} MiB, {bar0_64}");
+        }
+        let d = Display::new(DeviceMemory::new(128 * MIB).unwrap(), (1024, 768), true);
+        d.config_write(4, 0, &(!0u32).to_le_bytes());
+        d.config_write(5, 0, &(!0u32).to_le_bytes());
+        assert_eq!((d.config_read(4), d.config_read(5)), (0xf800_000c, !0), "128 MiB, 64-bit, prefetchable");
+        assert_eq!(d.bar_requests()[2 - 1].0, 2, "the registers stay BAR2 (Linux's bochs driver)");
+        let d = Display::new(DeviceMemory::new(128 * MIB).unwrap(), (1024, 768), false);
+        d.config_write(4, 0, &(!0u32).to_le_bytes());
+        assert_eq!(d.config_read(4), 0xf800_0008, "128 MiB, 32-bit, prefetchable");
     }
 
     #[test]
@@ -722,7 +740,7 @@ mod tests {
         };
         let with_display = |vram_mib: u64| {
             let mut r = others(31);
-            r.extend(bochs::requests(vram_mib * MIB).into_iter().map(|q| at(31, 0, q)));
+            r.extend(bochs::requests(vram_mib * MIB, true).into_iter().map(|q| at(31, 0, q)));
             place(&r, crate::pci::platform::Windows::kernel(0)).unwrap()
         };
         let bar = |placed: &[crate::pci::place::Placed], slot: u8, bar: u8| {

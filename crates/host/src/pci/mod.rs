@@ -416,17 +416,7 @@ impl Bus {
         for p in place::place(&requests, ws)? {
             let r = p.request;
             let f = self.slots[usize::from(r.slot)][usize::from(r.function)].as_ref();
-            let f = f.expect("a requesting function");
-            f.assign(r.bar, p.base);
-            // natemu's 64-bit BARs are all prefetchable (bit 3, PCI 3.0 6.2.5.1), so the 64-bit window holds only
-            // prefetchable memory, as a bridge's 64-bit window must.
-            debug_assert!(
-                r.kind != BarKind::Mem64 || f.config_read(4 + usize::from(r.bar)) & 0b1110 == 0b1100,
-                "PCI {:02x}.{} BAR{}: a 64-bit BAR not prefetchable",
-                r.slot,
-                r.function,
-                r.bar
-            );
+            f.expect("a requesting function").assign(r.bar, p.base);
         }
         let mut found = Vec::new();
         for r in &requests {

@@ -23,7 +23,13 @@ Pass:
 - the display shows it too: a `snapshot` through the control API (DIR/shell.png) has more than one colour;
 - every key was taken from the PS/2 keyboard, and `ver`, `time` and `date` typed there are answered on COM1 (the
   version line, the RTC's time and date);
-- no BAR in the firmware's 64-bit window (the debug log's resource map has no Mem64 line);
+- the firmware's 64-bit PCI window is the one natemu forwards and declares (crates/host/src/pci/mod.rs `Window64`: 32
+  GiB from where RAM ends, aligned to 32 GiB): `AddressWidthInitialization`'s `Pci64Base`/`Pci64Size` and every
+  root-bridge dump's `MemAbove4G:` line name it, and every 64-bit BAR the resource map places (`Type = Mem64`/`PMem64`
+  lines with a `Base`) lies inside it; with `--high-bar` some function's BAR is one of them (the mapped test function's);
+- the display's BAR0 (00:02.0, `Owner = PCI [00|02|00:10]`), where the resource map places it, decodes: natemu's
+  `natemu: mapped` report shows its region enabled at that base (a firmware boot keeps a 32-bit BAR0 at any size,
+  crates/host/src/display/bochs.rs `requests`);
 - the run ends as `--end` says: `quit`, the runner's quit (`stopped: cancelled`, `natemu: Cancelled`, exit status 2);
   `poweroff`, the shell's `reset -s` typed on the keyboard (the firmware writes SLP_TYP 0 and SLP_EN to PM1a control:
   `stopped: power_off`, `natemu: Power(1)`, status 0); `reset-exit`, the shell's `reset` with `machine.on_reset = "exit"` (the case's launch)
@@ -86,7 +92,58 @@ def plain(serial: bytes) -> str:
     return ESCAPES.sub('', serial.decode(errors='replace')).replace('\r', '')
 
 
-def judge(debug: str, serial: str, returncode, last_line: str, error, notes: dict, end: str = 'quit', stderr: str = '') -> list:
+GIB = 1 << 30
+WINDOW64_SIZE = 32 * GIB            # crates/host/src/pci/mod.rs Window64::SIZE
+MEM_ABOVE_4G = re.compile(r'(?<!P)MemAbove4G: ([0-9A-Fa-f]+) - ([0-9A-Fa-f]+)')    # not PMemAbove4G (empty: CombineMemPMem)
+PCI64 = re.compile(r'AddressWidthInitialization: Pci64Base=0x([0-9A-Fa-f]+) Pci64Size=0x([0-9A-Fa-f]+)')
+# A resource map line with a base: the aperture's (`Type =  Mem64; Base = 0x...`) or a BAR's (`Base = 0x...; ...; Owner =
+# PCI [bus|dev|fn:offset]; Type = PMem64`).
+MEM64_BASE = re.compile(r'Type = +P?Mem64; Base = (0x[0-9A-Fa-f]+)|Base = (0x[0-9A-Fa-f]+);.*Type = +P?Mem64')
+DISPLAY_BAR0 = 'Owner = PCI [00|02|00:10]'
+BAR_BASE = re.compile(r'Base = (0x[0-9A-Fa-f]+);.*Owner = PCI \[')
+MAPPED = re.compile(r'^natemu: mapped (\{.*\})$', re.M)
+
+
+def ram_bytes(value) -> int:
+    """`machine.ram` as bytes: an integer, or a number with K, M, G or T."""
+    if isinstance(value, int): return value
+    m = re.fullmatch(r'(\d+)\s*([KMGT]?)i?B?', str(value).strip(), re.I)
+    if not m: raise ValueError(f'machine.ram {value!r}')
+    return int(m.group(1)) << {'': 0, 'K': 10, 'M': 20, 'G': 30, 'T': 40}[m.group(2).upper()]
+
+
+def window64(ram: int) -> tuple:
+    """natemu's 64-bit PCI window for `ram` bytes, [start, end): OVMF's classic rule (MemDetect.c,
+    PlatformGetFirstNonAddress) over where natemu's RAM ends (low RAM up to 3 GiB, the rest from 4 GiB)."""
+    end = 4 * GIB + max(0, ram - 3 * GIB)
+    start = -(-(-(-end // GIB) * GIB) // WINDOW64_SIZE) * WINDOW64_SIZE
+    return start, start + WINDOW64_SIZE
+
+
+def check_window64(debug: str, window: tuple, high_bar: bool, stderr: str) -> list:
+    """The firmware's 64-bit window against natemu's `window`, and the display's BAR0 decoding (the module doc)."""
+    d, (lo, hi) = [], window
+    if not (pci64 := PCI64.findall(debug)): d.append('the debug log has no AddressWidthInitialization Pci64Base line')
+    if (other := [p for p in pci64 if (int(p[0], 16), int(p[1], 16)) != (lo, hi - lo)]):
+        d.append(f'the firmware computed its 64-bit window at {other[0][0]} size {other[0][1]}, natemu forwards {lo:X} size {hi - lo:X}')
+    above = MEM_ABOVE_4G.findall(debug)
+    if not above: d.append('the debug log has no root-bridge MemAbove4G line')
+    if (other := [a for a in above if (int(a[0], 16), int(a[1], 16)) != (lo, hi - 1)]):
+        d.append(f'the firmware\'s 64-bit window is {other[0][0]} - {other[0][1]}, natemu forwards {lo:X} - {hi - 1:X}')
+    bases = [(int(m.group(1) or m.group(2), 16), l) for l in debug.splitlines() if (m := MEM64_BASE.search(l))]
+    if (out := [l for b, l in bases if not lo <= b < hi]): d.append(f'a 64-bit BAR outside natemu\'s 64-bit window: {out[0][:160]!r}')
+    if high_bar and not any('Owner = PCI [' in l for _, l in bases): d.append('no function\'s BAR in the 64-bit window')
+    display = [int(m.group(1), 16) for l in debug.splitlines() if DISPLAY_BAR0 in l and (m := BAR_BASE.search(l))]
+    if not display: d.append(f'the resource map does not place the display\'s BAR0 ({DISPLAY_BAR0})')
+    reports = MAPPED.findall(stderr)
+    regions = json.loads(reports[-1]).get('regions', []) if reports else []
+    if display and not any(r.get('enabled') and r.get('base') == display[-1] for r in regions):
+        d.append(f'natemu\'s mapped report {regions!r}: no region enabled at the display\'s BAR0 {display[-1]:#x}')
+    return d
+
+
+def judge(debug: str, serial: str, returncode, last_line: str, error, notes: dict, end: str = 'quit', stderr: str = '',
+          window: tuple = window64(3 * GIB), high_bar: bool = False) -> list:
     """Differences from the pass (empty: pass)."""
     d = []
     snap = notes.get('snapshot')
@@ -94,7 +151,7 @@ def judge(debug: str, serial: str, returncode, last_line: str, error, notes: dic
     if (com1 := [k for k, how in notes.get('keys', []) if how != 'ps2']): d.append(f'keys the firmware took only from COM1, not the PS/2 keyboard: {com1}')
     for cmd in ('ver', 'time', 'date'):
         if (notes.get(cmd) or {}).get('by') != 'ps2' and PROMPT in serial: d.append(f'`{cmd}` typed on the PS/2 keyboard: {notes.get(cmd)!r}')
-    if (m64 := [l for l in debug.splitlines() if re.search(r'Type = +P?Mem64', l)]): d.append(f"the firmware used its 64-bit PCI window: {m64[0][:160]!r}")
+    d += check_window64(debug, window, high_bar, stderr)
     if BDS not in debug: d.append(f'the debug log never reached BDS (no {BDS} line); its last line: {debug.strip().splitlines()[-1:]}')
     if end == 'reset':
         # The machine started again in the same process: one natemu, two boot managers and two prompts on COM1, the debug
@@ -310,9 +367,11 @@ def main():
     ap.add_argument('--countdown-esc-com1', action='store_true', help='send a lone ESC on COM1 at the first countdown line: the countdown ends when the terminal driver, after its 2 s timer event (TerminalConIn.c:1293), delivers it, so the time is the APIC-timer-driven event\'s (to the next whole second: the shell polls once per Stall)')
     ap.add_argument('--countdown-bounds', help='LO,HI seconds the countdown must take (with --countdown)')
     ap.add_argument('--set', action='append', default=[], help='more natemu settings (KEY=VALUE), after the launch file')
+    ap.add_argument('--high-bar', action='store_true', help="some function's BAR is in the 64-bit window (debug.io.mapped_testdev)")
     a = ap.parse_args()
     lf = LaunchFile.load(a.launch)
     for k, v in firmware(a.image).items(): lf.set(k, v)
+    window = window64(ram_bytes(lf.get('machine.ram', '3G')))
     out = a.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     folder = pathlib.Path(tempfile.mkdtemp(prefix='nm-', dir='/tmp'))      # a short path: a socket's is at most 104 bytes
@@ -348,7 +407,7 @@ def main():
     debug, serial = driver.debug(), driver.serial()
     stderr = (out / 'stderr.log').read_text(errors='replace')
     last = (stderr.strip().splitlines() or [''])[-1]
-    diffs = judge(debug, serial, process.returncode, last, driver.error, driver.notes, a.end, stderr)
+    diffs = judge(debug, serial, process.returncode, last, driver.error, driver.notes, a.end, stderr, window, a.high_bar)
     if (a.image == 'qemu-edk2') != bool(driver.notes.get('shell_by_itself')) and PROMPT in serial:
         diffs.append(f"the shell started by itself: {driver.notes.get('shell_by_itself')!r}; expected only of QEMU's build")
     notes = dict(driver.notes, image=a.image, seconds=round(time.monotonic() - started, 1), debug_lines=len(debug.splitlines()),
