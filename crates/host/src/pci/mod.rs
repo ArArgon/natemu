@@ -542,14 +542,16 @@ struct Outside {
 }
 impl Outside {
     /// The lines to report for function `at`'s BARs `bars` as they decode now: one per memory BAR newly decoding
-    /// outside both windows (a BAR that decodes inside again, or stops decoding, may be reported again later).
+    /// outside both windows (a BAR that decodes inside again, or stops decoding, may be reported again later). A size
+    /// probe with decoding on is no placement: a base whose low half is the BAR's size mask, or whose upper half is all
+    /// ones (a 64-bit BAR's halves probed in turn), is not reported (Linux and OVMF size with decoding off anyway).
     fn note(&mut self, at: (usize, usize), bars: &[Option<Bar>; BARS]) -> Vec<String> {
         let w = self.windows;
         let mut lines = Vec::new();
         for (i, bar) in bars.iter().enumerate() {
             let key = (at.0, at.1, i);
             match bar {
-                Some(b) if b.kind != BarKind::Io && !w.holds(b.base, b.len) => {
+                Some(b) if b.kind != BarKind::Io && !w.holds(b.base, b.len) && !Self::probe(b) => {
                     if self.reported.insert(key, b.base) != Some(b.base) {
                         lines.push(format!(
                             "natemu: PCI {:02x}.{} BAR{i} at {:#x}: outside the windows natemu forwards ({:X}H-{:X}H, \
@@ -570,6 +572,10 @@ impl Outside {
             }
         }
         lines
+    }
+    /// Whether `b`'s base is what a size probe of either half leaves (the doc of [`Outside::note`]).
+    fn probe(b: &Bar) -> bool {
+        b.base as u32 == !(b.len as u32).wrapping_sub(1) & !0xf || b.base >> 32 == 0xffff_ffff
     }
 }
 
@@ -1889,6 +1895,13 @@ mod tests {
             assert_eq!(o.note((2, 0), &out).len(), 1, "again after decoding inside");
             assert!(o.note((2, 0), &[None; BARS]).is_empty());
             assert_eq!(o.note((2, 0), &out).len(), 1, "again after decoding off");
+            // a size probe with decoding on: the low half's (upper half 32 GiB's), the upper half's, a 32-bit BAR's
+            let probes = bars(&[
+                (0, BarKind::Mem64, 8 << 32 | 0xf800_0000, 128 * MIB),
+                (2, BarKind::Mem64, 0xffff_ffff << 32 | 0x1000_0000, 2 * MIB),
+                (4, BarKind::Mem32, 0xffff_f000, 4096),
+            ]);
+            assert!(o.note((4, 0), &probes).is_empty(), "size probes are not placements");
         }
 
         /// The bus registers both windows and decodes a BAR in either; the 64-bit window's range follows RAM.

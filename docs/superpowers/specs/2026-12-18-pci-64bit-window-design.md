@@ -3,6 +3,13 @@
 Draft, December 18, 2026, branch `desktop-devices`. Roadmap item P2 "A 64-bit PCI memory window above RAM" (owner backlog,
 November 24, 2026). One of four parallel desktop designs (virtio tablet, virtio-gpu 2D, HDA playback, this one).
 
+**As built (December 18, 2026; [the plan's deviations](../plans/2026-12-18-pci-64bit-window-plan.md)).** The display's
+BAR0 is 64-bit above 64 MiB in a kernel boot only. Under OVMF it stays 32-bit at every size: OVMF's console driver
+finds the display's registers only behind a 32-bit BAR0, and without that console Windows has no picture. So the goal
+"Windows with the framebuffer BAR above 4 GiB" was not met. What was shown instead: Windows 10 reaches its desktop
+at 3840 x 2160 with 128 MiB (32-bit BAR0), and it keeps a 64-bit BAR (the mapped test function's) at 32 GiB and
+decodes it there.
+
 ## 1. Intent
 
 **Why.** Every memory BAR natemu places sits in one 256 MiB window below 4 GiB. So the Bochs display's video memory

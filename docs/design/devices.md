@@ -28,8 +28,8 @@ the concurrency contract).
   32 GiB. So 32-64 GiB for RAM up to 31 GiB, 64-96 GiB above. A firmware boot tells OVMF the size through fw_cfg
   (`opt/ovmf/X-PciMmio64Mb` = `32768`, today also OVMF's default), so the firmware and natemu compute the same window
   from the same `etc/e820`. Every 64-bit BAR goes there, as OVMF puts them; natemu's 64-bit BARs are all prefetchable.
-  A configuration write that makes a memory BAR decode outside both windows (a firmware with another rule) prints one
-  stderr line naming the BAR (`pci::Outside`): such a BAR does not decode. Neither window is in any memory map, as on
+  A configuration write that makes a memory BAR decode outside both windows (a firmware with another rule; not a size
+  probe) prints one stderr line naming the BAR (`pci::Outside`): such a BAR does not decode. Neither window is in any memory map, as on
   QEMU; the 64-bit window costs no IPA bits (memory.md, mapped device memory).
 - **Multi-BAR, multi-function.** Any function may have several memory and I/O BARs; the bus routes a window access to the
   function whose BAR currently decodes it.

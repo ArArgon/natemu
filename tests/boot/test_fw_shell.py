@@ -7,7 +7,8 @@ import run_fw_shell as fw
 # prefetchable aperture empty, combined), and the display's 32 MiB BAR0 where its resource map places it.
 PCI64 = 'AddressWidthInitialization: Pci64Base=0x800000000 Pci64Size=0x800000000\n'
 ABOVE = '    MemAbove4G: 800000000 - FFFFFFFFF Translation=0\n   PMemAbove4G: FFFFFFFFFFFFFFFF - 0 Translation=0\n'
-BAR0 = '   Base = 0xC0000000;\tLength = 0x2000000;\tAlignment = 0x1FFFFFF;\tOwner = PCI [00|02|00:10]; Type = PMem32\n'
+FOUND = 'PciBus: Discovered PCI @ [00|02|00]  [VID = 0x1234, DID = 0x1111]\n'
+BAR0 = FOUND + '   Base = 0xC0000000;\tLength = 0x2000000;\tAlignment = 0x1FFFFFF;\tOwner = PCI [00|02|00:10]; Type = PMem32\n'
 DEBUG = 'SecCoreStartupWithStack(0xFFFCC000, 0x820000)\n' + PCI64 + ABOVE + BAR0 + '[Bds]Booting EFI Internal Shell\n'
 # natemu's report of the display's region, enabled at that base.
 SHOWN = 'natemu: mapped {"regions": [{"base": 3221225472, "len": 33554432, "enabled": 1}], "publishes": 5}\n'
@@ -60,9 +61,15 @@ def test_the_firmware_files(monkeypatch, tmp_path):
                                         'boot.uefi.vars': str(share / 'edk2-i386-vars.fd')}
 
 
-# A resource map with a 64-bit BAR at 32 GiB (the mapped test function's 2 MiB at 00:03.0) and its aperture.
+# The 4K case's layout (placement puts the mapped test function before the display): the test function at 00:02.0 with
+# its 2 MiB 64-bit BAR at 32 GiB, the display at 00:03.0 with 128 MiB at C0000000H; natemu's report of both regions.
 MAP = ('Type =  Mem64; Base = 0x800000000;\tLength = 0x200000;\tAlignment = 0x1FFFFF\n'
-       '   Base = 0x800000000;\tLength = 0x200000;\tAlignment = 0x1FFFFF;\tOwner = PCI [00|03|00:10]; Type = PMem64\n')
+       '   Base = 0x800000000;\tLength = 0x200000;\tAlignment = 0x1FFFFF;\tOwner = PCI [00|02|00:10]; Type = PMem64\n')
+FOUND4K = 'PciBus: Discovered PCI @ [00|03|00]  [VID = 0x1234, DID = 0x1111]\n'
+BAR0_4K = FOUND4K + '   Base = 0xC0000000;\tLength = 0x8000000;\tAlignment = 0x7FFFFFF;\tOwner = PCI [00|03|00:10]; Type = PMem32\n'
+DEBUG4K = DEBUG.replace(BAR0, 'PciBus: Discovered PCI @ [00|02|00]  [VID = 0x1B36, DID = 0x0005]\n' + BAR0_4K + MAP)
+TEST_ON, DISPLAY_ON = '{"base": 34359738368, "len": 2097152, "enabled": 1}', '{"base": 3221225472, "len": 134217728, "enabled": 1}'
+def shown(*regions): return 'natemu: mapped {"regions": [' + ', '.join(regions) + '], "publishes": 9}\n'
 
 
 def test_the_64_bit_window():
@@ -73,18 +80,28 @@ def test_the_64_bit_window():
     assert fw.window64(32 << 30) == (64 << 30, 96 << 30)
     assert fw.ram_bytes('3G') == 3 << 30 and fw.ram_bytes('512M') == 512 << 20 and fw.ram_bytes(4096) == 4096
     end = ('poweroff', 'power_off', 0, 'natemu: Power(1)')
-    def high(debug, stderr=SHOWN): return fw.judge(debug, SERIAL, 0, end[3], None, dict(NOTES, stopped='power_off'), 'poweroff', stderr, high_bar=True)
-    assert judge(*end, debug=DEBUG + MAP) == [] and high(DEBUG + MAP) == []
+    both = shown(TEST_ON, DISPLAY_ON)
+    def high(debug=DEBUG4K, stderr=both): return fw.judge(debug, SERIAL, 0, end[3], None, dict(NOTES, stopped='power_off'), 'poweroff', stderr, high_bar=True)
+    assert judge(*end) == [] and high() == [] and judge(*end, debug=DEBUG4K, stderr=both) == []
     # each failure: no Pci64Base line or another window there; no aperture dump or another one (the empty prefetchable
-    # one is not it); a BAR outside it; no BAR there when one is expected; the display's BAR0 unplaced or not decoding
+    # one is not it); a BAR outside it; no BAR there when one is expected
     assert any('no AddressWidthInitialization' in d for d in judge(*end, debug=DEBUG.replace(PCI64, '')))
     assert any('computed its 64-bit window at 1000000000' in d for d in judge(*end, debug=DEBUG.replace(PCI64, PCI64.replace('=0x800000000 ', '=0x1000000000 '))))
     assert any('no root-bridge MemAbove4G' in d for d in judge(*end, debug=DEBUG.replace(ABOVE, '   PMemAbove4G: FFFFFFFFFFFFFFFF - 0 Translation=0\n')))
     other = ABOVE.replace('800000000 - FFFFFFFFF', '1000000000 - 17FFFFFFFF')
     assert any('natemu forwards 800000000 - FFFFFFFFF' in d for d in judge(*end, debug=DEBUG.replace(ABOVE, other)))
-    assert any('outside' in d for d in judge(*end, debug=DEBUG + MAP.replace('0x800000000', '0x1000000000')))
-    assert any("no function's BAR in the 64-bit window" in d for d in high(DEBUG))
-    assert any("does not place the display's BAR0" in d for d in judge(*end, debug=DEBUG.replace(BAR0, '')))
+    assert any('outside' in d for d in judge(*end, debug=DEBUG4K.replace('0x800000000', '0x1000000000'), stderr=both))
+    assert any("no function's BAR in the 64-bit window" in d for d in high(DEBUG, SHOWN))
+    # the display found by its identity, not its slot: at 00:03.0 here, its region off while the test function's is on
+    # fails the display's check only; the reverse fails the 64-bit BAR's check only
+    off = lambda r: r.replace('"enabled": 1', '"enabled": 0')
+    assert [d for d in high(stderr=shown(TEST_ON, off(DISPLAY_ON))) if 'mapped report' in d and "display's BAR0 0xc0000000" in d]
+    assert not [d for d in high(stderr=shown(TEST_ON, off(DISPLAY_ON))) if '64-bit BAR 0x800000000' in d]
+    assert [d for d in high(stderr=shown(off(TEST_ON), DISPLAY_ON)) if 'mapped report' in d and '64-bit BAR 0x800000000' in d]
+    assert not [d for d in high(stderr=shown(off(TEST_ON), DISPLAY_ON)) if "display's BAR0" in d]
+    # no display discovered, or its BAR0 unplaced; the 32 MiB display's region not decoding
+    assert any('does not name one display function' in d for d in judge(*end, debug=DEBUG.replace(FOUND, '')))
+    assert any("does not place the display's BAR0" in d for d in judge(*end, debug=DEBUG.replace(BAR0, FOUND)))
     assert any('mapped report' in d for d in judge(*end, stderr='natemu: Power(1)\n'))
     assert any('mapped report' in d for d in judge(*end, stderr=SHOWN.replace('"enabled": 1', '"enabled": 0')))
     assert any('mapped report' in d for d in judge(*end, stderr=SHOWN.replace('3221225472', '34359738368')))
