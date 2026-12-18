@@ -1361,7 +1361,9 @@ const FRAME_SYS_STEP1_KINDS: u128 = (1u128 << system::RDTSC)
     | (1u128 << system::XGETBV)
     | (1u128 << system::NOP_RUN)
     | (1u128 << system::SYSCALL)
-    | (1u128 << system::SYSRET);
+    | (1u128 << system::SYSRET)
+    | (1u128 << system::XSAVEC)
+    | (1u128 << system::XRSTOR);
 
 const FRAME_SYS_UNCOND_KINDS: u128 =
     FRAME_SYS_STEP1_KINDS | (1u128 << system::LDMXCSR) | (1u128 << system::VLDMXCSR);
@@ -1375,6 +1377,8 @@ const _: () = assert!(
         && system::NOP_RUN < 128
         && system::SYSCALL < 128
         && system::SYSRET < 128
+        && system::XSAVEC < 128
+        && system::XRSTOR < 128
         && system::LDMXCSR < 128
         && system::VLDMXCSR < 128
 );
@@ -1567,6 +1571,32 @@ fn frame_segment_base(cpu: &Cpu, segment: usize) -> u64 {
         _ => 0,
     }
 }
+/// Computes a 64-bit linear effective address from the live native frame and `FRAME_VA` segment base.
+#[inline(always)]
+pub(super) unsafe fn frame_ea(
+    frame_ptr: *mut NativeFrame,
+    s: &State,
+    rip: u64,
+    i: &System,
+) -> Option<u64> {
+    let reg_val = |r: u32| unsafe { (*frame_ptr).x[SRA[r as usize] as usize] };
+    let base = match i.base {
+        system::RIP => rip.wrapping_add(u64::from(i.length)),
+        system::NO_REG => 0,
+        r if r < 16 => reg_val(r),
+        _ => return None,
+    };
+    let index = match i.index {
+        system::NO_REG => 0,
+        r if r < 16 && i.scale < 4 => reg_val(r).wrapping_shl(i.scale),
+        _ => return None,
+    };
+    let mut ea = base.wrapping_add(index).wrapping_add(i.disp as u64);
+    if i.prefixes & system::ADDRESS32 != 0 {
+        ea = ea as u32 as u64;
+    }
+    Some(ea.wrapping_add(frame_segment_base(&s.cpu, i.segment as usize)))
+}
 /// In-frame execution of 64-bit `(V)LDMXCSR` without banking: computes EA using current `rip` and live `GS_BASE`,
 /// verifies shadow Normal WB guest RAM leaf with optional speculation barrier, validates `MXCSR_MASK`, and commits mirrors.
 #[inline(never)]
@@ -1586,23 +1616,9 @@ unsafe fn try_frame_ldmxcsr(frame_ptr: *mut NativeFrame, s: &mut State, rip: u64
     if unsafe { (FRAME_VA as *const u8).add(frame::X87_RUN as usize).read_volatile() } != 0 {
         return false;
     }
-    let reg_val = |r: u32| unsafe { (*frame_ptr).x[SRA[r as usize] as usize] };
-    let base = match i.base {
-        system::RIP => rip.wrapping_add(u64::from(i.length)),
-        system::NO_REG => 0,
-        r if r < 16 => reg_val(r),
-        _ => return false,
+    let Some(va) = (unsafe { frame_ea(frame_ptr, s, rip, i) }) else {
+        return false;
     };
-    let index = match i.index {
-        system::NO_REG => 0,
-        r if r < 16 && i.scale < 4 => reg_val(r).wrapping_shl(i.scale),
-        _ => return false,
-    };
-    let mut ea = base.wrapping_add(index).wrapping_add(i.disp as u64);
-    if i.prefixes & system::ADDRESS32 != 0 {
-        ea = ea as u32 as u64;
-    }
-    let va = ea.wrapping_add(frame_segment_base(&s.cpu, i.segment as usize));
     if segments::outside(&s.cpu, va, 4)
         || (va & 4095) > 4092
         || (alignment_check(&s.cpu) != 0 && va & 3 != 0)
@@ -1816,6 +1832,16 @@ unsafe fn try_frame_sys(
                     return decline;
                 }
                 recheck_context = true;
+            }
+            system::XSAVEC => {
+                if compat || !unsafe { xsave::try_frame_xsavec(frame_ptr, s, rip, &i) } {
+                    return decline;
+                }
+            }
+            system::XRSTOR => {
+                if compat || !unsafe { xsave::try_frame_xrstor(frame_ptr, s, rip, &i, &mut recheck_context) } {
+                    return decline;
+                }
             }
             system::MOV_FROM_SREG => {
                 if i.memory != 0

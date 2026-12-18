@@ -224,15 +224,21 @@ def fault_cases():
             want = PF(max(at + 512, D + 0x2000), False) if off < need else None     # the header is read first
             case(f'pf-xrstor-rfbm{rfbm}-cross-{off:#x}', [f'mov eax, {rfbm}', 'xor edx, edx', f'xrstor [rdi + {at - D:#x}]'], want,
                  [f'unmap {D + 0x2000:#x}'], d)
-            # XSAVEC: the header's 16 bytes (XSTATE_BV, XCOMP_BV) and AVX at 576 (the compacted format, RFBM[2]).
+            # XSAVEC: the header's 16 bytes (XSTATE_BV, XCOMP_BV) and AVX at 576 when XINUSE[2] = 1 (the compacted format).
+            # Dirty YMM0_H for RFBM = 7 so AVX is in use and reaches 832; below, an AVX-init case checks it is omitted.
             reach = {7: 832, 1: 528, 3: 528}[rfbm]
-            case(f'pf-xsavec-rfbm{rfbm}-cross-{off:#x}', [f'mov eax, {rfbm}', 'xor edx, edx', f'xsavec [rdi + {at - D:#x}]'],
+            dirty_avx = ['vinsertf128 ymm0, ymm0, xmmword ptr [rdi + 0x100], 1'] if rfbm == 7 else []
+            case(f'pf-xsavec-rfbm{rfbm}-cross-{off:#x}', dirty_avx + [f'mov eax, {rfbm}', 'xor edx, edx', f'xsavec [rdi + {at - D:#x}]'],
                  PF(D + 0x2000, True) if off < reach else None, [f'unmap {D + 0x2000:#x}'])
             # The compacted XRSTOR reads its header first, then what it restores (AVX at 576).
             d = data(); d[at - D:at - D + 832] = xsave_image(7, 1 << 63 | 7)
             need = 832 if rfbm & 4 else 536
             case(f'pf-xrstor-compacted-rfbm{rfbm}-cross-{off:#x}', [f'mov eax, {rfbm}', 'xor edx, edx', f'xrstor [rdi + {at - D:#x}]'],
                  PF(max(at + 512, D + 0x2000), False) if off < need else None, [f'unmap {D + 0x2000:#x}'], d)
+        if off >= 0x240:
+            # XSAVEC with XINUSE[2] = 0 (prelude leaves YMM_Hi128 zero) omits AVX and does not touch the unmapped page at +576.
+            case(f'pf-xsavec-rfbm7-avx-init-cross-{off:#x}', ['mov eax, 7', 'xor edx, edx', f'xsavec [rdi + {at - D:#x}]'],
+                 None, [f'unmap {D + 0x2000:#x}'])
         case(f'pf-xsave-readonly-{off:#x}', full + [f'xsave [rdi + {at - D:#x}]'], PF(D + 0x2000, True, True), [f'readonly {D + 0x2000:#x}'])
         case(f'pf-xsaveopt-readonly-{off:#x}', full + [f'xsaveopt [rdi + {at - D:#x}]'], PF(D + 0x2000, True, True), [f'readonly {D + 0x2000:#x}'])
         case(f'pf-xsavec-first-{off:#x}', full + [f'xsavec [rdi + {at - D:#x}]'], PF(at, True), [f'unmap {D + 0x1000:#x}'])

@@ -46,6 +46,37 @@ const XSAVEC: bool = {
     on
 };
 
+/// Exact x87 init-state check (SDM Vol.1 13.6): FCW 037FH, FSW 0, abridged FTW 0, all 8 physical MM registers exact 0u64.
+pub(super) fn x87_in_init(fcw: u64) -> bool {
+    fcw == FCW_INIT
+        && x87::abridged() == 0
+        && x87::fsw(fcw) == 0
+        && (0..8).all(|r| x87::mm(r) == 0)
+}
+
+/// Exact AVX upper-half init-state check: all 16 YMM_Hi128 slots (32 qwords in `FRAME_VA + AVX_HIGH`) are zero.
+pub(super) fn avx_in_init() -> bool {
+    let mut acc = 0u64;
+    for q in 0..32usize {
+        acc |= ymm_hi(q);
+    }
+    acc == 0
+}
+
+/// Exact SSE init-state check on banked `Cpu` state: MXCSR 1F80H and all 16 XMM registers zero.
+fn cpu_sse_in_init(c: &Cpu) -> bool {
+    c.mxcsr == MXCSR_RESET && c.xmm.iter().all(|x| (x[0] | x[1]) == 0)
+}
+
+/// Whether all 16 live XMM registers in `frame_ptr` (`q[16..32]`) are zero.
+unsafe fn frame_xmm_all_zero(frame_ptr: *const NativeFrame) -> bool {
+    let mut acc = 0u128;
+    for r in 0..16usize {
+        acc |= u128::from_ne_bytes(unsafe { (*frame_ptr).q[XMM_VREG + r] });
+    }
+    acc == 0
+}
+
 /// Executes FXSAVE ..= XSETBV (any CPL but XSETBV's; LOCK is #UD before this). `Ok`: committed, RIP moves past it.
 #[inline(never)]
 pub(super) fn transaction(s: &mut State, i: System) -> Result<(), Exception> {
@@ -102,35 +133,49 @@ pub(super) fn transaction(s: &mut State, i: System) -> Result<(), Exception> {
         }
         system::XSAVE | system::XSAVEC => {
             let compact = i.kind == system::XSAVEC;
-            let x87 = rfbm & 1 != 0;
-            let mx = rfbm & if compact { 2 } else { 6 } != 0;
-            let avx = rfbm & 4 != 0;
+            let save = if compact {
+                let x87_used = rfbm & 1 != 0 && !x87_in_init(s.cpu.fcw);
+                let sse_used = rfbm & 2 != 0 && !cpu_sse_in_init(&s.cpu);
+                let avx_used = rfbm & 4 != 0 && !avx_in_init();
+                u64::from(x87_used) | (u64::from(sse_used) << 1) | (u64::from(avx_used) << 2)
+            } else {
+                rfbm
+            };
+            let x87 = save & 1 != 0;
+            let sse = save & 2 != 0;
+            let mx = save & if compact { 2 } else { 6 } != 0;
+            let avx = save & 4 != 0;
             let header_end = HEADER + if compact { 16 } else { 8 };
-            legacy(&s.cpu, &mut img);
+            if x87 || mx || sse {
+                legacy(&s.cpu, &mut img);
+            }
             if avx {
                 for q in 0..2 * xmms {
                     img[AVX + 8 * q..AVX + 8 * q + 8].copy_from_slice(&ymm_hi(q).to_le_bytes());
                 }
             }
-            // The parts RFBM selects (MXCSR and MXCSR_MASK with SSE or, for XSAVE, AVX), then XSTATE_BV (and XSAVEC's
-            // XCOMP_BV).
+            // The parts selected (for XSAVE: RFBM; for XSAVEC: RFBM & XINUSE; MXCSR/MXCSR_MASK with SSE or, for XSAVE,
+            // AVX), then XSTATE_BV (and XSAVEC's XCOMP_BV).
             let parts: [(bool, usize, usize); 6] = [
                 (x87, 0, 24),
                 (x87, 32, 160),
                 (mx, 24, 32),
-                (rfbm & 2 != 0, 160, xmm_end),
+                (sse, 160, xmm_end),
                 (true, HEADER, header_end),
                 (avx, AVX, avx_end),
             ];
             let lo = if x87 { 0 } else if mx { 24 } else { HEADER };
             let hi = if avx { avx_end } else { header_end };
+            if nc.outside(&s.cpu, va, hi as u64) {
+                return Err(nc.fault());
+            }
             // Every page the stores reach (both ends of [lo, hi) are stored, so each page in it is) walked for write first;
             // as `linear`, nothing is written unless all of it is guest RAM (M3: a device page stops first).
             let span = Span::walk(s, va.wrapping_add(lo as u64), hi - lo, true, nc)?;
             span.check_backing(s, 0, hi - lo, false);
             let bv = if compact {
                 img[HEADER + 8..HEADER + 16].copy_from_slice(&(COMPACTED | rfbm).to_le_bytes());
-                rfbm
+                save
             } else {
                 span.copy_held(s, HEADER - lo, &mut img[HEADER..HEADER + 8], false);
                 word(&img, HEADER) | rfbm
@@ -223,29 +268,31 @@ pub(super) fn transaction(s: &mut State, i: System) -> Result<(), Exception> {
             if restore & 1 != 0 {
                 load_x87(s, &img);
             } else if rfbm & 1 != 0 {
-                // The x87 initial configuration (SDM Vol.1 13.6): FCW 037FH, FSW 0, every tag empty, ST0..7 zero.
-                s.cpu.fcw = FCW_INIT;
-                x87::set_fsw(0);
-                x87::set_abridged(0);
-                (0..8).for_each(|r| x87::set_mm(r, 0));
+                x87::forget_integer();
+                if !x87_in_init(s.cpu.fcw) {
+                    // The x87 initial configuration (SDM Vol.1 13.6): FCW 037FH, FSW 0, every tag empty, ST0..7 zero.
+                    s.cpu.fcw = FCW_INIT;
+                    x87::set_fsw(0);
+                    x87::set_abridged(0);
+                    (0..8).for_each(|r| x87::set_mm(r, 0));
+                }
             }
             if let Some(m) = mxcsr {
                 s.cpu.mxcsr = m;
             }
             if rfbm & 2 != 0 {
-                load_xmm(&mut s.cpu, (restore & 2 != 0).then_some(&img[..]), xmms);
+                if restore & 2 != 0 {
+                    load_xmm(&mut s.cpu, Some(&img[..]), xmms);
+                } else if !s.cpu.xmm[..xmms].iter().all(|x| (x[0] | x[1]) == 0) {
+                    load_xmm(&mut s.cpu, None, xmms);
+                }
             }
             if rfbm & 4 != 0 {
-                (0..2 * xmms).for_each(|q| {
-                    set_ymm_hi(
-                        q,
-                        if restore & 4 != 0 {
-                            word(&img, AVX + 8 * q)
-                        } else {
-                            0
-                        },
-                    )
-                });
+                if restore & 4 != 0 {
+                    (0..2 * xmms).for_each(|q| set_ymm_hi(q, word(&img, AVX + 8 * q)));
+                } else if !avx_in_init() {
+                    (0..2 * xmms).for_each(|q| set_ymm_hi(q, 0));
+                }
             }
         }
         system::XGETBV => {
@@ -353,4 +400,336 @@ fn load_xmm(c: &mut Cpu, img: Option<&[u8]>, n: usize) {
             |at: usize| img.map_or(0, |b| u64::from_le_bytes(b[at..at + 8].try_into().unwrap()));
         *x = [q(160 + 16 * r), q(168 + 16 * r)];
     }
+}
+
+/// Zero-copy direct-RAM in-frame 64-bit `XSAVEC` with `XINUSE` init-state optimization.
+/// Returns `false` (leaving all state and memory untouched) if any guard declines to `sys_commit`.
+#[inline(never)]
+pub(super) unsafe fn try_frame_xsavec(
+    frame_ptr: *mut NativeFrame,
+    s: &mut State,
+    rip: u64,
+    i: &System,
+) -> bool {
+    if s.fp_trap_flags != 0
+        || i.memory == 0
+        || i.prefixes & system::ADDRESS16 != 0
+        || s.cpu.cr4 & CR4_OSXSAVE == 0
+        || s.cpu.cr0 & CR0_TS != 0
+        || cache::control().ram_ipa == 0
+    {
+        return false;
+    }
+    if unsafe { (FRAME_VA as *const u8).add(frame::X87_RUN as usize).read_volatile() } != 0 {
+        return false;
+    }
+    let Some(va) = (unsafe { super::frame_ea(frame_ptr, s, rip, i) }) else {
+        return false;
+    };
+    let xcr0 = s.cpu.xcr0;
+    let operand = if xcr0 & 4 != 0 { AREA } else { AVX };
+    let page_off = (va & 4095) as usize;
+    if va & 63 != 0
+        || segments::outside(&s.cpu, va, operand as u64)
+        || page_off > 4096 - operand
+    {
+        return false;
+    }
+    let desc = tables::descriptor(s.cpu.cpl, va);
+    if (desc & (shadow::PAGE | shadow::READ_ONLY | (7 << 2))) != shadow::PAGE {
+        return false;
+    }
+    let ipa = desc & 0x0000_ffff_ffff_f000;
+    let Some(page_pa) = ipa.checked_sub(cache::control().ram_ipa) else {
+        return false;
+    };
+    if cache::split_held(page_pa) || cache::translated(page_pa) {
+        return false;
+    }
+    let Some(page_ptr) = guest_ram().range(page_pa, 4096) else {
+        return false;
+    };
+    let (rax, rdx) = unsafe { ((*frame_ptr).x[SRA[0] as usize], (*frame_ptr).x[SRA[2] as usize]) };
+    let rfbm = xcr0 & ((rdx << 32) | (rax & 0xffff_ffff));
+    // Live FP state from the frame and guest-state page (X87_RUN == 0 and fp_trap_flags == 0).
+    let frame_fcw = unsafe {
+        (FRAME_VA as *const u16)
+            .byte_add(frame::X87_FCW as usize)
+            .read_volatile()
+    };
+    let live_fcw = (s.cpu.fcw & FCW_MASKS) | (u64::from(frame_fcw) & !FCW_MASKS);
+    let frame_mxcsr = unsafe {
+        (FRAME_VA as *const u32)
+            .byte_add(frame::MXCSR as usize)
+            .read_volatile()
+    };
+    let simd_flags = unsafe {
+        u64::from(
+            (FRAME_VA as *const u8)
+                .add(frame::SIMD_FLAGS as usize)
+                .read_volatile(),
+        )
+    };
+    let fpsr = unsafe { (*frame_ptr).fpsr };
+    let live_mxcsr = (s.cpu.mxcsr & !0x3f)
+        | u64::from(frame_mxcsr & 0x3f)
+        | mxcsr_flags(fpsr | simd_flags, s.cpu.mxcsr, s.cpu.no_afp != 0);
+
+    let save_x87 = rfbm & 1 != 0 && !x87_in_init(live_fcw);
+    let save_sse =
+        rfbm & 2 != 0 && !(live_mxcsr == MXCSR_RESET && unsafe { frame_xmm_all_zero(frame_ptr) });
+    let save_avx = rfbm & 4 != 0 && !avx_in_init();
+    let save =
+        u64::from(save_x87) | (u64::from(save_sse) << 1) | (u64::from(save_avx) << 2);
+
+    // SAFETY: `page_ptr..page_ptr+4096` is verified writable guest RAM and `page_off + operand <= 4096`.
+    let dst = unsafe { page_ptr.add(page_off) };
+    unsafe {
+        if save_x87 {
+            (dst as *mut u16).write_unaligned(live_fcw as u16);
+            (dst.add(2) as *mut u16).write_unaligned(x87::fsw(live_fcw) as u16);
+            dst.add(4).write(x87::abridged() as u8);
+            core::ptr::write_bytes(dst.add(5), 0, 19);
+            let top = x87::top();
+            let kept = x87::kept_integer(s.cpu.cr3 & !(1 << 63)).filter(|&v| v != 0);
+            for k in 0..8u64 {
+                let (mant, se) = match kept {
+                    Some(v) if k == 0 => int_f80(v),
+                    _ => to_f80(x87::mm(top + k)),
+                };
+                let slot = dst.add(32 + 16 * k as usize);
+                (slot as *mut u64).write_unaligned(mant);
+                (slot.add(8) as *mut u16).write_unaligned(se);
+                (slot.add(10) as *mut u16).write_unaligned(0);
+                (slot.add(12) as *mut u32).write_unaligned(0);
+            }
+        }
+        if save_sse {
+            (dst.add(24) as *mut u32).write_unaligned(live_mxcsr as u32);
+            (dst.add(28) as *mut u32).write_unaligned(MXCSR_MASK as u32);
+            core::ptr::copy_nonoverlapping(
+                (&raw const (*frame_ptr).q[XMM_VREG]).cast::<u8>(),
+                dst.add(160),
+                256,
+            );
+        }
+        (dst.add(HEADER) as *mut u64).write_unaligned(save);
+        (dst.add(HEADER + 8) as *mut u64).write_unaligned(COMPACTED | rfbm);
+        if save_avx {
+            for q in 0..32usize {
+                (dst.add(AVX + 8 * q) as *mut u64).write_unaligned(ymm_hi(q));
+            }
+        }
+    }
+    cache::rechecked(page_pa);
+    true
+}
+
+/// Zero-copy direct-RAM in-frame 64-bit `XRSTOR` with init-state skip.
+/// Validates header, bounds, and `MXCSR_MASK` before mutating any state; returns `false` on any decline.
+#[inline(never)]
+pub(super) unsafe fn try_frame_xrstor(
+    frame_ptr: *mut NativeFrame,
+    s: &mut State,
+    rip: u64,
+    i: &System,
+    recheck_context: &mut bool,
+) -> bool {
+    if s.fp_trap_flags != 0
+        || i.memory == 0
+        || i.prefixes & system::ADDRESS16 != 0
+        || s.cpu.cr4 & CR4_OSXSAVE == 0
+        || s.cpu.cr0 & CR0_TS != 0
+        || cache::control().ram_ipa == 0
+    {
+        return false;
+    }
+    if unsafe { (FRAME_VA as *const u8).add(frame::X87_RUN as usize).read_volatile() } != 0 {
+        return false;
+    }
+    let Some(va) = (unsafe { super::frame_ea(frame_ptr, s, rip, i) }) else {
+        return false;
+    };
+    let xcr0 = s.cpu.xcr0;
+    let operand = if xcr0 & 4 != 0 { AREA } else { AVX };
+    let page_off = (va & 4095) as usize;
+    if va & 63 != 0
+        || segments::outside(&s.cpu, va, operand as u64)
+        || page_off > 4096 - operand
+    {
+        return false;
+    }
+    let desc = tables::descriptor(s.cpu.cpl, va);
+    if (desc & (shadow::PAGE | (7 << 2))) != shadow::PAGE {
+        return false;
+    }
+    let ipa = desc & 0x0000_ffff_ffff_f000;
+    let Some(page_pa) = ipa.checked_sub(cache::control().ram_ipa) else {
+        return false;
+    };
+    if cache::split_held(page_pa) {
+        return false;
+    }
+    let Some(page_ptr) = guest_ram().range(page_pa, 4096) else {
+        return false;
+    };
+    if cache::control().speculation_barriers != 0 {
+        paging::speculation_barrier();
+    }
+    // SAFETY: `page_ptr..page_ptr+4096` is verified readable guest RAM and `page_off + operand <= 4096`.
+    let src = unsafe { page_ptr.add(page_off) };
+    let (bv, comp, reserved) = unsafe {
+        (
+            (src.add(HEADER) as *const u64).read_unaligned(),
+            (src.add(HEADER + 8) as *const u64).read_unaligned(),
+            (src.add(HEADER + 16) as *const u64).read_unaligned(),
+        )
+    };
+    let compact = comp & COMPACTED != 0;
+    if compact {
+        if !XSAVEC
+            || comp & !COMPACTED & !xcr0 != 0
+            || bv & !(comp & !COMPACTED) != 0
+        {
+            return false;
+        }
+        let mut any_res = reserved;
+        for q in 3..8usize {
+            any_res |= unsafe { (src.add(HEADER + 8 * q) as *const u64).read_unaligned() };
+        }
+        if any_res != 0 {
+            return false;
+        }
+    } else if bv & !xcr0 != 0 || comp != 0 || reserved != 0 {
+        return false;
+    }
+
+    let (rax, rdx) = unsafe { ((*frame_ptr).x[SRA[0] as usize], (*frame_ptr).x[SRA[2] as usize]) };
+    let rfbm = xcr0 & ((rdx << 32) | (rax & 0xffff_ffff));
+    let restore = rfbm & bv & if compact { comp } else { !0 };
+    let mx = if compact {
+        restore & 2 != 0
+    } else {
+        rfbm & 6 != 0
+    };
+    let new_mxcsr = if mx {
+        let m = u64::from(unsafe { (src.add(24) as *const u32).read_unaligned() });
+        if m & !MXCSR_MASK != 0 {
+            return false;
+        }
+        Some(m)
+    } else if compact && rfbm & 2 != 0 {
+        Some(MXCSR_RESET)
+    } else {
+        None
+    };
+
+    // Validation complete: commit architectural state.
+    let (old_fcw, old_mxcsr) = (s.cpu.fcw, s.cpu.mxcsr);
+    if restore & 1 != 0 {
+        let fcw = u64::from(unsafe { (src as *const u16).read_unaligned() });
+        let fsw = u64::from(unsafe { (src.add(2) as *const u16).read_unaligned() });
+        let ftw = unsafe { src.add(4).read() };
+        s.cpu.fcw = fcw;
+        unsafe {
+            (FRAME_VA as *mut u16)
+                .byte_add(frame::X87_FCW as usize)
+                .write_volatile(fcw as u16);
+        }
+        x87::set_fsw(fsw);
+        x87::set_abridged(u64::from(ftw));
+        let rc = fcw >> 10 & 3;
+        let top = fsw >> 11;
+        for k in 0..8u64 {
+            let slot = unsafe { src.add(32 + 16 * k as usize) };
+            let mant = unsafe { (slot as *const u64).read_unaligned() };
+            let se = unsafe { (slot.add(8) as *const u16).read_unaligned() };
+            x87::set_mm(top + k, from_f80(mant, se, rc));
+        }
+        let st0 = f80_int(
+            unsafe { (src.add(32) as *const u64).read_unaligned() },
+            unsafe { (src.add(40) as *const u16).read_unaligned() },
+        );
+        if let Some(int) = st0.filter(|_| s.cpu.cpl == 0 && (ftw >> (top & 7)) & 1 != 0) {
+            x87::restored_integer(int);
+        }
+    } else if rfbm & 1 != 0 {
+        x87::forget_integer();
+        let frame_fcw = unsafe {
+            (FRAME_VA as *const u16)
+                .byte_add(frame::X87_FCW as usize)
+                .read_volatile()
+        };
+        let live_fcw = (s.cpu.fcw & FCW_MASKS) | (u64::from(frame_fcw) & !FCW_MASKS);
+        if !x87_in_init(live_fcw) {
+            s.cpu.fcw = FCW_INIT;
+            unsafe {
+                (FRAME_VA as *mut u16)
+                    .byte_add(frame::X87_FCW as usize)
+                    .write_volatile(FCW_INIT as u16);
+            }
+            x87::set_fsw(0);
+            x87::set_abridged(0);
+            for r in 0..8 {
+                x87::set_mm(r, 0);
+            }
+        } else {
+            s.cpu.fcw = FCW_INIT;
+            if frame_fcw != FCW_INIT as u16 {
+                unsafe {
+                    (FRAME_VA as *mut u16)
+                        .byte_add(frame::X87_FCW as usize)
+                        .write_volatile(FCW_INIT as u16);
+                }
+            }
+        }
+    }
+    if let Some(m) = new_mxcsr {
+        s.cpu.mxcsr = m;
+        let fpcr = fpcr_run(m, s.cpu.no_afp != 0, s.cpu.accurate_fp);
+        unsafe {
+            (FRAME_VA as *mut u32)
+                .byte_add(frame::MXCSR as usize)
+                .write_volatile(m as u32);
+            (*frame_ptr).fpcr = fpcr;
+            (*frame_ptr).fpsr = 0;
+            (FRAME_VA as *mut u8)
+                .add(frame::SIMD_FLAGS as usize)
+                .write_volatile(0);
+        }
+    }
+    if rfbm & 2 != 0 {
+        if restore & 2 != 0 {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    src.add(160),
+                    (&raw mut (*frame_ptr).q[XMM_VREG]).cast::<u8>(),
+                    256,
+                );
+            }
+        } else if !unsafe { frame_xmm_all_zero(frame_ptr) } {
+            unsafe {
+                core::ptr::write_bytes(
+                    (&raw mut (*frame_ptr).q[XMM_VREG]).cast::<u8>(),
+                    0,
+                    256,
+                );
+            }
+        }
+    }
+    if rfbm & 4 != 0 {
+        if restore & 4 != 0 {
+            for q in 0..32usize {
+                set_ymm_hi(q, unsafe { (src.add(AVX + 8 * q) as *const u64).read_unaligned() });
+            }
+        } else if !avx_in_init() {
+            for q in 0..32usize {
+                set_ymm_hi(q, 0);
+            }
+        }
+    }
+    if s.cpu.fcw != old_fcw || s.cpu.mxcsr != old_mxcsr {
+        *recheck_context = true;
+    }
+    true
 }
