@@ -1450,7 +1450,8 @@ fn control_socket_key() {
 fn display_keys() {
     let _env = lock();
     let boot = |c: &Config| to_boot(c, "RT".into(), vec![7], None).unwrap();
-    let default = natemu::display::Spec { vram_mib: 32, width: 1024, height: 768 };
+    use natemu::display::{Device, Spec};
+    let default = Spec { vram_mib: 32, width: 1024, height: 768, ..Spec::default() };
     let c = load_old(&[]).unwrap();
     assert!(!c.display_on && c.display == default && boot(&c).display.is_none(), "no display by default");
     let (_, c) = load_file(MIN, &[]);
@@ -1458,18 +1459,28 @@ fn display_keys() {
     let (_, c) = load_file(&format!("{MIN}[display]\ndevice = \"bochs\"\n"), &[]);
     assert_eq!(boot(&c.unwrap()).display, Some(default), "the defaults");
     let (_, c) = load_file(&format!("{MIN}[display]\ndevice = \"bochs\"\nvram_mib = 32\nwidth = 1920\nheight = 1080\n"), &[]);
-    let want = natemu::display::Spec { vram_mib: 32, width: 1920, height: 1080 };
+    let want = Spec { vram_mib: 32, width: 1920, height: 1080, ..Spec::default() };
     assert_eq!(boot(&c.unwrap()).display, Some(want));
     let c = load_old(&["--set", "display.device=bochs", "--set", "display.vram_mib=64", "--set", "display.width=2560",
                        "--set", "display.height=1600"]).unwrap();
-    assert_eq!(boot(&c).display, Some(natemu::display::Spec { vram_mib: 64, width: 2560, height: 1600 }));
+    assert_eq!(boot(&c).display, Some(Spec { vram_mib: 64, width: 2560, height: 1600, ..Spec::default() }));
+    // virtio-gpu: its own fallback default of 16 MiB unless vram_mib is given; the maxima
+    let (_, c) = load_file(&format!("{MIN}[display]\ndevice = \"virtio-gpu\"\n"), &[]);
+    let gpu = Spec { device: Device::VirtioGpu, vram_mib: 16, ..Spec::default() };
+    assert_eq!(boot(&c.unwrap()).display, Some(gpu), "virtio-gpu's defaults");
+    let (_, c) = load_file(&format!("{MIN}[display]\ndevice = \"virtio-gpu\"\nvram_mib = 32\nmax_width = 1920\nmax_height = 1080\n"), &[]);
+    assert_eq!(boot(&c.unwrap()).display, Some(Spec { vram_mib: 32, max_width: 1920, max_height: 1080, ..gpu }));
+    let c = load_old(&["--set", "display.device=virtio-gpu", "--set", "display.max_width=2560", "--set", "display.max_height=1600"]).unwrap();
+    assert_eq!(boot(&c).display, Some(Spec { max_width: 2560, max_height: 1600, ..gpu }));
     let (_, c) = load_file(&format!("{MIN}[display]\ndevice = \"bochs\"\nwidth = 800\n"), &["--set", "display.device=none",
                                                                                              "--set", "display.width=640"]);
     let c = c.unwrap();
     assert!(!c.display_on && c.display.width == 640 && boot(&c).display.is_none(), "--set wins over the file");
     // refusals, each naming the key
     for (toml, want) in [
-        ("device = \"vga\"\n", "vm.toml: display.device: unknown display device \"vga\": bochs or none"),
+        ("device = \"vga\"\n", "vm.toml: display.device: unknown display device \"vga\": bochs, virtio-gpu or none"),
+        ("device = \"virtio-gpu\"\nmax_width = 800\n", "vm.toml: display.max_width, display.max_height: 800 x 2160"),
+        ("device = \"virtio-gpu\"\nmax_width = 4096\n", "vm.toml: display.max_width, display.max_height: 4096 x 2160"),
         ("device = \"bochs\"\nvram_mib = 3\n", "vm.toml: display.vram_mib: 3: a power of two from 4 to 64 (MiB)"),
         ("device = \"bochs\"\nvram_mib = 2\n", "vm.toml: display.vram_mib: 2: a power of two"),
         ("device = \"bochs\"\nvram_mib = 128\n", "vm.toml: display.vram_mib: 128: a power of two from 4 to 64"),

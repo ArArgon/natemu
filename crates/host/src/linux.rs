@@ -196,6 +196,8 @@ struct Wanted {
     mapped_testdev: bool,
     /// The display ([`Boot::display`]).
     display: bool,
+    /// The display is the virtio-gpu one ([`crate::display::Device::VirtioGpu`]): it takes an INTx line.
+    display_line: bool,
     /// The virtio tablet ([`Boot::tablet`]).
     tablet: bool,
     /// The slot the machine type's chipset functions hold (a firmware boot: `pci::chipset::SLOT`), which no device here
@@ -217,6 +219,7 @@ impl Wanted {
             testdev: false,
             mapped_testdev: false,
             display: false,
+            display_line: false,
             tablet: false,
             chipset: None,
         }
@@ -234,7 +237,7 @@ enum Kind {
     TestDev,
     /// The mapped-memory test function ([`crate::pci::mapped_testdev`]): function 0 of its slot, no INTx line.
     MappedTestDev,
-    /// The display ([`crate::display`]): function 0 of its slot, no INTx line.
+    /// The display ([`crate::display`]): function 0 of its slot; an INTx line only as virtio-gpu.
     Display,
     /// The virtio tablet ([`crate::virtio::Tablet`]): virtio-PCI only, after the display, with an INTx line.
     Tablet,
@@ -438,16 +441,21 @@ fn place_lines(w: &Wanted, shared: bool) -> Result<Vec<Placed>> {
             intx: 0,
         });
     }
-    // The tablet's line, after every other function's.
-    if let Some(i) = out.iter().position(|p| p.kind == Kind::Tablet) {
+    // The virtio-gpu display's line, then the tablet's, after every other function's (so no earlier line moves).
+    for (on, kind, err) in [
+        (w.display_line, Kind::Display, "display.device: no interrupt line left for virtio-gpu (lines 16-23 are all held)"),
+        (w.tablet, Kind::Tablet, "machine.tablet: no interrupt line left for the tablet (lines 16-23 are all held)"),
+    ] {
+        let Some(i) = out.iter().position(|p| on && p.kind == kind) else { continue };
         let line = if shared {
-            pool.get(next % pool.len().max(1)).copied()
+            let l = pool.get(next % pool.len().max(1)).copied();
+            next += 1;
+            l
         } else {
             let assigned: Vec<u32> = out.iter().filter(|p| p.pci).map(|p| p.intx).collect();
             pool.iter().copied().find(|l| !assigned.contains(l))
         };
-        out[i].intx =
-            line.ok_or("machine.tablet: no interrupt line left for the tablet (lines 16-23 are all held)")?;
+        out[i].intx = line.ok_or(err)?;
     }
     Ok(out)
 }
@@ -479,15 +487,16 @@ struct LaunchPlan {
     layout: Layout,
 }
 
-/// Whether a placed device has an interrupt line (the test functions and the display have none, so no `_PRT` entry).
-fn has_line(kind: Kind) -> bool {
-    !matches!(kind, Kind::TestDev | Kind::MappedTestDev | Kind::Display)
+/// Whether a placed device has an interrupt line (the test functions and the Bochs display have none, so no `_PRT`
+/// entry; the virtio-gpu display has one).
+fn has_line(p: &Placed) -> bool {
+    !matches!(p.kind, Kind::TestDev | Kind::MappedTestDev) && (p.kind != Kind::Display || p.intx != 0)
 }
 /// What the root bridge describes of `placed` (every boot kind's tables): each PCI function with an interrupt line as
 /// (slot, GSI), sorted, for `_PRT`; and whether some function has an I/O BAR (only the test function has).
 fn pci_functions(placed: &[Placed]) -> (Vec<(u8, u32)>, bool) {
     let mut functions: Vec<(u8, u32)> =
-        placed.iter().filter(|p| p.pci && has_line(p.kind)).map(|p| (p.slot, p.intx)).collect();
+        placed.iter().filter(|p| p.pci && has_line(p)).map(|p| (p.slot, p.intx)).collect();
     functions.sort_unstable();
     (functions, placed.iter().any(|p| p.kind == Kind::TestDev))
 }
@@ -524,7 +533,7 @@ fn plan_tables_with(
     board: boot::acpi::Board,
 ) -> Result<LaunchPlan> {
     let layout = layout_of(placed, ram)?;
-    let manifest: Vec<_> = placed.iter().filter(|p| !p.pci && has_line(p.kind)).map(|p| p.res).collect();
+    let manifest: Vec<_> = placed.iter().filter(|p| !p.pci && has_line(p)).map(|p| p.res).collect();
     let (functions, io_window) = pci_functions(placed);
     let root = boot::acpi::RootBridge {
         functions: &functions,
@@ -756,6 +765,7 @@ impl Boot {
             testdev: self.debug.io.pci_testdev,
             mapped_testdev: self.debug.io.mapped_testdev,
             display: self.display.is_some(),
+            display_line: self.display.is_some_and(|d| d.device == crate::display::Device::VirtioGpu),
             tablet: self.tablet,
             chipset: self.firmware.is_some().then_some(crate::pci::chipset::SLOT),
         })
@@ -1073,7 +1083,22 @@ impl Boot {
             if p.kind == Kind::Display {
                 let spec = self.display.expect("placed only with a display");
                 let vram = crate::pci::DeviceMemory::new(spec.vram_mib << 20)?;
-                let d = crate::display::Display::new(vram, (spec.width, spec.height));
+                let d = match spec.device {
+                    crate::display::Device::Bochs => crate::display::Display::new(vram, (spec.width, spec.height)),
+                    crate::display::Device::VirtioGpu => {
+                        let (d, v) = crate::display::Display::virtio(
+                            vram,
+                            (spec.width, spec.height),
+                            (spec.max_width, spec.max_height),
+                            irqs.clone(),
+                            p.intx as usize,
+                            p.slot,
+                            bus_use == BusUse::Firmware,
+                        )?;
+                        virtio.push(v);
+                        d
+                    }
+                };
                 bus.add(p.slot, 0, d.clone())?;
                 display = Some(d);
                 continue;
@@ -2625,6 +2650,7 @@ mod placement_tests {
             testdev: false,
             mapped_testdev: false,
             display: false,
+            display_line: false,
             tablet: false,
             chipset: None,
         }
@@ -2839,7 +2865,7 @@ mod placement_tests {
         for (w, slot) in [
             (wanted(&[], Mmio), 1),
             (wanted(&[Mmio; 3], Mmio), 1),
-            (Wanted { rng: Some(Pci), disks: vec![], net: None, consoles: vec![], ahci: false, testdev: false, mapped_testdev: false, display: false, tablet: false, chipset: None }, 1),
+            (Wanted { rng: Some(Pci), disks: vec![], net: None, consoles: vec![], ahci: false, testdev: false, mapped_testdev: false, display: false, display_line: false, tablet: false, chipset: None }, 1),
             (wanted(&[], Pci), 1),
             (wanted(&[Pci], Pci), 4),
             (wanted(&[Pci; 3], Pci), 6),
@@ -2915,7 +2941,7 @@ mod placement_tests {
             "machine.tablet: no interrupt line left for the tablet (lines 16-23 are all held)"
         );
         assert_eq!(
-            place(&Wanted { display: true, tablet: true, ..wanted(&[Pci; 28], Pci) }).unwrap_err(),
+            place(&Wanted { display: true, display_line: false, tablet: true, ..wanted(&[Pci; 28], Pci) }).unwrap_err(),
             "machine.tablet: PCI slots 1-31 are all used"
         );
     }

@@ -81,6 +81,18 @@ pub(crate) trait Model: Send + Sync {
     /// reply is cut to it and counted. Runs without the state lock; returns promptly and never waits for the guest
     /// or a backend.
     fn request(&self, queue: u16, readable: &[u8], last: bool, writable: usize) -> Reply;
+    /// [`Model::request`] with `guest`, read-only access to guest RAM for this request (virtio-gpu reads resources'
+    /// backing at a flush). The default ignores it.
+    fn request_with(
+        &self,
+        queue: u16,
+        readable: &[u8],
+        last: bool,
+        writable: usize,
+        _guest: &mut dyn GuestReader,
+    ) -> Reply {
+        self.request(queue, readable, last, writable)
+    }
     /// DRIVER_OK: `port` serves this incarnation. Under the state lock: record and signal only (never a port call).
     fn started(&self, port: ModelPort);
     /// Device reset. Under the state lock: record and signal only.
@@ -88,6 +100,74 @@ pub(crate) trait Model: Send + Sync {
     /// Power-off drain: true once every accepted transmit byte has reached its backend. Polled, never waits; turns
     /// true within the model's own grace, discarding (and counting) what its backend did not take by then.
     fn drain(&self) -> bool;
+}
+
+/// What a guest read through [`GuestReader::read`] came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Read {
+    /// Every byte was read.
+    Done,
+    /// A reset or stop overtook the request: nothing more may be read or published for it.
+    Canceled,
+    /// An extent is not wholly installed guest RAM: nothing was read (the model answers the guest an error).
+    Outside,
+}
+/// Read-only guest RAM for one model request ([`Model::request_with`]): windowless copies under the request's
+/// identity, as the owner's own reads of a chain, so a reset cancels the next batch. Every extent is checked against
+/// installed RAM before any copy (a copy of a span outside it would fail the VM).
+pub(crate) trait GuestReader {
+    /// Reads `extents` (guest-physical address, length) back to back into `bytes`, exactly their total length, in
+    /// batches of at most one copy's bytes and spans.
+    fn read(&mut self, extents: &[(u64, usize)], bytes: &mut [u8]) -> crate::Result<Read>;
+    /// Whether `len` bytes at `gpa` are wholly installed guest RAM (checked only; nothing is read).
+    fn in_ram(&self, gpa: u64, len: u64) -> bool;
+    /// Whether the request's incarnation is still current (no reset closing it).
+    fn current(&self) -> bool;
+}
+/// The owner's [`GuestReader`] for one request.
+struct Reader<'a> {
+    device: &'a Virtio,
+    guest: Guest<'a>,
+    id: Identity,
+}
+impl GuestReader for Reader<'_> {
+    fn read(&mut self, extents: &[(u64, usize)], mut bytes: &mut [u8]) -> crate::Result<Read> {
+        assert_eq!(extents.iter().map(|e| e.1).sum::<usize>(), bytes.len(), "a read's buffer is its extents' length");
+        if !extents.iter().all(|&(gpa, len)| len == 0 || self.in_ram(gpa, len as u64)) {
+            return Ok(Read::Outside);
+        }
+        // Split into batches of at most MAX_BYTES and MAX_SPANS, an extent across batches where it must.
+        let mut pending = extents.iter().copied().filter(|e| e.1 > 0).peekable();
+        let mut carry: Option<(u64, usize)> = None;
+        loop {
+            let mut batch: Vec<(u64, usize)> = Vec::new();
+            let mut size = 0;
+            while batch.len() < MAX_SPANS && size < MAX_BYTES {
+                let Some((gpa, len)) = carry.take().or_else(|| pending.next()) else { break };
+                let n = len.min(MAX_BYTES - size);
+                batch.push((gpa, n));
+                size += n;
+                if n < len {
+                    carry = Some((gpa + n as u64, len - n));
+                }
+            }
+            if batch.is_empty() {
+                return Ok(Read::Done);
+            }
+            let (now, rest) = std::mem::take(&mut bytes).split_at_mut(size);
+            bytes = rest;
+            let mut reads = gather(batch.into_iter(), now);
+            if !self.device.copy(self.guest, self.id, &mut reads, None)? {
+                return Ok(Read::Canceled);
+            }
+        }
+    }
+    fn in_ram(&self, gpa: u64, len: u64) -> bool {
+        len > 0 && self.guest.backing.ram.range(gpa, len).is_some()
+    }
+    fn current(&self) -> bool {
+        self.device.current(self.id)
+    }
 }
 
 /// One device incarnation's endpoint for its model ([`Model::started`]): data for DeviceWrites queues, and resuming
@@ -213,6 +293,23 @@ impl ModelPort {
             if let Profile::Model(hosted) = &device.profile {
                 *hosted.ready.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(ready));
             }
+        }
+    }
+    /// The device configuration changed (virtio 1.2 §2.5.2, virtio-gpu's `events_read`): sets the ISR's configuration
+    /// bit and sends the configuration vector, as a device failure does, while this incarnation is live (DRIVER_OK).
+    /// Nothing after a reset. Takes the state lock: never call it holding a lock [`Model::reset`] takes.
+    pub fn config_changed(&self) {
+        let Some(device) = self.device.upgrade() else {
+            return;
+        };
+        let mut s = device.lock();
+        if s.generation != self.generation || s.stopped || s.status & super::status::DRIVER_OK == 0 {
+            return;
+        }
+        s.interrupt |= super::CONFIG_CHANGE;
+        device.irq(&s);
+        if let Some(pci) = device.pci.get() {
+            pci.trigger(&s.vectors, 0, true);
         }
     }
     /// A `Busy` request of `queue` may be offered again.
@@ -401,9 +498,10 @@ impl Virtio {
                 return Ok(Request::Canceled);
             }
             let last = request.offset + piece.len() == total;
+            let mut reader = Reader { device: self, guest, id: request.id };
             match hosted
                 .model
-                .request(request.id.queue as u16, &piece, last, room)
+                .request_with(request.id.queue as u16, &piece, last, room, &mut reader)
             {
                 Reply::Busy => {
                     request.piece = Some(piece);

@@ -17,6 +17,8 @@ mod slirp;
 pub(crate) use block::CALL_LIMIT as DISK_CALL_LIMIT;
 pub(crate) use console::{Console, SUN_PATH, claim_socket_path};
 pub use input::{Tablet, TabletInput};
+pub use model::ModelPort;
+pub(crate) use model::{Direction, GuestReader, Model, QueueSpec, Read, Reply};
 pub use net::{Frame, Gso, Offloads, PacketPort, RxChecksum, RxMeta, TxMeta};
 pub use slirp::{ForwardProtocol, PortForward, Slirp, SlirpOptions};
 #[cfg(feature = "testing")]

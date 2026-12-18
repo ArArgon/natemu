@@ -1,6 +1,8 @@
 //! The virtio-PCI transport (virtio 1.2 4.1): one PCI function per device, its configuration space (PCI 3.0 6.1) with
 //! an MSI-X capability (PCI 3.0 6.8.2) and the four virtio vendor capabilities (virtio 1.2 4.1.4), and BAR0 holding
-//! the common configuration, ISR, device configuration, notification area, MSI-X table and PBA.
+//! the common configuration, ISR, device configuration, notification area, MSI-X table and PBA. A composite function
+//! ([`Virtio::pci_composite`], the virtio-gpu display) puts those structures in another BAR beside BARs its owner
+//! serves; every capability then names that BAR.
 //!
 //! Common-configuration fields with an MMIO equivalent go to that MMIO register through [`Virtio::locked_access`], so
 //! resets, deferral and ordering are the MMIO front end's; the rest are private registers (`reg::PCI`-tagged
@@ -92,8 +94,6 @@ const INTX_DISABLE: u16 = 1 << 10;
 const INTERRUPT_STATUS: u32 = 1 << 19;
 /// Interrupt Pin 1 = INTA# (PCI 3.0 6.2.4), in bits 15:8 of configuration register 15.
 const INTA: u32 = 1 << 8;
-/// The function's one BAR request: BAR0, 32-bit memory.
-const REQUESTS: [(u8, bus::BarKind, u64); 1] = [(0, bus::BarKind::Mem32, BAR_LEN)];
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -122,9 +122,9 @@ impl PciSubclass for Subclass {
 /// the notification capability (4.1.4.4); the two header bytes (ID, next) are `add_capability`'s.
 struct VendorCap(Vec<u8>);
 impl VendorCap {
-    fn new(cfg_type: u8, offset: u64, extra: &[u8]) -> Self {
+    fn new(cfg_type: u8, bar: u8, offset: u64, extra: &[u8]) -> Self {
         // cap_len counts the whole capability, its two header bytes included.
-        let mut b = vec![(16 + extra.len()) as u8, cfg_type, 0, 0, 0, 0];
+        let mut b = vec![(16 + extra.len()) as u8, cfg_type, bar, 0, 0, 0];
         b.extend((offset as u32).to_le_bytes());
         b.extend((STRUCTURE as u32).to_le_bytes());
         b.extend(extra);
@@ -146,8 +146,11 @@ pub(super) struct Transport {
     msix: Arc<Mutex<MsixConfig>>,
     /// The ISR (`State::interrupt`), stored under the state lock: read by configuration accesses, which never take it.
     isr: AtomicU32,
-    /// BAR0 as it decodes, published under the configuration lock.
+    /// The BARs as they decode, published under the configuration lock: the virtio structures' and, for a composite
+    /// function, its owner's.
     bars: bus::Bars,
+    /// The launch-time BAR requests ([`bus::Function::bar_requests`]).
+    requests: Vec<(u8, bus::BarKind, u64)>,
     /// The command register's Bus Master bit, stored under the configuration lock; MSI-X's gate (`set_gate`): a
     /// message is sent or released only while it is set, else held pending, without the configuration lock on the
     /// delivery path. The device itself keeps processing requests (QEMU blocks DMA instead).
@@ -316,8 +319,35 @@ impl Virtio {
     pub(super) fn pci_with(self: &Arc<Self>, slot: u8, deliver: Deliver) -> Arc<PciFunction> {
         self.pci_as(slot, deliver, self.profile.device_id() as u16)
     }
+    /// A composite function for `slot` (the virtio-gpu display, `crate::display`): the virtio structures and MSI-X in
+    /// BAR `bar` instead of BAR0, beside `extra` BARs (index, kind, length, prefetchable) that the caller serves itself:
+    /// the returned function answers configuration space and BAR `bar`; the caller routes the other BARs' accesses
+    /// and mapped memory. `firmware` gives the Subsystem Device ID as [`Self::pci_firmware`] does.
+    pub fn pci_composite(
+        self: &Arc<Self>,
+        slot: u8,
+        firmware: bool,
+        bar: u8,
+        extra: &[(u8, bus::BarKind, u64, bool)],
+    ) -> Arc<dyn bus::Function> {
+        let irqs = self.irqs.clone();
+        let id = self.profile.device_id() as u16;
+        let subsystem = if firmware { SUBSYSTEM_BASE + id } else { id };
+        self.pci_shaped(slot, Arc::new(move |address, data| { irqs.msi(address, data); }), subsystem, bar, extra)
+    }
     /// [`Self::pci_with`] with the PCI Subsystem Device ID `subsystem`.
     fn pci_as(self: &Arc<Self>, slot: u8, deliver: Deliver, subsystem: u16) -> Arc<PciFunction> {
+        self.pci_shaped(slot, deliver, subsystem, 0, &[])
+    }
+    /// [`Self::pci_as`] with the virtio structures in BAR `bar` and the `extra` BARs ([`Self::pci_composite`]).
+    fn pci_shaped(
+        self: &Arc<Self>,
+        slot: u8,
+        deliver: Deliver,
+        subsystem: u16,
+        virtio_bar: u8,
+        extra: &[(u8, bus::BarKind, u64, bool)],
+    ) -> Arc<PciFunction> {
         let id = self.profile.device_id() as u16;
         // One vector per queue and one for configuration changes.
         let vectors = self.profile.queue_count() as u16 + 1;
@@ -345,18 +375,35 @@ impl Virtio {
             subsystem, // kernel boots: the virtio device ID; firmware boots: 40H + it (`pci_firmware`)
             Some(msix.clone()),
         );
-        // BAR0: 32-bit, non-prefetchable memory (PCI 3.0 6.2.5.1), where a firmware would put it.
+        // A composite's own BARs first (in index order, as a firmware sizes them), then the virtio BAR.
+        let mut requests = Vec::new();
+        for &(index, kind, len, prefetch) in extra {
+            let prefetch = if prefetch {
+                PciBarPrefetchable::Prefetchable
+            } else {
+                PciBarPrefetchable::NotPrefetchable
+            };
+            let bar = PciBarConfiguration::new(index.into(), len, kind.into(), prefetch);
+            config.add_pci_bar(&bar).expect("composite BAR");
+            requests.push((index, kind, len));
+        }
+        // The virtio BAR (BAR0 alone): 32-bit, non-prefetchable memory (PCI 3.0 6.2.5.1), where a firmware would put it.
         let bar = PciBarConfiguration::new(
-            0,
+            virtio_bar.into(),
             BAR_LEN,
             PciBarRegionType::Memory32BitRegion,
             PciBarPrefetchable::NotPrefetchable,
-        )
-        .set_address(bus::platform::Window::KERNEL.bar(slot).into());
-        config.add_pci_bar(&bar).expect("BAR0");
+        );
+        let bar = if extra.is_empty() {
+            bar.set_address(bus::platform::Window::KERNEL.bar(slot).into())
+        } else {
+            bar
+        };
+        config.add_pci_bar(&bar).expect("virtio BAR");
+        requests.push((virtio_bar, bus::BarKind::Mem32, BAR_LEN));
         // Capabilities (PCI 3.0 6.7; add_capability sets the status register's Capabilities List bit): MSI-X with
-        // table and PBA in BAR0 (PCI 3.0 6.8.2), then the virtio structures (virtio 1.2 4.1.4).
-        let cap = MsixCap::new(0, vectors, TABLE as u32, 0, PBA as u32);
+        // table and PBA in the virtio BAR (PCI 3.0 6.8.2), then the virtio structures (virtio 1.2 4.1.4).
+        let cap = MsixCap::new(virtio_bar, vectors, TABLE as u32, virtio_bar, PBA as u32);
         config.add_capability(&cap).expect("MSI-X capability");
         let multiplier = (MULTIPLIER as u32).to_le_bytes();
         for (cfg_type, offset, extra) in [
@@ -365,7 +412,7 @@ impl Virtio {
             (ISR_CFG, ISR, &[][..]),
             (DEVICE_CFG, DEVICE, &[][..]),
         ] {
-            let cap = VendorCap::new(cfg_type, offset, extra);
+            let cap = VendorCap::new(cfg_type, virtio_bar, offset, extra);
             config.add_capability(&cap).expect("virtio capability");
         }
         // Interrupt Line: the GSI, as a firmware routes INTA# (PCI 3.0 6.2.4; the pin is added in `config_read`).
@@ -374,7 +421,8 @@ impl Virtio {
             config: Mutex::new(config),
             msix,
             isr: AtomicU32::new(0),
-            bars: bus::Bars::new(&REQUESTS),
+            bars: bus::Bars::new(&requests),
+            requests,
             bus_master,
             irqs: self.irqs.clone(),
             gsi: self.gsi,
@@ -519,13 +567,13 @@ impl bus::Function for PciFunction {
         self.transport().bars.get()
     }
     fn bar_requests(&self) -> Vec<(u8, bus::BarKind, u64)> {
-        REQUESTS.to_vec()
+        self.transport().requests.clone()
     }
     fn assign(&self, index: u8, base: u64) {
         let t = self.transport();
         t.bars.assign(&mut lock(&t.config), index, base);
     }
-    /// One BAR0 access (BAR0 is the function's only BAR, so `_bar` is 0). An offset or width no structure defines reads zero and ignores a write (the stated leniency:
+    /// One access to the virtio BAR (BAR0, or a composite's virtio BAR: its owner routes only that BAR here). An offset or width no structure defines reads zero and ignores a write (the stated leniency:
     /// it does not stop the vCPU).
     fn bar_access(&self, vcpu: usize, _bar: u8, offset: u64, size: u64, value: Option<u64>) -> Access {
         let d = &self.0;

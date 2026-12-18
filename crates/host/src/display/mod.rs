@@ -15,6 +15,13 @@
 //! (a row the guest rewrites during the copy may show part old, part new, as a scan-out would).
 //! [`Display::framebuffer`] hands out the mode with the framebuffer's read-only descriptor, for a client to map.
 //! [`Display::wait_change`] lets the control server follow the change counter without polling.
+//!
+//! **virtio-gpu** (`[display] device = "virtio-gpu"`, [`Display::virtio`]): one VGA-compatible function (1AF4:1050,
+//! class 030000H) whose BAR0 is the same mapped fallback framebuffer and BAR2 the same Bochs registers (so firmware
+//! drives it as a Bochs display), with the virtio-gpu device ([`virtio_gpu`]) on the virtio-PCI transport in BAR4. The
+//! transport owns the one configuration space; this function routes BAR4 to it and serves BAR0 and BAR2 as the Bochs
+//! display does. The picture shown is the fallback's (the Bochs mode) until the guest's first flush after a scanout is
+//! set, then the virtio picture (a [`Mode`] with `present`, in the present object) until a device reset.
 use crate::devices::{Access, mask};
 use crate::pci::configuration::PciConfiguration;
 use crate::pci::{BARS, Bar, BarKind, Bars, DeviceMemory, Function};
@@ -24,18 +31,33 @@ use std::time::Duration;
 
 pub mod bochs;
 pub mod edid;
+pub mod virtio_gpu;
 
 /// A picture's geometry in the framebuffer: `width` x `height` pixels of 32 bits, rows `stride` bytes apart from byte
 /// `offset`; each pixel x8r8g8b8 in little-endian byte order (B, G, R, X in memory) or, when `big_endian`, in
-/// big-endian byte order (X, R, G, B).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// big-endian byte order (X, R, G, B). `present`: the picture is in the virtio-gpu present object (kind `present`,
+/// version 1; offsets count from the object's start), not the fallback framebuffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mode {
     pub width: u32,
     pub height: u32,
     pub stride: u32,
     pub offset: u64,
     pub big_endian: bool,
+    pub present: bool,
 }
+
+/// `[display] device`: which display function.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Device {
+    /// QEMU's `bochs-display` (the default).
+    #[default]
+    Bochs,
+    /// The VGA-compatible virtio-gpu function (module documentation).
+    VirtioGpu,
+}
+/// virtio-gpu's default `max_width` x `max_height`.
+pub const MAX_DEFAULT: (u32, u32) = (3840, 2160);
 
 /// The framebuffer's least and greatest size, in MiB (`[display] vram_mib`, a power of two between them). The greatest is
 /// what launch-time BAR placement admits beside BAR2 and the other functions (`crate::pci::place`): memory BARs go
@@ -45,26 +67,36 @@ pub struct Mode {
 pub const VRAM_MIB_MIN: u64 = 4;
 pub const VRAM_MIB_MAX: u64 = 64;
 
-/// A launch's display (`[display]`): `vram_mib` MiB of framebuffer and the EDID's preferred mode, `width` x `height`.
+/// A launch's display (`[display]`): `vram_mib` MiB of framebuffer and the EDID's preferred mode, `width` x `height`;
+/// with virtio-gpu, the largest size the guest may be asked for and show, `max_width` x `max_height`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Spec {
+    pub device: Device,
     pub vram_mib: u64,
     pub width: u32,
     pub height: u32,
+    pub max_width: u32,
+    pub max_height: u32,
 }
 impl Default for Spec {
-    /// 32 MiB and 1024 x 768. QEMU's `bochs-display` has 16; a compositor (Weston) at 1920 x 1080 needs room for
-    /// fbcon's buffer and its own two, which 16 MiB lacks.
+    /// Bochs, 32 MiB and 1024 x 768. QEMU's `bochs-display` has 16; a compositor (Weston) at 1920 x 1080 needs room for
+    /// fbcon's buffer and its own two, which 16 MiB lacks. (virtio-gpu's fallback defaults to 16 MiB: the launch file
+    /// reader applies [`VIRTIO_VRAM_MIB`] when `vram_mib` is not set.)
     fn default() -> Self {
-        Spec { vram_mib: 32, width: 1024, height: 768 }
+        Spec { device: Device::Bochs, vram_mib: 32, width: 1024, height: 768, max_width: MAX_DEFAULT.0, max_height: MAX_DEFAULT.1 }
     }
 }
+/// virtio-gpu's default fallback framebuffer, in MiB: firmware and boot pictures only (the guest's desktop lives in
+/// guest RAM).
+pub const VIRTIO_VRAM_MIB: u64 = 16;
 impl Spec {
     /// `Err` naming the `display.` key when the framebuffer size is not a power of two from [`VRAM_MIB_MIN`] to
     /// [`VRAM_MIB_MAX`], when the EDID cannot describe the preferred mode ([`edid::fits`]), or when the framebuffer holds
     /// fewer than two frames of it (Linux's `drm_vram_helper_mode_valid` drops a mode larger than half of video memory).
+    /// With virtio-gpu also `max_width` and `max_height`: each at least `width` and `height`, and a mode the EDID can
+    /// describe.
     pub fn check(&self) -> Result<(), String> {
-        let Spec { vram_mib: v, width: w, height: h } = *self;
+        let Spec { vram_mib: v, width: w, height: h, .. } = *self;
         if !v.is_power_of_two() || !(VRAM_MIB_MIN..=VRAM_MIB_MAX).contains(&v) {
             return Err(format!(
                 "display.vram_mib: {v}: a power of two from {VRAM_MIB_MIN} to {VRAM_MIB_MAX} (MiB)"
@@ -83,6 +115,16 @@ impl Spec {
                 "display.vram_mib: {v} MiB holds fewer than two {w} x {h} frames; {w} x {h} needs at least {need}"
             ));
         }
+        if self.device == Device::VirtioGpu {
+            let (mw, mh) = (self.max_width, self.max_height);
+            if mw < w || mh < h || !edid::fits(mw, mh) {
+                return Err(format!(
+                    "display.max_width, display.max_height: {mw} x {mh}: at least display.width x display.height \
+                     ({w} x {h}) and a mode the EDID can describe (each at most 4095, a 60 Hz pixel clock of at most \
+                     655.25 MHz)"
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -91,9 +133,40 @@ impl Spec {
 #[derive(Default)]
 struct State {
     registers: bochs::Registers,
+    /// The Bochs registers' mode, and the virtio picture's while it shows (virtio-gpu).
+    bochs: Option<Mode>,
+    present: Option<Mode>,
+    /// The mode shown: the virtio picture's, else the fallback's.
     mode: Option<Mode>,
     changes: u64,
 }
+impl State {
+    /// Re-evaluates the shown mode; counts and signals a change.
+    fn update(&mut self, changed: &Condvar) {
+        let mode = self.present.or(self.bochs);
+        if mode != self.mode {
+            self.mode = mode;
+            self.changes += 1;
+            changed.notify_all();
+        }
+    }
+}
+/// The published mode, shared with the virtio-gpu model (which reports its picture).
+#[derive(Default)]
+struct Published {
+    state: Mutex<State>,
+    /// Notified when the change counter moves.
+    changed: Condvar,
+}
+
+/// The virtio half of a virtio-gpu display.
+struct Gpu {
+    /// The virtio-PCI transport's function: configuration space and BAR4.
+    function: Arc<dyn Function>,
+    model: Arc<virtio_gpu::VirtioGpu>,
+}
+/// The virtio BAR of a virtio-gpu display.
+pub const VIRTIO_BAR: u8 = 4;
 
 /// The display function.
 pub struct Display {
@@ -102,9 +175,8 @@ pub struct Display {
     bars: Bars,
     vram: Arc<DeviceMemory>,
     edid: [u8; 128],
-    state: Mutex<State>,
-    /// Notified when the change counter moves.
-    changed: Condvar,
+    published: Arc<Published>,
+    gpu: Option<Gpu>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -125,9 +197,56 @@ impl Display {
             bars,
             edid: edid::block(preferred.0, preferred.1),
             vram,
-            state: Mutex::new(State::default()),
-            changed: Condvar::new(),
+            published: Arc::default(),
+            gpu: None,
         })
+    }
+    /// A virtio-gpu display (module documentation) for PCI `slot`: `vram` the fallback framebuffer (BAR0), the EDID in
+    /// BAR2 and the size reported until a client sets one `preferred`, pictures up to `max`. `firmware`: the Subsystem
+    /// Device ID a firmware boot needs. The virtio device goes to the caller's owner threads.
+    pub fn virtio(
+        vram: Arc<DeviceMemory>,
+        preferred: (u32, u32),
+        max: (u32, u32),
+        irqs: crate::irq::Irqs,
+        gsi: usize,
+        slot: u8,
+        firmware: bool,
+    ) -> crate::Result<(Arc<Self>, Arc<crate::virtio::Virtio>)> {
+        let published = Arc::new(Published::default());
+        let p = published.clone();
+        let model = virtio_gpu::VirtioGpu::new(
+            preferred,
+            max,
+            Box::new(move |mode| {
+                let mut s = lock(&p.state);
+                s.present = mode;
+                s.update(&p.changed);
+            }),
+        )?;
+        let device = crate::virtio::Virtio::model(irqs, gsi, model.clone());
+        let bochs = bochs::requests(vram.len());
+        let extra: Vec<_> = bochs.iter().map(|&(i, k, l)| (i, k, l, i == 0)).collect();
+        let function = device.pci_composite(slot, firmware, VIRTIO_BAR, &extra);
+        let requests = function.bar_requests();
+        let display = Arc::new(Display {
+            config: Mutex::new(bochs::configuration(&[])),
+            bars: Bars::new(&requests),
+            requests,
+            edid: edid::block(preferred.0, preferred.1),
+            vram,
+            published,
+            gpu: Some(Gpu { function, model }),
+        });
+        Ok((display, device))
+    }
+    /// The virtio-gpu model, if this is a virtio-gpu display.
+    pub fn gpu(&self) -> Option<&Arc<virtio_gpu::VirtioGpu>> {
+        self.gpu.as_ref().map(|g| &g.model)
+    }
+    /// Whether the guest follows `set_size` (virtio-gpu).
+    pub fn resizable(&self) -> bool {
+        self.gpu.is_some()
     }
     /// The framebuffer.
     pub fn vram(&self) -> &Arc<DeviceMemory> {
@@ -135,15 +254,15 @@ impl Display {
     }
     /// The published mode, if any.
     pub fn mode(&self) -> Option<Mode> {
-        lock(&self.state).mode
+        lock(&self.published.state).mode
     }
     /// How many times the published mode has changed (module documentation).
     pub fn changes(&self) -> u64 {
-        lock(&self.state).changes
+        lock(&self.published.state).changes
     }
     /// The published mode and the change counter, taken together.
     pub fn published(&self) -> (Option<Mode>, u64) {
-        let s = lock(&self.state);
+        let s = lock(&self.published.state);
         (s.mode, s.changes)
     }
 }
@@ -220,17 +339,26 @@ impl Display {
         if mode.width > SNAPSHOT_MAX.0 || mode.height > SNAPSHOT_MAX.1 {
             return Err(SnapshotError::TooLarge { width: mode.width, height: mode.height });
         }
+        if let (true, Some(g)) = (mode.present, &self.gpu) {
+            let p = g.model.present();
+            return Ok(frame(&mode, p.shared().len(), |at, words| p.read_words(at, words)));
+        }
         Ok(frame(&mode, self.vram.len(), |at, words| self.vram.read_words(at, words)))
     }
-    /// The published mode and the framebuffer's read-only descriptor (`DeviceMemory::fd`), none while no mode is
-    /// published.
-    pub fn framebuffer(&self) -> Option<(Mode, BorrowedFd<'_>)> {
-        self.mode().map(|m| (m, self.vram.fd()))
+    /// The published mode and the read-only descriptor of the memory it lies in, with that memory's size: the
+    /// framebuffer (`DeviceMemory::fd`), or the present object for a virtio picture; none while no mode is published.
+    pub fn framebuffer(&self) -> Option<(Mode, BorrowedFd<'_>, u64)> {
+        let mode = self.mode()?;
+        Some(match (mode.present, &self.gpu) {
+            (true, Some(g)) => (mode, g.model.present().shared().fd(), g.model.present().shared().len()),
+            _ => (mode, self.vram.fd(), self.vram.len()),
+        })
     }
     /// Waits until the change counter differs from `seen`, at most `timeout`; the counter then.
     pub fn wait_change(&self, seen: u64, timeout: Duration) -> u64 {
-        let s = lock(&self.state);
+        let s = lock(&self.published.state);
         let (s, _) = self
+            .published
             .changed
             .wait_timeout_while(s, timeout, |s| s.changes == seen)
             .unwrap_or_else(|e| e.into_inner());
@@ -238,17 +366,28 @@ impl Display {
     }
 }
 
+/// A virtio-gpu display's configuration space and BARs are its transport's (module documentation); a Bochs display's
+/// its own.
 impl Function for Display {
     fn config_read(&self, reg_idx: usize) -> u32 {
-        lock(&self.config).read_reg(reg_idx)
+        match &self.gpu {
+            Some(g) => g.function.config_read(reg_idx),
+            None => lock(&self.config).read_reg(reg_idx),
+        }
     }
     fn config_write(&self, reg_idx: usize, offset: u64, data: &[u8]) {
+        if let Some(g) = &self.gpu {
+            return g.function.config_write(reg_idx, offset, data);
+        }
         let mut config = lock(&self.config);
         let _ = config.write_config_register(reg_idx, offset, data);
         self.bars.publish(&config);
     }
     fn bars(&self) -> [Option<Bar>; BARS] {
-        self.bars.get()
+        match &self.gpu {
+            Some(g) => g.function.bars(),
+            None => self.bars.get(),
+        }
     }
     fn bar_requests(&self) -> Vec<(u8, BarKind, u64)> {
         self.requests.clone()
@@ -258,24 +397,27 @@ impl Function for Display {
         (bar == 0).then(|| self.vram.clone())
     }
     fn assign(&self, index: u8, base: u64) {
-        self.bars.assign(&mut lock(&self.config), index, base);
+        match &self.gpu {
+            Some(g) => g.function.assign(index, base),
+            None => self.bars.assign(&mut lock(&self.config), index, base),
+        }
     }
-    fn bar_access(&self, _: usize, bar: u8, offset: u64, size: u64, value: Option<u64>) -> Access {
+    fn bar_access(&self, vcpu: usize, bar: u8, offset: u64, size: u64, value: Option<u64>) -> Access {
         match bar {
+            VIRTIO_BAR if self.gpu.is_some() => {
+                self.gpu.as_ref().unwrap().function.bar_access(vcpu, bar, offset, size, value)
+            }
             2 => {
-                let mut s = lock(&self.state);
+                let p = &self.published;
+                let mut s = lock(&p.state);
                 let Some(value) = value else {
                     return Access::Completed(s.registers.read(&self.edid, self.vram.len(), offset, size));
                 };
                 s.registers.write(offset, size, value);
                 // Evaluated once per access, under the lock: a reader sees the mode before or after the whole
                 // access, never between the registers of a wide one.
-                let mode = s.registers.mode(self.vram.len());
-                if mode != s.mode {
-                    s.mode = mode;
-                    s.changes += 1;
-                    self.changed.notify_all();
-                }
+                s.bochs = s.registers.mode(self.vram.len());
+                s.update(&p.changed);
                 Access::Completed(0)
             }
             // BAR0 is mapped (`mapped`): guest accesses run natively on `vram`, and one that still reaches the bus
@@ -284,11 +426,17 @@ impl Function for Display {
             _ => Access::Refused,
         }
     }
-    fn bar_poll(&self, _: usize, _: u8, _: u64) -> Access {
-        Access::Refused
+    fn bar_poll(&self, vcpu: usize, bar: u8, token: u64) -> Access {
+        match &self.gpu {
+            Some(g) if bar == VIRTIO_BAR => g.function.bar_poll(vcpu, bar, token),
+            _ => Access::Refused,
+        }
     }
     fn quiesce(&self) -> crate::Result<bool> {
-        Ok(true)
+        match &self.gpu {
+            Some(g) => g.function.quiesce(),
+            None => Ok(true),
+        }
     }
 }
 
@@ -337,6 +485,7 @@ mod tests {
             stride: w * 4,
             offset: 0,
             big_endian: false,
+            present: false,
         }
     }
 
@@ -668,8 +817,16 @@ mod tests {
     /// frames of it in the framebuffer; each refusal names its key.
     #[test]
     fn spec_check() {
-        let spec = |vram_mib, width, height| Spec { vram_mib, width, height };
+        let spec = |vram_mib, width, height| Spec { vram_mib, width, height, ..Spec::default() };
         assert_eq!(Spec::default(), spec(32, 1024, 768));
+        assert_eq!((Spec::default().device, Spec::default().max_width, Spec::default().max_height), (Device::Bochs, 3840, 2160));
+        let gpu = |max_width, max_height| Spec { device: Device::VirtioGpu, vram_mib: 16, max_width, max_height, ..Spec::default() };
+        assert_eq!(gpu(3840, 2160).check(), Ok(()));
+        assert_eq!(gpu(1024, 768).check(), Ok(()));
+        for (w, h) in [(1023, 2160), (3840, 767), (4096, 2160), (4095, 2497)] {
+            assert!(gpu(w, h).check().unwrap_err().starts_with("display.max_width, display.max_height"), "{w} x {h}");
+        }
+        assert_eq!(Spec { max_width: 100, ..Spec::default() }.check(), Ok(()), "Bochs ignores the maxima");
         let fine = [spec(16, 1024, 768), spec(4, 640, 480), spec(64, 2560, 1600), spec(32, 2560, 1600), spec(4, 64, 64)];
         for ok in [&fine[..], &[spec(64, 4095, 2048)]].concat() {
             assert_eq!(ok.check(), Ok(()), "{ok:?}");
@@ -816,7 +973,7 @@ mod tests {
         assert_eq!(d.snapshot().unwrap().rgb, expected(65, h));
         // clipped: a mode whose last rows lie past a 4 KiB framebuffer reads them black, and reads nothing past it
         let len = 4096u64;
-        let mode = Mode { width: 8, height: 4, stride: 1024, offset: 2020, big_endian: false };
+        let mode = Mode { width: 8, height: 4, stride: 1024, offset: 2020, ..Mode::default() };
         let mut reads = Vec::new();
         let f = frame(&mode, len, |at, words| {
             reads.push((at, words.len()));
@@ -839,7 +996,7 @@ mod tests {
         assert!(d.framebuffer().is_none());
         modeset(&d, 640, 480);
         assert!(d.snapshot().is_ok());
-        assert_eq!(d.framebuffer().map(|(m, _)| m), Some(mode(640, 480)));
+        assert_eq!(d.framebuffer().map(|(m, _, n)| (m, n)), Some((mode(640, 480), 64 * MIB)));
         set(&d, ENABLE, 0);
         assert_eq!(d.snapshot(), Err(SnapshotError::NotEnabled), "disabled");
         modeset(&d, 2560, 1600);

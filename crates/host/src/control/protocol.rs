@@ -20,6 +20,16 @@ pub enum Call {
     Snapshot(Snapshot),
     /// `framebuffer`: the mode and the framebuffer's descriptor.
     Framebuffer,
+    /// `set_display_size`: the size the guest is asked to take (virtio-gpu).
+    SetDisplaySize(DisplaySize),
+}
+
+/// `set_display_size`'s parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisplaySize {
+    pub width: u32,
+    pub height: u32,
 }
 
 /// `snapshot`'s parameters: `format`, `"png"` (the default, and the only one).
@@ -282,6 +292,13 @@ impl Request {
                 _ => return Err(bad_params("snapshot takes params {\"format\": \"png\"}".into())),
             },
             "framebuffer" => none(Call::Framebuffer)?,
+            "set_display_size" => match params.clone() {
+                Some(p @ Value::Object(_)) => match serde_json::from_value::<DisplaySize>(p) {
+                    Ok(p) => Call::SetDisplaySize(p),
+                    Err(e) => return Err(bad_params(e.to_string())),
+                },
+                _ => return Err(bad_params("set_display_size takes params {\"width\": W, \"height\": H}".into())),
+            },
             _ => return Err(Rejected::new(id, ErrorCode::MethodNotFound)),
         };
         Ok(Request { id, call })
@@ -417,6 +434,14 @@ mod tests {
             assert_eq!(request(&line).unwrap_err().error.code, ErrorCode::InvalidParams, "{line}");
         }
         assert_eq!(request(r#"{"jsonrpc":"2.0","id":5,"method":"framebuffer"}"#).unwrap().call, Call::Framebuffer);
+        assert_eq!(
+            request(r#"{"jsonrpc":"2.0","id":6,"method":"set_display_size","params":{"width":1600,"height":900}}"#).unwrap().call,
+            Call::SetDisplaySize(DisplaySize { width: 1600, height: 900 })
+        );
+        for params in [r#""#, r#","params":[1600,900]"#, r#","params":{"width":1600}"#, r#","params":{"width":1600,"height":900,"scanout":0}"#, r#","params":{"width":-1,"height":900}"#] {
+            let line = format!(r#"{{"jsonrpc":"2.0","id":6,"method":"set_display_size"{params}}}"#);
+            assert_eq!(request(&line).unwrap_err().error.code, ErrorCode::InvalidParams, "{line}");
+        }
         assert_eq!(
             notification("display_changed", serde_json::json!({"enabled": false})),
             r#"{"jsonrpc":"2.0","method":"display_changed","params":{"enabled":false}}"#

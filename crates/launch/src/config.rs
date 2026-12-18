@@ -122,9 +122,10 @@ pub struct Config {
     pub debug: natemu::debug::Settings,
     /// The control API's socket (`[control] socket`, docs/guide/control-api.md); None = no control socket.
     pub control_socket: Option<PathBuf>,
-    /// The display (`[display] device = "bochs"`, default `"none"`): QEMU's `bochs-display` on the PCI bus.
+    /// The display (`[display] device = "bochs"` or `"virtio-gpu"`, default `"none"`) on the PCI bus.
     pub display_on: bool,
-    /// `[display] vram_mib`, `width`, `height` (32, 1024, 768); checked by `natemu::display::Spec::check`.
+    /// `[display] device`, `vram_mib`, `width`, `height`, `max_width`, `max_height` (bochs, 32, 1024, 768, 3840, 2160);
+    /// checked by `natemu::display::Spec::check`. [`Config::display_spec`] is what the launch uses.
     pub display: natemu::display::Spec,
     /// The keys the file or `--set` assigned (`machine.ram`, `debug.pcid.slots`; a listed device as `disk.ID`): a caller
     /// whose own default differs from the format's keeps its default for a key not given ([`Config::gave`]).
@@ -252,6 +253,15 @@ impl Config {
         }
     }
     /// Whether the file or `--set` gave `key` or a key under it (`machine.transport` for `machine.transport.disk`).
+    /// The display the launch builds: [`Config::display`], with virtio-gpu's own default fallback framebuffer
+    /// (`natemu::display::VIRTIO_VRAM_MIB`) when `display.vram_mib` was not given.
+    pub fn display_spec(&self) -> natemu::display::Spec {
+        let mut spec = self.display;
+        if spec.device == natemu::display::Device::VirtioGpu && !self.gave("display.vram_mib") {
+            spec.vram_mib = natemu::display::VIRTIO_VRAM_MIB;
+        }
+        spec
+    }
     pub fn gave(&self, key: &str) -> bool {
         self.given.iter().any(|g| g == key || g.strip_prefix(key).is_some_and(|rest| rest.starts_with('.')))
     }
@@ -351,12 +361,20 @@ fn transport_word(v: &str) -> Res<Transport> {
     }
 }
 
-/// `[display] device`: `"bochs"` (the display on) or `"none"`.
-fn display_device(v: &str) -> Res<bool> {
+/// `[display] device`: `"bochs"` or `"virtio-gpu"` (the display on, that device) or `"none"`.
+fn display_device(v: &str) -> Res<Option<natemu::display::Device>> {
     match v {
-        "bochs" => Ok(true),
-        "none" => Ok(false),
-        _ => Err(format!("unknown display device {v:?}: bochs or none")),
+        "bochs" => Ok(Some(natemu::display::Device::Bochs)),
+        "virtio-gpu" => Ok(Some(natemu::display::Device::VirtioGpu)),
+        "none" => Ok(None),
+        _ => Err(format!("unknown display device {v:?}: bochs, virtio-gpu or none")),
+    }
+}
+/// Sets the display's device from `[display] device`.
+fn set_display_device(cfg: &mut Config, device: Option<natemu::display::Device>) {
+    cfg.display_on = device.is_some();
+    if let Some(d) = device {
+        cfg.display.device = d;
     }
 }
 
@@ -506,6 +524,8 @@ struct FDisplay {
     vram_mib: Option<u64>,
     width: Option<u32>,
     height: Option<u32>,
+    max_width: Option<u32>,
+    max_height: Option<u32>,
 }
 
 /// A file value's path: relative ones are taken from the file's folder.
@@ -755,11 +775,14 @@ fn apply_file(cfg: &mut Config, f: FileConfig, base: &Path) -> Res<()> {
     }
     if let Some(d) = f.display {
         if let Some(v) = d.device {
-            cfg.display_on = display_device(&v).map_err(|e| format!("{who}: display.device: {e}"))?;
+            let device = display_device(&v).map_err(|e| format!("{who}: display.device: {e}"))?;
+            set_display_device(cfg, device);
         }
         cfg.display.vram_mib = d.vram_mib.unwrap_or(cfg.display.vram_mib);
         cfg.display.width = d.width.unwrap_or(cfg.display.width);
         cfg.display.height = d.height.unwrap_or(cfg.display.height);
+        cfg.display.max_width = d.max_width.unwrap_or(cfg.display.max_width);
+        cfg.display.max_height = d.max_height.unwrap_or(cfg.display.max_height);
     }
     Ok(())
 }
@@ -768,7 +791,7 @@ fn apply_file(cfg: &mut Config, f: FileConfig, base: &Path) -> Res<()> {
 
 /// Every setting name `--set` accepts besides the debug keys ([`crate::debug::KEYS`]) and the per-device `disk.ID.*` and
 /// `nic.ID.*` (`set_key` has a handler for each; a test walks this table).
-pub const KEYS: [&str; 38] = [
+pub const KEYS: [&str; 40] = [
     "machine.ram",
     "machine.vcpus",
     "machine.transport",
@@ -807,6 +830,8 @@ pub const KEYS: [&str; 38] = [
     "display.vram_mib",
     "display.width",
     "display.height",
+    "display.max_width",
+    "display.max_height",
 ];
 const DEVICE_KEYS: &str = "disk.ID.{path,readonly,backing,snapshot,bus,media}, nic.ID.{forward,host_loopback}";
 
@@ -929,10 +954,12 @@ fn set_key(cfg: &mut Config, key: &str, text: &str) -> Res<()> {
         "boot.uefi.nvram" => cfg.uefi_nvram = Some(path()),
         "control.socket" if text.is_empty() => return Err("an empty path".into()),
         "control.socket" => cfg.control_socket = Some(path()),
-        "display.device" => cfg.display_on = display_device(text)?,
+        "display.device" => set_display_device(cfg, display_device(text)?),
         "display.vram_mib" => cfg.display.vram_mib = text.parse().map_err(|_| count())?,
         "display.width" => cfg.display.width = text.parse().map_err(|_| count())?,
         "display.height" => cfg.display.height = text.parse().map_err(|_| count())?,
+        "display.max_width" => cfg.display.max_width = text.parse().map_err(|_| count())?,
+        "display.max_height" => cfg.display.max_height = text.parse().map_err(|_| count())?,
         _ => return Err("internal error: no handler for this key".into()),
     }
     Ok(())
@@ -949,7 +976,7 @@ fn id_ok(id: &str) -> bool {
 pub fn validate_settings(cfg: &Config) -> Res<()> {
     let who = cfg.who();
     // [display]'s values, whether or not the device is on: the framebuffer's size and the preferred mode.
-    cfg.display.check().map_err(|e| format!("{who}: {e}"))?;
+    cfg.display_spec().check().map_err(|e| format!("{who}: {e}"))?;
     cfg.debug.validate().map_err(|e| format!("{who}: {e}"))?;
     let p = &cfg.debug.profile;
     if p.name.is_none() && (p.interval_us.is_some() || p.start != natemu::debug::ProfileStart::Run || !p.objects) {
@@ -1183,7 +1210,7 @@ pub fn to_boot(cfg: &Config, runtime: PathBuf, kernel: Vec<u8>, initrd: Option<V
         })
         .collect();
     boot.debug = std::sync::Arc::new(cfg.debug.clone());
-    boot.display = cfg.display_on.then_some(cfg.display);
+    boot.display = cfg.display_on.then(|| cfg.display_spec());
     boot.profile = profile(&cfg.debug);
     boot.transports = cfg.transports;
     boot.pvpanic = cfg.pvpanic;

@@ -157,6 +157,7 @@ impl Registers {
             stride: stride as u32,
             offset,
             big_endian: self.big_endian,
+            present: false,
         })
     }
 }

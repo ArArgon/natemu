@@ -402,10 +402,11 @@ fn watch_tablet(tablet: &TabletInput, shared: &Shared, clients: &Mutex<Vec<Slot>
 /// `display_changed`'s parameters for the published mode `mode`.
 fn display_changed(mode: Option<Mode>) -> Value {
     match mode {
-        Some(m) => json!({
-            "enabled": true, "width": m.width, "height": m.height, "stride": m.stride, "offset": m.offset,
-            "format": format(&m),
-        }),
+        Some(m) => {
+            let mut v = mode_json(&m);
+            v["enabled"] = json!(true);
+            v
+        }
         None => json!({"enabled": false, "width": 0, "height": 0, "stride": 0, "offset": 0}),
     }
 }
@@ -416,9 +417,15 @@ fn format(m: &Mode) -> &'static str {
     if m.big_endian { "b8g8r8x8" } else { "x8r8g8b8" }
 }
 
-/// A mode as `query_status` and `framebuffer` report it.
+/// A mode as `query_status` and `framebuffer` report it; a virtio-gpu picture names the present object's kind and
+/// version (docs/guide/control-api.md).
 fn mode_json(m: &Mode) -> Value {
-    json!({"width": m.width, "height": m.height, "stride": m.stride, "offset": m.offset, "format": format(m)})
+    let mut v = json!({"width": m.width, "height": m.height, "stride": m.stride, "offset": m.offset, "format": format(m)});
+    if m.present {
+        v["kind"] = json!("present");
+        v["version"] = json!(crate::display::virtio_gpu::VERSION);
+    }
+    v
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -717,12 +724,12 @@ impl Shared {
     /// `framebuffer`: the mode and a descriptor of the framebuffer (a duplicate of its read-only one).
     fn framebuffer(&self) -> Result<(Value, OwnedFd), Error> {
         let display = self.display.as_ref().ok_or_else(|| Error::no_device("display"))?;
-        let (mode, fd) = display.framebuffer().ok_or_else(|| Error::new(ErrorCode::DisplayNotEnabled))?;
+        let (mode, fd, size) = display.framebuffer().ok_or_else(|| Error::new(ErrorCode::DisplayNotEnabled))?;
         let fd = fd.try_clone_to_owned().map_err(|e| {
             Error::new(ErrorCode::NoDevice).with_data(json!({"device": "display", "error": e.to_string()}))
         })?;
         let mut value = mode_json(&mode);
-        value["size"] = json!(display.vram().len());
+        value["size"] = json!(size);
         Ok((value, fd))
     }
 
@@ -746,6 +753,21 @@ impl Shared {
         match call {
             Call::Framebuffer => unreachable!("answered by call"),
             Call::Snapshot(_) => self.snapshot(),
+            Call::SetDisplaySize(size) => {
+                let display = self.display.as_ref().ok_or_else(|| Error::no_device("display"))?;
+                let gpu = display.gpu().ok_or_else(|| Error::no_device("virtio-gpu"))?;
+                if self.stopping.load(SeqCst) {
+                    return Err(Error::new(ErrorCode::Stopping));
+                }
+                gpu.set_size(size.width, size.height).map_err(|e| match e {
+                    crate::display::virtio_gpu::SizeError::Limits { max_width, max_height } => {
+                        Error::new(ErrorCode::InvalidParams).with_data(json!({
+                            "min_width": 64, "min_height": 64, "max_width": max_width, "max_height": max_height,
+                        }))
+                    }
+                })?;
+                Ok(json!({}))
+            }
             Call::SendInput(p) => {
                 check_events(&p.events)?;
                 let input = self.input.as_ref().ok_or_else(|| {
@@ -784,6 +806,7 @@ impl Shared {
                 // without a display answers as before the display existed.
                 if let Some(d) = &self.display {
                     status["devices"]["display"] = d.mode().map_or(Value::Null, |m| mode_json(&m));
+                    status["devices"]["display_resizable"] = json!(d.resizable());
                 }
                 // With a tablet: whether the guest's driver runs it. Absent without one, as the display.
                 if let Some(t) = self.input.as_ref().and_then(|i| i.tablet()) {

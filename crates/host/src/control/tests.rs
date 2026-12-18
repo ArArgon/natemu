@@ -725,7 +725,7 @@ fn snapshot_while_disabled() {
     let disabled = json!({"code": -32004, "message": "Display not enabled"});
     assert_eq!(snapshot_of(&mut c, 1)["error"], disabled);
     assert_eq!(c.call(2, "framebuffer", json!({}))["error"], disabled);
-    assert_eq!(c.status(3)["devices"], json!({"ps2": true, "display": null}));
+    assert_eq!(c.status(3)["devices"], json!({"ps2": true, "display": null, "display_resizable": false}));
     paint(&d, 640, 480, (0, 0));
     modeset(&d, (640, 480), 640, (0, 0));
     assert_eq!(png_of(&snapshot_of(&mut c, 4)), (640, 480, picture(640, 480)));
