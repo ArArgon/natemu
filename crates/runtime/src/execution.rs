@@ -1979,6 +1979,7 @@ unsafe fn try_frame_sys(
                 };
                 let status = hv::hypercall_regs(s, rcx, rdx, r8);
                 unsafe { (*frame_ptr).x[SRA[0] as usize] = status };
+                post_pending(s, true);
                 if !events::none(s)
                     || lapic::due()
                     || io_pending(s)

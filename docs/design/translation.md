@@ -134,17 +134,27 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
   synchronizes lazy EOI and checks the current APIC mode on each read. The `x3-cases` test changes ECX
   and then disables the APIC at a single RDMSR site.
 - **In-frame operations.** `sys_fast` also runs far JMP/CALL/RET, while non-linking in-frame helpers
-  (`RDTSC`/`RDTSCP`/`RDPID`/`CPUID`/`XGETBV`/`NOP_RUN`, 64-bit `MOV_FROM_CR` for `CR0`/`2`/`3`/`4`/`8`, `MOV_TO_CR` for `CR8`,
-  `RDFSBASE` through `WRGSBASE` in 64-bit mode, 64-bit `(V)LDMXCSR` over Normal-WB guest RAM shadows,
-  and register `MOV_FROM_SREG` for `ES`..`GS` via `try_frame_sys`,
+  (`RDTSC`/`RDTSCP`/`RDPID`/`CPUID`/`XGETBV`/`NOP_RUN`, 64-bit `SYSCALL`/`SYSRET`, 64-bit `XSAVEC`/`XRSTOR` over
+  single-page Normal-WB guest RAM shadows, CPL-0 Hyper-V `ud2` hypercalls at offset 0 of the enabled hypercall page,
+  64-bit `MOV_FROM_CR` for `CR0`/`2`/`3`/`4`/`8`, `MOV_TO_CR` for `CR8`, `RDFSBASE` through `WRGSBASE` in 64-bit mode,
+  64-bit `(V)LDMXCSR` over Normal-WB guest RAM shadows, and register `MOV_FROM_SREG` for `ES`..`GS` via `try_frame_sys`,
   with `page_record::answer_or_walk`) and zero-count `REP` exits (`try_rep_exit_zero`, `RCX == 0`) resolve in-frame
   without raising `svc::LINK` moved traps.
   FS and user GS reads use the CPU bank. Kernel GS reads use the live frame because inline `SWAPGS` can
-  change it. Base writes check canonicality before updating both copies. Faults take the full path.
-- **Switch instructions.** For `XSAVEC`, `XRSTOR` and writes to CR3, `sys_commit` uses the already checked
-  decode to run the normal `system` transaction, including permission checks, faults and invalidations.
-  Only then does it select the resulting code context and look up the continuation. A code invalidation,
-  pending peer work or a barrier sends execution through `after_system` so the dispatcher can drain work
+  change it. Base writes check canonicality before updating both copies. 64-bit `SYSCALL`/`SYSRET` update the live
+  frame, `FRAME_VA` CPL-0 fields/secrets, `post_pending`, and re-resolve the target block under the post-transition
+  `code_context`; `SYSRET` also calls `x87::bind_integer`. Hyper-V `ud2` hypercalls pass live `RCX`/`RDX`/`R8` into
+  `hv::hypercall_regs`, write `RAX`, refresh `post_pending`, and fall back at `rip + 2` if an event, timer, I/O
+  window, invalidation or barrier is pending; normal `#UD`s decline cleanly. Faults take the full path.
+- **Switch instructions.** `XSAVEC` applies SDM Vol.1 §13.10 `XINUSE` init-state checks (omitting components in their
+  initial configuration and setting `XSTATE_BV := RFBM & XINUSE`), and `XRSTOR` skips re-zeroing components already in
+  their initial configuration (`XSAVE`/`XSAVEOPT` keep `XINUSE` all-ones). Single-page 64-bit `XSAVEC`/`XRSTOR` on
+  verified Normal-WB guest RAM run zero-copy in-frame via `try_frame_xsavec`/`try_frame_xrstor` (`XSAVEC` requires a
+  writable, non-translated shadow leaf and calls `cache::rechecked` after writing); page-crossers, read-only/translated
+  targets, faults, and compat mode decline to `sys_commit`. For declined `XSAVEC`/`XRSTOR` and writes to CR3,
+  `sys_commit` uses the already checked decode to run the normal `system` transaction, including permission checks,
+  faults and invalidations. Only then does it select the resulting code context and look up the continuation. A code
+  invalidation, pending peer work or a barrier sends execution through `after_system` so the dispatcher can drain work
   before resuming. This also covers an `XSAVEC` that overwrites translated code.
 - **Link forms** (`cache::link`, `link_fast` sharing L1/L2 lookup through `SysFastOutcome`, decided by
   `cache_s1::link_decide`; counted as `unified::FORMS`): **local**, a direct `b` when every page and frame the target

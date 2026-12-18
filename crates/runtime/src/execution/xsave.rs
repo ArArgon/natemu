@@ -4,9 +4,9 @@
 //! XRSTORS (#UD by the host's decode). XSAVEOPT is XSAVE's transaction (the host decodes it so): XINUSE and XMODIFIED are all
 //! ones (a processor that does not implement the init and modified optimizations "implicitly maintains" them so, Vol.1 13.6,
 //! 13.8.3), so it saves every component of RFBM and sets those XSTATE_BV bits, exactly XSAVE (MXCSR with RFBM[1] or RFBM[2]
-//! for both, 13.9). XSAVEC (13.10) stores the same component bytes, with MXCSR/MXCSR_MASK only for RFBM[1], AVX at 576 (the
-//! first and only extended component; CPUID.0DH.2:ECX[1] = 0), XSTATE_BV := RFBM and XCOMP_BV := 2^63 | RFBM, and no other
-//! header byte; it does not read XSTATE_BV. The images:
+//! for both, 13.9). XSAVEC (13.10) applies real XINUSE init-state checks: `save = RFBM & XINUSE`, storing only active
+//! component bytes (MXCSR/MXCSR_MASK only for `save[1]`, AVX at 576 for `save[2]`, CPUID.0DH.2:ECX[1] = 0),
+//! XSTATE_BV := `save` and XCOMP_BV := 2^63 | RFBM, and no other header byte; it does not read XSTATE_BV. The images:
 //! - legacy region (FXSAVE's 512 bytes, XSAVE's first 512): FCW, FSW, the abridged tag byte (byte 5 0), FOP/FIP/FCS/FDP/FDS 0
 //!   (not modelled, plan I6 deviation 8: so FXSAVE and REX.W's FXSAVE64 store the same bytes), MXCSR, MXCSR_MASK FFFFH,
 //!   ST0..ST7 as 80-bit values widened exactly from the doubles at 32 + 16i (bytes 10..15 of each slot 0), XMM0..15 at 160;
@@ -17,8 +17,9 @@
 //! Choices the SDM leaves open: misalignment (16 bytes FX*, 64 bytes X*) is #GP(0), never #AC ("in all implementations
 //! where #AC is not signaled, a #GP is signaled in its place"), checked before the operand's canonical form and its walk;
 //! FXSAVE/FXRSTOR save and restore XMM and MXCSR whatever CR4.OSFXSR ("may not ... implementation dependent"; QEMU skips
-//! them); XINUSE is all ones (a processor may track any component as in use), so XSAVE sets XSTATE_BV[i] for every i in
-//! RFBM. Gating: FX* #NM with CR0.TS or CR0.EM; X* and XGETBV/XSETBV #UD without CR4.OSXSAVE, then X* #NM with CR0.TS
+//! them); for XSAVE and XSAVEOPT, XINUSE is all ones (a processor may track any component as in use), so they set
+//! XSTATE_BV[i] for every i in RFBM, while XSAVEC checks each component's exact initial configuration (Vol.1 13.6, 13.10).
+//! Gating: FX* #NM with CR0.TS or CR0.EM; X* and XGETBV/XSETBV #UD without CR4.OSXSAVE, then X* #NM with CR0.TS
 //! (QEMU 11.1.2 raises no #NM for them). Every transaction is precise: all bytes it reads are read and every page it writes is walked
 //! for write before any state or memory changes (a #PF or #GP leaves both as they were). I5c: an FCW or MXCSR with masks
 //! clear re-keys the code (`Cpu::code_context`); FXRSTOR/XRSTOR, like FXSAVE/XSAVE, ignore a pending x87 exception (SDM
