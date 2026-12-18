@@ -25,6 +25,14 @@ Cases (each ends with `quit`: `stopped: cancelled`, `natemu: Cancelled`, exit st
   init writes a few lines there ("natemu bochs display", `uname -a`, the mode from /sys), waits a second (fbdev copies
   its shadow to VRAM about every 50 ms), and the runner's snapshot (1024 x 768, written to {out}/boot-console.png) must
   show text: at least two colours, and between 0.05 % and 25 % of the pixels not the background's.
+- display-4k (`vram_mib` 128 or 256 at 3840 x 2160: BAR0 a 64-bit BAR in the 64-bit PCI window above RAM): after
+  `modprobe bochs` fbcon shows tty1 at the EDID's 3840 x 2160; the init writes text there (the title, `uname -a`, the
+  mode, the kernel's last 60 lines) and reports dmesg's root bus windows and the bochs driver's lines. The runner's
+  snapshot (3840 x 2160, written to {out}/display-4k.png) must show text as display-boot-console's does; the mapped
+  `framebuffer` descriptor must hold the same pixels at the answer's offset and stride (3840 x 2160, x8r8g8b8); dmesg
+  must show the root bridge's 64-bit window (`[mem 0x800000000-0xfffffffff window]`, the suite's 2 GiB) and the driver's
+  framebuffer at 0x800000000 with the video memory's size (the answer's `size`, at least 128 MiB); natemu's `natemu:
+  mapped` report must show the region enabled at 0x800000000.
 - display-off (no `[display]`): `snapshot` and `framebuffer` are -32001 naming the display, query_status has no
   display member, the guest's PCI bus has no 1234:1111 function and `modprobe bochs` makes no /dev/dri/card0.
 """
@@ -60,6 +68,13 @@ DISPLAY_ID = '0x1234 0x1111'
 # dumb buffer's width (its pitch is BUF_W x 4) and the rows before the framebuffer (offsets[0] = Y0 x pitch).
 WIDTH, HEIGHT, BUF_W, Y0 = 640, 480, 800, 16
 STRIDE = BUF_W * 4
+# display-4k: the mode, where the 64-bit window puts BAR0 (the suite's 2 GiB of RAM: 32-64 GiB, BAR0 at its start), the
+# least video memory with a 64-bit BAR0 (crates/host/src/display/mod.rs VRAM_MIB_32BIT_MAX is 64).
+MODE_4K = (3840, 2160)
+WINDOW64 = (0x8_0000_0000, 0x10_0000_0000)
+BAR0_4K = WINDOW64[0]
+VRAM_4K_MIN = 128 << 20
+MAPPED_LINE = re.compile(r'^natemu: mapped (\{.*\})$', re.M)
 # display-boot-console: fbdev's mode (the EDID's preferred, [display]'s default) and the text it must show.
 CONSOLE_MODE = (1024, 768)
 CONSOLE_TEXT = (0.0005, 0.25)        # the share of pixels not the background's colour
@@ -119,6 +134,27 @@ case_display_boot_console() {
   idle
 }
 
+# display-4k: fbcon's tty1 at 3840 x 2160 with a screenful of text, and what dmesg says of the bus and the driver.
+case_display_4k() {
+  modprobe bochs || fail modprobe-bochs
+  wait_for /sys/class/graphics/fb0
+  wait_for /dev/tty1
+  read -r mode < /sys/class/drm/card0-Virtual-1/modes || fail modes
+  {
+    echo
+    echo '@CONSOLE_TITLE@'
+    echo
+    uname -a
+    echo "mode $mode, fb0 $(cat /sys/class/graphics/fb0/virtual_size) at $(cat /sys/class/graphics/fb0/bits_per_pixel) bpp"
+    dmesg | tail -n 60
+  } > /dev/tty1 || fail "write to tty1"
+  echo "DISPLAY-MODE $mode"
+  dmesg | grep -e 'root bus resource' -e 'Framebuffer size' | while read -r line; do echo "DISPLAY-DMESG $line"; done
+  sleep 1
+  echo DISPLAY-4K-READY
+  idle
+}
+
 # display-off: no display function, and the driver finds nothing.
 case_display_off() {
   for d in /sys/bus/pci/devices/*; do
@@ -146,6 +182,7 @@ case "$name" in
   display-bench) case_display_bench;;
   display) case_display;;
   display-boot-console) case_display_boot_console;;
+  display-4k) case_display_4k;;
   display-off) case_display_off;;
   *) fail "unknown case '$name'";;
 esac
@@ -194,6 +231,19 @@ def rgb_mismatches(rgb: bytes, limit: int = 5) -> tuple:
         if rgb[i:i + 3] != want[i:i + 3]:
             count += 1
             if len(first) < limit: first.append(((i // 3) % WIDTH, (i // 3) // WIDTH, tuple(rgb[i:i + 3]), tuple(want[i:i + 3])))
+    return count, first
+
+
+def fb_vs_rgb(fb, offset: int, stride: int, width: int, height: int, rgb: bytes, limit: int = 5) -> tuple:
+    """The framebuffer mapping `fb` (x8r8g8b8: B, G, R, X) at `offset`, rows `stride` apart, against a snapshot's RGB
+    rows: (how many rows differ, the first few row numbers)."""
+    count, first = 0, []
+    for y in range(height):
+        row, want = fb[offset + y * stride:offset + y * stride + 4 * width], rgb[3 * width * y:3 * width * (y + 1)]
+        if len(row) == 4 * width and len(want) == 3 * width and row[2::4] == want[0::3] and row[1::4] == want[1::3] and row[0::4] == want[2::3]:
+            continue
+        count += 1
+        if len(first) < limit: first.append(y)
     return count, first
 
 
@@ -258,6 +308,35 @@ def judge_boot_console(run: Run) -> list:
     status = c.get('status_display')
     if not isinstance(status, dict) or (status.get('width'), status.get('height')) != CONSOLE_MODE:
         errors.append(f'query_status display {status!r}, expected {CONSOLE_MODE[0]} x {CONSOLE_MODE[1]}')
+    return errors + cancelled(run)
+
+
+def judge_4k(run: Run) -> list:
+    errors = common(run)
+    if len(re.findall(r'^DISPLAY-4K-READY$', run.serial, re.M)) != 1: errors.append('the init never wrote the console (DISPLAY-4K-READY)')
+    c = run.control
+    if c.get('snapshot') != list(MODE_4K): errors.append(f'snapshot gave {c.get("snapshot")!r}, expected {list(MODE_4K)}')
+    colours, share = c.get('colours', 0), c.get('text_share', 0.0)
+    if colours < 2 or not CONSOLE_TEXT[0] <= share <= CONSOLE_TEXT[1]:
+        errors.append(f'the snapshot shows no text: {colours} colours, {share:.4%} of the pixels not the background '
+                      f'(expected at least 2, and {CONSOLE_TEXT[0]:.2%} to {CONSOLE_TEXT[1]:.0%})')
+    fb = c.get('framebuffer')
+    want = {'width': MODE_4K[0], 'height': MODE_4K[1], 'format': 'x8r8g8b8'}
+    if not isinstance(fb, dict) or {k: fb.get(k) for k in want} != want or not isinstance(fb.get('size'), int):
+        return errors + [f'framebuffer answered {fb!r}, expected {want} and a size'] + cancelled(run)
+    vram = fb['size']
+    if vram < VRAM_4K_MIN: errors.append(f'video memory {vram:#x} bytes: below {VRAM_4K_MIN:#x}, so BAR0 is not a 64-bit BAR')
+    if c.get('fb_vs_snapshot') != [0, []]:
+        errors.append(f'the mapped framebuffer differs from the snapshot in rows {c.get("fb_vs_snapshot")} (count, first)')
+    dmesg = re.findall(r'^DISPLAY-DMESG (.*)$', run.serial, re.M)
+    window = f'root bus resource [mem {WINDOW64[0]:#x}-{WINDOW64[1] - 1:#x} window]'
+    if not any(window in line for line in dmesg): errors.append(f'dmesg has no "{window}"')
+    driver = f'Framebuffer size {vram >> 10} kB @ {BAR0_4K:#x},'
+    if not any(driver in line for line in dmesg): errors.append(f'dmesg has no "{driver}" (the bochs driver at BAR0)')
+    reports = MAPPED_LINE.findall(run.stderr)
+    regions = json.loads(reports[-1]).get('regions') if reports else None
+    if regions != [{'base': BAR0_4K, 'len': vram, 'enabled': 1}]:
+        errors.append(f'natemu\'s mapped report {regions!r}, expected the framebuffer enabled at {BAR0_4K:#x}')
     return errors + cancelled(run)
 
 
@@ -328,6 +407,21 @@ def drive_boot_console(d: Driver):
     d.quit_with(vm)
 
 
+def drive_4k(d: Driver):
+    vm = d.connect()
+    d.until('DISPLAY-4K-READY')
+    img = snap(d, vm, 'display-4k.png')
+    d.control['colours'], d.control['text_share'] = text_share(img)
+    fb, fd = vm.framebuffer(timeout=30)
+    d.control['framebuffer'] = fb
+    try:
+        with mmap.mmap(fd, fb['size'], flags=mmap.MAP_SHARED, prot=mmap.PROT_READ) as m:
+            d.control['fb_vs_snapshot'] = list(fb_vs_rgb(m, fb['offset'], fb['stride'], fb['width'], fb['height'], img.rgb))
+    finally:
+        os.close(fd)
+    d.quit_with(vm)
+
+
 def drive_off(d: Driver):
     vm = d.connect()
     d.until('DISPLAY-OFF-READY')
@@ -346,6 +440,7 @@ class Case:
 CASES = {
     'display': Case(judge_display, drive_display),
     'display-boot-console': Case(judge_boot_console, drive_boot_console),
+    'display-4k': Case(judge_4k, drive_4k),
     'display-off': Case(judge_off, drive_off),
 }
 
@@ -480,7 +575,20 @@ def self_check_comparisons() -> int:
     assert rgb_mismatches(rgb[3 * WIDTH:] + rgb[:3 * WIDTH])[0], 'a picture one row off'
     assert rgb_mismatches(rgb[:-3])[0], 'a short picture'
     assert text_share(Image(10, 1, bytes(30))) == (1, 0.0) and text_share(Image(10, 1, bytes(27) + b'\xff\xff\xff')) == (2, 0.1)
-    return len(bad) + 3
+    # display-4k's descriptor against the snapshot: the same pixels pass; B and R swapped, one row off, the offset
+    # ignored and one byte off each fail.
+    rgb = bytes((i * 7 + i // 768 * 13) & 255 for i in range(3 * 256 * 3))     # 3 rows of 256 pixels, each its own
+    fb = bytearray(4 * 256 * 4)
+    for i in range(3 * 256):
+        y, x = divmod(i, 256)
+        fb[1024 + 1024 * y + 4 * x:1024 + 1024 * y + 4 * x + 3] = bytes(reversed(rgb[3 * i:3 * i + 3]))
+    assert fb_vs_rgb(fb, 1024, 1024, 256, 3, rgb) == (0, [])
+    swapped = b''.join(rgb[i + 2:i + 3] + rgb[i + 1:i + 2] + rgb[i:i + 1] for i in range(0, len(rgb), 3))
+    assert fb_vs_rgb(fb, 1024, 1024, 256, 3, swapped)[0] == 3
+    assert fb_vs_rgb(fb, 0, 1024, 256, 3, rgb)[0] == 3, 'the offset ignored'
+    one = bytearray(fb); one[1024 + 1024 + 9] ^= 1
+    assert fb_vs_rgb(one, 1024, 1024, 256, 3, rgb) == (1, [1])
+    return len(bad) + 7
 
 
 def self_check_judges() -> int:
@@ -503,7 +611,15 @@ def self_check_judges() -> int:
     good_off = Run('display-off', 1, serial('display-off', 'DISPLAY-PCI 0000:00:00.0 0x8086 0x29c0\nDISPLAY-PCI-END\n'
                                                            'DISPLAY-CARD absent\nDISPLAY-OFF-READY\n'), host, 2, False,
                    dict(quit, snapshot=absent, framebuffer=absent, devices={'ps2': True}))
-    for good in (good_display, good_console, good_off):
+    vram = 128 << 20
+    fb4k = {'width': 3840, 'height': 2160, 'stride': 15360, 'offset': 0, 'format': 'x8r8g8b8', 'size': vram}
+    dmesg4k = ('DISPLAY-DMESG [    0.200000] pci_bus 0000:00: root bus resource [mem 0x800000000-0xfffffffff window]\n'
+               'DISPLAY-DMESG [    2.000000] [drm] Framebuffer size 131072 kB @ 0x800000000, mmio @ 0xe0200000.\n')
+    report = lambda **r: 'natemu: mapped ' + json.dumps({'regions': [dict({'base': BAR0_4K, 'len': vram, 'enabled': 1}, **r)]}) + '\n'
+    good_4k = Run('display-4k', 1, serial('display-4k', 'DISPLAY-MODE 3840x2160\n' + dmesg4k + 'DISPLAY-4K-READY\n'),
+                  report() + host, 2, False,
+                  dict(quit, snapshot=[3840, 2160], colours=2, text_share=0.004, framebuffer=fb4k, fb_vs_snapshot=[0, []]))
+    for good in (good_display, good_console, good_off, good_4k):
         assert not CASES[good.case].judge(good), (good.case, CASES[good.case].judge(good))
     ctl = lambda r, **kw: dataclasses.replace(r, control=dict(r.control, **kw))
     swap = lambda r, old, new: dataclasses.replace(r, serial=r.serial.replace(old, new, 1))
@@ -533,6 +649,17 @@ def self_check_judges() -> int:
         'console size': ctl(good_console, snapshot=[640, 480]),
         'console not written': swap(good_console, 'DISPLAY-CONSOLE-READY\n', ''),
         'console status': ctl(good_console, status_display=None),
+        '4k: snapshot size': ctl(good_4k, snapshot=[2560, 1600]),
+        '4k: no text': ctl(good_4k, colours=1, text_share=0.0),
+        '4k: descriptor differs': ctl(good_4k, fb_vs_snapshot=[3, [0, 1, 2]]),
+        '4k: 32-bit BAR0 size': ctl(good_4k, framebuffer=dict(fb4k, size=64 << 20)),
+        '4k: mode': ctl(good_4k, framebuffer=dict(fb4k, width=1024, height=768)),
+        '4k: no 64-bit window': swap(good_4k, '[mem 0x800000000-0xfffffffff window]', '[mem 0xe0000000-0xefffffff window]'),
+        '4k: BAR0 low': swap(good_4k, '@ 0x800000000,', '@ 0xe8000000,'),
+        '4k: region off': dataclasses.replace(good_4k, stderr=report(enabled=0) + host),
+        '4k: region elsewhere': dataclasses.replace(good_4k, stderr=report(base=0xe800_0000) + host),
+        '4k: no report': dataclasses.replace(good_4k, stderr=host),
+        '4k: not written': swap(good_4k, 'DISPLAY-4K-READY\n', ''),
         'off: display found': swap(good_off, 'DISPLAY-PCI-END', f'DISPLAY-PCI 0000:00:01.0 {DISPLAY_ID}\nDISPLAY-PCI-END'),
         'off: card': swap(good_off, 'DISPLAY-CARD absent', 'DISPLAY-CARD present'),
         'off: no listing': swap(good_off, 'DISPLAY-PCI-END\n', ''),
@@ -542,6 +669,7 @@ def self_check_judges() -> int:
     }
     for what, r in bad.items(): assert CASES[r.case].judge(r), f'{what}: passed'
     expect = {'snapshot mismatch': 'snapshot_matches_guest_pattern', 'offset under 16 rows': 'at least 16 rows',
+              '4k: BAR0 low': 'the bochs driver at BAR0', '4k: region off': 'mapped report',
               'no display_changed': 'no display_changed', 'uniform console': 'shows no text'}
     for what, words in expect.items():
         assert any(words in e for e in CASES[bad[what].case].judge(bad[what])), (what, CASES[bad[what].case].judge(bad[what]))

@@ -6368,9 +6368,14 @@ pub fn retire_page_for_promotion(gpa: u64, old_gen: u32) -> bool {
     invalidate(gpa);
     true
 }
-/// Posts `gpa`'s page to the vCPUs whose bits are set in `peers` and kicks them.
+/// Posts `gpa`'s page to the vCPUs whose bits are set in `peers` and kicks them. A page past the records' span (a
+/// device page, such as a BAR in the 64-bit PCI window) is never a code page, so nothing is posted: callers pass peers
+/// only after `code_page`, which refuses pages past RAM; the bound keeps a missed caller from writing past the record.
 fn post(peers: CpuMask, gpa: u64) {
     let page = (gpa >> 12) as usize;
+    if page >= natemu_abi::execution::MAX_GUEST_PAGES {
+        return;
+    }
     for v in (0..MAX_VCPUS).filter(|v| peers & 1 << v != 0) {
         record_word(v, Some(page / 64)).fetch_or(1 << (page % 64), SeqCst);
         summary_word(v, page / 64 / 64).fetch_or(1 << (page / 64 % 64), SeqCst);

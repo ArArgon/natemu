@@ -37,7 +37,8 @@ KERNEL = RAW_ROOT / 'kernel-census-20261028-01/dl/linux'
 ZERO_PAGE = 0x10000
 RNG = [{'id': 'rng0'}]
 PCI = {'machine.transport': dict.fromkeys(('disk', 'nic', 'rng', 'console'), 'pci'), 'debug.io.pci_testdev': True}   # (and the [[rng]] device)
-# \_SB.PCI0's resources as ACPICA compiles them (ACPI 6.5 6.4.3.5), the I/O window being the test function's.
+# \_SB.PCI0's resources as ACPICA compiles them (ACPI 6.5 6.4.3.5), the I/O window being the test function's, the
+# 64-bit window 32-64 GiB (the case's RAM ends below 31 GiB).
 PCI0_CRS_ASL = '''DefinitionBlock ("", "DSDT", 2, "NATEMU", "PCI0CRS ", 1) {
     Name (_CRS, ResourceTemplate () {
         WordBusNumber (ResourceProducer, MinFixed, MaxFixed, PosDecode, 0x0000, 0x0000, 0x0000, 0x0000, 0x0001)
@@ -45,6 +46,8 @@ PCI0_CRS_ASL = '''DefinitionBlock ("", "DSDT", 2, "NATEMU", "PCI0CRS ", 1) {
         WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode, EntireRange, 0x0000, 0xC000, 0xFFFF, 0x0000, 0x4000)
         DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite, 0x00000000, 0xE0000000,
                      0xEFFFFFFF, 0x00000000, 0x10000000)
+        QWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed, Cacheable, ReadWrite, 0x0, 0x800000000,
+                     0xFFFFFFFFF, 0x0, 0x800000000)
     })
 }'''
 # The launch keys for the board's optional platform devices (all off by default), for the `nN-devices` dumps.

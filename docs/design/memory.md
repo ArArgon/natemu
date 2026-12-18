@@ -166,7 +166,10 @@ reads and writes directly; the primitive the Bochs display stands on.
 - **Mapping** (`crates/host/src/vm.rs` `mapping_plan`). Each region is mapped into the VM once, at VM creation, at a fixed IPA
   above the RAM backing, and into the resident's tables at a fixed alias VA (`MAPPED_VA`). The guest-physical address the BAR
   decodes at is only a table: a shadow of a BAR page points at the region's fixed IPA, so any BAR placement works and a
-  BAR remap is a shootdown of shadows (the one place the resident and the host synchronise on a remap, `mmio.rs`).
+  BAR remap is a shootdown of shadows (the one place the resident and the host synchronise on a remap, `mmio.rs`). A BAR
+  may sit in either PCI window (devices.md), the 64-bit one above RAM included (32-64 or 64-96 GiB, past the 35 GiB the
+  resident's per-page arrays span): its address costs no IPA bits and indexes no per-page array (`cache.rs` `post`
+  refuses a page past the span all the same).
 - **Classification.** A guest access to such a page is classified in the resident as device memory, not RAM and not
   MMIO; RAM-only completion paths (atomics' emulation, DMA) must not take it. String instructions (`MOVS`, `STOS`,
   `LODS`, `CMPS`, `SCAS`) execute element by element through unified `execution/strings.rs`, handling RAM, mapped device

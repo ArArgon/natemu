@@ -152,7 +152,7 @@ format). Result:
 reads the mode once and copies the visible part of the framebuffer row by row, so a picture never mixes two modes;
 a row the guest rewrites during the copy may show part of each version, as a real screen would. Errors: -32001 with
 `data` `{"device": "display"}` when the VM has no display; -32004 when the guest has not turned the display on (no
-driver loaded yet, or it turned it off); -32005 when the picture is wider than 2560 or taller than 1600 pixels
+driver loaded yet, or it turned it off); -32005 when the picture is wider than 3840 or taller than 2160 pixels
 (`data` names the size and the limits); -32602 for another format.
 
 ### `framebuffer`
@@ -339,7 +339,7 @@ within one 50 ms window); one that ends with no driver, as it began, sends nothi
 | -32002 | The run is stopping: the request was not carried out |
 | -32003 | The guest took no input for 5 seconds; the events not yet delivered were dropped |
 | -32004 | The display shows no picture: the guest has not turned it on (`snapshot`, `framebuffer`) |
-| -32005 | The picture is larger than a snapshot takes (2560 x 1600); `data` names the sizes |
+| -32005 | The picture is larger than a snapshot takes (3840 x 2160); `data` names the sizes |
 
 An error's `message` is a short English phrase; programs should look at `code`.
 
@@ -347,7 +347,7 @@ An error's `message` is a short English phrase; programs should look at `code`.
 
 - 8 connections at once; a ninth is closed at once.
 - A line a client sends is at most 1 MiB. That is a protocol bound on requests only; natemu's lines have none (a
-  `snapshot` of 2560 x 1600 can be over 16 MiB of base64).
+  `snapshot` of 3840 x 2160 can be over 30 MiB of base64).
 - natemu never waits for a slow client. Responses wait in a queue for each client; a client that lets more than 1 MiB
   pile up, or whose socket takes nothing for 1 second, is disconnected (and what it held is let go). The run goes on.
   One answer larger than 1 MiB (a snapshot, or a large batch) is queued when nothing else waits for the client, so

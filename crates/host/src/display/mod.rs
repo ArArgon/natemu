@@ -59,13 +59,16 @@ pub enum Device {
 /// virtio-gpu's default `max_width` x `max_height`.
 pub const MAX_DEFAULT: (u32, u32) = (3840, 2160);
 
-/// The framebuffer's least and greatest size, in MiB (`[display] vram_mib`, a power of two between them). The greatest is
-/// what launch-time BAR placement admits beside BAR2 and the other functions (`crate::pci::place`): memory BARs go
-/// from the PCI window's start + 2 MiB upward, largest first, naturally aligned, so a 128 MiB BAR0 lands at E8000000H
-/// and fills the window to its end, leaving no room for anything after it; 64 MiB lands at E4000000H with 128 MiB above
-/// it free (`vram_max_is_what_placement_admits`). 64 MiB holds two frames of 2560 x 1600, the largest snapshot.
+/// The framebuffer's least and greatest size, in MiB (`[display] vram_mib`, a power of two between them). Up to
+/// [`VRAM_MIB_32BIT_MAX`] BAR0 is a 32-bit BAR in the 32-bit PCI window, as it always was; above it BAR0 is a 64-bit
+/// BAR in the 64-bit window above RAM (`crate::pci::platform::Window64`, `vram_max_is_what_placement_admits`). The
+/// greatest is what the mapped device memory admits (`natemu_abi::execution::MAX_MAPPED_BYTES`, 256 MiB in all): 256
+/// MiB fits only with no other mapped BAR. 64 MiB holds two frames of 3840 x 2160, the largest snapshot, as the
+/// driver's mode check needs; a compositor's own buffers beside the console's need 128.
 pub const VRAM_MIB_MIN: u64 = 4;
-pub const VRAM_MIB_MAX: u64 = 64;
+pub const VRAM_MIB_MAX: u64 = 256;
+/// The largest framebuffer with a 32-bit BAR0: every configuration from before the 64-bit window keeps its BAR.
+pub const VRAM_MIB_32BIT_MAX: u64 = 64;
 
 /// A launch's display (`[display]`): `vram_mib` MiB of framebuffer and the EDID's preferred mode, `width` x `height`;
 /// with virtio-gpu, the largest size the guest may be asked for and show, `max_width` x `max_height`.
@@ -184,10 +187,11 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Display {
-    /// The function with `vram` as its framebuffer (BAR0) and an EDID whose preferred mode is `preferred` (width,
-    /// height); its BARs at 0 until the bus places them, no mode published.
-    pub fn new(vram: Arc<DeviceMemory>, preferred: (u32, u32)) -> Arc<Self> {
-        let requests = bochs::requests(vram.len());
+    /// The function with `vram` as its framebuffer (BAR0; a 64-bit BAR above 64 MiB when `bar0_64`, [`bochs::requests`])
+    /// and an EDID whose preferred mode is `preferred` (width, height); its BARs at 0 until the bus places them, no mode
+    /// published.
+    pub fn new(vram: Arc<DeviceMemory>, preferred: (u32, u32), bar0_64: bool) -> Arc<Self> {
+        let requests = bochs::requests(vram.len(), bar0_64);
         let config = bochs::configuration(&requests);
         let bars = Bars::new(&requests);
         bars.publish(&config);
@@ -225,7 +229,7 @@ impl Display {
             }),
         )?;
         let device = crate::virtio::Virtio::model(irqs, gsi, model.clone());
-        let bochs = bochs::requests(vram.len());
+        let bochs = bochs::requests(vram.len(), !firmware);
         let extra: Vec<_> = bochs.iter().map(|&(i, k, l)| (i, k, l, i == 0)).collect();
         let function = device.pci_composite(slot, firmware, VIRTIO_BAR, &extra);
         let requests = function.bar_requests();
@@ -268,7 +272,9 @@ impl Display {
 }
 
 /// The largest picture a snapshot takes (`snapshot` refuses a larger one rather than encode it).
-pub const SNAPSHOT_MAX: (u32, u32) = (2560, 1600);
+/// 3840 x 2160: a 4K picture. Its answer is one line of base64 PNG, about 32 MiB for a noisy picture: the control
+/// server queues and writes an answer whole whatever its length (`OUTPUT_CAP` bounds only the lines waiting behind it).
+pub const SNAPSHOT_MAX: (u32, u32) = (3840, 2160);
 
 /// Why there is no snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -448,7 +454,7 @@ mod tests {
     const MIB: u64 = 1 << 20;
 
     fn display(vram_mib: u64) -> Arc<Display> {
-        Display::new(DeviceMemory::new(vram_mib * MIB).unwrap(), (1024, 768))
+        Display::new(DeviceMemory::new(vram_mib * MIB).unwrap(), (1024, 768), true)
     }
     fn completed(a: Access) -> u64 {
         match a {
@@ -520,10 +526,27 @@ mod tests {
         }
         // the framebuffer is the one given
         let vram = DeviceMemory::new(4 * MIB).unwrap();
-        let d = Display::new(vram.clone(), (1024, 768));
+        let d = Display::new(vram.clone(), (1024, 768), true);
         assert!(Arc::ptr_eq(d.vram(), &vram));
         assert_eq!(d.bar_requests()[0], (0, BarKind::Mem32, 4 * MIB));
         assert_eq!(d.mode(), None, "nothing published at first");
+    }
+
+    /// BAR0 above 64 MiB: 64-bit prefetchable in a kernel boot (sizing reads 0CH in the low half, all-ones in the upper),
+    /// still 32-bit in a firmware boot (OVMF's console, `bochs::requests`); 64 MiB stays 32-bit in both.
+    #[test]
+    fn a_large_framebuffer_is_64_bit_in_a_kernel_boot_only() {
+        for (mib, bar0_64, kind) in [(128, true, BarKind::Mem64), (128, false, BarKind::Mem32), (64, true, BarKind::Mem32)] {
+            assert_eq!(bochs::requests(mib * MIB, bar0_64)[0], (0, kind, mib * MIB), "{mib} MiB, {bar0_64}");
+        }
+        let d = Display::new(DeviceMemory::new(128 * MIB).unwrap(), (1024, 768), true);
+        d.config_write(4, 0, &(!0u32).to_le_bytes());
+        d.config_write(5, 0, &(!0u32).to_le_bytes());
+        assert_eq!((d.config_read(4), d.config_read(5)), (0xf800_000c, !0), "128 MiB, 64-bit, prefetchable");
+        assert_eq!(d.bar_requests()[2 - 1].0, 2, "the registers stay BAR2 (Linux's bochs driver)");
+        let d = Display::new(DeviceMemory::new(128 * MIB).unwrap(), (1024, 768), false);
+        d.config_write(4, 0, &(!0u32).to_le_bytes());
+        assert_eq!(d.config_read(4), 0xf800_0008, "128 MiB, 32-bit, prefetchable");
     }
 
     #[test]
@@ -813,7 +836,7 @@ mod tests {
         assert!(seen_a > 0 && seen_b > 0, "the reader saw both ({seen_a}, {seen_b})");
     }
 
-    /// `[display]`'s rules: the framebuffer a power of two from 4 to 64 MiB, a preferred mode the EDID describes, two
+    /// `[display]`'s rules: the framebuffer a power of two from 4 to 256 MiB, a preferred mode the EDID describes, two
     /// frames of it in the framebuffer; each refusal names its key.
     #[test]
     fn spec_check() {
@@ -828,13 +851,14 @@ mod tests {
         }
         assert_eq!(Spec { max_width: 100, ..Spec::default() }.check(), Ok(()), "Bochs ignores the maxima");
         let fine = [spec(16, 1024, 768), spec(4, 640, 480), spec(64, 2560, 1600), spec(32, 2560, 1600), spec(4, 64, 64)];
-        for ok in [&fine[..], &[spec(64, 4095, 2048)]].concat() {
+        let high = [spec(128, 3840, 2160), spec(256, 3840, 2160), spec(128, 1024, 768)];
+        for ok in [&fine[..], &high[..], &[spec(64, 4095, 2048)]].concat() {
             assert_eq!(ok.check(), Ok(()), "{ok:?}");
         }
         for (bad, key, what) in [
             (spec(3, 640, 480), "display.vram_mib: 3:", "not a power of two"),
             (spec(2, 640, 480), "display.vram_mib: 2:", "below 4"),
-            (spec(128, 1024, 768), "display.vram_mib: 128:", "above what placement admits"),
+            (spec(512, 1024, 768), "display.vram_mib: 512:", "above the mapped total"),
             (spec(0, 1024, 768), "display.vram_mib: 0:", "zero"),
             (spec(16, 63, 480), "display.width, display.height: 63 x 480", "too narrow"),
             (spec(16, 640, 4096), "display.width, display.height: 640 x 4096", "too tall"),
@@ -851,9 +875,10 @@ mod tests {
         assert!(spec(8, 1024, 1025).check().is_err());
     }
 
-    /// [`VRAM_MIB_MAX`] is what launch-time placement admits: at 64 MiB the display's BARs place beside every other
-    /// function a launch can have (the virtio functions, the PCI test function, the mapped-memory test function); at
-    /// 128 MiB BAR0 alone fills the window from E8000000H and the next BAR placed is refused (alone, its own BAR2).
+    /// Launch-time placement admits every size: up to 64 MiB the display's 32-bit BARs place in the kernel window beside
+    /// every other function a launch can have (the virtio functions, the PCI test function, the mapped-memory test
+    /// function); above, BAR0 is 64-bit and goes to the 64-bit window's start (32 GiB with RAM below 31 GiB), and the
+    /// other 64-bit BARs above it.
     #[test]
     fn vram_max_is_what_placement_admits() {
         use crate::pci::place::{Request, place};
@@ -872,18 +897,23 @@ mod tests {
         };
         let with_display = |vram_mib: u64| {
             let mut r = others(31);
-            r.extend(bochs::requests(vram_mib * MIB).into_iter().map(|q| at(31, 0, q)));
-            place(&r, crate::pci::platform::Window::KERNEL)
+            r.extend(bochs::requests(vram_mib * MIB, true).into_iter().map(|q| at(31, 0, q)));
+            place(&r, crate::pci::platform::Windows::kernel(0)).unwrap()
         };
-        let placed = with_display(VRAM_MIB_MAX).unwrap();
-        let bar0 = placed.iter().find(|p| p.request.slot == 31 && p.request.bar == 0).unwrap();
-        assert_eq!(bar0.base, 0xe400_0000);
-        // Largest first: the 128 MiB BAR0 fills the window from E8000000H, so the next BAR placed (the 2 MiB 64-bit BAR0
-        // of slot 30, the largest left) finds no room.
-        let e = with_display(VRAM_MIB_MAX * 2).unwrap_err();
-        assert!(e.starts_with("PCI 1e.0 BAR0 (Mem64, 0x200000 bytes): no room left in the memory window"), "{e}");
-        let alone: Vec<_> = bochs::requests(VRAM_MIB_MAX * 2 * MIB).into_iter().map(|q| at(1, 0, q)).collect();
-        assert!(place(&alone, crate::pci::platform::Window::KERNEL).unwrap_err().contains("PCI 01.0 BAR2"), "128 MiB leaves no room even for BAR2");
+        let bar = |placed: &[crate::pci::place::Placed], slot: u8, bar: u8| {
+            let p = placed.iter().find(|p| p.request.slot == slot && p.request.bar == bar).unwrap();
+            (p.request.kind, p.base)
+        };
+        let placed = with_display(VRAM_MIB_32BIT_MAX);
+        assert_eq!(bar(&placed, 31, 0), (BarKind::Mem32, 0xe400_0000));
+        // the mapped test function's 2 MiB 64-bit BAR0 is in the 64-bit window either way
+        assert_eq!(bar(&placed, 30, 0), (BarKind::Mem64, 0x8_0000_0000));
+        for vram_mib in [128, VRAM_MIB_MAX] {
+            let placed = with_display(vram_mib);
+            assert_eq!(bar(&placed, 31, 0), (BarKind::Mem64, 0x8_0000_0000), "{vram_mib}");
+            assert_eq!(bar(&placed, 30, 0), (BarKind::Mem64, 0x8_0000_0000 + vram_mib * MIB), "{vram_mib}");
+            assert!(bar(&placed, 31, 2).1 < 0xf000_0000, "BAR2 stays in the kernel window");
+        }
     }
 
     /// Writes 32-bit pixels at byte `at` (4-aligned) of the framebuffer through its word stores.
@@ -999,12 +1029,12 @@ mod tests {
         assert_eq!(d.framebuffer().map(|(m, _, n)| (m, n)), Some((mode(640, 480), 64 * MIB)));
         set(&d, ENABLE, 0);
         assert_eq!(d.snapshot(), Err(SnapshotError::NotEnabled), "disabled");
-        modeset(&d, 2560, 1600);
-        assert_eq!(d.snapshot().map(|f| (f.width, f.height)), Ok((2560, 1600)), "the largest");
-        modeset(&d, 2561, 1600);
-        assert_eq!(d.snapshot(), Err(SnapshotError::TooLarge { width: 2561, height: 1600 }));
-        modeset(&d, 1024, 1601);
-        assert_eq!(d.snapshot(), Err(SnapshotError::TooLarge { width: 1024, height: 1601 }));
+        modeset(&d, 3840, 2160);
+        assert_eq!(d.snapshot().map(|f| (f.width, f.height)), Ok((3840, 2160)), "the largest");
+        modeset(&d, 3841, 2160);
+        assert_eq!(d.snapshot(), Err(SnapshotError::TooLarge { width: 3841, height: 2160 }));
+        modeset(&d, 1024, 2161);
+        assert_eq!(d.snapshot(), Err(SnapshotError::TooLarge { width: 1024, height: 2161 }));
     }
 
     /// The PNG decodes (with the `png` crate's decoder) to the frame: 8-bit RGB, the same pixels.

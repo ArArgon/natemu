@@ -501,6 +501,11 @@ fn pci_functions(placed: &[Placed]) -> (Vec<(u8, u32)>, bool) {
     (functions, placed.iter().any(|p| p.kind == Kind::TestDev))
 }
 
+/// The 64-bit PCI window for `ram` bytes of RAM: above where high RAM ends (both boots, [`crate::pci::platform::Window64`]).
+fn high_window(ram: u64) -> crate::pci::platform::Window64 {
+    crate::pci::platform::Window64::above_ram(exec::HIGH_RAM_START + ram.saturating_sub(exec::LOW_RAM_END))
+}
+
 /// The memory map for `ram` bytes; `Err` when it is not a valid one.
 fn layout_of(placed: &[Placed], ram: u64) -> Result<Layout> {
     let layout = Layout {
@@ -539,6 +544,7 @@ fn plan_tables_with(
         functions: &functions,
         io_window,
         window: crate::pci::platform::Window::KERNEL,
+        high: high_window(ram),
     };
     let tables = boot::acpi::build_tables(
         vcpus,
@@ -802,6 +808,16 @@ impl Boot {
         self.net_options.validate()?;
         if let Some(spec) = &self.display {
             spec.check()?;
+            // Mapped device memory is at most `MAX_MAPPED_BYTES` together (VM creation refuses more): 256 MiB of video
+            // memory leaves no room for the mapped test function's region.
+            let others = if self.debug.io.mapped_testdev { crate::pci::mapped_testdev::REGION } else { 0 };
+            if (spec.vram_mib << 20) + others > exec::MAX_MAPPED_BYTES {
+                return Err(format!(
+                    "display.vram_mib: {} MiB beside debug.io.mapped_testdev: mapped device memory is at most {} MiB together",
+                    spec.vram_mib,
+                    exec::MAX_MAPPED_BYTES >> 20
+                ));
+            }
         }
         // PCID plan P1: the barriers' leaf SB needs FEAT_SB (the vCPU's ID_AA64ISAR1_EL1); refuse to turn them on without it
         // (default off needs nothing).
@@ -1030,13 +1046,15 @@ impl Boot {
             crate::debugcon::install(&mut devices, path, self.restarted)?;
         }
         let sampler = sampler(&self.profile, self.vcpus, &backing, &mut devices)?;
-        // The PCI memory window: the kernel boot's fixed one, or where the firmware will place BARs (OVMF plan P5), which
-        // the machine type's rule computes from where low RAM ends.
+        // The PCI memory windows: the 32-bit one, the kernel boot's fixed one or where the firmware will place 32-bit
+        // BARs (OVMF plan P5), which the machine type's rule computes from where low RAM ends; and the 64-bit one above
+        // RAM, by OVMF's rule in both boots.
         let window = if bus_use == BusUse::Firmware {
             crate::pci::chipset::window(self.ram.min(exec::LOW_RAM_END))?
         } else {
             crate::pci::platform::Window::KERNEL
         };
+        let high = high_window(self.ram);
         if bus_use == BusUse::Firmware {
             // OVMF plan P3: what the firmware asks the machine through fw_cfg: the CPU count and the memory map (the
             // loader writes none into RAM).
@@ -1045,8 +1063,10 @@ impl Boot {
             let layout = layout_of(placed, self.ram)?;
             let mut fw = crate::fw_cfg::FwCfg::new(self.vcpus as u16);
             fw.add_file("etc/e820", crate::fw_cfg::e820(layout.low_end, layout.high))?;
+            // The 64-bit window's size, so OVMF places it where natemu forwards it (whatever its build's default).
+            fw.add_file(crate::fw_cfg::PCI_MMIO64_MB, crate::pci::platform::Window64::FW_CFG_MB.as_bytes().to_vec())?;
             let (functions, io_window) = pci_functions(placed);
-            let root = boot::acpi::RootBridge { functions: &functions, io_window, window };
+            let root = boot::acpi::RootBridge { functions: &functions, io_window, window, high };
             let tables = boot::acpi::build_firmware(self.vcpus, Some(root), acpi_board);
             fw.add_acpi(&tables)?;
             if self.smbios {
@@ -1060,7 +1080,7 @@ impl Boot {
         let virtio_disks: Vec<&DiskSpec> =
             self.disks.iter().filter(|d| d.bus == DiskBus::Virtio).collect();
         let mut serials = Vec::new();
-        let mut bus = crate::pci::Bus::with_window(window);
+        let mut bus = crate::pci::Bus::with_windows(crate::pci::platform::Windows { low: window, high });
         let mut mapped = crate::pci::Mapped { regions: Vec::new(), publishes: Arc::default() };
         if bus_use == BusUse::Firmware {
             // OVMF plan P4: the chipset functions the firmware looks for (the ISA bridge, the PM function) and the reset
@@ -1084,7 +1104,10 @@ impl Boot {
                 let spec = self.display.expect("placed only with a display");
                 let vram = crate::pci::DeviceMemory::new(spec.vram_mib << 20)?;
                 let d = match spec.device {
-                    crate::display::Device::Bochs => crate::display::Display::new(vram, (spec.width, spec.height)),
+                    // A firmware boot keeps a 32-bit BAR0 for OVMF's console (`bochs::requests`).
+                    crate::display::Device::Bochs => {
+                        crate::display::Display::new(vram, (spec.width, spec.height), bus_use != BusUse::Firmware)
+                    }
                     crate::display::Device::VirtioGpu => {
                         let (d, v) = crate::display::Display::virtio(
                             vram,
@@ -2251,6 +2274,20 @@ mod tests {
         d.port(0, crate::fw_cfg::SELECTOR, 2, Some(crate::fw_cfg::SIGNATURE.into())).unwrap();
         let sig: Vec<u64> = (0..4).map(|_| d.port(0, crate::fw_cfg::DATA, 1, None).unwrap()).collect();
         assert_eq!(sig, b"QEMU".map(u64::from));
+        // The 64-bit window above RAM: 32 GiB from 32 GiB; and fw_cfg tells OVMF its size, "32768" MiB, in a file whose
+        // directory entry (64 bytes from offset 4: size, selector, reserved, name) names it.
+        assert!(bare.devices().find(0x8_0000_0000).is_some() && bare.devices().find(0xf_ffff_f000).is_some());
+        assert!(bare.devices().find(0x7_ffff_f000).is_none() && bare.devices().find(0x10_0000_0000).is_none());
+        let read = |selector: u16, n: usize| -> Vec<u8> {
+            d.port(0, crate::fw_cfg::SELECTOR, 2, Some(selector.into())).unwrap();
+            (0..n).map(|_| d.port(0, crate::fw_cfg::DATA, 1, None).unwrap() as u8).collect()
+        };
+        let dir = read(crate::fw_cfg::FILE_DIR, 4 + 64 * 16);
+        let count = u32::from_be_bytes(dir[..4].try_into().unwrap()) as usize;
+        let knob = dir[4..4 + 64 * count].chunks(64).find(|e| e[8..].starts_with(b"opt/ovmf/X-PciMmio64Mb\0"));
+        let knob = knob.expect("the 64-bit aperture's size in fw_cfg");
+        let size = u32::from_be_bytes(knob[..4].try_into().unwrap()) as usize;
+        assert_eq!(read(u16::from_be_bytes([knob[4], knob[5]]), size), b"32768");
         drop(bare);
         let mut boot = firmware();
         boot.rng = true;
@@ -2354,6 +2391,13 @@ mod tests {
         boot.display = Some(crate::display::Spec { vram_mib: 4, ..Default::default() });
         let e = boot.prepare().err().expect("4 MiB holds fewer than two 1024 x 768 frames");
         assert!(e.starts_with("display.vram_mib: 4 MiB"), "{e}");
+        // 256 MiB fits the mapped total alone, not beside the mapped test function's 2 MiB
+        let mut boot = Boot::new(&resident, "fexc", boot::tests::image(0x1000));
+        (boot.ram, boot.code_bytes) = (64 << 20, exec::cache::MAX_BLOCK_BYTES);
+        boot.display = Some(crate::display::Spec { vram_mib: 256, ..Default::default() });
+        Arc::make_mut(&mut boot.debug).io.mapped_testdev = true;
+        let e = boot.prepare().err().expect("256 MiB and 2 MiB of mapped memory");
+        assert!(e.starts_with("display.vram_mib: 256 MiB beside debug.io.mapped_testdev"), "{e}");
         std::fs::remove_file(&resident).unwrap();
     }
 
@@ -2393,7 +2437,9 @@ mod tests {
     /// PCI with the test functions and the display; a mix with disks and the entropy device on MMIO). The launch-plan
     /// pins (`pin_tests`) cover the tables and the memory map; this covers what the bus shows: identities, header types,
     /// BAR assignments, capabilities, interrupt lines. RECORDED by this same test, unmodified, in a worktree at fc8d37e9
-    /// (`tools/natemu-test run tests/unit -k rust` there, its failure message giving each digest).
+    /// (`tools/natemu-test run tests/unit -k rust` there, its failure message giving each digest). The first set's digest
+    /// re-pinned with the 64-bit PCI window (December 18, 2026): the test functions' 64-bit BARs moved to 32 GiB; the
+    /// second set, with no 64-bit BAR, is unchanged.
     #[test]
     fn a_kernel_boots_pci_configuration_space_is_unchanged() {
         let dir = std::env::temp_dir().join(format!("natemu-linux-cfgspace-{}", std::process::id()));
@@ -2453,7 +2499,7 @@ mod tests {
         assert_eq!(got, EXPECTED_CONFIG_SPACE, "NATEMU-CFGSPACE {got:?}");
     }
     const EXPECTED_CONFIG_SPACE: [&str; 2] = [
-        "00.0 8086:1237,01.0 1af4:1042,02.0 1af4:1041,03.0 1af4:1044,04.0 1af4:1042,05.0 1af4:1043,06.0 1b36:0005,06.1 1b36:0005,07.0 1b36:0005,08.0 1234:1111|2001272264264240352",
+        "00.0 8086:1237,01.0 1af4:1042,02.0 1af4:1041,03.0 1af4:1044,04.0 1af4:1042,05.0 1af4:1043,06.0 1b36:0005,06.1 1b36:0005,07.0 1b36:0005,08.0 1234:1111|7079483677219859809",
         "00.0 8086:1237,01.0 1af4:1042,02.0 1af4:1041,03.0 1234:1111,04.0 1af4:1043|833027347371579340",
     ];
 
@@ -3156,7 +3202,9 @@ mod placement_tests {
 /// map`, for 1 and 4 vCPUs, the 8 subsets of {rng, disk, net} (bit 0 rng, 1 disk, 2 net) and four transport mixes (all
 /// MMIO, all PCI, disk=pci only, net and rng pci with disk mmio), at 1 GiB, then one 5 GiB all-PCI case. RECORDED on the
 /// unmodified `prepare()` (commit 33a99fb8: the same logic inline in a throwaway test, printing these strings), then
-/// the table building was extracted into `launch_plan` and this test, now calling it, passes unchanged.
+/// the table building was extracted into `launch_plan` and this test, now calling it, passes unchanged. The ACPI digests
+/// of every launch with a bus re-pinned when the root bridge's `_CRS` gained the 64-bit window's QWordMemory (December
+/// 18, 2026); nothing else moved.
 #[cfg(test)]
 mod pin_tests {
     use super::*;
@@ -3340,65 +3388,65 @@ mod pin_tests {
         "[]|[]|13821628437927992522|6295552|(1073741824, 0, false)|11246234427793253812",
         "[]|[]|13821628437927992522|6295552|(1073741824, 0, false)|11246234427793253812",
         "[(2, 4026540032, 18)]|[]|18243817033286331741|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(3, 18)]|15730305047194399659|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(3, 18)]|16360899670956754351|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(2, 4026540032, 18)]|[]|18243817033286331741|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(3, 18)]|15730305047194399659|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(3, 18)]|16360899670956754351|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(0, 4026531840, 16)]|[]|7339854938290392145|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(1, 16)]|17481154805795850835|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[]|[(1, 16)]|17481154805795850835|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(1, 16)]|16973029325769158487|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(1, 16)]|16973029325769158487|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(0, 4026531840, 16)]|[]|7339854938290392145|6295552|(1073741824, 0, false)|11246234427793253812",
         "[(2, 4026540032, 18), (0, 4026531840, 16)]|[]|12513482905866712315|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(1, 16), (3, 18)]|1884290232500314213|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[(2, 4026540032, 18)]|[(1, 16)]|13413611028470217797|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[(0, 4026531840, 16)]|[(3, 18)]|10676159906417466473|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(1, 16), (3, 18)]|4078852252860352299|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[(2, 4026540032, 18)]|[(1, 16)]|17372764225443970991|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[(0, 4026531840, 16)]|[(3, 18)]|7552995354162781419|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(1, 4026535936, 17)]|[]|15321098043068286803|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(2, 17)]|4115330391926399781|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(2, 17)]|15329097677264602637|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(1, 4026535936, 17)]|[]|15321098043068286803|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(2, 17)]|4115330391926399781|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(2, 17)]|15329097677264602637|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(2, 4026540032, 18), (1, 4026535936, 17)]|[]|15152324483924133065|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(2, 17), (3, 18)]|1846827709680342895|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(2, 17), (3, 18)]|12773452707522889657|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(2, 4026540032, 18), (1, 4026535936, 17)]|[]|15152324483924133065|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(2, 17), (3, 18)]|1846827709680342895|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(2, 17), (3, 18)]|12773452707522889657|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(0, 4026531840, 16), (1, 4026535936, 17)]|[]|14880034271905396187|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(1, 16), (2, 17)]|1031148152210816283|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[(1, 4026535936, 17)]|[(1, 16)]|17904555472872098811|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[(0, 4026531840, 16)]|[(2, 17)]|13700312084193543647|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(1, 16), (2, 17)]|6530539020070158469|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[(1, 4026535936, 17)]|[(1, 16)]|2695465238858836533|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[(0, 4026531840, 16)]|[(2, 17)]|3184406717100899121|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(2, 4026540032, 18), (0, 4026531840, 16), (1, 4026535936, 17)]|[]|13749764249732897061|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(1, 16), (2, 17), (3, 18)]|3006198600257015009|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[(2, 4026540032, 18), (1, 4026535936, 17)]|[(1, 16)]|2391423617736203859|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[(0, 4026531840, 16)]|[(2, 17), (3, 18)]|18156268533539541837|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(1, 16), (2, 17), (3, 18)]|5624529088313597271|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[(2, 4026540032, 18), (1, 4026535936, 17)]|[(1, 16)]|4670226403365790118|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[(0, 4026531840, 16)]|[(2, 17), (3, 18)]|15133121185579147755|6295552|(1073741824, 0, true)|10185747342727102902",
         "[]|[]|16541631566896494581|6295552|(1073741824, 0, false)|11246234427793253812",
         "[]|[]|16541631566896494581|6295552|(1073741824, 0, false)|11246234427793253812",
         "[]|[]|16541631566896494581|6295552|(1073741824, 0, false)|11246234427793253812",
         "[]|[]|16541631566896494581|6295552|(1073741824, 0, false)|11246234427793253812",
         "[(2, 4026540032, 18)]|[]|11688079508673579061|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(3, 18)]|8709913173005423245|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(3, 18)]|8356504906141604643|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(2, 4026540032, 18)]|[]|11688079508673579061|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(3, 18)]|8709913173005423245|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(3, 18)]|8356504906141604643|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(0, 4026531840, 16)]|[]|17467602173041605075|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(1, 16)]|5442605809794580453|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[]|[(1, 16)]|5442605809794580453|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(1, 16)]|11347147333496754243|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(1, 16)]|11347147333496754243|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(0, 4026531840, 16)]|[]|17467602173041605075|6295552|(1073741824, 0, false)|11246234427793253812",
         "[(2, 4026540032, 18), (0, 4026531840, 16)]|[]|4717511731508531883|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(1, 16), (3, 18)]|7360827299136820617|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[(2, 4026540032, 18)]|[(1, 16)]|17397523308679461049|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[(0, 4026531840, 16)]|[(3, 18)]|9152708146707025123|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(1, 16), (3, 18)]|10489417716494135071|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[(2, 4026540032, 18)]|[(1, 16)]|4712611393961875908|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[(0, 4026531840, 16)]|[(3, 18)]|16531055791882898146|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(1, 4026535936, 17)]|[]|13085219671385995131|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(2, 17)]|3438045305601099791|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(2, 17)]|3627356000549672841|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(1, 4026535936, 17)]|[]|13085219671385995131|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(2, 17)]|3438045305601099791|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(2, 17)]|3627356000549672841|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(2, 4026540032, 18), (1, 4026535936, 17)]|[]|1778897745167521101|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(2, 17), (3, 18)]|4060782255773215043|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(2, 17), (3, 18)]|17334845374639748941|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(2, 4026540032, 18), (1, 4026535936, 17)]|[]|1778897745167521101|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(2, 17), (3, 18)]|4060782255773215043|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(2, 17), (3, 18)]|17334845374639748941|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(0, 4026531840, 16), (1, 4026535936, 17)]|[]|4788143131403593003|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(1, 16), (2, 17)]|8908030167793413743|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[(1, 4026535936, 17)]|[(1, 16)]|10370912681987371615|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[(0, 4026531840, 16)]|[(2, 17)]|7357916092184164609|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(1, 16), (2, 17)]|15988128182685937409|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[(1, 4026535936, 17)]|[(1, 16)]|2934609460745897770|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[(0, 4026531840, 16)]|[(2, 17)]|10825881115597572592|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(2, 4026540032, 18), (0, 4026531840, 16), (1, 4026535936, 17)]|[]|18033077952845867422|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(1, 16), (2, 17), (3, 18)]|4990044266951797373|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[(2, 4026540032, 18), (1, 4026535936, 17)]|[(1, 16)]|8925174650944388730|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[(0, 4026531840, 16)]|[(2, 17), (3, 18)]|13966137574954380349|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[]|[(1, 16), (2, 17), (3, 18)]|14925862001326731073|6295552|(3221225472, 2147483648, true)|161888604255309990",
+        "[]|[(1, 16), (2, 17), (3, 18)]|4069145199403524323|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[(2, 4026540032, 18), (1, 4026535936, 17)]|[(1, 16)]|12189375087823625502|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[(0, 4026531840, 16)]|[(2, 17), (3, 18)]|1638277206891962384|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(1, 16), (2, 17), (3, 18)]|9551701782656328007|6295552|(3221225472, 2147483648, true)|161888604255309990",
     ];
 }

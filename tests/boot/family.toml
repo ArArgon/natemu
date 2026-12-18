@@ -265,6 +265,30 @@ argv = ["tests/boot/run_fw_shell.py", "--natemu", "{natemu_stub}", "--launch", "
 needs = { cores = 1, perf = true }
 timeout = 420
 
+# A 4K display and the 64-bit PCI window under OVMF. `vram_mib` 128 (and 256) at 3840 x 2160: a firmware boot keeps the
+# display's BAR0 32-bit at any size (OVMF's console driver finds its registers only behind a 32-bit BAR0), so OVMF
+# places it in its 32-bit window and the shell draws there. The 64-bit window takes the mapped test function's 64-bit
+# BAR (`--high-bar`): natemu tells OVMF the window's size (fw_cfg `opt/ovmf/X-PciMmio64Mb`) and forwards and declares
+# the window OVMF's rule gives (32-64 GiB with 3 GiB). 256 MiB leaves no mapped memory for the test function.
+[suite.cases."fw-shell-natemu-4k"]
+argv = ["tests/boot/run_fw_shell.py", "--natemu", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}",
+        "--end", "poweroff", "--high-bar"]
+needs = { cores = 1, perf = true }
+timeout = 420
+
+[suite.cases."fw-shell-natemu-4k".launch]
+display = { device = "bochs", vram_mib = 128, width = 3840, height = 2160 }
+debug.io = { debugcon = "{out}/debug.log", mapped_testdev = true }
+
+[suite.cases."fw-shell-natemu-4k-256"]
+argv = ["tests/boot/run_fw_shell.py", "--natemu", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}",
+        "--end", "poweroff"]
+needs = { cores = 1, perf = true }
+timeout = 420
+
+[suite.cases."fw-shell-natemu-4k-256".launch]
+display = { device = "bochs", vram_mib = 256, width = 3840, height = 2160 }
+
 # The same with 2 GiB: low RAM ends at 2 GiB, so the firmware's PCI window starts at 80000000H instead of C0000000H
 # (plan P5, unknown U4): the display's mapped framebuffer and the shell work there too. Then the shell's `reset` (the
 # firmware's reset through CF9H): natemu starts the machine again in the same process (a UEFI boot's default,

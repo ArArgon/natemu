@@ -257,7 +257,10 @@ mod tests {
         fn of(d: &Devices, function: u8, bar: usize) -> Reach<'_> {
             let reg = cfg_read(d, function, 4 + bar);
             let io = reg & 1 != 0;
-            let base = u64::from(reg & if io { !3 } else { !0xf });
+            let mut base = u64::from(reg & if io { !3 } else { !0xf });
+            if !io && reg >> 1 & 3 == 2 {
+                base |= u64::from(cfg_read(d, function, 5 + bar)) << 32; // a 64-bit BAR's upper half
+            }
             Reach { d, io, base }
         }
         fn access(&self, offset: u64, size: u64, value: Option<u64>) -> u64 {
@@ -296,11 +299,10 @@ mod tests {
         }
         assert_eq!(cfg_read(&d, 0, 3) >> 16 & 0xff, 0x80, "function 0 says multi-function");
         assert_eq!(cfg_read(&d, 1, 3) >> 16 & 0xff, 0x00);
-        // only function 1 has BAR2-3: 64-bit prefetchable memory below 4 GiB
+        // only function 1 has BAR2-3: 64-bit prefetchable memory, at the 64-bit window's start (32 GiB)
         assert_eq!((cfg_read(&d, 0, 6), cfg_read(&d, 0, 7)), (0, 0));
         let b2 = cfg_read(&d, 1, 6);
-        assert_eq!((b2 & 0xf, cfg_read(&d, 1, 7)), (0xc, 0));
-        assert!((0xe000_0000..0xf000_0000).contains(&b2) && (b2 & !0xf) % 0x1_0000 == 0, "{b2:#x}");
+        assert_eq!((b2, cfg_read(&d, 1, 7)), (0xc, 8));
         // sizing reads back the lengths: 4 KiB, 256 ports, 64 KiB
         for (f, reg, size) in [(0, 4, 0xffff_f000u32), (1, 5, 0xffff_ff01), (1, 6, 0xffff_000c)] {
             let keep = cfg_read(&d, f, reg);

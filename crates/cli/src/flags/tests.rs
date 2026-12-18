@@ -1444,7 +1444,7 @@ fn control_socket_key() {
 
 /// `[display]`: off by default (`device = "none"`), 16 MiB at 1024 x 768; `device = "bochs"` from the file or `--set`
 /// carries the spec into the launch; `--set` wins over the file; an unknown device, a framebuffer size that is not a
-/// power of two from 4 to 64 MiB, a mode the EDID cannot describe and a framebuffer under two frames are refused, each
+/// power of two from 4 to 256 MiB, a mode the EDID cannot describe and a framebuffer under two frames are refused, each
 /// naming its key; an unknown key is refused; a firmware boot has no PCI bus for it.
 #[test]
 fn display_keys() {
@@ -1472,6 +1472,9 @@ fn display_keys() {
     assert_eq!(boot(&c.unwrap()).display, Some(Spec { vram_mib: 32, max_width: 1920, max_height: 1080, ..gpu }));
     let c = load_old(&["--set", "display.device=virtio-gpu", "--set", "display.max_width=2560", "--set", "display.max_height=1600"]).unwrap();
     assert_eq!(boot(&c).display, Some(Spec { max_width: 2560, max_height: 1600, ..gpu }));
+    let c = load_old(&["--set", "display.device=bochs", "--set", "display.vram_mib=128", "--set", "display.width=3840",
+                       "--set", "display.height=2160"]).unwrap();
+    assert_eq!(boot(&c).display, Some(Spec { vram_mib: 128, width: 3840, height: 2160, ..Spec::default() }));
     let (_, c) = load_file(&format!("{MIN}[display]\ndevice = \"bochs\"\nwidth = 800\n"), &["--set", "display.device=none",
                                                                                              "--set", "display.width=640"]);
     let c = c.unwrap();
@@ -1481,9 +1484,9 @@ fn display_keys() {
         ("device = \"vga\"\n", "vm.toml: display.device: unknown display device \"vga\": bochs, virtio-gpu or none"),
         ("device = \"virtio-gpu\"\nmax_width = 800\n", "vm.toml: display.max_width, display.max_height: 800 x 2160"),
         ("device = \"virtio-gpu\"\nmax_width = 4096\n", "vm.toml: display.max_width, display.max_height: 4096 x 2160"),
-        ("device = \"bochs\"\nvram_mib = 3\n", "vm.toml: display.vram_mib: 3: a power of two from 4 to 64 (MiB)"),
+        ("device = \"bochs\"\nvram_mib = 3\n", "vm.toml: display.vram_mib: 3: a power of two from 4 to 256 (MiB)"),
         ("device = \"bochs\"\nvram_mib = 2\n", "vm.toml: display.vram_mib: 2: a power of two"),
-        ("device = \"bochs\"\nvram_mib = 128\n", "vm.toml: display.vram_mib: 128: a power of two from 4 to 64"),
+        ("device = \"bochs\"\nvram_mib = 512\n", "vm.toml: display.vram_mib: 512: a power of two from 4 to 256"),
         ("device = \"bochs\"\nvram_mib = 4\n", "vm.toml: display.vram_mib: 4 MiB holds fewer than two 1024 x 768 frames"),
         ("device = \"bochs\"\nwidth = 63\n", "vm.toml: display.width, display.height: 63 x 768: not a mode the EDID"),
         ("device = \"bochs\"\nvram_mib = 64\nwidth = 4095\nheight = 2497\n", "vm.toml: display.width, display.height: 4095 x 2497"),
@@ -1500,8 +1503,8 @@ fn display_keys() {
     assert!(e.contains("--set display.device: unknown display device \"vga\""), "{e}");
     let e = err(load_old(&["--set", "display.vram_mib=lots"]));
     assert!(e.contains("--set display.vram_mib: bad count \"lots\""), "{e}");
-    let e = err(load_old(&["--set", "display.device=bochs", "--set", "display.vram_mib=256"]));
-    assert!(e.contains("config: display.vram_mib: 256"), "{e}");
+    let e = err(load_old(&["--set", "display.device=bochs", "--set", "display.vram_mib=512"]));
+    assert!(e.contains("config: display.vram_mib: 512"), "{e}");
     let e = err(load_old(&["--set", "display.depth=32"]));
     assert!(e.contains("--set display.depth: unknown key"), "{e}");
     // A firmware boot takes the display (UEFI plan P2: its board has the PCI bus).

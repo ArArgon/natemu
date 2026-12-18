@@ -48,16 +48,18 @@ APPLETS = ('sh', 'mount', 'nproc', 'uname', 'modprobe', 'cat', 'grep', 'ls', 'ba
            'poweroff', 'reboot', 'sleep', 'stty')
 # mapped-bar (debug.io.mapped_testdev, crates/host/src/pci/mapped_testdev.rs): the test function's identity, its region,
 # the pattern the guest writes into it (word k, little-endian), the value it writes to FILL (the host's pattern is
-# MAPPED_FILL ^ k * 9E3779B97F4A7C15H) and the base it moves the region to.
+# MAPPED_FILL ^ k * 9E3779B97F4A7C15H) and the base it moves the region to: the last 2 MiB of the 64-bit window above
+# RAM (32-64 GiB with the suite's 2 GiB), past the 35 GiB the resident's per-page arrays span.
 MAPPED_SUBSYSTEM = '0x0100'
 MAPPED_REGION = 2 << 20
 MAPPED_FILL = 0x0123_4567_89AB_CDEF
-MAPPED_NEW = 0xE800_0000
+MAPPED_NEW = 0x10_0000_0000 - MAPPED_REGION
 MAPPED_TOOL = 'bin/mapped-tool'
 # Read back at the old base after the move with devmem's 8-byte loads (it is a device page there, where natemu refuses
 # string forms: a copy through write() would stop unsupported_mmio): each must be all-ones.
 MAPPED_OLD_OFFSETS = (0, 0x1000, 0x1_0000, MAPPED_REGION - 8)
 MASK64 = (1 << 64) - 1
+MASK32 = (1 << 32) - 1
 
 
 def mapped_pattern() -> bytes:
@@ -426,7 +428,7 @@ case_mapped_bar() {
   until grep -q '^armed' /tmp/probe.out || test $n -ge 30; do sleep 1; n=$((n + 1)); done
   cfg_write "$dev" 4 2 $((cmd & ~2))
   cfg_write "$dev" 16 4 $((new))
-  cfg_write "$dev" 20 4 0
+  cfg_write "$dev" 20 4 $((new >> 32))
   cfg_write "$dev" 4 2 $cmd
   wait $probe
   echo "PLATFORM-MAPPED-PROBE-STATUS $?"
@@ -578,14 +580,16 @@ def stopped(run: Run, line: str, status: int) -> list:
 
 # pci-multibar: what natemu's launch places for the test function (crates/host/src/pci/place.rs, testdev.rs) at the first
 # free slot S, as each function's `resource` lines (BAR: base, length, the kernel's IORESOURCE_ type bits):
-# function 0's BAR0 keeps the slot's 64 KiB stride address; the rest of memory goes from E0200000H largest first
-# (function 1's 64 KiB BAR2-3, then its BAR0); I/O from C000H, lowest function first. The judged bits also take
+# function 0's BAR0 keeps the slot's 64 KiB stride address; function 1's 64-bit BAR2-3 (64 KiB) goes to the 64-bit
+# window's start (32 GiB), its 32-bit BAR0 to E0200000H; I/O from C000H, lowest function first. The judged bits also take
 # IORESOURCE_DISABLED and IORESOURCE_UNSET, expected clear: a BAR the kernel left unassigned or disabled fails.
 PCI_APPLETS = ('devmem', 'hexdump', 'dd', 'printf', 'sha256sum', 'taskset')
 PCI_IO, PCI_MEM, PCI_PREFETCH, PCI_MEM_64 = 0x100, 0x200, 0x2000, 0x100000
 PCI_DISABLED, PCI_UNSET = 0x1000_0000, 0x2000_0000
 PCI_TYPE = PCI_IO | PCI_MEM | PCI_PREFETCH | PCI_MEM_64 | PCI_DISABLED | PCI_UNSET
 PCI_IO_WINDOW = 'root bus resource [io  0xc000-0xffff window]'
+# The 64-bit window above RAM the root bridge's _CRS declares (a QWordMemory): 32-64 GiB with the suite's 2 GiB.
+PCI_MEM64_WINDOW = 'root bus resource [mem 0x800000000-0xfffffffff window]'
 PCI_PLACEMENT_ERRORS = ("can't claim", 'no space', 'failed to assign')
 
 
@@ -593,8 +597,8 @@ def pci_expected(slot: int) -> dict:
     """Function name -> {BAR: (base, length, type bits)}; BARs not listed read 0 0 0."""
     at = f'0000:00:{slot:02x}'
     return {f'{at}.0': {0: (0xE000_0000 + 0x1_0000 * slot, 0x1000, PCI_MEM), 1: (0xC000, 0x100, PCI_IO)},
-            f'{at}.1': {0: (0xE021_0000, 0x1000, PCI_MEM), 1: (0xC100, 0x100, PCI_IO),
-                        2: (0xE020_0000, 0x1_0000, PCI_MEM | PCI_PREFETCH | PCI_MEM_64)}}
+            f'{at}.1': {0: (0xE020_0000, 0x1000, PCI_MEM), 1: (0xC100, 0x100, PCI_IO),
+                        2: (0x8_0000_0000, 0x1_0000, PCI_MEM | PCI_PREFETCH | PCI_MEM_64)}}
 
 
 def busybox_applets(busybox: bytes) -> list:
@@ -617,6 +621,7 @@ def judge_pci_multibar(run: Run) -> list:
     marks = lambda tag: re.findall(rf'^PLATFORM-PCI-{tag} (.*)$', run.serial, re.M)
     dmesg = marks('DMESG')
     if not any(PCI_IO_WINDOW in line for line in dmesg): errors.append(f'dmesg has no "{PCI_IO_WINDOW}"')
+    if not any(PCI_MEM64_WINDOW in line for line in dmesg): errors.append(f'dmesg has no "{PCI_MEM64_WINDOW}"')
     errors += [f'dmesg: {line}' for line in dmesg if any(e in line for e in PCI_PLACEMENT_ERRORS)]
     functions = marks('FUNCTION')
     slot = re.fullmatch(r'0000:00:([0-9a-f]{2})\.0', functions[0]) if functions else None
@@ -654,7 +659,8 @@ def self_check_pci_multibar():
     e = pci_expected(1)
     lines = [f'PLATFORM-BEGIN case=pci-multibar cpus=2 kernel={KVER}',
              f'PLATFORM-PCI-DMESG pci_bus 0000:00: {PCI_IO_WINDOW}',
-             'PLATFORM-PCI-DMESG pci_bus 0000:00: root bus resource [mem 0xe0000000-0xefffffff window]']
+             'PLATFORM-PCI-DMESG pci_bus 0000:00: root bus resource [mem 0xe0000000-0xefffffff window]',
+             f'PLATFORM-PCI-DMESG pci_bus 0000:00: {PCI_MEM64_WINDOW}']
     for fn, bars in e.items():
         lines += [f'PLATFORM-PCI-FUNCTION {fn}', f'PLATFORM-PCI-COMMAND {fn} before 0000', f'PLATFORM-PCI-COMMAND {fn} after 0003']
         for bar in range(6):
@@ -677,14 +683,15 @@ def self_check_pci_multibar():
            'no I/O window': swap('0000:00:01.0 0401000084000000', '0000:00:01.0 ffffffffffffffff'),
            'no WordIO': dataclasses.replace(good, serial='\n'.join(without[:2] + unclaimed + without[2:]) + '\n'),
            'no WordIO, quiet': drop(PCI_IO_WINDOW),
+           'no QWordMemory': drop(PCI_MEM64_WINDOW),
            'failed to assign': swap('[mem 0xe0000000-0xefffffff window]', '[mem 0xe0000000-0xefffffff window]\n'
                                     'PLATFORM-PCI-DMESG pci 0000:00:01.0: BAR 1: failed to assign [io  size 0x0100]'),
            'placement error': swap('[mem 0xe0000000-0xefffffff window]', "[mem 0xe0000000-0xefffffff window]\n"
                                    "PLATFORM-PCI-DMESG pci 0000:00:01.1: BAR 2: can't claim"),
            'other slot base': swap('0x00000000e0010000', '0x00000000e0020000'),
            'I/O as memory': swap('0x000000000000c0ff 0x0000000000040100', '0x000000000000c0ff 0x0000000000040200'),
-           'not 64-bit': swap('0x00000000e020ffff 0x0000000000142200', '0x00000000e020ffff 0x0000000000042200'),
-           'BAR unset': swap('0x00000000e020ffff 0x0000000000142200', '0x00000000e020ffff 0x0000000020142200'),
+           'not 64-bit': swap('0x000000080000ffff 0x0000000000142200', '0x000000080000ffff 0x0000000000042200'),
+           'BAR unset': swap('0x000000080000ffff 0x0000000000142200', '0x000000080000ffff 0x0000000020142200'),
            'BAR disabled': swap('0x000000000000c0ff 0x0000000000040100', '0x000000000000c0ff 0x0000000010040100'),
            'extra BAR': swap('0000:00:01.0 5 0x0000000000000000', '0000:00:01.0 5 0x0000000000001000'),
            'no decoding': swap('0000:00:01.1 after 0003', '0000:00:01.1 after 0002'),
@@ -708,9 +715,10 @@ def self_check_pci_multibar():
     print(f'pci-multibar: {len(bad)} negative judge controls passed.')
 
 
-# mapped-bar: where natemu's launch places the function's BARs (crates/host/src/pci/place.rs: memory BARs from E0200000H,
-# largest first) and what the host reports at the end (`natemu: mapped {...}` on standard error, before the stop line).
-MAPPED_BAR0, MAPPED_BAR2 = 0xE020_0000, 0xE040_0000
+# mapped-bar: where natemu's launch places the function's BARs (crates/host/src/pci/place.rs: the 64-bit BAR0 at the
+# 64-bit window's start, 32 GiB; the 32-bit BAR2 from E0200000H) and what the host reports at the end (`natemu: mapped
+# {...}` on standard error, before the stop line).
+MAPPED_BAR0, MAPPED_BAR2 = 0x8_0000_0000, 0xE020_0000
 MAPPED_LINE = re.compile(r'^natemu: mapped (\{.*\})$', re.M)
 
 
@@ -737,7 +745,7 @@ def judge_mapped_bar(run: Run) -> list:
         errors.append(f'probe {probe} status {marks("PROBE-STATUS")}: expected its mapping of the old base to read '
                       f'{first:016x}, then all-ones once the region moved (a stale shadow keeps the old value)')
     moved = marks('MOVED')
-    if not moved or hexes(moved[0]) != [MAPPED_BAR0, MAPPED_NEW, MAPPED_NEW | 0xC, 0]:
+    if not moved or hexes(moved[0]) != [MAPPED_BAR0, MAPPED_NEW, MAPPED_NEW & MASK32 | 0xC, MAPPED_NEW >> 32]:
         errors.append(f'move {moved}, expected BAR0 from {MAPPED_BAR0:#x} to {MAPPED_NEW:#x} (64-bit prefetchable)')
     reports = MAPPED_LINE.findall(run.stderr)
     host = json.loads(reports[-1]) if reports else {}
@@ -766,7 +774,7 @@ def self_check_mapped_bar():
              f'PLATFORM-MAPPED-DIGEST fill {sha(fill)}', f'PLATFORM-MAPPED-SUM fill 0x{word_sum(fill):016X}',
              'PLATFORM-MAPPED-PROBE-STATUS 0', f'PLATFORM-MAPPED-PROBE armed {first:016x}',
              'PLATFORM-MAPPED-PROBE changed ffffffffffffffff',
-             f'PLATFORM-MAPPED-MOVED 0x{MAPPED_BAR0:x} 0x{MAPPED_NEW:x} {MAPPED_NEW | 0xc:08x} 00000000 ',
+             f'PLATFORM-MAPPED-MOVED 0x{MAPPED_BAR0:x} 0x{MAPPED_NEW:x} {MAPPED_NEW & MASK32 | 0xc:08x} {MAPPED_NEW >> 32:08x} ',
              f'PLATFORM-MAPPED-DIGEST new {sha(fill)}', 'PLATFORM-MAPPED-OLD' + ' 0xFFFFFFFFFFFFFFFF' * len(MAPPED_OLD_OFFSETS),
              f'PLATFORM-MAPPED-SUM moved 0x{word_sum(fill):016X}', 'PLATFORM-PASS']
     host = {'regions': [{'base': MAPPED_NEW, 'len': MAPPED_REGION, 'enabled': 1}], 'publishes': 3,
@@ -789,7 +797,8 @@ def self_check_mapped_bar():
            'SUM': swap(f'SUM pattern 0x{word_sum(pattern):016X}', 'SUM pattern 0xFFFFFFFFFFFFFFFF'),
            'SUM after the move': swap(f'SUM moved 0x{word_sum(fill):016X}', 'SUM moved 0x0000000000000000'),
            'other BAR0': swap(f'0x{MAPPED_BAR0:016x} 0x{MAPPED_BAR2:016x}', f'0x{MAPPED_BAR0 + MAPPED_REGION:016x} 0x{MAPPED_BAR2:016x}'),
-           'not moved': swap(f'{MAPPED_NEW | 0xc:08x} 00000000', f'{MAPPED_BAR0 | 0xc:08x} 00000000'),
+           'not moved': swap(f'{MAPPED_NEW & MASK32 | 0xc:08x} {MAPPED_NEW >> 32:08x}', f'{MAPPED_BAR0 & MASK32 | 0xc:08x} {MAPPED_BAR0 >> 32:08x}'),
+           'upper half not written': swap(f'{MAPPED_NEW & MASK32 | 0xc:08x} {MAPPED_NEW >> 32:08x}', f'{MAPPED_NEW & MASK32 | 0xc:08x} 00000000'),
            'no decoding': swap('COMMAND 2', 'COMMAND 0'),
            'no host report': dataclasses.replace(good, stderr='natemu: Power(1)\n'),
            'table not moved': host_with(regions=[{'base': MAPPED_BAR0, 'len': MAPPED_REGION, 'enabled': 1}]),
