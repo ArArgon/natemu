@@ -1104,6 +1104,7 @@ mod tests {
             functions: &[(1, 11), (2, 10)],
             io_window: true,
             window: crate::pci::platform::Window::KERNEL,
+            high: crate::pci::platform::Window64::above_ram(0),
         };
         let tables = acpi::build_tables(64, ACPI_NVS.0, &[], Some(pci), true, acpi::Board { pvpanic: true, ps2: true });
         let at = tables.end().next_multiple_of(16);

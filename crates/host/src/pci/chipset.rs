@@ -20,6 +20,10 @@
 //! **CF9H** (PIIX3's RCR): bits 3:1 are stored and read back; a write with bit 2 (RCPU) set requests the reset power
 //! state, ending the run exactly as port 64H's FEH does. OVMF writes 06H here, then falls back to 64H. The register lies
 //! inside the configuration ports (0xCF8..0xD00), so the bus routes byte accesses at CF9H to it ([`Bus::reset_control`]).
+//!
+//! The 64-bit window OVMF assigns 64-bit BARs in is not the machine type's: OVMF computes it the same way on both
+//! chipsets from the RAM end and the aperture size natemu sends, and natemu uses the same rule in every boot
+//! (`platform::Window64::above_ram`).
 use super::configuration::{PciBridgeSubclass, PciClassCode, PciConfiguration, PciHeaderType};
 use super::platform::Window;
 use super::{BARS, Bar, BarKind, Bus, Function};

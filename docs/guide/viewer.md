@@ -28,12 +28,24 @@ cheaper to draw. `natemu-viewer --help` lists the options.
 - **Keyboard:** while the window has focus, keys go to the guest, named by their place on a US keyboard (the Command
   keys are the guest's Windows/Meta keys). The guest's keyboard layout decides what a key types. Command-Q still quits
   the viewer. Caps Lock does not reach the guest yet: macOS reports it only as a lock state, which winit does not pass on.
-- **Mouse:** click in the window to capture the mouse: the Mac pointer disappears and its movement, buttons and wheel go
+- **Pointer with a tablet** (built and unit-tested; its first interactive check against a guest is still pending, so
+  treat what follows as the intended behaviour): when natemu runs with `machine.tablet = true` and the guest's tablet
+  driver runs (Linux loads `virtio_input` by itself; Windows needs `vioinput` from the virtio-win drivers), the window
+  is meant to be in absolute mode: the Mac pointer moves in and out of the window freely, the guest's pointer follows it to the same place on the
+  picture, and clicks and the wheel go to the guest where the pointer is. Over the picture the Mac pointer hides (the
+  guest draws its own); over the black bars beside a scaled picture and over the title bar it shows, and nothing is
+  sent there: a click that starts on a bar does nothing, while a drag that started on the picture follows the pointer
+  out to the picture's edge. The title says "absolute pointer". When the driver
+  stops (not loaded yet, the firmware, a reboot) the window goes back to "click to capture"; when it comes back, the
+  window releases a capture and returns to absolute mode.
+- **Mouse:** without a tablet, or until its driver runs, click in the window to capture the mouse: the Mac pointer disappears and its movement, buttons and wheel go
   to the guest. **Control-Option**, pressed together and let go with no other key, lets it go (as in QEMU's and UTM's
   windows); Control-Alt-F2 or Control-Alt-Delete with the mouse captured still go to the guest. Switching to another
   window also lets go of the mouse and of every key the viewer held down, so nothing stays stuck in the guest. If the
   guest has no mouse driver (Debian's `psmouse` module not loaded), the mouse movement it never reads would hold up the
-  keyboard behind it: the viewer notices after natemu's 5-second limit, lets the mouse go and says so.
+  keyboard behind it: the viewer notices after natemu's 5-second limit, lets the mouse go and says so. Likewise, a
+  click the guest's tablet driver does not take within 5 seconds sends the window to "click to capture" for 10
+  seconds, after which it tries positions again.
 - **Sound:** with a sound card in the VM (`[audio] device = "hda"`, [Sound](configuration.md#sound)) the viewer plays
   the guest's sound through the Mac's default output, about 40 ms behind the guest. When the VM stops it says how
   many times the sound ran dry while the guest played (an underrun is a short gap you hear). Without a sound card it
@@ -44,7 +56,7 @@ cheaper to draw. `natemu-viewer --help` lists the options.
 
 ## How it works
 
-The viewer opens two connections to the socket. On the first it asks for `framebuffer`, which hands it the
+The viewer opens three connections to the socket (the third for sound, below). On the first it asks for `framebuffer`, which hands it the
 framebuffer's shared memory and maps it read-only. The Bochs display does not say when or where the guest drew, so the
 viewer looks about 60 times a second, compares the picture with the one it last showed, and draws only when something
 changed (or the window's size or the mode did). After a second with no change and no input it looks 20 times a second
@@ -66,9 +78,12 @@ the guest's stream runs, and starts again 40 ms behind once frames come. More th
 it jumps ahead; when the guest restarts its stream, it starts again without counting. The calls into Core Audio are a
 dozen written in the viewer itself, with no added crate.
 
-The guest's mouse is a PS/2 mouse, which reports movement, not positions, so the Mac pointer cannot simply be placed
+The guest's PS/2 mouse reports movement, not positions, so without a tablet the Mac pointer cannot simply be placed
 over the guest's: the viewer captures it instead and sends relative motion. How far the guest's pointer moves then
-depends on the guest's mouse acceleration.
+depends on the guest's mouse acceleration. With a tablet the viewer asks `query_status` at connect and follows
+`tablet_changed`; in absolute mode it turns each pointer movement into a `pointer_position`, the inverse of how it
+scales the picture into the window (a fraction of the picture, clamped to its edges), and consecutive positions waiting
+to be sent merge into the latest. A position refused because the driver stopped (-32001) also ends absolute mode.
 
 It is built on [winit](https://github.com/rust-windowing/winit) (the window and its events) and
 [softbuffer](https://github.com/rust-windowing/softbuffer) (putting pixels in it), both MIT or Apache-2.0.
@@ -76,8 +91,6 @@ It is built on [winit](https://github.com/rust-windowing/winit) (the window and 
 ## Not yet
 
 - Caps Lock (see above).
-- Absolute pointing (a tablet device in the guest), which would let the Mac pointer move straight into the guest
-  without capture.
 - Clipboard, a menu (snapshot, reset, quit the VM).
 - virtio-gpu: with its 2D path the guest says what it changed and when, so the viewer neither looks nor redraws more
   than that; with 3D the picture is a

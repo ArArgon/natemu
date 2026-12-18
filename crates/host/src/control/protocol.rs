@@ -52,11 +52,13 @@ pub struct SendInput {
 }
 
 /// One input event. `dy` is positive downward (the screen's convention) for both the pointer and the wheel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InputEvent {
     Key { code: KeyCode, pressed: bool },
     PointerMotion { dx: i32, dy: i32 },
+    /// An absolute position for the tablet: fractions of the guest's picture, 0 the left/top edge, 1 the right/bottom.
+    PointerPosition { x: f64, y: f64 },
     Button { button: MouseButton, pressed: bool },
     Scroll { dy: i32 },
 }
@@ -73,7 +75,7 @@ pub enum MouseButton {
 macro_rules! key_codes {
     ($($name:ident),* $(,)?) => {
         /// A key, named by its W3C UI Events KeyboardEvent `code` value (w3.org/TR/uievents-code), which is also its
-        /// wire name: the 104-key US layout and the other keys with a set 2 code (`crate::control::ps2`).
+        /// wire name: the 104-key US layout and the other keys with a set 2 code (`crate::control::input`).
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         pub enum KeyCode { $($name),* }
         impl KeyCode {
@@ -391,6 +393,17 @@ mod tests {
         let r = request(&line).unwrap();
         assert_eq!(r, Request { id: Some(json!(1)), call: Call::SendInput(SendInput { events: events.to_vec() }) });
         assert_eq!(r.answer(Ok(json!({}))).unwrap().to_line(), r#"{"jsonrpc":"2.0","id":1,"result":{}}"#);
+        let position = r#"{"type":"pointer_position","x":0.5,"y":0.25}"#;
+        assert_eq!(serde_json::from_str::<InputEvent>(position).unwrap(), InputEvent::PointerPosition { x: 0.5, y: 0.25 });
+        assert_eq!(serde_json::to_string(&InputEvent::PointerPosition { x: 0.5, y: 0.25 }).unwrap(), position);
+        // Integers are numbers too; a missing coordinate or a string is -32602 (the range is the server's check).
+        assert_eq!(
+            serde_json::from_str::<InputEvent>(r#"{"type":"pointer_position","x":1,"y":0}"#).unwrap(),
+            InputEvent::PointerPosition { x: 1.0, y: 0.0 }
+        );
+        for bad in [r#"{"type":"pointer_position","x":0.5}"#, r#"{"type":"pointer_position","x":"0.5","y":0}"#] {
+            assert!(serde_json::from_str::<InputEvent>(bad).is_err(), "{bad}");
+        }
         let scroll = r#"{"type":"scroll","dy":2}"#;
         assert_eq!(serde_json::from_str::<InputEvent>(scroll).unwrap(), InputEvent::Scroll { dy: 2 });
         for (m, call) in [("power_button", Call::PowerButton), ("quit", Call::Quit), ("query_status", Call::QueryStatus)] {

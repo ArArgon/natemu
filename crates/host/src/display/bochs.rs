@@ -168,9 +168,15 @@ impl PciSubclass for Subclass {
     }
 }
 
-/// The function's BAR requests: BAR0 the framebuffer of `vram_len` bytes, BAR2 the registers.
-pub fn requests(vram_len: u64) -> Vec<(u8, BarKind, u64)> {
-    vec![(0, BarKind::Mem32, vram_len), (2, BarKind::Mem32, REGISTERS_LEN)]
+/// The function's BAR requests: BAR0 the framebuffer of `vram_len` bytes, BAR2 the registers. BAR0 is a 32-bit BAR up
+/// to [`super::VRAM_MIB_32BIT_MAX`] MiB, as it always was; above, a 64-bit one when `bar0_64` (a kernel boot: natemu
+/// places it in the 64-bit window above RAM, since the 256 MiB kernel window cannot hold it), else still a 32-bit one (a
+/// firmware boot: OVMF's QemuVideoDxe finds the registers as its PciIo BAR index 2, the third BAR *resource*, which a
+/// 64-bit BAR0 moves from register 18H to 1CH, so its console would fall back to absent VBE ports; OVMF's 32-bit window
+/// holds 256 MiB). Prefetchable either way.
+pub fn requests(vram_len: u64, bar0_64: bool) -> Vec<(u8, BarKind, u64)> {
+    let kind = if bar0_64 && vram_len > super::VRAM_MIB_32BIT_MAX << 20 { BarKind::Mem64 } else { BarKind::Mem32 };
+    vec![(0, kind, vram_len), (2, BarKind::Mem32, REGISTERS_LEN)]
 }
 
 /// The configuration space of the identity above, with `requests`' BARs.

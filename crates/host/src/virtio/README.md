@@ -6,8 +6,10 @@ bits in `status`), the shared lifecycle state, the owner loop and virtio-rng;
 common-configuration fields go through the MMIO registers' locked path;
 `queue.rs` the queue registers and the checked parse of owned metadata copies;
 `block.rs` virtio-blk, its disk workers and the block owner loop; `net.rs` the
-network frontend and `PacketPort`; `testing.rs` the test driver's disk-call
-schedules. Entropy and network end a request through `Virtio::complete`; block
+network frontend and `PacketPort`; `model.rs` the hosted-model engine (`Model`,
+`ModelPort`) behind `console.rs` and `input.rs` (the virtio tablet, PCI only; on
+PCI a device-configuration write goes to `Model::config_write`); `testing.rs` the
+test driver's disk-call schedules. Entropy and network end a request through `Virtio::complete`; block
 completes answered requests in batches. Either way a copy batch publishes whole
 requests: payload and status, used elements, one used index, then a read of the
 available ring's flags and index.
@@ -392,7 +394,8 @@ Stated leniencies and deviations:
 (a) the whole PCI window is one claimed range: a read of a window address no BAR
 decodes costs a host exit each time instead of mapping the shared all-ones page, and
 the strict unassigned-access switch does not stop there; (b) unimplemented BAR0
-offsets and widths read 0 and ignore writes; (c) reads of the MSI-X table or PBA
+offsets and widths read 0 and ignore writes (a hosted model's device configuration
+takes 1, 2 and 4-byte writes inside it); (c) reads of the MSI-X table or PBA
 region past their entries return all-ones; (d) under PCI a queue-layout write while
 the queue is enabled is ignored, not refused; (e) under MSI-X the ISR bit stays set
 (the driver never reads it), so disabling MSI-X without a reset asserts INTx at once,

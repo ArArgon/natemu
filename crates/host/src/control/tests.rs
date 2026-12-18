@@ -90,6 +90,7 @@ fn rig_audio(ps2: bool, pm: bool, display: Option<Arc<Display>>, audio: bool) ->
         irqs: board.irqs.clone(),
         display,
         audio: audio.then(|| crate::hda::Hda::new(Arc::new(board.irqs.clone()), 16, 5, None).unwrap()),
+        tablet: None,
     };
     let server = serve(&path, target).unwrap();
     Rig { dir, path, board, cancel, pm, server: Some(server) }
@@ -358,6 +359,32 @@ fn input_without_device_is_an_error() {
     assert!(!r.cancel.cancelled());
 }
 
+/// `pointer_position` on a machine without the tablet: -32001 naming the tablet (also with the 8042, whose events in
+/// the same request are then not sent); out of range or not a number: -32602 naming the field, before any device check.
+#[test]
+fn positions_without_a_tablet_or_out_of_range() {
+    for ps2 in [false, true] {
+        let r = rig(ps2);
+        let mut c = r.client();
+        let at = |x: Value, y: Value| json!({"type": "pointer_position", "x": x, "y": y});
+        let v = c.call(1, "send_input", json!({"events": [at(json!(0.5), json!(0.5))]}));
+        assert_eq!((&v["error"]["code"], &v["error"]["data"]), (&json!(-32001), &json!({"device": "tablet"})), "{v}");
+        for (i, (x, y, field)) in [(json!(1.5), json!(0), "x"), (json!(0), json!(-0.1), "y")].into_iter().enumerate() {
+            let v = c.call(2, "send_input", json!({"events": [key("KeyA", true), at(x, y)]}));
+            assert_eq!(v["error"]["code"], -32602, "{i}: {v}");
+            assert_eq!(v["error"]["data"], json!(format!("events[1].{field}: a number from 0 to 1")));
+        }
+        let v = c.call(3, "send_input", json!({"events": [at(json!("left"), json!(0))]}));
+        assert_eq!(v["error"]["code"], -32602, "{v}");
+        let s = c.status(4);
+        assert_eq!(s["devices"], json!({"ps2": ps2}), "no tablet key without the tablet");
+        if ps2 {
+            let (kbd, _) = r.collect(0, 0);
+            assert!(kbd.is_empty(), "nothing of a refused request reached the keyboard: {kbd:?}");
+        }
+    }
+}
+
 /// `quit` cancels the run (as Ctrl-A x): answered `{}`, the canceller set, the state `stopping`; a `quit` notification
 /// quits too.
 #[test]
@@ -552,6 +579,7 @@ fn socket_rules() {
         irqs: r.board.irqs.clone(),
         display: None,
         audio: None,
+        tablet: None,
     };
     let e = serve(&r.path, target()).err().expect("a live socket is refused");
     assert!(e.contains("another program listens on this socket"), "{e}");
@@ -622,7 +650,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 /// A display with a framebuffer of `mib` MiB.
 fn display(mib: u64) -> Arc<Display> {
-    Display::new(DeviceMemory::new(mib << 20).unwrap(), (1024, 768))
+    Display::new(DeviceMemory::new(mib << 20).unwrap(), (1024, 768), true)
 }
 fn dispi(d: &Display, index: usize, value: u16) {
     d.bar_access(0, 2, DISPI + 2 * index as u64, 2, Some(value.into()));
@@ -741,10 +769,10 @@ fn snapshot_while_disabled() {
     assert_eq!(snapshot_of(&mut c, 6)["error"], disabled, "disabled again");
     assert_eq!(c.status(7)["devices"]["display"], Value::Null);
     // past the snapshot bound: refused, naming the sizes
-    modeset(&d, (2600, 1000), 2600, (0, 0));
+    modeset(&d, (3900, 1000), 3900, (0, 0));
     let v = snapshot_of(&mut c, 8);
     assert_eq!(v["error"]["code"], -32005, "{v}");
-    assert_eq!(v["error"]["data"], json!({"width": 2600, "height": 1000, "max_width": 2560, "max_height": 1600}));
+    assert_eq!(v["error"]["data"], json!({"width": 3900, "height": 1000, "max_width": 3840, "max_height": 2160}));
 }
 
 /// A client that reads with `recvmsg`, keeping the descriptors that come with the bytes.
@@ -854,13 +882,15 @@ fn framebuffer_passes_the_descriptor() {
     assert_eq!(c.answer().0["result"]["format"], "b8g8r8x8");
 }
 
-/// A snapshot whose answer is larger than the output cap (a noisy 1024 x 768 picture: about 3 MiB of base64) is
-/// answered whole; the client's next request is answered after it.
+/// A snapshot whose answer is larger than the output cap is answered whole, the largest too (a noisy 3840 x 2160
+/// picture, the snapshot bound: about 32 MiB of base64, the worst case); the client's next request is
+/// answered after it.
 #[test]
 fn large_snapshot_is_answered() {
-    let d = display(16);
+    let (w, h) = crate::display::SNAPSHOT_MAX;
+    let d = display(64);
     let mut x = 0x2545_f491_4f6c_dd1d_u64;
-    let noise: Vec<u64> = (0..(1024 * 768 / 2))
+    let noise: Vec<u64> = (0..(w * h / 2))
         .map(|_| {
             x ^= x << 13;
             x ^= x >> 7;
@@ -869,17 +899,17 @@ fn large_snapshot_is_answered() {
         })
         .collect();
     d.vram().write_words(0, &noise);
-    modeset(&d, (1024, 768), 1024, (0, 0));
+    modeset(&d, (w as u16, h as u16), w as u16, (0, 0));
     let r = rig_full(true, false, Some(d.clone()));
     let mut c = r.client();
     c.send(r#"{"jsonrpc":"2.0","id":1,"method":"snapshot"}"#);
     let mut line = String::new();
     c.lines.read_line(&mut line).unwrap();
-    assert!(line.len() > OUTPUT_CAP, "{} bytes", line.len());
+    assert!(line.len() > 30 * OUTPUT_CAP, "{} bytes", line.len());
     let v: Value = serde_json::from_str(&line).unwrap();
     let bytes: Vec<u8> = noise.iter().flat_map(|w| w.to_le_bytes()).collect();
     let rgb: Vec<u8> = bytes.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
-    assert_eq!(png_of(&v), (1024, 768, rgb));
+    assert_eq!(png_of(&v), (w, h, rgb));
     assert_eq!(c.status(2)["state"], "running");
 }
 

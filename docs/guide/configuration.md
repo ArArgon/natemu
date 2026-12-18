@@ -77,7 +77,8 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `transport` | all `pci` with a file or in a UEFI boot | `disk`, `nic`, `rng`, `console`, each `"mmio"` or `"pci"` |
 | | `pvpanic` | `true` | The pvpanic device (ACPI `QEMU0001`, port 505H): a guest kernel panic ends the run (`natemu: Power(4)`, exit status 2) |
 | | `smbios` | `true` | SMBIOS 3.0 tables naming the machine `natemu` (what `dmidecode` and `/sys/class/dmi/id` show), the entry point at F0000H; a firmware boot or a Multiboot kernel ignores it |
-| | `ps2` | `true` | An 8042 controller with a PS/2 keyboard and mouse (no host input reaches them yet); `false` leaves port 64H a reset-only register |
+| | `ps2` | `true` | An 8042 controller with a PS/2 keyboard and mouse (input comes through the [control API](control-api.md)); `false` leaves port 64H a reset-only register |
+| | `tablet` | `false` | A virtio tablet: an absolute pointer, so the [viewer](viewer.md) needs no mouse capture ([below](#a-tablet)) |
 | | `host_info` | `true` | Pass host CPU brand, P-core frequency (CPUID `0x16` and SMBIOS type 4), P-core cache sizes (CPUID `0x4`/`0x80000006` and SMBIOS type 7) and machine model (SMBIOS type 1) into the guest; `false` keeps the static profile (`Natemu Virtual x86-64 CPU`, `natemu x86-64`, no type 7). Leaf `0x15` (1 GHz TSC) and 64-byte cache-line size are unchanged |
 | | `mailbox` | `true` | The ACPI wakeup mailbox in the MADT: the other processors wait on it and the OS starts each by writing it, with no 16-bit code; `false` leaves it out, and each processor waits for INIT and a start-up IPI, as on a PC (Linux 5.19 and earlier ignore the mailbox and do that anyway) |
 | | `on_reset` | `"restart"` in a UEFI boot, `"exit"` otherwise | What a guest reset does: `"restart"` starts the machine again, `"exit"` ends natemu with status 2 ([below](#when-the-guest-resets)) |
@@ -113,7 +114,7 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `socket` | none | A Unix socket natemu listens on: a program that connects talks to the guest's console (see below) |
 | `[control]` | `socket` | none | A Unix socket natemu listens on for programs that drive the VM: keyboard and mouse input, quit, status ([the control API](control-api.md)) |
 | `[display]` | `device` | `"none"` | `"bochs"` gives the guest a display (see below) |
-| | `vram_mib` | `32` | The display's video memory in MiB: 4, 8, 16, 32 or 64 |
+| | `vram_mib` | `32` | The display's video memory in MiB: 4, 8, 16, 32, 64, 128 or 256 |
 | | `width`, `height` | `1024`, `768` | The picture size the display tells the guest it prefers |
 | `[audio]` | `device` | `"none"` | `"hda"` gives the guest a sound card (see below) |
 
@@ -242,7 +243,8 @@ partition (the Debian cloud image has one).
 does not look for virtio-mmio devices; a UEFI boot's transport default is `pci`, and a device put on `mmio` is
 refused, the message naming `machine.transport = "pci"`); COM1; the PS/2 keyboard and the pvpanic device
 (`machine.ps2`, `machine.pvpanic`); natemu's SMBIOS tables (`machine.smbios`), which the firmware passes on with its
-own BIOS entry; the display when `[display] device = "bochs"` is set; and the debug console and the test functions of
+own BIOS entry; the display when `[display] device = "bochs"` is set; the tablet with `machine.tablet` (the firmware
+has no driver for it); and the debug console and the test functions of
 the debug settings. `machine.mailbox` does nothing here: the firmware starts the other processors itself. On the PCI bus the
 network device is in slot 2, the entropy device in slot 3 and the first disk in slot 4, and the firmware places the
 devices' memory from C0000000H when the machine has more than 2 GiB of RAM below 4 GiB and from 80000000H
@@ -368,16 +370,18 @@ programs reach the display through the [control API](control-api.md#snapshot) (`
 take pictures of the screen (PNG) or map the video memory. The console stays on the serial port unless the kernel
 command line also names the screen (`console=tty0`).
 
-`vram_mib` is the size of the video memory: a power of two from 4 to 64. 64 is the most because natemu places
-every PCI device's memory in one 256 MiB range, largest first, and a 128 MiB one would fill the part of that range
-it lands in. `width` and `height` are the picture size the display reports as its preferred one (in its EDID, the
+`vram_mib` is the size of the video memory: a power of two from 4 to 256. With a Linux kernel started directly, 128
+and 256 put the video memory above the guest's RAM, at 32 GiB or more (a guest sees a 64-bit PCI resource); with UEFI
+firmware it stays below 4 GiB at every size, where the firmware's own display driver can use it. 256 is the most
+natemu maps for devices in all, so it cannot go with `debug.io.mapped_testdev`. `width` and `height` are the picture size the display reports as its preferred one (in its EDID, the
 description a monitor gives its computer), with 800 x 600 and 640 x 480 as the other sizes it offers. Each must be
 at least 64 and at most 4095, and very large sizes are refused (at 60 pictures a second they would need a faster
 signal than an EDID can describe; 4095 x 2048 is accepted). natemu refuses video memory that cannot hold two pictures
 of the preferred size (`vram_mib` MiB at least 2 x width x height x 4 bytes), because Linux offers only sizes that fit
 twice. A graphical desktop needs more: a compositor (Weston, for example) keeps two buffers of its own besides the text
-console's, each a little taller than the picture, so give it 32 for 1920 x 1080 and 64 for 2560 x 1600 (with 16 at
-1920 x 1080 it fails to allocate its second buffer and the screen stays black). The default, 32, covers 1920 x 1080.
+console's, each a little taller than the picture, so give it 32 for 1920 x 1080, 64 for 2560 x 1600 and 128 for
+3840 x 2160 (with 16 at 1920 x 1080 it fails to allocate its second buffer and the screen stays black). The default, 32,
+covers 1920 x 1080.
 These limits are checked when natemu starts, even with `device = "none"`.
 
 ```toml
@@ -387,15 +391,33 @@ width = 1280
 height = 800
 ```
 
+### A tablet
+
+`machine.tablet = true` gives the guest a tablet, a pointing device that reports where the pointer is rather than how
+far it moved: the device QEMU calls `virtio-tablet`, which Linux's `virtio_input` driver and Windows' `vioinput` driver
+(from the virtio-win drivers) run. With it the [viewer](viewer.md) is meant to move the guest's pointer straight to
+the Mac pointer's place, with no capture (unit-tested; its first interactive check is pending), and control clients
+send `pointer_position` ([the control API](control-api.md#input-events)).
+It is a PCI device, at the lowest PCI slot no other device uses (after the display), with an interrupt line after
+every other device's, so turning it on moves no other device; a UEFI boot or a kernel boot with every other device on
+`mmio` gets a PCI bus for it. The PS/2 mouse stays: until the guest's tablet driver runs (in the firmware, the
+installer, a guest without the driver) the viewer falls back to capturing the mouse.
+
+```toml
+[machine]
+tablet = true
+```
+
 ### Sound
 
 `[audio] device = "hda"` gives the guest a sound card: an Intel High Definition Audio controller (the ICH6's, vendor
 8086H, device 2668H) with one codec that has one stereo output, 48 kHz and 16 bits only. Linux's `snd_hda_intel` driver
 and Windows' own HD Audio driver run it, with no driver to install. Like the display it is a PCI device, at the lowest
-PCI slot no other device uses (after the display), so turning it on moves no other device. The sound plays in real
-time, by the Mac's clock, whether or not the guest keeps up: a guest that falls behind hears a gap, never a slowed
-sound. `natemu-viewer` plays it through the Mac's speakers ([the viewer](viewer.md)); other programs read it through the
-[control API](control-api.md#audio). There is no recording (no microphone).
+PCI slot no other device uses (after the display and the tablet), so turning it on moves no other device. The sound
+plays in real time, by the Mac's clock, whether or not the guest keeps up: a guest that falls behind hears a gap, or
+its old buffer again until its driver stops the stream, never a slowed sound. `natemu-viewer` plays it through the
+Mac's speakers ([the viewer](viewer.md)); other programs read it through the [control API](control-api.md#audio).
+There is no recording (no microphone).
 
 For tests, `--set debug.io.audio_wav=FILE` also writes everything the guest plays to FILE, a WAV file (48 kHz, 16-bit
 stereo), from the first time the guest starts playing, with silence where nothing played. It grows by about 690 MB an
@@ -523,7 +545,8 @@ none) and the key. All of these are found before the VM starts, and the process 
 | `console "log": PCI slots 1-31 are all used; use mmio or fewer disks on pci` | 29 disks on PCI leave no slot |
 | `c.toml: display.device: unknown display device "vga": bochs or none` | Only the Bochs display exists |
 | `c.toml: audio.device: unknown audio device "ac97": hda or none` | Only the HDA sound card exists |
-| `c.toml: display.vram_mib: 3: a power of two from 4 to 64 (MiB)` | `vram_mib` is not 4, 8, 16, 32 or 64 |
+| `c.toml: display.vram_mib: 3: a power of two from 4 to 256 (MiB)` | `vram_mib` is not 4, 8, 16, 32, 64, 128 or 256 |
+| `display.vram_mib: 256 MiB beside debug.io.mapped_testdev: mapped device memory is at most 256 MiB together` | 256 MiB of video memory leaves no room for the test function's memory |
 | `c.toml: display.width, display.height: 63 x 768: not a mode the EDID can describe (...)` | A side under 64 or over 4095, or a size too large for 60 pictures a second |
 | `c.toml: display.vram_mib: 4 MiB holds fewer than two 1024 x 768 frames; 1024 x 768 needs at least 8` | The video memory is too small for the preferred size |
 | `--set bad: expected key=value` | `--set` without `=` |

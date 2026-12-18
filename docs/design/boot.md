@@ -50,14 +50,17 @@ What natemu provides in this mode (the firmware boot's reset-vector start plus):
 
 - **fw_cfg** (`fw_cfg.rs`): QEMU's traditional I/O-port interface (selector 510H, data 511H, no DMA, every selector
   claimed so a missing item reads as zero, never all-ones). Items: signature, features, CPU counts (OVMF waits for
-  exactly that many APs), the file directory with `etc/e820` in QEMU's shape, and the table-loader files. Read from
+  exactly that many APs), the file directory with `etc/e820` in QEMU's shape, `opt/ovmf/X-PciMmio64Mb` (the 64-bit PCI
+  window's size, `32768` MiB, so OVMF places that window where natemu forwards it), and the table-loader files. Read from
   QEMU's `fw_cfg.rst` as a specification; no GPL code is adapted.
 - **ACPI and SMBIOS through the table loader** (`boot/table_loader.rs`): natemu's own tables (built by
   `acpi::build_firmware` at base 0) as `etc/acpi/tables`, `etc/acpi/rsdp` and an ALLOCATE/ADD_POINTER/ADD_CHECKSUM
   script the firmware runs. The FADT declares the access sizes OVMF and Windows expect.
 - **PIIX3 ISA bridge and PIIX4 power-management** functions (00:01.0 and 00:01.3) with the reset register at CF9H and
   the PM base at 40H: every OVMF timer reads the PM base there, and a guest reset goes through CF9H.
-- A PCI window per boot where OVMF places BARs, the Bochs display and PS/2 for the console, the debug console at
+- Two PCI windows where OVMF places BARs: the 32-bit one by OVMF's i440FX rule from where low RAM ends, the 64-bit one
+  (32 GiB above RAM) by OVMF's classic rule from `etc/e820` and the size natemu sends (devices.md, the windows); the
+  Bochs display and PS/2 for the console, the debug console at
   port 402H (`debug.debugcon`), pvpanic.
 - The APIC timer counts 24 MHz where QEMU's counts 1 GHz, so the tested firmware sets `PcdFSBClock=24000000`
   (`tools/boot/ovmf-24mhz/`). A build without it boots, but timer-event waits take about 42 times as long.

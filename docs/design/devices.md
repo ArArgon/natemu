@@ -16,12 +16,21 @@ the concurrency contract).
   PIIX3 ISA bridge, PIIX4 PM function (PMBA fixed, writes dropped) and CF9H reset. Another machine type would be a sibling
   module.
 - **BAR placement** is done once at launch (`pci/place.rs`), since natemu has no firmware to assign them in a kernel boot
-  (a UEFI boot's guest firmware assigns within the machine type's window): function 0's BAR0 of at most 64 KiB keeps a
-  64 KiB stride over the window's first 2 MiB (virtio layouts do not move); every other memory BAR goes above, naturally
-  aligned, largest first. A BAR that does not fit is a launch error naming it.
-- **The window.** A kernel boot's 32-bit PCI memory window is E0000000H-EFFFFFFFH, 256 MiB (`platform::Window::KERNEL`);
-  firmware boots take the machine type's. Hence `[display] vram_mib` tops out at 64: a 128 MiB BAR would leave the rest of
-  the window unplaceable.
+  (a UEFI boot's guest firmware assigns within the machine type's windows): function 0's BAR0 of at most 64 KiB keeps a
+  64 KiB stride over the 32-bit window's first 2 MiB whatever its kind (virtio layouts do not move); every other 32-bit
+  memory BAR goes above, every other 64-bit memory BAR goes to the 64-bit window, each naturally aligned, largest first.
+  A BAR that does not fit is a launch error naming it.
+- **The windows.** Two memory windows, both forwarded by the bus (one registered range each), both declared by the root
+  bridge's `_CRS`. The 32-bit one: E0000000H-EFFFFFFFH, 256 MiB, in a kernel boot (`platform::Window::KERNEL`); the
+  machine type's in a firmware boot. The 64-bit one, 32 GiB above RAM in both boots (`platform::Window64::above_ram`):
+  OVMF's classic rule (`MemDetect.c`, `PlatformGetFirstNonAddress`; natemu's CPUID width is one OVMF does not trust, so
+  OVMF does not use its dynamic window): start at the end of RAM above 4 GiB (at least 4 GiB), aligned to 1 GiB, then to
+  32 GiB. So 32-64 GiB for RAM up to 31 GiB, 64-96 GiB above. A firmware boot tells OVMF the size through fw_cfg
+  (`opt/ovmf/X-PciMmio64Mb` = `32768`, today also OVMF's default), so the firmware and natemu compute the same window
+  from the same `etc/e820`. Every 64-bit BAR goes there, as OVMF puts them; natemu's 64-bit BARs are all prefetchable.
+  A configuration write that makes a memory BAR decode outside both windows (a firmware with another rule; not a size
+  probe) prints one stderr line naming the BAR (`pci::Outside`): such a BAR does not decode. Neither window is in any memory map, as on
+  QEMU; the 64-bit window costs no IPA bits (memory.md, mapped device memory).
 - **Multi-BAR, multi-function.** Any function may have several memory and I/O BARs; the bus routes a window access to the
   function whose BAR currently decodes it.
 - **Mapped BARs** (`pci/memory.rs`, `DeviceMemory`): a function may return host shared memory (one POSIX shm object,
@@ -54,6 +63,10 @@ the concurrency contract).
 - **Reset.** Deferred reset closes admission, cancels the pending copy permit and waits until no request of the old
   incarnation is in flight and no window is open. The owner thread is joined before IRQ detach or VM destruction.
 - **Entropy** (`mod.rs`): one 8-entry queue, one request in flight, at most 256 bytes returned.
+- **Hosted models** (`model.rs`): a device written as a `Model` (the console, the tablet) gets the generic queue engine.
+  Its device configuration is `Model::config`; on PCI a 1, 2 or 4-byte write inside it goes to `Model::config_write`
+  (block and network ignore such writes; MMIO refuses them). `ModelPort::deliver_all` queues a group of messages whole
+  or not at all.
 
 ### Block (`virtio/block.rs`, `disk/`)
 
@@ -113,10 +126,17 @@ one port per SATA device (`CAP.NP = ports - 1`, up to 32 ports).
 ## Display (`display/`)
 
 A Bochs display PCI function (QEMU's `bochs-display`, vendor 1234H device 1111H; Linux's `bochs` DRM driver runs it).
-BAR0 is the framebuffer, mapped device memory of `vram_mib` MiB (default 32); BAR2 holds the EDID and the DISPI
+BAR0 is the framebuffer, mapped device memory of `vram_mib` MiB (default 32, at most 256; 128 holds a 4K desktop's
+buffers; 256 fills the mapped total alone, so a launch refuses it beside the mapped test function). It is a 32-bit
+prefetchable BAR up to 64 MiB, as it always was. Above, a kernel boot makes it 64-bit prefetchable, in the 64-bit
+window, since the 256 MiB kernel window cannot hold it beside the others; a firmware boot keeps it 32-bit, which OVMF
+places in its 32-bit window (960 MiB with 3 GiB of RAM). OVMF's console driver (`QemuVideoDxe`) asks for the registers
+as the function's third BAR *resource* (`PciIo` index 2), which a 64-bit BAR0 moves from register 18H to 1CH, and then
+falls back to VBE ports natemu does not have: no firmware console, so no Windows display. BAR2 holds the EDID and the DISPI
 registers (`display/bochs.rs`). A register write only stores; the host reads the published `Mode` (geometry, stride,
 offset, byte order) under one lock with its change counter. `Display::snapshot` copies the picture into an RGB frame
-(PNG via a crate; a row may be part old, part new, as scan-out); `Display::framebuffer` hands the mode with a read-only
+(PNG via a crate; a row may be part old, part new, as scan-out; at most 3840 x 2160, `SNAPSHOT_MAX`, whose answer is one
+line of up to about 32 MiB of base64); `Display::framebuffer` hands the mode with a read-only
 descriptor for a client to map. `Spec::check` refuses video memory with fewer than two frames of the preferred size
 (Linux drops modes over half of video memory). No VNC; virtio-gpu is deferred. The device sits at the lowest free PCI slot,
 so a PCI bus exists even when every other device is MMIO.
@@ -125,7 +145,7 @@ so a PCI bus exists even when every other device is MMIO.
 
 `[audio] device = "hda"`: an Intel HDA 1.0a controller as the ICH6's (`8086:2668`, rev 1, class `04:03:00`, subsystem
 `1AF4:1100`) with one output stream (`GCAP` OSS 1, ISS 0, 64-bit), one codec and no input. It takes the lowest PCI slot
-still free after the display and the next INTx line of the shared round robin (`linux.rs` places it last, so turning it
+still free after the display and the tablet, and the INTx line after the tablet's (`linux.rs` places it last, so turning it
 on moves nothing). BAR0 is 16 KiB (`Mem32`, 1-, 2- and 4-byte naturally aligned accesses; others read 0); a PCI Power
 Management capability at 40H (Linux's TCSEL write to 44H lands in PMCSR's low byte as 0, harmless).
 
@@ -168,6 +188,13 @@ Kind 2 is reserved for virtio-gpu's present object. natemu never waits for a rea
   `machine.ps2`; with it, port 64H FEH is the 8042's reset. Host input (`Ps2Input`) queues from any thread and drives
   the IRQ from the caller, so a key reaches a vCPU halted in HLT. `keyboard`/`mouse` lose what does not fit; the control
   API uses `try_*`/`wait_*`, which queue whole keys or packets or nothing and retry when the guest reads 60H.
+- **Tablet** (`virtio/input.rs`, `machine.tablet`, default off): a virtio-input device (ID 18) on virtio-PCI only, with
+  QEMU's virtio-tablet identity (bus 6, vendor 0627H, product 3, version 2) so the guest's stock driver (Linux
+  `virtio_input`, Windows `vioinput`) runs it: ABS_X/ABS_Y 0-32767, left, right and middle buttons, REL_WHEEL. It sits at
+  the lowest PCI slot free after the display and takes its INTx line after every other function's, so turning it on
+  moves nothing. Queue 0 carries events (8 bytes each), one report delivered whole or not at all and ending with
+  SYN_REPORT; queue 1 (status, LEDs) is read and ignored. Live means the driver set DRIVER_OK; every start and reset bumps
+  a change counter, which `TabletInput` reports and waits on.
 - **pvpanic** (`pvpanic.rs`): port 505H, QEMU's contract; PANICKED ends the run `Power(4)` after the usual quiesce;
   CRASH_LOADED is counted and the run continues.
 - **SMBIOS 3.0** (`boot.rs`): entry point in a read-only legacy ROM page at F0000H, built only for a bzImage direct boot.
@@ -179,8 +206,13 @@ The wire format and methods are the [guide](../guide/control-api.md); `control/p
 0600 socket inside a fresh 0700 folder and renames it into place; one listener thread, at most `MAX_CLIENTS`; each
 connection has a reader and a writer thread, the writer with a send timeout and an `OUTPUT_CAP` on queued bytes, so a
 client that stops reading is dropped and never blocks the server. The server holds an `Irqs::busy` guard so a guest idle
-in HLT waiting for input is not ended as idle. A disconnect releases held keys and buttons. `control/ps2.rs` turns input
-events into 8042 bytes with flow control. With a display, one thread follows the change counter and sends
+in HLT waiting for input is not ended as idle. A disconnect releases held keys and buttons. `control/input.rs` turns input
+events into 8042 bytes or tablet reports with flow control: one delivery thread per device (keyboard, mouse, tablet).
+Positions are latest-wins: one pending position, which never waits; buttons and the wheel go to the device of each
+client's last pointer event (a position the tablet took, or `pointer_motion`), each tablet report carrying that client's
+position; held buttons are counted per device, and a driver restart (a new change count) forgets the tablet's and routes
+every client back to PS/2. With a tablet, one thread follows its change counter and sends `tablet_changed` when liveness
+changes, at most once per 50 ms. With a display, one thread follows the change counter and sends
 `display_changed` at most once per `DISPLAY_CHANGED_EVERY`, always ending with the latest state; a large `snapshot`
 answer is bounded separately so it never delays that notification. `stopped` is queued to every client at shutdown.
 
@@ -195,6 +227,9 @@ answer is bounded separately so it never delays that notification. `stopped` is 
   that rewrites BDL entries of a running stream is not followed (Linux does not; the Windows trial played cleanly). The counters' `bdl_mismatch`
   counts runs whose BDL does not add up to CBL, `format_mismatch` runs started with another format (played as 48 kHz
   16-bit stereo all the same).
+- Windows (vioinput) ignored a tablet report at exactly (0, 0) (Windows proof, December 18, 2026), so the control
+  server sends (0, 0) as units (1, 0); that Windows moves its pointer for (1, 0) is to be confirmed at the next Windows
+  proof run.
 - virtio-gpu, NVMe and IDE are not built (multi-BAR PCI exists for them).
 - IPv6 and a separate contained network process are not built.
 - qcow2 compression is not supported.

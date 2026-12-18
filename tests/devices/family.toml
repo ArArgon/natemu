@@ -46,7 +46,7 @@ covers = ["crates/host/src/pvpanic.rs", "crates/host/src/boot/smbios.rs", "crate
           "crates/host/src/devices.rs", "crates/host/src/irq.rs", "crates/host/src/execution.rs", "crates/host/src/boot/**",
           "tests/devices/**", "tests/lib/**", "testkit/control_client.py", "testkit/inputs.py",
           "crates/host/src/pci/**", "crates/host/src/virtio/pci.rs", "crates/host/src/virtio/console.rs",
-          "crates/host/src/virtio/model.rs", "crates/host/src/virtio/mod.rs",
+          "crates/host/src/virtio/model.rs", "crates/host/src/virtio/mod.rs", "crates/host/src/virtio/input.rs",
           "crates/host/src/control/**", "crates/host/src/display/**", "crates/host/src/hda/**", "crates/host/src/shared.rs"]
 
 [[suite]]
@@ -108,7 +108,8 @@ argv = ["tests/devices/run_platform.py", "self-check"]
 # pci-multibar: the PCI test function (debug.io.pci_testdev: QEMU's pci-testdev, vendor 1B36H device 0005H) as functions 0
 # and 1 of one slot, no driver bound: the kernel finds both and the root bridge's I/O window C000H-FFFFH, claims every
 # BAR where natemu's launch placed it, and `enable` turns decoding on; BAR0 (memory, /dev/mem) and BAR1 (I/O, /dev/port)
-# read the selected test's header, function 1's 64-bit BAR2 its offsets; S5 ends the run. At 1 and 2 vCPUs.
+# read the selected test's header, function 1's 64-bit BAR2 (placed in the 64-bit window above RAM, at 32 GiB, which
+# dmesg shows as a root bus window) its offsets; S5 ends the run. At 1 and 2 vCPUs.
 [[suite]]
 name = "devices-pci"
 kind = "judged"
@@ -135,7 +136,8 @@ launch = { debug = { io = { pci_testdev = true } } }
 # device 0005H subsystem 0100H), no driver bound. BAR0 is 2 MiB of host-backed device memory the guest reads and writes
 # natively: the init writes a pattern into it through an mmap of /dev/mem and reads it back, compares BAR2's SUM (the
 # host's sum, through a second mapping of the object) and FILL (the host's pattern), then moves BAR0 through the sysfs
-# config file (decoding off, a new base, decoding on) while a probe on the last CPU holds a mapping of the old base: it
+# config file (decoding off, a new base, decoding on; BAR0 is 64-bit: from 32 GiB, the 64-bit window's start, to its
+# last 2 MiB, past the 35 GiB the resident's per-page arrays span) while a probe on the last CPU holds a mapping of the old base: it
 # must read all-ones afterwards (the remap shootdown), the data is at the new base and the old one reads all-ones. The
 # host's `natemu: mapped` line: the table at the end, publishes, and per vCPU installs and remaps (at least one per
 # publish). S5 ends the run. At 1 and 2 vCPUs.
@@ -151,7 +153,7 @@ launch = { debug = { io = { mapped_testdev = true } } }
 
 # display-probe (Bochs display plan Task 2): `[display] device = "bochs"`, the display (QEMU's bochs-display,
 # 1234:1111) at slot 1 with its EDID's preferred mode 1024 x 768. The stock bochs DRM driver (a module, with
-# drm_kms_helper and the rest of DRM it depends on) binds it with its BARs where the launch placed them (BAR0 32 MiB at
+# drm_kms_helper and the rest of DRM it depends on) binds it with its BARs where the launch placed them (BAR0 a 32-bit BAR, 32 MiB at
 # E2000000H, BAR2 at E4000000H); /sys/class/drm/card0 and /dev/dri/card0 exist; card0-Virtual-1/modes lists 1024x768
 # first and 800x600 and 640x480; dmesg names bochs-drm with `Found bochs VGA, ID 0xb0c5.` and `Found EDID data blob.`;
 # the host's `natemu: mapped` line shows the framebuffer as one region decoding at BAR0. S5 ends the run.
@@ -188,6 +190,20 @@ smoke = true
 argv = ["tests/devices/run_display.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
         "--inputs", "{raw}/devices-display/display", "--out", "{out}", "--case", "display-boot-console", "--vcpus", "1"]
 launch = { display = { device = "bochs" } }
+
+# The 64-bit PCI window in a kernel boot: `vram_mib` 128 (and 256) at 3840 x 2160 make BAR0 a 64-bit BAR, which natemu
+# places at the 64-bit window's start (32 GiB with the suite's 2 GiB). fbcon's tty1 with text at 3840 x 2160: a 4K
+# snapshot ({out}/display-4k.png) shows text, the mapped descriptor holds the same pixels, dmesg shows the root bridge's
+# 64-bit window and the driver's framebuffer at 0x800000000, natemu's mapped report the region enabled there; quit.
+[suite.cases."display-4k"]
+argv = ["tests/devices/run_display.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
+        "--inputs", "{raw}/devices-display/display", "--out", "{out}", "--case", "display-4k", "--vcpus", "1"]
+launch = { display = { device = "bochs", vram_mib = 128, width = 3840, height = 2160 } }
+
+[suite.cases."display-4k-256"]
+argv = ["tests/devices/run_display.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
+        "--inputs", "{raw}/devices-display/display", "--out", "{out}", "--case", "display-4k", "--vcpus", "1"]
+launch = { display = { device = "bochs", vram_mib = 256, width = 3840, height = 2160 } }
 
 # No [display]: snapshot and framebuffer are -32001, query_status has no display, the guest has no 1234:1111; quit.
 [suite.cases."display-off"]
@@ -366,12 +382,37 @@ argv = ["tests/devices/run_control.py", "run", "--natemu", "{natemu_stub}", "--l
         "--inputs", "{raw}/devices-control/control", "--out", "{out}", "--case", "control-power-button", "--vcpus", "1"]
 smoke = true
 
-# With machine.ps2=false: query_status while running (no ps2), send_input is -32001 naming ps2, quit ends the run with
-# stopped cancelled and exit status 2.
+# With machine.ps2=false (and no tablet): query_status while running (no ps2, no tablet), send_input is -32001 naming
+# ps2, a pointer_position -32001 naming the tablet, quit ends the run with stopped cancelled and exit status 2.
 [suite.cases."control-status"]
 argv = ["tests/devices/run_control.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
         "--inputs", "{raw}/devices-control/control", "--out", "{out}", "--case", "control-status", "--vcpus", "1"]
 launch = { machine = { ps2 = false } }
+
+# machine.tablet: query_status says tablet false before the init loads virtio_input and true after, with one
+# tablet_changed live true; positions (0.5, 0.25), (0, 0), (1, 1) are ABS_X/ABS_Y 16384/8192, 1/0 (the corner one
+# unit right: Windows ignores exactly 0/0), 32767/32767, a left
+# click BTN_LEFT 1 and 0, scroll dy 3 REL_WHEEL -3, each report ended by SYN_REPORT; a click after pointer_motion goes
+# to the PS/2 mouse, after a position to the tablet only. Ends with quit.
+[suite.cases."control-tablet"]
+argv = ["tests/devices/run_control.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
+        "--inputs", "{raw}/devices-control/control", "--out", "{out}", "--case", "control-tablet", "--vcpus", "1"]
+launch = { machine = { tablet = true } }
+
+[suite.cases."control-tablet[2]"]
+argv = ["tests/devices/run_control.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
+        "--inputs", "{raw}/devices-control/control", "--out", "{out}", "--case", "control-tablet", "--vcpus", "2"]
+launch = { machine = { tablet = true } }
+needs = { cores = 2, perf = true }
+
+# The driver restarts: once the first position (0.5, 0.25) is reported the init unbinds virtio_input; tablet_changed
+# live false arrives, query_status says tablet false and a position is -32001 naming the tablet. The runner's
+# power_button tells the init to bind it again, as a new event device: tablet_changed live true, and a position (0.25,
+# 0.75) reaches the new device. Ends with quit.
+[suite.cases."control-tablet-unbind"]
+argv = ["tests/devices/run_control.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
+        "--inputs", "{raw}/devices-control/control", "--out", "{out}", "--case", "control-tablet-unbind", "--vcpus", "1"]
+launch = { machine = { tablet = true } }
 
 # run_control.py's self-check: the init's shell syntax and device lookup, KEY_CODES against protocol.rs, the event
 # format, the modules, the judges' negative controls; no VM.

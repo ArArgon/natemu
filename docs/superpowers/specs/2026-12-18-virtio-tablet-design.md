@@ -1,6 +1,7 @@
 # virtio tablet: absolute pointing without capture (design, December 18, 2026)
 
-Status: design, not built; revised the same day after an independent review (accept with fixes). One of four parallel
+Status: built on branch `dd-tablet-gpu` ([the build plan](../plans/2026-12-18-virtio-tablet-plan.md) records the runs,
+the Windows proof and the deviations); revised the same day after an independent review (accept with fixes). One of four parallel
 desktop-device designs (virtio tablet, virtio-gpu 2D, HDA playback, 64-bit PCI window). The owner decided the device: a
 virtio-input tablet (virtio 1.2 §5.8 "Input Device"), not a USB tablet and not VMware's backdoor port. PS/2 stays for
 firmware and installers.

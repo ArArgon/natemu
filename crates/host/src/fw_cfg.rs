@@ -28,6 +28,9 @@
 //! - [`FwCfg::new`]`(cpus)`: the device with its fixed items.
 //! - [`FwCfg::add_file`]`(name, bytes)`: a named file (at most 55 bytes of name, unique); returns its selector.
 //! - [`e820`]`(low_end, high)`: the bytes of `etc/e820` in QEMU's shape (below).
+//! - [`PCI_MMIO64_MB`]: the name of `opt/ovmf/X-PciMmio64Mb`, the 64-bit PCI window's size in MiB as ASCII decimal
+//!   (`32768`, no NUL), so OVMF places that window by its classic rule where natemu forwards it
+//!   (`crate::pci::platform::Window64`).
 //! - [`FwCfg::add_acpi`]`(&Tables)`: the ACPI tables of a firmware boot ([`crate::boot::acpi::build_firmware`]) as
 //!   `etc/acpi/tables`, `etc/acpi/rsdp` and the loader script `etc/table-loader` ([`crate::boot::table_loader`]).
 //! - [`FwCfg::add_smbios`]`(&Smbios)`: the SMBIOS tables of a firmware boot ([`crate::boot::smbios::for_firmware`]) as
@@ -61,6 +64,9 @@ const WRITE_BIT: u16 = 0x4000;
 const FILE_END: u16 = WRITE_BIT;
 /// The feature word: bit 0, the traditional interface; bit 1 (DMA) clear.
 const FEATURES: u32 = 1;
+/// OVMF's knob for the 64-bit PCI aperture's size, in MiB as ASCII decimal (`PlatformInitLib/MemDetect.c`,
+/// `PlatformGetFirstNonAddress`), as QEMU's `-fw_cfg name=opt/ovmf/X-PciMmio64Mb,string=...` gives it.
+pub const PCI_MMIO64_MB: &str = "opt/ovmf/X-PciMmio64Mb";
 /// A directory entry's name field, NUL included.
 pub const NAME_SIZE: usize = 56;
 

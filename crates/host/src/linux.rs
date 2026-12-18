@@ -181,6 +181,7 @@ fn disk_slots(chipset: Option<u8>) -> impl Iterator<Item = u8> {
 const SHARED_INTX: bool = true;
 
 /// Which devices a launch has and on what transport. The input of [`place`].
+#[derive(Clone)]
 struct Wanted {
     rng: Option<Transport>,
     /// Only virtio disks (`DiskBus::Virtio`); SATA disks share the single AHCI function below.
@@ -198,6 +199,8 @@ struct Wanted {
     display: bool,
     /// The audio controller ([`Boot::audio`]).
     audio: bool,
+    /// The virtio tablet ([`Boot::tablet`]).
+    tablet: bool,
     /// The slot the machine type's chipset functions hold (a firmware boot: `pci::chipset::SLOT`), which no device here
     /// may take (never the network or entropy device's fixed slot); `None` in a kernel boot, whose board has no chipset
     /// functions.
@@ -218,6 +221,7 @@ impl Wanted {
             mapped_testdev: false,
             display: false,
             audio: false,
+            tablet: false,
             chipset: None,
         }
     }
@@ -238,6 +242,8 @@ enum Kind {
     Display,
     /// The audio controller ([`crate::hda`]): function 0 of its slot, an INTx line.
     Audio,
+    /// The virtio tablet ([`crate::virtio::Tablet`]): virtio-PCI only, after the display, with an INTx line.
+    Tablet,
 }
 /// Where one device lives: both the ACPI tables and the device wiring in `prepare` read this, so they cannot disagree.
 #[derive(Clone, Copy, Debug)]
@@ -268,7 +274,11 @@ struct Placed {
 /// ([`Wanted::mapped_testdev`]) comes next, at the lowest slot still free (its function 0; no INTx line, no `_PRT` entry),
 /// and the display ([`Wanted::display`]) last, the same way. Each later one takes a slot no earlier one wanted, so a
 /// launch without the display (every launch before it existed) keeps every slot it had, and turning the display on
-/// moves no other function.
+/// moves no other function. The tablet ([`Wanted::tablet`]) comes after the display, at the lowest slot still free, and
+/// takes its INTx line after every other function has its own, so no line moves: with shared lines, the round robin's
+/// next line; else the lowest of 16-23 no one holds (none left is a launch error naming `machine.tablet`). The audio
+/// controller ([`Wanted::audio`]) comes after the tablet the same way, slot and line, so the order of the late functions
+/// is test functions, display, tablet, audio, and turning any of them on moves none placed before it.
 ///
 /// Per-disk transports exist only in the library: the CLI and the config file have one `transport.disk` for all disks
 /// (`Boot::transports.disk` is read only there, to fill each `DiskSpec::transport`). Which names (`vda`..) Linux gives
@@ -413,6 +423,8 @@ fn place_lines(w: &Wanted, shared: bool) -> Result<Vec<Placed>> {
         (w.testdev, Kind::TestDev, "debug.pci_testdev"),
         (w.mapped_testdev, Kind::MappedTestDev, "debug.mapped_testdev"),
         (w.display, Kind::Display, "display.device"),
+        (w.tablet, Kind::Tablet, "machine.tablet"),
+        (w.audio, Kind::Audio, "audio.device"),
     ] {
         if !on {
             continue;
@@ -425,7 +437,8 @@ fn place_lines(w: &Wanted, shared: bool) -> Result<Vec<Placed>> {
             kind,
             pci: true,
             slot,
-            // Unused: `res` is read only off PCI, and the test functions and the display have no INTx line.
+            // Unused: `res` is read only off PCI; the test functions and the display have no INTx line, the tablet's
+            // and the audio controller's are set below.
             res: boot::acpi::VirtioMmio {
                 uid: 0,
                 base: 0,
@@ -434,24 +447,19 @@ fn place_lines(w: &Wanted, shared: bool) -> Result<Vec<Placed>> {
             intx: 0,
         });
     }
-    // The audio controller last: the lowest slot still free, so turning it on moves no other function, and the next
-    // line of the same round robin (a line of its own in the fallback).
-    if w.audio {
-        let held: Vec<u8> = out.iter().filter(|p| p.pci).map(|p| p.slot).collect();
-        let slot = (1..32u8)
-            .find(|s| !held.contains(s) && Some(*s) != w.chipset)
-            .ok_or("audio.device: PCI slots 1-31 are all used")?;
-        let i = if shared { next % pool.len().max(1) } else { next };
-        let intx = *pool.get(i).ok_or_else(|| {
-            format!("no interrupt line left for PCI slot {slot} (lines 16-23 are all held)")
-        })?;
-        out.push(Placed {
-            kind: Kind::Audio,
-            pci: true,
-            slot,
-            res: BLOCK_RESOURCE,
-            intx,
-        });
+    // The tablet's line, then the audio controller's, after every other function's.
+    for (kind, key) in [(Kind::Tablet, "machine.tablet: no interrupt line left for the tablet"),
+                        (Kind::Audio, "audio.device: no interrupt line left for the audio controller")] {
+        let Some(i) = out.iter().position(|p| p.kind == kind) else { continue };
+        let line = if shared {
+            let line = pool.get(next % pool.len().max(1)).copied();
+            next += 1;
+            line
+        } else {
+            let assigned: Vec<u32> = out.iter().filter(|p| p.pci).map(|p| p.intx).collect();
+            pool.iter().copied().find(|l| !assigned.contains(l))
+        };
+        out[i].intx = line.ok_or(format!("{key} (lines 16-23 are all held)"))?;
     }
     Ok(out)
 }
@@ -496,6 +504,11 @@ fn pci_functions(placed: &[Placed]) -> (Vec<(u8, u32)>, bool) {
     (functions, placed.iter().any(|p| p.kind == Kind::TestDev))
 }
 
+/// The 64-bit PCI window for `ram` bytes of RAM: above where high RAM ends (both boots, [`crate::pci::platform::Window64`]).
+fn high_window(ram: u64) -> crate::pci::platform::Window64 {
+    crate::pci::platform::Window64::above_ram(exec::HIGH_RAM_START + ram.saturating_sub(exec::LOW_RAM_END))
+}
+
 /// The memory map for `ram` bytes; `Err` when it is not a valid one.
 fn layout_of(placed: &[Placed], ram: u64) -> Result<Layout> {
     let layout = Layout {
@@ -534,6 +547,7 @@ fn plan_tables_with(
         functions: &functions,
         io_window,
         window: crate::pci::platform::Window::KERNEL,
+        high: high_window(ram),
     };
     let tables = boot::acpi::build_tables(
         vcpus,
@@ -665,6 +679,10 @@ pub struct Boot {
     /// Leaf `0x15` (1 GHz TSC) and 64-byte cache-line size are never changed. Default off (the `natemu` CLI turns it
     /// on, `machine.host_info`).
     pub host_info: bool,
+    /// The virtio tablet (virtio-input, [`crate::virtio::Tablet`]): an absolute pointer on virtio-PCI at the lowest slot
+    /// free after the display, with an INTx line after every other function's ([`place`]); its host input handle is
+    /// [`Prepared::tablet`]. Default off (`machine.tablet`).
+    pub tablet: bool,
     /// The display (`[display] device = "bochs"`, [`crate::display`]): QEMU's `bochs-display` as function 0 of the lowest
     /// PCI slot still free (after the test functions), no INTx line; BAR0 its framebuffer of `vram_mib` MiB of mapped
     /// device memory, the EDID's preferred mode `width` x `height` ([`crate::display::Spec::check`] refuses others). It
@@ -732,6 +750,7 @@ impl Boot {
             smbios: false,
             ps2: false,
             host_info: false,
+            tablet: false,
             display: None,
             audio: false,
             profile: None,
@@ -761,6 +780,7 @@ impl Boot {
             mapped_testdev: self.debug.io.mapped_testdev,
             display: self.display.is_some(),
             audio: self.audio,
+            tablet: self.tablet,
             chipset: self.firmware.is_some().then_some(crate::pci::chipset::SLOT),
         })
     }
@@ -796,6 +816,16 @@ impl Boot {
         self.net_options.validate()?;
         if let Some(spec) = &self.display {
             spec.check()?;
+            // Mapped device memory is at most `MAX_MAPPED_BYTES` together (VM creation refuses more): 256 MiB of video
+            // memory leaves no room for the mapped test function's region.
+            let others = if self.debug.io.mapped_testdev { crate::pci::mapped_testdev::REGION } else { 0 };
+            if (spec.vram_mib << 20) + others > exec::MAX_MAPPED_BYTES {
+                return Err(format!(
+                    "display.vram_mib: {} MiB beside debug.io.mapped_testdev: mapped device memory is at most {} MiB together",
+                    spec.vram_mib,
+                    exec::MAX_MAPPED_BYTES >> 20
+                ));
+            }
         }
         // PCID plan P1: the barriers' leaf SB needs FEAT_SB (the vCPU's ID_AA64ISAR1_EL1); refuse to turn them on without it
         // (default off needs nothing).
@@ -1024,13 +1054,15 @@ impl Boot {
             crate::debugcon::install(&mut devices, path, self.restarted)?;
         }
         let sampler = sampler(&self.profile, self.vcpus, &backing, &mut devices)?;
-        // The PCI memory window: the kernel boot's fixed one, or where the firmware will place BARs (OVMF plan P5), which
-        // the machine type's rule computes from where low RAM ends.
+        // The PCI memory windows: the 32-bit one, the kernel boot's fixed one or where the firmware will place 32-bit
+        // BARs (OVMF plan P5), which the machine type's rule computes from where low RAM ends; and the 64-bit one above
+        // RAM, by OVMF's rule in both boots.
         let window = if bus_use == BusUse::Firmware {
             crate::pci::chipset::window(self.ram.min(exec::LOW_RAM_END))?
         } else {
             crate::pci::platform::Window::KERNEL
         };
+        let high = high_window(self.ram);
         if bus_use == BusUse::Firmware {
             // OVMF plan P3: what the firmware asks the machine through fw_cfg: the CPU count and the memory map (the
             // loader writes none into RAM).
@@ -1039,8 +1071,10 @@ impl Boot {
             let layout = layout_of(placed, self.ram)?;
             let mut fw = crate::fw_cfg::FwCfg::new(self.vcpus as u16);
             fw.add_file("etc/e820", crate::fw_cfg::e820(layout.low_end, layout.high))?;
+            // The 64-bit window's size, so OVMF places it where natemu forwards it (whatever its build's default).
+            fw.add_file(crate::fw_cfg::PCI_MMIO64_MB, crate::pci::platform::Window64::FW_CFG_MB.as_bytes().to_vec())?;
             let (functions, io_window) = pci_functions(placed);
-            let root = boot::acpi::RootBridge { functions: &functions, io_window, window };
+            let root = boot::acpi::RootBridge { functions: &functions, io_window, window, high };
             let tables = boot::acpi::build_firmware(self.vcpus, Some(root), acpi_board);
             fw.add_acpi(&tables)?;
             if self.smbios {
@@ -1054,7 +1088,7 @@ impl Boot {
         let virtio_disks: Vec<&DiskSpec> =
             self.disks.iter().filter(|d| d.bus == DiskBus::Virtio).collect();
         let mut serials = Vec::new();
-        let mut bus = crate::pci::Bus::with_window(window);
+        let mut bus = crate::pci::Bus::with_windows(crate::pci::platform::Windows { low: window, high });
         let mut mapped = crate::pci::Mapped { regions: Vec::new(), publishes: Arc::default() };
         if bus_use == BusUse::Firmware {
             // OVMF plan P4: the chipset functions the firmware looks for (the ISA bridge, the PM function) and the reset
@@ -1064,6 +1098,7 @@ impl Boot {
         let mut net = None;
         let mut display = None;
         let mut hda = None;
+        let mut tablet_input = None;
         for p in placed {
             if p.kind == Kind::TestDev {
                 bus.add(p.slot, 0, crate::pci::testdev::TestDev::new(0))?;
@@ -1077,7 +1112,8 @@ impl Boot {
             if p.kind == Kind::Display {
                 let spec = self.display.expect("placed only with a display");
                 let vram = crate::pci::DeviceMemory::new(spec.vram_mib << 20)?;
-                let d = crate::display::Display::new(vram, (spec.width, spec.height));
+                // A firmware boot keeps a 32-bit BAR0 for OVMF's console (`bochs::requests`).
+                let d = crate::display::Display::new(vram, (spec.width, spec.height), bus_use != BusUse::Firmware);
                 bus.add(p.slot, 0, d.clone())?;
                 display = Some(d);
                 continue;
@@ -1122,6 +1158,11 @@ impl Boot {
                 }
                 Kind::TestDev | Kind::MappedTestDev | Kind::Display | Kind::Ahci | Kind::Audio => {
                     unreachable!("added above")
+                }
+                Kind::Tablet => {
+                    let (tablet, input) = crate::virtio::Tablet::new();
+                    tablet_input = Some(input);
+                    crate::virtio::Virtio::model(irqs.clone(), gsi, tablet)
                 }
                 Kind::Net => {
                     let (v, port) = crate::virtio::Virtio::network(
@@ -1220,6 +1261,7 @@ impl Boot {
             pvpanic,
             ps2,
             display,
+            tablet: tablet_input,
             sampler,
         })
     }
@@ -1293,6 +1335,8 @@ pub struct Prepared {
     ps2: Option<crate::ps2::Ps2Input>,
     /// [`Boot::display`]: the display function.
     display: Option<Arc<crate::display::Display>>,
+    /// [`Boot::tablet`]: the tablet's host input.
+    tablet: Option<crate::virtio::TabletInput>,
     /// [`Boot::profile`]'s sampler.
     sampler: Option<Arc<crate::sampler::Sampler>>,
 }
@@ -1919,6 +1963,10 @@ impl Prepared {
     pub fn audio(&self) -> Option<Arc<crate::hda::Hda>> {
         self.hda.clone()
     }
+    /// [`Boot::tablet`]: the tablet's host input (`None` without the device).
+    pub fn tablet(&self) -> Option<crate::virtio::TabletInput> {
+        self.tablet.clone()
+    }
     /// [`Boot::display`]: the display function, its framebuffer and published mode (`None` without a display).
     pub fn display(&self) -> Option<Arc<crate::display::Display>> {
         self.display.clone()
@@ -2257,6 +2305,20 @@ mod tests {
         d.port(0, crate::fw_cfg::SELECTOR, 2, Some(crate::fw_cfg::SIGNATURE.into())).unwrap();
         let sig: Vec<u64> = (0..4).map(|_| d.port(0, crate::fw_cfg::DATA, 1, None).unwrap()).collect();
         assert_eq!(sig, b"QEMU".map(u64::from));
+        // The 64-bit window above RAM: 32 GiB from 32 GiB; and fw_cfg tells OVMF its size, "32768" MiB, in a file whose
+        // directory entry (64 bytes from offset 4: size, selector, reserved, name) names it.
+        assert!(bare.devices().find(0x8_0000_0000).is_some() && bare.devices().find(0xf_ffff_f000).is_some());
+        assert!(bare.devices().find(0x7_ffff_f000).is_none() && bare.devices().find(0x10_0000_0000).is_none());
+        let read = |selector: u16, n: usize| -> Vec<u8> {
+            d.port(0, crate::fw_cfg::SELECTOR, 2, Some(selector.into())).unwrap();
+            (0..n).map(|_| d.port(0, crate::fw_cfg::DATA, 1, None).unwrap() as u8).collect()
+        };
+        let dir = read(crate::fw_cfg::FILE_DIR, 4 + 64 * 16);
+        let count = u32::from_be_bytes(dir[..4].try_into().unwrap()) as usize;
+        let knob = dir[4..4 + 64 * count].chunks(64).find(|e| e[8..].starts_with(b"opt/ovmf/X-PciMmio64Mb\0"));
+        let knob = knob.expect("the 64-bit aperture's size in fw_cfg");
+        let size = u32::from_be_bytes(knob[..4].try_into().unwrap()) as usize;
+        assert_eq!(read(u16::from_be_bytes([knob[4], knob[5]]), size), b"32768");
         drop(bare);
         let mut boot = firmware();
         boot.rng = true;
@@ -2360,6 +2422,13 @@ mod tests {
         boot.display = Some(crate::display::Spec { vram_mib: 4, ..Default::default() });
         let e = boot.prepare().err().expect("4 MiB holds fewer than two 1024 x 768 frames");
         assert!(e.starts_with("display.vram_mib: 4 MiB"), "{e}");
+        // 256 MiB fits the mapped total alone, not beside the mapped test function's 2 MiB
+        let mut boot = Boot::new(&resident, "fexc", boot::tests::image(0x1000));
+        (boot.ram, boot.code_bytes) = (64 << 20, exec::cache::MAX_BLOCK_BYTES);
+        boot.display = Some(crate::display::Spec { vram_mib: 256, ..Default::default() });
+        Arc::make_mut(&mut boot.debug).io.mapped_testdev = true;
+        let e = boot.prepare().err().expect("256 MiB and 2 MiB of mapped memory");
+        assert!(e.starts_with("display.vram_mib: 256 MiB beside debug.io.mapped_testdev"), "{e}");
         std::fs::remove_file(&resident).unwrap();
     }
 
@@ -2399,7 +2468,9 @@ mod tests {
     /// PCI with the test functions and the display; a mix with disks and the entropy device on MMIO). The launch-plan
     /// pins (`pin_tests`) cover the tables and the memory map; this covers what the bus shows: identities, header types,
     /// BAR assignments, capabilities, interrupt lines. RECORDED by this same test, unmodified, in a worktree at fc8d37e9
-    /// (`tools/natemu-test run tests/unit -k rust` there, its failure message giving each digest).
+    /// (`tools/natemu-test run tests/unit -k rust` there, its failure message giving each digest). The first set's digest
+    /// re-pinned with the 64-bit PCI window (December 18, 2026): the test functions' 64-bit BARs moved to 32 GiB; the
+    /// second set, with no 64-bit BAR, is unchanged.
     #[test]
     fn a_kernel_boots_pci_configuration_space_is_unchanged() {
         let dir = std::env::temp_dir().join(format!("natemu-linux-cfgspace-{}", std::process::id()));
@@ -2459,7 +2530,7 @@ mod tests {
         assert_eq!(got, EXPECTED_CONFIG_SPACE, "NATEMU-CFGSPACE {got:?}");
     }
     const EXPECTED_CONFIG_SPACE: [&str; 2] = [
-        "00.0 8086:1237,01.0 1af4:1042,02.0 1af4:1041,03.0 1af4:1044,04.0 1af4:1042,05.0 1af4:1043,06.0 1b36:0005,06.1 1b36:0005,07.0 1b36:0005,08.0 1234:1111|2001272264264240352",
+        "00.0 8086:1237,01.0 1af4:1042,02.0 1af4:1041,03.0 1af4:1044,04.0 1af4:1042,05.0 1af4:1043,06.0 1b36:0005,06.1 1b36:0005,07.0 1b36:0005,08.0 1234:1111|7079483677219859809",
         "00.0 8086:1237,01.0 1af4:1042,02.0 1af4:1041,03.0 1234:1111,04.0 1af4:1043|833027347371579340",
     ];
 
@@ -2657,6 +2728,7 @@ mod placement_tests {
             mapped_testdev: false,
             display: false,
             audio: false,
+            tablet: false,
             chipset: None,
         }
     }
@@ -2870,7 +2942,7 @@ mod placement_tests {
         for (w, slot) in [
             (wanted(&[], Mmio), 1),
             (wanted(&[Mmio; 3], Mmio), 1),
-            (Wanted { rng: Some(Pci), disks: vec![], net: None, consoles: vec![], ahci: false, testdev: false, mapped_testdev: false, display: false, audio: false, chipset: None }, 1),
+            (Wanted { rng: Some(Pci), disks: vec![], net: None, consoles: vec![], ahci: false, testdev: false, mapped_testdev: false, display: false, tablet: false, audio: false, chipset: None }, 1),
             (wanted(&[], Pci), 1),
             (wanted(&[Pci], Pci), 4),
             (wanted(&[Pci; 3], Pci), 6),
@@ -2919,27 +2991,71 @@ mod placement_tests {
             "display.device: PCI slots 1-31 are all used"
         );
     }
-    /// The audio controller: the lowest slot still free after the display, on the next line of the shared round robin
-    /// (a _PRT entry); nothing else moves.
+    /// The tablet: the lowest slot still free after the display, its INTx line after every other function's (shared:
+    /// the round robin's next line; one line each: the lowest no one holds), a `_PRT` entry; nothing else moves.
     #[test]
-    fn audio_takes_the_lowest_free_slot_after_the_display() {
-        for (w, slot, line) in [
-            (wanted(&[], Mmio), 1, 16),
-            (Wanted { display: true, ..wanted(&[], Mmio) }, 2, 16),
-            (Wanted { display: true, ..wanted(&[Pci], Pci) }, 5, 16),
-            (Wanted { display: true, ahci: true, ..wanted(&[Pci], Pci) }, 6, 17),
+    fn the_tablet_comes_last_and_moves_nothing() {
+        for (w, shared, slot, line) in [
+            (wanted(&[], Mmio), true, 1, 16),
+            (Wanted { display: true, ..wanted(&[], Mmio) }, true, 2, 16),
+            (Wanted { testdev: true, display: true, ..wanted(&[Pci; 3], Pci) }, true, 8, 18),
+            (Wanted { testdev: true, display: true, ..wanted(&[Pci; 3], Pci) }, false, 8, 21),
+            // Slots 4-29 took 26 lines round robin over 16-23: the next is 16 + 26 % 8.
+            (Wanted { display: true, ..wanted(&[Pci; 27], Pci) }, true, 31, 18),
         ] {
-            let before = place(&w).unwrap();
-            let p = place(&Wanted { audio: true, ..w }).unwrap();
-            let a = p.last().unwrap();
-            assert_eq!((a.kind, a.pci, a.slot, a.intx), (Kind::Audio, true, slot, line));
+            let before = place_lines(&w, shared).unwrap();
+            let p = place_lines(&Wanted { tablet: true, ..w }, shared).unwrap();
+            let t = p.last().unwrap();
+            assert_eq!((t.kind, t.pci, t.slot, t.intx), (Kind::Tablet, true, slot, line));
             assert_eq!(format!("{:?}", &p[..p.len() - 1]), format!("{before:?}"), "nothing else moves");
+            assert!(p[..p.len() - 1].iter().all(|q| !q.pci || q.slot != slot), "a slot of its own");
             let plan = plan_tables(1, boot::ACPI_NVS.0, &p, 1 << 30).unwrap();
             assert!(plan.functions.contains(&(slot, line)), "a _PRT entry");
+        }
+        // One line each, all held: the tablet has none.
+        assert_eq!(
+            place_lines(&Wanted { tablet: true, ..wanted(&[Pci; 6], Pci) }, false).unwrap_err(),
+            "machine.tablet: no interrupt line left for the tablet (lines 16-23 are all held)"
+        );
+        assert_eq!(
+            place(&Wanted { display: true, tablet: true, ..wanted(&[Pci; 28], Pci) }).unwrap_err(),
+            "machine.tablet: PCI slots 1-31 are all used"
+        );
+    }
+    /// The audio controller: after the tablet (both after the display), at the lowest slot still free and on the line
+    /// after the tablet's (a `_PRT` entry). Turning either or both on moves nothing that was there before.
+    #[test]
+    fn audio_comes_after_the_tablet_and_moves_nothing() {
+        for (w, shared, tablet, audio) in [
+            (wanted(&[], Mmio), true, None, (1, 16)),
+            (Wanted { display: true, ..wanted(&[], Mmio) }, true, None, (2, 16)),
+            (Wanted { display: true, ..wanted(&[Pci], Pci) }, true, None, (5, 16)),
+            (Wanted { display: true, ahci: true, ..wanted(&[Pci], Pci) }, true, None, (6, 17)),
+            (Wanted { display: true, tablet: true, ..wanted(&[], Mmio) }, true, Some((2, 16)), (3, 17)),
+            (Wanted { testdev: true, display: true, tablet: true, ..wanted(&[Pci; 3], Pci) }, true, Some((8, 18)), (9, 19)),
+            (Wanted { testdev: true, display: true, tablet: true, ..wanted(&[Pci; 3], Pci) }, false, Some((8, 21)), (9, 22)),
+        ] {
+            let with_tablet = place_lines(&w, shared).unwrap();
+            let before = place_lines(&Wanted { tablet: false, ..w.clone() }, shared).unwrap();
+            let p = place_lines(&Wanted { audio: true, ..w }, shared).unwrap();
+            assert_eq!(format!("{:?}", &p[..before.len()]), format!("{before:?}"), "nothing else moves");
+            assert_eq!(format!("{:?}", &p[..p.len() - 1]), format!("{with_tablet:?}"), "the tablet does not move");
+            if let Some((slot, line)) = tablet {
+                let t = &p[p.len() - 2];
+                assert_eq!((t.kind, t.slot, t.intx), (Kind::Tablet, slot, line));
+            }
+            let a = p.last().unwrap();
+            assert_eq!((a.kind, a.pci, a.slot, a.intx), (Kind::Audio, true, audio.0, audio.1));
+            let plan = plan_tables(1, boot::ACPI_NVS.0, &p, 1 << 30).unwrap();
+            assert!(plan.functions.contains(&audio), "a _PRT entry");
         }
         assert_eq!(
             place(&Wanted { audio: true, ..wanted(&[Pci; 29], Pci) }).unwrap_err(),
             "audio.device: PCI slots 1-31 are all used"
+        );
+        assert_eq!(
+            place_lines(&Wanted { tablet: true, audio: true, ..wanted(&[Pci; 5], Pci) }, false).unwrap_err(),
+            "audio.device: no interrupt line left for the audio controller (lines 16-23 are all held)"
         );
     }
     /// An MMIO disk after the PCI disks have taken every disk slot (29 in a kernel boot, 28 with the chipset's slot kept)
@@ -3153,7 +3269,9 @@ mod placement_tests {
 /// map`, for 1 and 4 vCPUs, the 8 subsets of {rng, disk, net} (bit 0 rng, 1 disk, 2 net) and four transport mixes (all
 /// MMIO, all PCI, disk=pci only, net and rng pci with disk mmio), at 1 GiB, then one 5 GiB all-PCI case. RECORDED on the
 /// unmodified `prepare()` (commit 33a99fb8: the same logic inline in a throwaway test, printing these strings), then
-/// the table building was extracted into `launch_plan` and this test, now calling it, passes unchanged.
+/// the table building was extracted into `launch_plan` and this test, now calling it, passes unchanged. The ACPI digests
+/// of every launch with a bus re-pinned when the root bridge's `_CRS` gained the 64-bit window's QWordMemory (December
+/// 18, 2026); nothing else moved.
 #[cfg(test)]
 mod pin_tests {
     use super::*;
@@ -3337,65 +3455,65 @@ mod pin_tests {
         "[]|[]|13821628437927992522|6295552|(1073741824, 0, false)|11246234427793253812",
         "[]|[]|13821628437927992522|6295552|(1073741824, 0, false)|11246234427793253812",
         "[(2, 4026540032, 18)]|[]|18243817033286331741|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(3, 18)]|15730305047194399659|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(3, 18)]|16360899670956754351|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(2, 4026540032, 18)]|[]|18243817033286331741|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(3, 18)]|15730305047194399659|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(3, 18)]|16360899670956754351|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(0, 4026531840, 16)]|[]|7339854938290392145|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(1, 16)]|17481154805795850835|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[]|[(1, 16)]|17481154805795850835|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(1, 16)]|16973029325769158487|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(1, 16)]|16973029325769158487|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(0, 4026531840, 16)]|[]|7339854938290392145|6295552|(1073741824, 0, false)|11246234427793253812",
         "[(2, 4026540032, 18), (0, 4026531840, 16)]|[]|12513482905866712315|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(1, 16), (3, 18)]|1884290232500314213|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[(2, 4026540032, 18)]|[(1, 16)]|13413611028470217797|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[(0, 4026531840, 16)]|[(3, 18)]|10676159906417466473|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(1, 16), (3, 18)]|4078852252860352299|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[(2, 4026540032, 18)]|[(1, 16)]|17372764225443970991|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[(0, 4026531840, 16)]|[(3, 18)]|7552995354162781419|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(1, 4026535936, 17)]|[]|15321098043068286803|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(2, 17)]|4115330391926399781|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(2, 17)]|15329097677264602637|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(1, 4026535936, 17)]|[]|15321098043068286803|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(2, 17)]|4115330391926399781|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(2, 17)]|15329097677264602637|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(2, 4026540032, 18), (1, 4026535936, 17)]|[]|15152324483924133065|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(2, 17), (3, 18)]|1846827709680342895|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(2, 17), (3, 18)]|12773452707522889657|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(2, 4026540032, 18), (1, 4026535936, 17)]|[]|15152324483924133065|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(2, 17), (3, 18)]|1846827709680342895|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(2, 17), (3, 18)]|12773452707522889657|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(0, 4026531840, 16), (1, 4026535936, 17)]|[]|14880034271905396187|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(1, 16), (2, 17)]|1031148152210816283|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[(1, 4026535936, 17)]|[(1, 16)]|17904555472872098811|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[(0, 4026531840, 16)]|[(2, 17)]|13700312084193543647|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(1, 16), (2, 17)]|6530539020070158469|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[(1, 4026535936, 17)]|[(1, 16)]|2695465238858836533|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[(0, 4026531840, 16)]|[(2, 17)]|3184406717100899121|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(2, 4026540032, 18), (0, 4026531840, 16), (1, 4026535936, 17)]|[]|13749764249732897061|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(1, 16), (2, 17), (3, 18)]|3006198600257015009|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[(2, 4026540032, 18), (1, 4026535936, 17)]|[(1, 16)]|2391423617736203859|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[(0, 4026531840, 16)]|[(2, 17), (3, 18)]|18156268533539541837|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(1, 16), (2, 17), (3, 18)]|5624529088313597271|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[(2, 4026540032, 18), (1, 4026535936, 17)]|[(1, 16)]|4670226403365790118|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[(0, 4026531840, 16)]|[(2, 17), (3, 18)]|15133121185579147755|6295552|(1073741824, 0, true)|10185747342727102902",
         "[]|[]|16541631566896494581|6295552|(1073741824, 0, false)|11246234427793253812",
         "[]|[]|16541631566896494581|6295552|(1073741824, 0, false)|11246234427793253812",
         "[]|[]|16541631566896494581|6295552|(1073741824, 0, false)|11246234427793253812",
         "[]|[]|16541631566896494581|6295552|(1073741824, 0, false)|11246234427793253812",
         "[(2, 4026540032, 18)]|[]|11688079508673579061|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(3, 18)]|8709913173005423245|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(3, 18)]|8356504906141604643|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(2, 4026540032, 18)]|[]|11688079508673579061|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(3, 18)]|8709913173005423245|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(3, 18)]|8356504906141604643|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(0, 4026531840, 16)]|[]|17467602173041605075|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(1, 16)]|5442605809794580453|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[]|[(1, 16)]|5442605809794580453|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(1, 16)]|11347147333496754243|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(1, 16)]|11347147333496754243|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(0, 4026531840, 16)]|[]|17467602173041605075|6295552|(1073741824, 0, false)|11246234427793253812",
         "[(2, 4026540032, 18), (0, 4026531840, 16)]|[]|4717511731508531883|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(1, 16), (3, 18)]|7360827299136820617|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[(2, 4026540032, 18)]|[(1, 16)]|17397523308679461049|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[(0, 4026531840, 16)]|[(3, 18)]|9152708146707025123|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(1, 16), (3, 18)]|10489417716494135071|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[(2, 4026540032, 18)]|[(1, 16)]|4712611393961875908|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[(0, 4026531840, 16)]|[(3, 18)]|16531055791882898146|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(1, 4026535936, 17)]|[]|13085219671385995131|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(2, 17)]|3438045305601099791|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(2, 17)]|3627356000549672841|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(1, 4026535936, 17)]|[]|13085219671385995131|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(2, 17)]|3438045305601099791|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(2, 17)]|3627356000549672841|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(2, 4026540032, 18), (1, 4026535936, 17)]|[]|1778897745167521101|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(2, 17), (3, 18)]|4060782255773215043|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(2, 17), (3, 18)]|17334845374639748941|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(2, 4026540032, 18), (1, 4026535936, 17)]|[]|1778897745167521101|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(2, 17), (3, 18)]|4060782255773215043|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(2, 17), (3, 18)]|17334845374639748941|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(0, 4026531840, 16), (1, 4026535936, 17)]|[]|4788143131403593003|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(1, 16), (2, 17)]|8908030167793413743|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[(1, 4026535936, 17)]|[(1, 16)]|10370912681987371615|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[(0, 4026531840, 16)]|[(2, 17)]|7357916092184164609|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(1, 16), (2, 17)]|15988128182685937409|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[(1, 4026535936, 17)]|[(1, 16)]|2934609460745897770|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[(0, 4026531840, 16)]|[(2, 17)]|10825881115597572592|6295552|(1073741824, 0, true)|10185747342727102902",
         "[(2, 4026540032, 18), (0, 4026531840, 16), (1, 4026535936, 17)]|[]|18033077952845867422|6295552|(1073741824, 0, false)|11246234427793253812",
-        "[]|[(1, 16), (2, 17), (3, 18)]|4990044266951797373|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[(2, 4026540032, 18), (1, 4026535936, 17)]|[(1, 16)]|8925174650944388730|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[(0, 4026531840, 16)]|[(2, 17), (3, 18)]|13966137574954380349|6295552|(1073741824, 0, true)|10185747342727102902",
-        "[]|[(1, 16), (2, 17), (3, 18)]|14925862001326731073|6295552|(3221225472, 2147483648, true)|161888604255309990",
+        "[]|[(1, 16), (2, 17), (3, 18)]|4069145199403524323|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[(2, 4026540032, 18), (1, 4026535936, 17)]|[(1, 16)]|12189375087823625502|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[(0, 4026531840, 16)]|[(2, 17), (3, 18)]|1638277206891962384|6295552|(1073741824, 0, true)|10185747342727102902",
+        "[]|[(1, 16), (2, 17), (3, 18)]|9551701782656328007|6295552|(3221225472, 2147483648, true)|161888604255309990",
     ];
 }

@@ -7,6 +7,7 @@
 //! destroying the VM.
 mod block;
 mod console;
+pub mod input;
 mod model;
 mod net;
 mod pci;
@@ -15,6 +16,7 @@ mod queue;
 mod slirp;
 pub(crate) use block::CALL_LIMIT as DISK_CALL_LIMIT;
 pub(crate) use console::{Console, SUN_PATH, claim_socket_path};
+pub use input::{Tablet, TabletInput};
 pub use net::{Frame, Gso, Offloads, PacketPort, RxChecksum, RxMeta, TxMeta};
 pub use slirp::{ForwardProtocol, PortForward, Slirp, SlirpOptions};
 #[cfg(feature = "testing")]

@@ -215,7 +215,7 @@ pub const GUEST_RAM_VA: u64 = PRIVATE + (2 << 30);
 /// the lengths before it (host `vm::mapping_plan`). The alias slots of the 3-4 GiB PC hole: present in every window's
 /// tables and never used by RAM (the hole is not RAM; RAM above 3 GiB is aliased from 4 GiB), below the firmware image's.
 pub const MAPPED_VA: u64 = GUEST_RAM_VA + (3 << 30);
-/// At most this many regions, of at most [`MAX_MAPPED_BYTES`] together (the PCI memory window's 256 MiB).
+/// At most this many regions, of at most [`MAX_MAPPED_BYTES`] together (256 MiB: the display's largest framebuffer).
 pub const MAX_MAPPED_REGIONS: usize = 8;
 pub const MAX_MAPPED_BYTES: u64 = 256 << 20;
 const _: () = assert!(

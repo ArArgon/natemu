@@ -261,7 +261,7 @@ windowless guest copy (a device can publish before stale code is drained).
   in a port window at C000H-FFFFH, which the root bridge's ACPI resources list when some
   function has one. That covers a SATA controller (BAR5 plus I/O BARs), a Bochs-style
   display (BAR0 and BAR2) and a firmware PM function (second function). Still missing,
-  for when a device needs it: a 64-bit memory window above 4 GB, expansion ROM BARs,
+  for when a device needs it: expansion ROM BARs (the 64-bit memory window is the P2 item below),
   interrupt routing per pin (INTB-INTD; every function of a slot shares INTA), PCI
   bridges, PCIe extended configuration space and plain MSI.
 - **P1** Boot Linux the way a PC does (firmware, bootloader, kernel) from the existing
@@ -296,13 +296,12 @@ for any P2 or P3 item that slipped from M1–M3, and the owner can reorder what 
     2. **Step 2 — Promotion foundation (built, opt-in):** landed behind `debug.translation.promotion = "fexc"` (alongside `"slot"` and `"identical"` controls; default `"off"`, requires `debug.translation.tier0 = true`), covering sampled cross-vCPU selection (500 Hz shared sample bell, 16K 8-way sample table, 1024-slot claim table), synchronous `REQUEST_PROMOTE` via in-process `libfexc.dylib`, `SLOTTED` → `DETACHED` entry-slot handover for absolute and shared PIC entries, `Form::Local` direct-link bypass, and R4/R5 unified-store lifetime under the [five promotion constraints](design/translation.md#promotion-design-constraints) with zero disabled overhead (`off`).
     3. **Step 3 — Multiblock, async workers, and profile-guided optimization (single-page multiblock built, opt-in; rest future work):** Stage 1 hot-page promotion (`debug.translation.promotion = "hot-page"`) and Stage 2 single-page Variant C multiblock regions (`debug.translation.multiblock = true`, default `false`; findings in [multiblock-v2-findings-2026-12.md](work/multiblock-v2-findings-2026-12.md)) are built; cross-page regions, background worker compilation, internal-loop recovery maps, and PGO tuning remain future work if profiling warrants them.
   - **Non-regression bar & exit evidence:** Tier-0-off stays within measurement noise of `main` (aspirationally zero cost), and Tier-0 / promotion must not regress warm steady-state workloads. Measured on the Mac mini M4 with `desktop-kde-browser` (boot + Chromium/Firefox first launch), `speedometer-natemu`, and the 1-vCPU standard guest suite, alongside `Tier0Stats` coverage and `stop_index`. (Synchronous compilation is only ~1/5 of busy vCPU time on `desktop-kde-browser` and ~6% on `web-tooling`; shadow paging and inline check / L1i density are separate buckets.)
-- **P2** A 64-bit PCI memory window above RAM (backlog, owner November 24, 2026): today every memory BAR is placed in
-  one 256 MiB window below 4 GiB, which caps the display's `vram_mib` at 64 (a 128 MiB BAR fills the window under the
-  launch placement, `pci/place.rs`); a 4K desktop needs 128, and virtio-gpu's host-visible memory needs 64-bit BARs.
-  Work: a second, 64-bit range in the root bridge's ACPI `_CRS`, placement of 64-bit prefetchable BARs there, the
-  display's BAR0 as one; first step, audit the device paths (registry ranges, the resident's claim cache, request
-  records, the advertised physical address width) for addresses above 4 GiB. A smaller stopgap if 4K comes first:
-  first-fit placement in the existing window.
+- **P2** A 64-bit PCI memory window above RAM (backlog, owner November 24, 2026). **Built**
+  (December 18, 2026; [design](superpowers/specs/2026-12-18-pci-64bit-window-design.md)): a second window, 32 GiB above
+  RAM by OVMF's own rule, in both boots ([devices](design/devices.md)); every 64-bit BAR goes there, `vram_mib` takes
+  128 and 256 (the display's BAR0 64-bit in a kernel boot, still 32-bit under OVMF, whose console driver needs that),
+  `snapshot` takes 3840 x 2160. Every configuration from before keeps its 32-bit BAR0. Left for virtio-gpu 3D: mapping
+  host memory into a BAR while the guest runs, and mapped memory beyond 256 MiB.
 - **P3** A display path better than the M3 framebuffer, sized to what a Windows desktop
   needs (this absorbs the display-acceleration item that was in M4).
 - **P3** Shared folders (if not done in M2).
