@@ -19,7 +19,8 @@
 //! stays).
 //!
 //! **Caps.** 1024 live resources; 2^20 backing entries over all resources, per resource at most
-//! `ceil(stride x height / 4096) + 1`; a request's readable part at most [`MAX_REQUEST`] bytes. Over a cap:
+//! [`MAX_RESOURCE_ENTRIES`] (QEMU's limit: viogpudo attaches its whole 16 MiB frame segment, 4096 pages, to a 1024 x
+//! 768 resource, so the backing may be far larger than the picture); a request's readable part at most [`MAX_REQUEST`] bytes. Over a cap:
 //! `ERR_OUT_OF_MEMORY`.
 //!
 //! **Threads and locks.** Requests run on the device's owner thread under the model's own lock ([`Owner`]), which
@@ -81,10 +82,12 @@ pub mod format {
 }
 /// `struct virtio_gpu_ctrl_hdr`'s length.
 pub const HDR: usize = 24;
-/// The largest readable part of a request the model takes: an `ATTACH_BACKING` of 2^20 entries.
-pub const MAX_REQUEST: usize = HDR + 8 + 16 * MAX_ENTRIES;
+/// The largest readable part of a request the model takes: an `ATTACH_BACKING` of [`MAX_RESOURCE_ENTRIES`].
+pub const MAX_REQUEST: usize = HDR + 8 + 16 * MAX_RESOURCE_ENTRIES;
 pub const MAX_RESOURCES: usize = 1024;
 pub const MAX_ENTRIES: usize = 1 << 20;
+/// The most backing entries one resource takes (QEMU's `virtio_gpu_create_mapping_iov` limit).
+pub const MAX_RESOURCE_ENTRIES: usize = 16384;
 /// The largest side of a 2D resource.
 pub const MAX_SIDE: u32 = 16384;
 /// The cursor image's side.
@@ -533,7 +536,7 @@ impl VirtioGpu {
                 if !r.backing.is_empty() {
                     return reply(b, cmd::ERR_UNSPEC);
                 }
-                if n > MAX_ENTRIES || o.entries + n > MAX_ENTRIES || n as u64 > r.bytes().div_ceil(4096) + 1 {
+                if n > MAX_RESOURCE_ENTRIES || o.entries + n > MAX_ENTRIES {
                     return reply(b, cmd::ERR_OUT_OF_MEMORY);
                 }
                 if b.len() < HDR + 8 + 16 * n {
@@ -1006,8 +1009,6 @@ mod tests {
         assert_eq!(attach(&mut r, 1, &[(0x1000, 4096)], 1), cmd::ERR_INVALID_PARAMETER, "outside RAM");
         assert_eq!(attach(&mut r, 1, &[(BASE, 0)], 1), cmd::ERR_INVALID_PARAMETER, "empty entry");
         assert_eq!(attach(&mut r, 1, &[(BASE, 4096)], 2), cmd::ERR_INVALID_PARAMETER, "list shorter than nr_entries");
-        // 64 x 64 x 4 = 16 KiB: at most 5 entries
-        assert_eq!(attach(&mut r, 1, &[(BASE, 4096); 6], 6), cmd::ERR_OUT_OF_MEMORY, "per-resource cap");
         assert_eq!(attach(&mut r, 1, &[(BASE, 8192)], 1), cmd::OK_NODATA);
         assert_eq!(attach(&mut r, 1, &[(BASE, 16384)], 1), cmd::ERR_UNSPEC, "already backed");
         // transfer: covered? (8 KiB of 16 KiB)
@@ -1165,10 +1166,21 @@ mod tests {
         assert_eq!(r.err(cmd::RESOURCE_CREATE_2D, &[5000, format::B8G8R8X8, 1, 1]), cmd::ERR_OUT_OF_MEMORY);
         r.ok(cmd::RESOURCE_UNREF, &[1, 0]);
         r.ok(cmd::RESOURCE_CREATE_2D, &[5000, format::B8G8R8X8, 16384, 16384]);
-        // nr_entries over the whole cap
-        assert_eq!(r.err(cmd::RESOURCE_ATTACH_BACKING, &[5000, MAX_ENTRIES as u32 + 1]), cmd::ERR_OUT_OF_MEMORY);
+        // nr_entries over a resource's cap
+        assert_eq!(r.err(cmd::RESOURCE_ATTACH_BACKING, &[5000, MAX_RESOURCE_ENTRIES as u32 + 1]), cmd::ERR_OUT_OF_MEMORY);
+        // a backing larger than the picture (viogpudo attaches its whole frame segment)
+        r.ok(cmd::RESOURCE_UNREF, &[2, 0]);
+        r.ok(cmd::RESOURCE_CREATE_2D, &[2, format::B8G8R8X8, 1, 1]);
+        let mut b = hdr(cmd::RESOURCE_ATTACH_BACKING, None);
+        words(&mut b, &[2, 4]);
+        for k in 0..4u64 {
+            b.extend((BASE + 4096 * k).to_le_bytes());
+            b.extend(4096u32.to_le_bytes());
+            b.extend(0u32.to_le_bytes());
+        }
+        assert_eq!(u32_at(&r.raw(CONTROLQ, &b), 0), cmd::OK_NODATA);
         // pieces past MAX_REQUEST
-        let piece = vec![0u8; 1 << 20];
+        let piece = vec![0u8; 1 << 16];
         let g = &r.gpu;
         for _ in 0..MAX_REQUEST / piece.len() + 1 {
             assert!(matches!(g.request_with(CONTROLQ, &piece, false, 64, &mut r.ram), Reply::Done(None)));
