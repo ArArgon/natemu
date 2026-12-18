@@ -534,12 +534,13 @@ def decode_resources(buf):
                 break
             if typ == 0x6:
                 items.append(dict(type='Memory32Fixed', rw=bool(body[0] & 1), base=u32(body, 1), len=u32(body, 5), off=i))
-            elif typ in (0x7, 0x8):
-                # DWord / Word Address Space Descriptor (6.4.3.5.2/3): resource type, general flags, type-specific
-                # flags, then granularity, minimum, maximum, translation offset and length.
-                w, rd = (4, u32) if typ == 0x7 else (2, u16)
+            elif typ in (0x7, 0x8, 0xA):
+                # QWord / DWord / Word Address Space Descriptor (6.4.3.5.1/2/3): resource type, general flags,
+                # type-specific flags, then granularity, minimum, maximum, translation offset and length.
+                w, rd = {0x7: (4, u32), 0x8: (2, u16), 0xA: (8, u64)}[typ]
                 g, lo, hi, tra, n = (rd(body, 3 + w * k) for k in range(5))
-                items.append(dict(type='DWordAddress' if typ == 0x7 else 'WordAddress', rtype=body[0], flags=body[1],
+                items.append(dict(type={0x7: 'DWordAddress', 0x8: 'WordAddress', 0xA: 'QWordAddress'}[typ],
+                                  rtype=body[0], flags=body[1],
                                   tflags=body[2], gran=g, min=lo, max=hi, tra=tra, len=n, off=i))
             elif typ == 0x9:
                 cnt = body[1]
@@ -591,6 +592,16 @@ PCI0_IO_WINDOW = ('WordAddress', dict(rtype=1, flags=0x0C, tflags=0x03, gran=0, 
                                       len=0x4000))      # EntireRange; only with an I/O BAR (the test function)
 PCI0_MEMORY = ('DWordAddress', dict(rtype=0, flags=0x0C, tflags=0x01, gran=0, min=0xE0000000, max=0xEFFFFFFF, tra=0,
                                     len=0x10000000))    # non-cacheable, read-write
+GIB = 1 << 30
+
+
+def pci0_memory64(e820):
+    """The 64-bit window's descriptor (cacheable, read-write; `pci::platform::Window64::above_ram`): 32 GiB from where
+    RAM ends (the highest usable e820 end, at least 4 GiB), aligned to 1 GiB, then to 32 GiB, as OVMF computes it."""
+    end = max([4 * GIB] + [s + n for s, n, t in e820 if t == 1])
+    start = -(-(-(-end // GIB) * GIB) // (32 * GIB)) * (32 * GIB)
+    return ('QWordAddress', dict(rtype=0, flags=0x0C, tflags=0x03, gran=0, min=start, max=start + 32 * GIB - 1, tra=0,
+                                 len=32 * GIB))
 
 
 def check(dump, n, profile=None, corrupt=None, mailbox=True, pvpanic=False, ps2=False, pci=None):
@@ -602,7 +613,8 @@ def check(dump, n, profile=None, corrupt=None, mailbox=True, pvpanic=False, ps2=
     the 8042 bit, or, False (the default), neither device nor the bit. The bit is a violation without exactly that
     pair whatever `ps2` says. `pci`: None, no PCI bus (no PNP0A03 device); else dict(io_window=bool[, prt=[(slot,
     GSI)]]): exactly one root bridge \\_SB_.PCI0 whose _CRS is the bus number, the CF8H configuration ports, the I/O
-    window C000H-FFFFH exactly when `io_window`, and the memory window, each descriptor with its exact range; whose
+    window C000H-FFFFH exactly when `io_window`, the memory window and the 64-bit one above RAM, each descriptor with its
+    exact range; whose
     _PRT routes INTA# of exactly those slots (when `prt` is given); and no e820 entry over the memory window."""
     img = Image(dump)
     if corrupt:
@@ -1210,7 +1222,8 @@ def check(dump, n, profile=None, corrupt=None, mailbox=True, pvpanic=False, ps2=
         if pci is not None:
             if roots != ['\\_SB_.PCI0']:
                 viol('PCI0', f'PNP0A03 devices {roots} (exactly one root bridge, \\_SB_.PCI0)')
-            want = [PCI0_BUS, PCI0_CF8] + ([PCI0_IO_WINDOW] if pci['io_window'] else []) + [PCI0_MEMORY]
+            want = [PCI0_BUS, PCI0_CF8] + ([PCI0_IO_WINDOW] if pci['io_window'] else []) + [PCI0_MEMORY,
+                                                                                            pci0_memory64(e820)]
             its = crs_items('\\_SB_.PCI0')
             if its is not None:
                 info['PCI0_CRS'] = its
