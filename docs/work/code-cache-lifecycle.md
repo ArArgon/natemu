@@ -14,7 +14,7 @@ natemu currently uses a flat, bump-allocated unified code store that reclaims sp
 
 ### 1. Lifetime and generational separation
 - **Discard ephemeral and JIT code early.** One-shot startup/init code, cold Tier-0 blocks, and high-churn guest JIT pages live in a young/nursery tier that reclaims cheaply and never pollutes long-lived space.
-- **Tenure immutable application, library, and kernel code.** Kernel text and shared user binaries/libraries (`libc`, `libxul`, `chrome`, etc.) graduate into a long-lived tier that survives nursery reclamation and stays warm across process lifecycles.
+- **Tenure immutable application, library, and kernel code.** Kernel text and shared user binaries/libraries (`libc`, `libxul`, `chrome`, etc.) graduate into a long-lived tier that survives nursery reclamation, delivering significantly fewer compilations on app relaunch without over-constraining tenured eviction under memory pressure.
 - **Eliminate whole-VM amnesia.** A single noisy workload (e.g., a browser tab compiling or GC'ing JS) must not force a global flush that discards the Linux kernel and every other running application.
 
 ### 2. Spatial and iTLB locality
