@@ -265,6 +265,16 @@ impl Held {
         }
         changed
     }
+    /// A press of `button` on `device` that did not reach the guest is undone there only (the client may hold the
+    /// same button on the other device).
+    pub fn undo_press(&mut self, client: ClientId, device: usize, button: MouseButton) {
+        if let Some(masks) = self.buttons.get_mut(&client) {
+            masks[device] &= !bit(button);
+            if *masks == [0, 0] {
+                self.buttons.remove(&client);
+            }
+        }
+    }
     /// A client leaves: it holds no key.
     pub fn release_keys(&mut self, client: ClientId) {
         self.keys.retain(|_, holders| {
@@ -358,6 +368,15 @@ pub fn tablet_units(f: f64) -> i32 {
     ((f * f64::from(ABS_MAX + 1)).floor() as i64).clamp(0, i64::from(ABS_MAX)) as i32
 }
 
+/// A position in device units; (0, 0) becomes (1, 0), 1/32768 of the width (the same pixel on any screen narrower
+/// than 32768 pixels), because Windows' vioinput ignored a report at exactly (0, 0) (Windows proof, December 18, 2026).
+pub fn tablet_position(x: f64, y: f64) -> (i32, i32) {
+    match (tablet_units(x), tablet_units(y)) {
+        (0, 0) => (1, 0),
+        units => units,
+    }
+}
+
 enum Work {
     Event(InputEvent),
     /// The client left.
@@ -371,6 +390,9 @@ struct Job {
     work: Work,
     /// A tablet job: the client's last accepted position when it was queued, which its report carries.
     at: Option<Position>,
+    /// A tablet job: the incarnation it was queued in; a report for it to a later one is refused (`Report::Gone`), so
+    /// a job never carries its position into a new incarnation.
+    incarnation: Option<u64>,
 }
 
 #[derive(Default)]
@@ -514,7 +536,8 @@ impl Input {
                         return Err(SendError::NoDevice("tablet"));
                     }
                     st.next_seq += 1;
-                    let at = Position { x: tablet_units(x), y: tablet_units(y), seq: st.next_seq };
+                    let (x, y) = tablet_position(x, y);
+                    let at = Position { x, y, seq: st.next_seq };
                     st.positions.insert(client, at);
                     st.pending = Some(at);
                     inner.changed.notify_all();
@@ -530,7 +553,8 @@ impl Input {
             let ticket = st.next;
             st.next += 1;
             let at = (device == Device::Tablet).then(|| st.positions.get(&client).copied()).flatten();
-            st.queues[device as usize].push_back(Job { ticket: Some(ticket), client, work: Work::Event(event), at });
+            let incarnation = (device == Device::Tablet).then_some(st.incarnation);
+            st.queues[device as usize].push_back(Job { ticket: Some(ticket), client, work: Work::Event(event), at, incarnation });
             inner.changed.notify_all();
             loop {
                 if let Some(result) = st.done.remove(&ticket) {
@@ -553,7 +577,7 @@ impl Input {
         }
         st.positions.remove(&client);
         for device in inner.devices() {
-            st.queues[device as usize].push_back(Job { ticket: None, client, work: Work::Release, at: None });
+            st.queues[device as usize].push_back(Job { ticket: None, client, work: Work::Release, at: None, incarnation: None });
         }
         inner.changed.notify_all();
     }
@@ -650,7 +674,7 @@ impl Inner {
             }
             if Self::owed(&st, device) {
                 drop(st);
-                let _ = self.settle(device, &mut Deadline::new(RETRY), None);
+                let _ = self.settle(device, &mut Deadline::new(RETRY), (None, None));
                 st = self.lock();
                 continue;
             }
@@ -694,12 +718,13 @@ impl Inner {
     /// deadline to the stall time from then.
     fn process(&self, device: Device, job: &Job) -> Result<(), SendError> {
         let deadline = &mut Deadline::new(self.stall);
-        self.settle(device, deadline, job.at)?;
+        let job_at = (job.at, job.incarnation);
+        self.settle(device, deadline, job_at)?;
         let pointer = if device == Device::Tablet { TABLET } else { PS2 };
         match job.work {
             Work::Release => {
                 Self::let_go(&mut self.lock(), device, job.client);
-                self.settle(device, deadline, job.at)
+                self.settle(device, deadline, job_at)
             }
             Work::Event(InputEvent::Key { code: KeyCode::Pause, pressed }) => match pressed {
                 true => self.keyboard(KeyCode::Pause.set2(), deadline),
@@ -707,7 +732,7 @@ impl Inner {
             },
             Work::Event(InputEvent::Key { code, pressed }) => {
                 let changed = self.lock().held.key(job.client, code, pressed);
-                let result = self.settle(device, deadline, None);
+                let result = self.settle(device, deadline, (None, None));
                 if result.is_err() && pressed && changed {
                     // The make did not reach the guest: the press is discarded.
                     self.lock().held.key(job.client, code, false);
@@ -716,9 +741,9 @@ impl Inner {
             }
             Work::Event(InputEvent::Button { button, pressed }) => {
                 let changed = self.lock().held.button(job.client, pointer, button, pressed);
-                let result = self.settle(device, deadline, job.at);
+                let result = self.settle(device, deadline, job_at);
                 if result.is_err() && pressed && changed {
-                    self.lock().held.button(job.client, pointer, button, false);
+                    self.lock().held.undo_press(job.client, pointer, button);
                 }
                 result
             }
@@ -728,7 +753,7 @@ impl Inner {
             }
             Work::Event(InputEvent::Scroll { dy }) if device == Device::Tablet => {
                 // REL_WHEEL is positive up; the API's dy positive down.
-                self.report(&[Event { kind: EV_REL, code: REL_WHEEL, value: dy.saturating_neg() }], job.at, None, deadline)
+                self.report(&[Event { kind: EV_REL, code: REL_WHEEL, value: dy.saturating_neg() }], job_at, None, deadline)
             }
             Work::Event(InputEvent::Scroll { dy }) => {
                 let mask = self.lock().held.guest_buttons[PS2];
@@ -738,9 +763,9 @@ impl Inner {
         }
     }
 
-    /// Sends the guest every transition it is owed on `device`; a tablet report carries `at` (the job's position) or
-    /// else the tablet's last reported one.
-    fn settle(&self, device: Device, deadline: &mut Deadline, at: Option<Position>) -> Result<(), SendError> {
+    /// Sends the guest every transition it is owed on `device`; a tablet report carries `at`'s position (the job's) or
+    /// else the tablet's last reported one, for `at`'s incarnation (the job's) or else the current one.
+    fn settle(&self, device: Device, deadline: &mut Deadline, at: (Option<Position>, Option<u64>)) -> Result<(), SendError> {
         loop {
             match device {
                 Device::Keyboard => {
@@ -776,10 +801,16 @@ impl Inner {
     /// One tablet report: ABS_X and ABS_Y of `at` (else of the last report), `events`, SYN_REPORT, whole or not at
     /// all, waiting for room until the deadline. Taken, it records `mask` as the tablet's buttons (when given) and the
     /// position as the last reported.
-    fn report(&self, events: &[Event], at: Option<Position>, mask: Option<u8>, deadline: &mut Deadline) -> Result<(), SendError> {
+    fn report(
+        &self,
+        events: &[Event],
+        (at, job): (Option<Position>, Option<u64>),
+        mask: Option<u8>,
+        deadline: &mut Deadline,
+    ) -> Result<(), SendError> {
         let (incarnation, at) = {
             let st = self.lock();
-            (st.incarnation, at.or(st.reported))
+            (job.unwrap_or(st.incarnation), at.or(st.reported))
         };
         let mut report: Vec<Event> = at.map(|p| [abs(ABS_X, p.x), abs(ABS_Y, p.y)]).into_iter().flatten().collect();
         report.extend_from_slice(events);
@@ -1223,6 +1254,8 @@ mod tests {
     #[test]
     fn positions_become_device_units() {
         assert_eq!([0.0, 0.25, 0.5, 1.0 - 1e-9, 1.0].map(tablet_units), [0, 8192, 16384, 32767, 32767]);
+        // (0, 0) is one unit right of the corner (Windows ignored a report at exactly 0, 0); either axis alone stays 0.
+        assert_eq!([(0.0, 0.0), (0.0, 0.5), (0.5, 0.0), (1.0, 1.0)].map(|(x, y)| tablet_position(x, y)), [(1, 0), (0, 16384), (16384, 0), (32767, 32767)]);
     }
 
     /// Buttons and the wheel follow each client's last pointer event: after `pointer_motion` they go to the PS/2 mouse,

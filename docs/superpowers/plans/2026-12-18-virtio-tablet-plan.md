@@ -41,9 +41,12 @@ not framework-built).
 
 ## Outcome
 
-All six steps are built. Runs on the M2 Max through `tools/natemu-test`: devices `control-tablet`, `control-tablet[2]`,
-`control-tablet-unbind`, `control-status` (which now covers the absent tablet) and `control-selfcheck` (71 negative
-judge controls) pass; the unit suites (`rust`, `rust-viewer`) pass. The gate is the orchestrator's.
+All six steps are built. Runs on the M2 Max through `tools/natemu-test`: devices `control-tablet`, `control-tablet[2]`
+and `control-status` (which now covers the absent tablet) pass in run `20261218-025252-ee2f`; `control-tablet-unbind`
+and `control-selfcheck` (71 negative judge controls) in `20261218-025401-efa7`; a filtered unit run (`-k "rust and not
+qcow and not fp and not sweep and not admission and not afp"`, so `rust` and `rust-viewer` without the filtered-out
+suites) in `20261218-025832-339e`. The gate covers the rest and is the orchestrator's. The review fixes are recorded
+under [Review fixes](#review-fixes).
 
 Deviations from the design:
 - Positions in `control-tablet` go (0.5, 0.25), (0, 0), (1, 1): Linux's input core drops an axis value equal to the
@@ -72,5 +75,18 @@ position); a right click after a position opened it at the position; a wheel of 
 15 lines. A driver restart (`pnputil /restart-device`) needs an elevated prompt and was not tried; the Linux unbind
 case covers restarts. The VM was stopped, the lock removed and the folder deleted.
 
-Left open: the (0, 0) quirk in Windows (a guest-side behaviour; whether QEMU's tablet shows it too is not checked);
-the viewer's absolute mode is unit-tested only (no by-eye run).
+Left open:
+- The viewer's absolute mode is unit-tested only (the hand-over state machine and the window-to-picture mapping); its
+  first interactive check against a tablet guest (corners and centre at scale 1 and letterboxed, a click, the wheel,
+  the hand-over at driver load) is pending, to be done with the virtio-gpu viewer work.
+- The (0, 0) quirk: the control server now sends (0, 0) as units (1, 0); that this moves Windows' pointer is to be
+  confirmed at the next Windows proof run (no separate boot).
+
+## Review fixes
+
+After the code review (merge after fixes): a viewer press that starts on the black bars is dropped (a drag that
+started on the picture still clamps to the edge); the viewer leaves absolute mode on -32001 only when it names the
+tablet; a tablet job keeps the incarnation it was queued in, so its report is refused by a later one rather than
+carrying an old position into it; `tablet_changed` `live: true` is sent again after a restart that ends live; a failed
+tablet press is undone on the tablet only; (0, 0) goes out as units (1, 0); the guides no longer state the viewer's
+absolute mode as tested behaviour; four more negative controls (75 in all). Runs (M2 Max): devices control-tablet, control-tablet[2], control-tablet-unbind, control-status and control-selfcheck `20261218-031232-7480`; the same filtered unit run `20261218-031502-0aa7`.

@@ -28,12 +28,14 @@ cheaper to draw. `natemu-viewer --help` lists the options.
 - **Keyboard:** while the window has focus, keys go to the guest, named by their place on a US keyboard (the Command
   keys are the guest's Windows/Meta keys). The guest's keyboard layout decides what a key types. Command-Q still quits
   the viewer. Caps Lock does not reach the guest yet: macOS reports it only as a lock state, which winit does not pass on.
-- **Pointer with a tablet:** when natemu runs with `machine.tablet = true` and the guest's tablet driver runs (Linux
-  loads `virtio_input` by itself; Windows needs `vioinput` from the virtio-win drivers), the window is in absolute
-  mode: the Mac pointer moves in and out of the window freely, the guest's pointer follows it to the same place on the
+- **Pointer with a tablet** (built and unit-tested; its first interactive check against a guest is still pending, so
+  treat what follows as the intended behaviour): when natemu runs with `machine.tablet = true` and the guest's tablet
+  driver runs (Linux loads `virtio_input` by itself; Windows needs `vioinput` from the virtio-win drivers), the window
+  is meant to be in absolute mode: the Mac pointer moves in and out of the window freely, the guest's pointer follows it to the same place on the
   picture, and clicks and the wheel go to the guest where the pointer is. Over the picture the Mac pointer hides (the
   guest draws its own); over the black bars beside a scaled picture and over the title bar it shows, and nothing is
-  sent unless a button is held (a drag then reaches the edge). The title says "absolute pointer". When the driver
+  sent there: a click that starts on a bar does nothing, while a drag that started on the picture follows the pointer
+  out to the picture's edge. The title says "absolute pointer". When the driver
   stops (not loaded yet, the firmware, a reboot) the window goes back to "click to capture"; when it comes back, the
   window releases a capture and returns to absolute mode.
 - **Mouse:** without a tablet, or until its driver runs, click in the window to capture the mouse: the Mac pointer disappears and its movement, buttons and wheel go

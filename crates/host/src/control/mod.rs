@@ -367,7 +367,8 @@ fn watch_display(display: &Display, shared: &Shared, clients: &Mutex<Vec<Slot>>)
 
 /// The `control-tablet-watch` thread: each change of the tablet's liveness is sent to every client as `tablet_changed`
 /// (`{"live": bool}`), at most once per [`DISPLAY_CHANGED_EVERY`], the last always the current state, until the server
-/// stops. A start and a reset within one window that leave liveness as it was send nothing.
+/// stops. A restart that ends live (a reset and a start between two looks) sends `live: true` again; one that ends
+/// not live, as it began, sends nothing.
 fn watch_tablet(tablet: &TabletInput, shared: &Shared, clients: &Mutex<Vec<Slot>>) {
     let mut seen = tablet.changes();
     let mut live = tablet.is_live();
@@ -379,7 +380,9 @@ fn watch_tablet(tablet: &TabletInput, shared: &Shared, clients: &Mutex<Vec<Slot>
         }
         seen = now;
         let is = tablet.is_live();
-        if is == live {
+        // A change of liveness, or a restart that ended live again (the counter moved while live): a client that saw a
+        // position refused in between learns the tablet is back. Not live before and after sends nothing.
+        if is == live && !is {
             continue;
         }
         live = is;

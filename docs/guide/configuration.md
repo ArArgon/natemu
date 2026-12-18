@@ -392,8 +392,9 @@ height = 800
 
 `machine.tablet = true` gives the guest a tablet, a pointing device that reports where the pointer is rather than how
 far it moved: the device QEMU calls `virtio-tablet`, which Linux's `virtio_input` driver and Windows' `vioinput` driver
-(from the virtio-win drivers) run. With it the [viewer](viewer.md) moves the guest's pointer straight to the Mac
-pointer's place, with no capture, and control clients send `pointer_position` ([the control API](control-api.md#input-events)).
+(from the virtio-win drivers) run. With it the [viewer](viewer.md) is meant to move the guest's pointer straight to
+the Mac pointer's place, with no capture (unit-tested; its first interactive check is pending), and control clients
+send `pointer_position` ([the control API](control-api.md#input-events)).
 It is a PCI device, at the lowest PCI slot no other device uses (after the display), with an interrupt line after
 every other device's, so turning it on moves no other device; a UEFI boot or a kernel boot with every other device on
 `mmio` gets a PCI bus for it. The PS/2 mouse stays: until the guest's tablet driver runs (in the firmware, the

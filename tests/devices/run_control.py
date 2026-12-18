@@ -49,8 +49,8 @@ Cases (each ends as the judge expects: `quit`, so `stopped: cancelled` and exit 
 - control-tablet (machine.tablet): the virtio tablet (docs/guide/control-api.md, `pointer_position`). `query_status`
   says `tablet: false` at connect (long before the init loads virtio_input), then the init loads virtio_input and finds
   the tablet by Name; `tablet_changed` `live: true` arrives and `query_status` says `tablet: true`. Positions (0.5,
-  0.25), (0, 0), (1, 1), each after the guest reported the one before, are ABS_X/ABS_Y 16384/8192, 0/0, 32767/32767
-  (units of 32768 per picture, the last clamped to 32767; (0, 0) does not go first because the input core drops an
+  0.25), (0, 0), (1, 1), each after the guest reported the one before, are ABS_X/ABS_Y 16384/8192, 1/0, 32767/32767
+  (units of 32768 per picture, the last clamped to 32767, (0, 0) sent as (1, 0) since Windows ignores exactly (0, 0); (0, 0) does not go first because the input core drops an
   axis value equal to the one it holds, 0 at the start); a left click is BTN_LEFT 1 then 0, scroll dy 3 is REL_WHEEL
   -3 (positive up), each report ended by SYN_REPORT (the ABS_X/ABS_Y a button report carries equal the last ones and
   are dropped by the input core). Routing per client: after `pointer_motion` dx 10 a left click goes to the PS/2 mouse
@@ -164,7 +164,8 @@ def _pos(x, y): return [{'type': 'pointer_position', 'x': x, 'y': y}]
 def _click(): return [{'type': 'button', 'button': 'left', 'pressed': p} for p in (True, False)]
 TABLET_STEPS = [
     (_pos(0.5, 0.25), [(EV_ABS, ABS_X, 16384), (EV_ABS, ABS_Y, 8192), SYN], []),
-    (_pos(0, 0), [(EV_ABS, ABS_X, 0), (EV_ABS, ABS_Y, 0), SYN], []),
+    # (0, 0) is sent as unit (1, 0): Windows ignored a report at exactly (0, 0).
+    (_pos(0, 0), [(EV_ABS, ABS_X, 1), (EV_ABS, ABS_Y, 0), SYN], []),
     (_pos(1, 1), [(EV_ABS, ABS_X, 32767), (EV_ABS, ABS_Y, 32767), SYN], []),
     (_click(), [(EV_KEY, BTN_LEFT, 1), SYN, (EV_KEY, BTN_LEFT, 0), SYN], []),
     ([{'type': 'scroll', 'dy': 3}], [(EV_REL, REL_WHEEL, -3), SYN], []),
@@ -1054,7 +1055,8 @@ def self_check_judges() -> int:
         'click after a position on PS/2 too': rswap(good_tablet, tv('tablet', [(EV_KEY, BTN_LEFT, 0), SYN]),
                                                     tv('tablet', [(EV_KEY, BTN_LEFT, 0), SYN]) + tv('mouse', [(EV_KEY, BTN_LEFT, 1), (EV_KEY, BTN_LEFT, 0)])),
         'tablet step refused': ctl(good_tablet, steps=[{}] * (len(TABLET_STEPS) - 1) + [{'code': -32001, 'data': {'device': 'tablet'}}]),
-        'tablet dropped events': swap(good_tablet, ev_line('tablet', EV_ABS, ABS_X, 0), ev_line('tablet', EV_SYN, SYN_DROPPED, 0) + '\n' + ev_line('tablet', EV_ABS, ABS_X, 0)),
+        'tablet dropped events': swap(good_tablet, ev_line('tablet', EV_ABS, ABS_X, 1), ev_line('tablet', EV_SYN, SYN_DROPPED, 0) + '\n' + ev_line('tablet', EV_ABS, ABS_X, 1)),
+        'corner sent as (0, 0)': swap(good_tablet, ev_line('tablet', EV_ABS, ABS_X, 1), ev_line('tablet', EV_ABS, ABS_X, 0)),
         # control-tablet-unbind
         'not unbound': swap(good_unbind, 'CONTROL-UNBOUND\n', ''),
         'still live after the unbind': ctl(good_unbind, unbound=True),
@@ -1065,6 +1067,9 @@ def self_check_judges() -> int:
         'nothing on the new device': swap(good_unbind, tv('tablet2', UNBIND_AFTER), ''),
         'old position on the new device': swap(good_unbind, tv('tablet2', UNBIND_AFTER), tv('tablet2', [(EV_ABS, ABS_X, 16384), (EV_ABS, ABS_Y, 8192), SYN])),
         'second position refused': ctl(good_unbind, second={'code': -32001, 'data': {'device': 'tablet'}}),
+        'first position refused': ctl(good_unbind, first={'code': -32001, 'data': {'device': 'tablet'}}),
+        'power button absent': ctl(good_unbind, power_button={'code': -32001, 'data': {'device': 'power_button'}}),
+        'not rebound': swap(good_unbind, 'CONTROL-REBOUND\n', ''),
     }
     for what, r in bad.items(): assert CASES[r.case].judge(r), f'{what}: passed'
     expect = {'one key wrong (KEY_A as KEY_Q)': 'KeyA gave 16 not KEY_A (30)', 'dy not negated': "(2, 1, -40)",

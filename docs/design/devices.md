@@ -166,8 +166,9 @@ answer is bounded separately so it never delays that notification. `stopped` is 
   can still run translations of the old bytes. Needs two concurrent writers to one page with live translations and the
   guest executing device-written bytes within microseconds. Proposed fix: a sequence word odd between clear and post,
   rechecked before publishing; it changes the resident's write protocol, so it needs the gate.
-- Windows (vioinput) does not move the pointer for a tablet position of exactly (0, 0); any other position works
-  (Windows proof, December 18, 2026).
+- Windows (vioinput) ignored a tablet report at exactly (0, 0) (Windows proof, December 18, 2026), so the control
+  server sends (0, 0) as units (1, 0); that Windows moves its pointer for (1, 0) is to be confirmed at the next Windows
+  proof run.
 - virtio-gpu, NVMe and IDE are not built (multi-BAR PCI exists for them).
 - IPv6 and a separate contained network process are not built.
 - qcow2 compression is not supported.

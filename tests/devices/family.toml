@@ -320,7 +320,8 @@ argv = ["tests/devices/run_control.py", "run", "--natemu", "{natemu_stub}", "--l
 launch = { machine = { ps2 = false } }
 
 # machine.tablet: query_status says tablet false before the init loads virtio_input and true after, with one
-# tablet_changed live true; positions (0.5, 0.25), (0, 0), (1, 1) are ABS_X/ABS_Y 16384/8192, 0/0, 32767/32767, a left
+# tablet_changed live true; positions (0.5, 0.25), (0, 0), (1, 1) are ABS_X/ABS_Y 16384/8192, 1/0 (the corner one
+# unit right: Windows ignores exactly 0/0), 32767/32767, a left
 # click BTN_LEFT 1 and 0, scroll dy 3 REL_WHEEL -3, each report ended by SYN_REPORT; a click after pointer_motion goes
 # to the PS/2 mouse, after a position to the tablet only. Ends with quit.
 [suite.cases."control-tablet"]

@@ -114,8 +114,9 @@ enum Note {
     Gone(Result<String, String>),
     /// The tablet's liveness changed (or was first learnt).
     Tablet(bool),
-    /// A `send_input` failed with `code`; it held a position (`position`) or a button, wheel or motion event (`mouse`).
-    Failed { code: i64, position: bool, mouse: bool },
+    /// A `send_input` failed with `code` (for -32001, the device named in `data`); it held a position (`position`) or
+    /// a button, wheel or motion event (`mouse`).
+    Failed { code: i64, device: Option<String>, position: bool, mouse: bool },
     /// A `send_input` with a position was answered `{}`.
     PositionTaken,
 }
@@ -331,7 +332,8 @@ fn send_input(c: Connection, rx: Receiver<Value>, proxy: EventLoopProxy<Note>) -
             if code == -32003 && mouse {
                 quiet_until = Instant::now() + MOUSE_QUIET;
             }
-            let _ = proxy.send_event(Note::Failed { code, position, mouse });
+            let device = err.pointer("/data/device").and_then(Value::as_str).map(str::to_owned);
+            let _ = proxy.send_event(Note::Failed { code, device, position, mouse });
             let releases = final_releases(&batch);
             if !releases.is_empty() {
                 if let Some(err) = call(&releases)? {
@@ -533,6 +535,15 @@ impl App {
         }
     }
 
+    /// Whether `p` (window pixels) is over the picture.
+    fn over_picture(&self, p: PhysicalPosition<f64>) -> bool {
+        let (Some(window), Some((mw, mh))) = (self.window.as_ref(), self.picture.lock().unwrap().mode.map(|m| (m.width, m.height))) else {
+            return false;
+        };
+        let size = window.inner_size();
+        picture::to_picture(p.x, p.y, mw, mh, size.width, size.height).is_some_and(|(_, _, inside)| inside)
+    }
+
     /// The pointer is at `p` (window pixels): with positions going out, sends where it is on the picture. Over the
     /// picture the Mac cursor hides in absolute mode; outside it (letterbox, title bar) it shows, and nothing is sent
     /// unless a button is held (then the clamped position, so drags reach the edges) or `force` asks for it.
@@ -671,7 +682,7 @@ impl ApplicationHandler<Note> for App {
                 self.handover.tablet(live);
                 self.handed_over(before);
             }
-            Note::Failed { code, position, mouse } => {
+            Note::Failed { code, device, position, mouse } => {
                 let before = self.handover.mode;
                 match (before, code) {
                     (Pointer::Captured, -32003) if mouse => {
@@ -682,7 +693,9 @@ impl ApplicationHandler<Note> for App {
                         eprintln!("natemu-viewer: the guest is not draining the tablet; click to capture the mouse");
                         self.handover.stalled(Instant::now());
                     }
-                    (_, -32001) if position => self.handover.position_refused(),
+                    // Only a refusal naming the tablet ends absolute mode (a key batched with a position on a
+                    // machine without PS/2 names ps2).
+                    (_, -32001) if position && device.as_deref() == Some("tablet") => self.handover.position_refused(),
                     _ => {}
                 }
                 self.handed_over(before);
@@ -718,9 +731,12 @@ impl ApplicationHandler<Note> for App {
                     return;
                 }
                 if self.handover.mode == Pointer::Absolute && state == ElementState::Pressed && self.buttons.is_empty() {
-                    // The click lands where the pointer is, also from the letterbox (clamped to the edge).
-                    if let Some(p) = self.cursor {
-                        self.pointer_at(p, true);
+                    // A press that starts outside the picture (the black bars) is dropped, so a click there never
+                    // hits the guest's edge; its release finds the button not held and sends nothing. One that
+                    // starts inside lands where the pointer is; a drag from it is clamped to the edge.
+                    match self.cursor.filter(|&p| self.over_picture(p)) {
+                        Some(p) => self.pointer_at(p, true),
+                        None => return,
                     }
                 }
                 let name = match button {

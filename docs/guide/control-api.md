@@ -206,8 +206,9 @@ pointer. `x` and `y` are fractions of the guest's screen; natemu turns them into
 `floor(x * 32768)`, so 1 is the last unit). Positions are never queued behind one another: only the latest one not yet
 taken by the guest is kept, so a client streaming every mouse movement never waits, and a position is answered `{}`
 at once. It is taken only while the guest's driver runs (Linux `virtio_input`, Windows `vioinput` from the virtio-win
-drivers); otherwise it is -32001 naming the tablet, and the client goes on with `pointer_motion`. One quirk seen in
-Windows: a position of exactly (0, 0) does not move its pointer; any other does.
+drivers); otherwise it is -32001 naming the tablet, and the client goes on with `pointer_motion`. A position of
+(0, 0) is sent as units (1, 0), 1/32768 of the width to the right, because Windows ignored a report at exactly (0, 0)
+(that the shifted corner moves Windows' pointer is still to be confirmed on Windows).
 
 Buttons and the wheel go where the client's last pointer event went: after a `pointer_position` the guest took, to
 the tablet (each of its reports carries that client's position, so a click lands where the client last put the
@@ -322,7 +323,9 @@ the guest resets):
 ```
 
 `live` is what `query_status` reports as `devices.tablet`. At most one is sent every 50 ms, always ending with the
-current state; only changes after a client connected are announced, so ask `query_status` when you connect.
+current state; only changes after a client connected are announced, so ask `query_status` when you connect. A driver
+restart that ends with the driver running sends `live: true` again even if no `live: false` went out between (both
+within one 50 ms window); one that ends with no driver, as it began, sends nothing.
 
 ## Errors
 
