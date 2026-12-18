@@ -304,12 +304,16 @@ round trip, FEX IR/register allocation, and host admission for covered 64-bit bl
   `hot_at()`, restored by `admitted_tier0_return()` in `unlinked_word`/`share`/`copy`; `SLOTTED` blocks keep
   `hot_size = 0`). Eligible 64-bit user unslotted Tier-0 blocks (`EmitConfig::pic = true`, non-global,
   `pic::reaches`, `REUSE_ON`, unfenced) emit `fexc`-PIC-ABI-identical code directly in one pass (`pic::STORE_BASE`
-  at `+0`, `pic::form` 2–3 word RIP moves at all 6 `load_rip_reloc` sites, aborting with `StopReason::PicReach` to
-  retry with `pic = false` on `|k| >= 16 MiB` or non-canonical branches) and place directly as
+  at `+0`, `pic::form` 2–3 word RIP moves within `±16 MiB` and 4-word `pic::form_wide` via `SCR_T4` (`x24`) for
+  `16 MiB <= |k| < 2 GiB` (`pic::WIDE_REACH`, matched by `pic_page(va)` / `pic::reaches`), aborting with
+  `StopReason::PicReach` to retry with `pic = false` on `|k| >= 2 GiB` or non-canonical branches) and place directly as
   `TRANSLATION | PIC | TIER0` (`| GUARDED` when `ctlb_frame_ok`) with a split-PIC hot zone (`pic_pad = 8` in
   `Block::hot_body_for` and `cache::split`, placing `AND_PAGE` at `hot_body - 4` and `STORE_BASE` at `hot_body + 0`
   so `guard_words_pic` and `full_entry_at` enter the hot copy directly; `low_cr3()` L1 fills bypass `guard_words_pic`
-  straight to `full_entry_at`). Non-PIC Tier-0 blocks keep `RELOC_MOVE` relocations so lazy `cache::share` applies
+  straight to `full_entry_at`). When `tier0` is enabled, eligible single-page 64-bit user `fexc` blocks also place
+  directly as `TRANSLATION | PIC` (`| GUARDED`, preserving hot/cold splitting), `prelink_placed` prelinks direct
+  `Form::Local` / `Form::GuardedPic` exits out of `TRANSLATION | PIC` sources, and `lookup_with_page_record` probes
+  `shared_fast` (frame-key L2) before linear L2 on eligible 64-bit user misses. Non-PIC Tier-0 blocks keep `RELOC_MOVE` relocations so lazy `cache::share` applies
   automatically. Tier-0 blocks share the exact same lifetime as `fexc` blocks
   (R4 page-gen kill, R5 whole-store flush). `Block::flags` bit `TIER0` (`1 << 26`) is diagnostic only.
 - **Counters (`Tier0Stats`, `k1.tier0`):** per-vCPU compilation, refusal, size, stage-tick (`mark`/`decode`/`emit`/`icache`/

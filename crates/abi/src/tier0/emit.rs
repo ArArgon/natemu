@@ -302,12 +302,25 @@ impl<'a> Emitter<'a> {
             let base = self.rip & !0xfff;
             let k = val.wrapping_sub(base) as i64;
             let abs = k.unsigned_abs();
-            if abs >= crate::pic::REACH || rd == 28 {
-                self.pic_reach = true;
-                return Err(());
-            }
-            let n = if abs < 4096 || (abs & 0xfff) == 0 { 2 } else { 3 };
-            let Some(words) = crate::pic::form(n, u32::from(rd & 31), k, false) else {
+            let reg = u32::from(rd & 31);
+            let (n, words) = if abs < crate::pic::REACH {
+                if reg == 28 {
+                    self.pic_reach = true;
+                    return Err(());
+                }
+                let n = if abs < 4096 || (abs & 0xfff) == 0 { 2 } else { 3 };
+                let Some(words) = crate::pic::form(n, reg, k, false) else {
+                    self.pic_reach = true;
+                    return Err(());
+                };
+                (n, words)
+            } else if abs < crate::pic::WIDE_REACH {
+                let Some(words) = crate::pic::form_wide(reg, k) else {
+                    self.pic_reach = true;
+                    return Err(());
+                };
+                (4, words)
+            } else {
                 self.pic_reach = true;
                 return Err(());
             };

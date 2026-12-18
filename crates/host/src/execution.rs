@@ -10146,7 +10146,7 @@ mod tests {
             find_template(
                 &table,
                 block_by_id,
-                0x0000_0000_4000_0240,
+                0x0000_0001_4000_0240,
                 gpa_only_trans,
                 context,
                 cache::PIC_USER,
@@ -10158,10 +10158,10 @@ mod tests {
             ),
             (Some(trans_only_id), false)
         );
-        assert!(shared_at_ok(block_by_id(trans_only_id), 0x0000_0000_4000_0240, 0));
+        assert!(shared_at_ok(block_by_id(trans_only_id), 0x0000_0001_4000_0240, 0));
         assert!(!shared_at_ok(
             block_by_id(trans_only_id),
-            0x0000_0000_4000_0240,
+            0x0000_0001_4000_0240,
             cache::WALK_GLOBAL
         ));
 

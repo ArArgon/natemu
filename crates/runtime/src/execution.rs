@@ -2315,6 +2315,29 @@ fn lookup_with_page_record(
     let va1 = (rip & !4095).wrapping_add(4096);
     let va1_ok = natemu_abi::execution::canonical(va1) && !(cache::bits32(context) && va1 >> 32 != 0);
     let mut second: Option<(u64, u32, bool)> = None;
+    let mut used_hits = u64::from(hit0);
+    let shared_first = cache::control().reuse == area::REUSE_ON
+        && cache::shares(context)
+        && cache::user(context)
+        && !cache::bits32(context)
+        && flags0 & cache::WALK_GLOBAL == 0;
+    let mut sf_unknown = false;
+    if shared_first {
+        if let Some((b, walked)) = shared_fast(
+            s,
+            rip,
+            context,
+            Some((gpa0, flags0)),
+            None,
+            Some(&mut second),
+            &mut sf_unknown,
+        ) {
+            if b.source_gpa[1] != u64::MAX && second.is_some_and(|s2| s2.2) {
+                used_hits += 1;
+            }
+            return (Some((b, walked)), used_hits);
+        }
+    }
     let lookup_res = cache::lookup(rip, context, gpa0, false, &mut |snap| {
         // (U6: `execute_match` has just found the candidate's generations live; no second read here.)
         let f1 = if snap.paddr2 == u64::MAX {
@@ -2340,7 +2363,6 @@ fn lookup_with_page_record(
         };
         cache::Mapped::Yes(leaves(s, [flags0, f1]))
     });
-    let mut used_hits = u64::from(hit0);
     let found = match lookup_res {
         Err(cache::LookupBail) => {
             *unknown = true;
@@ -2351,6 +2373,12 @@ fn lookup_with_page_record(
                 used_hits += 1;
             }
             Some((b, walked))
+        }
+        Ok(None) if shared_first => {
+            if sf_unknown {
+                *unknown = true;
+            }
+            None
         }
         Ok(None) => {
             let res = shared_fast(

@@ -1263,7 +1263,7 @@ pub mod cache {
     /// resident asks before it enters a translation at an address: the stub cannot, so the entry carries it).
     pub const fn pic_page(va: u64) -> bool {
         let base = va & !0xfff;
-        base >= crate::pic::REACH && base + crate::pic::REACH + 8192 < 1 << 47
+        base >= crate::pic::WIDE_REACH && base + crate::pic::WIDE_REACH + 8192 < 1 << 47
     }
     /// The frame (its page number) a code-TLB entry names; an empty one names none.
     pub const fn ctlb_frame(entry: u64) -> Option<u64> {
@@ -7848,7 +7848,7 @@ mod tests {
             let x1 = slot_of(x1) ^ c;
             x1 ^ (x0 >> 27) << 28 == 0
         };
-        for rip in [0x5555_5555_5123u64, 0x7f00_1234_5678, 0x0800_0000, 0x1234_5000] {
+        for rip in [0x5555_5555_5123u64, 0x7f00_1234_5678, 0x8000_0000, 0x1_1234_5000] {
             assert!(pic_page(rip) && ctlb_frame_ok(rip, gpa));
             let filled = ctlb_entry(rip, gpa, generation);
             let slot = ctlb_slot(rip) as u64;
@@ -7864,13 +7864,13 @@ mod tests {
         }
         // A page that cannot run position-independent code has an entry no such stub accepts (and an absolute
         // block's stub of that page builds the very same entry: `guard_words` uses `ctlb_entry`).
-        for low in [0x40_0000u64, 0xff_f000, (1 << 47) - 4096, (1 << 47) - (1 << 24)] {
+        for low in [0x40_0000u64, 0xff_f000, 0x1234_5000, (1 << 47) - 4096, (1 << 47) - (1 << 31)] {
             assert!(!pic_page(low) && ctlb_frame_ok(low, gpa));
             let slot = ctlb_slot(low) as u64;
             let e = ctlb_entry(low, gpa, generation);
             assert!(!passes(low, &move |k: u64| if k == slot { e } else { 0 }), "{low:#x}");
         }
-        assert!(pic_page(1 << 24) && pic_page((1 << 47) - (1 << 24) - 3 * 4096) && !pic_page((1 << 24) - 1));
+        assert!(pic_page(1 << 31) && pic_page((1 << 47) - (1 << 31) - 3 * 4096) && !pic_page((1 << 31) - 1));
         // It agrees with the rule the resident applies before it enters a translation at an address.
         for base in [0u64, 0x1000, (1 << 24) - 4096, 1 << 24, 0x5555_5555_5000, (1 << 47) - (1 << 24) - 12288, (1 << 47) - (1 << 24) - 8192, (1 << 47) - 4096] {
             assert_eq!(pic_page(base), crate::pic::reaches(base), "{base:#x}");

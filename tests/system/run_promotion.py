@@ -1157,8 +1157,10 @@ def _run_hot_page_pic_forward(a, host, runtime):
     dq 0x1122334455667788
 """)
     # Target A (Part A): identical structure using r10/r11.
+    # +32 MiB RIP-relative offset: Tier-0 emits wide 4-word PIC (< 2 GiB), while post-turnover
+    # fexc exceeds 3-word pic::REACH (16 MiB) and places ABS, exercising dead PIC -> ABS check_stub.
     pic_a_bytes = P.asm(f"""org {pic_pa_a:#x}
-    lea rax, [rel .tag_a]
+    lea rax, [rel $ + 0x2000000]
 .inner_a:
     inc r10
     add r11, r10

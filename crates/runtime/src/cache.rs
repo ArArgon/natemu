@@ -2818,15 +2818,18 @@ pub fn place(
     let staged = |o: u64| unsafe { object.add(h.code_offset as usize + o as usize).cast::<u32>().read_unaligned() };
     let staged_code = unsafe { core::slice::from_raw_parts(object.add(h.code_offset as usize), size as usize) };
     let staged_sites = unsafe { core::slice::from_raw_parts(object.add(h.sites_offset as usize).cast::<Site>(), h.sites_count as usize) };
-    let want_direct_pic = is_region
+    let single_page = source_gpa[1] == u64::MAX
+        && (is_region || h.guest_rip >> 12 == h.guest_rip.wrapping_add(u64::from(h.guest_bytes).max(1) - 1) >> 12);
+    let want_direct_pic = (is_region || (control().tier0 != 0 && single_page && natemu_abi::execution::run_test_info(staged, u64::from(size)).is_none()))
         && relocatable
         && control().reuse == area::REUSE_ON
         && shares(context)
+        && user(context)
         && !bits32(context)
         && walked & WALK_GLOBAL == 0
         && !page_limited
         && pic::reaches(h.guest_rip & !0xfff)
-        && control().pic_test == 0;
+        && (control().pic_test | control().stop_test | control().store_test) == 0;
     let direct_pic = if want_direct_pic {
         match pic::eligible(staged_code, &packed_buf[..count as usize], &links, h.guest_rip, false) {
             Ok(()) => true,
@@ -2842,9 +2845,10 @@ pub fn place(
     let (h_at, want) = if is_region {
         (0, 0)
     } else {
-        split_point(staged, &links, dispatch_exit as u32, size, |o| {
+        let (ha, w) = split_point(staged, &links, dispatch_exit as u32, size, |o| {
             staged_sites.iter().any(|s| natemu_abi::code_object::kind::is_stub_kind(s.kind) && u64::from(s.native_offset) == o)
-        })
+        });
+        (ha, if direct_pic && ha != 0 { w + 8 } else { w })
     };
     // Frame-keyed plan 8.2: a guarded block's stub before its code (separate `guarded` from `lead != 0` because
     // an unguarded `PIC` block still carries `PIC_LEAD = 16`).
@@ -2945,12 +2949,12 @@ pub fn place(
         } else {
             relocate(code, dispatch_exit, dispatcher_for(context));
             point_probes(code, staged_sites.iter().copied(), context);
-            if hot != u64::MAX {
-                (record.hot, record.hot_size) = (hot as u32, h_at);
-                if !split(&mut record, staged_sites.iter().copied()) {
-                    (record.hot, record.hot_size, record.hot_body, record.patch) =
-                        (claim.next_seg.hot_used as u32, 0, 0, [0; MAX_LINK_POINTS]);
-                }
+        }
+        if hot != u64::MAX {
+            (record.hot, record.hot_size) = (hot as u32, h_at);
+            if !split(&mut record, staged_sites.iter().copied()) {
+                (record.hot, record.hot_size, record.hot_body, record.patch) =
+                    (claim.next_seg.hot_used as u32, 0, 0, [0; MAX_LINK_POINTS]);
             }
         }
         write_guard(&record);
@@ -5688,7 +5692,7 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
         return 0;
     }
     if is_dead(source)
-        || source.flags & (STEP | SYSTEM | TRANSLATION | INSTANCE | PIC | DEAD) != 0
+        || source.flags & (STEP | SYSTEM | INSTANCE | DEAD) != 0
         || gen_wrapped() != 0
         || armed_count().load(SeqCst) != 0
     {
@@ -5752,7 +5756,36 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
             }) else {
                 continue;
             };
-            let Some((b, _)) = lookup_peek(to, source.context, gpa0, false, Some(source.spec), |va| {
+            let mut found_pic: Option<&'static Block> = None;
+            if source.flags & PIC != 0 && control().reuse == area::REUSE_ON && shares(source.context) && !bits32_ctx {
+                let region_mode = if multiblock_enabled() {
+                    page_region_mode_live(gpa0)
+                } else {
+                    HotPageRegionMode::None
+                };
+                if region_mode != HotPageRegionMode::Claimed {
+                    let allow_t0 = region_mode == HotPageRegionMode::None;
+                    if let (Some(t), _) = template_filtered(to, gpa0, source.context, allow_t0, |va| {
+                        let vp = va >> 12;
+                        if vp == sp {
+                            MappedPage::Ok(source.source_gpa[0], 0)
+                        } else if source.source_gpa[1] != u64::MAX && vp == sp.wrapping_add(1) {
+                            MappedPage::Ok(source.source_gpa[1], 0)
+                        } else if let Some((g, f)) = page_answer(va) {
+                            MappedPage::Ok(g, f)
+                        } else {
+                            MappedPage::Unknown
+                        }
+                    }) {
+                        if t.flags & TRANSLATION != 0 {
+                            found_pic = Some(t);
+                        }
+                    }
+                }
+            }
+            let b = if let Some(t) = found_pic {
+                t
+            } else if let Some((b, _)) = lookup_peek(to, source.context, gpa0, false, Some(source.spec), |va| {
                 let vp = va >> 12;
                 if vp == sp {
                     Some((source.source_gpa[0], 0))
@@ -5761,7 +5794,9 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
                 } else {
                     page_answer(va)
                 }
-            }) else {
+            }) {
+                b
+            } else {
                 continue;
             };
             if b.flags & (SYSTEM | STEP | DEAD | TAIL_FLAG | area::INTERPRETED) != 0 {

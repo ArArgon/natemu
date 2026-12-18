@@ -3356,13 +3356,38 @@ fn tier0_direct_pic_all_reloc_sites_and_pic_reach_fallback() {
     assert_eq!(u32::from_le_bytes(code[0..4].try_into().unwrap()), pic::STORE_BASE);
     assert_ne!(e_icall.dispatch_exit, 0);
 
-    // 3. |k| >= 16 MiB (`pic::REACH`) triggers StopReason::PicReach (not BufferTooSmall).
-    //    `jmp +0x0100_0000` (e9 00 00 00 01)
-    let err_reach = compile_block(base_rip, &[0xe9, 0x00, 0x00, 0x00, 0x01], &cfg_pic, &mut code, &mut sites, &mut links)
+    // 3. Wide 4-word PIC forms (16 MiB <= |k| < 2 GiB, positive and negative) emit valid pic::form_wide
+    //    sequences verified by pic::link_point and pic::svc_slot.
+    //    `jmp +0x0100_0000` (+16 MiB) and `jmp -0x0640_0000` (-100 MiB) and `mov rax, [rip + 0x0c80_0000]` (+200 MiB)
+    for &(name, insn) in &[
+        ("wide_pos_jmp", &[0xe9, 0x00, 0x00, 0x00, 0x01][..]),
+        ("wide_neg_jmp", &[0xe9, 0x00, 0x00, 0xc0, 0xf9][..]),
+    ] {
+        let ew = compile_block(base_rip, insn, &cfg_pic, &mut code, &mut sites, &mut links).expect(name);
+        assert!(ew.pic, "{name}");
+        assert_eq!(ew.links_len, 1, "{name}");
+        let w = |o: u64| u32::from_le_bytes(code[o as usize..o as usize + 4].try_into().unwrap());
+        assert!(pic::link_point(w, ew.code_len, &links[0], base_page, false), "{name}: invalid wide link point");
+        assert_eq!(pic::svc_slot(w, &links[0]), u64::from(links[0].offset) + 16, "{name}: svc_slot");
+    }
+    let e_wide_ea = compile_block(
+        base_rip,
+        &[0x48, 0x8b, 0x05, 0x00, 0x00, 0x80, 0x0c, 0xc3], // mov rax, [rip+200MiB]; ret
+        &cfg_pic,
+        &mut code,
+        &mut sites,
+        &mut links,
+    )
+    .expect("wide_pos_ea");
+    assert!(e_wide_ea.pic);
+
+    // 3b. |k| >= 2 GiB (`pic::WIDE_REACH`) triggers StopReason::PicReach (not BufferTooSmall).
+    //     At page offset 0xff0, `jmp +0x7fff_fff0` has k = 0xff0 + 5 + 0x7fff_fff0 = 0x8000_0fe5 >= 2 GiB!
+    let high_off_rip = base_page + 0xff0;
+    let err_reach = compile_block(high_off_rip, &[0xe9, 0xf0, 0xff, 0xff, 0x7f], &cfg_pic, &mut code, &mut sites, &mut links)
         .unwrap_err();
     assert_eq!(err_reach.reason, StopReason::PicReach);
-    //    `mov rax, [rip + 0x0100_0000]`
-    let err_ea = compile_block(base_rip, &[0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, 0x01], &cfg_pic, &mut code, &mut sites, &mut links)
+    let err_ea = compile_block(high_off_rip, &[0x48, 0x8b, 0x05, 0xf0, 0xff, 0xff, 0x7f], &cfg_pic, &mut code, &mut sites, &mut links)
         .unwrap_err();
     assert_eq!(err_ea.reason, StopReason::PicReach);
 

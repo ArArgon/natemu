@@ -29,6 +29,15 @@ const ADD32: u32 = 0x1100_0000;
 const SUB32: u32 = 0x5100_0000;
 /// The reach of three words (`add #hi, lsl #12; add #lo`): |k| below 16 MiB.
 pub const REACH: u64 = 1 << 24;
+/// Wide 4-word PIC reach for Tier-0 (`ldr; movz x24; movk x24, lsl #16; add/sub xR, xR, x24`): |k| below 2 GiB
+/// (covers every x86-64 `rel32`/`disp32` displacement in large monolithic libraries such as `libxul.so`/`chrome`).
+pub const WIDE_REACH: u64 = 1 << 31;
+/// Scratch register used by [`form_wide`] (`SCR_T4 = x24`, disjoint from all x86-64 SRA registers and x0/x28).
+pub const WIDE_TMP: u32 = 24;
+const MOVZ_WIDE: u32 = 0xd280_0000 | WIDE_TMP;
+const MOVK_WIDE16: u32 = 0xf2a0_0000 | WIDE_TMP;
+const ADD_WIDE: u32 = 0x8b00_0000 | (WIDE_TMP << 16);
+const SUB_WIDE: u32 = 0xcb00_0000 | (WIDE_TMP << 16);
 
 /// Why a template is not rewritten (the index of `Control::pic_counts`, [`count`]).
 pub mod refusal {
@@ -139,6 +148,22 @@ pub fn form(n: usize, reg: u32, k: i64, bits32: bool) -> Option<[u32; 4]> {
         _ => None,
     }
 }
+/// Wide 4-word 64-bit PIC form building `base + k` in `reg` for `REACH <= |k| < WIDE_REACH` using [`WIDE_TMP`] (`x24`).
+pub fn form_wide(reg: u32, k: i64) -> Option<[u32; 4]> {
+    let abs = k.unsigned_abs();
+    if reg == 28 || reg == WIDE_TMP || abs < REACH || abs >= WIDE_REACH {
+        return None;
+    }
+    let lo = (abs & 0xffff) as u32;
+    let hi = ((abs >> 16) & 0xffff) as u32;
+    let op = if k < 0 { SUB_WIDE } else { ADD_WIDE };
+    Some([
+        load_base(reg),
+        MOVZ_WIDE | (lo << 5),
+        MOVK_WIDE16 | (hi << 5),
+        op | (reg << 5) | reg,
+    ])
+}
 /// The k a form of exactly `words.len()` words builds in `reg` (the decode [`proved`] checks with, written apart from
 /// [`form`]): `ldr reg, [x28, #PAGE_BASE]`, then 64-bit `add`/`sub reg, reg, #imm{, lsl #12}` or `nop`; in 32-bit code
 /// exactly two 32-bit `add`/`sub` (what they build: [`built`]).
@@ -146,6 +171,19 @@ pub fn value(words: &[u32], reg: u32, bits32: bool) -> Option<i64> {
     let (&first, rest) = words.split_first()?;
     if first != load_base(reg) || rest.len() > 3 || (bits32 && rest.len() != 2) {
         return None;
+    }
+    if !bits32 && rest.len() == 3 && reg != WIDE_TMP {
+        let [w1, w2, w3] = [rest[0], rest[1], rest[2]];
+        if (w1 & 0xffe0_001f) == MOVZ_WIDE && (w2 & 0xffe0_001f) == MOVK_WIDE16 {
+            let abs = (i64::from((w1 >> 5) & 0xffff)) | (i64::from((w2 >> 5) & 0xffff) << 16);
+            if w3 == (ADD_WIDE | (reg << 5) | reg) {
+                return Some(abs);
+            }
+            if w3 == (SUB_WIDE | (reg << 5) | reg) {
+                return Some(-abs);
+            }
+            return None;
+        }
     }
     let (add, sub) = if bits32 { (ADD32, SUB32) } else { (ADD, SUB) };
     rest.iter().try_fold(0i64, |k, &w| {
@@ -164,7 +202,7 @@ pub fn value(words: &[u32], reg: u32, bits32: bool) -> Option<i64> {
 /// Whether [`form`]s of every reach stay canonical at page `base`: base ± [`REACH`] (and its next page, for a block's end)
 /// lie in one canonical half.
 pub fn reaches(base: u64) -> bool {
-    let (lo, hi) = (base.wrapping_sub(REACH), base.wrapping_add(REACH + 8192));
+    let (lo, hi) = (base.wrapping_sub(WIDE_REACH), base.wrapping_add(WIDE_REACH + 8192));
     canonical(lo) && canonical(hi) && lo < base && base < hi && lo >> 63 == hi >> 63
 }
 
@@ -267,6 +305,10 @@ pub fn svc_slot(word: impl Fn(u64) -> u32, p: &LinkPoint) -> u64 {
         w == NOP
             || (matches!(w & 0xff80_0000, ADD | SUB | ADD32 | SUB32) && w & 0x3ff == 0)
             || w & 0x7f80_001f == 0x7280_0000
+            || (w & 0xffe0_001f) == MOVZ_WIDE
+            || (w & 0xffe0_001f) == MOVK_WIDE16
+            || w == ADD_WIDE
+            || w == SUB_WIDE
     };
     (1..4)
         .find(|&k| !plain(word(at + 4 * k)))
@@ -679,9 +721,9 @@ mod tests {
 
     #[test]
     fn edges_and_classes() {
-        assert!(reaches(0x7f12_3456_7000) && reaches(REACH) && !reaches(REACH - 4096));
-        assert!(!reaches(0x7fff_ff00_0000) && reaches(0x7fff_feff_e000 - 8192));
-        assert!(reaches(0xffff_ffff_8000_0000) && !reaches(0xffff_8000_0000_0000));
+        assert!(reaches(0x7f12_3456_7000) && reaches(WIDE_REACH) && !reaches(WIDE_REACH - 4096));
+        assert!(!reaches((1 << 47) - WIDE_REACH - 8192) && reaches((1 << 47) - WIDE_REACH - 12288));
+        assert!(reaches(0xffff_ffff_0000_0000) && !reaches(0xffff_ffff_8000_0000) && !reaches(0xffff_8000_0000_0000));
         assert_eq!(class(true, 0x1000, true, 0x1ff0), Class::SamePage);
         assert_eq!(class(true, 0x1000, true, 0x2000), Class::CrossPage);
         assert_eq!(class(true, 0x1000, false, 0x1000), Class::SharedToAbsolute);
@@ -794,5 +836,30 @@ mod tests {
         let unpadded = bytes(&unpadded);
         assert_eq!(eligible(&unpadded, &relocs, &links, rip, true), Err(refusal::MOVE));
         assert!(!prove(&unpadded, &code, &links, rip));
+    }
+
+    #[test]
+    fn form_wide_roundtrip_and_svc_slot() {
+        for &k in &[REACH as i64, -(REACH as i64), 150_000_000i64, -250_000_000i64, (WIDE_REACH - 1) as i64, -((WIDE_REACH - 1) as i64)] {
+            for &reg in &[0u32, 4, 20, 22] {
+                let words = form_wide(reg, k).expect("in wide reach");
+                assert_eq!(value(&words, reg, false), Some(k));
+            }
+            // Verify svc_slot finds svc #LINK at offset + 16 for reg 0.
+            let words = form_wide(0, k).unwrap();
+            let mut buf = [0u32; 6];
+            buf[0] = STORE_BASE;
+            buf[1..5].copy_from_slice(&words);
+            buf[5] = SVC_LINK;
+            let p = LinkPoint { offset: 4, word: load_base(0), target: built(0x7f12_3456_7000, k, false) };
+            let w = |o: u64| buf[(o / 4) as usize];
+            assert_eq!(svc_slot(w, &p), 20);
+            assert!(link_point(w, 24, &p, 0x7f12_3456_7000, false));
+        }
+        assert!(form_wide(0, (REACH - 1) as i64).is_none());
+        assert!(form_wide(0, WIDE_REACH as i64).is_none());
+        assert!(form_wide(0, -(WIDE_REACH as i64)).is_none());
+        assert!(form_wide(WIDE_TMP, REACH as i64).is_none());
+        assert!(form_wide(28, REACH as i64).is_none());
     }
 }
