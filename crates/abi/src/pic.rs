@@ -199,9 +199,18 @@ pub fn value(words: &[u32], reg: u32, bits32: bool) -> Option<i64> {
         }
     })
 }
-/// Whether [`form`]s of every reach stay canonical at page `base`: base ± [`REACH`] (and its next page, for a block's end)
-/// lie in one canonical half.
+/// Whether [`form`]s of every reach stay canonical at page `base`:
+/// - lower canonical half: `base ± WIDE_REACH` (and its next page, for a block's end) stays in the lower half,
+///   matching [`crate::execution::cache::pic_page`] so guarded Tier-0 (`form_wide`) and `fexc` PIC share one CTLB rule;
+/// - upper canonical half: `base ± REACH` stays in the upper half (`Tier-0` never emits PIC in the upper half,
+///   so upper-half PIC translations come only from `fexc` [`form`], whose reach is `±REACH = ±16 MiB`).
 pub fn reaches(base: u64) -> bool {
+    let margin = if base >> 63 != 0 { REACH } else { WIDE_REACH };
+    let (lo, hi) = (base.wrapping_sub(margin), base.wrapping_add(margin + 8192));
+    canonical(lo) && canonical(hi) && lo < base && base < hi && lo >> 63 == hi >> 63
+}
+/// Whether wide 4-word Tier-0 [`form_wide`] (`|k| < WIDE_REACH`) stays strictly canonical at page `base` in either half.
+pub fn reaches_wide(base: u64) -> bool {
     let (lo, hi) = (base.wrapping_sub(WIDE_REACH), base.wrapping_add(WIDE_REACH + 8192));
     canonical(lo) && canonical(hi) && lo < base && base < hi && lo >> 63 == hi >> 63
 }
@@ -723,7 +732,20 @@ mod tests {
     fn edges_and_classes() {
         assert!(reaches(0x7f12_3456_7000) && reaches(WIDE_REACH) && !reaches(WIDE_REACH - 4096));
         assert!(!reaches((1 << 47) - WIDE_REACH - 8192) && reaches((1 << 47) - WIDE_REACH - 12288));
-        assert!(reaches(0xffff_ffff_0000_0000) && !reaches(0xffff_ffff_8000_0000) && !reaches(0xffff_8000_0000_0000));
+        assert!(
+            reaches(0xffff_ffff_0000_0000)
+                && reaches(0xffff_ffff_8000_0000)
+                && !reaches(0xffff_ffff_ff00_0000)
+                && !reaches(0xffff_8000_0000_0000)
+        );
+        assert!(
+            reaches_wide(0x7f12_3456_7000)
+                && reaches_wide(WIDE_REACH)
+                && !reaches_wide(WIDE_REACH - 4096)
+                && reaches_wide(0xffff_ffff_0000_0000)
+                && !reaches_wide(0xffff_ffff_8000_0000)
+                && !reaches_wide(0xffff_8000_0000_0000)
+        );
         assert_eq!(class(true, 0x1000, true, 0x1ff0), Class::SamePage);
         assert_eq!(class(true, 0x1000, true, 0x2000), Class::CrossPage);
         assert_eq!(class(true, 0x1000, false, 0x1000), Class::SharedToAbsolute);

@@ -1690,7 +1690,12 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
         && gens_live(cand)
         && cand.stamp != 0
         && behind(cand.stamp) == 0
-        && (cand.flags & PIC == 0 || pic::reaches(rip & !0xfff))
+        && (cand.flags & PIC == 0
+            || if cand.flags & TIER0 != 0 {
+                pic::reaches_wide(rip & !0xfff)
+            } else {
+                pic::reaches(rip & !0xfff)
+            })
     {
         unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) }.fetch_add(1, SeqCst);
         let limit_held = if cand.flags & PIC != 0 {
@@ -8349,7 +8354,12 @@ fn refresh_l1_after_promotion(owner_id: u32, rip: u64, cand: &'static Block) {
             && gens_live(cand)
             && cand.stamp != 0
             && behind(cand.stamp) == 0
-            && (cand.flags & PIC == 0 || pic::reaches(rip & !0xfff))
+            && (cand.flags & PIC == 0
+                || if cand.flags & TIER0 != 0 {
+                    pic::reaches_wide(rip & !0xfff)
+                } else {
+                    pic::reaches(rip & !0xfff)
+                })
         {
             unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) }
                 .fetch_add(1, SeqCst);

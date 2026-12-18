@@ -315,9 +315,10 @@ round trip, FEX IR/register allocation, and host admission for covered 64-bit bl
   `hot_size = 0`). Eligible 64-bit user unslotted Tier-0 blocks on ASLR-shared pages (`is_multi_va(gpa0)`, tracked in a
   lock-free 16 KiB per-store-epoch bitset when a second distinct VA maps the same physical frame, so
   single-process V8/SpiderMonkey JIT pages stay non-PIC; `EmitConfig::pic = true`, non-global,
-  `pic::reaches`, `REUSE_ON`, unfenced) emit `fexc`-PIC-ABI-identical code directly in one pass (`pic::STORE_BASE`
+  `pic::reaches_wide`, `REUSE_ON`, unfenced) emit `fexc`-PIC-ABI-identical code directly in one pass (`pic::STORE_BASE`
   at `+0`, `pic::form` 2–3 word RIP moves within `±16 MiB` and 4-word `pic::form_wide` via `SCR_T4` (`x24`) for
-  `16 MiB <= |k| < 2 GiB` (`pic::WIDE_REACH`, matched by `pic_page(va)` / `pic::reaches`), aborting with
+  `16 MiB <= |k| < 2 GiB` (`pic::WIDE_REACH`, matched by `pic_page(va)` / lower-half `pic::reaches`; upper-half
+  `pic::reaches` keeps `±16 MiB` for `fexc` PIC while `shared_at_ok` enforces `pic::reaches_wide` on `TIER0`), aborting with
   `StopReason::PicReach` to retry with `pic = false` on `|k| >= 2 GiB` or non-canonical branches) and place directly as
   `TRANSLATION | PIC | TIER0` (`| GUARDED` when `ctlb_frame_ok`) with a split-PIC hot zone (`pic_pad = 8` in
   `Block::hot_body_for` and `cache::split`, placing `AND_PAGE` at `hot_body - 4` and `STORE_BASE` at `hot_body + 0`
