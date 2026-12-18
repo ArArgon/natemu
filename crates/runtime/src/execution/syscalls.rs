@@ -50,20 +50,20 @@ const RFLAGS_TF: u64 = 1 << 8;
 const RFLAGS_IF: u64 = 1 << 9;
 const RFLAGS_VM: u64 = 1 << 17;
 /// RFLAGS bits SYSRET loads from R11 (SDM Vol.2 SYSRET: RF, VM and the reserved bits 3, 5, 15, 22..63 cleared).
-const SYSRET_FLAGS: u64 = 0x3c_7fd7;
+pub(super) const SYSRET_FLAGS: u64 = 0x3c_7fd7;
 /// The fixed hidden attributes SYSCALL and SYSRET load (SDM Vol.2 SYSCALL, SYSRET; `Segment::attributes` encoding):
 /// execute/read accessed code, S, P, G and L (64-bit); read/write accessed data, S, P, B, G; DPL 0 or 3.
-const CS64: u16 = 0xa09b;
+pub(super) const CS64: u16 = 0xa09b;
 /// SYSRETL's: execute/read accessed code, S, P, G and D (32-bit).
 const CS32: u16 = 0xc09b;
-const SS_FLAT: u16 = 0xc093;
-const DPL3: u16 = 3 << 5;
+pub(super) const SS_FLAT: u16 = 0xc093;
+pub(super) const DPL3: u16 = 3 << 5;
 
 // Keep the table scan at compile time. Each MSR value is still read from the current vCPU.
 const fn slot(index: u32) -> usize {
     cpu::msr(index).unwrap()
 }
-fn flat(selector: u16, attributes: u16) -> Segment {
+pub(super) fn flat(selector: u16, attributes: u16) -> Segment {
     Segment {
         selector,
         attributes,

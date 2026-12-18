@@ -1359,7 +1359,9 @@ const FRAME_SYS_STEP1_KINDS: u128 = (1u128 << system::RDTSC)
     | (1u128 << system::RDPID)
     | (1u128 << system::CPUID)
     | (1u128 << system::XGETBV)
-    | (1u128 << system::NOP_RUN);
+    | (1u128 << system::NOP_RUN)
+    | (1u128 << system::SYSCALL)
+    | (1u128 << system::SYSRET);
 
 const FRAME_SYS_UNCOND_KINDS: u128 =
     FRAME_SYS_STEP1_KINDS | (1u128 << system::LDMXCSR) | (1u128 << system::VLDMXCSR);
@@ -1371,6 +1373,8 @@ const _: () = assert!(
         && system::CPUID < 128
         && system::XGETBV < 128
         && system::NOP_RUN < 128
+        && system::SYSCALL < 128
+        && system::SYSRET < 128
         && system::LDMXCSR < 128
         && system::VLDMXCSR < 128
 );
@@ -1534,6 +1538,21 @@ unsafe fn fallback_after_frame_commit(
     completed(s);
     unsafe { after_system(ran_id, generation, None) }
 }
+fn verw_gdt(cpu: &Cpu) -> (u64, u64) {
+    let g = cpu.gdtr;
+    let end = g.base.wrapping_add(g.limit);
+    if cpu.cpl == 0
+        && g.base & 7 == 0
+        && g.limit >= 8
+        && end >= g.base
+        && paging::canonical(g.base)
+        && paging::canonical(end)
+    {
+        (g.base, g.limit - 7)
+    } else {
+        (0, 0)
+    }
+}
 /// As in `bank`, only CPL-0 GS is authoritative in the frame (inline SWAPGS).
 /// Ignore stores through the guest-state alias to FS and user GS.
 fn frame_segment_base(cpu: &Cpu, segment: usize) -> u64 {
@@ -1674,7 +1693,7 @@ unsafe fn try_frame_sys(
         };
         let (b, step_pages) = cur;
         let i = cache::system_of(b);
-        if step_idx == 1 && sys_fast_kind(&i) {
+        if step_idx == 1 && !frame_sys_kind(&i) && sys_fast_kind(&i) {
             if ran_id.is_some() {
                 s.linker = s.linker.saturating_sub(1);
             }
@@ -1692,6 +1711,7 @@ unsafe fn try_frame_sys(
         }
         let mut cr8_old_tpr: Option<u64> = None;
         let mut recheck_context = false;
+        let mut next_rip_override: Option<u64> = None;
         match i.kind {
             system::RDTSC | system::RDTSCP => {
                 if s.cpu.cpl != 0 && s.cpu.cr4 & CR4_TSD != 0 {
@@ -1815,13 +1835,113 @@ unsafe fn try_frame_sys(
                     }
                 }
             }
+            system::SYSCALL => {
+                if compat || s.cpu.code_mode() != Some(CodeMode::Bits64) || s.cpu.efer & EFER_SCE == 0 {
+                    return decline;
+                }
+                let prev_cpl = s.cpu.cpl;
+                let (nzcv, pf, af) = unsafe {
+                    (
+                        (*frame_ptr).nzcv,
+                        (*frame_ptr).x[SRA[16] as usize],
+                        (*frame_ptr).x[SRA[17] as usize],
+                    )
+                };
+                let frame_df = unsafe { (FRAME_VA as *const u8).add(frame::DF as usize).read_volatile() };
+                let df = if frame::df(frame_df) { RFLAGS_DF } else { 0 };
+                let old_rflags = (guest_flags(s.cpu.rflags, nzcv, pf, af, true) & !(RFLAGS_DF | RFLAGS_RF)) | df;
+                let fmask = msr_get(const { cpu::msr(cpu::MSR_FMASK).unwrap() });
+                let new_rflags = (old_rflags & !fmask) | 2;
+                let lstar = msr_get(const { cpu::msr(cpu::MSR_LSTAR).unwrap() });
+                let selector = (msr_get(const { cpu::msr(cpu::MSR_STAR).unwrap() }) >> 32) as u16;
+                let (new_nzcv, new_pf, new_af) = native_flags(new_rflags);
+                unsafe {
+                    (*frame_ptr).x[SRA[1] as usize] = rip.wrapping_add(u64::from(i.length));
+                    (*frame_ptr).x[SRA[11] as usize] = old_rflags;
+                    (*frame_ptr).nzcv = new_nzcv;
+                    (*frame_ptr).x[SRA[16] as usize] = new_pf;
+                    (*frame_ptr).x[SRA[17] as usize] = new_af;
+                }
+                s.cpu.rflags = new_rflags;
+                s.cpu.seg[SREG_CS] = syscalls::flat(selector & 0xfffc, syscalls::CS64);
+                s.cpu.seg[SREG_SS] = syscalls::flat(selector.wrapping_add(8), syscalls::SS_FLAT);
+                s.cpu.cpl = 0;
+                let write8 = |at: u32, v: u8| unsafe { (FRAME_VA as *mut u8).add(at as usize).write_volatile(v) };
+                let write64 = |at: u32, v: u64| unsafe { (FRAME_VA as *mut u64).byte_add(at as usize).write_volatile(v) };
+                frame::flag_bytes(new_rflags, write8);
+                if prev_cpl != 0 {
+                    write64(frame::FS_BASE, s.cpu.seg[SREG_FS].base);
+                    write64(frame::GS_BASE, s.cpu.seg[SREG_GS].base);
+                    write64(
+                        frame::KERNEL_GS_BASE,
+                        msr_get(const { cpu::msr(cpu::MSR_KERNEL_GS_BASE).unwrap() }),
+                    );
+                    write64(frame::CR2, s.cpu.cr2);
+                    write8(frame::CR8, s.cpu.cr8 as u8);
+                    let (verw_base, verw_limit) = verw_gdt(&s.cpu);
+                    write64(frame::VERW_GDT_BASE, verw_base);
+                    write64(frame::VERW_GDT_LIMIT, verw_limit);
+                }
+                post_pending(s, true);
+                next_rip_override = Some(lstar);
+            }
+            system::SYSRET => {
+                if compat || i.size != 8 || s.cpu.efer & EFER_SCE == 0 || s.cpu.cpl != 0 {
+                    return decline;
+                }
+                let (next_rip, r11) = unsafe {
+                    (
+                        (*frame_ptr).x[SRA[1] as usize],
+                        (*frame_ptr).x[SRA[11] as usize],
+                    )
+                };
+                let new_rflags = (r11 & syscalls::SYSRET_FLAGS) | 2;
+                if !paging::canonical(next_rip)
+                    || new_rflags & RFLAGS_TF != 0
+                    || (new_rflags & RFLAGS_IF != 0 && events::held(s))
+                {
+                    return decline;
+                }
+                let read64 = |at: u32| unsafe { (FRAME_VA as *const u64).byte_add(at as usize).read_volatile() };
+                let write8 = |at: u32, v: u8| unsafe { (FRAME_VA as *mut u8).add(at as usize).write_volatile(v) };
+                let write64 = |at: u32, v: u64| unsafe { (FRAME_VA as *mut u64).byte_add(at as usize).write_volatile(v) };
+                // Bank live CPL-0 GS_BASE and KERNEL_GS_BASE before zeroing CPL-0 secrets.
+                s.cpu.seg[SREG_GS].base = read64(frame::GS_BASE);
+                msr_set(
+                    const { cpu::msr(cpu::MSR_KERNEL_GS_BASE).unwrap() },
+                    read64(frame::KERNEL_GS_BASE),
+                );
+                write64(frame::KERNEL_GS_BASE, 0);
+                write64(frame::CR2, 0);
+                write8(frame::CR8, 0);
+                write64(frame::VERW_GDT_BASE, 0);
+                write64(frame::VERW_GDT_LIMIT, 0);
+                let base = (msr_get(const { cpu::msr(cpu::MSR_STAR).unwrap() }) >> 48) as u16;
+                let (new_nzcv, new_pf, new_af) = native_flags(new_rflags);
+                unsafe {
+                    (*frame_ptr).nzcv = new_nzcv;
+                    (*frame_ptr).x[SRA[16] as usize] = new_pf;
+                    (*frame_ptr).x[SRA[17] as usize] = new_af;
+                }
+                s.cpu.rflags = new_rflags;
+                s.cpu.seg[SREG_SS] = syscalls::flat(base.wrapping_add(8) | 3, syscalls::SS_FLAT | syscalls::DPL3);
+                s.cpu.seg[SREG_CS] = syscalls::flat(base.wrapping_add(16) | 3, syscalls::CS64 | syscalls::DPL3);
+                s.cpu.cpl = 3;
+                x87::bind_integer(next_rip, s.cpu.cr3 & !(1 << 63));
+                frame::flag_bytes(new_rflags, write8);
+                post_pending(s, true);
+                next_rip_override = Some(next_rip);
+            }
             system::NOP_RUN => {}
             _ => unreachable!(),
         }
-        rip = rip.wrapping_add(u64::from(i.length));
-        if compat {
-            rip &= 0xffff_ffff;
-        }
+        rip = match next_rip_override {
+            Some(target_rip) => target_rip,
+            None => {
+                let next = rip.wrapping_add(u64::from(i.length));
+                if compat { next & 0xffff_ffff } else { next }
+            }
+        };
         s.systems += 1;
         s.l2_hits += 1;
         if step_idx == 0 && ran_id.is_some() {
@@ -1887,8 +2007,9 @@ unsafe fn try_frame_sys(
         };
         cur = next_pair;
     }
+    let target_context = s.cpu.code_context();
     unsafe { (*frame_ptr).x[0] = rip };
-    let Some((target, used_hits)) = (unsafe { resolve_fast_target(s, rip, context, generation) }) else {
+    let Some((target, used_hits)) = (unsafe { resolve_fast_target(s, rip, target_context, generation) }) else {
         return FrameSysResult::Fallback(rip);
     };
     if ran_id.is_some_and(|id| s.generation != generation || cache::block_by_id(id).flags & cache::DEAD != 0) {
@@ -2089,14 +2210,18 @@ unsafe fn sys_fast(frame_ptr: *mut NativeFrame, elr: u64) -> SysFastOutcome {
             FrameSysResult::Fallback(next_rip) => {
                 unsafe { fallback_after_frame_commit(frame_ptr, next_rip, Some(ran_id), generation) }
             }
-            FrameSysResult::Declined => return SysFastOutcome::SkipLinkFast,
+            FrameSysResult::Declined => {
+                if !sys_fast_kind(&i) {
+                    return SysFastOutcome::SkipLinkFast;
+                }
+            }
         }
     }
     if !sys_boundary_ok(s) {
         declined(s, rip, SysFastDecline::Boundary);
         return SysFastOutcome::SkipLinkFast;
     }
-    unsafe { sys_commit(s, frame, rip, i, Some(ran_id), Some(sys_pages)) };
+    unsafe { sys_commit(s, &*frame_ptr, rip, i, Some(ran_id), Some(sys_pages)) };
     SysFastOutcome::SkipLinkFast
 }
 /// [`sys_fast`] from the bank on.
@@ -2462,10 +2587,7 @@ unsafe fn miss_fast(frame_ptr: *mut NativeFrame) {
         crate::perf::leave(p);
         if let Some(b) = current {
             let i = cache::system_of(b);
-            if sys_fast_kind(&i) {
-                cache::control().guard_dead_stub = 0;
-                unsafe { sys_commit(s, frame, rip, i, None, None) };
-            } else if frame_sys_kind(&i) {
+            if frame_sys_kind(&i) {
                 match unsafe { try_frame_sys(frame_ptr, s, rip, b, 0, None, s.generation) } {
                     FrameSysResult::Enter(entry, ac) => {
                         cache::control().guard_dead_stub = 0;
@@ -2477,6 +2599,10 @@ unsafe fn miss_fast(frame_ptr: *mut NativeFrame) {
                     }
                     FrameSysResult::Declined => {}
                 }
+            }
+            if sys_fast_kind(&i) {
+                cache::control().guard_dead_stub = 0;
+                unsafe { sys_commit(s, &*frame_ptr, rip, i, None, None) };
             }
             return decline_fast(fast_decline::SYSTEM);
         }
@@ -2505,11 +2631,7 @@ unsafe fn miss_fast(frame_ptr: *mut NativeFrame) {
             if target.source_gpa[1] == u64::MAX {
                 cache::sys_current_note(rip, context, target, target_walked & cache::WALK_GLOBAL != 0, s.generation);
             }
-            if sys_fast_kind(&i) {
-                cache::control().guard_dead_stub = 0;
-                cache::control().page_hits += used_hits;
-                unsafe { sys_commit(s, frame, rip, i, None, None) };
-            } else {
+            if frame_sys_kind(&i) {
                 match unsafe { try_frame_sys(frame_ptr, s, rip, target, used_hits, None, s.generation) } {
                     FrameSysResult::Enter(entry, ac) => {
                         cache::control().guard_dead_stub = 0;
@@ -2521,6 +2643,11 @@ unsafe fn miss_fast(frame_ptr: *mut NativeFrame) {
                     }
                     FrameSysResult::Declined => {}
                 }
+            }
+            if sys_fast_kind(&i) {
+                cache::control().guard_dead_stub = 0;
+                cache::control().page_hits += used_hits;
+                unsafe { sys_commit(s, &*frame_ptr, rip, i, None, None) };
             }
         }
         cache::control().remapped = remapped;
@@ -5854,19 +5981,7 @@ unsafe fn try_enter(s: &mut State, target_id: Option<u32>) {
     // lies in one page at a canonical address (base 8-aligned, [base, base + limit] canonical without wrapping), else 0 and
     // 0, as at CPL > 0 (every inline VERW then exits to the resident's). Never read back: GDTR changes only in the resident
     // (LGDT), an entry follows.
-    let g = s.cpu.gdtr;
-    let end = g.base.wrapping_add(g.limit);
-    let (verw_base, verw_limit) = if s.cpu.cpl == 0
-        && g.base & 7 == 0
-        && g.limit >= 8
-        && end >= g.base
-        && paging::canonical(g.base)
-        && paging::canonical(end)
-    {
-        (g.base, g.limit - 7)
-    } else {
-        (0, 0)
-    };
+    let (verw_base, verw_limit) = verw_gdt(&s.cpu);
     write64(frame::VERW_GDT_BASE, verw_base);
     write64(frame::VERW_GDT_LIMIT, verw_limit);
     // Perf chunk 26: IA32_MISC_ENABLE's fast-string bit, which a bulk REP STOS tests (WRMSR is a transaction: an entry follows).
