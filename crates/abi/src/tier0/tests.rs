@@ -3307,3 +3307,80 @@ fn hot_body_end_and_cold_return_invariants() {
         }
     }
 }
+
+#[test]
+fn tier0_direct_pic_all_reloc_sites_and_pic_reach_fallback() {
+    use crate::execution::{ENTRY_OFFSET, LinkPoint, MAX_LINK_POINTS};
+    use crate::pic;
+
+    let base_rip = 0x7f12_3456_7040u64;
+    let base_page = base_rip & !0xfff;
+    let cfg_pic = EmitConfig { pic: true, ..EmitConfig::default() };
+    let mut code = [0u8; 4096];
+    let mut sites: [Site; MAX_SITES] = unsafe { core::mem::zeroed() };
+    let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
+
+    // 1. All 6 RIP-relative codegen forms within +-16 MiB:
+    //    - RIP-rel load (`mov rax, [rip + 0x200]`)
+    //    - LEA r64 `[rip + 0x2000]` (cross-page 3-word form)
+    //    - LEA r32 `[rip + 0x10]` (same-page 2-word form)
+    //    - Jcc rel32 to cross-page target (`+0x20000`, 3-word exit)
+    //    - CALL rel32 to same-page target (`+0x80`, 2-word return push + 2-word exit)
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&[0x48, 0x8b, 0x05, 0x00, 0x02, 0x00, 0x00]); // mov rax, [rip+0x200]
+    bytes.extend_from_slice(&[0x48, 0x8d, 0x0d, 0x00, 0x20, 0x00, 0x00]); // lea rcx, [rip+0x2000]
+    bytes.extend_from_slice(&[0x8d, 0x15, 0x10, 0x00, 0x00, 0x00]);       // lea edx, [rip+0x10]
+    bytes.extend_from_slice(&[0x48, 0x85, 0xc0]);                         // test rax, rax
+    bytes.extend_from_slice(&[0x0f, 0x84, 0x00, 0x00, 0x02, 0x00]);       // je +0x20000
+    bytes.extend_from_slice(&[0xe8, 0x80, 0x00, 0x00, 0x00]);             // call +0x80
+
+    let e = compile_block(base_rip, &bytes, &cfg_pic, &mut code, &mut sites, &mut links).unwrap();
+    assert!(e.pic);
+    assert!(!e.relocatable);
+    assert_eq!(e.relocs_len, 0);
+    let word = |o: u64| u32::from_le_bytes(code[o as usize..o as usize + 4].try_into().unwrap());
+    assert_eq!(word(0), pic::STORE_BASE);
+    assert!(e.hot_body_end >= ENTRY_OFFSET && e.hot_body_end < e.code_len);
+    assert_eq!(e.links_len, 2);
+    for lp in &links[..e.links_len] {
+        assert_eq!(lp.word, pic::load_base(0));
+        assert!(
+            pic::link_point(word, e.code_len, lp, base_page, false),
+            "invalid PIC link point {lp:?}"
+        );
+    }
+
+    // 2. Indirect CALL r/m64 (`call rbx`: ff d3) return push + dispatch_exit.
+    let e_icall = compile_block(base_rip, &[0xff, 0xd3], &cfg_pic, &mut code, &mut sites, &mut links).unwrap();
+    assert!(e_icall.pic);
+    assert_eq!(u32::from_le_bytes(code[0..4].try_into().unwrap()), pic::STORE_BASE);
+    assert_ne!(e_icall.dispatch_exit, 0);
+
+    // 3. |k| >= 16 MiB (`pic::REACH`) triggers StopReason::PicReach (not BufferTooSmall).
+    //    `jmp +0x0100_0000` (e9 00 00 00 01)
+    let err_reach = compile_block(base_rip, &[0xe9, 0x00, 0x00, 0x00, 0x01], &cfg_pic, &mut code, &mut sites, &mut links)
+        .unwrap_err();
+    assert_eq!(err_reach.reason, StopReason::PicReach);
+    //    `mov rax, [rip + 0x0100_0000]`
+    let err_ea = compile_block(base_rip, &[0x48, 0x8b, 0x05, 0x00, 0x00, 0x00, 0x01], &cfg_pic, &mut code, &mut sites, &mut links)
+        .unwrap_err();
+    assert_eq!(err_ea.reason, StopReason::PicReach);
+
+    // 4. Non-canonical branch targets at Jcc, JMP, and CALL rel32 must abort PIC with StopReason::PicReach
+    //    (never baking a ColdStub::Guard into a shared PIC block).
+    let near_hole = 0x0000_7fff_ffff_f000u64;
+    for &(name, insn) in &[
+        ("jcc_noncanon", &[0x0f, 0x84, 0x00, 0x20, 0x00, 0x00][..]),
+        ("jmp_noncanon", &[0xe9, 0x00, 0x20, 0x00, 0x00][..]),
+        ("call_noncanon", &[0xe8, 0x00, 0x20, 0x00, 0x00][..]),
+    ] {
+        let err = compile_block(near_hole, insn, &cfg_pic, &mut code, &mut sites, &mut links)
+            .expect_err(name);
+        assert_eq!(err.reason, StopReason::PicReach, "{name}");
+        // Retrying with pic = false succeeds cleanly.
+        let abs = compile_block(near_hole, insn, &EmitConfig::default(), &mut code, &mut sites, &mut links)
+            .expect(name);
+        assert!(!abs.pic);
+        assert!(!abs.relocatable);
+    }
+}

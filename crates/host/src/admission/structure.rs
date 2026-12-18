@@ -8292,12 +8292,52 @@ mod tests {
                 .expect("literal dispatch exit sequence");
             assert!(branch_at >= move_start + 8, "expected multi-word movz+movk literal load for 0x10_2xxx");
 
-            // 13. Forged literal target (`movz w0, #0xdead` -> unproven target RIP).
+            // 13. Forged literal target (`movz w0, #0xdead`):
+            //   (a) tampering movz alone is caught in Verifier::new (mismatch with RELOC_GUEST_RIP_MOVE);
+            //   (b) tampering both movz and RELOC_GUEST_RIP_MOVE.value is caught in verify_region_literal_exit;
+            //   (c) stripping RELOC_GUEST_RIP_MOVE on the cold literal exit is caught in computed_exits().
             {
                 let mut m = obj6.clone();
                 let bad_movz = (read_w(&obj6, move_start) & !0x001f_ffe0) | (0xdead << 5);
                 m[c6 + move_start as usize..][..4].copy_from_slice(&bad_movz.to_le_bytes());
-                admit_both_refuse(&m, base, &p, "neither the block end nor its branch target", "forged_literal_dispatch");
+                admit_both_refuse(
+                    &m,
+                    base,
+                    &p,
+                    "is not the instruction's RIP-relative address",
+                    "forged_literal_dispatch_movz_only",
+                );
+                let rel_idx = (0..h6.relocs_count as usize)
+                    .find(|&i| {
+                        let r: object::Reloc = super::super::record(&obj6, h6.relocs_offset as usize + i * size_of::<object::Reloc>());
+                        r.kind == object::RELOC_GUEST_RIP_MOVE && r.offset == move_start && r.register == 0
+                    })
+                    .expect("cold literal exit must carry RELOC_GUEST_RIP_MOVE");
+                let r_off = h6.relocs_offset as usize + rel_idx * size_of::<object::Reloc>();
+                let orig_r: object::Reloc = super::super::record(&obj6, r_off);
+                let forged_val = (orig_r.value & !0xffff) | 0xdead;
+                m[r_off + 8..r_off + 16].copy_from_slice(&forged_val.to_le_bytes());
+                admit_both_refuse(
+                    &m,
+                    base,
+                    &p,
+                    "neither the block end nor its branch target",
+                    "forged_literal_dispatch",
+                );
+                // (c) Removing the relocation from the cold literal exit must be rejected.
+                let mut m_norel = obj6.clone();
+                let new_relocs = (h6.relocs_count - 1).to_le_bytes();
+                let tail_start = r_off + size_of::<object::Reloc>();
+                let tail_end = h6.relocs_offset as usize + h6.relocs_count as usize * size_of::<object::Reloc>();
+                m_norel.copy_within(tail_start..tail_end, r_off);
+                m_norel[std::mem::offset_of!(Header, relocs_count)..][..4].copy_from_slice(&new_relocs);
+                admit_both_refuse(
+                    &m_norel,
+                    base,
+                    &p,
+                    "lacks matching RELOC_GUEST_RIP_MOVE",
+                    "unrelocated_literal_dispatch",
+                );
             }
 
             // 14. Forward branch jumping into `(move_start, branch_at]` (`movk` at `move_start + 4` and `b disp` at `branch_at`).
@@ -8341,8 +8381,14 @@ mod tests {
                     .collect();
                 assert!(all_lit_branches.len() >= 2, "expected >= 2 literal dispatch exits");
                 let (b0, ms0) = all_lit_branches[0];
-                let (b1, _) = all_lit_branches[1];
+                let (b1, ms1) = all_lit_branches[1];
                 assert!(b1 > b0);
+                let rel1 = (0..h6.relocs_count as usize)
+                    .find(|&i| {
+                        let r: object::Reloc = super::super::record(&obj6, h6.relocs_offset as usize + i * size_of::<object::Reloc>());
+                        r.kind == object::RELOC_GUEST_RIP_MOVE && r.offset == ms1 && r.register == 0
+                    })
+                    .expect("reloc for second literal dispatch exit");
                 for (label, target_off) in [
                     ("bwd_branch_into_movk", ms0 + 4),
                     ("bwd_branch_into_b_dispatch", b0),
@@ -8350,7 +8396,16 @@ mod tests {
                     let delta = (i64::from(target_off) - i64::from(b1)) / 4;
                     let b_back = 0x1400_0000u32 | ((delta as u32) & 0x03ff_ffff);
                     let mut m = obj6.clone();
+                    for o in (ms1..b1).step_by(4) {
+                        m[c6 + o as usize..][..4].copy_from_slice(&natemu_abi::execution::NOP.to_le_bytes());
+                    }
                     m[c6 + b1 as usize..][..4].copy_from_slice(&b_back.to_le_bytes());
+                    let r_off = h6.relocs_offset as usize + rel1 * size_of::<object::Reloc>();
+                    let tail_start = r_off + size_of::<object::Reloc>();
+                    let tail_end = h6.relocs_offset as usize + h6.relocs_count as usize * size_of::<object::Reloc>();
+                    m.copy_within(tail_start..tail_end, r_off);
+                    m[std::mem::offset_of!(Header, relocs_count)..][..4]
+                        .copy_from_slice(&(h6.relocs_count - 1).to_le_bytes());
                     admit_both_refuse(&m, base, &p, "interior of literal dispatch exit", label);
                 }
             }
@@ -8528,6 +8583,12 @@ mod tests {
                     .expect("svc #LINK for lp0");
                 assert!(svc0 >= lp0.offset + 8, "expected multi-word movz+movk LinkPoint");
                 assert!(branch_at > svc0, "expected a branch strictly after svc0");
+                let rel0 = (0..h6.relocs_count as usize)
+                    .find(|&i| {
+                        let r: object::Reloc = super::super::record(&obj6, h6.relocs_offset as usize + i * size_of::<object::Reloc>());
+                        r.kind == object::RELOC_GUEST_RIP_MOVE && r.offset == move_start && r.register == 0
+                    })
+                    .expect("reloc for literal dispatch exit");
                 for (label, target_off) in [
                     ("bwd_branch_into_linkpoint_movk", lp0.offset + 4),
                     ("bwd_branch_into_linkpoint_svc", svc0),
@@ -8535,7 +8596,16 @@ mod tests {
                     let delta = (i64::from(target_off) - i64::from(branch_at)) / 4;
                     let b_back = 0x1400_0000u32 | ((delta as u32) & 0x03ff_ffff);
                     let mut m = obj6.clone();
+                    for o in (move_start..branch_at).step_by(4) {
+                        m[c6 + o as usize..][..4].copy_from_slice(&natemu_abi::execution::NOP.to_le_bytes());
+                    }
                     m[c6 + branch_at as usize..][..4].copy_from_slice(&b_back.to_le_bytes());
+                    let r_off = h6.relocs_offset as usize + rel0 * size_of::<object::Reloc>();
+                    let tail_start = r_off + size_of::<object::Reloc>();
+                    let tail_end = h6.relocs_offset as usize + h6.relocs_count as usize * size_of::<object::Reloc>();
+                    m.copy_within(tail_start..tail_end, r_off);
+                    m[std::mem::offset_of!(Header, relocs_count)..][..4]
+                        .copy_from_slice(&(h6.relocs_count - 1).to_le_bytes());
                     admit_both_refuse(&m, base, &p, "not exactly a link point", label);
                 }
             }

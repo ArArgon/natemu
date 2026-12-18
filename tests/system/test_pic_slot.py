@@ -22,12 +22,28 @@ class SlotWriters(unittest.TestCase):
     def test_store_base_only_from_the_rewrite(self):
         code = lambda f: '\n'.join(l for l in f.read_text().splitlines() if not l.strip().startswith('//'))
         users = {f.relative_to(ROOT).as_posix() for f in (ROOT / 'crates').rglob('*.rs') if 'STORE_BASE' in code(f)}
-        self.assertEqual(users, {'crates/abi/src/pic.rs'})
+        self.assertEqual(
+            users,
+            {
+                'crates/abi/src/pic.rs',
+                'crates/abi/src/tier0/emit.rs',
+                'crates/abi/src/tier0/tests.rs',
+                'crates/runtime/src/cache.rs',
+            },
+        )
         pic = code(ROOT / 'crates/abi/src/pic.rs')
         body = pic[:pic.index('#[cfg(test)]')]
         uses = [m.start() for m in re.finditer(r'STORE_BASE', body)]
         fns = {re.findall(r'\npub (?:const )?fn (\w+)|\npub const (\w+)', body[:u + 10])[-1] for u in uses}
         self.assertEqual({''.join(f) for f in fns}, {'STORE_BASE', 'rewrite', 'proved'})
+        emit_rs = code(ROOT / 'crates/abi/src/tier0/emit.rs')
+        emit_uses = [m.start() for m in re.finditer(r'STORE_BASE', emit_rs)]
+        emit_fns = {re.findall(r'\n    fn (\w+)', emit_rs[:u])[-1] for u in emit_uses}
+        self.assertEqual(emit_fns, {'emit_all'})
+        cache_rs = code(ROOT / 'crates/runtime/src/cache.rs')
+        cache_uses = [m.start() for m in re.finditer(r'STORE_BASE', cache_rs)]
+        cache_fns = {re.findall(r'\n(?:pub )?fn (\w+)', cache_rs[:u])[-1] for u in cache_uses}
+        self.assertEqual(cache_fns, {'split'})
 
 
 if __name__ == '__main__':

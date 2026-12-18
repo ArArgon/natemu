@@ -5552,12 +5552,18 @@ fn direct_limits_held(
             limited_block(effective_code)
         }
     } else {
-        if source_pic {
-            any_limit()
-        } else if form == Form::GuardedPic {
-            limited(to, target.guest_bytes)
-        } else {
-            limited_block(target)
+        match form {
+            Form::GuardedPic if source_pic => any_limit(),
+            Form::GuardedPic => {
+                let (first, last) = crate::cache_s1::span_of(
+                    to,
+                    target.guest_bytes,
+                    target.span_lo,
+                    target.flags & REGION != 0,
+                );
+                limited_span(first, last)
+            }
+            _ => limited_block(target),
         }
     }
 }

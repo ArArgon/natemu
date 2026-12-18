@@ -10012,4 +10012,79 @@ mod tests {
         assert!(!detached_slot_matches(&base_owner, &Block { guest_bytes: 0, ..base_dest }, target, 0, BLOCK_READY, true));
         assert!(!detached_slot_matches(&Block { rip: 0x1ff8, ..base_owner }, &Block { rip: 0x1ff8, ..base_dest }, target, 0, BLOCK_READY, true));
     }
+
+    #[test]
+    fn safe_32bit_window_bounds() {
+        use super::safe_32bit_window;
+        assert!(!safe_32bit_window(0));
+        assert!(!safe_32bit_window(0x40_1000));
+        assert!(!safe_32bit_window((1u64 << 31) - 0x1000));
+        assert!(safe_32bit_window(1u64 << 31));
+        assert!(safe_32bit_window(0x7f12_3456_7000));
+        assert!(!safe_32bit_window((1u64 << 47) - (1u64 << 31)));
+        assert!(!safe_32bit_window(0xffff_8000_0000_0000));
+        assert!(safe_32bit_window(0xffff_8000_8000_0000));
+        assert!(safe_32bit_window(0xffff_ffff_7ffe_0000));
+        assert!(!safe_32bit_window(0xffff_ffff_ffff_f000));
+    }
+
+    #[test]
+    fn split_pic_block_layout_and_guard_target() {
+        use super::cache::{BLOCK_READY, Block, GUARDED, PIC, TIER0, TRANSLATION};
+        let mut b = Block {
+            rip: 0x7f00_0000_1020,
+            context: 3,
+            source_gpa: [0x10_0000, u64::MAX],
+            code: 0x4000,
+            code_size: 0x80,
+            sites_count: 0,
+            guest_bytes: 16,
+            owner: 0,
+            flags: TIER0 | TRANSLATION | PIC | GUARDED,
+            dispatch_exit: 0,
+            rep_exits: 0,
+            links: [
+                super::LinkPoint { offset: 0x20, word: crate::pic::load_base(0), target: 0x7f00_0000_1030 },
+                super::LinkPoint { offset: 0x40, word: crate::pic::load_base(0), target: 0x7f00_0000_1050 },
+                super::LinkPoint::NONE,
+                super::LinkPoint::NONE,
+            ],
+            shared: 0,
+            hot: 0x100,
+            hot_size: 0x20,
+            hot_body: 0,
+            patch: [0; super::MAX_LINK_POINTS],
+            state: BLOCK_READY,
+            page_generations: [7, 0],
+            spec: 0,
+            span_lo: 0,
+            region_stops: 0,
+            stamp: 0,
+            adopters: 0,
+            _pad_adopters: 0,
+        };
+        // With 1 exit after hot_size (offset 0x40 > 0x20): trampoline at hot+4 = 0x104,
+        // base = 0x100 + 4 + 8 = 0x10c, (0x10c + 4) & 7 == 0 -> hot_body = 0x10c.
+        let hb = b.hot_body_for();
+        assert_eq!(hb, 0x10c);
+        assert_eq!((hb + super::ENTRY_OFFSET) & 7, 0);
+        assert!(hb - 4 >= b.hot + 4);
+        b.hot_body = hb;
+        assert_eq!(b.full_entry_at(0), u64::from(hb - 4));
+        assert_eq!(b.store_base_at(0), u64::from(hb));
+        assert_eq!(b.entry_at(0), u64::from(hb + super::ENTRY_OFFSET));
+        // Guard stub cbz x1 at word 11 must target `hot_body - 4`.
+        let stub = b.guard_stub(0x1_0000_0000);
+        let at = u64::from(b.code) - u64::from(b.guard_lead());
+        let cbz = stub[11];
+        assert_eq!(cbz & 0xff00_001f, 0xb400_0001);
+        let imm19 = ((((cbz >> 5) & 0x7_ffff) as i32) << 13) >> 13;
+        let target = ((at + 44) as i64 + i64::from(imm19) * 4) as u64;
+        assert_eq!(target, u64::from(hb - 4));
+        // With 0 exits after hot_size: base = 0x108, (0x108 + 4) & 7 == 4 -> hot_body = 0x10c (NOP at 0x104).
+        b.links[1] = super::LinkPoint::NONE;
+        let hb0 = b.hot_body_for();
+        assert_eq!(hb0, 0x10c);
+        assert_eq!(hb0 - 8, b.hot + 4);
+    }
 }

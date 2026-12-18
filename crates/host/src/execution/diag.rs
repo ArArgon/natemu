@@ -710,4 +710,82 @@ mod tests {
         assert_eq!(t_rip, 0xffff_ffff_ffff_f010);
         assert!(t_note.starts_with("exact") && t_note.contains("tail region"), "{t_note}");
     }
+
+    #[test]
+    fn locate_split_pic_prologue_does_not_underflow_or_match_sites() {
+        let store = cache::store::Layout::new(4, 2 << 20);
+        let ram_bytes = 2 << 20;
+        let store_offset = exec::BACKING_BYTES;
+        let ram_offset = store_offset + store.backing_bytes() as usize;
+        let memory = Memory::with_size(ram_offset + ram_bytes).unwrap();
+        let ram = unsafe { GuestRam::new(0, ram_bytes as u64, memory.0 as u64 + ram_offset as u64) };
+        let area = Area {
+            memory: &memory,
+            vcpu: 0,
+            vcpus: 1,
+            epoch: 0,
+            base: 0,
+            ram,
+            store,
+            store_offset,
+            debug: crate::debug::Settings::defaults(),
+        };
+        area.write_record(exec::FRAME_OFFSET + exec::frame::PAGE_BASE as usize, 0x7f12_3456_7000u64);
+        let hdr_off = store_offset + store.lookup_at() as usize;
+        let mut hdr: cache::store::Header = unsafe { std::mem::zeroed() };
+        hdr.regions = store.regions;
+        hdr.guest_pages = store.guest_pages;
+        hdr.epoch = 3;
+        hdr.code_limit = store.code_bytes();
+        hdr.record_limit = store.records_bytes();
+        memory.write_record(hdr_off, hdr);
+
+        let rec_off = cache::FIRST_RECORD_OFFSET;
+        let id = (rec_off >> 4) as u32;
+        let mut b: cache::Block = unsafe { std::mem::zeroed() };
+        b.rip = 0x7f00_0000_1040;
+        b.context = 3;
+        b.source_gpa = [0x20_0000, u64::MAX];
+        b.code = cache::REGION_HEAD as u32 + 0x2000;
+        b.code_size = 0x60;
+        b.sites_count = 2;
+        b.guest_bytes = 16;
+        b.owner = 0;
+        b.flags = cache::TIER0 | cache::TRANSLATION | cache::PIC | cache::GUARDED;
+        b.links[0] = exec::LinkPoint { offset: 0x18, word: natemu_abi::pic::load_base(0), target: 0x7f00_0000_1050 };
+        b.hot = cache::REGION_HEAD as u32 + 0x100;
+        b.hot_size = 0x18;
+        b.hot_body = b.hot_body_for();
+        b.state = cache::BLOCK_READY;
+        b.page_generations = [1, 0];
+
+        let rec_mem = store_offset + store.records_at() as usize + rec_off as usize;
+        memory.write_record(rec_mem, b);
+        let mut s_inline: Site = unsafe { std::mem::zeroed() };
+        (s_inline.insn_native_offset, s_inline.native_offset, s_inline.guest_offset, s_inline.kind) = (0x8, 0xc, 4, 0);
+        let mut s_stub: Site = unsafe { std::mem::zeroed() };
+        (s_stub.insn_native_offset, s_stub.native_offset, s_stub.guest_offset, s_stub.kind) =
+            (0x8, 0x40, 4, natemu_abi::code_object::kind::SPLIT);
+        memory.write_record(rec_mem + size_of::<cache::Block>(), s_inline);
+        memory.write_record(rec_mem + size_of::<cache::Block>() + size_of::<Site>(), s_stub);
+
+        let ct_off = store_offset + store.records_at() as usize + store.chunks_offset() as usize;
+        memory.write_record(ct_off + std::mem::offset_of!(cache::store::ChunkTable, epoch), 3u64);
+        memory.write_record(ct_off + std::mem::offset_of!(cache::store::ChunkTable, owner), 0u32);
+        memory.write_record(ct_off + std::mem::offset_of!(cache::store::ChunkTable, count), 1u32);
+        memory.write_record(ct_off + std::mem::offset_of!(cache::store::ChunkTable, records), id);
+
+        // PC at hot_body - 4 (AND_PAGE) wraps native to u64::MAX - 3: must not panic and must not match inline/stub sites.
+        let pc_and = cache::store::CODE_VA + b.hot_body() - 4;
+        let (rip_and, note_and) = locate(area, pc_and, None).unwrap();
+        assert_eq!(rip_and, 0x7f12_3456_7040);
+        assert!(note_and.contains("before block entry"), "{note_and}");
+        assert!(!note_and.contains("check stub") && !note_and.contains("before its memory access"), "{note_and}");
+
+        // PC at hot_body + 0 (STORE_BASE): native = 0 < inline site (0x8), does not match sites.
+        let pc_str = cache::store::CODE_VA + b.hot_body();
+        let (rip_str, note_str) = locate(area, pc_str, None).unwrap();
+        assert_eq!(rip_str, 0x7f12_3456_7040);
+        assert!(!note_str.contains("check stub"), "{note_str}");
+    }
 }

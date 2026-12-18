@@ -302,8 +302,15 @@ round trip, FEX IR/register allocation, and host admission for covered 64-bit bl
   far-forwarding stub). `EmittedBlock::hot_body_end` gives the exact hot/cold split point so unslotted Tier-0 blocks
   split in `cache::place_tier0` and `cache::copy` (`cache::split` re-points cold `kind::SPLIT` stub returns to
   `hot_at()`, restored by `admitted_tier0_return()` in `unlinked_word`/`share`/`copy`; `SLOTTED` blocks keep
-  `hot_size = 0`), publishing via `publish_and_prelink` into the normal shared L2, with `RELOC_MOVE` relocations so
-  `cache::share` PIC sharing applies automatically. Tier-0 blocks share the exact same lifetime as `fexc` blocks
+  `hot_size = 0`). Eligible 64-bit user unslotted Tier-0 blocks (`EmitConfig::pic = true`, non-global,
+  `pic::reaches`, `REUSE_ON`, unfenced) emit `fexc`-PIC-ABI-identical code directly in one pass (`pic::STORE_BASE`
+  at `+0`, `pic::form` 2–3 word RIP moves at all 6 `load_rip_reloc` sites, aborting with `StopReason::PicReach` to
+  retry with `pic = false` on `|k| >= 16 MiB` or non-canonical branches) and place directly as
+  `TRANSLATION | PIC | TIER0` (`| GUARDED` when `ctlb_frame_ok`) with a split-PIC hot zone (`pic_pad = 8` in
+  `Block::hot_body_for` and `cache::split`, placing `AND_PAGE` at `hot_body - 4` and `STORE_BASE` at `hot_body + 0`
+  so `guard_words_pic` and `full_entry_at` enter the hot copy directly; `low_cr3()` L1 fills bypass `guard_words_pic`
+  straight to `full_entry_at`). Non-PIC Tier-0 blocks keep `RELOC_MOVE` relocations so lazy `cache::share` applies
+  automatically. Tier-0 blocks share the exact same lifetime as `fexc` blocks
   (R4 page-gen kill, R5 whole-store flush). `Block::flags` bit `TIER0` (`1 << 26`) is diagnostic only.
 - **Counters (`Tier0Stats`, `k1.tier0`):** per-vCPU compilation, refusal, size, stage-tick (`mark`/`decode`/`emit`/`icache`/
   `publish`), and 512-bucket `stop_index` counters on the slow compile path, omitted from `k1` JSON when all zero.
@@ -423,34 +430,45 @@ unslotted `"hot-page"`; enabled modes require `debug.translation.tier0 = true`).
 double-turnover. All fast paths (`shared_fast`, `miss_fast`, `guard_miss_fast`, `link_fast`, `sys_fast`) remain
 untouched when `multiblock = false`.
 
-- **ABI (since `MODE = 68`, `NFXOBJ` v6):** `code_object::Header` (128 B unchanged) adds `SETTING_REGION = 16`,
+- **ABI (`MODE = 69`, `NFXOBJ` v6):** `code_object::Header` (128 B unchanged) adds `SETTING_REGION = 16`,
   `stops_offset: u32`, `stops_count: u32`, and `span_lo: u16` (lowest covered guest page offset,
   `guest_bytes == span_hi - span_lo`), naming a sorted table of 8-byte `RegionStop { native_offset, guest_offset }`
-  records. `cache::Block` (size and 16 B alignment unchanged) adds `Block::REGION = 1 << 29` (`RELOCATABLE = 0`
-  mandatory), reuses `_pad_spec` as `(span_lo: u16, region_stops: u16)`, and stores `[RegionStop]` in `extra`
-  immediately after `Site[]` (mutually exclusive with `Reloc[]`).
+  records. `cache::Block` (size and 16 B alignment unchanged) adds `Block::REGION = 1 << 29`, reuses `_pad_spec` as
+  `(span_lo: u16, region_stops: u16)`, and lays out trailing record metadata contiguously as
+  `[Site[]][RegionStop[] (if REGION)][u32 Reloc[] (if RELOCATABLE)]` so relocatable and direct-PIC regions carry both
+  stops and guest-RIP relocations.
 - **Qualification & single turnover (`HOT_PAGE_STATE_REGION = 5`):** reuses `HOT_PAGE_STATE_TURNOVER_PENDING` with no
   extra pending state. `TIER0` samples advance `Cold -> Warm (K_warm = 12) -> TurnoverPending (K_hot = 20, fallback at
   K_hot + F)` and commit `Claimed -> HOT_PAGE_STATE_REGION` directly on the single page turnover. Non-`TIER0`,
   non-`REGION` `fexc` samples count in both `Cold` and `Warm` (covering pure-`fexc` FP/SIMD pages and mixed
   `TIER0`/`fexc` pages) toward `K_region = 20 -> TurnoverPending` (fallback at `K_region + F`), also committing
   `Claimed -> HOT_PAGE_STATE_REGION`. Once in `HOT_PAGE_STATE_REGION`, neither `TIER0` nor `fexc` samples re-trigger
-  turnover (even if a cold entry falls back to single-block `fexc`). `page_prefers_region(gpa0, gen)` is active in
-  `HOT_PAGE_STATE_REGION` (and `Claimed` during publish-before-bump), while `page_prefers_fexc` remains active across
+  turnover (even if a cold entry falls back to single-block `fexc`). `HotPageRegionMode::{None, Claimed, Active}`
+  distinguishes the in-flight turnover / publish-before-bump window (`Claimed`) from post-bump `Active`
+  (`HOT_PAGE_STATE_REGION && current_gen == expected_gen`), while `page_prefers_fexc` remains active across
   `{Warm, TurnoverPending, Claimed, Promoted, Region}`.
-- **Template bypass & direct host RAM snapshot:** when `page_prefers_region(s.fetch[0], fetch_gen[0])` is true,
-  `reused()` skips `template_filtered`, `try_tier0`, and `pooled`, and `shared_fast()` declines so single-block `fexc`
-  templates never suppress region compilation. On a 64-bit non-step `REQUEST_TRANSLATE` miss on a region-preferred page,
-  the resident sets the 1-word `State::region_request = 1` (keeping `STAGING_VA` host-to-resident write-only, with no
-  4 KiB guest memcpy); the host reads the 4 KiB page directly from `Area::ram` at `s.fetch[0]` and falls back cleanly to
-  ordinary single-block `fexc` on compiler decline, spill, or unexpected release admission refusal.
-- **Variant C (+ SSE/AVX) CFG compiler (`tools/fexc/fexc.cpp` `DiscoverRegion` & FEX `5f7ee31`):** discovers
+- **Unified ASLR sharing (`HotPageRegionMode`, direct-to-PIC regions & host `RegionAnswers`):** in `Claimed`,
+  `shared_fast()` declines and `reused()` skips straight to `REQUEST_TRANSLATE`; in `Active`, `PAGE_GENS` has already
+  bumped so any `gens_live` non-`TIER0` `TRANSLATION` is post-turnover (either a `TRANSLATION | PIC | REGION` or a
+  declined-fallback `TRANSLATION | PIC` single-block `fexc`), allowing `shared_fast()` and `reused()` to serve it via
+  `template_filtered(..., allow_tier0 = false)` with zero host exits (skipping `try_tier0` and `pooled` on miss). On a
+  64-bit non-step `REQUEST_TRANSLATE` miss on a region-preferred page, the resident sets `State::region_request = 1`;
+  the host reads the 4 KiB page directly from `Area::ram` at `s.fetch[0]`, checks `Answers`'s sharded `RegionAnswers`
+  cache (keyed by `(half, page_off, inline_flags, sha256(page[0..4096]))` with full `(read, [u64; GATING])` matching;
+  admitted entries share `AnswerAllowance` and relocate via `relocation::object`/`relocation::kept`, while declined
+  entries live in a standalone 65,536-entry ring), and sets
+  `state.relocatable = u64::from(cuts.is_empty() && safe_32bit_window(rip & !0xfff))`. Eligible relocatable regions place
+  directly as `TRANSLATION | PIC | REGION` (`| GUARDED` when `ctlb_frame_ok`) inside `cache::place`, allowing dead
+  `GUARDED | PIC | TIER0` stubs to forward directly (`NOP -> b`) to the new `GUARDED | PIC | REGION` stub; `guest_rip_at`
+  and `try_step_region_entry_shadow` recover exact alias RIPs via `cache::running_rip(b)`.
+- **Variant C (+ SSE/AVX) CFG compiler (`tools/fexc/fexc.cpp` `DiscoverRegion` & FEX `e70ae26`):** discovers
   single-page `[0, 4096)` CFGs (both reducible and irreducible multi-entry loops) within budgets of `<= 16` blocks and
   `<= 128` instructions, requiring at least one closed loop or internal taken edge plus join. `MAX_LINK_POINTS = 4` is
   preserved unchanged by ranking the hottest 4 external literal exits into `svc #LINK` slots (in-cycle non-cut
   fallthrough/taken -> non-cycle non-cut by BFS hop -> `CALL` -> cut; `CALL` exits never merge) and routing any `>4`
-  colder external literal exits through `FexcSharedDispatchLabel` (`LoadConstant` + `FexcDispatchExit()`, 0 relocs,
-  0 link slots; `fexc_region_limit_links`). Admits integer, plain non-`LOCK` memory RMWs, `CALL [mem]`/`PUSH [mem]`/
+  colder external literal exits through `FexcSharedDispatchLabel` (`InsertGuestRIPMove(TMP1, NewRIP)` +
+  `FexcDispatchExit()`, carrying `RELOC_GUEST_RIP_MOVE` verified by admission `computed_exits()`, 0 link slots;
+  `fexc_region_limit_links`). Admits integer, plain non-`LOCK` memory RMWs, `CALL [mem]`/`PUSH [mem]`/
   `POP [mem]`, and standard SSE/SSE2/SSSE3/SSE4/AVX/AVX2/FMA/`VMASKMOV*` scalar/vector ops (cutting `x87`, `MMX`,
   `mmreg`, gathers, `XSAVE`/`XRSTOR`, `LOCK`/memory `XCHG`/`CMPXCHG`/`XADD`, `REP`/strings, helper `DIV`/`IDIV`,
   `SYSTEM`, CPL-0 inline self-exits, `CALL +0` fallthrough, non-root `EVEX`/`decoder_error` as external exits while
@@ -468,7 +486,7 @@ untouched when `multiblock = false`.
   iterated to fixed point across the CFG.
 - **Mandatory release admission & debug `iced-x86` cross-check (`crates/host/src/admission.rs`, `structure.rs`):**
   `verify_region()` runs unconditionally in release builds (independent of `--code-shape`) and enforces:
-  `0 <= span_lo <= (rip & 4095) < hi <= 4096`, `guest_bytes == hi - span_lo`, `spill_bytes == 0`, `RELOCATABLE == 0`,
+  `0 <= span_lo <= (rip & 4095) < hi <= 4096`, `guest_bytes == hi - span_lo`, `spill_bytes == 0`, matching `RELOC_GUEST_RIP_MOVE` on every `ComputedExit::Literal`,
   `stops_count > 0`; `RegionStop` exclusion from `+0`/`+4`/exits/`svc`/`dispatch`/stubs/FMA/interior sealed moves and
   access-site instructions; `ComputedExit::Literal` verification (0..=3 `movk` walkback, `move_sequence`, empty
   `branches_into(move_start, src)`, `stop_forbidden` on `move_start..=branch_at`, skipping `GUARD` for literals);

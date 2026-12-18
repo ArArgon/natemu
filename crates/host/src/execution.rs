@@ -4692,12 +4692,27 @@ pub struct Answers {
 }
 const REGION_DECLINED_CAP: usize = 1 << 16;
 const REGION_DECLINED_SHARD_CAP: usize = REGION_DECLINED_CAP / SHARDS;
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RegionKey {
     half: u8,
     inline_flags: u8,
     page_off: u16,
     page_sha256: [u8; 32],
+}
+impl std::hash::Hash for RegionKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let meta = u64::from(self.half)
+            | (u64::from(self.inline_flags) << 8)
+            | (u64::from(self.page_off) << 16);
+        let w0 = u64::from_le_bytes(self.page_sha256[0..8].try_into().unwrap()) ^ meta;
+        let w1 = u64::from_le_bytes(self.page_sha256[8..16].try_into().unwrap()) ^ meta.rotate_left(17);
+        let w2 = u64::from_le_bytes(self.page_sha256[16..24].try_into().unwrap());
+        let w3 = u64::from_le_bytes(self.page_sha256[24..32].try_into().unwrap());
+        state.write_u64(w0);
+        state.write_u64(w1);
+        state.write_u64(w2);
+        state.write_u64(w3);
+    }
 }
 struct RegionAdmittedEntry {
     rip: u64,
@@ -6895,6 +6910,7 @@ impl Compiler {
                             a
                         }
                     };
+                    #[cfg_attr(not(feature = "testing"), allow(unused_mut))]
                     if let Ok(mut block) = admitted {
                         self.region_cache_hits += 1;
                         if entry.rip != rip {
@@ -6992,6 +7008,7 @@ impl Compiler {
         });
         self.charge(crate::perf::ADMIT, t);
         match admitted {
+            #[cfg_attr(not(feature = "testing"), allow(unused_mut))]
             Ok(mut block) => {
                 if let Some(key) = cache_key {
                     let form = admission::Admitted {
@@ -18797,5 +18814,175 @@ mod tests {
             );
             assert!(!patched_again);
         }
+    }
+
+    #[test]
+    fn region_answers_positive_negative_gating_and_full_page_isolation() {
+        let Some(fexc) = std::env::var_os("FEXC") else {
+            return;
+        };
+        let mut c = Compiler::with_features(Path::new(&fexc), u64::MAX, None);
+        // Loop page with backward entry (`span_lo = 0x10 < entry_off = 0x40`).
+        let mut loop_page = vec![0x90u8; 4096];
+        let body: &[u8] = &[0x48, 0x83, 0xc0, 0x01, 0x48, 0x83, 0xe9, 0x01, 0x75, 0xf6, 0xc3];
+        loop_page[0x10..0x10 + body.len()].copy_from_slice(body);
+        // 0x40: jmp -0x32 -> 0x10
+        loop_page[0x40..0x42].copy_from_slice(&[0xeb, 0xce]);
+
+        let rip1 = 0x7f12_3456_7040u64;
+        let rip2 = 0x7f12_9876_5040u64;
+        c.cpl3 = true;
+        c.bulk = true;
+        c.push_run = true;
+
+        // 1. First compile at rip1: miss -> fexc compiles once, populates RegionAnswers::Admitted.
+        let b1 = c.compile_region(&loop_page, rip1, &[], &mut ()).unwrap().expect("admitted region");
+        assert_eq!((c.region_compiles, c.region_cache_hits, c.region_declined, c.region_neg_hits), (1, 0, 0, 0));
+
+        // 2. Second request at same VA rip1: cache hit (0 extra fexc compiles).
+        let b1_hit = c.compile_region(&loop_page, rip1, &[], &mut ()).unwrap().expect("same-VA hit");
+        assert_eq!((c.region_compiles, c.region_cache_hits), (1, 1));
+        assert_eq!(b1_hit.object, b1.object);
+
+        // 3. Third request at relocated ASLR VA rip2: relocated cache hit (0 extra fexc compiles)
+        //    and byte-identical to a fresh compile at rip2!
+        let b2_hit = c.compile_region(&loop_page, rip2, &[], &mut ()).unwrap().expect("relocated hit");
+        assert_eq!((c.region_compiles, c.region_cache_hits), (1, 2));
+        let mut c_fresh = Compiler::with_features(Path::new(&fexc), u64::MAX, None);
+        c_fresh.cpl3 = true;
+        c_fresh.bulk = true;
+        c_fresh.push_run = true;
+        let b2_fresh = c_fresh.compile_region(&loop_page, rip2, &[], &mut ()).unwrap().expect("fresh rip2");
+        assert_eq!(b2_hit.object, b2_fresh.object, "relocated RegionAnswers hit must be byte-identical");
+
+        // 4. Full-page isolation: changing 1 byte outside [span_lo..span_hi) must miss cache.
+        let mut mod_page = loop_page.clone();
+        mod_page[0xf00] ^= 0xff;
+        let _ = c.compile_region(&mod_page, rip1, &[], &mut ()).unwrap().expect("modified page");
+        assert_eq!((c.region_compiles, c.region_cache_hits), (2, 2));
+
+        // 5. inline_string mismatch must miss cache.
+        c.inline_string = false;
+        let _ = c.compile_region(&loop_page, rip1, &[], &mut ()).unwrap().expect("inline_string=false");
+        assert_eq!((c.region_compiles, c.region_cache_hits), (3, 2));
+        c.inline_string = true;
+
+        // 6. Declined straight-line page hits standalone RegionAnswers negative cache across ASLR VAs.
+        let mut plain_page = vec![0x90u8; 4096];
+        plain_page[0..4].copy_from_slice(&[0x48, 0x83, 0xc0, 0x01]);
+        plain_page[4] = 0xc3;
+        let d1 = c.compile_region(&plain_page, 0x7f12_3456_8000, &[], &mut ()).unwrap();
+        assert!(d1.is_none());
+        assert_eq!((c.region_declined, c.region_neg_hits), (1, 0));
+        let d2 = c.compile_region(&plain_page, 0x7f12_9876_9000, &[], &mut ()).unwrap();
+        assert!(d2.is_none());
+        assert_eq!((c.region_declined, c.region_neg_hits), (1, 1));
+        // Full-page byte change on declined page misses negative cache.
+        plain_page[0xe00] ^= 0x55;
+        let d3 = c.compile_region(&plain_page, 0x7f12_9876_9000, &[], &mut ()).unwrap();
+        assert!(d3.is_none());
+        assert_eq!((c.region_declined, c.region_neg_hits), (2, 1));
+    }
+
+    #[test]
+    fn hot_page_region_mode_shared_at_and_pic_tier0_to_region_forward() {
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
+        use natemu_abi::shared::Probe;
+        use super::runtime_cache_s1::{
+            HotPageRegionMode, hot_page_region_mode_in, plan_guard_forward_in, record_hot_page_sample_in,
+            retire_page_for_promotion_in, service_hot_page_queue_in, shared_at_ok, template_match,
+            ForwardPlan, MappedPage,
+        };
+        let mb = cache::store::MULTIBLOCK_ON;
+        let entries: Vec<[AtomicU64; 4]> = (0..cache::store::HOT_PAGES)
+            .map(|_| [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)])
+            .collect();
+        let set_locks: Vec<AtomicU64> = (0..cache::store::HOT_PAGE_SET_LOCK_WORDS)
+            .map(|_| AtomicU64::new(0))
+            .collect();
+        let gens: Vec<AtomicU32> = (0..16).map(|_| AtomicU32::new(5)).collect();
+        let cur_gen = |f: u64| gens.get((f >> 12) as usize).map(|g| g.load(SeqCst));
+        let epoch = AtomicU64::new(1);
+        let get_epoch = || epoch.load(SeqCst);
+        let frame = 0x3000u64;
+        let mut q = cache::HotPageQueue::default();
+        let mut st = cache::PromotionStats::default();
+        for _ in 0..4 {
+            let _ = record_hot_page_sample_in(
+                &entries, &set_locks, frame, 5, false, 1, 2, 3, 4, 2, &mut q, &mut st, &get_epoch, &cur_gen,
+            );
+        }
+        assert_eq!(hot_page_region_mode_in(&entries, mb, frame, 5, 1), HotPageRegionMode::None);
+        let mut during_claimed_old = HotPageRegionMode::None;
+        let mut during_claimed_new = HotPageRegionMode::None;
+        assert!(service_hot_page_queue_in(
+            &entries,
+            mb,
+            &mut q,
+            1,
+            &mut st,
+            &get_epoch,
+            &cur_gen,
+            |f, g| {
+                during_claimed_old = hot_page_region_mode_in(&entries, mb, f, g, 1);
+                during_claimed_new = hot_page_region_mode_in(&entries, mb, f, g + 1, 1);
+                retire_page_for_promotion_in(&gens, f, g, || 0).is_some()
+            },
+        ));
+        assert_eq!(during_claimed_old, HotPageRegionMode::Claimed);
+        assert_eq!(during_claimed_new, HotPageRegionMode::Claimed);
+        // After commit to HOT_PAGE_STATE_REGION (expected_gen == 6):
+        // observing old gen 5 (publish-before-bump race) -> Claimed; observing gen 6 -> Active; gen 7 -> None.
+        assert_eq!(hot_page_region_mode_in(&entries, mb, frame, 5, 1), HotPageRegionMode::Claimed);
+        assert_eq!(hot_page_region_mode_in(&entries, mb, frame, 6, 1), HotPageRegionMode::Active);
+        assert_eq!(hot_page_region_mode_in(&entries, mb, frame, 7, 1), HotPageRegionMode::None);
+
+        // `template_match` finds `TRANSLATION | PIC | REGION` (when `allow_tier0 = false`), and `shared_at_ok`
+        // accepts backward-entry regions (`span_lo < rip & 0xfff`) even near page end (`rip & 0xfff + guest_bytes > 4096`).
+        let mut reg = test_block(
+            0x7f12_3456_7f80,
+            frame,
+            u64::MAX,
+            3,
+            cache::TRANSLATION | cache::PIC | cache::REGION | cache::GUARDED,
+            [6, 0],
+            cache::BLOCK_READY,
+        );
+        reg.span_lo = 0x200;
+        reg.guest_bytes = 0xe00; // span [0x200..0x1000); 0xf80 + 0xe00 > 4096!
+        assert!(shared_at_ok(&reg, 0x7f12_9876_5f80, 0));
+        let mut best_abs = None;
+        let mut wrong_p1 = false;
+        let probe = template_match(
+            |_| &reg,
+            1,
+            0x7f12_9876_5f80,
+            frame,
+            3,
+            cache::PIC_USER,
+            &gens,
+            &|| 0,
+            |_| MappedPage::No,
+            &mut best_abs,
+            &mut wrong_p1,
+            false,
+        );
+        assert!(matches!(probe, Probe::Match));
+
+        // Dead `GUARDED | PIC | TIER0` stub directly forwards to live `GUARDED | PIC | REGION` stub!
+        let mut old_t0 = test_block(
+            0x7f12_3456_7f80,
+            frame,
+            u64::MAX,
+            3,
+            cache::TRANSLATION | cache::PIC | cache::TIER0 | cache::GUARDED,
+            [5, 0],
+            cache::BLOCK_READY,
+        );
+        old_t0.code = 0x2000;
+        reg.code = 0x4000;
+        let old_stub = u64::from(old_t0.code) - u64::from(old_t0.guard_lead());
+        let plan = plan_guard_forward_in(&old_t0, old_stub, &reg, false, false, false);
+        assert!(matches!(plan, ForwardPlan::Direct(_)), "expected direct PIC TIER0 -> PIC REGION forward, got {plan:?}");
     }
 }

@@ -655,15 +655,24 @@ class FexcRegionVariantC(unittest.TestCase):
         d, rc, obj = run_region_bytes(bytes(page), base)
         self.assertEqual(rc, 0, d)
         self.assertIsNotNone(obj)
-        link_relocs = [r for r in d['code']['relocations'] if r['kind'] == 'guest_rip_move' and r.get('register') == 0]
+        w = words_in(d['code']['hex'], d['code']['layout']['code_region_end'])
+        def after_move(ws, off):
+            i = off // 4 + 1
+            while i < len(ws) and (ws[i] & 0x7f80001f) == 0x72800000:
+                i += 1
+            return i * 4
+        x0_relocs = [r for r in d['code']['relocations'] if r['kind'] == 'guest_rip_move' and r.get('register') == 0]
+        link_relocs = [r for r in x0_relocs if (w[after_move(w, r['offset']) // 4] & 0xffe0001f) == 0xd4000001]
+        cold_relocs = [r for r in x0_relocs if r not in link_relocs]
         disp_relocs = [r for r in d['code']['relocations'] if r['kind'] == 'dispatch_branch']
         self.assertEqual(len(link_relocs), 4, f'expected exactly 4 svc #LINK relocs, got {link_relocs}')
+        self.assertEqual(len(cold_relocs), 2, f'expected 2 cold literal exit relocs, got {cold_relocs}')
         self.assertEqual(len(disp_relocs), 1, f'expected 1 shared dispatch_branch for >4 cold exits, got {disp_relocs}')
         linked_targets = {int(r['guest_rip'], 16) for r in link_relocs}
         self.assertEqual(linked_targets, {0x102000, 0x103000, 0x104000, 0x105000},
                          f'priority ranking must give 4 link slots to tier 1+2 exits, not CALL/cut; got {linked_targets}')
+        self.assertEqual({int(r['guest_rip'], 16) for r in cold_relocs}, {0x106000, cut_rip})
         # Verify the cold CALL (0x106000) and cut exit (cut_rip) both branch to shared dispatch_branch!
-        w = words_in(d['code']['hex'], d['code']['layout']['code_region_end'])
         disp_off = disp_relocs[0]['offset']
         b_to_disp = [
             i * 4 for i, ins in enumerate(w)
@@ -689,9 +698,12 @@ class FexcRegionVariantC(unittest.TestCase):
         d2, rc2, obj2 = run_region_bytes(bytes(page2), base)
         self.assertEqual(rc2, 0, d2)
         self.assertIsNotNone(obj2)
-        link_relocs2 = [r for r in d2['code']['relocations'] if r['kind'] == 'guest_rip_move' and r.get('register') == 0]
+        w2 = words_in(d2['code']['hex'], d2['code']['layout']['code_region_end'])
+        x0_relocs2 = [r for r in d2['code']['relocations'] if r['kind'] == 'guest_rip_move' and r.get('register') == 0]
+        link_relocs2 = [r for r in x0_relocs2 if (w2[after_move(w2, r['offset']) // 4] & 0xffe0001f) == 0xd4000001]
         disp_relocs2 = [r for r in d2['code']['relocations'] if r['kind'] == 'dispatch_branch']
         self.assertEqual(len(link_relocs2), 4)
+        self.assertEqual(len(x0_relocs2), 6)
         self.assertEqual(len(disp_relocs2), 1)
 
     def test_region_plain_rmw_allowed_and_lock_still_cut(self):
