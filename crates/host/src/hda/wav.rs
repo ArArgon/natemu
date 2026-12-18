@@ -1,5 +1,6 @@
 //! `debug.io.audio_wav`: the guest's output as a 48 kHz, 16-bit stereo WAV file. The stream engine hands frames over
-//! ([`Wav::push`]); a writer thread of its own puts them in the file, so file I/O never delays a stream tick. Time while
+//! ([`Wav::push`]); a writer thread of its own puts them in the file and makes no file call with the queue's lock held,
+//! so file I/O never delays a stream tick (the tick only queues, under that lock). Time while
 //! no stream runs is written as silence, counted from V since the first stream start ([`Wav::start`]), so the bursts of
 //! a test keep their places in the file. The sink belongs to the process: a machine that starts again (`machine.on_reset
 //! = "restart"`) gets the same one ([`Wav::open`]) and the file goes on. The header's sizes are rewritten after each
@@ -27,7 +28,7 @@ struct Buf {
     written: u64,
     /// V of the first stream start: silence is counted from it.
     origin: Option<u64>,
-    /// The writer's error, if a write failed (later frames are dropped).
+    /// The writer's error, if a write failed (later frames are dropped, not queued).
     error: Option<String>,
 }
 
@@ -83,6 +84,9 @@ impl Wav {
     /// A stream starts at V = `v0`: the silence since the last frame handed over (counted from the first start).
     pub fn start(&self, v0: u64, frequency: u64) {
         let mut b = lock(&self.buf);
+        if b.error.is_some() {
+            return;
+        }
         let origin = *b.origin.get_or_insert(v0);
         let due = natemu_abi::clock::scale(v0.saturating_sub(origin), RATE, frequency);
         if due > b.frames {
@@ -98,6 +102,9 @@ impl Wav {
             return;
         }
         let mut b = lock(&self.buf);
+        if b.error.is_some() {
+            return;
+        }
         b.frames += bytes.len() as u64 / FRAME;
         b.pending.push_back(Chunk::Bytes(bytes.to_vec()));
         self.changed.notify_all();
@@ -111,6 +118,8 @@ impl Wav {
     }
     fn write_loop(&self, mut file: std::fs::File) {
         let zeros = vec![0u8; 64 * 1024];
+        // Frames in the file: the writer's own count (`Buf::written` mirrors it for `flush`).
+        let mut written = 0u64;
         loop {
             let chunk = {
                 let mut b = lock(&self.buf);
@@ -134,23 +143,29 @@ impl Wav {
                     (*n, r)
                 }
             };
-            let mut b = lock(&self.buf);
-            b.written += frames;
-            let data = b.written * FRAME;
+            written += frames;
+            let data = written * FRAME;
+            // The header, outside the lock.
             let result = result.and_then(|()| {
                 file.seek(SeekFrom::Start(0))?;
                 file.write_all(&header(data))?;
                 file.seek(SeekFrom::End(0)).map(drop)
             });
-            if let Err(e) = result.and_then(|()| {
+            let result = result.and_then(|()| {
                 if data + HEADER > u64::from(u32::MAX) {
                     Err(std::io::Error::other("the WAV format's 4 GiB limit"))
                 } else {
                     Ok(())
                 }
-            }) {
+            });
+            if let Err(e) = &result {
                 eprintln!("natemu: debug.io.audio_wav: {}: {e}; no more frames are written", self.path.display());
+            }
+            let mut b = lock(&self.buf);
+            b.written = written;
+            if let Err(e) = result {
                 b.error = Some(e.to_string());
+                b.pending.clear();
                 self.changed.notify_all();
                 return;
             }

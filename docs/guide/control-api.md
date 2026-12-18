@@ -203,7 +203,8 @@ sample, each a signed 16-bit little-endian number. A reader keeps its own cursor
 frames up to it, and if the position moved on by more than the capacity meanwhile it lost frames and should start
 again from the position. The sound plays by the Mac's clock, so the position moves on at 48000 frames a second while
 the guest plays, whether or not anything reads it; natemu never waits for a reader. A change of epoch means the guest
-started or reset its stream: start again from the position, without counting it as lost frames. Error: -32001 without
+started or reset its stream: the new sound follows what the reader had not read yet, so a reader that keeps its
+place plays nothing twice (natemu's viewer does that and waits until it has 40 ms in hand); it is not lost frames. Error: -32001 without
 the sound card.
 
 ## Input events

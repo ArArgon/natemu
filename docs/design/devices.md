@@ -40,6 +40,11 @@ the concurrency contract).
   it holds messages while Bus Master is clear. Without MSI-X a function uses INTx: a wired-OR line in the chipset
   (`Irqs::wired`, one bit per slot) shared among lines 16-23 for the functions that have no MMIO device on theirs.
 - **Interrupt routing** is natemu's own (`_PRT` from `boot/acpi.rs`), not the PIIX3 link registers.
+- **Placement order** (`linux.rs`, `place`): the disks, network, console and other virtio devices first, then the
+  functions added later, each at the lowest slot still free and, on INTx, the next line after every earlier function's,
+  in this fixed order: the test functions, the display, the tablet, the sound card. A new kind of device goes at the end
+  of the list, so turning a device on never moves one that was there before (unit test
+  `audio_comes_after_the_tablet_and_moves_nothing`).
 - Test devices (`pci/testdev.rs`, `mapped_testdev.rs`) exist for the framework only, behind `[debug]`.
 
 ## virtio (`virtio/`)
@@ -145,8 +150,8 @@ so a PCI bus exists even when every other device is MMIO.
 
 `[audio] device = "hda"`: an Intel HDA 1.0a controller as the ICH6's (`8086:2668`, rev 1, class `04:03:00`, subsystem
 `1AF4:1100`) with one output stream (`GCAP` OSS 1, ISS 0, 64-bit), one codec and no input. It takes the lowest PCI slot
-still free after the display and the tablet, and the INTx line after the tablet's (`linux.rs` places it last, so turning it
-on moves nothing). BAR0 is 16 KiB (`Mem32`, 1-, 2- and 4-byte naturally aligned accesses; others read 0); a PCI Power
+still free after the display and the tablet, and the INTx line after the tablet's (last in the placement order, so
+turning it on moves nothing). BAR0 is 16 KiB (`Mem32`, 1-, 2- and 4-byte naturally aligned accesses; others read 0); a PCI Power
 Management capability at 40H (Linux's TCSEL write to 44H lands in PMCSR's low byte as 0, harmless).
 
 - **Registers** (`hda/mod.rs`): the global block, CORB/RIRB (256 entries only, size registers read-only), DPLBASE,
@@ -161,15 +166,21 @@ Management capability at 40H (Linux's TCSEL write to 44H lands in PMCSR's low by
 - **Stream clock.** The stream's position is `base + frames(V - V0) x 4 mod CBL` (`natemu_abi::clock`), 48 kHz from
   RUN 0→1. The thread wakes each 1 ms, or at the next IOC buffer end. It fetches up to the position plus FIFOS (256
   bytes) in one batch of sample reads, followed by the position buffer write as the publication; BCIS is raised only
-  for IOC ends at or before the published position. A stream more than one buffer behind skips to the position, plays
+  for IOC ends at or before the published position. A batch stays under the copy's limits (1 MiB less a page, the span
+  limit less two): a longer backlog (a list of tiny entries, a huge CBL) is fetched in several batches back to back,
+  each publishing the position it reached. A copy refused with nothing stopping the stream is a descriptor error
+  (DESE), never a retry at once. A stream more than one buffer behind skips to the position, plays
   silence for the gap and counts `late_fetch`. The BDL is read once per run (`LVI + 1` entries) at its start.
-- **Stops.** RUN 1→0, SRST 0→1, CRST 1→0, a DPLBASE change and Bus Master off cancel a pending copy; a copy already
+- **Stops.** RUN 1→0, SRST 0→1, CRST 1→0, a DPLBASE change and Bus Master off cancel a pending copy (and CORBCTL.RUN
+  or RIRBCTL.DMAEN 1→0 the command copy); a copy already
   granted finishes first and the polled bit keeps its old value until it has (the lag), so the guest never sees a stop
   take effect while natemu still writes its memory.
 - **Interrupts**: `Irqs::wired`, level, `GIE && ((SIS && SIE0) || (CIS && CIE))`, gated on INTX_DISABLE; an
   `Irqs::busy` guard held only while an interrupt can still come (a stream running with IOC, a CORB entry pending).
 - **Output.** Played frames go to the audio ring (below) and, with `debug.io.audio_wav`, to a WAV writer thread
-  (`hda/wav.rs`: silence from the first stream start where nothing played; one sink per path in the process).
+  (`hda/wav.rs`: silence from the first stream start where nothing played; one sink per path in the process). The
+  stream thread only queues frames, under the writer's queue lock and outside the controller's; the writer makes its
+  file calls with no lock held.
   `debug.run.counters` prints a `natemu-hda` JSON line: register accesses by name, verbs, frames, IOCs, late fetches,
   the longest lag and stream seconds.
 

@@ -141,6 +141,9 @@ const TICK_HZ: u64 = 1000;
 const COPY_TIMEOUT: Duration = Duration::from_secs(2);
 /// The ring: frames of s16le L, R after a one-page header.
 pub const RING_FRAMES: u64 = 65536;
+/// One stream batch's most bytes and sample ranges: under the copy's limits, with room for the position's write.
+const MAX_BATCH: u64 = (crate::execution::io::MAX_BYTES - 4096) as u64;
+const MAX_BATCH_SPANS: usize = crate::execution::io::MAX_SPANS - 2;
 pub const RING_VERSION: u32 = 1;
 /// The ring's header fields after the common header (8-byte words from [`COMMON_LEN`]): its epoch (+1 at each stream
 /// start and controller reset), whether the guest's stream runs, then the format's constants.
@@ -266,10 +269,13 @@ struct Lag {
     stream_reset: bool,
     controller_reset: bool,
     dpl: Option<(u32, u32)>,
+    /// CORBCTL.RUN or RIRBCTL.DMAEN cleared while a command copy was granted: the bit reads 1 until it finishes.
+    corb_stop: bool,
+    rirb_stop: bool,
 }
 impl Lag {
     fn any(&self) -> bool {
-        self.stop || self.stream_reset || self.controller_reset || self.dpl.is_some()
+        self.stop || self.stream_reset || self.controller_reset || self.dpl.is_some() || self.corb_stop || self.rirb_stop
     }
 }
 
@@ -450,19 +456,21 @@ impl Engine {
         iocs().find(|&end| end > within).map(|end| lap + end).or_else(|| iocs().next().map(|end| lap + self.pass + end))
     }
     /// The guest spans holding stream bytes [from, to).
-    fn spans(&self, from: u64, to: u64) -> Vec<(u64, usize)> {
+    /// The guest ranges of stream bytes [from, to), at most `max` of them: (the ranges, where they end). None if an
+    /// entry's address plus offset overflows (a descriptor error).
+    fn spans(&self, from: u64, to: u64, max: usize) -> Option<(Vec<(u64, usize)>, u64)> {
         let mut out = Vec::new();
         let mut at = from;
-        while at < to && self.pass != 0 {
+        while at < to && self.pass != 0 && out.len() < max {
             let within = at % self.pass;
             let i = self.ends.partition_point(|&end| end <= within);
             let (e, end) = (self.bdl[i], self.ends[i]);
             let offset = within - (end - e.len);
             let take = (end - within).min(to - at);
-            out.push((e.address + offset, take as usize));
+            out.push((e.address.checked_add(offset)?, take as usize));
             at += take;
         }
-        out
+        Some((out, at))
     }
 }
 
@@ -659,6 +667,12 @@ impl Hda {
         if let Some(dpl) = lag.dpl {
             s.dpl = dpl;
         }
+        if lag.corb_stop {
+            s.corb_ctl &= !CORBCTL_RUN;
+        }
+        if lag.rirb_stop {
+            s.rirb_ctl &= !RIRBCTL_DMAEN;
+        }
     }
 
     // ---------------------------------------------------------------- registers
@@ -764,7 +778,17 @@ impl Hda {
             }
             CORBCTL => {
                 if has(0) {
-                    s.corb_ctl = byte(0) & (CORBCTL_CMEIE | CORBCTL_RUN);
+                    let new = byte(0) & (CORBCTL_CMEIE | CORBCTL_RUN);
+                    // Clearing RUN stops the CORB: a pending command copy is cancelled; a granted one finishes first,
+                    // RUN reading 1 until it has (as the stream's stops).
+                    let stopping = s.corb_ctl & CORBCTL_RUN != 0 && new & CORBCTL_RUN == 0;
+                    if stopping && !cancel(&s.cmd_permit) {
+                        s.corb_ctl = new | CORBCTL_RUN;
+                        s.lag.corb_stop = true;
+                    } else {
+                        s.corb_ctl = new;
+                        s.lag.corb_stop = false;
+                    }
                     self.wake.ring();
                 }
                 if has(1) {
@@ -783,7 +807,16 @@ impl Hda {
             }
             RIRBCTL => {
                 if has(0) {
-                    s.rirb_ctl = byte(0) & (RIRBCTL_RINTCTL | RIRBCTL_DMAEN | RIRBCTL_OIC);
+                    let new = byte(0) & (RIRBCTL_RINTCTL | RIRBCTL_DMAEN | RIRBCTL_OIC);
+                    // Clearing DMAEN stops the RIRB, as RUN stops the CORB.
+                    let stopping = s.rirb_ctl & RIRBCTL_DMAEN != 0 && new & RIRBCTL_DMAEN == 0;
+                    if stopping && !cancel(&s.cmd_permit) {
+                        s.rirb_ctl = new | RIRBCTL_DMAEN;
+                        s.lag.rirb_stop = true;
+                    } else {
+                        s.rirb_ctl = new;
+                        s.lag.rirb_stop = false;
+                    }
                     self.wake.ring();
                 }
                 if has(1) {
@@ -941,8 +974,10 @@ impl Hda {
         let (rirb, rirb_wp, answers, permit) = {
             let mut s = lock(&self.state);
             s.cmd_permit = None;
+            let stopped = s.lag.corb_stop || s.lag.rirb_stop;
             self.retire_lag(&mut s);
-            if !ok || s.epoch != epoch || s.corb_rp != rp {
+            let running = s.corb_ctl & CORBCTL_RUN != 0 && s.rirb_ctl & RIRBCTL_DMAEN != 0;
+            if !ok || stopped || !running || s.epoch != epoch || s.corb_rp != rp {
                 self.update(&mut s);
                 return Ok(true);
             }
@@ -980,6 +1015,7 @@ impl Hda {
         };
         let mut s = lock(&self.state);
         s.cmd_permit = None;
+        // A stop that waited for this write lands now; the entries were written, so they are published with it.
         self.retire_lag(&mut s);
         if ok && s.epoch == epoch && s.corb_rp == rp {
             s.rirb_wp = s.rirb_wp.wrapping_add(responses as u8);
@@ -1069,21 +1105,38 @@ impl Hda {
         }
         // 2. One position.
         let total = State::bytes_at(&run, now, self.frequency);
-        let position = if cbl == 0 { 0 } else { (total % cbl) as u32 };
         let late_us = crate::execution::ticks_ns(now.saturating_sub(eng.due)) / 1000;
         self.counts.lag_max_us.fetch_max(late_us, Relaxed);
         if total > eng.fetched + cbl.max(FIFOS) {
-            // More than one buffer late: skip to the present, silence for what was skipped.
+            // More than one buffer late: skip to the present, silence for what was skipped (handed on in pieces, so
+            // a long gap allocates nothing in proportion to it).
             self.counts.late_fetch.fetch_add(1, Relaxed);
             let fifo: Vec<u8> = eng.fifo.drain(..).collect();
             self.hand(eng, &fifo);
-            let silence = vec![0u8; (total - eng.handed) as usize];
-            self.hand(eng, &silence);
+            const SILENCE: [u8; 16384] = [0; 16384];
+            while eng.handed < total {
+                let n = (total - eng.handed).min(SILENCE.len() as u64) as usize;
+                self.hand(eng, &SILENCE[..n]);
+            }
             eng.fetched = total;
         }
-        // 3. One batch: the samples up to FIFOS ahead, then the position as the publication.
-        let target = total + FIFOS;
-        let spans = eng.spans(eng.fetched, target);
+        // 3. One batch: the samples up to FIFOS ahead, then the position as the publication. A batch stays within
+        // the copy's limits (MAX_BATCH bytes, MAX_BATCH_SPANS ranges and the publication); what is left is fetched by
+        // the next turn, at once, and this turn publishes and interrupts only up to what it fetched.
+        let Some((spans, target)) =
+            eng.spans(eng.fetched, (total + FIFOS).min(eng.fetched + MAX_BATCH), MAX_BATCH_SPANS)
+        else {
+            self.descriptor_error(eng, &permit);
+            return Ok(Some(now + tick));
+        };
+        let whole = target >= total + FIFOS;
+        if !whole && target == eng.fetched {
+            // No progress possible (an empty list): never a turn again at once.
+            self.descriptor_error(eng, &permit);
+            return Ok(Some(now + tick));
+        }
+        let total = total.min(target);
+        let position = if cbl == 0 { 0 } else { (total % cbl) as u32 };
         let mut data = vec![0u8; (target - eng.fetched) as usize];
         if !spans.iter().all(|&(gpa, len)| guest.in_ram(gpa, len as u64)) {
             self.descriptor_error(eng, &permit);
@@ -1112,11 +1165,19 @@ impl Hda {
         {
             let mut s = lock(&self.state);
             s.stream_permit = None;
-            let current = ok && s.sd.run == Some(run) && !s.lag.stop && !s.lag.stream_reset && !s.lag.controller_reset;
+            let still = s.sd.run == Some(run) && !s.lag.stop && !s.lag.stream_reset && !s.lag.controller_reset;
             self.retire_lag(&mut s);
-            if !current {
+            if !ok && still {
+                // Refused, not cancelled: nothing stopped the stream, so the copy itself was refused (an address the
+                // range check passed but the copy would not take). A descriptor error, never a retry at once.
+                drop(s);
+                self.descriptor_error(eng, &permit);
+                return Ok(Some(now + tick));
+            }
+            if !ok || !still {
+                // A stop: the next turn ends the run.
                 self.update(&mut s);
-                return Ok(Some(now));
+                return Ok(Some(now + tick));
             }
             let mut crossed = false;
             while let Some(at) = eng.next_ioc.filter(|&at| at <= total) {
@@ -1135,7 +1196,11 @@ impl Hda {
         let played = (total - eng.handed) as usize;
         let bytes: Vec<u8> = eng.fifo.drain(..played.min(eng.fifo.len())).collect();
         self.hand(eng, &bytes);
-        // 6. The next tick, or the next crossing if sooner.
+        // 6. The next tick, or the next crossing if sooner; at once if this batch stopped short of the position.
+        if !whole {
+            eng.due = now;
+            return Ok(Some(now));
+        }
         let mut next = now + tick;
         if let Some(at) = eng.next_ioc {
             let frames = (at - run.base).div_ceil(wav::FRAME);
@@ -1197,10 +1262,10 @@ impl Hda {
         eng.due = now;
         self.ring.word(RING_EPOCH).fetch_add(1, Release);
         self.ring.word(RING_RUNNING).store(1, Release);
+        drop(s);
         if let Some(w) = &self.wav {
             w.start(run.v0, self.frequency);
         }
-        drop(s);
         Ok(Some(now))
     }
 

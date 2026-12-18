@@ -3031,7 +3031,8 @@ mod placement_tests {
             (Wanted { display: true, ..wanted(&[], Mmio) }, true, None, (2, 16)),
             (Wanted { display: true, ..wanted(&[Pci], Pci) }, true, None, (5, 16)),
             (Wanted { display: true, ahci: true, ..wanted(&[Pci], Pci) }, true, None, (6, 17)),
-            (Wanted { display: true, tablet: true, ..wanted(&[], Mmio) }, true, Some((2, 16)), (3, 17)),
+            // The MMIO rng and network hold 17 and 18: the shared pool's line after 16 is 19.
+            (Wanted { display: true, tablet: true, ..wanted(&[], Mmio) }, true, Some((2, 16)), (3, 19)),
             (Wanted { testdev: true, display: true, tablet: true, ..wanted(&[Pci; 3], Pci) }, true, Some((8, 18)), (9, 19)),
             (Wanted { testdev: true, display: true, tablet: true, ..wanted(&[Pci; 3], Pci) }, false, Some((8, 21)), (9, 22)),
         ] {

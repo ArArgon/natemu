@@ -129,7 +129,10 @@ impl Shared {
         self.word(OFF_SEQ)
     }
     /// Copies `bytes` into the data at byte `offset` of the data (the range must lie inside it). Readers in other
-    /// processes may read concurrently; the kind's sequence word says when a range is complete.
+    /// processes may read concurrently; the kind's sequence word says when a range is complete. One writer: the
+    /// device that owns the object calls this from one thread at a time. The type does not enforce it (`&self` on a
+    /// `Sync` type), so two threads writing at once would be a data race: a second writer must be serialised with the
+    /// first by its caller.
     pub fn write_data(&self, offset: u64, bytes: &[u8]) {
         assert!(offset + bytes.len() as u64 <= self.data_len(), "data write of {} bytes at {offset}", bytes.len());
         // SAFETY: inside the mapping's data (checked above); the source is a separate buffer.

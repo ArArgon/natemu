@@ -2,12 +2,14 @@
 //! Audio's default output unit by a render callback. The bindings are the dozen AudioToolbox calls this needs, written
 //! here (no crate).
 //!
-//! The player ([`Player::fill`]) keeps its own cursor in the ring, [`TARGET`] frames behind natemu's position, and
-//! trims its rate by at most [`TRIM`] (linear interpolation) to stay there, so the Mac's output clock and natemu's (the
-//! same Mac's, but sampled by different code) never drift apart. Fewer frames than asked: what is there, then silence,
-//! counted as an underrun while the guest's stream runs, and the cursor re-anchored when frames come again. More than
-//! [`BEHIND`] behind, or the frames overwritten: jump to the target. An epoch change (the guest started or reset its
-//! stream): re-anchor without counting. The callback never locks or allocates.
+//! The player ([`Player::fill`]) keeps its own cursor in the ring, a target behind natemu's position ([`TARGET`], or two
+//! of the output's callbacks if those are longer), and trims its rate by at most [`TRIM`] (linear interpolation) to stay
+//! there, so the Mac's output clock and natemu's (the same Mac's, but sampled by different code) never drift apart.
+//! Fewer frames than asked: what is there, then silence, counted as an underrun while the guest's stream runs, and the
+//! cursor re-anchored when frames come again. More than [`BEHIND`] behind, or the frames overwritten: jump to the
+//! target. An epoch change (the guest started or reset its stream): the cursor stays where it is (what follows it is the
+//! old stream's unplayed tail, then the new stream), silence until the target's frames exist beyond it, nothing
+//! counted. The callback never locks or allocates.
 use std::ffi::c_void;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -96,6 +98,8 @@ impl Ring for Mapped {
 #[derive(Default)]
 pub struct Player {
     pos: Option<f64>,
+    /// After an epoch change: the frame to start from, once the target's frames exist beyond it.
+    wait: Option<u64>,
     epoch: u64,
     starved: bool,
     pub underruns: u64,
@@ -108,11 +112,23 @@ impl Player {
         let seq = ring.word(W_SEQ);
         let epoch = ring.word(W_EPOCH);
         let running = ring.word(W_RUNNING) != 0;
-        let anchor = seq.saturating_sub(TARGET) as f64;
+        let frames = out.len() / CHANNELS;
+        let target = TARGET.max(2 * frames as u64);
+        let anchor = seq.saturating_sub(target) as f64;
         if epoch != self.epoch {
             self.epoch = epoch;
-            self.pos = Some(anchor);
             self.starved = false;
+            // Never back: from the frame under the cursor (or, with none yet, a target behind the position).
+            let from = self.pos.map_or(anchor, |p| p.floor().min(seq as f64));
+            self.wait = Some(from as u64);
+        }
+        if let Some(from) = self.wait {
+            if seq < from + target && seq.saturating_sub(from) < ring.capacity() {
+                out.fill(0);
+                return;
+            }
+            self.wait = None;
+            self.pos = Some(from as f64);
         }
         let mut pos = match self.pos {
             Some(p) if self.starved && (seq as f64) > p + 1.0 => {
@@ -127,21 +143,22 @@ impl Player {
             self.jumps += 1;
             pos = anchor;
         }
-        let error = ((seq as f64 - pos) - TARGET as f64) / TARGET as f64;
-        let step = 1.0 + TRIM * error.clamp(-1.0, 1.0);
-        let frames = out.len() / CHANNELS;
+        let error = ((seq as f64 - pos) - target as f64) / target as f64;
+        // A stopped stream drains at the plain rate, its last frame included.
+        let step = if running { 1.0 + TRIM * error.clamp(-1.0, 1.0) } else { 1.0 };
         let mut short = false;
         for i in 0..frames {
             let f = pos.floor();
             let n = f as u64;
-            if n + 1 >= seq {
+            if n + 1 >= seq && (running || n >= seq) {
                 // The frame after `n` is not there yet: the rest is silence.
                 out[i * CHANNELS..].fill(0);
                 short = true;
                 break;
             }
             let t = pos - f;
-            let (a, b) = (ring.frame(n), ring.frame(n + 1));
+            let a = ring.frame(n);
+            let b = if n + 1 < seq { ring.frame(n + 1) } else { a };
             for c in 0..CHANNELS {
                 out[i * CHANNELS + c] = (f64::from(a[c]) + (f64::from(b[c]) - f64::from(a[c])) * t).round() as i16;
             }
@@ -244,22 +261,26 @@ extern "C" fn render<R: Ring>(
     frames: u32,
     data: *mut BufferList,
 ) -> i32 {
-    let source = unsafe { &mut *(context as *mut Source<R>) };
+    let source = context as *mut Source<R>;
     let list = unsafe { &mut *data };
     if list.count == 0 || list.buffers[0].data.is_null() {
         return 0;
     }
     let n = (frames as usize * CHANNELS).min(list.buffers[0].bytes as usize / 2);
     let out = unsafe { std::slice::from_raw_parts_mut(list.buffers[0].data as *mut i16, n) };
-    source.player.fill(&source.ring, out);
-    source.underruns.store(source.player.underruns, Relaxed);
+    // The player and ring are the callback's alone while the unit runs; the counter is shared, read as an atomic.
+    let (player, ring) = unsafe { (&mut *std::ptr::addr_of_mut!((*source).player), &*std::ptr::addr_of!((*source).ring)) };
+    player.fill(ring, out);
+    unsafe { &*std::ptr::addr_of!((*source).underruns) }.store(player.underruns, Relaxed);
     0
 }
 
 /// The default output playing a ring; stopped when dropped.
 pub struct Output<R: Ring> {
     unit: Unit,
-    source: Box<Source<R>>,
+    /// The callback's, from `Box::into_raw`: only the callback makes a reference to the player, and this side reads
+    /// the atomic through the raw pointer or takes the box back once the unit has stopped.
+    source: *mut Source<R>,
 }
 
 // The unit is only started and stopped from the thread that owns this value.
@@ -274,7 +295,8 @@ impl<R: Ring> Output<R> {
         }
         let mut unit: Unit = std::ptr::null_mut();
         check(unsafe { AudioComponentInstanceNew(component, &mut unit) }, "AudioComponentInstanceNew")?;
-        let mut out = Output { unit, source: Box::new(Source { ring, player: Player::default(), underruns: AtomicU64::new(0) }) };
+        let source = Box::into_raw(Box::new(Source { ring, player: Player::default(), underruns: AtomicU64::new(0) }));
+        let out = Output { unit, source };
         let format = StreamDescription {
             sample_rate: f64::from(RATE),
             format_id: FORMAT_LINEAR_PCM,
@@ -286,7 +308,7 @@ impl<R: Ring> Output<R> {
             bits_per_channel: 16,
             reserved: 0,
         };
-        let callback = RenderCallback { proc_: render::<R>, context: (&mut *out.source as *mut Source<R>).cast() };
+        let callback = RenderCallback { proc_: render::<R>, context: out.source.cast() };
         unsafe {
             check(set(out.unit, PROPERTY_STREAM_FORMAT, &format), "the stream format")?;
             check(set(out.unit, PROPERTY_RENDER_CALLBACK, &callback), "the render callback")?;
@@ -298,14 +320,16 @@ impl<R: Ring> Output<R> {
 
     /// Stops the output: the player as the callback left it.
     #[cfg(test)]
-    fn stop(mut self) -> Player {
-        unsafe { AudioOutputUnitStop(self.unit) };
-        std::mem::take(&mut self.source.player)
+    fn stop(self) -> Player {
+        unsafe {
+            AudioOutputUnitStop(self.unit);
+            std::mem::take(&mut (*self.source).player)
+        }
     }
 
     /// Underruns while the guest's stream ran (the callback's count, read at any time).
     pub fn underruns(&self) -> u64 {
-        self.source.underruns.load(Relaxed)
+        unsafe { &*std::ptr::addr_of!((*self.source).underruns) }.load(Relaxed)
     }
 }
 
@@ -315,6 +339,8 @@ impl<R: Ring> Drop for Output<R> {
             AudioOutputUnitStop(self.unit);
             AudioUnitUninitialize(self.unit);
             AudioComponentInstanceDispose(self.unit);
+            // The unit is gone: no callback runs any more.
+            drop(Box::from_raw(self.source));
         }
     }
 }
@@ -453,13 +479,13 @@ mod tests {
         let out = Output::start(Clocked { start }).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(600));
         let p = out.stop();
-        let played = p.pos.expect("the callback never ran") - (100_000 - TARGET) as f64;
+        let played = p.pos.expect("the callback never ran") - 100_000.0;
         let seconds = start.elapsed().as_secs_f64();
         assert!(played > 0.5 * seconds * f64::from(RATE) && played < 1.1 * seconds * f64::from(RATE), "{played} frames in {seconds} s");
     }
 
     #[test]
-    fn far_behind_jumps_and_epoch_reanchors() {
+    fn far_behind_jumps() {
         let ring = Fake::new(100_000);
         let mut p = Player::default();
         play(&mut p, &ring, 2, 512, 512);
@@ -467,10 +493,50 @@ mod tests {
         let out = play(&mut p, &ring, 1, 512, 14_400);
         assert_eq!(p.jumps, 1);
         assert_eq!(out[0], ((ring.seq.get() - TARGET) % 30000) as i16);
-        // A new epoch (the guest restarted its stream): re-anchor, no jump or underrun counted.
+        assert_eq!(p.underruns, 0);
+    }
+
+    /// A new epoch (the guest restarted its stream) keeps the cursor: the old stream drained to its last frame is never
+    /// played again; silence until the target's frames of the new stream exist; then the new stream from its first
+    /// frame, in order. Nothing is counted.
+    #[test]
+    fn a_new_epoch_keeps_the_cursor_and_waits_for_the_target() {
+        let ring = Fake::new(100_000);
+        let mut p = Player::default();
+        play(&mut p, &ring, 8, 512, 512);
+        // The stream stops: the player drains what is left, its last frame included.
+        ring.running.set(0);
+        play(&mut p, &ring, 8, 512, 0);
+        let end = ring.seq.get();
+        assert_eq!(p.pos.unwrap().floor() as u64, end, "drained to the old stream's end");
+        // The new stream: 512 frames a callback; silence until 1920 exist past the cursor (four callbacks).
         ring.epoch.set(2);
+        ring.running.set(1);
+        let quiet = play(&mut p, &ring, 3, 512, 512);
+        assert!(quiet.iter().all(|&s| s == 0), "silence while the cushion builds");
+        let out = play(&mut p, &ring, 4, 512, 512);
+        assert_eq!(out[0], (end % 30000) as i16, "the new stream's first frame first");
+        for w in out.chunks_exact(2).collect::<Vec<_>>().windows(2) {
+            assert_eq!(w[1][0], w[0][0] + 1, "in order, nothing replayed");
+        }
+        assert_eq!((p.underruns, p.jumps), (0, 0));
+    }
+
+    /// The first stream of a VM (the position under the target): silence until the target's frames exist, then frame 0.
+    /// A long callback (4096 frames) raises the target to two callbacks.
+    #[test]
+    fn the_first_stream_builds_its_cushion() {
+        let ring = Fake::new(0);
+        let mut p = Player::default();
+        let quiet = play(&mut p, &ring, 3, 512, 512);
+        assert!(quiet.iter().all(|&s| s == 0));
         let out = play(&mut p, &ring, 1, 512, 512);
-        assert_eq!(out[0], ((ring.seq.get() - TARGET) % 30000) as i16);
-        assert_eq!((p.underruns, p.jumps), (0, 1));
+        assert_eq!(out[0], 0);
+        assert_eq!((p.underruns, p.jumps), (0, 0));
+        let ring = Fake::new(100_000);
+        let mut p = Player::default();
+        play(&mut p, &ring, 4, 4096, 4096);
+        let lag = ring.seq.get() as f64 + 4096.0 - p.pos.unwrap();
+        assert!((lag - 8192.0).abs() < 2.0, "{lag}");
     }
 }

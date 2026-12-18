@@ -16,7 +16,7 @@ checked. Prove the goal first (steps 1-4), harden once (5-8).
    a tick just before a crossing, the five stop actions with a pending and a granted permit), then draft cases
    `audio-tone[1]`/`[2]`: `pcm_tone` plays 1000/1500 Hz, the driver is unbound and rebound, then 700/1100 Hz; the
    Goertzel judge reads the WAV. Reading: exits per second per register and `late_fetch`.
-4. **Windows** (experiment, `~/Documents/codex/natemu-run/hda-proof/`, `tools/vmlock.py shared`, the proof lock): Device
+4. **Windows** (experiment, in a folder of its own outside the repository, `tools/vmlock.py shared`, the proof lock): Device
    Manager accepts the controller and codec; a 5 s tone; LPIB/WALCLK reads per second; WAV gaps idle and under load.
    Stop and report if the codec is refused after the design's one-step fallback, or if the exit rate makes playback
    unusable.

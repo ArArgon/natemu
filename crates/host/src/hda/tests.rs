@@ -348,3 +348,127 @@ fn busy_only_while_an_interrupt_can_come() {
     r.w(SD_CTL, 1, 0);
     assert_eq!(r.irqs.live(), 0);
 }
+
+/// Writes a BDL of `n` entries of `len` bytes, all at BUF0, with CBL `cbl`, and starts the stream.
+fn hostile(r: &Rig, n: u64, len: u32, cbl: u64) -> Running {
+    r.program_stream();
+    let mut bdl = Vec::new();
+    for _ in 0..n {
+        bdl.extend_from_slice(&BUF0.to_le_bytes());
+        bdl.extend_from_slice(&len.to_le_bytes());
+        bdl.extend_from_slice(&0u32.to_le_bytes());
+    }
+    r.put(BDL, &bdl);
+    r.w(SD_LVI, 2, n - 1);
+    r.w(SD_CBL, 4, cbl);
+    r.start()
+}
+
+/// Turns at one V until one asks for a later V: each turn at once must have moved the fetch on. The turns taken.
+fn turns_until_rest(r: &Rig, guest: Guest<'_>, eng: &mut Engine, now: u64) -> usize {
+    for n in 1..10_000 {
+        let before = eng.fetched;
+        let next = r.hda.stream_turn(guest, eng, now, r.tick()).unwrap().unwrap();
+        if next > now {
+            return n;
+        }
+        assert!(eng.fetched > before, "a turn again at once without progress (turn {n})");
+    }
+    panic!("the owner never rests");
+}
+
+/// B1: a batch never exceeds the copy's limits. A list of 256 two-byte entries under a CBL of 4 GiB - 256, a turn
+/// 0.5 s late (about 50,000 ranges due), and a list of 32 KiB entries under an 8 MiB CBL, a turn 6 s late (1.15 MB due):
+/// each is fetched in batches within the limits, every batch's copy succeeds (no descriptor error, no late skip), and
+/// the owner rests once it caught up.
+#[test]
+fn batches_stay_within_the_copy_limits() {
+    for (n, len, cbl, frames) in [(256u64, 2u32, 0xffff_ff00u64, 24_000u64), (256, 0x8000, 256 * 0x8000, 288_000)] {
+        let r = Rig::new();
+        let run = hostile(&r, n, len, cbl);
+        let copy = |t: &mut [Transfer<'_>], publish: usize, permit: &CopyPermit| {
+            let bytes: usize = t.iter().map(|t| match t {
+                Transfer::Read { bytes, .. } => bytes.len(),
+                Transfer::Write { bytes, .. } => bytes.len(),
+            }).sum();
+            assert!(t.len() <= crate::execution::io::MAX_SPANS && bytes <= crate::execution::io::MAX_BYTES, "{} ranges, {bytes} bytes", t.len());
+            io::windowless_permit(&r.b, t, publish, permit)
+        };
+        let guest = Guest { backing: &r.b, copier: Copier::Test(&copy) };
+        let mut eng = Engine::default();
+        r.hda.stream_turn(guest, &mut eng, run.v0, r.tick()).unwrap();
+        assert_eq!(eng.pass, n * u64::from(len));
+        let now = r.at(&run, frames);
+        let turns = turns_until_rest(&r, guest, &mut eng, now);
+        assert!(turns > 1, "the backlog took more than one batch");
+        assert_eq!(eng.fetched, frames * 4 + FIFOS);
+        assert_eq!(r.r(0x83, 1) & u64::from(SD_STS_DESE), 0);
+        assert_eq!(r.hda.counts.late_fetch.load(SeqCst), 0);
+        assert_eq!(r.position_buffer() as u64, frames * 4 % cbl);
+    }
+}
+
+/// B1: a copy refused before its grant with nothing stopping the stream is a descriptor error, not a retry at once.
+#[test]
+fn a_refused_copy_is_a_descriptor_error() {
+    let r = Rig::new();
+    r.program_stream();
+    let run = r.start();
+    let refuse = |t: &mut [Transfer<'_>], publish: usize, permit: &CopyPermit| {
+        if t.len() > 1 { Err("refused".to_string()) } else { io::windowless_permit(&r.b, t, publish, permit) }
+    };
+    let guest = Guest { backing: &r.b, copier: Copier::Test(&refuse) };
+    let mut eng = Engine::default();
+    r.hda.stream_turn(guest, &mut eng, run.v0, r.tick()).unwrap();
+    let now = r.at(&run, 100);
+    let next = r.hda.stream_turn(guest, &mut eng, now, r.tick()).unwrap().unwrap();
+    assert!(next > now, "no turn again at once after a refusal");
+    assert!(eng.dead);
+    assert_ne!(r.r(0x83, 1) & u64::from(SD_STS_DESE), 0);
+    assert_eq!(r.hda.stream_turn(guest, &mut eng, next, r.tick()).unwrap(), Some(next + r.tick()), "a dead run rests");
+}
+
+/// Clearing CORBCTL.RUN or RIRBCTL.DMAEN stops the command rings as the stream's stops do: during a pending copy the
+/// exchange is dropped (no RIRB entry written); during a granted one the bit reads 1 until the copy finished, then 0,
+/// and no later write reaches the RIRB.
+#[test]
+fn corb_and_rirb_stops_cancel_or_wait_for_the_command_copy() {
+    for (reg, bit) in [(CORBCTL, CORBCTL_RUN), (RIRBCTL, RIRBCTL_DMAEN)] {
+        for granted in [false, true] {
+            let r = Rig::new();
+            r.out_of_reset();
+            r.w(CORBLBASE, 4, CORB);
+            r.w(RIRBLBASE, 4, RIRB);
+            r.w(RIRBCTL, 1, u64::from(RIRBCTL_DMAEN));
+            r.w(CORBCTL, 1, u64::from(CORBCTL_RUN));
+            r.put(CORB + 4, &0x000f_0000u32.to_le_bytes());
+            r.put(RIRB + 8, &[0xee; 8]);
+            r.w(CORBWP, 2, 1);
+            let keep = if reg == CORBCTL { 0 } else { u64::from(RIRBCTL_RINTCTL) };
+            let during = Mutex::new(None);
+            let copy = |t: &mut [Transfer<'_>], publish: usize, permit: &CopyPermit| {
+                let reads = matches!(t[0], Transfer::Read { .. });
+                if granted && reads {
+                    let result = io::windowless_permit(&r.b, t, publish, permit);
+                    r.w(reg, 1, keep);
+                    *lock(&during) = Some(r.r(reg, 1) & u64::from(bit));
+                    result
+                } else {
+                    if reads {
+                        r.w(reg, 1, keep);
+                    }
+                    io::windowless_permit(&r.b, t, publish, permit)
+                }
+            };
+            let guest = Guest { backing: &r.b, copier: Copier::Test(&copy) };
+            r.hda.command_turn(guest).unwrap();
+            let what = format!("{reg:#x}, granted {granted}");
+            if granted {
+                assert_eq!(*lock(&during), Some(u64::from(bit)), "{what}: the bit lags");
+            }
+            assert_eq!(r.r(reg, 1) & u64::from(bit), 0, "{what}: stopped after the copy");
+            assert_eq!(r.get(RIRB + 8, 8), [0xee; 8], "{what}: no RIRB entry written after the stop");
+            assert_eq!(r.r(RIRBWP, 2), 0, "{what}");
+        }
+    }
+}

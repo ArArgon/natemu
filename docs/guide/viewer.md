@@ -71,11 +71,13 @@ that request's key and button releases again: a key let go meanwhile never stays
 
 A third connection asks for `audio` once and maps the ring of the guest's last frames read-only
 ([control API](control-api.md#audio)); Core Audio's default output unit calls the viewer for frames, and the viewer
-copies them from the ring, keeping its own place 40 ms behind natemu's. natemu plays by the Mac's clock and the output
-by the sound hardware's, so the viewer speeds up or slows down by at most 0.2 % (interpolating between frames) to stay
-there. If the ring has fewer frames than asked, it plays what is there and then silence, counted as an underrun while
-the guest's stream runs, and starts again 40 ms behind once frames come. More than 250 ms behind (the Mac was busy),
-it jumps ahead; when the guest restarts its stream, it starts again without counting. The calls into Core Audio are a
+copies them from the ring, keeping its own place 40 ms behind natemu's (or two of the output's requests, if the Mac's
+output asks for more than 20 ms at a time). natemu plays by the Mac's clock and the output by the sound hardware's, so
+the viewer speeds up or slows down by at most 0.2 % (interpolating between frames) to stay there. If the ring has fewer
+frames than asked, it plays what is there and then silence, counted as an underrun while the guest's stream runs, and
+starts again 40 ms behind once frames come. More than 250 ms behind (the Mac was busy), it jumps ahead. When the guest
+starts its stream again, the viewer keeps its place, so nothing it played is played twice, and stays silent until
+40 ms of the new sound are there; none of this is counted as an underrun. The calls into Core Audio are a
 dozen written in the viewer itself, with no added crate.
 
 The guest's PS/2 mouse reports movement, not positions, so without a tablet the Mac pointer cannot simply be placed
