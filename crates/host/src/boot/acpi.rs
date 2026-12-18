@@ -58,7 +58,7 @@ pub mod platform {
     pub(crate) const RTC_IRQ: u8 = 8;
     pub(crate) const RTC_CENTURY: u8 = 0x32;
 }
-use crate::pci::platform::{IO_WINDOW, Window};
+use crate::pci::platform::{IO_WINDOW, Window, Window64};
 use platform::*;
 
 /// The built tables: the RSDP's address, the AP wakeup mailbox page (X4; 0 when the tables have none), and every blob at
@@ -268,12 +268,14 @@ mod aml {
 
 /// The PCI bus as the tables describe it: each INTx function's (slot, GSI) for `_PRT`, whether the root bridge
 /// forwards the I/O window ([`IO_WINDOW`]: some function has an I/O BAR), and the memory window it forwards (the bus's,
-/// `pci::Bus::window`: [`Window::KERNEL`] in a direct kernel boot, `pci::chipset::window`'s in a firmware boot).
+/// `pci::Bus::window`: [`Window::KERNEL`] in a direct kernel boot, `pci::chipset::window`'s in a firmware boot), and
+/// the 64-bit window above RAM it forwards (`pci::Bus::windows`, [`Window64::above_ram`] in both boots).
 #[derive(Clone, Copy, Debug)]
 pub struct RootBridge<'a> {
     pub functions: &'a [(u8, u32)],
     pub io_window: bool,
     pub window: Window,
+    pub high: Window64,
 }
 
 /// `\_SB.PCI0` (ACPI 6.5 6.1.5, 6.2.13; PCI Firmware 3.x 4.1): the root bridge of the one bus, with its resources and
@@ -296,6 +298,14 @@ fn pci0(root: RootBridge, firmware: bool, isa: &[Vec<u8>]) -> Vec<u8> {
     let mut mem = vec![0x87, 0x17, 0x00, 0x00, 0x0c, 0x01];
     let w = root.window;
     for v in [0, w.start(), w.end() - 1, 0, w.end() - w.start()] {
+        mem.extend(v.to_le_bytes());
+    }
+    // QWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed, Cacheable, ReadWrite, 0, start, end - 1, 0,
+    // length): 6.4.3.5.1, tag 8AH, length 43, type 0, general flags 0x0c, type-specific flags 0x03 (cacheable,
+    // read-write), as QEMU's i440FX DSDT declares its 64-bit hole. Both boots, with or without a 64-bit BAR.
+    let h = root.high;
+    mem.extend([0x8a, 0x2b, 0x00, 0x00, 0x0c, 0x03]);
+    for v in [0, h.start(), h.end() - 1, 0, Window64::SIZE] {
         mem.extend(v.to_le_bytes());
     }
     // With an I/O BAR: WordIO (ResourceProducer, MinFixed, MaxFixed, PosDecode, EntireRange, 0, 0xC000, 0xFFFF, 0,
@@ -544,6 +554,7 @@ pub fn build_with_devices(
         functions: pci,
         io_window: false,
         window: Window::KERNEL,
+        high: Window64::above_ram(0),
     };
     build_tables(
         vcpus,
@@ -896,7 +907,7 @@ mod tests {
     }
 
     /// `\_SB.PCI0`'s `_CRS` (the ASL is in `pci0`), as the descriptor bytes.
-    const PCI0_CRS: [u8; 52] = [
+    const PCI0_CRS: [u8; 98] = [
         // WordBusNumber: producer, min/max fixed, bus 0..0, length 1
         0x88, 0x0d, 0x00, 0x02, 0x0c, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, //
         // IO (Decode16, 0xCF8, 0xCF8, 1, 8)
@@ -904,8 +915,14 @@ mod tests {
         // DWordMemory: producer, min/max fixed, non-cacheable, read-write, 0xE0000000..0xEFFFFFFF, length 0x10000000
         0x87, 0x17, 0x00, 0x00, 0x0c, 0x01, 0, 0, 0, 0, 0x00, 0x00, 0x00, 0xe0, 0xff, 0xff, 0xff,
         0xef, 0, 0, 0, 0, 0x00, 0x00, 0x00, 0x10, //
+        // QWordMemory: producer, min/max fixed, cacheable, read-write, 0x800000000..0xFFFFFFFFF, length 0x800000000
+        0x8a, 0x2b, 0x00, 0x00, 0x0c, 0x03, 0, 0, 0, 0, 0, 0, 0, 0, //
+        0, 0, 0, 0, 8, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0x0f, 0, 0, 0, //
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, //
         0x79, 0x00,
     ];
+    /// `Name (_CRS, Buffer (98) { PCI0_CRS })`: two-byte PkgLength 66H (46H, 06H), then BytePrefix 98.
+    const CRS_NAME: &[u8] = b"\x08_CRS\x11\x46\x06\x0a\x62";
     fn dsdt_of(t: &Tables) -> &[u8] {
         t.blobs
             .iter()
@@ -941,7 +958,7 @@ mod tests {
             &[&b"\x08_HID"[..], &aml::eisa_id("PNP0A03")].concat()
         ));
         assert!(
-            has(d, &[&b"\x08_CRS\x11\x37\x0a\x34"[..], &PCI0_CRS].concat()),
+            has(d, &[CRS_NAME, &PCI0_CRS].concat()),
             "_CRS"
         );
         assert!(!has(d, b"LNRO0005"), "no virtio-MMIO device");
@@ -1003,6 +1020,7 @@ mod tests {
             functions: &functions,
             io_window: false,
             window,
+            high: Window64::above_ram(0),
         };
         let board = Board {
             pvpanic: true,
@@ -1066,6 +1084,7 @@ mod tests {
                 functions: &[(1, 16)],
                 io_window,
                 window: Window::KERNEL,
+                high: Window64::above_ram(0),
             };
             let t = build_firmware(1, Some(root), board);
             let d = dsdt_of(&t);
@@ -1085,6 +1104,7 @@ mod tests {
             functions: &[(2, 17)],
             io_window: false,
             window: Window::KERNEL,
+            high: Window64::above_ram(0),
         };
         let board = Board {
             pvpanic: true,
@@ -1119,12 +1139,13 @@ mod tests {
     fn pci0_crs_has_io_window_with_io_bars() {
         // after the configuration ports' IO descriptor, before the memory window
         let crs = [&PCI0_CRS[..24], &IO_WINDOW_CRS, &PCI0_CRS[24..]].concat();
-        let named = [&b"\x08_CRS\x11\x48\x04\x0a\x44"[..], &crs].concat();
+        let named = [&b"\x08_CRS\x11\x46\x07\x0a\x72"[..], &crs].concat();
         for functions in [&[][..], &[(1, 16), (4, 19)]] {
             let root = RootBridge {
                 functions,
                 io_window: true,
                 window: Window::KERNEL,
+                high: Window64::above_ram(0),
             };
             let t = build_tables(1, ACPI_NVS.0, &[], Some(root), true, Board::default());
             let d = dsdt_of(&t);
@@ -1146,10 +1167,11 @@ mod tests {
                 functions,
                 io_window: false,
                 window: Window::KERNEL,
+                high: Window64::above_ram(0),
             };
             let t = build_tables(2, ACPI_NVS.0, &[], Some(root), true, Board::default());
             let d = dsdt_of(&t);
-            assert!(has(d, &[&b"\x08_CRS\x11\x37\x0a\x34"[..], &PCI0_CRS].concat()));
+            assert!(has(d, &[CRS_NAME, &PCI0_CRS].concat()));
             assert!(!has(d, &IO_WINDOW_CRS[..6]), "no WordIO descriptor");
             assert_eq!(
                 t.blobs,
@@ -1179,15 +1201,27 @@ mod tests {
         for (low_end, start, len) in [(3 * gib, 0xc000_0000u32, 0x3c00_0000u32), (2 * gib, 0x8000_0000, 0x7c00_0000)] {
             let window = crate::pci::chipset::window(low_end).unwrap();
             assert_eq!((window.start(), window.end()), (start, 0xfc00_0000));
-            let root = RootBridge { functions: &[(1, 16)], io_window: false, window };
+            let root = RootBridge { functions: &[(1, 16)], io_window: false, window, high: Window64::above_ram(0) };
             let t = build_tables(1, ACPI_NVS.0, &[], Some(root), true, Board::default());
             let d = dsdt_of(&t);
             assert_eq!(sum(d), 0);
             let crs = [&PCI0_CRS[..24], &dword(window), &PCI0_CRS[50..]].concat();
-            assert!(has(d, &[&b"\x08_CRS\x11\x37\x0a\x34"[..], &crs].concat()), "{window:x?}");
+            assert!(has(d, &[CRS_NAME, &crs].concat()), "{window:x?}");
             assert_eq!(dword(window)[22..26], len.to_le_bytes());
             assert!(!has(d, &PCI0_CRS[24..50]), "not the kernel window");
         }
+        // The 64-bit window in the QWordMemory (PCI0_CRS[50..96]): 32 GiB from 32 GiB above, 64 GiB with 32 GiB of RAM.
+        let qword = &PCI0_CRS[50..96];
+        assert_eq!(qword[14..22], (32 * gib).to_le_bytes());
+        assert_eq!(qword[22..30], (64 * gib - 1).to_le_bytes());
+        assert_eq!(qword[38..46], Window64::SIZE.to_le_bytes());
+        let high = Window64::above_ram(36 * gib);
+        let root = RootBridge { functions: &[(1, 16)], io_window: false, window: Window::KERNEL, high };
+        let t = build_tables(1, ACPI_NVS.0, &[], Some(root), true, Board::default());
+        let mut crs = PCI0_CRS;
+        put(&mut crs, 50 + 14, &(64 * gib).to_le_bytes());
+        put(&mut crs, 50 + 22, &(96 * gib - 1).to_le_bytes());
+        assert!(has(dsdt_of(&t), &[CRS_NAME, &crs].concat()), "the 64-bit window at 64 GiB");
     }
 
     /// FNV-1a 64 (fixed, so the digests below are stable across runs and toolchains).

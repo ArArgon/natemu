@@ -256,6 +256,7 @@ mod tests {
             functions: &functions,
             io_window: false,
             window,
+            high: crate::pci::platform::Window64::above_ram(0),
         };
         acpi::build_firmware(vcpus, pci.then_some(root), board)
     }
@@ -512,6 +513,7 @@ mod tests {
             functions: &functions,
             io_window: false,
             window: crate::pci::chipset::window(3 << 30).unwrap(),
+            high: crate::pci::platform::Window64::above_ram(0),
         };
         let devices = served(&acpi::build_firmware(4, Some(root), board));
         let (tables_at, rsdp_at) = (0x7ff0_0000u64, 0x7fef_f000u64);

@@ -168,9 +168,12 @@ impl PciSubclass for Subclass {
     }
 }
 
-/// The function's BAR requests: BAR0 the framebuffer of `vram_len` bytes, BAR2 the registers.
+/// The function's BAR requests: BAR0 the framebuffer of `vram_len` bytes, BAR2 the registers. BAR0 is a 32-bit BAR up
+/// to [`super::VRAM_MIB_32BIT_MAX`] MiB, as it always was, and a 64-bit one above (placed in the 64-bit window above
+/// RAM, by natemu in a kernel boot and by the firmware in a firmware boot). Prefetchable either way.
 pub fn requests(vram_len: u64) -> Vec<(u8, BarKind, u64)> {
-    vec![(0, BarKind::Mem32, vram_len), (2, BarKind::Mem32, REGISTERS_LEN)]
+    let kind = if vram_len > super::VRAM_MIB_32BIT_MAX << 20 { BarKind::Mem64 } else { BarKind::Mem32 };
+    vec![(0, kind, vram_len), (2, BarKind::Mem32, REGISTERS_LEN)]
 }
 
 /// The configuration space of the identity above, with `requests`' BARs.

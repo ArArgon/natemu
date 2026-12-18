@@ -37,13 +37,16 @@ pub struct Mode {
     pub big_endian: bool,
 }
 
-/// The framebuffer's least and greatest size, in MiB (`[display] vram_mib`, a power of two between them). The greatest is
-/// what launch-time BAR placement admits beside BAR2 and the other functions (`crate::pci::place`): memory BARs go
-/// from the PCI window's start + 2 MiB upward, largest first, naturally aligned, so a 128 MiB BAR0 lands at E8000000H
-/// and fills the window to its end, leaving no room for anything after it; 64 MiB lands at E4000000H with 128 MiB above
-/// it free (`vram_max_is_what_placement_admits`). 64 MiB holds two frames of 2560 x 1600, the largest snapshot.
+/// The framebuffer's least and greatest size, in MiB (`[display] vram_mib`, a power of two between them). Up to
+/// [`VRAM_MIB_32BIT_MAX`] BAR0 is a 32-bit BAR in the 32-bit PCI window, as it always was; above it BAR0 is a 64-bit
+/// BAR in the 64-bit window above RAM (`crate::pci::platform::Window64`, `vram_max_is_what_placement_admits`). The
+/// greatest is what the mapped device memory admits (`natemu_abi::execution::MAX_MAPPED_BYTES`, 256 MiB in all): 256
+/// MiB fits only with no other mapped BAR. 64 MiB holds two frames of 3840 x 2160, the largest snapshot, as the
+/// driver's mode check needs; a compositor's own buffers beside the console's need 128.
 pub const VRAM_MIB_MIN: u64 = 4;
-pub const VRAM_MIB_MAX: u64 = 64;
+pub const VRAM_MIB_MAX: u64 = 256;
+/// The largest framebuffer with a 32-bit BAR0: every configuration from before the 64-bit window keeps its BAR.
+pub const VRAM_MIB_32BIT_MAX: u64 = 64;
 
 /// A launch's display (`[display]`): `vram_mib` MiB of framebuffer and the EDID's preferred mode, `width` x `height`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,7 +152,9 @@ impl Display {
 }
 
 /// The largest picture a snapshot takes (`snapshot` refuses a larger one rather than encode it).
-pub const SNAPSHOT_MAX: (u32, u32) = (2560, 1600);
+/// 3840 x 2160: a 4K picture. Its answer is one line of base64 PNG, about 32 MiB for a noisy picture: the control
+/// server queues and writes an answer whole whatever its length (`OUTPUT_CAP` bounds only the lines waiting behind it).
+pub const SNAPSHOT_MAX: (u32, u32) = (3840, 2160);
 
 /// Why there is no snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -664,20 +669,21 @@ mod tests {
         assert!(seen_a > 0 && seen_b > 0, "the reader saw both ({seen_a}, {seen_b})");
     }
 
-    /// `[display]`'s rules: the framebuffer a power of two from 4 to 64 MiB, a preferred mode the EDID describes, two
+    /// `[display]`'s rules: the framebuffer a power of two from 4 to 256 MiB, a preferred mode the EDID describes, two
     /// frames of it in the framebuffer; each refusal names its key.
     #[test]
     fn spec_check() {
         let spec = |vram_mib, width, height| Spec { vram_mib, width, height };
         assert_eq!(Spec::default(), spec(32, 1024, 768));
         let fine = [spec(16, 1024, 768), spec(4, 640, 480), spec(64, 2560, 1600), spec(32, 2560, 1600), spec(4, 64, 64)];
-        for ok in [&fine[..], &[spec(64, 4095, 2048)]].concat() {
+        let high = [spec(128, 3840, 2160), spec(256, 3840, 2160), spec(128, 1024, 768)];
+        for ok in [&fine[..], &high[..], &[spec(64, 4095, 2048)]].concat() {
             assert_eq!(ok.check(), Ok(()), "{ok:?}");
         }
         for (bad, key, what) in [
             (spec(3, 640, 480), "display.vram_mib: 3:", "not a power of two"),
             (spec(2, 640, 480), "display.vram_mib: 2:", "below 4"),
-            (spec(128, 1024, 768), "display.vram_mib: 128:", "above what placement admits"),
+            (spec(512, 1024, 768), "display.vram_mib: 512:", "above the mapped total"),
             (spec(0, 1024, 768), "display.vram_mib: 0:", "zero"),
             (spec(16, 63, 480), "display.width, display.height: 63 x 480", "too narrow"),
             (spec(16, 640, 4096), "display.width, display.height: 640 x 4096", "too tall"),
@@ -694,9 +700,10 @@ mod tests {
         assert!(spec(8, 1024, 1025).check().is_err());
     }
 
-    /// [`VRAM_MIB_MAX`] is what launch-time placement admits: at 64 MiB the display's BARs place beside every other
-    /// function a launch can have (the virtio functions, the PCI test function, the mapped-memory test function); at
-    /// 128 MiB BAR0 alone fills the window from E8000000H and the next BAR placed is refused (alone, its own BAR2).
+    /// Launch-time placement admits every size: up to 64 MiB the display's 32-bit BARs place in the kernel window beside
+    /// every other function a launch can have (the virtio functions, the PCI test function, the mapped-memory test
+    /// function); above, BAR0 is 64-bit and goes to the 64-bit window's start (32 GiB with RAM below 31 GiB), and the
+    /// other 64-bit BARs above it.
     #[test]
     fn vram_max_is_what_placement_admits() {
         use crate::pci::place::{Request, place};
@@ -716,17 +723,22 @@ mod tests {
         let with_display = |vram_mib: u64| {
             let mut r = others(31);
             r.extend(bochs::requests(vram_mib * MIB).into_iter().map(|q| at(31, 0, q)));
-            place(&r, crate::pci::platform::Window::KERNEL)
+            place(&r, crate::pci::platform::Windows::kernel(0)).unwrap()
         };
-        let placed = with_display(VRAM_MIB_MAX).unwrap();
-        let bar0 = placed.iter().find(|p| p.request.slot == 31 && p.request.bar == 0).unwrap();
-        assert_eq!(bar0.base, 0xe400_0000);
-        // Largest first: the 128 MiB BAR0 fills the window from E8000000H, so the next BAR placed (the 2 MiB 64-bit BAR0
-        // of slot 30, the largest left) finds no room.
-        let e = with_display(VRAM_MIB_MAX * 2).unwrap_err();
-        assert!(e.starts_with("PCI 1e.0 BAR0 (Mem64, 0x200000 bytes): no room left in the memory window"), "{e}");
-        let alone: Vec<_> = bochs::requests(VRAM_MIB_MAX * 2 * MIB).into_iter().map(|q| at(1, 0, q)).collect();
-        assert!(place(&alone, crate::pci::platform::Window::KERNEL).unwrap_err().contains("PCI 01.0 BAR2"), "128 MiB leaves no room even for BAR2");
+        let bar = |placed: &[crate::pci::place::Placed], slot: u8, bar: u8| {
+            let p = placed.iter().find(|p| p.request.slot == slot && p.request.bar == bar).unwrap();
+            (p.request.kind, p.base)
+        };
+        let placed = with_display(VRAM_MIB_32BIT_MAX);
+        assert_eq!(bar(&placed, 31, 0), (BarKind::Mem32, 0xe400_0000));
+        // the mapped test function's 2 MiB 64-bit BAR0 is in the 64-bit window either way
+        assert_eq!(bar(&placed, 30, 0), (BarKind::Mem64, 0x8_0000_0000));
+        for vram_mib in [128, VRAM_MIB_MAX] {
+            let placed = with_display(vram_mib);
+            assert_eq!(bar(&placed, 31, 0), (BarKind::Mem64, 0x8_0000_0000), "{vram_mib}");
+            assert_eq!(bar(&placed, 30, 0), (BarKind::Mem64, 0x8_0000_0000 + vram_mib * MIB), "{vram_mib}");
+            assert!(bar(&placed, 31, 2).1 < 0xf000_0000, "BAR2 stays in the kernel window");
+        }
     }
 
     /// Writes 32-bit pixels at byte `at` (4-aligned) of the framebuffer through its word stores.
@@ -842,12 +854,12 @@ mod tests {
         assert_eq!(d.framebuffer().map(|(m, _)| m), Some(mode(640, 480)));
         set(&d, ENABLE, 0);
         assert_eq!(d.snapshot(), Err(SnapshotError::NotEnabled), "disabled");
-        modeset(&d, 2560, 1600);
-        assert_eq!(d.snapshot().map(|f| (f.width, f.height)), Ok((2560, 1600)), "the largest");
-        modeset(&d, 2561, 1600);
-        assert_eq!(d.snapshot(), Err(SnapshotError::TooLarge { width: 2561, height: 1600 }));
-        modeset(&d, 1024, 1601);
-        assert_eq!(d.snapshot(), Err(SnapshotError::TooLarge { width: 1024, height: 1601 }));
+        modeset(&d, 3840, 2160);
+        assert_eq!(d.snapshot().map(|f| (f.width, f.height)), Ok((3840, 2160)), "the largest");
+        modeset(&d, 3841, 2160);
+        assert_eq!(d.snapshot(), Err(SnapshotError::TooLarge { width: 3841, height: 2160 }));
+        modeset(&d, 1024, 2161);
+        assert_eq!(d.snapshot(), Err(SnapshotError::TooLarge { width: 1024, height: 2161 }));
     }
 
     /// The PNG decodes (with the `png` crate's decoder) to the frame: 8-bit RGB, the same pixels.
