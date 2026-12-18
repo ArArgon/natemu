@@ -1841,6 +1841,9 @@ impl Prepared {
             if let Ok(json) = serde_json::to_string(&self.devices.report()) {
                 crate::perf::line(&format!("devices {json}"));
             }
+            if let Some(gpu) = self.display.as_ref().and_then(|d| d.gpu()) {
+                crate::perf::line(&gpu.perf());
+            }
         }
         self.end();
         let destroyed = machine.destroy();
