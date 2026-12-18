@@ -175,8 +175,10 @@ reads and writes directly; the primitive the Bochs display stands on.
   `LODS`, `CMPS`, `SCAS`) execute element by element through unified `execution/strings.rs`, handling RAM, mapped device
   memory, ROM, unassigned reads/writes, and claimed device MMIO (`fexc_mmio.inc` `StringCompletion` records on translated
   sites, including bulk `FexcRepMovs`/`FexcRepStos`, and the compat-32 `FS`/`GS` system transaction). Plain non-writeback
-  SIMD/FP stores without a scalar completion record (such as `MOVUPS` or `VMOVDQU`) to confirmed unassigned/ROM pages are dropped
-  (`mmio::drop_unassigned_store`, still honoring `--strict-unassigned` and mapped-region remap retries).
+  SIMD/FP stores without a scalar completion record (such as `MOVUPS` or `VMOVDQU`) to confirmed unassigned/ROM pages,
+  or to currently undecoded PCI memory-window pages (e.g., a framebuffer BAR temporarily disabled during guest PCI
+  re-enumeration, classified live via `Direct::page_claim`), are dropped (`mmio::drop_unassigned_store`, still honoring
+  `--strict-unassigned` outside the PCI window and mapped-region remap retries).
 - **Users:** the Bochs display's framebuffer BAR (`crates/host/src/display/`) and natemu's own test function
   (`pci/mapped_testdev.rs`, `[debug] mapped_testdev`).
 

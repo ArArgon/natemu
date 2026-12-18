@@ -511,6 +511,7 @@ impl Bus {
                 present: present.clone(),
                 start: self.windows.low.start().into(),
                 windows: self.windows,
+                mapped: self.table,
             },
             IoWindow { present },
         )
@@ -722,6 +723,9 @@ struct MemoryWindow {
     start: u64,
     /// Both windows: a BAR decodes only wholly inside one of them.
     windows: platform::Windows,
+    /// Published mapped BAR table (shared with the resident's `MappedRegions`). Checked for mapped BARs
+    /// in `page_claim` so a mapped BAR is never reported claimed ahead of `MappedRegions::publish`.
+    mapped: Option<Table>,
 }
 impl MemoryWindow {
     /// The function whose memory BAR decodes `[addr, addr + size)`, lowest (slot, function, BAR) first if BARs
@@ -769,6 +773,28 @@ impl Direct for MemoryWindow {
                 }
             }
             _ => Access::Refused,
+        }
+    }
+    fn page_claim(&self, offset: u64) -> crate::devices::PageClaim {
+        let page = self.start + offset;
+        let end = page + 4096;
+        let unmapped_claimed = self.present.iter().any(|p| {
+            p.f.bars().iter().enumerate().any(|(i, bar)| {
+                bar.filter(|b| decodes(b, self.windows))
+                    .is_some_and(|b| b.base < end && page < b.base + b.len)
+                    && p.f.mapped(i as u8).is_none()
+            })
+        });
+        let mapped_claimed = self.mapped.as_ref().is_some_and(|table| {
+            let (_, regions) = table.read();
+            regions
+                .iter()
+                .any(|r| r.enabled != 0 && r.base < end && page < r.base + r.len)
+        });
+        if unmapped_claimed || mapped_claimed {
+            crate::devices::PageClaim::DynamicClaimed
+        } else {
+            crate::devices::PageClaim::DynamicUnclaimed
         }
     }
 }
@@ -2193,6 +2219,62 @@ mod tests {
             let mut b = Bus::new();
             b.add(3, 0, Stub::new(1, bar(3))).unwrap();
             assert!(b.install(&mut Devices::new(1 << 30)).unwrap().regions.is_empty());
+        }
+
+        #[test]
+        fn pci_window_page_status_tracks_live_bar_decoding() {
+            use natemu_abi::execution::mmio;
+            let (t, _, d) = installed();
+            let b3 = bar0(&d, 3);
+            let d = d.freeze();
+            // Decoding off: write drops as unclaimed master-abort (DONE), read stays CLAIMED (no stale all-ones shadow).
+            assert_eq!(crate::devices::page_status(Some(&d), b3, 1), mmio::DONE);
+            assert_eq!(crate::devices::page_status(Some(&d), b3 + 0x4000, 1), mmio::DONE);
+            assert_eq!(crate::devices::page_status(Some(&d), b3, 0), mmio::CLAIMED);
+            // Enable MEM_EN: BAR0 pages are now claimed for writes (via published MappedRegions).
+            cfg_write(&d, 3, 1, 0, 2, 0b10);
+            assert_eq!(crate::devices::page_status(Some(&d), b3, 1), mmio::CLAIMED);
+            assert_eq!(crate::devices::page_status(Some(&d), b3 + 0x4000, 1), mmio::CLAIMED);
+            // Size probe on a 64-bit BAR in the 64-bit window: low-half probe relocates inside the window,
+            // upper-half probe moves it outside both windows so writes drop, then restore re-enables b3.
+            cfg_write(&d, 3, 4, 0, 4, 0xffff_ffff);
+            assert_eq!(crate::devices::page_status(Some(&d), b3, 1), mmio::DONE);
+            assert_eq!(crate::devices::page_status(Some(&d), b3 + 0xffe0_0000, 1), mmio::CLAIMED);
+            cfg_write(&d, 3, 5, 0, 4, 0xffff_ffff);
+            assert_eq!(crate::devices::page_status(Some(&d), b3 + 0xffe0_0000, 1), mmio::DONE);
+            cfg_write(&d, 3, 5, 0, 4, b3 >> 32);
+            cfg_write(&d, 3, 4, 0, 4, b3 & 0xffff_ffff);
+            assert_eq!(crate::devices::page_status(Some(&d), b3, 1), mmio::CLAIMED);
+            // Unclaimed gap inside the PCI window outside any enabled BAR drops writes.
+            assert_eq!(crate::devices::page_status(Some(&d), b3 + REGION, 1), mmio::DONE);
+            // Disable MEM_EN again (e.g. Windows pci.sys BAR rebalance): writes drop cleanly once more.
+            cfg_write(&d, 3, 1, 0, 2, 0b00);
+            assert_eq!(crate::devices::page_status(Some(&d), b3, 1), mmio::DONE);
+            assert_eq!(crate::devices::page_status(Some(&d), b3, 0), mmio::CLAIMED);
+            // Gap-1 race check: if MappedRegions is still disabled (before `table.publish`), a mapped BAR
+            // must NOT report CLAIMED even if `Function::bars()` already reflects the enable.
+            cfg_write(&d, 3, 1, 0, 2, 0b10);
+            t.publish(0, natemu_abi::execution::cache::MappedRegion {
+                base: 0,
+                len: REGION,
+                alias: MAPPED_VA,
+                enabled: 0,
+            });
+            assert_eq!(crate::devices::page_status(Some(&d), b3, 1), mmio::DONE);
+            // Sub-4 KiB unmapped BAR (256 B) claims its whole 4 KiB page while MEM_EN is set, and drops when off.
+            let mut sub_bus = Bus::new();
+            sub_bus.add(3, 0, Live::new(1, &[(0, BarKind::Mem32, 256, 0)])).unwrap();
+            let mut sub_dev = Devices::new(1 << 30);
+            sub_bus.install(&mut sub_dev).unwrap();
+            let sb = bar0(&sub_dev, 3);
+            let sub_dev = sub_dev.freeze();
+            assert_eq!(crate::devices::page_status(Some(&sub_dev), sb & !4095, 1), mmio::DONE);
+            cfg_write(&sub_dev, 3, 1, 0, 2, 0b10);
+            assert_eq!(crate::devices::page_status(Some(&sub_dev), sb & !4095, 1), mmio::CLAIMED);
+            cfg_write(&sub_dev, 3, 1, 0, 2, 0b00);
+            assert_eq!(crate::devices::page_status(Some(&sub_dev), sb & !4095, 1), mmio::DONE);
+            // Undecoded PCI window writes never pollute outside-device unassigned_pages counts.
+            assert!(d.report().unassigned_pages.is_empty());
         }
     }
 }

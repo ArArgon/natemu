@@ -189,12 +189,15 @@ pub(super) fn drop_unassigned_store(
     if !natemu_abi::execution::is_plain_store(unsafe { (elr as *const u32).read() }) {
         return;
     }
+    let seq = super::mapped_seq();
     if device.iter().flatten().any(|&g| mapped(g).is_some() && !super::lapic::claims(g) && !rom(g)) {
         super::reset_shadows(s);
         return;
     }
     let pages = [device[0].map(|g| g & !4095), device[1].map(|g| g & !4095)];
-    if pages.iter().flatten().any(|&g| super::lapic::claims(g) || cache::control().claimed(g)) {
+    // Do not consult or populate `claimed_pages` here: a dynamic PCI memory-window page whose BAR
+    // was enabled earlier and later disabled must be classified live so vector writes drop cleanly.
+    if pages.iter().flatten().any(|&g| super::lapic::claims(g)) {
         return;
     }
     for (k, gpa) in pages.into_iter().enumerate() {
@@ -208,7 +211,16 @@ pub(super) fn drop_unassigned_store(
         match classify_site_page(s, f, b, site, gpa, true) {
             status::DONE => {}
             status::CLAIMED => {
-                cache::control().remember_claim(gpa);
+                // Re-check mapped regions (and `mapped_seq` for rapid 0->1->0 BAR flips) in case a peer
+                // concurrently changed a mapped BAR before its shootdown reached us: reset shadows to retry.
+                if super::mapped_seq() != seq
+                    || device
+                        .iter()
+                        .flatten()
+                        .any(|&g| mapped(g).is_some() && !super::lapic::claims(g) && !rom(g))
+                {
+                    super::reset_shadows(s);
+                }
                 return;
             }
             status::UNASSIGNED => refuse(*s, f, b, site, status::UNASSIGNED),

@@ -73,12 +73,27 @@ pub trait Device: Send {
         None
     }
 }
+/// How a [`Direct`] range claims a 4 KiB page for `REQUEST_PAGE` ([`serve_page`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageClaim {
+    /// Fixed device page claimed for the VM's lifetime (resident may cache in `claimed_pages`).
+    Fixed,
+    /// Dynamic bus window (e.g. PCI) with a live BAR currently overlapping `[page, page + 4096)`.
+    DynamicClaimed,
+    /// Dynamic bus window with no BAR currently overlapping `[page, page + 4096)`: writes drop as
+    /// unclaimed master-aborts, while reads stay `CLAIMED` so no permanent all-ones shadow is
+    /// installed over a page where a non-mapped BAR may later be enabled.
+    DynamicUnclaimed,
+}
 /// MMIO accesses of a device that serialises them itself: [`serve`] and [`serve_poll`] call it without the outer
 /// mutex, so a vCPU never holds that mutex while waiting for the device's own lock. Same contract as [`Device::access`]
 /// and [`Device::poll`].
 pub trait Direct: Send + Sync {
     fn access(&self, vcpu: usize, offset: u64, size: u64, value: Option<u64>) -> Access;
     fn poll(&self, vcpu: usize, token: u64) -> Access;
+    fn page_claim(&self, _offset: u64) -> PageClaim {
+        PageClaim::Fixed
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
@@ -459,7 +474,7 @@ pub(crate) fn serve_page(area: Area, state: &mut State, devices: Option<&Devices
     area.write_record(MMIO_OFFSET, m);
     state.reply = exec::REPLY_PAGE;
 }
-fn page_status(devices: Option<&Devices>, gpa: u64, write: u64) -> u64 {
+pub(crate) fn page_status(devices: Option<&Devices>, gpa: u64, write: u64) -> u64 {
     let m = Mmio {
         gpa,
         write,
@@ -467,9 +482,17 @@ fn page_status(devices: Option<&Devices>, gpa: u64, write: u64) -> u64 {
     };
     match devices {
         Some(d) if m.write <= 1 && m.gpa % 4096 == 0 && m.gpa < 1 << 40 && d.not_ram(m.gpa, m.gpa + 4096) => {
-            match d.find(m.gpa) {
-                // The resident caches the claim for the run: only a frozen registry may make one.
-                Some(_) if d.frozen => mmio::CLAIMED,
+            match d.entry(m.gpa) {
+                // The resident caches static claims for the run: only a frozen registry may make one.
+                Some((_, direct, offset)) if d.frozen => {
+                    let claim = direct
+                        .as_ref()
+                        .map_or(PageClaim::Fixed, |dir| dir.page_claim(offset));
+                    match claim {
+                        PageClaim::DynamicUnclaimed if m.write == 1 => mmio::DONE,
+                        _ => mmio::CLAIMED,
+                    }
+                }
                 Some(_) => panic!("device registry not frozen"),
                 None => {
                     d.page_counts
