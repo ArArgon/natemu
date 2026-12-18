@@ -302,7 +302,9 @@ round trip, FEX IR/register allocation, and host admission for covered 64-bit bl
   far-forwarding stub). `EmittedBlock::hot_body_end` gives the exact hot/cold split point so unslotted Tier-0 blocks
   split in `cache::place_tier0` and `cache::copy` (`cache::split` re-points cold `kind::SPLIT` stub returns to
   `hot_at()`, restored by `admitted_tier0_return()` in `unlinked_word`/`share`/`copy`; `SLOTTED` blocks keep
-  `hot_size = 0`). Eligible 64-bit user unslotted Tier-0 blocks (`EmitConfig::pic = true`, non-global,
+  `hot_size = 0`). Eligible 64-bit user unslotted Tier-0 blocks on ASLR-shared pages (`is_multi_va(gpa0)`, tracked in a
+  lock-free 16 KiB per-store-epoch bitset when a second distinct VA maps the same physical frame, so
+  single-process V8/SpiderMonkey JIT pages stay non-PIC; `EmitConfig::pic = true`, non-global,
   `pic::reaches`, `REUSE_ON`, unfenced) emit `fexc`-PIC-ABI-identical code directly in one pass (`pic::STORE_BASE`
   at `+0`, `pic::form` 2–3 word RIP moves within `±16 MiB` and 4-word `pic::form_wide` via `SCR_T4` (`x24`) for
   `16 MiB <= |k| < 2 GiB` (`pic::WIDE_REACH`, matched by `pic_page(va)` / `pic::reaches`), aborting with
@@ -310,10 +312,13 @@ round trip, FEX IR/register allocation, and host admission for covered 64-bit bl
   `TRANSLATION | PIC | TIER0` (`| GUARDED` when `ctlb_frame_ok`) with a split-PIC hot zone (`pic_pad = 8` in
   `Block::hot_body_for` and `cache::split`, placing `AND_PAGE` at `hot_body - 4` and `STORE_BASE` at `hot_body + 0`
   so `guard_words_pic` and `full_entry_at` enter the hot copy directly; `low_cr3()` L1 fills bypass `guard_words_pic`
-  straight to `full_entry_at`). When `tier0` is enabled, eligible single-page 64-bit user `fexc` blocks also place
-  directly as `TRANSLATION | PIC` (`| GUARDED`, preserving hot/cold splitting), `prelink_placed` prelinks direct
-  `Form::Local` / `Form::GuardedPic` exits out of `TRANSLATION | PIC` sources, and `lookup_with_page_record` probes
-  `shared_fast` (frame-key L2) before linear L2 on eligible 64-bit user misses. Non-PIC Tier-0 blocks keep `RELOC_MOVE` relocations so lazy `cache::share` applies
+  straight to `full_entry_at`). When `reused()` matches a non-PIC `TIER0` template at a second ASLR virtual page, it marks `multi_va` and
+  upgrades directly via `try_tier0(pic = true)` instead of `cache::copy`. When `tier0` is enabled and
+  `is_multi_va(gpa0)` is set, eligible single-page 64-bit user `fexc` blocks also place directly as
+  `TRANSLATION | PIC` (`| GUARDED`, preserving hot/cold splitting), `prelink_placed` prelinks direct
+  `Form::Local` / `Form::GuardedPic` exits out of `TRANSLATION | PIC` sources (checking `pic::reaches` and
+  `WALK_GLOBAL == 0`), and `lookup_with_page_record` probes `shared_fast` (frame-key L2) before linear L2 on
+  `multi_va` 64-bit user misses. Non-PIC Tier-0 blocks keep `RELOC_MOVE` relocations so lazy `cache::share` applies
   automatically. Tier-0 blocks share the exact same lifetime as `fexc` blocks
   (R4 page-gen kill, R5 whole-store flush). `Block::flags` bit `TIER0` (`1 << 26`) is diagnostic only.
 - **Counters (`Tier0Stats`, `k1.tier0`):** per-vCPU compilation, refusal, size, stage-tick (`mark`/`decode`/`emit`/`icache`/

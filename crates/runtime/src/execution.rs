@@ -2320,7 +2320,8 @@ fn lookup_with_page_record(
         && cache::shares(context)
         && cache::user(context)
         && !cache::bits32(context)
-        && flags0 & cache::WALK_GLOBAL == 0;
+        && flags0 & cache::WALK_GLOBAL == 0
+        && cache::is_multi_va(gpa0);
     let mut sf_unknown = false;
     if shared_first {
         if let Some((b, walked)) = shared_fast(
@@ -2932,6 +2933,9 @@ fn shared_fast(
         }
         return None;
     };
+    if (t.rip ^ rip) >> 12 != 0 && cache::user(context) && !cache::bits32(context) {
+        cache::mark_multi_va(page);
+    }
     let crosses = t.flags & cache::REGION == 0 && (rip & 4095) + u64::from(t.guest_bytes) > 4096;
     let second = if crosses {
         let va1 = (rip & !4095).wrapping_add(4096);
@@ -3504,6 +3508,26 @@ unsafe fn reused(
             let reuse_fences = cache::control().reuse_fences;
             let limited = reuse_fences.iter().any(|&f| page_fenced(f))
                 || page_fenced([s.stop_at, s.stop_at.wrapping_add(1)]);
+            if (b.rip ^ rip) >> 12 != 0 && cache::user(context) && !cache::bits32(context) {
+                cache::mark_multi_va(s.fetch[0]);
+            }
+            let upgrade_tier0_pic = !limited
+                && !crosses
+                && b.flags & (cache::TIER0 | cache::TRANSLATION | cache::PIC) == cache::TIER0
+                && cache::is_multi_va(s.fetch[0])
+                && cache::control().tier0 != 0
+                && cache::control().reuse == area::REUSE_ON
+                && cache::shares(context)
+                && cache::user(context)
+                && !cache::bits32(context)
+                && walk & cache::WALK_GLOBAL == 0
+                && natemu_abi::pic::reaches(rip & !0xfff)
+                && !cache::tier0_wants_slot(context, [s.fetch[0], u64::MAX])
+                && (cache::control().pic_test | cache::control().stop_test | cache::control().store_test) == 0
+                && !cache::page_prefers_fexc(s.fetch[0], fetch_gen[0]);
+            if upgrade_tier0_pic {
+                None
+            } else {
             let need_share = !limited
                 && b.flags & cache::TRANSLATION == 0
                 && !cache::is_unshareable(b)
@@ -3571,6 +3595,7 @@ unsafe fn reused(
                     return ReuseOutcome::TooBig;
                 }
                 Err(kind) => Some(kind),
+            }
             }
         };
         if let Some(k) = kind {
@@ -3693,7 +3718,8 @@ unsafe fn try_tier0(
         && !cache::tier0_wants_slot(context, [gpa0, u64::MAX])
         && !page_fenced([s.stop_at, s.stop_at.wrapping_add(1)])
         && !reuse_fences.iter().any(|&f| page_fenced(f))
-        && (cache::control().pic_test | cache::control().stop_test | cache::control().store_test) == 0;
+        && (cache::control().pic_test | cache::control().stop_test | cache::control().store_test) == 0
+        && cache::is_multi_va(gpa0);
     let mut cfg = natemu_abi::tier0::EmitConfig {
         sse_enabled: s.cpu.cr0 & (CR0_EM | CR0_TS) == 0 && s.cpu.cr4 & CR4_OSFXSR != 0,
         promotion_slot: cache::tier0_wants_slot(context, [gpa0, u64::MAX]),

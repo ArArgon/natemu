@@ -1263,7 +1263,7 @@ pub mod cache {
     /// resident asks before it enters a translation at an address: the stub cannot, so the entry carries it).
     pub const fn pic_page(va: u64) -> bool {
         let base = va & !0xfff;
-        base >= crate::pic::WIDE_REACH && base + crate::pic::WIDE_REACH + 8192 < 1 << 47
+        base >= crate::pic::WIDE_REACH && base.saturating_add(crate::pic::WIDE_REACH + 8192) < 1 << 47
     }
     /// The frame (its page number) a code-TLB entry names; an empty one names none.
     pub const fn ctlb_frame(entry: u64) -> Option<u64> {
@@ -3576,7 +3576,7 @@ pub mod cache {
     pub const SLOTTED: u32 = 1 << 27;
     /// Detached promoted implementation body: in chunks & PC ownership (`ChunkTable`), never in guest lookup/L2/public maps.
     pub const DETACHED: u32 = 1 << 28;
-    /// Stage 2 Variant C single-page multiblock region (`RELOCATABLE = 0` mandatory; `RegionStop[]` follows `Site[]`).
+    /// Stage 2 Variant C single-page multiblock region (`RegionStop[]` follows `Site[]`; may carry `RELOCATABLE`, `TRANSLATION`, and `PIC`, with `Reloc[]` after `RegionStop[]`).
     pub const REGION: u32 = 1 << 29;
     const _: () = assert!(
         TAIL_FLAG & (GUARDED | TIER0 | SLOTTED | DETACHED | REGION | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0

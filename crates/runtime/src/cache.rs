@@ -778,6 +778,59 @@ fn page_gens() -> &'static [AtomicU32] {
         )
     }
 }
+
+/// Lock-free 16 KiB (`131,072`-bit) per-frame ASLR-shared bitset inside the unused upper half of the
+/// shared 2 MiB store header block (`[LOOKUP_VA + 0x10_0000 .. +0x10_4000)`). Cleared inside the
+/// stopped barrier (`reclaim_store_stopped`). Zero `MODE` / `Control` / `Block` ABI change.
+const MULTI_VA_OFFSET: u64 = 0x10_0000;
+const MULTI_VA_WORDS: usize = 2048; // 16 KiB = 131,072 bits (fits in L1D)
+const _: () = assert!(
+    area::store::PROMOTION_OFFSET as usize + core::mem::size_of::<area::store::PromotionStore>()
+        <= MULTI_VA_OFFSET as usize
+);
+const _: () = assert!(
+    MULTI_VA_OFFSET as usize + MULTI_VA_WORDS * 8 <= area::BLOCK
+);
+
+fn multi_va_words() -> &'static [AtomicU64] {
+    unsafe {
+        core::slice::from_raw_parts(
+            (area::store::LOOKUP_VA + MULTI_VA_OFFSET) as *const AtomicU64,
+            MULTI_VA_WORDS,
+        )
+    }
+}
+
+#[inline(always)]
+const fn multi_va_pos(gpa0: u64) -> (usize, u64) {
+    let pfn = gpa0 >> 12;
+    let bit = ((pfn.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> (64 - 17)) as usize;
+    (bit >> 6, 1u64 << (bit & 63))
+}
+
+/// Whether physical frame `gpa0` has been observed at 2+ distinct ASLR virtual pages in this store epoch.
+#[inline(always)]
+pub fn is_multi_va(gpa0: u64) -> bool {
+    let (word, mask) = multi_va_pos(gpa0);
+    (multi_va_words()[word].load(core::sync::atomic::Ordering::Relaxed) & mask) != 0
+}
+
+/// Marks physical frame `gpa0` as ASLR-shared (observed at 2+ distinct virtual pages).
+#[inline(always)]
+pub fn mark_multi_va(gpa0: u64) {
+    let (word, mask) = multi_va_pos(gpa0);
+    let slot = &multi_va_words()[word];
+    if (slot.load(core::sync::atomic::Ordering::Relaxed) & mask) == 0 {
+        slot.fetch_or(mask, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn clear_multi_va() {
+    for w in multi_va_words() {
+        w.store(0, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub fn page_gen(gpa: u64) -> &'static AtomicU32 {
     let page = (gpa >> 12) as usize;
     let gens = page_gens();
@@ -2820,7 +2873,7 @@ pub fn place(
     let staged_sites = unsafe { core::slice::from_raw_parts(object.add(h.sites_offset as usize).cast::<Site>(), h.sites_count as usize) };
     let single_page = source_gpa[1] == u64::MAX
         && (is_region || h.guest_rip >> 12 == h.guest_rip.wrapping_add(u64::from(h.guest_bytes).max(1) - 1) >> 12);
-    let want_direct_pic = (is_region || (control().tier0 != 0 && single_page && natemu_abi::execution::run_test_info(staged, u64::from(size)).is_none()))
+    let want_direct_pic = (is_region || (control().tier0 != 0 && is_multi_va(source_gpa[0]) && single_page && natemu_abi::execution::run_test_info(staged, u64::from(size)).is_none()))
         && relocatable
         && control().reuse == area::REUSE_ON
         && shares(context)
@@ -5559,13 +5612,20 @@ fn direct_limits_held(
         match form {
             Form::GuardedPic if source_pic => any_limit(),
             Form::GuardedPic => {
-                let (first, last) = crate::cache_s1::span_of(
-                    to,
-                    target.guest_bytes,
-                    target.span_lo,
-                    target.flags & REGION != 0,
-                );
-                limited_span(first, last)
+                // Page-wide check: entering any PIC block on a page holding a vCPU limit could
+                // reach that limit via a same-page Form::Local link created by another alias.
+                let page = to & !4095;
+                let end = page.saturating_add(if target.source_gpa[1] != u64::MAX { 8191 } else { 4095 });
+                limited_span(page, end)
+            }
+            Form::Local if source_pic || (target.flags & (PIC | TRANSLATION) != 0) => {
+                // Every entry into a PIC block on a limited page is refused page-wide (resident
+                // lookup/guard_miss_fast/place/try_tier0 check reuse_fenced(page, true), PIC
+                // Form::GuardedPic checks any_limit(), and ABS Form::GuardedPic checks page-wide
+                // above); check page-wide for `to` here so no Form::Local is created on a limited page.
+                let page = to & !4095;
+                let end = page.saturating_add(if target.source_gpa[1] != u64::MAX { 8191 } else { 4095 });
+                limited_span(page, end)
             }
             _ => limited_block(target),
         }
@@ -5734,12 +5794,8 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
             }
             let (vw, vb) = area::x87_varied_bit(to);
             let varied = b.spec != 0 && (c.x87_varied[vw] & vb != 0);
-            if crate::cache_s1::peek_spec_ok(b.spec, varied, Some(source.spec)) {
-                l1_ok = true;
-                b
-            } else {
-                b
-            }
+            l1_ok = crate::cache_s1::peek_spec_ok(b.spec, varied, Some(source.spec));
+            b
         } else {
             source
         };
@@ -5747,17 +5803,27 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
             target
         } else {
             let tp = to >> 12;
-            let Some(gpa0) = (if tp == sp {
-                Some(source.source_gpa[0])
+            let Some((gpa0, flags0)) = (if tp == sp {
+                Some((source.source_gpa[0], if source.flags & PIC != 0 { 0 } else { WALK_GLOBAL }))
+            } else if let Some(ans) = page_answer(to & !0xfff) {
+                Some(ans)
             } else if source.source_gpa[1] != u64::MAX && tp == sp.wrapping_add(1) {
-                Some(source.source_gpa[1])
+                // Page-record miss for source's second page: keep WALK_GLOBAL set so PIC template
+                // lookup never runs without validated leaf flags, while linear lookup_peek still works.
+                Some((source.source_gpa[1], WALK_GLOBAL))
             } else {
-                page_answer(to & !0xfff).map(|(g, _)| g)
+                None
             }) else {
                 continue;
             };
             let mut found_pic: Option<&'static Block> = None;
-            if source.flags & PIC != 0 && control().reuse == area::REUSE_ON && shares(source.context) && !bits32_ctx {
+            if source.flags & PIC != 0
+                && control().reuse == area::REUSE_ON
+                && shares(source.context)
+                && !bits32_ctx
+                && flags0 & WALK_GLOBAL == 0
+                && pic::reaches(to & !0xfff)
+            {
                 let region_mode = if multiblock_enabled() {
                     page_region_mode_live(gpa0)
                 } else {
@@ -5767,17 +5833,17 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
                     let allow_t0 = region_mode == HotPageRegionMode::None;
                     if let (Some(t), _) = template_filtered(to, gpa0, source.context, allow_t0, |va| {
                         let vp = va >> 12;
-                        if vp == sp {
+                        if vp == sp && source.flags & PIC != 0 {
                             MappedPage::Ok(source.source_gpa[0], 0)
-                        } else if source.source_gpa[1] != u64::MAX && vp == sp.wrapping_add(1) {
-                            MappedPage::Ok(source.source_gpa[1], 0)
                         } else if let Some((g, f)) = page_answer(va) {
                             MappedPage::Ok(g, f)
                         } else {
                             MappedPage::Unknown
                         }
                     }) {
-                        if t.flags & TRANSLATION != 0 {
+                        if t.flags & TRANSLATION != 0
+                            && crate::cache_s1::shared_at_ok(t, to, flags0)
+                        {
                             found_pic = Some(t);
                         }
                     }
@@ -6193,6 +6259,7 @@ pub(crate) fn reclaim_store_stopped(preclaim: u8) {
         (*h).record_fill = 0;
         AtomicU64::from_ptr(&raw mut (*h).l2_live).store(0, SeqCst);
         AtomicU64::from_ptr(&raw mut (*h).direct_links).store(0, SeqCst);
+        clear_multi_va();
         let ps = promo_store();
         let (bytes, claims) = (
             AtomicU64::from_ptr(&raw mut (*ps).bytes),
