@@ -174,7 +174,11 @@ case_display_4k() {
     uname -a
     echo "mode $mode, fb0 $(cat /sys/class/graphics/fb0/virtual_size) at $(cat /sys/class/graphics/fb0/bits_per_pixel) bpp"
     dmesg | tail -n 60
+    printf '\033[?25l'
   } > /dev/tty1 || fail "write to tty1"
+  # fbcon's blinking cursor redraws the last two rows of its text cell every 200 ms: hidden, and its blink off, the
+  # picture holds still between the snapshot and the read of the mapped framebuffer
+  echo 0 > /sys/class/graphics/fbcon/cursor_blink 2>/dev/null || true
   echo "DISPLAY-MODE $mode"
   dmesg | grep -e 'root bus resource' -e 'Framebuffer size' | while read -r line; do echo "DISPLAY-DMESG $line"; done
   sleep 1

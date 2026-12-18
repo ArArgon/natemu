@@ -903,8 +903,12 @@ fn large_snapshot_is_answered() {
     let r = rig_full(true, false, Some(d.clone()));
     let mut c = r.client();
     c.send(r#"{"jsonrpc":"2.0","id":1,"method":"snapshot"}"#);
+    // The answer takes about 3 s in a test build (encoding a 25 MB PNG, the dependencies optimised: Cargo.toml) and
+    // under 1 s in a release one; the read waits for it well past the usual patience, which a loaded machine nears.
+    c.stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     let mut line = String::new();
     c.lines.read_line(&mut line).unwrap();
+    c.stream.set_read_timeout(Some(PATIENCE)).unwrap();
     assert!(line.len() > 30 * OUTPUT_CAP, "{} bytes", line.len());
     let v: Value = serde_json::from_str(&line).unwrap();
     let bytes: Vec<u8> = noise.iter().flat_map(|w| w.to_le_bytes()).collect();

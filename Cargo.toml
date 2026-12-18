@@ -41,6 +41,23 @@ opt-level = 2
 [profile.dev]
 panic = "abort"
 
+# The PNG encoder and its deflate optimised in test builds too: a 4K snapshot's PNG takes about 6.4 s unoptimised and
+# 0.46 s optimised (M2 Max), and the control API's tests encode one (`large_snapshot_is_answered`).
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.dev.package.flate2]
+opt-level = 3
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.crc32fast]
+opt-level = 3
+[profile.dev.package.adler2]
+opt-level = 3
+[profile.dev.package.simd-adler32]
+opt-level = 3
+
 # Bounded resident text: avoid unrolling volatile architectural-state copies.
 [profile.release.package.natemu-runtime]
 opt-level = "s"
