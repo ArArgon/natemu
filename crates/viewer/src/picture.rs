@@ -533,10 +533,11 @@ mod tests {
     }
 
     /// A writer publishing as natemu does (odd `seq`, release fence, the fields, even `seq` with release) 200 µs
-    /// apart ( 5000 publications a second, more than any guest flushes), every field a function of one counter, the mode and the
+    /// apart (5000 publications a second, more than any guest flushes), every field a function of one counter, the mode and the
     /// damage union changing each
     /// time, the cursor image every 16th; a reader never takes a header whose fields disagree, nor an image of another
-    /// shape.
+    /// shape. The reader reads until the writer has published 3000 times and it has taken 100 headers and 6 images, or
+    /// for at most 60 s, so a loaded machine that slows either thread only makes the test longer.
     #[test]
     fn the_header_reader_never_sees_a_torn_header() {
         use std::sync::atomic::AtomicBool;
@@ -547,8 +548,9 @@ mod tests {
         word(field::MAGIC).store(MAGIC, Ordering::Relaxed);
         word(field::KIND_VERSION).store(KIND_PRESENT | PRESENT_VERSION << 32, Ordering::Relaxed);
         let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let published = std::sync::Arc::new(AtomicU64::new(0));
         let writer = {
-            let stop = stop.clone();
+            let (stop, published) = (stop.clone(), published.clone());
             std::thread::spawn(move || {
                 let (mut seq, mut n) = (0u64, 0u64);
                 while !stop.load(Ordering::Relaxed) {
@@ -574,13 +576,14 @@ mod tests {
                     }
                     seq += 2;
                     word(field::SEQ).store(seq, Ordering::Release);
+                    published.store(n, Ordering::Relaxed);
                     std::thread::sleep(std::time::Duration::from_micros(200));
                 }
             })
         };
         let (mut taken, mut images, mut shape, mut image, mut misses) = (0, 0, u64::MAX, Vec::new(), 0);
-        let end = std::time::Instant::now() + std::time::Duration::from_millis(600);
-        while std::time::Instant::now() < end {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !(published.load(Ordering::Relaxed) >= 3000 && taken > 100 && images > 5) && std::time::Instant::now() < end {
             let Some(h) = fb.header(shape, &mut image) else { misses += 1; continue };
             if h.seq == 0 {
                 continue; // before the first publication
@@ -600,7 +603,7 @@ mod tests {
         }
         stop.store(true, Ordering::Relaxed);
         writer.join().unwrap();
-        assert!(taken > 100 && images > 5, "{taken} headers, {images} images taken, {misses} reads overtaken, seq {}", fb.seq());
+        assert!(taken > 100 && images > 5, "in 60 s: {taken} headers, {images} images taken, {misses} reads overtaken, seq {}", fb.seq());
         let _ = std::fs::remove_file(path);
     }
 }
