@@ -7,8 +7,9 @@ common-configuration fields go through the MMIO registers' locked path;
 `queue.rs` the queue registers and the checked parse of owned metadata copies;
 `block.rs` virtio-blk, its disk workers and the block owner loop; `net.rs` the
 network frontend and `PacketPort`; `model.rs` the hosted-model engine (`Model`,
-`ModelPort`) behind `console.rs` and `input.rs` (the virtio tablet, PCI only; on
-PCI a device-configuration write goes to `Model::config_write`); `testing.rs` the
+`ModelPort`) behind `console.rs`, `input.rs` (the virtio tablet, PCI only; on
+PCI a device-configuration write goes to `Model::config_write`) and virtio-gpu
+(`crates/host/src/display/virtio_gpu.rs`); `testing.rs` the
 test driver's disk-call schedules. Entropy and network end a request through `Virtio::complete`; block
 completes answered requests in batches. Either way a copy batch publishes whole
 requests: payload and status, used elements, one used index, then a read of the
@@ -378,6 +379,18 @@ gets INTx: the GSI is asserted while the ISR is nonzero, at two exits per interr
 (the ISR read and the level EOI). Lock order: virtio state, then the function's
 configuration space, then MSI-X, then the chipset; no configuration access takes the
 state lock, and Bus Master, BAR0's base and the ISR are published in atomics.
+
+virtio-gpu (`display/virtio_gpu.rs`) is a composite function: its own BARs (the
+Bochs framebuffer and registers) come first and the virtio structures sit in BAR4
+(`Virtio::pci_composite`; MSI-X table and PBA in the same BAR). It is the one
+stated exception to copy-first: a resource's backing is kept as guest-physical
+addresses (numbers, checked to lie in RAM when attached, never pointers) from one
+request to the next, and each `RESOURCE_FLUSH` reads them through
+`Model::request_with`'s `GuestReader`, read-only windowless copies under the
+request's incarnation (a reset overtaking a flush cancels the read, and the
+model publishes nothing). It never writes guest RAM except its replies.
+`ModelPort::config_changed` raises its configuration interrupt (a display
+event) once the driver set DRIVER_OK.
 
 Disk over PCI (branch `halt-poll`, November 14): one request queue per vCPU up to 8
 (VIRTIO_BLK_F_MQ, a vector each), queue size 256, and the

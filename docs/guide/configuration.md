@@ -113,9 +113,10 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `output` | none | A file: what the guest writes to the console is added to its end (created when missing) |
 | | `socket` | none | A Unix socket natemu listens on: a program that connects talks to the guest's console (see below) |
 | `[control]` | `socket` | none | A Unix socket natemu listens on for programs that drive the VM: keyboard and mouse input, quit, status ([the control API](control-api.md)) |
-| `[display]` | `device` | `"none"` | `"bochs"` gives the guest a display (see below) |
-| | `vram_mib` | `32` | The display's video memory in MiB: 4, 8, 16, 32, 64, 128 or 256 |
+| `[display]` | `device` | `"none"` | `"bochs"` or `"virtio-gpu"` gives the guest a display (see below) |
+| | `vram_mib` | `32` (`16` with virtio-gpu) | The display's video memory in MiB: 4, 8, 16, 32, 64, 128 or 256 |
 | | `width`, `height` | `1024`, `768` | The picture size the display tells the guest it prefers |
+| | `max_width`, `max_height` | `3840`, `2160` | virtio-gpu only: the largest size the guest can be asked to take |
 | `[audio]` | `device` | `"none"` | `"hda"` gives the guest a sound card (see below) |
 
 Debug settings (tests and measurements only; the defaults are right for normal use): run `natemu --help-debug` ([below](#debug-tier-0-promotion-profiling-and-counters)).
@@ -391,6 +392,25 @@ width = 1280
 height = 800
 ```
 
+`[display] device = "virtio-gpu"` gives the guest a display that takes the size of the viewer's window: the device QEMU
+calls `virtio-vga`, run by Linux's `virtio_gpu` driver and by Windows' viogpudo (from the virtio-win drivers). Until
+the guest's driver starts, it is the Bochs display above (`vram_mib` of video memory, default 16 here, which the
+firmware and boot screens use); once the driver runs, the guest draws in its own memory and tells natemu what changed,
+so a still screen costs nothing to watch. Resizing the [viewer](viewer.md)'s window asks the guest for that size
+(`set_display_size` in the [control API](control-api.md#set_display_size)), from 64 x 64 up to `max_width` x
+`max_height`; Linux desktops that follow their monitor take it, and Windows does once its `vgpusrv` service is
+installed (run `vgpusrv.exe -i` from the viogpudo folder copied to the disk). natemu keeps the shown picture in memory of
+`max_width` x `max_height` x 4 bytes plus 64 KiB, about 33 MB at the default 3840 x 2160; `max_width` and `max_height` are
+at least `width` and `height` and at most 4095, with the same signal limit as `width` and `height`. Windows draws its
+own mouse pointer unless the driver's `HWCursor` registry value is set to 1.
+
+```toml
+[display]
+device = "virtio-gpu"
+max_width = 2560
+max_height = 1600
+```
+
 ### A tablet
 
 `machine.tablet = true` gives the guest a tablet, a pointing device that reports where the pointer is rather than how
@@ -543,12 +563,13 @@ none) and the key. All of these are found before the VM starts, and the process 
 | `control socket vm.sock: another program listens on this socket` | Another natemu (or program) uses the `[control] socket` path (also `exists and is not a socket`, and a path over 103 bytes) |
 | `console "log": no interrupt line left on mmio (lines 16-23 are all held); use pci` | Every MMIO interrupt line is taken (6 MMIO disks with the NIC and entropy device) |
 | `console "log": PCI slots 1-31 are all used; use mmio or fewer disks on pci` | 29 disks on PCI leave no slot |
-| `c.toml: display.device: unknown display device "vga": bochs or none` | Only the Bochs display exists |
+| `c.toml: display.device: unknown display device "vga": bochs, virtio-gpu or none` | Only the Bochs display and virtio-gpu exist |
 | `c.toml: audio.device: unknown audio device "ac97": hda or none` | Only the HDA sound card exists |
 | `c.toml: display.vram_mib: 3: a power of two from 4 to 256 (MiB)` | `vram_mib` is not 4, 8, 16, 32, 64, 128 or 256 |
 | `display.vram_mib: 256 MiB beside debug.io.mapped_testdev: mapped device memory is at most 256 MiB together` | 256 MiB of video memory leaves no room for the test function's memory |
 | `c.toml: display.width, display.height: 63 x 768: not a mode the EDID can describe (...)` | A side under 64 or over 4095, or a size too large for 60 pictures a second |
 | `c.toml: display.vram_mib: 4 MiB holds fewer than two 1024 x 768 frames; 1024 x 768 needs at least 8` | The video memory is too small for the preferred size |
+| `c.toml: display.max_width, display.max_height: 800 x 600: at least display.width x display.height (1024 x 768) and a mode the EDID can describe (...)` | virtio-gpu's largest size is below the preferred size, or too large |
 | `--set bad: expected key=value` | `--set` without `=` |
 | `--set disk.zz.path: no disk with id "zz" (an override cannot create a device)` | Unknown device id |
 | `--set machine.nope: unknown key; expected one of ...` | Unknown key; the message lists all valid keys |
@@ -575,7 +596,7 @@ none) and the key. All of these are found before the VM starts, and the process 
 - One NIC and one entropy device.
 - A console on MMIO needs one of the interrupt lines 16-23 that no other MMIO device holds, and one on
   PCI a slot after the disks'; a launch without one is refused, naming the console.
-- One display, of at most 64 MiB of video memory (see [A display](#a-display)).
+- One display, of at most 256 MiB of video memory; virtio-gpu is 2D only, with one screen (see [A display](#a-display)).
 - One sound card, output only, 48 kHz 16-bit stereo (see [Sound](#sound)).
 - A UEFI boot keeps the firmware's variables in memory, saved to the VM's variables file (`nvram`) only when natemu
   stops the machine; it has no Secure Boot, and takes OVMF images that need no System Management Mode

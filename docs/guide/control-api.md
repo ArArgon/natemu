@@ -126,8 +126,10 @@ No parameters. Result:
   driver runs, so `pointer_position` is taken. A VM without a tablet has no `tablet` member.
 - `devices.display`: only when the VM has a display: `null` while the guest shows no picture, else the mode, as
   [`framebuffer`](#framebuffer) reports it without `size`
-  (`{"width":1024,"height":768,"stride":4096,"offset":0,"format":"x8r8g8b8"}`). A VM without a display has no
-  `display` member.
+  (`{"width":1024,"height":768,"stride":4096,"offset":0,"format":"x8r8g8b8"}`; with `"kind":"present","version":1`
+  while virtio-gpu shows its own picture). A VM without a display has no `display` member.
+- `devices.display_resizable`: only with a display: whether the guest takes [`set_display_size`](#set_display_size)
+  (true for `[display] device = "virtio-gpu"`, false for Bochs).
 
 ### `power_button`
 
@@ -171,9 +173,56 @@ row `y` starts at byte `offset + y * stride` of the mapping; each pixel is 4 byt
 R and an unused byte in memory (the usual order), `b8g8r8x8` the unused byte, R, G, B (a guest that selected the
 big-endian order). The mapping follows the guest: it is the memory the guest draws into, so it changes as the guest
 draws and stays valid if the guest moves the framebuffer's PCI address. When the mode changes (see
-[`display_changed`](#the-display_changed-notification)) ask again for the new geometry; the descriptor stays the
+[`display_changed`](#the-display_changed-notification)) ask again for the new geometry; while `kind` stays the same, the descriptor stays the
 same object. In a batch, the descriptors of its `framebuffer` answers come with the batch's line, in the order of
 the answers; a `framebuffer` notification sends none. Errors: -32001 and -32004 as for `snapshot`.
+
+With `[display] device = "virtio-gpu"` the guest's own driver draws into its memory and tells natemu what changed;
+from then on (until the guest resets the device) the answer describes natemu's **present object** instead and says so:
+
+```json
+{"width":1600,"height":900,"stride":15360,"offset":65536,"format":"x8r8g8b8","kind":"present","version":1,"size":33243136}
+```
+
+The pixels start at `offset` 65536, rows `stride` = `max_width` x 4 bytes apart whatever the mode, so a mode change never
+moves a row. Before them, a header of 64-bit little-endian words tells a client when to look and what changed:
+
+| Byte | Word |
+| --- | --- |
+| 0 | magic, the bytes `NTMSHM01` |
+| 8 | kind 2 (present) in the low 32 bits, version 1 in the high 32 bits |
+| 16 | the header's length: 65536 |
+| 24 | `seq`: odd while natemu writes the header, even otherwise; it changes with every flush, cursor change and mode change |
+| 32 | enabled: 1 while the virtio picture shows, 0 after a device reset |
+| 40, 48 | width, height |
+| 56 | format: 0 `x8r8g8b8`, 1 `b8g8r8x8` |
+| 64 | stride |
+| 72 | damage `since`: the rectangle below covers every flush published after sequence `since` |
+| 80, 88, 96, 104 | damage x, y, width, height |
+| 112 | cursor shape: goes up by one each time the cursor image changes |
+| 120 | cursor visible: 1 or 0 (the guest draws its own pointer when it uses no hardware cursor) |
+| 128, 136 | cursor x, y: where its hot spot is in the picture (signed) |
+| 144, 152 | the hot spot in the image |
+| 160, 168 | `max_width`, `max_height` |
+| 4096 | the 64 x 64 cursor image, 4 bytes a pixel: B, G, R, alpha |
+
+Read the header as a sequence lock: load `seq` (acquire); if it is the value you last used, nothing changed; if it is
+odd, try again; copy the words you need, then load `seq` again (after an acquire fence) and use the copy only if it is
+the same. If you last used a sequence at or after `since` and the mode is the one you have, only the damage rectangle
+changed; otherwise read the whole picture. Pixels are not under the lock: a row being written may show part of two
+frames, and the next flush heals it. When a `display_changed` says the picture source changed (`kind` appears or
+goes), or `enabled` turns 0, ask `framebuffer` again: the descriptor is then another object.
+
+### `set_display_size`
+
+Parameters `{"width": W, "height": H}`. Asks the guest to take this size (virtio-gpu only): natemu makes it the
+display's preferred size and tells the guest's driver, which sets it as a guest with a desktop that follows its monitor
+does (Linux's `virtio_gpu` with a desktop that follows hotplug; Windows' viogpudo with its `vgpusrv` service
+installed). Result `{}` at once; the mode change comes later as a `display_changed`, or not at all if the guest does not
+follow. Asking for the current size changes nothing. Errors: -32602 when a side is outside 64 to `max_width` or
+`max_height`, with `data` `{"min_width":64,"min_height":64,"max_width":…,"max_height":…}`; -32001 with `data`
+`{"device": "display"}` without a display, `{"device": "virtio-gpu"}` with the Bochs display; -32002 when the run is
+stopping.
 
 ### `audio`
 
@@ -239,8 +288,8 @@ pointer. `x` and `y` are fractions of the guest's screen; natemu turns them into
 taken by the guest is kept, so a client streaming every mouse movement never waits, and a position is answered `{}`
 at once. It is taken only while the guest's driver runs (Linux `virtio_input`, Windows `vioinput` from the virtio-win
 drivers); otherwise it is -32001 naming the tablet, and the client goes on with `pointer_motion`. A position of
-(0, 0) is sent as units (1, 0), 1/32768 of the width to the right, because Windows ignored a report at exactly (0, 0)
-(that the shifted corner moves Windows' pointer is still to be confirmed on Windows).
+(0, 0) is sent as units (1, 0), 1/32768 of the width to the right, because Windows ignored a report at exactly (0, 0);
+with it Windows puts its pointer's tip on the top-left pixel.
 
 Buttons and the wheel go where the client's last pointer event went: after a `pointer_position` the guest took, to
 the tablet (each of its reports carries that client's position, so a click lands where the client last put the
@@ -340,6 +389,8 @@ offset, the display turned off):
 {"jsonrpc":"2.0","method":"display_changed","params":{"enabled":false,"width":0,"height":0,"stride":0,"offset":0}}
 ```
 
+With virtio-gpu the mode carries `"kind":"present","version":1` while it describes the present object.
+
 At most one is sent every 50 ms: changes within that time after one are announced together at its end, with the
 mode as it is then, so the last notification always gives the current state. A guest that flips pages quickly
 therefore costs a client at most 20 lines a second. Only changes after a client connected are announced; ask
@@ -367,7 +418,7 @@ within one 50 ms window); one that ends with no driver, as it began, sends nothi
 | -32600 | Invalid request: not a request object, `jsonrpc` not `"2.0"`, `method` not a string, `params` neither object nor array, an id that is not a number, string or null, an unknown member, an empty batch |
 | -32601 | Method not found |
 | -32602 | Invalid params: wrong or missing parameters, an unknown event type or key name, a motion beyond 65535; `data` says what |
-| -32001 | The device the request needs is absent: `data` is `{"device": "ps2"}`, `{"device": "tablet"}`, `{"device": "power_button"}`, `{"device": "display"}` or `{"device": "audio"}` |
+| -32001 | The device the request needs is absent: `data` is `{"device": "ps2"}`, `{"device": "tablet"}`, `{"device": "power_button"}`, `{"device": "display"}`, `{"device": "virtio-gpu"}` or `{"device": "audio"}` |
 | -32002 | The run is stopping: the request was not carried out |
 | -32003 | The guest took no input for 5 seconds; the events not yet delivered were dropped |
 | -32004 | The display shows no picture: the guest has not turned it on (`snapshot`, `framebuffer`) |
@@ -392,8 +443,8 @@ An error's `message` is a short English phrase; programs should look at `code`.
 This is protocol 1, reported by `query_status`. Names on the wire do not change: renaming a method, a field, an event
 type or a key name would be a new protocol version. New methods, new event types, new key names, new members in a
 result and new notifications may be added within protocol 1, so a client should ignore members and notifications it
-does not know. The display's methods, error codes and notification, and the tablet's event, status member and
-notification were added this way.
+does not know. The display's methods, error codes and notification, the tablet's event, status member and
+notification, and virtio-gpu's `set_display_size`, `display_resizable` and `kind`/`version` were added this way.
 
 ## Examples
 

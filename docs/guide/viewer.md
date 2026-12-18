@@ -25,6 +25,14 @@ window scales the picture, keeping its shape. Until the guest's display driver l
 1920 x 1080 guest in a 960 x 540 window, which on a Retina screen is one guest pixel per screen pixel, sharp and
 cheaper to draw. `natemu-viewer --help` lists the options.
 
+With `[display] device = "virtio-gpu"` ([A display](configuration.md#a-display)) it goes the other way once the guest's
+driver runs: the window opens at the guest's first size and then keeps the size you give it, and about 150 ms after you
+stop resizing it asks the guest to take the window's size (its points divided by `--scale`), so a Linux desktop or
+Windows with viogpudo fills the window at one guest pixel per `--scale` points. If the guest uses a hardware mouse
+pointer (Linux always; Windows with the driver's `HWCursor` set to 1), the Mac pointer takes its image over the picture
+in absolute mode, so it never lags behind the guest; with the mouse captured the viewer draws it into the picture.
+This path is unit-tested; its first interactive check against a running guest is still pending.
+
 - **Keyboard:** while the window has focus, keys go to the guest, named by their place on a US keyboard (the Command
   keys are the guest's Windows/Meta keys). The guest's keyboard layout decides what a key types. Command-Q still quits
   the viewer. Caps Lock does not reach the guest yet: macOS reports it only as a lock state, which winit does not pass on.
@@ -60,7 +68,10 @@ The viewer opens three connections to the socket (the third for sound, below). O
 framebuffer's shared memory and maps it read-only. The Bochs display does not say when or where the guest drew, so the
 viewer looks about 60 times a second, compares the picture with the one it last showed, and draws only when something
 changed (or the window's size or the mode did). After a second with no change and no input it looks 20 times a second
-instead, and goes back to 60 at the next change or key. Comparing costs little; drawing does, because the whole window's image
+instead, and goes back to 60 at the next change or key. With virtio-gpu the framebuffer is natemu's present object,
+whose header says when the guest last flushed and which rectangle changed ([control API](control-api.md#framebuffer)):
+each look reads one word, does nothing while it stands still, and otherwise copies only the changed rectangle before
+drawing the window. Comparing costs little; drawing does, because the whole window's image
 goes to Core Animation even when only the cursor blinked, so a guest that changes its picture often (scrolling text, a
 blinking cursor) costs some CPU, less at a smaller `--scale`. It follows
 `display_changed` for the mode and closes on `stopped`. On the second connection it sends `send_input`, one request at

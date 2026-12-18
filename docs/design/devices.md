@@ -42,9 +42,11 @@ the concurrency contract).
 - **Interrupt routing** is natemu's own (`_PRT` from `boot/acpi.rs`), not the PIIX3 link registers.
 - **Placement order** (`linux.rs`, `place`): the disks, network, console and other virtio devices first, then the
   functions added later, each at the lowest slot still free and, on INTx, the next line after every earlier function's,
-  in this fixed order: the test functions, the display, the tablet, the sound card. A new kind of device goes at the end
-  of the list, so turning a device on never moves one that was there before (unit test
-  `audio_comes_after_the_tablet_and_moves_nothing`).
+  in this fixed order: the test functions, the display, the tablet, the sound card. The display takes its slot in that
+  order whichever device it is, but only virtio-gpu has an INTx line, and that line comes after the sound card's. A new
+  kind of device goes at the end of the list, so turning a device on (or choosing virtio-gpu over Bochs) never moves one
+  that was there before (unit tests `audio_comes_after_the_tablet_and_moves_nothing`,
+  `the_virtio_gpu_line_comes_last_and_moves_nothing`).
 - Test devices (`pci/testdev.rs`, `mapped_testdev.rs`) exist for the framework only, behind `[debug]`.
 
 ## virtio (`virtio/`)
@@ -52,13 +54,16 @@ the concurrency contract).
 `virtio/README.md` is the code map and stays the detailed owner of the transport and owner-loop rules. The shape:
 
 - **Transports.** Modern (VERSION_1) only. MMIO (`mod.rs`, `queue.rs`) and PCI (`pci.rs`: BAR0 with common/ISR/device
-  config/notify/MSI-X table; the PCI common-config fields go through the MMIO registers' locked path, so reset and
+  config/notify/MSI-X table, or another BAR of a composite function that has BARs of its own before it, as virtio-gpu's
+  BAR4; the PCI common-config fields go through the MMIO registers' locked path, so reset and
   ordering are one implementation). `machine.transport` picks one per device kind. Disks count per transport: slots on
   PCI, pages/lines on MMIO.
 - **Copy-first I/O.** A device never holds guest addresses. A virtio owner thread copies the descriptor table and
   available ring into an owned buffer in one RAM window, parses it with natemu's own checked walk (`queue.rs`), does the
   backend work on owned buffers outside every lock, then publishes payload, status, used elements, used index and re-reads
-  the available flags in one batch. A malformed chain sets NEEDS_RESET and a config interrupt; an error after a grant is
+  the available flags in one batch. One stated exception: virtio-gpu keeps a resource's backing as guest-physical
+  addresses (numbers only, checked to lie in RAM when attached) across requests, and reads them at each flush through
+  read-only windowless copies (`Model::request_with`'s `GuestReader`); it never writes guest RAM outside a reply. A malformed chain sets NEEDS_RESET and a config interrupt; an error after a grant is
   fatal to the VM.
 - **Windowless copies** (`Backing::copy_guest_windowless`, `execution/`): in the usual case no vCPU pauses. Written pages'
   code marks are cleared and posted to their holders, the body is copied, a full barrier follows, marks are rechecked, and
@@ -68,7 +73,9 @@ the concurrency contract).
 - **Reset.** Deferred reset closes admission, cancels the pending copy permit and waits until no request of the old
   incarnation is in flight and no window is open. The owner thread is joined before IRQ detach or VM destruction.
 - **Entropy** (`mod.rs`): one 8-entry queue, one request in flight, at most 256 bytes returned.
-- **Hosted models** (`model.rs`): a device written as a `Model` (the console, the tablet) gets the generic queue engine.
+- **Hosted models** (`model.rs`): a device written as a `Model` (the console, the tablet, virtio-gpu) gets the generic
+  queue engine. `Model::request_with` gives a model guest reads during a request (virtio-gpu's flushes), and
+  `ModelPort::config_changed` raises a configuration interrupt once the driver is running.
   Its device configuration is `Model::config`; on PCI a 1, 2 or 4-byte write inside it goes to `Model::config_write`
   (block and network ignore such writes; MMIO refuses them). `ModelPort::deliver_all` queues a group of messages whole
   or not at all.
@@ -143,8 +150,29 @@ offset, byte order) under one lock with its change counter. `Display::snapshot` 
 (PNG via a crate; a row may be part old, part new, as scan-out; at most 3840 x 2160, `SNAPSHOT_MAX`, whose answer is one
 line of up to about 32 MiB of base64); `Display::framebuffer` hands the mode with a read-only
 descriptor for a client to map. `Spec::check` refuses video memory with fewer than two frames of the preferred size
-(Linux drops modes over half of video memory). No VNC; virtio-gpu is deferred. The device sits at the lowest free PCI slot,
-so a PCI bus exists even when every other device is MMIO.
+(Linux drops modes over half of video memory). No VNC. The device sits at the lowest free PCI slot, so a PCI bus exists
+even when every other device is MMIO.
+
+**virtio-gpu** (`display/virtio_gpu.rs`, `[display] device = "virtio-gpu"`): QEMU's `virtio-vga` shape, one composite
+function 1AF4:1050, class VGA (030000H), revision 1. BAR0 is the Bochs fallback framebuffer (`vram_mib`, default 16) and
+BAR2 its registers, as above, so firmware and boot screens use the Bochs path (OVMF's `QemuVideoDxe` drives 1050 through
+BAR2; `Virtio10Dxe` skips it); BAR4 (32 KiB) holds the virtio structures and MSI-X; it has an INTx line. The model is
+2D only, one scanout: control queue 256, cursor queue 16; VERSION_1 and EDID; `GET_DISPLAY_INFO`, `GET_EDID`,
+`RESOURCE_CREATE_2D` (B8G8R8X8, B8G8R8A8, X8R8G8B8, A8R8G8B8), `UNREF`, `ATTACH_BACKING`, `DETACH_BACKING`,
+`SET_SCANOUT`, `TRANSFER_TO_HOST_2D`, `RESOURCE_FLUSH`, `UPDATE_CURSOR`, `MOVE_CURSOR`. Resources are their guest
+backing only: a transfer is a no-op beyond its checks, and a flush of the scanout's resource reads the flushed rows from
+guest RAM into the **present object** (a shared object, below), which then is the picture `snapshot` and `framebuffer`
+give. Caps: 1024 resources, 2^20 backing entries in all and 16384 per resource (QEMU's limit; Windows' viogpudo attaches
+its whole 16 MiB segment to a smaller resource), a request's readable part at most 262176 bytes; over one,
+`ERR_OUT_OF_MEMORY`. A cursor resource's fourth byte is alpha even in an X format (Linux makes every dumb buffer
+B8G8R8X8). `set_display_size` (`VirtioGpu::set_size`, 64 to `max_width` x `max_height`, default 3840 x 2160) stores the
+size, sets `EVENT_DISPLAY` and raises a configuration interrupt; the guest reads the new display info. A device reset
+returns the picture to the fallback (`display_changed` with the fallback's mode, or disabled), and the owner forgets the
+resources at its next request. Locks: the model's owner lock, then the virtio state lock, then the present writer's,
+then the display's published state. With `debug.run.perf_log` the run ends with a `gpu {..}` line (flushes, bytes read,
+transfers, cursor updates, display events). Checked by the `devices-display` cases `virtio-gpu`, `virtio-gpu-resize`,
+`virtio-gpu-rebind`, the boot case `fw-shell-natemu-virtio-gpu`, and by hand on Windows 10 with viogpudo (December 18,
+2026: binds, follows `set_display_size`, hardware cursor with `HWCursor` = 1, disable and enable).
 
 ## Audio (`hda/`)
 
@@ -191,7 +219,14 @@ descriptor through the control API (`SCM_RIGHTS`). A common header of 32 bytes (
 header length, a sequence word), the header whole 16 KiB pages, then the data. Kind 1 is the audio ring: position
 (frames ever written, stored with release after the data) as the sequence word, then epoch, running, rate, channels,
 sample bytes and capacity (65536 frames); the layout is the [control API's `audio`](../guide/control-api.md#audio).
-Kind 2 is reserved for virtio-gpu's present object. natemu never waits for a reader.
+Kind 2 (version 1) is virtio-gpu's present object: a 64 KiB header, then the pixels at 65536 in rows `max_width x 4`
+apart. Its header, after the common words: `enabled`, `width`, `height`, `format` (0 `x8r8g8b8`, 1 `b8g8r8x8`), `stride`,
+the damage union (`since`, x, y, w, h: every flush published after sequence `since`; a new union starts when the old
+one is older than 100 ms or covers the whole picture, or the mode changed), the cursor (`shape` counting image changes,
+`visible`, the hot spot's `x` and `y`, `hot_x`, `hot_y`), `max_width`, `max_height`, and the 64 x 64 cursor image (B, G,
+R, A) at 4096. The sequence word is a seqlock: odd while the owner thread writes the header (pixels are written before,
+outside it, and may tear), even after; a reader takes a header only when `seq` was even and the same before and after
+it. The layout is the [control API's `framebuffer`](../guide/control-api.md). natemu never waits for a reader.
 
 ## Input, platform devices
 
@@ -204,7 +239,8 @@ Kind 2 is reserved for virtio-gpu's present object. natemu never waits for a rea
   `virtio_input`, Windows `vioinput`) runs it: ABS_X/ABS_Y 0-32767, left, right and middle buttons, REL_WHEEL. It sits at
   the lowest PCI slot free after the display and takes its INTx line after every other function's, so turning it on
   moves nothing. Queue 0 carries events (8 bytes each), one report delivered whole or not at all and ending with
-  SYN_REPORT; queue 1 (status, LEDs) is read and ignored. Live means the driver set DRIVER_OK; every start and reset bumps
+  SYN_REPORT; queue 1 (status, LEDs) is read and ignored. A position of exactly (0, 0) goes out as units (1, 0): Windows'
+  `vioinput` ignored (0, 0), and with (1, 0) its pointer reaches the corner (checked December 18, 2026). Live means the driver set DRIVER_OK; every start and reset bumps
   a change counter, which `TabletInput` reports and waits on.
 - **pvpanic** (`pvpanic.rs`): port 505H, QEMU's contract; PANICKED ends the run `Power(4)` after the usual quiesce;
   CRASH_LOADED is counted and the run continues.
@@ -238,9 +274,9 @@ answer is bounded separately so it never delays that notification. `stopped` is 
   that rewrites BDL entries of a running stream is not followed (Linux does not; the Windows trial played cleanly). The counters' `bdl_mismatch`
   counts runs whose BDL does not add up to CBL, `format_mismatch` runs started with another format (played as 48 kHz
   16-bit stereo all the same).
-- Windows (vioinput) ignored a tablet report at exactly (0, 0) (Windows proof, December 18, 2026), so the control
-  server sends (0, 0) as units (1, 0); that Windows moves its pointer for (1, 0) is to be confirmed at the next Windows
-  proof run.
-- virtio-gpu, NVMe and IDE are not built (multi-BAR PCI exists for them).
+- virtio-gpu: 2D only, one scanout, no blob resources; the viewer rescales the whole window when the guest flushed
+  anything (not only the damaged part), and its present-object path has unit tests but no automated run against a live
+  VM yet.
+- NVMe and IDE are not built (multi-BAR PCI exists for them).
 - IPv6 and a separate contained network process are not built.
 - qcow2 compression is not supported.

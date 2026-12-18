@@ -43,3 +43,15 @@ experiment on the same Mac.
 3D, blob resources, more than one scanout, VNC, clipboard (the design's non-goals); the `desktop-kde` bench variant
 with virtio-gpu (joins once prototype 2 holds, a later change); the gate (pooled by the orchestrator); a Windows
 regression case (its image is not framework-built).
+
+## Outcome (December 18, 2026)
+
+Steps 1-5, 7 and 8 done; step 6 (the Debian KDE desktop by hand) left open. OVMF shows its screen on 1050 (boot case
+`fw-shell-natemu-virtio-gpu`); a Linux guest follows `set_display_size` and the present object carries damage and the
+cursor (devices-display `virtio-gpu`, `virtio-gpu-resize`, `virtio-gpu-rebind`); Windows 10 with viogpudo binds,
+follows 1600x900 and 1280x720 within about a second, shows its hardware cursor with `HWCursor` = 1, survives disable and
+enable, and the tablet's (0,0) fix puts the pointer's tip on the corner (an experiment, M2 Max). The Windows run found
+one defect: viogpudo attaches its whole 16 MiB segment to a 1024x768 resource, which the per-resource backing cap
+refused; the cap is now QEMU's 16384 entries. `virtio-gpu-cursor` was folded into `virtio-gpu`. The viewer's present
+path is unit-tested only; its first run against a live guest is open. Deviations from the design are in the commit
+messages and `docs/design/devices.md`.
