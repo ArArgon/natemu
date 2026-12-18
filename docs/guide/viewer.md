@@ -46,13 +46,17 @@ cheaper to draw. `natemu-viewer --help` lists the options.
   keyboard behind it: the viewer notices after natemu's 5-second limit, lets the mouse go and says so. Likewise, a
   click the guest's tablet driver does not take within 5 seconds sends the window to "click to capture" for 10
   seconds, after which it tries positions again.
+- **Sound:** with a sound card in the VM (`[audio] device = "hda"`, [Sound](configuration.md#sound)) the viewer plays
+  the guest's sound through the Mac's default output, about 40 ms behind the guest. When the VM stops it says how
+  many times the sound ran dry while the guest played (an underrun is a short gap you hear). Without a sound card it
+  stays silent.
 - **Closing the window** closes the viewer only; the VM keeps running. When the VM stops, the viewer closes and says
   why. It exits with status 0 then and when you close it, and 1 when it cannot go on (no such socket, a VM without a
   display, a lost connection).
 
 ## How it works
 
-The viewer opens two connections to the socket. On the first it asks for `framebuffer`, which hands it the
+The viewer opens three connections to the socket (the third for sound, below). On the first it asks for `framebuffer`, which hands it the
 framebuffer's shared memory and maps it read-only. The Bochs display does not say when or where the guest drew, so the
 viewer looks about 60 times a second, compares the picture with the one it last showed, and draws only when something
 changed (or the window's size or the mode did). After a second with no change and no input it looks 20 times a second
@@ -64,6 +68,17 @@ a time; input that arrives meanwhile waits in the viewer, where consecutive mous
 connections are read all the time, since natemu disconnects a client that leaves its notifications unread. When a
 request fails partway (the guest stopped reading input), natemu has dropped its remaining events, so the viewer sends
 that request's key and button releases again: a key let go meanwhile never stays down in the guest.
+
+A third connection asks for `audio` once and maps the ring of the guest's last frames read-only
+([control API](control-api.md#audio)); Core Audio's default output unit calls the viewer for frames, and the viewer
+copies them from the ring, keeping its own place 40 ms behind natemu's (or two of the output's requests, if the Mac's
+output asks for more than 20 ms at a time). natemu plays by the Mac's clock and the output by the sound hardware's, so
+the viewer speeds up or slows down by at most 0.2 % (interpolating between frames) to stay there. If the ring has fewer
+frames than asked, it plays what is there and then silence, counted as an underrun while the guest's stream runs, and
+starts again 40 ms behind once frames come. More than 250 ms behind (the Mac was busy), it jumps ahead. When the guest
+starts its stream again, the viewer keeps its place, so nothing it played is played twice, and stays silent until
+40 ms of the new sound are there; none of this is counted as an underrun. The calls into Core Audio are a
+dozen written in the viewer itself, with no added crate.
 
 The guest's PS/2 mouse reports movement, not positions, so without a tablet the Mac pointer cannot simply be placed
 over the guest's: the viewer captures it instead and sends relative motion. How far the guest's pointer moves then
@@ -78,7 +93,7 @@ It is built on [winit](https://github.com/rust-windowing/winit) (the window and 
 ## Not yet
 
 - Caps Lock (see above).
-- Clipboard, audio, a menu (snapshot, reset, quit the VM).
+- Clipboard, a menu (snapshot, reset, quit the VM).
 - virtio-gpu: with its 2D path the guest says what it changed and when, so the viewer neither looks nor redraws more
   than that; with 3D the picture is a
   GPU surface shared through Metal, which the viewer would add beside today's shared-memory path.

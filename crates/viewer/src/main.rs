@@ -1,6 +1,7 @@
 //! `natemu-viewer SOCKET`: a window on a running natemu's display (docs/guide/viewer.md). It is a client of natemu's
 //! control socket (docs/guide/control-api.md) with two connections: one maps the framebuffer and follows `display_changed`,
-//! the other sends keyboard and mouse input, so a slow `send_input` never holds up the picture.
+//! the other sends keyboard and mouse input, so a slow `send_input` never holds up the picture. A third plays the guest's
+//! sound when the VM has a sound card (`audio`: the ring mapped, played through Core Audio; src/audio.rs).
 //!
 //! The window redraws from the mapped framebuffer about 60 times a second (the Bochs display does not say what
 //! changed). Keys go to the guest while the window has focus. With the guest's tablet driver running (`query_status`,
@@ -12,6 +13,8 @@
 //! so a plain `cargo build` of the workspace works on any host.
 #[cfg(target_os = "macos")]
 mod app;
+#[cfg(target_os = "macos")]
+mod audio;
 #[cfg(target_os = "macos")]
 mod control;
 #[cfg(target_os = "macos")]

@@ -233,6 +233,8 @@ pub struct Io {
     pub pci_testdev: bool,
     pub mapped_testdev: bool,
     pub debugcon: Option<PathBuf>,
+    /// The HDA controller's output as a WAV file (`hda::wav`).
+    pub audio_wav: Option<PathBuf>,
 }
 
 /// The EL0 sampler.

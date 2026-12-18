@@ -181,6 +181,7 @@ fn disk_slots(chipset: Option<u8>) -> impl Iterator<Item = u8> {
 const SHARED_INTX: bool = true;
 
 /// Which devices a launch has and on what transport. The input of [`place`].
+#[derive(Clone)]
 struct Wanted {
     rng: Option<Transport>,
     /// Only virtio disks (`DiskBus::Virtio`); SATA disks share the single AHCI function below.
@@ -198,6 +199,8 @@ struct Wanted {
     display: bool,
     /// The display is the virtio-gpu one ([`crate::display::Device::VirtioGpu`]): it takes an INTx line.
     display_line: bool,
+    /// The audio controller ([`Boot::audio`]).
+    audio: bool,
     /// The virtio tablet ([`Boot::tablet`]).
     tablet: bool,
     /// The slot the machine type's chipset functions hold (a firmware boot: `pci::chipset::SLOT`), which no device here
@@ -220,6 +223,7 @@ impl Wanted {
             mapped_testdev: false,
             display: false,
             display_line: false,
+            audio: false,
             tablet: false,
             chipset: None,
         }
@@ -239,6 +243,8 @@ enum Kind {
     MappedTestDev,
     /// The display ([`crate::display`]): function 0 of its slot; an INTx line only as virtio-gpu.
     Display,
+    /// The audio controller ([`crate::hda`]): function 0 of its slot, an INTx line.
+    Audio,
     /// The virtio tablet ([`crate::virtio::Tablet`]): virtio-PCI only, after the display, with an INTx line.
     Tablet,
 }
@@ -273,7 +279,9 @@ struct Placed {
 /// launch without the display (every launch before it existed) keeps every slot it had, and turning the display on
 /// moves no other function. The tablet ([`Wanted::tablet`]) comes after the display, at the lowest slot still free, and
 /// takes its INTx line after every other function has its own, so no line moves: with shared lines, the round robin's
-/// next line; else the lowest of 16-23 no one holds (none left is a launch error naming `machine.tablet`).
+/// next line; else the lowest of 16-23 no one holds (none left is a launch error naming `machine.tablet`). The audio
+/// controller ([`Wanted::audio`]) comes after the tablet the same way, slot and line, so the order of the late functions
+/// is test functions, display, tablet, audio, and turning any of them on moves none placed before it.
 ///
 /// Per-disk transports exist only in the library: the CLI and the config file have one `transport.disk` for all disks
 /// (`Boot::transports.disk` is read only there, to fill each `DiskSpec::transport`). Which names (`vda`..) Linux gives
@@ -419,6 +427,7 @@ fn place_lines(w: &Wanted, shared: bool) -> Result<Vec<Placed>> {
         (w.mapped_testdev, Kind::MappedTestDev, "debug.mapped_testdev"),
         (w.display, Kind::Display, "display.device"),
         (w.tablet, Kind::Tablet, "machine.tablet"),
+        (w.audio, Kind::Audio, "audio.device"),
     ] {
         if !on {
             continue;
@@ -432,7 +441,7 @@ fn place_lines(w: &Wanted, shared: bool) -> Result<Vec<Placed>> {
             pci: true,
             slot,
             // Unused: `res` is read only off PCI; the test functions and the display have no INTx line, the tablet's
-            // is set below.
+            // and the audio controller's are set below.
             res: boot::acpi::VirtioMmio {
                 uid: 0,
                 base: 0,
@@ -441,21 +450,23 @@ fn place_lines(w: &Wanted, shared: bool) -> Result<Vec<Placed>> {
             intx: 0,
         });
     }
-    // The virtio-gpu display's line, then the tablet's, after every other function's (so no earlier line moves).
-    for (on, kind, err) in [
-        (w.display_line, Kind::Display, "display.device: no interrupt line left for virtio-gpu (lines 16-23 are all held)"),
-        (w.tablet, Kind::Tablet, "machine.tablet: no interrupt line left for the tablet (lines 16-23 are all held)"),
+    // The tablet's line, then the audio controller's, then the virtio-gpu display's, after every other function's:
+    // each later one takes a line only when present, so adding one moves no earlier line.
+    for (on, kind, key) in [
+        (w.tablet, Kind::Tablet, "machine.tablet: no interrupt line left for the tablet"),
+        (w.audio, Kind::Audio, "audio.device: no interrupt line left for the audio controller"),
+        (w.display_line, Kind::Display, "display.device: no interrupt line left for virtio-gpu"),
     ] {
         let Some(i) = out.iter().position(|p| on && p.kind == kind) else { continue };
         let line = if shared {
-            let l = pool.get(next % pool.len().max(1)).copied();
+            let line = pool.get(next % pool.len().max(1)).copied();
             next += 1;
-            l
+            line
         } else {
             let assigned: Vec<u32> = out.iter().filter(|p| p.pci).map(|p| p.intx).collect();
             pool.iter().copied().find(|l| !assigned.contains(l))
         };
-        out[i].intx = line.ok_or(err)?;
+        out[i].intx = line.ok_or(format!("{key} (lines 16-23 are all held)"))?;
     }
     Ok(out)
 }
@@ -685,6 +696,10 @@ pub struct Boot {
     /// device memory, the EDID's preferred mode `width` x `height` ([`crate::display::Spec::check`] refuses others). It
     /// installs the bus even when every virtio device is on MMIO. Default none.
     pub display: Option<crate::display::Spec>,
+    /// The audio controller (`[audio] device = "hda"`, [`crate::hda`]): an Intel HDA controller (ICH6) with one output
+    /// stream, at the lowest PCI slot still free after the display, on an INTx line. Its output goes to the ring the
+    /// control method `audio` hands out, and to `debug.io.audio_wav`. Default off.
+    pub audio: bool,
     /// EL0 sampler (docs/dev/el0-sampler.md; default none): ring each vCPU's sample bell and write
     /// `NAME.samples` and `NAME.objects` ([`crate::sampler`]), with the guest's control port at F8H-FBH
     /// ([`crate::profile_port`]). Only a resident built with its `profile` feature samples; others are never rung.
@@ -745,6 +760,7 @@ impl Boot {
             host_info: false,
             tablet: false,
             display: None,
+            audio: false,
             profile: None,
             firmware: None,
         }
@@ -772,6 +788,7 @@ impl Boot {
             mapped_testdev: self.debug.io.mapped_testdev,
             display: self.display.is_some(),
             display_line: self.display.is_some_and(|d| d.device == crate::display::Device::VirtioGpu),
+            audio: self.audio,
             tablet: self.tablet,
             chipset: self.firmware.is_some().then_some(crate::pci::chipset::SLOT),
         })
@@ -1089,6 +1106,7 @@ impl Boot {
         }
         let mut net = None;
         let mut display = None;
+        let mut hda = None;
         let mut tablet_input = None;
         for p in placed {
             if p.kind == Kind::TestDev {
@@ -1127,6 +1145,16 @@ impl Boot {
                 continue;
             }
             let gsi = if p.pci { p.intx } else { p.res.gsi } as usize;
+            if p.kind == Kind::Audio {
+                let wav = match &self.debug.io.audio_wav {
+                    Some(path) => Some(crate::hda::wav::Wav::open(path)?),
+                    None => None,
+                };
+                let controller = crate::hda::Hda::new(Arc::new(irqs.clone()), gsi, p.slot, wav)?;
+                bus.add(p.slot, 0, controller.clone())?;
+                hda = Some(controller);
+                continue;
+            }
             if p.kind == Kind::Ahci {
                 let mut ports = Vec::new();
                 for d in self.disks.iter().filter(|d| d.bus == DiskBus::Sata) {
@@ -1154,7 +1182,7 @@ impl Boot {
                     }
                     disk
                 }
-                Kind::TestDev | Kind::MappedTestDev | Kind::Display | Kind::Ahci => {
+                Kind::TestDev | Kind::MappedTestDev | Kind::Display | Kind::Ahci | Kind::Audio => {
                     unreachable!("added above")
                 }
                 Kind::Tablet => {
@@ -1220,6 +1248,7 @@ impl Boot {
             board,
             virtio,
             ahci,
+            hda,
             net: Mutex::new(net),
             fexc: self.fexc,
             max_block: self.max_block,
@@ -1305,6 +1334,8 @@ pub struct Prepared {
     board: clock::Board,
     virtio: Vec<Arc<crate::virtio::Virtio>>,
     ahci: Option<Arc<crate::ahci::Ahci>>,
+    /// [`Boot::audio`]: the audio controller.
+    hda: Option<Arc<crate::hda::Hda>>,
     /// The network backend, taken by the run.
     net: Mutex<Option<crate::virtio::Slirp>>,
     fexc: PathBuf,
@@ -1595,6 +1626,9 @@ impl Prepared {
             if let Some(controller) = &self.ahci {
                 controller.stop();
             }
+            if let Some(controller) = &self.hda {
+                controller.stop();
+            }
             stops.end(v);
             // X4: one vCPU's end ends the machine's run; the first to end (not cancelled) is reported as the run's cause.
             if !matches!(stop, Ok(Stop::Cancelled)) {
@@ -1703,6 +1737,19 @@ impl Prepared {
                     result
                 })
             });
+            // The audio controller's owner thread: the CORB/RIRB exchange and the stream's fetches.
+            let hda_thread = self.hda.as_ref().map(|controller| {
+                scope.spawn(|| {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        controller.run(backing, &machine, &stops, &self.cancel)
+                    }))
+                    .unwrap_or_else(|_| Err("hda owner panicked".into()));
+                    if result.is_err() {
+                        owners::cancel_owners(&self.cancel);
+                    }
+                    result
+                })
+            });
             // The network backend ends once the device stops or drains.
             let net = self.net.lock().unwrap().take().map(|backend| {
                 scope.spawn(|| {
@@ -1756,8 +1803,11 @@ impl Prepared {
             if let Some(controller) = &self.ahci {
                 controller.stop();
             }
+            if let Some(controller) = &self.hda {
+                controller.stop();
+            }
             let mut io_result = Ok(());
-            for thread in io.into_iter().chain(ahci_thread).chain(net) {
+            for thread in io.into_iter().chain(ahci_thread).chain(hda_thread).chain(net) {
                 let result = thread
                     .join()
                     .unwrap_or_else(|_| Err("device owner panicked".into()));
@@ -1817,6 +1867,9 @@ impl Prepared {
         // counts on stderr after the run, for `tools/bench/run.py` (`fp_hist`: cause * 8 + class, see `cache::Control`).
         if backing.debug.run.counters {
             backing.report_counters();
+            if let Some(controller) = &self.hda {
+                eprintln!("natemu-hda {}", controller.report());
+            }
         }
         if let Some(e) = supervision.error {
             return Err(e);
@@ -1931,6 +1984,10 @@ impl Prepared {
     /// [`crate::irq::Irqs::busy`] guard while input can still arrive ([`crate::ps2`]).
     pub fn ps2(&self) -> Option<&crate::ps2::Ps2Input> {
         self.ps2.as_ref()
+    }
+    /// [`Boot::audio`]: the audio controller (`None` without one).
+    pub fn audio(&self) -> Option<Arc<crate::hda::Hda>> {
+        self.hda.clone()
     }
     /// [`Boot::tablet`]: the tablet's host input (`None` without the device).
     pub fn tablet(&self) -> Option<crate::virtio::TabletInput> {
@@ -2697,6 +2754,7 @@ mod placement_tests {
             mapped_testdev: false,
             display: false,
             display_line: false,
+            audio: false,
             tablet: false,
             chipset: None,
         }
@@ -2911,7 +2969,7 @@ mod placement_tests {
         for (w, slot) in [
             (wanted(&[], Mmio), 1),
             (wanted(&[Mmio; 3], Mmio), 1),
-            (Wanted { rng: Some(Pci), disks: vec![], net: None, consoles: vec![], ahci: false, testdev: false, mapped_testdev: false, display: false, display_line: false, tablet: false, chipset: None }, 1),
+            (Wanted { rng: Some(Pci), disks: vec![], net: None, consoles: vec![], ahci: false, testdev: false, mapped_testdev: false, display: false, display_line: false, tablet: false, audio: false, chipset: None }, 1),
             (wanted(&[], Pci), 1),
             (wanted(&[Pci], Pci), 4),
             (wanted(&[Pci; 3], Pci), 6),
@@ -2989,6 +3047,72 @@ mod placement_tests {
         assert_eq!(
             place(&Wanted { display: true, display_line: false, tablet: true, ..wanted(&[Pci; 28], Pci) }).unwrap_err(),
             "machine.tablet: PCI slots 1-31 are all used"
+        );
+    }
+    /// The audio controller: after the tablet (both after the display), at the lowest slot still free and on the line
+    /// after the tablet's (a `_PRT` entry). Turning either or both on moves nothing that was there before.
+    #[test]
+    fn audio_comes_after_the_tablet_and_moves_nothing() {
+        for (w, shared, tablet, audio) in [
+            (wanted(&[], Mmio), true, None, (1, 16)),
+            (Wanted { display: true, ..wanted(&[], Mmio) }, true, None, (2, 16)),
+            (Wanted { display: true, ..wanted(&[Pci], Pci) }, true, None, (5, 16)),
+            (Wanted { display: true, ahci: true, ..wanted(&[Pci], Pci) }, true, None, (6, 17)),
+            // The MMIO rng and network hold 17 and 18: the shared pool's line after 16 is 19.
+            (Wanted { display: true, tablet: true, ..wanted(&[], Mmio) }, true, Some((2, 16)), (3, 19)),
+            (Wanted { testdev: true, display: true, tablet: true, ..wanted(&[Pci; 3], Pci) }, true, Some((8, 18)), (9, 19)),
+            (Wanted { testdev: true, display: true, tablet: true, ..wanted(&[Pci; 3], Pci) }, false, Some((8, 21)), (9, 22)),
+        ] {
+            let with_tablet = place_lines(&w, shared).unwrap();
+            let before = place_lines(&Wanted { tablet: false, ..w.clone() }, shared).unwrap();
+            let p = place_lines(&Wanted { audio: true, ..w }, shared).unwrap();
+            assert_eq!(format!("{:?}", &p[..before.len()]), format!("{before:?}"), "nothing else moves");
+            assert_eq!(format!("{:?}", &p[..p.len() - 1]), format!("{with_tablet:?}"), "the tablet does not move");
+            if let Some((slot, line)) = tablet {
+                let t = &p[p.len() - 2];
+                assert_eq!((t.kind, t.slot, t.intx), (Kind::Tablet, slot, line));
+            }
+            let a = p.last().unwrap();
+            assert_eq!((a.kind, a.pci, a.slot, a.intx), (Kind::Audio, true, audio.0, audio.1));
+            let plan = plan_tables(1, boot::ACPI_NVS.0, &p, 1 << 30).unwrap();
+            assert!(plan.functions.contains(&audio), "a _PRT entry");
+        }
+        assert_eq!(
+            place(&Wanted { audio: true, ..wanted(&[Pci; 29], Pci) }).unwrap_err(),
+            "audio.device: PCI slots 1-31 are all used"
+        );
+        assert_eq!(
+            place_lines(&Wanted { tablet: true, audio: true, ..wanted(&[Pci; 5], Pci) }, false).unwrap_err(),
+            "audio.device: no interrupt line left for the audio controller (lines 16-23 are all held)"
+        );
+    }
+    /// The virtio-gpu display's line comes after the tablet's and the audio controller's: with it every function keeps
+    /// its slot and line as with the Bochs display, which has none, and only the display gains one.
+    #[test]
+    fn the_virtio_gpu_line_comes_last_and_moves_nothing() {
+        for (w, shared, line) in [
+            (Wanted { display: true, ..wanted(&[], Mmio) }, true, 16),
+            (Wanted { display: true, ..wanted(&[Pci], Pci) }, true, 16),
+            (Wanted { display: true, tablet: true, audio: true, ..wanted(&[], Mmio) }, true, 20),
+            (Wanted { testdev: true, display: true, tablet: true, audio: true, ..wanted(&[Pci; 3], Pci) }, true, 20),
+            (Wanted { testdev: true, display: true, tablet: true, audio: true, ..wanted(&[Pci; 3], Pci) }, false, 23),
+        ] {
+            let bochs = place_lines(&w, shared).unwrap();
+            let gpu = place_lines(&Wanted { display_line: true, ..w }, shared).unwrap();
+            assert_eq!(bochs.len(), gpu.len());
+            for (b, g) in bochs.iter().zip(&gpu) {
+                if b.kind == Kind::Display {
+                    assert_eq!((b.slot, b.intx, g.slot, g.intx), (b.slot, 0, b.slot, line), "only the display gains a line");
+                } else {
+                    assert_eq!(format!("{b:?}"), format!("{g:?}"), "nothing else moves");
+                }
+            }
+            let d = gpu.iter().find(|p| p.kind == Kind::Display).unwrap();
+            assert!(plan_tables(1, boot::ACPI_NVS.0, &gpu, 1 << 30).unwrap().functions.contains(&(d.slot, d.intx)), "a _PRT entry");
+        }
+        assert_eq!(
+            place_lines(&Wanted { display: true, display_line: true, tablet: true, audio: true, ..wanted(&[Pci; 4], Pci) }, false).unwrap_err(),
+            "display.device: no interrupt line left for virtio-gpu (lines 16-23 are all held)"
         );
     }
     /// An MMIO disk after the PCI disks have taken every disk slot (29 in a kernel boot, 28 with the chipset's slot kept)

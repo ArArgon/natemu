@@ -175,6 +175,38 @@ draws and stays valid if the guest moves the framebuffer's PCI address. When the
 same object. In a batch, the descriptors of its `framebuffer` answers come with the batch's line, in the order of
 the answers; a `framebuffer` notification sends none. Errors: -32001 and -32004 as for `snapshot`.
 
+### `audio`
+
+No parameters. The sound the guest plays (`[audio] device = "hda"`, [Sound](configuration.md#sound)), for a program
+that plays it on the Mac, as `natemu-viewer` does:
+
+```json
+{"kind":"audio","version":1,"size":278528}
+```
+
+The answer's line comes with one file descriptor, passed as for [`framebuffer`](#framebuffer): a shared-memory object of
+`size` bytes, mapped read-only. It is a ring of the last 65536 frames the guest played (about 1.4 s), 48 kHz 16-bit
+stereo, behind a header of 16 KiB. The header is 64-bit little-endian words:
+
+| Byte | Word |
+| --- | --- |
+| 0 | magic, the bytes `NTMSHM01` |
+| 8 | kind 1 (audio) in the low 32 bits, version 1 in the high 32 bits |
+| 16 | the header's length: 16384 |
+| 24 | position: how many frames were ever written; natemu stores it after the frames it counts |
+| 32 | epoch: goes up by one each time the guest starts playing and each time it resets the sound card |
+| 40 | running: 1 while the guest plays, else 0 |
+| 48, 56, 64, 72 | rate 48000, channels 2, bytes per sample 2, capacity 65536 frames |
+
+Frame `f` (counted from the first ever written) is the 4 bytes at `16384 + (f mod 65536) x 4`: the left, then the right
+sample, each a signed 16-bit little-endian number. A reader keeps its own cursor: it reads the position, then the
+frames up to it, and if the position moved on by more than the capacity meanwhile it lost frames and should start
+again from the position. The sound plays by the Mac's clock, so the position moves on at 48000 frames a second while
+the guest plays, whether or not anything reads it; natemu never waits for a reader. A change of epoch means the guest
+started or reset its stream: the new sound follows what the reader had not read yet, so a reader that keeps its
+place plays nothing twice (natemu's viewer does that and waits until it has 40 ms in hand); it is not lost frames. Error: -32001 without
+the sound card.
+
 ## Input events
 
 Each event is an object with a `type` and that type's fields; nothing else is allowed. The vertical axis follows the
@@ -335,7 +367,7 @@ within one 50 ms window); one that ends with no driver, as it began, sends nothi
 | -32600 | Invalid request: not a request object, `jsonrpc` not `"2.0"`, `method` not a string, `params` neither object nor array, an id that is not a number, string or null, an unknown member, an empty batch |
 | -32601 | Method not found |
 | -32602 | Invalid params: wrong or missing parameters, an unknown event type or key name, a motion beyond 65535; `data` says what |
-| -32001 | The device the request needs is absent: `data` is `{"device": "ps2"}`, `{"device": "tablet"}`, `{"device": "power_button"}` or `{"device": "display"}` |
+| -32001 | The device the request needs is absent: `data` is `{"device": "ps2"}`, `{"device": "tablet"}`, `{"device": "power_button"}`, `{"device": "display"}` or `{"device": "audio"}` |
 | -32002 | The run is stopping: the request was not carried out |
 | -32003 | The guest took no input for 5 seconds; the events not yet delivered were dropped |
 | -32004 | The display shows no picture: the guest has not turned it on (`snapshot`, `framebuffer`) |

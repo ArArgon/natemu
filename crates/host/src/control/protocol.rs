@@ -20,6 +20,8 @@ pub enum Call {
     Snapshot(Snapshot),
     /// `framebuffer`: the mode and the framebuffer's descriptor.
     Framebuffer,
+    /// `audio`: the audio ring's kind, version and size, and its descriptor.
+    Audio,
     /// `set_display_size`: the size the guest is asked to take (virtio-gpu).
     SetDisplaySize(DisplaySize),
 }
@@ -292,6 +294,7 @@ impl Request {
                 _ => return Err(bad_params("snapshot takes params {\"format\": \"png\"}".into())),
             },
             "framebuffer" => none(Call::Framebuffer)?,
+            "audio" => none(Call::Audio)?,
             "set_display_size" => match params.clone() {
                 Some(p @ Value::Object(_)) => match serde_json::from_value::<DisplaySize>(p) {
                     Ok(p) => Call::SetDisplaySize(p),
@@ -434,6 +437,7 @@ mod tests {
             assert_eq!(request(&line).unwrap_err().error.code, ErrorCode::InvalidParams, "{line}");
         }
         assert_eq!(request(r#"{"jsonrpc":"2.0","id":5,"method":"framebuffer"}"#).unwrap().call, Call::Framebuffer);
+        assert_eq!(request(r#"{"jsonrpc":"2.0","id":6,"method":"audio"}"#).unwrap().call, Call::Audio);
         assert_eq!(
             request(r#"{"jsonrpc":"2.0","id":6,"method":"set_display_size","params":{"width":1600,"height":900}}"#).unwrap().call,
             Call::SetDisplaySize(DisplaySize { width: 1600, height: 900 })

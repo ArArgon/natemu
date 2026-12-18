@@ -18,6 +18,12 @@
 # testkit/inputs.py display_inputs()), driven like the control cases. Adding a display case: its case_<name> and dispatch in INIT, its
 # CASES entry (judge and driver), negative controls in self_check_judges, an entry below.
 #
+# The devices-audio suites run tests/devices/run_audio.py (the HDA controller, `[audio] device = "hda"`; its docstring):
+# one VM from the initramfs `run_audio.py prepare` builds with pcm_tone (the input root's devices-audio/audio,
+# testkit/inputs.py audio_inputs()), judged from the WAV `debug.io.audio_wav` writes, the controller's counters and the
+# serial markers. Adding an audio case: its case_<name> and dispatch in INIT, its CASES entry, negative controls in
+# self_check_judges, an entry below.
+#
 # The devices-control suites run tests/devices/run_control.py (the control socket, `[control] socket`; its docstring):
 # one VM from the initramfs `run_control.py prepare` builds (the input root's devices-control/control,
 # control_inputs()), driven through the socket by testkit/control_client.py and judged from the guest's evdev events
@@ -40,8 +46,8 @@ covers = ["crates/host/src/pvpanic.rs", "crates/host/src/boot/smbios.rs", "crate
           "crates/host/src/devices.rs", "crates/host/src/irq.rs", "crates/host/src/execution.rs", "crates/host/src/boot/**",
           "tests/devices/**", "tests/lib/**", "testkit/control_client.py", "testkit/inputs.py",
           "crates/host/src/pci/**", "crates/host/src/virtio/pci.rs", "crates/host/src/virtio/console.rs",
-          "crates/host/src/virtio/model.rs", "crates/host/src/virtio/mod.rs", "crates/host/src/virtio/input.rs", "crates/host/src/shared.rs",
-          "crates/host/src/control/**", "crates/host/src/display/**"]
+          "crates/host/src/virtio/model.rs", "crates/host/src/virtio/mod.rs", "crates/host/src/virtio/input.rs",
+          "crates/host/src/control/**", "crates/host/src/display/**", "crates/host/src/hda/**", "crates/host/src/shared.rs"]
 
 [[suite]]
 name = "devices"
@@ -234,6 +240,54 @@ params = { timeout = 120 }
 
 [suite.cases."display-selfcheck"]
 argv = ["tests/devices/run_display.py", "self-check"]
+
+# The HDA controller with the stock snd_hda_intel driver (tests/devices/run_audio.py's docstring). Input: audio.cpio with
+# pcm_tone, built in the amd64 container (testkit/inputs.py audio_inputs()), under the input root as devices-audio/audio.
+[[suite]]
+name = "devices-audio"
+kind = "judged"
+harness = "runner"
+params = { timeout = 600 }
+needs = { cores = 1, perf = true }
+
+[suite.launch]
+machine = { ram = "2G" }
+boot = { kernel = { image = "{raw}/devices-audio/audio/linux", initrd = "{raw}/devices-audio/audio/audio.cpio" } }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
+audio = { device = "hda" }
+
+# The driver binds without a fallback: card 0 HDA Intel, codec 0 vendor 0x1af4e001 with its DAC and pin; quit.
+[suite.cases."audio-probe"]
+argv = ["tests/devices/run_audio.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
+        "--inputs", "{raw}/devices-audio/audio", "--out", "{out}", "--case", "audio-probe", "--vcpus", "1"]
+smoke = true
+
+# Two 5 s two-tone bursts around a driver rebind, judged from the WAV ({out}/audio-tone-N/audio.wav): each burst whole,
+# at its frequencies, without gaps or glitches; no underruns, no late fetches. At 1 vCPU, and at 2 (audio-tone-2).
+[suite.cases."audio-tone"]
+argv = ["tests/devices/run_audio.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
+        "--inputs", "{raw}/devices-audio/audio", "--out", "{out}", "--case", "audio-tone", "--vcpus", "1"]
+
+[suite.cases."audio-tone-2"]
+argv = ["tests/devices/run_audio.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
+        "--inputs", "{raw}/devices-audio/audio", "--out", "{out}", "--case", "audio-tone", "--vcpus", "2"]
+
+# audio-tone's guest read through the control API's `audio` ring while it plays and after: the ring advances at 48 kHz,
+# its header is right and its last frames are the WAV's.
+[suite.cases."audio-ring"]
+argv = ["tests/devices/run_audio.py", "run", "--natemu", "{natemu_stub}", "--launch", "{launch}",
+        "--inputs", "{raw}/devices-audio/audio", "--out", "{out}", "--case", "audio-ring", "--vcpus", "1"]
+
+# run_audio.py's self-check: the init's shell syntax, pcm_tone.c's constants, the WAV analysis and the judges' negative
+# controls on synthetic WAVs; no VM (and no audio input).
+[[suite]]
+name = "devices-audio-selfcheck"
+kind = "judged"
+harness = "runner"
+params = { timeout = 120 }
+
+[suite.cases."audio-selfcheck"]
+argv = ["tests/devices/run_audio.py", "self-check"]
 
 # virtio-console (tests/devices/run_console.py): the cases.
 [[suite]]

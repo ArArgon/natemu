@@ -116,6 +116,7 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | `[display]` | `device` | `"none"` | `"bochs"` gives the guest a display (see below) |
 | | `vram_mib` | `32` | The display's video memory in MiB: 4, 8, 16, 32, 64, 128 or 256 |
 | | `width`, `height` | `1024`, `768` | The picture size the display tells the guest it prefers |
+| `[audio]` | `device` | `"none"` | `"hda"` gives the guest a sound card (see below) |
 
 Debug settings (tests and measurements only; the defaults are right for normal use): run `natemu --help-debug` ([below](#debug-tier-0-promotion-profiling-and-counters)).
 
@@ -407,6 +408,26 @@ installer, a guest without the driver) the viewer falls back to capturing the mo
 tablet = true
 ```
 
+### Sound
+
+`[audio] device = "hda"` gives the guest a sound card: an Intel High Definition Audio controller (the ICH6's, vendor
+8086H, device 2668H) with one codec that has one stereo output, 48 kHz and 16 bits only. Linux's `snd_hda_intel` driver
+and Windows' own HD Audio driver run it, with no driver to install. Like the display it is a PCI device, at the lowest
+PCI slot no other device uses (after the display and the tablet), so turning it on moves no other device. The sound
+plays in real time, by the Mac's clock, whether or not the guest keeps up: a guest that falls behind hears a gap, or
+its old buffer again until its driver stops the stream, never a slowed sound. `natemu-viewer` plays it through the
+Mac's speakers ([the viewer](viewer.md)); other programs read it through the [control API](control-api.md#audio).
+There is no recording (no microphone).
+
+For tests, `--set debug.io.audio_wav=FILE` also writes everything the guest plays to FILE, a WAV file (48 kHz, 16-bit
+stereo), from the first time the guest starts playing, with silence where nothing played. It grows by about 690 MB an
+hour, so it is meant for short runs.
+
+```toml
+[audio]
+device = "hda"
+```
+
 ### Serial: `stdout` as a keyword and as a file name
 
 `[serial] output = "stdout"` (and `--set serial.output=stdout`) means standard output. The flag
@@ -523,6 +544,7 @@ none) and the key. All of these are found before the VM starts, and the process 
 | `console "log": no interrupt line left on mmio (lines 16-23 are all held); use pci` | Every MMIO interrupt line is taken (6 MMIO disks with the NIC and entropy device) |
 | `console "log": PCI slots 1-31 are all used; use mmio or fewer disks on pci` | 29 disks on PCI leave no slot |
 | `c.toml: display.device: unknown display device "vga": bochs or none` | Only the Bochs display exists |
+| `c.toml: audio.device: unknown audio device "ac97": hda or none` | Only the HDA sound card exists |
 | `c.toml: display.vram_mib: 3: a power of two from 4 to 256 (MiB)` | `vram_mib` is not 4, 8, 16, 32, 64, 128 or 256 |
 | `display.vram_mib: 256 MiB beside debug.io.mapped_testdev: mapped device memory is at most 256 MiB together` | 256 MiB of video memory leaves no room for the test function's memory |
 | `c.toml: display.width, display.height: 63 x 768: not a mode the EDID can describe (...)` | A side under 64 or over 4095, or a size too large for 60 pictures a second |
@@ -554,6 +576,7 @@ none) and the key. All of these are found before the VM starts, and the process 
 - A console on MMIO needs one of the interrupt lines 16-23 that no other MMIO device holds, and one on
   PCI a slot after the disks'; a launch without one is refused, naming the console.
 - One display, of at most 64 MiB of video memory (see [A display](#a-display)).
+- One sound card, output only, 48 kHz 16-bit stereo (see [Sound](#sound)).
 - A UEFI boot keeps the firmware's variables in memory, saved to the VM's variables file (`nvram`) only when natemu
   stops the machine; it has no Secure Boot, and takes OVMF images that need no System Management Mode
   ([Booting through UEFI](#booting-through-uefi)).
