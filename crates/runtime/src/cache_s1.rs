@@ -1061,25 +1061,18 @@ pub const fn ctlb_after_clear(listed: u64) -> u64 {
 /// Pure eligibility check for recordless PIC `shared_at` entry of translation `t` at `rip`.
 pub fn shared_at_ok(t: &Block, rip: u64, walked: u32) -> bool {
     let bits32 = natemu_abi::execution::context_bits32(t.context);
-    let reach_ok = |base: u64| {
-        if t.flags & TIER0 != 0 {
-            pic::reaches_wide(base)
-        } else {
-            pic::reaches(base)
-        }
-    };
     let place = if bits32 {
         natemu_abi::execution::in_32_bits(rip, t.guest_bytes)
     } else if t.flags & REGION != 0 {
         let (first, last) = span_of(rip, t.guest_bytes, t.span_lo, true);
-        reach_ok(rip & !0xfff)
+        pic::reaches(rip & !0xfff)
             && t.guest_bytes > 0
             && u64::from(t.span_lo) <= (rip & 0xfff)
             && usize::from(t.span_lo) + t.guest_bytes as usize <= 4096
             && natemu_abi::execution::canonical(first)
             && natemu_abi::execution::canonical(last)
     } else {
-        reach_ok(rip & !0xfff)
+        pic::reaches(rip & !0xfff)
             && rip
                 .checked_add(t.guest_bytes.into())
                 .is_some_and(natemu_abi::execution::canonical)

@@ -162,7 +162,7 @@ pub enum StopReason {
     BufferTooSmall,
     /// `fexc` compiles the block whole ([`fexc_joins`]).
     Handoff,
-    /// Direct PIC Tier-0 hit a `|k| >= pic::REACH` offset or non-canonical branch; caller retries with `pic = false`.
+    /// Direct PIC Tier-0 hit a `|k| >= pic::WIDE_REACH` offset or non-canonical branch; caller retries with `pic = false`.
     PicReach,
 }
 
@@ -187,7 +187,7 @@ pub struct EmitConfig {
     /// redundant split checks across aligned stack/frame stores in the block.
     /// Set to `false` once a vCPU hits `STACK_TRAP_LIMIT` stack alignment traps.
     pub push_run_ok: bool,
-    /// Emit position-independent (`fexc`-PIC-ABI-identical) code directly (`STORE_BASE` at `+0`, `pic::form` RIP moves).
+    /// Emit position-independent (`fexc`-PIC-ABI-identical) code directly (`STORE_BASE` at `+0`, `pic::form` / `pic::form_wide` RIP moves).
     pub pic: bool,
 }
 
@@ -224,7 +224,7 @@ pub struct EmittedBlock {
     pub next_stop_index: Option<u16>,
     /// Whether `NOP` promotion slot was emitted at `ENTRY_OFFSET`.
     pub promotion_slot: bool,
-    /// Whether this block was emitted directly in PIC form (`STORE_BASE` at `+0`, `pic::form` RIP moves).
+    /// Whether this block was emitted directly in PIC form (`STORE_BASE` at `+0`, `pic::form` / `pic::form_wide` RIP moves).
     pub pic: bool,
 }
 

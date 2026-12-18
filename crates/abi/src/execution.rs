@@ -1259,9 +1259,10 @@ pub mod cache {
     pub const fn ctlb_entry(va: u64, gpa: u64, generation: u32) -> u64 {
         (((gpa >> 12) | (pic_page(va) as u64) << 27 | (va >> 27) << 28) + 1) | (generation as u64 & 0xffff) << 48
     }
-    /// U6: whether position-independent code can run at `va`'s page: its moves' reach (16 MiB either way, and the
-    /// next page for a block's end) stays in the lower canonical half without wrapping (`pic::reaches`, which the
-    /// resident asks before it enters a translation at an address: the stub cannot, so the entry carries it).
+    /// U6: whether position-independent code can run at `va`'s page: its moves' reach (`WIDE_REACH` = 2 GiB either way,
+    /// and the next page for a block's end) stays in the lower canonical half without wrapping (matching lower-half
+    /// `pic::reaches`, which the resident asks before it enters a translation at an address: the stub cannot, so the
+    /// entry carries it).
     pub const fn pic_page(va: u64) -> bool {
         let base = va & !0xfff;
         base >= crate::pic::WIDE_REACH && base.saturating_add(crate::pic::WIDE_REACH + 8192) < 1 << 47
@@ -7876,7 +7877,20 @@ mod tests {
         }
         assert!(pic_page(1 << 31) && pic_page((1 << 47) - (1 << 31) - 3 * 4096) && !pic_page((1 << 31) - 1));
         // It agrees with the rule the resident applies before it enters a translation at an address.
-        for base in [0u64, 0x1000, (1 << 24) - 4096, 1 << 24, 0x5555_5555_5000, (1 << 47) - (1 << 24) - 12288, (1 << 47) - (1 << 24) - 8192, (1 << 47) - 4096] {
+        for base in [
+            0u64,
+            0x1000,
+            (1 << 24) - 4096,
+            1 << 24,
+            (1 << 31) - 4096,
+            1 << 31,
+            0x5555_5555_5000,
+            (1 << 47) - (1 << 31) - 12288,
+            (1 << 47) - (1 << 31) - 8192,
+            (1 << 47) - (1 << 24) - 12288,
+            (1 << 47) - (1 << 24) - 8192,
+            (1 << 47) - 4096,
+        ] {
             assert_eq!(pic_page(base), crate::pic::reaches(base), "{base:#x}");
         }
     }

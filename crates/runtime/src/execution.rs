@@ -3715,7 +3715,8 @@ unsafe fn reused(
                 && cache::user(context)
                 && !cache::bits32(context)
                 && walk & cache::WALK_GLOBAL == 0
-                && natemu_abi::pic::reaches_wide(rip & !0xfff)
+                && rip >> 63 == 0
+                && natemu_abi::pic::reaches(rip & !0xfff)
                 && !cache::tier0_wants_slot(context, [s.fetch[0], u64::MAX])
                 && (cache::control().pic_test | cache::control().stop_test | cache::control().store_test) == 0
                 && !cache::page_prefers_fexc(s.fetch[0], fetch_gen[0]);
@@ -3907,7 +3908,8 @@ unsafe fn try_tier0(
         && !cache::bits32(context)
         && cache::user(context)
         && walked(s) & cache::WALK_GLOBAL == 0
-        && natemu_abi::pic::reaches_wide(rip & !0xfff)
+        && rip >> 63 == 0
+        && natemu_abi::pic::reaches(rip & !0xfff)
         && cache::control().reuse == area::REUSE_ON
         && !cache::tier0_wants_slot(context, [gpa0, u64::MAX])
         && !page_fenced([s.stop_at, s.stop_at.wrapping_add(1)])

@@ -1690,12 +1690,7 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
         && gens_live(cand)
         && cand.stamp != 0
         && behind(cand.stamp) == 0
-        && (cand.flags & PIC == 0
-            || if cand.flags & TIER0 != 0 {
-                pic::reaches_wide(rip & !0xfff)
-            } else {
-                pic::reaches(rip & !0xfff)
-            })
+        && (cand.flags & PIC == 0 || pic::reaches(rip & !0xfff))
     {
         unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) }.fetch_add(1, SeqCst);
         let limit_held = if cand.flags & PIC != 0 {
@@ -2914,6 +2909,7 @@ pub fn place(
         let g = guards_on()
             && user(context)
             && !bits32(context)
+            && !area::guard_global(h.guest_rip)
             && walked & WALK_GLOBAL == 0
             && source_gpa[1] == u64::MAX
             && area::ctlb_frame_ok(0, source_gpa[0]);
@@ -3143,6 +3139,7 @@ pub fn place_tier0(
         let g = guards_on()
             && user(context)
             && !bits32(context)
+            && !area::guard_global(rip)
             && walked & WALK_GLOBAL == 0
             && source_gpa[1] == u64::MAX
             && area::ctlb_frame_ok(0, source_gpa[0]);
@@ -3317,6 +3314,7 @@ pub fn share(
         guards_on()
             && user(t.context)
             && !bits32(t.context)
+            && !area::guard_global(t.rip)
             && t.source_gpa[1] == u64::MAX
             && (is_region || t.rip >> 12 == t.rip.wrapping_add(u64::from(t.guest_bytes).max(1) - 1) >> 12)
             && area::ctlb_frame_ok(0, t.source_gpa[0])
@@ -8354,12 +8352,7 @@ fn refresh_l1_after_promotion(owner_id: u32, rip: u64, cand: &'static Block) {
             && gens_live(cand)
             && cand.stamp != 0
             && behind(cand.stamp) == 0
-            && (cand.flags & PIC == 0
-                || if cand.flags & TIER0 != 0 {
-                    pic::reaches_wide(rip & !0xfff)
-                } else {
-                    pic::reaches(rip & !0xfff)
-                })
+            && (cand.flags & PIC == 0 || pic::reaches(rip & !0xfff))
         {
             unsafe { AtomicU64::from_ptr(&raw mut (*store_header()).direct_links) }
                 .fetch_add(1, SeqCst);
