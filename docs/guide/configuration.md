@@ -398,8 +398,12 @@ the guest's driver starts, it is the Bochs display above (`vram_mib` of video me
 firmware and boot screens use); once the driver runs, the guest draws in its own memory and tells natemu what changed,
 so a still screen costs nothing to watch. Resizing the [viewer](viewer.md)'s window asks the guest for that size
 (`set_display_size` in the [control API](control-api.md#set_display_size)), from 64 x 64 up to `max_width` x
-`max_height`; Linux desktops that follow their monitor take it, and Windows does once its `vgpusrv` service is
-installed (run `vgpusrv.exe -i` from the viogpudo folder copied to the disk). natemu keeps the shown picture in memory of
+`max_height`; Linux desktops that follow their monitor take it, and Windows does once both the viogpudo driver and
+its `vgpusrv` service are installed. Windows does not pick the driver up by itself: until it is installed the display
+runs on Microsoft Basic Display Adapter, which never resizes. From an administrator prompt, with the virtio-win disc
+attached (here as `D:`), run `pnputil /add-driver D:\viogpudo\w10\amd64\viogpudo.inf /install`, then copy that
+folder to the disk and run `vgpusrv.exe -i` from the copy (the service runs from where it was installed, so one
+installed from the disc stops when the disc is removed). natemu keeps the shown picture in memory of
 `max_width` x `max_height` x 4 bytes plus 64 KiB, about 33 MB at the default 3840 x 2160; `max_width` and `max_height` are
 at least `width` and `height` and at most 4095, with the same signal limit as `width` and `height`. Windows draws its
 own mouse pointer unless the driver's `HWCursor` registry value is set to 1. The fallback still needs two pictures of
