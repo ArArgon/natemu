@@ -661,6 +661,9 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "libc",
+ "objc2 0.5.3",
+ "objc2-app-kit",
+ "objc2-foundation 0.2.2",
  "serde_json",
  "softbuffer",
  "winit",

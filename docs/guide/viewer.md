@@ -21,14 +21,30 @@ target/release/natemu-viewer vm.sock
 
 The window opens at the size of the guest's screen and follows it when the guest changes resolution; resizing the
 window scales the picture, keeping its shape. Until the guest's display driver loads, the window is black.
-`--scale FACTOR` (0.25 to 4, default 1) sizes the window per guest pixel in the Mac's points: `--scale 0.5` shows a
-1920 x 1080 guest in a 960 x 540 window, which on a Retina screen is one guest pixel per screen pixel, sharp and
-cheaper to draw. `natemu-viewer --help` lists the options.
+`natemu-viewer --help` lists the options.
+
+### Zoom
+
+The zoom is how many of the Mac's screen pixels show 100 guest pixels: at **100%** one guest pixel is one screen
+pixel, the sharpest picture; at 200% each guest pixel is 2 x 2 screen pixels. The viewer starts at the screen's own
+scale (200% on a Retina screen, where a guest pixel takes one of the Mac's points, 100% on other screens), or at
+`--zoom PERCENT` (25 to 400). While it runs, the **View** menu in the menu bar changes it: Actual Size (⌘0) is 100%,
+Zoom In (⌘=) and Zoom Out (⌘-) step through 50, 75, 100, 150, 200, 300 and 400%, and the levels below them pick one
+directly, the current one checked. The title shows the zoom beside the guest's size.
+
+With the Bochs display the guest keeps its resolution and the window takes the picture's size at the new zoom. With
+virtio-gpu (once its driver runs) the window keeps its size and the guest is asked for the resolution that fills it at
+the new zoom, as macOS's "Larger Text" and "More Space" do: zooming in makes everything larger at a lower resolution.
+At 100% on a Retina screen a Windows guest gets twice the resolution and draws small; set its own display scale to 200%
+(Settings > Display > Scale) for sharp text at the usual size.
+
+The shortcuts hold Command, which is also the guest's Windows key: the viewer sends a Command press only when another
+key or a click follows it, or as a tap when it is let go alone (Windows opens Start), never when it was a shortcut's.
 
 With `[display] device = "virtio-gpu"` ([A display](configuration.md#a-display)) it goes the other way once the guest's
 driver runs: the window opens at the guest's first size and then keeps the size you give it, and about 150 ms after you
-stop resizing it asks the guest to take the window's size (its points divided by `--scale`), so a Linux desktop or
-Windows with viogpudo fills the window at one guest pixel per `--scale` points. If the guest uses a hardware mouse
+stop resizing it asks the guest to take the window's size at the [zoom](#zoom) (its screen pixels divided by the zoom),
+so a Linux desktop or Windows with viogpudo fills the window. If the guest uses a hardware mouse
 pointer (Linux always; Windows with the driver's `HWCursor` set to 1), the Mac pointer takes its image over the picture
 in absolute mode, so it never lags behind the guest; with the mouse captured the viewer draws it into the picture.
 This path is unit-tested; its first interactive check against a running guest is still pending.
@@ -73,7 +89,7 @@ whose header says when the guest last flushed and which rectangle changed ([cont
 each look reads one word, does nothing while it stands still, and otherwise copies only the changed rectangle before
 drawing the window. Comparing costs little; drawing does, because the whole window's image
 goes to Core Animation even when only the cursor blinked, so a guest that changes its picture often (scrolling text, a
-blinking cursor) costs some CPU, less at a smaller `--scale`. It follows
+blinking cursor) costs some CPU, less at a smaller zoom. It follows
 `display_changed` for the mode and closes on `stopped`. On the second connection it sends `send_input`, one request at
 a time; input that arrives meanwhile waits in the viewer, where consecutive mouse movements merge into one. Both
 connections are read all the time, since natemu disconnects a client that leaves its notifications unread. When a

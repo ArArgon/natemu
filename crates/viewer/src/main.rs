@@ -20,6 +20,8 @@ mod control;
 #[cfg(target_os = "macos")]
 mod keys;
 #[cfg(target_os = "macos")]
+mod menu;
+#[cfg(target_os = "macos")]
 mod picture;
 
 #[cfg(target_os = "macos")]

@@ -1,5 +1,5 @@
 //! The window (macOS): see the crate root.
-use crate::{audio, control, keys, picture};
+use crate::{audio, control, keys, menu, picture};
 use control::{Connection, describe_error};
 use picture::{Framebuffer, Header, Mode};
 use serde_json::{Value, json};
@@ -11,7 +11,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalPosition};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::PhysicalKey;
@@ -35,6 +35,32 @@ const TITLE: &str = "natemu";
 /// absolute mode before it tries positions again (a guest that stays stuck costs at most one 5-second stall per
 /// interval).
 const ABSOLUTE_RETRY: Duration = Duration::from_secs(10);
+/// The zoom levels of the View menu, in percent: screen pixels per 100 guest pixels.
+const LEVELS: [u32; 7] = [50, 75, 100, 150, 200, 300, 400];
+/// The size the window opens at before the guest shows a picture, in points.
+const FIRST_SIZE: (f64, f64) = (1024.0, 768.0);
+
+/// The zoom after a View menu item with `tag` (menu.rs): the next level up or down from `zoom` (staying at the last), or
+/// the level the item names.
+fn zoom_after(zoom: u32, tag: isize) -> u32 {
+    match tag {
+        menu::ZOOM_IN => LEVELS.iter().copied().find(|&l| l > zoom).unwrap_or(zoom),
+        menu::ZOOM_OUT => LEVELS.iter().rev().copied().find(|&l| l < zoom).unwrap_or(zoom),
+        level => level as u32,
+    }
+}
+
+/// The window's size in screen pixels that shows a `width` x `height` picture at `zoom`.
+fn window_pixels((width, height): (u32, u32), zoom: u32) -> PhysicalSize<u32> {
+    let side = |n: u32| ((n as u64 * zoom as u64 + 50) / 100).max(1) as u32;
+    PhysicalSize::new(side(width), side(height))
+}
+
+/// The guest size that fills a window of `size` screen pixels at `zoom`: 64 to `max` on each side.
+fn guest_size(size: PhysicalSize<u32>, zoom: u32, (max_w, max_h): (u32, u32)) -> (u32, u32) {
+    let side = |n: u32, max: u32| ((n as u64 * 100 + zoom as u64 / 2) / zoom as u64).clamp(64, max.max(64) as u64) as u32;
+    (side(size.width, max_w), side(size.height, max_h))
+}
 
 /// How the Mac pointer reaches the guest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +153,8 @@ enum Note {
     PositionTaken,
     /// The display takes the window's size (`display_resizable`, virtio-gpu).
     Resizable(bool),
+    /// A View menu item was chosen (its tag: menu.rs).
+    Zoom(isize),
 }
 
 /// natemu-viewer: a window on a running natemu's display, with its keyboard and mouse.
@@ -139,17 +167,17 @@ enum Note {
 struct Args {
     /// natemu's control socket (its `control.socket`)
     socket: PathBuf,
-    /// Window size per guest pixel, in the Mac's points (0.25 to 4): 1 shows a 1920 x 1080 picture in a 1920 x 1080
-    /// point window, 0.5 in 960 x 540 (on a Retina screen, one guest pixel per screen pixel). Resizing the window
-    /// rescales the picture
-    #[arg(long, default_value_t = 1.0, value_parser = scale)]
-    scale: f64,
+    /// The zoom in percent, 25 to 400: screen pixels per 100 guest pixels, so 100 shows one guest pixel per screen
+    /// pixel (sharp). The default is the screen's own scale, 200 on a Retina screen, where a guest pixel takes one
+    /// point. View > Zoom changes it while the viewer runs
+    #[arg(long, value_parser = zoom)]
+    zoom: Option<u32>,
 }
 
-fn scale(s: &str) -> Result<f64, String> {
-    match s.parse::<f64>() {
-        Ok(v) if (0.25..=4.0).contains(&v) => Ok(v),
-        _ => Err(format!("{s}: a number from 0.25 to 4")),
+fn zoom(s: &str) -> Result<u32, String> {
+    match s.trim_end_matches('%').parse::<u32>() {
+        Ok(v) if (25..=400).contains(&v) => Ok(v),
+        _ => Err(format!("{s}: a percentage from 25 to 400")),
     }
 }
 
@@ -197,7 +225,7 @@ fn run(args: &Args) -> Result<Option<String>, String> {
         }
     });
 
-    let mut app = App::new(picture, tx, args.scale, resize);
+    let mut app = App::new(picture, tx, args.zoom, resize, event_loop.create_proxy());
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
     app.gone.transpose()
 }
@@ -458,12 +486,18 @@ struct App {
     /// Control and Option are down together with nothing else since (a release of either lets the mouse go).
     release_armed: bool,
     keys: HashSet<&'static str>,
+    /// Command (the guest's Windows or Super key) pressed with nothing else since: not yet sent (see [`App::key`]).
+    meta_held: HashSet<&'static str>,
     buttons: HashSet<&'static str>,
     motion: (f64, f64),
     scroll: f64,
     next_frame: Instant,
-    /// Window points per guest pixel (`--scale`).
-    scale: f64,
+    /// Screen pixels per 100 guest pixels (`--zoom`, then the View menu); `requested_zoom` is `--zoom`, the screen's own
+    /// scale when it was not given (known once the window exists).
+    zoom: u32,
+    requested_zoom: Option<u32>,
+    menu: Option<menu::ViewMenu>,
+    proxy: EventLoopProxy<Note>,
     /// The picture copied for this frame, and the one last presented with its mode and window size.
     copy: Vec<u32>,
     last: Vec<u32>,
@@ -485,7 +519,7 @@ struct App {
 }
 
 impl App {
-    fn new(picture: Arc<Mutex<Picture>>, input: Sender<Value>, scale: f64, resize: Connection) -> App {
+    fn new(picture: Arc<Mutex<Picture>>, input: Sender<Value>, zoom: Option<u32>, resize: Connection, proxy: EventLoopProxy<Note>) -> App {
         App {
             picture,
             input,
@@ -497,11 +531,15 @@ impl App {
             cursor: None,
             release_armed: false,
             keys: HashSet::new(),
+            meta_held: HashSet::new(),
             buttons: HashSet::new(),
             motion: (0.0, 0.0),
             scroll: 0.0,
             next_frame: Instant::now(),
-            scale,
+            zoom: 100,
+            requested_zoom: zoom,
+            menu: None,
+            proxy,
             copy: Vec::new(),
             last: Vec::new(),
             drawn: None,
@@ -526,7 +564,7 @@ impl App {
 
     fn title(&self) -> String {
         let size = match self.shown {
-            Some((w, h)) => format!("{w} x {h}"),
+            Some((w, h)) => format!("{w} x {h} at {}%", self.zoom),
             None => "no picture".into(),
         };
         let hint = match self.handover.mode {
@@ -639,6 +677,9 @@ impl App {
     /// Lets go of every key and button this window holds in the guest (focus lost: the releases would go elsewhere).
     fn release_all(&mut self) {
         self.release_armed = false;
+        for k in std::mem::take(&mut self.meta_held) {
+            self.keys.remove(k);
+        }
         for k in std::mem::take(&mut self.keys) {
             self.send(json!({"type": "key", "code": k, "pressed": false}));
         }
@@ -655,13 +696,26 @@ impl App {
             self.release_armed = false;
             return;
         };
+        // Command is the guest's Windows (Super) key, and also the viewer's menu shortcuts (⌘0, ⌘=, ⌘-, ⌘Q), whose
+        // other key the menu takes before the window sees it. So a Command press waits: the next key or button sends it
+        // first; its release alone sends it as a tap (Windows opens Start); a shortcut drops it (App::set_zoom), so the
+        // guest never sees a lone tap it did not get.
+        let meta = matches!(name, "MetaLeft" | "MetaRight");
         if pressed {
             // A held key's auto-repeat is the guest's to make; send each press once.
             if !self.keys.insert(name) {
                 return;
             }
+            if meta {
+                self.meta_held.insert(name);
+                self.release_armed = false;
+                return;
+            }
+            self.send_held_meta();
         } else if !self.keys.remove(name) {
             return;
+        } else if self.meta_held.remove(name) {
+            self.send(json!({"type": "key", "code": name, "pressed": true}));
         }
         self.send(json!({"type": "key", "code": name, "pressed": pressed}));
         // Control-Option on its own lets the mouse go, when the pair is let go with no other key pressed meanwhile, so
@@ -673,6 +727,13 @@ impl App {
             self.release_armed = pair(name) && control && option && self.keys.iter().all(|k| pair(k));
         } else if pair(name) && std::mem::take(&mut self.release_armed) && self.captured() {
             self.set_captured(false);
+        }
+    }
+
+    /// Sends the Command presses held back (see [`App::key`]): another key or a button follows them.
+    fn send_held_meta(&mut self) {
+        for k in std::mem::take(&mut self.meta_held) {
+            self.send(json!({"type": "key", "code": k, "pressed": true}));
         }
     }
 
@@ -785,13 +846,35 @@ impl App {
         }
     }
 
-    /// The window's size in guest pixels (its points over `--scale`), sent to the guest once the debounce passed.
+    /// A new zoom. With virtio-gpu the window keeps its size and the guest is asked for the size that fills it at the new
+    /// zoom; otherwise the window takes the picture's size at it.
+    fn set_zoom(&mut self, zoom: u32) {
+        // The shortcut's Command press was the window's, never the guest's: its release sends nothing.
+        for k in std::mem::take(&mut self.meta_held) {
+            self.keys.remove(k);
+        }
+        if zoom == self.zoom {
+            return;
+        }
+        self.zoom = zoom;
+        if let Some(m) = &self.menu {
+            m.show(zoom);
+        }
+        if self.resizable && self.sized {
+            self.resize_at = Some(Instant::now());
+        } else if let (Some(w), Some(shown)) = (&self.window, self.shown) {
+            let _ = w.request_inner_size(window_pixels(shown, zoom));
+        }
+        if let Some(w) = &self.window {
+            w.set_title(&self.title());
+        }
+    }
+
+    /// The window's size in guest pixels (at the zoom), sent to the guest once the debounce passed.
     fn send_size(&mut self) {
         let Some(window) = &self.window else { return };
-        let size = window.inner_size().to_logical::<f64>(window.scale_factor());
-        let (max_w, max_h) = self.header.map_or((u32::MAX, u32::MAX), |h| h.max);
-        let width = ((size.width / self.scale).round() as u32).clamp(64, max_w.max(64));
-        let height = ((size.height / self.scale).round() as u32).clamp(64, max_h.max(64));
+        let max = self.header.map_or((u32::MAX, u32::MAX), |h| h.max);
+        let (width, height) = guest_size(window.inner_size(), self.zoom, max);
         if let Err(e) = self.resize.request("set_display_size", Some(json!({"width": width, "height": height}))) {
             eprintln!("natemu-viewer: set_display_size: {e}");
         }
@@ -803,7 +886,7 @@ impl ApplicationHandler<Note> for App {
         if self.window.is_some() {
             return;
         }
-        let attrs = Window::default_attributes().with_title(self.title()).with_inner_size(LogicalSize::new(1024.0 * self.scale, 768.0 * self.scale));
+        let attrs = Window::default_attributes().with_title(self.title()).with_inner_size(LogicalSize::new(FIRST_SIZE.0, FIRST_SIZE.1));
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Rc::new(w),
             Err(e) => {
@@ -819,7 +902,20 @@ impl ApplicationHandler<Note> for App {
                 return event_loop.exit();
             }
         }
+        self.zoom = self.requested_zoom.unwrap_or_else(|| (window.scale_factor() * 100.0).round() as u32);
+        if self.requested_zoom.is_some() {
+            let _ = window.request_inner_size(window_pixels((FIRST_SIZE.0 as u32, FIRST_SIZE.1 as u32), self.zoom));
+        }
+        window.set_title(&self.title());
         self.window = Some(window);
+        if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
+            let proxy = self.proxy.clone();
+            let m = menu::ViewMenu::install(mtm, &LEVELS, move |tag| {
+                let _ = proxy.send_event(Note::Zoom(tag));
+            });
+            m.show(self.zoom);
+            self.menu = Some(m);
+        }
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, note: Note) {
@@ -830,7 +926,7 @@ impl ApplicationHandler<Note> for App {
                     self.shown = shown;
                     // Resizable: only the first mode sizes the window; then the window's size is the user's.
                     if let (Some(w), Some((mw, mh)), false) = (&self.window, shown, self.resizable && self.sized) {
-                        let _ = w.request_inner_size(LogicalSize::new(mw as f64 * self.scale, mh as f64 * self.scale));
+                        let _ = w.request_inner_size(window_pixels((mw, mh), self.zoom));
                         self.sized = true;
                     }
                     if let Some(w) = &self.window {
@@ -862,6 +958,7 @@ impl ApplicationHandler<Note> for App {
                 self.handed_over(before);
             }
             Note::Resizable(on) => self.resizable = on,
+            Note::Zoom(tag) => self.set_zoom(zoom_after(self.zoom, tag)),
             Note::PositionTaken => {
                 let before = self.handover.mode;
                 self.handover.position_taken(Instant::now());
@@ -911,6 +1008,7 @@ impl ApplicationHandler<Note> for App {
                 let pressed = state == ElementState::Pressed;
                 let changed = if pressed { self.buttons.insert(name) } else { self.buttons.remove(name) };
                 if changed {
+                    self.send_held_meta();
                     self.send(json!({"type": "button", "button": name, "pressed": pressed}));
                 }
             }
@@ -923,6 +1021,7 @@ impl ApplicationHandler<Note> for App {
                 let steps = (self.scroll.trunc() as i64).clamp(-MAX_STEP, MAX_STEP);
                 if steps != 0 {
                     self.scroll -= steps as f64;
+                    self.send_held_meta();
                     self.send(json!({"type": "scroll", "dy": steps}));
                 }
             }
@@ -967,6 +1066,36 @@ impl ApplicationHandler<Note> for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoom_steps_through_the_levels() {
+        assert_eq!(zoom_after(200, menu::ZOOM_IN), 300);
+        assert_eq!(zoom_after(200, menu::ZOOM_OUT), 150);
+        assert_eq!(zoom_after(400, menu::ZOOM_IN), 400, "the last level stays");
+        assert_eq!(zoom_after(50, menu::ZOOM_OUT), 50);
+        assert_eq!(zoom_after(120, menu::ZOOM_IN), 150, "a --zoom between levels steps to the next one");
+        assert_eq!(zoom_after(120, menu::ZOOM_OUT), 100);
+        assert_eq!(zoom_after(30, 100), 100, "Actual Size");
+        assert_eq!(zoom("150%"), Ok(150));
+        assert!(zoom("20").is_err() && zoom("401").is_err() && zoom("1.5").is_err());
+    }
+
+    /// 100%: a guest pixel per screen pixel; the window and the guest size are inverse (up to rounding and the bounds).
+    #[test]
+    fn zoom_sizes_the_window_and_the_guest() {
+        assert_eq!(window_pixels((1280, 800), 100), PhysicalSize::new(1280, 800));
+        assert_eq!(window_pixels((1280, 800), 200), PhysicalSize::new(2560, 1600));
+        assert_eq!(window_pixels((1024, 768), 75), PhysicalSize::new(768, 576));
+        let max = (3840, 2160);
+        assert_eq!(guest_size(PhysicalSize::new(2560, 1600), 100, max), (2560, 1600));
+        assert_eq!(guest_size(PhysicalSize::new(2560, 1600), 200, max), (1280, 800));
+        assert_eq!(guest_size(PhysicalSize::new(2560, 1600), 150, max), (1707, 1067));
+        assert_eq!(guest_size(PhysicalSize::new(5120, 2880), 50, max), (3840, 2160), "clamped to the display's largest");
+        assert_eq!(guest_size(PhysicalSize::new(40, 40), 100, max), (64, 64));
+        for zoom in LEVELS {
+            assert_eq!(guest_size(window_pixels((1280, 800), zoom), zoom, max), (1280, 800), "{zoom}%");
+        }
+    }
 
     #[test]
     fn motion_merges_until_another_event_or_the_bound() {

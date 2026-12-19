@@ -17,6 +17,10 @@ libc.workspace = true
 clap.workspace = true
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
 softbuffer = { version = "=0.4.8", default-features = false }
+# The View menu (src/menu.rs): the AppKit bindings winit itself uses, at its versions (MIT).
+objc2 = "=0.5.3"
+objc2-foundation = { version = "=0.2.2", features = ["NSString", "NSThread"] }
+objc2-app-kit = { version = "=0.2.2", features = ["NSApplication", "NSCell", "NSMenu", "NSMenuItem", "NSResponder"] }
 
 [[bin]]
 name = "natemu-viewer"
