@@ -1464,9 +1464,9 @@ fn display_keys() {
     let c = load_old(&["--set", "display.device=bochs", "--set", "display.vram_mib=64", "--set", "display.width=2560",
                        "--set", "display.height=1600"]).unwrap();
     assert_eq!(boot(&c).display, Some(Spec { vram_mib: 64, width: 2560, height: 1600, ..Spec::default() }));
-    // virtio-gpu: its own fallback default of 16 MiB unless vram_mib is given; the maxima
+    // virtio-gpu: its own fallback default of 64 MiB unless vram_mib is given; the maxima
     let (_, c) = load_file(&format!("{MIN}[display]\ndevice = \"virtio-gpu\"\n"), &[]);
-    let gpu = Spec { device: Device::VirtioGpu, vram_mib: 16, ..Spec::default() };
+    let gpu = Spec { device: Device::VirtioGpu, vram_mib: 64, ..Spec::default() };
     assert_eq!(boot(&c.unwrap()).display, Some(gpu), "virtio-gpu's defaults");
     let (_, c) = load_file(&format!("{MIN}[display]\ndevice = \"virtio-gpu\"\nvram_mib = 32\nmax_width = 1920\nmax_height = 1080\n"), &[]);
     assert_eq!(boot(&c.unwrap()).display, Some(Spec { vram_mib: 32, max_width: 1920, max_height: 1080, ..gpu }));

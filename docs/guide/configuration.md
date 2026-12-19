@@ -114,7 +114,7 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `socket` | none | A Unix socket natemu listens on: a program that connects talks to the guest's console (see below) |
 | `[control]` | `socket` | none | A Unix socket natemu listens on for programs that drive the VM: keyboard and mouse input, quit, status ([the control API](control-api.md)) |
 | `[display]` | `device` | `"none"` | `"bochs"` or `"virtio-gpu"` gives the guest a display (see below) |
-| | `vram_mib` | `32` (`16` with virtio-gpu) | The display's video memory in MiB: 4, 8, 16, 32, 64, 128 or 256 |
+| | `vram_mib` | `32` (`64` with virtio-gpu) | The display's video memory in MiB: 4, 8, 16, 32, 64, 128 or 256 |
 | | `width`, `height` | `1024`, `768` | The picture size the display tells the guest it prefers |
 | | `max_width`, `max_height` | `3840`, `2160` | virtio-gpu only: the largest size the guest can be asked to take |
 | `[audio]` | `device` | `"none"` | `"hda"` gives the guest a sound card (see below) |
@@ -394,7 +394,7 @@ height = 800
 
 `[display] device = "virtio-gpu"` gives the guest a display that takes the size of the viewer's window: the device QEMU
 calls `virtio-vga`, run by Linux's `virtio_gpu` driver and by Windows' viogpudo (from the virtio-win drivers). Until
-the guest's driver starts, it is the Bochs display above (`vram_mib` of video memory, default 16 here, which the
+the guest's driver starts, it is the Bochs display above (`vram_mib` of video memory, default 64 here, which the
 firmware and boot screens use); once the driver runs, the guest draws in its own memory and tells natemu what changed,
 so a still screen costs nothing to watch. Resizing the [viewer](viewer.md)'s window asks the guest for that size
 (`set_display_size` in the [control API](control-api.md#set_display_size)), from 64 x 64 up to `max_width` x
@@ -407,8 +407,9 @@ installed from the disc stops when the disc is removed). natemu keeps the shown 
 `max_width` x `max_height` x 4 bytes plus 64 KiB, about 33 MB at the default 3840 x 2160; `max_width` and `max_height` are
 at least `width` and `height` and at most 4095, with the same signal limit as `width` and `height`. Windows draws its
 own mouse pointer unless the driver's `HWCursor` registry value is set to 1. The fallback still needs two pictures of
-`width` x `height` in `vram_mib`: at the 16 MiB default that allows up to 1920 x 1080, so a larger preferred size
-needs a larger `vram_mib`.
+`width` x `height` in `vram_mib`, which the 64 MiB default holds up to 3840 x 2160. Windows' viogpudo also offers no
+size larger than one picture in `vram_mib` (at 16 MiB it stops at 2560 x 1600) and hands all of it to natemu with each
+picture, which natemu takes up to 64 MiB: keep 32 or 64 for Windows.
 
 ```toml
 [display]

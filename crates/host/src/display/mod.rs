@@ -83,15 +83,19 @@ pub struct Spec {
 }
 impl Default for Spec {
     /// Bochs, 32 MiB and 1024 x 768. QEMU's `bochs-display` has 16; a compositor (Weston) at 1920 x 1080 needs room for
-    /// fbcon's buffer and its own two, which 16 MiB lacks. (virtio-gpu's fallback defaults to 16 MiB: the launch file
-    /// reader applies [`VIRTIO_VRAM_MIB`] when `vram_mib` is not set.)
+    /// fbcon's buffer and its own two, which 16 MiB lacks. (virtio-gpu's fallback defaults to [`VIRTIO_VRAM_MIB`]: the
+    /// launch file reader applies it when `vram_mib` is not set.)
     fn default() -> Self {
         Spec { device: Device::Bochs, vram_mib: 32, width: 1024, height: 768, max_width: MAX_DEFAULT.0, max_height: MAX_DEFAULT.1 }
     }
 }
-/// virtio-gpu's default fallback framebuffer, in MiB: firmware and boot pictures only (the guest's desktop lives in
-/// guest RAM).
-pub const VIRTIO_VRAM_MIB: u64 = 16;
+/// virtio-gpu's default fallback framebuffer, in MiB: the largest that keeps BAR0 in the 32-bit window (where OVMF's
+/// display driver reaches it), two frames of 3840 x 2160. Linux draws its desktop in guest RAM, but Windows' viogpudo
+/// offers no mode larger than this framebuffer: at 16 MiB it took 2560 x 1600 and ignored 2880 x 1800 (owner's
+/// Windows 10, December 18, 2026; at 32 MiB it took 3840 x 2160, so one frame suffices). A page the guest never writes
+/// costs the host nothing. viogpudo attaches all of it to each resource, one entry per page: 64 MiB is exactly
+/// `virtio_gpu::MAX_RESOURCE_ENTRIES`.
+pub const VIRTIO_VRAM_MIB: u64 = VRAM_MIB_32BIT_MAX;
 impl Spec {
     /// `Err` naming the `display.` key when the framebuffer size is not a power of two from [`VRAM_MIB_MIN`] to
     /// [`VRAM_MIB_MAX`], when the EDID cannot describe the preferred mode ([`edid::fits`]), or when the framebuffer holds

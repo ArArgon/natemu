@@ -19,8 +19,9 @@
 //! stays).
 //!
 //! **Caps.** 1024 live resources; 2^20 backing entries over all resources, per resource at most
-//! [`MAX_RESOURCE_ENTRIES`] (QEMU's limit: viogpudo attaches its whole 16 MiB frame segment, 4096 pages, to a 1024 x
-//! 768 resource, so the backing may be far larger than the picture); a request's readable part at most [`MAX_REQUEST`] bytes. Over a cap:
+//! [`MAX_RESOURCE_ENTRIES`] (QEMU's limit: viogpudo attaches its whole frame segment, one entry per 4 KiB page of
+//! `vram_mib`, even to a 1024 x 768 resource, so the backing may be far larger than the picture; the 64 MiB default is
+//! 16384 pages, the cap itself, and a larger `vram_mib` leaves Windows unable to show anything); a request's readable part at most [`MAX_REQUEST`] bytes. Over a cap:
 //! `ERR_OUT_OF_MEMORY`.
 //!
 //! **Threads and locks.** Requests run on the device's owner thread under the model's own lock ([`Owner`]), which
