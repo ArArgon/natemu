@@ -12,8 +12,8 @@ that must not run; data pages may be not present or read-only, CR0 set by the pr
   - at a fault: RIP the instruction, the general registers as the prelude left them, the x87 state as the prelude left it
     (TOP, tags, ST values, C0..C3) and no byte of a store written;
   - an FCW clearing an exception mask (FLDCW, FLDENV, FRSTOR) loads (I5c: unmasked exceptions are tests/faults/run_i5c.py's);
-    `unsupported_form` (no code) for FBSTP (a host helper; the transcendental, remainder and scale forms run since I6b:
-    tests/faults/run_i6b.py);
+    `unsupported_form` (no code) for an undocumented x87 alias (`dc d0`); FBLD/FBSTP and the non-waiting 287 no-ops
+    (FNENI/FNDISI/FNSETPM) run in the resident;
   - FLD m80 onto a full stack and FSTP m80 from an empty ST(0): IE and SF, C1 = 1 / 0, the indefinite loaded or stored;
   - LOCK on an x87 form: #UD.
 And the FPU probes Linux runs: the decompressor's FNINIT; FNSTSW; FNSTCW (status 0, control 037FH: an FPU is present), and the
@@ -43,13 +43,15 @@ def case(name, insn, setup=(), want=None, prelude=(), cpl=3, mem_check=None, x87
 
 # (name, instruction with {a}, bytes, write)
 ACCESSES = [('fld-m32', 'fld dword ptr [{a}]', 4, False), ('fld-m64', 'fld qword ptr [{a}]', 8, False),
-            ('fld-m80', 'fld tbyte ptr [{a}]', 10, False), ('fild-m16', 'fild word ptr [{a}]', 2, False),
+            ('fld-m80', 'fld tbyte ptr [{a}]', 10, False), ('fbld', 'fbld tbyte ptr [{a}]', 10, False),
+            ('fild-m16', 'fild word ptr [{a}]', 2, False),
             ('fild-m32', 'fild dword ptr [{a}]', 4, False), ('fild-m64', 'fild qword ptr [{a}]', 8, False),
             ('fadd-m64', 'fadd qword ptr [{a}]', 8, False), ('fiadd-m32', 'fiadd dword ptr [{a}]', 4, False),
             ('fcom-m64', 'fcom qword ptr [{a}]', 8, False), ('fdivr-m32', 'fdivr dword ptr [{a}]', 4, False),
             ('fldcw', 'fldcw word ptr [{a}]', 2, False), ('fldenv', 'fldenv [{a}]', 28, False), ('frstor', 'frstor [{a}]', 108, False),
             ('fst-m32', 'fst dword ptr [{a}]', 4, True), ('fstp-m64', 'fstp qword ptr [{a}]', 8, True),
-            ('fstp-m80', 'fstp tbyte ptr [{a}]', 10, True), ('fist-m16', 'fist word ptr [{a}]', 2, True),
+            ('fstp-m80', 'fstp tbyte ptr [{a}]', 10, True), ('fbstp', 'fbstp tbyte ptr [{a}]', 10, True),
+            ('fist-m16', 'fist word ptr [{a}]', 2, True),
             ('fistp-m32', 'fistp dword ptr [{a}]', 4, True), ('fistp-m64', 'fistp qword ptr [{a}]', 8, True),
             ('fisttp-m16', 'fisttp word ptr [{a}]', 2, True), ('fnstsw-m16', 'fnstsw word ptr [{a}]', 2, True),
             ('fnstcw-m16', 'fnstcw word ptr [{a}]', 2, True), ('fnstenv', 'fnstenv [{a}]', 28, True), ('fnsave', 'fnsave [{a}]', 108, True)]
@@ -74,9 +76,11 @@ def cases():
     # Gating at CPL 0 (the prelude writes CR0 before the x87 prelude: FNINIT is gated too, so CR0 is set after it).
     cr0 = lambda bits: ['mov rax, cr0', f'or rax, {bits}', 'mov cr0, rax', f'mov eax, {D + 0x100:#x}']
     forms = ['fld1', 'fadd st(0), st(1)', 'fld qword ptr [rax]', 'fnstsw ax', 'fninit', 'fnclex', 'fldcw word ptr [rax]',
-             'fnstenv [rax]', 'fld tbyte ptr [rax]', 'fsin', 'fxam', 'fistp dword ptr [rax]', 'fcomi st(0), st(1)']
+             'fnstenv [rax]', 'fld tbyte ptr [rax]', 'fbld tbyte ptr [rax]', 'fbstp tbyte ptr [rax]',
+             '.byte 0xdb, 0xe0', '.byte 0xdb, 0xe1', '.byte 0xdb, 0xe4',
+             'fsin', 'fxam', 'fistp dword ptr [rax]', 'fcomi st(0), st(1)']
     for f in forms:
-        tag = f.split()[0]
+        tag = f.split()[0] if not f.startswith('.byte') else f.split()[-1]
         for ctl, bits in (('ts', 8), ('em', 4), ('em-ts', 12), ('ts-mp', 10)):
             out.append({'name': f'{ctl}-{tag}', 'lines': PRELUDE + cr0(bits) + [f] + AFTER, 'setup': [], 'want': ['nm', 7, 0, 0],
                         'cpl': 0, 'mem_check': None, 'x87': None, 'insn': f})
@@ -89,8 +93,46 @@ def cases():
             case('fldenv-unmasked', 'fldenv [rdi]', [f'memory {D + 0x200:#x} 7303'], None),
             case('frstor-unmasked', 'frstor [rdi]', [f'memory {D + 0x200:#x} 3302'], None),
             case('fldcw-masked-ok', 'fldcw word ptr [rdi]', [f'memory {D + 0x200:#x} 7f0f'], None),
-            case('fbstp-refused', 'fbstp tbyte ptr [rdi]', [], ['nocode', 'unsupported_form']),
+            case('x87-alias-refused', '.byte 0xdc, 0xd0', [], ['nocode', 'unsupported_form']),
             case('lock-fadd', '.byte 0xf0, 0xd8, 0xc1', [], ['ud', 6, 0, 0], x87=STATE0)]
+    # 8087/287 no-ops (FNENI/FNDISI/FNSETPM): non-waiting (do not trigger #MF on pending unmasked IE) and preserve x87 state.
+    out.append({'name': 'x87-287-nops-nonwaiting', 'lines': ['fninit', 'fldcw word ptr [rdi]', 'fldz', 'fldz', 'fdivp st(1), st(0)',
+                '.byte 0xdb, 0xe0', '.byte 0xdb, 0xe1', '.byte 0xdb, 0xe4', 'fnstsw ax', 'fnclex'] + AFTER,
+                'setup': [f'memory {D + 0x200:#x} 7e03'], 'want': None, 'cpl': 3, 'mem_check': None, 'x87': None, 'insn': 'fneni/fndisi/fnsetpm',
+                'check': lambda vm, mem: (vm['gpr'][0] & 0xffff == 0xb081 or f"fsw {vm['gpr'][0] & 0xffff:#x}, want B081H (TOP 6, B, ES, IE preserved)",)})
+    # FBLD / FBSTP functional, stack-fault, rounding, indefinite, and unmasked-IE cases.
+    out.append({'name': 'fbld-fbstp-roundtrip', 'lines': ['fninit', 'fbld tbyte ptr [rdi]', 'fbstp tbyte ptr [rdi + 0x20]',
+                'fbld tbyte ptr [rdi + 0x10]', 'fbstp tbyte ptr [rdi + 0x30]', 'fnstsw ax'] + AFTER,
+                'setup': [f'memory {D + 0x200:#x} 78563412907856340080000000000000' + '00000000000000000080'], 'want': None, 'cpl': 3,
+                'mem_check': None, 'x87': None, 'insn': 'fbld/fbstp',
+                'check': lambda vm, mem: (vm['gpr'][0] & 0xffff == 0x0000 or f"fsw {vm['gpr'][0] & 0xffff:#x}, want 0",
+                                           mem[0x220:0x22a] == bytes.fromhex('78563412907856340080') or f'stored {mem[0x220:0x22a].hex()}',
+                                           mem[0x230:0x23a] == bytes.fromhex('00000000000000000080') or f'neg0 {mem[0x230:0x23a].hex()}')})
+    out.append({'name': 'fbld-overflow', 'lines': ['fninit'] + ['fld1'] * 8 + ['fbld tbyte ptr [rdi]', 'fnstsw ax', 'fstp qword ptr [rdi + 0x40]'] + AFTER,
+                'setup': [], 'want': None, 'cpl': 3, 'mem_check': None, 'x87': None, 'insn': 'fbld',
+                'check': lambda vm, mem: (vm['gpr'][0] & 0xffff == 0x3a41 or f"fsw {vm['gpr'][0] & 0xffff:#x}, want 3A41H (IE SF C1, TOP 7)",
+                                           mem[0x240:0x248] == struct.pack('<Q', 0xfff8000000000000) or 'indefinite not loaded')})
+    out.append({'name': 'fbstp-underflow', 'lines': ['fninit', 'fbstp tbyte ptr [rdi]', 'fnstsw ax'] + AFTER,
+                'setup': [], 'want': None, 'cpl': 3, 'mem_check': None, 'x87': None, 'insn': 'fbstp',
+                'check': lambda vm, mem: (vm['gpr'][0] & 0xffff == 0x0841 or f"fsw {vm['gpr'][0] & 0xffff:#x}, want 0841H (IE SF, TOP 1)",
+                                           mem[0x200:0x20a] == bytes.fromhex('00000000000000c0ffff') or f'stored {mem[0x200:0x20a].hex()}')})
+    out.append({'name': 'fbstp-inexact-c1', 'lines': ['fninit', 'fld qword ptr [rdi]', 'fbstp tbyte ptr [rdi + 0x20]', 'fnstsw ax'] + AFTER,
+                'setup': [f'memory {D + 0x200:#x} {struct.pack("<d", -1.5).hex()}'], 'want': None, 'cpl': 3,
+                'mem_check': None, 'x87': None, 'insn': 'fbstp',
+                'check': lambda vm, mem: (vm['gpr'][0] & 0xffff == 0x0220 or f"fsw {vm['gpr'][0] & 0xffff:#x}, want 0220H (PE C1)",
+                                           mem[0x220:0x22a] == bytes.fromhex('02000000000000000080') or f'stored {mem[0x220:0x22a].hex()}')})
+    out.append({'name': 'fbstp-oor-indefinite', 'lines': ['fninit', 'fld qword ptr [rdi]', 'fbstp tbyte ptr [rdi + 0x20]', 'fnstsw ax'] + AFTER,
+                'setup': [f'memory {D + 0x200:#x} {struct.pack("<Q", 0x43abc16d674ec800).hex()}'], 'want': None, 'cpl': 3,
+                'mem_check': None, 'x87': None, 'insn': 'fbstp',
+                'check': lambda vm, mem: (vm['gpr'][0] & 0xffff == 0x0001 or f"fsw {vm['gpr'][0] & 0xffff:#x}, want 0001H (IE)",
+                                           mem[0x220:0x22a] == bytes.fromhex('00000000000000c0ffff') or f'stored {mem[0x220:0x22a].hex()}')})
+    out.append({'name': 'fbstp-unmasked-ie', 'lines': ['fninit', 'fldcw word ptr [rdi + 0x10]', 'fld qword ptr [rdi]',
+                'fbstp tbyte ptr [rdi + 0x20]', 'fnstsw ax', 'fnclex'] + AFTER,
+                'setup': [f'memory {D + 0x200:#x} {struct.pack("<Q", 0x43abc16d674ec800).hex()}00000000000000007e03'
+                          + '0000000000000000000000000000a5a5a5a5a5a5a5a5a5a5'], 'want': None, 'cpl': 3,
+                'mem_check': None, 'x87': None, 'insn': 'fbstp',
+                'check': lambda vm, mem: (vm['gpr'][0] & 0xffff == 0xb881 or f"fsw {vm['gpr'][0] & 0xffff:#x}, want B881H (B, TOP 7, ES, IE, no pop)",
+                                           mem[0x220:0x22a] == bytes([0xa5] * 10) or f'stored {mem[0x220:0x22a].hex()} (want unchanged)')})
     # Stack faults the resident handles exactly (masked responses): FLD m80 onto a full stack, FSTP m80 from an empty one.
     out.append({'name': 'fld-m80-overflow', 'lines': ['fninit'] + ['fld1'] * 8 + ['fld tbyte ptr [rdi]', 'fnstsw ax', 'fstp qword ptr [rdi + 0x40]'] + AFTER,
                 'setup': [], 'want': None, 'cpl': 3, 'mem_check': None, 'x87': None, 'insn': 'fld tbyte',

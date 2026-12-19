@@ -75,6 +75,8 @@ SYSTEM = {
     # No-stop change: the masked moves, the resident's (VMASKMOVPS/PD, VPMASKMOVD/Q, VMASKMOVDQU, MASKMOVDQU).
     'vmaskmovps ld': 'c4e2752c00', 'vmaskmovps st': 'c4e2752e08', 'vmaskmovdqu': 'c5f9f7ca', 'maskmovdqu': '660ff7c1',
     'vpmaskmovq ld': 'c4e2f58c00', 'vpmaskmovd st': 'c4e2758e08',
+    # x87 packed BCD and 8087/287 non-waiting no-ops (resident system cuts).
+    'fbld [rax]': 'df20', 'fbstp [rax]': 'df30', 'fneni': 'dbe0', 'fndisi': 'dbe1', 'fnsetpm': 'dbe4',
 }
 
 # name -> hex. Decodable instructions that are not slice-1 forms, and admitted opcodes with an excluded prefix or operand.
@@ -163,6 +165,8 @@ ALLOWED = {
     # SHA (November 3, CPUID.7.0:EBX.SHA[29] advertised): all seven, register and memory, REX, 0x67, a segment prefix
     'sha1nexte': '0f38c8ca', 'sha1msg1 [rax]': '0f38c908', 'sha1msg2 xmm9,xmm2': '440f38caca', 'sha256rnds2 xmm1,xmm10': '410f38cbca',
     'sha256rnds2 xmm1,[r8+rcx*8+16]': '410f38cb4cc810', 'sha256msg1 rex.w': '480f38ccca', 'sha256msg2 [eax] addr32': '670f38cd08',
+    # Group 3 TEST /1 alias (F6 /1, F7 /1)
+    'test /1 al, imm8': 'f6c801', 'test /1 eax, imm32': 'f7c801000000', 'test /1 [rax], imm8': 'f60801',
     'sha1rnds4 xmm1,xmm2,0': '0f3accca00', 'sha1rnds4 xmm15,[rip+8],0xff': '440f3acc3d08000000ff', 'fs sha1msg1': '640f38c908',
     # I6b: the resident's helper forms (`svc #X87`, `svc #STRING`)
     'pcmpistri xmm0,[rax],0x12': '660f3a630012', 'rex.w pcmpestri': '66480f3a61c14c', 'pcmpestrm xmm1,xmm2,0x40': '660f3a60ca40',
@@ -431,9 +435,9 @@ class Slice1Cutting(unittest.TestCase):
         system = {'arpl': '63c8', 'les': 'c403', 'lds': 'c503', 'bound': '6208', 'pusha': '60', 'popa': '61', 'aam': 'd40a', 'aam 0': 'd400',
                   'pop ds': '1f', 'pop es': '07', 'pop ss': '17', 'push cs': '0e', 'mov ds,ax': '8ed8', 'mov ax,es': '8cc0', 'int 0x80': 'cd80', 'into': 'ce',
                   'sysenter': '0f34', 'syscall': '0f05', 'call far m': 'ff18', 'call far ptr': '9a000000001000', 'jmp far ptr': 'ea000000001000',
-                  'push fs': '0fa0', 'pop gs': '0fa9', 'lss': '0fb203', 'iret': 'cf', 'retf': 'cb'}
+                  'push fs': '0fa0', 'pop gs': '0fa9', 'lss': '0fb203', 'iret': 'cf', 'retf': 'cb', 'lock 82 cmp (#UD)': 'f0823801'}
         refused = {'a16 mov': '678b07', 'jcxz': '67e300', 'a16 movs': '67a5', 'o16 call': '66e80000', 'o16 jmp': '66e90000', 'o16 ret': '66c3',
-                   'o16 jz': '667400', '82 alias': '8200ff', 'vex vvvv[3]': 'c4e23900c1'}
+                   'o16 jz': '667400', 'vex vvvv[3]': 'c4e23900c1'}
         for reason, forms in (('system_instruction', system), ('unsupported_form', refused)):
             for name, x in forms.items():
                 with self.subTest(name):
@@ -444,6 +448,9 @@ class Slice1Cutting(unittest.TestCase):
                     d, rc = run32(x + post)
                     self.assertEqual((rc, d['status'], d['guest']['end']['reason']), (1, 'no_code', reason), name)
         allowed = {'inc eax': '40', 'dec edi': '4f', 'daa': '27', 'das': '2f', 'aaa': '37', 'aas': '3f', 'aad': 'd50a', 'salc': 'd6',
+                   '82 add [eax],-1': '8200ff', '82 or al,1': '82c801', '82 adc [eax],1': '821001', '82 sbb [eax],1': '821801',
+                   '82 and [eax],1': '822001', '82 sub [eax],1': '822801', '82 xor [eax],1': '823001', '82 cmp [eax],1': '823801',
+                   'lock 82 add [eax],1': 'f0820001',
                    'mov eax,[moffs32]': 'a100100000', 'es: mov': '268b03', 'cs: mov': '2e8b03', 'ss: mov': '368b03', 'ds: mov [ebp]': '3e8b4500',
                    'gs: mov [disp32]': '65a110000000', 'movsd': 'a5', 'stosb': 'aa', 'vex c5': 'c5f877', 'vex c4': 'c4e27900c1', 'push eax': '50',
                    'pushfd': '9c', 'leave': 'c9', 'lock inc [eax]': 'f0ff00', 'fild m64': 'df28', 'cmpxchg8b': '0fc708'}

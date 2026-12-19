@@ -7514,7 +7514,7 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
             halt(s, stop::BAD_REPLY) // the host cut it as gated under these very controls
         }
         // I6: the resident's x87 forms and a gated x87 form or WAIT (#NM).
-        system::X87_GATED..=system::FSTP80 => {
+        system::X87_GATED..=system::FSTP80 | system::FBLD | system::FBSTP | system::X87_NOP => {
             x87::transaction(s, i)?;
             return Ok(commit(s, i, false));
         }

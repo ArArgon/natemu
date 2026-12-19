@@ -4,6 +4,9 @@
 
 /// The x87 QNaN floating-point indefinite as a double (the 80-bit one: sign, exponent 7FFFH, significand C000..0H).
 pub const INDEFINITE: u64 = 0xfff8_0000_0000_0000;
+/// The x87 80-bit packed BCD indefinite (`FFFF C000 0000 0000 0000H`, little-endian; SDM Vol.1 Table 4-3).
+pub const BCD_INDEFINITE: [u8; 10] = [0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0xff];
+const BCD_MAX: u64 = 999_999_999_999_999_999;
 
 /// A double widened to the 80-bit format (exact): (significand with its integer bit, sign and exponent).
 pub fn to_f80(d: u64) -> (u64, u16) {
@@ -111,6 +114,94 @@ pub fn from_f80(mant: u64, se: u16, rc: u64) -> u64 {
         v // a denormal (exponent field 0), or the smallest normal after a carry into bit 52
     };
     sign | bits
+}
+
+/// An 80-bit packed BCD integer (`FBLD m80bcd`) converted to a double under rounding control `rc` (FCW.RC).
+/// Preserves the sign of zero (`-0` -> `-0.0`); bits 6:0 of byte 9 are ignored (SDM Vol.2 `FBLD`). Non-BCD nibbles
+/// (`A..F`) follow hardware/FEX weighted digit accumulation without overflowing `u64`.
+pub fn from_bcd(bytes: [u8; 10], rc: u64) -> u64 {
+    let neg = bytes[9] & 0x80 != 0;
+    let mut mag: u64 = 0;
+    for &b in bytes[..9].iter().rev() {
+        mag = mag * 100 + u64::from(b >> 4) * 10 + u64::from(b & 0xf);
+    }
+    if mag == 0 {
+        return u64::from(neg) << 63;
+    }
+    let lz = mag.leading_zeros();
+    let mant = mag << lz;
+    let se = (u16::from(neg) << 15) | (16383 + 63 - lz as u16);
+    from_f80(mant, se, rc)
+}
+
+/// A double converted to an 80-bit packed BCD integer (`FBSTP m80bcd`) under rounding control `rc` (FCW.RC).
+/// Returns `(bytes, flags, c1)` where `flags` uses [`flag`] bits (`IE` for NaN/Inf/out-of-range, `PE` when rounded)
+/// and `c1` is set iff inexact and rounded away from zero (increased magnitude; SDM Vol.2 `FBSTP`).
+pub fn to_bcd(d: u64, rc: u64) -> ([u8; 10], u32, bool) {
+    let neg = d >> 63 != 0;
+    let exp = (d >> 52 & 0x7ff) as i32;
+    let frac = d & ((1 << 52) - 1);
+    if exp == 0x7ff {
+        return (BCD_INDEFINITE, IE, false);
+    }
+    if exp == 0 && frac == 0 {
+        let mut out = [0u8; 10];
+        if neg {
+            out[9] = 0x80;
+        }
+        return (out, 0, false);
+    }
+    let (mag, flags, c1) = if exp < 1023 {
+        // 0 < |d| < 1: always inexact; magnitude rounds to 0 or 1.
+        let gt_half = exp == 1022 && frac != 0;
+        let round_up = match rc {
+            0 => gt_half, // 0 is even, so exact +-0.5 rounds to +-0
+            1 => neg,
+            2 => !neg,
+            _ => false,
+        };
+        (u64::from(round_up), PE, round_up)
+    } else {
+        let e = exp - 1023;
+        if e >= 60 {
+            return (BCD_INDEFINITE, IE, false);
+        }
+        let sig = (1u64 << 52) | frac;
+        if e >= 52 {
+            let mag = sig << (e - 52);
+            if mag > BCD_MAX {
+                return (BCD_INDEFINITE, IE, false);
+            }
+            (mag, 0, false)
+        } else {
+            let shift = 52 - e;
+            let int_part = sig >> shift;
+            let rem = sig & ((1u64 << shift) - 1);
+            if rem == 0 {
+                (int_part, 0, false)
+            } else {
+                let half = 1u64 << (shift - 1);
+                let round_up = match rc {
+                    0 => rem > half || (rem == half && int_part & 1 != 0),
+                    1 => neg,
+                    2 => !neg,
+                    _ => false,
+                };
+                (int_part + u64::from(round_up), PE, round_up)
+            }
+        }
+    };
+    let mut out = [0u8; 10];
+    let mut v = mag;
+    for byte in &mut out[..9] {
+        let pair = (v % 100) as u8;
+        v /= 100;
+        *byte = ((pair / 10) << 4) | (pair % 10);
+    }
+    if neg {
+        out[9] = 0x80;
+    }
+    (out, flags, c1)
 }
 
 // I6b: the transcendental, remainder, scale and extract instructions (D9 F0..FF), run whole by the resident (`svc #X87`,
@@ -897,5 +988,69 @@ mod tests {
             Some(s1 | 1 << 51)
         );
         assert_eq!(helper(0xe5, ops(0.0, 0.0)), None);
+    }
+
+    #[test]
+    fn bcd_conversions() {
+        let bcd_be = |hex: &str| -> [u8; 10] {
+            let mut out = [0u8; 10];
+            for i in 0..10 {
+                out[9 - i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+            }
+            out
+        };
+        // FBLD: zeros, sign, ignored bits 6:0 of byte 9, and >2^53 rounding by FCW.RC.
+        assert_eq!(from_bcd(bcd_be("00000000000000000000"), 0), 0);
+        assert_eq!(from_bcd(bcd_be("80000000000000000000"), 0), 1 << 63);
+        assert_eq!(
+            from_bcd(bcd_be("7f000000000000000123"), 0),
+            123.0f64.to_bits()
+        );
+        assert_eq!(
+            from_bcd(bcd_be("80999999999999999999"), 0),
+            0xc3ab_c16d_674e_c800
+        );
+        assert_eq!(
+            from_bcd(bcd_be("80999999999999999999"), 3),
+            0xc3ab_c16d_674e_c7ff
+        );
+        assert_eq!(
+            from_bcd(bcd_be("00999999999999999999"), 0),
+            0x43ab_c16d_674e_c800
+        );
+        assert_eq!(
+            from_bcd(bcd_be("00999999999999999999"), 1),
+            0x43ab_c16d_674e_c7ff
+        );
+        // FBSTP: zeros, sub-unit rounding modes, ties-to-even, max in-range double, and out-of-range/Inf/NaN indefinite.
+        assert_eq!(to_bcd(0.0f64.to_bits(), 0), (bcd_be("00000000000000000000"), 0, false));
+        assert_eq!(to_bcd((-0.0f64).to_bits(), 0), (bcd_be("80000000000000000000"), 0, false));
+        assert_eq!(to_bcd((-0.2f64).to_bits(), 0), (bcd_be("80000000000000000000"), PE, false));
+        assert_eq!(to_bcd((-0.2f64).to_bits(), 1), (bcd_be("80000000000000000001"), PE, true));
+        assert_eq!(to_bcd((-0.2f64).to_bits(), 2), (bcd_be("80000000000000000000"), PE, false));
+        assert_eq!(to_bcd((-0.2f64).to_bits(), 3), (bcd_be("80000000000000000000"), PE, false));
+        assert_eq!(to_bcd(0.2f64.to_bits(), 0), (bcd_be("00000000000000000000"), PE, false));
+        assert_eq!(to_bcd(0.2f64.to_bits(), 2), (bcd_be("00000000000000000001"), PE, true));
+        assert_eq!(to_bcd(0.5f64.to_bits(), 0), (bcd_be("00000000000000000000"), PE, false));
+        assert_eq!(to_bcd((-0.5f64).to_bits(), 0), (bcd_be("80000000000000000000"), PE, false));
+        assert_eq!(to_bcd(1.5f64.to_bits(), 0), (bcd_be("00000000000000000002"), PE, true));
+        assert_eq!(to_bcd((-1.5f64).to_bits(), 0), (bcd_be("80000000000000000002"), PE, true));
+        assert_eq!(to_bcd(2.5f64.to_bits(), 0), (bcd_be("00000000000000000002"), PE, false));
+        assert_eq!(to_bcd(1u64, 0), (bcd_be("00000000000000000000"), PE, false)); // subnormal +min
+        assert_eq!(to_bcd(1u64, 2), (bcd_be("00000000000000000001"), PE, true));
+        assert_eq!(
+            to_bcd(0x43ab_c16d_674e_c7ff, 0),
+            (bcd_be("00999999999999999872"), 0, false)
+        );
+        for bad in [
+            0x43ab_c16d_674e_c800u64, // +1e18
+            0xc3ab_c16d_674e_c800,    // -1e18
+            f64::INFINITY.to_bits(),
+            f64::NEG_INFINITY.to_bits(),
+            0x7ff8_0000_0000_0000, // QNaN
+            0x7ff0_0000_0000_0001, // SNaN
+        ] {
+            assert_eq!(to_bcd(bad, 0), (BCD_INDEFINITE, IE, false), "{bad:#x}");
+        }
     }
 }

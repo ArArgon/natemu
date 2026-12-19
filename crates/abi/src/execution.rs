@@ -6231,6 +6231,11 @@ pub mod system {
     /// ENTER: `size` the pushed operand width (2 or 8; 4 from 32- and 16-bit code), `cr` the nesting level modulo 32,
     /// `disp` the unsigned 16-bit allocation. Stack addresses are 64-bit, or wrap at 4 GiB in 32-bit code (M2 task 3b).
     pub const ENTER: u32 = 0x7f;
+    /// x87 80-bit packed BCD load and store-and-pop (`df /4`, `df /6`; SDM Vol.2 `FBLD`, `FBSTP`).
+    pub const FBLD: u32 = 0x80;
+    pub const FBSTP: u32 = 0x81;
+    /// Non-waiting 8087/287 x87 no-ops (`db e0` FNENI, `db e1` FNDISI, `db e4` FNSETPM): CR0.EM/TS gated, otherwise NOP.
+    pub const X87_NOP: u32 = 0x82;
     /// [`super::System::prefixes`] bits. I10: [`ADDRESS32`] on any memory operand of 32-bit address size (0x67 in 64-bit
     /// mode): the effective address is truncated to 32 bits and zero-extended before the segment base; [`ADDRESS16`]
     /// likewise to 16 bits (16-bit address size: 32-bit code with 0x67, 16-bit code).
@@ -6412,8 +6417,8 @@ pub mod system {
                             && (reg(self.reg) || self.reg == NO_REG)
                             && matches!(self.size, 2 | 4 | 8)
                     }
-                    X87_GATED | FNINIT | FNCLEX => true,
-                    FLDCW | FLD80 | FSTP80 => self.memory == 1 && address,
+                    X87_GATED | FNINIT | FNCLEX | X87_NOP => true,
+                    FLDCW | FLD80 | FSTP80 | FBLD | FBSTP => self.memory == 1 && address,
                     FLDENV..=FNSAVE => self.memory == 1 && address && matches!(self.size, 2 | 4),
                     FXSAVE..=XRSTOR | XSAVEC => self.memory == 1 && address,
                     XGETBV | XSETBV => self.memory == 0,

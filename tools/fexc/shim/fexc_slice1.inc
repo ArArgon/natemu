@@ -84,7 +84,7 @@ inline Verdict Primary(uint8_t op, bool has_modrm, uint8_t mod, uint8_t reg) {
     return GF_RTM && reg == 7 ? Uns("xabort/xbegin: RTM not built") : Ud("group 11 other than mov: RTM xabort/xbegin (not advertised) or reserved (#UD)");
   case 0xF6: case 0xF7:
     if (!has_modrm) return Uns("group 3 without ModRM");
-    return reg == 1 ? Uns("test /1 alias") : Allow();
+    return Allow();                                              // /0 and /1 are both TEST (alias), /2../7 NOT/NEG/MUL/IMUL/DIV/IDIV
   case 0xFE: return has_modrm && reg <= 1 ? Allow() : Ud("group 4 /2../7: reserved (#UD)");
   case 0xFF:
     if (!has_modrm) return Uns("group 5 without ModRM");
@@ -96,11 +96,10 @@ inline Verdict Primary(uint8_t op, bool has_modrm, uint8_t mod, uint8_t reg) {
   // Invalid in 64-bit mode (SDM Vol.2 each: "#UD If in 64-bit mode"; opcode map "i64"): DAA, DAS, AAA, AAS, PUSHA, POPA, AAM, AAD,
   // 82 (group 1 alias); 62 is the EVEX prefix there (AVX-512 not advertised: #UD) (I10).
   case 0x27: case 0x2F: case 0x37: case 0x3F: case 0x60: case 0x61: case 0xD4: case 0xD5: case 0x82:
-    // M2, 32-bit code: FEX's DAA, DAS, AAA, AAS and AAD. PUSHA/POPA are the resident's (FEX moves ESP between their
-    // accesses, so a fault in the middle would not be precise), and so is AAM (#DE for a zero immediate). FEX decodes the
-    // group 1 alias 82 but cannot translate it ("Unknown ALU Op"): refused.
-    if (fexc_bits32) return op == 0x60 || op == 0x61 ? Sys("pusha/popa") : op == 0xD4 ? Sys("aam (#DE for a zero immediate)") :
-                            op == 0x82 ? Uns("group 1 alias 82 in 32-bit code (FEX does not translate it)") : Allow();
+    // M2, 32-bit code: FEX's DAA, DAS, AAA, AAS, AAD and group 1 alias 0x82 (identical to 0x80). PUSHA/POPA are the
+    // resident's (FEX moves ESP between their accesses, so a fault in the middle would not be precise), and so is AAM
+    // (#DE for a zero immediate).
+    if (fexc_bits32) return op == 0x60 || op == 0x61 ? Sys("pusha/popa") : op == 0xD4 ? Sys("aam (#DE for a zero immediate)") : Allow();
     return Ud("invalid in 64-bit mode (#UD)");
   // (EVEX "not built": a placeholder, unreachable while the validator refuses advertising AVX-512)
   case 0x62: return GF_AVX512F ? Uns("EVEX: AVX-512 not built") : Ud("EVEX (AVX-512 not advertised: #UD)");
@@ -460,9 +459,9 @@ inline Verdict Sse(uint8_t map, uint8_t pfx, uint8_t op, bool has_modrm, uint8_t
 // x87 (I6), FEX's reduced-precision mode (doubles). `modrm` is the byte after d8..df. Admitted: loads, stores and integer
 // conversions at every width but m80, the arithmetic and compares (FCOM forms compare signalling, as COMISS), FXCH, FCMOV,
 // constants, FCHS/FABS/FSQRT/FRNDINT, FXAM (patch 0019: x86's classes of a double), FINCSTP/FDECSTP/FFREE/FNOP, FNSTSW and FNSTCW. The resident's (system cuts): FNINIT,
-// FNCLEX, FLDCW, FLDENV/FNSTENV, FRSTOR/FNSAVE and FLD/FSTP m80 (FCW, the environment, 80-bit images). I6b: the transcendental,
-// remainder, scale and extract forms run whole in the resident by `svc #X87` (patch 0023). Refused: FBLD/FBSTP (a host helper),
-// the 287 no-ops FENI/FDISI/FSETPM, and the undocumented aliases (DC D0/D8, DD C8, DE D0, DF C8..DF) and reserved encodings.
+// FNCLEX, FLDCW, FLDENV/FNSTENV, FRSTOR/FNSAVE, FLD/FSTP m80, FBLD/FBSTP and 287 no-ops FENI/FDISI/FSETPM. I6b: the transcendental,
+// remainder, scale and extract forms run whole in the resident by `svc #X87` (patch 0023). Refused:
+// the undocumented aliases (DC D0/D8, DD C8, DE D0, DF C8..DF) and reserved encodings.
 // I9: FFREEP (DF C0+i) is admitted.
 inline Verdict X87(uint8_t op, uint8_t modrm) {
   const uint8_t mod = modrm >> 6, reg = (modrm >> 3) & 7;
@@ -474,7 +473,7 @@ inline Verdict X87(uint8_t op, uint8_t modrm) {
     case 0xD9: return reg == 1 ? alias : (reg == 5 && FexcFldcwInline()) ? ok : (reg >= 4 && reg <= 6) ? res : ok;   // fld/fst/fstp m32, fnstcw; fldenv, fldcw (M2 task 4: translated while every x87 exception is masked), fnstenv
     case 0xDB: return (reg == 4 || reg == 6) ? alias : (reg == 5 || reg == 7) ? res : ok;   // fild/fisttp/fist/fistp m32; fld/fstp m80
     case 0xDD: return reg == 5 ? alias : (reg == 4 || reg == 6) ? res : ok;      // fld/fisttp/fst/fstp m64, fnstsw m16; frstor, fnsave
-    default: return (reg == 4 || reg == 6) ? Uns("fbld/fbstp (FEX calls a host helper for BCD)") : ok;   // df: fild/fisttp/fist/fistp m16, fild/fistp m64
+    default: return (reg == 4 || reg == 6) ? res : ok;                        // df: fild/fisttp/fist/fistp m16, fbld/fbstp m80bcd, fild/fistp m64
     }
   }
   switch (op) {
@@ -492,7 +491,7 @@ inline Verdict X87(uint8_t op, uint8_t modrm) {
   case 0xDB:
     if (reg <= 3 || reg == 5 || reg == 6) return ok;                             // fcmovnb/ne/nbe/nu, fucomi, fcomi
     if (modrm == 0xE2 || modrm == 0xE3) return res;                              // fnclex, fninit
-    if (modrm == 0xE0 || modrm == 0xE1 || modrm == 0xE4) return Uns("feni/fdisi/fsetpm (8087/287 no-ops)");
+    if (modrm == 0xE0 || modrm == 0xE1 || modrm == 0xE4) return res;             // fneni/fndisi/fnsetpm (non-waiting x87 no-ops)
     return alias;
   case 0xDC: return reg == 2 || reg == 3 ? alias : ok;                         // fadd..fdiv st(i), st0
   case 0xDD: return reg == 1 || reg >= 6 ? alias : ok;                         // ffree, fst/fstp st(i), fucom/fucomp
@@ -511,14 +510,14 @@ inline Verdict X87(uint8_t op, uint8_t modrm) {
 inline bool Lockable(const DecodedInst& d, bool has_modrm, uint8_t mod, uint8_t reg, bool opcode_only = false) {
   const uint8_t op = d.OPRaw;
   if (opcode_only)
-    return d.FexcMap == FEXC_MAP_PRIMARY ? (op < 0x38 && (op & 7) <= 1) || op == 0x80 || op == 0x81 || op == 0x83 || op == 0x86 ||
+    return d.FexcMap == FEXC_MAP_PRIMARY ? (op < 0x38 && (op & 7) <= 1) || op == 0x80 || op == 0x81 || (op == 0x82 && fexc_bits32) || op == 0x83 || op == 0x86 ||
                                              op == 0x87 || op == 0xF6 || op == 0xF7 || op == 0xFE || op == 0xFF
          : d.FexcMap == FEXC_MAP_TWO && (op == 0xAB || op == 0xB3 || op == 0xBB || op == 0xBA || op == 0xB0 || op == 0xB1 ||
                                          op == 0xC0 || op == 0xC1 || op == 0xC7);
   if (!has_modrm || mod == 3) return false;
   if (d.FexcMap == FEXC_MAP_PRIMARY)
     return (op < 0x38 && (op & 7) <= 1) ||                                    // add/or/adc/sbb/and/sub/xor r/m, r
-           ((op == 0x80 || op == 0x81 || op == 0x83) && reg != 7) ||          // group 1 but cmp
+           ((op == 0x80 || op == 0x81 || (op == 0x82 && fexc_bits32) || op == 0x83) && reg != 7) || // group 1 but cmp
            op == 0x86 || op == 0x87 ||                                       // xchg
            ((op == 0xF6 || op == 0xF7) && (reg == 2 || reg == 3)) ||         // not, neg
            ((op == 0xFE || op == 0xFF) && reg <= 1);                         // inc, dec

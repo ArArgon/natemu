@@ -1,7 +1,7 @@
 //! x87 transactions (I6), on FEX's reduced-precision state in the guest-state page (`frame::X87_*`): ST(i) as doubles,
 //! TOP, C0..C3, the abridged tag word, FEX's IE byte and the x87 exception word (FPSR order, SF in bit 6); FCW is the
-//! bank's ([`Cpu::fcw`], written into the page at every block entry). FNINIT, FNCLEX, FLDCW, FLDENV/FNSTENV, FRSTOR/FNSAVE
-//! and FLD/FSTP m80 run here; every other admitted x87 form is generated code. Gating (SDM Vol.3 Table 2-2): #NM under
+//! bank's ([`Cpu::fcw`], written into the page at every block entry). FNINIT, FNCLEX, FLDCW, FLDENV/FNSTENV, FRSTOR/FNSAVE,
+//! FLD/FSTP m80, FBLD/FBSTP m80bcd and the 287 no-ops (FNENI/FNDISI/FNSETPM) run here; every other admitted x87 form is generated code. Gating (SDM Vol.3 Table 2-2): #NM under
 //! CR0.EM or CR0.TS before anything else (translation cuts gated forms as [`system::X87_GATED`]). Unmasked exceptions (I5c):
 //! FCW's masks key the code (`Cpu::code_context`); an instruction's unmasked exception sets its flags (ES and B follow,
 //! [`fsw_summary`]) and #MF is due at the next waiting instruction (SDM Vol.1 8.6, 8.7.1): generated code checks at each
@@ -11,7 +11,7 @@
 use super::segments::{Exception, address, linear, operand_range};
 use super::*;
 
-use natemu_abi::x87::{INDEFINITE, from_f80, to_f80};
+use natemu_abi::x87::{BCD_INDEFINITE, INDEFINITE, from_bcd, from_f80, to_bcd, to_f80};
 
 const NM: Exception = [7, 0, 0];
 const FSW_SF: u64 = 1 << 6;
@@ -353,7 +353,13 @@ pub(super) fn transaction(s: &mut State, i: System) -> Result<(), Exception> {
     // I5c: the waiting forms take a pending exception first (the non-waiting FNINIT, FNCLEX, FNSTENV, FNSAVE do not).
     if matches!(
         i.kind,
-        system::FLDCW | system::FLDENV | system::FRSTOR | system::FLD80 | system::FSTP80
+        system::FLDCW
+            | system::FLDENV
+            | system::FRSTOR
+            | system::FLD80
+            | system::FSTP80
+            | system::FBLD
+            | system::FBSTP
     ) {
         pending(s)?;
     }
@@ -362,6 +368,7 @@ pub(super) fn transaction(s: &mut State, i: System) -> Result<(), Exception> {
     let (env, stride) = if i.size == 2 { (14, 2) } else { (28, 4) };
     match i.kind {
         system::X87_GATED => halt(s, stop::BAD_REPLY), // cut as gated under these very controls
+        system::X87_NOP => {} // non-waiting 8087/287 no-ops (FNENI/FNDISI/FNSETPM): gated above, no #MF, no state change
         system::FNINIT => {
             s.cpu.fcw = FCW_INIT;
             set_fsw(0);
@@ -491,6 +498,67 @@ pub(super) fn transaction(s: &mut State, i: System) -> Result<(), Exception> {
                 set_fsw(fsw(s.cpu.fcw) | FSW_IE | FSW_SF);
             }
             set8(frame::X87_C1, 0);
+            set_valid(top(), false);
+            set8(frame::X87_TOP, top() + 1 & 7);
+        }
+        system::FBLD => {
+            let va = address(&s.cpu, &i, 10, false)?;
+            aligned(s, va, 10, 8, &i)?;
+            let mut buf = [0u8; 10];
+            linear(s, va, &mut buf, false, false, fault)?;
+            let new = top().wrapping_sub(1) & 7;
+            // FBLD raises nothing but a stack overflow (SDM Vol.2 FBLD): IE and SF with C1 = 1, indefinite loaded.
+            let overflow = valid(new);
+            if overflow && x87_unmasked(s.cpu.fcw) & 1 != 0 {
+                return Ok(stack_fault(true));
+            }
+            let value = if overflow {
+                INDEFINITE
+            } else {
+                from_bcd(buf, s.cpu.fcw >> 10 & 3)
+            };
+            if overflow {
+                set_fsw(fsw(s.cpu.fcw) | FSW_IE | FSW_SF);
+            }
+            set8(frame::X87_C1, u64::from(overflow));
+            set_mm(new, value);
+            set_valid(new, true);
+            set8(frame::X87_TOP, new);
+        }
+        system::FBSTP => {
+            let va = address(&s.cpu, &i, 10, true)?;
+            aligned(s, va, 10, 8, &i)?;
+            let underflow = !valid(top());
+            let (mut buf, flags, c1) = if underflow {
+                (
+                    BCD_INDEFINITE,
+                    natemu_abi::x87::flag::IE | natemu_abi::x87::flag::SF,
+                    false,
+                )
+            } else {
+                to_bcd(mm(top()), s.cpu.fcw >> 10 & 3)
+            };
+            // I5c: unmasked IE (#IS or #IA): nothing stored, no pop, only IE (and SF + C1 = 0 for #IS) set
+            // (SDM Vol.1 8.5.1.1-8.5.1.2; address/#AC checks came first, no store is made so store #PF cannot).
+            if flags & natemu_abi::x87::flag::IE != 0 && x87_unmasked(s.cpu.fcw) & 1 != 0 {
+                if underflow {
+                    stack_fault(false);
+                } else {
+                    set32(
+                        frame::X87_EXCEPTIONS,
+                        get32(frame::X87_EXCEPTIONS) | u64::from(natemu_abi::x87::flag::IE),
+                    );
+                }
+                return Ok(());
+            }
+            linear(s, va, &mut buf, true, false, fault)?;
+            if flags != 0 {
+                set32(
+                    frame::X87_EXCEPTIONS,
+                    get32(frame::X87_EXCEPTIONS) | u64::from(flags),
+                );
+            }
+            set8(frame::X87_C1, u64::from(c1));
             set_valid(top(), false);
             set8(frame::X87_TOP, top() + 1 & 7);
         }

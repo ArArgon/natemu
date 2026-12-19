@@ -77,6 +77,8 @@ MMX_X87_ALIASING = {
                                  "plan I9 deviation) and FEX's tag word for zeros",
     'FEX_bugs/mmx_x87_register_conflating.asm': "x87 values from FLD m80 of random 80-bit data beyond the double's range through "
                                                 "XSAVE/XRSTOR between MMX phases (I6 deviation 2; the MMX results match)",
+    'X87/LoadAtBoundary.asm': "FLD m80 of an unnormal (5152:5354..) narrows to indefinite (I6 deviation 2), FSTP m80 writes those "
+                              "bytes back and FBLD reads them; FEX_bugs/LoadAtBoundary_LowerPrecision.asm tests reduced precision",
 }
 # Tests whose expectation is FEX's own x87 behaviour where it is not x86's (the test says so): natemu gives the SDM's.
 FEX_EXPECTS_ITS_BUG = {'X87/FXAM_Simple.asm': "expects FEX's FXAM of +0 (its comment: 'should be 0x4000 for zero, but there's no "
@@ -130,7 +132,7 @@ REFUSED = [
     ('16-bit SHLD/SHRD with an immediate count above 16', lambda p, rex, op, w: 0x66 in p and not rex & 8 and op[0] == 0x0f and
         op[1] in (0xa4, 0xac) and imm8(op) & 0x1f > 16),
     ('66 on CMPXCHG8B/16B', lambda p, rex, op, w: 0x66 in p and op[0] == 0x0f and op[1] == 0xc7 and op[2] >> 3 & 7 == 1),
-    ('FBLD/FBSTP and undocumented x87 aliases', lambda p, rex, op, w: (op[0] == 0xdf and op[1] >> 6 != 3 and op[1] >> 3 & 7 in (4, 6)) or x87_alias(op[0], op[1])),
+    ('undocumented x87 aliases', lambda p, rex, op, w: x87_alias(op[0], op[1])),
     ('REPNE on MOVS/STOS/LODS', lambda p, rex, op, w: 0xf2 in p and op[0] in (0xa4, 0xa5, 0xaa, 0xab, 0xac, 0xad)),
     ('REP/REPNE on BT*, INC/DEC, CMPXCHG8B/16B', lambda p, rex, op, w: p & {0xf2, 0xf3} and (
         (op[0] in (0xfe, 0xff) and op[1] >> 3 & 7 <= 1) or
@@ -445,9 +447,9 @@ def one(host, runtime, fexc, src, out, path, known, disabled, keep, max_block=No
 # indirect branches and returns. A test fails when fexc crashes or answers no report, when a block ends at an
 # `unsupported_form` outside REFUSED32 (the forms 32-bit code is refused by decision), at a decoder error, or when the
 # host's admission (`natemu-host admit-corpus`, with the code-shape check) refuses one of its objects.
-REFUSED32 = ('16-bit addressing (0x67) in 32-bit code', '16-bit near branch (66) in 32-bit code', 'group 1 alias 82 in 32-bit code',
+REFUSED32 = ('16-bit addressing (0x67) in 32-bit code', '16-bit near branch (66) in 32-bit code',
              'VEX form FEX does not decode in 32-bit code',
-             'REPNE prefix on movs/stos/lods', 'fbld/fbstp', 'undocumented')
+             'REPNE prefix on movs/stos/lods', 'undocumented')
 def direct_target(insn, end):
     """The direct branch target of the 32-bit instruction `insn` ending at `end` and whether it also falls through."""
     op = insn.lstrip(bytes(LEGACY))
@@ -583,7 +585,7 @@ SELFTEST = {   # synthetic tests: (source, expected outcome, reason prefix)
     'range_ok.asm': ('%ifdef CONFIG\n{"RegData":{"MM7":["0x8000000000000000","0x478f"]}}\n%endif\nfld tword [rel v]\nhlt\nv: dq 0x8000000000000000\ndw 0x478f\n', 'precision deviation', '80-bit'),
     'hole_range.asm': ('%ifdef CONFIG\n{"RegData":{"MM7":["0x8000000000000000","0x478f"]}}\n%endif\nfld1\nhlt\n', 'fail', 'registers differ'),
     'mm_far.asm': ('%ifdef CONFIG\n{"RegData":{"MM7":["0x8000000000000000","0x4000"]}}\n%endif\nfld1\nhlt\n', 'fail', 'registers differ'),
-    'vector_insn.asm': ('%ifdef CONFIG\n{"RegData":{"RAX":"0"}}\n%endif\nxor eax,eax\nfbld [rax]\nhlt\n', 'unsupported', 'refused form'),
+    'vector_insn.asm': ('%ifdef CONFIG\n{"RegData":{"RAX":"0"}}\n%endif\nxor eax,eax\ndb 0xdc, 0xd0\nhlt\n', 'unsupported', 'refused form'),
     # An `unsupported_form` outside REFUSED fails: reserved repeat prefix on a register x87 form.
     'unlisted_form.asm': ('%ifdef CONFIG\n{"RegData":{"RAX":"0"}}\n%endif\nxor eax,eax\ndb 0xf2, 0xd9, 0xc0\nhlt\n', 'fail', 'no code: refused (#UD) outside the documented list'),
     'xmm.asm': ('%ifdef CONFIG\n{"RegData":{"XMM0":["0x1","0x0"],"XMM1":["0x0","0x0","0x0","0x0"]}}\n%endif\nmov eax, 1\nmovd xmm0, eax\nhlt\n', 'pass', ''),

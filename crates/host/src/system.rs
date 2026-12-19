@@ -189,6 +189,7 @@ pub(crate) fn decode(bytes: &[u8], bitness: u32) -> Result<Option<System>, Trunc
         Hlt => (HLT, 0),
         Fninit => (FNINIT, 0),
         Fnclex => (FNCLEX, 0),
+        Fneni | Fndisi | Fnsetpm => (X87_NOP, 0),
         Ud0 | Ud0_r16_rm16 | Ud0_r32_rm32 | Ud0_r64_rm64 | Ud1_r16_rm16 | Ud1_r32_rm32
         | Ud1_r64_rm64 | Ud2 => return Ok(ud),
         // The descriptor-table forms: `size` the operand size, 8 (64-bit mode: the 10-byte image), else 4 or 2 (the 6-byte
@@ -421,6 +422,8 @@ pub(crate) fn decode(bytes: &[u8], bitness: u32) -> Result<Option<System>, Trunc
         Fldcw_m2byte => (FLDCW, 0),
         Fld_m80fp => (FLD80, 0),
         Fstp_m80fp => (FSTP80, 0),
+        Fbld_m80bcd => (FBLD, 0),
+        Fbstp_m80bcd => (FBSTP, 0),
         Fldenv_m14byte => (FLDENV, 2),
         Fldenv_m28byte => (FLDENV, 4),
         Fnstenv_m14byte => (FNSTENV, 2),
@@ -850,14 +853,15 @@ fn simd_row(op: u8) -> bool {
 ///   system decode's.
 /// A cell with both 66 and F2/F3 is left alone (no claim on which prefix decides). fexc's own `cut_ud` covers what it
 /// classifies; this covers what it refuses instead.
-pub(crate) fn undefined(bytes: &[u8]) -> Option<System> {
+pub(crate) fn undefined(bytes: &[u8], bitness: u32) -> Option<System> {
     let mut at = 0;
     let (mut p66, mut rep) = (false, 0);
     loop {
         match *bytes.get(at)? {
             0x66 => p66 = true,
             p @ (0xf2 | 0xf3) => rep = p,
-            0x67 | 0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 | 0x40..=0x4f => {}
+            0x67 | 0x26 | 0x2e | 0x36 | 0x3e | 0x64 | 0x65 => {}
+            0x40..=0x4f if bitness == 64 => {}
             _ => break,
         }
         at += 1;
@@ -880,7 +884,7 @@ pub(crate) fn undefined(bytes: &[u8]) -> Option<System> {
     };
     let ud = match *bytes.get(at)? {
         0x8d => modrm(1)?.0,
-        0xd6 => true,
+        0xd6 => bitness == 64,
         0x0f => match *bytes.get(at + 1)? {
             0x04
             | 0x0a
@@ -1059,10 +1063,22 @@ mod x1c_tests {
             "660f3a0000",
         ] {
             assert!(
-                super::undefined(&b(hex))
+                super::undefined(&b(hex), 64)
                     .is_some_and(|s| s.well_formed() && s.kind == super::system::UD),
                 "{hex}"
             );
+        }
+        // 32-bit architectural #UD: blank 0F cells (e.g. VirtualPC 0F 3F 07 0B), invalid LEA/SIMD/VMX;
+        // 0xD6 (SALC) and 0x40..=0x4F (INC/DEC, not REX) are valid in 32-bit mode and must not match.
+        for hex in ["0f3f070b", "0f04", "8dc0", "0f37", "0faa", "0fc3c0"] {
+            assert!(
+                super::undefined(&b(hex), 32)
+                    .is_some_and(|s| s.well_formed() && s.kind == super::system::UD),
+                "32-bit {hex}"
+            );
+        }
+        for hex in ["d6", "400f3f070b", "480f04"] {
+            assert!(super::undefined(&b(hex), 32).is_none(), "32-bit {hex}");
         }
         for hex in [
             "8d00",
@@ -1082,7 +1098,7 @@ mod x1c_tests {
             "0f05",
             "0f0d08",
         ] {
-            assert!(super::undefined(&b(hex)).is_none(), "{hex}");
+            assert!(super::undefined(&b(hex), 64).is_none(), "{hex}");
         }
     }
     /// Every feature-gated cell of `SIMD` (and PTWRITE) is #UD exactly when tools/models/cpu_profile.json, the profile's
@@ -1155,7 +1171,7 @@ mod x1c_tests {
                             && f.is_none_or(|f| state(f) == "advertised")
                     });
                     assert_eq!(
-                        super::undefined(&bytes).is_some(),
+                        super::undefined(&bytes, 64).is_some(),
                         !any,
                         "{bytes:02x?} ({feature:?} {})",
                         if on { "advertised" } else { "clear" }
@@ -2371,8 +2387,17 @@ mod tests {
         ); // fnsave fs:[rax]
         assert_eq!(x87("db2b").map(|s| s.kind), Some(FLD80));
         assert_eq!(x87("db3b").map(|s| s.kind), Some(FSTP80));
-        for hex in ["d9e8", "dbc0", "dd00", "d900", "f3d92b"] {
-            assert!(refused(x87(hex)), "{hex}"); // admitted forms, register operands, F3
+        assert_eq!(x87("df23").map(|s| s.kind), Some(FBLD));
+        assert_eq!(x87("df33").map(|s| s.kind), Some(FBSTP));
+        for hex in ["dbe0", "dbe1", "dbe4"] {
+            assert_eq!(x87(hex).map(|s| (s.kind, s.length)), Some((X87_NOP, 2)), "{hex}");
+        }
+        assert_eq!(
+            dec(&[0xdf, 0x75, 0xec, 0x90, 0x90], 32).map(|s| (s.kind, s.base, s.disp, s.length, s.prefixes)),
+            Some((FBSTP, 5, -0x14, 3, ADDRESS32))
+        ); // 32-bit fbstp tbyte ptr [ebp - 0x14]
+        for hex in ["d9e8", "dbc0", "dd00", "d900", "f3d92b", "f3df23", "f2df33"] {
+            assert!(refused(x87(hex)), "{hex}"); // admitted forms, register operands, F2/F3
         }
         assert_eq!(
             x87("67d92b").map(|s| (s.kind, s.prefixes)),

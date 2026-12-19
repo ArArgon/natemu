@@ -6598,12 +6598,15 @@ impl Compiler {
                         ..exec::System::NONE
                     })),
                     // X1c: a form fexc refuses at this RIP that x86 defines as an exception: a direct branch to a non-canonical
-                    // target (#GP(0) when taken), or an encoding #UD whatever its operands ([`crate::system::undefined`]).
-                    // (64-bit code's: a 32-bit target wraps, and the encodings #UD there differ; a refused 32-bit form is logged.)
-                    _ if reason == "unsupported_form" && cut.is_some() && !self.bits32 => {
-                        match crate::system::branch(bytes, rip)
-                            .or_else(|| crate::system::undefined(bytes))
-                        {
+                    // target (64-bit only: 32-bit targets wrap, #GP(0) when taken), or an encoding #UD whatever its operands
+                    // ([`crate::system::undefined`], bitness-aware so 32-bit SALC and 40..4F INC/DEC are not misclassified).
+                    _ if reason == "unsupported_form" && cut.is_some() => {
+                        let branch = (!self.bits32)
+                            .then(|| crate::system::branch(bytes, rip))
+                            .flatten();
+                        match branch.or_else(|| {
+                            crate::system::undefined(bytes, if self.bits32 { 32 } else { 64 })
+                        }) {
                             Some(s) => Ok(Code::System(s)),
                             None => Ok(Self::refused(reason, bytes, rip)),
                         }
