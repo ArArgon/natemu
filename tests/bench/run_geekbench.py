@@ -46,14 +46,13 @@ if ! mount -o ro LABEL=gb7 /mnt; then
   exit 1
 fi
 say start
-( cd /mnt && ./geekbench_avx2 --cpu ) > $L/run.log 2>&1
-rc=$?
+( cd /mnt && ./geekbench_avx2 --cpu ) 2>&1 | tee $L/run.log
+rc=${PIPESTATUS[0]}
 say exit $rc
 single=$(awk '/Single-Core Score/{print $NF; exit}' $L/run.log)
 multi=$(awk '/Multi-Core Score/{print $NF; exit}' $L/run.log)
 url=$(grep -Eo 'https://browser\.geekbench\.com/v7/cpu/[0-9]+' $L/run.log | head -1)
 say score single=${single:-none} multi=${multi:-none} url=${url:-none}
-sed 's/^/GBOUT /' $L/run.log
 if [ "$rc" = 0 ] && [[ "$single" =~ ^[0-9]+$ ]] && [[ "$multi" =~ ^[0-9]+$ ]]; then
   say bench-ok
 fi

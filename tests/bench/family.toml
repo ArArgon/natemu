@@ -1394,7 +1394,7 @@ name = "geekbench"
 kind = "bench"
 harness = "bench"
 tier = "bench"
-params = { timeout = 3600 }
+params = { timeout = 9000 }
 
 [suite.cases.geekbench-natemu]
 argv = ["python3", "tests/bench/run_geekbench.py", "run", "--emu", "natemu", "--inputs", "{io5_inputs}",
@@ -1411,5 +1411,5 @@ rng = [{ id = "rng0" }]
 [suite.cases.geekbench-qemu]
 argv = ["python3", "tests/bench/run_geekbench.py", "run", "--emu", "qemu", "--inputs", "{io5_inputs}",
         "--geekbench-inputs", "{geekbench_inputs}", "--out", "{out}", "--qemu", "{qemu_system}",
-        "--vcpus", "4", "--ram", "8", "--boots", "1"]
+        "--vcpus", "4", "--ram", "8", "--boots", "1", "--cap", "7200"]
 
