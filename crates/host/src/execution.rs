@@ -7703,9 +7703,27 @@ pub fn parse_fp(text: &str) -> std::result::Result<bool, String> {
 /// A vCPU parked in `HLT` (`halted_now`), one that parked at least once during the window (`halts_now != *seen_halts`),
 /// or one waking from a tickless sleep (`*was_halted`) has made idle progress and gets a fresh window; only a vCPU
 /// observed awake at the start and end of a full window with zero `HLT` parks fires `Stop::Watchdog`.
-fn watchdog_guest_expired(halted_now: bool, halts_now: u64, seen_halts: &mut u64, was_halted: &mut bool) -> bool {
-    if halted_now || halts_now != *seen_halts {
+/// Whether a guest stay whose watchdog window just elapsed should trigger a forced [`Stop::Watchdog`] exit.
+///
+/// Tracks `State::halts` and `State::interrupts` (published by the resident on every `HLT` and delivered IRQ)
+/// plus whether the previous check saw `Events::halted != 0`:
+/// - An idle Linux vCPU parking via EL1 `wfi` without HVC exits advances `halts` (or is currently halted) and
+///   never false-triggers, even if woken by a timer tick at the exact sample instant or after a tickless sleep.
+/// - A warm compute-bound Linux vCPU executing >`watchdog` s in EL0/EL1 without an HVC exit or `HLT` advances
+///   `interrupts` on every timer tick and never false-triggers.
+/// - A bare-metal spin loop (`IF=0`), wedged EL1 resident, or hard-locked guest advances neither counter and
+///   still triggers `Watchdog` after one full window.
+fn watchdog_guest_expired(
+    halted_now: bool,
+    halts_now: u64,
+    interrupts_now: u64,
+    seen_halts: &mut u64,
+    seen_interrupts: &mut u64,
+    was_halted: &mut bool,
+) -> bool {
+    if halted_now || halts_now != *seen_halts || interrupts_now != *seen_interrupts {
         *seen_halts = halts_now;
+        *seen_interrupts = interrupts_now;
         *was_halted = halted_now;
         return false;
     }
@@ -7860,14 +7878,15 @@ pub fn run(
             let mut asked = diag::INSPECT.load(SeqCst);
             let request = || area.read_record::<u64>(exec::STATE_OFFSET + std::mem::offset_of!(State, request));
             let halts = || area.read_record::<u64>(exec::STATE_OFFSET + std::mem::offset_of!(State, halts));
-            let (mut seen_halts, mut was_halted) = (halts(), false);
+            let interrupts = || area.read_record::<u64>(exec::STATE_OFFSET + std::mem::offset_of!(State, interrupts));
+            let (mut seen_halts, mut seen_interrupts, mut was_halted) = (halts(), interrupts(), false);
             loop {
                 let (t, now) = (entered.load(SeqCst), crate::perf::now());
                 let host = t & IN_HOST != 0;
                 if t != seen {
                     // In the host it is checked `limit` after it was first seen there.
                     (seen, due, since) = (t, if host { now } else { t }.saturating_add(limit), now);
-                    (seen_halts, was_halted) = (halts(), false);
+                    (seen_halts, seen_interrupts, was_halted) = (halts(), interrupts(), false);
                 }
                 // Woken more than 1 s late (the process was stopped: SIGSTOP, a debugger, a sleeping Mac; CLOCK_UPTIME_RAW ran
                 // on): the time since then is no evidence of a hang, so the check starts again.
@@ -7912,7 +7931,9 @@ pub fn run(
                     let again = if watchdog_guest_expired(
                         halted.load(SeqCst) != 0,
                         halts(),
+                        interrupts(),
                         &mut seen_halts,
+                        &mut seen_interrupts,
                         &mut was_halted,
                     ) {
                         forced.store(true, SeqCst);
@@ -19039,30 +19060,37 @@ mod tests {
 
     #[test]
     fn watchdog_guest_expired_tracks_halts_and_tickless_wakeups() {
-        // 1. Real spin hang (never halts): fires on the very first expired window.
-        let (mut seen_halts, mut was_halted) = (10, false);
-        assert!(watchdog_guest_expired(false, 10, &mut seen_halts, &mut was_halted));
+        // 1. Real spin hang (never halts, no IRQs delivered): fires on the very first expired window.
+        let (mut seen_halts, mut seen_irqs, mut was_halted) = (10, 100, false);
+        assert!(watchdog_guest_expired(false, 10, 100, &mut seen_halts, &mut seen_irqs, &mut was_halted));
         // Retry 100 ms later while still spinning: keeps firing.
-        assert!(watchdog_guest_expired(false, 10, &mut seen_halts, &mut was_halted));
+        assert!(watchdog_guest_expired(false, 10, 100, &mut seen_halts, &mut seen_irqs, &mut was_halted));
 
         // 2. Idle Linux vCPU waking for a timer tick at the exact sample instant: `halts` advanced -> must NOT fire.
-        let (mut seen_halts, mut was_halted) = (10, false);
-        assert!(!watchdog_guest_expired(false, 250, &mut seen_halts, &mut was_halted));
-        assert_eq!((seen_halts, was_halted), (250, false));
-        // If it then genuinely hangs for a full window with no further halts: fires.
-        assert!(watchdog_guest_expired(false, 250, &mut seen_halts, &mut was_halted));
+        let (mut seen_halts, mut seen_irqs, mut was_halted) = (10, 100, false);
+        assert!(!watchdog_guest_expired(false, 250, 100, &mut seen_halts, &mut seen_irqs, &mut was_halted));
+        assert_eq!((seen_halts, seen_irqs, was_halted), (250, 100, false));
+        // If it then genuinely hangs for a full window with no further halts or IRQs: fires.
+        assert!(watchdog_guest_expired(false, 250, 100, &mut seen_halts, &mut seen_irqs, &mut was_halted));
 
         // 3. Tickless idle sleep (`halted_now = true`) followed by wakeup 1 ms before the next sample:
         // grants one full awake window rather than false-triggering immediately on wakeup.
-        let (mut seen_halts, mut was_halted) = (5, false);
-        assert!(!watchdog_guest_expired(true, 6, &mut seen_halts, &mut was_halted));
-        assert_eq!((seen_halts, was_halted), (6, true));
+        let (mut seen_halts, mut seen_irqs, mut was_halted) = (5, 50, false);
+        assert!(!watchdog_guest_expired(true, 6, 50, &mut seen_halts, &mut seen_irqs, &mut was_halted));
+        assert_eq!((seen_halts, seen_irqs, was_halted), (6, 50, true));
         // Woke up just before this sample (`halted_now = false`, `halts_now` still 6): cleared `was_halted`, no fire.
-        assert!(!watchdog_guest_expired(false, 6, &mut seen_halts, &mut was_halted));
-        assert_eq!((seen_halts, was_halted), (6, false));
+        assert!(!watchdog_guest_expired(false, 6, 50, &mut seen_halts, &mut seen_irqs, &mut was_halted));
+        assert_eq!((seen_halts, seen_irqs, was_halted), (6, 50, false));
         // If it returns to HLT within the window: still healthy.
-        assert!(!watchdog_guest_expired(false, 7, &mut seen_halts, &mut was_halted));
+        assert!(!watchdog_guest_expired(false, 7, 50, &mut seen_halts, &mut seen_irqs, &mut was_halted));
         // If instead it stays awake and hangs for the full window after waking: fires.
-        assert!(watchdog_guest_expired(false, 7, &mut seen_halts, &mut was_halted));
+        assert!(watchdog_guest_expired(false, 7, 50, &mut seen_halts, &mut seen_irqs, &mut was_halted));
+
+        // 4. Warm compute-bound Linux vCPU (>60 s in EL0/EL1 without HVC or HLT): `interrupts` advances -> must NOT fire.
+        let (mut seen_halts, mut seen_irqs, mut was_halted) = (5, 50, false);
+        assert!(!watchdog_guest_expired(false, 5, 15050, &mut seen_halts, &mut seen_irqs, &mut was_halted));
+        assert_eq!((seen_halts, seen_irqs, was_halted), (5, 15050, false));
+        // If it then locks up with IF=0 (no more IRQs): fires on the next window.
+        assert!(watchdog_guest_expired(false, 5, 15050, &mut seen_halts, &mut seen_irqs, &mut was_halted));
     }
 }

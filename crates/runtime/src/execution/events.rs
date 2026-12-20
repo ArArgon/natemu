@@ -154,10 +154,13 @@ pub(super) fn take(s: &mut State) -> bool {
             Some(Next::Interrupt(v)) => {
                 lapic::accept(s, v);
                 s.interrupts += 1;
+                // Keep the host watchdog's view current while warm guest code stays in EL0/EL1 without HVC exits.
+                unsafe { write_record(&raw mut (*record()).interrupts, &s.interrupts) };
                 v
             }
             Some(Next::ExtInt) => {
                 s.interrupts += 1;
+                unsafe { write_record(&raw mut (*record()).interrupts, &s.interrupts) };
                 lapic::take_extint(s)
             }
         };
