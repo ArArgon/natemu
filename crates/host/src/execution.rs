@@ -6818,7 +6818,7 @@ impl Compiler {
     /// backed by `Answers`'s sharded positive/negative `RegionAnswers` cache whenever `cuts.is_empty() && safe_32bit_window`.
     /// Returns `Ok(None)` when `fexc` declines (or on unexpected admission failure in non-test release mode) so
     /// `translation()` falls back seamlessly to single-block.
-    #[cfg_attr(not(feature = "testing"), allow(unused_variables))]
+    #[cfg(test)]
     fn compile_region(
         &mut self,
         page: &[u8],
@@ -6826,11 +6826,23 @@ impl Compiler {
         cuts: &[u16],
         hook: &mut impl Hook,
     ) -> Result<Option<admission::Admitted>> {
+        self.compile_region_inner(page, rip, cuts, true, hook)
+    }
+    #[cfg_attr(not(feature = "testing"), allow(unused_variables))]
+    fn compile_region_inner(
+        &mut self,
+        page: &[u8],
+        rip: u64,
+        cuts: &[u16],
+        use_cache: bool,
+        hook: &mut impl Hook,
+    ) -> Result<Option<admission::Admitted>> {
         #[cfg(feature = "testing")]
         let force_subprocess = hook.needs_subprocess();
         #[cfg(not(feature = "testing"))]
         let force_subprocess = false;
-        let can_cache = !force_subprocess
+        let can_cache = use_cache
+            && !force_subprocess
             && cuts.is_empty()
             && page.len() == 4096
             && exec::safe_32bit_window(rip & !0xfff);
@@ -8339,11 +8351,11 @@ fn translation(
         None => {}
     }
     // Stage 2 Variant C direct-RAM region request path (L2): read the 4096-byte page snapshot directly from
-    // `area.ram` at `state.fetch[0]` (zero memcpy through `STAGING_VA`), compile & admit with `RELOCATABLE = 0`,
-    // and fall back seamlessly to ordinary single-block `fetched()` + `compiler.compile()` if declined or ineligible.
+    // `area.ram` at `state.fetch[0]` (zero memcpy through `STAGING_VA`), compile & admit, and fall back seamlessly
+    // to ordinary single-block `fetched()` + `compiler.compile()` if declined or ineligible. Also serves
+    // `REQUEST_CHECK_TRANSLATE` (`is_check`, bypassing `RegionAnswers`) when verifying a reused PIC region.
     if state.region_request != 0
         && !step
-        && !is_check
         && compiler.max_instructions.is_none()
         && state.cpu.code_mode() == Some(exec::CodeMode::Bits64)
         && state.fetch[0] != u64::MAX
@@ -8373,7 +8385,7 @@ fn translation(
                 compiler.bulk = !compiler.alignment_gated;
                 compiler.push_run = state.cpu.stack_traps < exec::STACK_TRAP_LIMIT;
                 compiler.note_gating(state.cpu.code_context())?;
-                if let Some(block) = compiler.compile_region(&page, rip, &cuts, hook)? {
+                if let Some(block) = compiler.compile_region_inner(&page, rip, &cuts, !is_check, hook)? {
                     state.relocatable = u64::from(cuts.is_empty() && exec::safe_32bit_window(rip & !0xfff));
                     let t = compiler.stamp();
                     area.copy(exec::STAGING_OFFSET, &block.object);
@@ -8401,13 +8413,15 @@ fn translation(
                     if let Some(rips) = &mut requests.rips {
                         rips.insert(rip);
                     }
-                    requests.ordinary_blocks += 1;
-                    if let Some(mappings) = &mut requests.mappings {
-                        mappings.insert((
-                            rip,
-                            state.cpu.code_context(),
-                            [state.fetch[0], u64::MAX],
-                        ));
+                    if !is_check {
+                        requests.ordinary_blocks += 1;
+                        if let Some(mappings) = &mut requests.mappings {
+                            mappings.insert((
+                                rip,
+                                state.cpu.code_context(),
+                                [state.fetch[0], u64::MAX],
+                            ));
+                        }
                     }
                     state.link_points = [exec::LinkPoint::NONE; exec::MAX_LINK_POINTS];
                     state.link_points[..block.links.len()].copy_from_slice(&block.links);

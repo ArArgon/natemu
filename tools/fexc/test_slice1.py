@@ -3453,6 +3453,20 @@ class Slice1AvxOpt(unittest.TestCase):
         sxtw32 = [w for w in words32 if (w & 0xffe0fc00) == 0x8b20c800]
         self.assertEqual(len(sxtw32), 0, f'32-bit mode must not emit FexcAddSxtw, got {len(sxtw32)}')
 
+    def test_dead_high_avx_fp_op_preserves_fpsr(self):
+        """Overwriting a 256-bit AVX FP destination before its deferred avx_high is read or flushed must
+        still emit both 128-bit halves of the FP op so sticky FPSR/MXCSR flags are not lost by DCE."""
+        # vdivpd ymm0, ymm1, ymm2 followed immediately by vzeroall (overwrites ymm0.hi before flush).
+        code = x86_asm(['vdivpd ymm0, ymm1, ymm2', 'vzeroall'])
+        d, rc = run(code, RIP)
+        self.assertEqual((rc, d['status']), (0, 'ok'), d)
+        end = d['code']['layout']['code_region_end']
+        raw = bytes.fromhex(d['code']['hex'])[:end]
+        words = [int.from_bytes(raw[i:i + 4], 'little') for i in range(0, len(raw), 4)]
+        # AArch64 `fdiv vD.2d, vN.2d, vM.2d`: 0x6e60fc00 mask 0xffe0fc00
+        fdivs = [w for w in words if (w & 0xffe0fc00) == 0x6e60fc00]
+        self.assertEqual(len(fdivs), 2, f'expected 2 fdiv.2d words (low + dead high half), got {len(fdivs)}')
+
 
 if __name__ == '__main__':
     unittest.main()

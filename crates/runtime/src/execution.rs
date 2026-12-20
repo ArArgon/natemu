@@ -3451,6 +3451,8 @@ unsafe fn try_ask_with_walks(
         && cache::page_prefers_region(s.fetch[0], cache::control().fetch_gen[0])
     {
         1
+    } else if kind == REQUEST_CHECK_TRANSLATE && !bits32 && s.fetch[0] != u64::MAX {
+        s.region_request
     } else {
         0
     };
@@ -5085,8 +5087,16 @@ unsafe fn checked(s: &mut State, target: CheckedTarget) -> bool {
     let p = crate::perf::enter(crate::perf::REUSE);
     cache::control().reuse_checks += 1;
     let generation = s.generation;
+    let check_region = cache::code_of(match &target {
+        CheckedTarget::Arena(id) => cache::block_by_id(*id),
+        CheckedTarget::Virtual(v) => v,
+    })
+    .flags
+        & cache::REGION
+        != 0;
     let mut walks = WalkCache::new();
     let reply = loop {
+        s.region_request = u64::from(check_region);
         if let Some(reply) = unsafe { try_ask_with_walks(s, REQUEST_CHECK_TRANSLATE, &mut walks, [0; 2]) } {
             break reply;
         }
