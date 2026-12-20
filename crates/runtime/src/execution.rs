@@ -7117,7 +7117,7 @@ unsafe fn doorbell(mut s: State, frame: &NativeFrame, elr: u64, spsr: u64, ring:
         }
         if let Some(rip) = region_stop_boundary(b, offset) {
             cache::control().tails[tail::AT_EXIT] += 1;
-            unsafe { stop_at_region(s, frame, rip) }
+            unsafe { stop_at_region(s, frame, b, offset, rip) }
         }
     }
     let Some(t) = cache::tail(b, true) else {
@@ -7189,14 +7189,37 @@ unsafe fn stopped(frame: &NativeFrame, elr: u64, spsr: u64) -> ! {
     }
     if let Some(rip) = region_stop_boundary(b, offset) {
         cache::control().tails[tail::STOPS] += 1;
-        unsafe { stop_at_region(s, frame, rip) }
+        unsafe { stop_at_region(s, frame, b, offset, rip) }
     }
     s.native = [0, 0, elr];
     halt(&s, stop::BAD_STOP)
 }
+/// Applies a deferred/pinned `AVXHIGHMAP` side-table entry into the guest-state page's `avx_high` area.
+fn apply_avx_high_map(f: &NativeFrame, map: &object::AvxHighMap) {
+    for (i, &r) in map.reg.iter().enumerate() {
+        if r == object::AVX_HIGH_ZERO {
+            xsave::set_ymm_hi(2 * i, 0);
+            xsave::set_ymm_hi(2 * i + 1, 0);
+        } else if r < 32 {
+            let b = f.q[r as usize];
+            xsave::set_ymm_hi(2 * i, u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]));
+            xsave::set_ymm_hi(2 * i + 1, u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]));
+        }
+    }
+}
 /// Stops at a Variant C `RegionStop` canonical boundary (directly from `doorbell` or via `STOP_WORD` in the tail).
-unsafe fn stop_at_region(mut s: State, frame: &NativeFrame, rip: u64) -> ! {
+unsafe fn stop_at_region(mut s: State, frame: &NativeFrame, b: &Block, offset: u64, rip: u64) -> ! {
     bank(&mut s.cpu, frame, frame.nzcv, true, s.fp_trap_flags != 0);
+    if let Ok(off) = u32::try_from(offset) {
+        let sites = cache::sites(b);
+        if let Some(map) = sites
+            .binary_search_by_key(&(off | 2), |m| m.native_offset)
+            .ok()
+            .and_then(|i| object::avx_high_map(&sites[i]))
+        {
+            apply_avx_high_map(frame, &map);
+        }
+    }
     s.cpu.rip = rip;
     completed(&mut s);
     s.stop_wanted = 0;
@@ -8211,6 +8234,7 @@ struct BankSite {
     saved_nzcv: bool,
     cf_inverted: bool,
     x87: Option<object::X87Map>,
+    avx_high: Option<object::AvxHighMap>,
     integer_reg: Option<u8>,
 }
 
@@ -8219,6 +8243,8 @@ impl BankSite {
         let sites = cache::sites(b);
         let x87 = sites.binary_search_by_key(&(site.insn_native_offset | 1), |m| m.native_offset)
             .ok().and_then(|i| object::x87_map(&sites[i]));
+        let avx_high = sites.binary_search_by_key(&(site.insn_native_offset | 2), |m| m.native_offset)
+            .ok().and_then(|i| object::avx_high_map(&sites[i]));
         // A FISTP m64 may still hold the integer from its block's FILD. Its split or
         // operand-check stub uses the paired store's register when the instruction reruns.
         let store = if site.kind == object::kind::SPLIT {
@@ -8233,6 +8259,7 @@ impl BankSite {
             saved_nzcv: site.nzcv == object::NZCV_SAVED,
             cf_inverted: site.cf_inverted != 0,
             x87,
+            avx_high,
             integer_reg: store.filter(|a| a.guest_offset2 == object::X87_INT64 && a.kind == object::kind::STORE)
                 .map(|a| a.data_reg[0]),
         }
@@ -8244,6 +8271,9 @@ impl BankSite {
         s.cpu.rip = self.rip;
         if let Some(map) = self.x87 {
             x87::rebuild(&map, f);
+        }
+        if let Some(map) = self.avx_high {
+            apply_avx_high_map(f, &map);
         }
         if let Some(reg) = self.integer_reg && s.cpu.code_mode() == Some(CodeMode::Compat32) {
             x87::keep_integer(self.rip, f.x[reg as usize & 31], s.cpu.cr3 & !(1 << 63));

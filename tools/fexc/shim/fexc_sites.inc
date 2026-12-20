@@ -133,6 +133,7 @@ constexpr bool FexcTinyOpCase(IR::IROps Op) {   // (the cases of FexcTinyCheck's
 bool FexcRunSensitiveName(IR::IROps Op) {
   const std::string_view Name = IR::GetName(Op);
   return Op != IR::IROps::OP_FEXCX87SLOT && Op != IR::IROps::OP_FEXCX87MAP &&
+         Op != IR::IROps::OP_FEXCAVXHIGHSLOT && Op != IR::IROps::OP_FEXCAVXHIGHMAP &&
          (FexcPrecision::SimdFPOp(Op) || Name.starts_with("Fexc") || Name.find("RoundingMode") != Name.npos);
 }
 // The tests above by op number, built once (the JIT's per-op hooks ask them of every IR op, most of which none names: the name
@@ -477,6 +478,27 @@ DEF_OP(FexcX87Map) {
   // (An instruction that emits no word shares its native offset with the next one, and the x87 state too: one record.)
   if (!fexc_x87_maps.empty() && fexc_x87_maps.back().insn_native_offset == M.insn_native_offset) fexc_x87_maps.pop_back();
   fexc_x87_maps.push_back(M);
+}
+DEF_OP(FexcAvxHighSlot) {
+  const auto Op = IROp->C<IR::IROp_FexcAvxHighSlot>();
+  if (fexc_avx_high_slots_guest != ~0u && fexc_avx_high_slots_guest != FexcGuest) std::abort();
+  fexc_avx_high_slots_guest = FexcGuest;
+  fexc_avx_high_slots[Op->Register & 15] = uint8_t(GetVReg(Op->Value).Idx());
+}
+DEF_OP(FexcAvxHighMap) {
+  const auto Op = IROp->C<IR::IROp_FexcAvxHighMap>();
+  FexcAvxHighMapInfo M {FexcInsnNative, FexcGuest, {}};
+  if (fexc_avx_high_slots_guest != ~0u && fexc_avx_high_slots_guest != FexcGuest) std::abort();
+  std::memcpy(M.reg, fexc_avx_high_slots, 16);
+  std::memset(fexc_avx_high_slots, 0xff, 16);
+  fexc_avx_high_slots_guest = ~0u;
+  for (uint32_t r = 0; r < 16; ++r) {
+    if (Op->ZeroMask & (1u << r)) {
+      M.reg[r] = FEXC_AVX_HIGH_ZERO;
+    }
+  }
+  if (!fexc_avx_high_maps.empty() && fexc_avx_high_maps.back().insn_native_offset == M.insn_native_offset) fexc_avx_high_maps.pop_back();
+  fexc_avx_high_maps.push_back(M);
 }
 DEF_OP(FexcX87Fold) {
   if (FexcX87TrapFlags()) return;
@@ -873,6 +895,9 @@ void Arm64JITCore::FexcHoistPlan() {
       }
     }
   }
+  if (fexc_region && fexc_region_pin_count > 0 && fexc_region_pin_count <= GeneralFPRegisters.size()) {
+    Used |= ((1u << fexc_region_pin_count) - 1u) << (GeneralFPRegisters.size() - fexc_region_pin_count);
+  }
   uint32_t Free = 0;
   for (size_t i = 0; i < GeneralFPRegisters.size(); ++i) Free |= uint32_t(!(Used >> i & 1)) << i;
   const auto Take = [&](uint8_t& R) { if (!Free) return false; R = uint8_t(__builtin_ctz(Free)); Free &= Free - 1; return true; };
@@ -897,6 +922,23 @@ void Arm64JITCore::FexcHoistEmit() {
     if (!FexcHoist.HasM[s]) continue;
     LoadConstant(ARMEmitter::Size::i64Bit, TMP1, s ? 0x000f'ffff'ffff'ffffULL : 0x007f'ffffULL);
     dup(Sz, GeneralFPRegisters[FexcHoist.M[s]].Q(), TMP1);
+  }
+}
+void Arm64JITCore::FexcRegionPinEmitPrologue() {
+  if (fexc_region_pin_count == 0) return;
+  for (uint8_t k = 0; k < fexc_region_pin_count; ++k) {
+    const uint8_t r = fexc_region_pin_xmm[k];
+    const auto V = FexcFPRFixed(uint8_t(StaticFPRegisters.size() + k));
+    ldr(V.Q(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.avx_high[0]) + 16 * r);
+  }
+}
+void Arm64JITCore::FexcRegionPinEmitEpilogue() {
+  if (fexc_region_pin_count == 0) return;
+  for (uint8_t k = 0; k < fexc_region_pin_count; ++k) {
+    if (fexc_region_pin_ro[k]) continue;
+    const uint8_t r = fexc_region_pin_xmm[k];
+    const auto V = FexcFPRFixed(uint8_t(StaticFPRegisters.size() + k));
+    str(V.Q(), STATE, offsetof(FEXCore::Core::CpuStateFrame, State.avx_high[0]) + 16 * r);
   }
 }
 DEF_OP(FexcSimdSkip) {
@@ -1140,22 +1182,19 @@ DEF_OP(FexcRepMovs) {
   (void)cbnz(X, TMP2, &Element);
   (void)Bind(&Skip);
 }
+DEF_OP(FexcAddSxtw) {
+  const auto Op = IROp->C<IR::IROp_FexcAddSxtw>();
+  add(ARMEmitter::Size::i64Bit, GetReg(Node), GetReg(Op->Base), GetReg(Op->Idx), ARMEmitter::ExtendedType::SXTW, Op->Shift);
+}
 // Gather plan (docs/restructure/gather-fast-path-plan.md 2.2): one element of an AVX2 gather inside the block (FEX's
-// `FexcGatherLoad`, AVX128_VPGATHER under `--bulk`): the mask element's sign bit into x0 (TMP1, as the REP ops use it), a
-// skip of the load when it is clear (no access, so no fault, for a masked-off element), and the element's plain load, the
-// op's one memory word and its site (kind LOAD, FPR class, the element's width; `guest_offset2` FEXC_GATHER_ELEMENT). When
-// skipped the result register holds nothing of the element: the dispatcher's blend takes the destination's there. Writes
-// x0 and the result only; no NZCV. Admission pins these words (structure.rs, `gather_elements`).
-//   umov w0|x0, vM.s|d[lane]; tbz w0|x0, #31|#63, 1f; ldr s|d<out>, [xA]; 1:
+// `FexcGatherLoad`, AVX128_VPGATHER under `--bulk`): `umov w0|x0, vM.s|d[lane]; tbz w0|x0, #31|#63, +8; ldr s|d<out>, [xA]`
+// (or unconditional 1-word `ldr s|d<out>, [xA]` when `MaskAllOnes`).
 DEF_OP(FexcGatherLoad) {
   const auto Op = IROp->C<IR::IROp_FexcGatherLoad>();
   const auto Dst = GetVReg(Node);
   const auto Addr = GetReg(Op->Addr);
   const bool Dbl = IROp->Size == IR::OpSize::i64Bit;
-  // (AVX128_VPGATHER emits 4- and 8-byte elements only. No assertion here: fexc builds FEX without ASSERTIONS_ENABLED, so a
-  // LOGMAN_THROW_A_FMT would compile to nothing; admission refuses a marked site of another width.)
   if (Op->MaskAllOnes) {
-    // All-ones mask peephole (FEX PR #6011): every lane is active, emit unconditional 1-word `ldr s|d`.
     if (Dbl) ldr(Dst.D(), Addr, 0);
     else ldr(Dst.S(), Addr, 0);
     return;

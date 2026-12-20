@@ -76,7 +76,7 @@ fn rip_addressed_alike(o: &[u8], h: &Header, d: u64) -> Option<bool> {
     let crosses = |a: u64, w: u64| w > 1 && (a ^ a.wrapping_add(w - 1)) & 0x1000 != 0;
     for i in 0..h.sites_count as usize {
         let s: object::Site = read(o, (h.sites_offset as usize).checked_add(i * size_of::<object::Site>())?)?;
-        if object::kind::is_stub_kind(s.kind) || s.kind == object::kind::X87MAP || s.index_reg != object::NO_REG {
+        if object::kind::is_stub_kind(s.kind) || s.kind == object::kind::X87MAP || s.kind == object::kind::AVXHIGHMAP || s.index_reg != object::NO_REG {
             continue;
         }
         let w = u64::from(s.width);

@@ -1165,19 +1165,25 @@ fn admit_records(
     let (mut maps, mut fma, mut rest) = (emptied(&mut s.maps), emptied(&mut s.fma), emptied(&mut s.rest));
     for x in &sites {
         match x.kind {
-            object::kind::X87MAP => maps.push(*x),
+            object::kind::X87MAP | object::kind::AVXHIGHMAP => maps.push(*x),
             object::kind::FMA => fma.push(*x),
             _ => rest.push(*x),
         }
     }
     s.sites = sites;
     for s in &maps {
-        if object::x87_map(s).is_none()
+        let ok = if s.kind == object::kind::AVXHIGHMAP {
+            object::avx_high_map(s).is_some()
+        } else {
+            object::x87_map(s).is_some()
+        };
+        if !ok
             || s.guest_offset < span_lo
             || s.guest_offset >= span_hi
             || !pc_entry(&pcs, s.insn_native_offset, s.guest_offset)
         {
-            return fail(&format!("x87 map at native offset {:#x}", s.native_offset));
+            let kind_name = if s.kind == object::kind::AVXHIGHMAP { "avx_high" } else { "x87" };
+            return fail(&format!("{kind_name} map at native offset {:#x}", s.native_offset));
         }
     }
     s.maps = maps;

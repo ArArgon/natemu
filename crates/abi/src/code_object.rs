@@ -117,6 +117,9 @@ pub mod kind {
     pub const CR8: u8 = 27;
     /// Inline VMASKMOVPS/PD or VPMASKMOVD/Q store fallback (`brk #17`, 4 KiB page crossing or watchpoint armed): steps the instruction.
     pub const MASKMOV: u8 = 28;
+    /// No access and no stub: deferred AVX YMM upper-128-bit state at the fault points of the guest instruction whose
+    /// translation starts at `insn_native_offset` ([`super::avx_high_map`]). Its `native_offset` is `insn_native_offset | 2`.
+    pub const AVXHIGHMAP: u8 = 29;
 }
 /// [`Site::segment`] of an access through FS or GS in a 32-bit object (the x86 segment register numbers); 64-bit objects
 /// have only [`SEG_DS`] and [`SEG_SS`].
@@ -168,6 +171,34 @@ pub fn x87_map(site: &Site) -> Option<X87Map> {
         && (site.data_reg, site.data_class, site.nzcv, site.cf_inverted, site.flags_written_before, site.ordering) == ([0, 0], 0, 0, 0, 0, 0)
         && (site.completed_effects, site.located) == (EFFECTS_NONE, 1))
     .then_some(X87Map { top: site.guest_offset2 as u8, tags: (site.guest_offset2 >> 8) as u8, reg })
+}
+/// Sentinel in [`AvxHighMap::reg`]: the guest YMM register's upper 128 bits are deferred zero (written by a 128-bit VEX op).
+pub const AVX_HIGH_ZERO: u8 = 0xFE;
+/// An [`kind::AVXHIGHMAP`] record: guest YMM register `r` (`0..16`)'s upper 128 bits live in host `f.q[reg[r]]` (`0..32`),
+/// are zero ([`AVX_HIGH_ZERO`]), or are already in the guest-state page ([`NO_REG`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AvxHighMap {
+    pub reg: [u8; 16],
+}
+/// The record's map, when `site` is a well-formed [`kind::AVXHIGHMAP`] record.
+pub fn avx_high_map(site: &Site) -> Option<AvxHighMap> {
+    let g2 = site.guest_offset2.to_le_bytes();
+    let im = (site.imm as u32).to_le_bytes();
+    let reg = [
+        g2[0], g2[1], g2[2], g2[3],
+        im[0], im[1], im[2], im[3],
+        site.width, site.intent, site.rmw, site.segment,
+        site.base_reg, site.index_reg, site.extend, site.shift,
+    ];
+    (site.kind == kind::AVXHIGHMAP
+        && site.native_offset == site.insn_native_offset | 2
+        && site.insn_native_offset % 4 == 0
+        && reg.iter().all(|&r| r < 32 || r == AVX_HIGH_ZERO || r == NO_REG)
+        && (site.writeback, site.writeback_delta) == (0, 0)
+        && (site.data_reg, site.data_class, site.nzcv, site.cf_inverted, site.flags_written_before, site.ordering)
+            == ([0, 0], 0, 0, 0, 0, 0)
+        && (site.completed_effects, site.located) == (EFFECTS_NONE, 1))
+    .then_some(AvxHighMap { reg })
 }
 /// [`Site::intent`].
 pub const INTENT_READ: u8 = 0;

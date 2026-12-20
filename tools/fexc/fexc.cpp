@@ -197,6 +197,7 @@ struct Capture {
   std::vector<Block> blocks;
   std::vector<FexcSiteInfo> sites;
   std::vector<FexcX87MapInfo> x87_maps;
+  std::vector<FexcAvxHighMapInfo> avx_high_maps;
   std::vector<FexcInsnInfo> insn_info;
   std::vector<FexcRegionStop> region_stops;
   uint32_t spill_bytes = 0;
@@ -204,7 +205,7 @@ struct Capture {
   void Clear() {
     fired = false; info = {}; spill_bytes = 0;
     code.clear(); pcs.clear(); subblocks.clear(); prologues.clear(); relocs.clear(); dispatch_exits.clear(); probe_branches.clear(); sra_gpr.clear(); sra_fpr.clear();
-    insts.clear(); blocks.clear(); sites.clear(); x87_maps.clear(); insn_info.clear(); region_stops.clear();
+    insts.clear(); blocks.clear(); sites.clear(); x87_maps.clear(); avx_high_maps.clear(); insn_info.clear(); region_stops.clear();
   }
 } Cap;
 
@@ -387,7 +388,7 @@ uint32_t MmioRecord(const FexcSiteInfo& s, uint64_t rip) {
   return 0;
 }
 const char* const KindName[] = {"load", "store", "load_pair", "store_pair", "push", "pop", "guard", "split", "push_pair", "pop_pair", "other", "divide", "swap", "atomic", "align",
-                                "simd", "x87", "pending", "fma", "denorm", "stack", "fldcw", "x87tag", "x87guess", "x87map", "segment", "ldmxcsr", "cr8", "maskmov"};
+                                "simd", "x87", "pending", "fma", "denorm", "stack", "fldcw", "x87tag", "x87guess", "x87map", "segment", "ldmxcsr", "cr8", "maskmov", "avxhighmap"};
 const char* const ExtendName[] = {"none", "uxtw", "sxtw", "sxtx"};
 const char* const RmwName[] = {"none", "load", "store"};
 const char* const OrderingName[] = {"plain", "acquire", "release"};
@@ -407,6 +408,7 @@ void Hook(Core::InternalThreadState* t, const FexcCompileInfo& info, const uint8
   Cap.sra_fpr.assign(dd.FexcSRAFPR, dd.FexcSRAFPR + dd.FexcSRAFPRCount);
   Cap.sites = fexc_sites;
   Cap.x87_maps = fexc_x87_maps;
+  Cap.avx_high_maps = fexc_avx_high_maps;
   Cap.insn_info = fexc_insns;
   Cap.region_stops = fexc_region_stops;
   Cap.spill_bytes = fexc_spill_bytes;
@@ -495,13 +497,14 @@ static void ResetGlobals() {
   Cap.Clear();
   Diagnostics.clear();
   W = {};
-  fexc_sites.clear(); fexc_x87_maps.clear(); memset(fexc_x87_slots, 0xff, 8); fexc_x87_slots_guest = ~0u; fexc_insns.clear(); fexc_cf_inverted.clear(); fexc_spill_bytes = 0; fexc_cut = {}; fexc_after_rep = 0; fexc_self_exits = 0;
+  fexc_sites.clear(); fexc_x87_maps.clear(); memset(fexc_x87_slots, 0xff, 8); fexc_x87_slots_guest = ~0u; fexc_avx_high_maps.clear(); memset(fexc_avx_high_slots, 0xff, 16); fexc_avx_high_slots_guest = ~0u; fexc_insns.clear(); fexc_cf_inverted.clear(); fexc_spill_bytes = 0; fexc_cut = {}; fexc_after_rep = 0; fexc_self_exits = 0;
   fexc_rip_relative.clear(); fexc_target_check.clear(); fexc_div_width.clear(); fexc_movs.clear(); fexc_lock_cas.clear();
   fexc_align16.clear(); fexc_align32.clear(); fexc_avx_gated = false; fexc_sse_gated = false; fexc_alignment_gated = false; fexc_fp_signal.clear(); fexc_fp_quiet.clear(); fexc_round_inexact.clear(); fexc_mmio.clear();
   fexc_x87_gated = false; fexc_wait_gated = false; fexc_cpl0 = false; fexc_tsc = false; fexc_bulk = false; fexc_no_bulk_movs = false; fexc_no_inline_gather = false; fexc_no_inline_maskmov = false; fexc_fp_trap_flags = false; fexc_string_svc = false; fexc_x87_fpcr = 0; fexc_x87.clear();
   fexc_simd_unmasked = 0; fexc_x87_unmasked = 0; fexc_x87_guess = 0; fexc_daz = false; fexc_ftz = false; fexc_no_afp = false; fexc_accurate = false; fexc_x87_waiting.clear(); fexc_x87_store.clear(); fexc_x87_m32.clear(); fexc_x87_length.clear(); fexc_x87_quiet.clear(); fexc_x87_int_pair.clear(); fexc_x87_fp.clear(); fexc_x87_hold.clear(); fexc_x87_hold_wanted = fexc_x87_held = fexc_x87_fp_seen = fexc_x87_hold_missing = fexc_x87_hold_all = false; fexc_simd_checked.clear(); fexc_simd_de_masked.clear(); fexc_x87_extra.clear(); FexcKeepList.clear();
   fexc_args_read = 0; Extent = 0; fexc_null_segments = 0; fexc_limited_segments = 0; fexc_x87_run = FEXC_RUN_CLOSED; fexc_probe_branches.clear();
   fexc_region = false; fexc_region_cut = false; fexc_region_edges.clear(); fexc_region_stop_guest_offs.clear(); fexc_region_limit_links = false; fexc_region_link_targets.clear(); fexc_region_link_calls.clear(); fexc_region_stop_blocks.clear(); fexc_region_stops.clear();
+  fexc_region_pin_count = 0; std::memset(fexc_region_xmm_to_pin, -1, sizeof(fexc_region_xmm_to_pin));
   fexc_request_arena.release();   // (after the clears above: every table on the arena is empty now)
 }
 
@@ -902,8 +905,10 @@ static RegionClassifiedInsn ClassifyRegionInsn(Frontend::Decoder* decoder, uint6
   const bool is_mem = has_modrm && mod != 3;
   const bool rex_w = (f & DecodeFlags::FLAG_REX_WIDENING) != 0;
 
-  // Cut AVX2 gathers (even when --bulk is active).
-  if (map == FEXC_MAP_VEX && (d.FexcVex & 3) == 2 && ((d.FexcVex >> 2) & 3) == 1 && d.FexcVexOp >= 0x90 && d.FexcVexOp <= 0x93) {
+  // Tier 3a: allow inline AVX2 gathers inside Variant C regions when --bulk & inline gather are enabled
+  // (FexcSlice1::Classify above already cut non-bulk, gated, 0x67, segment-override, and #UD gather forms).
+  if (map == FEXC_MAP_VEX && (d.FexcVex & 3) == 2 && ((d.FexcVex >> 2) & 3) == 1 && d.FexcVexOp >= 0x90 && d.FexcVexOp <= 0x93 &&
+      (!fexc_bulk || fexc_no_inline_gather)) {
     out.cut_why = "gather";
     return out;
   }
@@ -1856,6 +1861,113 @@ static StopBoundResult AnalyzeRegionStopBound(const std::vector<uint8_t>& code, 
   res.dp = std::move(dp);
   return res;
 }
+
+// Tier 3b: pick up to max_k (<= 4) hottest 256-bit YMM registers to pin in top FPR temp registers v{16-K}..v15
+// across internal branches and loop backedges of a Variant C region.
+static void PlanRegionPinnedAVXHigh(const std::vector<FEXCore::X86Tables::DecodedInst>& insts, uint8_t max_k) {
+  fexc_region_pin_count = 0;
+  std::memset(fexc_region_xmm_to_pin, -1, sizeof(fexc_region_xmm_to_pin));
+  if (max_k == 0 || fexc_simd_unmasked != 0 || (fexc_no_afp && fexc_accurate)) return;
+
+  uint32_t uses256[16] {};
+  bool written[16] {};
+  for (const auto& d : insts) {
+    if (d.FexcMap != FEXC_MAP_VEX) continue;
+    const uint8_t map = d.FexcVex & 3;
+    const uint8_t pp = (d.FexcVex >> 2) & 3;
+    const bool L = (d.FexcVex & 16) != 0;
+    const uint8_t vop = d.FexcVexOp;
+    if (map == 1 && pp == 0 && vop == 0x77) return; // vzeroupper/vzeroall: skip pinning
+    const bool is_gather = (map == 2 && pp == 1 && vop >= 0x90 && vop <= 0x93);
+    const bool touches_hi = L || (map == 3 && (vop == 0x18 || vop == 0x19 || vop == 0x38 || vop == 0x39));
+    auto reg_of = [](const FEXCore::X86Tables::DecodedOperand& o) -> int {
+      if (!o.IsGPR()) return -1;
+      auto g = o.Data.GPR.GPR;
+      if (g >= FEXCore::X86State::REG_XMM_0 && g <= FEXCore::X86State::REG_XMM_15)
+        return int(g - FEXCore::X86State::REG_XMM_0);
+      return -1;
+    };
+    if (int r = reg_of(d.Dest); r >= 0) {
+      written[r] = true; // both 128-bit (zeroing) and 256-bit VEX write avx_high[r]
+      if (touches_hi) uses256[r] += 2;
+    }
+    if (is_gather) {
+      if (int r = reg_of(d.Src[1]); r >= 0) {
+        written[r] = true;
+        if (touches_hi) uses256[r] += 1;
+      }
+    }
+    if (touches_hi) {
+      for (int s = 0; s < 3; ++s) {
+        if (int r = reg_of(d.Src[s]); r >= 0) uses256[r] += 1;
+        if (d.Src[s].IsSIB() || d.Src[s].IsSIBRelocation()) {
+          auto idx = d.Src[s].Data.SIB.Index;
+          if (idx >= FEXCore::X86State::REG_XMM_0 && idx <= FEXCore::X86State::REG_XMM_15)
+            uses256[idx - FEXCore::X86State::REG_XMM_0] += 1;
+        }
+      }
+    }
+  }
+
+  uint8_t order[16];
+  uint8_t nc = 0;
+  for (uint8_t r = 0; r < 16; ++r) {
+    if (uses256[r] > 0) order[nc++] = r;
+  }
+  if (nc == 0) return;
+  std::sort(order, order + nc, [&](uint8_t a, uint8_t b) {
+    if (uses256[a] != uses256[b]) return uses256[a] > uses256[b];
+    if (written[a] != written[b]) return !written[a];
+    return a < b;
+  });
+  const uint8_t k = std::min<uint8_t>(nc, std::min<uint8_t>(max_k, 4));
+  fexc_region_pin_count = k;
+  for (uint8_t i = 0; i < k; ++i) {
+    const uint8_t r = order[i];
+    fexc_region_pin_xmm[i] = r;
+    fexc_region_pin_ro[i] = !written[r];
+    fexc_region_xmm_to_pin[r] = int8_t(i);
+  }
+}
+
+// Merge writable pinned avx_high host registers into every fault/stub/FMA site and every RegionStop AVXHIGHMAP.
+static void AugmentRegionPinnedAvxHighMaps() {
+  if (fexc_region_pin_count == 0) return;
+  uint8_t pinned[16];
+  std::memset(pinned, 0xFF, 16);
+  bool any_rw = false;
+  for (uint8_t k = 0; k < fexc_region_pin_count; ++k) {
+    if (!fexc_region_pin_ro[k]) {
+      pinned[fexc_region_pin_xmm[k]] = uint8_t(16 - fexc_region_pin_count + k);
+      any_rw = true;
+    }
+  }
+  if (!any_rw) return;
+
+  std::unordered_set<uint32_t> seen;
+  for (auto& m : Cap.avx_high_maps) {
+    for (int r = 0; r < 16; ++r) {
+      if (pinned[r] != 0xFF) m.reg[r] = pinned[r];
+    }
+    seen.insert(m.insn_native_offset);
+  }
+  auto add_if_missing = [&](uint32_t insn_off, uint32_t guest_off) {
+    if (insn_off == FEXC_NONE32 || (insn_off & 3u) != 0) return;
+    if (!seen.insert(insn_off).second) return;
+    FexcAvxHighMapInfo m {};
+    m.insn_native_offset = insn_off;
+    m.guest_offset = guest_off;
+    std::memcpy(m.reg, pinned, 16);
+    Cap.avx_high_maps.push_back(m);
+  };
+  for (const auto& s : Cap.sites) {
+    if (s.kind == FEXC_SITE_X87MAP || s.kind == FEXC_SITE_AVXHIGHMAP) continue;
+    add_if_missing(s.insn_native_offset, s.guest_offset);
+  }
+  for (const auto& st : Cap.region_stops) {
+    add_if_missing(st.native_offset, st.guest_offset);
+  }
+}
 } // namespace
 
 // One compile of `size` guest bytes at `rip` under the configured setup `s` (ResetGlobals has run; ParseArgs, CheckWindow,
@@ -1901,7 +2013,9 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
       std::vector<uint32_t> stop_offs = dr.initial_stop_offs;
       const uint64_t page_base = rip & ~0xfffULL;
       region_decline.clear();
-      for (int pass = 0; pass < 4; ++pass) {
+      uint8_t pin_max_k = 4;
+      int stop_splits = 0;
+      for (int pass = 0; pass < 7; ++pass) {
         const Window w = W; const uint64_t extent = Extent; const uint32_t read = fexc_args_read;
         ResetGlobals();
         W = w; Extent = extent; fexc_args_read = read;
@@ -1917,6 +2031,7 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
         for (uint64_t t : dr.link_targets) fexc_region_link_targets.insert(t);
         for (uint64_t c : dr.link_calls) fexc_region_link_calls.insert(c);
         fexc_x87_run = fexc_x87_run_entry = FEXC_RUN_CLOSED;
+        PlanRegionPinnedAVXHigh(dr.insts, pin_max_k);
 
         thread->FrontendDecoder->SetupDecodedRegion(
           rip, page_base + region_lo, page_base + region_hi, true,
@@ -1927,7 +2042,14 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
         impl->GetLatest()->Reset();
 
         if (!Cap.fired || fexc_region_cut) { region_decline = "region_lowering_cut"; break; }
-        if (Cap.spill_bytes != 0) { region_decline = "spill"; break; }
+        if (Cap.spill_bytes != 0) {
+          if (fexc_region_pin_count > 0) {
+            pin_max_k = (fexc_region_pin_count > 2) ? 2 : 0;
+            continue;
+          }
+          region_decline = "spill";
+          break;
+        }
         if (Cap.code.size() > kRegionMaxBlockBytes) { region_decline = "exceeds_max_block_bytes"; break; }
         if (Cap.dispatch_exits.size() > 1) { region_decline = "too_many_dispatch_exits"; break; }
         if (Cap.region_stops.empty()) { region_decline = "no_region_stops"; break; }
@@ -1949,12 +2071,14 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
 
         StopBoundResult sb = AnalyzeRegionStopBound(Cap.code, tail_off, Cap.region_stops, Cap.dispatch_exits, Cap.probe_branches);
         if (sb.ok && sb.acyclic && sb.max_words <= kRegionMaxWordsToSink) {
+          AugmentRegionPinnedAvxHighMaps();
           region_max_words = sb.max_words;
           Extent = std::max<uint64_t>(Extent, region_hi);
           region_decline.clear();
           break;
         }
-        if (pass < 3 && sb.ok && sb.acyclic && sb.max_words > kRegionMaxWordsToSink) {
+        if (stop_splits < 3 && sb.ok && sb.acyclic && sb.max_words > kRegionMaxWordsToSink) {
+          ++stop_splits;
           // Trace longest path and insert an extra canonical stop on the interior guest block closest to midpoint,
           // or split an oversized block mid-block at the instruction boundary closest to weighted midpoint.
           std::vector<uint32_t> path_offs;
@@ -2420,6 +2544,13 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
       j.end_obj();
     }
     j.end_arr();
+    j.arr("avx_high_maps");
+    for (auto& m : Cap.avx_high_maps) {
+      j.elem_obj().kv("insn_native_offset", m.insn_native_offset).kv("guest_offset", m.guest_offset);
+      j.arr("regs"); for (uint8_t r : m.reg) { j.sep(); j.s += std::to_string(r); } j.end_arr();
+      j.end_obj();
+    }
+    j.end_arr();
     j.arr("sites");
     for (auto& s : Cap.sites) {
       j.elem_obj().kv("native_offset", s.native_offset).kv("guest_offset", s.guest_offset);
@@ -2516,7 +2647,18 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
       s.access_native_offset = FEXC_NONE32; s.ir_op = "x87map";
       rows.push_back(s);
     }
-    if (!Cap.x87_maps.empty())   // (Cap.sites is sorted already: only the maps can be out of order)
+    for (auto& m : Cap.avx_high_maps) {
+      FexcSiteInfo s {};
+      s.native_offset = m.insn_native_offset | 2; s.guest_offset = m.guest_offset;
+      s.guest_offset2 = uint32_t(m.reg[0]) | uint32_t(m.reg[1]) << 8 | uint32_t(m.reg[2]) << 16 | uint32_t(m.reg[3]) << 24;
+      s.insn_native_offset = m.insn_native_offset; s.kind = FEXC_SITE_AVXHIGHMAP; s.located = 1;
+      s.imm = int32_t(uint32_t(m.reg[4]) | uint32_t(m.reg[5]) << 8 | uint32_t(m.reg[6]) << 16 | uint32_t(m.reg[7]) << 24);
+      s.width = m.reg[8]; s.intent = m.reg[9]; s.rmw = m.reg[10]; s.segment = m.reg[11];
+      s.base_reg = m.reg[12]; s.index_reg = m.reg[13]; s.extend = m.reg[14]; s.shift = m.reg[15];
+      s.access_native_offset = FEXC_NONE32; s.ir_op = "avxhighmap";
+      rows.push_back(s);
+    }
+    if (!Cap.x87_maps.empty() || !Cap.avx_high_maps.empty())   // (Cap.sites is sorted already: only the maps can be out of order)
       std::stable_sort(rows.begin(), rows.end(), [](const FexcSiteInfo& a, const FexcSiteInfo& b) { return a.native_offset < b.native_offset; });
     put(64, f.size(), 4); put(68, rows.size(), 4);
     // Fixed-size records written in place (a push_back per byte was most of the writer's time).
@@ -2526,7 +2668,7 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
     for (auto& s : rows) {
       uint8_t* p = f.data() + at; at += 40;
       const bool stub = s.kind == FEXC_SITE_SEGMENT || s.kind == FEXC_SITE_GUARD || s.kind == FEXC_SITE_SPLIT || s.kind == FEXC_SITE_ALIGN || s.kind == FEXC_SITE_STACK;   // a stub's guest_offset2 is its access site
-      const uint32_t mmio = stub || s.kind == FEXC_SITE_X87MAP || s.guest_offset2 == FEXC_GATHER_ELEMENT || s.guest_offset2 == FEXC_MASKMOV_ELEMENT ? 0 : MmioRecord(s, guest_base);
+      const uint32_t mmio = stub || s.kind == FEXC_SITE_X87MAP || s.kind == FEXC_SITE_AVXHIGHMAP || s.guest_offset2 == FEXC_GATHER_ELEMENT || s.guest_offset2 == FEXC_MASKMOV_ELEMENT ? 0 : MmioRecord(s, guest_base);
       put32(p, s.native_offset); put32(p + 4, s.guest_offset); put32(p + 8, stub ? s.access_native_offset : mmio ? mmio : s.guest_offset2);
       put32(p + 12, s.insn_native_offset); put32(p + 16, uint32_t(s.imm));
       const uint8_t b[20] = {s.kind, s.width, s.intent, s.rmw, s.segment, s.base_reg, s.index_reg, s.extend, s.shift, s.writeback,

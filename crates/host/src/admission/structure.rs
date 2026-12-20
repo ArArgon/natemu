@@ -3052,6 +3052,23 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// Tier 3: walks back over up to 4 pinned `avx_high` epilogue stores (`str qR, [x28, #0xc0..0x1b0]`)
+    /// preceding a Variant C literal exit, stopping at any guest-instruction PC boundary or `+4`.
+    fn region_exit_entry(&self, offset: u32, span_hi: u32) -> u32 {
+        let is_avx_high_str = |w: u32| {
+            w & 0xffc0_03e0 == 0x3d80_0380 && (0x0c..=0x1b).contains(&((w >> 10) & 0xfff))
+        };
+        let mut entry = offset;
+        while entry > ENTRY_OFFSET
+            && offset - entry < 16
+            && !self.c.pcs.iter().any(|p| p.native_offset == entry && p.guest_offset < span_hi)
+            && is_avx_high_str(self.word(entry - 4))
+        {
+            entry -= 4;
+        }
+        entry
+    }
+
     /// Mandatory verification for every literal exit in a `SETTING_REGION` object (both `LinkPoint`s ending in
     /// `svc #LINK` and cold `ComputedExit::Literal` sequences ending in `b dispatch`).
     fn verify_region_literal_exit(&self, at: u32, offset: u32, target: u64) -> Result<(), String> {
@@ -3063,13 +3080,14 @@ impl<'a> Verifier<'a> {
                 "exit at {at:#x}: literal {target:#x} is neither the block end nor its branch target"
             ));
         }
-        let at_exit = self.instruction(offset);
-        let srcs = &self.branches[self.branches.partition_point(|&(_, t)| t < offset)
+        let entry = self.region_exit_entry(offset, span_hi);
+        let at_exit = self.instruction(entry);
+        let srcs = &self.branches[self.branches.partition_point(|&(_, t)| t < entry)
             ..self.branches.partition_point(|&(_, t)| t <= offset)];
-        let falls = offset > ENTRY_OFFSET && self.insn(offset - 4).is_some_and(|i| i.falls_through());
+        let falls = entry > ENTRY_OFFSET && self.insn(entry - 4).is_some_and(|i| i.falls_through());
         let fall_owner = falls.then(|| match at_exit {
             Some((g, _)) if g < span_hi => at_exit,
-            _ => self.instruction(offset - 4).or(at_exit),
+            _ => self.instruction(entry - 4).or(at_exit),
         });
         if srcs.is_empty() && !falls {
             return Err(format!("exit at {at:#x}: unreachable literal exit"));
@@ -4353,19 +4371,21 @@ impl Verifier<'_> {
         let mut in_link = vec![false; nwords];
         let mut literal_targets: BTreeMap<u32, u64> = BTreeMap::new();
         for lp in &self.links {
-            is_link_start[(lp.offset / 4) as usize] = true;
-            literal_targets.insert(lp.offset, lp.target);
+            let entry = self.region_exit_entry(lp.offset, hi);
+            is_link_start[(entry / 4) as usize] = true;
+            literal_targets.insert(entry, lp.target);
             if let Some((_, svc_off)) = self.link_point(lp.offset) {
-                for off in (lp.offset..=svc_off).step_by(4) {
+                for off in (entry..=svc_off).step_by(4) {
                     in_link[(off / 4) as usize] = true;
                 }
             }
         }
         for ce in self.computed_exits()? {
             if let ComputedExit::Literal { branch_at, move_start, target } = ce {
-                is_link_start[(move_start / 4) as usize] = true;
-                literal_targets.insert(move_start, target);
-                for off in (move_start..=branch_at).step_by(4) {
+                let entry = self.region_exit_entry(move_start, hi);
+                is_link_start[(entry / 4) as usize] = true;
+                literal_targets.insert(entry, target);
+                for off in (entry..=branch_at).step_by(4) {
                     in_link[(off / 4) as usize] = true;
                 }
             }

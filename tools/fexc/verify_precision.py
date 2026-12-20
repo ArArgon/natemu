@@ -1081,6 +1081,15 @@ def verify(d, tmp, insns=None):
         for off in (o for o in order if start <= o < max(points, default=start)):
             if effects(dis[off])[1] & named:
                 out.append(f'x87 map +{start}: +{off} "{dis[off]}" writes a register the map names before the instruction\'s last fault point')
+    for m in d.get('avx_high_maps', []):
+        start = m['insn_native_offset']
+        named = {('v', r) for r in m['regs'] if r < 32}
+        if (start, m['guest_offset']) not in entries or any(r not in (254, 255) and r > 31 for r in m['regs']):
+            out.append(f'avx_high map +{start}: not at a PC-table entry of guest +{m["guest_offset"]}, or a bad register')
+        points = [check_at.get(s['native_offset'], s['native_offset']) for s in d['sites'] if s['insn_native_offset'] == start]
+        for off in (o for o in order if start <= o < max(points, default=start)):
+            if effects(dis[off])[1] & named:
+                out.append(f'avx_high map +{start}: +{off} "{dis[off]}" writes a register the map names before the instruction\'s last fault point')
     for g, ss in by_insn.items():
         stores = [s for s in ss if s['kind'] in ('store', 'store_pair', 'push', 'push_pair', 'swap', 'atomic')]
         if len(stores) > 1 and not all(s['kind'] == 'store' and s['guest_offset2'] == MASKMOV_ELEMENT for s in stores):

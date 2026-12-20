@@ -80,7 +80,9 @@ enum FexcSiteKind : uint8_t {
   FEXC_SITE_LDMXCSR = 26,                   // slice1 stub: inline (V)LDMXCSR control/mask-change or reserved-bit fallback (brk #15)
   FEXC_SITE_CR8 = 27,                       // slice1 stub: inline MOV CR8, r64 fallback (>= 16 or lowering TPR with IRR pending; brk #16)
   FEXC_SITE_MASKMOV = 28,                   // slice1 stub: inline VMASKMOV/VPMASKMOV store page-cross/watchpoint fallback (brk #17)
+  FEXC_SITE_AVXHIGHMAP = 29,                // slice1, no access and no stub: deferred YMM upper-128-bit state at fault points (insn_native_offset | 2)
 };
+inline constexpr uint8_t FEXC_AVX_HIGH_ZERO = 0xFEu;
 inline constexpr uint32_t FEXC_NONE32 = 0xFFFFFFFFu;
 struct FexcSiteInfo {
   uint32_t native_offset;        // the faulting native instruction, from the start of the FEX block
@@ -122,6 +124,17 @@ struct FexcX87MapInfo { uint32_t insn_native_offset; uint32_t guest_offset; uint
 inline std::vector<FexcX87MapInfo> fexc_x87_maps;
 inline uint8_t fexc_x87_slots[8] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};   // the FexcX87Slot ops since the last FexcX87Map
 inline uint32_t fexc_x87_slots_guest = ~0u;    // the guest instruction those slots were recorded in (a map takes its own instruction's only)
+struct FexcAvxHighMapInfo { uint32_t insn_native_offset; uint32_t guest_offset; uint8_t reg[16]; };
+inline std::vector<FexcAvxHighMapInfo> fexc_avx_high_maps;
+inline uint8_t fexc_avx_high_slots[16] = {
+  0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
+};
+inline uint32_t fexc_avx_high_slots_guest = ~0u;
+// Tier 3: Variant C region-wide pinned avx_high halves (stored in top K FPR temps v{16-K}..v15 across internal branches/loops).
+inline uint8_t fexc_region_pin_count = 0;
+inline uint8_t fexc_region_pin_xmm[4] = {};
+inline bool    fexc_region_pin_ro[4] = {};
+inline int8_t  fexc_region_xmm_to_pin[16] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
 inline std::vector<FexcInsnInfo> fexc_insns;
 // guest offset -> CF inversion at that instruction's start (dispatcher state): the dispatcher sets one per instruction in
 // order (`[off] = v`), the JIT asks for them in about the same order (get: the last value set, true when none), so a vector
