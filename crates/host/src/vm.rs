@@ -357,10 +357,15 @@ impl Machine {
             )
         }
     }
-    /// Disables vCPU `v`'s host doorbell (a test driver's peer that never answers).
+    /// Disables vCPU `v`'s host doorbell and (when present) sample/promotion bell (a test driver's peer that never answers).
     pub fn silence(&self, v: usize) -> Result<()> {
         let n = self.spi + v as u32;
-        self.set_distributor(gicd(GICD_ICENABLER, n, 1), 1 << (n % 32))
+        self.set_distributor(gicd(GICD_ICENABLER, n, 1), 1 << (n % 32))?;
+        if self.bells {
+            let b = self.bell_intid(v);
+            self.set_distributor(gicd(GICD_ICENABLER, b, 1), 1 << (b % 32))?;
+        }
+        Ok(())
     }
     /// Routes vCPU `v`'s SPI to it (Aff0 = `v`). Written after the vCPU exists: HVF delivers an SPI whose route was
     /// written before then to no one (the IROUTER quirk; the probe is in `experiments/`, listed in docs/retired.md).

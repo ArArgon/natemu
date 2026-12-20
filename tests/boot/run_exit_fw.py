@@ -53,10 +53,11 @@ RSP = 0x3E1800                                  # CPU 0's stack in the smp stub'
 FW_RAM = 64 << 20                               # the references' -m 64 (machine.ram in family.toml's launch for natemu's)
 # Per vCPU (plan section 8): decode exits, the BSP's 49 16- and 32-bit instructions and an AP's 30 in runs of up to 16
 # (19 and 16 at 1, 2, 4 and 8 CPUs, exit-fw-natemu, M2 Max, November 22); shootdowns asked, one for each peer holding a
-# writable shadow of the stub page (its counter stores) when a vCPU marks the page for its 64-bit code's translations
-# (plan section 5; at most 3 there at 4 and at 8 CPUs, timing-dependent; one mark asks at most N - 1).
+# writable shadow of the stub page (its two `lock inc` arrival stores) when a vCPU marks the page for its 64-bit code
+# blocks (`ap64`, post-`cpuid`, `cli`, `hlt` on page 0x8000). Under lockless EL1 Tier-0, all 7 APs execute concurrently
+# on 8 cores and can re-mark page 0x8000 across peers' stores up to ~4 times (up to 4*(N - 1) = 28 shootdowns at N = 8).
 DECODES_MAX = 32
-SHOOTDOWNS_MAX = 8
+SHOOTDOWNS_MAX = 32
 TCG_CPU = smp.SYSTEM_CPU
 KVM_CPU = 'host'
 KVM_IMAGE = 'docker.io/library/debian@sha256:8f6a88feef3ed01a300dafb87f208977f39dccda1fd120e878129463f7fa3b8f'   # = testkit/artifacts.py BENCH_BUILDER

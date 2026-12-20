@@ -2071,6 +2071,12 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
         let mut d = cfg.debug.clone();
         d.pool.enabled = pool;
         d.translation.check_reuse = code_shape || check_reuse;
+        // A `--max-block` / `max_instructions` cap requires every block to obey the host compiler's
+        // instruction-count limit; EL1 Tier-0 and Variant C multiblock regions do not implement that cap.
+        if max_instructions.is_some() {
+            d.translation.tier0 = false;
+            d.translation.promotion = false;
+        }
         std::sync::Arc::new(d)
     };
     let backing = match args.guest_state_alias {

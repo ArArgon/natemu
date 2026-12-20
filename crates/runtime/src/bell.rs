@@ -108,10 +108,10 @@ mod on {
                     sm::CLASS_STEP
                 } else if b.flags & TAIL_FLAG != 0 {
                     sm::CLASS_TAIL
-                } else if b.hot_size != 0 {
-                    sm::CLASS_SPLIT
                 } else if b.flags & TIER0 != 0 {
                     sm::CLASS_TIER0
+                } else if b.hot_size != 0 {
+                    sm::CLASS_SPLIT
                 } else if b.flags & PIC != 0 {
                     sm::CLASS_PIC
                 } else {

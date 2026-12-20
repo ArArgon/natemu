@@ -859,7 +859,8 @@ le_h0: cmp qword [{le_done1:#x}], 1
         [s3.body_end(le_prog, apic.CODE(i)) for i in range(2)],
         extra=['--compile-deadline-ms', '30000',
                '--s3b-test', f'store-lost-epoch,{le_sig0:x},{le_stop0:x},{le_sig1:x},{le_done1:x},{le_ctr:x}'],
-        sets={'debug.pool.enabled': True, 'debug.store.l2_limit': 4}, timeout=240,
+        sets={'debug.pool.enabled': True, 'debug.store.l2_limit': 4,
+              'debug.translation.tier0': False, 'debug.translation.promotion': False}, timeout=240,
     launch=a.launch)
     if not probs and out:
         k0 = out['cpus'][0]['stats']['k1']

@@ -1533,7 +1533,8 @@ def chunk_bodies(k, i, n):
         'page-counts': (cr3('tb') + f'    xor r8d, r8d\n    xor ecx, ecx\n.l:\n    mov rax, {d:#x}\n    mov rdx, rcx\n    shl rdx, 5\n    add rax, rdx\n'
                         f'    lea r13, [rel .cl]\n    jmp rax\n.cl:\n    add r8, rax\n    inc ecx\n    cmp ecx, {k}\n    jb .l\n' + cr3('ta')),
         'guard-local': (c3('l0', d + PY) + save('r8') + c3('l1', d + PZ) + save('r9') + c3('l2', d + GS) + save('r10')
-                        + cr3('tb') + c3('l3', d + GS) + save('r14') + cr3('ta') + c3('l4', d + GS) + save('r15')),
+                        + cr3('tb') + c3('l3', d + GS) + save('r14') + cr3('ta') + c3('l4', d + GS) + save('r15')
+                        + c3('l5', d + PZ)),
         'guard-cr3': (c3('a0', d + GS) + save('r8') + c3('a1', d + GS) + save('r9') + cr3('tb') + c3('a2', d + GS) + save('r10')
                       + c3('a3', d + GS) + save('r14') + cr3('ta') + c3('a4', d + GS) + save('r15') + c3('a5', d + GS) + save('rsi')),
         'guard-invlpg': (c3('b0', d + GS) + save('r8') + c3('b1', d + GS) + save('r9') + put(d + F2) + inv(d) + c3('b2', d + GS)
@@ -2455,9 +2456,15 @@ def run(a, prog, extra, host=None, runtime=None, tag='', check=True, page_mode=N
     options = REGIONS_CODE if regions else REGIONS4_CODE if r3 else []
     sets = dict(sets or {})
     if regions: sets.update(REGIONS_SETS)
-    if r3: sets.update(REGIONS4_SETS)
-    if pooled:   # the template pool: the host publishes, the residents look in it (one answer map for the CPUs)
+    if r3:
+        sets.update(REGIONS4_SETS)
+        # Region-3 split-store probing_stubs proof exercises fexc split stubs (not Tier-0).
+        sets['debug.translation.tier0'] = False
+        sets['debug.translation.promotion'] = False
+    if pooled:   # the template pool: the host publishes fexc templates, the residents look in it (one answer map for the CPUs)
         sets['debug.pool.enabled'] = True
+        sets['debug.translation.tier0'] = False
+        sets['debug.translation.promotion'] = False
     mode = PIC_ENV.get(prog['name'][3:].split('@')[0])
     if mode:
         sets['debug.translation.pic'] = mode

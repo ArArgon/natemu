@@ -79,6 +79,26 @@ class PerVcpuChecksTest(unittest.TestCase):
         out['stats'].pop('ordinary_requests')
         self.assertTrue(S.per_vcpu_checks(out))
 
+    def test_accepts_post_turnover_region_recompile(self):
+        out = self._output(
+            distinct_mappings=1,
+            ordinary_requests=2,
+            host_requests=2,
+            requests=2,
+            region_compiles=1,
+        )
+        self.assertEqual(S.per_vcpu_checks(out), [])
+
+    def test_rejects_ordinary_requests_exceeding_mappings_plus_region_recompiles(self):
+        out = self._output(
+            distinct_mappings=1,
+            ordinary_requests=3,
+            host_requests=3,
+            requests=3,
+            region_compiles=1,
+        )
+        self.assertTrue(S.per_vcpu_checks(out))
+
 
 if __name__ == '__main__':
     unittest.main()

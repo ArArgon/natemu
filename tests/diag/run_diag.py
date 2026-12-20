@@ -118,8 +118,9 @@ def main():
     }[a.case]
     problems += [f'final report lacks {e!r}' for e in expect if e not in last]
     if a.case == 'spin':
-        # In the block (approximate, between its sites) or in its dispatcher slot (exact: the RIP x0 enters).
+        # In the block/region (approximate, between its sites) or in its dispatcher slot (exact: the RIP x0 enters).
         forms = [['(approximate: an instruction in [', 'the block has no access sites'],
+                 ['(approximate: unknown instruction in region [', 'the region has no access sites'],
                  ['rip 0x1000200 (exact: in the dispatcher, entering RIP 0x1000200)']]
         if not any(all(e in last for e in f) for f in forms):
             problems.append(f'final report has neither form of the mapped RIP: {forms}')

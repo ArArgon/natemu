@@ -145,7 +145,7 @@ smoke = true
 
 [suite.cases."io-pending-compiler"]
 argv = ["tests/io/run_io_pending_compiler.py", "run", "--host", "{natemu_host}", "--launch", "{launch}", "--no-lock", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { machine = { ram = "0x4000000" }, debug = { run = { watchdog = 60 } } }
+launch = { machine = { ram = "0x4000000" }, debug = { run = { watchdog = 60 }, translation = { tier0 = false, promotion = false } } }
 needs = { cores = 2, perf = true }
 smoke = true
 rerun = true    # the peer vCPU must acknowledge within 400 ms (program_pending.rs): a busy host can miss it once

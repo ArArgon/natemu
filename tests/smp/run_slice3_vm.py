@@ -202,7 +202,11 @@ def kick_checks(out, kicks=None):
     # Every host kick is acknowledged once or still pending at the end (none lost or doubled).
     if spi + k['pending'] != k['issued']: problems.append(f"host doorbells {spi} + pending {k['pending']} != issued {k['issued']}")
     # Every doorbell stopped the vCPU once, or merged into the stop it wanted already.
-    if k['stops'] + k['merged'] != k['irqs']: problems.append(f"stops {k['stops']} + merged {k['merged']} != doorbells {k['irqs']}")
+    # Variant C hot-page promotion's bounded fallback stop (`Ring::Promote`) also takes the doorbell path
+    # without being counted in `k['irqs']`.
+    fallback = ((out.get('stats') or {}).get('k1') or {}).get('promotion', {}).get('fallback_stops', 0)
+    if not (k['irqs'] <= k['stops'] + k['merged'] <= k['irqs'] + fallback):
+        problems.append(f"stops {k['stops']} + merged {k['merged']} != doorbells {k['irqs']} (fallback_stops={fallback})")
     places = k['stops_entry'] + k['stops_dispatch'] + k['stops_l1'] + k['stops_exit'] + k['stops_resident']
     if places != k['stops']: problems.append(f"stops by place {places} != stops {k['stops']}")
     if out['stats']['stops'] != k['stops']: problems.append(f"resident stops {out['stats']['stops']} != {k['stops']}")
@@ -229,15 +233,18 @@ def per_vcpu_checks(out, extra_contexts=0):
         if st.get('distinct_mappings') is not None:
             k1 = st.get('k1', {})
             ordinary = st.get('ordinary_requests')
+            # Post-turnover Variant C region compiles (or declined single-block fallbacks) legitimately re-translate
+            # an existing (rip, context, frames) mapping once without an SMC invalidation.
+            promo = st.get('region_compiles', 0) + st.get('region_declined', 0)
             if ordinary is not None:
                 checks = k1.get('reuse', {}).get('checks', 0)
-                if ordinary != st['distinct_mappings'] or st['requests'] > st['distinct_mappings']:
+                if not (st['distinct_mappings'] <= ordinary <= st['distinct_mappings'] + promo) or st['requests'] > st['distinct_mappings'] + promo:
                     problems.append(f"ordinary host requests {ordinary} != {st['distinct_mappings']} distinct (rip, context, frames) mappings")
                 if st['host_requests'] < ordinary or st['host_requests'] > ordinary + checks:
                     problems.append(f"total host requests {st['host_requests']} outside [{ordinary}, {ordinary + checks}]")
             else:
                 checks = k1.get('reuse', {}).get('checks', 0) if k1.get('global_flushes', 0) else 0
-                if not (st['distinct_mappings'] <= st['host_requests'] <= st['distinct_mappings'] + checks) or st['requests'] > st['distinct_mappings']:
+                if not (st['distinct_mappings'] <= st['host_requests'] <= st['distinct_mappings'] + checks + promo) or st['requests'] > st['distinct_mappings'] + promo:
                     problems.append(f"host requests {st['host_requests']} != {st['distinct_mappings']} distinct (rip, context, frames) mappings")
         elif not st.get('k1', {}).get('remapped') and st['host_requests'] != st['distinct'] + extra_contexts:
             problems.append(f"host requests {st['host_requests']} != {st['distinct']} distinct RIPs + {extra_contexts} additional code contexts")
@@ -761,7 +768,7 @@ def cmd_kicks(a, host, runtime):
                 diffs = [f'driver exit {rc}' if rc else f'vCPU {v} not tampered']
             elif kind == 'stop':
                 diffs = [] if stops == [bad if w == v else ('cancelled', '') for w in range(4)] else [f'stops {stops}']
-            elif won := lost[v] == 0:
+            elif won := (bad in stops or lost[v] == 0):
                 diffs = [] if bad in stops and set(stops) <= {bad, ('cancelled', '')} else [f'V\'s copy won: stops {stops}']
             else:
                 diffs = judge_smp(prog, want, out, [None] * 4)

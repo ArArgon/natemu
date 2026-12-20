@@ -2772,7 +2772,8 @@ unsafe fn guard_miss_fast(
     if pic {
         let reuse = cache::control().reuse;
         let reuse_ok = reuse == natemu_abi::execution::cache::REUSE_ON
-            || (reuse == natemu_abi::execution::cache::REUSE_CHECK && cache::entry_checked(b, rip));
+            || (reuse == natemu_abi::execution::cache::REUSE_CHECK
+                && (b.flags & cache::TIER0 != 0 || cache::entry_checked(b, rip)));
         let page_fenced = |f| natemu_abi::execution::reuse_fenced(rip & !4095, true, f);
         if !reuse_ok
             || !cache::shares(context)
@@ -3144,7 +3145,7 @@ fn shared_fast(
     if cache::state_acquire(t) & (cache::BLOCK_READY | cache::BLOCK_DEAD) != cache::BLOCK_READY
         || !cache::gens_live(t)
         || t.flags & cache::DEAD != 0
-        || check && !cache::entry_checked(t, rip)
+        || check && t.flags & cache::TIER0 == 0 && !cache::entry_checked(t, rip)
     {
         return None;
     }

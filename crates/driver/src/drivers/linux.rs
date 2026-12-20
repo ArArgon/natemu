@@ -259,7 +259,14 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &Config) -> Result<()> {
             rsdp,
             rng,
             transports,
-            debug: std::sync::Arc::new(cfg.debug.clone()),
+            debug: {
+                let mut d = cfg.debug.clone();
+                if max_block.is_some() {
+                    d.translation.tier0 = false;
+                    d.translation.promotion = false;
+                }
+                std::sync::Arc::new(d)
+            },
             mailbox,
             pvpanic,
             ps2,
@@ -321,7 +328,14 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &Config) -> Result<()> {
         ps2,
         host_info,
         transports,
-        debug: std::sync::Arc::new(cfg.debug.clone()),
+        debug: {
+            let mut d = cfg.debug.clone();
+            if max_block.is_some() {
+                d.translation.tier0 = false;
+                d.translation.promotion = false;
+            }
+            std::sync::Arc::new(d)
+        },
         profile: natemu_launch::config::profile(&cfg.debug),
         ..if firmware {
             natemu::linux::Boot {
