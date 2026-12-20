@@ -444,6 +444,32 @@ def paper_inputs() -> pathlib.Path:
     return resources.derived('paper-inputs', _paper_recipe, [str(resources.fetch(n)) for n in names]) / 'inputs'
 
 
+def _geekbench_recipe(out: pathlib.Path, inputs: list) -> None:
+    tarball, e2fs = pathlib.Path(inputs[0]), pathlib.Path(inputs[1])
+    d = out / 'inputs'; d.mkdir(parents=True)
+    pkg = out / 'pkg'; pkg.mkdir()
+    members = ('Geekbench-7.1.2-Linux/geekbench7', 'Geekbench-7.1.2-Linux/geekbench.plxr',
+               'Geekbench-7.1.2-Linux/geekbench-workload.plxr', 'Geekbench-7.1.2-Linux/geekbench_avx2')
+    artifacts._run(['tar', '-xzf', str(tarball), '-C', str(pkg), '--strip-components=1', *members])
+    img = d / 'gb7.ext4'
+    artifacts._run([str(e2fs / 'sbin' / 'mke2fs'), '-q', '-t', 'ext4', '-d', str(pkg), '-L', 'gb7', str(img), '768M'])
+    shutil.rmtree(pkg)
+    def sha(p):
+        with open(p, 'rb') as f:
+            return hashlib.file_digest(f, 'sha256').hexdigest()
+    (d / 'inputs.json').write_text(json.dumps({
+        'tarball_sha256': sha(tarball), 'gb7.ext4': sha(img), 'version': '7.1.2',
+    }, indent=1) + '\n')
+
+
+def geekbench_inputs() -> pathlib.Path:
+    """tests/bench/run_geekbench.py's inputs: Geekbench 7.1.2 CPU benchmark files unpacked into a read-only ext4 disk
+    image (gb7.ext4) built from the pinned tarball (tests/resources.toml:geekbench-tarball) with Homebrew e2fsprogs."""
+    prefix, version = e2fsprogs()
+    return resources.derived('geekbench-inputs', _geekbench_recipe,
+                             [str(resources.fetch('geekbench-tarball')), str(prefix), version]) / 'inputs'
+
+
 def _glmark2_recipe(out: pathlib.Path, inputs: list) -> None:
     recipe = pathlib.Path(inputs[0])
     _in_container('glmark2', recipe, out, memory='8g')

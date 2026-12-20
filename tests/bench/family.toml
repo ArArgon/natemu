@@ -1386,3 +1386,30 @@ engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
 machine = { ram = "2048M", transport = { disk = "pci", nic = "pci", rng = "pci", console = "pci" } }
 disk = [{ id = "root", path = "{out}/root.disk" }]
 
+# Geekbench 7.1.2 CPU (single-core and multi-core; docs/dev/benchmarks.md, tests/bench/run_geekbench.py): stock Debian 13
+# cloud image (io5-inputs, mitigations=off on both emulators), 4 vCPUs, 8 GiB, second read-only virtio-blk disk carrying
+# the unpacked Geekbench 7.1.2 archive (geekbench-inputs), outbound user-mode network for result upload.
+[[suite]]
+name = "geekbench"
+kind = "bench"
+harness = "bench"
+tier = "bench"
+params = { timeout = 3600 }
+
+[suite.cases.geekbench-natemu]
+argv = ["python3", "tests/bench/run_geekbench.py", "run", "--emu", "natemu", "--inputs", "{io5_inputs}",
+        "--geekbench-inputs", "{geekbench_inputs}", "--out", "{out}", "--launch", "{launch}", "--natemu", "{natemu}",
+        "--vcpus", "4", "--ram", "8", "--boots", "1"]
+[suite.cases.geekbench-natemu.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+machine = { transport = { disk = "mmio", nic = "mmio", rng = "mmio", console = "mmio" } }
+serial = { stdin = true }
+disk = [{ id = "root", path = "{out}/disk.raw" }, { id = "gb7", path = "{geekbench_inputs}/gb7.ext4", readonly = true }]
+nic = [{ id = "net0" }]
+rng = [{ id = "rng0" }]
+
+[suite.cases.geekbench-qemu]
+argv = ["python3", "tests/bench/run_geekbench.py", "run", "--emu", "qemu", "--inputs", "{io5_inputs}",
+        "--geekbench-inputs", "{geekbench_inputs}", "--out", "{out}", "--qemu", "{qemu_system}",
+        "--vcpus", "4", "--ram", "8", "--boots", "1"]
+
