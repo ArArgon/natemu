@@ -109,7 +109,6 @@ macro_rules! keys {
 }
 
 const PAGE_CURRENCY: &[&str] = &["on", "off", "check", "check-halt"];
-const PROMOTION: &[&str] = &["off", "slot", "identical", "fexc", "hot-page"];
 const PIC: &[&str] = &["off", "user", "user64", "all"];
 const PIC_TEST: &[&str] = &["none", "and", "str", "body", "svc", "forge", "forge-noncanonical", "forge-half"];
 const STOP_AT: &[&str] =
@@ -167,33 +166,24 @@ keys! {
         |s, t| s.translation.record_requests = path(t);
     translation.fexc_subprocess: Kind::Bool, "false", "use the fexc --serve subprocess instead of in-process libfexc.dylib",
         |s, t| s.translation.fexc_subprocess = boolean(t)?;
-    translation.tier0: Kind::Bool, "false", "enable synchronous EL1 Tier-0 compilation on miss (falls back to fexc)",
+    translation.tier0: Kind::Bool, "true", "enable synchronous EL1 Tier-0 compilation on miss (falls back to fexc)",
         |s, t| s.translation.tier0 = boolean(t)?;
-    translation.promotion: Kind::Choice(PROMOTION), "off", "Tier-0 promotion mode (requires translation.tier0)",
-        |s, t| s.translation.promotion = word(t)?;
-    translation.promotion_threshold: Kind::Unsigned, "8", "positive samples per owner before promotion nomination",
-        |s, t| s.translation.promotion_threshold = unsigned(t)?;
-    translation.promotion_budget_bytes: Kind::Unsigned, "4194304", "per-store-epoch byte budget for detached promotion bodies",
-        |s, t| s.translation.promotion_budget_bytes = unsigned(t)?;
-    translation.promotion_force_rip: Kind::Unsigned, "", "optional guest RIP forced to nominate for promotion (tests)",
-        |s, t| s.translation.promotion_force_rip = optional(t)?;
+    translation.promotion: Kind::Bool, "true", "enable hot-page Variant C multiblock promotion",
+        |s, t| s.translation.promotion = boolean(t)?;
     translation.promotion_interval_us: Kind::Unsigned, "",
-        "non-profile promotion bell interval in microseconds (unset: 10000 for hot-page, 2000 for identical/fexc)",
+        "non-profile promotion bell interval in microseconds (unset: 10000)",
         |s, t| s.translation.promotion_interval_us = optional(t)?;
     translation.promotion_warm_threshold: Kind::Unsigned, "12",
         "TIER0 samples on a 4 KiB page before marking it Warm (prefer fexc on new misses)",
         |s, t| s.translation.promotion_warm_threshold = unsigned(t)?;
     translation.promotion_hot_threshold: Kind::Unsigned, "20",
-        "TIER0 samples on a 4 KiB page before queuing deferred page turnover (0: Warm-only)",
+        "TIER0 samples on a 4 KiB page before queuing deferred page turnover",
         |s, t| s.translation.promotion_hot_threshold = unsigned(t)?;
     translation.promotion_fallback_samples: Kind::Unsigned, "2",
-        "extra TIER0 samples beyond promotion_hot_threshold before forcing a bounded fallback stop",
+        "extra samples beyond the turnover threshold before forcing a bounded fallback stop",
         |s, t| s.translation.promotion_fallback_samples = unsigned(t)?;
-    translation.multiblock: Kind::Bool, "false",
-        "enable single-page multiblock region compilation (requires promotion = hot-page and positive hot/region thresholds)",
-        |s, t| s.translation.multiblock = boolean(t)?;
     translation.promotion_region_threshold: Kind::Unsigned, "20",
-        "fexc samples on a 4 KiB page before queuing Stage 2 region turnover",
+        "fexc samples on a 4 KiB page before queuing Variant C region turnover",
         |s, t| s.translation.promotion_region_threshold = unsigned(t)?;
 
     store.code_limit: Kind::Unsigned, "", "the store's code limit (unset: the layout's)",
@@ -342,7 +332,7 @@ pub(crate) mod tests {
         let mut sorted = declared.clone();
         sorted.sort();
         assert_eq!(found, sorted);
-        assert_eq!(KEYS.len(), 61);
+        assert_eq!(KEYS.len(), 57);
         // Groups appear in one run each (the listing's grouping).
         let mut groups: Vec<&str> = KEYS.iter().map(|k| k.group).collect();
         groups.dedup();

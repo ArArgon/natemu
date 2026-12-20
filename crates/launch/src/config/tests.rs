@@ -38,50 +38,32 @@ fn grouped_debug_tables_set_the_settings() {
     // A value out of range: refused by the checks, naming the key.
     let (_, c) = file("[debug.pcid]\nslots = 0\n");
     assert!(validate_settings(&c.unwrap()).unwrap_err().contains("debug.pcid.slots"));
-    let (_, c) = file("[debug.translation]\npromotion = \"fexc\"\npromotion_threshold = 8\npromotion_budget_bytes = 1048576\npromotion_force_rip = 0x401000\n");
-    assert!(validate_settings(&c.unwrap()).unwrap_err().contains("debug.translation.promotion"));
-    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"fexc\"\npromotion_threshold = 0\n");
-    assert!(validate_settings(&c.unwrap()).unwrap_err().contains("debug.translation.promotion_threshold"));
-    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"fexc\"\npromotion_threshold = 8\npromotion_budget_bytes = 1048576\npromotion_force_rip = 0x401000\n");
-    let c = c.unwrap();
-    validate_settings(&c).unwrap();
-    assert_eq!(c.debug.translation.promotion_force_rip, Some(0x401000));
-    // Stage 1 hot-page promotion parsing and validation.
-    let (_, c) = file("[debug.translation]\npromotion = \"hot-page\"\n");
-    assert!(validate_settings(&c.unwrap()).unwrap_err().contains("debug.translation.promotion"));
-    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"hot-page\"\npromotion_interval_us = 0\n");
+    // Hot-page Variant C promotion parsing and validation (two orthogonal booleans: tier0, promotion).
+    let (_, c) = file("[debug.translation]\ntier0 = false\npromotion = true\n");
+    validate_settings(&c.unwrap()).unwrap();
+    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = false\n");
+    validate_settings(&c.unwrap()).unwrap();
+    let (_, c) = file("[debug.translation]\ntier0 = false\npromotion = false\n");
+    validate_settings(&c.unwrap()).unwrap();
+    let (_, c) = file("[debug.translation]\npromotion_interval_us = 0\n");
     assert!(validate_settings(&c.unwrap()).unwrap_err().contains("debug.translation.promotion_interval_us"));
-    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"hot-page\"\npromotion_warm_threshold = 0\n");
+    let (_, c) = file("[debug.translation]\npromotion_warm_threshold = 0\n");
     assert!(validate_settings(&c.unwrap()).unwrap_err().contains("debug.translation.promotion_warm_threshold"));
-    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"hot-page\"\npromotion_warm_threshold = 3\npromotion_hot_threshold = 2\n");
+    let (_, c) = file("[debug.translation]\npromotion_hot_threshold = 0\n");
     assert!(validate_settings(&c.unwrap()).unwrap_err().contains("debug.translation.promotion_hot_threshold"));
-    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"hot-page\"\npromotion_interval_us = 5000\npromotion_warm_threshold = 2\npromotion_hot_threshold = 4\npromotion_fallback_samples = 1\n");
+    let (_, c) = file("[debug.translation]\npromotion_warm_threshold = 3\npromotion_hot_threshold = 2\n");
+    assert!(validate_settings(&c.unwrap()).unwrap_err().contains("debug.translation.promotion_hot_threshold"));
+    let (_, c) = file("[debug.translation]\npromotion_region_threshold = 0\n");
+    assert!(validate_settings(&c.unwrap()).unwrap_err().contains("debug.translation.promotion_region_threshold"));
+    let (_, c) = file("[debug.translation]\npromotion_interval_us = 5000\npromotion_warm_threshold = 2\npromotion_hot_threshold = 4\npromotion_fallback_samples = 1\npromotion_region_threshold = 15\n");
     let c = c.unwrap();
     validate_settings(&c).unwrap();
-    assert_eq!(c.debug.translation.promotion, natemu::debug::Promotion::HotPage);
+    assert!(c.debug.translation.tier0 && c.debug.translation.promotion);
     assert_eq!(c.debug.translation.promotion_interval_us, Some(5000));
     assert_eq!(c.debug.translation.effective_promotion_interval_us(), 5000);
     assert_eq!(c.debug.translation.promotion_warm_threshold, 2);
     assert_eq!(c.debug.translation.promotion_hot_threshold, 4);
     assert_eq!(c.debug.translation.promotion_fallback_samples, 1);
-    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"hot-page\"\npromotion_hot_threshold = 0\n");
-    let c = c.unwrap();
-    validate_settings(&c).unwrap();
-    assert_eq!(c.debug.translation.promotion_hot_threshold, 0);
-    assert_eq!(c.debug.translation.effective_promotion_interval_us(), 10_000);
-    // Stage 2 multiblock parsing and validation (B3).
-    let (_, c) = file("[debug.translation]\nmultiblock = true\n");
-    assert!(validate_settings(&c.unwrap()).unwrap_err().contains("debug.translation.multiblock"));
-    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"fexc\"\nmultiblock = true\n");
-    assert!(validate_settings(&c.unwrap()).unwrap_err().contains("debug.translation.multiblock"));
-    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"hot-page\"\npromotion_hot_threshold = 0\nmultiblock = true\n");
-    assert!(validate_settings(&c.unwrap()).unwrap_err().contains("debug.translation.multiblock"));
-    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"hot-page\"\npromotion_region_threshold = 0\nmultiblock = true\n");
-    assert!(validate_settings(&c.unwrap()).unwrap_err().contains("debug.translation.promotion_region_threshold"));
-    let (_, c) = file("[debug.translation]\ntier0 = true\npromotion = \"hot-page\"\nmultiblock = true\npromotion_region_threshold = 15\n");
-    let c = c.unwrap();
-    validate_settings(&c).unwrap();
-    assert!(c.debug.translation.multiblock);
     assert_eq!(c.debug.translation.promotion_region_threshold, 15);
     // Unknown groups, keys and words name their path.
     for (toml, path) in [

@@ -383,9 +383,6 @@ impl<'a> Emitter<'a> {
         // 4-byte JITCodeHeader slot (0..4): `STORE_BASE` for PIC, `0` for absolute; entry body begins at `ENTRY_OFFSET` (4).
         self.code.emit(if self.pic { crate::pic::STORE_BASE } else { 0 })?;
         let body_offset = self.code.offset();
-        if cfg.promotion_slot {
-            self.code.nop()?;
-        }
 
         let mut idx = 0usize;
         let insn_cap = header.count.min(cfg.max_insns);
@@ -636,7 +633,6 @@ impl<'a> Emitter<'a> {
             guest_insns: header.count as u32,
             end_reason: header.end_reason,
             next_stop_index: header.next_stop_index,
-            promotion_slot: cfg.promotion_slot,
             pic: self.pic,
         })
     }

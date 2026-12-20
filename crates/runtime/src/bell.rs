@@ -67,7 +67,7 @@ mod on {
         Ordering::{Acquire, Relaxed},
     };
     use natemu_abi::NativeFrame;
-    use natemu_abi::execution::cache::{DETACHED, PCID_STUDY, PIC, STEP, TAIL_FLAG, TIER0};
+    use natemu_abi::execution::cache::{PCID_STUDY, PIC, STEP, TAIL_FLAG, TIER0};
     use natemu_abi::sample::{self as sm, BlockView, Head, Places, Ring};
 
     fn word(offset: usize) -> &'static AtomicU64 {
@@ -124,7 +124,7 @@ mod on {
                     offset: offset as i64,
                     id,
                     class,
-                    detached: b.flags & DETACHED != 0,
+                    detached: false,
                     hot: offset != pc.wrapping_sub(cache::block_code_va(b)),
                     step: b.flags & STEP != 0,
                     dead: cache::is_dead(b),
@@ -214,8 +214,7 @@ fn hot_page_sample(elr: u64) -> bool {
     let gens_live = b.is_some_and(cache::gens_live);
     let c = cache::control();
     let Some((frame, sampled_gen, is_tier0)) = crate::cache_s1::hot_page_sample_gate_in(
-        c.promotion,
-        c.multiblock,
+        c.promotion != 0,
         cache::is_dispatch_pc(elr),
         natemu_abi::execution::probe::at(cache::head_pc(elr)).is_some(),
         b,
@@ -226,67 +225,17 @@ fn hot_page_sample(elr: u64) -> bool {
     cache::record_hot_page_sample(frame, sampled_gen, is_tier0)
 }
 
-fn nominate_sample(elr: u64) -> bool {
-    use natemu_abi::execution::cache::store;
-    if !matches!(
-        cache::control().promotion,
-        store::PROMOTION_IDENTICAL | store::PROMOTION_FEXC
-    ) {
-        return false;
-    }
-    let b = cache::block_at(elr);
-    let owner_id = b.and_then(cache::try_id_of);
-    let (block_entry, running_rip, gens_live, slot_word) = match b {
-        Some(blk) => (
-            cache::block_entry(blk),
-            cache::running_rip(blk),
-            cache::gens_live(blk),
-            if blk.code_size >= natemu_abi::execution::ENTRY_OFFSET + 4 {
-                cache::word(u64::from(blk.code) + u64::from(natemu_abi::execution::ENTRY_OFFSET))
-            } else {
-                0
-            },
-        ),
-        None => (0, 0, false, 0),
-    };
-    match crate::cache_s1::nomination_gate_in(
-        cache::control().promotion,
-        cache::is_dispatch_pc(elr),
-        natemu_abi::execution::probe::at(cache::head_pc(elr)).is_some(),
-        b,
-        owner_id,
-        elr,
-        block_entry,
-        running_rip,
-        gens_live,
-        slot_word,
-    ) {
-        crate::cache_s1::NominationGate::DetachedHit => {
-            cache::control().promotion_stats.detached_samples += 1;
-            false
-        }
-        crate::cache_s1::NominationGate::Excluded => false,
-        crate::cache_s1::NominationGate::Eligible { owner_id, rip, context, is_pic } => {
-            let can_nominate = cache::can_reach_owner_from_current_chunk(b.unwrap());
-            let epoch = cache::store_epoch();
-            cache::record_sample_nomination(owner_id, epoch, rip, context, is_pic, can_nominate)
-        }
-    }
-}
-
-/// Handles one sample bell interrupt at `elr`/`t0`: records profile sample (if `profile` build) and updates promotion
-/// selection (`identical`/`fexc` or Stage 1 `hot-page`), returning `true` only when a boundary exit (`Ring::Promote`)
-/// is requested.
+/// Handles one sample bell interrupt at `elr`/`t0`: records profile sample (if `profile` build) and updates hot-page
+/// Variant C promotion selection, returning `true` only when a boundary exit (`Ring::Promote`) is requested.
 pub fn sample(frame: &NativeFrame, elr: u64, t0: u64) -> bool {
     #[cfg(feature = "profile")]
     on::record_sample(frame, elr, t0);
     #[cfg(not(feature = "profile"))]
     let _ = (frame, t0);
-    match cache::control().promotion {
-        natemu_abi::execution::cache::store::PROMOTION_HOT_PAGE => hot_page_sample(elr),
-        natemu_abi::execution::cache::store::PROMOTION_IDENTICAL
-        | natemu_abi::execution::cache::store::PROMOTION_FEXC => nominate_sample(elr),
-        _ => false,
+    if cache::control().promotion != 0 {
+        hot_page_sample(elr)
+    } else {
+        false
     }
 }
 

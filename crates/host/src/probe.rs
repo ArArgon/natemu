@@ -29,18 +29,14 @@ pub(crate) struct Launch {
     pub compile_cache: Option<(std::path::PathBuf, u64)>,
     /// `debug.translation.tier0`: EL1 Tier-0 compiler on miss.
     pub tier0: bool,
-    /// `debug.translation.promotion`: Tier-0 promotion mode.
-    pub promotion: crate::debug::Promotion,
-    pub promotion_threshold: u64,
-    pub promotion_budget_bytes: u64,
-    pub promotion_force_rip: Option<u64>,
+    /// `debug.translation.promotion`: hot-page Variant C multiblock promotion.
+    pub promotion: bool,
     pub promotion_interval_us: u64,
     /// When `--profile` is active, the profiler drives the shared sample bell at this interval.
     pub profile_interval_us: Option<u64>,
     pub promotion_warm_threshold: u64,
     pub promotion_hot_threshold: u64,
     pub promotion_fallback_samples: u64,
-    pub multiblock: bool,
     pub promotion_region_threshold: u64,
 }
 
@@ -126,54 +122,32 @@ impl Probe {
             }
             None => "off".into(),
         };
-        let format_budget = |b: u64| -> String {
-            if b.is_multiple_of(1 << 20) {
-                format!("{} MiB", b >> 20)
-            } else if b.is_multiple_of(1024) {
-                format!("{} KiB", b >> 10)
-            } else {
-                format!("{b} B")
+        let translation = match (launch.tier0, launch.promotion) {
+            (false, false) => "fexc".into(),
+            (true, false) => "tier0 (no promotion)".into(),
+            (tier0, true) => {
+                let interval = match launch.profile_interval_us {
+                    Some(us) => format!("{us} us [profile]"),
+                    None => format!("{} us", launch.promotion_interval_us),
+                };
+                if tier0 {
+                    format!(
+                        "tier0 (promotion, interval {}, warm {}, hot {}, region {}, fallback {})",
+                        interval,
+                        launch.promotion_warm_threshold,
+                        launch.promotion_hot_threshold,
+                        launch.promotion_region_threshold,
+                        launch.promotion_fallback_samples,
+                    )
+                } else {
+                    format!(
+                        "fexc (promotion, interval {}, region {}, fallback {})",
+                        interval,
+                        launch.promotion_region_threshold,
+                        launch.promotion_fallback_samples,
+                    )
+                }
             }
-        };
-        let translation = if !launch.tier0 {
-            "fexc".into()
-        } else if launch.promotion == crate::debug::Promotion::Off {
-            "tier0 (no promotion)".into()
-        } else if launch.promotion == crate::debug::Promotion::HotPage {
-            let hot = if launch.promotion_hot_threshold == 0 {
-                "off".into()
-            } else {
-                format!("{}", launch.promotion_hot_threshold)
-            };
-            let interval = match launch.profile_interval_us {
-                Some(us) => format!("{us} us [profile]"),
-                None => format!("{} us", launch.promotion_interval_us),
-            };
-            let mb = if launch.multiblock {
-                format!(", multiblock (region {})", launch.promotion_region_threshold)
-            } else {
-                String::new()
-            };
-            format!(
-                "tier0 (promotion {}, interval {}, warm {}, hot {}, fallback {}{})",
-                launch.promotion.name(),
-                interval,
-                launch.promotion_warm_threshold,
-                hot,
-                launch.promotion_fallback_samples,
-                mb,
-            )
-        } else {
-            let mut s = format!(
-                "tier0 (promotion {}, threshold {}, budget {})",
-                launch.promotion.name(),
-                launch.promotion_threshold,
-                format_budget(launch.promotion_budget_bytes)
-            );
-            if let Some(rip) = launch.promotion_force_rip {
-                s.push_str(&format!(", force_rip {rip:#x}"));
-            }
-            s
         };
         let values = [
             cpu,
@@ -283,16 +257,12 @@ mod tests {
         pool: true,
         compile_cache: None,
         tier0: false,
-        promotion: crate::debug::Promotion::Off,
-        promotion_threshold: natemu_abi::execution::cache::store::PROMOTION_THRESHOLD_DEFAULT,
-        promotion_budget_bytes: natemu_abi::execution::cache::store::PROMOTION_BUDGET_DEFAULT,
-        promotion_force_rip: None,
-        promotion_interval_us: crate::sampler::PROMOTION_INTERVAL_US,
+        promotion: false,
+        promotion_interval_us: natemu_abi::execution::cache::store::PROMOTION_INTERVAL_US_DEFAULT,
         profile_interval_us: None,
         promotion_warm_threshold: natemu_abi::execution::cache::store::PROMOTION_WARM_THRESHOLD_DEFAULT,
         promotion_hot_threshold: natemu_abi::execution::cache::store::PROMOTION_HOT_THRESHOLD_DEFAULT,
         promotion_fallback_samples: natemu_abi::execution::cache::store::PROMOTION_FALLBACK_SAMPLES_DEFAULT,
-        multiblock: false,
         promotion_region_threshold: natemu_abi::execution::cache::store::PROMOTION_REGION_THRESHOLD_DEFAULT,
     };
     fn probe(f: impl FnOnce(&mut Probe)) -> Probe {
@@ -345,16 +315,12 @@ mod tests {
             pool: false,
             compile_cache: Some(("/c".into(), 64 << 20)),
             tier0: true,
-            promotion: crate::debug::Promotion::Off,
-            promotion_threshold: 16,
-            promotion_budget_bytes: 4 << 20,
-            promotion_force_rip: None,
-            promotion_interval_us: 2_000,
+            promotion: false,
+            promotion_interval_us: 10_000,
             profile_interval_us: None,
             promotion_warm_threshold: 2,
             promotion_hot_threshold: 3,
             promotion_fallback_samples: 2,
-            multiblock: false,
             promotion_region_threshold: 20,
         };
         let lines = p.lines(&on);
@@ -362,35 +328,29 @@ mod tests {
         assert_eq!(lines[4], "natemu: code cache: pool off, disk 64 MiB at /c");
         assert_eq!(lines[5], "natemu: translation: tier0 (no promotion)");
         let promo = Launch {
-            promotion: crate::debug::Promotion::Fexc,
-            promotion_threshold: 8,
-            promotion_budget_bytes: 2 << 20,
-            promotion_force_rip: Some(0x401234),
+            promotion: true,
             ..on
         };
         assert_eq!(
             p.lines(&promo)[5],
-            "natemu: translation: tier0 (promotion fexc, threshold 8, budget 2 MiB), force_rip 0x401234"
+            "natemu: translation: tier0 (promotion, interval 10000 us, warm 2, hot 3, region 20, fallback 2)"
         );
-        let hot_page = Launch {
-            promotion: crate::debug::Promotion::HotPage,
-            promotion_interval_us: 10_000,
-            promotion_warm_threshold: 2,
-            promotion_hot_threshold: 3,
-            promotion_fallback_samples: 2,
+        let promo_profile = Launch {
+            profile_interval_us: Some(250),
             ..promo
         };
         assert_eq!(
-            p.lines(&hot_page)[5],
-            "natemu: translation: tier0 (promotion hot-page, interval 10000 us, warm 2, hot 3, fallback 2)"
+            p.lines(&promo_profile)[5],
+            "natemu: translation: tier0 (promotion, interval 250 us [profile], warm 2, hot 3, region 20, fallback 2)"
         );
-        let hot_page_profile = Launch {
-            profile_interval_us: Some(250),
-            ..hot_page
+        let fexc_promo = Launch {
+            tier0: false,
+            profile_interval_us: None,
+            ..promo_profile
         };
         assert_eq!(
-            p.lines(&hot_page_profile)[5],
-            "natemu: translation: tier0 (promotion hot-page, interval 250 us [profile], warm 2, hot 3, fallback 2)"
+            p.lines(&fexc_promo)[5],
+            "natemu: translation: fexc (promotion, interval 10000 us, region 20, fallback 2)"
         );
         assert_ne!(p.supported() & 1 << index("flagm"), 0);
     }

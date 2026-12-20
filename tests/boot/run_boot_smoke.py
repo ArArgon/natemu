@@ -319,10 +319,10 @@ def startup(a, n, mailbox):
                       or (regions['flushes'] or 0) < 2 or len(code_resets) != n or sum(code_resets) < 1):
         diffs.append(f'regions {regions!r}: want a row of {a.regions}, code placed past {(a.regions - 1) * REGION_BYTES:#x} (the last region), '
                      f'and a flush of the full row on some vCPU (code_resets, one per vCPU, summing to 1 or more)')
-    if lf.get('debug.translation.promotion') in ('identical', 'fexc'):
+    if lf.get('debug.run.counters') and lf.get('debug.translation.promotion', True):
         promo = [json.loads(line.split(' ', 3)[3]) for line in err.splitlines() if line.startswith('natemu-promotion vcpu ')]
-        if len(promo) != n or sum(p.get('installed', 0) for p in promo) < 1 or sum(p.get('placed_detached', 0) for p in promo) < 1:
-            diffs.append(f'promotion counters {promo!r}: want {n} entries with sum(installed) >= 1 and sum(placed_detached) >= 1')
+        if len(promo) != n or sum(p.get('warm_pages', 0) for p in promo) < 1 or sum(p.get('turnover_committed', 0) for p in promo) < 1:
+            diffs.append(f'promotion counters {promo!r}: want {n} entries with sum(warm_pages) >= 1 and sum(turnover_committed) >= 1')
     if prof_base:
         sys.path.insert(0, str(ROOT / 'tests/bench'))
         import sample_report  # noqa: E402

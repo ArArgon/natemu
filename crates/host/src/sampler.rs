@@ -437,11 +437,7 @@ impl Sampler {
         self.objects.finish();
     }
 }
-/// 500 Hz default for legacy non-`profile` promotion bells (`identical`/`fexc`); `hot-page` defaults to
-/// 100 Hz (`PROMOTION_HOT_PAGE_INTERVAL_US_DEFAULT = 10_000`). Keeps `--profile` at [`Options::INTERVAL_US`].
-pub(crate) const PROMOTION_INTERVAL_US: u64 = 2_000;
-
-/// Lightweight ringing loop for non-`profile` promotion (`identical` / `fexc` / `hot-page`), sharing the same
+/// Lightweight ringing loop for non-`profile` Variant C hot-page promotion, sharing the same
 /// bell and halt checks without touching `PCID_STUDY`, profile files, or the control port.
 pub fn ring_promotion(
     blocks: &Blocks,
@@ -757,7 +753,7 @@ mod tests {
             &mut logged,
         );
         assert_eq!(rung, [0], "active non-profile vCPU with bell_ready gets rung even when HEAD_MAGIC != MAGIC and sampler.on() == false");
-        assert_eq!(PROMOTION_INTERVAL_US, 2_000);
+        assert_eq!(cache::store::PROMOTION_INTERVAL_US_DEFAULT, 10_000);
         assert_eq!(Options::INTERVAL_US, 250);
         assert_eq!(blocks.word(0, study(sample::HEAD_RING_TIME)).load(SeqCst), 0, "PCID_STUDY untouched when non-profile");
         crate::execution::set_halted(&memory, 0, 1);

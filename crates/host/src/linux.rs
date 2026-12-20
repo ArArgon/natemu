@@ -1261,9 +1261,6 @@ impl Boot {
                 compile_cache: self.compile_cache.dir.clone().map(|d| (d, self.compile_cache.cap)),
                 tier0: self.debug.translation.tier0,
                 promotion: self.debug.translation.promotion,
-                promotion_threshold: self.debug.translation.promotion_threshold,
-                promotion_budget_bytes: self.debug.translation.promotion_budget_bytes,
-                promotion_force_rip: self.debug.translation.promotion_force_rip,
                 promotion_interval_us: self.debug.translation.effective_promotion_interval_us(),
                 profile_interval_us: sampler.as_ref().map(|_| {
                     self.debug
@@ -1274,7 +1271,6 @@ impl Boot {
                 promotion_warm_threshold: self.debug.translation.promotion_warm_threshold,
                 promotion_hot_threshold: self.debug.translation.promotion_hot_threshold,
                 promotion_fallback_samples: self.debug.translation.promotion_fallback_samples,
-                multiblock: self.debug.translation.multiblock,
                 promotion_region_threshold: self.debug.translation.promotion_region_threshold,
             },
             compile_cache: self.compile_cache,
@@ -1532,9 +1528,9 @@ impl Prepared {
         crate::perf::mark("run");
         let (backing, vcpus) = (&self.backing, self.backing.n);
         let mut machine = backing.machine(&self.mapped)?;
-        // Shared sample bells (`--profile` and/or `identical`/`fexc` promotion): allocate one bell per vCPU,
+        // Shared sample bells (`--profile` and/or promotion): allocate one bell per vCPU,
         // store its INTID into `cache::Control::bell_intid` before any vCPU runs, and initialize sampler if enabled.
-        let need_bells = self.sampler.is_some() || backing.debug.translation.promotion.needs_bells();
+        let need_bells = self.sampler.is_some() || backing.debug.translation.promotion;
         if need_bells {
             machine.bells()?;
             let bell_off = exec::cache::LOOKUP_OFFSET
@@ -1546,7 +1542,7 @@ impl Prepared {
                     .write_record(bell_off, u64::from(machine.bell_intid(v)));
             }
             if let Some(s) = &self.sampler {
-                s.set_promotion_bells(backing.debug.translation.promotion.needs_bells());
+                s.set_promotion_bells(backing.debug.translation.promotion);
                 s.begin(&backing.blocks(), |v| machine.bell_intid(v));
             }
         }
@@ -1684,7 +1680,7 @@ impl Prepared {
                 (log, end, fexc, state)
             });
             if self.backing.debug.run.counters
-                && (self.backing.debug.translation.multiblock
+                && (self.backing.debug.translation.promotion
                     || (compiler.region_compiles
                         | compiler.region_declined
                         | compiler.region_admission_failures)
@@ -1772,13 +1768,13 @@ impl Prepared {
                 }
             }
             let off = Off([&sampling, &sampler_done]);
-            // Shared sample bell thread (`--profile` or `identical`/`fexc` promotion), plus sample drain if `--profile`.
+            // Shared sample bell thread (`--profile` or promotion), plus sample drain if `--profile`.
             if let Some(s) = &self.sampler {
                 let (blocks, bell, done) = (backing.blocks(), machine.bell(), &sampler_done);
                 scope.spawn(move || s.ring(&blocks, bell, done));
                 let blocks = backing.blocks();
                 scope.spawn(move || s.drain_until(&blocks, done));
-            } else if backing.debug.translation.promotion.needs_bells() {
+            } else if backing.debug.translation.promotion {
                 let (blocks, bell, done) = (backing.blocks(), machine.bell(), &sampler_done);
                 let interval_us = backing.debug.translation.effective_promotion_interval_us();
                 scope.spawn(move || {

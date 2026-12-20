@@ -382,11 +382,6 @@ needs = { cores = 1, perf = true }
 argv = ["tests/system/run_stop.py", "--cpus", "2", "4", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 4, perf = true }
 
-[suite.cases."shared-stop-tier0-promo"]
-argv = ["tests/system/run_stop.py", "--cpus", "2", "--modes", "tail", "--programs", "pic-rep,probe-share,pic-two,pic-write,local-write", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, promotion = "fexc" } }
-needs = { cores = 2, perf = true }
-
 [suite.cases."shared-stop-r3-probe"]
 # D8: Region-3 crossing store tail return from region-3 shared probe into region-3 tail.
 argv = ["tests/system/run_stop.py", "--modes", "r3-probe", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
@@ -1016,143 +1011,71 @@ needs = { cores = 2, perf = true }
 # Directed Tier-0-only runtime tests (on vs off).
 [suite.cases."tier0-on"]
 argv = ["tests/system/run_tier0.py", "--mode", "on", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true } }
+launch = { debug.translation = { tier0 = true, promotion = false } }
 smoke = true
 
 [suite.cases."tier0-off"]
 argv = ["tests/system/run_tier0.py", "--mode", "off", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { debug.translation = { tier0 = false, promotion = false } }
 smoke = true
 
 [suite.cases."tier0-handoff"]
 argv = ["tests/system/run_tier0.py", "--mode", "handoff", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true } }
-
-[suite.cases."tier0-slot"]
-argv = ["tests/system/run_tier0.py", "--mode", "slot", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, promotion = "slot", check_block_at = true, check_links = true }, debug.run.counters = true }
-
-[suite.cases."tier0-forced-identical"]
-argv = ["tests/system/run_tier0.py", "--mode", "forced-identical", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, promotion = "identical", promotion_force_rip = 0x110040, check_block_at = true, check_links = true }, debug.run.counters = true }
-
-[suite.cases."tier0-forced-fexc"]
-argv = ["tests/system/run_tier0.py", "--mode", "forced-fexc", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, promotion = "fexc", promotion_force_rip = 0x110040, check_block_at = true, check_links = true }, debug.run.counters = true }
-
-[suite.cases."tier0-sampled-identical"]
-argv = ["tests/system/run_tier0.py", "--mode", "sampled-identical", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, promotion = "identical", promotion_threshold = 4, check_block_at = true, check_links = true }, debug.run.counters = true }
-needs = { perf = true }
-
-[suite.cases."tier0-sampled-fexc"]
-argv = ["tests/system/run_tier0.py", "--mode", "sampled-fexc", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, promotion = "fexc", promotion_threshold = 4, check_block_at = true, check_links = true }, debug.run.counters = true }
-needs = { perf = true }
-
-[suite.cases."tier0-iret-rf"]
-argv = ["tests/system/run_tier0.py", "--mode", "iret-rf", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, promotion = "fexc", check_block_at = true, check_links = true }, debug.run.counters = true }
-
-[suite.cases."tier0-iret-rf-perf"]
-argv = ["tests/system/run_tier0.py", "--mode", "iret-rf", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { engine = { runtime = "{runtime_profile}" }, debug.translation = { tier0 = true, promotion = "fexc", check_block_at = true, check_links = true }, debug.run.counters = true }
-
-[suite.cases."promotion-smp-pic"]
-argv = ["tests/system/run_promotion.py", "--case", "smp-pic", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, promotion = "fexc", promotion_threshold = 4, check_links = true }, debug.run.counters = true }
-needs = { cores = 2, perf = true }
-
-[suite.cases."promotion-smp-flush"]
-argv = ["tests/system/run_promotion.py", "--case", "smp-flush", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, promotion = "fexc", promotion_threshold = 2, check_links = true }, debug.store = { region_bytes = 262144, region_chunks = 4, l2_limit = 16, l2_window = 32 }, debug.run.counters = true }
-needs = { cores = 2, perf = true }
-
-[suite.cases."promotion-pic-stops"]
-argv = ["tests/system/run_promotion.py", "--case", "pic-stops", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, promotion = "fexc", promotion_threshold = 4, pic_test = "body", check_block_at = true, check_links = true }, debug.run.counters = true }
-needs = { perf = true }
-
-[suite.cases."promotion-private-exclude"]
-argv = ["tests/system/run_promotion.py", "--case", "private-exclude", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, promotion = "fexc", promotion_threshold = 1, check_links = true }, debug.run.counters = true }
-needs = { perf = true }
-
-[suite.cases."promotion-neg-budget"]
-argv = ["tests/system/run_promotion.py", "--case", "neg-budget", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, promotion = "fexc", promotion_budget_bytes = 64, promotion_force_rip = 0x110040, check_block_at = true, check_links = true }, debug.run.counters = true }
-
-[suite.cases."promotion-neg-limits"]
-argv = ["tests/system/run_promotion.py", "--case", "neg-limits", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, promotion = "fexc", promotion_force_rip = 0x110200, check_links = true }, debug.run.counters = true }
-needs = { cores = 2 }
-
-[suite.cases."promotion-l1-relink"]
-argv = ["tests/system/run_promotion.py", "--case", "l1-relink", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, promotion = "fexc", promotion_threshold = 4, check_block_at = true, check_links = true }, debug.run.counters = true }
-needs = { perf = true }
-
-[suite.cases."promotion-profile"]
-argv = ["tests/system/run_promotion.py", "--case", "profile-rt", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { engine = { runtime = "{runtime_profile}" }, debug.translation = { tier0 = true, promotion = "fexc", promotion_threshold = 4, check_links = true }, debug.run.counters = true }
-needs = { perf = true }
-
-[suite.cases."promotion-pcid-on"]
-argv = ["tests/system/run_promotion.py", "--case", "pcid-on", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { engine = { runtime = "{runtime_pcid}" }, debug.translation = { tier0 = true, promotion = "fexc", promotion_threshold = 4, check_links = true }, debug.run.counters = true }
-needs = { perf = true }
-
-[suite.cases."promotion-pcid-off"]
-argv = ["tests/system/run_promotion.py", "--case", "pcid-off", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { engine = { runtime = "{runtime_pcid}" }, debug.translation = { tier0 = true, promotion = "off", check_links = true }, debug.run.counters = true }
+launch = { debug.translation = { tier0 = true, promotion = false } }
 
 [suite.cases."promotion-hot-page-loop"]
 argv = ["tests/system/run_promotion.py", "--case", "hot-page-loop", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, promotion = "hot-page", promotion_interval_us = 2000, promotion_warm_threshold = 2, promotion_hot_threshold = 3, promotion_fallback_samples = 2, check_block_at = true, check_links = true }, debug.run.counters = true }
+launch = { debug.translation = { tier0 = true, promotion = true, promotion_interval_us = 2000, promotion_warm_threshold = 2, promotion_hot_threshold = 3, promotion_region_threshold = 4, promotion_fallback_samples = 2, check_block_at = true, check_links = true }, debug.run.counters = true }
 needs = { perf = true }
 
 [suite.cases."promotion-hot-page-smp-smc"]
 argv = ["tests/system/run_promotion.py", "--case", "hot-page-smp-smc", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, promotion = "hot-page", promotion_interval_us = 2000, promotion_warm_threshold = 2, promotion_hot_threshold = 3, promotion_fallback_samples = 1, check_links = true }, debug.run.counters = true }
+launch = { debug.translation = { tier0 = true, promotion = true, promotion_interval_us = 2000, promotion_warm_threshold = 2, promotion_hot_threshold = 3, promotion_region_threshold = 4, promotion_fallback_samples = 1, check_links = true }, debug.run.counters = true }
 needs = { cores = 2, perf = true }
 
 [suite.cases."promotion-hot-page-pic-forward"]
 argv = ["tests/system/run_promotion.py", "--case", "hot-page-pic-forward", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, promotion = "hot-page", promotion_interval_us = 2000, promotion_warm_threshold = 2, promotion_hot_threshold = 3, promotion_fallback_samples = 2, check_links = true }, debug.run.counters = true }
+launch = { debug.translation = { tier0 = true, promotion = true, promotion_interval_us = 2000, promotion_warm_threshold = 2, promotion_hot_threshold = 3, promotion_region_threshold = 4, promotion_fallback_samples = 2, check_links = true }, debug.run.counters = true }
 needs = { perf = true }
 
 [suite.cases."region-hot-page-qual"]
 argv = ["tests/system/run_promotion.py", "--case", "region-hot-page-qual", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, promotion = "hot-page", multiblock = true, promotion_interval_us = 2000, promotion_warm_threshold = 2, promotion_hot_threshold = 3, promotion_region_threshold = 4, promotion_fallback_samples = 2, check_block_at = true, check_links = true }, debug.run.counters = true }
+launch = { debug.translation = { tier0 = true, promotion = true, promotion_interval_us = 2000, promotion_warm_threshold = 2, promotion_hot_threshold = 3, promotion_region_threshold = 4, promotion_fallback_samples = 2, check_block_at = true, check_links = true }, debug.run.counters = true }
+needs = { perf = true }
+
+[suite.cases."region-fexc-promo"]
+argv = ["tests/system/run_promotion.py", "--case", "region-hot-page-qual", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+launch = { debug.translation = { tier0 = false, promotion = true, promotion_interval_us = 2000, promotion_region_threshold = 4, promotion_fallback_samples = 2, check_block_at = true, check_links = true }, debug.run.counters = true }
 needs = { perf = true }
 
 [suite.cases."region-loop-stop-fault"]
 argv = ["tests/system/run_promotion.py", "--case", "region-loop-stop-fault", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, promotion = "hot-page", multiblock = true, promotion_interval_us = 2000, promotion_warm_threshold = 2, promotion_hot_threshold = 3, promotion_region_threshold = 4, promotion_fallback_samples = 2, check_block_at = true, check_links = true }, debug.run.counters = true }
+launch = { debug.translation = { tier0 = true, promotion = true, promotion_interval_us = 2000, promotion_warm_threshold = 2, promotion_hot_threshold = 3, promotion_region_threshold = 4, promotion_fallback_samples = 2, check_block_at = true, check_links = true }, debug.run.counters = true }
 needs = { perf = true }
 
 [suite.cases."region-sse-avx"]
 argv = ["tests/system/run_promotion.py", "--case", "region-sse-avx", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, promotion = "hot-page", multiblock = true, promotion_interval_us = 2000, promotion_warm_threshold = 2, promotion_hot_threshold = 3, promotion_region_threshold = 4, promotion_fallback_samples = 2, check_links = true }, debug.run.counters = true }
+launch = { debug.translation = { tier0 = true, promotion = true, promotion_interval_us = 2000, promotion_warm_threshold = 2, promotion_hot_threshold = 3, promotion_region_threshold = 4, promotion_fallback_samples = 2, check_links = true }, debug.run.counters = true }
 needs = { perf = true }
 
 [suite.cases."region-rf-breakpoint"]
 argv = ["tests/system/run_promotion.py", "--case", "region-rf-breakpoint", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, promotion = "hot-page", multiblock = true, promotion_interval_us = 2000, promotion_warm_threshold = 2, promotion_hot_threshold = 3, promotion_region_threshold = 4, promotion_fallback_samples = 2, check_links = true }, debug.run.counters = true }
+launch = { debug.translation = { tier0 = true, promotion = true, promotion_interval_us = 2000, promotion_warm_threshold = 2, promotion_hot_threshold = 3, promotion_region_threshold = 4, promotion_fallback_samples = 2, check_links = true }, debug.run.counters = true }
 needs = { perf = true }
 
 [suite.cases."region-b1-exits-and-rmw"]
 argv = ["tests/system/run_promotion.py", "--case", "region-b1-exits-and-rmw", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, promotion = "hot-page", multiblock = true, promotion_interval_us = 2000, promotion_warm_threshold = 2, promotion_hot_threshold = 3, promotion_region_threshold = 4, promotion_fallback_samples = 2, check_block_at = true, check_links = true }, debug.run.counters = true }
+launch = { debug.translation = { tier0 = true, promotion = true, promotion_interval_us = 2000, promotion_warm_threshold = 2, promotion_hot_threshold = 3, promotion_region_threshold = 4, promotion_fallback_samples = 2, check_block_at = true, check_links = true }, debug.run.counters = true }
 needs = { perf = true }
 
 [suite.cases."region-b1-irred-and-split"]
 argv = ["tests/system/run_promotion.py", "--case", "region-b1-irred-and-split", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, promotion = "hot-page", multiblock = true, promotion_interval_us = 2000, promotion_warm_threshold = 2, promotion_hot_threshold = 3, promotion_region_threshold = 4, promotion_fallback_samples = 2, check_block_at = true, check_links = true }, debug.run.counters = true }
+launch = { debug.translation = { tier0 = true, promotion = true, promotion_interval_us = 2000, promotion_warm_threshold = 2, promotion_hot_threshold = 3, promotion_region_threshold = 4, promotion_fallback_samples = 2, check_block_at = true, check_links = true }, debug.run.counters = true }
 needs = { perf = true }
 
 [suite.cases."region-rf-sti-shadow"]
 argv = ["tests/system/run_promotion.py", "--case", "region-rf-sti-shadow", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation = { tier0 = true, promotion = "hot-page", multiblock = true, promotion_interval_us = 2000, promotion_warm_threshold = 2, promotion_hot_threshold = 3, promotion_region_threshold = 4, promotion_fallback_samples = 2, check_block_at = true, check_links = true }, debug.run.counters = true }
+launch = { debug.translation = { tier0 = true, promotion = true, promotion_interval_us = 2000, promotion_warm_threshold = 2, promotion_hot_threshold = 3, promotion_region_threshold = 4, promotion_fallback_samples = 2, check_block_at = true, check_links = true }, debug.run.counters = true }
 needs = { cores = 2, perf = true }
 
 # QEMU's answers for the K1 programs judged by a static expectation (tests/system/k1_expected.py; run_k1.py no longer

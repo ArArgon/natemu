@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
-"""Directed promotion hardening tests (SMP PIC aliasing & races, PIC stops, private exclusions,
-negative budget/limits, L1/indirect bypass + same-page relink, and ordinary/`profile`/`pcid-study`
-runtime compatibility).
+"""Directed Variant C hot-page and multiblock region promotion tests.
 
 Writes DIR/promotion.json and DIR/results.json; exit status 1 on any failure.
 """
@@ -16,7 +14,6 @@ sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT
 import programs as P, run_slice3_vm as s3, smp  # noqa: E402
 
 CODE = 0x110000
-FORCE_LOOP_RIP = 0x110040
 STACK_TOP = 0x121000
 SYNC_BASE = 0x280000
 
@@ -26,10 +23,6 @@ def _runtime(a):
     lf = LaunchFile.load(a.launch)
     rt = lf.get('engine.runtime')
     return host, pathlib.Path(rt) if rt else release_rt, lf
-
-
-def _xor_to(n):
-    return (n, 1, n + 1, 0)[n & 3]
 
 
 def _sum_from(start, end):
@@ -96,849 +89,6 @@ def _machine_desc(bodies, mem, cpus):
     return '\n'.join(lines) + '\n'
 
 
-def _run_smp_pic_alias(a, host, runtime):
-    """2 vCPUs promote shared PIC page via VA1/VA2, add VA3, verify local+guarded+resident entries."""
-    pic_pa = 0x2a0000
-    va1, va2, va3 = 0x1_0000_1000, 0x1_0000_2000, 0x1_0000_3000
-    caller_pa = 0x2b0000
-    va_caller = 0x1_0000_4000
-
-    pic_bytes = P.asm(f"""org {pic_pa:#x}
-    lea rax, [rel .pic_tag]
-    jmp .loop_entry
-    times 0x40 - ($ - $$) nop
-.pic_tag:
-    dq 0x123456789abcdef0
-.loop_entry:
-    inc r8
-    add r9, r8
-    test r8d, 0x3fff
-    jnz .loop_entry
-    jmp r14
-""")
-    caller_bytes = P.asm(f"""org {va_caller:#x}
-    inc r10
-    jmp {va3:#x}
-""")
-
-    bodies = [
-        {'addr': f'{pic_pa:#x}', 'code': pic_bytes.hex()},
-        {'addr': f'{caller_pa:#x}', 'code': caller_bytes.hex()},
-    ]
-    cpus = []
-    halt_rips = []
-    for i in range(2):
-        va_own = va1 if i == 0 else va2
-        code_va = P.SYS_CODE(i)
-        asm_text = (
-            '    rdtsc\n    shl rdx, 32\n    or rax, rdx\n    mov r15, rax\n'
-            '    mov r8, 0x3fff\n    xor r9, r9\n    xor r10d, r10d\n'
-            + _make_barrier(i, 2, 0)
-            + f'.p1_{i}:\n    lea r14, [rel .p1_ret_{i}]\n    mov rax, {va_own:#x}\n    jmp rax\n.p1_ret_{i}:\n'
-            '    mov r13, rax\n'
-            '    rdtsc\n    shl rdx, 32\n    or rax, rdx\n    sub rax, r15\n'
-            f'    cmp rax, 80000000\n    jb .p1_{i}\n'
-            + _make_barrier(i, 2, 0x80)
-        )
-        if i == 0:
-            asm_text += (
-                '    mov rax, 0xdeadbeef\n    cpuid\n'
-                f'    lea r14, [rel .va3_res_{i}]\n    mov rsi, {va3:#x}\n    jmp rsi\n.va3_res_{i}:\n'
-                '    mov r11, rax\n'
-                f'    lea r14, [rel .g1_{i}]\n    mov rax, {va_caller:#x}\n    jmp rax\n.g1_{i}:\n'
-                f'    lea r14, [rel .g2_{i}]\n    mov rax, {va_caller:#x}\n    jmp rax\n.g2_{i}:\n'
-                '    mov r12, rax\n'
-            )
-        else:
-            asm_text += (
-                f'    lea r14, [rel .p2_{i}]\n    mov rsi, {va2:#x}\n    jmp rsi\n.p2_{i}:\n'
-                '    mov r13, rax\n    mov r11, rax\n    mov r12, rax\n'
-            )
-        asm_text += '    cli\n    hlt\n'
-        code_bytes = P.asm(f'org {code_va:#x}\n' + asm_text)
-        bodies.append({'addr': f'{code_va:#x}', 'code': code_bytes.hex()})
-        c = P.cpu(i, code_va)
-        c['cpl'] = 0
-        c['rflags'] = '0x2'
-        c['cr3'] = P.SYS_T(i, 0)
-        cpus.append(c)
-        halt_rips.append(code_va + len(code_bytes))
-
-    overrides = {va1: pic_pa | P.LEAF, va2: pic_pa | P.LEAF, va3: pic_pa | P.LEAF, va_caller: caller_pa | P.LEAF}
-    mem = _sys_tables_all(2, {}, hi_overrides=overrides) + [dict(P.zero(SYNC_BASE, 0x1000), capture=False)]
-    rc, out, err = s3.driver(host, runtime, a.fexc, _machine_desc(bodies, mem, cpus), a.out / 'smp-pic-alias',
-                             ['--compile-deadline-ms', '30000'], timeout=60, shape=False, launch=a.launch)
-    problems = []
-    if rc != 0 or not out:
-        return [f'smp-pic-alias exit {rc}: {err.strip()[-500:]}']
-    cs = out['cpus']
-    installed, placed, detached, pic_shares, pic_instances, pic_ineligible = 0, 0, 0, 0, 0, 0
-    for i, c in enumerate(cs):
-        if c['stop'] != 'resident' or 'halted' not in c.get('reason', '') or smp.num(c['rip']) != halt_rips[i]:
-            problems.append(f"cpu {i} stopped {c['stop']} {c['reason']} at {c['rip']} (want halted at {halt_rips[i]:#x})")
-            continue
-        if c.get('links_check') != 'ok':
-            problems.append(f"cpu {i} links_check={c.get('links_check')}")
-        k1 = c['stats']['k1']
-        if k1.get('block_at_oracle_mismatches', 0) != 0:
-            problems.append(f"cpu {i} block_at mismatches: {k1.get('block_at_oracle_mismatches')}")
-        g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
-        n = g['r8']
-        want_r9 = _sum_from(0x4000, n)
-        if g['r9'] != want_r9:
-            problems.append(f"cpu {i} loop sum mismatch: r8={n:#x} r9={g['r9']:#x} want {want_r9:#x}")
-        if i == 0:
-            if g['r13'] != va1 + 0x40 or g['r11'] != va3 + 0x40 or g['r12'] != va3 + 0x40 or g['r10'] != 2:
-                problems.append(f"cpu 0 alias RIP-rel mismatch: r13={g['r13']:#x} r11={g['r11']:#x} r12={g['r12']:#x} r10={g['r10']}")
-        else:
-            if g['r13'] != va2 + 0x40:
-                problems.append(f"cpu 1 alias RIP-rel mismatch: r13={g['r13']:#x} want {va2 + 0x40:#x}")
-        promo = k1.get('promotion') or {}
-        pic = k1.get('pic') or []
-        pic_shares += pic[25] if len(pic) > 25 else 0
-        pic_instances += pic[26] if len(pic) > 26 else 0
-        installed += promo.get('installed', 0)
-        placed += promo.get('placed_detached', 0)
-        detached += promo.get('detached_samples', 0)
-        pic_ineligible += promo.get('pic_ineligible', 0)
-    if installed < 1 or placed < 1 or detached < 1 or pic_shares < 1 or pic_instances < 1 or pic_ineligible != 0:
-        promos = [c['stats']['k1'].get('promotion') for c in cs]
-        pics = [(c['stats']['k1'].get('pic') or [])[25:29] for c in cs]
-        problems.append(f'smp-pic-alias promo counts unexpected: installed={installed} placed={placed} detached={detached} shares={pic_shares} inst={pic_instances} inelig={pic_ineligible} promos={promos} pics={pics}')
-    if 'check_links ok' not in err:
-        problems.append('missing check_links ok on stderr')
-    return problems
-
-
-def _run_smp_pic_write_and_remap(a, host, runtime):
-    """Two-vCPU code write race through alias + private remap of one alias while peer survives."""
-    problems = []
-    # 1. Code write race through alias (`PHYS_W = 0x2a4000`, VA1=0x2a5000, VA2=0x2a6000)
-    phys_w, va1, va2 = 0x2a4000, 0x2a5000, 0x2a6000
-    w_bytes = P.asm(f"""org {phys_w:#x}
-    mov eax, 0x1111
-    inc r8
-    test r8d, 0xff
-    jnz {phys_w:#x}
-    jmp r14
-""")
-    bodies = [{'addr': f'{phys_w:#x}', 'code': w_bytes.hex()}]
-    cpus, end_rips = [], []
-    for i in range(2):
-        va_own = va1 if i == 0 else va2
-        code_va = P.SYS_CODE(i)
-        save = P.SYS_D(i) + P.SAVE
-        text = (
-            f'    mov rax, cr3\n    mov [{save:#x}], rax\n    mov rax, {P.SYS_T(i, 0):#x}\n    mov cr3, rax\n'
-            '    rdtsc\n    shl rdx, 32\n    or rax, rdx\n    mov r15, rax\n'
-            '    mov r8, 0xff\n'
-            + _make_barrier(i, 2, 0)
-            + f'.w1_{i}:\n    lea r14, [rel .w1_ret_{i}]\n    mov rax, {va_own:#x}\n    jmp rax\n.w1_ret_{i}:\n'
-            '    mov r12, rax\n    rdtsc\n    shl rdx, 32\n    or rax, rdx\n    sub rax, r15\n'
-            f'    cmp rax, 30000000\n    jb .w1_{i}\n'
-            + _make_barrier(i, 2, 0x80)
-        )
-        if i == 1:
-            text += f'    mov dword [{phys_w + 1:#x}], 0x2222\n'
-        text += (
-            _make_barrier(i, 2, 0x100)
-            + '    cpuid\n'
-            + f'    lea r14, [rel .w2_ret_{i}]\n    mov rax, {va_own:#x}\n    jmp rax\n.w2_ret_{i}:\n'
-            '    mov r13, rax\n'
-            f'    mov rax, [{save:#x}]\n    mov cr3, rax\n    cmp r11, r11\n'
-        )
-        cb = P.asm(f'org {code_va:#x}\n' + text)
-        bodies.append({'addr': f'{code_va:#x}', 'code': cb.hex()})
-        c = P.cpu(i, code_va)
-        c['cpl'], c['rflags'] = 0, '0x2'
-        cpus.append(c)
-        end_rips.append(code_va + len(cb))
-    mem = _sys_tables_all(2, {va1: phys_w | P.LEAF, va2: phys_w | P.LEAF}) + [
-        dict(P.zero(SYNC_BASE, 0x1000), capture=False),
-        dict(P.zero(P.SYS_D(0) + P.SAVE, 8), capture=False),
-        dict(P.zero(P.SYS_D(1) + P.SAVE, 8), capture=False),
-    ]
-    prog = {'system': True, 'ncpu': 2, 'bodies': bodies, 'cpus': cpus, 'memory': mem, 'params': {}}
-    rc, out, err = s3.driver(host, runtime, a.fexc, s3.smp_description(prog), a.out / 'smp-pic-write',
-                             ['--compile-deadline-ms', '30000'], timeout=60, shape=False, launch=a.launch)
-    if rc != 0 or not out:
-        problems.append(f'smp-pic-write exit {rc}: {err.strip()[-500:]}')
-    else:
-        inst = 0
-        for i, c in enumerate(out['cpus']):
-            if c['stop'] != 'reached' or smp.num(c['rip']) != end_rips[i]:
-                problems.append(f"write cpu {i} stopped {c['stop']} {c['reason']}")
-            else:
-                g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
-                if g['r12'] != 0x1111 or g['r13'] != 0x2222:
-                    problems.append(f"write cpu {i} before/after={g['r12']:#x}/{g['r13']:#x}, want 0x1111/0x2222")
-                inst += (c['stats']['k1'].get('promotion') or {}).get('installed', 0)
-            if c.get('links_check') != 'ok':
-                problems.append(f"write cpu {i} links_check={c.get('links_check')}")
-        if inst < 1:
-            problems.append(f'smp-pic-write expected installed >= 1, got {inst}')
-
-    # 2. Private remap of VA1 (`phys_a` 0x1111 -> `phys_b` 0x3333) while VA2 stays on `phys_a` (0x1111)
-    phys_a, phys_b = 0x2a4000, 0x2a7000
-    a_bytes = P.asm(f"""org {phys_a:#x}
-    mov eax, 0x1111
-    inc r8
-    test r8d, 0xff
-    jnz {phys_a:#x}
-    jmp r14
-""")
-    b_bytes = P.asm(f"""org {phys_b:#x}
-    mov eax, 0x3333
-    jmp r14
-""")
-    bodies = [{'addr': f'{phys_a:#x}', 'code': a_bytes.hex()}, {'addr': f'{phys_b:#x}', 'code': b_bytes.hex()}]
-    cpus, end_rips = [], []
-    for i in range(2):
-        va_own = va1 if i == 0 else va2
-        code_va = P.SYS_CODE(i)
-        save = P.SYS_D(i) + P.SAVE
-        text = (
-            f'    mov rax, cr3\n    mov [{save:#x}], rax\n    mov rax, {P.SYS_T(i, 0):#x}\n    mov cr3, rax\n'
-            '    rdtsc\n    shl rdx, 32\n    or rax, rdx\n    mov r15, rax\n'
-            '    mov r8, 0xff\n'
-            + _make_barrier(i, 2, 0)
-            + f'.rm1_{i}:\n    lea r14, [rel .rm1_ret_{i}]\n    mov rax, {va_own:#x}\n    jmp rax\n.rm1_ret_{i}:\n'
-            '    mov r12, rax\n    rdtsc\n    shl rdx, 32\n    or rax, rdx\n    sub rax, r15\n'
-            f'    cmp rax, 30000000\n    jb .rm1_{i}\n'
-            + _make_barrier(i, 2, 0x80)
-        )
-        if i == 0:
-            pte_va1 = P.sys_leaf(0, 0, va1)
-            text += (
-                f'    mov rax, {phys_b | P.LEAF:#x}\n    mov [{pte_va1:#x}], rax\n'
-                f'    mov rax, {va1:#x}\n    invlpg [rax]\n'
-            )
-        text += (
-            _make_barrier(i, 2, 0x100)
-            + f'    lea r14, [rel .rm2_ret_{i}]\n    mov rax, {va_own:#x}\n    jmp rax\n.rm2_ret_{i}:\n'
-            '    mov r13, rax\n'
-            f'    mov rax, [{save:#x}]\n    mov cr3, rax\n    cmp r11, r11\n'
-        )
-        cb = P.asm(f'org {code_va:#x}\n' + text)
-        bodies.append({'addr': f'{code_va:#x}', 'code': cb.hex()})
-        c = P.cpu(i, code_va)
-        c['cpl'], c['rflags'] = 0, '0x2'
-        cpus.append(c)
-        end_rips.append(code_va + len(cb))
-    mem = _sys_tables_all(2, {va1: phys_a | P.LEAF, va2: phys_a | P.LEAF}) + [
-        dict(P.zero(SYNC_BASE, 0x1000), capture=False),
-        dict(P.zero(P.SYS_D(0) + P.SAVE, 8), capture=False),
-        dict(P.zero(P.SYS_D(1) + P.SAVE, 8), capture=False),
-    ]
-    prog = {'system': True, 'ncpu': 2, 'bodies': bodies, 'cpus': cpus, 'memory': mem, 'params': {}}
-    rc, out, err = s3.driver(host, runtime, a.fexc, s3.smp_description(prog), a.out / 'smp-pic-remap',
-                             ['--compile-deadline-ms', '30000'], timeout=60, shape=False, launch=a.launch)
-    if rc != 0 or not out:
-        problems.append(f'smp-pic-remap exit {rc}: {err.strip()[-500:]}')
-    else:
-        inst = 0
-        for i, c in enumerate(out['cpus']):
-            if c['stop'] != 'reached' or smp.num(c['rip']) != end_rips[i]:
-                problems.append(f"remap cpu {i} stopped {c['stop']} {c['reason']}")
-            else:
-                g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
-                want_after = 0x3333 if i == 0 else 0x1111
-                if g['r12'] != 0x1111 or g['r13'] != want_after:
-                    problems.append(f"remap cpu {i} before/after={g['r12']:#x}/{g['r13']:#x}, want 0x1111/{want_after:#x}")
-                inst += (c['stats']['k1'].get('promotion') or {}).get('installed', 0)
-            if c.get('links_check') != 'ok':
-                problems.append(f"remap cpu {i} links_check={c.get('links_check')}")
-        if inst < 1:
-            problems.append(f'smp-pic-remap expected installed >= 1, got {inst}')
-    return problems
-
-
-def _run_smp_flush(a, host, runtime):
-    """2 vCPUs promote PIC code while exceeding small store L2/region limits to force flushes."""
-    phys = 0x2a0000
-    va1, va2 = 0x2a1000, 0x2a2000
-    pic_bytes = P.asm(f"""org {phys:#x}
-    inc r8
-    add r9, r8
-    test r8d, 0x3ff
-    jnz {phys:#x}
-    jmp r14
-""")
-    bodies = [{'addr': f'{phys:#x}', 'code': pic_bytes.hex()}]
-    # 24 small cold blocks in 0x2b0000..0x2b0600 to exceed l2_limit = 16 and trigger store flushes!
-    colds = [0x2b0000 + 0x40 * k for k in range(24)]
-    for k, ca in enumerate(colds):
-        bodies.append(P.body(ca, f'add r11, {k + 1}\njmp r14'))
-    cpus, end_rips = [], []
-    for i in range(2):
-        va_own = va1 if i == 0 else va2
-        code_va = P.SYS_CODE(i)
-        save = P.SYS_D(i) + P.SAVE
-        cold_seq = ''.join(f'    lea r14, [rel .cold_{i}_{k}]\n    jmp {ca:#x}\n.cold_{i}_{k}:\n' for k, ca in enumerate(colds))
-        text = (
-            f'    mov rax, cr3\n    mov [{save:#x}], rax\n    mov rax, {P.SYS_T(i, 0):#x}\n    mov cr3, rax\n'
-            '    rdtsc\n    shl rdx, 32\n    or rax, rdx\n    mov r15, rax\n'
-            '    mov r8, 0x3ff\n    xor r9, r9\n    xor r11, r11\n'
-            + _make_barrier(i, 2, 0)
-            + f'.fl_{i}:\n    lea r14, [rel .fl_ret_{i}]\n    mov rax, {va_own:#x}\n    jmp rax\n.fl_ret_{i}:\n'
-            '    rdtsc\n    shl rdx, 32\n    or rax, rdx\n    sub rax, r15\n'
-            f'    cmp rax, 30000000\n    jb .fl_{i}\n'
-            + cold_seq
-            + f'    lea r14, [rel .fl_post_{i}]\n    mov rax, {va_own:#x}\n    jmp rax\n.fl_post_{i}:\n'
-            + f'    mov rax, [{save:#x}]\n    mov cr3, rax\n    cmp r11, r11\n'
-        )
-        cb = P.asm(f'org {code_va:#x}\n' + text)
-        bodies.append({'addr': f'{code_va:#x}', 'code': cb.hex()})
-        c = P.cpu(i, code_va)
-        c['cpl'], c['rflags'] = 0, '0x2'
-        cpus.append(c)
-        end_rips.append(code_va + len(cb))
-    mem = _sys_tables_all(2, {va1: phys | P.LEAF, va2: phys | P.LEAF}) + [
-        dict(P.zero(SYNC_BASE, 0x1000), capture=False),
-        dict(P.zero(P.SYS_D(0) + P.SAVE, 8), capture=False),
-        dict(P.zero(P.SYS_D(1) + P.SAVE, 8), capture=False),
-    ]
-    prog = {'system': True, 'ncpu': 2, 'bodies': bodies, 'cpus': cpus, 'memory': mem, 'params': {}}
-    rc, out, err = s3.driver(host, runtime, a.fexc, s3.smp_description(prog), a.out / 'smp-flush',
-                             ['--compile-deadline-ms', '30000'], timeout=60, shape=False, launch=a.launch)
-    if rc != 0 or not out:
-        return [f'smp-flush exit {rc}: {err.strip()[-500:]}']
-    problems = []
-    flushes, store_flushes, installed = 0, 0, 0
-    for i, c in enumerate(out['cpus']):
-        if c['stop'] != 'reached' or smp.num(c['rip']) != end_rips[i]:
-            problems.append(f"flush cpu {i} stopped {c['stop']} {c['reason']} native={c.get('native')}")
-        else:
-            g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
-            want_r9 = _sum_from(0x400, g['r8'])
-            if g['r9'] != want_r9 or g['r11'] != 24 * 25 // 2:
-                problems.append(f"flush cpu {i} mismatch r9={g['r9']}/{want_r9} r11={g['r11']}")
-            k1 = c['stats']['k1']
-            flushes += k1.get('flushes', 0)
-            promo = k1.get('promotion') or {}
-            store_flushes += promo.get('store_flushes', 0)
-            installed += promo.get('installed', 0)
-        if c.get('links_check') != 'ok':
-            problems.append(f"flush cpu {i} links_check={c.get('links_check')}")
-    if flushes < 1 or store_flushes < 1 or installed < 1:
-        problems.append(f'smp-flush counts too low: flushes={flushes} store_flushes={store_flushes} installed={installed}')
-    return problems
-
-
-def _run_pic_stops(a, host, runtime):
-    """Stops on two non-reference PIC aliases (`pic_test = body`, post-NOP/slot, detached) via kicks."""
-    phys = 0x2a0000
-    va1, va2, va3 = 0x1_0000_1000, 0x1_0000_2000, 0x1_0000_3000
-    pic_full = P.asm(f"""org {phys:#x}
-    lea rax, [rel .pic_tag]
-    mov ecx, 0x200
-.lp:
-    inc r8
-    add r9, r8
-    dec ecx
-    jnz .lp
-    jmp r14
-    times 0x80 - ($ - $$) nop
-.pic_tag:
-    dq 0xfeedfacecafe0001
-""")
-    code_va = P.SYS_CODE(0)
-    text = (
-        '    rdtsc\n    shl rdx, 32\n    or rax, rdx\n    mov r15, rax\n'
-        '    mov r8, 0x3ff\n    xor r9, r9\n    xor ebp, ebp\n'
-        f'    lea r14, [rel .seed_ret]\n    mov rax, {va1:#x}\n    jmp rax\n.seed_ret:\n'
-        f'.ps:\n    lea r14, [rel .ps_ret]\n    xor ebp, 1\n    jz .odd\n'
-        f'    mov rax, {va2:#x}\n    jmp rax\n'
-        f'.odd:\n    lea rax, [rel .do_va3]\n    jmp rax\n'
-        f'.do_va3:\n    mov rax, {va3:#x}\n    jmp rax\n'
-        '.ps_ret:\n    test ebp, 1\n    jz .was_va3\n    mov r12, rax\n    jmp .chk\n'
-        '.was_va3:\n    mov r13, rax\n'
-        '.chk:\n    rdtsc\n    shl rdx, 32\n    or rax, rdx\n    sub rax, r15\n'
-        '    cmp rax, 60000000\n    jb .ps\n'
-        '    cli\n    hlt\n'
-    )
-    cb = P.asm(f'org {code_va:#x}\n' + text)
-    mem = _sys_tables_all(1, {}, hi_overrides={va1: phys | P.LEAF, va2: phys | P.LEAF, va3: phys | P.LEAF})
-    c0 = {**P.cpu(0, code_va), 'cpl': 0, 'rflags': '0x2', 'cr3': P.SYS_T(0, 0)}
-    desc = _machine_desc([{'addr': f'{phys:#x}', 'code': pic_full.hex()}, {'addr': f'{code_va:#x}', 'code': cb.hex()}], mem, [c0])
-    rc, out, err = s3.driver(host, runtime, a.fexc, desc, a.out / 'pic-stops',
-                             ['--compile-deadline-ms', '30000', '--kick-vcpu', '0', '--kicks', '128', '--kick-every-us', '100'],
-                             timeout=60, shape=False, launch=a.launch)
-    if rc != 0 or not out:
-        return [f'pic-stops exit {rc}: {err.strip()[-500:]}']
-    c = out['cpus'][0]
-    problems = []
-    if c['stop'] != 'resident' or 'halted' not in c.get('reason', '') or smp.num(c['rip']) != code_va + len(cb):
-        problems.append(f"pic-stops stopped {c['stop']} {c['reason']} at {c['rip']}")
-    else:
-        g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
-        if g['r12'] != va2 + 0x80 or g['r13'] != va3 + 0x80 or g['r9'] != _sum_from(0x400, g['r8']):
-            problems.append(f"pic-stops mismatch r12={g['r12']:#x} r13={g['r13']:#x} r9={g['r9']}")
-        k1 = c['stats']['k1']
-        pic = k1.get('pic') or []
-        promo = k1.get('promotion') or {}
-        if len(pic) <= 26 or pic[23] < 1 or pic[24] != 0 or pic[25] < 1 or pic[26] < 1:
-            problems.append(f"pic entry/svc/share={pic[21:29] if len(pic) > 28 else pic}, want pic[23] >= 1, pic[24] == 0, pic[25] >= 1, pic[26] >= 1")
-        if promo.get('installed', 0) < 1 or promo.get('detached_samples', 0) < 1:
-            problems.append(f"pic-stops expected installed >= 1 and detached_samples >= 1: {promo} pic={pic[21:29] if len(pic) > 28 else pic}")
-        if c.get('links_check') != 'ok' or k1.get('block_at_oracle_mismatches', 0) != 0:
-            problems.append(f"links_check={c.get('links_check')} mismatches={k1.get('block_at_oracle_mismatches')}")
-    return problems
-
-
-def _run_private_exclude(a, host, runtime):
-    """SMC (`STEP`) + non-Tier0 loop under promotion_threshold = 1 must produce nominated == 0."""
-    # `pushfq; pop rax` at entry and right after `mov byte` causes Tier-0 to decline cleanly (`fexc`
-    # non-slotted blocks), while `mov byte` mutates the loop body (`mov cl, 0` immediate -> `STEP` block).
-    # Run enough iterations (~200ms+) so promotion bells ring while executing `STEP`/`fexc` blocks.
-    p1 = 0x110000
-    smc_at = 0x112000
-    prefix = P.asm(f"""org {p1:#x}
-    pushfq
-    pop rax
-    mov rsp, {STACK_TOP:#x}
-    xor r8d, r8d
-    xor r9d, r9d
-    jmp {smc_at:#x}
-""")
-    assert p1 + len(prefix) <= smc_at
-    # Offsets from smc_at: `pushfq` (1) + `pop rax` (1) + `inc r8` (3) + `mov cl, 0` (2, imm at smc_at + 6)
-    smc_body = P.asm(f"""org {smc_at:#x}
-    pushfq
-    pop rax
-    inc r8
-    mov cl, 0
-    inc r9
-    mov byte [{smc_at + 6:#x}], r8b
-    pushfq
-    pop rax
-    cmp r9, 30000
-    jb {smc_at:#x}
-""")
-    full = prefix + b'\x90' * (smc_at - p1 - len(prefix)) + smc_body
-    lines = [
-        'identity',
-        f'body {p1:#x} {full.hex()}',
-        'region 0x112000 0x1000',
-        f'region {STACK_TOP - 0x1000:#x} 0x1000',
-        'cpu',
-        f'rip {p1:#x}',
-        'rflags 0x2',
-        'cpl 0',
-        'if 0',
-        'gpr ' + ' '.join(hex(STACK_TOP) if r == 'rsp' else '0x0' for r in P.REGS),
-    ]
-    end_rip = p1 + len(full)
-    rc, out, err = s3.driver(host, runtime, a.fexc, '\n'.join(lines) + '\n', a.out / 'private-exclude',
-                             ['--compile-deadline-ms', '30000'], timeout=60, shape=True, launch=a.launch)
-    if rc != 0 or not out:
-        return [f'private-exclude exit {rc}: {err.strip()[-500:]}']
-    c = out['cpus'][0]
-    problems = []
-    if c['stop'] != 'reached' or smp.num(c['rip']) != end_rip:
-        problems.append(f"private-exclude stopped {c['stop']} {c['reason']}")
-    else:
-        g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
-        if g['r8'] != 30000 or g['r9'] != 30000:
-            problems.append(f"smc count mismatch r8={g['r8']} r9={g['r9']}")
-        if c['stats'].get('steps', 0) < 1000:
-            problems.append(f"expected STEP executions >= 1000, got steps={c['stats'].get('steps')}")
-        promo = c['stats']['k1'].get('promotion') or {}
-        if promo.get('nominated', 0) != 0 or promo.get('installed', 0) != 0:
-            problems.append(f"private STEP/fexc loop nominated or installed promotion: {promo} tier0={c['stats']['k1'].get('tier0')} rips={c.get('block_rips')}")
-        if c.get('links_check') != 'ok':
-            problems.append(f"links_check={c.get('links_check')}")
-    return problems
-
-
-def _forced_loop_desc():
-    prefix = P.asm(f"""org {CODE:#x}
-    mov rsp, {STACK_TOP:#x}
-    rdtsc
-    shl rdx, 32
-    or rax, rdx
-    mov r13, rax
-    mov r8, 0xffff
-    xor r9, r9
-    xor r12d, r12d
-    jmp {FORCE_LOOP_RIP:#x}
-""")
-    cpuid_off = FORCE_LOOP_RIP - CODE - 2
-    assert len(prefix) <= cpuid_off
-    head = prefix + b'\x90' * (cpuid_off - len(prefix)) + b'\x0f\xa2'
-    loop_bytes = P.asm(f"""org {FORCE_LOOP_RIP:#x}
-.lt:
-    inc r8
-    add r9, r8
-    test r8d, 0xffff
-    jnz .lt
-    test r12d, r12d
-    jnz .ct
-    mov r12d, 1
-    jmp {FORCE_LOOP_RIP - 2:#x}
-.ct:
-    rdtsc
-    shl rdx, 32
-    or rax, rdx
-    sub rax, r13
-    cmp rax, 960000
-    jae .done
-    cmp r8, 200000000
-    jb .lt
-.done:
-""")
-    full = head + loop_bytes
-    end_rip = CODE + len(full)
-    lines = [
-        'identity',
-        f'body {CODE:#x} {full.hex()}',
-        f'region {STACK_TOP - 0x1000:#x} 0x1000',
-        'cpu',
-        f'rip {CODE:#x}',
-        'rflags 0x2',
-        'cpl 0',
-        'if 0',
-        'gpr ' + ' '.join(hex(STACK_TOP) if r == 'rsp' else '0x0' for r in P.REGS),
-    ]
-    return '\n'.join(lines) + '\n', end_rip
-
-
-def _run_neg_budget(a, host, runtime):
-    text, end_rip = _forced_loop_desc()
-    rc, out, err = s3.driver(host, runtime, a.fexc, text, a.out / 'neg-budget',
-                             ['--compile-deadline-ms', '30000'], timeout=60, shape=True, launch=a.launch)
-    if rc != 0 or not out:
-        return [f'neg-budget exit {rc}: {err.strip()[-500:]}']
-    c = out['cpus'][0]
-    problems = []
-    if c['stop'] != 'reached' or smp.num(c['rip']) != end_rip:
-        problems.append(f"neg-budget stopped {c['stop']} {c['reason']}")
-    else:
-        g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
-        if g['r9'] != _sum_from(0x10000, g['r8']):
-            problems.append(f"neg-budget checksum r8={g['r8']} r9={g['r9']}")
-        promo = c['stats']['k1'].get('promotion') or {}
-        if promo.get('budget_refused', 0) < 1 or promo.get('installed', 0) != 0:
-            problems.append(f'expected budget_refused >= 1 and installed == 0: {promo}')
-        if c.get('links_check') != 'ok':
-            problems.append(f"links_check={c.get('links_check')}")
-    return problems
-
-
-def _run_neg_limits(a, host, runtime):
-    """Peer stop_at (`0x110203`) inside forced block (`0x110200`) refuses wider replacement cleanly."""
-    # Shared identity space: vCPU 0 enters wait_body (`0x110180`, after find() publishes stop_at = 0x110203),
-    # sets `[SYNC_BASE] = 1`, and waits for vCPU 1's `[SYNC_BASE + 8] = 1` (with an rdtsc safety bound) before
-    # jumping to `0x110203`. vCPU 1 spins on `[SYNC_BASE] == 1` before running `0x110200` and taking its single
-    # `cpuid` exit (`0x1101fe`) into `service_promotion(0x110200)`, guaranteeing limit visibility.
-    limit_base = 0x110180
-    limit_end = 0x110203
-    loop_rip = 0x110200
-    cpuid_rip = loop_rip - 2
-    v1_code = 0x111000
-    v1_stack = STACK_TOP + 0x1000
-
-    wait_body = P.asm(f"""org {limit_base:#x}
-    mov dword [{SYNC_BASE:#x}], 1
-    rdtsc
-    shl rdx, 32
-    or rax, rdx
-    mov r13, rax
-.w:
-    cmp dword [{SYNC_BASE + 8:#x}], 1
-    je .exit
-    pause
-    rdtsc
-    shl rdx, 32
-    or rax, rdx
-    sub rax, r13
-    cmp rax, 240000000
-    jb .w
-.exit:
-    jmp {limit_end:#x}
-""")
-    assert len(wait_body) <= cpuid_rip - limit_base
-
-    v1_head = P.asm(f"""org {v1_code:#x}
-    mov rsp, {v1_stack:#x}
-    mov r8, 0xffff
-    xor r9, r9
-    xor r12d, r12d
-.wait_v0:
-    pause
-    cmp dword [{SYNC_BASE:#x}], 1
-    jb .wait_v0
-    rdtsc
-    shl rdx, 32
-    or rax, rdx
-    mov r13, rax
-    jmp {loop_rip:#x}
-""")
-    v1_finish = v1_code + len(v1_head)
-    v1_tail = P.asm(f"""org {v1_finish:#x}
-    mov dword [{SYNC_BASE + 8:#x}], 1
-""")
-    v1_body = v1_head + v1_tail
-    end1 = v1_code + len(v1_body)
-
-    loop_bytes = P.asm(f"""org {loop_rip:#x}
-.lt:
-    inc r8
-    add r9, r8
-    test r8d, 0xffff
-    jnz .lt
-    test r12d, r12d
-    jnz .ct
-    mov r12d, 1
-    jmp {cpuid_rip:#x}
-.ct:
-    rdtsc
-    shl rdx, 32
-    or rax, rdx
-    sub rax, r13
-    cmp rax, 960000
-    jae .done
-    cmp r8, 200000000
-    jb .lt
-.done:
-    jmp {v1_finish:#x}
-""")
-    assert loop_bytes[:3] == b'\x49\xff\xc0', f"expected `inc r8` (3 bytes) at {loop_rip:#x}, got {loop_bytes[:3].hex()}"
-    wait_full = wait_body + b'\x90' * (cpuid_rip - limit_base - len(wait_body)) + b'\x0f\xa2' + loop_bytes[:3]
-    assert len(wait_full) == limit_end - limit_base
-
-    gprs0 = ' '.join(hex(STACK_TOP) if r == 'rsp' else '0x0' for r in P.REGS)
-    gprs1 = ' '.join(hex(v1_stack) if r == 'rsp' else '0x0' for r in P.REGS)
-    text = '\n'.join([
-        'identity',
-        f'region {SYNC_BASE:#x} 0x1000',
-        f'region {STACK_TOP - 0x1000:#x} 0x2000',
-        f'body {limit_base:#x} {wait_full.hex()}',
-        f'body {limit_end:#x} {loop_bytes[3:].hex()}',
-        f'body {v1_code:#x} {v1_body.hex()}',
-        'cpu',
-        f'rip {limit_base:#x}',
-        'rflags 0x2',
-        'cpl 0',
-        'if 0',
-        f'gpr {gprs0}',
-        'cpu',
-        f'rip {v1_code:#x}',
-        'rflags 0x2',
-        'cpl 0',
-        'if 0',
-        f'gpr {gprs1}',
-    ]) + '\n'
-    rc, out, err = s3.driver(host, runtime, a.fexc, text, a.out / 'neg-limits',
-                             ['--compile-deadline-ms', '30000'], timeout=60, shape=False, launch=a.launch)
-    if rc != 0 or not out:
-        return [f'neg-limits exit {rc}: {err.strip()[-500:]}']
-    cs = out['cpus']
-    problems = []
-    if cs[0]['stop'] != 'reached' or smp.num(cs[0]['rip']) != limit_end:
-        problems.append(f"neg-limits cpu 0 stopped {cs[0]['stop']} {cs[0]['reason']} at {cs[0]['rip']} (want {limit_end:#x})")
-    c1 = cs[1]
-    if c1['stop'] != 'reached' or smp.num(c1['rip']) != end1:
-        problems.append(f"neg-limits cpu 1 stopped {c1['stop']} {c1['reason']} at {c1['rip']} (want {end1:#x})")
-    else:
-        g = {r: smp.num(c1['gpr'][idx]) for idx, r in enumerate(P.REGS)}
-        if g['r9'] != _sum_from(0x10000, g['r8']):
-            problems.append(f"neg-limits cpu 1 r9={g['r9']} r8={g['r8']}")
-        promo = c1['stats']['k1'].get('promotion') or {}
-        if promo.get('installed', 0) != 0 or promo.get('placement_excluded', 0) < 1:
-            problems.append(f'expected installed == 0 and placement_excluded >= 1: {promo}')
-        if c1.get('links_check') != 'ok' or cs[0].get('links_check') != 'ok':
-            problems.append(f"links_check=({cs[0].get('links_check')}, {c1.get('links_check')})")
-    return problems
-
-
-def _run_runtime_variant(a, host, runtime, lf):
-    """Verifies `profile` or `pcid-study` runtime builds execute promotion on/off cleanly."""
-    prefix = P.asm(f"""org {CODE:#x}
-    mov rsp, {STACK_TOP:#x}
-    rdtsc
-    shl rdx, 32
-    or rax, rdx
-    mov r13, rax
-    mov r8, 0xffff
-    xor r9, r9
-    jmp {FORCE_LOOP_RIP:#x}
-""")
-    assert len(prefix) <= FORCE_LOOP_RIP - CODE
-    head = prefix + b'\x90' * (FORCE_LOOP_RIP - CODE - len(prefix))
-    loop_bytes = P.asm(f"""org {FORCE_LOOP_RIP:#x}
-.lt:
-    inc r8
-    add r9, r8
-    test r8d, 0xffff
-    jnz .lt
-    cmp r8, 50000000
-    jb .lt
-    rdtsc
-    shl rdx, 32
-    or rax, rdx
-    sub rax, r13
-    cmp rax, 120000000
-    jae .done
-    cmp r8, 1000000000
-    jb .lt
-.done:
-""")
-    full = head + loop_bytes
-    end_rip = CODE + len(full)
-    lines = [
-        'identity',
-        f'body {CODE:#x} {full.hex()}',
-        f'region {STACK_TOP - 0x1000:#x} 0x1000',
-        'cpu',
-        f'rip {CODE:#x}',
-        'rflags 0x2',
-        'cpl 0',
-        'if 0',
-        'gpr ' + ' '.join(hex(STACK_TOP) if r == 'rsp' else '0x0' for r in P.REGS),
-    ]
-    rc, out, err = s3.driver(host, runtime, a.fexc, '\n'.join(lines) + '\n', a.out / f'rt-{a.case}',
-                             ['--compile-deadline-ms', '30000'], timeout=60, shape=True, launch=a.launch)
-    if rc != 0 or not out:
-        return [f'{a.case} exit {rc}: {err.strip()[-500:]}']
-    c = out['cpus'][0]
-    problems = []
-    if c['stop'] != 'reached' or smp.num(c['rip']) != end_rip:
-        problems.append(f"{a.case} stopped {c['stop']} {c['reason']}")
-    else:
-        g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
-        if g['r9'] != _sum_from(0x10000, g['r8']):
-            problems.append(f"{a.case} checksum r8={g['r8']} r9={g['r9']}")
-        promo = c['stats']['k1'].get('promotion') or {}
-        want_on = lf.get('debug.translation.promotion') in ('identical', 'fexc')
-        if want_on and (promo.get('installed', 0) < 1 or promo.get('detached_samples', 0) < 1):
-            problems.append(f'{a.case} expected installed >= 1 and detached_samples >= 1: {promo}')
-        if not want_on and promo:
-            problems.append(f'{a.case} expected empty promotion stats when off: {promo}')
-        if c.get('links_check') != 'ok':
-            problems.append(f"links_check={c.get('links_check')}")
-    return problems
-
-
-def _run_l1_relink(a, host, runtime):
-    """Indirect `call rbx`/`jmp rbx` L1 bypass + same-page `A_detached -> B_slotted` relink to `B_detached`."""
-    prog = P.asm(f"""org {CODE:#x}
-    mov rsp, {STACK_TOP:#x}
-    xor r8d, r8d
-    xor r9d, r9d
-    xor r10d, r10d
-    xor r11d, r11d
-    xor r12d, r12d
-
-    ; Seed B_slotted once before Phase 1 so A_detached links `A_detached -> B_slotted` first.
-    mov rbx, .loop_b
-    call rbx
-
-    ; Phase 1 (~80 ms): A runs 16384 iters per outer call while B runs 1 iter; A promotes first
-    ; (`A_detached`), executes via `call rbx` L1 bypass, and links `A_detached -> B_slotted`.
-    mov rbx, .loop_a
-    rdtsc
-    shl rdx, 32
-    or rax, rdx
-    mov r13, rax
-.p1:
-    call rbx
-    cmp r8, 5000000
-    jb .p1
-    rdtsc
-    shl rdx, 32
-    or rax, rdx
-    sub rax, r13
-    cmp rax, 80000000
-    jb .p1
-
-    ; Phase 2 (~80 ms): B runs 16384 iters per outer call; B promotes second (`B_detached`),
-    ; triggering `relink_promo_chunk_local` upgrading `A_detached -> B_detached`, plus `call rbx` L1 dispatch.
-    mov r12d, 0x3fff
-    mov rbx, .loop_b
-    rdtsc
-    shl rdx, 32
-    or rax, rdx
-    mov r13, rax
-.p2:
-    call rbx
-    cmp r10, 5000000
-    jb .p2
-    rdtsc
-    shl rdx, 32
-    or rax, rdx
-    sub rax, r13
-    cmp rax, 80000000
-    jb .p2
-
-    ; Phase 3: execute `A -> B` through the upgraded `A_detached -> B_detached` local link
-    ; via both `call rbx` and `jmp rbx` indirect dispatch.
-    mov r12d, 0xff
-    mov rbx, .loop_a
-    mov ecx, 16
-.p3:
-    call rbx
-    dec ecx
-    jnz .p3
-    lea rax, [rel .after_jmp]
-    push rax
-    jmp rbx
-.after_jmp:
-    jmp .done
-
-.loop_a:
-    inc r8
-    add r9, r8
-    test r8d, 0x3fff
-    jnz .loop_a
-.loop_b:
-    inc r10
-    add r11, r10
-    test r10d, r12d
-    jnz .loop_b
-    ret
-.done:
-""")
-    assert len(prog) <= 0x1000, f'expected single-page program, got {len(prog)} bytes'
-    end_rip = CODE + len(prog)
-    lines = [
-        'identity',
-        f'body {CODE:#x} {prog.hex()}',
-        f'region {STACK_TOP - 0x1000:#x} 0x1000',
-        'cpu',
-        f'rip {CODE:#x}',
-        'rflags 0x2',
-        'cpl 0',
-        'if 0',
-        'gpr ' + ' '.join(hex(STACK_TOP) if r == 'rsp' else '0x0' for r in P.REGS),
-    ]
-    rc, out, err = s3.driver(host, runtime, a.fexc, '\n'.join(lines) + '\n', a.out / 'l1-relink',
-                             ['--compile-deadline-ms', '30000'], timeout=60, shape=True, launch=a.launch)
-    if rc != 0 or not out:
-        return [f'l1-relink exit {rc}: {err.strip()[-500:]}']
-    c = out['cpus'][0]
-    problems = []
-    if c['stop'] != 'reached' or smp.num(c['rip']) != end_rip:
-        problems.append(f"l1-relink stopped {c['stop']} {c['reason']} at {c['rip']} (want {end_rip:#x})")
-        return problems
-    g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
-    if g['r8'] < 5_000_000 or (g['r8'] & 0x3fff) != 0 or g['r9'] != _sum_from(1, g['r8']):
-        problems.append(f"l1-relink loop A mismatch r8={g['r8']:#x} r9={g['r9']:#x} want {_sum_from(1, g['r8']):#x}")
-    if g['r10'] < 5_000_000 or (g['r10'] & 0xff) != 0 or g['r11'] != _sum_from(1, g['r10']):
-        problems.append(f"l1-relink loop B mismatch r10={g['r10']:#x} r11={g['r11']:#x} want {_sum_from(1, g['r10']):#x}")
-    if g['rcx'] != 0:
-        problems.append(f"l1-relink Phase 3 rcx={g['rcx']} (want 0)")
-    k1 = c['stats']['k1']
-    promo = k1.get('promotion') or {}
-    if promo.get('installed', 0) < 2 or promo.get('placed_detached', 0) < 2 or promo.get('detached_samples', 0) < 1:
-        problems.append(f"l1-relink expected installed >= 2, placed_detached >= 2, detached_samples >= 1: {promo}")
-    if k1.get('block_at_oracle_mismatches', 0) != 0:
-        problems.append(f"l1-relink block_at_oracle_mismatches={k1.get('block_at_oracle_mismatches')}")
-    if c.get('links_check') != 'ok' or 'check_links ok' not in err:
-        problems.append(f"l1-relink links_check={c.get('links_check')} stderr_ok={'check_links ok' in err}")
-    return problems
-
-
 def _run_hot_page_loop(a, host, runtime):
     """Tight Tier-0 loop on one 4 KiB page (never hitting find_from on its own) hits bounded fallback stop
     and promotes to fexc without detached blocks."""
@@ -995,8 +145,6 @@ def _run_hot_page_loop(a, host, runtime):
         problems.append(f"hot-page-loop expected fallback_stops >= 1 (bounded fallback stop): {promo}")
     if promo.get('turnover_attempts', 0) < 1 or promo.get('turnover_committed', 0) < 1:
         problems.append(f"hot-page-loop expected turnover_attempts >= 1 and turnover_committed >= 1: {promo}")
-    if promo.get('installed', 0) != 0 or promo.get('placed_detached', 0) != 0 or k1.get('detached_blocks', 0) != 0:
-        problems.append(f"hot-page-loop must emit zero detached/slotted blocks: promo={promo} detached={k1.get('detached_blocks')}")
     if c['stats'].get('compiles', 0) < 2:
         problems.append(f"hot-page-loop expected fexc compile of hot loop after turnover (compiles >= 2): stats={c['stats']}")
     if k1.get('block_at_oracle_mismatches', 0) != 0:
@@ -1099,7 +247,7 @@ def _run_hot_page_smp_smc(a, host, runtime):
     if rc != 0 or not out:
         return [f'hot-page-smp-smc exit {rc}: {err.strip()[-500:]}']
     problems = []
-    warm_total, committed_total, detached_total = 0, 0, 0
+    warm_total, committed_total = 0, 0
     for i, c in enumerate(out['cpus']):
         if c['stop'] != 'resident' or 'halted' not in c.get('reason', '') or smp.num(c['rip']) != halt_rips[i]:
             problems.append(f"cpu {i} stopped {c['stop']} {c['reason']} at {c['rip']} (want halted at {halt_rips[i]:#x})")
@@ -1115,11 +263,8 @@ def _run_hot_page_smp_smc(a, host, runtime):
         promo = k1.get('promotion') or {}
         warm_total += promo.get('warm_pages', 0)
         committed_total += promo.get('turnover_committed', 0)
-        detached_total += promo.get('placed_detached', 0) + promo.get('installed', 0) + k1.get('detached_blocks', 0)
     if warm_total < 1 or committed_total < 1:
         problems.append(f"hot-page-smp-smc expected warm_pages >= 1 and turnover_committed >= 1: warm={warm_total} committed={committed_total}")
-    if detached_total != 0:
-        problems.append(f"hot-page-smp-smc must emit zero detached/slotted blocks: detached_total={detached_total}")
     return problems
 
 
@@ -1376,8 +521,6 @@ def _run_hot_page_pic_forward(a, host, runtime):
     fn = uni.get('forward_none') or {}
     if promo.get('warm_pages', 0) < 2 or promo.get('turnover_committed', 0) < 2:
         problems.append(f"expected warm_pages >= 2 and turnover_committed >= 2: {promo}")
-    if promo.get('placed_detached', 0) != 0 or promo.get('installed', 0) != 0 or k1.get('detached_blocks', 0) != 0:
-        problems.append(f"expected zero detached blocks: promo={promo} detached={k1.get('detached_blocks')}")
     if uni.get('links_guarded_pic', 0) < 2:
         problems.append(f"expected links_guarded_pic >= 2: unified={uni}")
     if uni.get('guard_forwards', 0) < 1:
@@ -1430,10 +573,10 @@ def _parse_region_lines(err):
     return out
 
 
-def _run_region_hot_page_qual(a, host, runtime):
-    """Hot integer diamond-loop on one 4 KiB page under `promotion = hot-page`, `multiblock = true`:
-    verifies Tier-0 -> Warm -> single turnover -> REGION (zero double-turnover, zero re-turnover),
-    compiles >= 1 Variant C region, and produces exact checksum."""
+def _run_region_hot_page_qual(a, host, runtime, lf):
+    """Hot integer diamond-loop on one 4 KiB page under `promotion = true`:
+    verifies Tier-0 -> Warm -> single turnover -> REGION (or `fexc` -> single turnover -> REGION when `tier0 = false`),
+    zero double-turnover / re-turnover, compiles >= 2 Variant C regions, and produces exact checksum."""
     iters = 40_000_000
     prog = P.asm(f"""org {CODE:#x}
     mov rsp, {STACK_TOP:#x}
@@ -1500,11 +643,18 @@ def _run_region_hot_page_qual(a, host, runtime):
     stats = c['stats']
     k1 = stats['k1']
     promo = k1.get('promotion') or {}
-    tier0 = k1.get('tier0') or {}
-    if tier0.get('blocks_compiled', 0) < 1:
-        problems.append(f"expected tier0.blocks_compiled >= 1: {tier0}")
-    if promo.get('warm_pages', 0) < 1 or promo.get('fallback_stops', 0) < 1:
-        problems.append(f"expected warm_pages >= 1 and fallback_stops >= 1: {promo}")
+    tier0 = k1.get('tier0')
+    tier0_on = lf.get('debug.translation.tier0') is not False
+    if tier0_on:
+        if not tier0 or tier0.get('blocks_compiled', 0) < 1:
+            problems.append(f"expected tier0.blocks_compiled >= 1: {tier0}")
+        if promo.get('warm_pages', 0) < 1:
+            problems.append(f"expected warm_pages >= 1: {promo}")
+    else:
+        if tier0 is not None:
+            problems.append(f"expected tier0 omitted when debug.translation.tier0 = false, got {tier0}")
+    if promo.get('fallback_stops', 0) < 1:
+        problems.append(f"expected fallback_stops >= 1: {promo}")
     if promo.get('turnover_attempts', 0) != 1 or promo.get('turnover_committed', 0) != 1:
         problems.append(f"expected exactly 1 turnover (zero double-turnover / zero re-turnover): {promo}")
     if stats.get('region_compiles', 0) < 2 or stats.get('region_admission_failures', 0) != 0:
@@ -1514,8 +664,8 @@ def _run_region_hot_page_qual(a, host, runtime):
     reg_lines = _parse_region_lines(err)
     if not reg_lines or reg_lines[0]['compiles'] < 1 or reg_lines[0]['admission_failures'] != 0:
         problems.append(f"expected natemu-region stderr line with compiles >= 1: {reg_lines}")
-    if k1.get('detached_blocks', 0) != 0 or k1.get('block_at_oracle_mismatches', 0) != 0:
-        problems.append(f"detached={k1.get('detached_blocks')} oracle_mismatches={k1.get('block_at_oracle_mismatches')}")
+    if k1.get('block_at_oracle_mismatches', 0) != 0:
+        problems.append(f"oracle_mismatches={k1.get('block_at_oracle_mismatches')}")
     if c.get('links_check') != 'ok' or 'check_links ok' not in err:
         problems.append(f"links_check={c.get('links_check')} stderr_ok={'check_links ok' in err}")
     return problems
@@ -2688,9 +1838,7 @@ def main():
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
     ap.add_argument('--out', type=pathlib.Path, required=True)
     ap.add_argument('--launch', type=pathlib.Path, required=True)
-    ap.add_argument('--case', choices=('smp-pic', 'smp-flush', 'pic-stops', 'private-exclude',
-                                       'neg-budget', 'neg-limits', 'l1-relink', 'profile-rt', 'pcid-on', 'pcid-off',
-                                       'hot-page-loop', 'hot-page-smp-smc', 'hot-page-pic-forward',
+    ap.add_argument('--case', choices=('hot-page-loop', 'hot-page-smp-smc', 'hot-page-pic-forward',
                                        'region-hot-page-qual', 'region-loop-stop-fault',
                                        'region-sse-avx', 'region-rf-breakpoint',
                                        'region-b1-exits-and-rmw', 'region-b1-irred-and-split',
@@ -2698,28 +1846,14 @@ def main():
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
     host, runtime, lf = _runtime(a)
-    if a.case == 'smp-pic':
-        problems = _run_smp_pic_alias(a, host, runtime) + _run_smp_pic_write_and_remap(a, host, runtime)
-    elif a.case == 'smp-flush':
-        problems = _run_smp_flush(a, host, runtime)
-    elif a.case == 'pic-stops':
-        problems = _run_pic_stops(a, host, runtime)
-    elif a.case == 'private-exclude':
-        problems = _run_private_exclude(a, host, runtime)
-    elif a.case == 'neg-budget':
-        problems = _run_neg_budget(a, host, runtime)
-    elif a.case == 'neg-limits':
-        problems = _run_neg_limits(a, host, runtime)
-    elif a.case == 'l1-relink':
-        problems = _run_l1_relink(a, host, runtime)
-    elif a.case == 'hot-page-loop':
+    if a.case == 'hot-page-loop':
         problems = _run_hot_page_loop(a, host, runtime)
     elif a.case == 'hot-page-smp-smc':
         problems = _run_hot_page_smp_smc(a, host, runtime)
     elif a.case == 'hot-page-pic-forward':
         problems = _run_hot_page_pic_forward(a, host, runtime)
     elif a.case == 'region-hot-page-qual':
-        problems = _run_region_hot_page_qual(a, host, runtime)
+        problems = _run_region_hot_page_qual(a, host, runtime, lf)
     elif a.case == 'region-loop-stop-fault':
         problems = _run_region_loop_stop_fault(a, host, runtime)
     elif a.case == 'region-sse-avx':
@@ -2730,10 +1864,8 @@ def main():
         problems = _run_region_b1_exits_and_rmw(a, host, runtime)
     elif a.case == 'region-b1-irred-and-split':
         problems = _run_region_b1_irred_and_split(a, host, runtime)
-    elif a.case == 'region-rf-sti-shadow':
-        problems = _run_region_rf_sti_shadow(a, host, runtime)
     else:
-        problems = _run_runtime_variant(a, host, runtime, lf)
+        problems = _run_region_rf_sti_shadow(a, host, runtime)
     print(f"promotion-{a.case}: {'ok' if not problems else problems}", flush=True)
     report = [{'name': f'promotion-{a.case}', 'problems': problems}]
     failures = [f'promotion-{a.case}: {p}' for p in problems]

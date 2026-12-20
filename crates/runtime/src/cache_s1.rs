@@ -5,16 +5,11 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use natemu_abi::{
-    execution::{
-        ENTRY_OFFSET,
-        cache::{
-            BLOCK_DEAD, BLOCK_READY, BLOCK_UNREADY, BLOCK_UNSHAREABLE, BLOCK_UNUSED_FLAGS, Block,
-            DEAD, DETACHED, HotPagePending, HotPageQueue, INSTANCE, INTERPRETED, ORACLE_MAX,
-            PIC_LEAD, PromotionNomination, PromotionStats, RECORD_ALIGN, REGION, RELOCATABLE, STEP,
-            SYSTEM, SegFill, TAIL_FLAG, TIER0, TRANSLATION, WALK_GLOBAL, detached_slot_matches,
-            shares,
-            store::{CHUNK_MAX_RECORDS, GEN_ROLLED},
-        },
+    execution::cache::{
+        BLOCK_DEAD, BLOCK_READY, BLOCK_UNREADY, BLOCK_UNSHAREABLE, BLOCK_UNUSED_FLAGS, Block,
+        DEAD, HotPagePending, HotPageQueue, INSTANCE, INTERPRETED, PromotionStats, REGION,
+        RELOCATABLE, STEP, SYSTEM, TAIL_FLAG, TIER0, TRANSLATION, WALK_GLOBAL, shares,
+        store::GEN_ROLLED,
     },
     fkeys, pic,
     shared::{Probe, Published, Table},
@@ -224,17 +219,16 @@ pub fn link_facts_for(
         && (code.source_gpa[1] == u64::MAX || code.source_gpa[1] == source.source_gpa[1]);
     LinkFacts {
         source_pic,
-        target_absolute: target.flags & (INSTANCE | TRANSLATION | PIC | SYSTEM | STEP | DETACHED) == 0
+        target_absolute: target.flags & (INSTANCE | TRANSLATION | PIC | SYSTEM | STEP) == 0
             && target.code_size != 0
             && target.rip == to,
         local: local_pairs(target.rip, target.source_gpa, source.rip, source.source_gpa),
         pic_local: code.flags & (PIC | TRANSLATION) != 0
-            && code.flags & DETACHED == 0
             && code.code_size != 0
             && same_frames
             && to >> 12 == here >> 12,
-        target_guarded: code.flags & (GUARDED | PIC | DETACHED) == GUARDED,
-        target_pic_guarded: code.flags & (GUARDED | PIC | TAIL_FLAG | DETACHED) == GUARDED | PIC
+        target_guarded: code.flags & (GUARDED | PIC) == GUARDED,
+        target_pic_guarded: code.flags & (GUARDED | PIC | TAIL_FLAG) == GUARDED | PIC
             && code.code_size != 0
             && (code.rip ^ to) & 0xfff == 0,
         spec_ok: code.spec == 0 || code.spec == source.spec,
@@ -443,6 +437,7 @@ pub fn check_stub_in(
 
 /// Decodes an unconditional ARM64 `B` instruction (`word & 0xfc00_0000 == 0x1400_0000`) at
 /// code-area offset `at` into its target code-area offset, rejecting negative or overflowing offsets.
+#[cfg_attr(target_os = "none", allow(dead_code))]
 pub const fn decode_branch_target(at: u64, word: u32) -> Option<u64> {
     if word & 0xfc00_0000 != 0x1400_0000 {
         return None;
@@ -753,7 +748,7 @@ pub fn execute_match<'a>(
             return ExecuteStep::Other { remapped: false };
         }
         assert!(b.flags & BLOCK_UNUSED_FLAGS == 0);
-        if b.flags & (DEAD | TRANSLATION | STEP | TAIL_FLAG | INTERPRETED | DETACHED) != 0
+        if b.flags & (DEAD | TRANSLATION | STEP | TAIL_FLAG | INTERPRETED) != 0
             || b.rip != rip
             || b.context != context
             || b.source_gpa[0] != page0
@@ -790,7 +785,7 @@ pub fn execute_match<'a>(
         return ExecuteStep::Dead;
     }
     if st_after & BLOCK_READY == 0
-        || b.flags & (DEAD | TRANSLATION | STEP | TAIL_FLAG | INTERPRETED | DETACHED) != 0
+        || b.flags & (DEAD | TRANSLATION | STEP | TAIL_FLAG | INTERPRETED) != 0
     {
         return ExecuteStep::Other { remapped: false };
     }
@@ -826,7 +821,7 @@ pub fn template_match<'a>(
         if st & BLOCK_READY == 0 {
             return Probe::Other;
         }
-        if b.flags & (STEP | TAIL_FLAG | INTERPRETED | INSTANCE | SYSTEM | DETACHED) != 0
+        if b.flags & (STEP | TAIL_FLAG | INTERPRETED | INSTANCE | SYSTEM) != 0
             || (!allow_tier0 && b.flags & TIER0 != 0)
             || b.flags & (TRANSLATION | RELOCATABLE) == 0
         {
@@ -1114,7 +1109,7 @@ pub fn record_key(b: &Block) -> u64 {
 /// U7: a record [`template_match`] can give as an absolute template (relocatable, placed code that runs at its own
 /// address).
 pub fn is_template(b: &Block) -> bool {
-    b.flags & (TRANSLATION | STEP | TAIL_FLAG | INTERPRETED | INSTANCE | SYSTEM | DEAD | DETACHED | RELOCATABLE)
+    b.flags & (TRANSLATION | STEP | TAIL_FLAG | INTERPRETED | INSTANCE | SYSTEM | DEAD | RELOCATABLE)
         == RELOCATABLE
 }
 /// U7: what `cand` is to `new`'s slot under the frame's key: a live template of the same frames, context, page
@@ -1513,7 +1508,7 @@ pub fn remap_check_in<'a>(
     let page0 = gpa0 & !0xfff;
     let is_remapped = |b: &Block| {
         state_acquire(b) == BLOCK_READY
-            && b.flags & (DEAD | TRANSLATION | INTERPRETED | STEP | DETACHED) == 0
+            && b.flags & (DEAD | TRANSLATION | INTERPRETED | STEP) == 0
             && b.rip == rip
             && b.context == context
             && b.source_gpa[0] != page0
@@ -1813,7 +1808,7 @@ pub fn sys_l2_find_in<'a>(
             && key == rip
             && b.rip == rip
             && b.context == context
-            && b.flags & (DEAD | TRANSLATION | INTERPRETED | DETACHED) == 0
+            && b.flags & (DEAD | TRANSLATION | INTERPRETED) == 0
             && gens_live_in(gens, b, gen_wrapped)
         {
             return Some(b);
@@ -1912,595 +1907,9 @@ pub const fn peek_next_code_chunk(
     None
 }
 
-/// Refusal reason from [`preflight_detached_in`], keeping placement exclusion distinct from branch reach.
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DetachedRefuse {
-    PlacementExcluded,
-    OracleExhausted,
-    BudgetExhausted,
-    BranchOutOfReach,
-}
-
-/// Cursor snapshot and constraints for pure non-mutating detached placement preflight.
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DetachedPreflightInput {
-    pub code_chunk_owned: bool,
-    pub chunk_records_count: u32,
-    pub seg: SegFill,
-    pub store_code_used: u64,
-    pub store_code_end: u64,
-    pub store_rec_used: u64,
-    pub store_rec_end: u64,
-    pub owner_slot_at: u64,
-    pub code_size: u32,
-    pub rec_bytes: u64,
-    pub is_pic: bool,
-    pub check_block_at: bool,
-    pub oracle_ids_used: u32,
-    pub promo_bytes_used: u64,
-    pub promo_budget_bytes: u64,
-}
-
-/// Verified detached placement geometry produced by [`preflight_detached_in`].
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DetachedLayout {
-    pub start: u64,
-    pub code: u64,
-    pub code_end: u64,
-    pub rec_offset: u64,
-    pub rec_end: u64,
-    pub next_seg: SegFill,
-    pub branch_word: u32,
-    pub promo_bytes: u64,
-}
-
-/// Rounds `v` up to a power-of-two `align` without panicking on overflow.
-const fn align_up_pow2(v: u64, align: u64) -> Option<u64> {
-    let mask = align - 1;
-    match v.checked_add(mask) {
-        Some(n) => Some(n & !mask),
-        None => None,
-    }
-}
-
-/// Checks whether a detached entry (`code_size >= ENTRY_OFFSET + 4`, `start % 16 == 0`) placed at
-/// the next linear allocation (`min_entry`) in `[store_code_used, store_code_end)` can be reached
-/// by `b` from `owner_slot_at`.
-#[allow(dead_code)]
-pub const fn chunk_can_reach_slot(
-    owner_slot_at: u64,
-    store_code_used: u64,
-    store_code_end: u64,
-    is_pic: bool,
-) -> bool {
-    let lead = if is_pic { PIC_LEAD as u64 } else { 0 };
-    let min_span = lead + ENTRY_OFFSET as u64 + 4;
-    let Some(min_start) = align_up_pow2(store_code_used, 16) else {
-        return false;
-    };
-    let Some(max_end_base) = store_code_end.checked_sub(min_span) else {
-        return false;
-    };
-    let max_start = max_end_base & !15;
-    if min_start > max_start {
-        return false;
-    }
-    let entry_off = lead + ENTRY_OFFSET as u64;
-    let Some(min_entry) = min_start.checked_add(entry_off) else {
-        return false;
-    };
-    branch_in_reach(owner_slot_at, min_entry).is_some()
-}
-
-/// Cursor snapshot and constraints for pure pre-compile detached reach and placement preflight.
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DetachedPossibleInput {
-    pub code_chunk_owned: bool,
-    pub chunk_records_count: u32,
-    pub store_code_used: u64,
-    pub store_code_end: u64,
-    pub store_rec_used: u64,
-    pub store_rec_end: u64,
-    pub owner_slot_at: u64,
-    pub is_pic: bool,
-    pub check_block_at: bool,
-    pub oracle_ids_used: u32,
-    pub promo_bytes_used: u64,
-    pub promo_budget_bytes: u64,
-}
-
-const fn preflight_detached_record(
-    code_chunk_owned: bool,
-    chunk_records_count: u32,
-    store_rec_used: u64,
-    store_rec_end: u64,
-    rec_bytes: u64,
-    check_block_at: bool,
-    oracle_ids_used: u32,
-) -> Result<(u64, u64), DetachedRefuse> {
-    if check_block_at && oracle_ids_used as usize >= ORACLE_MAX {
-        return Err(DetachedRefuse::OracleExhausted);
-    }
-    if !code_chunk_owned || chunk_records_count as usize >= CHUNK_MAX_RECORDS || store_rec_end == 0 {
-        return Err(DetachedRefuse::PlacementExcluded);
-    }
-    let Some(rec_offset) = align_up_pow2(store_rec_used, RECORD_ALIGN) else {
-        return Err(DetachedRefuse::PlacementExcluded);
-    };
-    let Some(rec_sum) = rec_offset.checked_add(rec_bytes) else {
-        return Err(DetachedRefuse::PlacementExcluded);
-    };
-    let Some(rec_end) = align_up_pow2(rec_sum, RECORD_ALIGN) else {
-        return Err(DetachedRefuse::PlacementExcluded);
-    };
-    if rec_offset == 0 || rec_end > store_rec_end {
-        return Err(DetachedRefuse::PlacementExcluded);
-    }
-    Ok((rec_offset, rec_end))
-}
-
-/// Pre-compile detached placement and reach check strictly inside the installing vCPU's already-owned chunks.
-/// Never mutates any cursor or claims a new chunk.
-#[allow(dead_code)]
-pub const fn preflight_detached_possible(input: DetachedPossibleInput) -> Result<(), DetachedRefuse> {
-    let (_, rec_end) = match preflight_detached_record(
-        input.code_chunk_owned,
-        input.chunk_records_count,
-        input.store_rec_used,
-        input.store_rec_end,
-        core::mem::size_of::<Block>() as u64,
-        input.check_block_at,
-        input.oracle_ids_used,
-    ) {
-        Ok(v) => v,
-        Err(e) => return Err(e),
-    };
-    let lead = if input.is_pic { PIC_LEAD as u64 } else { 0 };
-    let min_total = ENTRY_OFFSET as u64 + 4 + lead;
-    let Some(min_start) = align_up_pow2(input.store_code_used, 16) else {
-        return Err(DetachedRefuse::PlacementExcluded);
-    };
-    let Some(min_code_end) = min_start.checked_add(min_total) else {
-        return Err(DetachedRefuse::PlacementExcluded);
-    };
-    if min_code_end > input.store_code_end {
-        return Err(DetachedRefuse::PlacementExcluded);
-    }
-    let min_promo_bytes = (min_code_end - input.store_code_used) + (rec_end - input.store_rec_used);
-    if input.promo_bytes_used >= input.promo_budget_bytes {
-        return Err(DetachedRefuse::BudgetExhausted);
-    }
-    match input.promo_bytes_used.checked_add(min_promo_bytes) {
-        Some(n) if n <= input.promo_budget_bytes => {}
-        _ => return Err(DetachedRefuse::BudgetExhausted),
-    }
-    if !chunk_can_reach_slot(
-        input.owner_slot_at,
-        input.store_code_used,
-        input.store_code_end,
-        input.is_pic,
-    ) {
-        return Err(DetachedRefuse::BranchOutOfReach);
-    }
-    Ok(())
-}
-
-/// Preflights detached code and record placement strictly inside the installing vCPU's already-owned chunks
-/// on copies of its cursors (`want = 0`, `hot_size = 0`, `lead = 0` abs or `PIC_LEAD` PIC).
-/// Never mutates any caller cursor or claims a new chunk.
-#[allow(dead_code)]
-pub fn preflight_detached_in(input: DetachedPreflightInput) -> Result<DetachedLayout, DetachedRefuse> {
-    let (rec_offset, rec_end) = preflight_detached_record(
-        input.code_chunk_owned,
-        input.chunk_records_count,
-        input.store_rec_used,
-        input.store_rec_end,
-        input.rec_bytes,
-        input.check_block_at,
-        input.oracle_ids_used,
-    )?;
-    if input.code_size == 0 || input.code_size % 4 != 0 {
-        return Err(DetachedRefuse::PlacementExcluded);
-    }
-    let lead = if input.is_pic { PIC_LEAD } else { 0 };
-    let total = u64::from(input.code_size) + u64::from(lead);
-    let mut seg = input.seg;
-    let mut code_used = input.store_code_used;
-    let Some((start, _)) = seg.reserve(&mut code_used, input.store_code_end, 0, total, 0) else {
-        return Err(DetachedRefuse::PlacementExcluded);
-    };
-    let code = start + u64::from(lead);
-    let code_end = start + total;
-    let promo_bytes = (code_end - input.store_code_used) + (rec_end - input.store_rec_used);
-    if input
-        .promo_bytes_used
-        .checked_add(promo_bytes)
-        .is_none_or(|n| n > input.promo_budget_bytes)
-    {
-        return Err(DetachedRefuse::BudgetExhausted);
-    }
-    let detached_entry = code + u64::from(ENTRY_OFFSET);
-    let Some(branch_word) = branch_in_reach(input.owner_slot_at, detached_entry) else {
-        return Err(DetachedRefuse::BranchOutOfReach);
-    };
-    Ok(DetachedLayout {
-        start,
-        code,
-        code_end,
-        rec_offset,
-        rec_end,
-        next_seg: seg,
-        branch_word,
-        promo_bytes,
-    })
-}
-
-/// Validates whether a `SLOTTED` record's `DETACHED` target preserves identity, context, lifetime, and ABI.
-#[allow(dead_code)]
-pub fn detached_target_matches(
-    owner: &Block,
-    dest: &Block,
-    branch_target_off: u64,
-    code_va: u64,
-    same_epoch: bool,
-) -> bool {
-    detached_slot_matches(owner, dest, branch_target_off, code_va, state_acquire(dest), same_epoch)
-}
-
-/// Transient exclusive lock value in `PromotionSample::packed` (`owner_id = 0`, `count = 0`,
-/// `PROMO_SAMPLE_NOMINATED` bit set). Disjoint from `0` (empty) and every valid `owner_id != 0` entry.
-#[allow(dead_code)]
-pub const PROMO_SAMPLE_LOCKED: u64 = natemu_abi::execution::cache::store::PROMO_SAMPLE_NOMINATED;
-
-enum SampleInc {
-    Done(bool),
-    Locked,
-    NotThisOwner,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn try_increment_sample_slot(
-    slot: &[AtomicU64; 2],
-    owner_id: u32,
-    epoch: u64,
-    rip: u64,
-    context: u64,
-    is_pic: bool,
-    can_nominate: bool,
-    threshold: u64,
-    nom_slot: &mut PromotionNomination,
-    stats: &mut PromotionStats,
-    get_store_epoch: &impl Fn() -> u64,
-) -> SampleInc {
-    use natemu_abi::execution::cache::store;
-    let epoch_atom = &slot[0];
-    let packed_atom = &slot[1];
-    let mut cur = packed_atom.load(Ordering::Acquire);
-    loop {
-        if cur == 0 {
-            return SampleInc::NotThisOwner;
-        }
-        if cur == PROMO_SAMPLE_LOCKED {
-            return SampleInc::Locked;
-        }
-        if epoch_atom.load(Ordering::Acquire) != epoch || get_store_epoch() != epoch {
-            return SampleInc::NotThisOwner;
-        }
-        let cur_owner = (cur & store::PROMO_SAMPLE_OWNER_MASK) as u32;
-        if cur_owner != owner_id {
-            return SampleInc::NotThisOwner;
-        }
-        if cur & store::PROMO_SAMPLE_NOMINATED != 0 {
-            return SampleInc::Done(false);
-        }
-        let cur_count = (cur & store::PROMO_SAMPLE_COUNT_MASK) >> store::PROMO_SAMPLE_COUNT_SHIFT;
-        let new_count = cur_count
-            .saturating_add(1)
-            .min(store::PROMO_SAMPLE_MAX_COUNT);
-        let nom = can_nominate && new_count >= threshold && nom_slot.valid == 0;
-        let mut next = u64::from(owner_id) | (new_count << store::PROMO_SAMPLE_COUNT_SHIFT);
-        if nom {
-            next |= store::PROMO_SAMPLE_NOMINATED;
-        }
-        if next == cur {
-            return SampleInc::Done(false);
-        }
-        match packed_atom.compare_exchange(cur, next, Ordering::SeqCst, Ordering::Acquire) {
-            Ok(_) => {
-                if nom {
-                    *nom_slot = PromotionNomination {
-                        valid: 1,
-                        store_epoch: epoch,
-                        rip,
-                        context,
-                        owner_id,
-                        is_pic: u32::from(is_pic),
-                    };
-                    stats.nominated += 1;
-                    return SampleInc::Done(true);
-                }
-                return SampleInc::Done(false);
-            }
-            Err(now) => cur = now,
-        }
-    }
-}
-
-/// Aggregates a sample hit for `(owner_id, epoch)` in `PromotionStore::samples` using 8-way bounded
-/// linear probing (`PROMO_SAMPLE_WAYS`) with priority reuse:
-/// 1) empty or stale-epoch slots,
-/// 2) retired incumbents (`is_retired`: dead or already patched),
-/// 3) cold un-nominated incumbents with `count <= 1`.
-/// Only latches `PROMO_SAMPLE_NOMINATED` when `can_nominate` is true and `nom_slot.valid == 0` so an
-/// out-of-reach vCPU or a pending nomination never locks out an in-reach peer vCPU or another hot block.
-#[allow(dead_code, clippy::too_many_arguments)]
-pub fn record_sample_nomination_in(
-    samples: &[[AtomicU64; 2]],
-    owner_id: u32,
-    epoch: u64,
-    rip: u64,
-    context: u64,
-    is_pic: bool,
-    can_nominate: bool,
-    threshold: u64,
-    nom_slot: &mut PromotionNomination,
-    stats: &mut PromotionStats,
-    get_store_epoch: &impl Fn() -> u64,
-    is_retired: &impl Fn(u32) -> bool,
-) -> bool {
-    use natemu_abi::execution::cache::store;
-    if owner_id == 0
-        || u64::from(owner_id) > store::PROMO_SAMPLE_OWNER_MASK
-        || epoch == 0
-        || samples.len() != store::PROMO_SAMPLES
-        || get_store_epoch() != epoch
-    {
-        return false;
-    }
-    let threshold = threshold.clamp(1, store::PROMO_SAMPLE_MAX_COUNT);
-    let base = store::promo_sample_slot(owner_id);
-    let mask = store::PROMO_SAMPLES - 1;
-
-    for _attempt in 0..4 {
-        let mut saw_locked = false;
-        // Pass 1: find an existing `(epoch, owner_id)` entry across the 8 ways and increment it.
-        for step in 0..store::PROMO_SAMPLE_WAYS {
-            let idx = (base + step) & mask;
-            match try_increment_sample_slot(
-                &samples[idx],
-                owner_id,
-                epoch,
-                rip,
-                context,
-                is_pic,
-                can_nominate,
-                threshold,
-                nom_slot,
-                stats,
-                get_store_epoch,
-            ) {
-                SampleInc::Done(triggered) => return triggered,
-                SampleInc::Locked => saw_locked = true,
-                SampleInc::NotThisOwner => {}
-            }
-        }
-
-        // Pass 2: select the highest-priority reusable slot among the 8 ways.
-        let mut pref1: Option<(usize, u64)> = None;
-        let mut pref2: Option<(usize, u64)> = None;
-        let mut pref3: Option<(usize, u64)> = None;
-
-        for step in 0..store::PROMO_SAMPLE_WAYS {
-            if get_store_epoch() != epoch {
-                return false;
-            }
-            let idx = (base + step) & mask;
-            let epoch_atom = &samples[idx][0];
-            let packed_atom = &samples[idx][1];
-            let cur = packed_atom.load(Ordering::Acquire);
-            if cur == PROMO_SAMPLE_LOCKED {
-                saw_locked = true;
-                continue;
-            }
-            let cur_epoch = epoch_atom.load(Ordering::Acquire);
-            if cur == 0 || cur_epoch != epoch {
-                if pref1.is_none() {
-                    pref1 = Some((idx, cur));
-                }
-                continue;
-            }
-            let cur_owner = (cur & store::PROMO_SAMPLE_OWNER_MASK) as u32;
-            if cur_owner == owner_id {
-                match try_increment_sample_slot(
-                    &samples[idx],
-                    owner_id,
-                    epoch,
-                    rip,
-                    context,
-                    is_pic,
-                    can_nominate,
-                    threshold,
-                    nom_slot,
-                    stats,
-                    get_store_epoch,
-                ) {
-                    SampleInc::Done(triggered) => return triggered,
-                    SampleInc::Locked | SampleInc::NotThisOwner => {
-                        saw_locked = true;
-                        continue;
-                    }
-                }
-            }
-            if pref2.is_none() && is_retired(cur_owner) {
-                pref2 = Some((idx, cur));
-            } else if pref3.is_none() {
-                let already_nominated = cur & store::PROMO_SAMPLE_NOMINATED != 0;
-                let cur_count =
-                    (cur & store::PROMO_SAMPLE_COUNT_MASK) >> store::PROMO_SAMPLE_COUNT_SHIFT;
-                if !already_nominated && cur_count <= 1 {
-                    pref3 = Some((idx, cur));
-                }
-            }
-        }
-
-        // Never insert into an alternate way while another way in this bucket is locked, as the
-        // locker may be publishing this same `(owner_id, epoch)`.
-        if saw_locked {
-            core::hint::spin_loop();
-            continue;
-        }
-
-        let nom = can_nominate && 1 >= threshold && nom_slot.valid == 0;
-        let mut new_packed = u64::from(owner_id) | (1u64 << store::PROMO_SAMPLE_COUNT_SHIFT);
-        if nom {
-            new_packed |= store::PROMO_SAMPLE_NOMINATED;
-        }
-
-        if let Some((idx, cur)) = pref1 {
-            let epoch_atom = &samples[idx][0];
-            let packed_atom = &samples[idx][1];
-            if packed_atom
-                .compare_exchange(cur, PROMO_SAMPLE_LOCKED, Ordering::SeqCst, Ordering::Acquire)
-                .is_ok()
-            {
-                if get_store_epoch() != epoch {
-                    epoch_atom.store(0, Ordering::SeqCst);
-                    packed_atom.store(0, Ordering::SeqCst);
-                    return false;
-                }
-                epoch_atom.store(epoch, Ordering::SeqCst);
-                packed_atom.store(new_packed, Ordering::SeqCst);
-                stats.distinct_owners += 1;
-                if nom {
-                    *nom_slot = PromotionNomination {
-                        valid: 1,
-                        store_epoch: epoch,
-                        rip,
-                        context,
-                        owner_id,
-                        is_pic: u32::from(is_pic),
-                    };
-                    stats.nominated += 1;
-                    return true;
-                }
-                return false;
-            }
-            core::hint::spin_loop();
-            continue;
-        }
-
-        if let Some((idx, cur)) = pref2.or(pref3) {
-            let epoch_atom = &samples[idx][0];
-            let packed_atom = &samples[idx][1];
-            if epoch_atom.load(Ordering::Acquire) == epoch
-                && get_store_epoch() == epoch
-                && packed_atom
-                    .compare_exchange(cur, new_packed, Ordering::SeqCst, Ordering::Acquire)
-                    .is_ok()
-            {
-                stats.distinct_owners += 1;
-                if nom {
-                    *nom_slot = PromotionNomination {
-                        valid: 1,
-                        store_epoch: epoch,
-                        rip,
-                        context,
-                        owner_id,
-                        is_pic: u32::from(is_pic),
-                    };
-                    stats.nominated += 1;
-                    return true;
-                }
-                return false;
-            }
-            core::hint::spin_loop();
-            continue;
-        }
-
-        return false;
-    }
-    false
-}
-
-/// Clears or resets `(owner_id, epoch)` across the 8 sample ways:
-/// - `free_slot == true`: atomically frees the bucket (`epoch = 0, packed = 0`) after successful slot install.
-/// - `free_slot == false`: clears `PROMO_SAMPLE_NOMINATED` and resets count to `0` after a transient decline
-///   so the owner can re-nominate after another `threshold` samples.
-#[allow(dead_code)]
-pub fn clear_sample_nomination_in(
-    samples: &[[AtomicU64; 2]],
-    owner_id: u32,
-    epoch: u64,
-    free_slot: bool,
-    get_store_epoch: &impl Fn() -> u64,
-) {
-    use natemu_abi::execution::cache::store;
-    if owner_id == 0
-        || u64::from(owner_id) > store::PROMO_SAMPLE_OWNER_MASK
-        || epoch == 0
-        || samples.len() != store::PROMO_SAMPLES
-        || get_store_epoch() != epoch
-    {
-        return;
-    }
-    let base = store::promo_sample_slot(owner_id);
-    let mask = store::PROMO_SAMPLES - 1;
-    for step in 0..store::PROMO_SAMPLE_WAYS {
-        let idx = (base + step) & mask;
-        let epoch_atom = &samples[idx][0];
-        let packed_atom = &samples[idx][1];
-        let mut cur = packed_atom.load(Ordering::Acquire);
-        loop {
-            if cur == 0 || cur == PROMO_SAMPLE_LOCKED {
-                break;
-            }
-            if epoch_atom.load(Ordering::Acquire) != epoch || get_store_epoch() != epoch {
-                break;
-            }
-            let cur_owner = (cur & store::PROMO_SAMPLE_OWNER_MASK) as u32;
-            if cur_owner != owner_id {
-                break;
-            }
-            if free_slot {
-                match packed_atom.compare_exchange(
-                    cur,
-                    PROMO_SAMPLE_LOCKED,
-                    Ordering::SeqCst,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => {
-                        epoch_atom.store(0, Ordering::Release);
-                        packed_atom.store(0, Ordering::Release);
-                        break;
-                    }
-                    Err(now) => cur = now,
-                }
-            } else {
-                let next = u64::from(owner_id);
-                if cur == next {
-                    break;
-                }
-                match packed_atom.compare_exchange(
-                    cur,
-                    next,
-                    Ordering::SeqCst,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => break,
-                    Err(now) => cur = now,
-                }
-            }
-        }
-    }
-}
-
 /// Entry classification for `entered_rip` and `doorbell`: recognizes `AND_PAGE`/`STORE_BASE`
-/// prologue entries on all `PIC` blocks (including `DETACHED | PIC`), while keeping `entry + 4`
-/// strictly on `SLOTTED` public records (`!DETACHED`), regardless of whether the slot holds `NOP` or `B`.
+/// prologue entries on `PIC` blocks and `entry` on all blocks.
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EntryClass {
     pub rip: u64,
@@ -2510,6 +1919,7 @@ pub struct EntryClass {
     pub entry_end: u64,
 }
 
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
 #[inline(always)]
 pub fn classify_entry_in(
     b: &Block,
@@ -2521,11 +1931,10 @@ pub fn classify_entry_in(
     running_rip: u64,
     in_stub: bool,
 ) -> Option<EntryClass> {
-    use natemu_abi::execution::cache::{DETACHED, PIC, SLOTTED};
+    use natemu_abi::execution::cache::PIC;
     let pic_entry = b.flags & PIC != 0;
-    let slotted_public = b.flags & (SLOTTED | DETACHED) == SLOTTED;
     let entry_start = if pic_entry { full } else { entry };
-    let entry_end = if slotted_public { entry + 4 } else { entry };
+    let entry_end = entry;
     if in_stub {
         let rip = if pic_entry { x0 } else { b.rip };
         return Some(EntryClass { rip, pic_word: None, in_guard: true, entry_start, entry_end });
@@ -2548,7 +1957,7 @@ pub fn classify_entry_in(
             entry_end,
         });
     }
-    if elr == entry || (slotted_public && elr == entry + 4) {
+    if elr == entry {
         let rip = if pic_entry { running_rip } else { b.rip };
         let pic_word = pic_entry.then_some(2);
         return Some(EntryClass { rip, pic_word, in_guard: false, entry_start, entry_end });
@@ -2556,178 +1965,13 @@ pub fn classify_entry_in(
     None
 }
 
-/// Checks whether `owner` is a live, ready, unpatched `SLOTTED | TIER0` record eligible for promotion.
-#[inline(always)]
-pub fn eligible_slotted_owner_in(
-    owner: &Block,
-    owner_id: Option<u32>,
-    gens_live: bool,
-    slot_word: u32,
-) -> Option<u32> {
-    use natemu_abi::execution::{NOP, cache::{PIC, SLOTTED, STI_FIRST, TIER0}, context_bits32};
-    let _ = PIC;
-    let id = owner_id?;
-    if owner.flags & DEAD != 0
-        || state_acquire(owner) & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
-        || !gens_live
-        || owner.flags
-            & (SLOTTED | TIER0 | DETACHED | INSTANCE | SYSTEM | STEP | TAIL_FLAG | STI_FIRST | INTERPRETED)
-            != SLOTTED | TIER0
-        || owner.hot_size != 0
-        || owner.spec != 0
-        || owner.source_gpa[0] == u64::MAX
-        || owner.source_gpa[1] != u64::MAX
-        || context_bits32(owner.context)
-        || owner.code_size < ENTRY_OFFSET + 4
-        || owner.guest_bytes == 0
-        || owner.rip >> 12 != owner.rip.wrapping_add(u64::from(owner.guest_bytes) - 1) >> 12
-        || slot_word != NOP
-    {
-        return None;
-    }
-    Some(id)
-}
-
-/// Outcome of checking whether a sample bell at `elr` may nominate an owner for promotion.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NominationGate {
-    Eligible { owner_id: u32, rip: u64, context: u64, is_pic: bool },
-    DetachedHit,
-    Excluded,
-}
-
-/// Evaluates all private/guard/prologue/detached sample gating rules for one sample bell tick.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-pub fn nomination_gate_in(
-    promotion: u64,
-    is_dispatch_pc: bool,
-    is_probe_pc: bool,
-    b: Option<&Block>,
-    owner_id: Option<u32>,
-    elr: u64,
-    block_entry: u64,
-    running_rip: u64,
-    gens_live: bool,
-    slot_word: u32,
-) -> NominationGate {
-    use natemu_abi::execution::cache::{PIC, store::{PROMOTION_FEXC, PROMOTION_IDENTICAL}};
-    if !matches!(promotion, PROMOTION_IDENTICAL | PROMOTION_FEXC) || is_dispatch_pc || is_probe_pc {
-        return NominationGate::Excluded;
-    }
-    let Some(b) = b else {
-        return NominationGate::Excluded;
-    };
-    if b.flags & (STEP | TAIL_FLAG) != 0 {
-        return NominationGate::Excluded;
-    }
-    let Some(oid) = owner_id else {
-        return NominationGate::Excluded;
-    };
-    if elr < block_entry {
-        return NominationGate::Excluded;
-    }
-    if b.flags & DETACHED != 0 {
-        return NominationGate::DetachedHit;
-    }
-    if eligible_slotted_owner_in(b, Some(oid), gens_live, slot_word) != Some(oid) {
-        return NominationGate::Excluded;
-    }
-    let is_pic = b.flags & PIC != 0;
-    let rip = if is_pic { running_rip } else { b.rip };
-    if rip >> 12 != rip.wrapping_add(u64::from(b.guest_bytes) - 1) >> 12
-        || (is_pic && ((rip ^ b.rip) & ((1 << 63) | 0xfff)) != 0)
-    {
-        return NominationGate::Excluded;
-    }
-    NominationGate::Eligible { owner_id: oid, rip, context: b.context, is_pic }
-}
-
-/// Outcome of attempting to commit a detached promotion slot branch (`try_commit_promotion`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PromoCommit {
-    Installed,
-    Deferred,
-    Race,
-    Abandon,
-    Flushed,
-}
-
-#[inline(always)]
-pub fn claim_promotion_in(claims: &[AtomicU64], claim_seq: &AtomicU64, owner_id: u32) -> Option<u64> {
-    use natemu_abi::execution::cache::store;
-    let slot = store::promo_claim_slot(owner_id);
-    if slot >= claims.len() {
-        return None;
-    }
-    let seq = claim_seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-    let token = store::promo_claim_token(seq, owner_id);
-    claims[slot]
-        .compare_exchange(0, token, Ordering::SeqCst, Ordering::SeqCst)
-        .ok()
-        .map(|_| token)
-}
-
-#[inline(always)]
-pub fn release_promotion_in(claims: &[AtomicU64], token: u64, current_epoch: u64, expected_epoch: u64) {
-    use natemu_abi::execution::cache::store;
-    if token == 0 || current_epoch != expected_epoch {
-        return;
-    }
-    let owner_id = (token & ((1u64 << natemu_abi::shared::RECORD_BITS) - 1)) as u32;
-    let slot = store::promo_claim_slot(owner_id);
-    if slot < claims.len() {
-        let _ = claims[slot].compare_exchange(token, 0, Ordering::SeqCst, Ordering::SeqCst);
-    }
-}
-
-#[inline(always)]
-pub fn promotion_claim_matches_in(
-    claims: &[AtomicU64],
-    owner_id: u32,
-    token: u64,
-    current_epoch: u64,
-    expected_epoch: u64,
-) -> bool {
-    use natemu_abi::execution::cache::store;
-    if token == 0 || current_epoch != expected_epoch {
-        return false;
-    }
-    let slot = store::promo_claim_slot(owner_id);
-    slot < claims.len() && claims[slot].load(Ordering::SeqCst) == token
-}
-
-#[inline(always)]
-pub fn try_reserve_promotion_budget_in(counter: &AtomicU64, budget: u64, bytes: u64) -> bool {
-    let mut cur = counter.load(Ordering::SeqCst);
-    loop {
-        let Some(next) = cur.checked_add(bytes).filter(|&n| n <= budget) else {
-            return false;
-        };
-        match counter.compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => return true,
-            Err(now) => cur = now,
-        }
-    }
-}
-
-/// Resets shared promotion store accounting and tables while all vCPUs are stopped on reclamation.
+/// Resets shared hot-page promotion tables while all vCPUs are stopped on reclamation.
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
 #[inline(always)]
 pub fn reclaim_promo_store_in(
-    bytes: &AtomicU64,
-    claims: &[AtomicU64],
-    samples: &[[AtomicU64; 2]],
     hot_page_set_locks: &[AtomicU64],
     hot_pages: &[[AtomicU64; 4]],
 ) {
-    bytes.store(0, Ordering::Relaxed);
-    for slot in claims {
-        slot.store(0, Ordering::Relaxed);
-    }
-    for s in samples {
-        s[0].store(0, Ordering::Relaxed);
-        s[1].store(0, Ordering::Relaxed);
-    }
     for lock in hot_page_set_locks {
         lock.store(0, Ordering::Relaxed);
     }
@@ -2739,28 +1983,23 @@ pub fn reclaim_promo_store_in(
     }
 }
 
-/// Dedicated Stage 1 / Stage 2 hot-page sampling gate (decoupled from `SLOTTED` / `nomination_gate_in`).
-/// - Always accepts any live, ready `TIER0` block with `STEP | TAIL_FLAG | SYSTEM | INTERPRETED == 0`
-///   (returning `is_tier0 = true`).
-/// - When `multiblock == MULTIBLOCK_ON`, also accepts live, ready 64-bit non-`TIER0`, non-`REGION`,
-///   non-`DETACHED` `fexc` blocks with `STEP | TAIL_FLAG | SYSTEM | INTERPRETED == 0` (returning `is_tier0 = false`)
-///   so pure-FP/SIMD pages and mixed Tier-0/`fexc` pages qualify for Variant C regions.
+/// Variant C hot-page sampling gate:
+/// - Accepts any live, ready `TIER0` block with `STEP | TAIL_FLAG | SYSTEM | INTERPRETED == 0` (`is_tier0 = true`).
+/// - Accepts any live, ready 64-bit non-`TIER0`, non-`REGION` `fexc` block with
+///   `STEP | TAIL_FLAG | SYSTEM | INTERPRETED == 0` (`is_tier0 = false`) so pure-FP/SIMD pages, mixed pages,
+///   and `tier0 = false` launches qualify for Variant C regions.
 /// Returns `Some((frame, sampled_gen, is_tier0))` directly from `b.source_gpa[0]` and `b.page_generations[0]`.
 #[allow(dead_code)]
 #[inline(always)]
 pub fn hot_page_sample_gate_in(
-    promotion: u64,
-    multiblock: u64,
+    promotion: bool,
     is_dispatch_pc: bool,
     is_probe_pc: bool,
     b: Option<&Block>,
     gens_live: bool,
 ) -> Option<(u64, u32, bool)> {
-    use natemu_abi::execution::{
-        cache::store::{MULTIBLOCK_ON, PROMOTION_HOT_PAGE},
-        context_bits32,
-    };
-    if promotion != PROMOTION_HOT_PAGE || is_dispatch_pc || is_probe_pc {
+    use natemu_abi::execution::context_bits32;
+    if !promotion || is_dispatch_pc || is_probe_pc {
         return None;
     }
     let b = b?;
@@ -2774,11 +2013,7 @@ pub fn hot_page_sample_gate_in(
         return None;
     }
     let is_tier0 = b.flags & TIER0 != 0;
-    if !is_tier0
-        && (multiblock != MULTIBLOCK_ON
-            || b.flags & (REGION | DETACHED) != 0
-            || context_bits32(b.context))
-    {
+    if !is_tier0 && (b.flags & REGION != 0 || context_bits32(b.context)) {
         return None;
     }
     Some((b.source_gpa[0] & !0xfff, b.page_generations[0], is_tier0))
@@ -2935,15 +2170,12 @@ pub fn hot_page_prefers_fexc_in(
                     store::HOT_PAGE_STATE_WARM
                         | store::HOT_PAGE_STATE_TURNOVER_PENDING
                         | store::HOT_PAGE_STATE_CLAIMED
-                        | store::HOT_PAGE_STATE_PROMOTED
                         | store::HOT_PAGE_STATE_REGION
                 ))
                 || (current_gen.checked_add(1) == Some(expected_gen)
                     && matches!(
                         state,
-                        store::HOT_PAGE_STATE_CLAIMED
-                            | store::HOT_PAGE_STATE_PROMOTED
-                            | store::HOT_PAGE_STATE_REGION
+                        store::HOT_PAGE_STATE_CLAIMED | store::HOT_PAGE_STATE_REGION
                     ));
             return active;
         }
@@ -2968,13 +2200,13 @@ pub enum HotPageRegionMode {
 #[allow(dead_code)]
 pub fn hot_page_region_mode_in(
     entries: &[[AtomicU64; 4]],
-    multiblock: u64,
+    promotion: bool,
     gpa: u64,
     current_gen: u32,
     store_epoch: u64,
 ) -> HotPageRegionMode {
     use natemu_abi::execution::cache::store;
-    if multiblock != store::MULTIBLOCK_ON
+    if !promotion
         || store_epoch == 0
         || gpa == u64::MAX
         || current_gen == GEN_ROLLED
@@ -3026,16 +2258,16 @@ pub fn hot_page_region_mode_in(
     HotPageRegionMode::None
 }
 
-/// Lock-free seqlock reader checking whether `(store_epoch, gpa, current_gen)` prefers Stage 2 Variant C regions.
+/// Lock-free seqlock reader checking whether `(store_epoch, gpa, current_gen)` prefers Variant C regions.
 #[allow(dead_code)]
 pub fn hot_page_prefers_region_in(
     entries: &[[AtomicU64; 4]],
-    multiblock: u64,
+    promotion: bool,
     gpa: u64,
     current_gen: u32,
     store_epoch: u64,
 ) -> bool {
-    hot_page_region_mode_in(entries, multiblock, gpa, current_gen, store_epoch) != HotPageRegionMode::None
+    hot_page_region_mode_in(entries, promotion, gpa, current_gen, store_epoch) != HotPageRegionMode::None
 }
 
 /// Records one `TIER0` (`is_tier0 == true`) or non-`REGION` `fexc` (`is_tier0 == false`, Stage 2 Variant C) sample
@@ -3123,9 +2355,7 @@ pub fn record_hot_page_sample_in(
                 let (next_gen, next_samples, next_state, became_warm) = if sampled_gen == expected_gen {
                     if matches!(
                         cur_state,
-                        store::HOT_PAGE_STATE_CLAIMED
-                            | store::HOT_PAGE_STATE_PROMOTED
-                            | store::HOT_PAGE_STATE_REGION
+                        store::HOT_PAGE_STATE_CLAIMED | store::HOT_PAGE_STATE_REGION
                     ) {
                         return false;
                     }
@@ -3284,12 +2514,10 @@ pub fn record_hot_page_sample_in(
 
 /// Services one hot-page turnover `(epoch, frame, expected_gen)` using publish-before-bump single-winner
 /// CAS with rollback to `Cold` if `retire(frame, expected_gen)` returns `false`.
-/// Commits `HOT_PAGE_STATE_REGION` directly when `multiblock == MULTIBLOCK_ON` (zero double-turnover!),
-/// else `HOT_PAGE_STATE_PROMOTED`.
+/// Always commits `HOT_PAGE_STATE_REGION` directly (Variant C is the sole promotion implementation).
 #[allow(dead_code, clippy::too_many_arguments)]
 pub fn service_hot_page_entry_in(
     entries: &[[AtomicU64; 4]],
-    multiblock: u64,
     epoch: u64,
     frame: u64,
     expected_gen: u32,
@@ -3310,11 +2538,6 @@ pub fn service_hot_page_entry_in(
     }
     let frame = frame & !0xfff;
     let base = store::hot_page_slot(frame);
-    let committed_state = if multiblock == store::MULTIBLOCK_ON {
-        store::HOT_PAGE_STATE_REGION
-    } else {
-        store::HOT_PAGE_STATE_PROMOTED
-    };
 
     for step in 0..store::HOT_PAGE_WAYS {
         let slot = &entries[base + step];
@@ -3366,7 +2589,7 @@ pub fn service_hot_page_entry_in(
                         if retire(frame, expected_gen) {
                             let committed = store::hot_page_pack(
                                 next_gen,
-                                committed_state,
+                                store::HOT_PAGE_STATE_REGION,
                                 samples,
                                 expected_ver,
                             );
@@ -3409,7 +2632,6 @@ pub fn service_hot_page_entry_in(
 #[allow(dead_code, clippy::too_many_arguments)]
 pub fn service_hot_page_queue_in(
     entries: &[[AtomicU64; 4]],
-    multiblock: u64,
     queue: &mut HotPageQueue,
     epoch: u64,
     stats: &mut PromotionStats,
@@ -3434,7 +2656,6 @@ pub fn service_hot_page_queue_in(
         if current_page_gen(fb_frame) == Some(fb.expected_gen)
             && service_hot_page_entry_in(
                 entries,
-                multiblock,
                 epoch,
                 fb_frame,
                 fb.expected_gen,
@@ -3457,7 +2678,6 @@ pub fn service_hot_page_queue_in(
         if current_page_gen(f) == Some(e.expected_gen)
             && service_hot_page_entry_in(
                 entries,
-                multiblock,
                 epoch,
                 f,
                 e.expected_gen,
@@ -3470,187 +2690,4 @@ pub fn service_hot_page_queue_in(
         }
     }
     retired_any
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn try_commit_promotion_in(
-    owner_id: u32,
-    owner: &Block,
-    cand: &Block,
-    owner_gens_live: bool,
-    cand_gens_live: bool,
-    owner_pages_marked: bool,
-    cand_pages_marked: bool,
-    gen_wrapped: u64,
-    current_epoch: u64,
-    placed_epoch: u64,
-    token: u64,
-    branch_word: u32,
-    detached_bytes: u64,
-    owner_slot_word: u32,
-    claims: &[AtomicU64],
-    direct_links: &AtomicU64,
-    armed_now: impl FnOnce() -> u64,
-    limit_held_now: impl FnOnce() -> bool,
-    stats: &mut PromotionStats,
-    behind: impl FnOnce(u64) -> u64,
-    nudge_behind: impl FnOnce(u64) -> bool,
-    patch_slot: impl FnOnce(u64, u32, u32) -> bool,
-    clear_nomination: impl FnOnce(u32, u64, bool),
-) -> PromoCommit {
-    use natemu_abi::execution::NOP;
-    if current_epoch != placed_epoch {
-        return PromoCommit::Flushed;
-    }
-    let owner_live = owner.flags & DEAD == 0
-        && state_acquire(owner) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
-        && owner_gens_live
-        && owner_pages_marked;
-    let cand_live = cand.flags & DEAD == 0
-        && state_acquire(cand) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
-        && cand_gens_live
-        && cand_pages_marked
-        && cand.stamp != 0;
-    let cand_entry = u64::from(cand.code) + u64::from(ENTRY_OFFSET);
-    if !owner_live
-        || !cand_live
-        || gen_wrapped != 0
-        || !promotion_claim_matches_in(claims, owner_id, token, current_epoch, placed_epoch)
-        || !detached_target_matches(owner, cand, cand_entry, 0, true)
-    {
-        stats.revalidation_failed += 1;
-        stats.abandoned_bytes += detached_bytes;
-        release_promotion_in(claims, token, current_epoch, placed_epoch);
-        clear_nomination(owner_id, placed_epoch, false);
-        return PromoCommit::Abandon;
-    }
-    let owner_slot_at = u64::from(owner.code) + u64::from(ENTRY_OFFSET);
-    if owner_slot_word != NOP {
-        stats.races += 1;
-        stats.abandoned_bytes += detached_bytes;
-        release_promotion_in(claims, token, current_epoch, placed_epoch);
-        clear_nomination(owner_id, placed_epoch, false);
-        return PromoCommit::Race;
-    }
-    if branch_in_reach(owner_slot_at, cand_entry) != Some(branch_word) {
-        stats.branch_out_of_reach += 1;
-        stats.abandoned_bytes += detached_bytes;
-        release_promotion_in(claims, token, current_epoch, placed_epoch);
-        clear_nomination(owner_id, placed_epoch, false);
-        return PromoCommit::Abandon;
-    }
-    direct_links.fetch_add(1, Ordering::SeqCst);
-    if armed_now() != 0 || limit_held_now() {
-        stats.revalidation_failed += 1;
-        stats.abandoned_bytes += detached_bytes;
-        release_promotion_in(claims, token, current_epoch, placed_epoch);
-        clear_nomination(owner_id, placed_epoch, false);
-        return PromoCommit::Abandon;
-    }
-    let waits = behind(cand.stamp);
-    if waits != 0 {
-        if nudge_behind(waits) {
-            stats.revalidation_failed += 1;
-            stats.abandoned_bytes += detached_bytes;
-            release_promotion_in(claims, token, current_epoch, placed_epoch);
-            clear_nomination(owner_id, placed_epoch, false);
-            return PromoCommit::Abandon;
-        }
-        return PromoCommit::Deferred;
-    }
-    if patch_slot(owner_slot_at, NOP, branch_word) {
-        stats.installed += 1;
-        release_promotion_in(claims, token, current_epoch, placed_epoch);
-        clear_nomination(owner_id, placed_epoch, true);
-        PromoCommit::Installed
-    } else {
-        stats.races += 1;
-        stats.abandoned_bytes += detached_bytes;
-        release_promotion_in(claims, token, current_epoch, placed_epoch);
-        clear_nomination(owner_id, placed_epoch, false);
-        PromoCommit::Race
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn install_or_defer_promotion_in(
-    deferred: &mut natemu_abi::execution::cache::PromotionDeferred,
-    stats: &mut PromotionStats,
-    claims: &[AtomicU64],
-    current_epoch: u64,
-    now: u64,
-    owner_id: u32,
-    detached_id: u32,
-    placed_epoch: u64,
-    token: u64,
-    branch_word: u32,
-    detached_bytes: u64,
-    clear_nomination: &mut impl FnMut(u32, u64, bool),
-    try_commit: impl FnOnce(&mut PromotionStats) -> PromoCommit,
-) -> PromoCommit {
-    use natemu_abi::execution::cache::PromotionDeferred;
-    stats.attempts += 1;
-    let res = try_commit(stats);
-    if res == PromoCommit::Deferred {
-        if deferred.active != 0 && deferred.store_epoch == current_epoch {
-            stats.abandoned_bytes += deferred.detached_bytes;
-            let (old_owner, old_epoch, old_token) =
-                (deferred.owner_id, deferred.store_epoch, deferred.token);
-            release_promotion_in(claims, old_token, current_epoch, old_epoch);
-            clear_nomination(old_owner, old_epoch, false);
-        }
-        *deferred = PromotionDeferred {
-            active: 1,
-            store_epoch: placed_epoch,
-            token,
-            tries: 0,
-            queued_at: now,
-            detached_bytes,
-            owner_id,
-            detached_id,
-            branch_word,
-            _pad: 0,
-        };
-        stats.deferred_queued += 1;
-    }
-    res
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn drain_deferred_promotions_in(
-    deferred: &mut natemu_abi::execution::cache::PromotionDeferred,
-    stats: &mut PromotionStats,
-    claims: &[AtomicU64],
-    current_epoch: u64,
-    now: u64,
-    clear_nomination: &mut impl FnMut(u32, u64, bool),
-    try_commit: impl FnOnce(&natemu_abi::execution::cache::PromotionDeferred, &mut PromotionStats) -> PromoCommit,
-) {
-    use natemu_abi::execution::cache::{LINK_QUEUE_TRIES, PromotionDeferred, SYNCED_STUCK_TICKS};
-    let d = *deferred;
-    if d.active == 0 {
-        return;
-    }
-    deferred.active = 0;
-    if d.store_epoch != current_epoch {
-        return;
-    }
-    if d.tries >= LINK_QUEUE_TRIES || now.wrapping_sub(d.queued_at) >= SYNCED_STUCK_TICKS {
-        stats.deferred_expired += 1;
-        stats.abandoned_bytes += d.detached_bytes;
-        release_promotion_in(claims, d.token, current_epoch, d.store_epoch);
-        clear_nomination(d.owner_id, d.store_epoch, false);
-        return;
-    }
-    if let PromoCommit::Deferred = try_commit(&d, stats) {
-        let next_tries = d.tries + 1;
-        if next_tries < LINK_QUEUE_TRIES && now.wrapping_sub(d.queued_at) < SYNCED_STUCK_TICKS {
-            *deferred = PromotionDeferred { active: 1, tries: next_tries, ..d };
-        } else {
-            stats.deferred_expired += 1;
-            stats.abandoned_bytes += d.detached_bytes;
-            release_promotion_in(claims, d.token, current_epoch, d.store_epoch);
-            clear_nomination(d.owner_id, d.store_epoch, false);
-        }
-    }
 }

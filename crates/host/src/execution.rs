@@ -542,21 +542,6 @@ fn reset_store_header(memory: &Memory, store_offset: usize, store: cache::store:
     }
     let promo_base = header + cache::store::PROMOTION_OFFSET as usize;
     if promo_base + size_of::<cache::store::PromotionStore>() <= memory.1 {
-        memory_u64(memory, promo_base + std::mem::offset_of!(cache::store::PromotionStore, bytes))
-            .store(0, Relaxed);
-        let claims_base = promo_base + std::mem::offset_of!(cache::store::PromotionStore, claims);
-        for i in 0..cache::store::PROMO_CLAIMS {
-            memory_u64(memory, claims_base + i * 8).store(0, Relaxed);
-        }
-        let samples_base = promo_base + std::mem::offset_of!(cache::store::PromotionStore, samples);
-        let sample_stride = size_of::<cache::store::PromotionSample>();
-        for i in 0..cache::store::PROMO_SAMPLES {
-            let s = samples_base + i * sample_stride;
-            memory_u64(memory, s + std::mem::offset_of!(cache::store::PromotionSample, epoch))
-                .store(0, Relaxed);
-            memory_u64(memory, s + std::mem::offset_of!(cache::store::PromotionSample, packed))
-                .store(0, Relaxed);
-        }
         let hot_locks_base =
             promo_base + std::mem::offset_of!(cache::store::PromotionStore, hot_page_set_locks);
         for i in 0..cache::store::HOT_PAGE_SET_LOCK_WORDS {
@@ -1663,10 +1648,9 @@ pub fn k1_stats(area: Area) -> K1 {
         }
     }
     // Code-size study: the live translations with code of their own at the end (blocks, guest bytes, native bytes; hot/cold
-    // layout: bytes entered, a split block's hot copy or the whole code, and blocks split). Detached promotion bodies
-    // are accounted separately so guest entries are not double-counted.
+    // layout: bytes entered, a split block's hot copy or the whole code, and blocks split).
     for b in placed_blocks(area) {
-        if b.flags & (cache::INSTANCE | cache::SYSTEM | cache::STEP | cache::DEAD | cache::DETACHED) == 0
+        if b.flags & (cache::INSTANCE | cache::SYSTEM | cache::STEP | cache::DEAD) == 0
             && b.code_size != 0
             && b.state & (cache::BLOCK_READY | cache::BLOCK_DEAD) == cache::BLOCK_READY
         {
@@ -1682,13 +1666,6 @@ pub fn k1_stats(area: Area) -> K1 {
                 k.region_blocks += 1;
                 k.region_code_bytes += u64::from(b.code_size);
             }
-        } else if b.flags & (cache::INSTANCE | cache::SYSTEM | cache::STEP | cache::DEAD | cache::DETACHED)
-            == cache::DETACHED
-            && b.code_size != 0
-            && b.state & (cache::BLOCK_READY | cache::BLOCK_DEAD) == cache::BLOCK_READY
-        {
-            k.detached_blocks += 1;
-            k.detached_code_bytes += u64::from(b.code_size);
         }
     }
     k
@@ -1836,44 +1813,12 @@ pub struct K1 {
     #[serde(skip_serializing_if = "K1Promotion::is_empty")]
     promotion: K1Promotion,
     #[serde(skip_serializing_if = "u64_zero")]
-    detached_blocks: u64,
-    #[serde(skip_serializing_if = "u64_zero")]
-    detached_code_bytes: u64,
-    #[serde(skip_serializing_if = "u64_zero")]
     region_blocks: u64,
     #[serde(skip_serializing_if = "u64_zero")]
     region_code_bytes: u64,
 }
 #[derive(Debug, Default, serde::Serialize)]
 struct K1Promotion {
-    nominated: u64,
-    distinct_owners: u64,
-    forced_nominations: u64,
-    attempts: u64,
-    installed: u64,
-    placed_detached: u64,
-    detached_samples: u64,
-    stale_refused: u64,
-    unmapped_refused: u64,
-    split_gen_refused: u64,
-    unsupported_state_refused: u64,
-    claim_collisions: u64,
-    host_declined: u64,
-    pic_ineligible: u64,
-    pic_unproved: u64,
-    placement_excluded: u64,
-    branch_out_of_reach: u64,
-    budget_refused: u64,
-    oracle_refused: u64,
-    revalidation_failed: u64,
-    races: u64,
-    compile_us: u64,
-    compile_ticks: u64,
-    committed_bytes: u64,
-    abandoned_bytes: u64,
-    deferred_queued: u64,
-    deferred_expired: u64,
-    store_flushes: u64,
     warm_pages: u64,
     turnover_attempts: u64,
     turnover_committed: u64,
@@ -1883,34 +1828,6 @@ struct K1Promotion {
 impl K1Promotion {
     fn new(p: &cache::PromotionStats) -> Self {
         Self {
-            nominated: p.nominated,
-            distinct_owners: p.distinct_owners,
-            forced_nominations: p.forced_nominations,
-            attempts: p.attempts,
-            installed: p.installed,
-            placed_detached: p.placed_detached,
-            detached_samples: p.detached_samples,
-            stale_refused: p.stale_refused,
-            unmapped_refused: p.unmapped_refused,
-            split_gen_refused: p.split_gen_refused,
-            unsupported_state_refused: p.unsupported_state_refused,
-            claim_collisions: p.claim_collisions,
-            host_declined: p.host_declined,
-            pic_ineligible: p.pic_ineligible,
-            pic_unproved: p.pic_unproved,
-            placement_excluded: p.placement_excluded,
-            branch_out_of_reach: p.branch_out_of_reach,
-            budget_refused: p.budget_refused,
-            oracle_refused: p.oracle_refused,
-            revalidation_failed: p.revalidation_failed,
-            races: p.races,
-            compile_us: ticks_ns(p.compile_ticks) / 1000,
-            compile_ticks: p.compile_ticks,
-            committed_bytes: p.committed_bytes,
-            abandoned_bytes: p.abandoned_bytes,
-            deferred_queued: p.deferred_queued,
-            deferred_expired: p.deferred_expired,
-            store_flushes: p.store_flushes,
             warm_pages: p.warm_pages,
             turnover_attempts: p.turnover_attempts,
             turnover_committed: p.turnover_committed,
@@ -1919,34 +1836,7 @@ impl K1Promotion {
         }
     }
     fn is_empty(&self) -> bool {
-        self.nominated
-            | self.distinct_owners
-            | self.forced_nominations
-            | self.attempts
-            | self.installed
-            | self.placed_detached
-            | self.detached_samples
-            | self.stale_refused
-            | self.unmapped_refused
-            | self.split_gen_refused
-            | self.unsupported_state_refused
-            | self.claim_collisions
-            | self.host_declined
-            | self.pic_ineligible
-            | self.pic_unproved
-            | self.placement_excluded
-            | self.branch_out_of_reach
-            | self.budget_refused
-            | self.oracle_refused
-            | self.revalidation_failed
-            | self.races
-            | self.compile_ticks
-            | self.committed_bytes
-            | self.abandoned_bytes
-            | self.deferred_queued
-            | self.deferred_expired
-            | self.store_flushes
-            | self.warm_pages
+        self.warm_pages
             | self.turnover_attempts
             | self.turnover_committed
             | self.turnover_aborted
@@ -2628,8 +2518,6 @@ impl K1 {
             unified: K1Unified::from(&c.unified),
             tier0: K1Tier0::new(&c.tier0_stats),
             promotion: K1Promotion::new(&c.promotion_stats),
-            detached_blocks: 0,
-            detached_code_bytes: 0,
             region_blocks: 0,
             region_code_bytes: 0,
         }
@@ -2677,7 +2565,7 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
     let mut by_key: HashMap<(u64, u64), Option<u64>> = HashMap::new();
     let mut guarded_targets = Vec::new();
     for t in blocks.iter() {
-        if t.flags & (cache::SYSTEM | cache::DEAD | cache::DETACHED) != 0 {
+        if t.flags & (cache::SYSTEM | cache::DEAD) != 0 {
             continue;
         }
         let body = body_block(&blocks, &id_to_index, t);
@@ -2709,14 +2597,12 @@ fn region_evidence(area: Area) -> Option<K1RegionEvidence> {
     let mut entries_at: HashMap<u64, u64> = HashMap::new();
     let mut stubs_at: HashMap<u64, u64> = HashMap::new();
     for t in (0..area.vcpus).flat_map(|v| placed_entries(Area { vcpu: v, ..area })).map(|(_, b, _)| b) {
-        if t.flags & (cache::INSTANCE | cache::SYSTEM | cache::DEAD | cache::DETACHED) != 0 || t.code_size == 0 {
+        if t.flags & (cache::INSTANCE | cache::SYSTEM | cache::DEAD) != 0 || t.code_size == 0 {
             continue;
         }
         let e = t.entry() - cache::CODE_VA;
         entries_at.insert(e, t.rip);
-        if t.flags & cache::SLOTTED == 0
-            && exec::run_test_info(|o| word(u64::from(t.code) + o), u64::from(t.code_size)).is_some()
-        {
+        if exec::run_test_info(|o| word(u64::from(t.code) + o), u64::from(t.code_size)).is_some() {
             entries_at.insert(e + 8, t.rip);
         }
         if t.flags & cache::GUARDED != 0 {
@@ -3076,12 +2962,12 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
     let every_guarded: Vec<cache::Block> = (0..area.vcpus)
         .flat_map(|v| placed_entries(Area { vcpu: v, ..area }))
         .map(|(_, b, _)| b)
-        .filter(|b| b.flags & (cache::GUARDED | cache::DETACHED) == cache::GUARDED)
+        .filter(|b| b.flags & cache::GUARDED != 0)
         .collect();
     // Frame-keyed plan 8.2: each guarded block's stub is the one its record makes (review S4: the host recomputes it).
     for t in blocks
         .iter()
-        .filter(|t| t.flags & (cache::GUARDED | cache::DETACHED | cache::DEAD) == cache::GUARDED)
+        .filter(|t| t.flags & (cache::GUARDED | cache::DEAD) == cache::GUARDED)
     {
         // (U6: a position-independent translation's is `guard_words_pic`'s, before its own lead.)
         let at = u64::from(t.code) - u64::from(t.guard_lead());
@@ -3135,73 +3021,13 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
             .then(|| at.checked_add_signed((((w << 6) as i32 >> 6) as i64) * 4))
             .flatten()
     };
-    let valid_slotted_record = |t: &cache::Block| -> bool {
-        t.hot_size == 0
-            && t.flags
-                & (cache::TIER0
-                    | cache::INSTANCE
-                    | cache::SYSTEM
-                    | cache::STEP
-                    | cache::TAIL_FLAG
-                    | cache::STI_FIRST
-                    | cache::INTERPRETED)
-                == cache::TIER0
-            && t.spec == 0
-            && t.code_size >= exec::ENTRY_OFFSET + 4
-            && t.guest_bytes != 0
-            && t.source_gpa[0] != u64::MAX
-            && t.source_gpa[1] == u64::MAX
-            && !exec::context_bits32(t.context)
-            && t.rip >> 12 == t.rip.wrapping_add(u64::from(t.guest_bytes) - 1) >> 12
-            && exec::run_test_info(
-                |o| {
-                    if o == u64::from(exec::ENTRY_OFFSET) {
-                        exec::NOP
-                    } else {
-                        word(u64::from(t.code) + o)
-                    }
-                },
-                u64::from(t.code_size),
-            )
-            .is_none()
-    };
-    // Audit promotion slots on `SLOTTED` records and invariants on `DETACHED` records before link checks.
+    // Audit invariants on `REGION` records before link checks.
     for t in &blocks {
-        if t.flags & (cache::SLOTTED | cache::DETACHED) == (cache::SLOTTED | cache::DETACHED) {
-            return Err(format!("block at {:#x} carries both SLOTTED and DETACHED flags", t.rip));
-        }
-        if t.flags & cache::DETACHED != 0 {
-            if t.hot_size != 0
-                || t.flags
-                    & (cache::GUARDED
-                        | cache::TRANSLATION
-                        | cache::INSTANCE
-                        | cache::SYSTEM
-                        | cache::SLOTTED
-                        | cache::STEP
-                        | cache::TAIL_FLAG
-                        | cache::STI_FIRST
-                        | cache::INTERPRETED)
-                    != 0
-                || t.spec != 0
-                || t.code_size < exec::ENTRY_OFFSET + 4
-                || t.guest_bytes == 0
-                || t.source_gpa[0] == u64::MAX
-                || t.source_gpa[1] != u64::MAX
-                || exec::context_bits32(t.context)
-                || t.rip >> 12 != t.rip.wrapping_add(u64::from(t.guest_bytes) - 1) >> 12
-                || exec::run_test_info(|o| word(u64::from(t.code) + o), u64::from(t.code_size)).is_some()
-            {
-                return Err(format!("detached block at {:#x} violates detached invariants", t.rip));
-            }
-        }
         if t.flags & cache::REGION != 0 {
             if t.hot_size != 0
                 || t.flags
                     & (cache::INSTANCE
                         | cache::SYSTEM
-                        | cache::SLOTTED
-                        | cache::DETACHED
                         | cache::TIER0
                         | cache::STEP
                         | cache::TAIL_FLAG
@@ -3220,82 +3046,18 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
                 return Err(format!("region block at {:#x} violates region invariants", t.rip));
             }
         }
-        if t.flags & cache::SLOTTED != 0 {
-            if !valid_slotted_record(t) {
-                return Err(format!("slotted block at {:#x} violates slotted invariants", t.rip));
-            }
-            let slot_at = t.entry() - cache::CODE_VA;
-            let slot_w = word(slot_at);
-            if slot_w != exec::NOP {
-                let valid_dest = branch(slot_at).is_some_and(|to| {
-                    every
-                        .iter()
-                        .any(|d| cache::detached_slot_matches(t, d, to, cache::CODE_VA, d.state, true))
-                });
-                if !valid_dest {
-                    return Err(format!(
-                        "promotion slot at {:#x} of slotted block at {:#x} has invalid word {slot_w:#010x}",
-                        slot_at, t.rip
-                    ));
-                }
-            }
-        }
-    }
-    // Collect active redirected `(cand_entry_off -> cand)` targets proven by live `SLOTTED` owners.
-    let mut active_detached: std::collections::HashMap<u64, &cache::Block> = std::collections::HashMap::new();
-    for t in every.iter().filter(|t| {
-        t.flags & (cache::SLOTTED | cache::DETACHED | cache::DEAD) == cache::SLOTTED
-            && t.state & (cache::BLOCK_READY | cache::BLOCK_DEAD) == cache::BLOCK_READY
-            && valid_slotted_record(t)
-    }) {
-        let slot_at = t.entry() - cache::CODE_VA;
-        if word(slot_at) != exec::NOP
-            && let Some(to) = branch(slot_at)
-            && let Some(cand) = every
-                .iter()
-                .find(|d| cache::detached_slot_matches(t, d, to, cache::CODE_VA, d.state, true))
-        {
-            active_detached.insert(to, cand);
-        }
     }
     let link_targets: std::collections::HashSet<u64> = every
         .iter()
-        .filter(|t| t.flags & (cache::INSTANCE | cache::SYSTEM | cache::DETACHED) == 0 && t.code_size != 0)
+        .filter(|t| t.flags & (cache::INSTANCE | cache::SYSTEM) == 0 && t.code_size != 0)
         .flat_map(|t| {
             let e = t.entry() - cache::CODE_VA;
-            let skip = (t.flags & cache::SLOTTED == 0
-                && exec::run_test_info(|o| word(u64::from(t.code) + o), u64::from(t.code_size)).is_some())
+            let skip = (exec::run_test_info(|o| word(u64::from(t.code) + o), u64::from(t.code_size)).is_some())
                 .then_some(e + 8);
             let stub = (t.flags & cache::GUARDED != 0).then(|| u64::from(t.code) - u64::from(t.guard_lead()));
             [Some(e), skip, stub].into_iter().flatten()
         })
         .collect();
-    let valid_detached_local_target = |b: &cache::Block, p: &exec::LinkPoint, to: u64| -> bool {
-        let Some(&cand) = active_detached.get(&to) else {
-            return false;
-        };
-        if b.context != cand.context
-            || cand.source_gpa[0] == u64::MAX
-            || cand.source_gpa[1] != u64::MAX
-        {
-            return false;
-        }
-        let source_pic = b.flags & (cache::PIC | cache::TRANSLATION) != 0;
-        let cand_pic = cand.flags & cache::PIC != 0;
-        if source_pic != cand_pic {
-            return false;
-        }
-        if cand_pic {
-            b.source_gpa[0] == cand.source_gpa[0]
-                && p.target >> 12 == b.rip >> 12
-                && ((p.target ^ cand.rip) & ((1 << 63) | 0xfff)) == 0
-        } else {
-            let (tp, sp) = (cand.rip >> 12, b.rip >> 12);
-            p.target == cand.rip
-                && ((tp == sp && b.source_gpa[0] == cand.source_gpa[0])
-                    || (tp == sp.wrapping_add(1) && b.source_gpa[1] == cand.source_gpa[0]))
-        }
-    };
     let slot = |from: u64, to: u64| {
         let head = cache::store::in_region(to);
         cache::store::region(to) == cache::store::region(from)
@@ -3325,12 +3087,9 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
             let at = b.link_at(p.offset);
             let w = word(at);
             if w != b.admitted_at(p) {
-                // L-b: only where the admitted word is itself a `b` (a trampoline), and only to a block's entry or stub,
-                // or a same-page Form::Local bypass to an actively redirected DETACHED target.
+                // L-b: only where the admitted word is itself a `b` (a trampoline), and only to a block's entry or stub.
                 let direct = natemu_abi::shared::patchable(b.admitted_at(p), w)
-                    && branch(at).is_some_and(|to| {
-                        link_targets.contains(&to) || valid_detached_local_target(b, p, to)
-                    });
+                    && branch(at).is_some_and(|to| link_targets.contains(&to));
                 if !direct {
                     return Err(format!(
                         "link point patched at {:#x} of block at {:#x}: word {w:#010x} (admitted {:#010x}) is no link to a block's entry",
@@ -3344,13 +3103,8 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
             let svc = u64::from(b.code) + natemu_abi::pic::svc_slot(|o| word(u64::from(b.code) + o), p);
             let w = word(svc);
             if w != natemu_abi::pic::SVC_LINK {
-                // L-s: a direct link, a checked one into a dispatcher slot of the block's own region, or a
-                // Form::Local bypass to an actively redirected DETACHED target.
-                if !branch(svc).is_some_and(|to| {
-                    link_targets.contains(&to)
-                        || slot(svc, to)
-                        || valid_detached_local_target(b, p, to)
-                }) {
+                // L-s: a direct link, or a checked one into a dispatcher slot of the block's own region.
+                if !branch(svc).is_some_and(|to| link_targets.contains(&to) || slot(svc, to)) {
                     return Err(format!(
                         "exit patched at {:#x} of block at {:#x}: word {w:#010x} is neither SVC_LINK nor a link",
                         p.offset, b.rip
@@ -3362,7 +3116,7 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
     }
     // M2 task 4: the one word of a block's code the resident changes besides its link points: the return of the run's end
     // of a top x87 run test, to the third word of the copy the block is entered at (its hot copy's when it has one).
-    for b in blocks.iter().filter(|b| b.flags & (cache::INSTANCE | cache::SYSTEM | cache::SLOTTED) == 0 && b.code_size != 0) {
+    for b in blocks.iter().filter(|b| b.flags & (cache::INSTANCE | cache::SYSTEM) == 0 && b.code_size != 0) {
         if let Some((_, ret)) = exec::run_test_info(|o| word(u64::from(b.code) + o), u64::from(b.code_size)) {
             let at = u64::from(b.code) + ret;
             let w = word(at);
@@ -7535,14 +7289,9 @@ pub(crate) struct ControlWords {
     pub pool_on: bool,
     pub tier0: u64,
     pub promotion: u64,
-    pub promotion_threshold: u64,
-    pub promotion_budget_bytes: u64,
-    pub promotion_force_rip: u64,
-    pub promotion_force_set: u64,
     pub promotion_warm_threshold: u64,
     pub promotion_hot_threshold: u64,
     pub promotion_fallback_samples: u64,
-    pub multiblock: u64,
     pub promotion_region_threshold: u64,
 }
 /// [`ControlWords`] of `d` (checked by [`crate::debug::Settings::validate`] when the backing was prepared: a value it refuses
@@ -7574,19 +7323,10 @@ pub(crate) fn control_words(d: &crate::debug::Settings, driver_pic: u64) -> Cont
         guard_stop: t.guard_stop_words().ok().flatten(),
         pool_on: d.pool.lookup,
         tier0: u64::from(t.tier0),
-        promotion: t.promotion.word(),
-        promotion_threshold: t.promotion_threshold,
-        promotion_budget_bytes: t.promotion_budget_bytes,
-        promotion_force_rip: t.promotion_force_rip.unwrap_or(0),
-        promotion_force_set: u64::from(t.promotion_force_rip.is_some()),
+        promotion: u64::from(t.promotion),
         promotion_warm_threshold: t.promotion_warm_threshold,
         promotion_hot_threshold: t.promotion_hot_threshold,
         promotion_fallback_samples: t.promotion_fallback_samples,
-        multiblock: if t.multiblock {
-            cache::store::MULTIBLOCK_ON
-        } else {
-            cache::store::MULTIBLOCK_OFF
-        },
         promotion_region_threshold: t.promotion_region_threshold,
     }
 }
@@ -7594,7 +7334,7 @@ pub(crate) fn control_words(d: &crate::debug::Settings, driver_pic: u64) -> Cont
 #[cfg(test)]
 mod control_words_tests {
     use super::*;
-    use crate::debug::{FaultAround, LowCr3, Pic, PicTest, Promotion, RamIpa, Settings, StopAt};
+    use crate::debug::{FaultAround, LowCr3, Pic, PicTest, RamIpa, Settings, StopAt};
 
     /// What `run` wrote with no variable set.
     #[test]
@@ -7625,16 +7365,11 @@ mod control_words_tests {
                 store_test_watch: [0; 2],
                 guard_stop: None,
                 pool_on: true,
-                tier0: 0,
-                promotion: cache::store::PROMOTION_OFF,
-                promotion_threshold: cache::store::PROMOTION_THRESHOLD_DEFAULT,
-                promotion_budget_bytes: cache::store::PROMOTION_BUDGET_DEFAULT,
-                promotion_force_rip: 0,
-                promotion_force_set: 0,
+                tier0: 1,
+                promotion: 1,
                 promotion_warm_threshold: cache::store::PROMOTION_WARM_THRESHOLD_DEFAULT,
                 promotion_hot_threshold: cache::store::PROMOTION_HOT_THRESHOLD_DEFAULT,
                 promotion_fallback_samples: cache::store::PROMOTION_FALLBACK_SAMPLES_DEFAULT,
-                multiblock: cache::store::MULTIBLOCK_OFF,
                 promotion_region_threshold: cache::store::PROMOTION_REGION_THRESHOLD_DEFAULT,
             }
         );
@@ -7659,18 +7394,12 @@ mod control_words_tests {
         assert_eq!(w(&|d| d.translation.guard_far_test = true).guard_far_test, 1);
         assert_eq!(w(&|d| d.translation.interpreter = false).interpreter_off, 1);
         assert_eq!(w(&|d| d.translation.l1_arena_cap = 7).l1_arena_cap, 7);
-        assert_eq!(w(&|d| d.translation.tier0 = true).tier0, 1);
-        assert_eq!(w(&|d| d.translation.promotion = Promotion::Fexc).promotion, cache::store::PROMOTION_FEXC);
-        assert_eq!(w(&|d| d.translation.promotion = Promotion::HotPage).promotion, cache::store::PROMOTION_HOT_PAGE);
+        assert_eq!(w(&|d| d.translation.tier0 = false).tier0, 0);
+        assert_eq!(w(&|d| d.translation.promotion = false).promotion, 0);
         assert_eq!(w(&|d| d.translation.promotion_warm_threshold = 4).promotion_warm_threshold, 4);
-        assert_eq!(w(&|d| d.translation.promotion_hot_threshold = 0).promotion_hot_threshold, 0);
+        assert_eq!(w(&|d| d.translation.promotion_hot_threshold = 8).promotion_hot_threshold, 8);
         assert_eq!(w(&|d| d.translation.promotion_fallback_samples = 5).promotion_fallback_samples, 5);
-        assert_eq!(w(&|d| d.translation.multiblock = true).multiblock, cache::store::MULTIBLOCK_ON);
         assert_eq!(w(&|d| d.translation.promotion_region_threshold = 15).promotion_region_threshold, 15);
-        assert_eq!(w(&|d| d.translation.promotion_threshold = 32).promotion_threshold, 32);
-        assert_eq!(w(&|d| d.translation.promotion_budget_bytes = 8 << 20).promotion_budget_bytes, 8 << 20);
-        let forced = w(&|d| d.translation.promotion_force_rip = Some(0x401000));
-        assert_eq!((forced.promotion_force_rip, forced.promotion_force_set), (0x401000, 1));
         assert_eq!(w(&|d| d.memory.writable_on_read = false).writable_on_read_off, 1);
         assert_eq!(w(&|d| d.memory.ram_ipa = RamIpa::Check).ram_ipa_mode, cache::RAM_IPA_CHECK);
         assert_eq!(w(&|d| d.memory.ram_ipa = RamIpa::Off).ram_ipa_mode, cache::RAM_IPA_OFF);
@@ -7819,14 +7548,9 @@ pub fn run(
     area.write_record(at(offset_of!(cache::Control, check_block_at)), w.check_block_at);
     area.write_record(at(offset_of!(cache::Control, tier0)), w.tier0);
     area.write_record(at(offset_of!(cache::Control, promotion)), w.promotion);
-    area.write_record(at(offset_of!(cache::Control, promotion_threshold)), w.promotion_threshold);
-    area.write_record(at(offset_of!(cache::Control, promotion_budget_bytes)), w.promotion_budget_bytes);
-    area.write_record(at(offset_of!(cache::Control, promotion_force_rip)), w.promotion_force_rip);
-    area.write_record(at(offset_of!(cache::Control, promotion_force_set)), w.promotion_force_set);
     area.write_record(at(offset_of!(cache::Control, promotion_warm_threshold)), w.promotion_warm_threshold);
     area.write_record(at(offset_of!(cache::Control, promotion_hot_threshold)), w.promotion_hot_threshold);
     area.write_record(at(offset_of!(cache::Control, promotion_fallback_samples)), w.promotion_fallback_samples);
-    area.write_record(at(offset_of!(cache::Control, multiblock)), w.multiblock);
     area.write_record(at(offset_of!(cache::Control, promotion_region_threshold)), w.promotion_region_threshold);
     if !d.store.trampoline_watch.is_empty() {
         area.write_record(at(offset_of!(cache::Control, store_test_watch)), w.store_test_watch);
@@ -8224,15 +7948,6 @@ fn serve(
                 requests.interpreted += 1;
                 area.write_record(exec::STATE_OFFSET, state);
                 lap(compiler, crate::perf::INTERPRET);
-                continue;
-            }
-            exec::REQUEST_PROMOTE => {
-                if cancelled.load(SeqCst) {
-                    return Ok(Stop::Cancelled);
-                }
-                state.reply = promote_translation(area, compiler, &state, hook)?;
-                area.write_record(exec::STATE_OFFSET, state);
-                lap(compiler, crate::perf::TRANSLATE);
                 continue;
             }
             _ => return Err("translation exit without a request".into()),
@@ -8681,138 +8396,6 @@ fn translation(
     // resident does not read the pool yet.
     compiler.publish(template, state.cpu.code_context(), rip, &block, state.rep_exits);
     Ok(Ok(exec::REPLY_ADMITTED))
-}
-
-/// Serves one [`exec::REQUEST_PROMOTE`] from the snapshot staged at [`exec::STAGING_OFFSET`] without modifying
-/// `state.cpu` or translation staging, returning [`exec::REPLY_PROMOTE_READY`] or [`exec::REPLY_PROMOTE_DECLINED`].
-fn promote_translation(
-    area: Area,
-    compiler: &mut Compiler,
-    state: &State,
-    hook: &mut impl Hook,
-) -> Result<u64> {
-    let req: exec::PromoteRequest = area.read_record(exec::STAGING_OFFSET);
-    let page_off = (req.rip & 4095) as usize;
-    if req.bytes_len == 0
-        || req.bytes_len > 4096
-        || page_off + req.bytes_len as usize > 4096
-        || req.source_gpa == u64::MAX
-        || !req.source_gpa.is_multiple_of(4096)
-        || exec::context_bits32(req.context)
-    {
-        return Err(format!("malformed REQUEST_PROMOTE for {:#x}", req.rip));
-    }
-    if req.context != state.cpu.code_context() {
-        return Ok(exec::REPLY_PROMOTE_DECLINED);
-    }
-    let mut limit: Option<u64> = None;
-    if state.cpu.dr[5] & 0xff != 0 {
-        for b in state.cpu.code_breakpoints() {
-            if b == req.rip {
-                return Ok(exec::REPLY_PROMOTE_DECLINED);
-            }
-            if b > req.rip {
-                limit = Some(limit.map_or(b, |m| m.min(b)));
-            }
-        }
-    }
-    let max_bytes = req.bytes_len as usize;
-    let bytes_len = limit.map_or(max_bytes, |lim| {
-        lim.saturating_sub(req.rip).min(max_bytes as u64) as usize
-    });
-    if bytes_len == 0 {
-        return Ok(exec::REPLY_PROMOTE_DECLINED);
-    }
-
-    compiler.sse_gated = sse_gated(&state.cpu);
-    compiler.avx_gated = avx_gated(&state.cpu);
-    compiler.set_x87(&state.cpu);
-    compiler.x87_guess = 0;
-    compiler.alignment_gated = state.cpu.bit_tests_cut();
-    compiler.bits32 = state.cpu.code_mode() == Some(exec::CodeMode::Compat32);
-    if compiler.bits32 {
-        return Ok(exec::REPLY_PROMOTE_DECLINED);
-    }
-    compiler.null_segments = exec::NULL_SREGS.map(|r| state.cpu.null_segment(r));
-    compiler.limited_segments = exec::LIMITED_SREGS.map(|r| state.cpu.limited_segment(r));
-    compiler.cpl0 = state.cpu.cpl == 0 && !compiler.bits32;
-    compiler.cpl3 = state.cpu.cpl == 3;
-    compiler.tsc = (compiler.cpl0
-        || (compiler.cpl3 && !compiler.bits32 && state.cpu.cr4 & exec::CR4_TSD == 0))
-        && crate::clock::frequency() == 24_000_000;
-    // Do not read Control::fetched (only populated by ordinary REQUEST_TRANSLATE fetch walks).
-    compiler.runtime_code = false;
-    compiler.bulk = !compiler.alignment_gated;
-    compiler.push_run = state.cpu.stack_traps < exec::STACK_TRAP_LIMIT;
-    compiler.note_gating(req.context)?;
-
-    let t0 = crate::clock::now();
-    let code = compiler.compile(&req.bytes[..bytes_len], req.rip, false, hook)?;
-    let compile_ticks = crate::clock::now().saturating_sub(t0);
-
-    let block = match code {
-        Code::Block(b)
-            if b.end_reason != natemu_abi::code_object::end_reason::END_OF_INPUT
-                && b.end_reason != natemu_abi::code_object::end_reason::UNSUPPORTED_FORM
-                && !b.sti_first =>
-        {
-            b
-        }
-        Code::Block(_) | Code::System(_) | Code::None(_) => {
-            return Ok(exec::REPLY_PROMOTE_DECLINED);
-        }
-    };
-    if block.guest_bytes == 0
-        || page_off + block.guest_bytes as usize > 4096
-        || exec::PROMOTE_OBJECT_OFFSET
-            .checked_add(block.object.len())
-            .is_none_or(|e| e > exec::STAGING_BYTES)
-    {
-        return Ok(exec::REPLY_PROMOTE_DECLINED);
-    }
-    let last = req.rip.wrapping_add(u64::from(block.guest_bytes) - 1) >> 12;
-    let template = limit.is_none()
-        && !compiler.guess_read
-        && !compiler.halved
-        && compiler.read < bytes_len
-        && req.rip.wrapping_add(compiler.read.max(1) as u64 - 1) >> 12 <= last;
-    if req.is_pic != 0 && !template {
-        return Ok(exec::REPLY_PROMOTE_DECLINED);
-    }
-
-    let mut links = [exec::LinkPoint::NONE; exec::MAX_LINK_POINTS];
-    links[..block.links.len()].copy_from_slice(&block.links);
-    let rep_exits = rep_exit_mask(&block);
-    let reply = exec::PromoteReply {
-        rip: req.rip,
-        context: req.context,
-        source_gpa: req.source_gpa,
-        page_gen: req.page_gen,
-        bytes_len: req.bytes_len,
-        relocatable: u32::from(template),
-        sti_first: u32::from(block.sti_first),
-        dispatch_exit: block.dispatch_exit.unwrap_or(0),
-        object_len: block.object.len() as u32,
-        rep_exits,
-        compile_ticks,
-        link_points: links,
-    };
-    area.write_record(exec::STAGING_OFFSET, reply);
-    area.copy(exec::STAGING_OFFSET + exec::PROMOTE_OBJECT_OFFSET, &block.object);
-    if let Some(objects) = &compiler.objects {
-        let source = &req.bytes[..(block.guest_bytes as usize).min(bytes_len)];
-        objects.served(
-            area.vcpu,
-            false,
-            req.rip,
-            [req.source_gpa, u64::MAX],
-            req.context,
-            &block.object,
-            source,
-        );
-    }
-    compiler.publish(template, req.context, req.rip, &block, rep_exits);
-    Ok(exec::REPLY_PROMOTE_READY)
 }
 
 #[cfg(test)]
@@ -9960,7 +9543,8 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 70);
+        assert_eq!(exec::MODE, 71);
+        assert!(!exec::mode_accepted(70));
         assert!(!exec::mode_accepted(69));
         assert!(!exec::mode_accepted(68));
         assert!(!exec::mode_accepted(67));
@@ -16044,25 +15628,8 @@ mod tests {
         let ct0_after: cache::store::ChunkTable = with_store.memory.read_record(ct0_off);
         assert_eq!((ct0_after.epoch, ct0_after.count), (0, 0));
 
-        // `host_flush` clears `PromotionStore::{bytes, claims, samples}` while keeping `claim_seq` monotonic.
+        // `host_flush` clears `PromotionStore::{hot_page_set_locks, hot_pages}`.
         let promo_off = hdr_off + cache::store::PROMOTION_OFFSET as usize;
-        with_store
-            .memory
-            .write_record(promo_off + std::mem::offset_of!(cache::store::PromotionStore, bytes), 4096u64);
-        with_store
-            .memory
-            .write_record(promo_off + std::mem::offset_of!(cache::store::PromotionStore, claim_seq), 77u64);
-        let claims_off = promo_off + std::mem::offset_of!(cache::store::PromotionStore, claims);
-        for i in [0usize, 1, cache::store::PROMO_CLAIMS - 1] {
-            with_store.memory.write_record(claims_off + i * 8, 0x1000u64 + i as u64);
-        }
-        let samples_off = promo_off + std::mem::offset_of!(cache::store::PromotionStore, samples);
-        for i in [0usize, 5, cache::store::PROMO_SAMPLES - 1] {
-            with_store.memory.write_record(
-                samples_off + i * size_of::<cache::store::PromotionSample>(),
-                cache::store::PromotionSample { epoch: 1, packed: 0xdead_beef_0000_0001 },
-            );
-        }
         let hot_locks_off =
             promo_off + std::mem::offset_of!(cache::store::PromotionStore, hot_page_set_locks);
         for i in [0usize, cache::store::HOT_PAGE_SET_LOCK_WORDS - 1] {
@@ -16076,29 +15643,11 @@ mod tests {
                     seq: 4,
                     epoch: 1,
                     frame: 0x10_0000,
-                    meta: cache::store::hot_page_pack(3, cache::store::HOT_PAGE_STATE_PROMOTED, 5, 2),
+                    meta: cache::store::hot_page_pack(3, cache::store::HOT_PAGE_STATE_REGION, 5, 2),
                 },
             );
         }
         with_store.host_flush();
-        let bytes_after: u64 = with_store
-            .memory
-            .read_record(promo_off + std::mem::offset_of!(cache::store::PromotionStore, bytes));
-        let claim_seq_after: u64 = with_store
-            .memory
-            .read_record(promo_off + std::mem::offset_of!(cache::store::PromotionStore, claim_seq));
-        assert_eq!(bytes_after, 0);
-        assert_eq!(claim_seq_after, 77, "claim_seq must stay monotonic across host_flush");
-        for i in 0..cache::store::PROMO_CLAIMS {
-            let c: u64 = with_store.memory.read_record(claims_off + i * 8);
-            assert_eq!(c, 0);
-        }
-        for i in 0..cache::store::PROMO_SAMPLES {
-            let s: cache::store::PromotionSample = with_store
-                .memory
-                .read_record(samples_off + i * size_of::<cache::store::PromotionSample>());
-            assert_eq!((s.epoch, s.packed), (0, 0));
-        }
         for i in 0..cache::store::HOT_PAGE_SET_LOCK_WORDS {
             let lock_w: u64 = with_store.memory.read_record(hot_locks_off + i * 8);
             assert_eq!(lock_w, 0);
@@ -16411,680 +15960,12 @@ mod tests {
     }
 
     #[test]
-    fn promotion_detached_preflight_and_commit_invariants() {
-        use super::runtime_cache_s1::{
-            DetachedPreflightInput, DetachedRefuse, PublishOutcome, commit_unready_record, preflight_detached_in,
-            state_acquire,
-        };
-        use std::cell::Cell;
-        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
-
-        let mut base_seg = cache::SegFill::default();
-        base_seg.reset(cache::REGION_HEAD as u64);
-        let base = DetachedPreflightInput {
-            code_chunk_owned: true,
-            chunk_records_count: 1,
-            seg: base_seg,
-            store_code_used: cache::REGION_HEAD as u64,
-            store_code_end: cache::REGION_HEAD as u64 + cache::store::CHUNK_BYTES,
-            store_rec_used: cache::FIRST_RECORD_OFFSET,
-            store_rec_end: cache::store::RECORD_CHUNK_BYTES,
-            owner_slot_at: cache::REGION_HEAD as u64 + 4,
-            code_size: 32,
-            rec_bytes: std::mem::size_of::<cache::Block>() as u64,
-            is_pic: false,
-            check_block_at: false,
-            oracle_ids_used: 0,
-            promo_bytes_used: 0,
-            promo_budget_bytes: 1 << 20,
-        };
-        let input_copy = base;
-        let abs = preflight_detached_in(base).unwrap();
-        assert_eq!(base, input_copy, "preflight must not mutate caller snapshot");
-        assert_eq!(abs.code, abs.start, "abs detached body uses zero lead");
-        assert_eq!(abs.code_end, abs.code + 32);
-        assert_eq!(abs.next_seg.hot_used, base.seg.hot_used, "want=0 never opens hot segment");
-        let pic = preflight_detached_in(DetachedPreflightInput { is_pic: true, ..base }).unwrap();
-        assert_eq!(pic.code, pic.start + u64::from(cache::PIC_LEAD), "pic detached body uses PIC_LEAD");
-
-        // Distinct refusal classes.
-        assert_eq!(
-            preflight_detached_in(DetachedPreflightInput { code_chunk_owned: false, ..base }),
-            Err(DetachedRefuse::PlacementExcluded)
-        );
-        assert_eq!(
-            preflight_detached_in(DetachedPreflightInput {
-                chunk_records_count: cache::store::CHUNK_MAX_RECORDS as u32,
-                ..base
-            }),
-            Err(DetachedRefuse::PlacementExcluded)
-        );
-        assert_eq!(
-            preflight_detached_in(DetachedPreflightInput {
-                check_block_at: true,
-                oracle_ids_used: cache::ORACLE_MAX as u32,
-                ..base
-            }),
-            Err(DetachedRefuse::OracleExhausted)
-        );
-        assert_eq!(
-            preflight_detached_in(DetachedPreflightInput { promo_budget_bytes: 16, ..base }),
-            Err(DetachedRefuse::BudgetExhausted)
-        );
-        assert_eq!(
-            preflight_detached_in(DetachedPreflightInput {
-                owner_slot_at: base.store_code_used + (1u64 << 28),
-                ..base
-            }),
-            Err(DetachedRefuse::BranchOutOfReach)
-        );
-
-        // Checked commit stops after on_ready without publishing into L2.
-        let gens = [const { AtomicU32::new(1) }; 4];
-        let mut blk = test_block(0x1000, 0x1000, u64::MAX, 3, cache::DETACHED, [1, 0], cache::BLOCK_UNREADY);
-        let events = Cell::new(0u32);
-        let blk_ptr: *mut cache::Block = &raw mut blk;
-        assert_eq!(
-            commit_unready_record(
-                |_| unsafe { &*blk_ptr },
-                |_| blk_ptr,
-                &gens,
-                &|| 0,
-                1,
-                1,
-                1,
-                |_| true,
-                || true,
-                || 1,
-                || events.set(events.get() | 1),
-                |id| {
-                    assert_eq!(id, 1);
-                    assert_eq!(state_acquire(unsafe { &*blk_ptr }), cache::BLOCK_READY);
-                    events.set(events.get() | 2);
-                },
-                |_| panic!("unexpected retire"),
-            ),
-            Ok(())
-        );
-        assert_eq!(events.get(), 3);
-        let mut stalled = test_block(0x1000, 0x1000, u64::MAX, 3, cache::DETACHED, [1, 0], cache::BLOCK_UNREADY);
-        let st_ptr: *mut cache::Block = &raw mut stalled;
-        let retired = Cell::new(false);
-        assert_eq!(
-            commit_unready_record(
-                |_| unsafe { &*st_ptr },
-                |_| st_ptr,
-                &gens,
-                &|| 0,
-                1,
-                1,
-                1,
-                |_| false,
-                || true,
-                || 1,
-                || panic!("on_commit must not run on stale mark"),
-                |_| panic!("on_ready must not run on stale mark"),
-                |_| retired.set(true),
-            ),
-            Err(PublishOutcome::Stale)
-        );
-        assert!(retired.get());
-        let mut flushed_blk = test_block(0x1000, 0x1000, u64::MAX, 3, cache::DETACHED, [1, 0], cache::BLOCK_UNREADY);
-        let fl_ptr: *mut cache::Block = &raw mut flushed_blk;
-        assert_eq!(
-            commit_unready_record(
-                |_| unsafe { &*fl_ptr },
-                |_| fl_ptr,
-                &gens,
-                &|| 0,
-                1,
-                1,
-                1,
-                |_| true,
-                || true,
-                || 2,
-                || panic!("on_commit must not run on flushed epoch"),
-                |_| panic!("on_ready must not run on flushed epoch"),
-                |_| panic!("flushed must not touch block record"),
-            ),
-            Err(PublishOutcome::Flushed)
-        );
-        assert_eq!(gens[0].load(SeqCst), 1);
-    }
-
-    #[test]
-    fn promotion_chunk_reach_and_precompile_preflight() {
-        use super::runtime_cache_s1::{
-            DetachedPossibleInput, DetachedRefuse, chunk_can_reach_slot, preflight_detached_possible,
-        };
-        let chunk_start = cache::REGION_HEAD as u64;
-        let chunk_end = chunk_start + cache::store::CHUNK_BYTES;
-
-        // Same chunk and ±127 MiB reach succeed for both absolute and PIC.
-        for is_pic in [false, true] {
-            assert!(chunk_can_reach_slot(chunk_start + 4, chunk_start, chunk_end, is_pic));
-            assert!(chunk_can_reach_slot(chunk_start + (127 << 20) + 4, chunk_start, chunk_end, is_pic));
-            assert!(chunk_can_reach_slot(
-                chunk_start + (128 << 20) + 4,
-                chunk_start + (1 << 20),
-                chunk_start + (1 << 20) + cache::store::CHUNK_BYTES,
-                is_pic
-            ));
-            // Forward exact reach: min_entry - owner_slot_at == +(1<<27) - 4 fits, +(1<<27) misses.
-            let min_entry = chunk_start + (128 << 20) + u64::from(if is_pic { cache::PIC_LEAD } else { 0 }) + u64::from(exec::ENTRY_OFFSET);
-            assert!(chunk_can_reach_slot(
-                min_entry - ((1 << 27) - 4),
-                chunk_start + (128 << 20),
-                chunk_end + (128 << 20),
-                is_pic
-            ));
-            assert!(!chunk_can_reach_slot(
-                min_entry - (1 << 27),
-                chunk_start + (128 << 20),
-                chunk_end + (128 << 20),
-                is_pic
-            ));
-            // Backward exact reach: min_entry - owner_slot_at == -(1<<27) fits, -(1<<27) - 4 misses.
-            let min_entry_0 = chunk_start + u64::from(if is_pic { cache::PIC_LEAD } else { 0 }) + u64::from(exec::ENTRY_OFFSET);
-            assert!(chunk_can_reach_slot(min_entry_0 + (1 << 27), chunk_start, chunk_end, is_pic));
-            assert!(!chunk_can_reach_slot(min_entry_0 + (1 << 27) + 4, chunk_start, chunk_end, is_pic));
-            // Far chunks (>128 MiB apart) reject.
-            assert!(!chunk_can_reach_slot(chunk_start + (129 << 20) + 4, chunk_start, chunk_end, is_pic));
-        }
-
-        // Minimum space boundary distinguishes abs (ENTRY_OFFSET + 4 = 8) from PIC (PIC_LEAD + 8 = 24).
-        assert!(chunk_can_reach_slot(chunk_start + 4, chunk_start, chunk_start + 8, false));
-        assert!(!chunk_can_reach_slot(chunk_start + 4, chunk_start, chunk_start + 8, true));
-        assert!(chunk_can_reach_slot(chunk_start + 4, chunk_start, chunk_start + 24, true));
-        assert!(!chunk_can_reach_slot(chunk_start + 4, chunk_start + 1, chunk_start + 16, false));
-
-        let base = DetachedPossibleInput {
-            code_chunk_owned: true,
-            chunk_records_count: 1,
-            store_code_used: chunk_start,
-            store_code_end: chunk_end,
-            store_rec_used: cache::FIRST_RECORD_OFFSET,
-            store_rec_end: cache::store::RECORD_CHUNK_BYTES,
-            owner_slot_at: chunk_start + 4,
-            is_pic: false,
-            check_block_at: false,
-            oracle_ids_used: 0,
-            promo_bytes_used: 0,
-            promo_budget_bytes: 1 << 20,
-        };
-        assert_eq!(preflight_detached_possible(base), Ok(()));
-        assert_eq!(preflight_detached_possible(DetachedPossibleInput { is_pic: true, ..base }), Ok(()));
-
-        // Exact refusal classification.
-        assert_eq!(
-            preflight_detached_possible(DetachedPossibleInput {
-                owner_slot_at: chunk_start + (1 << 28),
-                ..base
-            }),
-            Err(DetachedRefuse::BranchOutOfReach)
-        );
-        assert_eq!(
-            preflight_detached_possible(DetachedPossibleInput { code_chunk_owned: false, ..base }),
-            Err(DetachedRefuse::PlacementExcluded)
-        );
-        assert_eq!(
-            preflight_detached_possible(DetachedPossibleInput {
-                chunk_records_count: cache::store::CHUNK_MAX_RECORDS as u32,
-                ..base
-            }),
-            Err(DetachedRefuse::PlacementExcluded)
-        );
-        assert_eq!(
-            preflight_detached_possible(DetachedPossibleInput { store_rec_end: 0, ..base }),
-            Err(DetachedRefuse::PlacementExcluded)
-        );
-        assert_eq!(
-            preflight_detached_possible(DetachedPossibleInput {
-                store_code_end: chunk_start + 8,
-                is_pic: true,
-                ..base
-            }),
-            Err(DetachedRefuse::PlacementExcluded)
-        );
-        assert_eq!(
-            preflight_detached_possible(DetachedPossibleInput {
-                store_rec_used: cache::store::RECORD_CHUNK_BYTES,
-                ..base
-            }),
-            Err(DetachedRefuse::PlacementExcluded)
-        );
-        assert_eq!(
-            preflight_detached_possible(DetachedPossibleInput {
-                check_block_at: true,
-                oracle_ids_used: cache::ORACLE_MAX as u32,
-                ..base
-            }),
-            Err(DetachedRefuse::OracleExhausted)
-        );
-        assert_eq!(
-            preflight_detached_possible(DetachedPossibleInput {
-                promo_bytes_used: 1 << 20,
-                ..base
-            }),
-            Err(DetachedRefuse::BudgetExhausted)
-        );
-        assert_eq!(
-            preflight_detached_possible(DetachedPossibleInput { promo_budget_bytes: 16, ..base }),
-            Err(DetachedRefuse::BudgetExhausted)
-        );
-    }
-
-    fn rewritten_pic_header() -> u32 {
-        let mut buf = [0u8; 4];
-        let mut links = [exec::LinkPoint { offset: 0, target: 0, word: 0 }; exec::MAX_LINK_POINTS];
-        natemu_abi::pic::rewrite(&mut buf, &[], &mut links, 0, false).expect("header rewrite");
-        u32::from_le_bytes(buf)
-    }
-
-    #[test]
-    fn promotion_check_links_region_evidence_and_k1_audit() {
-        let store = cache::store::Layout::new(2, 2 << 20);
-        let ram = 2 << 20;
-        let store_off = exec::BACKING_BYTES;
-        let mem = Memory::with_size(store_off + store.backing_bytes() as usize + ram).unwrap();
-        let gram = unsafe { GuestRam::new(0, ram as u64, mem.0 as u64 + store_off as u64 + store.backing_bytes() as u64) };
-        let area = Area {
-            memory: &mem,
-            vcpu: 0,
-            vcpus: 1,
-            epoch: 0,
-            base: 0,
-            ram: gram,
-            store,
-            store_offset: store_off,
-            debug: crate::debug::Settings::defaults(),
-        };
-        let hdr_off = store_off + store.lookup_at() as usize;
-        let mut hdr: cache::store::Header = unsafe { std::mem::zeroed() };
-        (hdr.regions, hdr.guest_pages, hdr.epoch, hdr.code_limit, hdr.record_limit) =
-            (2, store.guest_pages, 1, store.code_bytes(), store.records_bytes());
-        mem.write_record(hdr_off, hdr);
-        let mut ctl: cache::Control = unsafe { std::mem::zeroed() };
-        ctl.store_regions = 2;
-        ctl.slot_contexts = [cache::NO_CONTEXT; cache::DISPATCH_SLOTS];
-        ctl.slot_contexts[1] = 3;
-        area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, ctl);
-        for i in 0..exec::probe::THUNKS as u32 {
-            let at = exec::probe::offset(i);
-            for (k, &w) in exec::probe::words(i).iter().enumerate() {
-                area.write_record(cache::code_at(at + 4 * k as u64), w);
-            }
-        }
-        let b_word = |from: u64, to: u64| -> u32 {
-            0x1400_0000u32 | ((((to.wrapping_sub(from) as i64) >> 2) as u32) & 0x03ff_ffff)
-        };
-        let code_backing = |row_off: u64| store_off + cache::store::backing(row_off) as usize;
-
-        // Place 6 records in chunk 0 (region 0):
-        // 0: public SLOTTED abs `a` (rip=0x1000)
-        // 1: DETACHED abs `d` (rip=0x1000, outgoing link -> `u`)
-        // 2: public SLOTTED | PIC | TRANSLATION `p` (rip=0x1200)
-        // 3: DETACHED | PIC `dp` (rip=0x3200, alias sharing identity with `p`)
-        // 4: public unslotted `u` (rip=0x4000, link point at offset 8)
-        // 5: public unslotted x87 run-test block `ux` (rip=0x5000)
-        let rec_base = store_off + store.records_at() as usize;
-        let c0 = cache::REGION_HEAD as u64;
-        let rec_stride = std::mem::size_of::<cache::Block>().next_multiple_of(16) as u64;
-        let mut ids = [0u32; 6];
-        for i in 0..6 {
-            ids[i] = ((cache::FIRST_RECORD_OFFSET + i as u64 * rec_stride) >> 4) as u32;
-        }
-        let ct = rec_base + store.chunks_offset() as usize;
-        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, epoch), 1u64);
-        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, owner), 0u32);
-        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, count), 6u32);
-        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, records), ids);
-
-        let write_blk = |idx: usize, blk: cache::Block| {
-            mem.write_record(rec_base + (u64::from(ids[idx]) << 4) as usize, blk);
-        };
-        let mut a = test_block(0x1000, 0x1000, u64::MAX, 3, cache::TIER0 | cache::SLOTTED, [1, 0], cache::BLOCK_READY);
-        (a.code, a.code_size, a.owner) = (c0 as u32, 32, 0);
-        let mut d = test_block(0x1000, 0x1000, u64::MAX, 3, cache::DETACHED, [1, 0], cache::BLOCK_READY);
-        (d.code, d.code_size, d.owner) = ((c0 + 0x40) as u32, 32, 0);
-        let mut p = test_block(0x1200, 0x2000, u64::MAX, 3, cache::TIER0 | cache::SLOTTED | cache::PIC | cache::TRANSLATION, [1, 0], cache::BLOCK_READY);
-        (p.code, p.code_size, p.owner) = ((c0 + 0xa0) as u32, 32, 0);
-        let mut dp = test_block(0x3200, 0x2000, u64::MAX, 3, cache::DETACHED | cache::PIC, [1, 0], cache::BLOCK_READY);
-        (dp.code, dp.code_size, dp.owner) = ((c0 + 0xe0) as u32, 48, 0);
-        let mut u = test_block(0x4000, 0x4000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
-        (u.code, u.code_size, u.owner) = ((c0 + 0x140) as u32, 32, 0);
-        u.links[0] = exec::LinkPoint { offset: 8, target: 0x1000, word: 0xd280_0000 };
-        let mut ux = test_block(0x5000, 0x5000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
-        (ux.code, ux.code_size, ux.owner) = ((c0 + 0x180) as u32, 64, 0);
-
-        d.links[0] = exec::LinkPoint { offset: 8, target: 0x4000, word: 0xd280_0000 };
-        // Populate NOP slots, SVC words, PIC prologues, and x87 run test words.
-        mem.write_record(code_backing(u64::from(a.code) + 4), exec::NOP);
-        mem.write_record(code_backing(u64::from(p.code) - 4), natemu_abi::pic::AND_PAGE);
-        mem.write_record(code_backing(u64::from(p.code)), rewritten_pic_header());
-        mem.write_record(code_backing(u64::from(p.code) + 4), exec::NOP);
-        mem.write_record(code_backing(u64::from(dp.code) - 4), natemu_abi::pic::AND_PAGE);
-        mem.write_record(code_backing(u64::from(dp.code)), rewritten_pic_header());
-        mem.write_record(code_backing(u64::from(d.code) + 8), 0xd280_0000u32);
-        mem.write_record(code_backing(u64::from(d.code) + 12), b_word(u64::from(d.code) + 12, u.entry_at(0)));
-        mem.write_record(code_backing(u64::from(u.code) + 8), 0xd280_0000u32);
-        mem.write_record(code_backing(u64::from(u.code) + 12), natemu_abi::pic::SVC_LINK);
-        // Valid x87 run test in `ux`: `ldrb w0, [x28, #X87_RUN]; cbnz w0, +12` (e=20), `RUN_END_TRAP` (20..44), `b entry+8` (44).
-        let ldrb_x87 = 0x3940_0380u32 | (exec::frame::X87_RUN << 10);
-        mem.write_record(code_backing(u64::from(ux.code) + 4), ldrb_x87);
-        mem.write_record(code_backing(u64::from(ux.code) + 8), 0x3500_0060u32);
-        for (k, &w) in exec::RUN_END_TRAP.iter().enumerate() {
-            mem.write_record(code_backing(u64::from(ux.code) + 20 + 4 * k as u64), w);
-        }
-        mem.write_record(code_backing(u64::from(ux.code) + 44), exec::run_return_word_at(44));
-
-        for (idx, blk) in [a, d, p, dp, u, ux].into_iter().enumerate() {
-            write_blk(idx, blk);
-        }
-        assert_eq!(check_links(area), Ok((2, 1)), "NOP slots and valid detached outgoing link pass");
-
-        // Patch both slotted entries to exact detached targets: passes audit!
-        let a_slot = u64::from(a.code) + 4;
-        let p_slot = u64::from(p.code) + 4;
-        mem.write_record(code_backing(a_slot), b_word(a_slot, d.entry_at(0)));
-        mem.write_record(code_backing(p_slot), b_word(p_slot, dp.entry_at(0)));
-        assert_eq!(check_links(area), Ok((2, 1)), "valid SLOTTED -> DETACHED abs and PIC pass");
-
-        // Occupancy & region_evidence accounting: detached excluded from code_size/public maps, counted separately!
-        let stats = k1_stats(area);
-        assert_eq!(stats.code_size[0], 4, "only public code blocks count in code_size");
-        assert_eq!(stats.detached_blocks, 2);
-        assert_eq!(stats.detached_code_bytes, 32 + 48);
-        let ev = region_evidence(area).unwrap();
-        assert_eq!(ev.local_edges.len(), 1, "detached outgoing local link still recorded");
-        assert_eq!(
-            (ev.local_edges[0].source_rip, ev.local_edges[0].target_rip),
-            (0x1000, 0x4000)
-        );
-        // Even linking to ux.entry + 8 works, while unslotted-no-runtest (u2) and slotted (a) entry + 8 fail!
-        let u_svc = u64::from(u.code) + 12;
-        mem.write_record(code_backing(u_svc), b_word(u_svc, ux.entry_at(0) + 8));
-        assert_eq!(check_links(area), Ok((2, 2)), "verified x87 run-test skip admits entry + 8");
-        mem.write_record(code_backing(u_svc), b_word(u_svc, u.entry_at(0) + 8));
-        assert!(check_links(area).is_err(), "untested block entry + 8 must NOT be admitted");
-        mem.write_record(code_backing(u_svc), b_word(u_svc, a.entry_at(0) + 8));
-        assert!(check_links(area).is_err(), "SLOTTED entry + 8 must NEVER be admitted");
-        // Ordinary link to detached target must fail!
-        mem.write_record(code_backing(u_svc), b_word(u_svc, d.entry_at(0)));
-        assert!(check_links(area).is_err(), "ordinary link must not target DETACHED record");
-        mem.write_record(code_backing(u_svc), natemu_abi::pic::SVC_LINK);
-
-        // Invalid slot targets must all fail:
-        mem.write_record(code_backing(a_slot), b_word(a_slot, d.entry_at(0) + 4));
-        assert!(check_links(area).is_err(), "branch into middle of detached rejected");
-        mem.write_record(code_backing(a_slot), b_word(a_slot, u.entry_at(0)));
-        assert!(check_links(area).is_err(), "slot branch to public record rejected");
-        let mut d_bad = d;
-        d_bad.rip = 0x9000;
-        write_blk(1, d_bad);
-        mem.write_record(code_backing(a_slot), b_word(a_slot, d.entry_at(0)));
-        assert!(check_links(area).is_err(), "abs rip mismatch rejected");
-        d_bad = d;
-        d_bad.page_generations = [2, 0];
-        write_blk(1, d_bad);
-        assert!(check_links(area).is_err(), "generation mismatch rejected");
-        write_blk(1, d);
-        mem.write_record(code_backing(p_slot), b_word(p_slot, d.entry_at(0)));
-        assert!(check_links(area).is_err(), "PIC slotted target without PIC flag rejected");
-
-        // Reject malformed DETACHED/SLOTTED records in `check_links`.
-        mem.write_record(code_backing(p_slot), exec::NOP);
-        mem.write_record(code_backing(a_slot), exec::NOP);
-        assert_eq!(check_links(area), Ok((2, 1)));
-        let compat32 = ((exec::CodeMode::Compat32 as u64) << 2) | 3;
-        for bad_d in [
-            cache::Block { flags: d.flags | cache::STEP, ..d },
-            cache::Block { flags: d.flags | cache::TAIL_FLAG, ..d },
-            cache::Block { flags: d.flags | cache::STI_FIRST, ..d },
-            cache::Block { flags: d.flags | cache::INTERPRETED, ..d },
-            cache::Block { spec: 1, ..d },
-            cache::Block { code_size: exec::ENTRY_OFFSET, ..d },
-            cache::Block { guest_bytes: 0, ..d },
-            cache::Block { source_gpa: [0x1000, 0x2000], ..d },
-            cache::Block { context: compat32, ..d },
-        ] {
-            write_blk(1, bad_d);
-            assert!(check_links(area).is_err(), "bad DETACHED flags/invariants should fail");
-        }
-        write_blk(1, d);
-        for bad_a in [
-            cache::Block { flags: a.flags & !cache::TIER0, ..a },
-            cache::Block { flags: a.flags | cache::STI_FIRST, ..a },
-            cache::Block { flags: a.flags | cache::STEP, ..a },
-            cache::Block { flags: a.flags | cache::TAIL_FLAG, ..a },
-            cache::Block { flags: a.flags | cache::INTERPRETED, ..a },
-            cache::Block { spec: 1, ..a },
-            cache::Block { guest_bytes: 0, ..a },
-            cache::Block { source_gpa: [0x1000, 0x2000], ..a },
-            cache::Block { context: compat32, ..a },
-        ] {
-            write_blk(0, bad_a);
-            assert!(check_links(area).is_err(), "bad SLOTTED flags/invariants should fail");
-        }
-    }
-
-    #[test]
-    fn promotion_check_links_form_local_detached_bypass() {
-        let store = cache::store::Layout::new(2, 2 << 20);
-        let ram = 2 << 20;
-        let store_off = exec::BACKING_BYTES;
-        let mem = Memory::with_size(store_off + store.backing_bytes() as usize + ram).unwrap();
-        let gram = unsafe { GuestRam::new(0, ram as u64, mem.0 as u64 + store_off as u64 + store.backing_bytes() as u64) };
-        let area = Area {
-            memory: &mem,
-            vcpu: 0,
-            vcpus: 1,
-            epoch: 0,
-            base: 0,
-            ram: gram,
-            store,
-            store_offset: store_off,
-            debug: crate::debug::Settings::defaults(),
-        };
-        let hdr_off = store_off + store.lookup_at() as usize;
-        let mut hdr: cache::store::Header = unsafe { std::mem::zeroed() };
-        (hdr.regions, hdr.guest_pages, hdr.epoch, hdr.code_limit, hdr.record_limit) =
-            (2, store.guest_pages, 1, store.code_bytes(), store.records_bytes());
-        mem.write_record(hdr_off, hdr);
-        let mut ctl: cache::Control = unsafe { std::mem::zeroed() };
-        ctl.store_regions = 2;
-        ctl.slot_contexts = [cache::NO_CONTEXT; cache::DISPATCH_SLOTS];
-        ctl.slot_contexts[1] = 3;
-        area.write_record(cache::LOOKUP_OFFSET + cache::CONTROL, ctl);
-        for i in 0..exec::probe::THUNKS as u32 {
-            let at = exec::probe::offset(i);
-            for (k, &w) in exec::probe::words(i).iter().enumerate() {
-                area.write_record(cache::code_at(at + 4 * k as u64), w);
-            }
-        }
-        let b_word = |from: u64, to: u64| -> u32 {
-            0x1400_0000u32 | ((((to.wrapping_sub(from) as i64) >> 2) as u32) & 0x03ff_ffff)
-        };
-        let code_backing = |row_off: u64| store_off + cache::store::backing(row_off) as usize;
-
-        // Records in chunk 0:
-        // 0: SLOTTED abs `a` (rip=0x1000, gpa=0x1000)
-        // 1: DETACHED abs `d` (rip=0x1000, gpa=0x1000, self-loop link point at 8 -> 0x1000)
-        // 2: SLOTTED | PIC | TRANSLATION `p` (rip=0x1200, gpa=0x2000)
-        // 3: DETACHED | PIC `dp` (rip=0x3200, gpa=0x2000)
-        // 4: same-page abs `s_abs` (rip=0x1080, gpa=0x1000, link -> 0x1000)
-        // 5: same-page PIC | TRANSLATION `s_pic` (rip=0x7280, gpa=0x2000, link -> 0x7200)
-        // 6: cross-page abs `s_cross` (rip=0x4000, gpa=0x4000, link -> 0x1000)
-        // 7: 2-page abs `s_two` (rip=0x0ff0, gpa=[0x9000, 0x1000], link -> 0x1000)
-        // 8: GUARDED abs `g` (rip=0x1000, gpa=0x1000, dead gen [0, 0] for forward test)
-        let rec_base = store_off + store.records_at() as usize;
-        let c0 = cache::REGION_HEAD as u64;
-        let rec_stride = std::mem::size_of::<cache::Block>().next_multiple_of(16) as u64;
-        let mut ids = [0u32; 9];
-        for i in 0..9 {
-            ids[i] = ((cache::FIRST_RECORD_OFFSET + i as u64 * rec_stride) >> 4) as u32;
-        }
-        let ct = rec_base + store.chunks_offset() as usize;
-        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, epoch), 1u64);
-        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, owner), 0u32);
-        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, count), 9u32);
-        mem.write_record(ct + std::mem::offset_of!(cache::store::ChunkTable, records), ids);
-
-        let write_blk = |idx: usize, blk: cache::Block| {
-            mem.write_record(rec_base + (u64::from(ids[idx]) << 4) as usize, blk);
-        };
-        let mut a = test_block(0x1000, 0x1000, u64::MAX, 3, cache::TIER0 | cache::SLOTTED, [1, 0], cache::BLOCK_READY);
-        (a.code, a.code_size, a.owner) = (c0 as u32, 32, 0);
-        let mut d = test_block(0x1000, 0x1000, u64::MAX, 3, cache::DETACHED, [1, 0], cache::BLOCK_READY);
-        (d.code, d.code_size, d.owner) = ((c0 + 0x40) as u32, 32, 0);
-        d.links[0] = exec::LinkPoint { offset: 8, target: 0x1000, word: 0xd280_0000 };
-        let mut p = test_block(0x1200, 0x2000, u64::MAX, 3, cache::TIER0 | cache::SLOTTED | cache::PIC | cache::TRANSLATION, [1, 0], cache::BLOCK_READY);
-        (p.code, p.code_size, p.owner) = ((c0 + 0xa0) as u32, 32, 0);
-        let mut dp = test_block(0x3200, 0x2000, u64::MAX, 3, cache::DETACHED | cache::PIC, [1, 0], cache::BLOCK_READY);
-        (dp.code, dp.code_size, dp.owner) = ((c0 + 0xe0) as u32, 48, 0);
-        dp.links[0] = exec::LinkPoint { offset: 8, target: 0x3200, word: natemu_abi::pic::load_base(0) };
-        let mut s_abs = test_block(0x1080, 0x1000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
-        (s_abs.code, s_abs.code_size, s_abs.owner) = ((c0 + 0x140) as u32, 32, 0);
-        s_abs.links[0] = exec::LinkPoint { offset: 8, target: 0x1000, word: 0xd280_0000 };
-        let mut s_pic = test_block(0x7280, 0x2000, u64::MAX, 3, cache::PIC | cache::TRANSLATION, [1, 0], cache::BLOCK_READY);
-        (s_pic.code, s_pic.code_size, s_pic.owner) = ((c0 + 0x1a0) as u32, 32, 0);
-        s_pic.links[0] = exec::LinkPoint { offset: 8, target: 0x7200, word: natemu_abi::pic::load_base(0) };
-        let mut s_cross = test_block(0x4000, 0x4000, u64::MAX, 3, 0, [1, 0], cache::BLOCK_READY);
-        (s_cross.code, s_cross.code_size, s_cross.owner) = ((c0 + 0x200) as u32, 32, 0);
-        s_cross.links[0] = exec::LinkPoint { offset: 8, target: 0x1000, word: 0xd280_0000 };
-        let mut s_two = test_block(0x0ff0, 0x9000, 0x1000, 3, 0, [1, 1], cache::BLOCK_READY);
-        (s_two.code, s_two.code_size, s_two.owner) = ((c0 + 0x240) as u32, 32, 0);
-        s_two.guest_bytes = 32;
-        s_two.links[0] = exec::LinkPoint { offset: 8, target: 0x1000, word: 0xd280_0000 };
-        let mut g = test_block(0x1000, 0x1000, u64::MAX, 3, cache::GUARDED, [0, 0], cache::BLOCK_READY);
-        (g.code, g.code_size, g.owner) = ((c0 + 0x300) as u32, 32, 0);
-
-        let a_slot = u64::from(a.code) + 4;
-        let p_slot = u64::from(p.code) + 4;
-        let d_svc = u64::from(d.code) + 12;
-        let dp_svc = u64::from(dp.code) + 12;
-        let s_abs_svc = u64::from(s_abs.code) + 12;
-        let s_pic_svc = u64::from(s_pic.code) + 12;
-        let s_cross_svc = u64::from(s_cross.code) + 12;
-        let s_two_svc = u64::from(s_two.code) + 12;
-        let g_stub = u64::from(g.code) - u64::from(g.guard_lead());
-
-        // Populate admitted code/slots/stubs.
-        mem.write_record(code_backing(a_slot), b_word(a_slot, d.entry_at(0)));
-        mem.write_record(code_backing(u64::from(p.code) - 4), natemu_abi::pic::AND_PAGE);
-        mem.write_record(code_backing(u64::from(p.code)), rewritten_pic_header());
-        mem.write_record(code_backing(p_slot), b_word(p_slot, dp.entry_at(0)));
-        mem.write_record(code_backing(u64::from(dp.code) - 4), natemu_abi::pic::AND_PAGE);
-        mem.write_record(code_backing(u64::from(dp.code)), rewritten_pic_header());
-        mem.write_record(code_backing(u64::from(s_pic.code) - 4), natemu_abi::pic::AND_PAGE);
-        mem.write_record(code_backing(u64::from(s_pic.code)), rewritten_pic_header());
-
-        for (base, first) in [
-            (u64::from(d.code), 0xd280_0000u32),
-            (u64::from(dp.code), natemu_abi::pic::load_base(0)),
-            (u64::from(s_abs.code), 0xd280_0000u32),
-            (u64::from(s_pic.code), natemu_abi::pic::load_base(0)),
-            (u64::from(s_cross.code), 0xd280_0000u32),
-            (u64::from(s_two.code), 0xd280_0000u32),
-        ] {
-            mem.write_record(code_backing(base + 8), first);
-            mem.write_record(code_backing(base + 12), natemu_abi::pic::SVC_LINK);
-        }
-        let g_words = g.guard_stub(ctl.guest_state_va);
-        for (k, &w) in g_words.iter().enumerate() {
-            mem.write_record(code_backing(g_stub + 4 * k as u64), w);
-        }
-        for (idx, blk) in [a, d, p, dp, s_abs, s_pic, s_cross, s_two, g].into_iter().enumerate() {
-            write_blk(idx, blk);
-        }
-
-        // Valid same-page Form::Local links (abs, abs self-loop, 2-page abs page-2, PIC, PIC self-loop) pass!
-        mem.write_record(code_backing(d_svc), b_word(d_svc, d.entry_at(0)));
-        mem.write_record(code_backing(s_abs_svc), b_word(s_abs_svc, d.entry_at(0)));
-        mem.write_record(code_backing(s_two_svc), b_word(s_two_svc, d.entry_at(0)));
-        mem.write_record(code_backing(dp_svc), b_word(dp_svc, dp.entry_at(0)));
-        mem.write_record(code_backing(s_pic_svc), b_word(s_pic_svc, dp.entry_at(0)));
-        assert_eq!(check_links(area), Ok((6, 5)), "active DETACHED abs + PIC Form::Local links pass");
-
-        // Unredirected DETACHED target must be rejected (both abs and PIC).
-        mem.write_record(code_backing(a_slot), exec::NOP);
-        assert!(check_links(area).is_err(), "link to unredirected abs DETACHED rejected");
-        mem.write_record(code_backing(a_slot), b_word(a_slot, d.entry_at(0)));
-        mem.write_record(code_backing(p_slot), exec::NOP);
-        assert!(check_links(area).is_err(), "link to unredirected PIC DETACHED rejected");
-        mem.write_record(code_backing(p_slot), b_word(p_slot, dp.entry_at(0)));
-        assert_eq!(check_links(area), Ok((6, 5)));
-
-        // Middle of DETACHED record (+4) rejected.
-        mem.write_record(code_backing(s_abs_svc), b_word(s_abs_svc, d.entry_at(0) + 4));
-        assert!(check_links(area).is_err(), "branch into middle of DETACHED rejected");
-        mem.write_record(code_backing(s_abs_svc), b_word(s_abs_svc, d.entry_at(0)));
-
-        // Cross-page abs link to active DETACHED rejected.
-        mem.write_record(code_backing(s_cross_svc), b_word(s_cross_svc, d.entry_at(0)));
-        assert!(check_links(area).is_err(), "cross-page abs link to DETACHED rejected");
-        mem.write_record(code_backing(s_cross_svc), natemu_abi::pic::SVC_LINK);
-
-        // Cross-page PIC link (even with matching page offset & frame!) rejected.
-        let mut s_pic_cross = s_pic;
-        s_pic_cross.links[0].target = 0x8200;
-        write_blk(5, s_pic_cross);
-        assert!(check_links(area).is_err(), "cross-page PIC link to DETACHED rejected");
-        write_blk(5, s_pic);
-
-        // Cross-context link to active DETACHED rejected.
-        write_blk(4, cache::Block { context: 4, ..s_abs });
-        assert!(check_links(area).is_err(), "cross-context link to DETACHED rejected");
-        write_blk(4, s_abs);
-
-        // entry + 8 on SLOTTED rejected.
-        mem.write_record(code_backing(s_abs_svc), b_word(s_abs_svc, a.entry_at(0) + 8));
-        assert!(check_links(area).is_err(), "entry + 8 on SLOTTED rejected");
-        mem.write_record(code_backing(s_abs_svc), b_word(s_abs_svc, d.entry_at(0)));
-
-        // Guard forward to DETACHED record rejected.
-        mem.write_record(code_backing(g_stub), b_word(g_stub, d.entry_at(0)));
-        assert!(check_links(area).is_err(), "guard forward to DETACHED entry rejected");
-        mem.write_record(code_backing(g_stub), b_word(g_stub, u64::from(d.code)));
-        assert!(check_links(area).is_err(), "guard forward to DETACHED code base rejected");
-        mem.write_record(code_backing(g_stub), g_words[0]);
-        assert_eq!(check_links(area), Ok((6, 5)));
-    }
-
-    #[test]
     fn promotion_k1_and_json_report_all_fields() {
         let mut ctl: cache::Control = unsafe { core::mem::zeroed() };
         let v0 = serde_json::to_value(K1::new(&ctl)).unwrap();
         assert!(v0.get("promotion").is_none(), "empty promotion stats omitted from K1");
 
         ctl.promotion_stats = cache::PromotionStats {
-            nominated: 10,
-            distinct_owners: 4,
-            forced_nominations: 1,
-            attempts: 9,
-            installed: 5,
-            placed_detached: 6,
-            detached_samples: 42,
-            stale_refused: 1,
-            unmapped_refused: 2,
-            split_gen_refused: 3,
-            unsupported_state_refused: 4,
-            claim_collisions: 5,
-            host_declined: 6,
-            pic_ineligible: 7,
-            pic_unproved: 8,
-            placement_excluded: 9,
-            branch_out_of_reach: 10,
-            budget_refused: 11,
-            oracle_refused: 12,
-            revalidation_failed: 13,
-            races: 14,
-            compile_ticks: 24_000,
-            committed_bytes: 4096,
-            abandoned_bytes: 512,
-            deferred_queued: 2,
-            deferred_expired: 1,
-            store_flushes: 3,
             warm_pages: 4,
             turnover_attempts: 5,
             turnover_committed: 3,
@@ -17095,591 +15976,11 @@ mod tests {
         let p = v1.get("promotion").expect("non-empty promotion stats included in K1");
         let parsed: serde_json::Value = serde_json::from_str(&promotion_json(&ctl.promotion_stats)).unwrap();
         assert_eq!(p, &parsed);
-        for key in [
-            "nominated",
-            "distinct_owners",
-            "forced_nominations",
-            "attempts",
-            "installed",
-            "placed_detached",
-            "detached_samples",
-            "stale_refused",
-            "unmapped_refused",
-            "split_gen_refused",
-            "unsupported_state_refused",
-            "claim_collisions",
-            "host_declined",
-            "pic_ineligible",
-            "pic_unproved",
-            "placement_excluded",
-            "branch_out_of_reach",
-            "budget_refused",
-            "oracle_refused",
-            "revalidation_failed",
-            "races",
-            "compile_us",
-            "compile_ticks",
-            "committed_bytes",
-            "abandoned_bytes",
-            "deferred_queued",
-            "deferred_expired",
-            "store_flushes",
-            "warm_pages",
-            "turnover_attempts",
-            "turnover_committed",
-            "turnover_aborted",
-            "fallback_stops",
-        ] {
-            assert!(p.get(key).is_some(), "missing promotion telemetry field {key}");
-        }
-        assert_eq!(p["detached_samples"], 42);
-        assert_eq!(p["compile_us"], ticks_ns(24_000) / 1000);
-        assert_eq!(p["store_flushes"], 3);
         assert_eq!(p["warm_pages"], 4);
         assert_eq!(p["turnover_attempts"], 5);
         assert_eq!(p["turnover_committed"], 3);
         assert_eq!(p["turnover_aborted"], 2);
         assert_eq!(p["fallback_stops"], 1);
-    }
-
-    #[test]
-    fn promote_translation_validates_protocol_context_and_breakpoints() {
-        let store = cache::store::Layout::new(1, 2 << 20);
-        let ram = 2 << 20;
-        let store_off = exec::BACKING_BYTES;
-        let mem = Memory::with_size(store_off + store.backing_bytes() as usize + ram).unwrap();
-        let gram = unsafe { GuestRam::new(0, ram as u64, mem.0 as u64 + store_off as u64 + store.backing_bytes() as u64) };
-        let area = Area {
-            memory: &mem,
-            vcpu: 0,
-            vcpus: 1,
-            epoch: 0,
-            base: 0,
-            ram: gram,
-            store,
-            store_offset: store_off,
-            debug: crate::debug::Settings::defaults(),
-        };
-        let mut compiler = Compiler::with_features(Path::new("fexc"), u64::MAX, None);
-        let mut state: State = unsafe { core::mem::zeroed() };
-        state.cpu.cr0 = exec::CR0_PG | exec::CR0_PE;
-        state.cpu.efer = exec::EFER_LMA | exec::EFER_LME;
-        state.cpu.seg[exec::SREG_CS].attributes = exec::ATTR_L | exec::ATTR_P;
-        let ctx = state.cpu.code_context();
-
-        let base_req = exec::PromoteRequest {
-            rip: 0x40_1000,
-            context: ctx,
-            source_gpa: 0x5000,
-            page_gen: 1,
-            bytes_len: 4096,
-            is_pic: 0,
-            _pad: 0,
-            bytes: [0x90; 4096],
-        };
-        // Malformed protocol payloads return Err.
-        for bad in [
-            exec::PromoteRequest { bytes_len: 0, ..base_req },
-            exec::PromoteRequest { rip: 0x40_1800, bytes_len: 2049, ..base_req },
-            exec::PromoteRequest { source_gpa: u64::MAX, ..base_req },
-            exec::PromoteRequest { source_gpa: 0x5004, ..base_req },
-            exec::PromoteRequest { context: ((exec::CodeMode::Compat32 as u64) << 2) | 3, ..base_req },
-        ] {
-            area.write_record(exec::STAGING_OFFSET, bad);
-            assert!(promote_translation(area, &mut compiler, &state, &mut ()).is_err());
-        }
-        // Context mismatch declines cleanly (both generic mismatch and CPL3 -> CPL0 shift) without parking or erroring.
-        area.write_record(exec::STAGING_OFFSET, exec::PromoteRequest { context: ctx ^ (1 << 8), ..base_req });
-        assert_eq!(promote_translation(area, &mut compiler, &state, &mut ()).unwrap(), exec::REPLY_PROMOTE_DECLINED);
-        state.cpu.cpl = 3;
-        let cpl3_ctx = state.cpu.code_context();
-        state.cpu.cpl = 0;
-        area.write_record(exec::STAGING_OFFSET, exec::PromoteRequest { context: cpl3_ctx, ..base_req });
-        assert_eq!(promote_translation(area, &mut compiler, &state, &mut ()).unwrap(), exec::REPLY_PROMOTE_DECLINED);
-
-        // Armed breakpoint at req.rip declines cleanly before hitting fexc.
-        state.cpu.dr[0] = base_req.rip;
-        state.cpu.dr[5] = 1;
-        area.write_record(exec::STAGING_OFFSET, base_req);
-        assert_eq!(promote_translation(area, &mut compiler, &state, &mut ()).unwrap(), exec::REPLY_PROMOTE_DECLINED);
-
-        // Stale Control::fetched LEAF_DIRTY from an earlier translation must NOT poison REQUEST_PROMOTE.
-        state.cpu.dr[5] = 0;
-        state.cpu.cpl = 3;
-        let cpl3_ctx = state.cpu.code_context();
-        area.write_record(
-            cache::LOOKUP_OFFSET + cache::CONTROL + std::mem::offset_of!(cache::Control, fetched),
-            u64::from(cache::LEAF_DIRTY),
-        );
-        compiler.runtime_code = true;
-        area.write_record(exec::STAGING_OFFSET, exec::PromoteRequest { context: cpl3_ctx, ..base_req });
-        let _ = promote_translation(area, &mut compiler, &state, &mut ());
-        assert!(!compiler.runtime_code, "REQUEST_PROMOTE must not inherit stale Control::fetched");
-    }
-
-    #[test]
-    fn promotion_classify_entry_pic_aliases_and_post_nop_after_slot_patch() {
-        let b1 = test_block(
-            0x5555_0010_0120,
-            0x9000,
-            u64::MAX,
-            3,
-            cache::TIER0 | cache::SLOTTED | cache::PIC | cache::GUARDED,
-            [1, 0],
-            cache::BLOCK_READY,
-        );
-        let mut b2 = b1;
-        b2.rip = 0x7777_0020_0120;
-        let dp = test_block(
-            0x5555_0010_0120,
-            0x9000,
-            u64::MAX,
-            3,
-            cache::DETACHED | cache::PIC,
-            [1, 0],
-            cache::BLOCK_READY,
-        );
-
-        let full = cache::CODE_VA + 0x2000 - 4;
-        let code = cache::CODE_VA + 0x2000;
-        let entry = cache::CODE_VA + 0x2000 + u64::from(exec::ENTRY_OFFSET);
-        let stub = full - u64::from(cache::GUARD_LEAD);
-
-        for (alias, alias_rip) in [(&b1, b1.rip), (&b2, b2.rip)] {
-            let run_rip = (alias.rip & !0xfff) | (alias.rip & 0xfff);
-            // Guard stub (before full entry): x0 = alias_rip
-            let g = runtime_cache_s1::classify_entry_in(alias, stub, alias_rip, full, code, entry, run_rip, true)
-                .expect("guard stub classified");
-            assert_eq!((g.rip, g.pic_word, g.in_guard), (alias_rip, None, true));
-
-            // Full PIC entry (`entry - 8`, `AND_PAGE`): pic_word = Some(0)
-            let w0 = runtime_cache_s1::classify_entry_in(alias, full, alias_rip, full, code, entry, run_rip, false)
-                .expect("full PIC entry");
-            assert_eq!((w0.rip, w0.pic_word, w0.in_guard), (alias_rip, Some(0), false));
-            assert_eq!((w0.entry_start, w0.entry_end), (full, entry + 4));
-
-            // `entry - 4` (page-base store prologue word): pic_word = Some(1)
-            let w1 = runtime_cache_s1::classify_entry_in(alias, code, alias_rip & !0xfff, full, code, entry, run_rip, false)
-                .expect("prologue word 1");
-            assert_eq!((w1.rip, w1.pic_word, w1.in_guard), (alias_rip, Some(1), false));
-
-            // Slot (`entry`, whether NOP or already patched to B) AND post-NOP (`entry + 4`):
-            // both yield pic_word = Some(2) (`ENTRY_STOPS + 2`) and `running_rip`.
-            for pc in [entry, entry + 4] {
-                let w2 = runtime_cache_s1::classify_entry_in(alias, pc, 0xdead_beef, full, code, entry, run_rip, false)
-                    .expect("slot and post-NOP entry+4 stay classified on SLOTTED PIC owner");
-                assert_eq!((w2.rip, w2.pic_word, w2.in_guard), (run_rip, Some(2), false));
-                assert_eq!((w2.entry_start, w2.entry_end), (full, entry + 4));
-            }
-            assert!(runtime_cache_s1::classify_entry_in(alias, entry + 8, 0, full, code, entry, run_rip, false).is_none());
-        }
-
-        // Detached PIC entry: `full` (`AND_PAGE`), `code` (page-base store), and `entry` are valid entries
-        // (for Lever A L1/indirect bypass), whereas `entry + 4` is NOT entry (`SLOTTED` only)!
-        let d_code = cache::CODE_VA + 0x3000;
-        let d_full = d_code - 4;
-        let d_entry = d_code + u64::from(exec::ENTRY_OFFSET);
-        let d_alias = 0x7777_0020_0120;
-        let d_w0 = runtime_cache_s1::classify_entry_in(&dp, d_full, d_alias, d_full, d_code, d_entry, d_alias, false)
-            .expect("detached PIC full entry");
-        assert_eq!((d_w0.rip, d_w0.pic_word, d_w0.entry_start, d_w0.entry_end), (d_alias, Some(0), d_full, d_entry));
-        let d_w1 = runtime_cache_s1::classify_entry_in(&dp, d_code, d_alias & !0xfff, d_full, d_code, d_entry, d_alias, false)
-            .expect("detached PIC code base-store entry");
-        assert_eq!((d_w1.rip, d_w1.pic_word, d_w1.entry_start, d_w1.entry_end), (d_alias, Some(1), d_full, d_entry));
-        let d_hit = runtime_cache_s1::classify_entry_in(&dp, d_entry, 0, d_full, d_code, d_entry, d_alias, false)
-            .expect("detached PIC body entry");
-        assert_eq!((d_hit.rip, d_hit.pic_word, d_hit.entry_start, d_hit.entry_end), (d_alias, Some(2), d_full, d_entry));
-        assert!(runtime_cache_s1::classify_entry_in(&dp, d_entry + 4, 0, d_full, d_code, d_entry, d_alias, false).is_none());
-    }
-
-    #[test]
-    fn promotion_sampling_exclusions_step_tail_guard_and_pic_prologue() {
-        use runtime_cache_s1::{NominationGate, nomination_gate_in};
-
-        let mut owner = test_block(
-            0x5555_0010_0120,
-            0x9000,
-            u64::MAX,
-            3,
-            cache::TIER0 | cache::SLOTTED | cache::PIC | cache::GUARDED,
-            [1, 0],
-            cache::BLOCK_READY,
-        );
-        owner.code = 0x2000;
-        owner.code_size = 64;
-        owner.guest_bytes = 8;
-        let entry = cache::CODE_VA + 0x2000 + u64::from(exec::ENTRY_OFFSET);
-        let full = cache::CODE_VA + 0x2000 - 4;
-        let stub = full - u64::from(cache::GUARD_LEAD);
-
-        // Excluded: promotion off/slot (< PROMOTION_IDENTICAL), dispatch PC, probe PC, no block.
-        assert_eq!(
-            nomination_gate_in(cache::store::PROMOTION_SLOT, false, false, Some(&owner), Some(7), entry, entry, owner.rip, true, exec::NOP),
-            NominationGate::Excluded
-        );
-        assert_eq!(
-            nomination_gate_in(cache::store::PROMOTION_FEXC, true, false, Some(&owner), Some(7), entry, entry, owner.rip, true, exec::NOP),
-            NominationGate::Excluded
-        );
-        assert_eq!(
-            nomination_gate_in(cache::store::PROMOTION_FEXC, false, true, Some(&owner), Some(7), entry, entry, owner.rip, true, exec::NOP),
-            NominationGate::Excluded
-        );
-        assert_eq!(
-            nomination_gate_in(cache::store::PROMOTION_FEXC, false, false, None, None, entry, entry, owner.rip, true, exec::NOP),
-            NominationGate::Excluded
-        );
-
-        // Excluded: STEP and TAIL_FLAG private blocks.
-        let step_blk = cache::Block { flags: owner.flags | cache::STEP, ..owner };
-        let tail_blk = cache::Block { flags: owner.flags | cache::TAIL_FLAG, ..owner };
-        assert_eq!(
-            nomination_gate_in(cache::store::PROMOTION_FEXC, false, false, Some(&step_blk), Some(7), entry, entry, owner.rip, true, exec::NOP),
-            NominationGate::Excluded
-        );
-        assert_eq!(
-            nomination_gate_in(cache::store::PROMOTION_FEXC, false, false, Some(&tail_blk), Some(7), entry, entry, owner.rip, true, exec::NOP),
-            NominationGate::Excluded
-        );
-
-        // Excluded: guard stub (`elr < entry`) and PIC prologues (`entry - 8`, `entry - 4`, stale PAGE_BASE).
-        for pre_pc in [stub, stub + 4, full, full + 4] {
-            assert_eq!(
-                nomination_gate_in(cache::store::PROMOTION_FEXC, false, false, Some(&owner), Some(7), pre_pc, entry, 0xdead_0120, true, exec::NOP),
-                NominationGate::Excluded
-            );
-        }
-
-        // Detached block hits count DetachedHit, never nominate.
-        let det_blk = cache::Block { flags: cache::DETACHED | cache::PIC, ..owner };
-        assert_eq!(
-            nomination_gate_in(cache::store::PROMOTION_FEXC, false, false, Some(&det_blk), Some(7), entry, entry, owner.rip, true, 0xd503_201f),
-            NominationGate::DetachedHit
-        );
-
-        // Already patched owner slot (`slot_word != NOP`) is excluded.
-        assert_eq!(
-            nomination_gate_in(cache::store::PROMOTION_FEXC, false, false, Some(&owner), Some(7), entry, entry, owner.rip, true, 0x1400_0001),
-            NominationGate::Excluded
-        );
-
-        // Eligible at `entry` or `entry + 4` with `running_rip` sharing low 12 bits!
-        assert_eq!(
-            nomination_gate_in(cache::store::PROMOTION_FEXC, false, false, Some(&owner), Some(7), entry + 4, entry, 0x7777_0020_0120, true, exec::NOP),
-            NominationGate::Eligible { owner_id: 7, rip: 0x7777_0020_0120, context: 3, is_pic: true }
-        );
-    }
-
-    #[test]
-    fn promotion_preflight_refusal_preserves_cursors_and_post_commit_retains_bytes() {
-        use cache::store::{PROMO_CLAIMS, PROMO_SAMPLES};
-        use runtime_cache_s1::{DetachedPreflightInput, DetachedRefuse, preflight_detached_in};
-
-        let mut seg = cache::SegFill::default();
-        seg.reset(0x10_1000);
-        let base = DetachedPreflightInput {
-            code_chunk_owned: true,
-            chunk_records_count: 1,
-            seg,
-            store_code_used: 0x10_1000,
-            store_code_end: 0x10_2000,
-            store_rec_used: 0x2000,
-            store_rec_end: 0x4000,
-            owner_slot_at: 0x10_0400,
-            code_size: 128,
-            rec_bytes: 128,
-            is_pic: false,
-            check_block_at: true,
-            oracle_ids_used: 4,
-            promo_bytes_used: 0,
-            promo_budget_bytes: 512,
-        };
-        let snap = base;
-        let ok = preflight_detached_in(base).expect("valid preflight succeeds");
-        assert_eq!(base, snap, "preflight takes snapshot by value without mutating caller input");
-        assert_eq!(ok.code_end, base.store_code_used + 128);
-        assert_eq!(ok.rec_end, base.store_rec_used + 128);
-        assert_eq!(ok.promo_bytes, 256);
-        assert_eq!(ok.next_seg.stats[3], base.seg.stats[3] + 128);
-
-        for (bad, want) in [
-            (DetachedPreflightInput { code_chunk_owned: false, ..base }, DetachedRefuse::PlacementExcluded),
-            (
-                DetachedPreflightInput { store_code_used: 0x10_1fc0, ..base },
-                DetachedRefuse::PlacementExcluded,
-            ),
-            (
-                DetachedPreflightInput { oracle_ids_used: cache::ORACLE_MAX as u32, check_block_at: true, ..base },
-                DetachedRefuse::OracleExhausted,
-            ),
-            (DetachedPreflightInput { promo_budget_bytes: 64, ..base }, DetachedRefuse::BudgetExhausted),
-            (
-                DetachedPreflightInput { owner_slot_at: base.store_code_used + (1 << 28), ..base },
-                DetachedRefuse::BranchOutOfReach,
-            ),
-        ] {
-            assert_eq!(preflight_detached_in(bad), Err(want));
-        }
-
-        // Reserve budget + commit refusal after commit (Abandon via armed != 0):
-        // byte charge remains in PromoStore::bytes (`abandoned_bytes` accounted) until `reclaim_promo_store_in`.
-        let claims: Vec<AtomicU64> = (0..PROMO_CLAIMS).map(|_| AtomicU64::new(0)).collect();
-        let samples: Vec<[AtomicU64; 2]> = (0..PROMO_SAMPLES).map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect();
-        let seq = AtomicU64::new(0);
-        let bytes_counter = AtomicU64::new(0);
-        let direct_links = AtomicU64::new(0);
-        let budget = 256u64;
-
-        let tok = runtime_cache_s1::claim_promotion_in(&claims, &seq, 5).unwrap();
-        assert!(runtime_cache_s1::try_reserve_promotion_budget_in(&bytes_counter, budget, 192));
-        let mut owner = test_block(0x1000, 0x1000, u64::MAX, 3, cache::TIER0 | cache::SLOTTED, [1, 0], cache::BLOCK_READY);
-        (owner.code, owner.code_size, owner.guest_bytes) = (0x2000, 64, 8);
-        let mut cand = test_block(0x1000, 0x1000, u64::MAX, 3, cache::DETACHED, [1, 0], cache::BLOCK_READY);
-        (cand.code, cand.code_size, cand.guest_bytes, cand.stamp) = (0x2100, 64, 8, 1);
-        let branch = runtime_cache_s1::branch_in_reach(0x2000 + 4, 0x2100 + 4).unwrap();
-        let mut stats = cache::PromotionStats::default();
-        let res = runtime_cache_s1::try_commit_promotion_in(
-            5,
-            &owner,
-            &cand,
-            true,
-            true,
-            true,
-            true,
-            0,
-            1,
-            1,
-            tok,
-            branch,
-            192,
-            exec::NOP,
-            &claims,
-            &direct_links,
-            || 1, // armed != 0 forces Abandon after commit!
-            || false,
-            &mut stats,
-            |_| 0,
-            |_| false,
-            |_, _, _| unreachable!(),
-            |_, _, _| {},
-        );
-        assert_eq!(res, runtime_cache_s1::PromoCommit::Abandon);
-        assert_eq!(direct_links.load(SeqCst), 1);
-        assert_eq!(stats.abandoned_bytes, 192);
-        assert_eq!(bytes_counter.load(SeqCst), 192, "abandoned bytes remain charged until flush/reclaim");
-        assert!(!runtime_cache_s1::try_reserve_promotion_budget_in(&bytes_counter, budget, 128), "retained charge blocks new reserve beyond budget");
-
-        let hot_set_locks: Vec<AtomicU64> = (0..cache::store::HOT_PAGE_SET_LOCK_WORDS)
-            .map(|_| AtomicU64::new(u64::MAX))
-            .collect();
-        let hot_pages: Vec<[AtomicU64; 4]> = (0..cache::store::HOT_PAGES)
-            .map(|_| [AtomicU64::new(2), AtomicU64::new(1), AtomicU64::new(0x1000), AtomicU64::new(1)])
-            .collect();
-        runtime_cache_s1::reclaim_promo_store_in(&bytes_counter, &claims, &samples, &hot_set_locks, &hot_pages);
-        assert_eq!(bytes_counter.load(SeqCst), 0);
-        assert!(hot_set_locks.iter().all(|w| w.load(SeqCst) == 0));
-        assert!(hot_pages.iter().all(|h| h.iter().all(|w| w.load(SeqCst) == 0)));
-        assert!(runtime_cache_s1::try_reserve_promotion_budget_in(&bytes_counter, budget, 128));
-    }
-
-    #[test]
-    fn promotion_peek_next_code_chunk_region_skip_and_limits() {
-        use cache::store::{CHUNK_BYTES, CHUNKS_PER_REGION, REGION_CODE, code_start, row_offset};
-        use runtime_cache_s1::peek_next_code_chunk;
-
-        let regions = 2u64;
-        let code_limit = regions * REGION_CODE;
-
-        // First chunk in region 0 starts at REGION_HEAD.
-        let p0 = peek_next_code_chunk(0, code_limit, CHUNKS_PER_REGION, REGION_CODE, regions, 0)
-            .expect("chunk 0 available");
-        assert_eq!(p0, (0, 0, code_start(0), code_start(0) + CHUNK_BYTES));
-
-        // Region chunk cap skips into region 1 without mutating caller state.
-        let p_skip = peek_next_code_chunk(
-            CHUNK_BYTES * 2,
-            code_limit,
-            2,
-            REGION_CODE,
-            regions,
-            0,
-        )
-        .expect("skips to region 1");
-        assert_eq!(
-            p_skip,
-            (
-                REGION_CODE,
-                CHUNKS_PER_REGION as usize,
-                code_start(1),
-                code_start(1) + CHUNK_BYTES,
-            )
-        );
-
-        // byte_cap clamps row_end and triggers region skip when cur_in_r >= byte_cap.
-        let cap = cache::MIN_REGION_CAP;
-        let p_cap = peek_next_code_chunk(0, code_limit, CHUNKS_PER_REGION, cap, regions, 0)
-            .expect("clamped chunk 0");
-        assert_eq!(p_cap.3, code_start(0) + cap.min(CHUNK_BYTES));
-        let p_cap_skip = peek_next_code_chunk(cap, code_limit, CHUNKS_PER_REGION, cap, regions, 0)
-            .expect("skips past byte_cap to region 1");
-        assert_eq!(p_cap_skip.0, REGION_CODE);
-
-        // test_reserved shifts start +64 on the first chunk of the last region.
-        let p_res = peek_next_code_chunk(
-            REGION_CODE,
-            code_limit,
-            CHUNKS_PER_REGION,
-            REGION_CODE,
-            regions,
-            1,
-        )
-        .expect("last region first chunk reserved");
-        assert_eq!(p_res.2, row_offset(REGION_CODE) + 64);
-
-        // Exhausted code_limit returns None.
-        assert_eq!(
-            peek_next_code_chunk(code_limit, code_limit, CHUNKS_PER_REGION, REGION_CODE, regions, 0),
-            None
-        );
-        assert_eq!(
-            peek_next_code_chunk(
-                code_limit - CHUNK_BYTES + 1,
-                code_limit,
-                CHUNKS_PER_REGION,
-                REGION_CODE,
-                regions,
-                0
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn promotion_chunk_can_reach_slot_requires_min_entry_reach() {
-        use super::runtime_cache_s1::{
-            DetachedPossibleInput, DetachedRefuse, branch_in_reach, chunk_can_reach_slot,
-            preflight_detached_possible,
-        };
-
-        let chunk_start = 0x0020_0000u64;
-        let chunk_end = 0x0024_0000u64;
-        let owner_slot_at = 0x0822_0004u64;
-
-        // `max_entry` (0x0023_fff4) is within -128 MiB of `owner_slot_at`, whereas `min_entry`
-        // at chunk start (0x0020_0004 abs / 0x0020_0014 PIC) is out of reach.
-        assert!(branch_in_reach(owner_slot_at, 0x0023_fff4).is_some());
-        for (is_pic, min_entry, just_short_used, exact_reach_used) in [
-            (false, 0x0020_0004u64, 0x0021_fff0u64, 0x0022_0000u64),
-            (true, 0x0020_0014u64, 0x0021_ffe0u64, 0x0021_fff0u64),
-        ] {
-            assert!(branch_in_reach(owner_slot_at, min_entry).is_none());
-            assert!(!chunk_can_reach_slot(owner_slot_at, chunk_start, chunk_end, is_pic));
-            assert!(!chunk_can_reach_slot(owner_slot_at, just_short_used, chunk_end, is_pic));
-            assert!(chunk_can_reach_slot(owner_slot_at, exact_reach_used, chunk_end, is_pic));
-
-            let input = DetachedPossibleInput {
-                code_chunk_owned: true,
-                chunk_records_count: 1,
-                store_code_used: chunk_start,
-                store_code_end: chunk_end,
-                store_rec_used: cache::FIRST_RECORD_OFFSET,
-                store_rec_end: cache::store::RECORD_CHUNK_BYTES,
-                owner_slot_at,
-                is_pic,
-                check_block_at: false,
-                oracle_ids_used: 0,
-                promo_bytes_used: 0,
-                promo_budget_bytes: 1 << 20,
-            };
-            assert_eq!(preflight_detached_possible(input), Err(DetachedRefuse::BranchOutOfReach));
-            assert_eq!(
-                preflight_detached_possible(DetachedPossibleInput {
-                    store_code_used: exact_reach_used,
-                    ..input
-                }),
-                Ok(())
-            );
-        }
-    }
-
-    #[test]
-    fn promotion_preflight_detached_preserves_hot_used_monotonicity() {
-        use super::runtime_cache_s1::{DetachedPreflightInput, preflight_detached_in};
-
-        let chunk_start = cache::REGION_HEAD as u64;
-        let chunk_end = chunk_start + cache::store::CHUNK_BYTES;
-        let mut seg = cache::SegFill::default();
-        seg.reset(chunk_start);
-        let mut code_used = chunk_start;
-
-        // Open a split segment (`S0`) in `store_code_chunk` so `seg.hot_used` advances into the hot zone.
-        let (s0_code, s0_hot) = seg
-            .reserve(&mut code_used, chunk_end, cache::store::REGION_CODE, 256, 64)
-            .expect("split segment opens");
-        assert_ne!(s0_hot, u64::MAX);
-        seg.hot_used = s0_hot + 64;
-        code_used = s0_code + 256;
-
-        // Subsequent detached fallback placements (`want = 0`) must keep `next_seg.hot_used >= seg.hot_used`
-        // so `Block::hot` stays monotonically non-decreasing in `ChunkTable::records` for `block_at_lookup`.
-        let layout1 = preflight_detached_in(DetachedPreflightInput {
-            code_chunk_owned: true,
-            chunk_records_count: 1,
-            seg,
-            store_code_used: code_used,
-            store_code_end: chunk_end,
-            store_rec_used: cache::FIRST_RECORD_OFFSET,
-            store_rec_end: cache::store::RECORD_CHUNK_BYTES,
-            owner_slot_at: s0_code + 4,
-            code_size: 48,
-            rec_bytes: std::mem::size_of::<cache::Block>() as u64,
-            is_pic: false,
-            check_block_at: false,
-            oracle_ids_used: 0,
-            promo_bytes_used: 0,
-            promo_budget_bytes: 1 << 20,
-        })
-        .expect("abs detached fallback preflight");
-        assert!(layout1.next_seg.hot_used >= seg.hot_used);
-        assert_eq!(layout1.next_seg.hot_used, seg.hot_used);
-
-        let layout2 = preflight_detached_in(DetachedPreflightInput {
-            code_chunk_owned: true,
-            chunk_records_count: 2,
-            seg: layout1.next_seg,
-            store_code_used: layout1.code_end,
-            store_code_end: chunk_end,
-            store_rec_used: layout1.rec_end,
-            store_rec_end: cache::store::RECORD_CHUNK_BYTES,
-            owner_slot_at: s0_code + 4,
-            code_size: 48,
-            rec_bytes: std::mem::size_of::<cache::Block>() as u64,
-            is_pic: true,
-            check_block_at: false,
-            oracle_ids_used: 0,
-            promo_bytes_used: layout1.promo_bytes,
-            promo_budget_bytes: 1 << 20,
-        })
-        .expect("pic detached fallback preflight");
-        assert!(layout2.next_seg.hot_used >= layout1.next_seg.hot_used);
-
-        let hot_table = [
-            s0_hot as u32,
-            layout1.next_seg.hot_used as u32,
-            layout2.next_seg.hot_used as u32,
-        ];
-        assert!(hot_table.windows(2).all(|w| w[0] <= w[1]));
-        let (mut lo, mut hi) = (0usize, hot_table.len());
-        let query = (s0_hot + 4) as u32;
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if hot_table[mid] <= query {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        assert_eq!(lo.checked_sub(1), Some(0), "binary search finds split S0 hot copy");
     }
 
     #[test]
@@ -17759,7 +16060,6 @@ mod tests {
         let mut stats0 = cache::PromotionStats::default();
         let mut stats1 = cache::PromotionStats::default();
 
-        let mb_off = cache::store::MULTIBLOCK_OFF;
         // Sample 1: Cold (no prefer_fexc, no stop, no queue).
         assert!(!record_hot_page_sample_in(
             &entries, &set_locks, frame_a, 5, true, 1, 2, 3, 20, 2, &mut q0, &mut stats0, &get_epoch, &cur_gen
@@ -17809,7 +16109,6 @@ mod tests {
         let mut saw_claimed_at_g2 = true;
         let retired = service_hot_page_queue_in(
             &entries,
-            mb_off,
             &mut q1,
             1,
             &mut stats1,
@@ -17838,7 +16137,6 @@ mod tests {
         // vCPU 0's stale queued entry (expected_gen=5 != cur_gen=6) is discarded without retiring again.
         assert!(!service_hot_page_queue_in(
             &entries,
-            mb_off,
             &mut q0,
             1,
             &mut stats0,
@@ -17868,7 +16166,6 @@ mod tests {
         gens[3].store(6, SeqCst);
         let ok = service_hot_page_entry_in(
             &entries,
-            mb_off,
             1,
             frame_b,
             5,
@@ -17937,7 +16234,6 @@ mod tests {
                 barrier.wait();
                 let won = service_hot_page_entry_in(
                     &entries,
-                    cache::store::MULTIBLOCK_OFF,
                     1,
                     frame,
                     10,
@@ -18078,8 +16374,8 @@ mod tests {
     }
 
     #[test]
-    fn hot_page_sampling_gate_and_legacy_decoupling() {
-        use super::runtime_cache_s1::{NominationGate, hot_page_sample_gate_in, nomination_gate_in};
+    fn hot_page_sampling_gate() {
+        use super::runtime_cache_s1::hot_page_sample_gate_in;
 
         let make_blk = |flags: u32, hot_size: u32, gpa0: u64, gen0: u32| -> cache::Block {
             let mut b = test_block(0x40_1000, gpa0, u64::MAX, 3, flags, [gen0, 0], cache::BLOCK_READY);
@@ -18094,69 +16390,38 @@ mod tests {
         let pic_tier0 = make_blk(cache::TRANSLATION | cache::PIC | cache::TIER0, 0, 0x13_0000, 6);
         let fexc_blk = make_blk(cache::RELOCATABLE, 0, 0x14_0000, 7);
 
-        let mb_off = cache::store::MULTIBLOCK_OFF;
-        // Accepts plain TIER0, copied/split TIER0 (hot_size != 0), and TRANSLATION | PIC | TIER0.
+        // Accepts plain TIER0, copied/split TIER0 (hot_size != 0), TRANSLATION | PIC | TIER0, and 64-bit fexc.
         assert_eq!(
-            hot_page_sample_gate_in(cache::store::PROMOTION_HOT_PAGE, mb_off, false, false, Some(&plain_tier0), true),
+            hot_page_sample_gate_in(true, false, false, Some(&plain_tier0), true),
             Some((0x11_0000, 4, true))
         );
         assert_eq!(
-            hot_page_sample_gate_in(cache::store::PROMOTION_HOT_PAGE, mb_off, false, false, Some(&copied_split_tier0), true),
+            hot_page_sample_gate_in(true, false, false, Some(&copied_split_tier0), true),
             Some((0x12_0000, 5, true))
         );
         assert_eq!(
-            hot_page_sample_gate_in(cache::store::PROMOTION_HOT_PAGE, mb_off, false, false, Some(&pic_tier0), true),
+            hot_page_sample_gate_in(true, false, false, Some(&pic_tier0), true),
             Some((0x13_0000, 6, true))
         );
+        assert_eq!(
+            hot_page_sample_gate_in(true, false, false, Some(&fexc_blk), true),
+            Some((0x14_0000, 7, false))
+        );
 
-        // Rejects fexc (non-TIER0) when multiblock == off, dispatch/probe PCs, stale gens, non-hot-page mode, and STEP/TAIL/SYSTEM/INTERPRETED.
-        assert_eq!(
-            hot_page_sample_gate_in(cache::store::PROMOTION_HOT_PAGE, mb_off, false, false, Some(&fexc_blk), true),
-            None
-        );
-        assert_eq!(
-            hot_page_sample_gate_in(cache::store::PROMOTION_FEXC, mb_off, false, false, Some(&plain_tier0), true),
-            None
-        );
-        assert_eq!(
-            hot_page_sample_gate_in(cache::store::PROMOTION_HOT_PAGE, mb_off, true, false, Some(&plain_tier0), true),
-            None
-        );
-        assert_eq!(
-            hot_page_sample_gate_in(cache::store::PROMOTION_HOT_PAGE, mb_off, false, true, Some(&plain_tier0), true),
-            None
-        );
-        assert_eq!(
-            hot_page_sample_gate_in(cache::store::PROMOTION_HOT_PAGE, mb_off, false, false, Some(&plain_tier0), false),
-            None
-        );
+        // Rejects promotion=false, dispatch/probe PCs, stale gens, and STEP/TAIL/SYSTEM/INTERPRETED/DEAD.
+        assert_eq!(hot_page_sample_gate_in(false, false, false, Some(&plain_tier0), true), None);
+        assert_eq!(hot_page_sample_gate_in(false, false, false, Some(&fexc_blk), true), None);
+        assert_eq!(hot_page_sample_gate_in(true, true, false, Some(&plain_tier0), true), None);
+        assert_eq!(hot_page_sample_gate_in(true, false, true, Some(&plain_tier0), true), None);
+        assert_eq!(hot_page_sample_gate_in(true, false, false, Some(&plain_tier0), false), None);
         for bad_flag in [cache::STEP, cache::TAIL_FLAG, cache::SYSTEM, cache::INTERPRETED, cache::DEAD] {
             let b = make_blk(cache::TIER0 | bad_flag, 0, 0x15_0000, 1);
             assert_eq!(
-                hot_page_sample_gate_in(cache::store::PROMOTION_HOT_PAGE, mb_off, false, false, Some(&b), true),
+                hot_page_sample_gate_in(true, false, false, Some(&b), true),
                 None,
                 "bad flag {bad_flag:#x} must be rejected"
             );
         }
-
-        // Legacy `nomination_gate_in` explicitly rejects `PROMOTION_HOT_PAGE` even on a SLOTTED block.
-        let slotted = make_blk(cache::TIER0 | cache::SLOTTED, 0, 0x16_0000, 1);
-        let entry = u64::from(slotted.code) + u64::from(exec::ENTRY_OFFSET);
-        assert_eq!(
-            nomination_gate_in(
-                cache::store::PROMOTION_HOT_PAGE,
-                false,
-                false,
-                Some(&slotted),
-                Some(7),
-                entry,
-                entry,
-                slotted.rip,
-                true,
-                exec::NOP
-            ),
-            NominationGate::Excluded
-        );
     }
 
     #[test]
@@ -18232,7 +16497,6 @@ mod tests {
                         } else {
                             let _ = service_hot_page_entry_in(
                                 &entries,
-                                cache::store::MULTIBLOCK_OFF,
                                 epoch,
                                 way0_frame,
                                 5,
@@ -18513,10 +16777,7 @@ mod tests {
             service_hot_page_queue_in,
         };
 
-        let mb_vc = cache::store::MULTIBLOCK_ON;
-        let mb_off = cache::store::MULTIBLOCK_OFF;
-
-        // 1) Sampling gate under MULTIBLOCK_ON: accepts 64-bit fexc (not REGION/DETACHED/bits32), rejects REGION.
+        // 1) Sampling gate: accepts 64-bit fexc (not REGION/bits32), rejects REGION and promotion=false.
         let make_blk = |flags: u32, ctx: u64, gpa0: u64, gen0: u32| -> cache::Block {
             let mut b = test_block(0x40_1000, gpa0, u64::MAX, ctx, flags, [gen0, 0], cache::BLOCK_READY);
             b.code_size = 64;
@@ -18532,27 +16793,27 @@ mod tests {
         let fexc32 = make_blk(cache::RELOCATABLE, cpu32.code_context(), 0x13_0000, 5);
 
         assert_eq!(
-            hot_page_sample_gate_in(cache::store::PROMOTION_HOT_PAGE, mb_vc, false, false, Some(&fexc64), true),
+            hot_page_sample_gate_in(true, false, false, Some(&fexc64), true),
             Some((0x10_0000, 5, false))
         );
         assert_eq!(
-            hot_page_sample_gate_in(cache::store::PROMOTION_HOT_PAGE, mb_vc, false, false, Some(&fexc_pic), true),
+            hot_page_sample_gate_in(true, false, false, Some(&fexc_pic), true),
             Some((0x11_0000, 5, false))
         );
         assert_eq!(
-            hot_page_sample_gate_in(cache::store::PROMOTION_HOT_PAGE, mb_vc, false, false, Some(&region_blk), true),
+            hot_page_sample_gate_in(true, false, false, Some(&region_blk), true),
             None,
             "REGION blocks must never re-sample"
         );
         assert_eq!(
-            hot_page_sample_gate_in(cache::store::PROMOTION_HOT_PAGE, mb_vc, false, false, Some(&fexc32), true),
+            hot_page_sample_gate_in(true, false, false, Some(&fexc32), true),
             None,
             "32-bit compat fexc blocks must not sample for Variant C regions"
         );
         assert_eq!(
-            hot_page_sample_gate_in(cache::store::PROMOTION_HOT_PAGE, mb_off, false, false, Some(&fexc64), true),
+            hot_page_sample_gate_in(false, false, false, Some(&fexc64), true),
             None,
-            "multiblock=off must keep Stage 1 TIER0-only sampling"
+            "promotion=false must never sample"
         );
 
         let entries: Vec<[AtomicU64; 4]> = (0..cache::store::HOT_PAGES)
@@ -18576,7 +16837,7 @@ mod tests {
                 &entries, &set_locks, frame_fp, 5, false, 1, 2, 3, 4, 2, &mut q, &mut st, &get_epoch, &cur_gen
             ));
             assert!(!hot_page_prefers_fexc_in(&entries, frame_fp, 5, 1), "pure-fexc sample {s} < K_region must stay Cold (not Warm)");
-            assert!(!hot_page_prefers_region_in(&entries, mb_vc, frame_fp, 5, 1));
+            assert!(!hot_page_prefers_region_in(&entries, true, frame_fp, 5, 1));
             assert_eq!((st.warm_pages, q.count, q.fallback.valid), (0, 0, 0));
         }
         // Sample 4 == K_region: enters TurnoverPending, enqueues, no fallback stop yet.
@@ -18584,7 +16845,7 @@ mod tests {
             &entries, &set_locks, frame_fp, 5, false, 1, 2, 3, 4, 2, &mut q, &mut st, &get_epoch, &cur_gen
         ));
         assert!(hot_page_prefers_fexc_in(&entries, frame_fp, 5, 1));
-        assert!(!hot_page_prefers_region_in(&entries, mb_vc, frame_fp, 5, 1));
+        assert!(!hot_page_prefers_region_in(&entries, true, frame_fp, 5, 1));
         assert_eq!((st.warm_pages, q.count, q.fallback.valid, st.fallback_stops), (0, 1, 0, 0));
         // Sample 5: still < 6.
         assert!(!record_hot_page_sample_in(
@@ -18603,26 +16864,25 @@ mod tests {
         let mut claimed_fexc_g = false;
         assert!(service_hot_page_queue_in(
             &entries,
-            mb_vc,
             &mut q,
             1,
             &mut st,
             &get_epoch,
             &cur_gen,
             |f, g| {
-                claimed_region_g = hot_page_prefers_region_in(&entries, mb_vc, f, g, 1);
-                claimed_region_g1 = hot_page_prefers_region_in(&entries, mb_vc, f, g + 1, 1);
-                claimed_region_off = hot_page_prefers_region_in(&entries, mb_off, f, g + 1, 1);
+                claimed_region_g = hot_page_prefers_region_in(&entries, true, f, g, 1);
+                claimed_region_g1 = hot_page_prefers_region_in(&entries, true, f, g + 1, 1);
+                claimed_region_off = hot_page_prefers_region_in(&entries, false, f, g + 1, 1);
                 claimed_fexc_g = hot_page_prefers_fexc_in(&entries, f, g, 1);
                 retire_page_for_promotion_in(&gens, f, g, || 0).is_some()
             },
         ));
         assert!(claimed_region_g && claimed_region_g1 && !claimed_region_off && claimed_fexc_g);
         assert_eq!(gens[2].load(SeqCst), 6);
-        assert!(hot_page_prefers_region_in(&entries, mb_vc, frame_fp, 5, 1));
-        assert!(hot_page_prefers_region_in(&entries, mb_vc, frame_fp, 6, 1));
-        assert!(!hot_page_prefers_region_in(&entries, mb_vc, frame_fp, 7, 1));
-        assert!(!hot_page_prefers_region_in(&entries, mb_off, frame_fp, 6, 1));
+        assert!(hot_page_prefers_region_in(&entries, true, frame_fp, 5, 1));
+        assert!(hot_page_prefers_region_in(&entries, true, frame_fp, 6, 1));
+        assert!(!hot_page_prefers_region_in(&entries, true, frame_fp, 7, 1));
+        assert!(!hot_page_prefers_region_in(&entries, false, frame_fp, 6, 1));
         assert!(hot_page_prefers_fexc_in(&entries, frame_fp, 5, 1));
         assert!(hot_page_prefers_fexc_in(&entries, frame_fp, 6, 1));
         assert!(!hot_page_prefers_fexc_in(&entries, frame_fp, 7, 1));
@@ -18647,7 +16907,7 @@ mod tests {
             ));
         }
         assert!(hot_page_prefers_fexc_in(&entries, frame_mix, 5, 1));
-        assert!(!hot_page_prefers_region_in(&entries, mb_vc, frame_mix, 5, 1));
+        assert!(!hot_page_prefers_region_in(&entries, true, frame_mix, 5, 1));
         assert_eq!((stm.warm_pages, qm.count), (1, 0));
         // Sample 3 (fexc): stays Warm.
         assert!(!record_hot_page_sample_in(
@@ -18660,12 +16920,12 @@ mod tests {
         ));
         assert_eq!(qm.count, 1);
         assert!(service_hot_page_queue_in(
-            &entries, mb_vc, &mut qm, 1, &mut stm, &get_epoch, &cur_gen,
+            &entries, &mut qm, 1, &mut stm, &get_epoch, &cur_gen,
             |f, g| retire_page_for_promotion_in(&gens, f, g, || 0).is_some()
         ));
-        assert!(hot_page_prefers_region_in(&entries, mb_vc, frame_mix, 6, 1));
+        assert!(hot_page_prefers_region_in(&entries, true, frame_mix, 6, 1));
 
-        // 4) Pure TIER0 page under VARIANT_C: Cold -> Warm -> TurnoverPending -> REGION directly (zero double-turnover!).
+        // 4) Pure TIER0 page: Cold -> Warm -> TurnoverPending -> REGION directly (zero double-turnover!).
         let frame_t0 = 0x4000u64;
         let mut qt = cache::HotPageQueue::default();
         let mut stt = cache::PromotionStats::default();
@@ -18675,11 +16935,11 @@ mod tests {
             );
         }
         assert!(service_hot_page_queue_in(
-            &entries, mb_vc, &mut qt, 1, &mut stt, &get_epoch, &cur_gen,
+            &entries, &mut qt, 1, &mut stt, &get_epoch, &cur_gen,
             |f, g| retire_page_for_promotion_in(&gens, f, g, || 0).is_some()
         ));
         assert_eq!(stt.turnover_committed, 1);
-        assert!(hot_page_prefers_region_in(&entries, mb_vc, frame_t0, 6, 1));
+        assert!(hot_page_prefers_region_in(&entries, true, frame_t0, 6, 1));
 
         // 5) Failed retire rolls back Claimed -> Cold so prefers_region never leaks.
         let frame_rb = 0x5000u64;
@@ -18690,10 +16950,10 @@ mod tests {
                 &entries, &set_locks, frame_rb, 5, false, 1, 2, 3, 4, 2, &mut qrb, &mut strb, &get_epoch, &cur_gen
             );
         }
-        assert!(!service_hot_page_entry_in(&entries, mb_vc, 1, frame_rb, 5, &mut strb, &get_epoch, |_, _| false));
+        assert!(!service_hot_page_entry_in(&entries, 1, frame_rb, 5, &mut strb, &get_epoch, |_, _| false));
         assert_eq!(strb.turnover_aborted, 1);
-        assert!(!hot_page_prefers_region_in(&entries, mb_vc, frame_rb, 5, 1));
-        assert!(!hot_page_prefers_region_in(&entries, mb_vc, frame_rb, 6, 1));
+        assert!(!hot_page_prefers_region_in(&entries, true, frame_rb, 5, 1));
+        assert!(!hot_page_prefers_region_in(&entries, true, frame_rb, 6, 1));
         assert!(!hot_page_prefers_fexc_in(&entries, frame_rb, 5, 1));
     }
 
@@ -18965,7 +17225,6 @@ mod tests {
             retire_page_for_promotion_in, service_hot_page_queue_in, shared_at_ok, template_match,
             ForwardPlan, MappedPage,
         };
-        let mb = cache::store::MULTIBLOCK_ON;
         let entries: Vec<[AtomicU64; 4]> = (0..cache::store::HOT_PAGES)
             .map(|_| [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)])
             .collect();
@@ -18984,20 +17243,19 @@ mod tests {
                 &entries, &set_locks, frame, 5, false, 1, 2, 3, 4, 2, &mut q, &mut st, &get_epoch, &cur_gen,
             );
         }
-        assert_eq!(hot_page_region_mode_in(&entries, mb, frame, 5, 1), HotPageRegionMode::None);
+        assert_eq!(hot_page_region_mode_in(&entries, true, frame, 5, 1), HotPageRegionMode::None);
         let mut during_claimed_old = HotPageRegionMode::None;
         let mut during_claimed_new = HotPageRegionMode::None;
         assert!(service_hot_page_queue_in(
             &entries,
-            mb,
             &mut q,
             1,
             &mut st,
             &get_epoch,
             &cur_gen,
             |f, g| {
-                during_claimed_old = hot_page_region_mode_in(&entries, mb, f, g, 1);
-                during_claimed_new = hot_page_region_mode_in(&entries, mb, f, g + 1, 1);
+                during_claimed_old = hot_page_region_mode_in(&entries, true, f, g, 1);
+                during_claimed_new = hot_page_region_mode_in(&entries, true, f, g + 1, 1);
                 retire_page_for_promotion_in(&gens, f, g, || 0).is_some()
             },
         ));
@@ -19005,9 +17263,9 @@ mod tests {
         assert_eq!(during_claimed_new, HotPageRegionMode::Claimed);
         // After commit to HOT_PAGE_STATE_REGION (expected_gen == 6):
         // observing old gen 5 (publish-before-bump race) -> Claimed; observing gen 6 -> Active; gen 7 -> None.
-        assert_eq!(hot_page_region_mode_in(&entries, mb, frame, 5, 1), HotPageRegionMode::Claimed);
-        assert_eq!(hot_page_region_mode_in(&entries, mb, frame, 6, 1), HotPageRegionMode::Active);
-        assert_eq!(hot_page_region_mode_in(&entries, mb, frame, 7, 1), HotPageRegionMode::None);
+        assert_eq!(hot_page_region_mode_in(&entries, true, frame, 5, 1), HotPageRegionMode::Claimed);
+        assert_eq!(hot_page_region_mode_in(&entries, true, frame, 6, 1), HotPageRegionMode::Active);
+        assert_eq!(hot_page_region_mode_in(&entries, true, frame, 7, 1), HotPageRegionMode::None);
 
         // `template_match` finds `TRANSLATION | PIC | REGION` (when `allow_tier0 = false`), and `shared_at_ok`
         // accepts backward-entry regions (`span_lo < rip & 0xfff`) even near page end (`rip & 0xfff + guest_bytes > 4096`).

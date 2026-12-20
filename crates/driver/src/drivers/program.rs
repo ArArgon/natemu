@@ -2482,7 +2482,7 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
     }
 
     let mut machine = backing.machine(&mapped.iter().map(|m| m.1.clone()).collect::<Vec<_>>())?;
-    let promotion_bells = debug.translation.promotion.needs_bells();
+    let promotion_bells = debug.translation.promotion;
     if promotion_bells {
         machine.bells()?;
         let bell_off = exec::cache::LOOKUP_OFFSET
@@ -3071,7 +3071,7 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
         if let Ok(sup) = &supervision {
             for (v, out) in sup.outputs.iter().enumerate() {
                 if let Some(ran) = out
-                    && (debug.translation.multiblock
+                    && (debug.translation.promotion
                         || (ran.region_compiles | ran.region_declined | ran.region_admission_failures)
                             != 0)
                 {

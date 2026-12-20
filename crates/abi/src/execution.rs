@@ -71,7 +71,10 @@ use crate::{
 /// 69: Removed dead `pic-count` and `dispatch-study` features, `PIC_FRAMES` lookup area, and dead `Control` fields
 /// (`computed_stubs`, `tl1_walked`, `fkey_entries`, `fkey_full`, `slot_rebinds`, and `pic::count::MISS_*`).
 /// 70: Partition-wide host CPU identity overrides (`cache::HOST_CPU`, [`crate::cpu::HostCpu`]) in `GLOBAL_VA`.
-pub const MODE: u64 = 70;
+/// 71: Removed legacy `SLOTTED`/`DETACHED` promotion (`PROMOTION_SLOT`/`IDENTICAL`/`FEXC`, `REQUEST_PROMOTE`,
+/// `PromotionNomination`/`PromotionDeferred`, `Control::multiblock`); Variant C hot-page promotion is the sole
+/// promotion implementation (`Control::promotion` boolean 0/1).
+pub const MODE: u64 = 71;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -843,28 +846,12 @@ pub mod cache {
         pub const fn limits_at(v: usize) -> u64 {
             LIMITS_OFFSET + (16 * LIMITS * v) as u64
         }
-        /// Promotion mode values (`Control::promotion`): off, slot-only, identical re-emission, synchronous fexc, or unslotted hot-page promotion.
-        pub const PROMOTION_OFF: u64 = 0;
-        pub const PROMOTION_SLOT: u64 = 1;
-        pub const PROMOTION_IDENTICAL: u64 = 2;
-        pub const PROMOTION_FEXC: u64 = 3;
-        pub const PROMOTION_HOT_PAGE: u64 = 4;
-        /// Default positive sample threshold per owner (8 * 2 ms = 16 ms at 500 Hz promotion bell rate).
-        pub const PROMOTION_THRESHOLD_DEFAULT: u64 = 8;
-        pub const PROMOTION_BUDGET_DEFAULT: u64 = 4 << 20;
-        /// Stage 1 hot-page promotion defaults (100 Hz = 10_000 us, Warm K=12, Persistently Hot K=20, fallback F=2).
-        pub const PROMOTION_HOT_PAGE_INTERVAL_US_DEFAULT: u64 = 10_000;
+        /// Hot-page Variant C promotion defaults (100 Hz = 10_000 us, Warm K=12, Hot K=20, Region K=20, fallback F=2).
+        pub const PROMOTION_INTERVAL_US_DEFAULT: u64 = 10_000;
         pub const PROMOTION_WARM_THRESHOLD_DEFAULT: u64 = 12;
         pub const PROMOTION_HOT_THRESHOLD_DEFAULT: u64 = 20;
         pub const PROMOTION_FALLBACK_SAMPLES_DEFAULT: u64 = 2;
-        /// Stage 2 multiblock mode (`Control::multiblock`): off or single-page regions.
-        pub const MULTIBLOCK_OFF: u64 = 0;
-        pub const MULTIBLOCK_ON: u64 = 1;
-        /// Stage 2 hot-page fexc sample threshold before queuing region turnover (`K_region`, default 20).
         pub const PROMOTION_REGION_THRESHOLD_DEFAULT: u64 = 20;
-        pub const PROMO_CLAIMS: usize = 1024;
-        pub const PROMO_SAMPLES: usize = 16384;
-        pub const PROMO_SAMPLE_WAYS: usize = 8;
         /// Shared 4 KiB page-hotness table (16,384 entries = 2,048 disjoint 8-way sets * 32 B = 512 KiB
         /// inside the existing 2 MiB `Header` block).
         pub const HOT_PAGES: usize = 16384;
@@ -876,7 +863,6 @@ pub mod cache {
         pub const HOT_PAGE_STATE_WARM: u8 = 1;
         pub const HOT_PAGE_STATE_TURNOVER_PENDING: u8 = 2;
         pub const HOT_PAGE_STATE_CLAIMED: u8 = 3;
-        pub const HOT_PAGE_STATE_PROMOTED: u8 = 4;
         pub const HOT_PAGE_STATE_REGION: u8 = 5;
         /// Exclusive writer lock sentinel in `HotPageEntry::meta` (uses impossible `state = 7`).
         pub const HOT_PAGE_LOCKED: u64 = u64::MAX;
@@ -924,14 +910,6 @@ pub mod cache {
             hot_page_set(frame) * HOT_PAGE_WAYS
         }
 
-        /// Cross-vCPU owner sample aggregator slot (`packed = (count << 32) | owner_id` for single-word atomic updates).
-        #[repr(C)]
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-        pub struct PromotionSample {
-            pub epoch: u64,
-            pub packed: u64,
-        }
-
         /// Shared 4 KiB page-hotness metadata entry (32 bytes = 2 entries per 64-byte cache line).
         /// `seq` is a seqlock version (even = stable, odd = writer installing/evicting `(epoch, frame)`);
         /// `meta` embeds `(seq >> 1) & 0x1fff` in bits `[63:51]` so in-place CASes never suffer slot-eviction ABA.
@@ -948,49 +926,14 @@ pub mod cache {
         #[repr(C, align(64))]
         #[derive(Clone, Copy, Debug)]
         pub struct PromotionStore {
-            /// Committed plus abandoned detached/promotion bytes in the current store epoch.
-            pub bytes: u64,
-            /// Monotonic claim token sequence (`(seq << RECORD_BITS) | owner_id`, seq >= 1).
-            pub claim_seq: u64,
-            pub _pad: [u64; 6],
-            /// Direct-mapped / single-bucket claim slots (`0` = unclaimed; non-zero = owning token).
-            pub claims: [u64; PROMO_CLAIMS],
-            /// Cross-vCPU owner sample aggregator slots.
-            pub samples: [PromotionSample; PROMO_SAMPLES],
             /// Per-set allocation try-lock bitset (1 bit per disjoint 8-way set; Pass 1 & readers stay lock-free).
             pub hot_page_set_locks: [u64; HOT_PAGE_SET_LOCK_WORDS],
-            /// Cross-vCPU 4 KiB page-hotness metadata table for `PROMOTION_HOT_PAGE`.
+            /// Cross-vCPU 4 KiB page-hotness metadata table for Variant C hot-page promotion.
             pub hot_pages: [HotPageEntry; HOT_PAGES],
         }
 
         /// Byte offset in the store lookup span where [`PromotionStore`] resides (64-byte aligned).
         pub const PROMOTION_OFFSET: u64 = (limits_at(super::MAX_VCPUS) + 63) & !63;
-
-        /// Claim hash bucket index for public record `owner_id`.
-        #[inline]
-        pub const fn promo_claim_slot(owner_id: u32) -> usize {
-            ((owner_id as usize).wrapping_mul(0x9e37_79b1) ^ ((owner_id as usize) >> 9)) & (PROMO_CLAIMS - 1)
-        }
-
-        /// Sample aggregator bucket index for public record `owner_id`.
-        #[inline]
-        pub const fn promo_sample_slot(owner_id: u32) -> usize {
-            ((owner_id as usize).wrapping_mul(0x9e37_79b1) ^ ((owner_id as usize) >> 9)) & (PROMO_SAMPLES - 1)
-        }
-
-        pub const PROMO_SAMPLE_OWNER_MASK: u64 = (1u64 << crate::shared::RECORD_BITS) - 1;
-        pub const PROMO_SAMPLE_COUNT_SHIFT: u32 = crate::shared::RECORD_BITS;
-        pub const PROMO_SAMPLE_COUNT_BITS: u32 = 63 - crate::shared::RECORD_BITS;
-        pub const PROMO_SAMPLE_MAX_COUNT: u64 = (1u64 << PROMO_SAMPLE_COUNT_BITS) - 1;
-        pub const PROMO_SAMPLE_COUNT_MASK: u64 = PROMO_SAMPLE_MAX_COUNT << PROMO_SAMPLE_COUNT_SHIFT;
-        pub const PROMO_SAMPLE_NOMINATED: u64 = 1u64 << 63;
-
-        /// Builds a unique non-zero claim token for `seq` and `owner_id` (requires `owner_id` < `1 << RECORD_BITS`).
-        #[inline]
-        pub const fn promo_claim_token(seq: u64, owner_id: u32) -> u64 {
-            let s = if seq == 0 { 1 } else { seq };
-            (s << crate::shared::RECORD_BITS) | (owner_id as u64 & ((1u64 << crate::shared::RECORD_BITS) - 1))
-        }
 
         const _: () = assert!(
             core::mem::size_of::<Header>() as u64 <= SYNCED_OFFSET
@@ -2548,25 +2491,13 @@ pub mod cache {
         pub tier0: u64,
         /// EL1 Tier-0 compilation, coverage, timing, and `stop_index` counters.
         pub tier0_stats: Tier0Stats,
-        /// Tier-0 promotion mode (`store::PROMOTION_*`).
+        /// Variant C hot-page multiblock promotion switch (`debug.translation.promotion`: 0 off, 1 on).
         pub promotion: u64,
-        /// Positive per-owner sample threshold before nominating for promotion.
-        pub promotion_threshold: u64,
-        /// Per-store-epoch byte budget for detached promotion bodies and recovery/site metadata.
-        pub promotion_budget_bytes: u64,
-        /// Optional directed-test RIP (`promotion_force_rip`, valid iff `promotion_force_set != 0`).
-        pub promotion_force_rip: u64,
-        pub promotion_force_set: u64,
-        /// Stage 1 hot-page thresholds (`K_warm`, `K_hot` where `0` = Warm-only, fallback extra samples `F`).
+        /// Hot-page thresholds (`K_warm`, `K_hot`, `K_region`, fallback extra samples `F`).
         pub promotion_warm_threshold: u64,
         pub promotion_hot_threshold: u64,
         pub promotion_fallback_samples: u64,
-        /// Stage 2 multiblock mode (`store::MULTIBLOCK_*`) and fexc hot-page threshold (`K_region`).
-        pub multiblock: u64,
         pub promotion_region_threshold: u64,
-        /// Per-vCPU deduplication of `promotion_force_rip` per `(owner_id, store_epoch)` (cleared on `cache::reset`).
-        pub promotion_last_forced_epoch: u64,
-        pub promotion_last_forced_owner: u64,
         /// Sample bell SPI INTID (`0`: none), set by the host before the vCPU runs.
         pub bell_intid: u64,
         /// Held non-bell INTID (`intid + 1`; `0`: none) captured by a wait's bell check for `acknowledge`.
@@ -2576,13 +2507,9 @@ pub mod cache {
         /// Non-zero while EL0 profiling is active; gates `profile` sample ring writes so promotion bells
         /// during `--profile-start guest` or toggled-off windows do not emit profile records.
         pub profile_active: u64,
-        /// Private pending nomination (cleared in `cache::reset`).
-        pub promotion_nomination: PromotionNomination,
-        /// Private deferred slot installation awaiting peer sync / retry (cleared in `cache::reset`).
-        pub promotion_deferred: PromotionDeferred,
-        /// Private Stage 1 hot-page deferred turnover buffer + fallback stop slot (cleared in `cache::reset`).
+        /// Private hot-page deferred turnover buffer + fallback stop slot (cleared in `cache::reset`).
         pub hot_page_queue: HotPageQueue,
-        /// Promotion handover counters (kept separate from `links_lost`).
+        /// Promotion counters (kept separate from `links_lost`).
         pub promotion_stats: PromotionStats,
         /// Private supervisor translations for descriptor tables, TSS and interrupt frames.
         /// Each entry holds [linear page | read (1) | write (2), physical page]. Every CR3
@@ -2628,33 +2555,7 @@ pub mod cache {
             }
         }
     }
-    /// Private vCPU promotion nomination captured at sample boundary; cleared on `cache::reset`.
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct PromotionNomination {
-        pub valid: u64,
-        pub store_epoch: u64,
-        pub rip: u64,
-        pub context: u64,
-        pub owner_id: u32,
-        pub is_pic: u32,
-    }
-    /// Private deferred promotion handover awaiting peer quiescent stamps; cleared on `cache::reset`.
-    #[repr(C)]
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct PromotionDeferred {
-        pub active: u64,
-        pub store_epoch: u64,
-        pub token: u64,
-        pub tries: u64,
-        pub queued_at: u64,
-        pub detached_bytes: u64,
-        pub owner_id: u32,
-        pub detached_id: u32,
-        pub branch_word: u32,
-        pub _pad: u32,
-    }
-    /// One queued Stage 1 hot-page turnover entry `(store_epoch, frame, expected_gen)`.
+    /// One queued hot-page turnover entry `(store_epoch, frame, expected_gen)`.
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct HotPagePending {
@@ -2673,37 +2574,10 @@ pub mod cache {
         pub count: u64,
         pub entries: [HotPagePending; HOT_PAGE_QUEUE_CAP],
     }
-    /// Promotion placement, handover, race and budget counters.
+    /// Hot-page Variant C promotion counters.
     #[repr(C)]
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct PromotionStats {
-        pub nominated: u64,
-        pub distinct_owners: u64,
-        pub forced_nominations: u64,
-        pub attempts: u64,
-        pub installed: u64,
-        pub placed_detached: u64,
-        pub detached_samples: u64,
-        pub stale_refused: u64,
-        pub unmapped_refused: u64,
-        pub split_gen_refused: u64,
-        pub unsupported_state_refused: u64,
-        pub claim_collisions: u64,
-        pub host_declined: u64,
-        pub pic_ineligible: u64,
-        pub pic_unproved: u64,
-        pub placement_excluded: u64,
-        pub branch_out_of_reach: u64,
-        pub budget_refused: u64,
-        pub oracle_refused: u64,
-        pub revalidation_failed: u64,
-        pub races: u64,
-        pub compile_ticks: u64,
-        pub committed_bytes: u64,
-        pub abandoned_bytes: u64,
-        pub deferred_queued: u64,
-        pub deferred_expired: u64,
-        pub store_flushes: u64,
         pub warm_pages: u64,
         pub turnover_attempts: u64,
         pub turnover_committed: u64,
@@ -3577,17 +3451,11 @@ pub mod cache {
     pub const GUARDED: u32 = 1 << 24;
     /// Block compiled synchronously by the EL1 Tier-0 template compiler (diagnostic/stats flag).
     pub const TIER0: u32 = 1 << 26;
-    /// Public Tier-0 entry carrying an aligned `NOP` promotion slot at `ENTRY_OFFSET`.
-    pub const SLOTTED: u32 = 1 << 27;
-    /// Detached promoted implementation body: in chunks & PC ownership (`ChunkTable`), never in guest lookup/L2/public maps.
-    pub const DETACHED: u32 = 1 << 28;
-    /// Stage 2 Variant C single-page multiblock region (`RegionStop[]` follows `Site[]`; may carry `RELOCATABLE`, `TRANSLATION`, and `PIC`, with `Reloc[]` after `RegionStop[]`).
+    /// Variant C single-page multiblock region (`RegionStop[]` follows `Site[]`; may carry `RELOCATABLE`, `TRANSLATION`, and `PIC`, with `Reloc[]` after `RegionStop[]`).
     pub const REGION: u32 = 1 << 29;
     const _: () = assert!(
-        TAIL_FLAG & (GUARDED | TIER0 | SLOTTED | DETACHED | REGION | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0
-            && SLOTTED & (GUARDED | TAIL_FLAG | TIER0 | DETACHED | REGION | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0
-            && DETACHED & (GUARDED | TAIL_FLAG | TIER0 | SLOTTED | REGION | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0
-            && REGION & (GUARDED | TAIL_FLAG | TIER0 | SLOTTED | DETACHED | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0
+        TAIL_FLAG & (GUARDED | TIER0 | REGION | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0
+            && REGION & (GUARDED | TAIL_FLAG | TIER0 | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0
     );
     /// The guard stub's bytes (12 words), before a [`GUARDED`] block's code, keeping it 16-byte aligned.
     pub const GUARD_LEAD: u32 = 64;
@@ -3768,52 +3636,6 @@ pub mod cache {
                 .iter()
                 .enumerate()
                 .any(|(k, p)| self.rep_exits >> k & 1 != 0 && p.offset != 0 && p.target == self.rip)
-        }
-    }
-    /// Validates whether `dest` (having observed `dest_state`) is a ready [`DETACHED`] target
-    /// at exact code offset `branch_target_off` matching `owner`'s identity, context, generations, and ABI.
-    pub fn detached_slot_matches(
-        owner: &Block,
-        dest: &Block,
-        branch_target_off: u64,
-        code_va: u64,
-        dest_state: u32,
-        same_epoch: bool,
-    ) -> bool {
-        if !same_epoch
-            || owner.flags
-                & (SLOTTED | TIER0 | DETACHED | INSTANCE | SYSTEM | STEP | TAIL_FLAG | STI_FIRST | INTERPRETED)
-                != SLOTTED | TIER0
-            || owner.hot_size != 0
-            || owner.code_size < super::ENTRY_OFFSET + 4
-            || owner.guest_bytes == 0
-            || owner.spec != 0
-            || owner.source_gpa[0] == u64::MAX
-            || owner.source_gpa[1] != u64::MAX
-            || super::context_bits32(owner.context)
-            || owner.rip >> 12 != owner.rip.wrapping_add(u64::from(owner.guest_bytes) - 1) >> 12
-            || dest.hot_size != 0
-            || dest.code_size < super::ENTRY_OFFSET + 4
-            || dest.guest_bytes == 0
-            || dest.flags
-                & (DETACHED | GUARDED | TRANSLATION | INSTANCE | SLOTTED | SYSTEM | STEP | TAIL_FLAG | STI_FIRST | INTERPRETED)
-                != DETACHED
-            || (owner.flags & DEAD == 0 && dest.flags & DEAD != 0)
-            || dest_state & (BLOCK_READY | BLOCK_DEAD) != BLOCK_READY
-            || dest.entry_at(code_va).wrapping_sub(code_va) != branch_target_off
-            || dest.context != owner.context
-            || dest.spec != owner.spec
-            || dest.page_generations != owner.page_generations
-            || (dest.flags ^ owner.flags) & PIC != 0
-            || dest.source_gpa != owner.source_gpa
-            || dest.rip >> 12 != dest.rip.wrapping_add(u64::from(dest.guest_bytes) - 1) >> 12
-        {
-            return false;
-        }
-        if owner.flags & PIC != 0 {
-            ((dest.rip ^ owner.rip) & ((1 << 63) | 0xfff)) == 0
-        } else {
-            dest.rip == owner.rip
         }
     }
     /// Invalidation requests to one vCPU, drained at each of its resident entries. Producers only set bits (atomic
@@ -5884,48 +5706,6 @@ pub const REPLY_PORT_POWER: u64 = 0x36;
 /// No guest continuation: the resident services copy windows between nonblocking drain polls.
 pub const REQUEST_POWER_POLL: u64 = 0x36;
 pub const REPLY_POWER_POLL: u64 = 0x36;
-/// Promotion request for an already-placed `SLOTTED | TIER0` owner, staged via [`PromoteRequest`] in [`STAGING_OFFSET`]
-/// without altering `State::cpu` or translation staging.
-pub const REQUEST_PROMOTE: u64 = 0x38;
-pub const REPLY_PROMOTE_READY: u64 = 0x38;
-pub const REPLY_PROMOTE_DECLINED: u64 = 0x39;
-
-/// Snapshot staged at [`STAGING_OFFSET`] for [`REQUEST_PROMOTE`], leaving `State::cpu` and translation staging untouched.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PromoteRequest {
-    pub rip: u64,
-    pub context: u64,
-    pub source_gpa: u64,
-    pub page_gen: u32,
-    pub bytes_len: u32,
-    pub is_pic: u32,
-    pub _pad: u32,
-    pub bytes: [u8; 4096],
-}
-
-/// Host reply header staged at [`STAGING_OFFSET`] for [`REPLY_PROMOTE_READY`], followed at
-/// [`STAGING_OFFSET`] + [`PROMOTE_OBJECT_OFFSET`] by `object_len` bytes of admitted code object.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PromoteReply {
-    pub rip: u64,
-    pub context: u64,
-    pub source_gpa: u64,
-    pub page_gen: u32,
-    pub bytes_len: u32,
-    pub relocatable: u32,
-    pub sti_first: u32,
-    pub dispatch_exit: u32,
-    pub object_len: u32,
-    pub rep_exits: u64,
-    pub compile_ticks: u64,
-    pub link_points: [LinkPoint; MAX_LINK_POINTS],
-}
-
-pub const PROMOTE_OBJECT_OFFSET: usize = core::mem::size_of::<PromoteReply>().next_multiple_of(8);
-const _: () = assert!(core::mem::size_of::<PromoteRequest>() <= STAGING_BYTES);
-const _: () = assert!(PROMOTE_OBJECT_OFFSET + 4 <= STAGING_BYTES);
 
 /// A request's instruction fetch, walked by the resident (`State::fetch_fault`): why the walk of the last page it walked
 /// failed — kind, then the #PF address and error code for [`fetch::PAGE`].
@@ -8141,7 +7921,7 @@ mod tests {
         assert!((META_BYTES >> 4) < L1_GLOBAL as usize);
         assert_eq!(core::mem::size_of::<Block>() % 16, 0);
         assert_eq!(
-            BLOCK_UNUSED_FLAGS & (DEAD | STEP | SYSTEM | RELOCATABLE | STI_FIRST | PIC | UNSHAREABLE | TRANSLATION | INSTANCE | INTERPRETED | GUARDED | TAIL_FLAG | TIER0 | SLOTTED | DETACHED | REGION),
+            BLOCK_UNUSED_FLAGS & (DEAD | STEP | SYSTEM | RELOCATABLE | STI_FIRST | PIC | UNSHAREABLE | TRANSLATION | INSTANCE | INTERPRETED | GUARDED | TAIL_FLAG | TIER0 | REGION),
             0
         );
         // The data tables: two words (the RIP, the address to branch to) per slot, a set's two ways 32 bytes, one 2 MiB
@@ -9818,32 +9598,21 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 70);
+        assert_eq!(MODE, 71);
         assert_eq!(cache::REGION, 1 << 29);
         assert_eq!(core::mem::offset_of!(cache::Block, span_lo), core::mem::offset_of!(cache::Block, spec) + 4);
         assert_eq!(core::mem::offset_of!(cache::Block, region_stops), core::mem::offset_of!(cache::Block, spec) + 6);
         assert_eq!(State::new(0, crate::power_on::reset()).region_request, 0);
-        assert_eq!(cache::store::PROMOTION_THRESHOLD_DEFAULT, 8);
-        assert_eq!(cache::store::PROMOTION_HOT_PAGE_INTERVAL_US_DEFAULT, 10_000);
+        assert_eq!(cache::store::PROMOTION_INTERVAL_US_DEFAULT, 10_000);
         assert_eq!(cache::store::PROMOTION_WARM_THRESHOLD_DEFAULT, 12);
         assert_eq!(cache::store::PROMOTION_HOT_THRESHOLD_DEFAULT, 20);
         assert_eq!(cache::store::PROMOTION_FALLBACK_SAMPLES_DEFAULT, 2);
+        assert_eq!(cache::store::PROMOTION_REGION_THRESHOLD_DEFAULT, 20);
         assert_eq!(core::mem::size_of::<cache::store::HotPageEntry>(), 32);
         assert_eq!(core::mem::align_of::<cache::store::HotPageEntry>(), 32);
         assert_eq!(cache::store::HOT_PAGE_SETS * cache::store::HOT_PAGE_WAYS, cache::store::HOT_PAGES);
         assert_eq!(cache::store::HOT_PAGE_SET_LOCK_WORDS * 64, cache::store::HOT_PAGE_SETS);
         assert_eq!(cache::store::hot_page_slot(0x1234_5000) % cache::store::HOT_PAGE_WAYS, 0);
-        let packed = cache::store::hot_page_pack(
-            0x1234_5678,
-            cache::store::HOT_PAGE_STATE_PROMOTED,
-            42,
-            0x1abc,
-        );
-        assert_ne!(packed, cache::store::HOT_PAGE_LOCKED);
-        assert_eq!(cache::store::hot_page_gen(packed), 0x1234_5678);
-        assert_eq!(cache::store::hot_page_state(packed), cache::store::HOT_PAGE_STATE_PROMOTED);
-        assert_eq!(cache::store::hot_page_samples(packed), 42);
-        assert_eq!(cache::store::hot_page_ver(packed), 0x1abc);
         let packed_region = cache::store::hot_page_pack(
             0x1234_5679,
             cache::store::HOT_PAGE_STATE_REGION,
@@ -9854,6 +9623,7 @@ mod tests {
         assert_eq!(cache::store::hot_page_state(packed_region), cache::store::HOT_PAGE_STATE_REGION);
         assert_eq!(cache::store::hot_page_gen(packed_region), 0x1234_5679);
         assert_eq!(cache::store::hot_page_samples(packed_region), 99);
+        assert_eq!(cache::store::hot_page_ver(packed_region), 0x1abc);
         // Promotion shared store lies aligned after `limits_at(MAX_VCPUS)` and fits within the header block.
         assert!(cache::store::PROMOTION_OFFSET >= cache::store::limits_at(cache::MAX_VCPUS));
         assert_eq!(cache::store::PROMOTION_OFFSET % 64, 0);
@@ -9861,7 +9631,6 @@ mod tests {
             cache::store::PROMOTION_OFFSET + core::mem::size_of::<cache::store::PromotionStore>() as u64
                 <= cache::BLOCK as u64
         );
-        assert!(cache::store::promo_claim_token(1, 0) != 0);
         // U7: one filter bit a 2 MiB region, whatever the address inside it (an INVLPG of any page of a large leaf).
         assert_eq!(cache::sys_region_bit(0xffff_ffff_8120_0000), cache::sys_region_bit(0xffff_ffff_813f_ffff));
         assert_eq!(cache::sys_region_bit(0x40_1000).count_ones(), 1);
@@ -9935,107 +9704,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn detached_slot_matches_enforces_invariants() {
-        use super::cache::*;
-        use super::ENTRY_OFFSET;
-        let zero: Block = unsafe { core::mem::zeroed() };
-        let base_owner = Block {
-            rip: 0x1000,
-            context: 3,
-            source_gpa: [0x1000, u64::MAX],
-            code: 0x2000,
-            code_size: 32,
-            guest_bytes: 16,
-            flags: SLOTTED | TIER0,
-            page_generations: [1, 0],
-            state: BLOCK_READY,
-            ..zero
-        };
-        let base_dest = Block {
-            rip: 0x1000,
-            context: 3,
-            source_gpa: [0x1000, u64::MAX],
-            code: 0x3000,
-            code_size: 32,
-            guest_bytes: 16,
-            flags: DETACHED,
-            page_generations: [1, 0],
-            state: BLOCK_READY,
-            ..zero
-        };
-        let target = base_dest.entry_at(0);
-        assert!(detached_slot_matches(&base_owner, &base_dest, target, 0, BLOCK_READY, true));
-
-        // Missing TIER0 on owner or forbidden flags on owner/dest reject.
-        assert!(!detached_slot_matches(
-            &Block { flags: SLOTTED, ..base_owner },
-            &base_dest,
-            target,
-            0,
-            BLOCK_READY,
-            true,
-        ));
-        for bad in [STI_FIRST, INTERPRETED] {
-            assert!(!detached_slot_matches(
-                &Block { flags: base_owner.flags | bad, ..base_owner },
-                &base_dest,
-                target,
-                0,
-                BLOCK_READY,
-                true,
-            ));
-            assert!(!detached_slot_matches(
-                &base_owner,
-                &Block { flags: base_dest.flags | bad, ..base_dest },
-                target,
-                0,
-                BLOCK_READY,
-                true,
-            ));
-        }
-        // Live owner cannot point to DEAD dest, while dead-to-dead post-kill matches.
-        assert!(!detached_slot_matches(
-            &base_owner,
-            &Block { flags: base_dest.flags | DEAD, ..base_dest },
-            target,
-            0,
-            BLOCK_READY,
-            true,
-        ));
-        assert!(detached_slot_matches(
-            &Block { flags: base_owner.flags | DEAD, ..base_owner },
-            &Block { flags: base_dest.flags | DEAD, ..base_dest },
-            target,
-            0,
-            BLOCK_READY,
-            true,
-        ));
-        // spec != 0, two-page source_gpa, bits32 context, zero guest_bytes, tiny code_size, page-crossing fail.
-        assert!(!detached_slot_matches(&Block { spec: 1, ..base_owner }, &base_dest, target, 0, BLOCK_READY, true));
-        assert!(!detached_slot_matches(
-            &Block { source_gpa: [0x1000, 0x2000], ..base_owner },
-            &Block { source_gpa: [0x1000, 0x2000], ..base_dest },
-            target,
-            0,
-            BLOCK_READY,
-            true,
-        ));
-        let compat32 = ((super::CodeMode::Compat32 as u64) << 2) | 3;
-        assert!(!detached_slot_matches(
-            &Block { context: compat32, ..base_owner },
-            &Block { context: compat32, ..base_dest },
-            target,
-            0,
-            BLOCK_READY,
-            true,
-        ));
-        assert!(!detached_slot_matches(&base_owner, &Block { code_size: ENTRY_OFFSET, ..base_dest }, target, 0, BLOCK_READY, true));
-        assert!(!detached_slot_matches(&Block { guest_bytes: 0, ..base_owner }, &base_dest, target, 0, BLOCK_READY, true));
-        assert!(!detached_slot_matches(&base_owner, &Block { guest_bytes: 0, ..base_dest }, target, 0, BLOCK_READY, true));
-        assert!(!detached_slot_matches(&Block { rip: 0x1ff8, ..base_owner }, &Block { rip: 0x1ff8, ..base_dest }, target, 0, BLOCK_READY, true));
     }
 
     #[test]
