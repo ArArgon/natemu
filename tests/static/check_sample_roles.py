@@ -141,7 +141,7 @@ WANT = {'afp': {}, 'no_afp': {
         'entry divide_check fex_branch helper*4 divide_check fex_alu*2 fex_branch fex_alu*4 fex_mem '
         'guard_check*2 fex_alu exit_computed*2 stub*3',
     'vpcmpeqb ymm1,ymm0,[rdi]; vpmovmskb eax,ymm1; ret':
-        'entry fex_state fex_mem fex_simd*2 fex_state fex_const*4 fex_simd fex_const*4 fex_simd*13 fex_alu*2 '
+        'entry fex_state fex_mem fex_simd*2 fex_const*4 fex_simd fex_const*4 fex_simd*7 fex_state '
         'fex_mem guard_check*2 fex_alu exit_computed*2 stub literal',
     'pop rbx; jmp rax':
         'entry fex_mem load_move guard_check*2 exit_computed*2 stub',
