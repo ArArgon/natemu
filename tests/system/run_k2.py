@@ -539,12 +539,24 @@ def coherence(a, report):
             _, out, err = driver(a, '\n'.join(lines) + '\n', a.out / 'coherence' / f'{name}-{block}', [block] if block else [])
             c = out and (out['cpus'] if 'cpus' in out else [out])[0]
             decodes = c and c['stats']['decodes'].get(f'{old:#x}')
-            # (At block size 1 no block holds more than one instruction, so no NOP_RUN is made: its CF is judged alone.)
-            ok = bool(c) and c['stop'] == 'reached' and judge(c) and decodes == (None if block == 1 and old == 0x79 else 1)
+            # (At block size 1 no block holds more than one instruction, so no NOP_RUN is made; under Tier-0, single-page
+            # NOPs compile inline so NOP_RUN is verified in an explicit fexc pass below.)
+            want_decode = None if old == 0x79 and (block == 1 or (c and c['stats']['k1'].get('tier0', {}).get('blocks_compiled', 0) > 0)) else 1
+            ok = bool(c) and c['stop'] == 'reached' and judge(c) and decodes == want_decode
             runs.append({'case': name, 'block': block, 'ok': ok, 'stop': c and c['stop'], 'old_decodes': decodes,
                          **({k: c['stats'][k] for k in ('systems', 'decode_exits', 'steps', 'invalidations')} if c else {'error': err})})
             print(json.dumps(runs[-1]), flush=True)
             if not ok: failures.append(f'coherence {name} block={block}: {runs[-1]}')
+            if old == 0x79 and block is None:
+                _, fout, ferr = driver(a, '\n'.join(lines) + '\n', a.out / 'coherence' / f'{name}-fexc', [],
+                                       sets=launch.sets({'debug.translation.tier0': False, 'debug.translation.promotion': False}))
+                fc = fout and (fout['cpus'] if 'cpus' in fout else [fout])[0]
+                fdec = fc and fc['stats']['decodes'].get(f'{old:#x}')
+                fok = bool(fc) and fc['stop'] == 'reached' and judge(fc) and fdec == 1
+                runs.append({'case': f'{name}-fexc', 'block': None, 'ok': fok, 'stop': fc and fc['stop'], 'old_decodes': fdec,
+                             **({k: fc['stats'][k] for k in ('systems', 'decode_exits', 'steps', 'invalidations')} if fc else {'error': ferr})})
+                print(json.dumps(runs[-1]), flush=True)
+                if not fok: failures.append(f'coherence {name}-fexc: {runs[-1]}')
         # BTS under alignment checking: CR0.AM, then CPL 3 with RFLAGS.AC (the driver's switch hook).
         head = asm('mov rax, cr0\nbts rax, 18\nmov cr0, rax\nxor eax, eax\nxor edx, edx')
         for name, odd_at in (('bts-ac-odd-last', 1), ('bts-ac-aligned', 0)):
@@ -668,11 +680,27 @@ def nopruns(a, report):
                     decodes = c['stats']['decodes'].get('0x79')
                     if c['stop'] != 'reached': problems.append(f"cpu{i} stop {c['stop']} {c['reason']} fault {c['fault']} rip {c['rip']}")
                     problems += [f'cpu{i} {k}: {x:#x}, the SDM {y:#x}' for k, (x, y) in made[i][2](g).items() if x != y]
-                    if block is None and not decodes: problems.append(f'cpu{i}: no NOP_RUN record made')
+                    # Under Tier-0, single-page `peer` NOP runs compile inline (no NOP_RUN record); verified under fexc below.
+                    if block is None and not decodes and not (name == 'peer' and c['stats']['k1'].get('tier0', {}).get('blocks_compiled', 0) > 0):
+                        problems.append(f'cpu{i}: no NOP_RUN record made')
                 runs.append({'case': name, 'vcpus': n, 'block': block, 'ok': not problems, 'problems': problems,
                              'nop_runs': cpus and [c['stats']['decodes'].get('0x79') for c in cpus]})
                 print(json.dumps(runs[-1]), flush=True)
                 if problems: failures.append(f'nopruns {name} vcpus={n} block={block}: {problems}')
+                if name == 'peer' and block is None:
+                    _, fout, ferr = driver(a, '\n'.join(lines) + '\n', a.out / 'nopruns' / f'{name}-{n}-fexc', [],
+                                           sets=launch.sets({'debug.translation.tier0': False, 'debug.translation.promotion': False}))
+                    fcpus = fout and (fout['cpus'] if 'cpus' in fout else [fout])
+                    fprobs = [] if fout else [f'driver: {ferr}']
+                    for i, c in enumerate(fcpus or []):
+                        g = [int(v, 0) for v in c['gpr']]
+                        if c['stop'] != 'reached': fprobs.append(f"cpu{i} stop {c['stop']} {c['reason']} fault {c['fault']} rip {c['rip']}")
+                        fprobs += [f'cpu{i} {k}: {x:#x}, the SDM {y:#x}' for k, (x, y) in made[i][2](g).items() if x != y]
+                        if not c['stats']['decodes'].get('0x79'): fprobs.append(f'cpu{i}: no NOP_RUN record made')
+                    runs.append({'case': f'{name}-fexc', 'vcpus': n, 'block': None, 'ok': not fprobs, 'problems': fprobs,
+                                 'nop_runs': fcpus and [c['stats']['decodes'].get('0x79') for c in fcpus]})
+                    print(json.dumps(runs[-1]), flush=True)
+                    if fprobs: failures.append(f'nopruns {name}-fexc vcpus={n}: {fprobs}')
     report['nopruns'] = {'runs': runs, 'failures': failures}
     return failures
 

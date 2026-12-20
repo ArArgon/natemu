@@ -1564,6 +1564,9 @@ impl Prepared {
                 drop(busy);
             });
         }
+        if self.stop_at.is_some() {
+            backing.pre_publish_limits(0, self.stop_at, [[0; 2]; 4]);
+        }
         let stops = execution::Stops::new(backing);
         let prepare = |v: usize| -> Result<Vcpu> {
             let cpu = Vcpu::create()?;

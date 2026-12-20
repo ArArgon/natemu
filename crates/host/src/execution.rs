@@ -220,6 +220,33 @@ impl Backing {
             debug: &self.debug,
         }
     }
+    /// Pre-publishes vCPU `v`'s initial `stop_at` and reuse fences into both its private
+    /// `Control::limits` and the shared store's `limits_at(v)` before any vCPU begins execution.
+    /// Prevents a late-starting peer's first `cache::publish_limits` call from firing a spurious
+    /// VM-wide store flush once an earlier vCPU has already made a direct link.
+    pub fn pre_publish_limits(
+        &self,
+        v: usize,
+        stop_at: Option<u64>,
+        fences: [[u64; 2]; cache::store::LIMITS - 1],
+    ) {
+        let mut now = [[0u64; 2]; cache::store::LIMITS];
+        if let Some(rip) = stop_at
+            && rip != u64::MAX
+        {
+            now[0] = [rip, rip.wrapping_add(1)];
+        }
+        now[1..].copy_from_slice(&fences);
+        let ctrl_off =
+            cache::LOOKUP_OFFSET + cache::CONTROL + std::mem::offset_of!(cache::Control, limits);
+        self.vcpu(v).write_record(ctrl_off, now);
+        let base =
+            self.store_offset + self.store.lookup_at() as usize + cache::store::limits_at(v) as usize;
+        for (k, range) in now.iter().enumerate() {
+            memory_u64(&self.memory, base + 16 * k).store(range[0], SeqCst);
+            memory_u64(&self.memory, base + 16 * k + 8).store(range[1], SeqCst);
+        }
+    }
     /// Advances the VM-wide flush barrier (`Header::request` then `Header::released`), resetting store allocation cursors,
     /// wrapping `GEN_ROLLED` generations if signaled, and advancing `Header::epoch`.
     ///

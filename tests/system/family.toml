@@ -369,6 +369,8 @@ needs = { cores = 2, perf = true }
 [suite.cases."shared-stop-rep-exit"]
 argv = ["tests/system/run_s4.py", "--only", "stop-rep", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 1, perf = true }
+# Tests fexc's mid-block REP self-exit `svc #LINK` hook; Tier-0 cuts before REP so every REP starts its own block.
+launch = { debug = { translation = { tier0 = false, promotion = false } } }
 
 [suite.cases."shared-stop-flush"]
 # A full invalidation at an abort in a relocated PIC tail must preserve the instruction's live guest RIP.
@@ -387,9 +389,10 @@ argv = ["tests/system/run_stop.py", "--cpus", "2", "4", "--launch", "{launch}", 
 needs = { cores = 4, perf = true }
 
 [suite.cases."shared-stop-r3-probe"]
-# D8: Region-3 crossing store tail return from region-3 shared probe into region-3 tail.
+# D8: Region-3 crossing store tail return from region-3 shared probe into region-3 tail (fexc probing-stub white-box test).
 argv = ["tests/system/run_stop.py", "--modes", "r3-probe", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 1, perf = true }
+launch = { debug = { translation = { tier0 = false, promotion = false } } }
 
 [suite.cases."shared-stop-d6"]
 # D6: Shadowed non-REP PIC entry at two RIP aliases and first_test_fires under MOV SS / STI shadow.

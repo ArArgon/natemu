@@ -2517,6 +2517,31 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
         let _ = target.set((backing.mapped_table(), machine.mapping().aliases[0].0, backing.halted_view(), n));
     }
     irqs.attach(machine.doorbell());
+    // Pre-publish every vCPU's initial stop_at and hook fences before any vCPU runs so a
+    // fast Tier-0 vCPU setting `direct_links_made()` never causes a slower peer's initial
+    // `cache::publish_limits` call to trigger a spurious mid-run VM-wide store flush.
+    for v in 0..n {
+        let handlers = match d.cpus[v].machine {
+            Some(_) => 0,
+            None => log_base(d.spaces[d.cpus[v].space].identity) + LOG_HANDLERS,
+        };
+        let handler_range = handlers..handlers + if handlers == 0 { 0 } else { 0x1000 };
+        let points = d.cpus[v]
+            .switches
+            .iter()
+            .map(|&(r, _)| r)
+            .chain(d.cpus[v].posts.iter().map(|&(r, _)| r))
+            .chain(d.cpus[v].machine.iter().flat_map(|m| m.stops.iter().copied()))
+            .map(|r| r..r + 1);
+        let mut fences = [[0u64; 2]; exec::cache::store::LIMITS - 1];
+        for (f, r) in fences
+            .iter_mut()
+            .zip(std::iter::once(handler_range).filter(|h| !h.is_empty()).chain(points))
+        {
+            *f = [r.start, r.end];
+        }
+        backing.pre_publish_limits(v, stop_at[v], fences);
+    }
     let stops = execution::Stops::new(&backing);
     // vCPU v passed the start barrier: every vCPU exists. A kicker waits for it: an SPI rung while vCPUs are being
     // created would also find no vCPU to take it. Its end (`Stops::end`, under its kick mutex) stops its kicker.
