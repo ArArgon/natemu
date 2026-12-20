@@ -3542,7 +3542,7 @@ unsafe fn try_ask_with_walks(
     let region_ok = if is_region {
         let stops_bytes = (h.stops_count as usize).checked_mul(size_of::<object::RegionStop>());
         let stops_end = stops_bytes.and_then(|n| (h.stops_offset as usize).checked_add(n));
-        kind == REQUEST_TRANSLATE
+        block
             && !bits32
             && u64::from(h.span_lo) <= (s.cpu.rip & 4095)
             && usize::from(h.span_lo) + h.guest_bytes as usize <= 4096
