@@ -2436,9 +2436,17 @@ def verw(a, report):
     if len(results) == 2 and results[None] != results[1]:
         record('table-agree', ['block sizes differ'])
     # Inline: every memory form of a GDT selector with ZF = 1 (an LDT selector exits to the resident).
+    # Exercises fexc's inline VERW codegen directly (Tier-0 treats VERW as a system instruction), so run with Tier-0 off.
     ins = sum(verw_model(s_, A if b == T else B, lim, L if ld else None, 0x17) for _, b, lim, ld in PHASES for s_ in sels if not s_ & 4) * 5
-    if len(systems) == 2:
-        record('table-inline', [] if systems[1] - systems[None] == ins else [f'systems at size 1 {systems[1]}, default {systems[None]}: {ins} inline expected'])
+    _, out_fexc, err_fexc = driver(
+        a, text, a.out / 'verw' / 'table-fexc', [],
+        sets=launch.sets({'debug.translation.tier0': False, 'debug.translation.promotion': False}),
+    )
+    if out_fexc and out_fexc['stop'] == 'reached' and 1 in systems:
+        sys_fexc = out_fexc['stats']['systems']
+        record('table-inline', [] if systems[1] - sys_fexc == ins else [f'systems at size 1 {systems[1]}, fexc default {sys_fexc}: {ins} inline expected'])
+    else:
+        record('table-inline', [f'fexc inline run failed: {err_fexc}'])
 
     # alias: identity space; the GDT page read-only, its frame's alias at 0x310000 writable.
     G, AL, ISTACK = 0x300000, 0x310000, 0x2f0000

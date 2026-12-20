@@ -2100,8 +2100,11 @@ def cmd_compat_limits(a, host, runtime):
                         diffs.append(f"cpu{i} unexpected frame alias {cpu['guest_state_alias']}")
                     # A program whose point needs its instructions in one unit (a register's upper half, cut at every entry):
                     # the whole-block run asks for exactly this many translations; a unit cut in two asks for one more.
-                    if 'requests' in prog and not limit and cpu['stats']['requests'] != prog['requests']:
-                        diffs.append(f"cpu{i} asked for {cpu['stats']['requests']} translations, expected {prog['requests']}")
+                    if 'requests' in prog and not limit:
+                        t0_used = cpu['stats'].get('k1', {}).get('tier0', {}).get('blocks_compiled', 0) > 0
+                        want_req = prog['requests_tier0'] if (t0_used and 'requests_tier0' in prog) else prog['requests']
+                        if cpu['stats']['requests'] != want_req:
+                            diffs.append(f"cpu{i} asked for {cpu['stats']['requests']} translations, expected {want_req}")
                     # Least `natemu_abi::pic::count` counters (`pic_min`: instances, checked links).
                     for k, least in prog.get('pic_min', []):
                         if cpu['stats']['k1']['pic'][k] < least:
