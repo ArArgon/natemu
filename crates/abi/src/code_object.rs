@@ -940,6 +940,46 @@ mod tests {
     }
 
     #[test]
+    fn avx_high_map_record_roundtrip_and_rejects() {
+        let mut s = unsafe { std::mem::zeroed::<Site>() };
+        s.kind = kind::AVXHIGHMAP;
+        s.insn_native_offset = 0x24;
+        s.native_offset = 0x24 | 2;
+        s.located = 1;
+        s.completed_effects = EFFECTS_NONE;
+        let regs: [u8; 16] = [
+            12, AVX_HIGH_ZERO, NO_REG, 15,
+            31, 0, NO_REG, AVX_HIGH_ZERO,
+            NO_REG, 7, NO_REG, NO_REG,
+            NO_REG, NO_REG, 14, AVX_HIGH_ZERO,
+        ];
+        s.guest_offset2 = u32::from_le_bytes([regs[0], regs[1], regs[2], regs[3]]);
+        s.imm = i32::from_le_bytes([regs[4], regs[5], regs[6], regs[7]]);
+        s.width = regs[8];
+        s.intent = regs[9];
+        s.rmw = regs[10];
+        s.segment = regs[11];
+        s.base_reg = regs[12];
+        s.index_reg = regs[13];
+        s.extend = regs[14];
+        s.shift = regs[15];
+        assert_eq!(avx_high_map(&s), Some(AvxHighMap { reg: regs }));
+        assert!(!kind::is_stub_kind(kind::AVXHIGHMAP));
+
+        let mut bad = s;
+        bad.native_offset = 0x24 | 1;
+        assert!(avx_high_map(&bad).is_none());
+
+        let mut bad_reg = s;
+        bad_reg.width = 32; // invalid host vector register
+        assert!(avx_high_map(&bad_reg).is_none());
+
+        let mut bad_wb = s;
+        bad_wb.writeback = WB_PRE;
+        assert!(avx_high_map(&bad_wb).is_none());
+    }
+
+    #[test]
     fn maskmov_element_and_stub_kind() {
         assert!(kind::is_stub_kind(kind::MASKMOV));
         assert_eq!(kind::MASKMOV, 28);

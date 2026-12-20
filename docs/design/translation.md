@@ -1,6 +1,6 @@
 # Translation: from x86 bytes to code that runs in the VM
 
-Status: current as of December 17, 2026 (`MODE = 69`, FEX `5f7ee31`). Written from the code; where an
+Status: current as of December 19, 2026 (`MODE = 69`, FEX `db0cb54`). Written from the code; where an
 older page says otherwise, the code holds. Numbers live on [the benchmarks page](../dev/benchmarks.md); how a compile's
 cost is measured is in [fexc-compile-cost.md](../dev/fexc-compile-cost.md).
 
@@ -205,14 +205,25 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
   at an iteration boundary; a step runs one element. When any string instruction (`MOVS`/`STOS`/`LODS`/`CMPS`/`SCAS`,
   with or without `REP*`, single-element or bulk) reaches non-RAM/MMIO, `fexc` tags the site with a `StringCompletion`
   record and the resident completes that iteration cleanly in `execution/strings.rs` ([memory](memory.md)).
-- **Gathers, masked moves, and string compares.** AVX2 gathers run inside a `--bulk` block (64-bit or 32-bit without `0x67`, `FS`, or `GS`), one load per element (with an all-ones mask peephole omitting the per-lane `umov`/`tbz` when the mask is provably all-ones, admitted as unconditional `ldr s|d` with no preceding branch), and fall back
-  to the resident's transaction (`execution/gather.rs`) at a fault or an unusual page. `VMASKMOVPS/PD` and `VPMASKMOVD/Q`
-  likewise run inside `--bulk` blocks and Variant C regions (64-bit or 32-bit without `0x67` or segment overrides): loads
-  emit per-element `FexcMaskLoad` (`MASKMOV_ELEMENT`) sites and mask off inactive lanes after the last load, while stores
-  emit one self-contained `FexcMaskStore` with an all-zero-mask fast exit and a single-branch watchpoint + 4 KiB page-cross
+- **Gathers, masked moves, AVX2 deferred `avx_high`, and string compares.** AVX2 gathers run inside `--bulk` blocks
+  and Variant C regions (64-bit or 32-bit without `0x67`, `FS`, or `GS`), one load per element (64-bit 32-bit-index
+  VSIB packs index pairs and uses `FexcAddSxtw` `add xD, xBase, wIdx, sxtw #s` for even lanes and `asr #(32-s)` for odd
+  lanes; an all-ones mask peephole omits per-lane `umov`/`tbz` when the 128-bit mask is provably all-ones, admitted as
+  unconditional `ldr s|d` with no preceding branch and per-half uniformity), and fall back to the resident's transaction
+  (`execution/gather.rs`) at a fault or an unusual page. `VMASKMOVPS/PD` and `VPMASKMOVD/Q` likewise run inside
+  `--bulk` blocks and Variant C regions (64-bit or 32-bit without `0x67` or segment overrides): loads emit per-element
+  `FexcMaskLoad` (`MASKMOV_ELEMENT`) sites and mask off inactive lanes after the last load, while stores emit one
+  self-contained `FexcMaskStore` with an all-zero-mask fast exit and a single-branch watchpoint + 4 KiB page-cross
   preflight to a `kind::MASKMOV` (`brk #17`) stub before any store executes; faults, non-RAM pages, page crossings, or armed
   watchpoints step through `execution/maskmov.rs` (`MASKMOVQ`/`MASKMOVDQU`/`VMASKMOVDQU` stay on `system::MASKMOV`).
-  PCMPxSTRx runs inline (the `svc #STRING` form is the tests' oracle).
+  256-bit `VPMOVMSKB` fuses both 128-bit halves into one 3-step `addp` tree and single 32-bit extract, with a 2-level
+  `IsByteBoolMask` peephole omitting the sign-shift after byte compares (`vpcmpeqb`/`vpcmpgtb` + bitwise ops).
+  Single-block `fexc` defers `ymm[255:128]` (`avx_high`) writebacks in an LRU register cache (eliding redundant zero
+  stores via `AVXHighZeroInMem`) across a strict pure-register allowlist (`CanDeferWithoutMap`) and across faulting
+  memory/gather ops (`CanUseAvxHighMap`) via `kind::AVXHIGHMAP` (`29`, `native_offset = insn_native_offset | 2`,
+  `AVX_HIGH_ZERO = 0xFE`) side-table records (`FexcNoSRACoalesce` pins live deferred host vector registers past fault
+  points); `BankSite::bank` applies `apply_avx_high_map` on fault, stub, or trap recovery, while non-allowlisted ops
+  flush dirty `avx_high` before executing. PCMPxSTRx runs inline (the `svc #STRING` form is the tests' oracle).
 - **Helpers.** 128/64 division (`svc #DIV_U/#DIV_S`), x87 transcendentals (`svc #X87`) and string compares are resident
   calls; everything else a block cannot do is a system instruction executed by the resident as a transaction.
 - **Resident trips.** The gate resumes from its own frame where it can. Full exits and entries still transfer
@@ -482,7 +493,7 @@ untouched when `multiblock = false`.
   directly as `TRANSLATION | PIC | REGION` (`| GUARDED` when `ctlb_frame_ok`) inside `cache::place`, allowing dead
   `GUARDED | PIC | TIER0` stubs to forward directly (`NOP -> b`) to the new `GUARDED | PIC | REGION` stub; `guest_rip_at`
   and `try_step_region_entry_shadow` recover exact alias RIPs via `cache::running_rip(b)`.
-- **Variant C (+ SSE/AVX) CFG compiler (`tools/fexc/fexc.cpp` `DiscoverRegion` & FEX `e70ae26`):** discovers
+- **Variant C (+ SSE/AVX) CFG compiler (`tools/fexc/fexc.cpp` `DiscoverRegion` & FEX `db0cb54`):** discovers
   single-page `[0, 4096)` CFGs (both reducible and irreducible multi-entry loops) within budgets of `<= 16` blocks and
   `<= 128` instructions, requiring at least one closed loop or internal taken edge plus join. `MAX_LINK_POINTS = 4` is
   preserved unchanged by ranking the hottest 4 external literal exits into `svc #LINK` slots (in-cycle non-cut
@@ -490,10 +501,17 @@ untouched when `multiblock = false`.
   colder external literal exits through `FexcSharedDispatchLabel` (`InsertGuestRIPMove(TMP1, NewRIP)` +
   `FexcDispatchExit()`, carrying `RELOC_GUEST_RIP_MOVE` verified by admission `computed_exits()`, 0 link slots;
   `fexc_region_limit_links`). Admits integer, plain non-`LOCK` memory RMWs, `CALL [mem]`/`PUSH [mem]`/
-  `POP [mem]`, and standard SSE/SSE2/SSSE3/SSE4/AVX/AVX2/FMA/`VMASKMOV*` scalar/vector ops (cutting `x87`, `MMX`,
-  `mmreg`, gathers, `XSAVE`/`XRSTOR`, `LOCK`/memory `XCHG`/`CMPXCHG`/`XADD`, `REP`/strings, helper `DIV`/`IDIV`,
-  `SYSTEM`, CPL-0 inline self-exits, `CALL +0` fallthrough, non-root `EVEX`/`decoder_error` as external exits while
-  declining root `EVEX`, and any host breakpoint/limit/fence on the page). Multiple `RET`/computed exits and `>4` cold
+  `POP [mem]`, and standard SSE/SSE2/SSSE3/SSE4/AVX/AVX2/FMA/`VMASKMOV*` scalar/vector ops plus `--bulk` inline AVX2
+  gathers (setting `admitted.bulk`, keyed by `RegionKey.inline_flags`, cutting `x87`, `MMX`, `mmreg`, non-bulk or
+  `--no-inline-gather` gathers, `XSAVE`/`XRSTOR`, `LOCK`/memory `XCHG`/`CMPXCHG`/`XADD`, `REP`/strings, helper
+  `DIV`/`IDIV`, `SYSTEM`, CPL-0 inline self-exits, `CALL +0` fallthrough, non-root `EVEX`/`decoder_error` as external
+  exits while declining root `EVEX`, and any host breakpoint/limit/fence on the page). For 256-bit AVX2 loops (without
+  `vzeroupper`/`vzeroall` or trapping FP modes on FP regions), `PlanRegionPinnedAVXHigh` pins up to `K <= 4` hottest
+  `avx_high` halves across internal branches and backedges in `v{16-K}..v15` (`FPRFixed` 16..19, shrinking RA's FPR
+  pool by `K` with adaptive `4 -> 2 -> 0` spill backoff): the entry prologue emits `ldr q{16-K+k}, [x28, #avx_high]`
+  before the first PC entry, external exits emit epilogue `str`s for every writable pinned slot (including implicit
+  `YMM0` zeroing by `VPCMPESTRM`/`VPCMPISTRM`, guarded in depth by clearing `fexc_region_pin_ro` in `StoreContext`),
+  and `AugmentRegionPinnedAvxHighMaps` merges writable pinned slots into every site and `RegionStop` `AVXHIGHMAP`. Multiple `RET`/computed exits and `>4` cold
   literal exits share one `RELOC_DISPATCH_BRANCH` (`b .`) tail word (each exit loads its target RIP into `x0` and
   branches there). Irreducible multi-entry loops are handled via 3-color DFS from block 0 (fallthroughs ordered before
   taken edges), marking every DFS backedge target as a canonical `RegionStop` header. Finalized blocks are emitted in
@@ -508,9 +526,12 @@ untouched when `multiblock = false`.
 - **Mandatory release admission & debug `iced-x86` cross-check (`crates/host/src/admission.rs`, `structure.rs`):**
   `verify_region()` runs unconditionally in release builds (independent of `--code-shape`) and enforces:
   `0 <= span_lo <= (rip & 4095) < hi <= 4096`, `guest_bytes == hi - span_lo`, `spill_bytes == 0`, matching `RELOC_GUEST_RIP_MOVE` on every `ComputedExit::Literal`,
-  `stops_count > 0`; `RegionStop` exclusion from `+0`/`+4`/exits/`svc`/`dispatch`/stubs/FMA/interior sealed moves and
-  access-site instructions; `ComputedExit::Literal` verification (0..=3 `movk` walkback, `move_sequence`, empty
-  `branches_into(move_start, src)`, `stop_forbidden` on `move_start..=branch_at`, skipping `GUARD` for literals);
+  `stops_count > 0`; `RegionStop` exclusion from `+0`/`+4`/exits/`svc`/`dispatch`/stubs/FMA/interior sealed moves,
+  pinned `avx_high` epilogue stores, and access-site instructions; `region_exit_entry` matching only exact `(rt, imm)`
+  epilogue `str q{12..15}, [x28, #0xc0..0x1b0]` pairs loaded in the entry prologue `(ENTRY_OFFSET..prologue_end)` in
+  strictly increasing `rt` order and rejecting any branch into `(entry, exit_end]` (skipping epilogue stores or exit
+  move words); `ComputedExit::Literal` verification (0..=3 `movk` walkback, `move_sequence`, empty
+  `branches_into(entry, src)`, `stop_forbidden` on `entry..=branch_at`, skipping `GUARD` for literals);
   region `link_point` sealing via `branches_into(at, words.end)` blocking backward branches from after `svc #LINK` into
   `(lp.offset, svc_off]`; reachability and 3-color DFS acyclicity after cutting at `RegionStop`s and external sinks;
   DP longest-path `<= 256` retired native words from every reachable interruptible word (including inside probes via
@@ -530,7 +551,7 @@ untouched when `multiblock = false`.
   (`last = first + guest_bytes - 1`, preventing wrap on the top canonical page). Private tail copies preserve
   `TAIL_FLAG | REGION` and `span_lo` (reading `RegionStop[]` through epoch-checked `tail_origin`); `cache::tail` arms
   every `RegionStop.native_offset` with `STOP_WORD`, and `doorbell`/`stopped` recognize `region_stop_boundary` to bank
-  canonical architectural state (`cf_inverted = true`). Fault, MMIO, step, and diagnostic paths resolve RIPs via
+  canonical architectural state (`cf_inverted = true`) and apply the stop's `AVXHIGHMAP` (`stop_at_region`). Fault, MMIO, step, and diagnostic paths resolve RIPs via
   page-base `guest_rip_at(b, guest_offset)` (`(rip & !0xfff) + guest_offset` when `REGION` is set). Under `RFLAGS.RF`
   or interrupt shadows, `region_needs_step(s)` only forces single-stepping on `REGION` blocks when `mov_ss != 0`, or
   when `RFLAGS.RF` is set alongside active debug breakpoints (`DR7_ENABLES != 0`), `RFLAGS.TF`, or `s.debug != 0` —
@@ -538,7 +559,8 @@ untouched when `multiblock = false`.
   (`first_test_fires` checks `entry_goff = (block.rip & 0xfff) as u32` for `!AFP` `DENORM` checks at region entry).
   When a loop-header `REGION` entered under `sti_shadow` (`shadow_entry`) or `RFLAGS.RF` (`rf_entry_pc`) is interrupted
   in `[ENTRY_OFFSET..=stops[0].native_offset]`, shared `try_step_region_entry_shadow` (invoked by both `doorbell` and
-  `resume_interrupted` before `cache::tail(b, true)`) banks canonical state at `b.rip`, clears stepping state, restores
+  `resume_interrupted` before `cache::tail(b, true)`) banks canonical state at `b.rip` (applying `stops[0]`'s
+  `AVXHIGHMAP` when `offset == stop_off` so loop-carried pinned `ymm[255:128]` writes survive), clears stepping state, restores
   `sti_shadow` if active, and steps one instruction via `step_here`; `step_taken` preserves `rf_entry_pc` while `elr`
   remains within `[ENTRY_OFFSET..=stops[0].native_offset]` and clears it once past `stops[0]`. `aborted_slow`,
   `step_fp_site`, and `step_taken` continue to exclude `REGION` origins from first-site `RF` ownership.

@@ -3377,10 +3377,20 @@ pub fn share(
             for &(o, w) in admitted.iter().filter(|(o, _)| *o != u64::MAX) {
                 at[o as usize..o as usize + 4].copy_from_slice(&w.to_le_bytes());
             }
-            for o in sites(t).iter().map(|s| u64::from(s.native_offset) + 4).filter(|&o| o + 4 <= size as u64 && probe_branch(o)) {
+            for o in sites(t)
+                .iter()
+                .filter(|s| s.kind == natemu_abi::code_object::kind::SPLIT)
+                .map(|s| u64::from(s.native_offset) + 4)
+                .filter(|&o| o + 4 <= size as u64 && probe_branch(o))
+            {
                 at[o as usize..o as usize + 4].copy_from_slice(&natemu_abi::execution::DISPATCH_PLACEHOLDER.to_le_bytes());
             }
-            for o in sites(t).iter().map(|s| u64::from(s.native_offset)).filter(|&o| o + 4 <= size as u64) {
+            for o in sites(t)
+                .iter()
+                .filter(|s| s.kind == natemu_abi::code_object::kind::SPLIT)
+                .map(|s| u64::from(s.native_offset))
+                .filter(|&o| o + 4 <= size as u64)
+            {
                 if let Some(w) = admitted_adr(t, o) {
                     at[o as usize..o as usize + 4].copy_from_slice(&w.to_le_bytes());
                 }
@@ -4480,7 +4490,11 @@ pub fn copy(
         if let Some((o, admitted, _)) = run {
             at[o as usize..o as usize + 4].copy_from_slice(&admitted.to_le_bytes());
         }
-        for o in sites(b).iter().map(|s| u64::from(s.native_offset)) {
+        for o in sites(b)
+            .iter()
+            .filter(|s| s.kind == natemu_abi::code_object::kind::SPLIT)
+            .map(|s| u64::from(s.native_offset))
+        {
             if let Some(w) = admitted_adr(b, o) {
                 at[o as usize..o as usize + 4].copy_from_slice(&w.to_le_bytes());
             }

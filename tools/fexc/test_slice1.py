@@ -3338,5 +3338,121 @@ class Slice1InlineMaskmov(unittest.TestCase):
             self.assertEqual((d['guest']['instructions_translated'], e['reason'], e.get('cut_ud', False)), (0, 'system_instruction', True), (h, e))
 
 
+class Slice1AvxOpt(unittest.TestCase):
+    """Regression and invariant checks for deferred avx_high, AVXHIGHMAP, fused vpmovmskb, and paired VSIB gather."""
+
+    @staticmethod
+    def _has_ymm0_hi_store_before(d, limit_off):
+        """True if code[0..limit_off) stores to [x28, #0xc0] (avx_high[0], via str q*, stp q*, or stp x*)."""
+        raw = bytes.fromhex(d['code']['hex'])
+        for off in range(0, min(limit_off, len(raw) - 3), 4):
+            w = int.from_bytes(raw[off:off + 4], 'little')
+            # str qRt, [x28, #0xc0] (imm12=0x0c)
+            if (w & 0xffc0_03e0) == 0x3d80_0380 and ((w >> 10) & 0xfff) == 0x0c:
+                return True
+            # stp qRt, qRt2, [x28, #0xc0] (imm7=0x0c)
+            if (w & 0xffc0_03e0) == 0xad00_0380 and ((w >> 15) & 0x7f) == 0x0c:
+                return True
+            # stp xRt, xRt2, [x28, #0xc0] (imm7=0x18)
+            if (w & 0xffc0_03e0) == 0xa900_0380 and ((w >> 15) & 0x7f) == 0x18:
+                return True
+        return False
+
+    def test_dirty_avx_high_never_missing_map_on_sites(self):
+        """Systematic C2 invariant: prepend `vpcmpeqd ymm0, ymm0, ymm0` before every matrix opcode + C2 regressions
+        (PUSHFQ, MOV moffs, FWAIT --x87-unmasked, MOV CR8 --cpl0) and verify every instruction with a site either
+        flushed avx_high[0] to [x28, #0xc0] beforehand OR emitted an AVXHIGHMAP naming ymm0.hi."""
+        import scan_skips
+        dirty_ymm0 = 'c5fd76c0'  # vpcmpeqd ymm0, ymm0, ymm0 (4 bytes, dirties ymm0.hi in host V-reg)
+        extra_cases = [
+            ('pushfq', '9c', []),
+            ('mov_al_moffs', 'a00010000000000000', []),
+            ('mov_rax_moffs', '48a10010000000000000', []),
+            ('mov_moffs_al', 'a20010000000000000', []),
+            ('mov_moffs_rax', '48a30010000000000000', []),
+            ('fwait_unmasked', '9b', ['--x87-unmasked', '1']),
+            ('mov_cr8_rax', '440f22c0', ['--cpl0']),
+        ]
+        # Check all explicit C2 regressions via run() first.
+        for name, h, extra in extra_cases:
+            with self.subTest(name):
+                d, rc = run(dirty_ymm0 + h + '90', RIP, *extra)
+                self.assertEqual((rc, d['status']), (0, 'ok'), (name, d))
+                sites_at_4 = [s for s in d['sites'] if s['guest_offset'] == 4]
+                self.assertTrue(sites_at_4, f'{name}: expected at least one site on second insn')
+                insn_start = min(s['insn_native_offset'] for s in sites_at_4)
+                flushed = self._has_ymm0_hi_store_before(d, insn_start)
+                mapped = any(m['insn_native_offset'] == insn_start and m['regs'][0] != 255
+                             for m in d.get('avx_high_maps', []))
+                self.assertTrue(flushed or mapped,
+                                f'{name}: dirty ymm0.hi neither flushed before +{insn_start} nor mapped by AVXHIGHMAP')
+
+        # Sweep every single-instruction opcode in scan_skips.matrix() with dirty ymm0.hi.
+        import verify_precision
+        verify_precision.FEXC = FEXC
+        bad = []
+        for name, h in scan_skips.matrix().items():
+            d = verify_precision.compile_(FEXC, dirty_ymm0 + h + '90', '0x102000', ())
+            if d.get('status') != 'ok':
+                continue
+            sites_at_4 = [s for s in d['sites'] if s['guest_offset'] == 4]
+            if not sites_at_4:
+                continue
+            insn_start = min(s['insn_native_offset'] for s in sites_at_4)
+            flushed = self._has_ymm0_hi_store_before(d, insn_start)
+            mapped = any(m['insn_native_offset'] == insn_start and m['regs'][0] != 255
+                         for m in d.get('avx_high_maps', []))
+            if not (flushed or mapped):
+                bad.append(f'{name} ({h}): neither flushed before +{insn_start} nor mapped')
+        self.assertEqual(bad, [], f'unmapped dirty avx_high on faulting/stubbed instructions: {bad[:10]}')
+
+    def test_integer_vex_no_fp_args_read_pollution(self):
+        """Pure integer VEX blocks must not read simd_unmasked or accurate (cache-key pollution)."""
+        code = x86_asm(['vpaddd ymm0, ymm1, ymm2', 'vpaddd ymm0, ymm0, ymm3', 'vpxor ymm1, ymm0, ymm2'])
+        d, rc = run(code, RIP)
+        self.assertEqual((rc, d['status']), (0, 'ok'), d)
+        self.assertNotIn('simd_unmasked', d.get('args_read', []), d)
+        self.assertNotIn('accurate', d.get('args_read', []), d)
+        self.assertNotIn('x87_unmasked', d.get('args_read', []), d)
+
+    def test_fused_vpmovmskb_and_paired_vsib_gather(self):
+        """Fused 256-bit vpmovmskb uses a single 3-step addp tree; 64-bit paired VSIB gather uses sxtw, 32-bit does not."""
+        code_msk = x86_asm(['vpcmpeqb ymm0, ymm1, ymm2', 'vpmovmskb eax, ymm0'])
+        d_m, rc_m = run(code_msk, RIP)
+        self.assertEqual((rc_m, d_m['status']), (0, 'ok'), d_m)
+        end_m = d_m['code']['layout']['code_region_end']
+        raw_m = bytes.fromhex(d_m['code']['hex'])[:end_m]
+        words_m = [int.from_bytes(raw_m[i:i + 4], 'little') for i in range(0, len(raw_m), 4)]
+        # Fused 256-bit vpmovmskb emits 3 `addp` words and 1 32-bit vector-to-GPR extract (`fmov wD, sN` or `umov wD, vN.s[0]`).
+        addps = [w for w in words_m if (w & 0xbf20fc00) == 0x0e20bc00]
+        extracts = [w for w in words_m if (w & 0xfffffc00) in (0x1e260000, 0x0e043c00)]
+        self.assertEqual(len(addps), 3, f'expected 3 addp words in fused 256-bit vpmovmskb, got {len(addps)}')
+        self.assertEqual(len(extracts), 1, f'expected 1 32-bit extract in fused 256-bit vpmovmskb, got {len(extracts)}')
+
+        # 64-bit vpgatherdd ymm0, [rdi+ymm1*4], ymm2 emits FexcAddSxtw (`add xD, xN, wM, sxtw #2`); 32-bit mode does not.
+        g64 = x86_asm(['vpcmpeqd ymm2, ymm2, ymm2', 'vpgatherdd ymm0, [rdi + ymm1*4], ymm2'])
+        d64, rc64 = run(g64, RIP, '--bulk')
+        self.assertEqual((rc64, d64['status']), (0, 'ok'), d64)
+        elems64 = [s for s in d64['sites'] if s['guest_offset2'] == 0xC0000002]
+        self.assertEqual(len(elems64), 8)
+        end64 = d64['code']['layout']['code_region_end']
+        raw64 = bytes.fromhex(d64['code']['hex'])[:end64]
+        words64 = [int.from_bytes(raw64[i:i + 4], 'little') for i in range(0, len(raw64), 4)]
+        # Paired VSIB: 4 even lanes use `add xD, xN, wM, sxtw #2` (4 odd lanes use `asr #30` from the same 64-bit pair).
+        sxtw64 = [w for w in words64 if (w & 0xffe0fc00) == 0x8b20c800]
+        self.assertEqual(len(sxtw64), 4, f'expected 4 FexcAddSxtw words (even lanes) in 64-bit vpgatherdd ymm, got {len(sxtw64)}')
+
+        g32 = x86_asm(['.code32', 'vpcmpeqd ymm2, ymm2, ymm2', 'vpgatherdd ymm0, [edi + ymm1*4], ymm2'])
+        d32, rc32 = run(g32, 0x2000, '--bitness', '32', '--bulk')
+        self.assertEqual((rc32, d32['status']), (0, 'ok'), d32)
+        elems32 = [s for s in d32['sites'] if s['guest_offset2'] == 0xC0000002]
+        self.assertEqual(len(elems32), 8)
+        end32 = d32['code']['layout']['code_region_end']
+        raw32 = bytes.fromhex(d32['code']['hex'])[:end32]
+        words32 = [int.from_bytes(raw32[i:i + 4], 'little') for i in range(0, len(raw32), 4)]
+        sxtw32 = [w for w in words32 if (w & 0xffe0fc00) == 0x8b20c800]
+        self.assertEqual(len(sxtw32), 0, f'32-bit mode must not emit FexcAddSxtw, got {len(sxtw32)}')
+
+
 if __name__ == '__main__':
     unittest.main()

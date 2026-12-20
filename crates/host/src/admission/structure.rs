@@ -1477,7 +1477,8 @@ impl<'a> Verifier<'a> {
                 return fail(&format!("{} access sites, not its {n} element loads", sites.len()));
             }
             let (umov, tbz, ldr) = if ew == 8 { ((0xffef_fc1f, 0x4e08_3c00), 0xb6f8_0040, 0xfd40_0000) } else { ((0xffe7_fc1f, 0x0e04_3c00), 0x36f8_0040, 0xbd40_0000) };
-            for s in sites {
+            let mut lane_masked = [false; 8];
+            for (li, s) in sites.iter().enumerate() {
                 let at = s.native_offset;
                 let w = self.word(at);
                 let ldr_ok = (s.width, s.data_class, s.imm, s.index_reg) == (ew, object::CLASS_FPR, 0, object::NO_REG)
@@ -1497,6 +1498,16 @@ impl<'a> Verifier<'a> {
                     && self.branches_into(at.saturating_sub(4), at).next().is_none();
                 if !(ldr_ok && (masked_ok || unmasked_ok)) {
                     return fail(&format!("its element load at {at:#x} is not `umov w0|x0; tbz w0|x0, #31|#63, +8; ldr s|d` or unconditional `ldr s|d` as recorded"));
+                }
+                if li < lane_masked.len() {
+                    lane_masked[li] = masked_ok;
+                }
+            }
+            // Each 128-bit half shares one `MaskAllOnes` decision: lanes within a half must agree on masked vs unmasked.
+            let half = (16 / u32::from(ew)).min(n) as usize;
+            for chunk in lane_masked[..n as usize].chunks(half) {
+                if chunk.iter().any(|&m| m != chunk[0]) {
+                    return fail("inconsistent masked and unmasked element loads within one 128-bit half");
                 }
             }
         }
@@ -3052,19 +3063,57 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    /// Tier 3: walks back over up to 4 pinned `avx_high` epilogue stores (`str qR, [x28, #0xc0..0x1b0]`)
-    /// preceding a Variant C literal exit, stopping at any guest-instruction PC boundary or `+4`.
+    /// Tier 3: the pinned `(rt, imm12)` pairs loaded by the region entry prologue
+    /// (`ldr q{rt}, [x28, #0xc0..0x1b0]` with `rt in 12..=15`) before the first guest instruction PC entry.
+    fn region_pinned_prologue(&self) -> ([(u32, u32); 4], usize) {
+        let mut out = [(0u32, 0u32); 4];
+        let mut n = 0usize;
+        // `pcs[0]` is the synthetic entry at `ENTRY_OFFSET` (+4); prologue loads (`FexcHoistEmit` +
+        // `FexcRegionPinEmitPrologue`) sit strictly in `(ENTRY_OFFSET .. prologue_end)` before the next PC entry.
+        let prologue_end = self
+            .c
+            .pcs
+            .iter()
+            .find(|p| p.native_offset > ENTRY_OFFSET)
+            .map_or(ENTRY_OFFSET, |p| p.native_offset);
+        for off in (ENTRY_OFFSET + 4..prologue_end).step_by(4) {
+            let w = self.word(off);
+            let imm = (w >> 10) & 0xfff;
+            let rt = w & 31;
+            if w & 0xffc0_03e0 == 0x3dc0_0380 && (0x0c..=0x1b).contains(&imm) && (12..=15).contains(&rt) && n < 4 {
+                out[n] = (rt, imm);
+                n += 1;
+            }
+        }
+        (out, n)
+    }
+
+    /// Tier 3: walks back over up to 4 pinned `avx_high` epilogue stores (`str q{rt}, [x28, #0xc0..0x1b0]`)
+    /// preceding a Variant C exit, matching only exact `(rt, imm)` pairs loaded by the region prologue in
+    /// strictly decreasing `rt` order and stopping at any guest-instruction PC boundary or `+4`.
     fn region_exit_entry(&self, offset: u32, span_hi: u32) -> u32 {
-        let is_avx_high_str = |w: u32| {
-            w & 0xffc0_03e0 == 0x3d80_0380 && (0x0c..=0x1b).contains(&((w >> 10) & 0xfff))
-        };
+        let (pinned, n_pin) = self.region_pinned_prologue();
+        if n_pin == 0 {
+            return offset;
+        }
         let mut entry = offset;
+        let mut prev_rt = 16u32;
         while entry > ENTRY_OFFSET
-            && offset - entry < 16
+            && offset - entry < (n_pin as u32) * 4
             && !self.c.pcs.iter().any(|p| p.native_offset == entry && p.guest_offset < span_hi)
-            && is_avx_high_str(self.word(entry - 4))
         {
-            entry -= 4;
+            let w = self.word(entry - 4);
+            let imm = (w >> 10) & 0xfff;
+            let rt = w & 31;
+            if w & 0xffc0_03e0 == 0x3d80_0380
+                && rt < prev_rt
+                && pinned[..n_pin].contains(&(rt, imm))
+            {
+                entry -= 4;
+                prev_rt = rt;
+            } else {
+                break;
+            }
         }
         entry
     }
@@ -3081,9 +3130,14 @@ impl<'a> Verifier<'a> {
             ));
         }
         let entry = self.region_exit_entry(offset, span_hi);
+        if entry < offset && self.branches_into(entry, offset).next().is_some() {
+            return Err(format!(
+                "exit at {at:#x}: branch skips pinned avx_high epilogue stores {entry:#x}..{offset:#x}"
+            ));
+        }
         let at_exit = self.instruction(entry);
         let srcs = &self.branches[self.branches.partition_point(|&(_, t)| t < entry)
-            ..self.branches.partition_point(|&(_, t)| t <= offset)];
+            ..self.branches.partition_point(|&(_, t)| t <= entry)];
         let falls = entry > ENTRY_OFFSET && self.insn(entry - 4).is_some_and(|i| i.falls_through());
         let fall_owner = falls.then(|| match at_exit {
             Some((g, _)) if g < span_hi => at_exit,
@@ -3231,12 +3285,19 @@ impl<'a> Verifier<'a> {
                 .map(|(at, reg)| vec![ComputedExit::Register { branch_at: at, mov_at: at - 4, reg }])
                 .ok_or_else(|| format!("exit at {disp:#x}: the dispatch branch does not follow `mov x0, xR`"));
         }
+        let span_hi = self.c.span_lo + self.c.guest_bytes;
         let srcs: Vec<u32> = self.branches_into(disp - 1, disp).map(|(s, _)| s).collect();
         if srcs.is_empty() {
-            return self
+            let (at, reg) = self
                 .computed_exit()
-                .map(|(at, reg)| vec![ComputedExit::Register { branch_at: at, mov_at: at - 4, reg }])
-                .ok_or_else(|| format!("exit at {disp:#x}: the dispatch branch does not follow `mov x0, xR`"));
+                .ok_or_else(|| format!("exit at {disp:#x}: the dispatch branch does not follow `mov x0, xR`"))?;
+            let entry = self.region_exit_entry(at - 4, span_hi);
+            if self.branches_into(entry, at).next().is_some() {
+                return Err(format!(
+                    "exit at {at:#x}: branch enters interior of computed exit {entry:#x}..={at:#x}"
+                ));
+            }
+            return Ok(vec![ComputedExit::Register { branch_at: at, mov_at: at - 4, reg }]);
         }
         if disp > ENTRY_OFFSET && self.insn(disp - 4).is_some_and(|i| i.falls_through()) {
             return Err(format!("exit at {disp:#x}: fall-through into shared dispatch branch"));
@@ -3251,6 +3312,12 @@ impl<'a> Verifier<'a> {
             let w = self.word(src - 4);
             let r = (w >> 16 & 31) as u8;
             if w & 0xffe0_ffff == 0xaa00_03e0 && r != 0 && r != 31 {
+                let entry = self.region_exit_entry(src - 4, span_hi);
+                if self.branches_into(entry, src).next().is_some() {
+                    return Err(format!(
+                        "exit at {src:#x}: branch enters interior of computed exit {entry:#x}..={src:#x}"
+                    ));
+                }
                 out.push(ComputedExit::Register {
                     branch_at: src,
                     mov_at: src - 4,
@@ -3277,10 +3344,11 @@ impl<'a> Verifier<'a> {
                     "exit at {src:#x}: branch to shared dispatch does not follow `mov x0, xR` or literal move into x0"
                 ));
             };
-            // No forward OR backward branch may jump into `(move_start, src]` (skipping any word of the literal load).
-            if self.branches_into(move_start, src).next().is_some() {
+            // No forward OR backward branch may jump into `(entry, src]` (skipping any epilogue store or literal load word).
+            let entry = self.region_exit_entry(move_start, span_hi);
+            if self.branches_into(entry, src).next().is_some() {
                 return Err(format!(
-                    "exit at {src:#x}: branch enters interior of literal dispatch exit {move_start:#x}..={src:#x}"
+                    "exit at {src:#x}: branch enters interior of literal dispatch exit {entry:#x}..={src:#x}"
                 ));
             }
             let has_reloc = self.c.relocs.iter().any(|r| {
@@ -3912,10 +3980,12 @@ impl Verifier<'_> {
         if let Some(disp) = self.dispatch {
             stop_forbidden[(disp / 4) as usize] = true;
         }
+        let span_hi = self.c.span_lo + self.c.guest_bytes;
         for ce in self.computed_exits()? {
             match ce {
                 ComputedExit::Register { branch_at, mov_at, .. } => {
-                    for off in [mov_at, branch_at] {
+                    let entry = self.region_exit_entry(mov_at, span_hi);
+                    for off in (entry..=branch_at).step_by(4) {
                         let idx = (off / 4) as usize;
                         if idx < nwords {
                             stop_forbidden[idx] = true;
@@ -3923,7 +3993,8 @@ impl Verifier<'_> {
                     }
                 }
                 ComputedExit::Literal { branch_at, move_start, .. } => {
-                    for off in (move_start..=branch_at).step_by(4) {
+                    let entry = self.region_exit_entry(move_start, span_hi);
+                    for off in (entry..=branch_at).step_by(4) {
                         let idx = (off / 4) as usize;
                         if idx < nwords {
                             stop_forbidden[idx] = true;
@@ -3936,7 +4007,8 @@ impl Verifier<'_> {
             let Some((_, svc_off)) = self.link_point(lp.offset) else {
                 return Err(format!("region link point at {:#x} malformed", lp.offset));
             };
-            for off in (lp.offset..=svc_off).step_by(4) {
+            let entry = self.region_exit_entry(lp.offset, span_hi);
+            for off in (entry..=svc_off).step_by(4) {
                 stop_forbidden[(off / 4) as usize] = true;
             }
         }
@@ -4444,6 +4516,11 @@ impl Verifier<'_> {
                         ));
                     }
                     continue;
+                }
+                if in_link[ni] {
+                    return Err(format!(
+                        "region iced-x86 check: native edge {off:#x} (guest {g_u:#x}) -> {nxt:#x} enters interior of literal exit"
+                    ));
                 }
                 if !reachable[ni] {
                     reachable[ni] = true;
@@ -9085,5 +9162,135 @@ mod tests {
         bad_ldr[code_at + at0..][..4].copy_from_slice(&(orig_ldr | (1 << 10)).to_le_bytes());
         let e = super::super::admit(&bad_ldr, 0x10000, &src_bytes, u64::MAX, true, false).unwrap_err();
         assert!(e.contains("does not describe") || e.contains("gather"), "tampered ldr: {e}");
+    }
+
+    #[test]
+    fn tier3_pinned_avx_high_epilogue_and_map_admission_and_tamper() {
+        let Some(fexc) = std::env::var_os("FEXC").map(std::path::PathBuf::from) else {
+            return;
+        };
+        // 256-bit AVX2 gather + accumulate loop with a literal exit (`je +0x2000`) AND a computed `ret` exit:
+        // 0x00: vpcmpeqd ymm2, ymm2, ymm2        (c5 ed 76 d2)
+        // 0x04: vpgatherdd ymm0, [rdi+ymm1*4], ymm2 (c4 e2 6d 90 04 8f)
+        // 0x0a: vpaddd ymm3, ymm3, ymm0          (c5 e5 fe d8)
+        // 0x0e: test rsi, rsi                    (48 85 f6)
+        // 0x11: je +0x2000                       (0f 84 e9 1f 00 00) -> literal LinkPoint exit
+        // 0x17: sub rcx, 1                       (48 83 e9 01)
+        // 0x1b: jne 0x00                         (75 e3)
+        // 0x1d: ret                              (c3)
+        let mut page = vec![0x90u8; 4096];
+        let code: &[u8] = &[
+            0xc5, 0xed, 0x76, 0xd2,
+            0xc4, 0xe2, 0x6d, 0x90, 0x04, 0x8f,
+            0xc5, 0xe5, 0xfe, 0xd8,
+            0x48, 0x85, 0xf6,
+            0x0f, 0x84, 0xe9, 0x1f, 0x00, 0x00,
+            0x48, 0x83, 0xe9, 0x01,
+            0x75, 0xe3,
+            0xc3,
+        ];
+        page[..code.len()].copy_from_slice(code);
+        let p = std::env::temp_dir().join(format!("natemu-tier3-epilogue-{}.obj", std::process::id()));
+        let bin = std::env::temp_dir().join(format!("natemu-tier3-epilogue-{}.bin", std::process::id()));
+        std::fs::write(&bin, &page).unwrap();
+        let out = std::process::Command::new(&fexc)
+            .args([
+                "--region",
+                "--file", bin.to_str().unwrap(),
+                "--rip", "0x100000",
+                "--profile", "slice1",
+                "--bulk",
+                "--object", p.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&bin);
+        assert!(out.status.success(), "fexc --region failed: {}", String::from_utf8_lossy(&out.stderr));
+        let obj = std::fs::read(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+
+        // Positive admission (both release shape=false and full shape=true).
+        let a_rel = super::super::admit_mode(&obj, 0x10_0000, &page, u64::MAX, false, false, false)
+            .expect("Tier 3 gather + pinned avx_high region must admit (release)");
+        assert!(a_rel.bulk, "Variant C inline gather must set admitted.bulk");
+        let a_shape = super::super::admit_mode(&obj, 0x10_0000, &page, u64::MAX, true, false, false)
+            .expect("Tier 3 gather + pinned avx_high region must admit (code shape)");
+        assert!(!a_shape.links.is_empty(), "expected literal LinkPoint exit");
+
+        let h: Header = super::super::record(&obj, 0);
+        let code_at = h.code_offset as usize;
+        let sites_off = h.sites_offset as usize;
+        let sz = size_of::<Site>();
+        let sites: Vec<Site> = (0..h.sites_count as usize)
+            .map(|i| super::super::record(&obj, sites_off + i * sz))
+            .collect();
+        let (map_idx, map_site) = sites
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.kind == object::kind::AVXHIGHMAP)
+            .expect("expected at least one AVXHIGHMAP site");
+
+        // Locate the LinkPoint and its immediately preceding pinned `avx_high` epilogue `str q{12..15}, [x28, #0xc0..0x1b0]`.
+        let lp_off = a_rel.links[0].offset;
+        let epilogue_str_off = lp_off - 4;
+        let epilogue_w = u32::from_le_bytes(obj[code_at + epilogue_str_off as usize..][..4].try_into().unwrap());
+        assert_eq!(epilogue_w & 0xffc0_03e0, 0x3d80_0380, "expected epilogue str qR, [x28, #avx_high] before LinkPoint");
+        assert!((12..=15).contains(&(epilogue_w & 31)), "epilogue str must use pinned v12..v15");
+
+        // Negative tamper 1: invalid host vector register (32) in AVXHIGHMAP -> refused!
+        let mut bad_map = obj.clone();
+        let mut s_bad = *map_site;
+        s_bad.width = 32;
+        let raw = unsafe { std::slice::from_raw_parts((&raw const s_bad).cast::<u8>(), sz) };
+        bad_map[sites_off + map_idx * sz..][..sz].copy_from_slice(raw);
+        let e1 = super::super::admit_mode(&bad_map, 0x10_0000, &page, u64::MAX, false, false, false).unwrap_err();
+        assert!(e1.contains("avx_high") || e1.contains("site"), "bad AVXHIGHMAP: {e1}");
+
+        // Negative tamper 2: RegionStop placed on epilogue `str` before LinkPoint -> refused (`forbidden`)!
+        let mut bad_stop = super::super::with_pc_entries(&obj, |ps| {
+            let pos = ps.partition_point(|p| p.native_offset <= epilogue_str_off);
+            ps.insert(pos, PcEntry { native_offset: epilogue_str_off, guest_offset: 0x11 });
+        });
+        let hs: Header = super::super::record(&bad_stop, 0);
+        let so = hs.stops_offset as usize;
+        bad_stop[so..so + 4].copy_from_slice(&epilogue_str_off.to_le_bytes());
+        bad_stop[so + 4..so + 8].copy_from_slice(&0x11u32.to_le_bytes());
+        let e2 = super::super::admit_mode(&bad_stop, 0x10_0000, &page, u64::MAX, false, false, false).unwrap_err();
+        assert!(e2.contains("forbidden"), "stop on epilogue str must be forbidden: {e2}");
+
+        // Negative tamper 3: retarget the branch targeting the epilogue entry so it jumps straight to `lp_off`
+        // (skipping the pinned `avx_high` epilogue `str`!) -> refused!
+        let mut epilogue_entry = lp_off;
+        while epilogue_entry > ENTRY_OFFSET {
+            let w = u32::from_le_bytes(obj[code_at + (epilogue_entry - 4) as usize..][..4].try_into().unwrap());
+            if w & 0xffc0_03e0 == 0x3d80_0380 && (12..=15).contains(&(w & 31)) {
+                epilogue_entry -= 4;
+            } else {
+                break;
+            }
+        }
+        assert!(epilogue_entry < lp_off);
+        let br_off = (ENTRY_OFFSET..h.code_region_end)
+            .step_by(4)
+            .find(|&o| {
+                let w = u32::from_le_bytes(obj[code_at + o as usize..][..4].try_into().unwrap());
+                matches!(decode(w, o), Some(Insn::Cond(t) | Insn::B(t)) if t == i64::from(epilogue_entry))
+            })
+            .expect("branch targeting epilogue entry");
+        let br_w = u32::from_le_bytes(obj[code_at + br_off as usize..][..4].try_into().unwrap());
+        let new_delta = (i64::from(lp_off) - i64::from(br_off)) / 4;
+        let patched_br = if br_w & 0xfc00_0000 == 0x1400_0000 {
+            (br_w & 0xfc00_0000) | ((new_delta as u32) & 0x03ff_ffff)
+        } else {
+            // b.cond / cbz / cbnz / tbz / tbnz: 19-bit imm at bits 23:5 (b.cond/cb*)
+            (br_w & !(0x7_ffff << 5)) | (((new_delta as u32) & 0x7_ffff) << 5)
+        };
+        let mut bad_skip = obj.clone();
+        bad_skip[code_at + br_off as usize..][..4].copy_from_slice(&patched_br.to_le_bytes());
+        let e3 = super::super::admit_mode(&bad_skip, 0x10_0000, &page, u64::MAX, false, false, false).unwrap_err();
+        assert!(
+            e3.contains("epilogue") || e3.contains("interior") || e3.contains("unreachable"),
+            "branch skipping epilogue str must be refused: {e3}"
+        );
     }
 }

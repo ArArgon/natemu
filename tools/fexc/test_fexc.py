@@ -460,7 +460,8 @@ class FexcRegionVariantC(unittest.TestCase):
             ('mov_cr8_cpl0', bytes.fromhex('440f22c04883c001ebf8c3'), ['--cpl0'], 'root_cut:system'),
             ('call_plus_0', bytes.fromhex('e800000000c3'), [], 'root_cut:call_plus_zero'),
             # Valid VEX.128.66.0F38.W0 90: vpgatherdd xmm0, [rdi + xmm1*4], xmm2 (dst=0, idx=1, mask=2 distinct)
-            ('gather_bulk', bytes.fromhex('c4e26990048fc3'), ['--bulk'], 'root_cut:gather'),
+            ('gather_no_inline_gather', bytes.fromhex('c4e26990048fc3'), ['--bulk', '--no-inline-gather'], 'root_cut:system'),
+            ('gather_no_bulk', bytes.fromhex('c4e26990048fc3'), [], 'root_cut:system'),
             ('caller_cut', loop, ['--region-cuts', '0x0'], 'root_cut:caller_cut'),
         ]
         for name, b, extra, want_reason in cases:
@@ -517,6 +518,55 @@ class FexcRegionVariantC(unittest.TestCase):
         # Entry block 0x1b first, then hot fallthrough chain 0x00 -> 0x09 -> 0x12 contiguous, cold 0x28 last!
         self.assertEqual(entries[:4], ['0x10001b', '0x100000', '0x100009', '0x100012'])
         self.assertEqual(entries[-1], '0x100028')
+
+    def test_tier3_gather_and_pinned_avx_high_region(self):
+        # 1. Pure integer Variant C loop must NOT pollute args_read with simd_unmasked / accurate.
+        int_loop = bytes.fromhex('4883c0014883e90175f6c3')  # add rax,1; sub rcx,1; jne 0; ret
+        d_int, rc_int, _ = run_region_bytes(int_loop, 0x100000)
+        self.assertEqual((rc_int, d_int.get('status')), (0, 'ok'), d_int)
+        self.assertNotIn('simd_unmasked', d_int.get('args_read', []), d_int)
+        self.assertNotIn('accurate', d_int.get('args_read', []), d_int)
+
+        # 2. 256-bit AVX2 gather loop with --bulk: admitted with inline gather + pinned avx_high + AVXHIGHMAP at RegionStop.
+        # 0x00: vpcmpeqd ymm2, ymm2, ymm2     (c5 ed 76 d2)
+        # 0x04: vpgatherdd ymm0, [rdi+ymm1*4], ymm2 (c4 e2 6d 90 04 8f)
+        # 0x0a: vpaddd ymm3, ymm3, ymm0       (c5 e5 fe d8)
+        # 0x0e: add rdi, 32                   (48 83 c7 20)
+        # 0x12: sub rcx, 1                    (48 83 e9 01)
+        # 0x16: jne 0x00                      (75 e8)
+        # 0x18: ret                           (c3)
+        gather_loop = bytes.fromhex('c5ed76d2c4e26d90048fc5e5fed84883c7204883e90175e8c3')
+        d_g, rc_g, obj_g = run_region_bytes(gather_loop, 0x100000, '--bulk')
+        self.assertEqual((rc_g, d_g.get('status')), (0, 'ok'), d_g)
+        self.assertIsNotNone(obj_g)
+        self.assertNotIn('simd_unmasked', d_g.get('args_read', []), d_g)
+        self.assertTrue(any(s.get('guest_offset2') == 0xC0000002 for s in d_g['sites']), d_g['sites'])
+        stops = d_g['region']['stops']
+        self.assertEqual(len(stops), 1)
+        stop_off = stops[0]['native_offset']
+        maps_by_off = {m['insn_native_offset']: m['regs'] for m in d_g.get('avx_high_maps', [])}
+        self.assertIn(stop_off, maps_by_off, 'RegionStop must carry pinned AVXHIGHMAP')
+        # ymm3 (index 3) is written in the loop and must be pinned in v12..v15 (12..15).
+        self.assertTrue(12 <= maps_by_off[stop_off][3] <= 15, maps_by_off[stop_off])
+
+        # 3. Regression for C1: VPCMPISTRM implicitly writes XMM0 (zeroing YMM0[255:128]).
+        # Even if YMM0 is only read at 256-bit width in the loop, VPCMPISTRM must mark YMM0 writable (epilogue str + AVXHIGHMAP).
+        # 0x00: vpaddd ymm4, ymm4, ymm0       (c5 dd fe e0)  -- ymm0 read at 256b, ymm4 read+write
+        # 0x04: vpcmpistrm xmm1, xmm2, 0      (c4 e3 79 62 ca 00) -- implicitly writes xmm0 (zeros ymm0.hi)
+        # 0x0a: sub rcx, 1                    (48 83 e9 01)
+        # 0x0e: jne 0x00                      (75 f0)
+        # 0x10: ret                           (c3)
+        istrm_loop = bytes.fromhex('c5ddfee0c4e37962ca004883e90175f0c3')
+        d_s, rc_s, _ = run_region_bytes(istrm_loop, 0x100000)
+        self.assertEqual((rc_s, d_s.get('status')), (0, 'ok'), d_s)
+        stop_s = d_s['region']['stops'][0]['native_offset']
+        maps_s = {m['insn_native_offset']: m['regs'] for m in d_s.get('avx_high_maps', [])}
+        self.assertIn(stop_s, maps_s)
+        self.assertTrue(12 <= maps_s[stop_s][0] <= 15, f'ymm0 must be writable pinned in AVXHIGHMAP: {maps_s[stop_s]}')
+        # Verify epilogue stores ymm0.hi (`str q{r}, [x28, #0xc0]` -> opcode 0x3d803380 | r) before ret exit.
+        w_s = words_in(d_s['code']['hex'], d_s['code']['layout']['code_region_end'])
+        pin_reg0 = maps_s[stop_s][0]
+        self.assertIn(0x3d803380 | pin_reg0, w_s, f'missing epilogue str q{pin_reg0}, [x28, #0xc0]')
 
         # 2. Tight 3-insn loop followed by a giant cold post-loop tail (10x inline `pcmpistri` > 1024 words, exceeding
         #    even 3 mid-block splits): must succeed via `loop_core` fallback instead of declining `stop_bound_exceeded`!

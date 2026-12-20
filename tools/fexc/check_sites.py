@@ -464,7 +464,7 @@ def check_program(p, tmp):
     if o['code'] != code or o['spill'] != d['code']['layout']['spill_bytes'] or len(o['sites']) != len(sites) or o['rip'] != int(p['rip'], 16):
         problems.append(('ERROR', 'object header/code disagrees with the JSON'))
     kinds = ['load', 'store', 'load_pair', 'store_pair', 'push', 'pop', 'guard', 'split', 'push_pair', 'pop_pair', 'other', 'divide', 'swap', 'atomic', 'align',
-             'simd', 'x87', 'pending', 'fma', 'denorm', 'stack', 'fldcw', 'x87tag', 'x87guess', 'x87map', 'segment', 'ldmxcsr', 'cr8', 'maskmov']
+             'simd', 'x87', 'pending', 'fma', 'denorm', 'stack', 'fldcw', 'x87tag', 'x87guess', 'x87map', 'segment', 'ldmxcsr', 'cr8', 'maskmov', 'avxhighmap']
     for rec, s in zip(o['sites'], sites):
         if (rec[0], rec[1], kinds[rec[5]], rec[6]) != (s['native_offset'], s['guest_offset'], s['kind'], s['width']):
             problems.append(('ERROR', f'object site {rec[:4]} disagrees with JSON {s["native_offset"]}'))

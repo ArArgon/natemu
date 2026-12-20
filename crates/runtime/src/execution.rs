@@ -6578,6 +6578,21 @@ unsafe fn try_step_region_entry_shadow(
         s.merged += 1;
     }
     bank(&mut s.cpu, frame, frame.nzcv, true, s.fp_trap_flags != 0);
+    // At `stops[0]` (`offset == stop_off`), the entry prologue has already loaded pinned `avx_high` halves
+    // (on iteration 0 they equal guest-state memory; on iteration N >= 1 they hold live loop-carried writes).
+    // Apply the stop's AVXHIGHMAP so loop-carried `ymm[255:128]` updates are preserved before stepping.
+    if offset == stop_off
+        && let Ok(off) = u32::try_from(offset)
+    {
+        let sites = cache::sites(b);
+        if let Some(map) = sites
+            .binary_search_by_key(&(off | 2), |m| m.native_offset)
+            .ok()
+            .and_then(|i| object::avx_high_map(&sites[i]))
+        {
+            apply_avx_high_map(frame, &map);
+        }
+    }
     s.cpu.rip = cache::running_rip(b);
     s.shadow_entry = 0;
     if had_sti_shadow {

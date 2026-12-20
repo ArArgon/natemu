@@ -1783,6 +1783,103 @@ def _run_region_sse_avx(a, host, runtime):
         problems.append(f"expected k1.region_blocks >= 1: k1={k1}")
     if c.get('links_check') != 'ok' or 'check_links ok' not in err:
         problems.append(f"links_check={c.get('links_check')} stderr_ok={'check_links ok' in err}")
+
+    # Regression for pinned avx_high + RFLAGS.RF entry shadow (`try_step_region_entry_shadow` at `stops[0]`):
+    # enter `hot_pa` via `iretq` with `RFLAGS.RF = 1` under `stop_at = "tail"` so doorbells interrupt the loop
+    # at `stops[0]` on iteration N >= 1 while `rf_entry_pc` is active; upper 128-bit lanes of ymm0/ymm2 must survive.
+    gdt_pa = 0x2b3000
+    gdtr_pa = 0x2b4000
+    gdt_mem, gdtr_mem = _make_gdt64(gdt_pa)
+    rf_iters = 50_000
+    rf_rounds = 4
+    rf_main = P.asm(f"""org {code_va:#x}
+    mov rsp, {kstack_pa + 0x1000:#x}
+    lgdt [{gdtr_pa:#x}]
+    mov rax, cr0
+    or rax, 2
+    and rax, ~0xc
+    mov cr0, rax
+    mov rax, cr4
+    or rax, 0x40600
+    mov cr4, rax
+    xor ecx, ecx
+    mov eax, 7
+    xor edx, edx
+    xsetbv
+    vmovupd ymm1, [{data_pa:#x}]
+    mov rbx, {rf_rounds}
+    mov rdi, {out_pa:#x}
+.round:
+    vxorpd ymm0, ymm0, ymm0
+    vxorpd ymm2, ymm2, ymm2
+    mov rcx, {rf_iters}
+    lea r14, [rel .after]
+    mov rdx, rsp
+    push 0x10
+    push rdx
+    push 0x10002
+    push 0x08
+    mov rax, {hot_pa:#x}
+    push rax
+    iretq
+.after:
+    dec rbx
+    jnz .round
+    mov r8, [{out_pa:#x}]
+    mov r9, [{out_pa + 8:#x}]
+    mov r10, [{out_pa + 16:#x}]
+    mov r11, [{out_pa + 24:#x}]
+    mov r12, [{out_pa + 32:#x}]
+    mov r13, [{out_pa + 40:#x}]
+    mov r14, [{out_pa + 48:#x}]
+    mov r15, [{out_pa + 56:#x}]
+    cli
+    hlt
+""")
+    rf_halt_rip = code_va + len(rf_main)
+    rf_bodies = [
+        {'addr': f'{code_va:#x}', 'code': rf_main.hex()},
+        {'addr': f'{hot_pa:#x}', 'code': hot_bytes.hex()},
+    ]
+    rf_mem = _sys_tables_all(1, {}) + [
+        {'addr': f'{data_pa:#x}', 'data': data_init.hex(), 'capture': False},
+        {'addr': f'{gdt_pa:#x}', 'data': gdt_mem.hex(), 'capture': False},
+        {'addr': f'{gdtr_pa:#x}', 'data': gdtr_mem.hex(), 'capture': False},
+        dict(P.zero(out_pa, 0x1000), capture=False),
+        dict(P.zero(kstack_pa, 0x1000), capture=False),
+    ]
+    rf_sets = tk_launch.sets({
+        'debug.translation.stop_at': 'tail',
+        'debug.translation.promotion_interval_us': 500,
+        'debug.translation.promotion_warm_threshold': 1,
+        'debug.translation.promotion_hot_threshold': 1,
+        'debug.translation.promotion_region_threshold': 1,
+    })
+    rc2, out2, err2 = s3.driver(
+        host, runtime, a.fexc, _machine_desc(rf_bodies, rf_mem, [c0]), a.out / 'region-sse-avx-rf-tail',
+        ['--compile-deadline-ms', '30000'], timeout=60, shape=True, launch=a.launch, sets=rf_sets,
+    )
+    if rc2 != 0 or not out2:
+        problems.append(f'region-sse-avx-rf-tail exit {rc2}: {err2.strip()[-500:]}')
+    else:
+        c2 = out2['cpus'][0]
+        if c2['stop'] != 'resident' or 'halted' not in c2.get('reason', '') or smp.num(c2['rip']) != rf_halt_rip:
+            problems.append(f"region-sse-avx-rf-tail stopped {c2['stop']} {c2['reason']} at {c2['rip']} (want {rf_halt_rip:#x})")
+        else:
+            g2 = {r: smp.num(c2['gpr'][idx]) for idx, r in enumerate(P.REGS)}
+            rf_odd_sum = (rf_iters // 2) * (rf_iters // 2 + 1)
+            want2_y0 = [struct.unpack('<Q', struct.pack('<d', rf_iters * v))[0] for v in step_vals]
+            want2_y2 = [struct.unpack('<Q', struct.pack('<d', rf_odd_sum * v))[0] for v in step_vals]
+            got2_y0 = [g2['r8'], g2['r9'], g2['r10'], g2['r11']]
+            got2_y2 = [g2['r12'], g2['r13'], g2['r14'], g2['r15']]
+            if got2_y0 != want2_y0 or got2_y2 != want2_y2:
+                problems.append(
+                    f"region-sse-avx-rf-tail pinned avx_high mismatch y0={got2_y0} (want {want2_y0}) "
+                    f"y2={got2_y2} (want {want2_y2})"
+                )
+            st2 = c2['stats']
+            if st2.get('region_compiles', 0) < 1 or st2.get('region_admission_failures', 0) != 0:
+                problems.append(f"region-sse-avx-rf-tail expected region_compiles >= 1: stats={st2}")
     return problems
 
 

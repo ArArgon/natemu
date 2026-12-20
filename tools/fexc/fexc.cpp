@@ -1867,17 +1867,34 @@ static StopBoundResult AnalyzeRegionStopBound(const std::vector<uint8_t>& code, 
 static void PlanRegionPinnedAVXHigh(const std::vector<FEXCore::X86Tables::DecodedInst>& insts, uint8_t max_k) {
   fexc_region_pin_count = 0;
   std::memset(fexc_region_xmm_to_pin, -1, sizeof(fexc_region_xmm_to_pin));
-  if (max_k == 0 || fexc_simd_unmasked != 0 || (fexc_no_afp && fexc_accurate)) return;
+  if (max_k == 0) return;
 
   uint32_t uses256[16] {};
   bool written[16] {};
+  bool has_fp = false;
   for (const auto& d : insts) {
-    if (d.FexcMap != FEXC_MAP_VEX) continue;
+    if (d.FexcMap != FEXC_MAP_VEX) {
+      const uint8_t M = d.FexcMap, Op = d.OPRaw;
+      if ((M >= FEXC_MAP_TWO && M <= FEXC_MAP_TWO_F3 &&
+           (Op == 0x2A || (Op >= 0x2C && Op <= 0x2F) || (Op >= 0x51 && Op <= 0x53) ||
+            (Op >= 0x58 && Op <= 0x5F) || Op == 0x7C || Op == 0x7D || Op == 0xC2 || Op == 0xD0 || Op == 0xE6)) ||
+          (M == FEXC_MAP_0F3A && ((Op >= 0x08 && Op <= 0x0B) || Op == 0x40 || Op == 0x41))) {
+        has_fp = true;
+      }
+      continue;
+    }
     const uint8_t map = d.FexcVex & 3;
     const uint8_t pp = (d.FexcVex >> 2) & 3;
     const bool L = (d.FexcVex & 16) != 0;
     const uint8_t vop = d.FexcVexOp;
     if (map == 1 && pp == 0 && vop == 0x77) return; // vzeroupper/vzeroall: skip pinning
+    if ((map == 1 && (vop == 0x2A || (vop >= 0x2C && vop <= 0x2F) ||
+                      (vop >= 0x51 && vop <= 0x53) || (vop >= 0x58 && vop <= 0x5F) ||
+                      vop == 0x7C || vop == 0x7D || vop == 0xC2 || vop == 0xD0 || vop == 0xE6)) ||
+        (map == 2 && (vop == 0x13 || (vop >= 0x96 && vop <= 0xBF))) ||
+        (map == 3 && ((vop >= 0x08 && vop <= 0x0B) || vop == 0x1D || vop == 0x40 || vop == 0x41))) {
+      has_fp = true;
+    }
     const bool is_gather = (map == 2 && pp == 1 && vop >= 0x90 && vop <= 0x93);
     const bool touches_hi = L || (map == 3 && (vop == 0x18 || vop == 0x19 || vop == 0x38 || vop == 0x39));
     auto reg_of = [](const FEXCore::X86Tables::DecodedOperand& o) -> int {
@@ -1890,6 +1907,10 @@ static void PlanRegionPinnedAVXHigh(const std::vector<FEXCore::X86Tables::Decode
     if (int r = reg_of(d.Dest); r >= 0) {
       written[r] = true; // both 128-bit (zeroing) and 256-bit VEX write avx_high[r]
       if (touches_hi) uses256[r] += 2;
+    }
+    // VPCMPESTRM (VEX.66.0F3A 60) and VPCMPISTRM (VEX.66.0F3A 62) implicitly write XMM0 (zeroing YMM0[255:128]).
+    if (map == 3 && pp == 1 && (vop == 0x60 || vop == 0x62)) {
+      written[0] = true;
     }
     if (is_gather) {
       if (int r = reg_of(d.Src[1]); r >= 0) {
@@ -1915,6 +1936,8 @@ static void PlanRegionPinnedAVXHigh(const std::vector<FEXCore::X86Tables::Decode
     if (uses256[r] > 0) order[nc++] = r;
   }
   if (nc == 0) return;
+  // Check FP trap modes only when the region has both 256-bit VEX candidates and FP ops (avoids polluting fexc_args_read).
+  if (has_fp && (fexc_simd_unmasked != 0 || (fexc_no_afp && fexc_accurate))) return;
   std::sort(order, order + nc, [&](uint8_t a, uint8_t b) {
     if (uses256[a] != uses256[b]) return uses256[a] > uses256[b];
     if (written[a] != written[b]) return !written[a];
