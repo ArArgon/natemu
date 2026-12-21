@@ -18,6 +18,8 @@ mod audio;
 #[cfg(target_os = "macos")]
 mod control;
 #[cfg(target_os = "macos")]
+mod cursor;
+#[cfg(target_os = "macos")]
 mod keys;
 #[cfg(target_os = "macos")]
 mod menu;

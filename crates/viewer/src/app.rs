@@ -1,5 +1,5 @@
 //! The window (macOS): see the crate root.
-use crate::{audio, control, keys, menu, metal, picture};
+use crate::{audio, control, cursor, keys, menu, metal, picture};
 use control::{Connection, describe_error};
 use picture::{Framebuffer, Header, Mode};
 use serde_json::{Value, json};
@@ -15,7 +15,7 @@ use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{CursorGrabMode, CustomCursor, Window, WindowId};
+use winit::window::{CursorGrabMode, Window, WindowId};
 
 const FRAME: Duration = Duration::from_micros(16_667);
 /// How often the picture is checked once nothing changed and no input went out for [`QUIET_AFTER`]: looking costs a read
@@ -64,7 +64,7 @@ fn guest_size(size: PhysicalSize<u32>, zoom: u32, (max_w, max_h): (u32, u32)) ->
 
 /// How the Mac pointer reaches the guest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pointer {
+pub(crate) enum Pointer {
     /// The guest's tablet runs: the window sends where the pointer is; no capture.
     Absolute,
     /// "Click to capture": nothing goes to the guest until a click captures the pointer.
@@ -568,6 +568,33 @@ struct Drawn {
     captured: bool,
 }
 
+/// GPU work required on a virtio-gpu present tick when `seq` advanced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PresentWork {
+    /// Upload guest framebuffer pixels into the persistent Metal guest texture (`replaceRegion`).
+    upload_fb: bool,
+    /// Run a Metal render pass and present to `CAMetalLayer`.
+    present: bool,
+}
+
+/// Decides what Metal work a present-object tick needs. On cursor-only ticks (`flush_seq` unchanged) when the guest
+/// texture is already populated, the window size/scale/mode is unchanged, and the pointer is not captured, both
+/// framebuffer upload and Metal presentation are skipped.
+fn plan_present_work(
+    cursor_only: bool,
+    has_tex: bool,
+    captured: bool,
+    needs_present: bool,
+    frame_unchanged: bool,
+    cursor_visible: bool,
+    prev_cursor_visible: bool,
+) -> PresentWork {
+    let upload_fb = !cursor_only || !has_tex;
+    let cursor_affects_metal = captured && (cursor_visible || prev_cursor_visible);
+    let present = upload_fb || needs_present || !frame_unchanged || cursor_affects_metal;
+    PresentWork { upload_fb, present }
+}
+
 struct App {
     picture: Arc<Mutex<Picture>>,
     input: Sender<Value>,
@@ -604,8 +631,8 @@ struct App {
     /// The present object's last header used (its `seq` the last used sequence), and the cursor image of its shape.
     header: Option<Header>,
     cursor_image: Vec<u8>,
-    /// The Mac pointer made from the guest's cursor image, and the shape it shows.
-    mac_cursor: Option<(u64, CustomCursor)>,
+    /// The scaled native `NSCursor` made from the guest's cursor image and its picture-scoped tracking area.
+    hw_cursor: cursor::CursorManager,
     /// The display takes the window's size: after the first mode the window keeps the user's size, and a resize goes to
     /// the guest once [`RESIZE_DEBOUNCE`] passed since the last one.
     resizable: bool,
@@ -642,7 +669,7 @@ impl App {
             gone: None,
             header: None,
             cursor_image: Vec::new(),
-            mac_cursor: None,
+            hw_cursor: cursor::CursorManager::default(),
             resizable: false,
             sized: false,
             resize_at: None,
@@ -682,21 +709,21 @@ impl App {
                 eprintln!("natemu-viewer: cannot capture the mouse on this system");
                 return;
             }
-            w.set_cursor_visible(false);
+            self.handover.mode = Pointer::Captured;
         } else {
             let _ = w.set_cursor_grab(CursorGrabMode::None);
-            w.set_cursor_visible(true);
+            self.handover.mode = Pointer::Free;
             self.release_keys();
             self.release_buttons();
         }
-        self.handover.mode = if on { Pointer::Captured } else { Pointer::Free };
         self.motion = (0.0, 0.0);
+        self.sync_cursor();
         w.set_title(&self.title());
         // Show or hide the GPU-drawn captured cursor right away, even while the guest screen is still.
         w.request_redraw();
     }
 
-    /// Shows or hides the Mac cursor (absolute mode hides it over the picture: the guest draws its own).
+    /// Shows or hides the Mac cursor directly when changing grab state.
     fn show_cursor(&mut self, show: bool) {
         if self.cursor_hidden == show {
             if let Some(w) = &self.window {
@@ -704,6 +731,44 @@ impl App {
             }
             self.cursor_hidden = !show;
         }
+    }
+
+    /// Rebuilds the scaled native `NSCursor` when shape/scale changed and applies the cursor policy for the current
+    /// focus, pointer mode, and whether the pointer is inside the picture (never over letterbox bars or in `Free`).
+    fn sync_cursor(&mut self) {
+        let Some(window) = self.window.clone() else { return };
+        let size = window.inner_size();
+        let scale = window.scale_factor();
+        let mode = self.picture.lock().unwrap().mode;
+        let cursor = mode
+            .filter(|m| m.present)
+            .and_then(|_| self.header.and_then(|h| h.cursor.visible.then_some(h.cursor)));
+        self.hw_cursor.sync_image(cursor, &self.cursor_image, mode, size.width, size.height, scale);
+        let (inside, picture_pts) = match mode {
+            Some(m) => {
+                let (ox, oy, ow, oh) = picture::fit(m.width, m.height, size.width, size.height);
+                let picture_pts = (ow > 0 && oh > 0 && scale.is_finite() && scale > 0.0).then_some((
+                    f64::from(ox) / scale,
+                    f64::from(oy) / scale,
+                    f64::from(ow) / scale,
+                    f64::from(oh) / scale,
+                ));
+                let inside = self.cursor.is_some_and(|p| {
+                    picture::to_picture(p.x, p.y, m.width, m.height, size.width, size.height)
+                        .is_some_and(|(_, _, i)| i)
+                });
+                (inside, picture_pts)
+            }
+            None => (false, None),
+        };
+        self.hw_cursor.apply(
+            &window,
+            self.focused,
+            self.handover.mode,
+            inside,
+            picture_pts,
+            &mut self.cursor_hidden,
+        );
     }
 
     /// Lets go of every key currently held in the guest (and drops unsent Command presses).
@@ -736,11 +801,11 @@ impl App {
         }
         if before == Pointer::Absolute {
             self.release_buttons();
-            self.show_cursor(true);
         }
         if now == Pointer::Free {
             self.release_keys();
         }
+        self.sync_cursor();
         if let Some(w) = &self.window {
             w.set_title(&self.title());
         }
@@ -761,10 +826,12 @@ impl App {
     }
 
     /// The pointer is at `p` (window pixels): with positions going out, sends where it is on the picture. Over the
-    /// picture the Mac cursor hides in absolute mode; outside it (letterbox, title bar) it shows, and nothing is sent
-    /// unless a button is held (then the clamped position, so drags reach the edges) or `force` asks for it.
+    /// picture the Mac cursor takes the scaled guest hardware cursor (or hides if the guest draws its own); outside it
+    /// (letterbox, title bar) or in `Free` mode the default Mac arrow shows, and nothing is sent unless a button is
+    /// held (then the clamped position, so drags reach the edges) or `force` asks for it.
     fn pointer_at(&mut self, p: PhysicalPosition<f64>, force: bool) {
         self.cursor = Some(p);
+        self.sync_cursor();
         if !self.focused || !self.handover.sends_positions(Instant::now()) {
             return;
         }
@@ -773,10 +840,6 @@ impl App {
         };
         let size = window.inner_size();
         let Some((fx, fy, inside)) = picture::to_picture(p.x, p.y, mw, mh, size.width, size.height) else { return };
-        if self.handover.mode == Pointer::Absolute {
-            // Over the picture the guest's cursor shows: its image as the Mac pointer, or the guest draws its own.
-            self.show_cursor(!inside || self.mac_cursor.is_some());
-        }
         if inside || force || !self.buttons.is_empty() {
             self.send(json!({"type": "pointer_position", "x": fx, "y": fy}));
         }
@@ -789,7 +852,7 @@ impl App {
             self.set_captured(false);
         }
         self.release_buttons();
-        self.show_cursor(true);
+        self.sync_cursor();
     }
 
     fn key(&mut self, event: &KeyEvent) {
@@ -815,12 +878,14 @@ impl App {
     }
 
     /// Uploads only the changed Bochs rows (or clears to black when the display is off) and presents via Metal.
-    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+    fn redraw(&mut self) {
         if self.picture.lock().unwrap().mode.is_some_and(|m| m.present) {
-            return self.redraw_present(event_loop);
+            return self.redraw_present();
         }
         if self.header.take().is_some() {
-            self.set_hardware_cursor(event_loop, None);
+            if self.hw_cursor.clear() {
+                self.sync_cursor();
+            }
             self.last.clear();
         }
         let Some(window) = self.window.as_ref() else { return };
@@ -874,9 +939,10 @@ impl App {
     }
 
     /// A frame tick on the present object: nothing while `seq` stands still and window/capture state is unchanged;
-    /// on resize/scale/capture change re-renders from the persistent Metal texture with no shm copy; on a new `seq`
-    /// uploads only the damaged rectangle directly from shm and presents via Metal.
-    fn redraw_present(&mut self, event_loop: &ActiveEventLoop) {
+    /// on resize/scale/capture change re-renders from the persistent Metal texture with no shm copy; on cursor-only
+    /// ticks (`flush_seq` unchanged, window unchanged, not captured) only updates the native `NSCursor` and skips both
+    /// `replaceRegion` and Metal presentation; on a picture flush uploads only the damaged rectangle and presents.
+    fn redraw_present(&mut self) {
         let Some(window) = self.window.as_ref() else { return };
         let size = window.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
@@ -896,11 +962,13 @@ impl App {
             if let (Some(mode), Some(renderer)) = (mode, self.renderer.as_mut()) {
                 if renderer.guest_size() == Some((mode.width, mode.height)) {
                     drop(p);
+                    self.sync_cursor();
                     let cursor = u.cursor.visible.then_some(u.cursor);
-                    if let Some(c) = cursor {
+                    let draw_cursor = captured.then_some(cursor).flatten();
+                    if let (Some(c), Some(renderer)) = (draw_cursor, self.renderer.as_mut()) {
                         renderer.upload_cursor(c.shape, &self.cursor_image);
                     }
-                    let draw_cursor = captured.then_some(cursor).flatten();
+                    let Some(renderer) = self.renderer.as_mut() else { return };
                     if renderer.present_picture(&mode, draw_cursor, w.get(), h.get(), scale) {
                         self.needs_present = false;
                         self.drawn = Some(frame);
@@ -921,9 +989,22 @@ impl App {
             self.last.shrink_to_fit();
         }
         let kept = used.and_then(|u| u.mode(offset));
-        {
+        let cursor = header.cursor.visible.then_some(header.cursor);
+        let prev_cursor_visible = used.is_some_and(|u| u.cursor.visible);
+        let frame = Drawn { mode: Some(mode), width: w, height: h, scale_bits: scale.to_bits(), captured };
+        let has_tex = self.renderer.as_ref().is_some_and(|r| r.guest_size() == Some((mode.width, mode.height)));
+        let cursor_only = header.cursor_only_since(used.as_ref());
+        let work = plan_present_work(
+            cursor_only,
+            has_tex,
+            captured,
+            self.needs_present,
+            self.drawn == Some(frame),
+            cursor.is_some(),
+            prev_cursor_visible,
+        );
+        if work.upload_fb {
             let Some(renderer) = self.renderer.as_mut() else { return };
-            let has_tex = renderer.guest_size() == Some((mode.width, mode.height));
             match header.area(used.map(|u| u.seq), kept.as_ref()).filter(|_| has_tex) {
                 Some((_, _, 0, _)) | Some((_, _, _, 0)) => {}
                 Some(rect) => renderer.upload_fb_rect(fb, &mode, rect),
@@ -939,49 +1020,29 @@ impl App {
         p.mode = Some(mode);
         drop(p);
         self.header = Some(header);
-        let cursor = header.cursor.visible.then_some(header.cursor);
-        let mac_cursor_changed = match cursor {
-            Some(c) => self.mac_cursor.as_ref().is_none_or(|(s, _)| *s != c.shape),
-            None => self.mac_cursor.is_some(),
-        };
-        if mac_cursor_changed {
-            self.set_hardware_cursor(event_loop, cursor);
+
+        let cursor_changed = self.hw_cursor.sync_image(cursor, &self.cursor_image, Some(mode), w.get(), h.get(), scale);
+        if cursor_changed || prev_cursor_visible != cursor.is_some() || kept.map(|m| (m.width, m.height)) != Some((mode.width, mode.height)) {
+            self.sync_cursor();
         }
+        if !work.present {
+            if cursor_changed {
+                self.active = Instant::now();
+            }
+            return;
+        }
+
         let Some(renderer) = self.renderer.as_mut() else { return };
-        if let Some(c) = cursor {
+        let draw_cursor = captured.then_some(cursor).flatten();
+        if let Some(c) = draw_cursor {
             renderer.upload_cursor(c.shape, &self.cursor_image);
         }
-        let draw_cursor = captured.then_some(cursor).flatten();
-        let frame = Drawn { mode: Some(mode), width: w, height: h, scale_bits: scale.to_bits(), captured };
         if renderer.present_picture(&mode, draw_cursor, w.get(), h.get(), scale) {
             self.active = Instant::now();
             self.needs_present = false;
             self.drawn = Some(frame);
         } else {
             self.needs_present = true;
-        }
-    }
-
-    /// The cursor rule for the guest's hardware cursor: in absolute mode its image (with its hot spot) is the Mac
-    /// pointer over the picture, so the pointer never lags; without one (`None`) the Mac pointer hides over the picture
-    /// and the guest draws its own. Captured, Metal draws it as an alpha-blended quad over the picture.
-    fn set_hardware_cursor(&mut self, event_loop: &ActiveEventLoop, cursor: Option<picture::Cursor>) {
-        self.mac_cursor = cursor.and_then(|c| {
-            let rgba: Vec<u8> = self.cursor_image.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
-            let (hx, hy) = (c.hot_x.min(picture::CURSOR as u32 - 1) as u16, c.hot_y.min(picture::CURSOR as u32 - 1) as u16);
-            let source = CustomCursor::from_rgba(rgba, picture::CURSOR as u16, picture::CURSOR as u16, hx, hy).ok()?;
-            Some((c.shape, event_loop.create_custom_cursor(source)))
-        });
-        let Some(window) = self.window.clone() else { return };
-        match &self.mac_cursor {
-            Some((_, custom)) => window.set_cursor(custom.clone()),
-            None => window.set_cursor(winit::window::CursorIcon::Default),
-        }
-        if self.handover.mode == Pointer::Absolute {
-            if let Some(p) = self.cursor {
-                let inside = self.over_picture(p);
-                self.show_cursor(!inside || self.mac_cursor.is_some());
-            }
         }
     }
 
@@ -1005,6 +1066,7 @@ impl App {
         if let Some(w) = &self.window {
             w.set_title(&self.title());
         }
+        self.sync_cursor();
     }
 
     /// The window's size in guest pixels (at the zoom), sent to the guest once the debounce passed.
@@ -1070,6 +1132,7 @@ impl ApplicationHandler<Note> for App {
                         w.set_title(&self.title());
                         w.request_redraw();
                     }
+                    self.sync_cursor();
                 }
             }
             Note::Tablet(live) => {
@@ -1112,22 +1175,25 @@ impl ApplicationHandler<Note> for App {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::RedrawRequested => self.redraw(event_loop),
+            WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::Resized(_) => {
                 if self.resizable && self.sized {
                     self.resize_at = Some(Instant::now() + RESIZE_DEBOUNCE);
                 }
+                self.sync_cursor();
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
             }
             WindowEvent::ScaleFactorChanged { .. } => {
+                self.sync_cursor();
                 if let Some(w) = &self.window {
                     w.request_redraw();
                 }
             }
             WindowEvent::Focused(true) => {
                 self.focused = true;
+                self.sync_cursor();
                 if self.handover.mode == Pointer::Absolute {
                     if let Some(p) = self.cursor {
                         self.pointer_at(p, false);
@@ -1142,7 +1208,7 @@ impl ApplicationHandler<Note> for App {
             WindowEvent::CursorMoved { position, .. } => self.pointer_at(position, false),
             WindowEvent::CursorLeft { .. } => {
                 self.cursor = None;
-                self.show_cursor(true);
+                self.sync_cursor();
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if !self.focused {
@@ -1377,5 +1443,43 @@ mod tests {
         assert!(!kb.key(KeyCode::Delete, false, true, Pointer::Captured, &mut out));
         assert!(!kb.key(KeyCode::AltLeft, false, true, Pointer::Captured, &mut out));
         assert!(!kb.key(KeyCode::ControlLeft, false, true, Pointer::Captured, &mut out));
+    }
+
+    #[test]
+    fn present_work_skips_fb_upload_and_present_on_cursor_only_ticks() {
+        // Cursor-only tick in Absolute/Free with unchanged window & texture: skip both replaceRegion and present.
+        assert_eq!(
+            plan_present_work(true, true, false, false, true, true, true),
+            PresentWork { upload_fb: false, present: false }
+        );
+        // Cursor-only tick when window resized or scale changed: skip shm upload, still re-present guest texture.
+        assert_eq!(
+            plan_present_work(true, true, false, false, false, true, true),
+            PresentWork { upload_fb: false, present: true }
+        );
+        // Cursor-only tick in Captured mode with visible cursor: skip shm upload, present updated cursor quad.
+        assert_eq!(
+            plan_present_work(true, true, true, false, true, true, true),
+            PresentWork { upload_fb: false, present: true }
+        );
+        // Cursor-only tick in Captured mode when cursor just hid: skip shm upload, present to erase cursor quad.
+        assert_eq!(
+            plan_present_work(true, true, true, false, true, false, true),
+            PresentWork { upload_fb: false, present: true }
+        );
+        // Cursor-only tick in Captured mode when cursor stayed hidden and window unchanged: skip both.
+        assert_eq!(
+            plan_present_work(true, true, true, false, true, false, false),
+            PresentWork { upload_fb: false, present: false }
+        );
+        // Picture flush (flush_seq moved) or missing texture: upload framebuffer and present.
+        assert_eq!(
+            plan_present_work(false, true, false, false, true, true, true),
+            PresentWork { upload_fb: true, present: true }
+        );
+        assert_eq!(
+            plan_present_work(true, false, false, false, true, true, true),
+            PresentWork { upload_fb: true, present: true }
+        );
     }
 }

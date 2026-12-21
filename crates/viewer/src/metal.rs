@@ -93,22 +93,23 @@ fragment float4 cursor_fragment(
 }
 "#;
 
-/// Whether the 64 x 64 cursor at `c` (hot spot at `(c.x, c.y)`) overlaps a `sw` x `sh` guest picture.
+/// Whether the 64 x 64 cursor at `c` (top-left corner at `(c.x, c.y)`) overlaps a `sw` x `sh` guest picture.
 pub fn cursor_overlaps_picture(c: &Cursor, sw: u32, sh: u32) -> bool {
     if sw == 0 || sh == 0 {
         return false;
     }
-    let left = c.x.saturating_sub(i64::from(c.hot_x));
-    let top = c.y.saturating_sub(i64::from(c.hot_y));
+    let left = c.x;
+    let top = c.y;
     let side = picture::CURSOR as i64;
     left < i64::from(sw) && top < i64::from(sh) && left.saturating_add(side) > 0 && top.saturating_add(side) > 0
 }
 
 /// The cursor quad's corners `(x0, y0, x1, y1)` in clip space of the picture viewport (`[-1, 1]` left-to-right,
-/// `[1, -1]` top-to-bottom). Hardware clip-space clipping keeps overhangs out of the letterbox bars.
+/// `[1, -1]` top-to-bottom). Both Linux `virtio_gpu` and Windows `viogpudo` report the cursor bitmap's top-left corner
+/// in `(c.x, c.y)`. Hardware clip-space clipping keeps overhangs out of the letterbox bars.
 pub fn cursor_ndc(c: &Cursor, sw: u32, sh: u32) -> [f32; 4] {
-    let left = (c.x - i64::from(c.hot_x)) as f64;
-    let top = (c.y - i64::from(c.hot_y)) as f64;
+    let left = c.x as f64;
+    let top = c.y as f64;
     let sw = f64::from(sw);
     let sh = f64::from(sh);
     let x0 = (left / sw) * 2.0 - 1.0;
@@ -363,9 +364,10 @@ fn make_pipeline(
     let color = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
     color.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
     if alpha_blend {
+        // Premultiplied src-over: guest cursor bitmaps (Linux DRM ARGB8888 and Windows WDDM Alpha) are premultiplied.
         color.setBlendingEnabled(true);
         color.setRgbBlendOperation(MTLBlendOperation::Add);
-        color.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
+        color.setSourceRGBBlendFactor(MTLBlendFactor::One);
         color.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
         color.setAlphaBlendOperation(MTLBlendOperation::Add);
         color.setSourceAlphaBlendFactor(MTLBlendFactor::Zero);
@@ -533,8 +535,9 @@ mod tests {
     }
 
     #[test]
-    fn cursor_ndc_maps_hot_spot_and_clips_offscreen() {
-        let c = Cursor { visible: true, x: 12, y: 7, hot_x: 2, hot_y: 1, ..Cursor::default() };
+    fn cursor_ndc_maps_top_left_and_clips_offscreen() {
+        // Nonzero hot_x/hot_y must NOT be subtracted from top-left (x, y).
+        let c = Cursor { visible: true, x: 10, y: 6, hot_x: 4, hot_y: 5, ..Cursor::default() };
         assert!(cursor_overlaps_picture(&c, 100, 100));
         let [x0, y0, x1, y1] = cursor_ndc(&c, 100, 100);
         assert!((x0 - (-0.8)).abs() < 1e-6);
@@ -542,11 +545,11 @@ mod tests {
         assert!((x1 - 0.48).abs() < 1e-6);
         assert!((y1 - (-0.40)).abs() < 1e-6);
 
-        let off_right = Cursor { x: 100, y: 10, hot_x: 0, hot_y: 0, ..Cursor::default() };
+        let off_right = Cursor { x: 100, y: 10, hot_x: 10, hot_y: 10, ..Cursor::default() };
         assert!(!cursor_overlaps_picture(&off_right, 100, 100));
-        let off_left = Cursor { x: -64, y: 10, hot_x: 0, hot_y: 0, ..Cursor::default() };
+        let off_left = Cursor { x: -64, y: 10, hot_x: 10, hot_y: 10, ..Cursor::default() };
         assert!(!cursor_overlaps_picture(&off_left, 100, 100));
-        let partial = Cursor { x: -63, y: 10, hot_x: 0, hot_y: 0, ..Cursor::default() };
+        let partial = Cursor { x: -63, y: 10, hot_x: 10, hot_y: 10, ..Cursor::default() };
         assert!(cursor_overlaps_picture(&partial, 100, 100));
     }
 
@@ -609,28 +612,38 @@ mod tests {
         core.wait_for_gpu();
         assert!(read_target(&target4, 4, 4).iter().all(|&p| p == k));
 
-        // 5. Captured-mode hardware cursor quad: 100x100 picture scaled 2x into 200x200, cursor at (12,7) hot (2,1).
+        // 5. Captured-mode hardware cursor quad: 100x100 dark-blue picture scaled 2x into 200x200,
+        //    cursor top-left at (10, 6) with nonzero hot spot (4, 5) that must NOT shift the quad,
+        //    verifying premultiplied src-over blending (`One` + `OneMinusSourceAlpha`).
+        let bg = 0xFF_0000C8u32; // opaque dark blue (R=0, G=0, B=200)
         let mode_c = Mode { width: 100, height: 100, stride: 400, offset: 0, big_endian: false, present: true };
         let target_c = make_render_target(&core.device, 200, 200);
         core.ensure_guest_texture(100, 100).unwrap();
-        core.upload_packed_rows(100, 0, 100, &vec![0u32; 100 * 100]);
+        core.upload_packed_rows(100, 0, 100, &vec![bg; 100 * 100]);
         let mut cursor_img = vec![0u8; picture::CURSOR * picture::CURSOR * 4];
-        // Pixel (0,0) opaque red [B=0,G=0,R=255,A=255]; pixel (1,0) half-transparent white [255,255,255,128].
-        cursor_img[..8].copy_from_slice(&[0, 0, 255, 255, 255, 255, 255, 128]);
+        // Pixel (0,0) opaque red [B=0,G=0,R=255,A=255];
+        // Pixel (1,0) premultiplied 50% white [B=128,G=128,R=128,A=128] -> over (0,0,200):
+        //   R = 128, G = 128, B = 128 + round(200 * (1 - 128/255)) = 228 (0xE4), A = 0xFF.
+        //   (Under straight-alpha SourceAlpha, R would be 64 instead of 128.)
+        cursor_img[..8].copy_from_slice(&[0, 0, 255, 255, 128, 128, 128, 128]);
         core.upload_cursor(1, &cursor_img);
-        let c = Cursor { shape: 1, visible: true, x: 12, y: 7, hot_x: 2, hot_y: 1 };
+        let c = Cursor { shape: 1, visible: true, x: 10, y: 6, hot_x: 4, hot_y: 5 };
         assert!(core.encode_and_commit(&target_c, 200, 200, Some(&mode_c), Some(c), None));
         core.wait_for_gpu();
         let out_c = read_target(&target_c, 200, 200);
         assert_eq!(out_c[12 * 200 + 20], 0xFF_FF0000);
         assert_eq!(out_c[13 * 200 + 21], 0xFF_FF0000);
-        // 255 * 128 / 255 = 128 (0x80) on each RGB channel, alpha stays 0xFF.
-        assert_eq!(out_c[12 * 200 + 22], 0xFF_808080);
-        assert_eq!(out_c.iter().filter(|&&v| v != k).count(), 8);
+        let blended = out_c[12 * 200 + 22];
+        let (ba, br, bg_c, bb) = ((blended >> 24) & 0xff, (blended >> 16) & 0xff, (blended >> 8) & 0xff, blended & 0xff);
+        assert_eq!(ba, 0xFF);
+        assert!((br as i32 - 128).abs() <= 1, "premultiplied R={br:#x}");
+        assert!((bg_c as i32 - 128).abs() <= 1, "premultiplied G={bg_c:#x}");
+        assert!((bb as i32 - 228).abs() <= 1, "premultiplied B={bb:#x}");
+        assert_eq!(out_c.iter().filter(|&&v| v != bg).count(), 8);
 
         // 6. Cursor overhanging the picture right/bottom edge must be clipped to the picture viewport, not letterbox!
         let target_lb = make_render_target(&core.device, 200, 240); // fit(100,100,200,240) = (0, 20, 200, 200)
-        let c_edge = Cursor { shape: 1, visible: true, x: 99, y: 99, hot_x: 0, hot_y: 0 };
+        let c_edge = Cursor { shape: 1, visible: true, x: 99, y: 99, hot_x: 4, hot_y: 5 };
         assert!(core.encode_and_commit(&target_lb, 200, 240, Some(&mode_c), Some(c_edge), None));
         core.wait_for_gpu();
         let out_lb = read_target(&target_lb, 200, 240);

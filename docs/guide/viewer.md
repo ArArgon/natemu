@@ -46,12 +46,16 @@ driver runs: the window opens at the guest's first size and then keeps the size 
 stop resizing it asks the guest to take the window's size at the [zoom](#zoom) (its screen pixels divided by the zoom),
 so a Linux desktop or Windows with viogpudo fills the window. If the guest uses a hardware mouse
 pointer (Linux always; Windows with the driver's `HWCursor` set to 1), the Mac pointer takes its image over the picture
-in absolute mode, so it never lags behind the guest; with the mouse captured the viewer draws it into the picture.
-This path is unit-tested; its first interactive check against a running guest is still pending.
+in absolute mode—scaled in points to match the picture's rendered size across Retina displays and zoom levels—so it
+never lags behind the guest, while restoring the default Mac arrow over letterbox bars or whenever input is disengaged
+or unfocused; with the mouse captured, Metal draws it as a premultiplied alpha-blended quad over the picture.
 
-- **Keyboard:** while the window has focus, keys go to the guest, named by their place on a US keyboard (the Command
-  keys are the guest's Windows/Meta keys). The guest's keyboard layout decides what a key types. Command-Q still quits
-  the viewer. Caps Lock does not reach the guest yet: macOS reports it only as a lock state, which winit does not pass on.
+- **Keyboard:** keys go to the guest only while the window has focus and input is engaged (absolute pointer mode, or
+  mouse captured; never while unfocused or disengaged in "click to capture" mode), named by their place on a US
+  keyboard (the Command keys are the guest's Windows/Meta keys). Releasing capture with Control-Option or losing focus
+  releases every key held in the guest so nothing stays stuck. The guest's keyboard layout decides what a key types.
+  Command-Q still quits the viewer. Caps Lock does not reach the guest yet: macOS reports it only as a lock state,
+  which winit does not pass on.
 - **Pointer with a tablet** (built and unit-tested; its first interactive check against a guest is still pending, so
   treat what follows as the intended behaviour): when natemu runs with `machine.tablet = true` and the guest's tablet
   driver runs (Linux loads `virtio_input` by itself; Windows needs `vioinput` from the virtio-win drivers), the window
@@ -81,15 +85,16 @@ This path is unit-tested; its first interactive check against a running guest is
 ## How it works
 
 The viewer opens three connections to the socket (the third for sound, below). On the first it asks for `framebuffer`, which hands it the
-framebuffer's shared memory and maps it read-only. The Bochs display does not say when or where the guest drew, so the
-viewer looks about 60 times a second, compares the picture with the one it last showed, and draws only when something
-changed (or the window's size or the mode did). After a second with no change and no input it looks 20 times a second
-instead, and goes back to 60 at the next change or key. With virtio-gpu the framebuffer is natemu's present object,
-whose header says when the guest last flushed and which rectangle changed ([control API](control-api.md#framebuffer)):
-each look reads one word, does nothing while it stands still, and otherwise copies only the changed rectangle before
-drawing the window. Comparing costs little; drawing does, because the whole window's image
-goes to Core Animation even when only the cursor blinked, so a guest that changes its picture often (scrolling text, a
-blinking cursor) costs some CPU, less at a smaller zoom. It follows
+framebuffer's shared memory and maps it read-only. Rendering uses Metal (`CAMetalLayer`) with a persistent
+guest-resolution texture, so only changed pixels are uploaded (`replaceRegion`) and scaling runs on the GPU. The Bochs
+display does not say when or where the guest drew, so the viewer looks about 60 times a second, compares the picture
+with the one it last showed, and uploads only the dirty row span before presenting when something changed (or re-presents
+the existing texture if only the window size or scale changed). After a second with no change and no input it looks 20
+times a second instead, and goes back to 60 at the next change or key. With virtio-gpu the framebuffer is natemu's
+present object, whose header says when the guest last flushed and which rectangle changed
+([control API](control-api.md#framebuffer)): each look reads one word, does nothing while `seq` stands still, skips
+both texture upload and Metal presentation on cursor-only ticks (`flush_seq` unchanged while not captured), and
+otherwise uploads only the damaged rectangle directly from shared memory before presenting. It follows
 `display_changed` for the mode and closes on `stopped`. On the second connection it sends `send_input`, one request at
 a time; input that arrives meanwhile waits in the viewer, where consecutive mouse movements merge into one. Both
 connections are read all the time, since natemu disconnects a client that leaves its notifications unread. When a
@@ -114,8 +119,9 @@ depends on the guest's mouse acceleration. With a tablet the viewer asks `query_
 scales the picture into the window (a fraction of the picture, clamped to its edges), and consecutive positions waiting
 to be sent merge into the latest. A position refused because the driver stopped (-32001) also ends absolute mode.
 
-It is built on [winit](https://github.com/rust-windowing/winit) (the window and its events) and
-[softbuffer](https://github.com/rust-windowing/softbuffer) (putting pixels in it), both MIT or Apache-2.0.
+It is built on [winit](https://github.com/rust-windowing/winit) (the window and its events) and Metal / AppKit
+(`objc2-metal`, `objc2-app-kit`, `objc2-quartz-core`, for GPU presentation, the View menu, and scaled native cursors),
+all MIT or Apache-2.0.
 
 ## Not yet
 

@@ -201,17 +201,19 @@ moves a row. Before them, a header of 64-bit little-endian words tells a client 
 | 80, 88, 96, 104 | damage x, y, width, height |
 | 112 | cursor shape: goes up by one each time the cursor image changes |
 | 120 | cursor visible: 1 or 0 (the guest draws its own pointer when it uses no hardware cursor) |
-| 128, 136 | cursor x, y: where its hot spot is in the picture (signed) |
+| 128, 136 | cursor x, y: the cursor image's top-left corner in the picture (signed) |
 | 144, 152 | the hot spot in the image |
 | 160, 168 | `max_width`, `max_height` |
+| 176 | `flush_seq`: goes up by one on each picture flush or device reset; cursor-only updates leave it unchanged |
 | 4096 | the 64 x 64 cursor image, 4 bytes a pixel: B, G, R, alpha |
 
 Read the header as a sequence lock: load `seq` (acquire); if it is the value you last used, nothing changed; if it is
 odd, try again; copy the words you need, then load `seq` again (after an acquire fence) and use the copy only if it is
-the same. If you last used a sequence at or after `since` and the mode is the one you have, only the damage rectangle
-changed; otherwise read the whole picture. Pixels are not under the lock: a row being written may show part of two
-frames, and the next flush heals it. When a `display_changed` says the picture source changed (`kind` appears or
-goes), or `enabled` turns 0, ask `framebuffer` again: the descriptor is then another object.
+the same. If `flush_seq` is nonzero and equals the last header's `flush_seq`, only the cursor changed and no picture
+pixels need to be read. Otherwise, if you last used a sequence at or after `since` and the mode is the one you have,
+only the damage rectangle changed; otherwise read the whole picture. Pixels are not under the lock: a row being written
+may show part of two frames, and the next flush heals it. When a `display_changed` says the picture source changed
+(`kind` appears or goes), or `enabled` turns 0, ask `framebuffer` again: the descriptor is then another object.
 
 ### `set_display_size`
 

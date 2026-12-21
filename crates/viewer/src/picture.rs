@@ -196,6 +196,7 @@ mod field {
     pub const DAMAGE: usize = 72; // since, x, y, w, h
     pub const CURSOR: usize = 112; // shape, visible, x, y, hot_x, hot_y
     pub const MAX: usize = 160; // max_width, max_height
+    pub const FLUSH_SEQ: usize = 176;
     pub const CURSOR_IMAGE: usize = 4096;
 }
 /// The cursor image's side (64 x 64 pixels, B, G, R, A).
@@ -203,7 +204,8 @@ pub const CURSOR: usize = 64;
 /// How often one [`Framebuffer::header`] call retries a read the writer overtook before it gives up for this tick.
 const HEADER_TRIES: usize = 8;
 
-/// The guest's hardware cursor as the present object's header gives it: `x`, `y` the hot spot's place in the picture.
+/// The guest's hardware cursor as the present object's header gives it: `x`, `y` the cursor image's top-left corner in
+/// the picture.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Cursor {
     /// Counts image changes: the image is copied only when this moved.
@@ -228,6 +230,8 @@ pub struct Header {
     pub damage: (u64, u32, u32, u32, u32),
     pub cursor: Cursor,
     pub max: (u32, u32),
+    /// Picture publication counter (0 from older hosts that did not write it); cursor-only updates leave it unchanged.
+    pub flush_seq: u64,
 }
 
 impl Header {
@@ -256,6 +260,11 @@ impl Header {
             }
             _ => None,
         }
+    }
+    /// Whether only the cursor changed since `last` (no picture flush or device reset happened). Returns `false` if
+    /// `last` is `None`, the host does not populate `flush_seq` (0), or `flush_seq` moved.
+    pub fn cursor_only_since(&self, last: Option<&Header>) -> bool {
+        self.flush_seq != 0 && last.is_some_and(|u| u.flush_seq == self.flush_seq)
     }
 }
 
@@ -315,6 +324,7 @@ impl Framebuffer {
                     hot_y: w(field::CURSOR + 40) as u32,
                 },
                 max: (w(field::MAX) as u32, w(field::MAX + 8) as u32),
+                flush_seq: w(field::FLUSH_SEQ),
             };
             let copied = h.cursor.shape != shape;
             if copied {
@@ -460,6 +470,20 @@ mod tests {
         assert_eq!(Header { enabled: false, ..h }.mode(65536), None);
     }
 
+    #[test]
+    fn cursor_only_since_checks_flush_seq_with_zero_fallback() {
+        let base = Header { seq: 10, flush_seq: 3, ..Header::default() };
+        let cursor_moved = Header { seq: 12, flush_seq: 3, ..base };
+        let flushed = Header { seq: 14, flush_seq: 4, ..base };
+        assert!(cursor_moved.cursor_only_since(Some(&base)));
+        assert!(!flushed.cursor_only_since(Some(&base)));
+        assert!(!cursor_moved.cursor_only_since(None));
+        // Backward compatibility: older host leaves flush_seq == 0 -> never falsely skips.
+        let legacy_a = Header { seq: 10, flush_seq: 0, ..Header::default() };
+        let legacy_b = Header { seq: 12, flush_seq: 0, ..Header::default() };
+        assert!(!legacy_b.cursor_only_since(Some(&legacy_a)));
+    }
+
     /// A temporary file of `len` bytes mapped read-only as a [`Framebuffer`], and a writable mapping of it (the writer).
     fn shared(len: usize, name: &str) -> (Framebuffer, *mut u8, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!("natemu-viewer-{name}-{}", std::process::id()));
@@ -526,7 +550,7 @@ mod tests {
                     word(field::SEQ).store(seq + 1, Ordering::Relaxed);
                     fence(Ordering::Release);
                     for (at, v) in [(field::ENABLED, 1), (field::WIDTH, n), (field::HEIGHT, n + 1), (field::FORMAT, n % 2),
-                                    (field::STRIDE, 4 * n)] {
+                                    (field::STRIDE, 4 * n), (field::FLUSH_SEQ, n)] {
                         word(at).store(v, Ordering::Relaxed);
                     }
                     for k in 0..5 {
@@ -559,7 +583,7 @@ mod tests {
             taken += 1;
             let n = u64::from(h.width);
             assert_eq!(h.seq % 2, 0);
-            assert_eq!((u64::from(h.height), h.big_endian, u64::from(h.stride)), (n + 1, n % 2 == 1, 4 * n), "{h:?}");
+            assert_eq!((u64::from(h.height), h.big_endian, u64::from(h.stride), h.flush_seq), (n + 1, n % 2 == 1, 4 * n, n), "{h:?}");
             assert_eq!(h.damage, (n, n as u32, n as u32, n as u32, n as u32), "{h:?}");
             let c = h.cursor;
             assert_eq!((c.shape, c.visible, c.x as u64, c.y as u64, u64::from(c.hot_x), u64::from(c.hot_y)), (n / 16, true, n, n, n, n));

@@ -114,13 +114,15 @@ pub mod field {
     /// Counts cursor image changes: a reader copies the image only when it moved.
     pub const CURSOR_SHAPE: u64 = 112;
     pub const CURSOR_VISIBLE: u64 = 120;
-    /// The hot spot's position in the picture (i64).
+    /// The cursor image's top-left corner in the picture (i64).
     pub const CURSOR_X: u64 = 128;
     pub const CURSOR_Y: u64 = 136;
     pub const CURSOR_HOT_X: u64 = 144;
     pub const CURSOR_HOT_Y: u64 = 152;
     pub const MAX_WIDTH: u64 = 160;
     pub const MAX_HEIGHT: u64 = 168;
+    /// Counts picture publications (`publish_flush` and `publish_disabled`); cursor-only updates leave it unchanged.
+    pub const FLUSH_SEQ: u64 = 176;
     /// The 64 x 64 cursor image, B, G, R, A in memory (alpha as the guest wrote it, in an X format as well).
     pub const CURSOR_IMAGE: u64 = 4096;
 }
@@ -174,6 +176,7 @@ pub struct Present {
 #[derive(Default)]
 struct Writer {
     seq: u64,
+    flush_seq: u64,
     /// The damage union: the sequence before it began, when it began, its rectangle.
     since: u64,
     began: Option<Instant>,
@@ -248,6 +251,7 @@ impl Present {
             w.rect = w.rect.union(&damage);
         }
         w.mode = Some(mode);
+        w.flush_seq += 1;
         self.begin(&mut w);
         self.word(field::ENABLED, 1);
         self.word(field::WIDTH, width.into());
@@ -258,6 +262,7 @@ impl Present {
         for (f, v) in [(field::DAMAGE_X, r.x), (field::DAMAGE_Y, r.y), (field::DAMAGE_W, r.w), (field::DAMAGE_H, r.h)] {
             self.word(f, v.into());
         }
+        self.word(field::FLUSH_SEQ, w.flush_seq);
         self.end(&mut w);
         changed.then(|| self.mode(width, height, big_endian))
     }
@@ -266,9 +271,11 @@ impl Present {
         let mut w = lock(&self.writer);
         let was = w.mode.take().is_some();
         w.began = None;
+        w.flush_seq += 1;
         self.begin(&mut w);
         self.word(field::ENABLED, 0);
         self.word(field::CURSOR_VISIBLE, 0);
+        self.word(field::FLUSH_SEQ, w.flush_seq);
         self.end(&mut w);
         was
     }
@@ -376,6 +383,7 @@ pub struct Stats {
     pub bytes: AtomicU64,
     pub transfers: AtomicU64,
     pub cursor_updates: AtomicU64,
+    pub cursor_moves: AtomicU64,
     pub display_events: AtomicU64,
 }
 
@@ -473,11 +481,12 @@ impl VirtioGpu {
     pub fn perf(&self) -> String {
         let s = &self.stats;
         format!(
-            "gpu {{\"flushes\":{},\"bytes_read\":{},\"transfers\":{},\"cursor_updates\":{},\"display_events\":{}}}",
+            "gpu {{\"flushes\":{},\"bytes_read\":{},\"transfers\":{},\"cursor_updates\":{},\"cursor_moves\":{},\"display_events\":{}}}",
             s.flushes.load(Relaxed),
             s.bytes.load(Relaxed),
             s.transfers.load(Relaxed),
             s.cursor_updates.load(Relaxed),
+            s.cursor_moves.load(Relaxed),
             s.display_events.load(Relaxed)
         )
     }
@@ -665,15 +674,23 @@ impl VirtioGpu {
         if b.len() < HDR + 16 {
             return cmd::ERR_UNSPEC;
         }
+        let scanout = u32_at(b, HDR);
         let (x, y) = (u32_at(b, HDR + 4) as i32, u32_at(b, HDR + 8) as i32);
         match u32_at(b, 0) {
             cmd::MOVE_CURSOR => {
+                if scanout != 0 {
+                    return cmd::ERR_INVALID_SCANOUT_ID;
+                }
+                self.stats.cursor_moves.fetch_add(1, Relaxed);
                 o.cursor.x = x;
                 o.cursor.y = y;
                 self.present.publish_cursor(o.cursor, None);
                 cmd::OK_NODATA
             }
             cmd::UPDATE_CURSOR if b.len() >= HDR + 28 => {
+                if scanout != 0 {
+                    return cmd::ERR_INVALID_SCANOUT_ID;
+                }
                 let (id, hot_x, hot_y) = (u32_at(b, HDR + 16), u32_at(b, HDR + 20), u32_at(b, HDR + 24));
                 self.stats.cursor_updates.fetch_add(1, Relaxed);
                 if id == 0 {
@@ -1077,8 +1094,10 @@ mod tests {
         r.ok(cmd::SET_SCANOUT, &[10, 20, 256, 128, 0, 1]);
         assert_eq!(r.word(field::ENABLED), 0, "nothing new until a flush");
         // a partial first flush still reads the whole scanout
+        assert_eq!(r.word(field::FLUSH_SEQ), 0);
         r.ok(cmd::RESOURCE_FLUSH, &[15, 25, 2, 2, 1, 0]);
         assert_eq!(r.word(field::ENABLED), 1);
+        assert_eq!(r.word(field::FLUSH_SEQ), 1);
         assert_eq!((r.word(field::WIDTH), r.word(field::HEIGHT), r.word(field::FORMAT)), (256, 128, 0));
         for (x, y) in [(0, 0), (255, 127), (100, 64)] {
             assert_eq!(r.pixel(x, y), pat(x + 10, y + 20), "({x}, {y})");
@@ -1103,8 +1122,9 @@ mod tests {
         assert_eq!(r.shown.lock().unwrap().len(), 1, "the same mode is not reported again");
         // a flush outside the scanout publishes nothing
         let seq = r.word(24);
+        let flush_seq = r.word(field::FLUSH_SEQ);
         r.ok(cmd::RESOURCE_FLUSH, &[280, 180, 10, 10, 1, 0]);
-        assert_eq!(r.word(24), seq);
+        assert_eq!((r.word(24), r.word(field::FLUSH_SEQ)), (seq, flush_seq));
         // after 100 ms a new union starts at this flush
         *r.gpu.frozen.lock().unwrap() = Some(t0 + UNION_AGE + Duration::from_millis(1));
         let seq = r.word(24);
@@ -1160,8 +1180,10 @@ mod tests {
         assert_eq!(r.word(24), seq, "no publication for the overtaken flush");
         assert_eq!(r.pixel(0, 0), 0x55, "the first batch landed");
         assert_eq!(r.pixel(0, 1023), pat(0, 1023), "the rest did not");
+        let flush_seq = r.word(field::FLUSH_SEQ);
         r.gpu.reset();
         assert_eq!((r.word(field::ENABLED), r.word(field::CURSOR_VISIBLE)), (0, 0));
+        assert_eq!(r.word(field::FLUSH_SEQ), flush_seq + 1, "publish_disabled bumps flush_seq");
         assert_eq!(r.word(24) % 2, 0);
         assert_eq!(r.shown.lock().unwrap().last(), Some(&None), "back to the fallback");
         r.ram.cancel_after = None;
@@ -1229,31 +1251,53 @@ mod tests {
         // A, R, G, B bytes: pixel (x, y) = [0x80, x, y, 7]
         let image: Vec<u8> = (0..64u8).flat_map(|y| (0..64u8).flat_map(move |x| [0x80, x, y, 7])).collect();
         r.ram.poke(BASE, &image);
-        let cur = |kind: u32, x: u32, y: u32, id: u32, hx: u32, hy: u32| {
+        let cur_on = |kind: u32, scanout: u32, x: u32, y: u32, id: u32, hx: u32, hy: u32| {
             let mut b = hdr(kind, None);
-            words(&mut b, &[0, x, y, 0, id, hx, hy, 0]);
+            words(&mut b, &[scanout, x, y, 0, id, hx, hy, 0]);
             b
         };
+        let cur = |kind: u32, x: u32, y: u32, id: u32, hx: u32, hy: u32| cur_on(kind, 0, x, y, id, hx, hy);
+        // Nonzero scanout_id is rejected on both MOVE_CURSOR and UPDATE_CURSOR without publishing.
+        let seq0 = r.word(24);
+        assert_eq!(u32_at(&r.raw(CURSORQ, &cur_on(cmd::UPDATE_CURSOR, 1, 10, 20, 3, 0, 0)), 0), cmd::ERR_INVALID_SCANOUT_ID);
+        assert_eq!(u32_at(&r.raw(CURSORQ, &cur_on(cmd::MOVE_CURSOR, 2, 10, 20, 3, 0, 0)), 0), cmd::ERR_INVALID_SCANOUT_ID);
+        assert_eq!(r.word(24), seq0, "invalid scanout publishes nothing");
+        assert_eq!((r.gpu.stats.cursor_updates.load(Relaxed), r.gpu.stats.cursor_moves.load(Relaxed)), (0, 0));
+
+        // Publish a flush first so FLUSH_SEQ is nonzero, then verify cursor updates/moves leave FLUSH_SEQ untouched.
+        r.resource(1, 64, 64, BASE + 32768, pat);
+        r.ok(cmd::SET_SCANOUT, &[0, 0, 64, 64, 0, 1]);
+        r.ok(cmd::RESOURCE_FLUSH, &[0, 0, 64, 64, 1, 0]);
+        let flush_seq = r.word(field::FLUSH_SEQ);
+        assert_eq!(flush_seq, 1);
+
         let shape = r.word(field::CURSOR_SHAPE);
         let Reply::Done(none) = r.gpu.request_with(CURSORQ, &cur(cmd::UPDATE_CURSOR, 100, 50, 3, 4, 5), true, 0, &mut r.ram) else { panic!() };
         assert!(none.is_none(), "no room: no reply");
         assert_eq!(r.word(field::CURSOR_SHAPE), shape + 1);
+        assert_eq!(r.word(field::FLUSH_SEQ), flush_seq, "UPDATE_CURSOR leaves flush_seq unchanged");
         assert_eq!(
             [field::CURSOR_VISIBLE, field::CURSOR_X, field::CURSOR_Y, field::CURSOR_HOT_X, field::CURSOR_HOT_Y].map(|f| r.word(f)),
             [1, 100, 50, 4, 5]
         );
         let px = |r: &Rig, x: u64, y: u64| r.word(field::CURSOR_IMAGE + (y * 64 + x) * 4 & !7).to_le_bytes();
         assert_eq!(&px(&r, 2, 3)[..4], [7, 3, 2, 0x80], "B, G, R, A");
-        // move: position only, the same shape
+        // move: position only, the same shape, flush_seq unchanged
+        let seq_before_move = r.word(24);
         let reply = r.raw(CURSORQ, &cur(cmd::MOVE_CURSOR, (-3i32) as u32, 9, 3, 0, 0));
         assert_eq!(u32_at(&reply, 0), cmd::OK_NODATA);
+        assert_eq!(r.word(24), seq_before_move + 2);
+        assert_eq!(r.word(field::FLUSH_SEQ), flush_seq, "MOVE_CURSOR leaves flush_seq unchanged");
         assert_eq!((r.word(field::CURSOR_X) as i64, r.word(field::CURSOR_Y), r.word(field::CURSOR_SHAPE)), (-3, 9, shape + 1));
         assert_eq!(r.word(field::CURSOR_HOT_X), 4);
-        // hide
+        // hide (resource_id == 0): leaves flush_seq unchanged
         r.raw(CURSORQ, &cur(cmd::UPDATE_CURSOR, 0, 0, 0, 0, 0));
         assert_eq!(r.word(field::CURSOR_VISIBLE), 0);
+        assert_eq!(r.word(field::FLUSH_SEQ), flush_seq, "hide leaves flush_seq unchanged");
         assert_eq!(u32_at(&r.raw(CURSORQ, &cur(cmd::UPDATE_CURSOR, 0, 0, 77, 0, 0)), 0), cmd::ERR_INVALID_RESOURCE_ID);
         assert_eq!(r.gpu.stats.cursor_updates.load(Relaxed), 3);
+        assert_eq!(r.gpu.stats.cursor_moves.load(Relaxed), 1);
+        assert!(r.gpu.perf().contains("\"cursor_moves\":1"));
         // an X format keeps the fourth byte as alpha (Linux's cursor: ARGB8888 pixels in a B8G8R8X8 dumb buffer)
         r.ok(cmd::RESOURCE_CREATE_2D, &[4, format::B8G8R8X8, 64, 64]);
         let mut b = hdr(cmd::RESOURCE_ATTACH_BACKING, None);
@@ -1278,6 +1322,8 @@ mod tests {
         assert_eq!(p.shared().word(8).load(Relaxed), u64::from(KIND_PRESENT) | 1 << 32);
         assert_eq!((p.shared().word(field::STRIDE).load(Relaxed), p.shared().word(field::MAX_WIDTH).load(Relaxed)), (15360, 3840));
         assert_eq!(field::ENABLED, COMMON_LEN);
+        assert_eq!(field::FLUSH_SEQ, 176);
+        assert!(field::FLUSH_SEQ + 8 <= field::CURSOR_IMAGE);
         assert!(field::CURSOR_IMAGE + u64::from(CURSOR * CURSOR * 4) <= HEADER_LEN);
         let m = p.mode(1600, 900, true);
         assert_eq!((m.stride, m.offset, m.present, m.big_endian), (15360, 65536, true, true));

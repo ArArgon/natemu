@@ -86,7 +86,7 @@ PRESENT_HEADER = 65536
 MAGIC = int.from_bytes(b'NTMSHM01', 'little')
 KIND_PRESENT = 2
 FIELD = {'enabled': 32, 'width': 40, 'height': 48, 'format': 56, 'stride': 64, 'shape': 112, 'visible': 120, 'x': 128,
-         'y': 136, 'hot_x': 144, 'hot_y': 152, 'max_width': 160, 'max_height': 168}
+         'y': 136, 'hot_x': 144, 'hot_y': 152, 'max_width': 160, 'max_height': 168, 'flush_seq': 176}
 CURSOR_IMAGE = 4096
 CURSOR = {'visible': 1, 'x': 100, 'y': 50, 'hot_x': 4, 'hot_y': 5}     # kms_pattern.c CURSOR_X.. (self-checked)
 MAX_DEFAULT = (3840, 2160)
@@ -537,6 +537,7 @@ def check_present(note, max_width: int, errors: list, what: str):
               'height': HEIGHT, 'format': 0, 'stride': 4 * max_width}
     if hw != want_h: errors.append(f'{what}: header {hw}, expected {want_h}')
     if h.get('seq', 1) % 2: errors.append(f'{what}: header seq {h.get("seq")} odd (a publication never finished)')
+    if not h.get('flush_seq'): errors.append(f'{what}: header flush_seq {h.get("flush_seq")} (expected >= 1)')
 
 
 def check_cursor(note, errors: list):
@@ -544,6 +545,8 @@ def check_cursor(note, errors: list):
     got = {k: h.get(k) for k in CURSOR}
     if got != CURSOR: errors.append(f'cursor fields {got}, expected {CURSOR}')
     if h.get('image_mismatch') != 0 or not h.get('shape'): errors.append(f'cursor image: {h.get("image_mismatch")} pixels differ, shape {h.get("shape")}')
+    if h.get('flush_seq') and h.get('seq', 0) <= 2 * h['flush_seq']:
+        errors.append(f'cursor update bumped flush_seq (seq={h.get("seq")}, flush_seq={h.get("flush_seq")})')
 
 
 def judge_virtio(run: Run) -> list:
@@ -876,8 +879,8 @@ def self_check_judges() -> int:
                   dict(quit, snapshot=[3840, 2160], colours=2, text_share=0.004, framebuffer=fb4k, fb_vs_snapshot=[0, []]))
     pmode = present_mode(WIDTH, HEIGHT, MAX_DEFAULT[0])
     header = dict(magic=MAGIC, kind=KIND_PRESENT, version=1, header_len=PRESENT_HEADER, enabled=1, width=WIDTH, height=HEIGHT,
-                  format=0, stride=4 * MAX_DEFAULT[0], seq=40, shape=3, max_width=MAX_DEFAULT[0], max_height=MAX_DEFAULT[1],
-                  image_mismatch=0, **CURSOR)
+                  format=0, stride=4 * MAX_DEFAULT[0], seq=40, flush_seq=10, shape=3, max_width=MAX_DEFAULT[0],
+                  max_height=MAX_DEFAULT[1], image_mismatch=0, **CURSOR)
     note = {'framebuffer': dict(pmode, size=PRESENT_HEADER + 4 * MAX_DEFAULT[0] * MAX_DEFAULT[1]), 'header': header,
             'fb_mismatch': [0, []]}
     good_virtio = Run('virtio-gpu', 1, serial('virtio-gpu', 'KMS-MODE connector=35 crtc=34 fb=36\nKMS-CURSOR x=100 y=50 hot=4,5\nREADY\n'),
@@ -951,6 +954,8 @@ def self_check_judges() -> int:
         'virtio: magic': ctl(good_virtio, present=dict(note, header=dict(header, magic=0))),
         'virtio: big-endian': ctl(good_virtio, present=dict(note, header=dict(header, format=1))),
         'virtio: torn': ctl(good_virtio, present=dict(note, header=dict(header, seq=41))),
+        'virtio: flush_seq zero': ctl(good_virtio, present=dict(note, header=dict(header, flush_seq=0))),
+        'virtio: cursor bumped flush_seq': ctl(good_virtio, present=dict(note, header=dict(header, flush_seq=20))),
         'virtio: disabled': ctl(good_virtio, present=dict(note, header=dict(header, enabled=0))),
         'virtio: cursor hidden': ctl(good_virtio, present=dict(note, header=dict(header, visible=0))),
         'virtio: cursor hot spot': ctl(good_virtio, present=dict(note, header=dict(header, hot_x=0))),
