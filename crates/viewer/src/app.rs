@@ -3,7 +3,7 @@ use crate::{audio, control, cursor, keys, menu, metal, picture};
 use control::{Connection, describe_error};
 use picture::{Framebuffer, Header, Mode};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -128,6 +128,11 @@ impl Handover {
         self.mode == Pointer::Absolute
             || (self.mode == Pointer::Free && self.tablet_live && self.retry_at.is_some_and(|t| now >= t))
     }
+    /// Whether we are temporarily in `Pointer::Free` solely because the tablet stalled (not because the user
+    /// disengaged capture or there is no tablet driver).
+    fn tablet_stalled(&self) -> bool {
+        self.mode == Pointer::Free && self.tablet_live && self.retry_at.is_some()
+    }
 }
 
 /// What the display connection publishes: the mapped framebuffer and the mode the guest shows in it.
@@ -146,11 +151,11 @@ enum Note {
     Gone(Result<String, String>),
     /// The tablet's liveness changed (or was first learnt).
     Tablet(bool),
-    /// A `send_input` failed with `code` (for -32001, the device named in `data`); it held a position (`position`) or
-    /// a button, wheel or motion event (`mouse`).
-    Failed { code: i64, device: Option<String>, position: bool, mouse: bool },
-    /// A `send_input` with a position was answered `{}`.
-    PositionTaken,
+    /// A `send_input` failed with `code` (for -32001, the device named in `data`) on input `epoch`; it held a position
+    /// (`position`) or a button, wheel or motion event (`mouse`).
+    Failed { epoch: u64, code: i64, device: Option<String>, position: bool, mouse: bool },
+    /// A `send_input` with a position was answered `{}` on input `epoch`.
+    PositionTaken { epoch: u64 },
     /// The display takes the window's size (`display_resizable`, virtio-gpu).
     Resizable(bool),
     /// A View menu item was chosen (its tag: menu.rs).
@@ -351,17 +356,64 @@ const EVENTS_PER_REQUEST: usize = 512;
 /// go are dropped for this long, so they do not stall the keyboard again.
 const MOUSE_QUIET: Duration = Duration::from_secs(1);
 
+/// One event sent from the window to the `send_input` thread, tagged with the mode `epoch` it belonged to so stale
+/// failures or queued pre-stall events from an older mode can never disrupt a later capture or mode switch.
+#[derive(Clone, Debug, PartialEq)]
+struct InputMsg {
+    epoch: u64,
+    event: Value,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Batch {
+    epoch: u64,
+    is_key: bool,
+    events: Vec<Value>,
+}
+
+fn is_key_event(e: &Value) -> bool {
+    e["type"] == "key"
+}
+
+/// Tracks `(epoch, is_key)` pairs that recently stalled (`-32003`) so bursts already queued before the main thread
+/// handles the stall do not stack repeated 5-second timeouts. Events from a newer epoch (e.g. click to capture) or
+/// the other device class are never suppressed.
+#[derive(Default)]
+struct StallSuppression {
+    mouse: Option<(u64, Instant)>,
+    key: Option<(u64, Instant)>,
+}
+
+impl StallSuppression {
+    fn record_stall(&mut self, epoch: u64, is_key: bool, now: Instant) {
+        let slot = if is_key { &mut self.key } else { &mut self.mouse };
+        *slot = Some((epoch, now + MOUSE_QUIET));
+    }
+
+    fn is_suppressed(&self, epoch: u64, is_key: bool, now: Instant) -> bool {
+        let slot = if is_key { self.key } else { self.mouse };
+        slot.is_some_and(|(e, until)| e == epoch && now < until)
+    }
+}
+
+/// Filters queued events after a `-32003` stall on `(stalled_epoch, stalled_is_key)`: drops stale events targeting the
+/// same epoch and device class, while keeping events for the other device class or a newer epoch.
+fn retain_after_stall(msgs: impl IntoIterator<Item = InputMsg>, stalled_epoch: u64, stalled_is_key: bool) -> Vec<InputMsg> {
+    msgs.into_iter()
+        .filter(|m| !(m.epoch == stalled_epoch && is_key_event(&m.event) == stalled_is_key))
+        .collect()
+}
+
 /// The input connection: send what the window queued, one `send_input` at a time, waiting for each answer, so input
 /// piles up here (where pointer motion merges) rather than in natemu. A reader thread drains the connection all the
 /// time: natemu sends every client its notifications and disconnects one that does not read them within a second.
 ///
-/// When a request fails, natemu has dropped its events from the first one the guest did not take, so a release among
-/// them never reached the guest and the key would stay held: the releases of that request are sent again on their own
-/// (a release of something not held changes nothing). Every failure goes to the window ([`Note::Failed`]), which
-/// decides: with the mouse captured, -32003 lets it go, since the keyboard and mouse share one queue (as on a real
-/// 8042) and mouse bytes a guest never reads (no mouse driver) would hold up every key after them; in absolute mode
-/// -32003 (the tablet not drained) or -32001 on a position (no tablet driver) leave absolute mode.
-fn send_input(c: Connection, rx: Receiver<Value>, proxy: EventLoopProxy<Note>) -> std::io::Result<()> {
+/// Batches are split by `(epoch, is_key)` so a stalled mouse/tablet click never drops a key release (and vice versa).
+/// On a non-stall error (`code != -32003`), any final releases in the failed batch are re-sent on their own. On a
+/// `-32003` stall, natemu already undid undelivered presses and retries owed releases in the background, so re-sending
+/// releases immediately to the stalled device would only burn another 5 s; instead we drop stale queued events for the
+/// stalled `(epoch, is_key)` and let newer-epoch recovery (such as clicking to capture) run immediately.
+fn send_input(c: Connection, rx: Receiver<InputMsg>, proxy: EventLoopProxy<Note>) -> std::io::Result<()> {
     let (answers_tx, answers) = channel();
     let mut reader = c.try_clone()?;
     std::thread::spawn(move || {
@@ -384,37 +436,41 @@ fn send_input(c: Connection, rx: Receiver<Value>, proxy: EventLoopProxy<Note>) -
             }
         }
     };
-    let mut quiet_until = Instant::now();
-    while let Ok(first) = rx.recv() {
-        let mut events: Vec<Value> = std::iter::once(first).chain(rx.try_iter()).collect();
-        if Instant::now() < quiet_until {
-            events.retain(|e| !is_mouse_motion(e));
-        }
-        for batch in merge_motion(events).chunks(EVENTS_PER_REQUEST) {
-            let batch: Vec<Value> = if Instant::now() < quiet_until {
-                batch.iter().filter(|e| !is_mouse_motion(e)).cloned().collect()
-            } else {
-                batch.to_vec()
-            };
-            if batch.is_empty() {
+    let mut pending: VecDeque<InputMsg> = VecDeque::new();
+    let mut suppression = StallSuppression::default();
+    while let Some(first) = pending.pop_front().or_else(|| rx.recv().ok()) {
+        let mut msgs = Vec::with_capacity(pending.len() + 1);
+        msgs.push(first);
+        msgs.extend(pending.drain(..));
+        msgs.extend(rx.try_iter());
+        let now = Instant::now();
+        msgs.retain(|m| !suppression.is_suppressed(m.epoch, is_key_event(&m.event), now));
+        let mut iter = prepare_batches(msgs).into_iter();
+        while let Some(batch) = iter.next() {
+            if suppression.is_suppressed(batch.epoch, batch.is_key, Instant::now()) {
                 continue;
             }
-            let position = batch.iter().any(|e| e["type"] == "pointer_position");
-            let Some(err) = call(&batch)? else {
+            let position = batch.events.iter().any(|e| e["type"] == "pointer_position");
+            let Some(err) = call(&batch.events)? else {
                 if position {
-                    let _ = proxy.send_event(Note::PositionTaken);
+                    let _ = proxy.send_event(Note::PositionTaken { epoch: batch.epoch });
                 }
                 continue;
             };
             eprintln!("natemu-viewer: send_input: {}", describe_error(&err));
             let code = err.get("code").and_then(Value::as_i64).unwrap_or(0);
-            let mouse = batch.iter().any(|e| e["type"] != "key" && e["type"] != "pointer_position");
-            if code == -32003 && mouse {
-                quiet_until = Instant::now() + MOUSE_QUIET;
-            }
+            let mouse = batch.events.iter().any(|e| e["type"] != "key" && e["type"] != "pointer_position");
             let device = err.pointer("/data/device").and_then(Value::as_str).map(str::to_owned);
-            let _ = proxy.send_event(Note::Failed { code, device, position, mouse });
-            let releases = final_releases(&batch);
+            let _ = proxy.send_event(Note::Failed { epoch: batch.epoch, code, device, position, mouse });
+            if code == -32003 {
+                suppression.record_stall(batch.epoch, batch.is_key, Instant::now());
+                let remaining = iter
+                    .flat_map(|b| b.events.into_iter().map(move |event| InputMsg { epoch: b.epoch, event }))
+                    .chain(rx.try_iter());
+                pending.extend(retain_after_stall(remaining, batch.epoch, batch.is_key));
+                break;
+            }
+            let releases = final_releases(&batch.events);
             if !releases.is_empty() {
                 if let Some(err) = call(&releases)? {
                     eprintln!("natemu-viewer: send_input (releases): {}", describe_error(&err));
@@ -423,10 +479,6 @@ fn send_input(c: Connection, rx: Receiver<Value>, proxy: EventLoopProxy<Note>) -
         }
     }
     Ok(())
-}
-
-fn is_mouse_motion(e: &Value) -> bool {
-    e["type"] == "pointer_motion" || e["type"] == "scroll"
 }
 
 /// The keys and buttons whose last event in `events` is a release, as release events (in the order of each one's first event).
@@ -446,33 +498,117 @@ fn final_releases(events: &[Value]) -> Vec<Value> {
     last.into_iter().filter(|(_, e)| e["pressed"] == false).map(|(_, e)| e.clone()).collect()
 }
 
-/// Adjacent `pointer_motion` events as one (within the per-event bound), adjacent `pointer_position` events as the last.
-fn merge_motion(events: Vec<Value>) -> Vec<Value> {
-    let mut out: Vec<Value> = Vec::with_capacity(events.len());
-    for e in events {
-        if e["type"] == "pointer_position" {
-            if let Some(last) = out.last_mut().filter(|l| l["type"] == "pointer_position") {
-                *last = e;
+/// Merges adjacent `pointer_motion` and `pointer_position` events within the same epoch, then splits into contiguous
+/// single-epoch, single-device-class (`key` vs `mouse/tablet`) batches of at most [`EVENTS_PER_REQUEST`] events.
+fn prepare_batches(msgs: Vec<InputMsg>) -> Vec<Batch> {
+    let mut merged: Vec<InputMsg> = Vec::with_capacity(msgs.len());
+    for m in msgs {
+        if m.event["type"] == "pointer_position" {
+            if let Some(last) = merged.last_mut().filter(|l| l.epoch == m.epoch && l.event["type"] == "pointer_position") {
+                *last = m;
                 continue;
             }
         }
-        if e["type"] == "pointer_motion" {
-            if let Some(last) = out.last_mut().filter(|l| l["type"] == "pointer_motion") {
-                let dx = last["dx"].as_i64().unwrap_or(0) + e["dx"].as_i64().unwrap_or(0);
-                let dy = last["dy"].as_i64().unwrap_or(0) + e["dy"].as_i64().unwrap_or(0);
+        if m.event["type"] == "pointer_motion" {
+            if let Some(last) = merged.last_mut().filter(|l| l.epoch == m.epoch && l.event["type"] == "pointer_motion") {
+                let dx = last.event["dx"].as_i64().unwrap_or(0) + m.event["dx"].as_i64().unwrap_or(0);
+                let dy = last.event["dy"].as_i64().unwrap_or(0) + m.event["dy"].as_i64().unwrap_or(0);
                 if dx.abs() <= MAX_STEP && dy.abs() <= MAX_STEP {
-                    *last = json!({"type": "pointer_motion", "dx": dx, "dy": dy});
+                    last.event = json!({"type": "pointer_motion", "dx": dx, "dy": dy});
                     continue;
                 }
             }
         }
-        out.push(e);
+        merged.push(m);
     }
-    out
+    let mut batches: Vec<Batch> = Vec::new();
+    for m in merged {
+        let is_key = is_key_event(&m.event);
+        let append = batches.last().is_some_and(|b| {
+            b.epoch == m.epoch && b.is_key == is_key && b.events.len() < EVENTS_PER_REQUEST
+        });
+        if append {
+            batches.last_mut().unwrap().events.push(m.event);
+        } else {
+            batches.push(Batch { epoch: m.epoch, is_key, events: vec![m.event] });
+        }
+    }
+    batches
 }
 
-/// Tracks keys held in the guest and gates forwarding on window focus and engagement (`Pointer::Captured` or
-/// `Pointer::Absolute`; never while unfocused or disengaged in `Pointer::Free`).
+/// How a `Note::Failed` from `send_input` affects pointer mode, gated by `input_epoch` so stale in-flight failures
+/// from an older mode can never disrupt a later capture or handover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailureOutcome {
+    Ignore,
+    ReleaseCapture,
+    StallTablet,
+    RefusePosition,
+}
+
+fn handle_input_failure(
+    current_epoch: u64,
+    mode: Pointer,
+    epoch: u64,
+    code: i64,
+    device: Option<&str>,
+    position: bool,
+    mouse: bool,
+) -> FailureOutcome {
+    if epoch != current_epoch {
+        return FailureOutcome::Ignore;
+    }
+    match (mode, code) {
+        (Pointer::Captured, -32003) if mouse => FailureOutcome::ReleaseCapture,
+        (Pointer::Absolute, -32003) if mouse => FailureOutcome::StallTablet,
+        (_, -32001) if position && device == Some("tablet") => FailureOutcome::RefusePosition,
+        _ => FailureOutcome::Ignore,
+    }
+}
+
+/// How `WindowEvent::MouseInput` updates window focus, capture, and guest button forwarding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClickAction {
+    Ignore,
+    /// Focus the window (and sync `self.focused = true`) without forwarding the focusing click into the guest.
+    RefocusOnly,
+    /// Focus the window (if needed) and enter `Pointer::Captured`.
+    Capture,
+    /// Forward the button event to the guest (syncing `self.focused = true` if OS already focused the window).
+    Forward,
+}
+
+fn classify_click(
+    focused: bool,
+    os_has_focus: bool,
+    mode: Pointer,
+    state: ElementState,
+    button: MouseButton,
+) -> ClickAction {
+    if focused || os_has_focus {
+        match mode {
+            Pointer::Free => {
+                if state == ElementState::Pressed && button == MouseButton::Left {
+                    ClickAction::Capture
+                } else {
+                    ClickAction::Ignore
+                }
+            }
+            Pointer::Absolute | Pointer::Captured => ClickAction::Forward,
+        }
+    } else if state == ElementState::Pressed {
+        if mode == Pointer::Free && button == MouseButton::Left {
+            ClickAction::Capture
+        } else {
+            ClickAction::RefocusOnly
+        }
+    } else {
+        ClickAction::Ignore
+    }
+}
+
+/// Tracks keys held in the guest and gates forwarding on window focus and engagement (`Pointer::Captured`,
+/// `Pointer::Absolute`, or temporary tablet-stall fallback; never while unfocused or explicitly disengaged).
 #[derive(Default)]
 struct Keyboard {
     keys: HashSet<&'static str>,
@@ -483,15 +619,25 @@ struct Keyboard {
 }
 
 impl Keyboard {
-    /// Whether keyboard events are forwarded to the guest: only while the window has focus and input is engaged.
-    fn accepts(focused: bool, mode: Pointer) -> bool {
-        focused && mode != Pointer::Free
+    /// Whether keyboard events are forwarded to the guest: while the window has focus and input is engaged
+    /// (`Pointer::Absolute`, `Pointer::Captured`, or temporarily in `Pointer::Free` due to a tablet stall — never
+    /// when unfocused or explicitly disengaged).
+    fn accepts(focused: bool, mode: Pointer, tablet_stalled: bool) -> bool {
+        focused && (mode != Pointer::Free || tablet_stalled)
     }
 
     /// Processes a physical key transition, appending guest `send_input` events to `out`. Returns `true` when a lone
     /// Control-Option chord released in captured mode asks the caller to disengage capture.
-    fn key(&mut self, code: KeyCode, pressed: bool, focused: bool, mode: Pointer, out: &mut Vec<Value>) -> bool {
-        if !Self::accepts(focused, mode) {
+    fn key(
+        &mut self,
+        code: KeyCode,
+        pressed: bool,
+        focused: bool,
+        mode: Pointer,
+        tablet_stalled: bool,
+        out: &mut Vec<Value>,
+    ) -> bool {
+        if !Self::accepts(focused, mode, tablet_stalled) {
             return false;
         }
         let Some(name) = keys::name(code) else {
@@ -597,7 +743,10 @@ fn plan_present_work(
 
 struct App {
     picture: Arc<Mutex<Picture>>,
-    input: Sender<Value>,
+    input: Sender<InputMsg>,
+    /// Incremented on every pointer-mode transition so stale `Note::Failed` / `Note::PositionTaken` results from an
+    /// earlier mode cannot undo a newer capture or handover.
+    input_epoch: u64,
     window: Option<Rc<Window>>,
     renderer: Option<metal::Renderer>,
     shown: Option<(u32, u32)>,
@@ -642,10 +791,11 @@ struct App {
 }
 
 impl App {
-    fn new(picture: Arc<Mutex<Picture>>, input: Sender<Value>, zoom: Option<u32>, resize: Connection, proxy: EventLoopProxy<Note>) -> App {
+    fn new(picture: Arc<Mutex<Picture>>, input: Sender<InputMsg>, zoom: Option<u32>, resize: Connection, proxy: EventLoopProxy<Note>) -> App {
         App {
             picture,
             input,
+            input_epoch: 0,
             window: None,
             renderer: None,
             shown: None,
@@ -681,7 +831,7 @@ impl App {
         self.active = Instant::now();
         // Back to full rate at once, so the guest's answer (a typed character's echo) shows within a frame.
         self.next_frame = self.next_frame.min(self.active + FRAME);
-        let _ = self.input.send(event);
+        let _ = self.input.send(InputMsg { epoch: self.input_epoch, event });
     }
 
     fn title(&self) -> String {
@@ -709,10 +859,17 @@ impl App {
                 eprintln!("natemu-viewer: cannot capture the mouse on this system");
                 return;
             }
+            self.input_epoch += 1;
             self.handover.mode = Pointer::Captured;
+            self.handover.retry_at = None;
+            // Clear any prior tablet routing on the host so captured clicks/scrolls go to the PS/2 mouse immediately
+            // even before the user moves the mouse (motion_steps(0, 0) sends no PS/2 bytes).
+            self.send(json!({"type": "pointer_motion", "dx": 0, "dy": 0}));
         } else {
             let _ = w.set_cursor_grab(CursorGrabMode::None);
+            self.input_epoch += 1;
             self.handover.mode = Pointer::Free;
+            self.handover.retry_at = None;
             self.release_keys();
             self.release_buttons();
         }
@@ -799,10 +956,11 @@ impl App {
             self.set_captured(false);
             self.handover.mode = now;
         }
+        self.input_epoch += 1;
         if before == Pointer::Absolute {
             self.release_buttons();
         }
-        if now == Pointer::Free {
+        if now == Pointer::Free && !self.handover.tablet_stalled() {
             self.release_keys();
         }
         self.sync_cursor();
@@ -857,9 +1015,20 @@ impl App {
 
     fn key(&mut self, event: &KeyEvent) {
         let PhysicalKey::Code(code) = event.physical_key else { return };
+        if !self.focused && self.window.as_ref().is_some_and(|w| w.has_focus()) {
+            self.focused = true;
+            self.sync_cursor();
+        }
         let pressed = event.state == ElementState::Pressed;
         let mut events = Vec::new();
-        let disengage = self.keyboard.key(code, pressed, self.focused, self.handover.mode, &mut events);
+        let disengage = self.keyboard.key(
+            code,
+            pressed,
+            self.focused,
+            self.handover.mode,
+            self.handover.tablet_stalled(),
+            &mut events,
+        );
         for e in events {
             self.send(e);
         }
@@ -1140,27 +1309,34 @@ impl ApplicationHandler<Note> for App {
                 self.handover.tablet(live);
                 self.handed_over(before);
             }
-            Note::Failed { code, device, position, mouse } => {
+            Note::Failed { epoch, code, device, position, mouse } => {
                 let before = self.handover.mode;
-                match (before, code) {
-                    (Pointer::Captured, -32003) if mouse => {
+                match handle_input_failure(self.input_epoch, before, epoch, code, device.as_deref(), position, mouse) {
+                    FailureOutcome::Ignore => return,
+                    FailureOutcome::ReleaseCapture => {
                         eprintln!("natemu-viewer: the guest is not reading the mouse (no mouse driver?); mouse released");
+                        // The mouse just stalled: clear local button state so we do not queue more doomed releases.
+                        self.buttons.clear();
                         self.set_captured(false);
+                        return;
                     }
-                    (Pointer::Absolute, -32003) if mouse => {
+                    FailureOutcome::StallTablet => {
                         eprintln!("natemu-viewer: the guest is not draining the tablet; click to capture the mouse");
+                        // The tablet just stalled: clear local button state so handed_over does not queue a doomed
+                        // button release back into the stalled tablet.
+                        self.buttons.clear();
                         self.handover.stalled(Instant::now());
                     }
-                    // Only a refusal naming the tablet ends absolute mode (a key batched with a position on a
-                    // machine without PS/2 names ps2).
-                    (_, -32001) if position && device.as_deref() == Some("tablet") => self.handover.position_refused(),
-                    _ => {}
+                    FailureOutcome::RefusePosition => self.handover.position_refused(),
                 }
                 self.handed_over(before);
             }
             Note::Resizable(on) => self.resizable = on,
             Note::Zoom(tag) => self.set_zoom(zoom_after(self.zoom, tag)),
-            Note::PositionTaken => {
+            Note::PositionTaken { epoch } => {
+                if epoch != self.input_epoch {
+                    return;
+                }
                 let before = self.handover.mode;
                 self.handover.position_taken(Instant::now());
                 self.handed_over(before);
@@ -1194,7 +1370,7 @@ impl ApplicationHandler<Note> for App {
             WindowEvent::Focused(true) => {
                 self.focused = true;
                 self.sync_cursor();
-                if self.handover.mode == Pointer::Absolute {
+                if self.handover.sends_positions(Instant::now()) {
                     if let Some(p) = self.cursor {
                         self.pointer_at(p, false);
                     }
@@ -1211,14 +1387,33 @@ impl ApplicationHandler<Note> for App {
                 self.sync_cursor();
             }
             WindowEvent::MouseInput { state, button, .. } => {
-                if !self.focused {
-                    return;
-                }
-                if self.handover.mode == Pointer::Free {
-                    if state == ElementState::Pressed && button == MouseButton::Left {
-                        self.set_captured(true);
+                let os_has_focus = self.window.as_ref().is_some_and(|w| w.has_focus());
+                match classify_click(self.focused, os_has_focus, self.handover.mode, state, button) {
+                    ClickAction::Ignore => return,
+                    ClickAction::RefocusOnly => {
+                        if let Some(w) = &self.window {
+                            w.focus_window();
+                        }
+                        self.focused = true;
+                        self.sync_cursor();
+                        return;
                     }
-                    return;
+                    ClickAction::Capture => {
+                        if !os_has_focus {
+                            if let Some(w) = &self.window {
+                                w.focus_window();
+                            }
+                        }
+                        self.focused = true;
+                        self.set_captured(true);
+                        return;
+                    }
+                    ClickAction::Forward => {
+                        if !self.focused {
+                            self.focused = true;
+                            self.sync_cursor();
+                        }
+                    }
                 }
                 if self.handover.mode == Pointer::Absolute && state == ElementState::Pressed && self.buttons.is_empty() {
                     // A press that starts outside the picture (the black bars) is dropped, so a click there never
@@ -1329,17 +1524,125 @@ mod tests {
 
     #[test]
     fn motion_merges_until_another_event_or_the_bound() {
+        let msg = |epoch: u64, event: Value| InputMsg { epoch, event };
         let m = |dx: i64, dy: i64| json!({"type": "pointer_motion", "dx": dx, "dy": dy});
         let click = json!({"type": "button", "button": "left", "pressed": true});
-        let out = merge_motion(vec![m(1, 2), m(3, -1), click.clone(), m(5, 5), m(MAX_STEP, 0)]);
-        assert_eq!(out, vec![m(4, 1), click, m(5, 5), m(MAX_STEP, 0)]);
+        let batches = prepare_batches(vec![
+            msg(1, m(1, 2)),
+            msg(1, m(3, -1)),
+            msg(1, click.clone()),
+            msg(1, m(5, 5)),
+            msg(1, m(MAX_STEP, 0)),
+        ]);
+        assert_eq!(batches, vec![Batch { epoch: 1, is_key: false, events: vec![m(4, 1), click, m(5, 5), m(MAX_STEP, 0)] }]);
     }
 
     #[test]
-    fn positions_merge_to_the_last() {
+    fn positions_merge_to_the_last_and_split_by_epoch_and_device_class() {
+        let msg = |epoch: u64, event: Value| InputMsg { epoch, event };
         let p = |x: f64| json!({"type": "pointer_position", "x": x, "y": 0.5});
+        let k = json!({"type": "key", "code": "KeyA", "pressed": true});
         let click = json!({"type": "button", "button": "left", "pressed": true});
-        assert_eq!(merge_motion(vec![p(0.1), p(0.2), click.clone(), p(0.3)]), vec![p(0.2), click, p(0.3)]);
+        let batches = prepare_batches(vec![
+            msg(1, p(0.1)),
+            msg(1, p(0.2)),
+            msg(1, click.clone()),
+            msg(1, k.clone()),
+            msg(1, p(0.3)),
+            msg(2, p(0.4)),
+        ]);
+        assert_eq!(
+            batches,
+            vec![
+                Batch { epoch: 1, is_key: false, events: vec![p(0.2), click] },
+                Batch { epoch: 1, is_key: true, events: vec![k] },
+                Batch { epoch: 1, is_key: false, events: vec![p(0.3)] },
+                Batch { epoch: 2, is_key: false, events: vec![p(0.4)] },
+            ]
+        );
+    }
+
+    #[test]
+    fn stall_suppression_drops_same_epoch_same_class_and_keeps_recovery_events() {
+        let t0 = Instant::now();
+        let mut sup = StallSuppression::default();
+        sup.record_stall(1, false, t0);
+        // Same epoch & mouse class suppressed during quiet window; keys and newer epochs (click-to-capture) pass through!
+        assert!(sup.is_suppressed(1, false, t0 + Duration::from_millis(500)));
+        assert!(!sup.is_suppressed(1, true, t0 + Duration::from_millis(500)), "keyboard not suppressed by mouse stall");
+        assert!(!sup.is_suppressed(2, false, t0 + Duration::from_millis(500)), "newer epoch (captured) not suppressed");
+        assert!(!sup.is_suppressed(1, false, t0 + MOUSE_QUIET), "expires after MOUSE_QUIET");
+
+        let msg = |epoch: u64, event: Value| InputMsg { epoch, event };
+        let click = json!({"type": "button", "button": "left", "pressed": true});
+        let key = json!({"type": "key", "code": "Enter", "pressed": true});
+        let motion0 = json!({"type": "pointer_motion", "dx": 0, "dy": 0});
+        let kept = retain_after_stall(
+            vec![msg(1, click.clone()), msg(1, key.clone()), msg(2, motion0.clone()), msg(2, click.clone())],
+            1,
+            false,
+        );
+        assert_eq!(kept, vec![msg(1, key), msg(2, motion0), msg(2, click)]);
+    }
+
+    #[test]
+    fn stale_failure_from_prior_epoch_never_kicks_out_of_capture() {
+        // Tablet stalled at epoch 1 -> user clicked to capture (epoch 2). Late -32003 from epoch 1 is ignored!
+        assert_eq!(
+            handle_input_failure(2, Pointer::Captured, 1, -32003, None, true, true),
+            FailureOutcome::Ignore
+        );
+        // A fresh -32003 at the current Captured epoch 2 does release capture.
+        assert_eq!(
+            handle_input_failure(2, Pointer::Captured, 2, -32003, None, false, true),
+            FailureOutcome::ReleaseCapture
+        );
+        // A pure-key -32003 (mouse=false) at Absolute epoch 1 does not stall the tablet.
+        assert_eq!(
+            handle_input_failure(1, Pointer::Absolute, 1, -32003, None, false, false),
+            FailureOutcome::Ignore
+        );
+        // A tablet click/scroll -32003 at Absolute epoch 1 stalls the tablet.
+        assert_eq!(
+            handle_input_failure(1, Pointer::Absolute, 1, -32003, None, true, true),
+            FailureOutcome::StallTablet
+        );
+        // A -32001 naming tablet at current epoch refuses position.
+        assert_eq!(
+            handle_input_failure(1, Pointer::Absolute, 1, -32001, Some("tablet"), true, false),
+            FailureOutcome::RefusePosition
+        );
+    }
+
+    #[test]
+    fn click_refocuses_and_captures_even_when_focused_flag_was_stale() {
+        // Stale self.focused=false when OS window IS focused: left-click in Free captures; click in Absolute forwards.
+        assert_eq!(
+            classify_click(false, true, Pointer::Free, ElementState::Pressed, MouseButton::Left),
+            ClickAction::Capture
+        );
+        assert_eq!(
+            classify_click(false, true, Pointer::Absolute, ElementState::Pressed, MouseButton::Left),
+            ClickAction::Forward
+        );
+        // Unfocused window: left-click in Free focuses + captures; click in Absolute refocuses without clicking guest UI.
+        assert_eq!(
+            classify_click(false, false, Pointer::Free, ElementState::Pressed, MouseButton::Left),
+            ClickAction::Capture
+        );
+        assert_eq!(
+            classify_click(false, false, Pointer::Absolute, ElementState::Pressed, MouseButton::Left),
+            ClickAction::RefocusOnly
+        );
+        // Stray button release while unfocused does nothing.
+        assert_eq!(
+            classify_click(false, false, Pointer::Free, ElementState::Released, MouseButton::Left),
+            ClickAction::Ignore
+        );
+        assert_eq!(
+            classify_click(false, false, Pointer::Absolute, ElementState::Released, MouseButton::Left),
+            ClickAction::Ignore
+        );
     }
 
     /// The hand-over rules: live goes absolute (from capture too), not live or a refused position goes free, a stall
@@ -1362,24 +1665,31 @@ mod tests {
         assert_eq!((h.mode, h.tablet_live), (Pointer::Free, false));
         h.position_taken(t0 + ABSOLUTE_RETRY);
         assert_eq!(h.mode, Pointer::Free, "no retry without a stall");
-        // A stall: free; no positions until the interval passed; then the first one taken goes absolute.
+        // A stall: free (tablet_stalled = true so keyboard stays usable while focused); no positions until the
+        // interval passed; then the first one taken goes absolute.
         h.tablet(true);
+        assert!(!h.tablet_stalled());
         h.stalled(t0);
         assert_eq!(h.mode, Pointer::Free);
+        assert!(h.tablet_stalled());
         assert!(!h.sends_positions(t0 + Duration::from_secs(9)));
         h.position_taken(t0 + Duration::from_secs(9));
         assert_eq!(h.mode, Pointer::Free, "an answer before the interval does not count");
         assert!(h.sends_positions(t0 + ABSOLUTE_RETRY));
         h.position_taken(t0 + ABSOLUTE_RETRY);
         assert_eq!(h.mode, Pointer::Absolute);
+        assert!(!h.tablet_stalled());
         // A stall, then tablet_changed live: absolute at once.
         h.stalled(t0);
+        assert!(h.tablet_stalled());
         h.tablet(true);
         assert_eq!(h.mode, Pointer::Absolute);
+        assert!(!h.tablet_stalled());
         // A stall while captured changes nothing here (the window lets the capture go).
         h.mode = Pointer::Captured;
         h.stalled(t0);
         assert_eq!(h.mode, Pointer::Captured);
+        assert!(!h.tablet_stalled());
     }
 
     #[test]
@@ -1397,52 +1707,60 @@ mod tests {
         let mut kb = Keyboard::default();
         let mut out = Vec::new();
 
-        // Unfocused: nothing forwarded in any pointer mode.
+        // Unfocused: nothing forwarded in any pointer mode (including tablet_stalled).
         for mode in [Pointer::Free, Pointer::Captured, Pointer::Absolute] {
-            assert!(!kb.key(KeyCode::KeyA, true, false, mode, &mut out));
-            assert!(!kb.key(KeyCode::KeyA, false, false, mode, &mut out));
+            for stalled in [false, true] {
+                assert!(!kb.key(KeyCode::KeyA, true, false, mode, stalled, &mut out));
+                assert!(!kb.key(KeyCode::KeyA, false, false, mode, stalled, &mut out));
+            }
         }
         assert!(out.is_empty());
 
-        // Focused but disengaged (Pointer::Free): nothing forwarded.
-        assert!(!kb.key(KeyCode::KeyA, true, true, Pointer::Free, &mut out));
-        assert!(!kb.key(KeyCode::KeyA, false, true, Pointer::Free, &mut out));
+        // Focused but explicitly disengaged (Pointer::Free, tablet_stalled=false): nothing forwarded.
+        assert!(!kb.key(KeyCode::KeyA, true, true, Pointer::Free, false, &mut out));
+        assert!(!kb.key(KeyCode::KeyA, false, true, Pointer::Free, false, &mut out));
         assert!(out.is_empty());
 
+        // Focused + temporary tablet-stall fallback (Pointer::Free, tablet_stalled=true): PS/2 keyboard stays usable.
+        assert!(!kb.key(KeyCode::KeyA, true, true, Pointer::Free, true, &mut out));
+        assert!(!kb.key(KeyCode::KeyA, false, true, Pointer::Free, true, &mut out));
+        assert_eq!(out, vec![k("KeyA", true), k("KeyA", false)]);
+        out.clear();
+
         // Focused + Absolute: keys forwarded; release_all releases held keys and drops unsent Command.
-        assert!(!kb.key(KeyCode::KeyA, true, true, Pointer::Absolute, &mut out));
-        assert!(!kb.key(KeyCode::SuperLeft, true, true, Pointer::Absolute, &mut out));
+        assert!(!kb.key(KeyCode::KeyA, true, true, Pointer::Absolute, false, &mut out));
+        assert!(!kb.key(KeyCode::SuperLeft, true, true, Pointer::Absolute, false, &mut out));
         assert_eq!(out, vec![k("KeyA", true)]);
         out.clear();
         kb.release_all(&mut out);
         assert_eq!(out, vec![k("KeyA", false)], "held key released, unsent MetaLeft dropped");
         out.clear();
         // Stray release while unfocused after losing focus does nothing.
-        assert!(!kb.key(KeyCode::KeyA, false, false, Pointer::Absolute, &mut out));
+        assert!(!kb.key(KeyCode::KeyA, false, false, Pointer::Absolute, false, &mut out));
         assert!(out.is_empty());
 
         // Focused + Captured: Control-Option disengages and release_all releases the remaining held modifier.
-        assert!(!kb.key(KeyCode::ControlLeft, true, true, Pointer::Captured, &mut out));
-        assert!(!kb.key(KeyCode::AltLeft, true, true, Pointer::Captured, &mut out));
-        assert!(kb.key(KeyCode::AltLeft, false, true, Pointer::Captured, &mut out), "Control-Option disengages");
+        assert!(!kb.key(KeyCode::ControlLeft, true, true, Pointer::Captured, false, &mut out));
+        assert!(!kb.key(KeyCode::AltLeft, true, true, Pointer::Captured, false, &mut out));
+        assert!(kb.key(KeyCode::AltLeft, false, true, Pointer::Captured, false, &mut out), "Control-Option disengages");
         assert_eq!(out, vec![k("ControlLeft", true), k("AltLeft", true), k("AltLeft", false)]);
         out.clear();
         // Caller disengages -> releases remaining held ControlLeft so it never sticks in the guest.
         kb.release_all(&mut out);
         assert_eq!(out, vec![k("ControlLeft", false)]);
         out.clear();
-        // Subsequent release of ControlLeft or typing while disengaged (Pointer::Free) is ignored.
-        assert!(!kb.key(KeyCode::ControlLeft, false, true, Pointer::Free, &mut out));
-        assert!(!kb.key(KeyCode::KeyB, true, true, Pointer::Free, &mut out));
+        // Subsequent release of ControlLeft or typing while disengaged (Pointer::Free, tablet_stalled=false) is ignored.
+        assert!(!kb.key(KeyCode::ControlLeft, false, true, Pointer::Free, false, &mut out));
+        assert!(!kb.key(KeyCode::KeyB, true, true, Pointer::Free, false, &mut out));
         assert!(out.is_empty());
 
         // Control-Alt-Delete while captured does NOT disengage.
-        assert!(!kb.key(KeyCode::ControlLeft, true, true, Pointer::Captured, &mut out));
-        assert!(!kb.key(KeyCode::AltLeft, true, true, Pointer::Captured, &mut out));
-        assert!(!kb.key(KeyCode::Delete, true, true, Pointer::Captured, &mut out));
-        assert!(!kb.key(KeyCode::Delete, false, true, Pointer::Captured, &mut out));
-        assert!(!kb.key(KeyCode::AltLeft, false, true, Pointer::Captured, &mut out));
-        assert!(!kb.key(KeyCode::ControlLeft, false, true, Pointer::Captured, &mut out));
+        assert!(!kb.key(KeyCode::ControlLeft, true, true, Pointer::Captured, false, &mut out));
+        assert!(!kb.key(KeyCode::AltLeft, true, true, Pointer::Captured, false, &mut out));
+        assert!(!kb.key(KeyCode::Delete, true, true, Pointer::Captured, false, &mut out));
+        assert!(!kb.key(KeyCode::Delete, false, true, Pointer::Captured, false, &mut out));
+        assert!(!kb.key(KeyCode::AltLeft, false, true, Pointer::Captured, false, &mut out));
+        assert!(!kb.key(KeyCode::ControlLeft, false, true, Pointer::Captured, false, &mut out));
     }
 
     #[test]
