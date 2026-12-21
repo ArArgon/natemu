@@ -50,6 +50,7 @@ Pages not yet confirmed or retired; treat as unreviewed.
 - [work/root-retention-plan.md](work/root-retention-plan.md): parked CR3 root retention plan (no Speedometer gain).
 - [work/shadow-fault-cost.md](work/shadow-fault-cost.md): December 1 shadow fault cost experiment and leads.
 - [work/test-migration-findings.md](work/test-migration-findings.md): open bugs from the test migration.
+- [Windows performance investigation](work/windows-performance.md) covers desktop pacing, CR3 refills, application startup and CPU workloads on the M2 Max.
 
 ## Roadmap
 - [roadmap.md](roadmap.md): what comes next.

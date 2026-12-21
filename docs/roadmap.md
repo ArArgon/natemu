@@ -1,389 +1,140 @@
-# natemu roadmap (tentative)
+# natemu roadmap
 
-Drafted November 16, 2026, revised the same day; last revised December 1, 2026 (M1 and M2
-closed, "Where we are" brought up to date). This is the owner's direction, not an
-accepted plan: nothing here has an estimate beyond the rough ones quoted from existing
-notes, and later milestones are deliberately vague. Order and scope are revisited at each
-milestone's close. Only 64-bit guest operating systems are in scope; 32-bit support means
-32-bit *programs* inside a 64-bit OS.
+**Performance and desktop experience come first.** Run unmodified x86-64 Linux and Windows
+on Apple Silicon. A user should be able to boot, open a browser and editor, start a build
+and keep working comfortably while it runs. Support 32-bit and 64-bit applications inside
+a 64-bit OS. Fix bottlenecks in the [emulated machine](design/decisions.md#scope-and-principles)
+so all guests benefit.
 
-Guiding rules carried over: the finished product is OS-agnostic (justify behaviour by the
-specs or real PC hardware, not one kernel); performance is a feature at every milestone,
-not a final phase; each milestone closes on evidence (boots, test suite, benchmarks), not
-on review convergence.
+## Reading the roadmap
 
-## Where we are
+Desktop usability (MU) and Windows (M4) overlap. Linux provides repeatable performance
+tests. Windows exercises the same engine with different desktop and application workloads.
 
-As of December 2, 2026, M1, M2 and M3 are closed (each section below says on what evidence).
-Debian 13 runs from raw or qcow2 disks with a configuration file, 32-bit programs run
-inside it, and the boot-time interpreter takes firmware code from the reset vector to
-64-bit mode. Every test runs through one framework, `tools/natemu-test`
-([testing.md](dev/testing.md)), with a machine queue and tiers. Other distributions' kernels
-(Debian 10 to 13, Ubuntu 20.04 to 26.04, Fedora 45, Alpine 3.24) and Ubuntu's cloud
-userlands boot since commit `a899956a`
-([findings](restructure/distro-boot-design.md)).
+| Priority | Meaning |
+| --- | --- |
+| **P1** | Required to close the relevant milestone. |
+| **P2** | A prerequisite for a named later feature. Due before that feature needs it. |
+| **P3** | Optional or deferred. A workload or new dependency can bring it forward. |
 
-The current performance work targets a KDE Plasma desktop with a browser, measured with
-Speedometer 3.1 and the desktop bench cases ([benchmarks.md](dev/benchmarks.md)). M3 (UEFI
-boot) is done on branch `m3-uefi`: stock OVMF boots Debian and Fedora installers and their installed disks, with
-persistent EFI variables; MU (usability) is next, then M4 (Windows).
+A † marks a proposed priority. **Built** and **Partial** describe implementation.
+**Open** marks missing work. **Investigate** means the cause or payoff is unsettled.
 
-## Priority order
+## Performance across a whole session
 
-M1 is the platform everything else stands on, so it gets the clear order below. The
-items marked "parallel" touch different parts of the tree and can overlap.
+**Goal.** Cut time to first use, keep the desktop responsive under load and raise sustained
+throughput within a bounded memory budget. The [desktop aspiration](design/decisions.md#benchmarks)
+is over a third of native speed or five times QEMU on comparable workloads.
 
-| # | Work | Why now |
+| Feature or fix | Priority | Status | Delivered or still needed |
+| --- | --- | --- | --- |
+| [64-bit tiered translation](design/translation.md#el1-tier-0-template-compiler) | P1 | Built | Tier 0 and hot-page promotion are on by default. Single-page multiblock regions support loops and precise recovery. |
+| [Reuse across ASLR layouts](design/translation.md#hot-page-variant-c-multiblock-promotion) | P1† | Built | The Linux desktop fix shares eligible 64-bit blocks and regions across randomized load addresses. The mechanism applies to any guest. |
+| [32-bit code reuse](design/translation.md#32-bit-code) | P1† | Built | Multiple processes share position-independent 32-bit user code. |
+| [Persistent compile cache](design/translation.md#answers-reuse-and-the-persistent-cache) | P3 | Built | Eligible 32-bit and 64-bit host compiler results persist across boots. Tier 0 starts fresh. |
+| [Selective code reclamation](work/code-cache-lifecycle.md) | P1† | Open | Keep useful translations when the store fills. Measure pauses and relaunch time under browser activity at a fixed memory budget. |
+| Translation memory limits | P1† | Partial | Individual caches have caps. Bound total host memory, including metadata and per-vCPU state, and measure how much returns to the host. |
+| [Address-space switching](design/memory.md#pcid-and-invpcid-on-arm-asids) | P1† | Partial | Slots work with and without PCID. Reduce non-global dispatcher and shadow refills together, including after idle. Verify remaps and permission changes. |
+| 32-bit Tier 0 | P1† | Open | Prototype fast first-pass translation for 32-bit apps. Compare time to the first usable window or prompt and check warm execution. |
+| Resident `LDMXCSR` handling | P1† | Partial | Handle common mode changes from translated code without a host trip. The current fast path covers eligible system blocks. |
+| 32-bit hot-page promotion | P3† | Open | Extend sampling and region compilation to 32-bit code. Evaluate independently of Tier 0. |
+| Indirect branches and inline checks | P3† | Investigate | Measure branch prediction, repeated probes and code size in browsers and compilers. Separate dispatcher hits from misses. |
+| SSE/AVX lowering | P3† | Partial | Regions cache upper vector halves. Measure reciprocal estimates, redundant moves and spills in hot loops. |
+| Idle wakeups | P3† | Investigate | Measure host CPU use with a quiet guest and viewer. Reduce polling without increasing input latency. |
+| Background compiler workers | P3† | Open | Revisit if avoiding synchronous compilation stalls outweighs contention with guest threads. |
+| Cross-page regions | P3† | Open | Extend regions where profiles show useful work lost at page boundaries. |
+| Profile-guided optimization | P3 | Open | Evaluate whether execution profiles improve hot code beyond today's sampling for promotion. |
+
+**Performance checkpoint for MU.** Compare [KDE startup, app launches and Speedometer](dev/benchmarks.md#web-browsing)
+against the baseline on the same M4 Mac. Show gains beyond noise. Check warm workloads
+and runs with Tier 0 disabled for regressions. Track throughput as vCPU count rises. Use existing
+public suites and same-machine QEMU controls for milestone comparisons. Judge the boot
+interpreter on correctness. Use the [proposed CR3 test](work/windows-performance.md#how-to-test-retention),
+[Linux handoffs](dev/microbenchmarks.md#context-switches) and `hackbench` for diagnosis.
+
+## Desktop usability (MU)
+
+**Goal.** Set up a VM, work across Mac and guest applications and resume after reboot
+without repeating setup. Verify input, display and audio together during browsing and builds.
+
+| Feature or fix | Priority | Status | Delivered or still needed |
+| --- | --- | --- | --- |
+| [Workspace and VM configuration](../README.md#setup-and-first-boot) | P1† | Built | Build, sign and update natemu, launch from per-VM TOML and open the viewer for a configured display and control socket. |
+| [Guided desktop setup](../tools/setup_ui.py#L147) | P1† | Partial | Debian uses serial. ISO setup offers Bochs or headless. Add virtio-gpu, tablet and HD Audio choices to the wizard, CLI and templates. |
+| [Mac viewer](guide/viewer.md) and basic display | P1 | Built | Bochs firmware and desktop display, window, zoom, input capture and audio playback. |
+| [Control API](guide/control-api.md) | P2† | Built | The viewer depends on this socket for display access and input. It also supports VM status, screenshots and shutdown. |
+| [Resizable 2D display](design/devices.md#display-display) | P3 | Built | Virtio-gpu supports guest resize, cursor images and 4K with suitable guest drivers. |
+| Keyboard and pointer | P1 | Partial | PS/2, absolute tablet and native cursor path exist. Fix Caps Lock and verify focus, capture, scaling and pointer latency with live guests. |
+| [Audio playback](guide/configuration.md#sound) | P1† | Built | HD Audio stereo output through the viewer. Check for dropouts under load. |
+| Host–guest clipboard | P1 | Open | Add a guest helper and per-VM controls. Copy multiline Unicode text both ways and stop transfers when disabled. |
+| Partial redraws | P3† | Partial | The viewer copies changed rectangles but scales the whole picture. Measure the benefit of scaling only changed areas. |
+| Shared folders | P3 | Open | Share selected directories read-only or read/write. Respect access boundaries, propagate file changes and restore shares after reboot. |
+| 64-bit PCI memory window | P2 | Built | Places large device memory ranges above RAM. |
+| [Host-visible GPU memory](design/memory.md#mapped-device-memory) | P2† | Open | For this 3D path, raise the 256 MiB aggregate mapping limit and map or unmap parts of a region while the VM runs. |
+| Accelerated graphics | P3† | Open | GPU-backed composition and 3D with a 2D fallback. Verify rendering, frame pacing and CPU cost. |
+| Zero-copy presentation | P3† | Open | Present a shared display surface without copying pixels through the viewer. |
+| Native Mac VM management | P3† | Partial | Add a VM manager and lifecycle menus. Package and sign the app bundle. The command-line emulator is already signed. |
+
+**MU is complete when** the Linux desktop passes the performance checkpoint and the
+required workflows work together, including clipboard exchange under load. Record which
+P2 and P3 features shipped and explicitly defer the rest.
+
+## Windows 10 and 11 (M4)
+
+**Goal.** Install from stock media, reboot to the desktop, get online and run everyday
+32-bit and 64-bit applications on multiple vCPUs. Record install and boot times for each OS.
+
+| Feature or fix | Priority | Status | Delivered or still needed |
+| --- | --- | --- | --- |
+| [Installer and storage devices](design/boot.md#what-boots) | P1 | Built | AHCI SATA disk and ATAPI CD-ROMs expose the system disk, installation media and driver ISO to Windows Setup. |
+| [Installer setup options](../tools/setup_lib.py#L735) | P1† | Partial | Setup generates virtio disks and one read-only ISO. Expose SATA disks, CD-ROM media and a second driver ISO in the wizard, CLI and templates. |
+| CPU and multiprocessor startup | P1 | Partial | PREFETCHW, MCE/MCA, required MSRs and INIT/SIPI support Windows 10. Verify the Windows 11 CPU requirements. |
+| [PAT and MTRRs](../tests/system/run_m2.py) | P1 | Built | Guest page and physical range settings determine effective memory types. |
+| [Timers and interrupts](design/interrupts-smp.md) | P1 | Built | APIC, RTC, ACPI PM timer and Hyper-V synthetic timers, interrupts and remote TLB flushes. |
+| Windows 10 installation | P1 | Partial | An installed IoT Enterprise LTSC guest runs. Reproduce a clean install through first reboot and document the steps. |
+| Windows 11 installation | P1 | Open | Establish the stock-media path and document TPM and Secure Boot checks, installation options and limitations. |
+| Signed virtio-win drivers | P1 | Partial | On both versions, check SATA and virtio storage, load drivers from a second ISO and verify networking, resize and tablet input after removing it. |
+| 32-bit and 64-bit application execution | P1 | Partial | [Both run on Windows 10](work/windows-performance.md#application-startup). Verify both on Windows 11 with networking, audio and input active. |
+| [x64 PowerShell relaunch](work/windows-performance.md#application-startup) | P3† | Investigate | Tier 0 work varies on the second process. Distinguish new code, conversion to shared code and lost reuse. Measure file waits separately. |
+| [Uneven frame delivery](work/windows-performance.md#frame-pacing-and-display-work) | P3† | Investigate | A temporary timer request helped one drag trial. Measure guest frame gaps, pointer motion and input-to-display delay separately. |
+| [Multicore scaling](work/windows-performance.md#cinebench-202616) | P3 | Investigate | Separate synchronization, interrupt and exit costs from generated code. Floating-point mode changes cost time in preparation. The rendering gap remains unexplained. |
+| HPET | P3 | Open | Add a high-precision event timer if a guest needs one. |
+
+Use Windows at checkpoints. Preparing the image is expensive and background activity
+makes individual timings noisy.
+
+## Platform coverage and reliability
+
+**Goal.** Keep existing guests correct as the engine changes and extend hardware coverage
+where it enables a real workload. The optional items below carry forward from M1–M4.
+
+| Feature or fix | Priority | Status | Delivered or still needed |
+| --- | --- | --- | --- |
+| [Device writes to translated pages](design/devices.md#open-items) | P1† | Open | Close the race that can publish a device write before stale code has stopped executing. Check this during MU code store work. |
+| Persistent firmware variables | P3† | Partial | UEFI boot entries survive restart. Resolve the [stale variable restore](design/boot.md#open-items) from a previously booted disk. |
+| [Differential tests](dev/testing.md) | P3 | Partial | Expand real-x86 comparisons, recheck assumptions inherited from QEMU and resolve [intermittent failures](work/test-migration-findings.md). |
+| [x87 integer copies](../tests/smp/compat_limits.py#L1160) | P3† | Built | Recognized `FILD`/`FISTP` pairs preserve the 64-bit integer, including on a store retry. |
+| [80-bit x87](design/floating-point.md) | P3 | Open | Both floating-point modes use doubles for x87 arithmetic. Extended precision would address the i386 musl math gap. |
+| Legacy 32-bit segments | P3† | Open | Support non-flat default segments when an application requires them. |
+| Disk snapshots | P3 | Built | Persistent qcow2 overlays and [throwaway snapshot disks](guide/configuration.md#limits) work. |
+| VHD/VHDX and NVMe | P3 | Open | Read and write Windows disk formats and offer an NVMe controller. SATA already serves the installer. |
+| VM save and restore | P3 | Open | Preserve CPU, RAM and device state alongside disks. Lowest priority. |
+| Virtio networking | P3 | Partial | One NIC, IPv4 NAT, forwarding and checksum offload work. Add multiple NICs and IPv6. Investigate wake latency and further offloads. |
+| vmnet backend | P3 | Open | Add alongside libslirp if workloads need bridging or higher throughput. |
+| USB devices and forwarding | P3 | Open | Emulate a controller and keyboard/mouse devices. For physical forwarding, compare that route with USB/IP using one device. |
+| PCI expansion | P3† | Partial | Multiple functions and BARs, MSI-X and shared INTx work. Revisit option ROMs, per-pin routing, plain MSI, bridges and PCIe configuration as needed. |
+| Automated builds | P3† | Open | Establish a build service and verify which VM tests can run on its Mac workers. |
+| Software TPM | P3† | Open | Outside M4. Revisit if Windows 11 workloads require it. |
+| Windows 7 boot | P3† | Open | Evaluate a UEFI path if requested. Legacy BIOS emulation stays out of scope. |
+
+**Hardware coverage runs in parallel.** Verify the CPU feature floor and guest behavior
+for each [supported Mac generation](../README.md#requirements). M1 verification remains open.
+Keep [known deviations](design/decisions.md#accepted-deviations-from-x86) explicit.
+
+## Completed milestones
+
+| Milestone | Delivered features | Completion evidence |
 | --- | --- | --- |
-| 1 | **Test and results hygiene** (parallel) | Stops the disk filling and the lock contention; every later item needs working tests. |
-| 2 | **qcow2 disk images** | Directly attacks disk use; also needed by later milestones. |
-| 3 | **Merge what is ready** (CPU features, floating-point fast mode) and finish accurate mode | Ready or nearly ready; unblocks a clean base. |
-| 4 | **Settle configuration and device interface** (design only first) | Decide before the option count and device count grow with qcow2, USB, audio, GPU. |
-| 5 | **M2: 32-bit programs** | First new capability after the platform is stable. |
-| 6 | M3 UEFI, MU usability, M4 Windows | In order; see below. |
-
-Anything in "Beyond" waits for the owner to schedule it.
-
-### 1. Test and results hygiene
-
-Goal: tests are cheap to run, results stay small, nothing depends on the scratch area
-being a permanent store. The scratch area stays a scratchpad and ledger.
-
-- **Results policy.** Keep a short summary per run (verdict, key numbers, how to
-  reproduce) and delete bulky raw output after a fixed age or once a record cites the
-  summary. Never keep a per-run disk image once the run ends; boot from a shared base.
-  First action is a one-time prune of the current 86 GB, then enforce the policy.
-- **Decouple the tests.** Test runners take their inputs and output folder from one
-  place (already partly there: a single "raw root" setting) and keep their results
-  outside the scratch area; runners that hard-code it are fixed one by one, not in a big
-  rewrite.
-- **Tiers.** A fast tier that runs on every change (minutes, at most one VM boot), the
-  full suite once before merge (the current rule), and a long tier (benchmarks, large
-  differential runs) only when a feature completes.
-- **One job queue instead of a lock.** A single runner executes VM jobs one at a time
-  and agents submit to it, so no agent spins waiting for the lock and a rerun after
-  contention is not needed.
-- **Build service.** GitHub's hosted macOS machines most likely cannot run the
-  Hypervisor framework (nested virtualization), so assume a self-hosted runner on the
-  owner's Mac for anything that boots a VM; hosted CI can still run the build and the
-  non-VM tests. Verify before relying on it.
-
-### 2. qcow2
-
-Raw images are the main way disk use grows, so qcow2 comes forward from M3 into M1.
-
-- **Scope for the first version:** qcow2 version 3, read and write, backing files,
-  zero-cluster and discard support (the virtio disk already handles discard and
-  write-zeroes). Not in v1: compression, encryption, internal snapshots.
-- **Honest caveat to check first:** on this filesystem, raw images are already sparse
-  files, so qcow2 alone saves less than hoped if the space is guest-written data. The
-  big wins are (a) many small overlays on one shared base image, which is what the test
-  tiers need, and (b) discard passing through so freed guest space is returned. Measure
-  where the 86 GB actually goes before promising a number.
-- **Disk-only snapshots** come almost free once backing files work. Whole-VM
-  snapshots are not a priority.
-- **VHD/VHDX** stays with Windows (M4), where Windows images need it.
-
-### 4. Configuration and device interface (design first)
-
-The owner is considering a code overhaul. To keep that productive rather than open-ended:
-
-- **Rule:** an overhaul item is taken on only when it unblocks a milestone or removes a
-  measured cost; each gets its own short plan and independent review, and the full
-  suite must stay green throughout.
-- **Configuration:** move to a written configuration file (TOML) with the command line
-  as overrides once the option list is long enough to hurt. The decision is cheap now
-  and expensive after USB, audio and GPU add options, so decide the format early even if
-  conversion is gradual.
-- **Device interface:** define one small way for a device to plug in (registers, memory
-  mapping, interrupts, DMA, host backend), then move existing virtio devices onto it
-  as they are touched, not all at once. Block backends (raw, qcow2) are the first test
-  of it.
-- **Multiple devices:** today the command line allows one disk, one NIC and one
-  entropy device (the PCI bus itself has 32 slots; whether the virtio code copes with
-  two of one kind is unchecked). The config describes devices as a list. Multi-disk,
-  including read-only ISO disks, is built in M1 because M3 (installer ISO plus target
-  disk) and M4 (Windows ISO, system disk, driver ISO) need it. Multi-NIC is in the
-  config shape but built only when something needs it.
-- **Architectural inefficiencies:** collect them as a measured list (the existing
-  guest-code review already points at translation glue and exit paths) and schedule
-  by payoff; no standing "cleanup phase".
-
-## How priorities work
-
-Every item in a milestone carries a tag:
-
-- **P1:** required to close this milestone.
-- **P2:** a later item depends on it. It need not finish inside this milestone, but it
-  must land before the item that needs it starts. (Currently no item carries this tag;
-  the dependencies are written into P1 items instead.)
-- **P3:** optional: nothing depends on it. Free to move to another milestone or to MU,
-  or to drop, without changing any exit criterion.
-
-A milestone closes when its P1 items are done. P3 items are done when cheap, moved, or
-left in MU. If a P3 item turns out to have a dependency, it is promoted to P1 or P2.
-
-## M1 — 64-bit Linux, finished and a platform to build on
-
-- **P1** Test and results hygiene (item 1), qcow2 (item 2).
-- **P1** Merge the ready branches (CPU features, floating-point fast mode).
-- **P1** Finish accurate floating-point mode (in progress): the exact behaviours hosts without Arm's alternate
-  floating-point feature (AFP) need.
-- **P1** Configuration format and device list (item 4), with multi-disk including
-  read-only ISO disks (M3 and M4 need them).
-- **P3** An accurate 80-bit x87 path (optional; fast mode keeps x87 in double precision).
-- **P3** The deferred correctness pass: large-scale differential testing against real
-  x86 behaviour, real workloads, re-checking decisions inferred from QEMU.
-- **P3** Disk-only snapshots, which come with qcow2 backing files if that stays cheap.
-- **P3** Multi-NIC built on the device list (the config shape is P1), IPv6 completion,
-  lower idle latency, offloads where measurable.
-- Debian stays the only guest here on purpose: it has no 32-bit code at boot, so it does
-  not depend on M2. Other distributions come at or after M2.
-- **Exit:** Debian boots from qcow2 and from raw; the fast test tier and the full suite
-  run through the queue without manual lock handling; results stay under an agreed size
-  budget; benchmark round recorded.
-- **Closed** (December 1, 2026). Debian boots from qcow2 and from raw: cases
-  `io/io-coverage-qcow2` and `io/io-coverage-readonly` (`tests/io/family.toml`). The queue
-  and tiers are `tools/natemu-test` ([testing.md](dev/testing.md)). Results stay within the
-  framework's own limits: the 20 newest runs are kept and the cache is capped at 100 GiB;
-  no separate size budget was agreed with the owner and recorded. Accurate floating point:
-  [the plan's progress, §10](restructure/afp-accurate-plan.md#10-progress), and
-  [floating-point.md](guide/floating-point.md). Configuration file and multiple disks:
-  [the design, as built](m1-config-and-qcow2-design.md). Benchmark round:
-  [benchmarks.md](dev/benchmarks.md).
-
-## M2 — 32-bit programs in a 64-bit Linux
-
-Existing source assessment: about 4–8 engineer-weeks for a useful, tested profile; 1–2
-weeks for a first demonstration.
-
-- **P1** Compatibility-mode execution for 32-bit *user* programs, the only 32-bit code
-  with a performance expectation (flat 32-bit code under the current 64-bit kernel
-  and four-level paging), 32-bit syscalls and signals, thread-local storage, 32-bit
-  floating point and SIMD.
-- **P1** [Checkpoint C](restructure/m2-checkpoint-c-plan.md) covers mixed 32/64 user execution in one process,
-  including far transfers between flat code segments and FS/GS limit checks in 32-bit code.
-  Windows' 32-bit layer needs the mode-switch path. General non-flat default segments are deferred until a workload needs them.
-  **Built** (branch `m2-checkpoint-c`, November 23, 2026; [findings](restructure/m2-checkpoint-c-findings.md)): far
-  JMP/CALL/RET between 32-bit and 64-bit user code and SYSEXIT to 32-bit code; FS/GS limits checked in 32-bit code,
-  with no check for Linux's thread-data segment; 32-bit addresses wrap exactly in mixed processes.
-- **P1** Narrow boot-time 16- and 32-bit execution, only the sequences that must run:
-  the firmware's reset-vector climb to 64-bit mode, the start-up stubs firmware and
-  Windows use to bring up extra CPUs, and the short protected-mode stretch before the
-  jump to 64-bit. Not general real mode or protected-mode support. **Needed by M3.**
-  - An interpreter is enough: boot-time 16-bit and 32-bit code has no performance
-    expectation. Correctness only.
-  - **Built** (branch `boot-interp`, November 22, 2026;
-    [the plan](restructure/m2-boot-interpreter-plan.md)): the interpreter runs in the
-    shim, fed by the host's decoder, in real mode, 16- and 32-bit protected mode with
-    paging off and compatibility mode at CPL 0, and hands over to the translator once
-    64-bit code runs. Segment-descriptor loads, control-register and mode-switch writes
-    and memory with paging off are its own. Instructions outside its first list (what
-    real start-up code uses) stop the VM with a report naming them; each one a real boot
-    hits becomes a small addition.
-  - **INIT and start-up inter-processor interrupts** work: parked vCPUs start in real
-    mode at the given vector. Debian's kernel starts its CPUs that way when the ACPI
-    wake-up mailbox is left out (`--no-mailbox`), and kvm-unit-tests' SMP tests pass.
-  - **Estimate:** the plan guessed 72–118 agent hours (low confidence); the earlier cost
-    note's 2–4 weeks covered flat 32-bit kernel-mode code only.
-  - **Test in M2:** an exit test that runs a firmware-style reset vector from a mapped
-    image through to 64-bit mode, since the real firmware only arrives in M3. It passes
-    at 1, 2 and 4 vCPUs, and OVMF's reset vector runs to SEC, its first 64-bit stage.
-- **P3** Other 64-bit distributions (Fedora, Alpine, Ubuntu...), which usually carry
-  32-bit code at boot or in their installers, to test the OS-agnostic claim. **Done**
-  (commit `a899956a`, December 1, 2026; [findings and design](restructure/distro-boot-design.md)):
-  nine kernels from Debian, Ubuntu, Fedora and Alpine boot at 2, 4 and 8 vCPUs, Ubuntu's
-  cloud userlands boot, and Alpine's and Fedora's userlands install packages and build
-  code. Still open: musl's 32-bit maths library gives wrong results under the 64-bit x87
-  precision (`x87-doubles`); the 80-bit x87 work is the fix.
-- **P3** Emulated USB controller with keyboard and mouse (HID). Nothing needs it while
-  M3 provides PS/2 for firmware and installer input; promote it if PS/2 is dropped.
-- **P3** Translation-glue and exit-cost work, and warm start through the persistent code
-  cache, measured in this milestone's benchmark round.
-- **P3** Shared folders: testable on Debian today and independent of the CPU work. (Audio is done: an HDA sound card,
-  [Sound](guide/configuration.md#sound).)
-- **First check:** confirm the Debian 13 guest kernel has 32-bit program support enabled
-  and that its i386 multiarch toolchain packages exist; the earlier note did not verify
-  either. The 4–8 week estimate covered flat segments only, so expect it to grow with
-  the far-transfer path.
-- **Exit:** a stock i386 userland (static and dynamically linked, threaded) runs under
-  the Debian guest, including a 32-bit toolchain build; performance recorded against
-  QEMU.
-- **Closed** (December 1, 2026). Checkpoint B: a Debian i386 userland builds CPython 3.13,
-  compared against QEMU ([findings](restructure/m2-checkpoint-b-findings.md)). The wasteful
-  design it found, 32-bit code compiled again in every process, is fixed
-  ([32-bit code reuse](restructure/m2-reuse32-findings.md)). Mixed 32/64-bit processes and
-  FS/GS limits: [checkpoint C's findings](restructure/m2-checkpoint-c-findings.md). The
-  boot-time interpreter: cases `exit-fw-natemu` and `ovmf-natemu` (`tests/boot/family.toml`),
-  [firmware-mode.md](restructure/firmware-mode.md). Deferred, as this section allows: task 6,
-  non-flat default 32-bit segments ([the M2 design](restructure/m2-32bit-design.md)).
-
-## M3 — UEFI boot
-
-**Closed December 2, 2026** (branch `m3-uefi`, [plan](restructure/ovmf-plan.md), [prototype findings](restructure/ovmf-prototype-findings.md),
-[installers](restructure/ovmf-installers.md)). Stock OVMF (`OvmfPkgX64`, edk2-stable202608, built with natemu's 24 MHz
-APIC rate) boots on natemu's i440FX board: fw_cfg with QEMU's memory map and table loader (natemu's ACPI and SMBIOS),
-the PIIX3/PIIX4 functions with CF9H, a PCI window per boot, the Bochs display and PS/2 under the firmware. Users boot
-through `[boot.uefi]` (an image path they give; [configuration](guide/configuration.md)); a guest reset restarts the machine;
-EFI variables persist in a per-VM file saved whenever natemu stops the machine (`[boot.uefi] nvram`). Exit met: the
-named installers, Debian 13.7 netinst and Fedora 45 Server (owner, December 2), boot from their ISOs on a read-only
-virtio disk (no CD-ROM device needed), install to the end offline and from the network, and their installed disks boot
-by the installers' own entries (campaign cases `fw-install-*-natemu`, `fw-installer-*`, `fw-installer-gui-*`; never in
-the gate). Firmware boot to login: 17.8 s at 1 vCPU on the Mac mini M4 (QEMU 38.6 s), after the 64H fix and the
-speculation barriers on by default ([benchmarks](dev/benchmarks.md)). Decided: no Secure Boot in M3 (an unprotected
-Secure-Boot build is cheap on the variables file; protected variables need SMM or a host-mediated store); the
-Windows PE probe reached its command prompt and the Windows 10 IoT LTSC ISO reached Setup, after the FADT access sizes
-and the CPU profile's MCE/MCA and three MSRs, which landed in M3. Left for M4: Windows install to a disk (a storage driver
-or virtio drivers), keyboard input after the desktop, Secure Boot. Recorded, not M3: a pre-existing race in the
-windowless guest copy (a device can publish before stale code is drained).
-
-- **P1** A UEFI firmware (a build of the open-source reference firmware; writing our own
-  is not worth it) and the platform pieces it expects: ACPI tables, a firmware-config
-  channel, persistent variable storage, a boot menu path.
-- **P1** **Choose the firmware build first, as a short spike.** The choice sets most of
-  M3's work. A stock QEMU-style firmware build expects chipset pieces natemu does not
-  have: a power-management PCI function it programs itself (ours is a fixed block with
-  no PCI function), QEMU's firmware-config channel with ACPI table loading, a flash
-  device near 4 GB for code and variables, and CMOS memory sizing. The firmware built
-  for the Cloud Hypervisor VMM needs a much smaller platform; compare the two before
-  committing. Whichever is chosen, natemu's own ACPI builder must be delivered through
-  the channel it reads. (From my own knowledge of the firmware project, unverified.)
-- **P1** Platform pieces that do not exist yet (checked in the code today): the flash
-  or firmware-config device from the spike, a host input source for the PS/2 keyboard
-  and mouse (built November 24, 2026: the control API's `send_input`, [control-api.md](guide/control-api.md)), and
-  SMBIOS tables for a firmware boot (a direct boot has them; the firmware's come with M3). The ACPI tables already include the PCI root bridge with resources and
-  interrupt routing.
-- **P1** Multi-BAR, multi-function PCI. **Landed** on main (built on branch
-  `claude/pci-multibar-44dd6e`, November 23, 2026; commits `f99234d6`, `83800173`;
-  [the plan](restructure/pci-multibar-plan.md)): a PCI function may have up to six BARs
-  of any kind (32- and 64-bit memory, I/O ports) and a slot up to eight functions.
-  natemu places the BARs at launch and follows the guest when it moves them; I/O BARs go
-  in a port window at C000H-FFFFH, which the root bridge's ACPI resources list when some
-  function has one. That covers a SATA controller (BAR5 plus I/O BARs), a Bochs-style
-  display (BAR0 and BAR2) and a firmware PM function (second function). Still missing,
-  for when a device needs it: expansion ROM BARs (the 64-bit memory window is the P2 item below),
-  interrupt routing per pin (INTB-INTD; every function of a slot shares INTA), PCI
-  bridges, PCIe extended configuration space and plain MSI.
-- **P1** Boot Linux the way a PC does (firmware, bootloader, kernel) from the existing
-  virtio disk, alongside the current direct-boot path.
-- **P1** Display for the firmware and installers: a framebuffer device with resolution
-  changes. Built for Linux guests November 24, 2026: a Bochs-style PCI display on mapped device memory
-  ([plan](restructure/bochs-display-plan.md)); the firmware's own driver for it comes with this milestone's firmware. Input comes from the PS/2 controller above.
-- **P1** Decide whether Secure Boot variables are supported (Windows 11 expects a
-  Secure-Boot-capable machine). Real variable protection normally needs System
-  Management Mode, which stays out of scope.
-- **P3** (recommended) A cheap Windows PE boot probe as soon as the firmware runs, to surface Windows
-  surprises before the usability milestone rather than in M4.
-- **Exit:** unmodified installers of named distributions boot via UEFI from disk and ISO.
-  Some installers look for a CD-ROM drive and may not find their media on a virtio disk
-  (unverified); if so, bring the CD-ROM device forward from M4.
-
-## MU — Usability (between M3 and M4)
-
-The user-facing work, kept apart so it can flex. It sits before Windows so M4 starts
-with a usable machine: working display, input, audio and clipboard. It is also the home
-for any P2 or P3 item that slipped from M1–M3, and the owner can reorder what is in it.
-
-- **P1** A Linux desktop session usable end to end: display, keyboard and mouse,
-  clipboard (needs a guest-side helper agent).
-- **P1** **Desktop experience & tiered translation** (updated December 14, 2026):
-  - **Goals:**
-    - Responsive experience: faster boot time and snappy application launches.
-    - Better browser performance hindered by synchronous compilation.
-    - **[stretch goal]** Better peak hot performance achieved by PGO.
-  - **Three-step strategy:**
-    1. **Step 1 — Tier-0-only mode (built, opt-in):** synchronous EL1 Tier-0 template compiler (`debug.translation.tier0 = true`, default `false`) alongside the existing synchronous blocking `fexc` path, sharing the unified code store and R1–R7 lifetime, plus `Tier0Stats` (`k1.tier0`).
-    2. **Step 2 — Promotion foundation (built, opt-in):** landed behind `debug.translation.promotion = "fexc"` (alongside `"slot"` and `"identical"` controls; default `"off"`, requires `debug.translation.tier0 = true`), covering sampled cross-vCPU selection (500 Hz shared sample bell, 16K 8-way sample table, 1024-slot claim table), synchronous `REQUEST_PROMOTE` via in-process `libfexc.dylib`, `SLOTTED` → `DETACHED` entry-slot handover for absolute and shared PIC entries, `Form::Local` direct-link bypass, and R4/R5 unified-store lifetime under the [five promotion constraints](design/translation.md#promotion-design-constraints) with zero disabled overhead (`off`).
-    3. **Step 3 — Multiblock, async workers, and profile-guided optimization (single-page multiblock built, opt-in; rest future work):** Stage 1 hot-page promotion (`debug.translation.promotion = "hot-page"`) and Stage 2 single-page Variant C multiblock regions (`debug.translation.multiblock = true`, default `false`; findings in [multiblock-v2-findings-2026-12.md](work/multiblock-v2-findings-2026-12.md)) are built; cross-page regions, background worker compilation, internal-loop recovery maps, and PGO tuning remain future work if profiling warrants them.
-  - **Non-regression bar & exit evidence:** Tier-0-off stays within measurement noise of `main` (aspirationally zero cost), and Tier-0 / promotion must not regress warm steady-state workloads. Measured on the Mac mini M4 with `desktop-kde-browser` (boot + Chromium/Firefox first launch), `speedometer-natemu`, and the 1-vCPU standard guest suite, alongside `Tier0Stats` coverage and `stop_index`. (Synchronous compilation is only ~1/5 of busy vCPU time on `desktop-kde-browser` and ~6% on `web-tooling`; shadow paging and inline check / L1i density are separate buckets.)
-- **P2** A 64-bit PCI memory window above RAM (backlog, owner November 24, 2026). **Built**
-  (December 18, 2026; [design](superpowers/specs/2026-12-18-pci-64bit-window-design.md)): a second window, 32 GiB above
-  RAM by OVMF's own rule, in both boots ([devices](design/devices.md)); every 64-bit BAR goes there, `vram_mib` takes
-  128 and 256 (the display's BAR0 64-bit in a kernel boot, still 32-bit under OVMF, whose console driver needs that),
-  `snapshot` takes 3840 x 2160. Every configuration from before keeps its 32-bit BAR0. Left for virtio-gpu 3D: mapping
-  host memory into a BAR while the guest runs, and mapped memory beyond 256 MiB.
-- **P3** A display path better than the M3 framebuffer, sized to what a Windows desktop
-  needs (this absorbs the display-acceleration item that was in M4).
-- **P3** Shared folders (if not done in M2).
-- **P3** vmnet as a second host network backend alongside slirp. Slirp is usable for now;
-  vmnet needs root on this OS, which makes it hard to test and iterate on, so it waits
-  until something needs bridged or faster networking.
-- **P3** USB forwarding of physical devices, starting from a single-device probe (the
-  existing source audit favours an emulated USB controller or USB/IP), once the emulated
-  controller from M2 is solid.
-- **P3** Whole-VM save/restore, last and only if cheap; not a priority.
-- **P3** A management interface (control API) if it turns out easy; front ends build on it. Built November 24,
-  2026: JSON-RPC 2.0 over a Unix socket ([control-api.md](guide/control-api.md)); a minimal display viewer is built on
-  it (`crates/viewer`, [guide/viewer.md](guide/viewer.md)).
-- **Exit:** the P1 desktop session works and every P2/P3 item is done or explicitly
-  deferred.
-
-## M4 — Windows 10 / 11 (TPM out of scope)
-
-The largest unknown. Windows asserts far more about the machine than Linux does, so expect
-a long tail of platform-compatibility fixes.
-
-- **P1** Storage and network: reuse our virtio devices with the free signed virtio-win
-  drivers on a second ISO (the installer loads the disk driver from it; network and the
-  rest install afterwards).
-- **P1** Installer media the Windows setup can read before any driver loads: an emulated
-  SATA CD-ROM (or USB mass storage) for the install ISO and the driver ISO. Virtio alone
-  is not enough, because the installer must keep reading its own media; the alternative
-  is modifying the ISO, which breaks "stock".
-- **P1** Windows starts extra CPUs through its own real-mode stub (from the M2 boot-time
-  execution item).
-- **P1** A Windows CPU-requirements audit early in M4: CPU identification bits and
-  model-specific registers against Windows' needs (PREFETCHW is now advertised in
-  leaf `0x80000001`).
-- **P3** VHD/VHDX image support (a stock-ISO install onto qcow2 or raw does not need it).
-- **P1** Timers and interrupt plumbing Windows needs (local APIC timer, RTC, ACPI
-  power-management timer), PAT/MTRR behaviour. **P3** HPET (promote to P1 if the boot needs it): I believe Windows runs
-  without one on other hypervisors, so add it only if the boot needs it (unverified).
-- **P1** 32-bit applications inside Windows (the M2 work pays off here).
-- **P1** Windows 11's TPM/Secure Boot checks: use the supported install-time bypasses
-  while the TPM is out of scope.
-- **P3** Multi-vCPU scaling and interrupt/exit costs under a Windows workload.
-- **P3** Emulated NVMe (Windows 10/11 drives it without extra drivers) for a no-ISO
-  install; optional Hyper-V-style paravirtual hints if they pay for themselves.
-- **Exit:** a stock Windows 10 and Windows 11 ISO installs, boots to desktop, runs ordinary
-  applications on multiple vCPUs; boot and install times recorded.
-
-## Future (unordered, owner schedules)
-
-Everything else on the earlier wish list is scheduled in M1–M4 or MU above, or is the separate hardware-coverage track below. What remains here:
-
-- **Windows 7:** left for the future. If it is revisited, real CSM (legacy BIOS layer,
-  needs real-mode execution) stays out of scope; the idea to check first is UEFI plus a
-  small shim that fakes the legacy video call, assuming Windows 7 interprets that call in
-  software (unverified).
-- **Front end / native apps:** the window shell is the easy part. The real work is in the
-  emulator: zero-copy display, input capture, cursor, resize, clipboard, audio, and
-  usually a helper agent in the guest (several of these arrive in M3, M4 and MU).
-  Depends on the management interface in MU. Packaging and signing (the Hypervisor
-  entitlement) also belong here.
-- **Software TPM** if Windows 11 users need it.
-
-## Separate track: hardware coverage
-
-Runs beside the milestones and does not gate them. It validates the CPU feature floor and
-the guest-visible behaviour on every M-series generation we claim (M1 is supported but
-unverified today; M2 and M4 are the machines we have run on), using the owner's machines
-for the runs. Scheduled by the owner; results are recorded per chip.
-
-## How performance is handled
-
-Performance is expected only where it matters: translated 64-bit code and 32-bit user
-programs. Boot-time 16-bit and 32-bit code is interpreted and judged on correctness.
-
-Each milestone adds a benchmark for its own workload from existing public suites (we do
-not author benchmarks), recorded once against QEMU and then re-run only when a feature
-completes. A milestone is not closed with a known wasteful design, but a performance gap
-against native may stay open if labelled as a gap.
-
-## Open questions for the owner
-
-1. Test hygiene first: OK to start with the one-time prune of the scratch area (keeping
-   what current records cite) before anything else? Deleting is not reversible, so I will
-   list what goes before removing it.
-2. Should qcow2 land before or after the configuration-format decision? My suggestion:
-   decide the format first (a day of design), build qcow2 against it.
+| **M1 · Linux platform** | Multiprocessor Linux, CPU feature detection, fast and accurate floating point, TOML device lists, raw and qcow2 disks, backing files, discard and read-only media. | Debian 13 boots from both formats. The [test framework](dev/testing.md) owns input preparation, queues, tiers and result retention. |
+| **M2 · 32-bit programs** | [32-bit user code](design/translation.md#32-bit-code), mixed-mode transfers, thread-local storage, syscalls and signals. The [boot interpreter](design/interpreter.md) covers firmware and CPU startup. | Debian i386 [builds CPython](dev/benchmarks.md#cpython-313-build-64-bit-and-i386-chroot). Kernels from Debian, Ubuntu, Fedora and Alpine have booted. |
+| **M3 · UEFI** | Stock OVMF, ACPI and SMBIOS tables, persistent variables, guest reset, graphical firmware and PS/2 input. | [Debian and Fedora](design/boot.md#what-boots) install from ISO and boot from disk. Windows PE and Windows Setup also boot. |

@@ -64,10 +64,12 @@ id = "target"
 path = "target.raw"
 ```
 
-natemu has no CD-ROM device, so the installer finds its media on the read-only disk; the two installers that were
-tested (Debian 13.7 netinst and Fedora 45 Server) work this way without changes. Choose the installer in the firmware's
-boot menu or let it start by default, run the installation (text or graphical), and let the installer reboot. When it
-does, natemu restarts the machine; remove the ISO disk from the file and start again, and the installed system boots.
+Debian 13.7 netinst and Fedora 45 Server can read the ISO from this virtio disk. For an installer that expects a
+CD-ROM, add `media = "cdrom"` to the ISO's `[[disk]]` section. This selects a [SATA CD-ROM](configuration.md#the-device-list-and-guest-names).
+
+Choose the installer in the firmware's boot menu or let it start by default. Run the installation and let the
+installer reboot. Once natemu restarts the machine, remove the ISO disk from the configuration and start again
+to boot the installed system.
 Two things to know:
 
 - Install to the target disk only. In Debian's installer, the boot loader goes to the first disk by default, which is
@@ -80,7 +82,8 @@ one they install from the ISO alone.
 An install takes minutes, not hours: on a rented M4 the offline Debian netinst install ran 154 s
 (case `fw-install-debian-natemu`, campaign tier). It is one observation from a campaign case, not a benchmark.
 
-## Not supported
+## Current limits
 
-Secure Boot firmware builds, and installing Windows (it reaches Setup but not a finished install). See
-[the design](../design/boot.md).
+Secure Boot firmware builds are unsupported. Windows Setup can read the installation media, and an installed
+Windows 10 guest has run desktop apps. A repeatable installation guide for Windows 10 and 11 is still open. See the
+[Windows milestone](../roadmap.md#windows-10-and-11-m4).

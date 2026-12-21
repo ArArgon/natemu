@@ -13,10 +13,10 @@ natemu is experimental. What works today:
   install from their ISO files. The kernels of Debian 10 to 12, Ubuntu 20.04 to 26.04, Fedora 45 and Alpine 3.24 have
   also booted.
 - **Programs:** 64-bit Linux programs, and 32-bit ones inside a 64-bit system.
-- **Devices:** disks (raw or qcow2 image files, read-only disks and ISOs), IPv4 networking with port forwarding, a
-  serial console, a random-number device, and a simple screen with keyboard and mouse that you watch in a window.
+- **Devices:** disks (raw or qcow2 image files), CD-ROMs, IPv4 networking with port forwarding, a serial console,
+  a random-number device, a resizable display, keyboard and mouse input, and stereo audio playback.
 
-Not yet supported: Windows, 32-bit operating systems, Secure Boot, IPv6, sound, USB, shared folders, 3D graphics
+Not yet supported: Windows, 32-bit operating systems, Secure Boot, IPv6, USB, shared folders, 3D graphics
 acceleration and AVX-512 instructions. Some old 32-bit programs that use extra-precise floating-point maths get
 slightly less precise results than on a PC ([floating point](docs/guide/floating-point.md)).
 
@@ -110,8 +110,13 @@ tools/natemu-setup vm iso NAME --iso /path/to/installer.iso [--disk-size 20G]
 tools/natemu-setup vm template [NAME]
 ```
 
-`natemu-run` automatically opens `natemu-viewer` when a VM has `[display]` enabled (`--no-viewer` keeps it headless;
-`natemu-run --list` lists your VMs).
+The Debian setup uses the terminal. ISO setup offers a basic display or a terminal and attaches the ISO as a
+read-only disk. Edit `vm.toml` to choose a [resizable display](docs/guide/configuration.md#a-display),
+[tablet](docs/guide/configuration.md#a-tablet), [sound](docs/guide/configuration.md#sound) or
+[SATA disks and CD-ROMs](docs/guide/configuration.md#the-device-list-and-guest-names).
+
+`natemu-run` opens `natemu-viewer` when the VM configuration enables a display and sets a control socket.
+Use `--no-viewer` to keep it headless and `natemu-run --list` to list your VMs.
 
 ## Where to go next
 
