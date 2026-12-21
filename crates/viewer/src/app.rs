@@ -4,7 +4,6 @@ use control::{Connection, describe_error};
 use picture::{Framebuffer, Header, Mode};
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
-use std::io::Write;
 use std::num::NonZeroU32;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
@@ -250,7 +249,7 @@ fn run(args: &Args) -> Result<Option<String>, String> {
 
 /// Stops and joins the `present-wake` reader thread when dropped or replaced.
 struct WakeGuard {
-    stop: UnixStream,
+    stop: Option<UnixStream>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -273,17 +272,31 @@ impl WakeGuard {
                 );
             })
             .ok()?;
-        Some(WakeGuard { stop, thread: Some(thread) })
+        Some(WakeGuard { stop: Some(stop), thread: Some(thread) })
+    }
+
+    fn is_alive(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
 }
 
 impl Drop for WakeGuard {
     fn drop(&mut self) {
-        let _ = self.stop.write(&[1]);
+        // Closing `stop` wakes `poll(POLLIN)` on `stop_rx` via `POLLHUP` without writing to a possibly closed peer.
+        drop(self.stop.take());
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
     }
+}
+
+/// Computes `(keep_guard, active_wake)` on a same-kind `display_changed` notification (no new `framebuffer` RPC).
+/// Keeps the wake subscription alive across transient `present -> disabled -> present` (e.g. driver TDR/reset) so
+/// re-enabling returns to zero-polling event-driven mode instead of degrading permanently to 60/20 Hz polling.
+fn same_kind_wake_transition(mode: Option<Mode>, kind: Option<Mode>, wake_alive: bool) -> (bool, bool) {
+    let keep_guard = kind.is_some_and(|k| k.present);
+    let active_wake = keep_guard && wake_alive && mode.is_some_and(|m| m.present);
+    (keep_guard, active_wake)
 }
 
 /// Blocks in `poll` on the host's `framebuffer {"wake": true}` descriptor (0% idle CPU), drains all coalesced wake
@@ -373,7 +386,7 @@ fn follow_display(
     let status = c.request("query_status", None).map_err(io)?;
     let mut pending = Some(ask_fb(&mut c, want_wake)?);
     let mut changed_while_pending = false;
-    let mut _wake_guard: Option<WakeGuard> = None;
+    let mut wake_guard: Option<WakeGuard> = None;
     while let Some(msg) = c.next().map_err(io)? {
         if msg.get("id").and_then(Value::as_u64) == Some(status) {
             let live = msg.pointer("/result/devices/tablet").and_then(Value::as_bool).unwrap_or(false);
@@ -400,12 +413,12 @@ fn follow_display(
                 p.mode = mode;
                 p.kind = mode;
                 drop(p);
-                _wake_guard = None;
+                wake_guard = None;
                 let has_wake = match (mode.is_some_and(|m| m.present), wake_fd) {
                     (true, Some(wfd)) => {
-                        wake_pending.store(false, Ordering::SeqCst);
-                        _wake_guard = WakeGuard::start(wfd, wake_pending.clone(), proxy.clone());
-                        _wake_guard.is_some()
+                        wake_pending.swap(false, Ordering::SeqCst);
+                        wake_guard = WakeGuard::start(wfd, wake_pending.clone(), proxy.clone());
+                        wake_guard.is_some()
                     }
                     _ => false,
                 };
@@ -445,14 +458,14 @@ fn follow_display(
                         p.kind = mode;
                     }
                     p.mode = mode;
+                    let kind = p.kind;
                     drop(p);
-                    let wake = if mode.is_some_and(|m| m.present) {
-                        None
-                    } else {
-                        _wake_guard = None;
-                        Some(false)
-                    };
-                    let _ = proxy.send_event(Note::Mode { mode, wake });
+                    let wake_alive = wake_guard.as_ref().is_some_and(WakeGuard::is_alive);
+                    let (keep_guard, active_wake) = same_kind_wake_transition(mode, kind, wake_alive);
+                    if !keep_guard {
+                        wake_guard = None;
+                    }
+                    let _ = proxy.send_event(Note::Mode { mode, wake: Some(active_wake) });
                 } else if mode.is_some() {
                     drop(p);
                     pending = Some(ask_fb(&mut c, want_wake)?);
@@ -1308,8 +1321,9 @@ impl App {
     /// ticks (`flush_seq` unchanged, window unchanged, not captured) only updates the native `NSCursor` and skips both
     /// `replaceRegion` and Metal presentation; on a picture flush uploads only the damaged rectangle and presents.
     fn redraw_present(&mut self) {
-        // Clear coalescing flag before reading `fb.seq()` so any publication arriving concurrently queues another wake.
-        self.wake_pending.store(false, Ordering::SeqCst);
+        // Clear coalescing flag with a read-modify-write before reading `fb.seq()` for a clean release/acquire edge
+        // with `watch_present_wake`'s `swap(true, SeqCst)`.
+        self.wake_pending.swap(false, Ordering::SeqCst);
         let Some(window) = self.window.as_ref() else { return };
         let size = window.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
@@ -1468,11 +1482,15 @@ impl ApplicationHandler<Note> for App {
             }
         }
         self.zoom = self.requested_zoom.unwrap_or_else(|| (window.scale_factor() * 100.0).round() as u32);
-        if self.requested_zoom.is_some() {
+        if let Some((mw, mh)) = self.shown {
+            let _ = window.request_inner_size(window_pixels((mw, mh), self.zoom));
+            self.sized = true;
+        } else if self.requested_zoom.is_some() {
             let _ = window.request_inner_size(window_pixels((FIRST_SIZE.0 as u32, FIRST_SIZE.1 as u32), self.zoom));
         }
         window.set_title(&self.title());
         self.focused = window.has_focus();
+        window.request_redraw();
         self.window = Some(window);
         if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
             let proxy = self.proxy.clone();
@@ -1512,7 +1530,7 @@ impl ApplicationHandler<Note> for App {
                 }
             }
             Note::Present => {
-                self.wake_pending.store(false, Ordering::SeqCst);
+                self.wake_pending.swap(false, Ordering::SeqCst);
                 if self.picture.lock().unwrap().mode.is_some_and(|m| m.present) {
                     self.redraw_present();
                 }
@@ -2050,6 +2068,7 @@ mod tests {
 
     #[test]
     fn present_wake_thread_coalesces_bursts_and_exits_on_eof() {
+        use std::io::Write;
         let (mut host_tx, viewer_rx) = UnixStream::pair().unwrap();
         let (stop_tx, stop_rx) = UnixStream::pair().unwrap();
         let pending = Arc::new(AtomicBool::new(false));
@@ -2074,7 +2093,7 @@ mod tests {
         assert!(wake_rx.recv_timeout(Duration::from_millis(40)).is_err(), "burst coalesced while pending");
 
         // Clearing `pending` (as redraw_present does) allows the next publication to wake immediately.
-        pending.store(false, Ordering::SeqCst);
+        pending.swap(false, Ordering::SeqCst);
         let t0 = Instant::now();
         host_tx.write_all(&[1]).unwrap();
         wake_rx.recv_timeout(Duration::from_millis(500)).expect("second wake");
@@ -2085,5 +2104,41 @@ mod tests {
         eof_rx.recv_timeout(Duration::from_millis(500)).expect("eof signaled");
         drop(stop_tx);
         t.join().unwrap();
+
+        // Dropping `stop_tx` (as `WakeGuard::drop` does) wakes `poll` via POLLHUP and exits without `on_eof`.
+        let (_host_tx2, viewer_rx2) = UnixStream::pair().unwrap();
+        let (stop_tx2, stop_rx2) = UnixStream::pair().unwrap();
+        let (eof_tx2, eof_rx2) = channel();
+        let t2 = std::thread::spawn(move || {
+            watch_present_wake(
+                OwnedFd::from(viewer_rx2),
+                stop_rx2,
+                Arc::new(AtomicBool::new(false)),
+                || true,
+                move || {
+                    let _ = eof_tx2.send(());
+                },
+            );
+        });
+        drop(stop_tx2);
+        t2.join().unwrap();
+        assert!(eof_rx2.try_recv().is_err(), "stopping via stop_tx close does not fire on_eof");
+    }
+
+    #[test]
+    fn same_kind_wake_survives_transient_present_disabled_present() {
+        let present = Mode { width: 1024, height: 768, stride: 15360, offset: 65536, big_endian: false, present: true };
+        let bochs = Mode { width: 1024, height: 768, stride: 4096, offset: 0, big_endian: false, present: false };
+        // Transient `present -> disabled`: keep wake guard alive while reporting wake inactive during blanking.
+        assert_eq!(same_kind_wake_transition(None, Some(present), true), (true, false));
+        // Re-enable `disabled -> present`: guard is still alive -> event-driven wake resumes immediately!
+        assert_eq!(same_kind_wake_transition(Some(present), Some(present), true), (true, true));
+        // Resize `present -> present`: stays active.
+        assert_eq!(same_kind_wake_transition(Some(present), Some(present), true), (true, true));
+        // If wake thread previously closed (EOF), do not report wake active.
+        assert_eq!(same_kind_wake_transition(Some(present), Some(present), false), (true, false));
+        // Bochs mode drops any wake guard and keeps wake off.
+        assert_eq!(same_kind_wake_transition(Some(bochs), Some(bochs), true), (false, false));
+        assert_eq!(same_kind_wake_transition(None, Some(bochs), true), (false, false));
     }
 }

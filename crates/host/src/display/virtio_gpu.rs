@@ -152,7 +152,9 @@ fn no_sigpipe(stream: &UnixStream) -> std::io::Result<()> {
 }
 
 fn peer_closed(stream: &UnixStream) -> bool {
-    let mut pfd = libc::pollfd { fd: stream.as_raw_fd(), events: 0, revents: 0 };
+    // On macOS (poll over kqueue), `events: 0` registers no kevent filter and always returns 0; `POLLIN` reports
+    // `POLLHUP` once the peer closes its end.
+    let mut pfd = libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     let n = unsafe { libc::poll(&mut pfd, 1, 0) };
     n > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
 }
@@ -1481,5 +1483,22 @@ mod tests {
         drop(rx);
         p.publish_cursor(Cursor { visible: false, x: 0, y: 0, hot_x: 0, hot_y: 0 }, None);
         assert!(lock(&p.writer).wakers.is_empty());
+
+        // Regression test: >MAX_WAKERS subscribe-and-drop cycles with NO intervening publish must prune dead wakers via
+        // `peer_closed()` without evicting an earlier live subscriber.
+        let live_fd = p.subscribe().unwrap();
+        let mut live_rx = UnixStream::from(live_fd);
+        live_rx.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        for _ in 0..(MAX_WAKERS + 8) {
+            let transient = p.subscribe().unwrap();
+            drop(transient);
+        }
+        // Only the live subscriber (plus at most the last closed one before the next subscribe/publish) remains;
+        // triggering one more subscribe prunes that last closed one too.
+        let live2_fd = p.subscribe().unwrap();
+        assert_eq!(lock(&p.writer).wakers.len(), 2, "closed subscribers pruned before capping");
+        p.publish_flush(128, 128, false, Rect { x: 0, y: 0, w: 8, h: 8 }, Instant::now());
+        assert_eq!(live_rx.read(&mut buf).unwrap(), 1, "earlier live subscriber still receives wake");
+        drop(live2_fd);
     }
 }

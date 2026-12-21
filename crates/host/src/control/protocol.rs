@@ -444,7 +444,7 @@ mod tests {
         for (m, call) in [("power_button", Call::PowerButton), ("quit", Call::Quit), ("query_status", Call::QueryStatus)] {
             assert_eq!(request(&format!(r#"{{"jsonrpc":"2.0","id":2,"method":"{m}"}}"#)).unwrap().call, call);
         }
-        // The display's methods: snapshot's format defaults to png and is the only one; framebuffer takes nothing.
+        // The display's methods: snapshot's format defaults to png and is the only one; framebuffer takes optional `{"wake": bool}`.
         let png = Call::Snapshot(Snapshot { format: SnapshotFormat::Png });
         for params in ["", r#","params":{}"#, r#","params":[]"#, r#","params":{"format":"png"}"#] {
             let line = format!(r#"{{"jsonrpc":"2.0","id":4,"method":"snapshot"{params}}}"#);
