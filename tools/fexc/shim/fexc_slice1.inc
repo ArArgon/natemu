@@ -1103,12 +1103,15 @@ inline bool Cut(const Frontend::Decoder::DecodedBlockStatus status, bool last, b
       if (x.map == 1 && x.pp <= 1 && vop == 0x2F) fexc_fp_signal.insert(rip);
       if (x.map == 1 && (x.pp == 0 || x.pp == 2) && (vop == 0x52 || vop == 0x53)) fexc_fp_quiet.insert(rip);
       if (x.map == 3 && vop >= 0x08 && vop <= 0x0B && !(b[d.InstSize - 1] & 8)) fexc_round_inexact.insert(rip);
+      if (x.map == 1 && x.pp == 0 && vop == 0xAE && ((d.ModRM >> 3) & 7) == 2) fexc_ldmxcsr_length[rip] = uint8_t(d.InstSize);
     }
     if (v.simd) {   // I5a: the MXCSR flags FEX's lowering would get wrong (fexc_hook.h)
       const uint8_t* b = fexc_guest_bytes(d.PC, d.InstSize);
       if (d.FexcMap == FEXC_MAP_TWO || d.FexcMap == FEXC_MAP_TWO_66) { if (op == 0x2F) fexc_fp_signal.insert(rip); }
       if ((d.FexcMap == FEXC_MAP_TWO || d.FexcMap == FEXC_MAP_TWO_F3) && (op == 0x52 || op == 0x53)) fexc_fp_quiet.insert(rip);
       if (d.FexcMap == FEXC_MAP_0F3A && op >= 0x08 && op <= 0x0B && !(b[d.InstSize - 1] & 8)) fexc_round_inexact.insert(rip);
+      if (d.FexcMap >= FEXC_MAP_TWO && d.FexcMap <= FEXC_MAP_TWO_66 && op == 0xAE && ((d.ModRM >> 3) & 7) == 2)
+        fexc_ldmxcsr_length[rip] = uint8_t(d.InstSize);
     }
     // (M2: a 32-bit target wraps at 4 GiB, FEX's own truncation, so it is never refused here.)
     if (!rel || fexc_bits32 || uint64_t(int64_t(target << 16) >> 16) == target) return false;

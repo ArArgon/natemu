@@ -358,7 +358,12 @@ class Slice1Cutting(unittest.TestCase):
             with self.subTest(hexs):
                 d, _ = run(hexs + '90')
                 self.assertEqual(d['guest']['instructions_translated'], 2, hexs)
-                self.assertIn('ldmxcsr', [s['kind'] for s in d['sites']], hexs)
+                sites = [s for s in d['sites'] if s['kind'] == 'ldmxcsr']
+                self.assertEqual(len(sites), 1, hexs)
+                st = sites[0]
+                self.assertEqual(st['width'], len(bytes.fromhex(hexs)), hexs)
+                self.assertTrue(1 <= st['base_reg'] < 31 and st['base_reg'] != 28, (hexs, st))
+                self.assertTrue(st['imm'] > 0 and st['imm'] % 4 == 0, (hexs, st))
                 g = run(hexs + '90', RIP, '--avx-gated' if hexs[0] == 'c' else '--sse-gated')[0]
                 self.assertEqual(g['guest']['end']['reason'], 'system_instruction', hexs)
                 st = run(hexs + '90', RIP, '--max-insts', '1')[0]

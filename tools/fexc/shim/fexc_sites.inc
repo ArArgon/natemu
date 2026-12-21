@@ -418,19 +418,27 @@ DEF_OP(FexcFldcw) {
 }
 DEF_OP(FexcLdmxcsr) {
   const auto New = GetReg(IROp->C<IR::IROp_FexcLdmxcsr>()->MXCSR);
+  const auto it = fexc_ldmxcsr_length.find(FexcGuestBase(Entry) + FexcGuest);
+  if (it == fexc_ldmxcsr_length.end()) ERROR_AND_DIE_FMT("fexc slice1: ldmxcsr outside an ldmxcsr instruction");
+  auto* Label = FexcStub(FEXC_SITE_LDMXCSR, false);
+  const size_t Index = fexc_sites.size() - 1;
+  fexc_sites[Index].base_reg = uint8_t(New.Idx());
+  fexc_sites[Index].width = it->second;
   if (FexcX87TrapFlags()) {
     ldr(TMP1.W(), STATE, offsetof(FEXCore::Core::CPUState, mxcsr));
     eor(ARMEmitter::Size::i32Bit, TMP1, TMP1, New);
-    cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, FexcStub(FEXC_SITE_LDMXCSR, false));
+    cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, Label);
+    fexc_sites[Index].imm = int32_t(GetCursorAddress<uint8_t*>() - CodeData.BlockBegin);
     return;
   }
   ldr(TMP1.W(), STATE, offsetof(FEXCore::Core::CPUState, mxcsr));
   eor(ARMEmitter::Size::i32Bit, TMP1, TMP1, New);
   and_(ARMEmitter::Size::i32Bit, TMP1, TMP1, ~uint32_t(0x3f));
-  cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, FexcStub(FEXC_SITE_LDMXCSR, false));
+  cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, Label);
   msr(ARMEmitter::SystemRegister::FPSR, ARMEmitter::XReg::zr);
   strb(ARMEmitter::WReg::zr, STATE, FEXC_SIMD_FLAGS);
   str(New.W(), STATE, offsetof(FEXCore::Core::CPUState, mxcsr));
+  fexc_sites[Index].imm = int32_t(GetCursorAddress<uint8_t*>() - CodeData.BlockBegin);
 }
 DEF_OP(FexcCr8Write) {
   const auto Val = GetReg(IROp->C<IR::IROp_FexcCr8Write>()->Val);

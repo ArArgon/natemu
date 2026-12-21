@@ -159,7 +159,8 @@ CASES = {'xsmc-storm': ('direct', 'in-page', 'checked', 'guarded', 'computed', '
          'herd': ('base',), 'link-peer': ('base',), 'link-fast': ('base', 'pic'), 'link-moved': ('base',), 'stop-at-fast': ('sys-cpuid', 'nop-cpuid', 'miss-ind', 'guard-miss'), 'spec-mix': ('base',), 'bp-adopt': ('base',),
          'guard-xkill': ('base', 'user', 'wrap', 'pic', 'far', 'far-pic', 'far-global'), 'xas-link': ('base', 'user'), 'gtlb': ('base', 'large'), 'spin-link': ('base',),
          'l1-direct': ('base', 'off', 'rate'), 'sys-drop': ('base',), 'cr3-list': ('base',), 'alias-chain': ('base',),
-         'global-dirty': ('base',), 'frame-sys': ('base', 'barriers')}
+         'global-dirty': ('base',), 'frame-sys': ('base', 'barriers'),
+         'ldmxcsr-fast': ('base', 'no-afp', 'accurate', 'trap32', 'watch')}
 
 
 def gate(addr, dpl=0):
@@ -1282,6 +1283,333 @@ def frame_sys(n, variant, mutate):
                  metrics=[('unified', 'link_trips'), ('unified', 'link_none.moved'), ('unified', 'sys_current_misses')])]
 
 
+def ldmxcsr_fast(n, variant, mutate):
+    """Resident inline (V)LDMXCSR fast path: verifies immediate FP control/rounding/DAZ/FTZ changes, sticky flag
+    discard, context-change paths (#XM unmask, no-AFP DAZ/FTZ, accurate mode, 32-bit --fp-trap-flags), reserved-bit
+    #GP(0) at exact RIP, block-entry RFLAGS.RF clearing/preservation, and [m32] data watchpoints, all with steps == 0
+    (except the intentional watchpoint step)."""
+    d = VALS(0)
+    M = 200
+    EXT = 0x199000
+    l = lab('lm')
+
+    # Data slots in VALS(0) (user-accessible identity 2 MiB page).
+    MX_DEF   = d + 0x00   # 0x1f80 (RN, all masked, no DAZ/FTZ)
+    MX_FTZ   = d + 0x04   # 0x9fc0 (FTZ | DAZ | RN, all masked)
+    MX_UP    = d + 0x08   # 0x5f80 (RC=+inf, all masked, no DAZ/FTZ)
+    MX_ZM    = d + 0x0c   # 0x1d80 (unmask ZE: bit 9 clear)
+    MX_BAD1  = d + 0x10   # 0x0001_1f80 (reserved bit 16 set -> #GP(0))
+    MX_BAD2  = d + 0x14   # 0x8000_1f80 (reserved bit 31 set -> #GP(0))
+    MX_TMP   = d + 0x18   # STMXCSR scratch
+    F_ONE    = d + 0x20   # 1.0f  (0x3f80_0000)
+    F_ZERO   = d + 0x24   # 0.0f  (0x0000_0000)
+    F_DEN    = d + 0x28   # 1.4e-45f denormal (0x0000_0001)
+    F_MINN   = d + 0x2c   # 2^-126 min normal (0x0080_0000)
+    F_HALF   = d + 0x30   # 0.5f  (0x3f00_0000)
+    F_EPS    = d + 0x34   # 2^-24 (0x3380_0000): 1.0f + 2^-24 = 0x3f800000 (RN) / 0x3f800001 (+inf)
+    MX_WPOK  = d + 0x38   # 0x9fc0 (4-byte aligned watchpoint target)
+    MX_WPBAD = d + 0x3c   # 0x0001_1f80 (4-byte aligned watchpoint target, reserved bit)
+
+    F_GP     = d + 0x80
+    F_XM     = d + 0x88
+    F_DB     = d + 0x90
+    GP_ERR   = d + 0x98
+    GP_RIP   = d + 0xa0
+    GP_RFL   = d + 0xa8
+    XM_RIP   = d + 0xb0
+    DB_RIP   = d + 0xb8
+    DB_DR6   = d + 0xc0
+    FAIL_MSK = d + 0xc8
+    FAIL_CNT = d + 0xd0
+    ITER_CNT = d + 0xd8
+
+    init_words = [
+        0x1f80, 0x9fc0, 0x5f80, 0x1d80, 0x00011f80, 0x80001f80, 0, 0,
+        0x3f800000, 0x00000000, 0x00000001, 0x00800000, 0x3f000000, 0x33800000, 0x9fc0, 0x00011f80,
+    ]
+    mem = [(d, b''.join(w.to_bytes(4, 'little') for w in init_words) + bytes(0xc0))]
+
+    _fail_bit = [0]
+    def chk(cond_ok):
+        bit = _fail_bit[0]
+        _fail_bit[0] += 1
+        t = lab('ck')
+        return f'    {cond_ok} {t}\n    bts qword [{FAIL_MSK:#x}], {bit}\n    inc qword [{FAIL_CNT:#x}]\n{t}:\n'
+
+    def chk32(cond_ok):
+        bit = _fail_bit[0]
+        _fail_bit[0] += 1
+        t = lab('ck')
+        return f'    {cond_ok} {t}\n    or dword [{FAIL_MSK:#x}], {1 << bit:#x}\n    inc dword [{FAIL_CNT:#x}]\n{t}:\n'
+
+    def skip64(insn):
+        t = lab('sk')
+        return f'    mov r11d, {t}_end - {t}_at\n{t}_at:\n{insn}\n{t}_end:\n    xor r11d, r11d\n', f'{t}_at'
+
+    # Shared exception handlers at EXT:
+    # +0x000: #GP(13)  +0x080: #XM(19)  +0x100: #DB(1)
+    ext_src = f"""org {EXT:#x}
+    times 0x000 - ($ - $$) int3
+    push rax
+    mov rax, [rsp + 8]
+    mov [{GP_ERR:#x}], rax
+    mov rax, [rsp + 16]
+    mov [{GP_RIP:#x}], rax
+    mov rax, [rsp + 32]
+    mov [{GP_RFL:#x}], rax
+    and qword [rsp + 32], ~0x10000
+    inc qword [{F_GP:#x}]
+    test r11, r11
+    jnz .gp64
+    test rbx, rbx
+    jz .gp_hang
+    add [rsp + 16], rbx
+    xor ebx, ebx
+    jmp .gp_ret
+.gp64:
+    add [rsp + 16], r11
+    xor r11d, r11d
+.gp_ret:
+    pop rax
+    add rsp, 8
+    iretq
+.gp_hang:
+    int3
+    times 0x080 - ($ - $$) int3
+    push rax
+    mov rax, [rsp + 8]
+    mov [{XM_RIP:#x}], rax
+    inc qword [{F_XM:#x}]
+    add [rsp + 8], r11
+    xor r11d, r11d
+    pop rax
+    iretq
+    times 0x100 - ($ - $$) int3
+    push rax
+    mov rax, [rsp + 8]
+    mov [{DB_RIP:#x}], rax
+    mov rax, dr6
+    mov [{DB_DR6:#x}], rax
+    xor eax, eax
+    mov dr6, rax
+    or qword [rsp + 24], 0x10000
+    inc qword [{F_DB:#x}]
+    pop rax
+    iretq
+"""
+    funcs = [(EXT, P.asm(ext_src))]
+    off = EXT - CODE(0)
+    gates = {13: off + 0x000, 19: off + 0x080, 1: off + 0x100}
+
+    sse_enable = (
+        '    mov rax, cr0\n    and rax, ~0xc\n    mov cr0, rax\n'
+        '    mov rax, cr4\n    or rax, 0x40600\n    mov cr4, rax\n'
+        '    xor ecx, ecx\n    xgetbv\n    or eax, 7\n    xor ecx, ecx\n    xsetbv\n'
+        '    xor r11d, r11d\n    xor ebx, ebx\n'
+    )
+
+    if variant == 'trap32':
+        umem, usetup = user_mode(0)
+        mem += umem
+        u_src = (
+            f'org {UCODE(0):#x}\nbits 32\n'
+            f'    mov ecx, {M}\n'
+            f'{l}_u32:\n'
+            # 1. Sticky flag raised via trap, cleared via inline LDMXCSR, then raised again (proves trap re-armed).
+            f'    ldmxcsr [{MX_DEF:#x}]\n'
+            f'    movss xmm0, [{F_ONE:#x}]\n    divss xmm0, [{F_ZERO:#x}]\n'
+            f'    stmxcsr [{MX_TMP:#x}]\n    cmp dword [{MX_TMP:#x}], 0x1f84\n' + chk32('je')
+            + f'    ldmxcsr [{MX_DEF:#x}]\n'
+            f'    stmxcsr [{MX_TMP:#x}]\n    cmp dword [{MX_TMP:#x}], 0x1f80\n' + chk32('je')
+            + f'    movss xmm0, [{F_ONE:#x}]\n    divss xmm0, [{F_ZERO:#x}]\n'
+            f'    stmxcsr [{MX_TMP:#x}]\n    cmp dword [{MX_TMP:#x}], 0x1f84\n' + chk32('je')
+            # 2. Control change (RC=+inf) inside trap_flags_mode: discards ZE, changes rounding immediately, still traps PE/ZE.
+            + f'    ldmxcsr [{MX_UP:#x}]\n'
+            f'    stmxcsr [{MX_TMP:#x}]\n    cmp dword [{MX_TMP:#x}], 0x5f80\n' + chk32('je')
+            + f'    movss xmm0, [{F_ONE:#x}]\n    addss xmm0, [{F_EPS:#x}]\n    movd eax, xmm0\n'
+            f'    cmp eax, {0x3f800000 if mutate else 0x3f800001:#x}\n' + chk32('je')
+            + f'    movss xmm0, [{F_ONE:#x}]\n    divss xmm0, [{F_ZERO:#x}]\n'
+            f'    stmxcsr [{MX_TMP:#x}]\n    cmp dword [{MX_TMP:#x}], 0x5fa4\n' + chk32('je')
+            # 3. DAZ+FTZ exit from trap_flags_mode (context + trap-mode change), then re-entry into trap_flags_mode.
+            + f'    ldmxcsr [{MX_FTZ:#x}]\n'
+            f'    stmxcsr [{MX_TMP:#x}]\n    cmp dword [{MX_TMP:#x}], 0x9fc0\n' + chk32('je')
+            + f'    movss xmm0, [{F_DEN:#x}]\n    addss xmm0, [{F_ZERO:#x}]\n    movd eax, xmm0\n'
+            f'    test eax, eax\n' + chk32('jz')
+            + f'    ldmxcsr [{MX_DEF:#x}]\n'
+            f'    stmxcsr [{MX_TMP:#x}]\n    cmp dword [{MX_TMP:#x}], 0x1f80\n' + chk32('je')
+            + f'    movss xmm0, [{F_DEN:#x}]\n    addss xmm0, [{F_ZERO:#x}]\n    movd eax, xmm0\n'
+            f'    cmp eax, 1\n' + chk32('je')
+            + f'    movss xmm0, [{F_ONE:#x}]\n    addss xmm0, [{F_EPS:#x}]\n    movd eax, xmm0\n'
+            f'    cmp eax, 0x3f800000\n' + chk32('je')
+            + f'    inc dword [{ITER_CNT:#x}]\n    dec ecx\n    jnz {l}_u32\n'
+            # 4. Reserved-bit #GP(0) in 32-bit mode leaves MXCSR (0x1fa0 with PE from addss) unchanged.
+            + f'    mov ebx, {l}_gp32_end - {l}_gp32\n'
+            f'{l}_gp32:\n    ldmxcsr [{MX_BAD1:#x}]\n{l}_gp32_end:\n    xor ebx, ebx\n'
+            f'    cmp dword [{F_GP:#x}], 1\n' + chk32('je')
+            + f'    cmp dword [{GP_ERR:#x}], 0\n' + chk32('je')
+            + f'    cmp dword [{GP_RIP:#x}], {l}_gp32\n' + chk32('je')
+            + f'    stmxcsr [{MX_TMP:#x}]\n    cmp dword [{MX_TMP:#x}], 0x1fa0\n' + chk32('je')
+            + '    int 0x80\n'
+        )
+        funcs.append((UCODE(0), P.asm(u_src)))
+        body = (
+            sse_enable + usetup
+            + '    mov eax, 0x1b\n    mov ds, eax\n    mov es, eax\n    xor eax, eax\n    mov fs, eax\n    mov gs, eax\n'
+            + to_user(0, f'{UCODE(0):#x}', cs=0x2b, rflags=0x3202)
+        )
+        tail = f'    mov r8, [{ITER_CNT:#x}]\n    mov r9, [{FAIL_CNT:#x}]\n    mov r15, [{FAIL_MSK:#x}]\n'
+        sets = {'debug.translation.hide_features': ['afp']}
+        counters = [
+            ('stats', 'steps', '<=', 0, 'default-block'),
+            ('k1', 'uncached.steps', '<=', 0, 'default-block'),
+        ]
+    elif variant == 'watch':
+        sk_bad, bad_lbl = skip64(f'    ldmxcsr [{MX_WPBAD:#x}]')
+        def iret_rf(target_lbl):
+            return (
+                '    push 0x10\n    mov rax, rsp\n    add rax, 8\n    push rax\n'
+                f'    push 0x10002\n    push 0x08\n    lea rax, [rel {target_lbl}]\n    push rax\n    iretq\n'
+            )
+        body = (
+            sse_enable
+            + f'    ldmxcsr [{MX_DEF:#x}]\n'
+            # 1. Valid watched [m32]: #DB fires after LDMXCSR with DR6.B0=1 and MXCSR updated to 0x9fc0.
+            + f'    xor eax, eax\n    mov dr6, rax\n'
+            f'    mov rax, {MX_WPOK:#x}\n    mov dr0, rax\n'
+            f'    mov eax, 0x000f0401\n    mov dr7, rax\n'
+            f'    ldmxcsr [{MX_WPOK:#x}]\n{l}_after_wp:\n'
+            f'    xor eax, eax\n    mov dr7, rax\n'
+            f'    cmp qword [{F_DB:#x}], {2 if mutate else 1}\n' + chk('je')
+            + f'    test qword [{DB_DR6:#x}], 1\n' + chk('jnz')
+            + f'    lea rax, [rel {l}_after_wp]\n    cmp [{DB_RIP:#x}], rax\n' + chk('je')
+            + f'    stmxcsr [{MX_TMP:#x}]\n    cmp dword [{MX_TMP:#x}], 0x9fc0\n' + chk('je')
+            # 2. Reserved-bit watched [m32]: #GP(0) fires at LDMXCSR, #DB MUST NOT fire.
+            + f'    xor eax, eax\n    mov dr6, rax\n    mov qword [{DB_DR6:#x}], 0\n'
+            f'    mov rax, {MX_WPBAD:#x}\n    mov dr0, rax\n'
+            f'    mov eax, 0x000f0401\n    mov dr7, rax\n'
+            + sk_bad
+            + f'    xor eax, eax\n    mov dr7, rax\n'
+            f'    cmp qword [{F_GP:#x}], 1\n' + chk('je')
+            + f'    cmp qword [{GP_ERR:#x}], 0\n' + chk('je')
+            + f'    lea rax, [rel {bad_lbl}]\n    cmp [{GP_RIP:#x}], rax\n' + chk('je')
+            + f'    cmp qword [{F_DB:#x}], 1\n' + chk('je')
+            + f'    mov rax, dr6\n    test eax, 1\n' + chk('jz')
+            + f'    stmxcsr [{MX_TMP:#x}]\n    cmp dword [{MX_TMP:#x}], 0x9fc0\n' + chk('je')
+            # 3a. Block-entry RFLAGS.RF=1 cleared by same-context inline LDMXCSR -> DR0 exec bp fires on next insn.
+            + f'    ldmxcsr [{MX_DEF:#x}]\n'
+            f'    xor eax, eax\n    mov dr6, rax\n'
+            f'    lea rax, [rel {l}_rf1_next]\n    mov dr0, rax\n'
+            f'    mov eax, 0x401\n    mov dr7, rax\n'
+            + iret_rf(f'{l}_rf1_start')
+            + f'{l}_rf1_start:\n    ldmxcsr [{MX_UP:#x}]\n{l}_rf1_next:\n    nop\n'
+            f'    xor eax, eax\n    mov dr7, rax\n'
+            f'    cmp qword [{F_DB:#x}], 2\n' + chk('je')
+            + f'    lea rax, [rel {l}_rf1_next]\n    cmp [{DB_RIP:#x}], rax\n' + chk('je')
+            + f'    stmxcsr [{MX_TMP:#x}]\n    cmp dword [{MX_TMP:#x}], 0x5f80\n' + chk('je')
+            # 3b. Block-entry RFLAGS.RF=1 suppresses DR0 exec bp on the entry LDMXCSR itself.
+            + f'    xor eax, eax\n    mov dr6, rax\n'
+            f'    lea rax, [rel {l}_rf2_start]\n    mov dr0, rax\n'
+            f'    mov eax, 0x401\n    mov dr7, rax\n'
+            + iret_rf(f'{l}_rf2_start')
+            + f'{l}_rf2_start:\n    ldmxcsr [{MX_DEF:#x}]\n    nop\n'
+            f'    xor eax, eax\n    mov dr7, rax\n'
+            f'    cmp qword [{F_DB:#x}], 2\n' + chk('je')
+            + f'    stmxcsr [{MX_TMP:#x}]\n    cmp dword [{MX_TMP:#x}], 0x1f80\n' + chk('je')
+            # 3c. Block-entry RFLAGS.RF=1 cleared by context-changing inline LDMXCSR -> DR0 exec bp fires on next insn.
+            + f'    xor eax, eax\n    mov dr6, rax\n'
+            f'    lea rax, [rel {l}_rf3_next]\n    mov dr0, rax\n'
+            f'    mov eax, 0x401\n    mov dr7, rax\n'
+            + iret_rf(f'{l}_rf3_start')
+            + f'{l}_rf3_start:\n    ldmxcsr [{MX_ZM:#x}]\n{l}_rf3_next:\n    nop\n'
+            f'    xor eax, eax\n    mov dr7, rax\n'
+            f'    cmp qword [{F_DB:#x}], 3\n' + chk('je')
+            + f'    lea rax, [rel {l}_rf3_next]\n    cmp [{DB_RIP:#x}], rax\n' + chk('je')
+            + f'    stmxcsr [{MX_TMP:#x}]\n    cmp dword [{MX_TMP:#x}], 0x1d80\n' + chk('je')
+            + f'    ldmxcsr [{MX_DEF:#x}]\n'
+            f'    mov qword [{ITER_CNT:#x}], {M}\n'
+        )
+        tail = f'    mov r8, [{ITER_CNT:#x}]\n    mov r9, [{FAIL_CNT:#x}]\n    mov r15, [{FAIL_MSK:#x}]\n'
+        sets = {}
+        counters = []
+    else:
+        sk_xm, xm_lbl = skip64(f'    divss xmm0, [{F_ZERO:#x}]')
+        sk_gp1, gp1_lbl = skip64(f'    ldmxcsr [{MX_BAD1:#x}]')
+        sk_gp2, gp2_lbl = skip64(f'    vldmxcsr [{MX_BAD2:#x}]')
+        body = (
+            sse_enable
+            # 1. Tight loop toggling 0x1f80 <-> 0x9fc0 <-> 0x5f80 via LDMXCSR and VLDMXCSR.
+            + f'    mov r12d, {M}\n{l}_loop:\n'
+            # Raise sticky ZE before LDMXCSR 0x9fc0.
+            + f'    movss xmm0, [{F_ONE:#x}]\n    divss xmm0, [{F_ZERO:#x}]\n'
+            f'    ldmxcsr [{MX_FTZ:#x}]\n'
+            f'    stmxcsr [{MX_TMP:#x}]\n    cmp dword [{MX_TMP:#x}], 0x9fc0\n' + chk('je')
+            + f'    movss xmm0, [{F_DEN:#x}]\n    addss xmm0, [{F_ZERO:#x}]\n    movd eax, xmm0\n'
+            f'    cmp eax, {1 if mutate else 0}\n' + chk('je')
+            + f'    movss xmm0, [{F_MINN:#x}]\n    mulss xmm0, [{F_HALF:#x}]\n    movd eax, xmm0\n'
+            f'    test eax, eax\n' + chk('jz')
+            # Raise sticky ZE before VLDMXCSR 0x5f80 (+inf).
+            + f'    movss xmm0, [{F_ONE:#x}]\n    divss xmm0, [{F_ZERO:#x}]\n'
+            f'    vldmxcsr [{MX_UP:#x}]\n'
+            f'    stmxcsr [{MX_TMP:#x}]\n    cmp dword [{MX_TMP:#x}], 0x5f80\n' + chk('je')
+            + f'    movss xmm0, [{F_ONE:#x}]\n    addss xmm0, [{F_EPS:#x}]\n    movd eax, xmm0\n'
+            f'    cmp eax, 0x3f800001\n' + chk('je')
+            + f'    movss xmm0, [{F_DEN:#x}]\n    addss xmm0, [{F_ZERO:#x}]\n    movd eax, xmm0\n'
+            f'    cmp eax, 1\n' + chk('je')
+            # Raise sticky ZE before LDMXCSR 0x1f80 (RN, no DAZ/FTZ).
+            + f'    movss xmm0, [{F_ONE:#x}]\n    divss xmm0, [{F_ZERO:#x}]\n'
+            f'    ldmxcsr [{MX_DEF:#x}]\n'
+            f'    stmxcsr [{MX_TMP:#x}]\n    cmp dword [{MX_TMP:#x}], 0x1f80\n' + chk('je')
+            + f'    movss xmm0, [{F_ONE:#x}]\n    addss xmm0, [{F_EPS:#x}]\n    movd eax, xmm0\n'
+            f'    cmp eax, 0x3f800000\n' + chk('je')
+            + f'    movss xmm0, [{F_DEN:#x}]\n    addss xmm0, [{F_ZERO:#x}]\n    movd eax, xmm0\n'
+            f'    cmp eax, 1\n' + chk('je')
+            + f'    inc qword [{ITER_CNT:#x}]\n    dec r12d\n    jnz {l}_loop\n'
+            # 2. Context-change path: unmask ZE (#XM), take #XM, re-mask ZE via VLDMXCSR.
+            + f'    ldmxcsr [{MX_ZM:#x}]\n'
+            f'    movss xmm0, [{F_ONE:#x}]\n' + sk_xm
+            + f'    cmp qword [{F_XM:#x}], 1\n' + chk('je')
+            + f'    lea rax, [rel {xm_lbl}]\n    cmp [{XM_RIP:#x}], rax\n' + chk('je')
+            + f'    stmxcsr [{MX_TMP:#x}]\n    cmp dword [{MX_TMP:#x}], 0x1d84\n' + chk('je')
+            + f'    vldmxcsr [{MX_DEF:#x}]\n'
+            f'    movss xmm0, [{F_ONE:#x}]\n    divss xmm0, [{F_ZERO:#x}]\n'
+            f'    cmp qword [{F_XM:#x}], 1\n' + chk('je')
+            + f'    stmxcsr [{MX_TMP:#x}]\n    cmp dword [{MX_TMP:#x}], 0x1f84\n' + chk('je')
+            + f'    ldmxcsr [{MX_DEF:#x}]\n'
+            # 3. Reserved-bit #GP(0) at exact RIP for both LDMXCSR and VLDMXCSR.
+            + sk_gp1
+            + f'    cmp qword [{F_GP:#x}], 1\n' + chk('je')
+            + f'    cmp qword [{GP_ERR:#x}], 0\n' + chk('je')
+            + f'    lea rax, [rel {gp1_lbl}]\n    cmp [{GP_RIP:#x}], rax\n' + chk('je')
+            + f'    stmxcsr [{MX_TMP:#x}]\n    cmp dword [{MX_TMP:#x}], 0x1f80\n' + chk('je')
+            + sk_gp2
+            + f'    cmp qword [{F_GP:#x}], 2\n' + chk('je')
+            + f'    cmp qword [{GP_ERR:#x}], 0\n' + chk('je')
+            + f'    lea rax, [rel {gp2_lbl}]\n    cmp [{GP_RIP:#x}], rax\n' + chk('je')
+            + f'    stmxcsr [{MX_TMP:#x}]\n    cmp dword [{MX_TMP:#x}], 0x1f80\n' + chk('je')
+        )
+        tail = f'    mov r8, [{ITER_CNT:#x}]\n    mov r9, [{FAIL_CNT:#x}]\n    mov r15, [{FAIL_MSK:#x}]\n'
+        sets = {}
+        if variant == 'no-afp':
+            sets['debug.translation.hide_features'] = ['afp']
+        elif variant == 'accurate':
+            sets['debug.translation.hide_features'] = ['afp']
+            sets['engine.fp'] = 'accurate'
+        counters = [
+            ('stats', 'steps', '<=', 0, 'default-block'),
+            ('k1', 'uncached.steps', '<=', 0, 'default-block'),
+        ]
+
+    def judge(g):
+        x = g[0]
+        if x['r8'] != M or x['r9'] != 0:
+            return [f"cpu0 ({variant}): iters {x['r8']} (want {M}), fails {x['r9']}, fail_mask {x['r15']:#x}"]
+        return []
+
+    return [dict(tag=variant, bodies=[body], tails=[tail], funcs=funcs, memory=mem,
+                 sets=sets, shape=True, gates=gates, judge=judge, counters=counters,
+                 metrics=[('stats', 'steps'), ('k1', 'uncached.steps')])]
+
+
 def spin_link(n, variant, mutate):
     M = 200000
     F = LP + 0x800
@@ -1722,7 +2050,7 @@ def stop_at_fast(n, variant, mutate):
 
 
 BUILD = {'alias-chain': alias_chain, 'cr3-list': cr3_list, 'sys-drop': sys_drop, 'l1-direct': l1_direct, 'spin-link': spin_link, 'gtlb': gtlb, 'xsmc-storm': storm, 'herd': herd, 'link-peer': link_peer, 'link-fast': link_fast, 'link-moved': link_moved, 'stop-at-fast': stop_at_fast, 'spec-mix': spec_mix, 'bp-adopt': bp_adopt,
-         'guard-xkill': guard_xkill, 'xas-link': xas_link, 'global-dirty': global_dirty, 'frame-sys': frame_sys}
+         'guard-xkill': guard_xkill, 'xas-link': xas_link, 'global-dirty': global_dirty, 'frame-sys': frame_sys, 'ldmxcsr-fast': ldmxcsr_fast}
 
 
 # ---- Running and judging ------------------------------------------------------------------------------------------

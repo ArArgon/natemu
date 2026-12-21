@@ -77,7 +77,7 @@ enum FexcSiteKind : uint8_t {
                                             // offset, where the resident resumes with the base in x1
   FEXC_SITE_FLDCW = 21,                     // slice1 stub (M2 task 4): an inline FLDCW's control word has other exception masks than the one
                                             // in the guest state: the resident runs the instruction (it steps it alone; in a step unit FLDCW is cut)
-  FEXC_SITE_LDMXCSR = 26,                   // slice1 stub: inline (V)LDMXCSR control/mask-change or reserved-bit fallback (brk #15)
+  FEXC_SITE_LDMXCSR = 26,                   // slice1 stub: inline (V)LDMXCSR control/mask-change or reserved-bit fallback (brk #15): base_reg = value register, width = guest instruction length, imm = continuation native offset
   FEXC_SITE_CR8 = 27,                       // slice1 stub: inline MOV CR8, r64 fallback (>= 16 or lowering TPR with IRR pending; brk #16)
   FEXC_SITE_MASKMOV = 28,                   // slice1 stub: inline VMASKMOV/VPMASKMOV store page-cross/watchpoint fallback (brk #17)
   FEXC_SITE_AVXHIGHMAP = 29,                // slice1, no access and no stub: deferred YMM upper-128-bit state at fault points (insn_native_offset | 2)
@@ -505,6 +505,7 @@ constexpr uint32_t FEXC_DE_PENDING = 0x3f0 + 35;
 // and each x87 instruction's length (the resident resumes after one whose unmasked exception left its operands unaltered).
 inline FexcSetT<uint64_t> fexc_x87_waiting, fexc_x87_store, fexc_x87_m32;   // fexc_x87_m32: x87 instructions with an m32 convert (AFP hosts' DE fix-up)
 inline FexcMapT<uint64_t, uint8_t> fexc_x87_length;
+inline FexcMapT<uint64_t, uint8_t> fexc_ldmxcsr_length;
 // M2 task 4: guest RIP of each admitted x87 instruction with a register operand only (ModRM.mod = 3): it has no access site,
 // and with every x87 exception masked no stub. The x87 stack pass keeps what such instructions change in registers and writes
 // it to the guest-state page before the next instruction that is not one of them (FEX's x87StackOptimizationPass, FexcCache).

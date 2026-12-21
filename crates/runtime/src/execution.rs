@@ -1589,6 +1589,35 @@ pub(super) unsafe fn frame_ea(
     }
     Some(ea.wrapping_add(frame_segment_base(&s.cpu, i.segment as usize)))
 }
+/// Applies a validated MXCSR value (`val & !MXCSR_MASK == 0`) directly into `s.cpu.mxcsr`, the guest-state frame
+/// mirrors, and `frame_ptr`'s `fpcr`/`fpsr`. Caller guarantees `X87_RUN == 0` and that `s.fp_trap_flags != 0` remains
+/// valid for `val`.
+#[inline(always)]
+unsafe fn apply_mxcsr_in_frame(frame_ptr: *mut NativeFrame, s: &mut State, val: u64) {
+    s.cpu.mxcsr = val;
+    // SAFETY: FRAME_VA is mapped EL1 RW; MXCSR, SSE_FPCR_TARGET, CUR_FPCR, and SIMD_FLAGS lie inside it.
+    unsafe {
+        (FRAME_VA as *mut u32)
+            .byte_add(frame::MXCSR as usize)
+            .write_volatile(val as u32);
+        (FRAME_VA as *mut u8)
+            .add(frame::SIMD_FLAGS as usize)
+            .write_volatile(0);
+        (*frame_ptr).fpsr = 0;
+        if s.fp_trap_flags != 0 {
+            let sse_fpcr = u64::from(sse_fpcr_trap(val));
+            (FRAME_VA as *mut u32)
+                .byte_add(frame::SSE_FPCR_TARGET as usize)
+                .write_volatile(sse_fpcr as u32);
+            (FRAME_VA as *mut u32)
+                .byte_add(frame::CUR_FPCR as usize)
+                .write_volatile(sse_fpcr as u32);
+            (*frame_ptr).fpcr = sse_fpcr;
+        } else {
+            (*frame_ptr).fpcr = fpcr_run(val, s.cpu.no_afp != 0, s.cpu.accurate_fp);
+        }
+    }
+}
 /// In-frame execution of 64-bit `(V)LDMXCSR` without banking: computes EA using current `rip` and live `GS_BASE`,
 /// verifies shadow Normal WB guest RAM leaf with optional speculation barrier, validates `MXCSR_MASK`, and commits mirrors.
 #[inline(never)]
@@ -1636,41 +1665,12 @@ unsafe fn try_frame_ldmxcsr(frame_ptr: *mut NativeFrame, s: &mut State, rip: u64
     if val & !MXCSR_MASK != 0 {
         return false;
     }
-    s.cpu.mxcsr = val;
-    if s.fp_trap_flags != 0 {
-        if simd_unmasked(val) != 0 || daz_key(val, true) != 0 || ftz_key(val, true) != 0 {
-            return false;
-        }
-        let sse_fpcr = u64::from(sse_fpcr_trap(val));
-        unsafe {
-            (FRAME_VA as *mut u32)
-                .byte_add(frame::MXCSR as usize)
-                .write_volatile(val as u32);
-            (FRAME_VA as *mut u32)
-                .byte_add(frame::SSE_FPCR_TARGET as usize)
-                .write_volatile(sse_fpcr as u32);
-            (FRAME_VA as *mut u32)
-                .byte_add(frame::CUR_FPCR as usize)
-                .write_volatile(sse_fpcr as u32);
-            (*frame_ptr).fpcr = sse_fpcr;
-            (*frame_ptr).fpsr = 0;
-            (FRAME_VA as *mut u8)
-                .add(frame::SIMD_FLAGS as usize)
-                .write_volatile(0);
-        }
-        return true;
+    if s.fp_trap_flags != 0
+        && (simd_unmasked(val) != 0 || daz_key(val, true) != 0 || ftz_key(val, true) != 0)
+    {
+        return false;
     }
-    let fpcr = fpcr_run(val, s.cpu.no_afp != 0, s.cpu.accurate_fp);
-    unsafe {
-        (FRAME_VA as *mut u32)
-            .byte_add(frame::MXCSR as usize)
-            .write_volatile(val as u32);
-        (*frame_ptr).fpcr = fpcr;
-        (*frame_ptr).fpsr = 0;
-        (FRAME_VA as *mut u8)
-            .add(frame::SIMD_FLAGS as usize)
-            .write_volatile(0);
-    }
+    unsafe { apply_mxcsr_in_frame(frame_ptr, s, val) };
     true
 }
 #[inline(never)]
@@ -8056,6 +8056,71 @@ unsafe fn abort_fast(frame_ptr: *mut NativeFrame, esr: u64, far: u64, elr: u64, 
     unsafe { resume(s, frame_ptr, elr, spsr) }
 }
 
+/// In-place `NativeFrame`-only fast path for inline `(V)LDMXCSR` (`brk #15`) when `code_context` and
+/// `trap_flags_mode` do not change: updates `s.cpu.mxcsr`, frame mirrors, and `fpcr`/`fpsr` directly on `record()`
+/// and `frame_ptr`, then resumes at the continuation word without `State` load/write_record or host trips.
+#[inline(never)]
+unsafe fn ldmxcsr_fast(frame_ptr: *mut NativeFrame, elr: u64, spsr: u64) {
+    if cfg!(feature = "io-test-hooks")
+        || !from_el0(spsr)
+        || (cache::control().stop_test | cache::control().store_test) != 0
+    {
+        return;
+    }
+    // SAFETY: `record()` is this vCPU's EL1-only state record.
+    let s = unsafe { &mut *record() };
+    if s.stop_wanted != 0 || s.cpu.rflags & RFLAGS_RF != 0 || s.debug & debug::TRAP != 0 {
+        return;
+    }
+    let Some(b) = cache::block_at(elr) else {
+        return;
+    };
+    if b.flags & (cache::STEP | cache::TAIL_FLAG) != 0
+        || cache::pending()
+        || cache::gen_wrapped() != 0
+        || cache::is_dead(b)
+    {
+        return;
+    }
+    if !cache::is_away()
+        && cache::store_barrier(s.vcpus as usize)
+            .pending(cache::control().barrier_epoch)
+            .is_some()
+    {
+        return;
+    }
+    let at = cache::native_offset(b, elr);
+    let all = cache::sites(b);
+    let Ok(idx) = all.binary_search_by_key(&at, |site| site.native_offset as u64) else {
+        return;
+    };
+    let site = all[idx];
+    if site.kind != object::kind::LDMXCSR {
+        return;
+    }
+    // SAFETY: `frame_ptr` is the gate's live EL1 frame; admission guarantees `site.base_reg < 31`.
+    let val = u64::from(unsafe { (*frame_ptr).x[usize::from(site.base_reg)] } as u32);
+    if val & !MXCSR_MASK != 0 {
+        return;
+    }
+    // SAFETY: FRAME_VA is mapped EL1 RW; X87_RUN is a 1-byte field inside it.
+    if unsafe { (FRAME_VA as *const u8).add(frame::X87_RUN as usize).read_volatile() } != 0 {
+        return;
+    }
+    let old_mxcsr = s.cpu.mxcsr;
+    let old_ctx = s.cpu.code_context();
+    let old_trap = s.fp_trap_flags != 0;
+    s.cpu.mxcsr = val;
+    if s.cpu.code_context() != old_ctx || trap_flags_mode(&s.cpu) != old_trap {
+        s.cpu.mxcsr = old_mxcsr;
+        return;
+    }
+    unsafe {
+        apply_mxcsr_in_frame(frame_ptr, s, val);
+        resume(s, frame_ptr, cache::block_code_va(b) + site.imm as u64, spsr)
+    }
+}
+
 /// A synchronous exception from generated code (EL0) other than an `svc` or a stop, classified by site first: a `brk`
 /// at a check stub of the block holding ELR, or a data abort at one of its access sites whose recorded address range
 /// holds FAR ([`access_aborted`]: a shadow miss to retry, or a guest fault; a trapped non-canonical address, the private
@@ -8068,7 +8133,11 @@ unsafe fn aborted(frame_ptr: *mut NativeFrame) -> ! {
     unsafe {
         asm!("mrs {0}, esr_el1", "mrs {1}, far_el1", "mrs {2}, elr_el1", "mrs {3}, spsr_el1",
              out(reg) esr, out(reg) far, out(reg) elr, out(reg) spsr);
-        abort_fast(frame_ptr, esr, far, elr, spsr);
+        if esr >> 26 == 0x3c && esr & 0xffff == 15 {
+            ldmxcsr_fast(frame_ptr, elr, spsr);
+        } else {
+            abort_fast(frame_ptr, esr, far, elr, spsr);
+        }
         aborted_slow(&*frame_ptr, esr, far, elr, spsr)
     }
 }
@@ -8326,9 +8395,45 @@ unsafe fn aborted_slow(f: &NativeFrame, esr: u64, far: u64, elr: u64, spsr: u64)
                 cache::control().stack_checks += 1;
                 step_from(s, f, b, &site)
             }
-            // M2 task 4: a translated FLDCW whose word changes the exception masks (or inline LDMXCSR / CR8 fallback):
+            // Inline (V)LDMXCSR control/mask-change or reserved-bit fallback (`brk #15`):
+            // validate MXCSR_MASK, apply in-frame when code context and trap-flags mode stay identical,
+            // or bank + commit MXCSR + advance RIP and re-dispatch on context/mode change (zero host trips).
+            object::kind::LDMXCSR if b.flags & cache::STEP == 0 => {
+                let val = u64::from(f.x[usize::from(site.base_reg)] as u32);
+                if val & !MXCSR_MASK != 0 {
+                    guest_fault(s, f, b, &site, [13, 0, 0])
+                }
+                // SAFETY: FRAME_VA is mapped EL1 RW; X87_RUN is a 1-byte field inside it.
+                if (FRAME_VA as *const u8)
+                    .add(frame::X87_RUN as usize)
+                    .read_volatile()
+                    != 0
+                {
+                    step_from(s, f, b, &site)
+                }
+                let old_mxcsr = s.cpu.mxcsr;
+                let old_ctx = s.cpu.code_context();
+                let old_trap = s.fp_trap_flags != 0;
+                s.cpu.mxcsr = val;
+                let same = s.cpu.code_context() == old_ctx && trap_flags_mode(&s.cpu) == old_trap;
+                if same {
+                    s.cpu.rflags &= !RFLAGS_RF;
+                    cache::control().rf_entry_pc = 0;
+                    let frame = &raw mut (*shared()).captured;
+                    apply_mxcsr_in_frame(frame, &mut s, val);
+                    write_record(record(), &s);
+                    resume(&s, frame, cache::block_code_va(b) + site.imm as u64, spsr)
+                }
+                s.cpu.mxcsr = old_mxcsr;
+                bank_at(&mut s, f, b, &site);
+                s.cpu.mxcsr = val;
+                s.cpu.rip = segments::wrap(&s.cpu, s.cpu.rip.wrapping_add(u64::from(site.width)));
+                completed(&mut s);
+                dispatch(&mut s)
+            }
+            // M2 task 4: a translated FLDCW whose word changes the exception masks (or inline CR8 / MASKMOV fallback):
             // the instruction runs alone, as the resident's transaction (a one-instruction unit cuts it).
-            object::kind::FLDCW | object::kind::LDMXCSR | object::kind::CR8 | object::kind::MASKMOV
+            object::kind::FLDCW | object::kind::CR8 | object::kind::MASKMOV
                 if b.flags & cache::STEP == 0 =>
             {
                 step_from(s, f, b, &site)

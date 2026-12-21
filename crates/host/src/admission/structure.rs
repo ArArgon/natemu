@@ -3819,6 +3819,8 @@ impl Verifier<'_> {
                             w[0] == ldr_state(4, 0, frame::MXCSR)
                                 && w[1] & 0xffe0_ffff == 0x4a00_0000
                                 && w[2] == 0x121a_6400
+                                && st.base_reg == rn as u8
+                                && st.imm as u32 == c.end + 16
                                 && self.word(c.end + 4) == 0xd51b_443f
                                 && self.word(c.end + 8) == ldr_state(1, 31, frame::SIMD_FLAGS) & !(1 << 22)
                                 && self.word(c.end + 12) == ldr_state(4, rn, frame::MXCSR) & !(1 << 22)
@@ -3827,7 +3829,11 @@ impl Verifier<'_> {
                         && c.cond == Some(CBNZ_W)
                         && c.start == c.end
                         && words(2).is_some_and(|w| {
-                            w[0] == ldr_state(4, 0, frame::MXCSR) && w[1] & 0xffe0_ffff == 0x4a00_0000
+                            let rn = (w[1] >> 16) & 31;
+                            w[0] == ldr_state(4, 0, frame::MXCSR)
+                                && w[1] & 0xffe0_ffff == 0x4a00_0000
+                                && st.base_reg == rn as u8
+                                && st.imm as u32 == c.end + 4
                         });
                     if ok_legacy {
                         c.start - 12
@@ -4999,6 +5005,52 @@ mod tests {
         assert_eq!((0..6).map(|k| tw(te + 4 * k)).collect::<Vec<_>>(), natemu_abi::execution::RUN_END_TRAP);
         let tam = patched(tb, te + 4, natemu_abi::execution::RUN_END_TRAP[1], MOV_X0);
         assert!(super::super::admit_mode(&tam, th.guest_rip, tb.1, u64::MAX, false, false, true).is_err());
+
+        // Mutating the LDMXCSR site's base_reg, width, or continuation imm must fail admission in both modes.
+        let check_ldmxcsr_mutations = |raw: &[u8], guest: &[u8], bits32: bool| {
+            let h: Header = super::super::record(raw, 0);
+            let s0 = h.sites_offset as usize;
+            let idx = (0..h.sites_count as usize)
+                .find(|&i| super::super::record::<Site>(raw, s0 + i * 40).kind == object::kind::LDMXCSR)
+                .expect("ldmxcsr site");
+            let off = s0 + idx * 40;
+            let mutate = |patch: &dyn Fn(&mut Site)| -> Vec<u8> {
+                let mut out = raw.to_vec();
+                let mut st: Site = super::super::record(&out, off);
+                patch(&mut st);
+                let bytes = unsafe {
+                    std::slice::from_raw_parts((&st as *const Site).cast::<u8>(), std::mem::size_of::<Site>())
+                };
+                out[off..off + 40].copy_from_slice(bytes);
+                out
+            };
+            assert!(super::super::admit_mode(raw, h.guest_rip, guest, u64::MAX, true, false, bits32).is_ok());
+            // Wrong base_reg (still a valid GPR, caught by --code-shape fp_checks).
+            let bad_reg = mutate(&|st| st.base_reg = if st.base_reg == 2 { 3 } else { 2 });
+            assert!(super::super::admit_mode(&bad_reg, h.guest_rip, guest, u64::MAX, true, false, bits32).is_err());
+            // Wrong width (caught by mandatory record admission).
+            let bad_width = mutate(&|st| st.width += 1);
+            assert!(super::super::admit_mode(&bad_width, h.guest_rip, guest, u64::MAX, false, false, bits32).is_err());
+            // Wrong continuation imm (still aligned in region, caught by --code-shape fp_checks).
+            let bad_imm = mutate(&|st| st.imm -= 4);
+            assert!(super::super::admit_mode(&bad_imm, h.guest_rip, guest, u64::MAX, true, false, bits32).is_err());
+        };
+        check_ldmxcsr_mutations(tb.0, tb.1, true);
+        // Legacy 64-bit inline LDMXCSR + VLDMXCSR.
+        for (hex, guest) in [
+            ("0fae1090", &[0x0fu8, 0xae, 0x10, 0x90][..]),
+            ("c5f8ae1090", &[0xc5u8, 0xf8, 0xae, 0x10, 0x90][..]),
+        ] {
+            let out = std::process::Command::new(&fexc)
+                .args(["--hex", hex, "--rip", "0x100000", "--profile", "slice1", "--narrow-cmp", "--ext-conds", "4", "--object"])
+                .arg(&object)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{hex}: {}", String::from_utf8_lossy(&out.stderr));
+            let bytes = std::fs::read(&object).unwrap();
+            let _ = std::fs::remove_file(&object);
+            check_ldmxcsr_mutations(&bytes, guest, false);
+        }
     }
 
     #[test]

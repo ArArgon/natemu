@@ -1313,6 +1313,10 @@ fn admit_records(
         if !word_ok
             || !stub_matches(st, access)
             || (st.kind == object::kind::X87 && u32::from(st.width) != length)
+            || (st.kind == object::kind::LDMXCSR
+                && (u32::from(st.width) != length
+                    || (st.imm as u32) < ENTRY_OFFSET
+                    || (st.imm as u32) >= region))
         {
             return fail(&format!(
                 "check stub at native offset {:#x}",
@@ -1526,6 +1530,7 @@ fn is_stub(s: &Site) -> bool {
             | object::kind::ALIGN
             | object::kind::SEGMENT
             | object::kind::STACK
+            | object::kind::LDMXCSR
     ) || addressless(s)
 }
 /// A stub with no access and no address: divide (#DE), (I5c) the floating-point exception checks and the denormal-result check.
@@ -1540,7 +1545,6 @@ fn addressless(s: &Site) -> bool {
             | object::kind::FLDCW
             | object::kind::X87TAG
             | object::kind::X87GUESS
-            | object::kind::LDMXCSR
             | object::kind::CR8
             | object::kind::MASKMOV
     )
@@ -1585,6 +1589,20 @@ fn stub_matches(s: &Site, access: Option<&Site>) -> bool {
         return matches!(s.segment, object::SEG_FS | object::SEG_GS) && (1..=64).contains(&s.width) && s.intent <= 1
             && s.base_reg < 31 && s.index_reg == object::NO_REG && s.writeback == object::WB_NONE && s.rmw == object::RMW_NONE
             && s.imm > 0 && access.is_none();
+    }
+    if s.kind == LDMXCSR {
+        // Inline (V)LDMXCSR: base_reg holds the loaded MXCSR value, width is the guest instruction length,
+        // and imm is the continuation native offset right after the inline commit words.
+        return access.is_none()
+            && s.guest_offset2 == object::NONE32
+            && (1..31).contains(&s.base_reg)
+            && s.base_reg != 28
+            && (s.index_reg, s.writeback) == (object::NO_REG, object::WB_NONE)
+            && (1..=15).contains(&s.width)
+            && s.imm > 0
+            && (s.imm as u32) % 4 == 0
+            && (s.intent, s.rmw, s.segment)
+                == (object::INTENT_READ, object::RMW_NONE, object::SEG_DS);
     }
     if addressless(s) {
         // AFP fallback, decision C: a SIMD stub may describe its instruction's operands (width = meta, imm = registers,
@@ -2561,6 +2579,43 @@ mod tests {
         assert!(!stub_matches(&simd(0, imm, object::NONE32), None)); // registers without a description
         assert!(!stub_matches(&simd(7, imm, 40), None)); // a kind no shim writes
         assert!(!stub_matches(&simd(meta, imm | 1 << 31, 40), None));
+    }
+
+    #[test]
+    fn an_ldmxcsr_stub_carries_valid_register_length_and_continuation() {
+        let mk = |base_reg: u8, width: u8, imm: i32| Site {
+            native_offset: 20,
+            kind: object::kind::LDMXCSR,
+            base_reg,
+            width,
+            imm,
+            guest_offset2: object::NONE32,
+            index_reg: object::NO_REG,
+            writeback: object::WB_NONE,
+            intent: object::INTENT_READ,
+            rmw: object::RMW_NONE,
+            segment: object::SEG_DS,
+            ..load_site(8)
+        };
+        assert!(stub_matches(&mk(2, 3, 16), None));
+        assert!(!stub_matches(&mk(0, 3, 16), None)); // x0 is scratch
+        assert!(!stub_matches(&mk(28, 3, 16), None)); // x28 is STATE
+        assert!(!stub_matches(&mk(31, 3, 16), None)); // sp/zr
+        assert!(!stub_matches(&mk(object::NO_REG, 3, 16), None));
+        assert!(!stub_matches(&mk(2, 0, 16), None)); // zero guest length
+        assert!(!stub_matches(&mk(2, 16, 16), None)); // > 15 bytes
+        assert!(!stub_matches(&mk(2, 3, 0), None)); // non-positive continuation
+        assert!(!stub_matches(&mk(2, 3, -4), None));
+        assert!(!stub_matches(&mk(2, 3, 14), None)); // unaligned continuation
+        assert!(!stub_matches(&mk(2, 3, 16), Some(&load_site(8)))); // covers no access
+
+        // Full record admission: width must match instruction length (3 bytes in SOURCE) and imm in [ENTRY_OFFSET, region).
+        let brk15 = stub_word(object::kind::LDMXCSR);
+        let obj = |st: Site| with(object_with(&[load_site(8), st]), 128 + 20, |w: &mut u32| *w = brk15);
+        assert!(admit(&obj(mk(2, 3, 12)), RIP, &SOURCE, ALL).is_ok());
+        assert!(admit(&obj(mk(2, 4, 12)), RIP, &SOURCE, ALL).is_err()); // wrong length
+        assert!(admit(&obj(mk(2, 3, 24)), RIP, &SOURCE, ALL).is_err()); // imm == region
+        assert!(admit(&obj(mk(0, 3, 12)), RIP, &SOURCE, ALL).is_err()); // bad base_reg
     }
 
     #[test]
