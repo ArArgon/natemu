@@ -151,10 +151,11 @@ fn record(s: &State, va: u64, gpa: u64, flags: u32) {
     let Some(control) = s.cpu.paging() else { return };
     let slot = crate::tables::current_slot();
     let pge = s.cpu.cr4 & CR4_PGE != 0;
-    // Under CR4.PCIDE == 0, keep lower-half and user global fetch records per-slot (not in
-    // `GLOBAL_SLOT`) so another slot cannot hit `GLOBAL_SLOT` and populate its `CTLB` without
-    // running `fetch_walk` + `root_cache::record_walk` for that slot.
-    let global_slot_ok = pge && (s.cpu.cr4 & CR4_PCIDE != 0 || (control.cpl != 3 && va >> 47 != 0));
+    // Under CR4.PCIDE == 0, keep user (CPL 3) global fetch records per-slot (not in `GLOBAL_SLOT`)
+    // so another slot cannot hit `GLOBAL_SLOT` and populate its `CTLB`/`CODE_SAVE` without running
+    // `fetch_walk` + `root_cache::record_walk` for that slot. Supervisor (CPL != 3) global fetches
+    // never enter `CTLB`/`CODE_SAVE` and remain in `GLOBAL_SLOT` across CR3 loads (SDM 4.10.4.1).
+    let global_slot_ok = pge && (s.cpu.cr4 & CR4_PCIDE != 0 || control.cpl != 3);
     let c = cache::control();
     ensure_epochs(c);
     let r = ps::record_for_slot(

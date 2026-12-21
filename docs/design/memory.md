@@ -147,8 +147,9 @@ in the history; what follows is the code).
   `CTLB` save/restore, and per-slot `page_record` epochs keyed by `(cr3 & PA_MASK) | (1 << 62)` instead of 12-bit
   PCIDs. Every retained walk whose outputs can outlive a CR3 switch (`cpl == 3` or lower-half `va >> 47 == 0` data
   walks/fault-around leaves, and `!global`, user, or lower-half fetch walks) records its traversed `(entry_gpa, value)`
-  steps per level (`L4`/`L3`/`L2`/`L1`) via `WalkRecorder`, and `page_record` keeps lower-half/user global fetch records
-  per-slot (not in `GLOBAL_SLOT`) so another slot cannot fill its `CTLB` without recording the walk. Non-global
+  steps per level (`L4`/`L3`/`L2`/`L1`) via `WalkRecorder`, and `page_record` keeps user (`cpl == 3`) global fetch
+  records per-slot (not in `GLOBAL_SLOT`) so another slot cannot fill its `CTLB` without recording the walk; supervisor
+  global fetches never enter `CTLB`/`CODE_SAVE` and stay in `GLOBAL_SLOT` across CR3 loads. Non-global
   supervisor upper-half data walks (such as Windows' recursive PML4 self-map) install only into `UPPER_ROOT` (`LIST`)
   which `Space::switch` clears every load, and multi-level/aliased walks validate independently per level. Because every
   lower-half and user entry in an inactive non-PCID slot (including `G = 1` pages such as `KUSER_SHARED_DATA`) is
