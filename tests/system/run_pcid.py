@@ -779,11 +779,13 @@ def global_pages(n, variant, mutate):
 
 def nonglobal_kept(n, variant, mutate):
     """A non-global kernel-half page, onto frame X1 in P's tables and X2 in Q's (their own high tables): under Q, X2,
-    never P's X1 (the kept half's non-global shadows go at every switch); back under P with bit 63, X1. `reset`: under
-    Q, 70 more non-global kernel-half pages read (more than the kept half lists, so the next load resets every shadow);
-    then under P with bit 63 (the reset load) D read, and under Q with bit 63 D must be Q's frame: the reset gave the
-    current slot to P's PCID, so Q's load finds no slot of its own."""
-    K = 40
+    never P's X1 (the kept half's non-global shadows go at every switch); back under P with bit 63, X1. `many`: under
+    Q, 100 more non-global kernel-half pages read (>64, <= default LIST_MAX=416), verifying slots stay alive with zero
+    full resets. `reset`: under Q, 70 more non-global kernel-half pages read with `debug.pcid.list_max = 64` (more than
+    the cap, so the next load resets every shadow); then under P with bit 63 (the reset load) D read, and under Q with
+    bit 63 D must be Q's frame: the reset gave the current slot to P's PCID, so Q's load finds no slot of its own."""
+    K = 10 if variant == 'many' else 40
+    extra_pages = 100 if variant == 'many' else 70 if variant == 'reset' else 0
     mem, bodies, checks = [], [], []
     for v in range(n):
         m, p4, q4, p1, q1, h1 = roots(v)
@@ -791,18 +793,20 @@ def nonglobal_kept(n, variant, mutate):
         g3, g2, g1 = b + 0xb000, b + 0xc000, b + 0xd000      # Q's own high tables (P's: the shared ones, NG added)
         m = [(a, qwords({0: LOW_PDPT | NONLEAF, 1: q4 + 0x1000 | NONLEAF, 511: g3 | NONLEAF})) if a == q4 else
              (a, qwords({3: FR(v, FG1) | 0x163 | GLOBAL, 4: FR(v, FRO) | 0x63})) if a == h1 else (a, bb) for a, bb in m]
-        many = {i: FR(v, FXD) | 0x63 for i in range(5, 75)} if variant == 'reset' else {}
+        many = {i: FR(v, FXD) | 0x63 for i in range(5, 5 + extra_pages)} if extra_pages else {}
         m += [(g3, qwords({0: g2 | NONLEAF})), (g2, qwords({0: g1 | NONLEAF})), (g1, qwords({4: FR(v, FXD) | 0x63, **many}))]
         mem += m
         c = Checks(v, mutate)
         x = lambda f, what: c.value(read(NG) + '    mov eax, eax\n', [VAL(v, f)], what)
         l = U.lab('n')
-        if variant == 'reset':
+        if variant in ('reset', 'many'):
             d = lambda f, what: c.value(read(D) + '    mov eax, eax\n', [VAL(v, f)], what)
             r = (f'    mov r12d, 1\n{l}:\n'
-                 + set_cr3(p4 | 1 | NOFLUSH) + d(FAD, "P's D after the reset load")
+                 + set_cr3(p4 | 1 | NOFLUSH) + d(FAD, "P's D after the load")
+                 + (x(FRO, "P's NG") if variant == 'many' else '')
                  + set_cr3(q4 | 2 | NOFLUSH) + d(FBD, "Q's D, never P's")
-                 + mov('rsi', NG + 0x1100) + f'    mov ecx, 70\n{l}_t:\n    mov eax, [rsi]\n    add rsi, 0x1000\n'
+                 + (x(FXD, "Q's NG") if variant == 'many' else '')
+                 + mov('rsi', NG + 0x1100) + f'    mov ecx, {extra_pages}\n{l}_t:\n    mov eax, [rsi]\n    add rsi, 0x1000\n'
                  + f'    dec ecx\n    jnz {l}_t\n'
                  + f'    inc r12d\n    cmp r12d, {K + 1}\n    jne {l}\n')
         else:
@@ -813,9 +817,16 @@ def nonglobal_kept(n, variant, mutate):
         c.count *= K
         checks.append(c)
         bodies.append(program(v, p4, cr4_or(PCIDE | PGE) + r))
-    counters = ([('k1', 'pcid.switch.reset', '>=', (K - 1) * n)] if variant == 'reset'
-                else [('k1', 'pcid.switch.restored', '>=', K * n)])
-    return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters)]
+    if variant == 'reset':
+        counters = [('k1', 'pcid.switch.reset', '>=', (K - 1) * n)]
+        sets = {'debug.pcid.list_max': 64}
+    elif variant == 'many':
+        counters = [('k1', 'pcid.switch.reset', '==', 0), ('k1', 'pcid.switch.restored', '>=', K * n)]
+        sets = {}
+    else:
+        counters = [('k1', 'pcid.switch.restored', '>=', K * n)]
+        sets = {}
+    return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters, sets=sets)]
 
 
 def smc(n, variant, mutate):
@@ -1302,11 +1313,145 @@ def page_record_case(n, variant, mutate):
     return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters)]
 
 
+def nonpcid_hv_flush(n, mutate):
+    """Non-PCID (`CR4.PCIDE == 0`) Hyper-V `HvCallFlushVirtualAddressList`/`Space` with `debug.pcid.check = true`:
+    1) `all_spaces` range flushes (non-global and global, including `ALL_PROCESSORS`) of an unrelated VA while another
+       root is cached in an inactive slot do NOT drop inactive slots (`drop_invpcid == 0`, `restored >= ROUNDS * n`).
+    2) `all_spaces` and single-`target_pa` range/space flushes after modifying data/code PTEs in an inactive slot
+       never reuse stale entries on returning `MOV CR3`.
+    3) Global upper-half remap while inactive + global `HvCallFlushVirtualAddressList` exposes the new frame."""
+    ROUNDS = 8
+    HC_PAGE = 0x3D1000
+    HV_READY = U.SHARED + 0x310
+    HV_IN = lambda v: AREA(v) + 0x9300
+    UNREL = HIGH + 0x20_0000  # unmapped VA in a separate 2 MiB region from V, D, and G
+    HV_ALL_PROCS, HV_ALL_SPACES, HV_NON_GLOBAL = 1 << 0, 1 << 1, 1 << 2
+    mem, bodies, checks = [(HC_PAGE, bytes(0x1000))], [], []
+
+    def wrmsr(msr, val):
+        return (f'    mov ecx, {msr:#x}\n'
+                f'    mov eax, {val & 0xffff_ffff:#x}\n'
+                f'    mov edx, {(val >> 32) & 0xffff_ffff:#x}\n'
+                f'    wrmsr\n')
+
+    def hv_flush_list(v, addr_space, flags, proc_mask, va):
+        inp = HV_IN(v)
+        return (mov('rdi', inp)
+                + mov('rax', addr_space) + '    mov [rdi], rax\n'
+                + mov('rax', flags) + '    mov [rdi + 8], rax\n'
+                + mov('rax', proc_mask) + '    mov [rdi + 16], rax\n'
+                + mov('rax', va) + '    mov [rdi + 24], rax\n'
+                + mov('rcx', (1 << 32) | 0x0003)
+                + mov('rdx', inp)
+                + mov('rax', HC_PAGE) + '    call rax\n')
+
+    def hv_flush_space(v, addr_space, flags, proc_mask):
+        inp = HV_IN(v)
+        return (mov('rdi', inp)
+                + mov('rax', addr_space) + '    mov [rdi], rax\n'
+                + mov('rax', flags) + '    mov [rdi + 8], rax\n'
+                + mov('rax', proc_mask) + '    mov [rdi + 16], rax\n'
+                + mov('rcx', 0x0002)
+                + mov('rdx', inp)
+                + mov('rax', HC_PAGE) + '    call rax\n')
+
+    for v in range(n):
+        m, p4, q4, p1, q1, h1 = roots(v)
+        mem += m
+        c = Checks(v, mutate)
+        l = U.lab('hv')
+        # vCPU 0 enables the shared Hyper-V hypercall page; APs wait for it.
+        if v == 0:
+            hv_init = (wrmsr(0x40000000, 0x0100_0000_0000_0000)
+                       + wrmsr(0x40000001, HC_PAGE | 1)
+                       + mov('rdi', HV_READY) + '    mov qword [rdi], 1\n')
+        else:
+            hv_init = (mov('rdi', HV_READY) + f'{l}_w:\n    pause\n    cmp qword [rdi], 0\n    je {l}_w\n')
+        setup = (hv_init
+                 + cr4_or(PGE)
+                 + set_cr3(p4)
+                 + read(D) + call_v(V) + read(G)
+                 + set_cr3(q4)
+                 + read(D) + call_v(V))
+        base_checks = c.count
+        loop_body = (
+            # Non-global all_spaces + all_processors range flush of unrelated VA while P is cached inactive.
+            c.value(hv_flush_list(v, 0, HV_ALL_PROCS | HV_ALL_SPACES | HV_NON_GLOBAL, 1 << v, UNREL),
+                    [1 << 32], 'HV non-global all_spaces range flush succeeded')
+            # Global all_spaces + all_processors range flush of unrelated VA while P is cached inactive.
+            + c.value(hv_flush_list(v, 0, HV_ALL_PROCS | HV_ALL_SPACES, 1 << v, UNREL),
+                      [1 << 32], 'HV global all_spaces range flush succeeded')
+            + set_cr3(p4)
+            + c.value(read(D) + '    mov eax, eax\n', [VAL(v, FAD)], 'P restored D after HV range flushes')
+            + c.value(call_v(V) + '    mov eax, eax\n', [VAL(v, FAC)], 'P restored V after HV range flushes')
+            # Non-global all_spaces range flush while Q is cached inactive.
+            + c.value(hv_flush_list(v, 0, HV_ALL_SPACES | HV_NON_GLOBAL, 1 << v, UNREL),
+                      [1 << 32], 'HV non-global all_spaces range flush on P succeeded')
+            + set_cr3(q4)
+            + c.value(read(D) + '    mov eax, eax\n', [VAL(v, FBD)], 'Q restored D after HV range flush')
+            + c.value(call_v(V) + '    mov eax, eax\n', [VAL(v, FBC)], 'Q restored V after HV range flush')
+        )
+        c.count += (c.count - base_checks) * (ROUNDS - 1)
+        tail = (
+            # 1) all_spaces non-global range flush after modifying data PTE D in inactive slot P.
+            pte(p1, 2, FR(v, FA2D) | LEAF)
+            + c.value(hv_flush_list(v, 0, HV_ALL_SPACES | HV_NON_GLOBAL, 1 << v, D),
+                      [1 << 32], 'HV all_spaces data flush succeeded')
+            + set_cr3(p4)
+            + c.value(read(D) + '    mov eax, eax\n', [VAL(v, FA2D)], 'all_spaces flush sees new D frame in P')
+            # 2) all_spaces global range flush after modifying code PTE V in inactive slot P.
+            + set_cr3(q4)
+            + pte(p1, 1, FR(v, FA2C) | LEAF)
+            + c.value(hv_flush_list(v, 0, HV_ALL_SPACES, 1 << v, V),
+                      [1 << 32], 'HV all_spaces code flush succeeded')
+            + set_cr3(p4)
+            + c.value(call_v(V) + '    mov eax, eax\n', [VAL(v, FA2C)], 'all_spaces flush sees new V code frame in P')
+            # 3) single-target_pa non-global range flush after modifying data PTE D in inactive slot P.
+            + set_cr3(q4)
+            + pte(p1, 2, FR(v, FAD) | LEAF)
+            + c.value(hv_flush_list(v, p4, HV_NON_GLOBAL, 1 << v, D),
+                      [1 << 32], 'HV single-target_pa range flush succeeded')
+            + set_cr3(p4)
+            + c.value(read(D) + '    mov eax, eax\n', [VAL(v, FAD)], 'single-target_pa range flush sees new D frame in P')
+            # 4) single-target_pa non-global space flush after modifying code PTE V in inactive slot P.
+            + set_cr3(q4)
+            + pte(p1, 1, FR(v, FAC) | LEAF)
+            + c.value(hv_flush_space(v, p4, HV_NON_GLOBAL, 1 << v),
+                      [0], 'HV single-target_pa space flush succeeded')
+            + set_cr3(p4)
+            + c.value(call_v(V) + '    mov eax, eax\n', [VAL(v, FAC)], 'single-target_pa space flush sees new V frame in P')
+            # 5) global upper-half remap while P is inactive + global HvCallFlushVirtualAddressList(G).
+            + set_cr3(q4)
+            + pte(h1, 3, FR(v, FG2) | 0x63 | GLOBAL)
+            + c.value(hv_flush_list(v, 0, HV_ALL_SPACES, 1 << v, G),
+                      [1 << 32], 'HV global range flush on G succeeded')
+            + set_cr3(p4)
+            + c.value(read(G) + '    mov eax, eax\n', [VAL(v, FG2)], 'global range flush sees new G frame under P')
+            + pte(h1, 3, FR(v, FG1) | 0x63 | GLOBAL)
+            + c.value(hv_flush_list(v, 0, HV_ALL_SPACES, 1 << v, G),
+                      [1 << 32], 'HV global restore flush on G succeeded')
+            + c.value(read(G) + '    mov eax, eax\n', [VAL(v, FG1)], 'restored G frame visible under P')
+        )
+        text = setup + f'    mov r12d, {ROUNDS}\n{l}:\n' + loop_body + f'    dec r12d\n    jnz {l}\n' + tail
+        checks.append(c)
+        bodies.append(program(v, p4, text))
+    counters = [
+        ('k1', 'pcid.switch.drop_invpcid', '==', 0),
+        ('k1', 'pcid.switch.restored', '>=', ROUNDS * n),
+        ('k1', 'pcid.switch.reset', '==', 0),
+        ('k1', 'pcid.root_cache.kept', '>=', ROUNDS * n),
+    ]
+    return [dict(tag='hv-flush', bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters,
+                 sets={'debug.pcid.check': 'true'})]
+
+
 def nonpcid_roots(n, variant, mutate):
     """Non-PCID (`CR4.PCIDE == 0`) validated slot retention: `P <-> Q` restores slots and keeps same-CR3 reloads,
     catches away remaps, tolerates away A/D sets, rejects away A/D clears, latches active mixed edits on ABA,
     clears leaves on INVLPG, drops on PAT changes, and keeps Windows-style recursive PML4 self-map non-global
     upper-half walks isolated without resetting slots."""
+    if variant == 'hv-flush':
+        return nonpcid_hv_flush(n, mutate)
     ROUNDS = 8
     SELF_IDX = 493
     SELF_D_PTE = (0xffff << 48) | (SELF_IDX << 39) | (((D >> 9) & 0x7_ffff_ffff) & ~7)
@@ -1418,9 +1563,9 @@ def nonpcid_roots(n, variant, mutate):
 CASES = {'pcid-arch': ('base', 'user', 'interp-pg', 'interp-cr3', 'interp-nolma'), 'pcid-flush': ('base', 'user'),
          'pcid-invpcid': ('base',), 'pcid-pcide': ('base',), 'pcid-controls': ('base', 'stack'),
          'pcid-recycle': ('base', 'pool'), 'pcid-root-swap': ('base',), 'pcid-global': ('high', 'low', 'pf'),
-         'pcid-nonglobal-kept': ('base', 'reset'), 'pcid-smc': ('base', 'peer', 'kept', 'user-upper'),
+         'pcid-nonglobal-kept': ('base', 'many', 'reset'), 'pcid-smc': ('base', 'peer', 'kept', 'user-upper'),
          'pcid-smp': ('shared', 'swap'), 'pcid-compat': ('base',), 'pcid-kill': ('base', 'global', 'global-capacity', 'arena'),
-         'pcid-capacity': ('cross',), 'pcid-page-record': ('base',), 'pcid-nonpcid-roots': ('base',)}
+         'pcid-capacity': ('cross',), 'pcid-page-record': ('base',), 'pcid-nonpcid-roots': ('base', 'hv-flush')}
 BUILD = {'pcid-arch': arch, 'pcid-flush': flush, 'pcid-invpcid': invpcid_case, 'pcid-pcide': pcide, 'pcid-controls': controls,
          'pcid-recycle': recycle, 'pcid-root-swap': root_swap, 'pcid-global': global_pages, 'pcid-nonglobal-kept': nonglobal_kept,
          'pcid-smc': smc, 'pcid-smp': smp_case, 'pcid-compat': compat, 'pcid-kill': kill, 'pcid-capacity': capacity,

@@ -94,8 +94,10 @@ const SLOT_ROOTS: [(usize, core::ops::Range<usize>); 3] =
     [(LOWER_ROOT, 0..256), (USER_LOWER_ROOT, 0..256), (USER_UPPER_ROOT, 256..512)];
 /// IO5 (November 13): Linux maps some of its direct map non-global (4 KiB, G clear, with CR4.PGE): under configure 80-97 k
 /// such shadows a vCPU, a few per CR3 load, made 58-68% of the loads reset the kept half whole. Listed, a load removes
-/// only them (what the load must drop); past this many it resets everything, as before.
-pub const LIST_MAX: usize = 64;
+/// only them (what the load must drop); past this many it resets everything, as before. Sized to 416 so Windows'
+/// recursive self-map and per-process non-global kernel shadows fit inside the existing `STATE_OFFSET` page
+/// (`LIST (4) + 416 + 4 + SLOTS_MAX (8) * SLOT_WORDS (9) = 496 <= LIST_LIMIT (500)`).
+pub const LIST_MAX: usize = 416;
 /// Intermediate/leaf table pages allocated on demand; never freed except by `reset` (a full pool resets: the vCPU's
 /// `evictions`). M1 put 288 pages (285 after checkpoint C's compat tables) at the end of the window's 2 MiB: a leaf table
 /// per 2 MiB of linear addresses spans ~560 MiB when the working set is dense, but node's V8 (and SpiderMonkey) place

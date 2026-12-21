@@ -4985,18 +4985,12 @@ fn slots_dropped(dropped: u64, cause: usize) {
         cache::control().pcid_switch[cause] += u64::from(dropped.count_ones());
     }
 }
-/// Drops all inactive shadow/code slots (both PCID and non-PCID) and forgets cached PCID residency.
+/// Drops all inactive PCID shadow/code slots and forgets cached PCID residency.
 pub(super) fn drop_other_slots(s: &State) {
     slots_dropped(tables::drop_others(), area::pcid_switch::DROP_INVPCID);
     if s.cpu.cr4 & CR4_PCIDE != 0 {
         pcid_forget(s, None);
     }
-}
-
-/// Drops a single inactive non-PCID slot matching `cr3_pa` (if present), leaving the current and other slots intact.
-pub(super) fn drop_nonpcid_root(cr3_pa: u64) {
-    let key = (cr3_pa & paging::PA_MASK) | (1 << 62);
-    slots_dropped(tables::drop_pcid(key), area::pcid_switch::DROP_INVPCID);
 }
 pub(super) fn ticks() -> u64 {
     let t: u64;

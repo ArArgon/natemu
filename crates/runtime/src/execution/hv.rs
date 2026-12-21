@@ -511,10 +511,11 @@ fn apply_flush(s: &mut State, global: bool, all_spaces: bool, addr_space: u64, r
                 }
             }
         }
-        if all_spaces || pcide {
+        // Under CR4.PCIDE == 0, every inactive slot validates top-down via `root_cache` before reuse
+        // (and global lower/user entries were dropped above via `invlpg` -> `drop_globals_elsewhere`),
+        // so only PCID slots need eager drops here.
+        if pcide {
             super::drop_other_slots(s);
-        } else if !matches_current {
-            super::drop_nonpcid_root(target_pa);
         }
         return;
     }
@@ -524,19 +525,10 @@ fn apply_flush(s: &mut State, global: bool, all_spaces: bool, addr_space: u64, r
         return;
     }
 
-    if all_spaces {
+    if matches_current {
         super::tlb(s, false);
-        super::drop_other_slots(s);
-    } else if !pcide {
-        if matches_current {
-            super::tlb(s, false);
-        } else {
-            super::drop_nonpcid_root(target_pa);
-        }
-    } else {
-        if matches_current {
-            super::tlb(s, false);
-        }
+    }
+    if pcide {
         super::drop_other_slots(s);
     }
 }
@@ -597,7 +589,9 @@ pub(super) fn serve_tlb(s: &mut State) {
         }
     } else if ack_ng < req_ng {
         super::tlb(s, false);
-        super::drop_other_slots(s);
+        if s.cpu.cr4 & CR4_PCIDE != 0 {
+            super::drop_other_slots(s);
+        }
         atomic(&raw const t.ack_nonglobal).store(req_ng, SeqCst);
     }
 }
