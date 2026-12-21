@@ -22,8 +22,9 @@ on RAM (permissions).
   store crossing from the region onto an unassigned page and one across two adjacent regions (`unsupported_mmio`
   crossing), a descriptor table, the IDT (INT3's gate), a system transaction's stack (POPF, IRETQ's frame), FXSAVE and
   XSAVE images, the resident's operand completions (RCL m
-  with a CL count, ENTER with nesting, INS, MASKMOVDQU, FLD m80, LDMXCSR, VCVTPS2PH m, a gather's element)
-  (`unsupported_mmio` system).
+  with a CL count, ENTER with nesting, INS, MASKMOVDQU, FLD m80, standalone `--max-block 1` LDMXCSR, VCVTPS2PH m, a
+  gather's element) (`unsupported_mmio` system). At the default block size, inline `LDMXCSR` loads from mapped device
+  memory natively and updates `MXCSR` with zero host step trips.
 - `mapped-interpreter`: 32-bit protected-mode code with paging off, which the boot-time interpreter runs: its data
   accesses (a store and load, a store across two region pages, an aligned LOCK ADD) are the region's; a LOCK crossing
   16 bytes there (`unsupported_mmio` atomic) and a descriptor table there (the interpreter's device stop) are refused.
@@ -328,7 +329,9 @@ def refusals():
         'ins-destination': (f'mov dx, 0x3ff\nmov rdi, {base:#x}\ninsb', ('resident', 'unsupported_mmio', 'system')),
         'maskmov-destination': (f'mov rdi, {base:#x}\npcmpeqb xmm1, xmm1\nmaskmovdqu xmm0, xmm1', ('resident', 'unsupported_mmio', 'system')),
         'x87-m80': (f'mov rbx, {base:#x}\nfld tbyte ptr [rbx]', ('resident', 'unsupported_mmio', 'system')),
-        'ldmxcsr-operand': (f'mov rbx, {base:#x}\nldmxcsr dword ptr [rbx]', ('resident', 'unsupported_mmio', 'system')),
+        'ldmxcsr-operand': (f'mov rbx, {base:#x}\nmov dword ptr [rbx], 0x5f80\nldmxcsr dword ptr [rbx]\n'
+                            f'stmxcsr dword ptr [{RAMPG:#x}]\nmov r8d, dword ptr [{RAMPG:#x}]',
+                            ('resident', 'unsupported_mmio', 'system')),
         'vcvtps2ph-destination': (f'mov rbx, {base:#x}\nvcvtps2ph qword ptr [rbx], xmm0, 0', ('resident', 'unsupported_mmio', 'system')),
         'gather-element': (f'mov rbx, {base:#x}\nvpcmpeqd ymm2, ymm2, ymm2\nvpxor ymm1, ymm1, ymm1\nvpgatherdd ymm0, [rbx + ymm1*4], ymm2',
                            ('resident', 'unsupported_mmio', 'system')),
@@ -338,11 +341,32 @@ def refusals():
     two = ['--mapped-at', f'{R0:#x},{LEN:#x}', '--mapped-at', f'{R0 + LEN:#x},{LEN:#x}']
     out = []
     for name, (text, (stop, reason, status)) in cases.items():
-        def check(o, stop=stop, reason=reason, status=status):
-            c = o['cpus'][0]
-            got = (c['stop'], c['reason'], (c.get('mmio') or {}).get('status'))
-            ok = c['stop'] == stop and reason in c['reason'] and (status is None or got[2] == status)
-            return [] if ok else [f'want {stop} {reason} {status}: got {got} rip {c["rip"]}']
+        if name == 'ldmxcsr-operand':
+            def check(o, block=None, stop=stop, reason=reason, status=status):
+                c = o['cpus'][0]
+                if block is None:
+                    p = halted(c) + installs(c)
+                    if reg(c, 'r8') != 0x5f80:
+                        p.append(f"stmxcsr r8 {reg(c, 'r8'):#x} != 0x5f80")
+                    if 'mxcsr' in c and int(str(c['mxcsr']), 0) != 0x5f80:
+                        p.append(f"cpu mxcsr {c['mxcsr']} != 0x5f80")
+                    if o['mapped'][0]['accesses'] != [0, 0]:
+                        p.append(f"region 0 accesses reached the host: {o['mapped'][0]['accesses']}")
+                    steps = (c.get('stats') or {}).get('steps')
+                    uncached_steps = ((c.get('stats') or {}).get('k1') or {}).get('uncached', {}).get('steps')
+                    if steps != 0 or uncached_steps != 0:
+                        p.append(f"expected steps == 0, got steps={steps} uncached_steps={uncached_steps}")
+                    return p
+                got = (c['stop'], c['reason'], (c.get('mmio') or {}).get('status'))
+                ok = c['stop'] == stop and reason in c['reason'] and (status is None or got[2] == status)
+                return [] if ok else [f'want {stop} {reason} {status}: got {got} rip {c["rip"]}']
+            check._takes_block = True
+        else:
+            def check(o, stop=stop, reason=reason, status=status):
+                c = o['cpus'][0]
+                got = (c['stop'], c['reason'], (c.get('mmio') or {}).get('status'))
+                ok = c['stop'] == stop and reason in c['reason'] and (status is None or got[2] == status)
+                return [] if ok else [f'want {stop} {reason} {status}: got {got} rip {c["rip"]}']
         extra = [(GDTPTR, gdt)] if name in ('descriptor-table', 'idt') else []
         out.append((f'mapped-refusals/{name}', description(text, slots, extra, avx=name in avx), two if name == 'crossing-regions' else MAPPED, check))
     return out
@@ -640,7 +664,7 @@ def main():
                     detail = {t: o and {k: o['cpus'][0].get(k) for k in ('stop', 'reason', 'rip', 'fault')} for t, o in outs.items()}
                 else:
                     o, problems = run(a, name, text, extra, block, bool(hooks))
-                    problems = problems or check(o)
+                    problems = problems or (check(o, block) if getattr(check, '_takes_block', False) else check(o))
                     detail = o and {k: o.get('cpus', [o])[0].get(k) for k in ('stop', 'reason', 'rip', 'fault', 'mmio', 'mapped_installs')} | {'mapped': [{k: r[k] for k in ('base', 'accesses', 'sum')} for r in o.get('mapped', [])]}
                 report['cases'].append({'name': f'{name}/block-{block}', 'detail': detail, 'problems': problems})
                 failures += [f'{name} block={block}: {d}' for d in problems]
