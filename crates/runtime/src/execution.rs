@@ -4557,7 +4557,7 @@ fn fetch_walk(s: &mut State, va: u64) -> Result<(u64, u32), [u64; 3]> {
             // image (docs/restructure/firmware-mode.md), asked out of line only for a page that is not RAM.
             Ok(t) if guest_ram().range(t.gpa & !4095, 4096).is_some() || rom_page(t.gpa & !4095) => {
                 let global = t.global && s.cpu.cr4 & CR4_PGE != 0;
-                if !global || control.cpl == 3 {
+                if !global || control.cpl == 3 || va >> 47 == 0 {
                     root_cache::record_walk(s, &steps[..steps_len], va);
                 }
                 let flags = if t.global { cache::WALK_GLOBAL } else { 0 }
@@ -4883,6 +4883,36 @@ pub(super) fn tlb(s: &mut State, global: bool) {
     crate::study::flushed(true, ticks() - t0);
     crate::perf::leave(p);
 }
+/// Hyper-V global TLB flush (`HvCallFlushVirtualAddressSpace` with `global = true` or remote
+/// `req_global`): under `CR4.PCIDE == 0` with paging enabled and multiple slots, clears only the
+/// kept supervisor upper half, the current slot, `system_tlb`, `page_record` (`GLOBAL_SLOT` +
+/// current), and live `DL1`/`GTLB`/`CTLB`, preserving inactive slots' saved tables, `CODE_SAVE`,
+/// `page_record` epochs, and `root_cache` entries (each validates top-down on the next `MOV CR3`).
+/// Falls back to a full [`tlb`]`(s, true)` reset under PCID, single-slot, or unpaged modes.
+pub(super) fn tlb_hv_global(s: &mut State) {
+    if s.cpu.cr4 & CR4_PCIDE != 0 || s.cpu.paging().is_none() || tables::slots() <= 1 {
+        return tlb(s, true);
+    }
+    let p = crate::perf::enter(crate::perf::TLB);
+    let t0 = ticks();
+    uncached_end(s);
+    cache::control().invalidate_system_tlb();
+    let key = slot_key(s.cpu.cr3, s.cpu.cr4);
+    let current = tables::reset_current_and_kept(key);
+    let mask = 1u64 << current;
+    page_record::flush_global_and_slot(current);
+    cache::tlb(true);
+    root_cache::drop_slots(mask);
+    root_cache::init_slot(current, root_cache::slot_controls(s));
+    cache::writers_dropped(mask);
+    s.shadow_generation += 1;
+    let c = cache::control();
+    c.shadow_generation += 1;
+    c.pc_hints[1] = 0;
+    c.tlb_ticks += ticks() - t0;
+    crate::study::flushed(true, ticks() - t0);
+    crate::perf::leave(p);
+}
 /// PCID stage 2 (docs/restructure/pcid-design.md section 2, the one-ASID form): a CR3 load of PCID `pcid` (0 without
 /// PCIDE), or an invalidation of the current PCID's non-global entries as one (INVPCID types 1 and 3), `keep` when
 /// its entries may stay (bit 63 set). The code side goes as at every CR3 load ([`cache::tlb`]: the listed L1 entries,
@@ -5065,7 +5095,12 @@ pub(super) fn invlpg(s: &mut State, address: u64) {
             halt(s, stop::SHADOW)
         }
         root_cache::invalidate_va(s, address, true);
-        slots_dropped(tables::drop_globals_elsewhere(address), area::pcid_switch::DROP_GLOBAL);
+        // Under CR4.PCIDE == 0, every lower-half and user translation (including G = 1 pages such as
+        // Windows' KUSER_SHARED_DATA) is recorded in `root_cache` and validated top-down on the next
+        // `MOV CR3`, so inactive slots do not need eager hash-bucket drops here.
+        if s.cpu.cr4 & CR4_PCIDE != 0 {
+            slots_dropped(tables::drop_globals_elsewhere(address), area::pcid_switch::DROP_GLOBAL);
+        }
         cache::control().invlpgs += 1;
         crate::study::invalidated(address, true);
         cache::invlpg(address, false);
@@ -5085,7 +5120,11 @@ pub(super) fn page_faulted(s: &mut State, cr2: u64) {
         halt(s, stop::SHADOW)
     }
     root_cache::invalidate_va(s, cr2, false);
-    slots_dropped(tables::drop_globals_elsewhere(cr2), area::pcid_switch::DROP_GLOBAL);
+    // Under CR4.PCIDE == 0, inactive slots validate all lower-half and user entries (including G = 1)
+    // via `root_cache` on return, so only PCID slots need eager hash-bucket drops here.
+    if s.cpu.cr4 & CR4_PCIDE != 0 {
+        slots_dropped(tables::drop_globals_elsewhere(cr2), area::pcid_switch::DROP_GLOBAL);
+    }
     let c = cache::control();
     c.page_faults += 1;
     c.page_fault_ticks += ticks() - t0;

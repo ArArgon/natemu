@@ -319,6 +319,11 @@ pub fn unmap(va: u64) -> Result<(), Error> {
 pub fn reset(pcid: u64) {
     space(false).reset(pcid)
 }
+/// Removes every shadow in the kept half and current slot while preserving inactive slots
+/// ([`Space::reset_current_and_kept`]); returns the current slot index.
+pub fn reset_current_and_kept(pcid: u64) -> usize {
+    space(false).reset_current_and_kept(pcid)
+}
 /// PCID stage 2: `k` shadow slots ([`Space::init_slots`], at start; everything reset).
 pub fn init_slots(k: usize) {
     space(false).init_slots(k)

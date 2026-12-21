@@ -144,15 +144,20 @@ in the history; what follows is the code).
   Guests running with `CR4.PCIDE = 0` (including Windows with `RDCL_NO` advertised) reuse the same 8 shadow slots,
   `CTLB` save/restore, and per-slot `page_record` epochs keyed by `(cr3 & PA_MASK) | (1 << 62)` instead of 12-bit
   PCIDs. Every retained walk whose outputs can outlive a CR3 switch (`cpl == 3` or lower-half `va >> 47 == 0` data
-  walks/fault-around leaves, and `!global` or user fetch walks) records its traversed `(entry_gpa, value)` steps per
-  level (`L4`/`L3`/`L2`/`L1`) via `WalkRecorder`; non-global supervisor upper-half data walks (such as Windows' recursive
-  PML4 self-map) install only into `UPPER_ROOT` (`LIST`) which `Space::switch` clears every load, and multi-level/aliased
-  walks validate independently per level. `INVLPG` clears `USED | MIXED` on matching non-aliased 4 KiB L1 and 2 MiB L2
-  leaf entries, while `#PF` clears 4 KiB L1 leaves only; active entry edits without `INVLPG` latch `MIXED`. At a CR3
-  load into an existing slot, `validate_slot` issues `dsb ish`, checks paging controls (including `IA32_PAT` and
-  `mtrr_gen`), and walks recorded `USED` entries top-down (`L4` through `L1` with `dmb ishld` between levels), folding
-  additional `A/D` bits set and rejecting cleared `A/D`, `MIXED`, or modified entries (`pcid-nonpcid-roots*` in
-  `tests/system`).
+  walks/fault-around leaves, and `!global`, user, or lower-half fetch walks) records its traversed `(entry_gpa, value)`
+  steps per level (`L4`/`L3`/`L2`/`L1`) via `WalkRecorder`, and `page_record` keeps lower-half/user global fetch records
+  per-slot (not in `GLOBAL_SLOT`) so another slot cannot fill its `CTLB` without recording the walk. Non-global
+  supervisor upper-half data walks (such as Windows' recursive PML4 self-map) install only into `UPPER_ROOT` (`LIST`)
+  which `Space::switch` clears every load, and multi-level/aliased walks validate independently per level. Because every
+  lower-half and user entry in an inactive non-PCID slot (including `G = 1` pages such as `KUSER_SHARED_DATA`) is
+  covered by `root_cache`, `INVLPG`/`#PF` skip `drop_globals_elsewhere` under `CR4.PCIDE = 0`, and Hyper-V global
+  flushes (`tlb_hv_global` -> `Space::reset_current_and_kept` + `page_record::flush_global_and_slot`) clear only the
+  kept supervisor upper half and current slot while preserving inactive slots. `INVLPG` clears `USED | MIXED` on
+  matching non-aliased 4 KiB L1 and 2 MiB L2 leaf entries, while `#PF` clears 4 KiB L1 leaves only; active entry edits
+  without `INVLPG` latch `MIXED`. At a CR3 load into an existing slot, `validate_slot` issues `dsb ish`, checks paging
+  controls (including `IA32_PAT` and `mtrr_gen`), and walks recorded `USED` entries top-down (`L4` through `L1` with
+  `dmb ishld` between levels), folding additional `A/D` bits set and rejecting cleared `A/D`, `MIXED`, or modified
+  entries (`pcid-nonpcid-roots*` in `tests/system`).
 
 ## Mapped device memory
 

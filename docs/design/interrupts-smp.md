@@ -27,7 +27,8 @@ code is the evidence; this page names where to look.
   Lazy EOI synced against `Lapic::isr`, and `ud2; ret` hypercalls for `HvCallSendIpi`, `HvCallNotifyLongSpinWait`, and
   `HvCallFlushVirtualAddressSpace`/`List` remote TLB shootdowns (serviced through `cache::HV_TLB` alongside `SHADOWS`/`DROPS`
   in barriers, scoping non-global flushes by `address_space` / `HV_FLUSH_ALL_VIRTUAL_ADDRESS_SPACES`, retaining inactive
-  non-PCID slots across non-global/range flushes so `root_cache` validates them on return, and handling up to
+  non-PCID slots across non-global, range, and global flushes (`tlb_hv_global` -> `Space::reset_current_and_kept`) so
+  `root_cache` validates them on return, and handling up to
   32 VA ranges / 256 pages via a 4-slot shared pool in `HvGlobal` with generation-tagged `va_busy` handshaking).
 
 ## Interrupts at instruction boundaries

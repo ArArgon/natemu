@@ -77,6 +77,19 @@ pub(crate) fn flush_global() {
     c.page_slot_epochs = [next; natemu_abi::shadow::SLOTS_MAX];
 }
 
+/// Global TLB flush that preserves inactive slots: invalidates all `GLOBAL_SLOT` entries and
+/// `slot`'s entries, leaving other slots' `page_slot_epochs` intact.
+pub(crate) fn flush_global_and_slot(slot: usize) {
+    let c = cache::control();
+    ensure_epochs(c);
+    c.page_epoch_seq += 1;
+    let next = c.page_epoch_seq;
+    c.page_global_epoch = next;
+    if let Some(e) = c.page_slot_epochs.get_mut(slot) {
+        *e = next;
+    }
+}
+
 /// The record's answer for `va` now, or `None`: `(the 4 KiB page, the leaf's flags)`. With the speculation barriers on, a hit
 /// ends in the `sb` the walk's leaf check ends in, so every fetch translation handed out follows a barrier (no load is issued
 /// through the answer: a revalidation compares frame numbers and a placement's bytes are copied by the host after the `hvc`).
@@ -138,6 +151,10 @@ fn record(s: &State, va: u64, gpa: u64, flags: u32) {
     let Some(control) = s.cpu.paging() else { return };
     let slot = crate::tables::current_slot();
     let pge = s.cpu.cr4 & CR4_PGE != 0;
+    // Under CR4.PCIDE == 0, keep lower-half and user global fetch records per-slot (not in
+    // `GLOBAL_SLOT`) so another slot cannot hit `GLOBAL_SLOT` and populate its `CTLB` without
+    // running `fetch_walk` + `root_cache::record_walk` for that slot.
+    let global_slot_ok = pge && (s.cpu.cr4 & CR4_PCIDE != 0 || (control.cpl != 3 && va >> 47 != 0));
     let c = cache::control();
     ensure_epochs(c);
     let r = ps::record_for_slot(
@@ -148,7 +165,7 @@ fn record(s: &State, va: u64, gpa: u64, flags: u32) {
         slot as u8,
         c.page_slot_epochs[slot],
         c.page_global_epoch,
-        pge,
+        global_slot_ok,
     );
     ps::insert_slot(table(), r, &c.page_slot_epochs, c.page_global_epoch, pge);
 }

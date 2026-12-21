@@ -839,6 +839,27 @@ impl<M: Maintenance> Space<M> {
     fn save_page(&self, slot: usize) -> usize {
         POOL_OFFSET + self.sub_pool(slot).0 * 4096
     }
+    /// Removes every shadow of the kept half (supervisor upper half) and the current slot while leaving every
+    /// inactive slot's saved roots, sub-pool, and saved code TLB intact; the current slot, emptied, holds `pcid`.
+    /// With one slot or without an upper half, falls back to [`Space::reset`]. Returns the current slot index.
+    pub fn reset_current_and_kept(&mut self, pcid: u64) -> usize {
+        let current = self.current_slot();
+        if self.slots() <= 1 || !self.upper {
+            self.reset(pcid);
+            return current;
+        }
+        for index in 256..512 {
+            self.set(UPPER_ROOT, index, 0);
+        }
+        for word in [TOP, NOT_ALL_GLOBAL, LISTED] {
+            self.set(STATE_OFFSET, word, 0);
+        }
+        self.empty_current();
+        self.set_record(current, SLOT_PCID, pcid + 1);
+        self.set_record(current, SLOT_NSAVED, u64::MAX);
+        self.tlb.invalidate_all();
+        current
+    }
     /// Capacity (design 2.2): the current slot's sub-pool is full: its own tables go (its PCID's entries, which a
     /// processor may drop at any time), the kept half and the other slots stay; the vCPU's ASIDs are invalidated. The
     /// slot emptied.
@@ -2032,5 +2053,125 @@ mod tests {
         assert_eq!(s.fill_in(table, USER_VA, &mut entries), 1);
         assert!(entries[0].written);
         assert_eq!(s.descriptor(USER_VA + 4096), T2 | LEAF);
+    }
+
+    /// `reset_current_and_kept` clears the kept half (`UPPER_ROOT`, `TOP`, `NOT_ALL_GLOBAL`, `LISTED`) and the
+    /// current slot (`LOWER_ROOT`, `USER_LOWER_ROOT`, `USER_UPPER_ROOT`, `COMPAT_L1`, `BOTTOM`, `GLOBALS`) while
+    /// preserving inactive slots' saved roots, sub-pools, `SLOT_GLOBALS`, `SLOT_COMPAT`, and `CODE_SAVE` pages.
+    #[test]
+    fn reset_current_and_kept_preserves_inactive_slots_and_code_save() {
+        let mut m = window();
+        let alias = (crate::execution::GUEST_STATE_SLOT.start >> 39 & 511) as usize;
+        m[LOWER_ROOT / 8 + 256] = 0x1111;
+        m[USER_LOWER_ROOT / 8 + 256] = 0x2222;
+        m[UPPER_ROOT / 8 + alias] = 0x3333;
+        m[USER_UPPER_ROOT / 8 + alias] = 0x4444;
+
+        let mut s = slotted(&mut m, 4);
+        // Populate slot A (key 10): lower supervisor global, user lower (<4 GiB for COMPAT_L1), user upper, and CODE_SAVE.
+        assert!(matches!(s.switch(10, false), Switch::New { .. }));
+        let slot_a = s.current_slot();
+        s.map_global(0x10_0000, T1, true).unwrap();
+        s.user = true;
+        s.map(0x20_0000, T2, false).unwrap();
+        s.map(HIGH_BASE + 0x30_0000, T1, true).unwrap();
+        s.user = false;
+        let (save_a, _) = s.code_save(slot_a).unwrap();
+        unsafe {
+            save_a.write(42);
+            save_a.add(1).write(0xdead_beef_cafe_babe);
+        }
+        // Populate kept half with both global and non-global shadows (and force NOT_ALL_GLOBAL = 1).
+        s.map_global(HIGH_BASE + 0x10_0000, T1, true).unwrap();
+        s.map(HIGH_BASE + 0x10_1000, T2, false).unwrap();
+
+        // Switch to slot B (key 20): slot A is now saved inactive.
+        assert!(matches!(s.switch(20, false), Switch::New { .. }));
+        let slot_b = s.current_slot();
+        assert_ne!(slot_a, slot_b);
+        s.map_global(0x40_0000, T2, true).unwrap();
+        s.user = true;
+        s.map(0x50_0000, T1, true).unwrap();
+        s.map(HIGH_BASE + 0x60_0000, T2, false).unwrap();
+        s.user = false;
+        s.map(HIGH_BASE + 0x10_2000, T2, false).unwrap();
+        s.set(STATE_OFFSET, NOT_ALL_GLOBAL, 1);
+
+        let a_nsaved = s.record(slot_a, SLOT_NSAVED);
+        let a_count = s.record(slot_a, SLOT_COUNT);
+        let a_globals = s.record(slot_a, SLOT_GLOBALS);
+        let a_compat0 = s.record(slot_a, SLOT_COMPAT);
+        assert_ne!(a_nsaved, u64::MAX);
+        assert!(a_count > 0 && a_globals != 0 && a_compat0 != 0);
+
+        s.tlb.0.clear();
+        assert_eq!(s.reset_current_and_kept(20), slot_b);
+        assert_eq!(s.tlb.0, [ALL]);
+
+        // Kept half and current slot B are completely cleared; state words reset cleanly.
+        assert_eq!(s.count(TOP), 0);
+        assert_eq!(s.count(BOTTOM), 0);
+        assert_eq!(s.get(STATE_OFFSET, NOT_ALL_GLOBAL), 0);
+        assert_eq!(s.get(STATE_OFFSET, LISTED), 0);
+        assert_eq!(s.get(STATE_OFFSET, GLOBALS), 0);
+        assert_eq!(s.current_label(), 21);
+        assert_eq!(s.descriptor(HIGH_BASE + 0x10_0000), 0);
+        assert_eq!(s.descriptor(HIGH_BASE + 0x10_2000), 0);
+        assert_eq!(s.descriptor(0x40_0000), 0);
+        s.user = true;
+        assert_eq!(s.descriptor(0x50_0000), 0);
+        assert_eq!(s.descriptor(HIGH_BASE + 0x60_0000), 0);
+        s.user = false;
+        assert_eq!(s.get(COMPAT_L1, 0), 0);
+
+        // Private region and guest-state alias entries stayed untouched.
+        assert_eq!(s.get(LOWER_ROOT, 256), 0x1111);
+        assert_eq!(s.get(USER_LOWER_ROOT, 256), 0x2222);
+        assert_eq!(s.get(UPPER_ROOT, alias), 0x3333);
+        assert_eq!(s.get(USER_UPPER_ROOT, alias), 0x4444);
+
+        // Inactive slot A's metadata and CODE_SAVE are untouched.
+        assert_eq!(s.record(slot_a, SLOT_PCID), 11);
+        assert_eq!(s.record(slot_a, SLOT_NSAVED), a_nsaved);
+        assert_eq!(s.record(slot_a, SLOT_COUNT), a_count);
+        assert_eq!(s.record(slot_a, SLOT_GLOBALS), a_globals);
+        assert_eq!(s.record(slot_a, SLOT_COMPAT), a_compat0);
+        unsafe {
+            assert_eq!(save_a.read(), 42);
+            assert_eq!(save_a.add(1).read(), 0xdead_beef_cafe_babe);
+        }
+
+        // Re-populating kept half and switching back to slot A restores all of A's shadows cleanly.
+        s.map_global(HIGH_BASE + 0x10_0000, T2, false).unwrap();
+        assert_eq!(s.switch(10, true), Switch::Restored { slot: slot_a, dropped: 0 });
+        assert_eq!(s.descriptor(HIGH_BASE + 0x10_0000), T2 | LEAF | READ_ONLY);
+        assert_eq!(s.descriptor(0x10_0000), T1 | LEAF);
+        assert_eq!(s.get(STATE_OFFSET, GLOBALS), a_globals);
+        assert_eq!(s.get(COMPAT_L1, 0), a_compat0);
+        s.user = true;
+        assert_eq!(s.descriptor(0x20_0000), T2 | LEAF | READ_ONLY);
+        assert_eq!(s.descriptor(HIGH_BASE + 0x30_0000), T1 | LEAF);
+        s.user = false;
+
+        // Single-slot mode falls back to a full reset and keeps the label.
+        let mut s1 = slotted(&mut m, 1);
+        s1.map(0x10_0000, T1, true).unwrap();
+        s1.map_global(HIGH_BASE, T2, false).unwrap();
+        assert_eq!(s1.reset_current_and_kept(7), 0);
+        assert_eq!((s1.used(), s1.current_label(), s1.descriptor(0x10_0000), s1.descriptor(HIGH_BASE)), (0, 8, 0, 0));
+
+        // Slotted mode without an upper half (`!upper`) also falls back to a full reset (dropping inactive slots).
+        let mut s_no_upper = slotted(&mut m, 4);
+        assert!(matches!(s_no_upper.switch(10, false), Switch::New { .. }));
+        let slot0 = s_no_upper.current_slot();
+        s_no_upper.map(0x10_0000, T1, true).unwrap();
+        assert!(matches!(s_no_upper.switch(20, false), Switch::New { .. }));
+        s_no_upper.map(0x20_0000, T2, true).unwrap();
+        s_no_upper.upper = false;
+        assert_eq!(s_no_upper.reset_current_and_kept(20), s_no_upper.current_slot());
+        assert_eq!(
+            (s_no_upper.used(), s_no_upper.current_label(), s_no_upper.record(slot0, SLOT_PCID), s_no_upper.descriptor(0x20_0000)),
+            (0, 21, 0, 0),
+        );
     }
 }
