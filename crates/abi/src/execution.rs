@@ -3423,9 +3423,11 @@ pub mod cache {
     /// are): no code (`code_size` 0, `code` the code area's fill point when placed), never in L1, never entered or linked;
     /// in L2 and invalidated exactly as a block of the same source pages and guest bytes.
     pub const SYSTEM: u32 = 4;
-    /// Walk/lookup-only leaf flags (never stored in [`Block::flags`]): effective global (masked by `CR4.PGE`) and 2 MiB leaf.
+    /// Walk/lookup-only leaf flags (never stored in [`Block::flags`]): effective global (masked by `CR4.PGE`), 2 MiB
+    /// leaf, and whether `CR4.PGE` was enabled during the walk.
     pub const WALK_GLOBAL: u32 = 8;
     pub const WALK_LARGE: u32 = 32;
+    pub const WALK_PGE: u32 = 64;
     /// Retired per-block flags (`WALK_GLOBAL` = 8, former `INBOUND` = 16, `WALK_LARGE` = 32, former `OFF0`/`OFF1` = 8192/16384):
     /// always zero in `Block::flags`.
     pub const BLOCK_UNUSED_FLAGS: u32 = WALK_GLOBAL | 16 | WALK_LARGE | 8192 | 16384;

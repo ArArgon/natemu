@@ -964,6 +964,9 @@ impl cache::PlaceHost for State {
     fn page_answer(&self, va: u64) -> Option<(u64, u32)> {
         page_record::answer_peek(self, va)
     }
+    fn cr4_pge(&self) -> bool {
+        self.cpu.cr4 & CR4_PGE != 0
+    }
     fn record_links(&mut self, made: u64) {
         self.links += made;
     }
@@ -1234,7 +1237,7 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
         s.links += cache::drain_links(s.generation);
         let generation = s.generation;
         // A target killed as it was placed is neither linked to nor entered: its instruction is stepped.
-        let Some((target, _target_walked)) = find(&mut s) else {
+        let Some((target, target_walked)) = find(&mut s) else {
             if source.is_some() {
                 s.stale_links += 1;
             }
@@ -1257,11 +1260,12 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
             && !at_breakpoint(&s.cpu, s.cpu.rip)
             && !(target.flags & cache::block_by_id(src).flags & cache::STI_FIRST != 0 && s.cpu.rip == here)
         {
+            let target_global = target_walked & cache::WALK_GLOBAL != 0;
             let p = crate::perf::enter(crate::perf::PATCH);
-            match cache::link(src, tgt, here, exit) {
+            match cache::link(src, tgt, here, exit, target_global) {
                 cache::Linked::Made(n) => s.links += n,
                 // (U6: kept, and made at a later trip of any exit.)
-                cache::Linked::Deferred => cache::queue_link(src, tgt, here, exit, s.generation),
+                cache::Linked::Deferred => cache::queue_link(src, tgt, here, exit, s.generation, target_global),
                 _ => {}
             }
             crate::perf::leave(p);
@@ -1400,6 +1404,7 @@ enum SysFastOutcome {
     SkipLinkFast,
     L1Hit {
         id: u32,
+        global: bool,
         ran: Option<(&'static Block, u64)>,
     },
     PageKnown {
@@ -2161,7 +2166,7 @@ unsafe fn sys_fast(frame_ptr: *mut NativeFrame, elr: u64) -> SysFastOutcome {
                 }
             }
         }
-        if let Some(id) = cache::l1_current(rip, context) {
+        if let Some((id, global)) = cache::l1_current_with_global(rip, context) {
             let b = cache::block_by_id(id);
             if cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD) == cache::BLOCK_READY
                 && b.flags & (cache::DEAD | cache::SYSTEM | cache::STEP | cache::TAIL_FLAG | area::INTERPRETED) == 0
@@ -2169,7 +2174,7 @@ unsafe fn sys_fast(frame_ptr: *mut NativeFrame, elr: u64) -> SysFastOutcome {
                 && cache::gens_live(b)
             {
                 crate::perf::leave(p);
-                return SysFastOutcome::L1Hit { id, ran: cached_ran };
+                return SysFastOutcome::L1Hit { id, global, ran: cached_ran };
             }
         }
         cache::control().unified.sys_current_misses += 1;
@@ -2837,7 +2842,15 @@ unsafe fn guard_miss_fast(
     }
     crate::perf::leave(p);
     cache::control().fast_taken += 1;
-    cache::ctlb_fill(b, rip, w);
+    if !crate::cache_s1::guard_walk_compatible(b.flags, cache::user(b.context), w & cache::WALK_GLOBAL != 0) {
+        // Guard stub cannot be satisfied under this walk (e.g. supervisor `PTE.G` flipped 0 -> 1); overwrite any
+        // unlisted guard-stub `DL1` entry with a body entry (`L1_GLOBAL` / `L1_LISTED`) so subsequent `DL1` calls
+        // stop guard-missing.
+        cache::select_l1(context);
+        cache::fill_l1(rip, target_id, w);
+    } else {
+        cache::ctlb_fill(b, rip, w);
+    }
     let (target_entry, ac) = prepare_fast_enter(s, b, u64::from(hit0) + u64::from(hit1), false);
     unsafe { resume_exception(frame, target_entry, BLOCK_SPSR | frame.nzcv, ac) }
 }
@@ -2899,7 +2912,7 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
     let prev_reval = cache::control().revalidated;
     let (target, target_id, target_walked, from_l1, add_reval, add_page_hits) = match prefound {
         SysFastOutcome::SkipLinkFast | SysFastOutcome::None => return,
-        SysFastOutcome::L1Hit { id, .. } => {
+        SysFastOutcome::L1Hit { id, global, .. } => {
             let b = cache::block_by_id(id);
             if cache::state_acquire(b) & (cache::BLOCK_READY | cache::BLOCK_DEAD) != cache::BLOCK_READY
                 || b.flags & (cache::DEAD | cache::SYSTEM | cache::STEP | cache::TAIL_FLAG | area::INTERPRETED) != 0
@@ -2911,7 +2924,7 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
             {
                 return;
             }
-            (b, id, 0, true, false, 0)
+            (b, id, if global { cache::WALK_GLOBAL } else { 0 }, true, false, 0)
         }
         SysFastOutcome::Found { id, gpa0, flags0, f1, hit0, hit1, .. } => {
             let cand = cache::block_by_id(id);
@@ -2999,10 +3012,11 @@ unsafe fn link_fast(frame: &NativeFrame, elr: u64, prefound: SysFastOutcome) {
     s.links += cache::drain_links(generation);
     cache::control().unified.link_trips += 1;
     if !(target.flags & ran.flags & cache::STI_FIRST != 0 && rip == here) {
+        let target_global = target_walked & cache::WALK_GLOBAL != 0;
         let p = crate::perf::enter(crate::perf::PATCH);
-        match cache::link(ran_id, target_id, here, rip) {
+        match cache::link(ran_id, target_id, here, rip, target_global) {
             cache::Linked::Made(n) => s.links += n,
-            cache::Linked::Deferred => cache::queue_link(ran_id, target_id, here, rip, generation),
+            cache::Linked::Deferred => cache::queue_link(ran_id, target_id, here, rip, generation, target_global),
             _ => {}
         }
         crate::perf::leave(p);

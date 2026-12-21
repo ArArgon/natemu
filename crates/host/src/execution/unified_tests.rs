@@ -774,7 +774,7 @@ fn link_facts_for_builds_local_guarded_and_spec_facts() {
     local_t.context = 0x1003;
     local_t.source_gpa = [0x10_1000, u64::MAX];
     local_t.code_size = 16;
-    let f = link_facts_for(&source, &local_t, &local_t, source.rip, 0x10_1200, false, true);
+    let f = link_facts_for(&source, &local_t, &local_t, source.rip, 0x10_1200, false, true, false);
     assert_eq!(link_decide(f), Form::Local);
 
     // Target on another frame with GUARDED -> Form::Guarded; without GUARDED -> Form::Checked.
@@ -783,13 +783,32 @@ fn link_facts_for_builds_local_guarded_and_spec_facts() {
     guarded_t.source_gpa = [0x10_2000, u64::MAX];
     guarded_t.flags = cache::GUARDED;
     source.links[0].target = 0x10_2100;
-    let f_g = link_facts_for(&source, &guarded_t, &guarded_t, source.rip, 0x10_2100, false, true);
+    let f_g = link_facts_for(&source, &guarded_t, &guarded_t, source.rip, 0x10_2100, false, true, false);
     assert_eq!(link_decide(f_g), Form::Guarded);
+    // User CTLB guard also stays Form::Guarded when fetched through a global leaf.
+    let f_ug = link_facts_for(&source, &guarded_t, &guarded_t, source.rip, 0x10_2100, false, true, true);
+    assert_eq!(link_decide(f_ug), Form::Guarded);
+
+    // Supervisor guarded targets require matching walk globalness (CTLB <-> non-global, GTLB <-> global),
+    // falling back to Form::Checked on mismatch so direct links never loop on unfillable stubs.
+    let mut sup_src = source;
+    sup_src.rip = 0xffff_ff00_0000_1000;
+    sup_src.context = 0x1000; // CPL 0
+    sup_src.links[0].target = 0xffff_ff00_0000_2100;
+    let mut sup_ng = guarded_t;
+    sup_ng.rip = 0xffff_ff00_0000_2100;
+    sup_ng.context = 0x1000;
+    assert_eq!(link_decide(link_facts_for(&sup_src, &sup_ng, &sup_ng, sup_src.rip, sup_ng.rip, false, true, false)), Form::Guarded);
+    assert_eq!(link_decide(link_facts_for(&sup_src, &sup_ng, &sup_ng, sup_src.rip, sup_ng.rip, false, true, true)), Form::Checked);
+    let mut sup_g = sup_ng;
+    sup_g.flags = cache::GUARDED | cache::GUARDED_GLOBAL;
+    assert_eq!(link_decide(link_facts_for(&sup_src, &sup_g, &sup_g, sup_src.rip, sup_g.rip, false, true, true)), Form::Guarded);
+    assert_eq!(link_decide(link_facts_for(&sup_src, &sup_g, &sup_g, sup_src.rip, sup_g.rip, false, true, false)), Form::Checked);
 
     // x87 guess mismatch forces Form::Checked.
     let mut spec_t = guarded_t;
     spec_t.spec = 1;
-    let f_s = link_facts_for(&source, &spec_t, &spec_t, source.rip, 0x10_2100, false, true);
+    let f_s = link_facts_for(&source, &spec_t, &spec_t, source.rip, 0x10_2100, false, true, false);
     assert_eq!(link_decide(f_s), Form::Checked);
 
     // Position-independent translation with GUARDED | PIC matching page offset -> Form::GuardedPic.
@@ -798,7 +817,7 @@ fn link_facts_for_builds_local_guarded_and_spec_facts() {
     pic_t.source_gpa = [0x10_2000, u64::MAX];
     pic_t.flags = cache::TRANSLATION | cache::GUARDED | cache::PIC;
     source.links[0].target = 0x7777_0000_0100;
-    let f_p = link_facts_for(&source, &pic_t, &pic_t, source.rip, 0x7777_0000_0100, false, true);
+    let f_p = link_facts_for(&source, &pic_t, &pic_t, source.rip, 0x7777_0000_0100, false, true, false);
     assert_eq!(link_decide(f_p), Form::GuardedPic);
 }
 

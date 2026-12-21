@@ -23,7 +23,7 @@ pub use natemu_abi::execution::cache::{
     PIC, PIC_LEAD, PIC_TEST_AND, PIC_TEST_BODY, PIC_TEST_FORGE, PIC_TEST_FORGE_HALF,
     PIC_TEST_FORGE_NONCANONICAL, PIC_TEST_STR, PIC_TEST_SVC, REGION, RELOCATABLE, REUSE_CHECK,
     REUSE_OFF, SHADOWS, STEP, DROPS, DROP_SLOTS, STI_FIRST, SYSTEM, TAIL_FLAG, TIER0,
-    TRANSLATION, UNSHAREABLE, WALK_GLOBAL, WALK_LARGE, head_pc, is_dispatch_pc, store,
+    TRANSLATION, UNSHAREABLE, WALK_GLOBAL, WALK_LARGE, WALK_PGE, head_pc, is_dispatch_pc, store,
 };
 use core::sync::atomic::Ordering::{Acquire, Release};
 use natemu_abi::execution::cache::{MAX_RELOCS, RELOCS_SHIFT};
@@ -1968,6 +1968,11 @@ fn sys_current_invlpg(address: u64) {
 /// stub, the code TLB holds its page with the block's frame and generation (the stub's own test: such an entry
 /// outlives CR3 loads, the code TLB does not). The resident may then enter the block's body as the stub would.
 pub fn l1_current(rip: u64, context: u64) -> Option<u32> {
+    l1_current_with_global(rip, context).map(|(id, _)| id)
+}
+/// Like [`l1_current`], also reporting whether the matching `DL1` entry carries [`area::L1_GLOBAL`] (true iff a
+/// supervisor guarded/body entry was filled through an effectively global walk).
+pub fn l1_current_with_global(rip: u64, context: u64) -> Option<(u32, bool)> {
     let c = control();
     let t = c.l1_table as usize;
     if c.l1_contexts[t] != context || c.pic_test != 0 {
@@ -1982,16 +1987,19 @@ pub fn l1_current(rip: u64, context: u64) -> Option<u32> {
         if tag != rip {
             continue;
         }
-        let id = l1_block(t, i);
+        let owner = unsafe { l1_owner(t, i).read() };
+        let id = owner & area::L1_ID_MASK;
         if id == 0 {
             return None;
         }
+        let global = owner & area::L1_GLOBAL != 0;
         let b = block_by_id(id);
         if b.flags & GUARDED != 0 && target == block_guard_entry(code_of(b)) {
             let held = unsafe { ctlb_table().add(area::ctlb_slot(rip)).read() };
-            return (guards_on() && held == area::ctlb_entry(rip, b.source_gpa[0], b.page_generations[0])).then_some(id);
+            return (guards_on() && held == area::ctlb_entry(rip, b.source_gpa[0], b.page_generations[0]))
+                .then_some((id, global));
         }
-        return Some(id);
+        return Some((id, global));
     }
     None
 }
@@ -2389,6 +2397,7 @@ pub enum PlaceOutcome {
 pub trait PlaceHost {
     fn drain_epoch(&mut self) -> u64;
     fn page_answer(&self, va: u64) -> Option<(u64, u32)>;
+    fn cr4_pge(&self) -> bool;
     fn record_links(&mut self, made: u64);
 }
 
@@ -2718,7 +2727,8 @@ fn publish_and_prelink(
     if let PlaceOutcome::Ready(winner) = out
         && id_of(winner) == new_id
     {
-        let made = prelink_placed(winner, |va| host.page_answer(va));
+        let pge = host.cr4_pge();
+        let made = prelink_placed(winner, pge, |va| host.page_answer(va));
         host.record_links(made);
     }
     out
@@ -4026,10 +4036,13 @@ fn guard_lead(
         && walked & WALK_GLOBAL == 0
         && rip >> 47 == 0
         && area::ctlb_frame_ok(rip, source_gpa[0]);
+    // Only emit per-slot `CTLB` guards for non-global upper-half supervisor code once `CR4.PGE` is enabled
+    // (`WALK_PGE != 0`): during early boot with `CR4.PGE == 0`, `leaves` masks out `WALK_GLOBAL` even for `PTE.G = 1`
+    // kernel pages (`ntoskrnl`), so emitting `CTLB` stubs there would permanently trap on `GUARD_MISS` after `PGE = 1`.
     let sup_ng = guards_on()
         && !user(context)
         && !bits32(context)
-        && walked & WALK_GLOBAL == 0
+        && walked & (WALK_PGE | WALK_GLOBAL) == WALK_PGE
         && rip >> 47 == 0x1_ffff
         && area::ctlb_frame_ok(rip, source_gpa[0]);
     if user_ng || sup_ng {
@@ -5426,6 +5439,7 @@ fn build_link_plan(
     target: &Block,
     here: u64,
     to: u64,
+    target_global: bool,
 ) -> Option<(crate::cache_s1::LinkFacts, crate::cache_s1::Form, u64, &'static Block)> {
     use crate::cache_s1::Form;
     let code = code_of(target);
@@ -5437,6 +5451,7 @@ fn build_link_plan(
         to,
         bits32(source.context),
         true,
+        target_global,
     );
     let form = crate::cache_s1::link_decide(facts);
     let dest = match form {
@@ -5598,7 +5613,7 @@ fn record_link_stats(
 
 /// Pre-links direct (`Local`, `Guarded`, `GuardedPic`) constant exits of a freshly placed block `source` whose
 /// targets are already placed, live, synchronized (`behind(stamp) == 0`), and uninhibited by breakpoints or limits.
-fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u64, u32)>) -> u64 {
+fn prelink_placed(source: &Block, pge: bool, mut page_answer: impl FnMut(u64) -> Option<(u64, u32)>) -> u64 {
     use crate::cache_s1::Form;
     let c = control();
     if c.reuse == REUSE_CHECK
@@ -5638,9 +5653,10 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
             continue;
         }
         let mut l1_ok = false;
+        let mut l1_global = false;
         let target = if to == here {
             source
-        } else if let Some(tid) = l1_current(to, source.context) {
+        } else if let Some((tid, glob)) = l1_current_with_global(to, source.context) {
             let b = block_by_id(tid);
             if is_dead(b)
                 || b.flags & (SYSTEM | STEP | TAIL_FLAG | area::INTERPRETED) != 0
@@ -5651,12 +5667,13 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
             let (vw, vb) = area::x87_varied_bit(to);
             let varied = b.spec != 0 && (c.x87_varied[vw] & vb != 0);
             l1_ok = crate::cache_s1::peek_spec_ok(b.spec, varied, Some(source.spec));
+            l1_global = glob;
             b
         } else {
             source
         };
-        let target = if to == here || l1_ok {
-            target
+        let (target, target_global) = if to == here || l1_ok {
+            (target, l1_global)
         } else {
             let tp = to >> 12;
             let Some((gpa0, flags0)) = (if tp == sp {
@@ -5724,9 +5741,9 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
             if b.flags & (SYSTEM | STEP | DEAD | TAIL_FLAG | area::INTERPRETED) != 0 {
                 continue;
             }
-            b
+            (b, pge && flags0 & WALK_GLOBAL != 0)
         };
-        let Some((facts, form, dest, effective_code)) = build_link_plan(source, target, here, to) else {
+        let Some((facts, form, dest, effective_code)) = build_link_plan(source, target, here, to, target_global) else {
             continue;
         };
         if !matches!(form, Form::Local | Form::Guarded | Form::GuardedPic) {
@@ -5763,7 +5780,7 @@ fn prelink_placed(source: &Block, mut page_answer: impl FnMut(u64) -> Option<(u6
     total_made
 }
 
-pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
+pub fn link(source_id: u32, target_id: u32, here: u64, to: u64, target_global: bool) -> Linked {
     use crate::cache_s1::Form;
     let source = block_by_id(source_id);
     let target = block_by_id(target_id);
@@ -5774,7 +5791,7 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
     let code = code_of(target);
     let bits32_ctx = bits32(source.context);
     let named = |p: &LinkPoint| p.offset != 0 && pic::moved(p.target, source.rip, here, bits32_ctx) == to;
-    let Some((facts, mut form, mut dest, effective_code)) = build_link_plan(source, target, here, to) else {
+    let Some((facts, mut form, mut dest, effective_code)) = build_link_plan(source, target, here, to, target_global) else {
         control().unified.link_none[area::unified::NO_FORM] += 1;
         return Linked::None;
     };
@@ -5837,14 +5854,14 @@ pub fn link(source_id: u32, target_id: u32, here: u64, to: u64) -> Linked {
 /// U6 (hypothesis C): [`link`] deferred the exit of `source_id` to `target_id` for `synced`. Kept, to be made at this
 /// vCPU's next linker trips and misses ([`drain_links`]) instead of at this exit's own next trip: a peer that was in
 /// its resident when the target was stamped has usually left it by then, and the exit's next pass is linked.
-pub fn queue_link(source_id: u32, target_id: u32, here: u64, to: u64, generation: u64) {
+pub fn queue_link(source_id: u32, target_id: u32, here: u64, to: u64, generation: u64, target_global: bool) {
     let c = control();
     let key = u64::from(source_id) | u64::from(target_id) << 32;
     if c.link_queue.iter().any(|e| e[0] == key && e[1] == here && e[2] == to) {
         return;
     }
     let at = (c.link_queue_next as usize) % area::LINK_QUEUE;
-    c.link_queue[at] = [key, here, to, generation, 0];
+    c.link_queue[at] = [key, here, to, generation, u64::from(target_global) << 32];
     c.link_queue_next += 1;
     c.unified.links_queued += 1;
 }
@@ -5857,7 +5874,7 @@ pub fn drain_links(generation: u64) -> u64 {
     }
     let mut made = 0;
     for k in 0..area::LINK_QUEUE {
-        let [key, here, to, of, tries] = control().link_queue[k];
+        let [key, here, to, of, meta] = control().link_queue[k];
         if key == 0 {
             continue;
         }
@@ -5865,9 +5882,11 @@ pub fn drain_links(generation: u64) -> u64 {
         if of != generation {
             continue;
         }
+        let target_global = (meta >> 32) != 0;
+        let tries = meta & 0xffff_ffff;
         // (A retry is not another deferral: the counter keeps counting exits that had to wait.)
         let deferred = control().unified.links_deferred_synced;
-        let r = link(key as u32, (key >> 32) as u32, here, to);
+        let r = link(key as u32, (key >> 32) as u32, here, to, target_global);
         control().unified.links_deferred_synced = deferred;
         match r {
             Linked::Made(n) => {
@@ -5875,7 +5894,7 @@ pub fn drain_links(generation: u64) -> u64 {
                 control().unified.links_queue_made += 1;
             }
             Linked::Deferred if tries + 1 < area::LINK_QUEUE_TRIES => {
-                control().link_queue[k] = [key, here, to, of, tries + 1];
+                control().link_queue[k] = [key, here, to, of, (u64::from(target_global) << 32) | (tries + 1)];
             }
             _ => {}
         }

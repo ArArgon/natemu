@@ -15494,14 +15494,15 @@ mod tests {
         use natemu_abi::shared::Table;
         use std::sync::atomic::AtomicU64;
 
-        // 1. Production `leaves`: masks WALK_GLOBAL by CR4_PGE and ORs WALK_LARGE.
+        // 1. Production `leaves`: masks WALK_GLOBAL by CR4_PGE, records WALK_PGE, and ORs WALK_LARGE.
         let wg = cache::WALK_GLOBAL;
         let wl = cache::WALK_LARGE;
+        let wp = cache::WALK_PGE;
         assert_eq!(leaves(0, [wg, wg]), 0);
-        assert_eq!(leaves(exec::CR4_PGE, [wg, wg]), wg);
-        assert_eq!(leaves(exec::CR4_PGE, [wg, 0]), 0);
+        assert_eq!(leaves(exec::CR4_PGE, [wg, wg]), wg | wp);
+        assert_eq!(leaves(exec::CR4_PGE, [wg, 0]), wp);
         assert_eq!(leaves(0, [wg | wl, 0]), wl);
-        assert_eq!(leaves(exec::CR4_PGE, [wg, wg | wl]), wg | wl);
+        assert_eq!(leaves(exec::CR4_PGE, [wg, wg | wl]), wg | wp | wl);
 
         // 2. Production `share_target_global_eligible`: refuses global target without poisoning Block::flags.
         let b = test_block(0x1000, 0x2000, u64::MAX, 3, cache::RELOCATABLE, [1, 0], cache::BLOCK_READY);

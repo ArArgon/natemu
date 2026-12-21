@@ -1486,24 +1486,29 @@ def nonpcid_ng_kcode(n, mutate):
     """Non-PCID (`CR4.PCIDE == 0`) non-global upper-half supervisor code retention (`debug.pcid.check = true`):
     verifies upper-half non-global kernel code stays retained in `DL1` and per-slot `CTLB` across `P <-> Q` CR3
     switches (both indirect `DL1` calls and cross-page `Form::Guarded` links with near-zero guard misses after
-    warm-up), isolates per-CR3 remaps cleanly (away remap + CR3 reload and active remap + `INVLPG`), and delivers
-    `#PF` when unmapped in Q."""
+    warm-up), early-boot upper-half `G = 1` code compiled while `CR4.PGE == 0` stays unguarded and incurs zero
+    `guard_misses` / `drop_global` after `CR4.PGE = 1`, `PTE.G` 0->1 flips never fill `CTLB` or loop on guard miss,
+    per-CR3 remaps stay isolated (away remap + CR3 reload and active remap + `INVLPG`), and unmapped Q delivers `#PF`."""
     ROUNDS = 32
     HIGH_NG = 0xffff_ff00_0000_0000  # PML4[510]: per-root non-global supervisor upper-half region
     KNG = HIGH_NG + 0x1000
     KNG2 = HIGH_NG + 0x2000
-    # At KNG2+0x100: `jmp KNG+0x100` (rel32 = -0x1005 = 0xffffeffb), testing cross-page supervisor guarded links.
+    KBOOT = HIGH + 0x1000   # early-boot global upper-half code compiled under CR4.PGE == 0
+    KBOOT2 = HIGH + 0x2000  # caller on adjacent page jumping to KBOOT+0x100
+    # At +0x100: `jmp <prev_page>+0x100` (rel32 = -0x1005 = 0xffffeffb), testing cross-page supervisor links.
     kng2_bytes = bytes(0x100) + b'\xe9\xfb\xef\xff\xff'
     mem, bodies, checks = [], [], []
     for v in range(n):
         b = TB(v)
         p4, ph3, ph2, ph1, q4, qh3, qh2, qh1, h3, h2, h1 = (b + 0x1000 * k for k in range(11))
         k2 = 0x3BC000 + 0x1000 * v
+        kb2 = 0x3BE000 + 0x1000 * v
         sup_nl, sup_leaf = 0x23, 0x63  # P|RW|A (U=0, G=0); P|RW|A|D (U=0, G=0)
         # Both P and Q map KNG/KNG2 non-global to the same physical code frames during steady-state switching
         # (modeling Windows session-space win32k/cdd and Linux KPTI kernel text).
         mem += [
             (k2, kng2_bytes),
+            (kb2, kng2_bytes),
             (p4, qwords({0: LOW_PDPT | NONLEAF, 510: ph3 | sup_nl, 511: h3 | NONLEAF})),
             (ph3, qwords({0: ph2 | sup_nl})),
             (ph2, qwords({0: ph1 | sup_nl})),
@@ -1514,12 +1519,19 @@ def nonpcid_ng_kcode(n, mutate):
             (qh1, qwords({1: FR(v, FAC) | sup_leaf, 2: k2 | sup_leaf})),
             (h3, qwords({0: h2 | NONLEAF})),
             (h2, qwords({0: h1 | NONLEAF})),
-            (h1, qwords({3: FR(v, FG1) | sup_leaf | GLOBAL})),
+            (h1, qwords({1: FR(v, FBC) | sup_leaf | GLOBAL, 2: kb2 | sup_leaf | GLOBAL,
+                         3: FR(v, FG1) | sup_leaf | GLOBAL})),
         ]
         c = Checks(v, mutate)
         l = U.lab('ngk')
+        lg = U.lab('ngg')
         setup = (
-            cr4_or(PGE)
+            # Compile & link KBOOT2 -> KBOOT while CR4.PGE == 0 (Windows early-boot ntoskrnl pattern).
+            set_cr3(p4)
+            + c.value(call_v(KBOOT2) + '    mov eax, eax\n', [VAL(v, FBC)], 'early-boot KBOOT2 under CR4.PGE == 0')
+            + c.value(call_v(KBOOT2) + '    mov eax, eax\n', [VAL(v, FBC)], 'early-boot KBOOT2 linked under CR4.PGE == 0')
+            # Now enable CR4.PGE = 1 and warm KNG/KNG2 in both P and Q.
+            + cr4_or(PGE)
             + set_cr3(p4)
             + read(G)
             + call_v(KNG2)
@@ -1530,8 +1542,10 @@ def nonpcid_ng_kcode(n, mutate):
         loop_body = (
             set_cr3(p4)
             + c.value(call_v(KNG2) + '    mov eax, eax\n', [VAL(v, FAC)], 'P retains non-global upper-half code')
+            + c.value(call_v(KBOOT2) + '    mov eax, eax\n', [VAL(v, FBC)], 'P runs early-boot global KBOOT2 without guard miss')
             + set_cr3(q4)
             + c.value(call_v(KNG2) + '    mov eax, eax\n', [VAL(v, FAC)], 'Q retains non-global upper-half code')
+            + c.value(call_v(KBOOT2) + '    mov eax, eax\n', [VAL(v, FBC)], 'Q runs early-boot global KBOOT2 without guard miss')
         )
         c.count += (c.count - base_checks) * (ROUNDS - 1)
         tail = (
@@ -1558,11 +1572,22 @@ def nonpcid_ng_kcode(n, mutate):
             + c.value(call_v(KNG) + '    mov eax, eax\n', [VAL(v, FBC)], 'restored KNG in Q executes FBC')
             + set_cr3(p4)
             + c.value(call_v(KNG) + '    mov eax, eax\n', [VAL(v, FAC)], 'P still executes FAC after Q unmap/restore')
+            # Flip PTE.G 0 -> 1 on already-compiled CTLB-guarded KNG in P: must run via DL1 L1_GLOBAL body without
+            # populating CTLB or triggering repeated guard misses.
+            + pte(ph1, 1, FR(v, FAC) | sup_leaf | GLOBAL)
+            + mov('rax', KNG) + '    invlpg [rax]\n'
+            + f'    mov r12d, 16\n{lg}:\n'
+            + c.value(call_v(KNG) + '    mov eax, eax\n', [VAL(v, FAC)], 'PTE.G 0->1 flip on KNG runs cleanly without CTLB fill')
+            + f'    dec r12d\n    jnz {lg}\n'
+            + pte(ph1, 1, FR(v, FAC) | sup_leaf)
+            + mov('rax', KNG) + '    invlpg [rax]\n'
         )
+        c.count += 15  # 16 iterations of the `lg` loop (1 already counted above)
         text = setup + f'    mov r12d, {ROUNDS}\n{l}:\n' + loop_body + f'    dec r12d\n    jnz {l}\n' + tail
         checks.append(c)
         bodies.append(program(v, p4, text))
     counters = [
+        ('k1', 'pcid.switch.drop_global', '==', 0),
         ('k1', 'pcid.switch.restored', '>=', 2 * ROUNDS * n),
         ('k1', 'pcid.switch.reset', '<=', 0),
         ('k1', 'pcid.root_cache.kept', '>=', 2 * ROUNDS * n),

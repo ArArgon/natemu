@@ -197,8 +197,22 @@ pub const fn link_decide(f: LinkFacts) -> Form {
         Form::None
     }
 }
+/// Whether `code`'s guard stub (`CTLB` vs `GTLB`) matches the target page's effective global flag (`target_global`)
+/// under supervisor mode. User `CTLB` guards accept both `G=0` and `G=1` walks; supervisor `GUARDED_GLOBAL` (`GTLB`)
+/// requires `target_global == true`, and supervisor `GUARDED` (`CTLB`) requires `target_global == false`.
+/// A mismatch falls back to `Form::Checked` (DL1 body entry) so direct links never trap repeatedly on an unfillable
+/// guard stub (e.g., if `PTE.G` or `CR4.PGE` changes without invalidating the code page).
+pub const fn guard_walk_compatible(code_flags: u32, is_user: bool, target_global: bool) -> bool {
+    use natemu_abi::execution::cache::{GUARDED, GUARDED_GLOBAL, PIC};
+    if is_user || code_flags & (GUARDED | PIC) != GUARDED {
+        true
+    } else {
+        (code_flags & GUARDED_GLOBAL != 0) == target_global
+    }
+}
 /// Builds [`LinkFacts`] for an exit from `source` (`here`: the address it runs for) to `target` (`code`: its executable
-/// record) at `to`, using 32-bit addressing `bits32` and VM-wide slot availability `has_slot`.
+/// record) at `to`, using 32-bit addressing `bits32`, VM-wide slot availability `has_slot`, and whether the target's
+/// current walk is effectively global (`target_global`).
 #[allow(clippy::too_many_arguments)]
 pub fn link_facts_for(
     source: &Block,
@@ -208,6 +222,7 @@ pub fn link_facts_for(
     to: u64,
     bits32: bool,
     has_slot: bool,
+    target_global: bool,
 ) -> LinkFacts {
     use natemu_abi::execution::cache::GUARDED;
     use natemu_abi::execution::cache::PIC;
@@ -227,7 +242,8 @@ pub fn link_facts_for(
             && code.code_size != 0
             && same_frames
             && to >> 12 == here >> 12,
-        target_guarded: code.flags & (GUARDED | PIC) == GUARDED,
+        target_guarded: code.flags & (GUARDED | PIC) == GUARDED
+            && guard_walk_compatible(code.flags, code.context & 3 == 3, target_global),
         target_pic_guarded: code.flags & (GUARDED | PIC | TAIL_FLAG) == GUARDED | PIC
             && code.code_size != 0
             && (code.rip ^ to) & 0xfff == 0,
@@ -1079,12 +1095,18 @@ pub fn shared_at_ok(t: &Block, rip: u64, walked: u32) -> bool {
 }
 
 /// Effective leaf flags from source pages' raw walks (`[a, b]`, unused page `WALK_GLOBAL`): global iff every leaf has
-/// `PTE.G` AND `CR4.PGE` is enabled; large iff any leaf is `2 MiB`.
+/// `PTE.G` AND `CR4.PGE` is enabled; `WALK_PGE` iff `CR4.PGE` is enabled; large iff any leaf is `2 MiB`.
 #[inline(always)]
 pub const fn leaves(cr4: u64, [a, b]: [u32; 2]) -> u32 {
-    use natemu_abi::execution::{CR4_PGE, cache::WALK_LARGE};
-    let global = cr4 & CR4_PGE != 0 && a & b & WALK_GLOBAL != 0;
-    (if global { WALK_GLOBAL } else { 0 }) | (a | b) & WALK_LARGE
+    use natemu_abi::execution::{
+        CR4_PGE,
+        cache::{WALK_LARGE, WALK_PGE},
+    };
+    let pge = cr4 & CR4_PGE != 0;
+    let global = pge && a & b & WALK_GLOBAL != 0;
+    (if global { WALK_GLOBAL } else { 0 })
+        | (if pge { WALK_PGE } else { 0 })
+        | (a | b) & WALK_LARGE
 }
 
 /// Global eligibility gate for `cache::share`: effective global targets cannot be shared cleanly (no `UNSHAREABLE` poison).
