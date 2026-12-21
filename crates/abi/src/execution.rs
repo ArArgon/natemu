@@ -74,7 +74,9 @@ use crate::{
 /// 71: Removed legacy `SLOTTED`/`DETACHED` promotion (`PROMOTION_SLOT`/`IDENTICAL`/`FEXC`, `REQUEST_PROMOTE`,
 /// `PromotionNomination`/`PromotionDeferred`, `Control::multiblock`); Variant C hot-page promotion is the sole
 /// promotion implementation (`Control::promotion` boolean 0/1).
-pub const MODE: u64 = 71;
+/// 72: Non-global upper-half supervisor code guards in per-slot `CTLB`: `Block::GUARDED_GLOBAL = 1 << 27` distinguishes
+/// `GTLB`-guarded blocks from `CTLB`-guarded blocks, and `ctlb_entry` packs 26-bit frame + bit 26 upper-half tag.
+pub const MODE: u64 = 72;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -1128,9 +1130,8 @@ pub mod cache {
     pub const GTLB: usize = CTLB_LIST + 4 * CTLB_LIST_ENTRIES + 16 * 1024;
     pub const GTLB_ENTRIES: usize = 1 << 14;
     const _: () = assert!(GTLB % 4096 == 0 && GTLB + 8 * GTLB_ENTRIES <= ORACLE_IDS);
-    /// U6: whether a guarded block at `rip` is guarded by the global-page code TLB (an address of the upper half; the
-    /// user code TLB serves the lower one, [`ctlb_frame_ok`]).
-    pub const fn guard_global(rip: u64) -> bool {
+    /// Whether `rip` is in the canonical upper half (bit 63 set; x86-64 supervisor space).
+    pub const fn upper_half(rip: u64) -> bool {
         rip >> 63 != 0
     }
     /// The global-page code TLB's slot of linear address `va`'s page: its page number's low 14 bits.
@@ -1186,9 +1187,10 @@ pub mod cache {
     pub const fn ctlb_slot(va: u64) -> usize {
         (va >> 12) as usize & (CTLB_ENTRIES - 1)
     }
-    /// The entry that says `va`'s page is fetched from the 4 KiB frame at `gpa`: the frame's page number (below 2^28,
-    /// [`ctlb_frame_ok`]) and the page number's bits above the slot's (below 2^20 for a user address below 2^47), packed to
-    /// 48 bits, plus one (0 is empty): three move words build it.
+    /// The entry that says `va`'s page is fetched from the 4 KiB frame at `gpa`: a 26-bit frame page number (below
+    /// 2^26 - 1, [`ctlb_frame_ok`]), bit 26 upper-half tag (`(va >> 63) & 1`), bit 27 [`pic_page`], and bits 28-47
+    /// holding `va`'s 20 page-number bits above the slot's (`(va >> 27) & 0xf_ffff`), packed to 48 bits plus one
+    /// (0 is empty): three move words build it.
     ///
     /// U3 (guard A): bits 48-63 hold the low 16 bits of the frame's code generation as the filling vCPU read it after
     /// its mark (`generation`): a stub placed under an earlier generation of the frame does not compare equal, so a
@@ -1196,11 +1198,17 @@ pub mod cache {
     /// that wraps those 16 bits asks for a flush of the whole store first, `shared::bump_latched`.) A fourth move
     /// word builds them.
     ///
-    /// U6 (the position-independent guard): the frame's page number is below 2^27 - 1 and bit 27 is [`pic_page`] of
-    /// the address: a function of the address alone, so an absolute block's stub builds it with the rest, and a
-    /// position-independent translation's stub ([`guard_words_pic`]), which takes the page from x0, asks for it set.
+    /// U6 (the position-independent guard): bit 27 is [`pic_page`] of the address (always 0 for upper-half pages),
+    /// so an absolute block's stub builds it with the rest, and a position-independent translation's stub
+    /// ([`guard_words_pic`]), which takes the page from x0, asks for it set.
+    ///
+    /// MODE 72 (non-global kernel code retention): bit 26 keeps lower-half user (`0`) and upper-half supervisor (`1`)
+    /// entries strictly disjoint in the per-slot `CTLB`, while the 26-bit frame field covers up to 256 GiB (well above
+    /// [`super::MAX_GUEST_PAGES`]).
     pub const fn ctlb_entry(va: u64, gpa: u64, generation: u32) -> u64 {
-        (((gpa >> 12) | (pic_page(va) as u64) << 27 | (va >> 27) << 28) + 1) | (generation as u64 & 0xffff) << 48
+        let upper = (va >> 63) & 1;
+        (((gpa >> 12) | upper << 26 | (pic_page(va) as u64) << 27 | ((va >> 27) & 0xf_ffff) << 28) + 1)
+            | (generation as u64 & 0xffff) << 48
     }
     /// U6: whether position-independent code can run at `va`'s page: its moves' reach (`WIDE_REACH` = 2 GiB either way,
     /// and the next page for a block's end) stays in the lower canonical half without wrapping (matching lower-half
@@ -1212,7 +1220,17 @@ pub mod cache {
     }
     /// The frame (its page number) a code-TLB entry names; an empty one names none.
     pub const fn ctlb_frame(entry: u64) -> Option<u64> {
-        if entry == 0 { None } else { Some(((entry & ((1 << 48) - 1)) - 1) & ((1 << 27) - 1)) }
+        if entry == 0 { None } else { Some(((entry & ((1 << 48) - 1)) - 1) & ((1 << 26) - 1)) }
+    }
+    /// Decodes a live `CTLB` slot + entry back into `(canonical_page_va, frame_page_number)`.
+    pub const fn ctlb_va_frame(slot: u64, entry: u64) -> Option<(u64, u64)> {
+        if entry == 0 {
+            return None;
+        }
+        let x = (entry & ((1 << 48) - 1)) - 1;
+        let low47 = ((x >> 28) << 27) | ((slot & (CTLB_ENTRIES as u64 - 1)) << 12);
+        let va = if (x >> 26) & 1 != 0 { 0xffff_8000_0000_0000 | low47 } else { low47 };
+        Some((va, x & ((1 << 26) - 1)))
     }
     /// Whether a code-TLB entry is `va`'s page from the frame at `gpa`, under any generation.
     pub const fn ctlb_names(entry: u64, va: u64, gpa: u64) -> bool {
@@ -1302,18 +1320,26 @@ pub mod cache {
     /// +56 b GUARD_MISS
     /// +60 brk #0                                never reached
     /// ```
-    pub const fn guard_words(at: u64, entry: u64, rip: u64, gpa: u64, generation: u32, guest_state_va: u64) -> [u32; 16] {
-        // U6: a block of the upper half reads the global-page code TLB, and its miss rebuilds its RIP with a `movn`
-        // (bits 48-63 are ones).
-        let global = guard_global(rip);
-        let a = if global {
+    pub const fn guard_words(
+        at: u64,
+        entry: u64,
+        rip: u64,
+        gpa: u64,
+        generation: u32,
+        guest_state_va: u64,
+        global_guard: bool,
+    ) -> [u32; 16] {
+        // `global_guard` selects `GTLB` vs per-slot `CTLB`; `upper` selects `movn` to rebuild an upper-half RIP
+        // (bits 48-63 are ones) on miss for both global (`GTLB`) and non-global (`CTLB`) upper-half supervisor blocks.
+        let upper = upper_half(rip);
+        let a = if global_guard {
             ctlb_delta(guest_state_va) + (GTLB - CTLB) as i64 + 8 * gtlb_slot(rip) as i64
         } else {
             ctlb_delta(guest_state_va) + 8 * ctlb_slot(rip) as i64
         };
         let off = a.rem_euclid(4096) as u32;
         let pages = if a >= 0 { 0x9140_0000u32 | ((a >> 12) as u32) << 10 } else { 0xd140_0000 | (((off as i64 - a) >> 12) as u32) << 10 };
-        let e = if global { gtlb_entry(rip, gpa, generation) } else { ctlb_entry(rip, gpa, generation) };
+        let e = if global_guard { gtlb_entry(rip, gpa, generation) } else { ctlb_entry(rip, gpa, generation) };
         const fn mov(keep: bool, hw: u32, v: u64, rd: u32) -> u32 {
             (if keep { 0xf280_0000u32 } else { 0xd280_0000 }) | hw << 21 | ((v >> (16 * hw)) as u32 & 0xffff) << 5 | rd
         }
@@ -1332,19 +1358,18 @@ pub mod cache {
             0xb500_0001 | 2 << 5,
             b(at + 36, entry),
             0x1000_0001,
-            if global { 0x9280_0000 | (!rip as u32 & 0xffff) << 5 } else { mov(false, 0, rip, 0) },
+            if upper { 0x9280_0000 | (!rip as u32 & 0xffff) << 5 } else { mov(false, 0, rip, 0) },
             mov(true, 1, rip, 0),
             mov(true, 2, rip, 0),
             b(at + 56, head_at(at + 56, GUARD_MISS as u64)),
             0xd420_0000,
         ]
     }
-    /// A block of a user page at `va` from the frame at `gpa` can have a code-TLB entry: the frame's page number fits 28
-    /// bits and the address is a user one below 2^47.
+    const _: () = assert!(super::MAX_GUEST_PAGES < (1 << 26) - 1);
+    /// A block of a canonical page at `va` from the frame at `gpa` can have a per-slot code-TLB entry: the frame's
+    /// page number fits 26 bits (`< 2^26 - 1`, so `+ 1` never carries into bit 26 `upper`) and `va` is canonical.
     pub const fn ctlb_frame_ok(va: u64, gpa: u64) -> bool {
-        // (Review S3: below 2^27 - 1, so the frame plus one carries into no other field and the entry stays below
-        // 2^48: three move words never build an empty 0.)
-        gpa >> 12 < (1 << 27) - 1 && va >> 47 == 0
+        gpa >> 12 < (1 << 26) - 1 && (va >> 47 == 0 || va >> 47 == 0x1_ffff)
     }
     /// The dispatcher's data tables: table t's entry i two words at `DL1 + 16 (t L1_ENTRIES + i)`: the RIP it serves
     /// ([`DL1_EMPTY`]: none) and the address to branch to. Filling or emptying one is two stores: no code is written,
@@ -3444,18 +3469,24 @@ pub mod cache {
     /// [`super::INTERPRETED_CONTEXT`]): the resident's lookups in translatable state never find one, and the interpreter's
     /// own (the runtime's `cache::interpreted_at`) finds only these.
     pub const INTERPRETED: u32 = 32768;
-    /// Frame-keyed plan 8.2: an absolute block of a user context on one linear page, placed with a guard stub in the
-    /// [`GUARD_LEAD`] bytes before its code ([`Block::guard_entry`]): links from other pages and L1 entries enter there, and
-    /// it enters the block only if the code TLB holds the block's page and frame ([`ctlb_entry`]), so they outlive CR3 loads.
-    /// (Bits 16-23 hold the relocations' count, [`RELOCS_SHIFT`].)
+    /// Frame-keyed plan 8.2 / U6 / MODE 72: a single-page block (lower-half user, non-global upper-half supervisor,
+    /// global upper-half supervisor with [`GUARDED_GLOBAL`], or lower-half `PIC` translation) placed with a guard stub
+    /// [`Block::guard_lead`] bytes before its code ([`Block::guard_entry`]): links from other pages and non-global L1
+    /// entries enter there, and it enters the block only if [`CTLB`] (or [`GTLB`] when [`GUARDED_GLOBAL`] is set) holds
+    /// the block's page, frame, and generation, so they outlive CR3 loads. (Bits 16-23 hold the relocations' count,
+    /// [`RELOCS_SHIFT`].)
     pub const GUARDED: u32 = 1 << 24;
     /// Block compiled synchronously by the EL1 Tier-0 template compiler (diagnostic/stats flag).
     pub const TIER0: u32 = 1 << 26;
+    /// Set alongside [`GUARDED`] when an upper-half supervisor block's guard stub checks [`GTLB`] (global page);
+    /// clear when a [`GUARDED`] block's stub checks per-slot [`CTLB`] (lower-half user or non-global upper-half supervisor).
+    pub const GUARDED_GLOBAL: u32 = 1 << 27;
     /// Variant C single-page multiblock region (`RegionStop[]` follows `Site[]`; may carry `RELOCATABLE`, `TRANSLATION`, and `PIC`, with `Reloc[]` after `RegionStop[]`).
     pub const REGION: u32 = 1 << 29;
     const _: () = assert!(
-        TAIL_FLAG & (GUARDED | TIER0 | REGION | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0
-            && REGION & (GUARDED | TAIL_FLAG | TIER0 | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0
+        TAIL_FLAG & (GUARDED | TIER0 | GUARDED_GLOBAL | REGION | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0
+            && GUARDED_GLOBAL & (GUARDED | TAIL_FLAG | TIER0 | REGION | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0
+            && REGION & (GUARDED | TAIL_FLAG | TIER0 | GUARDED_GLOBAL | (MAX_RELOCS << RELOCS_SHIFT) | 0xffff) == 0
     );
     /// The guard stub's bytes (12 words), before a [`GUARDED`] block's code, keeping it 16-byte aligned.
     pub const GUARD_LEAD: u32 = 64;
@@ -3540,7 +3571,15 @@ pub mod cache {
                 };
                 guard_words_pic(at, target, self.source_gpa[0], self.page_generations[0], guest_state_va)
             } else {
-                guard_words(at, self.entry() - CODE_VA, self.rip, self.source_gpa[0], self.page_generations[0], guest_state_va)
+                guard_words(
+                    at,
+                    self.entry() - CODE_VA,
+                    self.rip,
+                    self.source_gpa[0],
+                    self.page_generations[0],
+                    guest_state_va,
+                    self.flags & GUARDED_GLOBAL != 0,
+                )
             }
         }
         /// Frame-keyed plan 8.2: a [`GUARDED`] block's guard stub, the [`GUARD_LEAD`] bytes before its code: where links
@@ -7512,21 +7551,20 @@ mod tests {
     }
     #[test]
     fn ctlb_entry_packs_frame_and_page_and_is_never_empty() {
-        use super::cache::{CTLB_ENTRIES, ctlb_entry, ctlb_frame_ok, ctlb_slot};
-        let (va, gpa) = (0x7fff_1234_5000u64, 0x7f_ffff_f000u64);
-        assert!(ctlb_frame_ok(va, gpa - 4096) && !ctlb_frame_ok(1 << 47, gpa) && !ctlb_frame_ok(va, 1 << 40) && !ctlb_frame_ok(va, gpa));
+        use super::cache::{CTLB_ENTRIES, ctlb_entry, ctlb_frame, ctlb_frame_ok, ctlb_names, ctlb_slot, ctlb_va_frame};
+        let (va, gpa) = (0x7fff_1234_5000u64, ((1u64 << 26) - 1) << 12);
+        assert!(ctlb_frame_ok(va, gpa - 4096) && !ctlb_frame_ok(1 << 47, gpa - 4096) && !ctlb_frame_ok(va, 1 << 40) && !ctlb_frame_ok(va, gpa));
         // The largest entry a placement can make still fits 48 bits and is not empty.
         assert!(ctlb_entry((1 << 47) - 4096, gpa - 4096, 0) < 1 << 48);
         assert_eq!(ctlb_entry(0, 0, 0), 1, "0 is empty");
-        assert!(ctlb_entry(va, gpa, 0) < 1 << 48, "three move words, and a fourth for the generation");
+        assert!(ctlb_entry(va, gpa - 4096, 0) < 1 << 48, "three move words, and a fourth for the generation");
         // Two pages of one slot, or two frames, give two entries.
         let other = va + (CTLB_ENTRIES as u64) * 4096;
         assert_eq!(ctlb_slot(va), ctlb_slot(other));
-        assert_ne!(ctlb_entry(va, gpa, 0), ctlb_entry(other, gpa, 0));
-        assert_ne!(ctlb_entry(va, gpa, 0), ctlb_entry(va, gpa - 4096, 0));
+        assert_ne!(ctlb_entry(va, gpa - 4096, 0), ctlb_entry(other, gpa - 4096, 0));
+        assert_ne!(ctlb_entry(va, gpa - 4096, 0), ctlb_entry(va, gpa - 8192, 0));
         // U3 (guard A): two generations of one page and frame give two entries, down to 65,536 apart, where the bump
         // that gets there asks for a flush first; the frame and the page read back whatever the generation.
-        use super::cache::{ctlb_frame, ctlb_names};
         assert_ne!(ctlb_entry(va, gpa - 4096, 7), ctlb_entry(va, gpa - 4096, 8));
         assert_ne!(ctlb_entry(va, gpa - 4096, 0xffff), ctlb_entry(va, gpa - 4096, 0x1_0000));
         assert_eq!(ctlb_entry(va, gpa - 4096, 7), ctlb_entry(va, gpa - 4096, 0x1_0007), "the wrap");
@@ -7534,9 +7572,26 @@ mod tests {
         for generation in [0, 1, 0xffff, 0x1234_5678] {
             let e = ctlb_entry(va, gpa - 4096, generation);
             assert_eq!(ctlb_frame(e), Some((gpa - 4096) >> 12));
+            assert_eq!(ctlb_va_frame(ctlb_slot(va) as u64, e), Some((va, (gpa - 4096) >> 12)));
             assert!(ctlb_names(e, va, gpa - 4096) && !ctlb_names(e, other, gpa - 4096) && !ctlb_names(e, va, gpa - 8192));
         }
+        // MODE 72: canonical upper-half supervisor addresses pack with bit 26 set, bit 27 clear, and lossless VA decode.
+        for uva in [0xffff_8000_0000_0000u64, 0xffff_f800_1234_5000, 0xffff_ffff_ffff_f000] {
+            assert!(ctlb_frame_ok(uva, gpa - 4096) && !ctlb_frame_ok(uva, gpa));
+            let lva = uva & ((1 << 47) - 1);
+            assert_eq!(ctlb_slot(uva), ctlb_slot(lva));
+            let eu = ctlb_entry(uva, gpa - 4096, 0xabcd);
+            let el = ctlb_entry(lva, gpa - 4096, 0xabcd);
+            assert_ne!(eu, el, "upper and lower halves sharing low 47 bits stay disjoint");
+            assert_eq!(eu >> 48, 0xabcd, "upper bits of VA must not corrupt generation");
+            assert_eq!((eu & ((1 << 48) - 1)) - 1 >> 27 & 1, 0, "upper-half entry never sets pic bit");
+            assert_eq!(ctlb_frame(eu), Some((gpa - 4096) >> 12));
+            assert_eq!(ctlb_va_frame(ctlb_slot(uva) as u64, eu), Some((uva, (gpa - 4096) >> 12)));
+            assert!(ctlb_names(eu, uva, gpa - 4096) && !ctlb_names(eu, lva, gpa - 4096));
+        }
+        assert!(!ctlb_frame_ok(0xfffe_ffff_ffff_f000, 0x1000));
         assert_eq!(ctlb_frame(0), None);
+        assert_eq!(ctlb_va_frame(0, 0), None);
     }
     #[test]
     fn block_size_alignment_and_record_id_bounds() {
@@ -7564,7 +7619,7 @@ mod tests {
                     let entry = at + 0x400;
                     let gpa = 0x1234_5000u64;
                     for generation in [0u32, 1, 0xfffe, 0x1_0000, 0x1234_abcd] {
-                        let w = guard_words(at, entry, rip, gpa, generation, gsv);
+                        let w = guard_words(at, entry, rip, gpa, generation, gsv, false);
                         assert_eq!(w[0], 0xd503_201f, "nop: the only word a forwarding patch may change");
                         let pages = u64::from(w[1] >> 10 & 0xfff) << 12;
                         let x1 = if w[1] & 0xff00_0000 == 0x9100_0000 { gsv.wrapping_add(pages) } else { gsv.wrapping_sub(pages) };
@@ -7651,6 +7706,11 @@ mod tests {
             let other = rip ^ (CTLB_ENTRIES as u64) << 12;
             assert!(!passes(other, &table_with(filled)), "another page of the slot");
             assert!(!passes(rip, &table_with(ctlb_entry(other, gpa, generation))));
+            // An upper-half CTLB entry in the same slot (bit 26 set, bit 27 clear) is rejected by PIC guard stubs.
+            let upper = 0xffff_8000_0000_0000 | (rip & ((1 << 47) - 1));
+            assert_eq!(ctlb_slot(upper), ctlb_slot(rip));
+            assert!(!passes(rip, &table_with(ctlb_entry(upper, gpa, generation))), "upper-half supervisor entry");
+            assert!(!passes(upper, &table_with(ctlb_entry(upper, gpa, generation))), "upper-half x0");
         }
         // A page that cannot run position-independent code has an entry no such stub accepts (and an absolute
         // block's stub of that page builds the very same entry: `guard_words` uses `ctlb_entry`).
@@ -7684,31 +7744,43 @@ mod tests {
         // U6: the stub of a block of the upper half, decoded as the CPU runs it: the slot is the global-page code
         // TLB's, the compared value its entry, and the miss leaves the whole 64-bit RIP in x0.
         use super::cache::{
-            CTLB, GTLB, GTLB_ENTRIES, ctlb_delta, ctlb_entry, ctlb_slot, gtlb_entry, gtlb_frame, gtlb_frame_ok,
-            gtlb_names, gtlb_slot, guard_global, guard_words,
+            CTLB, GTLB, GTLB_ENTRIES, ctlb_delta, ctlb_entry, ctlb_frame_ok, ctlb_slot, gtlb_entry, gtlb_frame,
+            gtlb_frame_ok, gtlb_names, gtlb_slot, guard_words, upper_half,
         };
         let gpa = 0x1234_5000u64;
         for block in [0u64, 1, 300, 509, 510, 511] {
             let gsv = 0xffff_8f00_0000_0000u64 | block << 21 | 0x7000;
             for rip in [0xffff_ffff_8100_0000u64, 0xffff_ffff_81ab_cdef, 0xffff_ffff_c012_3456, 0xffff_8000_0000_0000, u64::MAX - 15] {
-                assert!(guard_global(rip) && gtlb_frame_ok(rip, gpa));
+                assert!(upper_half(rip) && gtlb_frame_ok(rip, gpa) && ctlb_frame_ok(rip, gpa));
                 for generation in [0u32, 1, 0xfffe, 0x1_0000, 0x1234_abcd] {
-                    let w = guard_words(0x3_0000, 0x3_0400, rip, gpa, generation, gsv);
-                    assert_eq!(w[0], 0xd503_201f);
-                    let pages = u64::from(w[1] >> 10 & 0xfff) << 12;
-                    let x1 = if w[1] & 0xff00_0000 == 0x9100_0000 { gsv.wrapping_add(pages) } else { gsv.wrapping_sub(pages) };
-                    let slot = x1 + u64::from(w[2] >> 10 & 0xfff) * 8;
-                    assert_eq!(slot as i64 - gsv as i64, ctlb_delta(gsv) + (GTLB - CTLB) as i64 + 8 * gtlb_slot(rip) as i64);
-                    let e = (3..7).fold(0u64, |v, k| v | u64::from(w[k] >> 5 & 0xffff) << (16 * (k - 3)));
-                    assert_eq!(e, gtlb_entry(rip, gpa, generation));
-                    assert_eq!(w[11] & 0xffe0_001f, 0x9280_0000, "movn x0");
-                    let mut x0 = !u64::from(w[11] >> 5 & 0xffff);
-                    for (k, hw) in [(12, 1u32), (13, 2)] {
-                        assert_eq!(w[k] & 0xffe0_001f, 0xf280_0000 | hw << 21, "movk x0");
-                        x0 = x0 & !(0xffff << (16 * hw)) | u64::from(w[k] >> 5 & 0xffff) << (16 * hw);
+                    for global_guard in [true, false] {
+                        let w = guard_words(0x3_0000, 0x3_0400, rip, gpa, generation, gsv, global_guard);
+                        assert_eq!(w[0], 0xd503_201f);
+                        let pages = u64::from(w[1] >> 10 & 0xfff) << 12;
+                        let x1 = if w[1] & 0xff00_0000 == 0x9100_0000 { gsv.wrapping_add(pages) } else { gsv.wrapping_sub(pages) };
+                        let slot = x1 + u64::from(w[2] >> 10 & 0xfff) * 8;
+                        let expected_delta = if global_guard {
+                            ctlb_delta(gsv) + (GTLB - CTLB) as i64 + 8 * gtlb_slot(rip) as i64
+                        } else {
+                            ctlb_delta(gsv) + 8 * ctlb_slot(rip) as i64
+                        };
+                        assert_eq!(slot as i64 - gsv as i64, expected_delta);
+                        let e = (3..7).fold(0u64, |v, k| v | u64::from(w[k] >> 5 & 0xffff) << (16 * (k - 3)));
+                        let expected_entry = if global_guard {
+                            gtlb_entry(rip, gpa, generation)
+                        } else {
+                            ctlb_entry(rip, gpa, generation)
+                        };
+                        assert_eq!(e, expected_entry);
+                        assert_eq!(w[11] & 0xffe0_001f, 0x9280_0000, "movn x0");
+                        let mut x0 = !u64::from(w[11] >> 5 & 0xffff);
+                        for (k, hw) in [(12, 1u32), (13, 2)] {
+                            assert_eq!(w[k] & 0xffe0_001f, 0xf280_0000 | hw << 21, "movk x0");
+                            x0 = x0 & !(0xffff << (16 * hw)) | u64::from(w[k] >> 5 & 0xffff) << (16 * hw);
+                        }
+                        assert_eq!(x0, rip);
+                        assert!((1..16).all(|k| !crate::shared::patchable(w[k], 0x1400_0000) || k == 9 || k == 14));
                     }
-                    assert_eq!(x0, rip);
-                    assert!((1..16).all(|k| !crate::shared::patchable(w[k], 0x1400_0000) || k == 9 || k == 14));
                 }
             }
         }
@@ -7724,7 +7796,7 @@ mod tests {
         let top = ((1u64 << 27) - 2) << 12;
         assert!(gtlb_frame_ok(u64::MAX, top) && !gtlb_frame_ok(u64::MAX, top + 4096));
         assert!(gtlb_entry(u64::MAX, top, 0) < 1 << 48);
-        assert!(!gtlb_frame_ok(0x7fff_ffff_f000, gpa) && !gtlb_frame_ok(0xfffe_ffff_ffff_f000, gpa) && !guard_global(0x7fff_ffff_f000));
+        assert!(!gtlb_frame_ok(0x7fff_ffff_f000, gpa) && !gtlb_frame_ok(0xfffe_ffff_ffff_f000, gpa) && !upper_half(0x7fff_ffff_f000));
         for generation in [0, 0xffff, 0x1234_5678] {
             let e = gtlb_entry(va, gpa, generation);
             assert_eq!(gtlb_frame(e), Some(gpa >> 12));
@@ -7921,7 +7993,7 @@ mod tests {
         assert!((META_BYTES >> 4) < L1_GLOBAL as usize);
         assert_eq!(core::mem::size_of::<Block>() % 16, 0);
         assert_eq!(
-            BLOCK_UNUSED_FLAGS & (DEAD | STEP | SYSTEM | RELOCATABLE | STI_FIRST | PIC | UNSHAREABLE | TRANSLATION | INSTANCE | INTERPRETED | GUARDED | TAIL_FLAG | TIER0 | REGION),
+            BLOCK_UNUSED_FLAGS & (DEAD | STEP | SYSTEM | RELOCATABLE | STI_FIRST | PIC | UNSHAREABLE | TRANSLATION | INSTANCE | INTERPRETED | GUARDED | TAIL_FLAG | TIER0 | GUARDED_GLOBAL | REGION),
             0
         );
         // The data tables: two words (the RIP, the address to branch to) per slot, a set's two ways 32 bytes, one 2 MiB
@@ -9598,7 +9670,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 71);
+        assert_eq!(MODE, 72);
         assert_eq!(cache::REGION, 1 << 29);
         assert_eq!(core::mem::offset_of!(cache::Block, span_lo), core::mem::offset_of!(cache::Block, spec) + 4);
         assert_eq!(core::mem::offset_of!(cache::Block, region_stops), core::mem::offset_of!(cache::Block, spec) + 6);

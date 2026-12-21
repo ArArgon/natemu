@@ -259,12 +259,8 @@ fn retry_capacity(space: &mut Space<Tlb>, mut install: impl FnMut(&mut Space<Tlb
         other => other,
     }
 }
-/// PCID stage 2: `va` may hold a global translation in a slot (an all-ones or ROM shadow, whose leaf's G is not known):
-/// [`Space::mark_global`].
-pub fn mark_global(va: u64) {
-    space(false).mark_global(va)
-}
-/// [`mark_global`] in the space of `cpl` (a CPL 3 upper-half shadow is outside the supervisor space's kept half).
+/// PCID stage 2: `va` may hold a global translation in a slot in the space of `cpl` (a CPL 3 upper-half shadow is
+/// outside the supervisor space's kept half): [`Space::mark_global`].
 pub fn mark_global_in(cpl: u64, va: u64) {
     space(user(cpl)).mark_global(va)
 }

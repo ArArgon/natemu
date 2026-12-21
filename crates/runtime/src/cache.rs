@@ -19,7 +19,7 @@ use natemu_abi::code_object::{Header, RegionStop, Reloc, Site};
 pub use crate::cache_s1::{MappedPage, PublishOutcome, state_acquire};
 pub use natemu_abi::execution::cache::{
     BLOCK_DEAD, BLOCK_READY, BLOCK_UNSHAREABLE, Block, CODE_VA, DEAD, DISPATCH,
-    DISPATCH_MISS, FLUSH, GUARDED, GUARD_LEAD, HV_TLB, INSTANCE, LEAF_DIRTY, MAX_VCPUS, PAGES,
+    DISPATCH_MISS, FLUSH, GUARDED, GUARDED_GLOBAL, GUARD_LEAD, HV_TLB, INSTANCE, LEAF_DIRTY, MAX_VCPUS, PAGES,
     PIC, PIC_LEAD, PIC_TEST_AND, PIC_TEST_BODY, PIC_TEST_FORGE, PIC_TEST_FORGE_HALF,
     PIC_TEST_FORGE_NONCANONICAL, PIC_TEST_STR, PIC_TEST_SVC, REGION, RELOCATABLE, REUSE_CHECK,
     REUSE_OFF, SHADOWS, STEP, DROPS, DROP_SLOTS, STI_FIRST, SYSTEM, TAIL_FLAG, TIER0,
@@ -1567,11 +1567,12 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
     // otherwise never learn that its period began.)
     let low = low_cr3();
     let (direct, direct_pic) = {
-        let f = block_by_id(id).flags;
-        let non_global = !area::guard_global(rip);
+        let b = block_by_id(id);
+        let f = b.flags;
+        let non_global_user = f & GUARDED_GLOBAL == 0 && user(b.context);
         (
-            low && f & GUARDED != 0 && f & (PIC | TRANSLATION | INSTANCE) == 0 && non_global,
-            low && f & (GUARDED | PIC) == GUARDED | PIC && non_global,
+            low && f & GUARDED != 0 && f & (PIC | TRANSLATION | INSTANCE) == 0 && non_global_user,
+            low && f & (GUARDED | PIC) == GUARDED | PIC && non_global_user,
         )
     };
     let (context, flags, span_first, span_last, source_gpa, entry, guard_va) = {
@@ -1586,14 +1587,21 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
             first,
             last,
             b.source_gpa,
-            // (U6: a global page's guarded block is entered at its body, as an unguarded global block is: this
-            // entry is listed and emptied as global entries are, and only direct links use the stub.)
+            // (U6: a global page's guarded block (`GUARDED_GLOBAL`) — or a non-global supervisor guarded block
+            // fetched through a global leaf (`!user && WALK_GLOBAL`), whose walk `fetch_walk` does not record in
+            // `root_cache` and `ctlb_fill` does not put in `CTLB` — is entered at its body, as an unguarded global
+            // block is: this entry is listed and emptied as global entries are, and only direct links use the stub.
+            // A non-global supervisor guarded block (`GUARDED` without `GUARDED_GLOBAL`) fetched through a non-global
+            // leaf enters at its `CTLB` guard stub, just like a user guarded block, so `tlb(false)` keeps its DL1
+            // entry across CR3 switches.)
             // (U6: a guarded position-independent translation's at its stub, which takes the page from x0;
             // in a low-CR3 period, enter directly at `AND_PAGE; STORE_BASE` (`block_full_entry`), listed on
             // `LIN_LOCAL` and emptied on CR3 load / INVLPG / #PF / R4 kill.)
             // (U6, u6-locks: an absolute user guarded block's at its body too in a low-CR3 period: listed and
             // emptied as an unguarded block's entry, in this vCPU's own table.)
-            if b.flags & (GUARDED | PIC) == GUARDED && (area::guard_global(b.rip) || direct) {
+            if b.flags & (GUARDED | PIC) == GUARDED
+                && (b.flags & GUARDED_GLOBAL != 0 || direct || (!user(b.context) && walked & WALK_GLOBAL != 0))
+            {
                 block_entry(code_blk)
             } else if direct_pic {
                 block_full_entry(code_blk)
@@ -2812,20 +2820,20 @@ pub fn place(
         });
         (ha, if direct_pic && ha != 0 { w + 8 } else { w })
     };
-    // Frame-keyed plan 8.2: a guarded block's stub before its code (separate `guarded` from `lead != 0` because
+    // Frame-keyed plan 8.2: a guarded block's stub before its code (separate `guard_flags` from `lead != 0` because
     // an unguarded `PIC` block still carries `PIC_LEAD = 16`).
-    let (guarded, lead) = if direct_pic {
+    let (guard_flags, lead) = if direct_pic {
         let g = guards_on()
             && user(context)
             && !bits32(context)
-            && !area::guard_global(h.guest_rip)
+            && !area::upper_half(h.guest_rip)
             && walked & WALK_GLOBAL == 0
             && source_gpa[1] == u64::MAX
             && area::ctlb_frame_ok(0, source_gpa[0]);
-        (g, PIC_LEAD + if g { GUARD_LEAD } else { 0 })
+        (if g { GUARDED } else { 0 }, PIC_LEAD + if g { GUARD_LEAD } else { 0 })
     } else {
-        let l = guard_lead(h.guest_rip, h.guest_bytes, is_region, context, source_gpa, walked);
-        (l != 0, l)
+        let (l, gf) = guard_lead(h.guest_rip, h.guest_bytes, is_region, context, source_gpa, walked);
+        (gf, l)
     };
     let stops_bytes = size_of::<RegionStop>() * stops_count;
     let relocs_bytes = 4 * count as usize;
@@ -2860,7 +2868,7 @@ pub fn place(
         } else {
             0
         } | if sti_first { STI_FIRST } else { 0 }
-            | if guarded { GUARDED } else { 0 }
+            | guard_flags
             | if is_region { REGION } else { 0 }
             | if direct_pic { TRANSLATION | PIC } else { 0 },
         dispatch_exit: dispatch_exit as u32,
@@ -3014,19 +3022,19 @@ pub fn place_tier0(
     } else {
         (0, 0)
     };
-    // Separate `guarded` from `lead != 0` because an unguarded `PIC` block still carries `PIC_LEAD = 16`.
-    let (guarded, lead) = if is_pic {
+    // Separate `guard_flags` from `lead != 0` because an unguarded `PIC` block still carries `PIC_LEAD = 16`.
+    let (guard_flags, lead) = if is_pic {
         let g = guards_on()
             && user(context)
             && !bits32(context)
-            && !area::guard_global(rip)
+            && !area::upper_half(rip)
             && walked & WALK_GLOBAL == 0
             && source_gpa[1] == u64::MAX
             && area::ctlb_frame_ok(0, source_gpa[0]);
-        (g, PIC_LEAD + if g { GUARD_LEAD } else { 0 })
+        (if g { GUARDED } else { 0 }, PIC_LEAD + if g { GUARD_LEAD } else { 0 })
     } else {
-        let l = guard_lead(rip, emitted.guest_bytes, false, context, source_gpa, walked);
-        (l != 0, l)
+        let (l, gf) = guard_lead(rip, emitted.guest_bytes, false, context, source_gpa, walked);
+        (gf, l)
     };
     let relocatable = !is_pic && emitted.relocatable && relocs_slice.len() <= MAX_RELOCS as usize;
     let reloc_count = if relocatable { relocs_slice.len() } else { 0 };
@@ -3054,7 +3062,7 @@ pub fn place_tier0(
         guest_bytes: emitted.guest_bytes,
         owner: vcpu() as u32,
         flags: TIER0
-            | if guarded { GUARDED } else { 0 }
+            | guard_flags
             | if is_pic { TRANSLATION | PIC } else { 0 }
             | if relocatable {
                 RELOCATABLE | ((reloc_count as u32) << RELOCS_SHIFT)
@@ -3193,7 +3201,7 @@ pub fn share(
         guards_on()
             && user(t.context)
             && !bits32(t.context)
-            && !area::guard_global(t.rip)
+            && !area::upper_half(t.rip)
             && t.source_gpa[1] == u64::MAX
             && (is_region || t.rip >> 12 == t.rip.wrapping_add(u64::from(t.guest_bytes).max(1) - 1) >> 12)
             && area::ctlb_frame_ok(0, t.source_gpa[0])
@@ -3475,18 +3483,24 @@ pub fn ctlb_fill(b: &Block, rip: u64, walked: u32) {
     if b.flags & GUARDED == 0 || b.flags & DEAD != 0 {
         return;
     }
-    if area::guard_global(b.rip) {
+    if b.flags & GUARDED_GLOBAL != 0 {
         return gtlb_fill(b, walked);
     }
-    if !area::ctlb_frame_ok(rip, b.source_gpa[0]) {
+    // Symmetric with `gtlb_fill` rejecting `WALK_GLOBAL == 0`: an upper-half supervisor fetch through a global leaf
+    // is not recorded in `root_cache` (nor kept per-slot in `page_record`), so it must never enter `CTLB`/`CODE_SAVE`.
+    if (!user(b.context) && walked & WALK_GLOBAL != 0)
+        || user(b.context) != (rip >> 47 == 0)
+        || !area::ctlb_frame_ok(rip, b.source_gpa[0])
+    {
         return;
     }
     // PCID stage 3 (design 2.7): a fetch translation through a global leaf may be saved with its slot; an INVLPG of its
     // region under any PCID must reach it (the slot's global filter, which drops the slot whole). Marked before the
     // entry is looked at: an entry already there may have been filled through a non-global leaf.
     if walked & WALK_GLOBAL != 0 {
-        control().ctlb_globals |= 1 << ((rip >> 21) & 63);
-        crate::tables::mark_global(rip);
+        let mask = 1u64 << ((rip >> 21) & 63);
+        control().ctlb_globals |= mask;
+        crate::tables::mark_globals(mask);
     }
     let slot = area::ctlb_slot(rip);
     // U3 (guard A): the entry holds the frame's generation as this vCPU read it after its mark: `admit` just found it
@@ -3680,7 +3694,8 @@ pub fn ctlb_restore(save: *mut u64, cap: usize, tags: [u64; 3]) {
     unsafe { save.add(SAVE_COUNT).write(u64::MAX) };
     c.pcid_code[RESTORES] += 1;
 }
-/// PCID check mode: each listed user code-TLB entry's linear page and frame (its page number), the list not overflowed.
+/// PCID check mode: each listed per-slot code-TLB entry's canonical linear page (lower-half user or upper-half
+/// supervisor) and frame (its page number), the list not overflowed.
 pub fn ctlb_entries(mut f: impl FnMut(u64, u64)) {
     let c = control();
     let listed = c.ctlb_listed as usize;
@@ -3690,11 +3705,10 @@ pub fn ctlb_entries(mut f: impl FnMut(u64, u64)) {
     for k in 0..listed {
         let slot = unsafe { ctlb_list().add(k).read() } as u64;
         let entry = unsafe { ctlb_table().add(slot as usize).read() };
-        if entry == 0 {
+        let Some((va, frame)) = area::ctlb_va_frame(slot, entry) else {
             continue;
-        }
-        let x = (entry & ((1 << 48) - 1)) - 1;
-        f((x >> 28) << 27 | slot << 12, x & ((1 << 27) - 1));
+        };
+        f(va, frame);
     }
 }
 /// Frame-keyed plan 8.2: the code TLB emptied (a CR3 load, a global flush, a reset): the listed slots, or the whole table when
@@ -3747,7 +3761,7 @@ pub fn guard_missed(x1: u64) -> Option<&'static Block> {
     if b.flags & (GUARDED | TAIL_FLAG) != GUARDED {
         return None;
     }
-    if area::guard_global(b.rip) {
+    if b.flags & GUARDED_GLOBAL != 0 {
         c.unified.guard_misses_global += 1;
     }
     if b.flags & PIC != 0 {
@@ -3955,7 +3969,7 @@ fn gtlb_invalidate(address: u64) {
     let c = control();
     // (Only an upper-half address has entries here, [`area::gtlb_frame_ok`]: a user address's #PF, by far the most of
     // these events, would only empty the slot of a kernel page that shares its low page-number bits.)
-    if c.gtlb_any == 0 || !area::guard_global(address) {
+    if c.gtlb_any == 0 || !area::upper_half(address) {
         return;
     }
     unsafe { gtlb_table().add(area::gtlb_slot(address)).write(0) };
@@ -3988,9 +4002,13 @@ fn ctlb_invalidate(address: u64) {
     c.ctlb_listed = crate::cache_s1::ctlb_after_clear(c.ctlb_listed);
     c.ctlb_invalidated += 1;
 }
-/// Frame-keyed plan 8.2: the guard stub's bytes for a block placed now for `rip` (`guest_bytes` long, from `source_gpa`,
-/// `walked` its fetch translation's flags) under `context`: [`GUARD_LEAD`] for an absolute block of a user context on one
-/// linear page through a non-global leaf whose frame and address an entry can say ([`area::ctlb_frame_ok`]); else 0.
+/// Frame-keyed plan 8.2 / MODE 72: the guard stub's bytes and flags (`0`, `GUARDED`, or `GUARDED | GUARDED_GLOBAL`)
+/// for an absolute block placed now for `rip` (`guest_bytes` long, from `source_gpa`, `walked` its fetch translation's
+/// flags) under `context`:
+/// - User lower-half non-global page -> `(GUARD_LEAD, GUARDED)` (`CTLB`, bit 26 clear).
+/// - Supervisor 64-bit upper-half non-global page -> `(GUARD_LEAD, GUARDED)` (`CTLB`, bit 26 set).
+/// - Supervisor 64-bit upper-half global page -> `(GUARD_LEAD, GUARDED | GUARDED_GLOBAL)` (`GTLB`).
+/// User and supervisor `CTLB` entries stay strictly disjoint by canonical half (bit 26).
 fn guard_lead(
     rip: u64,
     guest_bytes: u32,
@@ -3998,25 +4016,37 @@ fn guard_lead(
     context: u64,
     source_gpa: [u64; 2],
     walked: u32,
-) -> u32 {
+) -> (u32, u32) {
     let one_page = is_region || rip >> 12 == rip.wrapping_add(u64::from(guest_bytes).max(1) - 1) >> 12;
-    let fits = guards_on()
+    if !one_page || source_gpa[1] != u64::MAX {
+        return (0, 0);
+    }
+    let user_ng = guards_on()
         && user(context)
         && walked & WALK_GLOBAL == 0
-        && one_page
-        && source_gpa[1] == u64::MAX
+        && rip >> 47 == 0
         && area::ctlb_frame_ok(rip, source_gpa[0]);
+    let sup_ng = guards_on()
+        && !user(context)
+        && !bits32(context)
+        && walked & WALK_GLOBAL == 0
+        && rip >> 47 == 0x1_ffff
+        && area::ctlb_frame_ok(rip, source_gpa[0]);
+    if user_ng || sup_ng {
+        return (GUARD_LEAD, GUARDED);
+    }
     // U6: or a block of a supervisor context on one upper-half page through a global leaf, guarded by the
     // global-page code TLB ([`gtlb_fill`]). (64-bit code only: 32-bit code has no upper half.)
     let global = gtlb_on()
         && !user(context)
         && !bits32(context)
         && walked & WALK_GLOBAL != 0
-        && one_page
-        && source_gpa[1] == u64::MAX
-        && area::guard_global(rip)
         && area::gtlb_frame_ok(rip, source_gpa[0]);
-    if fits || global { GUARD_LEAD } else { 0 }
+    if global {
+        (GUARD_LEAD, GUARDED | GUARDED_GLOBAL)
+    } else {
+        (0, 0)
+    }
 }
 /// Frame-keyed plan 8.2: writes guarded block `b`'s stub (its record as it is filed: `code`, its entry) in the [`GUARD_LEAD`]
 /// bytes before its code. It loads the code-TLB slot of `b`'s page (x28 + the table's distance, [`area::ctlb_delta`]) and
@@ -4312,7 +4342,7 @@ pub fn copy(
             sites(b).iter().any(|s| natemu_abi::code_object::kind::is_stub_kind(s.kind) && u64::from(s.native_offset) == o)
         })
     };
-    let lead = guard_lead(rip, b.guest_bytes, is_region, b.context, source_gpa, walked);
+    let (lead, guard_flags) = guard_lead(rip, b.guest_bytes, is_region, b.context, source_gpa, walked);
     let stops_bytes = if is_region {
         size_of::<RegionStop>() * b.region_stops as usize
     } else {
@@ -4330,7 +4360,7 @@ pub fn copy(
     let mut links = b.links;
     let flags = (b.flags & (RELOCATABLE | MAX_RELOCS << RELOCS_SHIFT | STI_FIRST | UNSHAREABLE | TIER0 | REGION))
         | if state_acquire(b) & BLOCK_UNSHAREABLE != 0 { UNSHAREABLE } else { 0 }
-        | if lead != 0 { GUARDED } else { 0 };
+        | guard_flags;
     unsafe {
         let write_base = code_write_va();
         copy_record(
@@ -4452,7 +4482,7 @@ pub fn copy_pooled(
         len as u32,
         |o| (0..e.sites_count()).any(|i| natemu_abi::code_object::kind::is_stub_kind(e.site(i).kind) && u64::from(e.site(i).native_offset) == o),
     );
-    let lead = guard_lead(rip, e.guest_bytes, false, context, source_gpa, walked);
+    let (lead, guard_flags) = guard_lead(rip, e.guest_bytes, false, context, source_gpa, walked);
     let tables = e.tables();
     let rec_need = (size_of::<Block>() + tables.len()) as u64;
     if !fits_empty_store_code(code_size, lead, rec_need) {
@@ -4477,7 +4507,7 @@ pub fn copy_pooled(
     let flags = RELOCATABLE
         | (count as u32) << RELOCS_SHIFT
         | if e.sti_first { STI_FIRST } else { 0 }
-        | if lead != 0 { GUARDED } else { 0 };
+        | guard_flags;
     unsafe {
         let write_base = code_write_va();
         copy_record(
@@ -5275,7 +5305,7 @@ pub fn tail(b: &Block, all: bool) -> Option<&'static Block> {
     synchronize_code(area::TAIL_WRITE_VA, exec_code_va() + to, size as usize);
     let mut r = *b;
     (r.code, r.hot, r.hot_size, r.hot_body, r.patch) = (to as u32, 0, 0, 0, [0; MAX_LINK_POINTS]);
-    r.flags = b.flags & !(RELOCATABLE | GUARDED | (MAX_RELOCS << RELOCS_SHIFT)) | TAIL_FLAG;
+    r.flags = b.flags & !(RELOCATABLE | GUARDED | GUARDED_GLOBAL | (MAX_RELOCS << RELOCS_SHIFT)) | TAIL_FLAG;
     let run = run_tested(b);
     let split = sites(b).iter().any(|s| {
         s.kind == natemu_abi::code_object::kind::SPLIT && probe_branch(code + u64::from(s.native_offset) + 4)
@@ -6273,7 +6303,7 @@ pub fn invalidate_stop_test(gpa: u64) {
 pub fn drop_own_entries(id: u32) {
     let b = block_by_id(id);
     crate::study::clear_cr3_evict_id(id, b.rip, b.context);
-    if b.flags & GUARDED != 0 && area::guard_global(b.rip) {
+    if b.flags & GUARDED_GLOBAL != 0 {
         let slot = unsafe { gtlb_table().add(area::gtlb_slot(b.rip)) };
         if area::gtlb_names(unsafe { slot.read() }, b.rip, b.source_gpa[0]) {
             unsafe { slot.write(0) };

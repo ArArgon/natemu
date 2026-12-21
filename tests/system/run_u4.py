@@ -1781,9 +1781,11 @@ def cr3_list(n, variant, mutate):
                 f"(want 0 of {10 * K}; first in round {g[v]['r14']}: {g[v]['r15']:#x})"
                 for v in range(n) if g[v]['r9'] or g[v]['r8'] != 10 * K]
     # (Strict: T's entry is an L1 body entry that each event empties: (e)'s CR3 load one a round, the INVLPGs three,
-    # but the first round's first, which finds none.)
+    # but the first round's first, which finds none. Guards are off so upper-half non-global T takes the body-entry
+    # L1_LISTED/L1_GLOBAL path under test.)
     counters = [('unified', 'l1_emptied.cr3', '>=', K * n), ('unified', 'l1_emptied.invlpg', '>=', (3 * K - 1) * n)]
-    return [dict(tag=variant, bodies=bodies, funcs=funcs, memory=mem, cr3=cr3, sets={'debug.translation.pic': 'off'}, shape=False,
+    return [dict(tag=variant, bodies=bodies, funcs=funcs, memory=mem, cr3=cr3,
+                 sets={'debug.translation.pic': 'off', 'debug.translation.guards': False}, shape=False,
                  judge=judge, counters=counters, metrics=[('unified', 'l1_emptied.cr3'), ('unified', 'l1_emptied.invlpg')])]
 
 

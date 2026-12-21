@@ -1482,6 +1482,98 @@ def nonpcid_hv_flush(n, mutate):
                  sets={'debug.pcid.check': 'true'})]
 
 
+def nonpcid_ng_kcode(n, mutate):
+    """Non-PCID (`CR4.PCIDE == 0`) non-global upper-half supervisor code retention (`debug.pcid.check = true`):
+    verifies upper-half non-global kernel code stays retained in `DL1` and per-slot `CTLB` across `P <-> Q` CR3
+    switches (both indirect `DL1` calls and cross-page `Form::Guarded` links with near-zero guard misses after
+    warm-up), isolates per-CR3 remaps cleanly (away remap + CR3 reload and active remap + `INVLPG`), and delivers
+    `#PF` when unmapped in Q."""
+    ROUNDS = 32
+    HIGH_NG = 0xffff_ff00_0000_0000  # PML4[510]: per-root non-global supervisor upper-half region
+    KNG = HIGH_NG + 0x1000
+    KNG2 = HIGH_NG + 0x2000
+    # At KNG2+0x100: `jmp KNG+0x100` (rel32 = -0x1005 = 0xffffeffb), testing cross-page supervisor guarded links.
+    kng2_bytes = bytes(0x100) + b'\xe9\xfb\xef\xff\xff'
+    mem, bodies, checks = [], [], []
+    for v in range(n):
+        b = TB(v)
+        p4, ph3, ph2, ph1, q4, qh3, qh2, qh1, h3, h2, h1 = (b + 0x1000 * k for k in range(11))
+        k2 = 0x3BC000 + 0x1000 * v
+        sup_nl, sup_leaf = 0x23, 0x63  # P|RW|A (U=0, G=0); P|RW|A|D (U=0, G=0)
+        # Both P and Q map KNG/KNG2 non-global to the same physical code frames during steady-state switching
+        # (modeling Windows session-space win32k/cdd and Linux KPTI kernel text).
+        mem += [
+            (k2, kng2_bytes),
+            (p4, qwords({0: LOW_PDPT | NONLEAF, 510: ph3 | sup_nl, 511: h3 | NONLEAF})),
+            (ph3, qwords({0: ph2 | sup_nl})),
+            (ph2, qwords({0: ph1 | sup_nl})),
+            (ph1, qwords({1: FR(v, FAC) | sup_leaf, 2: k2 | sup_leaf})),
+            (q4, qwords({0: LOW_PDPT | NONLEAF, 510: qh3 | sup_nl, 511: h3 | NONLEAF})),
+            (qh3, qwords({0: qh2 | sup_nl})),
+            (qh2, qwords({0: qh1 | sup_nl})),
+            (qh1, qwords({1: FR(v, FAC) | sup_leaf, 2: k2 | sup_leaf})),
+            (h3, qwords({0: h2 | NONLEAF})),
+            (h2, qwords({0: h1 | NONLEAF})),
+            (h1, qwords({3: FR(v, FG1) | sup_leaf | GLOBAL})),
+        ]
+        c = Checks(v, mutate)
+        l = U.lab('ngk')
+        setup = (
+            cr4_or(PGE)
+            + set_cr3(p4)
+            + read(G)
+            + call_v(KNG2)
+            + set_cr3(q4)
+            + call_v(KNG2)
+        )
+        base_checks = c.count
+        loop_body = (
+            set_cr3(p4)
+            + c.value(call_v(KNG2) + '    mov eax, eax\n', [VAL(v, FAC)], 'P retains non-global upper-half code')
+            + set_cr3(q4)
+            + c.value(call_v(KNG2) + '    mov eax, eax\n', [VAL(v, FAC)], 'Q retains non-global upper-half code')
+        )
+        c.count += (c.count - base_checks) * (ROUNDS - 1)
+        tail = (
+            # Away remap of KNG in P while running Q: reload P must execute new frame FA2C (no stale CTLB/DL1),
+            # while Q still retains FAC cleanly at the same VA.
+            pte(ph1, 1, FR(v, FA2C) | sup_leaf)
+            + set_cr3(p4)
+            + c.value(call_v(KNG) + '    mov eax, eax\n', [VAL(v, FA2C)], 'away remap of KNG in P executes FA2C')
+            + c.value(call_v(KNG2) + '    mov eax, eax\n', [VAL(v, FA2C)], 'away remap via KNG2 link executes FA2C')
+            + set_cr3(q4)
+            + c.value(call_v(KNG2) + '    mov eax, eax\n', [VAL(v, FAC)], 'Q still executes FAC after P remap')
+            # Active remap of KNG in P with INVLPG: must execute restored FAC.
+            + set_cr3(p4)
+            + pte(ph1, 1, FR(v, FAC) | sup_leaf)
+            + mov('rax', KNG) + '    invlpg [rax]\n'
+            + c.value(call_v(KNG) + '    mov eax, eax\n', [VAL(v, FAC)], 'active INVLPG remap of KNG executes FAC')
+            # Unmap KNG in Q while P has KNG warm in CTLB/DL1: switching to Q and calling KNG must deliver #PF.
+            + pte(qh1, 1, 0)
+            + set_cr3(q4)
+            + c.fault(call_v(KNG), 14, 'unmapped KNG in Q delivers #PF (cannot run P code)', error=0x10, cr2=KNG + 0x100, pop=8)
+            # Restore KNG in Q to a distinct frame FBC and verify Q and P execute their own code cleanly.
+            + pte(qh1, 1, FR(v, FBC) | sup_leaf)
+            + set_cr3(q4)
+            + c.value(call_v(KNG) + '    mov eax, eax\n', [VAL(v, FBC)], 'restored KNG in Q executes FBC')
+            + set_cr3(p4)
+            + c.value(call_v(KNG) + '    mov eax, eax\n', [VAL(v, FAC)], 'P still executes FAC after Q unmap/restore')
+        )
+        text = setup + f'    mov r12d, {ROUNDS}\n{l}:\n' + loop_body + f'    dec r12d\n    jnz {l}\n' + tail
+        checks.append(c)
+        bodies.append(program(v, p4, text))
+    counters = [
+        ('k1', 'pcid.switch.restored', '>=', 2 * ROUNDS * n),
+        ('k1', 'pcid.switch.reset', '<=', 0),
+        ('k1', 'pcid.root_cache.kept', '>=', 2 * ROUNDS * n),
+        ('k1', 'pcid.code.entries', '>=', 4 * ROUNDS * n),
+        ('unified', 'guard_misses', '<=', 12 * n),
+        ('unified', 'links_guarded_sup', '>=', n, 'default-block'),
+    ]
+    return [dict(tag='ng-kcode', bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters,
+                 sets={'debug.pcid.check': 'true'})]
+
+
 def nonpcid_roots(n, variant, mutate):
     """Non-PCID (`CR4.PCIDE == 0`) validated slot retention: `P <-> Q` restores slots and keeps same-CR3 reloads,
     keeps inactive slots across INVLPG/#PF on the same 2 MiB hash bucket as a global lower-half page (`drop_global == 0`)
@@ -1490,6 +1582,8 @@ def nonpcid_roots(n, variant, mutate):
     drops on PAT changes, and keeps Windows-style recursive PML4 self-map non-global upper-half walks isolated."""
     if variant == 'hv-flush':
         return nonpcid_hv_flush(n, mutate)
+    if variant == 'ng-kcode':
+        return nonpcid_ng_kcode(n, mutate)
     ROUNDS = 8
     SELF_IDX = 493
     SELF_D_PTE = (0xffff << 48) | (SELF_IDX << 39) | (((D >> 9) & 0x7_ffff_ffff) & ~7)
@@ -1662,7 +1756,7 @@ CASES = {'pcid-arch': ('base', 'user', 'interp-pg', 'interp-cr3', 'interp-nolma'
          'pcid-recycle': ('base', 'pool'), 'pcid-root-swap': ('base',), 'pcid-global': ('high', 'low', 'pf'),
          'pcid-nonglobal-kept': ('base', 'many', 'reset'), 'pcid-smc': ('base', 'peer', 'kept', 'user-upper'),
          'pcid-smp': ('shared', 'swap'), 'pcid-compat': ('base',), 'pcid-kill': ('base', 'global', 'global-capacity', 'arena'),
-         'pcid-capacity': ('cross',), 'pcid-page-record': ('base',), 'pcid-nonpcid-roots': ('base', 'hv-flush')}
+         'pcid-capacity': ('cross',), 'pcid-page-record': ('base',), 'pcid-nonpcid-roots': ('base', 'hv-flush', 'ng-kcode')}
 BUILD = {'pcid-arch': arch, 'pcid-flush': flush, 'pcid-invpcid': invpcid_case, 'pcid-pcide': pcide, 'pcid-controls': controls,
          'pcid-recycle': recycle, 'pcid-root-swap': root_swap, 'pcid-global': global_pages, 'pcid-nonglobal-kept': nonglobal_kept,
          'pcid-smc': smc, 'pcid-smp': smp_case, 'pcid-compat': compat, 'pcid-kill': kill, 'pcid-capacity': capacity,

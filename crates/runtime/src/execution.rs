@@ -9579,18 +9579,18 @@ fn pcid_check_slot(s: &State) {
     let ram = guest_ram();
     let read = |gpa: u64| ram.range(gpa, 8).map(|p| unsafe { p.cast::<u64>().read_volatile() });
     let cr3 = s.cpu.cr3 & paging::PA_MASK;
-    let walk = |va: u64| -> Option<(u64, bool, bool, u64)> {
-        let (mut table, mut rw, mut user) = (cr3, true, true);
+    let walk = |va: u64| -> Option<(u64, bool, bool, bool, u64)> {
+        let (mut table, mut rw, mut user, mut nx) = (cr3, true, true, false);
         for level in (1..=4u32).rev() {
             let e = read(table + ((va >> (12 + 9 * (level - 1))) & 511) * 8)?;
             if e & 1 == 0 {
                 return None;
             }
-            (rw, user) = (rw && e & 2 != 0, user && e & 4 != 0);
+            (rw, user, nx) = (rw && e & 2 != 0, user && e & 4 != 0, nx || e >> 63 != 0);
             let pa = e & paging::PA_MASK & !0xfff;
             if level == 1 || (level <= 3 && e & 0x80 != 0) {
                 let size = 1u64 << (12 + 9 * (level - 1));
-                return Some(((pa & !(size - 1)) + (va & (size - 1) & !4095), rw, user, e));
+                return Some(((pa & !(size - 1)) + (va & (size - 1) & !4095), rw, user, nx, e));
             }
             table = pa;
         }
@@ -9620,15 +9620,19 @@ fn pcid_check_slot(s: &State) {
             match walk(va) {
                 None => differ([va, d], [va, gpa, 1]),
                 Some((g, ..)) if g != gpa => differ([va, d], [va, gpa, 2 | g]),
-                Some((_, false, _, e)) if d & shadow::READ_ONLY == 0 => differ([va, d], [va, e, 3]),
+                Some((_, false, _, _, e)) if d & shadow::READ_ONLY == 0 => differ([va, d], [va, e, 3]),
                 _ => {}
             }
         });
     }
+    let smep = s.cpu.cr4 & CR4_SMEP != 0;
     cache::ctlb_entries(|va, frame| {
         compared += 1;
         match walk(va) {
-            Some((g, _, true, _)) if g >> 12 == frame => {}
+            Some((g, _, u, nx, _))
+                if g >> 12 == frame
+                    && (if va >> 63 == 0 { u } else { !u || !smep })
+                    && !nx => {}
             Some((g, ..)) => differ([va | 1, frame], [va, frame << 12, 4 | g]),
             None => differ([va | 1, frame], [va, frame << 12, 4]),
         }

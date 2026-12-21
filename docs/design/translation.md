@@ -1,6 +1,6 @@
 # Translation: from x86 bytes to code that runs in the VM
 
-Status: current as of December 20, 2026 (`MODE = 71`, FEX `3a371bb`). Written from the code; where an
+Status: current as of December 21, 2026 (`MODE = 72`, FEX `3a371bb`). Written from the code; where an
 older page says otherwise, the code holds. Numbers live on [the benchmarks page](../dev/benchmarks.md); how a compile's
 cost is measured is in [fexc-compile-cost.md](../dev/fexc-compile-cost.md).
 
@@ -160,8 +160,10 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
   `cache_s1::link_decide`; counted as `unified::FORMS`): **local**, a direct `b` when every page and frame the target
   covers occurs in the source; **guarded**, a direct `b` into the target's guard stub, which checks the target's page,
   frame and generation in the vCPU's code TLB (guard A, `ctlb_fill`, `guard_missed`; `guard_words_pic` runs 12
-  instructions / 1 pass-path branch with `GUARD_MISS_ADR_PIC = 48` and miss branch at `+52`; kernel one-page targets
-  through the global-page code TLB, `gtlb_*`); **checked**, through the dispatcher slot; **computed**, the block's one indirect exit.
+  instructions / 1 pass-path branch with `GUARD_MISS_ADR_PIC = 48` and miss branch at `+52`; global upper-half
+  supervisor one-page targets (`GUARDED | GUARDED_GLOBAL`) through `GTLB` (`gtlb_*`), and non-global upper-half
+  supervisor one-page targets (`GUARDED` without `GUARDED_GLOBAL`) through per-slot `CTLB` with bit 26 set so their
+  `DL1` guard-stub entries survive CR3 switches); **checked**, through the dispatcher slot; **computed**, the block's one indirect exit.
   Direct links are written by `link_fast` or pre-linked at placement (`prelink_placed`, honoring `peek_spec_ok` for
   `x87_varied` blocks) only once every peer has passed through its resident since the target's code was synchronized
   (`synced` against the block's `stamp`) and while no breakpoint is armed; links are never undone before a flush. A dead

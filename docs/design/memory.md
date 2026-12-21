@@ -43,7 +43,7 @@ access runs with no exit and no walk.
   runs the same page was dominated by those full resets before this existed.
 - **Invalidation.** INVLPG and #PF drop the page's shadows in both spaces and the 2 MiB region's large-page shadows
   (`execution::page_faulted`, `cache::invlpg`); a CR3 load keeps the kernel's global ones (the supervisor upper half, the
-  "kept half") while non-global slot state (data shadows in `SLOT_ROOTS`, saved user code TLB, and slot-scoped
+  "kept half") while non-global slot state (data shadows in `SLOT_ROOTS`, saved per-slot code TLB, and slot-scoped
   `page_record` entries) is retained either by `CR4.PCIDE` NOFLUSH loads or, when `CR4.PCIDE = 0`, by top-down guest
   table validation (`root_cache`); paging-control changes (CR0.PG/WP, CR4 paging bits, EFER), MTRR writes, remaps, a
   peer's request, a lossy writable map and pool exhaustion reset everything (`reset_shadows`).
@@ -120,8 +120,10 @@ in the history; what follows is the code).
   same), and an INVLPG or #PF of a 2 MiB region where a slot may hold a global translation outside the kept half (a
   per-slot filter, set conservatively, cleared only with the slot's tables). A full slot sub-pool empties its own slot
   and retries once; a full kept half resets everything.
-- **Per-PCID code TLB** (stage 3a; `cache::ctlb_save` / `ctlb_restore`). The user code TLB (the page-to-frame entries the
-  guard stubs read) is saved with the outgoing slot (13 pages after its root save page) and restored with a kept one,
+- **Per-PCID code TLB** (stage 3a; `cache::ctlb_save` / `ctlb_restore`). The per-slot code TLB (`CTLB`, holding both
+  lower-half user entries with bit 26 clear and non-global upper-half supervisor entries with bit 26 set over 26-bit
+  frame numbers, disjoint by privilege class) is saved with the outgoing slot (13 or 49 pages after its root save page)
+  and restored with a kept one,
   under three tags: the vCPU's full writer epoch, the slot's writer epoch and `Control::ctlb_gen` (moved by every
   `cache::reset` and `ctlb_clear_all`). Each restored entry is re-admitted as a record is: its frame's code generation
   unchanged and the frame still marked by this vCPU, so a kill while the slot waited leaves it out. Entries filled
