@@ -6,9 +6,11 @@ rust-version.workspace = true
 
 # A window on a running natemu's display: a client of its control socket (docs/guide/control-api.md) that maps the
 # framebuffer and sends keyboard and mouse input (docs/guide/viewer.md).
-# The window is macOS only: winit and softbuffer are macOS dependencies, and elsewhere the binary is a stub that says so,
-# so the viewer stays a default member and a plain `cargo build` builds it on the Mac and still works on other hosts.
-# winit opens the window and reads the keyboard and mouse; softbuffer puts the pixels in it (both MIT or Apache-2.0).
+# The window is macOS only: winit and the Metal/AppKit bindings are macOS dependencies, and elsewhere the binary is a
+# stub that says so, so the viewer stays a default member and a plain `cargo build` builds it on the Mac and still works
+# on other hosts.
+# winit opens the window and reads the keyboard and mouse (MIT or Apache-2.0); the objc2 bindings talk to AppKit
+# (src/menu.rs) and Metal / Core Animation (src/metal.rs), at winit's own versions (MIT).
 [dependencies]
 serde_json.workspace = true
 libc.workspace = true
@@ -16,11 +18,26 @@ libc.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 clap.workspace = true
 winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
-softbuffer = { version = "=0.4.8", default-features = false }
-# The View menu (src/menu.rs): the AppKit bindings winit itself uses, at its versions (MIT).
 objc2 = "=0.5.3"
-objc2-foundation = { version = "=0.2.2", features = ["NSString", "NSThread"] }
-objc2-app-kit = { version = "=0.2.2", features = ["NSApplication", "NSCell", "NSMenu", "NSMenuItem", "NSResponder"] }
+objc2-foundation = { version = "=0.2.2", features = ["NSError", "NSGeometry", "NSString", "NSThread"] }
+objc2-app-kit = { version = "=0.2.2", features = ["NSApplication", "NSCell", "NSMenu", "NSMenuItem", "NSResponder", "NSView", "objc2-quartz-core"] }
+objc2-quartz-core = { version = "=0.2.2", features = ["CALayer", "CAMetalLayer", "objc2-metal"] }
+objc2-metal = { version = "=0.2.2", features = [
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLDevice",
+    "MTLDrawable",
+    "MTLLibrary",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLRenderPipeline",
+    "MTLResource",
+    "MTLSampler",
+    "MTLTexture",
+    "MTLTypes",
+] }
 
 [[bin]]
 name = "natemu-viewer"

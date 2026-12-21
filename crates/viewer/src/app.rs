@@ -1,5 +1,5 @@
 //! The window (macOS): see the crate root.
-use crate::{audio, control, keys, menu, picture};
+use crate::{audio, control, keys, menu, metal, picture};
 use control::{Connection, describe_error};
 use picture::{Framebuffer, Header, Mode};
 use serde_json::{Value, json};
@@ -14,7 +14,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::PhysicalKey;
+use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorGrabMode, CustomCursor, Window, WindowId};
 
 const FRAME: Duration = Duration::from_micros(16_667);
@@ -471,23 +471,118 @@ fn merge_motion(events: Vec<Value>) -> Vec<Value> {
     out
 }
 
+/// Tracks keys held in the guest and gates forwarding on window focus and engagement (`Pointer::Captured` or
+/// `Pointer::Absolute`; never while unfocused or disengaged in `Pointer::Free`).
+#[derive(Default)]
+struct Keyboard {
+    keys: HashSet<&'static str>,
+    /// Command (the guest's Windows or Super key) pressed with nothing else since: not yet sent (see [`Keyboard::key`]).
+    meta_held: HashSet<&'static str>,
+    /// Control and Option are down together with nothing else since (a release of either lets capture go).
+    release_armed: bool,
+}
+
+impl Keyboard {
+    /// Whether keyboard events are forwarded to the guest: only while the window has focus and input is engaged.
+    fn accepts(focused: bool, mode: Pointer) -> bool {
+        focused && mode != Pointer::Free
+    }
+
+    /// Processes a physical key transition, appending guest `send_input` events to `out`. Returns `true` when a lone
+    /// Control-Option chord released in captured mode asks the caller to disengage capture.
+    fn key(&mut self, code: KeyCode, pressed: bool, focused: bool, mode: Pointer, out: &mut Vec<Value>) -> bool {
+        if !Self::accepts(focused, mode) {
+            return false;
+        }
+        let Some(name) = keys::name(code) else {
+            self.release_armed = false;
+            return false;
+        };
+        // Command is the guest's Windows (Super) key, and also the viewer's menu shortcuts (⌘0, ⌘=, ⌘-, ⌘Q), whose
+        // other key the menu takes before the window sees it. So a Command press waits: the next key or button sends it
+        // first; its release alone sends it as a tap (Windows opens Start); a shortcut drops it (App::set_zoom), so the
+        // guest never sees a lone tap it did not get.
+        let meta = matches!(name, "MetaLeft" | "MetaRight");
+        if pressed {
+            // A held key's auto-repeat is the guest's to make; send each press once.
+            if !self.keys.insert(name) {
+                return false;
+            }
+            if meta {
+                self.meta_held.insert(name);
+                self.release_armed = false;
+                return false;
+            }
+            self.flush_held_meta(out);
+        } else if !self.keys.remove(name) {
+            return false;
+        } else if self.meta_held.remove(name) {
+            out.push(json!({"type": "key", "code": name, "pressed": true}));
+        }
+        out.push(json!({"type": "key", "code": name, "pressed": pressed}));
+        // Control-Option on its own lets capture go, when the pair is let go with no other key pressed meanwhile, so
+        // the guest still gets Control-Alt-F2 or Control-Alt-Delete while captured.
+        let pair = |k: &str| matches!(k, "ControlLeft" | "ControlRight" | "AltLeft" | "AltRight");
+        if pressed {
+            let control = self.keys.contains("ControlLeft") || self.keys.contains("ControlRight");
+            let option = self.keys.contains("AltLeft") || self.keys.contains("AltRight");
+            self.release_armed = pair(name) && control && option && self.keys.iter().all(|k| pair(k));
+            false
+        } else {
+            pair(name) && std::mem::take(&mut self.release_armed) && mode == Pointer::Captured
+        }
+    }
+
+    /// Emits any Command presses held back (another key, button or wheel step follows them).
+    fn flush_held_meta(&mut self, out: &mut Vec<Value>) {
+        for k in std::mem::take(&mut self.meta_held) {
+            out.push(json!({"type": "key", "code": k, "pressed": true}));
+        }
+    }
+
+    /// Drops held Command presses without sending them (consumed by a viewer menu shortcut).
+    fn drop_held_meta(&mut self) {
+        for k in std::mem::take(&mut self.meta_held) {
+            self.keys.remove(k);
+        }
+    }
+
+    /// Releases every key currently held in the guest and drops unsent Command presses (focus lost or disengaged).
+    fn release_all(&mut self, out: &mut Vec<Value>) {
+        self.release_armed = false;
+        self.drop_held_meta();
+        for k in std::mem::take(&mut self.keys) {
+            out.push(json!({"type": "key", "code": k, "pressed": false}));
+        }
+    }
+}
+
+/// What was last presented to the Metal layer (so resize, scale, mode, or capture changes re-present without
+/// re-copying the framebuffer).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Drawn {
+    mode: Option<Mode>,
+    width: NonZeroU32,
+    height: NonZeroU32,
+    scale_bits: u64,
+    captured: bool,
+}
+
 struct App {
     picture: Arc<Mutex<Picture>>,
     input: Sender<Value>,
     window: Option<Rc<Window>>,
-    surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
+    renderer: Option<metal::Renderer>,
     shown: Option<(u32, u32)>,
+    /// Whether the viewer window currently has OS keyboard focus.
+    focused: bool,
     /// Absolute, free or captured, and the tablet's liveness.
     handover: Handover,
     /// The Mac cursor is hidden over the picture (absolute mode).
     cursor_hidden: bool,
     /// The pointer's last place in the window (physical pixels), while it is in the window.
     cursor: Option<PhysicalPosition<f64>>,
-    /// Control and Option are down together with nothing else since (a release of either lets the mouse go).
-    release_armed: bool,
-    keys: HashSet<&'static str>,
-    /// Command (the guest's Windows or Super key) pressed with nothing else since: not yet sent (see [`App::key`]).
-    meta_held: HashSet<&'static str>,
+    keyboard: Keyboard,
     buttons: HashSet<&'static str>,
     motion: (f64, f64),
     scroll: f64,
@@ -498,10 +593,11 @@ struct App {
     requested_zoom: Option<u32>,
     menu: Option<menu::ViewMenu>,
     proxy: EventLoopProxy<Note>,
-    /// The picture copied for this frame, and the one last presented with its mode and window size.
-    copy: Vec<u32>,
+    /// Last Bochs picture uploaded to the GPU (used only when `mode.present == false` to diff dirty rows).
     last: Vec<u32>,
-    drawn: Option<(Option<Mode>, NonZeroU32, NonZeroU32)>,
+    drawn: Option<Drawn>,
+    /// Texture was updated (or presentation missed a drawable) and needs a Metal render pass.
+    needs_present: bool,
     /// When the picture last changed or input last went out (the window then checks at full rate).
     active: Instant,
     gone: Option<Result<String, String>>,
@@ -524,14 +620,13 @@ impl App {
             picture,
             input,
             window: None,
-            surface: None,
+            renderer: None,
             shown: None,
+            focused: false,
             handover: Handover::new(),
             cursor_hidden: false,
             cursor: None,
-            release_armed: false,
-            keys: HashSet::new(),
-            meta_held: HashSet::new(),
+            keyboard: Keyboard::default(),
             buttons: HashSet::new(),
             motion: (0.0, 0.0),
             scroll: 0.0,
@@ -540,9 +635,9 @@ impl App {
             requested_zoom: zoom,
             menu: None,
             proxy,
-            copy: Vec::new(),
             last: Vec::new(),
             drawn: None,
+            needs_present: false,
             active: Instant::now(),
             gone: None,
             header: None,
@@ -568,8 +663,8 @@ impl App {
             None => "no picture".into(),
         };
         let hint = match self.handover.mode {
-            Pointer::Captured => "Control-Option releases the mouse",
-            Pointer::Free => "click to capture the mouse",
+            Pointer::Captured => "Control-Option releases input",
+            Pointer::Free => "click to capture input",
             Pointer::Absolute => "absolute pointer",
         };
         format!("{TITLE} — {size} — {hint}")
@@ -591,13 +686,14 @@ impl App {
         } else {
             let _ = w.set_cursor_grab(CursorGrabMode::None);
             w.set_cursor_visible(true);
-            for b in std::mem::take(&mut self.buttons) {
-                self.send(json!({"type": "button", "button": b, "pressed": false}));
-            }
+            self.release_keys();
+            self.release_buttons();
         }
         self.handover.mode = if on { Pointer::Captured } else { Pointer::Free };
         self.motion = (0.0, 0.0);
         w.set_title(&self.title());
+        // Show or hide the GPU-drawn captured cursor right away, even while the guest screen is still.
+        w.request_redraw();
     }
 
     /// Shows or hides the Mac cursor (absolute mode hides it over the picture: the guest draws its own).
@@ -610,7 +706,16 @@ impl App {
         }
     }
 
-    /// Lets go of the buttons held in absolute mode.
+    /// Lets go of every key currently held in the guest (and drops unsent Command presses).
+    fn release_keys(&mut self) {
+        let mut events = Vec::new();
+        self.keyboard.release_all(&mut events);
+        for e in events {
+            self.send(e);
+        }
+    }
+
+    /// Lets go of the buttons held in the guest.
     fn release_buttons(&mut self) {
         for b in std::mem::take(&mut self.buttons) {
             self.send(json!({"type": "button", "button": b, "pressed": false}));
@@ -618,20 +723,23 @@ impl App {
     }
 
     /// Applies a hand-over change: `before` is the mode it left. Leaving absolute mode lets the buttons go and shows
-    /// the cursor; entering it from capture releases the capture first.
+    /// the cursor; entering it from capture releases the capture first; landing in free mode releases held keys.
     fn handed_over(&mut self, before: Pointer) {
         let now = self.handover.mode;
         if before == now {
             return;
         }
         if before == Pointer::Captured {
-            // Release the capture (and the buttons it held), then take up the mode the hand-over chose.
+            // Release the capture (and the buttons/keys it held), then take up the mode the hand-over chose.
             self.set_captured(false);
             self.handover.mode = now;
         }
         if before == Pointer::Absolute {
             self.release_buttons();
             self.show_cursor(true);
+        }
+        if now == Pointer::Free {
+            self.release_keys();
         }
         if let Some(w) = &self.window {
             w.set_title(&self.title());
@@ -657,7 +765,7 @@ impl App {
     /// unless a button is held (then the clamped position, so drags reach the edges) or `force` asks for it.
     fn pointer_at(&mut self, p: PhysicalPosition<f64>, force: bool) {
         self.cursor = Some(p);
-        if !self.handover.sends_positions(Instant::now()) {
+        if !self.focused || !self.handover.sends_positions(Instant::now()) {
             return;
         }
         let (Some(window), Some((mw, mh))) = (self.window.as_ref(), self.picture.lock().unwrap().mode.map(|m| (m.width, m.height))) else {
@@ -676,156 +784,187 @@ impl App {
 
     /// Lets go of every key and button this window holds in the guest (focus lost: the releases would go elsewhere).
     fn release_all(&mut self) {
-        self.release_armed = false;
-        for k in std::mem::take(&mut self.meta_held) {
-            self.keys.remove(k);
-        }
-        for k in std::mem::take(&mut self.keys) {
-            self.send(json!({"type": "key", "code": k, "pressed": false}));
-        }
+        self.release_keys();
         if self.captured() {
             self.set_captured(false);
         }
         self.release_buttons();
+        self.show_cursor(true);
     }
 
     fn key(&mut self, event: &KeyEvent) {
         let PhysicalKey::Code(code) = event.physical_key else { return };
         let pressed = event.state == ElementState::Pressed;
-        let Some(name) = keys::name(code) else {
-            self.release_armed = false;
-            return;
-        };
-        // Command is the guest's Windows (Super) key, and also the viewer's menu shortcuts (⌘0, ⌘=, ⌘-, ⌘Q), whose
-        // other key the menu takes before the window sees it. So a Command press waits: the next key or button sends it
-        // first; its release alone sends it as a tap (Windows opens Start); a shortcut drops it (App::set_zoom), so the
-        // guest never sees a lone tap it did not get.
-        let meta = matches!(name, "MetaLeft" | "MetaRight");
-        if pressed {
-            // A held key's auto-repeat is the guest's to make; send each press once.
-            if !self.keys.insert(name) {
-                return;
-            }
-            if meta {
-                self.meta_held.insert(name);
-                self.release_armed = false;
-                return;
-            }
-            self.send_held_meta();
-        } else if !self.keys.remove(name) {
-            return;
-        } else if self.meta_held.remove(name) {
-            self.send(json!({"type": "key", "code": name, "pressed": true}));
+        let mut events = Vec::new();
+        let disengage = self.keyboard.key(code, pressed, self.focused, self.handover.mode, &mut events);
+        for e in events {
+            self.send(e);
         }
-        self.send(json!({"type": "key", "code": name, "pressed": pressed}));
-        // Control-Option on its own lets the mouse go, when the pair is let go with no other key pressed meanwhile, so
-        // the guest still gets Control-Alt-F2 or Control-Alt-Delete with the mouse captured.
-        let pair = |k: &str| matches!(k, "ControlLeft" | "ControlRight" | "AltLeft" | "AltRight");
-        if pressed {
-            let control = self.keys.contains("ControlLeft") || self.keys.contains("ControlRight");
-            let option = self.keys.contains("AltLeft") || self.keys.contains("AltRight");
-            self.release_armed = pair(name) && control && option && self.keys.iter().all(|k| pair(k));
-        } else if pair(name) && std::mem::take(&mut self.release_armed) && self.captured() {
+        if disengage {
             self.set_captured(false);
         }
     }
 
-    /// Sends the Command presses held back (see [`App::key`]): another key or a button follows them.
+    /// Sends the Command presses held back (see [`Keyboard::key`]): another key or a button follows them.
     fn send_held_meta(&mut self) {
-        for k in std::mem::take(&mut self.meta_held) {
-            self.send(json!({"type": "key", "code": k, "pressed": true}));
+        let mut events = Vec::new();
+        self.keyboard.flush_held_meta(&mut events);
+        for e in events {
+            self.send(e);
         }
     }
 
-    /// Copies the guest's picture and, when it, its mode or the window's size changed since the last frame, draws and
-    /// presents it. Presenting is most of the cost (Core Animation copies the whole image), so an unchanged picture
-    /// costs only the copy and a comparison.
+    /// Uploads only the changed Bochs rows (or clears to black when the display is off) and presents via Metal.
     fn redraw(&mut self, event_loop: &ActiveEventLoop) {
         if self.picture.lock().unwrap().mode.is_some_and(|m| m.present) {
             return self.redraw_present(event_loop);
         }
         if self.header.take().is_some() {
             self.set_hardware_cursor(event_loop, None);
+            self.last.clear();
         }
-        let (Some(window), Some(surface)) = (self.window.as_ref(), self.surface.as_mut()) else { return };
+        let Some(window) = self.window.as_ref() else { return };
         let size = window.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
+        let scale = window.scale_factor();
+        let captured = self.captured();
+        let Some(renderer) = self.renderer.as_mut() else { return };
+
         let p = self.picture.lock().unwrap();
         let mode = p.mode.filter(|_| p.framebuffer.is_some());
-        let frame = (mode, w, h);
-        if self.drawn == Some(frame) && p.framebuffer.as_ref().zip(mode).is_none_or(|(fb, m)| fb.same(&m, &self.last)) {
-            return;
-        }
-        match (&p.framebuffer, &mode) {
-            (Some(fb), Some(mode)) => fb.copy(mode, &mut self.copy),
-            _ => self.copy.clear(),
-        }
-        drop(p);
-        if surface.resize(w, h).is_err() {
-            return;
-        }
-        let Ok(mut buffer) = surface.buffer_mut() else { return };
-        match &mode {
-            Some(mode) => picture::draw(&self.copy, mode, &mut buffer, w.get(), h.get()),
-            None => buffer.fill(0),
-        }
-        if buffer.present().is_ok() {
-            self.active = Instant::now();
-            self.drawn = Some(frame);
-            std::mem::swap(&mut self.copy, &mut self.last);
+        let frame = Drawn { mode, width: w, height: h, scale_bits: scale.to_bits(), captured };
+        match (&p.framebuffer, mode) {
+            (Some(fb), Some(mode)) => {
+                if renderer.guest_size() != Some((mode.width, mode.height)) {
+                    self.last.clear();
+                }
+                let dirty_rows = fb.update_diff(&mode, &mut self.last);
+                drop(p);
+                if let Some((y_min, y_max)) = dirty_rows {
+                    if renderer.ensure_guest_texture(mode.width, mode.height).is_err() {
+                        return;
+                    }
+                    renderer.upload_packed_rows(mode.width, y_min, y_max, &self.last);
+                    self.needs_present = true;
+                }
+                if !self.needs_present && self.drawn == Some(frame) {
+                    return;
+                }
+                if renderer.present_picture(&mode, None, w.get(), h.get(), scale) {
+                    self.active = Instant::now();
+                    self.needs_present = false;
+                    self.drawn = Some(frame);
+                }
+            }
+            _ => {
+                drop(p);
+                self.last.clear();
+                if !self.needs_present && self.drawn == Some(frame) {
+                    return;
+                }
+                if renderer.present_black(w.get(), h.get(), scale) {
+                    self.active = Instant::now();
+                    self.needs_present = false;
+                    self.drawn = Some(frame);
+                } else {
+                    self.needs_present = true;
+                }
+            }
         }
     }
 
-    /// A frame tick on the present object: nothing while `seq` stands still and the window kept its size; else copy
-    /// what the guest flushed into the kept picture, draw it, and apply the cursor rule.
+    /// A frame tick on the present object: nothing while `seq` stands still and window/capture state is unchanged;
+    /// on resize/scale/capture change re-renders from the persistent Metal texture with no shm copy; on a new `seq`
+    /// uploads only the damaged rectangle directly from shm and presents via Metal.
     fn redraw_present(&mut self, event_loop: &ActiveEventLoop) {
         let Some(window) = self.window.as_ref() else { return };
         let size = window.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
+        let scale = window.scale_factor();
+        let captured = self.captured();
+
         let mut p = self.picture.lock().unwrap();
         let Some(fb) = p.framebuffer.as_ref() else { return };
+        let offset = p.mode.map_or(0, |m| m.offset);
         let used = self.header;
-        if used.is_some_and(|u| u.seq == fb.seq()) && self.drawn.is_some_and(|d| (d.1, d.2) == (w, h)) {
-            return;
+        if let Some(u) = used.filter(|u| u.seq == fb.seq()) {
+            let mode = u.mode(offset);
+            let frame = Drawn { mode, width: w, height: h, scale_bits: scale.to_bits(), captured };
+            if !self.needs_present && self.drawn == Some(frame) {
+                return;
+            }
+            if let (Some(mode), Some(renderer)) = (mode, self.renderer.as_mut()) {
+                if renderer.guest_size() == Some((mode.width, mode.height)) {
+                    drop(p);
+                    let cursor = u.cursor.visible.then_some(u.cursor);
+                    if let Some(c) = cursor {
+                        renderer.upload_cursor(c.shape, &self.cursor_image);
+                    }
+                    let draw_cursor = captured.then_some(cursor).flatten();
+                    if renderer.present_picture(&mode, draw_cursor, w.get(), h.get(), scale) {
+                        self.needs_present = false;
+                        self.drawn = Some(frame);
+                    } else {
+                        self.needs_present = true;
+                    }
+                    return;
+                }
+            }
         }
+
         let shape = used.map_or(u64::MAX, |u| u.cursor.shape);
         let Some(header) = fb.header(shape, &mut self.cursor_image) else { return };
-        let offset = p.mode.map_or(0, |m| m.offset);
         // Off: the virtio picture is gone; display_changed brings the fallback's mode and descriptor.
         let Some(mode) = header.mode(offset) else { return };
+        if !self.last.is_empty() {
+            self.last.clear();
+            self.last.shrink_to_fit();
+        }
         let kept = used.and_then(|u| u.mode(offset));
-        match header.area(used.map(|u| u.seq), kept.as_ref()).filter(|_| self.last.len() == (mode.width * mode.height) as usize) {
-            Some(rect) => fb.copy_rect(&mode, rect, &mut self.last),
-            None => fb.copy(&mode, &mut self.last),
+        {
+            let Some(renderer) = self.renderer.as_mut() else { return };
+            let has_tex = renderer.guest_size() == Some((mode.width, mode.height));
+            match header.area(used.map(|u| u.seq), kept.as_ref()).filter(|_| has_tex) {
+                Some((_, _, 0, _)) | Some((_, _, _, 0)) => {}
+                Some(rect) => renderer.upload_fb_rect(fb, &mode, rect),
+                None => {
+                    if renderer.ensure_guest_texture(mode.width, mode.height).is_err() {
+                        return;
+                    }
+                    renderer.upload_fb_rect(fb, &mode, (0, 0, mode.width, mode.height));
+                }
+            }
         }
         // The header is the newer word on the mode: display_changed may still be on its way.
         p.mode = Some(mode);
         drop(p);
         self.header = Some(header);
         let cursor = header.cursor.visible.then_some(header.cursor);
-        if cursor.is_none_or(|c| self.mac_cursor.as_ref().is_none_or(|(s, _)| *s != c.shape)) {
+        let mac_cursor_changed = match cursor {
+            Some(c) => self.mac_cursor.as_ref().is_none_or(|(s, _)| *s != c.shape),
+            None => self.mac_cursor.is_some(),
+        };
+        if mac_cursor_changed {
             self.set_hardware_cursor(event_loop, cursor);
         }
-        let Some(surface) = self.surface.as_mut() else { return };
-        if surface.resize(w, h).is_err() {
-            return;
+        let Some(renderer) = self.renderer.as_mut() else { return };
+        if let Some(c) = cursor {
+            renderer.upload_cursor(c.shape, &self.cursor_image);
         }
-        let Ok(mut buffer) = surface.buffer_mut() else { return };
-        picture::draw(&self.last, &mode, &mut buffer, w.get(), h.get());
-        if self.handover.mode == Pointer::Captured {
-            if let Some(c) = cursor {
-                picture::draw_cursor(&self.cursor_image, &c, &mode, &mut buffer, w.get(), h.get());
-            }
-        }
-        if buffer.present().is_ok() {
+        let draw_cursor = captured.then_some(cursor).flatten();
+        let frame = Drawn { mode: Some(mode), width: w, height: h, scale_bits: scale.to_bits(), captured };
+        if renderer.present_picture(&mode, draw_cursor, w.get(), h.get(), scale) {
             self.active = Instant::now();
-            self.drawn = Some((Some(mode), w, h));
+            self.needs_present = false;
+            self.drawn = Some(frame);
+        } else {
+            self.needs_present = true;
         }
     }
 
     /// The cursor rule for the guest's hardware cursor: in absolute mode its image (with its hot spot) is the Mac
     /// pointer over the picture, so the pointer never lags; without one (`None`) the Mac pointer hides over the picture
-    /// and the guest draws its own. Captured, the picture carries it ([`picture::draw_cursor`]).
+    /// and the guest draws its own. Captured, Metal draws it as an alpha-blended quad over the picture.
     fn set_hardware_cursor(&mut self, event_loop: &ActiveEventLoop, cursor: Option<picture::Cursor>) {
         self.mac_cursor = cursor.and_then(|c| {
             let rgba: Vec<u8> = self.cursor_image.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
@@ -850,9 +989,7 @@ impl App {
     /// zoom; otherwise the window takes the picture's size at it.
     fn set_zoom(&mut self, zoom: u32) {
         // The shortcut's Command press was the window's, never the guest's: its release sends nothing.
-        for k in std::mem::take(&mut self.meta_held) {
-            self.keys.remove(k);
-        }
+        self.keyboard.drop_held_meta();
         if zoom == self.zoom {
             return;
         }
@@ -894,9 +1031,8 @@ impl ApplicationHandler<Note> for App {
                 return event_loop.exit();
             }
         };
-        let surface = softbuffer::Context::new(window.clone()).and_then(|cx| softbuffer::Surface::new(&cx, window.clone()));
-        match surface {
-            Ok(s) => self.surface = Some(s),
+        match metal::Renderer::new(&window) {
+            Ok(r) => self.renderer = Some(r),
             Err(e) => {
                 self.gone = Some(Err(format!("cannot draw in the window: {e}")));
                 return event_loop.exit();
@@ -907,6 +1043,7 @@ impl ApplicationHandler<Note> for App {
             let _ = window.request_inner_size(window_pixels((FIRST_SIZE.0 as u32, FIRST_SIZE.1 as u32), self.zoom));
         }
         window.set_title(&self.title());
+        self.focused = window.has_focus();
         self.window = Some(window);
         if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
             let proxy = self.proxy.clone();
@@ -931,6 +1068,7 @@ impl ApplicationHandler<Note> for App {
                     }
                     if let Some(w) = &self.window {
                         w.set_title(&self.title());
+                        w.request_redraw();
                     }
                 }
             }
@@ -975,8 +1113,31 @@ impl ApplicationHandler<Note> for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::RedrawRequested => self.redraw(event_loop),
-            WindowEvent::Resized(_) if self.resizable && self.sized => self.resize_at = Some(Instant::now() + RESIZE_DEBOUNCE),
-            WindowEvent::Focused(false) => self.release_all(),
+            WindowEvent::Resized(_) => {
+                if self.resizable && self.sized {
+                    self.resize_at = Some(Instant::now() + RESIZE_DEBOUNCE);
+                }
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+            }
+            WindowEvent::Focused(true) => {
+                self.focused = true;
+                if self.handover.mode == Pointer::Absolute {
+                    if let Some(p) = self.cursor {
+                        self.pointer_at(p, false);
+                    }
+                }
+            }
+            WindowEvent::Focused(false) => {
+                self.focused = false;
+                self.release_all();
+            }
             WindowEvent::KeyboardInput { event, is_synthetic: false, .. } => self.key(&event),
             WindowEvent::CursorMoved { position, .. } => self.pointer_at(position, false),
             WindowEvent::CursorLeft { .. } => {
@@ -984,6 +1145,9 @@ impl ApplicationHandler<Note> for App {
                 self.show_cursor(true);
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                if !self.focused {
+                    return;
+                }
                 if self.handover.mode == Pointer::Free {
                     if state == ElementState::Pressed && button == MouseButton::Left {
                         self.set_captured(true);
@@ -1012,7 +1176,7 @@ impl ApplicationHandler<Note> for App {
                     self.send(json!({"type": "button", "button": name, "pressed": pressed}));
                 }
             }
-            WindowEvent::MouseWheel { delta, .. } if self.handover.mode != Pointer::Free => {
+            WindowEvent::MouseWheel { delta, .. } if self.focused && self.handover.mode != Pointer::Free => {
                 // winit: positive y scrolls up; send_input: positive dy scrolls down.
                 self.scroll += match delta {
                     MouseScrollDelta::LineDelta(_, y) => -y as f64,
@@ -1031,7 +1195,7 @@ impl ApplicationHandler<Note> for App {
 
     fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
-            if !self.captured() {
+            if !self.focused || !self.captured() {
                 return;
             }
             self.motion.0 += dx;
@@ -1159,5 +1323,59 @@ mod tests {
         let motion = json!({"type": "pointer_motion", "dx": 1, "dy": 0});
         let batch = [k("KeyB", true), motion, k("ShiftLeft", false), b(true), k("KeyA", false), b(false), k("KeyB", false), k("KeyA", true)];
         assert_eq!(final_releases(&batch), vec![k("KeyB", false), k("ShiftLeft", false), b(false)]);
+    }
+
+    #[test]
+    fn keyboard_gates_unfocused_and_disengaged_and_releases_on_transition() {
+        let k = |code: &str, pressed: bool| json!({"type": "key", "code": code, "pressed": pressed});
+        let mut kb = Keyboard::default();
+        let mut out = Vec::new();
+
+        // Unfocused: nothing forwarded in any pointer mode.
+        for mode in [Pointer::Free, Pointer::Captured, Pointer::Absolute] {
+            assert!(!kb.key(KeyCode::KeyA, true, false, mode, &mut out));
+            assert!(!kb.key(KeyCode::KeyA, false, false, mode, &mut out));
+        }
+        assert!(out.is_empty());
+
+        // Focused but disengaged (Pointer::Free): nothing forwarded.
+        assert!(!kb.key(KeyCode::KeyA, true, true, Pointer::Free, &mut out));
+        assert!(!kb.key(KeyCode::KeyA, false, true, Pointer::Free, &mut out));
+        assert!(out.is_empty());
+
+        // Focused + Absolute: keys forwarded; release_all releases held keys and drops unsent Command.
+        assert!(!kb.key(KeyCode::KeyA, true, true, Pointer::Absolute, &mut out));
+        assert!(!kb.key(KeyCode::SuperLeft, true, true, Pointer::Absolute, &mut out));
+        assert_eq!(out, vec![k("KeyA", true)]);
+        out.clear();
+        kb.release_all(&mut out);
+        assert_eq!(out, vec![k("KeyA", false)], "held key released, unsent MetaLeft dropped");
+        out.clear();
+        // Stray release while unfocused after losing focus does nothing.
+        assert!(!kb.key(KeyCode::KeyA, false, false, Pointer::Absolute, &mut out));
+        assert!(out.is_empty());
+
+        // Focused + Captured: Control-Option disengages and release_all releases the remaining held modifier.
+        assert!(!kb.key(KeyCode::ControlLeft, true, true, Pointer::Captured, &mut out));
+        assert!(!kb.key(KeyCode::AltLeft, true, true, Pointer::Captured, &mut out));
+        assert!(kb.key(KeyCode::AltLeft, false, true, Pointer::Captured, &mut out), "Control-Option disengages");
+        assert_eq!(out, vec![k("ControlLeft", true), k("AltLeft", true), k("AltLeft", false)]);
+        out.clear();
+        // Caller disengages -> releases remaining held ControlLeft so it never sticks in the guest.
+        kb.release_all(&mut out);
+        assert_eq!(out, vec![k("ControlLeft", false)]);
+        out.clear();
+        // Subsequent release of ControlLeft or typing while disengaged (Pointer::Free) is ignored.
+        assert!(!kb.key(KeyCode::ControlLeft, false, true, Pointer::Free, &mut out));
+        assert!(!kb.key(KeyCode::KeyB, true, true, Pointer::Free, &mut out));
+        assert!(out.is_empty());
+
+        // Control-Alt-Delete while captured does NOT disengage.
+        assert!(!kb.key(KeyCode::ControlLeft, true, true, Pointer::Captured, &mut out));
+        assert!(!kb.key(KeyCode::AltLeft, true, true, Pointer::Captured, &mut out));
+        assert!(!kb.key(KeyCode::Delete, true, true, Pointer::Captured, &mut out));
+        assert!(!kb.key(KeyCode::Delete, false, true, Pointer::Captured, &mut out));
+        assert!(!kb.key(KeyCode::AltLeft, false, true, Pointer::Captured, &mut out));
+        assert!(!kb.key(KeyCode::ControlLeft, false, true, Pointer::Captured, &mut out));
     }
 }

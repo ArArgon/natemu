@@ -1,6 +1,5 @@
-//! The guest's picture: the framebuffer mapped read-only, the mode the guest shows in it, a copy of that picture (which
-//! the window compares with the last one, to draw only when something changed), and the drawing of a copy into the
-//! window's pixels, scaled to fit with its shape kept.
+//! The guest's picture: the framebuffer mapped read-only, the mode the guest shows in it, dirty-region helpers for
+//! partial GPU texture uploads, and the mapping between window and picture coordinates.
 //!
 //! With virtio-gpu the framebuffer is natemu's present object (`kind` `present`, docs/guide/control-api.md): a header
 //! under a seqlock says when the guest flushed, which rectangle changed, and where its hardware cursor is
@@ -77,22 +76,41 @@ impl Framebuffer {
         Ok(Framebuffer { base: p.cast(), words: size / 4 })
     }
 
-    /// Whether `mode`'s visible picture is word for word `last` (a [`Framebuffer::copy`] of the same mode): compared in
-    /// place, so an unchanged picture costs one read of it and no copy.
-    pub fn same(&self, mode: &Mode, last: &[u32]) -> bool {
+    /// Compares `mode`'s visible picture against `last` (`width` x `height` packed words) in one pass, updating only
+    /// the rows that differ and returning the dirty row span `Some((y_min, y_max))` (`y_min < y_max`), or `None` when
+    /// nothing changed. If `last` is not the mode's size, copies the whole picture and returns `Some((0, height))`.
+    pub fn update_diff(&self, mode: &Mode, last: &mut Vec<u32>) -> Option<(u32, u32)> {
         let (w, h) = (mode.width as usize, mode.height as usize);
+        if w == 0 || h == 0 {
+            last.clear();
+            return None;
+        }
         if last.len() != w * h {
-            return false;
+            self.copy(mode, last);
+            return Some((0, mode.height));
         }
         let first = (mode.offset / 4) as usize;
         let row_words = (mode.stride / 4) as usize;
-        last.chunks_exact(w).enumerate().all(|(y, row)| {
+        let mut y_min = h;
+        let mut y_max = 0;
+        for (y, row) in last.chunks_exact_mut(w).enumerate() {
             let start = first.saturating_add(y.saturating_mul(row_words));
             let n = w.min(self.words.saturating_sub(start));
             // Raw memcmp, not a slice: the guest may write the mapping meanwhile.
-            (n == 0 || unsafe { libc::memcmp(self.base.add(start).cast(), row.as_ptr().cast(), n * 4) } == 0)
-                && row[n..].iter().all(|&v| v == 0)
-        })
+            let same = (n == 0 || unsafe { libc::memcmp(self.base.add(start).cast(), row.as_ptr().cast(), n * 4) } == 0)
+                && row[n..].iter().all(|&v| v == 0);
+            if !same {
+                if n > 0 {
+                    unsafe { std::ptr::copy_nonoverlapping(self.base.add(start), row.as_mut_ptr(), n) };
+                }
+                if n < w {
+                    row[n..].fill(0);
+                }
+                y_min = y_min.min(y);
+                y_max = y + 1;
+            }
+        }
+        (y_min < y_max).then_some((y_min as u32, y_max as u32))
     }
 
     /// Copies `mode`'s visible picture into `out` (`width` x `height` words, rows packed), as raw framebuffer words; a
@@ -109,6 +127,54 @@ impl Framebuffer {
             let n = w.min(self.words.saturating_sub(start));
             if n > 0 {
                 unsafe { std::ptr::copy_nonoverlapping(self.base.add(start), row.as_mut_ptr(), n) };
+            }
+        }
+    }
+
+    /// Returns a direct `(ptr, bytes_per_row)` view into the mapped framebuffer for rectangle `(x, y, w, h)` of `mode`
+    /// when every pixel in the rectangle lies inside the mapping and `stride` is valid for a strided Metal upload.
+    /// Returns `None` if the rectangle is empty, extends past the mapping, or has `h > 1` with `stride < w * 4`.
+    pub fn direct_rect(&self, mode: &Mode, (x, y, w, h): (u32, u32, u32, u32)) -> Option<(*const u8, usize)> {
+        let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
+        if w == 0 || h == 0 || x >= mode.width as usize || y >= mode.height as usize {
+            return None;
+        }
+        let w = w.min(mode.width as usize - x);
+        let h = h.min(mode.height as usize - y);
+        let row_words = (mode.stride / 4) as usize;
+        if h > 1 && row_words < w {
+            return None;
+        }
+        let first = usize::try_from(mode.offset / 4).ok()?
+            .checked_add(y.checked_mul(row_words)?)?
+            .checked_add(x)?;
+        let last_end = first.checked_add((h - 1).checked_mul(row_words)?)?.checked_add(w)?;
+        if last_end > self.words {
+            return None;
+        }
+        let bytes_per_row = if h == 1 { w * 4 } else { mode.stride as usize };
+        Some((unsafe { self.base.add(first).cast::<u8>() }, bytes_per_row))
+    }
+
+    /// Copies rectangle `(x, y, w, h)` of `mode` packed (`w` x `h` words) into `out`, zeroing any pixels past the end
+    /// of the framebuffer mapping (fallback when [`Framebuffer::direct_rect`] returns `None`).
+    pub fn copy_rect_packed(&self, mode: &Mode, (x, y, w, h): (u32, u32, u32, u32), out: &mut Vec<u32>) {
+        let (mw, mh) = (mode.width as usize, mode.height as usize);
+        let (x, y) = (x as usize, y as usize);
+        let w = (w as usize).min(mw.saturating_sub(x));
+        let h = (h as usize).min(mh.saturating_sub(y));
+        out.clear();
+        out.resize(w * h, 0);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let first = (mode.offset / 4) as usize;
+        let row_words = (mode.stride / 4) as usize;
+        for (dy, dst) in out.chunks_exact_mut(w).enumerate() {
+            let start = first.saturating_add((y + dy).saturating_mul(row_words)).saturating_add(x);
+            let n = w.min(self.words.saturating_sub(start));
+            if n > 0 {
+                unsafe { std::ptr::copy_nonoverlapping(self.base.add(start), dst.as_mut_ptr(), n) };
             }
         }
     }
@@ -264,27 +330,6 @@ impl Framebuffer {
         }
         None
     }
-
-    /// Copies the rectangle (`x`, `y`, `w`, `h`) of `mode`'s picture into `out` (`mode`'s width x height words, rows
-    /// packed, as [`Framebuffer::copy`] leaves it): only the rows and columns the guest flushed.
-    pub fn copy_rect(&self, mode: &Mode, (x, y, w, h): (u32, u32, u32, u32), out: &mut [u32]) {
-        let (mw, mh) = (mode.width as usize, mode.height as usize);
-        if out.len() != mw * mh {
-            return;
-        }
-        let (x, y) = (x as usize, y as usize);
-        let w = (w as usize).min(mw.saturating_sub(x));
-        let h = (h as usize).min(mh.saturating_sub(y));
-        let first = (mode.offset / 4) as usize;
-        let row_words = (mode.stride / 4) as usize;
-        for row in y..y + h {
-            let start = first.saturating_add(row.saturating_mul(row_words)).saturating_add(x);
-            let n = w.min(self.words.saturating_sub(start));
-            if n > 0 {
-                unsafe { std::ptr::copy_nonoverlapping(self.base.add(start), out[row * mw + x..].as_mut_ptr(), n) };
-            }
-        }
-    }
 }
 
 impl Drop for Framebuffer {
@@ -316,68 +361,6 @@ pub fn to_picture(px: f64, py: f64, sw: u32, sh: u32, dw: u32, dh: u32) -> Optio
     let fy = (py - f64::from(oy)) / f64::from(oh);
     let inside = (0.0..1.0).contains(&fx) && (0.0..1.0).contains(&fy);
     Some((fx.clamp(0.0, 1.0), fy.clamp(0.0, 1.0), inside))
-}
-
-/// Draws a picture copied by [`Framebuffer::copy`] (`mode`'s width x height raw words) into `out` (`dw` x `dh` pixels,
-/// 0RGB words), scaled to fit with its shape kept (nearest pixel, so integer scales stay sharp), black around it.
-pub fn draw(src: &[u32], mode: &Mode, out: &mut [u32], dw: u32, dh: u32) {
-    out.fill(0);
-    let (sw, sh) = (mode.width as usize, mode.height as usize);
-    let (ox, oy, ow, oh) = fit(mode.width, mode.height, dw, dh);
-    if ow == 0 || src.len() < sw * sh {
-        return;
-    }
-    let xs: Vec<usize> = (0..ow as usize).map(|x| x * sw / ow as usize).collect();
-    for y in 0..oh as usize {
-        let row = &src[(y * sh / oh as usize) * sw..][..sw];
-        let start = (oy as usize + y) * dw as usize + ox as usize;
-        let dst = &mut out[start..start + ow as usize];
-        if mode.big_endian {
-            for (d, &sx) in dst.iter_mut().zip(&xs) {
-                *d = row[sx].swap_bytes() & 0x00ff_ffff;
-            }
-        } else {
-            for (d, &sx) in dst.iter_mut().zip(&xs) {
-                *d = row[sx] & 0x00ff_ffff;
-            }
-        }
-    }
-}
-
-/// Draws the guest's cursor `image` (`CURSOR` x `CURSOR`, B, G, R, A) over a picture [`draw`] put in `out` (`dw` x
-/// `dh`), at the cursor's place, scaled as the picture is and blended by its alpha (captured mode: the guest's
-/// hardware cursor is not in its picture).
-pub fn draw_cursor(image: &[u8], c: &Cursor, mode: &Mode, out: &mut [u32], dw: u32, dh: u32) {
-    let (ox, oy, ow, oh) = fit(mode.width, mode.height, dw, dh);
-    if ow == 0 || image.len() < CURSOR * CURSOR * 4 {
-        return;
-    }
-    let (sx, sy) = (f64::from(ow) / f64::from(mode.width), f64::from(oh) / f64::from(mode.height));
-    let (left, top) = (c.x - i64::from(c.hot_x), c.y - i64::from(c.hot_y));
-    let (x0, y0) = (f64::from(ox) + left as f64 * sx, f64::from(oy) + top as f64 * sy);
-    let (w, h) = ((CURSOR as f64 * sx).ceil() as i64, (CURSOR as f64 * sy).ceil() as i64);
-    for dy in 0..h {
-        let y = y0 as i64 + dy;
-        if y < i64::from(oy) || y >= i64::from(oy + oh) {
-            continue;
-        }
-        let iy = ((dy as f64 / sy) as usize).min(CURSOR - 1);
-        for dx in 0..w {
-            let x = x0 as i64 + dx;
-            if x < i64::from(ox) || x >= i64::from(ox + ow) {
-                continue;
-            }
-            let ix = ((dx as f64 / sx) as usize).min(CURSOR - 1);
-            let p = &image[(iy * CURSOR + ix) * 4..][..4];
-            let a = u32::from(p[3]);
-            if a == 0 {
-                continue;
-            }
-            let d = &mut out[y as usize * dw as usize + x as usize];
-            let blend = |src: u8, shift: u32| (u32::from(src) * a + ((*d >> shift) & 0xff) * (255 - a)) / 255;
-            *d = blend(p[2], 16) << 16 | blend(p[1], 8) << 8 | blend(p[0], 0);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -424,7 +407,7 @@ mod tests {
     }
 
     #[test]
-    fn copy_and_same_read_the_picture_where_the_mode_says() {
+    fn update_diff_tracks_dirty_rows_and_clamps_to_mapping() {
         use std::os::unix::fs::FileExt;
         // A 40-byte framebuffer (10 words); a 2 x 2 picture at word 1, rows 4 words apart: words 1, 2 and 5, 6.
         let path = std::env::temp_dir().join(format!("natemu-viewer-test-{}", std::process::id()));
@@ -433,38 +416,26 @@ mod tests {
         file.write_all_at(&words, 0).unwrap();
         let fb = Framebuffer::map(&OwnedFd::from(file.try_clone().unwrap()), 40).unwrap();
         let mode = Mode { width: 2, height: 2, stride: 16, offset: 4, big_endian: false, present: false };
-        let mut copy = Vec::new();
-        fb.copy(&mode, &mut copy);
-        assert_eq!(copy, vec![0x11, 0x22, 0x55, 0x66]);
-        assert!(fb.same(&mode, &copy));
-        // A write inside the picture is a change; one outside it (word 3) is not.
-        file.write_all_at(&0x33u32.to_le_bytes(), 12).unwrap();
+        let mut last = Vec::new();
+        assert_eq!(fb.update_diff(&mode, &mut last), Some((0, 2)));
+        assert_eq!(last, vec![0x11, 0x22, 0x55, 0x66]);
+        assert_eq!(fb.update_diff(&mode, &mut last), None);
+        // A write outside the picture (word 3) is not a change.
         file.write_all_at(&0xEEu32.to_le_bytes(), 12).unwrap();
-        assert!(fb.same(&mode, &copy));
+        assert_eq!(fb.update_diff(&mode, &mut last), None);
+        // A write in row 1 (word 5) marks only row 1..2 dirty.
         file.write_all_at(&0x77u32.to_le_bytes(), 20).unwrap();
-        assert!(!fb.same(&mode, &copy));
+        assert_eq!(fb.update_diff(&mode, &mut last), Some((1, 2)));
+        assert_eq!(last, vec![0x11, 0x22, 0x77, 0x66]);
+        assert_eq!(fb.update_diff(&mode, &mut last), None);
         // Rows past the framebuffer's end are black (0) in a copy, and compare as such.
         let tall = Mode { height: 3, ..mode };
-        fb.copy(&tall, &mut copy);
-        assert_eq!(copy, vec![0x11, 0x22, 0x77, 0x66, 0x99, 0]);
-        assert!(fb.same(&tall, &copy));
+        assert_eq!(fb.update_diff(&tall, &mut last), Some((0, 3)));
+        assert_eq!(last, vec![0x11, 0x22, 0x77, 0x66, 0x99, 0]);
+        assert_eq!(fb.update_diff(&tall, &mut last), None);
         let _ = std::fs::remove_file(&path);
     }
 
-    #[test]
-    fn draw_scales_by_nearest_pixel_and_keeps_the_colour_order() {
-        // A 2 x 1 picture, x8r8g8b8 (red, then blue), drawn into 4 x 3: scaled 2x, centred, the last row black.
-        let le = Mode { width: 2, height: 1, stride: 8, offset: 0, big_endian: false, present: false };
-        let mut out = vec![7u32; 4 * 3];
-        draw(&[0xAA_FF0000, 0xAA_0000FF], &le, &mut out, 4, 3);
-        let (r, b) = (0xFF0000, 0x0000FF);
-        assert_eq!(out, vec![r, r, b, b, r, r, b, b, 0, 0, 0, 0]);
-        // b8g8r8x8 holds X, R, G, B in memory: the same red read as a little-endian word is 0x0000FFXX.
-        let be = Mode { big_endian: true, ..le };
-        let mut out = vec![0u32; 2];
-        draw(&[0x0000_FFAA, 0xFF00_00AA], &be, &mut out, 2, 1);
-        assert_eq!(out, vec![r, b]);
-    }
     /// The present object's mode: `kind` present version 1 is read; another kind or version is not shown.
     #[test]
     fn parses_the_present_mode() {
@@ -472,22 +443,6 @@ mod tests {
         assert!(Mode::parse(&v).unwrap().present);
         assert_eq!(Mode::parse(&json!({"kind":"present","version":2,"width":1,"height":1,"stride":4,"offset":0,"format":"x8r8g8b8"})), None);
         assert_eq!(Mode::parse(&json!({"kind":"audio","version":1,"width":1,"height":1,"stride":4,"offset":0,"format":"x8r8g8b8"})), None);
-    }
-
-    /// The captured-mode cursor: drawn at its place less its hot spot, scaled with the picture, blended by alpha.
-    #[test]
-    fn the_cursor_is_drawn_at_its_hot_spot() {
-        let mode = Mode { width: 100, height: 100, stride: 400, offset: 0, big_endian: false, present: true };
-        // A 64 x 64 image: pixel (0, 0) opaque red, (1, 0) half-transparent white, the rest transparent.
-        let mut image = vec![0u8; CURSOR * CURSOR * 4];
-        image[..8].copy_from_slice(&[0, 0, 255, 255, 255, 255, 255, 128]);
-        let c = Cursor { visible: true, x: 12, y: 7, hot_x: 2, hot_y: 1, ..Cursor::default() };
-        let mut out = vec![0u32; 200 * 200];
-        draw_cursor(&image, &c, &mode, &mut out, 200, 200);
-        // scale 2: (12 - 2, 7 - 1) = (10, 6) lands at window (20, 12), two pixels a side
-        assert_eq!([out[12 * 200 + 20], out[13 * 200 + 21]], [0xff0000; 2]);
-        assert_eq!(out[12 * 200 + 22], 0x808080);
-        assert_eq!(out.iter().filter(|&&v| v != 0).count(), 8);
     }
 
     /// What a reader copies: the damage rectangle when it used a sequence at or after the union's start with the same
@@ -517,18 +472,31 @@ mod tests {
     }
 
     #[test]
-    fn copy_rect_updates_only_the_rectangle() {
+    fn direct_rect_and_packed_fallback_check_mapping_bounds() {
         let (fb, w, path) = shared(65536 + 4 * 4 * 3, "rect");
         let words = unsafe { std::slice::from_raw_parts_mut(w.add(65536).cast::<u32>(), 12) };
         for (k, v) in words.iter_mut().enumerate() {
             *v = k as u32 + 1;
         }
         let mode = Mode { width: 3, height: 3, stride: 16, offset: 65536, big_endian: false, present: true };
-        let mut out = vec![0u32; 9];
-        fb.copy_rect(&mode, (1, 1, 2, 1), &mut out);
-        assert_eq!(out, vec![0, 0, 0, 0, 6, 7, 0, 0, 0]);
-        fb.copy_rect(&mode, (2, 2, 5, 5), &mut out);
-        assert_eq!(out, vec![0, 0, 0, 0, 6, 7, 0, 0, 11], "clipped");
+        // In-bounds single-row rect: direct view uses tight bytes_per_row = w * 4.
+        let (ptr, bpr) = fb.direct_rect(&mode, (1, 1, 2, 1)).expect("in bounds");
+        assert_eq!(bpr, 8);
+        assert_eq!(unsafe { std::slice::from_raw_parts(ptr.cast::<u32>(), 2) }, &[6, 7]);
+        // In-bounds multi-row rect: uses mode.stride.
+        let (_, bpr2) = fb.direct_rect(&mode, (1, 1, 2, 2)).expect("in bounds");
+        assert_eq!(bpr2, 16);
+        // Empty rect returns None.
+        assert!(fb.direct_rect(&mode, (1, 1, 0, 2)).is_none());
+        // Mode extending past the mapping rejects direct_rect and falls back to zero-clamped copy_rect_packed.
+        let tall = Mode { height: 4, ..mode };
+        assert!(fb.direct_rect(&tall, (1, 2, 2, 2)).is_none());
+        let mut out = Vec::new();
+        fb.copy_rect_packed(&tall, (1, 2, 2, 2), &mut out);
+        assert_eq!(out, vec![10, 11, 0, 0]);
+        // Clipped to mode bounds as well.
+        fb.copy_rect_packed(&mode, (2, 2, 5, 5), &mut out);
+        assert_eq!(out, vec![11]);
         let _ = std::fs::remove_file(path);
     }
 
