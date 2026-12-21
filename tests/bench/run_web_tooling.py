@@ -208,21 +208,28 @@ def problems(r: dict, vcpus: int) -> list:
 
 
 def report(result: dict) -> str:
-    lines = [f'# {result["name"]}', '', f'natemu {result["natemu"][:16]}, runtime {result["runtime"][:16]}, '
+    emu = (f'natemu {result["natemu"][:16]}, runtime {result["runtime"][:16]}'
+           if result['emu'] == 'natemu' else f'qemu {result["qemu"][:16]}')
+    lines = [f'# {result["name"]}', '', f'{emu}, '
              f'{result["vcpus"]} vCPUs, {result["ram_gib"]} GiB, boot {result["seconds"]} s', '',
              '| tool | runs/s |', '| --- | ---: |']
     lines += [f'| {t} | {result["tools"].get(t)} |' for t in TOOLS]
-    lines += [f'| **geometric mean** | **{result["geomean"]}** |', '', f'Node peak RSS {result["max_rss_mib"]} MiB.', '',
-              '```', *gu.perf_lines(result.get('perf')), '```', '']
+    lines += [f'| **geometric mean** | **{result["geomean"]}** |', '', f'Node peak RSS {result["max_rss_mib"]} MiB.', '']
+    if result.get('perf'): lines += ['```', *gu.perf_lines(result['perf']), '```', '']
     if result.get('runs'): lines += ['```', *runs_lines(result['runs']), '```', '']
     return '\n'.join(lines)
 
 
 def run(args) -> int:
+    if args.emu == 'natemu' and (not args.launch or not args.natemu):
+        raise SystemExit('--emu natemu needs --launch and --natemu')
+    if args.emu == 'qemu':
+        if not args.qemu: raise SystemExit('--emu qemu needs --qemu')
+        if args.perf_log or args.sample_us: raise SystemExit('--perf-log / --sample-us are natemu only')
     args.out.mkdir(parents=True, exist_ok=True)
     initrd = args.out / 'initrd.img'
     made = tgu.make_initrd(args.inputs, initrd, tail(args.runs))
-    perf = args.out / f'{args.name}.perf' if args.perf_log or args.sample_us or args.runs > 1 else None
+    perf = args.out / f'{args.name}.perf' if args.emu == 'natemu' and (args.perf_log or args.sample_us or args.runs > 1) else None
     sample = (args.out / args.name, args.sample_us) if args.sample_us else None
     stamps = args.out / f'{args.name}.runs.tsv'
     if sample and args.runs > 1: raise SystemExit('--runs and --sample-us: one or the other')
@@ -230,9 +237,11 @@ def run(args) -> int:
     if args.runs > 1:
         stamper = LineStamper(stamps)
     if sample: gu.elf_image(args.inputs / 'userland.cpio.zst', args.out / 'userland.cpio')
+    serial = args.out / 'boot-1.serial'
+    cmd = (gu.natemu_command(args, initrd, cmdline(args.mitigations), serial, perf, sample=sample)
+           if args.emu == 'natemu' else gu.qemu_command(args, initrd, cmdline(args.mitigations), serial))
     try:
-        b = gu.boot_local(args.out, 1, gu.natemu_command(args, initrd, cmdline(args.mitigations), args.out / 'boot-1.serial', perf, sample=sample),
-                          args.cap, stamper)
+        b = gu.boot_local(args.out, 1, cmd, args.cap, stamper)
     finally:
         initrd.unlink(missing_ok=True)
     end_ns = time.clock_gettime_ns(time.CLOCK_UPTIME_RAW)
@@ -247,9 +256,10 @@ def run(args) -> int:
         if perf and perf.exists(): run_windows(runs, stamps, perf, end_ns)
     summary = gu.perf_summary(perf.read_text(errors='replace')) if perf and perf.exists() else None
     if perf and not summary: bad.append('the timing log has no vcpu lines')
-    result = {'name': args.name, 'emu': 'natemu', 'vcpus': args.vcpus, 'ram_gib': args.ram, 'inputs': made,
-              'kernel': digest(args.kernel), 'natemu': digest(args.natemu), 'runtime': digest(gu.runtime_of(args)),
-              'mitigations': args.mitigations, 'natemu_set': args.natemu_set,
+    emu_meta = ({'natemu': digest(args.natemu), 'runtime': digest(gu.runtime_of(args)), 'natemu_set': args.natemu_set}
+                if args.emu == 'natemu' else {'qemu': digest(args.qemu)})
+    result = {'name': args.name, 'emu': args.emu, 'vcpus': args.vcpus, 'ram_gib': args.ram, 'inputs': made,
+              'kernel': digest(args.kernel), **emu_meta, 'mitigations': args.mitigations,
               **r, **b, 'problems': bad, 'pass': not bad, 'perf': summary, **({'runs': runs} if runs is not None else {})}
     write_json(args.out / 'result.json', result)
     if not bad or runs: (args.out / 'report.md').write_text(report(result))
@@ -267,7 +277,7 @@ def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = a.add_subparsers(dest='cmd', required=True)
     r = sub.add_parser('run')
-    r.add_argument('--emu', choices=('natemu',), required=True)
+    r.add_argument('--emu', choices=('natemu', 'qemu'), required=True)
     r.add_argument('--name', default='web-tooling')
     r.add_argument('--kernel', type=Path, required=True)
     r.add_argument('--inputs', type=Path, required=True, help='the web-tooling-inputs folder (testkit/inputs.py:web_tooling_inputs)')
@@ -276,8 +286,9 @@ def main():
     r.add_argument('--sample-us', type=int, help="natemu's EL0 sampler every N us (the launch names a `perf,profile` resident; implies --perf-log)")
     r.add_argument('--vcpus', type=int, default=4); r.add_argument('--ram', type=int, default=4, help='GiB')
     r.add_argument('--cap', type=float, default=1500, help='seconds for the boot')
-    r.add_argument('--launch', type=Path, required=True, help="the case's launch file (the framework's {launch}: engine.fexc, engine.runtime, the compile cache)")
-    r.add_argument('--natemu', type=Path, required=True)
+    r.add_argument('--launch', type=Path, help="the case's launch file (the framework's {launch}: engine.fexc, engine.runtime, the compile cache)")
+    r.add_argument('--natemu', type=Path)
+    r.add_argument('--qemu', type=Path)
     r.add_argument('--runs', type=int, default=1, help='the benchmark N times in one Node process, split per run (implies --perf-log)')
     r.add_argument('--mitigations', choices=('off', 'on'), default='off',
                    help="the guest kernel's speculation mitigations: off (mitigations=off, the benchmarks') or on (its defaults, a desktop's)")

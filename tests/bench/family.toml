@@ -872,6 +872,27 @@ remote = true                   # nothing runs or is timed on this Mac: not an e
 argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "kvm", "--kernel", "{kernel}", "--inputs", "{speedometer_inputs}",
         "--out", "{out}", "--name", "speedometer-kvm"]
 
+# Web Tooling Benchmark v0.5.3 (docs/dev/benchmarks.md, "Web browsing"; tests/bench/run_web_tooling.py): 18 JavaScript
+# developer tools on Debian 13's Node.js 20, 4 vCPUs, 4 GiB, ordinary resident (no perf logging), translation cache off.
+[[suite]]
+name = "web-tooling"
+kind = "bench"
+harness = "bench"
+tier = "bench"
+params = { timeout = 3600 }
+
+[suite.cases.web-tooling-natemu]
+argv = ["python3", "tests/bench/run_web_tooling.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
+        "--inputs", "{web_tooling_inputs}", "--out", "{out}", "--name", "web-tooling-natemu", "--launch", "{launch}",
+        "--natemu", "{natemu}"]
+[suite.cases.web-tooling-natemu.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+
+[suite.cases.web-tooling-qemu]
+argv = ["python3", "tests/bench/run_web_tooling.py", "run", "--emu", "qemu", "--kernel", "{kernel}",
+        "--inputs", "{web_tooling_inputs}", "--out", "{out}", "--name", "web-tooling-qemu", "--qemu", "{qemu_system}",
+        "--cap", "3000"]
+
 # The debug tier (docs/dev/testing.md, "The debug tier"): profiles whose output is where natemu's time goes, not a score for
 # the benchmarks page; run only with `--tier debug`. natemu with the `perf` resident ({runtime_perf}) and its timing log
 # (--perf-log), 4 vCPUs, 4 GiB, translation cache off, one boot; the runner sums the log's vcpu lines

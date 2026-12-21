@@ -181,6 +181,14 @@ class Tail(unittest.TestCase):
         for name in (b'dev/console', b'wtb-init', b'wtb/rss.js', b'TRAILER!!!'): self.assertIn(name + b'\0', t)
         self.assertIn(b'node -r /wtb/rss.js $CLI', t)
 
+    def test_report_handles_non_perf_natemu_and_qemu(self):
+        base = {'name': 'web-tooling-qemu', 'emu': 'qemu', 'qemu': '0123456789abcdef00', 'vcpus': 4, 'ram_gib': 4,
+                'seconds': 312.5, 'tools': {t: 1.0 for t in w.TOOLS}, 'geomean': 1.23, 'max_rss_mib': 512, 'perf': None}
+        md = w.report(base)
+        self.assertIn('qemu 0123456789abcdef', md)
+        self.assertIn('| **geometric mean** | **1.23** |', md)
+        self.assertNotIn('no vcpu lines', md)
+
 
 if __name__ == '__main__':
     unittest.main()
