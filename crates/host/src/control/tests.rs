@@ -1023,3 +1023,94 @@ fn display_changed_is_coalesced() {
         assert_eq!((v["method"].as_str(), v["params"]["width"].as_u64()), (Some("display_changed"), Some(800)), "{v}");
     }
 }
+
+/// `framebuffer` with `{"wake": true}`: on Bochs returns only the framebuffer descriptor (no `wake`); on a virtio-gpu
+/// present object, callers without `wake` still get 1 descriptor, while `{"wake": true}` returns `"wake": true` and a
+/// second descriptor that wakes immediately on every `publish_flush` and `publish_cursor`.
+#[test]
+fn framebuffer_wake_signals_on_present_publications() {
+    use crate::display::virtio_gpu::{CONTROLQ, Cursor, Rect, cmd, format};
+    use crate::pci::DeviceMemory;
+    use crate::virtio::Model;
+
+    // 1. Bochs display ignores wake (1 descriptor, no `wake` member).
+    let bochs = display(16);
+    modeset(&bochs, (640, 480), 640, (0, 0));
+    let rb = rig_full(true, false, Some(bochs));
+    let mut cb = FdClient::connect(&rb.path);
+    cb.send(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"framebuffer\",\"params\":{\"wake\":true}}\n");
+    let (v, fds) = cb.answer();
+    assert_eq!(fds.len(), 1);
+    assert!(v["result"].get("wake").is_none(), "{v}");
+
+    // 2. virtio-gpu present object: default call stays 1 fd; `wake: true` returns 2 fds and wakes on publish.
+    let vram = DeviceMemory::new(16 * (1 << 20)).unwrap();
+    let b = board();
+    let (vgpu_display, _virtio) = Display::virtio(vram, (1024, 768), (1920, 1080), b.irqs.clone(), 16, 2, false).unwrap();
+    let gpu = vgpu_display.gpu().unwrap().clone();
+    // Drive a tiny resource flush through `VirtioGpu` so `Display`'s published mode switches to `present: true`.
+    let ram_buf = vec![0u8; 64 * 64 * 4];
+    let base = 0x10_0000u64;
+    struct TestRam<'a>(&'a [u8], u64);
+    impl crate::virtio::GuestReader for TestRam<'_> {
+        fn read(&mut self, extents: &[(u64, usize)], bytes: &mut [u8]) -> crate::Result<crate::virtio::Read> {
+            let mut at = 0;
+            for &(g, n) in extents {
+                let s = (g - self.1) as usize;
+                bytes[at..at + n].copy_from_slice(&self.0[s..s + n]);
+                at += n;
+            }
+            Ok(crate::virtio::Read::Done)
+        }
+        fn in_ram(&self, gpa: u64, len: u64) -> bool {
+            gpa >= self.1 && gpa + len <= self.1 + self.0.len() as u64
+        }
+        fn current(&self) -> bool { true }
+    }
+    let ctl = |kind: u32, body: &[u32]| {
+        let mut b = vec![0u8; 24];
+        b[..4].copy_from_slice(&kind.to_le_bytes());
+        for w in body {
+            b.extend(w.to_le_bytes());
+        }
+        b
+    };
+    let mut reader = TestRam(&ram_buf, base);
+    gpu.request_with(CONTROLQ, &ctl(cmd::RESOURCE_CREATE_2D, &[1, format::B8G8R8X8, 64, 64]), true, 64, &mut reader);
+    let mut attach = ctl(cmd::RESOURCE_ATTACH_BACKING, &[1, 1]);
+    attach.extend(base.to_le_bytes());
+    attach.extend((ram_buf.len() as u32).to_le_bytes());
+    attach.extend(0u32.to_le_bytes());
+    gpu.request_with(CONTROLQ, &attach, true, 64, &mut reader);
+    gpu.request_with(CONTROLQ, &ctl(cmd::SET_SCANOUT, &[0, 0, 64, 64, 0, 1]), true, 64, &mut reader);
+    gpu.request_with(CONTROLQ, &ctl(cmd::RESOURCE_FLUSH, &[0, 0, 64, 64, 1, 0]), true, 64, &mut reader);
+
+    let rv = rig_full(true, false, Some(vgpu_display));
+    let mut cv = FdClient::connect(&rv.path);
+    // Without `wake`: backward-compatible 1 fd, no `wake` field.
+    cv.send(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"framebuffer\"}\n");
+    let (v1, fds1) = cv.answer();
+    assert_eq!(fds1.len(), 1);
+    assert_eq!(v1["result"]["kind"], "present");
+    assert!(v1["result"].get("wake").is_none(), "{v1}");
+
+    // With `wake: true`: 2 fds (`[shm_fd, wake_fd]`), `"wake": true`.
+    cv.send(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"framebuffer\",\"params\":{\"wake\":true}}\n");
+    let (v2, mut fds2) = cv.answer();
+    assert_eq!(fds2.len(), 2);
+    assert_eq!(v2["result"]["wake"], json!(true));
+    let wake_fd = fds2.pop().unwrap();
+    let mut wake = UnixStream::from(wake_fd);
+    wake.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+
+    // Nothing written yet -> non-blocking poll sees no data.
+    let mut pfd = libc::pollfd { fd: wake.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    assert_eq!(unsafe { libc::poll(&mut pfd, 1, 10) }, 0);
+
+    // Flush and cursor publish wake immediately.
+    let mut buf = [0u8; 16];
+    gpu.present().publish_flush(64, 64, false, Rect { x: 0, y: 0, w: 8, h: 8 }, Instant::now());
+    assert_eq!(wake.read(&mut buf).unwrap(), 1);
+    gpu.present().publish_cursor(Cursor { visible: true, x: 5, y: 6, hot_x: 0, hot_y: 0 }, None);
+    assert_eq!(wake.read(&mut buf).unwrap(), 1);
+}

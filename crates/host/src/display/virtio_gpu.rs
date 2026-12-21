@@ -37,6 +37,9 @@ use crate::pci::configuration::PciClassCode;
 use crate::shared::{KIND_PRESENT, PAGE, Shared};
 use crate::virtio::{Direction, GuestReader, Model, ModelPort, QueueSpec, Read, Reply};
 use std::collections::HashMap;
+use std::io::{ErrorKind, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Relaxed, Release, SeqCst}, fence};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -131,6 +134,28 @@ pub const VERSION: u32 = 1;
 pub const HEADER_LEN: u64 = 4 * PAGE;
 /// A new damage union starts when the current one began longer ago than this.
 pub const UNION_AGE: Duration = Duration::from_millis(100);
+/// The most concurrent `framebuffer {"wake": true}` subscribers kept on one present object.
+const MAX_WAKERS: usize = 16;
+
+fn no_sigpipe(stream: &UnixStream) -> std::io::Result<()> {
+    let one: libc::c_int = 1;
+    let ok = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            &one as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&one) as libc::socklen_t,
+        )
+    };
+    if ok == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+fn peer_closed(stream: &UnixStream) -> bool {
+    let mut pfd = libc::pollfd { fd: stream.as_raw_fd(), events: 0, revents: 0 };
+    let n = unsafe { libc::poll(&mut pfd, 1, 0) };
+    n > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+}
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -184,6 +209,21 @@ struct Writer {
     /// The published mode (width, height, big-endian) while enabled.
     mode: Option<(u32, u32, bool)>,
     shape: u64,
+    /// Non-blocking write ends of `framebuffer {"wake": true}` subscribers; notified on every `end()`.
+    wakers: Vec<UnixStream>,
+}
+
+impl Writer {
+    fn wake(&mut self) {
+        if self.wakers.is_empty() {
+            return;
+        }
+        self.wakers.retain_mut(|tx| match tx.write(&[1]) {
+            Ok(1) => true,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => true,
+            _ => false,
+        });
+    }
 }
 /// A cursor publication.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -208,6 +248,20 @@ impl Present {
     pub fn shared(&self) -> &Shared {
         &self.shared
     }
+    /// Returns a readable descriptor that receives a byte whenever the present header's `seq` advances (flush, cursor,
+    /// or reset). Writes are non-blocking and coalesced by the kernel socket buffer; closed subscribers are pruned.
+    pub fn subscribe(&self) -> std::io::Result<OwnedFd> {
+        let (tx, rx) = UnixStream::pair()?;
+        tx.set_nonblocking(true)?;
+        no_sigpipe(&tx)?;
+        let mut w = lock(&self.writer);
+        w.wakers.retain(|s| !peer_closed(s));
+        if w.wakers.len() >= MAX_WAKERS {
+            w.wakers.remove(0);
+        }
+        w.wakers.push(tx);
+        Ok(OwnedFd::from(rx))
+    }
     /// The pixel rows' stride in bytes.
     pub fn stride(&self) -> u64 {
         u64::from(self.max.0) * 4
@@ -229,6 +283,7 @@ impl Present {
     fn end(&self, w: &mut Writer) {
         w.seq += 1;
         self.shared.seq().store(w.seq, Release);
+        w.wake();
     }
     fn word(&self, offset: u64, v: u64) {
         self.shared.word(offset).store(v, Relaxed);
@@ -1391,5 +1446,40 @@ mod tests {
         let (used, retries) = reader.join().unwrap();
         unsafe { libc::munmap(base as *mut _, len) };
         assert!(used > 100, "the reader used {used} publications ({retries} retries)");
+    }
+
+    /// `Present::subscribe` wakes immediately on flush, cursor, and reset publications, never blocks when a subscriber
+    /// stops draining, and prunes closed subscribers automatically.
+    #[test]
+    fn present_wake_notifies_and_prunes_closed_subscribers() {
+        use std::io::Read;
+        let p = Present::new((256, 256)).unwrap();
+        let rx_fd = p.subscribe().unwrap();
+        let mut rx = UnixStream::from(rx_fd);
+        rx.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let mut buf = [0u8; 64];
+
+        // Flush wakes subscriber.
+        p.publish_flush(128, 128, false, Rect { x: 0, y: 0, w: 128, h: 128 }, Instant::now());
+        assert_eq!(rx.read(&mut buf).unwrap(), 1);
+
+        // Cursor update wakes subscriber.
+        p.publish_cursor(Cursor { visible: true, x: 10, y: 20, hot_x: 1, hot_y: 2 }, None);
+        assert_eq!(rx.read(&mut buf).unwrap(), 1);
+
+        // Device reset (publish_disabled) wakes subscriber.
+        p.publish_disabled();
+        assert_eq!(rx.read(&mut buf).unwrap(), 1);
+
+        // Burst of 500 publishes without draining never blocks (`WouldBlock` coalesced).
+        for i in 0..500 {
+            p.publish_cursor(Cursor { visible: true, x: i, y: i, hot_x: 0, hot_y: 0 }, None);
+        }
+        assert_eq!(lock(&p.writer).wakers.len(), 1);
+
+        // Closing the subscriber drops its write end on the next publication.
+        drop(rx);
+        p.publish_cursor(Cursor { visible: false, x: 0, y: 0, hot_x: 0, hot_y: 0 }, None);
+        assert!(lock(&p.writer).wakers.is_empty());
     }
 }

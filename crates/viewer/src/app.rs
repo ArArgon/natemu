@@ -4,11 +4,16 @@ use control::{Connection, describe_error};
 use picture::{Framebuffer, Header, Mode};
 use serde_json::{Value, json};
 use std::collections::{HashSet, VecDeque};
+use std::io::Write;
 use std::num::NonZeroU32;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -145,8 +150,14 @@ struct Picture {
 }
 
 enum Note {
-    /// The mode changed (or the framebuffer was mapped): resize the window to it.
-    Mode(Option<Mode>),
+    /// The mode changed (or the framebuffer was mapped): resize the window to it. `wake` is `Some(true/false)` when
+    /// a `framebuffer` answer updated the present-wake subscription, or `None` to keep the current subscription across
+    /// same-kind virtio-gpu resizes.
+    Mode { mode: Option<Mode>, wake: Option<bool> },
+    /// The host's present object published a new `seq` (flush, cursor, or reset): redraw immediately without polling.
+    Present,
+    /// The present wake channel closed unexpectedly: fall back to the periodic polling timer.
+    WakeClosed,
     /// The run ended (`Ok`: natemu stopped, the reason) or the viewer cannot go on (`Err`): say so and exit.
     Gone(Result<String, String>),
     /// The tablet's liveness changed (or was first learnt).
@@ -214,11 +225,13 @@ fn run(args: &Args) -> Result<Option<String>, String> {
 
     let event_loop = EventLoop::<Note>::with_user_event().build().map_err(|e| e.to_string())?;
     let picture = Arc::new(Mutex::new(Picture::default()));
+    let wake_pending = Arc::new(AtomicBool::new(false));
     let proxy = event_loop.create_proxy();
     {
         let picture = picture.clone();
+        let wake_pending = wake_pending.clone();
         std::thread::spawn(move || {
-            let end = follow_display(display, &picture, &proxy);
+            let end = follow_display(display, &picture, wake_pending, &proxy);
             let _ = proxy.send_event(Note::Gone(end));
         });
     }
@@ -230,23 +243,137 @@ fn run(args: &Args) -> Result<Option<String>, String> {
         }
     });
 
-    let mut app = App::new(picture, tx, args.zoom, resize, event_loop.create_proxy());
+    let mut app = App::new(picture, tx, args.zoom, resize, event_loop.create_proxy(), wake_pending);
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
     app.gone.transpose()
+}
+
+/// Stops and joins the `present-wake` reader thread when dropped or replaced.
+struct WakeGuard {
+    stop: UnixStream,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl WakeGuard {
+    fn start(wake_fd: OwnedFd, pending: Arc<AtomicBool>, proxy: EventLoopProxy<Note>) -> Option<WakeGuard> {
+        let (stop, stop_rx) = UnixStream::pair().ok()?;
+        let thread = std::thread::Builder::new()
+            .name("viewer-present-wake".into())
+            .spawn(move || {
+                let p_wake = proxy.clone();
+                let p_eof = proxy;
+                watch_present_wake(
+                    wake_fd,
+                    stop_rx,
+                    pending,
+                    move || p_wake.send_event(Note::Present).is_ok(),
+                    move || {
+                        let _ = p_eof.send_event(Note::WakeClosed);
+                    },
+                );
+            })
+            .ok()?;
+        Some(WakeGuard { stop, thread: Some(thread) })
+    }
+}
+
+impl Drop for WakeGuard {
+    fn drop(&mut self) {
+        let _ = self.stop.write(&[1]);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Blocks in `poll` on the host's `framebuffer {"wake": true}` descriptor (0% idle CPU), drains all coalesced wake
+/// bytes at once, and invokes `on_wake` at most once while `pending` is set (cleared by the main thread before reading
+/// `fb.seq()`). Exits cleanly when `stop_rx` signals or `wake_fd` reaches EOF (`on_eof`).
+fn watch_present_wake(
+    wake_fd: OwnedFd,
+    stop_rx: UnixStream,
+    pending: Arc<AtomicBool>,
+    mut on_wake: impl FnMut() -> bool,
+    mut on_eof: impl FnMut(),
+) {
+    unsafe {
+        let flags = libc::fcntl(wake_fd.as_raw_fd(), libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(wake_fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+    let mut buf = [0u8; 256];
+    let mut fds = [
+        libc::pollfd { fd: wake_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: stop_rx.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+    ];
+    loop {
+        fds[0].revents = 0;
+        fds[1].revents = 0;
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+        if n < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if fds[1].revents != 0 {
+            break;
+        }
+        if fds[0].revents != 0 {
+            let mut eof = false;
+            loop {
+                let r = unsafe { libc::read(wake_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                if r > 0 {
+                    continue;
+                }
+                if r == 0 {
+                    eof = true;
+                } else {
+                    match std::io::Error::last_os_error().kind() {
+                        std::io::ErrorKind::Interrupted => continue,
+                        std::io::ErrorKind::WouldBlock => {}
+                        _ => eof = true,
+                    }
+                }
+                break;
+            }
+            if eof {
+                on_eof();
+                break;
+            }
+            if !pending.swap(true, Ordering::SeqCst) && !on_wake() {
+                break;
+            }
+        }
+    }
 }
 
 /// The display connection: map the framebuffer once the guest shows a picture, then follow its mode. Returns the
 /// reason natemu stopped (`Ok`), or why the viewer cannot go on.
 ///
+/// Requests `framebuffer {"wake": true}` so virtio-gpu present objects supply a wake descriptor for zero-polling
+/// event-driven redraws; falls back transparently to `framebuffer` without parameters against older hosts (-32602).
+///
 /// natemu computes an answer on the client's reader thread and announces mode changes from another, so a
 /// `display_changed` can arrive before the answer to a `framebuffer` asked earlier, with the answer's mode (or its
 /// -32004) already stale. A change seen while the request is pending therefore asks again once the answer is in.
-fn follow_display(mut c: Connection, picture: &Mutex<Picture>, proxy: &EventLoopProxy<Note>) -> Result<String, String> {
+fn follow_display(
+    mut c: Connection,
+    picture: &Mutex<Picture>,
+    wake_pending: Arc<AtomicBool>,
+    proxy: &EventLoopProxy<Note>,
+) -> Result<String, String> {
     let io = |e: std::io::Error| format!("display connection: {e}");
+    let mut want_wake = true;
+    let ask_fb = |c: &mut Connection, wake: bool| {
+        c.request("framebuffer", wake.then(|| json!({"wake": true}))).map_err(io)
+    };
     // The tablet's liveness at connect; `tablet_changed` (on this connection) follows it.
     let status = c.request("query_status", None).map_err(io)?;
-    let mut pending = Some(c.request("framebuffer", None).map_err(io)?);
+    let mut pending = Some(ask_fb(&mut c, want_wake)?);
     let mut changed_while_pending = false;
+    let mut _wake_guard: Option<WakeGuard> = None;
     while let Some(msg) = c.next().map_err(io)? {
         if msg.get("id").and_then(Value::as_u64) == Some(status) {
             let live = msg.pointer("/result/devices/tablet").and_then(Value::as_bool).unwrap_or(false);
@@ -262,6 +389,9 @@ fn follow_display(mut c: Connection, picture: &Mutex<Picture>, proxy: &EventLoop
             pending = None;
             if let Some(result) = msg.get("result") {
                 let fd = c.take_fd().ok_or("natemu answered `framebuffer` without its descriptor")?;
+                let wake_fd = (result.get("wake").and_then(Value::as_bool) == Some(true))
+                    .then(|| c.take_fd())
+                    .flatten();
                 let size = result.get("size").and_then(Value::as_u64).ok_or("`framebuffer` answer without size")?;
                 let fb = Framebuffer::map(&fd, size).map_err(|e| format!("mapping the framebuffer: {e}"))?;
                 let mode = Mode::parse(result);
@@ -270,9 +400,24 @@ fn follow_display(mut c: Connection, picture: &Mutex<Picture>, proxy: &EventLoop
                 p.mode = mode;
                 p.kind = mode;
                 drop(p);
-                let _ = proxy.send_event(Note::Mode(mode));
+                _wake_guard = None;
+                let has_wake = match (mode.is_some_and(|m| m.present), wake_fd) {
+                    (true, Some(wfd)) => {
+                        wake_pending.store(false, Ordering::SeqCst);
+                        _wake_guard = WakeGuard::start(wfd, wake_pending.clone(), proxy.clone());
+                        _wake_guard.is_some()
+                    }
+                    _ => false,
+                };
+                let _ = proxy.send_event(Note::Mode { mode, wake: Some(has_wake) });
             } else if let Some(err) = msg.get("error") {
                 match err.get("code").and_then(Value::as_i64) {
+                    // Older host rejects `{"wake": true}`: retry without parameters and fall back to polling.
+                    Some(-32602) if want_wake => {
+                        want_wake = false;
+                        pending = Some(ask_fb(&mut c, false)?);
+                        continue;
+                    }
                     // The guest shows no picture yet: wait for display_changed.
                     Some(-32004) => {}
                     Some(-32001) => return Err("this VM has no display (`[display]` in its configuration)".into()),
@@ -280,7 +425,7 @@ fn follow_display(mut c: Connection, picture: &Mutex<Picture>, proxy: &EventLoop
                 }
             }
             if std::mem::take(&mut changed_while_pending) {
-                pending = Some(c.request("framebuffer", None).map_err(io)?);
+                pending = Some(ask_fb(&mut c, want_wake)?);
             }
             continue;
         }
@@ -301,10 +446,16 @@ fn follow_display(mut c: Connection, picture: &Mutex<Picture>, proxy: &EventLoop
                     }
                     p.mode = mode;
                     drop(p);
-                    let _ = proxy.send_event(Note::Mode(mode));
+                    let wake = if mode.is_some_and(|m| m.present) {
+                        None
+                    } else {
+                        _wake_guard = None;
+                        Some(false)
+                    };
+                    let _ = proxy.send_event(Note::Mode { mode, wake });
                 } else if mode.is_some() {
                     drop(p);
-                    pending = Some(c.request("framebuffer", None).map_err(io)?);
+                    pending = Some(ask_fb(&mut c, want_wake)?);
                 }
             }
             Some("tablet_changed") => {
@@ -741,6 +892,38 @@ fn plan_present_work(
     PresentWork { upload_fb, present }
 }
 
+/// Event-loop pacing decision for [`App::about_to_wait`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WaitPlan {
+    request_redraw: bool,
+    next_frame: Instant,
+    /// `Some(deadline)` -> `ControlFlow::WaitUntil(deadline)`; `None` -> `ControlFlow::Wait` (zero polling).
+    wait_until: Option<Instant>,
+}
+
+/// Computes the next event-loop wake deadline. Under event-driven virtio-gpu presentation (`event_driven == true`)
+/// with no missed drawable (`!needs_present`), no polling timer is armed at all (`wait_until = resize_at`).
+fn plan_wait(
+    now: Instant,
+    event_driven: bool,
+    needs_present: bool,
+    active: Instant,
+    next_frame: Instant,
+    resize_at: Option<Instant>,
+) -> WaitPlan {
+    if event_driven && !needs_present {
+        return WaitPlan { request_redraw: false, next_frame, wait_until: resize_at };
+    }
+    let (request_redraw, next_frame) = if now >= next_frame {
+        let step = if !event_driven && now.duration_since(active) > QUIET_AFTER { QUIET_FRAME } else { FRAME };
+        (true, now + step)
+    } else {
+        (false, next_frame)
+    };
+    let wait_until = Some(resize_at.map_or(next_frame, |t| t.min(next_frame)));
+    WaitPlan { request_redraw, next_frame, wait_until }
+}
+
 struct App {
     picture: Arc<Mutex<Picture>>,
     input: Sender<InputMsg>,
@@ -788,10 +971,21 @@ struct App {
     sized: bool,
     resize_at: Option<Instant>,
     resize: Connection,
+    /// True while virtio-gpu present mode has an active host wake descriptor (disables 60/20 Hz polling timer).
+    present_wake: bool,
+    /// Coalescing flag shared with `watch_present_wake`: at most one `Note::Present` in flight at a time.
+    wake_pending: Arc<AtomicBool>,
 }
 
 impl App {
-    fn new(picture: Arc<Mutex<Picture>>, input: Sender<InputMsg>, zoom: Option<u32>, resize: Connection, proxy: EventLoopProxy<Note>) -> App {
+    fn new(
+        picture: Arc<Mutex<Picture>>,
+        input: Sender<InputMsg>,
+        zoom: Option<u32>,
+        resize: Connection,
+        proxy: EventLoopProxy<Note>,
+        wake_pending: Arc<AtomicBool>,
+    ) -> App {
         App {
             picture,
             input,
@@ -824,6 +1018,8 @@ impl App {
             sized: false,
             resize_at: None,
             resize,
+            present_wake: false,
+            wake_pending,
         }
     }
 
@@ -1112,6 +1308,8 @@ impl App {
     /// ticks (`flush_seq` unchanged, window unchanged, not captured) only updates the native `NSCursor` and skips both
     /// `replaceRegion` and Metal presentation; on a picture flush uploads only the damaged rectangle and presents.
     fn redraw_present(&mut self) {
+        // Clear coalescing flag before reading `fb.seq()` so any publication arriving concurrently queues another wake.
+        self.wake_pending.store(false, Ordering::SeqCst);
         let Some(window) = self.window.as_ref() else { return };
         let size = window.inner_size();
         let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else { return };
@@ -1288,7 +1486,12 @@ impl ApplicationHandler<Note> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, note: Note) {
         match note {
-            Note::Mode(mode) => {
+            Note::Mode { mode, wake } => {
+                if let Some(w) = wake {
+                    self.present_wake = w;
+                } else if !mode.is_some_and(|m| m.present) {
+                    self.present_wake = false;
+                }
                 let shown = mode.map(|m| (m.width, m.height));
                 if shown != self.shown {
                     self.shown = shown;
@@ -1302,7 +1505,21 @@ impl ApplicationHandler<Note> for App {
                         w.request_redraw();
                     }
                     self.sync_cursor();
+                } else if wake.is_some() {
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
                 }
+            }
+            Note::Present => {
+                self.wake_pending.store(false, Ordering::SeqCst);
+                if self.picture.lock().unwrap().mode.is_some_and(|m| m.present) {
+                    self.redraw_present();
+                }
+            }
+            Note::WakeClosed => {
+                self.present_wake = false;
+                self.next_frame = Instant::now();
             }
             Note::Tablet(live) => {
                 let before = self.handover.mode;
@@ -1477,14 +1694,18 @@ impl ApplicationHandler<Note> for App {
             self.resize_at = None;
             self.send_size();
         }
-        if now >= self.next_frame {
+        let event_driven = self.present_wake && self.picture.lock().unwrap().mode.is_some_and(|m| m.present);
+        let plan = plan_wait(now, event_driven, self.needs_present, self.active, self.next_frame, self.resize_at);
+        self.next_frame = plan.next_frame;
+        if plan.request_redraw {
             if let Some(w) = &self.window {
                 w.request_redraw();
             }
-            self.next_frame = now + if now.duration_since(self.active) > QUIET_AFTER { QUIET_FRAME } else { FRAME };
         }
-        let wake = self.resize_at.map_or(self.next_frame, |t| t.min(self.next_frame));
-        event_loop.set_control_flow(ControlFlow::WaitUntil(wake));
+        match plan.wait_until {
+            Some(wake) => event_loop.set_control_flow(ControlFlow::WaitUntil(wake)),
+            None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
     }
 }
 
@@ -1799,5 +2020,70 @@ mod tests {
             plan_present_work(true, false, false, false, true, true, true),
             PresentWork { upload_fb: true, present: true }
         );
+    }
+
+    #[test]
+    fn wait_plan_eliminates_polling_under_event_wake_and_preserves_bochs_and_retry() {
+        let now = Instant::now();
+        let active = now - Duration::from_secs(5);
+        // Event-driven virtio-gpu with no missed drawable and no pending resize -> Wait forever (0 idle wakeups).
+        let p = plan_wait(now, true, false, active, now, None);
+        assert!(!p.request_redraw);
+        assert_eq!(p.wait_until, None);
+        // Event-driven virtio-gpu with resize debounce pending -> WaitUntil(resize_at), no redraw timer.
+        let resize = now + Duration::from_millis(120);
+        let p = plan_wait(now, true, false, active, now, Some(resize));
+        assert!(!p.request_redraw);
+        assert_eq!(p.wait_until, Some(resize));
+        // Event-driven virtio-gpu with missed drawable (`needs_present`) -> retries at FRAME rate until presented.
+        let p = plan_wait(now, true, true, active, now, None);
+        assert!(p.request_redraw);
+        assert_eq!(p.wait_until, Some(now + FRAME));
+        // Bochs fallback (event_driven = false): 60 Hz when active, 20 Hz when quiet > QUIET_AFTER.
+        let p_active = plan_wait(now, false, false, now, now, None);
+        assert!(p_active.request_redraw);
+        assert_eq!(p_active.wait_until, Some(now + FRAME));
+        let p_quiet = plan_wait(now, false, false, active, now, None);
+        assert!(p_quiet.request_redraw);
+        assert_eq!(p_quiet.wait_until, Some(now + QUIET_FRAME));
+    }
+
+    #[test]
+    fn present_wake_thread_coalesces_bursts_and_exits_on_eof() {
+        let (mut host_tx, viewer_rx) = UnixStream::pair().unwrap();
+        let (stop_tx, stop_rx) = UnixStream::pair().unwrap();
+        let pending = Arc::new(AtomicBool::new(false));
+        let (wake_tx, wake_rx) = channel();
+        let (eof_tx, eof_rx) = channel();
+        let p = pending.clone();
+        let t = std::thread::spawn(move || {
+            watch_present_wake(
+                OwnedFd::from(viewer_rx),
+                stop_rx,
+                p,
+                move || wake_tx.send(()).is_ok(),
+                move || {
+                    let _ = eof_tx.send(());
+                },
+            );
+        });
+
+        // A burst of 100 writes while `pending` stays true coalesces to a single wake notification.
+        host_tx.write_all(&[1u8; 100]).unwrap();
+        wake_rx.recv_timeout(Duration::from_millis(500)).expect("initial wake");
+        assert!(wake_rx.recv_timeout(Duration::from_millis(40)).is_err(), "burst coalesced while pending");
+
+        // Clearing `pending` (as redraw_present does) allows the next publication to wake immediately.
+        pending.store(false, Ordering::SeqCst);
+        let t0 = Instant::now();
+        host_tx.write_all(&[1]).unwrap();
+        wake_rx.recv_timeout(Duration::from_millis(500)).expect("second wake");
+        assert!(t0.elapsed() < Duration::from_millis(100));
+
+        // Closing the host write end triggers `on_eof` and exits cleanly.
+        drop(host_tx);
+        eof_rx.recv_timeout(Duration::from_millis(500)).expect("eof signaled");
+        drop(stop_tx);
+        t.join().unwrap();
     }
 }

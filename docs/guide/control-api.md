@@ -159,7 +159,8 @@ driver loaded yet, or it turned it off); -32005 when the picture is wider than 3
 
 ### `framebuffer`
 
-No parameters. The mode and the framebuffer itself, for a program that shows the screen without a copy per frame:
+Parameters: optional `{"wake": true}` (or none / `{}` / `[]`, default `wake: false`). The mode and the framebuffer
+itself, for a program that shows the screen without a copy per frame:
 
 ```json
 {"width":640,"height":480,"stride":3200,"offset":51220,"format":"x8r8g8b8","size":16777216}
@@ -214,6 +215,13 @@ pixels need to be read. Otherwise, if you last used a sequence at or after `sinc
 only the damage rectangle changed; otherwise read the whole picture. Pixels are not under the lock: a row being written
 may show part of two frames, and the next flush heals it. When a `display_changed` says the picture source changed
 (`kind` appears or goes), or `enabled` turns 0, ask `framebuffer` again: the descriptor is then another object.
+
+If the request passes `{"wake": true}` while the display shows a virtio-gpu present object, the answer includes
+`"wake": true` and passes a **second** file descriptor in the same `SCM_RIGHTS` message (after the shared-memory
+descriptor). natemu writes one byte to it (non-blocking, coalesced) whenever the header's `seq` advances (flush,
+cursor update, or device reset), so a client can sleep in `poll`/`read` with zero polling jitter and zero idle CPU.
+Callers that omit `wake` (or ask on a Bochs display) receive only the single framebuffer descriptor and no `"wake"`
+member.
 
 ### `set_display_size`
 

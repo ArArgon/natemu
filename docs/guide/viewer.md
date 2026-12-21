@@ -92,9 +92,12 @@ with the one it last showed, and uploads only the dirty row span before presenti
 the existing texture if only the window size or scale changed). After a second with no change and no input it looks 20
 times a second instead, and goes back to 60 at the next change or key. With virtio-gpu the framebuffer is natemu's
 present object, whose header says when the guest last flushed and which rectangle changed
-([control API](control-api.md#framebuffer)): each look reads one word, does nothing while `seq` stands still, skips
-both texture upload and Metal presentation on cursor-only ticks (`flush_seq` unchanged while not captured), and
-otherwise uploads only the damaged rectangle directly from shared memory before presenting. It follows
+([control API](control-api.md#framebuffer)): the viewer requests `framebuffer` with `{"wake": true}` and sleeps in
+event-driven mode with no periodic polling timer (`ControlFlow::Wait`), waking immediately whenever the guest flushes
+or moves the cursor (coalesced so at most one wake is queued at a time, and falling back to 60/20 Hz polling only
+against older hosts that lack `wake`). Each wake skips both texture upload and Metal presentation on cursor-only
+updates (`flush_seq` unchanged while not captured), and otherwise uploads only the damaged rectangle directly from
+shared memory before presenting via triple-buffered `CAMetalLayer`. It follows
 `display_changed` for the mode and closes on `stopped`. On the second connection it sends `send_input`, one request at
 a time; input that arrives meanwhile waits in the viewer, where consecutive mouse movements merge into one. Both
 connections are read all the time, since natemu disconnects a client that leaves its notifications unread. When a

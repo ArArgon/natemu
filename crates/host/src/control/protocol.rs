@@ -18,8 +18,9 @@ pub enum Call {
     QueryStatus,
     /// `snapshot`: the picture, in the format asked for (PNG, the only one).
     Snapshot(Snapshot),
-    /// `framebuffer`: the mode and the framebuffer's descriptor.
-    Framebuffer,
+    /// `framebuffer`: the mode and the framebuffer's descriptor (plus a wake descriptor when `wake` is true on a
+    /// virtio-gpu present object).
+    Framebuffer(FramebufferParams),
     /// `audio`: the audio ring's kind, version and size, and its descriptor.
     Audio,
     /// `set_display_size`: the size the guest is asked to take (virtio-gpu).
@@ -32,6 +33,15 @@ pub enum Call {
 pub struct DisplaySize {
     pub width: u32,
     pub height: u32,
+}
+
+/// `framebuffer`'s parameters: `wake` (default false) requests a second descriptor on virtio-gpu present objects that
+/// becomes readable whenever the present header's `seq` advances.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FramebufferParams {
+    #[serde(default)]
+    pub wake: bool,
 }
 
 /// `snapshot`'s parameters: `format`, `"png"` (the default, and the only one).
@@ -293,7 +303,15 @@ impl Request {
                 },
                 _ => return Err(bad_params("snapshot takes params {\"format\": \"png\"}".into())),
             },
-            "framebuffer" => none(Call::Framebuffer)?,
+            "framebuffer" => match params.clone() {
+                None => Call::Framebuffer(FramebufferParams::default()),
+                Some(Value::Array(a)) if a.is_empty() => Call::Framebuffer(FramebufferParams::default()),
+                Some(p @ Value::Object(_)) => match serde_json::from_value::<FramebufferParams>(p) {
+                    Ok(p) => Call::Framebuffer(p),
+                    Err(e) => return Err(bad_params(e.to_string())),
+                },
+                _ => return Err(bad_params("framebuffer takes params {\"wake\": true}".into())),
+            },
             "audio" => none(Call::Audio)?,
             "set_display_size" => match params.clone() {
                 Some(p @ Value::Object(_)) => match serde_json::from_value::<DisplaySize>(p) {
@@ -436,7 +454,18 @@ mod tests {
             let line = format!(r#"{{"jsonrpc":"2.0","id":4,"method":"snapshot","params":{params}}}"#);
             assert_eq!(request(&line).unwrap_err().error.code, ErrorCode::InvalidParams, "{line}");
         }
-        assert_eq!(request(r#"{"jsonrpc":"2.0","id":5,"method":"framebuffer"}"#).unwrap().call, Call::Framebuffer);
+        for params in ["", r#","params":{}"#, r#","params":[]"#, r#","params":{"wake":false}"#] {
+            let line = format!(r#"{{"jsonrpc":"2.0","id":5,"method":"framebuffer"{params}}}"#);
+            assert_eq!(request(&line).unwrap().call, Call::Framebuffer(FramebufferParams { wake: false }), "{line}");
+        }
+        assert_eq!(
+            request(r#"{"jsonrpc":"2.0","id":5,"method":"framebuffer","params":{"wake":true}}"#).unwrap().call,
+            Call::Framebuffer(FramebufferParams { wake: true })
+        );
+        for params in [r#"{"wake":"yes"}"#, r#"{"wake":true,"extra":1}"#, r#"[true]"#] {
+            let line = format!(r#"{{"jsonrpc":"2.0","id":5,"method":"framebuffer","params":{params}}}"#);
+            assert_eq!(request(&line).unwrap_err().error.code, ErrorCode::InvalidParams, "{line}");
+        }
         assert_eq!(request(r#"{"jsonrpc":"2.0","id":6,"method":"audio"}"#).unwrap().call, Call::Audio);
         assert_eq!(
             request(r#"{"jsonrpc":"2.0","id":6,"method":"set_display_size","params":{"width":1600,"height":900}}"#).unwrap().call,

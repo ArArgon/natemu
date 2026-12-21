@@ -717,18 +717,21 @@ impl Shared {
     /// Carries out one call for `client`, with the descriptors its answer carries.
     fn call(&self, client: input::ClientId, call: &Call) -> Answer {
         match call {
-            Call::Framebuffer | Call::Audio => {
-                match if *call == Call::Audio { self.audio() } else { self.framebuffer() } {
-                    Ok((value, fd)) => Answer { outcome: Ok(value), fds: vec![fd] },
-                    Err(e) => Answer { outcome: Err(e), fds: Vec::new() },
-                }
-            }
+            Call::Framebuffer(p) => match self.framebuffer(p.wake) {
+                Ok((value, fds)) => Answer { outcome: Ok(value), fds },
+                Err(e) => Answer { outcome: Err(e), fds: Vec::new() },
+            },
+            Call::Audio => match self.audio() {
+                Ok((value, fd)) => Answer { outcome: Ok(value), fds: vec![fd] },
+                Err(e) => Answer { outcome: Err(e), fds: Vec::new() },
+            },
             call => Answer { outcome: self.call_plain(client, call), fds: Vec::new() },
         }
     }
 
-    /// `framebuffer`: the mode and a descriptor of the framebuffer (a duplicate of its read-only one).
-    fn framebuffer(&self) -> Result<(Value, OwnedFd), Error> {
+    /// `framebuffer`: the mode and a descriptor of the framebuffer (a duplicate of its read-only one), plus an optional
+    /// wake descriptor when `wake` is true and the picture is a virtio-gpu present object.
+    fn framebuffer(&self, wake: bool) -> Result<(Value, Vec<OwnedFd>), Error> {
         let display = self.display.as_ref().ok_or_else(|| Error::no_device("display"))?;
         let (mode, fd, size) = display.framebuffer().ok_or_else(|| Error::new(ErrorCode::DisplayNotEnabled))?;
         let fd = fd.try_clone_to_owned().map_err(|e| {
@@ -736,7 +739,16 @@ impl Shared {
         })?;
         let mut value = mode_json(&mode);
         value["size"] = json!(size);
-        Ok((value, fd))
+        let mut fds = vec![fd];
+        if wake && mode.present {
+            if let Some(gpu) = display.gpu() {
+                if let Ok(wake_fd) = gpu.present().subscribe() {
+                    value["wake"] = json!(true);
+                    fds.push(wake_fd);
+                }
+            }
+        }
+        Ok((value, fds))
     }
 
     /// `audio`: the ring's kind, version and size, and a duplicate of its read-only descriptor.
@@ -767,7 +779,7 @@ impl Shared {
     /// The calls whose answers carry no descriptor.
     fn call_plain(&self, client: input::ClientId, call: &Call) -> Result<Value, Error> {
         match call {
-            Call::Framebuffer | Call::Audio => unreachable!("answered by call"),
+            Call::Framebuffer(_) | Call::Audio => unreachable!("answered by call"),
             Call::Snapshot(_) => self.snapshot(),
             Call::SetDisplaySize(size) => {
                 let display = self.display.as_ref().ok_or_else(|| Error::no_device("display"))?;

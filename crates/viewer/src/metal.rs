@@ -421,6 +421,10 @@ impl Renderer {
             layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
             layer.setFramebufferOnly(true);
             layer.setOpaque(true);
+            // Triple-buffered async presentation (default displaySyncEnabled = true paces to 60/120 Hz VSync
+            // without tearing or runaway >refresh GPU passes, while 3 drawables absorb 64 Hz DWM phase jitter).
+            layer.setMaximumDrawableCount(3);
+            layer.setPresentsWithTransaction(false);
             layer.setContentsScale(scale);
             layer.setDrawableSize(CGSize::new(size.width.max(1) as f64, size.height.max(1) as f64));
             let view: &NSView = &*appkit.ns_view.as_ptr().cast::<NSView>();
