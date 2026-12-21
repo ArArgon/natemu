@@ -3072,6 +3072,10 @@ def main():
                     want_min = PIC_MIN[name]
                     if name == 'pic-global-nonpoison' and pic_test(a) == 'svc':
                         want_min = (want_min[0], 0, want_min[2])
+                    # Under `debug.translation.stop_at = "flush"`, every relocated PIC #PF triggers a VM-wide store flush
+                    # that can race between a peer's two calls to W before W->.b links locally; instances and RIP checks hold.
+                    if name == 'pic-pfault' and stop_test(a) == 'flush':
+                        want_min = (want_min[0], want_min[1], 0)
                     if any(g < w for g, w in zip(got, want_min)):
                         problems.append(f'cpu{v} (instances, checked links, local links) {got}, at least {want_min}')
                     for k, least, most in PIC_COUNT.get(name, []):
