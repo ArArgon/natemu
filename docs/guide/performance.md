@@ -14,7 +14,7 @@ Some things to know when you expect speed:
 
 Linux protects itself from the Meltdown CPU flaw by switching page tables on every system call and interrupt (PTI).
 Those switches are slow under natemu: with them a busy Debian guest runs more than twice as slowly
-([numbers](../dev/benchmarks.md#cpu-vulnerability-mitigations)).
+([numbers](../dev/microbenchmarks.md#context-switches)).
 
 By default natemu protects guest memory itself with speculation barriers and tells the guest its CPU is not affected,
 so Linux skips PTI; all the guest's other protections stay on. This needs two CPU features. On a Mac without them the

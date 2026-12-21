@@ -148,6 +148,10 @@ Quoted as written, with the date and the page that recorded them (many of those 
 - "both remedies for ticks lost while a vCPU is held in the host: a per-device lost-tick policy for periodic timer
   modes" (owner, October 30, 2026; same page)
 - "`machine.mailbox` stays on by default" (owner, December 1, 2026; `docs/restructure/distro-boot-design.md`)
+- Tier-0 and multiblock promotion default: "variant c will be the only promotion implementation", direct transition
+  `fexc-only -> promotion` (no Tier-0-only intermediate default), two orthogonal booleans
+  `debug.translation.tier0 = true` and `debug.translation.promotion = true` by default ("okay, let's have 2 booleans"),
+  and broken implementation-coupled tests fixed or decoupled (owner, December 20, 2026).
 
 ### 32-bit code and the boot-time interpreter
 

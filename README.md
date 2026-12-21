@@ -2,7 +2,7 @@
 
 natemu runs x86-64 Linux on an Apple Silicon Mac. It runs the guest system in a hardware virtual machine and
 translates its x86 instructions to the Mac's ARM instructions as it goes, which makes it several times faster than
-QEMU's software emulation: about 6 times faster on average across a set of 12 programs on an M4 Mac
+QEMU's software emulation: nearly 7 times faster on average across a set of 12 programs on an M4 Mac
 ([benchmarks](docs/dev/benchmarks.md)).
 
 ## Status

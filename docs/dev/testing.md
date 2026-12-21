@@ -440,7 +440,7 @@ boot times, and the guest benchmarks of [benchmarks](benchmarks.md) (12 programs
 comparison). Each takes the whole machine. Numbers are written per machine, to
 `.natemu/runs/<id>/bench/<machine id>/<benchmark>/`, and never compared across machines.
 
-For the [context switch diagnostic](benchmarks.md#context-switches) run both PTI settings with and without
+For the [context switch diagnostic](microbenchmarks.md#context-switches) run both PTI settings with and without
 profiling on an idle machine. Repeat with `TESTKIT_BENCH_VCPUS=4`. The thread pair and the process rings carry one
 token, so four vCPUs measure the scheduler's placement and wakeups with more CPUs available.
 
