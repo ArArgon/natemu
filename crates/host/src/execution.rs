@@ -7635,7 +7635,7 @@ pub fn run(
     let entered = &AtomicU64::new(IN_HOST);
     let (forced, inspect) = (&AtomicBool::new(false), &AtomicBool::new(false));
     let report = compiler.report;
-    let (done, ended) = std::sync::mpsc::channel::<()>();
+    let (done, ended) = std::sync::mpsc::channel::<Duration>();
     let id = cpu.id();
     // A halted vCPU (X2: parked in the VM by HLT) is idle, not stuck: the watchdog waits on; the driver decides when a
     // halted vCPU can never wake ([`end_when_halted`]). A scoped thread (R2 review): it borrows the words, and is joined
@@ -7726,15 +7726,24 @@ pub fn run(
                 };
                 let wait = if diag::INSPECTING.load(Relaxed) { wait.min(diag::INSPECT_POLL) } else { wait };
                 planned = crate::perf::now().saturating_add(wait);
-                if ended.recv_timeout(Duration::from_nanos(wait))
-                    != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                {
-                    break;
+                match ended.recv_timeout(Duration::from_nanos(wait)) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Ok(delay) => {
+                        let cur = entered.load(SeqCst);
+                        if cur & IN_HOST == 0 {
+                            seen = cur;
+                            due = crate::perf::now().saturating_add(
+                                u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX),
+                            );
+                            planned = due;
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
         });
         let stop = serve(
-            cpu, area, compiler, stop_at, requests, stops, entered, forced, inspect, cancelled, hook,
+            cpu, area, compiler, stop_at, requests, stops, entered, forced, inspect, cancelled, &done, hook,
         );
         // M2 task D: the stop's report; none for a power-off or reset the guest asked for, nor for a cancel (another vCPU's
         // stop, which has its own report, or the user's). A vCPU forced out of translated code (the watchdog) has the guest's
@@ -7781,12 +7790,18 @@ fn serve(
     forced: &AtomicBool,
     inspect: &AtomicBool,
     cancelled: &AtomicBool,
+    watchdog_recheck: &std::sync::mpsc::Sender<Duration>,
     hook: &mut impl Hook,
 ) -> Result<Stop> {
     // The host's own stop, once decided: the vCPU was told to park (it drops its shadows first).
     let mut parked = None;
     let v = area.vcpu;
     let mut exits = 0u64;
+    // When a watchdog forced-exit lands in EL1, it can catch a spinning guest transiently inside an EL0 sample/promotion
+    // bell handler (`execution::interrupted`, e.g. when the 10 ms promotion bell phase-locks with a 1000 ms watchdog after
+    // a promotion exit). Re-sample up to twice at short off-phase intervals (3 ms, 4 ms) before attributing the hang to EL1.
+    let mut stay_t: Option<u64> = None;
+    let mut el1_confirms = 0u8;
     // The performance log: each part of the loop is charged to its kind (`perf::Recorder::lap`).
     let lap = |compiler: &mut Compiler, k: usize| {
         if let Some(r) = &mut compiler.perf {
@@ -7797,7 +7812,8 @@ fn serve(
         if cancelled.load(SeqCst) {
             return Ok(Stop::Cancelled);
         }
-        entered.store(crate::perf::now(), SeqCst);
+        let entered_t = *stay_t.get_or_insert_with(crate::perf::now);
+        entered.store(entered_t, SeqCst);
         stops.in_host[v].store(false, SeqCst);
         lap(compiler, crate::perf::SIGNAL);
         let exit = cpu.run_until_exit();
@@ -7807,7 +7823,11 @@ fn serve(
         entered.store(IN_HOST | exits, SeqCst);
         lap(compiler, crate::perf::SIGNAL);
         let exit = match exit? {
-            vm::Exit::Hvc(immediate) => immediate,
+            vm::Exit::Hvc(immediate) => {
+                stay_t = None;
+                el1_confirms = 0;
+                immediate
+            }
             vm::Exit::Cancelled if cancelled.load(SeqCst) => return Ok(Stop::Cancelled),
             // M2 task D: a forced exit the watchdog did not ask for: an inspection's (reported), or a stale one. Hypervisor.framework
             // resumes the vCPU unchanged. The watchdog's own wins over an inspection asked in the same window.
@@ -7815,9 +7835,19 @@ fn serve(
                 if inspect.swap(false, SeqCst) {
                     eprint!("{}", diag::report(area, "inspected (it runs on)", diag::At::Forced(cpu)));
                 }
+                stay_t = None;
+                el1_confirms = 0;
                 continue;
             }
             vm::Exit::Cancelled => {
+                let el0 = cpu.reg(CPSR)? & 0x1f == 0;
+                if !el0 && el1_confirms < 2 {
+                    el1_confirms += 1;
+                    entered.store(entered_t, SeqCst);
+                    let delay = Duration::from_millis(if el1_confirms == 1 { 3 } else { 4 });
+                    let _ = watchdog_recheck.send(delay);
+                    continue;
+                }
                 let asked = (0..cache::MAX_VCPUS)
                     .filter(|&p| {
                         p != v
@@ -7826,7 +7856,7 @@ fn serve(
                     .fold(0, |m, p| m | 1 << p);
                 return Ok(Stop::Watchdog {
                     pc: cpu.reg(PC)?,
-                    el0: cpu.reg(CPSR)? & 0x1f == 0,
+                    el0,
                     asked,
                 });
             }
