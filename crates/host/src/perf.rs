@@ -5,7 +5,7 @@
 //! FILE gets one line per process phase (`mark NAME NS`, [`mark`]) and one JSON line per vCPU at its end (`vcpu {..}`:
 //! host time by part and exit kind, the request parts, thread CPU time, its fexc server's CPU time from `wait4`, and the
 //! resident's buckets when the resident was built with its `perf` feature), and one `io {..}` line after the run (the
-//! copy-first I/O windows granted, those that wrote guest RAM and those whose writes hit a page-table page), and one
+//! copy-first I/O windows granted and those that wrote guest RAM), and one
 //! `blk {..}` line when the block owner ends (`virtio::profile`: a block request's steps, counted and timed), and with
 //! virtio-gpu one `gpu {..}` line after the run (flushes, bytes read from guest RAM, transfers, cursor updates, display
 //! events). FILE.vN gets one line per translation request

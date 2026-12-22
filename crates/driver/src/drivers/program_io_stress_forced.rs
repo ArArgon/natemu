@@ -23,7 +23,6 @@ fn pending(r: &Run<'_>, before: &WindowStatus, missing: usize) -> Result<WindowS
             && s.released == before.released
             && s.released_after < s.request
             && s.write_windows == before.write_windows
-            && s.tables_written == before.tables_written
             && s.acknowledged[missing] < s.request,
         "forced pending epoch/ACK/effects observation failed",
     )?;
@@ -42,7 +41,6 @@ fn event(name: &str, s: &WindowStatus, pending: bool) -> Value {
         "released": s.released,
         "released_after": s.released_after,
         "write_windows": s.write_windows,
-        "tables_written": s.tables_written,
         "ack": s.acknowledged,
         "quiet": s.quiescent,
         "copy_pending": pending,
@@ -370,7 +368,6 @@ pub(super) fn cancel_epoch(r: &mut Run<'_>) -> Result<Value> {
                     && observed.request_after == observed.request
                     && observed.released_after == before.released
                     && observed.write_windows == before.write_windows
-                    && observed.tables_written == before.tables_written
                     && !worker.is_finished(),
                 "announced pre-CAS cancellation observation",
             )?;
@@ -395,8 +392,7 @@ pub(super) fn cancel_epoch(r: &mut Run<'_>) -> Result<Value> {
         after.request == before.request + 1
             && after.released == after.request
             && after.released_after == after.request
-            && after.write_windows == before.write_windows
-            && after.tables_written == before.tables_written,
+            && after.write_windows == before.write_windows,
         "announced cancellation changed effects or failed release",
     )?;
     clean(&h, r.n)?;
@@ -416,7 +412,6 @@ mod tests {
         let s = WindowStatus {
             request: 4,
             released: 3,
-            tables_written: 1,
             acknowledged: vec![4, 3],
             quiescent: vec![0, 1],
             write_windows: 2,
@@ -425,12 +420,11 @@ mod tests {
         };
         let (name, pending) = ("real-peer-shadows", true);
         let old_event = format!(
-            "{{\"stage\":\"{name}\",\"request\":{},\"released\":{},\"released_after\":{},\"write_windows\":{},\"tables_written\":{},\"ack\":{:?},\"quiet\":{:?},\"copy_pending\":{pending}}}",
+            "{{\"stage\":\"{name}\",\"request\":{},\"released\":{},\"released_after\":{},\"write_windows\":{},\"ack\":{:?},\"quiet\":{:?},\"copy_pending\":{pending}}}",
             s.request,
             s.released,
             s.released_after,
             s.write_windows,
-            s.tables_written,
             s.acknowledged,
             s.quiescent
         );

@@ -493,7 +493,7 @@ lh2: pause
     failures += [f'active-peers: {p}' for p in problems]
     print('active-peers', 'ok' if not problems else problems, flush=True)
 
-    # host_flush_window + tables_written: pause inside host_flush between request & released, wake HLT peer 1 so it tries to return
+    # host_flush_window + a Hyper-V global flush posted inside it: pause inside host_flush between request & released, wake HLT peer 1 so it tries to return
     # and stays blocked in io_checkpoint until IoWindow closes, then verify tlb(true), updated PTE/code, and barrier_joins delta.
     hw_sig, hw_go = 0x3d0200, 0x3d0208
     pml4, pdpt, pd, pt = 0x500000, 0x501000, 0x502000, 0x503000
@@ -543,7 +543,7 @@ lh2: pause
     if not problems:
         s3b = _parse_kv_json(err, 's3b: ')
         cpus = out['cpus']
-        if not s3b or s3b.get('tables_written', 0) < 1 or s3b.get('req_after', 0) <= s3b.get('req_before', 0):
+        if not s3b or s3b.get('req_after', 0) <= s3b.get('req_before', 0):
             problems.append(f'bad host-flush-window report: {s3b}')
         for i, c in enumerate(cpus):
             end = body_end(hw_prog, apic.CODE(i))

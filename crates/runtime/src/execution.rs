@@ -4620,9 +4620,6 @@ fn walked(s: &State) -> u32 {
 /// The fetch walk's code-page writes (see [`fetch_walk`]).
 struct FetchWrites<'a>(&'a mut State);
 impl CodePages for FetchWrites<'_> {
-    fn table_read(&mut self, gpa: u64) {
-        cache::table_read(gpa)
-    }
     fn translated(&mut self, gpa: u64) -> bool {
         cache::translated(gpa)
     }
@@ -5252,12 +5249,6 @@ fn io_checkpoint(s: &mut State) {
         // Include peer posts racing release and canceled/read-only windows, and older code
         // invalidations whose marks were already cleared. Drain before even another acknowledgement.
         take_invalidations(s);
-        if io_word(core::mem::offset_of!(IoWindow, tables_written)).load(SeqCst) > previous {
-            // Only previously observed table pages can underlie cached fetch currency. A table
-            // first used after release will be walked from the new bytes instead. HLT can skip
-            // several epochs, including a table write followed by read-only windows.
-            tlb(s, true);
-        }
         // A new request may already be present. It needs a new acknowledgement, even when this
         // vCPU did not execute a guest instruction between windows. Canceled late arrivals also pass here.
     }
@@ -7767,9 +7758,6 @@ struct DataWrites<'a> {
     site: &'a Site,
 }
 impl CodePages for DataWrites<'_> {
-    fn table_read(&mut self, gpa: u64) {
-        cache::table_read(gpa)
-    }
     fn translated(&mut self, gpa: u64) -> bool {
         cache::translated(gpa)
     }

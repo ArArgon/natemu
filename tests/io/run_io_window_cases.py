@@ -3,7 +3,7 @@
 
 Serial N=2 cases, each capped at 120 seconds; no builds, retries or VM launch
 in --prepare-only mode. High RAM and PTE alias cases check concrete addressing /
-translation outcomes. HLT and AP cases check native waiting plus successful window
+translation outcomes; the guest invalidates the entry the window wrote (INVLPG), as software must. HLT and AP cases check native waiting plus successful window
 interleavings, not which individual grant was acknowledged in a waiting state.
 This script shares authorship with run_io_windows.py and is not independent evidence.
 Run by the io family (tests/io/family.toml, suite io-program) with --no-lock; alone it takes the VM lock itself.
@@ -97,10 +97,10 @@ def fixture(case, work):
         tail = ''
         if case == 'pte':
             prelude += 'mov eax, 0x500000\nmov cr3, rax\nxor eax, eax\nmov r14, [rax]\n'
-            tail = 'xor eax, eax\nmov r13, [rax]\n'
+            tail = 'xor eax, eax\ninvlpg [rax]\nmov r13, [rax]\n'
         elif case in ('pte-code', 'pde-code'):
             prelude += 'mov rax, cr4\nor eax, 0x80\nmov cr4, rax\nmov eax, 0x500000\nmov cr3, rax\nxor eax, eax\ncall rax\nmov r14, rax\n'
-            tail = 'xor eax, eax\ncall rax\nmov r13, rax\n'
+            tail = 'xor eax, eax\ninvlpg [rax]\ncall rax\nmov r13, rax\n'
             if case == 'pde-code':
                 prelude += 'mov r12, [0x1000]\n'
                 tail += 'mov r11, [0x1000]\n'

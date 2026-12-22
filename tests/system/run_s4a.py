@@ -886,8 +886,8 @@ le_h0: cmp qword [{le_done1:#x}], 1
 
 def case_away_link_check(a, _host, _runtime):
     """Codex P1-3: vCPU 1 parked (away) with a populated L1 across a host flush window that reclaims the store and writes
-    one of its page-table entries; vCPU 0 then reuses the reclaimed records; vCPU 1 wakes, and its `io_checkpoint`'s
-    `tlb(true)` runs before its barrier catch-up. It must not follow the stale IDs, and vCPU 1 must see the new mapping."""
+    one of its page-table entries; vCPU 0 then reuses the reclaimed records; vCPU 1 wakes with a Hyper-V
+    global flush pending, and its `tlb(true)` runs before its barrier catch-up. It must not follow the stale IDs, and vCPU 1 must see the new mapping."""
     hooks_host, runtime = _hooks(a)
     out_dir = a.out / 'away-link-check'
     sig, go0, placed = SYNC_BASE + 0xd00, SYNC_BASE + 0xd08, SYNC_BASE + 0xd10

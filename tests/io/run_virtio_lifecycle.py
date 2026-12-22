@@ -3,13 +3,16 @@
 
 Uses the testing driver's native-call schedule only; queue validation, copies,
 reset, IRQ and power drain are production paths. Run from a retained source build.
-Thirteen N=1 cases and two N=2 cases (power/HLT, and code-page: a block read overwrites a page
+Fourteen N=1 cases and two N=2 cases (power/HLT, and code-page: a block read overwrites a page
 both vCPUs executed, so the windowless copy must post both and wait for their drains before
 publishing), no retries, at most 120 seconds per VM. Three cases force concurrent-request
 schedules: out-of-order completion, a canceled completion window covering four requests, and a
 reset with requests completed, running and queued. No throughput claims.
 Windowless edge cases: table-page (N=1: a read into a page the guest walked as a page table, then
-unlinked; a table fallback window, then the relinked walk must reach the new frame); drain-expiry
+unlinked: no window, and the relinked walk must reach the new frame); inactive-root (N=1: the read
+overwrites the page table of an address space the guest has left, and only the MOV to CR3 that
+returns to it, with no INVLPG and no PCID, may show the new frames; a resident whose
+`root_cache::validate_slot` answers true without comparing must fail it); drain-expiry
 (N=2: the peer holder sits in a 300 ms port exit, so the 50 ms drain deadline expires and the
 publication goes through a window); publish-reset/-disable/-power (N=1, hooks build: the code-page
 completion is held just before publication until the lifecycle access defers behind it; it must
@@ -38,7 +41,7 @@ SIZE, DISK_SIZE = 0x20000, 2 * 1024 * 1024
 CASES = ('reset', 'disable', 'power-scalar', 'power-rep', 'power-sync-error',
          'read-error', 'write-error', 'malformed', 'malformed-later', 'fullqueue', 'power-rep-halt',
          'out-of-order', 'cancel-batch', 'reset-mixed', 'code-page',
-         'table-page', 'drain-expiry', 'publish-reset', 'publish-disable', 'publish-power',
+         'table-page', 'inactive-root', 'drain-expiry', 'publish-reset', 'publish-disable', 'publish-power',
          'batch-read-error', 'batch-write-error', 'flush-error', 'flush-error-power', 'sync-error-writethrough')
 # Cases whose judgement depends on scheduling (a 3 s schedule barrier, the 50 ms drain deadline, a fixed guest delay against
 # a 300 ms port exit): they take the VM lock exclusively, the rest shared.
@@ -63,6 +66,9 @@ GO1, ACK1, GO2, ACK2, RESULT1, RESULT2 = (BASE + 0xe200 + 4 * i for i in range(6
 # PT_PAGE's new first entry.
 PT_PAGE, PML4, PDPT, PD0, PD3 = (BASE + 0x8000 + 0x1000 * i for i in range(5))
 FRAME_X, FRAME_Y, TABLE_VA, TABLE_SECTOR, MARK_X, MARK_Y = BASE + 0xd000, BASE + 0xf000, 0x800000, 16, 0x58581111, 0x59592222
+# inactive-root: PT_PAGE's second entry maps CODE_X, then CODE_Y; the other root (its PML4, PDPT, PD) lacks TABLE_VA.
+TABLE_CASES = ('table-page', 'inactive-root')
+CODE_X, CODE_Y, OTHER_PML4, OTHER_PDPT, OTHER_PD0 = (BASE + 0x18000 + 0x1000 * i for i in range(5))
 # Cases with a second vCPU, and the holder cases (the submitting vCPU or its peer executed the page).
 PEER_CASES, HOLDER_CASES = ('power-rep-halt', 'code-page', 'drain-expiry'), ('code-page', 'drain-expiry', 'publish-reset', 'publish-disable', 'publish-power')
 
@@ -211,27 +217,40 @@ def fixture(case, work):
         avail(q + 0x10000, [0]); negotiate()
         configure(q + 0x10000); notify(); wait_used(q + 0x10000, 1); irq(q + 0x10000)
         completed.append((q + 0x10000, 0, fresh, 0, disk[2048:2560]))
-    elif case == 'table-page':
-        # The guest walks PT_PAGE as a page table, unlinks it (entry cleared, INVLPG), lets a block
-        # read overwrite it, relinks it: the completion must take a table fallback window and the
-        # walk after it must reach the new frame, not a stale translation of the old one.
+    elif case in TABLE_CASES:
+        # table-page: the guest walks PT_PAGE as a page table, unlinks it (entry cleared, INVLPG), lets a
+        # block read overwrite it, relinks it: the walk after it must reach the new frame, not a stale
+        # translation of the old one. inactive-root: it leaves PT_PAGE's root for another instead, and
+        # comes back to it.
         # Accessed (and leaf Dirty) bits are preset, so the walker's A/D updates leave RAM exact.
         def pte(table, index, value): put(memory, table + 8 * index, '<Q', value | 0x23 | (value & 0x80) >> 1)
         pte(PML4, 0, PDPT); pte(PDPT, 0, PD0); pte(PDPT, 3, PD3)
         for i in range(3): pte(PD0, i, i << 21 | 0x80)
         pte(PD0, TABLE_VA >> 21, PT_PAGE); pte(PD3, MMIO >> 21 & 511, MMIO | 0x98)
         pte(PT_PAGE, 0, FRAME_X | 0x40); put(memory, FRAME_X, '<I', MARK_X); put(memory, FRAME_Y, '<I', MARK_Y)
-        sector = (FRAME_Y | 0x63).to_bytes(8, 'little').ljust(512, b'\0')
+        inactive = case == 'inactive-root'
+        entries = (FRAME_Y | 0x63).to_bytes(8, 'little')
+        if inactive:
+            pte(PT_PAGE, 1, CODE_X | 0x40); entries += (CODE_Y | 0x63).to_bytes(8, 'little')
+            store(memory, CODE_X, target_code(OLD)); store(memory, CODE_Y, target_code(NEW))
+            pte(OTHER_PML4, 0, OTHER_PDPT); pte(OTHER_PDPT, 0, OTHER_PD0); pte(OTHER_PDPT, 3, PD3)
+            for i in range(3): pte(OTHER_PD0, i, i << 21 | 0x80)
+        sector = entries.ljust(512, b'\0')
         disk = bytearray(disk); disk[512 * TABLE_SECTOR:512 * TABLE_SECTOR + 512] = sector
         disk = bytes(disk); expected_disk = bytearray(disk)
         entry = PD0 + 8 * (TABLE_VA >> 21)
         emit(f'mov rax, {PML4:#x}\nmov cr3, rax\nmov eax, dword ptr [{TABLE_VA:#x}]'); reg(MARK_X)
-        emit(f'mov dword ptr [{RESULT1:#x}], eax\nmov qword ptr [{entry:#x}], 0\ninvlpg [{TABLE_VA:#x}]')
+        emit(f'mov dword ptr [{RESULT1:#x}], eax')
+        run = f'mov rax, {TABLE_VA + 0x1000:#x}\ncall rax'
+        if inactive: emit(run); reg(OLD); emit(f'mov rax, {OTHER_PML4:#x}\nmov cr3, rax')
+        else: emit(f'mov qword ptr [{entry:#x}], 0\ninvlpg [{TABLE_VA:#x}]')
         read = request(q, 0, 0, TABLE_SECTOR, data=PT_PAGE)
         avail(q, [0]); notify(); wait_used(q, 1); irq(q)
         expect(read['status'], 0, 'byte')
-        emit(f'mov rax, {PT_PAGE | 0x23:#x}\nmov qword ptr [{entry:#x}], rax\ninvlpg [{TABLE_VA:#x}]')
+        if inactive: emit(f'mov rax, {PML4:#x}\nmov cr3, rax')
+        else: emit(f'mov rax, {PT_PAGE | 0x23:#x}\nmov qword ptr [{entry:#x}], rax\ninvlpg [{TABLE_VA:#x}]')
         emit(f'mov eax, dword ptr [{TABLE_VA:#x}]'); reg(MARK_Y); emit(f'mov dword ptr [{RESULT2:#x}], eax')
+        if inactive: emit(run); reg(NEW)
         completed.append((q, 0, read, 0, sector))
     elif case.startswith('publish-'):
         # The vCPU executed TARGET; a block read overwrites it and the driver holds the completion
@@ -417,7 +436,7 @@ def fixture(case, work):
     if case in ('code-page', 'drain-expiry'):
         for address, value in ((GO1, 1), (ACK1, 1), (GO2, 1), (ACK2, 1), (RESULT1, OLD), (RESULT2, NEW)):
             put(expected, address, '<I', value)
-    if case == 'table-page':
+    if case in TABLE_CASES:
         store(expected, PT_PAGE, completed[0][4])
         put(expected, RESULT1, '<I', MARK_X); put(expected, RESULT2, '<I', MARK_Y)
     if case in ('malformed', 'malformed-later'):
@@ -535,7 +554,7 @@ def verify(meta, report, state, io, stderr, returncode, timed_out, disk, expecte
         require(events.count('commit') == (1 if kind == 'power' else 2) and io['calls'] == (1 if kind == 'power' else 2),
                 'held completion lost, duplicated or recovery missing')
         require(c.get('windowless_posted', 0) >= 1 and c.get('drain_waits', 0) >= 1 and c.get('drain_expiries') == 0
-                and c.get('table_fallbacks') == 0, 'held completion did not post and drain its holder windowlessly')
+                and c.get('windows') == 0, 'held completion did not post and drain its holder windowlessly')
         if report.get('cpus'): require(report['cpus'][0]['stats']['invalidations'] >= 1, 'the holder took no invalidation')
     elif case in ('reset', 'disable'):
         boundary = 'reset-deferred' if case == 'reset' else 'disable-deferred'
@@ -593,18 +612,21 @@ def verify(meta, report, state, io, stderr, returncode, timed_out, disk, expecte
         # The reset retired only after every old request: all six old reads returned before the fresh one.
         fresh = events.index('read:2048:512') if 'read:2048:512' in events else 0
         require(events[:fresh].count('read-result:Ok(512)') == 6, 'reset retired before every old request')
-    elif case == 'table-page':
-        require(io['calls'] == 1 and events == [f'read:{512 * TABLE_SECTOR}:512', 'read-result:Ok(512)', 'commit'], 'table-page read not completed exactly once')
-        require(c.get('table_fallbacks', 0) >= 1 and c.get('windows', 0) >= 1, 'write to a walked table page took no fallback window')
+    elif case in TABLE_CASES:
+        require(io['calls'] == 1 and events == [f'read:{512 * TABLE_SECTOR}:512', 'read-result:Ok(512)', 'commit'], 'table read not completed exactly once')
+        require(c.get('windows') == 0, 'write to a walked table page paused the vCPUs')
+        if case == 'inactive-root':
+            # The slot was kept while inactive, and its changed leaf entries (level 1) refused it: neither dropped before nor reused.
+            require(report['cpus'][0]['stats']['k1']['pcid']['root_cache']['l1'] >= 1, 'the return did not find the kept slot changed')
     elif case in ('code-page', 'drain-expiry'):
         require(io['calls'] == 1 and events == [f'read:{512 * TARGET_SECTOR}:512', 'read-result:Ok(512)', 'commit'], 'code-page read not completed exactly once')
         # The completion went windowless, posted the page's holders and waited for their drains.
         require(c.get('windowless_posted', 0) >= 1 and c.get('drain_waits', 0) >= 1, 'no windowless post and drain wait')
         if case == 'code-page':
-            require(c.get('drain_expiries') == 0 and c.get('table_fallbacks') == 0 and c.get('windows') == 0, 'completion fell back to a window')
+            require(c.get('drain_expiries') == 0 and c.get('windows') == 0, 'completion fell back to a window')
         else:
             # The peer sat in a 300 ms host exit: the drain deadline expired and a window published.
-            require(c.get('drain_expiries', 0) >= 1 and c.get('windows', 0) >= 1 and c.get('table_fallbacks') == 0, 'drain deadline did not expire into a window')
+            require(c.get('drain_expiries', 0) >= 1 and c.get('windows', 0) >= 1, 'drain deadline did not expire into a window')
         if not meta['sync_error'] and len(report.get('cpus', [])) == 2:
             require(all(cpu['stats']['invalidations'] >= 1 for cpu in report['cpus']), 'a holder took no invalidation')
     elif case == 'malformed-later':
@@ -680,7 +702,7 @@ def self_check():
         + ['batch-held', 'reset-deferred', 'batch-released', 'read:2048:512', 'read-result:Ok(512)', 'commit'],
         'code-page': [f'read:{512 * TARGET_SECTOR}:512', 'read-result:Ok(512)', 'commit'],
         'drain-expiry': [f'read:{512 * TARGET_SECTOR}:512', 'read-result:Ok(512)', 'commit'],
-        'table-page': [f'read:{512 * TABLE_SECTOR}:512', 'read-result:Ok(512)', 'commit'],
+        **{case: [f'read:{512 * TABLE_SECTOR}:512', 'read-result:Ok(512)', 'commit'] for case in TABLE_CASES},
         **{f'publish-{kind}': ['backend-held', 'publish-armed', 'backend-released', f'read:{512 * TARGET_SECTOR}:512', 'read-result:Ok(512)', boundary, 'commit']
            + (['sync-enter', 'sync-ok', 'lane-joined'] if kind == 'power' else ['read:512:512', 'read-result:Ok(512)', 'commit'])
            for kind, boundary in (('reset', 'reset-deferred'), ('disable', 'disable-deferred'), ('power', 'power-poll'))},
@@ -738,6 +760,7 @@ def self_check():
             disk = (work / 'expected-disk.raw').read_bytes()
             cpu = {**state[0], 'stop': 'poweroff' if meta['power'] else 'reached', 'memory': [{'addr': hex(BASE), 'data': memory.hex()}]}
             if case in HOLDER_CASES: cpu['stats'] = {'invalidations': 1}
+            if case == 'inactive-root': cpu['stats'] = {'k1': {'pcid': {'root_cache': {'l1': 1}}}}
             cpus = [copy.deepcopy(cpu)]
             if meta['peer_rip'] is not None:
                 peer_gpr = [0] * 16; peer_gpr[14], peer_gpr[15] = PEER_MARKER, PEER_R15
@@ -748,26 +771,28 @@ def self_check():
             stderr = f'teardown: vcpus {n} joined {n} destroyed {n} vm_destroy 0 children none\n' + (
                 ('disk shutdown full-sync: an earlier host sync of this disk failed\n' if case == 'flush-error-power' else 'disk shutdown full-sync: injected\n')
                 if meta['sync_error'] else '')
-            counts = {'windows': 0, 'windowless_posted': 1, 'drain_waits': 1, 'drain_expiries': 0, 'table_fallbacks': 0}
-            if case == 'table-page': counts.update(windows=1, table_fallbacks=1)
+            counts = {'windows': 0, 'windowless_posted': 1, 'drain_waits': 1, 'drain_expiries': 0}
             if case == 'drain-expiry': counts.update(windows=1, drain_expiries=1)
             if case.startswith('publish-'): counts['hold'] = {'reached': True, 'released': True, 'hits': 1, 'timeout': 0}
             args = [meta, report, state, io, stderr, 1 if meta['sync_error'] else 0, False, disk, disk, memory, [copy.deepcopy(cpu['memory']) for _ in range(n)], counts]
             assert not verify(*args), (case, verify(*args))
             # New edge cases: each judged counter, hook record or result word must matter.
-            bad_counts = {'table-page': (('table_fallbacks', 0), ('windows', 0)),
-                          'drain-expiry': (('drain_expiries', 0), ('windows', 0), ('windowless_posted', 0), ('table_fallbacks', 1)),
+            bad_counts = {'table-page': (('windows', 1),), 'inactive-root': (('windows', 1),),
+                          'drain-expiry': (('drain_expiries', 0), ('windows', 0), ('windowless_posted', 0)),
                           'publish-reset': (('drain_waits', 0), ('drain_expiries', 1), ('hold', None), ('hold', {'reached': True, 'released': False, 'hits': 1, 'timeout': 0}),
                                             ('hold', {'reached': True, 'released': True, 'hits': 1, 'timeout': 1}))}
             bad_counts['publish-disable'] = bad_counts['publish-power'] = bad_counts['publish-reset']
             for key, value in bad_counts.get(case, ()):
                 bad = copy.deepcopy(args); bad[11][key] = value
                 assert verify(*bad), (case, key); controls += 1
-            if case in ('table-page', 'drain-expiry') or case.startswith('publish-'):
+            if case == 'inactive-root':
+                bad = copy.deepcopy(args); bad[1]['cpus'][0]['stats']['k1']['pcid']['root_cache']['l1'] = 0
+                assert verify(*bad), case; controls += 1
+            if case in (*TABLE_CASES, 'drain-expiry') or case.startswith('publish-'):
                 # A stale translation (old frame's marker) or stale code result in RAM must fail;
                 # publish cases: an old ring left unpublished (used index 0) must fail.
                 image = bytearray(memory)
-                if case == 'table-page': struct.pack_into('<I', image, RESULT2 - BASE, MARK_X)
+                if case in TABLE_CASES: struct.pack_into('<I', image, RESULT2 - BASE, MARK_X)
                 elif case == 'drain-expiry': struct.pack_into('<I', image, RESULT2 - BASE, OLD)
                 else: struct.pack_into('<H', image, 0x2002, 0)
                 bad = copy.deepcopy(args); bad[10][0][0]['data'] = image.hex()
@@ -778,7 +803,7 @@ def self_check():
             if case == 'code-page':
                 # No post or drain wait, a fallback window, a holder without invalidation, or the
                 # peer having run the stale code must each fail.
-                for key, value in (('windowless_posted', 0), ('drain_waits', 0), ('drain_expiries', 1), ('windows', 1), ('table_fallbacks', 1)):
+                for key, value in (('windowless_posted', 0), ('drain_waits', 0), ('drain_expiries', 1), ('windows', 1)):
                     bad = copy.deepcopy(args); bad[11][key] = value
                     assert verify(*bad), key; controls += 1
                 for v in (0, 1):

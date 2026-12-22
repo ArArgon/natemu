@@ -76,7 +76,8 @@ use crate::{
 /// promotion implementation (`Control::promotion` boolean 0/1).
 /// 72: Non-global upper-half supervisor code guards in per-slot `CTLB`: `Block::GUARDED_GLOBAL = 1 << 27` distinguishes
 /// `GTLB`-guarded blocks from `CTLB`-guarded blocks, and `ctlb_entry` packs 26-bit frame + bit 26 upper-half tag.
-pub const MODE: u64 = 72;
+/// 73: `cache::TABLE_PAGES` and `cache::IoWindow::tables_written` removed.
+pub const MODE: u64 = 73;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -1522,7 +1523,7 @@ pub mod cache {
     pub const RAM_IPA_OFF: u64 = 1;
     pub const RAM_IPA_CHECK: u64 = 2;
     pub const GLOBAL_VA: u64 = PRIVATE + (1 << 30);
-    pub const GLOBAL_BYTES: usize = (TABLE_PAGES + TABLE_PAGE_BYTES).next_multiple_of(BLOCK);
+    pub const GLOBAL_BYTES: usize = (RECORDS + MAX_VCPUS * core::mem::size_of::<Record>()).next_multiple_of(BLOCK);
     /// The template pool ([`crate::pool`], cross-vCPU reuse plan chunk 2): one span shared by all vCPUs like the global
     /// area, written by the host only and mapped EL1 read-only, in the window's room between the global area and the
     /// guest-RAM alias. In the backing it follows the last vCPU's block and precedes guest RAM (the host's `prepare`).
@@ -1685,33 +1686,6 @@ pub mod cache {
     }
     pub const WRITABLE_PAGES: usize = CODE_PAGES + MASK_BYTES;
     pub const RECORDS: usize = WRITABLE_PAGES + MASK_BYTES;
-    /// One bit per physical 4 KiB page read as a guest page table, at any level. Residents
-    /// publish before reading; the host inspects them before a windowless I/O copy writes (and
-    /// inside a fallback window). Only the host clears a bit: inside a window that writes the page,
-    /// with every resident parked or HLT-quiescent, as it publishes `tables_written` (every resident then drops all
-    /// fetch currency and shadows before guest access, and the next walk marks the page again).
-    pub const TABLE_PAGES: usize =
-        (RECORDS + MAX_VCPUS * core::mem::size_of::<Record>()).next_multiple_of(8);
-    pub const TABLE_PAGE_BYTES: usize = super::MAX_GUEST_PAGES.div_ceil(64) * 8;
-    /// Sets `bit` in a [`TABLE_PAGES`] word, writing the shared word only when the bit is missing.
-    ///
-    /// Residents never clear marks and the host clears one only while every resident is parked or
-    /// HLT-quiescent (its release orders the clear before their next walk), so a bit a running
-    /// resident sees set stays set and the common already-marked case needs no store (a page-table
-    /// read is a hot path and these lines are shared by every vCPU). The load may be Relaxed. The
-    /// host reads these words with SeqCst loads before a windowless copy's first write; a write to a marked page then falls back to a full window. A mark set
-    /// (by any vCPU) before that check is visible to it: the setter's `fetch_or` is SeqCst and the
-    /// walk that needed it read the page after it. A mark the check misses belongs to a walk that
-    /// began during the copy, reading a buffer the guest gave the device: a guest race, as a
-    /// page-table write racing the copy would be. Inside a fallback window every participant has
-    /// acknowledged or halted after `dsb sy` and a SeqCst store, so marks cannot grow until
-    /// release. A stale "missing" result only costs a redundant `fetch_or`.
-    pub fn mark_table_page(word: &core::sync::atomic::AtomicU64, bit: u64) {
-        use core::sync::atomic::Ordering::{Relaxed, SeqCst};
-        if word.load(Relaxed) & bit == 0 {
-            word.fetch_or(bit, SeqCst);
-        }
-    }
     pub const RESETS: usize = 0x3000;
     /// Split locks (no-stop change, November 6): the owner of the split lock (vCPU + 1; 0: free), then the two
     /// guest-physical page numbers + 1 it holds (0: none), then per vCPU a word that is 1 while it may hold a shadow
@@ -1746,9 +1720,6 @@ pub mod cache {
         pub released: u64,
         /// Exact epoch at which each resident is quiescent. Host exit/accounting flags are not acknowledgements.
         pub acknowledged: [u64; MAX_VCPUS],
-        /// Most recent write epoch overlapping TABLE_PAGES. Also invalidates global translation
-        /// currency before another acknowledgement or guest access; ordinary data writes do not.
-        pub tables_written: u64,
         /// Resident-published HLT quiescence, after completing guest accesses. A withdrawing
         /// resident clears this, orders the clear before checking request, and drains every
         /// skipped epoch's invalidations before any guest access. Not a host-exit indicator.
@@ -3887,10 +3858,7 @@ pub mod cache {
     );
     const _: () =
         assert!(IO_WINDOW + core::mem::size_of::<IoWindow>() <= CODE_PAGES && IO_WINDOW % 64 == 0);
-    const _: () = assert!(
-        RECORDS + MAX_VCPUS * core::mem::size_of::<Record>() <= TABLE_PAGES && MASK_BYTES % 8 == 0
-    );
-    const _: () = assert!(TABLE_PAGES % 8 == 0 && TABLE_PAGES + TABLE_PAGE_BYTES <= GLOBAL_BYTES);
+    const _: () = assert!(MASK_BYTES % 8 == 0);
     const _: () = assert!(
         RESETS + MAX_VCPUS * 8 <= SPLIT
             && SPLIT + (3 + MAX_VCPUS) * 8 <= HOST_AWAY
@@ -8217,20 +8185,6 @@ mod tests {
         assert_eq!(next(u64::MAX, 1, min, max), 100);
     }
 
-    #[test]
-    fn table_page_marks_accumulate() {
-        use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
-        let word = AtomicU64::new(0);
-        super::cache::mark_table_page(&word, 1 << 3);
-        super::cache::mark_table_page(&word, 1 << 3);
-        super::cache::mark_table_page(&word, 1 << 63);
-        assert_eq!(word.load(SeqCst), 1 << 3 | 1 << 63);
-        // A bit set by another vCPU is preserved when this one marks a different page.
-        word.fetch_or(1, SeqCst);
-        super::cache::mark_table_page(&word, 1 << 3);
-        assert_eq!(word.load(SeqCst), 1 | 1 << 3 | 1 << 63);
-    }
-
     /// A fence at the next page's first byte reaches a block crossing into that page only; one at the RIP always; one
     /// ending at the RIP, or past the bytes, never; and nothing wraps at the top of the address space.
     #[test]
@@ -9672,7 +9626,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 72);
+        assert_eq!(MODE, 73);
         assert_eq!(cache::REGION, 1 << 29);
         assert_eq!(core::mem::offset_of!(cache::Block, span_lo), core::mem::offset_of!(cache::Block, spec) + 4);
         assert_eq!(core::mem::offset_of!(cache::Block, region_stops), core::mem::offset_of!(cache::Block, spec) + 6);

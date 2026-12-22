@@ -872,18 +872,6 @@ pub fn block_or_step(id: u32) -> &'static Block {
 fn global<T>(offset: usize) -> *mut T {
     (area::GLOBAL_VA + offset as u64) as *mut T
 }
-/// Physical-page dependency, published before a guest page-table load. The host sees all prior
-/// marks after the resident's I/O acknowledgement; no cache/shadow reset clears them, only a
-/// host window that writes the page (every resident then flushes all translations).
-/// Already-marked pages cost one load (see [`area::mark_table_page`] for the ordering argument).
-pub fn table_read(gpa: u64) {
-    let page = (gpa >> 12) as usize;
-    if page < natemu_abi::execution::MAX_GUEST_PAGES {
-        // SAFETY: TABLE_PAGES covers MAX_GUEST_PAGES bits in the live global area; the word is aligned.
-        let word = unsafe { AtomicU64::from_ptr(global::<u64>(area::TABLE_PAGES).add(page / 64)) };
-        area::mark_table_page(word, 1 << (page % 64));
-    }
-}
 /// The word of the mask at global offset `at` (code or writable pages) holding `page`'s peer bits, and their shift.
 fn mask(at: usize, page: usize) -> (&'static AtomicU64, u32) {
     let (word, shift) = area::mask_location(page);

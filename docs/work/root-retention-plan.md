@@ -36,7 +36,7 @@ than every other event together (chunk 1b).
 
 [PCID plan](../restructure/pcid-plan.md) 3.1 rejected "keep shadows per root without PCID" because a CR3 load without PCID must flush,
 and hiding that seemed to need a fault on every guest page-table write. The owner's counter-argument is that natemu
-already sees writes to page-table pages. The code says it does not, except for device DMA:
+already sees writes to page-table pages. The code says it does not:
 
 1. **Code pages, not table pages.** `CODE_PAGES` holds one bit per vCPU per frame that holds translated *code*
    (`cache::mark`, `crates/runtime/src/cache.rs:2213`). Shadows of such frames are read-only (`translate`,
@@ -44,11 +44,7 @@ already sees writes to page-table pages. The code says it does not, except for d
    peers are posted (`cache::written`, `cache.rs:1895`; `post`, `:1923`). A page-table page gets a code bit only if code
    was translated from it, which Linux never does. Arming the protocol for a page costs a synchronous shootdown: every
    peer that may hold a writable shadow of the page drops all its shadows (`mark`, `execution.rs:1284-1305`).
-2. **Table pages, read side only.** `TABLE_PAGES` holds one bit per frame ever read as a page table
-   (`cache::table_read`, `cache.rs:108`; abi `execution.rs:366-391`), set before each walker read
-   (`CodeWrites::before_read`, `crates/abi/src/guest_memory.rs:208-218`). Only the host reads it: a device copy into a
-   marked page takes a full window and publishes `tables_written` (`crates/host/src/execution/io.rs:101`, `:618`,
-   `:825-842`), after which every resident does a global flush (`io_checkpoint`, `execution.rs:1462-1467`).
+2. **Table pages are not tracked**, for a device's writes either: a device copy into one is an ordinary copy.
 3. **The walker's own A/D writes** go through the same observer and matter only for code pages (`guest_memory.rs:211-217`).
 4. **Guest stores into table pages, by this vCPU or a peer**, are plain native stores through a writable shadow (the
    kernel's direct map, writable whenever the walk allows it and the frame is not a code page, `execution.rs:2992`).

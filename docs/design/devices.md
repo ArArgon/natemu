@@ -67,9 +67,10 @@ the concurrency contract).
   fatal to the VM.
 - **Windowless copies** (`Backing::copy_guest_windowless`, `execution/`): in the usual case no vCPU pauses. Written pages'
   code marks are cleared and posted to their holders, the body is copied, a full barrier follows, marks are rechecked, and
-  the used index is published only after every posted vCPU drained, halted or ended (50 ms, then a window). A written page
-  with a page-table mark takes a full window for the batch. The `--perf-log` `io` line counts windows, windowless batches,
-  drain waits and fallbacks.
+  the used index is published only after every posted vCPU drained, halted or ended (50 ms, then a window). A
+  write into a guest page table is no special case: as after a CPU's store, translations made from the old entry may
+  stay until the guest invalidates them, and `root_cache` rereads a remembered address space's entries before reuse
+  ([memory.md](memory.md)). The `--perf-log` `io` line counts windows, windowless batches, drain waits and expiries.
 - **Reset.** Deferred reset closes admission, cancels the pending copy permit and waits until no request of the old
   incarnation is in flight and no window is open. The owner thread is joined before IRQ detach or VM destruction.
 - **Entropy** (`mod.rs`): one 8-entry queue, one request in flight, at most 256 bytes returned.

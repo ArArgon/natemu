@@ -463,6 +463,8 @@ fn run_host_flush_window(
             ));
         }
         let ack1_mid = ack_mid[1];
+        // The new page-table entry is in RAM: a global flush for vCPU 1, which it serves before the window closes.
+        h.post_global_flush(1);
         // Wake vCPU 1 from HLT so it attempts to return while IoWindow is open between request & released!
         if !execution::post(backing.memory(), 1, 0x50, false) {
             return Err("failed to post wake vector 0x50 to vCPU 1".into());
@@ -478,6 +480,8 @@ fn run_host_flush_window(
         let st_mid = backing.io_window_status();
         let (_, rel_still, ack_still, away_still) = backing.store_barrier_snapshot();
         let bjoins_mid = ctl_u64(backing, 1, std::mem::offset_of!(cache::Control, barrier_joins));
+        wait_until(backing, ended, timeout, || h.global_flush_served(1))
+            .map_err(|e| format!("vCPU 1 did not serve its global flush in the window: {e}"))?;
         if st_mid.released >= st_mid.request
             || away_still[1] == 0
             || ack_still[1] != ack1_mid
@@ -496,10 +500,6 @@ fn run_host_flush_window(
         Ok((req_e, bjoins_before))
     })?;
     let (req_e, bjoins_before) = window_res;
-    let io_status = backing.io_window_status();
-    if io_status.tables_written == 0 {
-        return Err("host_flush_window did not mark IoWindow::tables_written".into());
-    }
     let (req1, rel1, _, _) = backing.store_barrier_snapshot();
     if req1 != req_e || rel1 < req_e {
         return Err(format!(
@@ -509,7 +509,6 @@ fn run_host_flush_window(
     write_ram_u64(backing, go, 1)?;
     Ok(json!({
         "mode": "host-flush-window",
-        "tables_written": io_status.tables_written,
         "req_before": req0,
         "req_after": req1,
         "bjoins_before": bjoins_before,
@@ -517,8 +516,8 @@ fn run_host_flush_window(
 }
 
 /// S4a (Codex P1-3): vCPU 1, parked in HLT (away) with a populated L1, misses a store reclamation (a host flush window
-/// whose copy writes a page-table entry, so `tables_written`); vCPU 0 then places new blocks into the reclaimed record
-/// chunks, reusing vCPU 1's record IDs. vCPU 1 is woken: its `io_checkpoint` runs `tlb(true)` before its barrier
+/// whose copy writes a page-table entry); vCPU 0 then places new blocks into the reclaimed record chunks, reusing vCPU
+/// 1's record IDs. vCPU 1 is woken with a Hyper-V global flush pending: its `tlb(true)` runs before its barrier
 /// catch-up, and a `link-check` resident's audit there must not follow the stale IDs.
 #[cfg(feature = "io-test-hooks")]
 fn run_away_link_check(
@@ -542,7 +541,7 @@ fn run_away_link_check(
         return Err("vCPU 1 not away while parked in HLT".into());
     }
     // vCPU 1 may see the window while still in HLT (a doorbell wakes its wait loop): hold it right after its
-    // acknowledgement, so its `tlb(true)` comes after vCPU 0's placements whenever it acknowledges.
+    // acknowledgement, so that it is still away when vCPU 0 has placed its blocks and the flush is posted.
     use natemu::execution::io_test::{AFTER_ACK, Hooks, REACHED, TIMEOUT};
     let h = Hooks::new(backing);
     let tag = h.arm(1, AFTER_ACK)?;
@@ -552,8 +551,8 @@ fn run_away_link_check(
         .host_flush_window(machine, stops, Duration::from_secs(10), &mut transfers)
         .map_err(|e| format!("host_flush_window failed: {e}"))?;
     let epoch1 = backing.store_epoch();
-    if epoch1 == epoch0 || backing.io_window_status().tables_written == 0 {
-        return Err(format!("no reclamation with a table write: epoch {epoch0} -> {epoch1}"));
+    if epoch1 == epoch0 {
+        return Err(format!("no reclamation: epoch {epoch0} -> {epoch1}"));
     }
     // vCPU 0's next record chunk is vCPU 1's last one (still named by vCPU 1's L1): its new blocks reuse those IDs.
     let rec_end = ctl_u64(backing, 1, std::mem::offset_of!(cache::Control, store_rec_end));
@@ -569,6 +568,7 @@ fn run_away_link_check(
     if away1[1] == 0 {
         return Err("vCPU 1 left HLT before vCPU 0 reused its records".into());
     }
+    h.post_global_flush(1);
     if !execution::post(backing.memory(), 1, 0x50, false) {
         return Err("failed to post wake vector 0x50 to vCPU 1".into());
     }

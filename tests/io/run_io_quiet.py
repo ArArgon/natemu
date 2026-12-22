@@ -2,8 +2,7 @@
 """Forced N2 HLT quiescence across table/code writes and a later read-only grant.
 
 prepare-only/self-check assemble and inspect fixtures; never build or launch a VM.
-A run is one120s VM. A separately frozen stale-table resident mutant must fail
-this same functional oracle; expected-negative disposition belongs to its caller.
+A run is one 120 s VM.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import testkit.results as tkr  # noqa: E402
@@ -73,6 +72,7 @@ mov [rdi + 16], r15
 sti
 hlt
 xor eax, eax
+invlpg [rax]
 mov r13, [rax]
 mov eax, {FUNCTION:#x}
 call rax

@@ -49,25 +49,16 @@ valid prefix. A coordinator operational failure cancels the VM.
 Inside a granted write window, the memory coordinator posts invalidations for
 written physical pages through the existing resident code-page records. After
 release each resident drains them before another acknowledgement or guest access.
-Writes to previously observed guest page-table pages also invalidate global fetch
-mappings. That window clears the written pages' page-table marks (every vCPU
-drops all its translations before guest access; a later walk marks the page
-again), so a former page-table page recycled as an I/O buffer costs one window,
-not one per write (before November 11 marks were never cleared, and a fio buffer
-on such a page sent every write through a window: sequential reads fell to a
-quarter or less). The performance log's `io` line (`--perf-log`) counts granted
-windows, write windows and table-write windows. HLT-sleeping residents may remain quiescent across multiple windows;
-on wake they compare the latest table-change epoch with their previously serviced
-epoch, so a later read-only window cannot hide an earlier table write. The ordered
+A write into a guest page table drops no translation, as a CPU's store drops none:
+the guest invalidates. The performance log's `io` line (`--perf-log`) counts granted
+windows and write windows. HLT-sleeping residents may remain quiescent across multiple windows. The ordered
 HLT promise permits admission without waking that CPU; AP-mailbox waits still
 acknowledge each request. Unaffected compiled objects survive. Native backend calls still use owned buffers outside
 the window; this change does not introduce zero-copy or relax exclusion.
 
 Devices now copy through `Backing::copy_guest_windowless` (November 9 design
 "Windowless copies with targeted invalidation" in `docs/restructure/io-plan.md`):
-no vCPU pauses in the usual case. The batch is validated whole; if any written
-page carries a page-table mark the whole batch takes the window above
-(`table_fallbacks`). Otherwise the permit is granted before the first write (a
+no vCPU pauses in the usual case. The batch is validated whole; the permit is granted before the first write (a
 reset cancels before it or waits for the call, as for a granted window), the
 written pages' code marks are cleared and posted to their holders, which are
 rung; the body (payload, status, used elements, metadata reads) is copied, a
@@ -82,7 +73,7 @@ as whole aligned accesses; each read is followed by an acquire barrier, and the
 snapshot reads the available index first, then its entries, then the descriptor
 table. Windowless batches take no epoch lock. An error after the grant is fatal to the VM. The `io` perf line adds
 `windowless`, `windowless_posted`, `recheck_holders`, `drain_waits`,
-`drain_us`, `drain_max_us`, `drain_expiries` and `table_fallbacks`; `windows`
+`drain_us`, `drain_max_us` and `drain_expiries`; `windows`
 now counts only fallback windows and the test drivers' own windows.
 
 ## Dependency identity

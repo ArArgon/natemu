@@ -14,7 +14,7 @@ harness = "runner"
 params = { timeout = 3600 }
 
 [suite.cases."virtio-lifecycle"]
-argv = ["tests/io/run_virtio_lifecycle.py", "run", "--host", "{natemu_host}", "--launch", "{launch}", "--no-lock", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}", "--out", "{out}", "--cases", "read-error", "write-error", "malformed", "malformed-later", "fullqueue", "table-page", "batch-read-error", "batch-write-error", "flush-error", "flush-error-power", "sync-error-writethrough"]
+argv = ["tests/io/run_virtio_lifecycle.py", "run", "--host", "{natemu_host}", "--launch", "{launch}", "--no-lock", "--runtime", "{natemu_runtime}", "--fexc", "{fexc}", "--out", "{out}", "--cases", "read-error", "write-error", "malformed", "malformed-later", "fullqueue", "table-page", "inactive-root", "batch-read-error", "batch-write-error", "flush-error", "flush-error-power", "sync-error-writethrough"]
 launch = { machine = { ram = "0x4000000" }, debug = { run = { watchdog = 30 } } }
 needs = { perf = true }
 smoke = true

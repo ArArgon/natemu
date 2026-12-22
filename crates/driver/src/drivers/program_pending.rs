@@ -409,7 +409,6 @@ mod tests {
         let w = WindowStatus {
             request: 3,
             released: 2,
-            tables_written: 9,
             acknowledged: vec![3, 2],
             quiescent: vec![0, 1],
             write_windows: 1,

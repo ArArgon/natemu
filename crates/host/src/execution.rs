@@ -9570,8 +9570,8 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 72);
-        assert!(!exec::mode_accepted(71));
+        assert_eq!(exec::MODE, 73);
+        assert!(!exec::mode_accepted(72));
         assert!(!exec::mode_accepted(70));
         assert!(!exec::mode_accepted(69));
         assert!(!exec::mode_accepted(68));
@@ -10911,7 +10911,7 @@ mod tests {
             .map(|(_, _, _, _, _, _, w)| w);
         assert_eq!(kept_ok, Some(Ok((0x5000, 0))));
 
-        // After `io_checkpoint` calls `tlb(s, true)`, `epoch` advances even when `(rip, context, cr3, generation, invlpg_serial)` match.
+        // A global TLB flush advances `epoch` even when `(rip, context, cr3, generation, invlpg_serial)` match.
         let epoch_after = epoch_before + 1;
         assert!(!carry_walk_current(
             (rip, context, cr3, generation, epoch_before, invlpg_before),

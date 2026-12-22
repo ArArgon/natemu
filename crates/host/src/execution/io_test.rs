@@ -72,6 +72,20 @@ impl<'a> Hooks<'a> {
     pub fn post_quiet(&self, v: usize, event: u64) -> bool {
         super::post(&self.backing.memory, v, event, false)
     }
+    /// Leaves vCPU `v` a Hyper-V global flush to serve, as a peer's `HvCallFlushVirtualAddressSpace` does, without
+    /// ringing its doorbell.
+    pub fn post_global_flush(&self, v: usize) {
+        self.hv_tlb(v, std::mem::offset_of!(cache::HvTlb, req_global)).fetch_add(1, SeqCst);
+        record_word(&self.backing.memory, v, None).fetch_or(cache::HV_TLB, SeqCst);
+    }
+    pub fn global_flush_served(&self, v: usize) -> bool {
+        let at = |field| self.hv_tlb(v, field).load(SeqCst);
+        at(std::mem::offset_of!(cache::HvTlb, ack_global)) >= at(std::mem::offset_of!(cache::HvTlb, req_global))
+    }
+    fn hv_tlb(&self, v: usize, field: usize) -> &AtomicU64 {
+        let vcpu = std::mem::offset_of!(cache::HvGlobal, vcpus) + v * std::mem::size_of::<cache::HvVcpu>();
+        global_u64(&self.backing.memory, cache::HV_MSRS + vcpu + std::mem::offset_of!(cache::HvVcpu, tlb) + field)
+    }
     /// Fast-miss tests: writes `bytes` at guest-physical `gpa`, then posts each page it touches to the vCPUs holding translations of
     /// it with no doorbell (as a peer's store or a device's windowless copy posts, minus the kick).
     pub fn rewrite_quiet(&self, gpa: u64, bytes: &[u8]) -> bool {

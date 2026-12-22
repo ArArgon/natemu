@@ -89,21 +89,6 @@ fn acknowledged_or_halted(memory: &Memory, v: usize, epoch: u64) -> bool {
     acknowledged(memory, v).load(SeqCst) == epoch || quiescent(memory, v).load(SeqCst) == 1
 }
 
-/// `page`'s [`cache::TABLE_PAGES`] word and bit.
-fn table_bit(memory: &Memory, page: u64) -> (&AtomicU64, u64) {
-    let index = page as usize / 64;
-    (
-        global_u64(memory, cache::TABLE_PAGES + index * 8),
-        1 << (page % 64),
-    )
-}
-/// Whether some resident has walked `page` as a page table since its last table-write window
-/// ([`cache::TABLE_PAGES`]).
-fn table_page(memory: &Memory, page: u64) -> bool {
-    let (word, bit) = table_bit(memory, page);
-    word.load(SeqCst) & bit != 0
-}
-
 /// Atomically bumps `store::PAGE_GENS[page]` (saturating at `GEN_ROLLED`).
 /// Returns `true` if `GEN_ROLLED` was reached (sets `Header::gen_wrapped = 1` so `host_flush` resets it).
 pub(super) fn store_bump_gen(
@@ -236,9 +221,7 @@ impl Drop for FlushGuard<'_> {
     }
 }
 
-/// Host-side window counts for the run's performance log. A write overlapping a page-table mark
-/// forces every vCPU to drop its translations and clears the mark; `table_writes` against
-/// `writes` shows how often.
+/// Host-side window counts for the run's performance log.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct WindowCounts {
     /// Windows that won their grant and copied at least one byte.
@@ -247,9 +230,6 @@ pub struct WindowCounts {
     /// Granted windows with at least one guest-RAM write.
     #[serde(rename = "write_windows")]
     pub writes: u64,
-    /// Granted windows whose writes overlapped a page ever walked as a page table.
-    #[serde(rename = "table_windows")]
-    pub table_writes: u64,
     /// Summed microseconds from announcing granted windows to releasing them: an upper bound on
     /// the time each running vCPU spent paused by them.
     pub window_us: u64,
@@ -274,9 +254,6 @@ pub struct WindowCounts {
     /// Drain waits that reached their deadline: the publication then used a full window (also
     /// counted in `windows`; the batch stays counted in `windowless`).
     pub drain_expiries: u64,
-    /// Windowless requests whose writes overlapped a page-table mark: the whole batch used a
-    /// full window (also counted in `windows`).
-    pub table_fallbacks: u64,
 }
 impl WindowCounts {
     /// One `io {...}` JSON line for [`crate::perf::line`].
@@ -290,7 +267,6 @@ impl WindowCounts {
 pub(crate) struct WindowCounters {
     granted: AtomicU64,
     writes: AtomicU64,
-    table_writes: AtomicU64,
     window_ns: AtomicU64,
     admit_ns: AtomicU64,
     lock_wait_ns: AtomicU64,
@@ -301,7 +277,6 @@ pub(crate) struct WindowCounters {
     drain_ns: AtomicU64,
     drain_max_ns: AtomicU64,
     drain_expiries: AtomicU64,
-    table_fallbacks: AtomicU64,
 }
 
 /// Read-only test observation, not a transactionally consistent snapshot of the words.
@@ -310,7 +285,6 @@ pub(crate) struct WindowCounters {
 pub struct WindowStatus {
     pub request: u64,
     pub released: u64,
-    pub tables_written: u64,
     pub acknowledged: Vec<u64>,
     pub quiescent: Vec<u64>,
     /// Host count of granted windows that wrote guest RAM ([`WindowCounts::writes`]).
@@ -468,7 +442,6 @@ impl Backing {
         WindowStatus {
             request: word(memory, offset_of!(IoWindow, request)).load(SeqCst),
             released: word(memory, offset_of!(IoWindow, released)).load(SeqCst),
-            tables_written: word(memory, offset_of!(IoWindow, tables_written)).load(SeqCst),
             acknowledged: (0..self.n)
                 .map(|v| acknowledged(memory, v).load(SeqCst))
                 .collect(),
@@ -486,7 +459,6 @@ impl Backing {
         WindowCounts {
             granted: counters.granted.load(Relaxed),
             writes: counters.writes.load(Relaxed),
-            table_writes: counters.table_writes.load(Relaxed),
             window_us: counters.window_ns.load(Relaxed) / 1000,
             admit_us: counters.admit_ns.load(Relaxed) / 1000,
             lock_wait_us: counters.lock_wait_ns.load(Relaxed) / 1000,
@@ -497,7 +469,6 @@ impl Backing {
             drain_us: counters.drain_ns.load(Relaxed) / 1000,
             drain_max_us: counters.drain_max_ns.load(Relaxed) / 1000,
             drain_expiries: counters.drain_expiries.load(Relaxed),
-            table_fallbacks: counters.table_fallbacks.load(Relaxed),
         }
     }
     pub fn hv_stats(&self) -> [u64; cache::HV_STATS_LEN] {
@@ -512,7 +483,8 @@ impl Backing {
     /// a device/VM lock needed by those service threads. The owner must keep the VM busy while a
     /// window is pending (the ordinary all-halted rule must not end it), and join before VM teardown.
     /// Return means the copies are published and residents may resume. Each resident invalidates
-    /// affected code and translation currency before guest access; this call does not await that work.
+    /// affected code before guest access; this call does not await that work. As on hardware, a write to a page
+    /// table leaves the translations made from it until the guest invalidates them.
     pub fn copy_guest(
         &self,
         machine: &Machine,
@@ -538,9 +510,8 @@ impl Backing {
         })
     }
 
-    /// Admits a serialized `IoWindow`, copies `transfers` through the prevalidated transfer path, updates
-    /// `IoWindow::tables_written` if any written page was walked as a page table, and guarantees
-    /// `Backing::host_flush()` runs on every exit path after RAM mutation before releasing the window.
+    /// Admits a serialized `IoWindow`, copies `transfers` through the prevalidated transfer path, and
+    /// guarantees `Backing::host_flush()` runs on every exit path after RAM mutation before releasing the window.
     pub fn host_flush_window(
         &self,
         machine: &Machine,
@@ -616,18 +587,8 @@ impl Backing {
         self.window_with_flush(&spans, deadline, Some(permit), flush, kick)
     }
 
-    /// One window over resolved, nonempty `spans`. `permit` is granted after admission; `None`
-    /// means the caller already holds a granted permit (a windowless batch's fallback).
-    fn window(
-        &self,
-        spans: &[Span],
-        deadline: Instant,
-        permit: Option<&CopyPermit>,
-        kick: impl FnMut(usize, bool) -> Result<bool>,
-    ) -> Result<()> {
-        self.window_with_flush(spans, deadline, permit, false, kick)
-    }
-
+    /// One window over resolved `spans`. `permit` is granted after admission; `None` means the caller already holds a
+    /// granted permit (a windowless batch's fallback). `flush`: [`Backing::host_flush`] before the release.
     fn window_with_flush(
         &self,
         spans: &[Span],
@@ -669,11 +630,7 @@ impl Backing {
         let mut gen_rolled = false;
         if spans.iter().any(|span| span.write) {
             counters.writes.fetch_add(1, Relaxed);
-            let (tables, rolled) = self.invalidate_written_with(spans, epoch, !flush);
-            if tables {
-                counters.table_writes.fetch_add(1, Relaxed);
-            }
-            gen_rolled = rolled;
+            gen_rolled = !flush && self.invalidate_written(spans);
         }
         flush_guard.armed = flush || gen_rolled;
         // SAFETY: the complete installed-RAM ranges were checked in `resolve`; all residents have
@@ -708,9 +665,8 @@ impl Backing {
     /// body (payload, status, used elements, metadata reads); `transfers[publish..]` is the
     /// publication (the used index, then reads of the available ring and any metadata refresh),
     /// copied only after every vCPU posted a code invalidation for a written page has drained it,
-    /// is halted, or has ended. Read-only batches touch no marks. A write overlapping a
-    /// page-table mark sends the whole batch through a window instead; a drain that outlasts
-    /// [`DRAIN_DEADLINE`] sends the publication through one. The permit is granted before any
+    /// is halted, or has ended. Read-only batches touch no marks. A drain that
+    /// outlasts [`DRAIN_DEADLINE`] sends the publication through a window. The permit is granted before any
     /// write, so a reset either cancels the batch before its first effect or waits for this
     /// call, as for a granted window. Takes no epoch lock, except in a fallback window. Callers
     /// must hold no device/VM lock the vCPUs' service threads need. An error after the grant
@@ -772,11 +728,6 @@ impl Backing {
         let spans = resolve(&self.ram, transfers)?;
         let counters = &self.io_counts;
         let pages = written_pages(&spans);
-        if pages.iter().any(|&page| table_page(&self.memory, page)) {
-            // A page-table shadow is not tracked for guest stores: pause everyone, as before.
-            counters.table_fallbacks.fetch_add(1, Relaxed);
-            return self.window(&spans, deadline, Some(permit), |v, a| kick(v, as_window(a)));
-        }
         if !permit.grant() {
             return Err("I/O copy canceled".into());
         }
@@ -812,7 +763,7 @@ impl Backing {
                 return if publication.is_empty() {
                     Ok(())
                 } else {
-                    self.window(publication, deadline, None, |v, a| kick(v, as_window(a)))
+                    self.window_with_flush(publication, deadline, None, false, |v, a| kick(v, as_window(a)))
                 };
             }
         }
@@ -1010,16 +961,9 @@ impl Backing {
         }
     }
 
-    /// Post code invalidations for every page a write span touches and, if any of them is marked
-    /// as walked as a page table, publish `epoch` as `tables_written` and clear those marks.
-    /// Returns whether it did. All residents are quiescent, so table marks cannot grow until
-    /// release. Clearing is safe: `tables_written` makes every resident drop all its shadows and
-    /// fetch currency before its next guest access (a halted one on withdrawal), so nothing
-    /// derived from the old bytes survives, and a later walk of the page marks it again before
-    /// reading it. A page the guest recycled from a page table into an I/O buffer then costs one
-    /// window, not one per write.
-    fn invalidate_written_with(&self, spans: &[Span], epoch: u64, post_pages: bool) -> (bool, bool) {
-        let mut tables = false;
+    /// Posts code invalidations for every page a write span touches. True when a page's generation wrapped: the
+    /// window then ends with a flush.
+    fn invalidate_written(&self, spans: &[Span]) -> bool {
         let mut rolled = false;
         let store = (self.store_offset, self.store);
         for span in spans.iter().filter(|span| span.write) {
@@ -1028,18 +972,10 @@ impl Backing {
             let first = span.gpa >> 12;
             let last = (span.gpa + span.len as u64 - 1) >> 12;
             for page in first..=last {
-                let (marks, bit) = table_bit(&self.memory, page);
-                if marks.load(SeqCst) & bit != 0 {
-                    word(&self.memory, offset_of!(IoWindow, tables_written)).store(epoch, SeqCst);
-                    marks.fetch_and(!bit, SeqCst);
-                    tables = true;
-                }
-                if post_pages && invalidate_page(&self.memory, store, page as usize, self.n) {
-                    rolled = true;
-                }
+                rolled |= invalidate_page(&self.memory, store, page as usize, self.n);
             }
         }
-        (tables, rolled)
+        rolled
     }
 }
 
@@ -1120,7 +1056,6 @@ pub(crate) mod tests {
         for v in 0..2 {
             quiescent(&b.memory, v).store(1, SeqCst);
         }
-        global_u64(&b.memory, cache::TABLE_PAGES).store(1, SeqCst);
         let mut checked = 0;
         b.copy_with_permit(
             BUDGET,
@@ -1157,7 +1092,6 @@ pub(crate) mod tests {
         );
         assert_eq!(bytes, [7]);
         assert_eq!(load(&b, offset_of!(IoWindow, released)), 2);
-        assert_eq!(load(&b, offset_of!(IoWindow, tables_written)), 1);
         for v in 0..2 {
             assert_eq!(acknowledged(&b.memory, v).load(SeqCst), 0);
         }
@@ -1358,10 +1292,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn table_write_epoch_requires_overlap_and_clears_the_marks_it_flushes() {
+    fn window_counts_reach_the_perf_line() {
         let b = backing(2);
-        let table_marks = global_u64(&b.memory, cache::TABLE_PAGES);
-        let table_epoch = word(&b.memory, offset_of!(IoWindow, tables_written));
         b.copy_with(
             BUDGET,
             &mut [Transfer::Write {
@@ -1371,79 +1303,8 @@ pub(crate) mod tests {
             |v| acknowledge(&b, v),
         )
         .unwrap();
-        assert_eq!(table_epoch.load(SeqCst), 0);
-        // The last participant publishes its mark only while entering the first table-write window.
-        b.copy_with(
-            BUDGET,
-            &mut [Transfer::Write {
-                gpa: 4095,
-                bytes: &[2, 3],
-            }],
-            |v| {
-                if v == 1 {
-                    table_marks.fetch_or(2, SeqCst);
-                }
-                acknowledge(&b, v)
-            },
-        )
-        .unwrap();
-        assert_eq!(table_epoch.load(SeqCst), 2);
-        assert_eq!(table_marks.load(SeqCst), 0, "the flushed page's mark goes");
-        // The page now holds data (a recycled page table): writing it again is ordinary.
-        b.copy_with(
-            BUDGET,
-            &mut [Transfer::Write {
-                gpa: 4096,
-                bytes: &[4],
-            }],
-            |v| acknowledge(&b, v),
-        )
-        .unwrap();
-        assert_eq!(table_epoch.load(SeqCst), 2);
-        // A later walk marks it again (the resident publishes before reading).
-        table_marks.fetch_or(2, SeqCst);
-        let mut snapshot = [0];
-        b.copy_with(
-            BUDGET,
-            &mut [Transfer::Read {
-                gpa: 4096,
-                bytes: &mut snapshot,
-            }],
-            |v| acknowledge(&b, v),
-        )
-        .unwrap();
-        assert_eq!(table_epoch.load(SeqCst), 2);
-        b.copy_with(
-            BUDGET,
-            &mut [Transfer::Write {
-                gpa: 4096,
-                bytes: &[0],
-            }],
-            |v| acknowledge(&b, v),
-        )
-        .unwrap();
-        assert_eq!(table_epoch.load(SeqCst), 5);
-        assert_eq!(table_marks.load(SeqCst), 0);
-        b.copy_with(
-            BUDGET,
-            &mut [Transfer::Write {
-                gpa: 0,
-                bytes: &[0],
-            }],
-            |v| acknowledge(&b, v),
-        )
-        .unwrap();
-        assert_eq!(
-            table_epoch.load(SeqCst),
-            5,
-            "ordinary write must not advance table epoch"
-        );
         let counts = b.io_window_counts();
-        assert_eq!(
-            (counts.granted, counts.writes, counts.table_writes),
-            (6, 5, 2),
-            "only page-table overlaps count"
-        );
+        assert_eq!((counts.granted, counts.writes), (1, 1));
         assert!(
             counts.admit_us <= counts.window_us,
             "admission is part of the window"
@@ -1453,7 +1314,6 @@ pub(crate) mod tests {
         for key in [
             "windows",
             "write_windows",
-            "table_windows",
             "window_us",
             "admit_us",
             "lock_wait_us",
@@ -1466,7 +1326,6 @@ pub(crate) mod tests {
     fn canceled_grant_preserves_code_marks_and_pending_records() {
         let b = backing(1);
         global_u64(&b.memory, cache::CODE_PAGES).store(1, SeqCst);
-        global_u64(&b.memory, cache::TABLE_PAGES).store(1, SeqCst);
         let permit = CopyPermit::new();
         let mut ops = [Transfer::Write {
             gpa: 0,
@@ -1483,7 +1342,6 @@ pub(crate) mod tests {
         assert_eq!(global_u64(&b.memory, cache::CODE_PAGES).load(SeqCst), 1);
         assert_eq!(record_word(&b.memory, 0, None).load(SeqCst), 0);
         assert_eq!(b.io_window_counts().writes, 0);
-        assert_eq!(load(&b, offset_of!(IoWindow, tables_written)), 0);
     }
 
     #[test]
@@ -2121,72 +1979,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn page_table_mark_sends_the_whole_batch_through_a_window() {
-        let b = backing(2);
-        global_u64(&b.memory, cache::TABLE_PAGES).store(0b10, SeqCst);
-        code_mark(&b, 0).store(1, SeqCst);
-        let mut avail = [0; 4];
-        b.windowless(
-            BUDGET,
-            DRAIN,
-            &mut completion(&[3], &mut avail),
-            1,
-            &CopyPermit::new(),
-            |v, _| acknowledge(&b, v),
-            |_| panic!("no windowless point"),
-        )
-        .unwrap();
-        assert_eq!(
-            (read(&b, 0x10, 1), read(&b, 0x1002, 2)),
-            (vec![3], vec![5, 0])
-        );
-        let counts = b.io_window_counts();
-        assert_eq!(
-            (
-                counts.table_fallbacks,
-                counts.windowless,
-                counts.granted,
-                counts.table_writes
-            ),
-            (1, 0, 1, 1)
-        );
-        assert_eq!(load(&b, offset_of!(IoWindow, tables_written)), 1);
-        assert_eq!(code_mark(&b, 0).load(SeqCst), 0);
-        // The window flushed every translation from the page, so its mark went with them: the
-        // next batch into the same buffer (a recycled page table) is windowless (io-collapse,
-        // November 11: one window per write cut fio's sequential reads to a quarter).
-        assert_eq!(global_u64(&b.memory, cache::TABLE_PAGES).load(SeqCst), 0);
-        b.windowless(
-            BUDGET,
-            DRAIN,
-            &mut completion(&[4], &mut avail),
-            1,
-            &CopyPermit::new(),
-            |v, _| acknowledge(&b, v),
-            |_| {},
-        )
-        .unwrap();
-        // (vCPU 0 never drains the first window's post here, so the publication's drain expires
-        // into a window: one that writes no marked page.)
-        let counts = b.io_window_counts();
-        assert_eq!(
-            (
-                counts.table_fallbacks,
-                counts.windowless,
-                counts.table_writes,
-                counts.drain_expiries,
-                counts.granted
-            ),
-            (1, 1, 1, 1, 2)
-        );
-        assert_eq!(load(&b, offset_of!(IoWindow, tables_written)), 1);
-    }
-
-    #[test]
     fn reads_only_batch_leaves_marks_and_kicks_alone() {
         let b = backing(2);
         code_mark(&b, 0).store(3, SeqCst);
-        global_u64(&b.memory, cache::TABLE_PAGES).store(1, SeqCst);
         let mut bytes = [0; 32];
         let mut reads = [Transfer::Read {
             gpa: 0,
@@ -2204,10 +1999,7 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(code_mark(&b, 0).load(SeqCst), 3);
         let counts = b.io_window_counts();
-        assert_eq!(
-            (counts.windowless, counts.table_fallbacks, counts.granted),
-            (1, 0, 0)
-        );
+        assert_eq!((counts.windowless, counts.granted), (1, 0));
     }
 
     #[test]
@@ -2328,7 +2120,6 @@ pub(crate) mod tests {
             "drain_us",
             "drain_max_us",
             "drain_expiries",
-            "table_fallbacks",
         ] {
             assert!(line[key].is_u64(), "{key} in the perf line");
         }
@@ -2363,7 +2154,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn host_flush_window_updates_tables_written_and_flushes_before_release() {
+    fn host_flush_window_flushes_before_release() {
         let ram_bytes = 4 * 4096;
         let mut b = backing_with(2, ram_bytes);
         // `host_flush_window_with` advances the store's `Header::request`/`released` without posting `Record[v].FLUSH`.
@@ -2384,8 +2175,6 @@ pub(crate) mod tests {
         header.away = [1; cache::MAX_VCPUS];
         mem2.write_record(header_off, header);
 
-        let (marks, bit) = table_bit(&b.memory, 3);
-        marks.fetch_or(bit, SeqCst);
         let mut ops2 = [Transfer::Write { gpa: 0x3000, bytes: &[0xcc] }];
         b.host_flush_window_with(BUDGET, &mut ops2, |v| {
             let epoch = load(&b, offset_of!(IoWindow, request));
@@ -2396,7 +2185,6 @@ pub(crate) mod tests {
         let (req, rel, _, _) = b.store_barrier_snapshot();
         assert_eq!((req, rel), (1, 1));
         assert_eq!(load(&b, offset_of!(IoWindow, released)), 1);
-        assert_eq!(load(&b, offset_of!(IoWindow, tables_written)), 1);
         for v in 0..2 {
             assert_eq!(record_word(&b.memory, v, None).load(SeqCst) & cache::FLUSH, 0);
         }
