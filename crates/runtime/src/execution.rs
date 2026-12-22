@@ -1342,6 +1342,8 @@ fn sys_fast_kind(i: &System) -> bool {
             | system::SYSRET
             | system::SYSENTER
             | system::RDMSR
+            | system::WRMSR
+            | system::INVLPG
             | system::INT
             | system::IRET
             | system::JMP_FAR
@@ -2308,9 +2310,41 @@ unsafe fn sys_commit(
             system::SYSCALL => sce && s.cpu.code_mode() == Some(CodeMode::Bits64),
             system::SYSRET => sce && s.cpu.cpl == 0 && (i.size != 8 || paging::canonical(s.cpu.gpr[1])),
             system::SYSENTER => msr_get(const { cpu::msr(cpu::MSR_SYSENTER_CS).unwrap() }) & 0xfffc != 0,
-            // Only x2APIC ISR reads. ECX is live on each visit. The resident transaction
-            // still checks x2APIC mode (#GP if disabled) and synchronizes lazy EOI.
-            system::RDMSR => s.cpu.cpl == 0 && matches!(s.cpu.gpr[1] as u32, 0x810..=0x817),
+            // Resident-only MSR reads/writes and INVLPG (ECX is live on each visit; the resident
+            // transaction still performs full architectural validation and delivers #GP if needed).
+            system::RDMSR => {
+                s.cpu.cpl == 0
+                    && matches!(
+                        s.cpu.gpr[1] as u32,
+                        0x802
+                            | 0x808
+                            | 0x810..=0x817
+                            | cpu::MSR_FS_BASE
+                            | cpu::MSR_GS_BASE
+                            | cpu::MSR_KERNEL_GS_BASE
+                            | cpu::MSR_HV_VP_INDEX
+                            | cpu::MSR_HV_TIME_REF_COUNT
+                            | cpu::MSR_HV_TPR
+                    )
+            }
+            system::WRMSR => {
+                s.cpu.cpl == 0
+                    && matches!(
+                        s.cpu.gpr[1] as u32,
+                        0x808
+                            | 0x80b
+                            | 0x830
+                            | 0x838
+                            | cpu::MSR_FS_BASE
+                            | cpu::MSR_GS_BASE
+                            | cpu::MSR_KERNEL_GS_BASE
+                            | cpu::MSR_HV_EOI
+                            | cpu::MSR_HV_ICR
+                            | cpu::MSR_HV_TPR
+                            | cpu::MSR_HV_STIMER0_CONFIG..=cpu::MSR_HV_STIMER3_COUNT
+                    )
+            }
+            system::INVLPG => s.cpu.cpl == 0,
             system::INT | system::IRET => true,
             // (U7, [`sys_fast_kind`]: the far transfers make their own checks and deliver their own faults, as IRET.)
             system::JMP_FAR | system::CALL_FAR | system::RET_FAR => true,
