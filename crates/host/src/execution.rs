@@ -3035,7 +3035,7 @@ pub fn check_links(area: Area) -> Result<(u64, u64)> {
                 && head < (cache::DISPATCH + cache::DISPATCH_BYTES) as u64
                 && (head - cache::DISPATCH as u64) % cache::DISPATCH_SLOT_BYTES as u64 == 0
                 && store_slot_context(area, slot) == Some(t.context)
-                && !store_gens_live(area, t)
+                && (!store_gens_live(area, t) || t.state & cache::BLOCK_GUARD_CHECKED != 0)
         };
         if (w0 != want[0] && !forwarded) || (1..want.len()).any(|k| word(at + 4 * k as u64) != want[k] && !checked(k)) {
             return Err(format!("the guard stub of the block at {:#x} is not its record's", t.rip));
@@ -15917,9 +15917,19 @@ mod tests {
             };
             let want = t.guard_stub(0)[miss];
             assert_eq!(check_links(area), Ok((0, 0)), "pic {pic}: the stub as made");
-            // Live (page 1 still at generation 1): the miss word must be `b GUARD_MISS`.
+            // Live (page 1 still at generation 1) without BLOCK_GUARD_CHECKED: the miss word must be `b GUARD_MISS`.
             mem.write_record(store_off + 4 * miss, b(miss, 1));
-            assert!(check_links(area).is_err(), "pic {pic}: a live stub made checked");
+            assert!(check_links(area).is_err(), "pic {pic}: a live stub made checked without BLOCK_GUARD_CHECKED");
+            // Live with BLOCK_GUARD_CHECKED (redirected after a repeated wrong-frame direct-link miss): own slot passes,
+            // another context's slot still fails.
+            let mut t_checked = t;
+            t_checked.state |= cache::BLOCK_GUARD_CHECKED;
+            mem.write_record(store_off + store.records_at() as usize + rec_off as usize, t_checked);
+            assert_eq!(check_links(area), Ok((0, 0)), "pic {pic}: a live checked stub to its context's slot");
+            mem.write_record(store_off + 4 * miss, b(miss, 2));
+            assert!(check_links(area).is_err(), "pic {pic}: live checked stub to another context's slot");
+            mem.write_record(store_off + store.records_at() as usize + rec_off as usize, t);
+            mem.write_record(store_off + 4 * miss, b(miss, 1));
             // Dead by generation: its own context's slot passes; another context's, an unbound slot, the dispatcher's own
             // slot 0 or another word of the stub fail.
             mem.write_record(gen1, 2u32);

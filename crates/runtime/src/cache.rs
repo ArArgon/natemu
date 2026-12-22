@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
 use natemu_abi::code_object::{Header, RegionStop, Reloc, Site};
 pub use crate::cache_s1::{MappedPage, PublishOutcome, state_acquire};
 pub use natemu_abi::execution::cache::{
-    BLOCK_DEAD, BLOCK_READY, BLOCK_UNSHAREABLE, Block, CODE_VA, DEAD, DISPATCH,
+    BLOCK_DEAD, BLOCK_GUARD_CHECKED, BLOCK_READY, BLOCK_UNSHAREABLE, Block, CODE_VA, DEAD, DISPATCH,
     DISPATCH_MISS, FLUSH, GUARDED, GUARDED_GLOBAL, GUARD_LEAD, HV_TLB, INSTANCE, LEAF_DIRTY, MAX_VCPUS, PAGES,
     PIC, PIC_LEAD, PIC_TEST_AND, PIC_TEST_BODY, PIC_TEST_FORGE, PIC_TEST_FORGE_HALF,
     PIC_TEST_FORGE_NONCANONICAL, PIC_TEST_STR, PIC_TEST_SVC, REGION, RELOCATABLE, REUSE_CHECK,
@@ -1581,11 +1581,14 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
     let low = low_cr3();
     let (direct, direct_pic) = {
         let b = block_by_id(id);
+        let code_blk = code_of(b);
         let f = b.flags;
+        let checked = state_acquire(code_blk) & BLOCK_GUARD_CHECKED != 0;
         let non_global_user = f & GUARDED_GLOBAL == 0 && user(b.context);
+        let body_ok = checked || (low && non_global_user);
         (
-            low && f & GUARDED != 0 && f & (PIC | TRANSLATION | INSTANCE) == 0 && non_global_user,
-            low && f & (GUARDED | PIC) == GUARDED | PIC && non_global_user,
+            body_ok && f & GUARDED != 0 && f & (PIC | TRANSLATION | INSTANCE) == 0,
+            body_ok && f & (GUARDED | PIC) == GUARDED | PIC,
         )
     };
     let (context, flags, span_first, span_last, source_gpa, entry, guard_va) = {
@@ -3918,6 +3921,68 @@ fn forward(stub: u64, live: &Block) {
 fn check_stub(dead: &Block, stub: u64) {
     let k = vm_slot(dead.context);
     if crate::cache_s1::check_stub_in(dead, stub, k, word, patch) {
+        control().unified.guard_checked += 1;
+    }
+}
+/// Whether this vCPU's L1 table for `context` already holds a live entry for `rip` naming a
+/// different block than `id` (proving a guard-stub miss on `id` arrived via a direct link
+/// rather than a stale `DL1` slot).
+pub fn l1_holds_other(context: u64, rip: u64, id: u32) -> bool {
+    let c = control();
+    let Some(t) = (0..area::L1_TABLES).find(|&t| c.l1_contexts[t] == context) else {
+        return false;
+    };
+    let (w0, w1) = area::l1_slots_of(rip);
+    for w in [w0, w1] {
+        if unsafe { dl1(t, w).read() }[0] == rip {
+            let owner_id = unsafe { l1_owner(t, w).read() } & area::L1_ID_MASK;
+            if owner_id != 0 && owner_id != id {
+                return true;
+            }
+        }
+    }
+    false
+}
+/// Redirects a live guard stub's miss branch (`b GUARD_MISS`) to its context's dispatcher slot
+/// when a direct guarded link hits a wrong physical frame (`gpa0 != b.source_gpa[0]`) or
+/// incompatible walk (`!guard_walk_compatible`).
+///
+/// Loop-freedom (R4 ordering): sets `BLOCK_GUARD_CHECKED` on `code_of(b)` (`SeqCst`) so no future
+/// `fill_l1` inserts a stub entry into `DL1`, then reads `CODE_PAGES[b.source_gpa[0]]`, posts that
+/// page to any peer that marked it and drains local `L1`/`CTLB` entries of it, and only then
+/// patches `b GUARD_MISS` -> `b dispatch_slot`. Matching callers still pass the guard in EL0 with
+/// zero overhead; mismatched callers fall through in EL0 to `DL1` instead of trapping on every pass.
+pub fn check_live_stub(b: &Block) {
+    if b.flags & (GUARDED | TAIL_FLAG) != GUARDED {
+        return;
+    }
+    if b.flags & PIC == 0 && b.flags & (TRANSLATION | INSTANCE) != 0 {
+        return;
+    }
+    let code_blk = code_of(b);
+    if state_acquire(code_blk) & (BLOCK_READY | BLOCK_DEAD | BLOCK_GUARD_CHECKED) != BLOCK_READY {
+        return;
+    }
+    let k = vm_slot(b.context);
+    if k == 0 {
+        return;
+    }
+    let stub = u64::from(code_blk.code).wrapping_sub(u64::from(code_blk.guard_lead()));
+    let state_atom = unsafe { AtomicU32::from_ptr(&raw mut (*block_ptr_by_id(id_of(code_blk))).state) };
+    if state_atom.fetch_or(BLOCK_GUARD_CHECKED, SeqCst) & BLOCK_GUARD_CHECKED != 0 {
+        return;
+    }
+    let gpa0 = b.source_gpa[0];
+    if gpa0 != u64::MAX {
+        if let Some((m, shift)) = code_page(gpa0) {
+            let m_peers = peers(m.load(SeqCst), shift) & !own();
+            if m_peers != 0 {
+                post(m_peers, gpa0);
+            }
+        }
+        invalidate(gpa0);
+    }
+    if crate::cache_s1::check_stub_in(code_blk, stub, k, word, patch) {
         control().unified.guard_checked += 1;
     }
 }

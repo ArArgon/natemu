@@ -3395,6 +3395,11 @@ pub mod cache {
     pub const BLOCK_UNREADY: u32 = 0;
     pub const BLOCK_READY: u32 = 1 << 0;
     pub const BLOCK_DEAD: u32 = 1 << 1;
+    /// Live guard stub whose miss branch (`b GUARD_MISS`) has been redirected to its context's
+    /// dispatcher slot after observing a wrong-frame or incompatible-walk miss on a still-live
+    /// block. `fill_l1` never inserts a guard-stub entry for a block with this bit set (it fills
+    /// a listed body entry instead) so `dispatch_slot -> stub -> dispatch_slot` cannot loop.
+    pub const BLOCK_GUARD_CHECKED: u32 = 1 << 2;
     pub const BLOCK_UNSHAREABLE: u32 = 1 << 2;
     /// `Block::flags`: invalidated (a source page was written): out of L1 and L2, no link into or out of it, never run
     /// again; its space is reclaimed at the next flush.

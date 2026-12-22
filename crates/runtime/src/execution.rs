@@ -2805,6 +2805,9 @@ unsafe fn guard_miss_fast(
         return false;
     };
     if gpa0 != b.source_gpa[0] {
+        if cache::l1_holds_other(context, rip, cache::id_of(b)) {
+            cache::check_live_stub(b);
+        }
         crate::perf::leave(p);
         return true;
     }
@@ -2836,6 +2839,11 @@ unsafe fn guard_miss_fast(
         crate::perf::leave(p);
         return true;
     }
+    let walk_compat =
+        crate::cache_s1::guard_walk_compatible(b.flags, cache::user(b.context), w & cache::WALK_GLOBAL != 0);
+    if !walk_compat {
+        cache::check_live_stub(b);
+    }
     let target_id = cache::id_of(b);
     if admit(s, target_id, rip, missed_gen, false) != cache::Admit::Yes {
         crate::perf::leave(p);
@@ -2847,7 +2855,7 @@ unsafe fn guard_miss_fast(
     }
     crate::perf::leave(p);
     cache::control().fast_taken += 1;
-    if !crate::cache_s1::guard_walk_compatible(b.flags, cache::user(b.context), w & cache::WALK_GLOBAL != 0) {
+    if !walk_compat {
         // Guard stub cannot be satisfied under this walk (e.g. supervisor `PTE.G` flipped 0 -> 1); overwrite any
         // unlisted guard-stub `DL1` entry with a body entry (`L1_GLOBAL` / `L1_LISTED`) so subsequent `DL1` calls
         // stop guard-missing.
