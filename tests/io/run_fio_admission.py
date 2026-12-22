@@ -140,7 +140,9 @@ def manifest_matches(actual, expected, *, exact_keys=True):
                 return False
             if k == 'mode':
                 act_m, exp_m = int(v, 8), int(exp[k], 8)
-                if act_m not in (exp_m, exp_m & ~0o222):
+                # Allow testkit read-only cache sealing (0o222 stripped) and macOS/BSD stripping
+                # setuid/setgid (0o6000) when cloning into a foreign-group directory such as /tmp.
+                if act_m & ~exp_m != 0 or (exp_m & ~act_m) & ~0o6222 != 0:
                     return False
             elif exp[k] != v:
                 return False
