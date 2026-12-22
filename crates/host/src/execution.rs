@@ -1132,7 +1132,14 @@ fn prepare_at_alias_with_answer_mb(
         if v > 0 {
             memory.replicate_resident_text(base, image_end);
         }
-        let mut spans = resident_text(base);
+        let mut spans = vec![
+            Span::global_text(0, resident::BOOT_END, 0),
+            Span::global_text(
+                resident::TEXT_OFFSET,
+                resident::TEXT_END - resident::TEXT_OFFSET,
+                resident::TEXT_OFFSET,
+            ),
+        ];
         let own = |offset, bytes| Span::data(offset, bytes, base + offset);
         spans.extend([
             own(SHARED_OFFSET, 4096),
@@ -1145,7 +1152,7 @@ fn prepare_at_alias_with_answer_mb(
             ),
             own((EXCEPTION_STACK_TOP - PRIVATE) as usize - 0x1_4000, 0x1_4000),
             own(exec::STAGING_OFFSET, exec::STAGING_BYTES),
-            Span::data(
+            Span::global_data(
                 (exec::GUEST_RAM_VA - PRIVATE) as usize,
                 ram_bytes.min(exec::LOW_RAM_END as usize),
                 ram_offset,
@@ -1160,14 +1167,14 @@ fn prepare_at_alias_with_answer_mb(
                 cache::LOOKUP_BYTES,
                 base + cache::LOOKUP_OFFSET,
             ),
-            Span::data(
+            Span::global_data(
                 (cache::GLOBAL_VA - PRIVATE) as usize,
                 cache::GLOBAL_BYTES,
                 cache::GLOBAL_OFFSET,
             ),
         ]);
         if pool {
-            spans.push(Span::read_only(
+            spans.push(Span::global_read_only(
                 (cache::POOL_VA - PRIVATE) as usize,
                 pool_bytes,
                 pool_offset,
@@ -1178,14 +1185,14 @@ fn prepare_at_alias_with_answer_mb(
             // reached the alias would halt it rather than change the image. Their bytes below the image are no guest
             // memory (unassigned, as on a PC).
             let base = (exec::FIRMWARE_END - firmware) as usize & !(cache::BLOCK - 1);
-            spans.push(Span::read_only(
+            spans.push(Span::global_read_only(
                 (exec::GUEST_RAM_VA - PRIVATE) as usize + base,
                 exec::FIRMWARE_END as usize - base,
                 ram_offset + base,
             ));
         }
         if ram_bytes as u64 > exec::LOW_RAM_END {
-            spans.push(Span::data(
+            spans.push(Span::global_data(
                 (exec::GUEST_RAM_VA - PRIVATE + exec::HIGH_RAM_START) as usize,
                 ram_bytes - exec::LOW_RAM_END as usize,
                 ram_offset + exec::HIGH_RAM_START as usize,
@@ -13831,9 +13838,10 @@ mod tests {
                     assert_eq!(l1, crate::IPA + (base + table) as u64 + 3, "{va:#x}: a table of the vCPU's own block");
                     word(table + ((va % GIB) / cache::BLOCK as u64 * 8) as usize)
                 };
-                let target = |va: u64, rights: (u64, u64)| {
+                let target = |va: u64, rights: (u64, u64), global: bool| {
                     let d = descriptor(va);
-                    assert_eq!((d & 3, d >> 10 & 3), (1, 3), "{va:#x}: a block, accessed, not global");
+                    let expected = if global { 1 } else { 3 };
+                    assert_eq!((d & 3, d >> 10 & 3), (1, expected), "{va:#x}: a block, accessed, global={global}");
                     assert_eq!((d >> 53 & 3, d >> 6 & 3), rights, "{va:#x}: its rights");
                     (d & 0x0000_ffff_ffe0_0000) as usize - crate::IPA as usize
                 };
@@ -13843,18 +13851,18 @@ mod tests {
                     if end {
                         assert_eq!((descriptor(st::CODE_VA + at), descriptor(st::CODE_WRITE_VA + at)), (0, 0), "{at:#x}: past the row");
                     } else if x < cache::REGION_HEAD {
-                        assert_eq!(target(st::CODE_VA + at, code), base + cache::CODE_OFFSET + x as usize, "{at:#x}: the vCPU's own head");
+                        assert_eq!(target(st::CODE_VA + at, code, false), base + cache::CODE_OFFSET + x as usize, "{at:#x}: the vCPU's own head");
                         assert_eq!(descriptor(st::CODE_WRITE_VA + at), 0, "{at:#x}: no head in the writable alias");
                     } else {
                         let t = store + st::backing(at) as usize;
-                        assert_eq!((target(st::CODE_VA + at, code), target(st::CODE_WRITE_VA + at, data)), (t, t), "{at:#x}: the store's code");
+                        assert_eq!((target(st::CODE_VA + at, code, true), target(st::CODE_WRITE_VA + at, data, true)), (t, t), "{at:#x}: the store's code");
                         assert!(t + cache::BLOCK <= store + l.records_at() as usize);
                     }
                 }
                 for (va, span, at, max) in [(st::RECORDS_VA, l.records_span(), l.records_at(), st::RECORDS_MAX), (st::LOOKUP_VA, l.lookup_span(), l.lookup_at(), st::LOOKUP_MAX)] {
                     for o in (0..max).step_by(cache::BLOCK) {
                         if o < span {
-                            assert_eq!(target(va + o, data), store + (at + o) as usize, "{:#x}", va + o);
+                            assert_eq!(target(va + o, data, true), store + (at + o) as usize, "{:#x}", va + o);
                         } else {
                             assert_eq!(descriptor(va + o), 0, "{:#x}: past the span", va + o);
                         }

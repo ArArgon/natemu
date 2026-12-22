@@ -215,14 +215,26 @@ pub(crate) struct Span {
     pub bytes: usize,
     pub target: usize,
     pub rights: Rights,
+    pub global: bool,
 }
 impl Span {
+    #[cfg(test)]
     pub(crate) const fn text(offset: usize, bytes: usize, target: usize) -> Self {
         Self {
             offset,
             bytes,
             target,
             rights: Rights::Text,
+            global: false,
+        }
+    }
+    pub(crate) const fn global_text(offset: usize, bytes: usize, target: usize) -> Self {
+        Self {
+            offset,
+            bytes,
+            target,
+            rights: Rights::Text,
+            global: true,
         }
     }
     #[cfg(test)]
@@ -232,6 +244,7 @@ impl Span {
             bytes,
             target,
             rights: Rights::Code,
+            global: false,
         }
     }
     pub(crate) const fn data(offset: usize, bytes: usize, target: usize) -> Self {
@@ -240,22 +253,48 @@ impl Span {
             bytes,
             target,
             rights: Rights::Data,
+            global: false,
         }
     }
+    pub(crate) const fn global_data(offset: usize, bytes: usize, target: usize) -> Self {
+        Self {
+            offset,
+            bytes,
+            target,
+            rights: Rights::Data,
+            global: true,
+        }
+    }
+    #[cfg(test)]
     pub(crate) const fn read_only(offset: usize, bytes: usize, target: usize) -> Self {
         Self {
             offset,
             bytes,
             target,
             rights: Rights::ReadOnly,
+            global: false,
+        }
+    }
+    pub(crate) const fn global_read_only(offset: usize, bytes: usize, target: usize) -> Self {
+        Self {
+            offset,
+            bytes,
+            target,
+            rights: Rights::ReadOnly,
+            global: true,
         }
     }
 }
 /// Private descriptors are not global: every owner maps the same private addresses to its own backing, so its
 /// entries carry its ASID.
 const PAGE: u64 = 3 | 1 << 10 | 1 << 11 | 3 << 8;
+/// A VM-wide identical 4 KiB page descriptor (Arm global: `nG = 0`): identical VA, IPA and permissions across every
+/// vCPU and privilege class, so it survives per-vCPU `TLBI ASIDE1` invalidations.
+const PAGE_GLOBAL: u64 = 3 | 1 << 10 | 3 << 8;
 /// A 2 MiB block descriptor at level 2.
 const BLOCK: u64 = 1 | 1 << 10 | 1 << 11 | 3 << 8;
+/// A VM-wide identical 2 MiB block descriptor (Arm global: `nG = 0`).
+const BLOCK_GLOBAL: u64 = 1 | 1 << 10 | 3 << 8;
 const PRIVATE_LEAF: usize = 0x14000;
 /// Level-2 table of `PRIVATE..PRIVATE + 1 GiB`; its first entry links `PRIVATE_LEAF`.
 pub(crate) const PRIVATE_L2: usize = 0x13000;
@@ -343,21 +382,23 @@ pub(crate) fn map_private(memory: &Memory, window: usize, spans: &[Span]) {
         if span.offset >= BLOCK_BYTES {
             assert!((span.offset | span.bytes | span.target) % BLOCK_BYTES == 0);
             assert!(span.offset + span.bytes <= natemu_abi::execution::PRIVATE_BYTES as usize);
+            let desc = if span.global { BLOCK_GLOBAL } else { BLOCK };
             for block in (0..span.bytes).step_by(BLOCK_BYTES) {
                 let at = span.offset + block;
                 memory.word(
                     window + private_l2(at >> 30) + (at % (1 << 30)) / BLOCK_BYTES * 8,
-                    (IPA + (span.target + block) as u64) | BLOCK | protection,
+                    (IPA + (span.target + block) as u64) | desc | protection,
                 );
             }
             continue;
         }
         assert!(span.offset % 4096 == 0 && span.target % 4096 == 0);
         assert!(span.offset + span.bytes <= BLOCK_BYTES);
+        let desc = if span.global { PAGE_GLOBAL } else { PAGE };
         for page in (0..span.bytes).step_by(4096) {
             memory.word(
                 window + PRIVATE_LEAF + (span.offset + page) / 4096 * 8,
-                (IPA + (span.target + page) as u64) | PAGE | protection,
+                (IPA + (span.target + page) as u64) | desc | protection,
             );
         }
     }
@@ -389,29 +430,30 @@ pub(crate) fn map_store(memory: &Memory, window: usize, store: usize, layout: na
     use natemu_abi::execution::cache::{self, store as st};
     const GIB: u64 = 1 << 30;
     assert!(layout.valid());
-    let put = |va: u64, target: usize, rights: Rights| {
+    let put = |va: u64, target: usize, rights: Rights, global: bool| {
         assert!((st::CODE_VA..st::END_VA).contains(&va) && va % cache::BLOCK as u64 == 0 && target % cache::BLOCK == 0);
         let table = window + st::table(va);
         // (Linked at every block: the writable alias's first block of a GiB is a head alias, not mapped.)
         memory.word(window + 0x12000 + 8 * (1 + ((va - PRIVATE) / GIB) as usize), IPA + table as u64 + 3);
-        memory.word(table + ((va % GIB) / cache::BLOCK as u64 * 8) as usize, (IPA + target as u64) | BLOCK | rights.protection());
+        let desc = if global { BLOCK_GLOBAL } else { BLOCK };
+        memory.word(table + ((va % GIB) / cache::BLOCK as u64 * 8) as usize, (IPA + target as u64) | desc | rights.protection());
     };
     for (write, va, rights) in [(false, st::CODE_VA, Rights::Code), (true, st::CODE_WRITE_VA, Rights::Data)] {
         for at in (0..layout.code_end()).step_by(cache::BLOCK) {
             if st::in_region(at) < cache::REGION_HEAD {
                 if !write {
-                    put(va + at, window + cache::code_at(st::in_region(at)), rights);
+                    put(va + at, window + cache::code_at(st::in_region(at)), rights, false);
                 }
             } else {
-                put(va + at, store + st::backing(at) as usize, rights);
+                put(va + at, store + st::backing(at) as usize, rights, true);
             }
         }
     }
     for at in (0..layout.records_span()).step_by(cache::BLOCK) {
-        put(st::RECORDS_VA + at, store + (layout.records_at() + at) as usize, Rights::Data);
+        put(st::RECORDS_VA + at, store + (layout.records_at() + at) as usize, Rights::Data, true);
     }
     for at in (0..layout.lookup_span()).step_by(cache::BLOCK) {
-        put(st::LOOKUP_VA + at, store + (layout.lookup_at() + at) as usize, Rights::Data);
+        put(st::LOOKUP_VA + at, store + (layout.lookup_at() + at) as usize, Rights::Data, true);
     }
 }
 
@@ -473,6 +515,7 @@ pub(crate) fn mapped_spans(plan: &crate::vm::MappingPlan) -> Vec<Span> {
 }
 
 /// The resident's boot and extended text in window `window`.
+#[cfg(test)]
 pub(crate) fn resident_text(window: usize) -> Vec<Span> {
     let text = |offset, end| Span::text(offset, end - offset, window + offset);
     vec![
@@ -932,5 +975,46 @@ pub(crate) mod tests {
             space.map(0x7f80_0000_0000, IPA + shadow::OWN_END as u64, true),
             Err(shadow::Error::Capacity)
         );
+    }
+
+    #[test]
+    fn vm_wide_mappings_are_global_and_per_vcpu_mappings_stay_non_global() {
+        let mib = 1 << 20;
+        let gib = 1 << 30;
+        let memory = Memory::with_size(4 * RAM_SIZE).unwrap();
+        let shared_text = [
+            Span::global_text(0, resident::BOOT_END, 0),
+            Span::global_text(
+                resident::TEXT_OFFSET,
+                resident::TEXT_END - resident::TEXT_OFFSET,
+                resident::TEXT_OFFSET,
+            ),
+        ];
+        private_space(&memory, 0, &shared_text, true);
+        map_private(
+            &memory,
+            0,
+            &[
+                Span::data(gib, 2 * mib, 0),
+                Span::global_data(gib + 2 * mib, 2 * mib, 0),
+                Span::global_read_only(gib + 4 * mib, 2 * mib, 0),
+                Span::global_text(gib + 6 * mib, 2 * mib, 0),
+            ],
+        );
+        let word = |offset: usize| u64::from_le_bytes(memory.read::<8>(offset));
+        let ng = |d: u64| (d >> 11) & 1;
+        // Resident boot + text (shared backing 0) are global (nG=0), while per-vCPU window pages stay nG=1.
+        assert_eq!(ng(word(PRIVATE_LEAF)), 0, "boot page is global");
+        assert_eq!(
+            ng(word(PRIVATE_LEAF + (resident::TEXT_OFFSET / 4096) * 8)),
+            0,
+            "resident text page is global"
+        );
+        assert_eq!(ng(word(PRIVATE_LEAF + (shadow::STATE_OFFSET / 4096) * 8)), 1, "per-vCPU shadow state stays non-global");
+        // Private vs global spans in the second GiB.
+        assert_eq!(ng(word(private_l2(1))), 1, "Span::data stays non-global");
+        assert_eq!(ng(word(private_l2(1) + 8)), 0, "Span::global_data is global");
+        assert_eq!(ng(word(private_l2(1) + 16)), 0, "Span::global_read_only is global");
+        assert_eq!(ng(word(private_l2(1) + 24)), 0, "Span::global_text is global");
     }
 }
