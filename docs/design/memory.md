@@ -89,8 +89,8 @@ without PCID moves the epoch, so a new process revalidates each block it touches
   modes are for tests). Reason: the same page was walked nine to eleven times per epoch, once per block.
 - **#PF and INVLPG touch only current blocks.** Delivering a #PF or an INVLPG finds blocks on the page through the
   frame's chains and cuts those that are current; a block that is not current cannot run without a fetch walk, which
-  checks it again. Exactness rests on two invariants: no L1 entry and no active link names a non-current block, and every
-  live current block is on each of its chains (a placement files it, a revalidation relists it). The chains are now the
+  checks it again. Exactness rests on two invariants: no L1 entry into a block's body and no
+  active link names a non-current block (an entry into a guard stub may: the stub checks), and every live current block is on each of its chains (a placement files it, a revalidation relists it). The chains are now the
   unified store's frame and linear chains; `LIN_GLOBAL` heads tag `Control::global_epoch` (low 32 bits, cleared on
   32-bit wrap across global flushes), and `clear_l1`/`gtlb_clear` walk private EL1-only 128-byte dirty-group bitmaps in
   `Control` (`l1_dirty_any`, `l1_dirty`, `gtlb_dirty`) instead of zeroing whole L1/GTLB tables; the original per-block

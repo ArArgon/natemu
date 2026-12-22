@@ -1005,7 +1005,7 @@ pub fn reset() {
     };
     // Block IDs start again: every L1 table is emptied (`now` keeps its context; the others hold none).
     for t in 0..area::L1_TABLES {
-        clear_l1(t);
+        clear_l1(t, false);
     }
     clear_touched_page_l1_heads();
     {
@@ -1169,60 +1169,69 @@ fn empty_l1(t: usize, i: usize) {
     unsafe { l1_owner(t, i).write(l1_owner(t, i).read() & area::L1_META_FLAGS) };
     unsafe { dl1(t, i).write([area::DL1_EMPTY, exec_code_va() + area::DISPATCH_MISS as u64]) };
 }
-/// Empties every entry of L1 table `t` and its list using the table's private dirty-group bitmap.
-fn clear_l1(t: usize) {
+/// Empties L1 table `t` and its list, visiting the groups its private dirty-group bitmap names. `keep_stubs` ([`tlb`]'s
+/// full flush): the entries that enter guard stubs stay, as over a CR3 load. They are the ones neither listed nor global
+/// ([`fill_l1`]); one that took a listed slot goes. The table must then stay bound to its context.
+fn clear_l1(t: usize, keep_stubs: bool) {
     let miss_va = exec_code_va() + area::DISPATCH_MISS as u64;
-    let clear_table = {
-        let c = control();
-        c.l1_listed[t] = 0;
-        let bit = 1u64 << t;
-        let dirty = c.l1_dirty_any & bit != 0;
-        if dirty {
-            c.l1_dirty_any &= !bit;
-        }
-        dirty
-    };
-    if clear_table {
+    let bit = 1u64 << t;
+    control().l1_listed[t] = 0;
+    if control().l1_dirty_any & bit != 0 {
+        let mut any = 0;
         for w in 0..area::L1_DIRTY_WORDS {
-            let mut bits = {
-                let c = control();
-                let bits = c.l1_dirty[t][w];
-                if bits != 0 {
-                    c.l1_dirty[t][w] = 0;
-                }
-                bits
-            };
+            let dirty = control().l1_dirty[t][w];
+            let (mut bits, mut kept) = (dirty, 0u64);
             while bits != 0 {
                 let b = bits.trailing_zeros() as usize;
                 bits &= bits - 1;
                 let base = ((w << 6) | b) << area::L1_DIRTY_SHIFT;
-                unsafe { ptr::write_bytes(l1_owner(t, base), 0, area::L1_DIRTY_GROUP) };
-                if t == area::SEGMENT_TABLE && base == 0 {
-                    for i in 0..area::L1_DIRTY_GROUP {
-                        if !area::segment_slot(t, i) {
-                            unsafe { dl1(t, i).write([area::DL1_EMPTY, miss_va]) };
-                        }
+                for i in base..base + area::L1_DIRTY_GROUP {
+                    if area::segment_slot(t, i) {
+                        continue;
                     }
-                } else {
-                    for i in base..base + area::L1_DIRTY_GROUP {
-                        unsafe { dl1(t, i).write([area::DL1_EMPTY, miss_va]) };
+                    let o = unsafe { l1_owner(t, i).read() };
+                    if keep_stubs && o & area::L1_ID_MASK != 0 && o & (area::L1_LISTED | area::L1_GLOBAL) == 0 {
+                        kept |= 1 << b;
+                        continue;
                     }
+                    unsafe { l1_owner(t, i).write(0) };
+                    unsafe { dl1(t, i).write([area::DL1_EMPTY, miss_va]) };
                 }
             }
+            if dirty != kept {
+                control().l1_dirty[t][w] = kept;
+            }
+            any |= kept;
+        }
+        if any == 0 {
+            control().l1_dirty_any &= !bit;
         }
     }
+    // What is left is in dirty groups, every dirty group has some, and each enters its block's guard stub (away, the
+    // record ids may name reused records: [`tlb`]).
     #[cfg(feature = "link-check")]
     {
-        if control().l1_dirty[t] != [0; area::L1_DIRTY_WORDS] {
-            crate::execution::halt_native([line!() as u64, t as u64, 0], natemu_abi::execution::stop::LINK_CHECK);
-        }
-        for i in 0..area::L1_ENTRIES {
-            if area::segment_slot(t, i) {
-                continue;
-            }
-            if unsafe { l1_owner(t, i).read() } != 0 || unsafe { dl1(t, i).read() } != [area::DL1_EMPTY, miss_va] {
+        let mut live = [0u64; area::L1_DIRTY_WORDS];
+        for i in (0..area::L1_ENTRIES).filter(|&i| !area::segment_slot(t, i)) {
+            let o = unsafe { l1_owner(t, i).read() };
+            let entry @ [_, target] = unsafe { dl1(t, i).read() };
+            let good = if o == 0 {
+                entry == [area::DL1_EMPTY, miss_va]
+            } else {
+                let g = i >> area::L1_DIRTY_SHIFT;
+                live[g >> 6] |= 1 << (g & 63);
+                keep_stubs
+                    && (is_away() || {
+                        let b = block_by_id(o & area::L1_ID_MASK);
+                        b.flags & GUARDED != 0 && target == block_guard_entry(code_of(b))
+                    })
+            };
+            if !good {
                 crate::execution::halt_native([line!() as u64, t as u64, i as u64], natemu_abi::execution::stop::LINK_CHECK);
             }
+        }
+        if control().l1_dirty[t] != live {
+            crate::execution::halt_native([line!() as u64, t as u64, 0], natemu_abi::execution::stop::LINK_CHECK);
         }
     }
 }
@@ -1445,7 +1454,7 @@ pub fn select_l1(context: u64) {
             if evict_slot != 0 {
                 write_slot(evict_slot, None);
             }
-            clear_l1(evict_table);
+            clear_l1(evict_table, false);
             {
                 let c = control();
                 c.l1_contexts[evict_table] = context;
@@ -1698,7 +1707,7 @@ pub fn fill_l1(rip: u64, id: u32, walked: u32) {
                 && !compact_l1_arena(need)
             {
                 for tbl in 0..area::L1_TABLES {
-                    clear_l1(tbl);
+                    clear_l1(tbl, false);
                 }
                 l1_filter_clear_all();
                 crate::study::clear_all_evicts();
@@ -2105,8 +2114,9 @@ pub fn target_frame_peek(
 /// S3: TLB flush of this vCPU (`global`: global entries too). `tlb(false)` clears non-global `L1_PAGES`/`l1_regions`,
 /// clears `CTLB`, and empties every listed L1 entry (the non-global body entries filled since the last one; U7: global
 /// entries are not listed and stay, as do the unlisted entries into guard stubs);
-/// `tlb(true)` clears all L1 tables (preserving `segment_slot` tags and `slot_contexts`), both `L1_PAGES` and `L1_GLOBAL_PAGES`,
-/// `CTLB`, and `study` CR3 eviction history.
+/// `tlb(true)` empties every L1 entry that enters a body, both `L1_PAGES` and `L1_GLOBAL_PAGES`, `CTLB`, `GTLB` and `study`
+/// CR3 eviction history. The entries into guard stubs stay with their tables' contexts and dispatcher slots: a stub, like
+/// the direct links into it, runs its block only on a code-TLB entry, which a walk after the flush makes.
 pub fn tlb(global: bool) {
     // `link-check` audits follow this vCPU's record IDs into the store. While away (an `io_checkpoint` of a parked or
     // waiting vCPU, before its barrier catch-up) a reclamation may have reused them for other blocks: the private state
@@ -2138,21 +2148,8 @@ pub fn tlb(global: bool) {
     if global {
         // (U6: the global-page code TLB lives as this vCPU's global L1 entries do: a CR3 load leaves both.)
         gtlb_clear();
-        let now = control().l1_table as usize;
         for t in 0..area::L1_TABLES {
-            clear_l1(t);
-        }
-        for t in (0..area::L1_TABLES).filter(|&t| t != now) {
-            let slot = {
-                let c = control();
-                (c.l1_contexts[t], c.l1_used[t]) = (area::NO_CONTEXT, 0);
-                let slot = c.l1_slots[t] as usize;
-                c.l1_slots[t] = 0;
-                slot
-            };
-            if slot != 0 {
-                write_slot(slot, None);
-            }
+            clear_l1(t, true);
         }
         l1_filter_clear_all();
         if (old_global >> 32) != (new_global >> 32) {
@@ -5140,7 +5137,7 @@ fn enter_low_cr3() {
     let contexts = control().l1_contexts;
     for t in 0..area::L1_TABLES {
         if contexts[t] != area::NO_CONTEXT && user(contexts[t]) {
-            clear_l1(t);
+            clear_l1(t, false);
         }
     }
 }

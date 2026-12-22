@@ -113,8 +113,11 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
   scans all other live L1 tables (`l1_contexts[o] != NO_CONTEXT && l1_slots[o] == 0`, such as tables retained across
   `cache::reset()`) and binds any peer-owned VM slot via `find_slot`, keeping `select_l1`'s O(1) `c.slots_full == 0`
   fast-path guard intact. A CR3 load empties
-  the non-global entries (`cache::tlb`); global ones stay. A global flush clears L1 and GTLB through private EL1-only
-  128-byte dirty-group bitmaps (`Control::l1_dirty_any`, `l1_dirty`, `gtlb_dirty`) and tags `LIN_GLOBAL` chains with
+  the non-global entries (`cache::tlb`); global ones stay. A global flush empties the GTLB and
+  every L1 entry that enters a body, through private EL1-only 128-byte dirty-group bitmaps (`Control::l1_dirty_any`,
+  `l1_dirty`, `gtlb_dirty`). Neither flush empties the L1 entries that enter guard stubs: a stub, like a direct link into
+  it, enters its block only on a code-TLB entry, and those were just cleared, so the next pass walks the page. Every
+  table therefore keeps its context and dispatcher slot. A global flush also tags `LIN_GLOBAL` chains with
   `global_epoch`.
 - **The miss.** `miss_fast` (`crates/runtime/src/execution.rs`) serves a dispatcher miss from the gate's frame using the
   per-slot `page_record` (`page_record::answer_or_walk`, walking in-place via `fetch_walk_and_record` on a record miss

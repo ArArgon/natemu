@@ -789,6 +789,15 @@ needs = { cores = 2 }
 argv = ["tests/system/run_u4.py", "--case", "global-dirty", "--cpus", "1", "--blocks", "0", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 1 }
 
+# A full flush keeps the L1 entries that enter guard stubs; `-mutated` is the negative control: no vCPU flushes.
+[suite.cases."u4-flush-stubs"]
+argv = ["tests/system/run_u4.py", "--case", "flush-stubs", "--cpus", "1", "2", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 2, perf = true }
+
+[suite.cases."u4-flush-stubs-mutated"]
+argv = ["tests/system/run_u4.py", "--case", "flush-stubs", "--cpus", "1", "--mutate", "--expect-fail", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+needs = { cores = 1, perf = true }
+
 [suite.cases."u4-frame-sys"]
 argv = ["tests/system/run_u4.py", "--case", "frame-sys", "--cpus", "1", "--blocks", "0", "--strict-counters", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 needs = { cores = 1, perf = true }
