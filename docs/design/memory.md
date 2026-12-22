@@ -160,7 +160,9 @@ in the history; what follows is the code).
   without `INVLPG` latch `MIXED`. At a CR3 load into an existing slot, `validate_slot` issues `dsb ish`, checks paging
   controls (including `IA32_PAT` and `mtrr_gen`), and walks recorded `USED` entries top-down (`L4` through `L1` with
   `dmb ishld` between levels), folding additional `A/D` bits set and rejecting cleared `A/D`, `MIXED`, or modified
-  entries (`pcid-nonpcid-roots*` in `tests/system`).
+  entries (`pcid-nonpcid-roots*` in `tests/system`). It compares four
+  entries at a time and looks at a group's entries one by one only when one differs. It reads them through the
+  guest-RAM alias without a range check: every recorded address was read from guest RAM by a walk.
 
 ## Mapped device memory
 

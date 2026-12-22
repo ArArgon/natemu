@@ -89,7 +89,7 @@ pub enum ValidateResult {
     MissControls,
     MissUnretainable,
     MissMixed,
-    /// Mismatch (or A/D cleared, or unreadable GPA) at level `0 = L1 ..= 3 = L4`.
+    /// Mismatch (or A/D cleared) at level `0 = L1 ..= 3 = L4`.
     MissLevel(u8),
 }
 
@@ -398,7 +398,7 @@ impl SlotRecord {
     pub fn validate(
         &mut self,
         current: SlotControls,
-        mut read: impl FnMut(u64) -> Option<u64>,
+        read: impl Fn(u64) -> u64,
         mut between_levels: impl FnMut(),
     ) -> ValidateResult {
         if self.state != STATE_ACTIVE {
@@ -407,45 +407,51 @@ impl SlotRecord {
         if self.controls != current {
             return ValidateResult::MissControls;
         }
-        let validate_slice = |entries: &mut [Entry], level: u8, read: &mut dyn FnMut(u64) -> Option<u64>| -> ValidateResult {
-            for e in entries.iter_mut() {
-                if !e.used() {
+        // Nonzero unless the entry is in use, not mixed and unchanged.
+        let differs = |e: &Entry| (read(e.gpa) ^ e.val) | ((e.meta & (FLAG_USED | FLAG_MIXED)) ^ FLAG_USED);
+        // A Windows process has about a thousand entries, nearly always all unchanged: four are compared at a time, and
+        // only a group with a difference is looked at entry by entry.
+        let validate_slice = |entries: &mut [Entry], level: u8| -> ValidateResult {
+            for group in entries.chunks_mut(4) {
+                if group.iter().fold(0, |d, e| d | differs(e)) == 0 {
                     continue;
                 }
-                if e.mixed() {
-                    return ValidateResult::MissMixed;
-                }
-                let Some(mem) = read(e.gpa) else {
-                    return ValidateResult::MissLevel(level);
-                };
-                if mem == e.val {
-                    continue;
-                }
-                if ad_only_set(e.val, mem) {
+                for e in group {
+                    if !e.used() {
+                        continue;
+                    }
+                    if e.mixed() {
+                        return ValidateResult::MissMixed;
+                    }
+                    let mem = read(e.gpa);
+                    if mem == e.val {
+                        continue;
+                    }
+                    if !ad_only_set(e.val, mem) {
+                        return ValidateResult::MissLevel(level);
+                    }
                     e.val = mem;
-                    continue;
                 }
-                return ValidateResult::MissLevel(level);
             }
             ValidateResult::Valid
         };
 
-        let r4 = validate_slice(&mut self.l4[..self.l4_len as usize], 3, &mut read);
+        let r4 = validate_slice(&mut self.l4[..self.l4_len as usize], 3);
         if r4 != ValidateResult::Valid {
             return r4;
         }
         between_levels();
-        let r3 = validate_slice(&mut self.l3[..self.l3_len as usize], 2, &mut read);
+        let r3 = validate_slice(&mut self.l3[..self.l3_len as usize], 2);
         if r3 != ValidateResult::Valid {
             return r3;
         }
         between_levels();
-        let r2 = validate_slice(&mut self.l2[..self.l2_len as usize], 1, &mut read);
+        let r2 = validate_slice(&mut self.l2[..self.l2_len as usize], 1);
         if r2 != ValidateResult::Valid {
             return r2;
         }
         between_levels();
-        validate_slice(&mut self.l1[..self.l1_len as usize], 0, &mut read)
+        validate_slice(&mut self.l1[..self.l1_len as usize], 0)
     }
 }
 
@@ -503,7 +509,7 @@ impl RootCache {
         &mut self,
         slot: usize,
         current: SlotControls,
-        read: impl FnMut(u64) -> Option<u64>,
+        read: impl Fn(u64) -> u64,
         between_levels: impl FnMut(),
     ) -> ValidateResult {
         match self.slots.get_mut(slot) {
@@ -557,14 +563,14 @@ mod tests {
         c.record_walk(0, &steps, 0x0); // va == 0 test too!
 
         let mut barriers = 0usize;
-        let res = c.validate(0, ctrl(0x1000), |g| mem.get(&g).copied(), || barriers += 1);
+        let res = c.validate(0, ctrl(0x1000), |g| mem.get(&g).copied().unwrap_or(0), || barriers += 1);
         assert_eq!(res, ValidateResult::Valid);
         assert_eq!(barriers, 3);
 
         // Peer sets Dirty bit while away: Valid and updates stored value.
         mem.insert(0x4000, 0x10_0005 | 0x60);
         assert_eq!(
-            c.validate(0, ctrl(0x1000), |g| mem.get(&g).copied(), || {}),
+            c.validate(0, ctrl(0x1000), |g| mem.get(&g).copied().unwrap_or(0), || {}),
             ValidateResult::Valid
         );
         assert_eq!(c.slots[0].l1[0].val, 0x10_0005 | 0x60);
@@ -572,9 +578,41 @@ mod tests {
         // Peer clears Dirty bit: MissLevel(0) (L1).
         mem.insert(0x4000, 0x10_0005 | 0x20);
         assert_eq!(
-            c.validate(0, ctrl(0x1000), |g| mem.get(&g).copied(), || {}),
+            c.validate(0, ctrl(0x1000), |g| mem.get(&g).copied().unwrap_or(0), || {}),
             ValidateResult::MissLevel(0)
         );
+    }
+
+    /// The entries are compared four at a time: a change at any place of a group, in a full or a short one, beside an entry
+    /// no longer in use or not, is found, and accessed/dirty bits set meanwhile are taken over.
+    #[test]
+    fn every_place_of_a_group_is_compared() {
+        for len in 1..=9u64 {
+            for at in 0..len {
+                for unused in [None, Some((at + 1) % len)] {
+                    let mut c = make_cache();
+                    c.init_slot(0, ctrl(0x1000));
+                    let mut mem = BTreeMap::new();
+                    for i in 0..len {
+                        mem.insert(0x5000 + i * 8, (0x10_0000 + (i << 12)) | 0x27);
+                        c.record_leaf_l1(0, 0x5000 + i * 8, mem[&(0x5000 + i * 8)], i << 12);
+                    }
+                    let unused = unused.filter(|&u| u != at);
+                    if let Some(u) = unused {
+                        c.invalidate_va(0, u << 12, true);
+                        mem.insert(0x5000 + u * 8, 0);
+                    }
+                    let check = |c: &mut RootCache, mem: &BTreeMap<u64, u64>| c.validate(0, ctrl(0x1000), |g| mem[&g], || {});
+                    assert_eq!(check(&mut c, &mem), ValidateResult::Valid);
+                    let gpa = 0x5000 + at * 8;
+                    mem.insert(gpa, mem[&gpa] | 0x40);
+                    assert_eq!(check(&mut c, &mem), ValidateResult::Valid);
+                    assert_eq!(c.slots[0].l1[at as usize].val, mem[&gpa]);
+                    mem.insert(gpa, mem[&gpa] ^ 0x1000);
+                    assert_eq!(check(&mut c, &mem), ValidateResult::MissLevel(0), "{at} of {len}, unused {unused:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -591,12 +629,12 @@ mod tests {
         mem.insert(0x3010, 0x4027);
         mem.insert(0x4018, 0x90_0027);
         assert_eq!(
-            c.validate(1, ctrl(0x1000), |g| mem.get(&g).copied(), || {}),
+            c.validate(1, ctrl(0x1000), |g| mem.get(&g).copied().unwrap_or(0), || {}),
             ValidateResult::MissLevel(0)
         );
         mem.insert(0x4018, 0x20_0027);
         assert_eq!(
-            c.validate(1, ctrl(0x1000), |g| mem.get(&g).copied(), || {}),
+            c.validate(1, ctrl(0x1000), |g| mem.get(&g).copied().unwrap_or(0), || {}),
             ValidateResult::Valid
         );
 
@@ -604,7 +642,7 @@ mod tests {
         c.record_walk(1, &steps_for(0x30_0027), 0x3000);
         c.record_walk(1, &steps_for(0x20_0027), 0x3000);
         assert_eq!(
-            c.validate(1, ctrl(0x1000), |g| mem.get(&g).copied(), || {}),
+            c.validate(1, ctrl(0x1000), |g| mem.get(&g).copied().unwrap_or(0), || {}),
             ValidateResult::MissMixed
         );
 
@@ -613,7 +651,7 @@ mod tests {
         c.record_walk(1, &steps_for(0x30_0027), 0x3000);
         mem.insert(0x4018, 0x30_0027);
         assert_eq!(
-            c.validate(1, ctrl(0x1000), |g| mem.get(&g).copied(), || {}),
+            c.validate(1, ctrl(0x1000), |g| mem.get(&g).copied().unwrap_or(0), || {}),
             ValidateResult::Valid
         );
     }
@@ -631,7 +669,7 @@ mod tests {
         c.record_walk(0, &[(0x1000, 0x2027), (0x2000, 0x3027), (0x3008, 0x60_00a7)], 0x20_0000);
         let mem = BTreeMap::from([(0x1000, 0x2027), (0x2000, 0x3027), (0x3008, 0x60_00a7)]);
         assert_eq!(
-            c.validate(0, ctrl(0x1000), |g| mem.get(&g).copied(), || {}),
+            c.validate(0, ctrl(0x1000), |g| mem.get(&g).copied().unwrap_or(0), || {}),
             ValidateResult::MissMixed
         );
 
@@ -639,7 +677,7 @@ mod tests {
         c.invalidate_va(0, 0x20_1000, true);
         c.record_walk(0, &[(0x1000, 0x2027), (0x2000, 0x3027), (0x3008, 0x60_00a7)], 0x20_2000);
         assert_eq!(
-            c.validate(0, ctrl(0x1000), |g| mem.get(&g).copied(), || {}),
+            c.validate(0, ctrl(0x1000), |g| mem.get(&g).copied().unwrap_or(0), || {}),
             ValidateResult::Valid
         );
 
@@ -654,7 +692,7 @@ mod tests {
             (0x5000, 0x80_0027),
         ]);
         assert_eq!(
-            c.validate(0, ctrl(0x1000), |g| mem2.get(&g).copied(), || {}),
+            c.validate(0, ctrl(0x1000), |g| mem2.get(&g).copied().unwrap_or(0), || {}),
             ValidateResult::MissLevel(0)
         );
     }
@@ -673,13 +711,13 @@ mod tests {
         );
         let mut mem = BTreeMap::from([(0x1000 + 493 * 8, pml4_self), (0x1000, 0x9003)]);
         assert_eq!(
-            c.validate(2, ctrl(0x1000), |g| mem.get(&g).copied(), || {}),
+            c.validate(2, ctrl(0x1000), |g| mem.get(&g).copied().unwrap_or(0), || {}),
             ValidateResult::Valid
         );
         // Edit the PML4 entry -> L4 validates and catches it immediately.
         mem.insert(0x1000 + 493 * 8, 0x2000 | 0x23);
         assert_eq!(
-            c.validate(2, ctrl(0x1000), |g| mem.get(&g).copied(), || {}),
+            c.validate(2, ctrl(0x1000), |g| mem.get(&g).copied().unwrap_or(0), || {}),
             ValidateResult::MissLevel(3)
         );
         mem.insert(0x1000 + 493 * 8, pml4_self);
@@ -688,7 +726,7 @@ mod tests {
         let mut pat_changed = ctrl(0x1000);
         pat_changed.pat ^= 1;
         assert_eq!(
-            c.validate(2, pat_changed, |g| mem.get(&g).copied(), || {}),
+            c.validate(2, pat_changed, |g| mem.get(&g).copied().unwrap_or(0), || {}),
             ValidateResult::MissControls
         );
 
@@ -704,7 +742,7 @@ mod tests {
         }
         assert!(!c.is_retainable(3));
         assert_eq!(
-            c.validate(3, ctrl(0x2000), |g| map3.get(&g).copied(), || {}),
+            c.validate(3, ctrl(0x2000), |g| map3.get(&g).copied().unwrap_or(0), || {}),
             ValidateResult::MissUnretainable
         );
         let _ = vec![0u8; 1];

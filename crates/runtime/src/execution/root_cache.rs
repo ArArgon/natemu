@@ -5,6 +5,7 @@
 //! validated top-down against guest RAM after a full barrier (`dsb ish`).
 
 use super::*;
+use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use natemu_abi::root_cache::{RootCache, SlotControls, ValidateResult};
 
 #[inline(always)]
@@ -91,7 +92,12 @@ pub(super) fn validate_slot(s: &State, slot: usize) -> bool {
     let res = table().validate(
         slot,
         slot_controls(s),
-        |gpa| guest_ram().load64(gpa),
+        |gpa| {
+            debug_assert!(guest_ram().load64(gpa).is_some());
+            // SAFETY: a walk read every recorded address from guest RAM ([`GuestRam::load64`]: aligned, in bounds), which
+            // the alias maps at one offset for the VM's life. Peers write these entries: a single-copy-atomic load.
+            unsafe { AtomicU64::from_ptr((GUEST_RAM_VA + gpa) as *mut u64) }.load(Relaxed)
+        },
         || unsafe { asm!("dmb ishld", options(nostack, preserves_flags)) },
     );
     let idx = match res {
