@@ -2177,7 +2177,7 @@ pub fn tlb(global: bool) {
             let c = control();
             c.cr3_loads += 1;
             let disabled = low_cr3_disabled(c);
-            c.low_cr3.on_cr3_load(cntvct_now, c.cr3_loads, disabled, true)
+            c.low_cr3.on_cr3_load(cntvct_now, c.cr3_loads, disabled, false)
         };
         if entered {
             enter_low_cr3();
@@ -5150,6 +5150,12 @@ fn cntvct_now() -> u64 {
     let t: u64;
     unsafe { asm!("mrs {t}, cntvct_el0", t = out(reg) t, options(nomem, nostack, preserves_flags)) };
     t
+}
+pub fn low_cr3_now() -> u64 {
+    cntvct_now()
+}
+pub fn low_cr3_paused(elapsed: u64) {
+    control().low_cr3.pause(elapsed);
 }
 fn low_cr3_disabled(c: &Control) -> bool {
     c.low_cr3_off == 1 || c.guards_off != 0 || c.pic_test != 0

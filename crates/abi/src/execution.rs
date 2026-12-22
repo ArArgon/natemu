@@ -2740,6 +2740,13 @@ pub mod cache {
             }
             false
         }
+        /// Shifts the active-time window forward by `elapsed` halted ticks so time spent parked in `HLT`
+        /// does not decay the CR3-load rate and falsely trigger `enter_low_cr3` upon wakeup.
+        pub fn pause(&mut self, elapsed: u64) {
+            if self.initialized != 0 {
+                self.win_start = self.win_start.saturating_add(elapsed);
+            }
+        }
         /// Records one CR3 load (`total_cr3_loads` already includes it), updates `active`, and returns whether
         /// `active` transitioned `0 -> 1`. Skips timer read (`now`) when `disabled` is true.
         pub fn on_cr3_load(
@@ -9609,6 +9616,24 @@ mod tests {
             true,
         ));
         assert_eq!(burst.active, 0);
+
+        // Pause shifts win_start across HLT sleep so idle gaps do not falsely enter low_cr3 on wakeup.
+        let mut idle = cache::LowCr3 { cntfrq_el0: HZ, ..Default::default() };
+        for i in 0..cache::LOW_CR3_WARMUP {
+            assert!(!idle.on_cr3_load(|| 1_000 + i * 100, i + 1, false, false));
+        }
+        let before_sleep = 1_000 + cache::LOW_CR3_WARMUP * 100;
+        let sleep = 10 * W;
+        idle.pause(sleep);
+        assert_eq!(
+            idle.evaluate(|| before_sleep + sleep, cache::LOW_CR3_WARMUP, false, true),
+            (false, false)
+        );
+        // Active execution without CR3 loads still enters low_cr3 after 2*W past wakeup.
+        assert_eq!(
+            idle.evaluate(|| before_sleep + sleep + 2 * W, cache::LOW_CR3_WARMUP, false, true),
+            (true, true)
+        );
 
         // Uninitialized frequency disables safely.
         let mut zero_hz = cache::LowCr3::default();

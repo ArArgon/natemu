@@ -331,6 +331,7 @@ pub(super) fn park(s: &mut State) {
     // The re-armable mailbox ([`Wake`]): halted with IF = 0 in translated code, an AP also watches it.
     let watch = wake().mailbox != 0 && s.cpu.rflags & IF == 0 && s.cpu.interpreted_mode().is_none();
     let prev = cache::barrier_leave_wait(s);
+    let low_cr3_t0 = cache::low_cr3_now();
     loop {
         doorbells(s);
         // Drain the wake before checking its work: the opposite order can consume an I/O
@@ -403,6 +404,7 @@ pub(super) fn park(s: &mut State) {
         s.halt_poll = lapic::poll_next(s, s.halt_poll, caught, lapic::now().saturating_sub(since));
     }
     halted.store(0, SeqCst);
+    cache::low_cr3_paused(cache::low_cr3_now().saturating_sub(low_cr3_t0));
     cache::barrier_return_wait(s, prev);
     crate::perf::leave(p);
 }
