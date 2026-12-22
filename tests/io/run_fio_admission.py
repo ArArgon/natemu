@@ -127,6 +127,34 @@ def tree_manifest(root):
     return result
 
 
+def manifest_matches(actual, expected):
+    """Compare tree manifests while allowing testkit's read-only cache sealing (0o222 stripped)."""
+    if set(actual) != set(expected):
+        return False
+    for name, act in actual.items():
+        exp = expected[name]
+        if set(act) != set(exp):
+            return False
+        for k, v in exp.items():
+            if k == 'mode':
+                act_m, exp_m = int(act[k], 8), int(v, 8)
+                if act_m not in (exp_m, exp_m & ~0o222):
+                    return False
+            elif act[k] != v:
+                return False
+    return True
+
+
+def restore_manifest_modes(root, expected):
+    """Restore pinned file modes after cloning a read-only sealed cache tree."""
+    for rel, entry in sorted(expected.items()):
+        p = root / rel
+        if not p.is_symlink():
+            want_mode = stat.S_IMODE(int(entry['mode'], 8))
+            if stat.S_IMODE(p.lstat().st_mode) != want_mode:
+                p.chmod(want_mode)
+
+
 def verify_inputs(args):
     prep, old = args.fio_prep, args.block_inputs
     pin = json.loads((old / 'inputs.json').read_text())
@@ -134,10 +162,7 @@ def verify_inputs(args):
         if digest(old / name) != sha: raise ValueError(f'block input changed: {name}')
     if digest(old / 'linux') != block.KERNEL_SHA: raise ValueError('kernel pin')
     actual = tree_manifest(old / 'rootfs')
-    if set(actual) != set(pin['rootfs']): raise ValueError('block root tree changed')
-    for name, entry in actual.items():
-        for k, value in entry.items():
-            if pin['rootfs'][name][k] != value: raise ValueError(f'block root changed: {name}')
+    if not manifest_matches(actual, pin['rootfs']): raise ValueError('block root tree changed')
     for line in (prep / 'preparation-files.sha256').read_text().splitlines():
         sha, name = line.split('  ', 1)
         rel = PurePosixPath(name)
@@ -196,6 +221,7 @@ def prepare(args):
     args.out.mkdir(parents=True, exist_ok=False)
     root = args.out / 'rootfs'
     clone(args.block_inputs / 'rootfs', root)
+    restore_manifest_modes(root, pin['rootfs'])
     shutil.copytree(args.fio_prep / 'rootfs', root, symlinks=True, dirs_exist_ok=True)
     if digest(root / 'bin/busybox') != pin['rootfs']['bin/busybox']['sha256']: raise ValueError('BusyBox overwritten')
     (root / 'sbin/init').write_text(INIT); (root / 'sbin/init').chmod(0o755)

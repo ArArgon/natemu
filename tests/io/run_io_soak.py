@@ -218,7 +218,8 @@ def prepare(args):
     pin = json.loads((args.matrix_inputs / 'inputs.json').read_text())
     for name, sha in pin['outputs'].items():
         if digest(args.matrix_inputs / name) != sha: raise ValueError('matrix input changed: ' + name)
-    if admission.tree_manifest(args.matrix_inputs / 'rootfs') != pin['rootfs']: raise ValueError('matrix root tree changed')
+    if not admission.manifest_matches(admission.tree_manifest(args.matrix_inputs / 'rootfs'), pin['rootfs']):
+        raise ValueError('matrix root tree changed')
     stress = stress_pin(args)
     b = args.stress.read_bytes()
     if b[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<H', b, 18)[0] != 62: raise ValueError('not x86_64 ELF')
@@ -226,6 +227,7 @@ def prepare(args):
     if any(struct.unpack_from('<I', b, ph + i * size)[0] in (2, 3) for i in range(count)): raise ValueError('not fully static stress binary')
     args.out.mkdir(parents=True, exist_ok=False); root = args.out / 'rootfs'
     clone(args.matrix_inputs / 'rootfs', root)
+    admission.restore_manifest_modes(root, pin['rootfs'])
     shutil.rmtree(root / 'fio/profiles'); (root / 'fio/profiles').mkdir()
     clone(args.stress, root / 'usr/bin/stress-ng'); (root / 'usr/bin/stress-ng').chmod(0o755)
     (root / 'sbin/init').write_text(INIT)
