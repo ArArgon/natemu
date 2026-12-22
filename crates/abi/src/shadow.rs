@@ -188,15 +188,16 @@ const _: () = assert!(1 + ASID_RETAIN_MAX_VCPUS * (ASID_SLOTS_STRIDE as usize) <
 /// (`win32k` / GDI touching 50+ user pages at CPL 0) promote to dedicated supervisor ASIDs.
 const SUP_LOWER_MAX: usize = 32;
 
-/// Retained 8-bit ASID (`1..=250`) for vCPU `vcpu` (`0..10`), `class` (`0..3`), `slot` (`0..8`).
-/// At boot, class 0 starts on the shared supervisor ASID (`base`); promoted slots use `base + 1 + slot`.
-pub const fn retained_asid(vcpu: usize, class: usize, slot: usize) -> u8 {
+/// Retained ASID (`1..=250` for 8-bit `vcpu < 10`; `1..=1601` for 16-bit `vcpu < 64`) for `vcpu`,
+/// `class` (`0..3`), `slot` (`0..8`). At boot, class 0 starts on the shared supervisor ASID (`base`);
+/// promoted slots use `base + 1 + slot`.
+pub const fn retained_asid(vcpu: usize, class: usize, slot: usize) -> u16 {
     let base = 1 + vcpu * (ASID_SLOTS_STRIDE as usize);
     (match class {
         0 => base,
         1 => base + 9 + (slot & 7),
         _ => base + 17 + (slot & 7),
-    }) as u8
+    }) as u16
 }
 /// Dedicated per-slot supervisor ASID (`base + 1 + slot`) for a promoted slot.
 pub const fn retained_own_sup(loaded: u64, slot: usize) -> u64 {
@@ -247,6 +248,8 @@ pub const fn asids(loaded: u64) -> (usize, [u64; 3]) {
 }
 pub const TCR_BOTH: u64 =
     16 | 1 << 8 | 1 << 10 | 3 << 12 | 16 << 16 | 1 << 24 | 1 << 26 | 3 << 28 | 2 << 30 | 2 << 32;
+/// `TCR_EL1.AS` (bit 36): 16-bit ASID size (enabled only when `ID_AA64MMFR0_EL1.ASIDBits == 2`).
+pub const TCR_AS16: u64 = 1 << 36;
 /// Valid page, AF, inner shareable, normal memory (MAIR index 0), EL0 read/write (AP 01: generated code runs at EL0),
 /// UXN and PXN: generated code never executes from guest pages. x86 privilege is not in the descriptor but in the space:
 /// a shadow exists only for a data access the software walker granted at the space's CPL class (U/S, WP; SMEP concerns
@@ -1502,19 +1505,20 @@ mod tests {
             }
         }
         let mut seen_ret = std::collections::BTreeSet::new();
-        for v in 0..ASID_RETAIN_MAX_VCPUS {
+        for v in 0..64 {
+            let max = if v < ASID_RETAIN_MAX_VCPUS { 256 } else { 65536 };
             let sup_shared = u64::from(retained_asid(v, 0, 0));
-            assert!(sup_shared != 0 && sup_shared < 256 && seen_ret.insert(sup_shared));
+            assert!(sup_shared != 0 && sup_shared < max && seen_ret.insert(sup_shared));
             for s in 0..SLOTS_MAX {
                 let own_shared = [0, 1, 2].map(|c| u64::from(retained_asid(v, c, s)));
                 assert_eq!(own_shared[0], sup_shared);
                 let sup_own = retained_own_sup(sup_shared, s);
-                assert!(sup_own != 0 && sup_own < 256 && seen_ret.insert(sup_own));
+                assert!(sup_own != 0 && sup_own < max && seen_ret.insert(sup_own));
                 let own_prom = [sup_own, own_shared[1], own_shared[2]];
                 for (class, asid) in own_shared.into_iter().enumerate() {
                     assert_eq!(retained_decode(asid, s, 0), (class, s, own_shared));
                     assert_eq!(retained_slot_asids(asid, s, false), own_shared);
-                    assert!(asid != 0 && asid < 256);
+                    assert!(asid != 0 && asid < max);
                     if class != 0 {
                         assert!(seen_ret.insert(asid));
                     }

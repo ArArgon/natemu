@@ -226,6 +226,13 @@ fn machine(name: &str) -> Result<bool, String> {
 pub(crate) fn csv3() -> Result<bool, String> {
     machine("csv3")
 }
+/// Whether the vCPU exposes 16-bit Stage-1 ASIDs (`ID_AA64MMFR0_EL1.ASIDBits[7:4] == 0b0010`).
+pub(crate) fn asid16(cpu: &Vcpu) -> Result<bool, String> {
+    let (name, reg) = ID_REGISTERS[3];
+    debug_assert_eq!(name, "ID_AA64MMFR0_EL1");
+    let mmfr0 = cpu.sys(reg).map_err(|e| format!("{name}: {e}"))?;
+    Ok(((mmfr0 >> 4) & 0xf) == 2)
+}
 /// Whether the speculation barriers are on by default (owner, December 2): this host has both FEAT_SB (the barriers' leaf
 /// instruction) and FEAT_CSV3 (so the barriers make RDCL_NO true and Linux skips PTI). A host lacking either, or whose
 /// ID registers cannot be read, runs without them and without an error.

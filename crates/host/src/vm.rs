@@ -549,11 +549,11 @@ impl Vcpu {
     }
     /// Sets the architectural EL1 state the resident `_start` consumes for the
     /// owner window at `window`: PC at the window, EL1h with DAIF masked, x0 = the
-    /// window's lower private root tagged `asid` (TTBR0_EL1[63:48]; 8-bit ASIDs), x1 = TCR_EL1, x2 = MAIR_EL1; MMU
+    /// window's lower private root tagged `asid` (TTBR0_EL1[63:48]; 8-bit or 16-bit ASIDs), x1 = TCR_EL1, x2 = MAIR_EL1; MMU
     /// off, TSO on (ACTLR_EL1 bit 1), FP/SIMD untrapped, virtual timer off. Generated code runs at EL0: every EL0 access
     /// the resident does not grant traps to EL1 (SCTLR_EL1 has UCI, UCT, DZE, UMA, nTWI, nTWE clear; MDSCR_EL1.TDCC set
     /// for the debug channel; CNTKCTL_EL1 = 0 for the counters and timers), never to the host.
-    pub(crate) fn enter_resident_with_asid(&self, window: usize, tcr: u64, asid: u8) -> Result<()> {
+    pub(crate) fn enter_resident_with_asid(&self, window: usize, tcr: u64, asid: u16) -> Result<()> {
         let base = IPA + window as u64;
         self.set_reg(PC, base)?;
         self.set_reg(CPSR, 0x3c5)?;

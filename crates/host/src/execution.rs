@@ -1436,22 +1436,33 @@ fn refill_entropy(area: Area) {
 /// shadow space, loaded at boot; the resident uses 2v + 3 for its user space), as GIC vCPU `area.vcpu` with its peer
 /// doorbell enabled (`doorbell`; disabled only by a test driver's never-answering peer).
 pub fn enter(cpu: &Vcpu, area: Area, doorbell: bool) -> Result<()> {
-    // 8-bit ASIDs, never 0: for `vcpus <= ASID_RETAIN_MAX_VCPUS` each vCPU owns 24 per-slot
-    // ASIDs (`1..=240`); above that, classic 3-ASID/vCPU (`2v + 2`, `2v + 3`, `COMPAT_ASID + v`).
+    // Adaptive retained ASIDs, never 0: for `vcpus <= ASID_RETAIN_MAX_VCPUS` (10), each vCPU owns
+    // 25 8-bit ASIDs (`1..=250`). For `11..=MAX_VCPUS`, use 16-bit ASIDs (`TCR_EL1.AS = 1`,
+    // `1..=1601`) when the host vCPU exposes `ID_AA64MMFR0_EL1.ASIDBits == 2`, else fall back to
+    // classic 8-bit 3-ASID/vCPU (`2v + 2`, `2v + 3`, `COMPAT_ASID + v`).
     const _: () = assert!(
         1 + natemu_abi::shadow::ASID_RETAIN_MAX_VCPUS
             * (natemu_abi::shadow::ASID_SLOTS_STRIDE as usize)
             <= 256
     );
+    const _: () = assert!(
+        1 + cache::MAX_VCPUS * (natemu_abi::shadow::ASID_SLOTS_STRIDE as usize) <= 65536
+    );
     const _: () = assert!(2 * cache::MAX_VCPUS as u64 + 1 < natemu_abi::shadow::COMPAT_ASID);
     const _: () = assert!(natemu_abi::shadow::COMPAT_ASID + cache::MAX_VCPUS as u64 <= 256);
-    let asid = if area.vcpus <= natemu_abi::shadow::ASID_RETAIN_MAX_VCPUS {
+    let use_asid16 =
+        area.vcpus > natemu_abi::shadow::ASID_RETAIN_MAX_VCPUS && crate::probe::asid16(cpu)?;
+    let retain = area.vcpus <= natemu_abi::shadow::ASID_RETAIN_MAX_VCPUS || use_asid16;
+    area.write_record(natemu_abi::shadow::ASID_RETAIN_OFFSET, u64::from(retain));
+    let tcr = natemu_abi::shadow::TCR_BOTH
+        | if use_asid16 { natemu_abi::shadow::TCR_AS16 } else { 0 };
+    let asid = if retain {
         natemu_abi::shadow::retained_asid(area.vcpu, 0, 0)
     } else {
-        2 * area.vcpu as u8 + 2
+        u16::from(2 * area.vcpu as u8 + 2)
     };
     cpu.doorbell(area.vcpu, doorbell)?;
-    cpu.enter_resident_with_asid(area.base, natemu_abi::shadow::TCR_BOTH, asid)?;
+    cpu.enter_resident_with_asid(area.base, tcr, asid)?;
     // The startup probe (host features, TSO readback) runs here, in the setup closure's error path, so a refusal is one
     // setup error and not one per started owner.
     crate::probe::startup(cpu, area.debug.translation.hidden()?).map(drop)
