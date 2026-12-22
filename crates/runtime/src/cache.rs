@@ -775,6 +775,22 @@ pub fn page_gen(gpa: u64) -> &'static AtomicU32 {
 pub fn gens_live(b: &Block) -> bool {
     crate::cache_s1::gens_live_in(page_gens(), b, gen_wrapped())
 }
+fn store_bump_begin() {
+    let header = store_header();
+    unsafe { AtomicU64::from_ptr(&raw mut (*header).gen_bump_begin) }.fetch_add(1, SeqCst);
+}
+fn store_bump_end() {
+    let header = store_header();
+    unsafe { AtomicU64::from_ptr(&raw mut (*header).gen_bump_end) }.fetch_add(1, SeqCst);
+}
+fn store_gen_bump_begin() -> u64 {
+    let header = store_header();
+    unsafe { AtomicU64::from_ptr(&raw mut (*header).gen_bump_begin) }.load(SeqCst)
+}
+fn store_gen_bump_end() -> u64 {
+    let header = store_header();
+    unsafe { AtomicU64::from_ptr(&raw mut (*header).gen_bump_end) }.load(SeqCst)
+}
 fn store_bump_gen(gpa: u64) {
     let header = store_header();
     let gw = unsafe { AtomicU64::from_ptr(&raw mut (*header).gen_wrapped) };
@@ -3573,6 +3589,7 @@ const SAVE_COUNT: usize = 0;
 const SAVE_TAGS: usize = 1;
 const SAVE_REGIONS: usize = 4;
 const SAVE_GLOBALS: usize = 20;
+const SAVE_GEN_BUMPS: usize = 21;
 const SAVE_SLOTS: usize = 4096;
 /// Move this vCPU's live code-TLB entries and filters to the outgoing slot. The following [`tlb`] clears the
 /// filters and, when the compacted list exceeds `cap` and cannot be saved, the table itself.
@@ -3598,6 +3615,15 @@ pub fn ctlb_save(save: *mut u64, cap: usize, tags: [u64; 3]) {
             return;
         }
     }
+    // Snapshot the VM-wide invalidation sequence counter before taking entries out of the live table: if
+    // `begin == end`, no wrap is latched, and this vCPU has no pending `PAGES | FLUSH` work, then every invalidation
+    // started before `b0` has already been drained from this vCPU's live table.
+    let b0 = store_gen_bump_begin();
+    let e0 = store_gen_bump_end();
+    let pend = record_word(vcpu(), None).load(SeqCst) & (PAGES | FLUSH);
+    let wrapped = gen_wrapped() != 0;
+    let n_pages = page_gens().len();
+    let mut all_in_ram = !wrapped && b0 == e0 && pend == 0;
     let slots = save.cast::<u8>().wrapping_add(SAVE_SLOTS).cast::<u32>();
     let entries = save.cast::<u8>().wrapping_add(SAVE_SLOTS + cap * 4).cast::<u64>();
     let mut n = 0;
@@ -3606,6 +3632,9 @@ pub fn ctlb_save(save: *mut u64, cap: usize, tags: [u64; 3]) {
         // A refill after invalidation can list a slot twice. Taking it once also avoids a second pass to clear it.
         let entry = unsafe { ctlb_table().add(slot as usize).replace(0) };
         if entry != 0 {
+            if all_in_ram {
+                all_in_ram = area::ctlb_frame(entry).is_some_and(|f| (f as usize) < n_pages);
+            }
             unsafe {
                 slots.add(n).write(slot);
                 entries.add(n).write(entry);
@@ -3621,6 +3650,7 @@ pub fn ctlb_save(save: *mut u64, cap: usize, tags: [u64; 3]) {
             save.add(SAVE_REGIONS + i).write(r);
         }
         save.add(SAVE_GLOBALS).write(globals);
+        save.add(SAVE_GEN_BUMPS).write(if all_in_ram { b0 } else { u64::MAX });
         save.add(SAVE_COUNT).write(n as u64);
     }
     c.ctlb_listed = 0;
@@ -3651,33 +3681,52 @@ pub fn ctlb_restore(save: *mut u64, cap: usize, tags: [u64; 3]) {
     }
     let slots = save.cast::<u8>().wrapping_add(SAVE_SLOTS).cast::<u32>();
     let entries = save.cast::<u8>().wrapping_add(SAVE_SLOTS + cap * 4).cast::<u64>();
-    let gens = page_gens();
     let wrapped = gen_wrapped() != 0;
-    let live = |entry: u64| {
-        !wrapped
-            && area::ctlb_frame(entry).is_some_and(|f| {
-                gens.get(f as usize).is_some_and(|g| {
-                    let g = g.load(SeqCst);
-                    g != area::store::GEN_ROLLED && u64::from(g) & 0xffff == entry >> 48
-                }) && marked(f << 12)
-            })
-    };
+    let saved_bumps = unsafe { save.add(SAVE_GEN_BUMPS).read() };
+    // `SeqCst` load orders all prior invalidations before both the fast-path decision and any slow-path relaxed reads.
+    let now_bumps = store_gen_bump_begin();
     let mut restored = 0;
-    for k in 0..n as usize {
-        let (slot, entry) = unsafe { (slots.add(k).read(), entries.add(k).read()) };
-        if !live(entry) {
-            c.pcid_code[KILLED] += 1;
-            continue;
-        }
-        let at = ctlb_table().wrapping_add(slot as usize & (area::CTLB_ENTRIES - 1));
-        if unsafe { at.read() } == 0 && (c.ctlb_listed as usize) < area::CTLB_LIST_ENTRIES {
-            unsafe {
-                at.write(entry);
-                ctlb_list().add(c.ctlb_listed as usize).write(slot);
+    if !wrapped && saved_bumps != u64::MAX && now_bumps == saved_bumps {
+        for k in 0..n as usize {
+            let (slot, entry) = unsafe { (slots.add(k).read(), entries.add(k).read()) };
+            let at = ctlb_table().wrapping_add(slot as usize & (area::CTLB_ENTRIES - 1));
+            if unsafe { at.read() } == 0 && (c.ctlb_listed as usize) < area::CTLB_LIST_ENTRIES {
+                unsafe {
+                    at.write(entry);
+                    ctlb_list().add(c.ctlb_listed as usize).write(slot);
+                }
+                c.ctlb_listed += 1;
+                c.pcid_code[ENTRIES] += 1;
+                restored += 1;
             }
-            c.ctlb_listed += 1;
-            c.pcid_code[ENTRIES] += 1;
-            restored += 1;
+        }
+    } else {
+        let gens = page_gens();
+        let live = |entry: u64| {
+            !wrapped
+                && area::ctlb_frame(entry).is_some_and(|f| {
+                    gens.get(f as usize).is_some_and(|g| {
+                        let g = g.load(core::sync::atomic::Ordering::Relaxed);
+                        g != area::store::GEN_ROLLED && u64::from(g) & 0xffff == entry >> 48
+                    }) && marked_relaxed(f << 12)
+                })
+        };
+        for k in 0..n as usize {
+            let (slot, entry) = unsafe { (slots.add(k).read(), entries.add(k).read()) };
+            if !live(entry) {
+                c.pcid_code[KILLED] += 1;
+                continue;
+            }
+            let at = ctlb_table().wrapping_add(slot as usize & (area::CTLB_ENTRIES - 1));
+            if unsafe { at.read() } == 0 && (c.ctlb_listed as usize) < area::CTLB_LIST_ENTRIES {
+                unsafe {
+                    at.write(entry);
+                    ctlb_list().add(c.ctlb_listed as usize).write(slot);
+                }
+                c.ctlb_listed += 1;
+                c.pcid_code[ENTRIES] += 1;
+                restored += 1;
+            }
         }
     }
     if restored != 0 {
@@ -6152,9 +6201,11 @@ pub fn written(gpa: u64) {
     } else {
         0
     };
+    store_bump_begin();
     store_bump_gen(gpa);
     post(masked & !own(), gpa);
     invalidate(gpa);
+    store_bump_end();
 }
 /// This vCPU wrote `gpa`'s page through the RAM alias (a split store's part, a walker's A/D update), the store already
 /// complete: R4's post-store order ([`crate::cache_s1::recheck_after_store`]): fence, bump `store::PAGE_GENS` when a peer
@@ -6162,15 +6213,23 @@ pub fn written(gpa: u64) {
 pub fn rechecked(gpa: u64) {
     if let Some((m, shift)) = code_page(gpa) {
         let others = !own();
+        let mut bumped = false;
         let removed = crate::cache_s1::recheck_after_store(
             m,
             u64::from(others) << shift,
-            || store_bump_gen(gpa),
+            || {
+                store_bump_begin();
+                bumped = true;
+                store_bump_gen(gpa);
+            },
             || {},
         );
         let m_peers = peers(removed, shift) & others;
         if m_peers != 0 {
             post(m_peers, gpa);
+        }
+        if bumped {
+            store_bump_end();
         }
     }
 }
@@ -6181,6 +6240,7 @@ pub fn rechecked(gpa: u64) {
 pub fn retire_page_for_promotion(gpa: u64, old_gen: u32) -> bool {
     let gpa = gpa & !0xfff;
     let cp = code_page(gpa);
+    store_bump_begin();
     let Some(mask_word) = crate::cache_s1::retire_page_for_promotion_in(
         page_gens(),
         gpa,
@@ -6190,6 +6250,7 @@ pub fn retire_page_for_promotion(gpa: u64, old_gen: u32) -> bool {
             None => 0,
         },
     ) else {
+        store_bump_end();
         return false;
     };
     if let Some((_, shift)) = cp {
@@ -6199,6 +6260,7 @@ pub fn retire_page_for_promotion(gpa: u64, old_gen: u32) -> bool {
         }
     }
     invalidate(gpa);
+    store_bump_end();
     true
 }
 /// Posts `gpa`'s page to the vCPUs whose bits are set in `peers` and kicks them. A page past the records' span (a
@@ -6297,8 +6359,10 @@ pub fn invalidate(gpa: u64) {
 }
 /// Stop-test 8th-round kill: bumps `store::PAGE_GENS` as a peer write does before draining `L1_ARENA`.
 pub fn invalidate_stop_test(gpa: u64) {
+    store_bump_begin();
     store_bump_gen(gpa);
     invalidate(gpa);
+    store_bump_end();
 }
 /// U2: this vCPU gives up its own L1 entries (and code-TLB entry) of block `id`, which stays as it is for every other
 /// vCPU. A published block is never killed alone: peers run it and are linked into it, and no link is ever undone; it
@@ -6684,6 +6748,9 @@ pub fn mark(gpa: u64) -> CpuMask {
 /// marked (no code is fetched from them).
 pub fn marked(gpa: u64) -> bool {
     code_page(gpa).is_none_or(|(m, shift)| peers(m.load(SeqCst), shift) & own() != 0)
+}
+fn marked_relaxed(gpa: u64) -> bool {
+    code_page(gpa).is_none_or(|(m, shift)| peers(m.load(core::sync::atomic::Ordering::Relaxed), shift) & own() != 0)
 }
 /// The vCPUs that may hold a writable shadow of `gpa`'s page.
 pub fn writable(gpa: u64) -> CpuMask {

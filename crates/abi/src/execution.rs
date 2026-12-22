@@ -829,11 +829,18 @@ pub mod cache {
             /// U3: direct links tried since the store was last emptied (raised BEFORE the linker reads the limits): a
             /// vCPU whose limits change flushes only if this is not 0 when read AFTER it published them.
             pub direct_links: u64,
+            /// Count of page-generation invalidation sequences started (`gen_bump_begin`) and completed (`gen_bump_end`).
+            /// `ctlb_save` snapshots `gen_bump_begin` only when `begin == end` and this vCPU has no pending `PAGES | FLUSH`
+            /// work; `ctlb_restore` skips per-entry `PAGE_GENS` / `CODE_PAGES` validation when `gen_bump_begin` is
+            /// unchanged and `!gen_wrapped`.
+            pub gen_bump_begin: u64,
+            pub gen_bump_end: u64,
         }
         /// U2/U3 (shared-code plan section 4): `synced[v]`, an `AtomicU64` at lookup-span offset
         /// `SYNCED_OFFSET + SYNCED_STRIDE * v`, a cache line of its own a vCPU: all ones while v is in its resident, else
         /// the counter at its last return to generated code.
         pub const SYNCED_OFFSET: u64 = 0x2000;
+        const _: () = assert!(core::mem::size_of::<Header>() <= SYNCED_OFFSET as usize);
         pub const SYNCED_STRIDE: u64 = 128;
         pub const fn synced_at(v: usize) -> u64 {
             SYNCED_OFFSET + SYNCED_STRIDE * v as u64

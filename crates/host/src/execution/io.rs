@@ -89,6 +89,36 @@ fn acknowledged_or_halted(memory: &Memory, v: usize, epoch: u64) -> bool {
     acknowledged(memory, v).load(SeqCst) == epoch || quiescent(memory, v).load(SeqCst) == 1
 }
 
+pub(super) fn store_bump_begin(
+    memory: &Memory,
+    store_offset: usize,
+    store: cache::store::Layout,
+) {
+    let hdr_off = store_offset + store.lookup_at() as usize;
+    if hdr_off + size_of::<cache::store::Header>() > memory.1 {
+        return;
+    }
+    if memory_u64(memory, hdr_off + offset_of!(cache::store::Header, regions)).load(SeqCst) == 0 {
+        return;
+    }
+    memory_u64(memory, hdr_off + offset_of!(cache::store::Header, gen_bump_begin)).fetch_add(1, SeqCst);
+}
+
+pub(super) fn store_bump_end(
+    memory: &Memory,
+    store_offset: usize,
+    store: cache::store::Layout,
+) {
+    let hdr_off = store_offset + store.lookup_at() as usize;
+    if hdr_off + size_of::<cache::store::Header>() > memory.1 {
+        return;
+    }
+    if memory_u64(memory, hdr_off + offset_of!(cache::store::Header, regions)).load(SeqCst) == 0 {
+        return;
+    }
+    memory_u64(memory, hdr_off + offset_of!(cache::store::Header, gen_bump_end)).fetch_add(1, SeqCst);
+}
+
 /// Atomically bumps `store::PAGE_GENS[page]` (saturating at `GEN_ROLLED`).
 /// Returns `true` if `GEN_ROLLED` was reached (sets `Header::gen_wrapped = 1` so `host_flush` resets it).
 pub(super) fn store_bump_gen(
@@ -142,8 +172,10 @@ fn invalidate_page(
     if peers == 0 {
         return false;
     }
+    store_bump_begin(memory, store_offset, layout);
     let rolled = store_bump_gen(memory, store_offset, layout, page);
     post_page(memory, page, peers, n);
+    store_bump_end(memory, store_offset, layout);
     // No kick: every participant is parked and drains before resuming guest access.
     rolled
 }
@@ -809,10 +841,15 @@ impl Backing {
         let mut rolled = false;
         for &page in pages {
             let page = page as usize;
+            let mut bumped = false;
             let mut peers = if owed {
                 let peers = clear_marks(&self.memory, page);
-                if peers != 0 && store_bump_gen(&self.memory, self.store_offset, self.store, page) {
-                    rolled = true;
+                if peers != 0 {
+                    store_bump_begin(&self.memory, self.store_offset, self.store);
+                    bumped = true;
+                    if store_bump_gen(&self.memory, self.store_offset, self.store, page) {
+                        rolled = true;
+                    }
                 }
                 peers
             } else {
@@ -822,6 +859,8 @@ impl Backing {
                     mask,
                     cache::CpuMask::MAX << shift,
                     || {
+                        store_bump_begin(&self.memory, self.store_offset, self.store);
+                        bumped = true;
                         if store_bump_gen(&self.memory, self.store_offset, self.store, page) {
                             rolled = true;
                         }
@@ -832,6 +871,9 @@ impl Backing {
             };
             if peers != 0 {
                 post_page(&self.memory, page, peers, self.n);
+            }
+            if bumped {
+                store_bump_end(&self.memory, self.store_offset, self.store);
             }
             if owed {
                 for v in (0..self.n).filter(|&v| stale(&self.memory, v, page)) {
