@@ -2329,20 +2329,20 @@ unsafe fn sys_commit(
             }
             system::WRMSR => {
                 s.cpu.cpl == 0
-                    && matches!(
-                        s.cpu.gpr[1] as u32,
+                    && match s.cpu.gpr[1] as u32 {
+                        // Level-triggered EOI exits to the host (`REQUEST_IRQ` HVC); decline to `find`.
+                        0x80b | cpu::MSR_HV_EOI => !lapic::eoi_is_level(s),
                         0x808
-                            | 0x80b
-                            | 0x830
-                            | 0x838
-                            | cpu::MSR_FS_BASE
-                            | cpu::MSR_GS_BASE
-                            | cpu::MSR_KERNEL_GS_BASE
-                            | cpu::MSR_HV_EOI
-                            | cpu::MSR_HV_ICR
-                            | cpu::MSR_HV_TPR
-                            | cpu::MSR_HV_STIMER0_CONFIG..=cpu::MSR_HV_STIMER3_COUNT
-                    )
+                        | 0x830
+                        | 0x838
+                        | cpu::MSR_FS_BASE
+                        | cpu::MSR_GS_BASE
+                        | cpu::MSR_KERNEL_GS_BASE
+                        | cpu::MSR_HV_ICR
+                        | cpu::MSR_HV_TPR
+                        | cpu::MSR_HV_STIMER0_CONFIG..=cpu::MSR_HV_STIMER3_COUNT => true,
+                        _ => false,
+                    }
             }
             system::INVLPG => s.cpu.cpl == 0,
             system::INT | system::IRET => true,
@@ -2367,9 +2367,9 @@ unsafe fn sys_commit(
     if s.debug != 0
         || s.cpu.rflags & RFLAGS_TF != 0
         || !events::none(s)
-        // XSAVEC can overwrite code. Resume via find's drain if the transaction wrote code
-        // or a peer requested work while we were accessing the image or switching roots.
-        || (switch_system(&i) && (s.invalidations != invalidations || cache::pending_or_barrier(s.vcpus as usize)))
+        || s.invalidations != invalidations
+        // Resume via find's drain if a peer requested work while switching roots or accessing memory.
+        || (switch_system(&i) && cache::pending_or_barrier(s.vcpus as usize))
         || (s.cpu.seg[SREG_CS].attributes & ATTR_L == 0 && s.cpu.compat_refused().is_some())
     {
         declined(s, rip, SysFastDecline::After);

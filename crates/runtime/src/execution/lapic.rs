@@ -227,6 +227,12 @@ pub(super) fn accept(s: &State, v: u64) {
         }
     }
 }
+/// True if any in-service vector on this vCPU is level-triggered (TMR bit set), meaning an EOI
+/// may need a host `REQUEST_IRQ` HVC exit (`controller`) and must not run on `sys_fast`.
+pub(super) fn eoi_is_level(s: &State) -> bool {
+    let l = lapic();
+    (0..4).any(|w| l.isr[w] & tmr_word(s.vcpu, w).load(SeqCst) != 0)
+}
 /// EOI: the highest in-service vector ends; a level-triggered one (its TMR bit set, L4a) is broadcast to the I/O APIC
 /// (one host exit: QEMU's `apic_eoi`; no directed EOI, SVR bit 12 is reserved).
 fn eoi(s: &mut State) {

@@ -2176,14 +2176,11 @@ pub fn tlb(global: bool) {
         }
         crate::study::clear_all_evicts();
     } else {
-        let entered = {
+        {
             let c = control();
             c.cr3_loads += 1;
             let disabled = low_cr3_disabled(c);
-            c.low_cr3.on_cr3_load(cntvct_now, c.cr3_loads, disabled, false)
-        };
-        if entered {
-            enter_low_cr3();
+            let _ = c.low_cr3.on_cr3_load(cntvct_now, c.cr3_loads, disabled, false);
         }
         l1_filter_clear_local();
         for t in 0..area::L1_TABLES {
@@ -3684,10 +3681,10 @@ pub fn ctlb_restore(save: *mut u64, cap: usize, tags: [u64; 3]) {
     }
     let slots = save.cast::<u8>().wrapping_add(SAVE_SLOTS).cast::<u32>();
     let entries = save.cast::<u8>().wrapping_add(SAVE_SLOTS + cap * 4).cast::<u64>();
-    let wrapped = gen_wrapped() != 0;
     let saved_bumps = unsafe { save.add(SAVE_GEN_BUMPS).read() };
     // `SeqCst` load orders all prior invalidations before both the fast-path decision and any slow-path relaxed reads.
     let now_bumps = store_gen_bump_begin();
+    let wrapped = gen_wrapped() != 0;
     let mut restored = 0;
     if !wrapped && saved_bumps != u64::MAX && now_bumps == saved_bumps {
         for k in 0..n as usize {
@@ -3967,21 +3964,25 @@ pub fn check_live_stub(b: &Block) {
     if k == 0 {
         return;
     }
+    let gpa0 = b.source_gpa[0];
+    if gpa0 == u64::MAX {
+        return;
+    }
+    // Require `gpa0` to be a tracked RAM page so `post`/`invalidate` can drain every existing
+    // `DL1` stub entry (otherwise a firmware/ROM page could remain in `DL1` and loop in EL0).
+    let Some((m, shift)) = code_page(gpa0) else {
+        return;
+    };
     let stub = u64::from(code_blk.code).wrapping_sub(u64::from(code_blk.guard_lead()));
     let state_atom = unsafe { AtomicU32::from_ptr(&raw mut (*block_ptr_by_id(id_of(code_blk))).state) };
     if state_atom.fetch_or(BLOCK_GUARD_CHECKED, SeqCst) & BLOCK_GUARD_CHECKED != 0 {
         return;
     }
-    let gpa0 = b.source_gpa[0];
-    if gpa0 != u64::MAX {
-        if let Some((m, shift)) = code_page(gpa0) {
-            let m_peers = peers(m.load(SeqCst), shift) & !own();
-            if m_peers != 0 {
-                post(m_peers, gpa0);
-            }
-        }
-        invalidate(gpa0);
+    let m_peers = peers(m.load(SeqCst), shift) & !own();
+    if m_peers != 0 {
+        post(m_peers, gpa0);
     }
+    invalidate(gpa0);
     if crate::cache_s1::check_stub_in(code_blk, stub, k, word, patch) {
         control().unified.guard_checked += 1;
     }

@@ -1529,7 +1529,7 @@ pub fn remap_check_in<'a>(
     debug_assert_eq!(ways.len(), REMAP_INDEX_WAYS);
     let page0 = gpa0 & !0xfff;
     let is_remapped = |b: &Block| {
-        state_acquire(b) == BLOCK_READY
+        state_acquire(b) & (BLOCK_READY | BLOCK_DEAD) == BLOCK_READY
             && b.flags & (DEAD | TRANSLATION | INTERPRETED | STEP) == 0
             && b.rip == rip
             && b.context == context

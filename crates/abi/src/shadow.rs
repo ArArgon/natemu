@@ -879,7 +879,7 @@ impl<M: Maintenance> Space<M> {
     }
     fn reset_labelled(&mut self, label: u64) {
         if self.tlb.dedicated_roots() {
-            for slot in 0..self.slots() {
+            for slot in 0..SLOTS_MAX {
                 self.empty_slot_roots(slot);
             }
             if self.upper {
@@ -895,7 +895,7 @@ impl<M: Maintenance> Space<M> {
             }
             self.unlink_compat();
         }
-        for word in [BOTTOM, TOP, NOT_ALL_GLOBAL, LISTED, GLOBALS] {
+        for word in [BOTTOM, TOP, NOT_ALL_GLOBAL, LISTED, GLOBALS, OWN_SUP_MASK] {
             self.set(STATE_OFFSET, word, 0);
         }
         // Every slot's tables return with the pool. The current slot takes the caller's
@@ -927,19 +927,7 @@ impl<M: Maintenance> Space<M> {
             }
         }
         self.set(STATE_OFFSET, LISTED, 0);
-        let [lower, _] = ROOTS[0];
-        let [user_lower, user_upper] = ROOTS[1];
-        for (root, indices) in [
-            (lower, 0..256),
-            (user_lower, 0..256),
-            (user_upper, 256..512),
-        ] {
-            for index in indices {
-                self.set(root, index, 0);
-            }
-        }
-        self.unlink_compat();
-        self.set(STATE_OFFSET, BOTTOM, 0);
+        self.empty_current();
         self.tlb.invalidate_all();
         false
     }
@@ -964,7 +952,7 @@ impl<M: Maintenance> Space<M> {
         }
         let mask = self.get(STATE_OFFSET, OWN_SUP_MASK) & !(1u64 << slot);
         self.set(STATE_OFFSET, OWN_SUP_MASK, mask);
-        if self.slots() > 1 {
+        if self.slots() > 1 && slot < self.slots() {
             self.set(self.save_page(slot), 0, 0);
         }
     }
