@@ -1291,7 +1291,8 @@ unsafe fn linker(frame: &NativeFrame, elr: u64) -> ! {
 /// A CR3 write goes through the full load and invalidation before looking for the successor.
 #[inline(always)]
 fn switch_system(i: &System) -> bool {
-    matches!(i.kind, system::XSAVEC | system::XRSTOR) || (i.kind == system::MOV_TO_CR && i.cr == 3)
+    matches!(i.kind, system::XSAVE | system::XSAVEC | system::XRSTOR)
+        || (i.kind == system::MOV_TO_CR && i.cr == 3)
 }
 /// Perf chunk 22: the fast path of a literal exit to a kept SYSCALL or SYSRET (the two resident trips of a guest system
 /// call). It works on the state record in place (no [`load`], no record copy in [`enter`]) and, where [`linker`] and
@@ -1356,6 +1357,7 @@ const FRAME_SYS_STEP1_KINDS: u128 = (1u128 << system::RDTSC)
     | (1u128 << system::NOP_RUN)
     | (1u128 << system::SYSCALL)
     | (1u128 << system::SYSRET)
+    | (1u128 << system::XSAVE)
     | (1u128 << system::XSAVEC)
     | (1u128 << system::XRSTOR)
     | (1u128 << system::UD);
@@ -1372,6 +1374,7 @@ const _: () = assert!(
         && system::NOP_RUN < 128
         && system::SYSCALL < 128
         && system::SYSRET < 128
+        && system::XSAVE < 128
         && system::XSAVEC < 128
         && system::XRSTOR < 128
         && system::UD < 128
@@ -1831,8 +1834,10 @@ unsafe fn try_frame_sys(
                 }
                 recheck_context = true;
             }
-            system::XSAVEC => {
-                if compat || !unsafe { xsave::try_frame_xsavec(frame_ptr, s, rip, &i) } {
+            system::XSAVE | system::XSAVEC => {
+                if compat
+                    || !unsafe { xsave::try_frame_xsave(frame_ptr, s, rip, &i, i.kind == system::XSAVEC) }
+                {
                     return decline;
                 }
             }

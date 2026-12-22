@@ -403,14 +403,15 @@ fn load_xmm(c: &mut Cpu, img: Option<&[u8]>, n: usize) {
     }
 }
 
-/// Zero-copy direct-RAM in-frame 64-bit `XSAVEC` with `XINUSE` init-state optimization.
+/// Zero-copy direct-RAM in-frame 64-bit `XSAVE`/`XSAVEOPT` (`compact = false`) and `XSAVEC` (`compact = true`).
 /// Returns `false` (leaving all state and memory untouched) if any guard declines to `sys_commit`.
 #[inline(never)]
-pub(super) unsafe fn try_frame_xsavec(
+pub(super) unsafe fn try_frame_xsave(
     frame_ptr: *mut NativeFrame,
     s: &mut State,
     rip: u64,
     i: &System,
+    compact: bool,
 ) -> bool {
     if s.fp_trap_flags != 0
         || i.memory == 0
@@ -476,12 +477,19 @@ pub(super) unsafe fn try_frame_xsavec(
         | u64::from(frame_mxcsr & 0x3f)
         | mxcsr_flags(fpsr | simd_flags, s.cpu.mxcsr, s.cpu.no_afp != 0);
 
-    let save_x87 = rfbm & 1 != 0 && !x87_in_init(live_fcw);
-    let save_sse =
-        rfbm & 2 != 0 && !(live_mxcsr == MXCSR_RESET && unsafe { frame_xmm_all_zero(frame_ptr) });
-    let save_avx = rfbm & 4 != 0 && !avx_in_init();
-    let save =
-        u64::from(save_x87) | (u64::from(save_sse) << 1) | (u64::from(save_avx) << 2);
+    let save = if compact {
+        let save_x87 = rfbm & 1 != 0 && !x87_in_init(live_fcw);
+        let save_sse =
+            rfbm & 2 != 0 && !(live_mxcsr == MXCSR_RESET && unsafe { frame_xmm_all_zero(frame_ptr) });
+        let save_avx = rfbm & 4 != 0 && !avx_in_init();
+        u64::from(save_x87) | (u64::from(save_sse) << 1) | (u64::from(save_avx) << 2)
+    } else {
+        rfbm
+    };
+    let save_x87 = save & 1 != 0;
+    let save_sse = save & 2 != 0;
+    let save_mx = save & if compact { 2 } else { 6 } != 0;
+    let save_avx = save & 4 != 0;
 
     // SAFETY: `page_ptr..page_ptr+4096` is verified writable guest RAM and `page_off + operand <= 4096`.
     let dst = unsafe { page_ptr.add(page_off) };
@@ -505,17 +513,24 @@ pub(super) unsafe fn try_frame_xsavec(
                 (slot.add(12) as *mut u32).write_unaligned(0);
             }
         }
-        if save_sse {
+        if save_mx {
             (dst.add(24) as *mut u32).write_unaligned(live_mxcsr as u32);
             (dst.add(28) as *mut u32).write_unaligned(MXCSR_MASK as u32);
+        }
+        if save_sse {
             core::ptr::copy_nonoverlapping(
                 (&raw const (*frame_ptr).q[XMM_VREG]).cast::<u8>(),
                 dst.add(160),
                 256,
             );
         }
-        (dst.add(HEADER) as *mut u64).write_unaligned(save);
-        (dst.add(HEADER + 8) as *mut u64).write_unaligned(COMPACTED | rfbm);
+        if compact {
+            (dst.add(HEADER) as *mut u64).write_unaligned(save);
+            (dst.add(HEADER + 8) as *mut u64).write_unaligned(COMPACTED | rfbm);
+        } else {
+            let old_bv = (dst.add(HEADER) as *const u64).read_unaligned();
+            (dst.add(HEADER) as *mut u64).write_unaligned(old_bv | rfbm);
+        }
         if save_avx {
             for q in 0..32usize {
                 (dst.add(AVX + 8 * q) as *mut u64).write_unaligned(ymm_hi(q));
