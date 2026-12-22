@@ -368,6 +368,7 @@ pub(crate) fn private_space(memory: &Memory, window: usize, spans: &[Span], uppe
                 shadow::USER_UPPER_ROOT + 4096 - shadow::USER_LOWER_ROOT,
             ),
             own(shadow::COMPAT_LOWER_ROOT, shadow::COMPAT_L1 + 4096 - shadow::COMPAT_LOWER_ROOT),
+            own(shadow::BANK_START, shadow::BANK_BYTES),
             own(shadow::POOL_OFFSET, shadow::POOL_END - shadow::POOL_OFFSET),
         ],
     );
@@ -665,7 +666,12 @@ pub(crate) mod tests {
             assert_eq!(block(shadow::POOL_OFFSET - 2 * RAM_SIZE) & (PXN | READ_ONLY), READ_ONLY, "the text block");
             assert_eq!(block(shadow::POOL_END), 0);
             for offset in (0xe3000..resident::TEXT_OFFSET).step_by(4096) {
-                assert_eq!(word(PRIVATE_LEAF + offset / 4096 * 8), 0, "{offset:#x}");
+                let pte = word(PRIVATE_LEAF + offset / 4096 * 8);
+                if (shadow::BANK_START..shadow::BANK_START + shadow::BANK_BYTES).contains(&offset) {
+                    assert_eq!(pte, (IPA + (window + offset) as u64) | PAGE | PXN | UXN, "{offset:#x}");
+                } else {
+                    assert_eq!(pte, 0, "{offset:#x}");
+                }
             }
         }
     }

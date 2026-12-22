@@ -1219,6 +1219,10 @@ fn prepare_at_alias_with_answer_mb(
         let mut shared: Shared = unsafe { std::mem::zeroed() };
         shared.mode = exec::MODE;
         memory.write_record(base + SHARED_OFFSET, shared);
+        memory.write_record(
+            base + shadow::ASID_RETAIN_OFFSET,
+            u64::from(n <= shadow::ASID_RETAIN_MAX_VCPUS),
+        );
         memory.flush_instruction_cache(base, resident::BOOT_END);
         if image_end > resident::TEXT_OFFSET {
             memory.flush_instruction_cache(base + resident::TEXT_OFFSET, image_end - resident::TEXT_OFFSET);
@@ -1432,16 +1436,22 @@ fn refill_entropy(area: Area) {
 /// shadow space, loaded at boot; the resident uses 2v + 3 for its user space), as GIC vCPU `area.vcpu` with its peer
 /// doorbell enabled (`doorbell`; disabled only by a test driver's never-answering peer).
 pub fn enter(cpu: &Vcpu, area: Area, doorbell: bool) -> Result<()> {
-    // 8-bit ASIDs, never 0.
-    // (M2 checkpoint C: the resident's third, for the compat root, lies above both: `shadow::asids`.)
-    const _: () = assert!(2 * cache::MAX_VCPUS + 1 < natemu_abi::shadow::COMPAT_ASID as usize);
-    const _: () = assert!(natemu_abi::shadow::COMPAT_ASID as usize + cache::MAX_VCPUS - 1 <= 255);
+    // 8-bit ASIDs, never 0: for `vcpus <= ASID_RETAIN_MAX_VCPUS` each vCPU owns 24 per-slot
+    // ASIDs (`1..=240`); above that, classic 3-ASID/vCPU (`2v + 2`, `2v + 3`, `COMPAT_ASID + v`).
+    const _: () = assert!(
+        1 + natemu_abi::shadow::ASID_RETAIN_MAX_VCPUS
+            * (natemu_abi::shadow::ASID_SLOTS_STRIDE as usize)
+            <= 256
+    );
+    const _: () = assert!(2 * cache::MAX_VCPUS as u64 + 1 < natemu_abi::shadow::COMPAT_ASID);
+    const _: () = assert!(natemu_abi::shadow::COMPAT_ASID + cache::MAX_VCPUS as u64 <= 256);
+    let asid = if area.vcpus <= natemu_abi::shadow::ASID_RETAIN_MAX_VCPUS {
+        natemu_abi::shadow::retained_asid(area.vcpu, 0, 0)
+    } else {
+        2 * area.vcpu as u8 + 2
+    };
     cpu.doorbell(area.vcpu, doorbell)?;
-    cpu.enter_resident_with_asid(
-        area.base,
-        natemu_abi::shadow::TCR_BOTH,
-        2 * area.vcpu as u8 + 2,
-    )?;
+    cpu.enter_resident_with_asid(area.base, natemu_abi::shadow::TCR_BOTH, asid)?;
     // The startup probe (host features, TSO readback) runs here, in the setup closure's error path, so a refusal is one
     // setup error and not one per started owner.
     crate::probe::startup(cpu, area.debug.translation.hidden()?).map(drop)

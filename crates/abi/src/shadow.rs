@@ -143,10 +143,100 @@ pub const COMPAT_L1: usize = 0xe2000;
 pub const COMPAT_GIBS: usize = 4;
 /// `[lower, upper]` roots by class: supervisor, user, compat.
 pub const CLASS_ROOTS: [[usize; 2]; 3] = [ROOTS[0], ROOTS[1], [COMPAT_LOWER_ROOT, COMPAT_UPPER_ROOT]];
-/// ASIDs are 8 bits: vCPU `v` has 2v + 2 (supervisor, the host's, loaded at boot), 2v + 3 (user) and, clear of both for
-/// 64 vCPUs, `COMPAT_ASID + v` for the compat root.
+/// Dedicated per-slot roots for slots `1..SLOTS_MAX` (slot 0 keeps the boot roots):
+/// five pages per slot (`LOWER_ROOT`, `USER_LOWER_ROOT`, `USER_UPPER_ROOT`, `COMPAT_LOWER_ROOT`,
+/// `COMPAT_L1`). `UPPER_ROOT` (kept supervisor upper half) and `COMPAT_UPPER_ROOT` (guest-state
+/// alias only) stay shared across all slots of a vCPU.
+pub const BANK_START: usize = 0x10_0000;
+const BANK_STRIDE: usize = 5 * 4096;
+pub const BANK_BYTES: usize = (SLOTS_MAX - 1) * BANK_STRIDE;
+const _: () = assert!(BANK_START >= COMPAT_L1 + 4096 && BANK_START + BANK_BYTES <= WINDOW_BYTES as usize);
+
+/// Window offset of `root` for slot `slot` (slot 0 and shared upper roots return `root` unchanged).
+pub const fn bank_root(slot: usize, root: usize) -> usize {
+    if slot == 0 {
+        return root;
+    }
+    let page = match root {
+        LOWER_ROOT => 0,
+        USER_LOWER_ROOT => 1,
+        USER_UPPER_ROOT => 2,
+        COMPAT_LOWER_ROOT => 3,
+        COMPAT_L1 => 4,
+        _ => return root,
+    };
+    BANK_START + (slot - 1) * BANK_STRIDE + page * 4096
+}
+
+/// Host-written flag (`1` when `vcpus <= ASID_RETAIN_MAX_VCPUS`): enables dedicated per-slot roots
+/// and adaptive 8-bit ASIDs (`1..=250`, stride 25: 1 shared supervisor ASID + 8 per-slot dedicated
+/// supervisor ASIDs + 8 user + 8 compat). Slots start on the shared supervisor ASID (zero `UPPER_ROOT`
+/// duplication) and promote to their dedicated supervisor ASID if they exceed [`SUP_LOWER_MAX`]
+/// supervisor lower-half pages. Zero falls back to classic 3-ASID/vCPU mode (up to 64 vCPUs).
+pub const ASID_RETAIN_OFFSET: usize = STATE_OFFSET + (SUBPOOL_LIMIT + 1) * 8;
+const OWN_SUP_MASK: usize = SUBPOOL_LIMIT + 2;
+pub const OWN_SUP_MASK_OFFSET: usize = STATE_OFFSET + OWN_SUP_MASK * 8;
+pub const CURRENT_SLOT_OFFSET: usize = STATE_OFFSET + CURRENT * 8;
+const _: () = assert!(OWN_SUP_MASK_OFFSET + 8 <= STATE_OFFSET + 4096);
+pub const ASID_RETAIN_MAX_VCPUS: usize = 10;
+pub const ASID_SLOTS_STRIDE: u64 = 25;
+const _: () = assert!(1 + ASID_RETAIN_MAX_VCPUS * (ASID_SLOTS_STRIDE as usize) <= 256);
+/// Maximum per-slot supervisor lower-half VAs tracked in `save_page(slot)` while on the shared
+/// supervisor ASID; exceeding this promotes the slot to its dedicated per-slot supervisor ASID.
+/// Sized to 32 so Linux workloads (pipe/socket `copy_from_user` + 16-page fault-around) stay on the
+/// shared supervisor ASID with zero `UPPER_ROOT` duplication, while Windows desktop processes
+/// (`win32k` / GDI touching 50+ user pages at CPL 0) promote to dedicated supervisor ASIDs.
+const SUP_LOWER_MAX: usize = 32;
+
+/// Retained 8-bit ASID (`1..=250`) for vCPU `vcpu` (`0..10`), `class` (`0..3`), `slot` (`0..8`).
+/// At boot, class 0 starts on the shared supervisor ASID (`base`); promoted slots use `base + 1 + slot`.
+pub const fn retained_asid(vcpu: usize, class: usize, slot: usize) -> u8 {
+    let base = 1 + vcpu * (ASID_SLOTS_STRIDE as usize);
+    (match class {
+        0 => base,
+        1 => base + 9 + (slot & 7),
+        _ => base + 17 + (slot & 7),
+    }) as u8
+}
+/// Dedicated per-slot supervisor ASID (`base + 1 + slot`) for a promoted slot.
+pub const fn retained_own_sup(loaded: u64, slot: usize) -> u64 {
+    retained_base(loaded) + 1 + (slot & 7) as u64
+}
+/// Base ASID (`1 + 25 * vcpu`, also the shared supervisor ASID) of the vCPU owning `loaded`.
+pub const fn retained_base(loaded: u64) -> u64 {
+    1 + ((loaded - 1) / ASID_SLOTS_STRIDE) * ASID_SLOTS_STRIDE
+}
+/// `[supervisor, user, compat]` ASIDs for `slot` of the vCPU owning `loaded` in retained-ASID mode.
+pub const fn retained_slot_asids(loaded: u64, slot: usize, own_sup: bool) -> [u64; 3] {
+    let base = retained_base(loaded);
+    let s = (slot & 7) as u64;
+    let sup = if own_sup { base + 1 + s } else { base };
+    [sup, base + 9 + s, base + 17 + s]
+}
+/// Decodes `loaded` (`TTBR0_EL1[55:48]`) in retained-ASID mode into `(class, slot, [sup, user, compat])`,
+/// using `current_slot` when `loaded == base` (`sup_shared`) and `own_sup_mask` to pick `sup`.
+pub const fn retained_decode(loaded: u64, current_slot: usize, own_sup_mask: u64) -> (usize, usize, [u64; 3]) {
+    let x = loaded - 1;
+    let base = 1 + (x / ASID_SLOTS_STRIDE) * ASID_SLOTS_STRIDE;
+    let rem = x % ASID_SLOTS_STRIDE;
+    let (class, slot) = if rem == 0 {
+        (0, current_slot & 7)
+    } else if rem <= 8 {
+        (0, (rem - 1) as usize)
+    } else if rem <= 16 {
+        (1, (rem - 9) as usize)
+    } else {
+        (2, (rem - 17) as usize)
+    };
+    let own_sup = (own_sup_mask >> slot) & 1 != 0;
+    let sup = if own_sup { base + 1 + slot as u64 } else { base };
+    (class, slot, [sup, base + 9 + slot as u64, base + 17 + slot as u64])
+}
+
+/// Classic 8-bit ASIDs (used when `vcpus > ASID_RETAIN_MAX_VCPUS`): vCPU `v` has `2v + 2` (supervisor),
+/// `2v + 3` (user), and `COMPAT_ASID + v` (compat).
 pub const COMPAT_ASID: u64 = 130;
-/// From the loaded ASID (TTBR0_EL1[55:48]): the loaded class ([`CLASS_ROOTS`]' index) and the owner's three ASIDs.
+/// From the loaded ASID (`TTBR0_EL1[55:48]`): the loaded class (`CLASS_ROOTS` index) and the owner's three ASIDs.
 pub const fn asids(loaded: u64) -> (usize, [u64; 3]) {
     let (class, supervisor) = if loaded >= COMPAT_ASID {
         (2, 2 * (loaded - COMPAT_ASID) + 2)
@@ -205,6 +295,10 @@ pub enum Error {
 /// alone (owner-private tables); tables shared between CPUs need the
 /// inner-shareable variants (VAE1IS/VMALLE1IS).
 pub trait Maintenance {
+    /// Whether each slot owns permanent roots in [`BANK_START`] and its own per-slot ASIDs.
+    fn dedicated_roots(&self) -> bool {
+        false
+    }
     /// Complete prior table stores for the walker (DSB). Needs no ISB where nothing translates through the tables before a
     /// context synchronization event: the resident's publish relies on the `eret` into generated code
     /// (docs/work/shadow-fault-cost.md, docs/restructure/isb-eret.md).
@@ -212,8 +306,37 @@ pub trait Maintenance {
     /// Complete prior table stores, invalidate `va`'s cached translations
     /// in this space (its ASID), complete the invalidation, then ISB.
     fn invalidate(&mut self, va: u64);
-    /// The same for every translation of both of the owner's spaces.
+    /// The same for every translation of every slot and space of this owner.
     fn invalidate_all(&mut self);
+    /// Invalidate only slot `slot`'s ASIDs (capacity empty of one slot).
+    fn invalidate_slot(&mut self, _slot: usize) {
+        self.invalidate_all();
+    }
+    /// Invalidate the shared kept half (supervisor ASID) plus `slot`'s user/compat ASIDs.
+    fn invalidate_kept_and_slot(&mut self, _slot: usize) {
+        self.invalidate_all();
+    }
+    /// Promotes `slot` from the shared supervisor ASID to its dedicated per-slot supervisor ASID:
+    /// switches `TTBR0_EL1` (if currently supervisor), invalidates `sup_own(slot)`, and removes
+    /// `old_lower_vas` from `sup_shared` (or flushes `sup_shared` whole when `flush_shared_all` is
+    /// true, e.g. because non-global `UPPER_ROOT` leaves were installed under `sup_shared`).
+    fn promote_slot_sup(&mut self, _slot: usize, _old_lower_vas: &[u64], _flush_shared_all: bool) {}
+    /// Complete a slot switch from `old_slot` to `new_slot`. Switches TTBR0/TTBR1 to `new_slot` first,
+    /// then invalidates any removed supervisor VAs (`sup_vas`, or whole supervisor ASID when
+    /// `sup_flush_all` is true) under `old_slot`'s outgoing supervisor ASID (`old_own_sup`) and
+    /// `new_slot`'s user/compat ASIDs when `!retained`.
+    fn finish_switch(
+        &mut self,
+        _old_slot: usize,
+        _new_slot: usize,
+        _retained: bool,
+        _old_own_sup: bool,
+        _new_own_sup: bool,
+        _sup_flush_all: bool,
+        _sup_vas: &[u64],
+    ) {
+        self.invalidate_all();
+    }
     /// Zeroes the 4 KiB table page at `page` (page-aligned, not yet linked: no walker reaches it). By default 512 volatile
     /// 8-byte stores; the resident uses DC ZVA (shadow-cost experiment).
     fn zero_table(&mut self, page: *mut u64) {
@@ -409,12 +532,19 @@ impl<M: Maintenance> Space<M> {
         self.set(STATE_OFFSET, end, used as u64 + 1);
         Ok(table)
     }
+    fn active_root(&self, root: usize) -> usize {
+        if self.tlb.dedicated_roots() {
+            bank_root(self.current_slot(), root)
+        } else {
+            root
+        }
+    }
     fn root(&self, va: u64) -> Result<usize, Error> {
         let [lower, upper] = ROOTS[self.user as usize];
         if va >> 47 == 0 {
-            Ok(lower)
+            Ok(self.active_root(lower))
         } else if va >= HIGH_BASE && self.upper {
-            Ok(upper)
+            Ok(self.active_root(upper))
         } else {
             Err(Error::Noncanonical)
         }
@@ -478,7 +608,7 @@ impl<M: Maintenance> Space<M> {
                     self.set(table, index, (self.ipa + next as u64) | TABLE);
                     // The compat root's copy of a user level-1 entry below 4 GiB ([`COMPAT_L1`]).
                     if self.user && level == 1 && va >> 32 == 0 {
-                        self.set(COMPAT_L1, index, (self.ipa + next as u64) | TABLE);
+                        self.set(self.active_root(COMPAT_L1), index, (self.ipa + next as u64) | TABLE);
                     }
                     next
                 }
@@ -566,6 +696,7 @@ impl<M: Maintenance> Space<M> {
         if old == new {
             return Ok((old, new));
         }
+        self.record_sup_lower(va);
         if old & 1 != 0 {
             self.set(table, index, 0);
             self.tlb.invalidate(va);
@@ -573,6 +704,41 @@ impl<M: Maintenance> Space<M> {
         self.set(table, index, new);
         self.tlb.publish();
         Ok((old, new))
+    }
+    /// Records a supervisor lower-half leaf VA (`va < 2^47`) in the current slot's unused save page.
+    /// Up to [`SUP_LOWER_MAX`] VAs stay on the shared supervisor ASID; exceeding that promotes the
+    /// slot to its dedicated per-slot supervisor ASID so subsequent CR3 switches need zero `TLBI`s.
+    fn record_sup_lower(&mut self, va: u64) {
+        if !self.tlb.dedicated_roots() || self.user || va >> 47 != 0 || self.slots() <= 1 {
+            return;
+        }
+        let slot = self.current_slot();
+        let page = self.save_page(slot);
+        let n = self.get(page, 0);
+        if n == u64::MAX {
+            return;
+        }
+        let n = n as usize;
+        for i in 0..n {
+            if self.get(page, 1 + i) == va {
+                return;
+            }
+        }
+        if n < SUP_LOWER_MAX {
+            self.set(page, 1 + n, va);
+            self.set(page, 0, (n + 1) as u64);
+        } else {
+            let mut old = [0u64; SUP_LOWER_MAX];
+            for i in 0..SUP_LOWER_MAX {
+                old[i] = self.get(page, 1 + i);
+            }
+            self.set(page, 0, u64::MAX);
+            let mask = self.get(STATE_OFFSET, OWN_SUP_MASK) | (1u64 << slot);
+            self.set(STATE_OFFSET, OWN_SUP_MASK, mask);
+            let has_ng_upper =
+                self.get(STATE_OFFSET, LISTED) != 0 || self.get(STATE_OFFSET, NOT_ALL_GLOBAL) != 0;
+            self.tlb.promote_slot_sup(slot, &old, has_ng_upper);
+        }
     }
     /// Remove `va`'s shadow, if any, and invalidate it.
     pub fn unmap(&mut self, va: u64) -> Result<(), Error> {
@@ -682,6 +848,7 @@ impl<M: Maintenance> Space<M> {
                 if e.global && !kept {
                     self.mark_global(start);
                 }
+                self.record_sup_lower(start + 4096 * index as u64);
                 self.set(table, index, e.target | PAGE | NOT_GLOBAL | if e.writable { 0 } else { READ_ONLY });
                 written += 1;
             }
@@ -708,17 +875,27 @@ impl<M: Maintenance> Space<M> {
         self.reset_labelled(pcid + 1);
     }
     fn reset_labelled(&mut self, label: u64) {
-        for (root, indices) in self.halves() {
-            for index in indices {
-                self.set(root, index, 0);
+        if self.tlb.dedicated_roots() {
+            for slot in 0..self.slots() {
+                self.empty_slot_roots(slot);
             }
+            if self.upper {
+                for index in 256..512 {
+                    self.set(UPPER_ROOT, index, 0);
+                }
+            }
+        } else {
+            for (root, indices) in self.halves() {
+                for index in indices {
+                    self.set(root, index, 0);
+                }
+            }
+            self.unlink_compat();
         }
-        self.unlink_compat();
         for word in [BOTTOM, TOP, NOT_ALL_GLOBAL, LISTED, GLOBALS] {
             self.set(STATE_OFFSET, word, 0);
         }
-        // Every slot's tables return with the pool. (A slot not current is walked by nothing: in one-ASID slots every
-        // switch invalidates the vCPU's ASIDs, so none of its entries is cached.) The current slot takes the caller's
+        // Every slot's tables return with the pool. The current slot takes the caller's
         // label: its tables are empty, and the next shadows are that PCID's.
         let current = self.current_slot();
         for slot in 0..SLOTS_MAX {
@@ -765,8 +942,27 @@ impl<M: Maintenance> Space<M> {
     }
     /// The compat root's copies go with the user root's entries: the tables they link return to the pool.
     fn unlink_compat(&mut self) {
+        let compat_l1 = self.active_root(COMPAT_L1);
         for index in 0..COMPAT_GIBS {
-            self.set(COMPAT_L1, index, 0);
+            self.set(compat_l1, index, 0);
+        }
+    }
+    /// Empties slot `slot`'s dedicated guest halves and compat level-1 copies.
+    fn empty_slot_roots(&mut self, slot: usize) {
+        for (root, indices) in SLOT_ROOTS {
+            let root = bank_root(slot, root);
+            for index in indices {
+                self.set(root, index, 0);
+            }
+        }
+        let compat_l1 = bank_root(slot, COMPAT_L1);
+        for index in 0..COMPAT_GIBS {
+            self.set(compat_l1, index, 0);
+        }
+        let mask = self.get(STATE_OFFSET, OWN_SUP_MASK) & !(1u64 << slot);
+        self.set(STATE_OFFSET, OWN_SUP_MASK, mask);
+        if self.slots() > 1 {
+            self.set(self.save_page(slot), 0, 0);
         }
     }
 
@@ -788,6 +984,7 @@ impl<M: Maintenance> Space<M> {
     /// kept half): its linear address and descriptor.
     pub fn slot_leaves(&mut self, mut f: impl FnMut(u64, u64)) {
         for (root, indices) in SLOT_ROOTS {
+            let root = self.active_root(root);
             for i0 in indices {
                 let Ok(Some(t1)) = self.next(self.get(root, i0)) else { continue };
                 for i1 in 0..512 {
@@ -828,11 +1025,16 @@ impl<M: Maintenance> Space<M> {
     /// 1..=[`SLOTS_MAX`]; 1 is the layout before PCID), none holding a PCID, slot 0 current, everything reset.
     /// A pool too small for K sub-pools of 64 pages each gets one.
     pub fn init_slots(&mut self, k: usize) {
+        let old = self.current_slot();
         let k = if self.pool_pages * 3 / 4 / k.clamp(1, SLOTS_MAX) < 64 { 1 } else { k.clamp(1, SLOTS_MAX) };
         self.set(STATE_OFFSET, SLOTS, k as u64);
         self.set(STATE_OFFSET, CURRENT, 0);
         self.set(STATE_OFFSET, CLOCK, 0);
+        let old_own = (self.get(STATE_OFFSET, OWN_SUP_MASK) >> old) & 1 != 0;
         self.reset(0);
+        if self.tlb.dedicated_roots() && (old != 0 || old_own) {
+            self.tlb.finish_switch(old, 0, true, old_own, false, false, &[]);
+        }
     }
     /// A filter bit for `va`'s 2 MiB region: a slot holds (or may hold) a global translation there, outside the kept half
     /// (which every slot shares). Callers with a translation whose G they do not know (an all-ones or ROM shadow) mark it.
@@ -857,6 +1059,9 @@ impl<M: Maintenance> Space<M> {
         let mut dropped = 0;
         for slot in (0..self.slots()).filter(|&s| s != current) {
             if self.record(slot, SLOT_PCID) != 0 && self.record(slot, SLOT_GLOBALS) & bit != 0 {
+                if self.tlb.dedicated_roots() {
+                    self.empty_slot_roots(slot);
+                }
                 self.drop_record(slot);
                 dropped |= 1 << slot;
             }
@@ -869,6 +1074,9 @@ impl<M: Maintenance> Space<M> {
         let current = self.current_slot();
         match (0..self.slots()).find(|&s| s != current && self.record(s, SLOT_PCID) == pcid + 1) {
             Some(slot) => {
+                if self.tlb.dedicated_roots() {
+                    self.empty_slot_roots(slot);
+                }
                 self.drop_record(slot);
                 1 << slot
             }
@@ -880,6 +1088,9 @@ impl<M: Maintenance> Space<M> {
         if slot >= self.slots() || slot == self.current_slot() || self.record(slot, SLOT_PCID) == 0 {
             return false;
         }
+        if self.tlb.dedicated_roots() {
+            self.empty_slot_roots(slot);
+        }
         self.drop_record(slot);
         true
     }
@@ -889,6 +1100,9 @@ impl<M: Maintenance> Space<M> {
         let mut dropped = 0;
         for slot in (0..self.slots()).filter(|&s| s != current) {
             if self.record(slot, SLOT_PCID) != 0 {
+                if self.tlb.dedicated_roots() {
+                    self.empty_slot_roots(slot);
+                }
                 self.drop_record(slot);
                 dropped |= 1 << slot;
             }
@@ -898,12 +1112,16 @@ impl<M: Maintenance> Space<M> {
     /// The current slot's own tables go (its roots' guest entries, the compat copies, its sub-pool), the kept half and
     /// the other slots stay; no TLB maintenance (the caller's).
     fn empty_current(&mut self) {
-        for (root, indices) in SLOT_ROOTS {
-            for index in indices {
-                self.set(root, index, 0);
+        if self.tlb.dedicated_roots() {
+            self.empty_slot_roots(self.current_slot());
+        } else {
+            for (root, indices) in SLOT_ROOTS {
+                for index in indices {
+                    self.set(root, index, 0);
+                }
             }
+            self.unlink_compat();
         }
-        self.unlink_compat();
         self.set(STATE_OFFSET, BOTTOM, 0);
         self.set(STATE_OFFSET, GLOBALS, 0);
     }
@@ -929,16 +1147,17 @@ impl<M: Maintenance> Space<M> {
         self.empty_current();
         self.set_record(current, SLOT_PCID, pcid + 1);
         self.set_record(current, SLOT_NSAVED, u64::MAX);
-        self.tlb.invalidate_all();
+        self.tlb.invalidate_kept_and_slot(current);
         current
     }
     /// Capacity (design 2.2): the current slot's sub-pool is full: its own tables go (its PCID's entries, which a
-    /// processor may drop at any time), the kept half and the other slots stay; the vCPU's ASIDs are invalidated. The
+    /// processor may drop at any time), the kept half and the other slots stay; the slot's ASIDs are invalidated. The
     /// slot emptied.
     pub fn empty_current_for_capacity(&mut self) -> usize {
+        let slot = self.current_slot();
         self.empty_current();
-        self.tlb.invalidate_all();
-        self.current_slot()
+        self.tlb.invalidate_slot(slot);
+        slot
     }
     /// Moves the current slot's root entries (into its save page) and compat copies (into its record) and empties the
     /// roots; `false` (and the slot emptied instead) when it holds more than [`SLOT_SAVED_MAX`] root entries.
@@ -1008,9 +1227,28 @@ impl<M: Maintenance> Space<M> {
             self.reset(pcid);
             return Switch::Reset;
         }
-        for i in 0..self.get(STATE_OFFSET, LISTED) as usize {
-            match self.leaf(self.get(STATE_OFFSET, LIST + i), false) {
-                Ok(Some((table, index))) => self.set(table, index, 0),
+        let dedicated = self.tlb.dedicated_roots();
+        let current = self.current_slot();
+        let listed = self.get(STATE_OFFSET, LISTED) as usize;
+        let mut sup_vas = [0u64; 64];
+        let mut sup_n = 0usize;
+        let mut sup_flush_all = false;
+        for i in 0..listed {
+            let va = self.get(STATE_OFFSET, LIST + i);
+            match self.leaf(va, false) {
+                Ok(Some((table, index))) => {
+                    if self.get(table, index) & 1 != 0 {
+                        self.set(table, index, 0);
+                        if dedicated {
+                            if sup_n < sup_vas.len() {
+                                sup_vas[sup_n] = va;
+                                sup_n += 1;
+                            } else {
+                                sup_flush_all = true;
+                            }
+                        }
+                    }
+                }
                 Ok(None) => {}
                 Err(_) => {
                     self.reset(pcid);
@@ -1022,15 +1260,81 @@ impl<M: Maintenance> Space<M> {
         let clock = self.get(STATE_OFFSET, CLOCK) + 1;
         self.set(STATE_OFFSET, CLOCK, clock);
         let k = self.slots();
-        let current = self.current_slot();
+        // Snapshot `current`'s outgoing supervisor ASID mode and lower-half VAs before `empty_current`.
+        let old_own_sup = (self.get(STATE_OFFSET, OWN_SUP_MASK) >> current) & 1 != 0;
+        let mut old_lower = [0u64; SUP_LOWER_MAX];
+        let mut old_lower_n = 0usize;
+        let mut old_lower_overflow = false;
+        if dedicated && !old_own_sup {
+            if k == 1 {
+                old_lower_overflow = true;
+            } else {
+                let page = self.save_page(current);
+                let n = self.get(page, 0);
+                if n == u64::MAX || n as usize > SUP_LOWER_MAX {
+                    old_lower_overflow = true;
+                } else {
+                    old_lower_n = n as usize;
+                    for i in 0..old_lower_n {
+                        old_lower[i] = self.get(page, 1 + i);
+                    }
+                }
+            }
+        }
         let mut out = Switch::Emptied { slot: current, dropped: 1 << current };
-        if k == 1 || self.record(current, SLOT_PCID) == pcid + 1 {
+        let mut retained = false;
+        let target = if k == 1 || self.record(current, SLOT_PCID) == pcid + 1 {
             if keep && k > 1 {
                 out = Switch::Kept { slot: current };
+                retained = true;
             } else {
                 self.empty_current();
             }
             self.set_record(current, SLOT_PCID, pcid + 1);
+            current
+        } else if dedicated {
+            // Dedicated per-slot roots: leave outgoing slot's roots intact, record its metadata only.
+            self.set_record(current, SLOT_COUNT, self.count(BOTTOM) as u64);
+            self.set_record(current, SLOT_GLOBALS, self.get(STATE_OFFSET, GLOBALS));
+            self.set_record(current, SLOT_NSAVED, 0);
+            self.set_record(current, SLOT_USED, clock);
+            let held = (0..k).find(|&s| s != current && self.record(s, SLOT_PCID) == pcid + 1);
+            let slot = match held {
+                Some(s) if keep && self.record(s, SLOT_NSAVED) != u64::MAX => {
+                    self.set(STATE_OFFSET, CURRENT, s as u64);
+                    self.set(STATE_OFFSET, BOTTOM, self.record(s, SLOT_COUNT));
+                    self.set(STATE_OFFSET, GLOBALS, self.record(s, SLOT_GLOBALS));
+                    self.set_record(s, SLOT_NSAVED, u64::MAX);
+                    out = Switch::Restored { slot: s, dropped: 0 };
+                    retained = true;
+                    s
+                }
+                Some(s) => {
+                    self.empty_slot_roots(s);
+                    self.drop_record(s);
+                    self.set(STATE_OFFSET, CURRENT, s as u64);
+                    self.set(STATE_OFFSET, BOTTOM, 0);
+                    self.set(STATE_OFFSET, GLOBALS, 0);
+                    out = Switch::Emptied { slot: s, dropped: 1 << s };
+                    s
+                }
+                None => {
+                    let free = (0..k).find(|&s| s != current && self.record(s, SLOT_PCID) == 0);
+                    let s = free.unwrap_or_else(|| {
+                        (0..k).filter(|&s| s != current).min_by_key(|&s| self.record(s, SLOT_USED)).unwrap()
+                    });
+                    let evicted = free.is_none();
+                    self.empty_slot_roots(s);
+                    self.drop_record(s);
+                    self.set(STATE_OFFSET, CURRENT, s as u64);
+                    self.set(STATE_OFFSET, BOTTOM, 0);
+                    self.set(STATE_OFFSET, GLOBALS, 0);
+                    out = Switch::New { slot: s, evicted, dropped: 1 << s };
+                    s
+                }
+            };
+            self.set_record(slot, SLOT_PCID, pcid + 1);
+            slot
         } else {
             let mut dropped = 0;
             if !self.save_current() {
@@ -1042,6 +1346,7 @@ impl<M: Maintenance> Space<M> {
                 Some(s) if keep && self.record(s, SLOT_NSAVED) != u64::MAX => {
                     self.restore(s);
                     out = Switch::Restored { slot: s, dropped };
+                    retained = true;
                     s
                 }
                 Some(s) => {
@@ -1063,19 +1368,41 @@ impl<M: Maintenance> Space<M> {
                 }
             };
             self.set_record(slot, SLOT_PCID, pcid + 1);
+            slot
+        };
+        self.set_record(target, SLOT_USED, clock);
+        if dedicated {
+            // Leaving `current` (or emptying it in place): when `current` ran on the shared supervisor
+            // ASID, its lower-half VAs must be invalidated so `target` cannot hit them. Promoted slots
+            // have their own supervisor ASID so their lower-half entries need no flush on switch!
+            if !old_own_sup && (target != current || !retained) {
+                if old_lower_overflow {
+                    sup_flush_all = true;
+                } else {
+                    for &va in &old_lower[..old_lower_n] {
+                        if sup_n < sup_vas.len() {
+                            sup_vas[sup_n] = va;
+                            sup_n += 1;
+                        } else {
+                            sup_flush_all = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            let new_own_sup = (self.get(STATE_OFFSET, OWN_SUP_MASK) >> target) & 1 != 0;
+            self.tlb.finish_switch(
+                current,
+                target,
+                retained,
+                old_own_sup,
+                new_own_sup,
+                sup_flush_all,
+                &sup_vas[..sup_n],
+            );
+        } else {
+            self.tlb.invalidate_all();
         }
-        self.set_record(self.current_slot(), SLOT_USED, clock);
-        // Break-before-make: the root entries went from the outgoing slot's tables to 0 (saved) and then to the
-        // incoming slot's (restored) with no TLB maintenance between, then one invalidation of every ASID of the vCPU.
-        // Arm requires an invalid entry and a TLBI between two different valid table descriptors only against a walk
-        // that could use both; none can here: the guest halves of these roots are walked only for guest addresses,
-        // which generated code alone accesses, at EL0, and it does not run between the stores and the `eret` that
-        // follows this invalidation (the resident at EL1 reaches guest memory through its own alias, never through the
-        // shadow halves, and walks only the private region's entry, index 256, which no switch writes). The TLBI ASIDE1
-        // of all three ASIDs, completed (`dsb ish; isb`), removes every entry, intermediate walk entries included,
-        // that the outgoing tables (or the kept half's listed non-global shadows) could have left before any walk
-        // under the incoming ones.
-        self.tlb.invalidate_all();
         out
     }
 }
@@ -1167,11 +1494,35 @@ mod tests {
     #[test]
     fn every_asid_names_its_class_and_its_owners_three() {
         let mut seen = std::collections::BTreeSet::new();
-        for v in 0..64 {
+        for v in 0..64u64 {
             let own = [2 * v + 2, 2 * v + 3, COMPAT_ASID + v];
             for (class, asid) in own.into_iter().enumerate() {
                 assert_eq!(asids(asid), (class, own));
                 assert!(asid != 0 && asid < 256 && seen.insert(asid));
+            }
+        }
+        let mut seen_ret = std::collections::BTreeSet::new();
+        for v in 0..ASID_RETAIN_MAX_VCPUS {
+            let sup_shared = u64::from(retained_asid(v, 0, 0));
+            assert!(sup_shared != 0 && sup_shared < 256 && seen_ret.insert(sup_shared));
+            for s in 0..SLOTS_MAX {
+                let own_shared = [0, 1, 2].map(|c| u64::from(retained_asid(v, c, s)));
+                assert_eq!(own_shared[0], sup_shared);
+                let sup_own = retained_own_sup(sup_shared, s);
+                assert!(sup_own != 0 && sup_own < 256 && seen_ret.insert(sup_own));
+                let own_prom = [sup_own, own_shared[1], own_shared[2]];
+                for (class, asid) in own_shared.into_iter().enumerate() {
+                    assert_eq!(retained_decode(asid, s, 0), (class, s, own_shared));
+                    assert_eq!(retained_slot_asids(asid, s, false), own_shared);
+                    assert!(asid != 0 && asid < 256);
+                    if class != 0 {
+                        assert!(seen_ret.insert(asid));
+                    }
+                }
+                for (class, asid) in own_prom.into_iter().enumerate() {
+                    assert_eq!(retained_decode(asid, s, 1u64 << s), (class, s, own_prom));
+                    assert_eq!(retained_slot_asids(asid, s, true), own_prom);
+                }
             }
         }
     }
@@ -2276,5 +2627,137 @@ mod tests {
             (s_no_upper.used(), s_no_upper.current_label(), s_no_upper.record(slot0, SLOT_PCID), s_no_upper.descriptor(0x20_0000)),
             (0, 21, 0, 0),
         );
+    }
+
+    #[test]
+    fn dedicated_roots_retains_slot_roots_and_issues_targeted_maintenance() {
+        #[derive(Default, Debug, PartialEq)]
+        enum Ev {
+            #[default]
+            All,
+            Slot(usize),
+            KeptAndSlot(usize),
+            Promote(usize, Vec<u64>, bool),
+            Switch(usize, usize, bool, bool, bool, bool, Vec<u64>),
+        }
+        #[derive(Default)]
+        struct Dedicated(Vec<Ev>);
+        impl Maintenance for Dedicated {
+            fn dedicated_roots(&self) -> bool {
+                true
+            }
+            fn publish(&mut self) {}
+            fn invalidate(&mut self, _va: u64) {}
+            fn invalidate_all(&mut self) {
+                self.0.push(Ev::All);
+            }
+            fn invalidate_slot(&mut self, slot: usize) {
+                self.0.push(Ev::Slot(slot));
+            }
+            fn invalidate_kept_and_slot(&mut self, slot: usize) {
+                self.0.push(Ev::KeptAndSlot(slot));
+            }
+            fn promote_slot_sup(&mut self, slot: usize, old_lower_vas: &[u64], flush_shared_all: bool) {
+                self.0.push(Ev::Promote(slot, old_lower_vas.to_vec(), flush_shared_all));
+            }
+            fn finish_switch(
+                &mut self,
+                old_slot: usize,
+                new_slot: usize,
+                retained: bool,
+                old_own_sup: bool,
+                new_own_sup: bool,
+                sup_flush_all: bool,
+                sup_vas: &[u64],
+            ) {
+                self.0.push(Ev::Switch(
+                    old_slot,
+                    new_slot,
+                    retained,
+                    old_own_sup,
+                    new_own_sup,
+                    sup_flush_all,
+                    sup_vas.to_vec(),
+                ));
+            }
+        }
+        let mut m = window();
+        let mut s = Space {
+            window: m.as_mut_ptr().cast(),
+            ipa: IPA,
+            pool_pages: 512,
+            upper: true,
+            user: false,
+            tlb: Dedicated::default(),
+        };
+        s.init_slots(4);
+        s.tlb.0.clear();
+
+        // Populate slot 0 (PCID 0) with lower + compat user + non-global upper shadow.
+        s.map(0x10_0000, T1, true).unwrap();
+        s.user = true;
+        s.map(0x20_0000, T2, false).unwrap();
+        s.user = false;
+        let ng_va = HIGH_BASE + 0x5000;
+        s.map(ng_va, T1, true).unwrap();
+        let slot0_lower0 = s.get(bank_root(0, LOWER_ROOT), 0);
+        let slot0_compat0 = s.get(bank_root(0, COMPAT_L1), 0);
+        assert_ne!(slot0_lower0, 0);
+        assert_ne!(slot0_compat0, 0);
+
+        // Switch to PCID 10 (slot 1): passes both ng_va and slot 0's lower VA (0x10_0000) for targeted
+        // TLBI VAE1 under the shared supervisor ASID, leaves slot 0's dedicated roots intact, and never
+        // flushes the shared supervisor ASID whole.
+        assert_eq!(s.switch(10, true), Switch::New { slot: 1, evicted: false, dropped: 1 << 1 });
+        assert_eq!(
+            s.tlb.0,
+            vec![Ev::Switch(0, 1, false, false, false, false, vec![ng_va, 0x10_0000])],
+        );
+        assert_eq!(s.get(bank_root(0, LOWER_ROOT), 0), slot0_lower0);
+        assert_eq!(s.get(bank_root(0, COMPAT_L1), 0), slot0_compat0);
+        assert_eq!(s.descriptor(0x10_0000), 0);
+        s.map(0x30_0000, T2, true).unwrap();
+        let slot1_lower0 = s.get(bank_root(1, LOWER_ROOT), 0);
+        assert_ne!(slot1_lower0, 0);
+
+        // Switch back to PCID 0 (keep=true): Restored with retained=true, zero root copies, and only
+        // slot 1's lower VA (0x30_0000) invalidated under the shared supervisor ASID.
+        s.tlb.0.clear();
+        assert_eq!(s.switch(0, true), Switch::Restored { slot: 0, dropped: 0 });
+        assert_eq!(s.tlb.0, vec![Ev::Switch(1, 0, true, false, false, false, vec![0x30_0000])]);
+        // Exceeding SUP_LOWER_MAX on slot 0 promotes it to its own supervisor ASID; if non-global
+        // UPPER_ROOT entries were installed while on sup_shared, flush_shared_all is true so they
+        // cannot leak into another slot's sup_shared.
+        s.map(HIGH_BASE + 0x9000, T2, true).unwrap();
+        s.tlb.0.clear();
+        for i in 1..=SUP_LOWER_MAX {
+            s.map(0x10_0000 + (i as u64) * 4096, T1, true).unwrap();
+        }
+        assert!(matches!(s.tlb.0.as_slice(), [Ev::Promote(0, vas, true)] if vas.len() == SUP_LOWER_MAX));
+        s.tlb.0.clear();
+        assert_eq!(s.switch(10, true), Switch::Restored { slot: 1, dropped: 0 });
+        assert_eq!(s.tlb.0, vec![Ev::Switch(0, 1, true, true, false, false, vec![HIGH_BASE + 0x9000])]);
+        assert_eq!(s.switch(0, true), Switch::Restored { slot: 0, dropped: 0 });
+        assert_eq!(s.descriptor(0x10_0000), T1 | LEAF);
+        s.user = true;
+        assert_eq!(s.descriptor(0x20_0000), T2 | LEAF | READ_ONLY);
+        s.user = false;
+        assert_eq!(s.get(bank_root(1, LOWER_ROOT), 0), slot1_lower0);
+
+        // reset_current_and_kept invalidates kept+slot 0 only, preserving slot 1's roots.
+        s.tlb.0.clear();
+        assert_eq!(s.reset_current_and_kept(0), 0);
+        assert_eq!(s.tlb.0, vec![Ev::KeptAndSlot(0)]);
+        assert_eq!(s.get(bank_root(0, LOWER_ROOT), 0), 0);
+        assert_eq!(s.get(bank_root(1, LOWER_ROOT), 0), slot1_lower0);
+
+        // drop_pcid on inactive slot 1 empties slot 1's dedicated roots.
+        assert_eq!(s.drop_pcid(10), 1 << 1);
+        assert_eq!(s.get(bank_root(1, LOWER_ROOT), 0), 0);
+
+        // empty_current_for_capacity invalidates only the current slot.
+        s.tlb.0.clear();
+        assert_eq!(s.empty_current_for_capacity(), 0);
+        assert_eq!(s.tlb.0, vec![Ev::Slot(0)]);
     }
 }

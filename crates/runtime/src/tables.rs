@@ -5,20 +5,45 @@
 //! M2 checkpoint C: user code that is not 64-bit code runs under a third pair of roots with a third ASID, which reach the
 //! user space's shadows below 4 GiB and no other guest address (`shadow::COMPAT_LOWER_ROOT`).
 use super::*;
-use natemu_abi::shadow::{CLASS_ROOTS, Error, Fill, Maintenance, Space, Switch, asids, pool_pages};
+use natemu_abi::shadow::{
+    ASID_RETAIN_OFFSET, CLASS_ROOTS, COMPAT_L1, COMPAT_LOWER_ROOT, CURRENT_SLOT_OFFSET, Error,
+    Fill, HIGH_BASE, LOWER_ROOT, Maintenance, OWN_SUP_MASK_OFFSET, SLOTS_MAX, Space, Switch,
+    USER_LOWER_ROOT, USER_UPPER_ROOT, asids, bank_root, pool_pages, retained_base, retained_decode,
+    retained_own_sup, retained_slot_asids,
+};
 
 const OUTPUT: u64 = 0x0000_ffff_ffff_f000;
 
-/// Local (non-broadcast) maintenance of this owner's ASIDs: each owner's tables are
-/// walked only by its own vCPU, and its entries are not global (they carry the ASID of
-/// their space, TTBR0_EL1[63:48]), so no other vCPU's entries are hit or invalidated.
-/// Shared tables would need the inner-shareable TLBI forms.
+#[inline(always)]
+fn retain_asids_on() -> bool {
+    // SAFETY: host writes `ASID_RETAIN_OFFSET` in this vCPU's private `STATE_OFFSET` page before entry.
+    unsafe { ((PRIVATE as usize + ASID_RETAIN_OFFSET) as *const u64).read_volatile() != 0 }
+}
+#[inline(always)]
+fn current_slot_word() -> usize {
+    // SAFETY: `CURRENT_SLOT_OFFSET` holds this vCPU's active shadow slot (`0..SLOTS_MAX`).
+    unsafe { (((PRIVATE as usize + CURRENT_SLOT_OFFSET) as *const u64).read_volatile() as usize) & (SLOTS_MAX - 1) }
+}
+#[inline(always)]
+fn own_sup_mask() -> u64 {
+    // SAFETY: `OWN_SUP_MASK_OFFSET` holds the bitmask of slots promoted to dedicated supervisor ASIDs.
+    unsafe { ((PRIVATE as usize + OWN_SUP_MASK_OFFSET) as *const u64).read_volatile() }
+}
+
+/// Local (non-broadcast) maintenance of this owner's 8-bit ASIDs: per-slot ASIDs when
+/// `retain_asids` is enabled (`vcpus <= 10`), else the classic 3-ASID/vCPU scheme (up to 64 vCPUs).
 pub struct Tlb {
-    /// The space's ASID and the owner's three (supervisor, user, compat), in TLBI operand position (bits 63:48).
+    /// Active space's ASID and the current slot's `[supervisor, user, compat]` ASIDs, in bits 63:48.
     asid: u64,
     all: [u64; 3],
+    user: bool,
+    retain_asids: bool,
+    ipa: u64,
 }
 impl Maintenance for Tlb {
+    fn dedicated_roots(&self) -> bool {
+        self.retain_asids
+    }
     /// Shadow-cost experiment (docs/work/shadow-fault-cost.md): no `isb`. A publish makes an empty slot (or a link
     /// to a zeroed table) valid, which needs no TLB maintenance (an invalid descriptor is never cached); the `dsb ishst`
     /// completes the store for the walker. Nothing at EL1 translates a guest address through the shadow tables (the
@@ -49,19 +74,22 @@ impl Maintenance for Tlb {
         }
     }
     fn invalidate(&mut self, va: u64) {
-        // TLBI VAE1 takes VA[55:12] and the ASID. M2 checkpoint C: a user shadow below 4 GiB is also reached through the
-        // compat root (the same leaf entry, `shadow::COMPAT_L1`), under its ASID.
         let page = (va >> 12) & ((1 << 44) - 1);
+        if self.retain_asids && !self.user && va >= HIGH_BASE && own_sup_mask() != 0 {
+            // Shared `UPPER_ROOT` may be cached under both `sup_shared` and promoted `sup_own(s)`:
+            // local `TLBI VAAE1` invalidates `va` across all ASIDs on this vCPU in one instruction.
+            unsafe { asm!("dsb ishst", "tlbi vaae1, {0}", "dsb ish", "isb", in(reg) page) };
+            return;
+        }
         unsafe { asm!("dsb ishst", "tlbi vae1, {0}", in(reg) page | self.asid) };
-        if self.asid == self.all[1] && va >> 32 == 0 {
+        if self.user && va >> 32 == 0 {
             unsafe { asm!("tlbi vae1, {0}", in(reg) page | self.all[2]) };
         }
         unsafe { asm!("dsb ish", "isb") }
     }
     fn invalidate_many(&mut self, base: u64, pages: &[u64; 8]) {
-        // One `dsb ishst` for the batch's stores, a TLBI VAE1 per page (and its compat alias, as `invalidate`), one
-        // `dsb ish; isb` (fault-around plan chunk 2).
-        let compat = self.asid == self.all[1] && base >> 32 == 0;
+        let shared_upper = self.retain_asids && !self.user && base >= HIGH_BASE && own_sup_mask() != 0;
+        let compat = self.user && base >> 32 == 0;
         unsafe { asm!("dsb ishst") };
         for (w, &bits) in pages.iter().enumerate() {
             let mut bits = bits;
@@ -69,41 +97,239 @@ impl Maintenance for Tlb {
                 let i = (w * 64) as u64 + u64::from(bits.trailing_zeros());
                 bits &= bits - 1;
                 let page = ((base + 4096 * i) >> 12) & ((1 << 44) - 1);
-                unsafe { asm!("tlbi vae1, {0}", in(reg) page | self.asid) };
-                if compat {
-                    unsafe { asm!("tlbi vae1, {0}", in(reg) page | self.all[2]) };
+                if shared_upper {
+                    unsafe { asm!("tlbi vaae1, {0}", in(reg) page) };
+                } else {
+                    unsafe { asm!("tlbi vae1, {0}", in(reg) page | self.asid) };
+                    if compat {
+                        unsafe { asm!("tlbi vae1, {0}", in(reg) page | self.all[2]) };
+                    }
                 }
             }
         }
         unsafe { asm!("dsb ish", "isb") }
     }
     fn invalidate_all(&mut self) {
-        let [s, u, c] = self.all;
+        if !self.retain_asids {
+            let [s, u, c] = self.all;
+            unsafe {
+                asm!("dsb ishst", "tlbi aside1, {0}", "tlbi aside1, {1}", "tlbi aside1, {2}", "dsb ish", "isb",
+                     in(reg) s, in(reg) u, in(reg) c)
+            }
+            return;
+        }
+        let base = retained_base(self.all[0] >> 48);
+        // Full reset clears `OWN_SUP_MASK`; if currently holding a promoted supervisor ASID, switch
+        // `TTBR0_EL1` back to `sup_shared` so hardware matches `OWN_SUP_MASK == 0`.
+        let root: u64;
+        unsafe { asm!("mrs {0}, ttbr0_el1", out(reg) root) };
+        let loaded = root >> 48;
+        if loaded > base && loaded <= base + SLOTS_MAX as u64 {
+            let new_ttbr0 = (root & OUTPUT) | (base << 48);
+            unsafe { asm!("msr ttbr0_el1, {0}", "isb", in(reg) new_ttbr0) };
+            self.all[0] = base << 48;
+            if !self.user {
+                self.asid = base << 48;
+            }
+        }
+        unsafe { asm!("dsb ishst", "tlbi aside1, {0}", in(reg) base << 48) };
+        for s in 0..SLOTS_MAX as u64 {
+            unsafe {
+                asm!(
+                    "tlbi aside1, {0}",
+                    "tlbi aside1, {1}",
+                    "tlbi aside1, {2}",
+                    in(reg) (base + 1 + s) << 48,
+                    in(reg) (base + 9 + s) << 48,
+                    in(reg) (base + 17 + s) << 48,
+                );
+            }
+        }
+        unsafe { asm!("dsb ish", "isb") }
+    }
+    fn invalidate_slot(&mut self, slot: usize) {
+        if !self.retain_asids {
+            self.invalidate_all();
+            return;
+        }
+        let base = retained_base(self.all[0] >> 48);
+        let sup_own = retained_own_sup(base, slot);
+        let [_, u, c] = retained_slot_asids(base, slot, false).map(|a| a << 48);
+        // `empty_current` cleared bit `slot` in `OWN_SUP_MASK`; switch back to `sup_shared` if needed.
+        let root: u64;
+        unsafe { asm!("mrs {0}, ttbr0_el1", out(reg) root) };
+        if root >> 48 == sup_own {
+            let new_ttbr0 = (root & OUTPUT) | (base << 48);
+            unsafe { asm!("msr ttbr0_el1, {0}", "isb", in(reg) new_ttbr0) };
+            self.all[0] = base << 48;
+            if !self.user {
+                self.asid = base << 48;
+            }
+        }
         unsafe {
-            asm!("dsb ishst", "tlbi aside1, {0}", "tlbi aside1, {1}", "tlbi aside1, {2}", "dsb ish", "isb",
-                 in(reg) s, in(reg) u, in(reg) c)
+            asm!(
+                "dsb ishst",
+                "tlbi aside1, {0}",
+                "tlbi aside1, {1}",
+                "tlbi aside1, {2}",
+                "tlbi aside1, {3}",
+                "dsb ish",
+                "isb",
+                in(reg) base << 48,
+                in(reg) sup_own << 48,
+                in(reg) u,
+                in(reg) c,
+            );
+        }
+    }
+    fn invalidate_kept_and_slot(&mut self, slot: usize) {
+        if !self.retain_asids {
+            self.invalidate_all();
+            return;
+        }
+        let base = retained_base(self.all[0] >> 48);
+        let sup_own = retained_own_sup(base, slot);
+        let [_, u, c] = retained_slot_asids(base, slot, false).map(|a| a << 48);
+        let root: u64;
+        unsafe { asm!("mrs {0}, ttbr0_el1", out(reg) root) };
+        if root >> 48 == sup_own {
+            let new_ttbr0 = (root & OUTPUT) | (base << 48);
+            unsafe { asm!("msr ttbr0_el1, {0}", "isb", in(reg) new_ttbr0) };
+            self.all[0] = base << 48;
+            if !self.user {
+                self.asid = base << 48;
+            }
+        }
+        let mut promoted = own_sup_mask() | (1u64 << slot);
+        unsafe { asm!("dsb ishst", "tlbi aside1, {0}", in(reg) base << 48) };
+        while promoted != 0 {
+            let s = u64::from(promoted.trailing_zeros());
+            promoted &= promoted - 1;
+            unsafe { asm!("tlbi aside1, {0}", in(reg) (base + 1 + s) << 48) };
+        }
+        unsafe {
+            asm!(
+                "tlbi aside1, {0}",
+                "tlbi aside1, {1}",
+                "dsb ish",
+                "isb",
+                in(reg) u,
+                in(reg) c,
+            );
+        }
+    }
+    fn promote_slot_sup(&mut self, slot: usize, old_lower_vas: &[u64], flush_shared_all: bool) {
+        if !self.retain_asids {
+            return;
+        }
+        let base = retained_base(self.all[0] >> 48);
+        let sup_shared = base << 48;
+        let sup_own = retained_own_sup(base, slot);
+        let root: u64;
+        unsafe { asm!("mrs {0}, ttbr0_el1", out(reg) root) };
+        unsafe { asm!("dsb ishst") };
+        if root >> 48 == base {
+            // Currently running under `sup_shared`: switch to `sup_own(slot)` before invalidating
+            // `sup_shared` entries so speculation cannot re-fill `sup_shared`.
+            let new_ttbr0 = (root & OUTPUT) | (sup_own << 48);
+            unsafe { asm!("msr ttbr0_el1, {0}", "isb", in(reg) new_ttbr0) };
+        }
+        unsafe { asm!("tlbi aside1, {0}", in(reg) sup_own << 48) };
+        if flush_shared_all {
+            unsafe { asm!("tlbi aside1, {0}", in(reg) sup_shared) };
+        } else {
+            for &va in old_lower_vas {
+                let page = (va >> 12) & ((1 << 44) - 1);
+                unsafe { asm!("tlbi vae1, {0}", in(reg) page | sup_shared) };
+            }
+        }
+        unsafe { asm!("dsb ish", "isb") };
+        self.all[0] = sup_own << 48;
+        if !self.user {
+            self.asid = sup_own << 48;
+        }
+    }
+    fn finish_switch(
+        &mut self,
+        old_slot: usize,
+        new_slot: usize,
+        retained: bool,
+        old_own_sup: bool,
+        new_own_sup: bool,
+        sup_flush_all: bool,
+        sup_vas: &[u64],
+    ) {
+        if !self.retain_asids {
+            self.invalidate_all();
+            return;
+        }
+        let base = retained_base(self.all[0] >> 48);
+        let old_sup = (if old_own_sup { base + 1 + old_slot as u64 } else { base }) << 48;
+        let new_asids = retained_slot_asids(base, new_slot, new_own_sup);
+        let [sup_new, u_new, c_new] = new_asids.map(|a| a << 48);
+        let need_tlbi = sup_flush_all || !sup_vas.is_empty() || !retained;
+        if need_tlbi {
+            unsafe { asm!("dsb ishst") };
+        }
+        let root: u64;
+        unsafe { asm!("mrs {0}, ttbr0_el1", out(reg) root) };
+        let loaded = root >> 48;
+        let (class, _, _) = retained_decode(loaded, old_slot, if old_own_sup { 1u64 << old_slot } else { 0 });
+        if new_slot != old_slot || loaded != new_asids[class] {
+            load_roots_for(self.ipa, old_slot, class, new_slot, class, new_asids[class]);
+            self.all = [sup_new, u_new, c_new];
+            self.asid = self.all[self.user as usize];
+        }
+        if need_tlbi {
+            if sup_flush_all {
+                unsafe { asm!("tlbi aside1, {0}", in(reg) old_sup) };
+            } else {
+                for &va in sup_vas {
+                    let page = (va >> 12) & ((1 << 44) - 1);
+                    unsafe { asm!("tlbi vae1, {0}", in(reg) page | old_sup) };
+                }
+            }
+            if !retained {
+                unsafe {
+                    asm!(
+                        "tlbi aside1, {0}",
+                        "tlbi aside1, {1}",
+                        in(reg) u_new,
+                        in(reg) c_new,
+                    );
+                }
+            }
+            unsafe { asm!("dsb ish", "isb") };
         }
     }
 }
 
-/// The owner's `user` (CPL 3) or supervisor space; the window's IPA and the ASIDs come from its TTBR0 (whichever
-/// root it holds: `shadow::asids`), and the upper half is in use unless TCR_EL1.EPD1 (bit 23) disables TTBR1 walks. Every
-/// owner has ASIDs of its own (never 0) and tags each space's shadows with that space's. The compat root has no space
-/// of its own: its shadows are the user space's below 4 GiB. Its tables come from the first `Control::shadow_pool_pages`
-/// pages of the owner's pool reservation (`shadow::POOL_OFFSET`, after the resident's text block).
+/// The owner's `user` (CPL 3) or supervisor space.
 pub fn space(user: bool) -> Space<Tlb> {
     let (root, tcr): (u64, u64);
     unsafe { asm!("mrs {0}, ttbr0_el1", "mrs {1}, tcr_el1", out(reg) root, out(reg) tcr) };
-    let (class, all) = asids(root >> 48);
+    let retain_asids = retain_asids_on();
+    let (class, slot, all) = if retain_asids {
+        retained_decode(root >> 48, current_slot_word(), own_sup_mask())
+    } else {
+        let (c, a) = asids(root >> 48);
+        (c, 0, a)
+    };
+    let lower = if retain_asids {
+        bank_root(slot, CLASS_ROOTS[class][0])
+    } else {
+        CLASS_ROOTS[class][0]
+    };
+    let ipa = (root & OUTPUT) - lower as u64;
     let all = all.map(|a| a << 48);
     Space {
         window: PRIVATE as *mut u8,
-        ipa: (root & OUTPUT) - CLASS_ROOTS[class][0] as u64,
+        ipa,
         // The launch's pool size (checked at start), bounded by the reservation whatever the field holds.
         pool_pages: pool_pages(crate::cache::control().shadow_pool_pages),
         upper: tcr & 1 << 23 == 0,
         user,
-        tlb: Tlb { asid: all[user as usize], all },
+        tlb: Tlb { asid: all[user as usize], all, user, retain_asids, ipa },
     }
 }
 /// The space of an access at `cpl`: x86 grants supervisor rights at CPL 0-2, user rights at 3.
@@ -111,36 +337,54 @@ fn user(cpl: u64) -> bool {
     cpl == 3
 }
 
+/// Loads the roots and ASID for `(new_slot, new_class)`. When TTBR1's upper root does not change
+/// (e.g., supervisor-to-supervisor slot switches where `UPPER_ROOT` is shared), updating TTBR0 alone
+/// switches both the lower root and the active ASID with a single `msr ttbr0_el1; isb`.
+#[inline]
+fn load_roots_for(
+    ipa: u64,
+    old_slot: usize,
+    old_class: usize,
+    new_slot: usize,
+    new_class: usize,
+    asid: u64,
+) {
+    let old_upper = bank_root(old_slot, CLASS_ROOTS[old_class][1]);
+    let [lower, upper] = CLASS_ROOTS[new_class].map(|r| bank_root(new_slot, r));
+    let (ttbr0, ttbr1) = ((ipa + lower as u64) | asid << 48, ipa + upper as u64);
+    unsafe {
+        if upper == old_upper {
+            asm!("msr ttbr0_el1, {0}", "isb", in(reg) ttbr0);
+            return;
+        }
+        asm!("mrs {t}, tcr_el1", "orr {d}, {t}, #0x800000", "msr tcr_el1, {d}", "isb",
+             "msr ttbr1_el1, {t1}", "msr ttbr0_el1, {t0}", "isb", "msr tcr_el1, {t}",
+             t = out(reg) _, d = out(reg) _, t0 = in(reg) ttbr0, t1 = in(reg) ttbr1);
+        if old_slot != new_slot {
+            asm!("isb");
+        }
+    }
+}
+
 /// Loads the roots of `cpl` (TTBR0 with its ASID, and TTBR1), unless they are loaded: called before every entry
-/// into generated code, so a CPL change needs no flush. M2 checkpoint C: with `compat` (code that is not 64-bit) CPL 3
-/// runs under the compat root, which maps the user space's shadows below 4 GiB and no other guest address, so a native
-/// address above 4 GiB always aborts and the resident makes the access at the wrapped address (`access_aborted`). All
-/// lower roots map the resident's private region alike,
-/// and all upper roots the guest-state page's EL0 alias (G1, `cache::Control::guest_state_va`, an upper-root entry below 256
-/// that no shadow uses). TTBR1 carries no ASID (TCR_EL1.A1 = 0: TTBR0's tags both halves), so TTBR1 walks are disabled
-/// (EPD1) while the roots change: no walk ever pairs one space's upper root with the other's ASID. EPD1 is set only
-/// inside this function, at EL1 with generated code not running, and its clear is written before it returns, so the alias is
-/// walkable whenever generated code runs. That clear has no `isb` of its own (docs/restructure/isb-eret.md): every caller
-/// goes on to the `eret` into generated code, a context synchronization event (SCTLR_EL1.EOS, checked at start), and
-/// nothing at EL1 in between walks TTBR1 or reads TCR_EL1 but directly: the resident lives in the lower half, IRQs masked.
+/// into generated code, so a CPL change needs no flush.
 #[inline]
 pub fn select(cpl: u64, compat: bool) {
     let root: u64;
     unsafe { asm!("mrs {0}, ttbr0_el1", out(reg) root) };
-    // Select the ASID with its class. Indexing the three ASIDs dynamically spills all three even on a hit.
-    let (loaded, [supervisor, user64, user32]) = asids(root >> 48);
+    let retain_asids = retain_asids_on();
+    let (loaded, slot, [supervisor, user64, user32]) = if retain_asids {
+        retained_decode(root >> 48, current_slot_word(), own_sup_mask())
+    } else {
+        let (c, a) = asids(root >> 48);
+        (c, 0, a)
+    };
     let (class, asid) = if !user(cpl) { (0, supervisor) } else if compat { (2, user32) } else { (1, user64) };
-    if loaded == class {
+    if loaded == class && (root >> 48) == asid {
         return;
     }
-    let ipa = (root & OUTPUT) - CLASS_ROOTS[loaded][0] as u64;
-    let [lower, upper] = CLASS_ROOTS[class];
-    let (ttbr0, ttbr1) = ((ipa + lower as u64) | asid << 48, ipa + upper as u64);
-    unsafe {
-        asm!("mrs {t}, tcr_el1", "orr {d}, {t}, #0x800000", "msr tcr_el1, {d}", "isb",
-             "msr ttbr1_el1, {t1}", "msr ttbr0_el1, {t0}", "isb", "msr tcr_el1, {t}",
-             t = out(reg) _, d = out(reg) _, t0 = in(reg) ttbr0, t1 = in(reg) ttbr1);
-    }
+    let ipa = (root & OUTPUT) - bank_root(slot, CLASS_ROOTS[loaded][0]) as u64;
+    load_roots_for(ipa, slot, loaded, slot, class, asid);
 }
 
 /// Shadow-cost fix (docs/work/shadow-fault-cost.md): sets `Control::ram_ipa`, the IPA of guest-physical 0 through
@@ -326,7 +570,30 @@ pub fn reset_current_and_kept(pcid: u64) -> usize {
 }
 /// PCID stage 2: `k` shadow slots ([`Space::init_slots`], at start; everything reset).
 pub fn init_slots(k: usize) {
-    space(false).init_slots(k)
+    let mut s = space(false);
+    s.init_slots(k);
+    if !s.tlb.retain_asids {
+        return;
+    }
+    // Copy slot 0's empty template roots (which carry entry 256 private region and guest-state alias)
+    // into slots 1..slots, linking each slot's compat root entry 0 to its own COMPAT_L1.
+    for slot in 1..s.slots() {
+        for root in [LOWER_ROOT, USER_LOWER_ROOT, USER_UPPER_ROOT, COMPAT_LOWER_ROOT, COMPAT_L1] {
+            unsafe {
+                s.window
+                    .add(root)
+                    .copy_to_nonoverlapping(s.window.add(bank_root(slot, root)), 4096);
+            }
+        }
+        let l1 = s.ipa + bank_root(slot, COMPAT_L1) as u64;
+        unsafe {
+            s.window
+                .add(bank_root(slot, COMPAT_LOWER_ROOT))
+                .cast::<u64>()
+                .write_volatile(l1 | 3);
+        }
+    }
+    s.tlb.publish();
 }
 /// PCID stage 2: a CR3 load of PCID `pcid` that may keep its entries (`keep`): [`Space::switch`].
 pub fn switch(pcid: u64, keep: bool) -> Switch {
