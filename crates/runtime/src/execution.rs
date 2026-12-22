@@ -5114,8 +5114,7 @@ fn pcid_forget(s: &State, pcid: Option<u64>) {
 pub(super) fn invlpg(s: &mut State, address: u64) {
     if paging::canonical(address) {
         let t0 = ticks();
-        let start = address & !(LARGE_PAGE - 1);
-        if tables::unmap_large(start).is_err() {
+        if tables::unmap_invlpg(address).is_err() {
             halt(s, stop::SHADOW)
         }
         root_cache::invalidate_va(s, address, true);
@@ -7279,7 +7278,6 @@ fn commit(s: &mut State, i: System, flush_all: bool) {
     }
     s.cpu.rip = segments::wrap(&s.cpu, s.cpu.rip.wrapping_add(u64::from(i.length)));
 }
-const LARGE_PAGE: u64 = 0x20_0000;
 
 /// MSR slot `at` of the vCPU's MSR record (`MSRS_VA`, its own; the host wrote the reset values), read and written.
 fn msr_get(at: usize) -> u64 {
@@ -7911,7 +7909,7 @@ fn translate(
             if writable && old & 1 != 0 && old & READ_ONLY != 0 {
                 s.upgrades += 1;
             }
-            install(s, va, t.gpa, writable, t.global && s.cpu.cr4 & CR4_PGE != 0);
+            install(s, va, t.gpa, writable, t.global && s.cpu.cr4 & CR4_PGE != 0, t.leaf_bytes != 4096);
             if s.cpu.cpl == 3 || va >> 47 == 0 {
                 root_cache::record_walk(s, &steps[..steps_len], va);
             }
@@ -8084,7 +8082,7 @@ unsafe fn abort_fast(frame_ptr: *mut NativeFrame, esr: u64, far: u64, elr: u64, 
     cache::control().memory_types[kind as usize] += 1;
     let writable = writable_write || on_read;
     let global = t.global && s.cpu.cr4 & CR4_PGE != 0;
-    let new_desc = install_with_old(s, address, t.gpa, writable, global, |s, old| {
+    let new_desc = install_with_old(s, address, t.gpa, writable, global, t.leaf_bytes != 4096, |s, old| {
         if writable && old & 1 != 0 && old & READ_ONLY != 0 {
             s.upgrades += 1;
         }
@@ -9473,7 +9471,7 @@ fn install_mapped(s: &mut State, va: u64, t: &paging::Translation, access: Acces
     crate::io_test::point(s.vcpu as usize, natemu_abi::execution::cache::io_test::MAPPED_BEFORE_INSTALL);
     let mut evicted = false;
     loop {
-        match tables::install(s.cpu.cpl, va, &region.memory(), t.gpa, writable, global) {
+        match tables::install(s.cpu.cpl, va, &region.memory(), t.gpa, writable, global, t.leaf_bytes != 4096) {
             Ok(()) => break,
             Err(shadow::Error::Capacity) if !evicted => {
                 reset_shadows(s);
@@ -9495,12 +9493,12 @@ fn install_rom(s: &mut State, va: u64, gpa: u64, global: bool) {
     tables::mark_global_in(s.cpu.cpl, va); // (as install_ones: the install does not see its leaf's G, so the slot's filter says it may be global)
     let image = mmio::roms();
     root_cache::mark_unretainable(tables::current_slot());
-    if tables::install(s.cpu.cpl, va, &image, gpa, false, global).is_ok() {
+    if tables::install(s.cpu.cpl, va, &image, gpa, false, global, true).is_ok() {
         return;
     }
     reset_shadows(s);
     s.evictions += 1;
-    if tables::install(s.cpu.cpl, va, &image, gpa, false, global).is_err() {
+    if tables::install(s.cpu.cpl, va, &image, gpa, false, global, true).is_err() {
         halt(s, stop::SHADOW)
     }
     root_cache::mark_unretainable(tables::current_slot());
@@ -9510,8 +9508,8 @@ fn install_rom(s: &mut State, va: u64, gpa: u64, global: bool) {
 /// table capacity exhaustion evicts every shadow once and retries. The eviction clears the writable bits: the bit is
 /// set again and the marks read again, and a page marked meanwhile is shadowed read-only (the access faults again and
 /// takes the code-write path).
-fn install(s: &mut State, va: u64, gpa: u64, writable: bool, global: bool) {
-    install_with_old(s, va, gpa, writable, global, |_, _| {});
+fn install(s: &mut State, va: u64, gpa: u64, writable: bool, global: bool, large: bool) {
+    install_with_old(s, va, gpa, writable, global, large, |_, _| {});
 }
 
 fn install_with_old(
@@ -9520,6 +9518,7 @@ fn install_with_old(
     gpa: u64,
     writable: bool,
     global: bool,
+    large: bool,
     on_old: impl FnOnce(&mut State, u64),
 ) -> u64 {
     // Waiting for a peer's split lock serves its shadow-drop request, which resets this vCPU's shadows and clears its writable
@@ -9533,7 +9532,7 @@ fn install_with_old(
             !cache::translated(gpa)
         }
     };
-    match tables::install_returning(s.cpu.cpl, va, &guest_ram(), gpa, writable, global) {
+    match tables::install_returning(s.cpu.cpl, va, &guest_ram(), gpa, writable, global, large) {
         Ok((old, new)) => {
             on_old(s, old);
             if writable {
@@ -9550,7 +9549,7 @@ fn install_with_old(
                 !cache::translated(gpa)
             };
             s.evictions += 1;
-            let Ok((_, new)) = tables::install_returning(s.cpu.cpl, va, &guest_ram(), gpa, writable, global) else {
+            let Ok((_, new)) = tables::install_returning(s.cpu.cpl, va, &guest_ram(), gpa, writable, global, large) else {
                 halt(s, stop::SHADOW)
             };
             on_old(s, 0);

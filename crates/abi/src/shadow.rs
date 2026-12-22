@@ -168,6 +168,11 @@ pub const NOT_GLOBAL: u64 = 1 << 11;
 /// AP[2]: read-only at both levels (AP 11).
 pub const READ_ONLY: u64 = 1 << 7;
 const TABLE: u64 = 3;
+/// Software-defined bit (ARMv8-A Stage-1 Table Descriptor bit 55, IGNORED by hardware) set on a
+/// level-2 table descriptor whenever any shadow in its 2 MiB leaf table came from a 2 MiB large
+/// guest leaf (or an unknown page size). When clear, `unmap_invlpg` drops only the single 4 KiB
+/// shadow page instead of wiping all 512 siblings in the 2 MiB region.
+const LARGE_TABLE: u64 = 1 << 55;
 const OUTPUT: u64 = 0x0000_ffff_ffff_f000;
 // The pool follows the resident's text block and precedes the cache's areas in the vCPU's block; in the private region it
 // lies below the metadata arena, the lowest of the areas above it (nothing else is mapped between). The host maps it in 2 MiB
@@ -455,11 +460,15 @@ impl<M: Maintenance> Space<M> {
         }
         Ok(Some(offset))
     }
-    /// `(table, index)` of `va`'s leaf entry; allocates missing tables when asked.
-    fn leaf(&mut self, va: u64, allocate: bool) -> Result<Option<(usize, usize)>, Error> {
+    /// `(l2_table, l2_index, leaf_table, leaf_index)` of `va`'s leaf entry; allocates missing tables when asked.
+    fn leaf_with_l2(&mut self, va: u64, allocate: bool) -> Result<Option<(usize, usize, usize, usize)>, Error> {
         let mut table = self.root(va)?;
+        let (mut l2_table, mut l2_index) = (0usize, 0usize);
         for level in 0..3 {
             let index = ((va >> (39 - 9 * level)) & 511) as usize;
+            if level == 2 {
+                (l2_table, l2_index) = (table, index);
+            }
             table = match self.next(self.get(table, index))? {
                 Some(next) => next,
                 None if allocate => {
@@ -476,27 +485,53 @@ impl<M: Maintenance> Space<M> {
                 None => return Ok(None),
             };
         }
-        Ok(Some((table, ((va >> 12) & 511) as usize)))
+        Ok(Some((l2_table, l2_index, table, ((va >> 12) & 511) as usize)))
+    }
+    /// `(table, index)` of `va`'s leaf entry; allocates missing tables when asked.
+    fn leaf(&mut self, va: u64, allocate: bool) -> Result<Option<(usize, usize)>, Error> {
+        Ok(self.leaf_with_l2(va, allocate)?.map(|(_, _, t, i)| (t, i)))
     }
 
     /// Map guest linear page `va` to native page `target` (an IPA). A changed
     /// valid entry is broken first: store 0, invalidate `va`, then store the
     /// new entry (break-before-make); this covers read-only → writable.
     pub fn map(&mut self, va: u64, target: u64, writable: bool) -> Result<(), Error> {
-        self.install(va, target, writable, false)
+        self.install(va, target, writable, false, false)
     }
     /// [`Space::map`] of a global translation (its leaf's G with CR4.PGE): in the kept half it survives a CR3 load.
     pub fn map_global(&mut self, va: u64, target: u64, writable: bool) -> Result<(), Error> {
-        self.install(va, target, writable, true)
+        self.install(va, target, writable, true, false)
+    }
+    /// Maps `va` to `target` with explicit guest-leaf size (`large`: true for 2 MiB guest leaves).
+    pub fn map_sized(&mut self, va: u64, target: u64, writable: bool, global: bool, large: bool) -> Result<(), Error> {
+        self.install(va, target, writable, global, large)
     }
     /// Maps `va` to `target` and returns `(old_descriptor, new_descriptor)`.
     pub fn map_returning(&mut self, va: u64, target: u64, writable: bool, global: bool) -> Result<(u64, u64), Error> {
-        self.install_returning(va, target, writable, global)
+        self.install_returning(va, target, writable, global, false)
     }
-    fn install(&mut self, va: u64, target: u64, writable: bool, global: bool) -> Result<(), Error> {
-        self.install_returning(va, target, writable, global).map(|_| ())
+    /// Maps `va` to `target` with explicit guest-leaf size and returns `(old_descriptor, new_descriptor)`.
+    pub fn map_returning_sized(
+        &mut self,
+        va: u64,
+        target: u64,
+        writable: bool,
+        global: bool,
+        large: bool,
+    ) -> Result<(u64, u64), Error> {
+        self.install_returning(va, target, writable, global, large)
     }
-    fn install_returning(&mut self, va: u64, target: u64, writable: bool, global: bool) -> Result<(u64, u64), Error> {
+    fn install(&mut self, va: u64, target: u64, writable: bool, global: bool, large: bool) -> Result<(), Error> {
+        self.install_returning(va, target, writable, global, large).map(|_| ())
+    }
+    fn install_returning(
+        &mut self,
+        va: u64,
+        target: u64,
+        writable: bool,
+        global: bool,
+        large: bool,
+    ) -> Result<(u64, u64), Error> {
         if va & 4095 != 0 || target & !OUTPUT != 0 {
             return Err(Error::Misaligned);
         }
@@ -504,7 +539,13 @@ impl<M: Maintenance> Space<M> {
         if (target.wrapping_sub(self.ipa) as usize) < OWN_END {
             return Err(Error::Private);
         }
-        let (table, index) = self.leaf(va, true)?.ok_or(Error::Corrupt)?;
+        let (l2_table, l2_index, table, index) = self.leaf_with_l2(va, true)?.ok_or(Error::Corrupt)?;
+        if large {
+            let l2 = self.get(l2_table, l2_index);
+            if l2 & LARGE_TABLE == 0 {
+                self.set(l2_table, l2_index, l2 | LARGE_TABLE);
+            }
+        }
         if global && !self.kept(va) {
             self.mark_global(va);
         }
@@ -540,6 +581,37 @@ impl<M: Maintenance> Space<M> {
                 self.set(table, index, 0);
                 self.tlb.invalidate(va & !4095);
             }
+        }
+        Ok(())
+    }
+    /// Removes the shadow(s) covering `va` for an x86 `INVLPG`: when the 2 MiB leaf table holds
+    /// only 4 KiB guest shadows (`LARGE_TABLE` clear on the L2 descriptor), clears only the single
+    /// 4 KiB page `va`; otherwise clears the entire 2 MiB leaf table and resets `LARGE_TABLE`.
+    pub fn unmap_invlpg(&mut self, va: u64) -> Result<(), Error> {
+        let Some((l2_table, l2_index, table, index)) = self.leaf_with_l2(va & !4095, false)? else {
+            return Ok(());
+        };
+        let l2 = self.get(l2_table, l2_index);
+        if l2 & LARGE_TABLE == 0 {
+            if self.get(table, index) & 1 != 0 {
+                self.set(table, index, 0);
+                self.tlb.invalidate(va & !4095);
+            }
+            return Ok(());
+        }
+        let start = va & !0x1f_ffff;
+        let mut cleared = [0u64; 8];
+        for i in 0..512 {
+            if self.get(table, i) & 1 != 0 {
+                self.set(table, i, 0);
+                cleared[i / 64] |= 1 << (i % 64);
+            }
+        }
+        self.set(l2_table, l2_index, l2 & !LARGE_TABLE);
+        if cleared != [0; 8] {
+            self.tlb.invalidate_many(start, &cleared);
+        } else {
+            self.tlb.publish();
         }
         Ok(())
     }
@@ -1156,6 +1228,37 @@ mod tests {
         s.unmap_large(0x80_0000).unwrap();
         s.unmap_large(0x20_0000).unwrap();
         assert_eq!(s.tlb.0.len(), 4);
+    }
+
+    #[test]
+    fn unmap_invlpg_is_4k_exact_unless_large_leaf_installed() {
+        let mut m = window();
+        let mut s = space(&mut m, POOL_MAX_PAGES);
+        // Install 4 KiB shadows only (large = false).
+        for va in [0x20_0000, 0x20_1000, 0x20_2000] {
+            s.map_sized(va, 0x4007_0000, false, false, false).unwrap();
+        }
+        s.tlb.0.clear();
+        s.unmap_invlpg(0x20_1234).unwrap();
+        // Only 0x20_1000 cleared and invalidated; siblings survive.
+        assert_eq!(s.tlb.0, vec![0x20_1000]);
+        assert_eq!(s.descriptor(0x20_1000), 0);
+        assert_ne!(s.descriptor(0x20_0000), 0);
+        assert_ne!(s.descriptor(0x20_2000), 0);
+        // Install a 2 MiB large shadow in the same region: INVLPG now clears the entire 2 MiB region and resets LARGE_TABLE.
+        s.map_sized(0x20_3000, 0x4007_0000, false, false, true).unwrap();
+        s.tlb.0.clear();
+        s.unmap_invlpg(0x20_0000).unwrap();
+        assert_eq!(s.tlb.0, vec![0x20_0000, 0x20_2000, 0x20_3000, MANY]);
+        assert_eq!([0x20_0000, 0x20_2000, 0x20_3000].map(|va| s.descriptor(va)), [0; 3]);
+        // Subsequent 4 KiB installs in the same region are 4 KiB-exact again.
+        s.map_sized(0x20_4000, 0x4007_0000, false, false, false).unwrap();
+        s.map_sized(0x20_5000, 0x4007_0000, false, false, false).unwrap();
+        s.tlb.0.clear();
+        s.unmap_invlpg(0x20_4000).unwrap();
+        assert_eq!(s.tlb.0, vec![0x20_4000]);
+        assert_eq!(s.descriptor(0x20_4000), 0);
+        assert_ne!(s.descriptor(0x20_5000), 0);
     }
     /// The default `invalidate_many` (host-side maintenance) invalidates each page of the batch, in order.
     #[test]

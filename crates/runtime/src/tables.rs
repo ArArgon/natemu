@@ -1,7 +1,7 @@
 //! This owner's native translation tables: guest shadows through
 //! `natemu_abi::shadow::Space`, with maintenance on this CPU. Two shadow spaces, one per x86 privilege class
 //! (supervisor: CPL 0-2; user: CPL 3), each with its own roots and ASID; generated code always runs with the space of
-//! the vCPU's CPL loaded ([`select`]), and every removal hits both ([`unmap_large`], [`reset`]).
+//! the vCPU's CPL loaded ([`select`]), and every removal hits both ([`unmap_invlpg`], [`reset`]).
 //! M2 checkpoint C: user code that is not 64-bit code runs under a third pair of roots with a third ASID, which reach the
 //! user space's shadows below 4 GiB and no other guest address (`shadow::COMPAT_LOWER_ROOT`).
 use super::*;
@@ -218,8 +218,9 @@ pub fn install(
     gpa: u64,
     writable: bool,
     global: bool,
+    large: bool,
 ) -> Result<(), Error> {
-    install_returning(cpl, va, ram, gpa, writable, global).map(|_| ())
+    install_returning(cpl, va, ram, gpa, writable, global, large).map(|_| ())
 }
 /// [`install`], returning `(old_descriptor, new_descriptor)` (`old` is 0 after a slot capacity empty).
 pub fn install_returning(
@@ -229,17 +230,18 @@ pub fn install_returning(
     gpa: u64,
     writable: bool,
     global: bool,
+    large: bool,
 ) -> Result<(u64, u64), Error> {
     let page = ram.range(gpa & !4095, 4096).ok_or(Error::OutsideRam)?;
     let ipa = native(page as u64).ok_or(Error::OutsideRam)?;
     let mut space = space(user(cpl));
-    match space.map_returning(va & !4095, ipa, writable, global) {
+    match space.map_returning_sized(va & !4095, ipa, writable, global, large) {
         Err(Error::Capacity) if space.current_full() => {
             let slot = space.empty_current_for_capacity();
             crate::cache::writers_dropped(1 << slot);
             crate::execution::root_cache::mark_unretainable(slot);
             crate::cache::control().pcid_switch[natemu_abi::execution::cache::pcid_switch::CAPACITY] += 1;
-            space.map_returning(va & !4095, ipa, writable, global).map(|(_, new)| (0, new))
+            space.map_returning_sized(va & !4095, ipa, writable, global, large).map(|(_, new)| (0, new))
         }
         other => other,
     }
@@ -288,13 +290,15 @@ pub fn valid_table(cpl: u64, va: u64, range: core::ops::Range<usize>) -> Result<
 pub fn install_ones(cpl: u64, va: u64) -> Result<(), Error> {
     let mut space = space(user(cpl));
     space.mark_global(va);
-    retry_capacity(&mut space, |space| space.map(va & !4095, natemu_abi::ALL_ONES_IPA, false))
+    retry_capacity(&mut space, |space| {
+        space.map_sized(va & !4095, natemu_abi::ALL_ONES_IPA, false, false, true)
+    })
 }
-/// Removes the shadows of the 2 MiB-aligned range holding `va` from both spaces (an INVLPG). An address no space can map
-/// (the gap, or the upper half with TTBR1 walks off) has no shadow: nothing to remove.
-pub fn unmap_large(va: u64) -> Result<(), Error> {
+/// Removes shadows for an x86 `INVLPG` from both spaces: 4 KiB-exact when the 2 MiB leaf table
+/// holds only 4 KiB shadows, or the entire 2 MiB region when a large shadow was installed there.
+pub fn unmap_invlpg(va: u64) -> Result<(), Error> {
     for user in [false, true] {
-        match space(user).unmap_large(va) {
+        match space(user).unmap_invlpg(va) {
             Ok(()) | Err(Error::Noncanonical) => {}
             Err(e) => return Err(e),
         }
