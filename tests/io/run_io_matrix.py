@@ -214,6 +214,7 @@ def prepare(args):
     args.out.mkdir(parents=True, exist_ok=False)
     root = args.out / 'rootfs'
     clone(args.block_inputs / 'rootfs', root)
+    admission.restore_manifest_modes(root, pin['rootfs'])
     shutil.copytree(args.fio_prep / 'rootfs', root, symlinks=True, dirs_exist_ok=True)
     if digest(root / 'bin/busybox') != pin['rootfs']['bin/busybox']['sha256']: raise ValueError('BusyBox overwritten')
     (root / 'sbin/init').write_text(INIT_PCI if args.transport == 'pci' else INIT); (root / 'sbin/init').chmod(0o755)

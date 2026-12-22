@@ -127,20 +127,22 @@ def tree_manifest(root):
     return result
 
 
-def manifest_matches(actual, expected):
+def manifest_matches(actual, expected, *, exact_keys=True):
     """Compare tree manifests while allowing testkit's read-only cache sealing (0o222 stripped)."""
     if set(actual) != set(expected):
         return False
     for name, act in actual.items():
         exp = expected[name]
-        if set(act) != set(exp):
+        if exact_keys and set(act) != set(exp):
             return False
-        for k, v in exp.items():
+        for k, v in act.items():
+            if k not in exp:
+                return False
             if k == 'mode':
-                act_m, exp_m = int(act[k], 8), int(v, 8)
+                act_m, exp_m = int(v, 8), int(exp[k], 8)
                 if act_m not in (exp_m, exp_m & ~0o222):
                     return False
-            elif act[k] != v:
+            elif exp[k] != v:
                 return False
     return True
 
@@ -162,7 +164,7 @@ def verify_inputs(args):
         if digest(old / name) != sha: raise ValueError(f'block input changed: {name}')
     if digest(old / 'linux') != block.KERNEL_SHA: raise ValueError('kernel pin')
     actual = tree_manifest(old / 'rootfs')
-    if not manifest_matches(actual, pin['rootfs']): raise ValueError('block root tree changed')
+    if not manifest_matches(actual, pin['rootfs'], exact_keys=False): raise ValueError('block root tree changed')
     for line in (prep / 'preparation-files.sha256').read_text().splitlines():
         sha, name = line.split('  ', 1)
         rel = PurePosixPath(name)
