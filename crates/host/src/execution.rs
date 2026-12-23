@@ -8045,6 +8045,12 @@ fn serve(
                 lap(compiler, crate::perf::INTERPRET);
                 continue;
             }
+            natemu_abi::mmio::REQUEST_DECODE => {
+                crate::mmio_decode::serve(area, &mut state)?;
+                area.write_record(exec::STATE_OFFSET, state);
+                lap(compiler, crate::perf::DEVICE);
+                continue;
+            }
             _ => return Err("translation exit without a request".into()),
         };
         let (began, cr3, rip, gpa, gpa2) = (

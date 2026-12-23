@@ -691,6 +691,10 @@ pub struct Boot {
     /// free after the display, with an INTx line after every other function's ([`place`]); its host input handle is
     /// [`Prepared::tablet`]. Default off (`machine.tablet`).
     pub tablet: bool,
+    /// Hyper-V TLFS enlightenments (`machine.hyperv`, default on): CPUID leaves `0x40000000..=0x40000005`,
+    /// `CPUID.1.ECX[31]`, synthetic MSRs (`0x40000000..=0x4000ffff`), and `ud2; ret` hypercalls. Off hides them for
+    /// legacy guests whose UEFI HAL misbehaves under `"Hv#1"` (e.g. Windows 7 UEFI SMP).
+    pub hyperv: bool,
     /// The display (`[display] device = "bochs"`, [`crate::display`]): QEMU's `bochs-display` as function 0 of the lowest
     /// PCI slot still free (after the test functions), no INTx line; BAR0 its framebuffer of `vram_mib` MiB of mapped
     /// device memory, the EDID's preferred mode `width` x `height` ([`crate::display::Spec::check`] refuses others). It
@@ -759,6 +763,7 @@ impl Boot {
             ps2: false,
             host_info: false,
             tablet: false,
+            hyperv: true,
             display: None,
             audio: false,
             profile: None,
@@ -893,8 +898,12 @@ impl Boot {
             self.debug.clone(),
         )?;
         let host = self.host_info.then(crate::host_info::host_info);
-        if let Some(info) = host {
-            backing.set_host_cpu(info.to_abi());
+        let mut host_cpu = host.map_or(natemu_abi::cpu::HostCpu::NONE, |info| info.to_abi());
+        if !self.hyperv {
+            host_cpu.flags |= natemu_abi::cpu::HOST_CPU_NO_HYPERV;
+        }
+        if host_cpu != natemu_abi::cpu::HostCpu::NONE {
+            backing.set_host_cpu(host_cpu);
         }
         let plan = plan_tables_with(
             self.vcpus,
@@ -994,8 +1003,16 @@ impl Boot {
             self.shared_code_mib,
             self.debug.clone(),
         )?;
-        if self.host_info {
-            backing.set_host_cpu(crate::host_info::host_info().to_abi());
+        let mut host_cpu = if self.host_info {
+            crate::host_info::host_info().to_abi()
+        } else {
+            natemu_abi::cpu::HostCpu::NONE
+        };
+        if !self.hyperv {
+            host_cpu.flags |= natemu_abi::cpu::HOST_CPU_NO_HYPERV;
+        }
+        if host_cpu != natemu_abi::cpu::HostCpu::NONE {
+            backing.set_host_cpu(host_cpu);
         }
         let loaded = boot::firmware::loaded(&firmware);
         let lost = self.lost_ticks;

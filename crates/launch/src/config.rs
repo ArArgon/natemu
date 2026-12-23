@@ -76,6 +76,8 @@ pub struct Config {
     pub tablet: bool,
     /// Host CPU/frequency/cache/SMBIOS pass-through (`machine.host_info`, default on); off keeps the static profile.
     pub host_info: bool,
+    /// Hyper-V enlightenments (`machine.hyperv`, default on); off hides CPUID `0x40000000..=0x40000005` and Hyper-V MSRs.
+    pub hyperv: bool,
     /// The ACPI multiprocessor wakeup mailbox (`machine.mailbox`, default on): the other processors wait on it; off,
     /// they wait for INIT and a start-up IPI, as on a PC.
     pub mailbox: bool,
@@ -208,6 +210,7 @@ impl Config {
             ps2: true,
             tablet: false,
             host_info: true,
+            hyperv: true,
             mailbox: true,
             shadow_pool_pages: None,
             shared_code_mib: None,
@@ -443,6 +446,7 @@ struct FMachine {
     ps2: Option<bool>,
     tablet: Option<bool>,
     host_info: Option<bool>,
+    hyperv: Option<bool>,
     mailbox: Option<bool>,
     on_reset: Option<String>,
     shadow_pool_pages: Option<toml::Value>,
@@ -649,6 +653,7 @@ fn apply_file(cfg: &mut Config, f: FileConfig, base: &Path) -> Res<()> {
         cfg.ps2 = m.ps2.unwrap_or(cfg.ps2);
         cfg.tablet = m.tablet.unwrap_or(cfg.tablet);
         cfg.host_info = m.host_info.unwrap_or(cfg.host_info);
+        cfg.hyperv = m.hyperv.unwrap_or(cfg.hyperv);
         cfg.mailbox = m.mailbox.unwrap_or(cfg.mailbox);
         if let Some(v) = m.on_reset {
             cfg.on_reset = Some(OnReset::parse(&v).map_err(|e| format!("{who}: machine.on_reset: {e}"))?);
@@ -812,7 +817,7 @@ fn apply_file(cfg: &mut Config, f: FileConfig, base: &Path) -> Res<()> {
 
 /// Every setting name `--set` accepts besides the debug keys ([`crate::debug::KEYS`]) and the per-device `disk.ID.*` and
 /// `nic.ID.*` (`set_key` has a handler for each; a test walks this table).
-pub const KEYS: [&str; 41] = [
+pub const KEYS: [&str; 42] = [
     "machine.ram",
     "machine.vcpus",
     "machine.transport",
@@ -825,6 +830,7 @@ pub const KEYS: [&str; 41] = [
     "machine.ps2",
     "machine.tablet",
     "machine.host_info",
+    "machine.hyperv",
     "machine.mailbox",
     "machine.on_reset",
     "machine.shadow_pool_pages",
@@ -953,6 +959,7 @@ fn set_key(cfg: &mut Config, key: &str, text: &str) -> Res<()> {
         "machine.ps2" => cfg.ps2 = boolish(text)?,
         "machine.tablet" => cfg.tablet = boolish(text)?,
         "machine.host_info" => cfg.host_info = boolish(text)?,
+        "machine.hyperv" => cfg.hyperv = boolish(text)?,
         "machine.mailbox" => cfg.mailbox = boolish(text)?,
         "machine.on_reset" => cfg.on_reset = Some(OnReset::parse(text)?),
         "machine.shadow_pool_pages" => cfg.shadow_pool_pages = Some(natemu::execution::parse_shadow_pool_pages(text)?),
@@ -1242,6 +1249,7 @@ pub fn to_boot(cfg: &Config, runtime: PathBuf, kernel: Vec<u8>, initrd: Option<V
     boot.ps2 = cfg.ps2;
     boot.tablet = cfg.tablet;
     boot.host_info = cfg.host_info;
+    boot.hyperv = cfg.hyperv;
     boot.mailbox = cfg.mailbox;
     if let Some(pages) = cfg.shadow_pool_pages {
         boot.shadow_pool_pages = pages;

@@ -323,6 +323,12 @@ pub fn install(
     devices.register_ports(p::RESET_PORT.into(), 1, at(crate::pm::RESET_REG))?;
     if !ps2 {
         devices.register_ports(crate::pm::KBD_PORT.into(), 1, at(crate::pm::KBD_REG))?;
+        if let Some(ports) = irqs.ports_table() {
+            ports.enabled.fetch_or(
+                natemu_abi::execution::cache::PORTS_PM_KBD,
+                std::sync::atomic::Ordering::Release,
+            );
+        }
     }
     Ok(Board {
         pit: pit_stats,

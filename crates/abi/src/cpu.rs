@@ -426,6 +426,10 @@ pub const fn power_on_msrs(bsp: bool) -> Msrs {
     out
 }
 
+/// [`HostCpu::flags`]: hide Hyper-V CPUID leaves (`0x40000000..=0x40000005`), clear `CPUID.1.ECX[31]`, and refuse
+/// Hyper-V synthetic MSRs / hypercalls (`machine.hyperv = false`).
+pub const HOST_CPU_NO_HYPERV: u32 = 1 << 0;
+
 /// Optional host CPU identity overrides passed from host to resident (zero-init = disabled: static profile).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
@@ -446,8 +450,8 @@ pub struct HostCpu {
     pub l2_kib: u32,
     /// L3 unified cache size in KiB (`0`: no L3 when L1/L2 are overridden; L2 is then shared across vCPUs).
     pub l3_kib: u32,
-    /// Padding to 80 bytes (16-byte size multiple; `HOST_CPU` is 64-byte aligned in `GLOBAL_VA`).
-    pub _pad: u32,
+    /// Partition-wide CPUID/MSR feature flags (`HOST_CPU_*`; `0` keeps the static profile defaults).
+    pub flags: u32,
 }
 
 impl Default for HostCpu {
@@ -467,8 +471,11 @@ impl HostCpu {
         l1i_kib: 0,
         l2_kib: 0,
         l3_kib: 0,
-        _pad: 0,
+        flags: 0,
     };
+    pub const fn hyperv_enabled(&self) -> bool {
+        self.flags & HOST_CPU_NO_HYPERV == 0
+    }
     pub const fn has_brand(&self) -> bool {
         self.brand[0] != 0
     }
@@ -566,7 +573,7 @@ pub fn cpuid_with_host(leaf: u32, sub: u32, d: &Dynamic, host: &HostCpu) -> [u32
         profile::MAX_BASIC_LEAF
     };
     let l = match leaf {
-        0x4000_0000..=profile::HYPERVISOR_LEAF => leaf,
+        0x4000_0000..=profile::HYPERVISOR_LEAF if host.hyperv_enabled() => leaf,
         0x4000_0000..=0x4fff_ffff => return [0; 4],
         0x8000_0000.. if leaf <= profile::MAX_EXT_LEAF => leaf,
         _ => leaf.min(max_basic),
@@ -628,6 +635,9 @@ pub fn cpuid_with_host(leaf: u32, sub: u32, d: &Dynamic, host: &HostCpu) -> [u32
         1 => {
             ebx = ebx & 0xffff | (d.vcpu as u32 & 0xff) << 24 | (n & 0xff) << 16;
             ecx |= bit(d.cr4, 18) << 27;
+            if !host.hyperv_enabled() {
+                ecx &= !(1 << 31);
+            }
             edx |= bit(d.apic_base, 11) << 9 | u32::from(n > 1) << 28;
         }
         // The terminator (cache type 0, EAX[4:0] = 0) stays all zeros (SDM Vol.2A CPUID leaf 4).
@@ -1113,6 +1123,12 @@ mod tests {
         assert_eq!(cpuid(0x4000_0003, 0, &d), [0x0000_0a7e, 0, 0, 0x0008_0100]);
         assert_eq!(cpuid(0x4000_0004, 0, &d), [0x0000_062c, 0x0000_0fff, 0, 0]);
         assert_eq!(cpuid(0x4000_0006, 0, &d), [0; 4]);
+
+        let no_hv = HostCpu { flags: HOST_CPU_NO_HYPERV, ..HostCpu::NONE };
+        assert_eq!(cpuid_with_host(1, 0, &d, &no_hv)[2] >> 31, 0);
+        for leaf in 0x4000_0000..=0x4000_0006 {
+            assert_eq!(cpuid_with_host(leaf, 0, &d, &no_hv), [0; 4], "leaf {leaf:#x}");
+        }
     }
 
     #[test]
@@ -1129,7 +1145,7 @@ mod tests {
             l1i_kib: 192,
             l2_kib: 16384,
             l3_kib: 0,
-            _pad: 0,
+            flags: 0,
         };
         let d = Dynamic {
             vcpus: 4,

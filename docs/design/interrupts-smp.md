@@ -29,7 +29,9 @@ code is the evidence; this page names where to look.
   in barriers, scoping non-global flushes by `address_space` / `HV_FLUSH_ALL_VIRTUAL_ADDRESS_SPACES`, retaining inactive
   non-PCID slots across non-global, range, and global flushes (`tlb_hv_global` -> `Space::reset_current_and_kept`) so
   `root_cache` validates them on return, and handling up to
-  32 VA ranges / 256 pages via a 4-slot shared pool in `HvGlobal` with generation-tagged `va_busy` handshaking).
+  32 VA ranges / 256 pages via a 4-slot shared pool in `HvGlobal` with generation-tagged `va_busy` handshaking). Controlled
+  by `machine.hyperv` (default `true`; `false` sets `HOST_CPU_NO_HYPERV` in `HostCpu::flags`, hiding CPUID
+  `0x40000000..=0x40000005` / `CPUID.1.ECX[31]` and refusing `0x40000000..=0x4000ffff` MSRs with `#GP`).
 
 ## Interrupts at instruction boundaries
 

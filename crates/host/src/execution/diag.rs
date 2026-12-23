@@ -67,6 +67,7 @@ fn request(r: u64) -> &'static str {
         exec::REQUEST_PAGE => "a non-RAM page read",
         exec::REQUEST_IRQ => "an interrupt controller access",
         exec::REQUEST_POWER_POLL => "the power-off drain",
+        natemu_abi::mmio::REQUEST_DECODE => "an MMIO instruction decode",
         _ => "no request",
     }
 }

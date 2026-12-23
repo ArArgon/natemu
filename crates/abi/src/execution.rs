@@ -77,7 +77,8 @@ use crate::{
 /// 72: Non-global upper-half supervisor code guards in per-slot `CTLB`: `Block::GUARDED_GLOBAL = 1 << 27` distinguishes
 /// `GTLB`-guarded blocks from `CTLB`-guarded blocks, and `ctlb_entry` packs 26-bit frame + bit 26 upper-half tag.
 /// 73: `cache::TABLE_PAGES` and `cache::IoWindow::tables_written` removed.
-pub const MODE: u64 = 73;
+/// 74: Partition-wide EL1 resident port mirrors (`cache::PORTS`, [`cache::ResidentPorts`]) in `GLOBAL_VA`.
+pub const MODE: u64 = 74;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -1117,7 +1118,8 @@ pub mod cache {
             <= META_BYTES
     );
     pub const LOOKUP_VA: u64 = PRIVATE + 0x3800_0000;
-    pub const LOOKUP_BYTES: usize = (ROOT_CACHE + crate::root_cache::BYTES).next_multiple_of(BLOCK);
+    pub const MMIO_CACHE: usize = (ROOT_CACHE + crate::root_cache::BYTES).next_multiple_of(4096);
+    pub const LOOKUP_BYTES: usize = (MMIO_CACHE + crate::mmio::CACHE_BYTES).next_multiple_of(BLOCK);
     /// Frame-keyed plan 8.2: the code TLB, user-class fetch translations as an ITLB holds them, one 2 MiB block after the
     /// data tables, mapped EL0 read-only in the user space's level 2 beside the guest-state alias ([`ctlb_block`]): a guarded
     /// block's stub loads its slot ([`ctlb_slot`]) and compares it with the entry its page and frame make ([`ctlb_entry`]).
@@ -1862,6 +1864,99 @@ pub mod cache {
     /// Partition-wide host CPU identity overrides (`crate::cpu::HostCpu`), written once by the host before vCPUs start.
     pub const HOST_CPU: usize = (HV_MSRS + core::mem::size_of::<HvGlobal>()).next_multiple_of(64);
     const _: () = assert!(HOST_CPU + core::mem::size_of::<crate::cpu::HostCpu>() <= CODE_PAGES && HOST_CPU % 64 == 0);
+    /// Partition-wide EL1 resident port mirrors ([`ResidentPorts`]), shared between host devices and vCPU residents.
+    pub const PORTS: usize = (HOST_CPU + core::mem::size_of::<crate::cpu::HostCpu>()).next_multiple_of(64);
+    pub const PORTS_PM: u32 = 1 << 0;
+    pub const PORTS_PM_KBD: u32 = 1 << 1;
+    pub const PORTS_RTC: u32 = 1 << 2;
+    pub const PORTS_PS2: u32 = 1 << 3;
+    pub const PORTS_ELCR: u32 = 1 << 4;
+
+    /// Consistent snapshot of host-owned RTC/CMOS state read by EL1 under [`ResidentPorts::rtc_seq`].
+    #[derive(Clone, Copy)]
+    pub struct RtcSnapshot {
+        pub next_event: u64,
+        pub base: i64,
+        pub last_update: u64,
+        pub offset: u64,
+        pub next_update: u64,
+        pub cmos_a: u8,
+        pub cmos_b: u8,
+        pub cmos_val: u8,
+    }
+
+    /// Partition-wide EL1 resident port mirrors in `GLOBAL_VA + PORTS` (`ports::local` in the resident).
+    /// Each device sets its [`PORTS_*`] bit only when installed; minimal test VMs leave it 0.
+    #[repr(C, align(64))]
+    pub struct ResidentPorts {
+        pub enabled: core::sync::atomic::AtomicU32,
+        pub pm_cnt: core::sync::atomic::AtomicU32,
+        pub elcr: core::sync::atomic::AtomicU32,
+        pub ps2_status: core::sync::atomic::AtomicU32,
+        pub clock_freq: core::sync::atomic::AtomicU64,
+        pub pm_timer_start: core::sync::atomic::AtomicU64,
+        pub rtc_index: core::sync::atomic::AtomicU32,
+        pub _pad0: u32,
+        pub rtc_seq: core::sync::atomic::AtomicU64,
+        pub rtc_next_event: core::sync::atomic::AtomicU64,
+        pub rtc_base: core::sync::atomic::AtomicI64,
+        pub rtc_last_update: core::sync::atomic::AtomicU64,
+        pub rtc_offset: core::sync::atomic::AtomicU64,
+        pub rtc_next_update: core::sync::atomic::AtomicU64,
+        pub rtc_cmos: [core::sync::atomic::AtomicU8; 128],
+    }
+    impl ResidentPorts {
+        /// Publishes a consistent RTC/CMOS snapshot from the host (single writer under the RTC mutex).
+        pub fn publish_rtc(
+            &self,
+            next_event: u64,
+            base: i64,
+            last_update: u64,
+            offset: u64,
+            next_update: u64,
+            cmos: &[u8; 128],
+        ) {
+            use core::sync::atomic::{Ordering::{Relaxed, Release}, fence};
+            let seq = self.rtc_seq.load(Relaxed);
+            self.rtc_seq.store(seq + 1, Relaxed);
+            fence(Release);
+            self.rtc_next_event.store(next_event, Relaxed);
+            self.rtc_base.store(base, Relaxed);
+            self.rtc_last_update.store(last_update, Relaxed);
+            self.rtc_offset.store(offset, Relaxed);
+            self.rtc_next_update.store(next_update, Relaxed);
+            for (dst, &src) in self.rtc_cmos.iter().zip(cmos.iter()) {
+                dst.store(src, Relaxed);
+            }
+            self.rtc_seq.store(seq + 2, Release);
+        }
+        /// Reads a consistent RTC/CMOS snapshot for register `idx` (`0..128`), retrying if a host update overlaps.
+        pub fn read_rtc(&self, idx: usize) -> RtcSnapshot {
+            use core::sync::atomic::{Ordering::{Acquire, Relaxed}, fence};
+            loop {
+                let seq = self.rtc_seq.load(Acquire);
+                if seq & 1 != 0 {
+                    core::hint::spin_loop();
+                    continue;
+                }
+                let snap = RtcSnapshot {
+                    next_event: self.rtc_next_event.load(Relaxed),
+                    base: self.rtc_base.load(Relaxed),
+                    last_update: self.rtc_last_update.load(Relaxed),
+                    offset: self.rtc_offset.load(Relaxed),
+                    next_update: self.rtc_next_update.load(Relaxed),
+                    cmos_a: self.rtc_cmos[10].load(Relaxed),
+                    cmos_b: self.rtc_cmos[11].load(Relaxed),
+                    cmos_val: self.rtc_cmos[idx & 0x7f].load(Relaxed),
+                };
+                fence(Acquire);
+                if self.rtc_seq.load(Relaxed) == seq {
+                    return snap;
+                }
+            }
+        }
+    }
+    const _: () = assert!(PORTS + core::mem::size_of::<ResidentPorts>() <= CODE_PAGES && PORTS % 64 == 0);
     /// One region as [`MappedRegions::read`] gives it: its guest-physical `base` and `len` (bytes), the resident's alias
     /// of its first byte (`alias`, at [`super::MAPPED_VA`] or above) and whether it decodes (`enabled` nonzero).
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -9668,7 +9763,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 73);
+        assert_eq!(MODE, 74);
         assert_eq!(cache::REGION, 1 << 29);
         assert_eq!(core::mem::offset_of!(cache::Block, span_lo), core::mem::offset_of!(cache::Block, spec) + 4);
         assert_eq!(core::mem::offset_of!(cache::Block, region_stops), core::mem::offset_of!(cache::Block, spec) + 6);
@@ -9714,6 +9809,8 @@ mod tests {
         assert_eq!(cache::HV_MSRS % 64, 0);
         assert!(cache::HOST_CPU + core::mem::size_of::<crate::cpu::HostCpu>() <= cache::CODE_PAGES);
         assert_eq!(cache::HOST_CPU % 64, 0);
+        assert!(cache::PORTS + core::mem::size_of::<cache::ResidentPorts>() <= cache::CODE_PAGES);
+        assert_eq!(cache::PORTS % 64, 0);
         assert!(cache::io_test::MARK_AWAY_WAITS + 8 <= cache::io_test::STRIDE);
     }
 

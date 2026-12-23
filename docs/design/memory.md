@@ -199,11 +199,16 @@ reads and writes directly; the primitive the Bochs display stands on.
   MMIO; RAM-only completion paths (atomics' emulation, DMA) must not take it. String instructions (`MOVS`, `STOS`,
   `LODS`, `CMPS`, `SCAS`) execute element by element through unified `execution/strings.rs`, handling RAM, mapped device
   memory, ROM, unassigned reads/writes, and claimed device MMIO (`fexc_mmio.inc` `StringCompletion` records on translated
-  sites, including bulk `FexcRepMovs`/`FexcRepStos`, and the compat-32 `FS`/`GS` system transaction). Plain non-writeback
-  SIMD/FP stores without a scalar completion record (such as `MOVUPS` or `VMOVDQU`) to confirmed unassigned/ROM pages,
-  or to currently undecoded PCI memory-window pages (e.g., a framebuffer BAR temporarily disabled during guest PCI
-  re-enumeration, classified live via `Direct::page_claim`), are dropped (`mmio::drop_unassigned_store`, still honoring
-  `--strict-unassigned` outside the PCI window and mapped-region remap retries).
+  sites, including bulk `FexcRepMovs`/`FexcRepStos`, and the compat-32 `FS`/`GS` system transaction). Non-MOV scalar,
+  atomic, stack, control, and SSE/AVX instructions reaching a device page without a fast `Completion` record (in both
+  64-bit and 32-bit compatibility modes) are decoded once by the host via `iced-x86` (`natemu_abi::mmio::REQUEST_DECODE`,
+  cached per-vCPU in `LOOKUP_VA + MMIO_CACHE` keyed by `(bits, rip, bytes)`) and completed in `mmio::emulate_mmio`
+  through `mmio::transfer`; the boot-time interpreter (`execution/interpret.rs`) also routes single-page data accesses on
+  device pages through `mmio::transfer` while continuing to refuse system-table accesses (`lgdt`, far transfers). Plain
+  non-writeback SIMD/FP stores without a scalar completion record (such as `MOVUPS` or `VMOVDQU`) to confirmed
+  unassigned/ROM pages, or to currently undecoded PCI memory-window pages (e.g., a framebuffer BAR temporarily disabled
+  during guest PCI re-enumeration, classified live via `Direct::page_claim`), are dropped (`mmio::drop_unassigned_store`,
+  still honoring `--strict-unassigned` outside the PCI window and mapped-region remap retries).
 - **Users:** the Bochs display's framebuffer BAR (`crates/host/src/display/`) and natemu's own test function
   (`pci/mapped_testdev.rs`, `[debug] mapped_testdev`).
 

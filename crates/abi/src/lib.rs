@@ -33,6 +33,7 @@ pub mod guest_memory;
 pub mod half;
 pub mod interp;
 pub mod lapic;
+pub mod mmio;
 pub mod page_study;
 pub mod paging;
 pub mod pic;

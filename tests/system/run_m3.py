@@ -306,31 +306,27 @@ def refusal_cases():
     def refused(why):
         def check(out):
             p = []
-            if (out['stop'], out['reason'].split()[0]) != ('resident', 'unsupported_mmio'): p.append(f"stop {out['stop']} {out['reason']}")
+            if (out['stop'], out['reason'].split()[0] if out['reason'] else '') != ('resident', 'unsupported_mmio'):
+                p.append(f"stop {out['stop']} {out['reason']}")
             if out['mmio']['status'] != why: p.append(f"status {out['mmio']['status']} != {why}")
             if int(out['rip'], 0) != CODE: p.append(f"rip {out['rip']}")
             if touched(out): p.append('device touched')
             return p
         return check
-    forms = [('add', 'add dword ptr [rbx + 8], eax', 'form'), ('cmp', 'cmp eax, dword ptr [rbx + 8]', 'form'),
-             ('test', 'test byte ptr [rbx + 8], 1', 'form'), ('inc', 'inc qword ptr [rbx + 8]', 'form'),
-             ('bt', 'bt dword ptr [rbx + 8], ecx', 'form'), ('bts', 'bts dword ptr [rbx + 8], 3', 'form'),
-             ('cmpxchg', 'cmpxchg dword ptr [rbx + 8], ecx', 'form'), ('setcc', 'sete byte ptr [rbx + 8]', 'form'),
-             ('push', 'push qword ptr [rbx + 8]', 'form'), ('pop', 'pop qword ptr [rbx + 8]', 'form'),
-             ('movnti', 'movnti dword ptr [rbx + 8], eax', 'form'), ('call', 'call qword ptr [rbx + 8]', 'form'),
-             ('lock-add', 'lock add dword ptr [rbx + 8], eax', 'atomic'), ('lock-xadd', 'lock xadd qword ptr [rbx + 8], rcx', 'atomic'),
-             ('xchg', 'xchg dword ptr [rbx + 8], eax', 'atomic'), ('lock-cmpxchg', 'lock cmpxchg dword ptr [rbx + 8], ecx', 'atomic'),
-             ('crossing-load', 'mov rax, qword ptr [rbx - 4]', 'crossing'), ('crossing-store', 'mov qword ptr [rbx - 4], rax', 'crossing'),
+    forms = [('crossing-load', 'mov rax, qword ptr [rbx - 4]', 'crossing'), ('crossing-store', 'mov qword ptr [rbx - 4], rax', 'crossing'),
              ('crossing-store2', 'mov word ptr [rbx - 1], ax', 'crossing'),
-             ('crossing-out-load', 'mov rax, qword ptr [rbx + 0xffc]', 'crossing'), ('crossing-out-store', 'mov dword ptr [rbx + 0xffe], eax', 'crossing')]
+             ('crossing-out-load', 'mov rax, qword ptr [rbx + 0xffc]', 'crossing'), ('crossing-out-store', 'mov dword ptr [rbx + 0xffe], eax', 'crossing'),
+             ('crossing-add', 'add qword ptr [rbx + 0xffc], rax', 'crossing')]
     for name, text, why in forms:
-        extra = f'region {NEXT if "-out-" in name else PREV:#x} 0x1000\n' if name.startswith('crossing') else ''
+        extra = f'region {NEXT if "-out-" in name or name == "crossing-add" else PREV:#x} 0x1000\n' if name.startswith('crossing') else ''
         cases.append((f'refuse-{name}', f'rip {CODE:#x}\nrflags 0\n{regs()}\ncode {asm(text).hex()}\n{mmio_lines(bytes(16))}{extra}region 0x3e0000 0x10000\n', refused(why)))
-    for name, text in (('movups', 'movups xmm0, xmmword ptr [rbx]'), ('movq', 'movq xmm0, qword ptr [rbx + 8]'), ('movd-store', 'movd dword ptr [rbx + 8], xmm1')):
-        cases.append((f'refuse-{name}', f'rip {CODE:#x}\nrflags 0\nsse 1\n{regs()}\ncode {asm(text).hex()}\n{mmio_lines(bytes(16))}', refused('form')))
+    # Genuinely unsupported MMIO forms (packed SIMD ALU, x87) still stop with `form` before touching the device.
+    cases.append(('refuse-paddb', f'rip {CODE:#x}\nrflags 0\nsse 1\n{regs()}\ncode {asm("paddb xmm0, xmmword ptr [rbx]").hex()}\n{mmio_lines(bytes(16))}', refused('form')))
+    cases.append(('refuse-x87-fld', f'rip {CODE:#x}\nrflags 0\n{regs()}\ncode {asm("fld qword ptr [rbx + 8]").hex()}\n{mmio_lines(bytes(16))}', refused('form')))
     def unassigned(out):
         p = []
-        if (out['stop'], out['reason'].split()[0]) != ('resident', 'unsupported_mmio'): p.append(f"stop {out['stop']} {out['reason']}")
+        if (out['stop'], out['reason'].split()[0] if out['reason'] else '') != ('resident', 'unsupported_mmio'):
+            p.append(f"stop {out['stop']} {out['reason']}")
         if out['mmio']['status'] != 'unassigned' or int(out['rip'], 0) != CODE: p.append(f"{out['mmio']} rip {out['rip']}")
         return p
     cases.append(('refuse-device', f'rip {CODE:#x}\nrflags 0\n{regs()}\ncode {asm("mov eax, dword ptr [rbx + 0xffc]").hex()}\n{mmio_lines(bytes(16))}',
@@ -338,6 +334,172 @@ def refusal_cases():
     # L3: an unassigned page stops only under the strict switch (the unassigned rule is `unassigned_cases`).
     cases.append(('refuse-unassigned', f'rip {CODE:#x}\nrflags 0\n{regs()}\ncode {asm("mov eax, dword ptr [rbx + 8]").hex()}\n'
                   f'mmio {DEV:#x} {GPA:#x} unassigned\nmmio 0x210000 {GPA + 0x10000:#x}\n', unassigned, ['--strict-unassigned']))
+    return cases
+
+
+def emulated_cases():
+    """Unified iced-x86 + EL1 MMIO executor cases: 64-bit & compat-32 ALU/RMW, shifts, bit ops (incl. FEX byte-narrowed
+    BT*), atomics (XCHG, LOCK ADD/XADD/CMPXCHG), CMOVcc/SETcc/BSF/BSR/IMUL/MOVBE/MOVNTI, PUSH/POP/CALL/JMP, and
+    SSE/AVX moves (incl. aligned #GP(0))."""
+    asm, cases = ref.assemble, []
+    stack = 0x3e4000
+    def ok(n, **want):
+        def check(out):
+            p = [] if out['stop'] == 'reached' else [f"stop {out['stop']} {out['reason']}"]
+            if n is not None and (out.get('mmio', {}).get('completed', 0) != n or touched(out) != n):
+                p.append(f"mmio completed={out.get('mmio')} touched={touched(out)} != {n}")
+            for k, v in want.items():
+                if k == 'rflags':
+                    got = int(out['rflags'], 0) & FLAGS
+                    if got != (v & FLAGS): p.append(f"rflags {got:#x} != {v & FLAGS:#x}")
+                else:
+                    got = int(out['gpr'][REGS.index(k)], 0)
+                    if got != (v & M64): p.append(f"{k} {got:#x} != {v & M64:#x}")
+            return p
+        return check
+    def dev_check(init_bytes, text, init_regs, n, want_regs=None, want_mem=None, extra='', sse=False):
+        want_regs = want_regs or {}
+        def check(out):
+            p = ok(n, **want_regs)(out)
+            if want_mem is not None:
+                got = bytes.fromhex(out['memory'][0]['data'])
+                for off, exp in want_mem.items():
+                    if got[off:off + len(exp)] != exp:
+                        p.append(f"dev[{off:#x}] {got[off:off+len(exp)].hex()} != {exp.hex()}")
+            return p
+        sse_line = 'sse 1\n' if sse else ''
+        return (f'rip {CODE:#x}\nrflags 0\n{sse_line}{init_regs}\ncode {asm(text).hex()}\n'
+                f'{mmio_lines(init_bytes)}region 0x3e0000 0x10000\n{extra}', check)
+
+    # 1. Windows 7 HAL IOAPIC `or dword ptr [rbx + 0x10], 0x100ff` (repeated in loop to exercise EL1 decode cache).
+    init = bytearray(32)
+    init[0x10:0x14] = (0x0000_2000).to_bytes(4, 'little')
+    cases.append(('emu-win7-hal-or', *dev_check(
+        bytes(init),
+        'mov ecx, 3\n1: or dword ptr [rbx + 0x10], 0x100ff\ndec ecx\njnz 1b\nmov eax, dword ptr [rbx + 0x10]',
+        regs(), 7, want_regs={'rax': 0x0001_20ff, 'rcx': 0},
+        want_mem={0x10: (0x0001_20ff).to_bytes(4, 'little')})))
+
+    # 2. Binary ALU RMW + loads + CMP + TEST + INC/DEC CF preservation + NOT/NEG.
+    init = bytearray(32)
+    init[0:4] = (0x10).to_bytes(4, 'little')
+    init[8:16] = (0x0000_0000_ffff_ffff).to_bytes(8, 'little')
+    cases.append(('emu-alu-rmw-flags', *dev_check(
+        bytes(init),
+        'add dword ptr [rbx], eax\ncmp eax, dword ptr [rbx]\nsetb r8b\n'
+        'test byte ptr [rbx], 0x15\nsetnz r9b\n'
+        'stc\ninc qword ptr [rbx + 8]\nsetc r10b\n'
+        'not dword ptr [rbx]\nneg dword ptr [rbx]\n'
+        'mov edx, dword ptr [rbx]\nmov rsi, qword ptr [rbx + 8]',
+        regs(rax=5, r8=0, r9=0, r10=0), 12,
+        want_regs={'r8': 1, 'r9': 1, 'r10': 1, 'rdx': 0x16, 'rsi': 0x1_0000_0000})))
+
+    # 3. Bit ops: BT/BTS/BTR/BTC (imm8 and reg with negative signed word offset).
+    init = bytearray(32)
+    init[8:12] = (0x0000_0008).to_bytes(4, 'little')
+    init[4:8] = (0x0000_0000).to_bytes(4, 'little')
+    cases.append(('emu-bit-ops', *dev_check(
+        bytes(init),
+        'bt dword ptr [rbx + 8], 3\nsetc r8b\n'
+        'bts dword ptr [rbx + 8], 5\nsetc r9b\n'
+        'btr dword ptr [rbx + 8], 3\nsetc r10b\n'
+        'mov ecx, -31\nbts dword ptr [rbx + 8], ecx\n'  # bit -31 => word -1 (rbx+4), bit 1 (0x2)
+        'mov eax, dword ptr [rbx + 8]\nmov edx, dword ptr [rbx + 4]',
+        regs(r8=0, r9=0, r10=0), 9,
+        want_regs={'r8': 1, 'r9': 0, 'r10': 1, 'rax': 0x20, 'rdx': 0x2})))
+
+    # 4. Shifts & rotates (SHL, SHR, SAR, ROL, ROR, SHLD).
+    init = bytearray(32)
+    init[0:4] = (0x8000_0001).to_bytes(4, 'little')
+    cases.append(('emu-shifts', *dev_check(
+        bytes(init),
+        'rol dword ptr [rbx], 1\nsetc r8b\n'       # 0x80000001 rol 1 -> 0x00000003, CF=1
+        'shl dword ptr [rbx], 2\n'                 # -> 0x0000000c
+        'shr dword ptr [rbx], 1\n'                 # -> 0x00000006
+        'mov eax, dword ptr [rbx]',
+        regs(r8=0), 7, want_regs={'r8': 1, 'rax': 6})))
+
+    # 5. Atomics & exchanges: XCHG, LOCK ADD, LOCK XADD, CMPXCHG (match + mismatch), LOCK CMPXCHG.
+    init = bytearray(32)
+    init[0:4] = (100).to_bytes(4, 'little')
+    init[8:16] = (0x10).to_bytes(8, 'little')
+    cases.append(('emu-atomics', *dev_check(
+        bytes(init),
+        'xchg dword ptr [rbx], eax\n'              # mem=7, eax=100
+        'lock add dword ptr [rbx], 3\n'            # mem=10
+        'lock xadd qword ptr [rbx + 8], rcx\n'     # rcx=0x10, mem8=0x15
+        'mov eax, 99\ncmpxchg dword ptr [rbx], edx\nsetz r8b\n'     # mismatch: eax=10, mem=10, ZF=0
+        'lock cmpxchg dword ptr [rbx], edx\nsetz r9b\n'             # match: mem=42, ZF=1
+        'mov esi, dword ptr [rbx]\nmov rdi, qword ptr [rbx + 8]',
+        regs(rax=7, rcx=5, rdx=42, r8=0, r9=0), 12,
+        want_regs={'rax': 10, 'rcx': 0x10, 'r8': 0, 'r9': 1, 'rsi': 42, 'rdi': 0x15})))
+
+    # 6. SETcc, CMOVcc (32-bit zero-extend even when false!), BSF/BSR, IMUL, MOVBE, MOVNTI.
+    init = bytearray(32)
+    init[0:4] = (0x1234_5678).to_bytes(4, 'little')
+    init[8:12] = (0x0000_0080).to_bytes(4, 'little')
+    cases.append(('emu-misc-scalar', *dev_check(
+        bytes(init),
+        'xor eax, eax\nsete byte ptr [rbx + 16]\n'
+        'mov r8, 0xdeadbeef00000001\ncmovnz r8d, dword ptr [rbx]\n'  # cond false: r8 zero-extended to 1
+        'cmovz r9d, dword ptr [rbx]\n'                                # cond true: r9 = 0x12345678
+        'bsf r10d, dword ptr [rbx + 8]\n'                             # bit 7
+        'movbe r11d, dword ptr [rbx]\n'                               # 0x78563412
+        'movnti dword ptr [rbx + 20], r11d\n'
+        'mov al, byte ptr [rbx + 16]\nmov edx, dword ptr [rbx + 20]',
+        regs(r9=0, r10=0, r11=0), 8,
+        want_regs={'rax': 1, 'r8': 1, 'r9': 0x1234_5678, 'r10': 7, 'r11': 0x7856_3412, 'rdx': 0x7856_3412})))
+
+    # 7. PUSH m, POP m, CALL m (near indirect through MMIO to RAM target!).
+    callee = 0x140000
+    callee_code = asm('mov r12d, 0x55\nret')
+    init = bytearray(32)
+    init[0:8] = (0x1122334455667788).to_bytes(8, 'little')
+    init[16:24] = callee.to_bytes(8, 'little')
+    cases.append(('emu-push-pop-call', *dev_check(
+        bytes(init),
+        'push qword ptr [rbx]\npop qword ptr [rbx + 8]\n'
+        'call qword ptr [rbx + 16]\nmov r13, qword ptr [rbx + 8]',
+        regs(rsp=stack, r12=0, r13=0), 4,
+        want_regs={'r12': 0x55, 'r13': 0x1122334455667788, 'rsp': stack},
+        extra=f'body {callee:#x} {callee_code.hex()}\nentry {callee:#x} 1 set 2\n')))
+
+    # 8. SSE moves: MOVUPS, MOVQ, MOVD load/store + MOVAPS misaligned #GP(0) before touching device.
+    init = bytearray(32)
+    init[0:16] = (0x0102030405060708).to_bytes(8, 'little') + (0x1112131415161718).to_bytes(8, 'little')
+    cases.append(('emu-sse-moves', *dev_check(
+        bytes(init),
+        'movups xmm0, xmmword ptr [rbx]\nmovups xmmword ptr [rbx + 16], xmm0\n'
+        'movq xmm1, qword ptr [rbx + 24]\nmovd dword ptr [rbx + 8], xmm1\n'
+        'mov rax, qword ptr [rbx + 16]\nmov edx, dword ptr [rbx + 8]',
+        regs(), None, want_regs={'rax': 0x0102030405060708, 'rdx': 0x15161718}, sse=True)))
+    cases.append(('emu-sse-movaps-gp',
+        f'rip {CODE:#x}\nrflags 0\nsse 1\n{regs()}\ncode {asm("movaps xmm0, xmmword ptr [rbx + 4]").hex()}\n{mmio_lines(bytes(32))}',
+        lambda out: ([] if out['stop'] == 'guest_fault' and out.get('delivered', {}).get('vector') == 13 and not touched(out)
+                     else [f"stop {out['stop']} {out.get('delivered')} touched={touched(out)}"])))
+
+    # 9. Compat-32 MMIO (`or dword ptr [ebx + 0x10], 0x100ff`, `xchg`, `bts` in 32-bit mode at CPL 3!).
+    c32_gdt, c32_gdtr, c32_rsp = 0x3e5000, 0x3e5040, 0x3e8000
+    c32_gdt_bytes = b''.join(g.to_bytes(8, 'little') for g in (0, 0x00af9b000000ffff, 0x00cf93000000ffff, 0x00cffb000000ffff, 0x00cff3000000ffff))
+    c32_gdtr_bytes = (len(c32_gdt_bytes) - 1).to_bytes(2, 'little') + c32_gdt.to_bytes(8, 'little')
+    c32_tables = f'memory {c32_gdt:#x} {c32_gdt_bytes.hex()}\nmemory {c32_gdtr:#x} {c32_gdtr_bytes.hex()}\n'
+    c32_enter = asm(
+        f'lgdt [{c32_gdtr:#x}]\nmov eax, 0x23\nmov ds, ax\nmov es, ax\n'
+        f'push 0x23\nmov r10, {c32_rsp:#x}\npush r10\npush 2\npush 0x1b\nlea r10, [rip + 1f]\npush r10\n'
+        f'mov rbx, {DEV:#x}\nmov rax, 0x77\niretq\n1:'
+    )
+    # 32-bit code:
+    # 81 4b 10 ff 00 01 00 : or dword [ebx + 0x10], 0x100ff
+    # 87 43 10             : xchg dword [ebx + 0x10], eax  (eax = 0x120ff, mem = 0x77)
+    # 0f ba 6b 10 08       : bts dword [ebx + 0x10], 8     (mem = 0x177)
+    # 8b 53 10             : mov edx, dword [ebx + 0x10]   (edx = 0x177)
+    c32_body = bytes.fromhex('814b10ff000100' '874310' '0fba6b1008' '8b5310')
+    init = bytearray(32)
+    init[0x10:0x14] = (0x0000_2000).to_bytes(4, 'little')
+    cases.append(('emu-compat32-rmw',
+        f'rip {CODE:#x}\nrflags 0\ncpl 0\n{regs(rsp=0x3e9000)}\ncode {(c32_enter + c32_body).hex()}\n'
+        f'{mmio_lines(bytes(init))}region 0x3e0000 0x10000\n{c32_tables}',
+        ok(7, rax=0x0001_20ff, rdx=0x177)))
     return cases
 
 
@@ -384,9 +546,17 @@ def unassigned_cases():
         if out.get('unassigned_pages') != [{'page': f'{GPA:#x}', 'reads': 1, 'writes': 0}]: p.append(f"counts {out.get('unassigned_pages')}")
         return p
     cases.append(('rule-reads', f'rip {CODE:#x}\nrflags 0\n{regs(rax=0xffff_ffff)}\ncode {asm(reads_text).hex()}\n{page}region {NEXT:#x} 0x1000\nregion 0x3e0000 0x10000\n', native))
-    for name, text, why in (('add', 'add dword ptr [rbx + 8], eax', 'form'), ('pop', 'pop qword ptr [rbx + 8]', 'form'),
-                            ('lock-add', 'lock add dword ptr [rbx + 8], eax', 'atomic'),
-                            ('xchg', 'xchg dword ptr [rbx + 8], eax', 'atomic'), ('crossing', 'mov qword ptr [rbx + 0xffc], rax', 'crossing'),
+    # Emulated RMW/atomic/pop forms on unassigned pages read all-ones and drop writes cleanly.
+    rmw_text = 'add dword ptr [rbx + 8], eax\nlock add dword ptr [rbx + 8], eax\nxchg dword ptr [rbx + 8], ecx\npop qword ptr [rbx + 8]'
+    def unassigned_rmw(out):
+        p = [] if out['stop'] == 'reached' else [f"stop {out['stop']} {out['reason']}"]
+        if int(out['gpr'][REGS.index('rcx')], 0) != 0xffff_ffff:
+            p.append(f"rcx {out['gpr'][REGS.index('rcx')]} != 0xffffffff")
+        if out.get('unassigned_pages') != [{'page': f'{GPA:#x}', 'reads': 3, 'writes': 4}]:
+            p.append(f"counts {out.get('unassigned_pages')}")
+        return p
+    cases.append(('rule-rmw-unassigned', f'rip {CODE:#x}\nrflags 0\n{regs(rax=1, rcx=5)}\ncode {asm(rmw_text).hex()}\n{page}region 0x3e0000 0x10000\n', unassigned_rmw))
+    for name, text, why in (('crossing', 'mov qword ptr [rbx + 0xffc], rax', 'crossing'),
                             ('lgdt', 'lgdt [rbx + 8]', 'system')):
         cpl = 0 if name == 'lgdt' else 3
         cases.append((f'rule-refuse-{name}', f'rip {CODE:#x}\nrflags 0\ncpl {cpl}\n{regs()}\ncode {asm(text).hex()}\n{page}region {NEXT:#x} 0x1000\nregion 0x3e0000 0x10000\n', stop(why)))
@@ -1422,6 +1592,7 @@ def boundary(a, host, runtime, report):
 PARTS = {'corpus': corpus,
          'faults': lambda a, host, runtime, report: run_cases(a, host, runtime, fault_cases(), report, 'faults'),
          'refusals': lambda a, host, runtime, report: run_cases(a, host, runtime, refusal_cases(), report, 'refusals'),
+         'emulated': lambda a, host, runtime, report: run_cases(a, host, runtime, emulated_cases(), report, 'emulated'),
          'unassigned': lambda a, host, runtime, report: run_cases(a, host, runtime, unassigned_cases(), report, 'unassigned'),
          'strings': lambda a, host, runtime, report: run_cases(a, host, runtime, string_cases(), report, 'strings'),
          'kicks': kicks,
@@ -1442,7 +1613,7 @@ class M3(Driver):
 
     @dataclass
     class Params:
-        only: list = field(default_factory=lambda: ['corpus', 'faults', 'refusals', 'unassigned', 'strings', 'kicks', 'contain', 'xmc', 'boundary'])
+        only: list = field(default_factory=lambda: ['corpus', 'faults', 'refusals', 'emulated', 'unassigned', 'strings', 'kicks', 'contain', 'xmc', 'boundary'])
         programs: int = 60
         seed: int = 20261029
         parallel: int = 4

@@ -22,8 +22,8 @@
 use crate::clock::{self, Timed};
 use crate::devices::Device;
 use crate::irq::{Busy, Delivery, Irqs};
-use natemu_abi::clock::{count_at, scale};
-use std::sync::atomic::Ordering::SeqCst;
+use natemu_abi::clock::{count_at, gmtime, scale};
+use std::sync::atomic::Ordering::{Acquire, Release, SeqCst};
 
 const SEC: u64 = 1_000_000_000;
 const A: usize = 10;
@@ -66,6 +66,7 @@ pub(crate) struct Rtc {
     reinject: bool,
     backlog: u64,
     pub(crate) stats: std::sync::Arc<crate::clock::TickStats>,
+    ports: Option<crate::irq::PortsTable>,
 }
 
 /// QEMU's `mktimegm` (arithmetic on out-of-range fields included): seconds since the epoch.
@@ -83,31 +84,20 @@ fn mktimegm(year: i64, month: i64, day: i64, hour: i64, min: i64, sec: i64) -> i
         + 60 * min
         + sec
 }
-/// `gmtime`: (year, month 1..12, day, hour, min, sec, weekday 0 = Sunday).
-fn gmtime(t: i64) -> (i64, i64, i64, i64, i64, i64, i64) {
-    let (days, s) = (t.div_euclid(86400), t.rem_euclid(86400));
-    // Civil from days (H. Hinnant's algorithm).
-    let z = days + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    (
-        year,
-        month,
-        day,
-        s / 3600,
-        s / 60 % 60,
-        s % 60,
-        (days + 4).rem_euclid(7),
-    )
-}
 
 impl Rtc {
+    fn publish(&self) {
+        if let Some(p) = &self.ports {
+            p.publish_rtc(
+                self.next().unwrap_or(u64::MAX),
+                self.base,
+                self.last_update,
+                self.offset,
+                self.next_update.unwrap_or(0),
+                &self.cmos,
+            );
+        }
+    }
     /// At VM creation: QEMU's realize values (A 26H, B 02H, C 0, D 80H) and the host's time.
     pub(crate) fn new(irqs: &Irqs, frequency: u64, reinject: bool) -> Self {
         let mut r = Self {
@@ -126,6 +116,7 @@ impl Rtc {
             reinject,
             backlog: 0,
             stats: Default::default(),
+            ports: irqs.ports_table(),
         };
         (r.cmos[A], r.cmos[B], r.cmos[C], r.cmos[D]) = (0x26, 0x02, 0, 0x80);
         let host = std::time::SystemTime::now()
@@ -134,6 +125,15 @@ impl Rtc {
         (r.base, r.last_update) = (host, r.ns());
         r.set_cmos(host);
         r.check_update_timer();
+        if let Some(p) = &r.ports {
+            p.clock_freq.store(frequency, Release);
+            p.rtc_index.store(0, Release);
+        }
+        r.publish();
+        if let Some(p) = &r.ports {
+            p.enabled
+                .fetch_or(natemu_abi::execution::cache::PORTS_RTC, Release);
+        }
         r
     }
     /// The ns clock now.
@@ -487,15 +487,30 @@ impl Rtc {
 impl Device for Rtc {
     // Byte registers (QEMU's `max_access_size` 1): a wider access is its bytes, lowest first.
     fn read(&mut self, _vcpu: usize, offset: u64, size: u64) -> Option<u64> {
-        Some((0..size).fold(0, |v, k| {
+        if let Some(p) = &self.ports {
+            self.index = (p.rtc_index.load(Acquire) & 0x7f) as u8;
+        }
+        let before = self.index;
+        let out = (0..size).fold(0, |v, k| {
             v | u64::from(if (offset + k) & 1 == 0 {
                 0xff
             } else {
                 self.read_data()
             }) << (8 * k)
-        }))
+        });
+        if self.index != before
+            && let Some(p) = &self.ports
+        {
+            p.rtc_index.store(u32::from(self.index), Release);
+        }
+        self.publish();
+        Some(out)
     }
     fn write(&mut self, _vcpu: usize, offset: u64, size: u64, value: u64) -> bool {
+        if let Some(p) = &self.ports {
+            self.index = (p.rtc_index.load(Acquire) & 0x7f) as u8;
+        }
+        let before = self.index;
         for k in 0..size {
             let b = (value >> (8 * k)) as u8;
             if (offset + k) & 1 == 0 {
@@ -504,6 +519,12 @@ impl Device for Rtc {
                 self.write_data(b)
             }
         }
+        if self.index != before
+            && let Some(p) = &self.ports
+        {
+            p.rtc_index.store(u32::from(self.index), Release);
+        }
+        self.publish();
         true
     }
 }
@@ -559,6 +580,7 @@ impl Timed for Rtc {
         {
             self.update_timer(n.max(scale(at, SEC, self.frequency)));
         }
+        self.publish();
     }
 }
 

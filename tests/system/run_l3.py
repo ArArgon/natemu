@@ -350,8 +350,8 @@ def page_cases():
         gpa, va = PAGES[k], VA[k]
         case(f'{k}-reads', reads.format(va=va, buf=BUF), counted(gpa, 1, 0, halted(r8=1, r9=2**64 - 1, r10=1, r11=0, rdx=2**64 - 1, rax=0)))
         case(f'{k}-writes', writes.format(va=va), counted(gpa, 1, 3, halted(rcx=2**64 - 1)))
-        case(f'{k}-rmw', f'mov rbx, {va}\nadd dword ptr [rbx + 8], 1', stopped('form', {}))
-        case(f'{k}-xchg', f'mov rbx, {va}\nxchg dword ptr [rbx + 8], eax', stopped('atomic', {}))
+        case(f'{k}-rmw', f'mov rbx, {va}\nadd dword ptr [rbx + 8], 1', counted(gpa, 1, 1, halted()))
+        case(f'{k}-xchg', f'mov rbx, {va}\nxchg dword ptr [rbx + 8], eax', counted(gpa, 1, 1, halted(rax=0xffff_ffff)))
         case(f'{k}-stos', f'mov rdi, {va}\nmov ecx, 2\nrep stosb', counted(gpa, 0, 2, halted(rdi=va + 2, rcx=0)))
         case(f'{k}-strict-read', f'mov rbx, {va}\ncmp dword ptr [rbx + 8], -1', stopped('unassigned', {f'{gpa:#x}': (1, 0)}), ['--strict-unassigned'])
         case(f'{k}-strict-write', f'mov rbx, {va}\nmov dword ptr [rbx + 8], eax', stopped('unassigned', {f'{gpa:#x}': (0, 1)}), ['--strict-unassigned'])
@@ -369,12 +369,14 @@ def page_cases():
     xa = VA['xapic']
     case('xapic-disabled', off + f'mov r8d, dword ptr [{xa + 0x30:#x}]\nmov r9, qword ptr [{xa + 0x30:#x}]\n' + on + f'mov r10d, dword ptr [{xa + 0x30:#x}]',
          lambda o: halted(r8=0xffff_ffff, r9=2**64 - 1, r10=0x50014)(o) + ([f"counted {o['unassigned_pages']}"] if o.get('unassigned_pages') else []))
-    case('xapic-disabled-cmp', off + f'cmp dword ptr [{xa + 0x30:#x}], 0', stopped('form'))
+    case('xapic-disabled-cmp', off + f'cmp dword ptr [{xa + 0x30:#x}], -1\nsete r8b',
+         lambda o: halted(r8=1)(o) + ([f"counted {o['unassigned_pages']}"] if o.get('unassigned_pages') else []))
     case('xapic-x2', 'mov ecx, 0x1b\nrdmsr\nor eax, 0xc00\nwrmsr\n' + f'mov r8d, dword ptr [{xa + 0x30:#x}]', halted(r8=0xffff_ffff))
     # L4a: the I/O APIC's page is a device's (registered before the run: the registry is fixed then), never all-ones-shadowed:
-    # a MOV reads its register (offset 8 folds to nothing: 0), a CMP is refused as a device page's.
+    # a MOV and a CMP read its register (offset 8 folds to nothing: 0) via the device path, never filling an all-ones shadow.
     io = VA['ioapic']
-    case('ioapic-device', f'mov r8d, dword ptr [{io + 8:#x}]\ncmp dword ptr [{io + 8:#x}], 0', stopped('form'))
+    case('ioapic-device', f'mov r8d, dword ptr [{io + 8:#x}]\ncmp dword ptr [{io + 8:#x}], 0\nsete r9b',
+         lambda o: halted(r8=0, r9=1)(o) + ([f"counted {o['unassigned_pages']}"] if o.get('unassigned_pages') else []))
     # Shadow drops (the second review's cases): an all-ones shadow is a TLB entry like any other, and a page that becomes the
     # vCPU's APIC page must lose it.
     pt = lambda k: TABLES + 0x3000 + 8 * ((VA[k] - 0x400000) >> 12)  # noqa: E731

@@ -1964,7 +1964,7 @@ unsafe fn try_frame_sys(
                 next_rip_override = Some(next_rip);
             }
             system::UD => {
-                if compat || s.cpu.cpl != 0 || i.length != 2 || (rip & 4095) != 0 {
+                if compat || s.cpu.cpl != 0 || i.length != 2 || (rip & 4095) != 0 || !host_cpu().hyperv_enabled() {
                     return decline;
                 }
                 let hc = hv::hypercall_msr();
@@ -2314,33 +2314,36 @@ unsafe fn sys_commit(
             // transaction still performs full architectural validation and delivers #GP if needed).
             system::RDMSR => {
                 s.cpu.cpl == 0
-                    && matches!(
-                        s.cpu.gpr[1] as u32,
+                    && match s.cpu.gpr[1] as u32 {
                         0x802
-                            | 0x808
-                            | 0x810..=0x817
-                            | cpu::MSR_FS_BASE
-                            | cpu::MSR_GS_BASE
-                            | cpu::MSR_KERNEL_GS_BASE
-                            | cpu::MSR_HV_VP_INDEX
-                            | cpu::MSR_HV_TIME_REF_COUNT
-                            | cpu::MSR_HV_TPR
-                    )
+                        | 0x808
+                        | 0x810..=0x817
+                        | cpu::MSR_FS_BASE
+                        | cpu::MSR_GS_BASE
+                        | cpu::MSR_KERNEL_GS_BASE => true,
+                        cpu::MSR_HV_VP_INDEX | cpu::MSR_HV_TIME_REF_COUNT | cpu::MSR_HV_TPR => {
+                            host_cpu().hyperv_enabled()
+                        }
+                        _ => false,
+                    }
             }
             system::WRMSR => {
                 s.cpu.cpl == 0
                     && match s.cpu.gpr[1] as u32 {
                         // Level-triggered EOI exits to the host (`REQUEST_IRQ` HVC); decline to `find`.
-                        0x80b | cpu::MSR_HV_EOI => !lapic::eoi_is_level(s),
+                        0x80b => !lapic::eoi_is_level(s),
+                        cpu::MSR_HV_EOI => host_cpu().hyperv_enabled() && !lapic::eoi_is_level(s),
                         0x808
                         | 0x830
                         | 0x838
                         | cpu::MSR_FS_BASE
                         | cpu::MSR_GS_BASE
-                        | cpu::MSR_KERNEL_GS_BASE
-                        | cpu::MSR_HV_ICR
+                        | cpu::MSR_KERNEL_GS_BASE => true,
+                        cpu::MSR_HV_ICR
                         | cpu::MSR_HV_TPR
-                        | cpu::MSR_HV_STIMER0_CONFIG..=cpu::MSR_HV_STIMER3_COUNT => true,
+                        | cpu::MSR_HV_STIMER0_CONFIG..=cpu::MSR_HV_STIMER3_COUNT => {
+                            host_cpu().hyperv_enabled()
+                        }
                         _ => false,
                     }
             }
@@ -6759,7 +6762,7 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
             );
             return Ok(());
         }
-        system::UD if s.cpu.cpl == 0 && hv::try_hypercall(s) => {
+        system::UD if s.cpu.cpl == 0 && host_cpu().hyperv_enabled() && hv::try_hypercall(s) => {
             return Ok(commit(s, System { length: 2, ..i }, false));
         }
         system::INTO | system::UD | system::REFUSED => return Err(UD),
@@ -7209,7 +7212,7 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
                 }
                 return Ok(commit(s, i, false));
             }
-            if (0x4000_0000..=0x4000_ffff).contains(&index) {
+            if (0x4000_0000..=0x4000_ffff).contains(&index) && host_cpu().hyperv_enabled() {
                 if i.kind == system::RDMSR {
                     let v = hv::rdmsr(s, index)?;
                     (s.cpu.gpr[0], s.cpu.gpr[2]) = (v & 0xffff_ffff, v >> 32);

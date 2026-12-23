@@ -524,51 +524,1134 @@ pub(super) fn device(mut s: State, f: &NativeFrame, b: &Block, site: &Site, gpa:
         bank_at(&mut s, f, b, site);
         super::strings::mmio_step(s, sc)
     }
-    match site.kind {
-        object::kind::LOAD | object::kind::STORE => {}
-        object::kind::SWAP | object::kind::ATOMIC => refuse(s, f, b, site, status::ATOMIC),
-        _ => refuse(s, f, b, site, status::SITE),
-    }
-    let Some(c) = object::completion(site) else {
-        refuse(s, f, b, site, status::FORM)
-    };
-    let Some(gpa) = gpa else {
-        refuse(s, f, b, site, status::CROSSING)
-    };
-    let width = u64::from(c.width);
-    let mask = if width == 8 {
-        u64::MAX
-    } else {
-        (1 << (8 * width)) - 1
-    };
-    // A store's data: the site's transfer register as the translated instruction holds it (xzr: 0).
-    let data = c.store.then(|| if site.data_reg[0] == 31 { 0 } else { f.x[site.data_reg[0] as usize] } & mask);
-    // A deferred reply can flush the cache while parked. Retain only owned completion data and
-    // the linear address, never a Site/Block reference into cache metadata across that wait.
-    let linear = site_address(site, f);
-    bank_at(&mut s, f, b, site);
-    let value = transfer(&mut s, gpa, width, data);
-    // Committed: the load's register with x86's merge, RIP past the instruction (it completed: shadows and RF end with it).
-    if !c.store {
-        let bits = 64 - 8 * u32::from(c.width);
-        let v = if c.signed {
-            (((value << bits) as i64) >> bits) as u64
+    if matches!(site.kind, object::kind::LOAD | object::kind::STORE)
+        && let Some(c) = object::completion(site)
+    {
+        let Some(gpa) = gpa else {
+            refuse(s, f, b, site, status::CROSSING)
+        };
+        let width = u64::from(c.width);
+        let mask = if width == 8 {
+            u64::MAX
         } else {
-            value & mask
+            (1 << (8 * width)) - 1
         };
-        let old = s.cpu.gpr[c.reg as usize];
-        s.cpu.gpr[c.reg as usize] = match (c.dest, c.high) {
-            (1, true) => old & !0xff00 | (v & 0xff) << 8,
-            (1, false) => old & !0xff | v & 0xff,
-            (2, _) => old & !0xffff | v & 0xffff,
-            (4, _) => v & 0xffff_ffff,
-            _ => v,
+        // A store's data: the site's transfer register as the translated instruction holds it (xzr: 0).
+        let data = c.store.then(|| if site.data_reg[0] == 31 { 0 } else { f.x[site.data_reg[0] as usize] } & mask);
+        // A deferred reply can flush the cache while parked. Retain only owned completion data and
+        // the linear address, never a Site/Block reference into cache metadata across that wait.
+        let linear = site_address(site, f);
+        bank_at(&mut s, f, b, site);
+        let value = transfer(&mut s, gpa, width, data);
+        // Committed: the load's register with x86's merge, RIP past the instruction (it completed: shadows and RF end with it).
+        if !c.store {
+            let bits = 64 - 8 * u32::from(c.width);
+            let v = if c.signed {
+                (((value << bits) as i64) >> bits) as u64
+            } else {
+                value & mask
+            };
+            let old = s.cpu.gpr[c.reg as usize];
+            s.cpu.gpr[c.reg as usize] = match (c.dest, c.high) {
+                (1, true) => old & !0xff00 | (v & 0xff) << 8,
+                (1, false) => old & !0xff | v & 0xff,
+                (2, _) => old & !0xffff | v & 0xffff,
+                (4, _) => v & 0xffff_ffff,
+                _ => v,
+            };
+        }
+        (s.cpu.mov_ss, s.sti_shadow, s.mid_string) = (0, 0, 0);
+        // S4: the device access meets data breakpoints as any (the linear address, x86's width).
+        super::watch::access(&mut s, linear, width, c.store);
+        completed(&mut s);
+        s.cpu.rip = s.cpu.rip.wrapping_add(u64::from(c.length));
+        unsafe { dispatch(&mut s) }
+    }
+    if !matches!(
+        site.kind,
+        object::kind::LOAD
+            | object::kind::STORE
+            | object::kind::SWAP
+            | object::kind::ATOMIC
+            | object::kind::LOAD_PAIR
+            | object::kind::STORE_PAIR
+            | object::kind::PUSH
+            | object::kind::POP
+            | object::kind::PUSH_PAIR
+            | object::kind::POP_PAIR
+    ) {
+        refuse(s, f, b, site, status::SITE)
+    }
+    let linear = site_address(site, f);
+    let site_width = u64::from(site.width);
+    let site_kind = site.kind;
+    let site_write = site.intent == object::INTENT_WRITE;
+    bank_at(&mut s, f, b, site);
+    emulate_mmio(&mut s, linear, site_width, site_kind, site_write, gpa)
+}
+
+#[inline(always)]
+fn default_refusal(site_kind: u8) -> u64 {
+    match site_kind {
+        object::kind::SWAP | object::kind::ATOMIC => status::ATOMIC,
+        object::kind::LOAD | object::kind::STORE => status::FORM,
+        _ => status::SITE,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn fault_out(s: &mut State, exc: segments::Exception) -> ! {
+    deliver(s, Event::Exception(exc));
+    unsafe { dispatch(s) }
+}
+
+fn copy_code_bytes(gpa: u64, dst: &mut [u8]) -> bool {
+    if ram(gpa) {
+        guest_ram().copy_out(gpa, dst)
+    } else if image(gpa) {
+        roms().copy_out(gpa, dst)
+    } else {
+        false
+    }
+}
+
+/// Fetches guest instruction bytes at RIP/CS:EIP, probes the per-vCPU EL1 [`MmioCache`], and on a
+/// miss asks the host (`REQUEST_DECODE`) to decode them once and caches the result.
+#[cold]
+#[inline(never)]
+fn decode_mmio(s: &mut State, bits: u32) -> Option<natemu_abi::mmio::MmioInsn> {
+    use natemu_abi::mmio::{
+        MmioCache, MmioDecodeReq, MmioInsn, REPLY_DECODE, REPLY_OFFSET, REQ_OFFSET, REQUEST_DECODE,
+        op,
+    };
+    let (ip_va, max_bytes) = if bits == 64 {
+        let va = s.cpu.rip;
+        if !paging::canonical(va) {
+            return None;
+        }
+        (va, 15usize)
+    } else {
+        let cs = s.cpu.seg[SREG_CS];
+        let eip = s.cpu.rip as u32;
+        if eip > cs.limit {
+            return None;
+        }
+        let avail = (u64::from(cs.limit) - u64::from(eip) + 1).min(15) as usize;
+        (u64::from((cs.base as u32).wrapping_add(eip)), avail)
+    };
+    let off0 = (ip_va & 4095) as usize;
+    let len0 = (4096 - off0).min(max_bytes);
+    let Ok((page0, _)) = super::fetch_walk(s, ip_va) else {
+        return None;
+    };
+    let mut fetched = [0u8; 16];
+    if !copy_code_bytes(page0 | (ip_va & 4095), &mut fetched[..len0]) {
+        return None;
+    }
+    let mut n = len0;
+    if n < max_bytes {
+        let va1 = if bits == 32 {
+            u64::from((ip_va as u32).wrapping_add(len0 as u32))
+        } else {
+            ip_va.wrapping_add(len0 as u64)
         };
+        if (bits == 32 || paging::canonical(va1))
+            && let Ok((page1, _)) = super::fetch_walk(s, va1)
+        {
+            let len1 = max_bytes - n;
+            if copy_code_bytes(page1 | (va1 & 4095), &mut fetched[n..n + len1]) {
+                n += len1;
+            }
+        }
+    }
+    // SAFETY: `MMIO_CACHE` is this vCPU's 4 KiB direct-mapped cache in its private lookup area.
+    if let Some(insn) = unsafe { (&*cache::lookup_area::<MmioCache>(area::MMIO_CACHE)).lookup(bits, ip_va, &fetched[..n]) } {
+        return Some(insn);
+    }
+    let req = MmioDecodeReq {
+        bits,
+        len: n as u32,
+        bytes: fetched,
+    };
+    let prev = cache::barrier_leave_host(s);
+    // SAFETY: `STAGING_VA` is this vCPU's EL1 staging page; the host reads the request and writes the reply during `hvc`.
+    unsafe {
+        write_record((STAGING_VA + REQ_OFFSET as u64) as *mut MmioDecodeReq, &req);
+        (s.request, s.reply) = (REQUEST_DECODE, NONE);
+        write_record(record(), s);
+        let p = crate::perf::enter(crate::perf::HOST);
+        asm!("dsb sy", "hvc #{imm}", imm = const TRANSLATE_HVC);
+        crate::perf::leave(p);
+        *s = load();
+    }
+    cache::barrier_return_host(s, prev);
+    s.request = NONE;
+    if s.reply != REPLY_DECODE {
+        halt(s, stop::BAD_REPLY);
+    }
+    // SAFETY: host wrote `MmioInsn` at `STAGING_VA + REPLY_OFFSET` before replying with `REPLY_DECODE`.
+    let insn = unsafe { read_record((STAGING_VA + REPLY_OFFSET as u64) as *const MmioInsn) };
+    if insn.op == op::UNSUPPORTED || insn.len == 0 || usize::from(insn.len) > n {
+        return None;
+    }
+    // SAFETY: private per-vCPU lookup area.
+    unsafe {
+        (&mut *cache::lookup_area::<MmioCache>(area::MMIO_CACHE))
+            .insert(bits, ip_va, &fetched[..n], insn);
+    }
+    Some(insn)
+}
+
+#[inline(always)]
+fn read_gpr(cpu: &Cpu, reg: u8, width: u8, high: bool) -> u64 {
+    let r = usize::from(reg & 15);
+    if width == 1 && high {
+        (cpu.gpr[r & 3] >> 8) & 0xff
+    } else {
+        cpu.gpr[r] & natemu_abi::tier0::flags::mask(width)
+    }
+}
+
+#[inline(always)]
+fn write_gpr(cpu: &mut Cpu, reg: u8, width: u8, high: bool, val: u64) {
+    let r = usize::from(reg & 15);
+    if width == 1 && high {
+        let dst = &mut cpu.gpr[r & 3];
+        *dst = (*dst & !0xff00) | ((val & 0xff) << 8);
+    } else {
+        let m = natemu_abi::tier0::flags::mask(width);
+        match width {
+            1 | 2 => {
+                let dst = &mut cpu.gpr[r];
+                *dst = (*dst & !m) | (val & m);
+            }
+            4 => cpu.gpr[r] = val & 0xffff_ffff,
+            _ => cpu.gpr[r] = val,
+        }
+    }
+}
+
+#[inline(always)]
+fn bswap(v: u64, width: u8) -> u64 {
+    match width {
+        2 => u64::from((v as u16).swap_bytes()),
+        4 => u64::from((v as u32).swap_bytes()),
+        8 => v.swap_bytes(),
+        _ => v & 0xff,
+    }
+}
+
+fn mem_range(seg: u8) -> segments::OperandRange {
+    match usize::from(seg) {
+        SREG_FS | SREG_GS => segments::OperandRange::Based,
+        SREG_SS => segments::OperandRange::Flat([12, 0, 0]),
+        _ => segments::OperandRange::Flat([13, 0, 0]),
+    }
+}
+
+fn compute_mem_ea(
+    cpu: &Cpu,
+    insn: &natemu_abi::mmio::MmioInsn,
+    sp_override: Option<u64>,
+) -> Result<u64, segments::Exception> {
+    use natemu_abi::mmio::{NO_REG, RIP_REG, flags as mf, op};
+    use natemu_abi::tier0::flags;
+    let mut offset = match insn.base {
+        NO_REG => 0u64,
+        RIP_REG => cpu.rip.wrapping_add(u64::from(insn.len)),
+        4 if sp_override.is_some() => sp_override.unwrap(),
+        r => cpu.gpr[usize::from(r & 15)],
+    };
+    if insn.index != NO_REG {
+        offset = offset.wrapping_add(
+            cpu.gpr[usize::from(insn.index & 15)].wrapping_shl(u32::from(insn.scale & 3)),
+        );
+    }
+    offset = offset.wrapping_add(insn.disp);
+    if insn.op == op::BIT && !insn.has(mf::IMM_SRC) {
+        let bits = u32::from(insn.mem_width) * 8;
+        let bit_idx = flags::sext(read_gpr(cpu, insn.reg, insn.mem_width, false), insn.mem_width) as i64;
+        let word_off = bit_idx >> bits.trailing_zeros();
+        offset = offset.wrapping_add((word_off as u64).wrapping_mul(u64::from(insn.mem_width)));
+    }
+    if insn.has(mf::ADDR32) {
+        offset &= 0xffff_ffff;
+    } else if insn.has(mf::ADDR16) {
+        offset &= 0xffff;
+    }
+    let seg = u32::from(insn.seg).min(SREG_GS as u32);
+    segments::operand(cpu, seg, offset, u64::from(insn.mem_width), insn.has(mf::WRITE_MEM))
+}
+
+/// Preflights a RAM/ROM stack slot (`PUSH m`, `POP m`, `CALL m`) before touching any MMIO device.
+fn preflight_stack(s: &mut State, slot_sp: u64, width: u64, write: bool) -> Result<u64, segments::Exception> {
+    const SS0: segments::Exception = [12, 0, 0];
+    let stack_ea = segments::operand(&s.cpu, SREG_SS as u32, slot_sp, width, write)?;
+    if segments::outside(&s.cpu, stack_ea, width) {
+        return Err(SS0);
+    }
+    if alignment_check(&s.cpu) != 0 && stack_ea & (width - 1) != 0 {
+        return Err([17, 0, 0]);
+    }
+    let spages = segments::pages(s, stack_ea, width, write, false, SS0)?;
+    let first = (4096 - (stack_ea & 4095)).min(width) as usize;
+    if (!ram(spages[0]) && !rom(spages[0]))
+        || (first < width as usize && !ram(spages[1]) && !rom(spages[1]))
+    {
+        stop_with(s, status::SYSTEM);
+    }
+    Ok(stack_ea)
+}
+
+fn alu_compute(alu: u8, dst: u64, src: u64, cf_in: bool, width: u8) -> (u64, u64) {
+    use natemu_abi::tier0::flags;
+    let m = flags::mask(width);
+    let top = flags::sign(width);
+    let (a, b) = (dst & m, src & m);
+    match alu {
+        0 | 2 => {
+            let cin = u64::from(alu == 2 && cf_in);
+            let full = u128::from(a) + u128::from(b) + u128::from(cin);
+            let r = (full as u64) & m;
+            let cf = u64::from((full >> (u32::from(width) * 8)) != 0) * flags::CF;
+            let of = u64::from(((a ^ r) & (b ^ r)) & top != 0) * flags::OF;
+            let af = (a ^ b ^ r) & flags::AF;
+            (r, cf | of | af | flags::szp(r, width))
+        }
+        3 | 5 | 7 => {
+            let cin = u64::from(alu == 3 && cf_in);
+            let borrow = u128::from(a) < u128::from(b) + u128::from(cin);
+            let r = a.wrapping_sub(b).wrapping_sub(cin) & m;
+            let cf = u64::from(borrow) * flags::CF;
+            let of = u64::from(((a ^ b) & (a ^ r)) & top != 0) * flags::OF;
+            let af = (a ^ b ^ r) & flags::AF;
+            (r, cf | of | af | flags::szp(r, width))
+        }
+        1 => {
+            let r = a | b;
+            (r, flags::szp(r, width))
+        }
+        4 => {
+            let r = a & b;
+            (r, flags::szp(r, width))
+        }
+        _ => {
+            let r = a ^ b;
+            (r, flags::szp(r, width))
+        }
+    }
+}
+
+fn shift_compute(sop: u8, old: u64, raw_count: u8, cf_in: bool, w: u8) -> (u64, u64, u64) {
+    use natemu_abi::tier0::flags;
+    let m = flags::mask(w);
+    let bits = u32::from(w) * 8;
+    let count = u32::from(raw_count & if w == 8 { 63 } else { 31 });
+    if count == 0 {
+        return (old, 0, 0);
+    }
+    match sop {
+        0 => {
+            let rc = count % bits;
+            let r = if rc == 0 { old } else { ((old << rc) | (old >> (bits - rc))) & m };
+            let cf = r & 1;
+            let of = ((r >> (bits - 1)) & 1) ^ cf;
+            let fmask = flags::CF | if count == 1 { flags::OF } else { 0 };
+            (r, cf * flags::CF | of * flags::OF, fmask)
+        }
+        1 => {
+            let rc = count % bits;
+            let r = if rc == 0 { old } else { ((old >> rc) | (old << (bits - rc))) & m };
+            let cf = (r >> (bits - 1)) & 1;
+            let of = cf ^ ((r >> (bits - 2)) & 1);
+            let fmask = flags::CF | if count == 1 { flags::OF } else { 0 };
+            (r, cf * flags::CF | of * flags::OF, fmask)
+        }
+        2 | 3 => {
+            let span = bits + 1;
+            let rc = count % span;
+            if rc == 0 {
+                return (old, 0, 0);
+            }
+            let wide0 = u128::from(old) | (u128::from(u64::from(cf_in)) << bits);
+            let wide = if sop == 3 {
+                (wide0 >> rc) | (wide0 << (span - rc))
+            } else {
+                (wide0 << rc) | (wide0 >> (span - rc))
+            } & ((1u128 << span) - 1);
+            let r = (wide as u64) & m;
+            let cf = (wide >> bits) as u64 & 1;
+            let of = if sop == 3 {
+                ((wide >> (bits - 1)) ^ (wide >> (bits - 2))) as u64 & 1
+            } else {
+                ((wide >> (bits - 1)) ^ (wide >> bits)) as u64 & 1
+            };
+            let fmask = flags::CF | if count == 1 { flags::OF } else { 0 };
+            (r, cf * flags::CF | of * flags::OF, fmask)
+        }
+        4 | 6 => {
+            let r = if count >= bits { 0 } else { (old << count) & m };
+            let cf = if count > bits { 0 } else { (old >> (bits - count)) & 1 };
+            let of = ((r >> (bits - 1)) & 1) ^ cf;
+            (r, flags::szp(r, w) | cf * flags::CF | of * flags::OF, flags::ARITHMETIC)
+        }
+        5 => {
+            let r = if count >= bits { 0 } else { old >> count };
+            let cf = if count > bits { 0 } else { (old >> (count - 1)) & 1 };
+            let of = (old >> (bits - 1)) & 1;
+            (r, flags::szp(r, w) | cf * flags::CF | of * flags::OF, flags::ARITHMETIC)
+        }
+        _ => {
+            let sv = flags::sext(old, w) as i64;
+            let r = if count >= bits { (sv >> 63) as u64 & m } else { (sv >> count) as u64 & m };
+            let cf = ((sv >> (count - 1).min(bits - 1)) as u64) & 1;
+            (r, flags::szp(r, w) | cf * flags::CF, flags::ARITHMETIC)
+        }
+    }
+}
+
+fn shld_shrd_compute(right: bool, old: u64, src: u64, raw_count: u8, w: u8) -> (u64, u64, u64) {
+    use natemu_abi::tier0::flags;
+    let m = flags::mask(w);
+    let bits = u32::from(w) * 8;
+    let count = u32::from(raw_count & if w == 8 { 63 } else { 31 });
+    if count == 0 {
+        return (old, 0, 0);
+    }
+    let c = if count > bits { count % bits } else { count };
+    let (r, cf) = if right {
+        let r = if c == bits { src & m } else { ((old >> c) | (src << (bits - c))) & m };
+        let cf = (old >> (c - 1)) & 1;
+        (r, cf)
+    } else {
+        let r = if c == bits { src & m } else { ((old << c) | (src >> (bits - c))) & m };
+        let cf = (old >> (bits - c)) & 1;
+        (r, cf)
+    };
+    let of = ((old ^ r) >> (bits - 1)) & 1;
+    let fmask = flags::CF | flags::PF | flags::ZF | flags::SF | flags::OF;
+    (r, flags::szp(r, w) | cf * flags::CF | of * flags::OF, fmask)
+}
+
+fn exec_mul_div(s: &mut State, aux: u8, w: u8, old: u64) -> (u64, u64) {
+    use natemu_abi::tier0::flags;
+    let m = flags::mask(w);
+    let bits = u32::from(w) * 8;
+    match aux {
+        0 => {
+            let acc = read_gpr(&s.cpu, 0, w, false);
+            let prod = u128::from(acc) * u128::from(old);
+            let lo = (prod as u64) & m;
+            let hi = (prod >> bits) as u64 & m;
+            if w == 1 {
+                write_gpr(&mut s.cpu, 0, 2, false, (prod as u64) & 0xffff);
+            } else {
+                write_gpr(&mut s.cpu, 0, w, false, lo);
+                write_gpr(&mut s.cpu, 2, w, false, hi);
+            }
+            let over = u64::from(hi != 0);
+            (over * (flags::CF | flags::OF), flags::CF | flags::OF)
+        }
+        1 => {
+            let acc = flags::sext(read_gpr(&s.cpu, 0, w, false), w) as i64 as i128;
+            let src = flags::sext(old, w) as i64 as i128;
+            let prod = acc * src;
+            let lo = (prod as u64) & m;
+            let hi = ((prod as u128) >> bits) as u64 & m;
+            if w == 1 {
+                write_gpr(&mut s.cpu, 0, 2, false, (prod as u64) & 0xffff);
+            } else {
+                write_gpr(&mut s.cpu, 0, w, false, lo);
+                write_gpr(&mut s.cpu, 2, w, false, hi);
+            }
+            let over = u64::from(prod != flags::sext(lo, w) as i64 as i128);
+            (over * (flags::CF | flags::OF), flags::CF | flags::OF)
+        }
+        2 => {
+            if old == 0 {
+                fault_out(s, [0, 0, 0]);
+            }
+            match w {
+                1 => {
+                    let num = read_gpr(&s.cpu, 0, 2, false);
+                    let (q, r) = (num / old, num % old);
+                    if q > 0xff {
+                        fault_out(s, [0, 0, 0]);
+                    }
+                    write_gpr(&mut s.cpu, 0, 2, false, (r << 8) | q);
+                }
+                2 => {
+                    let num = (read_gpr(&s.cpu, 2, 2, false) << 16) | read_gpr(&s.cpu, 0, 2, false);
+                    let (q, r) = (num / old, num % old);
+                    if q > 0xffff {
+                        fault_out(s, [0, 0, 0]);
+                    }
+                    write_gpr(&mut s.cpu, 0, 2, false, q);
+                    write_gpr(&mut s.cpu, 2, 2, false, r);
+                }
+                4 => {
+                    let num = (read_gpr(&s.cpu, 2, 4, false) << 32) | read_gpr(&s.cpu, 0, 4, false);
+                    let (q, r) = (num / old, num % old);
+                    if q > 0xffff_ffff {
+                        fault_out(s, [0, 0, 0]);
+                    }
+                    write_gpr(&mut s.cpu, 0, 4, false, q);
+                    write_gpr(&mut s.cpu, 2, 4, false, r);
+                }
+                _ => {
+                    let Some((q, r)) = divide(false, s.cpu.gpr[2], s.cpu.gpr[0], old) else {
+                        fault_out(s, [0, 0, 0]);
+                    };
+                    s.cpu.gpr[0] = q;
+                    s.cpu.gpr[2] = r;
+                }
+            }
+            (0, 0)
+        }
+        _ => {
+            if old == 0 {
+                fault_out(s, [0, 0, 0]);
+            }
+            match w {
+                1 => {
+                    let num = i64::from(read_gpr(&s.cpu, 0, 2, false) as i16);
+                    let den = i64::from(old as i8);
+                    let Some(q) = num.checked_div(den) else {
+                        fault_out(s, [0, 0, 0]);
+                    };
+                    if q < i64::from(i8::MIN) || q > i64::from(i8::MAX) {
+                        fault_out(s, [0, 0, 0]);
+                    }
+                    let r = num % den;
+                    write_gpr(&mut s.cpu, 0, 2, false, (u64::from(r as u8) << 8) | u64::from(q as u8));
+                }
+                2 => {
+                    let num = i64::from(((read_gpr(&s.cpu, 2, 2, false) << 16) | read_gpr(&s.cpu, 0, 2, false)) as i32);
+                    let den = i64::from(old as i16);
+                    let Some(q) = num.checked_div(den) else {
+                        fault_out(s, [0, 0, 0]);
+                    };
+                    if q < i64::from(i16::MIN) || q > i64::from(i16::MAX) {
+                        fault_out(s, [0, 0, 0]);
+                    }
+                    let r = num % den;
+                    write_gpr(&mut s.cpu, 0, 2, false, u64::from(q as u16));
+                    write_gpr(&mut s.cpu, 2, 2, false, u64::from(r as u16));
+                }
+                4 => {
+                    let num = ((read_gpr(&s.cpu, 2, 4, false) << 32) | read_gpr(&s.cpu, 0, 4, false)) as i64;
+                    let den = i64::from(old as i32);
+                    let Some(q) = num.checked_div(den) else {
+                        fault_out(s, [0, 0, 0]);
+                    };
+                    if q < i64::from(i32::MIN) || q > i64::from(i32::MAX) {
+                        fault_out(s, [0, 0, 0]);
+                    }
+                    let r = num % den;
+                    write_gpr(&mut s.cpu, 0, 4, false, u64::from(q as u32));
+                    write_gpr(&mut s.cpu, 2, 4, false, u64::from(r as u32));
+                }
+                _ => {
+                    let Some((q, r)) = divide(true, s.cpu.gpr[2], s.cpu.gpr[0], old) else {
+                        fault_out(s, [0, 0, 0]);
+                    };
+                    s.cpu.gpr[0] = q;
+                    s.cpu.gpr[2] = r;
+                }
+            }
+            (0, 0)
+        }
+    }
+}
+
+fn exec_sse_mov(s: &mut State, insn: &natemu_abi::mmio::MmioInsn, gpa: u64, refuse_why: u64) {
+    use natemu_abi::mmio::{NO_REG, flags as mf};
+    let w = insn.mem_width;
+    if insn.reg >= 16 || (insn.reg2 != NO_REG && insn.reg2 >= 16) || insn.aux > 2 {
+        stop_with(s, refuse_why);
+    }
+    if insn.aux != 0 && w != 8 {
+        stop_with(s, refuse_why);
+    }
+    let r = usize::from(insn.reg);
+    let vex = insn.has(mf::VEX);
+    if insn.has(mf::MEM_DST) {
+        match insn.aux {
+            0 => match w {
+                4 => {
+                    transfer(s, gpa, 4, Some(s.cpu.xmm[r][0] & 0xffff_ffff));
+                }
+                8 => {
+                    transfer(s, gpa, 8, Some(s.cpu.xmm[r][0]));
+                }
+                16 => {
+                    let [q0, q1] = s.cpu.xmm[r];
+                    transfer(s, gpa, 8, Some(q0));
+                    transfer(s, gpa + 8, 8, Some(q1));
+                }
+                32 => {
+                    let [q0, q1] = s.cpu.xmm[r];
+                    let q2 = super::xsave::ymm_hi(2 * r);
+                    let q3 = super::xsave::ymm_hi(2 * r + 1);
+                    transfer(s, gpa, 8, Some(q0));
+                    transfer(s, gpa + 8, 8, Some(q1));
+                    transfer(s, gpa + 16, 8, Some(q2));
+                    transfer(s, gpa + 24, 8, Some(q3));
+                }
+                _ => stop_with(s, refuse_why),
+            },
+            1 => {
+                transfer(s, gpa, 8, Some(s.cpu.xmm[r][0]));
+            }
+            _ => {
+                transfer(s, gpa, 8, Some(s.cpu.xmm[r][1]));
+            }
+        }
+    } else {
+        match insn.aux {
+            0 => {
+                match w {
+                    4 => {
+                        let v = transfer(s, gpa, 4, None) & 0xffff_ffff;
+                        s.cpu.xmm[r] = [v, 0];
+                    }
+                    8 => {
+                        let v = transfer(s, gpa, 8, None);
+                        s.cpu.xmm[r] = [v, 0];
+                    }
+                    16 => {
+                        let q0 = transfer(s, gpa, 8, None);
+                        let q1 = transfer(s, gpa + 8, 8, None);
+                        s.cpu.xmm[r] = [q0, q1];
+                    }
+                    32 => {
+                        let q0 = transfer(s, gpa, 8, None);
+                        let q1 = transfer(s, gpa + 8, 8, None);
+                        let q2 = transfer(s, gpa + 16, 8, None);
+                        let q3 = transfer(s, gpa + 24, 8, None);
+                        s.cpu.xmm[r] = [q0, q1];
+                        super::xsave::set_ymm_hi(2 * r, q2);
+                        super::xsave::set_ymm_hi(2 * r + 1, q3);
+                    }
+                    _ => stop_with(s, refuse_why),
+                }
+                if w != 32 && vex {
+                    super::xsave::set_ymm_hi(2 * r, 0);
+                    super::xsave::set_ymm_hi(2 * r + 1, 0);
+                }
+            }
+            1 => {
+                let v = transfer(s, gpa, 8, None);
+                let src_r = if insn.reg2 != NO_REG { usize::from(insn.reg2) } else { r };
+                s.cpu.xmm[r] = [v, s.cpu.xmm[src_r][1]];
+                if vex {
+                    super::xsave::set_ymm_hi(2 * r, 0);
+                    super::xsave::set_ymm_hi(2 * r + 1, 0);
+                }
+            }
+            _ => {
+                let v = transfer(s, gpa, 8, None);
+                let src_r = if insn.reg2 != NO_REG { usize::from(insn.reg2) } else { r };
+                s.cpu.xmm[r] = [s.cpu.xmm[src_r][0], v];
+                if vex {
+                    super::xsave::set_ymm_hi(2 * r, 0);
+                    super::xsave::set_ymm_hi(2 * r + 1, 0);
+                }
+            }
+        }
+    }
+}
+
+fn emulate_stack_mmio(
+    s: &mut State,
+    insn: &natemu_abi::mmio::MmioInsn,
+    linear: u64,
+    site_width: u64,
+    site_write: bool,
+    gpa: Option<u64>,
+    refuse_why: u64,
+) -> ! {
+    use natemu_abi::mmio::{NO_REG, flags as mf, op};
+    use natemu_abi::tier0::flags;
+    let is_push = match insn.op {
+        op::PUSH => true,
+        op::POP => false,
+        _ => stop_with(s, refuse_why),
+    };
+    let stack_w = if insn.mem_width != 0 { insn.mem_width } else { insn.reg_width };
+    if !matches!(stack_w, 2 | 4 | 8) {
+        stop_with(s, refuse_why);
+    }
+    if !insn.has(mf::IMM_SRC) && insn.reg >= 16 {
+        stop_with(s, refuse_why);
+    }
+    let width = u64::from(stack_w);
+    let old_sp = segments::wrap(&s.cpu, s.cpu.gpr[4]);
+    let slot_sp = if is_push {
+        segments::wrap(&s.cpu, old_sp.wrapping_sub(width))
+    } else {
+        old_sp
+    };
+    let ea = match segments::operand(&s.cpu, SREG_SS as u32, slot_sp, width, is_push) {
+        Ok(a) => a,
+        Err(e) => fault_out(s, e),
+    };
+    if ea != linear || width != site_width || is_push != site_write {
+        stop_with(s, refuse_why);
+    }
+    let Some(gpa) = gpa else {
+        stop_with(s, status::CROSSING);
+    };
+    if is_push {
+        let val = if insn.has(mf::IMM_SRC) {
+            insn.imm
+        } else {
+            read_gpr(&s.cpu, insn.reg, stack_w, false)
+        } & flags::mask(stack_w);
+        transfer(s, gpa, width, Some(val));
+        s.cpu.gpr[4] = slot_sp;
+    } else {
+        let val = transfer(s, gpa, width, None) & flags::mask(stack_w);
+        s.cpu.gpr[4] = segments::wrap(&s.cpu, old_sp.wrapping_add(width));
+        if insn.reg != NO_REG {
+            write_gpr(&mut s.cpu, insn.reg, stack_w, false, val);
+        }
     }
     (s.cpu.mov_ss, s.sti_shadow, s.mid_string) = (0, 0, 0);
-    // S4: the device access meets data breakpoints as any (the linear address, x86's width).
-    super::watch::access(&mut s, linear, width, c.store);
-    completed(&mut s);
-    s.cpu.rip = s.cpu.rip.wrapping_add(u64::from(c.length));
-    unsafe { dispatch(&mut s) }
+    super::watch::access(s, ea, width, is_push);
+    completed(s);
+    s.cpu.rip = segments::wrap(&s.cpu, s.cpu.rip.wrapping_add(u64::from(insn.len)));
+    unsafe { dispatch(s) }
+}
+
+/// Unified 32/64-bit EL1 MMIO executor backed by host `iced-x86` decode and the per-vCPU `MmioCache`.
+#[cold]
+#[inline(never)]
+fn emulate_mmio(
+    s: &mut State,
+    linear: u64,
+    site_width: u64,
+    site_kind: u8,
+    site_write: bool,
+    gpa: Option<u64>,
+) -> ! {
+    use natemu_abi::mmio::{flags as mf, op};
+    use natemu_abi::tier0::flags;
+    let refuse_why = default_refusal(site_kind);
+    let bits = match s.cpu.code_mode() {
+        Some(CodeMode::Bits64) => 64u32,
+        Some(CodeMode::Compat32) => 32u32,
+        _ => stop_with(s, refuse_why),
+    };
+    let Some(insn) = decode_mmio(s, bits) else {
+        stop_with(s, refuse_why);
+    };
+    if !insn.has(mf::HAS_MEM) {
+        emulate_stack_mmio(s, &insn, linear, site_width, site_write, gpa, refuse_why);
+    }
+    let w = insn.mem_width;
+    let width_ok = if insn.op == op::SSE_MOV {
+        matches!(w, 4 | 8 | 16 | 32)
+    } else {
+        matches!(w, 1 | 2 | 4 | 8)
+    };
+    if !width_ok {
+        stop_with(s, refuse_why);
+    }
+    let width = u64::from(w);
+    let is_write = insn.has(mf::WRITE_MEM);
+    if !is_write && site_write {
+        stop_with(s, refuse_why);
+    }
+    // SDM Vol.2 POP m: when RSP/ESP is the base register of the destination memory operand,
+    // the effective address uses the post-incremented stack pointer.
+    let pop_sp_override = (insn.op == op::POP)
+        .then(|| segments::wrap(&s.cpu, s.cpu.gpr[4].wrapping_add(width)));
+    let ea = match compute_mem_ea(&s.cpu, &insn, pop_sp_override) {
+        Ok(a) => a,
+        Err(e) => fault_out(s, e),
+    };
+    let range = mem_range(insn.seg);
+    if range.outside(&s.cpu, ea, width) {
+        fault_out(s, range.fault());
+    }
+    if insn.has(mf::ALIGNED) && ea & (width - 1) != 0 {
+        fault_out(s, [13, 0, 0]);
+    }
+    let off = if bits == 32 {
+        u64::from((linear as u32).wrapping_sub(ea as u32))
+    } else {
+        linear.wrapping_sub(ea)
+    };
+    if off >= width {
+        stop_with(s, refuse_why);
+    }
+    let gpa = if ea == linear && width == site_width && is_write == site_write {
+        match gpa {
+            Some(g) => g,
+            None => stop_with(s, status::CROSSING),
+        }
+    } else {
+        let ac_align = width.min(8);
+        if alignment_check(&s.cpu) != 0 && ea & (ac_align - 1) != 0 {
+            fault_out(s, [17, 0, 0]);
+        }
+        let pages = match segments::pages(s, ea, width, is_write, false, range) {
+            Ok(p) => p,
+            Err(e) => fault_out(s, e),
+        };
+        if (ea & 4095) + width > 4096 {
+            stop_with(s, status::CROSSING);
+        }
+        if ram(pages[0]) {
+            unsafe { dispatch(s) }
+        }
+        pages[0]
+    };
+    if !super::lapic::claims(gpa) && !rom(gpa) && mapped(gpa).is_some() {
+        super::reset_shadows(s);
+        unsafe { dispatch(s) }
+    }
+
+    let m = flags::mask(w);
+    let high = insn.has(mf::HIGH_REG);
+    let cf_in = s.cpu.rflags & flags::CF != 0;
+    let mut fval: u64 = 0;
+    let mut fmask: u64 = 0;
+    let mut next_rip_override: Option<u64> = None;
+
+    match insn.op {
+        op::MOV => {
+            if insn.aux > 1 {
+                stop_with(s, refuse_why);
+            }
+            if insn.has(mf::MEM_DST) {
+                let raw = if insn.has(mf::IMM_SRC) {
+                    insn.imm & m
+                } else {
+                    if insn.reg >= 16 {
+                        stop_with(s, refuse_why);
+                    }
+                    read_gpr(&s.cpu, insn.reg, w, high)
+                };
+                let v = if insn.aux == 1 { bswap(raw, w) } else { raw };
+                transfer(s, gpa, width, Some(v));
+            } else {
+                if insn.reg >= 16 {
+                    stop_with(s, refuse_why);
+                }
+                let raw = transfer(s, gpa, width, None) & m;
+                let v = if insn.aux == 1 { bswap(raw, w) } else { raw };
+                let extended = if insn.has(mf::SIGNED) { flags::sext(v, w) } else { v };
+                let dst_w = if insn.reg_width != 0 { insn.reg_width } else { w };
+                write_gpr(&mut s.cpu, insn.reg, dst_w, high, extended);
+            }
+        }
+        op::ALU => {
+            if insn.aux > 7 || (!insn.has(mf::IMM_SRC) && insn.reg >= 16) {
+                stop_with(s, refuse_why);
+            }
+            let old = transfer(s, gpa, width, None) & m;
+            let rhs = if insn.has(mf::IMM_SRC) {
+                insn.imm & m
+            } else {
+                read_gpr(&s.cpu, insn.reg, w, high)
+            };
+            let mem_dst = insn.has(mf::MEM_DST);
+            let (dst, src) = if mem_dst { (old, rhs) } else { (rhs, old) };
+            let (res, f) = alu_compute(insn.aux, dst, src, cf_in, w);
+            (fval, fmask) = (f, flags::ARITHMETIC);
+            if insn.aux != 7 {
+                if mem_dst {
+                    transfer(s, gpa, width, Some(res));
+                } else {
+                    write_gpr(&mut s.cpu, insn.reg, w, high, res);
+                }
+            }
+        }
+        op::TEST => {
+            if !insn.has(mf::IMM_SRC) && insn.reg >= 16 {
+                stop_with(s, refuse_why);
+            }
+            let old = transfer(s, gpa, width, None) & m;
+            let rhs = if insn.has(mf::IMM_SRC) {
+                insn.imm & m
+            } else {
+                read_gpr(&s.cpu, insn.reg, w, high)
+            };
+            let (_, f) = alu_compute(4, old, rhs, false, w);
+            (fval, fmask) = (f, flags::ARITHMETIC);
+        }
+        op::NOT => {
+            let old = transfer(s, gpa, width, None) & m;
+            transfer(s, gpa, width, Some((!old) & m));
+        }
+        op::NEG => {
+            let old = transfer(s, gpa, width, None) & m;
+            let (res, f) = alu_compute(5, 0, old, false, w);
+            transfer(s, gpa, width, Some(res));
+            (fval, fmask) = (f, flags::ARITHMETIC);
+        }
+        op::INC_DEC => {
+            if insn.aux > 1 {
+                stop_with(s, refuse_why);
+            }
+            let old = transfer(s, gpa, width, None) & m;
+            let (res, f) = alu_compute(if insn.aux != 0 { 5 } else { 0 }, old, 1, false, w);
+            transfer(s, gpa, width, Some(res));
+            (fval, fmask) = (f, flags::ARITHMETIC & !flags::CF);
+        }
+        op::SHIFT => {
+            if insn.aux > 7 {
+                stop_with(s, refuse_why);
+            }
+            let old = transfer(s, gpa, width, None) & m;
+            let raw_count = if insn.has(mf::IMM_SRC) {
+                insn.imm as u8
+            } else {
+                s.cpu.gpr[1] as u8
+            };
+            let (res, f, fm) = shift_compute(insn.aux, old, raw_count, cf_in, w);
+            transfer(s, gpa, width, Some(res));
+            (fval, fmask) = (f, fm);
+        }
+        op::SHLD_SHRD => {
+            if insn.aux > 1 || !matches!(w, 2 | 4 | 8) || insn.reg >= 16 {
+                stop_with(s, refuse_why);
+            }
+            let old = transfer(s, gpa, width, None) & m;
+            let src = read_gpr(&s.cpu, insn.reg, w, false);
+            let raw_count = if insn.has(mf::IMM_SRC) {
+                insn.imm as u8
+            } else {
+                s.cpu.gpr[1] as u8
+            };
+            let (res, f, fm) = shld_shrd_compute(insn.aux != 0, old, src, raw_count, w);
+            transfer(s, gpa, width, Some(res));
+            (fval, fmask) = (f, fm);
+        }
+        op::BIT => {
+            if insn.aux > 3 || !matches!(w, 2 | 4 | 8) || (!insn.has(mf::IMM_SRC) && insn.reg >= 16) {
+                stop_with(s, refuse_why);
+            }
+            let old = transfer(s, gpa, width, None) & m;
+            let bits_w = u32::from(w) * 8;
+            let bit = if insn.has(mf::IMM_SRC) {
+                insn.imm as u32
+            } else {
+                read_gpr(&s.cpu, insn.reg, w, false) as u32
+            } & (bits_w - 1);
+            let bit_mask = 1u64 << bit;
+            let cf = u64::from(old & bit_mask != 0);
+            (fval, fmask) = (cf * flags::CF, flags::CF);
+            if insn.aux != 0 {
+                let res = match insn.aux {
+                    1 => old | bit_mask,
+                    2 => old & !bit_mask,
+                    _ => old ^ bit_mask,
+                };
+                transfer(s, gpa, width, Some(res));
+            }
+        }
+        op::XCHG => {
+            if insn.reg >= 16 {
+                stop_with(s, refuse_why);
+            }
+            let old = transfer(s, gpa, width, None) & m;
+            let rv = read_gpr(&s.cpu, insn.reg, w, high);
+            transfer(s, gpa, width, Some(rv));
+            write_gpr(&mut s.cpu, insn.reg, w, high, old);
+        }
+        op::XADD => {
+            if insn.reg >= 16 {
+                stop_with(s, refuse_why);
+            }
+            let old = transfer(s, gpa, width, None) & m;
+            let rv = read_gpr(&s.cpu, insn.reg, w, high);
+            let (sum, f) = alu_compute(0, old, rv, false, w);
+            transfer(s, gpa, width, Some(sum));
+            write_gpr(&mut s.cpu, insn.reg, w, high, old);
+            (fval, fmask) = (f, flags::ARITHMETIC);
+        }
+        op::CMPXCHG => {
+            if insn.reg >= 16 {
+                stop_with(s, refuse_why);
+            }
+            let old = transfer(s, gpa, width, None) & m;
+            let acc = read_gpr(&s.cpu, 0, w, false);
+            let (_, f) = alu_compute(7, acc, old, false, w);
+            if acc == old {
+                let rv = read_gpr(&s.cpu, insn.reg, w, high);
+                transfer(s, gpa, width, Some(rv));
+            } else {
+                transfer(s, gpa, width, Some(old));
+                write_gpr(&mut s.cpu, 0, w, false, old);
+            }
+            (fval, fmask) = (f, flags::ARITHMETIC);
+        }
+        op::CMOV => {
+            if insn.aux > 15 || !matches!(w, 2 | 4 | 8) || insn.reg >= 16 {
+                stop_with(s, refuse_why);
+            }
+            let old = transfer(s, gpa, width, None) & m;
+            if flags::condition(insn.aux, s.cpu.rflags) {
+                write_gpr(&mut s.cpu, insn.reg, w, false, old);
+            } else if w == 4 {
+                s.cpu.gpr[usize::from(insn.reg)] &= 0xffff_ffff;
+            }
+        }
+        op::SETCC => {
+            if insn.aux > 15 || w != 1 {
+                stop_with(s, refuse_why);
+            }
+            let v = u64::from(flags::condition(insn.aux, s.cpu.rflags));
+            transfer(s, gpa, 1, Some(v));
+        }
+        op::BITSCAN => {
+            if insn.aux > 3 || !matches!(w, 2 | 4 | 8) || insn.reg >= 16 {
+                stop_with(s, refuse_why);
+            }
+            let old = transfer(s, gpa, width, None) & m;
+            let bits_w = u32::from(w) * 8;
+            match insn.aux {
+                0 | 1 => {
+                    if old == 0 {
+                        (fval, fmask) = (flags::ZF, flags::ZF);
+                    } else {
+                        let idx = if insn.aux == 1 {
+                            63 - old.leading_zeros()
+                        } else {
+                            old.trailing_zeros()
+                        };
+                        write_gpr(&mut s.cpu, insn.reg, w, false, u64::from(idx));
+                        (fval, fmask) = (0, flags::ZF);
+                    }
+                }
+                2 => {
+                    let cnt = if old == 0 { bits_w } else { old.trailing_zeros() };
+                    write_gpr(&mut s.cpu, insn.reg, w, false, u64::from(cnt));
+                    fval = u64::from(old == 0) * flags::CF | u64::from(cnt == 0) * flags::ZF;
+                    fmask = flags::CF | flags::ZF;
+                }
+                _ => {
+                    let cnt = if old == 0 {
+                        bits_w
+                    } else {
+                        old.leading_zeros() - (64 - bits_w)
+                    };
+                    write_gpr(&mut s.cpu, insn.reg, w, false, u64::from(cnt));
+                    fval = u64::from(old == 0) * flags::CF | u64::from(cnt == 0) * flags::ZF;
+                    fmask = flags::CF | flags::ZF;
+                }
+            }
+        }
+        op::IMUL => {
+            if !matches!(w, 2 | 4 | 8) || insn.reg >= 16 {
+                stop_with(s, refuse_why);
+            }
+            let old = transfer(s, gpa, width, None) & m;
+            let a = flags::sext(old, w) as i64 as i128;
+            let b = if insn.has(mf::IMM_SRC) {
+                flags::sext(insn.imm, w) as i64 as i128
+            } else {
+                flags::sext(read_gpr(&s.cpu, insn.reg, w, false), w) as i64 as i128
+            };
+            let prod = a * b;
+            let res = (prod as u64) & m;
+            let over = u64::from(prod != flags::sext(res, w) as i64 as i128);
+            write_gpr(&mut s.cpu, insn.reg, w, false, res);
+            (fval, fmask) = (over * (flags::CF | flags::OF), flags::CF | flags::OF);
+        }
+        op::MUL_DIV => {
+            if insn.aux > 3 {
+                stop_with(s, refuse_why);
+            }
+            let old = transfer(s, gpa, width, None) & m;
+            (fval, fmask) = exec_mul_div(s, insn.aux, w, old);
+        }
+        op::PUSH => {
+            if !matches!(w, 2 | 4 | 8) {
+                stop_with(s, refuse_why);
+            }
+            let new_sp = segments::wrap(&s.cpu, s.cpu.gpr[4].wrapping_sub(width));
+            let stack_ea = match preflight_stack(s, new_sp, width, true) {
+                Ok(a) => a,
+                Err(e) => fault_out(s, e),
+            };
+            let val = transfer(s, gpa, width, None) & m;
+            let mut buf = val.to_le_bytes();
+            if let Err(e) = segments::linear(s, stack_ea, &mut buf[..usize::from(w)], true, false, [12, 0, 0]) {
+                fault_out(s, e);
+            }
+            s.cpu.gpr[4] = new_sp;
+        }
+        op::POP => {
+            if !matches!(w, 2 | 4 | 8) {
+                stop_with(s, refuse_why);
+            }
+            let old_sp = segments::wrap(&s.cpu, s.cpu.gpr[4]);
+            let new_sp = segments::wrap(&s.cpu, old_sp.wrapping_add(width));
+            let stack_ea = match preflight_stack(s, old_sp, width, false) {
+                Ok(a) => a,
+                Err(e) => fault_out(s, e),
+            };
+            let mut buf = [0u8; 8];
+            if let Err(e) = segments::linear(s, stack_ea, &mut buf[..usize::from(w)], false, false, [12, 0, 0]) {
+                fault_out(s, e);
+            }
+            let val = u64::from_le_bytes(buf) & m;
+            transfer(s, gpa, width, Some(val));
+            s.cpu.gpr[4] = new_sp;
+        }
+        op::CALL_JMP => {
+            if insn.aux > 1 || !matches!(w, 2 | 4 | 8) {
+                stop_with(s, refuse_why);
+            }
+            let is_call = insn.aux == 1;
+            let (new_sp, stack_ea) = if is_call {
+                let nsp = segments::wrap(&s.cpu, s.cpu.gpr[4].wrapping_sub(width));
+                let sea = match preflight_stack(s, nsp, width, true) {
+                    Ok(a) => a,
+                    Err(e) => fault_out(s, e),
+                };
+                (nsp, sea)
+            } else {
+                (0, 0)
+            };
+            let target = transfer(s, gpa, width, None) & m;
+            if bits == 64 {
+                if !paging::canonical(target) {
+                    fault_out(s, [13, 0, 0]);
+                }
+            } else if target > u64::from(s.cpu.seg[SREG_CS].limit) {
+                fault_out(s, [13, 0, 0]);
+            }
+            if is_call {
+                let ret_rip = segments::wrap(&s.cpu, s.cpu.rip.wrapping_add(u64::from(insn.len)));
+                let mut buf = ret_rip.to_le_bytes();
+                if let Err(e) = segments::linear(s, stack_ea, &mut buf[..usize::from(w)], true, false, [12, 0, 0]) {
+                    fault_out(s, e);
+                }
+                s.cpu.gpr[4] = new_sp;
+            }
+            next_rip_override = Some(target);
+        }
+        op::SSE_MOV => {
+            exec_sse_mov(s, &insn, gpa, refuse_why);
+        }
+        _ => stop_with(s, refuse_why),
+    }
+
+    if fmask != 0 {
+        s.cpu.rflags = (s.cpu.rflags & !fmask) | (fval & fmask);
+    }
+    (s.cpu.mov_ss, s.sti_shadow, s.mid_string) = (0, 0, 0);
+    super::watch::access(s, ea, width, is_write);
+    completed(s);
+    s.cpu.rip = match next_rip_override {
+        Some(target) => target,
+        None => segments::wrap(&s.cpu, s.cpu.rip.wrapping_add(u64::from(insn.len))),
+    };
+    unsafe { dispatch(s) }
 }

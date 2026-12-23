@@ -487,6 +487,8 @@ fn execute(s: &mut State, paging: Option<paging::Control>, i: &Insn) -> Result<(
     let stopped = m.stopped;
     match done {
         Ok(Outcome::Done) => {
+            // An xAPIC TPR write during `m.write` updates `s.cpu.cr8` directly; preserve it across the commit.
+            cpu.cr8 = s.cpu.cr8;
             s.cpu = cpu;
             s.cpu.rflags &= !RFLAGS_RF; // the instruction completed
             Ok(())
@@ -626,12 +628,15 @@ const ROM: u64 = 2;
 /// Mapped device memory (docs/restructure/mapped-device-memory-plan.md): a page of an enabled region, read and written as
 /// RAM is (plain loads and stores through the region's alias; never code, so no code-write protocol).
 const MAPPED: u64 = 3;
+/// Claimed device page accessed via [`mmio::transfer`] (single-page data accesses only).
+const DEVICE: u64 = 4;
 impl Mem<'_> {
-    /// The guest-physical page of `linear`'s page and its class ([`RAM`], [`ROM`], 0), from the checks made.
+    /// The guest-physical page of `linear`'s page and its class ([`RAM`], [`ROM`], [`MAPPED`], [`DEVICE`], 0), from the
+    /// checks made.
     fn page(&self, linear: u32) -> (u64, u64) {
         let p = u64::from(linear & !4095);
         match self.pages[..self.count].iter().find(|e| e[0] == p) {
-            Some(e) => (e[1] & !3, e[1] & 3),
+            Some(e) => (e[1] & !7, e[1] & 7),
             None => halt(self.s, stop::INTERP_BUG), // an access no check covered
         }
     }
@@ -713,7 +718,7 @@ impl Mem<'_> {
             let page = g & !4095;
             let ram = mmio::ram(page);
             let mut alias = 0;
-            let class = if ram {
+            let mut class = if ram {
                 RAM
             } else if mmio::rom(page) {
                 ROM
@@ -743,13 +748,20 @@ impl Mem<'_> {
                     uncached = true;
                 }
             } else if class == 0 && !self.unassigned_ok[..self.unassigned_ok_count].contains(&page) {
-                if let Err(d) = mmio::unassigned(self.s, page) {
-                    self.stopped = [va, page];
-                    return Err(Exit::Stop(d as u32));
-                }
-                if self.unassigned_ok_count < self.unassigned_ok.len() {
-                    self.unassigned_ok[self.unassigned_ok_count] = page;
-                    self.unassigned_ok_count += 1;
+                match mmio::unassigned(self.s, page) {
+                    Ok(()) => {
+                        if self.unassigned_ok_count < self.unassigned_ok.len() {
+                            self.unassigned_ok[self.unassigned_ok_count] = page;
+                            self.unassigned_ok_count += 1;
+                        }
+                    }
+                    Err(stop::interp::DEVICE) if self.data && next.is_none() => {
+                        class = DEVICE;
+                    }
+                    Err(d) => {
+                        self.stopped = [va, page];
+                        return Err(Exit::Stop(d as u32));
+                    }
                 }
             }
             if self.count == self.pages.len() {
@@ -774,7 +786,7 @@ impl Memory for Mem<'_> {
             // may have staled a region any of its checks found; replay iteratively in one stack frame when `seq` moves.
             if self.log == 2
                 && (super::mapped_seq() != self.seq || self.s.shadow_generation != self.generation)
-                && self.pages[..self.count].iter().any(|e| e[1] & 3 == MAPPED)
+                && self.pages[..self.count].iter().any(|e| e[1] & 7 == MAPPED)
             {
                 let (checks, checked) = (self.checks, self.checked);
                 (self.count, self.checked) = (0, 0);
@@ -788,8 +800,8 @@ impl Memory for Mem<'_> {
             let mut ram_gpas = [0u64; 4];
             let mut ram_n = 0;
             for &[_, entry] in &self.pages[..self.count] {
-                if entry & 3 == RAM {
-                    ram_gpas[ram_n] = entry & !3;
+                if entry & 7 == RAM {
+                    ram_gpas[ram_n] = entry & !7;
                     ram_n += 1;
                 }
             }
@@ -797,7 +809,7 @@ impl Memory for Mem<'_> {
                 split_wait(self.s, &ram_gpas[..ram_n]);
                 if self.log == 2
                     && (super::mapped_seq() != self.seq || self.s.shadow_generation != self.generation)
-                    && self.pages[..self.count].iter().any(|e| e[1] & 3 == MAPPED)
+                    && self.pages[..self.count].iter().any(|e| e[1] & 7 == MAPPED)
                 {
                     continue;
                 }
@@ -806,6 +818,10 @@ impl Memory for Mem<'_> {
         }
     }
     fn read(&mut self, linear: u32, size: u8) -> u32 {
+        if let (g, DEVICE) = self.page(linear) {
+            return mmio::transfer(self.s, g | u64::from(linear & 4095), u64::from(size), None) as u32
+                & exec::mask(size);
+        }
         if Self::single(linear, size) {
             return match self.page(linear) {
                 (g, RAM | ROM | MAPPED) => {
@@ -820,8 +836,17 @@ impl Memory for Mem<'_> {
             .rev()
             .fold(0, |v, k| v << 8 | self.byte(linear.wrapping_add(k)))
     }
-    /// A store to RAM; to the firmware image or an unassigned page, dropped.
+    /// A store to RAM or a device page; to the firmware image or an unassigned page, dropped.
     fn write(&mut self, linear: u32, size: u8, value: u32) {
+        if let (g, DEVICE) = self.page(linear) {
+            mmio::transfer(
+                self.s,
+                g | u64::from(linear & 4095),
+                u64::from(size),
+                Some(u64::from(value & exec::mask(size))),
+            );
+            return;
+        }
         if Self::single(linear, size) {
             match self.page(linear) {
                 (g, RAM) => {
@@ -857,6 +882,13 @@ impl Memory for Mem<'_> {
     fn compare_exchange(&mut self, linear: u32, size: u8, old: u32, new: u32) -> u32 {
         let m = exec::mask(size);
         let (g, class) = self.page(linear);
+        if class == DEVICE {
+            // `interp::exec::step` already performed the single read via `Memory::read` (there is no `CMPXCHG` op in
+            // `interp::exec`): perform only the single device write so read-to-clear / changing registers are read once.
+            let gpa = g | u64::from(linear & 4095);
+            mmio::transfer(self.s, gpa, u64::from(size), Some(u64::from(new & m)));
+            return old & m;
+        }
         if class != 0 && Self::single(linear, size) {
             let p = self.pointer(g | u64::from(linear & 4095), size);
             if class == ROM {

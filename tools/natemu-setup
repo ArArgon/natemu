@@ -34,6 +34,7 @@ def _dispatch_vm(ws: Path, choice: dict) -> None:
         "audio": choice.get("audio"),
         "control_socket": choice.get("control_socket"),
         "fp": choice.get("fp") or "fast",
+        "hyperv": choice.get("hyperv", True),
     }
     if "forwards" in choice:
         common["forwards"] = choice["forwards"]
@@ -164,6 +165,12 @@ def _add_common_vm_args(p: argparse.ArgumentParser, *, default_display: str, def
         choices=setup_lib.FP_MODES,
         default="fast",
         help="floating-point mode: fast or accurate (default: fast)",
+    )
+    p.add_argument(
+        "--hyperv",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Hyper-V enlightenments (default: enabled; use --no-hyperv for Windows 7 UEFI SMP)",
     )
 
 
@@ -301,6 +308,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "audio": args.audio,
                 "control_socket": args.control_socket,
                 "fp": args.fp,
+                "hyperv": args.hyperv,
             }
             if args.vm_kind == "debian":
                 setup_lib.create_debian_vm(

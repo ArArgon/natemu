@@ -7003,6 +7003,11 @@ pub fn mapped_regions() -> &'static area::MappedRegions {
     // SAFETY: the table lies in the live global area at its fixed offset, aligned; its fields are atomics.
     unsafe { &*global::<area::MappedRegions>(area::MAPPED) }
 }
+/// Partition-wide EL1 resident port mirrors ([`area::ResidentPorts`]) in the global area.
+pub fn resident_ports() -> &'static area::ResidentPorts {
+    // SAFETY: the table lies in the live global area at its fixed offset, 64-byte aligned; its fields are atomics.
+    unsafe { &*global::<area::ResidentPorts>(area::PORTS) }
+}
 pub fn split_begin(gpa: [u64; 2], vcpus: usize, mut serve: impl FnMut()) {
     while split_word(0)
         .compare_exchange(0, vcpu() as u64 + 1, SeqCst, SeqCst)

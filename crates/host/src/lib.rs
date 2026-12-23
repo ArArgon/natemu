@@ -30,6 +30,7 @@ mod ioapic;
 pub mod irq;
 pub mod linux;
 pub mod memory;
+mod mmio_decode;
 pub mod owners;
 pub mod pci;
 pub mod perf;

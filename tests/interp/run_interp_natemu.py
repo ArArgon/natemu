@@ -187,11 +187,14 @@ def interp_selftests() -> list:
          {'resident': 'interp_fault', 'fault': [13, 0, 0], 'eax': 1, 'stop': None}),
         (interp_case('p32-limit-cross', 'P32', ['mov eax, 1'], segs=limit(0x10103)),
          {'resident': 'interp_fault', 'fault': [13, 0, 0], 'eax': 0, 'stop': None}),
-        # Unassigned memory (the legacy hole): reads all-ones, writes ignored. A device's page (the local APIC's): a stop.
+        # Unassigned memory (the legacy hole): reads all-ones, writes ignored.
         (interp_case('r-unassigned', 'R', ['mov eax, [es:0]', 'mov dword [es:4], 0', 'mov ebx, [es:4]'],
                      segs={'es': G.real(0xa000)}), {'stop': 0, 'eax': 0xffffffff, 'ebx': 0xffffffff}),
-        (interp_case('p32-device', 'P32', ['mov dword [0xfee000b0], 0']),
-         {'resident': 'interp_memory', 'fault': [0, 0xfee000b0, 0xfee00000], 'stop': None}),
+        # Device page data accesses (local APIC): completed via mmio::transfer; page-crossing device access still stops.
+        (interp_case('p32-device', 'P32', ['mov eax, [0xfee00030]', 'mov dword [0xfee000b0], 0']),
+         {'stop': 0, 'eax': 0x00050014}),
+        (interp_case('p32-device-crossing', 'P32', ['mov eax, [0xfee00ffe]']),
+         {'resident': 'interp_memory', 'fault': [0, 0xfee00ffe, 0xfee00000], 'stop': None}),
         # Self-modifying code: the second pass's MOV runs its new bytes (its cached record fails the byte check).
         (interp_case('p32-self-modifying', 'P32', ['mov ecx, 2', 'top: mov eax, 0x11111111', 'add ebx, eax',
                                                    'mov dword [0x10106], 0x22222222', 'loop top']),
@@ -365,12 +368,11 @@ def firmware_selftests() -> list:
               'rip': G.CODE + len(ram64)}
     out.append(('l64-rom', {'name': 'l64-rom', **l64}, want64))
     out.append(('l64-rom-high', {'name': 'l64-rom-high', 'ram': (4 << 30) + (2 << 20), **l64}, want64))
-    # A LOCKed access to the image from translated code: refused before any effect (`unsupported_mmio`, the recorded
-    # deviation: docs/restructure/boot-handoff.md, "Typed refusals").
+    # A LOCKed access to the image from translated code: completed by the unified MMIO executor (reads ROM, drops write).
     lock64 = nasm(64, G.CODE, [f'mov esi, {ROM_DATA:#x}', 'lock add dword [rsi], 1'])
     out.append(('l64-rom-lock', {'name': 'l64-rom-lock', **l64, 'code': {'addr': G.h(G.CODE), 'data': lock64.hex()},
                                  'stops': [{'id': 0, 'linear': G.h(G.CODE + len(lock64))}]},
-                {'resident': 'unsupported_mmio', 'stop': None, 'rip': G.CODE + 5}))
+                {'stop': 0}))
     return out
 
 

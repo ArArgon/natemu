@@ -295,3 +295,16 @@ fn disk_bus_and_media_defaults_overrides_and_validation() {
     let e = validate_boot(&c).unwrap_err();
     assert!(e.contains("a virtio disk is on mmio"), "{e}");
 }
+
+#[test]
+fn machine_hyperv_default_toml_and_set() {
+    let mut c = Config::new(None);
+    assert!(c.hyperv);
+    sets(&mut c, &["machine.hyperv=false"]).unwrap();
+    assert!(!c.hyperv);
+    let (_, parsed) = file("[machine]\nhyperv = false\n");
+    let mut parsed = parsed.unwrap();
+    assert!(!parsed.hyperv);
+    sets(&mut parsed, &["machine.hyperv=true"]).unwrap();
+    assert!(parsed.hyperv);
+}

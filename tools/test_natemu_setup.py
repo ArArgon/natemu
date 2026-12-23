@@ -286,10 +286,13 @@ class SetupLibTests(unittest.TestCase):
                     audio="none",
                     control_socket=False,
                     net=False,
+                    hyperv=False,
                 )
                 txt2 = toml_sata.read_text(encoding="utf-8")
                 self.assertIn('bus = "sata"', txt2)
                 self.assertIn('device = "bochs"', txt2)
+                self.assertIn("hyperv = false", txt2)
+                self.assertNotIn("hyperv = false", txt)
                 self.assertNotIn("tablet = true", txt2)
                 self.assertNotIn("[audio]", txt2)
                 self.assertNotIn("[control]", txt2)
@@ -484,7 +487,7 @@ class SetupLibTests(unittest.TestCase):
             "--disk-bus", "sata", "--disk-format", "qcow2",
             "--disk-size", "40G", "--display", "virtio-gpu",
             "--no-viewer", "--no-tablet", "--audio", "none",
-            "--forward", "3389:3389", "--fp", "accurate",
+            "--forward", "3389:3389", "--fp", "accurate", "--no-hyperv",
         ])
         self.assertEqual(a.workspace, "/tmp/w")
         self.assertEqual(a.vm_kind, "iso")
@@ -498,6 +501,7 @@ class SetupLibTests(unittest.TestCase):
         self.assertEqual(a.audio, "none")
         self.assertEqual(a.forwards, ["3389:3389"])
         self.assertEqual(a.fp, "accurate")
+        self.assertFalse(a.hyperv)
 
         d = p.parse_args([
             "vm", "debian", "d1", "--disk-bus", "mmio", "--disk-format", "qcow2",
@@ -505,6 +509,7 @@ class SetupLibTests(unittest.TestCase):
         ])
         self.assertEqual((d.vm_kind, d.disk_bus, d.disk_format, d.display), ("debian", "mmio", "qcow2", "bochs"))
         self.assertTrue(d.tablet)
+        self.assertTrue(d.hyperv)
         self.assertTrue(d.snapshot)
         self.assertTrue(d.no_net)
 

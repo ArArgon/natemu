@@ -189,6 +189,7 @@ pub(crate) struct I8042 {
 
     // Volatile state
     state: I8042State,
+    ports: Option<crate::irq::PortsTable>,
 }
 
 struct I8042State {
@@ -234,13 +235,44 @@ impl I8042State {
 impl I8042 {
     /// A controller with an attached PS/2 keyboard and mouse; a guest reset request stores `pm::RESET` in `power`.
     fn new(power: Arc<AtomicU8>, irqs: Irqs) -> Self {
-        I8042 {
+        let ports = irqs.ports_table();
+        let c = I8042 {
             power,
             irqs,
             room: Arc::new(Condvar::new()),
             state: I8042State::new(),
             keyboard: Ps2Keyboard::new(),
             mouse: Ps2Mouse::new(),
+            ports,
+        };
+        c.publish_status();
+        if let Some(p) = &c.ports {
+            p.enabled.fetch_or(
+                natemu_abi::execution::cache::PORTS_PS2,
+                std::sync::atomic::Ordering::Release,
+            );
+        }
+        c
+    }
+
+    fn status_byte(&self) -> u8 {
+        let mut status = STATUS_KEYBOARD_SELF_TEST | STATUS_KEYBOARD_UNLOCKED;
+        if self.state.output_buffer_state != OutputBufferState::Empty {
+            status |= STATUS_OUTPUT_BUFFER_FULL;
+        }
+        if matches!(self.state.data_port_target, DataPortTarget::Controller(_)) {
+            status |= STATUS_INPUT_BUFFER_FOR_CONTROLLER;
+        }
+        if self.state.output_buffer_state == OutputBufferState::Mouse {
+            status |= STATUS_OUTPUT_BUFFER_FOR_MOUSE;
+        }
+        status
+    }
+
+    fn publish_status(&self) {
+        if let Some(p) = &self.ports {
+            p.ps2_status
+                .store(u32::from(self.status_byte()), std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -258,19 +290,7 @@ impl Device for I8042 {
             // Read a piece of data from the output buffer
             0 => self.read_output_byte(),
             // Read the current keyboard status.
-            COMMAND_OFFSET => {
-                let mut status = STATUS_KEYBOARD_SELF_TEST | STATUS_KEYBOARD_UNLOCKED;
-                if self.state.output_buffer_state != OutputBufferState::Empty {
-                    status |= STATUS_OUTPUT_BUFFER_FULL;
-                }
-                if matches!(self.state.data_port_target, DataPortTarget::Controller(_)) {
-                    status |= STATUS_INPUT_BUFFER_FOR_CONTROLLER;
-                }
-                if self.state.output_buffer_state == OutputBufferState::Mouse {
-                    status |= STATUS_OUTPUT_BUFFER_FOR_MOUSE;
-                }
-                status
-            }
+            COMMAND_OFFSET => self.status_byte(),
             _ => return None,
         };
         // Populate the next output byte if appropriate.
@@ -509,6 +529,7 @@ impl I8042 {
     fn check_devices_for_output(&mut self) {
         self.load_device_output();
         self.sync_interrupts();
+        self.publish_status();
     }
 }
 

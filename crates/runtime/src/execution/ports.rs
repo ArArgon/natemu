@@ -60,8 +60,137 @@ fn permitted(s: &mut State, port: u64, size: u64) -> Result<(), Exception> {
 }
 
 /// Resident port devices (the hook for hot ports, as `mmio::local` is for device pages): `None` sends the access to the
-/// host. None today.
-fn local(_s: &mut State, _port: u64, _size: u64, _data: Option<u64>) -> Option<u64> {
+/// host. Handles safe side-effect-free ports backed by `GLOBAL_VA + cache::PORTS` (`ResidentPorts`): ACPI PM timer/cnt/
+/// reset-read, CMOS/RTC `0x70`/`0x71` (except `0x71` writes, Status C, and timer-due edges), PS/2 status (`0x64`), and
+/// ELCR (`0x4d0`/`0x4d1`).
+fn local(_s: &mut State, port: u64, size: u64, data: Option<u64>) -> Option<u64> {
+    use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    use natemu_abi::execution::cache as area;
+    let p = cache::resident_ports();
+    let enabled = p.enabled.load(Acquire);
+    if enabled == 0 {
+        return None;
+    }
+    match port {
+        // ACPI PM timer (0xb008..=0xb00b): pure function of CNTVCT_EL0; writes ignored.
+        0xb008..=0xb00b if enabled & area::PORTS_PM != 0 && port + size <= 0xb00c => {
+            if data.is_some() {
+                return Some(0);
+            }
+            let freq = p.clock_freq.load(Relaxed);
+            if freq == 0 {
+                return None;
+            }
+            let start = p.pm_timer_start.load(Relaxed);
+            let ticks = natemu_abi::clock::scale(super::ticks(), natemu_abi::clock::PM_TIMER_HZ, freq)
+                .wrapping_sub(start)
+                & 0xff_ffff;
+            return Some((ticks >> (8 * (port - 0xb008))) & mask(size));
+        }
+        // ACPI PM1a_CNT read (0xb004..=0xb005).
+        0xb004..=0xb005 if enabled & area::PORTS_PM != 0 && data.is_none() && port + size <= 0xb006 => {
+            let cnt = u64::from(p.pm_cnt.load(Acquire));
+            return Some((cnt >> (8 * (port - 0xb004))) & mask(size));
+        }
+        // ACPI reset register read (0xb040): always 0.
+        0xb040 if enabled & area::PORTS_PM != 0 && data.is_none() && size == 1 => {
+            return Some(0);
+        }
+        // PS/2 8042 status read (0x64), or no-8042 reset-only status (0xff).
+        0x64 if data.is_none() && size == 1 => {
+            if enabled & area::PORTS_PS2 != 0 {
+                return Some(u64::from(p.ps2_status.load(Acquire)) & 0xff);
+            }
+            if enabled & area::PORTS_PM_KBD != 0 {
+                return Some(0xff);
+            }
+        }
+        // PIC ELCR reads (0x4d0..=0x4d1).
+        0x4d0..=0x4d1 if enabled & area::PORTS_ELCR != 0 && data.is_none() && port + size <= 0x4d2 => {
+            let elcr = u64::from(p.elcr.load(Acquire));
+            return Some((elcr >> (8 * (port - 0x4d0))) & mask(size));
+        }
+        // CMOS/RTC index port (0x70): read returns 0xff, write latches low 7 bits.
+        0x70 if enabled & area::PORTS_RTC != 0 && size == 1 => {
+            let snap = p.read_rtc(0);
+            if super::ticks() >= snap.next_event {
+                return None;
+            }
+            if let Some(v) = data {
+                p.rtc_index.store((v as u32) & 0x7f, Release);
+                return Some(0);
+            }
+            return Some(0xff);
+        }
+        // CMOS/RTC data port (0x71) read: all registers except Status C (index 12, clears IRQ 8).
+        0x71 if enabled & area::PORTS_RTC != 0 && data.is_none() && size == 1 => {
+            let raw_idx = (p.rtc_index.load(Acquire) & 0x7f) as usize;
+            if raw_idx == 12 {
+                return None;
+            }
+            let idx = if raw_idx == 0x37 { 0x32 } else { raw_idx };
+            let snap = p.read_rtc(idx);
+            let now_v = super::ticks();
+            if now_v >= snap.next_event {
+                return None;
+            }
+            if raw_idx == 0x37 {
+                p.rtc_index.store(0x32, Release);
+            }
+            let freq = p.clock_freq.load(Relaxed);
+            if freq == 0 {
+                return None;
+            }
+            const SEC: u64 = 1_000_000_000;
+            const UIP_HOLD: u64 = 8 * SEC / 32768;
+            let running = snap.cmos_b & 0x80 == 0 && snap.cmos_a & 0x70 <= 0x20;
+            let byte = match idx {
+                0 | 2 | 4 | 6..=9 | 0x32 if running => {
+                    let t = natemu_abi::clock::scale(now_v, SEC, freq);
+                    let elapsed = t.saturating_sub(snap.last_update).saturating_add(snap.offset);
+                    let (year, month, day, hour, min, sec, wday) =
+                        natemu_abi::clock::gmtime(snap.base + (elapsed / SEC) as i64);
+                    let dm = snap.cmos_b & 0x04 != 0;
+                    let bcd = |a: i64| -> u8 {
+                        if dm { a as u8 } else { ((a / 10) << 4 | a % 10) as u8 }
+                    };
+                    match idx {
+                        0 => bcd(sec),
+                        2 => bcd(min),
+                        4 => {
+                            if snap.cmos_b & 0x02 != 0 {
+                                bcd(hour)
+                            } else {
+                                let h = if hour % 12 != 0 { hour % 12 } else { 12 };
+                                bcd(h) | if hour >= 12 { 0x80 } else { 0 }
+                            }
+                        }
+                        6 => bcd(wday + 1),
+                        7 => bcd(day),
+                        8 => bcd(month),
+                        9 => bcd(year % 100),
+                        _ => bcd(year / 100),
+                    }
+                }
+                10 => {
+                    let mut a = snap.cmos_a;
+                    if running {
+                        let t = natemu_abi::clock::scale(now_v, SEC, freq);
+                        let elapsed = t.saturating_sub(snap.last_update).saturating_add(snap.offset);
+                        if (snap.next_update != 0 && t >= snap.next_update.saturating_sub(UIP_HOLD))
+                            || elapsed % SEC >= SEC - UIP_HOLD
+                        {
+                            a |= 0x80;
+                        }
+                    }
+                    a
+                }
+                _ => snap.cmos_val,
+            };
+            return Some(u64::from(byte));
+        }
+        _ => {}
+    }
     None
 }
 

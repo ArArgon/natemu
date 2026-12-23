@@ -328,12 +328,40 @@ impl Irqs {
         a.eoi_broadcast(vector, &mut w);
         c.sync();
     }
+    /// Shared EL1 resident port mirror table, when backed by a full VM memory region.
+    pub(crate) fn ports_table(&self) -> Option<PortsTable> {
+        PortsTable::new(&self.lock().lapics.memory)
+    }
     /// The INTA cycle of a LAPIC taking an ExtINT from LINT0: the PIC's vector.
     fn inta(&self) -> u8 {
         let mut c = self.lock();
         let v = c.pic.read_irq();
         c.sync();
         v
+    }
+}
+
+/// Shared handle to `GLOBAL_VA + cache::PORTS` (`ResidentPorts`), when `memory` is a full VM backing.
+#[derive(Clone)]
+pub(crate) struct PortsTable(Arc<Memory>);
+impl PortsTable {
+    pub(crate) fn new(memory: &Arc<Memory>) -> Option<Self> {
+        let at = natemu_abi::execution::cache::GLOBAL_OFFSET + natemu_abi::execution::cache::PORTS;
+        if at % 64 == 0
+            && at + core::mem::size_of::<natemu_abi::execution::cache::ResidentPorts>() <= memory.1
+        {
+            Some(Self(memory.clone()))
+        } else {
+            None
+        }
+    }
+}
+impl std::ops::Deref for PortsTable {
+    type Target = natemu_abi::execution::cache::ResidentPorts;
+    fn deref(&self) -> &Self::Target {
+        let at = natemu_abi::execution::cache::GLOBAL_OFFSET + natemu_abi::execution::cache::PORTS;
+        // SAFETY: bounds and 64-byte alignment checked in `PortsTable::new`; plain atomics shared with residents.
+        unsafe { &*self.0.0.add(at).cast::<natemu_abi::execution::cache::ResidentPorts>() }
     }
 }
 
@@ -356,6 +384,15 @@ impl View {
                 _ => c.pic.access((offset + k) as usize, 0, true, byte),
             };
             value |= u64::from(b) << (8 * k);
+        }
+        if matches!(self.1, Kind::Elcr) && data.is_some()
+            && let Some(ports) = PortsTable::new(&c.lapics.memory)
+        {
+            let lo = u32::from(c.pic.access(0, 0, true, None));
+            let hi = u32::from(c.pic.access(1, 0, true, None));
+            ports
+                .elcr
+                .store(lo | (hi << 8), std::sync::atomic::Ordering::Release);
         }
         c.sync();
         value
@@ -421,6 +458,13 @@ pub fn install(
     devices.register_ports(0x20, 2, view(Kind::Pic(0)))?;
     devices.register_ports(0xa0, 2, view(Kind::Pic(1)))?;
     devices.register_ports(0x4d0, 2, view(Kind::Elcr))?;
+    if let Some(ports) = PortsTable::new(memory) {
+        ports.elcr.store(0, std::sync::atomic::Ordering::Release);
+        ports.enabled.fetch_or(
+            natemu_abi::execution::cache::PORTS_ELCR,
+            std::sync::atomic::Ordering::Release,
+        );
+    }
     let line = irqs.clone();
     let irq = crate::boot::acpi::platform::COM1_IRQ.into();
     uart.lock().unwrap_or_else(|e| e.into_inner()).irq = Some(Box::new(move |level| {

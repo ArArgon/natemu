@@ -198,6 +198,9 @@ class SetupApp(App):
                     with Horizontal(classes="row", id="row-fp"):
                         yield Label("Floating point", classes="field-label")
                         yield Select(FP_OPTIONS, value="fast", allow_blank=False, id="vm-fp", classes="field-input")
+                    with Horizontal(classes="row", id="row-hyperv"):
+                        yield Label("Hyper-V", classes="field-label")
+                        yield Checkbox("Enlightenments (uncheck for Windows 7 UEFI)", value=True, id="vm-hyperv")
                     with Horizontal(classes="row", id="row-existing-disk"):
                         yield Label("Existing disk", classes="field-label")
                         yield Input(value="", placeholder="/path/to/disk.qcow2 or disk.raw", id="vm-existing-disk", classes="field-input")
@@ -415,6 +418,7 @@ class SetupApp(App):
                 fwd_raw = self.query_one("#vm-forwards", Input).value.strip() if use_net else ""
                 forwards = setup_lib.parse_forwards([fwd_raw]) if fwd_raw else []
                 fp_mode = setup_lib.normalize_fp(str(self.query_one("#vm-fp", Select).value))
+                use_hyperv = self.query_one("#vm-hyperv", Checkbox).value
                 snapshot = self.query_one("#vm-snapshot", Checkbox).value
 
                 if use_viewer:
@@ -432,6 +436,7 @@ class SetupApp(App):
                     "net": use_net,
                     "forwards": forwards,
                     "fp": fp_mode,
+                    "hyperv": use_hyperv,
                 })
 
             if kind in ("debian", "iso"):

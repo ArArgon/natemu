@@ -789,6 +789,7 @@ def create_debian_vm(
     audio: Any = None,
     control_socket: Optional[bool] = None,
     fp: str = "fast",
+    hyperv: bool = True,
 ) -> Path:
     if not boot_files.find_debugfs():
         raise SetupError("e2fsprogs debugfs not found; install it with: brew install e2fsprogs")
@@ -852,6 +853,8 @@ def create_debian_vm(
         lines.append('transport = { disk = "mmio", nic = "mmio", rng = "mmio" }')
     if use_tablet:
         lines.append("tablet = true")
+    if not hyperv:
+        lines.append("hyperv = false")
     if fp_mode == "accurate":
         lines.extend(["", "[engine]", 'fp = "accurate"'])
 
@@ -930,6 +933,7 @@ def _write_uefi_vm(
     audio_dev: str,
     use_control: bool,
     fp_mode: str,
+    hyperv: bool = True,
 ) -> Path:
     lines = [
         f"# {clean}: {header_comment}. Relative paths resolve from this file's folder.",
@@ -940,6 +944,8 @@ def _write_uefi_vm(
     ]
     if use_tablet:
         lines.append("tablet = true")
+    if not hyperv:
+        lines.append("hyperv = false")
     if fp_mode == "accurate":
         lines.extend(["", "[engine]", 'fp = "accurate"'])
 
@@ -1025,6 +1031,7 @@ def create_iso_vm(
     ssh_port: Optional[int] = None,
     forwards: Optional[Sequence[str]] = None,
     fp: str = "fast",
+    hyperv: bool = True,
 ) -> Path:
     parse_size(ram)
     target_bytes = parse_size(disk_size)
@@ -1090,6 +1097,7 @@ def create_iso_vm(
         audio_dev=audio_dev,
         use_control=use_control,
         fp_mode=fp_mode,
+        hyperv=hyperv,
     )
 
     print(f"\nCreated ISO VM {clean!r} at {vm_dir}")
@@ -1126,6 +1134,7 @@ def create_disk_vm(
     ssh_port: Optional[int] = None,
     forwards: Optional[Sequence[str]] = None,
     fp: str = "fast",
+    hyperv: bool = True,
 ) -> Path:
     parse_size(ram)
     if vcpus <= 0:
@@ -1188,6 +1197,7 @@ def create_disk_vm(
         audio_dev=audio_dev,
         use_control=use_control,
         fp_mode=fp_mode,
+        hyperv=hyperv,
     )
 
     print(f"\nCreated UEFI disk VM {clean!r} at {vm_dir}")
@@ -1208,6 +1218,7 @@ def create_template_vm(workspace: Path, name: str = "my-vm") -> Path:
 ram = "4G"
 vcpus = 4
 # tablet = true                                                # virtio absolute pointer (no mouse capture)
+# hyperv = false                                               # disable Hyper-V enlightenments (needed for Win7 UEFI SMP)
 # transport = {{ disk = "mmio", nic = "mmio", rng = "mmio" }}    # kernel boot only; UEFI uses PCI
 
 # [engine]

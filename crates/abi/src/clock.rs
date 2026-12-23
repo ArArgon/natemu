@@ -59,6 +59,30 @@ pub const fn tsc(count: u64, frequency: u64) -> u64 {
     scale(count, cpu_profile::TSC_HZ, frequency)
 }
 
+/// UTC calendar breakdown of `t` seconds since the Unix epoch (H. Hinnant's civil-from-days algorithm):
+/// `(year, month 1..=12, day 1..=31, hour 0..=23, min 0..=59, sec 0..=59, weekday 0 = Sunday)`.
+pub const fn gmtime(t: i64) -> (i64, i64, i64, i64, i64, i64, i64) {
+    let (days, s) = (t.div_euclid(86400), t.rem_euclid(86400));
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
+    (
+        year,
+        month,
+        day,
+        s / 3600,
+        s / 60 % 60,
+        s % 60,
+        (days + 4).rem_euclid(7),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;

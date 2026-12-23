@@ -251,6 +251,12 @@ it. The layout is the [control API's `framebuffer`](../guide/control-api.md). na
 - **pvpanic** (`pvpanic.rs`): port 505H, QEMU's contract; PANICKED ends the run `Power(4)` after the usual quiesce;
   CRASH_LOADED is counted and the run continues.
 - **SMBIOS 3.0** (`boot.rs`): entry point in a read-only legacy ROM page at F0000H, built only for a bzImage direct boot.
+- **EL1 resident port mirrors** (`ResidentPorts` in `GLOBAL_VA + cache::PORTS`, `execution/ports.rs` `ports::local`): hot
+  side-effect-free port paths are served inside EL1 without a host VM-exit when their device is installed — ACPI PM timer
+  (`0xb008..=0xb00b` reads + ignored writes, `0xb004..=0xb005` `PM1a_CNT` reads, `0xb040` reset-reg read, no-8042 `0x64`
+  read), CMOS/RTC (`0x70` reads/writes and `0x71` reads for all registers except Status C via seqlock + shared index,
+  falling back to host on `0x71` writes, Status C, wide accesses, or due timer edges), PS/2 status (`0x64` read), and PIC
+  ELCR (`0x4d0..=0x4d1` reads). I/O permission checks and `DR0–3` I/O watchpoints still run first.
 - Others: debugcon, debug-exit, RTC, PIT, PIC, IOAPIC, fw_cfg, PM (see their module headers).
 
 ## Control API internals (`control/`)

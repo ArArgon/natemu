@@ -78,10 +78,20 @@ pub(crate) struct Pm {
     irqs: Irqs,
     busy: Option<Busy>,
     power: Arc<AtomicU8>,
+    ports: Option<crate::irq::PortsTable>,
 }
 impl Pm {
     pub(crate) fn new(irqs: &Irqs, frequency: u64, power: Arc<AtomicU8>) -> Self {
         let start = scale(clock::now(), PM_TIMER_HZ, frequency);
+        let ports = irqs.ports_table();
+        if let Some(p) = &ports {
+            use std::sync::atomic::Ordering::Release;
+            p.clock_freq.store(frequency, Release);
+            p.pm_timer_start.store(start, Release);
+            p.pm_cnt.store(u32::from(SCI_EN), Release);
+            p.enabled
+                .fetch_or(natemu_abi::execution::cache::PORTS_PM, Release);
+        }
         Self {
             sts: 0,
             en: 0,
@@ -92,6 +102,7 @@ impl Pm {
             irqs: irqs.clone(),
             busy: None,
             power,
+            ports,
         }
     }
     /// The PM timer's count since creation (not wrapped).
@@ -170,6 +181,10 @@ impl Device for Pm {
                     return false;
                 }
                 self.cnt = v & !SLP_EN | SCI_EN;
+                if let Some(p) = &self.ports {
+                    p.pm_cnt
+                        .store(u32::from(self.cnt), std::sync::atomic::Ordering::Release);
+                }
                 if v & SLP_EN != 0 {
                     self.power.store(POWEROFF, SeqCst);
                 }
