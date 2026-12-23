@@ -5258,6 +5258,9 @@ mod tests {
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
+    fn bytes(hex: &str) -> Vec<u8> {
+        (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
+    }
     /// AFP accurate plan chunk 4 (R4-2), the exhaustive admission and no-spill test of the FMA NaN check: with `FEXC` set, every FMA form
     /// (vfmadd, vfmsub, vfnmadd, vfnmsub, vfmaddsub, vfmsubadd; 132, 213, 231; ps, pd, ss, sd where they exist; xmm and ymm; register and memory
     /// operand) under every key (none, DAZ, FTZ, both) and unmasked set, compiled alone in accurate mode without AFP, has no spill area, one
@@ -5294,30 +5297,20 @@ mod tests {
             }
         }
         assert!(forms.len() >= 400, "{}", forms.len());
-        let dir = std::env::temp_dir().join(format!("natemu-fma-admit-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (object, json) = (dir.join("o"), dir.join("j"));
-        let compile = |hex: &str, args: &[&str]| -> (Vec<u8>, Vec<u64>) {
-            let out = std::process::Command::new(&fexc)
-                .args(["--hex", hex, "--rip", "0x1000", "--profile", "slice1", "--feature", "afp=0"])
-                .args(args)
-                .arg("--object")
-                .arg(&object)
-                .arg("--out")
-                .arg(&json)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{hex} {args:?}");
-            let report: serde_json::Value = serde_json::from_slice(&std::fs::read(&json).unwrap()).unwrap();
+        let mut server = crate::execution::Server::spawn(fexc.as_ref(), &["--report"]).unwrap();
+        let mut compile = |hex: &str, args: &[&str]| -> (Vec<u8>, Vec<u64>) {
+            let r = server.compile(&[&["--rip", "0x1000", "--profile", "slice1", "--feature", "afp=0"], args].concat(), &bytes(hex));
+            assert_eq!(r.code, 0, "{hex} {args:?}");
+            let report: serde_json::Value = serde_json::from_slice(&r.json).unwrap();
             // (fast mode is only compared for its sites: its blocks with IE and DE both unmasked spill today, a case the host retries)
             assert!(report["code"]["layout"]["spill_bytes"] == 0 || !args.contains(&"--accurate"), "{hex} {args:?}: a spill");
             let at = report["sites"].as_array().unwrap().iter().filter(|s| s["kind"] == "fma").map(|s| s["native_offset"].as_u64().unwrap()).collect();
-            (std::fs::read(&object).unwrap(), at)
+            (r.object, at)
         };
         let mut checked = 0;
         for (hex, ymm, full) in &forms {
             let (hex, ymm) = (hex.as_str(), *ymm);
-            let source: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+            let source = bytes(hex);
             // (the aliasing register forms: the plain key and the heaviest one)
             for keys in [&[][..], &["--daz"], &["--ftz"], &["--daz", "--ftz"]] {
                 for unmasked in ["0", "0x1", "0x10", "0x3f"] {
@@ -5405,7 +5398,6 @@ mod tests {
             let e = with_site(f).expect_err(what);
             assert!(e.contains(want) || e.contains("not in its instruction"), "{what}: {e}");
         }
-        std::fs::remove_dir_all(&dir).unwrap();
     }
     /// The index of the site at native offset `at` in the object's site table.
     fn sites_index(obj: &[u8], h: &natemu_abi::code_object::Header, at: u32) -> usize {
@@ -5443,27 +5435,17 @@ mod tests {
             // the NaN fix-up of AFP fallback (afp=0): registers, P forms, the destination aliasing a source, FSQRT, FLD
             "d8c9", "d8f1", "dcc1", "dce9", "dec1", "dec9", "def1", "d9fa", "d9e0",
         ];
-        let dir = std::env::temp_dir().join(format!("natemu-soft-flag-admit-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (object, json) = (dir.join("o"), dir.join("j"));
-        let compile = |hex: &str, args: &[&str]| -> Vec<u8> {
-            let out = std::process::Command::new(&fexc)
-                .args(["--hex", hex, "--rip", "0x1000", "--profile", "slice1"])
-                .args(args)
-                .arg("--object")
-                .arg(&object)
-                .arg("--out")
-                .arg(&json)
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{hex} {args:?}");
-            let report: serde_json::Value = serde_json::from_slice(&std::fs::read(&json).unwrap()).unwrap();
+        let mut server = crate::execution::Server::spawn(fexc.as_ref(), &["--report"]).unwrap();
+        let mut compile = |hex: &str, args: &[&str]| -> Vec<u8> {
+            let r = server.compile(&[&["--rip", "0x1000", "--profile", "slice1"], args].concat(), &bytes(hex));
+            assert_eq!(r.code, 0, "{hex} {args:?}");
+            let report: serde_json::Value = serde_json::from_slice(&r.json).unwrap();
             assert_eq!(report["code"]["layout"]["spill_bytes"], 0, "{hex} {args:?}: a spill");
-            std::fs::read(&object).unwrap()
+            r.object
         };
         for (forms, flag) in [(&simd[..], "--simd-unmasked"), (&x87[..], "--x87-unmasked")] {
             for hex in forms {
-                let source: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+                let source = bytes(hex);
                 // (accurate mode, AFP accurate plan chunk 2: the masked DE flag's `cbz; mrs; orr; msr` forward-skipped span; `--daz` drops it)
                 for afp in [&["--feature", "afp=0"][..], &["--feature", "afp=0", "--accurate"], &[]] {
                     for unmasked in ["0x0", "0x1", "0x2", "0x3", "0x10", "0x3f"] {
@@ -5508,7 +5490,6 @@ mod tests {
             .expect("the screen's cbz w0");
         let retargeted = word(skip) & !(0x7_ffff << 5) | ((mrs as i64 + 1 - skip as i64) as u32 & 0x7_ffff) << 5;
         refused((&object, &hex), 4 * skip as u32, word(skip), retargeted, "floating-point stub");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
     /// The in-block skip of the masked DE screen (accurate mode without AFP): with `FEXC` set, a block whose later instruction computes on an
     /// earlier instruction's result has the `DENORM` check (`ldrb w0, [x28, #DE_PENDING]; cbnz w0, stub; brk #9`) and is admitted under every
@@ -7017,17 +6998,15 @@ mod tests {
             let segment = if arm.prefix == 0x64 { Register::FS } else { Register::GS };
             (!i.is_invalid() && i.memory_segment() == segment && i.op_kinds().any(|k| k == OpKind::Memory)).then(|| bytes[..i.len()].to_vec())
         };
-        let dir = std::env::temp_dir().join(format!("natemu-fs-sweep-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let chunks: Vec<&[Vec<u8>]> = heads.chunks(heads.len().div_ceil(8)).collect();
+        let chunks: Vec<&[Vec<u8>]> = heads.chunks(heads.len().div_ceil(4)).collect();
         let (mut translated, mut refused) = (0, Vec::new());
         std::thread::scope(|scope| {
             let workers: Vec<_> = chunks
                 .iter()
-                .enumerate()
-                .map(|(n, chunk)| {
-                    let (fexc, dir, arms, form) = (&fexc, &dir, &arms, &form);
+                .map(|chunk| {
+                    let (fexc, arms, form) = (&fexc, &arms, &form);
                     scope.spawn(move || {
+                        let mut server = crate::execution::Server::spawn(fexc.as_ref(), &[]).unwrap();
                         let (mut translated, mut refused) = (0, Vec::new());
                         for (k, head) in chunk.iter().enumerate() {
                             for (arm, reg) in arms.iter().flat_map(|a| (0..8u8).map(move |r| (a, r))) {
@@ -7042,24 +7021,19 @@ mod tests {
                                 let limited = [arm.prefix == 0x64, arm.prefix == 0x65];
                                 // The unit's object when fexc translated the instruction (not cut before it or after it);
                                 // fexc must answer either way.
-                                let compile = |checked: bool| -> Option<Vec<u8>> {
-                                    let object = dir.join(format!("o{n}"));
-                                    let _ = std::fs::remove_file(&object);
-                                    let mut c = std::process::Command::new(fexc);
-                                    c.args(["--hex", &hex, "--rip", "0x8048000", "--profile", "slice1", "--bitness", "32", "--narrow-cmp", "--push-run"]);
+                                let mut compile = |checked: bool| -> Option<Vec<u8>> {
+                                    let mut args = vec!["--rip", "0x8048000", "--profile", "slice1", "--bitness", "32", "--narrow-cmp", "--push-run"];
                                     if checked {
-                                        c.arg(if limited[0] { "--fs-limited" } else { "--gs-limited" });
+                                        args.push(if limited[0] { "--fs-limited" } else { "--gs-limited" });
                                     }
                                     if arm.step {
-                                        c.args(["--max-insts", "1"]);
+                                        args.extend(["--max-insts", "1"]);
                                     }
                                     if arm.unmasked {
-                                        c.args(["--x87-unmasked", "0x3f", "--simd-unmasked", "0x3f"]);
+                                        args.extend(["--x87-unmasked", "0x3f", "--simd-unmasked", "0x3f"]);
                                     }
-                                    let out = c.arg("--object").arg(&object).arg("--out").arg("/dev/null").output().unwrap();
-                                    assert!(out.status.code().is_some(), "{hex}{label}: fexc died");
-                                    let o = std::fs::read(&object).ok().filter(|_| out.status.success())?;
-                                    (super::super::record::<Header>(&o, 0).guest_bytes as usize >= at + insn.len()).then_some(o)
+                                    let r = server.compile(&args, &source);
+                                    (r.code == 0 && super::super::record::<Header>(&r.object, 0).guest_bytes as usize >= at + insn.len()).then_some(r.object)
                                 };
                                 let admit = |o: &[u8], cpl3: bool, limited: [bool; 2]| {
                                     let h: Header = super::super::record(o, 0);
@@ -7111,7 +7085,6 @@ mod tests {
                 refused.extend(r);
             }
         });
-        std::fs::remove_dir_all(&dir).unwrap();
         eprintln!("{} opcode heads, {translated} units translated, {} refused", heads.len(), refused.len());
         let new: Vec<_> = refused.iter().filter(|r| !(r.contains("(also without the check)") && r.contains("c4e3f96"))).collect();
         assert!(new.is_empty(), "{} unexpected, the first: {:#?}", new.len(), &new[..new.len().min(40)]);

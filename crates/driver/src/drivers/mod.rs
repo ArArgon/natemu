@@ -68,6 +68,13 @@ fn launch(cli: &Cli, subcommand: &str, uses: &[&str]) -> Result<natemu_launch::c
     Ok(cfg)
 }
 
+/// Says on standard error which debug settings the run has (`debug`: the launch's after the driver's own changes).
+fn say_settings(cfg: &natemu_launch::config::Config, debug: &natemu::debug::Settings) {
+    if let Some(line) = natemu_launch::debug::in_effect(&cfg.given, debug) {
+        eprintln!("{line}");
+    }
+}
+
 /// The keys the launch gave that `uses` does not name.
 fn unused<'a>(cfg: &'a natemu_launch::config::Config, uses: &[&str]) -> Vec<&'a str> {
     cfg.given.iter().map(String::as_str).filter(|k| !used(k, uses)).collect()

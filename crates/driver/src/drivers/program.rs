@@ -2077,6 +2077,7 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
             d.translation.tier0 = false;
             d.translation.promotion = false;
         }
+        super::say_settings(cfg, &d);
         std::sync::Arc::new(d)
     };
     let backing = match args.guest_state_alias {
@@ -2950,7 +2951,8 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
                 let mut asked = vec![false; n];
                 let mut idle_since: Option<(std::time::Instant, Vec<[u64; 2]>)> = None;
                 while !all_ended.load(SeqCst) {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    // (Not `sleep`: the end of the run ends the wait. On an efficiency core macOS stretches it to tens of ms.)
+                    std::thread::park_timeout(std::time::Duration::from_millis(1));
                     let read = || {
                         (0..n)
                             .map(|v| {
@@ -3022,12 +3024,14 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
             let supervision = owners::supervise(n, &prepare, &body, &cancelled);
             drop(bell_off);
             if let Some(t) = promotion_bell {
+                t.thread().unpark();
                 let _ = t.join();
             }
             if let Some(report) = backing.pool_report() {
                 eprintln!("{report}");
             }
             all_ended.store(true, SeqCst);
+            idle.thread().unpark();
             if let Some(hook) = &s3b_hook {
                 hook.aborted.store(true, SeqCst);
             }

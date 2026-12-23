@@ -464,7 +464,8 @@ pub fn ring_promotion(
         next += period;
         let now = Instant::now();
         match next.checked_duration_since(now) {
-            Some(wait) => std::thread::sleep(wait),
+            // (Not `sleep`: run-program ends the wait with `unpark` after it sets `done`; a VM's stop waits the period out.)
+            Some(wait) => std::thread::park_timeout(wait),
             None => next = now,
         }
     }

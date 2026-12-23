@@ -334,6 +334,7 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &Config) -> Result<()> {
                 d.translation.tier0 = false;
                 d.translation.promotion = false;
             }
+            super::say_settings(cfg, &d);
             std::sync::Arc::new(d)
         },
         profile: natemu_launch::config::profile(&cfg.debug),

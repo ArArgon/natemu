@@ -1860,7 +1860,7 @@ pub struct K1 {
     #[serde(skip_serializing_if = "u64_zero")]
     unshareable_blocks: u64,
     /// U2/U3's counters (docs/restructure/u2-u3-impl.md section 6): every field always written, zeros included (the
-    /// `u4-*` cases treat a missing field as skipped).
+    /// `u4-*` cases fail on a missing one).
     unified: K1Unified,
     /// EL1 Tier-0 compiler stats (`debug.translation.tier0`), omitted when all zero.
     #[serde(skip_serializing_if = "K1Tier0::is_empty")]
@@ -2952,12 +2952,13 @@ pub fn placed_entries(area: Area) -> Vec<(u32, cache::Block, usize)> {
     let rec_limit = hdr.record_limit.min(store.records_bytes());
     let mut out = Vec::new();
     for idx in 0..total_chunks {
-        let ct: cache::store::ChunkTable = area
-            .memory
-            .read_record(chunks_base + idx * size_of::<cache::store::ChunkTable>());
-        if ct.epoch != hdr.epoch || ct.owner != area.vcpu as u32 {
+        let at = chunks_base + idx * size_of::<cache::store::ChunkTable>();
+        // The header alone first (`epoch`, then `count` and `owner`): nearly every chunk is unused, and a table is 16 KiB.
+        let [epoch, count_owner]: [u64; 2] = area.memory.read_record(at);
+        if epoch != hdr.epoch || (count_owner >> 32) as u32 != area.vcpu as u32 {
             continue;
         }
+        let ct: cache::store::ChunkTable = area.memory.read_record(at);
         let count = (ct.count as usize).min(cache::store::CHUNK_MAX_RECORDS);
         for &id in &ct.records[..count] {
             let off = u64::from(id) << 4;
@@ -3268,7 +3269,7 @@ pub enum Stop {
 
 /// One `fexc --serve` process (protocol in tools/fexc/fexc.cpp): length-prefixed requests and replies through a mapping
 /// shared with it ([`Channel`], perf chunk 21); its stdin and stdout carry nothing, but stdout's EOF says it died.
-struct Server {
+pub(crate) struct Server {
     child: Child,
     /// `None` once [`Server::finish`] closed it.
     stdin: Option<ChildStdin>,
@@ -3526,7 +3527,7 @@ impl Server {
         Self::spawn(fexc, &[])
     }
     /// `start` with further server options (tests: `--report`, `--serve-mode fork`).
-    fn spawn(fexc: &Path, extra: &[&str]) -> Result<Self> {
+    pub(crate) fn spawn(fexc: &Path, extra: &[&str]) -> Result<Self> {
         // One spawn at a time in the process. On macOS, std makes a child's pipes with `pipe` and only then marks them
         // close-on-exec, so a server spawned by another owner in between inherits this one's pipe end: a server holding
         // a killed sibling's stdout hides its death (no EOF) until the holder exits, and the request waits for its
@@ -3579,6 +3580,15 @@ impl Server {
     #[cfg(test)]
     fn request(&mut self, body: &[u8], deadline: Instant) -> std::io::Result<Reply> {
         self.request_with_posted(body, deadline, || Ok(()))
+    }
+    /// fexc's answer for the tests that compile thousands of forms: `args` as its command line takes them (without `--hex`,
+    /// `--object` and `--out`), `code` the guest bytes. A server that dies fails the test.
+    #[cfg(test)]
+    pub(crate) fn compile(&mut self, args: &[&str], code: &[u8]) -> Reply {
+        let args: Vec<u8> = args.iter().flat_map(|a| a.bytes().chain([0])).collect();
+        let body = [&(args.len() as u32).to_le_bytes()[..], &args, code].concat();
+        self.request(&body, Instant::now() + Duration::from_secs(60))
+            .unwrap_or_else(|e| panic!("{code:02x?}: {}", self.failed(e)))
     }
     /// The server's reply to one request body; a `TimedOut` error when the whole reply has not arrived by `deadline`, an
     /// `UnexpectedEof` one when the server died first (its stdout closed; seen within [`Channel::SLICE_NS`]). `posted`
@@ -3859,10 +3869,10 @@ impl InProcessFexc {
 /// JSON report (error text for an error), the object; `extent` and `read` say what the compile depended on: the guest bytes
 /// before `extent` (and their length only when `extent` reaches it) and the gating arguments with a bit in `read` (bits in
 /// [`Compiler::gating`] order).
-struct Reply {
-    code: i32,
-    json: Vec<u8>,
-    object: Vec<u8>,
+pub(crate) struct Reply {
+    pub(crate) code: i32,
+    pub(crate) json: Vec<u8>,
+    pub(crate) object: Vec<u8>,
     extent: u32,
     read: u32,
 }
@@ -14317,10 +14327,8 @@ mod tests {
         assert_eq!(cpu.no_afp, 0);
         cpu.cr0 |= exec::CR0_MP;
         let (mut tested, mut keyed) = (0u64, 0u64);
-        let mut compilers = [(); 2].map(|_| {
-            let one = || Compiler::with_features(Path::new("fexc"), afp, None);
-            (one(), one())
-        });
+        let one = || Compiler::with_features(Path::new("fexc"), afp, None);
+        let (mut fast_c, mut accurate_c) = (one(), one());
         for mxcsr in 0..1u64 << 16 {
             for fpsr in 0..=0xffu64 {
                 assert_eq!(
@@ -14360,22 +14368,17 @@ mod tests {
                         before_no_afp::code_context(&cpu),
                         "code_context {fcw:#x} {mxcsr:#x}"
                     );
-                    assert_eq!(
-                        x87_args(&cpu, afp),
-                        before_no_afp::x87_args(&cpu),
-                        "x87_args {fcw:#x} {mxcsr:#x}"
-                    );
-                    // AFP accurate plan chunk 1: accurate mode on an AFP host changes nothing: the context, the block request's and
-                    // the step request's arguments and the gating values are those of fast mode (and so the old ones). `fpcr`,
+                    let args = x87_args(&cpu, afp);
+                    assert_eq!(args, before_no_afp::x87_args(&cpu), "x87_args {fcw:#x} {mxcsr:#x}");
+                    // AFP accurate plan chunk 1: accurate mode on an AFP host changes nothing: the context, the
+                    // request's arguments and the gating values are those of fast mode (and so the old ones). `fpcr`,
                     // `x87_fpcr` and `mxcsr_flags` take no mode (their signatures are the proof; compared above).
                     let accurate = Cpu { accurate_fp: 1, ..cpu };
                     assert_eq!(accurate.code_context(), cpu.code_context(), "code_context {fcw:#x} {mxcsr:#x}");
-                    for (step, (fast_c, accurate_c)) in [false, true].into_iter().zip(&mut compilers) {
-                        let args = x87_args(&cpu, afp);
-                        assert_eq!(x87_args(&accurate, afp), args, "step {step}: x87_args {fcw:#x} {mxcsr:#x}");
-                        (fast_c.x87, accurate_c.x87) = (args, x87_args(&accurate, afp));
-                        assert_eq!(fast_c.gating(), accurate_c.gating(), "step {step}: gating {fcw:#x} {mxcsr:#x}");
-                    }
+                    let accurate_args = x87_args(&accurate, afp);
+                    assert_eq!(accurate_args, args, "x87_args {fcw:#x} {mxcsr:#x}");
+                    (fast_c.x87, accurate_c.x87) = (args, accurate_args);
+                    assert_eq!(fast_c.gating(), accurate_c.gating(), "gating {fcw:#x} {mxcsr:#x}");
                     tested += 1;
                     keyed += u64::from(exec::x87_fpcr(fcw, mxcsr, false, 0) != 0);
                 }

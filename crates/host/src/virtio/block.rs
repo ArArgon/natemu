@@ -2459,7 +2459,9 @@ mod tests {
         drop(pool);
         assert!(ended.try_recv().is_err()); // abandonment did not free a native call's storage
         release.send(()).unwrap();
-        ended.recv_timeout(Duration::from_secs(1)).unwrap(); // no blocked completion send
+        ended
+            .recv_timeout(Duration::from_secs(1)) // no blocked completion send
+            .expect("the abandoned worker did not retire within 1 s"); // tests/unit/known-bugs.toml matches this text
         assert!(wait.try_recv().is_err()); // the job queued at abandonment never started
     }
     #[test]

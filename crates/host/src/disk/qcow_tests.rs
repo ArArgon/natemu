@@ -1845,6 +1845,8 @@ struct Run {
     dir: Dir,
     base: PathBuf,
     initial: Vec<u8>,
+    /// The base image's bytes.
+    clean: Vec<u8>,
     sectors: u64,
     cluster: u64,
     history: Vec<Guest>,
@@ -1859,7 +1861,8 @@ impl Run {
     fn new(tag: &str, size: u64, bits: u32) -> Self {
         let dir = Dir::new(tag);
         let (base, top) = (dir.at("base.raw"), dir.at("top.qcow2"));
-        std::fs::write(&base, base_bytes(size / 512)).unwrap();
+        let clean = base_bytes(size / 512);
+        std::fs::write(&base, &clean).unwrap();
         create_ready(&top, size, bits, Some((&base, Some("raw"))));
         let initial = std::fs::read(&top).unwrap();
         let (q, rec) = recorded(&top, Some(&base));
@@ -1867,6 +1870,7 @@ impl Run {
             dir,
             base,
             initial,
+            clean,
             sectors: size / 512,
             cluster: 1 << bits,
             history: Vec::new(),
@@ -2007,7 +2011,7 @@ impl Run {
             .iter()
             .rposition(|g| matches!(g, Guest::Sync { done, .. } if *done <= p))
             .filter(|_| !self.power.get());
-        let mut flushed = base_bytes(self.sectors);
+        let mut flushed = self.clean.clone();
         let mut later: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
         for (k, g) in self.history.iter().enumerate() {
             let Guest::Write { sector, data, at } = g else {

@@ -286,6 +286,20 @@ pub fn set_text(s: &mut Settings, key: &str, text: &str) -> Res<()> {
     (k.set)(s, text)
 }
 
+/// The debug settings a run has in effect, as one line for standard error: `natemu-settings: {"debug.G.K": VALUE, ...}`,
+/// each key that is not at its default or that the launch gave (`given`). A caller passes the settings after its own
+/// changes to them, so a test can see that a value it asked for was not taken. `None`: nothing given, all defaults.
+pub fn in_effect(given: &std::collections::BTreeSet<String>, s: &Settings) -> Option<String> {
+    let json = |s: &Settings| serde_json::to_value(s).expect("the settings serialize");
+    let (now, default) = (json(s), json(&Settings::default()));
+    let line: serde_json::Map<_, _> = KEYS
+        .iter()
+        .filter(|k| now[k.group][k.name] != default[k.group][k.name] || given.contains(&k.path()))
+        .map(|k| (k.path(), now[k.group][k.name].clone()))
+        .collect();
+    (!line.is_empty()).then(|| format!("natemu-settings: {}", serde_json::Value::Object(line)))
+}
+
 /// `natemu --help-debug`: every debug key by group, with its type, default and description.
 pub fn help_text() -> String {
     use std::fmt::Write;
@@ -367,6 +381,25 @@ pub(crate) mod tests {
         }
         assert!(set_text(&mut Settings::default(), "debug.pcid.slot", "2").unwrap_err().contains("--help-debug"));
         assert_eq!(set_text(&mut Settings::default(), "debug.pool", "false").unwrap_err(), "debug.pool is now debug.pool.enabled");
+    }
+
+    /// A key a driver changed by itself shows what is in effect, not what was asked; defaults nobody gave are left out.
+    #[test]
+    fn in_effect_shows_given_keys_and_changed_ones() {
+        let given = |keys: &[&str]| keys.iter().map(|k| k.to_string()).collect();
+        let mut s = Settings::default();
+        assert_eq!(in_effect(&given(&["machine.ram"]), &s), None);
+        assert_eq!(in_effect(&given(&["debug.pcid.slots"]), &s).unwrap(), r#"natemu-settings: {"debug.pcid.slots":8}"#);
+        s.translation.tier0 = false;
+        assert_eq!(
+            in_effect(&given(&["debug.translation.promotion"]), &s).unwrap(),
+            r#"natemu-settings: {"debug.translation.promotion":true,"debug.translation.tier0":false}"#
+        );
+        for k in KEYS {
+            let mut s = Settings::default();
+            set_text(&mut s, &k.path(), &sample(k)).unwrap();
+            assert!(in_effect(&given(&[]), &s).unwrap().contains(&format!("\"{}\":", k.path())), "{}", k.path());
+        }
     }
 
     #[test]
