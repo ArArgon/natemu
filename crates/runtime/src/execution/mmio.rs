@@ -57,6 +57,18 @@ impl Region {
 /// or this read sees the new table. A table never published (`seq` 0) has no region and never will: `Backing::machine`
 /// publishes every region's entry (disabled) before any vCPU exists, so `seq` is nonzero exactly in a VM with regions,
 /// and that case skips the flag.
+#[inline(always)]
+pub(super) fn pam_bits(gpa: u64) -> (bool, bool) {
+    if !(0xc_0000..0x10_0000).contains(&gpa) {
+        return (false, false);
+    }
+    let table = cache::mapped_regions();
+    if table.seq.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        return (false, false);
+    }
+    let (_, _, pam) = table.read_with_pam();
+    natemu_abi::execution::pam_access(pam, gpa)
+}
 pub(super) fn mapped(gpa: u64) -> Option<Region> {
     use core::sync::atomic::Ordering::Relaxed;
     let table = cache::mapped_regions();
@@ -66,20 +78,40 @@ pub(super) fn mapped(gpa: u64) -> Option<Region> {
     cache::holding();
     // The flag's store before the table's loads (store then load: the read's Acquire alone would not order them).
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    let (_, regions) = table.read();
-    regions
-        .iter()
-        .find(|r| r.enabled != 0 && gpa.wrapping_sub(r.base) < r.len)
-        .map(|r| Region { base: r.base, len: r.len, alias: r.alias })
+    let (_, regions, pam) = table.read_with_pam();
+    if let Some(r) = regions.iter().find(|r| r.enabled != 0 && gpa.wrapping_sub(r.base) < r.len) {
+        return Some(Region { base: r.base, len: r.len, alias: r.alias });
+    }
+    if let Some((base, len)) = natemu_abi::execution::pam_rw_region(pam, gpa) {
+        return Some(Region { base, len, alias: GUEST_RAM_VA + base });
+    }
+    None
 }
 /// `gpa`, which is not RAM, is ROM: read as RAM, a store to it dropped, as x86 drops a store to ROM. Asked only on the paths
-/// that found a page outside RAM, so RAM's paths are as without one. Either the firmware image ([`image`]) or (the
-/// platform-devices plan, SMBIOS) the legacy ROM range in the legacy hole (`Control::legacy_rom`, none when `(0, 0)`: the
-/// SMBIOS entry point's page at F0000H, which a direct boot's host writes): its read-only shadows go onto the hole's own
-/// alias, which nothing else uses, and it is never fetched from (it holds no code: a fetch there is not RAM).
+/// that found a page outside RAM, so RAM's paths are as without one. Either the firmware image ([`image`]), an i440FX PAM
+/// read-only shadow RAM region (`RE=1, WE=0` in `0xC0000..0x100000`), or the legacy ROM range (`Control::legacy_rom`,
+/// when PAM has not enabled writes to that slice).
 pub(super) fn rom(gpa: u64) -> bool {
+    if image(gpa) {
+        return true;
+    }
     let (start, end) = cache::control().legacy_rom;
-    image(gpa) || gpa.wrapping_sub(start) < end - start
+    if (0xc_0000..0x10_0000).contains(&gpa) {
+        let table = cache::mapped_regions();
+        if table.seq.load(core::sync::atomic::Ordering::Relaxed) != 0 {
+            cache::holding();
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            let (_, _, pam) = table.read_with_pam();
+            let (re, we) = natemu_abi::execution::pam_access(pam, gpa);
+            if re && !we {
+                return true;
+            }
+            if we {
+                return false;
+            }
+        }
+    }
+    gpa.wrapping_sub(start) < end - start
 }
 /// M2 Part 2, the firmware boot mode (docs/restructure/firmware-mode.md): `gpa`, which is not RAM, is in the firmware image
 /// (`exec::FIRMWARE_END` - `Control::firmware_bytes` .. 4 GiB; none when that is 0): ROM that is also fetched as RAM.
@@ -87,14 +119,20 @@ pub(super) fn image(gpa: u64) -> bool {
     let bytes = cache::control().firmware_bytes;
     gpa.wrapping_sub(natemu_abi::execution::FIRMWARE_END - bytes) < bytes
 }
-/// The ROM ([`rom`]: the firmware image and the legacy ROM range) through the resident's alias (the image's blocks mapped
-/// read-only: a store reaching it would halt the resident; the legacy hole's part of the low RAM span, which no shadow but
-/// a read-only one maps and the resident never writes).
+/// The ROM ([`rom`]: the firmware image, the legacy ROM range, and PAM shadow RAM `[0xC0000, 0x100000)`) through the
+/// resident's alias. Backing `[0xC0000, 0x100000)` unconditionally avoids TOCTOU if a peer clears PAM concurrently, and
+/// keeps `GuestRam` regions strictly disjoint from `Control::legacy_rom`.
 pub(super) fn roms() -> GuestRam {
     let c = cache::control();
+    let low_legacy = if c.legacy_rom.0 < 0xc_0000 && c.legacy_rom.1 > c.legacy_rom.0 {
+        (c.legacy_rom.0, c.legacy_rom.1.min(0xc_0000))
+    } else {
+        (0, 0)
+    };
     // SAFETY: the host maps the image's blocks of the alias at prepare, and the low span (the hole included), for the VM's
-    // life.
-    unsafe { natemu_abi::execution::rom_ram(c.firmware_bytes, c.legacy_rom, GUEST_RAM_VA) }
+    // life; `[0xC0000, 0x100000)` is disjoint from both `firmware_bytes` and `low_legacy`.
+    let m = unsafe { natemu_abi::execution::rom_ram(c.firmware_bytes, low_legacy, GUEST_RAM_VA) };
+    unsafe { m.and(0xc_0000, 0x4_0000, GUEST_RAM_VA + 0xc_0000) }
 }
 fn exchange() -> *mut Mmio {
     MMIO_VA as *mut Mmio
@@ -192,6 +230,10 @@ pub(super) fn drop_unassigned_store(
     let seq = super::mapped_seq();
     if device.iter().flatten().any(|&g| mapped(g).is_some() && !super::lapic::claims(g) && !rom(g)) {
         super::reset_shadows(s);
+        return;
+    }
+    // Write-only PAM shadow RAM (RE=0, WE=1): must store to backing RAM via `emulate_mmio`, not drop.
+    if device.iter().flatten().any(|&g| pam_bits(g).1) {
         return;
     }
     let pages = [device[0].map(|g| g & !4095), device[1].map(|g| g & !4095)];
@@ -381,6 +423,53 @@ pub(super) unsafe fn page(s: &mut State, gpa: u64, write: bool) -> u64 {
 /// load), answered with the load's value (0 for a store), or `None` when no resident device claims the page: this vCPU's
 /// local APIC in xAPIC mode (X3, [`super::lapic::mmio`]; an access it does not implement is refused as a device's).
 fn local(s: &mut State, gpa: u64, width: u64, data: Option<u64>) -> Option<u64> {
+    if (0xc_0000..0x10_0000).contains(&gpa) && (gpa & 4095) + width <= 4096 {
+        let (re, we) = pam_bits(gpa);
+        let addr = (GUEST_RAM_VA + gpa) as usize;
+        if let Some(val) = data {
+            if we {
+                // SAFETY: [0xC0000, 0x100000) is backed in GUEST_RAM_VA for the VM's life; single-page access.
+                unsafe {
+                    asm!("dmb ish", options(nostack, preserves_flags));
+                    match width {
+                        1 => (addr as *mut u8).write_volatile(val as u8),
+                        2 if addr & 1 == 0 => (addr as *mut u16).write_volatile(val as u16),
+                        4 if addr & 3 == 0 => (addr as *mut u32).write_volatile(val as u32),
+                        8 if addr & 7 == 0 => (addr as *mut u64).write_volatile(val),
+                        _ => {
+                            let bytes = val.to_le_bytes();
+                            for (i, &b) in bytes.iter().take((width as usize).min(8)).enumerate() {
+                                ((addr + i) as *mut u8).write_volatile(b);
+                            }
+                        }
+                    }
+                    asm!("dmb ish", options(nostack, preserves_flags));
+                }
+                return Some(0);
+            }
+        } else if re {
+            // SAFETY: [0xC0000, 0x100000) is backed in GUEST_RAM_VA for the VM's life; single-page access.
+            let out = unsafe {
+                asm!("dmb ish", options(nostack, preserves_flags));
+                let v = match width {
+                    1 => u64::from((addr as *const u8).read_volatile()),
+                    2 if addr & 1 == 0 => u64::from((addr as *const u16).read_volatile()),
+                    4 if addr & 3 == 0 => u64::from((addr as *const u32).read_volatile()),
+                    8 if addr & 7 == 0 => (addr as *const u64).read_volatile(),
+                    _ => {
+                        let mut bytes = [0u8; 8];
+                        for (i, slot) in bytes.iter_mut().take((width as usize).min(8)).enumerate() {
+                            *slot = ((addr + i) as *const u8).read_volatile();
+                        }
+                        u64::from_le_bytes(bytes)
+                    }
+                };
+                asm!("dmb ish", options(nostack, preserves_flags));
+                v
+            };
+            return Some(out);
+        }
+    }
     match super::lapic::mmio(s, gpa, width, data)? {
         Ok(v) => Some(v),
         Err(()) => stop_with(s, status::DEVICE),

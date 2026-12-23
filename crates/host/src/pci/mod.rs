@@ -301,7 +301,8 @@ type Slots = [[Option<Arc<dyn Function>>; FUNCTIONS]; SLOTS];
 /// The functions on bus 0, by slot and function (00:00.0 is the host bridge), and the memory window it forwards.
 pub struct Bus {
     slots: Slots,
-    /// Where mapped BARs are published ([`Bus::publish_to`]).
+    host_bridge: Arc<chipset::HostBridge>,
+    /// Where mapped BARs and i440FX PAM updates are published ([`Bus::publish_to`]).
     table: Option<Table>,
     /// The reset control register at CF9H, which sits inside the configuration address register's ports ([`Bus::reset_control`]).
     reset: Option<chipset::ResetControl>,
@@ -326,9 +327,11 @@ impl Bus {
     /// the registered ranges all follow them.
     pub fn with_windows(windows: platform::Windows) -> Self {
         let mut slots: Slots = std::array::from_fn(|_| std::array::from_fn(|_| None));
-        slots[0][0] = Some(Arc::new(chipset::HostBridge::new())); // the machine type's (i440FX's) identity
+        let host_bridge = Arc::new(chipset::HostBridge::new());
+        slots[0][0] = Some(host_bridge.clone()); // the machine type's (i440FX's) identity
         Bus {
             slots,
+            host_bridge,
             table: None,
             reset: None,
             windows,
@@ -392,8 +395,9 @@ impl Bus {
     pub fn reset_control(&mut self, reset: chipset::ResetControl) {
         self.reset = Some(reset);
     }
-    /// The region table mapped BARs are published into: required before [`Bus::install`] when some function has one.
+    /// The region table mapped BARs and i440FX PAM updates are published into: required before [`Bus::install`] when some function has a mapped BAR.
     pub fn publish_to(&mut self, table: Table) {
+        self.host_bridge.attach_table(table.clone());
         self.table = Some(table);
     }
     /// Places every requested BAR ([`place::place`]; `Err` names a BAR that does not fit) and programs it, decoding

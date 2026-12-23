@@ -640,12 +640,17 @@ impl Mem<'_> {
             None => halt(self.s, stop::INTERP_BUG), // an access no check covered
         }
     }
-    /// The resident's pointer to `n` bytes of guest RAM or ROM (the firmware image, the legacy ROM range) at `gpa`.
+    /// The resident's pointer to `n` bytes of guest RAM or ROM (the firmware image, legacy ROM, or PAM shadow RAM) at `gpa`.
     fn pointer(&self, gpa: u64, n: u8) -> *mut u8 {
         if let Some(p) = ram_and_roms().range(gpa, u64::from(n)) {
             return p;
         }
         let page = gpa & !4095;
+        if (0..self.count).any(|k| self.pages[k][1] == page | ROM)
+            && let Some(p) = mmio::roms().range(gpa, u64::from(n))
+        {
+            return p;
+        }
         match (0..self.count).find(|&k| self.pages[k][1] == page | MAPPED) {
             Some(k) if (gpa & 4095) + u64::from(n) <= 4096 => (self.aliases[k] + (gpa & 4095)) as *mut u8,
             _ => halt(self.s, stop::INTERP_BUG), // a RAM page whose bytes are not: a classification bug
@@ -747,7 +752,10 @@ impl Mem<'_> {
                     (c.uncached_fence, c.uncached_resident) = (1, c.uncached_resident + 1);
                     uncached = true;
                 }
-            } else if class == 0 && !self.unassigned_ok[..self.unassigned_ok_count].contains(&page) {
+            } else if class == 0
+                && !(write && mmio::pam_bits(page).1)
+                && !self.unassigned_ok[..self.unassigned_ok_count].contains(&page)
+            {
                 match mmio::unassigned(self.s, page) {
                     Ok(()) => {
                         if self.unassigned_ok_count < self.unassigned_ok.len() {
@@ -782,11 +790,14 @@ impl Memory for Mem<'_> {
     fn check(&mut self, linear: u32, size: u32, write: bool) -> Result<(), Exit> {
         self.check_one(linear, size, write)?;
         loop {
-            // Mapped device memory: a reset since the instruction's first check (a remap's shootdown served in a wait)
-            // may have staled a region any of its checks found; replay iteratively in one stack frame when `seq` moves.
+            let pam_or_mapped = |e: &[u64; 2]| {
+                e[1] & 7 == MAPPED || (e[1] & 7 == ROM && (0xc_0000..0x10_0000).contains(&(e[1] & !7)))
+            };
+            // Mapped device memory / PAM shadow RAM: a reset since the instruction's first check (a remap's shootdown
+            // served in a wait) may have staled a region any of its checks found; replay iteratively in one stack frame.
             if self.log == 2
                 && (super::mapped_seq() != self.seq || self.s.shadow_generation != self.generation)
-                && self.pages[..self.count].iter().any(|e| e[1] & 7 == MAPPED)
+                && self.pages[..self.count].iter().any(pam_or_mapped)
             {
                 let (checks, checked) = (self.checks, self.checked);
                 (self.count, self.checked) = (0, 0);
@@ -809,7 +820,7 @@ impl Memory for Mem<'_> {
                 split_wait(self.s, &ram_gpas[..ram_n]);
                 if self.log == 2
                     && (super::mapped_seq() != self.seq || self.s.shadow_generation != self.generation)
-                    && self.pages[..self.count].iter().any(|e| e[1] & 7 == MAPPED)
+                    && self.pages[..self.count].iter().any(pam_or_mapped)
                 {
                     continue;
                 }
@@ -859,6 +870,11 @@ impl Memory for Mem<'_> {
                     // SAFETY: `size` bytes of a mapped region in its alias.
                     unsafe { store_word(p, size, value) };
                 }
+                (g, 0) if mmio::pam_bits(g).1 => {
+                    let p = (GUEST_RAM_VA + (g | u64::from(linear & 4095))) as *mut u8;
+                    // SAFETY: write-only PAM shadow RAM in `0xC0000..0x100000` is backed in `GUEST_RAM_VA`.
+                    unsafe { store_word(p, size, value) };
+                }
                 _ => {}
             }
             return;
@@ -874,6 +890,11 @@ impl Memory for Mem<'_> {
                 (g, MAPPED) => {
                     // SAFETY: a mapped byte in the region's alias.
                     unsafe { self.pointer(g | u64::from(at & 4095), 1).write_volatile((value >> (8 * k)) as u8) };
+                }
+                (g, 0) if mmio::pam_bits(g).1 => {
+                    let p = (GUEST_RAM_VA + (g | u64::from(at & 4095))) as *mut u8;
+                    // SAFETY: write-only PAM shadow RAM in `0xC0000..0x100000` is backed in `GUEST_RAM_VA`.
+                    unsafe { p.write_volatile((value >> (8 * k)) as u8) };
                 }
                 _ => {}
             }
@@ -902,8 +923,11 @@ impl Memory for Mem<'_> {
             return was;
         }
         let (last, last_class) = self.page(linear.wrapping_add(u32::from(size) - 1));
-        // No byte of it RAM or the image: all-ones read, the write ignored, nothing to lock.
+        // No byte of it RAM, ROM, or write-only PAM: all-ones read, the write ignored, nothing to lock.
         if class == 0 && last_class == 0 {
+            if (mmio::pam_bits(g).1 || mmio::pam_bits(last).1) && m == old & m {
+                self.write(linear, size, new);
+            }
             return m;
         }
         // Mapped device memory: a split lock there is refused (as translated code's, a stated deviation).

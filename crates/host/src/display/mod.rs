@@ -31,6 +31,7 @@ use std::time::Duration;
 
 pub mod bochs;
 pub mod edid;
+pub mod vga;
 pub mod virtio_gpu;
 
 /// A picture's geometry in the framebuffer: `width` x `height` pixels of 32 bits, rows `stride` bytes apart from byte
@@ -171,6 +172,8 @@ struct Gpu {
     /// The virtio-PCI transport's function: configuration space and BAR4.
     function: Arc<dyn Function>,
     model: Arc<virtio_gpu::VirtioGpu>,
+    /// Legacy IBM VGA register file (`0x3B0..=0x3DF` I/O ports and BAR2 `0x400..0x420` alias).
+    vga: Arc<Mutex<vga::Vga>>,
 }
 /// The virtio BAR of a virtio-gpu display.
 pub const VIRTIO_BAR: u8 = 4;
@@ -244,9 +247,13 @@ impl Display {
             edid: edid::block(preferred.0, preferred.1),
             vram,
             published,
-            gpu: Some(Gpu { function, model }),
+            gpu: Some(Gpu { function, model, vga: Arc::new(Mutex::new(vga::Vga::new())) }),
         });
         Ok((display, device))
+    }
+    /// The legacy VGA I/O port device (`0x3B0..=0x3DF`), if this is a VGA-compatible virtio-gpu display.
+    pub fn vga(&self) -> Option<crate::devices::Shared> {
+        self.gpu.as_ref().map(|g| g.vga.clone() as crate::devices::Shared)
     }
     /// The virtio-gpu model, if this is a virtio-gpu display.
     pub fn gpu(&self) -> Option<&Arc<virtio_gpu::VirtioGpu>> {
@@ -418,6 +425,43 @@ impl Function for Display {
                 self.gpu.as_ref().unwrap().function.bar_access(vcpu, bar, offset, size, value)
             }
             2 => {
+                if let Some(g) = &self.gpu
+                    && offset < 0x420
+                    && offset + size > 0x400
+                {
+                    let mut v = lock(&g.vga);
+                    let p = &self.published;
+                    let mut s = lock(&p.state);
+                    let Some(value) = value else {
+                        let mut out = 0u64;
+                        for k in 0..size {
+                            let at = offset + k;
+                            let byte = if (0x400..0x420).contains(&at) {
+                                v.read_port((0x3c0 + (at - 0x400)) as u16)
+                            } else {
+                                s.registers.read(&self.edid, self.vram.len(), at, 1) as u8
+                            };
+                            out |= u64::from(byte) << (8 * k);
+                        }
+                        return Access::Completed(out);
+                    };
+                    let mut touched_bochs = false;
+                    for k in 0..size {
+                        let at = offset + k;
+                        let byte = (value >> (8 * k)) as u8;
+                        if (0x400..0x420).contains(&at) {
+                            v.write_port((0x3c0 + (at - 0x400)) as u16, byte);
+                        } else {
+                            s.registers.write(at, 1, u64::from(byte));
+                            touched_bochs = true;
+                        }
+                    }
+                    if touched_bochs {
+                        s.bochs = s.registers.mode(self.vram.len());
+                        s.update(&p.changed);
+                    }
+                    return Access::Completed(0);
+                }
                 let p = &self.published;
                 let mut s = lock(&p.state);
                 let Some(value) = value else {

@@ -9435,7 +9435,7 @@ pub(super) fn split_wait(s: &mut State, gpa: &[u64]) {
 /// (`access_aborted`'s no-progress test sees the generation move) and classifies the page again.
 fn install_ones(s: &mut State, va: u64, gpa: u64) {
     cache::holding();
-    if mmio::mapped(gpa).is_some() {
+    if mmio::mapped(gpa).is_some() || mmio::rom(gpa) {
         return reset_shadows(s);
     }
     root_cache::mark_unretainable(tables::current_slot());
@@ -9444,8 +9444,9 @@ fn install_ones(s: &mut State, va: u64, gpa: u64) {
     }
     reset_shadows(s);
     s.evictions += 1;
-    // The reset cleared the holding flag: the table is read again under a new one.
-    if mmio::mapped(gpa).is_some() {
+    // The reset cleared the holding flag: re-establish it and re-check the table.
+    cache::holding();
+    if mmio::mapped(gpa).is_some() || mmio::rom(gpa) {
         return;
     }
     if tables::install_ones(s.cpu.cpl, va).is_err() {
@@ -9535,6 +9536,10 @@ fn install_rom(s: &mut State, va: u64, gpa: u64, global: bool) {
     }
     reset_shadows(s);
     s.evictions += 1;
+    if !mmio::rom(gpa) {
+        return;
+    }
+    let image = mmio::roms();
     if tables::install(s.cpu.cpl, va, &image, gpa, false, global, true).is_err() {
         halt(s, stop::SHADOW)
     }

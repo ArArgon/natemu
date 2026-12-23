@@ -1154,6 +1154,13 @@ impl Boot {
                             bus_use == BusUse::Firmware,
                         )?;
                         virtio.push(v);
+                        if let Some(vga) = d.vga() {
+                            devices.register_ports(
+                                crate::display::vga::PORT_BASE,
+                                crate::display::vga::PORT_COUNT,
+                                vga,
+                            )?;
+                        }
                         d
                     }
                 };

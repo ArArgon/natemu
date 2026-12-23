@@ -300,6 +300,68 @@ pub const fn firmware_size(bytes: u64) -> bool {
 pub const unsafe fn firmware_ram(bytes: u64, va: u64) -> crate::guest_memory::GuestRam {
     unsafe { crate::guest_memory::GuestRam::new(FIRMWARE_END - bytes, bytes, va + FIRMWARE_END - bytes) }
 }
+/// Intel 82441FX (i440FX) PAM0..PAM6 (`0x59..=0x5F`) shadow-RAM attributes for guest-physical `gpa`:
+/// `(read_enable, write_enable)`. `pam` packs `PAM0` in bits `7:0` (`0xF0000..0x100000` in `[5:4]`) and `PAM1..PAM6`
+/// in bytes `1..=6` (twelve 16 KiB regions `0xC0000..0xF0000`, `[1:0]` even, `[5:4]` odd). Returns `(false, false)`
+/// outside `0xC0000..0x100000` or when `pam == 0`.
+pub const fn pam_access(pam: u64, gpa: u64) -> (bool, bool) {
+    if pam == 0 || gpa < 0xc_0000 || gpa >= 0x10_0000 {
+        return (false, false);
+    }
+    let bits = if gpa >= 0xf_0000 {
+        (pam >> 4) & 3
+    } else {
+        let idx = ((gpa - 0xc_0000) >> 14) as u32;
+        let reg = 1 + (idx >> 1);
+        let shift = reg * 8 + ((idx & 1) * 4);
+        (pam >> shift) & 3
+    };
+    (bits & 1 != 0, bits & 2 != 0)
+}
+/// The i440FX PAM-controlled region `(base, len)` containing `gpa` (`0xC0000..0x100000`), or `None` outside it.
+pub const fn pam_region(gpa: u64) -> Option<(u64, u64)> {
+    if gpa < 0xc_0000 || gpa >= 0x10_0000 {
+        None
+    } else if gpa >= 0xf_0000 {
+        Some((0xf_0000, 0x1_0000))
+    } else {
+        Some((gpa & !0x3fff, 0x4000))
+    }
+}
+/// Maximal contiguous `(RE=1, WE=1)` PAM shadow-RAM region `(base, len)` containing `gpa`, coalescing adjacent
+/// RW slices so accesses crossing a 16 KiB PAM boundary stay inside one `Region`.
+pub const fn pam_rw_region(pam: u64, gpa: u64) -> Option<(u64, u64)> {
+    let Some((mut start, len)) = pam_region(gpa) else {
+        return None;
+    };
+    let (re, we) = pam_access(pam, gpa);
+    if !(re && we) {
+        return None;
+    }
+    let mut end = start + len;
+    while start > 0xc_0000 {
+        let Some((prev_base, _)) = pam_region(start - 1) else {
+            break;
+        };
+        let (pre, pwe) = pam_access(pam, prev_base);
+        if !(pre && pwe) {
+            break;
+        }
+        start = prev_base;
+    }
+    while end < 0x10_0000 {
+        let Some((_, next_len)) = pam_region(end) else {
+            break;
+        };
+        let (nre, nwe) = pam_access(pam, end);
+        if !(nre && nwe) {
+            break;
+        }
+        end += next_len;
+    }
+    Some((start, end - start))
+}
+
 /// Platform-devices plan (SMBIOS): whether `(start, end)` names a legacy ROM range (`cache::Control::legacy_rom`): `(0, 0)`
 /// (none), or whole pages `[start, end)`, nonempty, inside [`LEGACY_HOLE`]. On a PC the system BIOS ROM is there
 /// (F0000H-FFFFFH); natemu's holds the SMBIOS entry point. Read as memory, a store to it dropped, never fetched from: no
@@ -1981,6 +2043,8 @@ pub mod cache {
     pub struct MappedRegions {
         pub seq: core::sync::atomic::AtomicU64,
         pub entries: [MappedSlot; super::MAX_MAPPED_REGIONS],
+        /// Packed i440FX PAM0..PAM6 bytes (`0x59..=0x5F`) in bits `55:0`; written under `seq` via [`Self::publish_pam`].
+        pub pam: core::sync::atomic::AtomicU64,
     }
     impl MappedRegions {
         /// Replaces entry `i` (the single writer only).
@@ -1996,9 +2060,18 @@ pub mod cache {
             e.enabled.store(region.enabled, Relaxed);
             self.seq.store(seq + 2, Release);
         }
-        /// A consistent copy of every entry and the (even) `seq` it was published under; retries while a write is in
-        /// progress or one completed during the reads.
-        pub fn read(&self) -> (u64, [MappedRegion; super::MAX_MAPPED_REGIONS]) {
+        /// Updates the packed i440FX PAM0..PAM6 shadow-RAM bits and bumps `seq` so residents shoot down stale shadows
+        /// in `0xC0000..0x100000` (single writer under the PCI bus lock).
+        pub fn publish_pam(&self, pam: u64) {
+            use core::sync::atomic::{Ordering::{Relaxed, Release}, fence};
+            let seq = self.seq.load(Relaxed);
+            self.seq.store(seq + 1, Relaxed);
+            fence(Release);
+            self.pam.store(pam, Relaxed);
+            self.seq.store(seq + 2, Release);
+        }
+        /// A consistent copy of every entry, the packed PAM state, and the (even) `seq` they were published under.
+        pub fn read_with_pam(&self) -> (u64, [MappedRegion; super::MAX_MAPPED_REGIONS], u64) {
             use core::sync::atomic::{Ordering::{Acquire, Relaxed}, fence};
             loop {
                 let seq = self.seq.load(Acquire);
@@ -2015,11 +2088,18 @@ pub mod cache {
                         enabled: e.enabled.load(Relaxed),
                     }
                 });
+                let pam = self.pam.load(Relaxed);
                 fence(Acquire);
                 if self.seq.load(Relaxed) == seq {
-                    return (seq, regions);
+                    return (seq, regions, pam);
                 }
             }
+        }
+        /// A consistent copy of every entry and the (even) `seq` it was published under; retries while a write is in
+        /// progress or one completed during the reads.
+        pub fn read(&self) -> (u64, [MappedRegion; super::MAX_MAPPED_REGIONS]) {
+            let (seq, regions, _) = self.read_with_pam();
+            (seq, regions)
         }
     }
 
@@ -8454,6 +8534,40 @@ mod tests {
         assert_eq!(both.range(0xf_0018, 8), Some((VA + 0xf_0018) as *mut u8));
         let none = unsafe { rom_ram(0, (0, 0), VA) };
         assert_eq!((none.range(0, 1), none.range(0xf_0000, 1)), (None, None));
+    }
+    #[test]
+    fn pam_regions_and_bits_follow_i440fx() {
+        assert_eq!(pam_access(0, 0xc_0000), (false, false));
+        assert_eq!(pam_region(0xb_ffff), None);
+        assert_eq!(pam_region(0x10_0000), None);
+        // PAM0[5:4] -> 0xF0000..0x100000 (64 KiB)
+        assert_eq!(pam_region(0xf_1234), Some((0xf_0000, 0x1_0000)));
+        assert_eq!(pam_access(0x10, 0xf_0000), (true, false));
+        assert_eq!(pam_access(0x20, 0xf_ffff), (false, true));
+        assert_eq!(pam_access(0x30, 0xf_8000), (true, true));
+        // PAM1..PAM6 -> twelve 16 KiB regions 0xC0000..0xF0000
+        for idx in 0u64..12 {
+            let base = 0xc_0000 + idx * 0x4000;
+            assert_eq!(pam_region(base + 0x123), Some((base, 0x4000)));
+            let reg = 1 + (idx >> 1);
+            let shift = (reg * 8 + (idx & 1) * 4) as u32;
+            let pam = 3u64 << shift;
+            assert_eq!(pam_access(pam, base), (true, true));
+            assert_eq!(pam_access(pam, base + 0x3fff), (true, true));
+            if idx > 0 {
+                assert_eq!(pam_access(pam, base - 1), (false, false));
+            }
+            assert_eq!(pam_access(pam, base + 0x4000), (false, false));
+        }
+        // Coalescing contiguous RW PAM slices: PAM1=0x33 -> single 32 KiB [0xC0000, 0xC8000).
+        let pam1_rw = 0x33u64 << 8;
+        assert_eq!(pam_rw_region(pam1_rw, 0xc_3fff), Some((0xc_0000, 0x8000)));
+        assert_eq!(pam_rw_region(pam1_rw, 0xc_4000), Some((0xc_0000, 0x8000)));
+        assert_eq!(pam_rw_region(pam1_rw, 0xc_8000), None);
+        // Coalescing across PAM6 odd (0xEC000..0xF0000) and PAM0 (0xF0000..0x100000).
+        let pam6_pam0 = (0x30u64 << (6 * 8)) | 0x30u64;
+        assert_eq!(pam_rw_region(pam6_pam0, 0xef_fff), Some((0xe_c000, 0x1_4000)));
+        assert_eq!(pam_rw_region(pam6_pam0, 0xf_0000), Some((0xe_c000, 0x1_4000)));
     }
 
     #[test]

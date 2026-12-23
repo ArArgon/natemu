@@ -361,11 +361,13 @@ impl I8042 {
     fn write_output_byte(&mut self, state: OutputBufferState, data: u8) {
         self.state.output_buffer = data;
         self.state.output_buffer_state = state;
+        self.publish_status();
         self.sync_interrupts();
     }
 
     fn read_output_byte(&mut self) -> u8 {
         self.state.output_buffer_state = OutputBufferState::Empty;
+        self.publish_status();
         self.sync_interrupts();
         self.state.output_buffer
     }
@@ -524,12 +526,12 @@ impl I8042 {
         false
     }
 
-    /// Loads the output buffer with the next device output byte, then drives both lines (a command byte write may have
-    /// changed an interrupt enable).
+    /// Loads the output buffer with the next device output byte, publishes the EL1 status mirror, then drives both
+    /// interrupt lines (so a vCPU taking IRQ 1/12 never reads stale OBF=0 from the EL1 0x64 mirror).
     fn check_devices_for_output(&mut self) {
         self.load_device_output();
-        self.sync_interrupts();
         self.publish_status();
+        self.sync_interrupts();
     }
 }
 

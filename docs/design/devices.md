@@ -12,16 +12,18 @@ the concurrency contract).
 ## PCI (`pci/`)
 
 - **Bus.** Configuration mechanism #1 (CF8H/CFCH), a host bridge at 00:00.0, up to eight functions per slot
-  (`pci/mod.rs`). `chipset.rs` is the one machine type's (QEMU `pc`, i440FX) part: host bridge, and in firmware boots the
-  PIIX3 ISA bridge, PIIX4 PM function (PMBA fixed, writes dropped) and CF9H reset. Another machine type would be a sibling
-  module.
+  (`pci/mod.rs`). `chipset.rs` is the one machine type's (QEMU `pc`, i440FX) part: host bridge (including PAM0–PAM6
+  at `0x59..=0x5F` to unlock/lock shadow RAM over `0xC0000..0xFFFFF`, published through `MappedRegions` with the same
+  remap shootdown), and in firmware boots the PIIX3 ISA bridge, PIIX4 PM function (PMBA fixed, writes dropped) and CF9H
+  reset. Another machine type would be a sibling module.
 - **BAR placement** is done once at launch (`pci/place.rs`), since natemu has no firmware to assign them in a kernel boot
   (a UEFI boot's guest firmware assigns within the machine type's windows): function 0's BAR0 of at most 64 KiB keeps a
   64 KiB stride over the 32-bit window's first 2 MiB whatever its kind (virtio layouts do not move); every other 32-bit
   memory BAR goes above, every other 64-bit memory BAR goes to the 64-bit window, each naturally aligned, largest first.
   A BAR that does not fit is a launch error naming it.
 - **The windows.** Two memory windows, both forwarded by the bus (one registered range each), both declared by the root
-  bridge's `_CRS`. The 32-bit one: E0000000H-EFFFFFFFH, 256 MiB, in a kernel boot (`platform::Window::KERNEL`); the
+  bridge's `_CRS` (in firmware boots `_CRS` also declares the legacy VGA aperture `0xA0000..=0xBFFFF`, matching QEMU's
+  i440FX DSDT, so an OS PCI arbiter can assign fixed VGA resources to a class `030000` display). The 32-bit one: E0000000H-EFFFFFFFH, 256 MiB, in a kernel boot (`platform::Window::KERNEL`); the
   machine type's in a firmware boot. The 64-bit one, 32 GiB above RAM in both boots (`platform::Window64::above_ram`):
   OVMF's classic rule (`MemDetect.c`, `PlatformGetFirstNonAddress`; natemu's CPUID width is one OVMF does not trust, so
   OVMF does not use its dynamic window): start at the end of RAM above 4 GiB (at least 4 GiB), aligned to 1 GiB, then to
@@ -156,7 +158,9 @@ even when every other device is MMIO.
 
 **virtio-gpu** (`display/virtio_gpu.rs`, `[display] device = "virtio-gpu"`): QEMU's `virtio-vga` shape, one composite
 function 1AF4:1050, class VGA (030000H), revision 1. BAR0 is the Bochs fallback framebuffer (`vram_mib`, default 16) and
-BAR2 its registers, as above, so firmware and boot screens use the Bochs path (OVMF's `QemuVideoDxe` drives 1050 through
+BAR2 its registers, as above, plus the legacy IBM VGA register file (`display/vga.rs`) on I/O ports `0x3B0..=0x3DF` and
+BAR2 `0x400..0x420` (so VGA-probing drivers like Windows 7's `vga.sys` pass detection and draw through the BAR0
+fallback), so firmware and boot screens use the Bochs path (OVMF's `QemuVideoDxe` drives 1050 through
 BAR2; `Virtio10Dxe` skips it); BAR4 (32 KiB) holds the virtio structures and MSI-X; it has an INTx line. The model is
 2D only, one scanout: control queue 256, cursor queue 16; VERSION_1 and EDID; `GET_DISPLAY_INFO`, `GET_EDID`,
 `RESOURCE_CREATE_2D` (B8G8R8X8, B8G8R8A8, X8R8G8B8, A8R8G8B8), `UNREF`, `ATTACH_BACKING`, `DETACH_BACKING`,

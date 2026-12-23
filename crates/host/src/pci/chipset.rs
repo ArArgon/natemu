@@ -89,36 +89,89 @@ struct State {
     rest: [u32; REGISTERS - HEADER],
 }
 
+/// i440FX PAM0..PAM6 PCI config space offsets (`0x59..=0x5F`) live in dwords `0x16` (`0x58..0x5B`) and `0x17` (`0x5C..0x5F`).
+const PAM_REG_LO: usize = 0x58 / 4;
+const PAM_REG_HI: usize = 0x5c / 4;
+
+struct HostBridgeState {
+    header: PciConfiguration,
+    /// PAM0 (`0x59`, mask `0x30`) and PAM1..PAM6 (`0x5A..=0x5F`, mask `0x33`).
+    pam: [u8; 7],
+    table: Option<super::Table>,
+}
+
 /// The host bridge, 00:00.0: QEMU `pc`'s i440FX (vendor 0x8086 Intel, device 0x1237 "440FX - 82441FX PMC"), class 0x06
 /// (bridge), subclass 0x00 (host bridge) (PCI Code and ID Assignment spec, Base Class 06h), header type 0 (PCI 3.0
-/// 6.2.1), no BARs, no capabilities. Every boot kind's bus has it ([`Bus::with_window`]); OVMF picks its i440FX path
-/// from this ID.
-pub(super) struct HostBridge(Mutex<PciConfiguration>);
+/// 6.2.1), no BARs, no capabilities, plus the i440FX PAM0..PAM6 shadow-RAM control registers (`0x59..=0x5F`). Every
+/// boot kind's bus has it ([`Bus::with_window`]); OVMF picks its i440FX path from this ID and `LegacyRegion2Dxe`
+/// unlocks/locks `0xC0000..0xFFFFF` through PAM0..PAM6.
+pub(super) struct HostBridge(Mutex<HostBridgeState>);
 impl HostBridge {
     pub(super) fn new() -> Self {
-        HostBridge(Mutex::new(PciConfiguration::new(
-            0x8086,
-            0x1237,
-            0,
-            PciClassCode::BridgeDevice,
-            &PciBridgeSubclass::HostBridge,
-            None,
-            PciHeaderType::Device,
-            0,
-            0,
-            None,
-        )))
+        HostBridge(Mutex::new(HostBridgeState {
+            header: PciConfiguration::new(
+                0x8086,
+                0x1237,
+                0,
+                PciClassCode::BridgeDevice,
+                &PciBridgeSubclass::HostBridge,
+                None,
+                PciHeaderType::Device,
+                0,
+                0,
+                None,
+            ),
+            pam: [0; 7],
+            table: None,
+        }))
+    }
+    pub(super) fn attach_table(&self, table: super::Table) {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        table.publish_pam(Self::pack_pam(&s.pam));
+        s.table = Some(table);
+    }
+    fn pack_pam(pam: &[u8; 7]) -> u64 {
+        let mut out = 0u64;
+        for (i, &b) in pam.iter().enumerate() {
+            out |= u64::from(b) << (i * 8);
+        }
+        out
     }
 }
 impl Function for HostBridge {
     fn config_read(&self, reg_idx: usize) -> u32 {
-        let c = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        c.read_reg(reg_idx)
+        let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match reg_idx {
+            0..HEADER => s.header.read_reg(reg_idx),
+            PAM_REG_LO => u32::from_le_bytes([0, s.pam[0], s.pam[1], s.pam[2]]),
+            PAM_REG_HI => u32::from_le_bytes([s.pam[3], s.pam[4], s.pam[5], s.pam[6]]),
+            _ => 0,
+        }
     }
     fn config_write(&self, reg_idx: usize, offset: u64, data: &[u8]) {
-        // No BARs, so there is no reprogramming to act on.
-        let mut c = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        c.write_config_register(reg_idx, offset, data);
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if reg_idx < HEADER {
+            // No BARs, so there is no reprogramming to act on.
+            s.header.write_config_register(reg_idx, offset, data);
+            return;
+        }
+        if (reg_idx == PAM_REG_LO || reg_idx == PAM_REG_HI) && offset as usize + data.len() <= 4 {
+            let base = reg_idx * 4 + offset as usize;
+            let prev = s.pam;
+            for (k, &byte) in data.iter().enumerate() {
+                let reg_off = base + k;
+                if (0x59..=0x5f).contains(&reg_off) {
+                    let idx = reg_off - 0x59;
+                    let mask = if idx == 0 { 0x30 } else { 0x33 };
+                    s.pam[idx] = byte & mask;
+                }
+            }
+            if s.pam != prev
+                && let Some(table) = &s.table
+            {
+                table.publish_pam(Self::pack_pam(&s.pam));
+            }
+        }
     }
     fn bars(&self) -> [Option<Bar>; BARS] {
         [None; BARS]
@@ -382,5 +435,29 @@ mod tests {
         for bad in [0, 3 * GIB + 2 * MIB, GIB + 4096] {
             assert!(window(bad).unwrap_err().contains("low RAM end"), "{bad:#x}");
         }
+    }
+    #[test]
+    fn host_bridge_pam_registers_mask_and_publish() {
+        let table: crate::pci::Table =
+            Arc::new(Box::new(unsafe { core::mem::zeroed::<natemu_abi::execution::cache::MappedRegions>() }));
+        let hb = HostBridge::new();
+        hb.attach_table(table.clone());
+        assert_eq!(hb.config_read(PAM_REG_LO), 0);
+        assert_eq!(hb.config_read(PAM_REG_HI), 0);
+        // Byte write to PAM0 (0x59) masks reserved bits to 0x30.
+        hb.config_write(PAM_REG_LO, 1, &[0xff]);
+        assert_eq!(hb.config_read(PAM_REG_LO), 0x0000_3000);
+        // Word write to PAM1..PAM2 (0x5A..0x5B) masks to 0x33 each.
+        hb.config_write(PAM_REG_LO, 2, &[0x13, 0xff]);
+        assert_eq!(hb.config_read(PAM_REG_LO), 0x3313_3000);
+        // Dword write to PAM3..PAM6 (0x5C..0x5F).
+        hb.config_write(PAM_REG_HI, 0, &[0x01, 0x20, 0x33, 0xfe]);
+        assert_eq!(hb.config_read(PAM_REG_HI), 0x3233_2001);
+        let (seq, _, pam) = table.read_with_pam();
+        assert_eq!(seq, 8);
+        assert_eq!(pam, 0x0032_3320_0133_1330);
+        // Writing the same value again does not bump seq.
+        hb.config_write(PAM_REG_HI, 0, &[0x01, 0x20, 0x33, 0xfe]);
+        assert_eq!(table.read_with_pam().0, 8);
     }
 }

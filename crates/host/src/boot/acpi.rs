@@ -295,7 +295,16 @@ fn pci0(root: RootBridge, firmware: bool, isa: &[Vec<u8>]) -> Vec<u8> {
     // DWordMemory (ResourceProducer, PosDecode, MinFixed, MaxFixed, NonCacheable, ReadWrite, 0, start, end - 1, 0,
     // end - start; the kernel window: 0xE0000000, 0xEFFFFFFF, 0x10000000): 6.4.3.5.2, type 0, general flags 0x0c,
     // type-specific flags 0x01.
-    let mut mem = vec![0x87, 0x17, 0x00, 0x00, 0x0c, 0x01];
+    let mut mem = Vec::new();
+    if firmware {
+        // Legacy VGA memory aperture 0xA0000-0xBFFFF (as QEMU's i440FX DSDT declares in PCI0._CRS), so an OS PCI
+        // arbiter can assign fixed VGA resources to a class 030000 display device.
+        mem.extend([0x87, 0x17, 0x00, 0x00, 0x0c, 0x03]);
+        for v in [0u32, 0x000a_0000, 0x000b_ffff, 0, 0x0002_0000] {
+            mem.extend(v.to_le_bytes());
+        }
+    }
+    mem.extend([0x87, 0x17, 0x00, 0x00, 0x0c, 0x01]);
     let w = root.window;
     for v in [0, w.start(), w.end() - 1, 0, w.end() - w.start()] {
         mem.extend(v.to_le_bytes());
@@ -1038,7 +1047,7 @@ mod tests {
             for (i, v) in [window.start(), window.end() - 1, 0, window.len() as u32].iter().enumerate() {
                 put(&mut crs, 34 + 4 * i, &v.to_le_bytes());
             }
-            let crs = [&crs[..24], &FIRMWARE_IO_CRS[..], &crs[24..]].concat();
+            let crs = [&crs[..24], &FIRMWARE_IO_CRS[..], &FIRMWARE_VGA_CRS[..], &crs[24..]].concat();
             assert!(has(d, &crs), "_CRS with {window:x?}");
             assert!(!has(d, &PCI0_CRS), "not the kernel boot's _CRS");
             for ((a, x), (b, y)) in t.blobs.iter().zip(&kernel.blobs) {
@@ -1073,6 +1082,15 @@ mod tests {
     const FIRMWARE_IO_CRS: [u8; 32] = [
         0x88, 0x0d, 0x00, 0x01, 0x0c, 0x03, 0, 0, 0x00, 0x00, 0xf7, 0x0c, 0, 0, 0xf8, 0x0c, //
         0x88, 0x0d, 0x00, 0x01, 0x0c, 0x03, 0, 0, 0x00, 0x0d, 0xff, 0xff, 0, 0, 0x00, 0xf3,
+    ];
+    /// Legacy VGA memory aperture `0xA0000..=0xBFFFF` declared in a firmware boot's `PCI0._CRS` (as QEMU's i440FX).
+    const FIRMWARE_VGA_CRS: [u8; 26] = [
+        0x87, 0x17, 0x00, 0x00, 0x0c, 0x03, //
+        0, 0, 0, 0, // granularity
+        0x00, 0x00, 0x0a, 0x00, // min 0xA0000
+        0xff, 0xff, 0x0b, 0x00, // max 0xBFFFF
+        0, 0, 0, 0, // translation
+        0x00, 0x00, 0x02, 0x00, // len 0x20000
     ];
 
     /// A firmware boot declares them without any I/O BAR (the PM block at B000H is fixed), a kernel boot does not.
