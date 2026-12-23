@@ -1,6 +1,6 @@
 # Translation: from x86 bytes to code that runs in the VM
 
-Status: current as of December 21, 2026 (`MODE = 72`, FEX `3a371bb`). Written from the code; where an
+Status: current as of December 22, 2026 (`MODE = 72`, FEX `3a371bb`). Written from the code; where an
 older page says otherwise, the code holds. Numbers live on [the benchmarks page](../dev/benchmarks.md); how a compile's
 cost is measured is in [fexc-compile-cost.md](../dev/fexc-compile-cost.md).
 
@@ -132,13 +132,17 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
   and code context, `sys_current` compares the appropriate TLB epoch, drain serial and generation directly.
   On a hit `sys_fast` reuses the admission checks for immutable decode properties. It still checks peer
   debug limits, identifies the source link in one scan and validates its relocated target and liveness.
-  Instruction boundaries and continuation lookup retain their own checks. For RDMSR, only an unlocked
-  CPL 0 read with live ECX in `0x810..=0x817` takes the fast path. The ordinary x2APIC transaction still
-  synchronizes lazy EOI and checks the current APIC mode on each read. The `x3-cases` test changes ECX
-  and then disables the APIC at a single RDMSR site.
+  Instruction boundaries and continuation lookup retain their own checks. Hot resident-only CPL 0 `RDMSR`
+  (x2APIC `0x802`/`0x808`/`0x810..=0x817`, `FS`/`GS`/`KERNEL_GS_BASE`, Hyper-V `VP_INDEX`/`TIME_REF_COUNT`/`TPR`),
+  `WRMSR` (edge-triggered x2APIC `0x80b` and Hyper-V EOI — level-triggered EOI declines to the full path because it
+  exits to the host — plus x2APIC `0x808`/`0x830`/`0x838`, `FS`/`GS`/`KERNEL_GS_BASE`, Hyper-V ICR/TPR/stimer), and
+  CPL 0 `INVLPG` also take `sys_fast` / `sys_commit`. Live `ECX` is re-checked on each visit, and the ordinary
+  resident transaction still performs full architectural validation (e.g. APIC mode, lazy EOI sync, `#GP`). The
+  `x3-cases` test changes ECX and then disables the APIC at a single RDMSR site.
 - **In-frame operations.** `sys_fast` also runs far JMP/CALL/RET, while non-linking in-frame helpers
-  (`RDTSC`/`RDTSCP`/`RDPID`/`CPUID`/`XGETBV`/`NOP_RUN`, 64-bit `SYSCALL`/`SYSRET`, 64-bit `XSAVEC`/`XRSTOR` over
-  single-page Normal-WB guest RAM shadows, CPL-0 Hyper-V `ud2` hypercalls at offset 0 of the enabled hypercall page,
+  (`RDTSC`/`RDTSCP`/`RDPID`/`CPUID`/`XGETBV`/`NOP_RUN`, 64-bit `SYSCALL`/`SYSRET`, 64-bit
+  `XSAVE`/`XSAVEOPT`/`XSAVEC`/`XRSTOR` over single-page Normal-WB guest RAM shadows, CPL-0 Hyper-V `ud2` hypercalls at
+  offset 0 of the enabled hypercall page,
   64-bit `MOV_FROM_CR` for `CR0`/`2`/`3`/`4`/`8`, `MOV_TO_CR` for `CR8`, `RDFSBASE` through `WRGSBASE` in 64-bit mode,
   64-bit `(V)LDMXCSR` over Normal-WB guest RAM shadows, and register `MOV_FROM_SREG` for `ES`..`GS` via `try_frame_sys`,
   with `page_record::answer_or_walk`) and zero-count `REP` exits (`try_rep_exit_zero`, `RCX == 0`) resolve in-frame
@@ -151,10 +155,11 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
   window, invalidation or barrier is pending; normal `#UD`s decline cleanly. Faults take the full path.
 - **Switch instructions.** `XSAVEC` applies SDM Vol.1 §13.10 `XINUSE` init-state checks (omitting components in their
   initial configuration and setting `XSTATE_BV := RFBM & XINUSE`), and `XRSTOR` skips re-zeroing components already in
-  their initial configuration (`XSAVE`/`XSAVEOPT` keep `XINUSE` all-ones). Single-page 64-bit `XSAVEC`/`XRSTOR` on
-  verified Normal-WB guest RAM run zero-copy in-frame via `try_frame_xsavec`/`try_frame_xrstor` (`XSAVEC` requires a
-  writable, non-translated shadow leaf and calls `cache::rechecked` after writing); page-crossers, read-only/translated
-  targets, faults, and compat mode decline to `sys_commit`. For declined `XSAVEC`/`XRSTOR` and writes to CR3,
+  their initial configuration (`XSAVE`/`XSAVEOPT` keep `XINUSE` all-ones). Single-page 64-bit
+  `XSAVE`/`XSAVEOPT`/`XSAVEC`/`XRSTOR` on verified Normal-WB guest RAM run zero-copy in-frame via
+  `try_frame_xsave`/`try_frame_xrstor` (`XSAVE`/`XSAVEOPT`/`XSAVEC` require a writable, non-translated shadow leaf and
+  call `cache::rechecked` after writing); page-crossers, read-only/translated targets, faults, and compat mode decline
+  to `sys_commit`. For declined `XSAVE`/`XSAVEOPT`/`XSAVEC`/`XRSTOR` and writes to CR3,
   `sys_commit` uses the already checked decode to run the normal `system` transaction, including permission checks,
   faults and invalidations. Only then does it select the resulting code context and look up the continuation. A code
   invalidation, pending peer work or a barrier sends execution through `after_system` so the dispatcher can drain work
@@ -177,8 +182,10 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
   `SYSTEM` commits, `find_from` continues, `try_enter`) clear it so a dead stub never leaks across RIPs. When a
   slow-path host compile or pooled copy replaces a dead `GUARDED | PIC` stub (`cache::dead_stub_is_pic`),
   `maybe_promote_placed_to_pic` immediately promotes the fresh block to `TRANSLATION | PIC` before `fill_l1` so
-  `forward` patches the dead `PIC` stub directly to the new `PIC` stub. Plain
-  links across pages are unsound in a shared store and are not made.
+  `forward` patches the dead `PIC` stub directly to the new `PIC` stub. A live guard stub on a tracked guest-RAM code
+  page that suffers repeated wrong-frame direct-link misses also redirects its final `b GUARD_MISS` word to
+  `b dispatcher_slot` (`check_live_stub`, marking `BLOCK_GUARD_CHECKED` bit 3) so subsequent cross-frame misses avoid
+  trapping into EL1. Plain links across pages are unsound in a shared store and are not made.
 - **Position-independent code** (`cache::share`, `Control::pic`, default user code): a template with no absolute
   dependence is rewritten once into a form that reads its page base at run time, and every address shares it.
 
@@ -338,7 +345,7 @@ round trip, FEX IR/register allocation, and host admission for covered 64-bit bl
   `TRANSLATION | PIC | TIER0` (`| GUARDED` when lower-half `ctlb_frame_ok`) with a split-PIC hot zone (`pic_pad = 8` in
   `Block::hot_body_for` and `cache::split`, placing `AND_PAGE` at `hot_body - 4` and `STORE_BASE` at `hot_body + 0`
   so `guard_words_pic` and `full_entry_at` enter the hot copy directly; `low_cr3()` L1 fills bypass `guard_words_pic`
-  straight to `full_entry_at`). When `reused()` matches a non-PIC `TIER0` template at a second ASLR virtual page, it marks `multi_va` and
+  straight to `full_entry_at`, with the `LowCr3` window paused during `HLT` sleep and never entered on a CR3 load). When `reused()` matches a non-PIC `TIER0` template at a second ASLR virtual page, it marks `multi_va` and
   upgrades directly via `try_tier0(pic = true)` instead of `cache::copy`. When `tier0` is enabled and
   `is_multi_va(gpa0)` is set, eligible single-page 64-bit user `fexc` blocks also place directly as
   `TRANSLATION | PIC` (`| GUARDED` when lower-half, preserving hot/cold splitting), `prelink_placed` prelinks direct

@@ -1,7 +1,7 @@
 # Memory: shadow paging, page currency, PCID, mapped device memory
 
 How natemu gives the guest its linear address space and keeps translations and code exact against it. What is
-described is what the code does at December 4, 2026 (`dir2-dispatch-perf` on top of `main` `aa262cc9`); where a page and
+described is what the code does at December 22, 2026 (`main` `f43f94df`); where a page and
 the code disagreed, the code won. For the translator (blocks, the store, links) see [translation.md](translation.md); for
 the 80-bit and SIMD pieces [floating-point.md](floating-point.md).
 
@@ -16,7 +16,10 @@ access runs with no exit and no walk.
   half, TTBR1 the upper; the non-canonical gap is never mapped), plus a compat (32-bit) class. A space shadows only
   what the software walker granted at its privilege. `tables::select` chooses the class and its ASID together.
   A class change switches roots and keeps shadows. The two ISBs protect the root change and `eret` synchronizes
-  the final TCR write. Table pages come from a bounded per-vCPU pool outside the vCPU's 2 MiB window.
+  the final TCR write. Table pages come from a bounded per-vCPU pool outside the vCPU's 2 MiB window. VM-wide
+  identical regions (resident text, guest RAM alias, unified code store, global tables, template pool, and firmware
+  ROM) are mapped as Arm global (`nG = 0`, `crates/host/src/memory.rs`) so they remain warm in the Arm TLB across
+  guest ASID switches, while per-vCPU private mappings stay non-global (`nG = 1`).
 - **The abort path.** A guest data access with no shadow aborts from EL0 into the resident (`abort_fast`, backed by
   `Space::install_returning`), which handles plain shadow misses directly from the EL1 gate frame without saving or
   restoring the 800-byte `State`, walking the guest tables for that page, applying the x86 rights (present, U/S, R/W,
@@ -41,7 +44,9 @@ access runs with no exit and no walk.
   128 Ki entries, tagged by epoch and PCID slot) so `drop_writable` removes exactly the shadows of one frame in both
   spaces; when the map could not record one ("lossy") the vCPU resets all its shadows instead. A JIT that writes then
   runs the same page was dominated by those full resets before this existed.
-- **Invalidation.** INVLPG and #PF drop the page's shadows in both spaces and the 2 MiB region's large-page shadows
+- **Invalidation.** `INVLPG` unmaps only the single 4 KiB leaf entry in both spaces when the enclosing 2 MiB leaf table
+  holds no large-page shadows (`tables::unmap_invlpg`), falling back to dropping the 2 MiB region only when large-page
+  shadows are present; `#PF` drops the page's shadows in both spaces and any overlapping 2 MiB large-page shadows
   (`execution::page_faulted`, `cache::invlpg`); a CR3 load keeps the kernel's global ones (the supervisor upper half, the
   "kept half") while non-global slot state (data shadows in `SLOT_ROOTS`, saved per-slot code TLB, and slot-scoped
   `page_record` entries) is retained either by `CR4.PCIDE` NOFLUSH loads or, when `CR4.PCIDE = 0`, by top-down guest
@@ -66,7 +71,7 @@ access runs with no exit and no walk.
 
 ## Extended state transfers
 
-`execution/xsave.rs` walks and checks the entire store range before `XSAVE` or `XSAVEC` writes any part
+`execution/xsave.rs` walks and checks the entire store range before `XSAVE`, `XSAVEOPT`, or `XSAVEC` writes any part
 of the image. It stages the upper YMM halves only when requested. The checked stores share the walk's
 split-lock hold. `XRSTOR` reads and validates the header first. It reuses that translation if the image fits
 in the same guest RAM page and no uncached access or fence is active. Otherwise it walks the selected
@@ -108,13 +113,19 @@ in the history; what follows is the code).
   bit (never stored), bits 62:40 reserved, bits 11:0 the PCID (abi `cr3_write`, `cr4_write_ok`). INVPCID types 0-3
   follow the SDM pseudocode order (type 0 does INVLPG's work, 1 and 3 a CR3 load's flush, 2 the global flush). INVPCID in
   the boot-time interpreter (protected mode) is a typed stop: Linux issues it only in 64-bit mode.
-- **Shadow slots** (stage 2; `Space::switch` in `crates/abi/src/shadow.rs`, `execution::tlb_load`). K slots per vCPU
-  (`debug.pcid.slots`, default 8; 1 is the pre-PCID layout), each with a fixed sub-pool of the shadow pool and its own
-  roots; the kept half is shared by every slot. A load with bit 63 and a slot holding the PCID keeps its tables; else
-  the PCID's slot starts empty (or a free or least-recently-used one). **One-ASID form:** every switch invalidates the
-  vCPU's three ASIDs after its stores, so the Arm TLB never holds a waiting slot and a waiting slot is walked by
-  nothing; dropping one is forgetting its record. Distinct ASIDs per slot would save only hardware re-walks and are not
-  built.
+- **Shadow slots and adaptive ASID retention** (stage 2; `Space::switch` in `crates/abi/src/shadow.rs`,
+  `crates/runtime/src/tables.rs`, `execution::tlb_load`). K slots per vCPU (`debug.pcid.slots`, default 8; 1 is the
+  pre-PCID layout), each with a fixed sub-pool of the shadow pool and its own roots; the kept half is shared by every
+  slot. A load with bit 63 and a slot holding the PCID keeps its tables; else the PCID's slot starts empty (or a free
+  or least-recently-used one).
+  - **Adaptive shared/per-slot ASIDs** (default on for `vcpus <= 10` using 8-bit ASIDs, 25 tags/vCPU in `1..=250`;
+    also on for `11..=64` vCPUs using 16-bit ASIDs with `TCR_EL1.AS = 1`, `1..=1601`, when the host vCPU exposes
+    `ID_AA64MMFR0_EL1.ASIDBits == 2`): each slot owns dedicated private roots (`BANK_START`) and its own
+    supervisor/user/compat ASID triple, alongside one shared triple per vCPU. Under steady slot reuse (kept or
+    validated-restored slots), switches stay on per-slot ASIDs without flushing the Arm TLB; under sustained cold
+    churn, the vCPU adapts back to the shared-ASID path to avoid tag-thrash regressions.
+  - **Classic 3-ASID fallback** (`11..=64` vCPUs on 8-bit-ASID hosts): every switch invalidates the vCPU's three
+    ASIDs (`2v + 2`, `2v + 3`, `COMPAT_ASID + v`) after its stores, so waiting slots hold no Arm TLB entries.
 - **Every invalidation of a waiting slot drops it whole:** INVPCID 0/1 naming it and 3, every full reset, a writable
   shadow of a frame turned code found in it (the writable map's entries carry slot and epoch; a peer's `DROPS` the
   same), and an INVLPG or #PF of a 2 MiB region where a slot may hold a global translation outside the kept half (a
@@ -125,8 +136,10 @@ in the history; what follows is the code).
   frame numbers, disjoint by privilege class) is saved with the outgoing slot (13 or 49 pages after its root save page)
   and restored with a kept one,
   under three tags: the vCPU's full writer epoch, the slot's writer epoch and `Control::ctlb_gen` (moved by every
-  `cache::reset` and `ctlb_clear_all`). Each restored entry is re-admitted as a record is: its frame's code generation
-  unchanged and the frame still marked by this vCPU, so a kill while the slot waited leaves it out. Entries filled
+  `cache::reset` and `ctlb_clear_all`). When no page generations have bumped globally since the slot was saved,
+  `ctlb_restore` skips the per-entry `PAGE_GENS` / `CODE_PAGES` checks; otherwise each restored entry is re-admitted as
+  a record is: its frame's code generation unchanged and the frame still marked by this vCPU, so a kill while the slot
+  waited leaves it out. Entries filled
   through a global leaf mark the slot's global filter and `Control::ctlb_globals`. On save, a nonempty
   global filter is merged into the outgoing slot. Taking and clearing each live entry in one pass saves a
   slot listed twice only once. The normal TLB clear handles skipped saves and lists still too large after
