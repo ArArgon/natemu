@@ -4955,6 +4955,67 @@ pub fn place_step(
         Some(&*at)
     }
 }
+/// Places a resident-compiled 1-instruction EL1 Tier-0 block into the single-step slot (`area::SLOT`),
+/// matching [`place_step`]'s contract (never marks source pages, never linked, no hot/cold split).
+#[allow(clippy::too_many_arguments)]
+pub fn place_step_tier0(
+    rip: u64,
+    code_bytes: &[u8],
+    sites_slice: &[Site],
+    links_slice: &[LinkPoint],
+    dispatch_exit: u32,
+    guest_bytes: u32,
+    context: u64,
+    source_gpa: [u64; 2],
+) -> Option<&'static Block> {
+    let sites = core::mem::size_of_val(sites_slice);
+    if size_of::<Block>() + sites > area::STEP_RECORD_BYTES
+        || code_bytes.len() > SLOT_BYTES
+        || links_slice.len() > MAX_LINK_POINTS
+        || guest_bytes == 0
+        || guest_bytes > 15
+    {
+        return None;
+    }
+    let mut links = [LinkPoint::NONE; MAX_LINK_POINTS];
+    links[..links_slice.len()].copy_from_slice(links_slice);
+    let record = Block {
+        spec: 0,
+        span_lo: 0,
+        region_stops: 0,
+        stamp: 0,
+        adopters: 0,
+        _pad_adopters: 0,
+        rip,
+        context,
+        source_gpa,
+        code: SLOT as u32,
+        code_size: code_bytes.len() as u32,
+        sites_count: sites_slice.len() as u32,
+        guest_bytes,
+        owner: vcpu() as u32,
+        flags: STEP,
+        dispatch_exit,
+        rep_exits: 0,
+        links,
+        shared: 0,
+        hot: 0,
+        hot_size: 0,
+        hot_body: 0,
+        patch: [0; MAX_LINK_POINTS],
+        state: area::BLOCK_READY,
+        page_generations: [0; 2],
+    };
+    unsafe {
+        let at = lookup_area::<Block>(area::STEP_RECORD);
+        at.write(record);
+        copy_record(at.add(1).cast(), sites_slice.as_ptr().cast(), sites);
+        copy_record(SLOT_WRITE_VA as *mut u8, code_bytes.as_ptr(), code_bytes.len());
+        relocate_head(SLOT as u64, u64::from(dispatch_exit), DISPATCH_MISS as u64);
+        synchronize_code(SLOT_WRITE_VA, exec_code_va() + SLOT as u64, code_bytes.len());
+        Some(&*at)
+    }
+}
 
 /// Regions: `bytes` of the head written at head offset `offset` become visible to instruction fetch at every region's
 /// alias of the head: a dispatcher slot or a probe runs at the alias of whichever region's block branched to it, and

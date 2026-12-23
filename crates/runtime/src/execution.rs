@@ -456,7 +456,8 @@ unsafe fn find_from(
             } else {
                 s.shadow_steps += 1;
             }
-            match unsafe { step_here(s) } {
+            let cache_sys = !traced && s.debug & debug::TRAP == 0;
+            match unsafe { step_here(s, cache_sys) } {
                 Some(block) => return Some((block, 0)),
                 None => continue,
             }
@@ -564,7 +565,7 @@ unsafe fn find_from(
                         if lost_epoch(&mut full_retries) {
                             continue;
                         }
-                        match unsafe { step_here(s) } {
+                        match unsafe { step_here(s, false) } {
                             Some(block) => return Some((block, 0)),
                             None => {
                                 full_retries = 0;
@@ -577,7 +578,7 @@ unsafe fn find_from(
                         if handle_store_full(s, &mut full_retries, 1) {
                             continue;
                         }
-                        match unsafe { step_here(s) } {
+                        match unsafe { step_here(s, false) } {
                             Some(block) => return Some((block, 0)),
                             None => {
                                 full_retries = 0;
@@ -651,7 +652,7 @@ unsafe fn find_from(
                                 if handle_store_full(s, &mut full_retries, 1) {
                                     continue;
                                 }
-                                match unsafe { step_here(s) } {
+                                match unsafe { step_here(s, false) } {
                                     Some(block) => return Some((block, 0)),
                                     None => {
                                         full_retries = 0;
@@ -699,7 +700,7 @@ unsafe fn find_from(
                                     if handle_store_full(s, &mut full_retries, 2) {
                                         continue;
                                     }
-                                    match unsafe { step_here(s) } {
+                                    match unsafe { step_here(s, false) } {
                                         Some(block) => return Some((block, 0)),
                                         None => {
                                             full_retries = 0;
@@ -760,7 +761,7 @@ unsafe fn find_from(
         if (step_for_shadow && first_test_fires(block))
             || (region_needs_step(s) && code_flags & cache::REGION != 0)
         {
-            match unsafe { step_here(s) } {
+            match unsafe { step_here(s, true) } {
                 Some(block) => return Some((block, 0)),
                 None => continue,
             }
@@ -770,7 +771,7 @@ unsafe fn find_from(
         // runs alone, in the step slot (debugging speed, by design). This vCPU's own are cut at its own already.
         if block.owner != s.vcpu as u32 && debug_refuses(s, s.cpu.rip, block, false) {
             cache::control().unified.refusals_debug += 1;
-            match unsafe { step_here(s) } {
+            match unsafe { step_here(s, false) } {
                 Some(block) => return Some((block, 0)),
                 None => continue,
             }
@@ -1086,7 +1087,7 @@ fn entered_shared(s: &mut State, t_id: u32, missed: u64) -> bool {
 unsafe fn executed(s: &mut State, i: System) -> Option<&'static Block> {
     system(s, i);
     if s.plain_step != 0 {
-        unsafe { step_here(s) }
+        unsafe { step_here(s, false) }
     } else {
         None
     }
@@ -1113,10 +1114,146 @@ fn kept_system(s: &mut State, walks: &mut WalkCache) -> Option<System> {
     Some(cache::system_of(b)).filter(|i| i.kind != system::NOP_RUN)
 }
 
+/// Compiles one 64-bit guest RAM instruction via EL1 Tier-0 directly into the single-step slot (`area::SLOT`)
+/// without marking any source page, avoiding a host `REQUEST_STEP` VM-exit on covered instructions.
+#[inline(never)]
+unsafe fn try_tier0_step(s: &mut State, walks: &mut WalkCache) -> Option<&'static Block> {
+    if cache::control().tier0 == 0 {
+        return None;
+    }
+    let rip = s.cpu.rip;
+    let context = s.cpu.code_context();
+    if rip == s.stop_at
+        || s.plain_step != 0
+        || s.mid_string != 0
+        || cache::bits32(context)
+        || s.cpu.code_mode() != Some(CodeMode::Bits64)
+        || s.cpu.alignment_check()
+        || s.cpu.cr0 & (1 << 30) != 0
+        || s.cpu.dr[5] & DR7_ENABLES != 0
+        || cache::control().uncached_count | cache::control().uncached_fence != 0
+        || (cache::control().pic_test | cache::control().stop_test | cache::control().store_test) != 0
+    {
+        return None;
+    }
+    let (gpa0, _) = walks.get_first(s, rip, natemu_abi::page_study::PLACE).ok()?;
+    if !mmio::ram(gpa0) {
+        return None;
+    }
+    let ram_page = guest_ram().range(gpa0, 4096)?;
+    let (ep0, inv0) = (cache::control().epoch, cache::control().invlpg_serial);
+    split_wait(s, &[gpa0]);
+    if (cache::control().epoch, cache::control().invlpg_serial) != (ep0, inv0) {
+        *walks = WalkCache::new();
+        return None;
+    }
+    let sg0 = cache::split_gen(gpa0);
+    if sg0 & 1 != 0 {
+        *walks = WalkCache::new();
+        return None;
+    }
+    let page_off = (rip & 4095) as usize;
+    let avail = (4096 - page_off).min(15);
+    let mut bytes = [0u8; 15];
+    unsafe {
+        core::ptr::copy_nonoverlapping(ram_page.add(page_off), bytes.as_mut_ptr(), avail);
+        asm!("dmb ish", options(nostack));
+    }
+    if cache::split_gen(gpa0) != sg0 {
+        *walks = WalkCache::new();
+        return None;
+    }
+    let cfg = natemu_abi::tier0::EmitConfig {
+        sse_enabled: s.cpu.cr0 & (CR0_EM | CR0_TS) == 0 && s.cpu.cr4 & CR4_OSFXSR != 0,
+        push_run_ok: false,
+        pic: false,
+        max_insns: 1,
+        ..natemu_abi::tier0::EmitConfig::default()
+    };
+    let scratch = unsafe { &mut *(STAGING_VA as *mut Tier0Scratch) };
+    let header = natemu_abi::tier0::decode_block_into(rip, &bytes[..avail], &cfg, &mut scratch.insns).ok()?;
+    if header.count != 1 || header.guest_bytes == 0 || header.guest_bytes > 15 {
+        return None;
+    }
+    let end = rip.saturating_add(u64::from(header.guest_bytes));
+    if (rip <= s.stop_at && s.stop_at < end)
+        || cache::control()
+            .reuse_fences
+            .iter()
+            .any(|&[start, stop]| start < end && rip < stop)
+    {
+        return None;
+    }
+    // SAFETY: `decode_block_into` initialized `scratch.insns[..1]`.
+    let decoded = unsafe {
+        core::slice::from_raw_parts(scratch.insns.as_ptr().cast::<natemu_abi::tier0::DecodedInsn>(), 1)
+    };
+    natemu_abi::tier0::liveness::analyze_decoded_into(decoded, &mut scratch.live[..1]);
+    // SAFETY: `analyze_decoded_into` initialized `scratch.live[..1]`.
+    let live_slice = unsafe {
+        core::slice::from_raw_parts(
+            scratch.live.as_ptr().cast::<natemu_abi::tier0::liveness::FlagInfo>(),
+            1,
+        )
+    };
+    let emitted = natemu_abi::tier0::emit::emit_block_parts(
+        &header,
+        decoded,
+        live_slice,
+        &cfg,
+        &mut scratch.code_buf,
+        &mut scratch.sites_buf,
+        &mut scratch.links_buf,
+        &mut scratch.relocs_buf,
+    )
+    .ok()?;
+    cache::place_step_tier0(
+        rip,
+        &scratch.code_buf[..emitted.code_len as usize],
+        &scratch.sites_buf[..emitted.sites_len],
+        &scratch.links_buf[..emitted.links_len],
+        emitted.dispatch_exit,
+        emitted.guest_bytes,
+        context,
+        [gpa0, u64::MAX],
+    )
+}
+
+/// Whether a `Reply::System` returned by `REQUEST_STEP` is safe to place in shared L2 without
+/// shadowing instructions that `REQUEST_TRANSLATE` compiles inline (because `REQUEST_STEP` forces
+/// `compiler.cpl0 = false` and `compiler.tsc = false` on the host).
+fn step_system_cacheable(i: &System, cpu: &Cpu) -> bool {
+    if matches!(i.kind, system::SET_CPL | system::EVENT_HOOK | system::NOP_RUN) {
+        return false;
+    }
+    if cpu.code_mode() == Some(CodeMode::Bits64) {
+        if cpu.cpl == 0 {
+            if matches!(
+                i.kind,
+                system::CLI
+                    | system::STI
+                    | system::SWAPGS
+                    | system::RDTSC
+                    | system::RDTSCP
+                    | system::VERW
+            ) || (i.kind == system::MOV_FROM_CR && matches!(i.cr, 2 | 8))
+                || (i.kind == system::MOV_TO_CR && i.cr == 8)
+            {
+                return false;
+            }
+        } else if cpu.cpl == 3 && cpu.cr4 & CR4_TSD == 0 && i.kind == system::RDTSC {
+            return false;
+        }
+    }
+    true
+}
+
 /// The instruction at `s.cpu.rip` alone, placed in the step slot (X2: after a shadow-setting instruction with an event
 /// pending, or a BT* form under alignment checking, `State::plain_step`, which this request consumes); `None` when it was
 /// a system instruction (executed) or its fetch faulted (delivered): the caller looks at the next boundary.
-unsafe fn step_here(s: &mut State) -> Option<&'static Block> {
+/// When `allow_cache_system` is true, an eligible host-decoded `Reply::System` is placed in L2 (at most one attempt so
+/// forward progress is guaranteed under SMP write contention) so subsequent steps hit [`kept_system`] without a VM-exit.
+unsafe fn step_here(s: &mut State, mut allow_cache_system: bool) -> Option<&'static Block> {
     let mut walks = WalkCache::new();
     // A system instruction whose decode is kept runs from it (K2): nothing to compile.
     if let Some(i) = kept_system(s, &mut walks) {
@@ -1125,12 +1262,20 @@ unsafe fn step_here(s: &mut State) -> Option<&'static Block> {
             return None;
         }
     }
+    if let Some(placed) = unsafe { try_tier0_step(s, &mut walks) } {
+        return Some(placed);
+    }
     loop {
-        let reply = unsafe { request_with_walks(s, REQUEST_STEP, &mut walks) };
+        let cache_sys = allow_cache_system
+            && s.plain_step == 0
+            && s.cpu.rip != s.stop_at
+            && cache::control().pages == natemu_abi::execution::cache::PAGES_ON
+            && cache::control().uncached_count == 0;
+        let context = s.cpu.code_context();
+        let (reply, missed) = unsafe { request_step_with_walks(s, &mut walks, cache_sys) };
         s.plain_step = 0;
         return match reply {
             Reply::Block(h) => {
-                let context = s.cpu.code_context();
                 let placed = cache::place_step(
                     &h,
                     STAGING_VA as *const u8,
@@ -1143,6 +1288,50 @@ unsafe fn step_here(s: &mut State) -> Option<&'static Block> {
                 Some(placed.unwrap_or_else(|| halt(s, stop::BAD_REPLY)))
             }
             Reply::System(instruction) => {
+                if cache_sys
+                    && s.source_gpa[0] != u64::MAX
+                    && step_system_cacheable(&instruction, &s.cpu)
+                {
+                    if s.generation != missed {
+                        allow_cache_system = false;
+                        walks = WalkCache::new();
+                        continue;
+                    }
+                    let bytes = if s.source_gpa[1] == u64::MAX {
+                        instruction.length
+                    } else {
+                        instruction.length.max(4097 - (s.cpu.rip & 4095) as u32)
+                    };
+                    let p = crate::perf::enter(crate::perf::PLACE);
+                    let placed_epoch = s.generation;
+                    let outcome = cache::place_system(
+                        s.cpu.rip,
+                        context,
+                        s.source_gpa,
+                        cache::control().fetch_gen,
+                        walked(s),
+                        bytes,
+                        &instruction,
+                        placed_epoch,
+                        missed,
+                        &mut || {
+                            take_invalidations(s);
+                            s.generation
+                        },
+                    );
+                    crate::perf::leave(p);
+                    match outcome {
+                        cache::PlaceOutcome::Stale | cache::PlaceOutcome::Flushed => {
+                            allow_cache_system = false;
+                            walks = WalkCache::new();
+                            continue;
+                        }
+                        cache::PlaceOutcome::Full => {
+                            cache::control().reset_cause = 0;
+                        }
+                        cache::PlaceOutcome::Ready(_) | cache::PlaceOutcome::TooBig => {}
+                    }
+                }
                 system(s, instruction);
                 // A BT* form found aligned (X2) runs at once, compiled plain: no boundary lies between its check and it.
                 if s.plain_step != 0 {
@@ -1364,8 +1553,12 @@ const FRAME_SYS_STEP1_KINDS: u128 = (1u128 << system::RDTSC)
     | (1u128 << system::XRSTOR)
     | (1u128 << system::UD);
 
-const FRAME_SYS_UNCOND_KINDS: u128 =
-    FRAME_SYS_STEP1_KINDS | (1u128 << system::LDMXCSR) | (1u128 << system::VLDMXCSR);
+const FRAME_SYS_UNCOND_KINDS: u128 = FRAME_SYS_STEP1_KINDS
+    | (1u128 << system::LDMXCSR)
+    | (1u128 << system::VLDMXCSR)
+    | (1u128 << system::RDMSR)
+    | (1u128 << system::WRMSR)
+    | (1u128 << system::INVLPG);
 
 const _: () = assert!(
     system::RDTSC < 128
@@ -1382,6 +1575,9 @@ const _: () = assert!(
         && system::UD < 128
         && system::LDMXCSR < 128
         && system::VLDMXCSR < 128
+        && system::RDMSR < 128
+        && system::WRMSR < 128
+        && system::INVLPG < 128
 );
 
 #[inline(always)]
@@ -1397,6 +1593,7 @@ fn frame_sys_kind(i: &System) -> bool {
         system::MOV_FROM_CR => matches!(i.cr, 0 | 2 | 3 | 4 | 8),
         system::MOV_TO_CR => i.cr == 8,
         system::MOV_FROM_SREG => i.memory == 0 && i.cr <= SREG_GS as u32,
+        system::CLFLUSH => i.memory != 0,
         _ => false,
     }
 }
@@ -1682,6 +1879,205 @@ unsafe fn try_frame_ldmxcsr(frame_ptr: *mut NativeFrame, s: &mut State, rip: u64
     }
     unsafe { apply_mxcsr_in_frame(frame_ptr, s, val) };
     true
+}
+/// In-frame execution of hot CPL-0 `RDMSR` without banking.
+#[inline(never)]
+unsafe fn try_frame_rdmsr(frame_ptr: *mut NativeFrame, s: &State) -> bool {
+    if s.cpu.cpl != 0 {
+        return false;
+    }
+    let index = unsafe { (*frame_ptr).x[SRA[1] as usize] as u32 };
+    let v = match index {
+        0x802 | 0x808 | 0x810..=0x817 => match lapic::rdmsr(s, index) {
+            Ok(v) => v,
+            Err(_) => return false,
+        },
+        cpu::MSR_FS_BASE => s.cpu.seg[SREG_FS].base,
+        cpu::MSR_GS_BASE => frame_segment_base(&s.cpu, SREG_GS),
+        cpu::MSR_KERNEL_GS_BASE => unsafe {
+            (FRAME_VA as *const u64)
+                .byte_add(frame::KERNEL_GS_BASE as usize)
+                .read_volatile()
+        },
+        cpu::MSR_TSC => tsc(),
+        cpu::MSR_HV_VP_INDEX | cpu::MSR_HV_TIME_REF_COUNT | cpu::MSR_HV_TPR
+            if host_cpu().hyperv_enabled() =>
+        {
+            match hv::rdmsr(s, index) {
+                Ok(v) => v,
+                Err(_) => return false,
+            }
+        }
+        _ => return false,
+    };
+    unsafe {
+        (*frame_ptr).x[SRA[0] as usize] = v & 0xffff_ffff;
+        (*frame_ptr).x[SRA[2] as usize] = v >> 32;
+    }
+    true
+}
+/// In-frame execution of hot CPL-0 `WRMSR` without banking.
+#[inline(never)]
+unsafe fn try_frame_wrmsr(
+    frame_ptr: *mut NativeFrame,
+    s: &mut State,
+    cr8_old_tpr: &mut Option<u64>,
+    force_fallback: &mut bool,
+) -> bool {
+    if s.cpu.cpl != 0 {
+        return false;
+    }
+    let (index, lo, hi) = unsafe {
+        (
+            (*frame_ptr).x[SRA[1] as usize] as u32,
+            (*frame_ptr).x[SRA[0] as usize],
+            (*frame_ptr).x[SRA[2] as usize],
+        )
+    };
+    let v = (hi << 32) | (lo & 0xffff_ffff);
+    let prev_invalidations = s.invalidations;
+    match index {
+        0x80b if !lapic::eoi_is_level(s) => {
+            if lapic::wrmsr(s, 0x80b, v).is_err() {
+                return false;
+            }
+            post_pending(s, true);
+            if !events::none(s) {
+                *force_fallback = true;
+            }
+        }
+        cpu::MSR_HV_EOI if host_cpu().hyperv_enabled() && !lapic::eoi_is_level(s) => {
+            if hv::wrmsr(s, index, v).is_err() {
+                return false;
+            }
+            post_pending(s, true);
+            if !events::none(s) {
+                *force_fallback = true;
+            }
+        }
+        0x808 => {
+            let old = s.cpu.cr8;
+            if lapic::wrmsr(s, 0x808, v).is_err() {
+                return false;
+            }
+            unsafe {
+                (FRAME_VA as *mut u8)
+                    .add(frame::CR8 as usize)
+                    .write_volatile(s.cpu.cr8 as u8)
+            };
+            *cr8_old_tpr = Some(old);
+        }
+        cpu::MSR_HV_TPR if host_cpu().hyperv_enabled() => {
+            let old = s.cpu.cr8;
+            if hv::wrmsr(s, index, v).is_err() {
+                return false;
+            }
+            unsafe {
+                (FRAME_VA as *mut u8)
+                    .add(frame::CR8 as usize)
+                    .write_volatile(s.cpu.cr8 as u8)
+            };
+            *cr8_old_tpr = Some(old);
+        }
+        0x830 | 0x838 => {
+            if lapic::wrmsr(s, index, v).is_err() {
+                return false;
+            }
+            post_pending(s, true);
+            if !events::none(s) || lapic::due() || io_pending(s) {
+                *force_fallback = true;
+            }
+        }
+        cpu::MSR_HV_ICR | cpu::MSR_HV_STIMER0_CONFIG..=cpu::MSR_HV_STIMER3_COUNT
+            if host_cpu().hyperv_enabled() =>
+        {
+            if hv::wrmsr(s, index, v).is_err() {
+                return false;
+            }
+            post_pending(s, true);
+            if !events::none(s)
+                || lapic::due()
+                || io_pending(s)
+                || s.invalidations != prev_invalidations
+            {
+                *force_fallback = true;
+            }
+        }
+        cpu::MSR_FS_BASE => {
+            if !paging::canonical(v) {
+                return false;
+            }
+            s.cpu.seg[SREG_FS].base = v;
+            unsafe {
+                (FRAME_VA as *mut u64)
+                    .byte_add(frame::FS_BASE as usize)
+                    .write_volatile(v)
+            };
+        }
+        cpu::MSR_GS_BASE => {
+            if !paging::canonical(v) {
+                return false;
+            }
+            s.cpu.seg[SREG_GS].base = v;
+            unsafe {
+                (FRAME_VA as *mut u64)
+                    .byte_add(frame::GS_BASE as usize)
+                    .write_volatile(v)
+            };
+        }
+        cpu::MSR_KERNEL_GS_BASE => {
+            if !paging::canonical(v) {
+                return false;
+            }
+            msr_set(const { cpu::msr(cpu::MSR_KERNEL_GS_BASE).unwrap() }, v);
+            unsafe {
+                (FRAME_VA as *mut u64)
+                    .byte_add(frame::KERNEL_GS_BASE as usize)
+                    .write_volatile(v)
+            };
+        }
+        _ => return false,
+    }
+    true
+}
+/// In-frame execution of 64-bit CPL-0 `INVLPG` without banking (drops segment overrides, matching `segments::offset`).
+#[inline(never)]
+unsafe fn try_frame_invlpg(frame_ptr: *mut NativeFrame, s: &mut State, rip: u64, i: &System) -> bool {
+    if s.cpu.cpl != 0 || i.memory == 0 || i.prefixes & system::ADDRESS16 != 0 {
+        return false;
+    }
+    let reg_val = |r: u32| unsafe { (*frame_ptr).x[SRA[r as usize] as usize] };
+    let base = match i.base {
+        system::RIP => rip.wrapping_add(u64::from(i.length)),
+        system::NO_REG => 0,
+        r if r < 16 => reg_val(r),
+        _ => return false,
+    };
+    let index = match i.index {
+        system::NO_REG => 0,
+        r if r < 16 && i.scale < 4 => reg_val(r).wrapping_shl(i.scale),
+        _ => return false,
+    };
+    let mut ea = base.wrapping_add(index).wrapping_add(i.disp as u64);
+    if i.prefixes & system::ADDRESS32 != 0 {
+        ea = ea as u32 as u64;
+    }
+    invlpg(s, ea);
+    true
+}
+/// In-frame execution of 64-bit `CLFLUSH m8` without banking when the target page is already shadowed readable.
+#[inline(never)]
+unsafe fn try_frame_clflush(frame_ptr: *mut NativeFrame, s: &State, rip: u64, i: &System) -> bool {
+    if i.memory == 0 || i.prefixes & system::ADDRESS16 != 0 {
+        return false;
+    }
+    let Some(va) = (unsafe { frame_ea(frame_ptr, s, rip, i) }) else {
+        return false;
+    };
+    if segments::outside(&s.cpu, va, 1) {
+        return false;
+    }
+    tables::descriptor(s.cpu.cpl, va) & shadow::PAGE != 0
 }
 #[inline(never)]
 unsafe fn try_frame_sys(
@@ -1989,6 +2385,30 @@ unsafe fn try_frame_sys(
                     || cache::pending_or_barrier(s.vcpus as usize)
                 {
                     force_fallback = true;
+                }
+            }
+            system::RDMSR => {
+                if compat || !unsafe { try_frame_rdmsr(frame_ptr, s) } {
+                    return decline;
+                }
+            }
+            system::WRMSR => {
+                if compat || !unsafe { try_frame_wrmsr(frame_ptr, s, &mut cr8_old_tpr, &mut force_fallback) } {
+                    return decline;
+                }
+            }
+            system::INVLPG => {
+                let prev_invalidations = s.invalidations;
+                if compat || !unsafe { try_frame_invlpg(frame_ptr, s, rip, &i) } {
+                    return decline;
+                }
+                if s.invalidations != prev_invalidations {
+                    force_fallback = true;
+                }
+            }
+            system::CLFLUSH => {
+                if compat || !unsafe { try_frame_clflush(frame_ptr, s, rip, &i) } {
+                    return decline;
                 }
             }
             system::NOP_RUN => {}
@@ -3409,9 +3829,19 @@ enum Reply {
 unsafe fn request_with_walks(s: &mut State, kind: u64, walks: &mut WalkCache) -> Reply {
     let block = matches!(kind, REQUEST_TRANSLATE | REQUEST_CHECK_TRANSLATE);
     loop {
-        let sg = [apply_first(s, block, walks), 0];
-        if let Some(reply) = unsafe { try_ask_with_walks(s, kind, walks, sg) } {
+        let sg = [apply_first_opts(s, block, block, walks), 0];
+        if let Some(reply) = unsafe { try_ask_opts(s, kind, block, walks, sg) } {
             return reply;
+        }
+        *walks = WalkCache::new();
+    }
+}
+unsafe fn request_step_with_walks(s: &mut State, walks: &mut WalkCache, mark_pages: bool) -> (Reply, u64) {
+    loop {
+        let missed = s.generation;
+        let sg = [apply_first_opts(s, false, mark_pages, walks), 0];
+        if let Some(reply) = unsafe { try_ask_opts(s, REQUEST_STEP, mark_pages, walks, sg) } {
+            return (reply, missed);
         }
         *walks = WalkCache::new();
     }
@@ -3436,6 +3866,9 @@ fn sample_fetch_gen(s: &mut State, gpa: u64, is_second: bool) -> u32 {
     g
 }
 fn apply_first(s: &mut State, block: bool, walks: &mut WalkCache) -> u64 {
+    apply_first_opts(s, block, block, walks)
+}
+fn apply_first_opts(s: &mut State, block: bool, mark_pages: bool, walks: &mut WalkCache) -> u64 {
     (s.fetch, s.fetch_fault) = ([u64::MAX; 2], [fetch::NONE; 3]);
     {
         let c = cache::control();
@@ -3449,7 +3882,7 @@ fn apply_first(s: &mut State, block: bool, walks: &mut WalkCache) -> u64 {
             Ok((gpa, flags)) => {
                 cache::control().fetched |= u64::from(flags);
                 s.fetch[0] = gpa;
-                if block {
+                if mark_pages {
                     cache::control().fetch_gen[0] = sample_fetch_gen(s, gpa, false);
                     mark(s, gpa);
                 }
@@ -3465,13 +3898,16 @@ fn apply_first(s: &mut State, block: bool, walks: &mut WalkCache) -> u64 {
     sg0
 }
 fn apply_second(s: &mut State, va: u64, block: bool, walks: &mut WalkCache) -> u64 {
+    apply_second_opts(s, va, block, block, walks)
+}
+fn apply_second_opts(s: &mut State, va: u64, block: bool, mark_pages: bool, walks: &mut WalkCache) -> u64 {
     let mut sg1 = 0;
     let p = crate::perf::enter(crate::perf::FETCH);
     match walks.get_second(s, va, natemu_abi::page_study::PLACE) {
         Ok((gpa, flags)) => {
             cache::control().fetched |= u64::from(flags) << 8;
             s.fetch[1] = gpa;
-            if block {
+            if mark_pages {
                 cache::control().fetch_gen[1] = sample_fetch_gen(s, gpa, true);
                 mark(s, gpa);
             }
@@ -3491,6 +3927,16 @@ fn apply_second(s: &mut State, va: u64, block: bool, walks: &mut WalkCache) -> u
 unsafe fn try_ask_with_walks(
     s: &mut State,
     kind: u64,
+    walks: &mut WalkCache,
+    sg: [u64; 2],
+) -> Option<Reply> {
+    let block = matches!(kind, REQUEST_TRANSLATE | REQUEST_CHECK_TRANSLATE);
+    unsafe { try_ask_opts(s, kind, block, walks, sg) }
+}
+unsafe fn try_ask_opts(
+    s: &mut State,
+    kind: u64,
+    mark_pages: bool,
     walks: &mut WalkCache,
     mut sg: [u64; 2],
 ) -> Option<Reply> {
@@ -3537,7 +3983,7 @@ unsafe fn try_ask_with_walks(
         if s.cpu.code_mode() != Some(CodeMode::Bits64) && page == 0xffff_f000 {
             s.fetch_fault = fetch::encode(Fault::Noncanonical);
         } else {
-            sg[1] = apply_second(s, page.wrapping_add(4096), block, walks);
+            sg[1] = apply_second_opts(s, page.wrapping_add(4096), block, mark_pages, walks);
         }
     }
     if matches!(s.reply, REPLY_ADMITTED | REPLY_SYSTEM) {
@@ -5925,7 +6371,7 @@ unsafe fn try_step_region_entry_shadow(
     taken(&mut s);
     s.stops_entry += 1;
     take_invalidations(&mut s);
-    match unsafe { step_here(&mut s) } {
+    match unsafe { step_here(&mut s, true) } {
         Some(_) => unsafe {
             try_enter(&mut s, None);
             dispatch(&mut s)
@@ -7702,7 +8148,15 @@ fn step(s: &mut State) -> ! {
         // A system instruction whose decode is kept runs from it (K2), as a decoded reply below does.
         let reply = match kept_system(s, &mut walks) {
             Some(i) => Reply::System(i),
-            None => unsafe { request_with_walks(s, REQUEST_STEP, &mut walks) },
+            None => {
+                if unsafe { try_tier0_step(s, &mut walks) }.is_some() {
+                    unsafe {
+                        try_enter(s, None);
+                        unreachable!()
+                    }
+                }
+                unsafe { request_with_walks(s, REQUEST_STEP, &mut walks) }
+            }
         };
         s.plain_step = 0;
         let h = match reply {

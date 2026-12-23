@@ -132,11 +132,12 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
   and code context, `sys_current` compares the appropriate TLB epoch, drain serial and generation directly.
   On a hit `sys_fast` reuses the admission checks for immutable decode properties. It still checks peer
   debug limits, identifies the source link in one scan and validates its relocated target and liveness.
-  Instruction boundaries and continuation lookup retain their own checks. Hot resident-only CPL 0 `RDMSR`
-  (x2APIC `0x802`/`0x808`/`0x810..=0x817`, `FS`/`GS`/`KERNEL_GS_BASE`, Hyper-V `VP_INDEX`/`TIME_REF_COUNT`/`TPR`),
+  Instruction boundaries and continuation lookup retain their own checks. Hot 64-bit CPL-0 `RDMSR`
+  (x2APIC `0x802`/`0x808`/`0x810..=0x817`, `FS`/`GS`/`KERNEL_GS_BASE`, `TSC`, Hyper-V `VP_INDEX`/`TIME_REF_COUNT`/`TPR`),
   `WRMSR` (edge-triggered x2APIC `0x80b` and Hyper-V EOI — level-triggered EOI declines to the full path because it
-  exits to the host — plus x2APIC `0x808`/`0x830`/`0x838`, `FS`/`GS`/`KERNEL_GS_BASE`, Hyper-V ICR/TPR/stimer), and
-  CPL 0 `INVLPG` also take `sys_fast` / `sys_commit`. Live `ECX` is re-checked on each visit, and the ordinary
+  exits to the host — plus x2APIC `0x808`/`0x830`/`0x838`, `FS`/`GS`/`KERNEL_GS_BASE`, Hyper-V ICR/TPR/stimer),
+  CPL-0 `INVLPG`, and shadowed `CLFLUSH` run in-frame via `try_frame_sys` (falling back to `sys_commit` / full path for
+  32-bit/compat mode, uncached/faulting cases, or other MSRs). Live `ECX` is re-checked on each visit, and the ordinary
   resident transaction still performs full architectural validation (e.g. APIC mode, lazy EOI sync, `#GP`). The
   `x3-cases` test changes ECX and then disables the APIC at a single RDMSR site.
 - **In-frame operations.** `sys_fast` also runs far JMP/CALL/RET, while non-linking in-frame helpers
@@ -144,9 +145,14 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
   `XSAVE`/`XSAVEOPT`/`XSAVEC`/`XRSTOR` over single-page Normal-WB guest RAM shadows, CPL-0 Hyper-V `ud2` hypercalls at
   offset 0 of the enabled hypercall page,
   64-bit `MOV_FROM_CR` for `CR0`/`2`/`3`/`4`/`8`, `MOV_TO_CR` for `CR8`, `RDFSBASE` through `WRGSBASE` in 64-bit mode,
-  64-bit `(V)LDMXCSR` over Normal-WB guest RAM shadows, and register `MOV_FROM_SREG` for `ES`..`GS` via `try_frame_sys`,
+  64-bit `(V)LDMXCSR` over Normal-WB guest RAM shadows, register `MOV_FROM_SREG` for `ES`..`GS`, hot 64-bit `RDMSR`/`WRMSR`/`INVLPG`, and shadowed 64-bit `CLFLUSH` via `try_frame_sys`,
   with `page_record::answer_or_walk`) and zero-count `REP` exits (`try_rep_exit_zero`, `RCX == 0`) resolve in-frame
   without raising `svc::LINK` moved traps.
+- **Single-step fast paths.** `step_here` and `step` try `try_tier0_step` (`place_step_tier0`, 1-instruction Tier-0 with
+  `push_run_ok = false`, no page marking, guarded against `split_wait` TLB shootdowns and `split_gen` movement) before
+  falling back to `REQUEST_STEP`. On normal boundary `step_here` calls, non-inlineable `Reply::System` decodes (excluding
+  `SET_CPL`/`EVENT_HOOK`/`NOP_RUN` and `REQUEST_STEP`-demoted inlineable 64-bit CPL-0/TSC instructions) are placed in L2
+  (at most one attempt per step) so repeated interrupt-shadow system instructions hit `kept_system` without a VM-exit.
   FS and user GS reads use the CPU bank. Kernel GS reads use the live frame because inline `SWAPGS` can
   change it. Base writes check canonicality before updating both copies. 64-bit `SYSCALL`/`SYSRET` update the live
   frame, `FRAME_VA` CPL-0 fields/secrets, `post_pending`, and re-resolve the target block under the post-transition
