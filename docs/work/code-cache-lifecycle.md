@@ -1,45 +1,73 @@
-# Code Cache Lifecycle Requirements (Draft)
+# Code store lifecycle requirements
 
-> **Status:** Early ideation (2026-12-17). Requirements only — not a design. To be revised before prototyping or architecture work.
+Draft, December 19, 2026. The design remains open, including whether to use generations.
 
-## Motivation
+## Goal
 
-natemu currently uses a flat, bump-allocated unified code store that reclaims space only via whole-store stop-the-world flushes, alongside per-block hot/cold splitting and host-side translation caches (`Answers`, `RegionAnswers`). On desktop and browser workloads this creates three recurring tensions:
+At the same memory budget, improve application relaunch time and responsiveness under sustained code churn.
+For example, a browser tab generating and rewriting code should leave the desktop, kernel and other applications
+able to keep using their frequently executed translations.
 
-- Short-lived / JIT code (V8, SpiderMonkey, startup init) churns through the same space as long-lived kernel, library, and application code.
-- Dead blocks (invalidated by SMC `PAGE_GENS` bumps, superseded by promotion, or unmapped by guest JITs) occupy code bytes and record/L2 slots until a full-store flush.
-- Total auxiliary memory (code store, metadata/records, L2 tables, host caches) can grow larger than guest RAM.
+Today, when the [unified code store](../design/translation.md#the-unified-code-store) fills, reclaiming code and
+record space discards the whole store. Even when the host has a cached answer, putting that code back into
+service costs time. Measure the effect on the guest, including the work after reclamation.
 
-## Requirements
+## Correctness and progress
 
-### 1. Lifetime and generational separation
-- **Discard ephemeral and JIT code early.** One-shot startup/init code, cold Tier-0 blocks, and high-churn guest JIT pages live in a young/nursery tier that reclaims cheaply and never pollutes long-lived space.
-- **Tenure immutable application, library, and kernel code.** Kernel text and shared user binaries/libraries (`libc`, `libxul`, `chrome`, etc.) graduate into a long-lived tier that survives nursery reclamation, delivering significantly fewer compilations on app relaunch without over-constraining tenured eviction under memory pressure.
-- **Eliminate whole-VM amnesia.** A single noisy workload (e.g., a browser tab compiling or GC'ing JS) must not force a global flush that discards the Linux kernel and every other running application.
+The [translation and execution decisions](../design/decisions.md#translation-and-execution) apply throughout.
 
-### 2. Spatial and iTLB locality
-- **Pack hot with hot, cold with cold.** Hot loops, promoted blocks, and regions live in a dense, contiguous working set so L1I, L2I, and iTLB stay tightly packed; cold blocks and rare fault/exit stubs live separately.
-- **Separate hot and cold naturally by generation.** Keeping cold code in the nursery and moving only hot/promoted code into a dense tenured zone should replace or reduce per-block hot/cold splitting overhead on cold blocks.
-- **Preserve cross-block locality and direct-branch reach.** Co-executed hot blocks stay close enough in the tenured zone to link with direct `±128 MiB` ARM64 branches rather than far-forwarding stubs.
+- **Preserve x86 behavior and isolation.** Keep admission, EL0 containment, memory ordering, code publication
+  and invalidation correct across all vCPUs, including guest writes and device DMA. Keep raw host and EL1
+  pointers out of EL0-writable memory. Preserve precise faults, interrupts, debugging and resumption.
+- **Distinguish validity from retention.** Invalidation prevents further use of stale translations. Eviction
+  may discard valid translations to make room. Losing one mapping does not invalidate a translation shared
+  through another. CR3 loads and INVLPG retain their existing semantics.
+- **Reuse storage safely.** Code, metadata and block IDs may be reused only when no execution, lookup or
+  recovery path can still use the old contents. This includes vCPUs returning from the host, device access
+  or a parked state. A direct link must never outlive its target, and a
+  [superseded entry](../design/translation.md#promotion-design-constraints) may still serve callers.
+  In-flight work must never republish stale code.
+- **Guarantee forward progress.** Every vCPU must be able to complete guest instructions under contention,
+  repeated invalidation and capacity pressure, even in the smallest supported store or when the active code
+  exceeds capacity. Bound retries and prevent starvation.
 
-### 3. Bounded memory footprint and continuous reclamation
-- **Keep auxiliary memory bounded and proportional.** Combined guest-side store (code, records, L2 hash tables, per-vCPU L1/CTLB/shadow tables) and host-side caches (`Answers`, `RegionAnswers`, disk cache) should track the active working set and stay well below guest RAM rather than growing monotonically.
-- **Reclaim dead weight before a full-store cliff.** Blocks killed by SMC (`PAGE_GENS` bumps), Tier-0 blocks superseded by `fexc`/regions, and unmapped JIT pages should free both code bytes and record/L2 capacity continuously or per-segment.
-- **Zero-waste ASLR sharing.** Physical frames mapped at 2+ virtual addresses share one PIC copy across processes; single-VA frames (JIT code caches, non-PIE binaries) stay non-PIC with no indirection overhead.
+## Retention and resource use
 
-### 4. Generational linking and multi-vCPU concurrency
-- **Direction-aware direct links (old-to-young invariant).** Young/nursery code may link directly into tenured code freely; tenured-to-young transitions either go through L1/checked dispatch or are tracked so reclaiming the nursery never scans or flushes the tenured zone.
-- **Low-pause reclamation.** Recycling a nursery or segment uses epoch / quiescent-state reclamation rather than long stop-the-world pauses and full I-cache/TLB storms.
+- **Limit interference.** Ordinary capacity pressure from one workload must not force a whole-store discard.
+  Preserve useful translations across churn and application relaunches while allowing eviction when demand
+  exceeds capacity. Exceptional events such as page invalidation counter rollover are outside this restriction.
+- **Adapt to changing demand.** Previously hot code must be able to give way to new work. Generated code that
+  stabilizes and sees repeated use should benefit from retention. Reusing a physical frame must not permanently
+  carry over assumptions about its previous contents.
+- **Recover usable capacity.** Repeated invalidation, replacement and eviction must leave space available for
+  new translations, whether code bytes, records or lookup slots run out first. Repeated workload cycles must
+  not progressively reduce usable capacity.
+- **Bound memory and disk use.** Keep aggregate memory use within a budget sized for guest RAM and available
+  host memory. Include the shared store, metadata, per-vCPU state, host caches and temporary peaks. Distinguish
+  reserved space, resident memory, space reusable within natemu and memory returned to the host. Bound
+  persistent disk storage separately.
 
-### 5. Tiering and self-classification feedback
-- **Align compile effort with expected lifetime.** Fast, cheap Tier-0 compilation serves the nursery; heavier `fexc` and Variant C region compilation runs only once code proves hot and stable enough to tenure.
-- **Self-classify volatile pages.** Pages that experience frequent writes/invalidations (guest JIT code caches, SMC) automatically stay ephemeral — skipping PIC, region promotion, and host disk caching.
+## Execution and translation cost
 
-### 6. Safety and simplicity
-- **Preserve EL0 containment.** Raw host/EL1 pointers never live in EL0-writable guest RAM, and partial reclamation must preserve all admission, invalidation, and memory-ordering invariants.
-- **Keep it lean.** Favor replacing existing flush/split machinery over stacking another layer on top of it.
+- Preserve instruction locality and efficient dispatch and linking. Limit reclamation pauses and total CPU
+  time spent managing the store as vCPU count increases.
+- Reduce repeated compilation, placement and redundant copies across compatible address mappings. Limit the
+  cost of sharing when reuse is rare. Avoid spending more on optimization than subsequent execution saves.
+  Preserve first-use translation coverage with Tier-0 enabled or disabled.
+- Keep the lifecycle simple. Avoid duplicating mechanisms or adding bookkeeping to common execution paths
+  without a demonstrated end-to-end benefit.
 
-## Open questions (to revise later)
-- What is the simplest generational structure (e.g., fixed nursery + tenured segments vs ring of arenas) that eliminates global flushes without adding heavy link-tracking overhead?
-- How should host-side caches (`Answers`, `RegionAnswers`) share a unified memory budget and eviction policy with the guest-side store?
-- Can multi-VA detection (`multi_va`) and SMC invalidation frequency jointly drive both PIC eligibility and nursery-vs-tenured placement?
+## How to judge success
+
+Compare against the current implementation on the same machine with the same inputs, settings and memory
+budget. Use the [benchmark method](../dev/testing.md#benchmarks) to establish baseline performance and
+run-to-run variation. Require improvements in guest responsiveness under churn and relaunch time beyond
+that variation, with no material regression when the working set fits. Numerical targets remain open.
+Correctness and progress are mandatory in every case.
+
+| Scenario | Evidence |
+|---|---|
+| A stable workload runs alone and alongside sustained code churn | Compare its latency, throughput and repeated translation work. Measure how much interference falls. |
+| Applications relaunch in the same VM after intervening work | Measure time to first window. Separate fresh compilation from cache hits, relocation, admission and placement. |
+| Demand shifts or exceeds capacity over repeated cycles | Track usable capacity by resource, peak and steady resident memory, reclamation CPU time, pause distribution and longest pause. |
+| Cold startup and steady execution with a working set that fits | Check for regressions beyond measurement noise, with one and multiple vCPUs and with Tier-0 on and off. |

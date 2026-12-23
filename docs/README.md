@@ -41,8 +41,8 @@ Every page, one line each. Keep each section sorted; add a page as one line.
 
 ## Work in flight
 Pages not yet confirmed or retired; treat as unreviewed.
-- [work/address-space-switching.md](work/address-space-switching.md): draft requirements, Windows CR3 measurements and design directions for scalable address-space switching.
-- [work/code-cache-lifecycle.md](work/code-cache-lifecycle.md): draft requirements for a generational code cache lifecycle (ideation).
+- [work/address-space-switching.md](work/address-space-switching.md): CR3 switching, HVF and ASID experiments on M4 and M2 Max, Linux and Windows findings, and open design choices.
+- [work/code-cache-lifecycle.md](work/code-cache-lifecycle.md): draft code store requirements for retention, safe reclamation and performance under pressure.
 - [work/flush-policy-plan.md](work/flush-policy-plan.md): parked flush-policy design (uncertain).
 - [work/frame-keyed-plan.md](work/frame-keyed-plan.md): frame-keyed user code design, not built (uncertain).
 - [work/m2-x87-int64-survey.md](work/m2-x87-int64-survey.md): x87 64-bit integer copy survey, awaiting owner.
@@ -62,3 +62,6 @@ Pages not yet confirmed or retired; treat as unreviewed.
 ## Plans and specs
 New work's design specs and implementation plans go in `superpowers/specs/` and `superpowers/plans/` under `docs/` (created with the first one); they are
 retired (listed in retired.md) when the work lands.
+- [Multiblock optimization implementation plan](superpowers/plans/2026-12-14-multiblock-optimization-plan.md) starts with ordinary promotion, compares five loop variants and integrates the selected approach.
+- [Multiblock optimization for promoted code](superpowers/specs/2026-12-14-multiblock-optimization-design.md) compares five loop variants before choosing a compiler and recovery design for Step 3.
+- [Multiblock optimization amendment (hot-page tiering + Variant C)](superpowers/specs/2026-12-15-multiblock-optimization-amendment.md): Phase 1–4 evidence on why the December 14 design fell short on web/desktop, offline rate/page sizing data, and the proposed two-stage redesign.
