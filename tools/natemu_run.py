@@ -121,26 +121,132 @@ def viewer_socket_from_config(cfg_path: Path) -> Optional[Path]:
     return sock_path if sock_path.is_absolute() else (cfg_path.parent / sock_path)
 
 
-def _spawn_viewer_when_ready(
+_TRANSIENT_VIEWER_ERRORS = (
+    'control socket',
+    'closed the connection',
+    'Connection refused',
+    'Connection reset',
+    'No such file',
+    'Broken pipe',
+)
+
+
+def _socket_id(sock_path: Path) -> Optional[Tuple[int, int]]:
+    try:
+        st = sock_path.stat()
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        return None
+
+
+def _should_respawn_viewer(returncode: int, stderr_text: str) -> Tuple[bool, bool]:
+    """Return (should_respawn, is_guest_reset) from a finished natemu-viewer run."""
+    if 'the VM stopped (reset)' in stderr_text:
+        return True, True
+    if returncode != 0 and any(tok in stderr_text for tok in _TRANSIENT_VIEWER_ERRORS):
+        return True, False
+    return False, False
+
+
+def _wait_for_socket(
+    sock_path: Path,
+    vm_proc: subprocess.Popen,
+    stop_event: threading.Event,
+    *,
+    previous_id: Optional[Tuple[int, int]] = None,
+    timeout: Optional[float] = 15.0,
+    poll_interval: float = 0.1,
+) -> Optional[Tuple[int, int]]:
+    deadline = None if timeout is None else (time.monotonic() + timeout)
+    saw_gone = False
+    while not stop_event.is_set():
+        if vm_proc.poll() is not None:
+            return None
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+        cur = _socket_id(sock_path)
+        if cur is None:
+            saw_gone = True
+        elif previous_id is None or cur != previous_id or saw_gone:
+            return cur
+        stop_event.wait(poll_interval)
+    return None
+
+
+def _manage_viewer(
     viewer_bin: Path,
     sock_path: Path,
     vm_proc: subprocess.Popen,
     stop_event: threading.Event,
     holder: List[subprocess.Popen],
-    timeout: float = 15.0,
+    *,
+    holder_lock: Optional[threading.Lock] = None,
+    initial_socket_id: Optional[Tuple[int, int]] = None,
+    initial_timeout: float = 15.0,
+    max_transient_errors: int = 25,
+    poll_interval: float = 0.1,
 ) -> None:
-    deadline = time.monotonic() + timeout
-    while not stop_event.is_set() and time.monotonic() < deadline:
-        if vm_proc.poll() is not None:
+    """Launch natemu-viewer when the control socket is ready and relaunch it across guest resets."""
+    prev_id = initial_socket_id
+    first_launch = True
+    transient_errors = 0
+
+    while not stop_event.is_set() and vm_proc.poll() is None:
+        cur_id = _wait_for_socket(
+            sock_path,
+            vm_proc,
+            stop_event,
+            previous_id=prev_id,
+            timeout=initial_timeout if first_launch else None,
+            poll_interval=poll_interval,
+        )
+        if cur_id is None:
             return
-        if sock_path.exists():
-            try:
-                proc = subprocess.Popen([str(viewer_bin), str(sock_path)])
+
+        try:
+            proc = subprocess.Popen(
+                [str(viewer_bin), str(sock_path)],
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        except OSError as exc:
+            print(f'natemu-run: could not start viewer: {exc}', file=sys.stderr)
+            return
+
+        if holder_lock is not None:
+            with holder_lock:
+                holder[:] = [p for p in holder if p.poll() is None]
                 holder.append(proc)
-            except OSError as exc:
-                print(f'natemu-run: could not start viewer: {exc}', file=sys.stderr)
+        else:
+            holder.append(proc)
+
+        stderr_lines: List[str] = []
+        if proc.stderr is not None:
+            for line in proc.stderr:
+                stderr_lines.append(line)
+                sys.stderr.write(line)
+                sys.stderr.flush()
+            proc.stderr.close()
+        rc = proc.wait()
+
+        if stop_event.is_set() or vm_proc.poll() is not None:
             return
-        stop_event.wait(0.1)
+
+        stderr_text = ''.join(stderr_lines)
+        respawn, is_reset = _should_respawn_viewer(rc, stderr_text)
+        if not respawn:
+            return
+
+        if is_reset:
+            first_launch = False
+            transient_errors = 0
+            prev_id = cur_id
+        else:
+            transient_errors += 1
+            if transient_errors > max_transient_errors:
+                return
+            prev_id = None
+            stop_event.wait(min(0.25, poll_interval * 2.5))
 
 
 def parse_args(argv: Optional[List[str]] = None) -> Tuple[argparse.Namespace, List[str]]:
@@ -184,17 +290,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     sock_path = None if args.no_viewer else viewer_socket_from_config(cfg_path)
+    pre_existing_sock_id = _socket_id(sock_path) if sock_path is not None else None
     viewer_bin = ws / 'bin' / 'natemu-viewer'
     cmd = [str(natemu_bin), '--config', str(cfg_path), *extra]
 
     proc = subprocess.Popen(cmd)
     stop_event = threading.Event()
     viewers: List[subprocess.Popen] = []
+    viewers_lock = threading.Lock()
     watcher: Optional[threading.Thread] = None
     if sock_path is not None and viewer_bin.is_file():
         watcher = threading.Thread(
-            target=_spawn_viewer_when_ready,
+            target=_manage_viewer,
             args=(viewer_bin, sock_path, proc, stop_event, viewers),
+            kwargs={'holder_lock': viewers_lock, 'initial_socket_id': pre_existing_sock_id},
             daemon=True,
         )
         watcher.start()
@@ -206,15 +315,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     finally:
         signal.signal(signal.SIGINT, old_sigint)
         stop_event.set()
-        if watcher is not None:
-            watcher.join(timeout=1.0)
-        for v in viewers:
+        with viewers_lock:
+            active_viewers = list(viewers)
+        for v in active_viewers:
             if v.poll() is None:
                 v.terminate()
                 try:
                     v.wait(timeout=2.0)
                 except subprocess.TimeoutExpired:
                     v.kill()
+        if watcher is not None:
+            watcher.join(timeout=1.0)
     return rc
 
 

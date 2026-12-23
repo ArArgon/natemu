@@ -60,7 +60,7 @@ without repeating setup. Verify input, display and audio together during browsin
 | Feature or fix | Priority | Status | Delivered or still needed |
 | --- | --- | --- | --- |
 | [Workspace and VM configuration](../README.md#setup-and-first-boot) | P1† | Built | Build, sign and update natemu, launch from per-VM TOML and open the viewer for a configured display and control socket. |
-| [Guided desktop setup](../tools/setup_ui.py#L147) | P1† | Partial | Debian uses serial. ISO setup offers Bochs or headless. Add virtio-gpu, tablet and HD Audio choices to the wizard, CLI and templates. |
+| [Guided desktop setup](../tools/setup_ui.py#L220) | P1† | Built | Wizard, CLI and templates offer virtio-gpu, Bochs or headless display, optional viewer/control socket, virtio tablet, HD Audio, storage bus (`virtio`/`mmio`/`sata`) and `qcow2`/`raw` disks. |
 | [Mac viewer](guide/viewer.md) and basic display | P1 | Built | Bochs firmware and desktop display, window, zoom, input capture and audio playback. |
 | [Control API](guide/control-api.md) | P2† | Built | The viewer depends on this socket for display access and input. It also supports VM status, screenshots and shutdown. |
 | [Resizable 2D display](design/devices.md#display-display) | P3 | Built | Virtio-gpu supports guest resize, cursor images and 4K with suitable guest drivers. |
@@ -87,7 +87,7 @@ P2 and P3 features shipped and explicitly defer the rest.
 | Feature or fix | Priority | Status | Delivered or still needed |
 | --- | --- | --- | --- |
 | [Installer and storage devices](design/boot.md#what-boots) | P1 | Built | AHCI SATA disk and ATAPI CD-ROMs expose the system disk, installation media and driver ISO to Windows Setup. |
-| [Installer setup options](../tools/setup_lib.py#L735) | P1† | Partial | Setup generates virtio disks and one read-only ISO. Expose SATA disks, CD-ROM media and a second driver ISO in the wizard, CLI and templates. |
+| [Installer setup options](../tools/setup_lib.py#L990) | P1† | Built | Wizard, CLI (`vm iso`, `vm disk`) and templates expose SATA/virtio disks, `qcow2`/`raw` formats, CD-ROM media and a second driver ISO. |
 | CPU and multiprocessor startup | P1 | Partial | PREFETCHW, MCE/MCA, required MSRs and INIT/SIPI support Windows 10. Verify the Windows 11 CPU requirements. |
 | [PAT and MTRRs](../tests/system/run_m2.py) | P1 | Built | Guest page and physical range settings determine effective memory types. |
 | [Timers and interrupts](design/interrupts-smp.md) | P1 | Built | APIC, RTC, ACPI PM timer and Hyper-V synthetic timers, interrupts and remote TLB flushes. |

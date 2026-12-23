@@ -106,15 +106,17 @@ tools/natemu-setup build              # rebuilds your local edits incrementally
 Create more VMs anytime with `tools/natemu-setup vm` (guided), or directly:
 
 ```sh
-tools/natemu-setup vm debian [NAME] [--disk-size 16G]
-tools/natemu-setup vm iso NAME --iso /path/to/installer.iso [--disk-size 20G]
+tools/natemu-setup vm debian [NAME] [--disk-size 16G] [--disk-bus virtio|mmio|sata] [--disk-format raw|qcow2] [--display none|virtio-gpu|bochs]
+tools/natemu-setup vm iso NAME --iso /path/to/installer.iso [--driver-iso /path/to/drivers.iso] [--disk-bus virtio|sata] [--disk-format qcow2|raw] [--disk-size 20G]
+tools/natemu-setup vm disk NAME --disk /path/to/disk.qcow2 [--disk-mode use|overlay|copy] [--disk-bus virtio|sata]
 tools/natemu-setup vm template [NAME]
 ```
 
-The Debian setup uses the terminal. ISO setup offers a basic display or a terminal and attaches the ISO as a
-read-only disk. Edit `vm.toml` to choose a [resizable display](docs/guide/configuration.md#a-display),
-[tablet](docs/guide/configuration.md#a-tablet), [sound](docs/guide/configuration.md#sound) or
-[SATA disks and CD-ROMs](docs/guide/configuration.md#the-device-list-and-guest-names).
+Both the guided wizard (`tools/natemu-setup vm`) and CLI let you pick storage buses (`virtio`, `mmio` on Linux kernel
+boots, or `sata`), disk formats (`qcow2` or `raw`, plus throwaway `--snapshot`), installer CD-ROMs and a second driver
+ISO, display (`virtio-gpu`, `bochs`, or headless `none`), optional viewer/control socket (`--viewer` / `--no-viewer`),
+[tablet](docs/guide/configuration.md#a-tablet), [HD Audio](docs/guide/configuration.md#sound), port forwards, and
+floating-point mode.
 
 `natemu-run` opens `natemu-viewer` when the VM configuration enables a display and sets a control socket.
 Use `--no-viewer` to keep it headless and `natemu-run --list` to list your VMs.

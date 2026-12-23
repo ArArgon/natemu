@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
     import boot_files
@@ -25,6 +25,15 @@ DEBIAN_URL = "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-nocl
 DEBIAN_BASE_NAME = "debian-13-nocloud-amd64.raw"
 MAX_SUN_PATH_BYTES = 103
 _VALID_VM_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+DISPLAY_DEVICES = ("none", "virtio-gpu", "bochs")
+AUDIO_DEVICES = ("none", "hda")
+DISK_BUSES_KERNEL = ("virtio", "mmio", "sata")
+DISK_BUSES_UEFI = ("virtio", "sata")
+DISK_FORMATS = ("qcow2", "raw")
+DISK_IMPORT_MODES = ("use", "overlay", "copy")
+ISO_MEDIA_KINDS = ("cdrom", "disk")
+FP_MODES = ("fast", "accurate")
+_FORWARD_RE = re.compile(r"^(?:(tcp|udp):)?([0-9]+):([0-9]+)$")
 
 
 class SetupError(RuntimeError):
@@ -190,6 +199,138 @@ def validate_vm_name(name: str) -> str:
             f"invalid VM name {name!r}: use letters, digits, '-', '_', '.' (must start with a letter or digit)"
         )
     return clean
+
+
+def normalize_display(value: Any, *, default: str = "none") -> str:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return "virtio-gpu" if value else "none"
+    text = str(value).strip().lower()
+    if text not in DISPLAY_DEVICES:
+        raise SetupError(f"invalid display device {value!r}; expected one of: {', '.join(DISPLAY_DEVICES)}")
+    return text
+
+
+def normalize_audio(value: Any, *, default: str = "none") -> str:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return "hda" if value else "none"
+    text = str(value).strip().lower()
+    if text not in AUDIO_DEVICES:
+        raise SetupError(f"invalid audio device {value!r}; expected one of: {', '.join(AUDIO_DEVICES)}")
+    return text
+
+
+def normalize_disk_bus(value: Optional[str], *, uefi: bool) -> str:
+    text = (value or "virtio").strip().lower()
+    if text in ("virtio-pci", "pci"):
+        text = "virtio"
+    elif text == "virtio-mmio":
+        text = "mmio"
+    if uefi and text == "mmio":
+        raise SetupError(
+            "UEFI boots do not support virtio-mmio (OVMF discovers PCI devices only); choose 'virtio' or 'sata'."
+        )
+    allowed = DISK_BUSES_UEFI if uefi else DISK_BUSES_KERNEL
+    if text not in allowed:
+        raise SetupError(f"invalid disk bus {value!r}; expected one of: {', '.join(allowed)}")
+    return text
+
+
+def normalize_disk_format(value: Optional[str], *, default: str) -> str:
+    text = (value or default).strip().lower()
+    if text not in DISK_FORMATS:
+        raise SetupError(f"invalid disk format {value!r}; expected one of: {', '.join(DISK_FORMATS)}")
+    return text
+
+
+def normalize_iso_media(value: Optional[str]) -> str:
+    text = (value or "cdrom").strip().lower()
+    if text not in ISO_MEDIA_KINDS:
+        raise SetupError(f"invalid ISO media {value!r}; expected one of: {', '.join(ISO_MEDIA_KINDS)}")
+    return text
+
+
+def normalize_fp(value: Optional[str]) -> str:
+    text = (value or "fast").strip().lower()
+    if text not in FP_MODES:
+        raise SetupError(f"invalid floating-point mode {value!r}; expected one of: {', '.join(FP_MODES)}")
+    return text
+
+
+def normalize_disk_import_mode(value: Optional[str]) -> str:
+    text = (value or "use").strip().lower()
+    if text not in DISK_IMPORT_MODES:
+        raise SetupError(f"invalid disk mode {value!r}; expected one of: {', '.join(DISK_IMPORT_MODES)}")
+    return text
+
+
+def parse_forwards(
+    forwards: Optional[Sequence[str]] = None,
+    *,
+    ssh_port: Optional[int] = None,
+) -> List[str]:
+    items: List[str] = []
+    if ssh_port is not None:
+        if not (1 <= int(ssh_port) <= 65535):
+            raise SetupError(f"invalid SSH port: {ssh_port!r} (expected 1-65535)")
+        items.append(f"{int(ssh_port)}:22")
+    if forwards:
+        for entry in forwards:
+            for part in str(entry).split(","):
+                spec = part.strip()
+                if not spec:
+                    continue
+                if spec.isdigit():
+                    port = int(spec)
+                    if not (1 <= port <= 65535):
+                        raise SetupError(f"invalid port forward {spec!r}: port must be 1-65535")
+                    spec = f"{port}:22"
+                else:
+                    m = _FORWARD_RE.fullmatch(spec)
+                    if not m:
+                        raise SetupError(
+                            f"invalid port forward {spec!r}; expected [tcp|udp:]HOST_PORT:GUEST_PORT (e.g. 2222:22)"
+                        )
+                    hp, gp = int(m.group(2)), int(m.group(3))
+                    if not (1 <= hp <= 65535 and 1 <= gp <= 65535):
+                        raise SetupError(f"invalid port forward {spec!r}: ports must be 1-65535")
+                if spec not in items:
+                    items.append(spec)
+    return items
+
+
+def find_qemu_img() -> Optional[str]:
+    return shutil.which("qemu-img")
+
+
+def create_qcow2_image(
+    path: Path,
+    size: int,
+    *,
+    backing: Optional[str] = None,
+    backing_format: Optional[str] = None,
+) -> None:
+    """Create a thin-provisioned qcow2 v3 image (compat=1.1, 64 KiB clusters) via qemu-img."""
+    if size <= 0 or size % 512 != 0:
+        raise SetupError(f"qcow2 virtual size must be a positive multiple of 512 bytes: {size}")
+    qemu_img = find_qemu_img()
+    if not qemu_img:
+        raise SetupError(
+            "Creating a qcow2 image requires qemu-img (brew install qemu), "
+            "or choose raw disk format (--disk-format raw)."
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [qemu_img, "create", "-q", "-f", "qcow2", "-o", "compat=1.1,cluster_size=65536"]
+    if backing is not None:
+        cmd.extend(["-b", backing])
+        if backing_format is not None:
+            cmd.extend(["-F", backing_format])
+    cmd.extend([str(path), str(size)])
+    _run(cmd)
+    os.chmod(path, 0o644)
 
 
 # ---- Workspace config & manifest -----------------------------------------------------------------
@@ -595,6 +736,41 @@ def _clone_raw_disk(base: Path, dest: Path) -> bool:
     return False
 
 
+def validate_control_socket_path(vm_dir: Path) -> None:
+    sock = (vm_dir / "vm.sock").resolve()
+    sock_len = len(str(sock).encode("utf-8"))
+    if sock_len > MAX_SUN_PATH_BYTES:
+        raise SetupError(
+            f"control socket path is {sock_len} bytes (macOS limit is {MAX_SUN_PATH_BYTES}): {sock}\n"
+            "Choose a shorter workspace path or VM name, or disable the viewer/control socket."
+        )
+
+
+def _append_common_sections(
+    lines: List[str],
+    *,
+    net: bool,
+    forwards: List[str],
+    display_dev: str,
+    audio_dev: str,
+    control_socket: bool,
+) -> None:
+    if net:
+        lines.extend(["", "[[nic]]", 'id = "net0"'])
+        if forwards:
+            lines.append(f"forward = {format_toml_value(forwards)}")
+    lines.extend(["", "[[rng]]", 'id = "rng0"'])
+    if display_dev == "virtio-gpu":
+        lines.extend(["", "[display]", 'device = "virtio-gpu"'])
+    elif display_dev == "bochs":
+        lines.extend(["", "[display]", 'device = "bochs"', "width = 1024", "height = 768"])
+    if audio_dev == "hda":
+        lines.extend(["", "[audio]", 'device = "hda"'])
+    if control_socket:
+        lines.extend(["", "[control]", 'socket = "vm.sock"'])
+    lines.append("")
+
+
 def create_debian_vm(
     workspace: Path,
     name: str = "debian",
@@ -602,15 +778,36 @@ def create_debian_vm(
     ram: str = "4G",
     vcpus: int = 4,
     disk_size: str = "16G",
+    disk_bus: str = "virtio",
+    disk_format: str = "raw",
+    snapshot: bool = False,
     ssh_port: Optional[int] = 2222,
+    forwards: Optional[Sequence[str]] = None,
+    net: bool = True,
+    display: Any = "none",
+    tablet: Optional[bool] = None,
+    audio: Any = None,
+    control_socket: Optional[bool] = None,
+    fp: str = "fast",
 ) -> Path:
     if not boot_files.find_debugfs():
         raise SetupError("e2fsprogs debugfs not found; install it with: brew install e2fsprogs")
-    target_bytes = parse_size(disk_size)
     parse_size(ram)
     if vcpus <= 0:
         raise SetupError(f"vcpus must be positive: {vcpus}")
+    bus = normalize_disk_bus(disk_bus, uefi=False)
+    fmt = normalize_disk_format(disk_format, default="raw")
+    display_dev = normalize_display(display, default="none")
+    use_tablet = (display_dev != "none") if tablet is None else bool(tablet)
+    audio_dev = normalize_audio(audio, default=("hda" if display_dev != "none" else "none"))
+    use_control = (display_dev != "none") if control_socket is None else bool(control_socket)
+    fp_mode = normalize_fp(fp)
+    fwd_list = parse_forwards(forwards) if forwards is not None else parse_forwards(ssh_port=ssh_port)
+    target_bytes = parse_size(disk_size)
+
     clean, vm_dir = _prepare_vm_dir(workspace, name)
+    if use_control:
+        validate_control_socket_path(vm_dir)
 
     base = ensure_debian_base(workspace)
     base_bytes = base.stat().st_size
@@ -620,14 +817,25 @@ def create_debian_vm(
             f"({base_bytes // (1024 ** 3)}G / {base_bytes} bytes)"
         )
 
-    vm_disk = vm_dir / "disk.raw"
+    backing_rel = f"../../resources/{DEBIAN_BASE_NAME}"
     try:
-        cow = _clone_raw_disk(base, vm_disk)
-        if not cow:
-            print("Note: volume does not support APFS clones; copied disk.raw.")
-        if target_bytes > base_bytes:
-            os.truncate(vm_disk, target_bytes)
-        root_opt = boot_files.extract_boot_files(vm_disk, vm_dir)
+        if fmt == "raw":
+            vm_disk = vm_dir / "disk.raw"
+            cow = _clone_raw_disk(base, vm_disk)
+            if not cow:
+                print("Note: volume does not support APFS clones; copied disk.raw.")
+            if target_bytes > base_bytes:
+                os.truncate(vm_disk, target_bytes)
+            root_opt = boot_files.extract_boot_files(vm_disk, vm_dir)
+        else:
+            if target_bytes > base_bytes:
+                create_qcow2_image(
+                    vm_dir / "disk.qcow2",
+                    target_bytes,
+                    backing=backing_rel,
+                    backing_format="raw",
+                )
+            root_opt = boot_files.extract_boot_files(base, vm_dir)
     except BaseException as exc:
         if isinstance(exc, SetupError):
             raise
@@ -637,8 +845,18 @@ def create_debian_vm(
         f"# {clean}: Debian 13 (direct kernel boot). Relative paths resolve from this file's folder.",
         "",
         "[machine]",
-        f'ram = {json.dumps(ram)}',
+        f"ram = {json.dumps(ram)}",
         f"vcpus = {vcpus}",
+    ]
+    if bus == "mmio":
+        lines.append('transport = { disk = "mmio", nic = "mmio", rng = "mmio" }')
+    if use_tablet:
+        lines.append("tablet = true")
+    if fp_mode == "accurate":
+        lines.extend(["", "[engine]", 'fp = "accurate"'])
+
+    console_args = "console=tty0 console=ttyS0 consoleblank=0" if display_dev != "none" else "console=ttyS0 consoleblank=0"
+    lines.extend([
         "",
         "[serial]",
         "stdin = true                 # interactive terminal console (Ctrl-A x stops natemu)",
@@ -646,34 +864,142 @@ def create_debian_vm(
         "[boot.kernel]",
         'image = "vmlinuz"',
         'initrd = "initrd.img"',
-        f'cmdline = {json.dumps(f"{root_opt} ro console=ttyS0 consoleblank=0")}',
+        f'cmdline = {json.dumps(f"{root_opt} ro {console_args}")}',
         "",
         "[[disk]]",
         'id = "root"',
-        'path = "disk.raw"',
-    ]
-    if ssh_port:
+    ])
+    if bus == "sata":
+        lines.append('bus = "sata"')
+    if fmt == "qcow2":
         lines.extend([
-            "",
-            "[[nic]]",
-            'id = "net0"',
-            f'forward = ["{ssh_port}:22"]',
+            'path = "disk.qcow2"',
+            f'backing = {json.dumps(f"../../resources/{DEBIAN_BASE_NAME}")}',
         ])
     else:
-        lines.extend(["", "[[nic]]", 'id = "net0"'])
-    lines.extend(["", "[[rng]]", 'id = "rng0"', ""])
+        lines.append('path = "disk.raw"')
+    if snapshot:
+        lines.append("snapshot = true")
+
+    _append_common_sections(
+        lines,
+        net=net,
+        forwards=fwd_list,
+        display_dev=display_dev,
+        audio_dev=audio_dev,
+        control_socket=use_control,
+    )
 
     vm_toml = vm_dir / "vm.toml"
     _atomic_write_text(vm_toml, "\n".join(lines))
 
     print(f"\nCreated Debian VM {clean!r} at {vm_dir}")
     print(f"Start it with:\n  {workspace / 'bin' / 'natemu-run'} {clean}")
+    if display_dev != "none" and use_control:
+        print(f"  (add --no-viewer to run without opening natemu-viewer)")
     print("First boot runs Debian's interactive setup wizard (locale, timezone, root password).")
     if target_bytes > base_bytes:
+        dev = "/dev/sda" if bus == "sata" else "/dev/vda"
         print(
             "Inside the guest, run once to grow the root partition to the new disk size:\n"
-            "  apt update && apt install -y cloud-guest-utils && growpart /dev/vda 1 && resize2fs /dev/vda1"
+            f"  apt update && apt install -y cloud-guest-utils && growpart {dev} 1 && resize2fs {dev}1"
         )
+    return vm_toml
+
+
+def _write_uefi_vm(
+    workspace: Path,
+    clean: str,
+    vm_dir: Path,
+    *,
+    header_comment: str,
+    ram: str,
+    vcpus: int,
+    ovmf: Dict[str, Any],
+    root_path: str,
+    root_bus: str,
+    root_backing: Optional[str],
+    snapshot: bool,
+    iso: Optional[Path],
+    iso_media: str,
+    driver_iso: Optional[Path],
+    net: bool,
+    forwards: List[str],
+    display_dev: str,
+    use_tablet: bool,
+    audio_dev: str,
+    use_control: bool,
+    fp_mode: str,
+) -> Path:
+    lines = [
+        f"# {clean}: {header_comment}. Relative paths resolve from this file's folder.",
+        "",
+        "[machine]",
+        f"ram = {json.dumps(ram)}",
+        f"vcpus = {vcpus}",
+    ]
+    if use_tablet:
+        lines.append("tablet = true")
+    if fp_mode == "accurate":
+        lines.extend(["", "[engine]", 'fp = "accurate"'])
+
+    lines.extend([
+        "",
+        "[serial]",
+        "stdin = true",
+        "",
+        "[boot.uefi]",
+    ])
+    if ovmf["kind"] == "image":
+        lines.append(f'image = {json.dumps(ovmf["image"])}')
+    else:
+        lines.append(f'code = {json.dumps(ovmf["code"])}')
+        lines.append(f'vars = {json.dumps(ovmf["vars"])}')
+    lines.append('nvram = "nvram.bin"')
+
+    if iso is not None:
+        lines.extend([
+            "",
+            "# Remove this ISO block once installation finishes so the VM boots from the target disk.",
+            "[[disk]]",
+            'id = "iso"',
+            f"path = {json.dumps(str(iso))}",
+        ])
+        if iso_media == "cdrom":
+            lines.append('media = "cdrom"')
+        lines.append("readonly = true")
+
+    if driver_iso is not None:
+        lines.extend([
+            "",
+            "# Optional driver ISO (remove once guest drivers are installed).",
+            "[[disk]]",
+            'id = "drivers"',
+            f"path = {json.dumps(str(driver_iso))}",
+            'media = "cdrom"',
+            "readonly = true",
+        ])
+
+    lines.extend(["", "[[disk]]", 'id = "root"'])
+    if root_bus == "sata":
+        lines.append('bus = "sata"')
+    lines.append(f"path = {json.dumps(root_path)}")
+    if root_backing is not None:
+        lines.append(f"backing = {json.dumps(root_backing)}")
+    if snapshot:
+        lines.append("snapshot = true")
+
+    _append_common_sections(
+        lines,
+        net=net,
+        forwards=forwards,
+        display_dev=display_dev,
+        audio_dev=audio_dev,
+        control_socket=use_control,
+    )
+
+    vm_toml = vm_dir / "vm.toml"
+    _atomic_write_text(vm_toml, "\n".join(lines))
     return vm_toml
 
 
@@ -685,93 +1011,191 @@ def create_iso_vm(
     ram: str = "4G",
     vcpus: int = 4,
     disk_size: str = "20G",
+    disk_bus: str = "virtio",
+    disk_format: Optional[str] = None,
+    iso_media: str = "cdrom",
+    driver_iso: Optional[str] = None,
+    snapshot: bool = False,
     uefi: Optional[str] = None,
-    display: bool = True,
+    display: Any = "virtio-gpu",
+    tablet: Optional[bool] = None,
+    audio: Any = None,
+    control_socket: Optional[bool] = None,
+    net: bool = True,
     ssh_port: Optional[int] = None,
+    forwards: Optional[Sequence[str]] = None,
+    fp: str = "fast",
 ) -> Path:
     parse_size(ram)
     target_bytes = parse_size(disk_size)
     if vcpus <= 0:
         raise SetupError(f"vcpus must be positive: {vcpus}")
+    bus = normalize_disk_bus(disk_bus, uefi=True)
+    default_fmt = "qcow2" if find_qemu_img() else "raw"
+    fmt = normalize_disk_format(disk_format, default=default_fmt)
+    if fmt == "qcow2" and not find_qemu_img():
+        raise SetupError(
+            "Creating a standalone qcow2 image requires qemu-img (brew install qemu), "
+            "or choose raw disk format (--disk-format raw)."
+        )
+    media = normalize_iso_media(iso_media)
+    display_dev = normalize_display(display, default="virtio-gpu")
+    use_tablet = (display_dev != "none") if tablet is None else bool(tablet)
+    audio_dev = normalize_audio(audio, default=("hda" if display_dev != "none" else "none"))
+    use_control = (display_dev != "none") if control_socket is None else bool(control_socket)
+    fp_mode = normalize_fp(fp)
+    fwd_list = parse_forwards(forwards) if forwards is not None else parse_forwards(ssh_port=ssh_port)
+
     iso = Path(iso_path).expanduser().resolve()
     if not iso.is_file():
         raise SetupError(f"ISO file not found: {iso}")
+    drv: Optional[Path] = None
+    if driver_iso:
+        drv = Path(driver_iso).expanduser().resolve()
+        if not drv.is_file():
+            raise SetupError(f"Driver ISO file not found: {drv}")
 
     clean, vm_dir = _prepare_vm_dir(workspace, name)
-    if display:
-        sock = (vm_dir / "vm.sock").resolve()
-        sock_len = len(str(sock).encode("utf-8"))
-        if sock_len > MAX_SUN_PATH_BYTES:
-            raise SetupError(
-                f"control socket path is {sock_len} bytes (macOS limit is {MAX_SUN_PATH_BYTES}): {sock}\n"
-                "Choose a shorter workspace path or VM name, or pass --no-display."
-            )
+    if use_control:
+        validate_control_socket_path(vm_dir)
 
     ovmf = stage_ovmf(workspace, find_ovmf(workspace, uefi))
-    vm_disk = vm_dir / "disk.raw"
-    with open(vm_disk, "wb") as f:
-        f.truncate(target_bytes)
-
-    lines = [
-        f"# {clean}: UEFI ISO installation. Relative paths resolve from this file's folder.",
-        "",
-        "[machine]",
-        f"ram = {json.dumps(ram)}",
-        f"vcpus = {vcpus}",
-        "",
-        "[serial]",
-        "stdin = true",
-        "",
-        "[boot.uefi]",
-    ]
-    if ovmf["kind"] == "image":
-        lines.append(f'image = {json.dumps(ovmf["image"])}')
+    if fmt == "qcow2":
+        root_name = "disk.qcow2"
+        create_qcow2_image(vm_dir / root_name, target_bytes)
     else:
-        lines.append(f'code = {json.dumps(ovmf["code"])}')
-        lines.append(f'vars = {json.dumps(ovmf["vars"])}')
-    lines.extend([
-        'nvram = "nvram.bin"',
-        "",
-        "# Remove this ISO block once installation finishes so the VM boots from the target disk.",
-        "[[disk]]",
-        'id = "iso"',
-        f"path = {json.dumps(str(iso))}",
-        "readonly = true",
-        "",
-        "[[disk]]",
-        'id = "root"',
-        'path = "disk.raw"',
-        "",
-        "[[nic]]",
-        'id = "net0"',
-    ])
-    if ssh_port:
-        lines.append(f'forward = ["{ssh_port}:22"]')
-    lines.extend(["", "[[rng]]", 'id = "rng0"'])
-    if display:
-        lines.extend([
-            "",
-            "[display]",
-            'device = "bochs"',
-            'width = 1024',
-            'height = 768',
-            "",
-            "[control]",
-            'socket = "vm.sock"',
-        ])
-    lines.append("")
+        root_name = "disk.raw"
+        with open(vm_dir / root_name, "wb") as f:
+            f.truncate(target_bytes)
 
-    vm_toml = vm_dir / "vm.toml"
-    _atomic_write_text(vm_toml, "\n".join(lines))
+    vm_toml = _write_uefi_vm(
+        workspace,
+        clean,
+        vm_dir,
+        header_comment="UEFI ISO installation",
+        ram=ram,
+        vcpus=vcpus,
+        ovmf=ovmf,
+        root_path=root_name,
+        root_bus=bus,
+        root_backing=None,
+        snapshot=snapshot,
+        iso=iso,
+        iso_media=media,
+        driver_iso=drv,
+        net=net,
+        forwards=fwd_list,
+        display_dev=display_dev,
+        use_tablet=use_tablet,
+        audio_dev=audio_dev,
+        use_control=use_control,
+        fp_mode=fp_mode,
+    )
 
     print(f"\nCreated ISO VM {clean!r} at {vm_dir}")
     if ovmf.get("note"):
         print(f"Note: {ovmf['note']}")
     print(f"Start it with:\n  {workspace / 'bin' / 'natemu-run'} {clean}")
+    if display_dev != "none" and use_control:
+        print("  (add --no-viewer to run without opening natemu-viewer)")
+    extra_hint = ' (and id = "drivers")' if drv is not None else ""
     print(
         "During installation: install the bootloader onto the target disk (not the read-only ISO),\n"
-        "then remove the [[disk]] id = \"iso\" block from vm.toml when finished."
+        f'then remove the [[disk]] id = "iso"{extra_hint} block from vm.toml when finished.'
     )
+    return vm_toml
+
+
+def create_disk_vm(
+    workspace: Path,
+    name: str,
+    disk_path: str,
+    *,
+    ram: str = "4G",
+    vcpus: int = 4,
+    disk_bus: str = "virtio",
+    disk_mode: str = "use",
+    driver_iso: Optional[str] = None,
+    snapshot: bool = False,
+    uefi: Optional[str] = None,
+    display: Any = "virtio-gpu",
+    tablet: Optional[bool] = None,
+    audio: Any = None,
+    control_socket: Optional[bool] = None,
+    net: bool = True,
+    ssh_port: Optional[int] = None,
+    forwards: Optional[Sequence[str]] = None,
+    fp: str = "fast",
+) -> Path:
+    parse_size(ram)
+    if vcpus <= 0:
+        raise SetupError(f"vcpus must be positive: {vcpus}")
+    bus = normalize_disk_bus(disk_bus, uefi=True)
+    mode = normalize_disk_import_mode(disk_mode)
+    display_dev = normalize_display(display, default="virtio-gpu")
+    use_tablet = (display_dev != "none") if tablet is None else bool(tablet)
+    audio_dev = normalize_audio(audio, default=("hda" if display_dev != "none" else "none"))
+    use_control = (display_dev != "none") if control_socket is None else bool(control_socket)
+    fp_mode = normalize_fp(fp)
+    fwd_list = parse_forwards(forwards) if forwards is not None else parse_forwards(ssh_port=ssh_port)
+
+    src_disk = Path(disk_path).expanduser().resolve()
+    if not src_disk.is_file():
+        raise SetupError(f"Disk image not found: {src_disk}")
+    drv: Optional[Path] = None
+    if driver_iso:
+        drv = Path(driver_iso).expanduser().resolve()
+        if not drv.is_file():
+            raise SetupError(f"Driver ISO file not found: {drv}")
+
+    clean, vm_dir = _prepare_vm_dir(workspace, name)
+    if use_control:
+        validate_control_socket_path(vm_dir)
+
+    ovmf = stage_ovmf(workspace, find_ovmf(workspace, uefi))
+    root_backing: Optional[str] = None
+    if mode == "use":
+        root_ref = str(src_disk)
+    elif mode == "overlay":
+        root_ref = "disk.qcow2"
+        root_backing = str(src_disk)
+    else:
+        ext = src_disk.suffix.lower() if src_disk.suffix.lower() in (".qcow2", ".raw", ".img") else ".raw"
+        root_ref = f"disk{ext}"
+        cow = _clone_raw_disk(src_disk, vm_dir / root_ref)
+        if not cow:
+            print(f"Note: volume does not support APFS clones; copied {root_ref}.")
+
+    vm_toml = _write_uefi_vm(
+        workspace,
+        clean,
+        vm_dir,
+        header_comment="UEFI existing disk",
+        ram=ram,
+        vcpus=vcpus,
+        ovmf=ovmf,
+        root_path=root_ref,
+        root_bus=bus,
+        root_backing=root_backing,
+        snapshot=snapshot,
+        iso=None,
+        iso_media="cdrom",
+        driver_iso=drv,
+        net=net,
+        forwards=fwd_list,
+        display_dev=display_dev,
+        use_tablet=use_tablet,
+        audio_dev=audio_dev,
+        use_control=use_control,
+        fp_mode=fp_mode,
+    )
+
+    print(f"\nCreated UEFI disk VM {clean!r} at {vm_dir}")
+    if ovmf.get("note"):
+        print(f"Note: {ovmf['note']}")
+    print(f"Start it with:\n  {workspace / 'bin' / 'natemu-run'} {clean}")
+    if display_dev != "none" and use_control:
+        print("  (add --no-viewer to run without opening natemu-viewer)")
     return vm_toml
 
 
@@ -783,6 +1207,11 @@ def create_template_vm(workspace: Path, name: str = "my-vm") -> Path:
 [machine]
 ram = "4G"
 vcpus = 4
+# tablet = true                                                # virtio absolute pointer (no mouse capture)
+# transport = {{ disk = "mmio", nic = "mmio", rng = "mmio" }}    # kernel boot only; UEFI uses PCI
+
+# [engine]
+# fp = "accurate"                                              # strict x87/SSE floating point (default: "fast")
 
 [serial]
 stdin = true                 # terminal is COM1; Ctrl-A x stops natemu
@@ -798,9 +1227,25 @@ cmdline = "root=/dev/vda1 ro console=ttyS0 consoleblank=0"
 # image = "../../resources/OVMF.fd"
 # nvram = "nvram.bin"
 
+# Optional installer / driver CD-ROMs (ATAPI over SATA; works for Linux and Windows):
+# [[disk]]
+# id = "iso"
+# path = "/path/to/installer.iso"
+# media = "cdrom"
+# readonly = true
+#
+# [[disk]]
+# id = "drivers"
+# path = "/path/to/virtio-win.iso"
+# media = "cdrom"
+# readonly = true
+
 [[disk]]
 id = "root"
-path = "disk.raw"
+# bus = "sata"               # AHCI SATA (default is "virtio")
+path = "disk.raw"            # raw or thin-provisioned disk.qcow2
+# backing = "base.raw"       # auto-create a qcow2 overlay over this read-only base
+# snapshot = true            # discard all disk writes when the VM exits
 
 [[nic]]
 id = "net0"
@@ -809,11 +1254,15 @@ forward = ["2222:22"]
 [[rng]]
 id = "rng0"
 
-# Optional graphical display (natemu-run opens natemu-viewer automatically):
+# Optional graphical display, sound, and viewer control socket:
 # [display]
-# device = "bochs"
+# device = "virtio-gpu"      # resizable display, or "bochs" for fixed resolution
+#
+# [audio]
+# device = "hda"             # Intel HD Audio stereo output (played by natemu-viewer)
+#
 # [control]
-# socket = "vm.sock"
+# socket = "vm.sock"         # enables natemu-viewer auto-launch and control API
 """
     vm_toml = vm_dir / "vm.toml"
     _atomic_write_text(vm_toml, template)

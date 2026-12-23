@@ -24,28 +24,55 @@ def _dispatch_vm(ws: Path, choice: dict) -> None:
     kind = choice.get("kind")
     if kind == "skip":
         return
-    if kind == "debian":
+    common = {
+        "ram": choice.get("ram") or "4G",
+        "vcpus": int(choice.get("vcpus") or 4),
+        "snapshot": bool(choice.get("snapshot", False)),
+        "net": bool(choice.get("net", True)),
+        "display": choice.get("display"),
+        "tablet": choice.get("tablet"),
+        "audio": choice.get("audio"),
+        "control_socket": choice.get("control_socket"),
+        "fp": choice.get("fp") or "fast",
+    }
+    if "forwards" in choice:
+        common["forwards"] = choice["forwards"]
+    else:
         ssh = choice.get("ssh_port")
+        common["ssh_port"] = int(ssh) if ssh else None
+
+    if kind == "debian":
         setup_lib.create_debian_vm(
             ws,
             choice.get("name") or "debian",
-            ram=choice.get("ram") or "4G",
-            vcpus=int(choice.get("vcpus") or 4),
             disk_size=choice.get("disk_size") or "16G",
-            ssh_port=int(ssh) if ssh else None,
+            disk_bus=choice.get("disk_bus") or "virtio",
+            disk_format=choice.get("disk_format") or "raw",
+            **common,
         )
     elif kind == "iso":
-        ssh = choice.get("ssh_port")
         setup_lib.create_iso_vm(
             ws,
             choice["name"],
             choice["iso"],
-            ram=choice.get("ram") or "4G",
-            vcpus=int(choice.get("vcpus") or 4),
             disk_size=choice.get("disk_size") or "20G",
+            disk_bus=choice.get("disk_bus") or "virtio",
+            disk_format=choice.get("disk_format") or None,
+            iso_media=choice.get("iso_media") or "cdrom",
+            driver_iso=choice.get("driver_iso") or None,
             uefi=choice.get("uefi") or None,
-            display=bool(choice.get("display", True)),
-            ssh_port=int(ssh) if ssh else None,
+            **common,
+        )
+    elif kind == "disk":
+        setup_lib.create_disk_vm(
+            ws,
+            choice["name"],
+            choice["disk"],
+            disk_bus=choice.get("disk_bus") or "virtio",
+            disk_mode=choice.get("disk_mode") or "use",
+            driver_iso=choice.get("driver_iso") or None,
+            uefi=choice.get("uefi") or None,
+            **common,
         )
     elif kind == "template":
         setup_lib.create_template_vm(ws, choice.get("name") or "my-vm")
@@ -59,7 +86,7 @@ def _run_guided_ui(mode: str, *, workspace: Optional[Path] = None) -> dict:
         hint = (
             "tools/natemu-setup init ~/natemu-workspace --no-guide"
             if mode == "init"
-            else "tools/natemu-setup vm debian|iso|template"
+            else "tools/natemu-setup vm debian|iso|disk|template"
         )
         raise setup_lib.SetupError(
             f"Guided UI requires uv (brew install uv).\n"
@@ -79,6 +106,65 @@ def _run_guided_ui(mode: str, *, workspace: Optional[Path] = None) -> dict:
         return json.loads(result_path.read_text(encoding="utf-8"))
     finally:
         result_path.unlink(missing_ok=True)
+
+
+def _add_common_vm_args(p: argparse.ArgumentParser, *, default_display: str, default_ssh: Optional[int]) -> None:
+    p.add_argument("--ram", default="4G", help="guest RAM size (default: 4G)")
+    p.add_argument("--vcpus", type=int, default=4, help="number of vCPUs (default: 4)")
+    p.add_argument(
+        "--display",
+        choices=setup_lib.DISPLAY_DEVICES,
+        default=default_display,
+        help=f"display device (default: {default_display})",
+    )
+    p.add_argument("--no-display", action="store_true", help="headless serial only (shorthand for --display none)")
+    p.add_argument(
+        "--tablet",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="virtio absolute tablet pointer (default: enabled when display is on)",
+    )
+    p.add_argument(
+        "--audio",
+        choices=setup_lib.AUDIO_DEVICES,
+        default=None,
+        help="sound card: hda or none (default: hda when display is on)",
+    )
+    p.add_argument(
+        "--viewer",
+        dest="control_socket",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="emit [control] socket = vm.sock for natemu-viewer / control API (default: enabled when display is on)",
+    )
+    p.add_argument(
+        "--snapshot",
+        action="store_true",
+        help="throwaway root disk (discard guest writes on exit)",
+    )
+    p.add_argument(
+        "--no-net",
+        action="store_true",
+        help="disable user-mode NAT networking",
+    )
+    p.add_argument(
+        "--forward",
+        action="append",
+        dest="forwards",
+        help="port forward [tcp|udp:]HOST:GUEST (repeatable or comma-separated)",
+    )
+    ssh_help = (
+        f"host SSH forward port, 0 to disable (default: {default_ssh})"
+        if default_ssh is not None
+        else "optional host port to forward to guest port 22"
+    )
+    p.add_argument("--ssh-port", type=int, default=default_ssh, help=ssh_help)
+    p.add_argument(
+        "--fp",
+        choices=setup_lib.FP_MODES,
+        default="fast",
+        help="floating-point mode: fast or accurate (default: fast)",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -114,27 +200,44 @@ def build_parser() -> argparse.ArgumentParser:
     p_vm = sub.add_parser("vm", parents=[ws_parent], help="create a VM inside the workspace (guided when run without a subcommand)")
     vm_sub = p_vm.add_subparsers(dest="vm_kind")
 
-    p_deb = vm_sub.add_parser("debian", parents=[ws_parent], help="create a Debian 13 cloud VM (APFS clone + sparse resize)")
+    p_deb = vm_sub.add_parser("debian", parents=[ws_parent], help="create a Debian 13 cloud VM (raw clone or qcow2 overlay)")
     p_deb.add_argument("name", nargs="?", default="debian", help="VM name (default: debian)")
-    p_deb.add_argument("--ram", default="4G", help="guest RAM size (default: 4G)")
-    p_deb.add_argument("--vcpus", type=int, default=4, help="number of vCPUs (default: 4)")
-    p_deb.add_argument("--disk-size", default="16G", help="virtual disk size (default: 16G)")
-    p_deb.add_argument("--ssh-port", type=int, default=2222, help="host SSH forward port, 0 to disable (default: 2222)")
+    p_deb.add_argument("--disk-size", default="16G", help="virtual disk size for raw clones (default: 16G)")
+    p_deb.add_argument("--disk-bus", choices=setup_lib.DISK_BUSES_KERNEL, default="virtio", help="storage controller: virtio (PCI), mmio, or sata (default: virtio)")
+    p_deb.add_argument("--disk-format", choices=setup_lib.DISK_FORMATS, default="raw", help="raw (APFS clone) or qcow2 (thin overlay on base) (default: raw)")
+    _add_common_vm_args(p_deb, default_display="none", default_ssh=2222)
 
     p_iso = vm_sub.add_parser("iso", parents=[ws_parent], help="create a UEFI VM to install from an ISO")
     p_iso.add_argument("name", help="VM name")
     p_iso.add_argument("--iso", required=True, help="path to the installer ISO")
+    p_iso.add_argument("--driver-iso", help="optional second CD-ROM ISO (e.g. virtio-win.iso)")
+    p_iso.add_argument("--iso-media", choices=setup_lib.ISO_MEDIA_KINDS, default="cdrom", help="how to attach installer ISO: cdrom (SATA ATAPI) or disk (virtio) (default: cdrom)")
     p_iso.add_argument("--disk-size", default="20G", help="target virtual disk size (default: 20G)")
+    p_iso.add_argument("--disk-bus", choices=setup_lib.DISK_BUSES_UEFI, default="virtio", help="root disk controller: virtio or sata (default: virtio)")
+    p_iso.add_argument("--disk-format", choices=setup_lib.DISK_FORMATS, default=None, help="target disk format: qcow2 (thin-provisioned) or raw (default: qcow2 if qemu-img is installed, else raw)")
     p_iso.add_argument("--uefi", help="path to OVMF.fd or CODE,VARS (auto-detected if omitted)")
-    p_iso.add_argument("--ram", default="4G", help="guest RAM size (default: 4G)")
-    p_iso.add_argument("--vcpus", type=int, default=4, help="number of vCPUs (default: 4)")
-    p_iso.add_argument("--no-display", action="store_true", help="headless serial only (disable Bochs display)")
-    p_iso.add_argument("--ssh-port", type=int, help="optional host port to forward to guest port 22")
+    _add_common_vm_args(p_iso, default_display="virtio-gpu", default_ssh=None)
+
+    p_disk = vm_sub.add_parser("disk", parents=[ws_parent], help="create a UEFI VM from an existing disk image (qcow2 or raw)")
+    p_disk.add_argument("name", help="VM name")
+    p_disk.add_argument("--disk", required=True, help="path to existing .qcow2 or .raw disk image")
+    p_disk.add_argument("--disk-mode", choices=setup_lib.DISK_IMPORT_MODES, default="use", help="use in place, create thin qcow2 overlay, or copy into VM folder (default: use)")
+    p_disk.add_argument("--disk-bus", choices=setup_lib.DISK_BUSES_UEFI, default="virtio", help="root disk controller: virtio or sata (default: virtio)")
+    p_disk.add_argument("--driver-iso", help="optional CD-ROM ISO (e.g. virtio-win.iso)")
+    p_disk.add_argument("--uefi", help="path to OVMF.fd or CODE,VARS (auto-detected if omitted)")
+    _add_common_vm_args(p_disk, default_display="virtio-gpu", default_ssh=None)
 
     p_tpl = vm_sub.add_parser("template", parents=[ws_parent], help="write a starter vm.toml without downloading anything")
     p_tpl.add_argument("name", nargs="?", default="my-vm", help="VM name (default: my-vm)")
 
     return parser
+
+
+def _resolve_cli_forwards(args: argparse.Namespace) -> List[str]:
+    ssh = args.ssh_port if args.ssh_port else None
+    if args.forwards:
+        return setup_lib.parse_forwards(args.forwards, ssh_port=ssh)
+    return setup_lib.parse_forwards(ssh_port=ssh)
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -182,29 +285,56 @@ def main(argv: Optional[List[str]] = None) -> int:
                 choice = _run_guided_ui("vm", workspace=ws)
                 _dispatch_vm(ws, choice["vm"])
                 return 0
+            if args.vm_kind == "template":
+                setup_lib.create_template_vm(ws, args.name)
+                return 0
+
+            display = "none" if args.no_display else args.display
+            common = {
+                "ram": args.ram,
+                "vcpus": args.vcpus,
+                "snapshot": args.snapshot,
+                "net": not args.no_net,
+                "forwards": _resolve_cli_forwards(args),
+                "display": display,
+                "tablet": args.tablet,
+                "audio": args.audio,
+                "control_socket": args.control_socket,
+                "fp": args.fp,
+            }
             if args.vm_kind == "debian":
                 setup_lib.create_debian_vm(
                     ws,
                     args.name,
-                    ram=args.ram,
-                    vcpus=args.vcpus,
                     disk_size=args.disk_size,
-                    ssh_port=args.ssh_port or None,
+                    disk_bus=args.disk_bus,
+                    disk_format=args.disk_format,
+                    **common,
                 )
             elif args.vm_kind == "iso":
                 setup_lib.create_iso_vm(
                     ws,
                     args.name,
                     args.iso,
-                    ram=args.ram,
-                    vcpus=args.vcpus,
                     disk_size=args.disk_size,
+                    disk_bus=args.disk_bus,
+                    disk_format=args.disk_format,
+                    iso_media=args.iso_media,
+                    driver_iso=args.driver_iso,
                     uefi=args.uefi,
-                    display=not args.no_display,
-                    ssh_port=args.ssh_port,
+                    **common,
                 )
-            elif args.vm_kind == "template":
-                setup_lib.create_template_vm(ws, args.name)
+            elif args.vm_kind == "disk":
+                setup_lib.create_disk_vm(
+                    ws,
+                    args.name,
+                    args.disk,
+                    disk_bus=args.disk_bus,
+                    disk_mode=args.disk_mode,
+                    driver_iso=args.driver_iso,
+                    uefi=args.uefi,
+                    **common,
+                )
             return 0
     except setup_lib.SetupError as exc:
         print(f"natemu-setup: {exc}", file=sys.stderr)

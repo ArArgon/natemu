@@ -11,11 +11,11 @@ import argparse
 import json
 from pathlib import Path
 import sys
-from typing import Optional
+from typing import List, Optional, Tuple
 
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import Button, Checkbox, Footer, Header, Input, Label, RadioButton, RadioSet, Static
+from textual.widgets import Button, Checkbox, Footer, Header, Input, Label, RadioButton, RadioSet, Select, Static
 
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
@@ -24,6 +24,42 @@ if str(TOOLS_DIR) not in sys.path:
 import check_setup
 import setup_lib
 
+BUS_OPTIONS_KERNEL: List[Tuple[str, str]] = [
+    ("Virtio-PCI (default)", "virtio"),
+    ("Virtio-MMIO (direct kernel only)", "mmio"),
+    ("SATA / AHCI", "sata"),
+]
+BUS_OPTIONS_UEFI: List[Tuple[str, str]] = [
+    ("Virtio-PCI (fast, Linux)", "virtio"),
+    ("SATA / AHCI (Windows / universal)", "sata"),
+]
+FORMAT_OPTIONS_DEBIAN: List[Tuple[str, str]] = [
+    ("raw (APFS clone, resizable)", "raw"),
+    ("qcow2 (thin overlay on base)", "qcow2"),
+]
+FORMAT_OPTIONS_ISO: List[Tuple[str, str]] = [
+    ("qcow2 (thin-provisioned)", "qcow2"),
+    ("raw (sparse)", "raw"),
+]
+DISK_MODE_OPTIONS: List[Tuple[str, str]] = [
+    ("Use in place (no copy)", "use"),
+    ("Thin qcow2 overlay (keep original untouched)", "overlay"),
+    ("Copy into VM folder", "copy"),
+]
+ISO_MEDIA_OPTIONS: List[Tuple[str, str]] = [
+    ("SATA CD-ROM (recommended, Linux & Windows)", "cdrom"),
+    ("Virtio read-only disk (Linux)", "disk"),
+]
+DISPLAY_OPTIONS: List[Tuple[str, str]] = [
+    ("Virtio-GPU (resizable window)", "virtio-gpu"),
+    ("Bochs (fixed 1024x768)", "bochs"),
+    ("None (headless serial)", "none"),
+]
+FP_OPTIONS: List[Tuple[str, str]] = [
+    ("Fast (default)", "fast"),
+    ("Accurate (strict x87/SSE)", "accurate"),
+]
+
 
 class SetupApp(App):
     CSS = """
@@ -31,12 +67,22 @@ class SetupApp(App):
         align: center top;
     }
     #body {
-        width: 84;
+        width: 90;
         max-width: 96%;
+        height: 1fr;
         padding: 1 2;
+    }
+    #vm-fields, #vm-advanced, #group-uefi {
+        height: auto;
     }
     .section-title {
         text-style: bold;
+        margin-top: 1;
+        margin-bottom: 0;
+    }
+    .group-title {
+        text-style: bold;
+        color: $accent;
         margin-top: 1;
         margin-bottom: 0;
     }
@@ -57,7 +103,7 @@ class SetupApp(App):
         margin-bottom: 1;
     }
     .field-label {
-        width: 20;
+        width: 22;
         padding-top: 1;
     }
     .field-input {
@@ -67,9 +113,18 @@ class SetupApp(App):
         width: 1fr;
         margin-right: 1;
     }
+    .checks {
+        width: 1fr;
+        height: auto;
+    }
+    #bottom-bar {
+        width: 90;
+        max-width: 96%;
+        height: auto;
+        padding: 0 2 1 2;
+    }
     #error {
         color: $error;
-        margin-top: 1;
         height: auto;
     }
     #actions {
@@ -82,7 +137,11 @@ class SetupApp(App):
     }
     """
 
-    BINDINGS = [("escape", "cancel", "Cancel")]
+    BINDINGS = [
+        ("escape", "cancel", "Cancel"),
+        ("pageup", "scroll_up", "Page Up"),
+        ("pagedown", "scroll_down", "Page Down"),
+    ]
 
     def __init__(self, mode: str, workspace: Path, result_file: Path) -> None:
         super().__init__()
@@ -90,7 +149,9 @@ class SetupApp(App):
         self.initial_workspace = workspace
         self.result_file = result_file
         self.prereqs = check_setup.check_all(include_tests=False, quiet=True)
+        self.has_qemu_img = bool(setup_lib.find_qemu_img())
         self.selected_kind = "debian"
+        self._syncing = False
 
     def compose(self) -> ComposeResult:
         title = "natemu Guided Setup" if self.mode == "init" else "natemu New VM"
@@ -114,10 +175,11 @@ class SetupApp(App):
                 yield Static("Holds built binaries (bin/, lib/), shared images (resources/), and VMs (vms/).", classes="hint")
                 yield Input(value=str(self.initial_workspace), id="ws-input")
 
-            yield Label("VM configuration", classes="section-title")
+            yield Label("VM type", classes="section-title")
             with RadioSet(id="kind-select"):
-                yield RadioButton("Debian 13 cloud image (APFS clone + interactive first boot)", value=True, id="kind-debian")
-                yield RadioButton("Install from an ISO (UEFI)", id="kind-iso")
+                yield RadioButton("Debian 13 cloud image (direct Linux boot)", value=True, id="kind-debian")
+                yield RadioButton("Install from an ISO (UEFI — Linux or Windows)", id="kind-iso")
+                yield RadioButton("Boot an existing disk image (UEFI)", id="kind-disk")
                 yield RadioButton("Template vm.toml (no download)", id="kind-template")
                 if self.mode == "init":
                     yield RadioButton("Skip VM creation (build workspace binaries only)", id="kind-skip")
@@ -126,26 +188,70 @@ class SetupApp(App):
                 with Horizontal(classes="row"):
                     yield Label("VM name", classes="field-label")
                     yield Input(value="debian", id="vm-name", classes="field-input")
-                with Horizontal(classes="row", id="row-compute"):
-                    yield Label("RAM / vCPUs", classes="field-label")
-                    yield Input(value="4G", placeholder="4G", id="vm-ram", classes="half")
-                    yield Input(value="4", placeholder="4", id="vm-vcpus", classes="half")
-                with Horizontal(classes="row", id="row-disk"):
-                    yield Label("Disk size", classes="field-label")
-                    yield Input(value="16G", placeholder="16G (sparse)", id="vm-disk-size", classes="field-input")
-                with Horizontal(classes="row", id="row-ssh"):
-                    yield Label("SSH host port", classes="field-label")
-                    yield Input(value="2222", placeholder="2222 (blank for none)", id="vm-ssh-port", classes="field-input")
-                with Horizontal(classes="row", id="row-iso"):
-                    yield Label("Installer ISO", classes="field-label")
-                    yield Input(value="", placeholder="/path/to/installer.iso", id="vm-iso", classes="field-input")
-                with Horizontal(classes="row", id="row-uefi"):
-                    yield Label("UEFI firmware", classes="field-label")
-                    yield Input(value="", placeholder="auto-detect (OVMF.fd or QEMU)", id="vm-uefi", classes="field-input")
-                with Horizontal(classes="row", id="row-display"):
-                    yield Label("Display window", classes="field-label")
-                    yield Checkbox("Enable Bochs display + natemu-viewer", value=True, id="vm-display")
 
+                with Vertical(id="vm-advanced"):
+                    yield Label("Compute & storage", classes="group-title")
+                    with Horizontal(classes="row", id="row-compute"):
+                        yield Label("RAM / vCPUs", classes="field-label")
+                        yield Input(value="4G", placeholder="4G", id="vm-ram", classes="half")
+                        yield Input(value="4", placeholder="4", id="vm-vcpus", classes="half")
+                    with Horizontal(classes="row", id="row-fp"):
+                        yield Label("Floating point", classes="field-label")
+                        yield Select(FP_OPTIONS, value="fast", allow_blank=False, id="vm-fp", classes="field-input")
+                    with Horizontal(classes="row", id="row-existing-disk"):
+                        yield Label("Existing disk", classes="field-label")
+                        yield Input(value="", placeholder="/path/to/disk.qcow2 or disk.raw", id="vm-existing-disk", classes="field-input")
+                    with Horizontal(classes="row", id="row-disk-mode"):
+                        yield Label("Disk mode", classes="field-label")
+                        yield Select(DISK_MODE_OPTIONS, value="use", allow_blank=False, id="vm-disk-mode", classes="field-input")
+                    with Horizontal(classes="row", id="row-disk-format"):
+                        yield Label("Disk format", classes="field-label")
+                        yield Select(FORMAT_OPTIONS_DEBIAN, value="raw", allow_blank=False, id="vm-disk-format", classes="field-input")
+                    with Horizontal(classes="row", id="row-disk-size"):
+                        yield Label("Disk size", classes="field-label")
+                        yield Input(value="16G", placeholder="16G", id="vm-disk-size", classes="field-input")
+                    with Horizontal(classes="row", id="row-disk-bus"):
+                        yield Label("Storage controller", classes="field-label")
+                        yield Select(BUS_OPTIONS_KERNEL, value="virtio", allow_blank=False, id="vm-disk-bus", classes="field-input")
+                    with Horizontal(classes="row", id="row-snapshot"):
+                        yield Label("Snapshot mode", classes="field-label")
+                        yield Checkbox("Throwaway disk (discard guest writes on exit)", value=False, id="vm-snapshot")
+
+                    with Vertical(id="group-uefi"):
+                        yield Label("Installation media & UEFI", classes="group-title")
+                        with Horizontal(classes="row", id="row-iso"):
+                            yield Label("Installer ISO", classes="field-label")
+                            yield Input(value="", placeholder="/path/to/installer.iso", id="vm-iso", classes="field-input")
+                        with Horizontal(classes="row", id="row-iso-media"):
+                            yield Label("ISO attachment", classes="field-label")
+                            yield Select(ISO_MEDIA_OPTIONS, value="cdrom", allow_blank=False, id="vm-iso-media", classes="field-input")
+                        with Horizontal(classes="row", id="row-driver-iso"):
+                            yield Label("Driver ISO (opt.)", classes="field-label")
+                            yield Input(value="", placeholder="optional, e.g. /path/to/virtio-win.iso", id="vm-driver-iso", classes="field-input")
+                        with Horizontal(classes="row", id="row-uefi"):
+                            yield Label("UEFI firmware", classes="field-label")
+                            yield Input(value="", placeholder="auto-detect (OVMF.fd or QEMU)", id="vm-uefi", classes="field-input")
+
+                    yield Label("Display, viewer & audio", classes="group-title")
+                    with Horizontal(classes="row", id="row-display"):
+                        yield Label("Display", classes="field-label")
+                        yield Select(DISPLAY_OPTIONS, value="none", allow_blank=False, id="vm-display", classes="field-input")
+                    with Horizontal(classes="row", id="row-desktop-opts"):
+                        yield Label("Desktop devices", classes="field-label")
+                        with Vertical(classes="checks"):
+                            yield Checkbox("Auto-launch viewer / control socket (vm.sock)", value=False, id="vm-viewer")
+                            yield Checkbox("Virtio tablet (seamless pointer, no mouse capture)", value=False, id="vm-tablet")
+                            yield Checkbox("HD Audio (stereo sound via viewer)", value=False, id="vm-audio")
+
+                    yield Label("Network", classes="group-title")
+                    with Horizontal(classes="row", id="row-net"):
+                        yield Label("Networking", classes="field-label")
+                        yield Checkbox("Enable user-mode NAT network", value=True, id="vm-net")
+                    with Horizontal(classes="row", id="row-forwards"):
+                        yield Label("Port forwards", classes="field-label")
+                        yield Input(value="2222:22", placeholder="e.g. 2222:22, 8080:80 (blank for none)", id="vm-forwards", classes="field-input")
+
+        with Vertical(id="bottom-bar"):
             yield Static("", id="error")
             with Horizontal(id="actions"):
                 yield Button("Cancel", id="btn-cancel")
@@ -155,47 +261,110 @@ class SetupApp(App):
     def on_mount(self) -> None:
         self._sync_visibility()
 
+    def _apply_display_defaults(self, display_val: str) -> None:
+        graphical = display_val != "none"
+        self.query_one("#vm-viewer", Checkbox).value = graphical
+        self.query_one("#vm-tablet", Checkbox).value = graphical
+        self.query_one("#vm-audio", Checkbox).value = graphical
+
     def on_radio_set_changed(self, event: RadioSet.Changed) -> None:
         rid = event.pressed.id or ""
         kind = rid.removeprefix("kind-")
         prev = self.selected_kind
         self.selected_kind = kind
 
-        name_in = self.query_one("#vm-name", Input)
-        disk_in = self.query_one("#vm-disk-size", Input)
-        ssh_in = self.query_one("#vm-ssh-port", Input)
-        if kind == "debian":
-            if name_in.value in ("linux", "my-vm", ""):
-                name_in.value = "debian"
-            if disk_in.value in ("20G", ""):
-                disk_in.value = "16G"
-            if not ssh_in.value and prev != "debian":
-                ssh_in.value = "2222"
-        elif kind == "iso":
-            if name_in.value in ("debian", "my-vm", ""):
-                name_in.value = "linux"
-            if disk_in.value in ("16G", ""):
-                disk_in.value = "20G"
-            if ssh_in.value == "2222" and prev == "debian":
-                ssh_in.value = ""
-        elif kind == "template":
-            if name_in.value in ("debian", "linux", ""):
-                name_in.value = "my-vm"
+        self._syncing = True
+        try:
+            name_in = self.query_one("#vm-name", Input)
+            disk_in = self.query_one("#vm-disk-size", Input)
+            fwd_in = self.query_one("#vm-forwards", Input)
+            bus_sel = self.query_one("#vm-disk-bus", Select)
+            fmt_sel = self.query_one("#vm-disk-format", Select)
+            disp_sel = self.query_one("#vm-display", Select)
+
+            default_names = ("debian", "linux", "imported", "my-vm", "")
+            if kind == "debian":
+                if name_in.value in default_names:
+                    name_in.value = "debian"
+                if disk_in.value in ("20G", ""):
+                    disk_in.value = "16G"
+                if not fwd_in.value and prev != "debian":
+                    fwd_in.value = "2222:22"
+                bus_sel.set_options(BUS_OPTIONS_KERNEL)
+                bus_sel.value = "virtio"
+                fmt_sel.set_options(FORMAT_OPTIONS_DEBIAN)
+                fmt_sel.value = "raw"
+                disp_sel.value = "none"
+                self._apply_display_defaults("none")
+            elif kind == "iso":
+                if name_in.value in default_names:
+                    name_in.value = "linux"
+                if disk_in.value in ("16G", ""):
+                    disk_in.value = "20G"
+                if fwd_in.value == "2222:22" and prev == "debian":
+                    fwd_in.value = ""
+                bus_sel.set_options(BUS_OPTIONS_UEFI)
+                bus_sel.value = "virtio"
+                fmt_sel.set_options(FORMAT_OPTIONS_ISO)
+                fmt_sel.value = "qcow2" if self.has_qemu_img else "raw"
+                disp_sel.value = "virtio-gpu"
+                self._apply_display_defaults("virtio-gpu")
+            elif kind == "disk":
+                if name_in.value in default_names:
+                    name_in.value = "imported"
+                if fwd_in.value == "2222:22" and prev == "debian":
+                    fwd_in.value = ""
+                bus_sel.set_options(BUS_OPTIONS_UEFI)
+                bus_sel.value = "virtio"
+                disp_sel.value = "virtio-gpu"
+                self._apply_display_defaults("virtio-gpu")
+            elif kind == "template":
+                if name_in.value in default_names:
+                    name_in.value = "my-vm"
+        finally:
+            self._syncing = False
 
         self._sync_visibility()
 
+    def on_select_changed(self, event: Select.Changed) -> None:
+        if self._syncing:
+            return
+        sid = event.select.id
+        if sid == "vm-display":
+            self._apply_display_defaults(str(event.value))
+        elif sid == "vm-disk-format":
+            self._sync_visibility()
+
+    def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
+        if self._syncing:
+            return
+        if event.checkbox.id == "vm-net":
+            self._sync_visibility()
+
     def _sync_visibility(self) -> None:
         kind = self.selected_kind
+        is_full = kind in ("debian", "iso", "disk")
+        net_on = self.query_one("#vm-net", Checkbox).value
+
         self.query_one("#vm-fields").display = kind != "skip"
-        self.query_one("#row-compute").display = kind in ("debian", "iso")
-        self.query_one("#row-disk").display = kind in ("debian", "iso")
-        self.query_one("#row-ssh").display = kind in ("debian", "iso")
+        self.query_one("#vm-advanced").display = is_full
+        self.query_one("#row-existing-disk").display = kind == "disk"
+        self.query_one("#row-disk-mode").display = kind == "disk"
+        self.query_one("#row-disk-format").display = kind in ("debian", "iso")
+        self.query_one("#row-disk-size").display = kind in ("debian", "iso")
+        self.query_one("#group-uefi").display = kind in ("iso", "disk")
         self.query_one("#row-iso").display = kind == "iso"
-        self.query_one("#row-uefi").display = kind == "iso"
-        self.query_one("#row-display").display = kind == "iso"
+        self.query_one("#row-iso-media").display = kind == "iso"
+        self.query_one("#row-forwards").display = is_full and net_on
 
     def action_cancel(self) -> None:
         self.exit(130, return_code=130)
+
+    def action_scroll_up(self) -> None:
+        self.query_one("#body", VerticalScroll).scroll_page_up()
+
+    def action_scroll_down(self) -> None:
+        self.query_one("#body", VerticalScroll).scroll_page_down()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "btn-cancel":
@@ -221,47 +390,106 @@ class SetupApp(App):
         try:
             if kind != "skip":
                 name = setup_lib.validate_vm_name(self.query_one("#vm-name", Input).value)
-                vm_toml = ws / "vms" / name / "vm.toml"
+                vm_dir = ws / "vms" / name
+                vm_toml = vm_dir / "vm.toml"
                 if vm_toml.exists():
                     raise setup_lib.SetupError(f"VM {name!r} already exists: {vm_toml}")
                 vm_payload["name"] = name
 
-            if kind in ("debian", "iso"):
+            if kind in ("debian", "iso", "disk"):
                 ram = self.query_one("#vm-ram", Input).value.strip() or "4G"
                 setup_lib.parse_size(ram)
                 vcpus_raw = self.query_one("#vm-vcpus", Input).value.strip() or "4"
                 if not vcpus_raw.isdigit() or int(vcpus_raw) <= 0:
                     raise setup_lib.SetupError(f"invalid vCPUs count: {vcpus_raw!r}")
+
+                disk_bus = setup_lib.normalize_disk_bus(
+                    str(self.query_one("#vm-disk-bus", Select).value),
+                    uefi=(kind in ("iso", "disk")),
+                )
+                display_dev = setup_lib.normalize_display(str(self.query_one("#vm-display", Select).value))
+                use_viewer = self.query_one("#vm-viewer", Checkbox).value
+                use_tablet = self.query_one("#vm-tablet", Checkbox).value
+                audio_dev = "hda" if self.query_one("#vm-audio", Checkbox).value else "none"
+                use_net = self.query_one("#vm-net", Checkbox).value
+                fwd_raw = self.query_one("#vm-forwards", Input).value.strip() if use_net else ""
+                forwards = setup_lib.parse_forwards([fwd_raw]) if fwd_raw else []
+                fp_mode = setup_lib.normalize_fp(str(self.query_one("#vm-fp", Select).value))
+                snapshot = self.query_one("#vm-snapshot", Checkbox).value
+
+                if use_viewer:
+                    setup_lib.validate_control_socket_path(ws / "vms" / vm_payload["name"])
+
+                vm_payload.update({
+                    "ram": ram,
+                    "vcpus": int(vcpus_raw),
+                    "disk_bus": disk_bus,
+                    "snapshot": snapshot,
+                    "display": display_dev,
+                    "control_socket": use_viewer,
+                    "tablet": use_tablet,
+                    "audio": audio_dev,
+                    "net": use_net,
+                    "forwards": forwards,
+                    "fp": fp_mode,
+                })
+
+            if kind in ("debian", "iso"):
+                disk_format = setup_lib.normalize_disk_format(
+                    str(self.query_one("#vm-disk-format", Select).value),
+                    default="raw" if kind == "debian" else ("qcow2" if self.has_qemu_img else "raw"),
+                )
                 disk_size = self.query_one("#vm-disk-size", Input).value.strip() or (
                     "16G" if kind == "debian" else "20G"
                 )
                 setup_lib.parse_size(disk_size)
-                ssh_raw = self.query_one("#vm-ssh-port", Input).value.strip()
-                ssh_port: Optional[int] = None
-                if ssh_raw:
-                    if not ssh_raw.isdigit() or not (1 <= int(ssh_raw) <= 65535):
-                        raise setup_lib.SetupError(f"invalid SSH port: {ssh_raw!r}")
-                    ssh_port = int(ssh_raw)
+                vm_payload["disk_format"] = disk_format
+                vm_payload["disk_size"] = disk_size
+                if kind == "iso" and disk_format == "qcow2" and not self.has_qemu_img:
+                    raise setup_lib.SetupError(
+                        "Creating a standalone qcow2 image requires qemu-img (brew install qemu), "
+                        "or select raw disk format."
+                    )
+
+            if kind in ("iso", "disk"):
+                uefi_raw = self.query_one("#vm-uefi", Input).value.strip() or None
+                setup_lib.find_ovmf(ws, uefi_raw)
+                driver_raw = self.query_one("#vm-driver-iso", Input).value.strip()
+                driver_iso: Optional[str] = None
+                if driver_raw:
+                    drv_path = Path(driver_raw).expanduser().resolve()
+                    if not drv_path.is_file():
+                        raise setup_lib.SetupError(f"Driver ISO file not found: {drv_path}")
+                    driver_iso = str(drv_path)
                 vm_payload.update({
-                    "ram": ram,
-                    "vcpus": int(vcpus_raw),
-                    "disk_size": disk_size,
-                    "ssh_port": ssh_port,
+                    "uefi": uefi_raw,
+                    "driver_iso": driver_iso,
                 })
 
             if kind == "iso":
                 iso_raw = self.query_one("#vm-iso", Input).value.strip()
                 if not iso_raw:
-                    raise setup_lib.SetupError("ISO file path is required.")
+                    raise setup_lib.SetupError("Installer ISO path is required.")
                 iso_path = Path(iso_raw).expanduser().resolve()
                 if not iso_path.is_file():
                     raise setup_lib.SetupError(f"ISO file not found: {iso_path}")
-                uefi_raw = self.query_one("#vm-uefi", Input).value.strip() or None
-                setup_lib.find_ovmf(ws, uefi_raw)
+                iso_media = setup_lib.normalize_iso_media(str(self.query_one("#vm-iso-media", Select).value))
                 vm_payload.update({
                     "iso": str(iso_path),
-                    "uefi": uefi_raw,
-                    "display": self.query_one("#vm-display", Checkbox).value,
+                    "iso_media": iso_media,
+                })
+
+            if kind == "disk":
+                disk_raw = self.query_one("#vm-existing-disk", Input).value.strip()
+                if not disk_raw:
+                    raise setup_lib.SetupError("Existing disk image path is required.")
+                disk_path = Path(disk_raw).expanduser().resolve()
+                if not disk_path.is_file():
+                    raise setup_lib.SetupError(f"Disk image not found: {disk_path}")
+                disk_mode = setup_lib.normalize_disk_import_mode(str(self.query_one("#vm-disk-mode", Select).value))
+                vm_payload.update({
+                    "disk": str(disk_path),
+                    "disk_mode": disk_mode,
                 })
         except setup_lib.SetupError as exc:
             err.update(str(exc))

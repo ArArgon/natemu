@@ -4,8 +4,10 @@ natemu can start a disk image the way a PC does: through UEFI firmware, which fi
 it. This is also how you run an installer from an ISO and install to a disk. The settings are in
 [configuration](configuration.md#booting-through-uefi); this page walks through using them.
 
-To generate a ready-to-boot ISO install VM inside a setup workspace (including sparse disk creation and OVMF discovery),
-run `tools/natemu-setup vm iso NAME --iso /path/to/installer.iso` and start it with `natemu-run NAME`.
+To generate a ready-to-boot ISO install VM inside a setup workspace (with thin-provisioned `qcow2` or `raw` disk,
+SATA/virtio bus, CD-ROM media, optional driver ISO, `virtio-gpu`/`bochs`/headless display, tablet, HD Audio, and OVMF
+discovery), run `tools/natemu-setup vm` (guided) or `tools/natemu-setup vm iso NAME --iso /path/to/installer.iso` and
+start it with `natemu-run NAME`. To boot an existing UEFI disk image, run `tools/natemu-setup vm disk NAME --disk PATH`.
 
 ## What you need
 

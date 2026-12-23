@@ -123,6 +123,32 @@ class SetupLibTests(unittest.TestCase):
             with self.assertRaises(setup_lib.SetupError):
                 setup_lib.validate_vm_name(bad)
 
+        self.assertEqual(setup_lib.normalize_disk_bus("virtio-pci", uefi=True), "virtio")
+        self.assertEqual(setup_lib.normalize_disk_bus("virtio-mmio", uefi=False), "mmio")
+        self.assertEqual(setup_lib.normalize_disk_bus("sata", uefi=True), "sata")
+        with self.assertRaisesRegex(setup_lib.SetupError, "UEFI"):
+            setup_lib.normalize_disk_bus("mmio", uefi=True)
+        self.assertEqual(setup_lib.parse_forwards(["2222:22, tcp:8080:80", "2223"]), ["2222:22", "tcp:8080:80", "2223:22"])
+        with self.assertRaises(setup_lib.SetupError):
+            setup_lib.parse_forwards(["bad-port"])
+
+    def test_create_qcow2_image_uses_qemu_img_and_errors_cleanly_when_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            img = Path(tmp) / "disk.qcow2"
+            with patch.object(setup_lib, "find_qemu_img", return_value=None):
+                with self.assertRaisesRegex(setup_lib.SetupError, "qemu-img"):
+                    setup_lib.create_qcow2_image(img, 1024 * 1024)
+            with self.assertRaisesRegex(setup_lib.SetupError, "512"):
+                setup_lib.create_qcow2_image(img, 500)
+
+            real_qemu_img = setup_lib.find_qemu_img()
+            if real_qemu_img:
+                setup_lib.create_qcow2_image(img, 64 * 1024 * 1024)
+                self.assertTrue(img.is_file())
+                self.assertLess(img.stat().st_size, 1024 * 1024)  # thin-provisioned
+                chk = subprocess.run([real_qemu_img, "check", "-q", str(img)], capture_output=True, text=True)
+                self.assertEqual(chk.returncode, 0, chk.stderr)
+
     def test_find_and_stage_ovmf_precedence_and_guards(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -207,6 +233,68 @@ class SetupLibTests(unittest.TestCase):
             self.assertEqual(parsed["machine"]["ram"], "2G")
             self.assertEqual(parsed["machine"]["vcpus"], 2)
 
+    def test_create_debian_vm_mmio_sata_qcow2_desktop_options(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            (ws / "resources").mkdir(parents=True)
+            (ws / "vms").mkdir(parents=True)
+            base = ws / "resources" / setup_lib.DEBIAN_BASE_NAME
+            base.write_bytes(b"\x00" * (4 * 1024 * 1024))
+
+            def fake_extract(disk, outdir=None):
+                d = Path(outdir or Path(disk).parent)
+                (d / "vmlinuz").write_bytes(b"kern")
+                (d / "initrd.img").write_bytes(b"initrd")
+                return "root=PARTUUID=11111111-2222-3333-4444-555555555555"
+
+            with patch.object(setup_lib.boot_files, "find_debugfs", return_value="/usr/bin/true"), \
+                 patch.object(setup_lib.boot_files, "extract_boot_files", side_effect=fake_extract):
+                # 1. MMIO + qcow2 overlay (grown above base size) + virtio-gpu + tablet + hda + accurate fp + multiple forwards
+                with patch.object(setup_lib, "create_qcow2_image") as mock_deb_qcow:
+                    toml_mmio = setup_lib.create_debian_vm(
+                        ws, "deb-mmio",
+                        disk_size="16M",
+                        disk_bus="mmio",
+                        disk_format="qcow2",
+                        display="virtio-gpu",
+                        forwards=["2222:22", "8080:80"],
+                        fp="accurate",
+                        snapshot=True,
+                    )
+                mock_deb_qcow.assert_called_once()
+                txt = toml_mmio.read_text(encoding="utf-8")
+                self.assertIn('transport = { disk = "mmio", nic = "mmio", rng = "mmio" }', txt)
+                self.assertIn("tablet = true", txt)
+                self.assertIn('fp = "accurate"', txt)
+                self.assertIn("console=tty0 console=ttyS0", txt)
+                self.assertIn('path = "disk.qcow2"', txt)
+                self.assertIn(f'backing = "../../resources/{setup_lib.DEBIAN_BASE_NAME}"', txt)
+                self.assertIn("snapshot = true", txt)
+                self.assertIn('forward = ["2222:22", "8080:80"]', txt)
+                self.assertIn('device = "virtio-gpu"', txt)
+                self.assertIn('[audio]\ndevice = "hda"', txt)
+                self.assertIn('[control]\nsocket = "vm.sock"', txt)
+                self.assertFalse((toml_mmio.parent / "disk.raw").exists())
+
+                # 2. SATA + Bochs display with viewer disabled + no network
+                toml_sata = setup_lib.create_debian_vm(
+                    ws, "deb-sata",
+                    disk_size="8M",
+                    disk_bus="sata",
+                    display="bochs",
+                    tablet=False,
+                    audio="none",
+                    control_socket=False,
+                    net=False,
+                )
+                txt2 = toml_sata.read_text(encoding="utf-8")
+                self.assertIn('bus = "sata"', txt2)
+                self.assertIn('device = "bochs"', txt2)
+                self.assertNotIn("tablet = true", txt2)
+                self.assertNotIn("[audio]", txt2)
+                self.assertNotIn("[control]", txt2)
+                self.assertNotIn("[[nic]]", txt2)
+
     def test_create_iso_vm_and_sun_path_and_template(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -216,29 +304,87 @@ class SetupLibTests(unittest.TestCase):
             (ws / "resources" / "OVMF.fd").write_bytes(b"ovmf")
             iso = root / "installer.iso"
             iso.write_bytes(b"iso")
+            drv = root / "virtio-win.iso"
+            drv.write_bytes(b"drv")
 
-            vm_toml = setup_lib.create_iso_vm(ws, "fed", str(iso), disk_size="12M", display=True)
+            # Raw + Bochs + virtio disk ISO media
+            vm_toml = setup_lib.create_iso_vm(
+                ws, "fed", str(iso),
+                disk_size="12M",
+                disk_format="raw",
+                iso_media="disk",
+                display="bochs",
+            )
             self.assertEqual((vm_toml.parent / "disk.raw").stat().st_size, 12 * 1024 * 1024)
             text = vm_toml.read_text(encoding="utf-8")
             self.assertIn('image = "../../resources/OVMF.fd"', text)
             self.assertIn('nvram = "nvram.bin"', text)
             self.assertIn('device = "bochs"', text)
+            self.assertIn("tablet = true", text)
+            self.assertIn('[audio]\ndevice = "hda"', text)
             self.assertIn('socket = "vm.sock"', text)
             self.assertIn("readonly = true", text)
+            self.assertNotIn('media = "cdrom"', text)
+
+            # Windows-style: qcow2 + SATA root + CD-ROM + driver ISO + virtio-gpu + optional viewer off
+            with patch.object(setup_lib, "find_qemu_img", return_value="/usr/bin/qemu-img"), \
+                 patch.object(setup_lib, "create_qcow2_image") as mock_qcow:
+                win_toml = setup_lib.create_iso_vm(
+                    ws, "win10", str(iso),
+                    disk_size="40G",
+                    disk_bus="sata",
+                    disk_format="qcow2",
+                    iso_media="cdrom",
+                    driver_iso=str(drv),
+                    display="virtio-gpu",
+                    control_socket=False,
+                )
+            mock_qcow.assert_called_once()
+            wtxt = win_toml.read_text(encoding="utf-8")
+            self.assertIn('media = "cdrom"', wtxt)
+            self.assertIn('id = "drivers"', wtxt)
+            self.assertIn('bus = "sata"', wtxt)
+            self.assertIn('path = "disk.qcow2"', wtxt)
+            self.assertIn('device = "virtio-gpu"', wtxt)
+            self.assertNotIn("[control]", wtxt)
+
+            # UEFI rejects mmio
+            with self.assertRaisesRegex(setup_lib.SetupError, "UEFI"):
+                setup_lib.create_iso_vm(ws, "badbus", str(iso), disk_bus="mmio", disk_format="raw")
 
             with self.assertRaisesRegex(setup_lib.SetupError, "already exists"):
-                setup_lib.create_iso_vm(ws, "fed", str(iso))
+                setup_lib.create_iso_vm(ws, "fed", str(iso), disk_format="raw")
 
             long_ws = root / ("very-long-workspace-segment-" * 4)
             (long_ws / "resources").mkdir(parents=True)
             (long_ws / "vms").mkdir(parents=True)
             (long_ws / "resources" / "OVMF.fd").write_bytes(b"ovmf")
             with self.assertRaisesRegex(setup_lib.SetupError, "103"):
-                setup_lib.create_iso_vm(long_ws, "myvm", str(iso), display=True)
+                setup_lib.create_iso_vm(long_ws, "myvm", str(iso), disk_format="raw", display=True)
+
+            # Existing disk VM (use / overlay / copy)
+            existing = root / "existing.qcow2"
+            existing.write_bytes(b"QFI\xfb" + b"\x00" * 1024)
+            d_use = setup_lib.create_disk_vm(ws, "imp-use", str(existing), disk_bus="sata", snapshot=True)
+            self.assertIn(f'path = "{existing.resolve()}"', d_use.read_text(encoding="utf-8"))
+            self.assertIn("snapshot = true", d_use.read_text(encoding="utf-8"))
+            d_ov = setup_lib.create_disk_vm(ws, "imp-ov", str(existing), disk_mode="overlay", driver_iso=str(drv))
+            ov_txt = d_ov.read_text(encoding="utf-8")
+            self.assertIn('path = "disk.qcow2"', ov_txt)
+            self.assertIn(f'backing = "{existing.resolve()}"', ov_txt)
+            self.assertIn('id = "drivers"', ov_txt)
+            d_cp = setup_lib.create_disk_vm(ws, "imp-cp", str(existing), disk_mode="copy", display="none")
+            self.assertTrue((d_cp.parent / "disk.qcow2").is_file())
+            self.assertNotIn("[display]", d_cp.read_text(encoding="utf-8"))
 
             tpl = setup_lib.create_template_vm(ws, "tpl")
             self.assertTrue(tpl.is_file())
-            self.assertNotIn("[engine]", tpl.read_text(encoding="utf-8"))
+            tpl_txt = tpl.read_text(encoding="utf-8")
+            self.assertNotIn("\n[engine]\n", tpl_txt)
+            self.assertIn('device = "virtio-gpu"', tpl_txt)
+            self.assertIn('device = "hda"', tpl_txt)
+            self.assertIn('media = "cdrom"', tpl_txt)
+            self.assertIn('bus = "sata"', tpl_txt)
 
     def test_update_guards_dirty_tree_and_detached_head(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -272,13 +418,98 @@ class SetupLibTests(unittest.TestCase):
             self.assertTrue(args.no_viewer)
             self.assertEqual(extra, ["--set", "machine.ram=8G"])
 
+    def test_natemu_run_viewer_respawns_on_reset_and_stops_on_user_close(self):
+        import io
+        import threading
+
+        self.assertEqual(natemu_run._should_respawn_viewer(0, "natemu-viewer: the VM stopped (reset)\n"), (True, True))
+        self.assertEqual(natemu_run._should_respawn_viewer(0, ""), (False, False))
+        self.assertEqual(natemu_run._should_respawn_viewer(0, "natemu-viewer: the VM stopped (poweroff)\n"), (False, False))
+        self.assertEqual(
+            natemu_run._should_respawn_viewer(1, "natemu-viewer: control socket vm.sock: Connection refused\n"),
+            (True, False),
+        )
+        self.assertEqual(natemu_run._should_respawn_viewer(1, "natemu-viewer: Metal unsupported\n"), (False, False))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sock = Path(tmp) / "vm.sock"
+            sock.write_bytes(b"s1")
+
+            class FakeVm:
+                def poll(self):
+                    return None
+
+            launches = []
+
+            class FakeViewer:
+                def __init__(self, rc, err):
+                    self._rc = rc
+                    self.stderr = io.StringIO(err)
+
+                def poll(self):
+                    return self._rc
+
+                def wait(self, timeout=None):
+                    return self._rc
+
+            def fake_popen(cmd, **kwargs):
+                idx = len(launches)
+                launches.append(cmd)
+                if idx == 0:
+                    # Simulate guest reset: replace socket with a new inode right as viewer exits.
+                    sock.unlink()
+                    sock.write_bytes(b"s2")
+                    return FakeViewer(0, "natemu-viewer: the VM stopped (reset)\n")
+                # Second run: user closes the window cleanly -> must not respawn.
+                return FakeViewer(0, "")
+
+            stop = threading.Event()
+            holder = []
+            with patch.object(natemu_run.subprocess, "Popen", side_effect=fake_popen):
+                natemu_run._manage_viewer(
+                    Path("/bin/viewer"),
+                    sock,
+                    FakeVm(),
+                    stop,
+                    holder,
+                    poll_interval=0.01,
+                )
+            self.assertEqual(len(launches), 2)
+
     def test_cli_parser_subcommands(self):
         p = natemu_setup.build_parser()
-        a = p.parse_args(["--workspace", "/tmp/w", "vm", "iso", "fed", "--iso", "f.iso", "--disk-size", "30G", "--no-display"])
+        a = p.parse_args([
+            "--workspace", "/tmp/w", "vm", "iso", "win",
+            "--iso", "w.iso", "--driver-iso", "virtio.iso",
+            "--disk-bus", "sata", "--disk-format", "qcow2",
+            "--disk-size", "40G", "--display", "virtio-gpu",
+            "--no-viewer", "--no-tablet", "--audio", "none",
+            "--forward", "3389:3389", "--fp", "accurate",
+        ])
         self.assertEqual(a.workspace, "/tmp/w")
         self.assertEqual(a.vm_kind, "iso")
-        self.assertEqual(a.disk_size, "30G")
-        self.assertTrue(a.no_display)
+        self.assertEqual(a.driver_iso, "virtio.iso")
+        self.assertEqual(a.disk_bus, "sata")
+        self.assertEqual(a.disk_format, "qcow2")
+        self.assertEqual(a.disk_size, "40G")
+        self.assertEqual(a.display, "virtio-gpu")
+        self.assertFalse(a.control_socket)
+        self.assertFalse(a.tablet)
+        self.assertEqual(a.audio, "none")
+        self.assertEqual(a.forwards, ["3389:3389"])
+        self.assertEqual(a.fp, "accurate")
+
+        d = p.parse_args([
+            "vm", "debian", "d1", "--disk-bus", "mmio", "--disk-format", "qcow2",
+            "--display", "bochs", "--tablet", "--audio", "hda", "--snapshot", "--no-net",
+        ])
+        self.assertEqual((d.vm_kind, d.disk_bus, d.disk_format, d.display), ("debian", "mmio", "qcow2", "bochs"))
+        self.assertTrue(d.tablet)
+        self.assertTrue(d.snapshot)
+        self.assertTrue(d.no_net)
+
+        e = p.parse_args(["vm", "disk", "imp", "--disk", "a.qcow2", "--disk-mode", "overlay", "--disk-bus", "sata"])
+        self.assertEqual((e.vm_kind, e.disk, e.disk_mode, e.disk_bus), ("disk", "a.qcow2", "overlay", "sata"))
 
         b = p.parse_args(["update", "--rev", "main", "--debug"])
         self.assertEqual((b.command, b.rev, b.debug), ("update", "main", True))
