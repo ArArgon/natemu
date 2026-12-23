@@ -1,0 +1,579 @@
+# Every check of this family's drivers. Written by `natemu-test lock`; do not edit (docs/dev/testing.md, "A test driver").
+
+[bench-run/boot-natemu]
+  boot-natemu
+
+[bench-run/boot-qemu]
+  boot-qemu
+
+[bench-run/guest-7zip]
+  guest-7zip
+
+[bench-run/guest-7zip-sample]
+  guest-7zip-sample
+
+[bench-run/guest-avx]
+  guest-avx
+
+[bench-run/guest-build]
+  guest-build
+
+[bench-run/guest-build-pti]
+  guest-build-pti
+
+[bench-run/guest-build-sample]
+  guest-build-sample
+
+[bench-run/guest-build-sample-4]
+  guest-build-sample-4
+
+[bench-run/guest-coldtrip-profile]
+  guest-coldtrip-profile
+
+[bench-run/guest-cray]
+  guest-cray
+
+[bench-run/guest-cray-strict]
+  guest-cray-strict
+
+[bench-run/guest-cray-strict-qemu]
+  guest-cray-strict-qemu
+
+[bench-run/guest-cray-strict-sample-4]
+  guest-cray-strict-sample-4
+
+[bench-run/guest-cray32]
+  guest-cray32
+
+[bench-run/guest-cray32-small]
+  guest-cray32-small
+
+[bench-run/guest-cray32-small-profile]
+  guest-cray32-small-profile
+
+[bench-run/guest-cray32-small-qemu]
+  guest-cray32-small-qemu
+
+[bench-run/guest-cray32-sse2]
+  guest-cray32-sse2
+
+[bench-run/guest-cray32-sse2-small]
+  guest-cray32-sse2-small
+
+[bench-run/guest-cray32-sse2-small-qemu]
+  guest-cray32-sse2-small-qemu
+
+[bench-run/guest-cray32-strict]
+  guest-cray32-strict
+
+[bench-run/guest-cray32-strict-small]
+  guest-cray32-strict-small
+
+[bench-run/guest-cray32-strict-small-qemu]
+  guest-cray32-strict-small-qemu
+
+[bench-run/guest-hackbench]
+  guest-hackbench
+
+[bench-run/guest-hackbench-profile]
+  guest-hackbench-profile
+
+[bench-run/guest-hackbench-pti]
+  guest-hackbench-pti
+
+[bench-run/guest-hackbench-pti-profile]
+  guest-hackbench-pti-profile
+
+[bench-run/guest-hackbench-sample]
+  guest-hackbench-sample
+
+[bench-run/guest-hackbench32]
+  guest-hackbench32
+
+[bench-run/guest-hackbench32-int80]
+  guest-hackbench32-int80
+
+[bench-run/guest-hackbench32-int80-profile]
+  guest-hackbench32-int80-profile
+
+[bench-run/guest-hackbench32-int80-qemu]
+  guest-hackbench32-int80-qemu
+
+[bench-run/guest-hackbench32-profile]
+  guest-hackbench32-profile
+
+[bench-run/guest-hackbench32-qemu]
+  guest-hackbench32-qemu
+
+[bench-run/guest-locks]
+  guest-locks
+
+[bench-run/guest-locks-sample-4]
+  guest-locks-sample-4
+
+[bench-run/guest-luajit]
+  guest-luajit
+
+[bench-run/guest-luajit-interp]
+  guest-luajit-interp
+
+[bench-run/guest-luajit-sample]
+  guest-luajit-sample
+
+[bench-run/guest-mem]
+  guest-mem
+
+[bench-run/guest-mem-profile]
+  guest-mem-profile
+
+[bench-run/guest-mem-pti]
+  guest-mem-pti
+
+[bench-run/guest-mem-sample]
+  guest-mem-sample
+
+[bench-run/guest-repmicro]
+  guest-repmicro
+
+[bench-run/guest-sampler-check-sample]
+  boot
+  report
+  marks
+  run1/a
+  run1/b
+  run1/d
+  run1/e
+  run2/a
+  run2/b
+  run2/d
+  run2/e
+  c
+  f
+
+[bench-run/guest-sampler-cost]
+  boots
+  build-1/run1
+  build-1/run2
+  hackbench-1/run1
+  hackbench-1/run2
+  build-4/run1
+  build-4/run2
+
+[bench-run/guest-sampler-cost-no-objects]
+  boots
+  build-1/run1
+  build-1/run2
+  hackbench-1/run1
+  hackbench-1/run2
+  build-4/run1
+  build-4/run2
+
+[bench-run/guest-scimark]
+  guest-scimark
+
+[bench-run/guest-scimark-profile]
+  guest-scimark-profile
+
+[bench-run/guest-scimark-qemu]
+  guest-scimark-qemu
+
+[bench-run/guest-scimark-sample]
+  guest-scimark-sample
+
+[bench-run/guest-scimark32]
+  guest-scimark32
+
+[bench-run/guest-scimark32-profile]
+  guest-scimark32-profile
+
+[bench-run/guest-scimark32-qemu]
+  guest-scimark32-qemu
+
+[bench-run/guest-scimark32-sse2]
+  guest-scimark32-sse2
+
+[bench-run/guest-scimark32-sse2-profile]
+  guest-scimark32-sse2-profile
+
+[bench-run/guest-scimark32-sse2-qemu]
+  guest-scimark32-sse2-qemu
+
+[bench-run/guest-scimark32-sse2-sample]
+  guest-scimark32-sse2-sample
+
+[bench-run/guest-sqlite]
+  guest-sqlite
+
+[bench-run/guest-sqlite-sample]
+  guest-sqlite-sample
+
+[bench-run/guest-sqlite32]
+  guest-sqlite32
+
+[bench-run/guest-sqlite32-qemu]
+  guest-sqlite32-qemu
+
+[bench-run/guest-startup32]
+  guest-startup32
+
+[bench-run/guest-startup32-profile]
+  guest-startup32-profile
+
+[bench-run/guest-startup32-qemu]
+  guest-startup32-qemu
+
+[bench-run/guest-startup32-sample]
+  guest-startup32-sample
+
+[bench-run/guest-switch]
+  guest-switch
+
+[bench-run/guest-switch-profile]
+  guest-switch-profile
+
+[bench-run/guest-switch-pti]
+  guest-switch-pti
+
+[bench-run/guest-switch-pti-profile]
+  guest-switch-pti-profile
+
+[bench-run/guest-switch-qemu]
+  guest-switch-qemu
+
+[bench-run/guest-switch-reference]
+  guest-switch-reference
+
+[bench-run/guest-zstd]
+  guest-zstd
+
+[bench-run/guest-zstd-qemu]
+  guest-zstd-qemu
+
+[bench-run/guest-zstd-sample]
+  guest-zstd-sample
+
+[bench-run/micro-natemu]
+  int
+  mem64
+  mem4096
+  call
+  branchy
+  mixed
+
+[bench-run/micro-qemu]
+  int
+  mem64
+  mem4096
+  call
+  branchy
+  mixed
+
+[bench-smp/smp-det]
+  disjoint-lcg@2/multi
+  disjoint-lcg@2/single
+  disjoint-lcg@4/multi
+  disjoint-lcg@4/single
+  shared-ro@2/multi
+  shared-ro@2/single
+  shared-ro@4/multi
+  shared-ro@4/single
+  handshake@2/multi
+  handshake@2/single
+  handshake@4/multi
+  handshake@4/single
+  token-ring@2/multi
+  token-ring@2/single
+  token-ring@4/multi
+  token-ring@4/single
+  xchg-lock@2/multi
+  xchg-lock@2/single
+  xchg-lock@4/multi
+  xchg-lock@4/single
+  lock-counter@2/multi
+  lock-counter@2/single
+  lock-counter@4/multi
+  lock-counter@4/single
+  neg-race@2/multi
+  neg-race@2/single
+  neg-race@4/multi
+  neg-race@4/single
+  neg-private@2/multi
+  neg-private@2/single
+  neg-private@4/multi
+  neg-private@4/single
+
+[bench-smp/smp-litmus]
+  sb/multi
+  sb/single
+  mp/multi
+  mp/single
+
+[bench-smp/smp-selftest]
+  selftest
+
+[census-check/census-check]
+  census-check
+
+[census/guest-build-census]
+  census
+
+[census/guest-hackbench-census]
+  census
+
+[census/guest-luajit-census]
+  census
+
+[census/guest-scimark32-sse2-census]
+  census
+
+[census/guest-sqlite-census]
+  census
+
+[census/guest-startup32-census]
+  census
+
+[census/guest-zstd-census]
+  census
+
+[census/io5-solo32-census]
+  census
+
+[compat-tls/compat-tls-natemu]
+  flat
+  fs
+  gs
+  fs-flat-limit
+  mixed-flat
+  mixed-fs
+  mixed-fs-flat-limit
+
+[debug/speedometer-desktop-profile]
+  speedometer-desktop-profile
+
+[debug/speedometer-pcid-study]
+  speedometer-pcid-study
+
+[debug/speedometer-profile]
+  speedometer-profile
+
+[debug/speedometer-profile-fa-off]
+  speedometer-profile-fa-off
+
+[debug/speedometer-profile-warm]
+  speedometer-profile-warm
+
+[debug/speedometer-sample]
+  speedometer-sample
+
+[debug/web-tooling-profile]
+  web-tooling-profile
+
+[debug/web-tooling-rerun]
+  web-tooling-rerun
+
+[debug/web-tooling-sample]
+  web-tooling-sample
+
+[desktop/desktop-kde]
+  boot-1
+
+[desktop/desktop-kde-browser]
+  boot-1
+
+[desktop/desktop-kde-browser-profile]
+  boot-1
+
+[desktop/desktop-kde-browser-profile-warm]
+  boot-0
+  boot-1
+
+[desktop/desktop-kde-browser-sample]
+  boot-1
+  sample-report
+
+[desktop/desktop-kde-click-profile]
+  boot-1
+
+[desktop/desktop-kde-click-sample]
+  boot-1
+  sample-report
+
+[desktop/desktop-kde-kvm]
+  boot-1
+
+[desktop/desktop-kde-profile]
+  boot-1
+
+[desktop/desktop-kde-profile-norandmaps]
+  boot-1
+
+[desktop/desktop-kde-profile-warm]
+  boot-0
+  boot-1
+
+[desktop/desktop-kde-profile-warm-8g]
+  boot-0
+  boot-1
+
+[desktop/desktop-kde-sample]
+  boot-1
+  sample-report
+
+[desktop/desktop-kde-webtooling-profile]
+  boot-1
+
+[desktop/desktop-kde-webtooling-profile-warm]
+  boot-0
+  boot-1
+
+[display/display-fill]
+  display-fill
+
+[display/display-fill-qemu]
+  display-fill
+
+[fw-boot-debug/fw-boot-analyze-natemu]
+  natemu-1cpu-cold
+
+[fw-boot-debug/fw-boot-analyze-nomit-natemu]
+  natemu-1cpu-cold
+
+[fw-boot-debug/fw-boot-analyze-nomit-qemu]
+  qemu-1cpu-cold
+
+[fw-boot-debug/fw-boot-analyze-qemu]
+  qemu-1cpu-cold
+
+[fw-boot-debug/fw-boot-analyze-specbar-natemu]
+  natemu-1cpu-cold
+
+[fw-boot-debug/fw-boot-debuglog-24mhz-natemu]
+  natemu-1cpu-cold
+
+[fw-boot-debug/fw-boot-debuglog-i8042-qemu]
+  qemu-1cpu-cold
+
+[fw-boot-debug/fw-boot-debuglog-natemu]
+  natemu-1cpu-cold
+
+[fw-boot-debug/fw-boot-debuglog-nops2-natemu]
+  natemu-1cpu-cold
+
+[fw-boot-debug/fw-boot-debuglog-qemu]
+  qemu-1cpu-cold
+
+[fw-boot/fw-boot-natemu]
+  natemu-1cpu-cold
+  natemu-1cpu-fill
+  natemu-1cpu-warm
+  natemu-4cpu-cold
+  natemu-4cpu-fill
+  natemu-4cpu-warm
+
+[fw-boot/fw-boot-natemu-24mhz]
+  natemu-1cpu-cold
+  natemu-1cpu-fill
+  natemu-1cpu-warm
+  natemu-4cpu-cold
+  natemu-4cpu-fill
+  natemu-4cpu-warm
+
+[fw-boot/fw-boot-qemu]
+  qemu-1cpu-cold
+  qemu-4cpu-cold
+
+[fw-boot/fw-boot-qemu-arm64-hvf]
+  qemu-1cpu-cold
+  qemu-4cpu-cold
+
+[fw-boot/fw-boot-qemu-modern]
+  qemu-1cpu-cold
+  qemu-4cpu-cold
+
+[geekbench/geekbench-natemu]
+  geekbench-natemu
+
+[geekbench/geekbench-qemu]
+  geekbench-qemu
+
+[glmark2/glmark2-kvm]
+  glmark2-kvm
+
+[glmark2/glmark2-kvm-sse41]
+  glmark2-kvm-sse41
+
+[glmark2/glmark2-natemu]
+  glmark2-natemu
+
+[glmark2/glmark2-natemu-sse41]
+  glmark2-natemu-sse41
+
+[glmark2/glmark2-qemu]
+  glmark2-qemu
+
+[glmark2/glmark2-qemu-sse41]
+  glmark2-qemu-sse41
+
+[io5/io5-solo]
+  use
+  verify
+
+[io5/io5-solo32]
+  use
+  verify
+
+[io5/io5-solo32-profile]
+  use
+  verify
+
+[io5/io5-solo32-qemu]
+  use
+  verify
+
+[io5/io5-solo32-reference]
+  use
+  verify
+
+[io5/io5-solo32-sample]
+  use
+  verify
+  samples
+
+[mixed-far/mixed-far-natemu]
+  mixed-cost
+
+[mixed-far/mixed-far-natemu-profile]
+  mixed-cost
+
+[mixed-far/mixed-far-qemu]
+  mixed-cost
+
+[paper/guest-paper]
+  guest-paper
+
+[paper/guest-paper-noafp]
+  guest-paper-noafp
+
+[paper/guest-paper-noafp-profile]
+  guest-paper-noafp-profile
+
+[speedometer/speedometer-kvm]
+  speedometer-kvm
+
+[speedometer/speedometer-natemu]
+  speedometer-natemu
+
+[speedometer/speedometer-natemu-pti]
+  speedometer-natemu-pti
+
+[speedometer/speedometer-natemu-warm]
+  speedometer-natemu-warm
+
+[speedometer/speedometer-qemu]
+  speedometer-qemu
+
+[web-tooling/web-tooling-natemu]
+  web-tooling-natemu
+
+[web-tooling/web-tooling-qemu]
+  web-tooling-qemu

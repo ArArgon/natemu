@@ -1,0 +1,336 @@
+# Every check of this family's drivers. Written by `natemu-test lock`; do not edit (docs/dev/testing.md, "A test driver").
+
+[boot/boot-fexc]
+  startup-mailbox-n2
+  startup-no-mailbox-n2
+
+[boot/boot-i386]
+  i386-n1
+
+[boot/boot-smoke]
+  boot-n1
+  boot-n4
+  cancel-n4
+  cancel-group-n4
+  stdin-n1
+  stdin-quit-n1
+
+[boot/boot-startup]
+  startup-mailbox-n2
+  startup-no-mailbox-n2
+  startup-mailbox-n4
+  startup-no-mailbox-n4
+
+[boot/boot-startup-pcid]
+  startup-mailbox-n2
+  startup-no-mailbox-n2
+
+[boot/boot-startup-pcid-check]
+  startup-mailbox-n2
+  startup-no-mailbox-n2
+
+[boot/boot-startup-profile]
+  startup-mailbox-n2
+  startup-no-mailbox-n2
+
+[boot/boot-startup-regions]
+  startup-mailbox-n2-regions2
+  startup-no-mailbox-n2-regions2
+
+[boot/boot-startup-small-pool]
+  startup-mailbox-n2-pool285
+  startup-no-mailbox-n2-pool285
+
+[boot/l1]
+  check/debian
+  check/debian-initrd
+  check/debian-initrd-3g
+  check/debian-128m
+  check/synthetic
+  check/synthetic-64m-initrd
+  check/synthetic-fixed
+  check/synthetic-2.15
+  check/synthetic-stale-write-fields
+  check/control-ZP-SENTINEL
+  check/control-IDENT-MAP
+  check/control-CMD-TERM
+  rejections/debian-truncated-header
+  rejections/debian-boot-flag
+  rejections/debian-magic
+  rejections/debian-version-2.11
+  rejections/debian-jump-opcode
+  rejections/debian-header-end-low
+  rejections/debian-header-end-high
+  rejections/debian-not-loaded-high
+  rejections/debian-not-64bit
+  rejections/debian-alignment-not-pow2
+  rejections/debian-alignment-zero
+  rejections/debian-init-size-zero
+  rejections/debian-fixed-pref-zero
+  rejections/debian-truncated-image
+  rejections/debian-syssize-huge
+  rejections/debian-payload-outside
+  rejections/synthetic-truncated-header
+  rejections/synthetic-boot-flag
+  rejections/synthetic-magic
+  rejections/synthetic-version-2.11
+  rejections/synthetic-jump-opcode
+  rejections/synthetic-header-end-low
+  rejections/synthetic-header-end-high
+  rejections/synthetic-not-loaded-high
+  rejections/synthetic-not-64bit
+  rejections/synthetic-alignment-not-pow2
+  rejections/synthetic-alignment-zero
+  rejections/synthetic-init-size-zero
+  rejections/synthetic-fixed-pref-zero
+  rejections/synthetic-truncated-image
+  rejections/synthetic-syssize-huge
+  rejections/synthetic-payload-outside
+  rejections/ram-below-map
+  rejections/ram-not-2mib
+  rejections/kernel-window
+  rejections/initrd-room
+  rejections/cmdline-size
+  rejections/tables-outside-nvs
+  rejections/fixed-over-zero-page
+  rejections/fixed-over-gdt
+  rejections/pref-overflow
+
+[boot/l2]
+  n1
+  n2
+  n3
+  n4
+  n1-no-mailbox
+  n2-no-mailbox
+  n3-no-mailbox
+  n4-no-mailbox
+  n1-devices
+  n2-devices
+  n3-devices
+  n4-devices
+  n1-pci
+  n2-pci
+  n3-pci
+  n4-pci
+
+[boot/l2-iasl]
+  n1
+  n2
+  n3
+  n4
+  n1-devices
+  n2-devices
+  n3-devices
+  n4-devices
+  n1-pci
+  n2-pci
+  n3-pci
+  n4-pci
+
+[exit-fw/exit-ap-kvm]
+  program-kvm N=1
+  program-kvm N=2
+  program-kvm N=4
+  program-kvm N=8
+
+[exit-fw/exit-ap-natemu]
+  program-natemu N=1
+  program-natemu N=2
+  program-natemu N=4
+  program-natemu N=8
+
+[exit-fw/exit-ap-qemu]
+  program-qemu N=1
+  program-qemu N=2
+  program-qemu N=4
+  program-qemu N=8
+
+[exit-fw/exit-fw-kvm]
+  firmware-kvm N=1
+  firmware-kvm N=2
+  firmware-kvm N=4
+  firmware-kvm N=8
+
+[exit-fw/exit-fw-natemu]
+  firmware-natemu N=1
+  firmware-natemu N=2
+  firmware-natemu N=4
+  firmware-natemu N=8
+
+[exit-fw/exit-fw-qemu]
+  firmware-qemu N=1
+  firmware-qemu N=2
+  firmware-qemu N=4
+  firmware-qemu N=8
+
+[fw-debian/fw-debian-natemu-1]
+  fw-debian-natemu-1
+
+[fw-debian/fw-debian-natemu-2]
+  fw-debian-natemu-2
+
+[fw-debian/fw-debian-natemu-4]
+  fw-debian-natemu-4
+
+[fw-debian/fw-debian-qemu]
+  fw-debian-qemu-1
+
+[fw-debian/fw-debian-reboot-natemu]
+  fw-debian-reboot-natemu-2
+
+[fw-debian/fw-debian-sata-natemu]
+  fw-debian-sata-natemu-1
+
+[fw-debian/fw-debian-vars-natemu]
+  fw-debian-vars-natemu-2
+
+[fw-install-debian/fw-install-debian-natemu]
+  fw-install-debian-natemu/install
+  fw-install-debian-natemu/fresh-boot
+  fw-install-debian-natemu/guest
+  fw-install-debian-natemu/shell-launch
+
+[fw-install-debian/fw-install-debian-net-natemu]
+  fw-install-debian-net-natemu/install
+  fw-install-debian-net-natemu/fresh-boot
+  fw-install-debian-net-natemu/guest
+  fw-install-debian-net-natemu/shell-launch
+
+[fw-install-debian/fw-install-debian-noremovable-natemu]
+  fw-install-debian-noremovable-natemu/install
+  fw-install-debian-noremovable-natemu/fresh-boot
+  fw-install-debian-noremovable-natemu/shell-launch
+
+[fw-install-debian/fw-install-debian-noremovable-qemu]
+  fw-install-debian-noremovable-qemu/install
+  fw-install-debian-noremovable-qemu/fresh-boot
+  fw-install-debian-noremovable-qemu/shell-launch
+
+[fw-install-debian/fw-install-debian-qemu]
+  fw-install-debian-qemu/install
+  fw-install-debian-qemu/fresh-boot
+  fw-install-debian-qemu/shell-launch
+
+[fw-install-fedora/fw-install-fedora-natemu]
+  fw-install-fedora-natemu/install
+  fw-install-fedora-natemu/fresh-boot
+  fw-install-fedora-natemu/guest
+  fw-install-fedora-natemu/shell-launch
+
+[fw-install-fedora/fw-install-fedora-net-natemu]
+  fw-install-fedora-net-natemu/install
+  fw-install-fedora-net-natemu/fresh-boot
+  fw-install-fedora-net-natemu/guest
+  fw-install-fedora-net-natemu/shell-launch
+
+[fw-install-fedora/fw-install-fedora-qemu]
+  fw-install-fedora-qemu/install
+  fw-install-fedora-qemu/fresh-boot
+  fw-install-fedora-qemu/shell-launch
+
+[fw-installer-fedora/fw-installer-fedora-natemu]
+  fw-installer-fedora-natemu
+
+[fw-installer-fedora/fw-installer-fedora-qemu]
+  fw-installer-fedora-qemu
+
+[fw-installer-gui-debian/fw-installer-gui-debian-natemu]
+  fw-installer-gui-debian-natemu
+
+[fw-installer-gui-fedora/fw-installer-gui-fedora-natemu]
+  fw-installer-gui-fedora-natemu
+
+[fw-installer/fw-installer-cdrom-natemu]
+  fw-installer-cdrom-natemu
+
+[fw-installer/fw-installer-natemu]
+  fw-installer-natemu
+
+[fw-installer/fw-installer-qemu]
+  fw-installer-qemu
+
+[fw-shell/fw-countdown-24mhz-natemu]
+  fw-shell
+
+[fw-shell/fw-countdown-esc-24mhz-natemu]
+  fw-shell
+
+[fw-shell/fw-countdown-esc-natemu]
+  fw-shell
+
+[fw-shell/fw-countdown-natemu]
+  fw-shell
+
+[fw-shell/fw-shell-natemu]
+  fw-shell
+
+[fw-shell/fw-shell-natemu-2g]
+  fw-shell
+
+[fw-shell/fw-shell-natemu-4k]
+  fw-shell
+
+[fw-shell/fw-shell-natemu-4k-256]
+  fw-shell
+
+[fw-shell/fw-shell-natemu-qemu-edk2]
+  fw-shell
+
+[fw-shell/fw-shell-natemu-reset-exit]
+  fw-shell
+
+[fw-shell/fw-shell-natemu-stock-pair]
+  fw-shell
+
+[fw-shell/fw-shell-natemu-virtio-gpu]
+  fw-shell
+
+[kvm-unit-tests/kut-kvm]
+  smptest-kvm N=1
+  smptest-kvm N=2
+  smptest-kvm N=3
+  smptest-kvm N=4
+  dummy-kvm N=1
+  dummy-kvm N=2
+  dummy-kvm N=3
+  dummy-kvm N=4
+  smptest 16- and 32-bit code
+  dummy 16- and 32-bit code
+
+[kvm-unit-tests/kut-natemu]
+  smptest-natemu N=1
+  smptest-natemu N=2
+  smptest-natemu N=3
+  smptest-natemu N=4
+  dummy-natemu N=1
+  dummy-natemu N=2
+  dummy-natemu N=3
+  dummy-natemu N=4
+
+[kvm-unit-tests/kut-qemu]
+  smptest-qemu N=1
+  smptest-qemu N=2
+  smptest-qemu N=3
+  smptest-qemu N=4
+  dummy-qemu N=1
+  dummy-qemu N=2
+  dummy-qemu N=3
+  dummy-qemu N=4
+  smptest 16- and 32-bit code
+  dummy 16- and 32-bit code
+
+[ovmf-24mhz-pcd/ovmf-24mhz-pcd]
+  pcd-override
+
+[ovmf/ovmf-kvm]
+  reset-kvm
+  main32-kvm
+
+[ovmf/ovmf-natemu]
+  reset-natemu
+  main32-natemu
+
+[ovmf/ovmf-qemu]
+  reset-qemu
+  main32-qemu

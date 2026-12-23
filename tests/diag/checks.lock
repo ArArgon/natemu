@@ -1,0 +1,10 @@
+# Every check of this family's drivers. Written by `natemu-test lock`; do not edit (docs/dev/testing.md, "A test driver").
+
+[diag/host-wait]
+  result
+
+[diag/spin]
+  result
+
+[diag/unsupported]
+  result

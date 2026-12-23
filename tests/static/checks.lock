@@ -1,0 +1,5397 @@
+# Every check of this family's drivers. Written by `natemu-test lock`; do not edit (docs/dev/testing.md, "A test driver").
+
+[asm32/fexc-asm32]
+  FEX_bugs/GOT_calculation.asm
+  FEX_bugs/IMUL_garbagedata.asm
+  FEX_bugs/InlineSyscall.asm
+  FEX_bugs/InvertedCarrySet.asm
+  FEX_bugs/LoopAddressSizeCheck.asm
+  FEX_bugs/SignExtendBug.asm
+  FEX_bugs/SubAddrBug.asm
+  FEX_bugs/TelemetryFlags.asm
+  FEX_bugs/VEXW_Bug.asm
+  FEX_bugs/adc.asm
+  FEX_bugs/rep_lods_bug.asm
+  FEX_bugs/x87_unordered_cmp_fix_32.asm
+  Primary/Loops.asm
+  Primary/Pop_Segments.asm
+  Primary/Primary_00.asm
+  Primary/Primary_00_2.asm
+  Primary/Primary_00_3.asm
+  Primary/Primary_27.asm
+  Primary/Primary_2F.asm
+  Primary/Primary_37.asm
+  Primary/Primary_3F.asm
+  Primary/Primary_60.asm
+  Primary/Primary_60_2.asm
+  Primary/Primary_61.asm
+  Primary/Primary_61_2.asm
+  Primary/Primary_8C.asm
+  Primary/Primary_8C_2.asm
+  Primary/Primary_8D.asm
+  Primary/Primary_A0.asm
+  Primary/Primary_A2.asm
+  Primary/Primary_A6.asm
+  Primary/Primary_A6_REP.asm
+  Primary/Primary_A6_REPNE.asm
+  Primary/Primary_A6_REPNE_Equal.asm
+  Primary/Primary_A6_REP_Equal.asm
+  Primary/Primary_A6_REP_Smaller.asm
+  Primary/Primary_A6_REP_down.asm
+  Primary/Primary_A6_REP_down_Equal.asm
+  Primary/Primary_A6_down.asm
+  Primary/Primary_A7_dword.asm
+  Primary/Primary_A7_dword_down.asm
+  Primary/Primary_A7_word.asm
+  Primary/Primary_A7_word_down.asm
+  Primary/Primary_AE.asm
+  Primary/Primary_AE_REP.asm
+  Primary/Primary_AE_REPNE.asm
+  Primary/Primary_AE_REPNE_down.asm
+  Primary/Primary_AE_REP_down.asm
+  Primary/Primary_AF_REP_dword.asm
+  Primary/Primary_AF_REP_word.asm
+  Primary/Primary_C9.asm
+  Primary/Primary_CE.asm
+  Primary/Primary_CF.asm
+  Primary/Primary_D4.asm
+  Primary/Primary_D5.asm
+  Primary/Primary_D6.asm
+  Primary/Primary_E3.asm
+  Primary/Primary_E8.asm
+  Primary/Primary_E8_2.asm
+  Primary/Primary_E9.asm
+  Primary/Primary_E9_2.asm
+  Primary/Push_Segments.asm
+  PrimaryGroup/3_F6_05.asm
+  PrimaryGroup/5_FF_02.asm
+  PrimaryGroup/5_FF_02_2.asm
+  PrimaryGroup/5_FF_02_3.asm
+  Secondary/07_XX_00.asm
+  Secondary/07_XX_04.asm
+  Secondary/15_XX_0.asm
+  SecondaryModRM/Reg_7_1.asm
+  SecondaryModRM/Reg_7_4_2.asm
+  TwoByte/0F_82.asm
+  TwoByte/0F_82_2.asm
+  VEX/vgather_qpd_128bit_1xdisp_overflow.asm
+  VEX/vgather_qpd_128bit_2xdisp_overflow.asm
+  VEX/vgather_qpd_128bit_4xdisp_overflow.asm
+  VEX/vgather_qpd_128bit_8xdisp_overflow.asm
+  VEX/vgather_qpd_256bit_1xdisp_overflow.asm
+  VEX/vgather_qpd_256bit_2xdisp_overflow.asm
+  VEX/vgather_qpd_256bit_4xdisp_overflow.asm
+  VEX/vgather_qpd_256bit_8xdisp_overflow.asm
+  VEX/vgather_qps_128bit_1xdisp_overflow.asm
+  VEX/vgather_qps_128bit_2xdisp_overflow.asm
+  VEX/vgather_qps_128bit_4xdisp_overflow.asm
+  VEX/vgather_qps_128bit_8xdisp_overflow.asm
+  VEX/vgather_qps_256bit_1xdisp_overflow.asm
+  VEX/vgather_qps_256bit_2xdisp_overflow.asm
+  VEX/vgather_qps_256bit_4xdisp_overflow.asm
+  VEX/vgather_qps_256bit_8xdisp_overflow.asm
+  VEX/vpgather_qd_128bit_1xdisp_overflow.asm
+  VEX/vpgather_qd_128bit_2xdisp_overflow.asm
+  VEX/vpgather_qd_128bit_4xdisp_overflow.asm
+  VEX/vpgather_qd_128bit_8xdisp_overflow.asm
+  VEX/vpgather_qd_256bit_1xdisp_overflow.asm
+  VEX/vpgather_qd_256bit_2xdisp_overflow.asm
+  VEX/vpgather_qd_256bit_4xdisp_overflow.asm
+  VEX/vpgather_qd_256bit_8xdisp_overflow.asm
+  VEX/vpgather_qq_128bit_1xdisp_overflow.asm
+  VEX/vpgather_qq_128bit_2xdisp_overflow.asm
+  VEX/vpgather_qq_128bit_4xdisp_overflow.asm
+  VEX/vpgather_qq_128bit_8xdisp_overflow.asm
+  VEX/vpgather_qq_256bit_1xdisp_overflow.asm
+  VEX/vpgather_qq_256bit_2xdisp_overflow.asm
+  VEX/vpgather_qq_256bit_4xdisp_overflow.asm
+  VEX/vpgather_qq_256bit_8xdisp_overflow.asm
+  X87/D8_00.asm
+  X87/D8_01.asm
+  X87/D8_04.asm
+  X87/D8_05.asm
+  X87/D8_06.asm
+  X87/D8_07.asm
+  X87/D8_C0.asm
+  X87/D8_C8.asm
+  X87/D8_E0.asm
+  X87/D8_E8.asm
+  X87/D8_F0.asm
+  X87/D8_F0_2.asm
+  X87/D8_F8.asm
+  X87/D9_00.asm
+  X87/D9_02.asm
+  X87/D9_03.asm
+  X87/D9_05.asm
+  X87/D9_06.asm
+  X87/D9_06_2.asm
+  X87/D9_07.asm
+  X87/D9_C0.asm
+  X87/D9_C8.asm
+  X87/D9_D0.asm
+  X87/D9_E0.asm
+  X87/D9_E1.asm
+  X87/D9_E8.asm
+  X87/D9_E9.asm
+  X87/D9_EA.asm
+  X87/D9_EB.asm
+  X87/D9_EC.asm
+  X87/D9_ED.asm
+  X87/D9_EE.asm
+  X87/D9_F0.asm
+  X87/D9_F1.asm
+  X87/D9_F2.asm
+  X87/D9_F3.asm
+  X87/D9_F4.asm
+  X87/D9_F5.asm
+  X87/D9_F6.asm
+  X87/D9_F7.asm
+  X87/D9_F8.asm
+  X87/D9_F9.asm
+  X87/D9_FA.asm
+  X87/D9_FB.asm
+  X87/D9_FC.asm
+  X87/D9_FD.asm
+  X87/D9_FE.asm
+  X87/D9_FF.asm
+  X87/DA_00.asm
+  X87/DA_01.asm
+  X87/DA_04.asm
+  X87/DA_05.asm
+  X87/DA_06.asm
+  X87/DA_07.asm
+  X87/DA_C0.asm
+  X87/DA_C8.asm
+  X87/DA_D0.asm
+  X87/DA_D8.asm
+  X87/DB_00.asm
+  X87/DB_01.asm
+  X87/DB_02.asm
+  X87/DB_03.asm
+  X87/DB_05.asm
+  X87/DB_07.asm
+  X87/DB_C0.asm
+  X87/DB_C8.asm
+  X87/DB_D0.asm
+  X87/DB_D8.asm
+  X87/DB_E2.asm
+  X87/DB_E3.asm
+  X87/DB_E3_2.asm
+  X87/DC_00.asm
+  X87/DC_01.asm
+  X87/DC_04.asm
+  X87/DC_05.asm
+  X87/DC_06.asm
+  X87/DC_07.asm
+  X87/DC_C0.asm
+  X87/DC_C8.asm
+  X87/DC_E0.asm
+  X87/DC_E8.asm
+  X87/DC_F0.asm
+  X87/DC_F8.asm
+  X87/DD_00.asm
+  X87/DD_01.asm
+  X87/DD_02.asm
+  X87/DD_03.asm
+  X87/DD_04.asm
+  X87/DD_04_2.asm
+  X87/DD_07.asm
+  X87/DD_C0.asm
+  X87/DD_D0.asm
+  X87/DD_D8.asm
+  X87/DE_00.asm
+  X87/DE_01.asm
+  X87/DE_04.asm
+  X87/DE_05.asm
+  X87/DE_06.asm
+  X87/DE_07.asm
+  X87/DE_C0.asm
+  X87/DE_C8.asm
+  X87/DE_E0.asm
+  X87/DE_E8.asm
+  X87/DE_F0.asm
+  X87/DE_F8.asm
+  X87/DF_00.asm
+  X87/DF_01.asm
+  X87/DF_02.asm
+  X87/DF_03.asm
+  X87/DF_05.asm
+  X87/DF_07.asm
+  X87/DF_C0.asm
+  X87/DF_E0.asm
+  X87/FST_AddrModes.asm
+  X87/RoundingNeg.asm
+  X87/RoundingPos.asm
+  X87/invalid_div_zero.asm
+  X87/invalid_fcos_infinity.asm
+  X87/invalid_fist_nan.asm
+  X87/invalid_fist_overflow.asm
+  X87/invalid_fist_overflow_16bit.asm
+  X87/invalid_fist_overflow_32bit.asm
+  X87/invalid_fist_overflow_64bit.asm
+  X87/invalid_fprem_infinity.asm
+  X87/invalid_fptan_infinity.asm
+  X87/invalid_fsin_infinity.asm
+  X87/invalid_fsincos_infinity.asm
+  X87/invalid_infinity_fsub_memory.asm
+  X87/invalid_infinity_fsubr_infinity.asm
+  X87/invalid_infinity_mul_zero.asm
+  X87/invalid_infinity_ops.asm
+  X87/invalid_infinity_sub_infinity.asm
+  X87/invalid_neg_infinity_sub_neg_infinity.asm
+  X87/invalid_reduced_precision.asm
+  X87/invalid_simple_test.asm
+  X87/invalid_sqrt_negative.asm
+  X87/valid_fist_16bit.asm
+  X87/valid_operation.asm
+  arpl.asm
+  arpl_2.asm
+
+[fexc-address32/default]
+  inline registers
+  unchecked segments
+  narrow writes
+  forms, default blocks
+  forms, single instructions
+
+[fexc-channel/default]
+  reuse: replies equal the pipe
+  reuse: an empty request ends the server
+  fork: replies equal the pipe
+  fork: an empty request ends the server
+  a reply over the cap is an error reply
+  a reply under the cap goes out whole
+  stdin's EOF ends a sleeping server
+  a request over the request area ends the server
+  refused: channel without a number
+  refused: channel x
+  refused: channel -1
+  refused: channel 99
+  refused: reply cap without a channel
+  refused: a mapping too small
+  refused: a mapping without the magic
+
+[fexc-precision/bits32]
+  matrix32(NO_CODE)
+  matrix32/rol8 [rax],1
+  matrix32/rol8 rcx,1
+  matrix32/rol8 [rax],cl
+  matrix32/rol8 rcx,cl
+  matrix32/rol8 [rax],0
+  matrix32/rol8 rcx,0
+  matrix32/rol8 [rax],5
+  matrix32/rol8 rcx,5
+  matrix32/rol8 [rax],31
+  matrix32/rol8 rcx,31
+  matrix32/rol8 [rax],32
+  matrix32/rol8 rcx,32
+  matrix32/rol8 [rax],255
+  matrix32/rol8 rcx,255
+  matrix32/ror8 [rax],1
+  matrix32/ror8 rcx,1
+  matrix32/ror8 [rax],cl
+  matrix32/ror8 rcx,cl
+  matrix32/ror8 [rax],0
+  matrix32/ror8 rcx,0
+  matrix32/ror8 [rax],5
+  matrix32/ror8 rcx,5
+  matrix32/ror8 [rax],31
+  matrix32/ror8 rcx,31
+  matrix32/ror8 [rax],32
+  matrix32/ror8 rcx,32
+  matrix32/ror8 [rax],255
+  matrix32/ror8 rcx,255
+  matrix32/rcl8 [rax],1
+  matrix32/rcl8 rcx,1
+  matrix32/rcl8 [rax],cl
+  matrix32/rcl8 rcx,cl
+  matrix32/rcl8 [rax],0
+  matrix32/rcl8 rcx,0
+  matrix32/rcl8 [rax],5
+  matrix32/rcl8 rcx,5
+  matrix32/rcl8 [rax],31
+  matrix32/rcl8 rcx,31
+  matrix32/rcl8 [rax],32
+  matrix32/rcl8 rcx,32
+  matrix32/rcl8 [rax],255
+  matrix32/rcl8 rcx,255
+  matrix32/rcr8 [rax],1
+  matrix32/rcr8 rcx,1
+  matrix32/rcr8 [rax],cl
+  matrix32/rcr8 rcx,cl
+  matrix32/rcr8 [rax],0
+  matrix32/rcr8 rcx,0
+  matrix32/rcr8 [rax],5
+  matrix32/rcr8 rcx,5
+  matrix32/rcr8 [rax],31
+  matrix32/rcr8 rcx,31
+  matrix32/rcr8 [rax],32
+  matrix32/rcr8 rcx,32
+  matrix32/rcr8 [rax],255
+  matrix32/rcr8 rcx,255
+  matrix32/shl8 [rax],1
+  matrix32/shl8 rcx,1
+  matrix32/shl8 [rax],cl
+  matrix32/shl8 rcx,cl
+  matrix32/shl8 [rax],0
+  matrix32/shl8 rcx,0
+  matrix32/shl8 [rax],5
+  matrix32/shl8 rcx,5
+  matrix32/shl8 [rax],31
+  matrix32/shl8 rcx,31
+  matrix32/shl8 [rax],32
+  matrix32/shl8 rcx,32
+  matrix32/shl8 [rax],255
+  matrix32/shl8 rcx,255
+  matrix32/shr8 [rax],1
+  matrix32/shr8 rcx,1
+  matrix32/shr8 [rax],cl
+  matrix32/shr8 rcx,cl
+  matrix32/shr8 [rax],0
+  matrix32/shr8 rcx,0
+  matrix32/shr8 [rax],5
+  matrix32/shr8 rcx,5
+  matrix32/shr8 [rax],31
+  matrix32/shr8 rcx,31
+  matrix32/shr8 [rax],32
+  matrix32/shr8 rcx,32
+  matrix32/shr8 [rax],255
+  matrix32/shr8 rcx,255
+  matrix32/sar8 [rax],1
+  matrix32/sar8 rcx,1
+  matrix32/sar8 [rax],cl
+  matrix32/sar8 rcx,cl
+  matrix32/sar8 [rax],0
+  matrix32/sar8 rcx,0
+  matrix32/sar8 [rax],5
+  matrix32/sar8 rcx,5
+  matrix32/sar8 [rax],31
+  matrix32/sar8 rcx,31
+  matrix32/sar8 [rax],32
+  matrix32/sar8 rcx,32
+  matrix32/sar8 [rax],255
+  matrix32/sar8 rcx,255
+  matrix32/cmpxchg8 [rax],rcx
+  matrix32/xadd8 [rax],rcx
+  matrix32/add8 [rax],rcx
+  matrix32/add8 rcx,[rax]
+  matrix32/add8 [rax],imm
+  matrix32/or8 [rax],rcx
+  matrix32/or8 rcx,[rax]
+  matrix32/or8 [rax],imm
+  matrix32/adc8 [rax],rcx
+  matrix32/adc8 rcx,[rax]
+  matrix32/adc8 [rax],imm
+  matrix32/sbb8 [rax],rcx
+  matrix32/sbb8 rcx,[rax]
+  matrix32/sbb8 [rax],imm
+  matrix32/and8 [rax],rcx
+  matrix32/and8 rcx,[rax]
+  matrix32/and8 [rax],imm
+  matrix32/sub8 [rax],rcx
+  matrix32/sub8 rcx,[rax]
+  matrix32/sub8 [rax],imm
+  matrix32/xor8 [rax],rcx
+  matrix32/xor8 rcx,[rax]
+  matrix32/xor8 [rax],imm
+  matrix32/cmp8 [rax],rcx
+  matrix32/cmp8 rcx,[rax]
+  matrix32/cmp8 [rax],imm
+  matrix32/test8 [rax]
+  matrix32/not8 [rax]
+  matrix32/neg8 [rax]
+  matrix32/mul8 [rax]
+  matrix32/imul8 [rax]
+  matrix32/div8 [rax]
+  matrix32/idiv8 [rax]
+  matrix32/div8 rcx
+  matrix32/idiv8 rcx
+  matrix32/inc8 [rax]
+  matrix32/dec8 [rax]
+  matrix32/mov8 [rax],rcx
+  matrix32/mov8 rcx,[rax]
+  matrix32/test8 [rax],rcx
+  matrix32/rol16 [rax],1
+  matrix32/rol16 rcx,1
+  matrix32/rol16 [rax],cl
+  matrix32/rol16 rcx,cl
+  matrix32/rol16 [rax],0
+  matrix32/rol16 rcx,0
+  matrix32/rol16 [rax],5
+  matrix32/rol16 rcx,5
+  matrix32/rol16 [rax],31
+  matrix32/rol16 rcx,31
+  matrix32/rol16 [rax],32
+  matrix32/rol16 rcx,32
+  matrix32/rol16 [rax],255
+  matrix32/rol16 rcx,255
+  matrix32/ror16 [rax],1
+  matrix32/ror16 rcx,1
+  matrix32/ror16 [rax],cl
+  matrix32/ror16 rcx,cl
+  matrix32/ror16 [rax],0
+  matrix32/ror16 rcx,0
+  matrix32/ror16 [rax],5
+  matrix32/ror16 rcx,5
+  matrix32/ror16 [rax],31
+  matrix32/ror16 rcx,31
+  matrix32/ror16 [rax],32
+  matrix32/ror16 rcx,32
+  matrix32/ror16 [rax],255
+  matrix32/ror16 rcx,255
+  matrix32/rcl16 [rax],1
+  matrix32/rcl16 rcx,1
+  matrix32/rcl16 [rax],cl
+  matrix32/rcl16 rcx,cl
+  matrix32/rcl16 [rax],0
+  matrix32/rcl16 rcx,0
+  matrix32/rcl16 [rax],5
+  matrix32/rcl16 rcx,5
+  matrix32/rcl16 [rax],31
+  matrix32/rcl16 rcx,31
+  matrix32/rcl16 [rax],32
+  matrix32/rcl16 rcx,32
+  matrix32/rcl16 [rax],255
+  matrix32/rcl16 rcx,255
+  matrix32/rcr16 [rax],1
+  matrix32/rcr16 rcx,1
+  matrix32/rcr16 [rax],cl
+  matrix32/rcr16 rcx,cl
+  matrix32/rcr16 [rax],0
+  matrix32/rcr16 rcx,0
+  matrix32/rcr16 [rax],5
+  matrix32/rcr16 rcx,5
+  matrix32/rcr16 [rax],31
+  matrix32/rcr16 rcx,31
+  matrix32/rcr16 [rax],32
+  matrix32/rcr16 rcx,32
+  matrix32/rcr16 [rax],255
+  matrix32/rcr16 rcx,255
+  matrix32/shl16 [rax],1
+  matrix32/shl16 rcx,1
+  matrix32/shl16 [rax],cl
+  matrix32/shl16 rcx,cl
+  matrix32/shl16 [rax],0
+  matrix32/shl16 rcx,0
+  matrix32/shl16 [rax],5
+  matrix32/shl16 rcx,5
+  matrix32/shl16 [rax],31
+  matrix32/shl16 rcx,31
+  matrix32/shl16 [rax],32
+  matrix32/shl16 rcx,32
+  matrix32/shl16 [rax],255
+  matrix32/shl16 rcx,255
+  matrix32/shr16 [rax],1
+  matrix32/shr16 rcx,1
+  matrix32/shr16 [rax],cl
+  matrix32/shr16 rcx,cl
+  matrix32/shr16 [rax],0
+  matrix32/shr16 rcx,0
+  matrix32/shr16 [rax],5
+  matrix32/shr16 rcx,5
+  matrix32/shr16 [rax],31
+  matrix32/shr16 rcx,31
+  matrix32/shr16 [rax],32
+  matrix32/shr16 rcx,32
+  matrix32/shr16 [rax],255
+  matrix32/shr16 rcx,255
+  matrix32/sar16 [rax],1
+  matrix32/sar16 rcx,1
+  matrix32/sar16 [rax],cl
+  matrix32/sar16 rcx,cl
+  matrix32/sar16 [rax],0
+  matrix32/sar16 rcx,0
+  matrix32/sar16 [rax],5
+  matrix32/sar16 rcx,5
+  matrix32/sar16 [rax],31
+  matrix32/sar16 rcx,31
+  matrix32/sar16 [rax],32
+  matrix32/sar16 rcx,32
+  matrix32/sar16 [rax],255
+  matrix32/sar16 rcx,255
+  matrix32/popcnt16 cx,[rax]
+  matrix32/cmpxchg16 [rax],rcx
+  matrix32/xadd16 [rax],rcx
+  matrix32/bt16 [rax],rcx
+  matrix32/bts16 [rax],rcx
+  matrix32/btr16 [rax],rcx
+  matrix32/btc16 [rax],rcx
+  matrix32/bt16 [rax],imm
+  matrix32/bts16 [rax],imm
+  matrix32/btr16 [rax],imm
+  matrix32/btc16 [rax],imm
+  matrix32/cmov416 rcx,[rax]
+  matrix32/cmov516 rcx,[rax]
+  matrix32/cmovc16 rcx,[rax]
+  matrix32/cmovf16 rcx,[rax]
+  matrix32/bsf16 rcx,[rax]
+  matrix32/bsr16 rcx,[rax]
+  matrix32/imul16 rcx,[rax]
+  matrix32/imul16 rcx,[rax],7
+  matrix32/movzx16 rcx,byte[rax]
+  matrix32/movsx16 rcx,byte[rax]
+  matrix32/add16 [rax],rcx
+  matrix32/add16 rcx,[rax]
+  matrix32/add16 [rax],imm
+  matrix32/or16 [rax],rcx
+  matrix32/or16 rcx,[rax]
+  matrix32/or16 [rax],imm
+  matrix32/adc16 [rax],rcx
+  matrix32/adc16 rcx,[rax]
+  matrix32/adc16 [rax],imm
+  matrix32/sbb16 [rax],rcx
+  matrix32/sbb16 rcx,[rax]
+  matrix32/sbb16 [rax],imm
+  matrix32/and16 [rax],rcx
+  matrix32/and16 rcx,[rax]
+  matrix32/and16 [rax],imm
+  matrix32/sub16 [rax],rcx
+  matrix32/sub16 rcx,[rax]
+  matrix32/sub16 [rax],imm
+  matrix32/xor16 [rax],rcx
+  matrix32/xor16 rcx,[rax]
+  matrix32/xor16 [rax],imm
+  matrix32/cmp16 [rax],rcx
+  matrix32/cmp16 rcx,[rax]
+  matrix32/cmp16 [rax],imm
+  matrix32/test16 [rax]
+  matrix32/not16 [rax]
+  matrix32/neg16 [rax]
+  matrix32/mul16 [rax]
+  matrix32/imul16 [rax]
+  matrix32/div16 [rax]
+  matrix32/idiv16 [rax]
+  matrix32/div16 rcx
+  matrix32/idiv16 rcx
+  matrix32/inc16 [rax]
+  matrix32/dec16 [rax]
+  matrix32/mov16 [rax],rcx
+  matrix32/mov16 rcx,[rax]
+  matrix32/test16 [rax],rcx
+  matrix32/rol32 [rax],1
+  matrix32/rol32 rcx,1
+  matrix32/rol32 [rax],cl
+  matrix32/rol32 rcx,cl
+  matrix32/rol32 [rax],0
+  matrix32/rol32 rcx,0
+  matrix32/rol32 [rax],5
+  matrix32/rol32 rcx,5
+  matrix32/rol32 [rax],31
+  matrix32/rol32 rcx,31
+  matrix32/rol32 [rax],32
+  matrix32/rol32 rcx,32
+  matrix32/rol32 [rax],255
+  matrix32/rol32 rcx,255
+  matrix32/ror32 [rax],1
+  matrix32/ror32 rcx,1
+  matrix32/ror32 [rax],cl
+  matrix32/ror32 rcx,cl
+  matrix32/ror32 [rax],0
+  matrix32/ror32 rcx,0
+  matrix32/ror32 [rax],5
+  matrix32/ror32 rcx,5
+  matrix32/ror32 [rax],31
+  matrix32/ror32 rcx,31
+  matrix32/ror32 [rax],32
+  matrix32/ror32 rcx,32
+  matrix32/ror32 [rax],255
+  matrix32/ror32 rcx,255
+  matrix32/rcl32 [rax],1
+  matrix32/rcl32 rcx,1
+  matrix32/rcl32 [rax],cl
+  matrix32/rcl32 rcx,cl
+  matrix32/rcl32 [rax],0
+  matrix32/rcl32 rcx,0
+  matrix32/rcl32 [rax],5
+  matrix32/rcl32 rcx,5
+  matrix32/rcl32 [rax],31
+  matrix32/rcl32 rcx,31
+  matrix32/rcl32 [rax],32
+  matrix32/rcl32 rcx,32
+  matrix32/rcl32 [rax],255
+  matrix32/rcl32 rcx,255
+  matrix32/rcr32 [rax],1
+  matrix32/rcr32 rcx,1
+  matrix32/rcr32 [rax],cl
+  matrix32/rcr32 rcx,cl
+  matrix32/rcr32 [rax],0
+  matrix32/rcr32 rcx,0
+  matrix32/rcr32 [rax],5
+  matrix32/rcr32 rcx,5
+  matrix32/rcr32 [rax],31
+  matrix32/rcr32 rcx,31
+  matrix32/rcr32 [rax],32
+  matrix32/rcr32 rcx,32
+  matrix32/rcr32 [rax],255
+  matrix32/rcr32 rcx,255
+  matrix32/shl32 [rax],1
+  matrix32/shl32 rcx,1
+  matrix32/shl32 [rax],cl
+  matrix32/shl32 rcx,cl
+  matrix32/shl32 [rax],0
+  matrix32/shl32 rcx,0
+  matrix32/shl32 [rax],5
+  matrix32/shl32 rcx,5
+  matrix32/shl32 [rax],31
+  matrix32/shl32 rcx,31
+  matrix32/shl32 [rax],32
+  matrix32/shl32 rcx,32
+  matrix32/shl32 [rax],255
+  matrix32/shl32 rcx,255
+  matrix32/shr32 [rax],1
+  matrix32/shr32 rcx,1
+  matrix32/shr32 [rax],cl
+  matrix32/shr32 rcx,cl
+  matrix32/shr32 [rax],0
+  matrix32/shr32 rcx,0
+  matrix32/shr32 [rax],5
+  matrix32/shr32 rcx,5
+  matrix32/shr32 [rax],31
+  matrix32/shr32 rcx,31
+  matrix32/shr32 [rax],32
+  matrix32/shr32 rcx,32
+  matrix32/shr32 [rax],255
+  matrix32/shr32 rcx,255
+  matrix32/sar32 [rax],1
+  matrix32/sar32 rcx,1
+  matrix32/sar32 [rax],cl
+  matrix32/sar32 rcx,cl
+  matrix32/sar32 [rax],0
+  matrix32/sar32 rcx,0
+  matrix32/sar32 [rax],5
+  matrix32/sar32 rcx,5
+  matrix32/sar32 [rax],31
+  matrix32/sar32 rcx,31
+  matrix32/sar32 [rax],32
+  matrix32/sar32 rcx,32
+  matrix32/sar32 [rax],255
+  matrix32/sar32 rcx,255
+  matrix32/shld32 [rax],rcx,0
+  matrix32/shld32 [rax],rcx,1
+  matrix32/shld32 [rax],rcx,5
+  matrix32/shld32 [rax],rcx,31
+  matrix32/shld32 [rax],rcx,32
+  matrix32/shld32 [rax],rcx,63
+  matrix32/shld32 [rax],rcx,255
+  matrix32/shld32 [rax],rcx,cl
+  matrix32/shrd32 [rax],rcx,0
+  matrix32/shrd32 [rax],rcx,1
+  matrix32/shrd32 [rax],rcx,5
+  matrix32/shrd32 [rax],rcx,31
+  matrix32/shrd32 [rax],rcx,32
+  matrix32/shrd32 [rax],rcx,63
+  matrix32/shrd32 [rax],rcx,255
+  matrix32/shrd32 [rax],rcx,cl
+  matrix32/popcnt32 rcx,[rax]
+  matrix32/tzcnt32 rcx,[rax]
+  matrix32/lzcnt32 rcx,[rax]
+  matrix32/andn32 [rax]
+  matrix32/bextr32 [rax]
+  matrix32/bzhi32 [rax]
+  matrix32/shlx32 [rax]
+  matrix32/sarx32 [rax]
+  matrix32/shrx32 [rax]
+  matrix32/mulx32 [rax]
+  matrix32/blsr32 [rax]
+  matrix32/blsmsk32 [rax]
+  matrix32/blsi32 [rax]
+  matrix32/rorx32 [rax]
+  matrix32/cmpxchg32 [rax],rcx
+  matrix32/xadd32 [rax],rcx
+  matrix32/bt32 [rax],rcx
+  matrix32/bts32 [rax],rcx
+  matrix32/btr32 [rax],rcx
+  matrix32/btc32 [rax],rcx
+  matrix32/bt32 [rax],imm
+  matrix32/bts32 [rax],imm
+  matrix32/btr32 [rax],imm
+  matrix32/btc32 [rax],imm
+  matrix32/cmov432 rcx,[rax]
+  matrix32/cmov532 rcx,[rax]
+  matrix32/cmovc32 rcx,[rax]
+  matrix32/cmovf32 rcx,[rax]
+  matrix32/bsf32 rcx,[rax]
+  matrix32/bsr32 rcx,[rax]
+  matrix32/imul32 rcx,[rax]
+  matrix32/imul32 rcx,[rax],7
+  matrix32/movzx32 rcx,byte[rax]
+  matrix32/movsx32 rcx,byte[rax]
+  matrix32/add32 [rax],rcx
+  matrix32/add32 rcx,[rax]
+  matrix32/add32 [rax],imm
+  matrix32/or32 [rax],rcx
+  matrix32/or32 rcx,[rax]
+  matrix32/or32 [rax],imm
+  matrix32/adc32 [rax],rcx
+  matrix32/adc32 rcx,[rax]
+  matrix32/adc32 [rax],imm
+  matrix32/sbb32 [rax],rcx
+  matrix32/sbb32 rcx,[rax]
+  matrix32/sbb32 [rax],imm
+  matrix32/and32 [rax],rcx
+  matrix32/and32 rcx,[rax]
+  matrix32/and32 [rax],imm
+  matrix32/sub32 [rax],rcx
+  matrix32/sub32 rcx,[rax]
+  matrix32/sub32 [rax],imm
+  matrix32/xor32 [rax],rcx
+  matrix32/xor32 rcx,[rax]
+  matrix32/xor32 [rax],imm
+  matrix32/cmp32 [rax],rcx
+  matrix32/cmp32 rcx,[rax]
+  matrix32/cmp32 [rax],imm
+  matrix32/test32 [rax]
+  matrix32/not32 [rax]
+  matrix32/neg32 [rax]
+  matrix32/mul32 [rax]
+  matrix32/imul32 [rax]
+  matrix32/div32 [rax]
+  matrix32/idiv32 [rax]
+  matrix32/div32 rcx
+  matrix32/idiv32 rcx
+  matrix32/inc32 [rax]
+  matrix32/dec32 [rax]
+  matrix32/mov32 [rax],rcx
+  matrix32/mov32 rcx,[rax]
+  matrix32/test32 [rax],rcx
+  matrix32/set0 [rax]
+  matrix32/set1 [rax]
+  matrix32/set2 [rax]
+  matrix32/set3 [rax]
+  matrix32/set4 [rax]
+  matrix32/set5 [rax]
+  matrix32/set6 [rax]
+  matrix32/set7 [rax]
+  matrix32/set8 [rax]
+  matrix32/set9 [rax]
+  matrix32/seta [rax]
+  matrix32/setb [rax]
+  matrix32/setc [rax]
+  matrix32/setd [rax]
+  matrix32/sete [rax]
+  matrix32/setf [rax]
+  matrix32/push [rax]
+  matrix32/pop [rax]
+  matrix32/call [rax]
+  matrix32/jmp [rax]
+  matrix32/push rax
+  matrix32/pop rax
+  matrix32/push ax
+  matrix32/pop ax
+  matrix32/leave [rbp]
+  matrix32/pushf [rsp]
+  matrix32/prefetcht0 [rax]
+  matrix32/prefetchnta [rax]
+  matrix32/inc eax
+  matrix32/dec edi
+  matrix32/mov al,[moffs]
+  matrix32/mov [moffs],eax
+  matrix32/mov ax,[moffs]
+  matrix32/es rol8 [rax],1
+  matrix32/cs rol8 [rax],1
+  matrix32/ss rol8 [rax],1
+  matrix32/ds rol8 [rax],1
+  matrix32/fs rol8 [rax],1
+  matrix32/gs rol8 [rax],1
+  matrix32/es rol8 [rax],cl
+  matrix32/cs rol8 [rax],cl
+  matrix32/ss rol8 [rax],cl
+  matrix32/ds rol8 [rax],cl
+  matrix32/fs rol8 [rax],cl
+  matrix32/gs rol8 [rax],cl
+  matrix32/es rol8 [rax],0
+  matrix32/cs rol8 [rax],0
+  matrix32/ss rol8 [rax],0
+  matrix32/ds rol8 [rax],0
+  matrix32/fs rol8 [rax],0
+  matrix32/gs rol8 [rax],0
+  matrix32/es rol8 [rax],5
+  matrix32/cs rol8 [rax],5
+  matrix32/ss rol8 [rax],5
+  matrix32/ds rol8 [rax],5
+  matrix32/fs rol8 [rax],5
+  matrix32/gs rol8 [rax],5
+  matrix32/es rol8 [rax],31
+  matrix32/cs rol8 [rax],31
+  matrix32/ss rol8 [rax],31
+  matrix32/ds rol8 [rax],31
+  matrix32/fs rol8 [rax],31
+  matrix32/gs rol8 [rax],31
+  matrix32/es rol8 [rax],32
+  matrix32/cs rol8 [rax],32
+  matrix32/ss rol8 [rax],32
+  matrix32/ds rol8 [rax],32
+  matrix32/fs rol8 [rax],32
+  matrix32/gs rol8 [rax],32
+  matrix32/es rol8 [rax],255
+  matrix32/cs rol8 [rax],255
+  matrix32/ss rol8 [rax],255
+  matrix32/ds rol8 [rax],255
+  matrix32/fs rol8 [rax],255
+  matrix32/gs rol8 [rax],255
+  matrix32/es ror8 [rax],1
+  matrix32/cs ror8 [rax],1
+  matrix32/ss ror8 [rax],1
+  matrix32/ds ror8 [rax],1
+  matrix32/fs ror8 [rax],1
+  matrix32/gs ror8 [rax],1
+  matrix32/es ror8 [rax],cl
+  matrix32/cs ror8 [rax],cl
+  matrix32/ss ror8 [rax],cl
+  matrix32/ds ror8 [rax],cl
+  matrix32/fs ror8 [rax],cl
+  matrix32/gs ror8 [rax],cl
+  matrix32/es ror8 [rax],0
+  matrix32/cs ror8 [rax],0
+  matrix32/ss ror8 [rax],0
+  matrix32/ds ror8 [rax],0
+  matrix32/fs ror8 [rax],0
+  matrix32/gs ror8 [rax],0
+  matrix32/es ror8 [rax],5
+  matrix32/cs ror8 [rax],5
+  matrix32/ss ror8 [rax],5
+  matrix32/ds ror8 [rax],5
+  matrix32/fs ror8 [rax],5
+  matrix32/gs ror8 [rax],5
+  matrix32/es ror8 [rax],31
+  matrix32/cs ror8 [rax],31
+  matrix32/ss ror8 [rax],31
+  matrix32/ds ror8 [rax],31
+  matrix32/fs ror8 [rax],31
+  matrix32/gs ror8 [rax],31
+  matrix32/es ror8 [rax],32
+  matrix32/cs ror8 [rax],32
+  matrix32/ss ror8 [rax],32
+  matrix32/ds ror8 [rax],32
+  matrix32/fs ror8 [rax],32
+  matrix32/gs ror8 [rax],32
+  matrix32/es ror8 [rax],255
+  matrix32/cs ror8 [rax],255
+  matrix32/ss ror8 [rax],255
+  matrix32/ds ror8 [rax],255
+  matrix32/fs ror8 [rax],255
+  matrix32/gs ror8 [rax],255
+  matrix32/es rcl8 [rax],1
+  matrix32/cs rcl8 [rax],1
+  matrix32/ss rcl8 [rax],1
+  matrix32/ds rcl8 [rax],1
+  matrix32/fs rcl8 [rax],1
+  matrix32/gs rcl8 [rax],1
+  matrix32/es rcl8 [rax],cl
+  matrix32/cs rcl8 [rax],cl
+  matrix32/ss rcl8 [rax],cl
+  matrix32/ds rcl8 [rax],cl
+  matrix32/fs rcl8 [rax],cl
+  matrix32/gs rcl8 [rax],cl
+  matrix32/es rcl8 [rax],0
+  matrix32/cs rcl8 [rax],0
+  matrix32/ss rcl8 [rax],0
+  matrix32/ds rcl8 [rax],0
+  matrix32/fs rcl8 [rax],0
+  matrix32/gs rcl8 [rax],0
+  matrix32/es rcl8 [rax],5
+  matrix32/cs rcl8 [rax],5
+  matrix32/ss rcl8 [rax],5
+  matrix32/ds rcl8 [rax],5
+  matrix32/fs rcl8 [rax],5
+  matrix32/gs rcl8 [rax],5
+  matrix32/es rcl8 [rax],31
+  matrix32/cs rcl8 [rax],31
+  matrix32/ss rcl8 [rax],31
+  matrix32/ds rcl8 [rax],31
+  matrix32/fs rcl8 [rax],31
+  matrix32/gs rcl8 [rax],31
+  matrix32/es rcl8 [rax],32
+  matrix32/cs rcl8 [rax],32
+  matrix32/ss rcl8 [rax],32
+  matrix32/ds rcl8 [rax],32
+  matrix32/fs rcl8 [rax],32
+  matrix32/gs rcl8 [rax],32
+  matrix32/es rcl8 [rax],255
+  matrix32/cs rcl8 [rax],255
+  matrix32/ss rcl8 [rax],255
+  matrix32/ds rcl8 [rax],255
+  matrix32/fs rcl8 [rax],255
+  matrix32/gs rcl8 [rax],255
+  matrix32/es rcr8 [rax],1
+  matrix32/cs rcr8 [rax],1
+  matrix32/ss rcr8 [rax],1
+  matrix32/ds rcr8 [rax],1
+  matrix32/fs rcr8 [rax],1
+  matrix32/gs rcr8 [rax],1
+  matrix32/es rcr8 [rax],cl
+  matrix32/cs rcr8 [rax],cl
+  matrix32/ss rcr8 [rax],cl
+  matrix32/ds rcr8 [rax],cl
+  matrix32/fs rcr8 [rax],cl
+  matrix32/gs rcr8 [rax],cl
+  matrix32/es rcr8 [rax],0
+  matrix32/cs rcr8 [rax],0
+  matrix32/ss rcr8 [rax],0
+  matrix32/ds rcr8 [rax],0
+  matrix32/fs rcr8 [rax],0
+  matrix32/gs rcr8 [rax],0
+  matrix32/es rcr8 [rax],5
+  matrix32/cs rcr8 [rax],5
+  matrix32/ss rcr8 [rax],5
+  matrix32/ds rcr8 [rax],5
+  matrix32/fs rcr8 [rax],5
+  matrix32/gs rcr8 [rax],5
+  matrix32/es rcr8 [rax],31
+  matrix32/cs rcr8 [rax],31
+  matrix32/ss rcr8 [rax],31
+  matrix32/ds rcr8 [rax],31
+  matrix32/fs rcr8 [rax],31
+  matrix32/gs rcr8 [rax],31
+  matrix32/es rcr8 [rax],32
+  matrix32/cs rcr8 [rax],32
+  matrix32/ss rcr8 [rax],32
+  matrix32/ds rcr8 [rax],32
+  matrix32/fs rcr8 [rax],32
+  matrix32/gs rcr8 [rax],32
+  matrix32/es rcr8 [rax],255
+  matrix32/cs rcr8 [rax],255
+  matrix32/ss rcr8 [rax],255
+  matrix32/ds rcr8 [rax],255
+  matrix32/fs rcr8 [rax],255
+  matrix32/gs rcr8 [rax],255
+  matrix32/es shl8 [rax],1
+  matrix32/cs shl8 [rax],1
+  matrix32/ss shl8 [rax],1
+  matrix32/ds shl8 [rax],1
+  matrix32/fs shl8 [rax],1
+  matrix32/gs shl8 [rax],1
+  matrix32/es shl8 [rax],cl
+  matrix32/cs shl8 [rax],cl
+  matrix32/ss shl8 [rax],cl
+  matrix32/ds shl8 [rax],cl
+  matrix32/fs shl8 [rax],cl
+  matrix32/gs shl8 [rax],cl
+  matrix32/es shl8 [rax],0
+  matrix32/cs shl8 [rax],0
+  matrix32/ss shl8 [rax],0
+  matrix32/ds shl8 [rax],0
+  matrix32/fs shl8 [rax],0
+  matrix32/gs shl8 [rax],0
+  matrix32/es shl8 [rax],5
+  matrix32/cs shl8 [rax],5
+  matrix32/ss shl8 [rax],5
+  matrix32/ds shl8 [rax],5
+  matrix32/fs shl8 [rax],5
+  matrix32/gs shl8 [rax],5
+  matrix32/es shl8 [rax],31
+  matrix32/cs shl8 [rax],31
+  matrix32/ss shl8 [rax],31
+  matrix32/ds shl8 [rax],31
+  matrix32/fs shl8 [rax],31
+  matrix32/gs shl8 [rax],31
+  matrix32/es shl8 [rax],32
+  matrix32/cs shl8 [rax],32
+  matrix32/ss shl8 [rax],32
+  matrix32/ds shl8 [rax],32
+  matrix32/fs shl8 [rax],32
+  matrix32/gs shl8 [rax],32
+  matrix32/es shl8 [rax],255
+  matrix32/cs shl8 [rax],255
+  matrix32/ss shl8 [rax],255
+  matrix32/ds shl8 [rax],255
+  matrix32/fs shl8 [rax],255
+  matrix32/gs shl8 [rax],255
+  matrix32/es shr8 [rax],1
+  matrix32/cs shr8 [rax],1
+  matrix32/ss shr8 [rax],1
+  matrix32/ds shr8 [rax],1
+  matrix32/fs shr8 [rax],1
+  matrix32/gs shr8 [rax],1
+  matrix32/es shr8 [rax],cl
+  matrix32/cs shr8 [rax],cl
+  matrix32/ss shr8 [rax],cl
+  matrix32/ds shr8 [rax],cl
+  matrix32/fs shr8 [rax],cl
+  matrix32/gs shr8 [rax],cl
+  matrix32/es shr8 [rax],0
+  matrix32/cs shr8 [rax],0
+  matrix32/ss shr8 [rax],0
+  matrix32/ds shr8 [rax],0
+  matrix32/fs shr8 [rax],0
+  matrix32/gs shr8 [rax],0
+  matrix32/es shr8 [rax],5
+  matrix32/cs shr8 [rax],5
+  matrix32/ss shr8 [rax],5
+  matrix32/ds shr8 [rax],5
+  matrix32/fs shr8 [rax],5
+  matrix32/gs shr8 [rax],5
+  matrix32/es shr8 [rax],31
+  matrix32/cs shr8 [rax],31
+  matrix32/ss shr8 [rax],31
+  matrix32/ds shr8 [rax],31
+  matrix32/fs shr8 [rax],31
+  matrix32/gs shr8 [rax],31
+  matrix32/es shr8 [rax],32
+  matrix32/cs shr8 [rax],32
+  matrix32/ss shr8 [rax],32
+  matrix32/ds shr8 [rax],32
+  matrix32/fs shr8 [rax],32
+  matrix32/gs shr8 [rax],32
+  matrix32/es shr8 [rax],255
+  matrix32/cs shr8 [rax],255
+  matrix32/ss shr8 [rax],255
+  matrix32/ds shr8 [rax],255
+  matrix32/fs shr8 [rax],255
+  matrix32/gs shr8 [rax],255
+  matrix32/es sar8 [rax],1
+  matrix32/cs sar8 [rax],1
+  matrix32/ss sar8 [rax],1
+  matrix32/ds sar8 [rax],1
+  matrix32/fs sar8 [rax],1
+  matrix32/gs sar8 [rax],1
+  matrix32/es sar8 [rax],cl
+  matrix32/cs sar8 [rax],cl
+  matrix32/ss sar8 [rax],cl
+  matrix32/ds sar8 [rax],cl
+  matrix32/fs sar8 [rax],cl
+  matrix32/gs sar8 [rax],cl
+  matrix32/es sar8 [rax],0
+  matrix32/cs sar8 [rax],0
+  matrix32/ss sar8 [rax],0
+  matrix32/ds sar8 [rax],0
+  matrix32/fs sar8 [rax],0
+  matrix32/gs sar8 [rax],0
+  matrix32/es sar8 [rax],5
+  matrix32/cs sar8 [rax],5
+  matrix32/ss sar8 [rax],5
+  matrix32/ds sar8 [rax],5
+  matrix32/fs sar8 [rax],5
+  matrix32/gs sar8 [rax],5
+  matrix32/es sar8 [rax],31
+  matrix32/cs sar8 [rax],31
+  matrix32/ss sar8 [rax],31
+  matrix32/ds sar8 [rax],31
+  matrix32/fs sar8 [rax],31
+  matrix32/gs sar8 [rax],31
+  matrix32/es sar8 [rax],32
+  matrix32/cs sar8 [rax],32
+  matrix32/ss sar8 [rax],32
+  matrix32/ds sar8 [rax],32
+  matrix32/fs sar8 [rax],32
+  matrix32/gs sar8 [rax],32
+  matrix32/es sar8 [rax],255
+  matrix32/cs sar8 [rax],255
+  matrix32/ss sar8 [rax],255
+  matrix32/ds sar8 [rax],255
+  matrix32/fs sar8 [rax],255
+  matrix32/gs sar8 [rax],255
+  matrix32/es cmpxchg8 [rax],rcx
+  matrix32/cs cmpxchg8 [rax],rcx
+  matrix32/ss cmpxchg8 [rax],rcx
+  matrix32/ds cmpxchg8 [rax],rcx
+  matrix32/fs cmpxchg8 [rax],rcx
+  matrix32/gs cmpxchg8 [rax],rcx
+  matrix32/es xadd8 [rax],rcx
+  matrix32/cs xadd8 [rax],rcx
+  matrix32/ss xadd8 [rax],rcx
+  matrix32/ds xadd8 [rax],rcx
+  matrix32/fs xadd8 [rax],rcx
+  matrix32/gs xadd8 [rax],rcx
+  matrix32/es add8 [rax],rcx
+  matrix32/cs add8 [rax],rcx
+  matrix32/ss add8 [rax],rcx
+  matrix32/ds add8 [rax],rcx
+  matrix32/fs add8 [rax],rcx
+  matrix32/gs add8 [rax],rcx
+  matrix32/es add8 rcx,[rax]
+  matrix32/cs add8 rcx,[rax]
+  matrix32/ss add8 rcx,[rax]
+  matrix32/ds add8 rcx,[rax]
+  matrix32/fs add8 rcx,[rax]
+  matrix32/gs add8 rcx,[rax]
+  matrix32/es add8 [rax],imm
+  matrix32/cs add8 [rax],imm
+  matrix32/ss add8 [rax],imm
+  matrix32/ds add8 [rax],imm
+  matrix32/fs add8 [rax],imm
+  matrix32/gs add8 [rax],imm
+  matrix32/es or8 [rax],rcx
+  matrix32/cs or8 [rax],rcx
+  matrix32/ss or8 [rax],rcx
+  matrix32/ds or8 [rax],rcx
+  matrix32/fs or8 [rax],rcx
+  matrix32/gs or8 [rax],rcx
+  matrix32/es or8 rcx,[rax]
+  matrix32/cs or8 rcx,[rax]
+  matrix32/ss or8 rcx,[rax]
+  matrix32/ds or8 rcx,[rax]
+  matrix32/fs or8 rcx,[rax]
+  matrix32/gs or8 rcx,[rax]
+  matrix32/es or8 [rax],imm
+  matrix32/cs or8 [rax],imm
+  matrix32/ss or8 [rax],imm
+  matrix32/ds or8 [rax],imm
+  matrix32/fs or8 [rax],imm
+  matrix32/gs or8 [rax],imm
+  matrix32/es adc8 [rax],rcx
+  matrix32/cs adc8 [rax],rcx
+  matrix32/ss adc8 [rax],rcx
+  matrix32/ds adc8 [rax],rcx
+  matrix32/fs adc8 [rax],rcx
+  matrix32/gs adc8 [rax],rcx
+  matrix32/es adc8 rcx,[rax]
+  matrix32/cs adc8 rcx,[rax]
+  matrix32/ss adc8 rcx,[rax]
+  matrix32/ds adc8 rcx,[rax]
+  matrix32/fs adc8 rcx,[rax]
+  matrix32/gs adc8 rcx,[rax]
+  matrix32/es adc8 [rax],imm
+  matrix32/cs adc8 [rax],imm
+  matrix32/ss adc8 [rax],imm
+  matrix32/ds adc8 [rax],imm
+  matrix32/fs adc8 [rax],imm
+  matrix32/gs adc8 [rax],imm
+  matrix32/es sbb8 [rax],rcx
+  matrix32/cs sbb8 [rax],rcx
+  matrix32/ss sbb8 [rax],rcx
+  matrix32/ds sbb8 [rax],rcx
+  matrix32/fs sbb8 [rax],rcx
+  matrix32/gs sbb8 [rax],rcx
+  matrix32/es sbb8 rcx,[rax]
+  matrix32/cs sbb8 rcx,[rax]
+  matrix32/ss sbb8 rcx,[rax]
+  matrix32/ds sbb8 rcx,[rax]
+  matrix32/fs sbb8 rcx,[rax]
+  matrix32/gs sbb8 rcx,[rax]
+  matrix32/es sbb8 [rax],imm
+  matrix32/cs sbb8 [rax],imm
+  matrix32/ss sbb8 [rax],imm
+  matrix32/ds sbb8 [rax],imm
+  matrix32/fs sbb8 [rax],imm
+  matrix32/gs sbb8 [rax],imm
+  matrix32/es and8 [rax],rcx
+  matrix32/cs and8 [rax],rcx
+  matrix32/ss and8 [rax],rcx
+  matrix32/ds and8 [rax],rcx
+  matrix32/fs and8 [rax],rcx
+  matrix32/gs and8 [rax],rcx
+  matrix32/es and8 rcx,[rax]
+  matrix32/cs and8 rcx,[rax]
+  matrix32/ss and8 rcx,[rax]
+  matrix32/ds and8 rcx,[rax]
+  matrix32/fs and8 rcx,[rax]
+  matrix32/gs and8 rcx,[rax]
+  matrix32/es and8 [rax],imm
+  matrix32/cs and8 [rax],imm
+  matrix32/ss and8 [rax],imm
+  matrix32/ds and8 [rax],imm
+  matrix32/fs and8 [rax],imm
+  matrix32/gs and8 [rax],imm
+  matrix32/es sub8 [rax],rcx
+  matrix32/cs sub8 [rax],rcx
+  matrix32/ss sub8 [rax],rcx
+  matrix32/ds sub8 [rax],rcx
+  matrix32/fs sub8 [rax],rcx
+  matrix32/gs sub8 [rax],rcx
+  matrix32/es sub8 rcx,[rax]
+  matrix32/cs sub8 rcx,[rax]
+  matrix32/ss sub8 rcx,[rax]
+  matrix32/ds sub8 rcx,[rax]
+  matrix32/fs sub8 rcx,[rax]
+  matrix32/gs sub8 rcx,[rax]
+  matrix32/es sub8 [rax],imm
+  matrix32/cs sub8 [rax],imm
+  matrix32/ss sub8 [rax],imm
+  matrix32/ds sub8 [rax],imm
+  matrix32/fs sub8 [rax],imm
+  matrix32/gs sub8 [rax],imm
+  matrix32/es xor8 [rax],rcx
+  matrix32/cs xor8 [rax],rcx
+  matrix32/ss xor8 [rax],rcx
+  matrix32/ds xor8 [rax],rcx
+  matrix32/fs xor8 [rax],rcx
+  matrix32/gs xor8 [rax],rcx
+  matrix32/es xor8 rcx,[rax]
+  matrix32/cs xor8 rcx,[rax]
+  matrix32/ss xor8 rcx,[rax]
+  matrix32/ds xor8 rcx,[rax]
+  matrix32/fs xor8 rcx,[rax]
+  matrix32/gs xor8 rcx,[rax]
+  matrix32/es xor8 [rax],imm
+  matrix32/cs xor8 [rax],imm
+  matrix32/ss xor8 [rax],imm
+  matrix32/ds xor8 [rax],imm
+  matrix32/fs xor8 [rax],imm
+  matrix32/gs xor8 [rax],imm
+  matrix32/es cmp8 [rax],rcx
+  matrix32/cs cmp8 [rax],rcx
+  matrix32/ss cmp8 [rax],rcx
+  matrix32/ds cmp8 [rax],rcx
+  matrix32/fs cmp8 [rax],rcx
+  matrix32/gs cmp8 [rax],rcx
+  matrix32/es cmp8 rcx,[rax]
+  matrix32/cs cmp8 rcx,[rax]
+  matrix32/ss cmp8 rcx,[rax]
+  matrix32/ds cmp8 rcx,[rax]
+  matrix32/fs cmp8 rcx,[rax]
+  matrix32/gs cmp8 rcx,[rax]
+  matrix32/es cmp8 [rax],imm
+  matrix32/cs cmp8 [rax],imm
+  matrix32/ss cmp8 [rax],imm
+  matrix32/ds cmp8 [rax],imm
+  matrix32/fs cmp8 [rax],imm
+  matrix32/gs cmp8 [rax],imm
+  matrix32/es test8 [rax]
+  matrix32/cs test8 [rax]
+  matrix32/ss test8 [rax]
+  matrix32/ds test8 [rax]
+  matrix32/fs test8 [rax]
+  matrix32/gs test8 [rax]
+  matrix32/es not8 [rax]
+  matrix32/cs not8 [rax]
+  matrix32/ss not8 [rax]
+  matrix32/ds not8 [rax]
+  matrix32/fs not8 [rax]
+  matrix32/gs not8 [rax]
+  matrix32/es neg8 [rax]
+  matrix32/cs neg8 [rax]
+  matrix32/ss neg8 [rax]
+  matrix32/ds neg8 [rax]
+  matrix32/fs neg8 [rax]
+  matrix32/gs neg8 [rax]
+  matrix32/es mul8 [rax]
+  matrix32/cs mul8 [rax]
+  matrix32/ss mul8 [rax]
+  matrix32/ds mul8 [rax]
+  matrix32/fs mul8 [rax]
+  matrix32/gs mul8 [rax]
+  matrix32/es imul8 [rax]
+  matrix32/cs imul8 [rax]
+  matrix32/ss imul8 [rax]
+  matrix32/ds imul8 [rax]
+  matrix32/fs imul8 [rax]
+  matrix32/gs imul8 [rax]
+  matrix32/es div8 [rax]
+  matrix32/cs div8 [rax]
+  matrix32/ss div8 [rax]
+  matrix32/ds div8 [rax]
+  matrix32/fs div8 [rax]
+  matrix32/gs div8 [rax]
+  matrix32/es idiv8 [rax]
+  matrix32/cs idiv8 [rax]
+  matrix32/ss idiv8 [rax]
+  matrix32/ds idiv8 [rax]
+  matrix32/fs idiv8 [rax]
+  matrix32/gs idiv8 [rax]
+  matrix32/es inc8 [rax]
+  matrix32/cs inc8 [rax]
+  matrix32/ss inc8 [rax]
+  matrix32/ds inc8 [rax]
+  matrix32/fs inc8 [rax]
+  matrix32/gs inc8 [rax]
+  matrix32/es dec8 [rax]
+  matrix32/cs dec8 [rax]
+  matrix32/ss dec8 [rax]
+  matrix32/ds dec8 [rax]
+  matrix32/fs dec8 [rax]
+  matrix32/gs dec8 [rax]
+  matrix32/es mov8 [rax],rcx
+  matrix32/cs mov8 [rax],rcx
+  matrix32/ss mov8 [rax],rcx
+  matrix32/ds mov8 [rax],rcx
+  matrix32/fs mov8 [rax],rcx
+  matrix32/gs mov8 [rax],rcx
+  matrix32/es mov8 rcx,[rax]
+  matrix32/cs mov8 rcx,[rax]
+  matrix32/ss mov8 rcx,[rax]
+  matrix32/ds mov8 rcx,[rax]
+  matrix32/fs mov8 rcx,[rax]
+  matrix32/gs mov8 rcx,[rax]
+  matrix32/es test8 [rax],rcx
+  matrix32/cs test8 [rax],rcx
+  matrix32/ss test8 [rax],rcx
+  matrix32/ds test8 [rax],rcx
+  matrix32/fs test8 [rax],rcx
+  matrix32/gs test8 [rax],rcx
+  matrix32/es rol16 [rax],1
+  matrix32/cs rol16 [rax],1
+  matrix32/ss rol16 [rax],1
+  matrix32/ds rol16 [rax],1
+  matrix32/fs rol16 [rax],1
+  matrix32/gs rol16 [rax],1
+  matrix32/es rol16 [rax],cl
+  matrix32/cs rol16 [rax],cl
+  matrix32/ss rol16 [rax],cl
+  matrix32/ds rol16 [rax],cl
+  matrix32/fs rol16 [rax],cl
+  matrix32/gs rol16 [rax],cl
+  matrix32/es rol16 [rax],0
+  matrix32/cs rol16 [rax],0
+  matrix32/ss rol16 [rax],0
+  matrix32/ds rol16 [rax],0
+  matrix32/fs rol16 [rax],0
+  matrix32/gs rol16 [rax],0
+  matrix32/es rol16 [rax],5
+  matrix32/cs rol16 [rax],5
+  matrix32/ss rol16 [rax],5
+  matrix32/ds rol16 [rax],5
+  matrix32/fs rol16 [rax],5
+  matrix32/gs rol16 [rax],5
+  matrix32/es rol16 [rax],31
+  matrix32/cs rol16 [rax],31
+  matrix32/ss rol16 [rax],31
+  matrix32/ds rol16 [rax],31
+  matrix32/fs rol16 [rax],31
+  matrix32/gs rol16 [rax],31
+  matrix32/es rol16 [rax],32
+  matrix32/cs rol16 [rax],32
+  matrix32/ss rol16 [rax],32
+  matrix32/ds rol16 [rax],32
+  matrix32/fs rol16 [rax],32
+  matrix32/gs rol16 [rax],32
+  matrix32/es rol16 [rax],255
+  matrix32/cs rol16 [rax],255
+  matrix32/ss rol16 [rax],255
+  matrix32/ds rol16 [rax],255
+  matrix32/fs rol16 [rax],255
+  matrix32/gs rol16 [rax],255
+  matrix32/es ror16 [rax],1
+  matrix32/cs ror16 [rax],1
+  matrix32/ss ror16 [rax],1
+  matrix32/ds ror16 [rax],1
+  matrix32/fs ror16 [rax],1
+  matrix32/gs ror16 [rax],1
+  matrix32/es ror16 [rax],cl
+  matrix32/cs ror16 [rax],cl
+  matrix32/ss ror16 [rax],cl
+  matrix32/ds ror16 [rax],cl
+  matrix32/fs ror16 [rax],cl
+  matrix32/gs ror16 [rax],cl
+  matrix32/es ror16 [rax],0
+  matrix32/cs ror16 [rax],0
+  matrix32/ss ror16 [rax],0
+  matrix32/ds ror16 [rax],0
+  matrix32/fs ror16 [rax],0
+  matrix32/gs ror16 [rax],0
+  matrix32/es ror16 [rax],5
+  matrix32/cs ror16 [rax],5
+  matrix32/ss ror16 [rax],5
+  matrix32/ds ror16 [rax],5
+  matrix32/fs ror16 [rax],5
+  matrix32/gs ror16 [rax],5
+  matrix32/es ror16 [rax],31
+  matrix32/cs ror16 [rax],31
+  matrix32/ss ror16 [rax],31
+  matrix32/ds ror16 [rax],31
+  matrix32/fs ror16 [rax],31
+  matrix32/gs ror16 [rax],31
+  matrix32/es ror16 [rax],32
+  matrix32/cs ror16 [rax],32
+  matrix32/ss ror16 [rax],32
+  matrix32/ds ror16 [rax],32
+  matrix32/fs ror16 [rax],32
+  matrix32/gs ror16 [rax],32
+  matrix32/es ror16 [rax],255
+  matrix32/cs ror16 [rax],255
+  matrix32/ss ror16 [rax],255
+  matrix32/ds ror16 [rax],255
+  matrix32/fs ror16 [rax],255
+  matrix32/gs ror16 [rax],255
+  matrix32/es rcl16 [rax],1
+  matrix32/cs rcl16 [rax],1
+  matrix32/ss rcl16 [rax],1
+  matrix32/ds rcl16 [rax],1
+  matrix32/fs rcl16 [rax],1
+  matrix32/gs rcl16 [rax],1
+  matrix32/es rcl16 [rax],cl
+  matrix32/cs rcl16 [rax],cl
+  matrix32/ss rcl16 [rax],cl
+  matrix32/ds rcl16 [rax],cl
+  matrix32/fs rcl16 [rax],cl
+  matrix32/gs rcl16 [rax],cl
+  matrix32/es rcl16 [rax],0
+  matrix32/cs rcl16 [rax],0
+  matrix32/ss rcl16 [rax],0
+  matrix32/ds rcl16 [rax],0
+  matrix32/fs rcl16 [rax],0
+  matrix32/gs rcl16 [rax],0
+  matrix32/es rcl16 [rax],5
+  matrix32/cs rcl16 [rax],5
+  matrix32/ss rcl16 [rax],5
+  matrix32/ds rcl16 [rax],5
+  matrix32/fs rcl16 [rax],5
+  matrix32/gs rcl16 [rax],5
+  matrix32/es rcl16 [rax],31
+  matrix32/cs rcl16 [rax],31
+  matrix32/ss rcl16 [rax],31
+  matrix32/ds rcl16 [rax],31
+  matrix32/fs rcl16 [rax],31
+  matrix32/gs rcl16 [rax],31
+  matrix32/es rcl16 [rax],32
+  matrix32/cs rcl16 [rax],32
+  matrix32/ss rcl16 [rax],32
+  matrix32/ds rcl16 [rax],32
+  matrix32/fs rcl16 [rax],32
+  matrix32/gs rcl16 [rax],32
+  matrix32/es rcl16 [rax],255
+  matrix32/cs rcl16 [rax],255
+  matrix32/ss rcl16 [rax],255
+  matrix32/ds rcl16 [rax],255
+  matrix32/fs rcl16 [rax],255
+  matrix32/gs rcl16 [rax],255
+  matrix32/es rcr16 [rax],1
+  matrix32/cs rcr16 [rax],1
+  matrix32/ss rcr16 [rax],1
+  matrix32/ds rcr16 [rax],1
+  matrix32/fs rcr16 [rax],1
+  matrix32/gs rcr16 [rax],1
+  matrix32/es rcr16 [rax],cl
+  matrix32/cs rcr16 [rax],cl
+  matrix32/ss rcr16 [rax],cl
+  matrix32/ds rcr16 [rax],cl
+  matrix32/fs rcr16 [rax],cl
+  matrix32/gs rcr16 [rax],cl
+  matrix32/es rcr16 [rax],0
+  matrix32/cs rcr16 [rax],0
+  matrix32/ss rcr16 [rax],0
+  matrix32/ds rcr16 [rax],0
+  matrix32/fs rcr16 [rax],0
+  matrix32/gs rcr16 [rax],0
+  matrix32/es rcr16 [rax],5
+  matrix32/cs rcr16 [rax],5
+  matrix32/ss rcr16 [rax],5
+  matrix32/ds rcr16 [rax],5
+  matrix32/fs rcr16 [rax],5
+  matrix32/gs rcr16 [rax],5
+  matrix32/es rcr16 [rax],31
+  matrix32/cs rcr16 [rax],31
+  matrix32/ss rcr16 [rax],31
+  matrix32/ds rcr16 [rax],31
+  matrix32/fs rcr16 [rax],31
+  matrix32/gs rcr16 [rax],31
+  matrix32/es rcr16 [rax],32
+  matrix32/cs rcr16 [rax],32
+  matrix32/ss rcr16 [rax],32
+  matrix32/ds rcr16 [rax],32
+  matrix32/fs rcr16 [rax],32
+  matrix32/gs rcr16 [rax],32
+  matrix32/es rcr16 [rax],255
+  matrix32/cs rcr16 [rax],255
+  matrix32/ss rcr16 [rax],255
+  matrix32/ds rcr16 [rax],255
+  matrix32/fs rcr16 [rax],255
+  matrix32/gs rcr16 [rax],255
+  matrix32/es shl16 [rax],1
+  matrix32/cs shl16 [rax],1
+  matrix32/ss shl16 [rax],1
+  matrix32/ds shl16 [rax],1
+  matrix32/fs shl16 [rax],1
+  matrix32/gs shl16 [rax],1
+  matrix32/es shl16 [rax],cl
+  matrix32/cs shl16 [rax],cl
+  matrix32/ss shl16 [rax],cl
+  matrix32/ds shl16 [rax],cl
+  matrix32/fs shl16 [rax],cl
+  matrix32/gs shl16 [rax],cl
+  matrix32/es shl16 [rax],0
+  matrix32/cs shl16 [rax],0
+  matrix32/ss shl16 [rax],0
+  matrix32/ds shl16 [rax],0
+  matrix32/fs shl16 [rax],0
+  matrix32/gs shl16 [rax],0
+  matrix32/es shl16 [rax],5
+  matrix32/cs shl16 [rax],5
+  matrix32/ss shl16 [rax],5
+  matrix32/ds shl16 [rax],5
+  matrix32/fs shl16 [rax],5
+  matrix32/gs shl16 [rax],5
+  matrix32/es shl16 [rax],31
+  matrix32/cs shl16 [rax],31
+  matrix32/ss shl16 [rax],31
+  matrix32/ds shl16 [rax],31
+  matrix32/fs shl16 [rax],31
+  matrix32/gs shl16 [rax],31
+  matrix32/es shl16 [rax],32
+  matrix32/cs shl16 [rax],32
+  matrix32/ss shl16 [rax],32
+  matrix32/ds shl16 [rax],32
+  matrix32/fs shl16 [rax],32
+  matrix32/gs shl16 [rax],32
+  matrix32/es shl16 [rax],255
+  matrix32/cs shl16 [rax],255
+  matrix32/ss shl16 [rax],255
+  matrix32/ds shl16 [rax],255
+  matrix32/fs shl16 [rax],255
+  matrix32/gs shl16 [rax],255
+  matrix32/es shr16 [rax],1
+  matrix32/cs shr16 [rax],1
+  matrix32/ss shr16 [rax],1
+  matrix32/ds shr16 [rax],1
+  matrix32/fs shr16 [rax],1
+  matrix32/gs shr16 [rax],1
+  matrix32/es shr16 [rax],cl
+  matrix32/cs shr16 [rax],cl
+  matrix32/ss shr16 [rax],cl
+  matrix32/ds shr16 [rax],cl
+  matrix32/fs shr16 [rax],cl
+  matrix32/gs shr16 [rax],cl
+  matrix32/es shr16 [rax],0
+  matrix32/cs shr16 [rax],0
+  matrix32/ss shr16 [rax],0
+  matrix32/ds shr16 [rax],0
+  matrix32/fs shr16 [rax],0
+  matrix32/gs shr16 [rax],0
+  matrix32/es shr16 [rax],5
+  matrix32/cs shr16 [rax],5
+  matrix32/ss shr16 [rax],5
+  matrix32/ds shr16 [rax],5
+  matrix32/fs shr16 [rax],5
+  matrix32/gs shr16 [rax],5
+  matrix32/es shr16 [rax],31
+  matrix32/cs shr16 [rax],31
+  matrix32/ss shr16 [rax],31
+  matrix32/ds shr16 [rax],31
+  matrix32/fs shr16 [rax],31
+  matrix32/gs shr16 [rax],31
+  matrix32/es shr16 [rax],32
+  matrix32/cs shr16 [rax],32
+  matrix32/ss shr16 [rax],32
+  matrix32/ds shr16 [rax],32
+  matrix32/fs shr16 [rax],32
+  matrix32/gs shr16 [rax],32
+  matrix32/es shr16 [rax],255
+  matrix32/cs shr16 [rax],255
+  matrix32/ss shr16 [rax],255
+  matrix32/ds shr16 [rax],255
+  matrix32/fs shr16 [rax],255
+  matrix32/gs shr16 [rax],255
+  matrix32/es sar16 [rax],1
+  matrix32/cs sar16 [rax],1
+  matrix32/ss sar16 [rax],1
+  matrix32/ds sar16 [rax],1
+  matrix32/fs sar16 [rax],1
+  matrix32/gs sar16 [rax],1
+  matrix32/es sar16 [rax],cl
+  matrix32/cs sar16 [rax],cl
+  matrix32/ss sar16 [rax],cl
+  matrix32/ds sar16 [rax],cl
+  matrix32/fs sar16 [rax],cl
+  matrix32/gs sar16 [rax],cl
+  matrix32/es sar16 [rax],0
+  matrix32/cs sar16 [rax],0
+  matrix32/ss sar16 [rax],0
+  matrix32/ds sar16 [rax],0
+  matrix32/fs sar16 [rax],0
+  matrix32/gs sar16 [rax],0
+  matrix32/es sar16 [rax],5
+  matrix32/cs sar16 [rax],5
+  matrix32/ss sar16 [rax],5
+  matrix32/ds sar16 [rax],5
+  matrix32/fs sar16 [rax],5
+  matrix32/gs sar16 [rax],5
+  matrix32/es sar16 [rax],31
+  matrix32/cs sar16 [rax],31
+  matrix32/ss sar16 [rax],31
+  matrix32/ds sar16 [rax],31
+  matrix32/fs sar16 [rax],31
+  matrix32/gs sar16 [rax],31
+  matrix32/es sar16 [rax],32
+  matrix32/cs sar16 [rax],32
+  matrix32/ss sar16 [rax],32
+  matrix32/ds sar16 [rax],32
+  matrix32/fs sar16 [rax],32
+  matrix32/gs sar16 [rax],32
+  matrix32/es sar16 [rax],255
+  matrix32/cs sar16 [rax],255
+  matrix32/ss sar16 [rax],255
+  matrix32/ds sar16 [rax],255
+  matrix32/fs sar16 [rax],255
+  matrix32/gs sar16 [rax],255
+  matrix32/es popcnt16 cx,[rax]
+  matrix32/cs popcnt16 cx,[rax]
+  matrix32/ss popcnt16 cx,[rax]
+  matrix32/ds popcnt16 cx,[rax]
+  matrix32/fs popcnt16 cx,[rax]
+  matrix32/gs popcnt16 cx,[rax]
+  matrix32/es cmpxchg16 [rax],rcx
+  matrix32/cs cmpxchg16 [rax],rcx
+  matrix32/ss cmpxchg16 [rax],rcx
+  matrix32/ds cmpxchg16 [rax],rcx
+  matrix32/fs cmpxchg16 [rax],rcx
+  matrix32/gs cmpxchg16 [rax],rcx
+  matrix32/es xadd16 [rax],rcx
+  matrix32/cs xadd16 [rax],rcx
+  matrix32/ss xadd16 [rax],rcx
+  matrix32/ds xadd16 [rax],rcx
+  matrix32/fs xadd16 [rax],rcx
+  matrix32/gs xadd16 [rax],rcx
+  matrix32/es bt16 [rax],rcx
+  matrix32/cs bt16 [rax],rcx
+  matrix32/ss bt16 [rax],rcx
+  matrix32/ds bt16 [rax],rcx
+  matrix32/fs bt16 [rax],rcx
+  matrix32/gs bt16 [rax],rcx
+  matrix32/es bts16 [rax],rcx
+  matrix32/cs bts16 [rax],rcx
+  matrix32/ss bts16 [rax],rcx
+  matrix32/ds bts16 [rax],rcx
+  matrix32/fs bts16 [rax],rcx
+  matrix32/gs bts16 [rax],rcx
+  matrix32/es btr16 [rax],rcx
+  matrix32/cs btr16 [rax],rcx
+  matrix32/ss btr16 [rax],rcx
+  matrix32/ds btr16 [rax],rcx
+  matrix32/fs btr16 [rax],rcx
+  matrix32/gs btr16 [rax],rcx
+  matrix32/es btc16 [rax],rcx
+  matrix32/cs btc16 [rax],rcx
+  matrix32/ss btc16 [rax],rcx
+  matrix32/ds btc16 [rax],rcx
+  matrix32/fs btc16 [rax],rcx
+  matrix32/gs btc16 [rax],rcx
+  matrix32/es bt16 [rax],imm
+  matrix32/cs bt16 [rax],imm
+  matrix32/ss bt16 [rax],imm
+  matrix32/ds bt16 [rax],imm
+  matrix32/fs bt16 [rax],imm
+  matrix32/gs bt16 [rax],imm
+  matrix32/es bts16 [rax],imm
+  matrix32/cs bts16 [rax],imm
+  matrix32/ss bts16 [rax],imm
+  matrix32/ds bts16 [rax],imm
+  matrix32/fs bts16 [rax],imm
+  matrix32/gs bts16 [rax],imm
+  matrix32/es btr16 [rax],imm
+  matrix32/cs btr16 [rax],imm
+  matrix32/ss btr16 [rax],imm
+  matrix32/ds btr16 [rax],imm
+  matrix32/fs btr16 [rax],imm
+  matrix32/gs btr16 [rax],imm
+  matrix32/es btc16 [rax],imm
+  matrix32/cs btc16 [rax],imm
+  matrix32/ss btc16 [rax],imm
+  matrix32/ds btc16 [rax],imm
+  matrix32/fs btc16 [rax],imm
+  matrix32/gs btc16 [rax],imm
+  matrix32/es cmov416 rcx,[rax]
+  matrix32/cs cmov416 rcx,[rax]
+  matrix32/ss cmov416 rcx,[rax]
+  matrix32/ds cmov416 rcx,[rax]
+  matrix32/fs cmov416 rcx,[rax]
+  matrix32/gs cmov416 rcx,[rax]
+  matrix32/es cmov516 rcx,[rax]
+  matrix32/cs cmov516 rcx,[rax]
+  matrix32/ss cmov516 rcx,[rax]
+  matrix32/ds cmov516 rcx,[rax]
+  matrix32/fs cmov516 rcx,[rax]
+  matrix32/gs cmov516 rcx,[rax]
+  matrix32/es cmovc16 rcx,[rax]
+  matrix32/cs cmovc16 rcx,[rax]
+  matrix32/ss cmovc16 rcx,[rax]
+  matrix32/ds cmovc16 rcx,[rax]
+  matrix32/fs cmovc16 rcx,[rax]
+  matrix32/gs cmovc16 rcx,[rax]
+  matrix32/es cmovf16 rcx,[rax]
+  matrix32/cs cmovf16 rcx,[rax]
+  matrix32/ss cmovf16 rcx,[rax]
+  matrix32/ds cmovf16 rcx,[rax]
+  matrix32/fs cmovf16 rcx,[rax]
+  matrix32/gs cmovf16 rcx,[rax]
+  matrix32/es bsf16 rcx,[rax]
+  matrix32/cs bsf16 rcx,[rax]
+  matrix32/ss bsf16 rcx,[rax]
+  matrix32/ds bsf16 rcx,[rax]
+  matrix32/fs bsf16 rcx,[rax]
+  matrix32/gs bsf16 rcx,[rax]
+  matrix32/es bsr16 rcx,[rax]
+  matrix32/cs bsr16 rcx,[rax]
+  matrix32/ss bsr16 rcx,[rax]
+  matrix32/ds bsr16 rcx,[rax]
+  matrix32/fs bsr16 rcx,[rax]
+  matrix32/gs bsr16 rcx,[rax]
+  matrix32/es imul16 rcx,[rax]
+  matrix32/cs imul16 rcx,[rax]
+  matrix32/ss imul16 rcx,[rax]
+  matrix32/ds imul16 rcx,[rax]
+  matrix32/fs imul16 rcx,[rax]
+  matrix32/gs imul16 rcx,[rax]
+  matrix32/es imul16 rcx,[rax],7
+  matrix32/cs imul16 rcx,[rax],7
+  matrix32/ss imul16 rcx,[rax],7
+  matrix32/ds imul16 rcx,[rax],7
+  matrix32/fs imul16 rcx,[rax],7
+  matrix32/gs imul16 rcx,[rax],7
+  matrix32/es movzx16 rcx,byte[rax]
+  matrix32/cs movzx16 rcx,byte[rax]
+  matrix32/ss movzx16 rcx,byte[rax]
+  matrix32/ds movzx16 rcx,byte[rax]
+  matrix32/fs movzx16 rcx,byte[rax]
+  matrix32/gs movzx16 rcx,byte[rax]
+  matrix32/es movsx16 rcx,byte[rax]
+  matrix32/cs movsx16 rcx,byte[rax]
+  matrix32/ss movsx16 rcx,byte[rax]
+  matrix32/ds movsx16 rcx,byte[rax]
+  matrix32/fs movsx16 rcx,byte[rax]
+  matrix32/gs movsx16 rcx,byte[rax]
+  matrix32/es add16 [rax],rcx
+  matrix32/cs add16 [rax],rcx
+  matrix32/ss add16 [rax],rcx
+  matrix32/ds add16 [rax],rcx
+  matrix32/fs add16 [rax],rcx
+  matrix32/gs add16 [rax],rcx
+  matrix32/es add16 rcx,[rax]
+  matrix32/cs add16 rcx,[rax]
+  matrix32/ss add16 rcx,[rax]
+  matrix32/ds add16 rcx,[rax]
+  matrix32/fs add16 rcx,[rax]
+  matrix32/gs add16 rcx,[rax]
+  matrix32/es add16 [rax],imm
+  matrix32/cs add16 [rax],imm
+  matrix32/ss add16 [rax],imm
+  matrix32/ds add16 [rax],imm
+  matrix32/fs add16 [rax],imm
+  matrix32/gs add16 [rax],imm
+  matrix32/es or16 [rax],rcx
+  matrix32/cs or16 [rax],rcx
+  matrix32/ss or16 [rax],rcx
+  matrix32/ds or16 [rax],rcx
+  matrix32/fs or16 [rax],rcx
+  matrix32/gs or16 [rax],rcx
+  matrix32/es or16 rcx,[rax]
+  matrix32/cs or16 rcx,[rax]
+  matrix32/ss or16 rcx,[rax]
+  matrix32/ds or16 rcx,[rax]
+  matrix32/fs or16 rcx,[rax]
+  matrix32/gs or16 rcx,[rax]
+  matrix32/es or16 [rax],imm
+  matrix32/cs or16 [rax],imm
+  matrix32/ss or16 [rax],imm
+  matrix32/ds or16 [rax],imm
+  matrix32/fs or16 [rax],imm
+  matrix32/gs or16 [rax],imm
+  matrix32/es adc16 [rax],rcx
+  matrix32/cs adc16 [rax],rcx
+  matrix32/ss adc16 [rax],rcx
+  matrix32/ds adc16 [rax],rcx
+  matrix32/fs adc16 [rax],rcx
+  matrix32/gs adc16 [rax],rcx
+  matrix32/es adc16 rcx,[rax]
+  matrix32/cs adc16 rcx,[rax]
+  matrix32/ss adc16 rcx,[rax]
+  matrix32/ds adc16 rcx,[rax]
+  matrix32/fs adc16 rcx,[rax]
+  matrix32/gs adc16 rcx,[rax]
+  matrix32/es adc16 [rax],imm
+  matrix32/cs adc16 [rax],imm
+  matrix32/ss adc16 [rax],imm
+  matrix32/ds adc16 [rax],imm
+  matrix32/fs adc16 [rax],imm
+  matrix32/gs adc16 [rax],imm
+  matrix32/es sbb16 [rax],rcx
+  matrix32/cs sbb16 [rax],rcx
+  matrix32/ss sbb16 [rax],rcx
+  matrix32/ds sbb16 [rax],rcx
+  matrix32/fs sbb16 [rax],rcx
+  matrix32/gs sbb16 [rax],rcx
+  matrix32/es sbb16 rcx,[rax]
+  matrix32/cs sbb16 rcx,[rax]
+  matrix32/ss sbb16 rcx,[rax]
+  matrix32/ds sbb16 rcx,[rax]
+  matrix32/fs sbb16 rcx,[rax]
+  matrix32/gs sbb16 rcx,[rax]
+  matrix32/es sbb16 [rax],imm
+  matrix32/cs sbb16 [rax],imm
+  matrix32/ss sbb16 [rax],imm
+  matrix32/ds sbb16 [rax],imm
+  matrix32/fs sbb16 [rax],imm
+  matrix32/gs sbb16 [rax],imm
+  matrix32/es and16 [rax],rcx
+  matrix32/cs and16 [rax],rcx
+  matrix32/ss and16 [rax],rcx
+  matrix32/ds and16 [rax],rcx
+  matrix32/fs and16 [rax],rcx
+  matrix32/gs and16 [rax],rcx
+  matrix32/es and16 rcx,[rax]
+  matrix32/cs and16 rcx,[rax]
+  matrix32/ss and16 rcx,[rax]
+  matrix32/ds and16 rcx,[rax]
+  matrix32/fs and16 rcx,[rax]
+  matrix32/gs and16 rcx,[rax]
+  matrix32/es and16 [rax],imm
+  matrix32/cs and16 [rax],imm
+  matrix32/ss and16 [rax],imm
+  matrix32/ds and16 [rax],imm
+  matrix32/fs and16 [rax],imm
+  matrix32/gs and16 [rax],imm
+  matrix32/es sub16 [rax],rcx
+  matrix32/cs sub16 [rax],rcx
+  matrix32/ss sub16 [rax],rcx
+  matrix32/ds sub16 [rax],rcx
+  matrix32/fs sub16 [rax],rcx
+  matrix32/gs sub16 [rax],rcx
+  matrix32/es sub16 rcx,[rax]
+  matrix32/cs sub16 rcx,[rax]
+  matrix32/ss sub16 rcx,[rax]
+  matrix32/ds sub16 rcx,[rax]
+  matrix32/fs sub16 rcx,[rax]
+  matrix32/gs sub16 rcx,[rax]
+  matrix32/es sub16 [rax],imm
+  matrix32/cs sub16 [rax],imm
+  matrix32/ss sub16 [rax],imm
+  matrix32/ds sub16 [rax],imm
+  matrix32/fs sub16 [rax],imm
+  matrix32/gs sub16 [rax],imm
+  matrix32/es xor16 [rax],rcx
+  matrix32/cs xor16 [rax],rcx
+  matrix32/ss xor16 [rax],rcx
+  matrix32/ds xor16 [rax],rcx
+  matrix32/fs xor16 [rax],rcx
+  matrix32/gs xor16 [rax],rcx
+  matrix32/es xor16 rcx,[rax]
+  matrix32/cs xor16 rcx,[rax]
+  matrix32/ss xor16 rcx,[rax]
+  matrix32/ds xor16 rcx,[rax]
+  matrix32/fs xor16 rcx,[rax]
+  matrix32/gs xor16 rcx,[rax]
+  matrix32/es xor16 [rax],imm
+  matrix32/cs xor16 [rax],imm
+  matrix32/ss xor16 [rax],imm
+  matrix32/ds xor16 [rax],imm
+  matrix32/fs xor16 [rax],imm
+  matrix32/gs xor16 [rax],imm
+  matrix32/es cmp16 [rax],rcx
+  matrix32/cs cmp16 [rax],rcx
+  matrix32/ss cmp16 [rax],rcx
+  matrix32/ds cmp16 [rax],rcx
+  matrix32/fs cmp16 [rax],rcx
+  matrix32/gs cmp16 [rax],rcx
+  matrix32/es cmp16 rcx,[rax]
+  matrix32/cs cmp16 rcx,[rax]
+  matrix32/ss cmp16 rcx,[rax]
+  matrix32/ds cmp16 rcx,[rax]
+  matrix32/fs cmp16 rcx,[rax]
+  matrix32/gs cmp16 rcx,[rax]
+  matrix32/es cmp16 [rax],imm
+  matrix32/cs cmp16 [rax],imm
+  matrix32/ss cmp16 [rax],imm
+  matrix32/ds cmp16 [rax],imm
+  matrix32/fs cmp16 [rax],imm
+  matrix32/gs cmp16 [rax],imm
+  matrix32/es test16 [rax]
+  matrix32/cs test16 [rax]
+  matrix32/ss test16 [rax]
+  matrix32/ds test16 [rax]
+  matrix32/fs test16 [rax]
+  matrix32/gs test16 [rax]
+  matrix32/es not16 [rax]
+  matrix32/cs not16 [rax]
+  matrix32/ss not16 [rax]
+  matrix32/ds not16 [rax]
+  matrix32/fs not16 [rax]
+  matrix32/gs not16 [rax]
+  matrix32/es neg16 [rax]
+  matrix32/cs neg16 [rax]
+  matrix32/ss neg16 [rax]
+  matrix32/ds neg16 [rax]
+  matrix32/fs neg16 [rax]
+  matrix32/gs neg16 [rax]
+  matrix32/es mul16 [rax]
+  matrix32/cs mul16 [rax]
+  matrix32/ss mul16 [rax]
+  matrix32/ds mul16 [rax]
+  matrix32/fs mul16 [rax]
+  matrix32/gs mul16 [rax]
+  matrix32/es imul16 [rax]
+  matrix32/cs imul16 [rax]
+  matrix32/ss imul16 [rax]
+  matrix32/ds imul16 [rax]
+  matrix32/fs imul16 [rax]
+  matrix32/gs imul16 [rax]
+  matrix32/es div16 [rax]
+  matrix32/cs div16 [rax]
+  matrix32/ss div16 [rax]
+  matrix32/ds div16 [rax]
+  matrix32/fs div16 [rax]
+  matrix32/gs div16 [rax]
+  matrix32/es idiv16 [rax]
+  matrix32/cs idiv16 [rax]
+  matrix32/ss idiv16 [rax]
+  matrix32/ds idiv16 [rax]
+  matrix32/fs idiv16 [rax]
+  matrix32/gs idiv16 [rax]
+  matrix32/es inc16 [rax]
+  matrix32/cs inc16 [rax]
+  matrix32/ss inc16 [rax]
+  matrix32/ds inc16 [rax]
+  matrix32/fs inc16 [rax]
+  matrix32/gs inc16 [rax]
+  matrix32/es dec16 [rax]
+  matrix32/cs dec16 [rax]
+  matrix32/ss dec16 [rax]
+  matrix32/ds dec16 [rax]
+  matrix32/fs dec16 [rax]
+  matrix32/gs dec16 [rax]
+  matrix32/es mov16 [rax],rcx
+  matrix32/cs mov16 [rax],rcx
+  matrix32/ss mov16 [rax],rcx
+  matrix32/ds mov16 [rax],rcx
+  matrix32/fs mov16 [rax],rcx
+  matrix32/gs mov16 [rax],rcx
+  matrix32/es mov16 rcx,[rax]
+  matrix32/cs mov16 rcx,[rax]
+  matrix32/ss mov16 rcx,[rax]
+  matrix32/ds mov16 rcx,[rax]
+  matrix32/fs mov16 rcx,[rax]
+  matrix32/gs mov16 rcx,[rax]
+  matrix32/es test16 [rax],rcx
+  matrix32/cs test16 [rax],rcx
+  matrix32/ss test16 [rax],rcx
+  matrix32/ds test16 [rax],rcx
+  matrix32/fs test16 [rax],rcx
+  matrix32/gs test16 [rax],rcx
+  matrix32/es rol32 [rax],1
+  matrix32/cs rol32 [rax],1
+  matrix32/ss rol32 [rax],1
+  matrix32/ds rol32 [rax],1
+  matrix32/fs rol32 [rax],1
+  matrix32/gs rol32 [rax],1
+  matrix32/es rol32 [rax],cl
+  matrix32/cs rol32 [rax],cl
+  matrix32/ss rol32 [rax],cl
+  matrix32/ds rol32 [rax],cl
+  matrix32/fs rol32 [rax],cl
+  matrix32/gs rol32 [rax],cl
+  matrix32/es rol32 [rax],0
+  matrix32/cs rol32 [rax],0
+  matrix32/ss rol32 [rax],0
+  matrix32/ds rol32 [rax],0
+  matrix32/fs rol32 [rax],0
+  matrix32/gs rol32 [rax],0
+  matrix32/es rol32 [rax],5
+  matrix32/cs rol32 [rax],5
+  matrix32/ss rol32 [rax],5
+  matrix32/ds rol32 [rax],5
+  matrix32/fs rol32 [rax],5
+  matrix32/gs rol32 [rax],5
+  matrix32/es rol32 [rax],31
+  matrix32/cs rol32 [rax],31
+  matrix32/ss rol32 [rax],31
+  matrix32/ds rol32 [rax],31
+  matrix32/fs rol32 [rax],31
+  matrix32/gs rol32 [rax],31
+  matrix32/es rol32 [rax],32
+  matrix32/cs rol32 [rax],32
+  matrix32/ss rol32 [rax],32
+  matrix32/ds rol32 [rax],32
+  matrix32/fs rol32 [rax],32
+  matrix32/gs rol32 [rax],32
+  matrix32/es rol32 [rax],255
+  matrix32/cs rol32 [rax],255
+  matrix32/ss rol32 [rax],255
+  matrix32/ds rol32 [rax],255
+  matrix32/fs rol32 [rax],255
+  matrix32/gs rol32 [rax],255
+  matrix32/es ror32 [rax],1
+  matrix32/cs ror32 [rax],1
+  matrix32/ss ror32 [rax],1
+  matrix32/ds ror32 [rax],1
+  matrix32/fs ror32 [rax],1
+  matrix32/gs ror32 [rax],1
+  matrix32/es ror32 [rax],cl
+  matrix32/cs ror32 [rax],cl
+  matrix32/ss ror32 [rax],cl
+  matrix32/ds ror32 [rax],cl
+  matrix32/fs ror32 [rax],cl
+  matrix32/gs ror32 [rax],cl
+  matrix32/es ror32 [rax],0
+  matrix32/cs ror32 [rax],0
+  matrix32/ss ror32 [rax],0
+  matrix32/ds ror32 [rax],0
+  matrix32/fs ror32 [rax],0
+  matrix32/gs ror32 [rax],0
+  matrix32/es ror32 [rax],5
+  matrix32/cs ror32 [rax],5
+  matrix32/ss ror32 [rax],5
+  matrix32/ds ror32 [rax],5
+  matrix32/fs ror32 [rax],5
+  matrix32/gs ror32 [rax],5
+  matrix32/es ror32 [rax],31
+  matrix32/cs ror32 [rax],31
+  matrix32/ss ror32 [rax],31
+  matrix32/ds ror32 [rax],31
+  matrix32/fs ror32 [rax],31
+  matrix32/gs ror32 [rax],31
+  matrix32/es ror32 [rax],32
+  matrix32/cs ror32 [rax],32
+  matrix32/ss ror32 [rax],32
+  matrix32/ds ror32 [rax],32
+  matrix32/fs ror32 [rax],32
+  matrix32/gs ror32 [rax],32
+  matrix32/es ror32 [rax],255
+  matrix32/cs ror32 [rax],255
+  matrix32/ss ror32 [rax],255
+  matrix32/ds ror32 [rax],255
+  matrix32/fs ror32 [rax],255
+  matrix32/gs ror32 [rax],255
+  matrix32/es rcl32 [rax],1
+  matrix32/cs rcl32 [rax],1
+  matrix32/ss rcl32 [rax],1
+  matrix32/ds rcl32 [rax],1
+  matrix32/fs rcl32 [rax],1
+  matrix32/gs rcl32 [rax],1
+  matrix32/es rcl32 [rax],cl
+  matrix32/cs rcl32 [rax],cl
+  matrix32/ss rcl32 [rax],cl
+  matrix32/ds rcl32 [rax],cl
+  matrix32/fs rcl32 [rax],cl
+  matrix32/gs rcl32 [rax],cl
+  matrix32/es rcl32 [rax],0
+  matrix32/cs rcl32 [rax],0
+  matrix32/ss rcl32 [rax],0
+  matrix32/ds rcl32 [rax],0
+  matrix32/fs rcl32 [rax],0
+  matrix32/gs rcl32 [rax],0
+  matrix32/es rcl32 [rax],5
+  matrix32/cs rcl32 [rax],5
+  matrix32/ss rcl32 [rax],5
+  matrix32/ds rcl32 [rax],5
+  matrix32/fs rcl32 [rax],5
+  matrix32/gs rcl32 [rax],5
+  matrix32/es rcl32 [rax],31
+  matrix32/cs rcl32 [rax],31
+  matrix32/ss rcl32 [rax],31
+  matrix32/ds rcl32 [rax],31
+  matrix32/fs rcl32 [rax],31
+  matrix32/gs rcl32 [rax],31
+  matrix32/es rcl32 [rax],32
+  matrix32/cs rcl32 [rax],32
+  matrix32/ss rcl32 [rax],32
+  matrix32/ds rcl32 [rax],32
+  matrix32/fs rcl32 [rax],32
+  matrix32/gs rcl32 [rax],32
+  matrix32/es rcl32 [rax],255
+  matrix32/cs rcl32 [rax],255
+  matrix32/ss rcl32 [rax],255
+  matrix32/ds rcl32 [rax],255
+  matrix32/fs rcl32 [rax],255
+  matrix32/gs rcl32 [rax],255
+  matrix32/es rcr32 [rax],1
+  matrix32/cs rcr32 [rax],1
+  matrix32/ss rcr32 [rax],1
+  matrix32/ds rcr32 [rax],1
+  matrix32/fs rcr32 [rax],1
+  matrix32/gs rcr32 [rax],1
+  matrix32/es rcr32 [rax],cl
+  matrix32/cs rcr32 [rax],cl
+  matrix32/ss rcr32 [rax],cl
+  matrix32/ds rcr32 [rax],cl
+  matrix32/fs rcr32 [rax],cl
+  matrix32/gs rcr32 [rax],cl
+  matrix32/es rcr32 [rax],0
+  matrix32/cs rcr32 [rax],0
+  matrix32/ss rcr32 [rax],0
+  matrix32/ds rcr32 [rax],0
+  matrix32/fs rcr32 [rax],0
+  matrix32/gs rcr32 [rax],0
+  matrix32/es rcr32 [rax],5
+  matrix32/cs rcr32 [rax],5
+  matrix32/ss rcr32 [rax],5
+  matrix32/ds rcr32 [rax],5
+  matrix32/fs rcr32 [rax],5
+  matrix32/gs rcr32 [rax],5
+  matrix32/es rcr32 [rax],31
+  matrix32/cs rcr32 [rax],31
+  matrix32/ss rcr32 [rax],31
+  matrix32/ds rcr32 [rax],31
+  matrix32/fs rcr32 [rax],31
+  matrix32/gs rcr32 [rax],31
+  matrix32/es rcr32 [rax],32
+  matrix32/cs rcr32 [rax],32
+  matrix32/ss rcr32 [rax],32
+  matrix32/ds rcr32 [rax],32
+  matrix32/fs rcr32 [rax],32
+  matrix32/gs rcr32 [rax],32
+  matrix32/es rcr32 [rax],255
+  matrix32/cs rcr32 [rax],255
+  matrix32/ss rcr32 [rax],255
+  matrix32/ds rcr32 [rax],255
+  matrix32/fs rcr32 [rax],255
+  matrix32/gs rcr32 [rax],255
+  matrix32/es shl32 [rax],1
+  matrix32/cs shl32 [rax],1
+  matrix32/ss shl32 [rax],1
+  matrix32/ds shl32 [rax],1
+  matrix32/fs shl32 [rax],1
+  matrix32/gs shl32 [rax],1
+  matrix32/es shl32 [rax],cl
+  matrix32/cs shl32 [rax],cl
+  matrix32/ss shl32 [rax],cl
+  matrix32/ds shl32 [rax],cl
+  matrix32/fs shl32 [rax],cl
+  matrix32/gs shl32 [rax],cl
+  matrix32/es shl32 [rax],0
+  matrix32/cs shl32 [rax],0
+  matrix32/ss shl32 [rax],0
+  matrix32/ds shl32 [rax],0
+  matrix32/fs shl32 [rax],0
+  matrix32/gs shl32 [rax],0
+  matrix32/es shl32 [rax],5
+  matrix32/cs shl32 [rax],5
+  matrix32/ss shl32 [rax],5
+  matrix32/ds shl32 [rax],5
+  matrix32/fs shl32 [rax],5
+  matrix32/gs shl32 [rax],5
+  matrix32/es shl32 [rax],31
+  matrix32/cs shl32 [rax],31
+  matrix32/ss shl32 [rax],31
+  matrix32/ds shl32 [rax],31
+  matrix32/fs shl32 [rax],31
+  matrix32/gs shl32 [rax],31
+  matrix32/es shl32 [rax],32
+  matrix32/cs shl32 [rax],32
+  matrix32/ss shl32 [rax],32
+  matrix32/ds shl32 [rax],32
+  matrix32/fs shl32 [rax],32
+  matrix32/gs shl32 [rax],32
+  matrix32/es shl32 [rax],255
+  matrix32/cs shl32 [rax],255
+  matrix32/ss shl32 [rax],255
+  matrix32/ds shl32 [rax],255
+  matrix32/fs shl32 [rax],255
+  matrix32/gs shl32 [rax],255
+  matrix32/es shr32 [rax],1
+  matrix32/cs shr32 [rax],1
+  matrix32/ss shr32 [rax],1
+  matrix32/ds shr32 [rax],1
+  matrix32/fs shr32 [rax],1
+  matrix32/gs shr32 [rax],1
+  matrix32/es shr32 [rax],cl
+  matrix32/cs shr32 [rax],cl
+  matrix32/ss shr32 [rax],cl
+  matrix32/ds shr32 [rax],cl
+  matrix32/fs shr32 [rax],cl
+  matrix32/gs shr32 [rax],cl
+  matrix32/es shr32 [rax],0
+  matrix32/cs shr32 [rax],0
+  matrix32/ss shr32 [rax],0
+  matrix32/ds shr32 [rax],0
+  matrix32/fs shr32 [rax],0
+  matrix32/gs shr32 [rax],0
+  matrix32/es shr32 [rax],5
+  matrix32/cs shr32 [rax],5
+  matrix32/ss shr32 [rax],5
+  matrix32/ds shr32 [rax],5
+  matrix32/fs shr32 [rax],5
+  matrix32/gs shr32 [rax],5
+  matrix32/es shr32 [rax],31
+  matrix32/cs shr32 [rax],31
+  matrix32/ss shr32 [rax],31
+  matrix32/ds shr32 [rax],31
+  matrix32/fs shr32 [rax],31
+  matrix32/gs shr32 [rax],31
+  matrix32/es shr32 [rax],32
+  matrix32/cs shr32 [rax],32
+  matrix32/ss shr32 [rax],32
+  matrix32/ds shr32 [rax],32
+  matrix32/fs shr32 [rax],32
+  matrix32/gs shr32 [rax],32
+  matrix32/es shr32 [rax],255
+  matrix32/cs shr32 [rax],255
+  matrix32/ss shr32 [rax],255
+  matrix32/ds shr32 [rax],255
+  matrix32/fs shr32 [rax],255
+  matrix32/gs shr32 [rax],255
+  matrix32/es sar32 [rax],1
+  matrix32/cs sar32 [rax],1
+  matrix32/ss sar32 [rax],1
+  matrix32/ds sar32 [rax],1
+  matrix32/fs sar32 [rax],1
+  matrix32/gs sar32 [rax],1
+  matrix32/es sar32 [rax],cl
+  matrix32/cs sar32 [rax],cl
+  matrix32/ss sar32 [rax],cl
+  matrix32/ds sar32 [rax],cl
+  matrix32/fs sar32 [rax],cl
+  matrix32/gs sar32 [rax],cl
+  matrix32/es sar32 [rax],0
+  matrix32/cs sar32 [rax],0
+  matrix32/ss sar32 [rax],0
+  matrix32/ds sar32 [rax],0
+  matrix32/fs sar32 [rax],0
+  matrix32/gs sar32 [rax],0
+  matrix32/es sar32 [rax],5
+  matrix32/cs sar32 [rax],5
+  matrix32/ss sar32 [rax],5
+  matrix32/ds sar32 [rax],5
+  matrix32/fs sar32 [rax],5
+  matrix32/gs sar32 [rax],5
+  matrix32/es sar32 [rax],31
+  matrix32/cs sar32 [rax],31
+  matrix32/ss sar32 [rax],31
+  matrix32/ds sar32 [rax],31
+  matrix32/fs sar32 [rax],31
+  matrix32/gs sar32 [rax],31
+  matrix32/es sar32 [rax],32
+  matrix32/cs sar32 [rax],32
+  matrix32/ss sar32 [rax],32
+  matrix32/ds sar32 [rax],32
+  matrix32/fs sar32 [rax],32
+  matrix32/gs sar32 [rax],32
+  matrix32/es sar32 [rax],255
+  matrix32/cs sar32 [rax],255
+  matrix32/ss sar32 [rax],255
+  matrix32/ds sar32 [rax],255
+  matrix32/fs sar32 [rax],255
+  matrix32/gs sar32 [rax],255
+  matrix32/es shld32 [rax],rcx,0
+  matrix32/cs shld32 [rax],rcx,0
+  matrix32/ss shld32 [rax],rcx,0
+  matrix32/ds shld32 [rax],rcx,0
+  matrix32/fs shld32 [rax],rcx,0
+  matrix32/gs shld32 [rax],rcx,0
+  matrix32/es shld32 [rax],rcx,1
+  matrix32/cs shld32 [rax],rcx,1
+  matrix32/ss shld32 [rax],rcx,1
+  matrix32/ds shld32 [rax],rcx,1
+  matrix32/fs shld32 [rax],rcx,1
+  matrix32/gs shld32 [rax],rcx,1
+  matrix32/es shld32 [rax],rcx,5
+  matrix32/cs shld32 [rax],rcx,5
+  matrix32/ss shld32 [rax],rcx,5
+  matrix32/ds shld32 [rax],rcx,5
+  matrix32/fs shld32 [rax],rcx,5
+  matrix32/gs shld32 [rax],rcx,5
+  matrix32/es shld32 [rax],rcx,31
+  matrix32/cs shld32 [rax],rcx,31
+  matrix32/ss shld32 [rax],rcx,31
+  matrix32/ds shld32 [rax],rcx,31
+  matrix32/fs shld32 [rax],rcx,31
+  matrix32/gs shld32 [rax],rcx,31
+  matrix32/es shld32 [rax],rcx,32
+  matrix32/cs shld32 [rax],rcx,32
+  matrix32/ss shld32 [rax],rcx,32
+  matrix32/ds shld32 [rax],rcx,32
+  matrix32/fs shld32 [rax],rcx,32
+  matrix32/gs shld32 [rax],rcx,32
+  matrix32/es shld32 [rax],rcx,63
+  matrix32/cs shld32 [rax],rcx,63
+  matrix32/ss shld32 [rax],rcx,63
+  matrix32/ds shld32 [rax],rcx,63
+  matrix32/fs shld32 [rax],rcx,63
+  matrix32/gs shld32 [rax],rcx,63
+  matrix32/es shld32 [rax],rcx,255
+  matrix32/cs shld32 [rax],rcx,255
+  matrix32/ss shld32 [rax],rcx,255
+  matrix32/ds shld32 [rax],rcx,255
+  matrix32/fs shld32 [rax],rcx,255
+  matrix32/gs shld32 [rax],rcx,255
+  matrix32/es shld32 [rax],rcx,cl
+  matrix32/cs shld32 [rax],rcx,cl
+  matrix32/ss shld32 [rax],rcx,cl
+  matrix32/ds shld32 [rax],rcx,cl
+  matrix32/fs shld32 [rax],rcx,cl
+  matrix32/gs shld32 [rax],rcx,cl
+  matrix32/es shrd32 [rax],rcx,0
+  matrix32/cs shrd32 [rax],rcx,0
+  matrix32/ss shrd32 [rax],rcx,0
+  matrix32/ds shrd32 [rax],rcx,0
+  matrix32/fs shrd32 [rax],rcx,0
+  matrix32/gs shrd32 [rax],rcx,0
+  matrix32/es shrd32 [rax],rcx,1
+  matrix32/cs shrd32 [rax],rcx,1
+  matrix32/ss shrd32 [rax],rcx,1
+  matrix32/ds shrd32 [rax],rcx,1
+  matrix32/fs shrd32 [rax],rcx,1
+  matrix32/gs shrd32 [rax],rcx,1
+  matrix32/es shrd32 [rax],rcx,5
+  matrix32/cs shrd32 [rax],rcx,5
+  matrix32/ss shrd32 [rax],rcx,5
+  matrix32/ds shrd32 [rax],rcx,5
+  matrix32/fs shrd32 [rax],rcx,5
+  matrix32/gs shrd32 [rax],rcx,5
+  matrix32/es shrd32 [rax],rcx,31
+  matrix32/cs shrd32 [rax],rcx,31
+  matrix32/ss shrd32 [rax],rcx,31
+  matrix32/ds shrd32 [rax],rcx,31
+  matrix32/fs shrd32 [rax],rcx,31
+  matrix32/gs shrd32 [rax],rcx,31
+  matrix32/es shrd32 [rax],rcx,32
+  matrix32/cs shrd32 [rax],rcx,32
+  matrix32/ss shrd32 [rax],rcx,32
+  matrix32/ds shrd32 [rax],rcx,32
+  matrix32/fs shrd32 [rax],rcx,32
+  matrix32/gs shrd32 [rax],rcx,32
+  matrix32/es shrd32 [rax],rcx,63
+  matrix32/cs shrd32 [rax],rcx,63
+  matrix32/ss shrd32 [rax],rcx,63
+  matrix32/ds shrd32 [rax],rcx,63
+  matrix32/fs shrd32 [rax],rcx,63
+  matrix32/gs shrd32 [rax],rcx,63
+  matrix32/es shrd32 [rax],rcx,255
+  matrix32/cs shrd32 [rax],rcx,255
+  matrix32/ss shrd32 [rax],rcx,255
+  matrix32/ds shrd32 [rax],rcx,255
+  matrix32/fs shrd32 [rax],rcx,255
+  matrix32/gs shrd32 [rax],rcx,255
+  matrix32/es shrd32 [rax],rcx,cl
+  matrix32/cs shrd32 [rax],rcx,cl
+  matrix32/ss shrd32 [rax],rcx,cl
+  matrix32/ds shrd32 [rax],rcx,cl
+  matrix32/fs shrd32 [rax],rcx,cl
+  matrix32/gs shrd32 [rax],rcx,cl
+  matrix32/es popcnt32 rcx,[rax]
+  matrix32/cs popcnt32 rcx,[rax]
+  matrix32/ss popcnt32 rcx,[rax]
+  matrix32/ds popcnt32 rcx,[rax]
+  matrix32/fs popcnt32 rcx,[rax]
+  matrix32/gs popcnt32 rcx,[rax]
+  matrix32/es tzcnt32 rcx,[rax]
+  matrix32/cs tzcnt32 rcx,[rax]
+  matrix32/ss tzcnt32 rcx,[rax]
+  matrix32/ds tzcnt32 rcx,[rax]
+  matrix32/fs tzcnt32 rcx,[rax]
+  matrix32/gs tzcnt32 rcx,[rax]
+  matrix32/es lzcnt32 rcx,[rax]
+  matrix32/cs lzcnt32 rcx,[rax]
+  matrix32/ss lzcnt32 rcx,[rax]
+  matrix32/ds lzcnt32 rcx,[rax]
+  matrix32/fs lzcnt32 rcx,[rax]
+  matrix32/gs lzcnt32 rcx,[rax]
+  matrix32/es andn32 [rax]
+  matrix32/cs andn32 [rax]
+  matrix32/ss andn32 [rax]
+  matrix32/ds andn32 [rax]
+  matrix32/fs andn32 [rax]
+  matrix32/gs andn32 [rax]
+  matrix32/es bextr32 [rax]
+  matrix32/cs bextr32 [rax]
+  matrix32/ss bextr32 [rax]
+  matrix32/ds bextr32 [rax]
+  matrix32/fs bextr32 [rax]
+  matrix32/gs bextr32 [rax]
+  matrix32/es bzhi32 [rax]
+  matrix32/cs bzhi32 [rax]
+  matrix32/ss bzhi32 [rax]
+  matrix32/ds bzhi32 [rax]
+  matrix32/fs bzhi32 [rax]
+  matrix32/gs bzhi32 [rax]
+  matrix32/es shlx32 [rax]
+  matrix32/cs shlx32 [rax]
+  matrix32/ss shlx32 [rax]
+  matrix32/ds shlx32 [rax]
+  matrix32/fs shlx32 [rax]
+  matrix32/gs shlx32 [rax]
+  matrix32/es sarx32 [rax]
+  matrix32/cs sarx32 [rax]
+  matrix32/ss sarx32 [rax]
+  matrix32/ds sarx32 [rax]
+  matrix32/fs sarx32 [rax]
+  matrix32/gs sarx32 [rax]
+  matrix32/es shrx32 [rax]
+  matrix32/cs shrx32 [rax]
+  matrix32/ss shrx32 [rax]
+  matrix32/ds shrx32 [rax]
+  matrix32/fs shrx32 [rax]
+  matrix32/gs shrx32 [rax]
+  matrix32/es mulx32 [rax]
+  matrix32/cs mulx32 [rax]
+  matrix32/ss mulx32 [rax]
+  matrix32/ds mulx32 [rax]
+  matrix32/fs mulx32 [rax]
+  matrix32/gs mulx32 [rax]
+  matrix32/es blsr32 [rax]
+  matrix32/cs blsr32 [rax]
+  matrix32/ss blsr32 [rax]
+  matrix32/ds blsr32 [rax]
+  matrix32/fs blsr32 [rax]
+  matrix32/gs blsr32 [rax]
+  matrix32/es blsmsk32 [rax]
+  matrix32/cs blsmsk32 [rax]
+  matrix32/ss blsmsk32 [rax]
+  matrix32/ds blsmsk32 [rax]
+  matrix32/fs blsmsk32 [rax]
+  matrix32/gs blsmsk32 [rax]
+  matrix32/es blsi32 [rax]
+  matrix32/cs blsi32 [rax]
+  matrix32/ss blsi32 [rax]
+  matrix32/ds blsi32 [rax]
+  matrix32/fs blsi32 [rax]
+  matrix32/gs blsi32 [rax]
+  matrix32/es rorx32 [rax]
+  matrix32/cs rorx32 [rax]
+  matrix32/ss rorx32 [rax]
+  matrix32/ds rorx32 [rax]
+  matrix32/fs rorx32 [rax]
+  matrix32/gs rorx32 [rax]
+  matrix32/es cmpxchg32 [rax],rcx
+  matrix32/cs cmpxchg32 [rax],rcx
+  matrix32/ss cmpxchg32 [rax],rcx
+  matrix32/ds cmpxchg32 [rax],rcx
+  matrix32/fs cmpxchg32 [rax],rcx
+  matrix32/gs cmpxchg32 [rax],rcx
+  matrix32/es xadd32 [rax],rcx
+  matrix32/cs xadd32 [rax],rcx
+  matrix32/ss xadd32 [rax],rcx
+  matrix32/ds xadd32 [rax],rcx
+  matrix32/fs xadd32 [rax],rcx
+  matrix32/gs xadd32 [rax],rcx
+  matrix32/es bt32 [rax],rcx
+  matrix32/cs bt32 [rax],rcx
+  matrix32/ss bt32 [rax],rcx
+  matrix32/ds bt32 [rax],rcx
+  matrix32/fs bt32 [rax],rcx
+  matrix32/gs bt32 [rax],rcx
+  matrix32/es bts32 [rax],rcx
+  matrix32/cs bts32 [rax],rcx
+  matrix32/ss bts32 [rax],rcx
+  matrix32/ds bts32 [rax],rcx
+  matrix32/fs bts32 [rax],rcx
+  matrix32/gs bts32 [rax],rcx
+  matrix32/es btr32 [rax],rcx
+  matrix32/cs btr32 [rax],rcx
+  matrix32/ss btr32 [rax],rcx
+  matrix32/ds btr32 [rax],rcx
+  matrix32/fs btr32 [rax],rcx
+  matrix32/gs btr32 [rax],rcx
+  matrix32/es btc32 [rax],rcx
+  matrix32/cs btc32 [rax],rcx
+  matrix32/ss btc32 [rax],rcx
+  matrix32/ds btc32 [rax],rcx
+  matrix32/fs btc32 [rax],rcx
+  matrix32/gs btc32 [rax],rcx
+  matrix32/es bt32 [rax],imm
+  matrix32/cs bt32 [rax],imm
+  matrix32/ss bt32 [rax],imm
+  matrix32/ds bt32 [rax],imm
+  matrix32/fs bt32 [rax],imm
+  matrix32/gs bt32 [rax],imm
+  matrix32/es bts32 [rax],imm
+  matrix32/cs bts32 [rax],imm
+  matrix32/ss bts32 [rax],imm
+  matrix32/ds bts32 [rax],imm
+  matrix32/fs bts32 [rax],imm
+  matrix32/gs bts32 [rax],imm
+  matrix32/es btr32 [rax],imm
+  matrix32/cs btr32 [rax],imm
+  matrix32/ss btr32 [rax],imm
+  matrix32/ds btr32 [rax],imm
+  matrix32/fs btr32 [rax],imm
+  matrix32/gs btr32 [rax],imm
+  matrix32/es btc32 [rax],imm
+  matrix32/cs btc32 [rax],imm
+  matrix32/ss btc32 [rax],imm
+  matrix32/ds btc32 [rax],imm
+  matrix32/fs btc32 [rax],imm
+  matrix32/gs btc32 [rax],imm
+  matrix32/es cmov432 rcx,[rax]
+  matrix32/cs cmov432 rcx,[rax]
+  matrix32/ss cmov432 rcx,[rax]
+  matrix32/ds cmov432 rcx,[rax]
+  matrix32/fs cmov432 rcx,[rax]
+  matrix32/gs cmov432 rcx,[rax]
+  matrix32/es cmov532 rcx,[rax]
+  matrix32/cs cmov532 rcx,[rax]
+  matrix32/ss cmov532 rcx,[rax]
+  matrix32/ds cmov532 rcx,[rax]
+  matrix32/fs cmov532 rcx,[rax]
+  matrix32/gs cmov532 rcx,[rax]
+  matrix32/es cmovc32 rcx,[rax]
+  matrix32/cs cmovc32 rcx,[rax]
+  matrix32/ss cmovc32 rcx,[rax]
+  matrix32/ds cmovc32 rcx,[rax]
+  matrix32/fs cmovc32 rcx,[rax]
+  matrix32/gs cmovc32 rcx,[rax]
+  matrix32/es cmovf32 rcx,[rax]
+  matrix32/cs cmovf32 rcx,[rax]
+  matrix32/ss cmovf32 rcx,[rax]
+  matrix32/ds cmovf32 rcx,[rax]
+  matrix32/fs cmovf32 rcx,[rax]
+  matrix32/gs cmovf32 rcx,[rax]
+  matrix32/es bsf32 rcx,[rax]
+  matrix32/cs bsf32 rcx,[rax]
+  matrix32/ss bsf32 rcx,[rax]
+  matrix32/ds bsf32 rcx,[rax]
+  matrix32/fs bsf32 rcx,[rax]
+  matrix32/gs bsf32 rcx,[rax]
+  matrix32/es bsr32 rcx,[rax]
+  matrix32/cs bsr32 rcx,[rax]
+  matrix32/ss bsr32 rcx,[rax]
+  matrix32/ds bsr32 rcx,[rax]
+  matrix32/fs bsr32 rcx,[rax]
+  matrix32/gs bsr32 rcx,[rax]
+  matrix32/es imul32 rcx,[rax]
+  matrix32/cs imul32 rcx,[rax]
+  matrix32/ss imul32 rcx,[rax]
+  matrix32/ds imul32 rcx,[rax]
+  matrix32/fs imul32 rcx,[rax]
+  matrix32/gs imul32 rcx,[rax]
+  matrix32/es imul32 rcx,[rax],7
+  matrix32/cs imul32 rcx,[rax],7
+  matrix32/ss imul32 rcx,[rax],7
+  matrix32/ds imul32 rcx,[rax],7
+  matrix32/fs imul32 rcx,[rax],7
+  matrix32/gs imul32 rcx,[rax],7
+  matrix32/es movzx32 rcx,byte[rax]
+  matrix32/cs movzx32 rcx,byte[rax]
+  matrix32/ss movzx32 rcx,byte[rax]
+  matrix32/ds movzx32 rcx,byte[rax]
+  matrix32/fs movzx32 rcx,byte[rax]
+  matrix32/gs movzx32 rcx,byte[rax]
+  matrix32/es movsx32 rcx,byte[rax]
+  matrix32/cs movsx32 rcx,byte[rax]
+  matrix32/ss movsx32 rcx,byte[rax]
+  matrix32/ds movsx32 rcx,byte[rax]
+  matrix32/fs movsx32 rcx,byte[rax]
+  matrix32/gs movsx32 rcx,byte[rax]
+  matrix32/es add32 [rax],rcx
+  matrix32/cs add32 [rax],rcx
+  matrix32/ss add32 [rax],rcx
+  matrix32/ds add32 [rax],rcx
+  matrix32/fs add32 [rax],rcx
+  matrix32/gs add32 [rax],rcx
+  matrix32/es add32 rcx,[rax]
+  matrix32/cs add32 rcx,[rax]
+  matrix32/ss add32 rcx,[rax]
+  matrix32/ds add32 rcx,[rax]
+  matrix32/fs add32 rcx,[rax]
+  matrix32/gs add32 rcx,[rax]
+  matrix32/es add32 [rax],imm
+  matrix32/cs add32 [rax],imm
+  matrix32/ss add32 [rax],imm
+  matrix32/ds add32 [rax],imm
+  matrix32/fs add32 [rax],imm
+  matrix32/gs add32 [rax],imm
+  matrix32/es or32 [rax],rcx
+  matrix32/cs or32 [rax],rcx
+  matrix32/ss or32 [rax],rcx
+  matrix32/ds or32 [rax],rcx
+  matrix32/fs or32 [rax],rcx
+  matrix32/gs or32 [rax],rcx
+  matrix32/es or32 rcx,[rax]
+  matrix32/cs or32 rcx,[rax]
+  matrix32/ss or32 rcx,[rax]
+  matrix32/ds or32 rcx,[rax]
+  matrix32/fs or32 rcx,[rax]
+  matrix32/gs or32 rcx,[rax]
+  matrix32/es or32 [rax],imm
+  matrix32/cs or32 [rax],imm
+  matrix32/ss or32 [rax],imm
+  matrix32/ds or32 [rax],imm
+  matrix32/fs or32 [rax],imm
+  matrix32/gs or32 [rax],imm
+  matrix32/es adc32 [rax],rcx
+  matrix32/cs adc32 [rax],rcx
+  matrix32/ss adc32 [rax],rcx
+  matrix32/ds adc32 [rax],rcx
+  matrix32/fs adc32 [rax],rcx
+  matrix32/gs adc32 [rax],rcx
+  matrix32/es adc32 rcx,[rax]
+  matrix32/cs adc32 rcx,[rax]
+  matrix32/ss adc32 rcx,[rax]
+  matrix32/ds adc32 rcx,[rax]
+  matrix32/fs adc32 rcx,[rax]
+  matrix32/gs adc32 rcx,[rax]
+  matrix32/es adc32 [rax],imm
+  matrix32/cs adc32 [rax],imm
+  matrix32/ss adc32 [rax],imm
+  matrix32/ds adc32 [rax],imm
+  matrix32/fs adc32 [rax],imm
+  matrix32/gs adc32 [rax],imm
+  matrix32/es sbb32 [rax],rcx
+  matrix32/cs sbb32 [rax],rcx
+  matrix32/ss sbb32 [rax],rcx
+  matrix32/ds sbb32 [rax],rcx
+  matrix32/fs sbb32 [rax],rcx
+  matrix32/gs sbb32 [rax],rcx
+  matrix32/es sbb32 rcx,[rax]
+  matrix32/cs sbb32 rcx,[rax]
+  matrix32/ss sbb32 rcx,[rax]
+  matrix32/ds sbb32 rcx,[rax]
+  matrix32/fs sbb32 rcx,[rax]
+  matrix32/gs sbb32 rcx,[rax]
+  matrix32/es sbb32 [rax],imm
+  matrix32/cs sbb32 [rax],imm
+  matrix32/ss sbb32 [rax],imm
+  matrix32/ds sbb32 [rax],imm
+  matrix32/fs sbb32 [rax],imm
+  matrix32/gs sbb32 [rax],imm
+  matrix32/es and32 [rax],rcx
+  matrix32/cs and32 [rax],rcx
+  matrix32/ss and32 [rax],rcx
+  matrix32/ds and32 [rax],rcx
+  matrix32/fs and32 [rax],rcx
+  matrix32/gs and32 [rax],rcx
+  matrix32/es and32 rcx,[rax]
+  matrix32/cs and32 rcx,[rax]
+  matrix32/ss and32 rcx,[rax]
+  matrix32/ds and32 rcx,[rax]
+  matrix32/fs and32 rcx,[rax]
+  matrix32/gs and32 rcx,[rax]
+  matrix32/es and32 [rax],imm
+  matrix32/cs and32 [rax],imm
+  matrix32/ss and32 [rax],imm
+  matrix32/ds and32 [rax],imm
+  matrix32/fs and32 [rax],imm
+  matrix32/gs and32 [rax],imm
+  matrix32/es sub32 [rax],rcx
+  matrix32/cs sub32 [rax],rcx
+  matrix32/ss sub32 [rax],rcx
+  matrix32/ds sub32 [rax],rcx
+  matrix32/fs sub32 [rax],rcx
+  matrix32/gs sub32 [rax],rcx
+  matrix32/es sub32 rcx,[rax]
+  matrix32/cs sub32 rcx,[rax]
+  matrix32/ss sub32 rcx,[rax]
+  matrix32/ds sub32 rcx,[rax]
+  matrix32/fs sub32 rcx,[rax]
+  matrix32/gs sub32 rcx,[rax]
+  matrix32/es sub32 [rax],imm
+  matrix32/cs sub32 [rax],imm
+  matrix32/ss sub32 [rax],imm
+  matrix32/ds sub32 [rax],imm
+  matrix32/fs sub32 [rax],imm
+  matrix32/gs sub32 [rax],imm
+  matrix32/es xor32 [rax],rcx
+  matrix32/cs xor32 [rax],rcx
+  matrix32/ss xor32 [rax],rcx
+  matrix32/ds xor32 [rax],rcx
+  matrix32/fs xor32 [rax],rcx
+  matrix32/gs xor32 [rax],rcx
+  matrix32/es xor32 rcx,[rax]
+  matrix32/cs xor32 rcx,[rax]
+  matrix32/ss xor32 rcx,[rax]
+  matrix32/ds xor32 rcx,[rax]
+  matrix32/fs xor32 rcx,[rax]
+  matrix32/gs xor32 rcx,[rax]
+  matrix32/es xor32 [rax],imm
+  matrix32/cs xor32 [rax],imm
+  matrix32/ss xor32 [rax],imm
+  matrix32/ds xor32 [rax],imm
+  matrix32/fs xor32 [rax],imm
+  matrix32/gs xor32 [rax],imm
+  matrix32/es cmp32 [rax],rcx
+  matrix32/cs cmp32 [rax],rcx
+  matrix32/ss cmp32 [rax],rcx
+  matrix32/ds cmp32 [rax],rcx
+  matrix32/fs cmp32 [rax],rcx
+  matrix32/gs cmp32 [rax],rcx
+  matrix32/es cmp32 rcx,[rax]
+  matrix32/cs cmp32 rcx,[rax]
+  matrix32/ss cmp32 rcx,[rax]
+  matrix32/ds cmp32 rcx,[rax]
+  matrix32/fs cmp32 rcx,[rax]
+  matrix32/gs cmp32 rcx,[rax]
+  matrix32/es cmp32 [rax],imm
+  matrix32/cs cmp32 [rax],imm
+  matrix32/ss cmp32 [rax],imm
+  matrix32/ds cmp32 [rax],imm
+  matrix32/fs cmp32 [rax],imm
+  matrix32/gs cmp32 [rax],imm
+  matrix32/es test32 [rax]
+  matrix32/cs test32 [rax]
+  matrix32/ss test32 [rax]
+  matrix32/ds test32 [rax]
+  matrix32/fs test32 [rax]
+  matrix32/gs test32 [rax]
+  matrix32/es not32 [rax]
+  matrix32/cs not32 [rax]
+  matrix32/ss not32 [rax]
+  matrix32/ds not32 [rax]
+  matrix32/fs not32 [rax]
+  matrix32/gs not32 [rax]
+  matrix32/es neg32 [rax]
+  matrix32/cs neg32 [rax]
+  matrix32/ss neg32 [rax]
+  matrix32/ds neg32 [rax]
+  matrix32/fs neg32 [rax]
+  matrix32/gs neg32 [rax]
+  matrix32/es mul32 [rax]
+  matrix32/cs mul32 [rax]
+  matrix32/ss mul32 [rax]
+  matrix32/ds mul32 [rax]
+  matrix32/fs mul32 [rax]
+  matrix32/gs mul32 [rax]
+  matrix32/es imul32 [rax]
+  matrix32/cs imul32 [rax]
+  matrix32/ss imul32 [rax]
+  matrix32/ds imul32 [rax]
+  matrix32/fs imul32 [rax]
+  matrix32/gs imul32 [rax]
+  matrix32/es div32 [rax]
+  matrix32/cs div32 [rax]
+  matrix32/ss div32 [rax]
+  matrix32/ds div32 [rax]
+  matrix32/fs div32 [rax]
+  matrix32/gs div32 [rax]
+  matrix32/es idiv32 [rax]
+  matrix32/cs idiv32 [rax]
+  matrix32/ss idiv32 [rax]
+  matrix32/ds idiv32 [rax]
+  matrix32/fs idiv32 [rax]
+  matrix32/gs idiv32 [rax]
+  matrix32/es inc32 [rax]
+  matrix32/cs inc32 [rax]
+  matrix32/ss inc32 [rax]
+  matrix32/ds inc32 [rax]
+  matrix32/fs inc32 [rax]
+  matrix32/gs inc32 [rax]
+  matrix32/es dec32 [rax]
+  matrix32/cs dec32 [rax]
+  matrix32/ss dec32 [rax]
+  matrix32/ds dec32 [rax]
+  matrix32/fs dec32 [rax]
+  matrix32/gs dec32 [rax]
+  matrix32/es mov32 [rax],rcx
+  matrix32/cs mov32 [rax],rcx
+  matrix32/ss mov32 [rax],rcx
+  matrix32/ds mov32 [rax],rcx
+  matrix32/fs mov32 [rax],rcx
+  matrix32/gs mov32 [rax],rcx
+  matrix32/es mov32 rcx,[rax]
+  matrix32/cs mov32 rcx,[rax]
+  matrix32/ss mov32 rcx,[rax]
+  matrix32/ds mov32 rcx,[rax]
+  matrix32/fs mov32 rcx,[rax]
+  matrix32/gs mov32 rcx,[rax]
+  matrix32/es test32 [rax],rcx
+  matrix32/cs test32 [rax],rcx
+  matrix32/ss test32 [rax],rcx
+  matrix32/ds test32 [rax],rcx
+  matrix32/fs test32 [rax],rcx
+  matrix32/gs test32 [rax],rcx
+  matrix32/es set0 [rax]
+  matrix32/cs set0 [rax]
+  matrix32/ss set0 [rax]
+  matrix32/ds set0 [rax]
+  matrix32/fs set0 [rax]
+  matrix32/gs set0 [rax]
+  matrix32/es set1 [rax]
+  matrix32/cs set1 [rax]
+  matrix32/ss set1 [rax]
+  matrix32/ds set1 [rax]
+  matrix32/fs set1 [rax]
+  matrix32/gs set1 [rax]
+  matrix32/es set2 [rax]
+  matrix32/cs set2 [rax]
+  matrix32/ss set2 [rax]
+  matrix32/ds set2 [rax]
+  matrix32/fs set2 [rax]
+  matrix32/gs set2 [rax]
+  matrix32/es set3 [rax]
+  matrix32/cs set3 [rax]
+  matrix32/ss set3 [rax]
+  matrix32/ds set3 [rax]
+  matrix32/fs set3 [rax]
+  matrix32/gs set3 [rax]
+  matrix32/es set4 [rax]
+  matrix32/cs set4 [rax]
+  matrix32/ss set4 [rax]
+  matrix32/ds set4 [rax]
+  matrix32/fs set4 [rax]
+  matrix32/gs set4 [rax]
+  matrix32/es set5 [rax]
+  matrix32/cs set5 [rax]
+  matrix32/ss set5 [rax]
+  matrix32/ds set5 [rax]
+  matrix32/fs set5 [rax]
+  matrix32/gs set5 [rax]
+  matrix32/es set6 [rax]
+  matrix32/cs set6 [rax]
+  matrix32/ss set6 [rax]
+  matrix32/ds set6 [rax]
+  matrix32/fs set6 [rax]
+  matrix32/gs set6 [rax]
+  matrix32/es set7 [rax]
+  matrix32/cs set7 [rax]
+  matrix32/ss set7 [rax]
+  matrix32/ds set7 [rax]
+  matrix32/fs set7 [rax]
+  matrix32/gs set7 [rax]
+  matrix32/es set8 [rax]
+  matrix32/cs set8 [rax]
+  matrix32/ss set8 [rax]
+  matrix32/ds set8 [rax]
+  matrix32/fs set8 [rax]
+  matrix32/gs set8 [rax]
+  matrix32/es set9 [rax]
+  matrix32/cs set9 [rax]
+  matrix32/ss set9 [rax]
+  matrix32/ds set9 [rax]
+  matrix32/fs set9 [rax]
+  matrix32/gs set9 [rax]
+  matrix32/es seta [rax]
+  matrix32/cs seta [rax]
+  matrix32/ss seta [rax]
+  matrix32/ds seta [rax]
+  matrix32/fs seta [rax]
+  matrix32/gs seta [rax]
+  matrix32/es setb [rax]
+  matrix32/cs setb [rax]
+  matrix32/ss setb [rax]
+  matrix32/ds setb [rax]
+  matrix32/fs setb [rax]
+  matrix32/gs setb [rax]
+  matrix32/es setc [rax]
+  matrix32/cs setc [rax]
+  matrix32/ss setc [rax]
+  matrix32/ds setc [rax]
+  matrix32/fs setc [rax]
+  matrix32/gs setc [rax]
+  matrix32/es setd [rax]
+  matrix32/cs setd [rax]
+  matrix32/ss setd [rax]
+  matrix32/ds setd [rax]
+  matrix32/fs setd [rax]
+  matrix32/gs setd [rax]
+  matrix32/es sete [rax]
+  matrix32/cs sete [rax]
+  matrix32/ss sete [rax]
+  matrix32/ds sete [rax]
+  matrix32/fs sete [rax]
+  matrix32/gs sete [rax]
+  matrix32/es setf [rax]
+  matrix32/cs setf [rax]
+  matrix32/ss setf [rax]
+  matrix32/ds setf [rax]
+  matrix32/fs setf [rax]
+  matrix32/gs setf [rax]
+  matrix32/es push [rax]
+  matrix32/cs push [rax]
+  matrix32/ss push [rax]
+  matrix32/ds push [rax]
+  matrix32/fs push [rax]
+  matrix32/gs push [rax]
+  matrix32/es pop [rax]
+  matrix32/cs pop [rax]
+  matrix32/ss pop [rax]
+  matrix32/ds pop [rax]
+  matrix32/fs pop [rax]
+  matrix32/gs pop [rax]
+  matrix32/es call [rax]
+  matrix32/cs call [rax]
+  matrix32/ss call [rax]
+  matrix32/ds call [rax]
+  matrix32/fs call [rax]
+  matrix32/gs call [rax]
+  matrix32/es jmp [rax]
+  matrix32/cs jmp [rax]
+  matrix32/ss jmp [rax]
+  matrix32/ds jmp [rax]
+  matrix32/fs jmp [rax]
+  matrix32/gs jmp [rax]
+  matrix32/es leave [rbp]
+  matrix32/cs leave [rbp]
+  matrix32/ss leave [rbp]
+  matrix32/ds leave [rbp]
+  matrix32/fs leave [rbp]
+  matrix32/gs leave [rbp]
+  matrix32/es pushf [rsp]
+  matrix32/cs pushf [rsp]
+  matrix32/ss pushf [rsp]
+  matrix32/ds pushf [rsp]
+  matrix32/fs pushf [rsp]
+  matrix32/gs pushf [rsp]
+  matrix32/es prefetcht0 [rax]
+  matrix32/cs prefetcht0 [rax]
+  matrix32/ss prefetcht0 [rax]
+  matrix32/ds prefetcht0 [rax]
+  matrix32/fs prefetcht0 [rax]
+  matrix32/gs prefetcht0 [rax]
+  matrix32/es prefetchnta [rax]
+  matrix32/cs prefetchnta [rax]
+  matrix32/ss prefetchnta [rax]
+  matrix32/ds prefetchnta [rax]
+  matrix32/fs prefetchnta [rax]
+  matrix32/gs prefetchnta [rax]
+  matrix32/es mov al,[moffs]
+  matrix32/cs mov al,[moffs]
+  matrix32/ss mov al,[moffs]
+  matrix32/ds mov al,[moffs]
+  matrix32/fs mov al,[moffs]
+  matrix32/gs mov al,[moffs]
+  matrix32/es mov [moffs],eax
+  matrix32/cs mov [moffs],eax
+  matrix32/ss mov [moffs],eax
+  matrix32/ds mov [moffs],eax
+  matrix32/fs mov [moffs],eax
+  matrix32/gs mov [moffs],eax
+  matrix32/es mov ax,[moffs]
+  matrix32/cs mov ax,[moffs]
+  matrix32/ss mov ax,[moffs]
+  matrix32/ds mov ax,[moffs]
+  matrix32/fs mov ax,[moffs]
+  matrix32/gs mov ax,[moffs]
+  programs32(NO_CODE)
+  programs32/stack
+  programs32/frame
+  programs32/rmw-carry
+  programs32/address-forms
+  programs32/segments
+  programs32/strings
+  programs32/rep-movs
+  programs32/rep-stos
+  programs32/repe-cmps
+  programs32/repne-scas
+  programs32/rep-movs-fs
+  programs32/lock-forms
+  programs32/division
+  programs32/bcd
+  programs32/x87
+  programs32/x87-stack
+  programs32/sse
+  programs32/ret
+  programs32/ret-imm
+  programs32/call-reg
+  programs32/call-esp
+  programs32/call-mem
+  programs32/call-mem-gs
+  programs32/jmp-reg
+  programs32/jmp-mem-index
+  programs32/jcc
+  programs32/call-rel
+  programs32/pic-thunk
+  programs32/x87 guess 0x1000
+  programs32/x87 guess 0x1700
+  programs32/x87 guess 0x15e0
+  programs32/x87 guess 0x13ff
+  programs32/x87-stack guess 0x1000
+  programs32/x87-stack guess 0x1700
+  programs32/x87-stack guess 0x15e0
+  programs32/x87-stack guess 0x13ff
+  programs32/32b vpgatherdd xmm0, [edi + xmm1*4], xmm2
+  programs32/32b vpgatherdd xmm3, [xmm7*8 + 0x40], xmm4
+  programs32/32b vpgatherdd xmm5, [ebp + xmm2*2 - 0x80], xmm6
+  programs32/32b add eax, ebx 01d8c4e241900c34890e
+  programs32/32b vpgatherdd ymm0, [edi + ymm1*4], ymm2
+  programs32/32b vpgatherdd ymm3, [ymm7*8 + 0x40], ymm4
+  programs32/32b vpgatherdd ymm5, [ebp + ymm2*2 - 0x80], ymm6
+  programs32/32b add eax, ebx 01d8c4e245900c34890e
+  programs32/32b vpgatherqd xmm0, [edi + xmm1*4], xmm2
+  programs32/32b vpgatherqd xmm3, [xmm7*8 + 0x40], xmm4
+  programs32/32b vpgatherqd xmm5, [ebp + xmm2*2 - 0x80], xmm6
+  programs32/32b add eax, ebx 01d8c4e241910c34890e
+  programs32/32b vpgatherqd xmm0, [edi + ymm1*4], xmm2
+  programs32/32b vpgatherqd xmm3, [ymm7*8 + 0x40], xmm4
+  programs32/32b vpgatherqd xmm5, [ebp + ymm2*2 - 0x80], xmm6
+  programs32/32b add eax, ebx 01d8c4e245910c34890e
+  programs32/32b vpgatherdq xmm0, [edi + xmm1*4], xmm2
+  programs32/32b vpgatherdq xmm3, [xmm7*8 + 0x40], xmm4
+  programs32/32b vpgatherdq xmm5, [ebp + xmm2*2 - 0x80], xmm6
+  programs32/32b add eax, ebx 01d8c4e2c1900c34890e
+  programs32/32b vpgatherdq ymm0, [edi + xmm1*4], ymm2
+  programs32/32b vpgatherdq ymm3, [xmm7*8 + 0x40], ymm4
+  programs32/32b vpgatherdq ymm5, [ebp + xmm2*2 - 0x80], ymm6
+  programs32/32b add eax, ebx 01d8c4e2c5900c34890e
+  programs32/32b vpgatherqq xmm0, [edi + xmm1*4], xmm2
+  programs32/32b vpgatherqq xmm3, [xmm7*8 + 0x40], xmm4
+  programs32/32b vpgatherqq xmm5, [ebp + xmm2*2 - 0x80], xmm6
+  programs32/32b add eax, ebx 01d8c4e2c1910c34890e
+  programs32/32b vpgatherqq ymm0, [edi + ymm1*4], ymm2
+  programs32/32b vpgatherqq ymm3, [ymm7*8 + 0x40], ymm4
+  programs32/32b vpgatherqq ymm5, [ebp + ymm2*2 - 0x80], ymm6
+  programs32/32b add eax, ebx 01d8c4e2c5910c34890e
+  programs32/32b vgatherdps xmm0, [edi + xmm1*4], xmm2
+  programs32/32b vgatherdps xmm3, [xmm7*8 + 0x40], xmm4
+  programs32/32b vgatherdps xmm5, [ebp + xmm2*2 - 0x80], xmm6
+  programs32/32b add eax, ebx 01d8c4e241920c34890e
+  programs32/32b vgatherdps ymm0, [edi + ymm1*4], ymm2
+  programs32/32b vgatherdps ymm3, [ymm7*8 + 0x40], ymm4
+  programs32/32b vgatherdps ymm5, [ebp + ymm2*2 - 0x80], ymm6
+  programs32/32b add eax, ebx 01d8c4e245920c34890e
+  programs32/32b vgatherqps xmm0, [edi + xmm1*4], xmm2
+  programs32/32b vgatherqps xmm3, [xmm7*8 + 0x40], xmm4
+  programs32/32b vgatherqps xmm5, [ebp + xmm2*2 - 0x80], xmm6
+  programs32/32b add eax, ebx 01d8c4e241930c34890e
+  programs32/32b vgatherqps xmm0, [edi + ymm1*4], xmm2
+  programs32/32b vgatherqps xmm3, [ymm7*8 + 0x40], xmm4
+  programs32/32b vgatherqps xmm5, [ebp + ymm2*2 - 0x80], xmm6
+  programs32/32b add eax, ebx 01d8c4e245930c34890e
+  programs32/32b vgatherdpd xmm0, [edi + xmm1*4], xmm2
+  programs32/32b vgatherdpd xmm3, [xmm7*8 + 0x40], xmm4
+  programs32/32b vgatherdpd xmm5, [ebp + xmm2*2 - 0x80], xmm6
+  programs32/32b add eax, ebx 01d8c4e2c1920c34890e
+  programs32/32b vgatherdpd ymm0, [edi + xmm1*4], ymm2
+  programs32/32b vgatherdpd ymm3, [xmm7*8 + 0x40], ymm4
+  programs32/32b vgatherdpd ymm5, [ebp + xmm2*2 - 0x80], ymm6
+  programs32/32b add eax, ebx 01d8c4e2c5920c34890e
+  programs32/32b vgatherqpd xmm0, [edi + xmm1*4], xmm2
+  programs32/32b vgatherqpd xmm3, [xmm7*8 + 0x40], xmm4
+  programs32/32b vgatherqpd xmm5, [ebp + xmm2*2 - 0x80], xmm6
+  programs32/32b add eax, ebx 01d8c4e2c1930c34890e
+  programs32/32b vgatherqpd ymm0, [edi + ymm1*4], ymm2
+  programs32/32b vgatherqpd ymm3, [ymm7*8 + 0x40], ymm4
+  programs32/32b vgatherqpd ymm5, [ebp + ymm2*2 - 0x80], ymm6
+  programs32/32b add eax, ebx 01d8c4e2c5930c34890e
+  programs32/32b sub eax, ecx 29c8c4e2712c0783d200
+  programs32/32b sub eax, ecx 29c8c4e2712e0783d200
+  programs32/32b vmaskmovps xmm0, xmm1, [esp + 0x10]
+  programs32/32b vmaskmovps [esp + 0x10], xmm1, xmm0
+  programs32/32b vmaskmovps xmm0, xmm1, [ebp - 0x20]
+  programs32/32b vmaskmovps [ebp - 0x20], xmm1, xmm0
+  programs32/32b vmaskmovps xmm2, xmm2, [edi]
+  programs32/32b vmaskmovps [edi], xmm2, xmm2
+  programs32/32b sub eax, ecx 29c8c4e2752c0783d200
+  programs32/32b sub eax, ecx 29c8c4e2752e0783d200
+  programs32/32b vmaskmovps ymm0, ymm1, [esp + 0x10]
+  programs32/32b vmaskmovps [esp + 0x10], ymm1, ymm0
+  programs32/32b vmaskmovps ymm0, ymm1, [ebp - 0x20]
+  programs32/32b vmaskmovps [ebp - 0x20], ymm1, ymm0
+  programs32/32b vmaskmovps ymm2, ymm2, [edi]
+  programs32/32b vmaskmovps [edi], ymm2, ymm2
+  programs32/32b sub eax, ecx 29c8c4e2712d0783d200
+  programs32/32b sub eax, ecx 29c8c4e2712f0783d200
+  programs32/32b vmaskmovpd xmm0, xmm1, [esp + 0x10]
+  programs32/32b vmaskmovpd [esp + 0x10], xmm1, xmm0
+  programs32/32b vmaskmovpd xmm0, xmm1, [ebp - 0x20]
+  programs32/32b vmaskmovpd [ebp - 0x20], xmm1, xmm0
+  programs32/32b vmaskmovpd xmm2, xmm2, [edi]
+  programs32/32b vmaskmovpd [edi], xmm2, xmm2
+  programs32/32b sub eax, ecx 29c8c4e2752d0783d200
+  programs32/32b sub eax, ecx 29c8c4e2752f0783d200
+  programs32/32b vmaskmovpd ymm0, ymm1, [esp + 0x10]
+  programs32/32b vmaskmovpd [esp + 0x10], ymm1, ymm0
+  programs32/32b vmaskmovpd ymm0, ymm1, [ebp - 0x20]
+  programs32/32b vmaskmovpd [ebp - 0x20], ymm1, ymm0
+  programs32/32b vmaskmovpd ymm2, ymm2, [edi]
+  programs32/32b vmaskmovpd [edi], ymm2, ymm2
+  programs32/32b sub eax, ecx 29c8c4e2718c0783d200
+  programs32/32b sub eax, ecx 29c8c4e2718e0783d200
+  programs32/32b vpmaskmovd xmm0, xmm1, [esp + 0x10]
+  programs32/32b vpmaskmovd [esp + 0x10], xmm1, xmm0
+  programs32/32b vpmaskmovd xmm0, xmm1, [ebp - 0x20]
+  programs32/32b vpmaskmovd [ebp - 0x20], xmm1, xmm0
+  programs32/32b vpmaskmovd xmm2, xmm2, [edi]
+  programs32/32b vpmaskmovd [edi], xmm2, xmm2
+  programs32/32b sub eax, ecx 29c8c4e2758c0783d200
+  programs32/32b sub eax, ecx 29c8c4e2758e0783d200
+  programs32/32b vpmaskmovd ymm0, ymm1, [esp + 0x10]
+  programs32/32b vpmaskmovd [esp + 0x10], ymm1, ymm0
+  programs32/32b vpmaskmovd ymm0, ymm1, [ebp - 0x20]
+  programs32/32b vpmaskmovd [ebp - 0x20], ymm1, ymm0
+  programs32/32b vpmaskmovd ymm2, ymm2, [edi]
+  programs32/32b vpmaskmovd [edi], ymm2, ymm2
+  programs32/32b sub eax, ecx 29c8c4e2f18c0783d200
+  programs32/32b sub eax, ecx 29c8c4e2f18e0783d200
+  programs32/32b vpmaskmovq xmm0, xmm1, [esp + 0x10]
+  programs32/32b vpmaskmovq [esp + 0x10], xmm1, xmm0
+  programs32/32b vpmaskmovq xmm0, xmm1, [ebp - 0x20]
+  programs32/32b vpmaskmovq [ebp - 0x20], xmm1, xmm0
+  programs32/32b vpmaskmovq xmm2, xmm2, [edi]
+  programs32/32b vpmaskmovq [edi], xmm2, xmm2
+  programs32/32b sub eax, ecx 29c8c4e2f58c0783d200
+  programs32/32b sub eax, ecx 29c8c4e2f58e0783d200
+  programs32/32b vpmaskmovq ymm0, ymm1, [esp + 0x10]
+  programs32/32b vpmaskmovq [esp + 0x10], ymm1, ymm0
+  programs32/32b vpmaskmovq ymm0, ymm1, [ebp - 0x20]
+  programs32/32b vpmaskmovq [ebp - 0x20], ymm1, ymm0
+  programs32/32b vpmaskmovq ymm2, ymm2, [edi]
+  programs32/32b vpmaskmovq [edi], ymm2, ymm2
+
+[fexc-precision/bits64]
+  fixtures(NO_CODE)
+  fixtures/edge-carry-chain
+  fixtures/edge-signed-overflow
+  fixtures/edge-zero-extension-32
+  fixtures/edge-merge-8-16
+  fixtures/edge-high-byte
+  fixtures/edge-shift-counts-32-64
+  fixtures/edge-shift-counts-8-16
+  fixtures/edge-shift-by-cl
+  fixtures/edge-mul-imul
+  fixtures/edge-neg-inc-dec-not
+  fixtures/edge-load-store-widths
+  fixtures/edge-push-pop
+  fixtures/edge-setcc-cmov
+  fixtures/edge-test-cmp-flags
+  fixtures/edge-rip-relative
+  fixtures/edge-special-bases
+  fixtures/edge-page-crossing
+  fixtures/edge-sign-extend-family
+  fixtures/edge-xchg
+  fixtures/edge-movabs
+  fixtures/edge-bswap
+  fixtures/edge-bit-test
+  fixtures/edge-bit-scan
+  fixtures/edge-division
+  fixtures/random-00
+  fixtures/random-01
+  fixtures/random-02
+  fixtures/random-03
+  fixtures/random-04
+  fixtures/random-05
+  fixtures/random-06
+  fixtures/random-07
+  fixtures/random-08
+  fixtures/random-09
+  fixtures/random-10
+  fixtures/random-11
+  fixtures/random-12
+  fixtures/random-13
+  fixtures/random-14
+  fixtures/random-15
+  fixtures/random-16
+  fixtures/random-17
+  fixtures/random-18
+  fixtures/random-19
+  fixtures/random-20
+  fixtures/random-21
+  fixtures/random-22
+  fixtures/random-23
+  fixtures/random-24
+  fixtures/random-25
+  fixtures/random-26
+  fixtures/random-27
+  fixtures/random-28
+  fixtures/random-29
+  fixtures/random-30
+  fixtures/random-31
+  fixtures/random-32
+  fixtures/random-33
+  fixtures/random-34
+  fixtures/random-35
+  fixtures/random-36
+  fixtures/random-37
+  fixtures/random-38
+  fixtures/random-39
+  matrix(NO_CODE)
+  matrix/rol8 [rax],1
+  matrix/rol8 rcx,1
+  matrix/rol8 [rax],cl
+  matrix/rol8 rcx,cl
+  matrix/rol8 [rax],0
+  matrix/rol8 rcx,0
+  matrix/rol8 [rax],5
+  matrix/rol8 rcx,5
+  matrix/rol8 [rax],31
+  matrix/rol8 rcx,31
+  matrix/rol8 [rax],32
+  matrix/rol8 rcx,32
+  matrix/rol8 [rax],255
+  matrix/rol8 rcx,255
+  matrix/ror8 [rax],1
+  matrix/ror8 rcx,1
+  matrix/ror8 [rax],cl
+  matrix/ror8 rcx,cl
+  matrix/ror8 [rax],0
+  matrix/ror8 rcx,0
+  matrix/ror8 [rax],5
+  matrix/ror8 rcx,5
+  matrix/ror8 [rax],31
+  matrix/ror8 rcx,31
+  matrix/ror8 [rax],32
+  matrix/ror8 rcx,32
+  matrix/ror8 [rax],255
+  matrix/ror8 rcx,255
+  matrix/rcl8 [rax],1
+  matrix/rcl8 rcx,1
+  matrix/rcl8 [rax],cl
+  matrix/rcl8 rcx,cl
+  matrix/rcl8 [rax],0
+  matrix/rcl8 rcx,0
+  matrix/rcl8 [rax],5
+  matrix/rcl8 rcx,5
+  matrix/rcl8 [rax],31
+  matrix/rcl8 rcx,31
+  matrix/rcl8 [rax],32
+  matrix/rcl8 rcx,32
+  matrix/rcl8 [rax],255
+  matrix/rcl8 rcx,255
+  matrix/rcr8 [rax],1
+  matrix/rcr8 rcx,1
+  matrix/rcr8 [rax],cl
+  matrix/rcr8 rcx,cl
+  matrix/rcr8 [rax],0
+  matrix/rcr8 rcx,0
+  matrix/rcr8 [rax],5
+  matrix/rcr8 rcx,5
+  matrix/rcr8 [rax],31
+  matrix/rcr8 rcx,31
+  matrix/rcr8 [rax],32
+  matrix/rcr8 rcx,32
+  matrix/rcr8 [rax],255
+  matrix/rcr8 rcx,255
+  matrix/shl8 [rax],1
+  matrix/shl8 rcx,1
+  matrix/shl8 [rax],cl
+  matrix/shl8 rcx,cl
+  matrix/shl8 [rax],0
+  matrix/shl8 rcx,0
+  matrix/shl8 [rax],5
+  matrix/shl8 rcx,5
+  matrix/shl8 [rax],31
+  matrix/shl8 rcx,31
+  matrix/shl8 [rax],32
+  matrix/shl8 rcx,32
+  matrix/shl8 [rax],255
+  matrix/shl8 rcx,255
+  matrix/shr8 [rax],1
+  matrix/shr8 rcx,1
+  matrix/shr8 [rax],cl
+  matrix/shr8 rcx,cl
+  matrix/shr8 [rax],0
+  matrix/shr8 rcx,0
+  matrix/shr8 [rax],5
+  matrix/shr8 rcx,5
+  matrix/shr8 [rax],31
+  matrix/shr8 rcx,31
+  matrix/shr8 [rax],32
+  matrix/shr8 rcx,32
+  matrix/shr8 [rax],255
+  matrix/shr8 rcx,255
+  matrix/sar8 [rax],1
+  matrix/sar8 rcx,1
+  matrix/sar8 [rax],cl
+  matrix/sar8 rcx,cl
+  matrix/sar8 [rax],0
+  matrix/sar8 rcx,0
+  matrix/sar8 [rax],5
+  matrix/sar8 rcx,5
+  matrix/sar8 [rax],31
+  matrix/sar8 rcx,31
+  matrix/sar8 [rax],32
+  matrix/sar8 rcx,32
+  matrix/sar8 [rax],255
+  matrix/sar8 rcx,255
+  matrix/cmpxchg8 [rax],rcx
+  matrix/xadd8 [rax],rcx
+  matrix/add8 [rax],rcx
+  matrix/add8 rcx,[rax]
+  matrix/add8 [rax],imm
+  matrix/or8 [rax],rcx
+  matrix/or8 rcx,[rax]
+  matrix/or8 [rax],imm
+  matrix/adc8 [rax],rcx
+  matrix/adc8 rcx,[rax]
+  matrix/adc8 [rax],imm
+  matrix/sbb8 [rax],rcx
+  matrix/sbb8 rcx,[rax]
+  matrix/sbb8 [rax],imm
+  matrix/and8 [rax],rcx
+  matrix/and8 rcx,[rax]
+  matrix/and8 [rax],imm
+  matrix/sub8 [rax],rcx
+  matrix/sub8 rcx,[rax]
+  matrix/sub8 [rax],imm
+  matrix/xor8 [rax],rcx
+  matrix/xor8 rcx,[rax]
+  matrix/xor8 [rax],imm
+  matrix/cmp8 [rax],rcx
+  matrix/cmp8 rcx,[rax]
+  matrix/cmp8 [rax],imm
+  matrix/test8 [rax]
+  matrix/not8 [rax]
+  matrix/neg8 [rax]
+  matrix/mul8 [rax]
+  matrix/imul8 [rax]
+  matrix/div8 [rax]
+  matrix/idiv8 [rax]
+  matrix/div8 rcx
+  matrix/idiv8 rcx
+  matrix/inc8 [rax]
+  matrix/dec8 [rax]
+  matrix/mov8 [rax],rcx
+  matrix/mov8 rcx,[rax]
+  matrix/test8 [rax],rcx
+  matrix/rol16 [rax],1
+  matrix/rol16 rcx,1
+  matrix/rol16 [rax],cl
+  matrix/rol16 rcx,cl
+  matrix/rol16 [rax],0
+  matrix/rol16 rcx,0
+  matrix/rol16 [rax],5
+  matrix/rol16 rcx,5
+  matrix/rol16 [rax],31
+  matrix/rol16 rcx,31
+  matrix/rol16 [rax],32
+  matrix/rol16 rcx,32
+  matrix/rol16 [rax],255
+  matrix/rol16 rcx,255
+  matrix/ror16 [rax],1
+  matrix/ror16 rcx,1
+  matrix/ror16 [rax],cl
+  matrix/ror16 rcx,cl
+  matrix/ror16 [rax],0
+  matrix/ror16 rcx,0
+  matrix/ror16 [rax],5
+  matrix/ror16 rcx,5
+  matrix/ror16 [rax],31
+  matrix/ror16 rcx,31
+  matrix/ror16 [rax],32
+  matrix/ror16 rcx,32
+  matrix/ror16 [rax],255
+  matrix/ror16 rcx,255
+  matrix/rcl16 [rax],1
+  matrix/rcl16 rcx,1
+  matrix/rcl16 [rax],cl
+  matrix/rcl16 rcx,cl
+  matrix/rcl16 [rax],0
+  matrix/rcl16 rcx,0
+  matrix/rcl16 [rax],5
+  matrix/rcl16 rcx,5
+  matrix/rcl16 [rax],31
+  matrix/rcl16 rcx,31
+  matrix/rcl16 [rax],32
+  matrix/rcl16 rcx,32
+  matrix/rcl16 [rax],255
+  matrix/rcl16 rcx,255
+  matrix/rcr16 [rax],1
+  matrix/rcr16 rcx,1
+  matrix/rcr16 [rax],cl
+  matrix/rcr16 rcx,cl
+  matrix/rcr16 [rax],0
+  matrix/rcr16 rcx,0
+  matrix/rcr16 [rax],5
+  matrix/rcr16 rcx,5
+  matrix/rcr16 [rax],31
+  matrix/rcr16 rcx,31
+  matrix/rcr16 [rax],32
+  matrix/rcr16 rcx,32
+  matrix/rcr16 [rax],255
+  matrix/rcr16 rcx,255
+  matrix/shl16 [rax],1
+  matrix/shl16 rcx,1
+  matrix/shl16 [rax],cl
+  matrix/shl16 rcx,cl
+  matrix/shl16 [rax],0
+  matrix/shl16 rcx,0
+  matrix/shl16 [rax],5
+  matrix/shl16 rcx,5
+  matrix/shl16 [rax],31
+  matrix/shl16 rcx,31
+  matrix/shl16 [rax],32
+  matrix/shl16 rcx,32
+  matrix/shl16 [rax],255
+  matrix/shl16 rcx,255
+  matrix/shr16 [rax],1
+  matrix/shr16 rcx,1
+  matrix/shr16 [rax],cl
+  matrix/shr16 rcx,cl
+  matrix/shr16 [rax],0
+  matrix/shr16 rcx,0
+  matrix/shr16 [rax],5
+  matrix/shr16 rcx,5
+  matrix/shr16 [rax],31
+  matrix/shr16 rcx,31
+  matrix/shr16 [rax],32
+  matrix/shr16 rcx,32
+  matrix/shr16 [rax],255
+  matrix/shr16 rcx,255
+  matrix/sar16 [rax],1
+  matrix/sar16 rcx,1
+  matrix/sar16 [rax],cl
+  matrix/sar16 rcx,cl
+  matrix/sar16 [rax],0
+  matrix/sar16 rcx,0
+  matrix/sar16 [rax],5
+  matrix/sar16 rcx,5
+  matrix/sar16 [rax],31
+  matrix/sar16 rcx,31
+  matrix/sar16 [rax],32
+  matrix/sar16 rcx,32
+  matrix/sar16 [rax],255
+  matrix/sar16 rcx,255
+  matrix/popcnt16 cx,[rax]
+  matrix/cmpxchg16 [rax],rcx
+  matrix/xadd16 [rax],rcx
+  matrix/bt16 [rax],rcx
+  matrix/bts16 [rax],rcx
+  matrix/btr16 [rax],rcx
+  matrix/btc16 [rax],rcx
+  matrix/bt16 [rax],imm
+  matrix/bts16 [rax],imm
+  matrix/btr16 [rax],imm
+  matrix/btc16 [rax],imm
+  matrix/cmov416 rcx,[rax]
+  matrix/cmov516 rcx,[rax]
+  matrix/cmovc16 rcx,[rax]
+  matrix/cmovf16 rcx,[rax]
+  matrix/bsf16 rcx,[rax]
+  matrix/bsr16 rcx,[rax]
+  matrix/imul16 rcx,[rax]
+  matrix/imul16 rcx,[rax],7
+  matrix/movzx16 rcx,byte[rax]
+  matrix/movsx16 rcx,byte[rax]
+  matrix/add16 [rax],rcx
+  matrix/add16 rcx,[rax]
+  matrix/add16 [rax],imm
+  matrix/or16 [rax],rcx
+  matrix/or16 rcx,[rax]
+  matrix/or16 [rax],imm
+  matrix/adc16 [rax],rcx
+  matrix/adc16 rcx,[rax]
+  matrix/adc16 [rax],imm
+  matrix/sbb16 [rax],rcx
+  matrix/sbb16 rcx,[rax]
+  matrix/sbb16 [rax],imm
+  matrix/and16 [rax],rcx
+  matrix/and16 rcx,[rax]
+  matrix/and16 [rax],imm
+  matrix/sub16 [rax],rcx
+  matrix/sub16 rcx,[rax]
+  matrix/sub16 [rax],imm
+  matrix/xor16 [rax],rcx
+  matrix/xor16 rcx,[rax]
+  matrix/xor16 [rax],imm
+  matrix/cmp16 [rax],rcx
+  matrix/cmp16 rcx,[rax]
+  matrix/cmp16 [rax],imm
+  matrix/test16 [rax]
+  matrix/not16 [rax]
+  matrix/neg16 [rax]
+  matrix/mul16 [rax]
+  matrix/imul16 [rax]
+  matrix/div16 [rax]
+  matrix/idiv16 [rax]
+  matrix/div16 rcx
+  matrix/idiv16 rcx
+  matrix/inc16 [rax]
+  matrix/dec16 [rax]
+  matrix/mov16 [rax],rcx
+  matrix/mov16 rcx,[rax]
+  matrix/test16 [rax],rcx
+  matrix/rol32 [rax],1
+  matrix/rol32 rcx,1
+  matrix/rol32 [rax],cl
+  matrix/rol32 rcx,cl
+  matrix/rol32 [rax],0
+  matrix/rol32 rcx,0
+  matrix/rol32 [rax],5
+  matrix/rol32 rcx,5
+  matrix/rol32 [rax],31
+  matrix/rol32 rcx,31
+  matrix/rol32 [rax],32
+  matrix/rol32 rcx,32
+  matrix/rol32 [rax],255
+  matrix/rol32 rcx,255
+  matrix/ror32 [rax],1
+  matrix/ror32 rcx,1
+  matrix/ror32 [rax],cl
+  matrix/ror32 rcx,cl
+  matrix/ror32 [rax],0
+  matrix/ror32 rcx,0
+  matrix/ror32 [rax],5
+  matrix/ror32 rcx,5
+  matrix/ror32 [rax],31
+  matrix/ror32 rcx,31
+  matrix/ror32 [rax],32
+  matrix/ror32 rcx,32
+  matrix/ror32 [rax],255
+  matrix/ror32 rcx,255
+  matrix/rcl32 [rax],1
+  matrix/rcl32 rcx,1
+  matrix/rcl32 [rax],cl
+  matrix/rcl32 rcx,cl
+  matrix/rcl32 [rax],0
+  matrix/rcl32 rcx,0
+  matrix/rcl32 [rax],5
+  matrix/rcl32 rcx,5
+  matrix/rcl32 [rax],31
+  matrix/rcl32 rcx,31
+  matrix/rcl32 [rax],32
+  matrix/rcl32 rcx,32
+  matrix/rcl32 [rax],255
+  matrix/rcl32 rcx,255
+  matrix/rcr32 [rax],1
+  matrix/rcr32 rcx,1
+  matrix/rcr32 [rax],cl
+  matrix/rcr32 rcx,cl
+  matrix/rcr32 [rax],0
+  matrix/rcr32 rcx,0
+  matrix/rcr32 [rax],5
+  matrix/rcr32 rcx,5
+  matrix/rcr32 [rax],31
+  matrix/rcr32 rcx,31
+  matrix/rcr32 [rax],32
+  matrix/rcr32 rcx,32
+  matrix/rcr32 [rax],255
+  matrix/rcr32 rcx,255
+  matrix/shl32 [rax],1
+  matrix/shl32 rcx,1
+  matrix/shl32 [rax],cl
+  matrix/shl32 rcx,cl
+  matrix/shl32 [rax],0
+  matrix/shl32 rcx,0
+  matrix/shl32 [rax],5
+  matrix/shl32 rcx,5
+  matrix/shl32 [rax],31
+  matrix/shl32 rcx,31
+  matrix/shl32 [rax],32
+  matrix/shl32 rcx,32
+  matrix/shl32 [rax],255
+  matrix/shl32 rcx,255
+  matrix/shr32 [rax],1
+  matrix/shr32 rcx,1
+  matrix/shr32 [rax],cl
+  matrix/shr32 rcx,cl
+  matrix/shr32 [rax],0
+  matrix/shr32 rcx,0
+  matrix/shr32 [rax],5
+  matrix/shr32 rcx,5
+  matrix/shr32 [rax],31
+  matrix/shr32 rcx,31
+  matrix/shr32 [rax],32
+  matrix/shr32 rcx,32
+  matrix/shr32 [rax],255
+  matrix/shr32 rcx,255
+  matrix/sar32 [rax],1
+  matrix/sar32 rcx,1
+  matrix/sar32 [rax],cl
+  matrix/sar32 rcx,cl
+  matrix/sar32 [rax],0
+  matrix/sar32 rcx,0
+  matrix/sar32 [rax],5
+  matrix/sar32 rcx,5
+  matrix/sar32 [rax],31
+  matrix/sar32 rcx,31
+  matrix/sar32 [rax],32
+  matrix/sar32 rcx,32
+  matrix/sar32 [rax],255
+  matrix/sar32 rcx,255
+  matrix/shld32 [rax],rcx,0
+  matrix/shld32 [rax],rcx,1
+  matrix/shld32 [rax],rcx,5
+  matrix/shld32 [rax],rcx,31
+  matrix/shld32 [rax],rcx,32
+  matrix/shld32 [rax],rcx,63
+  matrix/shld32 [rax],rcx,255
+  matrix/shld32 [rax],rcx,cl
+  matrix/shrd32 [rax],rcx,0
+  matrix/shrd32 [rax],rcx,1
+  matrix/shrd32 [rax],rcx,5
+  matrix/shrd32 [rax],rcx,31
+  matrix/shrd32 [rax],rcx,32
+  matrix/shrd32 [rax],rcx,63
+  matrix/shrd32 [rax],rcx,255
+  matrix/shrd32 [rax],rcx,cl
+  matrix/popcnt32 rcx,[rax]
+  matrix/tzcnt32 rcx,[rax]
+  matrix/lzcnt32 rcx,[rax]
+  matrix/andn32 [rax]
+  matrix/bextr32 [rax]
+  matrix/bzhi32 [rax]
+  matrix/shlx32 [rax]
+  matrix/sarx32 [rax]
+  matrix/shrx32 [rax]
+  matrix/mulx32 [rax]
+  matrix/blsr32 [rax]
+  matrix/blsmsk32 [rax]
+  matrix/blsi32 [rax]
+  matrix/rorx32 [rax]
+  matrix/cmpxchg32 [rax],rcx
+  matrix/xadd32 [rax],rcx
+  matrix/bt32 [rax],rcx
+  matrix/bts32 [rax],rcx
+  matrix/btr32 [rax],rcx
+  matrix/btc32 [rax],rcx
+  matrix/bt32 [rax],imm
+  matrix/bts32 [rax],imm
+  matrix/btr32 [rax],imm
+  matrix/btc32 [rax],imm
+  matrix/cmov432 rcx,[rax]
+  matrix/cmov532 rcx,[rax]
+  matrix/cmovc32 rcx,[rax]
+  matrix/cmovf32 rcx,[rax]
+  matrix/bsf32 rcx,[rax]
+  matrix/bsr32 rcx,[rax]
+  matrix/imul32 rcx,[rax]
+  matrix/imul32 rcx,[rax],7
+  matrix/movzx32 rcx,byte[rax]
+  matrix/movsx32 rcx,byte[rax]
+  matrix/add32 [rax],rcx
+  matrix/add32 rcx,[rax]
+  matrix/add32 [rax],imm
+  matrix/or32 [rax],rcx
+  matrix/or32 rcx,[rax]
+  matrix/or32 [rax],imm
+  matrix/adc32 [rax],rcx
+  matrix/adc32 rcx,[rax]
+  matrix/adc32 [rax],imm
+  matrix/sbb32 [rax],rcx
+  matrix/sbb32 rcx,[rax]
+  matrix/sbb32 [rax],imm
+  matrix/and32 [rax],rcx
+  matrix/and32 rcx,[rax]
+  matrix/and32 [rax],imm
+  matrix/sub32 [rax],rcx
+  matrix/sub32 rcx,[rax]
+  matrix/sub32 [rax],imm
+  matrix/xor32 [rax],rcx
+  matrix/xor32 rcx,[rax]
+  matrix/xor32 [rax],imm
+  matrix/cmp32 [rax],rcx
+  matrix/cmp32 rcx,[rax]
+  matrix/cmp32 [rax],imm
+  matrix/test32 [rax]
+  matrix/not32 [rax]
+  matrix/neg32 [rax]
+  matrix/mul32 [rax]
+  matrix/imul32 [rax]
+  matrix/div32 [rax]
+  matrix/idiv32 [rax]
+  matrix/div32 rcx
+  matrix/idiv32 rcx
+  matrix/inc32 [rax]
+  matrix/dec32 [rax]
+  matrix/mov32 [rax],rcx
+  matrix/mov32 rcx,[rax]
+  matrix/test32 [rax],rcx
+  matrix/rol64 [rax],1
+  matrix/rol64 rcx,1
+  matrix/rol64 [rax],cl
+  matrix/rol64 rcx,cl
+  matrix/rol64 [rax],0
+  matrix/rol64 rcx,0
+  matrix/rol64 [rax],5
+  matrix/rol64 rcx,5
+  matrix/rol64 [rax],31
+  matrix/rol64 rcx,31
+  matrix/rol64 [rax],32
+  matrix/rol64 rcx,32
+  matrix/rol64 [rax],255
+  matrix/rol64 rcx,255
+  matrix/ror64 [rax],1
+  matrix/ror64 rcx,1
+  matrix/ror64 [rax],cl
+  matrix/ror64 rcx,cl
+  matrix/ror64 [rax],0
+  matrix/ror64 rcx,0
+  matrix/ror64 [rax],5
+  matrix/ror64 rcx,5
+  matrix/ror64 [rax],31
+  matrix/ror64 rcx,31
+  matrix/ror64 [rax],32
+  matrix/ror64 rcx,32
+  matrix/ror64 [rax],255
+  matrix/ror64 rcx,255
+  matrix/rcl64 [rax],1
+  matrix/rcl64 rcx,1
+  matrix/rcl64 [rax],cl
+  matrix/rcl64 rcx,cl
+  matrix/rcl64 [rax],0
+  matrix/rcl64 rcx,0
+  matrix/rcl64 [rax],5
+  matrix/rcl64 rcx,5
+  matrix/rcl64 [rax],31
+  matrix/rcl64 rcx,31
+  matrix/rcl64 [rax],32
+  matrix/rcl64 rcx,32
+  matrix/rcl64 [rax],255
+  matrix/rcl64 rcx,255
+  matrix/rcr64 [rax],1
+  matrix/rcr64 rcx,1
+  matrix/rcr64 [rax],cl
+  matrix/rcr64 rcx,cl
+  matrix/rcr64 [rax],0
+  matrix/rcr64 rcx,0
+  matrix/rcr64 [rax],5
+  matrix/rcr64 rcx,5
+  matrix/rcr64 [rax],31
+  matrix/rcr64 rcx,31
+  matrix/rcr64 [rax],32
+  matrix/rcr64 rcx,32
+  matrix/rcr64 [rax],255
+  matrix/rcr64 rcx,255
+  matrix/shl64 [rax],1
+  matrix/shl64 rcx,1
+  matrix/shl64 [rax],cl
+  matrix/shl64 rcx,cl
+  matrix/shl64 [rax],0
+  matrix/shl64 rcx,0
+  matrix/shl64 [rax],5
+  matrix/shl64 rcx,5
+  matrix/shl64 [rax],31
+  matrix/shl64 rcx,31
+  matrix/shl64 [rax],32
+  matrix/shl64 rcx,32
+  matrix/shl64 [rax],255
+  matrix/shl64 rcx,255
+  matrix/shr64 [rax],1
+  matrix/shr64 rcx,1
+  matrix/shr64 [rax],cl
+  matrix/shr64 rcx,cl
+  matrix/shr64 [rax],0
+  matrix/shr64 rcx,0
+  matrix/shr64 [rax],5
+  matrix/shr64 rcx,5
+  matrix/shr64 [rax],31
+  matrix/shr64 rcx,31
+  matrix/shr64 [rax],32
+  matrix/shr64 rcx,32
+  matrix/shr64 [rax],255
+  matrix/shr64 rcx,255
+  matrix/sar64 [rax],1
+  matrix/sar64 rcx,1
+  matrix/sar64 [rax],cl
+  matrix/sar64 rcx,cl
+  matrix/sar64 [rax],0
+  matrix/sar64 rcx,0
+  matrix/sar64 [rax],5
+  matrix/sar64 rcx,5
+  matrix/sar64 [rax],31
+  matrix/sar64 rcx,31
+  matrix/sar64 [rax],32
+  matrix/sar64 rcx,32
+  matrix/sar64 [rax],255
+  matrix/sar64 rcx,255
+  matrix/shld64 [rax],rcx,0
+  matrix/shld64 [rax],rcx,1
+  matrix/shld64 [rax],rcx,5
+  matrix/shld64 [rax],rcx,31
+  matrix/shld64 [rax],rcx,32
+  matrix/shld64 [rax],rcx,63
+  matrix/shld64 [rax],rcx,255
+  matrix/shld64 [rax],rcx,cl
+  matrix/shrd64 [rax],rcx,0
+  matrix/shrd64 [rax],rcx,1
+  matrix/shrd64 [rax],rcx,5
+  matrix/shrd64 [rax],rcx,31
+  matrix/shrd64 [rax],rcx,32
+  matrix/shrd64 [rax],rcx,63
+  matrix/shrd64 [rax],rcx,255
+  matrix/shrd64 [rax],rcx,cl
+  matrix/popcnt64 rcx,[rax]
+  matrix/tzcnt64 rcx,[rax]
+  matrix/lzcnt64 rcx,[rax]
+  matrix/andn64 [rax]
+  matrix/bextr64 [rax]
+  matrix/bzhi64 [rax]
+  matrix/shlx64 [rax]
+  matrix/sarx64 [rax]
+  matrix/shrx64 [rax]
+  matrix/mulx64 [rax]
+  matrix/blsr64 [rax]
+  matrix/blsmsk64 [rax]
+  matrix/blsi64 [rax]
+  matrix/rorx64 [rax]
+  matrix/cmpxchg64 [rax],rcx
+  matrix/xadd64 [rax],rcx
+  matrix/bt64 [rax],rcx
+  matrix/bts64 [rax],rcx
+  matrix/btr64 [rax],rcx
+  matrix/btc64 [rax],rcx
+  matrix/bt64 [rax],imm
+  matrix/bts64 [rax],imm
+  matrix/btr64 [rax],imm
+  matrix/btc64 [rax],imm
+  matrix/cmov464 rcx,[rax]
+  matrix/cmov564 rcx,[rax]
+  matrix/cmovc64 rcx,[rax]
+  matrix/cmovf64 rcx,[rax]
+  matrix/bsf64 rcx,[rax]
+  matrix/bsr64 rcx,[rax]
+  matrix/imul64 rcx,[rax]
+  matrix/imul64 rcx,[rax],7
+  matrix/movzx64 rcx,byte[rax]
+  matrix/movsx64 rcx,byte[rax]
+  matrix/add64 [rax],rcx
+  matrix/add64 rcx,[rax]
+  matrix/add64 [rax],imm
+  matrix/or64 [rax],rcx
+  matrix/or64 rcx,[rax]
+  matrix/or64 [rax],imm
+  matrix/adc64 [rax],rcx
+  matrix/adc64 rcx,[rax]
+  matrix/adc64 [rax],imm
+  matrix/sbb64 [rax],rcx
+  matrix/sbb64 rcx,[rax]
+  matrix/sbb64 [rax],imm
+  matrix/and64 [rax],rcx
+  matrix/and64 rcx,[rax]
+  matrix/and64 [rax],imm
+  matrix/sub64 [rax],rcx
+  matrix/sub64 rcx,[rax]
+  matrix/sub64 [rax],imm
+  matrix/xor64 [rax],rcx
+  matrix/xor64 rcx,[rax]
+  matrix/xor64 [rax],imm
+  matrix/cmp64 [rax],rcx
+  matrix/cmp64 rcx,[rax]
+  matrix/cmp64 [rax],imm
+  matrix/test64 [rax]
+  matrix/not64 [rax]
+  matrix/neg64 [rax]
+  matrix/mul64 [rax]
+  matrix/imul64 [rax]
+  matrix/div64 [rax]
+  matrix/idiv64 [rax]
+  matrix/div64 rcx
+  matrix/idiv64 rcx
+  matrix/inc64 [rax]
+  matrix/dec64 [rax]
+  matrix/mov64 [rax],rcx
+  matrix/mov64 rcx,[rax]
+  matrix/test64 [rax],rcx
+  matrix/set0 [rax]
+  matrix/set1 [rax]
+  matrix/set2 [rax]
+  matrix/set3 [rax]
+  matrix/set4 [rax]
+  matrix/set5 [rax]
+  matrix/set6 [rax]
+  matrix/set7 [rax]
+  matrix/set8 [rax]
+  matrix/set9 [rax]
+  matrix/seta [rax]
+  matrix/setb [rax]
+  matrix/setc [rax]
+  matrix/setd [rax]
+  matrix/sete [rax]
+  matrix/setf [rax]
+  matrix/push [rax]
+  matrix/pop [rax]
+  matrix/call [rax]
+  matrix/jmp [rax]
+  matrix/push rax
+  matrix/pop rax
+  matrix/push r9
+  matrix/pop r9
+  matrix/push ax
+  matrix/pop ax
+  matrix/movsxd rcx,[rax]
+  matrix/xchg rax,rcx
+  matrix/lea
+  matrix/leave [rbp]
+  matrix/enter [rsp]
+  matrix/pushf [rsp]
+  matrix/movnti [rax],rcx
+  matrix/prefetcht0 [rax]
+  matrix/prefetchnta [rax]
+  matrix/movabs al,[moffs]
+  matrix/movabs [moffs],rax
+  matrix/fs rol8 [rax],1
+  matrix/gs rol8 [rax],1
+  matrix/fs rol8 [rax],cl
+  matrix/gs rol8 [rax],cl
+  matrix/fs rol8 [rax],0
+  matrix/gs rol8 [rax],0
+  matrix/fs rol8 [rax],5
+  matrix/gs rol8 [rax],5
+  matrix/fs rol8 [rax],31
+  matrix/gs rol8 [rax],31
+  matrix/fs rol8 [rax],32
+  matrix/gs rol8 [rax],32
+  matrix/fs rol8 [rax],255
+  matrix/gs rol8 [rax],255
+  matrix/fs ror8 [rax],1
+  matrix/gs ror8 [rax],1
+  matrix/fs ror8 [rax],cl
+  matrix/gs ror8 [rax],cl
+  matrix/fs ror8 [rax],0
+  matrix/gs ror8 [rax],0
+  matrix/fs ror8 [rax],5
+  matrix/gs ror8 [rax],5
+  matrix/fs ror8 [rax],31
+  matrix/gs ror8 [rax],31
+  matrix/fs ror8 [rax],32
+  matrix/gs ror8 [rax],32
+  matrix/fs ror8 [rax],255
+  matrix/gs ror8 [rax],255
+  matrix/fs rcl8 [rax],1
+  matrix/gs rcl8 [rax],1
+  matrix/fs rcl8 [rax],cl
+  matrix/gs rcl8 [rax],cl
+  matrix/fs rcl8 [rax],0
+  matrix/gs rcl8 [rax],0
+  matrix/fs rcl8 [rax],5
+  matrix/gs rcl8 [rax],5
+  matrix/fs rcl8 [rax],31
+  matrix/gs rcl8 [rax],31
+  matrix/fs rcl8 [rax],32
+  matrix/gs rcl8 [rax],32
+  matrix/fs rcl8 [rax],255
+  matrix/gs rcl8 [rax],255
+  matrix/fs rcr8 [rax],1
+  matrix/gs rcr8 [rax],1
+  matrix/fs rcr8 [rax],cl
+  matrix/gs rcr8 [rax],cl
+  matrix/fs rcr8 [rax],0
+  matrix/gs rcr8 [rax],0
+  matrix/fs rcr8 [rax],5
+  matrix/gs rcr8 [rax],5
+  matrix/fs rcr8 [rax],31
+  matrix/gs rcr8 [rax],31
+  matrix/fs rcr8 [rax],32
+  matrix/gs rcr8 [rax],32
+  matrix/fs rcr8 [rax],255
+  matrix/gs rcr8 [rax],255
+  matrix/fs shl8 [rax],1
+  matrix/gs shl8 [rax],1
+  matrix/fs shl8 [rax],cl
+  matrix/gs shl8 [rax],cl
+  matrix/fs shl8 [rax],0
+  matrix/gs shl8 [rax],0
+  matrix/fs shl8 [rax],5
+  matrix/gs shl8 [rax],5
+  matrix/fs shl8 [rax],31
+  matrix/gs shl8 [rax],31
+  matrix/fs shl8 [rax],32
+  matrix/gs shl8 [rax],32
+  matrix/fs shl8 [rax],255
+  matrix/gs shl8 [rax],255
+  matrix/fs shr8 [rax],1
+  matrix/gs shr8 [rax],1
+  matrix/fs shr8 [rax],cl
+  matrix/gs shr8 [rax],cl
+  matrix/fs shr8 [rax],0
+  matrix/gs shr8 [rax],0
+  matrix/fs shr8 [rax],5
+  matrix/gs shr8 [rax],5
+  matrix/fs shr8 [rax],31
+  matrix/gs shr8 [rax],31
+  matrix/fs shr8 [rax],32
+  matrix/gs shr8 [rax],32
+  matrix/fs shr8 [rax],255
+  matrix/gs shr8 [rax],255
+  matrix/fs sar8 [rax],1
+  matrix/gs sar8 [rax],1
+  matrix/fs sar8 [rax],cl
+  matrix/gs sar8 [rax],cl
+  matrix/fs sar8 [rax],0
+  matrix/gs sar8 [rax],0
+  matrix/fs sar8 [rax],5
+  matrix/gs sar8 [rax],5
+  matrix/fs sar8 [rax],31
+  matrix/gs sar8 [rax],31
+  matrix/fs sar8 [rax],32
+  matrix/gs sar8 [rax],32
+  matrix/fs sar8 [rax],255
+  matrix/gs sar8 [rax],255
+  matrix/fs cmpxchg8 [rax],rcx
+  matrix/gs cmpxchg8 [rax],rcx
+  matrix/fs xadd8 [rax],rcx
+  matrix/gs xadd8 [rax],rcx
+  matrix/fs add8 [rax],rcx
+  matrix/gs add8 [rax],rcx
+  matrix/fs add8 rcx,[rax]
+  matrix/gs add8 rcx,[rax]
+  matrix/fs add8 [rax],imm
+  matrix/gs add8 [rax],imm
+  matrix/fs or8 [rax],rcx
+  matrix/gs or8 [rax],rcx
+  matrix/fs or8 rcx,[rax]
+  matrix/gs or8 rcx,[rax]
+  matrix/fs or8 [rax],imm
+  matrix/gs or8 [rax],imm
+  matrix/fs adc8 [rax],rcx
+  matrix/gs adc8 [rax],rcx
+  matrix/fs adc8 rcx,[rax]
+  matrix/gs adc8 rcx,[rax]
+  matrix/fs adc8 [rax],imm
+  matrix/gs adc8 [rax],imm
+  matrix/fs sbb8 [rax],rcx
+  matrix/gs sbb8 [rax],rcx
+  matrix/fs sbb8 rcx,[rax]
+  matrix/gs sbb8 rcx,[rax]
+  matrix/fs sbb8 [rax],imm
+  matrix/gs sbb8 [rax],imm
+  matrix/fs and8 [rax],rcx
+  matrix/gs and8 [rax],rcx
+  matrix/fs and8 rcx,[rax]
+  matrix/gs and8 rcx,[rax]
+  matrix/fs and8 [rax],imm
+  matrix/gs and8 [rax],imm
+  matrix/fs sub8 [rax],rcx
+  matrix/gs sub8 [rax],rcx
+  matrix/fs sub8 rcx,[rax]
+  matrix/gs sub8 rcx,[rax]
+  matrix/fs sub8 [rax],imm
+  matrix/gs sub8 [rax],imm
+  matrix/fs xor8 [rax],rcx
+  matrix/gs xor8 [rax],rcx
+  matrix/fs xor8 rcx,[rax]
+  matrix/gs xor8 rcx,[rax]
+  matrix/fs xor8 [rax],imm
+  matrix/gs xor8 [rax],imm
+  matrix/fs cmp8 [rax],rcx
+  matrix/gs cmp8 [rax],rcx
+  matrix/fs cmp8 rcx,[rax]
+  matrix/gs cmp8 rcx,[rax]
+  matrix/fs cmp8 [rax],imm
+  matrix/gs cmp8 [rax],imm
+  matrix/fs test8 [rax]
+  matrix/gs test8 [rax]
+  matrix/fs not8 [rax]
+  matrix/gs not8 [rax]
+  matrix/fs neg8 [rax]
+  matrix/gs neg8 [rax]
+  matrix/fs mul8 [rax]
+  matrix/gs mul8 [rax]
+  matrix/fs imul8 [rax]
+  matrix/gs imul8 [rax]
+  matrix/fs div8 [rax]
+  matrix/gs div8 [rax]
+  matrix/fs idiv8 [rax]
+  matrix/gs idiv8 [rax]
+  matrix/fs inc8 [rax]
+  matrix/gs inc8 [rax]
+  matrix/fs dec8 [rax]
+  matrix/gs dec8 [rax]
+  matrix/fs mov8 [rax],rcx
+  matrix/gs mov8 [rax],rcx
+  matrix/fs mov8 rcx,[rax]
+  matrix/gs mov8 rcx,[rax]
+  matrix/fs test8 [rax],rcx
+  matrix/gs test8 [rax],rcx
+  matrix/fs rol16 [rax],1
+  matrix/gs rol16 [rax],1
+  matrix/fs rol16 [rax],cl
+  matrix/gs rol16 [rax],cl
+  matrix/fs rol16 [rax],0
+  matrix/gs rol16 [rax],0
+  matrix/fs rol16 [rax],5
+  matrix/gs rol16 [rax],5
+  matrix/fs rol16 [rax],31
+  matrix/gs rol16 [rax],31
+  matrix/fs rol16 [rax],32
+  matrix/gs rol16 [rax],32
+  matrix/fs rol16 [rax],255
+  matrix/gs rol16 [rax],255
+  matrix/fs ror16 [rax],1
+  matrix/gs ror16 [rax],1
+  matrix/fs ror16 [rax],cl
+  matrix/gs ror16 [rax],cl
+  matrix/fs ror16 [rax],0
+  matrix/gs ror16 [rax],0
+  matrix/fs ror16 [rax],5
+  matrix/gs ror16 [rax],5
+  matrix/fs ror16 [rax],31
+  matrix/gs ror16 [rax],31
+  matrix/fs ror16 [rax],32
+  matrix/gs ror16 [rax],32
+  matrix/fs ror16 [rax],255
+  matrix/gs ror16 [rax],255
+  matrix/fs rcl16 [rax],1
+  matrix/gs rcl16 [rax],1
+  matrix/fs rcl16 [rax],cl
+  matrix/gs rcl16 [rax],cl
+  matrix/fs rcl16 [rax],0
+  matrix/gs rcl16 [rax],0
+  matrix/fs rcl16 [rax],5
+  matrix/gs rcl16 [rax],5
+  matrix/fs rcl16 [rax],31
+  matrix/gs rcl16 [rax],31
+  matrix/fs rcl16 [rax],32
+  matrix/gs rcl16 [rax],32
+  matrix/fs rcl16 [rax],255
+  matrix/gs rcl16 [rax],255
+  matrix/fs rcr16 [rax],1
+  matrix/gs rcr16 [rax],1
+  matrix/fs rcr16 [rax],cl
+  matrix/gs rcr16 [rax],cl
+  matrix/fs rcr16 [rax],0
+  matrix/gs rcr16 [rax],0
+  matrix/fs rcr16 [rax],5
+  matrix/gs rcr16 [rax],5
+  matrix/fs rcr16 [rax],31
+  matrix/gs rcr16 [rax],31
+  matrix/fs rcr16 [rax],32
+  matrix/gs rcr16 [rax],32
+  matrix/fs rcr16 [rax],255
+  matrix/gs rcr16 [rax],255
+  matrix/fs shl16 [rax],1
+  matrix/gs shl16 [rax],1
+  matrix/fs shl16 [rax],cl
+  matrix/gs shl16 [rax],cl
+  matrix/fs shl16 [rax],0
+  matrix/gs shl16 [rax],0
+  matrix/fs shl16 [rax],5
+  matrix/gs shl16 [rax],5
+  matrix/fs shl16 [rax],31
+  matrix/gs shl16 [rax],31
+  matrix/fs shl16 [rax],32
+  matrix/gs shl16 [rax],32
+  matrix/fs shl16 [rax],255
+  matrix/gs shl16 [rax],255
+  matrix/fs shr16 [rax],1
+  matrix/gs shr16 [rax],1
+  matrix/fs shr16 [rax],cl
+  matrix/gs shr16 [rax],cl
+  matrix/fs shr16 [rax],0
+  matrix/gs shr16 [rax],0
+  matrix/fs shr16 [rax],5
+  matrix/gs shr16 [rax],5
+  matrix/fs shr16 [rax],31
+  matrix/gs shr16 [rax],31
+  matrix/fs shr16 [rax],32
+  matrix/gs shr16 [rax],32
+  matrix/fs shr16 [rax],255
+  matrix/gs shr16 [rax],255
+  matrix/fs sar16 [rax],1
+  matrix/gs sar16 [rax],1
+  matrix/fs sar16 [rax],cl
+  matrix/gs sar16 [rax],cl
+  matrix/fs sar16 [rax],0
+  matrix/gs sar16 [rax],0
+  matrix/fs sar16 [rax],5
+  matrix/gs sar16 [rax],5
+  matrix/fs sar16 [rax],31
+  matrix/gs sar16 [rax],31
+  matrix/fs sar16 [rax],32
+  matrix/gs sar16 [rax],32
+  matrix/fs sar16 [rax],255
+  matrix/gs sar16 [rax],255
+  matrix/fs popcnt16 cx,[rax]
+  matrix/gs popcnt16 cx,[rax]
+  matrix/fs cmpxchg16 [rax],rcx
+  matrix/gs cmpxchg16 [rax],rcx
+  matrix/fs xadd16 [rax],rcx
+  matrix/gs xadd16 [rax],rcx
+  matrix/fs bt16 [rax],rcx
+  matrix/gs bt16 [rax],rcx
+  matrix/fs bts16 [rax],rcx
+  matrix/gs bts16 [rax],rcx
+  matrix/fs btr16 [rax],rcx
+  matrix/gs btr16 [rax],rcx
+  matrix/fs btc16 [rax],rcx
+  matrix/gs btc16 [rax],rcx
+  matrix/fs bt16 [rax],imm
+  matrix/gs bt16 [rax],imm
+  matrix/fs bts16 [rax],imm
+  matrix/gs bts16 [rax],imm
+  matrix/fs btr16 [rax],imm
+  matrix/gs btr16 [rax],imm
+  matrix/fs btc16 [rax],imm
+  matrix/gs btc16 [rax],imm
+  matrix/fs cmov416 rcx,[rax]
+  matrix/gs cmov416 rcx,[rax]
+  matrix/fs cmov516 rcx,[rax]
+  matrix/gs cmov516 rcx,[rax]
+  matrix/fs cmovc16 rcx,[rax]
+  matrix/gs cmovc16 rcx,[rax]
+  matrix/fs cmovf16 rcx,[rax]
+  matrix/gs cmovf16 rcx,[rax]
+  matrix/fs bsf16 rcx,[rax]
+  matrix/gs bsf16 rcx,[rax]
+  matrix/fs bsr16 rcx,[rax]
+  matrix/gs bsr16 rcx,[rax]
+  matrix/fs imul16 rcx,[rax]
+  matrix/gs imul16 rcx,[rax]
+  matrix/fs imul16 rcx,[rax],7
+  matrix/gs imul16 rcx,[rax],7
+  matrix/fs movzx16 rcx,byte[rax]
+  matrix/gs movzx16 rcx,byte[rax]
+  matrix/fs movsx16 rcx,byte[rax]
+  matrix/gs movsx16 rcx,byte[rax]
+  matrix/fs add16 [rax],rcx
+  matrix/gs add16 [rax],rcx
+  matrix/fs add16 rcx,[rax]
+  matrix/gs add16 rcx,[rax]
+  matrix/fs add16 [rax],imm
+  matrix/gs add16 [rax],imm
+  matrix/fs or16 [rax],rcx
+  matrix/gs or16 [rax],rcx
+  matrix/fs or16 rcx,[rax]
+  matrix/gs or16 rcx,[rax]
+  matrix/fs or16 [rax],imm
+  matrix/gs or16 [rax],imm
+  matrix/fs adc16 [rax],rcx
+  matrix/gs adc16 [rax],rcx
+  matrix/fs adc16 rcx,[rax]
+  matrix/gs adc16 rcx,[rax]
+  matrix/fs adc16 [rax],imm
+  matrix/gs adc16 [rax],imm
+  matrix/fs sbb16 [rax],rcx
+  matrix/gs sbb16 [rax],rcx
+  matrix/fs sbb16 rcx,[rax]
+  matrix/gs sbb16 rcx,[rax]
+  matrix/fs sbb16 [rax],imm
+  matrix/gs sbb16 [rax],imm
+  matrix/fs and16 [rax],rcx
+  matrix/gs and16 [rax],rcx
+  matrix/fs and16 rcx,[rax]
+  matrix/gs and16 rcx,[rax]
+  matrix/fs and16 [rax],imm
+  matrix/gs and16 [rax],imm
+  matrix/fs sub16 [rax],rcx
+  matrix/gs sub16 [rax],rcx
+  matrix/fs sub16 rcx,[rax]
+  matrix/gs sub16 rcx,[rax]
+  matrix/fs sub16 [rax],imm
+  matrix/gs sub16 [rax],imm
+  matrix/fs xor16 [rax],rcx
+  matrix/gs xor16 [rax],rcx
+  matrix/fs xor16 rcx,[rax]
+  matrix/gs xor16 rcx,[rax]
+  matrix/fs xor16 [rax],imm
+  matrix/gs xor16 [rax],imm
+  matrix/fs cmp16 [rax],rcx
+  matrix/gs cmp16 [rax],rcx
+  matrix/fs cmp16 rcx,[rax]
+  matrix/gs cmp16 rcx,[rax]
+  matrix/fs cmp16 [rax],imm
+  matrix/gs cmp16 [rax],imm
+  matrix/fs test16 [rax]
+  matrix/gs test16 [rax]
+  matrix/fs not16 [rax]
+  matrix/gs not16 [rax]
+  matrix/fs neg16 [rax]
+  matrix/gs neg16 [rax]
+  matrix/fs mul16 [rax]
+  matrix/gs mul16 [rax]
+  matrix/fs imul16 [rax]
+  matrix/gs imul16 [rax]
+  matrix/fs div16 [rax]
+  matrix/gs div16 [rax]
+  matrix/fs idiv16 [rax]
+  matrix/gs idiv16 [rax]
+  matrix/fs inc16 [rax]
+  matrix/gs inc16 [rax]
+  matrix/fs dec16 [rax]
+  matrix/gs dec16 [rax]
+  matrix/fs mov16 [rax],rcx
+  matrix/gs mov16 [rax],rcx
+  matrix/fs mov16 rcx,[rax]
+  matrix/gs mov16 rcx,[rax]
+  matrix/fs test16 [rax],rcx
+  matrix/gs test16 [rax],rcx
+  matrix/fs rol32 [rax],1
+  matrix/gs rol32 [rax],1
+  matrix/fs rol32 [rax],cl
+  matrix/gs rol32 [rax],cl
+  matrix/fs rol32 [rax],0
+  matrix/gs rol32 [rax],0
+  matrix/fs rol32 [rax],5
+  matrix/gs rol32 [rax],5
+  matrix/fs rol32 [rax],31
+  matrix/gs rol32 [rax],31
+  matrix/fs rol32 [rax],32
+  matrix/gs rol32 [rax],32
+  matrix/fs rol32 [rax],255
+  matrix/gs rol32 [rax],255
+  matrix/fs ror32 [rax],1
+  matrix/gs ror32 [rax],1
+  matrix/fs ror32 [rax],cl
+  matrix/gs ror32 [rax],cl
+  matrix/fs ror32 [rax],0
+  matrix/gs ror32 [rax],0
+  matrix/fs ror32 [rax],5
+  matrix/gs ror32 [rax],5
+  matrix/fs ror32 [rax],31
+  matrix/gs ror32 [rax],31
+  matrix/fs ror32 [rax],32
+  matrix/gs ror32 [rax],32
+  matrix/fs ror32 [rax],255
+  matrix/gs ror32 [rax],255
+  matrix/fs rcl32 [rax],1
+  matrix/gs rcl32 [rax],1
+  matrix/fs rcl32 [rax],cl
+  matrix/gs rcl32 [rax],cl
+  matrix/fs rcl32 [rax],0
+  matrix/gs rcl32 [rax],0
+  matrix/fs rcl32 [rax],5
+  matrix/gs rcl32 [rax],5
+  matrix/fs rcl32 [rax],31
+  matrix/gs rcl32 [rax],31
+  matrix/fs rcl32 [rax],32
+  matrix/gs rcl32 [rax],32
+  matrix/fs rcl32 [rax],255
+  matrix/gs rcl32 [rax],255
+  matrix/fs rcr32 [rax],1
+  matrix/gs rcr32 [rax],1
+  matrix/fs rcr32 [rax],cl
+  matrix/gs rcr32 [rax],cl
+  matrix/fs rcr32 [rax],0
+  matrix/gs rcr32 [rax],0
+  matrix/fs rcr32 [rax],5
+  matrix/gs rcr32 [rax],5
+  matrix/fs rcr32 [rax],31
+  matrix/gs rcr32 [rax],31
+  matrix/fs rcr32 [rax],32
+  matrix/gs rcr32 [rax],32
+  matrix/fs rcr32 [rax],255
+  matrix/gs rcr32 [rax],255
+  matrix/fs shl32 [rax],1
+  matrix/gs shl32 [rax],1
+  matrix/fs shl32 [rax],cl
+  matrix/gs shl32 [rax],cl
+  matrix/fs shl32 [rax],0
+  matrix/gs shl32 [rax],0
+  matrix/fs shl32 [rax],5
+  matrix/gs shl32 [rax],5
+  matrix/fs shl32 [rax],31
+  matrix/gs shl32 [rax],31
+  matrix/fs shl32 [rax],32
+  matrix/gs shl32 [rax],32
+  matrix/fs shl32 [rax],255
+  matrix/gs shl32 [rax],255
+  matrix/fs shr32 [rax],1
+  matrix/gs shr32 [rax],1
+  matrix/fs shr32 [rax],cl
+  matrix/gs shr32 [rax],cl
+  matrix/fs shr32 [rax],0
+  matrix/gs shr32 [rax],0
+  matrix/fs shr32 [rax],5
+  matrix/gs shr32 [rax],5
+  matrix/fs shr32 [rax],31
+  matrix/gs shr32 [rax],31
+  matrix/fs shr32 [rax],32
+  matrix/gs shr32 [rax],32
+  matrix/fs shr32 [rax],255
+  matrix/gs shr32 [rax],255
+  matrix/fs sar32 [rax],1
+  matrix/gs sar32 [rax],1
+  matrix/fs sar32 [rax],cl
+  matrix/gs sar32 [rax],cl
+  matrix/fs sar32 [rax],0
+  matrix/gs sar32 [rax],0
+  matrix/fs sar32 [rax],5
+  matrix/gs sar32 [rax],5
+  matrix/fs sar32 [rax],31
+  matrix/gs sar32 [rax],31
+  matrix/fs sar32 [rax],32
+  matrix/gs sar32 [rax],32
+  matrix/fs sar32 [rax],255
+  matrix/gs sar32 [rax],255
+  matrix/fs shld32 [rax],rcx,0
+  matrix/gs shld32 [rax],rcx,0
+  matrix/fs shld32 [rax],rcx,1
+  matrix/gs shld32 [rax],rcx,1
+  matrix/fs shld32 [rax],rcx,5
+  matrix/gs shld32 [rax],rcx,5
+  matrix/fs shld32 [rax],rcx,31
+  matrix/gs shld32 [rax],rcx,31
+  matrix/fs shld32 [rax],rcx,32
+  matrix/gs shld32 [rax],rcx,32
+  matrix/fs shld32 [rax],rcx,63
+  matrix/gs shld32 [rax],rcx,63
+  matrix/fs shld32 [rax],rcx,255
+  matrix/gs shld32 [rax],rcx,255
+  matrix/fs shld32 [rax],rcx,cl
+  matrix/gs shld32 [rax],rcx,cl
+  matrix/fs shrd32 [rax],rcx,0
+  matrix/gs shrd32 [rax],rcx,0
+  matrix/fs shrd32 [rax],rcx,1
+  matrix/gs shrd32 [rax],rcx,1
+  matrix/fs shrd32 [rax],rcx,5
+  matrix/gs shrd32 [rax],rcx,5
+  matrix/fs shrd32 [rax],rcx,31
+  matrix/gs shrd32 [rax],rcx,31
+  matrix/fs shrd32 [rax],rcx,32
+  matrix/gs shrd32 [rax],rcx,32
+  matrix/fs shrd32 [rax],rcx,63
+  matrix/gs shrd32 [rax],rcx,63
+  matrix/fs shrd32 [rax],rcx,255
+  matrix/gs shrd32 [rax],rcx,255
+  matrix/fs shrd32 [rax],rcx,cl
+  matrix/gs shrd32 [rax],rcx,cl
+  matrix/fs popcnt32 rcx,[rax]
+  matrix/gs popcnt32 rcx,[rax]
+  matrix/fs tzcnt32 rcx,[rax]
+  matrix/gs tzcnt32 rcx,[rax]
+  matrix/fs lzcnt32 rcx,[rax]
+  matrix/gs lzcnt32 rcx,[rax]
+  matrix/fs andn32 [rax]
+  matrix/gs andn32 [rax]
+  matrix/fs bextr32 [rax]
+  matrix/gs bextr32 [rax]
+  matrix/fs bzhi32 [rax]
+  matrix/gs bzhi32 [rax]
+  matrix/fs shlx32 [rax]
+  matrix/gs shlx32 [rax]
+  matrix/fs sarx32 [rax]
+  matrix/gs sarx32 [rax]
+  matrix/fs shrx32 [rax]
+  matrix/gs shrx32 [rax]
+  matrix/fs mulx32 [rax]
+  matrix/gs mulx32 [rax]
+  matrix/fs blsr32 [rax]
+  matrix/gs blsr32 [rax]
+  matrix/fs blsmsk32 [rax]
+  matrix/gs blsmsk32 [rax]
+  matrix/fs blsi32 [rax]
+  matrix/gs blsi32 [rax]
+  matrix/fs rorx32 [rax]
+  matrix/gs rorx32 [rax]
+  matrix/fs cmpxchg32 [rax],rcx
+  matrix/gs cmpxchg32 [rax],rcx
+  matrix/fs xadd32 [rax],rcx
+  matrix/gs xadd32 [rax],rcx
+  matrix/fs bt32 [rax],rcx
+  matrix/gs bt32 [rax],rcx
+  matrix/fs bts32 [rax],rcx
+  matrix/gs bts32 [rax],rcx
+  matrix/fs btr32 [rax],rcx
+  matrix/gs btr32 [rax],rcx
+  matrix/fs btc32 [rax],rcx
+  matrix/gs btc32 [rax],rcx
+  matrix/fs bt32 [rax],imm
+  matrix/gs bt32 [rax],imm
+  matrix/fs bts32 [rax],imm
+  matrix/gs bts32 [rax],imm
+  matrix/fs btr32 [rax],imm
+  matrix/gs btr32 [rax],imm
+  matrix/fs btc32 [rax],imm
+  matrix/gs btc32 [rax],imm
+  matrix/fs cmov432 rcx,[rax]
+  matrix/gs cmov432 rcx,[rax]
+  matrix/fs cmov532 rcx,[rax]
+  matrix/gs cmov532 rcx,[rax]
+  matrix/fs cmovc32 rcx,[rax]
+  matrix/gs cmovc32 rcx,[rax]
+  matrix/fs cmovf32 rcx,[rax]
+  matrix/gs cmovf32 rcx,[rax]
+  matrix/fs bsf32 rcx,[rax]
+  matrix/gs bsf32 rcx,[rax]
+  matrix/fs bsr32 rcx,[rax]
+  matrix/gs bsr32 rcx,[rax]
+  matrix/fs imul32 rcx,[rax]
+  matrix/gs imul32 rcx,[rax]
+  matrix/fs imul32 rcx,[rax],7
+  matrix/gs imul32 rcx,[rax],7
+  matrix/fs movzx32 rcx,byte[rax]
+  matrix/gs movzx32 rcx,byte[rax]
+  matrix/fs movsx32 rcx,byte[rax]
+  matrix/gs movsx32 rcx,byte[rax]
+  matrix/fs add32 [rax],rcx
+  matrix/gs add32 [rax],rcx
+  matrix/fs add32 rcx,[rax]
+  matrix/gs add32 rcx,[rax]
+  matrix/fs add32 [rax],imm
+  matrix/gs add32 [rax],imm
+  matrix/fs or32 [rax],rcx
+  matrix/gs or32 [rax],rcx
+  matrix/fs or32 rcx,[rax]
+  matrix/gs or32 rcx,[rax]
+  matrix/fs or32 [rax],imm
+  matrix/gs or32 [rax],imm
+  matrix/fs adc32 [rax],rcx
+  matrix/gs adc32 [rax],rcx
+  matrix/fs adc32 rcx,[rax]
+  matrix/gs adc32 rcx,[rax]
+  matrix/fs adc32 [rax],imm
+  matrix/gs adc32 [rax],imm
+  matrix/fs sbb32 [rax],rcx
+  matrix/gs sbb32 [rax],rcx
+  matrix/fs sbb32 rcx,[rax]
+  matrix/gs sbb32 rcx,[rax]
+  matrix/fs sbb32 [rax],imm
+  matrix/gs sbb32 [rax],imm
+  matrix/fs and32 [rax],rcx
+  matrix/gs and32 [rax],rcx
+  matrix/fs and32 rcx,[rax]
+  matrix/gs and32 rcx,[rax]
+  matrix/fs and32 [rax],imm
+  matrix/gs and32 [rax],imm
+  matrix/fs sub32 [rax],rcx
+  matrix/gs sub32 [rax],rcx
+  matrix/fs sub32 rcx,[rax]
+  matrix/gs sub32 rcx,[rax]
+  matrix/fs sub32 [rax],imm
+  matrix/gs sub32 [rax],imm
+  matrix/fs xor32 [rax],rcx
+  matrix/gs xor32 [rax],rcx
+  matrix/fs xor32 rcx,[rax]
+  matrix/gs xor32 rcx,[rax]
+  matrix/fs xor32 [rax],imm
+  matrix/gs xor32 [rax],imm
+  matrix/fs cmp32 [rax],rcx
+  matrix/gs cmp32 [rax],rcx
+  matrix/fs cmp32 rcx,[rax]
+  matrix/gs cmp32 rcx,[rax]
+  matrix/fs cmp32 [rax],imm
+  matrix/gs cmp32 [rax],imm
+  matrix/fs test32 [rax]
+  matrix/gs test32 [rax]
+  matrix/fs not32 [rax]
+  matrix/gs not32 [rax]
+  matrix/fs neg32 [rax]
+  matrix/gs neg32 [rax]
+  matrix/fs mul32 [rax]
+  matrix/gs mul32 [rax]
+  matrix/fs imul32 [rax]
+  matrix/gs imul32 [rax]
+  matrix/fs div32 [rax]
+  matrix/gs div32 [rax]
+  matrix/fs idiv32 [rax]
+  matrix/gs idiv32 [rax]
+  matrix/fs inc32 [rax]
+  matrix/gs inc32 [rax]
+  matrix/fs dec32 [rax]
+  matrix/gs dec32 [rax]
+  matrix/fs mov32 [rax],rcx
+  matrix/gs mov32 [rax],rcx
+  matrix/fs mov32 rcx,[rax]
+  matrix/gs mov32 rcx,[rax]
+  matrix/fs test32 [rax],rcx
+  matrix/gs test32 [rax],rcx
+  matrix/fs rol64 [rax],1
+  matrix/gs rol64 [rax],1
+  matrix/fs rol64 [rax],cl
+  matrix/gs rol64 [rax],cl
+  matrix/fs rol64 [rax],0
+  matrix/gs rol64 [rax],0
+  matrix/fs rol64 [rax],5
+  matrix/gs rol64 [rax],5
+  matrix/fs rol64 [rax],31
+  matrix/gs rol64 [rax],31
+  matrix/fs rol64 [rax],32
+  matrix/gs rol64 [rax],32
+  matrix/fs rol64 [rax],255
+  matrix/gs rol64 [rax],255
+  matrix/fs ror64 [rax],1
+  matrix/gs ror64 [rax],1
+  matrix/fs ror64 [rax],cl
+  matrix/gs ror64 [rax],cl
+  matrix/fs ror64 [rax],0
+  matrix/gs ror64 [rax],0
+  matrix/fs ror64 [rax],5
+  matrix/gs ror64 [rax],5
+  matrix/fs ror64 [rax],31
+  matrix/gs ror64 [rax],31
+  matrix/fs ror64 [rax],32
+  matrix/gs ror64 [rax],32
+  matrix/fs ror64 [rax],255
+  matrix/gs ror64 [rax],255
+  matrix/fs rcl64 [rax],1
+  matrix/gs rcl64 [rax],1
+  matrix/fs rcl64 [rax],cl
+  matrix/gs rcl64 [rax],cl
+  matrix/fs rcl64 [rax],0
+  matrix/gs rcl64 [rax],0
+  matrix/fs rcl64 [rax],5
+  matrix/gs rcl64 [rax],5
+  matrix/fs rcl64 [rax],31
+  matrix/gs rcl64 [rax],31
+  matrix/fs rcl64 [rax],32
+  matrix/gs rcl64 [rax],32
+  matrix/fs rcl64 [rax],255
+  matrix/gs rcl64 [rax],255
+  matrix/fs rcr64 [rax],1
+  matrix/gs rcr64 [rax],1
+  matrix/fs rcr64 [rax],cl
+  matrix/gs rcr64 [rax],cl
+  matrix/fs rcr64 [rax],0
+  matrix/gs rcr64 [rax],0
+  matrix/fs rcr64 [rax],5
+  matrix/gs rcr64 [rax],5
+  matrix/fs rcr64 [rax],31
+  matrix/gs rcr64 [rax],31
+  matrix/fs rcr64 [rax],32
+  matrix/gs rcr64 [rax],32
+  matrix/fs rcr64 [rax],255
+  matrix/gs rcr64 [rax],255
+  matrix/fs shl64 [rax],1
+  matrix/gs shl64 [rax],1
+  matrix/fs shl64 [rax],cl
+  matrix/gs shl64 [rax],cl
+  matrix/fs shl64 [rax],0
+  matrix/gs shl64 [rax],0
+  matrix/fs shl64 [rax],5
+  matrix/gs shl64 [rax],5
+  matrix/fs shl64 [rax],31
+  matrix/gs shl64 [rax],31
+  matrix/fs shl64 [rax],32
+  matrix/gs shl64 [rax],32
+  matrix/fs shl64 [rax],255
+  matrix/gs shl64 [rax],255
+  matrix/fs shr64 [rax],1
+  matrix/gs shr64 [rax],1
+  matrix/fs shr64 [rax],cl
+  matrix/gs shr64 [rax],cl
+  matrix/fs shr64 [rax],0
+  matrix/gs shr64 [rax],0
+  matrix/fs shr64 [rax],5
+  matrix/gs shr64 [rax],5
+  matrix/fs shr64 [rax],31
+  matrix/gs shr64 [rax],31
+  matrix/fs shr64 [rax],32
+  matrix/gs shr64 [rax],32
+  matrix/fs shr64 [rax],255
+  matrix/gs shr64 [rax],255
+  matrix/fs sar64 [rax],1
+  matrix/gs sar64 [rax],1
+  matrix/fs sar64 [rax],cl
+  matrix/gs sar64 [rax],cl
+  matrix/fs sar64 [rax],0
+  matrix/gs sar64 [rax],0
+  matrix/fs sar64 [rax],5
+  matrix/gs sar64 [rax],5
+  matrix/fs sar64 [rax],31
+  matrix/gs sar64 [rax],31
+  matrix/fs sar64 [rax],32
+  matrix/gs sar64 [rax],32
+  matrix/fs sar64 [rax],255
+  matrix/gs sar64 [rax],255
+  matrix/fs shld64 [rax],rcx,0
+  matrix/gs shld64 [rax],rcx,0
+  matrix/fs shld64 [rax],rcx,1
+  matrix/gs shld64 [rax],rcx,1
+  matrix/fs shld64 [rax],rcx,5
+  matrix/gs shld64 [rax],rcx,5
+  matrix/fs shld64 [rax],rcx,31
+  matrix/gs shld64 [rax],rcx,31
+  matrix/fs shld64 [rax],rcx,32
+  matrix/gs shld64 [rax],rcx,32
+  matrix/fs shld64 [rax],rcx,63
+  matrix/gs shld64 [rax],rcx,63
+  matrix/fs shld64 [rax],rcx,255
+  matrix/gs shld64 [rax],rcx,255
+  matrix/fs shld64 [rax],rcx,cl
+  matrix/gs shld64 [rax],rcx,cl
+  matrix/fs shrd64 [rax],rcx,0
+  matrix/gs shrd64 [rax],rcx,0
+  matrix/fs shrd64 [rax],rcx,1
+  matrix/gs shrd64 [rax],rcx,1
+  matrix/fs shrd64 [rax],rcx,5
+  matrix/gs shrd64 [rax],rcx,5
+  matrix/fs shrd64 [rax],rcx,31
+  matrix/gs shrd64 [rax],rcx,31
+  matrix/fs shrd64 [rax],rcx,32
+  matrix/gs shrd64 [rax],rcx,32
+  matrix/fs shrd64 [rax],rcx,63
+  matrix/gs shrd64 [rax],rcx,63
+  matrix/fs shrd64 [rax],rcx,255
+  matrix/gs shrd64 [rax],rcx,255
+  matrix/fs shrd64 [rax],rcx,cl
+  matrix/gs shrd64 [rax],rcx,cl
+  matrix/fs popcnt64 rcx,[rax]
+  matrix/gs popcnt64 rcx,[rax]
+  matrix/fs tzcnt64 rcx,[rax]
+  matrix/gs tzcnt64 rcx,[rax]
+  matrix/fs lzcnt64 rcx,[rax]
+  matrix/gs lzcnt64 rcx,[rax]
+  matrix/fs andn64 [rax]
+  matrix/gs andn64 [rax]
+  matrix/fs bextr64 [rax]
+  matrix/gs bextr64 [rax]
+  matrix/fs bzhi64 [rax]
+  matrix/gs bzhi64 [rax]
+  matrix/fs shlx64 [rax]
+  matrix/gs shlx64 [rax]
+  matrix/fs sarx64 [rax]
+  matrix/gs sarx64 [rax]
+  matrix/fs shrx64 [rax]
+  matrix/gs shrx64 [rax]
+  matrix/fs mulx64 [rax]
+  matrix/gs mulx64 [rax]
+  matrix/fs blsr64 [rax]
+  matrix/gs blsr64 [rax]
+  matrix/fs blsmsk64 [rax]
+  matrix/gs blsmsk64 [rax]
+  matrix/fs blsi64 [rax]
+  matrix/gs blsi64 [rax]
+  matrix/fs rorx64 [rax]
+  matrix/gs rorx64 [rax]
+  matrix/fs cmpxchg64 [rax],rcx
+  matrix/gs cmpxchg64 [rax],rcx
+  matrix/fs xadd64 [rax],rcx
+  matrix/gs xadd64 [rax],rcx
+  matrix/fs bt64 [rax],rcx
+  matrix/gs bt64 [rax],rcx
+  matrix/fs bts64 [rax],rcx
+  matrix/gs bts64 [rax],rcx
+  matrix/fs btr64 [rax],rcx
+  matrix/gs btr64 [rax],rcx
+  matrix/fs btc64 [rax],rcx
+  matrix/gs btc64 [rax],rcx
+  matrix/fs bt64 [rax],imm
+  matrix/gs bt64 [rax],imm
+  matrix/fs bts64 [rax],imm
+  matrix/gs bts64 [rax],imm
+  matrix/fs btr64 [rax],imm
+  matrix/gs btr64 [rax],imm
+  matrix/fs btc64 [rax],imm
+  matrix/gs btc64 [rax],imm
+  matrix/fs cmov464 rcx,[rax]
+  matrix/gs cmov464 rcx,[rax]
+  matrix/fs cmov564 rcx,[rax]
+  matrix/gs cmov564 rcx,[rax]
+  matrix/fs cmovc64 rcx,[rax]
+  matrix/gs cmovc64 rcx,[rax]
+  matrix/fs cmovf64 rcx,[rax]
+  matrix/gs cmovf64 rcx,[rax]
+  matrix/fs bsf64 rcx,[rax]
+  matrix/gs bsf64 rcx,[rax]
+  matrix/fs bsr64 rcx,[rax]
+  matrix/gs bsr64 rcx,[rax]
+  matrix/fs imul64 rcx,[rax]
+  matrix/gs imul64 rcx,[rax]
+  matrix/fs imul64 rcx,[rax],7
+  matrix/gs imul64 rcx,[rax],7
+  matrix/fs movzx64 rcx,byte[rax]
+  matrix/gs movzx64 rcx,byte[rax]
+  matrix/fs movsx64 rcx,byte[rax]
+  matrix/gs movsx64 rcx,byte[rax]
+  matrix/fs add64 [rax],rcx
+  matrix/gs add64 [rax],rcx
+  matrix/fs add64 rcx,[rax]
+  matrix/gs add64 rcx,[rax]
+  matrix/fs add64 [rax],imm
+  matrix/gs add64 [rax],imm
+  matrix/fs or64 [rax],rcx
+  matrix/gs or64 [rax],rcx
+  matrix/fs or64 rcx,[rax]
+  matrix/gs or64 rcx,[rax]
+  matrix/fs or64 [rax],imm
+  matrix/gs or64 [rax],imm
+  matrix/fs adc64 [rax],rcx
+  matrix/gs adc64 [rax],rcx
+  matrix/fs adc64 rcx,[rax]
+  matrix/gs adc64 rcx,[rax]
+  matrix/fs adc64 [rax],imm
+  matrix/gs adc64 [rax],imm
+  matrix/fs sbb64 [rax],rcx
+  matrix/gs sbb64 [rax],rcx
+  matrix/fs sbb64 rcx,[rax]
+  matrix/gs sbb64 rcx,[rax]
+  matrix/fs sbb64 [rax],imm
+  matrix/gs sbb64 [rax],imm
+  matrix/fs and64 [rax],rcx
+  matrix/gs and64 [rax],rcx
+  matrix/fs and64 rcx,[rax]
+  matrix/gs and64 rcx,[rax]
+  matrix/fs and64 [rax],imm
+  matrix/gs and64 [rax],imm
+  matrix/fs sub64 [rax],rcx
+  matrix/gs sub64 [rax],rcx
+  matrix/fs sub64 rcx,[rax]
+  matrix/gs sub64 rcx,[rax]
+  matrix/fs sub64 [rax],imm
+  matrix/gs sub64 [rax],imm
+  matrix/fs xor64 [rax],rcx
+  matrix/gs xor64 [rax],rcx
+  matrix/fs xor64 rcx,[rax]
+  matrix/gs xor64 rcx,[rax]
+  matrix/fs xor64 [rax],imm
+  matrix/gs xor64 [rax],imm
+  matrix/fs cmp64 [rax],rcx
+  matrix/gs cmp64 [rax],rcx
+  matrix/fs cmp64 rcx,[rax]
+  matrix/gs cmp64 rcx,[rax]
+  matrix/fs cmp64 [rax],imm
+  matrix/gs cmp64 [rax],imm
+  matrix/fs test64 [rax]
+  matrix/gs test64 [rax]
+  matrix/fs not64 [rax]
+  matrix/gs not64 [rax]
+  matrix/fs neg64 [rax]
+  matrix/gs neg64 [rax]
+  matrix/fs mul64 [rax]
+  matrix/gs mul64 [rax]
+  matrix/fs imul64 [rax]
+  matrix/gs imul64 [rax]
+  matrix/fs div64 [rax]
+  matrix/gs div64 [rax]
+  matrix/fs idiv64 [rax]
+  matrix/gs idiv64 [rax]
+  matrix/fs inc64 [rax]
+  matrix/gs inc64 [rax]
+  matrix/fs dec64 [rax]
+  matrix/gs dec64 [rax]
+  matrix/fs mov64 [rax],rcx
+  matrix/gs mov64 [rax],rcx
+  matrix/fs mov64 rcx,[rax]
+  matrix/gs mov64 rcx,[rax]
+  matrix/fs test64 [rax],rcx
+  matrix/gs test64 [rax],rcx
+  matrix/fs set0 [rax]
+  matrix/gs set0 [rax]
+  matrix/fs set1 [rax]
+  matrix/gs set1 [rax]
+  matrix/fs set2 [rax]
+  matrix/gs set2 [rax]
+  matrix/fs set3 [rax]
+  matrix/gs set3 [rax]
+  matrix/fs set4 [rax]
+  matrix/gs set4 [rax]
+  matrix/fs set5 [rax]
+  matrix/gs set5 [rax]
+  matrix/fs set6 [rax]
+  matrix/gs set6 [rax]
+  matrix/fs set7 [rax]
+  matrix/gs set7 [rax]
+  matrix/fs set8 [rax]
+  matrix/gs set8 [rax]
+  matrix/fs set9 [rax]
+  matrix/gs set9 [rax]
+  matrix/fs seta [rax]
+  matrix/gs seta [rax]
+  matrix/fs setb [rax]
+  matrix/gs setb [rax]
+  matrix/fs setc [rax]
+  matrix/gs setc [rax]
+  matrix/fs setd [rax]
+  matrix/gs setd [rax]
+  matrix/fs sete [rax]
+  matrix/gs sete [rax]
+  matrix/fs setf [rax]
+  matrix/gs setf [rax]
+  matrix/fs push [rax]
+  matrix/gs push [rax]
+  matrix/fs pop [rax]
+  matrix/gs pop [rax]
+  matrix/fs call [rax]
+  matrix/gs call [rax]
+  matrix/fs jmp [rax]
+  matrix/gs jmp [rax]
+  matrix/fs movsxd rcx,[rax]
+  matrix/gs movsxd rcx,[rax]
+  matrix/fs leave [rbp]
+  matrix/gs leave [rbp]
+  matrix/fs enter [rsp]
+  matrix/gs enter [rsp]
+  matrix/fs pushf [rsp]
+  matrix/gs pushf [rsp]
+  matrix/fs movnti [rax],rcx
+  matrix/gs movnti [rax],rcx
+  matrix/fs prefetcht0 [rax]
+  matrix/gs prefetcht0 [rax]
+  matrix/fs prefetchnta [rax]
+  matrix/gs prefetchnta [rax]
+  matrix/fs movabs al,[moffs]
+  matrix/gs movabs al,[moffs]
+  matrix/fs movabs [moffs],rax
+  matrix/gs movabs [moffs],rax
+  adversarial(NO_CODE)
+  adversarial/pooled-constant-store-then-gpr
+  adversarial/pooled-constant-twice
+  adversarial/cmp-mem-dead-flags
+  adversarial/test-bt-mem-dead-flags
+  adversarial/push-pop-pairs
+  adversarial/rmw-add-carry-in-out
+  adversarial/lock-forms@0
+  adversarial/rmw-forms
+  adversarial/flags-before-store-kept
+  adversarial/load-destinations
+  adversarial/memory-stack-forms
+  adversarial/killed-by-undefined-then-access
+  adversarial/undefined-flags-before-access
+  adversarial/pooled-af-constant-twice
+  adversarial/division-flags
+  adversarial/address-forms
+  adversarial/rip-relative-rmw-crossing
+  adversarial/rmw-split-forms
+  adversarial/rip-relative
+  adversarial/rip-relative-noncanonical
+  adversarial/large-displacements
+  adversarial/stack-forms
+  adversarial/division-forms
+  adversarial/ret
+  adversarial/ret-imm
+  adversarial/call-reg
+  adversarial/call-rsp
+  adversarial/push-base-forms
+  adversarial/call-mem
+  adversarial/call-mem-rsp
+  adversarial/jmp-reg
+  adversarial/jmp-mem
+  adversarial/jmp-mem-index
+  adversarial/jcc
+  adversarial/segment-forms
+  adversarial/segment-call-mem
+  adversarial/segment-jmp-mem-rip
+  adversarial/vpgatherdd xmm0, [rdi + xmm1*4], xmm2
+  adversarial/vpgatherdd xmm3, [xmm9*8 + 0x40], xmm14
+  adversarial/vpgatherdd xmm12, [r13 + xmm5*2 - 0x80], xmm13
+  adversarial/add rax, rbx 4801d8c4e229907c350048890e
+  adversarial/vpgatherdd ymm0, [rdi + ymm1*4], ymm2
+  adversarial/vpgatherdd ymm3, [ymm9*8 + 0x40], ymm14
+  adversarial/vpgatherdd ymm12, [r13 + ymm5*2 - 0x80], ymm13
+  adversarial/add rax, rbx 4801d8c4e22d907c350048890e
+  adversarial/vpgatherqd xmm0, [rdi + xmm1*4], xmm2
+  adversarial/vpgatherqd xmm3, [xmm9*8 + 0x40], xmm14
+  adversarial/vpgatherqd xmm12, [r13 + xmm5*2 - 0x80], xmm13
+  adversarial/add rax, rbx 4801d8c4e229917c350048890e
+  adversarial/vpgatherqd xmm0, [rdi + ymm1*4], xmm2
+  adversarial/vpgatherqd xmm3, [ymm9*8 + 0x40], xmm14
+  adversarial/vpgatherqd xmm12, [r13 + ymm5*2 - 0x80], xmm13
+  adversarial/add rax, rbx 4801d8c4e22d917c350048890e
+  adversarial/vpgatherdq xmm0, [rdi + xmm1*4], xmm2
+  adversarial/vpgatherdq xmm3, [xmm9*8 + 0x40], xmm14
+  adversarial/vpgatherdq xmm12, [r13 + xmm5*2 - 0x80], xmm13
+  adversarial/add rax, rbx 4801d8c4e2a9907c350048890e
+  adversarial/vpgatherdq ymm0, [rdi + xmm1*4], ymm2
+  adversarial/vpgatherdq ymm3, [xmm9*8 + 0x40], ymm14
+  adversarial/vpgatherdq ymm12, [r13 + xmm5*2 - 0x80], ymm13
+  adversarial/add rax, rbx 4801d8c4e2ad907c350048890e
+  adversarial/vpgatherqq xmm0, [rdi + xmm1*4], xmm2
+  adversarial/vpgatherqq xmm3, [xmm9*8 + 0x40], xmm14
+  adversarial/vpgatherqq xmm12, [r13 + xmm5*2 - 0x80], xmm13
+  adversarial/add rax, rbx 4801d8c4e2a9917c350048890e
+  adversarial/vpgatherqq ymm0, [rdi + ymm1*4], ymm2
+  adversarial/vpgatherqq ymm3, [ymm9*8 + 0x40], ymm14
+  adversarial/vpgatherqq ymm12, [r13 + ymm5*2 - 0x80], ymm13
+  adversarial/add rax, rbx 4801d8c4e2ad917c350048890e
+  adversarial/vgatherdps xmm0, [rdi + xmm1*4], xmm2
+  adversarial/vgatherdps xmm3, [xmm9*8 + 0x40], xmm14
+  adversarial/vgatherdps xmm12, [r13 + xmm5*2 - 0x80], xmm13
+  adversarial/add rax, rbx 4801d8c4e229927c350048890e
+  adversarial/vgatherdps ymm0, [rdi + ymm1*4], ymm2
+  adversarial/vgatherdps ymm3, [ymm9*8 + 0x40], ymm14
+  adversarial/vgatherdps ymm12, [r13 + ymm5*2 - 0x80], ymm13
+  adversarial/add rax, rbx 4801d8c4e22d927c350048890e
+  adversarial/vgatherqps xmm0, [rdi + xmm1*4], xmm2
+  adversarial/vgatherqps xmm3, [xmm9*8 + 0x40], xmm14
+  adversarial/vgatherqps xmm12, [r13 + xmm5*2 - 0x80], xmm13
+  adversarial/add rax, rbx 4801d8c4e229937c350048890e
+  adversarial/vgatherqps xmm0, [rdi + ymm1*4], xmm2
+  adversarial/vgatherqps xmm3, [ymm9*8 + 0x40], xmm14
+  adversarial/vgatherqps xmm12, [r13 + ymm5*2 - 0x80], xmm13
+  adversarial/add rax, rbx 4801d8c4e22d937c350048890e
+  adversarial/vgatherdpd xmm0, [rdi + xmm1*4], xmm2
+  adversarial/vgatherdpd xmm3, [xmm9*8 + 0x40], xmm14
+  adversarial/vgatherdpd xmm12, [r13 + xmm5*2 - 0x80], xmm13
+  adversarial/add rax, rbx 4801d8c4e2a9927c350048890e
+  adversarial/vgatherdpd ymm0, [rdi + xmm1*4], ymm2
+  adversarial/vgatherdpd ymm3, [xmm9*8 + 0x40], ymm14
+  adversarial/vgatherdpd ymm12, [r13 + xmm5*2 - 0x80], ymm13
+  adversarial/add rax, rbx 4801d8c4e2ad927c350048890e
+  adversarial/vgatherqpd xmm0, [rdi + xmm1*4], xmm2
+  adversarial/vgatherqpd xmm3, [xmm9*8 + 0x40], xmm14
+  adversarial/vgatherqpd xmm12, [r13 + xmm5*2 - 0x80], xmm13
+  adversarial/add rax, rbx 4801d8c4e2a9937c350048890e
+  adversarial/vgatherqpd ymm0, [rdi + ymm1*4], ymm2
+  adversarial/vgatherqpd ymm3, [ymm9*8 + 0x40], ymm14
+  adversarial/vgatherqpd ymm12, [r13 + ymm5*2 - 0x80], ymm13
+  adversarial/add rax, rbx 4801d8c4e2ad937c350048890e
+  adversarial/sub rax, rcx 4829c8c4e2712c074883d200
+  adversarial/sub rax, rcx 4829c8c4e2712e074883d200
+  adversarial/vmaskmovps xmm0, xmm1, [rsp + 0x10]
+  adversarial/vmaskmovps [rsp + 0x10], xmm1, xmm0
+  adversarial/vmaskmovps xmm0, xmm1, [rbp - 0x20]
+  adversarial/vmaskmovps [rbp - 0x20], xmm1, xmm0
+  adversarial/vmaskmovps xmm0, xmm1, [rip + 0x100]
+  adversarial/vmaskmovps [rip + 0x100], xmm1, xmm0
+  adversarial/vmaskmovps xmm2, xmm2, [rdi]
+  adversarial/vmaskmovps [rdi], xmm2, xmm2
+  adversarial/sub rax, rcx 4829c8c4e2752c074883d200
+  adversarial/sub rax, rcx 4829c8c4e2752e074883d200
+  adversarial/vmaskmovps ymm0, ymm1, [rsp + 0x10]
+  adversarial/vmaskmovps [rsp + 0x10], ymm1, ymm0
+  adversarial/vmaskmovps ymm0, ymm1, [rbp - 0x20]
+  adversarial/vmaskmovps [rbp - 0x20], ymm1, ymm0
+  adversarial/vmaskmovps ymm0, ymm1, [rip + 0x100]
+  adversarial/vmaskmovps [rip + 0x100], ymm1, ymm0
+  adversarial/vmaskmovps ymm2, ymm2, [rdi]
+  adversarial/vmaskmovps [rdi], ymm2, ymm2
+  adversarial/sub rax, rcx 4829c8c4e2712d074883d200
+  adversarial/sub rax, rcx 4829c8c4e2712f074883d200
+  adversarial/vmaskmovpd xmm0, xmm1, [rsp + 0x10]
+  adversarial/vmaskmovpd [rsp + 0x10], xmm1, xmm0
+  adversarial/vmaskmovpd xmm0, xmm1, [rbp - 0x20]
+  adversarial/vmaskmovpd [rbp - 0x20], xmm1, xmm0
+  adversarial/vmaskmovpd xmm0, xmm1, [rip + 0x100]
+  adversarial/vmaskmovpd [rip + 0x100], xmm1, xmm0
+  adversarial/vmaskmovpd xmm2, xmm2, [rdi]
+  adversarial/vmaskmovpd [rdi], xmm2, xmm2
+  adversarial/sub rax, rcx 4829c8c4e2752d074883d200
+  adversarial/sub rax, rcx 4829c8c4e2752f074883d200
+  adversarial/vmaskmovpd ymm0, ymm1, [rsp + 0x10]
+  adversarial/vmaskmovpd [rsp + 0x10], ymm1, ymm0
+  adversarial/vmaskmovpd ymm0, ymm1, [rbp - 0x20]
+  adversarial/vmaskmovpd [rbp - 0x20], ymm1, ymm0
+  adversarial/vmaskmovpd ymm0, ymm1, [rip + 0x100]
+  adversarial/vmaskmovpd [rip + 0x100], ymm1, ymm0
+  adversarial/vmaskmovpd ymm2, ymm2, [rdi]
+  adversarial/vmaskmovpd [rdi], ymm2, ymm2
+  adversarial/sub rax, rcx 4829c8c4e2718c074883d200
+  adversarial/sub rax, rcx 4829c8c4e2718e074883d200
+  adversarial/vpmaskmovd xmm0, xmm1, [rsp + 0x10]
+  adversarial/vpmaskmovd [rsp + 0x10], xmm1, xmm0
+  adversarial/vpmaskmovd xmm0, xmm1, [rbp - 0x20]
+  adversarial/vpmaskmovd [rbp - 0x20], xmm1, xmm0
+  adversarial/vpmaskmovd xmm0, xmm1, [rip + 0x100]
+  adversarial/vpmaskmovd [rip + 0x100], xmm1, xmm0
+  adversarial/vpmaskmovd xmm2, xmm2, [rdi]
+  adversarial/vpmaskmovd [rdi], xmm2, xmm2
+  adversarial/sub rax, rcx 4829c8c4e2758c074883d200
+  adversarial/sub rax, rcx 4829c8c4e2758e074883d200
+  adversarial/vpmaskmovd ymm0, ymm1, [rsp + 0x10]
+  adversarial/vpmaskmovd [rsp + 0x10], ymm1, ymm0
+  adversarial/vpmaskmovd ymm0, ymm1, [rbp - 0x20]
+  adversarial/vpmaskmovd [rbp - 0x20], ymm1, ymm0
+  adversarial/vpmaskmovd ymm0, ymm1, [rip + 0x100]
+  adversarial/vpmaskmovd [rip + 0x100], ymm1, ymm0
+  adversarial/vpmaskmovd ymm2, ymm2, [rdi]
+  adversarial/vpmaskmovd [rdi], ymm2, ymm2
+  adversarial/sub rax, rcx 4829c8c4e2f18c074883d200
+  adversarial/sub rax, rcx 4829c8c4e2f18e074883d200
+  adversarial/vpmaskmovq xmm0, xmm1, [rsp + 0x10]
+  adversarial/vpmaskmovq [rsp + 0x10], xmm1, xmm0
+  adversarial/vpmaskmovq xmm0, xmm1, [rbp - 0x20]
+  adversarial/vpmaskmovq [rbp - 0x20], xmm1, xmm0
+  adversarial/vpmaskmovq xmm0, xmm1, [rip + 0x100]
+  adversarial/vpmaskmovq [rip + 0x100], xmm1, xmm0
+  adversarial/vpmaskmovq xmm2, xmm2, [rdi]
+  adversarial/vpmaskmovq [rdi], xmm2, xmm2
+  adversarial/sub rax, rcx 4829c8c4e2f58c074883d200
+  adversarial/sub rax, rcx 4829c8c4e2f58e074883d200
+  adversarial/vpmaskmovq ymm0, ymm1, [rsp + 0x10]
+  adversarial/vpmaskmovq [rsp + 0x10], ymm1, ymm0
+  adversarial/vpmaskmovq ymm0, ymm1, [rbp - 0x20]
+  adversarial/vpmaskmovq [rbp - 0x20], ymm1, ymm0
+  adversarial/vpmaskmovq ymm0, ymm1, [rip + 0x100]
+  adversarial/vpmaskmovq [rip + 0x100], ymm1, ymm0
+  adversarial/vpmaskmovq ymm2, ymm2, [rdi]
+  adversarial/vpmaskmovq [rdi], ymm2, ymm2
+
+[fexc-replay/base]
+  replies
+
+[fexc-replay/order]
+  replies
+
+[fexc-serve/default]
+  replies equal the CLI
+  server without report
+  accurate mode sequence
+
+[fexc-sites/default]
+  edge-carry-chain
+  edge-signed-overflow
+  edge-zero-extension-32
+  edge-merge-8-16
+  edge-high-byte
+  edge-shift-counts-32-64
+  edge-shift-counts-8-16
+  edge-shift-by-cl
+  edge-mul-imul
+  edge-neg-inc-dec-not
+  edge-load-store-widths
+  edge-push-pop
+  edge-setcc-cmov
+  edge-test-cmp-flags
+  edge-rip-relative
+  edge-special-bases
+  edge-page-crossing
+  edge-sign-extend-family
+  edge-xchg
+  edge-movabs
+  edge-bswap
+  edge-bit-test
+  edge-bit-scan
+  edge-division
+  random-00
+  random-01
+  random-02
+  random-03
+  random-04
+  random-05
+  random-06
+  random-07
+  random-08
+  random-09
+  random-10
+  random-11
+  random-12
+  random-13
+  random-14
+  random-15
+  random-16
+  random-17
+  random-18
+  random-19
+  random-20
+  random-21
+  random-22
+  random-23
+  random-24
+  random-25
+  random-26
+  random-27
+  random-28
+  random-29
+  random-30
+  random-31
+  random-32
+  random-33
+  random-34
+  random-35
+  random-36
+  random-37
+  random-38
+  random-39
+
+[fexc-sites/slice1]
+  edge-carry-chain
+  edge-signed-overflow
+  edge-zero-extension-32
+  edge-merge-8-16
+  edge-high-byte
+  edge-shift-counts-32-64
+  edge-shift-counts-8-16
+  edge-shift-by-cl
+  edge-mul-imul
+  edge-neg-inc-dec-not
+  edge-load-store-widths
+  edge-push-pop
+  edge-setcc-cmov
+  edge-test-cmp-flags
+  edge-rip-relative
+  edge-special-bases
+  edge-page-crossing
+  edge-sign-extend-family
+  edge-xchg
+  edge-movabs
+  edge-bswap
+  edge-bit-test
+  edge-bit-scan
+  edge-division
+  random-00
+  random-01
+  random-02
+  random-03
+  random-04
+  random-05
+  random-06
+  random-07
+  random-08
+  random-09
+  random-10
+  random-11
+  random-12
+  random-13
+  random-14
+  random-15
+  random-16
+  random-17
+  random-18
+  random-19
+  random-20
+  random-21
+  random-22
+  random-23
+  random-24
+  random-25
+  random-26
+  random-27
+  random-28
+  random-29
+  random-30
+  random-31
+  random-32
+  random-33
+  random-34
+  random-35
+  random-36
+  random-37
+  random-38
+  random-39
+
+[fexc-skips/default]
+  sites
+
+[fexc-unittest/fexc-cf-table]
+  CfTable.test_answers_as_the_map
+
+[fexc-unittest/fexc-slice1-afp-accurate-de]
+  AfpAccurateDe.test_fast_mode_and_daz_have_no_software_flag
+  AfpAccurateDe.test_nan_beside_denormal_in_one_lane
+  AfpAccurateDe.test_oracle
+
+[fexc-unittest/fexc-slice1-afp-accurate-fma]
+  AfpAccurateFma.test_every_fma_has_one_check_in_accurate_mode_only
+  AfpAccurateFma.test_every_fp_mnemonic_in_accurate_mode_is_in_the_handlers_table
+  AfpAccurateFma.test_the_named_registers_hold_the_operands_at_the_check
+
+[fexc-unittest/fexc-slice1-afp-daz-free]
+  AfpDazFree.test_every_producer_word_is_in_the_flushing_class
+  AfpDazFree.test_everything_else_leaves_the_flush
+  AfpDazFree.test_the_flushing_producers_free_their_result
+  AfpDazFree.test_the_value_must_come_from_this_block_and_survive
+
+[fexc-unittest/fexc-slice1-afp-daz-screen]
+  AfpDazScreen.test_a_screen_that_always_skips_is_caught
+  AfpDazScreen.test_keys_without_daz_and_fast_daz_ftz_have_no_screen
+  AfpDazScreen.test_the_screen_changes_no_result_and_no_flag
+
+[fexc-unittest/fexc-slice1-afp-denormal]
+  AfpDenormal.test_dpps_and_dppd_add_levels_flag_denormal_products_and_sums_as_the_m4_does
+  AfpDenormal.test_dpps_flags_its_multiplies_and_checks_each_step
+  AfpDenormal.test_fma_code_only_without_afp_and_with_ie_unmasked
+  AfpDenormal.test_fma_ie_is_the_m4s_ioc
+  AfpDenormal.test_fma_inf_times_zero_with_a_qnan_addend_raises_no_ie_but_the_other_cases_do
+  AfpDenormal.test_fma_results_are_unchanged_by_the_sanitizing
+  AfpDenormal.test_half_precision_sources_have_no_software_flag
+  AfpDenormal.test_simd_denormal_code_exists_only_without_afp_and_with_de_unmasked
+  AfpDenormal.test_simd_denormal_flag_follows_the_sdm
+  AfpDenormal.test_simd_denormal_flag_is_the_m4s_idc
+  AfpDenormal.test_x87_denormal_code_only_without_afp_and_with_de_unmasked
+  AfpDenormal.test_x87_denormal_flag_is_the_m4s_idc_except_where_the_m4_deviates
+  AfpDenormal.test_x87_denormal_memory_operand_follows_the_sdm
+
+[fexc-unittest/fexc-slice1-afp-flush]
+  AfpFlush.test_a_host_with_afp_ignores_both_keys
+  AfpFlush.test_daz_alone_flushes_every_fp_source_first
+  AfpFlush.test_daz_and_ftz_together_use_fz_and_flush_only_what_min_max_select
+  AfpFlush.test_dpps_and_dppd_step_checks_follow_their_flush
+  AfpFlush.test_ftz_alone_flushes_the_results_that_x86_flushes_and_raises_ue_and_pe
+  AfpFlush.test_no_keys_no_change_without_afp
+  AfpFlush.test_scalar_fma_with_a_memory_operand_reads_its_sources_before_they_are_overwritten
+  AfpFlush.test_the_semantic_check_sees_the_clobbered_source
+  AfpFlush.test_unmasked_pe_also_tests_ufc_under_effective_ftz
+  AfpFlush.test_x87_instructions_are_left_alone
+
+[fexc-unittest/fexc-slice1-afp-negation]
+  AfpNegation.test_nan_corner_cases_are_pinned
+  AfpNegation.test_negations_keep_a_nans_sign_and_every_other_result_and_flag
+  AfpNegation.test_the_changed_forms_have_their_own_lowering_without_afp
+
+[fexc-unittest/fexc-slice1-afp-tiny]
+  AfpTiny.test_256_bit_forms_have_two_halves_and_adds_have_none
+  AfpTiny.test_dpps_describes_its_multiplies_only
+  AfpTiny.test_nothing_with_afp_or_ue_masked_or_the_other_masks_only
+  AfpTiny.test_the_site_names_the_operand_registers_and_the_word_after_the_branch
+
+[fexc-unittest/fexc-slice1-afp-upper-zero]
+  AfpUpperZero.test_known_zero_destinations_lose_the_insert
+  AfpUpperZero.test_sequences_keep_every_bit
+
+[fexc-unittest/fexc-slice1-afp-x87]
+  AfpX87.test_fast_mode_differs_from_accurate_mode_only_by_its_documented_deviations
+  AfpX87.test_integer_operands_follow_the_m4
+  AfpX87.test_invalid_operations_give_the_negative_indefinite
+  AfpX87.test_memory_operands_follow_the_m4_and_x86
+  AfpX87.test_register_forms_follow_the_m4
+
+[fexc-unittest/fexc-slice1-approx-sdm]
+  ApproxSdm.test_a_ymm_form_fixes_both_halves
+  ApproxSdm.test_the_words_around_the_op
+
+[fexc-unittest/fexc-slice1-avx-opt]
+  Slice1AvxOpt.test_dead_high_avx_fp_op_preserves_fpsr
+  Slice1AvxOpt.test_dirty_avx_high_never_missing_map_on_sites
+  Slice1AvxOpt.test_fused_vpmovmskb_and_paired_vsib_gather
+  Slice1AvxOpt.test_integer_vex_no_fp_args_read_pollution
+
+[fexc-unittest/fexc-slice1-cutting]
+  Slice1Cutting.test_32_bit_code_rows
+  Slice1Cutting.test_32_bit_null_fs_gs
+  Slice1Cutting.test_adx_follows_the_profile
+  Slice1Cutting.test_allowed_forms_translate
+  Slice1Cutting.test_block_over_32k_after_far_branch_restart
+  Slice1Cutting.test_branches_end_block_with_normal_exit
+  Slice1Cutting.test_cpl0_tsc_translates_cr8_and_rdtscp
+  Slice1Cutting.test_decoder_failure_mid_block_ends_the_block_without_a_signal_block
+  Slice1Cutting.test_decoder_failure_on_first_instruction_gives_no_code
+  Slice1Cutting.test_default_profile_does_not_cut
+  Slice1Cutting.test_extended_blocks_are_limited_by_the_resident_link_points
+  Slice1Cutting.test_extended_blocks_continue_past_conditional_branches_only
+  Slice1Cutting.test_instruction_too_long
+  Slice1Cutting.test_invalid_avx_encodings_are_not_gated
+  Slice1Cutting.test_ldmxcsr_is_translated
+  Slice1Cutting.test_limited_segment_bits_change_nothing_else
+  Slice1Cutting.test_limited_segment_offsets
+  Slice1Cutting.test_limited_segment_operand_check
+  Slice1Cutting.test_lock_neg_ends_its_block
+  Slice1Cutting.test_lock_on_forms_that_are_not_lockable_is_ud
+  Slice1Cutting.test_max_instructions_still_works
+  Slice1Cutting.test_no_object_unless_status_ok
+  Slice1Cutting.test_no_skippable_site_in_any_admitted_form
+  Slice1Cutting.test_o16_call_rel32_pushes_its_own_end_and_targets_rel32
+  Slice1Cutting.test_object_matches_json
+  Slice1Cutting.test_prefix_before_vex_is_ud
+  Slice1Cutting.test_profile_recorded
+  Slice1Cutting.test_profile_rules
+  Slice1Cutting.test_rep_strings_end_their_block
+  Slice1Cutting.test_reserved_and_unadvertised_forms_are_ud
+  Slice1Cutting.test_rip_relative_after_an_immediate
+  Slice1Cutting.test_sha_follows_the_profile
+  Slice1Cutting.test_shift_group_6_sal_alias
+  Slice1Cutting.test_sparse_pc_refused
+  Slice1Cutting.test_system_instructions
+  Slice1Cutting.test_ud_encodings_are_fetched_first
+  Slice1Cutting.test_unsupported_forms
+  Slice1Cutting.test_window_end_inside_instruction_is_not_a_cut
+
+[fexc-unittest/fexc-slice1-division-checks]
+  Slice1DivisionChecks.test_p11_pins_the_exact_check
+
+[fexc-unittest/fexc-slice1-exits]
+  Slice1Exits.test_aligned_stores_skip_split_check
+  Slice1Exits.test_exit_sequence_text
+  Slice1Exits.test_exit_sequences
+  Slice1Exits.test_fixture_programs
+
+[fexc-unittest/fexc-slice1-gather-inline]
+  GatherInline.test_a_gather_among_other_instructions
+  GatherInline.test_all_ones_gather_peephole
+  GatherInline.test_cpl0_multi_sti_cut
+  GatherInline.test_cut_when_the_inline_path_does_not_apply
+  GatherInline.test_every_form_inline_with_bulk
+  GatherInline.test_every_form_inline_with_bulk_32bit
+  GatherInline.test_string_mmio_records
+  GatherInline.test_ud_encodings_stay_ud_with_bulk
+
+[fexc-unittest/fexc-slice1-maskmov]
+  Slice1InlineMaskmov.test_all_forms_inline_64_and_32
+  Slice1InlineMaskmov.test_cuts_and_ud_preserved
+
+[fexc-unittest/fexc-slice1-self-loops-and-stop]
+  Slice1SelfLoopsAndStop.test_no_block_has_a_stop_check
+  Slice1SelfLoopsAndStop.test_p12_p13_mutations
+  Slice1SelfLoopsAndStop.test_self_loop_exits
+  Slice1SelfLoopsAndStop.test_self_loop_exits_of_loop_and_jrcxz
+
+[fexc-unittest/fexc-slice1-x87-commit]
+  Slice1X87Commit.test_a_restarted_compile_keeps_no_x87_map_of_the_first_attempt
+  Slice1X87Commit.test_fault_site_allows_pending_flags_but_rejects_early_architectural_flags
+  Slice1X87Commit.test_gate_conditions_disable_trap_flags
+  Slice1X87Commit.test_no_fpsr_or_mrs_fpcr_and_shadow_words
+  Slice1X87Commit.test_pure_integer_32bit_args_read_with_trap_flags
+  Slice1X87Commit.test_sse_run_end_trap_ldmxcsr_and_fldcw
+  Slice1X87Commit.test_the_integer_pair_is_taken_only_where_a_full_stack_leaves_the_unit
+  Slice1X87Commit.test_the_page_holds_the_x87_state_before_every_fault_point
+  Slice1X87Commit.test_trap_flags_subblock_x87_run_reset
+  Slice1X87Commit.test_vcvtps2ph_rounding_shadowed_under_trap_flags
+
+[fexc-unittest/fexc-unit]
+  FexcRegionVariantC.test_backedge_to_a_dynamic_header_and_flag_preservation_b6
+  FexcRegionVariantC.test_bottom_tested_loop_entry_jmp_fallthrough
+  FexcRegionVariantC.test_declines_and_cuts
+  FexcRegionVariantC.test_hot_trace_block_ordering_and_loop_core_fallback
+  FexcRegionVariantC.test_non_afp_accurate_sse_avx_fma_loop
+  FexcRegionVariantC.test_parity_fixed_point_b6
+  FexcRegionVariantC.test_region_call_push_pop_mem_admitted
+  FexcRegionVariantC.test_region_forward_carried_stack_alignment_and_stop_reset
+  FexcRegionVariantC.test_region_irreducible_multi_entry_loop
+  FexcRegionVariantC.test_region_more_than_4_literal_exits_and_priority_ranking
+  FexcRegionVariantC.test_region_non_root_evex_cuts
+  FexcRegionVariantC.test_region_plain_rmw_allowed_and_lock_still_cut
+  FexcRegionVariantC.test_stop_bound_relower_and_decline
+  FexcRegionVariantC.test_tier3_gather_and_pinned_avx_high_region
+  FexcRegionVariantC.test_zstd_loop_diamond_h_lt_a_and_top_canonical_page
+  FexcStructure.test_bad_arguments
+  FexcStructure.test_config_option
+  FexcStructure.test_max_instructions
+  FexcStructure.test_object_file
+  FexcStructure.test_old_producer_identity
+  FexcStructure.test_partial_decode_reports_failure
+  FexcStructure.test_rip_moves_with_input
+  FexcStructure.test_sites
+  FexcStructure.test_sites_in_structure
+  FexcStructure.test_structure
+
+[resident-barriers/default]
+  audit
+
+[resident-stack/default]
+  audit
+
+[resident-stack/profile]
+  audit
+
+[sample-roles/default]
+  push rbx; ret
+  mov [rdi+8],rax; mov [rdi],ecx; jmp
+  mov rax,[rdi+8]; ret
+  call rel32
+  add dword [rdi+8],1; dec rcx; jnz
+  adc dword [rdi+8],1; ret
+  cmp rax,rbx; sete al; ret
+  movaps xmm0,[rdi]; lock add [rdi],eax; ret
+  rep movsb
+  rep stosq
+  div rcx; ret
+  vpcmpeqb ymm1,ymm0,[rdi]; vpmovmskb eax,ymm1; ret
+  pop rbx; jmp rax
+  cmp al,0x37; sete cl; ret
+  mov rax,fs:[0x28]; ret
+  movsd xmm0,[rdi]; mulsd; movsd [rdi],xmm0; ret
+  kernel: rdtsc; ret
+  kernel: rep stosb (bulk)
+  32: push ebx; call +0; ret
+  32: add dword [ebx+8],1; dec ecx; jnz
+  32: fld; faddp; fstp (x87 guess)
+  32: mov [ebx+8],eax; ret
+  32: mov eax,[ebx+4]; ret
+  32: mov eax,fs:[0x14]; ret (limited FS)
+  32: fld dword [eax]; faddp; fstp dword [eax]; ret
+  rep tests
+  vector tests

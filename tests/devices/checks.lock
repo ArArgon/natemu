@@ -1,0 +1,130 @@
+# Every check of this family's drivers. Written by `natemu-test lock`; do not edit (docs/dev/testing.md, "A test driver").
+
+[devices-audio-selfcheck/audio-selfcheck]
+  self-check
+
+[devices-audio/audio-probe]
+  audio-probe
+
+[devices-audio/audio-ring]
+  audio-ring
+
+[devices-audio/audio-tone]
+  audio-tone
+
+[devices-audio/audio-tone-2]
+  audio-tone
+
+[devices-console-selfcheck/console-selfcheck]
+  self-check
+
+[devices-console/console-file-mmio-1]
+  console-file-mmio-fifo
+
+[devices-console/console-file-mmio-2]
+  console-file-mmio-fifo
+
+[devices-console/console-file-pci-1]
+  console-file-pci-fifo
+
+[devices-console/console-file-pci-1-file]
+  console-file-pci-file
+
+[devices-console/console-file-pci-2]
+  console-file-pci-fifo
+
+[devices-console/console-socket-mmio-1]
+  console-socket-mmio
+
+[devices-console/console-socket-mmio-2]
+  console-socket-mmio
+
+[devices-console/console-socket-pci-1]
+  console-socket-pci
+
+[devices-console/console-socket-pci-2]
+  console-socket-pci
+
+[devices-control-selfcheck/control-selfcheck]
+  self-check
+
+[devices-control/control-keyboard]
+  control-keyboard
+
+[devices-control/control-keyboard[2]]
+  control-keyboard
+
+[devices-control/control-mouse]
+  control-mouse
+
+[devices-control/control-power-button]
+  control-power-button
+
+[devices-control/control-status]
+  control-status
+
+[devices-control/control-tablet]
+  control-tablet
+
+[devices-control/control-tablet-unbind]
+  control-tablet-unbind
+
+[devices-control/control-tablet[2]]
+  control-tablet
+
+[devices-display-selfcheck/display-selfcheck]
+  self-check
+
+[devices-display/display]
+  display
+
+[devices-display/display-4k]
+  display-4k
+
+[devices-display/display-4k-256]
+  display-4k
+
+[devices-display/display-boot-console]
+  display-boot-console
+
+[devices-display/display-off]
+  display-off
+
+[devices-display/virtio-gpu]
+  virtio-gpu
+
+[devices-display/virtio-gpu-rebind]
+  virtio-gpu-rebind
+
+[devices-display/virtio-gpu-resize]
+  virtio-gpu-resize
+
+[devices-pci/display-probe]
+  display-probe
+
+[devices-pci/mapped-bar-1cpu]
+  mapped-bar
+
+[devices-pci/mapped-bar-2cpu]
+  mapped-bar
+
+[devices-pci/pci-multibar-1cpu]
+  pci-multibar
+
+[devices-pci/pci-multibar-2cpu]
+  pci-multibar
+
+[devices-selfcheck/platform-selfcheck]
+  self-check
+
+[devices/platform-off]
+  platform-off
+
+[devices/platform[1]]
+  platform
+
+[devices/platform[2]]
+  platform
+
+[devices/pvpanic-panic]
+  pvpanic-panic
