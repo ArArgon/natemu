@@ -2,8 +2,7 @@
 """PCID stage 1's K1 cases (docs/restructure/pcid-design.md section 5, its rules in section 3.1, its cases in 3.2):
 PCID and INVPCID presented exactly, and nothing kept across a CR3 load, so every case must hold whatever a load keeps.
 
-    tests/system/run_pcid.py --fexc FEXC --out DIR --case CASE [--variant V] [--cpus 1 2] [--blocks 0 1]
-        [--strict-counters] [--mutate --expect-fail]
+The driver is `Pcid` (testkit/driver.py): one check per case, variant, number of vCPUs and block size limit, CASE-VARIANT/nN/bBLOCK.
 
 Each vCPU runs a small bare-metal program (K1's program driver, `run-program`; run_u4.py's layout: its code, IDT, GDT and
 stacks) with its own page tables: two roots P and Q, which map the same linear pages, V (code: `mov eax, imm; ret`) and D
@@ -42,34 +41,27 @@ Cases:
   every slot. Not a reference for hardware. `stack` changes the interrupt gate, CS descriptor and IST in place,
   remaps the pushed frame before IRETQ, then checks writes to the new read-only stack as WP changes.
 
-`--mutate` is the negative control (the family's `-mutated` entries): each case's program expects one wrong value (P's
+`mutate` is the negative control (the family's `-mutated` entries): each case's program expects one wrong value (P's
 new frame where Q's is due, no fault where one is due, the interpreter's stop at the next instruction), so its oracle
 must fail. The architectural mutations, residents broken on purpose, are tests/system/run_pcid_mutations.py's.
 
-Counters (`--strict-counters`): each vCPU's `stats.k1.pcid` (crates/host K1Pcid): its CR3 loads by form and INVPCIDs by
-type, what each case makes. Writes DIR/pcid.json and DIR/results.json; exit status 1 on any failure."""
+Counters (`strict_counters`): each vCPU's `stats.k1.pcid` (crates/host K1Pcid): its CR3 loads by form and INVPCIDs by
+type, what each case makes."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-from testkit import program_harness  # noqa: E402
-from testkit import launch  # noqa: E402
-import argparse, json, os
+from dataclasses import dataclass, field
+from testkit.driver import Driver  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
-import run_slice1_vm as vm, run_slice3_vm as s3, smp, programs as P  # noqa: E402
-from models import segment_model as sm  # noqa: E402
-import testkit.results as tkr  # noqa: E402
-import run_u4 as U  # noqa: E402
+import smp, programs as P  # noqa: E402
+import multi_vcpu_program as U  # noqa: E402
+from pcid_program import (AREA, CODE, Checks, FA2C, FA2D, FAC, FAD, FBC, FBD, FCR, FG1, FG2, FR, FRO, FXD, GDT, GLOBAL,
+                          IDT, IDTR, LEAF, LOW_PDPT, NONLEAF, STACK, TB, TSS, VAL, VEC_SVC, check_of, group_of,
+                          judge_of, program, qwords, roots)
 
 # ---- Layout (run_u4.py's for the program, IDT, GDT, TSS and stacks; below 4 MiB, identity-mapped) ----------------------
-CODE, AREA, IDT, IDTR, GDT, TSS, RSP0, USTACK, STACK = U.CODE, U.AREA, U.IDT, U.IDTR, U.GDT, U.TSS, U.RSP0, U.USTACK, U.STACK
-FV, FE, FC = (lambda v: AREA(v) + 0x9000), (lambda v: AREA(v) + 0x9008), (lambda v: AREA(v) + 0x9010)   # fault vector, error, CR2
 DESC = lambda v: AREA(v) + 0x9100              # INVPCID descriptors (16 bytes each, from here)
 FARP = lambda v: AREA(v) + 0x9200              # far pointers (m16:32)
-TB = lambda v: 0x340000 + 0x10000 * v          # vCPU v's tables: P's PML4, PDPT, PD, PT; Q's; the shared high PDPT, PD, PT
-FR = lambda v, k: 0x380000 + 0x10000 * v + 0x1000 * k  # vCPU v's frames (12; two vCPUs at most below the stacks)
-LOW_PDPT = U.TABLES + 0x1000                   # run_u4's identity map (0x100000-0x3fffff), shared by every root
-NONLEAF, LEAF, GLOBAL = 0x27, 0x67, 0x100      # P RW US A; P RW US A D; G
-XD = 1 << 63
 LOW = 0x80_0000_0000                           # PML4[1]: each root's own pages
 V, D, NOTP, CROSS = LOW + 0x1000, LOW + 0x2000, LOW + 0x7000, LOW + 0x6000   # code, data; an absent page and the one before
 R, X, UC = LOW + 0x3000, LOW + 0x4000, LOW + 0x5000   # pcid-controls: read-only, XD, a user code page
@@ -77,169 +69,9 @@ HIGH = 0xffff_ff80_0000_0000                   # PML4[511]: shared
 G = HIGH + 0x3000                              # the global page
 NOFLUSH = 1 << 63
 PCIDE, PGE, SMEP, WP, NXE = 1 << 17, 1 << 7, 1 << 20, 1 << 16, 1 << 11
-H_UD, H_SS, H_GP, H_PF, H_SVC = 0x3600, 0x3640, 0x3680, 0x36c0, 0x3740
-VEC_SVC = 0x81
-# Frames: code A, A2, B (`mov eax, value; ret` at +0x100), data A, A2, B (the value at +0x100), G1, G2 (G's), R, X, U, cross.
-FAC, FA2C, FBC, FAD, FA2D, FBD, FG1, FG2, FRO, FXD, FUC, FCR = range(12)
-VAL = lambda v, k: 0x10000 * (v + 1) + 0x100 + k
-GPR = U.GPR
-
-
-def qwords(d):
-    return U.qwords(d)
-
-
-def roots(v, supervisor=False):
-    """(memory, P's root, Q's root, P's PT, Q's PT, the shared high PT): P and Q map V, D (and the pcid-controls pages) to
-    their own frames; G (global) is the shared high table's; PML4[0] is the identity map of every program (run_u4.py's,
-    whose 4 KiB pages are user pages; `supervisor`: a copy of it whose 4 KiB pages, the program's code, are supervisor
-    pages, so a CPL 0 fetch from them passes SMEP)."""
-    b = TB(v)
-    p4, p3, p2, p1, q4, q3, q2, q1, h3, h2, h1, s3, s2, s1 = (b + 0x1000 * k for k in range(14))
-    low = LOW_PDPT
-    extra = []
-    if supervisor:
-        low = s3
-        extra = [(s3, qwords({0: s2 | NONLEAF})), (s2, qwords({0: s1 | NONLEAF, 1: 0x200000 | 0xE7})),
-                 (s1, qwords({k: (k << 12) | 0x63 for k in range(256, 512)}))]
-    own = lambda c, d: {1: FR(v, c) | LEAF, 2: FR(v, d) | LEAF, 3: FR(v, FRO) | 0x65, 4: FR(v, FXD) | LEAF | XD,
-                        5: FR(v, FUC) | LEAF, 6: FR(v, FCR) | LEAF}
-    mem = extra + [(p4, qwords({0: low | NONLEAF, 1: p3 | NONLEAF, 511: h3 | NONLEAF})), (p3, qwords({0: p2 | NONLEAF})),
-           (p2, qwords({0: p1 | NONLEAF})), (p1, qwords(own(FAC, FAD))),
-           (q4, qwords({0: low | NONLEAF, 1: q3 | NONLEAF, 511: h3 | NONLEAF})), (q3, qwords({0: q2 | NONLEAF})),
-           (q2, qwords({0: q1 | NONLEAF})), (q1, qwords(own(FBC, FBD))),
-           (h3, qwords({0: h2 | NONLEAF})), (h2, qwords({0: h1 | NONLEAF})), (h1, qwords({3: FR(v, FG1) | 0x63 | GLOBAL}))]
-    return mem, p4, q4, p1, q1, h1
-
-
-def frames(v):
-    """(addr, bytes) of vCPU v's frames: code frames return their value, data frames hold it at +0x100."""
-    out = []
-    for k in range(12):
-        t = bytearray(b'\x90' * 0x200)
-        if k in (FAC, FA2C, FBC, FUC):
-            t[0x100:0x106] = b'\xb8' + VAL(v, k).to_bytes(4, 'little') + b'\xc3'
-        else:
-            t[0x100:0x104] = VAL(v, k).to_bytes(4, 'little')
-        out.append((FR(v, k), bytes(t)))
-    return out
-
-
-def gdt_tss(v):
-    """vCPU v's GDT (0x08 code64, 0x10 data, 0x18 data DPL 3, 0x20 code64 DPL 3, 0x28 code32 DPL 3, 0x30 its TSS, 0x40
-    code32 DPL 0) and TSS (RSP0), and the CPL 0 text loading them."""
-    gdt = {0x08: sm.code(), 0x10: sm.data(), 0x18: sm.data(3), 0x20: sm.code(3), 0x28: sm.code(3, l=0, d=1),
-           0x40: sm.code(0, l=0, d=1)}
-    image = bytearray(0x48)
-    for sel, raw in gdt.items():
-        image[sel:sel + 8] = raw.to_bytes(8, 'little')
-    image[0x30:0x40] = sm.system_descriptor(TSS(v), 0x67, 9)
-    tss = bytearray(0x68)
-    tss[4:12] = RSP0(v).to_bytes(8, 'little')
-    mem = [(GDT(v), bytes(image)), (GDT(v) + 0x100, (0x47).to_bytes(2, 'little') + GDT(v).to_bytes(8, 'little')),
-           (TSS(v), bytes(tss)), (RSP0(v) - 0x1000, bytes(0x1000)), (USTACK(v) - 0x1000, bytes(0x1000))]
-    return mem, f'    lgdt [{GDT(v) + 0x100:#x}]\n    mov eax, 0x30\n    ltr ax\n'
-
-
-def program(v, cr3, body, svc=''):
-    """vCPU v's code: its root, IDT, GDT and TSS, stack, `body`, then its end; the fault handlers and the INT 0x81 service
-    (`svc`, the caller's text, ended here by IRETQ) at fixed offsets before the end."""
-    def handler(vector, error, cr2=False):
-        text = f'    mov qword [{FV(v):#x}], {vector}\n'
-        text += f'    pop qword [{FE(v):#x}]\n' if error else f'    mov qword [{FE(v):#x}], 0\n'
-        if cr2:
-            text += f'    push rax\n    mov rax, cr2\n    mov [{FC(v):#x}], rax\n    pop rax\n'
-        return text + '    mov [rsp], r10\n    iretq\n'
-    _, load = gdt_tss(v)
-    text = f"""org {CODE(v):#x}
-    mov rax, {cr3:#x}
-    mov cr3, rax
-    lidt [{IDTR(v):#x}]
-    mov rsp, {STACK(v):#x}
-{load}    xor r8d, r8d
-    xor r9d, r9d
-    xor r14d, r14d
-    xor r15d, r15d
-pcid_main:
-{body}
-    jmp pcid_end
-    times {H_UD:#x} - ($ - $$) int3
-{handler(6, False)}    times {H_SS:#x} - ($ - $$) int3
-{handler(12, True)}    times {H_GP:#x} - ($ - $$) int3
-{handler(13, True)}    times {H_PF:#x} - ($ - $$) int3
-{handler(14, True, True)}    times {H_SVC:#x} - ($ - $$) int3
-{svc}    iretq
-    times {U.H_EXIT:#x} - ($ - $$) int3
-    add rsp, 40
-    jmp pcid_end
-    times {U.H_END:#x} - ($ - $$) int3
-pcid_end:
-    nop
-"""
-    return P.asm(text)
-
-
-def idt(v):
-    gates = {6: H_UD, 12: H_SS, 13: H_GP, 14: H_PF, VEC_SVC: H_SVC, 0x80: U.H_EXIT}
-    table = b''.join(U.gate(CODE(v) + gates[k], 3) if k in gates else bytes(16) for k in range(256))
-    return [(IDT(v), table), (IDTR(v), (0xfff).to_bytes(2, 'little') + IDT(v).to_bytes(8, 'little'))]
-
-
-def description(n, bodies, memory):
-    lines = ['identity'] + [f'body {CODE(v):#x} {bodies[v].hex()}' for v in range(n)]
-    items = U.tables(1)[0] + list(memory) + [x for v in range(n) for x in idt(v) + gdt_tss(v)[0] + frames(v)]
-    items += [(FV(v), bytes(0x100)) for v in range(n)]
-    lines += [f'memory {a:#x} {b.hex()}' for a, b in items]
-    lines += [f'region {STACK(v) - 0x1000:#x} 0x1000' for v in range(n)] + [f'region {U.SHARED:#x} 0x1000']
-    for v in range(n):
-        lines += ['cpu', f'rip {CODE(v):#x}', 'rflags 0x2', 'cpl 0', 'if 0',
-                  'gpr ' + ' '.join(hex(STACK(v)) if r == 'rsp' else '0x0' for r in GPR)]
-    return '\n'.join(lines) + '\n', [CODE(v) + len(bodies[v]) for v in range(n)]
 
 
 # ---- Guest snippets: each check counts in r8; a failure counts in r9, the first is r14 (tag) and r15 (eax) -----------
-class Checks:
-    """A program's checks: `tags` describes each by its number (r14 of the first failure)."""
-    def __init__(self, v, mutate=False, mutate_at=None):
-        self.v, self.tags, self.count, self.mutate, self.mutate_at = v, {}, 0, mutate, mutate_at
-
-    def _tag(self, what):
-        self.count += 1
-        self.tags[self.count] = what
-        return self.count
-
-    def _wrong(self, tag):
-        # The negative control: the one check `mutate_at` names (the first by default) expects a wrong answer.
-        return self.mutate and tag == (self.mutate_at or 1)
-
-    def _verdict(self, tag, ok_jumps):
-        l = U.lab('k')
-        return (ok_jumps.format(ok=f'{l}_ok') + '    inc r9\n' + U.FIRST.format(l=f'{l}_ok', tag=tag) + f'{l}_ok:\n')
-
-    def value(self, code, wants, what):
-        """`code` leaves a value in rax: it must be one of `wants` (64-bit compares)."""
-        tag = self._tag(what)
-        if self._wrong(tag):
-            wants = [w ^ 0x5a5a for w in wants]
-        jumps = ''.join(f'    mov rcx, {w & (1 << 64) - 1:#x}\n    cmp rax, rcx\n    je {{ok}}\n' for w in wants)
-        return code + '    inc r8\n' + self._verdict(tag, jumps)
-
-    def fault(self, code, vector, what, error=None, cr2=None, pop=0):
-        """`code` must raise `vector` (None: nothing) with `error` (and CR2 `cr2`); r10 is its resume point. `pop`: bytes
-        the fault left on the stack (a CALL whose target's fetch faulted)."""
-        tag = self._tag(what)
-        if self._wrong(tag):
-            vector = None if vector is not None else 13
-        l = U.lab('f')
-        want = -1 if vector is None else vector
-        text = (f'    mov qword [{FV(self.v):#x}], -1\n    lea r10, [rel {l}_r]\n{code}    jmp {l}_n\n{l}_r:\n'
-                + (f'    add rsp, {pop}\n' if pop else '') + f'{l}_n:\n    inc r8\n    mov rax, [{FV(self.v):#x}]\n')
-        jumps = f'    cmp rax, {want}\n    jne {l}_bad\n'
-        if error is not None and vector is not None:
-            jumps += f'    cmp qword [{FE(self.v):#x}], {error}\n    jne {l}_bad\n'
-        if cr2 is not None and vector is not None:
-            jumps += f'    mov rcx, {cr2:#x}\n    cmp [{FC(self.v):#x}], rcx\n    jne {l}_bad\n'
-        return text + self._verdict(tag, jumps + '    jmp {ok}\n' + f'{l}_bad:\n')
 
 
 def mov(reg, value):
@@ -281,18 +113,6 @@ def read(addr):
 
 
 # ---- Cases: each returns a list of runs {tag, bodies, memory, judge, counters, end} ------------------------------------
-def judge_of(checks):
-    def judge(g):
-        out = []
-        for v, c in enumerate(checks):
-            if g[v]['r9'] or g[v]['r8'] != c.count:
-                first = c.tags.get(g[v]['r14'], '?')
-                out.append(f"cpu{v}: {g[v]['r9']} of {g[v]['r8']} checks failed (want 0 of {c.count}); first: "
-                           f"#{g[v]['r14']} {first} (eax {g[v]['r15']:#x})")
-        return out
-    return judge
-
-
 def arch(n, variant, mutate):
     if variant.startswith('interp'):
         return interp(variant, mutate)
@@ -391,8 +211,6 @@ def interp(variant, mutate):
     marker = program(v, p4, body.replace('pcid_compat:\n', 'pcid_compat:\n    db 0xf1, 0xf1, 0xf1, 0xf1\n'))
     compat_at = CODE(v) + marker.index(b'\xf1\xf1\xf1\xf1')
     fault_at = CODE(v) + program(v, p4, body.replace('pcid_fault:\n', 'pcid_fault:\n    db 0xf1, 0xf1, 0xf1, 0xf1\n')).index(b'\xf1\xf1\xf1\xf1')
-    if mutate:
-        fault_at = -1
     mem[-1] = (FARP(v), compat_at.to_bytes(4, 'little') + (0x40).to_bytes(2, 'little'))
     return [dict(tag=variant, bodies=[code], memory=mem, judge=None, counters=[], end=('interp', 13, fault_at))]
 
@@ -772,8 +590,10 @@ def global_pages(n, variant, mutate):
         c.count *= K
         checks.append(c)
         bodies.append(program(v, p4, cr4_or(PCIDE | PGE) + r))
+    # (`high`: every no-flush load finds its slot kept, P's in each round and Q's in each but the first, so the INVLPG had a
+    # kept slot to reach.)
     counters = ([('k1', 'pcid.switch.drop_global', '>=', K * n)] if variant in ('low', 'pf')
-                else [('k1', 'pcid.switch.restored', '>=', 0)])
+                else [('k1', 'pcid.switch.restored', '>=', (2 * K - 1) * n)])
     return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters)]
 
 
@@ -1788,83 +1608,25 @@ BUILD = {'pcid-arch': arch, 'pcid-flush': flush, 'pcid-invpcid': invpcid_case, '
          'pcid-page-record': page_record_case, 'pcid-nonpcid-roots': nonpcid_roots}
 
 
-def run_one(a, case, n, block, r):
-    text, ends = description(n, r['bodies'], r['memory'])
-    name = f"{case}-{r['tag']}/n{n}/b{block}"
-    work = a.out / 'work' / name.replace('/', '-')
-    # (The PCID slots, the check mode and its limits are the case's launch: tests/system/family.toml.)
-    sets = launch.sets({'debug.translation.pic': 'off', **r.get('sets', {})})
-    extra = ['--compile-deadline-ms', '30000'] + ([str(block)] if block else [])
-    rc, out, err = s3.driver(a.host, a.runtime, a.fexc, text, work, extra, timeout=a.timeout, sets=sets, shape=False, launch=a.launch)
-    problems, counters, oracle = [], {}, []
-    if rc != 0 or not out:
-        problems.append(f'driver exit {rc}: {err.strip()[-600:]}')
-    else:
-        cpus = out.get('cpus') or [out]
-        end = r.get('end')
-        for v, c in enumerate(cpus):
-            if end:     # an interpreter's typed stop: #GP(0) at `pcid_fault`
-                fault = [smp.num(x) for x in c.get('fault', [])] if c.get('fault') else []
-                got = (c['stop'], 'interp' in c.get('reason', ''), fault[:2], smp.num(c['rip']))
-                if not (c['stop'] == 'resident' and got[1] and fault[:2] == [end[1], 0] and got[3] == end[2]):
-                    oracle.append(f"cpu{v} stopped {c['stop']} {c.get('reason')} fault {fault} at {c['rip']} "
-                                  f"(want the interpreter's #GP(0) at {end[2]:#x})")
-                continue
-            if c['stop'] != 'reached' or smp.num(c['rip']) != ends[v]:
-                problems.append(f"cpu{v} stopped {c['stop']} {c['reason']} at {c['rip']} (end {ends[v]:#x})")
-            problems += [f'cpu{v} {p}' for p in s3.per_vcpu_checks(c) if 'host requests' not in p]
-        if not problems and r['judge']:
-            oracle = r['judge']([U.gprs(c) for c in cpus])
-        problems += oracle
-        counters = U.counter_checks(out, r['counters'], block)
-        if a.strict_counters:
-            problems += [f'counter {k}: {v}' for k, v in counters.items() if v.startswith('fail')]
-            if case == 'pcid-page-record' and not problems:
-                for v, c in enumerate(cpus):
-                    unk = c['stats']['k1'].get('fast_miss', {}).get('declined', {}).get('unknown', 0)
-                    if unk != 0:
-                        problems.append(f'cpu{v} fast_miss.declined.unknown={unk}, want 0')
-    print(f"{name}: {'ok' if not problems else problems} counters {counters}", flush=True)
-    return {'name': name, 'problems': problems, 'counters': counters, 'oracle': oracle}
+class Pcid(Driver):
+    @dataclass
+    class Params:
+        case: str                                                   # one of CASES
+        variant: str = ''                                           # one variant ('': all of the case's)
+        cpus: list = field(default_factory=lambda: [1, 2])
+        blocks: list = field(default_factory=lambda: [0, 1])        # block size limits (0: the default)
+        strict_counters: bool = False                               # a failed counter check fails the check
+        mutate: bool = False                                        # the negative control: the oracle must fail
 
+    def groups(self, ctx, case):
+        p = case.params
+        if p.variant and p.variant not in CASES[p.case]: raise ValueError(f"variant {p.variant}: {p.case} has {', '.join(CASES[p.case])}")
+        for variant in ([p.variant] if p.variant else CASES[p.case]):
+            one_cpu = p.case == 'pcid-arch'
+            for n in ([1] if one_cpu else p.cpus):
+                for block in p.blocks:
+                    for r in BUILD[p.case](n, variant, p.mutate):
+                        yield group_of(p.case, n, block, r)
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--case', required=True, choices=sorted(CASES))
-    ap.add_argument('--variant', help="one variant (default: all of the case's)")
-    ap.add_argument('--cpus', type=int, nargs='+', default=[1, 2])
-    ap.add_argument('--blocks', type=int, nargs='+', default=[0, 1], help='block size limits (0: the default)')
-    ap.add_argument('--strict-counters', action='store_true', help='a failed counter check fails the case')
-    ap.add_argument('--mutate', action='store_true', help='the negative control: the oracle must fail')
-    ap.add_argument('--expect-fail', action='store_true', help="with --mutate: pass exactly when every run's oracle failed and nothing else did")
-    ap.add_argument('--timeout', type=int, default=300)
-    ap.add_argument('--host', type=pathlib.Path)
-    ap.add_argument('--runtime', type=pathlib.Path)
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    if not (a.host and a.runtime):
-        a.host, a.runtime = program_harness.release_build()
-    report = []
-    for variant in ([a.variant] if a.variant else CASES[a.case]):
-        one_cpu = a.case == 'pcid-arch'
-        for n in ([1] if one_cpu else a.cpus):
-            for block in a.blocks:
-                for r in BUILD[a.case](n, variant, a.mutate):
-                    report.append(run_one(a, a.case, n, block, r))
-    failures = [f"{e['name']}: {p}" for e in report for p in e['problems']]
-    if a.expect_fail:
-        for e in report:
-            other = [p for p in e['problems'] if p not in e['oracle']]
-            e['problems'] = ['the oracle found nothing'] if not e['oracle'] and not other else [f'not the oracle: {p}' for p in other]
-        failures = [f"{e['name']}: {p}" for e in report for p in e['problems']]
-    (a.out / 'pcid.json').write_text(json.dumps({'case': a.case, 'mutate': a.mutate, 'report': report}, indent=1) + '\n')
-    tkr.from_report(report, failures).write(a.out / 'results.json')
-    return int(bool(failures))
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+    def judge(self, ctx, case, group, results):
+        yield check_of(group, results, case.params.mutate, case.params.strict_counters)

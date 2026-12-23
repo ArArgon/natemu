@@ -4,13 +4,13 @@ Whole-eight-byte preflight including all-zero masks is our permitted implementat
 Faults preserve memory, MMX/x87 and SIMD state; success changes only selected bytes and TOP/FTW.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import testkit.results as tkr  # noqa: E402
-from testkit import launch, program_harness  # noqa: E402
-import argparse, json, pathlib, struct, subprocess, sys
+from dataclasses import dataclass
+from testkit.driver import Check, Driver, Group, Run  # noqa: E402
+import pathlib, struct, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools/reference')]
-import ref, run_i8_faults as i8, run_slice1_vm as vm1
-from run_i5a_faults import D, CODE, NONCANON
+import ref, simd_fault_program
+from simd_fault_program import CODE, D, NONCANON
 
 
 def cases():
@@ -19,7 +19,7 @@ def cases():
         mask = sum((0x80 if bits >> i & 1 else 0x7f) << (8*i) for i in range(8))
         pre = ['fninit', 'mov rax, 0x8877665544332211', 'movq mm0, rax', f'mov rax, {mask:#x}', 'movq mm1, rax',
                'emms', 'fld1', 'fldpi', f'mov rdi, {addr:#x}'] + list(tail)
-        c = i8.case(name, insn, setup, want, prelude=pre, ymmh=False, **kw)
+        c = simd_fault_program.case(name, insn, setup, want, prelude=pre, ymmh=False, **kw)
         c.update(bits=bits, addr=addr)
         out.append(c)
     for bits in (0, 1, 128, 85, 170, 255):
@@ -70,61 +70,58 @@ def cases():
     return out
 
 
-def main():
-    ap=argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--fexc',type=pathlib.Path,required=True); ap.add_argument('--out',type=pathlib.Path,required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--host',type=pathlib.Path); ap.add_argument('--runtime',type=pathlib.Path)
-    ap.add_argument('--max-block',type=int); ap.add_argument('--only'); ap.add_argument('--no-build',action='store_true')
-    a=ap.parse_args(); a.out.mkdir(parents=True,exist_ok=True)
-    host,runtime=(ROOT/'target/release/natemu-host',ROOT/'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else program_harness.release_build()
-    host,runtime=a.host or host,a.runtime or runtime
+def judge_case(c, run):
+    """The problems of case `c`. `run(c, lines, tag)` runs its program up to `lines`: (the report or None, the lines'
+    offsets, the end of standard error)."""
+    a=host=runtime=None                 # (what simd_fault_program.judge passes on to its `run`)
     seen={}
-    def run(a,h,r,c,lines,tag):
-        code,labels=ref.assemble('\n'.join(f'{l}\nl{i}:' for i,l in enumerate(lines)),labels=True)
-        offsets=[0]+[labels[f'l{i}'] for i in range(len(lines)-1)]
-        work=a.out/tag;work.mkdir(exist_ok=True)
-        (work/'program.txt').write_text(i8.description(c,code))
-        cmd=program_harness.command(h,r,a.fexc,work/'program.txt',work,a.launch,launch.sets({'debug.run.watchdog': 5}),[str(a.max_block)] if a.max_block else [])
-        p=subprocess.run(cmd,capture_output=True,text=True,timeout=30)
-        (work/'stdout.json').write_text(p.stdout);(work/'stderr.txt').write_text(p.stderr)
-        v=json.loads(p.stdout) if not p.returncode else None;seen[tag]=v
-        return v,offsets,p.stderr[-400:]
-    i8.run=run
-    results=[]
-    for c in cases():
-        if a.only and a.only not in c['name']:continue
-        seen.clear()
-        if c.get('db'):
-            lines=c['pre']+c['lines']+i8.AFTER
-            v,offsets,err=run(a,host,runtime,c,lines,c['name'])
-            rip=CODE+offsets[len(c['pre'])+1]
-            problems=[] if v and v['stop']=='guest_fault' and int(v['fault'][0],0)==1 and int(v['rip'],0)==rip else [f'watchpoint trap: {v and v.get("fault")}, {err}']
-        else: problems=i8.judge(a,host,runtime,c)
-        v=seen.get(c['name'])
-        cut=seen.get(c['name']+'-cut')
-        if v and c['want']:
-            if cut and v['x87']!=cut['x87']:problems.append('x87 changed at fault')
-        elif v:
-            cut,_,err=run(a,host,runtime,c,c['pre']+['hlt'],c['name']+'-cut')
-            if not cut:problems.append('cut failed: '+str(err))
-            else:
-                expected=dict(cut['x87']);expected.update(top=0,ftw='0xff')
-                if v['x87']!=expected:problems.append(f'x87 {v["x87"]}, expected {expected}')
-                gpr=list(cut['gpr'])
-                if not c.get('db'): gpr[1]='0x1';gpr[2]='0x2'
-                if v['gpr']!=gpr:problems.append('GPR changed unexpectedly')
-                for k in ('xmm','ymmh','mxcsr'):
-                    if v[k]!=cut[k]:problems.append(k+' changed')
-                expected=bytearray.fromhex(cut['memory'][0]['data'])
-                for j,b in enumerate(bytes.fromhex('1122334455667788')):
-                    if c['bits']>>j&1:expected[c['addr']-D+j]=b
-                if v['memory'][0]['data']!=expected.hex():problems.append('masked bytes differ')
-        results.append(dict(name=c['name'],ok=not problems,problems=problems))
-        if problems:print('FAIL',c['name'],str(problems)[:300],flush=True)
-    tkr.from_rows(results).write(a.out/'results.json')
-    bad=sum(not r['ok'] for r in results);print(f'{len(results)} cases, {len(results)-bad} passed, {bad} failed')
-    sys.exit(bool(bad))
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+    def seeing(a,h,r,c,lines,tag):
+        v,offsets,err=run(c,lines,tag);seen[tag]=v
+        return v,offsets,err
+    simd_fault_program.run=seeing
+    if c.get('db'):
+        lines=c['pre']+c['lines']+simd_fault_program.AFTER
+        v,offsets,err=simd_fault_program.run(a,host,runtime,c,lines,c['name'])
+        rip=CODE+offsets[len(c['pre'])+1]
+        problems=[] if v and v['stop']=='guest_fault' and int(v['fault'][0],0)==1 and int(v['rip'],0)==rip else [f'watchpoint trap: {v and v.get("fault")}, {err}']
+    else: problems=simd_fault_program.judge(a,host,runtime,c)
+    v=seen.get(c['name'])
+    cut=seen.get(c['name']+'-cut')
+    if v and c['want']:
+        if cut and v['x87']!=cut['x87']:problems.append('x87 changed at fault')
+    elif v:
+        cut,_,err=simd_fault_program.run(a,host,runtime,c,c['pre']+['hlt'],c['name']+'-cut')
+        if not cut:problems.append('cut failed: '+str(err))
+        else:
+            expected=dict(cut['x87']);expected.update(top=0,ftw='0xff')
+            if v['x87']!=expected:problems.append(f'x87 {v["x87"]}, expected {expected}')
+            gpr=list(cut['gpr'])
+            if not c.get('db'): gpr[1]='0x1';gpr[2]='0x2'
+            if v['gpr']!=gpr:problems.append('GPR changed unexpectedly')
+            for k in ('xmm','ymmh','mxcsr'):
+                if v[k]!=cut[k]:problems.append(k+' changed')
+            expected=bytearray.fromhex(cut['memory'][0]['data'])
+            for j,b in enumerate(bytes.fromhex('1122334455667788')):
+                if c['bits']>>j&1:expected[c['addr']-D+j]=b
+            if v['memory'][0]['data']!=expected.hex():problems.append('masked bytes differ')
+    return problems
+
+
+class Maskmovq(Driver):
+    """One check per case; the second run of a case is its program cut before the instruction."""
+    @dataclass
+    class Params:
+        max_block: int = 0          # instructions per block; 0: no cap
+
+    def groups(self, ctx, case):
+        for c in cases(): yield Group(c['name'], data=c)
+
+    def run(self, ctx, case, group):
+        cap = case.params.max_block
+        def run(c, lines, tag):
+            code,labels=ref.assemble('\n'.join(f'{l}\nl{i}:' for i,l in enumerate(lines)),labels=True)
+            offsets=[0]+[labels[f'l{i}'] for i in range(len(lines)-1)]
+            r=ctx.program(Run(tag,simd_fault_program.description(c,code),(str(cap),) if cap else (),{'debug.run.watchdog': 5},deadline=30))
+            return r.report,offsets,r.stderr[-400:]
+        problems = judge_case(group.data, run)
+        ctx.check(Check(group.name, 'fail' if problems else 'match', problems))

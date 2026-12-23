@@ -1,18 +1,13 @@
 #!/usr/bin/env python3
 """Bounded MOV SS/watchpoint/ICEBP regression, with ordinary and IST1 #DB stacks.
 
-Run under the shared VM lock. Linux's tools/testing/selftests/x86/mov_ss_trap.c
+Driven by icebp.py. Linux's tools/testing/selftests/x86/mov_ss_trap.c
 requires a single ICEBP entry, without a second pending watchpoint exception.
 Each handler logs the five frame words, frame address and DR6; a second entry
 escapes directly to the program end so a broken IST frame cannot hang the test.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import testkit.results as tkr  # noqa: E402
-from testkit import launch, program_harness  # noqa: E402
-import argparse
-import json
 import pathlib
-import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -85,64 +80,30 @@ nop
     return '\n'.join(lines) + '\n', labels
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--host', type=pathlib.Path, default=ROOT / 'target/release/natemu-host')
-    p.add_argument('--runtime', type=pathlib.Path, default=ROOT / 'target/aarch64-unknown-none/release/natemu-runtime')
-    p.add_argument('--fexc', type=pathlib.Path, required=True)
-    p.add_argument('--out', type=pathlib.Path, required=True)
-    p.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    a = p.parse_args()
-    rows = []
-    for ist in (0, 1):
-        for variant in ('icebp', 'movss-icebp', 'watch-icebp', 'watch-nop', 'watch-int3'):
-            for block in (None, 1):
-                name = f'{variant}-ist{ist}-block{block}'
-                outdir = a.out / name
-                outdir.mkdir(parents=True, exist_ok=True)
-                text, labels = program(ist, variant)
-                source = outdir / 'program.txt'
-                source.write_text(text)
-                cmd = program_harness.command(a.host, a.runtime, a.fexc, source, outdir, a.launch, launch.sets({'debug.run.watchdog': 5}), [block] if block else [])
-                try:
-                    run = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-                    (outdir / 'stdout').write_text(run.stdout)
-                    (outdir / 'stderr').write_text(run.stderr)
-                    output = json.loads(run.stdout) if run.returncode == 0 else None
-                except subprocess.TimeoutExpired:
-                    output = None
-                row = {'name': name, 'cmd': cmd, 'labels': labels, 'errors': []}
-                if not output:
-                    row['errors'].append('driver did not return a result')
-                else:
-                    raw = bytes.fromhex(next(m['data'] for m in output['memory'] if int(m['addr'], 0) == LOG))
-                    q = lambda at: int.from_bytes(raw[at:at + 8], 'little')
-                    count = q(0)
-                    frames = [[q(8 + k * 64 + j * 8) for j in range(7)] for k in range(min(count, 2))]
-                    row.update(stop=output['stop'], entries=count, frames=frames)
-                    # INT3 deliberately preserves the deferred trap (before its handler).
-                    expected = 2 if variant == 'watch-int3' else 1
-                    if output['stop'] != 'reached': row['errors'].append(f"stop {output['stop']}")
-                    if count != expected: row['errors'].append(f'{count} entries, expected {expected}')
-                    if expected == 1 and frames:
-                        frame = frames[0]
-                        want = [(IST if ist else STACK) - 40, CODE + labels['after'], 8, 2, STACK, 16]
-                        if frame[:6] != want:
-                            row['errors'].append(f'frame {frame[:6]}, expected {want}')
-                    if variant == 'watch-int3' and frames:
-                        if [frame[1] for frame in frames] != [CODE + labels['handler'], CODE + labels['after']]:
-                            row['errors'].append('INT3 did not retain the deferred watchpoint before its handler')
-                    if variant in ('icebp', 'movss-icebp') and frames and frames[0][6] != FIXED | 4:
-                        row['errors'].append('standalone ICEBP changed DR6')
-                    if variant == 'watch-nop' and frames and not frames[0][6] & 1:
-                        row['errors'].append('ordinary deferred watchpoint lost DR6.B0')
-                rows.append(row)
-                print(name, 'FAIL' if row['errors'] else 'PASS', row.get('entries'), row['errors'], flush=True)
-    (a.out / 'rows.json').write_text(json.dumps(rows, indent=2) + '\n')
-    tkr.from_rows(rows).write(a.out / 'results.json')
-    return int(any(row['errors'] for row in rows))
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+def judge(output, ist, variant, labels):
+    """The errors of one run's report (None: the driver gave none)."""
+    errors = []
+    if not output:
+        errors.append('driver did not return a result')
+    else:
+        raw = bytes.fromhex(next(m['data'] for m in output['memory'] if int(m['addr'], 0) == LOG))
+        q = lambda at: int.from_bytes(raw[at:at + 8], 'little')
+        count = q(0)
+        frames = [[q(8 + k * 64 + j * 8) for j in range(7)] for k in range(min(count, 2))]
+            # INT3 deliberately preserves the deferred trap (before its handler).
+        expected = 2 if variant == 'watch-int3' else 1
+        if output['stop'] != 'reached': errors.append(f"stop {output['stop']}")
+        if count != expected: errors.append(f'{count} entries, expected {expected}')
+        if expected == 1 and frames:
+            frame = frames[0]
+            want = [(IST if ist else STACK) - 40, CODE + labels['after'], 8, 2, STACK, 16]
+            if frame[:6] != want:
+                errors.append(f'frame {frame[:6]}, expected {want}')
+        if variant == 'watch-int3' and frames:
+            if [frame[1] for frame in frames] != [CODE + labels['handler'], CODE + labels['after']]:
+                errors.append('INT3 did not retain the deferred watchpoint before its handler')
+        if variant in ('icebp', 'movss-icebp') and frames and frames[0][6] != FIXED | 4:
+            errors.append('standalone ICEBP changed DR6')
+        if variant == 'watch-nop' and frames and not frames[0][6] & 1:
+            errors.append('ordinary deferred watchpoint lost DR6.B0')
+    return errors

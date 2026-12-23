@@ -111,16 +111,16 @@ def get_or_build(kind: str, k: str, build: Callable[[pathlib.Path], None], *, si
     with _flock(paths.cache_root() / 'locks' / f'{kind}-{k}'):
         if entry.is_dir():
             os.utime(entry); return entry
-        for old in entry.parent.glob(f'.tmp-{k}-*'):        # a killed builder's leftovers (we hold the key's lock)
-            shutil.rmtree(old, ignore_errors=True)
-        tmp = entry.parent / f'.tmp-{k}-{os.getpid()}'
+        top = entry.parent / f'.tmp-{k}'
+        shutil.rmtree(top, ignore_errors=True)              # a killed builder's leftovers (we hold the key's lock)
+        tmp = top / str(os.getpid())                        # (its child may still write: never into this build's folder)
         tmp.mkdir(parents=True)
         try:
             build(tmp)
             _readonly(tmp)
             os.rename(tmp, entry)
-        except BaseException:
-            shutil.rmtree(tmp, ignore_errors=True); raise
+        finally:
+            shutil.rmtree(top, ignore_errors=True)
     return entry
 
 
@@ -215,8 +215,9 @@ def cap_bytes() -> int:
     return int(v[:-1]) << 30 if v[-1:] in 'Gg' else int(v)
 
 
-def gc(cap_bytes: int, roots: set[pathlib.Path]) -> list[pathlib.Path]:
-    """Delete least-recently-used entries that no live lease and no root protects, until the cache is under the cap."""
+def gc(cap_bytes: int, roots: set[pathlib.Path], dry: bool = False) -> list[pathlib.Path]:
+    """Delete least-recently-used entries that no live lease and no root protects, until the cache is under the cap.
+    `dry`: only say which."""
     es = entries()
     sizes = {e: size_of(e) for e in es}
     total = sum(sizes.values())
@@ -224,9 +225,13 @@ def gc(cap_bytes: int, roots: set[pathlib.Path]) -> list[pathlib.Path]:
     deleted = []
     import time as _t
     started = _t.time()
-    for e in sorted(es, key=lambda e: e.stat().st_mtime):
+    def used(e) -> float:
+        try: return e.stat().st_mtime
+        except FileNotFoundError: return 0.0        # another run's gc deleted it since the listing: skipped below
+    for e in sorted(es, key=used):
         if total <= cap_bytes: break
         if e in keep: continue
+        if dry: total -= sizes[e]; deleted.append(e); continue
         with _flock(paths.cache_root() / 'locks' / f'{e.parent.name}-{e.name}'):
             # re-check under the key's lock: another run may have just used, leased or deleted it
             try:

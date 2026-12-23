@@ -18,6 +18,7 @@ Per unit, its time splits into queue (asked to granted), start-up (worker proces
 import collections
 import json
 import pathlib
+import re
 import time
 
 from testkit import paths
@@ -144,6 +145,20 @@ def detail(d: dict, top: int = 20) -> list[str]:
             lines.append(f"  {r['kind']:12} {r['name'][:48]:48} {fmt(r['s']):>10}  "
                          f"{'built or fetched' if r['built'] else 'from the cache'}{'' if r['ok'] else ', failed'}")
     return lines
+
+
+def long_without_a_reason(families, seconds: dict) -> list[str]:
+    """Drivers' cases whose checks took over 100 s together when last recorded and that do not say why."""
+    out = []
+    for fam in families:
+        for s in fam.suites:
+            for c, spec in s.extra.get('cases', {}).items() if s.driver else ():
+                took = {}
+                for n, t in seconds.items():
+                    if n.startswith(f'tests/{fam.dir.name}/family.toml::{s.name}/{c}::'):
+                        v = re.search(r'(\[[^]]*\])?$', n)[0]; took[v] = took.get(v, 0) + t
+                if max(took.values(), default=0) > 100 and not spec.get('why_long'): out.append(f'{fam.name}/{s.name}/{c}')
+    return out
 
 
 def main(args) -> int:

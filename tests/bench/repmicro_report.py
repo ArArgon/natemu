@@ -2,23 +2,18 @@
 """REP MOVS copies in the guest (docs/restructure/bulk-rep-plan.md section 8, the bulk REP plan's kill-test; bench case
 guest-repmicro).
 
-    repmicro_report.py run --out DIR --kernel K --initrd CPIO --launch LAUNCH --natemu N [--append WORDS] [--natemu-set KEY=VALUE ...]  (passed on to run.py)
-    repmicro_report.py report DIR
-    repmicro_report.py compare --before DIR... --after DIR...
-
-`run` boots the bench image's repmicro programs (tools/bench/run.py --bench repmicro, 1 vCPU: the 64-bit build's rows,
+Driver: repmicro_report:Repmicro (tests/bench/family.toml). It boots the bench image's repmicro programs (tools/bench/run.py --bench repmicro, 1 vCPU: the 64-bit build's rows,
 then the -m32 build's, twice in the boot), then reports. `report` reads DIR/repmicro.serial (the programs'
 NATEMU-REPMICRO lines: per row ns per copy, the median, least and most of three rounds of about 50 ms) and
 DIR/bench.jsonl (run.py's record: the image's check of every row's destination checksum against a byte-by-byte copy's,
 pinned at build time), and writes DIR/repmicro.report.json. The judge: both runs verified and every row in both, with
-the checksum of the pinned set. A row's value is run 2's median (run 1 translates the code first).
-
-`compare` is the kill-test over the reports of runs before and after a change (three each, the plan says): a hot row's
-result is the median across the runs; any other row (short, declined, 32-bit) regresses if its median after is above the
-largest before by more than the before spread (largest less least). Killed when `movsb-4096` is not 4x faster, or
-`movsq-4096` not 1.2x, or any other row regresses. It prints the table and exits 0 when not killed, 1 when killed."""
+the checksum of the pinned set. A row's value is run 2's median (run 1 translates the code first)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import argparse, json, re, statistics, subprocess
+import json, re, subprocess
+import dataclasses, types
+from bench_boot import exit_check
+from testkit import driver as drivers
+from testkit.driver import Check, Driver, Group
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 NAME = 'repmicro'
@@ -67,57 +62,8 @@ def report(d: pathlib.Path) -> int:
     return 1 if problems else 0
 
 
-def compare(before: list[dict], after: list[dict]) -> tuple[bool, list[dict]]:
-    """The kill-test: (killed, a row per row) from report JSONs' `rows`."""
-    out, killed = [], False
-    for r in ROWS64 + ROWS32:
-        b = [x['rows'][r] for x in before if x['rows'].get(r) is not None]
-        a = [x['rows'][r] for x in after if x['rows'].get(r) is not None]
-        if not b or not a:
-            out.append(dict(row=r, verdict='missing')); killed = True; continue
-        mb, ma = statistics.median(b), statistics.median(a)
-        row = dict(row=r, before_median=mb, before_min=min(b), before_max=max(b), after_median=ma, after_min=min(a),
-                   after_max=max(a), speedup=mb / ma if ma else None)
-        if r in KILL:
-            row['verdict'] = 'ok' if row['speedup'] >= KILL[r] else f'killed: {row["speedup"]:.2f}x < {KILL[r]}x'
-        elif r in HOT: row['verdict'] = 'hot'
-        else:
-            bound = max(b) + (max(b) - min(b))
-            row['bound'] = bound
-            row['verdict'] = 'ok' if ma <= bound else f'regressed: {ma:.2f} > {bound:.2f}'
-        killed |= row['verdict'].startswith(('killed', 'regressed'))
-        out.append(row)
-    return killed, out
-
-
-def compare_main(a) -> int:
-    load = lambda ds: [json.loads((pathlib.Path(d) / f'{NAME}.report.json').read_text()) for d in ds]
-    killed, rows = compare(load(a.before), load(a.after))
-    f = lambda x: '' if x is None else f'{x:.2f}'
-    print('| row | before median (min-max), ns | after median (min-max), ns | speedup | verdict |')
-    print('| --- | ---: | ---: | ---: | --- |')
-    for r in rows:
-        if r['verdict'] == 'missing': print(f'| {r["row"]} | | | | missing |'); continue
-        print(f'| {r["row"]} | {f(r["before_median"])} ({f(r["before_min"])}-{f(r["before_max"])}) | {f(r["after_median"])} '
-              f'({f(r["after_min"])}-{f(r["after_max"])}) | {f(r["speedup"])}x | {r["verdict"]} |')
-    print('KILLED' if killed else 'kept')
-    return 1 if killed else 0
-
-
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    sub = ap.add_subparsers(dest='cmd', required=True)
-    r = sub.add_parser('run')
-    for o in ('--out', '--kernel', '--initrd', '--launch', '--natemu'): r.add_argument(o, required=True)
-    r.add_argument('--append', default='', help='more kernel command-line words (passed to run.py)')
-    r.add_argument('--cap', default='900')
-    r.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE', help='natemu: passed on as --set KEY=VALUE (the bench harness turns the platform devices off with it)')
-    sub.add_parser('report').add_argument('dir')
-    c = sub.add_parser('compare')
-    c.add_argument('--before', nargs='+', required=True); c.add_argument('--after', nargs='+', required=True)
-    a = ap.parse_args()
-    if a.cmd == 'report': return report(pathlib.Path(a.dir))
-    if a.cmd == 'compare': return compare_main(a)
+def boot_and_report(a) -> int:
+    """run.py's boot with the options of `a`, then the report and its judge."""
     cmd = [sys.executable, str(ROOT / 'tools/bench/run.py'), '--out', a.out, '--name', NAME, '--emu', 'natemu', '--vcpus', '1',
            '--bench', 'repmicro', '--kernel', a.kernel, '--initrd', a.initrd, '--launch', a.launch, '--natemu', a.natemu,
            '--cap', a.cap, *(['--append', a.append] if a.append else []),
@@ -128,6 +74,22 @@ def main() -> int:
     return report(pathlib.Path(a.out)) or rc
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+class Repmicro(Driver):
+    @dataclasses.dataclass
+    class Params:
+        cap: int = 900
+        append: str = ''                # more kernel command-line words (passed to run.py)
+
+    def groups(self, ctx, case):
+        return [Group(case.name)]
+
+    def run(self, ctx, case, group):
+        ctx.need('natemu')
+        a = types.SimpleNamespace(out=str(ctx.out), kernel=str(ctx.need('debian-kernel')), initrd=str(ctx.need('bench-image')),
+                                  launch=str(ctx.launch_file), natemu=str(drivers.natemu().stub), cap=str(case.params.cap),
+                                  append=case.params.append, natemu_set=[])
+        rc = boot_and_report(a)
+        f = ctx.out / f'{NAME}.report.json'
+        problems = json.loads(f.read_text())['problems'] if f.exists() else []
+        if problems: ctx.check(Check(case.name, 'fail', problems))
+        else: exit_check(ctx, case.name, rc)

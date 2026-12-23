@@ -2,10 +2,12 @@
 translation requests begun in a window (first-seen code), the frames, the processes' CPU time, the sampler's markers
 and the harness appended to the initramfs."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import io, json, shutil, tempfile, tomllib, types, unittest
+import json, shutil, tempfile, tomllib, types, unittest
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
+import perf_log
 import run_desktop as rd
 import sample_symbols
+from testkit.launchfile import LaunchFile
 
 OFF = 5_000_000_000            # host ns at guest uptime 0
 
@@ -130,13 +132,13 @@ class Switches(unittest.TestCase):
         self.assertEqual(st['many']['switch_share'], 0.1)
 
     def test_counters_between_two_snapc_lines(self):
-        per = len(rd.SNAP_COUNTERS) + 2
+        per = len(perf_log.SNAP_COUNTERS) + 2
         sc = [(0, [0] * per * 2), (100, [5, 0, 0, 1, 7, 8] + [1, 0, 0, 2, 0, 0]), (200, [9, 0, 0, 1, 7, 8] * 2)]
-        c, entries = rd.counts_between(sc, 0, 100, 2)
+        c, entries = perf_log.counts_between(sc, 0, 100, 2)
         self.assertEqual((c['cr3_loads'], c['page_faults'], entries), (6, 3, [7, 8]))
-        c, _ = rd.counts_between(sc, 100, 200, 2)
+        c, _ = perf_log.counts_between(sc, 100, 200, 2)
         self.assertEqual(c['cr3_loads'], 12)
-        self.assertIsNone(rd.counts_between(sc, 150, 160, 2))
+        self.assertIsNone(perf_log.counts_between(sc, 150, 160, 2))
 
 
 def vcpu_line(v, unified=None, at_top=False):
@@ -160,14 +162,14 @@ class Unified(unittest.TestCase):
         perf = d / 'boot-1.perf'
         perf.write_text('\n'.join(['mark start 0', 'snap 1 2 3', vcpu_line(0, self.U0), vcpu_line(1, self.U1, at_top=True)]) + '\n')
         s = rd.perf_summary(perf)
-        self.assertEqual(s['buckets']['guest']['ns'], 1_200_000_000)            # gu.perf_summary's, unchanged
+        self.assertEqual(s['buckets']['guest']['ns'], 1_200_000_000)            # perf_log.perf_summary's, unchanged
         u = s['unified']
         self.assertEqual((u['adoptions'], u['kills'], u['kill_kicks'], u['link_trips']), (7, 2, 6, 10))
         self.assertEqual(u['resets'], {'code': 1, 'l2': 2, 'peer': 1})
         self.assertEqual(u['l1_emptied'], {'cr3': 11, 'kill': 4})
         self.assertEqual(u['transfers'], {'local': [6, 8], 'checked': [1, 3]})
         self.assertEqual(u['guard_misses'], 8)                                    # on one vCPU only: its value, not an error
-        line = rd.unified_lines(u)[0]
+        line = perf_log.unified_lines(u)[0]
         self.assertIn('adoptions 7', line); self.assertIn('transfers.checked.user 3', line); self.assertIn('resets.l2 2', line)
         self.assertNotIn('resets.peer 0', line)
 
@@ -178,14 +180,14 @@ class Unified(unittest.TestCase):
         s = rd.perf_summary(perf)
         self.assertEqual(s['vcpus'], 2)
         self.assertNotIn('unified', s)
-        self.assertEqual(rd.unified_lines(None), [])
-        self.assertIsNone(rd.unified_summary(''))
-        self.assertEqual(rd.unified_summary('vcpu {cut short\n' + vcpu_line(0, {'kills': 2})), {'kills': 2})
+        self.assertEqual(perf_log.unified_lines(None), [])
+        self.assertIsNone(perf_log.unified_summary(''))
+        self.assertEqual(perf_log.unified_summary('vcpu {cut short\n' + vcpu_line(0, {'kills': 2})), {'kills': 2})
         perf.write_text('')
         self.assertIsNone(rd.perf_summary(perf))
 
     def test_missing_and_odd_fields_are_absent_not_errors(self):
-        u = rd.unified_summary('\n'.join([vcpu_line(0, {'kills': 1, 'flag': True, 'none': None, 'transfers': {'local': [1]}}),
+        u = perf_log.unified_summary('\n'.join([vcpu_line(0, {'kills': 1, 'flag': True, 'none': None, 'transfers': {'local': [1]}}),
                                           vcpu_line(1, {'transfers': {'local': [1, 2], 'guarded': [0, 4]}})]))
         self.assertEqual(u, {'kills': 1, 'transfers': {'local': [2, 2], 'guarded': [0, 4]}})
 
@@ -210,24 +212,16 @@ class Markers(unittest.TestCase):
 
 
 class Harness(unittest.TestCase):
-    def test_the_cases_launch_wins_over_the_harnesss_set_for_the_same_key(self):
-        import tempfile, tomli_w, types
-        d = pathlib.Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, d, True)
-        (d / 'launch.toml').write_text(tomli_w.dumps({'machine': {'ps2': True}}))
-        sets = rd.natemu_sets(types.SimpleNamespace(launch=d / 'launch.toml', natemu_set=['machine.pvpanic=false', 'machine.ps2=false']))
-        self.assertEqual(sets, ['machine.pvpanic=false'])
-
     def test_a_boot_is_the_launch_with_this_boots_settings(self):
-        import tempfile, tomli_w, types
+        import tempfile, types
         d = pathlib.Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, d, True)
-        (d / 'launch.toml').write_text(tomli_w.dumps({'engine': {'fexc': 'f', 'runtime': 'r', 'compile_cache': 'off', 'speculation_barriers': True},
-                                                      'disk': [{'id': 'root', 'path': 'x'}]}))
-        a = types.SimpleNamespace(launch=d / 'launch.toml', natemu='n', kernel='k', vcpus=4, ram=8, natemu_set=[], phases=['idle'], sp_iterations=5,
+        lf = LaunchFile({'engine': {'fexc': 'f', 'runtime': 'r', 'compile_cache': 'off', 'speculation_barriers': True}, 'disk': [{'id': 'root'}]})
+        a = types.SimpleNamespace(launch=lf, kernel='k', vcpus=4, ram=8, phases=['idle'], sp_iterations=5,
                                   guest_perf=False, emu='natemu', norandmaps=False, compile_cache_mb=None)
-        lf = rd.natemu_command(a, 'i', 'disk', d / 'boot-1.serial', 'sock', None, None, None).launch
+        lf = rd.boot_launch(a, 'i', 'disk', d / 'boot-1.serial', 'sock', None, None, None)
         self.assertEqual((lf.get('disk.root.path'), lf.get('control.socket'), lf.get('display.width'), lf.get('display.device'),
                           lf.get('engine.compile_cache'), lf.get('engine.speculation_barriers')), ('disk', 'sock', 1920, 'bochs', 'off', True))
-        self.assertEqual(rd.natemu_command(a, 'i', 'disk', d / 'boot-1.serial', 'sock', None, '/c', ('o/x', 250)).launch.get('engine.compile_cache'), '/c')
+        self.assertEqual(rd.boot_launch(a, 'i', 'disk', d / 'boot-1.serial', 'sock', None, '/c', ('o/x', 250)).get('engine.compile_cache'), '/c')
 
     def test_the_appended_cpio_holds_the_harness_and_speedometers_files(self):
         data = rd.tail()
@@ -300,17 +294,33 @@ def full_console(phases=SIX, v2=True):
     return lines
 
 
-def eval_problems(lines, phases=SIX, exit_code=0, capped=False):
-    b = {'stamps': stamps(lines), 'display': [], 'lines': lines, 'exit': exit_code, 'capped': capped}
+def eval_problems(lines, phases=SIX, exit_code=0, capped=False, emu='natemu', perf=None, **boot):
+    b = {'stamps': stamps(lines), 'display': [(1, {'enabled': True})], 'display_errors': [], 'lines': lines, 'exit': exit_code,
+         'capped': capped, 'snapshots': [{'name': t.split()[1]} for _, t in stamps(lines) if t.startswith('DE-SNAP ')], **boot}
     a = rd.analyse_boot(b, None)
     a['speedometer'] = rd.sp_results(lines)
-    return rd.problems(types.SimpleNamespace(phases=list(phases)), b, a)
+    return rd.problems(types.SimpleNamespace(phases=list(phases), emu=emu), b, a, perf)
 
 
 class ProblemsAndAnalyse(unittest.TestCase):
     def test_valid_full_v2_and_legacy_boots_pass(self):
         self.assertEqual(eval_problems(full_console(SIX, v2=True)), [])
         self.assertEqual(eval_problems(full_console(('idle', 'ui', 'apps'), v2=False), phases=('idle', 'ui', 'apps')), [])
+
+    def test_a_broken_display_or_a_timing_log_without_vcpus_fails(self):
+        base = full_console(SIX, v2=True) + ['DE-SNAP idle t=1']
+        self.assertEqual(eval_problems(base), [])
+        self.assertEqual(eval_problems(base, display_errors=['control socket: refused']), ['display: control socket: refused'])
+        self.assertEqual(eval_problems(base, display=[]), ['display: no display_changed event'])
+        self.assertEqual(eval_problems(base, snapshots=[]), ['display: snapshot missing: idle'])
+        self.assertEqual(eval_problems(base, emu='kvm', display=[], snapshots=[]), [])
+        with tempfile.TemporaryDirectory() as t:
+            perf = pathlib.Path(t) / 'boot-1.perf'
+            self.assertEqual(eval_problems(base, perf=perf), ['no vcpu lines in the timing log boot-1.perf'])
+            perf.write_text('snap 1\n')
+            self.assertEqual(eval_problems(base, perf=perf), ['no vcpu lines in the timing log boot-1.perf'])
+            perf.write_text('vcpu {}\n')
+            self.assertEqual(eval_problems(base, perf=perf), [])
 
     def test_missing_rows_fail(self):
         base = full_console()
@@ -387,54 +397,14 @@ class ProblemsAndAnalyse(unittest.TestCase):
         dup_effect.insert(-1, 'DE-UI-EFFECT ui-window-switch before_win=w2 after_win=w2 before_cls=dolphin after_cls=dolphin before_pid=402 after_pid=402 before_normal=1 after_normal=1 switches=4 distinct=2 seq=w1,w2,w1,w2 other_pid=302 expected_other_pid=302 effect=ok t=199.0')
         self.assertIn('ui effect duplicate: ui-window-switch', eval_problems(dup_effect, phases=('idle', 'ui', 'apps')))
 
-    def test_analyse_rejudges_stored_runs_and_preserves_contention_and_translate(self):
-        d = pathlib.Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, d, True)
-        lines = full_console(('idle', 'browsers', 'speedometer'), v2=True)
-        (d / 'boot-1.markers.json').write_text(json.dumps(stamps(lines)))
-        (d / 'boot-1.display.jsonl').write_text('')
-        (d / 'boot-1.perf').write_text('')
-        tr_idle = {'count': 1418, 'host_s': 0.5, 'parts_s': {'fexc': 0.1}, 'first_seen': 10,
-                   'answers': {'memory': 1400, 'disk': 0, 'fexc': 18, 'none': 0}}
-        stored = {'name': 'desktop-kde-browser', 'emu': 'natemu', 'vcpus': 4, 'ram_gib': 8,
-                  'phases': ['idle', 'browsers', 'speedometer'], 'compile_cache': 'off', 'pass': False,
-                  'boots': [{'boot': 1, 'seconds': 100.0, 'exit': 0, 'capped': False, 'contended': [], 'problems': ['stale'],
-                             'analysis': {'requests_files': 4, 'windows': [{'name': 'idle', 'translate': tr_idle}]}}]}
-        (d / 'result.json').write_text(json.dumps(stored))
-        self.assertEqual(rd.analyse(types.SimpleNamespace(out=d)), 0)
-        res = json.loads((d / 'result.json').read_text())
-        self.assertTrue(res['pass'])
-        self.assertEqual(res['boots'][0]['problems'], [])
-        self.assertEqual(res['boots'][0]['speedometer']['score'], 3.14)
-        self.assertEqual(res['boots'][0]['analysis']['requests_files'], 4)
-        idle_w = next(w for w in res['boots'][0]['analysis']['windows'] if w['name'] == 'idle')
-        self.assertEqual(idle_w['translate']['count'], 1418)
-
-        stored['boots'][0]['contended'] = ['qemu']
-        (d / 'result.json').write_text(json.dumps(stored))
-        self.assertEqual(rd.analyse(types.SimpleNamespace(out=d)), 3)
-
-        broken = [l.replace('DE-SETTLED app-chromium-1 quiet=ok', 'DE-SETTLED app-chromium-1 quiet=timeout') for l in lines]
-        (d / 'boot-1.markers.json').write_text(json.dumps(stamps(broken)))
-        stored['pass'] = True
-        stored['boots'][0]['contended'] = []
-        stored['boots'][0]['problems'] = []
-        (d / 'result.json').write_text(json.dumps(stored))
-        self.assertEqual(rd.analyse(types.SimpleNamespace(out=d)), 1)
-        res = json.loads((d / 'result.json').read_text())
-        self.assertFalse(res['pass'])
-        self.assertIn('settle timeout: app-chromium-1 (quiet=timeout)', res['boots'][0]['problems'])
-
     def test_family_toml_has_plain_build_desktop_cases(self):
         fam = tomllib.loads((pathlib.Path(__file__).with_name('family.toml')).read_text())
         desktop = next(s for s in fam['suite'] if s['name'] == 'desktop')
         cases = desktop['cases']
         self.assertIn('desktop-kde', cases)
         self.assertIn('desktop-kde-browser', cases)
-        for name, phases in (('desktop-kde', 'idle,ui,apps'), ('desktop-kde-browser', 'idle,browsers,speedometer')):
-            argv = cases[name]['argv']
-            self.assertEqual(cases[name]['launch']['engine']['runtime'], '{runtime}')       # the ordinary resident, not the `perf` build
-            self.assertNotIn('--perf-log', argv)
-            self.assertEqual(argv[argv.index('--phases') + 1], phases)
+        for name, phases in (('desktop-kde', ['idle', 'ui', 'apps']), ('desktop-kde-browser', ['idle', 'browsers', 'speedometer'])):
+            self.assertEqual(cases[name], {'params': {'phases': phases}})        # no perf_log: the ordinary resident, not the `perf` build
 
 
 class WebTooling(unittest.TestCase):
@@ -470,7 +440,7 @@ class WebTooling(unittest.TestCase):
         self.assertEqual((two['windows']['acorn']['iter_s_median'], two['windows']['babel']['complete'], two['windows']['babel']['iterations'],
                           two['windows']['babel']['iter_s_median'], two['windows']['babel']['wall_s']), (10.0, False, 2, 30.0, 62.0))
         self.assertFalse(r['done'])
-        from run_web_tooling import runs_lines
+        from web_tooling_output import runs_lines
         text = '\n'.join(runs_lines(r['runs']))
         self.assertIn('babel run 2 (not finished): wall 62.0 s, iterations 2 at 30.0 s (median)', text)
         self.assertIn('run 2: geometric mean None runs/s, 1 tools, wall 82.0 s (not finished)', text)
@@ -488,7 +458,7 @@ class WebTooling(unittest.TestCase):
             b = {'stamps': stamps(lines) + hook, 'display': [], 'lines': lines, 'exit': 0, 'capped': False}
             a = rd.analyse_boot(b, None); a['speedometer'] = None
             a['webtooling'] = rd.wtb_results(b['stamps'], None)
-            return rd.problems(types.SimpleNamespace(phases=['idle', 'webtooling']), b, a)
+            return rd.problems(types.SimpleNamespace(phases=['idle', 'webtooling'], emu='kvm'), b, a)
         self.assertEqual(verdict(self.hook_lines()), [])
         self.assertEqual(verdict(self.hook_lines()[:6]), ['Web Tooling: the first run did not finish'])
         self.assertEqual(verdict([]), ['Web Tooling: the first run did not finish'])

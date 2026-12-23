@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 """Stock-Linux block coverage through the normal CLI: partitioned disks, guest reboot, a full guest filesystem and
-host-side write failures. Correctness only (no timing claims); each VM gets 120 s; the VM lock is held shared.
-
-    python3 tests/io/run_io_coverage.py --launch LAUNCH --natemu NATEMU --out DIR [--cases C ...] [--inputs BLOCK_INPUTS]
-    python3 tests/io/run_io_coverage.py self-check
+host-side write failures. Correctness only (no timing claims); each VM gets 120 s. io_coverage.py is the driver that runs
+these cases; test_io_coverage.py runs self_check.
 
 The kernel, the stock Debian modules (virtio_mmio, virtio_blk, ext4 and its dependencies) and BusyBox come from a
-tests/io/run_virtio_block.py prepare directory (--inputs, default the November 8 IO3 inputs); its /init is replaced by
+tests/io/run_virtio_block.py prepare directory (INPUTS, the November 8 IO3 inputs); its /init is replaced by
 INIT below, which runs the case from the initramfs and uses the disk as a data disk. Images are sparse, built here with
 native e2fsprogs (mke2fs -E offset=, e2fsck 'IMAGE?offset=') and a Python GPT/MBR writer; each case gets an APFS clone.
-The launch file (`--launch`, the case's table in family.toml) names the engine, RAM, vCPUs and transport (`machine.transport`
+The launch (the case's table in family.toml) names the engine, RAM, vCPUs and transport (`machine.transport`
 mmio or pci: pci adds a guest probe and its checks); the script sets the guest files, command line and devices.
 Every case is a write launch then a fresh verify launch of the same image, and each launch is judged on the guest's
 markers and on the host: exit status and stop, image changed or unchanged, offline fsck of every ext4, and where
@@ -50,20 +48,20 @@ Cases (the guest kernel has CONFIG_EFI_PARTITION=y and CONFIG_MSDOS_PARTITION=y 
                  below succeed, a FLUSH afterwards and every later read succeed; the image is compared byte for byte
                  with its exact expected contents (the straddling request's landed 2048-byte prefix included: no
                  rollback is promised) and a relaunch without the limit reads it back.
-  multidisk      (not in the default list; `--cases multidisk`, with the launch's transport mmio) three disks of 8, 16 and 24 MiB
+  multidisk      (not in the default list; its own case, with the launch's transport mmio) three disks of 8, 16 and 24 MiB
                  listed in the launch, launched four ways: all MMIO, all PCI, disks MMIO with the entropy device on PCI,
                  disks PCI with the entropy device on MMIO. The guest checks that /dev/vda, vdb, vdc are the listed disks in
                  order (size, GET_ID serial = host device and inode, the first 4 KiB), that there is no vdd, reads each disk
                  (rough speed line) and writes a block to each; the host checks every image's bytes.
-  readonly       (not in the default list; `--cases readonly`, with the launch's transport mmio) read-only disks end to end,
+  readonly       (not in the default list; its own case, with the launch's transport mmio) read-only disks end to end,
                  on MMIO and on PCI, in three positions: [rw, ISO, raw ext4] and [ISO, rw]. The ISO is made by `hdiutil
                  makehybrid -iso -joliet`; the guest needs isofs.ko, taken from the pinned Debian kernel package
-                 (--kernel-deb). The guest checks the device's read-only flag (1; the writable disk 0), no write cache,
+                 (KERNEL_DEB). The guest checks the device's read-only flag (1; the writable disk 0), no write cache,
                  no discard, mounts the ISO (iso9660) and the raw ext4 read-only and reads them, and every write (dd to the
                  device, a write in the file system) fails; the writable disk gets its block; the host checks that the ISO and
                  the ext4 image are byte-identical afterwards. A last launch pair runs two VMs at once on one read-only ISO
                  (the shared lock): both boot, and while both hold it a writable lock on the file and a writable launch are refused.
-  sharedintx     (not in the default list; `--cases sharedintx`, with the launch's transport mmio) PCI functions sharing
+  sharedintx     (not in the default list; its own case, with the launch's transport mmio) PCI functions sharing
                  INTx lines (design step 6), every device on PCI (disks, NIC, entropy). load: `pci=nomsi`
                  (INTx only), 8 disks at 1 and 4 vCPUs and 29 disks (every slot) at 4 vCPUs; the guest checks the disks
                  are at their slots in list order and that IO-APIC lines carry several virtio devices, then in four
@@ -90,11 +88,11 @@ Cases (the guest kernel has CONFIG_EFI_PARTITION=y and CONFIG_MSDOS_PARTITION=y 
                  its message and an unchanged overlay: the overlay given by --disk alone (the message names the base and the key
                  to add), and an overlay made by `qemu-img create -b BASE -F raw` launched with another file as its backing.
                  Its judge (overlay_errors, refusal_errors) is self-checked with mutations.
-Live negative controls (the judge must FAIL them): host-full-control (the host-full guest with the image on the normal
+Live negative controls (the judge must FAIL them, for CONTROL_ERRORS' reasons only): host-full-control (the host-full guest with the image on the normal
 disk) and host-limit-control (the host-limit guest without the limit)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import testkit.results as tkr  # noqa: E402
-import argparse
+import copy
 import fcntl
 import hashlib
 import importlib.util
@@ -102,9 +100,7 @@ import json
 import os
 from pathlib import Path
 import re
-import resource
 import shutil
-import signal
 import struct
 import subprocess
 import sys
@@ -112,15 +108,12 @@ import time
 import uuid
 import zlib
 
-from testkit.launch import Natemu
-from testkit.launchfile import LaunchFile
-from io_common import STARTUP_LINE, ROOT, VM_LOCK, digest, write_json
+from io_common import STARTUP_LINE, ROOT, checked, digest, write_json
 from testkit.launch import stop_group
 from raw_root import RAW_ROOT
 from io_common import PCI_PROBE, patch, pci_errors, pci_self_test, qcow2_convert, qcow2_problems, raw_of, need_qemu_img
 from testkit.cache import clone
-from run_virtio_block import checked, KERNEL_DEB_SHA
-from run_virtio_rng import KVER
+from debian_kernel import KERNEL_DEB_SHA, KVER
 
 KERNEL_DEB = RAW_ROOT / 'io3-block-20261108-01/prerequisites/linux-image-6.12.107+deb13-amd64_6.12.107-1_amd64.deb'
 INPUTS = RAW_ROOT / 'io3-block-20261108-01/inputs-01'
@@ -133,6 +126,13 @@ APPLETS = ('sh', 'mount', 'umount', 'modprobe', 'cat', 'grep', 'awk', 'dd', 'wc'
            'df', 'tail', 'test', 'ls', 'blockdev', 'hexdump', 'timeout')
 CASES = ('gpt', 'mbr', 'reboot-acpi', 'reboot-kbd', 'reboot-triple', 'fs-full', 'host-full', 'host-limit', 'trim')
 CONTROLS = ('host-full-control', 'host-limit-control')
+# How the judge must reject each control's write launch: the first error says the host failure it was denied did not
+# happen; the others follow from that. Any other error (a boot failure, a timeout, a wrong stop) says nothing.
+CONTROL_ERRORS = {
+    'host-full-control': ('host call failures []', 'host ENOSPC not seen as an I/O error'),
+    'host-limit-control': ('host call failures []', 'host write failures not confined to their own requests',
+                           'image differs from its exact expected contents', 'read-back differs'),
+}
 # qcow2 cases: the gpt and trim guests on a preallocated qcow2 image; the host checks read a temporary raw conversion.
 QCOW2_CASES = {'qcow2': 'gpt', 'qcow2-trim': 'trim', 'overlay': 'gpt'}
 QCOW_CLUSTER = 65536
@@ -926,7 +926,7 @@ def overlay_refusals(args, work, image, base):
 
 def boot_launch(args, cmdline):
     """The framework's launch with this launch's guest files and command line."""
-    return (LaunchFile.load(args.launch).set('boot.kernel.image', str(args.prepared / 'linux'))
+    return (copy.deepcopy(args.launch).set('boot.kernel.image', str(args.prepared / 'linux'))
             .set('boot.kernel.initrd', str(args.prepared / 'initramfs.cpio')).set('boot.kernel.cmdline', cmdline))
 
 
@@ -935,11 +935,8 @@ def launch(args, case, phase, image, work, limit, backing=None):
     lf = (boot_launch(args, f'console=ttyS0 earlyprintk=serial mitigations=off nokaslr cov_case={case} cov_phase={phase}' + EXTRA.get(case, ''))
           .set('disk.disk0.path', str(image)).set('serial.output', str(work / 'serial.log')))
     if backing: lf.set('disk.disk0.backing', str(backing))
-    def limited():
-        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)    # inherited across exec: the write fails with EFBIG instead
-        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
     started = time.monotonic()
-    vm = Natemu(args.natemu, lf, work, preexec_fn=limited if limit else None).start()
+    vm = args.natemu(lf, work, limit or None).start()
     try: timeout = vm.wait(120) is None
     finally: vm.stop()
     return vm.exit_status, timeout, time.monotonic() - started
@@ -988,7 +985,7 @@ def multidisk_launch(args, name, disk_t, other_t, work):
           .set('disk', [{'id': f'd{i}', 'path': str(p)} for i, p in enumerate(paths)]).set('rng', [{'id': 'rng0'}])
           .set('serial.output', str(work / 'serial.log')))
     started = time.monotonic()
-    vm = Natemu(args.natemu, lf, work).start()
+    vm = args.natemu(lf, work).start()
     try: timeout = vm.wait(120) is None
     finally: vm.stop()
     seconds = time.monotonic() - started
@@ -1008,7 +1005,7 @@ def multidisk_launch(args, name, disk_t, other_t, work):
 
 
 def run_multidisk(args):
-    work = args.out / 'multidisk'; work.mkdir()
+    work = args.out
     result = {'case': 'multidisk', 'launches': []}
     for name, disk_t, other_t in MULTI_LAUNCHES:
         launch_dir = work / name; launch_dir.mkdir()
@@ -1039,7 +1036,7 @@ def readonly_config(args, work, name, transport, disks, cmdline):
     """A launch (not started) with DISKS ((path, readonly) in list order), in WORK/NAME: its serial.log, stdout.log and stderr.log."""
     lf = (boot_launch(args, cmdline).set('machine.transport', {'disk': transport, 'nic': transport, 'rng': transport})
           .set('disk', [{'id': f'd{i}', 'path': str(p), 'readonly': bool(ro)} for i, (p, ro) in enumerate(disks)]))
-    return Natemu(args.natemu, lf, work / name)
+    return args.natemu(lf, work / name)
 
 
 def readonly_judge(work, name, phase, process, timeout, rw, iso, iso_sha, ext, layout, before):
@@ -1139,7 +1136,7 @@ def readonly_share(args, work):
 
 
 def run_readonly(args):
-    work = args.out / 'readonly'; work.mkdir()
+    work = args.out
     result = {'case': 'readonly', 'launches': []}
     for name, transport, layout in RO_LAUNCHES:
         launch_dir = work / name; launch_dir.mkdir()
@@ -1215,7 +1212,7 @@ def sharedintx_launch(args, name, n, vcpus, phase, extra, work):
           .set('disk', [{'id': f'd{k}', 'path': str(p)} for k, p in enumerate(paths)]).set('nic', [{'id': 'net0'}]).set('rng', [{'id': 'rng0'}])
           .set('serial.output', str(work / 'serial.log')))
     started = time.monotonic()
-    vm = Natemu(args.natemu, lf, work).start()
+    vm = args.natemu(lf, work).start()
     try: timeout = vm.wait(SHARED_SECONDS) is None
     finally: vm.stop()
     seconds = time.monotonic() - started
@@ -1239,7 +1236,7 @@ def sharedintx_launch(args, name, n, vcpus, phase, extra, work):
 
 
 def run_sharedintx(args):
-    work = args.out / 'sharedintx'; work.mkdir()
+    work = args.out
     result = {'case': 'sharedintx', 'launches': []}
     for name, n, vcpus, phase, extra in SHARED_LAUNCHES:
         launch_dir = work / name; launch_dir.mkdir()
@@ -1252,14 +1249,14 @@ def run_sharedintx(args):
 def run_sata(args):
     """AHCI SATA disk lifecycle: partitioned raw disk (ext4, fstrim, blkdiscard, e2fsck, relaunch) and qcow2 overlay."""
     need_qemu_img('--cases sata')
-    work = args.out / 'sata'; work.mkdir()
+    work = args.out
     expect = expected_values()
     total = os.path.getsize(args.prepared / 'gpt.raw') // SECTOR
     result = {'case': 'sata', 'launches': []}
 
     def run_phase(launch_dir, case_name, phase, lf, image, qcow, scratch, table, before, check_exact):
         started = time.monotonic()
-        vm = Natemu(args.natemu, lf, launch_dir).start()
+        vm = args.natemu(lf, launch_dir).start()
         try: timeout = vm.wait(120) is None
         finally: vm.stop()
         seconds = time.monotonic() - started
@@ -1330,7 +1327,7 @@ def run_sata(args):
 
 def run_cdrom(args):
     """Two AHCI ATAPI CD-ROMs (bus=sata, readonly=true defaulted from media=cdrom) alongside a writable virtio-blk disk."""
-    work = args.out / 'cdrom'; work.mkdir()
+    work = args.out
     launch_dir = work / 'write'; launch_dir.mkdir()
     iso0, sha0 = readonly_iso(work, 'cd0.iso', 'PAYLOAD1.BIN', b'natemu-cd0', 64 << 10)
     iso1, sha1 = readonly_iso(work, 'cd1.iso', 'PAYLOAD2.BIN', b'natemu-cd1', 96 << 10)
@@ -1342,7 +1339,7 @@ def run_cdrom(args):
           .set('serial.output', str(launch_dir / 'serial.log')))
     started = time.monotonic()
     try:
-        vm = Natemu(args.natemu, lf, launch_dir).start()
+        vm = args.natemu(lf, launch_dir).start()
         try: timeout = vm.wait(120) is None
         finally: vm.stop()
         seconds = time.monotonic() - started
@@ -1378,7 +1375,7 @@ def run_case(args, case):
     qcow = case in QCOW2_CASES
     if qcow: need_qemu_img(f'--cases {case}')
     base = QCOW2_CASES.get(case) or case.removesuffix('-control')
-    work = args.out / case; work.mkdir()
+    work = args.out
     volume = None
     if base == 'host-full' and case == base:
         volume = work / 'volume'
@@ -1439,37 +1436,23 @@ def run_case(args, case):
             (work / 'volume.sparseimage').unlink(missing_ok=True)
         for leftover in (work / 'disk.raw', work / 'disk.qcow2', work / 'view.raw', work / 'base.raw', work / 'other.raw', work / 'made.qcow2'): leftover.unlink(missing_ok=True)
     failed = any(l['errors'] for l in result['launches'])
-    # A control passes when the judge rejects it.
-    result['pass'] = failed if case in CONTROLS else not failed and len(result['launches']) == 2
+    result['pass'] = control_caught(case, result['launches']) if case in CONTROLS else not failed and len(result['launches']) == 2
     write_json(work / 'result.json', result)
     return result
 
 
+def control_caught(case, launches):
+    """A control passes only when its write launch was rejected for its own reason and nothing else (CONTROL_ERRORS)."""
+    if [l['phase'] for l in launches] != ['write']: return False
+    named, allowed, errors = CONTROL_ERRORS[case][0], CONTROL_ERRORS[case], launches[0]['errors']
+    return any(e.startswith(named) for e in errors) and all(e.startswith(allowed) for e in errors)
+
+
 def case_row(r):
-    """A result as a per-case row of results.json ({'results': [{name, outcome, diffs, ...}]}); a control passes when its judge rejects it."""
+    """A result as a per-case row of results.json ({'results': [{name, outcome, diffs, ...}]}); a control passes when its
+    judge rejects it for its own reason."""
     errors = [f"{l['phase']}: {e}" for l in r['launches'] for e in l['errors']]
-    return dict(r, name=r['case'], outcome='match' if r['pass'] else 'fail', diffs=[] if r['pass'] else errors or ['no launch passed both phases'])
-
-
-def run(args):
-    args.out = args.out.resolve(); args.out.mkdir(parents=True, exist_ok=True)
-    args.inputs = args.inputs.resolve(strict=True)
-    lf = LaunchFile.load(args.launch)
-    args.natemu, args.runtime, args.fexc = args.natemu.resolve(strict=True), Path(lf.get('engine.runtime')).resolve(strict=True), Path(lf.get('engine.fexc')).resolve(strict=True)
-    args.transport = lf.get('machine.transport.disk') or 'mmio'
-    inputs = prepare(args.out / 'prepared', args.inputs, args.transport, args.kernel_deb if {'readonly', 'sata', 'cdrom'} & set(args.cases) else None)
-    args.prepared, args.e2fsck = args.out / 'prepared', Path(inputs['e2fsck'])
-    write_json(args.out / 'manifest.json', {'cases': args.cases, 'seconds_per_vm': 120, 'source_root': str(ROOT),
-               'artifacts': {str(p): digest(p) for p in (args.natemu, args.runtime, args.fexc, Path(__file__))}, 'inputs': inputs})
-    results = []
-    with VM_LOCK.open('a') as lock:
-        if not os.environ.get('NATEMU_VM_LOCK_HELD'):   # natemu-test holds it for its cases (an exclusive case's lock would block this)
-            fcntl.flock(lock, fcntl.LOCK_SH)    # correctness only: shared with other correctness runs (tools/vmlock.py)
-        for case in args.cases:
-            results.append(run_case(args, case)); tkr.from_entries([case_row(r) for r in results]).write(args.out / 'results.json')
-            print(f"{case}: {'PASS' if results[-1]['pass'] else 'FAIL'}", flush=True)
-    for name in ('gpt.raw', 'mbr.raw', 'hostfull.raw', 'data.raw', 'limit.raw'): (args.prepared / name).unlink()
-    return 0 if all(r['pass'] for r in results) else 1
+    return dict(r, name=r['case'], outcome='match' if r['pass'] else 'fail', diffs=[] if r['pass'] else errors or ['the control was not rejected' if r['case'] in CONTROLS else 'no launch passed both phases'])
 
 
 def self_check():
@@ -1723,23 +1706,3 @@ def self_check():
     pci_self_test()
     for script in (INIT, INIT_PCI): subprocess.run(['sh', '-n'], input=script, text=True, check=True)
     print(f'PASS: {len(CASES)} cases x 2 launches judged; {controls} negative judge controls; readonly/multidisk/sharedintx judges; GPT/limit-oracle/sparse-copy checks; shell syntax. No VM.')
-
-
-def main():
-    if sys.argv[1:] == ['self-check']: self_check(); return 0
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--launch', type=Path, required=True, help="the framework's launch file: engine, machine.ram and vcpus and transport, the [[disk]] disk0")
-    parser.add_argument('--natemu', type=Path, required=True)
-    parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--inputs', type=Path, default=INPUTS, help='a tests/io/run_virtio_block.py prepare directory')
-    parser.add_argument('--kernel-deb', type=Path, default=KERNEL_DEB, help='the pinned Debian kernel package (readonly, sata and cdrom take modules from it)')
-    parser.add_argument('--cases', nargs='+', choices=CASES + CONTROLS + tuple(QCOW2_CASES) + ('multidisk', 'readonly', 'sharedintx', 'sata', 'cdrom'), default=list(CASES + CONTROLS))
-    args = parser.parse_args()
-    if {'multidisk', 'readonly', 'sharedintx'} & set(args.cases) and LaunchFile.load(args.launch).get('machine.transport.disk') != 'mmio': parser.error('multidisk, readonly and sharedintx set their own transports; leave the launch at mmio')
-    if len(set(args.cases)) != len(args.cases): parser.error('duplicate cases')
-    return run(args)
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    raise SystemExit(main())

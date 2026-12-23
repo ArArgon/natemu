@@ -4,7 +4,7 @@ their own page tables under `natemu-host run-program --mapped-at GPA,LEN --mappe
 default and 1. natemu only: the cases are judged against a model of the region written here and against the same program
 on RAM (permissions).
 
-    tests/system/run_mapped.py --fexc FEXC --out DIR [--only CASE,..]
+Driven by mapped.py, one family case per group below.
 
 - `mapped-load-store`: stores and loads of 1, 2, 4, 8, 16 and 32 bytes, an unaligned 16-byte store across two pages of
   the region and a 32-byte one, a store crossing from RAM into the region, unaligned `rep movsb` (from RAM) and
@@ -45,19 +45,14 @@ Task 3, moving and disabling region 0 (the control page's `MOVE`), at 2 and 4 vC
 - `remap_under_load` (4 vCPUs): every vCPU stores its own word at the region's three bases in a loop while vCPU 0 moves
   the region among them 1,000 times; after the last move and a rendezvous the old bases read all-ones from every vCPU,
   each word holds its writer's last store, the host's `SUM` equals the guest's sum, the host published 1,000 times and
-  the vCPUs ran at least 1,000 remaps (vCPU 0 at least one per move).
-
-Writes DIR/mapped.json and results.json; exit status 1 on any failure."""
+  the vCPUs ran at least 1,000 remaps (vCPU 0 at least one per move)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-from testkit import program_harness  # noqa: E402
-import argparse, json, os, pathlib, sys
+import json, pathlib, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
-import ref, run_slice1_vm as vm  # noqa: E402
-import testkit.results as tkr  # noqa: E402
-from run_slice3_vm import driver  # noqa: E402
-from run_k1 import hooks_build  # noqa: E402 (the io-test-hooks host and resident, for install_races_publish)
+import ref, asmcache  # noqa: E402
+asmcache.install(ref)      # clang runs once per distinct text (tests/lib/asmcache.py)
 
 # A CPL 0 program on its own tables (as run_l3.py's pages): 0-4 MiB identity in 2 MiB pages, then 4 KiB pages at WINDOW
 # (slot k at WINDOW + 0x1000 k) onto any guest-physical page; PD entry 3 (linear 0x600000) names a region page as its
@@ -132,12 +127,9 @@ def installs(c):
     return [] if (c.get('mapped_installs') or 0) > 0 else [f"mapped_installs {c.get('mapped_installs')}"]
 
 
-def run(a, name, text, extra, block, hooks=False):
-    w = a.out / name / f'block-{block}'
-    host, runtime = hooks_build(a) if hooks else (a.host, a.runtime)
-    for attempt in range(2):  # one retry on a concurrent hv_vm_create (0xfae94007)
-        rc, out, err = driver(host, runtime, a.fexc, text, w, ([block] if block else []) + list(extra), timeout=300, launch=a.launch)
-        if rc == 0 or 'fae94007' not in str(err): break
+def outcome(rc, out, err):
+    """(the report, []) of one run, or (None, its problem): `rc` the exit status, `err` what it wrote to stderr."""
+    err = err[-1800:] if rc == 'timeout' else err[-2000:]
     if rc != 0:
         return None, [f'driver {rc}: {str(err).strip()[-400:]}']
     out['_stderr'] = err
@@ -638,44 +630,3 @@ CASES = {'mapped-load-store': load_store, 'mapped-permissions': permissions, 'ma
          'mapped-uc': uncached, 'mapped-refusals': refusals, 'mapped-interpreter': interpreter, 'lapic_beats_mapped_region': lapic,
          'overlapping_regions_pick_lowest': overlapping, 'remap_is_visible_after_flag': visible, 'install_races_publish': races,
          'halted_peer_drops_on_wake': halted_peer, 'disable_then_enable': disable_enable, 'remap_under_load': under_load}
-
-
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--host'); ap.add_argument('--runtime')
-    ap.add_argument('--hooks-host', type=pathlib.Path); ap.add_argument('--hooks-runtime', type=pathlib.Path)
-    ap.add_argument('--only', type=lambda s: s.split(','), default=list(CASES))
-    a = ap.parse_args()
-    if not (a.host and a.runtime): a.host, a.runtime = program_harness.release_build()
-    a.out.mkdir(parents=True, exist_ok=True)
-    report, failures = {'cases': []}, []
-    for group in a.only:
-        for name, text, extra, check, *hooks in CASES[group]():
-            for block in BLOCKS:
-                if isinstance(text, dict):  # variants of one program, judged together
-                    outs, problems = {}, []
-                    for target, t in text.items():
-                        outs[target], p = run(a, f'{name}-{target}', t, extra, block)
-                        problems += p
-                    problems = problems or check(outs)
-                    detail = {t: o and {k: o['cpus'][0].get(k) for k in ('stop', 'reason', 'rip', 'fault')} for t, o in outs.items()}
-                else:
-                    o, problems = run(a, name, text, extra, block, bool(hooks))
-                    problems = problems or (check(o, block) if getattr(check, '_takes_block', False) else check(o))
-                    detail = o and {k: o.get('cpus', [o])[0].get(k) for k in ('stop', 'reason', 'rip', 'fault', 'mmio', 'mapped_installs')} | {'mapped': [{k: r[k] for k in ('base', 'accesses', 'sum')} for r in o.get('mapped', [])]}
-                report['cases'].append({'name': f'{name}/block-{block}', 'detail': detail, 'problems': problems})
-                failures += [f'{name} block={block}: {d}' for d in problems]
-                print(f"{name} block={block}: {'ok' if not problems else problems}", flush=True)
-    report['failures'] = failures
-    (a.out / 'mapped.json').write_text(json.dumps(report, indent=1, default=str) + '\n')
-    tkr.from_report(report, failures).write(a.out / 'results.json')
-    print(f'{len(failures)} failures')
-    sys.exit(1 if failures else 0)
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()

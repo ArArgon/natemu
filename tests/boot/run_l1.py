@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """L1 checks: the Linux 64-bit boot-protocol loader (`crates/host/src/boot.rs`, driver `boot-linux`; boot-features plan L1).
 
-    python3 tests/boot/run_l1.py --out DIR --launch LAUNCH [--only check,rejections] [--host HOST] [--kernel BZIMAGE] [--initrd FILE]
+Parts (`only`): check, rejections.
 
 - `check`: the loader's output for the Debian 6.12.107 bzImage (with and without its installer initrd) and for synthetic
   minimal bzImages built here (protocol 2.12, setup_sects 0, relocatable with a 4 MiB alignment above pref_address,
@@ -15,10 +15,12 @@
   cmdline_size, ACPI tables outside the ACPI NVS range).
 
 The launch (family.toml: the machine's default RAM) is the base of each `boot-linux --load-only` run: a case sets the
-image, command line, initrd and RAM size it names. Writes DIR/l1.json; exit status 1 on any failure."""
+image, command line, initrd and RAM size it names. Writes l1.json."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import testkit.results as tkr  # noqa: E402
-import argparse, json, pathlib, struct, subprocess, sys
+from testkit import program_harness  # noqa: E402
+import json, pathlib, struct, sys
+from dataclasses import dataclass
+from testkit.driver import Check, Driver, Group, build
 from testkit.launchfile import LaunchFile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -29,11 +31,6 @@ from models import bootproto as bp  # noqa: E402
 RAW = RAW_ROOT / 'kernel-census-20261028-01/dl'
 MIB = 1 << 20
 CMDLINE = 'mitigations=off nokaslr'
-
-
-def build():
-    subprocess.run(['cargo', '+1.97.0', 'build', '--offline', '--locked', '--release', '-p', 'natemu-host'], cwd=ROOT, check=True)
-    return ROOT / 'target/release/natemu-host'
 
 
 def synthetic(*, version=0x020C, setup_sects=0, reloc=1, align=0x400000, pref=0x1200000, init_size=0x300000, pm=0x2000):
@@ -117,8 +114,8 @@ def load(host, work, name, image, settings=None, rsdp=None):
     lf = LaunchFile.load(LAUNCH).set('boot.kernel.image', str(img))
     for k, v in (settings or {}).items(): lf.set(KEYS[k], str(v) if k == 'initrd' else v)
     launch = lf.save(work / f'{name}.launch.toml')
-    r = subprocess.run([host, '--config', launch, 'unused', 'boot-linux', '--load-only', '--dump', dump,
-                        *(['--rsdp', str(rsdp)] if rsdp is not None else [])], capture_output=True, text=True, timeout=300)
+    r = program_harness.boot_linux(host, 'unused', launch, ['--load-only', '--dump', dump,
+                                                            *(['--rsdp', str(rsdp)] if rsdp is not None else [])], 300)
     if isinstance(image, bytes):
         img.unlink()
     return r.returncode, (json.loads(r.stdout) if r.returncode == 0 else None), r.stderr.strip(), dump
@@ -139,10 +136,13 @@ def judge(out, image, dump, rsdp=None, corrupt=None):
     return bp.check_loaded(mem, n(e['rip']), n(e['gpr'][6]), regs, layout)
 
 
-def check(host, work, kernel, initrd):
-    results = []
-    deb = kernel.read_bytes()
-    cases = [('debian', deb, dict(cmdline=CMDLINE)),
+CONTROLS = [('ZP-SENTINEL', lambda m, o: m.write(int(o['zero_page'], 0) + 0x1EF, b'\xff')),
+            ('IDENT-MAP', lambda m, o: m.write(0x102000 + 8 * (int(o['kernel'], 0) >> 21), bytes(8))),
+            ('CMD-TERM', lambda m, o: m.write(int(o['cmdline'], 0), b'x' * 2048))]
+
+
+def check_cases(deb, initrd):
+    return [('debian', deb, dict(cmdline=CMDLINE)),
              ('debian-initrd', deb, dict(cmdline=CMDLINE, initrd=initrd)),
              ('debian-initrd-3g', deb, dict(cmdline=CMDLINE, initrd=initrd, ram=3 << 30)),
              ('debian-128m', deb, dict(cmdline=CMDLINE, ram=128 * MIB)),
@@ -153,6 +153,12 @@ def check(host, work, kernel, initrd):
              # The image's values in fields boot.rst types "write" (ramdisk_image/size, setup_data, hardware_subarch,
              # heap_end_ptr) must not reach the kernel.
              ('synthetic-stale-write-fields', stale(synthetic()), dict(ram=64 * MIB))]
+
+
+def check(host, work, kernel, initrd):
+    results = []
+    deb = kernel.read_bytes()
+    cases = check_cases(deb, initrd)
     for name, image, extra in cases:
         code, out, err, dump = load(host, work, name, image, extra)
         v = judge(out, image, dump) if out else [f'driver failed: {err}']
@@ -168,10 +174,7 @@ def check(host, work, kernel, initrd):
         results.append(dict(case=name, kernel=out and out['kernel'], initrd=out and out['initrd'],
                             violations=[str(x) for x in v], ok=not v))
         if name == 'debian':
-            controls = [('ZP-SENTINEL', lambda m, o: m.write(int(o['zero_page'], 0) + 0x1EF, b'\xff')),
-                        ('IDENT-MAP', lambda m, o: m.write(0x102000 + 8 * (int(o['kernel'], 0) >> 21), bytes(8))),
-                        ('CMD-TERM', lambda m, o: m.write(int(o['cmdline'], 0), b'x' * 2048))]
-            for rule, corrupt in controls:
+            for rule, corrupt in CONTROLS:
                 got = {x.rule for x in judge(out, image, dump, corrupt=corrupt)}
                 results.append(dict(case=f'control-{rule}', rules=sorted(got), ok=rule in got))
         dump.unlink(missing_ok=True)
@@ -211,6 +214,18 @@ def model_code(image):
         return e.code
 
 
+def loader_cases(kernel, initrd):
+    return [('ram-below-map', kernel, dict(ram=4 * MIB), None, 'BAD_LAYOUT'),
+              ('ram-not-2mib', kernel, dict(ram=0x3000000 + 4096), None, 'BAD_LAYOUT'),
+              ('kernel-window', kernel, dict(ram=64 * MIB), None, 'KERNEL_DOES_NOT_FIT'),
+              ('initrd-room', kernel, dict(ram=96 * MIB, initrd=initrd), None, 'INITRD_DOES_NOT_FIT'),
+              ('cmdline-size', kernel, dict(cmdline='x' * 2048), None, 'CMDLINE_TOO_LONG'),
+              ('tables-outside-nvs', kernel, {}, 0x1000, 'BAD_TABLES'),
+              ('fixed-over-zero-page', synthetic(reloc=0, align=0, pref=0x10000, init_size=0x1000), dict(ram=64 * MIB), None, 'KERNEL_DOES_NOT_FIT'),
+              ('fixed-over-gdt', synthetic(reloc=0, align=0, pref=0x18000, init_size=0x1000), dict(ram=64 * MIB), None, 'KERNEL_DOES_NOT_FIT'),
+              ('pref-overflow', synthetic(pref=2**64 - 0x1000), {}, None, 'KERNEL_DOES_NOT_FIT')]
+
+
 def rejections(host, work, kernel, initrd):
     results = []
     for base_name, base in (('debian', kernel.read_bytes()), ('synthetic', synthetic())):
@@ -221,16 +236,7 @@ def rejections(host, work, kernel, initrd):
             got = err.split('load refused: ')[-1].split(':')[0] if 'load refused: ' in err else None
             results.append(dict(case=f'{base_name}-{name}', model=want, driver=got, ok=code != 0 and want is not None and got == want))
             dump.unlink(missing_ok=True)
-    loader = [('ram-below-map', kernel, dict(ram=4 * MIB), None, 'BAD_LAYOUT'),
-              ('ram-not-2mib', kernel, dict(ram=0x3000000 + 4096), None, 'BAD_LAYOUT'),
-              ('kernel-window', kernel, dict(ram=64 * MIB), None, 'KERNEL_DOES_NOT_FIT'),
-              ('initrd-room', kernel, dict(ram=96 * MIB, initrd=initrd), None, 'INITRD_DOES_NOT_FIT'),
-              ('cmdline-size', kernel, dict(cmdline='x' * 2048), None, 'CMDLINE_TOO_LONG'),
-              ('tables-outside-nvs', kernel, {}, 0x1000, 'BAD_TABLES'),
-              ('fixed-over-zero-page', synthetic(reloc=0, align=0, pref=0x10000, init_size=0x1000), dict(ram=64 * MIB), None, 'KERNEL_DOES_NOT_FIT'),
-              ('fixed-over-gdt', synthetic(reloc=0, align=0, pref=0x18000, init_size=0x1000), dict(ram=64 * MIB), None, 'KERNEL_DOES_NOT_FIT'),
-              ('pref-overflow', synthetic(pref=2**64 - 0x1000), {}, None, 'KERNEL_DOES_NOT_FIT')]
-    for name, image, extra, rsdp, want in loader:
+    for name, image, extra, rsdp, want in loader_cases(kernel, initrd):
         code, _, err, dump = load(host, work, name, image, extra, rsdp)
         got = err.split('load refused: ')[-1].split(':')[0] if 'load refused: ' in err else err[-200:]
         results.append(dict(case=name, want=want, driver=got, ok=code != 0 and got == want))
@@ -238,33 +244,33 @@ def rejections(host, work, kernel, initrd):
     return results
 
 
-def main():
-    a = argparse.ArgumentParser()
-    a.add_argument('--out', required=True, type=pathlib.Path)
-    a.add_argument('--only', default='check,rejections')
-    a.add_argument('--launch', required=True, type=pathlib.Path)
-    a.add_argument('--host', type=pathlib.Path)
-    a.add_argument('--kernel', type=pathlib.Path, default=RAW / 'linux')
-    a.add_argument('--initrd', type=pathlib.Path, default=RAW / 'initrd.gz')
-    o = a.parse_args()
-    global LAUNCH
-    LAUNCH = o.launch
-    host = o.host or build()
-    o.out.mkdir(parents=True, exist_ok=True)
-    report = {}
-    for mode in o.only.split(','):
-        report[mode] = {'check': check, 'rejections': rejections}[mode](host, o.out / mode, o.kernel, o.initrd)
+def names(mode):
+    """The names of the results `check` and `rejections` give."""
+    if mode == 'check':
+        return [c[0] for c in check_cases(b'', None)] + [f'control-{rule}' for rule, _ in CONTROLS]
+    return [f'{base}-{name}' for base in ('debian', 'synthetic') for name, _ in header_mutations()] + [c[0] for c in loader_cases(None, None)]
+
+
+class L1(Driver):
+    @dataclass
+    class Params:
+        only: str = 'check,rejections'
+
+    def groups(self, ctx, case):
+        for mode in case.params.only.split(','):
+            yield Group(mode, checks=tuple(f'{mode}/{n}' for n in names(mode)))
+
+    def run(self, ctx, case, group):
+        global LAUNCH
+        LAUNCH = ctx.launch_file
+        host = build('natemu')[0]
+        mode = group.name
+        report = {mode: {'check': check, 'rejections': rejections}[mode](host, ctx.out / mode, RAW / 'linux', RAW / 'initrd.gz')}
         bad = [r for r in report[mode] if not r['ok']]
         print(f'{mode}: {len(report[mode]) - len(bad)}/{len(report[mode])} pass')
         for r in bad:
             print('  FAIL', json.dumps(r))
-    (o.out / 'l1.json').write_text(json.dumps(report, indent=1))
-    tkr.from_entries([   # per-case rows for the framework
-        {'name': f"{mode}/{r['case']}", 'outcome': 'match' if r['ok'] else 'fail', 'diffs': [] if r['ok'] else [json.dumps(r, default=str)]}
-        for mode, rs in report.items() for r in rs]).write(o.out / 'results.json')
-    sys.exit(1 if any(not r['ok'] for v in report.values() for r in v) else 0)
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+        (ctx.out / 'l1.json').write_text(json.dumps(report, indent=1))
+        for mode, rs in report.items():
+            for r in rs:
+                ctx.check(Check(f"{mode}/{r['case']}", 'match' if r['ok'] else 'fail', [] if r['ok'] else [json.dumps(r, default=str)]))

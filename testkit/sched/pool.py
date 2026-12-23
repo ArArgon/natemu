@@ -77,28 +77,40 @@ class Pool:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.cfg = cfg or default_config(self.dir)
 
+    def _read(self) -> State:
+        """The stored state without the requests of dead owners. The file is replaced whole, so reading needs no lock."""
+        f = self.dir / 'pool.json'
+        try: raw = json.loads(f.read_text())
+        except FileNotFoundError: raw = {}
+        runs, light = raw.get('runs', {}), set(raw.get('light', []))
+        st = State(held=[Grant(_request(g['request'], runs, light), g['start'], g['core_class']) for g in raw.get('held', [])],
+                   waiting=[_request(r, runs, light) for r in raw.get('waiting', [])],
+                   window_open_since=raw.get('window_open_since'), last_window_closed=raw.get('last_window_closed'),
+                   served=raw.get('served', {}), last_grant=raw.get('last_grant', {}))
+        for g in [g for g in st.held if not _alive(g.request.owner_pid)]:
+            self._account(st, g)                # its owner died: the time it held still counts for its run
+        st.held = [g for g in st.held if _alive(g.request.owner_pid)]
+        st.waiting = [r for r in st.waiting if _alive(r.owner_pid)]
+        self._forget(st)
+        return st
+
+    @staticmethod
+    def _forget(st: State) -> None:
+        """A finished run's share is forgotten, after a grace period."""
+        live, now = {run_of(g.request) for g in st.held} | {run_of(r) for r in st.waiting}, time.time()
+        keep = lambda k: k in live or now - st.last_grant.get(k, 0.0) < KEEP_SHARE
+        st.served = {k: v for k, v in st.served.items() if keep(k)}
+        st.last_grant = {k: v for k, v in st.last_grant.items() if keep(k)}
+
     @contextlib.contextmanager
     def _state(self):
+        """The state, locked, to be changed: written back at the end."""
         fd = os.open(self.dir / 'pool.lock', os.O_RDWR | os.O_CREAT, 0o644)
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
-            f = self.dir / 'pool.json'
-            raw = json.loads(f.read_text()) if f.exists() else {}
-            runs, light = raw.get('runs', {}), set(raw.get('light', []))
-            st = State(held=[Grant(_request(g['request'], runs, light), g['start'], g['core_class']) for g in raw.get('held', [])],
-                       waiting=[_request(r, runs, light) for r in raw.get('waiting', [])],
-                       window_open_since=raw.get('window_open_since'), last_window_closed=raw.get('last_window_closed'),
-                       served=raw.get('served', {}), last_grant=raw.get('last_grant', {}))
-            for g in [g for g in st.held if not _alive(g.request.owner_pid)]:
-                self._account(st, g)                # its owner died: the time it held still counts for its run
-            st.held = [g for g in st.held if _alive(g.request.owner_pid)]
-            st.waiting = [r for r in st.waiting if _alive(r.owner_pid)]
+            st = self._read()
             yield st
-            live = {run_of(g.request) for g in st.held} | {run_of(r) for r in st.waiting}
-            now = time.time()                                # a finished run's share is forgotten, after a grace period
-            keep = lambda k: k in live or now - st.last_grant.get(k, 0.0) < KEEP_SHARE
-            st.served = {k: v for k, v in st.served.items() if keep(k)}
-            st.last_grant = {k: v for k, v in st.last_grant.items() if keep(k)}
+            self._forget(st)
             tmp = self.dir / f'pool.json.{os.getpid()}'
             tmp.write_text(json.dumps({'held': [{'request': _stored(g.request), 'start': g.start, 'core_class': g.core_class}
                                                 for g in st.held],
@@ -108,7 +120,7 @@ class Pool:
                                        'window_open_since': st.window_open_since,
                                        'last_window_closed': st.last_window_closed, 'served': st.served,
                                        'last_grant': st.last_grant}))
-            os.replace(tmp, f)
+            os.replace(tmp, self.dir / 'pool.json')
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
 
@@ -150,36 +162,37 @@ class Pool:
             st.waiting = [r for r in st.waiting if r.id != req_id]
 
     def snapshot(self) -> State:
-        with self._state() as st:
-            return st
+        """The state as it is now, only read: it takes no lock and writes nothing."""
+        return self._read()
 
     def unsatisfiable(self, req: Request) -> bool:
         return unsatisfiable(req, self.cfg)
 
-    def waiting_reason(self, req_id: str) -> str:
+    def waiting_reason(self, req_id: str, st: State | None = None) -> str:
+        """Why the request waits, by `st` (one snapshot for many questions) or by the state now."""
         now = time.time()
-        with self._state() as st:
-            me = next((r for r in st.waiting if r.id == req_id), None)
-            if me is None: return 'running' if any(g.request.id == req_id for g in st.held) else 'not queued'
-            if getattr(self, 'last_external', False):
-                return f'window waits for the machine: {external_busy()}'
-            x = next((g for g in st.held if g.core_class == 'X'), None)
-            if x:
-                left = f', ~{max(0, x.start + x.request.expected - now):.0f} s left' if x.request.expected else ''
-                return f'exclusive {x.request.label} from {x.request.worktree or "?"} running{left}'
-            share = shares(st, self.cfg, now)
-            ahead = sorted((r for r in st.waiting if r.exclusive), key=lambda r: order_key(r, share, st.last_grant, self.cfg, now))
-            if me.exclusive:
-                pos = [r.id for r in ahead].index(me.id)
-                return f'exclusive queue: {pos} ahead; machine draining' if pos else 'exclusive queue: next; machine draining'
-            if window_pending(st, self.cfg, now) and ahead:
-                return f'window pending: {len(ahead)} exclusive test(s) ahead ({ahead[0].label} from {ahead[0].worktree or "?"})'
-            used = sum(g.request.cores for g in st.held if g.core_class == 'P')
-            e_used = sum(g.request.cores for g in st.held if g.core_class == 'E')
-            if not me.perf and e_used + me.cores <= self.cfg.e_cores and me.expected is not None and self.cfg.e_slowdown > 1:
-                return (f'waiting for a performance core ({used}/{self.cfg.p_cores} in use): it ends sooner there than '
-                        f'on a free efficiency core, {self.cfg.e_slowdown:g}x as slow')
-            return f'waiting for cores: {used}/{self.cfg.p_cores} performance cores in use'
+        if st is None: st = self.snapshot()
+        me = next((r for r in st.waiting if r.id == req_id), None)
+        if me is None: return 'running' if any(g.request.id == req_id for g in st.held) else 'not queued'
+        if getattr(self, 'last_external', False):
+            return f'window waits for the machine: {external_busy()}'
+        x = next((g for g in st.held if g.core_class == 'X'), None)
+        if x:
+            left = f', ~{max(0, x.start + x.request.expected - now):.0f} s left' if x.request.expected else ''
+            return f'exclusive {x.request.label} from {x.request.worktree or "?"} running{left}'
+        share = shares(st, self.cfg, now)
+        ahead = sorted((r for r in st.waiting if r.exclusive), key=lambda r: order_key(r, share, st.last_grant, self.cfg, now))
+        if me.exclusive:
+            pos = [r.id for r in ahead].index(me.id)
+            return f'exclusive queue: {pos} ahead; machine draining' if pos else 'exclusive queue: next; machine draining'
+        if window_pending(st, self.cfg, now) and ahead:
+            return f'window pending: {len(ahead)} exclusive test(s) ahead ({ahead[0].label} from {ahead[0].worktree or "?"})'
+        used = sum(g.request.cores for g in st.held if g.core_class == 'P')
+        e_used = sum(g.request.cores for g in st.held if g.core_class == 'E')
+        if not me.perf and e_used + me.cores <= self.cfg.e_cores and me.expected is not None and self.cfg.e_slowdown > 1:
+            return (f'waiting for a performance core ({used}/{self.cfg.p_cores} in use): it ends sooner there than '
+                    f'on a free efficiency core, {self.cfg.e_slowdown:g}x as slow')
+        return f'waiting for cores: {used}/{self.cfg.p_cores} performance cores in use'
 
 
 def vm_lock_file() -> pathlib.Path:

@@ -3,8 +3,8 @@
 rules below and against natemu's own run of the same program cut before the instruction (no QEMU run: QEMU user mode cannot
 set CR0/CR4/XCR0 and its fault state lacks the vector registers).
 
-    tests/faults/run_i8_faults.py --fexc FEXC --out DIR [--max-block N] [--only SUBSTR]
-    python3 tests/faults/run_i8_faults.py --self-check        (no VM: the case tags and the judging rule's mutation checks)
+One check per case (the driver I8Faults below, testkit/driver.py). self_check() (no VM: the case tags and the judging rule's
+mutation checks) is run by tests/lib/test_fp_deviations.py.
 
 Each case: a prelude (YMM0..15's upper halves loaded by VINSERTI128 from the data, so they are not zero; then any control
 changes at CPL 0), one VEX instruction, then instructions that must not run. Expected (SDM Vol.2 2.4/2.5/2.8 and each
@@ -29,14 +29,16 @@ in the run cut before the instruction (nothing committed: a crossing store wrote
 `hlt`.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-from testkit import program_harness  # noqa: E402
-import argparse, json, pathlib, subprocess, sys
+import pathlib, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools/reference'))
-import run_slice1_vm as vm1, ref, fp_deviations as dev
-from run_i5a_faults import D, CODE, XMM, GPR0, NONCANON, PRELUDE, AFTER
+import ref, simd_fault_program, fp_deviations as dev
+from dataclasses import dataclass
+import types
+import functools
+from testkit.driver import Check, Driver, Group, build
+from simd_fault_program import D, NONCANON, case, judge_kind, mx_of
 
-YMMH = [f'vinserti128 ymm{i}, ymm{i}, xmmword ptr [{D + 0x600 + 16 * i}], 1' for i in range(16)]
 
 # (name, instruction, bytes accessed, alignment required (0, 16 or 32))
 LOADS = [('vmovaps-y', 'vmovaps ymm1, ymmword ptr [{a}]', 32, 32), ('vmovdqa-y', 'vmovdqa ymm2, ymmword ptr [{a}]', 32, 32),
@@ -65,12 +67,6 @@ STORES = [('vmovaps-y-st', 'vmovaps ymmword ptr [{a}], ymm1', 32, 32), ('vmovdqa
           ('vmovss-st', 'vmovss dword ptr [{a}], xmm5', 4, 0), ('vmovq-st', 'vmovq qword ptr [{a}], xmm8', 8, 0),
           ('vpextrd-st', 'vpextrd dword ptr [{a}], xmm9, 2', 4, 0), ('vmovhps-st', 'vmovhps qword ptr [{a}], xmm7', 8, 0),
           ('vpextrb-st', 'vpextrb byte ptr [{a}], xmm9, 7', 1, 0)]
-
-
-def case(name, insn, setup=(), want=None, regs=None, prelude=(), cpl=3, xcr0=7, ymmh=True, at=None, lines=None, sse=True):
-    pre = (YMMH if ymmh and xcr0 == 7 else []) + list(prelude) + PRELUDE
-    return {'name': name, 'pre': pre, 'lines': lines or [insn], 'setup': list(setup), 'want': want, 'regs': {**GPR0, **(regs or {})},
-            'cpl': cpl, 'xcr0': xcr0, 'insn': insn, 'at': at, 'sse': sse}
 
 
 def cases():
@@ -233,106 +229,6 @@ def cases():
     return out
 
 
-def description(c, code):
-    lines = [f'rip {CODE:#x}', 'rflags 0x202', 'gpr ' + ' '.join(f'{c["regs"].get(r, 0):#x}' for r in ref.REGS), f'code {code.hex()}',
-             f'region {D:#x} 0x2000', f'cpl {c["cpl"]}', f'sse {int(c["sse"])}'] + ([f'xcr0 {c["xcr0"]}'] if c['xcr0'] else [])
-    lines += [f'xmm {i:#x} {lo:#x} {hi:#x}' for i, (lo, hi) in enumerate(XMM)]
-    lines += [f'memory {D:#x} ' + bytes(range(256)).hex() * 32]
-    return '\n'.join(lines + c['setup']) + '\n'
-
-
-def run(a, host, runtime, c, lines, tag):
-    code, labels = ref.assemble('\n'.join(f'{l}\nl{i}:' for i, l in enumerate(lines)), labels=True)
-    offsets = [0] + [labels[f'l{i}'] for i in range(len(lines) - 1)]
-    work = a.out / 'work' / tag; work.mkdir(parents=True, exist_ok=True)
-    (work / 'program.txt').write_text(description(c, code))
-    r = subprocess.run(program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, a.launch) + ([str(a.max_block)] if a.max_block else []) +
-                       vm1.CODE_SHAPE, capture_output=True, text=True)
-    if r.returncode: return None, offsets, r.stderr.strip()[-300:]
-    return json.loads(r.stdout), offsets, None
-
-
-RESET_MXCSR = 0x1f80     # the driver's MXCSR before every program (these cases never set `mxcsr`)
-
-
-def mx_of(c):
-    """The structured expected MXCSR of a case that judges it (`want` = ['mxcsr', value]), else None."""
-    return dev.make_mx(RESET_MXCSR, c['want'][1]) if c['want'] and c['want'][0] == 'mxcsr' else None
-
-
-def judge_kind(a, host, runtime, c):
-    """(problems, kind): kind is ok, deviated (as documented) or fail."""
-    res = judge_state(a, host, runtime, c)
-    return res if isinstance(res, tuple) else (res, 'fail' if res else 'ok')
-
-
-def judge(a, host, runtime, c):
-    """The problems (empty: as expected, or deviated as documented). run_i9_faults, run_i10_faults and run_maskmovq call this."""
-    return judge_kind(a, host, runtime, c)[0]
-
-
-def judge_state(a, host, runtime, c):
-    lines = c['pre'] + c['lines'] + AFTER
-    vm, offsets, err = run(a, host, runtime, c, lines, c['name'])
-    if vm is None: return [f'driver: {err}']
-    fault_line = len(c['pre']) + (c['at'] or 0)
-    rip = CODE + offsets[fault_line]
-    want = c['want']
-    if want is None:
-        return [] if vm1.at_hlt(vm, CODE + offsets[-1]) else [f"did not reach hlt: {vm['stop']} {vm['reason']} {vm['fault']} rip {vm['rip']}"]
-    if want[0] == 'stop':
-        ok = vm['stop'] == 'resident' and vm['reason'].startswith(want[1]) and int(vm['rip'], 0) == rip
-        return [] if ok else [f"stop {vm['stop']} {vm['reason']} rip {vm['rip']}, want {want[1]} at {rip:#x}"]
-    if want[0] == 'ones':
-        n = want[1]
-        got = [int(v, 0) for v in vm['xmm'][2 * n:2 * n + 2]] + ([int(v, 0) for v in vm['ymmh'][2 * n:2 * n + 2]] if 'ymm' in c['insn'] else [])
-        ok = vm1.at_hlt(vm, CODE + offsets[-1]) and all(v == 2**64 - 1 for v in got)
-        return [] if ok else [f"ymm{n} {got} ({vm['stop']} {vm['reason']}), want all ones"]
-    if want[0] == 'reg':
-        n, vals = want[1], want[2]
-        got = ([int(v, 0) for v in vm['xmm'][2 * n:2 * n + 2]] + [int(v, 0) for v in vm['ymmh'][2 * n:2 * n + 2]])[:len(vals)]
-        ok = vm1.at_hlt(vm, CODE + offsets[-1]) and got == vals
-        return [] if ok else [f"ymm{n} {[hex(v) for v in got]} ({vm['stop']} {vm['reason']}), want {[hex(v) for v in vals]}"]
-    if want[0] == 'mem':
-        m = bytes.fromhex(vm['memory'][0]['data'])[want[1] - D:want[1] - D + len(want[2]) // 2].hex()
-        ok = vm1.at_hlt(vm, CODE + offsets[-1]) and m == want[2]
-        return [] if ok else [f"memory {m} ({vm['stop']} {vm['reason']}), want {want[2]}"]
-    if want[0] == 'mxcsr':
-        if not vm1.at_hlt(vm, CODE + offsets[-1]): return [f"did not reach hlt: {vm['stop']} {vm['reason']} {vm['fault']} rip {vm['rip']}"]
-        kind, why = dev.mxcsr_verdict(mx_of(c), vm, int(vm['mxcsr'], 0))
-        return ([why] if why else []), kind
-    if want[0] == 'roundtrip':
-        cut, _, err = run(a, host, runtime, c, c['pre'] + ['hlt'], c['name'] + '-cut')
-        if cut is None: return [f'cut run: {err}']
-        problems = [] if vm1.at_hlt(vm, CODE + offsets[-1]) else [f"did not reach hlt: {vm['stop']} {vm['reason']} {vm['fault']}"]
-        problems += [f'{k} not restored' for k in ('xmm', 'ymmh') if vm[k] != cut[k]]
-        img = bytes.fromhex(vm['memory'][0]['data'])[0x800:0x800 + 832]
-        q = lambda b, o: [int.from_bytes(b[o + 8 * i:o + 8 * i + 8], 'little') for i in range(32)]
-        if c['lines'][0] == 'mov eax, 7' and q(img, 160) != [int(v, 0) for v in cut['xmm']]: problems.append('image XMM area')
-        if q(img, 576) != [int(v, 0) for v in cut['ymmh']]: problems.append('image YMM_Hi128 area')
-        if not any(q(img, 576)): problems.append('YMM_Hi128 all zero: the case tests nothing')
-        return problems
-    if want[0] == 'nocode':
-        # A refused form (fexc's `want[1]`): since the no-stop change #UD at the instruction, a REFUSED decode, not a stop.
-        ok = vm['stop'] == 'guest_fault' and int(vm['fault'][0], 0) == 6 and int(vm['rip'], 0) == rip and vm['stats']['decodes'].get(f'{0x7b:#x}')
-        return [] if ok else [f"stop {vm['stop']} {vm['reason']} {vm['fault']} rip {vm['rip']}, want the REFUSED #UD ({want[1]}) at {rip:#x}"]
-    problems = []
-    got = [int(v, 0) for v in vm['fault']]
-    if vm['stop'] != 'guest_fault' or got[:3] != want or got[3] != rip:
-        problems.append(f"fault {vm['stop']} {vm['reason']} {vm['fault']} rip {vm['rip']}, want {want} at {rip:#x}")
-    # The same program cut before the instruction (a hlt there): every register and the data region must be equal.
-    if c['at'] is None:
-        cut, _, err = run(a, host, runtime, c, c['pre'] + ['hlt'], c['name'] + '-cut')
-        if cut is None: return problems + [f'cut run: {err}']
-        if not vm1.at_hlt(cut, rip): problems.append(f"cut run did not reach its hlt: {cut['stop']} {cut['reason']} {cut['rip']}")
-        for k in ('gpr', 'xmm', 'ymmh', 'mxcsr'):
-            if vm[k] != cut[k]: problems.append(f'{k} changed at the fault')
-        if vm['memory'][0]['data'] != cut['memory'][0]['data']:
-            m, m0 = vm['memory'][0]['data'], cut['memory'][0]['data']
-            problems.append(f'memory written at +{next(i for i in range(len(m)) if m[i] != m0[i]) // 2:#x}')
-    return problems
-
-
 TAGGED = 8       # the cases tagged `masked-sse-de`: 8 of 846 (update with the case list)
 
 
@@ -345,28 +241,26 @@ def self_check():
     print(f'{len(cs)} cases, {len(tagged)} tagged masked-sse-de')
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path); ap.add_argument('--out', type=pathlib.Path)
-    ap.add_argument('--launch', type=pathlib.Path, help='the launch file (the framework renders it from the case\'s family.toml)')
-    ap.add_argument('--self-check', action='store_true')
-    ap.add_argument('--max-block', type=int); ap.add_argument('--no-build', action='store_true'); ap.add_argument('--only')
-    a = ap.parse_args()
-    if a.self_check: return self_check()
-    if not (a.fexc and a.out and a.launch): ap.error('--fexc, --out and --launch are required')
-    host, runtime = (ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else program_harness.release_build()
-    results, counts = [], dev.Counts()
-    for c in cases():
-        if a.only and a.only not in c['name']: continue
+@functools.cache
+def _by_name():
+    cs = cases()
+    simd_fault_program.assemble_cases(cs)
+    return {c['name']: c for c in cs}
+
+
+class I8Faults(Driver):
+    @dataclass
+    class Params:
+        max_block: int = 0                      # instructions per block; 0: no cap
+
+    def groups(self, ctx, case):
+        for name in (c['name'] for c in cases()): yield Group(name)
+
+    def run(self, ctx, case, group):
+        c = _by_name()[group.name]
+        a = types.SimpleNamespace(fexc=ctx.need('fexc'), out=ctx.out, launch=ctx.launch_file, max_block=case.params.max_block)
+        host, runtime = build('natemu')
         problems, kind = judge_kind(a, host, runtime, c)
         m = mx_of(c)
-        counts.add(kind, m and m['tag'])
-        results.append({'name': c['name'], 'insn': c['insn'], 'ok': kind != 'fail', 'outcome': kind, 'tag': m and m['tag'], 'problems': problems})
-        if problems: print('FAIL', c['name'], '; '.join(problems)[:400], flush=True)
-    dev.write_results(a.out / 'results.json', results)
-    print(counts.line())
-    sys.exit(1 if counts.bad else 0)
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+        if kind == 'deviated': ctx.check(Check(group.name, 'excluded', [f"deviated as documented: {m and m['tag']}"]))
+        else: ctx.check(Check(group.name, 'fail' if kind == 'fail' else 'match', [str(p) for p in problems]))

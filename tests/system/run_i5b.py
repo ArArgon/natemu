@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """I5b: FXSAVE/FXRSTOR, XSAVE/XRSTOR and XGETBV/XSETBV (boot-features plan, chunk I5b).
 
-    tests/system/run_i5b.py --fexc FEXC --out DIR [--only NAME] [--no-qemu]
+Driven by i5b.py.
 
 `images`: CPL0 programs (natemu-smp-v1, `system`) run on natemu at block sizes default and 1 against the final state
 written from the program and the SDM's save-area layouts (tests/system/i5b_expected.py; CPUID leaf 0DH as the profile's: EAX = 7,
@@ -21,7 +21,9 @@ reference AMD machine's (`tools/reference/gen_xsave.py`, `ref_native.py`); here 
 
 `faults`: each case is judged by the SDM rules (Vol.2 FXSAVE, FXRSTOR, XSAVE, XSAVEOPT, XSAVEC, XRSTOR, XGETBV, XSETBV; Vol.1 13.7-13.10):
 the exception (vector, error code, RIP of the instruction, CR2), and the state at it equal to natemu's own run of the
-program cut before the instruction (GPRs, XMM, MXCSR, the x87 report, the data region: no partial update). natemu only:
+program cut before the instruction (GPRs, XMM, MXCSR, the x87 report, the data region: no partial update). A case that
+runs without a fault must end at the program's end with the instruction's own effect on that state and no other
+(`i5b_expected.after`: registers, flags, XMM and YMM halves, MXCSR, FCW and TOP, the data region). natemu only:
 the rule decides (pinned QEMU, once a cross-check of the rule, departs from it for #NM under CR0.TS, MXCSR's reserved
 bits and #SS(0)). Choices recorded in `crates/runtime/src/execution/xsave.rs`: misalignment is #GP,
 never #AC; #UD (no CR4.OSXSAVE) before #NM (CR0.TS); FXSAVE/FXRSTOR move XMM/MXCSR whatever CR4.OSFXSR; XINUSE all ones.
@@ -32,18 +34,19 @@ non-canonical address; the last of several FS/GS prefixes applies; FS/GS on an i
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 from testkit import program_harness  # noqa: E402
-import argparse, pathlib, struct, subprocess, sys, time
+import functools, pathlib, struct, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / 'tools'))
-import run_slice3_vm as s3  # noqa: E402  (also puts tools/reference and tools/bench/smp on the path)
-import ref, smp, answers, run_slice1_vm as vm1, qemucache, fp_deviations as dev  # noqa: E402
-qemucache.install(smp)      # (run_slice3_vm did: idempotent)
+sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
+import ref, smp, answers, asmcache, natemu_smp, qemucache, vcpu_checks, fp_deviations as dev  # noqa: E402
+import i5b_expected  # noqa: E402
+from i5b_expected import CODE, D, SIZE, STACK, fxm  # noqa: E402
+asmcache.install(ref)      # clang runs once per distinct text (tests/lib/asmcache.py)
+qemucache.install(smp)     # reference runs of an unchanged image are served from disk (tests/lib/qemucache.py)
 
 # QEMU's Haswell (11.1.2 TCG): leaf 0DH sub-leaves 0 and 2 and leaf 1 ECX equal the profile's; sub-leaf 1 also advertises
 # XSAVEOPT (EAX bit 0), which no comparison here executes or reads: with `-xsaveopt` this QEMU loops in vmexit(-1) right after a
 # MOV to CR4 that sets OSXSAVE (its `-d int` log), so the model keeps it.
 QCPU = 'Haswell,-pcid,-hle,-rtm,-invpcid,+clflushopt,+clwb'   # +clflushopt/+clwb (November 4): the profile's, TCG has both
-CODE, D, SIZE, STACK = 0x110000, 0x200000, 0x4000, 0x3e1800
 A, B, C = D + 0x1000, D + 0x1400, D + 0x1800          # image areas (64-byte aligned), C crosses into D + 0x2000 for some
 CR4_ON = ['mov rax, cr4', 'or rax, 0x40600', 'mov cr4, rax']            # OSFXSR | OSXMMEXCPT | OSXSAVE
 XCR0 = lambda v: ['xor ecx, ecx', f'mov eax, {v}', 'xor edx, edx', 'xsetbv']
@@ -98,6 +101,7 @@ def program(name, lines, d, cpl=0):
 QEMU_MXCSR = [(0x1418, 4, struct.pack('<I', 0x5fa1)), (0x1820, 4, struct.pack('<I', 0x5fa1))]
 
 
+@functools.cache
 def image_cases():
     out = []
     def case(name, lines, d=None, mask=()):
@@ -175,7 +179,8 @@ def image_cases():
 
 
 # Fault cases: (name, lines (the last is the instruction under test), expected (vector, error, cr2) or ('stop', reason) or
-# None (runs), setup (natemu description items), d (data), cpl3 (switch to CPL 3 before the instruction)).
+# None (runs: judged by i5b_expected.after), setup (natemu description items), d (data), cpl3 (switch to CPL 3 before the
+# instruction)). `does` (segment cases that run): the instruction as i5b_expected.After reads it, its operand's address plain.
 PF = lambda cr2, write, present=False, user=False: (14, (1 if present else 0) | (2 if write else 0) | (4 if user else 0), cr2)
 GP, NM, UD, SS = (13, 0, 0), (7, 0, 0), (6, 0, 0), (12, 0, 0)
 NONCANON = 0x0000_8000_0000_0000
@@ -186,6 +191,7 @@ NONCANON = 0x0000_8000_0000_0000
 # An FS/GS prefix before a null one still applies (the AMD machine: probe2-output.txt lines 49-54, 59-60).
 
 
+@functools.cache
 def fault_cases():
     out = []
     def case(name, lines, want, setup=(), d=None, cpl3=False, prefix=None):
@@ -348,6 +354,9 @@ SEGMENT_BASES = [('ds', 'rbp', SS), ('es', 'rbp', SS), ('cs', 'rbp', SS), ('ds',
                  ('none', 'rbp', SS), ('none', 'rsp + rbx', SS), ('none', 'rbx', GP)]      # the defaults, as controls
 
 
+AT = 'rdi + 0x1000'                                   # where every canonical segment case's operand lies (D + 0x1000)
+
+
 def operand(line, s, b): return line.replace('{s}:', '' if s == 'none' else '{s}:').format(s=s, b=b)
 
 
@@ -366,18 +375,18 @@ def segment_cases():
                 lines = ['mov eax, 7', 'xor edx, edx', 'mov ecx, 0x1f80', 'mov dword ptr [rdi + 0x1000], ecx'] + setup(b, target) + \
                         (['mov edx, 0x45'] if name == 'btr' else []) + [operand(line, s, b)]
                 out.append({'name': f'segment-{s}-{b.replace(" + ", "-")}-{name}-{tname}', 'lines': lines, 'want': want, 'setup': [], 'd': data(),
-                            'cpl3': False, 'prefix': prelude()})
+                            'cpl3': False, 'prefix': prelude(), 'does': operand(line, 'none', AT)})
         # BT* under alignment checking (CPL 3, the host's BT_ALIGNED cut): #AC when misaligned and canonical, the class's
         # exception when not canonical, the stepped instruction when aligned.
         if b == 'rsp + rbx': continue
         for tname, target, want in (('aligned', D + 0x1000, None), ('misaligned', D + 0x1004, (17, 0, 0)), ('noncanonical', NONCANON, nc)):
             out.append({'name': f'segment-{s}-{b.replace(" + ", "-")}-ac-bts-{tname}', 'lines': setup(b, target) + [operand('bts qword ptr {s}:[{b}], 5', s, b)],
-                        'want': want, 'setup': [], 'd': data(), 'cpl3': 'ac', 'prefix': prelude()})
+                        'want': want, 'setup': [], 'd': data(), 'cpl3': 'ac', 'prefix': prelude(), 'does': f'bts qword ptr [{AT}], 5'})
     # Linux 6.12's `ds btr %rdx, 0x540(%rbp)` (its SMP alternatives' DS in place of LOCK on one CPU), as the kernel has it.
     for tname, rbp, want in (('canonical', D + 0x1000 - 0x540, None), ('noncanonical', NONCANON - 0x540, SS)):
         out.append({'name': f'segment-linux-ds-btr-{tname}', 'lines': [f'mov rbp, {rbp % 2 ** 64:#x}', 'mov edx, 0x45',
                     '.byte 0x3e, 0x48, 0x0f, 0xb3, 0x95, 0x40, 0x05, 0x00, 0x00'], 'want': want, 'setup': [], 'd': data(), 'cpl3': False,
-                    'prefix': prelude()})
+                    'prefix': prelude(), 'does': f'btr qword ptr [{AT}], rdx'})
     # Forms refused before series47-seg, each canonical (runs) and not: two null prefixes, SS on moffs/XLAT/string sources,
     # PUSH/POP m with DS on RBP, several FS/GS prefixes (the bases make only the applied one's address canonical), an FS/GS
     # prefix after or before a null one, FS/GS on forms with no overridable operand (STOS/SCAS's ES:RDI, a register form).
@@ -391,38 +400,39 @@ def segment_cases():
     mxcsr = ['mov ecx, 0x1f80', 'mov dword ptr [rdi + 0x1000], ecx']
     pair = lambda nc: (('canonical', D + 0x1000, None), ('noncanonical', NONCANON, nc))
     reg = (('canonical', 0, None),)
-    extra = [   # (name, register set to each variant's value, lines before, instruction, variants (name, value, want), FS.base)
-        ('ss-ds-rbx-load', 'rbx', [], B(0x36, 0x3e, 0x48, 0x8b, 0x03), pair(GP), 0),
-        ('ds-ss-rbp-load', 'rbp', [], B(0x3e, 0x36, 0x48, 0x8b, 0x45, 0x00), pair(SS), 0),
-        ('ds-ss-rbp-fxsave', 'rbp', [], B(0x3e, 0x36, 0x0f, 0xae, 0x45, 0x00), pair(SS), 0),
-        ('ss-xlat', 'rbx', ['mov eax, 3'], B(0x36, 0xd7), pair(GP), 0),
-        ('ss-lods', 'rsi', [], B(0x36, 0x48, 0xad), pair(GP), 0),
-        ('ss-movs', 'rsi', ['lea rdi, [rdi + 0x1800]'], B(0x36, 0x48, 0xa5), pair(GP), 0),
-        ('ss-cmps', 'rsi', ['lea rdi, [rdi + 0x1800]'], B(0x36, 0x48, 0xa7), pair(GP), 0),
-        ('ds-rbp-push', 'rbp', [], B(0x3e, 0xff, 0x75, 0x00), pair(SS), 0),
-        ('ds-rbp-pop', 'rbp', ['push rcx'], B(0x3e, 0x8f, 0x45, 0x00), pair(SS), 0),
+    load, mxcsr_in = f'mov rax, qword ptr [{AT}]', f'ldmxcsr dword ptr [{AT}]'
+    extra = [   # (name, register set to each variant's value, lines before, instruction, variants (name, value, want), FS.base, does)
+        ('ss-ds-rbx-load', 'rbx', [], B(0x36, 0x3e, 0x48, 0x8b, 0x03), pair(GP), 0, load),
+        ('ds-ss-rbp-load', 'rbp', [], B(0x3e, 0x36, 0x48, 0x8b, 0x45, 0x00), pair(SS), 0, load),
+        ('ds-ss-rbp-fxsave', 'rbp', [], B(0x3e, 0x36, 0x0f, 0xae, 0x45, 0x00), pair(SS), 0, f'fxsave [{AT}]'),
+        ('ss-xlat', 'rbx', ['mov eax, 3'], B(0x36, 0xd7), pair(GP), 0, f'xlat [{AT}]'),
+        ('ss-lods', 'rsi', [], B(0x36, 0x48, 0xad), pair(GP), 0, f'lodsq [{AT}]'),
+        ('ss-movs', 'rsi', ['lea rdi, [rdi + 0x1800]'], B(0x36, 0x48, 0xa5), pair(GP), 0, f'movsq [{AT}]'),
+        ('ss-cmps', 'rsi', ['lea rdi, [rdi + 0x1800]'], B(0x36, 0x48, 0xa7), pair(GP), 0, f'cmpsq [{AT}]'),
+        ('ds-rbp-push', 'rbp', [], B(0x3e, 0xff, 0x75, 0x00), pair(SS), 0, f'push qword ptr [{AT}]'),
+        ('ds-rbp-pop', 'rbp', ['push rcx'], B(0x3e, 0x8f, 0x45, 0x00), pair(SS), 0, f'pop qword ptr [{AT}]'),
         # Several FS/GS prefixes, and one with a null prefix: RBX reaches D + 0x1000 only through the base that must apply (the
         # other takes it past the canonical top, or to an unmapped page).
-        ('fs-gs-last', None, via['gs'], B(0x64, 0x65, 0x48, 0x8b, 0x03), reg, FSB),
-        ('gs-fs-last', None, via['fs'], B(0x65, 0x64, 0x48, 0x8b, 0x03), reg, FSB),
-        ('fs-gs-fs-last', None, via['fs'], B(0x64, 0x65, 0x64, 0x48, 0x8b, 0x03), reg, FSB),
-        ('gs-fs-gs-last', None, via['gs'], B(0x65, 0x64, 0x65, 0x48, 0x8b, 0x03), reg, FSB),
-        ('ds-fs-last', None, via['fs'], B(0x3e, 0x64, 0x48, 0x8b, 0x03), reg, FSB),
-        ('fs-ds-last', None, via['fs'], B(0x64, 0x3e, 0x48, 0x8b, 0x03), reg, FSB),
-        ('gs-ss-last', None, via['gs'], B(0x65, 0x36, 0x48, 0x8b, 0x03), reg, FSB),
-        ('fs-gs-ldmxcsr', None, via['gs'], B(0x64, 0x65, 0x0f, 0xae, 0x13), reg, FSB),
-        ('gs-fs-ldmxcsr', None, via['fs'], B(0x65, 0x64, 0x0f, 0xae, 0x13), reg, FSB),
+        ('fs-gs-last', None, via['gs'], B(0x64, 0x65, 0x48, 0x8b, 0x03), reg, FSB, load),
+        ('gs-fs-last', None, via['fs'], B(0x65, 0x64, 0x48, 0x8b, 0x03), reg, FSB, load),
+        ('fs-gs-fs-last', None, via['fs'], B(0x64, 0x65, 0x64, 0x48, 0x8b, 0x03), reg, FSB, load),
+        ('gs-fs-gs-last', None, via['gs'], B(0x65, 0x64, 0x65, 0x48, 0x8b, 0x03), reg, FSB, load),
+        ('ds-fs-last', None, via['fs'], B(0x3e, 0x64, 0x48, 0x8b, 0x03), reg, FSB, load),
+        ('fs-ds-last', None, via['fs'], B(0x64, 0x3e, 0x48, 0x8b, 0x03), reg, FSB, load),
+        ('gs-ss-last', None, via['gs'], B(0x65, 0x36, 0x48, 0x8b, 0x03), reg, FSB, load),
+        ('fs-gs-ldmxcsr', None, via['gs'], B(0x64, 0x65, 0x0f, 0xae, 0x13), reg, FSB, mxcsr_in),
+        ('gs-fs-ldmxcsr', None, via['fs'], B(0x65, 0x64, 0x0f, 0xae, 0x13), reg, FSB, mxcsr_in),
         # FS on forms with no overridable operand: ignored (FS.base would take NONCANON to D + 0x1000).
-        ('fs-stos', 'rdi', [], B(0x64, 0x48, 0xab), pair(GP), top),
-        ('fs-scas', 'rdi', [], B(0x64, 0x48, 0xaf), pair(GP), top),
-        ('fs-gs-reg', None, [], B(0x64, 0x65, 0x48, 0x01, 0xc8), reg, top),
-        ('fs-push-reg', None, [], B(0x64, 0x50), reg, top),
-        ('fs-pop-reg', None, ['push rcx'], B(0x64, 0x59), reg, top)]
-    for name, r, before, insn, variants, fsbase in extra:
+        ('fs-stos', 'rdi', [], B(0x64, 0x48, 0xab), pair(GP), top, f'stosq [{AT}]'),
+        ('fs-scas', 'rdi', [], B(0x64, 0x48, 0xaf), pair(GP), top, f'scasq [{AT}]'),
+        ('fs-gs-reg', None, [], B(0x64, 0x65, 0x48, 0x01, 0xc8), reg, top, 'add rax, rcx'),
+        ('fs-push-reg', None, [], B(0x64, 0x50), reg, top, 'push rax'),
+        ('fs-pop-reg', None, ['push rcx'], B(0x64, 0x59), reg, top, 'pop rcx')]
+    for name, r, before, insn, variants, fsbase, does in extra:
         for tname, target, want in variants:
             lines = fs(fsbase) + mxcsr + before + ([f'mov {r}, {target:#x}'] if r else []) + [insn]
             out.append({'name': f'segment-{name}-{tname}', 'lines': lines, 'want': want, 'setup': [], 'd': data(), 'cpl3': False,
-                        'prefix': prelude()})
+                        'prefix': prelude(), 'does': does})
     return out
 
 
@@ -435,23 +445,8 @@ def description(prog, setup=(), switch=None, rflags=0):
 
 
 def natemu(a, host, runtime, text, work, limit=None):
-    for attempt in range(2):     # concurrent hv_vm_create (another agent's VMs) fails once with 0xfae94007
-        rc, out, err = s3.driver(host, runtime, a.fexc, text, work, [limit] if limit else [], launch=a.launch)
-        if rc == 0 or 'fae94007' not in err: break
-        time.sleep(2)
-    return rc, out, err
-
-
-def qemu(prog, stub, work, timeout=60):
-    """QEMU's final state of `prog` (None: it did not finish or failed); an unchanged image is served from tests/lib/qemucache.py."""
-    rc, err, dump, _ = smp.run_image(prog, smp.build_image(prog, stub), work, 'multi', timeout=timeout, cpu=QCPU)
-    return smp.parse_dump(prog, dump) if rc == 1 else None
-
-
-def fxm(off, x87=True):
-    """The bytes of a legacy region at `off` QEMU and natemu legitimately differ in: FOP, FIP, FCS, FDP, FDS (QEMU tracks
-    them; natemu stores 0, I6 deviation 8) and each ST slot's reserved bytes 10..15 (QEMU leaves them, natemu writes 0)."""
-    return [(off + 6, 18)] + [(off + 32 + 16 * k + 10, 6) for k in range(8)] if x87 else []
+    """(exit status, report, stderr) of one run, from the driver (i5b.py); `work` names it."""
+    return a.natemu(text, work, limit)
 
 
 def envm(off): return [(off + 12, 16)]          # FNSTENV's FIP, FCS, FOP, FDP, FDS (28-byte image)
@@ -465,10 +460,9 @@ def masked(state, mask, keep):
 
 
 def run_images(a, host, runtime, stub, results):
-    import i5b_expected
     bad = 0
     for prog, mask in image_cases():
-        if a.only and a.only not in prog['name']: continue
+        if a.only and a.only != prog['name']: continue
         diffs, kinds = [], set()
         want = i5b_expected.expected(prog, mask)      # written from the program and the SDM's layouts (equal to QEMU's answers)
         # A documented deviation of fast mode without AFP that changes the expected state, derived from the model
@@ -484,8 +478,8 @@ def run_images(a, host, runtime, stub, results):
             end = CODE + len(prog['bodies'][0]['code']) // 2
             if cpu['stop'] != 'reached' or smp.num(cpu['rip']) != end:
                 diffs.append(f"stopped {cpu['stop']} {cpu['reason']} {cpu.get('fault')} at {cpu['rip']}"); continue
-            checks = s3.per_vcpu_checks(cpu)
-            got = s3.vm_state(prog, out)
+            checks = vcpu_checks.per_vcpu_checks(cpu)
+            got = natemu_smp.vm_state(prog, out)
             # The masked ranges are left out of the comparison (zero in both states); QEMU's run ends without a fault.
             zero = bytes(max((off + n for off, n, *_ in mask), default=0))
             view = lambda w: (lambda w: {**w, 'cpus': [{**w['cpus'][0], 'fault': None}]})(masked(w, mask, zero))
@@ -506,8 +500,8 @@ def run_images(a, host, runtime, stub, results):
 
 def run_faults(a, host, runtime, results):
     bad = 0
-    for c in fault_cases():
-        if a.only and a.only not in c['name']: continue
+    for c in getattr(a, 'cases', None) or fault_cases():
+        if a.only and a.only != c['name']: continue
         problems = []
         ac = c['cpl3'] == 'ac'
         pre = list(c['prefix']) + (['mov rax, cr0', 'bts rax, 18', 'mov cr0, rax'] if ac else []) + (['nop'] if c['cpl3'] else [])
@@ -528,44 +522,26 @@ def run_faults(a, host, runtime, results):
                 problems.append(f"prefix stopped {cpu0['stop']} {cpu0['reason']} {cpu0.get('fault')} at {cpu0['rip']}"); continue
             want = c['want']
             if want is None:
-                if cpu['stop'] != 'reached': problems.append(f"stopped {cpu['stop']} {cpu['reason']} {cpu.get('fault')} at {cpu['rip']}")
+                end = CODE + len(prog['bodies'][0]['code']) // 2
+                if cpu['stop'] != 'reached' or smp.num(cpu['rip']) != end:
+                    problems.append(f"stopped {cpu['stop']} {cpu['reason']} {cpu.get('fault')} at {cpu['rip']}, want the end {end:#x}")
+                    continue
+                m, m0 = (natemu_smp.vm_state(p, o)['memory'][0]['data'] for p, o in ((prog, out), (pre_prog, out0)))
+                problems += [f'max-block {limit}: {x}' for x in i5b_expected.after_problems(c, cpu0, m0, cpu, m)]
                 continue
             if want[0] == 'stop':
                 ok = cpu['stop'] == 'resident' and cpu['reason'].startswith(want[1]) and smp.num(cpu['rip']) == at
                 if not ok: problems.append(f"stop {cpu['stop']} {cpu['reason']} at {cpu['rip']}, want {want[1]} at {at:#x}")
             else:
-                got = s3.vm_fault(cpu)
+                got = natemu_smp.vm_fault(cpu)
                 exp = (want[0], want[1], at, want[2] if want[0] == 14 else 0)
                 if got != exp: problems.append(f"fault {got} ({cpu['stop']} {cpu['reason']}), want {exp}")
             for k in ('gpr', 'xmm', 'mxcsr', 'x87'):
                 if cpu.get(k) != cpu0.get(k): problems.append(f'{k} changed at the fault: {cpu.get(k)} != {cpu0.get(k)}')
-            m, m0 = (s3.vm_state(p, o)['memory'][0]['data'] for p, o in ((prog, out), (pre_prog, out0)))
+            m, m0 = (natemu_smp.vm_state(p, o)['memory'][0]['data'] for p, o in ((prog, out), (pre_prog, out0)))
             if m != m0:
                 j = next(k for k in range(len(m)) if m[k] != m0[k]); problems.append(f'memory written at +{j:#x}')
         bad += bool(problems)
         results.append({'group': 'faults', 'name': c['name'], 'ok': not problems, 'problems': problems})
         print(f"{c['name']}: {'ok' if not problems else 'FAIL'}", *problems[:6], sep='\n  ', flush=True)
     return bad
-
-
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True); ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--only'); ap.add_argument('--no-qemu', action='store_true'); ap.add_argument('--no-build', action='store_true')
-    ap.add_argument('--group', choices=('images', 'faults'))
-    a = ap.parse_args()
-    host, runtime = (ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else program_harness.release_build()
-    results = []
-    bad = (run_images(a, host, runtime, smp.build_stub(a.out / 'qemu-build'), results) if a.group != 'faults' else 0) + \
-          (run_faults(a, host, runtime, results) if a.group != 'images' else 0)
-    dev.write_results(a.out / 'results.json', results)      # (a deviated case: `excluded`, its class named)
-    tags = [r['tag'] for r in results if r.get('outcome') == 'deviated']
-    print(f'{len(results)} cases, {len(results) - bad - len(tags)} as expected, {bad} not' +
-          (f", {len(tags)} deviated as documented ({', '.join(sorted(set(tags)))})" if tags else ''))
-    sys.exit(1 if bad else 0)
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()

@@ -19,11 +19,7 @@ and NATEMU_X86_HOST=user@host runs each part there instead of under natemu (nati
                                 except an entry whose reason starts with a deviation accurate mode keeps
                                 (`x87-band-ue-flag: ...`: tests/lib/fp_deviations.py MODES has accurate for it).
                                 A FEAT the host does not report at all fails part-0 (a misspelt name), unapplied
-    flaky = { test = "why" }    timing-sensitive tests: a failure reruns the part once
-    verdict_flaky = true        the verdict may itself return `flaky` (a test whose only failures are known
-                                timing-sensitive cases, as CPython's TimerfdTests): the part is rerun once, as for a
-                                `flaky` entry; the rerun's verdict counts if it passes, a second `flaky` stays flaky and
-                                any other failure fails
+    flaky = { test = "why" }    timing-sensitive tests: a failure reruns the part once (below)
     matrix = { "machine.vcpus" = [4] }   a part claims as many cores as its variant's vCPUs, at most needs.cores
     reference_boot = "kvm"      seeding a `reference = "x86"` suite boots each part on the x86 machine under KVM, with
                                 the kernel and command line of a natemu boot (native_vm()), instead of a chroot on the
@@ -44,8 +40,8 @@ and NATEMU_X86_HOST=user@host runs each part there instead of under natemu (nati
                                 verdict for a module it skipped whole); None leaves it missing
     part_args = "k=v,..."       optional: appended to each part's word on the kernel command line (`part=WORD,ARGS`),
                                 options of the campaign's runner (stress: scale=, timeout=); the list and the CT-END
-                                check still name the part by its WORD. The environment variable TESTKIT_PART_ARGS,
-                                when set, replaces it for the run: `SUITE:ARGS` entries, `;`-separated, for their suite
+                                check still name the part by its WORD. `run --set param.part_args=...`
+                                replaces it for the run: `SUITE:ARGS` entries, `;`-separated, for their suite
                                 (`stress:scale=1,timeout=240`, a full-size run on request), a bare `ARGS` for every
                                 suite no entry names; an empty ARGS means none (part_args() below)
     perf_parts = ["part-1"]     parts that run on performance cores only (`needs` with perf, case_needs()): a part whose
@@ -60,8 +56,9 @@ folder, instead of the stock Debian kernel) and words added to its command line 
 Per listed test, one sub-result: its verdict, then adjusted (testkit/report.py's categories):
   - listed but not in the output (crashed or hung mid-part): `missing`, a failure;
   - in `expected` and failed: `expected-fail`; in `expected` and passed: `unexpected-pass`, a failure;
-  - in `flaky` and failed (or missing): the part is booted once more and the rerun's verdict counts if it passes,
-    else `flaky`;
+  - in `flaky` and failed, in a boot that reached CT-END: the part is booted once more. A pass there makes the test `flaky`
+    (shown first in the summary, not a failure of the run; both boots' output is kept), anything else a failure, as in
+    every harness (testkit/flaky.py). A missing test gets no rerun, and a rerun boot without CT-END fails the part;
   - unsupported and unverified are reported as such, never as passes.
 A result the list does not name for this part is judged too and fails (the list is wrong). An `expected` or `flaky`
 entry naming no test of the image is a `stale-entry` failure, reported once, on part-0. A part whose boot never printed
@@ -82,14 +79,14 @@ import subprocess
 import time
 import uuid
 
-from testkit import artifacts, family, host, resources
+from testkit import artifacts, family, host, launchfile, resources, settings as settingsmod
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
 from testkit.harness import CaseResult, Requirement, SubResult
+from testkit import results  # noqa: E402
 
 AFTER_END = 30.0            # seconds the guest gets to power off after CT-END (boot.py's), then it is stopped
 POLL = 0.5
-PART_ARGS_ENV = 'TESTKIT_PART_ARGS'     # replaces suites' part_args at launch: SUITE:ARGS;... (part_args())
 TAIL = 40                   # serial lines shown for a part that did not reach CT-END
 
 
@@ -133,16 +130,18 @@ def launch(image: pathlib.Path, suite: str, part: str, vcpus: int, serial: pathl
 
 
 def boot(image: pathlib.Path, suite: str, part: str, vcpus: int, work: pathlib.Path, cap: float,
-         kernel: pathlib.Path | None = None, args: tuple = (), settings: dict | None = None) -> BootResult:
+         kernel: pathlib.Path | None = None, args: tuple = (), settings: dict | None = None, case=None) -> BootResult:
     """One boot of `image` under natemu (launch(): the netboot 6.12.107 kernel unless `kernel`, `args` added to the
     command line from the image's <suite>-boot.txt), with the serial console, the launch file and natemu's output in
     `work`, a folder no other boot uses. The image is only read. Ends AFTER_END seconds after CT-END, when natemu exits,
-    or at `cap` seconds."""
+    or at `cap` seconds. `case` makes the launch table a case's settings (testkit.settings.Case), as run_part()'s."""
     kernel = kernel or resources.fetch('debian-netboot-linux')
     work.mkdir(parents=True, exist_ok=True)
     serial = work / 'serial.txt'
     serial.unlink(missing_ok=True)
-    vm = Natemu(artifacts.natemu().stub, launch(image, suite, part, vcpus, serial, kernel, args, settings), work)
+    lf = launch(image, suite, part, vcpus, serial, kernel, args, settings)
+    if case: lf.of_case(case(lf.table))
+    vm = Natemu(artifacts.natemu().stub, lf, work)
     t0 = time.monotonic()
     end_at, how = None, None
     _on_term()                      # before the VM starts: a SIGTERM right after it starts still stops it
@@ -159,6 +158,7 @@ def boot(image: pathlib.Path, suite: str, part: str, vcpus: int, work: pathlib.P
             time.sleep(POLL)
     finally:
         _stop(p); _LIVE.discard(p); _record_group(p, '')     # stopped: its pid may be reused
+        if vm.record: vm.case.confirm(vm.record, vm.stderr())
     took = time.monotonic() - t0
     text = _read(serial)
     note = f'{how or f"natemu exited with status {p.returncode}"} after {took:.0f} s'
@@ -403,7 +403,7 @@ def read_boot(img: pathlib.Path, suite: str) -> dict[str, dict]:
 
 # --- verdicts ---
 
-RANK = {'passed': 0, 'unsupported': 1, 'unverified': 2, 'flaky': 3, 'failed': 4, 'changed': 4}
+RANK = {'passed': 0, 'unsupported': 1, 'unverified': 2, 'failed': 3, 'changed': 3}
 
 
 @functools.lru_cache(maxsize=None)
@@ -451,7 +451,7 @@ def unreported(br: BootResult, fill, tests, got: dict) -> dict[str, tuple[str, s
 def adjust(name: str, verdict: str, msg: str, expected: dict) -> SubResult:
     if verdict == 'missing': return SubResult(name, 'failed', msg, category='missing')
     if verdict == 'changed': return SubResult(name, 'failed', msg, category='changed')     # expected or not
-    if verdict == 'flaky': return SubResult(name, 'skipped', msg, category='flaky')
+    if verdict == 'flaky': return SubResult(name, 'passed', msg, category='flaky', record={'attempts': 2})
     if name in expected:
         why = expected[name]
         if verdict == 'failed':
@@ -466,7 +466,7 @@ def adjust(name: str, verdict: str, msg: str, expected: dict) -> SubResult:
 
 
 def part_args(suite: str, declared: str, env: str | None) -> str:
-    """The options added to a part's word: the suite's `part_args`, or what TESTKIT_PART_ARGS (`env`) gives it.
+    """The options added to a part's word: the suite's `part_args`, or what `--set param.part_args=` (`env`) gives it.
     `env` is `;`-separated entries: `SUITE:ARGS` for that suite only, or a bare `ARGS` for every suite no entry names
     (an empty ARGS: none, the runner's defaults). An entry is a suite's when the text before its first `:` is a plain
     name (no `=` or `,`), so a value holding a colon stays bare. A suite named twice, or two bare entries, is an error."""
@@ -476,10 +476,10 @@ def part_args(suite: str, declared: str, env: str | None) -> str:
         name, sep, rest = entry.partition(':')
         if sep and name.strip() and not re.search(r'[=,\s]', name.strip()):
             name = name.strip()
-            if name in named: raise ValueError(f'{PART_ARGS_ENV}={env!r} names suite {name} twice')
+            if name in named: raise ValueError(f'param.part_args={env!r} names suite {name} twice')
             named[name] = rest.strip()
         else:
-            if bare is not None: raise ValueError(f'{PART_ARGS_ENV}={env!r} has two entries for every suite')
+            if bare is not None: raise ValueError(f'param.part_args={env!r} has two entries for every suite')
             bare = entry.strip()
     got = named.get(suite, bare)
     return (declared if got is None else got).strip(',')
@@ -500,7 +500,7 @@ class Campaign:
 
     def case_timeout(self, fam, suite, case):
         """Room for every boot a part may take (a flaky rerun is a second one)."""
-        boots = 2 if suite.extra.get('flaky') or suite.extra.get('verdict_flaky') else 1
+        boots = 2 if suite.extra.get('flaky') else 1
         return boots * (float(suite.extra.get('cap', 3600)) + AFTER_END + 30) + 120
 
     def case_needs(self, fam, suite, case, variant=None):
@@ -528,29 +528,55 @@ class Campaign:
         out = {}
         for it in batch:
             try:
-                out[it.nodeid] = self.run_part(it.fam, it.suite, it.case, it.variant, rundir, it.place)
+                out[it.nodeid] = self.run_part(it.fam, it.suite, it.case, it.variant, rundir, it.place, it.nodeid)
             except Exception as e:          # a bad list or verdict module fails this part, not the batch
                 out[it.nodeid] = CaseResult('failed', f'{type(e).__name__}: {e}')
         return out
 
-    def run_part(self, fam, suite, case, variant, rundir: pathlib.Path, place=None) -> CaseResult:
-        """One part. Its boot's settings come from the variant (engine.fp), the placement (a hidden feature) and the
-        suite (check_reuse), never from this process's environment."""
+    @staticmethod
+    def settings(suite, variant, place) -> tuple[dict, dict]:
+        """A part's settings beside its boot (natemu's dotted keys), and the layer of each (testkit.settings): the
+        placement (a hidden feature), the variant (engine.fp) and the suite (check_reuse)."""
+        s = place.natemu_settings() if place else {}
+        owner = dict.fromkeys(s, 'placement')
+        if fp := variant.get('engine.fp'): s['engine.fp'] = fp; owner['engine.fp'] = 'variant'
+        if suite.extra.get('check_reuse'):
+            s['debug.translation.check_reuse'] = True; owner['debug.translation.check_reuse'] = settingsmod.SUITE
+        if variant.get('machine.vcpus'): owner['machine.vcpus'] = 'variant'
+        return s, owner
+
+    @staticmethod
+    def asked_part_args() -> str | None:
+        v = settingsmod.params({'part_args': None})['part_args']
+        return None if v is None else str(v)
+
+    def launch_error(self, fam, suite, case, variant, place):
+        s, owner = self.settings(suite, variant, place)
+        try:
+            part_args(suite.name, '', self.asked_part_args())
+        except ValueError as e: return str(e)
+        table = launchfile._nest({'machine.vcpus': int(variant.get('machine.vcpus', 4)), **s})
+        return settingsmod.error(settingsmod.Case.of(table, owner))
+
+    def run_part(self, fam, suite, case, variant, rundir: pathlib.Path, place=None, nodeid: str = '') -> CaseResult:
+        """One part. Its boot's settings: settings(), then the run's `--set`; never this process's
+        environment."""
         ex = suite.extra
         k = int(case.removeprefix('part-'))
         cap = float(ex.get('cap', 3600))
         vcpus = int(variant.get('machine.vcpus', 4))
         expected, flaky = dict(ex.get('expected', {})), dict(ex.get('flaky', {}))
         without = {f: dict(d) for f, d in ex.get('expected_without', {}).items()}
-        settings = place.natemu_settings() if place else {}
-        off = settings.get('debug.translation.hide_features', [])            # hidden (a host.afp = false variant)
+        settings, owner = self.settings(suite, variant, place)
+        of_case = functools.partial(settingsmod.Case.of, owner=owner, case=nodeid, log=rundir / 'settings.jsonl')
+        now = LaunchFile(of_case(launchfile._nest({'machine.vcpus': vcpus, **settings})).resolve().table)
+        vcpus = int(now.get('machine.vcpus'))
+        off = now.get('debug.translation.hide_features', [])            # hidden (a host.afp = false variant)
         have = {f: v and f not in off for f, v in host.detect().features.items()}
-        fp = variant.get('engine.fp') or 'fast'
+        fp = now.get('engine.fp') or 'fast'
         accurate = fp == 'accurate'
         mode = {'afp': bool(have.get('afp')), 'fp': fp}
-        if variant.get('engine.fp'): settings['engine.fp'] = fp
-        if ex.get('check_reuse'): settings['debug.translation.check_reuse'] = True
-        boot_env = {'settings': settings} if settings else {}
+        boot_env = {**({'settings': settings} if settings else {}), 'case': of_case}
         for f, d in without.items():
             if f in have and not have[f]:
                 expected.update({t: why for t, why in d.items() if not (f == 'afp' and accurate) or kept_in_accurate(why)})
@@ -568,7 +594,7 @@ class Campaign:
         cpio = img / f'{suite.name}.cpio.zst'
         how = read_boot(img, suite.name).get(part, {})      # the part's own kernel and command-line words, if any
 
-        args = part_args(suite.name, str(ex.get('part_args', '')), os.environ.get(PART_ARGS_ENV))
+        args = part_args(suite.name, str(ex.get('part_args', '')), self.asked_part_args())
         booted = f'{part},{args}' if args else part         # the kernel's part= word: the list's, plus the suite's options
 
         def results(br: BootResult) -> dict[str, tuple[str, str]]:
@@ -592,24 +618,23 @@ class Campaign:
                   ('' if first.reached else ' (the boot did not reach CT-END)')
         verdicts = {t: got.get(t, ('missing', missing)) for t in tests}
 
-        notes = []
-        if not ex.get('verdict_flaky'):     # a verdict's own flaky counts only where the suite allows it
-            verdicts = {t: ('failed', f'{m} (the verdict said flaky; the suite has no verdict_flaky)') if v == 'flaky'
-                        else (v, m) for t, (v, m) in verdicts.items()}
-        retry = [t for t in tests if (t in flaky and verdicts[t][0] in ('failed', 'missing')) or verdicts[t][0] == 'flaky']
+        notes, problems = [], []
+        retry = [t for t in tests if t in flaky and verdicts[t][0] == 'failed']
+        if not first.reached:       # the boot itself failed: no rerun excuses that
+            verdicts.update({t: ('failed', verdicts[t][1]) for t in retry})
+            retry = []
         if retry:
             second = once(work / 'boot-2')
             again = results(second)
             notes.append(f'rerun for {len(retry)} flaky test(s): {second.note or ("CT-END" if second.reached else "no CT-END")}')
             for t in retry:
-                v2 = again.get(t, ('missing', 'not in the rerun\'s output'))
-                if v2[0] in ('passed', 'unsupported', 'unverified'):
-                    verdicts[t] = (v2[0], f'{v2[1]} (on the rerun; the first boot: {verdicts[t][1]})'.strip())
-                elif t not in flaky:        # the verdict's own flaky: only a second flaky stays flaky
-                    verdicts[t] = (v2[0] if v2[0] == 'flaky' else 'failed',
-                                   f'first boot: {verdicts[t][1]} | rerun: {v2[1]}')
-                else:
-                    verdicts[t] = ('flaky', f'{flaky[t]}; failed on both boots: {verdicts[t][1]} | rerun: {v2[1]}')
+                v, msg = again.get(t, ('missing', 'not in the rerun\'s output'))
+                verdicts[t] = ('flaky' if v == 'passed' else v if v == 'missing' else 'failed',
+                               f'{flaky[t]}; first boot: {verdicts[t][1]} | rerun: {v}: {msg}')
+            if worse := [t for t in tests if t not in retry and verdicts[t][0] == 'passed' and again.get(t, ('missing',))[0] != 'passed']:
+                notes.append(f'{len(worse)} test(s) passed in the first boot only: ' + ', '.join(worse[:10]))
+            if not second.reached:
+                problems.append(f'the rerun boot has no CT-END: {second.note or "it ended without it"}')
 
         sub = [adjust(t, *verdicts[t], expected) for t in tests]
         for name, (v, msg) in got.items():
@@ -635,7 +660,6 @@ class Campaign:
                     sub.append(SubResult(f'expected_without.{f}', 'failed', f'this host reports no FEAT_{f.upper()} '
                                          f'(hw.optional.arm; misspelt?): its entries are not applied', category='stale-entry'))
 
-        problems = []
         end = end_of(first.serial)
         if not first.reached or end is None:
             tail = '\n'.join(first.serial.splitlines()[-TAIL:])
@@ -655,6 +679,8 @@ class Campaign:
         if problems:   # own: the part failed for more than its tests (no CT-END, another part's), which no known bug covers
             return CaseResult('failed', summary + '\n' + '\n'.join(problems) + f'\n(serial output: {work})', sub=sub,
                               own=len(problems) > (1 if failed else 0))
+        if any(s.category == 'flaky' for s in sub):
+            return CaseResult('passed', f'{summary}\n(both boots: {work})', category='flaky', sub=sub, record={'attempts': 2})
         return CaseResult('passed', summary, sub=sub)
 
 

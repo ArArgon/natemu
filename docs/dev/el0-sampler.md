@@ -118,7 +118,7 @@ process records (`mach_absolute_time`, wall clock) pairs at start and every drai
 fixed windows. The perf buckets'
 existing periodic snapshot (`snap` lines) gives the bucket time series beside them.
 
-**Start and stop.** The host rings only while sampling is on: from the start (`--profile FILE`), toggled by a signal
+**Start and stop.** The host rings only while sampling is on: from the start (`debug.profile.name`), toggled by a signal
 while the VM runs (the way SIGINFO already prints vCPU state), or by the guest through the control port below. The
 resident needs no switch.
 
@@ -140,7 +140,7 @@ samples. It is byte-oriented, because the guest's simplest writer, `/dev/port`, 
   the registry is frozen. A mark writes a record (vCPU, the host's `mach_absolute_time` at the exit, the number) into
   `NAME.samples` in time order with the samples, and, in a run with the performance log, a `snap` line of the perf
   buckets, so buckets split by phase too.
-- `--profile-start guest` starts a run with sampling off until the guest's first start; the default is on from the
+- `debug.profile.start = "guest"` starts a run with sampling off until the guest's first start; the default is on from the
   start, so the port only narrows a run.
 - The guest learns the device is there from its kernel command line (`natemu.profile=1`, added by the runner in sampling
   runs only: `tools/bench/run.py` and `tests/io/run_io5.py` build the command line). A probe would also work by default
@@ -172,14 +172,15 @@ samples. It is byte-oriented, because the guest's simplest writer, `/dev/port`, 
 - **Artifact** `profile-runtime` (`testkit/artifacts.py`, beside `perf_runtime`): `--features perf,profile` (the two touch
   separate areas and compose). Bucket times from a sampling run are reported but never used for a decision: buckets come
   from the unperturbed `-profile` cases.
-- **Options:** `tools/bench/run.py --sample-us N` and `tests/io/run_io5.py --sample-us N` (each implies the performance
-  log, where the stats land). The report gives the measured samples per second, not the requested rate.
+- **Options:** a sampling case's `params`: `sample_us = N` (`guest-*-sample`), `sample = true` (`io5-solo32-sample`);
+  each implies the performance log, where the stats land. `--set param.sample_us=N` changes the rate for one run. The
+  report gives the measured samples per second, not the requested rate.
 - **Report** `tests/bench/sample_report.py` (refuses to run outside the framework): per case, per vCPU and summed, per
   phase: samples by kind, EL0 samples by place and by role, user and kernel, the top 50 blocks and symbols, the cumulative
   curve, lost samples. Writes `NAME.report.json` and a Markdown table. Unit tests on synthetic
   rings and objects (`tests/bench/test_sample_report.py`, run by the `unit` family).
 - **Cases** `guest-<b>-sample` at 1 vCPU for `build`, `hackbench`, `luajit`, `sqlite`, `zstd`, `startup32` and
-  `scimark32-sse2`; `guest-build-sample-4` at `--vcpus 4`; `io5-solo32-sample` (its four steps as phases). Placed with the
+  `scimark32-sse2`; `guest-build-sample-4` at 4 vCPUs; `io5-solo32-sample` (its four steps as phases). Placed with the
   `-profile` cases; their comments say they are profiles, not timings.
 - **Validity case** `guest-sampler-check-sample`, on a static program added to the bench image
   (`tools/bench/image/src/sampler_check.c`), in four timed phases; its judge requires: (a) a one-block ALU loop: at least
@@ -211,7 +212,7 @@ samples. It is byte-oriented, because the guest's simplest writer, `/dev/port`, 
 ### Chunk 1: roles, returns and symbols (report side, little resident work)
 
 - **Roles:** the object's site records first, patterns for the rest, as section 3. A case translates the guest-code
-  review's idiom corpus, 64-bit and 32-bit forms, with `{fexc}` and checks every word gets the role its idiom says, so
+  review's idiom corpus, 64-bit and 32-bit forms, with fexc and checks every word gets the role its idiom says, so
   the classifier fails loudly when fexc's output changes.
 - **Returns against indirect jumps and calls:** a slot sample's target RIP is a return when the bytes before it end a
   `call` (`E8 rel32`, or `FF /2` in its register and memory forms, REX, SIB and disp32 included). The resident reads up
@@ -226,15 +227,15 @@ samples. It is byte-oriented, because the guest's simplest writer, `/dev/port`, 
   guest bytes against the `.text` of the image's binaries at the same page offset (bench image); for `io5`, only if its
   binaries can be read from the io5 inputs, checked here, else user results stop at block level.
   As built (November 23): the `debian-kernel-deb` package's System.map is a one-line stub (the real one is in the -dbg
-  package), so kernel symbols come from the kallsyms tables of the bzImage natemu boots (`{kernel}`, the same file io5
-  boots), decompressed and read once per kernel into the framework's `kernel-symbols` input (`{kernel_symbols}`; its zstd
+  package), so kernel symbols come from the kallsyms tables of the bzImage natemu boots (`debian-kernel`, the same file io5
+  boots), decompressed and read once per kernel into the framework's `kernel-symbols` input (its zstd
   payload needs Homebrew's `zstd`, a README test prerequisite, or Python 3.14). The report gives every role share raw and
   under a one-word skid correction (each sample counted on the next word executed), since the validity case's chase phase
   put most of a slow load's samples on the word before it; read section 7's FEX-body row off both. io5's binaries are installed in the guest's disk during
   the run, which the inputs do not hold: io5 user samples stay at block level. Debian's binaries are stripped, so user
   samples name a function only where `.dynsym` (or a bench program's own `.symtab`) has one; libc's AVX2/EVEX string
   functions have no names and are counted by proxy (libc blocks holding a VEX.256 or EVEX instruction). Roles:
-  `tests/bench/sample_roles.py`, its corpus case `sample-roles` (tests/static).
+  `tests/lib/sample_roles.py`, its corpus case `sample-roles` (tests/static).
 
 ### Chunk 2: the computed-exit census, under QEMU
 
@@ -281,7 +282,7 @@ Dropped (owner, November 23): the report's JSON and Markdown tables are the outp
 
 With the sample bell, the sampler costs nothing until the host rings: the IRQ path gains one INTID compare and
 `resume_exception` one conditional store. Shipping it in the normal resident would let any run be profiled without a
-rebuild (`--profile FILE`, the signal toggle), Windows later included. It needs the full gate and a same-machine A/B of
+rebuild (`debug.profile.name`, the signal toggle), Windows later included. It needs the full gate and a same-machine A/B of
 the normal build with sampling off against the parent, three alternating rounds, showing no difference beyond noise. The
 `perf` buckets stay a measurement build either way: they stamp time at every trip.
 

@@ -72,11 +72,10 @@ def time_boot(target: Natemu | Sequence, out, name: str, cap: float, tick: Calla
             b.others |= foreign(p.pid); last = now
         if tick(now, t0): break
     b.ended = time.monotonic()
-    if p.poll() is None:
-        b.capped = True
-        if isinstance(target, Natemu): target.stop()
-        else:
-            p.send_signal(signal.SIGINT)
-            try: p.wait(10)
-            except subprocess.TimeoutExpired: p.kill(); p.wait()
+    b.capped = p.poll() is None
+    if isinstance(target, Natemu): target.stop()        # also one that ended by itself: its settings are confirmed there
+    elif b.capped:
+        p.send_signal(signal.SIGINT)
+        try: p.wait(10)
+        except subprocess.TimeoutExpired: p.kill(); p.wait()
     return b

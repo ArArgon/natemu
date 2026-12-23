@@ -3,11 +3,7 @@
 QEMU (testkit/artifacts.py qemu_plugins) with the census plugin (tests/bench/plugins/indirect.c, census_plugin), and
 the plugin's own check. Counts, not timings: nothing here is timed, and other VMs on the machine do not matter.
 
-    python3 tests/bench/run_census.py guest --qemu QEMU --plugin SO --out DIR --name NAME --bench BENCH --kernel BZIMAGE
-                                            --initrd CPIO [--vcpus 1] [--cap SECONDS] [--append WORDS]
-    python3 tests/bench/run_census.py io5 --qemu QEMU --plugin SO --out DIR --inputs DIR [--vcpus 4] [--ram 8]
-                                          [--budget SECONDS]
-    python3 tests/bench/run_census.py check --qemu QEMU --plugin SO --out DIR
+Cases of the census and census-check suites (tests/bench/family.toml): drivers Guest, Io5 and SelfCheck below.
 
 guest: tools/bench/run.py's QEMU boot (`--emu qemu-multi`: its board and its like-for-like CPU model QCPU, so glibc picks
 the string functions it picks under natemu), unchanged, with QEMU started through a wrapper that adds `-plugin`. The
@@ -25,7 +21,6 @@ check: tests/bench/plugins/census_check.asm assembled with nasm, run under the p
 it compared with what the program does (EXPECTED; addresses from nasm's map file). Exit 0 when every count matches."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import testkit.results as tkr  # noqa: E402
-import argparse
 import json
 import os
 import re
@@ -34,6 +29,14 @@ import signal
 import subprocess
 import threading
 import time
+import types
+from dataclasses import dataclass
+
+from testkit import inputs
+from testkit.driver import Check, Driver, Group
+from testkit import qemu_machine  # noqa: E402
+
+import census_report
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 HERE = pathlib.Path(__file__).resolve().parent
@@ -89,7 +92,6 @@ def census_file(out: pathlib.Path) -> pathlib.Path | None:
 
 
 def report(census: pathlib.Path, out: pathlib.Path, name: str, window: str) -> dict:
-    import census_report
     data = json.loads(census.read_text())
     r = census_report.reduce(data, window)
     (out / f'{name}.census-report.json').write_text(json.dumps(r, indent=1) + '\n')
@@ -146,12 +148,11 @@ def io5(a) -> int:
                       on_segment=lambda seg: seg == 'tail' and threading.Thread(target=stop_qemu, daemon=True).start())
     follow.start()
     budget = threading.Timer(a.budget, stop_qemu); budget.daemon = True; budget.start()
-    run_io5.QEMU = str(w)                                     # run_io5's QEMU backend starts this binary
-    argv = ['run', '--backend', 'qemu', '--inputs', a.inputs, '--out', str(out / 'io5'), '--vcpus', str(a.vcpus),
-            '--ram', str(a.ram), '--mitigations-off', '--i386', '--limit', str(a.budget + 120), '--lock', str(out / 'vm.lock')]
-    print('census: run_io5.py', shlex.join(argv), flush=True)
-    sys.argv = ['run_io5.py', *argv]
-    rc = run_io5.main()
+    qemu_machine.QEMU = str(w)                                     # run_io5's QEMU backend starts this binary
+    args = run_io5.options(backend='qemu', inputs=pathlib.Path(a.inputs), out=out / 'io5', vcpus=a.vcpus, ram=a.ram,
+                           mitigations_off=True, i386=True, limit=a.budget + 120, lock=out / 'vm.lock')
+    print('census: run_io5', args, flush=True)
+    rc = run_io5.run(args)
     budget.cancel(); follow.stop.set(); follow.join()
     print(f'census: run_io5 exit {rc} (not the verdict: the boot is stopped early)', flush=True)
     f = census_file(out)
@@ -320,22 +321,58 @@ def check(a) -> int:
     return 0 if not problems else 1
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    sub = ap.add_subparsers(dest='cmd', required=True)
-    for name in ('guest', 'io5', 'check'):
-        p = sub.add_parser(name)
-        for opt in ('--qemu', '--plugin', '--out'): p.add_argument(opt, required=True)
-    g = sub.choices['guest']
-    for opt in ('--name', '--bench', '--kernel', '--initrd'): g.add_argument(opt, required=True)
-    g.add_argument('--vcpus', type=int, default=1); g.add_argument('--cap', type=float, default=3000); g.add_argument('--append', default='')
-    i = sub.choices['io5']
-    i.add_argument('--inputs', required=True); i.add_argument('--vcpus', type=int, default=4); i.add_argument('--ram', type=int, default=8)
-    i.add_argument('--budget', type=int, default=2700)
-    a = ap.parse_args()
-    return {'guest': guest, 'io5': io5, 'check': check}[a.cmd](a)
+# --- the drivers ---
+
+def _tools(ctx) -> dict:
+    return dict(qemu=str(ctx.need('qemu-plugins') / 'bin' / 'qemu-system-x86_64'), plugin=str(ctx.need('census-plugin')),
+                out=str(ctx.out))
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+def _verdict(ctx, name: str, rc: int):
+    ctx.check(Check(name, 'match' if rc == 0 else 'fail', [] if rc == 0 else [f'exit {rc}: the `census` lines of the log say why']))
+
+
+class SelfCheck(Driver):
+    def groups(self, ctx, case):
+        yield Group('census-check')
+
+    def run(self, ctx, case, group):
+        _verdict(ctx, group.name, check(types.SimpleNamespace(**_tools(ctx))))
+
+
+class Guest(Driver):
+    @dataclass
+    class Params:
+        bench: str
+        vcpus: int = 1
+        cap: float = 3000
+        append: str = ''
+
+    def groups(self, ctx, case):
+        yield Group('census')
+
+    def run(self, ctx, case, group):
+        p = case.params
+        _verdict(ctx, group.name, guest(types.SimpleNamespace(**_tools(ctx), name=p.bench, bench=p.bench,
+                                                              kernel=str(ctx.need('debian-kernel')),
+                                                              initrd=str(ctx.need('bench-image')), vcpus=p.vcpus, cap=p.cap,
+                                                              append=p.append)))
+
+
+class Io5(Driver):
+    @dataclass
+    class Params:
+        vcpus: int = 4
+        ram: int = 8
+        budget: int = 2700
+
+    def groups(self, ctx, case):
+        yield Group('census')
+
+    def run(self, ctx, case, group):
+        p = case.params
+        folder = ctx.out / 'inputs-src' / 'io5-inputs'        # run_io5 clones disk.raw keeping its mode: a writable clone
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        inputs.writable_clone(ctx.need('io5-inputs'), folder)
+        _verdict(ctx, group.name, io5(types.SimpleNamespace(**_tools(ctx), inputs=str(folder), vcpus=p.vcpus, ram=p.ram,
+                                                            budget=p.budget)))

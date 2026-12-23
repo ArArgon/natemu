@@ -2,9 +2,7 @@
 """Firmware boots of the Debian cloud image through OVMF timed to three console lines, natemu or QEMU (docs/restructure/ovmf-plan.md,
 P8; the pattern and the polling are tools/bench/boot.py's).
 
-    python3 tools/bench/fwboot.py --out DIR --emu natemu|qemu --firmware OVMF.fd --disk DISK.raw --vcpus 1,4
-        [--phases cold,warm] [--reps N] [--cap SECONDS] [--ram 2048]
-        [--arch x86_64|arm64] [--qemu QEMU] [--launch LAUNCH.toml] [--natemu STUB] [--natemu-set KEY=VALUE ...]
+Cases of the fw-boot and fw-boot-debug suites (tests/bench/family.toml): the driver is tests/bench/fw_boot.py.
 
 One boot: the firmware image (the framework's `ovmf` input, OVMF.fd) from the reset vector, the disk an APFS clone of DISK made
 for this boot and removed after it (the image in the cache is never written), COM1 into DIR/<name>.serial, polled every 50 ms
@@ -39,15 +37,17 @@ partition is at the same offset). Exit 0 every boot reached login, 1 one did not
 and the end of its stderr), 3 all reached but a foreign VM process ran (`contended`). Appends one JSON line per boot to
 DIR/fwboot.jsonl and writes DIR/fwboot.json (the table). Run it under the VM lock with no other VM running.
 """
-import argparse, json, os, pathlib, re, shutil, subprocess, sys, time
+import json, os, pathlib, re, shutil, subprocess, sys, time
 
 HERE = pathlib.Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-sys.path.insert(0, str(HERE.parent.parent))
-import boot  # noqa: E402  (QCPU, ROOT: the plain-kernel boot's)
+ROOT = HERE.parent.parent
+sys.path.insert(0, str(ROOT))
 from testkit.boot_timing import time_boot  # noqa: E402  (the boot-timing harness)
+from testkit.cloud_image import E2, ROOT_OFFSET, seed_first_boot  # noqa: E402
 from testkit.launch import Natemu  # noqa: E402  (natemu starts only through testkit.launch)
 from testkit.launchfile import LaunchFile  # noqa: E402
+from testkit.qemu_machine import QCPU  # noqa: E402
+from testkit import cloud_image  # noqa: E402
 
 # The console lines of a firmware boot of the cloud image, in the order they appear (name, regex, searched in the serial text).
 # The first three after `firmware` are the headline times.
@@ -68,7 +68,7 @@ RAM_MB = 2048
 
 def qemu_command(a, fw, disk, serial, n, debug=None):
     dbg = ['-debugcon', f'file:{debug}', '-global', 'isa-debugcon.iobase=0x402'] if debug else []
-    return [a.qemu, *dbg, '-nodefaults', '-machine', f'pc,hpet=off,i8042={"on" if getattr(a, "qemu_i8042", False) else "off"},vmport=off', '-accel', 'tcg,thread=multi', '-cpu', boot.QCPU,
+    return [a.qemu, *dbg, '-nodefaults', '-machine', f'pc,hpet=off,i8042={"on" if getattr(a, "qemu_i8042", False) else "off"},vmport=off', '-accel', 'tcg,thread=multi', '-cpu', QCPU,
             '-m', str(a.ram or RAM_MB), '-smp', str(n), '-bios', str(fw),
             '-drive', f'file={disk},format=raw,if=none,id=d,cache=writeback,aio=threads', '-device', 'virtio-blk-pci,drive=d' + (',disable-legacy=on' if getattr(a, 'qemu_modern', False) else ''),
             '-display', 'none', '-monitor', 'none', '-serial', f'file:{serial}', '-no-reboot']
@@ -114,14 +114,6 @@ def clone_disk(src, dest):
     dest.chmod(0o644)                    # the cache's image is read-only; the guest writes its clone
 
 
-E2 = pathlib.Path('/opt/homebrew/opt/e2fsprogs/sbin')           # the framework's declared e2fsprogs (testkit.inputs.e2fsprogs)
-ROOT_OFFSET = 262144 * 512                                       # partition 1 of the image's GPT (tests/io/run_io5.py)
-# What systemd-firstboot would ask on the console ("Please configure your system! -- Press any key"), answered as run_io5.py
-# answers it (there on the kernel command line) but as files in /etc/credstore, which the firmware boot's GRUB command line
-# cannot carry: the same four credentials, written into this boot's clone before it starts (untimed).
-CREDENTIALS = {'firstboot.locale': 'C.UTF-8', 'firstboot.timezone': 'UTC', 'firstboot.keymap': 'us', 'passwd.plaintext-password.root': 'natemu'}
-
-
 ANALYZE_SCRIPT = r'''#!/bin/sh
 # natemu fwboot.py --analyze: the boot's own account of its time, on the serial console once it has finished. Written to a
 # file first and copied to ttyS0 after the serial getty has started (its hangup of the line would cut a longer write).
@@ -165,10 +157,10 @@ def seed_analyze(disk, work):
     script = [f'write {sf} /usr/local/sbin/natemu-analyze', 'sif /usr/local/sbin/natemu-analyze mode 0100755',
               f'write {uf} {unit}', f'sif {unit} mode 0100644', 'mkdir /etc/systemd/system/multi-user.target.wants',
               f'symlink /etc/systemd/system/multi-user.target.wants/natemu-analyze.service {unit}']
-    r = subprocess.run([str(E2 / 'debugfs'), '-w', '-f', '-', f'{disk}?offset={ROOT_OFFSET}'], input='\n'.join(script) + '\n',
+    r = subprocess.run([str(cloud_image.E2 / 'debugfs'), '-w', '-f', '-', f'{disk}?offset={cloud_image.ROOT_OFFSET}'], input='\n'.join(script) + '\n',
                        capture_output=True, text=True)
     sf.unlink(missing_ok=True); uf.unlink(missing_ok=True)
-    check = subprocess.run([str(E2 / 'debugfs'), '-R', 'ls -l /etc/systemd/system/multi-user.target.wants', f'{disk}?offset={ROOT_OFFSET}'],
+    check = subprocess.run([str(cloud_image.E2 / 'debugfs'), '-R', 'ls -l /etc/systemd/system/multi-user.target.wants', f'{disk}?offset={cloud_image.ROOT_OFFSET}'],
                            capture_output=True, text=True).stdout
     if 'natemu-analyze.service' not in check: raise SystemExit(f'debugfs could not seed the analysis unit in {disk}: {r.stderr[-300:]}')
 
@@ -177,31 +169,18 @@ def append_kernel_args(disk, work, args):
     """Append `args` to every `linux` line of /boot/grub/grub.cfg in the clone `disk` (the image's GRUB reads it there)."""
     cfg = work / 'grub.cfg'
     cfg.unlink(missing_ok=True)
-    subprocess.run([str(E2 / 'debugfs'), '-R', f'dump /boot/grub/grub.cfg {cfg}', f'{disk}?offset={ROOT_OFFSET}'], capture_output=True)
+    subprocess.run([str(cloud_image.E2 / 'debugfs'), '-R', f'dump /boot/grub/grub.cfg {cfg}', f'{disk}?offset={cloud_image.ROOT_OFFSET}'], capture_output=True)
     text = cfg.read_text()
     new, n = re.subn(r'^(\s*linux\s+\S+.*)$', lambda m: m.group(1) + ' ' + args, text, flags=re.M)
     if not n: raise SystemExit(f'no linux line in {disk}:/boot/grub/grub.cfg')
     cfg.write_text(new)
-    r = subprocess.run([str(E2 / 'debugfs'), '-w', '-f', '-', f'{disk}?offset={ROOT_OFFSET}'],
+    r = subprocess.run([str(cloud_image.E2 / 'debugfs'), '-w', '-f', '-', f'{disk}?offset={cloud_image.ROOT_OFFSET}'],
                        input=f'rm /boot/grub/grub.cfg\nwrite {cfg} /boot/grub/grub.cfg\nsif /boot/grub/grub.cfg mode 0100444\n', capture_output=True, text=True)
     cfg.unlink(missing_ok=True)
     check = work / 'grub.check'
-    subprocess.run([str(E2 / 'debugfs'), '-R', f'dump /boot/grub/grub.cfg {check}', f'{disk}?offset={ROOT_OFFSET}'], capture_output=True)
+    subprocess.run([str(cloud_image.E2 / 'debugfs'), '-R', f'dump /boot/grub/grub.cfg {check}', f'{disk}?offset={cloud_image.ROOT_OFFSET}'], capture_output=True)
     ok = check.is_file() and args in check.read_text(); check.unlink(missing_ok=True)
     if not ok: raise SystemExit(f'debugfs could not rewrite grub.cfg in {disk}: {r.stderr[-300:]}')
-
-
-def seed_first_boot(disk, work):
-    """Write CREDENTIALS into the root file system of the clone `disk` (never the cached image)."""
-    script = ['mkdir /etc/credstore', 'sif /etc/credstore mode 040700']      # the image has the (empty) directory: mkdir then says so
-    for k, v in CREDENTIALS.items():
-        f = work / f'cred-{k}'; f.write_text(v)
-        script += [f'write {f} /etc/credstore/{k}', f'sif /etc/credstore/{k} mode 0100600']
-    r = subprocess.run([str(E2 / 'debugfs'), '-w', '-f', '-', f'{disk}?offset={ROOT_OFFSET}'], input='\n'.join(script) + '\n',
-                       capture_output=True, text=True)
-    for k in CREDENTIALS: (work / f'cred-{k}').unlink(missing_ok=True)
-    check = subprocess.run([str(E2 / 'debugfs'), '-R', 'ls -l /etc/credstore', f'{disk}?offset={ROOT_OFFSET}'], capture_output=True, text=True).stdout
-    if not all(k in check for k in CREDENTIALS): raise SystemExit(f'debugfs could not seed /etc/credstore in {disk}: {r.stderr[-300:]} {r.stdout[-300:]}')
 
 
 DRIVER = re.compile(r'Loading (?:driver|PEIM) at 0x[0-9A-Fa-f]+ EntryPoint=0x[0-9A-Fa-f]+ (\S+)')
@@ -242,7 +221,7 @@ def one_boot(a, emu, fw, n, tag, cache, timed):
     name = f'{emu}-{n}cpu-{tag}'
     disk, serial = out / f'{name}.disk', out / f'{name}.serial'
     clone_disk(a.disk, disk)
-    seed_first_boot(disk, out)
+    cloud_image.seed_first_boot(disk, out)
     if a.analyze: seed_analyze(disk, out)
     if a.kernel_args: append_kernel_args(disk, out, a.kernel_args)
     serial.unlink(missing_ok=True)
@@ -293,29 +272,8 @@ def one_boot(a, emu, fw, n, tag, cache, timed):
     return rec
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    for k in ('--out', '--emu', '--disk', '--vcpus'): ap.add_argument(k, required=True)
-    ap.add_argument('--firmware', required=True)
-    ap.add_argument('--arch', default='x86_64', choices=('x86_64', 'arm64'), help='arm64: QEMU only, a different guest architecture (--qemu is then qemu-system-aarch64, --firmware its edk2-aarch64-code.fd): a reference whose firmware phase alone compares')
-    ap.add_argument('--phases', default='cold,warm')
-    ap.add_argument('--reps', type=int, default=1)
-    ap.add_argument('--cap', type=float, default=900)
-    ap.add_argument('--ram', type=int, help='MiB (QEMU: the default; natemu: the launch file\'s machine.ram unless given)')
-    ap.add_argument('--qemu', default='/opt/homebrew/bin/qemu-system-x86_64')
-    ap.add_argument('--launch', help="natemu: the case's launch file (the framework's {launch})")
-    ap.add_argument('--natemu', default=str(boot.ROOT / 'target/release/natemu'))
-    ap.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE')
-    ap.add_argument('--debug-log', action='store_true', help="OVMF's debug console on, each line stamped as it arrives (attribution only)")
-    ap.add_argument('--analyze', action='store_true', help="seed a unit that prints systemd-analyze's account on ttyS0 after the boot; stamp COM1's lines (attribution only)")
-    ap.add_argument('--kernel-args', help="appended to the linux lines of the clone's /boot/grub/grub.cfg (an experiment's input change)")
-    ap.add_argument('--qemu-modern', action='store_true', help="QEMU's virtio-blk modern-only (disable-legacy=on), as natemu's device")
-    ap.add_argument('--qemu-i8042', action='store_true', help="QEMU's machine with its 8042 (PS/2 keyboard), as natemu's board has one")
-    ap.add_argument('--until', default=GUEST_LAST, choices=[e for e, _ in EVENTS], help='the console event that ends a boot')
-    a = ap.parse_args()
-    if a.emu not in ('natemu', 'qemu'): ap.error('--emu natemu|qemu')
-    if a.arch == 'arm64' and a.emu != 'qemu': ap.error('--arch arm64 is a QEMU reference: --emu qemu')
-    if a.emu == 'natemu' and not a.launch: ap.error('--emu natemu needs --launch')
+def campaign(a):
+    """Every boot `a` names (vcpus x phases x reps), the table into OUT/fwboot.json; ends with SystemExit, as above."""
     a.out = pathlib.Path(a.out); a.out.mkdir(parents=True, exist_ok=True)
     fw = pathlib.Path(a.firmware)
     phases = ['cold'] if a.emu == 'qemu' else a.phases.split(',')
@@ -326,8 +284,11 @@ def main():
             if phase == 'warm':
                 cache = a.out / f'compile-cache-{n}'
                 shutil.rmtree(cache, ignore_errors=True)
-                one_boot(a, a.emu, fw, n, 'fill', cache, False)          # untimed: fills the cache with this workload
             try:
+                # untimed: fills the cache with this workload. A fill that did not get there leaves an empty or partial
+                # cache, and the boot timed over it would not be a warm one.
+                if cache and not one_boot(a, a.emu, fw, n, 'fill', cache, False)['reached']:
+                    sys.exit(f'{n} vCPUs: the boot that fills the compile cache did not reach {a.until}: no warm boot is timed')
                 for r in range(a.reps): recs.append(one_boot(a, a.emu, fw, n, phase if a.reps == 1 else f'{phase}{r}', cache, True))
             finally:
                 if cache: shutil.rmtree(cache, ignore_errors=True)
@@ -341,6 +302,3 @@ def main():
     print(json.dumps(table))
     sys.exit(1 if not all(r['reached'] for r in recs) else 3 if any(r['contended'] for r in recs) else 0)
 
-
-if __name__ == '__main__':
-    main()

@@ -5,8 +5,8 @@
 prepare builds one small initramfs: Debian's unchanged BusyBox, the stock virtio_mmio module from the Debian kernel
 package (CONFIG_VIRTIO_MMIO=m; virtio_console and virtio_pci are built in), the 1 MiB pattern console-file writes, and
 an init that runs the case the kernel command line names (`console_case=file|socket`, `console_transport=mmio|pci`).
-run boots one VM (VM_SECONDS at most) and judges it from the guest's serial markers, what the host end of the console
-received, and the host's exit line; it never builds or fetches anything. self-check runs the judges on synthetic runs
+device_vms.py boots one VM (VM_SECONDS at most) and judges it from the guest's serial markers, what the host end of the
+console received, and the host's exit line. self_check runs the judges on synthetic runs
 and the init through `sh -n`, without a VM.
 
 The guest's tty (checked in Linux 6.12's drivers/tty/hvc/hvc_console.c, drivers/char/virtio_console.c,
@@ -57,7 +57,6 @@ import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().par
 import testkit.results as tkr  # noqa: E402
 import argparse
 import dataclasses
-import fcntl
 import functools
 import hashlib
 import importlib.util
@@ -75,11 +74,12 @@ import threading
 import time
 
 from testkit.launch import Natemu
-from testkit.launchfile import LaunchFile
-from io_common import ROOT, VM_LOCK, digest, write_json
+from io_common import ROOT, digest, write_json
 from testkit.cache import clone
 from testkit.launch import stop_group
-from run_platform import KERNEL_DEB_SHA, KERNEL_SHA, KVER, busybox_from, module_closure, modules_dep, stopped
+from host_ending import stopped
+import netboot_guest
+from netboot_guest import KERNEL_DEB_SHA, KERNEL_SHA, KVER, busybox_from, module_closure, modules_dep
 
 MODULES = ('virtio_mmio',)
 APPLETS = ('sh', 'mount', 'nproc', 'uname', 'modprobe', 'cat', 'grep', 'ls', 'basename', 'readlink', 'dmesg', 'sync',
@@ -308,10 +308,9 @@ def prepare(args):
     mkcpio = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mkcpio)
     mkcpio.main(str(root), str(args.out / 'console.cpio'))
-    platform = Path(__file__).resolve().parent / 'run_platform.py'
     manifest = {'purpose': 'stock Linux virtio_console against natemu virtio-console (tests/devices)', 'kernel_version': KVER,
                 'sources': {p.name: digest(p) for p in (args.kernel, args.kernel_deb, args.busybox_deb)},
-                'producer': {str(p.relative_to(ROOT)): digest(p) for p in (Path(__file__).resolve(), platform, ROOT / 'tools/play/mkcpio.py')},
+                'producer': {str(p.relative_to(ROOT)): digest(p) for p in (Path(__file__).resolve(), Path(netboot_guest.__file__).resolve(), ROOT / 'tools/play/mkcpio.py')},
                 'modules': {n: {'path': rel, 'sha256': digest(root / 'lib/modules' / KVER / rel), 'depends': deps}
                             for n, (rel, _, deps) in sorted(modules.items())},
                 'outputs': {str(p.relative_to(args.out)): digest(p)
@@ -355,8 +354,10 @@ def read_pipe(fd: int):
     return read
 
 
-def boot(args, work: Path) -> Run:
-    """One VM: started, its console's host end served, stopped at VM_SECONDS."""
+def boot(vm: Natemu, case: str, transport: str, sink: str = 'fifo') -> Run:
+    """Starts `vm`: its console's host end served, stopped at VM_SECONDS. `sink`, of console-file: a pipe read only after the
+    power-off starts (the drain), or a regular file."""
+    work, launch = vm.workdir, vm.launch
     output, fifo, folder, sock_path, client, sender = work / 'console.out', None, None, None, None, None
     nonce, sent, received = '', [0], []
     marks = {}                      # console-file on a pipe: when the runner saw `Power down`, read first and last, natemu ended
@@ -370,21 +371,21 @@ def boot(args, work: Path) -> Run:
     serial = work / 'serial.log'
     started, timeout, reading = time.monotonic(), False, False
     try:
-        if args.case == 'console-file' and args.sink == 'fifo':
+        if case == 'console-file' and sink == 'fifo':
             os.mkfifo(output)
             fifo = os.open(output, os.O_RDONLY | os.O_NONBLOCK)      # natemu's open for writing does not wait then
-        if args.case == 'console-socket':
+        if case == 'console-socket':
             folder = Path(tempfile.mkdtemp(prefix='nm-'))
             if len(str(folder / SOCKET_NAME).encode()) > SUN_PATH:  # a long TMPDIR
                 shutil.rmtree(folder)
                 folder = None
                 folder = Path(tempfile.mkdtemp(prefix='nm-', dir='/tmp'))
             sock_path = folder / SOCKET_NAME
-        launch = LaunchFile.load(args.launch).set('machine.vcpus', args.cpus).set('machine.transport.console', args.transport)
+        launch.set('machine.transport.console', transport)
         launch.set('console.hvc0.socket' if sock_path else 'console.hvc0.output', str(sock_path or output.resolve()))
-        launch.set('boot.kernel.cmdline', f'{CMDLINE} console_case={args.case.removeprefix("console-")} console_transport={args.transport}'
-                   f' console_blocks={len(written(args.sink)) // 4096}')
-        with Natemu(args.natemu, launch, work) as vm:
+        launch.set('boot.kernel.cmdline', f'{CMDLINE} console_case={case.removeprefix("console-")} console_transport={transport}'
+                   f' console_blocks={len(written(sink)) // 4096}')
+        with vm:
             process = vm.proc
             try:
                 while process.poll() is None:
@@ -431,7 +432,7 @@ def boot(args, work: Path) -> Run:
         if fifo is not None: os.close(fifo)
         if client: client.close()
         if folder: shutil.rmtree(folder, ignore_errors=True)
-    if args.case == 'console-file' and args.sink == 'file' and output.exists(): received = [output.read_bytes()]
+    if case == 'console-file' and sink == 'file' and output.exists(): received = [output.read_bytes()]
     timings = {}
     if fifo is not None:
         zero = marks.get('power_down')
@@ -439,35 +440,9 @@ def boot(args, work: Path) -> Run:
                    if k in ('first_read', 'last_byte', 'exit')}
         timings['bytes_before_exit'] = marks.get('bytes_before_exit')
         timings['power_down_seen'] = None if zero is None else round(zero - started, 3)
-    return Run(args.case, args.transport, args.cpus, serial.read_text(errors='replace').replace('\r', '') if serial.exists() else '',
+    return Run(case, transport, launch.get('machine.vcpus'), serial.read_text(errors='replace').replace('\r', '') if serial.exists() else '',
                (work / 'stderr.log').read_text(errors='replace'), process.returncode, timeout, b''.join(received),
-               sink=args.sink, nonce=nonce, sent=sent[0], socket_left=socket_left, timings=timings)
-
-
-def run(args):
-    args.out.mkdir(parents=True, exist_ok=True)      # the framework put launch.toml there
-    manifest = json.loads((args.inputs / 'inputs.json').read_text())
-    for name, sha in manifest['outputs'].items(): assert digest(args.inputs / name) == sha, name
-    name = f'{args.case}-{args.transport}-{args.cpus}' + (f'-{args.sink}' if args.case == 'console-file' else '')
-    write_json(args.out / 'manifest.json', {'artifacts': {str(p.resolve()): digest(p) for p in (args.natemu, args.launch, Path(__file__))},
-                                            'inputs': manifest, 'case': args.case, 'transport': args.transport, 'vcpus': args.cpus,
-                                            'sink': args.sink, 'seconds_per_vm': VM_SECONDS})
-    with args.lock.open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_SH)          # the VM lock, shared as the other Linux runners hold it
-        work = args.out / name
-        work.mkdir()
-        t0 = time.monotonic()
-        r = boot(args, work)
-        seconds = time.monotonic() - t0
-    (work / 'received.bin').write_bytes(r.received)
-    errors = JUDGES[args.case](r)
-    result = {'name': name, 'ok': not errors, 'errors': errors, 'returncode': r.returncode, 'timeout': r.timeout,
-              'seconds': round(seconds, 1), 'received_bytes': len(r.received), 'received_sha256': hashlib.sha256(r.received).hexdigest(),
-              'sent_bytes': r.sent, 'nonce': r.nonce, 'timings': r.timings}
-    write_json(work / 'result.json', result)
-    tkr.from_rows([result]).write(args.out / 'results.json')
-    print(json.dumps(result), flush=True)
-    return int(bool(errors))
+               sink=sink, nonce=nonce, sent=sent[0], socket_left=socket_left, timings=timings)
 
 
 def self_check():
@@ -555,19 +530,7 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
     prep = sub.add_parser('prepare')
     for name in ('kernel-deb', 'kernel', 'busybox-deb', 'out'): prep.add_argument('--' + name, type=Path, required=True)
-    runner = sub.add_parser('run')
-    for name in ('natemu', 'launch', 'inputs', 'out'): runner.add_argument('--' + name, type=Path, required=True)
-    runner.add_argument('--lock', type=Path, default=VM_LOCK, help='the VM lock file, held shared (default: the state root\'s)')
-    runner.add_argument('--case', choices=CASES, required=True)
-    runner.add_argument('--transport', choices=('mmio', 'pci'), required=True)
-    runner.add_argument('--cpus', type=int, choices=(1, 2, 4), default=1)
-    runner.add_argument('--sink', choices=('fifo', 'file'), default='fifo',
-                        help='console-file: a pipe read only after the power-off starts (the drain), or a regular file')
-    sub.add_parser('self-check')
-    args = parser.parse_args()
-    if args.command == 'prepare': return prepare(args)
-    if args.command == 'self-check': return self_check()
-    return run(args)
+    return prepare(parser.parse_args())
 
 
 if __name__ == '__main__':

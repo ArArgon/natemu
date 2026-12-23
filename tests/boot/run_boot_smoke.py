@@ -55,17 +55,19 @@ others join that flush; which one that is depends on timing): a real SMP boot ru
 a head branch that left the last region for one above would fault, where with more regions it lands on the head again
 from an odd region).
 
-    tests/boot/run_boot_smoke.py --launch LAUNCH --out DIR [--vcpus 1 4] [--kernel BZIMAGE] [--initrd FILE]
-        [--timeout SECONDS] [--only i386]
-    tests/boot/run_boot_smoke.py --only startup --host HOST --launch LAUNCH --out DIR [--vcpus 2 4] [--regions N]
+Parameters: `only` (i386, startup; else the other boots), `vcpus`, `regions`.
 
 The launch file (family.toml's `launch`: the engine, and for a case's variant its shadow pool, store regions and PCID
 settings) is the framework's rendered one; the script adds the kernel, initrd, command line, vCPUs and serial file of each
-boot. Writes DIR/smoke-N.serial, DIR/smoke.json; exit 1 on a failure."""
+boot. Writes smoke-N.serial, smoke.json."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import testkit.results as tkr  # noqa: E402
-import argparse, json, os, pathlib, re, signal, subprocess, sys, time
+from testkit import program_harness  # noqa: E402
+import json, os, pathlib, re, signal, subprocess, sys, time, types
+from dataclasses import dataclass, field
+from testkit.driver import Check, Driver, Group, build
 from raw_root import RAW_ROOT
+import sampler_format
+from sampler_profile import report_one
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
 
@@ -75,24 +77,13 @@ MARKER = 'natemu-boot-smoke-ok'
 CMDLINE = f'console=ttyS0 earlyprintk=serial mitigations=off nokaslr rdinit=/bin/busybox -- sh -c "echo {MARKER}; poweroff -f"'
 
 
-def build():
-    """The stub alone (`-p natemu-cli`: no `testing` feature) and the resident; the stub signed with the entitlements."""
-    cargo = ['cargo', '+1.97.0', 'build', '--offline', '--locked', '--release']
-    subprocess.run(cargo + ['-p', 'natemu-cli', '--bin', 'natemu'], cwd=ROOT, check=True)
-    subprocess.run(cargo + ['-p', 'natemu-runtime', '--target', 'aarch64-unknown-none'], cwd=ROOT, check=True)
-    target = pathlib.Path(os.environ.get('CARGO_TARGET_DIR', ROOT / 'target'))
-    stub = target / 'release/natemu'
-    subprocess.run(['codesign', '--force', '--sign', '-', '--entitlements', ROOT / 'crates/host/entitlements.plist', stub], check=True)
-    return stub, target / 'aarch64-unknown-none/release/natemu-runtime'
-
-
 def last_line(vm):
     err = vm.stderr().strip()
     return err.splitlines()[-1:] if err else []
 
 
 def vm_launch(a, runtime, name, **keys):
-    """The case's launch with this boot's settings: the resident the script built, the kernel and COM1's file."""
+    """The case's launch with this boot's settings: the resident, the kernel and COM1's file."""
     lf = LaunchFile.load(a.launch).set('engine.runtime', str(runtime)).set('boot.kernel.image', str(a.kernel))
     lf.set('serial.output', str(a.out / f'{name}.serial'))
     for k, v in keys.items(): lf.set(k.replace('__', '.'), v)
@@ -257,11 +248,15 @@ REGION_BYTES = 128 << 20          # natemu_abi::execution::cache::REGION_BYTES
 REGION_CAP = 4 << 20              # code bytes a region takes under `--regions` (the case's debug.store.region_bytes)
 
 
+def startup_name(pool, regions, n, mailbox):
+    return f"startup-{'mailbox' if mailbox else 'no-mailbox'}-n{n}{f'-pool{pool}' if pool else ''}{f'-regions{regions}' if regions else ''}"
+
+
 def startup(a, n, mailbox):
     """One `startup` boot: the driver's report, the script's fields, the judge's differences, the run's time."""
     lf = LaunchFile.load(a.launch)
     pool = lf.get('machine.shadow_pool_pages')
-    name = f"startup-{'mailbox' if mailbox else 'no-mailbox'}-n{n}{f'-pool{pool}' if pool else ''}{f'-regions{a.regions}' if a.regions else ''}"
+    name = startup_name(pool, a.regions, n, mailbox)
     serial = a.out / f'{name}.serial'
     initrd, cmdline = a.initrd, STARTUP_CMDLINE
     if pool:
@@ -280,12 +275,11 @@ def startup(a, n, mailbox):
     lf.set('boot.kernel.image', str(a.kernel)).set('boot.kernel.initrd', str(initrd)).set('boot.kernel.cmdline', cmdline)
     lf.set('machine.vcpus', n).set('machine.mailbox', mailbox).set('serial.output', str(serial))
     launch = lf.save(a.out / f'{name}.launch.toml')
-    cmd = [a.host, '--config', launch, lf.get('engine.runtime'), 'boot-linux',
-           # (More than N - 1 regions' worth of code and less than N's.)
-           *(['--code-cache', str((a.regions - 1) * REGION_BYTES + (64 << 20))] if a.regions else [])]
+    # (More than N - 1 regions' worth of code and less than N's.)
+    extra = ['--code-cache', str((a.regions - 1) * REGION_BYTES + (64 << 20))] if a.regions else []
     t0 = time.monotonic()
     try:
-        r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=a.timeout)
+        r = program_harness.boot_linux(a.host, lf.get('engine.runtime'), launch, extra, a.timeout)
         out, err, rc = r.stdout, r.stderr, r.returncode
     except subprocess.TimeoutExpired as e:
         text = lambda b: b.decode(errors='replace') if isinstance(b, bytes) else b or ''
@@ -324,9 +318,7 @@ def startup(a, n, mailbox):
         if len(promo) != n or sum(p.get('warm_pages', 0) for p in promo) < 1 or sum(p.get('turnover_committed', 0) for p in promo) < 1:
             diffs.append(f'promotion counters {promo!r}: want {n} entries with sum(warm_pages) >= 1 and sum(turnover_committed) >= 1')
     if prof_base:
-        sys.path.insert(0, str(ROOT / 'tests/bench'))
-        import sample_report  # noqa: E402
-        rep_problems = sample_report.report_one(prof_base)
+        rep_problems = report_one(prof_base)
         if rep_problems:
             diffs.append(f'sample_report problems: {rep_problems}')
         else:
@@ -337,7 +329,7 @@ def startup(a, n, mailbox):
             else:
                 # Verify Sample v3 decoding directly on the emitted file.
                 with open(f'{prof_base}.samples', 'rb') as sf:
-                    hdr = sample_report.REC_V12.unpack_from(sf.read(48), 0)
+                    hdr = sampler_format.REC_V12.unpack_from(sf.read(48), 0)
                     ver, rec_bytes = hdr[1] & 0xffff_ffff, hdr[1] >> 32
                     if ver != 3 or rec_bytes != 48:
                         diffs.append(f'samples header version={ver} rec_bytes={rec_bytes}, want (3, 48)')
@@ -347,9 +339,9 @@ def startup(a, n, mailbox):
                             chunk = sf.read(48)
                             if len(chunk) < 48:
                                 break
-                            w = sample_report.REC.unpack_from(chunk, 0)
-                            if w[2] >> 60 == sample_report.EL0:
-                                srec = sample_report.sample(w)
+                            w = sampler_format.REC.unpack_from(chunk, 0)
+                            if w[2] >> 60 == sampler_format.EL0:
+                                srec = sampler_format.sample(w)
                                 if srec.get('store_epoch') is not None and srec.get('code_class') != 'unknown':
                                     has_v3 = True
                                     break
@@ -362,58 +354,51 @@ def startup(a, n, mailbox):
                 last=[line for line in text.splitlines() if line.strip()][-5:] if diffs else [])
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument('--launch', required=True, type=pathlib.Path)
-    ap.add_argument('--out', required=True, type=pathlib.Path)
-    ap.add_argument('--vcpus', type=int, nargs='+', help='default 1 4 (startup: 2 4)')
-    ap.add_argument('--kernel', default=RAW / 'linux')
-    ap.add_argument('--initrd', default=RAW / 'initrd.gz')
-    ap.add_argument('--timeout', type=float, default=120)
-    ap.add_argument('--only', choices=['i386', 'startup'])
-    ap.add_argument('--host', help='startup: the program driver (natemu-host)')
-    ap.add_argument('--regions', type=int, choices=(2, 3, 4), help="startup: each vCPU's code area a row of this many regions, "
-                    'each taking REGION_CAP bytes; each boot must then also have placed code in a later region')
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    if a.only == 'startup':
-        if not a.host: raise SystemExit('--only startup needs --host')
-        results = []
-        for n in a.vcpus or [2, 4]:
-            for mailbox in (True, False):
-                r = startup(a, n, mailbox)
-                print(json.dumps({k: v for k, v in r.items() if k != 'fields'}), flush=True)
-                results.append(r)
-        (a.out / 'smoke.json').write_text(json.dumps(results, indent=1) + '\n')
-        tkr.from_entries([
-            {'name': r['case'], 'outcome': 'match' if r['ok'] else 'fail', 'diffs': r['diffs']} for r in results]).write(a.out / 'results.json')
-        for r in results:
+# The boots that are not `startup`: check name -> its boot.
+def boots(only, vcpus):
+    if only == 'i386': return {'i386-n1': lambda stub, runtime, a: i386(stub, runtime, a)}
+    out = {f'boot-n{n}': (lambda stub, runtime, a, n=n: boot(stub, runtime, a, n)) for n in vcpus or [1, 4]}
+    out['cancel-n4'] = lambda stub, runtime, a: cancel(stub, runtime, a, False)
+    out['cancel-group-n4'] = lambda stub, runtime, a: cancel(stub, runtime, a, True)
+    out['stdin-n1'] = stdin
+    out['stdin-quit-n1'] = stdin_quit
+    return out
+
+
+class BootSmoke(Driver):
+    @dataclass
+    class Params:
+        only: str = ''                  # '', 'i386' or 'startup'
+        vcpus: list = field(default_factory=list)       # default 1 4 (startup: 2 4)
+        regions: int = 0                # startup: each vCPU's code area a row of this many regions, each taking REGION_CAP bytes
+
+    def groups(self, ctx, case):
+        p = case.params
+        if p.only == 'startup':
+            pool = case.launch.get('machine.shadow_pool_pages')
+            for n in p.vcpus or [2, 4]:
+                for mailbox in (True, False):
+                    yield Group(startup_name(pool, p.regions, n, mailbox), data=(n, mailbox))
+            return
+        for name in boots(p.only, p.vcpus):
+            yield Group(name)
+
+    def run(self, ctx, case, group):
+        p = case.params
+        host, runtime = build('natemu')
+        lf = LaunchFile.load(ctx.launch_file)
+        if lf.get('debug.profile.interval_us'): lf.set('debug.profile.name', str(ctx.out / 'promo'))
+        a = types.SimpleNamespace(launch=lf.save(ctx.out / 'case.toml'), out=ctx.out, kernel=RAW / 'linux',
+                                  initrd=RAW / 'initrd.gz', timeout=120, regions=p.regions, host=host)
+        if p.only == 'startup':
+            r = startup(a, *group.data)
+            print(json.dumps({k: v for k, v in r.items() if k != 'fields'}), flush=True)
             print(f"{r['case']}: {'pass' if r['ok'] else 'FAIL ' + '; '.join(r['diffs'])} (run {r['run_s']} s, "
                   f"guest uptime {r['uptime_s']} s at the script, wall {r['wall_s']} s, APs {r['waiting'][1:]})", flush=True)
-        sys.exit(0 if all(r['ok'] for r in results) else 1)
-    stub, runtime = build()
-    results = []
-    for n in (a.vcpus or [1, 4]) if not a.only else []:
-        r = boot(stub, runtime, a, n)
-        print(json.dumps(r), flush=True)
-        results.append(r)
-    for group in (False, True) if not a.only else ():
-        r = cancel(stub, runtime, a, group)
-        print(json.dumps(r), flush=True)
-        results.append(r)
-    for case in (stdin, stdin_quit) if not a.only else (i386,):
-        r = case(stub, runtime, a)
-        print(json.dumps(r), flush=True)
-        results.append(r)
-    (a.out / 'smoke.json').write_text(json.dumps(results, indent=1) + '\n')
-    tkr.from_entries([   # per-case rows for the framework
-        {'name': f"{r.get('case', 'boot')}-n{r['vcpus']}", 'outcome': 'match' if r['ok'] else 'fail', 'diffs': [] if r['ok'] else [json.dumps(r)]}
-        for r in results]).write(a.out / 'results.json')
-    ok = all(r['ok'] for r in results)
-    print(f'boot smoke: {sum(r["ok"] for r in results)}/{len(results)} ' + ('ok' if ok else 'FAILED'))
-    sys.exit(0 if ok else 1)
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+            check = Check(r['case'], 'match' if r['ok'] else 'fail', r['diffs'])
+        else:
+            r = boots(p.only, p.vcpus)[group.name](ctx.need('natemu') / 'release/natemu', runtime, a)
+            print(json.dumps(r), flush=True)
+            check = Check(f"{r.get('case', 'boot')}-n{r['vcpus']}", 'match' if r['ok'] else 'fail', [] if r['ok'] else [json.dumps(r)])
+        (ctx.out / 'smoke.json').write_text(json.dumps([r], indent=1) + '\n')
+        ctx.check(check)

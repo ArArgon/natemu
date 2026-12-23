@@ -7,17 +7,19 @@ arithmetic flags right after `add` (`cf_inv = false`) and `sub` (`cf_inv = true`
 those flags live; `pushfq`, which would send the whole block to `fexc`, reads them in the next one. The requests `fexc` got
 (`debug.translation.record_requests`) show which compiler made each.
 
-Writes DIR/tier0_rmw_fault.json and DIR/results.json; exit status 1 on any failure.
+One check per matrix row (the driver Tier0RmwFault below, testkit/driver.py).
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 from testkit import program_harness  # noqa: E402
 from testkit.launch import sets  # noqa: E402
-import testkit.results as tkr  # noqa: E402
-import argparse, json, struct
+import struct
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
-import programs as P, run_slice3_vm as s3, smp  # noqa: E402
+import programs as P, smp  # noqa: E402
+import types
+import functools
+from testkit.driver import Check, Driver, Group, build
 
 CODE = 0x110000
 FN_ADDR = 0x120000
@@ -119,16 +121,26 @@ def _expected_rmw(op, init_val, operand, eax_in):
     raise ValueError(op)
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, required=True)
-    ap.add_argument('--only', help='run only cases whose tag contains this')
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    host, runtime = program_harness.release_build()
+def _result_problems(op, init_val, operand, eax_in, g):
+    """What is wrong with the registers, memory and flags the recovered RMW left (`g`: the final general registers, the
+    observer's copies of EAX, the flags and the memory already in r8..r11). ECX is XADD's loaded value; ADD and CMPXCHG
+    leave it as it was."""
+    want_mem, want_post_flags, want_eax, want_ecx = _expected_rmw(op, init_val, operand, eax_in)
+    problems = []
+    if g['r8'] != want_eax or g['r10'] != want_mem or g['r11'] != want_mem:
+        problems.append(
+            f"post-recovery mismatch: eax={g['r8']:#x} (want {want_eax:#x}) "
+            f"obs={g['r10']:#x} alias={g['r11']:#x} (want {want_mem:#x})"
+        )
+    if g['rcx'] != want_ecx:
+        problems.append(f"post-recovery rcx={g['rcx']:#x}, want {want_ecx:#x}")
+    if (g['r9'] & ARITH_MASK) != want_post_flags:
+        problems.append(f"post-recovery RFLAGS={g['r9'] & ARITH_MASK:#x}, want {want_post_flags:#x}")
+    return problems
 
+
+def _matrix():
+    """(the instruction of each op, the rows)"""
     rmw_asm = {
         'add': 'add dword [rdi], ecx',
         'xadd': 'xadd dword [rdi], ecx',
@@ -158,35 +170,40 @@ def main():
                 matrix.append((op, 'ro', DATA0 + 0xffe, flag_tag, pre_insn, lhs, rhs, pre_flags))
                 if flag_tag == 'sub-c0':
                     matrix.append((op, 'unmap', ALIAS_RW_RO0 + 0xffe, flag_tag, pre_insn, lhs, rhs, pre_flags))
+    return rmw_asm, matrix
 
+
+def _tag(op, fault_mode, target_ptr, flag_tag):
+    return f"tier0/{op}/{'alias-' if target_ptr >= ALIAS_RW_RO0 else 'dir-'}{fault_mode}/{flag_tag}"
+
+
+def check_row(a, host, runtime, rmw_asm, row):
+    """The problems of one row of the matrix."""
+    op, fault_mode, target_ptr, flag_tag, pre_insn, lhs, rhs, pre_flags = row
     init_val = 0x1234_5678
     operand = 0x0102_0304
     eax_in = init_val
     pte_p1 = TABLES + 0x4000 + 8
     pte_a1 = TABLES + 0x4000 + 0x41 * 8
 
-    report, failures = [], []
-    for op, fault_mode, target_ptr, flag_tag, pre_insn, lhs, rhs, pre_flags in matrix:
-        is_alias = target_ptr >= ALIAS_RW_RO0
-        tag = f"tier0/{op}/{'alias-' if is_alias else 'dir-'}{fault_mode}/{flag_tag}"
-        if a.only and a.only not in tag:
-            continue
-        fault_va = (ALIAS_RW_RO0 if is_alias else DATA0) + 0x1000
-        want_err = 3 if fault_mode == 'ro' else 2
-        pte_unfixed = DATA1 | (LEAF_RO if fault_mode == 'ro' else 0)
+    is_alias = target_ptr >= ALIAS_RW_RO0
+    tag = _tag(op, fault_mode, target_ptr, flag_tag)
+    fault_va = (ALIAS_RW_RO0 if is_alias else DATA0) + 0x1000
+    want_err = 3 if fault_mode == 'ro' else 2
+    pte_unfixed = DATA1 | (LEAF_RO if fault_mode == 'ro' else 0)
 
-        fn_bytes = P.asm(
-            f'org {FN_ADDR:#x}\n'
-            f'    {pre_insn}\n'
-            f'rmw_at:\n'
-            f'    {rmw_asm[op]}\n'
-            f'    jmp {FLAGS_ADDR:#x}\n'
-        )
-        assert len(fn_bytes) <= FLAGS_ADDR - FN_ADDR
-        fn_bytes = fn_bytes.ljust(FLAGS_ADDR - FN_ADDR, b'\xcc') + P.asm(f'org {FLAGS_ADDR:#x}\n    pushfq\n    pop rbx\n    ret\n')
-        rmw_rip = FN_ADDR + len(P.asm(f'org {FN_ADDR:#x}\n    {pre_insn}\n'))
+    fn_bytes = P.asm(
+        f'org {FN_ADDR:#x}\n'
+        f'    {pre_insn}\n'
+        f'rmw_at:\n'
+        f'    {rmw_asm[op]}\n'
+        f'    jmp {FLAGS_ADDR:#x}\n'
+    )
+    assert len(fn_bytes) <= FLAGS_ADDR - FN_ADDR
+    fn_bytes = fn_bytes.ljust(FLAGS_ADDR - FN_ADDR, b'\xcc') + P.asm(f'org {FLAGS_ADDR:#x}\n    pushfq\n    pop rbx\n    ret\n')
+    rmw_rip = FN_ADDR + len(P.asm(f'org {FN_ADDR:#x}\n    {pre_insn}\n'))
 
-        main_src = f"""org {CODE:#x}
+    main_src = f"""org {CODE:#x}
     mov rax, {TABLES:#x}
     mov cr3, rax
     lidt [{IDTR:#x}]
@@ -217,8 +234,8 @@ def main():
     mov r10d, dword [{OBS_ALIAS0 + 0xffe:#x}]
     mov r11d, dword [{target_ptr:#x}]
 """
-        main_bytes = P.asm(main_src)
-        pf_bytes = P.asm(f"""org {PF_ADDR:#x}
+    main_bytes = P.asm(main_src)
+    pf_bytes = P.asm(f"""org {PF_ADDR:#x}
     push rax
     inc qword [{LOG:#x}]
     mov rax, cr2
@@ -238,91 +255,92 @@ def main():
     add rsp, 8
     iretq
 """)
-        end_rip = CODE + len(main_bytes)
+    end_rip = CODE + len(main_bytes)
 
-        idt_bytes = b''.join(_gate(PF_ADDR) if k == 14 else bytes(16) for k in range(256))
-        data0_page = bytearray(0x1000)
-        data1_page = bytearray(0x1000)
-        data0_page[0xffe:0x1000] = init_val.to_bytes(4, 'little')[:2]
-        data1_page[0x000:0x002] = init_val.to_bytes(4, 'little')[2:]
-        mem = _page_tables(fault_mode) + [
-            (DATA0, bytes(data0_page)),
-            (DATA1, bytes(data1_page)),
-            (IDT, idt_bytes),
-            (IDTR, (0xfff).to_bytes(2, 'little') + IDT.to_bytes(8, 'little')),
-            (LOG, bytes(0x1000)),
-        ]
-        lines = [
-            'identity',
-            f'body {CODE:#x} {main_bytes.hex()}',
-            f'body {FN_ADDR:#x} {fn_bytes.hex()}',
-            f'body {PF_ADDR:#x} {pf_bytes.hex()}',
-        ] + [f'memory {a:#x} {b.hex()}' for a, b in mem] + [
-            f'region {STACK_TOP - 0x1000:#x} 0x1000',
-            'cpu',
-            f'rip {CODE:#x}',
-            'rflags 0x2',
-            'cpl 0',
-            'if 0',
-            'gpr ' + ' '.join(hex(STACK_TOP) if r == 'rsp' else '0x0' for r in P.REGS),
-        ]
-        text = '\n'.join(lines) + '\n'
-        work = a.out / 'work' / tag.replace('/', '-')
-        stream = (work / 'requests.stream').resolve()
-        stream.unlink(missing_ok=True)
-        rc, out, err = s3.driver(host, runtime, a.fexc, text, work, ['--compile-deadline-ms', '30000'], timeout=60, shape=True,
-                                 launch=a.launch, sets=sets({'debug.translation.record_requests': stream}))
-        problems = []
-        if rc != 0 or not out:
-            problems.append(f'driver exit {rc}: {err.strip()[-600:]}')
-        else:
-            c = (out.get('cpus') or [out])[0]
-            if c['stop'] != 'reached' or smp.num(c['rip']) != end_rip:
-                t0 = c.get('stats', {}).get('k1', {}).get('tier0', {})
-                problems.append(f"stopped {c['stop']} {c['reason']} at {c['rip']} (want {end_rip:#x}) tier0={t0}")
-            if not problems:
-                g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
-                log_bytes = next(smp.region_bytes(r) for r in c['memory'] if smp.num(r['addr']) == LOG)
-                pf_cnt, pf_cr2, pf_err, pf_rip, pf_rf, pf_pre_mem = (
-                    int.from_bytes(log_bytes[i * 8:(i + 1) * 8], 'little') for i in range(6)
+    idt_bytes = b''.join(_gate(PF_ADDR) if k == 14 else bytes(16) for k in range(256))
+    data0_page = bytearray(0x1000)
+    data1_page = bytearray(0x1000)
+    data0_page[0xffe:0x1000] = init_val.to_bytes(4, 'little')[:2]
+    data1_page[0x000:0x002] = init_val.to_bytes(4, 'little')[2:]
+    mem = _page_tables(fault_mode) + [
+        (DATA0, bytes(data0_page)),
+        (DATA1, bytes(data1_page)),
+        (IDT, idt_bytes),
+        (IDTR, (0xfff).to_bytes(2, 'little') + IDT.to_bytes(8, 'little')),
+        (LOG, bytes(0x1000)),
+    ]
+    lines = [
+        'identity',
+        f'body {CODE:#x} {main_bytes.hex()}',
+        f'body {FN_ADDR:#x} {fn_bytes.hex()}',
+        f'body {PF_ADDR:#x} {pf_bytes.hex()}',
+    ] + [f'memory {a:#x} {b.hex()}' for a, b in mem] + [
+        f'region {STACK_TOP - 0x1000:#x} 0x1000',
+        'cpu',
+        f'rip {CODE:#x}',
+        'rflags 0x2',
+        'cpl 0',
+        'if 0',
+        'gpr ' + ' '.join(hex(STACK_TOP) if r == 'rsp' else '0x0' for r in P.REGS),
+    ]
+    text = '\n'.join(lines) + '\n'
+    work = a.out / 'work' / tag.replace('/', '-')
+    work.mkdir(parents=True, exist_ok=True)
+    stream = (work / 'requests.stream').resolve()
+    stream.unlink(missing_ok=True)
+    rc, out, err = program_harness.driver(host, runtime, a.fexc, text, work, ['--compile-deadline-ms', '30000'], timeout=60, shape=True,
+                             launch=a.launch, sets=sets({'debug.translation.record_requests': stream}))
+    problems = []
+    if rc != 0 or not out:
+        problems.append(f'driver exit {rc}: {err.strip()[-600:]}')
+    else:
+        c = (out.get('cpus') or [out])[0]
+        if c['stop'] != 'reached' or smp.num(c['rip']) != end_rip:
+            t0 = c.get('stats', {}).get('k1', {}).get('tier0', {})
+            problems.append(f"stopped {c['stop']} {c['reason']} at {c['rip']} (want {end_rip:#x}) tier0={t0}")
+        if not problems:
+            g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
+            log_bytes = next(smp.region_bytes(r) for r in c['memory'] if smp.num(r['addr']) == LOG)
+            pf_cnt, pf_cr2, pf_err, pf_rip, pf_rf, pf_pre_mem = (
+                int.from_bytes(log_bytes[i * 8:(i + 1) * 8], 'little') for i in range(6)
+            )
+            if pf_cnt != 1 or pf_cr2 != fault_va or pf_err != want_err or pf_rip != rmw_rip:
+                problems.append(
+                    f'#PF mismatch: cnt={pf_cnt} (want 1) cr2={pf_cr2:#x} (want {fault_va:#x}) '
+                    f'err={pf_err} (want {want_err}) rip={pf_rip:#x} (want {rmw_rip:#x})'
                 )
-                want_mem, want_post_flags, want_eax, _ = _expected_rmw(op, init_val, operand, eax_in)
-                if pf_cnt != 1 or pf_cr2 != fault_va or pf_err != want_err or pf_rip != rmw_rip:
-                    problems.append(
-                        f'#PF mismatch: cnt={pf_cnt} (want 1) cr2={pf_cr2:#x} (want {fault_va:#x}) '
-                        f'err={pf_err} (want {want_err}) rip={pf_rip:#x} (want {rmw_rip:#x})'
-                    )
-                if pf_pre_mem != init_val:
-                    problems.append(f'pre-#PF partial store leak: [0x200ffe]={pf_pre_mem:#x}, want {init_val:#x}')
-                if (pf_rf & ARITH_MASK) != pre_flags:
-                    problems.append(
-                        f'pre-#PF RFLAGS={pf_rf & ARITH_MASK:#x}, want {pre_flags:#x} (cf_inv polarity bug?)'
-                    )
-                if g['r8'] != want_eax or g['r10'] != want_mem or g['r11'] != want_mem:
-                    problems.append(
-                        f"post-recovery mismatch: eax={g['r8']:#x} (want {want_eax:#x}) "
-                        f"obs={g['r10']:#x} alias={g['r11']:#x} (want {want_mem:#x})"
-                    )
-                if (g['r9'] & ARITH_MASK) != want_post_flags:
-                    problems.append(
-                        f"post-recovery RFLAGS={g['r9'] & ARITH_MASK:#x}, want {want_post_flags:#x}"
-                    )
-                t0 = c['stats']['k1'].get('tier0', {})
-                asked = _requested_rips(stream)
-                # Tier-0 makes 7 blocks, the RMW's among them, and fexc never sees that one. (`pushfq` is always fexc's: its
-                # request shows that the stream records.)
-                if FN_ADDR in asked or FLAGS_ADDR not in asked or t0.get('blocks_compiled') != 7 or c['stats']['steps'] != 0:
-                    problems.append(f"the RMW block {FN_ADDR:#x} is not Tier-0's: asked of fexc {sorted(map(hex, asked))}, "
-                                    f"steps={c['stats']['steps']}, tier0={t0} (want 7 blocks compiled)")
-        print(f"{tag}: {'ok' if not problems else problems}", flush=True)
-        report.append({'name': tag, 'problems': problems})
-        failures += [f'{tag}: {p}' for p in problems]
-
-    (a.out / 'tier0_rmw_fault.json').write_text(json.dumps({'report': report}, indent=1) + '\n')
-    tkr.from_report(report, failures).write(a.out / 'results.json')
-    return int(bool(failures))
+            if pf_pre_mem != init_val:
+                problems.append(f'pre-#PF partial store leak: [0x200ffe]={pf_pre_mem:#x}, want {init_val:#x}')
+            if (pf_rf & ARITH_MASK) != pre_flags:
+                problems.append(
+                    f'pre-#PF RFLAGS={pf_rf & ARITH_MASK:#x}, want {pre_flags:#x} (cf_inv polarity bug?)'
+                )
+            problems += _result_problems(op, init_val, operand, eax_in, g)
+            t0 = c['stats']['k1'].get('tier0', {})
+            asked = _requested_rips(stream)
+            # Tier-0 makes 7 blocks, the RMW's among them, and fexc never sees that one. (`pushfq` is always fexc's: its
+            # request shows that the stream records.)
+            if FN_ADDR in asked or FLAGS_ADDR not in asked or t0.get('blocks_compiled') != 7 or c['stats']['steps'] != 0:
+                problems.append(f"the RMW block {FN_ADDR:#x} is not Tier-0's: asked of fexc {sorted(map(hex, asked))}, "
+                                f"steps={c['stats']['steps']}, tier0={t0} (want 7 blocks compiled)")
+    return problems
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+@functools.cache
+def _by_name():
+    rmw_asm, matrix = _matrix()
+    rows = {_tag(*r[:4]): r for r in matrix}
+    assert len(rows) == len(matrix)
+    return rmw_asm, rows
+
+
+class Tier0RmwFault(Driver):
+    def groups(self, ctx, case):
+        for name in _by_name()[1]: yield Group(name)
+
+    def run(self, ctx, case, group):
+        rmw_asm, rows = _by_name()
+        a = types.SimpleNamespace(fexc=ctx.need('fexc'), out=ctx.out, launch=ctx.launch_file)
+        host, runtime = build('natemu')
+        problems = check_row(a, host, runtime, rmw_asm, rows[group.name])
+        ctx.check(Check(group.name, 'fail' if problems else 'match', [str(p) for p in problems]))

@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """M2 checks: memory types (PAT, PWT/PCD, MTRRs) in the walker (boot-features plan, M2).
 
-    tests/system/run_m2.py --fexc FEXC --out DIR [--cpus 1 2] [--only qemu,types,devices,firmware,faults,litmus,cost]
-        [--k K --runs R --uc-cpus 2 3 4] [--host HOST --runtime RUNTIME]
+    tools/natemu-test run tests/system -k m2       (driver `run_m2:M2`; parameters only, cpus, k, runs, uc_cpus)
 
 The walker gives each leaf its PAT index (4*PAT + 2*PCD + PWT, SDM Vol.3 Table 14-11; PAT is bit 7 of a PTE, bit 12 of a
 2 MiB PDE); the page's effective type is that PAT entry combined with the MTRRs' type of its guest-physical address (Table
@@ -51,20 +50,21 @@ own accesses).
   (`litmus_cases`); on WB pages at 2 vCPUs that outcome must show (the control); at 2 vCPUs with one location UC and the
   other WB (a UC store before a WB load and a WB store before a UC load) never both old.
 - `cost` (reported): ns per iteration of MOV load, MOV store and LOCK ADD loops on a UC and a WB page.
-
-Writes DIR/m2.json; exit status 1 on any failure."""
+"""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import testkit.results as tkr  # noqa: E402
+from testkit.driver import Check, Driver, Group, build  # noqa: E402
+from dataclasses import dataclass, field  # noqa: E402
 from testkit import launch, program_harness  # noqa: E402
-import argparse, collections, json, os, pathlib, subprocess, sys
+import collections, json, pathlib, sys, types
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
-import run_slice1_vm as vm, run_slice3_vm as s3, smp, programs as P  # noqa: E402
+import smp, programs as P, natemu_smp, vcpu_checks, m2_programs  # noqa: E402
 from models import cpu_profile  # noqa: E402
+from m2_programs import (FIRMWARE, MTRR_MASK, MTRR_RANGES, PAT_LINUX, PAT_RESET, PROGRAMS, T, UC, UCM, WB, WC, WP,
+                         WT, bits, wrmsr)
 
 # ---- The SDM's rules (Vol.3 ch. 14), transcribed for the expectations ---------------------------------------------------
-UC, WC, WT, WP, WB, UCM = 0, 1, 4, 5, 6, 7
 NAME = {UC: 'UC', WC: 'WC', WT: 'WT', WP: 'WP', WB: 'WB'}
 # Table 14-7: MTRR type -> {PAT entry: effective type}.
 T14_7 = {UC: {UC: UC, UCM: UC, WC: WC, WT: UC, WB: UC, WP: UC},
@@ -72,12 +72,7 @@ T14_7 = {UC: {UC: UC, UCM: UC, WC: WC, WT: UC, WB: UC, WP: UC},
          WT: {UC: UC, UCM: UC, WC: WC, WT: WT, WB: WT, WP: WP},
          WB: {UC: UC, UCM: UC, WC: WC, WT: WT, WB: WB, WP: WP},
          WP: {UC: UC, UCM: WC, WC: WC, WT: WT, WB: WP, WP: WP}}
-PAT_RESET, PAT_LINUX = 0x0007_0406_0007_0406, 0x0407_0506_0007_0106   # Table 14-12; K mm/pat/memtype.c:344
 PA = 0xff_ffff_f000                                                   # MAXPHYADDR 40
-# The firmware's MTRR state for the VM's guest RAM (the launch's machine.ram; `set_ram`, from main, follows it; default 2 GiB).
-FIRMWARE = cpu_profile.load().mtrr_state(2 << 30)
-
-
 def mtrr_type(m, gpa):
     """14.11.4.1: E clear -> UC; below 1 MiB with FE -> the fixed field (Table 14-9); else the matching variable ranges
     (identical: that type; one UC: UC; WT with WB: WT; other overlaps undefined -> None); none: the default type."""
@@ -102,204 +97,7 @@ def page_type(m, pat, gpa, index):
     return T14_7[UC if t is None else t][pat >> 8 * index & 7]
 
 
-def bits(index, large=False):
-    """PWT (3), PCD (4) and PAT (7 in a PTE, 12 in a 2 MiB PDE) selecting PAT entry `index`."""
-    return (index & 1) << 3 | (index >> 1 & 1) << 4 | (index >> 2) << (12 if large else 7)
-
-
-def wrmsr(index, value): return P.msr_write(index, f'{value:#x}')
-
-
 # ---- qemu: system programs ----------------------------------------------------------------------------------------------
-T = lambda i, k: P.SYS_D(i) + 0x8000 + 0x1000 * k       # CPU i's eight test pages (identity-mapped frames)
-ALIAS = 0x40_0000                                       # linear 2 MiB region of table A's PD entry 2 -> frame 0x200000
-MTRR_RANGES = [(0x208, UC), (0x20a, WC), (0x20c, WT), (0x20e, WP)]   # variable ranges 4..7 over pages 0..3
-MTRR_MASK = 0xff_fffc_f800                              # 4 KiB, bits 17:16 ignored (every CPU's page k), V
-
-
-def access(a, tag):
-    """Data accesses of every kind at linear `a`, then a call to the code at a + 0xf00 (`add r11, k; jmp r13`)."""
-    return (f'    mov rbx, {a:#x}\n    mov rax, [rbx]\n    add r8, rax\n    mov [rbx + 8], r8\n    lock xadd [rbx + 16], r8\n'
-            f'    xchg [rbx + 24], r9\n    add r9, r8\n    movnti [rbx + 32], r9\n    sfence\n    clflush [rbx + 40]\n    clflushopt [rbx + 41]\n    clwb [rbx + 42]\n'
-            f'    lea rdi, [rbx + 0x40]\n    mov ecx, 32\n    mov eax, 0x5a\n    rep stosb\n    lea rsi, [rbx + 0x38]\n    lodsq\n'
-            f'    add r10, rax\n    mfence\n    add r10, [rbx + 0x800]\n    inc qword [rbx + 0x808]\n'
-            f'    lea r13, [rel .r{tag}]\n    mov rax, {a + 0xf00:#x}\n    jmp rax\n.r{tag}:\n')
-
-
-def pat_body(i):
-    ta, out = P.SYS_T(i, 0), wrmsr(0x277, PAT_LINUX)
-    out += ''.join(access(T(i, k), f'a{k}') for k in range(8))
-    # PWT|PCD in the PML4E, PDPTE and PDE above the pages and in CR3: the walk reads the tables with those types; the
-    # pages keep their own.
-    out += (f'    or qword [{ta:#x}], 0x18\n    or qword [{ta + 0x1000:#x}], 0x18\n    or qword [{ta + 0x2008:#x}], 0x18\n'
-            f'    mov rax, {ta | 0x18:#x}\n    mov cr3, rax\n')
-    out += ''.join(access(T(i, k), f'b{k}') for k in range(8))
-    for k in range(8):      # the same frames through a 2 MiB leaf with PAT index k (PDE 2 of table A)
-        alias = ALIAS + T(i, k) - 0x20_0000
-        out += f'    mov rax, {0x20_00e3 | bits(k, True):#x}\n    mov [{ta + 0x2010:#x}], rax\n    mov rax, {alias:#x}\n    invlpg [rax]\n'
-        out += access(alias, f'c{k}')
-    return out
-
-
-def mtrr_body(i):
-    cr0 = lambda op: f'    mov rax, cr0\n    {op} rax, 30\n    mov cr0, rax\n'
-    reload = '    mov rax, cr3\n    mov cr3, rax\n'
-    out = cr0('bts') + '    wbinvd\n' + reload + wrmsr(0x2ff, 0)
-    for k, (base, t) in enumerate(MTRR_RANGES):
-        out += wrmsr(base, T(0, k) | t) + wrmsr(base + 1, MTRR_MASK)
-    out += wrmsr(0x2ff, 0xc00) + '    wbinvd\n' + reload + cr0('btr')
-    out += ''.join(access(T(i, k), f'a{k}') for k in range(8))
-    out += P.msr_read(0x20a, 'r12') + P.msr_read(0x20b, 'r14') + P.msr_read(0x2ff, 'r15')
-    out += wrmsr(0x2ff, 0)                               # MTRRs disabled: all of memory UC
-    out += ''.join(access(T(i, k), f'b{k}') for k in range(8))
-    out += wrmsr(0x2ff, FIRMWARE[0x2ff]) + ''.join(wrmsr(b, 0) + wrmsr(b + 1, 0) for b, _ in MTRR_RANGES)
-    return out
-
-
-# UC forms (owner decision, November 2: uncached RAM keeps x86 strong ordering): every access form on UC pages, under the
-# reset PAT: page 0 UC (index 3), 1 WB, 2 UC (the stack), 3 UC- (index 2, UC with a WB MTRR), so 0|1 and 1|2 are WB/UC
-# boundaries in both orders.
-UC_PAGES = {0: 3, 1: 0, 2: 3, 3: 2}
-
-
-def uc_body(i):
-    u0, w1, u2, m3 = (T(i, k) for k in range(4))
-    return f"""    mov rax, cr4
-    or rax, 0x40600
-    mov cr4, rax
-    xor ecx, ecx
-    xor edx, edx
-    mov eax, 7
-    xsetbv
-    mov rbx, {u0:#x}
-    mov rbp, {w1:#x}
-    mov r12, {u2:#x}
-    mov r15, {m3:#x}
-    mov al, [rbx]
-    mov [rbx+1], al
-    mov ax, [rbx+2]
-    mov [rbx+4], ax
-    mov eax, [rbx+8]
-    mov [rbx+12], eax
-    mov rax, [rbx+16]
-    mov [rbx+24], rax
-    mov byte [rbx+0x20], 0x7f
-    mov qword [rbx+0x28], -5
-    movzx ecx, byte [rbx+5]
-    movsx rdx, word [rbx+6]
-    lea r8, [rcx+rdx]
-    mov r10, [r15+8]
-    mov [r15+16], r8
-    add [rbx+0x30], r8
-    inc dword [rbx+0x38]
-    not qword [rbx+0x40]
-    shl qword [rbx+0x48], 3
-    xor [rbx+0x50], r8d
-    neg byte [rbx+0x58]
-    bts qword [rbx+0x60], 5
-    btr dword [rbx+0x68], 3
-    setc byte [rbx+0x6c]
-    cmovnz r9, [rbx+0x70]
-    cmp qword [rbx+0x78], 7
-    adc r9, [rbx+0x80]
-    lock add [rbx+0x88], r8
-    lock xadd [rbx+0x90], r9
-    mov eax, [rbx+0x98]
-    lock cmpxchg [rbx+0x98], r8d
-    xchg [rbx+0xa0], r10
-    lock inc qword [rbx+0xa8]
-    lock bts qword [rbx+0xb8], 7
-    mov rdi, rbx
-    mov eax, [rdi+0xc0]
-    mov edx, [rdi+0xc4]
-    mov ebx, 0x11
-    mov ecx, 0x22
-    lock cmpxchg8b [rdi+0xc0]
-    mov rax, [rdi+0xd0]
-    mov rdx, [rdi+0xd8]
-    mov rbx, 0x33
-    mov rcx, 0x44
-    lock cmpxchg16b [rdi+0xd0]
-    mov rbx, rdi
-    cld
-    lea rsi, [rbp+0x100]
-    lea rdi, [rbx+0x200]
-    mov ecx, 24
-    rep movsb
-    lea rsi, [rbx+0x100]
-    lea rdi, [rbp+0x200]
-    mov ecx, 3
-    rep movsq
-    lea rsi, [rbx+0x300]
-    lodsq
-    add r8, rax
-    lea rdi, [r12+0x300]
-    stosq
-    mov ecx, 4
-    rep stosq
-    lea rsi, [rbx+0x340]
-    lea rdi, [r12+0x340]
-    mov ecx, 8
-    repe cmpsb
-    lea rdi, [rbx+0x380]
-    xor eax, eax
-    mov ecx, 16
-    repne scasb
-    add r9, rcx
-    movups xmm0, [rbx+0x400]
-    movaps [rbx+0x410], xmm0
-    paddd xmm0, [rbx+0x420]
-    movdqu [rbx+0x430], xmm0
-    movq xmm1, [rbx+0x440]
-    movd [rbx+0x448], xmm1
-    vmovups ymm2, [rbx+0x480]
-    vpaddd ymm2, ymm2, [rbx+0x4a0]
-    vmovdqu [rbx+0x4c0], ymm2
-    mov rax, 0x400921fb54442d18
-    mov [rbx+0x500], rax
-    fninit
-    fld qword [rbx+0x500]
-    fild dword [rbx+0x508]
-    fstp qword [rbx+0x510]
-    fstp tword [rbx+0x530]
-    fld tword [rbx+0x530]
-    fistp qword [rbx+0x518]
-    fnstsw [rbx+0x540]
-    mov r14, rsp
-    lea rsp, [r12+0x800]
-    push r8
-    push qword [rbx+0x18]
-    pop qword [rbx+0x600]
-    pop rcx
-    add r9, rcx
-    call .f
-    jmp .g
-.f:
-    add r9, 3
-    ret
-.g:
-    mov rsp, r14
-    mov rax, [rbx+0xffc]
-    add r8, rax
-    mov rax, [rbp+0xffd]
-    add r8, rax
-    mov [rbx+0xffa], r8
-    mov [rbp+0xffb], r9
-    movups xmm3, [rbp+0xff8]
-    movups [rbx+0xff4], xmm3
-    vmovups ymm4, [rbx+0xfe8]
-    vmovups [rbp+0xff0], ymm4
-    movnti [rbx+0x700], r8
-    sfence
-    clflush [rbx+0x708]
-    clflushopt [rbx+0x709]
-    clwb [rbx+0x70a]
-    mfence
-    lea r13, [rel .r]
-    mov rax, {u0 + 0xf00:#x}
-    jmp rax
-.r:
-"""
 
 
 def page_bytes(i, k):
@@ -308,9 +106,6 @@ def page_bytes(i, k):
     return {'addr': f'0x{T(i, k):x}', 'data': bytes(data).hex()}
 
 
-PROGRAMS = {'pat': (pat_body, lambda i: {T(i, k): T(i, k) | P.LEAF | bits(k) for k in range(8)}),
-            'mtrr': (mtrr_body, lambda i: {}),
-            'uc': (uc_body, lambda i: {T(i, k): T(i, k) | P.LEAF | bits(x) for k, x in UC_PAGES.items()})}
 # Non-WB types the SDM gives the test pages (each CPU's counts must include them); a UC access runs its instruction alone.
 # `mtrr`: pages 0..3 under the firmware's MTRRs plus MTRR_RANGES (default type UC, PAT entry 0 WB), by `page_type`: UC, WC,
 # WT, WP at 2 GiB; at 4 MiB the firmware's WB range 0 also covers them, so WC and WP meet WB (undefined: natemu's UC).
@@ -323,7 +118,7 @@ QEMU_TYPES = {'pat': {WC, UC, WP, WT}, 'mtrr': {page_type(_MTRR_PROGRAM, PAT_RES
 def set_ram(ram):
     """The firmware's MTRR state, and what derives from it, for a VM of `ram` bytes."""
     global FIRMWARE, _MTRR_PROGRAM, QEMU_TYPES
-    FIRMWARE = cpu_profile.load().mtrr_state(ram)
+    FIRMWARE = m2_programs.FIRMWARE = cpu_profile.load().mtrr_state(ram)
     _MTRR_PROGRAM = {**FIRMWARE, 0x2ff: 0xc00, **{b: T(0, k) | t for k, (b, t) in enumerate(MTRR_RANGES)},
                      **{b + 1: MTRR_MASK for b, _ in MTRR_RANGES}}
     QEMU_TYPES = {**QEMU_TYPES, 'mtrr': {page_type(_MTRR_PROGRAM, PAT_RESET, T(0, k), 0) for k in range(4)} - {WB}}
@@ -348,20 +143,20 @@ def qemu_cases(a):
             want = m2_expected.expected(name, n, prog)
             for extra in ([], [1]):
                 work = a.out / 'work' / f"{prog['name']}{'-1' if extra else ''}"
-                rc, out, err = s3.driver(a.host, a.runtime, a.fexc, s3.smp_description(prog), work, extra, timeout=300, launch=a.launch)
+                rc, out, err = program_harness.driver(a.host, a.runtime, a.fexc, natemu_smp.smp_description(prog), work, extra, timeout=300, launch=a.launch)
                 problems = [] if rc == 0 else [f'driver exit {rc}: {err.strip()[-300:]}']
                 for v, c in enumerate(out['cpus'] if out else []):
-                    end = s3.body_end(prog, smp.num(prog['cpus'][v]['rip']))
+                    end = natemu_smp.body_end(prog, smp.num(prog['cpus'][v]['rip']))
                     if c['stop'] != 'reached' or smp.num(c['rip']) != end:
                         problems.append(f"cpu{v} stopped {c['stop']} {c['reason']} at {c['rip']} (end {end:#x})")
-                    problems += [f'cpu{v} ' + p for p in s3.per_vcpu_checks(c)]
+                    problems += [f'cpu{v} ' + p for p in vcpu_checks.per_vcpu_checks(c)]
                     seen = c['stats'].get('k1', {}).get('memory_types', {})
                     missing = sorted(NAME[t] for t in QEMU_TYPES[name] if not seen.get(NAME[t]))
                     if missing: problems.append(f'cpu{v} memory_types {seen} lack {missing}')
                     steps = c['stats'].get('k1', {}).get('uncached', {}).get('steps')
                     if not steps: problems.append(f'cpu{v} ran no instruction alone for UC RAM (uncached {steps})')
                 if out and not problems:
-                    problems += smp.compare(prog, s3.vm_state(prog, out), want)
+                    problems += smp.compare(prog, natemu_smp.vm_state(prog, out), want)
                 yield f"{prog['name']}{' (max-block 1)' if extra else ''}", not problems, problems
 
 
@@ -370,7 +165,8 @@ CODE, PAGES = 0x10_0000, 0x30_0000
 
 
 def run(a, name, text, extra=(), ram=None):
-    """One run-program; `ram` (bytes) overrides the launch's machine.ram."""
+    """One run-program; `ram` (bytes) overrides the launch's machine.ram. `a.dry`: no VM (`M2.groups` wants the names)."""
+    if getattr(a, 'dry', False): return {'stop': 'skipped', 'reason': 'skipped'}
     r = program_harness.run_program(a, text, a.out / 'work' / name, extra, launch.sets({'machine.ram': hex(ram)} if ram else {}), timeout=300)
     return r.report if r.returncode == 0 else {'stop': 'driver', 'reason': r.stderr.strip()[-300:]}
 
@@ -468,7 +264,7 @@ def firmware_cases(a):
 def litmus_desc(prog, uc):
     """The driver description of litmus `prog` (`page` locations), the pages of the locations in `uc` UC (PWT|PCD: PAT
     index 3 under the reset PAT): entry mutations of the shared space, before the first `cpu` section."""
-    lines = s3.smp_description(prog).splitlines()
+    lines = natemu_smp.smp_description(prog).splitlines()
     at = lines.index('cpu')
     locs = P.family_locations(P.litmus_family(prog['name'].split('@')[0], prog['ncpu']), 'page')
     entries = [f'entry {P.SYNC + off:#x} 1 set {bits(3):#x}' for loc, off in sorted(locs.items()) if loc in uc]
@@ -494,7 +290,7 @@ def litmus_cases(a):
         for label, uc in (('uc', every), ('wb', set()), *((('mixed', {'x0'}),) if n == 2 else ())):
             hist, problems = collections.Counter(), []
             for r in range(a.runs):
-                rc, out, err = s3.driver(a.host, a.runtime, a.fexc, litmus_desc(prog, uc), a.out / 'work' / f"litmus-{label}@{n}-{r}", timeout=600, launch=a.launch)
+                rc, out, err = program_harness.driver(a.host, a.runtime, a.fexc, litmus_desc(prog, uc), a.out / 'work' / f"litmus-{label}@{n}-{r}", timeout=600, launch=a.launch)
                 if rc: problems.append(f'driver exit {rc}: {err.strip()[-300:]}'); continue
                 problems += [f"cpu{v} stopped {c['stop']} {c['reason']}" for v, c in enumerate(out['cpus']) if c['stop'] != 'reached']
                 got = {'memory': [{'addr': smp.num(m['addr']), 'data': bytes.fromhex(m['data'])} for m in out['cpus'][0]['memory']]}
@@ -616,36 +412,42 @@ def devices_cases(a):
             yield f'device-{label}-{k}', ok, {k2: out.get(k2) for k2 in ('stop', 'reason', 'devices')}
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--cpus', type=int, nargs='+', default=[1, 2])
-    ap.add_argument('--only', type=lambda s: s.split(','), default=['qemu', 'types', 'devices', 'firmware', 'faults', 'litmus', 'cost'])
-    ap.add_argument('--k', type=int, default=10_000, help='litmus: iterations per run')
-    ap.add_argument('--runs', type=int, default=2, help='litmus: runs per cell')
-    ap.add_argument('--uc-cpus', type=int, nargs='+', default=[2, 3, 4], help='litmus: vCPU counts')
-    ap.add_argument('--host')
-    ap.add_argument('--runtime')
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    if not (a.host and a.runtime): a.host, a.runtime = program_harness.release_build()
-    set_ram(program_harness.ram_bytes(a))
-    results, failures = [], []
-    for part, cases in (('types', types_cases), ('devices', devices_cases), ('firmware', firmware_cases), ('qemu', qemu_cases),
-                        ('faults', uc_fault_cases), ('litmus', litmus_cases), ('cost', cost_cases)):
-        if part not in a.only: continue
-        for name, ok, detail in cases(a):
-            results.append({'case': name, 'ok': ok, 'detail': detail})
-            print(f"{name}: {'ok' if ok else 'FAIL'} {'' if ok else json.dumps(detail)[:600]}", flush=True)
-            if not ok: failures.append(name)
-    (a.out / 'm2.json').write_text(json.dumps({'results': results, 'failures': failures}, indent=1) + '\n')
-    tkr.from_entries([{'name': r['case'], 'outcome': 'match' if r['ok'] else 'fail', 'diffs': [] if r['ok'] else [json.dumps(r['detail'], default=str)[:600]]} for r in results]).write(a.out / 'results.json')
-    print(f'{len(results)} cases, {len(failures)} failures')
-    sys.exit(1 if failures else 0)
+PARTS = (('types', types_cases), ('devices', devices_cases), ('firmware', firmware_cases), ('qemu', qemu_cases),
+         ('faults', uc_fault_cases), ('litmus', litmus_cases), ('cost', cost_cases))
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+class M2(Driver):
+    """One group per part; its checks are the part's cases."""
+
+    @dataclass
+    class Params:
+        only: list = field(default_factory=lambda: ['qemu', 'types', 'devices', 'firmware', 'faults', 'litmus', 'cost'])
+        cpus: list = field(default_factory=lambda: [1, 2])
+        k: int = 10_000                                                 # litmus: iterations per run
+        runs: int = 2                                                   # litmus: runs per cell
+        uc_cpus: list = field(default_factory=lambda: [2, 3, 4])        # litmus: vCPU counts
+
+    def groups(self, ctx, case):
+        p = case.params
+        if unknown := set(p.only) - {part for part, _ in PARTS}: raise ValueError(f'no part {", ".join(sorted(unknown))}')
+        for part, cases in PARTS:
+            if part not in p.only: continue
+            # `qemu` and `litmus` start their VMs through s3.driver: their names are written here, as the generators make them.
+            if part == 'qemu':
+                names = [f"m2-{name}@{n}{' (max-block 1)' if extra else ''}" for n in p.cpus for name in PROGRAMS for extra in ([], [1])]
+            elif part == 'litmus':
+                names = [f"litmus-sb@{n}-{label}" for n in p.uc_cpus for label in ('uc', 'wb', *(('mixed',) if n == 2 else ()))]
+            else:       # `dry`: `run` starts no VM and the generator still names every case
+                names = [n for n, _, _ in cases(types.SimpleNamespace(dry=True, out=ctx.out))]
+            yield Group(part, checks=tuple(names))
+
+    def run(self, ctx, case, group):
+        p = case.params
+        host, runtime = build('natemu')
+        a = types.SimpleNamespace(out=ctx.out, launch=ctx.launch_file, host=host, runtime=runtime, fexc=ctx.need('fexc'),
+                                  cpus=p.cpus, k=p.k, runs=p.runs, uc_cpus=p.uc_cpus)
+        set_ram(program_harness.ram_bytes(a))
+        for name, ok, detail in dict(PARTS)[group.name](a):
+            # A passed `cost` case keeps its figures in the note.
+            ctx.check(Check(name, 'match' if ok else 'fail', [] if ok else [json.dumps(detail, default=str)[:600]],
+                            json.dumps(detail) if ok and group.name == 'cost' else ''))

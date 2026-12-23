@@ -1,6 +1,5 @@
-"""testkit.program_harness: the common run-program options and one invocation reading its settings from the launch file."""
+"""testkit.program_harness: one run-program invocation reading its settings from the launch file."""
 import json
-import pathlib
 import sys
 import types
 
@@ -10,8 +9,6 @@ from testkit import launch, program_harness as ph
 FAKE = r'''#!{python}
 import json, pathlib, sys
 pathlib.Path(sys.argv[0] + '.argv').write_text(json.dumps(sys.argv[1:]))
-print('s3b: {{"a": 1}}', file=sys.stderr)
-print('s3b: {{"a": 2}}', file=sys.stderr)
 print(json.dumps({{'stop': 'reached', 'gpr': ['0x1', 2, '0x3']}}))
 '''
 
@@ -20,12 +17,6 @@ def _fake(tmp_path):
     f = tmp_path / 'host'
     f.write_text(FAKE.format(python=sys.executable)); f.chmod(0o755)
     return f
-
-
-def test_options_are_the_common_ones():
-    a = ph.options('doc').parse_args(['--fexc', 'f', '--out', 'o', '--launch', 'l.toml'])
-    assert (a.fexc, a.out, a.launch, a.host, a.runtime, a.only, a.cpus) == \
-        (pathlib.Path('f'), pathlib.Path('o'), pathlib.Path('l.toml'), None, None, None, [1, 2, 4])
 
 
 def test_run_program_command_line(tmp_path):
@@ -45,15 +36,6 @@ def test_a_run_without_a_launch_passes_no_config(tmp_path):
     a = types.SimpleNamespace(host=_fake(tmp_path), runtime='rt', fexc='f')
     ph.run_program(a, '', tmp_path / 'w')
     assert '--config' not in json.loads((tmp_path / 'host.argv').read_text())
-
-
-def test_gprs_reads_the_report():
-    assert ph.gprs({'gpr': ['0x10', 3]}) == [16, 3]
-
-
-def test_parse_kv_json_takes_the_last_line_with_the_prefix():
-    assert ph.parse_kv_json('x\ns3b: {"a": 1}\ns3b: {"a": 2}\ny', 's3b: ') == {'a': 2}
-    assert ph.parse_kv_json('nothing', 's3b: ') is None
 
 
 def test_a_timeout_is_a_run_with_no_report(tmp_path):

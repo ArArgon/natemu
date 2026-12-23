@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """guest-paper: a Paper (Minecraft server) start under natemu, from inputs the framework fetches (docs/dev/benchmarks.md).
 
-    tests/bench/run_paper.py run --inputs IO5_INPUTS --paper-inputs PAPER_INPUTS --out DIR --launch LAUNCH --natemu NATEMU
-                             [--vcpus 4] [--ram 2] [--starts 2] [--boots 3] [--perf-log]
-                             [--natemu-set KEY=VALUE ...]  (passed on to natemu as --set KEY=VALUE)
+Driver: run_paper:Paper (tests/bench/family.toml). Parameters: vcpus, ram (GiB), starts, boots, perf_log.
 
 --launch is the case's launch file (the framework's {launch}): the resident and fexc, no compile cache, the PTY console
 (serial.stdin), the network and entropy devices, the root disk's place and the case's fixed settings: speculation barriers
@@ -40,21 +38,23 @@ fast path for yet (a start takes about 5x as long; an experiment in docs/writabl
 OUT/bench.jsonl (one line). Exit 0 when every boot ended cleanly and every start reached "Done"; 3 when another VM ran
 during a timed boot (contended: not comparable); 1 otherwise."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import argparse
 import json
 import os
 import re
 import shutil
-import signal
 import statistics
-from pathlib import Path
 
 from io_common import digest, write_json
 from testkit.cache import clone
 from testkit.launch import stop_group
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
-from run_io5 import CMDLINE, DISK_BYTES, launch, others, serve_files, stderr_log
+from testkit.cloud_image import CMDLINE, DISK_BYTES, launch, stderr_log
+from testkit.contention import others
+from testkit.guest_files import serve_files
+import dataclasses, types
+from testkit import driver as drivers, inputs as tinputs
+from testkit.driver import Check, Driver, Group
 
 JDK_VERSION = '25.0.5.1+2-1~deb13u1'          # openjdk-25-jre-headless, among the paper-deb-* packages (snapshot 20261120T000000Z)
 JAR = 'paper-26.3-257.jar'
@@ -144,7 +144,7 @@ def natemu_launch(args, disk, phase) -> LaunchFile:
 
 def phase_command(args, disk, phase) -> Natemu:
     """natemu for this phase: its launch file and the `--set` words of the case's `--natemu-set`, its files in OUT/PHASE/. The
-    console is the terminal (serial.stdin): tests/io/run_io5.py's launch() talks to it on natemu's pty console."""
+    console is the terminal (serial.stdin): testkit.cloud_image.launch() talks to it on natemu's pty console."""
     return Natemu(args.natemu, natemu_launch(args, disk, phase), args.out / phase,
                   [w for kv in getattr(args, 'natemu_set', []) for w in ('--set', kv)])
 
@@ -247,25 +247,25 @@ def run(args):
     return 0 if result['pass'] else 1
 
 
-def main():
-    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = a.add_subparsers(dest='cmd', required=True)
-    r = sub.add_parser('run')
-    r.add_argument('--inputs', type=Path, required=True, help='the io5-inputs folder (disk.raw, vmlinuz, initrd.img)')
-    r.add_argument('--paper-inputs', type=Path, required=True, help='the paper-inputs folder (testkit/inputs.py:paper_inputs)')
-    r.add_argument('--out', type=Path, required=True)
-    r.add_argument('--launch', type=Path, required=True, help="the case's launch file (the framework's {launch})")
-    r.add_argument('--natemu', type=Path, required=True)
-    r.add_argument('--vcpus', type=int, default=4); r.add_argument('--ram', type=int, default=2, help='GiB')
-    r.add_argument('--starts', type=int, default=2, help='timed starts in each timed boot')
-    r.add_argument('--boots', type=lambda v: max(1, int(v)), default=3, help='timed boots (the median per start position is reported)')
-    r.add_argument('--perf-log', action='store_true', help="natemu's timing log of each boot, OUT/perf-PHASE.log (a profile, not a timing)")
-    r.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE', help='natemu: passed on as --set KEY=VALUE (the bench harness turns the platform devices off with it)')
-    args = a.parse_args()
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
-    return run(args)
+class Paper(Driver):
+    @dataclasses.dataclass
+    class Params:
+        vcpus: int = 4
+        ram: int = 2                    # GiB
+        starts: int = 2                 # timed starts in each timed boot
+        boots: int = 3                  # timed boots (the median per start position is reported)
+        perf_log: bool = False          # natemu's timing log of each boot, OUT/perf-PHASE.log (a profile, not a timing)
 
+    def groups(self, ctx, case):
+        return [Group(case.name)]
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+    def run(self, ctx, case, group):
+        disks = ctx.out / 'inputs-src'      # writable: the run clones disk.raw, keeping its mode, and grows the clone
+        tinputs.writable_clone(ctx.need('io5-inputs'), disks)
+        ctx.need('natemu')
+        args = types.SimpleNamespace(**dataclasses.asdict(case.params), inputs=disks, paper_inputs=ctx.need('paper-inputs'),
+                                     out=ctx.out, launch=ctx.launch_file, natemu=drivers.natemu().stub, natemu_set=[])
+        args.boots = max(1, args.boots)
+        rc = run(args)
+        why = 'contended: another VM ran during the measurement' if rc == 3 else f'exit {rc}: see the log and result.json in {ctx.out}'
+        ctx.check(Check(case.name) if rc == 0 else Check(case.name, 'fail', [why]))

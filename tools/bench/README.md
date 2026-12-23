@@ -4,17 +4,20 @@ Steady-state ns per guest instruction of six small x86-64 loops under **`qemu-sy
 (binding yardstick) and, reported only, **`qemu-x86_64` linux-user** in the pinned container. natemu runs the identical bytes later.
 
     python3 tools/bench/build_bench.py                    # (re)assemble bodies -> benchmarks.json   (needs nasm)
-    python3 tools/bench/run_qemu.py --out DIR [--reps 7] [--scale 1.0] [--bench int,mem64] [--no-linux-user] [--no-system]
+    tools/natemu-test run --tier bench tests/bench -k micro-qemu      # the measurement (run_qemu.py)
 
-Needs: `brew install qemu` (pinned in `DIR/manifest.json`: version, binary SHA-256, dependencies), `nasm`, `cc`, Docker (linux-user
-column; image and QEMU hash are the ones `tools/reference/ref.py` pins). Results go to `DIR/results.json`; the run prints a table.
+`--set param.reps=N` and `param.scale=X` change a run; `param.linux_user=true` adds the linux-user column, which the case leaves out.
+
+Needs: `brew install qemu` (recorded in `manifest.json`: version, binary SHA-256, dependencies), `nasm`, `cc`, Docker
+(linux-user column; image and QEMU hash are the ones `tools/reference/ref.py` pins). Results go to `results.json` in the
+case's output folder; the run prints a table.
 
 ## Files
 
 - `bodies/*.asm`, `benchmarks.json`: the benchmarks (bytes are authoritative; position independent; fall through at the end).
 - `stub.asm`: bare-metal boot stub. `model.c`: independent native model (final GPRs + exact dynamic instruction count).
 - `attribution/` (S2g): word classes per benchmark, native class-removed variants and array-size sweeps (see the last section).
-- `run_qemu.py` (harness), `lu_entry.py` (timing loop inside the container), `build_bench.py` (assemble, json, helpers).
+- `run_qemu.py` (the measurement), `lu_entry.py` (timing loop inside the container), `build_bench.py` (assemble, json, helpers).
 
 ## Benchmarks
 
@@ -55,8 +58,8 @@ timing) and writes 0xf4 (`isa-debug-exit`, process exit code 1). The harness rea
 
 ## Method
 
-Per benchmark the image runs at N, 2N, 4N (`n_default` x `--scale`, sized so 4N takes about 1-2 s), the three interleaved across
-all benchmarks and repeated `--reps` times after one discarded warm-up round. Wall time is `perf_counter` around the process
+Per benchmark the image runs at N, 2N, 4N (`n_default` x `scale`, sized so 4N takes about 1-2 s), the three interleaved across
+all benchmarks and repeated `reps` times after one discarded warm-up round. Wall time is `perf_counter` around the process
 (system) or around the QEMU process inside the container (linux-user, so docker start/attach is excluded). Per repetition the slope of
 time against exact dynamic instruction count over the three points is the ns/instruction (startup falls into the intercept,
 reported as `startup_s`); ns/iteration is the same fit against N. Reported: median over repetitions, spread as (max-min)/median
@@ -83,10 +86,10 @@ thermal) is recorded at start and end.
 
 ## natemu (`run_natemu.py`, S2c measurement)
 
-    python3 tools/bench/run_natemu.py --fexc FEXC --out DIR [--reps 5] [--scale 1.0] [--bench int,mem64] [--max-block N]
+    tools/natemu-test run --tier bench tests/bench -k micro-natemu    # --set param.reps, scale, max_block
 
 The same `benchmarks.json` programs through natemu's program driver (`natemu-host RUNTIME run-program`, the general execution
-path: resident code cache, linking, dispatcher), at N and 2N (`n_default` x `--scale`), interleaved, `--reps` rounds after a
+path: resident code cache, linking, dispatcher), at N and 2N (`n_default` x `scale`), interleaved, `reps` rounds after a
 discarded warm-up. ns/insn = (t(2N) - t(N)) / (insns(2N) - insns(N)) per round, process wall time; median and range. Every run's
 final GPRs must equal `model()` and stop at the program end; N and 2N must compile the same blocks and make the same resident
 entries and links (only the dispatcher's L1 hits of computed exits, `ret`, may grow with N). No tuning: measurement only.
@@ -225,24 +228,24 @@ measurement, verification and record fields are unchanged; natemu now runs as th
 boot-linux`, which had the same 60 s watchdog and default code cache). Kernel and initramfs are arguments; nothing defaults
 to a folder.
 
-    python3 tools/bench/run.py --out DIR --name NAME --emu natemu --vcpus 1 --bench zstd --kernel BZIMAGE --initrd bench.cpio \
-        --launch LAUNCH.toml
-    python3 tools/bench/boot.py --out DIR --name NAME --emu natemu --vcpus 1 --kernel BZIMAGE --initrd INSTALLER_INITRD \
-        --launch LAUNCH.toml
+    python3 tools/vmlock.py exclusive python3 tools/bench/run.py --out DIR --name NAME --emu natemu --vcpus 1 \
+        --bench zstd --kernel BZIMAGE --initrd bench.cpio --launch LAUNCH.toml
+    python3 tools/vmlock.py exclusive python3 tools/bench/boot.py --out DIR --name NAME --emu natemu --vcpus 1 \
+        --kernel BZIMAGE --initrd INSTALLER_INITRD --launch LAUNCH.toml
 
 `--launch` is a natemu launch file with `engine.fexc`, `engine.runtime` and `engine.compile_cache` (`"off"` for the benchmarks); the
 tools set the kernel, command line, vCPUs, RAM and serial file on it and start natemu through `testkit.launch`, its own files in
 `DIR/NAME/`. Under the framework the bench cases declare it in `tests/bench/family.toml` (`[suite.cases.<name>.launch]`).
 
-`run.py`: one boot of the bench initramfs (the framework's `bench-image`, built on the reference box; that image adds
+`run.py`: one boot of the bench initramfs (the framework's `bench-image`; that image adds
 `cray-strict` to the November 5 image and leaves every other benchmark unchanged), the benchmark run twice
 in the guest, each timed START to END on the serial console (`wall_s`, `wall2_s`; the guest's own `guest_s`, `guest2_s`;
 per phase `phases`, `phases2`) and verified (`verified1`, `verified2`); a line per boot in DIR/bench.jsonl. `boot.py`: the
 Debian boot timed from process start to its end-point line (the installer's "Select a language", or the root-fs panic
 without an initrd), `wall_s`, a line per boot in DIR/boots.jsonl. Both record `contended` (foreign VM processes seen every
 0.5 s through `vms.sh`, whose own command line names no VM binary) and exit 0 good, 1 not reached or not verified, 3 good
-but contended. QEMU (`--emu qemu-multi|qemu-single`) uses the November 3 qcmp board and CPU model. Run each boot under the
-VM lock (`python3 tools/vmlock.py exclusive ...`) with no other VM running.
+but contended. QEMU (`--emu qemu-multi|qemu-single`) uses the November 3 qcmp board and CPU model. `vmlock.py` queues
+a boot started by hand with the framework's work and runs it in the framework's Python.
 
 The older scripts (these two originals, their campaign drivers and the other campaigns' scripts)
 use the older command lines: the stub's positional `natemu RUNTIME FEXC BZIMAGE [OPTIONS]`, which the stub no longer

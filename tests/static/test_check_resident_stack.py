@@ -1,10 +1,12 @@
 """Self-test of check_resident_stack.py: synthetic listings for the call-graph rules, and corruptions of the real
-runtime's listing (skipped when the release runtime is not built) that each must be refused."""
+runtime's listing (the framework's build) that each must be refused."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import pathlib, re, subprocess, sys, unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import check_resident_stack as c, objdump_listing  # noqa: E402
 import check_resident_stack as c  # noqa: E402
+from testkit import artifacts  # noqa: E402
 
 TOPS = {'STACK_TOP': 0x8000_4005_4000, 'EXCEPTION_STACK_TOP': 0x8000_4006_4000}
 
@@ -21,7 +23,7 @@ def listing(funcs):
 
 
 def graph(funcs):
-    return c.analyse(*c.parse(listing(funcs)), TOPS)
+    return c.analyse(*objdump_listing.parse(listing(funcs)), TOPS)
 
 
 class Synthetic(unittest.TestCase):
@@ -65,14 +67,10 @@ class Synthetic(unittest.TestCase):
         self.assertTrue(any('middle' in p for p in c.depth(info, 'a')[2]))
 
 
-RUNTIME = c.DEFAULT
-
-
-@unittest.skipUnless(RUNTIME.exists(), 'release runtime not built')
 class Binary(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.text = subprocess.run(['objdump', '-d', '-C', '--no-show-raw-insn', str(RUNTIME)], check=True,
+        cls.text = subprocess.run(['objdump', '-d', '-C', '--no-show-raw-insn', str(artifacts.natemu().runtime)], check=True,
                                   capture_output=True, text=True).stdout
 
     def mutate(self, pattern, replacement, count=1):

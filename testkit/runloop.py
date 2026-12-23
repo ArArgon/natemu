@@ -2,7 +2,7 @@
 
 The controller groups runnable CaseItems into units (family, suite, variant; up to `batch` items), prepares what they
 need (testkit.prepare), submits one claim per unit to the machine pool, and starts each granted unit as a worker
-subprocess (`python -m pytest --testkit-worker IDS`). Workers write serialized reports to a JSON-lines file, which the
+subprocess (`python -m pytest --testkit-worker IDS`; a driver's groups: `python -m testkit.worker SPEC`). Workers write serialized reports to a JSON-lines file, which the
 controller replays into its own session, so pytest's terminal output, JUnit and exit status work unchanged. Items that
 will not run (excluded, not runnable, stale lock, unpreparable) are reported by the controller itself.
 """
@@ -12,6 +12,7 @@ import fcntl
 import json
 import os
 import pathlib
+import shutil
 import signal
 import subprocess
 import sys
@@ -22,8 +23,9 @@ import uuid
 import pytest
 from _pytest.reports import TestReport
 
-from testkit import contention, durations, host, known_bugs, paths
-from testkit.collect import CaseItem
+from testkit import contention, durations, host, known_bugs, paths, report, settings
+from testkit.collect import CaseItem, CheckItem, check_id, sub_report
+from testkit.harness import SubResult
 from testkit.sched import pool as poolmod
 from testkit.sched.policy import GATE, INTERACTIVE, Request
 
@@ -43,11 +45,16 @@ class Unit:
         self.n, self.items, self.req, self.env, self.timeout = n, items, req, env, timeout
         self.proc = self.grant = self.started = self.vmlock = None
         self.first_test = self.ended = None
+        self.current = None         # the node id the worker last started (status)
         self.lock_wait = None       # since when a granted start waits for the VM lock held by a hand run
         self.foreign = {}           # exclusive units: busy processes outside the run (testkit.contention), name -> peak %cpu
         self.sampled = 0.0
         self.offset = 0
         self.done = set()
+        # a driver's unit: its groups, the ones the worker started and finished, the one it is in and since when
+        self.groups = list(dict.fromkeys(i.group for i in items)) if items and isinstance(items[0], CheckItem) else []
+        self.ran, self.group, self.since = set(), None, None
+        self.again = False          # it runs what a worker that died had not started
 
 
 def run_dir(config) -> pathlib.Path:
@@ -85,9 +92,12 @@ def build_units(items, config, pool) -> tuple[list[Unit], list[tuple[CaseItem, s
     for k in order:
         g = groups[k]
         s = g[0].suite
-        for i in range(0, len(g), max(1, s.batch)):
-            chunk = g[i:i + s.batch]
-            exp = [table.get(it.nodeid, it.harness.expected(it.case) if hasattr(it.harness, 'expected') else None) for it in chunk]
+        # A driver's exclusive case is one unit: each window drains the machine first, so the case waits for one, not one
+        # for every few groups (283 of a few seconds each for smp/smp).
+        alone = isinstance(g[0], CheckItem) and claims_window(it_needs(g[0]), pool)
+        for chunk in [g] if alone else chunks(g, max(1, s.batch)):
+            exp = [table.get(it.nodeid, it.harness.expected(it.case) if hasattr(it.harness, 'expected') else None)
+                   for it in chunk]
             unrecorded = any(table.get(it.nodeid) is None for it in chunk)
             if None in exp and known.get(k):
                 mean = sum(known[k]) / len(known[k])
@@ -95,20 +105,17 @@ def build_units(items, config, pool) -> tuple[list[Unit], list[tuple[CaseItem, s
             nd = it_needs(chunk[0])
             run = run_dir(config).name
             req = Request(id=f'{run}:{uuid.uuid4().hex}', owner_pid=os.getpid(), cores=_cores(nd.cores, pool.cfg),
-                          exclusive=nd.exclusive, perf=nd.perf or nd.dedicated, priority=prio,
+                          exclusive=claims_window(nd, pool), perf=nd.perf, priority=prio,
                           asked=time.time(), expected=None if None in exp else sum(exp),
                           label=f'{g[0].fam.name}/{s.name}' + (f'/{chunk[0].case}' if s.kind == 'bench' else '')
-                                + (f'[{g[0].variant.id}]' if g[0].variant.params else ''),
+                                + (f'[{g[0].variant.id}]' if g[0].variant.id else ''),
                           worktree=paths.repo_root().name, run=run)
-            if getattr(nd, 'mixed', False) and pool.unsatisfiable(req) and req.cores <= pool.cfg.p_cores + pool.cfg.e_cores \
-                    and not host.efficiency_cores_lack_tso(host.detect().chip):
-                req = dataclasses.replace(req, exclusive=True)
             if pool.unsatisfiable(req):
                 refused += [(it, 'not-runnable', f'needs {req.cores} cores; this machine has {pool.cfg.p_cores} '
                                                  f'performance and {pool.cfg.e_cores} efficiency cores') for it in chunk]
                 continue
             env = {} if s.kind == 'bench' else dict(NO_RAW_CACHES)   # placement settings reach natemu through its harness
-            h = chunk[0].harness                            # a case may set its own timeout (runner cases: `timeout = N`)
+            h = chunk[0].harness                            # a case may set its own timeout
             own = [h.case_timeout(it.fam, it.suite, it.case) for it in chunk] if hasattr(h, 'case_timeout') else []
             timeout = max([float(x) for x in own if x] or [float(s.params.get('timeout', 3600))])
             units.append(Unit(len(units), chunk, req, env, timeout))
@@ -125,6 +132,23 @@ def build_units(items, config, pool) -> tuple[list[Unit], list[tuple[CaseItem, s
     t0 = time.time()
     for i, u in enumerate(units): u.req = dataclasses.replace(u.req, asked=t0 + i * 1e-6)
     return units, refused
+
+
+def claims_window(nd, pool) -> bool:
+    """The machine to itself: a case that asks for it, or a `mixed` one that needs both core classes here."""
+    if nd.exclusive or not getattr(nd, 'mixed', False): return nd.exclusive
+    req = Request(id='', owner_pid=0, cores=_cores(nd.cores, pool.cfg), perf=nd.perf)
+    return pool.unsatisfiable(req) and req.cores <= pool.cfg.p_cores + pool.cfg.e_cores \
+        and not host.efficiency_cores_lack_tso(host.detect().chip)
+
+
+def chunks(items: list, n: int) -> list[list]:
+    """`items` in batches of n; a driver's checks in batches of n whole groups."""
+    if not isinstance(items[0], CheckItem): return [items[i:i + n] for i in range(0, len(items), n)]
+    by = {}
+    for it in items: by.setdefault(it.group, []).append(it)
+    names = list(by)
+    return [[it for name in names[i:i + n] for it in by[name]] for i in range(0, len(names), n)]
 
 
 def it_needs(item):
@@ -152,6 +176,7 @@ class Controller:
         except (OSError, ValueError, KeyError): t0 = time.time()
         self.t = {'run': rd.name, 'started': t0, 'units': []}      # testkit.timings
         self.config._testkit_timings = self.t
+        self.progress = None
 
     def save_timings(self) -> None:
         """Never stops the run: a failed write (a full disk) only loses the times."""
@@ -171,13 +196,40 @@ class Controller:
                 'granted': u.started, 'first_test': u.first_test, 'ended': u.ended,
                 **({'foreign_load': contention.summary(u.foreign)} if u.foreign else {})}
 
+    def check_tools(self, live) -> None:
+        """Ends the session, before anything is prepared or started, when this Mac lacks a tool the cases need (testkit.uses)."""
+        from testkit import uses
+        if not (why := uses.missing_tools(live)): return
+        tr = self.config.pluginmanager.get_plugin('terminalreporter')
+        if tr: tr.write_line(f'testkit: {why}', red=True)
+        pytest.exit('testkit: missing tools (listed above)', returncode=1)
+
+    def save_progress(self, running) -> None:
+        """<run>/progress.json, what `natemu-test status` shows of a going run: the tests passed and failed so far (after
+        known bugs) and, per running unit (by its claim's id), the test it is in. Written when it changes; never stops
+        the run."""
+        summary = self.config.pluginmanager.get_plugin('testkit-summary')
+        ids = self.ids = getattr(self, 'ids', None) or {i.nodeid for i in self.session.items}      # tens of thousands, ten times a second
+        got = [o for n, o in summary.outcome.items() if n in ids] if summary else []
+        data = {'total': len(ids), 'passed': sum(o in ('passed', 'reused', 'measured', 'flaky') for o in got),
+                'failed': sum(o in report.GATE_FAILS for o in got),
+                'units': {u.req.id: {'test': u.current, 'items': len(u.items), 'done': len(u.done)} for u in running}}
+        if data == self.progress: return
+        try:
+            f = self.dir.parent / 'progress.json'
+            tmp = f.with_suffix('.tmp'); tmp.write_text(json.dumps(data)); tmp.replace(f)
+            self.progress = data
+        except OSError as e:
+            print(f'testkit: could not record progress: {e}', file=sys.stderr)
+
     def prepare_only(self) -> None:
         """`natemu-test prepare` (spec R14.4): build and fetch what the selected items need, under the same shared claim and
         rules as a run, and run nothing. An item whose requirements failed is reported with its category; the others
         are not reported at all."""
-        from testkit import prepare
+        from testkit import prepare, uses
         live = [i for i in self.session.items if isinstance(i, CaseItem) and not i.preset and not i.launch_error]
         self.t['collected'] = time.time()
+        self.check_tools(live)
         self.t['prepare'] = rec = {'start': time.time()}
         try: failed = prepare.prepare(live, self.pool, self.config, rec)
         finally: rec['end'] = time.time()
@@ -188,8 +240,7 @@ class Controller:
                 self.session.testsfailed += 1
         tr = self.config.pluginmanager.get_plugin('terminalreporter')
         if tr:
-            n = len({r for it in live for r in (it.harness.requirements(it.fam, it.suite, it.variant)
-                                               if hasattr(it.harness, 'requirements') else [])})
+            n = len({r for it in live for r, _ in uses.requirements(it)})
             tr.write_line(f'testkit: prepared {n} requirement(s) for {len(live)} item(s); '
                           f'{len({f[1] for f in failed.values()})} failed' if failed else
                           f'testkit: prepared {n} requirement(s) for {len(live)} item(s); nothing run')
@@ -197,12 +248,13 @@ class Controller:
     def run(self) -> None:
         items = self.session.items
         self.t['collected'] = time.time()
+        live = [i for i in items if isinstance(i, CaseItem) and not i.preset and not i.launch_error]
+        self.check_tools(live)
         # an item whose launch table cannot be rendered fails here, before any unit starts (testkit.launchfile)
         plain = [i for i in items if not isinstance(i, CaseItem) or i.preset or i.launch_error]
         for i in plain:
             i.ihook.pytest_runtest_protocol(item=i, nextitem=None)
         if plain: self.t['plain'] = [self.t['collected'], time.time()]
-        live = [i for i in items if isinstance(i, CaseItem) and not i.preset and not i.launch_error]
         from testkit import prepare
         self.t['prepare'] = rec = {'start': time.time()}
         try: failed = prepare.prepare(live, self.pool, self.config, rec)
@@ -210,6 +262,8 @@ class Controller:
         for it in live:
             if it.nodeid in failed: report_without_running(it, *failed[it.nodeid])
         live = [i for i in live if i.nodeid not in failed]
+        live = self.make_groups(live, rec)
+        rec['end'] = time.time()
         units, refused = build_units(live, self.config, self.pool)
         self.units = units
         for it, c, r in refused: report_without_running(it, c, r)
@@ -225,15 +279,57 @@ class Controller:
                 for u in list(running):
                     self.tail(u)
                     self.watch(u)
-                    if u.proc.poll() is not None or time.time() - u.started > u.timeout:
-                        self.finish(u); running.remove(u)
+                    if u.proc.poll() is not None or time.time() - (u.since or u.started) > u.timeout:
+                        running.remove(u)
+                        if more := self.finish(u): units.append(more); waiting.append(more); self.pool.submit(more.req)
+                self.save_progress(running)
                 self.show_waiting(waiting, running)
                 time.sleep(POLL)
         finally:
             self.kill(*running)
             for u in running: reap_vm_groups(self.dir / f'{u.n}.vms')    # a worker that did not stop its VM in time
             for u in waiting + running: self.pool.release(u.req.id)
+            self.save_progress([])
             self.save_timings()
+            shutil.rmtree(self.dir.parent / 'groups', ignore_errors=True)       # hundreds of MB, made again by the next run
+
+    def make_groups(self, live: list, rec: dict) -> list:
+        """The items that can run, each driver's check with its group: `groups` of every selected case has run and announces exactly
+        the locked checks. The others are reported."""
+        from testkit import groups, prepare
+        from testkit.harness import driver as harness
+        mine, jobs = {}, {}
+        for it in live:
+            if isinstance(it, CheckItem): mine.setdefault((it.suite.name, it.case, it.variant.id, it.fam.name), []).append(it)
+        for (_, case, variant, _), its in mine.items():
+            jobs.setdefault((its[0].fam.name, its[0].suite.name, case), (its[0].fam, its[0].suite, case, []))[3].append(variant)
+        if not jobs: return live
+        made, n = {}, min(4, len(jobs), self.pool.cfg.p_cores)
+        done = lambda job, s, ok: rec['reqs'].append({'kind': 'groups', 'name': f'{job[1].name}/{job[2]}', 's': s, 'built': True, 'ok': ok})
+        with prepare.claim(self.pool, self.config, n, 'making the groups', rec):
+            for fam in {j[0].name: j[0] for j in jobs.values()}.values():
+                got = groups.make([j for j in jobs.values() if j[0] is fam], self.dir.parent / 'groups',
+                                  lambda j: harness.environment(j[0], j[1], j[2], self.dir.parent), n, done)
+                made |= {(*k, fam.name): m for k, m in got.items()}
+        out = [i for i in live if not isinstance(i, CheckItem)]
+        for k, its in mine.items():
+            m, it = made[k], its[0]
+            if m.error:
+                self.driver_error(it, '(error)', f'`groups`: {m.error}')
+                for i in its: report_without_running(i, 'missing', f'{it.suite.name}/{it.case}: `groups` failed')
+            elif why := groups.differs(m.checks, groups.lock(it.fam.dir)[f'{it.suite.name}/{it.case}', it.variant.id]):
+                for i in its: report_without_running(i, 'stale-lock', f'{it.suite.name}/{it.case}: {why} (natemu-test lock {it.fam.dir.name})')
+            else:
+                owner = {c: g for g, (checks, _, _) in m.groups.items() for c in checks}
+                for i in its: i.made, i.group = m, owner[i.check]
+                out += its
+        return out
+
+    def driver_error(self, it, name: str, why: str, category: str | None = None) -> None:
+        """A failing result of `it`'s case that is no check's own verdict."""
+        s = SubResult(name, 'failed', why, category=category, own=True)
+        path = it.nodeid.split('::')[0]
+        self.config.hook.pytest_runtest_logreport(report=sub_report(path, check_id(path, it.suite.name, it.case, name, it.variant.id), s))
 
     def start(self, u: Unit, grant) -> bool:
         lock = poolmod.vm_lock_file()
@@ -257,13 +353,19 @@ class Controller:
         ids.write_text('\n'.join(i.nodeid for i in u.items) + '\n')
         files = sorted({str(i.path) for i in u.items})
         passthrough = [a for o in ('fresh', 'diff') if self.config.getoption(o) for a in (f'--{o}',)]
+        passthrough += settings.RUN.words()
         passthrough += [a for f in self.config.getoption('require_real') or () for a in ('--require-real', f)]
         cmd = ([sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', '--rootdir', str(self.config.rootpath)]
                + (['-c', str(self.config.inipath)] if self.config.inipath else ['-p', 'testkit.plugin'])
                + ['--testkit-worker', str(ids), '--testkit-report', str(self.dir / f'{u.n}.jsonl')] + passthrough + files)
+        if u.groups: cmd = [sys.executable, '-m', 'testkit.worker', str(self.worker_spec(u))]
         if grant.core_class == 'E': cmd = ['taskpolicy', '-c', 'background'] + cmd
-        env = dict(os.environ, **u.env, TESTKIT_CONTROLLER_PID=str(os.getpid()), TESTKIT_CORE_CLASS=grant.core_class,
-                   TESTKIT_VM_GROUPS=str(self.dir / f'{u.n}.vms'))
+        base = dict(os.environ, **u.env)
+        if u.groups:
+            from testkit.harness import driver as harness
+            base = harness.environment(u.items[0].fam, u.items[0].suite, u.items[0].case, self.dir.parent)
+        env = dict(base, TESTKIT_CONTROLLER_PID=str(os.getpid()), TESTKIT_CORE_CLASS=grant.core_class,
+                   TESTKIT_VM_GROUPS=str(self.dir / f'{u.n}.vms'), **{contention.SEEN_ENV: str(self.dir / f'{u.n}.foreign')})
         log = open(self.dir / f'{u.n}.log', 'wb')
         try:
             u.proc = subprocess.Popen(cmd, cwd=self.config.rootpath, env=env, stdout=log, stderr=subprocess.STDOUT,
@@ -273,13 +375,23 @@ class Controller:
         u.started = time.time()
         return True
 
+    def worker_spec(self, u: Unit) -> pathlib.Path:
+        it, f = u.items[0], self.dir / f'{u.n}.json'
+        f.write_text(json.dumps({'family': str(it.fam.dir / 'family.toml'), 'suite': it.suite.name, 'case': it.case, 'variant': it.variant.id,
+                                 'path': it.nodeid.split('::')[0], 'made': str(it.made.file), 'groups': u.groups, 'rundir': str(self.dir.parent),
+                                 'report': str(self.dir / f'{u.n}.jsonl'), 'settings': settings.RUN.given(), 'diff': self.config.getoption('diff'),
+                                 'require_real': self.config.getoption('require_real') or []}))
+        return f
+
     def watch(self, u: Unit) -> None:
-        """An exclusive unit: sample foreign load every 5 s (testkit.contention)."""
+        """An exclusive unit: sample foreign load when it starts, then every 5 s, and tell its worker (testkit.contention)."""
         if not u.grant or u.grant.core_class != 'X' or time.time() - u.sampled < 5: return
         u.sampled = time.time()
         try:
             for _, cpu, name in contention.sample():
                 u.foreign[name] = max(cpu, u.foreign.get(name, 0.0))
+            f = self.dir / f'{u.n}.foreign'
+            f.with_suffix('.tmp').write_text(json.dumps(u.foreign)); f.with_suffix('.tmp').replace(f)
         except OSError:
             pass
 
@@ -295,7 +407,14 @@ class Controller:
     def replay(self, u: Unit, ev: dict) -> None:
         hook = self.config.hook
         if ev['kind'] == 'start':
+            u.current = ev['nodeid']
             hook.pytest_runtest_logstart(nodeid=ev['nodeid'], location=tuple(ev['location']))
+        elif ev['kind'] == 'group':
+            it = u.items[0]
+            if ev['state'] == 'end': u.ran.add(ev['name']); u.group = None; return
+            u.group, u.since = ev['name'], time.time()
+            u.first_test = u.first_test or u.since
+            u.current = check_id(it.nodeid.split('::')[0], it.suite.name, it.case, it.made.groups[u.group][0][0], it.variant.id)
         elif ev['kind'] == 'report':
             rep = hook.pytest_report_from_serializable(config=self.config, data=ev['data'])
             st = ev['data'].get('start') or 0
@@ -304,15 +423,16 @@ class Controller:
             if rep.failed and u.foreign:
                 note = f'machine not idle during this exclusive run: {contention.summary(u.foreign)}'
                 rep.user_properties.append(('testkit-contended', note))
-                if isinstance(rep.longrepr, str): rep.longrepr += f'\n[{note}]'
             rep = self.known.adjust(rep)
+            if rep.failed and u.foreign and isinstance(rep.longrepr, str): rep.longrepr += f'\n[{note}]'
             hook.pytest_runtest_logreport(report=rep)
-            if rep.when == 'teardown' or (rep.when == 'setup' and not rep.passed):
+            if u.groups or rep.when == 'teardown' or (rep.when == 'setup' and not rep.passed):
                 u.done.add(rep.nodeid)
             if rep.when == 'teardown':
                 hook.pytest_runtest_logfinish(nodeid=rep.nodeid, location=rep.location)
 
-    def finish(self, u: Unit) -> None:
+    def finish(self, u: Unit) -> Unit | None:
+        """Reports what the unit's worker did not; a unit to run instead, or None."""
         if u.proc.poll() is None: self.kill(u, why='timed out after %.0f s' % u.timeout)
         left = reap_vm_groups(self.dir / f'{u.n}.vms')      # VMs a worker killed outright could not stop
         self.tail(u)
@@ -321,17 +441,36 @@ class Controller:
         why = f'worker died (signal {-code})' if code is not None and code < 0 else f'worker ended with status {code}'
         if getattr(u, 'killed', None): why = u.killed
         if left: why += f'; stopped {len(left)} VM(s) it left running'
-        for it in u.items:
+        why, more = f'{why}; see {self.dir / f"{u.n}.log"}', None
+        if u.groups: more = self.finish_groups(u, why)
+        for it in u.items if not u.groups else ():
             if it.nodeid not in u.done:
-                rep = TestReport(it.nodeid, it.location, {}, 'failed', f'{why}; see {self.dir / f"{u.n}.log"}', 'call')
+                rep = TestReport(it.nodeid, it.location, {}, 'failed', why, 'call')
                 self.config.hook.pytest_runtest_logreport(report=rep)
         self.record_durations(u)
         self.pool.release(u.req.id)
         if u.vmlock is not None: os.close(u.vmlock)
+        return more
+
+    def finish_groups(self, u: Unit, why: str) -> Unit | None:
+        """After a driver's worker ended: `(worker)` fails when it died, with the checks of the group it was in; the groups it had not
+        started run once more, in the unit returned."""
+        left = [g for g in u.groups if g not in u.ran and g != u.group]
+        if u.proc.returncode == 0 and not left and not u.group: return None
+        it = u.items[0]
+        self.driver_error(it, f'{u.group}(worker)' if u.group else '(worker)', why)
+        lost = [u.group] if u.group else []
+        if u.again: lost += left
+        for g in lost:
+            for c in it.made.groups[g][0]: self.driver_error(it, c, f'not reported by group {g}: {why}', 'missing')
+        if u.again or not left: return None
+        more = Unit(len(self.units), [i for i in u.items if i.group in left], dataclasses.replace(u.req, id=f'{u.req.run}:{uuid.uuid4().hex}'), u.env, u.timeout)
+        more.again = True
+        return more
 
     def record_durations(self, u):
         f = self.dir / f'{u.n}.jsonl'
-        if not f.exists(): return
+        if not f.exists() or settings.RUN.words(): return       # a run with other settings says nothing about the usual times
         total = {}
         for line in f.read_text().splitlines():
             ev = json.loads(line)
@@ -343,11 +482,11 @@ class Controller:
 
     def kill(self, *us: Unit, why: str = 'run interrupted') -> None:
         """SIGTERM to each unit's worker group, then SIGKILL to the groups whose worker is still there after
-        KILL_GRACE (one wait for all of them)."""
+        KILL_GRACE (one wait for all of them), and to what a script started in a group of its own (own_groups)."""
         for u in us:
             u.killed = why
             if u.ended is None: u.ended = time.time()
-        live = []
+        live, apart = [], own_groups([u.proc.pid for u in us])
         for u in us:
             try: os.killpg(u.proc.pid, signal.SIGTERM); live.append(u)
             except ProcessLookupError: pass
@@ -358,6 +497,7 @@ class Controller:
                 try: os.killpg(u.proc.pid, signal.SIGKILL)
                 except ProcessLookupError: pass
                 u.proc.wait()
+        kill_groups(apart)
 
     def show_waiting(self, waiting, running):
         """Say once, when it changes, why the next unit waits (R7.3)."""
@@ -409,16 +549,49 @@ _REAPER = """
 import os, signal, sys, time
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 pg, grace = int(sys.argv[1]), float(sys.argv[2])
+sys.path.insert(0, sys.argv[3])
+from testkit import runloop
+apart = runloop.own_groups([pg])
 os.killpg(pg, signal.SIGTERM)
 time.sleep(grace)               # the group, this helper a member of it, cannot be reused meanwhile
+runloop.kill_groups(apart)
 os.killpg(pg, signal.SIGKILL)   # this helper included
 """
 
 
+def own_groups(workers: list[int]) -> dict[int, str]:
+    """The descendants of `workers` that lead a process group of their own, pid -> command line: a signal to the worker's
+    group misses them. A script starts natemu, QEMU or a server so, and dies of the SIGTERM without stopping it."""
+    r = subprocess.run(['ps', '-A', '-ww', '-o', 'pid=,ppid=,pgid=,command='], capture_output=True, text=True, errors='replace')
+    kids, found, todo = {}, {}, list(workers)
+    for line in r.stdout.splitlines():
+        pid, ppid, pgid, command = (line.split(None, 3) + [''])[:4]
+        kids.setdefault(int(ppid), []).append((int(pid), int(pgid), command.strip()))
+    while todo:
+        for pid, pgid, command in kids.get(todo.pop(), []):
+            todo.append(pid)
+            if pid == pgid: found[pid] = command
+    return found
+
+
+def kill_groups(groups: dict) -> list[int]:
+    """SIGKILL to each group (pid -> program, or its whole command line) whose leader is still alive, still leads it and
+    still runs that program: a reused pid is left alone. The pids stopped."""
+    killed = []
+    for pid, prog in groups.items():
+        try:
+            if os.getpgid(int(pid)) != int(pid): continue
+        except (ValueError, ProcessLookupError, PermissionError): continue
+        cmd = subprocess.run(['ps', '-ww', '-o', 'command=', '-p', str(pid)], capture_output=True, text=True, errors='replace').stdout.strip()
+        if cmd != prog and not cmd.startswith(prog + ' '): continue
+        try: os.killpg(int(pid), signal.SIGKILL); killed.append(int(pid))
+        except (ProcessLookupError, PermissionError): pass
+    return killed
+
+
 def reap_vm_groups(f: pathlib.Path) -> list[int]:
-    """SIGKILL each VM group recorded in `f` (testkit.harness.campaign._record_group: `PID<TAB>PROGRAM` lines) whose
-    leader is still alive, still leads its group and still runs PROGRAM (a reused pid is left alone), unless a later
-    `PID<TAB>` line says the harness stopped it."""
+    """kill_groups for each VM group recorded in `f` (testkit.harness.campaign._record_group: `PID<TAB>PROGRAM` lines), unless
+    a later `PID<TAB>` line says the harness stopped it."""
     try: lines = f.read_text().splitlines()
     except FileNotFoundError: return []
     live = {}
@@ -426,16 +599,7 @@ def reap_vm_groups(f: pathlib.Path) -> list[int]:
         pid, _, prog = line.partition('\t')
         if prog: live[pid] = prog
         else: live.pop(pid, None)
-    killed = []
-    for pid, prog in live.items():
-        try:
-            if os.getpgid(int(pid)) != int(pid): continue
-        except (ValueError, ProcessLookupError, PermissionError): continue
-        cmd = subprocess.run(['ps', '-o', 'command=', '-p', pid], capture_output=True, text=True).stdout.strip()
-        if cmd != prog and not cmd.startswith(prog + ' '): continue
-        try: os.killpg(int(pid), signal.SIGKILL); killed.append(int(pid))
-        except (ProcessLookupError, PermissionError): pass
-    return killed
+    return kill_groups(live)
 
 
 class Worker:
@@ -449,14 +613,14 @@ class Worker:
     def watch(pid):
         """The controller died: its claim is gone, so this worker stops with every child, as the controller's kill()
         would have stopped it: SIGTERM to the group (the campaign harness's handler stops the natemu it started, in its
-        own session; a runner script gets it too), then SIGKILL to whatever is left after WORKER_GRACE. A helper in the
-        group, ignoring SIGTERM, sends both, so the SIGKILL still comes once this worker has exited."""
+        own session; a runner script gets it too), then SIGKILL to whatever is left after WORKER_GRACE, groups of their own
+        included. A helper in the group, ignoring SIGTERM, sends both, so the SIGKILL still comes once this worker has exited."""
         while True:
             try: os.kill(pid, 0)
             except ProcessLookupError: break
             time.sleep(1)
         try:
-            subprocess.Popen([sys.executable, '-c', _REAPER, str(os.getpgrp()), str(WORKER_GRACE)],
+            subprocess.Popen([sys.executable, '-c', _REAPER, str(os.getpgrp()), str(WORKER_GRACE), str(paths.repo_root())],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
         except OSError:
             os.killpg(0, signal.SIGKILL)

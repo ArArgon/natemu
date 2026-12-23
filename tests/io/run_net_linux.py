@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """Stock-Linux networking through the normal CLI (`--net`, user-mode NAT on libslirp). Correctness only; the throughput
-lines are recorded, not judged. Each VM gets 180 s; the VM lock is held shared.
+lines are recorded, not judged. Each VM gets 180 s.
 
-    python3 tests/io/run_net_linux.py prepare --out DIR [--transport mmio|pci]
-    python3 tests/io/run_net_linux.py run --fexc FEXC --out DIR [--prepared DIR] [--cases C ...] [--vcpus N ...] [--offline] [--transport mmio|pci]
-    python3 tests/io/run_net_linux.py self-check
+The driver is net_linux.py.
 
-prepare (run does it into OUT/prepared without --prepared): the Debian 6.12.107 kernel and its unchanged virtio_mmio/virtio_net/net_failover/failover modules, BusyBox and
+prepare: the Debian 6.12.107 kernel and its unchanged virtio_mmio/virtio_net/net_failover/failover modules, BusyBox and
 the signed Debian curl/iperf3 closure staged on November 8 (the framework's `network_rootfs` input), with INIT below.
 The forwarding and loopback cases use localhost only. Legacy outbound cases start HTTP (a 64 MiB random file)
 and iperf3 servers on the host's LAN address; only those cases need a LAN address. Every configured-driver case
@@ -17,7 +15,7 @@ DNS 10.0.2.3, then:
   loopback-on   opt-in permits TCP and UDP forwards, both before and after reset/DHCP with actual receiver bytes/datagrams;
            guest HTTP must fetch the exact blob, with host HTTP controls before/after. Neither loopback case needs LAN or Internet.
   basic    the driver negotiated checksum offloads both ways and EVENT_IDX; ping the gateway; the host file over HTTP, byte-exact (sha256); iperf3 TCP both ways and UDP at 50 Mbit/s
-           (loss under 1%); with the internet (default; --offline skips): DNS for deb.debian.org and an HTTPS download
+           (loss under 1%); with the internet (`offline` skips): DNS for deb.debian.org and an HTTPS download
            of Debian's trixie Release file (curl, CA-verified TLS).
   rebind   three times: with HTTP downloads looping (at least 1 MiB received first), unbind and rebind the virtio_net
            driver (a full device reset under traffic) and DHCP again; then fetch the host file byte-exact.
@@ -26,14 +24,14 @@ DNS 10.0.2.3, then:
   reboot   fetch byte-exact, then `reboot -f` with the network up: the run ends (natemu does not reboot) with Power(2),
            exit 2, no hang.
   nodriver virtio_net never loaded (the device stays unconfigured): the guest powers off cleanly.
-Not in the default set (several minutes; `--cases stress`):
+Not in the default set (several minutes; `cases = ["stress"]`):
   stress   iperf3 --bidir with 8 streams for 60 s; 100 parallel streams; 500 short HTTP fetches 64 at a time (every one
            200); UDP floods at 2 Gbit/s both ways (loss allowed); then the host file byte-exact and the gateway ping
            (the network still works). Runs with --perf-log: the backend's drop counters are recorded.
 Host-side checks: exit status and stop, no `natemu: network:` (libslirp guest-error) lines, and the run's wall time."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import testkit.results as tkr  # noqa: E402
-import argparse
+import contextlib
 import copy
 import fcntl
 import importlib.util
@@ -43,7 +41,6 @@ import lzma
 import os
 from pathlib import Path
 import re
-import shutil
 import signal
 import socket
 import subprocess
@@ -54,12 +51,12 @@ import tempfile
 
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
-from io_common import PCI_PROBE, ROOT, VM_LOCK, digest, patch, pci_errors, pci_self_test, write_json
+from io_common import PCI_PROBE, ROOT, digest, patch, pci_errors, pci_self_test, write_json
 from testkit.launch import stop_group
 from io_common import STARTUP_LINE
 from testkit.cache import clone
 from raw_root import RAW_ROOT, STATE_ROOT
-from run_virtio_rng import KVER
+from debian_kernel import KVER
 
 KERNEL_DEB = RAW_ROOT / 'io3-block-20261108-01/prerequisites/linux-image-6.12.107+deb13-amd64_6.12.107-1_amd64.deb'
 BLOCK_INPUTS = RAW_ROOT / 'io3-block-20261108-01/inputs-01'
@@ -187,7 +184,7 @@ echo NET-END
 drain_console
 poweroff -f
 '''
-# --transport pci: the guest prints the PCI probe before NET-END.
+# With virtio-pci: the guest prints the PCI probe before NET-END.
 INIT_PCI = patch(INIT, [
     ('C=$(arg net_case); H=$(arg net_host); S=$(arg net_sha)\n',
      'C=$(arg net_case); H=$(arg net_host); S=$(arg net_sha)\n' + PCI_PROBE.replace('@P@', 'NET')),
@@ -237,13 +234,6 @@ def prepare(out, transport='mmio'):
     return manifest
 
 
-def lan_address():
-    """The host's address on its default route (what the guest reaches through slirp)."""
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.connect(('192.0.2.1', 9))    # no packet is sent
-        return s.getsockname()[0]
-
-
 def forward_protocols(case):
     if case == 'loopback-on': return ('tcp', 'udp')
     return ('tcp',) if case in ('forward', 'loopback-off', 'cancel') else ()
@@ -285,7 +275,7 @@ def receiver_ok(output, udp, server=True):
 
 
 def judge(case, text, stderr, code, elapsed, blob_sha, internet, pci=None, host_results=None):
-    """PCI: the vCPU count when the run used --transport pci (adds the PCI probe checks), else None."""
+    """PCI: the vCPU count when the run used virtio-pci (adds the PCI probe checks), else None."""
     reasons = []
     require = tkr.Results(errors=reasons).need
     def lines(tag): return re.findall(rf'^{tag} ?(.*)$', text, re.M)
@@ -421,15 +411,21 @@ def http_control(work, phase):
     return result
 
 
-def launch(args, case, vcpus, host, blob_sha, work):
+def configure(lf, prepared, case, vcpus, host, blob_sha, offline, work):
+    """What the case sets in its launch `lf`."""
     cmdline = (f'console=ttyS0 mitigations=off nokaslr net_case={case} net_host={host} net_sha={blob_sha} '
-               f'net_internet={0 if args.offline else 1}')
-    lf = (LaunchFile.load(args.launch).set('machine.vcpus', vcpus).set('boot.kernel.image', str(args.prepared / 'linux'))
-          .set('boot.kernel.initrd', str(args.prepared / 'initramfs.cpio')).set('boot.kernel.cmdline', cmdline)
-          .set('serial.output', str(work / 'serial.log')))
+               f'net_internet={0 if offline else 1}')
+    (lf.set('machine.vcpus', vcpus).set('boot.kernel.image', str(prepared / 'linux'))
+     .set('boot.kernel.initrd', str(prepared / 'initramfs.cpio')).set('boot.kernel.cmdline', cmdline)
+     .set('serial.output', str(work / 'serial.log')))
     if case == 'stress': lf.set('debug.run.perf_log', str(work / 'perf.log'))
     if forward_protocols(case): lf.set('nic.net0.forward', [f'{protocol}:{FORWARD_PORT}:5201' for protocol in forward_protocols(case)])
     if case == 'loopback-on': lf.set('nic.net0.host_loopback', True)
+    return lf
+
+
+def launch(vm, case, work):
+    """Starts `vm`, plays the host's part of the case and waits for its end."""
     limit = 400 if case == 'stress' else 180
     started, timeout, signalled = time.monotonic(), False, None
     clients, active = [], None
@@ -445,7 +441,7 @@ def launch(args, case, vcpus, host, blob_sha, work):
                         'stderr': (work / f'client-{phase}.stderr').read_text(errors='replace')})
         write_json(work / 'host-clients.json', clients)
         active = None
-    with Natemu(args.natemu, lf, work) as vm:
+    with vm:
         process = vm.proc
         try:
             while process.poll() is None:
@@ -480,33 +476,33 @@ def launch(args, case, vcpus, host, blob_sha, work):
     return process.returncode, timeout, time.monotonic() - (signalled or started), {'clients': clients}
 
 
-def run(args):
-    args.out.mkdir(parents=True, exist_ok=True)
-    args.transport = LaunchFile.load(args.launch).get('machine.transport.nic') or 'mmio'
-    if args.prepared is None:
-        args.prepared = args.out / 'prepared'; prepare(args.prepared, args.transport)
-    manifest = json.loads((args.prepared / 'manifest.json').read_text())
-    for name, sha in manifest['outputs'].items(): assert digest(args.prepared / name) == sha, name
-    blob_sha = digest(args.prepared / 'serve/blob')
-    needs_lan = any(case not in LOCAL_CASES for case in args.cases)
-    host = (args.host or lan_address()) if needs_lan else '127.0.0.1'
+def verified(prepared):
+    """The sha256 of the served file, once every prepared file is as the manifest has it."""
+    manifest = json.loads((prepared / 'manifest.json').read_text())
+    for name, sha in manifest['outputs'].items(): assert digest(prepared / name) == sha, name
+    return digest(prepared / 'serve/blob')
+
+
+@contextlib.contextmanager
+def serving(cases, host, prepared, out):
+    """The host's HTTP and iperf3 servers that `cases` need, up; gives their processes."""
     # Serialize the fixed HTTP, iperf and forwarded ports across both transports.
     ports = open(STATE_ROOT / '.net-ports.lock', 'a'); fcntl.flock(ports, fcntl.LOCK_EX)
     serve = ('import http.server as h, sys; h.ThreadingHTTPServer.request_queue_size = 512; '
              'h.ThreadingHTTPServer((sys.argv[1], 8000), h.SimpleHTTPRequestHandler).serve_forever()')
     http_hosts = set()
-    if any(case in ('basic', 'rebind', 'reboot', 'stress') for case in args.cases): http_hosts.add(host)
-    if any(case in ('loopback-off', 'loopback-on') for case in args.cases): http_hosts.add('127.0.0.1')
+    if any(case in ('basic', 'rebind', 'reboot', 'stress') for case in cases): http_hosts.add(host)
+    if any(case in ('loopback-off', 'loopback-on') for case in cases): http_hosts.add('127.0.0.1')
     fixtures = [(f'http-{address}', ['tcp'], 8000, address, [sys.executable, '-c', serve, address])
                 for address in sorted(http_hosts)]
-    if any(case in ('basic', 'cancel', 'stress') for case in args.cases):
+    if any(case in ('basic', 'cancel', 'stress') for case in cases):
         fixtures.append(('iperf', ['tcp', 'udp'], 5201, host, ['iperf3', '-s', '-B', host]))
-    servers, results = [], []
+    servers = []
     try:
         for name, protocols, port, address, command in fixtures:
             assert all(listener_release(protocols, port, address).values()), f'fixture port occupied: {address}:{port} {protocols}'
-            with (args.out / f'{name}.log').open('wb') as output:
-                child = subprocess.Popen(command, cwd=args.prepared / 'serve', stdout=output, stderr=output, start_new_session=True)
+            with (out / f'{name}.log').open('wb') as output:
+                child = subprocess.Popen(command, cwd=prepared / 'serve', stdout=output, stderr=output, start_new_session=True)
             servers.append(child)
             # Listen readiness without connecting to iperf (which would create a bogus session).
             deadline = time.monotonic() + 5
@@ -515,46 +511,39 @@ def run(args):
                 time.sleep(0.05)
             else:
                 raise RuntimeError(f'fixture did not listen: {name}; see {name}.log')
-        with open(args.lock, 'a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_SH)
-            for case in args.cases:
-                for vcpus in args.vcpus:
-                    work = args.out / f'{case}-n{vcpus}'; work.mkdir()
-                    protocols = forward_protocols(case)
-                    assert all(listener_release(protocols).values()), f'fixture port occupied: 127.0.0.1:{FORWARD_PORT}'
-                    assert all(server.poll() is None for server in servers), 'a host fixture exited'
-                    controls = []
-                    if case.startswith('loopback-'):
-                        controls.append(http_control(work, 'before'))
-                        assert controls[0]['exit'] == 0 and controls[0]['sha256'] == blob_sha, 'host HTTP fixture not byte-exact'
-                    code, timeout, elapsed, evidence = launch(args, case, vcpus, host, blob_sha, work)
-                    if protocols: evidence['release'] = listener_release(protocols)
-                    if case.startswith('loopback-'):
-                        controls.append(http_control(work, 'after')); evidence['http'] = controls
-                    write_json(work / 'host-results.json', evidence)
-                    serial = work / 'serial.log'
-                    text = serial.read_text(errors='replace') if serial.exists() else ''
-                    stderr = (work / 'stderr.log').read_text(errors='replace')
-                    reasons = judge(case, text, stderr, code, elapsed, blob_sha, not args.offline,
-                                    vcpus if args.transport == 'pci' else None, evidence)
-                    if timeout: reasons.insert(0, 'timeout')
-                    if any(server.poll() is not None for server in servers): reasons.append('a host fixture exited')
-                    speeds = re.findall(r'^NET-(?:SPEED|STRESS|UDP) (.*)$', text, re.M)
-                    perf = work / 'perf.log'
-                    drops = re.findall(r'^net (\{.*\})$', perf.read_text(errors='replace'), re.M) if perf.exists() else []
-                    results.append({'case': case, 'vcpus': vcpus, 'exit': code, 'seconds': round(elapsed, 2),
-                                    'pass': not reasons, 'reasons': reasons, 'speeds': speeds,
-                                    'name': f'{case}-n{vcpus}', 'outcome': 'fail' if reasons else 'match', 'diffs': reasons,
-                                    'drops': json.loads(drops[-1]) if drops else None})
-                    print(f"{case} n={vcpus}: {'PASS' if not reasons else 'FAIL ' + '; '.join(reasons)} ({elapsed:.1f} s)"
-                          + (f" drops {results[-1]['drops']}" if results[-1]['drops'] else ''), flush=True)
+        yield servers
     finally:
         for server in servers: stop_group(server)
         ports.close()
-        write_json(args.out / 'run-info.json', {'host': host, 'offline': args.offline, **({'transport': 'pci'} if args.transport == 'pci' else {}),
-                                                'prepared': str(args.prepared), 'natemu': {str(args.natemu): digest(args.natemu)}})
-        tkr.from_entries(results).write(args.out / 'results.json')
-    return 0 if all(r['pass'] for r in results) else 1
+
+
+def run_case(vm, case, vcpus, host, prepared, blob_sha, offline, transport, servers):
+    """One boot of `vm` (its launch is the case's): why it failed, and the throughput lines and drop counters to record."""
+    work = vm.workdir
+    configure(vm.launch, prepared, case, vcpus, host, blob_sha, offline, work)
+    protocols = forward_protocols(case)
+    assert all(listener_release(protocols).values()), f'fixture port occupied: 127.0.0.1:{FORWARD_PORT}'
+    assert all(server.poll() is None for server in servers), 'a host fixture exited'
+    controls = []
+    if case.startswith('loopback-'):
+        controls.append(http_control(work, 'before'))
+        assert controls[0]['exit'] == 0 and controls[0]['sha256'] == blob_sha, 'host HTTP fixture not byte-exact'
+    code, timeout, elapsed, evidence = launch(vm, case, work)
+    if protocols: evidence['release'] = listener_release(protocols)
+    if case.startswith('loopback-'):
+        controls.append(http_control(work, 'after')); evidence['http'] = controls
+    write_json(work / 'host-results.json', evidence)
+    serial = work / 'serial.log'
+    text = serial.read_text(errors='replace') if serial.exists() else ''
+    stderr = (work / 'stderr.log').read_text(errors='replace')
+    reasons = judge(case, text, stderr, code, elapsed, blob_sha, not offline,
+                    vcpus if transport == 'pci' else None, evidence)
+    if timeout: reasons.insert(0, 'timeout')
+    if any(server.poll() is not None for server in servers): reasons.append('a host fixture exited')
+    speeds = re.findall(r'^NET-(?:SPEED|STRESS|UDP) (.*)$', text, re.M)
+    perf = work / 'perf.log'
+    drops = re.findall(r'^net (\{.*\})$', perf.read_text(errors='replace'), re.M) if perf.exists() else []
+    return reasons, speeds + [f'drops {d}' for d in drops[-1:]]
 
 
 def runner_self_check():
@@ -604,8 +593,8 @@ sys.exit(77)
         for proof in ('missing', 'zero', 'valid'):
             case_dir = work / proof; case_dir.mkdir()
             lf = LaunchFile({'engine': {'fexc': proof, 'compile_cache': 'off'}, 'nic': [{'id': 'net0'}]}).save(case_dir / 'framework.toml')
-            args = argparse.Namespace(natemu=fake, launch=lf, prepared=work, offline=True)
-            code, timeout, elapsed, _ = launch(args, 'cancel', 2, '127.0.0.1', 'ab' * 32, case_dir)
+            vm = Natemu(fake, configure(LaunchFile.load(lf), work, 'cancel', 2, '127.0.0.1', 'ab' * 32, True, case_dir), case_dir)
+            code, timeout, elapsed, _ = launch(vm, 'cancel', case_dir)
             assert not timeout and code == (2 if proof == 'valid' else 77), (proof, code, timeout)
             if proof == 'valid': assert elapsed < 1, 'cancel used a fixed delay after progress proof'
 
@@ -758,31 +747,3 @@ def self_check():
     runner_self_check()
     print('self-check: ok (judge mutations, socket lifecycle, synthetic cancellation; no VM)')
     return 0
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = parser.add_subparsers(dest='command', required=True)
-    pp = sub.add_parser('prepare'); pp.add_argument('--out', type=Path, required=True)
-    pp.add_argument('--transport', choices=('mmio', 'pci'), default='mmio', help='pci: the init with the PCI probe (what run --transport pci needs)')
-    r = sub.add_parser('run')
-    r.add_argument('--prepared', type=Path, help='a prepare output [default: prepare into OUT/prepared]')
-    r.add_argument('--launch', type=Path, required=True, help="the framework's launch file: engine, machine.ram, machine.transport, the [[nic]] net0; "
-                   'the script sets the vCPUs, the guest files, the command line, the forwards and the serial file')
-    r.add_argument('--out', type=Path, required=True)
-    r.add_argument('--natemu', type=Path, required=True)
-    r.add_argument('--cases', nargs='+', choices=CASES + EXTRA_CASES, default=list(CASES))
-    r.add_argument('--vcpus', nargs='+', type=int, default=[2])
-    r.add_argument('--host', help='the host address the guest connects to [default: the default route\'s]')
-    r.add_argument('--offline', action='store_true', help='skip the DNS and HTTPS checks that need the internet')
-    r.add_argument('--lock', type=Path, default=VM_LOCK)
-    sub.add_parser('self-check')
-    args = parser.parse_args()
-    if args.command == 'prepare': print(json.dumps(prepare(args.out, args.transport)['outputs'], indent=2)); return 0
-    if args.command == 'run': return run(args)
-    return self_check()
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())

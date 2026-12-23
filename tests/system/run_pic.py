@@ -13,7 +13,7 @@ of a shared translation's instance from the resident:
   are made): stops at a linked `svc` word, the RIP x0 (SVC_STOPS > 0); tails built.
 - `forge`, `forge-noncanonical`, `forge-half`: another page's base in the slot (the guest corrupting its own state: the
   base XOR 0x1000, XOR bit 47, XOR bits 47-63): the programs' values may differ, but the resident never stops on it (no
-  bad_link, bad_stop, reuse_mismatch, panic or unknown abort). Only a run's first entries are forged
+  bad_link, bad_stop, reuse_mismatch, panic or unknown abort) and every run ends with a report (no driver failure or timeout). Only a run's first entries are forged
   (`cache::PIC_FORGES`): K1 `pic-again` (pic-two twice) must give its exact values in its second run.
 - `ac` (no K1 programs): one user frame at two upper-half user pages above 4 GiB (the driver's own tables), CR0.AM and
   RFLAGS.AC on at CPL 3: two calls through the first page (placed) and three through the second (shared, with a local
@@ -33,19 +33,17 @@ pic-twosrc). Every run also requires links of each form (local shared to shared 
 from shared code, and from absolute code into shared) and the host's link audit after each program
 (`check_links`, in the driver) with all of them.
 
-    tests/system/run_pic.py --fexc FEXC --out DIR [--cpus 1 2] [--modes and,...,ac] [--programs a,b]
-
-Run by tools/natemu-test (tests/system/family.toml), which holds the VM lock; exit 1 on any failure."""
+The driver is pic_entries.py, one check per mode (tests/system/family.toml)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 from testkit import program_harness  # noqa: E402
-import testkit.results as tkr  # noqa: E402
 from testkit import launch  # noqa: E402
 from testkit.launchfile import LaunchFile  # noqa: E402
-import argparse, json, os, pathlib, subprocess, sys, types
+import pathlib, sys, types
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
-import ref, run_k1 as K, run_k2, run_slice1_vm as vm, programs as P  # noqa: E402
+import ref, programs as P, run_k1, k1_programs as K, single_vcpu_run, asmcache  # noqa: E402
+asmcache.install(ref)      # clang runs once per distinct text (tests/lib/asmcache.py)
 # `natemu_abi::pic::count`.
 SAME, ABS_TO_SHARED, UNPROVED, ENTRY_STOPS, SVC_STOPS, SHARES, INSTANCES, CHECKED = 10, 13, 19, 21, 24, 25, 26, 28
 MODES = 'and,str,body,svc,forge,forge-noncanonical,forge-half,ac,fence,user'
@@ -74,7 +72,7 @@ def space(code, frames, maps, rflags, extra):
                   PT1: {ix(v, 0): v | P.LEAF for v in [*range(0x3c0000, WSTACK, 0x1000), *(0x3e8000 + o for o in (0, 0x1000, 0x3000, 0x4000, 0x5000, 0x6000))]}}
         items += ''.join(f'memory {t:#x} {b"".join(e.get(i, 0).to_bytes(8, "little") for i in range(512)).hex()}\n' for t, e in tables.items())
     bodies = ''.join(f'body {at:#x} {bytes(data).hex()}\n' for at, data in frames.items())
-    return (f'identity\nrip {CODE:#x}\nrflags {rflags:#x}\n{run_k2.gprs({4: WSTACK})}\ncode {code.hex()}\n{bodies}cpl 0\nif 0\n'
+    return (f'identity\nrip {CODE:#x}\nrflags {rflags:#x}\n{single_vcpu_run.gprs({4: WSTACK})}\ncode {code.hex()}\n{bodies}cpl 0\nif 0\n'
             f'{items}region 0x3c0000 {WSTACK - 0x3c0000:#x}\n{extra}')
 
 
@@ -88,7 +86,7 @@ def ac(a):
                              f'xor r8d, r8d\nxor r9d, r9d\n{calls([L1] * 2 + [L2] * 3)}ld: mov eax, [rsp + 1]\n', labels=True)
     page = ref.assemble('lea rax, [rip - 7]\nadd r8, rax\njmp 1f\n1: inc r9\njmp r13')
     text = space(code, {F: page}, {PML4: {L1: F, L2: F, L3: F}}, 0x40002, f'switch {CODE + lab["sw"]:#x} 3\n')
-    _, out, err = run_k2.driver(a, text, a.out / 'ac', watchdog=60)
+    _, out, err = single_vcpu_run.driver(a, text, a.out / 'ac', watchdog=60)
     if not out:
         return [f'driver: {err}']
     g = [int(x, 0) for x in out['gpr']]
@@ -112,7 +110,7 @@ def fence(a):
     page[0x40:0x45] = ref.assemble('mov ecx, 3')
     page[0x45:0x4a] = b'\xe9' + (-0x4a).to_bytes(4, 'little', signed=True)
     text = space(code, {F: page}, {PML4: {L1: F, L2: F, L3: F}}, 2, f'switch {L3:#x} 3\n')
-    _, out, err = run_k2.driver(a, text, a.out / 'fence', watchdog=60)
+    _, out, err = single_vcpu_run.driver(a, text, a.out / 'fence', watchdog=60)
     if not out:
         return [f'driver: {err}']
     g = [int(x, 0) for x in out['gpr']]
@@ -187,7 +185,7 @@ def user(a, name, sets):
     items, maps, want, fault, (least_instances, least_checked) = USER[name]
     code, lab, switches = user_text(items)
     text = space(code, FRAMES, maps, 2, switches)
-    _, out, err = run_k2.driver(a, text, a.out / name / sets.get('debug.translation.pic_test', 'clean'), sets=launch.sets(sets), watchdog=60)
+    _, out, err = single_vcpu_run.driver(a, text, a.out / name / sets.get('debug.translation.pic_test', 'clean'), sets=launch.sets(sets), watchdog=60)
     if not out:
         return [f'driver: {err}'], [0] * 32, False
     g = [int(x, 0) for x in out['gpr']]
@@ -206,94 +204,75 @@ def user(a, name, sets):
     return problems, pic, is_store
 
 
+# natemu_abi::execution::stop::name's words for the resident's own stops; `status=4` is its panic (natemu_abi::PANIC).
 HALTS = ('bad_link', 'bad_stop', 'bad_reply', 'reuse_mismatch', 'status=4', 'unknown_abort')
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument('--fexc', required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--cpus', nargs='+', default=['1', '2'])
-    ap.add_argument('--modes', default=MODES)
-    ap.add_argument('--programs', help="run_k1.py's --programs")
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    failed, results = [], []
-    for mode in a.modes.split(','):
-        a.host, a.runtime = program_harness.release_build()
-        d = types.SimpleNamespace(host=a.host, runtime=a.runtime, fexc=a.fexc, out=a.out, launch=a.launch)
-        if mode in ('ac', 'fence'):
-            bad = {'ac': ac, 'fence': fence}[mode](d)
-            print(f"{mode}: {'FAIL ' + '; '.join(bad) if bad else 'ok'}", flush=True)
-            failed += [mode] * bool(bad)
-            results.append((mode, bad))
-            continue
-        # The CPL-3 cases (clean in `user`; under each test mode with it, as the K1 programs below).
-        sets = {} if mode == 'user' else {'debug.translation.pic_test': mode}
-        user_bad = []
-        for name in USER:
-            problems, pic, is_store = user(d, name, sets)
-            if mode.startswith('forge'):
-                problems = [p for p in problems if any(h in p for h in HALTS) or p.startswith('driver')]
-            elif mode in ('and', 'str', 'body', 'svc'):
-                want = SVC_STOPS if mode == 'svc' else ENTRY_STOPS + ['and', 'str', 'body'].index(mode)
-                if not pic[want] and (mode != 'svc' or pic[CHECKED] or is_store):
-                    problems.append(f'no stop at the tested word (counter {want})')
-            user_bad += [f'{name}: {p}' for p in problems]
-        if mode == 'user':
-            print(f"user: {'FAIL ' + '; '.join(user_bad) if user_bad else 'ok'} ({', '.join(USER)})", flush=True)
-            failed += [mode] * bool(user_bad)
-            results.append((mode, user_bad))
-            continue
-        out = a.out / mode
-        env = dict(os.environ, NATEMU_K1_SUBRUN='1')
-        sub = LaunchFile.load(a.launch).set('debug.translation.pic_test', mode).save(a.out / f'launch-{mode}.toml')
-        rc = subprocess.run([sys.executable, str(ROOT / 'tests/system/run_k1.py'), '--fexc', a.fexc, '--out', str(out),
-                             '--launch', str(sub), '--cpus', *a.cpus, *(['--programs', a.programs] if a.programs else [])],
-                            env=env, stdout=open(a.out / f'{mode}.log', 'w'), stderr=subprocess.STDOUT).returncode
-        report = json.loads((out / 'k1.json').read_text())['report']
-        stats = [s['k1']['pic'] for r in report for s in r.get('stats') or [] if 'k1' in s]
-        total = [sum(p[i] for p in stats) for i in range(len(stats[0]) if stats else 33)]
-        problems = [p for r in report for p in r['problems']]
-        bad = []
-        bad += user_bad
+def forge_problems(doc):
+    """What a forge mode refuses in run_k1.py's k1.json: a halt of HALTS, a run without a report, and any failure of `pic-again`
+    (forged only in a run's first entries, its second run must give its exact values). Other wrong values are expected."""
+    if not doc['report']:
+        return ['run_k1 reported no run']
+    return [f for f in doc['failures'] if any(h in f for h in HALTS) or 'driver exit' in f or f.startswith('k1-pic-again')]
+
+
+def run_mode(a, mode):
+    """One mode's problems (module docstring): `a` has fexc, out, launch, cpus, programs and `build` (run_k1.whole)."""
+    host, runtime = a.build('natemu')
+    d = types.SimpleNamespace(host=host, runtime=runtime, fexc=a.fexc, out=a.out, launch=a.launch)
+    if mode in ('ac', 'fence'):
+        bad = {'ac': ac, 'fence': fence}[mode](d)
+        print(f"{mode}: {'FAIL ' + '; '.join(bad) if bad else 'ok'}", flush=True)
+        return bad
+    # The CPL-3 cases (clean in `user`; under each test mode with it, as the K1 programs below).
+    sets = {} if mode == 'user' else {'debug.translation.pic_test': mode}
+    user_bad = []
+    for name in USER:
+        problems, pic, is_store = user(d, name, sets)
         if mode.startswith('forge'):
-            bad += [p for p in problems if any(h in p for h in HALTS)]
-            # (Forged only in a run's first entries: `pic-again`'s second run must give its exact values.)
-            bad += [f"{r['name']}: {p}" for r in report if r['name'].startswith('k1-pic-again') for p in r['problems']]
-        else:
-            if rc != 0 or problems:
-                bad.append(f'run_k1 exit {rc}, {len(problems)} problems (first: {problems[:2]})')
+            problems = [p for p in problems if any(h in p for h in HALTS) or p.startswith('driver')]
+        elif mode in ('and', 'str', 'body', 'svc'):
             want = SVC_STOPS if mode == 'svc' else ENTRY_STOPS + ['and', 'str', 'body'].index(mode)
-            # Per program: each pic-* run with an instance stops at the tested word; `svc`: each of SVC_PROGRAMS (whose
-            # checked links run after they are made; in others a fault or a write ends them first).
-            missed = [f"{r['name']}{'/1' if r['max_block'] else ''}" for r in report
-                      if (r['name'].split('@')[0][3:] in SVC_PROGRAMS if mode == 'svc' else r['name'].startswith('k1-pic-'))
-                      for s in r.get('stats') or [] if (mode == 'svc' or s['k1']['pic'][INSTANCES]) and not s['k1']['pic'][want]]
-            if missed or total[want] == 0:
-                bad.append(f'no stop at the tested word (counter {want}) in {missed or "any run"}')
-        # (`svc`: its stops are a tail's whose `svc` words alone stop, `natemu_abi::execution::cache::tail`; and a resume
-        # mid-block with the stop still wanted, after the vCPU left it through another exit, builds one again.)
-        tails = [s['k1']['tail'] for r in report for s in r.get('stats') or [] if 'k1' in s]
-        tail = [sum(t[i] for t in tails) for i in range(2)] if tails else [0, 0]
-        if mode == 'svc' and tail[0] == 0:
-            bad.append('no tail built')
-        # (Expected to fail until U3, which makes shared blocks' links.)
-        for k, name in [(SAME, 'local shared'), (CHECKED, 'checked'), (ABS_TO_SHARED, 'absolute into shared')]:
-            if total[k] == 0:
-                bad.append(f'no {name} link')
-        if total[UNPROVED]:
-            bad.append(f'{total[UNPROVED]} rewrites unproved')
-        print(f"{mode}: {'FAIL ' + '; '.join(bad) if bad else 'ok'} (entry stops {total[ENTRY_STOPS:ENTRY_STOPS + 3]}, svc stops "
-              f"{total[SVC_STOPS]}, links local/checked/abs->shared "
-              f"{total[SAME]}/{total[CHECKED]}/{total[ABS_TO_SHARED]}, tails built/at a resume {tail[0]}/{tail[1]})", flush=True)
-        failed += [mode] * bool(bad)
-        results.append((mode, bad))
-    tkr.from_entries([{'name': m, 'outcome': 'fail' if b else 'match', 'diffs': b} for m, b in results]).write(a.out / 'results.json')
-    return int(bool(failed))
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+            if not pic[want] and (mode != 'svc' or pic[CHECKED] or is_store):
+                problems.append(f'no stop at the tested word (counter {want})')
+        user_bad += [f'{name}: {p}' for p in problems]
+    if mode == 'user':
+        print(f"user: {'FAIL ' + '; '.join(user_bad) if user_bad else 'ok'} ({', '.join(USER)})", flush=True)
+        return user_bad
+    sub = LaunchFile.load(a.launch).set('debug.translation.pic_test', mode).save(a.out / f'launch-{mode}.toml')
+    doc = run_k1.whole(types.SimpleNamespace(fexc=a.fexc, out=a.out / mode, launch=sub, cpus=a.cpus, programs=a.programs, build=a.build))
+    report = doc['report']
+    stats = [s['k1']['pic'] for r in report for s in r.get('stats') or [] if 'k1' in s]
+    total = [sum(p[i] for p in stats) for i in range(len(stats[0]) if stats else 33)]
+    problems = [p for r in report for p in r['problems']]
+    bad = []
+    bad += user_bad
+    if mode.startswith('forge'):
+        bad += forge_problems(doc)
+    else:
+        if doc['failures'] or problems:
+            bad.append(f'{len(problems)} problems (first: {(problems or doc["failures"])[:2]})')
+        want = SVC_STOPS if mode == 'svc' else ENTRY_STOPS + ['and', 'str', 'body'].index(mode)
+        # Per program: each pic-* run with an instance stops at the tested word; `svc`: each of SVC_PROGRAMS (whose
+        # checked links run after they are made; in others a fault or a write ends them first).
+        missed = [f"{r['name']}{'/1' if r['max_block'] else ''}" for r in report
+                  if (r['name'].split('@')[0][3:] in SVC_PROGRAMS if mode == 'svc' else r['name'].startswith('k1-pic-'))
+                  for s in r.get('stats') or [] if (mode == 'svc' or s['k1']['pic'][INSTANCES]) and not s['k1']['pic'][want]]
+        if missed or total[want] == 0:
+            bad.append(f'no stop at the tested word (counter {want}) in {missed or "any run"}')
+    # (`svc`: its stops are a tail's whose `svc` words alone stop, `natemu_abi::execution::cache::tail`; and a resume
+    # mid-block with the stop still wanted, after the vCPU left it through another exit, builds one again.)
+    tails = [s['k1']['tail'] for r in report for s in r.get('stats') or [] if 'k1' in s]
+    tail = [sum(t[i] for t in tails) for i in range(2)] if tails else [0, 0]
+    if mode == 'svc' and tail[0] == 0:
+        bad.append('no tail built')
+    # (Expected to fail until U3, which makes shared blocks' links.)
+    for k, name in [(SAME, 'local shared'), (CHECKED, 'checked'), (ABS_TO_SHARED, 'absolute into shared')]:
+        if total[k] == 0:
+            bad.append(f'no {name} link')
+    if total[UNPROVED]:
+        bad.append(f'{total[UNPROVED]} rewrites unproved')
+    print(f"{mode}: {'FAIL ' + '; '.join(bad) if bad else 'ok'} (entry stops {total[ENTRY_STOPS:ENTRY_STOPS + 3]}, svc stops "
+          f"{total[SVC_STOPS]}, links local/checked/abs->shared "
+          f"{total[SAME]}/{total[CHECKED]}/{total[ABS_TO_SHARED]}, tails built/at a resume {tail[0]}/{tail[1]})", flush=True)
+    return bad

@@ -1,83 +1,77 @@
-# The boot family's runner cases: each runs one script in this folder (or tests/lib) unchanged, with its inputs from
-# the framework's input root and its QEMU answers locked in tests.lock (docs/dev/testing.md, tests/README.md).
+# The boot family: each suite's driver is a class of a file in this folder; QEMU's answers are locked in tests.lock
+# (docs/dev/testing.md, tests/README.md).
 [family]
 name = "boot"
-covers = ["crates/**", "third_party/FEX", "tools/**", "tests/boot/**", "tests/lib/**", "testkit/control_client.py", "tests/bench/sample_*.py"]
+covers = ["crates/**", "third_party/FEX", "tools/**", "tests/boot/**", "tests/lib/**", "testkit/control_client.py", "testkit/cloud_image.py", "testkit/pty_session.py", "testkit/qemu_machine.py"]
 
 [[suite]]
 name = "boot"
-kind = "judged"
-harness = "runner"
-params = { timeout = 3600 }
+driver = "run_boot_smoke:BootSmoke"
+uses = ["natemu", "fexc", "input-root"]
+timeout = 3600
 
 [suite.launch]
 engine = { fexc = "{fexc}", runtime = "{natemu_runtime}" }
 
 [suite.cases."l1"]
-argv = ["tests/boot/run_l1.py", "--launch", "{launch}", "--out", "{out}"]
-needs = { exclusive = true, why = "builds natemu in the worktree" }
+driver = "run_l1:L1"
 smoke = true
-builds = true
 
 [suite.cases."l2"]
-argv = ["tests/boot/run_l2.py", "--launch", "{launch}", "--out", "{out}"]
-needs = { exclusive = true, why = "builds natemu in the worktree" }
+driver = "run_l2:L2"
 smoke = true
-builds = true
 
 [suite.cases."l2".launch]
 machine = { ram = "128M" }
 
 [suite.cases."l2-iasl"]
-argv = ["tests/boot/run_l2_iasl.py", "--launch", "{launch}", "--out", "{out}"]
-needs = { exclusive = true, why = "builds natemu in the worktree" }
+driver = "run_l2_iasl:L2Iasl"
+uses = ["iasl"]
 smoke = true
-builds = true
 
 [suite.cases."l2-iasl".launch]
 machine = { ram = "128M" }
 
 # M2 task 3b: a small static 32-bit program under the Debian kernel (tests/boot/i386_static.asm).
 [suite.cases."boot-i386"]
-argv = ["tests/boot/run_boot_smoke.py", "--only", "i386", "--launch", "{launch}", "--out", "{out}"]
-needs = { exclusive = true, why = "builds natemu in the worktree" }
-builds = true
+uses = ["nasm"]
+params = { only = "i386" }
 
 [suite.cases."boot-smoke"]
-argv = ["tests/boot/run_boot_smoke.py", "--launch", "{launch}", "--out", "{out}"]
 needs = { exclusive = true, why = "Ctrl-C must end the stub within 5 s; boots under a 120 s timeout" }
 smoke = true
-builds = true
-rerun = true
+rerun = "weakness by reading, no failure recorded: Ctrl-C and Ctrl-A x are sent a fixed 1.5 s after the start, when a slow boot may have printed nothing yet; leaves once they wait for the output (docs/work/test-drivers-migration.md, section 5)"
 
 # M2 Part 2's CPU start-up slice on Debian's kernel (run_boot_smoke.py `startup`): at 2 and 4 vCPUs, with the ACPI
 # wakeup mailbox and without it (the APs started by INIT and SIPI through Linux's real-mode trampoline, which the
 # boot-time interpreter runs): every CPU online, each AP offline and online again where Linux allows it, the warm-reset
 # path, and the shutdown. Runs under the default translation pipeline (Tier-0 + Variant C hot-page promotion).
 [suite.cases."boot-startup"]
-argv = ["tests/boot/run_boot_smoke.py", "--only", "startup", "--host", "{natemu_host}", "--launch", "{launch}", "--out", "{out}"]
+params = { only = "startup" }
 needs = { cores = 4, perf = true }
 smoke = true
 
 # Debian kernel + initramfs userland at 2 vCPUs with pure `fexc` fallback (`tier0 = false, promotion = false`).
 [suite.cases."boot-fexc"]
-argv = ["tests/boot/run_boot_smoke.py", "--only", "startup", "--vcpus", "2", "--host", "{natemu_host}", "--launch", "{launch}", "--out", "{out}"]
+params = { only = "startup", vcpus = [2] }
 launch = { debug.translation = { tier0 = false, promotion = false } }
 needs = { cores = 2, perf = true }
 
 [suite.cases."boot-startup-profile"]
-argv = ["tests/boot/run_boot_smoke.py", "--only", "startup", "--vcpus", "2", "--host", "{natemu_host}", "--launch", "{launch}", "--out", "{out}"]
-launch = { engine = { runtime = "{runtime_profile}" }, debug.profile = { name = "{out}/promo", interval_us = 250, start = "run" }, debug.run.counters = true }
+params = { only = "startup", vcpus = [2] }
+uses = ["profile-runtime"]
+launch = { engine = { runtime = "{runtime_profile}" }, debug.profile = { interval_us = 250, start = "run" }, debug.run.counters = true }
 needs = { cores = 2, perf = true }
 
 [suite.cases."boot-startup-pcid"]
-argv = ["tests/boot/run_boot_smoke.py", "--only", "startup", "--vcpus", "2", "--host", "{natemu_host}", "--launch", "{launch}", "--out", "{out}"]
+params = { only = "startup", vcpus = [2] }
+uses = ["pcid-runtime"]
 launch = { engine = { runtime = "{runtime_pcid}" }, debug.run.counters = true }
 needs = { cores = 2, perf = true }
 
 # The `startup` boots (2 vCPUs) under PCID check mode and small limits (tests/system's `pcid-*-check`).
 [suite.cases."boot-startup-pcid-check"]
-argv = ["tests/boot/run_boot_smoke.py", "--only", "startup", "--vcpus", "2", "--host", "{natemu_host}", "--launch", "{launch}", "--out", "{out}"]
+params = { only = "startup", vcpus = [2] }
 needs = { cores = 2, perf = true }
 
 [suite.cases."boot-startup-pcid-check".launch]
@@ -87,8 +81,8 @@ debug.pcid = { check = true, list_max = 4, subpool_pages = 40, slots = 4 }
 # set; the default 16,384 never fills), with tests/boot/sparse_static.asm run by the script to fill it: each boot also needs
 # its read-back right and evictions on some vCPU.
 [suite.cases."boot-startup-small-pool"]
-argv = ["tests/boot/run_boot_smoke.py", "--only", "startup", "--vcpus", "2", "--host", "{natemu_host}",
-        "--launch", "{launch}", "--out", "{out}"]
+uses = ["nasm"]
+params = { only = "startup", vcpus = [2] }
 needs = { cores = 2, perf = true }
 
 [suite.cases."boot-startup-small-pool".launch]
@@ -98,8 +92,7 @@ machine = { shadow_pool_pages = 285 }
 # regions that take 4 MiB of code each (the host's test hook; a region is 126 MiB otherwise, which this boot never fills):
 # each boot also needs code placed in the second region on the BSP and the full row flushed at least once.
 [suite.cases."boot-startup-regions"]
-argv = ["tests/boot/run_boot_smoke.py", "--only", "startup", "--vcpus", "2", "--regions", "2", "--host", "{natemu_host}",
-        "--launch", "{launch}", "--out", "{out}"]
+params = { only = "startup", vcpus = [2], regions = 2 }
 needs = { cores = 2, perf = true }
 
 [suite.cases."boot-startup-regions".launch]
@@ -117,38 +110,41 @@ debug.store = { region_bytes = 4194304, region_chunks = 16 }
 [[suite]]
 name = "exit-fw"
 kind = "judged"
-harness = "runner"
-params = { timeout = 900 }
+driver = "run_exit_fw:ExitFw"
+uses = ["nasm", "xcode"]
+timeout = 900
 
 [suite.launch]
-engine = { fexc = "{fexc}", runtime = "{natemu_runtime}" }
 machine = { ram = "64M" }
 debug.run = { watchdog = 30 }
 
 [suite.cases."exit-fw-qemu"]
-argv = ["tests/boot/run_exit_fw.py", "--variant", "firmware", "--backend", "qemu", "--out", "{out}"]
+uses = ["qemu-system"]
+params = { variant = "firmware", backend = "qemu" }
 needs = { cores = 2 }
 smoke = true
 
 [suite.cases."exit-fw-kvm"]
-argv = ["tests/boot/run_exit_fw.py", "--variant", "firmware", "--backend", "kvm", "--out", "{out}"]
+params = { variant = "firmware", backend = "kvm" }
 needs = { cores = 1 }
 timeout = 2400
 
 [suite.cases."exit-ap-qemu"]
-argv = ["tests/boot/run_exit_fw.py", "--variant", "program", "--backend", "qemu", "--out", "{out}"]
+uses = ["qemu-system"]
+params = { variant = "program", backend = "qemu" }
 needs = { cores = 2 }
 smoke = true
 
 [suite.cases."exit-ap-kvm"]
-argv = ["tests/boot/run_exit_fw.py", "--variant", "program", "--backend", "kvm", "--out", "{out}"]
+params = { variant = "program", backend = "kvm" }
 needs = { cores = 1 }
 timeout = 2400
 
 # The program variant under natemu (tests/boot/run_exit_fw.py --backend natemu): at 1, 2, 4 and 8 CPUs the APs climb
 # from their SIPI in the boot-time interpreter (16 -> 32 -> compatibility mode) to 64-bit code and are counted from there.
 [suite.cases."exit-ap-natemu"]
-argv = ["tests/boot/run_exit_fw.py", "--variant", "program", "--backend", "natemu", "--fexc", "{fexc}", "--out", "{out}"]
+uses = ["natemu", "fexc"]
+params = { variant = "program", backend = "natemu" }
 needs = { cores = 4, perf = true }
 smoke = true
 
@@ -156,7 +152,8 @@ smoke = true
 # from the reset vector: COM1's report and the power-off, decode exits and shootdowns bounded per vCPU
 # (tests/boot/run_exit_fw.py --variant firmware --backend natemu).
 [suite.cases."exit-fw-natemu"]
-argv = ["tests/boot/run_exit_fw.py", "--variant", "firmware", "--backend", "natemu", "--launch", "{launch}", "--out", "{out}"]
+uses = ["natemu", "fexc"]
+params = { variant = "firmware", backend = "natemu" }
 needs = { cores = 4, perf = true }
 smoke = true
 
@@ -171,39 +168,39 @@ smoke = true
 # other CPU through the 16-bit trampoline), each at 1 to 4 CPUs, judged by the test's own verdict.
 [[suite]]
 name = "kvm-unit-tests"
-kind = "judged"
-harness = "built_inputs.py:Runner"
-inputs = ["kvm-unit-tests"]
-params = { timeout = 900 }
+driver = "run_kut:Kut"
+uses = ["natemu", "fexc", "kvm-unit-tests", "nasm"]
+timeout = 900
 
 [suite.launch]
 engine = { fexc = "{fexc}", runtime = "{natemu_runtime}" }
 machine = { ram = "128M" }
 
 [suite.cases."kut-qemu"]
-argv = ["tests/boot/run_kut.py", "--backend", "qemu", "--out", "{out}"]
+uses = ["qemu-system", "nasm"]
+params = { backend = "qemu" }
 needs = { cores = 2 }
 smoke = true
 
 [suite.cases."kut-kvm"]
-argv = ["tests/boot/run_kut.py", "--backend", "kvm", "--out", "{out}"]
+uses = ["nasm"]
+params = { backend = "kvm" }
 needs = { cores = 1 }
 timeout = 2400
 
 # natemu: each test at 1 to 4 vCPUs through the Multiboot loader and --debug-exit (the boot-time interpreter runs the
 # BSP's 32-bit entry and each AP's trampoline), judged by run_kut.judge and against the locked KVM answer's lines.
 [suite.cases."kut-natemu"]
-argv = ["tests/boot/run_kut.py", "--backend", "natemu", "--launch", "{launch}", "--out", "{out}"]
+params = { backend = "natemu" }
 needs = { cores = 4, perf = true }
 
 # OVMF (edk2-stable202608, OvmfPkgX64, DEBUG, no SMM, no Secure Boot): the reset vector to SEC's entry in 64-bit mode,
 # from the reset state (16-bit) and from FFFFFFF0H with PE already set (Main32), the registers at SEC's first instruction.
 [[suite]]
 name = "ovmf"
-kind = "judged"
-harness = "built_inputs.py:Runner"
-inputs = ["ovmf"]
-params = { timeout = 900 }
+driver = "run_ovmf:Ovmf"
+uses = ["natemu", "fexc", "ovmf", "nasm"]
+timeout = 900
 
 [suite.launch]
 engine = { fexc = "{fexc}", runtime = "{natemu_runtime}" }
@@ -211,19 +208,30 @@ machine = { ram = "256M" }
 debug.run = { watchdog = 60 }
 
 [suite.cases."ovmf-qemu"]
-argv = ["tests/boot/run_ovmf.py", "--backend", "qemu", "--out", "{out}"]
+uses = ["qemu-system"]
+params = { backend = "qemu" }
 needs = { cores = 1 }
 
 [suite.cases."ovmf-kvm"]
-argv = ["tests/boot/run_ovmf.py", "--backend", "kvm", "--out", "{out}"]
+params = { backend = "kvm" }
 needs = { cores = 1 }
 timeout = 2400
 
 # OVMF in natemu's firmware boot mode from both entries to SEC's entry, judged as the references and compared with KVM's
 # locked registers (tests/boot/run_ovmf.py --backend natemu).
 [suite.cases."ovmf-natemu"]
-argv = ["tests/boot/run_ovmf.py", "--backend", "natemu", "--launch", "{launch}", "--out", "{out}"]
+params = { backend = "natemu" }
 needs = { cores = 1, perf = true }
+
+# That the `--pcd` override of the `ovmf-24mhz` image, described below, took (tests/boot/run_ovmf_24mhz.py): it starts no natemu.
+[[suite]]
+name = "ovmf-24mhz-pcd"
+driver = "run_ovmf_24mhz:Ovmf24mhz"
+uses = ["ovmf", "ovmf-24mhz"]
+timeout = 300
+
+[suite.cases."ovmf-24mhz-pcd"]
+needs = { cores = 1 }
 
 # The same OVMF with the APIC rate set for natemu (PcdFSBClock=24000000, natemu's 24 MHz crystal; OvmfPkgX64.dsc assumes
 # 1 GHz): `--pcd` overrides the DSC's fixed-at-build value (the generated AutoGen.h of the new build, and the report's PCD
@@ -231,22 +239,16 @@ needs = { cores = 1, perf = true }
 # This is the image natemu's own firmware cases boot (the plan's decision on the APIC rate) and the recipe the README
 # gives a user; the stock image stays the QEMU control's, and the natemu cases named for it below.
 [[suite]]
-name = "ovmf-24mhz"
+name = "fw-shell"
 kind = "judged"
-harness = "built_inputs.py:Runner"
-inputs = ["ovmf", "ovmf-24mhz"]
-params = { timeout = 300 }
+driver = "run_fw_shell:FwShell"
+uses = ["natemu", "fexc"]
+timeout = 300
 
 [suite.launch]
-engine = { fexc = "{fexc}", runtime = "{natemu_runtime}" }
 machine = { ram = "3G", vcpus = 1 }
 serial = { stdin = true }
 display = { device = "bochs" }
-debug.io = { debugcon = "{out}/debug.log" }
-
-[suite.cases."ovmf-24mhz-pcd"]
-argv = ["tests/boot/run_ovmf_24mhz.py", "--out", "{out}"]
-needs = { cores = 1 }
 
 # UEFI plan milestone P-A (docs/restructure/ovmf-plan.md) and stage 3: the 24 MHz image from the reset vector to the EFI
 # shell, through the `natemu` CLI's UEFI boot (`--uefi OVMF.fd`) at 1 vCPU and 3 GiB with the Bochs display, the debug
@@ -255,8 +257,8 @@ needs = { cores = 1 }
 # (tests/boot/run_fw_shell.py). It ends with the shell's `reset -s` (plan P7: the firmware's power-off ends the run as a
 # power-off).
 [suite.cases."fw-shell-natemu"]
-argv = ["tests/boot/run_fw_shell.py", "--natemu", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}",
-        "--end", "poweroff"]
+uses = ["ovmf-24mhz"]
+params = { end = "poweroff" }
 needs = { cores = 1, perf = true }
 timeout = 420
 
@@ -266,18 +268,18 @@ timeout = 420
 # BAR (`--high-bar`): natemu tells OVMF the window's size (fw_cfg `opt/ovmf/X-PciMmio64Mb`) and forwards and declares
 # the window OVMF's rule gives (32-64 GiB with 3 GiB). 256 MiB leaves no mapped memory for the test function.
 [suite.cases."fw-shell-natemu-4k"]
-argv = ["tests/boot/run_fw_shell.py", "--natemu", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}",
-        "--end", "poweroff", "--high-bar"]
+uses = ["ovmf-24mhz"]
+params = { end = "poweroff", high_bar = true }
 needs = { cores = 1, perf = true }
 timeout = 420
 
 [suite.cases."fw-shell-natemu-4k".launch]
 display = { device = "bochs", vram_mib = 128, width = 3840, height = 2160 }
-debug.io = { debugcon = "{out}/debug.log", mapped_testdev = true }
+debug.io = { mapped_testdev = true }
 
 [suite.cases."fw-shell-natemu-4k-256"]
-argv = ["tests/boot/run_fw_shell.py", "--natemu", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}",
-        "--end", "poweroff"]
+uses = ["ovmf-24mhz"]
+params = { end = "poweroff" }
 needs = { cores = 1, perf = true }
 timeout = 420
 
@@ -288,8 +290,8 @@ display = { device = "bochs", vram_mib = 256, width = 3840, height = 2160 }
 # drives the VGA-compatible virtio function (1AF4:1050, class 030000H) through its Bochs registers in BAR2 and its
 # fallback framebuffer in BAR0 (Virtio10Dxe leaves it alone), so the shell shows on the display as with Bochs.
 [suite.cases."fw-shell-natemu-virtio-gpu"]
-argv = ["tests/boot/run_fw_shell.py", "--natemu", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}",
-        "--end", "poweroff"]
+uses = ["ovmf-24mhz"]
+params = { end = "poweroff" }
 needs = { cores = 1, perf = true }
 timeout = 420
 
@@ -302,8 +304,8 @@ display = { device = "virtio-gpu" }
 # `machine.on_reset`), the firmware comes up to its boot manager a second time, the runner connects to the new control
 # socket and goes to the shell again with the keyboard, and the run ends with `reset -s`, status 0 (plan stage 3).
 [suite.cases."fw-shell-natemu-2g"]
-argv = ["tests/boot/run_fw_shell.py", "--natemu", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}",
-        "--end", "reset"]
+uses = ["ovmf-24mhz"]
+params = { end = "reset" }
 needs = { cores = 1, perf = true }
 timeout = 600
 
@@ -313,8 +315,8 @@ machine = { ram = "2G" }
 # The shell's `reset` with `machine.on_reset=exit`: the run ends as a reset, status 2 (what every boot did before stage 3,
 # and what a kernel boot still does by default).
 [suite.cases."fw-shell-natemu-reset-exit"]
-argv = ["tests/boot/run_fw_shell.py", "--natemu", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}",
-        "--end", "reset-exit"]
+uses = ["ovmf-24mhz"]
+params = { end = "reset-exit" }
 needs = { cores = 1, perf = true }
 timeout = 420
 
@@ -324,8 +326,8 @@ machine = { ram = "2G", on_reset = "exit" }
 # The stock image (what a user's own OvmfPkgX64 build is) as its two files, `boot.uefi.code` and `boot.uefi.vars`: natemu
 # puts the variables below the code, which is the one-file image; to the shell and the power-off as fw-shell-natemu.
 [suite.cases."fw-shell-natemu-stock-pair"]
-argv = ["tests/boot/run_fw_shell.py", "--natemu", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}",
-        "--end", "poweroff", "--image", "ovmf-pair"]
+uses = ["ovmf"]
+params = { end = "poweroff", image = "ovmf-pair" }
 needs = { cores = 1, perf = true }
 timeout = 420
 
@@ -333,8 +335,8 @@ timeout = 420
 # edk2-i386-vars.fd, built by QEMU's project from its own edk2 copy with its own options: no SMM, the 1 GHz APIC
 # assumption, the shell among its boot options, so it starts by itself), to the shell and the power-off.
 [suite.cases."fw-shell-natemu-qemu-edk2"]
-argv = ["tests/boot/run_fw_shell.py", "--natemu", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}",
-        "--end", "poweroff", "--image", "qemu-edk2"]
+uses = ["qemu-system"]
+params = { end = "poweroff", image = "qemu-edk2" }
 needs = { cores = 1, perf = true }
 timeout = 420
 
@@ -342,14 +344,14 @@ timeout = 420
 # stock image and with the 24 MHz one, 1 vCPU (tests/boot/run_fw_shell.py --countdown); the second also shows the 24 MHz
 # image boots the shell as the stock one does (it ends with `reset -s` like fw-shell-natemu).
 [suite.cases."fw-countdown-natemu"]
-argv = ["tests/boot/run_fw_shell.py", "--natemu", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}",
-        "--end", "poweroff", "--image", "ovmf", "--countdown", "--countdown-bounds", "4,6.5"]
+uses = ["ovmf"]
+params = { end = "poweroff", image = "ovmf", countdown = true, countdown_bounds = "4,6.5" }
 needs = { cores = 1, perf = true }
 timeout = 420
 
 [suite.cases."fw-countdown-24mhz-natemu"]
-argv = ["tests/boot/run_fw_shell.py", "--natemu", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}",
-        "--end", "poweroff", "--image", "ovmf-24mhz", "--countdown", "--countdown-bounds", "4,6.5"]
+uses = ["ovmf-24mhz"]
+params = { end = "poweroff", image = "ovmf-24mhz", countdown = true, countdown_bounds = "4,6.5" }
 needs = { cores = 1, perf = true }
 timeout = 420
 
@@ -359,14 +361,14 @@ timeout = 420
 # the event: about 3 s when the APIC rate is right (the 24 MHz image) and not before the countdown's end at 5 s when the
 # stock image's 1 GHz assumption stretches the 2 s about 42 times (U1).
 [suite.cases."fw-countdown-esc-natemu"]
-argv = ["tests/boot/run_fw_shell.py", "--natemu", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}",
-        "--end", "poweroff", "--image", "ovmf", "--countdown", "--countdown-esc-com1", "--countdown-bounds", "4.5,6.5"]
+uses = ["ovmf"]
+params = { end = "poweroff", image = "ovmf", countdown = true, countdown_esc_com1 = true, countdown_bounds = "4.5,6.5" }
 needs = { cores = 1, perf = true }
 timeout = 420
 
 [suite.cases."fw-countdown-esc-24mhz-natemu"]
-argv = ["tests/boot/run_fw_shell.py", "--natemu", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}",
-        "--end", "poweroff", "--image", "ovmf-24mhz", "--countdown", "--countdown-esc-com1", "--countdown-bounds", "2,3.5"]
+uses = ["ovmf-24mhz"]
+params = { end = "poweroff", image = "ovmf-24mhz", countdown = true, countdown_esc_com1 = true, countdown_bounds = "2,3.5" }
 needs = { cores = 1, perf = true }
 timeout = 420
 
@@ -385,40 +387,36 @@ timeout = 420
 [[suite]]
 name = "fw-debian"
 kind = "judged"
-harness = "built_inputs.py:Runner"
-inputs = ["ovmf", "ovmf-24mhz", "debian-cloud"]
-params = { timeout = 1200 }
+driver = "run_fw_boot:FwBoot"
+uses = ["natemu", "fexc", "ovmf", "ovmf-24mhz", "debian-cloud", "e2fsprogs"]
+timeout = 1200
 
 [suite.launch]
-engine = { fexc = "{fexc}", runtime = "{natemu_runtime}" }
 machine = { ram = "2048M", transport = { disk = "pci" } }
 serial = { output = "stdout", stdin = true }
 
 [suite.cases."fw-debian-qemu"]
-argv = ["tests/boot/run_fw_boot.py", "--image", "cloud", "--backend", "qemu", "--out", "{out}"]
+uses = ["qemu-system"]
+params = { image = "cloud", backend = "qemu" }
 needs = { cores = 2 }
 
 [suite.cases."fw-debian-natemu-1"]
-argv = ["tests/boot/run_fw_boot.py", "--image", "cloud", "--backend", "natemu", "--vcpus", "1", "--stub", "{natemu_stub}",
-        "--launch", "{launch}", "--out", "{out}"]
+params = { image = "cloud", backend = "natemu", vcpus = 1 }
 needs = { cores = 1, perf = true }
 
 [suite.cases."fw-debian-natemu-2"]
-argv = ["tests/boot/run_fw_boot.py", "--image", "cloud", "--backend", "natemu", "--vcpus", "2", "--stub", "{natemu_stub}",
-        "--launch", "{launch}", "--out", "{out}"]
+params = { image = "cloud", backend = "natemu", vcpus = 2 }
 needs = { cores = 2, perf = true }
 
 [suite.cases."fw-debian-natemu-4"]       # realism: the normal boot to the login prompt
-argv = ["tests/boot/run_fw_boot.py", "--image", "cloud", "--mode", "login", "--backend", "natemu", "--vcpus", "4", "--stub", "{natemu_stub}",
-        "--launch", "{launch}", "--out", "{out}"]
+params = { image = "cloud", mode = "login", backend = "natemu", vcpus = 4 }
 needs = { cores = 4, perf = true }
 
 # A guest's `reboot` through the firmware (plan stage 3): the guest writes a file and reboots; natemu starts the machine again
 # in the same process, Linux comes up a second time from the same disk with the file on it, and `poweroff` ends natemu with
 # status 0.
 [suite.cases."fw-debian-reboot-natemu"]
-argv = ["tests/boot/run_fw_boot.py", "--image", "cloud", "--backend", "natemu", "--vcpus", "2", "--reboot", "--timeout", "900",
-        "--stub", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}"]
+params = { image = "cloud", backend = "natemu", vcpus = 2, reboot = true, timeout = 900 }
 needs = { cores = 2, perf = true }
 
 # The firmware's variables in a file per VM (plan stage 4, D1; `[boot.uefi] nvram`): run_fw_boot.py --vars, four launches of the
@@ -426,15 +424,13 @@ needs = { cores = 2, perf = true }
 # (BootCurrent is the entry), the power-off and a guest panic, each by natemu's save when it stops the machine; a new file has none
 # of them (the negative control).
 [suite.cases."fw-debian-vars-natemu"]
-argv = ["tests/boot/run_fw_boot.py", "--image", "cloud", "--backend", "natemu", "--vcpus", "2", "--vars", "--timeout", "300",
-        "--stub", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}"]
+params = { image = "cloud", backend = "natemu", vcpus = 2, vars = true, timeout = 300 }
 needs = { cores = 2, perf = true }
 timeout = 1500
 
 # Stock OVMF (AtaBusDxe) booting the Debian 13 cloud image from a SATA hard disk to Linux /dev/sda root and S5 power-off.
 [suite.cases."fw-debian-sata-natemu"]
-argv = ["tests/boot/run_fw_boot.py", "--image", "cloud", "--disk-bus", "sata", "--backend", "natemu", "--vcpus", "1", "--stub", "{natemu_stub}",
-        "--launch", "{launch}", "--out", "{out}"]
+params = { image = "cloud", disk_bus = "sata", backend = "natemu", vcpus = 1 }
 needs = { cores = 1, perf = true }
 
 # fw-installer: the Debian 13.7.0 netinst ISO as a read-only virtio disk (its hybrid image's EFI partition holds shim and GRUB):
@@ -444,29 +440,27 @@ needs = { cores = 1, perf = true }
 [[suite]]
 name = "fw-installer"
 kind = "judged"
-harness = "built_inputs.py:Runner"
+driver = "run_fw_boot:FwBoot"
+uses = ["natemu", "fexc", "ovmf", "ovmf-24mhz", "debian-netinst"]
 tier = "campaign"
-inputs = ["ovmf", "ovmf-24mhz", "debian-netinst"]
-params = { timeout = 1500 }
+timeout = 1500
 
 [suite.launch]
-engine = { fexc = "{fexc}", runtime = "{natemu_runtime}" }
 machine = { ram = "2048M", transport = { disk = "pci" } }
 serial = { output = "stdout", stdin = true }
 
 [suite.cases."fw-installer-qemu"]
-argv = ["tests/boot/run_fw_boot.py", "--image", "installer", "--backend", "qemu", "--out", "{out}"]
+uses = ["qemu-system"]
+params = { image = "installer", backend = "qemu" }
 needs = { cores = 2 }
 
 [suite.cases."fw-installer-natemu"]
-argv = ["tests/boot/run_fw_boot.py", "--image", "installer", "--backend", "natemu", "--stub", "{natemu_stub}",
-        "--launch", "{launch}", "--out", "{out}"]
+params = { image = "installer", backend = "natemu" }
 needs = { cores = 1, perf = true }
 
 # Stock OVMF (SataControllerDxe + AtaAtapiPassThruDxe + ScsiDiskDxe) booting the Debian netinst ISO from a SATA ATAPI CD-ROM (/dev/sr0).
 [suite.cases."fw-installer-cdrom-natemu"]
-argv = ["tests/boot/run_fw_boot.py", "--image", "installer", "--disk-bus", "sata", "--disk-media", "cdrom", "--backend", "natemu", "--stub", "{natemu_stub}",
-        "--launch", "{launch}", "--out", "{out}"]
+params = { image = "installer", disk_bus = "sata", disk_media = "cdrom", backend = "natemu" }
 needs = { cores = 1, perf = true }
 
 # fw-install (OVMF plan stage 5, experiment S5a): an installer run to its end under the reference with the stock OVMF as ROM
@@ -478,18 +472,18 @@ needs = { cores = 1, perf = true }
 [[suite]]
 name = "fw-install-debian"
 kind = "judged"
-harness = "built_inputs.py:Runner"
+driver = "run_fw_install:FwInstall"
+uses = ["natemu", "fexc", "ovmf", "ovmf-24mhz", "debian-netinst"]
 tier = "campaign"
-inputs = ["ovmf", "ovmf-24mhz", "debian-netinst"]
-params = { timeout = 7800 }
+timeout = 7800
 
 [suite.launch]
-engine = { fexc = "{fexc}", runtime = "{natemu_runtime}" }
 machine = { ram = "2048M", transport = { disk = "pci" }, on_reset = "exit" }
 serial = { output = "stdout", stdin = true }
 
 [suite.cases."fw-install-debian-qemu"]
-argv = ["tests/boot/run_fw_install.py", "--distro", "debian", "--out", "{out}"]
+uses = ["qemu-system"]
+params = { distro = "debian" }
 needs = { cores = 2 }
 
 # The same with "Force GRUB installation to the EFI removable media path?" answered no (Debian 13's default is yes): only the
@@ -497,23 +491,22 @@ needs = { cores = 2 }
 # login prompt (this OVMF says "No bootable option or device was found" and, after a key, opens its Boot Manager Menu, which
 # the run records). What persistent variables would buy, and the fresh-boot check failing when it should.
 [suite.cases."fw-install-debian-noremovable-qemu"]
-argv = ["tests/boot/run_fw_install.py", "--distro", "debian", "--removable", "no", "--expect-fresh-boot", "no-login", "--out", "{out}"]
+uses = ["qemu-system"]
+params = { distro = "debian", removable = "no", expect_fresh_boot = "no-login" }
 needs = { cores = 2 }
 
 # The same installation on natemu with the VM's variables file (plan stage 4, D1; `[boot.uefi] nvram`): the boot entry the
 # installer wrote from Linux is saved when its reboot ends the run, and the fresh launch boots the installed system by it
 # ("debian"), to the login prompt, with no removable-media loader on the disk.
 [suite.cases."fw-install-debian-noremovable-natemu"]
-argv = ["tests/boot/run_fw_install.py", "--distro", "debian", "--removable", "no", "--expect-fresh-boot", "login", "--backend", "natemu",
-        "--stub", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}"]
+params = { distro = "debian", removable = "no", expect_fresh_boot = "login", backend = "natemu" }
 needs = { cores = 2, perf = true }
 
 # fw-install-debian-qemu's installation on natemu (plan stage 5), with the VM's variables file: the installer's defaults (its boot
 # entry and the removable-media loader), the fresh launch boots the installed system by the entry it wrote, to the login prompt,
 # then logs in as root and checks the machine (SMBIOS vendor natemu, every vCPU online, root on /dev/vda, the FADT's access sizes).
 [suite.cases."fw-install-debian-natemu"]
-argv = ["tests/boot/run_fw_install.py", "--distro", "debian", "--guest-checks", "--backend", "natemu",
-        "--stub", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}"]
+params = { distro = "debian", guest_checks = true, backend = "natemu" }
 needs = { cores = 2, perf = true }
 
 # NETWORK, NOT REPRODUCIBLE: the same with a NIC (natemu's slirp NAT) and Debian's own mirror (deb.debian.org, its security and
@@ -521,39 +514,36 @@ needs = { cores = 2, perf = true }
 # installs depends on the mirror on the day, and its time on the host's network; evidence that the network path works, never a
 # number to compare.
 [suite.cases."fw-install-debian-net-natemu"]
-argv = ["tests/boot/run_fw_install.py", "--distro", "debian", "--net", "--guest-checks", "--backend", "natemu",
-        "--stub", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}"]
+params = { distro = "debian", net = true, guest_checks = true, backend = "natemu" }
 needs = { cores = 2, perf = true }
 
 [[suite]]
 name = "fw-install-fedora"
 kind = "judged"
-harness = "built_inputs.py:Runner"
+driver = "run_fw_install:FwInstall"
+uses = ["natemu", "fexc", "ovmf", "ovmf-24mhz", "fedora-server"]
 tier = "campaign"
-inputs = ["ovmf", "ovmf-24mhz", "fedora-server"]
-params = { timeout = 7800 }
+timeout = 7800
 
 [suite.launch]
-engine = { fexc = "{fexc}", runtime = "{natemu_runtime}" }
 machine = { ram = "2048M", transport = { disk = "pci" }, on_reset = "exit" }
 serial = { output = "stdout", stdin = true }
 
 [suite.cases."fw-install-fedora-qemu"]
-argv = ["tests/boot/run_fw_install.py", "--distro", "fedora", "--out", "{out}"]
+uses = ["qemu-system"]
+params = { distro = "fedora" }
 needs = { cores = 2 }
 
 # fw-install-fedora-qemu's installation on natemu with the VM's variables file; the fresh launch boots by the entry Anaconda
 # wrote ("Fedora") to the login prompt, then the machine checks as fw-install-debian-natemu.
 [suite.cases."fw-install-fedora-natemu"]
-argv = ["tests/boot/run_fw_install.py", "--distro", "fedora", "--guest-checks", "--backend", "natemu",
-        "--stub", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}"]
+params = { distro = "fedora", guest_checks = true, backend = "natemu" }
 needs = { cores = 2, perf = true }
 
 # NETWORK, NOT REPRODUCIBLE: the same with a NIC (slirp) and the packages from Fedora's mirrors (the release and updates
 # repositories by mirror list; Anaconda's stage 2 still from the DVD). Evidence that the network path works, never a number.
 [suite.cases."fw-install-fedora-net-natemu"]
-argv = ["tests/boot/run_fw_install.py", "--distro", "fedora", "--net", "--guest-checks", "--backend", "natemu",
-        "--stub", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}"]
+params = { distro = "fedora", net = true, guest_checks = true, backend = "natemu" }
 needs = { cores = 2, perf = true }
 
 # fw-installer-fedora: Fedora 45 Server's DVD ISO (the S5a resource) as a read-only virtio disk: its stock menu entry ("Install Fedora 45"),
@@ -561,23 +551,22 @@ needs = { cores = 2, perf = true }
 [[suite]]
 name = "fw-installer-fedora"
 kind = "judged"
-harness = "built_inputs.py:Runner"
+driver = "run_fw_boot:FwBoot"
+uses = ["natemu", "fexc", "ovmf", "ovmf-24mhz", "fedora-server"]
 tier = "campaign"
-inputs = ["ovmf", "ovmf-24mhz", "fedora-server"]
-params = { timeout = 2400 }
+timeout = 2400
 
 [suite.launch]
-engine = { fexc = "{fexc}", runtime = "{natemu_runtime}" }
 machine = { ram = "2048M", transport = { disk = "pci" } }
 serial = { output = "stdout", stdin = true }
 
 [suite.cases."fw-installer-fedora-qemu"]
-argv = ["tests/boot/run_fw_boot.py", "--image", "fedora", "--backend", "qemu", "--timeout", "2100", "--out", "{out}"]
+uses = ["qemu-system"]
+params = { image = "fedora", backend = "qemu", timeout = 2100 }
 needs = { cores = 2 }
 
 [suite.cases."fw-installer-fedora-natemu"]
-argv = ["tests/boot/run_fw_boot.py", "--image", "fedora", "--backend", "natemu", "--timeout", "2100", "--stub", "{natemu_stub}",
-        "--launch", "{launch}", "--out", "{out}"]
+params = { image = "fedora", backend = "natemu", timeout = 2100 }
 needs = { cores = 1, perf = true }
 
 # fw-installer-gui: what a user sees of each named installer's default graphical entry (OVMF plan stage 5; tests/boot/run_fw_gui.py): the ISO as a
@@ -587,35 +576,31 @@ needs = { cores = 1, perf = true }
 [[suite]]
 name = "fw-installer-gui-debian"
 kind = "judged"
-harness = "built_inputs.py:Runner"
+driver = "run_fw_gui:FwGui"
+uses = ["natemu", "fexc", "ovmf-24mhz", "debian-netinst"]
 tier = "campaign"
-inputs = ["ovmf-24mhz", "debian-netinst"]
-params = { timeout = 1800 }
+timeout = 1800
 
 [suite.launch]
-engine = { fexc = "{fexc}", runtime = "{natemu_runtime}" }
 machine = { ram = "3G", vcpus = 2, transport = { disk = "pci" } }
 display = { device = "bochs" }
-debug.io = { debugcon = "{out}/debug.log" }
 
 [suite.cases."fw-installer-gui-debian-natemu"]
-argv = ["tests/boot/run_fw_gui.py", "--installer", "debian", "--natemu", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}"]
+params = { installer = "debian" }
 needs = { cores = 2, perf = true }
 
 [[suite]]
 name = "fw-installer-gui-fedora"
 kind = "judged"
-harness = "built_inputs.py:Runner"
+driver = "run_fw_gui:FwGui"
+uses = ["natemu", "fexc", "ovmf-24mhz", "fedora-server"]
 tier = "campaign"
-inputs = ["ovmf-24mhz", "fedora-server"]
-params = { timeout = 2700 }
+timeout = 2700
 
 [suite.launch]
-engine = { fexc = "{fexc}", runtime = "{natemu_runtime}" }
 machine = { ram = "4G", vcpus = 2, transport = { disk = "pci" } }
 display = { device = "bochs" }
-debug.io = { debugcon = "{out}/debug.log" }
 
 [suite.cases."fw-installer-gui-fedora-natemu"]
-argv = ["tests/boot/run_fw_gui.py", "--installer", "fedora", "--timeout", "2100", "--natemu", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}"]
+params = { installer = "fedora", timeout = 2100 }
 needs = { cores = 2, perf = true }

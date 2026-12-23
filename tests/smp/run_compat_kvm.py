@@ -1,15 +1,13 @@
 """Run selected, unchanged compat-limits system images on AMD KVM and keep the observed fields."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv
-import testkit.results as tkr  # noqa: E402
-import argparse
 import hashlib
 import json
-import os
 import shlex
+import shutil
 import struct
-import subprocess
 import tarfile
 import uuid
+from dataclasses import dataclass
 
 sys.path.insert(0, str(testenv.ROOT))
 sys.path.insert(0, str(testenv.ROOT / 'tools' / 'bench' / 'smp'))
@@ -17,6 +15,7 @@ import answers
 import compat_limits
 import smp
 from testkit import artifacts, inputs
+from testkit.driver import Check, Driver, Group
 from testkit.harness.campaign import REFERENCE_CPU, REF_HOST, _reference, _snap
 
 SELECTED = {'fs-resident-wrapped-word', 'gs-before-unmapped-page', 'fs-string-repe-fault-flags', 'fs-string-repe-page-flags',
@@ -29,7 +28,7 @@ ARGS = ['-enable-kvm', '-cpu', REFERENCE_CPU, '-m', '64', '-machine', 'pc', '-no
         '-serial', 'none', '-monitor', 'none', '-no-reboot', '-device', 'isa-debug-exit,iobase=0xf4,iosize=0x04']
 
 
-def boot_images(out, host, images):
+def boot_images(ctx, out, host, images):
     name = 'natemu-compat-kvm-' + uuid.uuid4().hex[:12]
     pack = out / 'images.tar'
     with tarfile.open(pack, 'w') as t:
@@ -58,14 +57,15 @@ tar cf - .
               'echo "ref-virt: $(systemd-detect-virt || true)" >&2; '
               f'{inputs._slot_wait()}docker run --rm -i --device /dev/kvm --name {name} -v "$d:/b:ro" '
               f'{artifacts.BENCH_BUILDER} sh -c {shlex.quote(script)} </dev/null')
-    with pack.open('rb') as data, (out / 'dumps.tar').open('wb') as dumps, (out / 'kvm.log').open('wb') as log:
-        try:
-            r = subprocess.run(['ssh', '-o', 'BatchMode=yes', host, remote], stdin=data, stdout=dumps, stderr=log, timeout=1800)
-        except subprocess.TimeoutExpired:
-            subprocess.run(['ssh', '-o', 'BatchMode=yes', host, f'docker kill {name}'], timeout=60, capture_output=True)
-            raise
+    ssh = pathlib.Path(shutil.which('ssh'))       # part of macOS: no tool to declare
+    try:
+        r = ctx.run(ssh, '-o', 'BatchMode=yes', host, remote, input=pack.read_bytes(), text=False, timeout=1800)
+    except Exception:       # (its time limit)
+        ctx.run(ssh, '-o', 'BatchMode=yes', host, f'docker kill {name}', timeout=60)
+        raise
     pack.unlink()
-    log = (out / 'kvm.log').read_bytes()
+    (out / 'dumps.tar').write_bytes(r.stdout)
+    (out / 'kvm.log').write_bytes(log := r.stderr)
     if r.returncode:
         raise RuntimeError(f'KVM container failed ({r.returncode}): {log[-700:].decode(errors="replace")}')
     info = _reference(log)
@@ -83,12 +83,19 @@ def projection(program, expected, dump):
     return got
 
 
-def main(out, generic=False):
-    out.mkdir(parents=True, exist_ok=True)
-    stub = smp.build_stub(out)
+def selected(generic):
+    """{name: (program, expected fields)} of the case."""
     cases = {p['name']: (p, e) for p, e in compat_limits.cases(reference_control=True)
              if (p['name'].startswith(GENERIC) and p['name'] not in DEVIATIONS if generic else p['name'] in SELECTED)}
     assert len(cases) > 50 if generic else cases.keys() == SELECTED
+    return cases
+
+
+def observe(ctx, out, generic):
+    """Each program's fields on the AMD processor (booted there when seeding, else the locked answers) against what it must
+    give: [{name, outcome, diffs, fixture_differences}]."""
+    stub = smp.build_stub(out)
+    cases = selected(generic)
     keys = {}
     for name, (program, expected) in cases.items():
         img = smp.build_image(program, stub)
@@ -98,7 +105,7 @@ def main(out, generic=False):
         keys[name] = answers.digest(answers.canon(ident))
     observed = {}
     if answers.mode() == 'seed':
-        info = boot_images(out, os.environ['NATEMU_X86_HOST'], cases)
+        info = boot_images(ctx, out, ctx.x86_host, cases)
         print(info, flush=True)
         (out / 'reference.json').write_text(json.dumps(info, indent=2))
         with tarfile.open(out / 'dumps.tar') as t:
@@ -130,14 +137,16 @@ def main(out, generic=False):
         print(name, 'compatibility fixture:', diffs, 'AMD reference:', bad, flush=True)
         results.append(dict(name=name, outcome='fail' if bad else 'match', diffs=bad, fixture_differences=diffs))
     (out / 'observed.json').write_text(json.dumps(observed, indent=2))
-    tkr.from_entries(results).write(out / 'results.json')
-    return int(any(r['diffs'] for r in results))
+    return results
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--out', required=True, type=pathlib.Path)
-    parser.add_argument('--generic', action='store_true', help='the generic operand-check cases instead of the selected ones')
-    a = parser.parse_args()
-    sys.exit(main(a.out, a.generic))
+class CompatKvm(Driver):
+    @dataclass
+    class Params:
+        generic: bool = False       # the generic operand-check cases instead of the selected ones
+
+    def groups(self, ctx, case):    # one group: a seeding run boots every image in one container
+        yield Group('amd', checks=tuple(selected(case.params.generic)))
+
+    def run(self, ctx, case, group):
+        for r in observe(ctx, ctx.out, case.params.generic): ctx.check(Check(r['name'], r['outcome'], r['diffs']))

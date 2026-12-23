@@ -9,19 +9,21 @@ both answer, and an empty case (group `Rig`) when its answers are exactly its st
 
 Seeding (TESTKIT_SEED_ANSWERS=1 NATEMU_X86_HOST=user@host, then `natemu-test lock tests/interp --from-run RUN1 RUN2`):
 the image runs on the pinned QEMU here and under KVM on the x86 machine; every case's two answers are recorded and
-checked the same way. Each run's COM1 output and the KVM machine's description are kept in --out.
+checked the same way. Each run's COM1 output and the KVM machine's description are kept in the group's folder.
 
     tools/natemu-test run tests/interp -k references
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402,E702
-import testkit.results as tkr  # noqa: E402
-import argparse
 import json
 import os
+from dataclasses import dataclass
+
+from testkit.driver import Check, Driver, Group
 
 import answers
 import interp_cases
 import interp_rig
+from interp_rig import locked
 
 
 def expected_empty(case: dict, ref: str) -> dict:
@@ -69,61 +71,41 @@ def seed(doc, out, log):
     return runs, problems
 
 
-def locked(doc):
-    """Every case's two answers from the lock; one it lacks is reported missing (not seeded), as is every answer when
-    there is no lock yet."""
-    runs = {'qemu': {}, 'kvm': {}}
-    have = pathlib.Path(os.environ.get('NATEMU_ANSWERS_LOCK', '')).is_file()
-    for ref in runs:
+class References(Driver):
+    """One group: a check per corpus case, and `run`, the reference runs' own problems (only seeding runs them)."""
+    @dataclass
+    class Params:
+        seed: int = interp_cases.SEED
+
+    def groups(self, ctx, case):
+        doc = interp_cases.corpus(case.params.seed)
+        yield Group('references', tuple([c['name'] for c in doc['cases']] + ['run']), data=doc)
+
+    def run(self, ctx, case, group):
+        out, doc = ctx.out, group.data
+        (out / 'cases.json').write_text(json.dumps(doc, indent=1, sort_keys=True) + '\n')
+        log = lambda s: print(s, flush=True)
+        log(f'{len(doc["cases"])} cases, corpus sha256 {interp_rig.corpus_digest(doc)}')
+        mode = answers.mode()
+        if mode == 'seed': runs, problems = seed(doc, out, log)
+        elif mode == 'locked': runs, problems = locked(doc), []
+        else: raise RuntimeError('run through the framework (locked answers) or seed: NATEMU_ANSWERS=live has no reference to compare')
+        results = []
         for i, c in enumerate(doc['cases']):
-            k = interp_rig.key(c, ref, doc['common'])
-            e = answers.find(k) if have else None
-            if e is None: answers.Missing(k); continue
-            if e.value is None: continue          # a hash-only answer: the case reports it as missing a value
-            runs[ref][i] = json.loads(e.value)
-    return runs
-
-
-def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--out', required=True, type=pathlib.Path)
-    ap.add_argument('--seed', type=int, default=interp_cases.SEED)
-    a = ap.parse_args(argv)
-    a.out.mkdir(parents=True, exist_ok=True)
-    doc = interp_cases.corpus(a.seed)
-    (a.out / 'cases.json').write_text(json.dumps(doc, indent=1, sort_keys=True) + '\n')
-    log = lambda s: print(s, flush=True)
-    log(f'{len(doc["cases"])} cases, corpus sha256 {interp_rig.corpus_digest(doc)}')
-    mode = answers.mode()
-    if mode == 'seed': runs, problems = seed(doc, a.out, log)
-    elif mode == 'locked': runs, problems = locked(doc), []
-    else: sys.exit('run through the framework (locked answers) or seed: NATEMU_ANSWERS=live has no reference to compare')
-    results, failed = [], 0
-    for i, c in enumerate(doc['cases']):
-        q, k = runs['qemu'].get(i), runs['kvm'].get(i)
-        diffs = []
-        if q is None: diffs.append('no QEMU answer')
-        if k is None: diffs.append('no KVM answer')
-        if q is not None and k is not None: diffs += interp_rig.disagreements(c, q, k)
-        for ref, got in (('qemu', q), ('kvm', k)):     # where the generator meant the case to stop
-            if got is not None and 'stop' in got and got['stop'] != c['expect_stop']:
-                diffs.append(f'{ref} stopped at stop {got["stop"]}, the case means stop {c["expect_stop"]}')
-        if c['group'] == 'Rig':
-            for ref, got in (('qemu', q), ('kvm', k)):
-                want = expected_empty(c, ref)
-                if got is not None and got != want:
-                    diffs += [f'{ref} {n}: {interp_rig._show(got.get(n))}, the starting state has {interp_rig._show(want.get(n))}'
-                              for n in want if got.get(n) != want.get(n)]
-        failed += bool(diffs)
-        results.append({'name': c['name'], 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
-    for p in problems: results.append({'name': 'run', 'outcome': 'fail', 'diffs': [p]}); failed += 1
-    tkr.from_entries(results).write(a.out / 'results.json')
-    for r in results:
-        if r['outcome'] == 'fail': log(f'FAIL {r["name"]}: {"; ".join(r["diffs"])[:600]}')
-    log(f'{len(results) - failed} of {len(results)} pass')
-    sys.exit(1 if failed else 0)
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+            q, k = runs['qemu'].get(i), runs['kvm'].get(i)
+            diffs = []
+            if q is None: diffs.append('no QEMU answer')
+            if k is None: diffs.append('no KVM answer')
+            if q is not None and k is not None: diffs += interp_rig.disagreements(c, q, k)
+            for ref, got in (('qemu', q), ('kvm', k)):     # where the generator meant the case to stop
+                if got is not None and 'stop' in got and got['stop'] != c['expect_stop']:
+                    diffs.append(f'{ref} stopped at stop {got["stop"]}, the case means stop {c["expect_stop"]}')
+            if c['group'] == 'Rig':
+                for ref, got in (('qemu', q), ('kvm', k)):
+                    want = expected_empty(c, ref)
+                    if got is not None and got != want:
+                        diffs += [f'{ref} {n}: {interp_rig._show(got.get(n))}, the starting state has {interp_rig._show(want.get(n))}'
+                                  for n in want if got.get(n) != want.get(n)]
+            results.append({'name': c['name'], 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
+        results.append({'name': 'run', 'outcome': 'fail' if problems else 'match', 'diffs': problems})
+        for r in results: ctx.check(Check(r['name'], r['outcome'], r['diffs']))

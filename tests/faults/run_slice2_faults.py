@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Page faults inside loops in the VM against a signal-based QEMU reference (slice 2, S2d).
 
-    tests/faults/run_slice2_faults.py --fexc FEXC --out DIR [--seed N] [--sizes default 1 2] [--programs P.json ...]
-
 Cases are program x mutation, never written per program. Programs: the control-flow corpus (tools/reference/gen_slice2.py)
 and its stride programs, whose memory access crosses a page boundary at iteration k (also past the end of the stack
 region, a fault without any mutation). Mutations: for each data page the program's regions cover, `unmap` (clear P) and
@@ -18,17 +16,14 @@ instruction QEMU faulted on, its registers and memory, the mutated page layout):
 faulting access in the faulting page (one byte for a bt-family memory form; a split access reports the next page's start), error
 code U | W (write intent, also the load of a read-modify-write) | P (page present). QEMU's report is cross-checked against
 the policy: its fault address is in the same page, its error code claims a write only for a write intent. (QEMU reports a
-read-modify-write's load as a read and a never-mapped page as a protection fault, so its error code is not the reference.) Writes DIR/faults.json;
-exit status 1 on any failure."""
+read-modify-write's load as a read and a never-mapped page as a protection fault, so its error code is not the reference.)"""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-from testkit import program_harness  # noqa: E402
-import testkit.results as tkr  # noqa: E402
-import argparse, json, os, pathlib, shutil, sys
+import pathlib, shutil, sys
 from raw_root import RAW_ROOT
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools' / 'reference'))
-import ref, answers, gen_slice2 as gen, run_slice1_vm as vm, run_slice1_faults as F, delivery_check, shard  # noqa: E402
+import ref, answers, gen_slice2 as gen, delivery_check, memory_faults  # noqa: E402
 
 PAGE = 4096
 PAGES = [gen.DATA, gen.DATA + PAGE, gen.STACK, gen.STACK + PAGE]
@@ -52,12 +47,12 @@ def cases(programs):
 def accesses(text, regs, next_rip):
     """The data accesses of one instruction (tests/faults/run_slice1_faults.py `events`) plus the control transfers it does not model:
     a direct `call` pushes; other direct branches access nothing."""
-    if (one := F.string_events(text, regs)) is not None: return one     # I2: the element `regs` point at
-    m, ops = text.split()[0], F.split_operands(text)
-    direct = bool(ops) and not (F.MEM.fullmatch(ops[0]) or ops[0] in ref.R64)
-    if m == 'call' and direct: return [('access', (regs['rsp'] - 8) & F.M64, 8, True, True)]
+    if (one := memory_faults.string_events(text, regs)) is not None: return one     # I2: the element `regs` point at
+    m, ops = text.split()[0], memory_faults.split_operands(text)
+    direct = bool(ops) and not (memory_faults.MEM.fullmatch(ops[0]) or ops[0] in ref.R64)
+    if m == 'call' and direct: return [('access', (regs['rsp'] - 8) & memory_faults.M64, 8, True, True)]
     if direct and (m == 'jmp' or m.startswith('j') or m.startswith('loop')): return []
-    return F.events(text, regs, next_rip)
+    return memory_faults.events(text, regs, next_rip)
 
 
 def expected_fault(p, muts, want):
@@ -68,9 +63,9 @@ def expected_fault(p, muts, want):
     insns = [l for l in p['asm'] if not l.endswith(':')]
     i = p['offsets'].index(rip - ref.num(p['rip']))
     ends = p['offsets'][1:] + [len(p['code']) // 2]
-    evs = accesses(insns[i], F.state(want) | F.bases(p), rip + ends[i] - p['offsets'][i])
-    layout = F.layout(p, {mode: [pg] for mode, pg in muts})
-    got = F.first_fault(evs, layout, F.reader(want))
+    evs = accesses(insns[i], memory_faults.state(want) | memory_faults.bases(p), rip + ends[i] - p['offsets'][i])
+    layout = memory_faults.layout(p, {mode: [pg] for mode, pg in muts})
+    got = memory_faults.first_fault(evs, layout, memory_faults.reader(want))
     problems = []
     if not got: return None, [f'QEMU faulted at "{insns[i]}" but the policy sees no fault']
     vector, cr2, error = got
@@ -95,7 +90,7 @@ def compare_fault(expected, out, cpl=3):
 
 def strings(job):
     """Indices of the job's string instructions (I2)."""
-    return {i for i, l in enumerate(l for l in job['asm'] if not l.endswith(':')) if F.STRING.fullmatch(l.strip())}
+    return {i for i, l in enumerate(l for l in job['asm'] if not l.endswith(':')) if memory_faults.STRING.fullmatch(l.strip())}
 
 
 def unroll(job, result):
@@ -142,73 +137,3 @@ def reference(jobs, work):
                 r, qemu=dict(t['qemu'], rip=r['qemu']['rip']), rflags_compare_mask=t['rflags_compare_mask'], undefined_flags=t['undefined_flags']))
         results.append((r, f))
     return results
-
-
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, required=True, help='the launch file (the framework renders it from the case\'s family.toml)')
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--seed', type=int, default=20261027)
-    ap.add_argument('--count', type=int, default=64)
-    ap.add_argument('--sizes', nargs='+', default=['default', '1', '2'])
-    ap.add_argument('--programs', type=pathlib.Path, nargs='*', help='program files to use instead of the generated corpus and strides')
-    shard.add(ap)
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    programs = [p for f in a.programs for p in json.loads(f.read_text())['programs']] if a.programs else \
-        gen.corpus(a.seed, a.count) + gen.stride_corpus(a.seed)
-    plan = shard.take(cases(programs), a.shard)
-    jobs = [dict(p, name=name, faults={'protect': [{'addr': pg, 'mode': mode} for mode, pg in muts]}) for name, p, muts in plan]
-    results = reference(jobs, a.out / 'ref')
-    faulted = sum(1 for _, f in results if f['fault'])
-    print(f'{len(plan)} cases ({len(programs)} programs); QEMU faulted in {faulted}, ran to the end in {len(plan) - faulted}', flush=True)
-    host, runtime = program_harness.release_build()
-    report, failures = [], 0
-    for size in a.sizes:
-        counts, kinds = {'match': 0, 'unsupported': 0, 'fail': 0}, {'fault': 0, 'end': 0}
-        for n, ((name, p, muts), (want, info)) in enumerate(zip(plan, results)):
-            work = a.out / 'work' / size / f'c{n:04d}'
-            work.mkdir(parents=True, exist_ok=True)
-            (work / 'program.txt').write_text(vm.description(p) + ''.join(f'{mode} {pg:#x}\n' for mode, pg in muts))
-            import subprocess
-            run = subprocess.run(program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, a.launch) + ([] if size == 'default' else [size]) + vm.CODE_SHAPE,
-                                 capture_output=True, text=True)
-            entry = {'case': name, 'size': size, 'qemu_fault': info['fault'], 'qemu_executed': info['executed_insns'], 'returncode': run.returncode, 'stderr': run.stderr[-500:]}
-            if run.returncode:
-                entry['outcome'], diffs = 'fail', ['host error']
-            else:
-                out = json.loads(run.stdout)
-                entry['vm'] = {k: out[k] for k in ('stop', 'reason', 'rip', 'rflags', 'gpr', 'fault', 'stats', 'frame_intact')}
-                limit = vm.declared_limit(out)
-                if limit:
-                    entry['outcome'], diffs = 'unsupported', [limit]
-                else:
-                    if info['fault']:
-                        expected, policy_diffs = answers.derive(want, f'expected_fault/{muts}', lambda w: expected_fault(p, muts, w))
-                        # The same locked answer is reused across block sizes. Keep this run's diagnostics local.
-                        diffs = list(policy_diffs)
-                        if expected: diffs += compare_fault(expected, out, int(p.get('cpl', 3)))
-                    else:
-                        diffs = [] if out['stop'] == 'reached' else [f"QEMU ran to the end; VM stopped {out['stop']} {out['reason']} at {out['rip']}"]
-                    diffs += ref.compare(want, [ref.num(v) for v in out['gpr']], ref.num(out['rflags']), ref.num(out['rip']), out['memory'])
-                    if not out['frame_intact']: diffs.append('FEX frame changed')
-                    entry['outcome'] = 'fail' if diffs else 'match'
-                    kinds['fault' if info['fault'] else 'end'] += entry['outcome'] == 'match'
-            entry['diffs'] = diffs
-            counts[entry['outcome']] += 1
-            report.append(entry)
-            if entry['outcome'] != 'match':
-                print(f"[{size}] {name}: {entry['outcome']} qemu={info['fault']} {'; '.join(diffs)[:300]} {entry['stderr'].strip()[-200:]}", flush=True)
-        deep = sum(1 for e in report if e['size'] == size and e['qemu_fault'] and e['qemu_executed'] > 50)
-        print(f'[{size}] {counts} matched faults {kinds["fault"]} ({deep} after more than 50 executed instructions), matched runs to the end {kinds["end"]}', flush=True)
-        failures += counts['fail'] + counts['unsupported']
-    (a.out / 'faults.json').write_text(json.dumps({'results': report}, indent=1) + '\n')
-    tkr.from_entries([{'name': f"{e['case']} [{e['size']}]", 'outcome': e['outcome'], 'diffs': e['diffs']}
-                                                                for e in report]).write(a.out / 'results.json')
-    sys.exit(1 if failures else 0)
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()

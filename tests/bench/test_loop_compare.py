@@ -38,6 +38,14 @@ class Runs(unittest.TestCase):
             if m: got[m[1].strip()] = (m[2], m[3], m[4], m[6] or '')
         return got
 
+    def test_a_drivers_files_are_in_its_groups_folder(self):
+        old, new = self.lay(STORE_OFF), self.lay(STORE_OFF, name='new')
+        for c in (new / 'bench' / M).iterdir():
+            files = list(c.iterdir()); (g := c / c.name).mkdir()
+            for f in files: f.rename(g / f.name)
+        strip = lambda out: [l for l in out if '~/' not in l]
+        self.assertEqual(strip(lc.compare(new, old)), strip(lc.compare(old, old)))
+
     def test_the_desktop_rows_buckets_and_marks(self):
         out = lc.compare(self.lay(STORE_OFF), self.lay(MAIN_DESKTOP))
         self.assertTrue(out[0].startswith(f'prototype {STORE_OFF} (~/natemu-p2-store'), out[0])

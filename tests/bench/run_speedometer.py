@@ -2,15 +2,13 @@
 """speedometer-*: WebKit's Speedometer 3.1 in headless Firefox ESR, booted under natemu, QEMU or, for the real-x86
 reference, KVM on the x86 machine (docs/dev/benchmarks.md, "Web browsing"); speedometer-profile, its debug-tier profile.
 
-    tests/bench/run_speedometer.py run --emu natemu|qemu|kvm --kernel BZIMAGE --inputs SPEEDOMETER_INPUTS --out DIR
-        [--boots 3] [--iterations 5] [--vcpus 4] [--ram 4] [--cap 900] [--mitigations off|on] [--append ARGS]
-        [--launch LAUNCH --natemu NATEMU [--perf-log] [--sample-us N] [--compile-cache off|warm [--compile-cache-mb 8192]]
-         [--natemu-set KEY=VALUE ...]]                                                                 (natemu)
-        [--qemu QEMU_SYSTEM]                                                                           (qemu)
+Driver: run_speedometer:Speedometer (tests/bench/family.toml). Parameters: emu natemu|qemu|kvm, boots, iterations, vcpus,
+ram (GiB), cap (seconds per boot), mitigations off|on, append (more kernel words); natemu only: perf_log, sample_us (0: no
+sampler), compile_cache off|warm, compile_cache_mb.
 
 The guest is the Debian 6.12.107 kernel the other guest benchmarks boot and an initramfs: the input speedometer-inputs
 (tools/bench/speedometer: Debian 13's firefox-esr 140, Python 3 and Speedometer at release/3.1) with a second cpio
-appended here (tests/bench/guest_userland.py): this script's init (GUEST) and the files of tests/bench/speedometer: the
+appended here (testkit/guest_boot.py): this script's init (GUEST) and the files of tests/bench/speedometer: the
 results hook (hook.js), the local web server (serve.py), Firefox's profile (user.js) and policies (policies.json). The
 init puts the hook into Speedometer's index.html before its own script, starts the server on 127.0.0.1:8080 and
 Firefox headless with a fresh copy of the profile at `index.html?startAutomatically&iterationCount=N`. Speedometer runs
@@ -32,12 +30,12 @@ recorded in bench.jsonl as the fill, never in the summary; it must pass too), th
 add to it, as later sessions would). The folder's packs and bytes after each boot are recorded; it is removed at the
 end. With --perf-log (the debug case,
 with the `perf` resident named in the launch) each boot writes its timing log, OUT/boot-I.perf, summarized as the Web Tooling
-profile is (guest_userland.perf_summary: buckets as shares of cpu_ns, host.translate, CR3 loads and the TLB bucket's
+profile is (perf_log.perf_summary: buckets as shares of cpu_ns, host.translate, CR3 loads and the TLB bucket's
 cost, shadow resets, evictions, page faults, INVLPGs): a browser is many processes per vCPU, so CR3 loads matter here.
 --sample-us N (speedometer-sample, one boot, the `perf` and `profile` resident; implies --perf-log): natemu's EL0 sampler
 every N us into OUT/NAME.samples and OUT/NAME.objects, the console's SP-KTEXT, SP-BEGIN and results lines stamped in
 OUT/NAME.markers.tsv (NATEMU-BENCH-KTEXT, -START, -END) and the userland's ELF files as OUT/userland.cpio, for
-tests/bench/sample_report.py, which the case runs around this script, as run_web_tooling.py --sample-us.
+tests/bench/sample_report.py, which the driver calls after the boot, as run_web_tooling.py --sample-us.
 --mitigations: the guest kernel's own speculation mitigations, off (the default, `mitigations=off` on its command line, as
 every benchmark boots it) or on (the kernel's defaults, as a desktop boots: speedometer-desktop-profile, which also turns
 on natemu's speculation barriers with --natemu-set engine.speculation_barriers=true, so natemu advertises RDCL_NO on a
@@ -45,26 +43,28 @@ host with FEAT_CSV3 and the guest leaves PTI off). Either way the init prints th
 /sys/devices/system/cpu/vulnerabilities/* (SP-VULN lines) and /proc/cpuinfo's bugs before SP-BEGIN; result.json holds them.
 --append: more guest kernel arguments (speedometer-natemu-pti: `pti=on`, page-table isolation forced on).
 QEMU: the pinned qemu-system-x86_64, TCG thread=multi, the other guest benchmarks' board and CPU model. kvm: the x86
-machine NATEMU_X86_HOST boots the same kernel and initramfs under KVM, the same CPU model (guest_userland.boots_kvm).
+machine NATEMU_X86_HOST boots the same kernel and initramfs under KVM, the same CPU model (testkit.guest_boot.boots_kvm).
 Exit 0 when every boot finished every iteration; 3 when another VM ran during a boot (contended: not comparable); 1
 otherwise."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import argparse
 import json
 import re
 import shutil
-import signal
 import stat
 import statistics
 import subprocess
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-import guest_userland as gu
+from testkit import guest_boot
 from testkit import guest_userland as tgu
-from speedometer_ab import parse_json_line
 from io_common import digest, write_json
+import dataclasses, types
+from testkit import driver as drivers
+from testkit.driver import Check, Driver, Group
+from perf_log import perf_lines, perf_summary, unified_lines, unified_summary
+from sample_symbols import elf_image
+from speedometer_output import parse_json_line
 # Speedometer 3.1's 20 suites, in its order.
 SUITES = ['TodoMVC-JavaScript-ES5', 'TodoMVC-JavaScript-ES6-Webpack-Complex-DOM', 'TodoMVC-WebComponents',
           'TodoMVC-React-Complex-DOM', 'TodoMVC-React-Redux', 'TodoMVC-Backbone', 'TodoMVC-Angular-Complex-DOM',
@@ -112,7 +112,7 @@ $B kill $FF 2>/dev/null; $B sync; $B poweroff -f
 '''
 
 
-# The console lines a sampled boot's markers stamp (guest_userland.Stamper): the report's phases and the kernel's _text.
+# The console lines a sampled boot's markers stamp (testkit.guest_boot.Stamper): the report's phases and the kernel's _text.
 MARKS = [(r'^SP-KTEXT ([0-9a-f]+)', r'NATEMU-BENCH-KTEXT \1'), (r'^SP-BEGIN ', 'NATEMU-BENCH-START'), (r'^SP /done ', 'NATEMU-BENCH-END')]
 
 
@@ -194,31 +194,30 @@ def run(args) -> int:
     cache = args.out / 'compile-cache' if args.compile_cache == 'warm' else None     # None: the launch file's ("off" in the cases)
     if cache and cache.exists(): shutil.rmtree(cache)
     first = 0 if cache else 1
-    if args.sample_us: gu.elf_image(args.inputs / 'userland.cpio.zst', args.out / 'userland.cpio')
+    if args.sample_us: elf_image(args.inputs / 'userland.cpio.zst', args.out / 'userland.cpio')
     try:
-        remote = gu.boots_kvm(args, initrd, [cmd] * args.boots, 'speedometer') if args.emu == 'kvm' else None
+        remote = guest_boot.boots_kvm(args, initrd, [cmd] * args.boots, 'speedometer') if args.emu == 'kvm' else None
         for i in range(first, args.boots + 1):
             fill = i == 0
             serial = args.out / f'boot-{i}.serial'
             perf = args.out / f'boot-{i}.perf' if args.perf_log and not fill else None
             sample = (args.out / args.name, args.sample_us) if args.sample_us and not fill else None
-            stamper = gu.Stamper(args.out / f'{args.name}.markers.tsv', MARKS) if sample else None
+            stamper = guest_boot.Stamper(args.out / f'{args.name}.markers.tsv', MARKS) if sample else None
             if remote: b = remote[i - 1]
             elif args.emu == 'natemu':
-                b = gu.boot_local(args.out, i, gu.natemu_command(args, initrd, cmd, serial, perf, cache, args.compile_cache_mb, sample),
+                b = guest_boot.boot_local(args.out, i, guest_boot.natemu_command(args, initrd, cmd, serial, perf, cache, args.compile_cache_mb, sample),
                                   args.cap, stamper)
-            else: b = gu.boot_local(args.out, i, gu.qemu_command(args, initrd, cmd, serial), args.cap)
+            else: b = guest_boot.boot_local(args.out, i, guest_boot.qemu_command(args, initrd, cmd, serial), args.cap)
             r = parse(b.pop('text'))
             r.update(boot=i, fill=fill, **b)
-            if cache: r['compile_cache'] = gu.cache_size(cache)
+            if cache: r['compile_cache'] = guest_boot.cache_size(cache)
             r['problems'] = problems(r, args.iterations, args.vcpus) + (['capped'] if r['capped'] else [])
             if perf:
-                r['perf'] = gu.perf_summary(perf.read_text(errors='replace')) if perf.exists() else None
+                r['perf'] = perf_summary(perf.read_text(errors='replace')) if perf.exists() else None
                 # (U6: the unified store's counters over the boot, summed over the vCPUs, as the desktop case records them.)
-                import run_desktop
-                if r['perf'] and (u := run_desktop.unified_summary(perf.read_text(errors='replace'))) is not None:
+                if r['perf'] and (u := unified_summary(perf.read_text(errors='replace'))) is not None:
                     r['perf']['unified'] = u
-                    for line in run_desktop.unified_lines(u): print('  ' + line)
+                    for line in unified_lines(u): print('  ' + line)
                 if not r['perf']: r['problems'].append('the timing log has no vcpu lines')
             if fill: filled = r
             else: boots.append(r)
@@ -228,7 +227,7 @@ def run(args) -> int:
                   (f'; problems: {"; ".join(r["problems"])}' if r['problems'] else '') +
                   (f'; page errors: {r["page_errors"][:3]}' if r['page_errors'] else '') +
                   (f'; contended by {r["contended"]}' if r['contended'] else ''), flush=True)
-            for line in gu.perf_lines(r['perf']) if perf else []: print('  ' + line)
+            for line in perf_lines(r['perf']) if perf else []: print('  ' + line)
             if not fill and len(boots) == 1:
                 for k, v in r['vulnerabilities'].items(): print(f'  vulnerabilities/{k}: {v}')
             if r['problems']: break
@@ -242,7 +241,7 @@ def run(args) -> int:
               'mitigations': args.mitigations, 'cmdline': cmd, 'natemu_set': args.natemu_set,
               'vulnerabilities': boots[0]['vulnerabilities'] if boots else None, 'bugs': boots[0]['bugs'] if boots else None}
     if filled: result['fill'] = {k: filled[k] for k in ('score', 'score_text', 'seconds', 'compile_cache', 'problems')}
-    if args.emu == 'natemu': result.update(natemu=digest(args.natemu), runtime=digest(gu.runtime_of(args)))
+    if args.emu == 'natemu': result.update(natemu=digest(args.natemu), runtime=digest(guest_boot.runtime_of(args)))
     if args.emu == 'qemu': result['qemu'] = subprocess.run([str(args.qemu), '--version'], capture_output=True, text=True).stdout.splitlines()[0]
     if args.emu == 'kvm' and boots: result['reference'] = boots[0].get('reference')
     if ok: result.update(summary(boots))
@@ -260,43 +259,45 @@ def run(args) -> int:
     return 3 if any(b['contended'] for b in boots) else 0
 
 
-def main():
-    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = a.add_subparsers(dest='cmd', required=True)
-    r = sub.add_parser('run')
-    r.add_argument('--emu', choices=('natemu', 'qemu', 'kvm'), required=True)
-    r.add_argument('--name', default='speedometer')
-    r.add_argument('--kernel', type=Path, required=True)
-    r.add_argument('--inputs', type=Path, required=True, help='the speedometer-inputs folder (testkit/inputs.py:speedometer_inputs)')
-    r.add_argument('--out', type=Path, required=True)
-    r.add_argument('--boots', type=lambda v: max(1, int(v)), default=3, help='boots (the median score is reported)')
-    r.add_argument('--iterations', type=lambda v: max(1, int(v)), default=5, help="Speedometer's iterationCount per boot")
-    r.add_argument('--vcpus', type=int, default=4); r.add_argument('--ram', type=int, default=4, help='GiB')
-    r.add_argument('--cap', type=float, default=900, help='seconds per boot')
-    r.add_argument('--launch', type=Path, help="natemu: the case's launch file (the framework's {launch}: engine.fexc, engine.runtime, the compile cache)")
-    r.add_argument('--natemu', type=Path)
-    r.add_argument('--perf-log', action='store_true', help="natemu: each boot's timing log, OUT/boot-I.perf, summarized (the launch names a `perf` resident)")
-    r.add_argument('--sample-us', type=int, help="natemu, one boot: the EL0 sampler every N us (the launch names a `perf,profile` resident; implies --perf-log)")
-    r.add_argument('--compile-cache', choices=('off', 'warm'), default='off',
-                   help="natemu: off (every boot translates from nothing) or warm (an untimed boot fills a persistent cache in OUT that the timed boots reuse)")
-    r.add_argument('--compile-cache-mb', type=int, default=8192, help='natemu, warm: the persistent cache\'s cap in MiB')
-    r.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE', help='natemu: passed on as --set KEY=VALUE (the bench harness turns the platform devices off with it)')
-    r.add_argument('--append', default='', help='more guest kernel arguments, after the rest (e.g. pti=on)')
-    r.add_argument('--mitigations', choices=('off', 'on'), default='off',
-                   help="the guest kernel's speculation mitigations: off (mitigations=off, the benchmarks') or on (its defaults, a desktop's)")
-    r.add_argument('--qemu', type=Path)
-    args = a.parse_args()
-    if args.emu == 'natemu' and not (args.launch and args.natemu): a.error('--emu natemu needs --launch and --natemu')
-    if args.emu == 'qemu' and not args.qemu: a.error('--emu qemu needs --qemu')
-    if args.perf_log and args.emu != 'natemu': a.error('--perf-log is natemu only')
-    if args.compile_cache != 'off' and args.emu != 'natemu': a.error('--compile-cache warm is natemu only')
-    if args.sample_us is not None:
-        if args.emu != 'natemu' or args.sample_us < 1 or args.boots != 1: a.error('--sample-us N: natemu only, N at least 1, --boots 1')
-        args.perf_log = True
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
-    return run(args)
+class Speedometer(Driver):
+    @dataclasses.dataclass
+    class Params:
+        emu: str
+        boots: int = 3                  # the median score is reported
+        iterations: int = 5             # Speedometer's iterationCount per boot
+        vcpus: int = 4
+        ram: int = 4                    # GiB
+        cap: float = 900                # seconds per boot
+        perf_log: bool = False
+        sample_us: int = 0              # one boot, the EL0 sampler every N us, then tests/bench/sample_report.py; 0: none
+        compile_cache: str = 'off'      # or warm
+        compile_cache_mb: int = 8192
+        append: str = ''
+        mitigations: str = 'off'
 
+    def groups(self, ctx, case):
+        return [Group(case.name)]
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+    def run(self, ctx, case, group):
+        args = types.SimpleNamespace(**dataclasses.asdict(case.params), name=case.name, kernel=ctx.need('debian-kernel'),
+                                     inputs=ctx.need('speedometer-inputs'), out=ctx.out, launch=None, natemu=None, natemu_set=[], qemu=None)
+        args.boots, args.iterations, args.sample_us = max(1, args.boots), max(1, args.iterations), args.sample_us or None
+        if args.emu == 'natemu':
+            ctx.need('natemu')
+            args.launch, args.natemu = ctx.launch_file, drivers.natemu().stub
+        if args.emu == 'qemu': args.qemu = ctx.need('qemu-system') / 'qemu-system-x86_64'
+        if args.perf_log and args.emu != 'natemu': raise ValueError('perf_log is natemu only')
+        if args.compile_cache != 'off' and args.emu != 'natemu': raise ValueError('compile_cache warm is natemu only')
+        if args.sample_us is not None:
+            if args.emu != 'natemu' or args.sample_us < 1 or args.boots != 1: raise ValueError('sample_us N: natemu only, N at least 1, boots 1')
+            args.perf_log = True
+        rc = run(args)
+        why = ['contended: another VM ran during the measurement' if rc == 3 else f'exit {rc}: see the log and result.json in {ctx.out}']
+        why = why if rc else []
+        if args.sample_us:
+            import sample_report
+            if sample_report.main(['--profile', str(ctx.out / case.name), '--markers', str(ctx.out / f'{case.name}.markers.tsv'),
+                                   '--perf', str(ctx.out / 'boot-1.perf'), '--kernel-symbols', str(ctx.need('kernel-symbols')),
+                                   '--boots', str(args.kernel), '--image', str(ctx.out / 'userland.cpio')]):
+                why.append('sample_report found problems: see the log')
+        ctx.check(Check(case.name, 'fail', why) if why else Check(case.name))

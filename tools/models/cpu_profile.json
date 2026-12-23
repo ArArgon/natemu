@@ -322,7 +322,6 @@
       ],
       "simd_fp": true,
       "tests": [
-       "tests/lib/run_i5a_faults.py",
        "tests/smp/run_vector_ac.py",
        "tests/faults/run_i5c.py",
        "tests/faults/run_i6_faults.py"
@@ -412,7 +411,6 @@
       "simd_fp": false,
       "tests": [
        "tools/fexc/test_slice1.py",
-       "tests/lib/run_i5a_faults.py",
        "tests/faults/run_i9_faults.py"
       ],
       "source": "requires: SDM Vol.1 ch.12-14 and Vol.2A CPUID 01H/07H/0DH enumeration text (each feature is detected on top of the one it names)"
@@ -515,7 +513,6 @@
       "simd_fp": true,
       "tests": [
        "tools/fexc/test_slice1.py",
-       "tests/lib/run_i5a_faults.py",
        "tests/faults/run_i5c.py",
        "tests/faults/run_i5a_de.py"
       ],
@@ -542,7 +539,6 @@
       "simd_fp": false,
       "tests": [
        "tools/fexc/test_slice1.py",
-       "tests/lib/run_i5a_faults.py",
        "tests/faults/run_i6b.py"
       ],
       "source": "requires: SDM Vol.1 ch.12-14 and Vol.2A CPUID 01H/07H/0DH enumeration text (each feature is detected on top of the one it names); host: plan docs/restructure/cpu-features-plan.md appendix, what the core guest features rely on"
@@ -999,7 +995,6 @@
       "simd_fp": false,
       "tests": [
        "tools/fexc/test_slice1.py",
-       "tests/lib/run_i5a_faults.py",
        "tests/system/run_i5b.py"
       ],
       "baseline": true
@@ -1071,7 +1066,6 @@
       "simd_fp": true,
       "tests": [
        "tools/fexc/test_slice1.py",
-       "tests/lib/run_i5a_faults.py",
        "tests/smp/run_vector_ac.py",
        "tests/faults/run_i5c.py",
        "tests/faults/run_i5a_de.py"
@@ -1104,7 +1098,6 @@
       "simd_fp": true,
       "tests": [
        "tools/fexc/test_slice1.py",
-       "tests/lib/run_i5a_faults.py",
        "tests/smp/run_vector_ac.py",
        "tests/faults/run_i5c.py",
        "tests/faults/run_i5a_de.py"

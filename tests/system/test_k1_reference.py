@@ -8,8 +8,10 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
 import answers, smp  # noqa: E402
 import k1_expected as E, run_k1_reference as R  # noqa: E402
+from testkit.driver import Group  # noqa: E402
 
-CASES = tomllib.loads((ROOT / 'tests' / 'system' / 'family.toml').read_text())['suite'][0]['cases']
+SUITES = tomllib.loads((ROOT / 'tests' / 'system' / 'family.toml').read_text())['suite']
+CASES = next(s for s in SUITES if s['name'] == 'k1-reference')['cases']
 
 
 class K1Reference(unittest.TestCase):
@@ -22,7 +24,7 @@ class K1Reference(unittest.TestCase):
         self.assertEqual(sorted(got), sorted(E.names()))
         for name, spec in got.items():
             self.assertIs(spec.get('seed_only'), True, name)
-            self.assertEqual(spec['argv'][:3], ['tests/system/run_k1_reference.py', '--programs', name], name)
+            self.assertEqual(spec['params'], {'programs': [name]}, name)
 
     def test_selection(self):
         self.assertEqual(R.select(None), E.names())
@@ -36,8 +38,8 @@ class K1Reference(unittest.TestCase):
 
     def test_refuses_to_run_outside_seeding(self):
         with mock.patch.object(smp, 'run_image', side_effect=AssertionError('QEMU started')), \
-                mock.patch.dict(os.environ, {'NATEMU_ANSWERS': 'locked'}), tempfile.TemporaryDirectory() as d:
-            with self.assertRaises(SystemExit) as c: R.main(['--out', d, '--programs', 'l1-pair'])
+                mock.patch.dict(os.environ, {'NATEMU_ANSWERS': 'locked'}):
+            with self.assertRaises(SystemExit) as c: R.K1Reference().run(None, None, Group('l1-pair@1', data=('l1-pair', 1)))
             self.assertIn('TESTKIT_SEED_ANSWERS=1', str(c.exception))
 
     def test_a_seeded_answer_is_recorded_and_compared_with_the_expectation(self):

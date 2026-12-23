@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Prepare the stock Linux virtio-MMIO entropy guest (BusyBox and Debian modules in a small deterministic initramfs).
 
-self-check runs the guest's judge on synthetic logs, no VM. The inputs also feed run_virtio_block.py's and
+The inputs feed run_virtio_block.py's and
 run_io_matrix.py's prepare; no suite runs a VM from this script.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import testkit.results as tkr  # noqa: E402
 import argparse
 import gzip
 import hashlib
@@ -14,13 +13,11 @@ import io
 import json
 import lzma
 from pathlib import Path
-import re
 import stat
 import subprocess
 import tarfile
 from io_common import digest, ROOT
-KVER = '6.12.107+deb13-amd64'
-KERNEL_SHA = '2b2358b37674d2505350528875bb17afae2a36522a9e8a9417eaca65a7da0e08'
+from debian_kernel import KERNEL_SHA, KVER
 MODULES = ('kernel/drivers/virtio/virtio_mmio.ko', 'kernel/drivers/char/hw_random/virtio-rng.ko')
 
 INIT = r'''#!/bin/sh
@@ -174,63 +171,11 @@ def prepare(args):
     print(json.dumps(manifest, indent=2))
 
 
-def judge(text, n):
-    errors = []
-    require = tkr.Results(errors=errors).need
-    require(re.findall(r'^VIRTIO-RNG-BEGIN cpus=(\d+) kernel=(\S+)$', text, re.M) == [(str(n), KVER)], 'CPU count or kernel mismatch')
-    require(re.findall(r'^VIRTIO-RNG-ACPI hid=LNRO0005 uid=2$', text, re.M) == ['VIRTIO-RNG-ACPI hid=LNRO0005 uid=2'], 'missing ACPI discovery')
-    require(re.findall(r'^VIRTIO-RNG-RESOURCE base=f0002000 end=f0002fff$', text, re.M) == ['VIRTIO-RNG-RESOURCE base=f0002000 end=f0002fff'], 'missing MMIO resource')
-    require(len(re.findall(r'^VIRTIO-RNG-DRIVER device=virtio\d+ current=virtio_rng\.\d+$', text, re.M)) == 2, 'driver not bound before and after reset')
-    unbound = re.findall(r'^VIRTIO-RNG-UNBOUND device=(\S+)$', text, re.M)
-    require(len(unbound) == 1 and re.findall(r'^VIRTIO-RNG-REBOUND device=(\S+)$', text, re.M) == unbound, 'unbind/rebind missing or mismatched')
-    rows = re.findall(r'^VIRTIO-RNG-DATA name=(\S+) bytes=(\d+) sha256=([0-9a-f]{64})$', text, re.M)
-    require([r[0] for r in rows] == ['before-a', 'before-b', 'after-a', 'after-b'], 'missing or duplicate read results')
-    require(len(rows) == 4 and all(r[1] == '4096' for r in rows), 'short entropy transfer')
-    hashes = {r[2] for r in rows}
-    require(len(hashes) == 4 and hashlib.sha256(bytes(4096)).hexdigest() not in hashes, 'zero or repeated entropy payload')
-    for marker in ('INTERRUPTS-BEGIN', 'INTERRUPTS-END', 'DMESG-BEGIN', 'DMESG-END', 'PASS'):
-        require(len(re.findall(r'^VIRTIO-RNG-' + marker + '$', text, re.M)) == 1, 'missing/duplicate ' + marker)
-    interrupts = re.findall(r'^\s*\d+:\s+((?:\d+\s+){' + str(n) + r'}).*\b18-fasteoi\s+virtio\d+\s*$', text, re.M)
-    require(len(interrupts) == 1 and sum(map(int, interrupts[0].split())) > 0, 'no delivered virtio interrupt on GSI 18')
-    require(not re.search(r'VIRTIO-RNG-FAIL|' + tkr.FORBIDDEN_RE, text), 'guest or kernel error')
-    return errors
-
-
-def self_check():
-    text = f'VIRTIO-RNG-BEGIN cpus=2 kernel={KVER}\n'
-    text += 'VIRTIO-RNG-ACPI hid=LNRO0005 uid=2\nVIRTIO-RNG-RESOURCE base=f0002000 end=f0002fff\n'
-    text += 'VIRTIO-RNG-DRIVER device=virtio0 current=virtio_rng.0\n'
-    for name, letter in (('before-a', 'a'), ('before-b', 'b')):
-        text += f'VIRTIO-RNG-DATA name={name} bytes=4096 sha256={letter * 64}\n'
-    text += 'VIRTIO-RNG-UNBOUND device=LNRO0005:00\nVIRTIO-RNG-DRIVER device=virtio1 current=virtio_rng.0\nVIRTIO-RNG-REBOUND device=LNRO0005:00\n'
-    for name, letter in (('after-a', 'c'), ('after-b', 'd')):
-        text += f'VIRTIO-RNG-DATA name={name} bytes=4096 sha256={letter * 64}\n'
-    for marker in ('INTERRUPTS-BEGIN', 'INTERRUPTS-END', 'DMESG-BEGIN', 'DMESG-END', 'PASS'):
-        text += 'VIRTIO-RNG-' + marker + '\n'
-        if marker == 'INTERRUPTS-BEGIN': text += ' 18: 32 0 IO-APIC 18-fasteoi virtio1\n'
-    assert not judge(text, 2), judge(text, 2)
-    mutations = [('cpus=2', 'cpus=1'), (KVER, 'wrong'), ('hid=LNRO0005', 'hid=OTHER'),
-                 ('base=f0002000', 'base=f0003000'), ('bytes=4096', 'bytes=64'), ('d' * 64, 'a' * 64),
-                 ('d' * 64, hashlib.sha256(bytes(4096)).hexdigest()), ('VIRTIO-RNG-PASS', 'missing'),
-                 ('REBOUND device=LNRO0005:00', 'REBOUND device=other'), ('name=after-a', 'name=before-a'),
-                 ('18: 32 0', '18: 0 0'), ('18-fasteoi', '19-fasteoi')]
-    for old, new in mutations: assert judge(text.replace(old, new), 2), old
-    assert judge(text + 'VIRTIO-RNG-FAIL synthetic\n', 2)
-    assert judge(text + 'BUG: synthetic\n', 2)
-    subprocess.run(['sh', '-n'], input=INIT, text=True, check=True)
-    print('Guest shell syntax and 14 negative parser controls passed; no VM launched.')
-
-
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    sub = parser.add_subparsers(dest='command', required=True)
-    prep = sub.add_parser('prepare')
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    prep = parser.add_subparsers(dest='command', required=True).add_parser('prepare')
     for name in ('kernel', 'installer', 'busybox-deb', 'out'): prep.add_argument('--' + name, type=Path, required=True)
-    sub.add_parser('self-check')
-    args = parser.parse_args()
-    if args.command == 'prepare': return prepare(args)
-    if args.command == 'self-check': return self_check()
-    parser.error('unknown command')
+    return prepare(parser.parse_args())
 
 
 if __name__ == '__main__':

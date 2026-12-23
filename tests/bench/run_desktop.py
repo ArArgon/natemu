@@ -1,13 +1,9 @@
-#!/usr/bin/env python3
 """desktop-kde-*: a KDE Plasma 6 Wayland desktop booted under natemu (or, for the real-x86 reference, under KVM on the
 x86 machine), profiled where its time goes: the session's start, the idle desktop, the shell's interactions, app starts
 (Konsole, Dolphin; the browsers) and Speedometer 3.1 in Chromium. A debug-tier profile (docs/dev/testing.md, "The debug tier").
 
-    tests/bench/run_desktop.py run --emu natemu|kvm --kernel BZIMAGE --inputs DESKTOP_INPUTS --out DIR [--name NAME]
-        [--phases idle,ui,apps] [--boots 1] [--vcpus 4] [--ram 8] [--cap 2400] [--sp-iterations 5]
-        [--launch LAUNCH --natemu NATEMU [--perf-log] [--sample-us N] [--guest-perf]
-         [--compile-cache off|warm [--compile-cache-mb N]] [--natemu-set KEY=VALUE ...]]             (natemu)
-    tests/bench/run_desktop.py analyse --out DIR          (the analysis again, from a finished run's files)
+The cases and their parameters are kde_desktop.py's (the driver), which calls run(); here is what they do. analyse() makes
+the analysis again from a finished run's files (`args.out`: the folder with its result.json).
 
 **The guest** is the input desktop-inputs (tools/bench/desktop/container.sh): Debian 13's Plasma 6.3 Wayland session
 (kwin-wayland, plasma-workspace, plasma-desktop, no recommends), Konsole, Dolphin, Chromium, Firefox ESR, Mesa's llvmpipe,
@@ -20,29 +16,28 @@ starts the session (startplasma-wayland); KWin draws on the Bochs display throug
 runs the phases: `idle` (20 s), `ui` (the launcher, the Overview, the virtual desktops), `apps` (Konsole and Dolphin, each
 started twice; window moves, resizes, maximize, switches), `browsers` (Chromium and Firefox ESR, each started twice),
 `speedometer` (Speedometer in Chromium), `webtooling` (the Web Tooling Benchmark's browser page in Chromium, run
---wtb-runs times on the same page by its "Start test" and "Test again" links, for at most --wtb-cap guest seconds: the
-page is --web-tooling-inputs' browser/ folder with tests/bench/desktop/wtb-hook.js added, whose lines wtb_results() cuts
+`wtb_runs` times on the same page by its "Start test" and "Test again" links, for at most `wtb_cap` guest seconds: the
+page is web-tooling-inputs' browser/ folder with tests/bench/desktop/wtb-hook.js added, whose lines wtb_results() cuts
 into runs and tools). Its console lines (DE-...) carry the guest's uptime.
 
 **natemu's machine**: 4 vCPUs, 8 GiB, the disk and the entropy device on PCI (what a configuration file gives), the
 Bochs display (display.device, display.width and display.height, set here) with the control socket (control.socket), the
 guest kernel's mitigations at its defaults and natemu's speculation barriers on (the case's launch: `engine.speculation_barriers`,
 so the guest leaves PTI off: speedometer-desktop-profile's desktop setting; and its PS/2 keyboard, `machine.ps2`), the
-translation cache off (the launch's) unless --compile-cache warm. --launch is the case's launch file (the framework's
-{launch}): fexc, resident, those settings, the disk's and the entropy device's place. The runner stays connected to the control socket for the whole boot and records every
+translation cache off (the launch's) unless `compile_cache` is warm. The runner stays connected to the control socket for the whole boot and records every
 `display_changed` notification (a page flip moves the scanout's offset: KWin's presented frames) with the host's
 CLOCK_UPTIME_RAW, and writes a PNG snapshot at each of the driver's SNAP lines (OUT/boot-I-NAME.png).
 
---compile-cache warm: the persistent cache in OUT/compile-cache at natemu's default cap (512 MiB; --compile-cache-mb N
+`compile_cache` warm: the persistent cache in OUT/compile-cache at natemu's default cap (512 MiB; `compile_cache_mb`
 another), filled by boot 0 (the same workload, untimed, recorded as the fill), then the BOOTS boots reuse it, as a desktop's
 next session would. The cache folder's packs and bytes after each boot are recorded.
 
---perf-log (with the `perf` resident): each boot's timing log OUT/boot-I.perf, its 5 ms `snap` lines (each vCPU's
-resident time by bucket) and the per-vCPU request lines (OUT/boot-I.perf.vN). --sample-us N (one boot; the `perf` and
+`perf_log` (with the `perf` resident): each boot's timing log OUT/boot-I.perf, its 5 ms `snap` lines (each vCPU's
+resident time by bucket) and the per-vCPU request lines (OUT/boot-I.perf.vN). `sample_us` (one boot; the `perf` and
 `profile` resident): natemu's EL0 sampler into OUT/NAME.samples and NAME.objects, the phases stamped in
 OUT/NAME.markers.tsv for tests/bench/sample_report.py (NATEMU-BENCH-START at the session's start, a NATEMU-BENCH-PHASE
 line at each window's end, -END after the last phase), and the image's ELF and symbol files as OUT/userland.cpio.
---guest-perf: the guest's own perf (cpu-clock, every CPU, 199 Hz) from the first phase after idle to the last, its
+`guest_perf`: the guest's own perf (cpu-clock, every CPU, 199 Hz) from the first phase after idle to the last, its
 reports by process and object and by symbol printed at the end (OUT/boot-I.guest-perf.txt): the guest's view of which
 process and library its CPU time went to, which natemu's samples (no address space in a record) cannot split.
 
@@ -59,21 +54,20 @@ shadow, abort, link, tlb, ...) and the busy time (all but halted); translation r
 the parts fexc, admit, lookup, disk get, fetch, stage, keep; answers from memory, the disk cache and fexc; first-seen
 code: requests whose guest bytes' hash the boot had not requested before); the guest's own counters (page faults, major
 faults, the disk's reads, sectors, read and busy time, iowait jiffies); the frames presented and their gaps; and each
-process's CPU time between the driver's PS lines. Per boot (`perf`, with --perf-log): the buckets and K1 counters
+process's CPU time between the driver's PS lines. Per boot (`perf`, with `perf_log`): the buckets and K1 counters
 summed over the vCPUs, and beside them `unified`, the unified store's counters (docs/restructure/u2-u3-impl.md section
 6) summed the same way, absent for a build that does not report them; the log has these per boot only, not per window.
-tests/bench/loop_compare.py compares two runs' summaries. Exit 0 when every boot ran its phases to the end; 3 when
-another VM ran during a boot (contended); 1 otherwise."""
+tests/bench/loop_compare.py compares two runs' summaries. A boot is good when
+it ran its phases to the end (problems()) and no other VM ran during it (`contended`)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import argparse
 import bisect
 import collections
+import copy
 import json
 import os
 import re
 import shlex
 import shutil
-import signal
 import stat
 import statistics
 import subprocess
@@ -84,15 +78,19 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import guest_userland as gu
 from io_common import digest, write_json
 from testkit.cache import clone
-from testkit.launch import stop_group
-from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
-from run_io5 import others
-from bench.run import QCPU, QMACHINE
+from testkit.artifacts import BENCH_BUILDER
+from testkit.contention import others
+from testkit.qemu_machine import QCPU
+from testkit import guest_boot
 from testkit import guest_userland as tgu
+import perf_log
+from perf_log import perf_windows
+from sample_symbols import elf_image
+from speedometer_output import parse_json_line
+from web_tooling_output import runs_lines
 
 HARNESS = HERE / 'desktop'
 SPEEDOMETER = HERE / 'speedometer'
@@ -145,18 +143,11 @@ def make_initrd(inputs: Path, dest: Path, wtb: Path | None = None) -> dict:
             'builder': recorded.get('builder'), 'versions': versions.read_text().strip().splitlines() if versions.is_file() else None}
 
 
-def natemu_sets(args) -> list:
-    """The harness's --natemu-set values (the platform devices off), but for a key the case's launch names itself (the
-    click phase's keyboard, machine.ps2): that value is the case's."""
-    launch = LaunchFile.load(args.launch)
-    return [kv for kv in args.natemu_set if launch.get(kv.split('=', 1)[0]) is None]
-
-
-def natemu_command(args, initrd, disk, serial, sock, perf, cache, sample) -> Natemu:
-    """natemu, not yet started, from the case's launch file with this boot's settings: kernel, initramfs, command line, vCPUs,
+def boot_launch(args, initrd, disk, serial, sock, perf, cache, sample) -> LaunchFile:
+    """The case's launch with this boot's settings: kernel, initramfs, command line, vCPUs,
     RAM, console file, the disk clone, the Bochs display at WIDTH x HEIGHT, the control socket, a warm boot's cache folder
-    (`cache`, with --compile-cache-mb), the timing log and the sampler. Its own files are in OUT/boot-I/."""
-    lf = LaunchFile.load(args.launch).set('boot.kernel.image', str(args.kernel)).set('boot.kernel.initrd', str(initrd)) \
+    (`cache`, with `compile_cache_mb`), the timing log and the sampler. Its own files are in OUT/boot-I/."""
+    lf = copy.deepcopy(args.launch).set('boot.kernel.image', str(args.kernel)).set('boot.kernel.initrd', str(initrd)) \
         .set('boot.kernel.cmdline', cmdline(args)).set('machine.vcpus', int(args.vcpus)).set('machine.ram', f'{args.ram}G') \
         .set('serial.output', str(serial)).set('disk.root.path', str(disk)).set('control.socket', str(sock)) \
         .set('display.device', 'bochs').set('display.width', WIDTH).set('display.height', HEIGHT)
@@ -165,7 +156,7 @@ def natemu_command(args, initrd, disk, serial, sock, perf, cache, sample) -> Nat
         if args.compile_cache_mb: lf.set('engine.compile_cache_mb', int(args.compile_cache_mb))
     if perf: lf.set('debug.run.perf_log', str(perf))
     if sample: lf.set('debug.profile.name', str(sample[0])).set('debug.profile.interval_us', int(sample[1]))
-    return Natemu(args.natemu, lf, Path(serial).with_suffix(''), [w for kv in natemu_sets(args) for w in ('--set', kv)])
+    return lf
 
 
 class Display(threading.Thread):
@@ -224,7 +215,7 @@ class Display(threading.Thread):
                 self.errors.append(f'snapshot {name}: {e}'); vm = None
 
 
-def boot_natemu(args, i, initrd) -> dict:
+def boot_natemu(ctx, args, i, initrd) -> dict:
     """One boot: the disk cloned, natemu started, the console read every POLL s (each DE-/SP line stamped on arrival),
     the display followed, snapshots taken; the disk clone removed."""
     out = args.out
@@ -236,7 +227,7 @@ def boot_natemu(args, i, initrd) -> dict:
     sock = sockdir / 'c.sock'
     perf = out / f'boot-{i}.perf' if args.perf_log else None
     sample = (out / args.name, args.sample_us) if args.sample_us and i > 0 else None
-    vm = natemu_command(args, initrd, disk, serial, sock, perf, args.cache_dir, sample)
+    vm = ctx.natemu(boot_launch(args, initrd, disk, serial, sock, perf, args.cache_dir, sample), f'boot-{i}')
     before = others()
     stamps, lines, pos, pending = [], [], 0, b''
     t0 = time.monotonic()
@@ -268,7 +259,7 @@ def boot_natemu(args, i, initrd) -> dict:
             time.sleep(POLL)
             if time.monotonic() - last >= 0.5: seen |= set(others()); last = time.monotonic()
     finally:
-        if p.poll() is None: vm.stop()
+        vm.stop()                       # also one that ended by itself: it confirms its settings
         disk.unlink(missing_ok=True)
         disp.join(timeout=5)
         shutil.rmtree(sockdir, ignore_errors=True)
@@ -281,7 +272,7 @@ def boot_natemu(args, i, initrd) -> dict:
 
 def boots_kvm(args, initrd, n) -> list:
     """Every boot on the x86 machine NATEMU_X86_HOST under KVM, in one container run of the builds' pinned image with
-    Debian's QEMU (gu.boots_kvm's pattern): the same kernel, initramfs and disk (sent compressed, unpacked there per boot),
+    Debian's QEMU (guest_boot.boots_kvm's pattern): the same kernel, initramfs and disk (sent compressed, unpacked there per boot),
     QEMU's bochs-display at the same size, virtio-blk and virtio-rng on PCI, -cpu QCPU. Console lines come back with the
     guest's own uptimes, which the analysis uses alone (no host stamps, no frames, no snapshots)."""
     host = os.environ.get('NATEMU_X86_HOST')
@@ -299,7 +290,7 @@ def boots_kvm(args, initrd, n) -> list:
                 f'-device virtio-rng-pci -device bochs-display,xres={WIDTH},yres={HEIGHT} -display none -monitor none '
                 f'-serial file:/b/boot-{i}.serial -no-reboot; echo "DESKTOP-HOST boot {i} exit $? $(date +%s.%N)"; rm -f /b/disk.raw'
                 for i in range(1, n + 1)]
-        guest = (f"rm -f /etc/apt/sources.list.d/*; echo 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/{gu.SNAPSHOT}/ "
+        guest = (f"rm -f /etc/apt/sources.list.d/*; echo 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/{guest_boot.SNAPSHOT}/ "
                  "trixie main' > /etc/apt/sources.list; apt-get -o Acquire::Retries=5 update -qq > /dev/null 2>&1 && "
                  "apt-get -o Acquire::Retries=5 install -y -qq --no-install-recommends qemu-system-x86 zstd > /dev/null 2>&1 && "
                  'echo "DESKTOP-HOST $(qemu-system-x86_64 --version | head -1 | tr " " _) '
@@ -308,7 +299,7 @@ def boots_kvm(args, initrd, n) -> list:
         log = args.out / 'kvm.log'
         with open(log, 'wb') as f:
             subprocess.run([*ssh, f'flock $HOME/{base}/.lock docker run --rm --name {name} --device /dev/kvm -v $HOME/{run}:/b '
-                                  f'{gu.KVM_IMAGE} sh -c {shlex.quote(guest)}'],
+                                  f'{BENCH_BUILDER} sh -c {shlex.quote(guest)}'],
                            stdout=f, stderr=subprocess.STDOUT, timeout=args.cap * n + 1200)
         host_lines = log.read_text(errors='replace')
         out = []
@@ -497,43 +488,7 @@ def map_lines(lines):
     return out
 
 
-def snaps(perf):
-    """The timing log's `snap NS v0b0 v0b1 ...` lines: [(ns, [values])] (sample_report.snaps)."""
-    out = []
-    with open(perf, errors='replace') as f:
-        for line in f:
-            if line.startswith('snap '):
-                w = line.split()
-                out.append((int(w[1]), list(map(int, w[2:]))))
-    return out
-
-
-SNAP_COUNTERS = ('cr3_loads', 'global_flushes', 'invlpgs', 'page_faults')   # = host SNAP_COUNTERS
 SWITCH_BUCKETS = ('tlb', 'link', 'abort', 'shadow', 'revalidate')
-
-
-def snapc(perf):
-    """The timing log's `snapc NS ...` lines (crates/host/src/execution.rs Blocks::snap_counts): [(ns, [values])]."""
-    out = []
-    with open(perf, errors='replace') as f:
-        for line in f:
-            if line.startswith('snapc '):
-                w = line.split()
-                out.append((int(w[1]), list(map(int, w[2:]))))
-    return out
-
-
-def counts_between(sc, t0, t1, nb):
-    """The counters summed over vCPUs between the last snapc lines at or before t0 and t1: SNAP_COUNTERS and each
-    bucket's entries (`entries`), or None."""
-    times = [t for t, _ in sc]
-    i, j = bisect.bisect_right(times, t0) - 1, bisect.bisect_right(times, t1) - 1
-    if j < 0 or j <= i: return None
-    b = sc[j][1]; a = sc[i][1] if i >= 0 else [0] * len(b)
-    per = len(SNAP_COUNTERS) + nb
-    n = len(b) // per
-    d = [sum(b[v * per + x] - a[v * per + x] for v in range(n)) for x in range(per)]
-    return dict(zip(SNAP_COUNTERS, d[:len(SNAP_COUNTERS)])), d[len(SNAP_COUNTERS):]
 
 
 def stretches(sl, t0, t1, names, vcpus=None):
@@ -566,16 +521,6 @@ def stretches(sl, t0, t1, names, vcpus=None):
                   'switch_share': round(sum(bk.get(k, 0) for k in SWITCH_BUCKETS) / busy, 4) if busy else None,
                   'guest_share': round(bk.get('guest', 0) / busy, 4) if busy else None}
     return res
-
-
-def bucket_names():
-    from sample_report import bucket_names as names
-    return names()
-
-
-def buckets_between(sl, t0, t1, names):
-    from sample_report import buckets_between as between
-    return between(sl, t0, t1, names)
 
 
 PARTS = ('fetch', 'lookup', 'disk_get', 'fexc', 'disk_put', 'admit', 'decode', 'stage', 'keep')
@@ -675,7 +620,7 @@ def analyse_boot(b: dict, perf: Path | None) -> dict:
     st = stats_lines(lines)
     sl = bnames = req = sc = None
     if perf and perf.exists():
-        sl, bnames, sc = snaps(perf), bucket_names(), snapc(perf)
+        sl, bnames, sc = perf_log.snaps(perf), perf_log.bucket_names(), perf_log.snapc(perf)
         r = Requests(perf)
         if r.files:
             req = r
@@ -693,7 +638,7 @@ def analyse_boot(b: dict, perf: Path | None) -> dict:
         if a is not None and z is not None and z > a:
             d['host_ns'] = [a, z]
             if sl:
-                bk = buckets_between(sl, a, z, bnames)
+                bk = perf_log.buckets_between(sl, a, z, bnames)
                 if bk:
                     busy = sum(bk.values()) - bk.get('halted', 0)
                     d['buckets_s'] = {k: round(v, 3) for k, v in sorted(bk.items(), key=lambda kv: -kv[1]) if v >= 0.0005}
@@ -704,7 +649,7 @@ def analyse_boot(b: dict, perf: Path | None) -> dict:
                                    'share_of_busy': round(sw / busy, 4) if busy else None}
                     d['stretches'] = stretches(sl, a, z, bnames)
                     if sc:
-                        c = counts_between(sc, a, z, len(bnames))
+                        c = perf_log.counts_between(sc, a, z, len(bnames))
                         if c:
                             d['switch'].update({k: v for k, v in c[0].items()},
                                                cr3_loads_per_s=round(c[0]['cr3_loads'] / d['seconds'], 1) if d['seconds'] else None,
@@ -735,7 +680,7 @@ def analyse_boot(b: dict, perf: Path | None) -> dict:
         t_s = first.get('DE-SESSION', (None,))[0]
         a, z = sl[0][0], clock.ns(t_s) if t_s is not None else None
         if z and z > a:
-            bk = buckets_between(sl, a, z, bnames) or {}
+            bk = perf_log.buckets_between(sl, a, z, bnames) or {}
             busy = sum(bk.values()) - bk.get('halted', 0)
             d = {'name': 'boot', 'kind': 'boot', 'seconds': round((z - a) / 1e9, 3), 'host_ns': [a, z],
                  'buckets_s': {k: round(v, 3) for k, v in sorted(bk.items(), key=lambda kv: -kv[1]) if v >= 0.0005},
@@ -743,7 +688,7 @@ def analyse_boot(b: dict, perf: Path | None) -> dict:
             sw = sum(bk.get(k, 0) for k in SWITCH_BUCKETS)
             d['switch'] = {'buckets_s': {k: round(bk.get(k, 0), 3) for k in SWITCH_BUCKETS}, 'seconds': round(sw, 3),
                            'share_of_busy': round(sw / busy, 4) if busy else None}
-            c = counts_between(sc, a, z, len(bnames)) if sc else None
+            c = perf_log.counts_between(sc, a, z, len(bnames)) if sc else None
             if c: d['switch'].update(c[0], cr3_loads_per_s=round(c[0]['cr3_loads'] / d['seconds'], 1))
             if req: d['translate'] = req.between(a, z)
             out.insert(0, d)
@@ -753,7 +698,6 @@ def analyse_boot(b: dict, perf: Path | None) -> dict:
 
 
 def sp_results(lines):
-    from speedometer_ab import parse_json_line
     text = '\n'.join(lines)
     # (the tag need not start a line: a long /steps line has been seen to lose its newline, /done following on the same line)
     res = parse_json_line(text, '/done')
@@ -781,8 +725,7 @@ def wtb_results(stamps, perf: Path | None, end_ns: int | None = None):
     (from the tool before it, or the click, to its result; a tool still running when the phase ended is `complete`:
     False with the iterations it had begun): wall seconds, the seconds per iteration (the median over the gaps between the
     page's "Running iteration K" lines the hook saw, each divided by the iterations it spans), and with a timing log the buckets, their entries and the snapc counters
-    (run_web_tooling.perf_windows). None when the hook printed nothing."""
-    from run_web_tooling import perf_windows
+    (perf_log.perf_windows). None when the hook printed nothing."""
     ev = []
     for ns, text in stamps:
         if text.startswith(('SP /log ', 'SP /done ')):
@@ -906,9 +849,17 @@ def _ui_effect_ok(name, k):
     return False
 
 
-def problems(args, b, a) -> list:
+def problems(args, b, a, perf: Path | None = None) -> list:
+    """Why a boot's results do not count. `perf`: its timing log, when one was asked for."""
     out = []
     texts = [t for _, t in b['stamps']]
+    if args.emu == 'natemu':       # the KVM reference has no display to follow
+        out += [f'display: {e}' for e in b['display_errors']]
+        if not b['display']: out.append('display: no display_changed event')
+        taken = {s['name'] for s in b['snapshots']}
+        out += [f'display: snapshot missing: {t.split()[1]}' for t in texts if t.startswith('DE-SNAP ') and t.split()[1] not in taken]
+    if perf is not None and not (perf.exists() and any(l.startswith('vcpu ') for l in perf.read_text(errors='replace').splitlines())):
+        out.append(f'no vcpu lines in the timing log {perf.name}')
     driver_lines = [t for t in texts if t.startswith('DE-DRIVER ')]
     if not driver_lines: out.append('missing DE-DRIVER header')
     else:
@@ -1027,9 +978,8 @@ def report_md(result) -> str:
         if b.get('speedometer'): out.append(f'Speedometer: {b["speedometer"].get("score_text")} (webgl {b["speedometer"].get("webgl")})')
         out += speedometer_suite_lines(b.get('speedometer'))
         if (a.get('webtooling') or {}).get('runs'):
-            from run_web_tooling import runs_lines
             out += ['', 'Web Tooling Benchmark, runs on the same page:', '```', *runs_lines(a['webtooling']['runs']), '```']
-        out += unified_lines((b.get('perf') or {}).get('unified'))
+        out += perf_log.unified_lines((b.get('perf') or {}).get('unified'))
         out += ['', '| window | s | busy vCPU-s | guest | host | halted | shadow+abort | translate n | host s | fexc s | first-seen | mem/disk/fexc | faults (maj) | disk MiB / busy ms | frames | CR3/s | switch s (of busy) | one-busy s / switch share |',
                 '|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|']
         for w in a.get('windows', []):
@@ -1052,65 +1002,13 @@ def report_md(result) -> str:
     return '\n'.join(out) + '\n'
 
 
-def _add(acc, v):
-    """v added into acc: numbers summed, objects by key, lists element by element; anything else (a flag, null) left out.
-    Returns the new acc (None when v adds nothing)."""
-    if isinstance(v, bool) or v is None: return acc
-    if isinstance(v, (int, float)): return (acc if isinstance(acc, (int, float)) else 0) + v
-    if isinstance(v, dict):
-        acc = acc if isinstance(acc, dict) else {}
-        for k, x in v.items():
-            s = _add(acc.get(k), x)
-            if s is not None: acc[k] = s
-        return acc
-    if isinstance(v, list):
-        acc = list(acc) if isinstance(acc, list) else []
-        acc += [0] * (len(v) - len(acc))
-        for i, x in enumerate(v):
-            s = _add(acc[i], x)
-            if s is not None: acc[i] = s
-        return acc
-    return acc
-
-
-def unified_summary(text: str) -> dict | None:
-    """U2/U3's counters (docs/restructure/u2-u3-impl.md section 6: `adoptions`, `kills`, `resets{cause}`,
-    `transfers{form: [supervisor, user]}`, ...), the `unified` object of each `vcpu` line's `k1` (or of the line itself),
-    summed over the vCPUs: numbers added, objects by key, lists element by element. A field no vCPU reports is absent;
-    None when no vCPU has the object (a build before U2). The timing log has them per vCPU at the end only (the `snapc`
-    lines carry the four TLB counters, not these), so they are the boot's, not a window's."""
-    out = None
-    for l in text.splitlines():
-        if not l.startswith('vcpu {'): continue
-        try: v = json.loads(l[5:])
-        except ValueError: continue
-        k1 = v.get('k1') if isinstance(v.get('k1'), dict) else {}
-        u = k1.get('unified', v.get('unified'))
-        if isinstance(u, dict): out = _add(out, u)
-    return out
-
-
 def perf_summary(perf: Path) -> dict | None:
-    """gu.perf_summary() of the timing log, with the unified counters beside the buckets (`unified`, when the build
+    """perf_log.perf_summary() of the timing log, with the unified counters beside the buckets (`unified`, when the build
     reports them)."""
     text = perf.read_text(errors='replace')
-    s = gu.perf_summary(text)
-    if s is not None and (u := unified_summary(text)) is not None: s['unified'] = u
+    s = perf_log.perf_summary(text)
+    if s is not None and (u := perf_log.unified_summary(text)) is not None: s['unified'] = u
     return s
-
-
-def unified_lines(u: dict | None) -> list:
-    """unified_summary() as text: one line, the nested counters as `name.key`; zeros left out."""
-    if not u: return []
-    flat = []
-    for k, v in u.items():
-        if isinstance(v, dict):
-            for kk, x in v.items():
-                if isinstance(x, list): flat += [(f'{k}.{kk}.{side}', n) for side, n in zip(('sup', 'user'), x)]
-                else: flat.append((f'{k}.{kk}', x))
-        elif isinstance(v, list): flat += [(f'{k}.{i}', n) for i, n in enumerate(v)]
-        else: flat.append((k, v))
-    return ['unified: ' + (', '.join(f'{k} {v:,}' for k, v in flat if v) or 'all zero')]
 
 
 def write_guest_perf(out: Path, i: int, lines: list):
@@ -1118,57 +1016,19 @@ def write_guest_perf(out: Path, i: int, lines: list):
     if g: (out / f'boot-{i}.guest-perf.txt').write_text('\n'.join(g) + '\n')
 
 
-def analyse(args) -> int:
-    """The analysis again from a finished run's files (result.json's boots, their markers, display and timing logs)."""
-    result = json.loads((args.out / 'result.json').read_text())
-    pargs = argparse.Namespace(phases=result.get('phases', []))
-    for r in result['boots']:
-        i = r['boot']
-        stamps_data = json.loads((args.out / f'boot-{i}.markers.json').read_text())
-        serial = args.out / f'boot-{i}.serial'
-        lines = serial.read_text(errors='replace').splitlines() if serial.exists() else [t for _, t in stamps_data]
-        b = {'stamps': stamps_data,
-             'display': [tuple(json.loads(l)) for l in (args.out / f'boot-{i}.display.jsonl').read_text().splitlines()],
-             'lines': lines,
-             'capped': r.get('capped', False),
-             'exit': r.get('exit')}
-        prev_analysis = r.get('analysis') or {}
-        prev_wins = {w['name']: w for w in prev_analysis.get('windows', [])}
-        perf = args.out / f'boot-{i}.perf'
-        a = analyse_boot(b, perf if perf.exists() else None)
-        if perf.exists() and (summary := perf_summary(perf)) is not None: r['perf'] = summary
-        if a.get('requests_files') is None and prev_analysis.get('requests_files') is not None:
-            a['requests_files'] = prev_analysis['requests_files']
-            for w in a['windows']:
-                if 'translate' not in w and 'translate' in prev_wins.get(w['name'], {}):
-                    w['translate'] = prev_wins[w['name']]['translate']
-        a['speedometer'] = sp_results(b['lines'])
-        if 'webtooling' in pargs.phases: a['webtooling'] = wtb_results(b['stamps'], perf)
-        r['analysis'], r['speedometer'] = a, a['speedometer']
-        r['problems'] = problems(pargs, b, a)
-    ok = bool(result['boots']) and not any(r['problems'] for r in result['boots'])
-    result['pass'] = ok
-    write_json(args.out / 'result.json', result)
-    (args.out / 'report.md').write_text(report_md(result))
-    print(args.out / 'report.md')
-    print('PASS' if ok else 'FAIL', args.out)
-    if not ok: return 1
-    return 3 if any(r.get('contended') for r in result['boots']) else 0
-
-
-def run(args) -> int:
-    args.out.mkdir(parents=True, exist_ok=True)
+def run(ctx, args) -> dict:
+    """The case's boots, analysed and judged; result.json, which it returns, and report.md."""
     initrd = args.out / 'initrd.img'
     made = make_initrd(args.inputs, initrd, args.web_tooling_inputs / 'browser' if 'webtooling' in args.phases else None)
     args.cache_dir = args.out / 'compile-cache' if args.compile_cache == 'warm' else None
     if args.cache_dir and args.cache_dir.exists(): shutil.rmtree(args.cache_dir)
     first = 0 if args.cache_dir else 1
-    if args.sample_us: gu.elf_image(args.inputs / 'elves.cpio.zst', args.out / 'userland.cpio')
+    if args.sample_us: elf_image(args.inputs / 'elves.cpio.zst', args.out / 'userland.cpio')
     boots = []
     try:
         remote = boots_kvm(args, initrd, args.boots) if args.emu == 'kvm' else None
         for i in range(first, args.boots + 1):
-            b = remote[i - 1] if remote else boot_natemu(args, i, initrd)
+            b = remote[i - 1] if remote else boot_natemu(ctx, args, i, initrd)
             perf = args.out / f'boot-{i}.perf' if args.perf_log else None
             (args.out / f'boot-{i}.display.jsonl').write_text(''.join(json.dumps([ns, p]) + '\n' for ns, p in b['display']))
             (args.out / f'boot-{i}.markers.json').write_text(json.dumps(b['stamps']))
@@ -1181,9 +1041,9 @@ def run(args) -> int:
                  'contended': b['contended'], 'snapshots': b['snapshots'], 'display_errors': b['display_errors'],
                  'display_changes': len(b['display']), 'analysis': a, 'speedometer': a['speedometer'],
                  'command': b['command'], 'reference': b.get('reference')}
-            if args.cache_dir: r['compile_cache'] = gu.cache_size(args.cache_dir)
+            if args.cache_dir: r['compile_cache'] = guest_boot.cache_size(args.cache_dir)
             if perf and perf.exists(): r['perf'] = perf_summary(perf)
-            r['problems'] = problems(args, b, a)
+            r['problems'] = problems(args, b, a, perf)
             boots.append(r)
             starts = [w for w in a['windows'] if w['kind'] == 'start']
             print(f'boot {i}{" (fills the compile cache)" if i == 0 else ""}: {b["seconds"]} s; session {a["session"]}; ' +
@@ -1192,9 +1052,8 @@ def run(args) -> int:
                   (f'; compile cache {r["compile_cache"]["packs"]} packs, {r["compile_cache"]["bytes"] / 2**20:.0f} MiB' if args.cache_dir else '') +
                   (f'; problems: {"; ".join(r["problems"])}' if r['problems'] else '') +
                   (f'; contended by {b["contended"]}' if b['contended'] else ''), flush=True)
-            for line in (gu.perf_lines(r.get('perf')) + unified_lines((r.get('perf') or {}).get('unified'))) if perf else []: print('  ' + line)
+            for line in (perf_log.perf_lines(r.get('perf')) + perf_log.unified_lines((r.get('perf') or {}).get('unified'))) if perf else []: print('  ' + line)
             if (a.get('webtooling') or {}).get('runs'):
-                from run_web_tooling import runs_lines
                 for line in runs_lines(a['webtooling']['runs']): print('  ' + line)
     finally:
         initrd.unlink(missing_ok=True)
@@ -1202,58 +1061,9 @@ def run(args) -> int:
     ok = bool(boots) and not any(b['problems'] for b in boots)
     result = {'name': args.name, 'emu': args.emu, 'vcpus': args.vcpus, 'ram_gib': args.ram, 'phases': args.phases,
               'compile_cache': args.compile_cache, 'compile_cache_mb': args.compile_cache_mb, 'cmdline': cmdline(args),
-              'natemu_set': natemu_sets(args), 'inputs': made, 'kernel': digest(args.kernel), 'pass': ok,
+              'inputs': made, 'kernel': digest(args.kernel), 'pass': ok,
               'boots': boots}
-    if args.emu == 'natemu': result.update(natemu=digest(args.natemu), runtime=digest(gu.runtime_of(args)))
+    if args.emu == 'natemu': result.update(natemu=digest(args.natemu), runtime=digest(Path(args.launch.get('engine.runtime'))))
     write_json(args.out / 'result.json', result)
     (args.out / 'report.md').write_text(report_md(result))
-    print('PASS' if ok else 'FAIL', args.out, flush=True)
-    if not ok: return 1
-    return 3 if any(b['contended'] for b in boots) else 0
-
-
-def main():
-    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = a.add_subparsers(dest='cmd', required=True)
-    r = sub.add_parser('run')
-    r.add_argument('--emu', choices=('natemu', 'kvm'), required=True)
-    r.add_argument('--name', default='desktop')
-    r.add_argument('--kernel', type=Path, required=True)
-    r.add_argument('--inputs', type=Path, required=True, help='the desktop-inputs folder (testkit/inputs.py:desktop_inputs)')
-    r.add_argument('--out', type=Path, required=True)
-    r.add_argument('--phases', type=lambda v: [p for p in v.split(',') if p], default=['idle', 'ui', 'apps'])
-    r.add_argument('--boots', type=lambda v: max(1, int(v)), default=1)
-    r.add_argument('--vcpus', type=int, default=4); r.add_argument('--ram', type=int, default=8, help='GiB')
-    r.add_argument('--cap', type=float, default=2400, help='seconds per boot')
-    r.add_argument('--sp-iterations', type=int, default=5)
-    r.add_argument('--web-tooling-inputs', type=Path, help='the web-tooling-inputs folder (its browser/ page: the webtooling phase)')
-    r.add_argument('--wtb-runs', type=int, default=2, help='webtooling: runs of the suite on the same page')
-    r.add_argument('--wtb-cap', type=int, default=1500, help='webtooling: seconds (guest) before the phase ends, finished or not')
-    r.add_argument('--launch', type=Path, help="natemu: the case's launch file (the framework's {launch}: engine.fexc, engine.runtime, the compile cache)")
-    r.add_argument('--natemu', type=Path)
-    r.add_argument('--perf-log', action='store_true')
-    r.add_argument('--sample-us', type=int)
-    r.add_argument('--guest-perf', action='store_true', help="the guest's perf over the phases after idle")
-    r.add_argument('--norandmaps', action='store_true', help="an experiment: the guest's user address-space randomization off (`norandmaps`)")
-    r.add_argument('--compile-cache', choices=('off', 'warm'), default='off')
-    r.add_argument('--compile-cache-mb', type=int, help="warm: the cache's cap in MiB (natemu's default without)")
-    r.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE')
-    an = sub.add_parser('analyse')
-    an.add_argument('--out', type=Path, required=True)
-    args = a.parse_args()
-    if args.cmd == 'analyse': return analyse(args)
-    if bad := [p for p in args.phases if p not in PHASES]: a.error(f'unknown phases {bad}: {PHASES}')
-    if args.emu == 'natemu' and not (args.launch and args.natemu): a.error('--emu natemu needs --launch and --natemu')
-    if 'webtooling' in args.phases and not args.web_tooling_inputs: a.error('the webtooling phase needs --web-tooling-inputs')
-    if args.emu == 'kvm' and (args.perf_log or args.sample_us or args.compile_cache != 'off'): a.error('kvm: no --perf-log, --sample-us or --compile-cache')
-    if args.sample_us is not None:
-        if args.sample_us < 1 or args.boots != 1 or args.compile_cache != 'off': a.error('--sample-us N: N at least 1, --boots 1, no compile cache')
-        args.perf_log = True
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
-    return run(args)
-
-
-if __name__ == '__main__':
-    if not (len(sys.argv) > 1 and sys.argv[1] == 'analyse'):
-        testenv.require_framework(__file__)
-    sys.exit(main())
+    return result

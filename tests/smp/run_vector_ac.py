@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 """RAM vector access completion with CR0.AM/RFLAGS.AC: compare exact state to AC-off.
 
-Run under the shared VM lock. The AC-off execution is a metamorphic reference:
+The AC-off execution is a metamorphic reference:
 8-byte-aligned 16/32-byte accesses must have the same effects and faults. Explicit
 #AC and #GP controls verify that the fix does not disable alignment enforcement.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import testkit.results as tkr  # noqa: E402
-import argparse
-import json
 import pathlib
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools/reference')]
 import ref
-import run_slice3_vm as vm
+from testkit import program_harness  # noqa: E402
+from testkit.driver import Check, Driver, Group, Run
+import asmcache  # noqa: E402
+asmcache.install(ref)      # clang runs once per distinct text (tests/lib/asmcache.py)
 
 CODE, DATA = 0x110000, 0x200000
 FORMS = [
@@ -49,15 +49,8 @@ def program(insn, address, ac, setup=(), watch=False):
                       f'switch {CODE + len(head):#x} 3', f'code {code.hex()}', f'memory {DATA:#x} {raw.hex()}', *setup]) + '\n', CODE + len(head) + 1, len(body)
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--host', type=pathlib.Path, default=ROOT / 'target/release/natemu-host')
-    ap.add_argument('--runtime', type=pathlib.Path, default=ROOT / 'target/aarch64-unknown-none/release/natemu-runtime')
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--only', default='')
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    args = ap.parse_args()
+def programs():
+    """[(name, instruction, address, setup, watch, expected fault vector or None)]."""
     cases = []
     for name, insn, width, store in FORMS:
         for offset in (8, 24, 0xff8):
@@ -70,50 +63,44 @@ def main():
     cases += [('ac-vector4', 'movups xmm2, [{a}]', DATA + 4, (), False, 17),
               ('ac-after-vector', f'movups xmm2, [{{a}}]\nmov rdx, [{DATA + 1:#x}]', DATA + 8, (), False, 17),
               ('noncanonical', 'movups xmm2, [{a}]', 0x800000000008, (), False, 13)]
-    rows = []
-    for name, insn, address, setup, watch, vector in cases:
-        if args.only not in name:
-            continue
-        for block in (None, 1):
-            row = {'name': name, 'block': block, 'errors': []}
-            outputs = []
-            for ac in (False, True):
-                text, at, length = program(insn, address, ac, setup, watch)
-                work = args.out / f'{name}-{block}-ac{int(ac)}'
-                rc, output, error = vm.driver(args.host, args.runtime, args.fexc, text, work,
-                                              [str(block)] if block else [], timeout=30, launch=args.launch)
-                (work / 'result.json').write_text(json.dumps(output, indent=2) + '\n')
-                (work / 'stderr').write_text(error)
-                outputs.append(output)
-                if not output:
-                    row['errors'].append(f'ac={ac} no output: {rc} {error[-200:]}')
-            baseline, checked = outputs
-            if baseline and checked:
-                expected_stop = 'guest_fault' if vector else 'reached'
-                for label, output in [('baseline', baseline), ('AC', checked)]:
-                    want_stop = 'reached' if vector == 17 and label == 'baseline' else expected_stop
-                    if output['stop'] != want_stop:
-                        row['errors'].append(f'{label} stop {output["stop"]} {output.get("reason")}')
-                    if vector and not (vector == 17 and label == 'baseline') and int(output['fault'][0], 0) != vector:
-                        row['errors'].append(f'{label} fault {output["fault"]}, expected vector {vector}')
-                keys = ('memory',) if vector == 17 else ('gpr', 'xmm', 'ymmh', 'mxcsr', 'memory', 'rip', 'fault')
-                for key in keys:
-                    if baseline[key] != checked[key]:
-                        row['errors'].append(f'{key} differs')
-                if vector == 17:
-                    fault_at = at + (len(ref.assemble(insn.split('\n')[0].format(a='rdi'))) if '\n' in insn else 0)
-                    if int(checked['fault'][3], 0) != fault_at:
-                        row['errors'].append('AC fault not at the expected access')
-                if (int(baseline['rflags'], 0) ^ int(checked['rflags'], 0)) & ~0x40000:
-                    row['errors'].append('rflags differ beyond AC')
-            rows.append(row)
-            print(name, block, 'FAIL' if row['errors'] else 'PASS', row['errors'], flush=True)
-    args.out.mkdir(parents=True, exist_ok=True)
-    (args.out / 'rows.json').write_text(json.dumps(rows, indent=2) + '\n')
-    tkr.from_rows([{**r, 'name': f"{r['name']}/block-{r['block']}"} for r in rows]).write(args.out / 'results.json')
-    return int(any(row['errors'] for row in rows))
+    return cases
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+def judge(insn, vector, at, baseline, checked):
+    """The differences of the run with AC (`checked`) from the one without (`baseline`); `at`: the instruction's address."""
+    errors = []
+    if baseline and checked:
+        expected_stop = 'guest_fault' if vector else 'reached'
+        for label, output in [('baseline', baseline), ('AC', checked)]:
+            want_stop = 'reached' if vector == 17 and label == 'baseline' else expected_stop
+            if output['stop'] != want_stop:
+                errors.append(f'{label} stop {output["stop"]} {output.get("reason")}')
+            if vector and not (vector == 17 and label == 'baseline') and int(output['fault'][0], 0) != vector:
+                errors.append(f'{label} fault {output["fault"]}, expected vector {vector}')
+        keys = ('memory',) if vector == 17 else ('gpr', 'xmm', 'ymmh', 'mxcsr', 'memory', 'rip', 'fault')
+        for key in keys:
+            if baseline[key] != checked[key]:
+                errors.append(f'{key} differs')
+        if vector == 17:
+            fault_at = at + (len(ref.assemble(insn.split('\n')[0].format(a='rdi'))) if '\n' in insn else 0)
+            if int(checked['fault'][3], 0) != fault_at:
+                errors.append('AC fault not at the expected access')
+        if (int(baseline['rflags'], 0) ^ int(checked['rflags'], 0)) & ~0x40000:
+            errors.append('rflags differ beyond AC')
+    return errors
+
+
+class VectorAc(Driver):
+    def groups(self, ctx, case):
+        for name, insn, address, setup, watch, vector in programs():
+            for block in (None, 1):
+                runs = []
+                for ac in (False, True):
+                    text, at, length = program(insn, address, ac, setup, watch)
+                    runs.append(Run(f'ac{int(ac)}', text, (*program_harness.CODE_SHAPE, *([str(block)] if block else [])), deadline=30))
+                yield Group(f'{name}/block-{block}', runs=tuple(runs), data=(insn, vector, at))
+
+    def judge(self, ctx, case, group, results):
+        errors = [f'ac={ac} no output: {r.status} {r.stderr[-200:]}' for ac in (False, True) if not (r := results[f'ac{int(ac)}']).report]
+        errors += judge(*group.data, results['ac0'].report, results['ac1'].report)
+        yield Check(group.name, 'fail' if errors else 'match', errors)

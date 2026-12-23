@@ -119,64 +119,126 @@ def natemu() -> Natemu:
     return n
 
 
-def perf_runtime() -> pathlib.Path:
-    """The resident built with its `perf` feature (it accounts its time by bucket and its system instructions by kind,
-    crates/runtime/src/perf.rs): a profile run passes it as `--runtime` with a performance log. Never a timing build."""
-    if p := _pinned('perf-runtime'): return pathlib.Path(p)
-    k = source_key(NATEMU_SOURCES, 'natemu-perf-runtime-v1')
-    root = paths.repo_root()
-    rel = 'aarch64-unknown-none/release/natemu-runtime'
+# The residents built with special features: name -> cargo features. A case names the one it needs in `uses`
+# (testkit.uses) and passes it on as `{runtime_*}`. Measurement and checking builds, never timing ones.
+#   perf-runtime        accounts its time by bucket and its system instructions by kind (crates/runtime/src/perf.rs)
+#   profile-runtime     `perf` and the EL0 sampler (docs/dev/el0-sampler.md), run with `--profile NAME`; its buckets are
+#                       reported but decide nothing (the unperturbed `-profile` cases' do)
+#   pcid-runtime        `pcid-study`, which implies `perf` (crates/runtime/src/study.rs): models the TLB a PCID guest would
+#                       keep across CR3 loads and counts the shadow misses that were refills
+#   page-study-runtime  the page-currency record's counters
+#   link-check-runtime  checks the linker's invariants at every kill's drain and halts on a broken one
+RUNTIME_FEATURES = {'perf-runtime': 'perf', 'profile-runtime': 'perf,profile', 'pcid-runtime': 'pcid-study',
+                    'page-study-runtime': 'page-study', 'link-check-runtime': 'link-check'}
+RUNTIME = 'aarch64-unknown-none/release/natemu-runtime'
+
+
+def _worktree_target(suffix: str) -> pathlib.Path:
+    """A private cargo target folder of this worktree for one kind of build."""
+    return paths.cache_root() / 'build-tmp' / ('target-' + hashlib.sha256(str(paths.repo_root()).encode()).hexdigest()[:12] + suffix)
+
+
+def _feature_build(name: str, cargo_args: list[list], install) -> pathlib.Path:
+    """The cache entry of the worktree's sources built by `cargo build ARGS` for each of `cargo_args`; `install(target,
+    out)` copies the results."""
+    key = lambda: source_key(NATEMU_SOURCES, f'natemu-{name}-v1')
+    k = key()
 
     def build(out: pathlib.Path):
-        target = paths.cache_root() / 'build-tmp' / ('target-' + hashlib.sha256(str(root).encode()).hexdigest()[:12] + '-perf')
-        _run(CARGO + ['-p', 'natemu-runtime', '--target', 'aarch64-unknown-none', '--features', 'perf'], cwd=root,
-             env=dict(os.environ, CARGO_TARGET_DIR=str(target)))
-        cache.clone(target / rel, out / 'natemu-runtime')
+        target, root = _worktree_target('-' + name.removesuffix('-runtime')), paths.repo_root()
+        env = dict(os.environ, CARGO_TARGET_DIR=str(target))
+        _run(['cargo', '+1.97.0', 'fetch', '--locked'], cwd=root, env=env)
+        for args in cargo_args: _run(CARGO + args, cwd=root, env=env)
+        if key() != k: raise BuildFailure(name, 'the sources changed while building; run again')
+        install(target, out)
+    return cache.get_or_build(f'natemu-{name}', k, build)
 
-    f = cache.get_or_build('natemu-perf-runtime', k, build) / 'natemu-runtime'
-    pin_for_run('perf-runtime', str(f))
+
+def feature_runtime(name: str) -> pathlib.Path:
+    """The resident of this worktree built with RUNTIME_FEATURES[name]."""
+    if p := _pinned(name): return pathlib.Path(p)
+    f = _feature_build(name, [['-p', 'natemu-runtime', '--target', 'aarch64-unknown-none', '--features', RUNTIME_FEATURES[name]]],
+                       lambda target, out: cache.clone(target / RUNTIME, out / 'natemu-runtime')) / 'natemu-runtime'
+    pin_for_run(name, str(f))
     return f
 
 
-def profile_runtime() -> pathlib.Path:
-    """The resident built with its `perf` and `profile` features (the EL0 sampler, docs/dev/el0-sampler.md:
-    a bell taken in generated code writes where it was to the vCPU's sample ring; the two features touch separate areas
-    and compose): a sampling run passes it as `--runtime` with `--profile NAME`. A measurement build, never a timing one;
-    its buckets are reported but decide nothing (the unperturbed `-profile` cases' do)."""
-    if p := _pinned('profile-runtime'): return pathlib.Path(p)
-    k = source_key(NATEMU_SOURCES, 'natemu-profile-runtime-v1')
+def perf_runtime() -> pathlib.Path: return feature_runtime('perf-runtime')
+def profile_runtime() -> pathlib.Path: return feature_runtime('profile-runtime')
+def pcid_runtime() -> pathlib.Path: return feature_runtime('pcid-runtime')
+
+
+def hooks() -> Natemu:
+    """natemu-host (signed) and the resident built with `io-test-hooks`, the hooks that hold a vCPU at a chosen point; no stub."""
+    if p := _pinned('hooks'): return Natemu(pathlib.Path(p['entry']), p['key'])
+
+    def install(target, out):
+        for rel in ('release/natemu-host', RUNTIME):
+            (out / rel).parent.mkdir(parents=True, exist_ok=True)
+            cache.clone(target / rel, out / rel)
+        _sign(out / 'release/natemu-host')
+    e = _feature_build('hooks', [['-p', 'natemu-host', '--features', 'io-test-hooks'],
+                                 ['-p', 'natemu-runtime', '--target', 'aarch64-unknown-none', '--features', 'io-test-hooks']], install)
+    pin_for_run('hooks', {'entry': str(e), 'key': e.name})
+    return Natemu(e, e.name)
+
+
+def _sign(binary: pathlib.Path) -> None:
+    """Signs `binary` with this worktree's natemu entitlements (Apple's hypervisor refuses an unsigned program)."""
+    _run(['codesign', '--force', '--sign', '-', '--entitlements', paths.repo_root() / 'crates/host/entitlements.plist', binary])
+
+
+def patched_runtime(edits: list[tuple[str, str, str]]) -> pathlib.Path:
+    """The release resident of the worktree's sources with `edits` made: (file, old, new), each `old` found exactly once.
+    For the scripts that break natemu on purpose. The checkout is never written: a copy in the cache is, which holds one
+    incremental cargo target folder. An edit that does not apply, or does not compile, is a BuildFailure."""
     root = paths.repo_root()
-    rel = 'aarch64-unknown-none/release/natemu-runtime'
+    files = {f: (root / f).read_bytes() for f in _git('ls-files', '--cached', '--others', '--exclude-standard', '--', *NATEMU_SOURCES).splitlines()
+             if (root / f).is_file()}
+    for path, old, new in edits:
+        if files.get(path, b'').count(old.encode()) != 1:
+            raise BuildFailure('patch', 'pattern not found or not unique (the source changed: update this table): ' + path)
+        files[path] = files[path].replace(old.encode(), new.encode())
 
     def build(out: pathlib.Path):
-        target = paths.cache_root() / 'build-tmp' / ('target-' + hashlib.sha256(str(root).encode()).hexdigest()[:12] + '-profile')
-        _run(CARGO + ['-p', 'natemu-runtime', '--target', 'aarch64-unknown-none', '--features', 'perf,profile'], cwd=root,
-             env=dict(os.environ, CARGO_TARGET_DIR=str(target)))
-        cache.clone(target / rel, out / 'natemu-runtime')
+        work = _worktree_target('-patched')
+        with cache._flock(work.with_name(work.name + '.lock')):
+            src = work / 'src'
+            for f in [p for p in src.rglob('*') if p.is_file() and p.relative_to(src).as_posix() not in files]: f.unlink()
+            for rel, data in files.items():             # only what differs is written: cargo goes by modification times
+                f = src / rel
+                if f.is_file() and f.read_bytes() == data: continue
+                f.parent.mkdir(parents=True, exist_ok=True); f.write_bytes(data)
+            env = dict(os.environ, CARGO_TARGET_DIR=str(work / 'target'))
+            _run(['cargo', '+1.97.0', 'fetch', '--locked'], cwd=src, env=env)
+            _run(CARGO + ['-p', 'natemu-runtime', '--target', 'aarch64-unknown-none'], cwd=src, env=env)
+            cache.clone(work / 'target' / RUNTIME, out / 'natemu-runtime')
+    k = cache.key('natemu-patched-v1', *(x for f in sorted(files) for x in (f, files[f])))
+    return cache.get_or_build('natemu-patched-runtime', k, build) / 'natemu-runtime'
 
-    f = cache.get_or_build('natemu-profile-runtime', k, build) / 'natemu-runtime'
-    pin_for_run('profile-runtime', str(f))
+
+def _c_program(name: str, source: str, flags: list[str], sign: bool = False) -> pathlib.Path:
+    """A host program compiled from one C file of the repository, keyed by the file, the flags and the entitlements."""
+    if p := _pinned(name): return pathlib.Path(p)
+    src = paths.repo_root() / source
+
+    def build(out: pathlib.Path):
+        _run(['xcrun', 'clang', '-O2', '-Wall', '-Werror', src, *flags, '-o', out / name])
+        if sign: _sign(out / name)
+    k = cache.key('c-program-v1', src, *flags, *([paths.repo_root() / 'crates/host/entitlements.plist'] if sign else []))
+    f = cache.get_or_build(name, k, build) / name
+    pin_for_run(name, str(f))
     return f
 
 
-def pcid_runtime() -> pathlib.Path:
-    """The resident built with its `pcid-study` feature (which implies `perf`; crates/runtime/src/study.rs: models the TLB a
-    PCID guest would keep across CR3 loads and counts the shadow misses that were refills, docs/restructure/pcid-design.md
-    stage 0): a study run passes it as `--runtime` with a performance log. A measurement build, never a timing one."""
-    if p := _pinned('pcid-runtime'): return pathlib.Path(p)
-    k = source_key(NATEMU_SOURCES, 'natemu-pcid-runtime-v1')
-    root = paths.repo_root()
-    rel = 'aarch64-unknown-none/release/natemu-runtime'
+def hvf_asid() -> pathlib.Path:
+    """The direct Hypervisor.framework probe (tests/system/hvf_asid.c), signed."""
+    return _c_program('hvf-asid', 'tests/system/hvf_asid.c', ['-framework', 'Hypervisor'], sign=True)
 
-    def build(out: pathlib.Path):
-        target = paths.cache_root() / 'build-tmp' / ('target-' + hashlib.sha256(str(root).encode()).hexdigest()[:12] + '-pcid')
-        _run(CARGO + ['-p', 'natemu-runtime', '--target', 'aarch64-unknown-none', '--features', 'pcid-study'], cwd=root,
-             env=dict(os.environ, CARGO_TARGET_DIR=str(target)))
-        cache.clone(target / rel, out / 'natemu-runtime')
 
-    f = cache.get_or_build('natemu-pcid-runtime', k, build) / 'natemu-runtime'
-    pin_for_run('pcid-runtime', str(f))
-    return f
+def slice3_hot() -> pathlib.Path:
+    """The slice-3 hot loop on the host (tests/lib/slice3_hot.c), which computes that loop's expected registers."""
+    return _c_program('slice3-hot', 'tests/lib/slice3_hot.c', [])
 
 
 def natemu_at(rev: str) -> Natemu:
@@ -209,9 +271,6 @@ def natemu_at(rev: str) -> Natemu:
     n = Natemu(cache.get_or_build('natemu-at', k, build), k)
     pin_for_run(f'natemu-at:{tree}', {'entry': str(n.entry), 'key': k})
     return n
-
-
-RUNTIME_FEATURES = {'perf-runtime': 'perf', 'profile-runtime': 'perf,profile'}
 
 
 def runtime_at(rev: str, kind: str) -> pathlib.Path:
@@ -306,6 +365,14 @@ def base_rev() -> str:
     r = subprocess.run(['git', '-C', str(paths.repo_root()), 'merge-base', 'HEAD', 'main'], capture_output=True, text=True)
     if r.returncode: raise BuildFailure('base revision', 'no merge base with main: ' + r.stderr.strip()[-300:])
     return r.stdout.strip()
+
+
+def fexc_base() -> pathlib.Path:
+    """fexc as this checkout's base commit has it (base_rev): the replay check's old compiler."""
+    if p := _pinned('fexc-base'): return pathlib.Path(p)
+    f = fexc_at(base_rev())
+    pin_for_run('fexc-base', str(f))
+    return f
 
 
 def nextest() -> pathlib.Path:
@@ -634,9 +701,10 @@ def _fex_asm() -> pathlib.Path:
 RESOLVERS = {'natemu': lambda: [natemu().entry], 'fexc': lambda: [fexc()], 'nextest': lambda: [nextest()],
              'qemu-user': lambda: [qemu_user()], 'bench-image': lambda: [bench_image()],
              'qemu-system': lambda: [qemu_system()], 'fex-asm': lambda: [fex_asm()],
-             'perf-runtime': lambda: [perf_runtime()], 'qemu-plugins': lambda: [qemu_plugins()],
-             'census-plugin': lambda: [census_plugin()], 'profile-runtime': lambda: [profile_runtime()],
-             'pcid-runtime': lambda: [pcid_runtime()]}
+             'qemu-plugins': lambda: [qemu_plugins()], 'census-plugin': lambda: [census_plugin()],
+             'fexc-base': lambda: [fexc_base()], 'hooks': lambda: [hooks().entry], 'hvf-asid': lambda: [hvf_asid()],
+             'slice3-hot': lambda: [slice3_hot()],
+             **{n: (lambda n=n: [feature_runtime(n)]) for n in RUNTIME_FEATURES}}
 
 
 def resolve(name: str) -> list[pathlib.Path]:

@@ -2,7 +2,7 @@
 """x87 gating, precise faults, refusals and the kernel's FPU probes (boot-features plan, chunk I6), judged by the SDM rules
 below (no QEMU run: QEMU user mode cannot set CR0, and its fault state has no x87 registers).
 
-    tests/faults/run_i6_faults.py --fexc FEXC --out DIR [--max-block N]
+One check per case (the driver I6Faults below, testkit/driver.py).
 
 Each case: a prelude (FNINIT; FLD1; FLDZ: TOP 6, physical registers 6 and 7 valid), one x87 instruction, then instructions
 that must not run; data pages may be not present or read-only, CR0 set by the prelude at CPL 0. Expected:
@@ -21,19 +21,35 @@ FDIV-bug check (FLD; FDIV; FMUL; FLD; FSUBP; FISTP; FWAIT; FNINIT gives 0).
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 from testkit import program_harness  # noqa: E402
-import argparse, json, pathlib, struct, subprocess, sys
+import json, pathlib, struct, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools/reference'))
-import run_slice1_vm as vm1, ref, fp_deviations as dev
+import ref, fp_deviations as dev
+from dataclasses import dataclass
+import functools
+from testkit.driver import Check, Driver, Group, Run
+from simd_fault_program import AFTER, CODE, D, NONCANON
+from x87_fault_program import description, judge
 
-D = 0x200000
-CODE = 0x10000
-GPR0 = {'rax': D + 0x100, 'rbx': D + 0x1000 - 8, 'rcx': 0x1234, 'rdx': 0xabcdef, 'rsi': D + 0x1000, 'rdi': D + 0x200}
-NONCANON = 0x0000_8000_0000_0000
 PRELUDE = ['fninit', 'fld1', 'fldz']
-AFTER = ['mov ecx, 1', 'mov edx, 2', 'hlt']
 ONE, ZERO = 0x3ff0000000000000, 0
 STATE0 = {'top': 6, 'ftw': 0xc0, 'st': {6: ZERO, 7: ONE}}     # after PRELUDE: ST(0) = 0 (register 6), ST(1) = 1 (register 7)
+
+
+FCW_FIELDS = 0x1f3f     # the control word's defined bits (masks, PC, RC, X); the others read as the processor likes
+
+
+def fcw_case(name, insn, data, fcw, **k):
+    """Loads a control word from [rdi] (`data`, its bytes there) with `insn`; FNSTCW then stores it at [rdi + 0x40], which
+    must hold `fcw`."""
+    c = case(name, insn, [f'memory {D + 0x200:#x} {data}'], None, **k)
+    c['lines'] = PRELUDE + [insn, 'fnstcw word ptr [rdi + 0x40]'] + AFTER
+
+    def check(vm, mem):
+        got = int.from_bytes(mem[0x240:0x242], 'little')
+        return (got & FCW_FIELDS == fcw & FCW_FIELDS or f'control word {got:#06x} after {insn}, want {fcw:#06x}',)
+    c['check'] = check
+    return c
 
 
 def case(name, insn, setup=(), want=None, prelude=(), cpl=3, mem_check=None, x87=None):
@@ -89,10 +105,10 @@ def cases():
                     'mem_check': None, 'x87': None, 'insn': 'fwait'})
     # Refusals.
     # (I5c: an FCW clearing a mask loads; unmasked x87 exceptions are tests/faults/run_i5c.py's.)
-    out += [case('fldcw-unmasked', 'fldcw word ptr [rdi]', [f'memory {D + 0x200:#x} 7e03'], None, x87=STATE0),
-            case('fldenv-unmasked', 'fldenv [rdi]', [f'memory {D + 0x200:#x} 7303'], None),
-            case('frstor-unmasked', 'frstor [rdi]', [f'memory {D + 0x200:#x} 3302'], None),
-            case('fldcw-masked-ok', 'fldcw word ptr [rdi]', [f'memory {D + 0x200:#x} 7f0f'], None),
+    out += [fcw_case('fldcw-unmasked', 'fldcw word ptr [rdi]', '7e03', 0x037e, x87=STATE0),
+            fcw_case('fldenv-unmasked', 'fldenv [rdi]', '7303', 0x0373),
+            fcw_case('frstor-unmasked', 'frstor [rdi]', '3302', 0x0233),
+            fcw_case('fldcw-masked-ok', 'fldcw word ptr [rdi]', '7f0f', 0x0f7f),
             case('x87-alias-refused', '.byte 0xdc, 0xd0', [], ['nocode', 'unsupported_form']),
             case('lock-fadd', '.byte 0xf0, 0xd8, 0xc1', [], ['ud', 6, 0, 0], x87=STATE0)]
     # 8087/287 no-ops (FNENI/FNDISI/FNSETPM): non-waiting (do not trigger #MF on pending unmasked IE) and preserve x87 state.
@@ -349,88 +365,42 @@ def cases():
     return out
 
 
-def description(c, code):
-    regs = dict(GPR0)
-    setup = []
-    for s in c['setup']:
-        if s.startswith('gpr-'):
-            r, v = s[4:].split(); regs[r] = int(v, 0)
-        else: setup.append(s)
-    lines = [f'rip {CODE:#x}', 'rflags 0x202', 'gpr ' + ' '.join(f'{regs.get(r, 0):#x}' for r in ref.REGS), f'code {code.hex()}',
-             f'region {D:#x} 0x2000', f'cpl {c["cpl"]}', 'sse 1']
-    lines += [f'memory {D:#x} ' + bytes(range(256)).hex() * 32]
-    return '\n'.join(lines + setup) + '\n', regs
+def check_case(c, start):
+    """(problems, kind) of one case; `start(tag, program)` runs a program."""
+    code, labels = ref.assemble('\n'.join(f'{l}\nl{i}:' for i, l in enumerate(c['lines'])), labels=True)
+    offsets = [0] + [labels[f'l{i}'] for i in range(len(c['lines']) - 1)]
+    text, regs = description(c, code)
+    run = start(c['name'], text)
+    problems = [f'driver: {run.stderr.strip()[-300:]}'] if run.status != 0 else judge(c, code, json.loads(run.stdout), offsets, regs)
+    kind = 'fail' if problems else 'ok'
+    if c.get('dev') and run.status == 0:   # a documented deviation of fast mode without AFP: judged by the one rule
+        kind, problems = dev.x87_verdict(c['dev'][0], json.loads(run.stdout), problems,
+                                         judge({**c, 'check': c['dev'][1]}, code, json.loads(run.stdout), offsets, regs))
+    return problems, kind
 
 
-def judge(c, code, vm, offsets, regs):
-    problems = []
-    k = len(c['lines']) - len(AFTER) - 1
-    rip = CODE + offsets[k]
-    gpr = [int(v, 0) for v in vm['gpr']]
-    vm['gpr'] = gpr
-    mem = bytes.fromhex(vm['memory'][0]['data'])
-    want = c['want']
-    if want and want[0] == 'stop':
-        if vm['stop'] != 'resident' or not vm['reason'].startswith(want[1]) or int(vm['rip'], 0) != rip:
-            problems.append(f"stop {vm['stop']} {vm['reason']} rip {vm['rip']}, want {want[1]} at {rip:#x}")
-    elif want and want[0] == 'nocode':
-        # A refused form: since the no-stop change #UD at the instruction (a REFUSED decode), not a stop.
-        if vm['stop'] != 'guest_fault' or int(vm['fault'][0], 0) != 6 or int(vm['rip'], 0) != rip or not vm['stats']['decodes'].get(f'{0x7b:#x}'):
-            problems.append(f"stop {vm['stop']} {vm['reason']} {vm['fault']} rip {vm['rip']}, want the REFUSED #UD ({want[1]}) at {rip:#x}")
-    elif want:
-        _, vector, cr2, error = want
-        got = [int(v, 0) for v in vm['fault']]
-        if vm['stop'] != 'guest_fault' or got[:3] != [vector, cr2, error] or got[3] != rip:
-            problems.append(f"fault {vm['stop']} {vm['reason']} {vm['fault']} rip {vm['rip']}, want {[vector, cr2, error]} at {rip:#x}")
-        if 'mov rax, cr0' not in c['lines'] and gpr != [regs.get(r, 0) for r in ref.REGS]:
-            problems.append(f'gpr {gpr}')
-    elif not vm1.at_hlt(vm, CODE + offsets[-1]):
-        problems.append(f"did not reach hlt: {vm['stop']} {vm['reason']} {vm['fault']} rip {vm['rip']}")
-    if c['x87']:
-        x = vm['x87']
-        mm = [int(v, 0) for v in x['mm']]
-        state = (x['top'], int(x['ftw'], 0), {r: mm[r] for r in c['x87']['st']}, x['c'], int(x['exceptions'], 0), x['ie'] | x['pe'] | x['sf'])
-        if state != (c['x87']['top'], c['x87']['ftw'], c['x87']['st'], [0, 0, 0, 0], 0, 0):
-            problems.append(f'x87 state {state}')
-    if c['mem_check']:
-        a, n = c['mem_check']
-        if mem[a - D:a - D + n] != (bytes(range(256)) * 32)[a - D:a - D + n]: problems.append(f'bytes at {a:#x} written')
-    for r in c.get('check', lambda vm, mem: ())(vm, mem[0:]):
-        if r is not True: problems.append(r)
-    return problems
-
-
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True); ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, required=True, help='the launch file (the framework renders it from the case\'s family.toml)')
-    ap.add_argument('--max-block', type=int); ap.add_argument('--no-build', action='store_true'); ap.add_argument('--only')
-    a = ap.parse_args()
-    host, runtime = (ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else program_harness.release_build()
-    results, bad = [], 0
+@functools.cache
+def _by_name():
+    """{check name: case}; the CR0 rows of `fld qword` and `fld tbyte` share a name, so the second is NAME#2."""
+    out = {}
     for c in cases():
-        if a.only and a.only not in c['name']: continue
-        code, labels = ref.assemble('\n'.join(f'{l}\nl{i}:' for i, l in enumerate(c['lines'])), labels=True)
-        offsets = [0] + [labels[f'l{i}'] for i in range(len(c['lines']) - 1)]
-        work = a.out / 'work' / c['name']; work.mkdir(parents=True, exist_ok=True)
-        text, regs = description(c, code)
-        (work / 'program.txt').write_text(text)
-        run = subprocess.run(program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, a.launch) + ([str(a.max_block)] if a.max_block else []) +
-                             vm1.CODE_SHAPE, capture_output=True, text=True)
-        (work / 'stdout').write_text(run.stdout)
-        (work / 'stderr').write_text(run.stderr)
-        problems = [f'driver: {run.stderr.strip()[-300:]}'] if run.returncode else judge(c, code, json.loads(run.stdout), offsets, regs)
-        kind = 'fail' if problems else 'ok'
-        if c.get('dev') and not run.returncode:   # a documented deviation of fast mode without AFP: judged by the one rule
-            kind, problems = dev.x87_verdict(c['dev'][0], json.loads(run.stdout), problems,
-                                             judge({**c, 'check': c['dev'][1]}, code, json.loads(run.stdout), offsets, regs))
-        bad += bool(problems)
-        results.append({'name': c['name'], 'insn': c['insn'], 'ok': not problems, 'outcome': kind, 'tag': c.get('dev', (None,))[0], 'problems': problems})
-        if problems: print('FAIL', c['name'], '; '.join(problems)[:400])
-    dev.write_results(a.out / 'results.json', results)
-    print(f'{len(results)} cases, {len(results) - bad} as expected, {bad} not')
-    sys.exit(1 if bad else 0)
+        n, k = c['name'], 1
+        while n in out: k += 1; n = f"{c['name']}#{k}"
+        out[n] = c
+    return out
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+
+class I6Faults(Driver):
+    @dataclass
+    class Params:
+        max_block: int = 0                      # instructions per block; 0: no cap
+
+    def groups(self, ctx, case):
+        for name in _by_name(): yield Group(name)
+
+    def run(self, ctx, case, group):
+        c = _by_name()[group.name]
+        options = (*([str(case.params.max_block)] if case.params.max_block else []), *program_harness.CODE_SHAPE)
+        problems, kind = check_case(c, lambda tag, text: ctx.program(Run(tag, text, options)))
+        if kind == 'deviated': ctx.check(Check(group.name, 'excluded', [f"deviated as documented: {c.get('dev', (None,))[0]}"]))
+        else: ctx.check(Check(group.name, 'fail' if kind == 'fail' else 'match', [str(p) for p in problems]))

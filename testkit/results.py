@@ -2,15 +2,15 @@
 
     r = Results()                          # name: the entry a loose error belongs to (default "result")
     r.need(cond, "what must hold")         # records a diff when cond is false; returns cond
-    r.add("case-a", "match")               # outcomes: match, fail, unsupported, excluded, deviated
+    r.add("case-a", "match")               # outcomes: match, fail, unsupported, excluded, deviated, not-runnable
     r.write(out / "results.json")          # loose errors become one failing entry; `r.ok` says whether all passed
 
 Also here: the forbidden kernel lines every Linux case refuses (`forbidden_lines`), the judge self-check (`self_check`), and
-the builders the older report shapes use (`from_failures`, `from_report`, `from_groups`, `from_rows`)."""
+the builders the older report shapes use (`from_failures`, `from_rows`)."""
 import json
 import pathlib
 
-OUTCOMES = ('match', 'fail', 'unsupported', 'excluded', 'deviated')
+OUTCOMES = ('match', 'fail', 'unsupported', 'excluded', 'deviated', 'not-runnable')
 FORBIDDEN = ('BUG:', 'Oops:', 'Kernel panic', 'Call Trace:')
 FORBIDDEN_RE = '|'.join(FORBIDDEN)         # for a judge's own regex: r'SOME-FAIL|' + FORBIDDEN_RE
 
@@ -78,6 +78,15 @@ def from_entries(entries) -> Results:
     return r
 
 
+def write_results(out, entries):
+    """The per-case report the test framework reads (`results.json` in the output folder): entries (name, diffs) in order;
+    an empty diffs list is a match. Written beside the mode's own file; the mode's checks and exit status are unchanged."""
+    cases = {}
+    for name, diffs in entries: cases.setdefault(name, []).extend(diffs)
+    from_entries([{'name': n, 'outcome': 'fail' if d else 'match', 'diffs': [str(x) for x in d]}
+                  for n, d in cases.items()]).write(out / 'results.json')
+
+
 def from_errors(errors, name: str = 'result') -> Results:
     """A whole-run judgement: `errors` empty is one `match` entry, else one `fail` entry carrying them."""
     r = Results(name)
@@ -135,49 +144,3 @@ def _entries(node, path):
                 if isinstance(v, (list, dict)): yield from _entries(v, path + [k])
     elif isinstance(node, list):
         for v in node: yield from _entries(v, path)
-
-
-def from_report(report, failures) -> Results:
-    """From a report (a list of entries or a dict of such lists, an entry having `problems` and maybe `runs` with their own):
-    one case per entry. Failures the report does not show become an entry of their own."""
-    rows = {}
-    for name, problems in _entries(report, []):
-        n, k = name, 1
-        while n in rows:
-            k += 1
-            n = f'{name}#{k}'
-        rows[n] = [str(p) for p in problems]
-    if failures and not any(rows.values()):
-        rows['failures'] = [str(f) for f in failures]
-    r = Results()
-    for n, d in rows.items(): r.add(n, 'fail' if d else 'match', d)
-    return r
-
-
-def from_groups(report) -> Results:
-    """The group reports of run_k2 and run_nostop: {group: {failures, runs: [{case|mode, vcpus?, block?, ok?, problems?,
-    excluded?}]}}; a group without runs is one entry named after it. It restates what the runner judged and adds no check;
-    a run carrying `excluded` (a documented deviation excluded by name) is `excluded`; failure lines no run explains are one
-    failing entry `<group>`."""
-    r, taken = Results(), {}
-    for group, g in report.items():
-        failures = list(g.get('failures') or [])
-        runs = g.get('runs')
-        if not runs:
-            r.add(group, 'fail' if failures else 'match', failures)
-            continue
-        failed = 0
-        for x in runs:
-            case = str(x.get('case') or x.get('mode') or '')
-            own = [f for f in failures if f.startswith(f'{group} {case}') and f"block={x.get('block')}" in f] if 'ok' not in x else []
-            bad = x.get('ok') is False or bool(x.get('problems')) or bool(own)
-            failed += bad
-            parts = [case or 'run']
-            if x.get('vcpus') is not None and f"vcpus={x['vcpus']}" not in parts[0]: parts.append(f"v{x['vcpus']}")
-            if 'block' in x and f"-{x['block']}" not in parts[0]: parts.append(f"b{x['block']}")
-            name = _unique(f"{group}/{'-'.join(parts)}", taken)
-            if bad: r.add(name, 'fail', [str(p) for p in (x.get('problems') or own or [x])])
-            elif x.get('excluded'): r.add(name, 'excluded', [f"excluded by name: {', '.join(sorted(x['excluded']))}"])
-            else: r.add(name, 'match')
-        if failures and not failed: r.add(group, 'fail', failures)
-    return r

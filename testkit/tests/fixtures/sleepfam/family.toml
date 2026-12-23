@@ -33,3 +33,14 @@ name = "hold"
 kind = "judged"
 harness = "harness.py:Sleep"
 params = { n = 1, seconds = 60, vm = true }
+
+[[suite]]
+name = "hold-script"
+kind = "judged"
+harness = "harness.py:Sleep"
+params = { n = 1, seconds = 60, script = true }
+
+[[suite]]
+name = "outcomes"
+kind = "judged"
+harness = "harness.py:Outcomes"

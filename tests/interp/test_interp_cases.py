@@ -189,11 +189,9 @@ class Answers(unittest.TestCase):
         import smp
         self.assertEqual(R.QEMU_CPU, smp.SYSTEM_CPU)
         try:
-            from testkit import artifacts
             from testkit.harness import campaign
         except ImportError:
             self.skipTest('testkit not importable here')
-        self.assertEqual(R.KVM_IMAGE, artifacts.BENCH_BUILDER)
         self.assertEqual(R.KVM_CPU, campaign.REFERENCE_CPU)
         self.assertEqual(R.snapshot(), campaign._snap())
 

@@ -7,21 +7,23 @@ import pathlib, sys, unittest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference')]
 import answers, crosscheck, ref, gen_slice1 as gen  # noqa: E402
-import run_slice1_faults as F, slice1_expected as E  # noqa: E402
+import slice1_expected as E, memory_faults, fault_cases  # noqa: E402
 
 
 def probe_cases():
     """(name, program, lines, probed index, case RIP, answer key of QEMU's prefix run) as run_slice1_faults.expectations."""
-    for name, regs, lines, k, mut in F.probes(True):
+    probes = fault_cases.probes(True)
+    memory_faults.assemble_all([lines for _, _, lines, *_ in probes])
+    for name, regs, lines, k, mut in probes:
         rip = mut.get('rip', gen.CODE)
-        p, (_, offs) = F.probe_program(name, regs, lines, rip), F.offsets(lines)
+        p, (_, offs) = fault_cases.probe_program(name, regs, lines, rip), memory_faults.offsets(lines)
         p.update({b: hex(mut[b]) for b in ('fsbase', 'gsbase') if b in mut})
         p.update({b: mut[b] for b in ('cpu', 'sse') if b in mut})
         for i, ann in mut.get('insns', {}).items(): p['insns'][i] = ann
         mut = {m: v for m, v in mut.items() if m not in ('fsbase', 'gsbase', 'cpu', 'sse', 'insns')}
         if mut.get('nofault'): continue
-        if k is None: k = next(i for i in range(len(lines)) if F.layout(p, mut).fetch(rip + offs[i], offs[i + 1] - offs[i]))
-        here = rip if rip + offs[-1] <= 0x3_0000_0000 else gen.CODE + (rip & (F.PAGE - 1))
+        if k is None: k = next(i for i in range(len(lines)) if memory_faults.layout(p, mut).fetch(rip + offs[i], offs[i + 1] - offs[i]))
+        here = rip if rip + offs[-1] <= 0x3_0000_0000 else gen.CODE + (rip & (memory_faults.PAGE - 1))
         job = ref.norm(dict(p, prefix=offs[k], rip=hex(here)))
         key, _ = answers.user_key(job, ref.qemu_args(job))
         yield name, p, lines, k, rip + offs[k], f'{key}/rip/{rip + offs[k]:#x}'
@@ -48,11 +50,11 @@ class Slice1Expected(unittest.TestCase):
         import json
         recorded = crosscheck.load('slice1')['answers']
         bad, seen = [], 0
-        for p in F.paging_programs():
-            code, offs = F.offsets(p['asm'])
-            at = [i for i, line in enumerate(p['asm']) if '[' in line or line.split()[0] in F.IMPLICIT_ACCESS]
-            for where, d in F.PLACEMENTS:
-                q, _ = F.relocate(p, [None], [], *d)
+        for p in fault_cases.paging_programs():
+            code, offs = memory_faults.offsets(p['asm'])
+            at = [i for i, line in enumerate(p['asm']) if '[' in line or line.split()[0] in fault_cases.IMPLICIT_ACCESS]
+            for where, d in fault_cases.PLACEMENTS:
+                q, _ = fault_cases.relocate(p, [None], [], *d)
                 rip = ref.num(q['rip'])
                 for i in at + [len(p['asm'])]:
                     job = ref.norm(dict(p, prefix=offs[i]) if i < len(p['asm']) else dict(p))
@@ -68,7 +70,7 @@ class Slice1Expected(unittest.TestCase):
                         text, nxt = q['asm'][i], rip + offs[i + 1]
                         ek = f'{key}#events/{nxt:#x}/{text}'
                         if ek in recorded:
-                            v = json.loads(answers.canon(['ok', F.reference_events(r, text, F.bases(q), nxt)]))
+                            v = json.loads(answers.canon(['ok', memory_faults.reference_events(r, text, memory_faults.bases(q), nxt)]))
                             why = crosscheck.agrees('slice1', ek, answers.canon(v))
                             if why: bad.append(f"{p['name']}@{where}/{i} events: {why}")
                             seen += 1

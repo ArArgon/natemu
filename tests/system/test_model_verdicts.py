@@ -1,12 +1,15 @@
-"""The verdicts of x1, x3, l4a, l4b and s4 without QEMU (plan 2026-11-18-campaign-onboarding, Part C): each runner's own
+"""The verdicts of k2, x1, x3, l3, l4a, l4b, r1 and s4 without a VM or QEMU (plan 2026-11-18-campaign-onboarding, Part C): each runner's own
 model or SDM expectation decides, so a natemu result off by one value fails."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import pathlib, struct, sys, unittest
+import pathlib, struct, sys, types, unittest
+from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(testenv.ROOT / 'tools' / 'bench' / 'smp')]
 import apic, debug, irqs, timers, programs as P  # noqa: E402
-import run_x1, run_x3, run_l4a, run_l4b, entry  # noqa: E402
+from testkit.driver import Group, Result, Run  # noqa: E402
+import run_k2, run_x1, run_x3, run_l3, run_l4a, run_l4b, run_r1, entry  # noqa: E402
+import vcpu_run  # noqa: E402
 
 
 def memory(data_words, log=(), counts=None):
@@ -14,7 +17,16 @@ def memory(data_words, log=(), counts=None):
     data = b''.join(struct.pack('<Q', w) for w in data_words).ljust(0x1000, b'\0')
     lg = b''.join(b''.join(struct.pack('<Q', w) for w in e) for e in log).ljust(apic.LOG_BYTES, b'\0')
     cn = b''.join(struct.pack('<Q', (counts or {}).get(v, 0)) for v in range(256))
-    return run_x3.Memory({apic.DATA(0): data, apic.LOG(0): lg, apic.COUNTS(0): cn})
+    return vcpu_run.Memory({apic.DATA(0): data, apic.LOG(0): lg, apic.COUNTS(0): cn})
+
+
+class K2(unittest.TestCase):
+    def test_an_rdrand_program_that_did_not_run_has_no_check(self):
+        report = {}
+        with mock.patch('builtins.print'): run_k2.rdrand(types.SimpleNamespace(start=lambda *_: (0, None, 'not run'), out=pathlib.Path('.')), report)
+        got = run_k2.checks('rdrand', report['rdrand'])
+        self.assertEqual(({c.outcome for c in got.values()}, len(got)), ({'fail'}, 5))
+        self.assertEqual(list(run_k2.checks('rdrand', {'ran': ['rdrand'], 'failures': []})), ['rdrand/rdrand'])
 
 
 class X3(unittest.TestCase):
@@ -58,6 +70,18 @@ class X3(unittest.TestCase):
             self.assertTrue(run_x3.model_problems(prog, memory([0x50, 7, 0x7f, 0], bad), labels[0]), field)
 
 
+class L3(unittest.TestCase):
+    def test_a_failed_driver_fails_every_case(self):
+        # `f3-in` included: it once passed on any driver error.
+        driver, checks = run_l3.L3(), {}
+        dead = Result(None, 1, None, '', 'host crashed', 0, None)
+        for name in driver.cases:
+            g = Group(f'cases/{name}', runs=(Run(name, ''),), data=('cases', name, None))
+            checks |= {c.name: c for c in driver.judge(None, None, g, {name: dead})}
+        self.assertIn('cases/f3-in', checks)
+        self.assertEqual([n for n, c in checks.items() if (c.outcome, c.diffs) != ('fail', ['driver 1: host crashed'])], [])
+
+
 class L4a(unittest.TestCase):
     def test_tmr_program(self):
         prog = {'name': 'l4a-tmr-x2@1', 'ncpu': 1}
@@ -90,6 +114,46 @@ class L4b(unittest.TestCase):
         self.assertEqual(run_l4b.unnamed_slots('l4b-pit', memory(words)), [])
         bad = list(words); bad[3] = 0x36
         self.assertTrue(timers.check_pit(memory(bad), False)[0])
+
+    def test_a_failed_modes67_run_fails(self):
+        driver = run_l4b.L4b()
+        groups = [g for g in driver.groups(None, None) if g.name.startswith('modes/')]
+        self.assertEqual(len(groups), 7)                           # modes 6 and 7, and the six policy runs
+        for g in groups:
+            c, = driver.judge(None, None, g, {r.name: Result(None, 1, None, '', 'host crashed', 0, None) for r in g.runs})
+            self.assertEqual((c.name, c.outcome, c.diffs), (g.name, 'fail', ['driver exit 1: host crashed']))
+        self.assertEqual(groups[0].name, 'modes/l4b-modes67@1')
+
+    def test_modes67_counts_and_status(self):
+        self.assertEqual(run_l4b.modes67_problems(memory([20, 21, 0x3c, 0x3e]))[0], [])       # what natemu gives
+        for bad in ([0, 0, 0x3c, 0x3e], [14, 21, 0x3c, 0x3e], [20, 14, 0x3c, 0x3e], [20, 21, 0x36, 0x3e], [20, 21, 0x3c, 0x36]):
+            self.assertTrue(run_l4b.modes67_problems(memory(bad))[0], bad)
+
+
+class R1(unittest.TestCase):
+    """A negative control passes only when its own run ended and the judge rejected the end state."""
+    def negative(self, group, ran=True, differs=True):
+        """The group's failed checks when the variant's run gives output (`ran`) that the comparison rejects (`differs`)."""
+        def ended(prog, result, reached=True):
+            if result == 'negative' and not ran: return None, ['driver exit 1: crashed']
+            return {'variant': result == 'negative'}, []
+        state = {'cpus': [], 'memory': []}
+        with mock.patch.multiple(run_r1, ended=ended, qemu=lambda *a: (state, b'', None), qemu_reference=lambda *a: state,
+                                 judge=lambda *a: [], vm_state=lambda p, out: {**state, **out}, captured=lambda p, out: {**state, **out},
+                                 masked=lambda got: got, uart_problems=lambda *a: []), \
+                mock.patch.object(run_r1.smp, 'compare', lambda p, got, want: ['differs'] if got['variant'] and differs else []):
+            checks = list(run_r1.R1().judge(mock.Mock(out=pathlib.Path('/nonexistent')), None, group, {r.name: r.name.rsplit('-', 1)[1] for r in group.runs}))
+        self.assertEqual([c.name for c in checks], list(group.checks))
+        return {c.name: c.diffs for c in checks if c.outcome != 'match'}
+
+    def test_r1a_and_r1b(self):
+        for group in (run_r1.group_r1a('r1-boot'), run_r1.group_r1b('r1b-ipiload', 2), run_r1.group_r1b('r1b-mpstart', 2)):
+            name = f'{group.name}/negative'
+            self.assertEqual(self.negative(group), {}, group.name)
+            crashed = self.negative(group, ran=False)
+            self.assertTrue(list(crashed) == [name] and 'did not run' in crashed[name][0] and 'driver exit 1' in crashed[name][0], (group.name, crashed))
+            missed = self.negative(group, differs=False)
+            self.assertTrue(list(missed) == [name] and 'not flagged' in missed[name][0], (group.name, missed))
 
 
 class X1(unittest.TestCase):

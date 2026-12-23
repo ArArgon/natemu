@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """Speculation-barrier audit of the resident's page walk (PCID plan P1: RDCL_NO).
 
-    python3 tests/static/check_resident_barriers.py [RUNTIME]
-
-RUNTIME defaults to target/aarch64-unknown-none/release/natemu-runtime (build it first). Every resident access through the
+Run by the framework (the driver below) on its build of the resident, one check `audit`. Every resident access through the
 guest-RAM alias on a guest's behalf (system-instruction transactions through `segments::linear`/`pages`, string I/O, a
 page-crossing store's completion, the fetch walk, shadow fills) uses a guest-physical address that `paging::walk`
 returned (the audit in docs/restructure/pcid-plan.md, "Measured (P1)"), and the walk is not inlined, so each of its
@@ -12,13 +10,13 @@ instances is a function `natemu_abi::paging::walk::<...>` here. In each instance
 call must pass a speculation barrier: an Arm `sb` (the leaf permission check) or a `csdb` (the non-leaf levels' data
 mask, `paging::descend_base`), so no entry's value is used to address memory, and no access follows, before the checks on
 it have resolved. Stack-relative loads (`[sp...]`, spills) are not accesses through the alias and are ignored; plain
-stores are not sinks (a speculative store is never visible). Fails (exit 1) when no instance is found or any path lacks
+stores are not sinks (a speculative store is never visible). Fails when no instance is found or any path lacks
 the barrier, naming the read and the access."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import pathlib, re, subprocess, sys
+import pathlib, re, sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from check_resident_stack import DEFAULT, parse  # noqa: E402
+from objdump_listing import parse  # noqa: E402
 
 WALK = 'natemu_abi::paging::walk_once::<'
 ENTRY_READ = re.compile(r'^bl 0x[0-9a-f]+ <.*(GuestRam>::load64|as natemu_abi::paging::Tables>::read)>$', re.I)
@@ -131,17 +129,3 @@ def check(text):
         problems.append('no barrier-off `walk_once::<..., false>` instance: the switch is not selectable')
     lines = [f'{n}: {sum(i in ("sb", "csdb") for _, i in insns)} barriers, {len(insns)} instructions' for n, insns in sorted(walks.items())]
     return lines, problems
-
-
-def main():
-    runtime = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT
-    text = subprocess.run(['objdump', '-d', '-C', '--no-show-raw-insn', str(runtime)], check=True,
-                          capture_output=True, text=True).stdout
-    lines, problems = check(text)
-    print('\n'.join(lines + [f'FAIL {p}' for p in problems] + ['ok' if not problems else f'{len(problems)} problem(s)']))
-    return 1 if problems else 0
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())

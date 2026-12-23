@@ -1,5 +1,4 @@
 import itertools
-import math
 
 from hypothesis import given, settings, strategies as st
 

@@ -8,8 +8,9 @@ references do (tests/interp/interp_rig.py run_kvm, testkit/harness/campaign.py n
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import io, re, shlex, subprocess, tarfile, uuid
 
+from testkit.artifacts import BENCH_BUILDER
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-IMAGE = 'docker.io/library/debian@sha256:8f6a88feef3ed01a300dafb87f208977f39dccda1fd120e878129463f7fa3b8f'   # = testkit/artifacts.py BENCH_BUILDER
 CPU = 'host,-pku'                       # = testkit/harness/campaign.py REFERENCE_CPU: the machine's CPU less protection keys
 APT_TIMEOUT = 900
 SLOTS = ('got=; while [ -z "$got" ]; do for i in $(seq 0 $(( $(nproc) / 4 > 1 ? $(nproc) / 4 - 1 : 0 ))); do '
@@ -23,7 +24,7 @@ def snapshot() -> str:
 
 def pin() -> str:
     """The KVM reference's identity in answer keys: the QEMU it runs (never the machine's address)."""
-    return f'kvm: qemu-system-x86 of Debian trixie at snapshot {snapshot()}, -cpu {CPU}, image {IMAGE}'
+    return f'kvm: qemu-system-x86 of Debian trixie at snapshot {snapshot()}, -cpu {CPU}, image {BENCH_BUILDER}'
 
 
 def session(host: str, files: dict, script: str, work: pathlib.Path, timeout: int, packages=('qemu-system-x86',)) -> dict:
@@ -44,11 +45,11 @@ def session(host: str, files: dict, script: str, work: pathlib.Path, timeout: in
              'echo "ref-qemu: $(qemu-system-x86_64 --version | head -1)" >&2 && mkdir -p /b/out && cd /b && '
              f'{{ {script} ; }}; chmod -R a+rwX /b/out')
     remote = (f'set -e; d=$(mktemp -d); '
-              f"trap 'docker kill {name} >/dev/null 2>&1 || true; docker run --rm -v \"$d:/b\" {IMAGE} rm -rf /b/out "
+              f"trap 'docker kill {name} >/dev/null 2>&1 || true; docker run --rm -v \"$d:/b\" {BENCH_BUILDER} rm -rf /b/out "
               f">/dev/null 2>&1 || true; rm -rf \"$d\"' EXIT HUP TERM INT; tar xf - -C \"$d\"; "
               "echo \"ref-cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//')\" >&2; "
               'echo "ref-kernel: $(uname -r)" >&2; echo "ref-virt: $(systemd-detect-virt 2>/dev/null || echo unknown)" >&2; '
-              f'{SLOTS}docker run --rm -i --name {name} --device /dev/kvm -v "$d:/b" {IMAGE} sh -c {shlex.quote(guest)} '
+              f'{SLOTS}docker run --rm -i --name {name} --device /dev/kvm -v "$d:/b" {BENCH_BUILDER} sh -c {shlex.quote(guest)} '
               '< /dev/null >&2 || true; tar cf - -C "$d" out')
     try:
         r = subprocess.run(['ssh', '-o', 'BatchMode=yes', host, remote], input=pack.getvalue(), capture_output=True,

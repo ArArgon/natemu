@@ -51,7 +51,7 @@ class Options(unittest.TestCase):
         self.assertEqual((lf.get('engine.compile_cache'), lf.get('engine.speculation_barriers')), ('off', True))
 
     def test_natemu_set_is_passed_on_as_set(self):
-        """The bench harness's platform-device switches (testkit/harness/bench.py) reach natemu as --set."""
+        """The framework's platform-device switches (testkit/harness/driver.py) reach natemu as --set."""
         args = self.args(False); args.natemu_set = ['machine.ps2=false', 'machine.smbios=false']
         self.assertEqual(run_paper.phase_command(args, 'disk', 'setup').argv[-4:], ['--set', 'machine.ps2=false', '--set', 'machine.smbios=false'])
         self.assertNotIn('--set', run_paper.phase_command(self.args(False), 'disk', 'setup').argv)

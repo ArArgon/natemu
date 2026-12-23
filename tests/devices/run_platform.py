@@ -3,9 +3,8 @@
 
 prepare builds one small initramfs for every case: Debian's unchanged BusyBox and stock modules from the Debian kernel
 package (MODULES, with every module they depend on), and an init that runs the case the kernel command line names
-(`platform_case=NAME`). run boots one VM per case (120 s each) and judges it from the guest's serial markers and the
-host's exit line; it never builds or fetches anything. self-check runs the judges on synthetic logs and the init
-through `sh -n`, without a VM.
+(`platform_case=NAME`). device_vms.py boots one VM per case (120 s each) and judges it from the guest's serial markers and
+the host's exit line. self_check runs the judges on synthetic logs and the init through `sh -n`, without a VM.
 
 A case is three things that share its name: an entry in CASES (its extra kernel command line words and its judge), a
 `case_<name>` shell function in INIT, and its line in INIT's dispatch at the end. The init's helpers: `fail REASON`
@@ -16,28 +15,23 @@ import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().par
 import testkit.results as tkr  # noqa: E402
 import argparse
 import dataclasses
-import fcntl
 import hashlib
 import importlib.util
-import io
 import json
-import lzma
-import os
 from pathlib import Path
 import re
 import subprocess
-import tarfile
 import time
 from typing import Callable
 
 from testkit.launch import Natemu
-from testkit.launchfile import LaunchFile
-from io_common import ROOT, VM_LOCK, digest, write_json
+from io_common import MAPPED_LINE, ROOT, digest, write_json
 from testkit.cache import clone
 from testkit.launch import stop_group
-KVER = '6.12.107+deb13-amd64'
-KERNEL_SHA = '2b2358b37674d2505350528875bb17afae2a36522a9e8a9417eaca65a7da0e08'        # the netboot bzImage (debian-netboot-linux)
-KERNEL_DEB_SHA = '7794643cf4560de2a7e3b069e8ca8511ad2a568d652ea285f0fe051f79bc9e99'    # its package (debian-kernel-deb)
+from host_ending import stopped
+import netboot_guest
+import host_ending  # noqa: E402
+
 # Stock modules the cases load (module names; files are found by name in the kernel package, `-` and `_` alike), each
 # with the modules its `depends=` names, transitively. pvpanic_mmio needs pvpanic; psmouse (the PS/2 task) needs none
 # (serio, libps2 and i8042 are built in: CONFIG_SERIO_I8042=y, CONFIG_SERIO_LIBPS2=y). bochs (display-probe) is the
@@ -538,7 +532,7 @@ case "$name" in
   *) fail "unknown case '$name'";;
 esac
 fail "case $name returned"
-'''.replace('@KVER@', KVER).replace('@CAPABILITY@', PVPANIC_CAPABILITY).replace('@MOUSE_PHYS@', PS2_MOUSE_PHYS) \
+'''.replace('@KVER@', netboot_guest.KVER).replace('@CAPABILITY@', PVPANIC_CAPABILITY).replace('@MOUSE_PHYS@', PS2_MOUSE_PHYS) \
    .replace('@MAPPED_SUBSYSTEM@', MAPPED_SUBSYSTEM) \
    .replace('@MAPPED_FILL@', hex(MAPPED_FILL)).replace('@MAPPED_NEW@', hex(MAPPED_NEW)).replace('@MAPPED_TOOL@', MAPPED_TOOL) \
    .replace('@MAPPED_REGION_HEX@', f'{MAPPED_REGION:x}') \
@@ -559,22 +553,17 @@ class Run:
 
 
 def common(run: Run) -> list:
-    """What every case requires: the init started this case on the pinned kernel, it reported no failure, no timeout."""
+    """What every case requires: the init started this case on the pinned kernel, it reported no failure, the kernel no
+    BUG, Oops, panic or call trace (pvpanic-panic panics on purpose: only up to its trigger), no timeout."""
     errors = []
     begin = re.findall(r'^PLATFORM-BEGIN case=(\S*) cpus=(\d+) kernel=(\S+)$', run.serial, re.M)
-    if begin != [(run.case, str(run.vcpus), KVER)]:
-        errors.append(f'the init did not start case {run.case} at {run.vcpus} vCPUs on {KVER} (PLATFORM-BEGIN: {begin})')
+    if begin != [(run.case, str(run.vcpus), netboot_guest.KVER)]:
+        errors.append(f'the init did not start case {run.case} at {run.vcpus} vCPUs on {netboot_guest.KVER} (PLATFORM-BEGIN: {begin})')
     errors += [f'guest: {why}' for why in re.findall(r'^PLATFORM-FAIL (.*)$', run.serial, re.M)]
+    kernel = TRIGGER.split(run.serial)[0] if run.case == 'pvpanic-panic' else run.serial
+    if (bad := re.search(rf'^.*(?:{tkr.FORBIDDEN_RE}).*$', kernel, re.M)):
+        errors.append(f'the guest kernel: {bad.group(0)[:200]!r}')
     if run.timeout: errors.append(f'timed out: no stop within {VM_SECONDS} s')
-    return errors
-
-
-def stopped(run: Run, line: str, status: int) -> list:
-    """The host's last line on standard error is `line` and it exited with `status`."""
-    lines = [l for l in run.stderr.splitlines() if l.strip()]
-    last = lines[-1] if lines else ''
-    errors = [] if last == line else [f'host ended with {last!r}, expected {line!r}']
-    if run.returncode != status: errors.append(f'exit status {run.returncode}, expected {status}')
     return errors
 
 
@@ -599,15 +588,6 @@ def pci_expected(slot: int) -> dict:
     return {f'{at}.0': {0: (0xE000_0000 + 0x1_0000 * slot, 0x1000, PCI_MEM), 1: (0xC000, 0x100, PCI_IO)},
             f'{at}.1': {0: (0xE020_0000, 0x1000, PCI_MEM), 1: (0xC100, 0x100, PCI_IO),
                         2: (0x8_0000_0000, 0x1_0000, PCI_MEM | PCI_PREFETCH | PCI_MEM_64)}}
-
-
-def busybox_applets(busybox: bytes) -> list:
-    """The applet names in BusyBox's name table (what `busybox --list` prints): NUL-separated and sorted, from `[`."""
-    start = busybox.find(b'[\0[[\0')
-    assert start >= 0, 'no BusyBox applet name table'
-    names = [n.decode() for n in busybox[start:busybox.index(b'\0\0', start)].split(b'\0')]
-    assert names == sorted(names) and 'sh' in names, 'not a BusyBox applet name table'
-    return names
 
 
 def hexes(text: str | None) -> list | None:
@@ -650,14 +630,14 @@ def judge_pci_multibar(run: Run) -> list:
     if hexes(reads['BAR2'].get(f1)) != [0, 0x10, 0xfffc, 0xc_0000_0008]:
         errors.append(f'{f1}: BAR2 reads {reads["BAR2"].get(f1)!r}, expected its offsets 0 10 FFFC and (64 bits at 8) C00000008')
     if 'PLATFORM-PASS' not in run.serial: errors.append('the init did not finish (no PLATFORM-PASS)')
-    return errors + stopped(run, 'natemu: Power(1)', 0)
+    return errors + host_ending.stopped(run, 'natemu: Power(1)', 0)
 
 
 def self_check_pci_multibar():
     """pci-multibar's judge on a synthetic passing log and its negative controls, among them the three natemu breaks
     the case was shown to fail against (no multi-function bit, no I/O window, no WordIO in the root bridge's _CRS)."""
     e = pci_expected(1)
-    lines = [f'PLATFORM-BEGIN case=pci-multibar cpus=2 kernel={KVER}',
+    lines = [f'PLATFORM-BEGIN case=pci-multibar cpus=2 kernel={netboot_guest.KVER}',
              f'PLATFORM-PCI-DMESG pci_bus 0000:00: {PCI_IO_WINDOW}',
              'PLATFORM-PCI-DMESG pci_bus 0000:00: root bus resource [mem 0xe0000000-0xefffffff window]',
              f'PLATFORM-PCI-DMESG pci_bus 0000:00: {PCI_MEM64_WINDOW}']
@@ -711,7 +691,7 @@ def self_check_pci_multibar():
     assert any('test functions' in x for x in judge(bad['no multi-function bit'])), judge(bad['no multi-function bit'])
     assert any('01.1: BAR2 resource' in x for x in judge(bad['BAR unset'])), judge(bad['BAR unset'])
     assert any('01.0: BAR1 resource' in x for x in judge(bad['BAR disabled'])), judge(bad['BAR disabled'])
-    assert busybox_applets(b'x\0[\0[[\0dd\0devmem\0sh\0\0') == ['[', '[[', 'dd', 'devmem', 'sh']
+    assert netboot_guest.busybox_applets(b'x\0[\0[[\0dd\0devmem\0sh\0\0') == ['[', '[[', 'dd', 'devmem', 'sh']
     print(f'pci-multibar: {len(bad)} negative judge controls passed.')
 
 
@@ -719,8 +699,6 @@ def self_check_pci_multibar():
 # 64-bit window's start, 32 GiB; the 32-bit BAR2 from E0200000H) and what the host reports at the end (`natemu: mapped
 # {...}` on standard error, before the stop line).
 MAPPED_BAR0, MAPPED_BAR2 = 0x8_0000_0000, 0xE020_0000
-MAPPED_LINE = re.compile(r'^natemu: mapped (\{.*\})$', re.M)
-
 
 def judge_mapped_bar(run: Run) -> list:
     errors = common(run)
@@ -759,7 +737,7 @@ def judge_mapped_bar(run: Run) -> list:
             errors.append(f'remaps {remaps}: expected at least one per publish ({publishes}), each in the exit that made it')
         if len(installs) != run.vcpus or not sum(installs): errors.append(f'mapped_installs {installs}: expected some')
     if 'PLATFORM-PASS' not in run.serial: errors.append('the init did not finish (no PLATFORM-PASS)')
-    return errors + stopped(run, 'natemu: Power(1)', 0)
+    return errors + host_ending.stopped(run, 'natemu: Power(1)', 0)
 
 
 def self_check_mapped_bar():
@@ -768,7 +746,7 @@ def self_check_mapped_bar():
     pattern, fill = mapped_pattern(), mapped_fill()
     sha = lambda data: hashlib.sha256(data).hexdigest()
     first = int.from_bytes(fill[:8], 'little')
-    lines = [f'PLATFORM-BEGIN case=mapped-bar cpus=2 kernel={KVER}', 'PLATFORM-MAPPED-FUNCTION 0000:00:01.0',
+    lines = [f'PLATFORM-BEGIN case=mapped-bar cpus=2 kernel={netboot_guest.KVER}', 'PLATFORM-MAPPED-FUNCTION 0000:00:01.0',
              'PLATFORM-MAPPED-COMMAND 2', f'PLATFORM-MAPPED-BARS 0x{MAPPED_BAR0:016x} 0x{MAPPED_BAR2:016x}',
              f'PLATFORM-MAPPED-DIGEST pattern {sha(pattern)}', f'PLATFORM-MAPPED-SUM pattern 0x{word_sum(pattern):016X}',
              f'PLATFORM-MAPPED-DIGEST fill {sha(fill)}', f'PLATFORM-MAPPED-SUM fill 0x{word_sum(fill):016X}',
@@ -846,14 +824,14 @@ def judge_display_probe(run: Run) -> list:
     want_region = {'base': DISPLAY_BAR0, 'len': DISPLAY_VRAM, 'enabled': 1}
     if len(report) != 1 or report[0].get('regions') != [want_region]:
         errors.append(f'host mapped report {report}: expected one region {want_region} (the framebuffer, decoding)')
-    errors += stopped(run, 'natemu: Power(1)', 0)
+    errors += host_ending.stopped(run, 'natemu: Power(1)', 0)
     return errors
 
 
 def self_check_display_probe():
     """display-probe's judge on a synthetic passing log (the line shapes Linux 6.12's bochs driver gives) and its
     negative controls."""
-    lines = [f'PLATFORM-BEGIN case=display-probe cpus=1 kernel={KVER}', f'PLATFORM-DISPLAY-FUNCTION 0000:00:01.0 {DISPLAY_DRIVER}',
+    lines = [f'PLATFORM-BEGIN case=display-probe cpus=1 kernel={netboot_guest.KVER}', f'PLATFORM-DISPLAY-FUNCTION 0000:00:01.0 {DISPLAY_DRIVER}',
              f'PLATFORM-DISPLAY-BARS 0x{DISPLAY_BAR0:016x} 0x{DISPLAY_BAR0 + DISPLAY_VRAM - 1:016x} '
              f'0x{DISPLAY_BAR2:016x} 0x{DISPLAY_BAR2 + 0xfff:016x}',
              'PLATFORM-DISPLAY-PATH /sys/class/drm/card0 present', 'PLATFORM-DISPLAY-PATH /dev/dri/card0 present',
@@ -900,7 +878,7 @@ def self_check_display_probe():
     # depends on (modprobe loads from the end), so drm, under both ttm and drm_kms_helper, comes last.
     deps = {'bochs': ['drm_vram_helper', 'drm_kms_helper', 'drm'], 'drm_vram_helper': ['ttm', 'drm_kms_helper', 'drm'],
             'ttm': ['drm'], 'drm_kms_helper': ['drm'], 'drm': [], 'pvpanic_mmio': ['pvpanic'], 'pvpanic': []}
-    dep = {line.split(':')[0]: line.split(':')[1].split() for line in modules_dep({n: (n, b'', d) for n, d in deps.items()}).splitlines()}
+    dep = {line.split(':')[0]: line.split(':')[1].split() for line in netboot_guest.modules_dep({n: (n, b'', d) for n, d in deps.items()}).splitlines()}
     assert dep['pvpanic_mmio'] == ['pvpanic'] and dep['drm'] == [], dep
     for name, line in dep.items():
         for i, m in enumerate(line):
@@ -916,7 +894,7 @@ def judge_pvpanic_panic(run: Run) -> list:
     if 'skip-capability' not in run.options:
         caps = re.findall(r'^PLATFORM-PVPANIC capability=(.*)$', run.serial, re.M)
         if caps != ['3']: errors.append(f'pvpanic capability {caps or "not reported"}, expected 3 (PANICKED and CRASH_LOADED)')
-    errors += stopped(run, 'natemu: Power(4)', 2)
+    errors += host_ending.stopped(run, 'natemu: Power(4)', 2)
     if 'Kernel panic' not in run.serial: errors.append('no "Kernel panic" on the serial console')
     if run.after_trigger is None: errors.append('the guest never reached the trigger (PLATFORM-TRIGGER)')
     elif run.after_trigger > 30 and not run.timeout: errors.append(f'stopped {run.after_trigger:.1f} s after the trigger, limit 30 s')
@@ -953,7 +931,7 @@ def judge_platform(run: Run) -> list:
     elif any(line != '64' for _, _, _, line, _ in caches):
         errors.append(f'sysfs CPU0 cache line size not 64 B: {caches}')
     errors += judge_ps2(run)
-    errors += stopped(run, 'natemu: Power(1)', 0)
+    errors += host_ending.stopped(run, 'natemu: Power(1)', 0)
     return errors
 
 
@@ -1007,7 +985,7 @@ def judge_platform_off(run: Run) -> list:
     elif on := [d for d in acpi[0] if d.split(':')[0] in DEVICE_HIDS]:
         errors.append(f'ACPI devices {on} with the platform devices off')
     if run.after_trigger is None: errors.append('the guest never reached the reboot (PLATFORM-TRIGGER)')
-    errors += stopped(run, 'natemu: Power(2)', 2)
+    errors += host_ending.stopped(run, 'natemu: Power(2)', 2)
     return errors
 
 
@@ -1028,76 +1006,24 @@ CASES = {
 TRIGGER = re.compile(r'^PLATFORM-TRIGGER ', re.M)
 
 
-def busybox_from(deb: Path) -> bytes:
-    archive = subprocess.check_output(['ar', 'p', str(deb), 'data.tar.xz'], timeout=10)
-    with tarfile.open(fileobj=io.BytesIO(archive)) as package:
-        members = [m for m in package if m.name.removeprefix('./') in ('usr/bin/busybox', 'bin/busybox') and m.isfile()]
-        assert len(members) == 1, 'one unchanged BusyBox executable required'
-        busybox = package.extractfile(members[0]).read()
-    assert busybox[:4] == b'\x7fELF' and int.from_bytes(busybox[18:20], 'little') == 62, 'not an x86-64 BusyBox'
-    return busybox
-
-
-def module_closure(deb: Path, names) -> dict:
-    """Each module `names` lists and every module they depend on, from the kernel package: name -> (path under
-    lib/modules/KVER, uncompressed .ko, its direct dependencies)."""
-    archive = lzma.decompress(subprocess.check_output(['ar', 'p', str(deb), 'data.tar.xz'], timeout=60))   # plain tar: cheap to seek
-    prefix = f'usr/lib/modules/{KVER}/'
-    with tarfile.open(fileobj=io.BytesIO(archive), mode='r:') as package:
-        index = {}
-        for m in package.getmembers():
-            rel = m.name.removeprefix('./')
-            if m.isfile() and rel.startswith(prefix) and rel.endswith('.ko.xz'):
-                index[Path(rel).name.removesuffix('.ko.xz').replace('-', '_')] = (rel.removeprefix(prefix).removesuffix('.xz'), m)
-        out, todo = {}, [n.replace('-', '_') for n in names]
-        while todo:
-            name = todo.pop(0)
-            if name in out: continue
-            assert name in index, f'{name}: no such module in the kernel package (built in, or not built?)'
-            rel, member = index[name]
-            data = lzma.decompress(package.extractfile(member).read())
-            assert data[:4] == b'\x7fELF' and ('vermagic=' + KVER).encode() in data, f'{name}: not a {KVER} module'
-            found = re.search(rb'(?:^|\0)depends=([^\0]*)', data)
-            assert found, f'{name}: no depends= in its modinfo'
-            deps = [d.replace('-', '_') for d in found.group(1).decode().split(',') if d]
-            out[name] = (rel, data, deps)
-            todo += deps
-    return out
-
-
-def modules_dep(modules: dict) -> str:
-    """modules.dep: each module's transitive dependencies, every one before all it depends on (BusyBox's modprobe loads
-    them from the end). A depth-first post-order is a load order (each module after its dependencies); the line is it
-    reversed, so a module two others share (drm, under ttm and drm_kms_helper) is loaded before either."""
-    def chain(name):
-        order = []
-        def visit(m):
-            for d in modules[m][2]:
-                if d not in order: visit(d)
-            if m not in order: order.append(m)
-        visit(name)
-        return order[-2::-1]
-    return ''.join(f'{rel}:' + ''.join(' ' + modules[d][0] for d in chain(n)) + '\n' for n, (rel, _, _) in sorted(modules.items()))
-
-
 def prepare(args):
     args.out.mkdir(parents=True, exist_ok=True)
-    assert digest(args.kernel) == KERNEL_SHA, 'not the pinned Debian kernel'
-    assert digest(args.kernel_deb) == KERNEL_DEB_SHA, 'not the pinned Debian kernel package'
+    assert digest(args.kernel) == netboot_guest.KERNEL_SHA, 'not the pinned Debian kernel'
+    assert digest(args.kernel_deb) == netboot_guest.KERNEL_DEB_SHA, 'not the pinned Debian kernel package'
     clone(args.kernel, args.out / 'linux')
     root = args.out / 'rootfs'
-    for name in ('bin', 'dev', 'proc', 'sys', 'tmp', 'lib/modules/' + KVER):
+    for name in ('bin', 'dev', 'proc', 'sys', 'tmp', 'lib/modules/' + netboot_guest.KVER):
         (root / name).mkdir(parents=True, exist_ok=True)
-    (root / 'bin/busybox').write_bytes(busybox_from(args.busybox_deb))
+    (root / 'bin/busybox').write_bytes(netboot_guest.busybox_from(args.busybox_deb))
     (root / 'bin/busybox').chmod(0o755)
-    assert not set(PCI_APPLETS) - set(busybox_applets((root / 'bin/busybox').read_bytes())), f'BusyBox lacks one of {PCI_APPLETS}'
+    assert not set(PCI_APPLETS) - set(netboot_guest.busybox_applets((root / 'bin/busybox').read_bytes())), f'BusyBox lacks one of {PCI_APPLETS}'
     for applet in APPLETS: (root / 'bin' / applet).symlink_to('busybox')
-    modules = module_closure(args.kernel_deb, MODULES)
+    modules = netboot_guest.module_closure(args.kernel_deb, MODULES)
     for rel, data, _ in modules.values():
-        dest = root / 'lib/modules' / KVER / rel
+        dest = root / 'lib/modules' / netboot_guest.KVER / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
-    (root / 'lib/modules' / KVER / 'modules.dep').write_text(modules_dep(modules))
+    (root / 'lib/modules' / netboot_guest.KVER / 'modules.dep').write_text(netboot_guest.modules_dep(modules))
     (root / 'mapped-pattern').write_bytes(mapped_pattern())
     tool_asm = args.out / 'mapped-tool.asm'
     tool_asm.write_text(MAPPED_TOOL_ASM)
@@ -1109,10 +1035,10 @@ def prepare(args):
     mkcpio = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mkcpio)
     mkcpio.main(str(root), str(args.out / 'platform.cpio'))
-    manifest = {'purpose': 'stock Linux drivers against natemu platform devices (tests/devices)', 'kernel_version': KVER,
+    manifest = {'purpose': 'stock Linux drivers against natemu platform devices (tests/devices)', 'kernel_version': netboot_guest.KVER,
                 'sources': {p.name: digest(p) for p in (args.kernel, args.kernel_deb, args.busybox_deb)},
-                'producer': {str(p.relative_to(ROOT)): digest(p) for p in (Path(__file__).resolve(), ROOT / 'tools/play/mkcpio.py')},
-                'modules': {n: {'path': rel, 'sha256': digest(root / 'lib/modules' / KVER / rel), 'depends': deps}
+                'producer': {str(p.relative_to(ROOT)): digest(p) for p in (Path(__file__).resolve(), Path(netboot_guest.__file__).resolve(), ROOT / 'tools/play/mkcpio.py')},
+                'modules': {n: {'path': rel, 'sha256': digest(root / 'lib/modules' / netboot_guest.KVER / rel), 'depends': deps}
                             for n, (rel, _, deps) in sorted(modules.items())},
                 'outputs': {str(p.relative_to(args.out)): digest(p)
                             for p in (args.out / 'linux', args.out / 'platform.cpio', root / 'init', root / 'bin/busybox',
@@ -1121,14 +1047,15 @@ def prepare(args):
     print(json.dumps(manifest, indent=2))
 
 
-def boot(args, name: str, work: Path) -> Run:
-    """One VM for case `name`: started, watched for the trigger marker, stopped at VM_SECONDS."""
+def boot(vm: Natemu, name: str, skip_capability: bool = False) -> Run:
+    """Starts `vm` for case `name`: watched for the trigger marker, stopped at VM_SECONDS."""
     case = CASES[name]
-    words = [*case.words, f'platform_case={name}', *(['platform_skip_capability'] if args.skip_capability else [])]
-    launch = LaunchFile.load(args.launch).set('machine.vcpus', args.vcpus).set('boot.kernel.cmdline', ' '.join([CMDLINE, *words]))
+    words = [*case.words, f'platform_case={name}', *(['platform_skip_capability'] if skip_capability else [])]
+    work, launch = vm.workdir, vm.launch
+    launch.set('boot.kernel.cmdline', ' '.join([CMDLINE, *words]))
     serial = work / 'serial.log'
     started, timeout, triggered = time.monotonic(), False, None
-    with Natemu(args.natemu, launch, work) as vm:
+    with vm:
         process = vm.proc
         try:
             while process.poll() is None:
@@ -1145,32 +1072,8 @@ def boot(args, name: str, work: Path) -> Run:
     ended = time.monotonic()
     text = serial.read_text(errors='replace').replace('\r', '') if serial.exists() else ''
     if triggered is None and TRIGGER.search(text): triggered = ended      # it appeared between the last look and the exit
-    return Run(name, args.vcpus, text, (work / 'stderr.log').read_text(errors='replace'), process.returncode, timeout,
-               None if triggered is None else ended - triggered, frozenset(['skip-capability'] if args.skip_capability else []))
-
-
-def run(args):
-    args.out.mkdir(parents=True, exist_ok=True)      # the framework put launch.toml there
-    manifest = json.loads((args.inputs / 'inputs.json').read_text())
-    for name, sha in manifest['outputs'].items(): assert digest(args.inputs / name) == sha, name
-    write_json(args.out / 'manifest.json', {'artifacts': {str(p.resolve()): digest(p) for p in (args.natemu, args.launch, Path(__file__))},
-                                            'inputs': manifest, 'cases': args.case, 'vcpus': args.vcpus,
-                                            'skip_capability': args.skip_capability, 'seconds_per_vm': VM_SECONDS})
-    results = []
-    with args.lock.open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_SH)          # the VM lock, shared as the other Linux runners hold it
-        for name in args.case:
-            work = args.out / name
-            work.mkdir()
-            r = boot(args, name, work)
-            errors = CASES[name].judge(r)
-            result = {'name': name, 'ok': not errors, 'errors': errors, 'returncode': r.returncode, 'timeout': r.timeout,
-                      'after_trigger': r.after_trigger, 'options': sorted(r.options)}
-            write_json(work / 'result.json', result)
-            results.append(result)
-            tkr.from_rows(results).write(args.out / 'results.json')
-            print(json.dumps(result), flush=True)
-    return int(any(not r['ok'] for r in results))
+    return Run(name, launch.get('machine.vcpus'), text, (work / 'stderr.log').read_text(errors='replace'), process.returncode, timeout,
+               None if triggered is None else ended - triggered, frozenset(['skip-capability'] if skip_capability else []))
 
 
 def self_check():
@@ -1178,7 +1081,7 @@ def self_check():
     for name in CASES:
         assert f'\n  {name}) case_{name.replace("-", "_")};;\n' in INIT, f'{name}: no dispatch line in INIT'
         assert f'\ncase_{name.replace("-", "_")}() {{\n' in INIT, f'{name}: no case function in INIT'
-    begin = f'PLATFORM-BEGIN case=pvpanic-panic cpus=1 kernel={KVER}\n'
+    begin = f'PLATFORM-BEGIN case=pvpanic-panic cpus=1 kernel={netboot_guest.KVER}\n'
     serial = begin + 'PLATFORM-PVPANIC capability=3\nPLATFORM-TRIGGER sysrq-c\nsysrq: Trigger a crash\nKernel panic - not syncing: sysrq triggered crash\n'
     good = Run('pvpanic-panic', 1, serial, 'natemu: cpu: x\nnatemu: Power(4)\n', 2, False, 1.5)
     judge = CASES['pvpanic-panic'].judge
@@ -1187,11 +1090,12 @@ def self_check():
     assert not judge(skipped), judge(skipped)
     swap = lambda old, new: dataclasses.replace(good, serial=good.serial.replace(old, new))
     bad = {'capability 0': swap('capability=3', 'capability=0'),
+           'oops before the trigger': swap('PLATFORM-TRIGGER', 'BUG: unable to handle page fault\nPLATFORM-TRIGGER'),
            'no capability': swap('PLATFORM-PVPANIC capability=3\n', ''),
            'guest failure': swap('PLATFORM-TRIGGER', f'PLATFORM-FAIL pvpanic capability file {PVPANIC_CAPABILITY} missing\nPLATFORM-TRIGGER'),
            'no panic': swap('Kernel panic', 'Kernel'),
            'other case': swap('case=pvpanic-panic', 'case=platform'),
-           'other kernel': swap(KVER, '6.1.0'),
+           'other kernel': swap(netboot_guest.KVER, '6.1.0'),
            'S5': dataclasses.replace(good, stderr='natemu: Power(1)\n', returncode=0),
            'reset': dataclasses.replace(good, stderr='natemu: Power(2)\n'),
            'not last': dataclasses.replace(good, stderr='natemu: Power(4)\nnatemu: later\n'),
@@ -1200,11 +1104,12 @@ def self_check():
            'slow': dataclasses.replace(good, after_trigger=30.5),
            'no trigger': dataclasses.replace(good, after_trigger=None)}
     for what, r in bad.items(): assert judge(r), f'{what}: passed'
+    assert any('guest kernel' in e for e in judge(bad['oops before the trigger'])), judge(bad['oops before the trigger'])
     assert any('missing' in e for e in judge(bad['guest failure'])), judge(bad['guest failure'])
     assert any('timed out' in e for e in judge(bad['timeout'])), judge(bad['timeout'])
     # platform, at 2 vCPUs: a passing log, then one break of each thing it checks.
     entries = '0-0 1-0 127-0 16-0 17-0 19-0 3-0 32-0 4-0 4-1 7-0 7-1 7-2'
-    serial = (f'PLATFORM-BEGIN case=platform cpus=2 kernel={KVER}\n'
+    serial = (f'PLATFORM-BEGIN case=platform cpus=2 kernel={netboot_guest.KVER}\n'
               '[    0.000000] PLATFORM-DMESG-NOT-THIS SMBIOS 2.8 present.\n'
               'PLATFORM-DMESG [    0.000000] SMBIOS 3.0.0 present.\n'
               f'PLATFORM-DMESG [    0.000000] DMI: natemu natemu (Mac14,5), BIOS natemu 0.1.0 {BIOS_DATE}\n'
@@ -1233,6 +1138,7 @@ def self_check():
     assert not judge(good), judge(good)
     swap = lambda old, new: dataclasses.replace(good, serial=good.serial.replace(old, new))
     platform_bad = {'no SMBIOS line': swap('SMBIOS 3.0.0 present.', 'Booting'),
+                    'oops': swap('PLATFORM-PASS', '[    1.3] Oops: general protection fault\nPLATFORM-PASS'),
                     'SMBIOS 3.2.0': swap('SMBIOS 3.0.0', 'SMBIOS 3.2.0'),
                     'other product': swap('natemu natemu (Mac14,5), BIOS', 'natemu natemu, BIOS'),
                     'bad product_name': swap('product_name=natemu (Mac14,5)', 'product_name=natemu'),
@@ -1265,10 +1171,11 @@ def self_check():
                     "can't read CTR": swap('PLATFORM-PASS', "PLATFORM-PS2 [    0.5] i8042: Can't read CTR while initializing i8042\nPLATFORM-PASS"),
                     'psmouse failed': swap('PLATFORM-PASS', 'PLATFORM-PS2 [    1.2] psmouse serio1: Failed to enable mouse on isa0060/serio1\nPLATFORM-PASS')}
     for what, r in platform_bad.items(): assert judge(r), f'platform {what}: passed'
+    assert any('guest kernel' in e for e in judge(platform_bad['oops'])), judge(platform_bad['oops'])
     assert any('PS/2 mouse' in e for e in judge(platform_bad['no mouse'])), judge(platform_bad['no mouse'])
     assert any('SMBIOS 3.0.0' in e for e in judge(platform_bad['no SMBIOS line'])), judge(platform_bad['no SMBIOS line'])
     # platform-off: a passing log, then each device left on and each other thing it checks broken.
-    serial = (f'PLATFORM-BEGIN case=platform-off cpus=1 kernel={KVER}\n'
+    serial = (f'PLATFORM-BEGIN case=platform-off cpus=1 kernel={netboot_guest.KVER}\n'
               'PLATFORM-DMESG [    0.000000] DMI not present or invalid.\n'
               'PLATFORM-DMI-ENTRIES absent\nPLATFORM-SERIO\n'
               'PLATFORM-ACPI LNXCPU:00 LNXPWRBN:00 LNXSYBUS:00 LNXSYSTM:00 PNP0103:00 PNP0A03:00 PNP0B00:00 PNP0C0F:00\n'
@@ -1316,19 +1223,7 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
     prep = sub.add_parser('prepare')
     for name in ('kernel-deb', 'kernel', 'busybox-deb', 'out'): prep.add_argument('--' + name, type=Path, required=True)
-    runner = sub.add_parser('run')
-    for name in ('natemu', 'launch', 'inputs', 'out'): runner.add_argument('--' + name, type=Path, required=True)
-    runner.add_argument('--lock', type=Path, default=VM_LOCK, help='the VM lock file, held shared (default: the state root\'s)')
-    runner.add_argument('--case', nargs='+', choices=sorted(CASES), required=True, help='one VM each, in this order')
-    runner.add_argument('--vcpus', type=int, default=1)
-    runner.add_argument('--skip-capability', action='store_true',
-                        help='pvpanic-panic: panic without checking the capability file first (a failure demonstration)')
-    sub.add_parser('self-check')
-    args = parser.parse_args()
-    if args.command == 'prepare': return prepare(args)
-    if args.command == 'self-check': return self_check()
-    if len(args.case) != len(set(args.case)): parser.error('duplicate cases')
-    return run(args)
+    return prepare(parser.parse_args())
 
 
 if __name__ == '__main__':

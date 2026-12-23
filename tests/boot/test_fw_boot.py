@@ -2,6 +2,8 @@
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 
 import run_fw_boot as fw
+from firmware_guest import FADT_GAS, GUEST_SCRIPT, guest_fields, judge_guest
+from testkit.pty_session import plain
 
 GOOD = ('BdsDxe: loading Boot0001 "UEFI Misc Device"\r\n\x1b[2J\x1b[01;00H  GNU GRUB  version 2.12-9\r\n'
         'Loading Linux 6.12.107+deb13-amd64 ...\r\nLoading initial ramdisk ...\r\n'
@@ -10,15 +12,15 @@ GOOD = ('BdsDxe: loading Boot0001 "UEFI Misc Device"\r\n\x1b[2J\x1b[01;00H  GNU 
 
 
 def test_escapes_and_carriage_returns_are_dropped():
-    assert fw.plain(b'\x1b[1;1H\x1b[0mGNU GRUB\x1b[K  version\r\n') == 'GNU GRUB  version\n'
+    assert plain(b'\x1b[1;1H\x1b[0mGNU GRUB\x1b[K  version\r\n') == 'GNU GRUB  version\n'
 
 
 def test_a_good_cloud_boot_passes():
-    assert fw.judge('cloud', fw.plain(GOOD.encode())) == []
+    assert fw.judge('cloud', plain(GOOD.encode())) == []
 
 
 def test_each_missing_piece_fails_the_cloud_boot():
-    text = fw.plain(GOOD.encode())
+    text = plain(GOOD.encode())
     assert any('GRUB' in d for d in fw.judge('cloud', text.replace('GNU GRUB  version', 'x').replace('Loading', 'x')))
     assert any('kernel' in d for d in fw.judge('cloud', text.replace('Linux version', 'x')))
     assert any('login' in d for d in fw.judge('cloud', text.replace('login: ', 'x')))
@@ -32,7 +34,7 @@ def test_the_kernel_before_grub_fails():
 
 
 def test_the_installer_needs_no_login():
-    text = fw.plain(GOOD.encode()).replace('login: ', '')
+    text = plain(GOOD.encode()).replace('login: ', '')
     assert fw.judge('installer', text) == []
     assert fw.judge('installer', text.replace('Linux version', 'x')) != []
 
@@ -43,24 +45,24 @@ GUEST = ('echo FWCHK vendor=$(cat /sys/class/dmi/id/sys_vendor)\r\n'      # the 
 
 
 def test_the_guest_checks_pass_and_each_wrong_value_fails():
-    f = fw.guest_fields(fw.plain(GUEST.encode()))
+    f = guest_fields(plain(GUEST.encode()))
     assert f['vendor'] == 'natemu' and f['tables'] == 'APIC,DSDT,FACP,FACS,'
-    assert fw.judge_guest(f, 'natemu', 4) == []
-    assert any('sys_vendor' in d for d in fw.judge_guest(f, 'QEMU', 4))
-    assert any('nproc' in d for d in fw.judge_guest(f, 'natemu', 2))
-    assert any('lacks' in d for d in fw.judge_guest(dict(f, tables='FACP,DSDT,'), 'natemu', 4))
-    assert any('vda' in d for d in fw.judge_guest(dict(f, disk='missing'), 'natemu', 4))
-    assert any('ACPI' in d for d in fw.judge_guest(dict(f, acpi='0'), 'natemu', 4))
-    assert any('root file system' in d for d in fw.judge_guest(dict(f, root='/dev/sda1'), 'natemu', 4))
-    assert any('root file system' in d for d in fw.judge_guest({k: v for k, v in f.items() if k != 'root'}, 'natemu', 4))
-    assert fw.judge_guest({}, 'natemu', 4)
-    assert fw.judge_guest(f, 'natemu', 4, fw.FADT_GAS['natemu']) == []
+    assert judge_guest(f, 'natemu', 4) == []
+    assert any('sys_vendor' in d for d in judge_guest(f, 'QEMU', 4))
+    assert any('nproc' in d for d in judge_guest(f, 'natemu', 2))
+    assert any('lacks' in d for d in judge_guest(dict(f, tables='FACP,DSDT,'), 'natemu', 4))
+    assert any('vda' in d for d in judge_guest(dict(f, disk='missing'), 'natemu', 4))
+    assert any('ACPI' in d for d in judge_guest(dict(f, acpi='0'), 'natemu', 4))
+    assert any('root file system' in d for d in judge_guest(dict(f, root='/dev/sda1'), 'natemu', 4))
+    assert any('root file system' in d for d in judge_guest({k: v for k, v in f.items() if k != 'root'}, 'natemu', 4))
+    assert judge_guest({}, 'natemu', 4)
+    assert judge_guest(f, 'natemu', 4, FADT_GAS['natemu']) == []
     for wrong in (',0,0,0,', ',2,2,2,', ''):        # the FADT before December 2, one size wrong, a table with no X_ registers
-        assert any('FADT access sizes' in d for d in fw.judge_guest(dict(f, gas=wrong), 'natemu', 4, fw.FADT_GAS['natemu']))
+        assert any('FADT access sizes' in d for d in judge_guest(dict(f, gas=wrong), 'natemu', 4, FADT_GAS['natemu']))
     f_sata = dict(f, root='/dev/sda1')
-    assert fw.judge_guest(f_sata, 'natemu', 4, expect_dev='sda') == []
-    assert any('sda' in d for d in fw.judge_guest(dict(f_sata, disk='missing'), 'natemu', 4, expect_dev='sda'))
-    assert any('root file system' in d for d in fw.judge_guest(dict(f_sata, root='/dev/vda1'), 'natemu', 4, expect_dev='sda'))
+    assert judge_guest(f_sata, 'natemu', 4, expect_dev='sda') == []
+    assert any('sda' in d for d in judge_guest(dict(f_sata, disk='missing'), 'natemu', 4, expect_dev='sda'))
+    assert any('root file system' in d for d in judge_guest(dict(f_sata, root='/dev/vda1'), 'natemu', 4, expect_dev='sda'))
 
 
 REBOOT = ('[    0.000000] Linux version 6.12 (a)\nlogin: \n[    0.000000] Linux version 6.12 (a)\nlogin: \n')
@@ -83,21 +85,21 @@ CHECKS = GOOD.replace('debian login: ', 'FWCHK vendor=natemu\r\nFWCHK-END-42\r\n
 
 
 def test_the_checks_mode_needs_the_result_line_after_the_kernel_not_a_login():
-    text = fw.plain(CHECKS.encode())
+    text = plain(CHECKS.encode())
     assert fw.judge('cloud', text, mode='checks') == []
     assert any('login' in d for d in fw.judge('cloud', text))                       # the login mode still wants its prompt
     assert any('result line' in d for d in fw.judge('cloud', text.replace('FWCHK-END-42', 'x'), mode='checks'))
     assert any('result line' in d for d in fw.judge('cloud', 'FWCHK-END-42\n' + text.replace('FWCHK-END-42', ''), mode='checks'))
-    assert any('result line' in d for d in fw.judge('cloud', fw.plain(GOOD.encode()), mode='checks'))   # a login prompt is not one
+    assert any('result line' in d for d in fw.judge('cloud', plain(GOOD.encode()), mode='checks'))   # a login prompt is not one
     panic = text.replace('FWCHK vendor', '[ 0.03] Kernel panic - not syncing: IO-APIC + timer doesn\'t work!\nFWCHK vendor')
     assert any('panicked' in d and 'IO-APIC' in d for d in fw.judge('cloud', panic, mode='checks'))
-    assert any('panicked' in d for d in fw.judge('cloud', fw.plain(GOOD.encode()).replace('login', 'Kernel panic - not syncing: x\nlogin')))
+    assert any('panicked' in d for d in fw.judge('cloud', plain(GOOD.encode()).replace('login', 'Kernel panic - not syncing: x\nlogin')))
 
 
 def test_the_seeded_unit_runs_the_same_checks_and_powers_off():
     script, unit, target = (fw.CHECK_FILES[k] for k in ('/etc/natemu-fwcheck.sh', f'/etc/systemd/system/{fw.CHECK_UNIT}',
                                                          '/etc/systemd/system/default.target'))
-    assert fw.GUEST_SCRIPT in script and '/dev/ttyS0' in script
+    assert GUEST_SCRIPT in script and '/dev/ttyS0' in script
     assert 'DefaultDependencies=no' in unit and 'SuccessAction=poweroff-force' in unit and 'FailureAction=poweroff-force' in unit
     assert f'Requires={fw.CHECK_UNIT}' in target
     assert fw.CHECK_FILES['/boot/grub/custom.cfg'] == 'set timeout=0\n'
@@ -131,7 +133,7 @@ def test_the_vars_entry_is_the_esps_partition_and_the_loader(tmp_path):
 
 def test_the_vars_judge():
     """--vars: each boot's FWVAR fields against the plan, `!X` as anything but X; natemu's end and one save per stop."""
-    text = fw.plain(b'[  1.0] x\r\nFWVAR var=absent bootcurrent=0100 bootnext=absent boot0042=absent then=reboot now=step-1\r\n'
+    text = plain(b'[  1.0] x\r\nFWVAR var=absent bootcurrent=0100 bootnext=absent boot0042=absent then=reboot now=step-1\r\n'
                     b'FWVAR var=step-1 bootcurrent=4200 bootnext=absent boot0042=as-written then=poweroff now=step-2\r\n')
     got = fw.vars_fields(text)
     assert got[1]['bootcurrent'] == '4200' and got[0]['now'] == 'step-1'

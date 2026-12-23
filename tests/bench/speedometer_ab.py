@@ -4,7 +4,7 @@
     tests/bench/speedometer_ab.py --base RUN [RUN ...] --change RUN [RUN ...]
         [--case CASE] [--iterations all|skip-first|first] [--flag-spread PCT] [--boot-resamples N] [--json OUT]
 
-Each RUN is a framework run folder (`.natemu/runs/<id>`: its one `bench/<machine>/<case>/`, or the case named by --case) or a
+Each RUN is a framework run folder (`.natemu/runs/<id>`: its one `bench/<machine>/<case>/`, files in it or in its one group's folder, or the case named by --case) or a
 case folder itself, of a Firefox case (`speedometer-*`, run_speedometer.py) or a Chromium one (`desktop-kde-browser*`,
 run_desktop.py). Both sides must be one browser and one machine (AGENTS.md, "Benchmark numbers": exit 2 otherwise). Any
 number of runs a side; every boot of every run counts (a warm case's untimed fill boot never does), each with its
@@ -30,6 +30,8 @@ import random
 import re
 from pathlib import Path
 
+import speedometer_output  # noqa: E402
+
 # Two-sided 95% critical values of Student's t by degrees of freedom (1..30, then a few larger ones, then the normal).
 T95 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228, 11: 2.201,
        12: 2.179, 13: 2.160, 14: 2.145, 15: 2.131, 16: 2.120, 17: 2.110, 18: 2.101, 19: 2.093, 20: 2.086, 21: 2.080,
@@ -49,17 +51,6 @@ def t95(df: int) -> float:
 
 
 # ---- reading the runs ------------------------------------------------------------------------------------------
-
-def parse_json_line(text: str, tag: str):
-    """The JSON object of the last console line `SP <tag> {...}` in `text` (None when there is none or it is unreadable).
-    The console may end lines with CR, carry stray bytes before the tag, and be cut off: the object is decoded from its
-    first brace, so what follows it is ignored."""
-    found = None
-    for m in re.finditer(rf'SP {re.escape(tag)} (\{{)', text):
-        try: d, _ = json.JSONDecoder().raw_decode(text, m.start(1))
-        except ValueError: continue
-        if isinstance(d, dict): found = d
-    return found
 
 
 def boot_from_done(done: dict | None) -> dict | None:
@@ -81,12 +72,21 @@ def boot_from_record(r: dict) -> dict | None:
     return {'suites': suites, 'scores': [float(x) for x in sp.get('per_iteration') or []], 'ua': sp.get('ua')} if suites else None
 
 
+def place(d: Path) -> tuple:
+    """(machine, case) of a folder `bench/<machine>/<case>[/<group>]`; (None, its name) of any other."""
+    for c in (d, d.parent):
+        if c.parent.parent.name == 'bench': return c.parent.name, c.name
+    return None, d.name
+
+
 def case_dirs(run: Path, case: str | None) -> list[Path]:
     run = Path(run)
-    if (run / 'bench.jsonl').exists() or list(run.glob('boot-*.serial')): return [run]
-    found = sorted(d for d in run.glob('bench/*/*') if d.is_dir() and (list(d.glob('boot-*.serial')) or (d / 'bench.jsonl').exists()))
-    if case: found = [d for d in found if d.name == case]
-    names = sorted({d.name for d in found})
+    has = lambda d: d.is_dir() and ((d / 'bench.jsonl').exists() or bool(list(d.glob('boot-*.serial'))))
+    if has(run): return [run]
+    if groups := sorted(d for d in run.glob('*') if has(d)): return groups[:1]
+    found = sorted(d for pattern in ('bench/*/*', 'bench/*/*/*') for d in run.glob(pattern) if has(d))
+    if case: found = [d for d in found if place(d)[1] == case]
+    names = sorted({place(d)[1] for d in found})
     if not found: raise Refused(f'{run}: no Speedometer case folder (bench/<machine>/<case>/ with boot-N.serial)')
     if len(names) > 1: raise Refused(f'{run}: several cases ({", ".join(names)}): pick one with --case')
     return found
@@ -97,7 +97,7 @@ def load_run(run: Path, case: str | None = None) -> dict:
     boots, skipped = [], []
     ds = case_dirs(run, case)
     d = ds[0]
-    machine = d.parent.name if d.parent.parent.name == 'bench' else None
+    machine, name = place(d.resolve())
     recs = {}
     if (d / 'bench.jsonl').exists():
         for line in (d / 'bench.jsonl').read_text(errors='replace').splitlines():
@@ -116,12 +116,12 @@ def load_run(run: Path, case: str | None = None) -> dict:
         if r.get('problems'): skipped.append(f'boot {i}: {"; ".join(r["problems"])[:80]}'); continue
         b = boot_from_record(r) if r else None
         if (b is None or not b['suites']) and i in serials:
-            b = boot_from_done(parse_json_line(serials[i].read_text(errors='replace'), '/done'))
+            b = boot_from_done(speedometer_output.parse_json_line(serials[i].read_text(errors='replace'), '/done'))
         if b is None: skipped.append(f'boot {i}: no per-suite values'); continue
         b['boot'] = i
         boots.append(b)
     if not boots: raise Refused(f'{run}: no boot with per-suite values ({"; ".join(skipped)})')
-    return {'path': str(run), 'case': d.name, 'machine': machine, 'boots': boots, 'skipped': skipped}
+    return {'path': str(run), 'case': name, 'machine': machine, 'boots': boots, 'skipped': skipped}
 
 
 def browser(b: dict) -> str | None:

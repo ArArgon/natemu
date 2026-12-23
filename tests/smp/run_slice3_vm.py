@@ -1,35 +1,17 @@
 #!/usr/bin/env python3
 """N vCPUs on the general execution path (slice 3, S3a): several programs at once in one VM, one per vCPU.
 
-    tests/smp/run_slice3_vm.py --fexc FEXC --out DIR corpora [--cpus 2 3 4] [--max-block N]
-        [--parallel P] [--seed S] [--flow PROGRAMS.json EXPECTED.json] [--no-faults]
-    tests/smp/run_slice3_vm.py --fexc FEXC --out DIR smp [--cpus 2 3 4] [--programs a,b] [--reps R]
-        [--parallel P] [--max-block N] [--qemu]
-    tests/smp/run_slice3_vm.py --fexc FEXC --out DIR litmus [--cpus 2 3 4] [--families sb,mp]
-        [--variants aligned,unaligned,split] [--k K] [--runs R] [--parallel P] [--control drop-fence]
-    tests/smp/run_slice3_vm.py --fexc FEXC --out DIR limits
-    tests/smp/run_slice3_vm.py --fexc FEXC --out DIR kicks [--cpus 1 2 4] [--kicks M] [--iterations I]
-        [--parallel P] [--reps R]
-    tests/smp/run_slice3_vm.py --fexc FEXC --out DIR system [--programs SUBSTR,...]
-    tests/smp/run_slice3_vm.py --fexc FEXC --out DIR compat [--programs SUBSTR,...]
-    tests/smp/run_slice3_vm.py --fexc FEXC --out DIR coherence [--programs SUBSTR,...] [--reps R]
-        [--parallel P]
-    tests/smp/run_slice3_vm.py --fexc FEXC --out DIR sharedpt [--programs SUBSTR,...] [--reps R]
-        [--cpus 2 4] [--parallel P]
-    tests/smp/run_slice3_vm.py --fexc FEXC --out DIR privilege
-    tests/smp/run_slice3_vm.py --fexc FEXC --out DIR contain [--cpus-contain 1 2 3 4] [--watchdog-ms MS] [--compile-deadline-ms MS]
-        [--spin-iterations I] [--no-progress] [--reps R] [--kill-reps R]
+The driver is `Slice3`: a case names its `mode` (below) and its parameters in family.toml; an option `--x-y` below is the
+parameter `x_y`. Every program, cell or forged run is a check of its own, in a group of its own unless a check compares runs.
 
-`corpora`: the single-vCPU corpora — the slice-1 fixtures, the control-flow corpus (default: the S2d run's
-programs and QEMU results under NATEMU_RAW_ROOT/s2d/corpus) and the slice-1 fault cases (QEMU prefix references, as
+`corpora`: the single-vCPU corpora — the slice-1 fixtures, the control-flow corpus (the input root's s2d/corpus, the
+programs of tests/programs suite `flow`) and the slice-1 fault cases (QEMU prefix references, as
 tests/faults/run_slice1_faults.py, its paging cells included except those with a 2 MiB page: guest RAM holds one 2 MiB
 frame per run) — are shuffled (seed) and grouped N at a time; each group runs as one multi-vCPU
 description (driver `cpu` sections), every program in its own address space (own tables, disjoint guest-physical
 pages) and the same linear addresses, all vCPUs concurrently. Each vCPU's final state is judged by its corpus's own
 evaluator against its own single-program reference. Also per vCPU: EnTSO read back, the FEX frame intact, and, when
 the cache neither flushed (beyond the driver's initial one) nor invalidated, host requests = distinct block RIPs.
-`--parallel P` runs P groups (processes, each a VM) at once: with P * N above the core count the vCPU threads are
-oversubscribed and migrate between cores.
 
 `smp`: the deterministic programs of tools/bench/smp (natemu-smp-v1: the bytes QEMU system mode ran) at N vCPUs over one
 shared address space, judged against tools/bench/smp/model_smp.py with smp.compare, and with `--qemu` also against a
@@ -51,11 +33,14 @@ against sb-mfence's allowed set: it must show the forbidden SB outcome (the harn
 drop-lock` (I3) likewise runs sb-xadd and the xadd counter chain (or `--families`) with their LOCK prefixes removed (plain
 read-modify-writes); its run diffs and
 trial counts are judged as in a normal run; aligned and unaligned only (`--variants` with a split variant is refused: a split
-store completes in the resident with `dsb ish`, so SB cannot relax there).
+store completes in the resident with `dsb ish`, so SB cannot relax there), and the SB shapes at 2 vCPUs only: all N loads
+must overtake their stores in one iteration, which plain `sb` showed 35-95 times in 5,000 iterations at N = 2, 0-2 times
+at N = 3 and never at N = 4 (12 recorded runs of case `litmus`). The xadd chain is the control at N = 3 and 4: any two
+CPUs' unlocked additions that overlap lose one. The gate's cases `litmus-drop-fence` and `litmus-drop-lock`.
 
 `kicks` (S3b, E1b, precise stop): (1) a hot linked loop (no exit once linked) on each of N vCPUs (own registers, shared
 code page), every vCPU kicked M times (default 10,000) by its own host kicker thread (its GIC SPI doorbell), R runs of
-it, P at once (P * N above the core count: oversubscribed); (1b) adversarial: the same at N vCPUs with kicks at random
+it; (1b) adversarial: the same at N vCPUs with kicks at random
 times (0..`--jitter-us` after each stop) into `adversarial_program` (computed jumps through the dispatcher and L1 every
 round, a division `svc` resumed mid-block, self-modifying stores single-stepped, peers rung by SGI), (1c, I2) the same
 kicks into `rep_program` (long REP STOSQ/MOVSQ both directions, REPE CMPSB, REPNE SCASB: stops between elements at the
@@ -137,245 +122,133 @@ translates their page (`finish`, `finish-late`), as `coherence` (expected states
 
 `privilege` (U1, x86 privilege in shadows: one shadow space per CPL class): see cmd_privilege.
 
-`--launch FILE` is the case's launch (tests/smp/family.toml `{launch}`): natemu-host reads its settings from it, and a
-mode's run-time settings go on top as `--set`. Writes DIR/<mode>.json; exit status 1 on any failure."""
+natemu-host reads the case's launch (family.toml); a mode's run-time settings go on top as `--set`."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import testkit.results as tkr  # noqa: E402
-import argparse, collections, concurrent.futures as cf, json, os, pathlib, random, re, subprocess, sys
+import collections, functools, json, pathlib, random, re, sys, types
+from dataclasses import dataclass, field
 from raw_root import RAW_ROOT
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools' / 'reference'))
 sys.path.insert(0, str(ROOT / 'tools' / 'bench' / 'smp'))
-import ref, run_slice1_vm as vm, run_slice1_faults as faults, smp, model_smp, programs  # noqa: E402
+import ref, run_slice1_faults as faults, smp, model_smp, programs, kick_programs, natemu_smp, program_judge, vcpu_checks  # noqa: E402
 import qemucache, answers  # noqa: E402
 from testkit import program_harness  # noqa: E402
+from testkit.driver import Check, Driver, Group, Run  # noqa: E402
+import fault_cases  # noqa: E402
+import fault_judge  # noqa: E402
 qemucache.install(smp)      # reference runs of an unchanged image are served from disk (tests/lib/qemucache.py); k1 and pic import this too
 
 
-def driver(host, runtime, fexc, text, work, extra=(), timeout=None, shape=True, launch=None, sets=()):
-    """Runs one description; (returncode, stdout JSON or None, stderr). A run still going after `timeout` seconds is
-    killed: returncode 'timeout'. `launch`: the case's launch file (`--launch {launch}`), `sets` (`testkit.launch.sets`)
-    over it. `shape` False: without `--code-shape` (so without the reuse check), as production runs."""
-    work.mkdir(parents=True, exist_ok=True)
-    (work / 'program.txt').write_text(text)
-    run = program_harness.execute(program_harness.command(host, runtime, fexc, work / 'program.txt', work, launch, sets,
-                                                          [*vm.frame_alias_args(), *(CODE_SHAPE if shape else []), *extra]), timeout)
-    return run.returncode, run.report, run.stderr[-1800:] if run.returncode == 'timeout' else run.stderr[-2000:]
+def one(a, report, failures):
+    """The group's one check: the runs in `report` with their flat failure list. Nothing when nothing ran (a missing check)."""
+    ran = any(report.values()) if isinstance(report, dict) else report
+    return [(a.name, failures)] if ran or failures else []
 
 
-def write_results(out, entries):
-    """The per-case report the test framework reads (`results.json` in the output folder): entries (name, diffs) in order;
-    an empty diffs list is a match. Written beside the mode's own file; the mode's checks and exit status are unchanged."""
-    cases = {}
-    for name, diffs in entries: cases.setdefault(name, []).extend(diffs)
-    tkr.from_entries([{'name': n, 'outcome': 'fail' if d else 'match', 'diffs': [str(x) for x in d]}
-                                                              for n, d in cases.items()]).write(out / 'results.json')
+def program_run(a, text, label, extra=(), timeout=None, shape=True):
+    """One description as the framework runs it. `shape` as in driver(); a case with `shape` False has it nowhere."""
+    alias = ['--guest-state-alias', a.guest_state_alias] if a.guest_state_alias else []
+    return Run(label, text, (*alias, *(program_harness.CODE_SHAPE if shape and a.shape else []), *extra), deadline=timeout)
 
 
-def write_failure_results(out, names, failures):
-    """write_results for a mode that reports a flat failure list: every failure reads "CASE: difference" (CASE may end in
-    " (max-block 1)", folded into the case); `names`, the cases that ran in order, are a match unless they have failures.
-    A failure whose case is not in `names` makes its own case (the mode's checks and exit status are unchanged)."""
-    entries = [(n, []) for n in names]
-    for f in failures:
-        key = re.sub(r' \(max-block 1\)$', '', f.split(': ', 1)[0]) if ': ' in f else 'run'
-        entries.append((key, [f.split(': ', 1)[-1]]))
-    write_results(out, entries)
+def ended(r):
+    """(exit status or 'timeout', the report or None, the end of stderr) of a run, as driver() gives them."""
+    return r.status, r.report, r.stderr[-1800:] if r.status == 'timeout' else r.stderr[-2000:]
 
 
-def report_names(report):
-    """The case names of a mode's report (a list of entries, or lists of entries by group): their `name` or `label`, with
-    `rep` and `max_block` where they tell runs of one program apart."""
-    names = []
-    for e in (x for v in (report.values() if isinstance(report, dict) else [report]) for x in v):
-        n = e.get('label') or e.get('name')
-        if n: names.append(n + (f" rep{e['rep']}" if 'rep' in e else ''))
-    return names
+def run_one(a, text, label, extra=(), timeout=None, shape=True):
+    return ended(a.ctx.program(program_run(a, text, label, extra, timeout, shape)))
 
 
-def kick_checks(out, kicks=None):
-    """Doorbell accounting of one vCPU's output (`kicks`: every kick must have been issued)."""
-    k, problems = out.get('kicks'), []
-    if k is None: return ['no kick report']
-    spi = k['irqs'] - k['irq_sgis']
-    # Every host kick is acknowledged once or still pending at the end (none lost or doubled).
-    if spi + k['pending'] != k['issued']: problems.append(f"host doorbells {spi} + pending {k['pending']} != issued {k['issued']}")
-    # Every doorbell stopped the vCPU once, or merged into the stop it wanted already.
-    # Variant C hot-page promotion's bounded fallback stop (`Ring::Promote`) also takes the doorbell path
-    # without being counted in `k['irqs']`.
-    fallback = ((out.get('stats') or {}).get('k1') or {}).get('promotion', {}).get('fallback_stops', 0)
-    if not (k['irqs'] <= k['stops'] + k['merged'] <= k['irqs'] + fallback):
-        problems.append(f"stops {k['stops']} + merged {k['merged']} != doorbells {k['irqs']} (fallback_stops={fallback})")
-    places = k['stops_entry'] + k['stops_dispatch'] + k['stops_l1'] + k['stops_exit'] + k['stops_resident']
-    if places != k['stops']: problems.append(f"stops by place {places} != stops {k['stops']}")
-    if out['stats']['stops'] != k['stops']: problems.append(f"resident stops {out['stats']['stops']} != {k['stops']}")
-    # A merge is a failure only when the host kicker is the vCPU's only kick source (`kicks` given): it waits for each
-    # stop before the next kick, while a peer's resident kick may legitimately land on a stop already wanted.
-    if kicks is not None and k['merged']: problems.append(f"{k['merged']} doorbells merged")
-    if kicks is not None and k['issued'] != kicks: problems.append(f"{k['issued']} of {kicks} kicks issued before the end")
-    return problems
+_slice1 = []
 
 
-def places(ks):
-    """Stops by place, summed over kick reports."""
-    return {p: sum(k[f'stops_{p}'] for k in ks) for p in ('entry', 'dispatch', 'l1', 'exit', 'resident')}
+def slice1_corpus(a):
+    """The first-slice programs and QEMU's results by name, read once per process. The corpus is generated, not committed
+    (the input corpus-slice1), and QEMU's results come from ref.run_programs (NATEMU_ANSWERS seed records them, locked
+    returns them from the lock without starting QEMU)."""
+    if not _slice1:
+        programs = json.loads((a.ctx.need('corpus-slice1') / 'programs.json').read_text())['programs']
+        results, _ = ref.run_programs(programs, a.out / 'ref-slice1', fault_cases.ref_qemu())
+        _slice1.extend((programs, {p['name']: r for p, r in zip(programs, results)}))
+    return tuple(_slice1)
 
 
-def per_vcpu_checks(out, extra_contexts=0):
-    """Checks every vCPU's output must pass whatever it ran."""
-    problems = []
-    if not out.get('tso'): problems.append('EnTSO not read back')
-    if not out.get('frame_intact'): problems.append('FEX frame changed')
-    st = out['stats']
-    # (K1: a RIP whose linear page maps other bytes now, `remapped`, is translated again from those.)
-    if st['flushes'] == 1 and st['invalidations'] == 0 and st['steps'] == 0:
-        if st.get('distinct_mappings') is not None:
-            k1 = st.get('k1', {})
-            ordinary = st.get('ordinary_requests')
-            # Post-turnover Variant C region compiles (or declined single-block fallbacks) legitimately re-translate
-            # an existing (rip, context, frames) mapping once without an SMC invalidation.
-            promo = st.get('region_compiles', 0) + st.get('region_declined', 0)
-            if ordinary is not None:
-                checks = k1.get('reuse', {}).get('checks', 0)
-                if not (st['distinct_mappings'] <= ordinary <= st['distinct_mappings'] + promo) or st['requests'] > st['distinct_mappings'] + promo:
-                    problems.append(f"ordinary host requests {ordinary} != {st['distinct_mappings']} distinct (rip, context, frames) mappings")
-                if st['host_requests'] < ordinary or st['host_requests'] > ordinary + checks:
-                    problems.append(f"total host requests {st['host_requests']} outside [{ordinary}, {ordinary + checks}]")
-            else:
-                checks = k1.get('reuse', {}).get('checks', 0) if k1.get('global_flushes', 0) else 0
-                if not (st['distinct_mappings'] <= st['host_requests'] <= st['distinct_mappings'] + checks + promo) or st['requests'] > st['distinct_mappings'] + promo:
-                    problems.append(f"host requests {st['host_requests']} != {st['distinct_mappings']} distinct (rip, context, frames) mappings")
-        elif not st.get('k1', {}).get('remapped') and st['host_requests'] != st['distinct'] + extra_contexts:
-            problems.append(f"host requests {st['host_requests']} != {st['distinct']} distinct RIPs + {extra_contexts} additional code contexts")
-    return problems
-
-
-def slice1_corpus(out):
-    """The first-slice programs and QEMU's results by name. The corpus is generated, not committed (fixtures/slice1/.gitignore;
-    the seeded generator makes the same bytes as the committed seed's output; inputs only), and QEMU's results come from
-    ref.run_programs (NATEMU_ANSWERS seed records them, locked returns them from the lock without starting QEMU)."""
-    corpus = out / 'slice1-programs.json'
-    if not corpus.exists():
-        out.mkdir(parents=True, exist_ok=True)
-        subprocess.run([sys.executable, str(ROOT / 'tools/reference/gen_slice1.py'), '-o', str(corpus)], check=True, capture_output=True)
-    programs = json.loads(corpus.read_text())['programs']
-    results, _ = ref.run_programs(programs, out / 'ref-slice1', faults.ref_qemu())
+def flow_corpus(out):
+    """The control-flow programs (tools/reference/gen_slice2.py, from the input root) and QEMU's results by name, as
+    slice1_corpus. A root without them is an error: nothing else would say that this coverage is gone."""
+    programs = json.loads((RAW_ROOT / 's2d/corpus/programs.json').read_text())['programs']
+    results, _ = ref.run_programs(programs, out / 'ref-flow', fault_cases.ref_qemu())
     return programs, {p['name']: r for p, r in zip(programs, results)}
 
 
 def corpus_items(a):
-    """[(name, single description, evaluate(out) -> (outcome, diffs))]."""
+    """[(name, single description, what evaluate_item() needs)]."""
     items = []
-    fixtures, expected = slice1_corpus(a.out)
+    fixtures, expected = slice1_corpus(a)
     for p in fixtures:
-        items.append(('fixture/' + p['name'], vm.description(p), lambda out, p=p: vm.evaluate(p, expected[p['name']], out)))
-    if a.flow:
-        programs = json.loads(a.flow[0].read_text())['programs']
-        results = {r['name']: r for r in json.loads(a.flow[1].read_text())['results']}
-        for p in programs:
-            items.append(('flow/' + p['name'], vm.description(p), lambda out, p=p: vm.evaluate(p, results[p['name']], out)))
+        items.append(('fixture/' + p['name'], program_judge.description(p), (p, expected[p['name']])))
+    flow, answers_of = flow_corpus(a.out)
+    for p in flow:
+        items.append(('flow/' + p['name'], program_judge.description(p), (p, answers_of[p['name']])))
     if not a.no_faults:
-        for case in faults.expectations(fixtures, faults.probes(), a.out / 'ref'):
+        for case in fault_cases.expectations(fixtures, fault_cases.probes(), a.out / 'ref'):
             if case[2].get('large'): continue       # guest RAM holds one 2 MiB frame per run, not one per vCPU
-            def judge(out, case=case):
-                e = faults.evaluate(case, out)
-                return e['outcome'], e['diffs']
-            items.append((f'fault/{case[0]}', faults.case_description(case), judge))
+            items.append((f'fault/{case[0]}', fault_judge.case_description(case), (case,)))
     return items
 
 
-def run_groups(a, host, runtime, groups, judge_group):
-    """Runs every (label, text, extra) group (work directory: label), `a.parallel` at a time; judge_group(index, rc,
-    out, err) -> entries."""
+def evaluate_item(data, out):
+    """(outcome, diffs) of one corpus item's run by its corpus's own evaluator."""
+    if len(data) == 2: return program_judge.evaluate(*data, out)
+    e = fault_judge.evaluate(*data, out)
+    return e['outcome'], e['diffs']
+
+
+def run_groups(a, groups, judge_group):
+    """Runs every (label, text, extra) group; judge_group(index, rc, out, err) -> entries."""
+    results = a.ctx.programs([program_run(a, text, label, extra) for label, text, extra in groups])
     entries = []
-    with cf.ThreadPoolExecutor(a.parallel) as pool:
-        futures = [
-            pool.submit(
-                driver, host, runtime, a.fexc, text, a.out / 'work' / label, extra,
-                launch=a.launch,
-            )
-            for i, (label, text, extra) in enumerate(groups)
-        ]
-        for i, f in enumerate(futures):
-            rc, out, err = f.result()
-            entries += judge_group(i, rc, out, err)
+    for i, (label, _, _) in enumerate(groups): entries += judge_group(i, *ended(results[label]))
     return entries
 
 
-def cmd_corpora(a, host, runtime):
+def corpora_groups(a):
+    """One group per VM: N programs, each its own check. A program that fills the last VM's vCPUs from the start of the list a
+    second time is a check of its own, ` (again)`."""
     items = corpus_items(a)
-    print(f'{len(items)} programs', flush=True)
-    results, failed = [], 0
     for n in a.cpus:
         order = items[:]
         random.Random(a.seed + n).shuffle(order)
+        again = len(order)
         order += order[:(-len(order)) % n]          # the last group is filled from the start
-        groups = [order[i:i + n] for i in range(0, len(order), n)]
         limit = [a.max_block] if a.max_block else []
         if a.kicks: limit += [x for v in range(n) for x in ('--kick-vcpu', v)] + ['--kicks', a.kicks]
-        texts = [(f'n{n}g{i}', ''.join('cpu\n' + text for _, text, _ in g), limit) for i, g in enumerate(groups)]
-
-        def judge(i, rc, out, err, groups=groups, n=n):
-            entries = []
-            for v, (name, _, evaluate) in enumerate(groups[i]):
-                e = {'n': n, 'group': i, 'vcpu': v, 'name': name}
-                if rc or len(out['cpus']) != n:
-                    e.update(outcome='fail', diffs=[f'driver exit {rc}: {err.strip()[-300:]}'])
-                else:
-                    cpu = out['cpus'][v]
-                    outcome, diffs = evaluate(cpu)
-                    diffs = list(diffs) + per_vcpu_checks(cpu) + (kick_checks(cpu) if a.kicks else [])
-                    if outcome == 'match' and diffs: outcome = 'fail'
-                    e.update(outcome=outcome, diffs=diffs, stop=cpu['stop'], stats=cpu['stats'], kicks=cpu.get('kicks'))
-                entries.append(e)
-            return entries
-        entries = run_groups(a, host, runtime, texts, judge)
-        counts = collections.Counter(e['outcome'] for e in entries)
-        for e in entries:
-            if e['outcome'] == 'fail': print(f"N={n} g{e['group']} vcpu{e['vcpu']} {e['name']}: {'; '.join(e['diffs'])[:300]}", flush=True)
-        print(f'N={n}: {len(groups)} runs, {dict(counts)}', flush=True)
-        if a.kicks:
-            ks = [e['kicks'] for e in entries if e.get('kicks')]
-            print(f"N={n} kicks: issued {sum(k['issued'] for k in ks)}, in host {sum(k['in_host'] for k in ks)}, "
-                  f"stops {sum(k['stops'] for k in ks)} {places(ks)}, pending at end {sum(k['pending'] for k in ks)}", flush=True)
-        failed += counts['fail']
-        results += entries
-    (a.out / 'corpora.json').write_text(json.dumps({'results': results}, indent=1, default=str) + '\n')
-    # per-case report: one case per program and vCPU count (an unsupported program, a declared limit, is not a failure)
-    tkr.from_entries([
-        {'name': f"N={e['n']} {e['name']}", 'outcome': e['outcome'], 'diffs': [str(x) for x in e['diffs']]} for e in results]).write(a.out / 'results.json')
-    return failed
+        for i in range(0, len(order), n):
+            g, label = order[i:i + n], f'n{n}g{i // n}'
+            names = tuple(f'N={n} {name}' + (' (again)' if i + v >= again else '') for v, (name, _, _) in enumerate(g))
+            yield Group(label, names, (program_run(a, ''.join('cpu\n' + text for _, text, _ in g), label, limit),), [data for _, _, data in g])
 
 
-def smp_description(prog):
-    """natemu-smp-v1 -> driver description: the bodies and memory form the shared space, one `cpu` section per CPU. A
-    `system` program's space is identity-mapped (its bodies build page tables from physical addresses)."""
-    lines = ['identity'] if prog.get('system') else []
-    if prog.get('firmware'):
-        lines.append('firmware ' + prog['firmware'])
-    lines += [f"body {smp.num(b['addr']):#x} {b['code']}" for b in prog['bodies']]
-    lines += [f"memory {smp.num(r['addr']):#x} {smp.region_bytes(r).hex()}" for r in prog['memory']]
-    for c in prog['cpus']:
-        lines += ['cpu', f"rip {smp.num(c['rip']):#x}", f"rflags {smp.num(c['rflags']):#x}", f"cpl {c.get('cpl', 3)}",
-                  'gpr ' + ' '.join(f'{smp.num(v):#x}' for v in c['gpr'])] + (['sse 1'] if prog.get('sse') else [])
-        # (natemu only: the one-byte `nop` at ADDR runs as a CPL change to CPL, `ProgramHook`'s `switches`)
-        lines += [f'switch {smp.num(at):#x} {cpl}' for at, cpl in c.get('switches', [])]
-        lines += [f"{'qpost' if c.get('quiet') else 'post'} {smp.num(at):#x} {vec}" for at, vec in c.get('posts', [])]
-    return '\n'.join(lines) + '\n'
+def judge_corpora(a, group, rc, out, err):
+    n = len(group.checks)
+    for v, name in enumerate(group.checks):
+        if rc or len(out['cpus']) != n:
+            yield Check(name, 'fail', [f'driver exit {rc}: {err.strip()[-300:]}'])
+        else:
+            cpu = out['cpus'][v]
+            outcome, diffs = evaluate_item(group.data[v], cpu)
+            diffs = list(diffs) + vcpu_checks.per_vcpu_checks(cpu) + (vcpu_checks.kick_checks(cpu) if a.kicks else [])
+            if outcome == 'match' and diffs: outcome = 'fail'
+            yield Check(name, outcome, diffs)
 
 
-def body_end(prog, rip):
-    return next(smp.num(b['addr']) + len(b['code']) // 2 for b in prog['bodies']
-                if smp.num(b['addr']) <= rip < smp.num(b['addr']) + len(b['code']) // 2)
-
-
-def cmd_smp(a, host, runtime):
-    programs = [p for p in json.loads((ROOT / 'tools/bench/smp/programs.json').read_text())
-                if p['ncpu'] in a.cpus and (not a.programs or p['name'].split('@')[0] in a.programs)]
-    groups = [(f"{p['name']}-{r}", smp_description(p), [a.max_block] if a.max_block else []) for p in programs for r in range(a.reps)]
+def cmd_smp(a):
+    programs = a.data
+    groups = [(f"{p['name']}-{r}", natemu_smp.smp_description(p), [a.max_block] if a.max_block else []) for p in programs for r in range(a.reps)]
     order = [p for p in programs for _ in range(a.reps)]
-    qemu = {p['name']: qemu_reference(p, a.out / 'qemu' / p['name']) for p in programs} if a.qemu else {}
+    qemu = {p['name']: smp.qemu_reference(p, a.out / 'qemu' / p['name']) for p in programs} if a.qemu else {}
 
     def judge(i, rc, out, err):
         prog = order[i]
@@ -385,10 +258,10 @@ def cmd_smp(a, host, runtime):
         cpus = out['cpus']
         diffs = []
         for v, (c, cpu) in enumerate(zip(prog['cpus'], cpus)):
-            end = body_end(prog, smp.num(c['rip']))
+            end = natemu_smp.body_end(prog, smp.num(c['rip']))
             if cpu['stop'] != 'reached' or smp.num(cpu['rip']) != end:
                 diffs.append(f"cpu{v} stopped {cpu['stop']} {cpu['reason']} at {cpu['rip']} (end {end:#x})")
-            diffs += [f'cpu{v} ' + d for d in per_vcpu_checks(cpu)]
+            diffs += [f'cpu{v} ' + d for d in vcpu_checks.per_vcpu_checks(cpu)]
         captured = [r for r in prog['memory'] if r.get('capture', True)]
         memory = {smp.num(m['addr']): bytes.fromhex(m['data']) for m in cpus[0]['memory']}
         got = {'cpus': [{'gpr': [smp.num(x) for x in cpu['gpr']], 'rflags': smp.num(cpu['rflags'])} for cpu in cpus],
@@ -398,9 +271,7 @@ def cmd_smp(a, host, runtime):
         outcome = 'fail' if diffs else 'match'
         stats = [{k: cpu['stats'][k] for k in ('blocks', 'requests', 'links', 'retries', 'linked', 'link_points')} for cpu in cpus]
         return [{**e, 'outcome': outcome, 'diffs': diffs, 'stats': stats}]
-    entries = run_groups(
-        a, host, runtime, groups, judge,
-    )
+    entries = run_groups(a, groups, judge)
     # The lost race below needs the CPUs' NEG loops to overlap; a host that deschedules all but one for the loop's few ms
     # misses it (3 of about 2,400 neg-race runs to Nov 17, all beside other heavy host work). A run without it repeats neg-race@N, up to
     # four more runs, each judged as above, before the check counts it.
@@ -415,7 +286,7 @@ def cmd_smp(a, host, runtime):
         for retry in range(4):
             if raced(n): break
             order = [next(p for p in programs if p['name'] == f'neg-race@{n}')]
-            entries += run_groups(a, host, runtime, [(f'neg-race@{n}-retry{retry}', smp_description(order[0]),
+            entries += run_groups(a, [(f'neg-race@{n}-retry{retry}', natemu_smp.smp_description(order[0]),
                                                       [a.max_block] if a.max_block else [])], judge)
     by = collections.defaultdict(collections.Counter)
     for e in entries: by[e['name']][e['outcome']] += 1
@@ -424,48 +295,57 @@ def cmd_smp(a, host, runtime):
         if e['outcome'] != 'match': print(f"{e['name']} rep{e['rep']} {e['outcome']}: {'; '.join(e['diffs'])[:400]}")
     # I3: LOCK NEG's lost-race exit to its own RIP must have run: under the race some CPU linked an exit that no CPU of the
     # race-free loop ever takes (the same code; its other exits are taken in both).
-    lost, entries_lost = 0, []
+    entries_lost = []
     for n in a.cpus:
         race, free = linked(f'neg-race@{n}'), linked(f'neg-private@{n}')
         if race and free:
             print(f"neg-race@{n}: linked words per run {sorted(set(race))}, race-free {sorted(set(free))}", flush=True)
-            if max(race) <= max(free): lost += 1; print(f'neg-race@{n}: no CPU took the lost-race self-exit')
             if max(race) <= max(free): entries_lost.append((f'neg-race@{n}', ['no CPU took the lost-race self-exit']))
-    write_results(a.out, [(e['name'], e['diffs']) for e in entries] + entries_lost)
-    (a.out / 'smp.json').write_text(json.dumps({'results': entries}, indent=1) + '\n')
-    return sum(c['fail'] for c in by.values()) + lost
+    return [(e['name'], e['diffs']) for e in entries] + entries_lost
 
 
-def cmd_litmus(a, host, runtime):
-    from models import ordering_model as model
+def litmus_cells(a):
+    """The case's (family, vCPUs, variant)."""
     control = a.control in ('drop-fence', 'drop-lock')
     # drop-lock (I3): the LOCKed RMW families without their LOCK prefix (plain read-modify-writes: no barrier, not atomic).
     families = (a.families or ['sb-xadd', 'xadd']) if a.control == 'drop-lock' else ['sb-mfence'] if control else a.families or list(programs.FAMILIES)
     # The control refuses the split variants: a split store completes in the resident with `dsb ish`, so SB cannot relax there.
     if control and a.variants and any(v.startswith('split') for v in a.variants):
-        sys.exit(f'--control {a.control} cannot run split variants: a split store completes with dsb ish, so SB cannot relax there')
+        raise ValueError(f'--control {a.control} cannot run split variants: a split store completes with dsb ish, so SB cannot relax there')
     variants = a.variants or [v for v in programs.VARIANTS if not (control and v.startswith('split'))]
     cells = [(f, n, v) for f in families for n in a.cpus for v in variants
-             if programs.litmus_family(f, n) and not (f in ('xchg', 'xadd', 'cas', 'cas-read', 'cas8b-read') and v.startswith('split'))]   # (no plain location to split)
+             if programs.litmus_family(f, n) and not (f in ('xchg', 'xadd', 'cas', 'cas-read', 'cas8b-read') and v.startswith('split'))   # (no plain location to split)
+             and not (control and f.startswith('sb-') and n > 2)]       # (too rare to require, see the top of this file)
+    if not cells: raise ValueError('litmus: no cell selected')
+    return cells
+
+
+def litmus_label(a, f, n, v):
+    return f'{f}@{n} {v}' + ((' without LOCK' if a.control == 'drop-lock' else ' without MFENCE') if a.control else '')
+
+
+def cmd_litmus(a):
+    from models import ordering_model as model
+    control = a.control in ('drop-fence', 'drop-lock')
     failures, report = [], []
     cell_results = []
-    for f, n, v in cells:
+    for f, n, v in a.data:
         cell_start = len(failures)
         test = programs.litmus_family(f, n)
         prog = programs.family_program(test, v, a.k, fences=not control)
         allowed = model.enumerate_outcomes(test).outcomes
-        groups = [(f"{prog['name']}-{r}", smp_description(prog), []) for r in range(a.runs)]
+        groups = [(f"{prog['name']}-{r}", natemu_smp.smp_description(prog), []) for r in range(a.runs)]
 
         def judge(i, rc, out, err, prog=prog, test=test):
             if rc: return [{'diffs': [f'driver exit {rc}: {err.strip()[-300:]}']}]
             diffs = [f"cpu{v} stopped {c['stop']} {c['reason']} at {c['rip']}" for v, c in enumerate(out['cpus'])
-                     if c['stop'] != 'reached' or smp.num(c['rip']) != body_end(prog, smp.num(prog['cpus'][v]['rip']))]
-            diffs += [f'cpu{v} ' + d for v, c in enumerate(out['cpus']) for d in per_vcpu_checks(c)]
+                     if c['stop'] != 'reached' or smp.num(c['rip']) != natemu_smp.body_end(prog, smp.num(prog['cpus'][v]['rip']))]
+            diffs += [f'cpu{v} ' + d for v, c in enumerate(out['cpus']) for d in vcpu_checks.per_vcpu_checks(c)]
             got = {'memory': [{'addr': smp.num(m['addr']), 'data': bytes.fromhex(m['data'])} for m in out['cpus'][0]['memory']]}
             try: outcomes = programs.litmus_outcomes(prog, test, got, a.k, prog['params']['stride'], programs.FAMILY_RES)
             except AssertionError as e: return [{'diffs': diffs + [str(e)]}]
             return [{'diffs': diffs, 'hist': collections.Counter(outcomes)}]
-        entries = run_groups(a, host, runtime, groups, judge)
+        entries = run_groups(a, groups, judge)
         hist = collections.Counter()
         for e in entries: hist.update(e.get('hist', {}))
         forbidden = {o: c for o, c in hist.items() if o not in allowed}
@@ -474,7 +354,7 @@ def cmd_litmus(a, host, runtime):
             for o in hist:
                 try: model.check_xchg_chain({i: i + 1 for i in range(n)}, dict(enumerate(o[:n])), o[n])
                 except ValueError as e: unchained.append((o, str(e)))
-        label = f'{f}@{n} {v}' + ((' without LOCK' if a.control == 'drop-lock' else ' without MFENCE') if control else '')
+        label = litmus_label(a, f, n, v)
         trials = sum(hist.values())
         print(f"{label}: {trials} trials, {len(hist)} distinct outcomes ({len(allowed)} allowed), forbidden {sum(forbidden.values())} "
               f"{dict(sorted(forbidden.items()))}; histogram {dict(sorted(hist.items()))}", flush=True)
@@ -493,30 +373,24 @@ def cmd_litmus(a, host, runtime):
                        'histogram': {str(o): c for o, c in sorted(hist.items())}, 'allowed': len(allowed),
                        'forbidden': {str(o): c for o, c in forbidden.items()}, 'run_diffs': bad})
     for x in failures: print(x)
-    write_results(a.out, cell_results)
-    (a.out / (f'litmus-{a.control}.json' if control else 'litmus.json')).write_text(json.dumps({'report': report, 'failures': failures}, indent=1) + '\n')
-    return len(failures)
+    return cell_results
 
 
-def cmd_limits(a, host, runtime):
+def cmd_limits(a):
     failures, report = [], {}
     loop = 'body 0x100000 ebfe\n'                  # jmp $: a linked loop with no exit
     over_capacity = loop + ''.join('cpu\nrip 0x100000\n' for _ in range(65))
     cases = []
-    rc, out, err = driver(host, runtime, a.fexc, over_capacity, a.out / 'work' / 'over-capacity', launch=a.launch)
-    report['over_capacity'] = {'returncode': rc, 'stderr': err.strip()}
-    if rc == 0 or '65 vCPUs' not in err: failures.append(f'65 vCPUs not refused: {rc} {err.strip()[-200:]}')
-    cases.append(('over-capacity', failures[:]))
-    # The first-slice corpus is generated, not committed (fixtures/slice1/.gitignore): where this checkout has none, the
-    # seeded generator makes it (the same bytes as the committed seed's output; inputs only, no QEMU).
-    corpus = ROOT / 'fixtures/slice1/programs.json'
-    if not corpus.exists():
-        corpus = a.out / 'slice1-programs.json'
-        subprocess.run([sys.executable, str(ROOT / 'tools/reference/gen_slice1.py'), '-o', str(corpus)], check=True, capture_output=True)
-    straight = vm.description(json.loads(corpus.read_text())['programs'][0])
+    if a.pick('over-capacity'):
+        rc, out, err = run_one(a, over_capacity, 'over-capacity')
+        report['over_capacity'] = {'returncode': rc, 'stderr': err.strip()}
+        if rc == 0 or '65 vCPUs' not in err: failures.append(f'65 vCPUs not refused: {rc} {err.strip()[-200:]}')
+        cases.append(('over-capacity', failures[:]))
+    straight = program_judge.description(slice1_corpus(a)[0][0])
     for v in range(4):
+        if not a.pick(f'forge{v}'): continue
         text = ''.join('cpu\n' + (straight if w == v else 'rip 0x100000\nbody 0x100000 ebfe\n') for w in range(4))
-        rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / f'forge{v}', ['--forge-exit', '--tamper-vcpu', v], launch=a.launch)
+        rc, out, err = run_one(a, text, f'forge{v}', ['--forge-exit', '--tamper-vcpu', v])
         stops = [(c['stop'], c['reason']) for c in out['cpus']] if out else None
         report[f'forge{v}'] = {'returncode': rc, 'stops': stops, 'stderr': err.strip()[-300:]}
         want = [('resident', 'bad_reply status=1 detail=2') if w == v else ('cancelled', '') for w in range(4)]
@@ -525,94 +399,7 @@ def cmd_limits(a, host, runtime):
         cases.append((f'forge{v}', failures[before:]))
     for f in failures: print(f)
     print(json.dumps(report, indent=1))
-    write_results(a.out, cases)
-    (a.out / 'limits.json').write_text(json.dumps({'report': report, 'failures': failures}, indent=1) + '\n')
-    return len(failures)
-
-
-HOT = ref.assemble('1: add rax, rcx\nxor rdx, rax\nrol rdx, 7\ndec rcx\njnz 1b').hex()
-
-
-def stack(v):
-    """vCPU v's RSP: the reference's capture sequence uses the stack (as tools/bench/smp's programs)."""
-    return f'{0x3e1800 + 0x2000 * v:#x}'
-
-
-def hot_program(n, iterations, private=False):
-    """N vCPUs, each in the hot loop on its own registers (shared code page, no memory). `private`: each vCPU's copy of
-    the loop on its own code page (0x110000 + 0x1000 * v), so its blocks are its own in the unified code store."""
-    at = lambda v: 0x110000 + 0x1000 * v * private
-    cpus = [{'rip': f'{at(v):#x}', 'rflags': 0,
-             'gpr': [f'{0x9e3779b97f4a7c15 * (v + 1) & (2**64 - 1):#x}', f'{iterations + 7 * v:#x}', '0x0', '0x0', stack(v)] + ['0x0'] * 11}
-            for v in range(n)]
-    bodies = [{'addr': f'{at(v):#x}', 'code': HOT} for v in range(n if private else 1)]
-    return {'name': f'hot@{n}' + '-private' * private, 'ncpu': n, 'bodies': bodies, 'cpus': cpus,
-            'memory': [{'addr': '0x120000', 'size': 64, 'fill': 'zero'}], 'params': {}, 'format': 'natemu-smp-v1'}
-
-
-REP_BUF, REP_STRIDE, REP_QWORDS = 0x130000, 0x20000, 0x1000     # per vCPU: two 32 KiB halves and a sentinel page above
-REP_LOOP = ref.assemble(
-    '1: mov rdi, rbx\nmov ecx, 0x1000\nmov rax, r8\nrep stosq\n'              # fill the low half with r8
-    'mov rsi, rbx\nlea rdi, [rbx + 0x8000]\nmov ecx, 0x1000\nrep movsq\n'     # copy it up
-    'lea rsi, [rbx + 0x7ff8]\nlea rdi, [rbx + 0xfff8]\nmov ecx, 0x1000\nstd\nrep movsq\ncld\n'   # and down again
-    'lea rsi, [rbx + 1]\nmov rdi, rbx\nmov ecx, 0xfff\nrepe cmpsb\nadd r9, rcx\n'   # equal bytes: REPE runs to the end
-    'lea rdi, [rbx + 0x8000]\nmov ecx, 0x8000\nmov al, 0x5a\nrepne scasb\nadd r10, rcx\n'
-    'mov rdx, 0x0101010101010101\nadd r8, rdx\ndec r12\njnz 1b').hex()
-
-
-def rep_program(n, iterations):
-    """I2: N vCPUs, each `iterations` rounds of 32 KiB REP STOSQ, REP MOVSQ up and (DF = 1) down, REPE CMPSB and REPNE
-    SCASB over its own buffer (rbx); nearly all its time is inside REP strings, so kicks stop it between elements (the
-    REP's own exit) and it must resume there: final registers, buffers and the sentinel page above them equal QEMU's."""
-    cpus = [{'rip': '0x110000', 'rflags': 0,
-             'gpr': [f'{x:#x}' for x in (0, 0, 0, REP_BUF + REP_STRIDE * v, int(stack(v), 16), 0, 0, 0, 0x1111111111111111 * (v + 1), 0, 0, 0,
-                                          iterations + v)] + ['0x0'] * 3} for v in range(n)]
-    return {'name': f'rep@{n}', 'ncpu': n, 'bodies': [{'addr': '0x110000', 'code': REP_LOOP}], 'cpus': cpus, 'params': {},
-            'format': 'natemu-smp-v1', 'memory': [{'addr': f'{REP_BUF + REP_STRIDE * v:#x}', 'size': 0x11000, 'fill': 'lcg', 'seed': v + 1}
-                                                   for v in range(n)]}
-
-
-def peer_program(iterations):
-    """vCPU 0: set the flag at 0x120000, then the hot loop (its first block, flag store to jnz, is placed before the
-    store runs, so the code page is marked before the flag is seen). vCPU 1 (own code page): wait for the flag, then
-    spin 2 * 10^6 iterations (vCPU 0 is then in its hot loop) and store rcx to 0x110800 (data on vCPU 0's code page) 64
-    times: the first store posts the page to vCPU 0 and kicks it, which drops its running loop block and translates it
-    again."""
-    cpu0 = ref.assemble('mov byte ptr [0x120000], 1').hex() + HOT
-    cpu1 = ref.assemble('1: cmp byte ptr [0x120000], 0\nje 1b\nmov ecx, 2000000\n3: dec ecx\njnz 3b\n'
-                        'mov ecx, 64\n2: mov [0x110800], rcx\ndec rcx\njnz 2b').hex()
-    gpr = lambda *v: [f'{x:#x}' for x in v] + ['0x0'] * (16 - len(v))
-    return {'name': 'peer-kick@2', 'ncpu': 2, 'params': {}, 'format': 'natemu-smp-v1',
-            'bodies': [{'addr': '0x110000', 'code': cpu0}, {'addr': '0x111000', 'code': cpu1}],
-            'cpus': [{'rip': '0x110000', 'rflags': 0, 'gpr': gpr(0x1234567, iterations, 0, 0, 0x3e1800)},
-                     {'rip': '0x111000', 'rflags': 0, 'gpr': gpr(0, 0, 0, 0, 0x3e3800)}],
-            'memory': [{'addr': '0x120000', 'size': 64, 'fill': 'zero'}, {'addr': '0x110800', 'size': 8, 'fill': 'zero'}]}
-
-
-def adversarial_program(n, iterations):
-    """N vCPUs on one shared code page, own registers. Each round: a computed jump into a function and a computed jump
-    back (the dispatcher and L1 every time), a 128/64 division (`svc`, resumed mid-block), and every 1,024th round a
-    store of the same byte over the next instruction (self-modifying code: the store is single-stepped, the page's blocks
-    are invalidated, and the peers holding them are posted and rung). The rounds' results stay in r8-r10."""
-    code = ref.assemble(
-        '1: lea r13, [rip + 3f]\nlea rax, [rip + 5f]\njmp rax\n'
-        '3: mov rdx, 1\nmov rax, rcx\ndiv rbx\nadd r8, rax\nadd r9, rdx\n'
-        'test ecx, 0x3ff\njnz 4f\nmov byte ptr [rip + 2f], 0x90\n2: nop\n'
-        '4: dec rcx\njnz 1b\njmp 6f\n'
-        '5: add r10, rcx\nrol r10, 3\njmp r13\n6:').hex()
-    gpr = lambda v: [f'{x:#x}' for x in (0, iterations + 13 * v, 0, 3, int(stack(v), 16), 0, 0, 0, 7 * v, 0, v)] + ['0x0'] * 5
-    return {'name': f'adversarial@{n}', 'ncpu': n, 'params': {}, 'format': 'natemu-smp-v1',
-            'bodies': [{'addr': '0x110000', 'code': code}], 'cpus': [{'rip': '0x110000', 'rflags': 0, 'gpr': gpr(v)} for v in range(n)],
-            # Data on the code page makes it writable (the self-modifying store).
-            'memory': [{'addr': '0x110800', 'size': 8, 'fill': 'zero'}]}
-
-
-def qemu_reference(prog, work, hang_ok=False):
-    """The program's final state under pinned QEMU system mode (smp.parse_dump form). `hang_ok`: a timeout (RuntimeError
-    here) is an answer the caller expects (tools/reference/answers.py records it)."""
-    rc, err, dump, _ = smp.run_image(prog, smp.build_image(prog, smp.build_stub(work)), work, 'multi', timeout=600, hang_ok=hang_ok)
-    if rc != 1: raise RuntimeError(f'QEMU {prog["name"]}: {rc} {err}')
-    return smp.parse_dump(prog, dump)
+    return cases
 
 
 def expected_state(prog):
@@ -641,10 +428,10 @@ def judge_smp(prog, want, out, kicks, view=None):
     diffs = []
     cpus = out['cpus']
     for v, (c, cpu) in enumerate(zip(prog['cpus'], cpus)):
-        end = body_end(prog, smp.num(c['rip']))
+        end = natemu_smp.body_end(prog, smp.num(c['rip']))
         if cpu['stop'] != 'reached' or smp.num(cpu['rip']) != end:
             diffs.append(f"cpu{v} stopped {cpu['stop']} {cpu['reason']} at {cpu['rip']} (end {end:#x})")
-        diffs += [f'cpu{v} ' + d for d in per_vcpu_checks(cpu) + kick_checks(cpu, kicks[v])]
+        diffs += [f'cpu{v} ' + d for d in vcpu_checks.per_vcpu_checks(cpu) + vcpu_checks.kick_checks(cpu, kicks[v])]
     memory = {smp.num(m['addr']): bytes.fromhex(m['data']) for m in cpus[0]['memory']}
     got = {'cpus': [{'gpr': [smp.num(x) for x in cpu['gpr']], 'rflags': smp.num(cpu['rflags'])} for cpu in cpus],
            'memory': [{'addr': smp.num(r['addr']), 'data': memory[smp.num(r['addr'])]} for r in prog['memory'] if r.get('capture', True)]}
@@ -654,57 +441,55 @@ def judge_smp(prog, want, out, kicks, view=None):
     return diffs + smp.compare(prog, got, want)
 
 
-def cmd_kicks(a, host, runtime):
-    failures, report = [], {'hot': [], 'adversarial': [], 'peer': [], 'forge': []}
-    for n in a.cpus:
-        prog = hot_program(n, a.iterations)
+def cmd_kicks(a):
+    report = {'hot': [], 'adversarial': [], 'peer': [], 'forge': []}
+    for n in a.data.get('hot', ()):
+        prog = kick_programs.hot_program(n, a.iterations)
         want = expected_state(prog)
         extra = [x for v in range(n) for x in ('--kick-vcpu', v)] + ['--kicks', a.kicks]
-        groups = [(f"{prog['name']}-{r}", smp_description(prog), extra) for r in range(a.reps)]
+        groups = [(f"{prog['name']}-{r}", natemu_smp.smp_description(prog), extra) for r in range(a.reps)]
 
         def judge(i, rc, out, err, prog=prog, want=want, n=n):
             e = {'name': prog['name'], 'rep': i}
             if rc: return [{**e, 'diffs': [f'driver exit {rc}: {err.strip()[-300:]}']}]
             return [{**e, 'diffs': judge_smp(prog, want, out, [a.kicks] * n), 'kicks': [c['kicks'] for c in out['cpus']],
                      'stats': [{k: c['stats'][k] for k in ('blocks', 'requests', 'stops', 'linker')} for c in out['cpus']]}]
-        entries = run_groups(a, host, runtime, groups, judge)
+        entries = run_groups(a, groups, judge)
         for e in entries:
             ks = e.get('kicks', [])
             lat = [k['latency_ns'] for k in ks]
             print(f"{e['name']} rep{e['rep']}: {'ok' if not e['diffs'] else 'FAIL ' + '; '.join(e['diffs'])[:400]}; "
-                  f"issued {[k['issued'] for k in ks]} in_host {[k['in_host'] for k in ks]} stops {[k['stops'] for k in ks]} {places(ks)}; "
+                  f"issued {[k['issued'] for k in ks]} in_host {[k['in_host'] for k in ks]} stops {[k['stops'] for k in ks]} {vcpu_checks.places(ks)}; "
                   f"ack ns {[k['ack_ns_mean'] for k in ks]}; ring ns {[k['ring_ns_mean'] for k in ks]}; "
                   f"latency p50/p99/p999/max us {[(l['p50'] / 1e3, l['p99'] / 1e3, l['p999'] / 1e3, l['max'] / 1e3) for l in lat]}", flush=True)
-            failures += [f"{e['name']} rep{e['rep']}: {d}" for d in e['diffs']]
         report['hot'] += entries
     # I2: kicks into long REP strings (rep_program): every stop lands between elements and the run must still match QEMU.
     report['rep'] = []
-    for n in a.cpus:
-        prog = rep_program(n, a.rep_iterations)
+    for n in a.data.get('rep', ()):
+        prog = kick_programs.rep_program(n, a.rep_iterations)
         want = expected_state(prog)
         extra = [x for v in range(n) for x in ('--kick-vcpu', v)] + ['--kicks', a.kicks]
-        groups = [(f"{prog['name']}-{r}", smp_description(prog), extra) for r in range(a.reps)]
+        groups = [(f"{prog['name']}-{r}", natemu_smp.smp_description(prog), extra) for r in range(a.reps)]
 
         def judge(i, rc, out, err, prog=prog, want=want, n=n):
             e = {'name': prog['name'], 'rep': i}
             if rc: return [{**e, 'diffs': [f'driver exit {rc}: {err.strip()[-300:]}']}]
             return [{**e, 'diffs': judge_smp(prog, want, out, [a.kicks] * n), 'kicks': [c['kicks'] for c in out['cpus']],
                      'stats': [{k: c['stats'][k] for k in ('blocks', 'requests', 'stops', 'linker')} for c in out['cpus']]}]
-        for e in run_groups(a, host, runtime, groups, judge):
+        for e in run_groups(a, groups, judge):
             ks = e.get('kicks', [])
             print(f"{e['name']} rep{e['rep']}: {'ok' if not e['diffs'] else 'FAIL ' + '; '.join(e['diffs'])[:400]}; "
-                  f"issued {[k['issued'] for k in ks]} stops {[k['stops'] for k in ks]} {places(ks)}", flush=True)
-            failures += [f"{e['name']} rep{e['rep']}: {d}" for d in e['diffs']]
+                  f"issued {[k['issued'] for k in ks]} stops {[k['stops'] for k in ks]} {vcpu_checks.places(ks)}", flush=True)
             report['rep'].append(e)
     # Adversarial: kicks at random times (0..J us after each stop) into a program that keeps every vCPU moving through
     # blocks, the dispatcher, L1, mid-block resident entries and the step block, with peers' SGIs from its code writes.
     # Every run matches QEMU with the doorbell accounting; over all runs every place must have taken stops.
     seen = collections.Counter()
-    for n in a.cpus:
-        prog = adversarial_program(n, a.adversarial_iterations)
+    for n in a.data.get('adversarial', ()):
+        prog = kick_programs.adversarial_program(n, a.adversarial_iterations)
         want = expected_state(prog)
         extra = [x for v in range(n) for x in ('--kick-vcpu', v)] + ['--kicks', a.kicks, '--kick-jitter-us', a.jitter_us]
-        groups = [(f"{prog['name']}-{r}", smp_description(prog), extra) for r in range(a.reps)]
+        groups = [(f"{prog['name']}-{r}", natemu_smp.smp_description(prog), extra) for r in range(a.reps)]
 
         def judge(i, rc, out, err, prog=prog, want=want, n=n):
             e = {'name': prog['name'], 'rep': i}
@@ -713,15 +498,14 @@ def cmd_kicks(a, host, runtime):
             diffs = judge_smp(prog, want, out, [None] * n)
             diffs += [f'cpu{v} {c["kicks"]["issued"]} of {a.kicks} kicks issued' for v, c in enumerate(out['cpus']) if c['kicks']['issued'] != a.kicks]
             return [{**e, 'diffs': diffs, 'kicks': [c['kicks'] for c in out['cpus']], 'steps': [c['stats']['steps'] for c in out['cpus']]}]
-        for e in run_groups(a, host, runtime, groups, judge):
+        for e in run_groups(a, groups, judge):
             ks = e.get('kicks', [])
-            seen.update(places(ks))
+            seen.update(vcpu_checks.places(ks))
             seen.update({k: sum(x[k] for x in ks) for k in ('irqs_step', 'rearms', 'irq_sgis', 'merged')})
             print(f"{e['name']} rep{e['rep']}: {'ok' if not e['diffs'] else 'FAIL ' + '; '.join(e['diffs'])[:400]}; "
-                  f"stops {[k['stops'] for k in ks]} {places(ks)}; in step {[k['irqs_step'] for k in ks]}, "
+                  f"stops {[k['stops'] for k in ks]} {vcpu_checks.places(ks)}; in step {[k['irqs_step'] for k in ks]}, "
                   f"re-armed {[k['rearms'] for k in ks]}, SGIs {[k['irq_sgis'] for k in ks]}, merged {[k['merged'] for k in ks]}, "
                   f"steps {e.get('steps')}; ack ns {[k['ack_ns_mean'] for k in ks]}", flush=True)
-            failures += [f"{e['name']} rep{e['rep']}: {d}" for d in e['diffs']]
             report['adversarial'].append(e)
     # A resident-entry stop needs a doorbell pending when the vCPU enters the resident: peers' SGIs (N > 1).
     # (The resident has no L1 code: its slots probe the data tables, so a stop during that probe lands in the dispatcher
@@ -729,12 +513,11 @@ def cmd_kicks(a, host, runtime):
     wanted = ('entry', 'dispatch', 'exit', 'irqs_step', 'rearms') + (('resident',) if max(a.cpus) > 1 else ())
     missing = [p for p in wanted if not seen[p]]
     print(f'adversarial places: {dict(seen)}', flush=True)
-    if missing: failures.append(f'adversarial: no stop at {missing}')
     # A peer's resident kick: no host kicker; vCPU 0 must take at least one stop and drop its blocks from the page.
-    prog = peer_program(a.iterations)
-    want = expected_state(prog)
-    for r in range(a.reps):
-        rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / f'peer-{r}', launch=a.launch)
+    for r in a.data.get('peer', ()):
+        prog = kick_programs.peer_program(a.iterations)
+        want = expected_state(prog)
+        rc, out, err = run_one(a, natemu_smp.smp_description(prog), f'peer-{r}')
         diffs = [f'driver exit {rc}: {err.strip()[-300:]}'] if rc else judge_smp(prog, want, out, [None, None])
         if not rc:
             k0, st0 = out['cpus'][0]['kicks'], out['cpus'][0]['stats']
@@ -746,7 +529,6 @@ def cmd_kicks(a, host, runtime):
               f"vCPU 0 kicks {out and {k: out['cpus'][0]['kicks'][k] for k in ('irq_sgis', 'stops', 'merged', 'sgi_ns_mean')}}, "
               f"vCPU 1 SGIs sent {out and out['cpus'][1]['kicks']['sgis_sent']}, "
               f"requests {out and out['cpus'][0]['stats']['requests']}", flush=True)
-        failures += [f'peer rep{r}: {d}' for d in diffs]
     # Forged stops on each vCPU V of 4 (the stop word over the entry of V's first block, outside the tail). The driver
     # forges V's own copy, when its compile reply is staged; in the unified store every vCPU runs the copy placed first
     # for a block, and a later copy of the same block is left dead (`lost_cases`).
@@ -756,11 +538,13 @@ def cmd_kicks(a, host, runtime):
     #   forged copy won (V lost no placement), every vCPU that entered it halts with bad_stop and the rest are cancelled;
     #   none reaches its end. If it lost, nobody ran it: every vCPU reaches its end with the right result.
     bad = ('resident', 'bad_stop status=1 detail=11')
-    for kind, prog in (('stop', hot_program(4, a.iterations, private=True)), ('stop-shared', hot_program(4, a.iterations))):
+    for kind, prog in (('stop', kick_programs.hot_program(4, a.iterations, private=True)), ('stop-shared', kick_programs.hot_program(4, a.iterations))):
+        if not any(k == kind for k, _ in a.data.get('forge', ())): continue
         want = expected_state(prog)
         for v in range(4):
-            rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / f'forge-{kind}{v}',
-                                  ['--kick-vcpu', v, '--kicks', 1, '--forge-stop', '--tamper-vcpu', v], launch=a.launch)
+            if (kind, v) not in a.data['forge']: continue
+            rc, out, err = run_one(a, natemu_smp.smp_description(prog), f'forge-{kind}{v}',
+                                  ['--kick-vcpu', v, '--kicks', 1, '--forge-stop', '--tamper-vcpu', v])
             stops = [(c['stop'], c['reason']) for c in out['cpus']] if out else None
             lost = [c['stats']['k1']['unified']['lost_cases'] for c in out['cpus']] if out else None
             won = None
@@ -772,35 +556,19 @@ def cmd_kicks(a, host, runtime):
                 diffs = [] if bad in stops and set(stops) <= {bad, ('cancelled', '')} else [f'V\'s copy won: stops {stops}']
             else:
                 diffs = judge_smp(prog, want, out, [None] * 4)
-            report['forge'].append({'kind': kind, 'vcpu': v, 'returncode': rc, 'stops': stops, 'lost_cases': lost, 'won': won,
+            report['forge'].append({'kind': kind, 'vcpu': v, 'diffs': [f'{"; ".join(diffs)} {err.strip()[-200:]}'] if diffs else [], 'returncode': rc, 'stops': stops, 'lost_cases': lost, 'won': won,
                                     'native': out and out['cpus'][v]['native']})
             print(f'forged {kind} on vCPU {v}: {"ok" if not diffs else "FAIL " + "; ".join(diffs)[:300]} {stops}; '
                   f'lost placements {lost}' + ('' if won is None else f", V's copy {'won' if won else 'lost'}"), flush=True)
-            if diffs: failures.append(f'forged {kind} on vCPU {v}: {"; ".join(diffs)} {err.strip()[-200:]}')
-    write_failure_results(a.out, [f"{e['name']} rep{e['rep']}" for k in ('hot', 'rep', 'adversarial') for e in report[k]]
-                          + [f"peer rep{e['rep']}" for e in report['peer']] + [f"forged {e['kind']} on vCPU {e['vcpu']}" for e in report['forge']], failures)
-    (a.out / 'kicks.json').write_text(json.dumps({'report': report, 'failures': failures}, indent=1, default=str) + '\n')
-    return len(failures)
-
-
-def vm_fault(cpu):
-    """natemu's guest exception as smp.parse_dump reports QEMU's: (vector, error, RIP, CR2), or None."""
-    if cpu['stop'] != 'guest_fault': return None
-    vector, cr2, error, rip = (smp.num(x) for x in cpu['fault'])
-    return vector, error, rip, cr2 if vector == 14 else 0
+    entries = [(f"{e['name']} rep{e['rep']}", e['diffs']) for k in ('hot', 'rep', 'adversarial') for e in report[k]]
+    if a.data.get('adversarial'): entries.append(('adversarial', [f'no stop at {missing}'] if missing else []))
+    return entries + [(f"peer rep{e['rep']}", e['diffs']) for e in report['peer']] + [(f"forged {e['kind']} on vCPU {e['vcpu']}", e['diffs']) for e in report['forge']]
 
 
 def qemu_fault(f):
     """QEMU's fault record, with one declared correction: pinned QEMU reports a reserved-bit #PF (RSVD) with P = 0; the
     SDM (vol. 3 §4.7: the entry is present) and coherence_model.walk (`fault(9)`) have P = 1."""
     return f and (f[0], f[1] | 1 if f[0] == 14 and f[1] & 8 else f[1], *f[2:])
-
-
-def vm_state(prog, out):
-    """natemu's run in smp.parse_dump's shape."""
-    memory = {smp.num(m['addr']): bytes.fromhex(m['data']) for m in out['cpus'][0]['memory']}
-    return {'cpus': [{'gpr': [smp.num(x) for x in c['gpr']], 'rflags': smp.num(c['rflags']), 'fault': vm_fault(c)} for c in out['cpus']],
-            'memory': [{'addr': smp.num(r['addr']), 'data': memory[smp.num(r['addr'])]} for r in prog['memory'] if r.get('capture', True)]}
 
 
 def either_check(prog, out):
@@ -1518,7 +1286,7 @@ def dm_gate(offset, gtype, dpl, present, ist, selector=0x08):
     return dm.gate(offset, selector, dpl=dpl, gtype=gtype, ist=ist, present=present)
 
 
-def cmd_delivery(a, host, runtime):
+def cmd_delivery(a):
     """X1a: nested faults, #DF and shutdown, gate, CS and TSS-stack checks, natemu against delivery_model (events, the
     delivered frame on the handler's stack, its RSP and CPL, CR2 (the model's, or any it permits), or the shutdown record),
     at block sizes default and 1."""
@@ -1526,6 +1294,7 @@ def cmd_delivery(a, host, runtime):
     from models import delivery_model as dm
     failures, report = [], []
     for name, cpl, text, gates, rsp, own, *more in delivery_cases():
+        if not a.pick(name): continue
         opts = more[0] if more else {}
         desc, at, idt = delivery_description(cpl, text, gates, rsp, own, opts)
         s = dc._state(dc.LOG_BASE, 0, cpl, at, rsp, 0x202)
@@ -1543,7 +1312,7 @@ def cmd_delivery(a, host, runtime):
         want = dm.deliver(s, event)
         cr2s = want['undefined']['state'].get('cr2', {want['state']['cr2']})
         for limit in ([], [1]):
-            rc, out, err = driver(host, runtime, a.fexc, desc, a.out / 'work' / f"{name}{'-1' if limit else ''}", limit, launch=a.launch)
+            rc, out, err = run_one(a, desc, f"{name}{'-1' if limit else ''}", limit)
             diffs = [f'driver exit {rc}: {err.strip()[-300:]}'] if rc else []
             if not rc and want['outcome'] == 'shutdown':
                 v, e = want['events'][-1]
@@ -1563,11 +1332,10 @@ def cmd_delivery(a, host, runtime):
         report.append({'name': name, 'model': want['outcome'], 'events': want['events']})
         print(f"{name}: {'FAIL' if any(f.startswith(name + ':') or f.startswith(name + ' (') for f in failures) else 'ok'} {want['outcome']} {want['events']}", flush=True)
     for f in failures: print(f)
-    write_results(a.out, [(r['name'], [f for f in failures if f.startswith(r['name'] + ':') or f.startswith(r['name'] + ' (')]) for r in report])
-    (a.out / 'delivery.json').write_text(json.dumps({'report': report, 'failures': failures}, indent=1, default=str) + '\n')
-    return len(failures)
+    return one(a, report, failures)
 
 
+@functools.cache
 def cpl3_cases():
     """(name, description, check(out) -> problems): CPUID and RDTSC/RDTSCP run at CPL3; with CR4.TSD both are #GP(0) at
     CPL3 (SDM Vol.2 RDTSC, RDTSCP); CR0.AM with RFLAGS.AC at CPL3 gives #AC(0) on a misaligned load (X2). One vCPU, the driver's user space; the CPL
@@ -1622,6 +1390,7 @@ def event_logs(prog, cpus_memory):
     return [events.log(m[events.LOG(i)]) for i, m in enumerate(cpus_memory)]
 
 
+@functools.cache
 def x2_cases():
     """natemu-only X2 cases (name, description, check(out) -> problems), judged by the SDM rules the delivery and system
     models state: one vCPU on the driver's logging IDT (a delivered exception ends the run with its record)."""
@@ -1789,16 +1558,16 @@ def ac_cases(fault, reached, refused):
     return cases
 
 
-def cmd_events(a, host, runtime):
+def cmd_events(a):
     """X2: the event programs (tools/bench/smp/events.py) on QEMU and natemu at 1, 2 and 4 vCPUs and block sizes default
     and 1, every logged delivery judged by delivery_model; natemu-only cases (faults, refusals, HLT without a wake);
     stress: events posted at random times into the stress loop and the HLT loop at 1-4 vCPUs."""
     import events
     stub = smp.build_stub(a.out / 'qemu-build')
     failures, report = [], []
-    names = [k for k in events.PROGRAMS if not a.programs or any(p in k for p in a.programs)]
-    for name in names:
+    for name in events.PROGRAMS:
         for n in (1, 2, 4):
+            if not a.pick(f'{name}@{n}'): continue
             prog = events.make(name, n)
             label = f'{name}@{n}'
             rc, err, dump, _ = smp.run_image(prog['qemu'], smp.build_image(prog['qemu'], stub), a.out / 'qemu' / label, 'multi', timeout=60)
@@ -1814,16 +1583,16 @@ def cmd_events(a, host, runtime):
                 failures += [f'{label}: QEMU vs delivery_model: {d}' for d in entry['qemu']]
             for limit in ([], [1]):
                 text = events.description(prog['natemu'], prog['hooks'])
-                rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / f"{label}{'-1' if limit else ''}", limit, launch=a.launch)
+                rc, out, err = run_one(a, text, f"{label}{'-1' if limit else ''}", limit)
                 if rc:
                     diffs = [f'driver exit {rc}: {err.strip()[-300:]}']
                 else:
                     diffs = []
                     for v, c in enumerate(out['cpus']):
-                        end = body_end(prog['natemu'], smp.num(prog['natemu']['cpus'][v]['rip']))
+                        end = natemu_smp.body_end(prog['natemu'], smp.num(prog['natemu']['cpus'][v]['rip']))
                         if c['stop'] != 'reached' or smp.num(c['rip']) != end:
                             diffs.append(f"cpu{v} stopped {c['stop']} {c['reason']} at {c['rip']} (end {end:#x})")
-                        diffs += [f'cpu{v} ' + d for d in per_vcpu_checks(c)]
+                        diffs += [f'cpu{v} ' + d for d in vcpu_checks.per_vcpu_checks(c)]
                     mems = [{smp.num(m['addr']): bytes.fromhex(m['data']) for m in c['memory']} for c in out['cpus']]
                     diffs += events.judge(prog, event_logs(prog, [mems[0]] * n))
                     if want is not None:
@@ -1834,23 +1603,21 @@ def cmd_events(a, host, runtime):
             bad = any(r['diffs'] for r in entry['runs']) or entry.get('qemu')
             print(f"{label}: {'FAIL' if bad else 'ok'}", *[d for r in entry['runs'] for d in r['diffs']][:6], sep='\n  ', flush=True)
             report.append(entry)
-    for name, text, check in ([] if a.programs else x2_cases()):
+    for name, text, check in x2_cases():
+        if not a.pick(name): continue
         for limit in ([], [1]):
-            rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / f"{name}{'-1' if limit else ''}", limit, timeout=60, launch=a.launch)
+            rc, out, err = run_one(a, text, f"{name}{'-1' if limit else ''}", limit, timeout=60)
             problems = check(out) if rc == 0 else [f'driver exit {rc}: {err.strip()[-300:]}']
             print(f"{name}{' (max-block 1)' if limit else ''}: {'ok' if not problems else 'FAIL'} {problems}", flush=True)
             report.append({'name': name, 'max_block': limit, 'problems': problems})
             failures += [f'{name}: {p}' for p in problems]
-    if not a.programs or 'stress' in a.programs:
-        failures += events_stress(a, host, runtime, stub, report)
+    failures += events_stress(a, stub, report)
     print(QEMU_EVENTS_RF, *[f'{k}: {v}' for k, v in QEMU_EVENTS_DIFFER.items()], sep='\n')
     for f in failures: print(f)
-    write_failure_results(a.out, report_names(report), failures)
-    (a.out / 'events.json').write_text(json.dumps({'report': report, 'failures': failures, 'qemu_differs': [QEMU_EVENTS_RF, QEMU_EVENTS_DIFFER]}, indent=1, default=str) + '\n')
-    return len(failures)
+    return one(a, report, failures)
 
 
-def events_stress(a, host, runtime, stub, report):
+def events_stress(a, stub, report):
     """Random-time events (the driver's kickers post 0x40, 0x41, 0x50 or an NMI before each doorbell) into the stress loop
     (REP strings, shadows) and the HLT loop, at 1, 2 and 4 vCPUs and block sizes default and 1: every logged delivery
     judged (events.stress_check: all of them, and no event a shadow held taken late); the stress loop's registers and data equal QEMU's run without events; the HLT loop ends
@@ -1860,6 +1627,7 @@ def events_stress(a, host, runtime, stub, report):
     kicks = a.kicks or 2000
     for name, iterations in (('stress', 400), ('window', 2_000_000), ('hlt', kicks // 2)):
         for n in (1, 2, 4):
+            if not a.pick(f'ev-{name}@{n}'): continue
             prog = events.stress(name, n, iterations)
             label = f'ev-{name}@{n}'
             want = None
@@ -1871,19 +1639,19 @@ def events_stress(a, host, runtime, stub, report):
                 extra = limit + [x for v in range(n) for x in ('--kick-vcpu', v)] + ['--kicks', kicks, '--kick-jitter-us', 30,
                                                                                      '--kick-events', '0x40,0x41,0x50,nmi']
                 text = events.description(prog['natemu'], prog['hooks'])
-                rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / f"{label}{'-1' if limit else ''}", extra, timeout=600, launch=a.launch)
+                rc, out, err = run_one(a, text, f"{label}{'-1' if limit else ''}", extra, timeout=600)
                 diffs, delivered, coverage = [], [], collections.Counter()
                 if rc:
                     diffs.append(f'driver exit {rc}: {err.strip()[-300:]}')
                 else:
                     labels = prog['labels']
                     for v, c in enumerate(out['cpus']):
-                        end = body_end(prog['natemu'], smp.num(prog['natemu']['cpus'][v]['rip']))
+                        end = natemu_smp.body_end(prog['natemu'], smp.num(prog['natemu']['cpus'][v]['rip']))
                         stopped_ok = c['stop'] == 'reached' and smp.num(c['rip']) == end
                         if name == 'hlt' and c['stop'] == 'resident' and c['reason'].startswith('halted'):
                             stopped_ok = smp.num(c['rip']) == labels[v]['after_hlt']
                         if not stopped_ok: diffs.append(f"cpu{v} stopped {c['stop']} {c['reason']} at {c['rip']}")
-                        diffs += [f'cpu{v} ' + d for d in per_vcpu_checks(c) + kick_checks(c)]
+                        diffs += [f'cpu{v} ' + d for d in vcpu_checks.per_vcpu_checks(c) + vcpu_checks.kick_checks(c)]
                         mem = {smp.num(m['addr']): bytes.fromhex(m['data']) for m in out['cpus'][0]['memory']}
                         entries = events.log(mem[events.STRESS_LOG_AT(v)])
                         count = int.from_bytes(mem[events.EV(v) + 0x1000][0x20:0x28], 'little')
@@ -1894,7 +1662,7 @@ def events_stress(a, host, runtime, stub, report):
                         diffs += events.stress_check(prog, v, entries, count, coverage, c['stats']['shadow_steps'])
                         if count > kicks: diffs.append(f'cpu{v}: {count} deliveries for {kicks} events posted')
                     if want is not None:
-                        got = vm_state(prog['natemu'], out)
+                        got = natemu_smp.vm_state(prog['natemu'], out)
                         keep = lambda st: {'cpus': st['cpus'], 'memory': [m for m in st['memory'] if any(m['addr'] == events.DATA(i) for i in range(n))]}
                         for c in got['cpus']: c['fault'] = None
                         diffs += smp.compare(prog['qemu'], keep(got), answers.view(want, 'data-regions', keep))
@@ -1906,7 +1674,7 @@ def events_stress(a, host, runtime, stub, report):
     return failures
 
 
-def segment_runs(a, host, runtime, qemu, report, failures, progs=None):
+def segment_runs(a, qemu, report, failures, progs):
     """S2b (tools/bench/smp/segments.py): descriptor tables, segment loads and far transfers at block sizes default and 1.
     Positive programs (1, 2 and 4 vCPUs) and fault cases against QEMU system mode (registers, captured memory, fault);
     every fault case's outcome (fault (vector, error, RIP, CR2) or completion) must be one segment_model permits, for
@@ -1914,17 +1682,14 @@ def segment_runs(a, host, runtime, qemu, report, failures, progs=None):
     Refused cases (compatibility-mode CS, call gate) stop `unsupported_code_mode`/`unsupported_system` at the
     instruction; QEMU is not run for them. The LTR race (natemu only) runs 10 times per block size: exactly one vCPU
     loads TR, every other takes #GP(0x70) at its LTR."""
-    import segments
-    for prog in progs if progs is not None else segments.programs():
+    for prog in progs:
         name, model = prog['name'], prog['params'].get('model')
-        if a.programs and not any(n in name for n in a.programs):
-            continue
         entry = {'name': name, 'runs': []}
         if 'race' in prog['params']:
             for limit in ([], [1]):
                 for rep in range(10):
-                    rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / f"{name}{'-1' if limit else ''}", limit, launch=a.launch)
-                    stops = out and [(c['stop'], vm_fault(c)) for c in out['cpus']]
+                    rc, out, err = run_one(a, natemu_smp.smp_description(prog), f"{name}{'-1' if limit else ''}", limit)
+                    stops = out and [(c['stop'], natemu_smp.vm_fault(c)) for c in out['cpus']]
                     won = out and sum(s == 'reached' for s, _ in stops)
                     lost = out and sum(f == (13, 0x70, at, 0) for (_, f), at in zip(stops, prog['params']['race']))
                     ok = rc == 0 and won == 1 and won + lost == prog['ncpu']
@@ -1936,7 +1701,7 @@ def segment_runs(a, host, runtime, qemu, report, failures, progs=None):
         if model and model['outcome'] == 'refused':
             want_stop = prog['params'].get('stop') or ('unsupported_code_mode' if model['reason'].startswith('compatibility') else 'unsupported_system')
             for limit in ([], [1]):
-                rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / f"{name}{'-1' if limit else ''}", limit, launch=a.launch)
+                rc, out, err = run_one(a, natemu_smp.smp_description(prog), f"{name}{'-1' if limit else ''}", limit)
                 cpu = out and out['cpus'][0]
                 ok = rc == 0 and cpu['stop'] == 'resident' and cpu['reason'].startswith(want_stop) and smp.num(cpu['rip']) == model['at']
                 entry['runs'].append({'max_block': limit[0] if limit else None, 'ok': ok})
@@ -1949,9 +1714,9 @@ def segment_runs(a, host, runtime, qemu, report, failures, progs=None):
             # its RIP (the instruction, or a SYSRET's target), RSP as the model leaves it; QEMU runs the code, so it is not run.
             want_fault = (model['fault'][0], model['fault'][1], model['at'], 0)
             for limit in ([], [1]):
-                rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / f"{name}{'-1' if limit else ''}", limit, launch=a.launch)
+                rc, out, err = run_one(a, natemu_smp.smp_description(prog), f"{name}{'-1' if limit else ''}", limit)
                 cpu = out and out['cpus'][0]
-                got = cpu and (vm_fault(cpu), smp.num(cpu['gpr'][4]))
+                got = cpu and (natemu_smp.vm_fault(cpu), smp.num(cpu['gpr'][4]))
                 ok = rc == 0 and got == (want_fault, model['rsp'])
                 entry['runs'].append({'max_block': limit[0] if limit else None, 'ok': ok, 'got': str(got)})
                 if not ok: failures.append(f"{name}{' (max-block 1)' if limit else ''}: want {want_fault} rsp {model['rsp']:#x}, got {rc} {got} "
@@ -1993,24 +1758,24 @@ def segment_runs(a, host, runtime, qemu, report, failures, progs=None):
         # (`whole_blocks`: a program about something natemu does within one block, as the FILD m64, FISTP m64 pair, which one
         # instruction per block does not keep exact: the recorded x87-in-doubles deviation.)
         for limit in ([],) if prog['params'].get('whole_blocks') else ([], [1]):
-            rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / f"{name}{'-1' if limit else ''}", limit, launch=a.launch)
+            rc, out, err = run_one(a, natemu_smp.smp_description(prog), f"{name}{'-1' if limit else ''}", limit)
             if rc:
                 diffs = [f'driver exit {rc}: {err.strip()[-300:]}']
             else:
                 diffs = []
                 for v_, (c, cpu) in enumerate(zip(prog['cpus'], out['cpus'])):
-                    end = body_end(prog, smp.num(c['rip']))
-                    done = faults[v_] is None if permitted is None else vm_fault(cpu) is None
+                    end = natemu_smp.body_end(prog, smp.num(c['rip']))
+                    done = faults[v_] is None if permitted is None else natemu_smp.vm_fault(cpu) is None
                     if done and (cpu['stop'] != 'reached' or smp.num(cpu['rip']) != end):
                         diffs.append(f"cpu{v_} stopped {cpu['stop']} {cpu['reason']} at {cpu['rip']} (end {end:#x})")
-                    if program_harness.setting(a, 'debug.translation.stop_at') == 'x87' and not limit:
+                    if a.case.launch.get('debug.translation.stop_at') == 'x87' and not limit:
                         # Only a doorbell at a split x87 run end can build a tail in this mode.
                         tails = cpu['stats']['k1']['tail']
                         if not tails[5] or not tails[8] or tails[10]:
                             diffs.append(f'x87 run-end tails {tails[5]}, tail stops {tails[8]}, refusals {tails[10]}')
                     extra_contexts = prog['params'].get('extra_contexts', (0, 0))[bool(limit)]
-                    diffs += [f'cpu{v_} ' + d for d in per_vcpu_checks(cpu, extra_contexts)]
-                got = vm_state(prog, out)
+                    diffs += [f'cpu{v_} ' + d for d in vcpu_checks.per_vcpu_checks(cpu, extra_contexts)]
+                got = natemu_smp.vm_state(prog, out)
                 g = got['cpus'][0]['fault']
                 if permitted is not None and g not in permitted:
                     diffs.append(f"fault {g} not permitted by segment_model {sorted(permitted, key=str)}")
@@ -2043,39 +1808,30 @@ def system_qemu(a):
     return qemu
 
 
-def cmd_compat(a, host, runtime):
+def cmd_compat(a):
     """M2 task 3a (tools/bench/smp/compat.py): 32-bit code at CPL 3 under a 64-bit kernel body, judged as S2b's programs
     are (`segment_runs`): the positive programs against QEMU system mode run as an Intel processor (IRETQ into 32-bit
     code and the 64 -> 32 -> 64 round trip of R8..R15 and XMM8..15, exact page faults, SYSENTER/SYSRETL and INT 0x80,
     addresses that wrap at 4 GiB, a null DS and ES never used), single instructions against segment_model and
     syscall_model (SYSCALL's #UD, a null FS, GS, DS or ES, the 4 GiB limit, natemu's deviation for a segment it does not run)."""
-    import compat
     report, failures = [], []
-    segment_runs(a, host, runtime, system_qemu(a), report, failures, compat.programs())
+    segment_runs(a, system_qemu(a), report, failures, a.data)
     for f in failures: print(f)
-    write_failure_results(a.out, report_names(report), failures)
-    (a.out / 'compat.json').write_text(json.dumps({'report': report, 'failures': failures}, indent=1, default=str) + '\n')
-    return len(failures)
+    return one(a, report, failures)
 
 
-def cmd_compat_limits(a, host, runtime):
+def cmd_compat_limits(a):
     """Limit faults pinned QEMU omits: compare the exact saved frame, vector progress, CR2 and operand bytes."""
-    if a.mode == 'compat-smp-limits':
-        from compat_smp_limits import cases
-    else:
-        from compat_limits import cases
     report, failures = [], []
-    for prog, expected in cases():
+    for prog, expected, limits in a.data:
         name = prog['name']
-        if a.programs and not any(n in name for n in a.programs):
-            continue
-        for limit in ([],) if prog.get('whole_blocks') else ([], [1]):
+        for limit in limits:
             label = f'{name}/{limit[0] if limit else "default"}'
             extra = limit + (['--strict-unassigned'] if prog.get('strict_unassigned') else [])
             if 'frame_alias' in prog:
                 extra += ['--guest-state-alias', hex(prog['frame_alias'])]
-            rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / label, extra,
-                                  shape=not prog.get('production_admission'), launch=a.launch)
+            rc, out, err = run_one(a, natemu_smp.smp_description(prog), label, extra,
+                                  shape=not prog.get('production_admission'))
             diffs = []
             if rc:
                 diffs.append(f'driver {rc}: {err}')
@@ -2087,7 +1843,7 @@ def cmd_compat_limits(a, host, runtime):
                         got = cpu['stop'], cpu['reason'].split()[0], smp.num(cpu['rip']), cpu['mmio']['status']
                         if got != ('resident', 'unsupported_mmio', rip, why):
                             diffs.append(f'expected {why} at {rip:#x}, got {got}')
-                    elif cpu['stop'] != 'reached' or smp.num(cpu['rip']) != body_end(prog, smp.num(initial['rip'])):
+                    elif cpu['stop'] != 'reached' or smp.num(cpu['rip']) != natemu_smp.body_end(prog, smp.num(initial['rip'])):
                         diffs.append(f'cpu{i} stopped {cpu["stop"]}/{cpu["reason"]} at {cpu["rip"]}')
                     if 'segment_views' in prog:
                         tags = cpu.get('compat_segment_records')
@@ -2126,20 +1882,18 @@ def cmd_compat_limits(a, host, runtime):
             failures.extend(f'{label}: {diff}' for diff in diffs)
             report.append({'name': label, 'diffs': diffs})
             print(f'{label}: {"FAIL" if diffs else "ok"}' + (' ' + ', '.join(diffs) if diffs else ''), flush=True)
-    write_failure_results(a.out, report_names(report), failures)
-    return len(failures)
+    return one(a, report, failures)
 
 
-def cmd_system(a, host, runtime):
+def cmd_system(a):
     """S3c1: system programs (tools/bench/smp/system.json) against QEMU system mode; fault cases against
     tests/lib/system_fault_model.py at the state QEMU reaches just before the instruction (and modes_model where it covers
     them); the PTE change without INVLPG against coherence_model; refusals of unimplemented forms."""
     import system_fault_model as sfm
     from models import modes_model as modes
-    programs = [p for p in json.loads((ROOT / 'tools/bench/smp/system.json').read_text()) if not a.programs or any(n in p['name'] for n in a.programs)]
     report, failures, gaps = [], [], []
     qemu = system_qemu(a)
-    for prog in programs:
+    for prog in a.data.get('programs', ()):
         name, fault_at = prog['name'], prog['params'].get('fault_at')
         entry = {'name': name, 'runs': []}
         if fault_at:
@@ -2192,23 +1946,23 @@ def cmd_system(a, host, runtime):
         # (`whole_blocks`: a program about something natemu does within one block, as the FILD m64, FISTP m64 pair, which one
         # instruction per block does not keep exact: the recorded x87-in-doubles deviation.)
         for limit in ([],) if prog['params'].get('whole_blocks') else ([], [1]):
-            rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / f"{name}{'-1' if limit else ''}", limit, launch=a.launch)
+            rc, out, err = run_one(a, natemu_smp.smp_description(prog), f"{name}{'-1' if limit else ''}", limit)
             if rc:
                 diffs = [f'driver exit {rc}: {err.strip()[-300:]}']
             else:
                 diffs = []
                 for v, (c, cpu) in enumerate(zip(prog['cpus'], out['cpus'])):
-                    end = body_end(prog, smp.num(c['rip']))
+                    end = natemu_smp.body_end(prog, smp.num(c['rip']))
                     if faults[v] is None and (cpu['stop'] != 'reached' or smp.num(cpu['rip']) != end):
                         diffs.append(f"cpu{v} stopped {cpu['stop']} {cpu['reason']} at {cpu['rip']} (end {end:#x})")
-                    diffs += [f'cpu{v} ' + d for d in per_vcpu_checks(cpu)]
+                    diffs += [f'cpu{v} ' + d for d in vcpu_checks.per_vcpu_checks(cpu)]
                 if prog['params'].get('either'):
                     diffs += either_check(prog, out)
                     entry['either'] = [c.get('either') for c in out['cpus']]
                 else:
-                    diffs += smp.compare(prog, vm_state(prog, out), want)
+                    diffs += smp.compare(prog, natemu_smp.vm_state(prog, out), want)
                 if prog['params'].get('delivery'):
-                    diffs += delivery_log_problems(prog, vm_state(prog, out))
+                    diffs += delivery_log_problems(prog, natemu_smp.vm_state(prog, out))
             entry['runs'].append({'max_block': limit[0] if limit else None, 'diffs': diffs,
                                   'systems': out and [c['stats']['systems'] for c in out['cpus']]})
             (gaps if name in SYSTEM_GAPS else failures).extend([f"{name}{' (max-block 1)' if limit else ''}: {d}" for d in diffs])
@@ -2218,13 +1972,12 @@ def cmd_system(a, host, runtime):
               + (f"; QEMU full run: {entry['qemu']}" if 'qemu' in entry else '') + (f"; modes model {entry['modes_model']}" if 'modes_model' in entry else '')
               + (f"; history {entry['either']}" if 'either' in entry else ''), flush=True)
         report.append(entry)
-    segment_runs(a, host, runtime, qemu, report, failures)
-    import syscalls
-    segment_runs(a, host, runtime, qemu, report, failures, syscalls.programs())
+    segment_runs(a, qemu, report, failures, a.data.get('segments', ()))
     # Refusals: the vCPU stops `unsupported_system` at the instruction, after the prefix.
-    for name, code in ([] if a.programs else unsupported_cases().items()):
+    for name, code in unsupported_cases().items():
+        if not a.pick(f'unsupported-{name}'): continue
         text = f'cpl 0\nrip 0x110000\ncode {code}\n'
-        rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / f'unsupported-{name}', launch=a.launch)
+        rc, out, err = run_one(a, text, f'unsupported-{name}')
         ok = rc == 0 and out['stop'] == 'resident' and out['reason'].startswith('unsupported_system') and smp.num(out['gpr'][3]) == 1
         print(f'unsupported {name}: {"ok" if ok else ("GAP" if f"unsupported {name}" in SYSTEM_GAPS else "FAIL")} {out and (out["stop"], out["reason"], out["rip"])}', flush=True)
         report.append({'name': f'unsupported-{name}', 'ok': ok})
@@ -2232,27 +1985,28 @@ def cmd_system(a, host, runtime):
             (gaps if not ok else failures).append(f'unsupported {name}: ' + (f'{rc} {out and out["stop"]} {out and out["reason"]}' if not ok else 'listed in SYSTEM_GAPS but passes'))
         elif not ok: failures.append(f'unsupported {name}: {rc} {out and out["reason"]} {err.strip()[-200:]}')
     # S1: the presented CPU against cpu_profile.py.
-    for n in ([] if a.programs else (1, 2, 4)):
+    for n in (1, 2, 4):
+        if not a.pick(f'profile@{n}'): continue
         prog, judge = profile_program(n, program_harness.ram_bytes(a))
-        rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / f'profile{n}', launch=a.launch)
+        rc, out, err = run_one(a, natemu_smp.smp_description(prog), f'profile{n}')
         if rc:
             diffs = [f'driver exit {rc}: {err.strip()[-300:]}']
         else:
             memory = {smp.num(m['addr']): bytes.fromhex(m['data']) for m in out['cpus'][0]['memory']}
             diffs = [f"cpu{v} stopped {c['stop']} {c['reason']} at {c['rip']}" for v, c in enumerate(out['cpus'])
-                     if c['stop'] != 'reached' or smp.num(c['rip']) != body_end(prog, smp.num(prog['cpus'][v]['rip']))]
+                     if c['stop'] != 'reached' or smp.num(c['rip']) != natemu_smp.body_end(prog, smp.num(prog['cpus'][v]['rip']))]
             diffs += judge([memory[smp.num(prog['memory'][v]['addr'])] for v in range(n)])
         print(f"profile@{n}: {'ok' if not diffs else 'FAIL'}", *diffs[:10], sep='\n  ', flush=True)
         report.append({'name': f'profile@{n}', 'diffs': diffs})
         failures += [f'profile@{n}: {d}' for d in diffs]
-    if not a.programs:
+    if a.pick('hv_time@2'):
         prog, judge = hv_time_program()
-        rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / 'hv-time', launch=a.launch)
+        rc, out, err = run_one(a, natemu_smp.smp_description(prog), 'hv-time')
         if rc:
             diffs = [f'driver exit {rc}: {err.strip()[-300:]}']
         else:
             diffs = [f"cpu{v} stopped {c['stop']} {c['reason']} at {c['rip']}" for v, c in enumerate(out['cpus'])
-                     if c['stop'] != 'reached' or smp.num(c['rip']) != body_end(prog, smp.num(prog['cpus'][v]['rip']))]
+                     if c['stop'] != 'reached' or smp.num(c['rip']) != natemu_smp.body_end(prog, smp.num(prog['cpus'][v]['rip']))]
             if not diffs:
                 memory = {smp.num(m['addr']): bytes.fromhex(m['data']) for m in out['cpus'][0]['memory']}
                 res_addr = smp.num(prog['memory'][0]['addr'])
@@ -2260,16 +2014,16 @@ def cmd_system(a, host, runtime):
         print(f"hv_time@2: {'ok' if not diffs else 'FAIL'}", *diffs[:10], sep='\n  ', flush=True)
         report.append({'name': 'hv_time@2', 'diffs': diffs})
         failures += [f'hv_time@2: {d}' for d in diffs]
-    for name, text, check in ([] if a.programs else cpl3_cases()):
-        rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / name, launch=a.launch)
+    for name, text, check in cpl3_cases():
+        if not a.pick(name): continue
+        rc, out, err = run_one(a, text, name)
         problems = check(out) if rc == 0 else [f'driver exit {rc}: {err.strip()[-300:]}']
         print(f"{name}: {'ok' if not problems else 'FAIL'} {problems}", flush=True)
         report.append({'name': name, 'problems': problems})
         failures += [f'{name}: {p}' for p in problems]
     # A malformed system reply (driver `--tamper system`: length 16) is refused before anything of it runs.
-    if not a.programs:
-        prog = next(p for p in programs if p['name'] == 'sys-cr3-switch@1')
-        rc, out, err = driver(host, runtime, a.fexc, smp_description(prog), a.out / 'work' / 'tamper-system', ['--tamper', 'system'], launch=a.launch)
+    for prog in a.data.get('tamper', ()):
+        rc, out, err = run_one(a, natemu_smp.smp_description(prog), 'tamper-system', ['--tamper', 'system'])
         stops = out and [(c['stop'], c['reason'], c['tampered'], c['stats']['systems']) for c in out['cpus']]
         ok = rc == 0 and stops == [('resident', 'bad_reply status=1 detail=2', True, 0)]
         print(f'tampered system reply: {"ok" if ok else "FAIL"} {stops}', flush=True)
@@ -2277,35 +2031,35 @@ def cmd_system(a, host, runtime):
         if not ok: failures.append(f'tampered system reply: {rc} {stops} {err.strip()[-200:]}')
     for g in gaps: print('GAP', g, '--', SYSTEM_GAPS[g.split(':')[0].replace(' (max-block 1)', '')])
     for f in failures: print(f)
-    write_failure_results(a.out, report_names(report), failures)
-    (a.out / 'system.json').write_text(json.dumps({'report': report, 'failures': failures, 'gaps': gaps}, indent=1, default=str) + '\n')
-    return len(failures)
+    return one(a, report, failures)
 
 
-def cmd_coherence(a, host, runtime):
-    failures, report = coherence_runs(a, host, runtime, a.programs)
+def cmd_coherence(a):
+    failures, report = coherence_runs(a, a.data)
     for f in failures: print(f)
-    write_failure_results(a.out, report_names(report), failures)
-    (a.out / 'coherence.json').write_text(json.dumps({'report': report, 'failures': failures}, indent=1, default=str) + '\n')
-    return len(failures)
+    return one(a, report, failures)
 
 
-def coherence_runs(a, host, runtime, names):
-    """The coherence.json programs whose names contain one of `names` (all if None), as cmd_coherence: (failures, report)."""
-    programs = [p for p in json.loads((ROOT / 'tools/bench/smp/coherence.json').read_text()) if not names or any(n in p['name'] for n in names)]
+def coherence_programs(names):
+    """The coherence.json programs whose names contain one of `names` (all if None)."""
+    return [p for p in json.loads((ROOT / 'tools/bench/smp/coherence.json').read_text()) if not names or any(n in p['name'] for n in names)]
+
+
+def coherence_runs(a, programs):
+    """`programs` of coherence.json, as cmd_coherence: (failures, report)."""
     failures, report = [], []
     for prog in programs:
         want = expected_state(prog)
         n = prog['ncpu']
         for limit in ([], [1]):
-            groups = [(f"{prog['name']}{'-1' if limit else ''}-{r}", smp_description(prog), limit) for r in range(a.reps)]
+            groups = [(f"{prog['name']}{'-1' if limit else ''}-{r}", natemu_smp.smp_description(prog), limit) for r in range(a.reps)]
 
             def judge(i, rc, out, err, prog=prog, want=want, n=n):
                 if rc: return [{'rep': i, 'diffs': [f'driver exit {rc}: {err.strip()[-300:]}']}]
                 stats = {k: sum(c['stats'][k] for c in out['cpus']) for k in ('steps', 'stale_links', 'invalidations', 'stops', 'shootdowns', 'requests')}
-                stats['stops_by_place'] = places([c['kicks'] for c in out['cpus']])
+                stats['stops_by_place'] = vcpu_checks.places([c['kicks'] for c in out['cpus']])
                 return [{'rep': i, 'diffs': judge_smp(prog, want, out, [None] * n), 'stats': stats}]
-            entries = run_groups(a, host, runtime, groups, judge)
+            entries = run_groups(a, groups, judge)
             totals = collections.Counter()
             for e in entries: totals.update(e.get('stats', {}))
             bad = [e for e in entries if e['diffs']]
@@ -2317,7 +2071,7 @@ def coherence_runs(a, host, runtime, names):
     return failures, report
 
 
-def cmd_sharedpt(a, host, runtime):
+def cmd_sharedpt(a):
     """S3f: tools/bench/smp/sharedpt.py programs (several CPUs on one set of page tables). Each program runs R times at block
     sizes default and 1. Every CPU must reach its end (no halt, no watchdog); the final memory (captured regions: the PTE
     bytes, the data pages, the flags) equals pinned QEMU system mode's (registers hold schedule-dependent counters and are
@@ -2326,7 +2080,7 @@ def cmd_sharedpt(a, host, runtime):
     import sharedpt
     failures, report = [], []
     stub = smp.build_stub(a.out / 'qemu-build')
-    for prog in sharedpt.generate(a.programs, a.cpus):
+    for prog in a.data:
         name = prog['name']
         for attempt in range(5):
             rc, err, dump, _ = smp.run_image(prog, smp.build_image(prog, stub), a.out / 'qemu' / name, 'multi', timeout=120)
@@ -2335,17 +2089,17 @@ def cmd_sharedpt(a, host, runtime):
         if rc != 1: raise RuntimeError(f'QEMU {name}: {rc} {err}')
         want = smp.parse_dump(prog, dump)
         for limit in ([], [1]):
-            groups = [(f"{name}{'-1' if limit else ''}-{r}", smp_description(prog), limit) for r in range(a.reps)]
+            groups = [(f"{name}{'-1' if limit else ''}-{r}", natemu_smp.smp_description(prog), limit) for r in range(a.reps)]
 
             def judge(i, rc, out, err, prog=prog, want=want):
                 if rc: return [{'diffs': [f'driver exit {rc}: {err.strip()[-300:]}']}]
                 diffs = []
                 for v, cpu in enumerate(out['cpus']):
-                    end = body_end(prog, smp.num(prog['cpus'][v]['rip']))
+                    end = natemu_smp.body_end(prog, smp.num(prog['cpus'][v]['rip']))
                     if cpu['stop'] != 'reached' or smp.num(cpu['rip']) != end:
                         diffs.append(f"cpu{v} stopped {cpu['stop']} {cpu['reason']} at {cpu['rip']} (end {end:#x})")
-                    diffs += [f'cpu{v} ' + d for d in per_vcpu_checks(cpu)]
-                got = {'cpus': [], 'memory': vm_state(prog, out)['memory']}      # registers are not compared
+                    diffs += [f'cpu{v} ' + d for d in vcpu_checks.per_vcpu_checks(cpu)]
+                got = {'cpus': [], 'memory': natemu_smp.vm_state(prog, out)['memory']}      # registers are not compared
                 diffs += ['qemu: ' + d for d in smp.compare(prog, got, answers.view(want, 'memory', lambda w: {'cpus': [], 'memory': w['memory']}))]
                 try:
                     found, hist = sharedpt.judge(prog, out)
@@ -2353,7 +2107,7 @@ def cmd_sharedpt(a, host, runtime):
                     found, hist = [f'judge: {e!r}'], collections.Counter()
                 stats = {k: sum(c['stats'][k] for c in out['cpus']) for k in ('steps', 'invalidations', 'retries', 'requests', 'systems')}
                 return [{'diffs': diffs + ['model: ' + d for d in found], 'hist': hist, 'stats': stats}]
-            entries = run_groups(a, host, runtime, groups, judge)
+            entries = run_groups(a, groups, judge)
             hist, totals = collections.Counter(), collections.Counter()
             for e in entries: hist.update(e.get('hist', {})); totals.update(e.get('stats', {}))
             bad = [e for e in entries if e['diffs']]
@@ -2364,9 +2118,7 @@ def cmd_sharedpt(a, host, runtime):
             report.append({'name': name, 'max_block': limit[0] if limit else None, 'runs': len(entries), 'ok': len(entries) - len(bad),
                            'stats': dict(totals), 'histories': dict(sorted(hist.items())), 'diffs': [e['diffs'] for e in bad][:3]})
     for f in failures: print(f)
-    write_failure_results(a.out, report_names(report), failures)
-    (a.out / 'sharedpt.json').write_text(json.dumps({'report': report, 'failures': failures}, indent=1, default=str) + '\n')
-    return len(failures)
+    return one(a, report, failures)
 
 
 # ---- privilege (U1): one shadow space per x86 privilege class --------------------------------------------------------
@@ -2512,7 +2264,7 @@ def priv_loop(iterations):
     return text, expect
 
 
-def cmd_privilege(a, host, runtime):
+def cmd_privilege(a):
     """U1: x86 privilege in the shadows. (1) The fault matrix: every page kind (supervisor/user, writable/read-only) accessed
     at one CPL and then the other (WP 0 and 1), each case alone (1 vCPU) and four at once (4 vCPUs, one case each); the
     probe's #PF or success is the SDM rule at the new CPL (`priv_pf`), never the first access's shadow. (2) INVLPG and a CR3
@@ -2525,12 +2277,12 @@ def cmd_privilege(a, host, runtime):
     loops = {f'loop{n}': (*priv_loop(n), n) for n in (10, 1000)}
 
     def run(label, cpus, expects, limit, extra_checks=None):
-        rc, out, err = driver(host, runtime, a.fexc, priv_description(cpus), a.out / 'work' / f"{label}{'-1' if limit else ''}", limit, launch=a.launch)
+        rc, out, err = run_one(a, priv_description(cpus), f"{label}{'-1' if limit else ''}", limit)
         diffs = [] if rc == 0 else [f'driver exit {rc}: {err.strip()[-300:]}']
         for v, (c, (fault, regs)) in enumerate(zip(cpus, expects)):
             if rc: break
             cpu = out['cpus'][v] if 'cpus' in out else out
-            got = vm_fault(cpu)
+            got = natemu_smp.vm_fault(cpu)
             if fault is not None and got != fault: diffs.append(f'cpu{v} fault {got} != {fault} ({cpu["stop"]} {cpu["reason"]})')
             if fault is None and (cpu['stop'] != 'reached' or smp.num(cpu['rip']) != c['addr'] + len(c['code'])):
                 diffs.append(f"cpu{v} stopped {cpu['stop']} {cpu['reason']} at {cpu['rip']}")
@@ -2543,7 +2295,7 @@ def cmd_privilege(a, host, runtime):
                 diffs.append(f"cpu{v} shadow resets {cpu['stats']['shadow_resets']} != {resets}")
             if cpu['stats']['k1'].get('kept_resets') != kept:
                 diffs.append(f"cpu{v} kept resets {cpu['stats']['k1'].get('kept_resets')} != {kept}")
-            diffs += [f'cpu{v} ' + d for d in per_vcpu_checks(cpu)]
+            diffs += [f'cpu{v} ' + d for d in vcpu_checks.per_vcpu_checks(cpu)]
             if extra_checks: diffs += extra_checks(v, cpu)
         stats = out and [{k: (c['stats'] if 'cpus' in out else out['stats'])[k] for k in ('systems', 'retries', 'shadow_resets', 'flushes')}
                          for c in (out['cpus'] if 'cpus' in out else [out])]
@@ -2552,24 +2304,25 @@ def cmd_privilege(a, host, runtime):
         return out
     matrix = priv_matrix()
     for limit in ([], [1]):
-        bad = len(failures)
         for name, case in matrix:
+            if not a.pick(f"matrix-{name}{' (max-block 1)' if limit else ''}"): continue
             c = dict(priv_cpu(0, 1, case['text'], case['wp']), i=0)
             run(f'matrix-{name}', [c], [priv_expect(c, case)], limit)
         for g in range(0, len(matrix), 4):
+            if not a.pick(f"matrix4-{g // 4}{' (max-block 1)' if limit else ''}"): continue
             group = matrix[g:g + 4]
             cpus = [dict(priv_cpu(i, len(group), case['text'], case['wp']), i=i) for i, (_, case) in enumerate(group)]
             run(f'matrix4-{g // 4}', cpus, [priv_expect(c, case) for c, (_, case) in zip(cpus, group)], limit)
-        print(f"matrix ({len(matrix)} cases, 1 and 4 vCPUs){' max-block 1' if limit else ''}: {'ok' if len(failures) == bad else 'FAIL'}", flush=True)
         for name, (text, wp, expect) in named.items():
             for n in (1, 4):
+                if not a.pick(f"{name}{n}{' (max-block 1)' if limit else ''}"): continue
                 bad = len(failures)
                 cpus = [dict(priv_cpu(i, n, text, wp), i=i) for i in range(n)]
                 check = (lambda v, cpu: [] if smp.num(cpu['rflags']) == 0x202 else [f"cpu{v} alias store changed RFLAGS {cpu['rflags']}"]) if name.startswith('gs-new') else None
                 run(f'{name}{n}', cpus, [expect(c) for c in cpus], limit, check)
                 print(f"{name} at {n} vCPU(s){' max-block 1' if limit else ''}: {'ok' if len(failures) == bad else 'FAIL'}", flush=True)
         seen = {}
-        for name, (text, expect, rounds) in loops.items():
+        for name, (text, expect, rounds) in loops.items() if a.pick('loop-retries') else ():
             for n in (1, 4):
                 bad = len(failures)
                 cpus = [dict(priv_cpu(i, n, text), i=i) for i in range(n)]
@@ -2579,19 +2332,14 @@ def cmd_privilege(a, host, runtime):
                 seen[name, n] = out and [c['stats']['retries'] for c in (out['cpus'] if 'cpus' in out else [out])]
                 print(f"{name} at {n} vCPU(s){' max-block 1' if limit else ''}: {'ok' if len(failures) == bad else 'FAIL'} retries {seen[name, n]}", flush=True)
         # Shadow work does not grow with the number of CPL changes.
-        for n in (1, 4):
-            if seen.get(('loop10', n)) != seen.get(('loop1000', n)):
+        for n in (1, 4) if a.pick('loop-retries') else ():
+            if not seen.get(('loop10', n)) or seen.get(('loop10', n)) != seen.get(('loop1000', n)):      # (none: that run gave no report)
                 failures.append(f"retries at 10 and 1000 rounds differ ({n} vCPUs{', max-block 1' if limit else ''}): {seen.get(('loop10', n))} {seen.get(('loop1000', n))}")
     for f in failures: print(f)
-    write_results(a.out, [(r['name'] + (' (max-block 1)' if r['max_block'] else ''), r['diffs']) for r in report]
-                  + [('loop-retries', [f for f in failures if f.startswith('retries at 10 and 1000')])])
-    (a.out / 'privilege.json').write_text(json.dumps({'report': report, 'failures': failures}, indent=1, default=str) + '\n')
-    return len(failures)
+    return ([(r['name'] + (' (max-block 1)' if r['max_block'] else ''), r['diffs']) for r in report]
+            + ([('loop-retries', [f for f in failures if f.startswith('retries at 10 and 1000')])] if a.pick('loop-retries') else []))
 
 
-# ---- contain (S3h): containment and progress --------------------------------------------------------------------------
-# The driver's code-shape option (admission's debug check), on for every mode but `contain` (main clears it there).
-CODE_SHAPE = vm.CODE_SHAPE
 LOOP = 'rip 0x100000\nbody 0x100000 ebfe\n'          # jmp $: a linked loop with no exit, in its own space
 TEARDOWN = 'teardown: vcpus {n} joined {n} destroyed {n} vm_destroy 0 children none'
 KILL_BOUND = 2                                        # seconds a compile-server-kill run may take (normally ~0.05)
@@ -2683,19 +2431,6 @@ def halted_state(name, section, cpu):
     return problems
 
 
-def unacked_program(n, k):
-    """vCPU k stores to a data word on page 12 (a writable shadow of it), raises GEN and waits for DONE in a linked loop;
-    vCPU 0 waits for GEN, delays (vCPU k is then in its linked loop), calls the function on page 12 (its miss marks the
-    page and must wait for vCPU k's shadow reset) and raises DONE; the others end at once."""
-    P, done = programs.CC_PAGE(12), programs.CC_DONE
-    t0 = programs.cc_wait(programs.CC_GEN, 1, 'g') + '    mov ecx, 5000000\n.x: dec ecx\n    jnz .x\n'
-    t0 += programs.cc_call(P + programs.CC_FN, 'b') + f'    mov qword [0x{done:x}], 1\n'
-    texts = [t0] + [f'    mov [0x{P + 0x800:x}], rbx\n    mov qword [0x{programs.CC_GEN:x}], 1\n' + programs.cc_wait(done, 1, 'd')
-                    if i == k else '' for i in range(1, n)]
-    return programs.cc_program(f'unacked{k}', n, texts, [(12, bytes(programs.CC_FN - 0x10) + programs.cc_function(1))],
-                               regs=lambda i: {'rbx': 0x3333 * (i + 1)})
-
-
 def spin_program(iterations):
     """vCPU 0 waits in a linked loop for a flag vCPU 1 raises after `iterations` rounds of a delay loop (no exits in
     either): a guest that legitimately spins for as long as the delay takes."""
@@ -2704,18 +2439,25 @@ def spin_program(iterations):
     return programs.cc_program('spin', 2, [t0, t1], [])
 
 
-def cmd_contain(a, host, runtime):
+def contain_labels(a):
+    """The failing runs a fresh process follows, in order: each fresh process runs the next programs of the corpus."""
+    return [f'{name}-n{n}-v{v}' for name, *_ in tamper_kinds('') for n in a.cpus_contain for v in range(n)] \
+        + [f'{kind}-v{k}' for kind in ('unacked', 'compiler', 'stall') for k in (1, 2, 3)] + [f'spin-v{v}' for v in range(4)]
+
+
+def cmd_contain(a):
     """See the module docstring (`contain`)."""
     import time
-    fixtures, expected = slice1_corpus(a.out)
-    fixture = vm.description(fixtures[0])
-    report, failures, fresh_runs = {k: [] for k in ('tamper', 'unacked', 'compiler', 'stall', 'spin', 'legit', 'fresh')}, [], [0]
+    fixtures, expected = slice1_corpus(a)
+    fixture = program_judge.description(fixtures[0])
+    report, failures = {k: [] for k in ('tamper', 'unacked', 'compiler', 'stall', 'spin', 'legit', 'fresh')}, []
     wd = a.watchdog_ms
+    order = contain_labels(a)
 
     def run(label, text, extra, bound):
         """One process, killed if it outlives its bound by SLACK seconds (a hang is then a diff, not a stuck harness)."""
         t = time.monotonic()
-        rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'work' / label, extra, timeout=bound + SLACK, launch=a.launch)
+        rc, out, err = run_one(a, text, label, extra, timeout=bound + SLACK)
         return rc, out, err, time.monotonic() - t
 
     def teardown(n, err):
@@ -2723,13 +2465,13 @@ def cmd_contain(a, host, runtime):
 
     def fresh(n, after):
         """A fresh process right after a failure: n fixture programs (rotated) on n vCPUs, each must match QEMU."""
-        i = fresh_runs[0]; fresh_runs[0] += 1
+        i = order.index(after)
         ps = [fixtures[(i * 4 + v) % len(fixtures)] for v in range(n)]
-        rc, out, err, secs = run(f'fresh-{after}', ''.join('cpu\n' + vm.description(p) for p in ps), [], 10)
+        rc, out, err, secs = run(f'fresh-{after}', ''.join('cpu\n' + program_judge.description(p) for p in ps), [], 10)
         diffs = [f'driver exit {rc}: {err.strip()[-300:]}'] if rc else []
         for v, p in enumerate(ps if not rc else []):
-            outcome, d = vm.evaluate(p, expected[p['name']], out['cpus'][v])
-            if outcome != 'match' or per_vcpu_checks(out['cpus'][v]): diffs.append(f"cpu{v} {p['name']}: {outcome} {d} {per_vcpu_checks(out['cpus'][v])}")
+            outcome, d = program_judge.evaluate(p, expected[p['name']], out['cpus'][v])
+            if outcome != 'match' or vcpu_checks.per_vcpu_checks(out['cpus'][v]): diffs.append(f"cpu{v} {p['name']}: {outcome} {d} {vcpu_checks.per_vcpu_checks(out['cpus'][v])}")
         diffs += teardown(n, err)
         report['fresh'].append({'after': after, 'n': n, 'programs': [p['name'] for p in ps], 'diffs': diffs, 'seconds': round(secs, 2)})
         return [f'fresh after {after}: {d}' for d in diffs]
@@ -2748,6 +2490,7 @@ def cmd_contain(a, host, runtime):
     for name, extra, section, reason in tamper_kinds(fixture):
         for n in a.cpus_contain:
             for v in range(n):
+                if not a.pick(f'{name}-n{n}-v{v}'): continue
                 text = ''.join('cpu\n' + (section if w == v else LOOP) for w in range(n))
                 kick = ['--kick-vcpu', v] if name == 'forge-stop' else []
                 label = f'{name}-n{n}-v{v}'
@@ -2764,11 +2507,12 @@ def cmd_contain(a, host, runtime):
     # 2: a peer that never answers a shootdown: its doorbells are disabled, so it never stops or drains, and its own
     # watchdog is off (a live peer); a host kicker rings it every millisecond, unheard. Control: the same untampered.
     for k in (1, 2, 3):
-        prog = unacked_program(4, k)
+        if not a.pick(f'unacked-v{k}') and not (k == 1 and a.pick('unacked control')): continue
+        prog = kick_programs.unacked_program(4, k)
         kicks = ['--kick-vcpu', k, '--kicks', 100_000, '--kick-every-us', 1000, *program_harness.watchdog_ms(wd)]
-        if k == 1:
+        if k == 1 and a.pick('unacked control'):
             want = expected_state(prog)
-            rc, out, err, secs = run('unacked-control', smp_description(prog), kicks, wd / 1000 + 5)
+            rc, out, err, secs = run('unacked-control', natemu_smp.smp_description(prog), kicks, wd / 1000 + 5)
             diffs = [f'driver exit {rc}: {err.strip()[-300:]}'] if rc else judge_smp(prog, want, out, [None] * 4)
             if out and out['cpus'][0]['stats']['shootdowns'] < 1: diffs.append('vCPU 0 shot nothing down')
             diffs += teardown(4, err)
@@ -2776,7 +2520,8 @@ def cmd_contain(a, host, runtime):
             print(f"unacked control: {'ok' if not diffs else 'FAIL ' + '; '.join(diffs)[:300]}", flush=True)
             failures += [f'unacked control: {d}' for d in diffs]
         label = f'unacked-v{k}'
-        rc, out, err, secs = run(label, smp_description(prog), kicks + ['--ignore-kicks', '--tamper-vcpu', k], wd / 1000 + 5)
+        if not a.pick(label): continue
+        rc, out, err, secs = run(label, natemu_smp.smp_description(prog), kicks + ['--ignore-kicks', '--tamper-vcpu', k], wd / 1000 + 5)
         want = [('watchdog', 'resident pc=') if w == 0 else ('cancelled', '') if w == k else ('reached', '') for w in range(4)]
         stops, diffs = judge(4, rc, out, err, secs, want, wd / 1000 + 5)
         if stops and f'shadows_asked=[{k}]' not in stops[0][1]: diffs.append(f'vCPU {k} not named as the peer asked')
@@ -2791,6 +2536,7 @@ def cmd_contain(a, host, runtime):
     # 3: vCPU k's compile server dies mid-run (killed before its 51st request): the run fails at once (KILL_BOUND, far
     # below the peers' watchdogs) naming the cause; `--kill-reps R` repeats each case (a fresh process after the first only).
     for k, rep in ((k, rep) for k in (1, 2, 3) for rep in range(a.kill_reps)):
+        if not a.pick(f'compiler-v{k}'): continue
         label = f'compiler-v{k}' + (f'-r{rep}' if rep else '')
         text = ''.join('cpu\n' + (chain_section() if w == k else LOOP) for w in range(4))
         rc, out, err, secs = run(label, text, ['1', '--kill-compiler', 50, '--tamper-vcpu', k], 10)
@@ -2808,6 +2554,7 @@ def cmd_contain(a, host, runtime):
     cd = a.compile_deadline_ms
     for k in (1, 2, 3):
         label = f'stall-v{k}'
+        if not a.pick(label): continue
         text = ''.join('cpu\n' + (chain_section() if w == k else LOOP) for w in range(4))
         rc, out, err, secs = run(label, text, ['1', '--stall-compiler', 50, '--tamper-vcpu', k, '--compile-deadline-ms', cd], cd / 1000 + 5)
         diffs = [] if rc == 1 and out is None else [f'driver exit {rc}, want 1']
@@ -2822,13 +2569,14 @@ def cmd_contain(a, host, runtime):
     # 5: the watchdog contains a guest loop that never ends (vCPU v; the others run fixtures to their ends).
     for v in range(4):
         label = f'spin-v{v}'
+        if not a.pick(label): continue
         ps = [fixtures[(v + w) % len(fixtures)] for w in range(4)]
-        text = ''.join('cpu\n' + (LOOP if w == v else vm.description(ps[w])) for w in range(4))
+        text = ''.join('cpu\n' + (LOOP if w == v else program_judge.description(ps[w])) for w in range(4))
         rc, out, err, secs = run(label, text, program_harness.watchdog_ms(wd), wd / 1000 + 5)
         want = [('watchdog', 'guest pc=') if w == v else ('reached', '') for w in range(4)]
         stops, diffs = judge(4, rc, out, err, secs, want, wd / 1000 + 5)
         for w in range(4 if out else 0):
-            if w != v and vm.evaluate(ps[w], expected[ps[w]['name']], out['cpus'][w])[0] != 'match': diffs.append(f'cpu{w} does not match')
+            if w != v and program_judge.evaluate(ps[w], expected[ps[w]['name']], out['cpus'][w])[0] != 'match': diffs.append(f'cpu{w} does not match')
         diffs += fresh(4, label)
         report['spin'].append({'label': label, 'stops': stops, 'seconds': round(secs, 2), 'diffs': diffs})
         print(f"{label}: {'ok' if not diffs else 'FAIL ' + '; '.join(diffs)[:300]} ({secs:.2f} s)", flush=True)
@@ -2838,7 +2586,8 @@ def cmd_contain(a, host, runtime):
     # the default budget the same program reaches its end on both vCPUs.
     prog = spin_program(a.spin_iterations)
     for budget, ok_stop in ((300, 'watchdog'), (10_000, 'reached')):
-        rc, out, err, secs = run(f'legit-{budget}', smp_description(prog), program_harness.watchdog_ms(budget), budget / 1000 + 5)
+        if not a.pick(f'legit spin {budget} ms'): continue
+        rc, out, err, secs = run(f'legit-{budget}', natemu_smp.smp_description(prog), program_harness.watchdog_ms(budget), budget / 1000 + 5)
         stops = [(c['stop'], c['reason']) for c in out['cpus']] if out else None
         diffs = [f'driver exit {rc}: {err.strip()[-300:]}'] if rc else []
         if ok_stop == 'reached' and stops != [('reached', '')] * 2: diffs.append(f'stops {stops}')
@@ -2851,62 +2600,131 @@ def cmd_contain(a, host, runtime):
         failures += [f'legit spin {budget} ms: {d}' for d in diffs]
 
     # 5: progress under sustained cross-vCPU code writes and while a peer misses on a finishing vCPU's page (coherence).
-    if not a.no_progress:
-        bad, report['progress'] = coherence_runs(a, host, runtime, ['mutual', 'data', 'rewrite', 'stale', 'finish'])
+    if a.data:
+        bad, report['progress'] = coherence_runs(a, a.data)
         failures += bad
     for f in failures: print(f)
     print(f"fresh-process controls: {len(report['fresh'])}, failing {sum(bool(r['diffs']) for r in report['fresh'])}")
-    write_failure_results(a.out, report_names(report), failures)
-    (a.out / 'contain.json').write_text(json.dumps({'report': report, 'failures': failures}, indent=1, default=str) + '\n')
-    return len(failures)
+    return one(a, report, failures)
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('mode', choices=['corpora', 'smp', 'litmus', 'limits', 'kicks', 'system', 'compat', 'compat-limits', 'compat-smp-limits', 'coherence', 'sharedpt', 'contain', 'privilege', 'delivery', 'events'])
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--cpus', type=int, nargs='+', default=[2, 3, 4])
-    ap.add_argument('--max-block', type=int)
-    ap.add_argument('--parallel', type=int, default=1)
-    ap.add_argument('--seed', type=int, default=20261027)
-    raw = RAW_ROOT
-    flow = [raw / 's2d/corpus/programs.json', raw / 's2d/corpus/expected.json']
-    ap.add_argument('--flow', type=pathlib.Path, nargs=2, default=flow if all(f.exists() for f in flow) else None)
-    ap.add_argument('--no-faults', action='store_true')
-    ap.add_argument('--qemu', action='store_true', help='smp: also compare with a pinned QEMU system-mode run')
-    ap.add_argument('--families', type=lambda s: s.split(','))
-    ap.add_argument('--variants', type=lambda s: s.split(','))
-    ap.add_argument('--k', type=int, default=25_000, help='litmus: iterations per run')
-    ap.add_argument('--runs', type=int, default=4, help='litmus: runs per cell')
-    ap.add_argument('--control', choices=['drop-fence', 'drop-lock'])
-    ap.add_argument('--programs', type=lambda s: s.split(','))
-    ap.add_argument('--reps', type=int, default=1)
-    ap.add_argument('--kicks', type=int, help='kicks per vCPU (kicks: default 10000; corpora: off unless given)')
-    ap.add_argument('--iterations', type=int, default=400_000_000, help='hot-loop iterations per vCPU (kicks)')
-    ap.add_argument('--rep-iterations', type=int, default=3000, help='REP-string rounds per vCPU (kicks, I2)')
-    ap.add_argument('--adversarial-iterations', type=int, default=2_000_000, help='adversarial rounds per vCPU (kicks)')
-    ap.add_argument('--jitter-us', type=int, default=40, help='adversarial kicks: random extra delay 0..J us after each stop')
-    ap.add_argument('--cpus-contain', type=int, nargs='+', default=[1, 2, 3, 4], help='contain: N for the tamper matrix')
-    ap.add_argument('--watchdog-ms', type=int, default=1000, help='contain: the watchdog of the runs that must hit it')
-    ap.add_argument('--compile-deadline-ms', type=int, default=2000, help='contain: the compile deadline of the stalled-server runs')
-    ap.add_argument('--spin-iterations', type=int, default=1_500_000_000, help='contain: the legitimate spin delay loop')
-    ap.add_argument('--no-progress', action='store_true', help='contain: skip the coherence progress programs')
-    ap.add_argument('--kill-reps', type=int, default=1, help='contain: runs of each compile-server-kill case (stress)')
-    a = ap.parse_args()
-    if a.mode == 'sharedpt' and '--cpus' not in sys.argv: a.cpus = [2, 4]
-    a.out.mkdir(parents=True, exist_ok=True)
-    host, runtime = program_harness.release_build()
-    if a.mode == 'contain':
-        global CODE_SHAPE
-        CODE_SHAPE = []   # containment holds with object validation alone (the host's default)
-    if a.mode == 'kicks' and a.kicks is None: a.kicks = 10_000
-    failed = {'corpora': cmd_corpora, 'smp': cmd_smp, 'litmus': cmd_litmus, 'limits': cmd_limits, 'kicks': cmd_kicks, 'system': cmd_system, 'compat': cmd_compat, 'compat-limits': cmd_compat_limits, 'compat-smp-limits': cmd_compat_limits, 'coherence': cmd_coherence, 'sharedpt': cmd_sharedpt, 'contain': cmd_contain, 'privilege': cmd_privilege, 'delivery': cmd_delivery, 'events': cmd_events}[a.mode](a, host, runtime)
-    print('failures:', failed)
-    sys.exit(1 if failed else 0)
+def work(a):
+    """What a mode's run is made of: (group, its checks or () for one named like it, what the mode's function gets as `data`)."""
+    def chosen(progs): return [p for p in progs if not a.programs or any(n in p['name'] for n in a.programs)]
+    if a.mode == 'smp':
+        progs = {p['name']: p for p in json.loads((ROOT / 'tools/bench/smp/programs.json').read_text())
+                 if p['ncpu'] in a.cpus and (not a.programs or p['name'].split('@')[0] in a.programs)}
+        for name, p in progs.items():       # neg-race@N is judged against neg-private@N too
+            free = progs.get(name.replace('neg-race@', 'neg-private@')) if name.startswith('neg-race@') else None
+            if name.startswith('neg-private@') and name.replace('neg-private@', 'neg-race@') in progs: continue
+            yield name, (free['name'], name) if free else (), [free, p] if free else [p]
+    elif a.mode == 'litmus':
+        for cell in litmus_cells(a): yield litmus_label(a, *cell), (), [cell]
+    elif a.mode == 'limits':
+        for name in ('over-capacity', *(f'forge{v}' for v in range(4))): yield name, (), None
+    elif a.mode == 'kicks':
+        runs = lambda n, program: tuple(f"{program(n, 1)['name']} rep{r}" for r in range(a.reps))
+        for kind, program in (('hot', kick_programs.hot_program), ('rep', kick_programs.rep_program)):
+            for n in a.cpus: yield f'{kind}@{n}', runs(n, program), {kind: [n]}
+        yield 'adversarial', (*(x for n in a.cpus for x in runs(n, kick_programs.adversarial_program)), 'adversarial'), {'adversarial': a.cpus}
+        for r in range(a.reps): yield f'peer rep{r}', (), {'peer': [r]}
+        for kind in ('stop', 'stop-shared'):
+            for v in range(4): yield f'forged {kind} on vCPU {v}', (), {'forge': [(kind, v)]}
+    elif a.mode == 'system':
+        import segments, syscalls
+        progs = json.loads((ROOT / 'tools/bench/smp/system.json').read_text())
+        for p in chosen(progs): yield p['name'], (), {'programs': [p]}
+        for p in chosen([*segments.programs(), *syscalls.programs()]): yield p['name'], (), {'segments': [p]}
+        if a.programs: return
+        for name in (*(f'unsupported-{n}' for n in unsupported_cases()), *(f'profile@{n}' for n in (1, 2, 4)), 'hv_time@2', *(c[0] for c in cpl3_cases())):
+            yield name, (), {}
+        yield 'tamper-system', (), {'tamper': [next(p for p in progs if p['name'] == 'sys-cr3-switch@1')]}
+    elif a.mode == 'compat':
+        import compat
+        for p in chosen(compat.programs()): yield p['name'], (), [p]
+    elif a.mode in ('compat-limits', 'compat-smp-limits'):
+        import compat_limits, compat_smp_limits
+        found = {}                          # two programs of one name are one check, as they always were
+        for p, expected in (compat_smp_limits if a.mode == 'compat-smp-limits' else compat_limits).cases():
+            for limit in (([],) if p.get('whole_blocks') else ([], [1])) if chosen([p]) else ():
+                found.setdefault(f"{p['name']}/{limit[0] if limit else 'default'}", []).append((p, expected, [limit]))
+        for name, runs in found.items(): yield name, (), runs
+    elif a.mode == 'coherence':
+        for p in coherence_programs(a.programs): yield p['name'], (), [p]
+    elif a.mode == 'sharedpt':
+        import sharedpt
+        for p in sharedpt.generate(a.programs, a.cpus): yield p['name'], (), [p]
+    elif a.mode == 'contain':
+        for name in ('unacked control', *contain_labels(a), 'legit spin 300 ms', 'legit spin 10000 ms'): yield name, (), None
+        for p in coherence_programs(['mutual', 'data', 'rewrite', 'stale', 'finish']): yield p['name'], (), [p]
+    elif a.mode == 'privilege':
+        cases, matrix = [f'loop{r}-{n}' for r in (10, 1000) for n in (1, 4)], priv_matrix()
+        sizes = lambda names: [n + s for s in ('', ' (max-block 1)') for n in names]
+        for name in sizes([*(f'matrix-{n}' for n, _ in matrix), *(f'matrix4-{g // 4}' for g in range(0, len(matrix), 4)),
+                           *(f'{name}{n}' for name in priv_programs(0) for n in (1, 4))]): yield name, (), None
+        yield 'loops', (*sizes(cases), 'loop-retries'), None        # the retries of 10 and 1,000 rounds are compared
+    elif a.mode == 'delivery':
+        for c in delivery_cases(): yield c[0], (), None
+    elif a.mode == 'events':
+        import events
+        for name in (*(f'{k}@{n}' for k in events.PROGRAMS for n in (1, 2, 4)), *dict.fromkeys(c[0] for c in x2_cases()),
+                     *(f'ev-{k}@{n}' for k in ('stress', 'window', 'hlt') for n in (1, 2, 4))): yield name, (), None
+    else: raise ValueError(f'no mode {a.mode}')
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+COMMANDS = {'smp': cmd_smp, 'litmus': cmd_litmus, 'limits': cmd_limits, 'kicks': cmd_kicks, 'system': cmd_system, 'compat': cmd_compat,
+            'compat-limits': cmd_compat_limits, 'compat-smp-limits': cmd_compat_limits, 'coherence': cmd_coherence, 'sharedpt': cmd_sharedpt,
+            'contain': cmd_contain, 'privilege': cmd_privilege, 'delivery': cmd_delivery, 'events': cmd_events}
+
+
+class Slice3(Driver):
+    @dataclass
+    class Params:
+        mode: str
+        cpus: list = field(default_factory=lambda: [2, 3, 4])
+        max_block: int = 0
+        seed: int = 20261027
+        no_faults: bool = False
+        qemu: bool = False                      # smp: also compare with a pinned QEMU system-mode run
+        families: list = field(default_factory=list)
+        variants: list = field(default_factory=list)
+        k: int = 25_000                         # litmus: iterations per run
+        runs: int = 4                           # litmus: runs per cell
+        control: str = ''                       # litmus: drop-fence or drop-lock
+        programs: list = field(default_factory=list)            # parts of the names of the programs to run (all when empty)
+        reps: int = 1
+        kicks: int = 0                          # kicks per vCPU (0: kicks 10,000, events 2,000, corpora none)
+        iterations: int = 400_000_000           # hot-loop iterations per vCPU (kicks)
+        rep_iterations: int = 3000              # REP-string rounds per vCPU (kicks, I2)
+        adversarial_iterations: int = 2_000_000                 # adversarial rounds per vCPU (kicks)
+        jitter_us: int = 40                     # adversarial kicks: random extra delay 0..J us after each stop
+        cpus_contain: list = field(default_factory=lambda: [1, 2, 3, 4])        # contain: N for the tamper matrix
+        watchdog_ms: int = 1000                 # contain: the watchdog of the runs that must hit it
+        compile_deadline_ms: int = 2000         # contain: the compile deadline of the stalled-server runs
+        spin_iterations: int = 1_500_000_000    # contain: the legitimate spin delay loop
+        kill_reps: int = 1                      # contain: runs of each compile-server-kill case (stress)
+        guest_state_alias: str = ''             # run-program's --guest-state-alias
+
+    def options(self, ctx, case, **more):
+        """What the modes' functions take: the case's parameters, its ctx and the group's part."""
+        given = vars(case.params)
+        if given['mode'] == 'kicks': given = {**given, 'kicks': given['kicks'] or 10_000}
+        return types.SimpleNamespace(**given, ctx=ctx, out=ctx.out, case=case, shape=case.params.mode != 'contain', **more)
+
+    def groups(self, ctx, case):
+        a = self.options(ctx, case)
+        if a.mode == 'corpora': yield from corpora_groups(a)
+        else:
+            for name, checks, data in work(a): yield Group(name, checks, data=data)
+
+    def run(self, ctx, case, group):
+        if case.params.mode == 'corpora': return super().run(ctx, case, group)
+        checks = group.checks or (group.name,)
+        a = self.options(ctx, case, name=group.name, data=group.data, pick=lambda name: name in checks,
+                         launch=case.launch.save(ctx.out / 'case-launch.toml'))
+        found = {}
+        for name, diffs in COMMANDS[a.mode](a): found.setdefault(name, []).extend(diffs)
+        for name, diffs in found.items(): ctx.check(Check(name, 'fail' if diffs else 'match', diffs))
+
+    def judge(self, ctx, case, group, results):
+        yield from judge_corpora(case.params, group, *ended(results[group.name]))

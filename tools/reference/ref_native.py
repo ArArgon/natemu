@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Reference results from real x86 hardware: each program's ELF (ref.py's, the same harness QEMU runs) executed natively
-on a Linux x86-64 machine over ssh, written in ref.py's results format so `run_slice1_vm.py` compares natemu with it.
+on a Linux x86-64 machine over ssh, written in ref.py's results format so `tests/lib/program_judge.py` compares natemu with it.
 
     python3 tools/reference/ref_native.py PROGRAMS.json -o EXPECTED.json [--host USER@X86HOST] [--require-flag sha_ni]
 

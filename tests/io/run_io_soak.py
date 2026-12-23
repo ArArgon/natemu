@@ -6,7 +6,6 @@ uses a new512MiB image and128MiB corpus; this differs from the performance matri
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import testkit.results as tkr  # noqa: E402
-import argparse
 import base64
 import gzip
 import copy
@@ -24,10 +23,10 @@ import zlib
 
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
-import run_io_matrix as matrix
 from testkit.cache import clone
-admission, block = matrix.admission, matrix.block
-digest, checked, write_json = matrix.digest, matrix.checked, matrix.write_json
+from debian_kernel import KVER
+from io_common import checked, digest, write_json
+import debian_kernel, fio_inputs, io_common, watched_launch
 DISK_BYTES, FILE_BYTES = 512 << 20, 64 << 20
 STRESS_SHA = '8de2f3cf5a0c0856b59e54fed9f035fac6ec752820ad6d5df8bd2dc5440814e0'
 SOURCE_SHA = 'ffe8907154cc3b65cc66cde8663106355f88c948b58169cee1badbde9e0f52bd'
@@ -39,7 +38,7 @@ STRESS_ARGS = {
     'cpu1': '--cpu 1 --cpu-method int64 --seed 20261109',
     'vm0': '--vm 1 --vm-bytes 268435456 --vm-method one-zero --vm-keep --vm-madvise normal --seed 20261110',
 }
-SOURCES = (Path(__file__),) + matrix.SOURCES
+SOURCES = (Path(__file__), *map(Path, (fio_inputs.__file__, watched_launch.__file__, debian_kernel.__file__, io_common.__file__)))
 
 
 def jobs(profile):
@@ -218,7 +217,7 @@ def prepare(args):
     pin = json.loads((args.matrix_inputs / 'inputs.json').read_text())
     for name, sha in pin['outputs'].items():
         if digest(args.matrix_inputs / name) != sha: raise ValueError('matrix input changed: ' + name)
-    if not admission.manifest_matches(admission.tree_manifest(args.matrix_inputs / 'rootfs'), pin['rootfs']):
+    if not fio_inputs.manifest_matches(fio_inputs.tree_manifest(args.matrix_inputs / 'rootfs'), pin['rootfs']):
         raise ValueError('matrix root tree changed')
     stress = stress_pin(args)
     b = args.stress.read_bytes()
@@ -227,7 +226,7 @@ def prepare(args):
     if any(struct.unpack_from('<I', b, ph + i * size)[0] in (2, 3) for i in range(count)): raise ValueError('not fully static stress binary')
     args.out.mkdir(parents=True, exist_ok=False); root = args.out / 'rootfs'
     clone(args.matrix_inputs / 'rootfs', root)
-    admission.restore_manifest_modes(root, pin['rootfs'])
+    fio_inputs.restore_manifest_modes(root, pin['rootfs'])
     shutil.rmtree(root / 'fio/profiles'); (root / 'fio/profiles').mkdir()
     clone(args.stress, root / 'usr/bin/stress-ng'); (root / 'usr/bin/stress-ng').chmod(0o755)
     (root / 'sbin/init').write_text(INIT)
@@ -258,7 +257,7 @@ def prepare(args):
         'stress': stress,
         'disk_bytes': DISK_BYTES, 'file_bytes': FILE_BYTES, 'free_bytes': free, 'tools': tools,
         'producer': {p.name: digest(p) for p in SOURCES}, 'profiles': {n: dict(jobs(n)) for n in PROFILES},
-        'rootfs': admission.tree_manifest(root), 'outputs': {n: digest(args.out / n) for n in ('linux', 'bootstrap.cpio', 'root.raw', 'mke2fs.conf', 'rootfs/sbin/init')}})
+        'rootfs': fio_inputs.tree_manifest(root), 'outputs': {n: digest(args.out / n) for n in ('linux', 'bootstrap.cpio', 'root.raw', 'mke2fs.conf', 'rootfs/sbin/init')}})
 
 
 def fio_result(data, profile):
@@ -364,7 +363,7 @@ def encoded_log(name, content):
 def judge(text, phase):
     errors = []
     need = tkr.Results(errors=errors).need
-    need(re.findall(r'^IO-SOAK-BEGIN phase=(\S+) cpus=(\d+) kernel=(\S+)$', text, re.M) == [(phase, '4', block.KVER)], 'guest identity')
+    need(re.findall(r'^IO-SOAK-BEGIN phase=(\S+) cpus=(\d+) kernel=(\S+)$', text, re.M) == [(phase, '4', KVER)], 'guest identity')
     mode = 'rw' if phase == 'write' else 'ro'
     need(len(re.findall(r'^IO-SOAK-ROOT /dev/vda ext4 ' + mode + r',.*$', text, re.M)) == 1, 'root mode')
     need(re.findall(r'^IO-SOAK-PARSE (\S+) (\d+)$', text, re.M) == [(n, '0') for n in sorted(PROFILES)], 'profile parsing')
@@ -474,14 +473,14 @@ def run(args):
                 vm = Natemu(args.executable, copy.deepcopy(launch).set('boot.kernel.image', str(args.inputs / 'linux'))
                             .set('boot.kernel.initrd', str(args.inputs / 'bootstrap.cpio')).set('boot.kernel.cmdline', cmdline)
                             .set('disk.disk0.path', str(image)).set('serial.output', str(case / 'serial.log')), case)
-                result = matrix.execute(case, 900 if phase == 'write' else 120, vm=vm)
+                result = watched_launch.execute(case, 900 if phase == 'write' else 120, vm=vm)
             else:
                 # Same reference machine/device/cache contract as the existing ordinary-disk matrix.
                 command = [str(args.executable), '-machine', 'pc-i440fx-11.1', '-accel', 'tcg,thread=multi', '-cpu', 'max', '-smp', '4',
                     '-m', '2048', '-nodefaults', '-display', 'none', '-monitor', 'none', '-no-reboot', '-serial', 'file:' + str(case / 'serial.log'),
                     '-kernel', str(args.inputs / 'linux'), '-initrd', str(args.inputs / 'bootstrap.cpio'), '-append', cmdline,
-                    '-drive', f'file={image},format=raw,if=none,id=disk,cache=writeback,aio=threads', '-device', matrix.baselines.DEVICE]
-                result = matrix.execute(case, 900 if phase == 'write' else 120, command=command)
+                    '-drive', f'file={image},format=raw,if=none,id=disk,cache=writeback,aio=threads', '-device', watched_launch.DEVICE]
+                result = watched_launch.execute(case, 900 if phase == 'write' else 120, command=command)
             serial = case / 'serial.log'; text = serial.read_text(errors='replace').replace('\r', '') if serial.exists() else ''
             errors, logs, data, hashes = judge(text, phase)
             exported = case / 'guest'; exported.mkdir()
@@ -539,7 +538,7 @@ def sample_serial(phase, replacements=()):
     logs.update({f'parse-{n}.log': '' for n in PROFILES})
     for n in executed: logs.update({n + '.json': json.dumps(sample_fio(n)), n + '.log': ''})
     mode = 'rw' if phase == 'write' else 'ro'
-    lines = [f'IO-SOAK-BEGIN phase={phase} cpus=4 kernel={block.KVER}', f'IO-SOAK-ROOT /dev/vda ext4 {mode},relatime']
+    lines = [f'IO-SOAK-BEGIN phase={phase} cpus=4 kernel={KVER}', f'IO-SOAK-ROOT /dev/vda ext4 {mode},relatime']
     lines += [f'IO-SOAK-PARSE {n} 0' for n in sorted(PROFILES)]
     order = list(PROFILES[:-1]) + list(WORKERS) + ['verify-all'] if phase == 'write' else ['verify-all']
     lines += [f'IO-SOAK-EXIT {n} 0' for n in order]
@@ -630,28 +629,3 @@ def self_check():
     assert judge(sample_serial('verify') + 'rcu: INFO: rcu_preempt detected stalls on CPUs/tasks:\n', 'verify')[0]; count += 1
     assert judge(sample_serial('verify', [('fio-3.39', 'fio-3.39\nCall Trace:')]), 'verify')[0]; count += 1
     print(f'{count} negative controls, two valid serial cases and shell syntax pass; no image/VM/stress execution')
-
-
-def main():
-    p = argparse.ArgumentParser(description=__doc__); sub = p.add_subparsers(dest='action', required=True)
-    sub.add_parser('self-check')
-    a = sub.add_parser('prepare')
-    for n in ('matrix-inputs', 'stress', 'stress-source', 'out'): a.add_argument('--' + n, type=Path, required=True)
-    a.add_argument('--stress-provenance', type=Path,
-                   help="the framework's stress-ng build (tools/io/stress-ng's provenance.json): its binary_sha256 replaces the retained build's pin")
-    a = sub.add_parser('run')
-    a.add_argument('--backend', choices=('natemu', 'qemu'), default='natemu')
-    for n in ('executable', 'inputs', 'out', 'lock'): a.add_argument('--' + n, type=Path, required=True)
-    a.add_argument('--launch', type=Path, help="natemu: the framework's launch file (engine, machine.ram and vcpus, machine.transport, the [[disk]] disk0)")
-    a.add_argument('--build-manifest', type=Path)
-    args = p.parse_args()
-    for k, v in vars(args).items():
-        if isinstance(v, Path): setattr(args, k, v.resolve())
-    if args.action == 'self-check': return self_check()
-    if args.action == 'prepare': return prepare(args)
-    return run(args)
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    raise SystemExit(main())

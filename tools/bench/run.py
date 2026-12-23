@@ -45,8 +45,10 @@ sys.path.insert(0, str(ROOT))
 from testkit.boot_timing import time_boot  # noqa: E402  (the boot-timing harness)
 from testkit.launch import Natemu  # noqa: E402  (natemu starts only through testkit.launch)
 from testkit.launchfile import LaunchFile  # noqa: E402
-QMACHINE = 'pc-i440fx-11.1'   # what `pc` named in QEMU 11.1.2 (the November 14 round); pinned, as tests/io/run_io5.py's
-QCPU = 'Haswell,-pcid,-hle,-rtm,-invpcid,-tsc-deadline,-erms,-mca,-mce,+sha-ni,+adx,+clflushopt,+clwb,+smep,+umip'   # qcmp-20261103-01's like-for-like model
+from testkit.qemu_machine import QCPU, QMACHINE  # noqa: E402
+from testkit.system_counts import system_counts  # noqa: E402
+from testkit import qemu_machine  # noqa: E402
+from testkit import system_counts  # noqa: E402
 
 
 def fp_traps(stderr):
@@ -58,20 +60,6 @@ def fp_traps(stderr):
     names = ['ufe', 'ioe', 'other', 'check']; classes = ['add', 'mul', 'div', 'fma', 'cvt', 'fcmp', 'fcvtz', 'other']
     return dict(traps=sum(int(l[0]) for l in lines), steps=sum(int(l[1]) for l in lines),
                 by={names[c]: {classes[i % 8]: hist[i] for i in range(8 * c, 8 * c + 8) if hist[i]} for c in range(4)})
-
-
-def system_counts(stderr):
-    """Summed over vCPUs: the system instructions the resident ran, by kind (hex, natemu_abi::execution::system), the stack
-    alignment check's firings (`stack`) and the linker entries through a split block's cold code (`cold_exits`, split-check
-    plan step A; None from a natemu that does not print it); None if natemu printed no line."""
-    lines = re.findall(r'natemu-system-counts vcpu \d+ stack (\d+) kinds (\S*)(?: cold_exits (\d+))?', stderr)
-    if not lines: return None
-    kinds = {}
-    for _, ks, _ in lines:
-        for kv in filter(None, ks.split(',')):
-            k, v = kv.split(':'); kinds[k] = kinds.get(k, 0) + int(v)
-    cold = [int(l[2]) for l in lines if l[2]]
-    return dict(stack=sum(int(l[0]) for l in lines), kinds=kinds, cold_exits=sum(cold) if len(cold) == len(lines) else None)
 
 
 def unified_counts(stderr):
@@ -104,11 +92,15 @@ def main():
     ap.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE', help='natemu: passed on as --set KEY=VALUE (the bench harness turns the platform devices off with it)')
     ap.add_argument('--sample-us', type=int, help='natemu: sample every vCPU every N us into OUT/NAME.samples and OUT/NAME.objects (a profile; implies --perf-log; the launch names a `perf,profile` resident)')
     ap.add_argument('--sample-no-objects', action='store_true', help='with --sample-us: natemu writes no answers to OUT/NAME.objects (debug.profile.objects = false: what writing them costs)')
-    a = ap.parse_args()
+    sys.exit(boot(ap.parse_args()))
+
+
+def boot(a) -> int:
+    """One boot with the options of `a`: 0 verified (or QEMU capped), 1 not reached or not verified, 3 contended."""
     if a.sample_us is not None:
-        if a.emu != 'natemu' or a.sample_us < 1: ap.error('--sample-us N: natemu only, N at least 1')
+        if a.emu != 'natemu' or a.sample_us < 1: raise SystemExit('--sample-us N: natemu only, N at least 1')
         a.perf_log = True
-    if a.ram < 2 or a.ram % 2: ap.error('--ram must be a positive multiple of 2 MiB')
+    if a.ram < 2 or a.ram % 2: raise SystemExit('--ram must be a positive multiple of 2 MiB')
     out, name, emu, n, bench, cap = a.out, a.name, a.emu, a.vcpus, a.bench, a.cap
     jobs = a.jobs or n
     cmdline = f'console=ttyS0 earlyprintk=serial {"mitigations=off " if a.mitigations == "off" else ""}nokaslr bench={bench} jobs={jobs}' + (' ' + a.append if a.append else '') + \
@@ -118,7 +110,7 @@ def main():
     if os.path.exists(serial): os.remove(serial)
     vm = None
     if emu == 'natemu':
-        if not a.launch: ap.error('--emu natemu needs --launch')
+        if not a.launch: raise SystemExit('--emu natemu needs --launch')
         lf = LaunchFile.load(a.launch).set('boot.kernel.image', a.kernel).set('boot.kernel.initrd', a.initrd) \
             .set('boot.kernel.cmdline', cmdline).set('machine.vcpus', int(n)).set('machine.ram', f'{a.ram}M').set('serial.output', serial) \
             .set('debug.run.counters', True)    # natemu prints its trapped-FP and system-instruction counts on stderr at the end (whole boot, both runs)
@@ -128,8 +120,8 @@ def main():
             if a.sample_no_objects: lf.set('debug.profile.objects', False)
         vm = Natemu(a.natemu, lf, f'{out}/{name}', [w for kv in a.natemu_set for w in ('--set', kv)])
     else:
-        cmd = [a.qemu, '-nodefaults', '-machine', f'{QMACHINE},hpet=off,i8042=off,vmport=off', '-accel', f"tcg,thread={emu.split('-')[1]}",
-               '-cpu', 'max' if emu.endswith('-max') else QCPU, '-m', str(a.ram), '-smp', n, '-kernel', a.kernel, '-initrd', a.initrd, '-append', cmdline,
+        cmd = [a.qemu, '-nodefaults', '-machine', f'{qemu_machine.QMACHINE},hpet=off,i8042=off,vmport=off', '-accel', f"tcg,thread={emu.split('-')[1]}",
+               '-cpu', 'max' if emu.endswith('-max') else qemu_machine.QCPU, '-m', str(a.ram), '-smp', n, '-kernel', a.kernel, '-initrd', a.initrd, '-append', cmdline,
                '-display', 'none', '-monitor', 'none', '-serial', f'file:{serial}', '-no-reboot']
     # Trailing spaces distinguish START/START2; timestamps are read ends, not pre-process-query times.
     M = {k: None for k in ('START ', 'END ', 'START2 ', 'END2 ')}; text = ''; seen = [[], []]
@@ -193,7 +185,7 @@ def main():
     r1 = run('', M['START '], M['END '], seen[0], phase_bounds[0]); r2 = run('2', M['START2 '], M['END2 '], seen[1], phase_bounds[1])
     verified = r1['verified'] and r2['verified']
     start = M['START ']
-    rec = dict(name=name, emu=emu, vcpus=int(n), ram_mib=a.ram, bench=bench, jobs=int(jobs), reached=r1['reached'] and r2['reached'], verified=verified,
+    rec = dict(name=name, emu=emu, vcpus=int(n), ram_mib=a.ram, cmdline=cmdline, bench=bench, jobs=int(jobs), reached=r1['reached'] and r2['reached'], verified=verified,
                verified1=r1['verified'], verified2=r2['verified'], wall_s=r1['wall_s'], wall2_s=r2['wall_s'],
                wall_bounds_s=r1['wall_bounds_s'], wall2_bounds_s=r2['wall_bounds_s'], guest_s=r1['guest_s'],
                guest2_s=r2['guest_s'], rc_bench=r1['rc_bench'], rc_bench2=r2['rc_bench'], phases=r1['phases'], phases2=r2['phases'],
@@ -204,10 +196,10 @@ def main():
                cmd=cmd, stderr=stderr_path.read_text()[-300:])
     if a.sample_us: rec['sample_us'] = a.sample_us
     rec['fp_traps'] = fp_traps(stderr_path.read_text())
-    rec['system_counts'] = system_counts(stderr_path.read_text())
+    rec['system_counts'] = system_counts.system_counts(stderr_path.read_text())
     if (u := unified_counts(stderr_path.read_text())) is not None: rec['unified'] = u
     if emu != 'natemu':
-        rec['qemu'] = dict(version=subprocess.run([a.qemu, '--version'], capture_output=True, text=True).stdout.splitlines()[0], machine=QMACHINE, cpu=cmd[cmd.index('-cpu') + 1])
+        rec['qemu'] = dict(version=subprocess.run([a.qemu, '--version'], capture_output=True, text=True).stdout.splitlines()[0], machine=qemu_machine.QMACHINE, cpu=cmd[cmd.index('-cpu') + 1])
     # A boot stopped by the cap: which run it was in and how long that run had lasted, a lower bound on its time ("> cap").
     rec['capped'] = capped; rec['cap_s'] = cap
     if capped:
@@ -220,8 +212,8 @@ def main():
     # A QEMU baseline too slow for its cap is a result (recorded above), not a failure: if its benchmark had started and no
     # run that ended failed its verification. A boot that never reached START, or a failed run 1, is a failure as ever.
     if capped and emu != 'natemu' and M['START '] is not None and (not r1['reached'] or r1['verified']):
-        sys.exit(3 if others else 0)
-    sys.exit(1 if not verified else 3 if others else 0)
+        return 3 if others else 0
+    return 1 if not verified else 3 if others else 0
 
 
 if __name__ == '__main__':

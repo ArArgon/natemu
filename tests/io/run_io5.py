@@ -3,8 +3,8 @@
 6.12.107-1 kernel and initramfs, unchanged) used as an ordinary machine with disk, network and CPU busy at once.
 
     python3 tests/io/run_io5.py prepare --inputs DIR
-    python3 tests/io/run_io5.py run --backend natemu|qemu|kvm --inputs DIR --out DIR [--launch LAUNCH --natemu NATEMU]
-                                 [--vcpus 4] [--ram 8] [--mitigations-off] [--solo-build] [--i386] [--sample-us N]
+
+The boots are cases of tests/bench (tests/bench/io5_driver.py and run_census.py call `run`).
 
 natemu's settings come from the launch file (`--launch`, the bench case's table in family.toml): engine (fexc, runtime, the
 page-walk barriers), machine (RAM, vCPUs, transport), the serial console on the terminal, and the disk0, nic and rng devices.
@@ -68,9 +68,8 @@ import json
 import math
 import os
 from pathlib import Path
-import pty
+from types import SimpleNamespace
 import re
-import select
 import shlex
 import shutil
 import signal
@@ -80,31 +79,26 @@ import time
 
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
-from io_common import IMAGE_FORMATS, ROOT, VM_LOCK, check_image_format, overlay_create, digest, qcow2_input, qcow2_problems, raw_of, raw_shortfall, write_json
+from testkit.qemu_machine import QEMU, QMACHINE
+from io_common import (ROOT, VM_LOCK, check_image_format, overlay_create, digest, qcow2_input, qcow2_problems, raw_of,
+                       raw_shortfall, write_json)
 from testkit.cache import clone
+from debian_kernel import KERNEL_SHA, KVER
 from testkit.launch import stop_group
-from run_net_linux import lan_address
+from testkit.artifacts import BENCH_BUILDER
+from testkit import cloud_image  # noqa: E402
+from testkit import contention  # noqa: E402
+from testkit import guest_files  # noqa: E402
+from testkit import qemu_machine  # noqa: E402
 
 IMAGE = 'debian-13-nocloud-amd64-20260914-2601'
 IMAGE_URL = 'https://cloud.debian.org/images/cloud/trixie/20260914-2601'
 IMAGE_SHA512 = ('97b0ebbeb72ecc7713a50821cd0769f555c77aa94a262c1c42a9604977c4f242'
                 '9b6ed4b7b01d7a709feb69779cf4ad4cbf874f56b82b66ab5294193209314bcb')   # the .tar.xz, from SHA512SUMS
-KVER = '6.12.107+deb13-amd64'
-BZIMAGE_SHA = '2b2358b37674d2505350528875bb17afae2a36522a9e8a9417eaca65a7da0e08'      # = tools/play/build.sh's
 PYTHON = 'Python-3.13.18.tar.xz'
 PYTHON_SHA = 'abb0102e6d4ae027509bcb82327d9dd85515b44a3ba8ad538cfc5e9847029f68'
 LINUX_SHA = 'b1a2562be56e42afb3f8489d4c2a7ac472ac23098f1ef1c1e40da601f54625eb'        # linux-6.12.tar.xz, kernel.org sha256sums.asc
 SNAPSHOT = '20260915T000000Z'
-ROOT_PARTUUID = '19943023-2413-48ef-ae3d-c0972ee1b031'
-ROOT_OFFSET = 262144 * 512                                                           # partition 1 of the image's GPT
-DISK_BYTES = 16 << 30
-E2 = Path('/opt/homebrew/opt/e2fsprogs/sbin')
-QEMU = '/opt/homebrew/bin/qemu-system-x86_64'
-QCPU = 'Haswell,-pcid,-hle,-rtm,-invpcid,-tsc-deadline,-erms,-mca,-mce,+sha-ni,+adx,+clflushopt,+clwb,+smep,+umip'  # tools/bench
-CMDLINE = (f'root=PARTUUID={ROOT_PARTUUID} ro console=ttyS0,115200 consoleblank=0 '   # the image's grub entry minus tty0/earlyprintk
-           'systemd.set_credential=firstboot.locale:C.UTF-8 systemd.set_credential=firstboot.timezone:UTC '
-           'systemd.set_credential=firstboot.keymap:us systemd.set_credential=passwd.plaintext-password.root:natemu')
-PASSWORD = 'natemu'
 PYTESTS = ('test_os test_io test_fileio test_shutil test_tempfile test_subprocess test_threading test_socket test_select '
            'test_mmap test_sqlite3 test_zlib test_lzma test_bz2 test_hashlib test_json test_math test_re test_struct')
 REQUIRED = {'use': ('apt-update', 'apt-install', 'grow', 'fetch-python', 'configure', 'make', 'download', 'generate',
@@ -292,7 +286,6 @@ say df $(df -B1M --output=used / | tail -1) uptime=$(cut -d' ' -f1 /proc/uptime)
 
 KVM_DIR = 'natemu-io5-reference'      # on the x86 machine, in its user's home: the inputs (kept) and each run's folder (removed)
 KVM_NAME = f'natemu-io5-ref-{os.getpid()}'; KVM_RUN = f'{KVM_DIR}/run-{os.getpid()}'   # this run's container and folder there
-KVM_IMAGE = 'docker.io/library/debian@sha256:8f6a88feef3ed01a300dafb87f208977f39dccda1fd120e878129463f7fa3b8f'   # = testkit/artifacts.py BENCH_BUILDER
 
 
 def kvm_disk(args, make):
@@ -302,7 +295,7 @@ def kvm_disk(args, make):
     if not make: return subprocess.run(['ssh', host, f'docker rm -f {KVM_NAME} > /dev/null 2>&1; rm -rf {KVM_RUN}'])
     sh('ssh', host, f'mkdir -p {KVM_DIR}/inputs {KVM_RUN}')
     sh('rsync', '-S', *(args.inputs / n for n in ('disk.raw', 'vmlinuz', 'initrd.img')), f'{host}:{KVM_DIR}/inputs/')
-    sh('ssh', host, f'cd {KVM_RUN} && cp --sparse=always ../inputs/disk.raw disk.raw && chmod 666 disk.raw && truncate -s {DISK_BYTES} disk.raw && cp ../inputs/vmlinuz ../inputs/initrd.img .')
+    sh('ssh', host, f'cd {KVM_RUN} && cp --sparse=always ../inputs/disk.raw disk.raw && chmod 666 disk.raw && truncate -s {cloud_image.DISK_BYTES} disk.raw && cp ../inputs/vmlinuz ../inputs/initrd.img .')
 
 
 def kvm_load():
@@ -315,40 +308,16 @@ def kvm_load():
 def sh(*cmd, **kw): return subprocess.run([str(c) for c in cmd], check=True, **kw)
 
 
-def others():
-    """Other VMs running now (natemu, its test driver, QEMU) that are not this run's own: a timed run they overlap is
-    contended (recorded; its times are not comparable)."""
-    out = subprocess.run(['ps', '-axo', 'pid=,ppid=,command='], capture_output=True, text=True).stdout
-    mine = {os.getpid()}
-    rows = [l.split(None, 2) for l in out.splitlines() if len(l.split(None, 2)) == 3]
-    for _ in range(3):                                      # this runner's descendants
-        mine |= {int(p) for p, pp, _ in rows if int(pp) in mine}
-    return [c[:120] for p, _, c in rows if int(p) not in mine
-            and re.search(r'(/natemu|/natemu-host|qemu-system-x86_64)$', c.split()[0])]
-
-
-def serve_files(directory):
-    """An HTTP server for `directory` on the host's LAN address and a free port (other runners use 8000): the server and
-    the guest's "address:port"."""
-    import socket
-    with socket.socket() as s:
-        s.bind((lan_address(), 0))
-        port = s.getsockname()[1]
-    server = subprocess.Popen([sys.executable, '-m', 'http.server', '-b', lan_address(), str(port)], cwd=directory,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    return server, f'{lan_address()}:{port}'
-
-
 def prepare(inputs):
     inputs.mkdir(parents=True, exist_ok=True)
     tarball = inputs / f'{IMAGE}.tar.xz'
     if not tarball.exists(): sh('curl', '-fsSL', '-o', tarball, f'{IMAGE_URL}/{IMAGE}.tar.xz')
     assert subprocess.run(['shasum', '-a', '512', tarball], capture_output=True, text=True, check=True).stdout.split()[0] == IMAGE_SHA512
     if not (inputs / 'disk.raw').exists(): sh('tar', '-C', inputs, '-xJf', tarball, 'disk.raw')
-    image = f'{inputs / "disk.raw"}?offset={ROOT_OFFSET}'
+    image = f'{inputs / "disk.raw"}?offset={cloud_image.ROOT_OFFSET}'
     for name, src in (('vmlinuz', f'/boot/vmlinuz-{KVER}'), ('initrd.img', f'/boot/initrd.img-{KVER}')):
-        if not (inputs / name).exists(): sh(E2 / 'debugfs', '-R', f'dump {src} {inputs / name}', image, capture_output=True)
-    assert digest(inputs / 'vmlinuz') == BZIMAGE_SHA
+        if not (inputs / name).exists(): sh(cloud_image.E2 / 'debugfs', '-R', f'dump {src} {inputs / name}', image, capture_output=True)
+    assert digest(inputs / 'vmlinuz') == KERNEL_SHA
     if not (inputs / PYTHON).exists():
         sh('curl', '-fsSL', '-o', inputs / PYTHON, f'https://www.python.org/ftp/python/3.13.18/{PYTHON}')
     assert digest(inputs / PYTHON) == PYTHON_SHA
@@ -357,7 +326,7 @@ def prepare(inputs):
 
 
 def command(args, disk, cache, phase='use'):
-    cmdline = CMDLINE + (' mitigations=off' if args.mitigations_off else '') + (' natemu.profile=1' if getattr(args, 'sample_us', None) else '')
+    cmdline = cloud_image.CMDLINE + (' mitigations=off' if args.mitigations_off else '') + (' natemu.profile=1' if getattr(args, 'sample_us', None) else '')
     if args.backend == 'natemu':   # the framework's launch with this launch's run-time settings, natemu's files in OUT/PHASE/
         lf = (LaunchFile.load(args.launch).set('boot.kernel.image', str(args.inputs / 'vmlinuz')).set('boot.kernel.initrd', str(args.inputs / 'initrd.img'))
               .set('boot.kernel.cmdline', cmdline).set('disk.disk0.path', str(disk)).set('engine.compile_cache', str(cache)))
@@ -375,19 +344,14 @@ def command(args, disk, cache, phase='use'):
                  '> /etc/apt/sources.list; apt-get -o Acquire::Retries=5 update -qq > /dev/null 2>&1 && apt-get -o Acquire::Retries=5 install -y -qq '
                  f'--no-install-recommends qemu-system-x86 > /dev/null 2>&1 && echo "IO5 reference $(qemu-system-x86_64 --version | head -1 | tr " " _) '
                  f'$(grep -m1 "model name" /proc/cpuinfo | cut -d: -f2 | tr " " _) host-kernel=$(uname -r)" && exec {qemu}')
-        return ['ssh', '-tt', os.environ['NATEMU_X86_HOST'], f'docker run --rm -it --name {KVM_NAME} --device /dev/kvm -v $HOME/{KVM_RUN}:/b {KVM_IMAGE} sh -c {shlex.quote(guest)}']
-    # The other QEMU baselines' board and disk (run_fio_baselines.py): pinned machine version, one virtio-blk queue as natemu.
-    return [QEMU, '-nodefaults', '-machine', 'pc-i440fx-11.1,hpet=off,i8042=off,vmport=off', '-accel', 'tcg,thread=multi',
-            '-cpu', QCPU, '-m', str(args.ram * 1024), '-smp', str(args.vcpus), '-kernel', args.inputs / 'vmlinuz',
+        return ['ssh', '-tt', os.environ['NATEMU_X86_HOST'], f'docker run --rm -it --name {KVM_NAME} --device /dev/kvm -v $HOME/{KVM_RUN}:/b {BENCH_BUILDER} sh -c {shlex.quote(guest)}']
+    # The other QEMU baselines' board and disk : pinned machine version, one virtio-blk queue as natemu.
+    return [qemu_machine.QEMU, '-nodefaults', '-machine', f'{QMACHINE},hpet=off,i8042=off,vmport=off', '-accel', 'tcg,thread=multi',
+            '-cpu', qemu_machine.QCPU, '-m', str(args.ram * 1024), '-smp', str(args.vcpus), '-kernel', args.inputs / 'vmlinuz',
             '-initrd', args.inputs / 'initrd.img', '-append', cmdline, '-display', 'none', '-monitor', 'none',
             '-serial', 'stdio', '-no-reboot', '-drive', f'file={disk},format={"qcow2" if str(disk).endswith(".qcow2") else "raw"},if=none,id=d,cache=writeback,aio=threads',
             '-device', 'virtio-blk-pci,drive=d,num-queues=1', '-netdev', 'user,id=n', '-device', 'virtio-net-pci,netdev=n',
             '-device', 'virtio-rng-pci']
-
-
-def stderr_log(work, phase):
-    """A launch's standard error: WORK/PHASE/stderr.log (natemu's launch.toml and stdout.log beside it)."""
-    return work / phase / 'stderr.log'
 
 
 def argv(cmd):
@@ -395,68 +359,12 @@ def argv(cmd):
     return cmd.argv if isinstance(cmd, Natemu) else [str(c) for c in cmd]
 
 
-def launch(cmd, work, phase, host, limit, script='io5'):
-    """Boot, log in on the console, run SCRIPT.sh PHASE HOST (served from `host`), power off. Returns (exit status, timed
-    out, seconds). `cmd` is natemu (a `Natemu` whose launch puts COM1 on its pty console, serial.stdin) or another
-    backend's command line, run on a pty here. The script's console markers start with "SCRIPT-upper-cased " ("IO5 ");
-    tests/bench/run_paper.py runs its own script through this too."""
-    tag = script.upper().encode()
-    log = open(work / f'serial-{phase}.log', 'wb')
-    # Host arrival time of each marker line on CLOCK_UPTIME_RAW, natemu's perf-log clock (Python's monotonic_ns counts from
-    # process start on macOS).
-    stamps = open(work / f'markers-{phase}.tsv', 'w'); pending = b''
-    if isinstance(cmd, Natemu):
-        p = cmd.start().proc; master = cmd.console
-        assert master is not None, "natemu's launch must put COM1 on the console (serial.stdin)"
-    else:
-        stderr_log(work, phase).parent.mkdir(exist_ok=True)
-        master, slave = pty.openpty()
-        p = subprocess.Popen([str(c) for c in cmd], stdin=slave, stdout=slave, stderr=open(stderr_log(work, phase), 'wb'),
-                             start_new_session=True)
-        os.close(slave)
-    t0 = time.time(); deadline = t0 + limit; buf = b''
-    # The serial line ends lines with \r\r\n; the end marker is computed in the guest so the echoed command cannot match.
-    steps = ((rb'login: $', 'root\n'), (rb'Password: $', PASSWORD + '\n'), (rb'# $',
-             f'curl -fsS http://{host}/{script}.sh -o /root/{script}.sh && bash /root/{script}.sh {phase} {host}; '
-             f'echo {tag.decode()}-$((40+2))-END\n'),
-             (tag + rb'-42-END\r*\n', 'poweroff\n'))
-    timed_out = False
-    try:
-        for pattern, text in steps:
-            while not re.search(pattern, buf):
-                if time.time() > deadline or p.poll() is not None: raise TimeoutError(pattern)
-                if select.select([master], [], [], 1)[0]:
-                    try: data = os.read(master, 65536)
-                    except OSError: data = b''
-                    log.write(data); log.flush(); buf = (buf + data)[-4096:]
-                    pending += data; *lines, pending = pending.split(b'\n')
-                    for line in lines:
-                        if tag + b' ' in line:   # a terminal escape can precede the first marker after the command line
-                            marker = line[line.index(tag + b' '):].decode(errors='replace').strip()
-                            stamps.write(f'{time.clock_gettime_ns(time.CLOCK_UPTIME_RAW)}\t{marker}\n'); stamps.flush()
-            buf = b''; os.write(master, text.encode())
-        while p.poll() is None and time.time() < deadline:
-            if select.select([master], [], [], 1)[0]:
-                try: log.write(os.read(master, 65536))
-                except OSError: pass
-        timed_out = p.poll() is None
-    except TimeoutError as e:
-        timed_out = p.poll() is None
-        print(f'  {phase}: no {e.args[0]!r}', flush=True)
-    if isinstance(cmd, Natemu): cmd.stop()
-    else:
-        if p.poll() is None: stop_group(p)
-        os.close(master)
-    log.close(); stamps.close()
-    return p.wait(), timed_out, round(time.time() - t0, 1)
-
-
 def offline(disk, work, phase):
     """Problems found on the stopped disk: e2fsck -fn, the superblock state, and the guest's logs copied out."""
-    image = f'{disk}?offset={ROOT_OFFSET}'
-    fsck = subprocess.run([E2 / 'e2fsck', '-fn', image], capture_output=True, text=True)
+    image = f'{disk}?offset={cloud_image.ROOT_OFFSET}'
+    fsck = subprocess.run([cloud_image.E2 / 'e2fsck', '-fn', image], capture_output=True, text=True)
     # The superblock header (dumpe2fs does not take the ?offset= device form; debugfs does).
-    stats = subprocess.run([E2 / 'debugfs', '-R', 'stats', image], capture_output=True, text=True)
+    stats = subprocess.run([cloud_image.E2 / 'debugfs', '-R', 'stats', image], capture_output=True, text=True)
     header = stats.stdout + stats.stderr
     (work / f'fsck-{phase}.log').write_text(fsck.stdout + fsck.stderr + header)
     problems = [] if fsck.returncode == 0 else [f'e2fsck -fn exit {fsck.returncode}']
@@ -464,7 +372,7 @@ def offline(disk, work, phase):
     if not re.search(r'^Filesystem state:\s+clean$', header, re.M) or 'needs_recovery' in header:
         problems.append('superblock: not clean')
     out = work / f'guest-{phase}'; out.mkdir()
-    subprocess.run([E2 / 'debugfs', '-R', f'rdump /root/io5 {out}', image], capture_output=True)
+    subprocess.run([cloud_image.E2 / 'debugfs', '-R', f'rdump /root/io5 {out}', image], capture_output=True)
     if (out / 'io5/manifest').exists(): shutil.move(out / 'io5/manifest', work / f'manifest-{phase}')
     for name in (f'dmesg-{phase}.log', f'journal-err-{phase}.log'):
         if not (out / 'io5' / name).exists(): problems.append(f'{name} not copied out'); continue
@@ -506,7 +414,7 @@ def judge(work, phase, code, timed_out, i386=False, reference=False):
         if not reference:
             if values.get('i386-check', ['?'])[0] != I386_CHECK: problems.append(f'i386 check {values.get("i386-check")}: not the x86 reference\'s {I386_CHECK}')
             problems += [f'i386 check, x87: {p}' for p in x87_far([l for l in check if l.startswith('x87: ')])]
-    if 'natemu: network:' in stderr_log(work, phase).read_text(errors='replace'): problems.append('natemu network guest-error lines')
+    if 'natemu: network:' in cloud_image.stderr_log(work, phase).read_text(errors='replace'): problems.append('natemu network guest-error lines')
     return {'steps': steps, 'values': values, 'problems': problems}
 
 
@@ -535,11 +443,11 @@ def run(args):
     recorded = json.loads((args.inputs / 'inputs.json').read_text())
     for name in ('disk.raw', 'vmlinuz', 'initrd.img', PYTHON): assert digest(args.inputs / name) == recorded[name], name
     disk = args.out / ('disk.qcow2' if qcow else 'disk.raw')
-    if overlay: overlay_create(args.inputs / 'disk.raw', disk, DISK_BYTES)
+    if overlay: overlay_create(args.inputs / 'disk.raw', disk, cloud_image.DISK_BYTES)
     elif qcow:   # prepared once per inputs directory: preallocated metadata, grown to 16 GiB (also preallocated metadata)
-        prep = qcow2_input(args.inputs / 'disk.raw', args.inputs / 'disk.qcow2', DISK_BYTES); print(f'qcow2 input: {prep:.1f}s (0 = reused)', flush=True)
+        prep = qcow2_input(args.inputs / 'disk.raw', args.inputs / 'disk.qcow2', cloud_image.DISK_BYTES); print(f'qcow2 input: {prep:.1f}s (0 = reused)', flush=True)
         sh('cp', '-c', args.inputs / 'disk.qcow2', disk)
-    else: sh('cp', '-c', args.inputs / 'disk.raw', disk); os.truncate(disk, DISK_BYTES)
+    else: sh('cp', '-c', args.inputs / 'disk.raw', disk); os.truncate(disk, cloud_image.DISK_BYTES)
     serve = args.out / 'serve'; serve.mkdir()
     (serve / 'io5.sh').write_text(GUEST.replace('@PYSHA@', PYTHON_SHA).replace('@KSHA@', LINUX_SHA)
                                   .replace('@PYTESTS@', PYTESTS).replace('@SNAP@', SNAPSHOT)
@@ -547,11 +455,11 @@ def run(args):
                                   .replace('@I386@', '1' if args.i386 else '0').replace('@I386TESTS@', I386TESTS))
     (serve / 'check.py').write_text(CHECK)
     clone(args.inputs / PYTHON, serve / 'py.tar.xz')
-    server, host = serve_files(serve)
+    server, host = guest_files.serve_files(serve)
     result = {'image_format': args.image_format, 'transport': args.transport, 'qcow2_prep_seconds': prep if qcow and not overlay else None, 'backend': args.backend, 'vcpus': args.vcpus, 'ram_gib': args.ram, 'host': host, 'inputs': recorded,
               'speculation_barriers': args.speculation_barriers, 'mitigations_off': args.mitigations_off, 'solo_build': args.solo_build, 'i386': args.i386, 'perf_log': args.perf_log, **({'sample_us': args.sample_us} if getattr(args, 'sample_us', None) else {}), 'command': argv(command(args, disk, 'CACHE')),
               'natemu': digest(args.natemu or ROOT / 'target/release/natemu') if args.backend == 'natemu' else None,
-              'qemu': subprocess.run([QEMU, '--version'], capture_output=True, text=True).stdout.splitlines()[0] if args.backend == 'qemu' else None, 'phases': {}}
+              'qemu': subprocess.run([qemu_machine.QEMU, '--version'], capture_output=True, text=True).stdout.splitlines()[0] if args.backend == 'qemu' else None, 'phases': {}}
     try:
         time.sleep(1); assert server.poll() is None, 'http server'
         if args.backend == 'kvm': kvm_disk(args, True)
@@ -559,9 +467,9 @@ def run(args):
             fcntl.flock(lock, fcntl.LOCK_EX)
             for phase, limit in (('use', args.limit), ('verify', 1800)):
                 print(f'{phase}: launching', flush=True)
-                before = others(); load = [kvm_load()] if args.backend == 'kvm' else None
-                code, timed_out, seconds = launch(command(args, disk, args.out / 'compile-cache', phase), args.out, phase, host, limit)
-                contended = before + others()
+                before = contention.others(); load = [kvm_load()] if args.backend == 'kvm' else None
+                code, timed_out, seconds = cloud_image.launch(command(args, disk, args.out / 'compile-cache', phase), args.out, phase, host, limit)
+                contended = before + contention.others()
                 if load:   # other work on the x86 machine: this boot's times are indicative only (after: the VM's own load is in it)
                     load.append(kvm_load())
                     try: busy = phase == 'use' and float(load[0]['load'].split()[0]) > 1 or any(x['containers'] for x in load)
@@ -597,7 +505,6 @@ def run(args):
     write_json(args.out / 'result.json', result)
     print('PASS' if result['pass'] else 'FAIL', args.out)
     return 0 if result['pass'] else 1
-
 
 
 # profile: one step per boot from a snapshot disk (a kept `run --keep-disk` disk: packages installed, /root/py.tar.xz,
@@ -662,7 +569,7 @@ def profile(args):
     (serve / 'io5.sh').write_text(PROFILE.replace('@PYTESTS@', PYTESTS).replace('@KSHA@', LINUX_SHA))
     shutil.copy(ROOT / 'tests/io/io5_micro.c', serve / 'm.c')
     if os.environ.get('NATEMU_PROFILE_C'): shutil.copy(os.environ['NATEMU_PROFILE_C'], serve / 'x.c')
-    server, host = serve_files(serve)
+    server, host = guest_files.serve_files(serve)
     windows, ok, allocated, contended = {}, True, {}, {}
     try:
         time.sleep(1); assert server.poll() is None, 'http server'
@@ -672,16 +579,16 @@ def profile(args):
                 disk = args.out / f'disk-{step}.raw'; sh('cp', '-c', args.snapshot, disk); disk.chmod(0o644)   # the snapshot is read-only
                 kept = os.environ.get('NATEMU_PROFILE_CACHE')       # a cache kept between launches (warm from the second)
                 cache = Path(kept) if kept else args.out / f'compile-cache-{step}'          # cold: a new cache per boot
-                before = others()
-                code, timed_out, seconds = launch(command(args, disk, cache, step), args.out, step, host, args.limit)
-                if before or others():
-                    contended[step] = before + others()
+                before = contention.others()
+                code, timed_out, seconds = cloud_image.launch(command(args, disk, cache, step), args.out, step, host, args.limit)
+                if before or contention.others():
+                    contended[step] = before + contention.others()
                     print(f'  {step}: CONTENDED by {contended[step]}', flush=True)
                 logs = args.out / f'guest-{step}'; logs.mkdir()   # the guest's step logs, before the clone goes
-                subprocess.run([E2 / 'debugfs', '-R', f'rdump /root/io5p {logs}', f'{disk}?offset={ROOT_OFFSET}'], capture_output=True)
+                subprocess.run([cloud_image.E2 / 'debugfs', '-R', f'rdump /root/io5p {logs}', f'{disk}?offset={cloud_image.ROOT_OFFSET}'], capture_output=True)
                 allocated[step] = disk.stat().st_blocks * 512
                 if step == 'trim':
-                    fsck = subprocess.run([E2 / 'e2fsck', '-fn', f'{disk}?offset={ROOT_OFFSET}'], capture_output=True, text=True)
+                    fsck = subprocess.run([cloud_image.E2 / 'e2fsck', '-fn', f'{disk}?offset={cloud_image.ROOT_OFFSET}'], capture_output=True, text=True)
                     (args.out / 'fsck-trim.log').write_text(fsck.stdout + fsck.stderr); ok &= fsck.returncode == 0
                 disk.unlink()
                 if not kept: shutil.rmtree(cache, ignore_errors=True)
@@ -706,32 +613,29 @@ def profile(args):
     return 0 if ok else 1
 
 
+def options(**given):
+    """What `run` reads, for its drivers (tests/bench/io5_driver.py, run_census.py): `backend`, `inputs` and `out` are theirs to give."""
+    a = SimpleNamespace(natemu=None, launch=None, vcpus=4, ram=8, limit=7200, mitigations_off=False, solo_build=False, i386=False,
+                        perf_log=False, sample_us=None, lock=VM_LOCK, keep_disk=False, image_format='raw', natemu_set=[])
+    vars(a).update(given)
+    if a.backend == 'natemu' and a.launch is None: raise ValueError('backend natemu needs a launch')
+    if a.sample_us is not None:
+        if a.backend != 'natemu' or a.sample_us < 1: raise ValueError('sample_us: natemu only, at least 1')
+        a.perf_log = True
+    return a
+
+
 def main():
     a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = a.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('prepare'); p.add_argument('--inputs', type=Path, required=True)
-    r = sub.add_parser('run')
-    r.add_argument('--backend', choices=('natemu', 'qemu', 'kvm'), required=True, help='kvm: on the x86 reference machine NATEMU_X86_HOST (ssh, Docker, /dev/kvm), which records --i386\'s check; console checks only')
-    r.add_argument('--inputs', type=Path, required=True); r.add_argument('--out', type=Path, required=True)
-    r.add_argument('--natemu', type=Path, help='the natemu binary (default: target/release/natemu)')
-    r.add_argument('--launch', type=Path, help="natemu: the framework's launch file (see the docstring)")
-    r.add_argument('--vcpus', type=int, default=4, help='qemu, kvm')
-    r.add_argument('--ram', type=int, default=8, help='GiB; qemu, kvm'); r.add_argument('--limit', type=int, default=7200, help='use-phase seconds')
-    r.add_argument('--mitigations-off', action='store_true', help='add mitigations=off to the kernel command line (both backends)')
-    r.add_argument('--solo-build', action='store_true', help='diagnostic: after the manifest, configure and make the source again alone')
-    r.add_argument('--i386', action='store_true', help='the 32-bit toolchain build: configure and make alone (no loops or tests), then again by a Debian i386 userland installed in /i386')
-    r.add_argument('--perf-log', action='store_true', help='natemu: write each launch\'s timing log to OUT/perf-PHASE.log')
-    r.add_argument('--sample-us', type=int, help='natemu: sample every vCPU every N us into OUT/sample-PHASE.samples and .objects '
-                   '(EL0 sampler; a profile; implies --perf-log; pass a `perf,profile` resident as --runtime); adds natemu.profile=1 to the kernel command line')
-    r.add_argument('--lock', type=Path, default=VM_LOCK); r.add_argument('--keep-disk', action='store_true')
-    r.add_argument('--image-format', choices=IMAGE_FORMATS, default='raw', help='raw (default), qcow2 or overlay (see the docstring)')
-    r.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE', help='natemu: passed on as --set KEY=VALUE (the bench harness turns the platform devices off with it)')
     f = sub.add_parser('profile', help='one step per boot from a snapshot disk, with the timing log')
     f.add_argument('--snapshot', type=Path, required=True); f.add_argument('--inputs', type=Path, required=True)
     f.add_argument('--out', type=Path, required=True); f.add_argument('--steps', nargs='+', required=True,
                    choices=('boot', 'configure', 'configure2', 'micro', 'cfile', 'forkexec', 'forkexit', 'trap-pcmp', 'trap-rdtsc', 'trap-seg', 'trap-loop', 'trap-none', 'make', 'make-net', 'make-disk', 'make-rng', 'pytest', 'timerfd', 'trim'))
     f.add_argument('--launch', type=Path, help="natemu: the framework's launch file (engine.runtime a `perf` build for 5 ms bucket snapshots)")
     f.add_argument('--natemu', type=Path, help='the natemu binary (default: target/release/natemu)')
+    f.add_argument('--qemu', default=QEMU, help='the QEMU binary')
     f.add_argument('--vcpus', type=int, default=4, help='qemu'); f.add_argument('--ram', type=int, default=8, help='GiB; qemu'); f.add_argument('--limit', type=int, default=3600)
     f.add_argument('--mitigations-off', action='store_true')
     f.add_argument('--lock', type=Path, default=VM_LOCK)
@@ -743,11 +647,6 @@ def main():
     if args.cmd == 'prepare': prepare(args.inputs); return 0
     if args.backend == 'natemu' and args.launch is None: a.error('--backend natemu needs --launch')
     if args.cmd == 'profile': signal.signal(signal.SIGTERM, lambda *_: sys.exit(3)); return profile(args)
-    if args.sample_us is not None:
-        if args.backend != 'natemu' or args.sample_us < 1: a.error('--sample-us N: natemu only, N at least 1')
-        args.perf_log = True
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(3))
-    return run(args)
 
 
 if __name__ == '__main__':

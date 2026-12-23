@@ -17,6 +17,7 @@ One line per page, sorted within its section, so that appends from parallel task
 - `docs/superpowers/specs/2026-09-02-research-reset-design.md`: research reset design of September 2, 2026; done.
 - `docs/superpowers/specs/2026-12-02-docs-cleanup-design.md`: MU docs clean-up design; done (in commit dc047a4c).
 - `docs/superpowers/specs/2026-12-02-test-framework-cleanup-design.md`: MU test-framework clean-up design; done (in commit dc047a4c).
+- `docs/superpowers/specs/2026-12-02-test-drivers-design.md`: test drivers design; built, how it works is in dev/testing.md (in commit bca89f97).
 - `docs/superpowers/specs/2026-12-13-promotion-foundation.md`: promotion in the unified code store design spec; done (in commit 125f2862).
 
 ## Decisions and research tracks
@@ -217,6 +218,7 @@ One line per page, sorted within its section, so that appends from parallel task
 - `docs/work/contracts.md` — October 26 validation contract inventory; superseded (in `1e920d12`)
 - `docs/work/correctness-backlog.md` — November 7 CPU/RAM correctness backlog; superseded (in `1e920d12`)
 - `docs/work/programs.md` — October 26 validation suite program inventory; superseded (in `1e920d12`)
+- `docs/work/test-drivers-migration.md` — migration plan of the test drivers; done, open items in work/test-migration-findings.md (in `bca89f97`)
 
 ## Guide
 

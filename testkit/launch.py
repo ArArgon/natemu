@@ -1,7 +1,8 @@
-"""The one place a test starts natemu or natemu-host (docs/dev/testing.md, "A case's launch").
+"""The one place a test starts natemu, a VM (docs/dev/testing.md, "A case's launch"): Natemu.start. natemu-host starts in
+testkit.program_harness (testkit/tests/test_layout.py).
 
-natemu reads every setting from its launch file and `--set KEY=VALUE`; it reads no environment variable. A script gets
-the framework's rendered launch as `--launch {launch}`, edits what it decides at run time and starts natemu:
+natemu reads every setting from its launch file and `--set KEY=VALUE`; it reads no environment variable. A test takes
+the framework's rendered launch file, sets what it decides at run time and starts natemu (a driver through `ctx.natemu`):
 
     lf = LaunchFile.load(a.launch).set('boot.kernel.cmdline', cmdline).set('disk.root.path', overlay)
     with Natemu(n.stub, lf, out / 'boot-1') as vm:
@@ -9,7 +10,7 @@ the framework's rendered launch as `--launch {launch}`, edits what it decides at
         ...
     status, reason, text = vm.exit_status, vm.stop_reason, vm.serial()
 
-natemu-host takes the same format: `[host, '--config', launch, *sets({...}), runtime, 'run-program', ...]`.
+natemu-host takes the same format (testkit.program_harness.command).
 """
 import os
 import pathlib
@@ -21,6 +22,7 @@ import time
 from typing import Sequence
 
 from testkit.launchfile import LaunchError, LaunchFile
+from testkit.settings import word
 
 POLL = 0.1
 STOP_GRACE = 5.0            # seconds between SIGTERM and SIGKILL
@@ -29,11 +31,7 @@ _STOP = re.compile(r'^natemu: ([A-Z]\w*(?:\(.*\))?)\s*$', re.M)
 
 def sets(settings: dict[str, object]) -> list[str]:
     """`--set KEY=VALUE` words for natemu or natemu-host: booleans as true/false, lists comma-joined."""
-    def text(v):
-        if isinstance(v, bool): return 'true' if v else 'false'
-        if isinstance(v, (list, tuple)): return ','.join(text(x) for x in v)
-        return str(v)
-    return [w for k, v in settings.items() for w in ('--set', f'{k}={text(v)}')]
+    return [w for k, v in settings.items() for w in ('--set', f'{k}={word(v)}')]
 
 
 def stop_group(process: subprocess.Popen, grace: float = 2.0) -> None:
@@ -72,6 +70,7 @@ class Natemu:
         self.launch = launch if isinstance(launch, LaunchFile) else LaunchFile.load(launch)
         self.proc: subprocess.Popen | None = None
         self.console: int | None = None
+        self.case = self.record = None          # the case's settings and this VM's record (testkit.settings), once started
 
     @property
     def argv(self) -> list[str]:
@@ -79,9 +78,13 @@ class Natemu:
         return [str(self.binary), '--config', str(self.workdir / 'launch.toml'), *self.sets]
 
     def start(self) -> 'Natemu':
+        if case := self.launch.now():           # this VM's settings: the run's --set meets what the script set
+            r, self.record = case.start(self.workdir.name, self.sets)
+            self.case, self.sets = case, r.words
+            if case.changed: self.launch.table = r.table
         if not self.launch.get('engine.compile_cache'):
             raise LaunchError('the launch names no engine.compile_cache: every launch gets the framework\'s cache '
-                              '(the rendered {launch}) or "off"')
+                              '(the rendered launch file) or "off"')
         self.workdir.mkdir(parents=True, exist_ok=True)
         stdin, stdout, tty = self.stdin, self.stdout, None
         if self.launch.get('serial.stdin') and stdin is None and stdout is None:
@@ -92,9 +95,9 @@ class Natemu:
         self.launch.save(self.workdir / 'launch.toml')
         try:
             with open(self.workdir / 'stdout.log', 'wb') as out, open(self.workdir / 'stderr.log', 'wb') as err:
-                self.proc = subprocess.Popen(self.argv, stdin=subprocess.DEVNULL if stdin is None else stdin,
-                                             stdout=out if stdout is None else stdout, stderr=err,
-                                             start_new_session=True, preexec_fn=self.preexec_fn)
+                how = dict(stdin=subprocess.DEVNULL if stdin is None else stdin, stdout=out if stdout is None else stdout,
+                           stderr=err, start_new_session=True, preexec_fn=self.preexec_fn)
+                self.proc = subprocess.Popen(self.argv, **how)
         finally:
             if tty is not None: os.close(tty)
         return self
@@ -161,6 +164,7 @@ class Natemu:
                 self.proc.wait()
         self._signal(signal.SIGKILL)            # whatever the group left behind
         if self.console is not None: os.close(self.console); self.console = None
+        if self.record: self.case.confirm(self.record, self.stderr())
         return self.proc.returncode
 
     def _signal(self, sig: int) -> None:

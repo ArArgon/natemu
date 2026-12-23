@@ -221,3 +221,81 @@ sha256 = "fcc0f623708ddbd7656df152510ba018bad618bfc99879e73809255fb11a48ff"
 [resource.geekbench-tarball]
 urls = ["https://cdn.geekbench.com/Geekbench-7.1.2-Linux.tar.gz"]
 sha256 = "95bf6b6daaa69114fec0f512220e2465600151bd75af799a6548dcf427247c5f"
+
+# Tools: what this Mac must have installed. The framework checks them before a run starts anything, also when all they
+# make is cached, and never installs one (docs/dev/testing.md, "What a case uses"). A case names the ones its scripts
+# start in `uses`; `used_by` names the builds and inputs the framework makes with one, so their cases need it too.
+#   brew = "FORMULA", or install = "what to do"
+#   programs = [...]   names looked up on PATH, or lists of names and paths of which one must exist
+#   files = [...]      paths (globs), or lists of them of which one must exist
+[tool.xcode]
+install = "xcode-select --install"
+programs = ["clang", "cc", "xcrun", "codesign", "objdump", "git"]
+used_by = ["natemu", "fexc", "qemu-system", "qemu-plugins", "census-plugin", "nextest-build", "hvf-asid"]
+
+[tool.rust]
+install = "rustup, from https://rustup.rs (it fetches the pinned toolchain by itself)"
+programs = ["cargo", "rustup"]
+used_by = ["natemu", "nextest-build"]
+
+[tool.cmake]
+brew = "cmake"
+programs = ["cmake"]
+used_by = ["fexc"]
+
+[tool.ninja]
+brew = "ninja"
+programs = ["ninja"]
+used_by = ["fexc", "qemu-system", "qemu-plugins", "qemu-arm64"]
+
+# The QEMU builds link Homebrew's libraries, so they need them to run, not only to build.
+[tool.glib]
+brew = "glib"
+files = ["/opt/homebrew/opt/glib"]
+used_by = ["qemu-system", "qemu-plugins", "qemu-arm64", "census-plugin"]
+
+[tool.pixman]
+brew = "pixman"
+files = ["/opt/homebrew/opt/pixman"]
+used_by = ["qemu-system", "qemu-plugins", "qemu-arm64"]
+
+[tool.libslirp]
+brew = "libslirp"
+files = ["/opt/homebrew/opt/libslirp"]
+used_by = ["qemu-system", "qemu-plugins", "qemu-arm64"]
+
+[tool.pkgconf]
+brew = "pkgconf"
+files = ["/opt/homebrew/opt/pkgconf"]
+used_by = ["qemu-system", "qemu-plugins", "qemu-arm64", "census-plugin"]
+
+[tool.dtc]
+brew = "dtc"
+files = ["/opt/homebrew/opt/dtc"]
+used_by = ["qemu-arm64"]
+
+[tool.zstd]
+brew = "zstd"
+programs = [["zstd", "/opt/homebrew/bin/zstd", "/usr/local/bin/zstd"]]
+used_by = ["qemu-system", "qemu-plugins", "qemu-arm64", "desktop-inputs", "kernel-symbols"]
+
+[tool.nasm]
+brew = "nasm"
+programs = ["nasm", "ndisasm"]
+used_by = ["input-root"]
+
+[tool.iasl]
+brew = "acpica"
+programs = [["iasl", "/opt/homebrew/bin/iasl"]]
+
+[tool.e2fsprogs]
+brew = "e2fsprogs"
+files = ["/opt/homebrew/opt/e2fsprogs/sbin/mke2fs", "/opt/homebrew/opt/e2fsprogs/sbin/e2fsck", "/opt/homebrew/opt/e2fsprogs/sbin/debugfs"]
+used_by = ["input-root", "io5-inputs", "geekbench-inputs", "debian-cloud"]
+
+# Not needed on a Mac that sends its amd64 builds to an x86 machine ([build] builder, [bench] builder for bench-image).
+[tool.container]
+brew = "container"
+programs = ["container"]
+used_by = ["input-root", "campaign-image", "bench-image", "display-inputs", "glmark2-inputs", "web-tooling-inputs",
+           "speedometer-inputs", "desktop-inputs", "ovmf", "ovmf-24mhz", "kvm-unit-tests"]

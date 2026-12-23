@@ -2,8 +2,7 @@
 """OVMF (edk2-stable202608, OvmfPkgX64, DEBUG, no SMM, no Secure Boot) from its reset vector to SEC's first
 instruction in 64-bit mode, on the references (docs/dev/real-code-suites.md).
 
-    tests/boot/run_ovmf.py --backend qemu|kvm [--entries reset main32] --out DIR
-    tests/boot/run_ovmf.py --backend natemu --launch LAUNCH [--entries reset main32] --out DIR
+Parameters: `backend` (qemu, kvm, natemu) and `entries` (reset, main32).
 
 The image comes from the framework's build (NATEMU_INPUT_OVMF, tests/boot/built_inputs.py: OVMF.fd, SECFV.Fv.map and
 provenance.json). SEC's entry is the SecMain line of SECFV.Fv.map (the address the reset vector itself finds in the
@@ -24,20 +23,21 @@ there), and the debug port's lines up to SEC's first. Its key: the entry, the ba
 the image's upstream (provenance.json), never the built image's hash. Judged by `judge` against what the reset vector's
 source gives (expected_registers). Answers (tools/reference/answers.py): seed runs the backend and records; locked
 never runs it: the lock's answer must pass the judge for the image as built now (its SEC entry, its boot firmware
-volume); live runs it. Writes DIR/results.json (one result per entry), DIR/ovmf.json (the image's addresses, the
-answers, the reference machine); exit 1 on a failure.
+volume); live runs it. One result per entry; ovmf.json (the image's addresses, the
+answers, the reference machine).
 natemu (the firmware boot mode, docs/restructure/firmware-mode.md): the test driver's `boot-linux --firmware` boots
 OVMF.fd with 256 MiB (`main32`: `--firmware-start flat32`, the state the rig gives QEMU) until the boot processor is about
 to run SEC's entry (`--stop-at`); the answer is natemu's: the stop (`breakpoint` there), its registers, its record of
 port and unassigned-page accesses before the stop (`devices`), no debug port lines (natemu stops at SEC's entry, before
 SEC's first line; the registers name the boot firmware volume in RBP). Pass: `judge` without its debug-port line, and the
-registers equal to the locked KVM answer's (`key(entry, 'kvm', provenance)`; QEMU's and KVM's agree) when the lock holds
-its value. A run that ends elsewhere names its stop, RIP, CS and mode in the differences.
+registers equal to the locked KVM answer's (`key(entry, 'kvm', provenance)`; QEMU's and KVM's agree), which the lock must
+hold with its value. A run that ends elsewhere names its stop, RIP, CS and mode in the differences.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 from testkit import program_harness  # noqa: E402
-import testkit.results as tkr  # noqa: E402
-import argparse, datetime, json, os, pathlib, re, shlex, shutil, struct, subprocess, sys, tempfile
+import datetime, json, os, pathlib, re, shlex, shutil, struct, subprocess, sys, tempfile, types
+from dataclasses import dataclass, field
+from testkit.driver import Check, Driver, Group, build
 from testkit.launchfile import LaunchFile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -175,14 +175,12 @@ def natemu_answer(out: dict, sec: int) -> dict:
 
 def run_natemu(entry: str, img: pathlib.Path, sec: int, work: pathlib.Path, launch: pathlib.Path) -> dict:
     """One entry in natemu's firmware boot mode, to SEC's entry (see the module doc)."""
-    import run_slice1_vm as vm                  # tests/lib
-    host, runtime = program_harness.release_build()
+    host, runtime = build('natemu')
     work.mkdir(parents=True, exist_ok=True)
     lf = LaunchFile.load(launch).set('boot.firmware.image', str(img))    # (machine.ram, MEM_MB, and the watchdog: the launch)
     if entry == 'main32': lf.set('boot.firmware.start', 'flat32')
     try:
-        r = subprocess.run([host, '--config', lf.save(work / f'{entry}.launch.toml'), runtime, 'boot-linux', '--stop-at', hex(sec),
-                            *vm.CODE_SHAPE], capture_output=True, text=True, timeout=NATEMU_TIMEOUT)
+        r = program_harness.boot_linux(host, runtime, lf.save(work / f'{entry}.launch.toml'), ['--stop-at', hex(sec), *program_harness.CODE_SHAPE], NATEMU_TIMEOUT)
     except subprocess.TimeoutExpired:
         return {'stop': 'timeout'}
     (work / f'{entry}.stderr').write_text(r.stderr)
@@ -273,22 +271,8 @@ def run_kvm(entries, img: pathlib.Path, sec: int, work: pathlib.Path) -> tuple:
     return got, ref
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--backend', choices=('qemu', 'kvm', 'natemu'), required=True)
-    ap.add_argument('--entries', nargs='+', choices=ENTRIES, default=list(ENTRIES))
-    ap.add_argument('--launch', type=pathlib.Path, help='natemu: the launch file')
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    a = ap.parse_args()
-    if a.backend == 'natemu' and not a.launch: raise SystemExit('--backend natemu needs --launch')
-    a.out.mkdir(parents=True, exist_ok=True)
-    d, prov = inputs()
-    img = (d / 'OVMF.fd').read_bytes()
-    sec, bfv = sec_entry((d / 'SECFV.Fv.map').read_text(errors='replace')), boot_fv(img)
-    image = {'size': len(img), 'base': FOUR_GIB - len(img), 'sec_entry': sec, 'boot_fv': bfv, **reset_vector(img)}
-    print('image: ' + ', '.join(f'{k} {v:#x}' for k, v in image.items()), flush=True)
-    if a.backend == 'natemu':
-        return main_natemu(a, d, prov, img, sec, bfv)
+def references(a, d: pathlib.Path, prov: dict, img: bytes, sec: int, bfv: int, image: dict) -> list:
+    """`--backend qemu|kvm`: each entry's answer on the reference (or the lock's), judged."""
     keys = {e: key(e, a.backend, prov) for e in a.entries}
     mode, got, ref = answers.mode(), {}, {}
     if mode == 'locked':
@@ -316,26 +300,31 @@ def main():
         if regs: print('  ' + ' '.join(f'{k}={v:#x}' for k, v in regs.items()), flush=True)
         if 'devices' in got[e]: print(f"  device accesses before SEC's entry: {got[e]['devices']}", flush=True)
         for line in got[e].get('debugcon') or []: print(f'  debug port: {line}', flush=True)
-    tkr.from_entries(results).write(a.out / 'results.json')
     (a.out / 'ovmf.json').write_text(json.dumps({
         'mode': mode, 'backend': a.backend, 'provenance': prov, 'image': {k: hex(v) for k, v in image.items()},
         'reference': ref, 'answers': got}, indent=1, default=str) + '\n')
-    return 1 if any(r['diffs'] for r in results) else 0
+    return results
 
 
-def main_natemu(a, d: pathlib.Path, prov: dict, img: bytes, sec: int, bfv: int) -> int:
+def kvm_diffs(entry: str, ans: dict, prov: dict) -> list:
+    """Differences between natemu's registers and the locked KVM answer's; a lock without its value (a hash only, or no
+    entry) is a difference too: the comparison must not drop out."""
+    try:
+        ref = answers.lookup(key(entry, 'kvm', prov))
+    except (answers.Missing, answers.Unconfigured):    # Unconfigured: --diff's live rerun names no lock
+        ref = None
+    if ref is None or ref.value is None: return ['no KVM answer locked with its registers']
+    return [f"{k} {ans.get('regs', {}).get(k)} != KVM's {v:#x}" for k, v in json.loads(ref.value)['regs'].items()
+            if ans.get('regs', {}).get(k) != v]
+
+
+def main_natemu(a, d: pathlib.Path, prov: dict, img: bytes, sec: int, bfv: int) -> list:
     """`--backend natemu`: each entry in natemu's firmware boot mode, judged as the module doc says."""
     results, got = [], {}
     for e in a.entries:
         ans = got[e] = run_natemu(e, d / 'OVMF.fd', sec, a.out / 'natemu', a.launch)
         diffs = judge(e, ans, sec, bfv, debugcon=False)
-        try:
-            ref = answers.lookup(key(e, 'kvm', prov))
-            want = json.loads(ref.value)['regs'] if ref is not None and ref.value is not None else None
-        except (answers.Missing, answers.Unconfigured):
-            want = None
-        if want is None: print(f'{e}: the lock holds no value of the KVM answer: the registers judged alone', flush=True)
-        diffs += [f"{k} {ans['regs'].get(k)} != KVM's {v:#x}" for k, v in (want or {}).items() if ans['regs'].get(k) != v]
+        diffs += kvm_diffs(e, ans, prov)
         if diffs and ans.get('regs'):
             r = ans['regs']
             diffs.append(f"natemu stopped: {(ans.get('natemu') or {}).get('reason', '')[:120]} at CS {r['cs']:#x}:{r['rip']:#x}, "
@@ -345,12 +334,35 @@ def main_natemu(a, d: pathlib.Path, prov: dict, img: bytes, sec: int, bfv: int) 
         regs = ans.get('regs') or {}
         if regs: print('  ' + ' '.join(f'{k}={v:#x}' for k, v in regs.items()), flush=True)
         print(f"  stop {(ans.get('natemu') or {}).get('reason') or ans.get('stop')}"[:300], flush=True)
-    tkr.from_entries(results).write(a.out / 'results.json')
     (a.out / 'ovmf.json').write_text(json.dumps({'backend': 'natemu', 'provenance': prov, 'answers': got}, indent=1,
                                                 default=str) + '\n')
-    return 1 if any(r['diffs'] for r in results) else 0
+    return results
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+class Ovmf(Driver):
+    @dataclass
+    class Params:
+        backend: str                    # qemu, kvm or natemu
+        entries: list = field(default_factory=lambda: list(ENTRIES))
+
+    def groups(self, ctx, case):
+        p = case.params
+        names = [f'{e}-{p.backend}' for e in p.entries]
+        if p.backend == 'kvm':          # every entry in one session on the reference machine
+            yield Group('kvm', checks=tuple(names), data=list(p.entries))
+            return
+        for e, name in zip(p.entries, names):
+            yield Group(name, data=[e])
+
+    def run(self, ctx, case, group):
+        a = types.SimpleNamespace(backend=case.params.backend, entries=group.data, out=ctx.out,
+                                  launch=ctx.launch_file if case.params.backend == 'natemu' else None)
+        os.environ[INPUT] = str(ctx.need('ovmf'))
+        d, prov = inputs()
+        img = (d / 'OVMF.fd').read_bytes()
+        sec, bfv = sec_entry((d / 'SECFV.Fv.map').read_text(errors='replace')), boot_fv(img)
+        image = {'size': len(img), 'base': FOUR_GIB - len(img), 'sec_entry': sec, 'boot_fv': bfv, **reset_vector(img)}
+        print('image: ' + ', '.join(f'{k} {v:#x}' for k, v in image.items()), flush=True)
+        results = main_natemu(a, d, prov, img, sec, bfv) if a.backend == 'natemu' else references(a, d, prov, img, sec, bfv, image)
+        for r in results:
+            ctx.check(Check(r['name'], r['outcome'], r['diffs']))

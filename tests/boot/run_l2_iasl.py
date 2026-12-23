@@ -5,7 +5,7 @@ optional platform devices (`nN-devices`: `DEVICES`, the platform-devices plan; t
 and the 8042's keyboard and mouse, and the FADT has the 8042 bit; the SMBIOS tables, which must leave the ACPI tables as
 they are, are in the dump too), and with a PCI bus (`nN-pci`, below).
 
-    python3 tests/boot/run_l2_iasl.py --out DIR --launch LAUNCH [--host HOST] [--iasl IASL]
+`rng`: virtio-rng resources too.
 
 For each N the driver's load-only dump (`boot-linux --load-only --dump` on the launch with `machine.vcpus` N) is read; the tables are found from
 `boot_params.acpi_rsdp_addr` (RSDP -> XSDT -> FADT, MADT; FADT -> FACS, DSDT) and written to DIR/nN/*.dat
@@ -25,10 +25,12 @@ The MADT's multiprocessor wakeup structure is the 24-byte version-1 form of ACPI
 (docs/restructure/distro-boot-design.md 2.2), which iasl 20260408 knows: the disassembly must show it as the last
 subtable (type 10, length 18 hex, mailbox version 0001), with no diagnostic.
 
-Writes DIR/l2-iasl.json; exit 1 on any failure."""
+Writes l2-iasl.json."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import testkit.results as tkr  # noqa: E402
-import argparse, json, pathlib, re, shutil, struct, subprocess, sys
+from testkit import program_harness  # noqa: E402
+import json, pathlib, re, shutil, struct, subprocess, sys
+from dataclasses import dataclass
+from testkit.driver import Check, Driver, Group, build
 from testkit.launchfile import LaunchFile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -52,11 +54,6 @@ PCI0_CRS_ASL = '''DefinitionBlock ("", "DSDT", 2, "NATEMU", "PCI0CRS ", 1) {
 }'''
 # The launch keys for the board's optional platform devices (all off by default), for the `nN-devices` dumps.
 DEVICES = {'machine.pvpanic': True, 'machine.smbios': True, 'machine.ps2': True}
-
-
-def build():
-    subprocess.run(['cargo', '+1.97.0', 'build', '--offline', '--locked', '--release', '-p', 'natemu-host'], cwd=ROOT, check=True)
-    return ROOT / 'target/release/natemu-host'
 
 
 def tables(dump):
@@ -105,8 +102,7 @@ def check_n(host, tool, work, n, launch, rng=False, kernel=KERNEL, flags=None, p
     for k, v in {**(PCI if pci else {}), **(flags or {})}.items(): lf.set(k, v)
     if pci or rng: lf.table['rng'] = RNG
     path = lf.save(work / 'launch.toml')
-    subprocess.run([host, '--config', path, 'unused', 'boot-linux', '--load-only', '--dump', dump], capture_output=True,
-                   check=True)
+    program_harness.boot_linux(host, 'unused', path, ['--load-only', '--dump', dump]).check_returncode()
     t = tables(dump.read_bytes())
     dump.unlink()
     v = []
@@ -185,32 +181,29 @@ def check_n(host, tool, work, n, launch, rng=False, kernel=KERNEL, flags=None, p
     return v
 
 
-def main():
-    a = argparse.ArgumentParser()
-    a.add_argument('--out', required=True, type=pathlib.Path)
-    a.add_argument('--launch', required=True, type=pathlib.Path)
-    a.add_argument('--host', type=pathlib.Path)
-    a.add_argument('--iasl', default=shutil.which('iasl') or '/opt/homebrew/bin/iasl')
-    a.add_argument('--rng', action='store_true', help='include and validate virtio-rng resources')
-    a.add_argument('--kernel', type=pathlib.Path, default=KERNEL)
-    o = a.parse_args()
-    host = o.host or build()
-    o.out.mkdir(parents=True, exist_ok=True)
-    report = {}
-    variants = [('', {}, False), ('-devices', DEVICES, False), ('-pci', [], True)]
-    for (suffix, flags, pci), n in [(v, n) for v in variants for n in range(1, 5)]:
-        name = f'n{n}{suffix}'
-        v = check_n(host, o.iasl, o.out / name, n, o.launch, o.rng and not pci, o.kernel, flags, pci)
+VARIANTS = [('', {}, False), ('-devices', DEVICES, False), ('-pci', [], True)]
+
+
+class L2Iasl(Driver):
+    @dataclass
+    class Params:
+        rng: bool = False           # include and validate virtio-rng resources
+
+    def groups(self, ctx, case):
+        for n, suffix in [(n, v[0]) for v in VARIANTS for n in range(1, 5)]:
+            yield Group(f'n{n}{suffix}', data=(suffix, n))
+
+    def run(self, ctx, case, group):
+        suffix, n = group.data
+        flags, pci = next(v[1:] for v in VARIANTS if v[0] == suffix)
+        host, rng = build('natemu')[0], case.params.rng
+        tool = shutil.which('iasl') or '/opt/homebrew/bin/iasl'
+        name = group.name
+        report = {}
+        v = check_n(host, tool, ctx.out / name, n, ctx.launch_file, rng and not pci, KERNEL, flags, pci)
         report[name] = v
         print(f'{name}: {"pass" if not v else "FAIL"}')
         for x in v:
             print('  ', x)
-    (o.out / 'l2-iasl.json').write_text(json.dumps(report, indent=1))
-    tkr.from_entries([   # per-case rows for the framework
-        {'name': name, 'outcome': 'fail' if v else 'match', 'diffs': list(map(str, v))} for name, v in report.items()]).write(o.out / 'results.json')
-    sys.exit(1 if any(report.values()) else 0)
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+        (ctx.out / 'l2-iasl.json').write_text(json.dumps(report, indent=1))
+        ctx.check(Check(name, 'fail' if v else 'match', list(map(str, v))))

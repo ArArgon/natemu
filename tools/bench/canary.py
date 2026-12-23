@@ -63,13 +63,10 @@ def cpython(exe, work, cap=600):
 
 
 def micro(exe, work):
-    tgt = work / 'tgt'      # the build as a cargo target directory, for the runners' NATEMU_PREBUILT
-    (tgt / 'release').mkdir(parents=True); (tgt / 'aarch64-unknown-none/release').mkdir(parents=True)
-    (tgt / 'release/natemu-host').symlink_to(exe / 'natemu-host')
-    (tgt / 'aarch64-unknown-none/release/natemu-runtime').symlink_to(exe / 'natemu-runtime')
     out = work / 'micro'
-    subprocess.run([sys.executable, HERE / 'run_natemu.py', '--fexc', FEXC, '--out', out, '--reps', '3', '--bench', 'int,mem64'],
-                   check=True, capture_output=True, env=dict(os.environ, CARGO_TARGET_DIR=str(tgt), NATEMU_PREBUILT='1', NATEMU_RAW_ROOT=str(RAW)))
+    subprocess.run([sys.executable, HERE / 'run_natemu.py', '--fexc', FEXC, '--host', exe / 'natemu-host', '--runtime', exe / 'natemu-runtime',
+                    '--out', out, '--reps', '3', '--bench', 'int,mem64'],
+                   check=True, capture_output=True, env=dict(os.environ, NATEMU_RAW_ROOT=str(RAW)))
     return {f"micro_{r['name']}_ns_insn": round(r['ns_per_insn']['median'], 4) for r in json.loads((out / 'results.json').read_text())['results']}
 
 

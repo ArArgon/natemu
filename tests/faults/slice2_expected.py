@@ -8,7 +8,7 @@ import pathlib, re, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference')]
-import ref  # noqa: E402
+import loop_programs, ref  # noqa: E402
 
 M = (1 << 64) - 1
 R64 = {r: i for i, r in enumerate(ref.REGS)}
@@ -108,10 +108,9 @@ class Machine:
 
 
 def expected(probe):
-    """The unrolled form of `probe` (run_slice2_probes.build) run here: a result in ref.py's format (RIP not compared)."""
-    import run_slice2_probes as S
-    _, reference, _ = S.build(probe)
-    lines = [l for l in (S.Form(probe.get('functions', {}), False, _returns(probe)).program(probe['main']))]
+    """The unrolled form of `probe` (loop_programs.build) run here: a result in ref.py's format (RIP not compared)."""
+    _, reference, _ = loop_programs.build(probe)
+    lines = [l for l in (loop_programs.Form(probe.get('functions', {}), False, _returns(probe)).program(probe['main']))]
     m = Machine(probe['gpr'], [(ref.num(x['addr']), bytes.fromhex(x['data'])) for x in probe['memory']])
     for line in lines: m.run(line)
     return {'qemu': {'gpr': [hex(v) for v in m.g], 'rflags': hex(m.flags | 2), 'rip': '0x0',
@@ -120,6 +119,5 @@ def expected(probe):
 
 
 def _returns(probe):
-    import run_slice2_probes as S
-    _, labels = ref.assemble('\n'.join(S.Form(probe.get('functions', {}), True).program(probe['main'])), labels=True)
-    return {name: S.CODE + offset for name, offset in labels.items()}
+    _, labels = ref.assemble('\n'.join(loop_programs.Form(probe.get('functions', {}), True).program(probe['main'])), labels=True)
+    return {name: loop_programs.CODE + offset for name, offset in labels.items()}

@@ -50,7 +50,7 @@ Inside a granted write window, the memory coordinator posts invalidations for
 written physical pages through the existing resident code-page records. After
 release each resident drains them before another acknowledgement or guest access.
 A write into a guest page table drops no translation, as a CPU's store drops none:
-the guest invalidates. The performance log's `io` line (`--perf-log`) counts granted
+the guest invalidates. The performance log's `io` line (`debug.run.perf_log`) counts granted
 windows and write windows. HLT-sleeping residents may remain quiescent across multiple windows. The ordered
 HLT promise permits admission without waking that CPU; AP-mailbox waits still
 acknowledge each request. Unaffected compiled objects survive. Native backend calls still use owned buffers outside
@@ -231,19 +231,20 @@ a refused frame waits for the next doorbell or at most 100 ms), and `poll(2)`s s
 sockets plus the doorbell. It feeds at most 64 TX packets per pass. The queue is deep
 on purpose: under a full guest upload the device takes one RX frame per TX packet, so
 the upload's ACKs queue with any download's data (8 streams each way peaked at 718),
-and slirp's TCP recovers from a dropped segment only by timeout. With `--perf-log` the
+and slirp's TCP recovers from a dropped segment only by timeout. With `debug.run.perf_log` the
 backend writes `net {"backend_dropped":N,"guest_lost":M}` at exit (frames dropped at
 that cap, and frames the device dropped because the guest had no RX buffer). It ends when the device stops or drains, after giving any accepted TX packet
 its result. Slirp's state survives device resets, as in QEMU.
 
-Checked by `tests/io/run_net_linux.py` (suite step `net-linux`): stock Debian Linux at
-1/2/4 vCPUs gets its lease, pings the gateway, downloads a host file byte-exact over
+Checked by the cases `net-linux` and `net-linux-pci` of `tests/io` (`run_net_linux.py`): stock Debian Linux at
+2 vCPUs gets its lease, pings the gateway, downloads a host file byte-exact over
 HTTP, runs iperf3 TCP both ways and UDP, survives a driver unbind/rebind under a
 receive stream (three times), ends cleanly at guest reboot, powers off with the
-driver never loaded, and exits promptly on SIGINT under traffic; with the internet, DNS
-and a CA-verified HTTPS download. `--cases stress` (not in the suite): 60 s of 8 streams
-each way, 100 parallel streams, 500 short connections 64 at a time, UDP floods both
-ways, then the network still works. Parser/default-policy tests and no-traffic
+driver never loaded, and exits promptly on SIGINT under traffic; the campaign case
+`net-linux-internet` adds DNS and a CA-verified HTTPS download. `stress`, which no
+case's `cases` names: 60 s of 8 streams each way, 100 parallel streams, 500 short
+connections 64 at a time, UDP floods both ways, then the network still works.
+Parser/default-policy tests and no-traffic
 TCP/UDP bind, collision, rollback and drop tests cover the new configuration.
 The November 15 usability checks pass on MMIO and PCI at two vCPUs on M2 Max,
 macOS 26.6.2/libslirp 4.9.7: TCP forwarding with loopback off before/after reset,

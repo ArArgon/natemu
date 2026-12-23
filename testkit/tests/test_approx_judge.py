@@ -1,4 +1,3 @@
-import pathlib
 import sys
 
 from testkit import family, paths

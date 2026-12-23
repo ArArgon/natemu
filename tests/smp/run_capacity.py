@@ -6,18 +6,16 @@ runs it so (suite capacity). Large-RAM cases sparsely touch boundary pages;
 they do not claim that the host can sustain the full allocation in physical RAM.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import testkit.results as tkr  # noqa: E402
-import argparse
-import json
 import pathlib
-import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools/reference')]
 import ref
-import run_slice3_vm as vm
-from testkit import launch, program_harness
+import vcpu_checks
+from testkit.driver import Check, Driver, Group, Run
+import asmcache  # noqa: E402
+asmcache.install(ref)      # clang runs once per distinct text (tests/lib/asmcache.py)
 
 MAIN, CODE, DATA = 0x110000, 0x120000, 0x200000
 ROUNDS = 16
@@ -90,69 +88,47 @@ back: nop
                       f'cpu\nrip {MAIN:#x}\ncpl 0\nif 0']) + '\n'
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--host', type=pathlib.Path, default=ROOT / 'target/release/natemu-host')
-    ap.add_argument('--runtime', type=pathlib.Path, default=ROOT / 'target/aarch64-unknown-none/release/natemu-runtime')
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--only', help='comma-separated case names')
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    a = ap.parse_args()
-    cases = [('low-n64', 64, 2 << 30, 0x1000),
-             ('fault-n64', 64, 2 << 30, 0x1000),
-             ('fault-max-n64', 64, 34 << 30, (35 << 30) - (1 << 20)),
-             ('hole-crossing-n4', 4, 4 << 30, (3 << 30) - 0x4000),
-             ('high-n64', 64, 8 << 30, 4 << 30),
-             ('max-n1', 1, 34 << 30, (35 << 30) - (1 << 20)),
-             ('last-page', 1, 34 << 30, 4 << 30)]
-    rows = []
-    for name, n, ram, place in cases:
-        if a.only and name not in a.only.split(','): continue
-        for block in (0, 1):
-            work = a.out / f'{name}-b{block}'
-            extra = ([1] if block else []) + ['--place', hex(place)]
-            text = boundary() if name == 'last-page' else coherence(n)
+CASES = [('low-n64', 64, 2 << 30, 0x1000),
+         ('fault-n64', 64, 2 << 30, 0x1000),
+         ('fault-max-n64', 64, 34 << 30, (35 << 30) - (1 << 20)),
+         ('hole-crossing-n4', 4, 4 << 30, (3 << 30) - 0x4000),
+         ('high-n64', 64, 8 << 30, 4 << 30),
+         ('max-n1', 1, 34 << 30, (35 << 30) - (1 << 20)),
+         ('last-page', 1, 34 << 30, 4 << 30)]
+
+
+def judge(name, n, rc, out, err):
+    """The errors of one run of the case `name` with `n` vCPUs."""
+    errors = []
+    if rc or not out: errors.append(f'driver {rc}: {err[-500:]}')
+    else:
+        if len(out['cpus']) != n: errors.append('wrong CPU count')
+        for v, c in enumerate(out['cpus']):
             if name.startswith('fault-'):
-                text = f'body {MAIN:#x} 0f0b\n' + f'cpu\nrip {MAIN:#x}\ncpl 3\nif 0\n' * n
-            work.mkdir(parents=True, exist_ok=False)
-            (work / 'program.txt').write_text(text)
-            cmd = program_harness.command(a.host.resolve(), a.runtime.resolve(), a.fexc.resolve(), (work / 'program.txt').resolve(),
-                                          work.resolve(), a.launch, launch.sets({'machine.ram': ram, 'debug.run.watchdog': 300}), extra)
-            (work / 'command.json').write_text(json.dumps(cmd, indent=2) + '\n')
-            with (work / 'stdout.json').open('w') as stdout, (work / 'stderr').open('w') as stderr:
-                try:
-                    rc = subprocess.run(cmd, stdout=stdout, stderr=stderr, timeout=330).returncode
-                except subprocess.TimeoutExpired:
-                    rc = 'timeout'
-            err = (work / 'stderr').read_text()
-            try: out = json.loads((work / 'stdout.json').read_text())
-            except ValueError: out = None
-            errors = []
-            if rc or not out: errors.append(f'driver {rc}: {err[-500:]}')
-            else:
-                if len(out['cpus']) != n: errors.append('wrong CPU count')
-                for v, c in enumerate(out['cpus']):
-                    if name.startswith('fault-'):
-                        fault = [int(x, 0) for x in c['fault']]
-                        if c['stop'] != 'guest_fault' or fault != [6, 0, 0, MAIN]:
-                            errors.append(f'cpu{v}: stop={c["stop"]}, fault={fault}')
-                        continue
-                    want = [0x1234, 0x5a, 1] if name == 'last-page' else [1, 2, n * ROUNDS]
-                    got = [int(c['gpr'][i], 0) for i in (8, 9, 10)]
-                    if c['stop'] != 'reached' or got != want:
-                        errors.append(f'cpu{v}: stop={c["stop"]}, r8/r9/r10={got}, want={want}')
-                    errors += [f'cpu{v}: {e}' for e in vm.per_vcpu_checks(c)]
-            # name and outcome: the per-case row the test framework reads (testkit/harness/runner.py)
-            row = dict(name=f'{name}-b{block}', case=name, n=n, ram_bytes=ram, place=place, block=block, rc=rc, errors=errors,
-                       outcome='fail' if errors else 'match')
-            rows.append(row)
-            print(json.dumps(row), flush=True)
-            tkr.from_entries(rows).write(a.out / 'results.json')
-            if rc == 'timeout': return 1  # Inspect child cleanup before another VM.
-    return int(not rows or any(r['errors'] for r in rows))
+                fault = [int(x, 0) for x in c['fault']]
+                if c['stop'] != 'guest_fault' or fault != [6, 0, 0, MAIN]:
+                    errors.append(f'cpu{v}: stop={c["stop"]}, fault={fault}')
+                continue
+            want = [0x1234, 0x5a, 1] if name == 'last-page' else [1, 2, n * ROUNDS]
+            got = [int(c['gpr'][i], 0) for i in (8, 9, 10)]
+            if c['stop'] != 'reached' or got != want:
+                errors.append(f'cpu{v}: stop={c["stop"]}, r8/r9/r10={got}, want={want}')
+            errors += [f'cpu{v}: {e}' for e in vcpu_checks.per_vcpu_checks(c)]
+    return errors
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+class Capacity(Driver):
+    def groups(self, ctx, case):
+        for name, n, ram, place in CASES:
+            for block in (0, 1):
+                extra = ([1] if block else []) + ['--place', hex(place)]
+                text = boundary() if name == 'last-page' else coherence(n)
+                if name.startswith('fault-'):
+                    text = f'body {MAIN:#x} 0f0b\n' + f'cpu\nrip {MAIN:#x}\ncpl 3\nif 0\n' * n
+                run = Run(f'{name}-b{block}', text, tuple(extra), {'machine.ram': ram, 'debug.run.watchdog': 300}, deadline=330)
+                yield Group(run.name, runs=(run,), data=(name, n))
+
+    def judge(self, ctx, case, group, results):
+        r = results[group.name]
+        errors = judge(*group.data, r.status, r.report, r.stderr)
+        yield Check(group.name, 'fail' if errors else 'match', errors)

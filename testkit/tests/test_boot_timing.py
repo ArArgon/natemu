@@ -48,5 +48,6 @@ def test_natemu_starts_through_launch(tmp_path, monkeypatch):
     f.write_text(f'#!{sys.executable}\nimport sys, time\nprint("natemu: Power(1)", file=sys.stderr, flush=True); time.sleep(60)\n')
     f.chmod(0o755)
     vm = Natemu(f, LaunchFile({'engine': {'compile_cache': 'off'}}), tmp_path / 'n')
-    b = boot_timing.time_boot(vm, tmp_path, 'n', 30, lambda now, t0: now - t0 > 0.3)
+    err = tmp_path / 'n' / 'stderr.log'
+    b = boot_timing.time_boot(vm, tmp_path, 'n', 30, lambda now, t0: err.exists() and 'Power(1)' in err.read_text())
     assert b.capped and b.cmd == vm.argv and 'Power(1)' in b.stderr() and b.stderr_path == tmp_path / 'n' / 'stderr.log'

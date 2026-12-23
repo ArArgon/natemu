@@ -11,13 +11,15 @@ import shutil
 import subprocess
 import sys
 
-from raw_root import RAW_ROOT, STATE_ROOT
+from raw_root import STATE_ROOT
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 # The startup lines natemu prints (`natemu: <topic>: ...`); crates/host/src/probe.rs `TOPICS` is this list (a unit test checks it).
 # Stops, errors and warnings (`natemu: disk lock: ...`, `natemu: pci: ...`) are not startup lines.
 STARTUP_TOPICS = ('cpu', 'fp', 'acceleration', 'meltdown', 'code cache', 'translation')
 STARTUP_LINE = re.compile(r'^natemu: (?:%s): ' % '|'.join(STARTUP_TOPICS))
+MAPPED_LINE = re.compile(r'^natemu: mapped (\{.*\})$', re.M)     # its report of the memory it mapped
 VM_LOCK = STATE_ROOT / '.vm.lock'   # default --lock: one VM-running agent at a time (flock on this file)
 
 
@@ -186,3 +188,20 @@ def raw_of(image, qcow, scratch):
     qcow2_convert(image, scratch, 'raw')
     try: yield scratch
     finally: scratch.unlink(missing_ok=True)
+
+
+def checked(command, log, env=None):
+    started = time.monotonic()
+    command = [str(x) for x in command]
+    code, timed_out = None, False
+    with log.open('xb') as output:
+        try:
+            code = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, env=env, timeout=120).returncode
+        except subprocess.TimeoutExpired:
+            # subprocess.run has killed and reaped its child. Preserve the native-tool failure
+            # and convert it to the same checked failure the post-VM fsck path records below.
+            timed_out = True
+            output.write(b'\nNative tool exceeded its 120-second deadline.\n')
+    write_json(log.with_suffix('.json'), {'command': command, 'exit': code, 'timeout': timed_out,
+                                         'limit_seconds': 120, 'seconds': time.monotonic() - started})
+    if timed_out or code: raise RuntimeError(f'{command[0]} {"timed out" if timed_out else "failed"}: {log}')

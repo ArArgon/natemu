@@ -5,11 +5,9 @@ shares with other families wherever they live. A script starts with
 
     import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv
 
-and calls `testenv.require_framework(__file__)` first thing when run as a program. That refuses to run outside the test
-framework: a script a suite runs is started by `tools/natemu-test`, which queues its VMs, gives it the framework's inputs
-and locked answers, and judges it; started by hand it would run against other inputs and live QEMU, and its result
-would mean nothing. A script no suite runs (a diagnostic or a measurement) runs under `tools/vmlock.py`, which queues it
-with the framework's work. Importing a script (unit tests do) is never refused.
+and a script that is a program too (a diagnostic, a measurement, an input's recipe; tests are drivers, docs/dev/testing.md)
+calls `testenv.require_framework(__file__)` first thing. That refuses to run outside `tools/natemu-test` and `tools/vmlock.py`,
+which queue it with the machine's other work. Importing a script (unit tests do) is never refused.
 """
 import os
 import pathlib
@@ -30,36 +28,16 @@ def _add_roots() -> None:
     sys.path[1:1] = [str(p) for p in import_roots() if str(p) not in have]   # after the script's own folder
 
 
-def suite_cases(script: pathlib.Path) -> list[tuple[str, str]]:
-    """(family folder, case) for every runner case whose command runs `script`."""
-    import tomllib
-    rel = script.resolve().relative_to(ROOT).as_posix()
-    out = []
-    for f in sorted(TESTS.glob('*/family.toml')):
-        for suite in tomllib.loads(f.read_text()).get('suite', []):
-            for case, spec in suite.get('cases', {}).items():
-                if any(rel in str(a) for a in spec.get('argv', [])): out.append((f.parent.name, case))
-    return out
-
-
 def require_framework(script: str) -> None:
     if os.environ.get(ENV): return
     path = pathlib.Path(script).resolve()
+    if os.environ.get('NATEMU_VMLOCK_HELD'):          # tools/vmlock.py queued it; what it starts may run too
+        os.environ[ENV] = f'manual:{path.stem}'
+        return
     rel = path.relative_to(ROOT).as_posix()
-    cases = suite_cases(path)
-    if not cases:
-        if os.environ.get('NATEMU_VMLOCK_HELD'):          # tools/vmlock.py queued it; the runners it starts may run too
-            os.environ[ENV] = f'manual:{path.stem}'
-            return
-        sys.exit(f'{rel} is not run by any suite: run it under the machine\'s queue,\n'
-                 f'    python3 tools/vmlock.py shared python3 {rel} ...      (exclusive for a timed run)\n'
-                 f'(tests/README.md).')
-    fam = cases[0][0]
-    names = ' or '.join(f'-k {c}' for _, c in cases[:4]) + (' ...' if len(cases) > 4 else '')
-    sys.exit(f'{rel} is a test runner: run it through the test framework, which queues its VMs, supplies its inputs and\n'
-             f'checks it against the locked answers:\n'
-             f'    tools/natemu-test run tests/{fam} {names} --keep-outputs\n'
-             f'The case\'s log is .natemu/runs/<run>/runner/<case>.log, with the exact command line it ran (docs/dev/testing.md).')
+    sys.exit(f'{rel} is no test (`tools/natemu-test run` runs those): run it under the machine\'s queue,\n'
+             f'    python3 tools/vmlock.py shared python3 {rel} ...      (exclusive for a timed run)\n'
+             f'(tests/README.md).')
 
 
 _add_roots()

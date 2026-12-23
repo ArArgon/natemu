@@ -17,7 +17,7 @@ finish first.
 - Plan one slice: the behaviour it supports, the cases it does not support (reported explicitly, never silently
   narrowed), the checks, and a work or time bound. Implement, verify the goal, read the failures, revise.
 - At a checkpoint, keep the checks that guard it as regression tests: a new test is a case in a family under `tests/`
-  ([testing](testing.md)).
+  ([adding a test](../../tests/README.md#adding-a-test)).
 - A gap is not automatically a blocker. Classify it first: a question the existing sources answer, a local design
   choice, a real unknown (name the alternatives and what the answer would change), missing tooling, or an owner
   preference. Investigate only the dependency that is affected and carry on with independent work.
@@ -96,4 +96,4 @@ When a case needs an answer from outside natemu (from the migration of every tes
 - **QEMU system mode** is pinned: the framework builds 11.1.2 from its release tarball, because Homebrew's version
   differs between machines.
 - **Load-sensitive checks** (watchdog stops, interrupt-window cases, timerfd cases) can fail while other VMs load the
-  machine. Say so in the case's claims; open instances are in [test-migration findings](../work/test-migration-findings.md).
+  machine. Say so in the case's `needs` (`why`); open instances are in [test-migration findings](../work/test-migration-findings.md).

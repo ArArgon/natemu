@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The shadow-table pool's full reset on a real guest program (`run-program --shadow-pool-pages`).
 
-    tests/system/run_shadow_pool.py --fexc FEXC --out DIR [--host HOST --runtime RUNTIME]
+    driver: shadow_pool.py
 
 Since November 25 each vCPU's pool of shadow tables is a 16,384-page reservation (`natemu_abi::shadow::POOL_MAX_PAGES`),
 which ordinary guests never fill, so the path that runs when a pool is full (every shadow of the vCPU reset, counted as
@@ -24,15 +24,14 @@ pool pages), so the 300 pages need about 600: every pass fills the pool twice or
 Each runs at block sizes default and 1, with `--shadow-pool-pages 285` (pass: the program reaches its end, every page
 read back holds what it should, RDX = 0 mismatches and RBX = the sum of the values, and `evictions` > 0) and
 with the default pool (the same results and `evictions` = 0: the workload fits the reservation, so the evictions above
-come from the small pool). Writes DIR/shadow-pool.json and DIR/results.json; exit status 1 on any failure."""
+come from the small pool). Driven by shadow_pool.py."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import testkit.results as tkr  # noqa: E402
-from testkit import launch, program_harness  # noqa: E402
-import argparse, json, pathlib, subprocess, sys
+import pathlib, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference')]
-import ref, run_slice1_vm as vm  # noqa: E402
+import ref, asmcache  # noqa: E402
+asmcache.install(ref)      # clang runs once per distinct text (tests/lib/asmcache.py)
 
 GIB, CODE, N, SMALL = 1 << 30, 0x100000, 300, 285
 ROM, ROM_WORD = 0xffff_f000, 0x1122_3344_5566_7788   # the firmware image's one page (4 GiB - 4 KiB) and its first word
@@ -95,16 +94,22 @@ CASES = {
 }
 
 
-def run(a, name, text, extra, pool=None):
-    """One run-program; `pool`: machine.shadow_pool_pages (the default pool when None)."""
-    r = program_harness.run_program(a, text, a.out / name, extra, launch.sets({'machine.shadow_pool_pages': pool} if pool else {}), timeout=600)
-    if r.returncode:
-        return {'stop': 'driver', 'reason': r.stderr.strip().splitlines()[-1] if r.stderr.strip() else f'exit {r.returncode}'}
-    out = r.report
-    return out['cpus'][0] if 'cpus' in out else out
+def judge(c, want_sum, evicts, path):
+    problems = []
+    if c.get('stop') != 'reached':
+        problems.append(f"stopped {c.get('stop')} {c.get('reason')} at {c.get('rip')}")
+    else:
+        gpr = [int(v, 0) for v in c['gpr']]
+        if gpr[2] != 0: problems.append(f'{gpr[2]} pages read back another value')
+        if gpr[3] != want_sum: problems.append(f'sum {gpr[3]:#x} != {want_sum:#x}')
+        evictions = c['stats']['evictions']
+        if evicts and evictions == 0: problems.append(f'no eviction with a pool of 285 pages ({path})')
+        if not evicts and evictions != 0: problems.append(f'{evictions} evictions with the default pool')
+    return problems
 
 
-def cases(a):
+def cases():
+    """(name, description, run-program's options, the run's settings, judge's arguments) of every run."""
     for label, (text, value, extra, path) in CASES.items():
         base = 0xffff_8000_4000_0000 if label == 'kernel-high' else GIB
         reads = [value if value is not None else base + i * GIB for i in range(N)]
@@ -113,41 +118,5 @@ def cases(a):
             limit = [str(block)] if block else []
             for pool, evicts in ((SMALL, True), (None, False)):
                 name = f"{label}-{'small' if pool else 'default'}{'-1' if block else ''}"
-                c = run(a, name, text, [*limit, *extra], pool=pool)
-                problems = []
-                if c.get('stop') != 'reached':
-                    problems.append(f"stopped {c.get('stop')} {c.get('reason')} at {c.get('rip')}")
-                else:
-                    gpr = [int(v, 0) for v in c['gpr']]
-                    if gpr[2] != 0: problems.append(f'{gpr[2]} pages read back another value')
-                    if gpr[3] != want_sum: problems.append(f'sum {gpr[3]:#x} != {want_sum:#x}')
-                    evictions = c['stats']['evictions']
-                    if evicts and evictions == 0: problems.append(f'no eviction with a pool of 285 pages ({path})')
-                    if not evicts and evictions != 0: problems.append(f'{evictions} evictions with the default pool')
-                yield name, problems, {k: c.get(k) for k in ('stop', 'reason', 'rip')} | {'evictions': c.get('stats', {}).get('evictions')}
-
-
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--host')
-    ap.add_argument('--runtime')
-    a = ap.parse_args()
-    if not (a.host and a.runtime): a.host, a.runtime = program_harness.release_build()
-    results = []
-    for name, problems, detail in cases(a):
-        results.append({'case': name, 'problems': problems, 'detail': detail})
-        print(f"{name}: {'ok' if not problems else 'FAIL ' + '; '.join(problems)} {detail}", flush=True)
-    (a.out / 'shadow-pool.json').write_text(json.dumps({'results': results}, indent=1) + '\n')
-    tkr.from_entries([
-        {'name': r['case'], 'outcome': 'fail' if r['problems'] else 'match', 'diffs': r['problems']} for r in results]).write(a.out / 'results.json')
-    failures = [r['case'] for r in results if r['problems']]
-    print(f'{len(results)} cases, {len(failures)} failures')
-    sys.exit(1 if failures else 0)
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+                # `pool`: machine.shadow_pool_pages (the default pool when None).
+                yield name, text, (*limit, *extra), {'machine.shadow_pool_pages': pool} if pool else {}, (want_sum, evicts, path)

@@ -26,7 +26,7 @@ tools/fexc/build.sh BUILD_DIR
 at the pin) and the three FEX externals the build uses (`External/fmt`, `xxhash`, `unordered_dense`, each shallow at the
 revision FEX pins), checks the pin, creates `BUILD_DIR/src` as a detached git worktree of the submodule at the pin, copies the
 three externals into it (`git archive`), configures `CMakeLists.txt` against that tree, builds with 4 jobs and runs
-`fexc_linktest --init` and `smoke.py`. `third_party/FEX` is never modified by the build; `BUILD_DIR/src` is never committed.
+`fexc_linktest --init`. `third_party/FEX` is never modified by the build; `BUILD_DIR/src` is never committed.
 Cold build about 30 s. Needs Homebrew `cmake`, `ninja`, Apple clang, `git`; no Docker, no Linux VM. Disk: submodule checkout
 about 50 MB plus 10 MB git data, a build about 70 MB.
 
@@ -337,7 +337,7 @@ The host's server (since series58-channel, perf plan "Measured (chunk 21)") is `
 and reply payloads (below, without the leading `len`, which goes in a length word) through a 16 MiB mapping whose fd FD the
 server inherits, a sequence word per direction, both sides spinning briefly before sleeping on the word (`os_sync_wait_on_address`); stdin
 and stdout then carry nothing (stdin's EOF still ends it, and the host reads stdout's EOF as the server's death). Layout and
-protocol in `fexc.cpp` (`--channel`); every mode below works with either transport. `test_channel.py FEXC` checks the server's
+protocol in `fexc.cpp` (`--channel`); every mode below works with either transport. `test_channel.py` (case `fexc-channel`) checks the server's
 side of it (`--channel-reply-cap N`, for that test only, lowers the reply cap).
 Request: `len`, `args_len`, the CLI arguments as NUL-terminated strings (without `--hex/--file/--out/--object`), then the
 guest bytes. Reply: `len`, `code` (i32: the CLI's exit code), `json_len`, `object_len`, `extent`, `args_read`, JSON
@@ -379,7 +379,7 @@ compiles: no FEX state crosses requests and a crash costs one request. It is not
 on this macOS, CNTFRQ_EL0 reads 1 GHz in a normal process and 24 MHz in a forked child (P3 review), so under the default
 profile the code FEX emits for RDTSC and CPUID leaf 15H, which reads it, differs between fork mode and the CLI or the
 in-process server. Profile slice1 does not use it (both are system instructions the resident runs), so slice1 objects are
-the same in every mode. `test_serve.py FEXC [--mode M] [--corpus C.json]` checks either mode against the CLI (requests at one RIP with
+the same in every mode. `test_serve.py` (case `fexc-serve`) checks the server against the CLI (requests at one RIP with
 other bytes and settings in shuffled orders included), and a second server without `--report` against the first (same
 code, object, extent, args_read; only the host's fields in its JSON); the P3 replay of a boot's 76,610 logged requests found no
 difference from series32's fork mode, and chunk 2's replay of an installer boot's 1,142,279 recorded requests through
@@ -387,9 +387,11 @@ series47-seg and series48-lean none in code, object, extent, args_read or `guest
 
 ### Replay gate (CPU-features plan, chunk 0)
 
-Since M2 task 2 the gate is also one framework case, `static/fexc/fexc-replay` (`tools/fexc/replay.py`): it records a
+Since M2 task 2 the gate is also one framework case, `static/fexc-replay/base` (`tools/fexc/replay.py`): it records a
 stream itself (a 1-vCPU boot to a busybox power-off, about 54,000 requests) and compares the compiler at the checkout's
-merge base with `main` with the checkout's own, over the pipe. The recorded-stream procedure below remains for larger
+merge base with `main` with the checkout's own, over the pipe. No kind of difference is excused: a change that means to
+alter output fails it, says so, and is judged by the other suites (a filter for one intended change may be added with
+that change and goes when it lands). The recorded-stream procedure below remains for larger
 streams (an installer boot, a `build` boot) and for the channel transport.
 
 A change to fexc, the shim or the feature tables that must not change any reply is proved by replaying a recorded request
@@ -409,15 +411,16 @@ input root under `kernel-census-20261028-01/dl`, `BENCH_CPIO` a bench initramfs 
     RAW=$(python3 tools/raw_root.py); K=$RAW/kernel-census-20261028-01/dl; D=/path/to/DATED-DIR; mkdir -p $D
     # installer boot (the Debian installer to "Select a language"):
     python3 tools/vmlock.py exclusive python3 tools/bench/boot.py --out $D/rec --name installer \
-        --emu natemu --vcpus 1 --kernel $K/linux --initrd $K/initrd.gz --fexc FEXC --cache off \
+        --emu natemu --vcpus 1 --kernel $K/linux --initrd $K/initrd.gz --launch LAUNCH.toml \
         --natemu-set debug.translation.record_requests=$D/installer.stream
     # `build` boot (bench initramfs, kernel command line bench=build):
     python3 tools/vmlock.py exclusive python3 tools/bench/run.py --out $D/rec --name build \
-        --emu natemu --vcpus 1 --bench build --kernel $K/linux --initrd $BENCH_CPIO --fexc FEXC --compile-cache off \
+        --emu natemu --vcpus 1 --bench build --kernel $K/linux --initrd $BENCH_CPIO --launch LAUNCH.toml \
         --natemu-set debug.translation.record_requests=$D/build.stream
 
-(`boot.py` and `run.py` run `target/release/natemu` and the resident beside it: build both first, as `run_boot_smoke.py`'s
-`build()` does.)
+(`LAUNCH.toml` holds `engine.fexc`, `engine.runtime` and `engine.compile_cache = "off"`, see
+[tools/bench/README.md](../bench/README.md); `boot.py` and `run.py` run `target/release/natemu` unless given `--natemu`:
+build it and the resident first.)
 
 Replay (no VM; `NATEMU_REPLAY_OLD` serves over the pipe, `FEXC` over the channel as the host runs it; the same binary in both
 is the self-check; `NATEMU_REPLAY_ARGS` passes server options to both, e.g. `--report`):
@@ -435,7 +438,7 @@ Body rewrite (AFP fallback plan, chunk 1): `NATEMU_REPLAY_ADD_ARGS="--feature af
 `no_afp`). The replies differ from the recorded ones by design, so D = 0 no longer applies: the test compares the new compiler under the
 added arguments with the old one on the recorded bytes, which shows what M2 emulation changes (`--report` through
 `NATEMU_REPLAY_ARGS` prints the replies' summaries). The host-built arguments that depend on `no_afp` (`--x87-fpcr`) are not rewritten: they are unit-tested
-(`with_afp_on_the_fp_words_are_unchanged_for_every_mxcsr_and_fcw`). `NATEMU_REPLAY_OLD_ADD_ARGS` adds arguments to the old compiler's bodies the same way: with both set equal the replies must be identical in code, JSON and object (only `args_read` may differ: a compiler reading more arguments), the common-mode check of a later chunk against the previous compiler. M2 emulation (`NATEMU_FEXC_FEATURE_OFF=afp`) needs a fexc built at or after `afp-c1-fexc-20261115-01`: an older shim would load the host's `X87_FPCR_EXPLICIT` (bit 32) into FPCR.
+(`with_afp_on_the_fp_words_are_unchanged_for_every_mxcsr_and_fcw`). `NATEMU_REPLAY_OLD_ADD_ARGS` adds arguments to the old compiler's bodies the same way: with both set equal the replies must be identical in code, JSON and object (only `args_read` may differ: a compiler reading more arguments), the common-mode check of a later chunk against the previous compiler. M2 emulation (`debug.translation.hide_features = ["afp"]`) needs a fexc built at or after `afp-c1-fexc-20261115-01`: an older shim would load the host's `X87_FPCR_EXPLICIT` (bit 32) into FPCR.
 
 **`--accurate`** (AFP accurate plan chunk 1, the frame): the host sends `--accurate` (accurate floating-point mode) only when `Cpu::code_context`
 bit 32 is set (accurate mode on a host without AFP). fexc refuses it with AFP (`--feature afp` on) and resets it for every request, so serve mode
@@ -701,15 +704,11 @@ NAME=0|1` overrides one bit. Later this table is to be derived from the VM's vCP
 - `fexc` ends with `_exit` instead of destroying the context (FEX's destructors assume a
   running emulator thread).
 
-## Smoke check
-`smoke.py FEXC OUT_DIR` compiles two sample inputs from `tools/fexc/producer_bodies.json`
-(the old producer's pinned cases) (64-bit high RIP, 32-bit) and three from `fixtures/slice1/programs.json`, writes JSON
-and disassembles each block with `xcrun objdump` (llvm-based; it wraps the words in a
-Mach-O object first). The full comparison with the old pinned bodies and the structural
-self-check are in `test_fexc.py`.
+## Pinned bodies
+The comparison with the old producer's pinned bodies and the structural self-check are in `test_fexc.py`.
 
-The scripts that read `fixtures/slice1/programs.json` (git-ignored; `smoke.py`, `check_sites.py`, `scan_skips.py`,
-`verify_precision.py`, `test_slice1.py`) get it through `check_sites.fixture_programs()`, which runs
+The scripts that read `fixtures/slice1/programs.json` (git-ignored; `check_sites.py`, `scan_skips.py`,
+`verify_precision.py`, `test_slice1.py`) get it through `access_sites.fixture_programs()`, which runs
 `tools/reference/build_slice1.py --programs-only` (needs host clang) when the file is missing.
 
 ## Profile slice1 (S1c)
@@ -876,7 +875,7 @@ start (valid for PSTATE and the frame copy, since nothing writes NZCV before the
 is `none`, or `unverified` if the recorder sees an earlier store site or an unsaved NZCV write in the same instruction
 (never seen). `flags_written_before_site` also counts `ImplicitFlagClobber` ops under slice1.
 
-`verify_precision.py [--before FEXC0] [CORPUS.json ...]` checks the guarantee on the emitted code (docstring: P1-P7):
+`verify_precision.py` (`tests/static`, suite `fexc-precision`) checks the guarantee on the emitted code (docstring: P1-P7):
 between a site's instruction start and the site no static-register (GPR, x26, x27, xmm) write, no store, no frame write
 but the pre-NZCV save, no NZCV write unless `nzcv=saved` with the save first; load destinations not static registers; at
 most one store site per instruction and last; no fused pair; `completed_effects=none`; no skippable site; for annotated
@@ -885,7 +884,7 @@ writer satisfies CF/ZF/SF/OF, any x26/x27 writer PF/AF); load destinations are r
 every compile (matrix too) each native non-frame load/store is a site and the reverse; plus the rest of `check_sites` for
 programs with `asm` (no eliminated access). By construction and unchecked: an instruction's static-register writes land
 before the next instruction's start. Corpora: fixtures, the scan_skips matrix, adversarial
-programs per patch, and any `gen_slice1.py` corpus given. Against `s1c` it reports every defect class (SRA writes from
+programs per patch. Against `s1c` it reports every defect class (SRA writes from
 pooled constants and RMW flag results, unsaved NZCV writes, load destinations in SRA registers, fused pairs, eliminated
 loads and flag writes); `series2` passed P1-P7 and fails only the guard checks P8-P10 added with S1b2 (missing guards,
 split checks and branch-target checks; 666 of the 911 compiled programs including the seed-77 corpus); `series4` passes all.
@@ -949,7 +948,7 @@ parts (or neither, #PF), apply the access site's writeback to the access site's 
 the words between the split check and the store only build the address or copy the base, which the completion subsumes
 (checked).
 
-Cost (`verify_precision.py --before series2`, native words per translated guest instruction, stubs included): fixtures
+Cost (measured when S1b2 was made; native words per translated guest instruction, stubs included): fixtures
 3.84 -> 5.67, `gen_slice1.py --seed 77 --random 240` 4.06 -> 6.02 (code bytes 17.3 -> 25.1). Of the 1.96 added words on the
 seed-77 corpus: guards 0.92, split checks 0.50, branch targets 0.00 (2 per indirect branch; the corpus has none), stubs 0.53
 (never executed). Run time is not measured (fexc cannot execute its output; S1d's runtime can).
@@ -1088,22 +1087,24 @@ The shim sets `fexc_bits32` for the request (not a gating argument: the host's c
 
 ## Checks
 
-- `python3 tools/fexc/replay.py`: the replay gate above as one check (the framework's `static/fexc/fexc-replay`): it
+Cases of `tests/static`; run one with `tools/natemu-test run tests/static -k CASE`.
+
+- `fexc-replay/base` (`replay.py`): the replay gate above as one check: it
   records the compile requests of one boot and compares an old compiler's answers with this one's.
-- `python3 tools/fexc/verify_precision.py --bits32`: the precision and site checks below on 32-bit code (its own forms
+- `fexc-precision/bits32` (`verify_precision.py`): the precision and site checks below on 32-bit code (its own forms
   and programs, `PROGRAMS32`).
-- `python3 tools/fexc/upstream_tests/run_asm.py --compile32 ...`: FEX's 245 32-bit ASM tests, each reachable block
+- `fexc-asm32` (`upstream_tests/run_asm.py`): FEX's 245 32-bit ASM tests, each reachable block
   compiled for 32-bit code and admitted by the host (`natemu-host unused admit-corpus DIR`), offline.
-- `python3 -m unittest tools/fexc/test_fexc.py`: structure, exact sites for hand-checked instructions, object file,
+- `fexc-unit` (`test_fexc.py`): structure, exact sites for hand-checked instructions, object file,
   identity of the 53 pinned old-producer bodies.
-- `python3 -m unittest tools/fexc/test_slice1.py`: profile slice1. Every system class and unsupported form placed after two
+- `fexc-slice1-*` (`test_slice1.py`, a case per test class): profile slice1. Every system class and unsupported form placed after two
   allowed instructions ends the block exactly at its RIP with the right reason and the same code as the two instructions alone;
   as the first instruction it gives no code; ~100 allowed forms and 11 branch forms translate; every exit in the branch cases
   and the 64 programs is one of the two gates (disassembled: a literal exit loads `ExitFunctionLinker`, a computed one
   `DispatcherLoopTop`), with no named-symbol literal, no other pointer load but the division helpers (used only by FEX's
   helper call), no x25; the 64 programs translate completely.
-- `python3 tools/fexc/scan_skips.py`: the native-control-flow scan above.
-- `python3 tools/fexc/verify_precision.py [--before FEXC0] [CORPUS.json ...]`: the slice1 precision guarantee (above) and the
+- `fexc-skips` (`scan_skips.py`): the native-control-flow scan above.
+- `fexc-precision/bits64` (`verify_precision.py`): the slice1 precision guarantee (above) and the
   guards (P8-P10: guard on exactly the access address, split check on every store wider than 1 byte, stubs reached only by their checks,
   indirect targets checked before any state write; series2 fails them, series4 passes) and P11 (every div/idiv has exactly
   its per-width #DE checks in their exact form, on its divide's own operands, before its divide; every `blr` is the 128/64
@@ -1111,6 +1112,6 @@ The shim sets `fexc_bits32` for the request (not a gating argument: the host's c
   requires that no access has an address guard. Admission (`crates/host/src/admission/structure.rs`) re-checks P8-P11 on
   the native words of every block it admits when its code-shape debug check is on (the program driver's `--code-shape`, the test
   suites); its object validation runs always.
-- `python3 tools/fexc/check_sites.py [--known-ok] [--slice1]`: the 64 reference programs; expected accesses from the fixture `asm`
+- `fexc-sites/default` and `fexc-sites/slice1` (`check_sites.py`): the 64 reference programs; expected accesses from the fixture `asm`
   against the sites, sites against the `xcrun objdump` disassembly of the code (every load/store with a base other than
   x28/sp must be a site and the reverse), dense versus sparse code bytes, binary object versus JSON.

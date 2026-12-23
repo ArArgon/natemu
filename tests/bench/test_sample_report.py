@@ -4,15 +4,18 @@ checks, the objects' lookup and a sample's word, and the command it runs first."
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import json, re, shutil, struct, sys, tempfile, unittest
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
-import sample_report as sr
+import perf_log
+import sample_report
+import sampler_format as sf
+import sampler_profile as sp
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 F = 24_000_000          # ticks per second
 
 
 # --- a writer, as crates/abi/src/sample.rs encodes ----------------------------------------------------------------------
-def el0(time, rip, place, context=0, at=None, frame=0, flags=0, flushes=0, since=0, kind=sr.EL0, raw_at=0,
-        block_id=0, code_class=sr.CLASS_UNKNOWN, detached=0, store_epoch=0):
+def el0(time, rip, place, context=0, at=None, frame=0, flags=0, flushes=0, since=0, kind=sf.EL0, raw_at=0,
+        block_id=0, code_class=sf.CLASS_UNKNOWN, detached=0, store_epoch=0):
     """A resident record; `at` a block sample's native offset (recorded + 4, natemu_abi::sample::at), `raw_at` the field."""
     if at is not None: raw_at = at + 4
     return (time, rip & ((1 << 48) - 1) | (flushes & 0xfff) << 48 | (flags & 0xf) << 60,
@@ -23,11 +26,11 @@ def el0(time, rip, place, context=0, at=None, frame=0, flags=0, flushes=0, since
 
 
 def hostrec(kind, time=0, value1=0, value2=0, value3=0, value4=0):
-    return (time, value1, value2 & sr.M56 | kind << 60, value3 | value4 << 32, 0, 0)
+    return (time, value1, value2 & sf.M56 | kind << 60, value3 | value4 << 32, 0, 0)
 
 
 def header(vcpus, interval=250):
-    return (sr.FILE_MAGIC, sr.VERSION | sr.RECORD_BYTES << 32, F, vcpus | interval << 32, 0, 0)
+    return (sf.FILE_MAGIC, sf.VERSION | sf.RECORD_BYTES << 32, F, vcpus | interval << 32, 0, 0)
 
 
 def write_samples(path, records):
@@ -36,7 +39,7 @@ def write_samples(path, records):
 
 def code_object(guest_rip, code, guest_insns=3):
     """A code object (crates/abi/src/code_object.rs Header, then the code) with `code` at code_offset 128."""
-    h = struct.pack('<8sIIIIQIIIIIII', sr.CODE_MAGIC, 4, 128, 128 + len(code), 64, guest_rip, 12, guest_insns, 128, len(code), 8,
+    h = struct.pack('<8sIIIIQIIIIIII', sf.CODE_MAGIC, 4, 128, 128 + len(code), 64, guest_rip, 12, guest_insns, 128, len(code), 8,
                     0xffff_ffff, len(code))
     return h + bytes(128 - len(h)) + code
 
@@ -48,7 +51,7 @@ def obj_record(rip, frame0, context, obj, guest, source=1, vcpu=0):
 
 
 def write_objects(path, records):
-    path.write_bytes(struct.pack('<4Q', sr.OBJECTS_MAGIC, sr.VERSION | 56 << 32, 0, 0) + b''.join(records))
+    path.write_bytes(struct.pack('<4Q', sf.OBJECTS_MAGIC, sf.VERSION | 56 << 32, 0, 0) + b''.join(records))
 
 
 USER64 = 3 | 1 << 2           # CPL 3, 64-bit mode
@@ -61,11 +64,11 @@ T0 = 100 * S                  # the run's first clock
 def counts(v, rings, written, drained, halted=0, bells=None, in_wait=0, lost=0):
     names = dict(rings=rings, halted=halted, written=written, lost=lost, bells=written if bells is None else bells,
                  bells_in_wait=in_wait, unknown_calls=0, drained=drained)
-    return [hostrec(sr.COUNT, T0 + 9 * S, value1=n, value3=v, value4=sr.COUNTERS.index(k)) for k, n in names.items()]
+    return [hostrec(sf.COUNT, T0 + 9 * S, value1=n, value3=v, value4=sf.COUNTERS.index(k)) for k, n in names.items()]
 
 
 def run_counts(accesses=0, ignored=0, not_sampling=0):
-    return [hostrec(sr.COUNT, T0 + 9 * S, value1=n, value3=sr.RUN, value4=sr.COUNTERS.index(k))
+    return [hostrec(sf.COUNT, T0 + 9 * S, value1=n, value3=sf.RUN, value4=sf.COUNTERS.index(k))
             for k, n in (('port_accesses', accesses), ('port_ignored', ignored), ('not_sampling', not_sampling))]
 
 
@@ -75,25 +78,25 @@ def standard_run():
     of user 32-bit block B. vCPU 1: two halted samples and one EL0 head sample. Marks 7 at 3 s and 8 at 4 s."""
     A, K, B = 0x40_1000, 0xffff_ffff_8100_0040, 0x0804_8100
     t = lambda s: T0 + int(s * S)
-    v0 = [el0(t(2.1), A, sr.BLOCK, USER64, at=4, frame=0x55, since=24), el0(t(2.2), A, sr.BLOCK, USER64, at=4, frame=0x55),
-          el0(t(2.3), A, sr.BLOCK, USER64, at=8, frame=0x55, flags=sr.HOT), el0(t(3.5), A, sr.BLOCK, USER64, at=0, frame=0x55),
-          el0(t(3.6), A, sr.PROBE, USER64, at=12, frame=0x55),
-          el0(t(4.1), 0x40_2000, sr.DISPATCH, USER64, frame=0x56, flags=sr.CALL_YES << sr.CALL_SHIFT),
-          el0(t(4.2), 0x40_2010, sr.DISPATCH, USER64, frame=0x56, flags=sr.CALL_NO << sr.CALL_SHIFT),
-          el0(t(4.3), 0xffff_ffff_8100_0000, sr.DISPATCH, 0, flags=sr.CALL_UNKNOWN << sr.CALL_SHIFT),
-          el0(t(4.4), 0, 0, since=5, kind=sr.RESIDENT),
-          el0(t(6.5), K, sr.BLOCK, KERNEL64, at=-4, frame=0x1000), el0(t(6.6), K, sr.BLOCK, KERNEL64, at=4, frame=0x1000),
-          el0(t(7.0), B, sr.STEP, USER32, at=0, frame=0x77)]
-    v1 = [el0(t(2.5), 0, sr.HEAD, 0, frame=0x40)]
-    recs = [header(2), hostrec(sr.CLOCK, T0, value1=1_700_000_000 * 10 ** 9),
-            hostrec(sr.TOGGLE, T0, value1=0, value2=1, value3=0, value4=sr.RUN),
-            hostrec(sr.CLOCK, t(4.5), value1=1, value2=1),
-            hostrec(sr.VCPU, t(4.5), value1=0, value2=9, value3=0, value4=9), *v0[:9],
-            hostrec(sr.VCPU, t(4.5), value1=0, value2=1, value3=1, value4=1), *v1,
-            hostrec(sr.HALTED, t(2.6), value1=0, value3=1), hostrec(sr.MARK, t(3), value1=7, value3=0),
-            hostrec(sr.MARK, t(4), value1=8, value3=1), hostrec(sr.HALTED, t(6.1), value1=0, value3=1),
-            hostrec(sr.CLOCK, t(8), value1=2, value2=2),
-            hostrec(sr.VCPU, t(8), value1=0, value2=12, value3=0, value4=3), *v0[9:],
+    v0 = [el0(t(2.1), A, sf.BLOCK, USER64, at=4, frame=0x55, since=24), el0(t(2.2), A, sf.BLOCK, USER64, at=4, frame=0x55),
+          el0(t(2.3), A, sf.BLOCK, USER64, at=8, frame=0x55, flags=sf.HOT), el0(t(3.5), A, sf.BLOCK, USER64, at=0, frame=0x55),
+          el0(t(3.6), A, sf.PROBE, USER64, at=12, frame=0x55),
+          el0(t(4.1), 0x40_2000, sf.DISPATCH, USER64, frame=0x56, flags=sf.CALL_YES << sf.CALL_SHIFT),
+          el0(t(4.2), 0x40_2010, sf.DISPATCH, USER64, frame=0x56, flags=sf.CALL_NO << sf.CALL_SHIFT),
+          el0(t(4.3), 0xffff_ffff_8100_0000, sf.DISPATCH, 0, flags=sf.CALL_UNKNOWN << sf.CALL_SHIFT),
+          el0(t(4.4), 0, 0, since=5, kind=sf.RESIDENT),
+          el0(t(6.5), K, sf.BLOCK, KERNEL64, at=-4, frame=0x1000), el0(t(6.6), K, sf.BLOCK, KERNEL64, at=4, frame=0x1000),
+          el0(t(7.0), B, sf.STEP, USER32, at=0, frame=0x77)]
+    v1 = [el0(t(2.5), 0, sf.HEAD, 0, frame=0x40)]
+    recs = [header(2), hostrec(sf.CLOCK, T0, value1=1_700_000_000 * 10 ** 9),
+            hostrec(sf.TOGGLE, T0, value1=0, value2=1, value3=0, value4=sf.RUN),
+            hostrec(sf.CLOCK, t(4.5), value1=1, value2=1),
+            hostrec(sf.VCPU, t(4.5), value1=0, value2=9, value3=0, value4=9), *v0[:9],
+            hostrec(sf.VCPU, t(4.5), value1=0, value2=1, value3=1, value4=1), *v1,
+            hostrec(sf.HALTED, t(2.6), value1=0, value3=1), hostrec(sf.MARK, t(3), value1=7, value3=0),
+            hostrec(sf.MARK, t(4), value1=8, value3=1), hostrec(sf.HALTED, t(6.1), value1=0, value3=1),
+            hostrec(sf.CLOCK, t(8), value1=2, value2=2),
+            hostrec(sf.VCPU, t(8), value1=0, value2=12, value3=0, value4=3), *v0[9:],
             *counts(0, rings=14, written=12, drained=12), *counts(1, rings=1, written=1, drained=1, halted=2), *run_counts()]
     markers = [(2, 'NATEMU-BENCH-START bench=x jobs=1 cpus=1'), (3, 'NATEMU-BENCH-PHASE bench=x jobs=1 name=one rc=0 guest_s=1'),
                (5, 'NATEMU-BENCH-END bench=x jobs=1 rc=0 guest_s=3'), (5.1, 'NATEMU-BENCH-VERIFY ok'),
@@ -116,7 +119,7 @@ class Base(unittest.TestCase):
         return self.d / 'case.markers.tsv'
 
     def report(self, **kw):
-        problems = sr.report_one(self.name, **kw)
+        problems = sp.report_one(self.name, **kw)
         return problems, json.loads((self.d / 'case.report.json').read_text()) if (self.d / 'case.report.json').exists() else None
 
 
@@ -129,14 +132,14 @@ class Format(unittest.TestCase):
                   'DISPATCH', 'STEP', 'HEAD', 'NO_BLOCK', 'OUTSIDE', 'HOT', 'DEAD', 'CALL_SHIFT', 'CALL_YES', 'CALL_NO',
                   'CALL_UNKNOWN', 'RECORD_BYTES', 'VERSION', 'CONTEXT_BITS', 'FAR', 'AT_BIAS',
                   'CLASS_UNKNOWN', 'CLASS_TIER0', 'CLASS_FEXC', 'CLASS_PIC', 'CLASS_SPLIT', 'CLASS_STEP', 'CLASS_TAIL', 'DETACHED_BIT'):
-            self.assertEqual(getattr(sr, n), num(n), n)
-        self.assertEqual(sr.COUNTERS, re.findall(r'"(\w+)"', re.search(r'pub const COUNTERS: \[&str; \d+\] = \[(.*?)\];', text, re.S)[1]))
-        for n in sr.COUNTERS: self.assertEqual(sr.COUNTERS.index(n), num('C_' + n.upper()), n)
+            self.assertEqual(getattr(sf, n), num(n), n)
+        self.assertEqual(sf.COUNTERS, re.findall(r'"(\w+)"', re.search(r'pub const COUNTERS: \[&str; \d+\] = \[(.*?)\];', text, re.S)[1]))
+        for n in sf.COUNTERS: self.assertEqual(sf.COUNTERS.index(n), num('C_' + n.upper()), n)
         self.assertIn('u64::from_le_bytes(*b"NATEMUSA")', const['FILE_MAGIC'])
         self.assertIn('u64::from_le_bytes(*b"NATEMUOB")', const['OBJECTS_MAGIC'])
         self.assertIn('assert!(OBJECT_HEADER_BYTES == 56)', text)
-        self.assertEqual(sr.OBJ.size, sr.OBJECT_HEADER_BYTES)
-        self.assertEqual(sr.CODE_MAGIC, b'NFXOBJ\0\x01')
+        self.assertEqual(sf.OBJ.size, sf.OBJECT_HEADER_BYTES)
+        self.assertEqual(sf.CODE_MAGIC, b'NFXOBJ\0\x01')
         co = (ROOT / 'crates/abi/src/code_object.rs').read_text()
         self.assertIn(r'pub const MAGIC: [u8; 8] = *b"NFXOBJ\0\x01";', co)
         fields = re.findall(r'pub (\w+): ', re.search(r'pub struct Header \{(.*?)\n\}', co, re.S)[1])
@@ -144,29 +147,29 @@ class Format(unittest.TestCase):
                                        'guest_insns', 'code_offset', 'code_size', 'body_offset', 'end_marker_offset', 'code_region_end'])
 
     def test_records_decode_at_their_limits(self):
-        w = el0(2 ** 64 - 6, 0xffff_ffff_8100_1234, sr.DISPATCH, context=(1 << 39) | 0x3_0000_0005, raw_at=0xfffc, frame=0x89ab_cdef,
-                flags=sr.HOT | sr.CALL_UNKNOWN << sr.CALL_SHIFT, flushes=0xabc, since=77,
-                block_id=0x1234_5678, code_class=sr.CLASS_PIC, detached=1, store_epoch=0xfeed_face_cafe_beef)
-        self.assertEqual(sr.sample(w), dict(time=2 ** 64 - 6, rip=0xffff_ffff_8100_1234, flushes=0xabc, flags=sr.HOT | 3 << 2,
-                                            context=(1 << 39) | 0x3_0000_0005, at=0xfffc, place=sr.DISPATCH, kind=sr.EL0,
+        w = el0(2 ** 64 - 6, 0xffff_ffff_8100_1234, sf.DISPATCH, context=(1 << 39) | 0x3_0000_0005, raw_at=0xfffc, frame=0x89ab_cdef,
+                flags=sf.HOT | sf.CALL_UNKNOWN << sf.CALL_SHIFT, flushes=0xabc, since=77,
+                block_id=0x1234_5678, code_class=sf.CLASS_PIC, detached=1, store_epoch=0xfeed_face_cafe_beef)
+        self.assertEqual(sf.sample(w), dict(time=2 ** 64 - 6, rip=0xffff_ffff_8100_1234, flushes=0xabc, flags=sf.HOT | 3 << 2,
+                                            context=(1 << 39) | 0x3_0000_0005, at=0xfffc, place=sf.DISPATCH, kind=sf.EL0,
                                             frame=0x89ab_cdef, since=77,
                                             block_id=0x1234_5678, code_class='pic', detached=True,
                                             store_epoch=0xfeed_face_cafe_beef))
         # Version 1/2 4-word records still decode cleanly with v3 fields marked unknown/None.
-        v2 = sr.sample(w[:4])
+        v2 = sf.sample(w[:4])
         self.assertEqual((v2['block_id'], v2['code_class'], v2['detached'], v2['store_epoch']), (None, 'unknown', None, None))
-        self.assertEqual(sr.sample(el0(0, 0x7fff_ffff_f000, sr.BLOCK))['rip'], 0x7fff_ffff_f000)   # a user RIP stays positive
-        self.assertEqual(sr.offset(sr.sample(el0(0, 1, sr.BLOCK, at=-4))), -4)            # a PIC block's full entry word
-        self.assertEqual(sr.offset(sr.sample(el0(0, 1, sr.BLOCK, raw_at=0xffff, flags=sr.FAR))), None)   # saturated
-        h = sr.host(hostrec(sr.MARK, 9, 255, (1 << 56) - 1, 3, 0xffff_ffff))
-        self.assertEqual(h, dict(kind=sr.MARK, time=9, value1=255, value2=(1 << 56) - 1, value3=3, value4=0xffff_ffff))
+        self.assertEqual(sf.sample(el0(0, 0x7fff_ffff_f000, sf.BLOCK))['rip'], 0x7fff_ffff_f000)   # a user RIP stays positive
+        self.assertEqual(sf.offset(sf.sample(el0(0, 1, sf.BLOCK, at=-4))), -4)            # a PIC block's full entry word
+        self.assertEqual(sf.offset(sf.sample(el0(0, 1, sf.BLOCK, raw_at=0xffff, flags=sf.FAR))), None)   # saturated
+        h = sf.host(hostrec(sf.MARK, 9, 255, (1 << 56) - 1, 3, 0xffff_ffff))
+        self.assertEqual(h, dict(kind=sf.MARK, time=9, value1=255, value2=(1 << 56) - 1, value3=3, value4=0xffff_ffff))
 
     def test_privilege_and_mode_come_from_the_context(self):
-        self.assertEqual(sr.privilege(USER64, 0, True), 'user')
-        self.assertEqual(sr.privilege(KERNEL64, 0x40_0000, True), 'kernel')
-        self.assertEqual(sr.privilege(0, 0xffff_ffff_8100_0000, False), 'kernel')
-        self.assertEqual(sr.privilege(0, 0x40_0000, False), 'user')
-        self.assertEqual((sr.mode(USER64), sr.mode(USER32)), ('64', '32'))
+        self.assertEqual(sf.privilege(USER64, 0, True), 'user')
+        self.assertEqual(sf.privilege(KERNEL64, 0x40_0000, True), 'kernel')
+        self.assertEqual(sf.privilege(0, 0xffff_ffff_8100_0000, False), 'kernel')
+        self.assertEqual(sf.privilege(0, 0x40_0000, False), 'user')
+        self.assertEqual((sf.mode(USER64), sf.mode(USER32)), ('64', '32'))
 
 
 class Report(Base):
@@ -198,10 +201,10 @@ class Report(Base):
         (natemu_abi::sample::EL0_UNKNOWN) is EL0 time in `el0_all_pct` and in its own kind, but in no place, privilege or
         EL0 share below it; `at` is how many stretches back."""
         recs, markers, objects = standard_run()
-        resident = [i for i, r in enumerate(recs) if r[2] >> 60 == sr.RESIDENT]
+        resident = [i for i, r in enumerate(recs) if r[2] >> 60 == sf.RESIDENT]
         self.assertEqual(len(resident), 1)
         r = recs[resident[0]]
-        recs[resident[0]] = (r[0], r[1], r[2] & ~(0xf << 60) | 3 << 40 | sr.EL0_UNKNOWN << 60, *r[3:])   # three stretches back
+        recs[resident[0]] = (r[0], r[1], r[2] & ~(0xf << 60) | 3 << 40 | sf.EL0_UNKNOWN << 60, *r[3:])   # three stretches back
         problems, rep = self.report(markers=self.write(recs, markers, objects))
         self.assertEqual(problems, [])
         s = rep['phases'][0]['summed']
@@ -221,8 +224,8 @@ class Report(Base):
 
     def test_a_resident_sample_older_than_every_stretch_is_counted(self):
         recs, markers, objects = standard_run()
-        i = next(i for i, r in enumerate(recs) if r[2] >> 60 == sr.RESIDENT)
-        recs[i] = (recs[i][0], recs[i][1] | sr.OLD << 60, *recs[i][2:])
+        i = next(i for i, r in enumerate(recs) if r[2] >> 60 == sf.RESIDENT)
+        recs[i] = (recs[i][0], recs[i][1] | sf.OLD << 60, *recs[i][2:])
         problems, rep = self.report(markers=self.write(recs, markers, objects))
         self.assertEqual(problems, [])
         s = rep['phases'][0]['summed']
@@ -232,7 +235,7 @@ class Report(Base):
     def test_a_version_1_file_still_reads(self):
         recs, markers, objects = standard_run()
         v1 = [r[:4] for r in recs]
-        v1[0] = (sr.FILE_MAGIC, 1 | 32 << 32, F, v1[0][3])
+        v1[0] = (sf.FILE_MAGIC, 1 | 32 << 32, F, v1[0][3])
         problems, rep = self.report(markers=self.write(v1, markers, objects))
         self.assertEqual(problems, [])
         self.assertEqual(rep['phases'][0]['summed']['el0_all_pct'], round(100 * 12 / 15, 2))
@@ -240,7 +243,7 @@ class Report(Base):
     def test_a_version_2_file_still_reads(self):
         recs, markers, objects = standard_run()
         v2 = [r[:4] for r in recs]
-        v2[0] = (sr.FILE_MAGIC, 2 | 32 << 32, F, v2[0][3])
+        v2[0] = (sf.FILE_MAGIC, 2 | 32 << 32, F, v2[0][3])
         problems, rep = self.report(markers=self.write(v2, markers, objects))
         self.assertEqual(problems, [])
         self.assertEqual(rep['phases'][0]['summed']['el0_all_pct'], round(100 * 12 / 15, 2))
@@ -254,16 +257,16 @@ class Report(Base):
         # T runs purely as Tier-0 with offset 0x200 (past a 16-byte fexc object in NAME.objects).
         # A runs as Tier-0 at offset 0x200 AND then as detached fexc at offset 8 inside the fexc object.
         v0 = [
-            el0(t(2.1), T, sr.BLOCK, USER64, at=0x200, frame=0x66, block_id=10, code_class=sr.CLASS_TIER0, detached=0, store_epoch=7),
-            el0(t(2.2), A, sr.BLOCK, USER64, at=0x200, frame=0x55, block_id=11, code_class=sr.CLASS_TIER0, detached=0, store_epoch=7),
-            el0(t(2.3), A, sr.BLOCK, USER64, at=8, frame=0x55, block_id=12, code_class=sr.CLASS_FEXC, detached=1, store_epoch=7),
+            el0(t(2.1), T, sf.BLOCK, USER64, at=0x200, frame=0x66, block_id=10, code_class=sf.CLASS_TIER0, detached=0, store_epoch=7),
+            el0(t(2.2), A, sf.BLOCK, USER64, at=0x200, frame=0x55, block_id=11, code_class=sf.CLASS_TIER0, detached=0, store_epoch=7),
+            el0(t(2.3), A, sf.BLOCK, USER64, at=8, frame=0x55, block_id=12, code_class=sf.CLASS_FEXC, detached=1, store_epoch=7),
         ]
         recs = [
             header(1),
-            hostrec(sr.CLOCK, T0, value1=1_700_000_000 * 10 ** 9),
-            hostrec(sr.TOGGLE, T0, value1=0, value2=1, value3=0, value4=sr.RUN),
-            hostrec(sr.CLOCK, t(5.0), value1=1, value2=1),
-            hostrec(sr.VCPU, t(5.0), value1=0, value2=3, value3=0, value4=3),
+            hostrec(sf.CLOCK, T0, value1=1_700_000_000 * 10 ** 9),
+            hostrec(sf.TOGGLE, T0, value1=0, value2=1, value3=0, value4=sf.RUN),
+            hostrec(sf.CLOCK, t(5.0), value1=1, value2=1),
+            hostrec(sf.VCPU, t(5.0), value1=0, value2=3, value3=0, value4=3),
             *v0,
             *counts(0, rings=3, written=3, drained=3),
             *run_counts(),
@@ -273,24 +276,24 @@ class Report(Base):
             obj_record(A, 0x55_000, USER64, code_object(A, bytes(range(16))), b'\x90' * 12),
         ]
         self.write(recs, objects=objects)
-        o = sr.Objects(self.d / 'case.objects')
+        o = sf.Objects(self.d / 'case.objects')
         calls = []
         orig_find = o.find
         def tracked_find(rip, frame, context):
             calls.append((rip, frame, context))
             return orig_find(rip, frame, context)
         o.find = tracked_find
-        self.assertIsNone(sr.locate(o, sr.sample(v0[0])), "Tier-0 sample must skip objects.find")
+        self.assertIsNone(sf.locate(o, sf.sample(v0[0])), "Tier-0 sample must skip objects.find")
         self.assertEqual(calls, [], "objects.find must not be invoked for Tier-0 samples")
-        hit = sr.locate(o, sr.sample(v0[2]))
+        hit = sf.locate(o, sf.sample(v0[2]))
         self.assertEqual((hit['how'], hit['beyond']), ('exact', False))
         self.assertEqual(calls, [(A, 0x55, USER64)])
 
         calls.clear()
-        o2 = sr.Objects(self.d / 'case.objects')
+        o2 = sf.Objects(self.d / 'case.objects')
         o2.find = tracked_find
-        prof = sr.Profile(self.name)
-        rep = prof.report(o2, attribution=sr.attribution_for(o2))
+        prof = sp.Profile(self.name)
+        rep = prof.report(o2, attribution=sp.attribution_for(o2))
         self.assertEqual(rep['problems'], [], "Tier-0 offsets past fexc region_end must not trigger beyond")
         self.assertNotIn((T, 0x66, USER64), calls, "Tier-0-only block must never call objects.find")
         whole = rep['phases'][0]
@@ -338,32 +341,32 @@ class Report(Base):
     def test_locate_gives_the_object_and_word(self):
         recs, markers, objects = standard_run()
         self.write(recs, markers, objects)
-        o = sr.Objects(self.d / 'case.objects')
+        o = sf.Objects(self.d / 'case.objects')
         self.assertEqual(o.count, 2)
-        a = sr.locate(o, sr.sample(el0(0, 0x40_1000, sr.BLOCK, USER64, at=8, frame=0x55)))
+        a = sf.locate(o, sf.sample(el0(0, 0x40_1000, sf.BLOCK, USER64, at=8, frame=0x55)))
         self.assertEqual((a['how'], a['offset'], a['word_index'], a['word']), ('exact', 8, 2, bytes([8, 9, 10, 11])))
         self.assertEqual(a['record']['code']['guest_insns'], 3)
         # A probe sample is charged to its store's block, at the word its probe returns to.
-        self.assertEqual(sr.locate(o, sr.sample(el0(0, 0x40_1000, sr.PROBE, USER64, at=12, frame=0x55)))['word'], bytes([12, 13, 14, 15]))
+        self.assertEqual(sf.locate(o, sf.sample(el0(0, 0x40_1000, sf.PROBE, USER64, at=12, frame=0x55)))['word'], bytes([12, 13, 14, 15]))
         # Another RIP at the same page offset, frame and context: the template's object.
-        k = sr.locate(o, sr.sample(el0(0, 0xffff_ffff_8100_0040, sr.BLOCK, KERNEL64, at=8, frame=0x1000)))
+        k = sf.locate(o, sf.sample(el0(0, 0xffff_ffff_8100_0040, sf.BLOCK, KERNEL64, at=8, frame=0x1000)))
         self.assertEqual((k['how'], k['word']), ('page', b'\xbb' * 4))
         # A PIC block's full entry (-4) and past the code: no word.
-        self.assertIsNone(sr.locate(o, sr.sample(el0(0, 0x40_1000, sr.BLOCK, USER64, at=-4, frame=0x55)))['word'])
-        far = sr.locate(o, sr.sample(el0(0, 0x40_1000, sr.BLOCK, USER64, raw_at=0xffff, flags=sr.FAR, frame=0x55)))
+        self.assertIsNone(sf.locate(o, sf.sample(el0(0, 0x40_1000, sf.BLOCK, USER64, at=-4, frame=0x55)))['word'])
+        far = sf.locate(o, sf.sample(el0(0, 0x40_1000, sf.BLOCK, USER64, raw_at=0xffff, flags=sf.FAR, frame=0x55)))
         self.assertEqual((far['how'], far['offset'], far['word']), ('exact', None, None))
-        past = sr.locate(o, sr.sample(el0(0, 0x40_1000, sr.BLOCK, USER64, at=16, frame=0x55)))
+        past = sf.locate(o, sf.sample(el0(0, 0x40_1000, sf.BLOCK, USER64, at=16, frame=0x55)))
         self.assertEqual((past['word'], past['beyond']), (None, True))
-        self.assertFalse(sr.locate(o, sr.sample(el0(0, 0x40_1000, sr.BLOCK, USER64, at=12, frame=0x55)))['beyond'])
+        self.assertFalse(sf.locate(o, sf.sample(el0(0, 0x40_1000, sf.BLOCK, USER64, at=12, frame=0x55)))['beyond'])
         # Not found: another context, another frame; and places with no block.
-        self.assertIsNone(sr.locate(o, sr.sample(el0(0, 0x40_1000, sr.BLOCK, USER32, at=8, frame=0x55))))
-        self.assertIsNone(sr.locate(o, sr.sample(el0(0, 0x40_1000, sr.BLOCK, USER64, at=8, frame=0x56))))
-        self.assertIsNone(sr.locate(o, sr.sample(el0(0, 0x40_1000, sr.DISPATCH, USER64, frame=0x55))))
+        self.assertIsNone(sf.locate(o, sf.sample(el0(0, 0x40_1000, sf.BLOCK, USER32, at=8, frame=0x55))))
+        self.assertIsNone(sf.locate(o, sf.sample(el0(0, 0x40_1000, sf.BLOCK, USER64, at=8, frame=0x56))))
+        self.assertIsNone(sf.locate(o, sf.sample(el0(0, 0x40_1000, sf.DISPATCH, USER64, frame=0x55))))
 
     def test_the_whole_run_counts_words_per_block(self):
         recs, markers, objects = standard_run()
         self.write(recs, markers, objects)
-        p = sr.Profile(self.name, self.d / 'case.markers.tsv')
+        p = sp.Profile(self.name, self.d / 'case.markers.tsv')
         key = (0x40_1000, 0x55, USER64)
         self.assertEqual({(at, probe): n for (k, at, probe), n in p.sum[0].words.items() if k == key},
                          {(4, False): 2, (8, False): 1, (0, False): 1, (12, True): 1})
@@ -377,34 +380,34 @@ class Checks(Base):
 
     def test_records_written_after_the_last_drain_fail(self):
         recs, markers, objects = standard_run()
-        recs = [r for r in recs if not (r[2] >> 60 == sr.COUNT and r[3] == 0 | sr.COUNTERS.index('written') << 32)]
-        recs += [hostrec(sr.COUNT, 0, value1=14, value3=0, value4=sr.COUNTERS.index('written'))]
+        recs = [r for r in recs if not (r[2] >> 60 == sf.COUNT and r[3] == 0 | sf.COUNTERS.index('written') << 32)]
+        recs += [hostrec(sf.COUNT, 0, value1=14, value3=0, value4=sf.COUNTERS.index('written'))]
         problems, _ = self.report(markers=self.write(recs, markers, objects))
         self.assertEqual(problems, ['vCPU 0: 2 records written after the last drain'])
 
     def test_records_the_host_did_not_drain_fail(self):
         recs, markers, objects = standard_run()
-        recs = [r for r in recs if not (r[2] >> 60 == sr.COUNT and r[3] == 0 | sr.COUNTERS.index('drained') << 32)]
-        recs += [hostrec(sr.COUNT, 0, value1=11, value3=0, value4=sr.COUNTERS.index('drained'))]
+        recs = [r for r in recs if not (r[2] >> 60 == sf.COUNT and r[3] == 0 | sf.COUNTERS.index('drained') << 32)]
+        recs += [hostrec(sf.COUNT, 0, value1=11, value3=0, value4=sf.COUNTERS.index('drained'))]
         problems, _ = self.report(markers=self.write(recs, markers, objects))
         self.assertEqual(problems, ['vCPU 0: 12 ring records in the file, the host drained 11',
                                     'vCPU 0: 1 records written after the last drain'])
 
     def test_a_run_that_did_not_end_fails(self):
         recs, markers, objects = standard_run()
-        problems, _ = self.report(markers=self.write([r for r in recs if r[2] >> 60 != sr.COUNT], markers, objects))
+        problems, _ = self.report(markers=self.write([r for r in recs if r[2] >> 60 != sf.COUNT], markers, objects))
         self.assertEqual(problems, ['no counters: the run did not end (natemu killed?)'])
 
     def test_a_stray_port_access_fails(self):
         recs, markers, objects = standard_run()
-        recs = [r for r in recs if not (r[2] >> 60 == sr.COUNT and r[3] >> 32 >= sr.COUNTERS.index('port_accesses'))] + run_counts(3, 1)
+        recs = [r for r in recs if not (r[2] >> 60 == sf.COUNT and r[3] >> 32 >= sf.COUNTERS.index('port_accesses'))] + run_counts(3, 1)
         problems, r = self.report(markers=self.write(recs, markers, objects))
         self.assertEqual(problems, ['the control port ignored 1 accesses (a stray port access)'])
         self.assertEqual(r['counters']['run']['port_accesses'], 3)
 
     def test_no_el0_sample_fails(self):
-        recs = [header(1), hostrec(sr.CLOCK, T0), hostrec(sr.TOGGLE, T0, value2=1, value4=sr.RUN),
-                hostrec(sr.HALTED, T0 + 1, value3=0), *counts(0, rings=0, written=0, drained=0, halted=1), *run_counts()]
+        recs = [header(1), hostrec(sf.CLOCK, T0), hostrec(sf.TOGGLE, T0, value2=1, value4=sf.RUN),
+                hostrec(sf.HALTED, T0 + 1, value3=0), *counts(0, rings=0, written=0, drained=0, halted=1), *run_counts()]
         self.write(recs, objects=[])
         problems, r = self.report()
         self.assertEqual(problems, ['no EL0 sample'])
@@ -412,17 +415,17 @@ class Checks(Base):
 
     def test_a_required_place_without_samples_fails(self):
         recs, markers, objects = standard_run()
-        recs = [r for r in recs if not (r[2] >> 60 == sr.EL0 and r[2] >> 56 & 0xf == sr.PROBE)]
-        recs = [hostrec(sr.VCPU, r[0], value1=0, value2=8, value3=0, value4=8) if r[2] >> 60 == sr.VCPU and r[3] == 9 << 32 else r for r in recs]
-        recs = [r for r in recs if r[2] >> 60 != sr.COUNT] + counts(0, rings=14, written=11, drained=11) + \
+        recs = [r for r in recs if not (r[2] >> 60 == sf.EL0 and r[2] >> 56 & 0xf == sf.PROBE)]
+        recs = [hostrec(sf.VCPU, r[0], value1=0, value2=8, value3=0, value4=8) if r[2] >> 60 == sf.VCPU and r[3] == 9 << 32 else r for r in recs]
+        recs = [r for r in recs if r[2] >> 60 != sf.COUNT] + counts(0, rings=14, written=11, drained=11) + \
             counts(1, rings=1, written=1, drained=1, halted=2) + run_counts()
         problems, _ = self.report(markers=self.write(recs, markers, objects), require=['probe'])
         self.assertEqual(problems, ['no probe sample (--require-place probe)'])
-        self.assertEqual(sr.report_one(self.name, require=['block']), [])
+        self.assertEqual(sp.report_one(self.name, require=['block']), [])
 
     def test_a_batch_cut_short_fails(self):
         recs, markers, objects = standard_run()
-        cut = recs[:recs.index(next(r for r in recs if r[2] >> 60 == sr.HALTED)) - 1]    # vCPU 1's batch loses its record
+        cut = recs[:recs.index(next(r for r in recs if r[2] >> 60 == sf.HALTED)) - 1]    # vCPU 1's batch loses its record
         problems, _ = self.report(markers=self.write(cut, markers, objects))
         self.assertIn("the file ends 1 records into vCPU 1's batch", problems)
 
@@ -432,12 +435,12 @@ class Checks(Base):
         self.assertEqual(problems, ['case.objects: missing'])
         self.assertNotIn('object', r['phases'][0]['blocks']['top'][0])
         (self.d / 'case.samples').write_bytes(struct.pack('<4Q', 1, 2, 3, 4))
-        self.assertEqual(sr.report_one(self.name), [f'{self.d / "case.samples"}: not a version 1, 2 or 3 samples file'])
+        self.assertEqual(sp.report_one(self.name), [f'{self.d / "case.samples"}: not a version 1, 2 or 3 samples file'])
         (self.d / 'case.samples').unlink()
-        self.assertEqual(sr.report_one(self.name), [f'{self.d / "case.samples"}: missing'])
+        self.assertEqual(sp.report_one(self.name), [f'{self.d / "case.samples"}: missing'])
         write_samples(self.d / 'case.samples', recs)
-        (self.d / 'case.objects').write_bytes(struct.pack('<4Q', sr.OBJECTS_MAGIC, 1 | 56 << 32, 0, 0) + struct.pack('<I', 99))
-        self.assertIn('cut short', sr.report_one(self.name)[0])
+        (self.d / 'case.objects').write_bytes(struct.pack('<4Q', sf.OBJECTS_MAGIC, 1 | 56 << 32, 0, 0) + struct.pack('<I', 99))
+        self.assertIn('cut short', sp.report_one(self.name)[0])
 
     def test_a_missing_markers_file_is_a_note(self):
         recs, markers, objects = standard_run()
@@ -456,9 +459,9 @@ class Attribution(Base):
     def fixture_objects(self):
         obj = self.FIXTURE.read_bytes()
         guest = self.FIXTURE.with_suffix('.src').read_bytes()
-        c = sr.code_header(obj)
+        c = sf.code_header(obj)
         write_objects(self.d / 'case.objects', [obj_record(c['guest_rip'], 0x55_000, USER64, obj, guest)])
-        return sr.Objects(self.d / 'case.objects'), obj, c
+        return sf.Objects(self.d / 'case.objects'), obj, c
 
     def test_a_sample_offset_is_the_admitted_objects_word(self):
         import sample_roles
@@ -466,14 +469,14 @@ class Attribution(Base):
         code = sample_roles.Code(obj)
         self.assertLess(c['code_region_end'], c['code_size'])          # FEX's tail follows the region in the object
         for s in code.sites:
-            at = sr.locate(o, sr.sample(el0(0, c['guest_rip'], sr.BLOCK, USER64, at=s[0], frame=0x55)))
+            at = sf.locate(o, sf.sample(el0(0, c['guest_rip'], sf.BLOCK, USER64, at=s[0], frame=0x55)))
             self.assertEqual(at['word'], obj[c['code_offset'] + s[0]:][:4])
             if s[5] in sample_roles.ACCESS_KINDS: self.assertTrue(sample_roles.is_memory(int.from_bytes(at['word'], 'little')))
         # Past the code region (the tail admission strips, still inside code_size): no word, a fault to count.
         for off in (c['code_region_end'], c['code_size'] - 4):
-            at = sr.locate(o, sr.sample(el0(0, c['guest_rip'], sr.BLOCK, USER64, at=off, frame=0x55)))
+            at = sf.locate(o, sf.sample(el0(0, c['guest_rip'], sf.BLOCK, USER64, at=off, frame=0x55)))
             self.assertEqual((at['word'], at['beyond']), (None, True), off)
-        a = sr.Attribution(o)
+        a = sp.Attribution(o)
         roles = sample_roles.roles(code)
         info = a.info((c['guest_rip'], 0x55, USER64))
         self.assertEqual(info['roles'], roles)
@@ -482,10 +485,10 @@ class Attribution(Base):
     def test_a_sample_past_the_code_region_is_a_problem(self):
         o, obj, c = self.fixture_objects()
         rip = c['guest_rip']
-        recs = [header(1), hostrec(sr.CLOCK, T0, value1=1), hostrec(sr.TOGGLE, T0, value1=0, value2=1, value3=0, value4=sr.RUN),
-                hostrec(sr.CLOCK, T0 + S, value1=1, value2=1), hostrec(sr.VCPU, T0 + S, value1=0, value2=3, value3=0, value4=3),
-                el0(T0 + 1, rip, sr.BLOCK, USER64, at=4, frame=0x55), el0(T0 + 2, rip, sr.BLOCK, USER64, at=-4, frame=0x55),
-                el0(T0 + 3, rip, sr.BLOCK, USER64, at=c['code_region_end'], frame=0x55),
+        recs = [header(1), hostrec(sf.CLOCK, T0, value1=1), hostrec(sf.TOGGLE, T0, value1=0, value2=1, value3=0, value4=sf.RUN),
+                hostrec(sf.CLOCK, T0 + S, value1=1, value2=1), hostrec(sf.VCPU, T0 + S, value1=0, value2=3, value3=0, value4=3),
+                el0(T0 + 1, rip, sf.BLOCK, USER64, at=4, frame=0x55), el0(T0 + 2, rip, sf.BLOCK, USER64, at=-4, frame=0x55),
+                el0(T0 + 3, rip, sf.BLOCK, USER64, at=c['code_region_end'], frame=0x55),
                 *counts(0, rings=3, written=3, drained=3), *run_counts()]
         write_samples(self.d / 'case.samples', recs)
         problems, r = self.report()
@@ -500,14 +503,14 @@ class Attribution(Base):
         # (not a fault); the same sample on the block the answer was served for exactly stays one.
         o, obj, c = self.fixture_objects()
         rip, other, end = c['guest_rip'], c['guest_rip'] + 0x5000, c['code_region_end']
-        self.assertIsNone(sr.locate(o, sr.sample(el0(0, other, sr.BLOCK, USER64, at=end, frame=0x55))))
-        self.assertEqual(sr.locate(o, sr.sample(el0(0, other, sr.BLOCK, USER64, at=4, frame=0x55)))['how'], 'page')
-        self.assertTrue(sr.locate(o, sr.sample(el0(0, rip, sr.BLOCK, USER64, at=end, frame=0x55)))['beyond'])
-        recs = [header(1), hostrec(sr.CLOCK, T0, value1=1), hostrec(sr.TOGGLE, T0, value1=0, value2=1, value3=0, value4=sr.RUN),
-                hostrec(sr.CLOCK, T0 + S, value1=1, value2=1), hostrec(sr.VCPU, T0 + S, value1=0, value2=4, value3=0, value4=4),
-                el0(T0 + 1, rip, sr.BLOCK, USER64, at=4, frame=0x55), el0(T0 + 2, other, sr.BLOCK, USER64, at=4, frame=0x55),
-                el0(T0 + 3, other, sr.BLOCK, USER64, at=end, frame=0x55),
-                el0(T0 + 4, other + 0x1000, sr.BLOCK, USER64, at=4, frame=0x55),
+        self.assertIsNone(sf.locate(o, sf.sample(el0(0, other, sf.BLOCK, USER64, at=end, frame=0x55))))
+        self.assertEqual(sf.locate(o, sf.sample(el0(0, other, sf.BLOCK, USER64, at=4, frame=0x55)))['how'], 'page')
+        self.assertTrue(sf.locate(o, sf.sample(el0(0, rip, sf.BLOCK, USER64, at=end, frame=0x55)))['beyond'])
+        recs = [header(1), hostrec(sf.CLOCK, T0, value1=1), hostrec(sf.TOGGLE, T0, value1=0, value2=1, value3=0, value4=sf.RUN),
+                hostrec(sf.CLOCK, T0 + S, value1=1, value2=1), hostrec(sf.VCPU, T0 + S, value1=0, value2=4, value3=0, value4=4),
+                el0(T0 + 1, rip, sf.BLOCK, USER64, at=4, frame=0x55), el0(T0 + 2, other, sf.BLOCK, USER64, at=4, frame=0x55),
+                el0(T0 + 3, other, sf.BLOCK, USER64, at=end, frame=0x55),
+                el0(T0 + 4, other + 0x1000, sf.BLOCK, USER64, at=4, frame=0x55),
                 *counts(0, rings=4, written=4, drained=4), *run_counts()]
         write_samples(self.d / 'case.samples', recs)
         problems, r = self.report()
@@ -542,7 +545,7 @@ class Attribution(Base):
         class T: words = {}
         info = lambda forms: dict(roles=['fex_mem', 'fex_alu', 'fex_mem'], insns=[0, 0, 2], exits={}, delta=0, guest=None,
                                   wide=False, rep={g: f.split()[1][:4] for g, f in forms.items()}, rep_form=forms)
-        a = sr.Attribution(None)
+        a = sp.Attribution(None)
         U, K, B = (0x40_1000, 0x55, USER64), (0xffff_ffff_8100_0000, 0x66, KERNEL64), (0x0804_8000, 0x77, USER32)
         a.info_of = {U: info({0: 'rep movsb', 2: 'rep movsq'}), K: info({0: 'rep movsq'}), B: info({0: 'rep movsd'})}
         T.words = {(U, 0, False): 3, (U, 4, False): 2, (U, 8, False): 1, (K, 0, False): 2, (B, 4, False): 2}
@@ -559,9 +562,9 @@ class Attribution(Base):
                            relocs=[tr.reloc(12, sample_roles.RELOC_GUEST_RIP_MOVE, 0, value=B)], rip=A)
         b = tr.code_object([0x8b14_016b, tr.LDR_X20_X11_8], rip=B)          # B's first body word: an add
         objects = [obj_record(A, 0x55_000, USER64, a, b'\x90' * 16), obj_record(B, 0x77_000, USER64, b, b'\x90' * 16)]
-        samples = [el0(T0 + i, A, sr.BLOCK, USER64, at=at, frame=0x55) for i, at in enumerate((4, 4, 8, 12, 16))]
-        recs = [header(1), hostrec(sr.CLOCK, T0, value1=1), hostrec(sr.TOGGLE, T0, value1=0, value2=1, value3=0, value4=sr.RUN),
-                hostrec(sr.CLOCK, T0 + S, value1=1, value2=1), hostrec(sr.VCPU, T0 + S, value1=0, value2=5, value3=0, value4=5),
+        samples = [el0(T0 + i, A, sf.BLOCK, USER64, at=at, frame=0x55) for i, at in enumerate((4, 4, 8, 12, 16))]
+        recs = [header(1), hostrec(sf.CLOCK, T0, value1=1), hostrec(sf.TOGGLE, T0, value1=0, value2=1, value3=0, value4=sf.RUN),
+                hostrec(sf.CLOCK, T0 + S, value1=1, value2=1), hostrec(sf.VCPU, T0 + S, value1=0, value2=5, value3=0, value4=5),
                 *samples, *counts(0, rings=5, written=5, drained=5), *run_counts()]
         self.write(recs, None, objects)
         problems, r = self.report()
@@ -594,7 +597,7 @@ class Attribution(Base):
         guests = [body, body, body[:12] + b'\x90\x90', body[:5]]
         objects = [obj_record(rip, frame << 12, USER64, obj, g) for (rip, frame), g in zip(U, guests)]
         write_objects(self.d / 'case.objects', objects)
-        a = sr.Attribution(sr.Objects(self.d / 'case.objects'), image=image)
+        a = sp.Attribution(sf.Objects(self.d / 'case.objects'), image=image)
         keys = [(rip, frame, USER64) for rip, frame in U]
         a.match_user(keys)
         names = [a.symbol(k, a.info(k), 4) for k in keys]
@@ -611,9 +614,9 @@ class Attribution(Base):
         recs, markers, objects = standard_run()
         self.write(recs, markers, objects)
         argv = ['--profile', str(self.name), '--kernel-symbols', str(self.d / 'k.txt'), '--boots', str(self.d / 'bz')]
-        self.assertEqual(sr.main(argv), 0)
+        self.assertEqual(sample_report.main(argv), 0)
         (self.d / 'bz').write_bytes(b'kernel two')
-        self.assertEqual(sr.main(argv), 1)
+        self.assertEqual(sample_report.main(argv), 1)
 
     def test_kernel_symbols_take_the_slide_from_the_markers(self):
         import test_sample_symbols as ts
@@ -625,11 +628,11 @@ class Attribution(Base):
         # Move K to clear_page_erms + 0x10 under a 4 MiB slide.
         new_k = ts.TEXT + 0x110 + slide
         recs = [(r[0], new_k & ((1 << 48) - 1) | r[1] & ~((1 << 48) - 1), *r[2:])
-                if r[2] >> 60 == sr.EL0 and r[1] & ((1 << 48) - 1) == K & ((1 << 48) - 1) else r for r in recs]
+                if r[2] >> 60 == sf.EL0 and r[1] & ((1 << 48) - 1) == K & ((1 << 48) - 1) else r for r in recs]
         objects[1] = obj_record(0x40_5000 | (new_k & 0xfff), 0x1000_000, KERNEL64,
                                 code_object(new_k, b'\xaa' * 8 + b'\xbb' * 4), b'\xcc' * 12)
         mk = self.write(recs, markers + [(1, f'NATEMU-BENCH-KTEXT {ts.TEXT + slide:x}')], objects)
-        problems = sr.report_one(self.name, markers=mk, kernel=k)
+        problems = sp.report_one(self.name, markers=mk, kernel=k)
         r = json.loads((self.d / 'case.report.json').read_text())
         self.assertEqual(problems, [])
         syms = {x['symbol']: x['samples'] for x in r['phases'][0]['attribution']['symbols']}
@@ -637,42 +640,42 @@ class Attribution(Base):
         self.assertEqual(r['phases'][0]['attribution']['kernel_copy_clear'], {'clear_page_erms': 2})
         # Without the slide the same samples name nothing.
         mk.write_text(mk.read_text().replace(f'NATEMU-BENCH-KTEXT {ts.TEXT + slide:x}', f'NATEMU-BENCH-KTEXT {ts.TEXT:x}'))
-        sr.report_one(self.name, markers=mk, kernel=k)
+        sp.report_one(self.name, markers=mk, kernel=k)
         r = json.loads((self.d / 'case.report.json').read_text())
         self.assertNotIn('kernel:clear_page_erms', {x['symbol'] for x in r['phases'][0]['attribution']['symbols']})
 
 
 class Markers(unittest.TestCase):
     def test_io5_steps_end_at_their_line(self):
-        w = sr.marker_windows([(100 * 10 ** 9, 'IO5 step configure ok 60.5 start=1.0'), (200 * 10 ** 9, 'IO5 step make ok 99 start=2'),
+        w = perf_log.marker_windows([(100 * 10 ** 9, 'IO5 step configure ok 60.5 start=1.0'), (200 * 10 ** 9, 'IO5 step make ok 99 start=2'),
                                (210 * 10 ** 9, 'IO5 value system running')], 300 * 10 ** 9)
         self.assertEqual(w, [('step/configure', int(39.5 * 10 ** 9), 100 * 10 ** 9), ('step/make', 101 * 10 ** 9, 200 * 10 ** 9)])
 
     def test_phases_overlap(self):
-        p = sr.Phases([('all', 0, 100), ('a', 10, 20), ('b', 15, 30), ('empty', 5, 5)])
+        p = sp.Phases([('all', 0, 100), ('a', 10, 20), ('b', 15, 30), ('empty', 5, 5)])
         self.assertEqual([p.at(t) for t in (0, 10, 15, 20, 29, 30, 99, 100)], [(0,), (0, 1), (0, 1, 2), (0, 2), (0, 2), (0,), (0,), ()])
 
     def test_buckets_between_snapshots(self):
         names = ['start', 'guest', 'halted']
         snap = [(0, [0, 0, 0, 0, 0, 0]), (10, [1, 5, 0, 0, 2, 7]), (20, [1, 9, 4, 0, 6, 7])]
-        self.assertEqual(sr.buckets_between(snap, 10, 25, names), dict(start=0, guest=8e-9, halted=4e-9))
-        self.assertIsNone(sr.buckets_between(snap, 20, 25, names))
-        self.assertEqual(sr.buckets_between(snap, -5, 10, names), dict(start=1e-9, guest=7e-9, halted=7e-9))   # from 0 before the first
-        self.assertIsNone(sr.buckets_between(snap, -9, -5, names))
-        self.assertEqual(sr.bucket_names()[:4], ['start', 'guest', 'host', 'halted'])
+        self.assertEqual(perf_log.buckets_between(snap, 10, 25, names), dict(start=0, guest=8e-9, halted=4e-9))
+        self.assertIsNone(perf_log.buckets_between(snap, 20, 25, names))
+        self.assertEqual(perf_log.buckets_between(snap, -5, 10, names), dict(start=1e-9, guest=7e-9, halted=7e-9))   # from 0 before the first
+        self.assertIsNone(perf_log.buckets_between(snap, -9, -5, names))
+        self.assertEqual(perf_log.bucket_names()[:4], ['start', 'guest', 'host', 'halted'])
 
 
 class Command(Base):
     def test_the_command_runs_first_and_its_failure_is_the_exit_status(self):
         recs, markers, objects = standard_run()
         m = self.write(recs, markers, objects)
-        self.assertEqual(sr.main(['--profile', str(self.name), '--markers', str(m), '--', sys.executable, '-c', 'exit(3)']), 3)
+        self.assertEqual(sample_report.main(['--profile', str(self.name), '--markers', str(m), '--', sys.executable, '-c', 'exit(3)']), 3)
         self.assertTrue((self.d / 'case.report.json').exists())
         (self.d / 'case.report.json').unlink()
-        self.assertEqual(sr.main(['--profile', str(self.name), '--', sys.executable, '-c', 'exit(0)']), 0)
+        self.assertEqual(sample_report.main(['--profile', str(self.name), '--', sys.executable, '-c', 'exit(0)']), 0)
         self.assertTrue((self.d / 'case.report.md').exists())
-        write_samples(self.d / 'case.samples', [r for r in recs if r[2] >> 60 != sr.COUNT])
-        self.assertEqual(sr.main(['--profile', str(self.name), '--', sys.executable, '-c', 'exit(0)']), 1)
+        write_samples(self.d / 'case.samples', [r for r in recs if r[2] >> 60 != sf.COUNT])
+        self.assertEqual(sample_report.main(['--profile', str(self.name), '--', sys.executable, '-c', 'exit(0)']), 1)
 
 
 

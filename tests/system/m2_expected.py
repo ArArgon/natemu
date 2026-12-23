@@ -4,12 +4,12 @@ program is its accesses' effects on its eight test pages, run here instruction b
 `expected(name, n, prog)` -> the state smp.parse_dump would give (tools/bench/smp/expect.py). Equal to QEMU 11.1.2's
 answers at 1 and 2 CPUs (tests/system/test_m2_expected.py, tools/reference/crosscheck/m2.json)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import math, pathlib, struct, sys
+import pathlib, struct, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
 import expect, programs as P, smp  # noqa: E402
-import run_m2 as X  # noqa: E402
+import m2_programs  # noqa: E402
 
 M = (1 << 64) - 1
 
@@ -17,14 +17,14 @@ M = (1 << 64) - 1
 class Pages:
     """CPU i's eight test pages T(i, 0..7) (one contiguous span), with `alias` linear addresses mapping onto them."""
     def __init__(self, prog, i):
-        self.base = X.T(i, 0)
+        self.base = m2_programs.T(i, 0)
         self.b = bytearray(0x8000)
         for k in range(8):
-            r = next(x for x in prog['memory'] if smp.num(x['addr']) == X.T(i, k))
+            r = next(x for x in prog['memory'] if smp.num(x['addr']) == m2_programs.T(i, k))
             self.b[0x1000 * k:0x1000 * (k + 1)] = smp.region_bytes(r)
 
     def off(self, a, n):
-        o = (a - X.ALIAS + 0x20_0000 if a >= X.ALIAS else a) - self.base
+        o = (a - m2_programs.ALIAS + 0x20_0000 if a >= m2_programs.ALIAS else a) - self.base
         assert 0 <= o and o + n <= len(self.b), hex(a)
         return o
 
@@ -54,13 +54,13 @@ def access(m, r, a, k):
 
 def _pat_mtrr(name, prog, i):
     m, r = Pages(prog, i), {x: 0 for x in ('r8', 'r9', 'r10', 'r11')}
-    rounds = [[X.T(i, k) for k in range(8)]] * 2
-    if name == 'pat': rounds.append([X.ALIAS + X.T(i, k) - 0x20_0000 for k in range(8)])   # the 2 MiB leaf onto the same frames
+    rounds = [[m2_programs.T(i, k) for k in range(8)]] * 2
+    if name == 'pat': rounds.append([m2_programs.ALIAS + m2_programs.T(i, k) - 0x20_0000 for k in range(8)])   # the 2 MiB leaf onto the same frames
     for pages in rounds:
         for k, a in enumerate(pages): access(m, r, a, k)
     if name == 'mtrr':      # the variable range 5 written (page 1's, WC) and IA32_MTRR_DEF_TYPE (E, UC default) read back
-        base, t = X.MTRR_RANGES[1]
-        r.update(r12=X.T(0, 1) | t, r14=X.MTRR_MASK, r15=0xc00)
+        base, t = m2_programs.MTRR_RANGES[1]
+        r.update(r12=m2_programs.T(0, 1) | t, r14=m2_programs.MTRR_MASK, r15=0xc00)
     return r, m.writes()
 
 
@@ -74,7 +74,7 @@ def _x87_extended(d):
 def _uc(prog, i, text):
     """run_m2.uc_body, instruction by instruction (its comments name the forms)."""
     m = Pages(prog, i)
-    u0, w1, u2, m3 = (X.T(i, k) for k in range(4))
+    u0, w1, u2, m3 = (m2_programs.T(i, k) for k in range(4))
     g = {'rbx': u0, 'rbp': w1, 'r12': u2, 'r15': m3, 'r9': 0}
     s8 = lambda v, n: v - (1 << n) if v >> (n - 1) & 1 else v
     rax = m.get(u0, 1)                                       # mov al, [rbx] (rax was 7: xsetbv's eax)
@@ -152,7 +152,7 @@ def _uc(prog, i, text):
 def expected(name, n, prog):
     cpus, writes = [], []
     for i in range(n):
-        text = P.sys_text(i, X.PROGRAMS[name][0](i))
+        text = P.sys_text(i, m2_programs.PROGRAMS[name][0](i))
         regs, w = _uc(prog, i, text) if name == 'uc' else _pat_mtrr(name, prog, i)
         regs['r13'] = P.SYS_CODE(i) + expect.labels(text)[expect.last_r13(text)]
         cpus.append({**expect.RESTORED, **regs})

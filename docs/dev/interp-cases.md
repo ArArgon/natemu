@@ -13,9 +13,10 @@ This page is the contract between the generator, the reference rig and the natem
 | `tests/interp/interp_cases.py` | The generator and the format's definition: `corpus()` gives the document below. Deterministic (seed 20261122). |
 | `tests/interp/interp_stub.asm` | The mode-setup stub: a one-CPU variant of the SMP stub (`tools/bench/smp/stub_smp.asm`), a Multiboot image. |
 | `tests/interp/interp_rig.py` | The capture blobs, the image (stub + case table), the two references, parsing, each case's answer. |
+| `tests/interp/write_interp_cases.py` | Writes the corpus to a file (below). |
 | `tests/interp/run_interp_ref.py` | The `references` case: the checks below, from the lock (or, seeding, from the references). |
 | `tests/interp/tests.lock` | Every case's two answers, inline (`[answers]`, `tools/reference/answers.py`). |
-| `tests/interp/run_interp_natemu.py` | natemu's side: each case as a machine description through the program driver, judged against the lock (case `natemu`); `--selftest`, case `natemu-machine`: descriptions with the fields they must leave, in 64-bit and interpreted modes. |
+| `tests/interp/run_interp_natemu.py` | natemu's side: each case as a machine description through the program driver, judged against the lock (case `natemu`); case `natemu-machine`: descriptions with the fields they must leave, in 64-bit and interpreted modes. |
 | `tests/interp/interp_faults.py` | The fault and transition cases against `segment_model` and `modes_model` (case `natemu-faults`). |
 | `tests/interp/interp_litmus.py` | Litmus patterns between an interpreting vCPU (P32) and a translated one (64-bit), judged by `tools/models/ordering_model.py` (case `natemu-litmus`; [the plan](../design/interpreter.md) section 8). |
 
@@ -26,7 +27,8 @@ SIPI cases cover it. Faulting forms are not either: the fault cases are separate
 
 ## The case document
 
-One JSON document (`interp_cases.py -o cases.json`); numbers are hex strings (`"0x1f"`), byte strings plain hex.
+One JSON document (`python3 tools/vmlock.py shared python3 tests/interp/write_interp_cases.py -o cases.json`); numbers
+are hex strings (`"0x1f"`), byte strings plain hex.
 
 ```
 { "format": "natemu-interp-cases-v1", "generator": "tests/interp/interp_cases.py", "seed": 20261122,
@@ -159,10 +161,10 @@ and mixed, in every mode: a reference that changed them would fail there.
 
 ## The checks (case `references`) and seeding
 
-`tools/natemu-test run tests/interp -k references`: no VM starts (`natemu` and `natemu-machine`, the family's other
-cases, run natemu's program driver). The corpus is generated; per case both locked answers must exist,
-agree on every field both answer, stop at `expect_stop`, and an empty case's must be its starting state. A changed case
-has a new hash and no answer: the case reports it as not seeded.
+`tools/natemu-test run tests/interp -k references`: no VM starts (the family's other cases, `natemu*`, run natemu's
+program driver). The corpus is generated; per case both locked answers must exist, agree on every field both answer,
+stop at `expect_stop`, and an empty case's must be its starting state. A changed case has a new hash and no answer: the
+case reports it as not seeded.
 
 Seeding: `TESTKIT_SEED_ANSWERS=1 NATEMU_X86_HOST=user@host tools/natemu-test run tests/interp`, twice (the two
 runs must agree: the lock refuses answers that differ), then `tools/natemu-test lock tests/interp --from-run RUN1 RUN2`.

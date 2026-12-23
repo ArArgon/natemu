@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """The M2 exit test's firmware and its AP part as a 64-bit program, on the references (docs/restructure/m2-exit-firmware.md).
 
-    tests/boot/run_exit_fw.py --variant firmware|program --backend qemu|kvm [--cpus 1 2 4 8] --out DIR
-    tests/boot/run_exit_fw.py --variant program --backend natemu --fexc FEXC [--cpus 1 2 4 8] --out DIR
-    tests/boot/run_exit_fw.py --variant firmware --backend natemu --launch LAUNCH [--cpus 1 2 4 8] --out DIR
+The driver ExitFw; a case's `params` say the variant and the backend (family.toml).
 
 natemu, the program variant (M2 Part 2): the program driver runs exit_prog.asm's body with CPU 0 at its start and
 every other vCPU waiting for a SIPI (`wait-for-sipi`): the description of docs/restructure/m2-exit-firmware.md. Each AP
@@ -35,9 +33,12 @@ ANSWER-MISSING, reseed); live (unset) runs it. Writes DIR/results.json (one resu
 images' sha256, the answers, the reference machine); exit 1 on a failure."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 from testkit import program_harness  # noqa: E402
-import testkit.results as tkr  # noqa: E402
-import argparse, hashlib, io, json, os, pathlib, re, shlex, subprocess, sys, tarfile, uuid
+from testkit.artifacts import BENCH_BUILDER
+import hashlib, io, json, os, pathlib, re, shlex, subprocess, sys, tarfile, uuid
 from testkit.launchfile import LaunchFile
+import copy, dataclasses, types
+from dataclasses import dataclass, field
+from testkit.driver import Check, Driver, Group, build as build_of
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 HERE = ROOT / 'tests' / 'boot'
@@ -50,7 +51,6 @@ FW_SIZE = 0x10000                               # at 4 GiB - FW_SIZE
 BODY = smp.LOW                                  # the program's body (110000H), its start RIP 1000H further
 START = BODY + 0x1000
 RSP = 0x3E1800                                  # CPU 0's stack in the smp stub's map (never used: no stack)
-FW_RAM = 64 << 20                               # the references' -m 64 (machine.ram in family.toml's launch for natemu's)
 # Per vCPU (plan section 8): decode exits, the BSP's 49 16- and 32-bit instructions and an AP's 30 in runs of up to 16
 # (19 and 16 at 1, 2, 4 and 8 CPUs, exit-fw-natemu, M2 Max, November 22); shootdowns asked, one for each peer holding a
 # writable shadow of the stub page (its two `lock inc` arrival stores) when a vCPU marks the page for its 64-bit code
@@ -60,7 +60,6 @@ DECODES_MAX = 32
 SHOOTDOWNS_MAX = 32
 TCG_CPU = smp.SYSTEM_CPU
 KVM_CPU = 'host'
-KVM_IMAGE = 'docker.io/library/debian@sha256:8f6a88feef3ed01a300dafb87f208977f39dccda1fd120e878129463f7fa3b8f'   # = testkit/artifacts.py BENCH_BUILDER
 QEMU_TIMEOUT = 120                              # seconds per boot (a pass takes about one)
 APT_TIMEOUT = 900
 REGIONS = {'firmware': [('fw16', 'fw16_end', 16), ('fw32', 'fw32_end', 32), ('reset', 'reset_end', 16),
@@ -215,11 +214,11 @@ def run_kvm(variant, cpus, img, work):
              'echo "ref-qemu: $(qemu-system-x86_64 --version | head -1)" >&2 && mkdir -p /b/out && '
              f'{runs}; chmod -R a+rwX /b/out')
     script = (f'set -e; d=$(mktemp -d); '
-              f"trap 'docker kill {name} >/dev/null 2>&1 || true; docker run --rm -v \"$d:/b\" {KVM_IMAGE} rm -rf /b/out "
+              f"trap 'docker kill {name} >/dev/null 2>&1 || true; docker run --rm -v \"$d:/b\" {BENCH_BUILDER} rm -rf /b/out "
               f">/dev/null 2>&1 || true; rm -rf \"$d\"' EXIT HUP TERM INT; tar xf - -C \"$d\"; "
               "echo \"ref-cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//')\" >&2; "
               'echo "ref-kernel: $(uname -r)" >&2; '
-              f'docker run --rm -i --name {name} --device /dev/kvm -v "$d:/b" {KVM_IMAGE} sh -c {shlex.quote(guest)} '
+              f'docker run --rm -i --name {name} --device /dev/kvm -v "$d:/b" {BENCH_BUILDER} sh -c {shlex.quote(guest)} '
               '< /dev/null >&2 || true; tar cf - -C "$d" out')
     pack = io.BytesIO()
     with tarfile.open(fileobj=pack, mode='w') as t:
@@ -250,16 +249,21 @@ def natemu_description(image, n):
     return '\n'.join(lines + ['cpu', 'wait-for-sipi'] * (n - 1)) + '\n'
 
 
-def run_natemu(n, images, work, fexc):
+def natemu_program_command(host, runtime, fexc, work, launch):
+    """The program variant's natemu-host command: the case's launch (`machine.ram` 64 MiB as the references, the watchdog, a
+    variant's hidden features) and the program description WORK/program.txt."""
+    return program_harness.command(host, runtime, fexc, work / 'program.txt', work, launch,
+                                   extra=[*program_harness.frame_alias_args(), *program_harness.CODE_SHAPE])
+
+
+def run_natemu(n, images, work, fexc, launch):
     """One run of the program variant under natemu: the answer `judge` reads (`exit` 'reached' when CPU 0 reached the
     program's end), with each AP's end (`aps`) for the report."""
-    import run_slice1_vm as vm                  # tests/lib
-    host, runtime = program_harness.release_build()
+    host, runtime = build_of('natemu')
     work.mkdir(parents=True, exist_ok=True)
     (work / 'program.txt').write_text(natemu_description(images['program']['bytes'], n))
     try:
-        r = subprocess.run([host, runtime, 'run-program', fexc, work / 'program.txt', work, *vm.frame_alias_args(),
-                            *vm.CODE_SHAPE], capture_output=True, text=True, timeout=QEMU_TIMEOUT)
+        r = program_harness.start(natemu_program_command(host, runtime, fexc, work, launch), QEMU_TIMEOUT)
     except subprocess.TimeoutExpired:
         return {'exit': 'timeout'}
     if r.returncode:
@@ -278,8 +282,7 @@ def run_natemu_firmware(n, images, work, launch):
     """One run of the firmware in natemu's firmware boot mode (`natemu-host --config LAUNCH RUNTIME boot-linux --code-shape`, the launch holding the image as `boot.firmware.image`): the
     answer `judge` reads (`exit` natemu's stop, `poweroff` for the image's PM1a write; `serial` COM1's text) with each
     vCPU's stop, where it waited, decode exits and shootdowns, and the BSP's final state and stop detail."""
-    import run_slice1_vm as vm                  # tests/lib
-    host, runtime = program_harness.release_build()
+    host, runtime = build_of('natemu')
     work.mkdir(parents=True, exist_ok=True)
     image, serial = work / 'exit_fw.bin', work / f'com1-{n}.txt'
     image.write_bytes(images['firmware']['bytes'])
@@ -287,8 +290,7 @@ def run_natemu_firmware(n, images, work, launch):
     lf = LaunchFile.load(launch).set('boot.firmware.image', str(image)).set('machine.vcpus', n).set('serial.output', str(serial))
     path = lf.save(work / f'launch-{n}.toml')
     try:
-        r = subprocess.run([host, '--config', path, runtime, 'boot-linux', *vm.CODE_SHAPE],
-                           capture_output=True, text=True, timeout=QEMU_TIMEOUT)
+        r = program_harness.boot_linux(host, runtime, path, program_harness.CODE_SHAPE, QEMU_TIMEOUT)
     except subprocess.TimeoutExpired:
         return {'exit': 'timeout'}
     (work / f'stderr-{n}.txt').write_text(r.stderr)
@@ -309,89 +311,88 @@ def judge_bounds(ans):
             for k, m in (('decodes', DECODES_MAX), ('shootdowns', SHOOTDOWNS_MAX)) if v[k] > m]
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--variant', choices=('firmware', 'program'), required=True)
-    ap.add_argument('--backend', choices=('qemu', 'kvm', 'natemu'), required=True)
-    ap.add_argument('--cpus', type=int, nargs='+', default=list(CPUS))
-    ap.add_argument('--fexc', type=pathlib.Path)
-    ap.add_argument('--launch', type=pathlib.Path, help='--variant firmware --backend natemu: the launch file')
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    images = build(a.out / 'build')
-    if a.backend == 'natemu' and a.variant == 'firmware':
-        if not a.launch: raise SystemExit('--backend natemu --variant firmware needs --launch')
+class ExitFw(Driver):
+    @dataclass
+    class Params:
+        variant: str                            # firmware or program
+        backend: str                            # qemu, kvm or natemu
+        cpus: list = field(default_factory=lambda: list(CPUS))
+
+    def groups(self, ctx, case):
+        p = case.params
+        name = f'{p.variant}-{p.backend}'
+        yield Group(name, tuple(f'{name} N={n}' for n in p.cpus))
+
+    def run(self, ctx, case, group):
+        a = types.SimpleNamespace(**dataclasses.asdict(case.params), out=ctx.out, fexc=None, launch=None)
+        if a.backend == 'natemu':
+            a.fexc = ctx.need('fexc')
+            lf = copy.deepcopy(case.launch).set('engine.fexc', str(a.fexc)).set('engine.runtime', str(build_of('natemu')[1]))
+            a.launch = lf.save(ctx.out / 'natemu-launch.toml')
+        images = build(a.out / 'build')
+        if a.backend == 'natemu' and a.variant == 'firmware':
+            results = []
+            for n in a.cpus:
+                ans = run_natemu_firmware(n, images, a.out / 'natemu', a.launch)
+                diffs = judge('firmware', n, ans, want_exit='poweroff') + judge_bounds(ans)
+                if diffs and ans.get('exit') == 'resident':
+                    st = ans['state']
+                    diffs.append(f"BSP stop {ans['reason'][:120]} at CS {st['seg'][1]}:{st['rip']}, CR0 {st['cr0']}, EFER {st['efer']}")
+                results.append({'name': f'firmware-natemu N={n}', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
+                print(f"firmware natemu N={n}: {'pass' if not diffs else 'FAIL ' + '; '.join(diffs)}", flush=True)
+                for line in ans.get('serial', '').splitlines(): print(f'  COM1: {line}', flush=True)
+                print(f"  stop {ans.get('exit')} {ans.get('reason', '')}"[:300], flush=True)
+                for i, v in enumerate(ans.get('vcpus', [])):
+                    print(f"  CPU {i}: {v['stop'][:80]}, waiting {v['waiting']}, decodes {v['decodes']}, shootdowns {v['shootdowns']}",
+                          flush=True)
+            for r in results: ctx.check(Check(r['name'], r['outcome'], r['diffs']))
+            return
+        if a.backend == 'natemu':
+            results = []
+            for n in a.cpus:
+                ans = run_natemu(n, images, a.out / 'natemu', a.fexc, a.launch)
+                diffs = judge('program', n, ans, want_exit='reached')
+                if diffs and ans.get('aps'):
+                    diffs.append(f"APs: {ans['aps']}")
+                results.append({'name': f'program-natemu N={n}', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
+                print(f"program natemu N={n}: {'pass' if not diffs else 'FAIL ' + '; '.join(diffs)}", flush=True)
+            for r in results: ctx.check(Check(r['name'], r['outcome'], r['diffs']))
+            return
+        img = boot_image(a.variant, images, a.out)
+        sha = hashlib.sha256(img).hexdigest()
+        keys = {}
+        for n in a.cpus:
+            args = qemu_args(a.variant, n, a.backend)
+            repro = {'supplier': 'qemu-system' if a.backend == 'qemu' else 'kvm', 'pin': pin(a.backend), 'image_sha256': sha,
+                     'args': args, 'test': f'exit-{a.variant}'}
+            keys[n] = (answers.make_key('exit-fw', a.variant, repro['pin'], args, sha), repro)
+        mode, got, ref = answers.mode(), {}, {}
+        if mode == 'locked':
+            for n, (k, _) in keys.items():
+                try:
+                    e = answers.lookup(k)
+                    got[n] = json.loads(e.value) if e.value is not None else {'locked': 'hash only'}
+                except answers.Missing:
+                    got[n] = {'missing': k}
+        elif a.backend == 'qemu':
+            got = {n: run_tcg(a.variant, n, img, a.out / 'tcg') for n in a.cpus}
+        else:
+            got, ref = run_kvm(a.variant, a.cpus, img, a.out / 'kvm')
         results = []
         for n in a.cpus:
-            ans = run_natemu_firmware(n, images, a.out / 'natemu', a.launch)
-            diffs = judge('firmware', n, ans, want_exit='poweroff') + judge_bounds(ans)
-            if diffs and ans.get('exit') == 'resident':
-                st = ans['state']
-                diffs.append(f"BSP stop {ans['reason'][:120]} at CS {st['seg'][1]}:{st['rip']}, CR0 {st['cr0']}, EFER {st['efer']}")
-            results.append({'name': f'firmware-natemu N={n}', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
-            print(f"firmware natemu N={n}: {'pass' if not diffs else 'FAIL ' + '; '.join(diffs)}", flush=True)
-            for line in ans.get('serial', '').splitlines(): print(f'  COM1: {line}', flush=True)
-            print(f"  stop {ans.get('exit')} {ans.get('reason', '')}"[:300], flush=True)
-            for i, v in enumerate(ans.get('vcpus', [])):
-                print(f"  CPU {i}: {v['stop'][:80]}, waiting {v['waiting']}, decodes {v['decodes']}, shootdowns {v['shootdowns']}",
-                      flush=True)
-        tkr.from_entries(results).write(a.out / 'results.json')
-        return 1 if any(r['diffs'] for r in results) else 0
-    if a.backend == 'natemu':
-        if not a.fexc:
-            raise SystemExit('--backend natemu runs the program variant, with --fexc')
-        results = []
-        for n in a.cpus:
-            ans = run_natemu(n, images, a.out / 'natemu', a.fexc)
-            diffs = judge('program', n, ans, want_exit='reached')
-            if diffs and ans.get('aps'):
-                diffs.append(f"APs: {ans['aps']}")
-            results.append({'name': f'program-natemu N={n}', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
-            print(f"program natemu N={n}: {'pass' if not diffs else 'FAIL ' + '; '.join(diffs)}", flush=True)
-        tkr.from_entries(results).write(a.out / 'results.json')
-        return 1 if any(r['diffs'] for r in results) else 0
-    img = boot_image(a.variant, images, a.out)
-    sha = hashlib.sha256(img).hexdigest()
-    keys = {}
-    for n in a.cpus:
-        args = qemu_args(a.variant, n, a.backend)
-        repro = {'supplier': 'qemu-system' if a.backend == 'qemu' else 'kvm', 'pin': pin(a.backend), 'image_sha256': sha,
-                 'args': args, 'test': f'exit-{a.variant}'}
-        keys[n] = (answers.make_key('exit-fw', a.variant, repro['pin'], args, sha), repro)
-    mode, got, ref = answers.mode(), {}, {}
-    if mode == 'locked':
-        for n, (k, _) in keys.items():
-            try:
-                e = answers.lookup(k)
-                got[n] = json.loads(e.value) if e.value is not None else {'locked': 'hash only'}
-            except answers.Missing:
-                got[n] = {'missing': k}
-    elif a.backend == 'qemu':
-        got = {n: run_tcg(a.variant, n, img, a.out / 'tcg') for n in a.cpus}
-    else:
-        got, ref = run_kvm(a.variant, a.cpus, img, a.out / 'kvm')
-    results = []
-    for n in a.cpus:
-        k, repro = keys[n]
-        if mode == 'seed' and 'missing' not in got[n]:
-            answers.record(k, answers.canon(got[n]), {**repro, **({'reference': ref} if ref else {})})
-        diffs = [f'no answer locked for this image ({k}): seed it'] if 'missing' in got[n] else judge(a.variant, n, got[n])
-        results.append({'name': f'{a.variant}-{a.backend} N={n}', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
-        print(f"{a.variant} {a.backend} N={n}: {'pass' if not diffs else 'FAIL ' + '; '.join(diffs)}", flush=True)
-        if a.variant == 'firmware' and 'serial' in got[n]:
-            for line in got[n]['serial'].splitlines(): print(f'  COM1: {line}', flush=True)
-        elif 'gpr' in got[n]:
-            g = got[n]['gpr']
-            print(f'  CPU 0: rax (CPUs) {g[0]}, rbx (APs arrived) {g[3]}, rcx (status) {g[1]}, rdx (IDs) {g[2]:#x}', flush=True)
-    tkr.from_entries(results).write(a.out / 'results.json')
-    (a.out / 'exit_fw.json').write_text(json.dumps({
-        'mode': mode, 'variant': a.variant, 'backend': a.backend, 'image_sha256': sha,
-        'images': {v: {'sha256': im['sha256'], 'bytes': len(im['bytes'])} for v, im in images.items()},
-        'reference': ref, 'answers': {str(n): got[n] for n in a.cpus}}, indent=1, default=str) + '\n')
-    return 1 if any(r['diffs'] for r in results) else 0
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+            k, repro = keys[n]
+            if mode == 'seed' and 'missing' not in got[n]:
+                answers.record(k, answers.canon(got[n]), {**repro, **({'reference': ref} if ref else {})})
+            diffs = [f'no answer locked for this image ({k}): seed it'] if 'missing' in got[n] else judge(a.variant, n, got[n])
+            results.append({'name': f'{a.variant}-{a.backend} N={n}', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
+            print(f"{a.variant} {a.backend} N={n}: {'pass' if not diffs else 'FAIL ' + '; '.join(diffs)}", flush=True)
+            if a.variant == 'firmware' and 'serial' in got[n]:
+                for line in got[n]['serial'].splitlines(): print(f'  COM1: {line}', flush=True)
+            elif 'gpr' in got[n]:
+                g = got[n]['gpr']
+                print(f'  CPU 0: rax (CPUs) {g[0]}, rbx (APs arrived) {g[3]}, rcx (status) {g[1]}, rdx (IDs) {g[2]:#x}', flush=True)
+        for r in results: ctx.check(Check(r['name'], r['outcome'], r['diffs']))
+        (a.out / 'exit_fw.json').write_text(json.dumps({
+            'mode': mode, 'variant': a.variant, 'backend': a.backend, 'image_sha256': sha,
+            'images': {v: {'sha256': im['sha256'], 'bytes': len(im['bytes'])} for v, im in images.items()},
+            'reference': ref, 'answers': {str(n): got[n] for n in a.cpus}}, indent=1, default=str) + '\n')

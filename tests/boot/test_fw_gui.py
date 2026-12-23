@@ -38,6 +38,8 @@ def test_each_check_fails_on_its_own():
     assert any('no first screen' in d for d in judge(first_screen=None))
     assert any('colours' in d for d in judge(**screen(colours=3)))                  # a console or GRUB's menu
     assert any('640x480' in d for d in judge(**screen(w=320, h=200)))
+    assert any('640x480' in d for d in judge(**screen(w=800, h=100)))           # wide enough, too low
+    assert any('640x480' in d for d in judge(**screen(w=320, h=900)))           # high enough, too narrow
     assert any("differs from the firmware's" in d for d in judge(**screen(diff_from_grub=0.1)))
     assert any('stood still' in d for d in judge(**screen(stable_s=10)))
     assert any('ArrowDown changed' in d for d in judge(key_diff=0.0))                 # a screen that ignores the keyboard

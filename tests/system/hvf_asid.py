@@ -1,32 +1,13 @@
 """Direct HVF probe. The normal resident assigns disjoint ASIDs and cannot exercise this case."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402
 import subprocess
-from testkit import paths, resources, runloop
-from testkit.harness import CaseResult, Requirement
-
-
-def build(out, inputs):
-    source, plist = inputs
-    binary = out / 'hvf-asid'
-    subprocess.run(['xcrun', 'clang', '-O2', '-Wall', '-Werror', source, '-framework', 'Hypervisor',
-                    '-o', binary], check=True)
-    subprocess.run(['codesign', '--force', '--sign', '-', '--entitlements', plist, binary], check=True)
-
-
-def probe():
-    return resources.derived('hvf-asid', build, [pathlib.Path(__file__).with_suffix('.c'),
-                             paths.repo_root() / 'crates/host/entitlements.plist'])
+from testkit import artifacts, runloop
+from testkit.harness import CaseResult
 
 
 class Probe:
     def cases(self, fam, suite):
         return ['private-asids']
-
-    def requirements(self, fam, suite, variant):
-        return [Requirement('hvf-asid', 'probe')]
-
-    def resolve(self, req):
-        return [probe()]
 
     def run(self, batch, config):
         item, = batch
@@ -35,7 +16,7 @@ class Probe:
             for mode in ('wrong', 'stale', 'fixed', 'distinct', 'same', 'solo', 'tagged', 'global',
                          'private7', 'private8', 'shared7', 'shared8', 'cnp7', 'cnp8',
                          'shared-peer', 'cnp-peer'):
-                p = subprocess.run([probe() / 'hvf-asid', mode], timeout=90, stdout=subprocess.PIPE,
+                p = subprocess.run([artifacts.hvf_asid(), mode], timeout=90, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, text=True)
                 out.write(p.stdout)
                 if mode.startswith('cnp') and p.returncode == 77:

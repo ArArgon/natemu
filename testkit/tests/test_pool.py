@@ -65,6 +65,20 @@ def test_waiting_reason_names_blocker(tmp_path):
     assert 'l4b' in reason and 'pcid-fix' in reason and 's left' in reason
 
 
+def test_reading_the_pool_takes_no_lock_and_writes_nothing(tmp_path):
+    """`natemu-test status` with 300 waiting units rewrote the state 300 times under the lock every worker's poll needs."""
+    pool = Pool(tmp_path, CFG)
+    pool.submit(Request(id='x', owner_pid=os.getpid(), exclusive=True, label='l4b')); assert pool.poll('x')
+    pool.submit(Request(id='s', owner_pid=os.getpid(), cores=1))
+    before = (tmp_path / 'pool.json').stat()
+    fd = os.open(tmp_path / 'pool.lock', os.O_RDWR | os.O_CREAT); fcntl.flock(fd, fcntl.LOCK_EX)     # a worker's poll
+    st = pool.snapshot()
+    assert 'l4b' in pool.waiting_reason('s', st) and 'l4b' in pool.waiting_reason('s')
+    os.close(fd)
+    after = (tmp_path / 'pool.json').stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+
+
 def test_vm_lock_interop(tmp_path):
     lockf = tmp_path / '.vm.lock'
     fd = os.open(lockf, os.O_RDWR | os.O_CREAT); fcntl.flock(fd, fcntl.LOCK_EX)       # an old runner holds it
@@ -165,7 +179,7 @@ def test_preparation_claims_one_core_when_builds_run_on_the_x86_machine(monkeypa
         def resolve(self, req):
             if cache._peeking: raise cache.Miss()
             return []
-    item = SimpleNamespace(harness=H(), fam=None, suite=None, variant=None, nodeid='n')
+    item = SimpleNamespace(harness=H(), fam=None, suite=SimpleNamespace(uses=(), extra={}), case='c', variant=None, nodeid='n')
     config = SimpleNamespace(pluginmanager=SimpleNamespace(get_plugin=lambda n: None), rootpath=tmp_path)
     monkeypatch.setattr('testkit.runloop.run_dir', lambda c: tmp_path / 'run')
     for builder, want in (('ssh:u@x86', 1), ('local', min(4, CFG.p_cores))):

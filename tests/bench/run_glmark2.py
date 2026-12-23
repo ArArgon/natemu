@@ -2,10 +2,8 @@
 """glmark2-*: glmark2 on Mesa's llvmpipe (OpenGL rendered by the CPU), off-screen under Xvfb, booted under natemu, QEMU
 or, for the real-x86 reference, KVM on the x86 machine (docs/dev/benchmarks.md, "OpenGL on the CPU").
 
-    tests/bench/run_glmark2.py run --emu natemu|qemu|kvm --kernel BZIMAGE --inputs GLMARK2_INPUTS --out DIR
-        [--caps native|sse4.1] [--boots 5] [--vcpus 4] [--ram 4] [--cap 600]
-        [--launch LAUNCH --natemu NATEMU [--natemu-set KEY=VALUE ...]]                 (natemu)
-        [--qemu QEMU_SYSTEM]                                                               (qemu)
+Driver: run_glmark2:Glmark2 (tests/bench/family.toml). Parameters: emu natemu|qemu|kvm, caps native|sse4.1, boots,
+vcpus, ram (GiB), cap (seconds per boot).
 
 The guest is the Debian 6.12.107 kernel the other guest benchmarks boot and an initramfs: the input glmark2-inputs
 (tools/bench/glmark2: glmark2 2023.01, Mesa 25.0.7's llvmpipe, Xvfb, from a fixed snapshot.debian.org date) with a
@@ -13,14 +11,15 @@ second, uncompressed cpio appended here: this script's guest init (GUEST), /dev/
 The init mounts /proc, /sys, /dev and tmpfs, starts Xvfb on :1, prints `glxinfo -B` (llvmpipe's renderer string names
 its vector width: 256 bits with AVX2, 128 with SSE4.1), then runs `glmark2 --off-screen -s 800x600` over SCENES, each
 for DURATION seconds, and powers off. In the first boot it runs `glmark2 --validate` over the same scenes first: no
-scene may report a failed validation (llvmpipe's picture checked against glmark2's reference).
+scene may report a failed validation (llvmpipe's picture checked against glmark2's reference), each must report one,
+and only the three glmark2 has no reference for may say Unknown.
 
 --caps sse4.1 adds `glcaps=sse4.1` to the kernel command line, from which the init sets GALLIUM_OVERRIDE_CPU_CAPS: llvmpipe
 then generates SSE4.1 code (128-bit vectors, no AVX2 gathers) whatever the CPU offers; the renderer string must say so.
 
 natemu: 4 vCPUs, 4 GiB, its translation cache off (the case's launch says `engine.compile_cache = "off"`, as the other guest benchmarks): every boot
 translates from nothing, and glmark2's scenes include their first frames. QEMU: the pinned qemu-system-x86_64, TCG
-thread=multi, the board and CPU model of the other guest benchmarks (tools/bench/run.py QMACHINE, QCPU). kvm: the x86
+thread=multi, the board and CPU model of the other guest benchmarks (testkit/qemu_machine.py). kvm: the x86
 machine NATEMU_X86_HOST (ssh, Docker, /dev/kvm; as tests/io/run_io5.py --backend kvm) boots the same kernel and initramfs
 under KVM with Debian's QEMU (at the recipe's snapshot) in the builds' pinned container image, `-cpu` QCPU: llvmpipe sees
 the same CPU features there.
@@ -31,12 +30,10 @@ OUT/bench.jsonl; OUT/result.json holds the median per scene and of the score ove
 (min, max). natemu's system-instruction counts per boot (kind 7a: AVX2 gathers the resident ran) are recorded beside them.
 Exit 0 when every boot ran every scene; 3 when another VM ran during a boot (contended: not comparable); 1 otherwise."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import argparse
 import json
 import os
 import re
 import shlex
-import signal
 import statistics
 import stat
 import subprocess
@@ -44,27 +41,31 @@ import time
 from pathlib import Path
 
 from io_common import digest, write_json
-from testkit.cache import clone
 from testkit.launch import stop_group
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
-from run_io5 import others
-from bench.run import QCPU, QMACHINE, system_counts       # QCPU = tools/bench/boot.py's: natemu's features, as TCG has them
+from testkit.artifacts import BENCH_BUILDER
+from testkit.contention import others
+from testkit.guest_boot import SNAPSHOT
+from testkit.qemu_machine import QCPU, QMACHINE
+from testkit.system_counts import system_counts
 from testkit import guest_userland as tgu
+import dataclasses, types
+from testkit import driver as drivers
+from testkit.driver import Check, Driver, Group
 
 # (glmark2 scene, its options): the experiment's ten, one of each kind of work (geometry, texturing, lighting, fragment
 # shaders, 2D convolution, blending, a blurred desktop, the vertex-heavy jellyfish, refraction, shader branches).
 SCENES = [('build', 'use-vbo=true'), ('texture', 'texture-filter=linear'), ('shading', 'shading=phong'),
           ('bump', 'bump-render=normals'), ('effect2d', 'kernel=0,1,0;1,-4,1;0,1,0;'), ('pulsar', ''),
           ('desktop', 'effect=blur'), ('jellyfish', ''), ('refract', ''), ('conditionals', '')]
+NO_REFERENCE = {'jellyfish', 'refract', 'conditionals'}   # glmark2 has no reference picture: --validate says Unknown
 DURATION = 5                     # seconds per scene
 SIZE = '800x600'
 CAPS = {'native': None, 'sse4.1': 'sse4.1'}
 WIDTH = {'native': '256 bits', 'sse4.1': '128 bits'}      # llvmpipe's vector width in its renderer string
 INIT = 'glmark2-init'
 CMDLINE = f'console=ttyS0 mitigations=off nokaslr rdinit=/{INIT}'
-KVM_IMAGE = 'docker.io/library/debian@sha256:8f6a88feef3ed01a300dafb87f208977f39dccda1fd120e878129463f7fa3b8f'   # = testkit/artifacts.py BENCH_BUILDER
-SNAPSHOT = '20261120T000000Z'    # = tools/bench/glmark2/container.sh SNAP: Debian's QEMU for the kvm reference
 KVM_DIR = 'natemu-glmark2-reference'
 
 GUEST = r'''#!/bin/sh
@@ -132,8 +133,9 @@ def problems(r: dict, caps: str, validated: bool, vcpus: int) -> list[str]:
         out.append(f'renderer {r["renderer"]!r}: not llvmpipe at {WIDTH[caps]}')
     if any(r['rc']): out.append(f'glmark2 exit status {r["rc"]}')
     if validated:
-        if not r['validation']: out.append('validation ran no scene')
-        bad = sorted(n for n, v in r['validation'].items() if v not in ('Success', 'Unknown'))
+        unchecked = [n for n, _ in SCENES if n not in r['validation']]
+        if unchecked: out.append(f'validation missing: {", ".join(unchecked)}')
+        bad = sorted(n for n, v in r['validation'].items() if v != 'Success' and not (v == 'Unknown' and n in NO_REFERENCE))
         if bad: out.append(f'validation failed: {", ".join(f"{n} {r["validation"][n]}" for n in bad)}')
     return out
 
@@ -175,7 +177,8 @@ def boot_local(args, i: int, initrd: Path, cmdline: str) -> dict:
             time.sleep(0.25)
             if time.monotonic() - last >= 0.5: seen |= set(others()); last = time.monotonic()
     finally:
-        if p.poll() is None: vm.stop() if vm else stop_group(p)
+        if vm: vm.stop()                # also one that ended by itself: it confirms its settings
+        elif p.poll() is None: stop_group(p)
     took = round(time.monotonic() - t0, 2)
     text = serial.read_text(errors='replace') if serial.exists() else ''
     r = parse(text)
@@ -212,7 +215,7 @@ def boots_kvm(args, initrd: Path, cmdlines: list[str]) -> list[dict]:
         with open(log, 'wb') as f:
             # One reference boot at a time on that machine (the -kvm cases take one core here, so they could run at once):
             # its lock file, held for the whole container run.
-            subprocess.run([*ssh, f'flock $HOME/{KVM_DIR}/.lock docker run --rm --name {name} --device /dev/kvm -v $HOME/{run}:/b {KVM_IMAGE} sh -c {shlex.quote(guest)}'],
+            subprocess.run([*ssh, f'flock $HOME/{KVM_DIR}/.lock docker run --rm --name {name} --device /dev/kvm -v $HOME/{run}:/b {BENCH_BUILDER} sh -c {shlex.quote(guest)}'],
                            stdout=f, stderr=subprocess.STDOUT, timeout=args.cap * len(cmdlines) + 900)
         out = []
         host_lines = log.read_text(errors='replace')
@@ -276,30 +279,27 @@ def run(args) -> int:
     return 3 if any(b['contended'] for b in boots) else 0
 
 
-def main():
-    a = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = a.add_subparsers(dest='cmd', required=True)
-    r = sub.add_parser('run')
-    r.add_argument('--emu', choices=('natemu', 'qemu', 'kvm'), required=True)
-    r.add_argument('--name', default='glmark2')
-    r.add_argument('--kernel', type=Path, required=True)
-    r.add_argument('--inputs', type=Path, required=True, help='the glmark2-inputs folder (testkit/inputs.py:glmark2_inputs)')
-    r.add_argument('--out', type=Path, required=True)
-    r.add_argument('--caps', choices=tuple(CAPS), default='native', help="sse4.1: llvmpipe held to SSE4.1 (GALLIUM_OVERRIDE_CPU_CAPS)")
-    r.add_argument('--boots', type=lambda v: max(1, int(v)), default=5, help='boots (the median per scene is reported)')
-    r.add_argument('--vcpus', type=int, default=4); r.add_argument('--ram', type=int, default=4, help='GiB')
-    r.add_argument('--cap', type=float, default=600, help='seconds per boot')
-    r.add_argument('--launch', type=Path, help="natemu: the case's launch file (the framework's {launch}: engine.fexc, engine.runtime, the compile cache)")
-    r.add_argument('--natemu', type=Path)
-    r.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE', help='natemu: passed on as --set KEY=VALUE (the bench harness turns the platform devices off with it)')
-    r.add_argument('--qemu', type=Path)
-    args = a.parse_args()
-    if args.emu == 'natemu' and not (args.launch and args.natemu): a.error('--emu natemu needs --launch and --natemu')
-    if args.emu == 'qemu' and not args.qemu: a.error('--emu qemu needs --qemu')
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
-    return run(args)
+class Glmark2(Driver):
+    @dataclasses.dataclass
+    class Params:
+        emu: str
+        caps: str = 'native'
+        boots: int = 5
+        vcpus: int = 4
+        ram: int = 4                    # GiB
+        cap: float = 600                # seconds per boot
 
+    def groups(self, ctx, case):
+        return [Group(case.name)]
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+    def run(self, ctx, case, group):
+        args = types.SimpleNamespace(**dataclasses.asdict(case.params), name='glmark2', kernel=ctx.need('debian-kernel'),
+                                     inputs=ctx.need('glmark2-inputs'), out=ctx.out, launch=None, natemu=None, natemu_set=[], qemu=None)
+        args.boots = max(1, args.boots)
+        if args.emu == 'natemu':
+            ctx.need('natemu')
+            args.launch, args.natemu = ctx.launch_file, drivers.natemu().stub
+        if args.emu == 'qemu': args.qemu = ctx.need('qemu-system') / 'qemu-system-x86_64'
+        rc = run(args)
+        why = 'contended: another VM ran during the measurement' if rc == 3 else f'exit {rc}: see the log and result.json in {ctx.out}'
+        ctx.check(Check(case.name) if rc == 0 else Check(case.name, 'fail', [why]))

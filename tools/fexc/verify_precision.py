@@ -1,14 +1,9 @@
 #!/usr/bin/env python3
 """S1b1 check: the slice-1 precision guarantee, verified statically on the code fexc emits (profile slice1).
 
-usage: verify_precision.py [--before FEXC0] [--shard I/N] [CORPUS.json ...]      (fexc from $FEXC, else the series20 build)
-       verify_precision.py --bits32                                               (32-bit code: see PROGRAMS32)
-
---shard I/N checks every N-th program of each corpus from the I-th (0-based), so N cases can run the check in parallel
-(tests/static: fexc-precision-0..3); each program is checked on its own, so the N shards together check what one run does.
-
-Corpora: fixtures/slice1/programs.json, the single-instruction matrix of scan_skips.py, the adversarial programs below
-(one per precision patch), and every CORPUS.json given (gen_slice1.py format, e.g. a fresh `--seed` corpus).
+The cases `fexc-precision` of tests/static run it (tests/static/fexc_precision.py), one check per program; `bits32` is 32-bit
+code (see PROGRAMS32). Corpora: fixtures/slice1/programs.json, the single-instruction matrix of scan_skips.py and the adversarial
+programs below (one per precision patch).
 
 For every compile, from the disassembly, the sites, the dense PC table and the static register (SRA) map:
   P1  between the native start of a site's guest instruction (its PC-table entry) and the site, no instruction writes a
@@ -21,7 +16,7 @@ For every compile, from the disassembly, the sites, the dense PC table and the s
       data_regs; a writeback base (push/pop on RSP) is allowed, the access itself is its only write;
   P4  at most one store-class site (store, store_pair, push) per guest instruction, and it is the instruction's last site;
       no fused pair sites; every site says completed_effects=none;
-  P5  no site can be skipped by a forward branch inside its instruction (scan_skips.skips), but the `cbz x7` (RCX = 0; `cbz w7`,
+  P5  no site can be skipped by a forward branch inside its instruction (access_sites.skips), but the `cbz x7` (RCX = 0; `cbz w7`,
       ECX = 0, with 0x67) of a
       REP string instruction to that instruction's end (the next PC entry or its literal exit), which accesses nothing (I2),
       and the `tbz w0|x0, #31|#63` over exactly the next word, an inline gather's element load (a GATHER_ELEMENT site):
@@ -36,7 +31,7 @@ For every compile, from the disassembly, the sites, the dense PC table and the s
       Values are covered by the QEMU comparison (S1e), not here. P6b (I1): every cld/std stores DF to the guest-state
       page in its own range (df_stores);
   P7  (a) every compile: every native load/store with a base other than x28/sp is a site, every site is on such an
-      instruction, and width, base, index, immediate and writeback match the instruction (check_sites.code_vs_sites);
+      instruction, and width, base, index, immediate and writeback match the instruction (access_sites.code_vs_sites);
       (b) for programs with `asm` (fixtures, generated, adversarial): check_sites' comparison of expected accesses, sites,
       object and JSON, with no eliminated access.
   P8-P10 (S1b2, E3, see guards()): no access has an address guard (E3: a non-canonical access faults in hardware at
@@ -66,177 +61,22 @@ instruction that was sunk past the next instruction's start would be flagged onl
 landing after the site would go unnoticed. It holds because the compiler flushes registers per instruction and the
 register-allocation barrier at GuestOpcode (patch 0006) stops a value from being coalesced across the boundary.
 Every mnemonic in a P1/P2 window must be classified below; an unknown one is reported, never assumed harmless.
-Also prints the cost (native instructions and code bytes per translated guest instruction, and the native words of the
-guard, split and branch-target checks and of the stubs), and with --before the totals for an earlier build (e.g. series2,
-without the checks) on the same inputs.
-Exit status 1 on any violation.
 """
-import json, os, re, subprocess, sys, tempfile
+import json, os, re, subprocess, sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO / 'tools/reference'))
-import check_sites, scan_skips  # noqa: E402
-from check_sites import code_vs_sites  # noqa: E402
+import native_code, access_sites, memory_forms  # noqa: E402
+from access_sites import STUBS, code_vs_sites  # noqa: E402
 import flags as F  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1])); from raw_root import RAW_ROOT  # noqa: E402
+from native_code import effects, reg, writes
+from fexc_compile import BITS, compile_
 FEXC = os.environ.get('FEXC', str(RAW_ROOT / 'fexc-native-20261026-01/series20/obj/fexc'))
-
-NZCV_WRITERS = {'adds', 'adcs', 'subs', 'sbcs', 'ands', 'bics', 'negs', 'ngcs', 'cmp', 'cmn', 'tst', 'ccmp', 'ccmn', 'fcmp',
-                'fcmpe', 'fccmp', 'fccmpe', 'setf8', 'setf16', 'rmif', 'cfinv', 'axflag', 'xaflag'}
-NO_DEST = {'cmp', 'cmn', 'tst', 'ccmp', 'ccmn', 'fcmp', 'fcmpe', 'fccmp', 'fccmpe', 'setf8', 'setf16', 'rmif', 'cfinv', 'axflag',
-           'xaflag', 'msr', 'b', 'br', 'ret', 'cbz', 'cbnz', 'tbz', 'tbnz', 'nop', 'dmb', 'dsb', 'isb', 'brk', 'udf', 'hint', 'prfm'}
-PAIR_LOADS = {'ldp', 'ldnp', 'ldpsw', 'ldxp', 'ldaxp'}
-SIMD_TO_GPR = {'umov', 'smov', 'fcvtzs', 'fcvtzu', 'fcvtns', 'fcvtnu', 'fcvtms', 'fcvtmu', 'fcvtps', 'fcvtpu', 'fcvtas', 'fcvtau', 'fjcvtzs'}   # I5a
-DATA = {'mov', 'movk', 'movz', 'movn', 'add', 'sub', 'and', 'orr', 'eor', 'bic', 'orn', 'eon', 'lsl', 'lsr', 'asr', 'ror', 'lslv',
-        'lsrv', 'asrv', 'rorv', 'mul', 'madd', 'msub', 'mneg', 'smulh', 'umulh', 'smull', 'umull', 'smaddl', 'umaddl', 'sdiv', 'udiv',
-        'csel', 'csinc', 'csinv', 'csneg', 'cset', 'csetm', 'cinc', 'cinv', 'cneg', 'sxtb', 'sxth', 'sxtw', 'uxtb', 'uxth', 'ubfx',
-        'sbfx', 'ubfiz', 'sbfiz', 'bfi', 'bfxil', 'bfc', 'bfm', 'ubfm', 'sbfm', 'extr', 'rev', 'rev16', 'rev32', 'rbit', 'clz', 'cls',
-        'adc', 'sbc', 'neg', 'ngc', 'mvn', 'mrs', 'adr', 'adrp', 'bl', 'blr', 'cnt', 'fmov', 'uaddlv', 'svc'} | NZCV_WRITERS | PAIR_LOADS
-
-
-def reg(tok):
-    """('x', n) for a general register, ('v', n) for a SIMD/FP register, None for zr/sp/anything else."""
-    tok = tok.strip().split('.')[0]
-    if m := re.fullmatch(r'[wx](\d+)', tok):
-        return ('x', int(m[1]))
-    if m := re.fullmatch(r'[bhsdqv](\d+)', tok):
-        return ('v', int(m[1]))
-    return None
-
-
-def effects(text):
-    """(mnemonic, written registers, writes NZCV, native access or None) of one disassembled instruction."""
-    mn, _, ops = text.partition(' ')
-    pre = ops.split('[')[0]
-    toks = [t for t in pre.split(',') if t.strip()]
-    acc = check_sites.native_access(text)
-    dests = set()
-    if acc and acc[0] in ('swap', 'atomic'):   # swp/ld<op>: Rt receives the old value; cas: Rs; casp: Rs, Rs+1 (I3)
-        dests |= {reg(toks[1])} if not mn.startswith('cas') else {reg(toks[0])} | ({reg(toks[1])} if mn.startswith('casp') else set())
-    elif mn.startswith('st') and acc:
-        if mn.startswith(('stxr', 'stlxr', 'stxp', 'stlxp')):
-            dests.add(reg(toks[0]))
-    elif mn in PAIR_LOADS:
-        dests |= {reg(toks[0]), reg(toks[1])}
-    elif mn in ('bl', 'blr'):
-        dests.add(('x', 30))
-    elif mn == 'svc':   # a division's (svc #3/#4): the resident changes x0-x2; I6b's helpers' (#5/#6) at most x0; a literal exit's never returns
-        dests |= {('x', 0), ('x', 1), ('x', 2)}
-    elif mn not in NO_DEST and not mn.startswith('b.') and toks:
-        dests.add(reg(toks[0]))
-    if acc and acc[5] != 'none':
-        dests.add(reg(acc[2]))
-    nzcv = mn in NZCV_WRITERS or (mn == 'msr' and 'nzcv' in ops.lower())
-    # I5a: a SIMD&FP data-processing word (its destination a vector register; FP to integer conversions and moves to a
-    # general register write that one) is known: its first operand is its destination.
-    simd = bool(toks) and not acc and ((reg(toks[0]) or ('', 0))[0] == 'v' or mn.split('.')[0] in SIMD_TO_GPR or
-                                       mn.startswith('mov.'))   # (`mov.d xN, vM[i]`: UMOV's alias)
-    known = mn in DATA or mn in NO_DEST or mn.startswith('b.') or bool(acc) or simd
-    return mn, {d for d in dests if d}, nzcv, acc, known
-
-
-# M2 checkpoint C: 32-bit code keeps the upper half of EAX..EDI's registers (x4..x11) zero, but for the two exceptions the
-# resident's address repair and the stack writeback make (docs/restructure/m2-checkpoint-c-plan.md, "Folded displacements
-# behind a 4 GiB translation root": the 4 GiB roots make an upper half harmless to addressing; this keeps new ones from
-# arising, which the scan cannot prove of a repaired one).
-GUEST32 = range(4, 12)
-BRANCHES = ('b', 'cbz', 'cbnz', 'tbz', 'tbnz')
-
-
-def rebased(dis, lo, hi, base):
-    """The words of `dis` in [lo, hi) with offsets, and branch targets, relative to `base` (units disassembled back to back)."""
-    is_branch = lambda t: t.partition(' ')[0] in BRANCHES or t.startswith('b.')
-    move = lambda t: t.rsplit(' ', 1)[0] + f' {int(t.rsplit(" ", 1)[1], 16) - base:#x}' if is_branch(t) else t
-    return {o - base: move(t) for o, t in dis.items() if lo <= o < hi}
-
-
-def upper_half_writes(dis):
-    """The native words of one unit of 32-bit code ({offset: text}) that may leave a new nonzero upper half in x4..x11, as
-    (offset, text, why). A register is `narrow` when its last write is known to leave bits 63:32 zero: a 32-bit (w)
-    write, or one of the 64-bit forms below whose sources are narrow. Everything else is wide: a temporary nothing here
-    wrote, an unrecognised 64-bit write, a general register a SIMD or system word fills. x4..x11 themselves count as
-    narrow sources (their upper halves are what is being kept zero) and every write of one must be narrow or leave bits
-    63:32 as they were (an 8/16-bit insert, a low MOVK, the writeback of a load or store: PUSH and POP, also through a
-    copy of ESP). A wide value may pass through one only between words that neither access memory nor leave the path
-    (MULX: `mul x4, x0, x1; lsr x4, x4, #32`): it is reported at the first such word, or at the unit's end.
-    Control flow: a forward branch carries the narrow set to its target, where the sets of all arrivals intersect; the
-    word after an unconditional branch starts from its arrivals alone; a backward branch's target starts from nothing."""
-    order = sorted(dis)
-    target = lambda t: int(t.rsplit(' ', 1)[1], 16)
-    is_branch = lambda mn: mn in BRANCHES or mn.startswith('b.')
-    back = {target(dis[o]) for o in order if is_branch(dis[o].partition(' ')[0]) and target(dis[o]) <= o}
-    narrow, pending, dead, found, dirty = set(), {}, False, [], {}
-    ok = lambda r: r is None or (r[1] not in dirty if r[1] in GUEST32 else r[1] in narrow)      # (None: xzr/wzr)
-    num = lambda t: int(t.strip().lstrip('#'), 0)
-    for o in order:
-        text = dis[o]
-        if o in pending:
-            arrived = pending.pop(o)
-            narrow = arrived if dead else narrow & arrived
-        elif dead:
-            narrow = set()
-        dead = False
-        if o in back:
-            narrow = set()
-        mn, dests, _, acc, known = effects(text)
-        known = known or mn.startswith('crc32')
-        if dirty and (acc or is_branch(mn) or mn in ('br', 'ret', 'bl', 'blr', 'svc', 'brk')):
-            found += [(at, t, 'a 64-bit write of a 32-bit guest register') for at, t in dirty.values()]
-            dirty = {}
-        if is_branch(mn):
-            if target(text) > o:
-                pending[target(text)] = pending.get(target(text), narrow) & narrow
-            dead = mn == 'b'
-            continue
-        if mn in ('br', 'ret'):
-            dead = True
-            continue
-        if not known:
-            found.append((o, text, 'a word the scan does not know'))
-            continue
-        toks = [t.strip() for t in text.partition(' ')[2].split('[')[0].split(',') if t.strip()]
-        for kind, n in dests:
-            if kind != 'x':
-                continue
-            keep = False   # (the register keeps the upper half it had)
-            if acc and acc[5] != 'none' and reg(acc[2]) == ('x', n):
-                keep = fine = True                     # writeback: PUSH and POP, on ESP's register or a copy of it
-            elif acc or mn in PAIR_LOADS:
-                fine = any(t.startswith('w') and reg(t) == ('x', n) for t in toks)    # the transfer register's own width
-            elif toks[0].startswith('w'):
-                fine = True
-            elif mn == 'mov':
-                fine = ok(reg(toks[1])) and toks[1] != 'sp' if not toks[1].startswith('#') else 0 <= num(toks[1]) < 1 << 32
-            elif mn == 'movk':
-                keep = fine = len(toks) == 2 or num(toks[2].replace('lsl', '')) < 32
-            elif mn in ('bfxil', 'bfi', 'bfc'):
-                keep = fine = (num(toks[-1]) if mn == 'bfxil' else num(toks[-2]) + num(toks[-1])) <= 32
-            elif mn == 'lsr' and toks[2].startswith('#'):
-                fine = num(toks[2]) >= 32 or ok(reg(toks[1]))
-            elif mn == 'ubfx':
-                fine = num(toks[3]) <= 32 or ok(reg(toks[1]))
-            elif mn == 'and' and len(toks) == 3:
-                fine = ok(reg(toks[1])) or (ok(reg(toks[2])) if not toks[2].startswith('#') else num(toks[2]) < 1 << 32)
-            elif mn in ('orr', 'eor') and len(toks) == 3 and not toks[2].startswith('#'):
-                fine = ok(reg(toks[1])) and ok(reg(toks[2]))
-            elif mn == 'csel':
-                fine = ok(reg(toks[1])) and ok(reg(toks[2]))
-            else:
-                fine = False
-            if n in GUEST32:
-                if not fine:
-                    dirty[n] = (o, text)
-                elif not keep:
-                    dirty.pop(n, None)
-            elif fine and not keep:
-                narrow.add(n)
-            elif not fine:
-                narrow.discard(n)
-    return found + [(at, t, 'a 64-bit write of a 32-bit guest register') for at, t in dirty.values()]
 
 
 def loaded_regs(text):
@@ -313,7 +153,6 @@ def df_stores(d, insns, dis, order):
     return out
 
 
-STUBS = check_sites.STUBS
 BRANCH = re.compile(r'(b|b\.\w+|cbz|cbnz|tbz|tbnz)\s+(?:([wx]\d+),\s+)?(?:#(0x[0-9a-f]+|\d+),\s+)?0x([0-9a-f]+)$')
 STUB_WORD = {'guard': 'brk #0x1', 'split': 'brk #0x2', 'divide': 'brk #0x3', 'align': 'brk #0x4', 'stack': 'brk #0xa', 'fldcw': 'brk #0xb', 'x87tag': 'brk #0xc', 'x87guess': 'brk #0xd', 'segment': 'brk #0xe', 'ldmxcsr': 'brk #0xf', 'cr8': 'brk #0x10', 'maskmov': 'brk #0x11'}
 M64 = (1 << 64) - 1
@@ -371,10 +210,6 @@ def run_test(d, dis, order):
 
 def canonical(a):
     return (a & M64) >> 47 in (0, 0x1ffff)
-
-
-def writes(text):
-    return effects(text)[1]
 
 
 def const_of(reg, lo, hi, dis, order):
@@ -453,10 +288,10 @@ def guards(d, dis, order):
             check_at[at] = refs[at][0]
             # M2 task 4, a translated FLDCW: `ldrh w0, [x28, #0x4b0]; eor w0, w0, wN; and w0, w0, #0x3f; cbnz w0, stub`.
             t = refs[at][0]
-            # M2 checkpoint C, an operand check: the exact sequence (check_sites.segment_check_start), its test branching here
+            # M2 checkpoint C, an operand check: the exact sequence (access_sites.segment_check_start), its test branching here
             # and its continuation (`mov wN, w1`) right after.
             if s['kind'] == 'segment':
-                if check_sites.segment_check_start(s, code) is None or s['access_native_offset'] + 8 != t:
+                if access_sites.segment_check_start(s, code) is None or s['access_native_offset'] + 8 != t:
                     out.append(f'stub +{at} (segment): its check is not the operand check')
                 else:
                     ok.add(t)
@@ -645,7 +480,7 @@ def guards(d, dis, order):
             else:
                 ok.add(t3); cost['branch'] += 0
                 for o in (o for o in order if t3 < o < at):
-                    if writes(dis[o]) - {('x', 0), ('x', 1)} or check_sites.native_access(dis[o]):
+                    if writes(dis[o]) - {('x', 0), ('x', 1)} or native_code.native_access(dis[o]):
                         out.append(f'{tag}: "{dis[o]}" between the alignment check and the access')
         # P8: no address guard
         if gs:
@@ -665,7 +500,7 @@ def guards(d, dis, order):
             elif st:
                 t = stack_check(st[0])
                 if t is None or t - 4 < lo or st[0]['base_reg'] != b or \
-                        any(writes(dis[o]) - {('x', 0), ('x', 1)} or check_sites.native_access(dis[o]) for o in order if t < o < at):
+                        any(writes(dis[o]) - {('x', 0), ('x', 1)} or native_code.native_access(dis[o]) for o in order if t < o < at):
                     out.append(f'{tag}: stack stub +{st[0]["native_offset"]} is not `and x0, xB, #0x7; cbnz x0` then only x0/x1 written')
                 else:
                     ok.add(t)
@@ -697,7 +532,7 @@ def guards(d, dis, order):
                     # The runtime completes a split store from the registers as they are at the stub: nothing between the
                     # check and the store may write anything but the scratch registers x0/x1 (not the base, not the data).
                     for o in (o for o in order if t2 < o < at):
-                        if writes(dis[o]) - {('x', 0), ('x', 1)} or check_sites.native_access(dis[o]):
+                        if writes(dis[o]) - {('x', 0), ('x', 1)} or native_code.native_access(dis[o]):
                             out.append(f'{tag}: "{dis[o]}" between the split check and the store')
         elif sp:
             out.append(f'{tag}: split stub on an access that is not a store wider than one byte')
@@ -925,7 +760,7 @@ GUEST_STATE_DF = {0x3f0 + 10}
 GUEST_STATE_BASES = ((0x3e0, 8), (0x3e8, 8),
                      (0x20, 24))   # (M2 task 4: the integer kept for a FISTP m64's rerun, its RIP and ST(0)'s bits: loads; the RIP is cleared, X87_STATE)
 # I6: the x87 state (abi `frame::X87_*`): FEX's IE, C0..C2, TOP and C3 bytes, the abridged tag word and the x87 exception word,
-# read and written; FCW read only; ST(i) through `add x0, x28, xI, lsl #4; ldr|str dN, [x0, #0x420]` (check_sites.x87_slot).
+# read and written; FCW read only; ST(i) through `add x0, x28, xI, lsl #4; ldr|str dN, [x0, #0x420]` (native_code.x87_slot).
 X87_STATE = ((0x412, 1), (0x410, 1), (0x415, 2), (0x418, 4), (0x41e, 1), (0x4b2, 1), (0x4b4, 4),
              (0x20, 8), (0x420, 128))   # (M2 task 4: the kept integer's RIP, cleared by the FISTP m64 that looked; ST(i) also as a field at a fixed offset, in a unit compiled for a known stack top)
 X87_FCW = (0x4b0, 2)
@@ -950,7 +785,7 @@ def entry_and_branches(d, dis, order):
     if (le['entry_native_offset'], le['body_native_offset']) != (4, 4) or d['code']['layout']['spill_bytes']:
         out.append(f'entry prologue is [{le["entry_native_offset"]}, {le["body_native_offset"]}) with {d["code"]["layout"]["spill_bytes"]} spill bytes, not empty at 4 (a stop check, spill or TF check in the prologue)')
     for off in order:
-        acc = check_sites.native_access(dis[off])
+        acc = native_code.native_access(dis[off])
         mn = dis[off].split(' ')[0]
         guest_state = acc and acc[2] == 'x28' and acc[1] == 1 and acc[3] is None and acc[5] == 'none' and \
             acc[4] in (GUEST_STATE_DF if acc[0] == 'store' else GUEST_STATE_FLAGS)
@@ -968,14 +803,12 @@ def entry_and_branches(d, dis, order):
             t = int(re.findall(r'0x([0-9a-f]+)$', dis[off])[0], 16)
             dispatch = mn == 'b' and t == off and any(r['kind'] == 'dispatch_branch' and r['offset'] == off for r in d['code']['relocations'])
             # (A probing split stub's placeholder `b .` to its shared probe: guards() checks the stub.)
-            back = mn == 'b' and t == off and any(s['kind'] == 'split' and (w := probing(s, dis, d)) and off == s['native_offset'] + 4 for s in d['sites'])
+            back = mn == 'b' and t == off and any(s['kind'] == 'split' and off == s['native_offset'] + 4 and probing(s, dis, d) for s in d['sites'])
             # (and the return from the run's end of the block's top x87 run test: run_test() checks its words)
             back = back or (mn == 'b' and (e := run_test_end(d, dis)) is not None and off == e + 36 and t == d['code']['layout']['code_region_begin'] + 8)
             if (t <= off or t not in dis) and not dispatch and not back:
                 out.append(f'+{off} "{dis[off]}" is not a forward branch to an instruction of the block')
     return out
-
-
 
 
 def verify(d, tmp, insns=None):
@@ -984,7 +817,7 @@ def verify(d, tmp, insns=None):
     code = bytes.fromhex(d['code']['hex'])
     end = d['code']['layout']['code_region_end']
     lits = [(r['offset'], r['size']) for r in d['code']['relocations'] if r['size']]
-    dis = check_sites.disassemble(code, end, tmp, lits)
+    dis = native_code.disassemble(code, end, tmp, lits)
     order = sorted(dis)
     sabi = d['state_abi']
     sra = {('x', n) for n in sabi['static_registers_gpr_order_rax_rcx_rdx_rbx_rsp_rbp_rsi_rdi_r8_to_r15_then_pf_af']}
@@ -1044,7 +877,7 @@ def verify(d, tmp, insns=None):
             out.append(f'{tag}: NZCV written at +{first_nzcv} "{dis[first_nzcv]}" before the site, nzcv={s["nzcv"]}')
         if s['nzcv'] == 'saved' and saved is None:
             out.append(f'{tag}: nzcv=saved but no pre-NZCV save at the instruction start')
-        acc = check_sites.native_access(dis.get(at, ''))   # P3 from the disassembly at the site, not from fexc's data_regs
+        acc = native_code.native_access(dis.get(at, ''))   # P3 from the disassembly at the site, not from fexc's data_regs
         if acc and acc[0] == 'load' and s['kind'] not in STUBS:
             bad = loaded_regs(dis[at]) & sra
             # Plain single-register 32/64/128-bit loads (`ldr w/x/s/d/q`, non-pair, non-gather, non-maskmov) may target
@@ -1103,7 +936,7 @@ def verify(d, tmp, insns=None):
     rip = int(d['input']['rip'], 16)
     ends = {}
     for i in d['guest']['instructions']:
-        if i['translated'] and check_sites.rep_string(bytes.fromhex(i['bytes_hex'])):
+        if i['translated'] and access_sites.rep_string(bytes.fromhex(i['bytes_hex'])):
             nxt = i['offset'] + i['size']
             ends[i['offset']] = {e['native_offset'] for e in d['pc_table']['entries'] if e['guest_offset'] == nxt} | \
                 {r['offset'] for r in d['code']['relocations'] if r['kind'] == 'guest_rip_move' and int(r['guest_rip'], 16) == rip + nxt}
@@ -1130,7 +963,7 @@ def verify(d, tmp, insns=None):
         if e['kind'] == 'store' and e['guest_offset2'] == MASKMOV_ELEMENT and s[2] == mm_store_end.get(s[0]) and s[4] == f'cbz x0, {s[2]:#x}':
             return True
         return False
-    out += [f'skippable site: {s}' for s in scan_skips.skips(d, tmp)
+    out += [f'skippable site: {s}' for s in access_sites.skips(d, tmp)
             if not (s[4].startswith(('cbz x7,', 'cbz w7,')) and s[2] in ends.get(s[0], ())) and not mask_skip(s)]
     if insns:
         out += stale_flags(d, insns, dis, order)
@@ -1138,21 +971,8 @@ def verify(d, tmp, insns=None):
     return out, cost_
 
 
-def cost(d, tmp):
-    """(native instructions, code bytes) of the whole code region; literals are not instructions."""
-    end = d['code']['layout']['code_region_end']
-    lits = sum(r['size'] for r in d['code']['relocations'] if r['size'])
-    return (end - lits) // 4, end
-
-
-BITS = []          # ['--bitness', '32'] under --bits32
 GATHER_ELEMENT = 0xC000_0002   # crates/abi code_object::GATHER_ELEMENT: an inline gather's element load (P5)
 MASKMOV_ELEMENT = 0xC000_0003  # crates/abi code_object::MASKMOV_ELEMENT: an inline masked move element (P4/P5/P8)
-
-
-def compile_(fexc, hexs, rip, extra=()):
-    r = subprocess.run([fexc, '--profile', 'slice1', '--hex', hexs, '--rip', rip, *BITS, *extra], capture_output=True, text=True, timeout=120)
-    return json.loads(r.stdout)
 
 
 ADVERSARIAL = {   # one or more per precision patch; registers point into the generator's data/stack pages (not executed)
@@ -1226,7 +1046,7 @@ GUARDED = {   # P8-P10: name -> (rip, asm, compare with the fixture rules); the 
 }
 
 
-# M2 (--bits32): 32-bit code. The single-instruction matrix's forms that are 32-bit encodings too (no REX, no 64-bit
+# M2 (`bits32`): 32-bit code. The single-instruction matrix's forms that are 32-bit encodings too (no REX, no 64-bit
 # operand), each memory form also under the six segment prefixes (32-bit code adds ES/CS/SS/DS bases as well), the 32-bit-
 # only INC/DEC r32 and moffs32 forms, and the programs below (assembled with `.code32`; flags annotated like ADVERSARIAL
 # where `True`). Only the checks made on the emitted code apply (P1-P5, P7a, P8-P13, P6 where annotated): check_sites'
@@ -1273,7 +1093,7 @@ def corpora32():
     sized = re.compile(r'[a-z0-9]+?(8|16|32|64) ')
     keep = {'push [rax]', 'pop [rax]', 'call [rax]', 'jmp [rax]', 'push rax', 'pop rax', 'push ax', 'pop ax', 'leave [rbp]', 'pushf [rsp]',
             'prefetcht0 [rax]', 'prefetchnta [rax]'}
-    forms = {n: h for n, h in scan_skips.matrix().items()
+    forms = {n: h for n, h in memory_forms.matrix().items()
              if (sized.match(n).group(1) != '64' if sized.match(n) else n in keep or n.startswith('set'))}
     forms.update({'inc eax': '40', 'dec edi': '4f', 'mov al,[moffs]': 'a001020304', 'mov [moffs],eax': 'a301020304', 'mov ax,[moffs]': '66a101020304'})
     matrix = [{'name': n, 'code': h, 'rip': '0x8048000'} for n, h in forms.items()]
@@ -1352,84 +1172,53 @@ def maskmovs(bits32=False):
     return out
 
 
-SHARD = (0, 1)     # (I, N): every N-th program from the I-th (--shard)
+# What fexc does not compile, per built-in corpus, by name: any other refusal fails, and so does a listed program that now
+# compiles (or that the corpus no longer has). RCL/RCR m and ENTER are not translated; 32-bit REP MOVS from FS is the
+# resident's compat-32 FS/GS transaction (docs/design/memory.md). Every other program compiles, and whole: a block cut
+# short would leave the rest of the program unchecked.
+_RC = {f'{op}{w} [rax],{c}' for op in ('rcl', 'rcr') for w in (8, 16, 32) for c in ('0', '32', 'cl')}
+_RC64 = {f'{op}64 [rax],{c}' for op in ('rcl', 'rcr') for c in ('0', 'cl')}
+NO_CODE = {
+    'fixtures': set(), 'adversarial': set(),
+    'matrix': {seg + n for seg in ('', 'fs ', 'gs ') for n in _RC | _RC64 | {'enter [rsp]'}},
+    'matrix32': {seg + n for seg in ('', 'es ', 'cs ', 'ss ', 'ds ', 'fs ', 'gs ') for n in _RC},
+    'programs32': {'rep-movs-fs'},
+}
 
 
-def run_corpus(label, progs, tmp, before=None):
-    """Verify every program; returns (violations, compiled, totals)."""
-    bad, ok, sites = 0, 0, 0
-    tot = {'g': 0, 'i': 0, 'b': 0, 'g0': 0, 'i0': 0, 'b0': 0, 'guard': 0, 'split': 0, 'branch': 0, 'stub': 0}
-    progs = [q for p in progs for q in (check_sites.blocks(p) if 'asm' in p else [p])]   # I2: a REP ends its block
-    progs = progs[SHARD[0]::SHARD[1]]
-    for p in progs:
-        d = compile_(FEXC, p['code'], p['rip'], p.get('extra', ()))
-        if d['status'] != 'ok':
-            continue
-        ok += 1
-        sites += len(d['sites'])
-        problems, c = verify(d, tmp, p.get('insns'))
-        for k, v in c.items():
-            tot[k] += v
-        if 'asm' in p:
-            check_sites.FEXC, check_sites.PROFILE = FEXC, ['--profile', 'slice1']
-            cp, _ = check_sites.check_program(p, tmp)
-            problems += [f'{k}: {m}' for k, m in cp if m not in problems]   # code_vs_sites already ran in verify()
-        for m in problems:
-            print(f'  {label} {p["name"]}: {m}')
-        bad += bool(problems)
-        g = d['guest']['instructions_translated']
-        i, b = cost(d, tmp)
-        tot['g'] += g; tot['i'] += i; tot['b'] += b
-        if before:
-            d0 = compile_(before, p['code'], p['rip'])
-            if d0['status'] == 'ok' and d0['guest']['instructions_translated'] == g:
-                i0, b0 = cost(d0, tmp)
-                tot['g0'] += g; tot['i0'] += i0; tot['b0'] += b0
-    line = f'{label}: {len(progs)} programs, {ok} compiled, {sites} sites, {bad} with violations'
-    if tot['g']:
-        line += f'; per guest insn {tot["i"] / tot["g"]:.2f} native insns, {tot["b"] / tot["g"]:.1f} code bytes'
-    if before and tot['g0']:
-        line += f' (before: {tot["i0"] / tot["g0"]:.2f} insns, {tot["b0"] / tot["g0"]:.1f} bytes over {tot["g0"]} guest insns)'
-    if tot['g']:
-        line += '; checks per guest insn: ' + ', '.join(f'{k} {tot[k] / tot["g"]:.2f}' for k in ('guard', 'split', 'branch', 'stub'))
-    print(line)
-    return bad
-
-
-def main():
-    global FEXC, SHARD
-    args = sys.argv[1:]
-    before = None
-    if '--before' in args:
-        k = args.index('--before'); before = args[k + 1]; del args[k:k + 2]
-    if '--shard' in args:
-        k = args.index('--shard'); i, n = map(int, args[k + 1].split('/')); del args[k:k + 2]
-        if not 0 <= i < n: sys.exit(f'--shard {i}/{n}: I must be in 0..N-1')
-        SHARD = (i, n)
-    scan_skips.FEXC = FEXC
-    if '--bits32' in args:
-        BITS[:] = ['--bitness', '32', '--push-run']   # (the stack check runs as the host asks for them: M2 task 4)
-        bad = 0
-        with tempfile.TemporaryDirectory() as t:
-            for label, progs in corpora32():
-                bad += run_corpus(label, progs, Path(t))
-        print('PASS' if not bad else f'FAIL: {bad} programs with violations')
-        return 1 if bad else 0
-    fixtures = check_sites.fixture_programs()
-    matrix = [{'name': n, 'code': h, 'rip': '0x102000'} for n, h in scan_skips.matrix().items()]
+def corpora():
+    fixtures = access_sites.fixture_programs()
+    matrix = [{'name': n, 'code': h, 'rip': '0x102000'} for n, h in memory_forms.matrix().items()]
     # I7: every memory form of the matrix again with an FS and a GS override (implicit-stack forms are cut: no operand).
-    matrix += [{'name': f'{seg} {n}', 'code': pre + h, 'rip': '0x102000'} for n, h in scan_skips.matrix().items() if '[' in n
+    matrix += [{'name': f'{seg} {n}', 'code': pre + h, 'rip': '0x102000'} for n, h in memory_forms.matrix().items() if '[' in n
                for seg, pre in (('fs', '64'), ('gs', '65'))]
-    corpora = [('fixtures', fixtures), ('matrix', matrix), ('adversarial', adversarial())]
-    for a in args:
-        corpora.append((Path(a).name, json.loads(Path(a).read_text())['programs']))
-    bad = 0
-    with tempfile.TemporaryDirectory() as t:
-        for label, progs in corpora:
-            bad += run_corpus(label, progs, Path(t), before if label != 'matrix' else None)
-    print('PASS' if not bad else f'FAIL: {bad} programs with violations')
-    return 1 if bad else 0
+    return [('fixtures', fixtures), ('matrix', matrix), ('adversarial', adversarial())]
 
 
-if __name__ == '__main__':
-    sys.exit(main())
+def programs(progs):
+    return [q for p in progs for q in (access_sites.blocks(p) if 'asm' in p else [p])]   # I2: a REP ends its block
+
+
+def unlisted(label, names):
+    """What NO_CODE lists for a corpus that has no such program."""
+    return [f'{name}: listed in NO_CODE but not in the corpus' for name in sorted((NO_CODE.get(label) or set()) - set(names))]
+
+
+def check(label, p, tmp):
+    """The violations of one program."""
+    problems = []
+    expected = NO_CODE.get(label)   # None: a corpus that locks nothing
+    d = compile_(FEXC, p['code'], p['rip'], p.get('extra', ()))
+    if expected is not None and (d['status'] != 'ok') != (p['name'] in expected):
+        problems.append('listed in NO_CODE but compiles' if d['status'] == 'ok' else
+                        f'not compiled: {d["status"]} ({d.get("guest", {}).get("end", {}).get("reason")})')
+    if d['status'] != 'ok':
+        return problems
+    problems += verify(d, tmp, p.get('insns'))[0]
+    if 'asm' in p:
+        access_sites.FEXC, access_sites.PROFILE = FEXC, ['--profile', 'slice1']
+        cp, _ = access_sites.check_program(p, tmp)
+        problems += [f'{k}: {m}' for k, m in cp if m not in problems]   # code_vs_sites already ran in verify()
+    if expected is not None and 'asm' not in p and d['guest']['bytes_translated'] != len(p['code']) // 2:   # (with `asm`: check_program above)
+        problems.append(f'cut short: {d["guest"]["bytes_translated"]} of {len(p["code"]) // 2} bytes translated ({d["guest"]["end"]["reason"]})')
+    return problems

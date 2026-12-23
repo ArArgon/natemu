@@ -66,7 +66,7 @@ access runs with no exit and no walk.
   changing a mapping must invalidate it before relying on the change. The `pcid-controls` stack case exercises
   descriptor edits, remapping across CR3 and INVPCID, INVLPG before IRET, A/D bits and CR0.WP.
 - **IPA arithmetic.** A guest-RAM page's IPA is computed by the resident as a constant offset (`Control::ram_ipa`)
-  instead of translating through the alias; a fallback walks with `AT S1E1R` (see the `high-ram` case in
+  instead of translating through the alias; a fallback walks with `AT S1E1R` (see `m1`'s `high-ram` check in
   `tests/system`).
 
 ## Extended state transfers
@@ -89,8 +89,8 @@ without PCID moves the epoch, so a new process revalidates each block it touches
   translation, a block revalidation or a placement is answered from the record when a walk of that page in the current
   slot or global epoch already found it, as a TLB entry answers; NOFLUSH CR3 switches preserve valid slot and global
   entries across retained PCID slots, while INVLPG, every #PF, INVPCID 0–3, global flushes, writable drops, and slot
-  resets/reuse invalidate the affected records. A hit sets no A bit. Default on (`--page-currency` /
-  `debug.memory.page_currency`: off, on, and check modes that also walk and count or halt on a difference; the check
+  resets/reuse invalidate the affected records. A hit sets no A bit. Default on
+  (`debug.memory.page_currency`: off, on, and check modes that also walk and count or halt on a difference; the check
   modes are for tests). Reason: the same page was walked nine to eleven times per epoch, once per block.
 - **#PF and INVLPG touch only current blocks.** Delivering a #PF or an INVLPG finds blocks on the page through the
   frame's chains and cuts those that are current; a block that is not current cannot run without a fetch walk, which
@@ -100,7 +100,8 @@ without PCID moves the epoch, so a new process revalidates each block it touches
   32-bit wrap across global flushes), and `clear_l1`/`gtlb_clear` walk private EL1-only 128-byte dirty-group bitmaps in
   `Control` (`l1_dirty_any`, `l1_dirty`, `gtlb_dirty`) instead of zeroing whole L1/GTLB tables; the original per-block
   flags (`OFF0`/`OFF1`) are retired. In `link-check`
-  builds `check_chains` halts when a chain disagrees (only the mutation runners build it).
+  builds `check_chains` halts when a chain disagrees (built for `arena-full`, `global-dirty` and `flush-stubs` in
+  `tests/system`).
 
 ## PCID and INVPCID on Arm ASIDs
 
@@ -150,7 +151,7 @@ in the history; what follows is the code).
   the stage-2 bug in which a load that reset every shadow left the emptied slot labelled with the outgoing PCID (one
   process read another's frames); `Space::reset` now takes the current PCID so the label is correct by construction.
   Small limits for tests: `debug.pcid.list_max`, `debug.pcid.subpool_pages`. Cases: `tests/system` `pcid-*` (and their
-  `-check` variants), `tests/io` `io-coverage-pcid-check`, `tests/boot` `boot-startup-pcid-check`.
+  `-check` variants), `tests/io` `io-coverage/pcid-check`, `tests/boot` `boot-startup-pcid-check`.
 - **Not built:** user L1 tables per slot (so `l1_emptied.cr3` stays at about 4 M a boot), the `clear` mark and arena
   items carrying their slot (a saved code TLB is refused after any arena rebuild), and a per-slot kept half for PTI
   guests. Effect so far: PCID roughly halves Speedometer's loss to PTI and moves non-PTI cases by about their noise; the

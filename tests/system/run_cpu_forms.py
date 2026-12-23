@@ -1,15 +1,10 @@
 #!/usr/bin/env python3
 """Bounded CPU/RAM regressions: bit-test footprint, INSERTPS loads and memory carry rotates.
 
-Run under the shared VM lock; upstream test sources are not modified.
+Driven by cpu_forms.py; upstream test sources are not modified.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import testkit.results as tkr  # noqa: E402
-from testkit import launch, program_harness  # noqa: E402
-import argparse
-import json
 import pathlib
-import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -134,67 +129,46 @@ def cases():
                            flags=0x40202, ac=True, cpls=(3,), fault=(17, 0, 0))
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--host', type=pathlib.Path, default=ROOT / 'target/release/natemu-host')
-    ap.add_argument('--runtime', type=pathlib.Path, default=ROOT / 'target/aarch64-unknown-none/release/natemu-runtime')
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--only', default='')
-    a = ap.parse_args()
-    rows = []
-    for c in cases():
-        if a.only and a.only not in c['name']: continue
-        prefix = ref.assemble('mov rdx, cr0; or edx, 0x40000; mov cr0, rdx; mov edx, 0; push 0x40202; popfq; nop') if c.get('ac') else b''
-        if c.get('watch'): prefix = ref.assemble(f'mov edx, {DATA+7}; mov dr0, rdx; mov edx, 0x30001; mov dr7, rdx; mov edx, 0; nop')
-        insn = ref.assemble(c['insn'])
-        code = prefix + insn + b'\x90'
-        fault_rip = CODE + len(prefix)
-        for cpl in c.get('cpls', (0, 3)):
-            for block in (None, 1):
-                name = f'{c["name"]}-cpl{cpl}-block{block}'
-                d = a.out / name; d.mkdir(parents=True, exist_ok=True)
-                regs = [0] * 16; regs[0] = c['addr']; regs[1] = c.get('count', 0); regs[4] = 0x3f0000
-                for r, value in c.get('regs', {}).items(): regs[r] = value
-                flags = c.get('flags', 0x202)
-                data = c.get('data', DATA)
-                text = '\n'.join([f'rip {CODE:#x}', f'cpl {0 if prefix else cpl}', f'rflags {flags:#x}', 'sse 1', 'xcr0 7',
-                    'gpr ' + ' '.join(map(hex, regs)), f'code {code.hex()}', f'region {DATA:#x} 0x2000', 'region 0x3e0000 0x20000',
-                    f'memory {data:#x} {INITIAL.to_bytes(8, "little").hex()}', 'xmm 0 0x1234 0x5678', 'xmm 1 0xabcd 0xef01',
-                    *([f'switch {fault_rip-1:#x} {cpl}'] if prefix else []), *c.get('setup', [])]) + '\n'
-                (d / 'program.txt').write_text(text)
-                cmd = program_harness.command(a.host, a.runtime, a.fexc, d / 'program.txt', d, a.launch, launch.sets({'debug.run.watchdog': 5}), [block] if block else [])
-                run = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-                (d / 'stdout').write_text(run.stdout); (d / 'stderr').write_text(run.stderr)
-                got = json.loads(run.stdout) if run.returncode == 0 else None
-                errors = []
-                if not got: errors.append('driver failed')
-                elif 'fault' in c:
-                    v, addr, err = c['fault']; err |= 4 if cpl == 3 and v == 14 else 0
-                    want = [v, addr, err, fault_rip + (len(insn) if c.get('watch') else 0)]
-                    if got['stop'] != 'guest_fault' or list(map(ref.num, got.get('fault', []))) != want:
-                        errors.append(f'fault {got.get("fault")}, expected {want}')
-                    if ref.num(got['rflags']) != flags: errors.append('flags changed at fault')
-                    if list(map(ref.num, got['gpr'])) != regs: errors.append('registers changed at fault')
-                    if got.get('xmm') and list(map(ref.num, got['xmm'][:2])) != [0x1234, 0x5678]: errors.append('XMM0 changed at fault')
-                    raw = next(m['data'] for m in got['memory'] if ref.num(m['addr']) == data)
-                    if int.from_bytes(bytes.fromhex(raw)[:8], 'little') != INITIAL: errors.append('memory changed at fault')
-                else:
-                    if got['stop'] != 'reached': errors.append(f'stop {got["stop"]}')
-                    raw = next(m['data'] for m in got['memory'] if ref.num(m['addr']) == data)
-                    if int.from_bytes(bytes.fromhex(raw)[:8], 'little') != c['value']: errors.append('memory result')
-                    if (ref.num(got['rflags']) ^ c['wantflags']) & c['flagmask']: errors.append('defined flags')
-                    for r, value in c.get('wantregs', {}).items():
-                        if ref.num(got['gpr'][r]) != value: errors.append(f'register {r}')
-                rows.append(dict(name=name, errors=errors))
-                if errors: print(name, errors, flush=True)
-    tkr.from_rows(rows).write(a.out / 'results.json')
-    bad = sum(bool(r['errors']) for r in rows)
-    print(f'{len(rows)} executions, {bad} failed', flush=True)
-    return bool(bad)
+def executions(c):
+    """(name, description, block, judge's arguments) of one case at each privilege level and block size."""
+    prefix = ref.assemble('mov rdx, cr0; or edx, 0x40000; mov cr0, rdx; mov edx, 0; push 0x40202; popfq; nop') if c.get('ac') else b''
+    if c.get('watch'): prefix = ref.assemble(f'mov edx, {DATA+7}; mov dr0, rdx; mov edx, 0x30001; mov dr7, rdx; mov edx, 0; nop')
+    insn = ref.assemble(c['insn'])
+    code = prefix + insn + b'\x90'
+    fault_rip = CODE + len(prefix)
+    for cpl in c.get('cpls', (0, 3)):
+        for block in (None, 1):
+            name = f'{c["name"]}-cpl{cpl}-block{block}'
+            regs = [0] * 16; regs[0] = c['addr']; regs[1] = c.get('count', 0); regs[4] = 0x3f0000
+            for r, value in c.get('regs', {}).items(): regs[r] = value
+            flags = c.get('flags', 0x202)
+            data = c.get('data', DATA)
+            text = '\n'.join([f'rip {CODE:#x}', f'cpl {0 if prefix else cpl}', f'rflags {flags:#x}', 'sse 1', 'xcr0 7',
+                'gpr ' + ' '.join(map(hex, regs)), f'code {code.hex()}', f'region {DATA:#x} 0x2000', 'region 0x3e0000 0x20000',
+                f'memory {data:#x} {INITIAL.to_bytes(8, "little").hex()}', 'xmm 0 0x1234 0x5678', 'xmm 1 0xabcd 0xef01',
+                *([f'switch {fault_rip-1:#x} {cpl}'] if prefix else []), *c.get('setup', [])]) + '\n'
+            yield name, text, block, (c, cpl, insn, fault_rip, regs, flags, data)
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+def judge(got, c, cpl, insn, fault_rip, regs, flags, data):
+    """The errors of one run's report (None: the run gave none)."""
+    errors = []
+    if not got: errors.append('driver failed')
+    elif 'fault' in c:
+        v, addr, err = c['fault']; err |= 4 if cpl == 3 and v == 14 else 0
+        want = [v, addr, err, fault_rip + (len(insn) if c.get('watch') else 0)]
+        if got['stop'] != 'guest_fault' or list(map(ref.num, got.get('fault', []))) != want:
+            errors.append(f'fault {got.get("fault")}, expected {want}')
+        if ref.num(got['rflags']) != flags: errors.append('flags changed at fault')
+        if list(map(ref.num, got['gpr'])) != regs: errors.append('registers changed at fault')
+        if got.get('xmm') and list(map(ref.num, got['xmm'][:2])) != [0x1234, 0x5678]: errors.append('XMM0 changed at fault')
+        raw = next(m['data'] for m in got['memory'] if ref.num(m['addr']) == data)
+        if int.from_bytes(bytes.fromhex(raw)[:8], 'little') != INITIAL: errors.append('memory changed at fault')
+    else:
+        if got['stop'] != 'reached': errors.append(f'stop {got["stop"]}')
+        raw = next(m['data'] for m in got['memory'] if ref.num(m['addr']) == data)
+        if int.from_bytes(bytes.fromhex(raw)[:8], 'little') != c['value']: errors.append('memory result')
+        if (ref.num(got['rflags']) ^ c['wantflags']) & c['flagmask']: errors.append('defined flags')
+        for r, value in c.get('wantregs', {}).items():
+            if ref.num(got['gpr'][r]) != value: errors.append(f'register {r}')
+    return errors

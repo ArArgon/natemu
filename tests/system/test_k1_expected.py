@@ -7,7 +7,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
 os.environ.setdefault('NATEMU_QEMU_PIN', 'qemu-system 11.1.2 src')     # part of an answer's key
 import answers, crosscheck, smp  # noqa: E402
-import k1_expected as E, run_k1 as K  # noqa: E402
+import k1_expected as E, k1_programs  # noqa: E402
 
 
 class K1Expected(unittest.TestCase):
@@ -18,7 +18,7 @@ class K1Expected(unittest.TestCase):
         bad, count = [], 0
         for n in (1, 2, 3, 4):
             for name in E.names():
-                prog = K.adv_program(name[4:], n) if name.startswith('adv-') else K.program(name, n, 50)
+                prog = k1_programs.adv_program(name[4:], n) if name.startswith('adv-') else k1_programs.program(name, n, 50)
                 key, _ = smp.answer_key(prog, smp.build_image(prog, stub))
                 why = crosscheck.agrees('k1', key, answers.system_projection(E.expected(name, n, 50, prog)))
                 if why: bad.append(f'{name}@{n}: {why}')

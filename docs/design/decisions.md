@@ -75,6 +75,10 @@ Quoted as written, with the date and the page that recorded them (many of those 
   than they add." (owner, December 2, 2026; `docs/superpowers/plans/2026-12-02-test-framework-cleanup.md`)
 - "The framework owns the shared code" (owner, December 2, 2026;
   `docs/superpowers/specs/2026-12-02-test-framework-cleanup-design.md`)
+- Tests: "don't compromise safeguard over time saved"; "each long running test should be justified"; flaky tests: "not just
+  repeats, systematic fix", "just explicitly signal the flaky ones", "rerun for a preemption" (owner, December 22, 2026;
+  `docs/superpowers/specs/2026-12-02-test-drivers-design.md`). The code for the last one was removed on December 23, 2026: it
+  could not fire without natemu naming its vCPU threads. The owner was told; a flaky race test is to be fixed in the test itself.
 
 ### Dependencies
 

@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Stock Linux installed ext4-root and persistence checks: the guest's inputs and judge.
+"""Stock Linux installed ext4-root and persistence checks: the guest's inputs.
 
 prepare uses unchanged Debian modules/BusyBox and native e2fsprogs, without mounting the image on the host. The
-inputs feed run_io_matrix.py, run_io_coverage.py and run_fio_admission.py (their runs boot them); self-check runs the
-judge on synthetic logs. No VM is started from this script.
+inputs feed run_io_matrix.py and run_io_coverage.py. No VM is started from this script.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import testkit.results as tkr  # noqa: E402
 import argparse
 import hashlib
 import importlib.util
@@ -22,12 +20,10 @@ import struct
 import subprocess
 import sys
 import tarfile
-import time
 
-from run_virtio_rng import KVER, KERNEL_SHA, ROOT
-from io_common import PCI_PROBE, digest, patch, pci_errors, pci_self_test, write_json
+from debian_kernel import KERNEL_DEB_SHA, KERNEL_SHA, KVER
+from io_common import PCI_PROBE, ROOT, checked, digest, patch, write_json
 from testkit.cache import clone
-KERNEL_DEB_SHA = '7794643cf4560de2a7e3b069e8ca8511ad2a568d652ea285f0fe051f79bc9e99'
 DISK_BYTES = 512 << 20
 PAYLOAD_BYTES = 4 << 20
 MODULE_NAMES = ('virtio_mmio', 'virtio_blk', 'virtio-rng', 'crc32c_generic', 'crc16', 'mbcache', 'jbd2', 'ext4')
@@ -220,23 +216,6 @@ def exec_program(variant):
     return (header + segment).ljust(offset, b'\0') + code
 
 
-def checked(command, log, env=None):
-    started = time.monotonic()
-    command = [str(x) for x in command]
-    code, timed_out = None, False
-    with log.open('xb') as output:
-        try:
-            code = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, env=env, timeout=120).returncode
-        except subprocess.TimeoutExpired:
-            # subprocess.run has killed and reaped its child. Preserve the native-tool failure
-            # and convert it to the same checked failure the post-VM fsck path records below.
-            timed_out = True
-            output.write(b'\nNative tool exceeded its 120-second deadline.\n')
-    write_json(log.with_suffix('.json'), {'command': command, 'exit': code, 'timeout': timed_out,
-                                         'limit_seconds': 120, 'seconds': time.monotonic() - started})
-    if timed_out or code: raise RuntimeError(f'{command[0]} {"timed out" if timed_out else "failed"}: {log}')
-
-
 def install_busybox(root, binary):
     for name in ('bin', 'sbin', 'dev', 'proc', 'sys', 'tmp'):
         (root / name).mkdir(parents=True, exist_ok=True)
@@ -322,100 +301,12 @@ def prepare(args):
     print(json.dumps({k: manifest[k] for k in ('disk_bytes', 'source_sha256', 'persisted_sha256', 'outputs')}, indent=2))
 
 
-def judge(text, n, phase, expected_sha, rng, exec_mode=False, pci=False):
-    errors = []
-    require = tkr.Results(errors=errors).need
-    require(re.findall(r'^VIRTIO-BLOCK-BEGIN phase=(\S+) cpus=(\d+) kernel=(\S+)$', text, re.M) == [(phase, str(n), KVER)], 'wrong/missing phase, CPUs or kernel')
-    mode = 'rw' if phase == 'write' else 'ro'
-    require(re.findall(r'^VIRTIO-BLOCK-ROOT device=/dev/vda fs=ext4 mode=(\S+)$', text, re.M) == [mode], 'not booted from installed ext4 root')
-    require(re.findall(r'^VIRTIO-BLOCK-DEVICE driver=virtio_blk sectors=1048576 logical=512$', text, re.M), 'block identity/capacity missing')
-    if not pci: require(re.findall(r'^VIRTIO-BLOCK-ACPI hid=LNRO0005 uid=0 base=f0000000 end=f0000fff$', text, re.M), 'ACPI block discovery missing')
-    require(re.findall(r'^VIRTIO-BLOCK-DATA phase=(\S+) bytes=(\d+) sha256=([a-f0-9]{64})$', text, re.M) == [(phase, str(PAYLOAD_BYTES), expected_sha)], 'persisted file differs or short')
-    for marker in ('INTERRUPTS-BEGIN', 'INTERRUPTS-END', 'ROOT-READONLY', 'DMESG-BEGIN', 'DMESG-END'):
-        require(len(re.findall(r'^VIRTIO-BLOCK-' + marker + '$', text, re.M)) == 1, 'missing/duplicate ' + marker)
-    require(re.findall(r'^VIRTIO-BLOCK-PASS phase=(\S+)$', text, re.M) == [phase], 'guest did not finish')
-    interrupts = re.findall(r'^\s*\d+:\s+((?:\d+\s+){' + str(n) + r'}).*\b16-fasteoi\s+virtio\d+\s*$', text, re.M)
-    if pci: errors += pci_errors(text, 'VIRTIO-BLOCK', n, ('block',) + (('rng',) if rng else ()))
-    else: require(len(interrupts) == 1 and sum(map(int, interrupts[0].split())) > 0, 'no delivered block interrupt on GSI 16')
-    if rng:
-        hashes = re.findall(r'^VIRTIO-BLOCK-RNG bytes=1024 sha256=([a-f0-9]{64})$', text, re.M)
-        require(len(hashes) == 1 and hashes[0] != hashlib.sha256(bytes(1024)).hexdigest(), 'combined RNG check failed')
-    if exec_mode:
-        if phase == 'write':
-            found = re.findall(r'^VIRTIO-BLOCK-EXEC phase=write rounds=(\d+) waves=(\d+) cpus=(\d+) last=(\S+) rng=(\d+) block=(\d+)$', text, re.M)
-            require(len(found) == 1 and found[0][:4] == (str(EXEC_ROUNDS), str(EXEC_WAVES), str(n), 'EXEC-B-OK')
-                    and int(found[0][4]) > 0 and int(found[0][5]) > 0, 'disk-loaded code, RNG or block load check failed')
-        else:
-            require(re.findall(r'^VIRTIO-BLOCK-EXEC phase=verify cpus=(\d+) last=(\S+)$', text, re.M) == [(str(n), 'EXEC-B-OK')],
-                    'persisted program did not run as the last written one')
-    require(not re.search(r'VIRTIO-BLOCK-FAIL|' + tkr.FORBIDDEN_RE + r'|EXT4-fs error|Buffer I/O error', text), 'guest/kernel/filesystem error')
-    return errors
-
-
-def self_check():
-    for phase, mode in (('write', 'rw'), ('verify', 'ro')):
-        sha = 'a' * 64
-        text = f'VIRTIO-BLOCK-BEGIN phase={phase} cpus=2 kernel={KVER}\nVIRTIO-BLOCK-ROOT device=/dev/vda fs=ext4 mode={mode}\n'
-        text += 'VIRTIO-BLOCK-DEVICE driver=virtio_blk sectors=1048576 logical=512\nVIRTIO-BLOCK-ACPI hid=LNRO0005 uid=0 base=f0000000 end=f0000fff\n'
-        text += f'VIRTIO-BLOCK-DATA phase={phase} bytes={PAYLOAD_BYTES} sha256={sha}\n'
-        text += 'VIRTIO-BLOCK-RNG bytes=1024 sha256=' + 'b' * 64 + '\n'
-        for marker in ('INTERRUPTS-BEGIN', 'INTERRUPTS-END', 'ROOT-READONLY', 'DMESG-BEGIN', 'DMESG-END'):
-            text += 'VIRTIO-BLOCK-' + marker + '\n'
-            if marker == 'INTERRUPTS-BEGIN': text += ' 16: 20 0 IO-APIC 16-fasteoi virtio0\n'
-        text += f'VIRTIO-BLOCK-PASS phase={phase}\n'
-        assert not judge(text, 2, phase, sha, True)
-        for old, new in [('cpus=2', 'cpus=1'), ('fs=ext4', 'fs=tmpfs'), ('bytes=4194304', 'bytes=64'),
-                         (sha, 'c' * 64), ('16: 20 0', '16: 0 0'), ('ROOT-READONLY', 'missing'), ('PASS phase=', 'missing phase=')]:
-            assert judge(text.replace(old, new), 2, phase, sha, True), old
-        assert judge(text + 'EXT4-fs error synthetic\n', 2, phase, sha, True)
-        line = (f'VIRTIO-BLOCK-EXEC phase=write rounds={EXEC_ROUNDS} waves={EXEC_WAVES} cpus=2 last=EXEC-B-OK rng=3 block=2\n' if phase == 'write'
-                else 'VIRTIO-BLOCK-EXEC phase=verify cpus=2 last=EXEC-B-OK\n')
-        assert judge(text, 2, phase, sha, True, True) and not judge(text + line, 2, phase, sha, True, True)
-        bad = [('last=EXEC-B-OK', 'last=EXEC-A-OK'), ('cpus=2 last', 'cpus=1 last')]
-        if phase == 'write': bad += [('rng=3', 'rng=0'), ('block=2', 'block=0'), (f'rounds={EXEC_ROUNDS}', 'rounds=1')]
-        for old, new in bad: assert judge(text + line.replace(old, new), 2, phase, sha, True, True), old
-        assert judge(text + line + 'VIRTIO-BLOCK-FAIL exec-output-cpu1-EXEC-A-BAD\n', 2, phase, sha, True, True)
-    pci_text = ('VIRTIO-BLOCK-PCI-BEGIN\nVIRTIO-BLOCK-PCI-DEV 0000:00:00.0 0x8086 0x1237 0x060000\nVIRTIO-BLOCK-PCI-DEV 0000:00:01.0 0x1af4 0x1042 0x010000\n'
-                'VIRTIO-BLOCK-PCI-DEV 0000:00:03.0 0x1af4 0x1044 0x00ff00\n'
-                'VIRTIO-BLOCK-PCI-IRQ  27:          0          0  PCI-MSIX-0000:00:01.0   0-edge      virtio0-config\n'
-                'VIRTIO-BLOCK-PCI-IRQ  28:          0        161  PCI-MSIX-0000:00:01.0   1-edge      virtio0-req.0\n'
-                'VIRTIO-BLOCK-PCI-IRQ  30:          9          0  PCI-MSIX-0000:00:03.0   1-edge      virtio2-input\nVIRTIO-BLOCK-PCI-END\n')
-    base = text.replace(' 16: 20 0 IO-APIC 16-fasteoi virtio0\n', '').replace('VIRTIO-BLOCK-ACPI hid=LNRO0005 uid=0 base=f0000000 end=f0000fff\n', '')
-    assert not judge(base + pci_text, 2, 'verify', sha, True, pci=True)
-    for old, new in (('0x1042', '0x1041'), ('161', '0'), ('9          0  PCI', '0          0  PCI'), ('PCI-END', 'PCI-X')):
-        assert judge(base + pci_text.replace(old, new), 2, 'verify', sha, True, pci=True), old
-    assert judge(base + pci_text.replace('VIRTIO-BLOCK-PCI-END', 'VIRTIO-BLOCK-PCI-DMESG Cannot find an available gap\nVIRTIO-BLOCK-PCI-END'), 2, 'verify', sha, True, pci=True)
-    pci_self_test()
-    for script in (BOOT_INIT, ROOT_INIT, ROOT_INIT_PCI): subprocess.run(['sh', '-n'], input=script, text=True, check=True)
-    import tempfile
-    from unittest.mock import patch
-    with tempfile.TemporaryDirectory() as temporary:
-        log = Path(temporary) / 'timeout.log'
-        with patch('subprocess.run', side_effect=subprocess.TimeoutExpired(['fsck-control'], 120)):
-            try: checked(['fsck-control'], log)
-            except RuntimeError as error: assert 'timed out' in str(error)
-            else: raise AssertionError('timeout did not become a recorded checked failure')
-        outcome = json.loads(log.with_suffix('.json').read_text())
-        assert outcome['command'] == ['fsck-control'] and outcome['timeout'] and outcome['exit'] is None
-        assert outcome['limit_seconds'] == 120 and '120-second deadline' in log.read_text()
-    for variant in 'ab':
-        program = exec_program(variant)
-        assert program[:4] == b'\x7fELF' and len(program) > EXEC_PAGES * 4096 - 4096 and f'EXEC-{variant.upper()}-OK'.encode() in program
-    assert exec_program('a') != exec_program('b')
-    print('Shell syntax, 16 negative parser controls, exec judge controls and native-tool timeout retention passed; no VM launched.')
-
-
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    sub = parser.add_subparsers(dest='command', required=True)
-    prep = sub.add_parser('prepare')
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    prep = parser.add_subparsers(dest='command', required=True).add_parser('prepare')
     for name in ('rng-inputs', 'kernel-deb', 'e2fsprogs', 'out'): prep.add_argument('--' + name, type=Path, required=True)
     prep.add_argument('--transport', choices=('mmio', 'pci'), default='mmio', help='pci: an image whose init has the PCI probe')
-    sub.add_parser('self-check')
-    args = parser.parse_args()
-    if args.command == 'prepare': return prepare(args)
-    if args.command == 'self-check': return self_check()
-    parser.error('unknown command')
+    return prepare(parser.parse_args())
 
 
 if __name__ == '__main__':

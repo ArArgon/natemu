@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """X1b and X1c checks (boot-features plan, X1b, X1c; programs in tools/bench/smp/entry.py).
 
-    tests/system/run_x1.py --fexc FEXC --out DIR [--only qemu,cases]
+    tools/natemu-test run tests/system -k x1          (the case's `params.only`: qemu,cases or mixed-far)
 
 - `qemu` (the name kept from when pinned QEMU ran these programs too; natemu only now): `x1-entry@1/2/4` on natemu at
   block sizes default and 1: CPL 3 -> 0 frames on RSP0, IST1, IST3, IST5..7 and CPL 0 -> 0 frames on IST1..4 (IST
@@ -18,18 +18,22 @@
   the #UD encodings (PUSH/POP ES/CS/SS/DS, CALL/JMP ptr16:32 in 64-bit mode, LSS/LFS/LGS with a register operand, the
   0f 01 register forms no advertised feature defines, 0f 01 /5 m without F3, 0f 00 /7) and CLTS, SMSW, LMSW, SYSENTER,
   SYSEXIT with their faults and effects; CR4.UMIP (`umip-*`): SGDT, SIDT, SLDT, SMSW, STR run at CPL 0 and #GP(0) at CPL 3.
-
-Writes DIR/x1.json; exit status 1 on any failure."""
+"""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-from testkit import program_harness  # noqa: E402
-import argparse, json, pathlib, sys
+import pathlib, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
 import testkit.results as tkr  # noqa: E402
-import ref, smp, entry, programs as P, run_slice1_vm as vm  # noqa: E402
-from run_slice3_vm import driver, per_vcpu_checks, body_end, smp_description, vm_state  # noqa: E402
+import ref, smp, entry, programs as P, asmcache  # noqa: E402
+from natemu_smp import body_end, smp_description, vm_state  # noqa: E402
+from testkit.program_harness import driver  # noqa: E402
+from vcpu_checks import per_vcpu_checks  # noqa: E402
 from models import delivery_model as dm  # noqa: E402
+import types  # noqa: E402
+from dataclasses import dataclass  # noqa: E402
+from testkit import driver as drivers  # noqa: E402
+asmcache.install(ref)      # clang runs once per distinct text (tests/lib/asmcache.py)
 
 
 def model_problems(prog, memory):
@@ -632,27 +636,32 @@ def cmd_cases(a, report, items=cases):
     return failures
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--only', type=lambda s: s.split(','), default=['qemu', 'cases'])
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    a.host, a.runtime = program_harness.release_build()
-    report, failures = {}, []
-    for mode, fn in (('qemu', cmd_qemu), ('cases', cmd_cases), ('mixed-far', cmd_mixed_far)):
-        if mode in a.only:
-            report[mode] = []
-            failures += fn(a, report[mode])
-    (a.out / 'x1.json').write_text(json.dumps({'report': report, 'failures': failures}, indent=1, default=str) + '\n')
-    tkr.from_failures([c for m, v in report.items() for c in tkr.program_cases(m, v)], failures).write(a.out / 'results.json')
-    for f in failures: print('FAIL', f)
-    print({k: f'{sum(1 for r in v if not any(x["problems"] for x in r["runs"]))}/{len(v)} ok' for k, v in report.items()})
-    sys.exit(1 if failures else 0)
+# ---- the framework's driver (docs/dev/testing.md, "A test driver") ------------------------------------------------------
+MODES = {'qemu': cmd_qemu, 'cases': cmd_cases, 'mixed-far': cmd_mixed_far}
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+def check_names(mode):
+    """The checks of one mode: the names its `cmd_*` reports, through the same results mapping."""
+    if mode == 'qemu': names = [entry.program(n)['name'] for n in (1, 2, 4)] + [p['name'] for p in (entry.sreg_program(), entry.rnop_program(), entry.bnd_program())]
+    elif mode == 'cases': names = [c[0] for c in cases()]
+    else: names = [c[0] for c in mixed_far_cases()] + ['mixed-step-call-ret']
+    report = [{'name': n, 'runs': [{'max_block': limit} for limit in (None, 1)]} for n in names]
+    return tuple(r['name'] for r in tkr.from_failures(tkr.program_cases(mode, report), []).rows)
+
+
+class X1(drivers.Driver):
+    @dataclass
+    class Params:
+        only: str = 'qemu,cases'        # the modes, each one group
+
+    def groups(self, ctx, case):
+        for mode in MODES:
+            if mode in case.params.only.split(','): yield drivers.Group(mode, checks=check_names(mode))
+
+    def run(self, ctx, case, group):
+        a = types.SimpleNamespace(out=ctx.out, fexc=ctx.need('fexc'), launch=ctx.launch_file)
+        a.host, a.runtime = drivers.build('natemu')
+        report = []
+        failures = MODES[group.name](a, report)
+        for r in tkr.from_failures(tkr.program_cases(group.name, report), failures).rows:
+            ctx.check(drivers.Check(r['name'], r['outcome'], r['diffs']))

@@ -1,3 +1,4 @@
+import os
 import pathlib
 import shutil
 
@@ -21,10 +22,15 @@ collect_ignore = ['fixtures']       # fixture families are run by pytester, not 
 
 
 @pytest.fixture(autouse=True)
-def _isolated_cache(monkeypatch, tmp_path_factory):
-    """Never touch the machine's real cache and state folder (its .vm.lock) from the framework's own tests."""
-    monkeypatch.setenv('NATEMU_TEST_CACHE', str(tmp_path_factory.mktemp('cache')))
+def _isolated_cache(request, monkeypatch, tmp_path_factory):
+    """Never touch the machine's real cache and state folder (its .vm.lock) from the framework's own tests. Those marked
+    `slow` look at what the framework builds: they take it from the real cache (an empty one built natemu and QEMU from
+    source for every run of the test, three minutes)."""
+    if not request.node.get_closest_marker('slow'):
+        monkeypatch.setenv('NATEMU_TEST_CACHE', str(tmp_path_factory.mktemp('cache')))
     monkeypatch.delenv('NATEMU_RAW_ROOT', raising=False)
+    # Nor act as a part of the run that started them (suite unit/framework): its folder, its seeding, its `--set`.
+    for k in [k for k in os.environ if k.startswith('TESTKIT_')]: monkeypatch.delenv(k)
     monkeypatch.delenv('NATEMU_STATE_ROOT', raising=False)
     # Nor wait for the machine's real VMs: a private pool's exclusive window would never open while other runs boot VMs
     # (seen: test_two_runs_share_machine hung for 15 minutes in four checkouts at once).

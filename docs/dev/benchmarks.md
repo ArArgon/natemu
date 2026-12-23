@@ -46,7 +46,7 @@ cold translation cache). Bench cases `geekbench-natemu` (natemu `35e0b490`, Dece
 
 Unmodified open-source programs in a RAM-only Debian userland, timed on the host between console markers (boot excluded;
 first run of one boot with translation cache off). Bench cases `guest-build` to `guest-scimark` (4 vCPUs with
-`TESTKIT_BENCH_VCPUS=4`); Apple M4; natemu `f43a2012` (December 20, 2026). QEMU 11.1.2 on the same M4: November 14,
+`--set machine.vcpus=4`); Apple M4; natemu `f43a2012` (December 20, 2026). QEMU 11.1.2 on the same M4: November 14,
 2026 (median of 3 boots; `cray-strict` and `scimark` November 21–22, 2026, one boot). Seconds, lower is better:
 
 | Program | Workload | natemu 1v | QEMU 1v | speed-up | natemu 4v | QEMU 4v | speed-up |
@@ -208,10 +208,12 @@ cold translation cache). Bench cases `desktop-kde` and `desktop-kde-browser`; Ap
 
 ## Reproducing
 
-Run any `bench`-tier case alone on the machine with `tools/natemu-test run --tier bench -k <case>` (pass
-`TESTKIT_BENCH_VCPUS=4` for 4-vCPU `guest-*` cases). The KDE desktop cases live in the `debug` tier and run by node ID:
+Run a case alone on the machine by its node ID, `tests/bench/family.toml::<suite>/<case>` (pass `--set machine.vcpus=4`
+for 4-vCPU `guest-*` cases); the real-x86 cases need [seeding](testing.md#benchmarks). For example, a guest benchmark
+and the KDE desktop cases:
 
 ```sh
+tools/natemu-test run tests/bench/family.toml::bench-run/guest-build
 tools/natemu-test run tests/bench/family.toml::desktop/desktop-kde
 tools/natemu-test run tests/bench/family.toml::desktop/desktop-kde-browser
 ```

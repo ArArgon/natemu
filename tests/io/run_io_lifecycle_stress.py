@@ -6,22 +6,16 @@ is testing-only; normal production coordinator/resident run the requests.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import testkit.results as tkr  # noqa: E402
-import argparse
 import copy
-import fcntl
 import json
 import re
 from pathlib import Path
 import struct
-import subprocess
 import tempfile
-import time
 
-import run_virtio_lifecycle as life
-import run_io_windows as windows
-from io_common import VM_LOCK, write_json as save
-ROOT = windows.ROOT
-BASE, TEMPLATE, EXPECT, FLAGS = life.BASE, 0x800000, 0x900000, 0xa00000
+import ref, virtio_lifecycle_program
+from io_common import write_json as save
+BASE, TEMPLATE, EXPECT, FLAGS = virtio_lifecycle_program.BASE, 0x800000, 0x900000, 0xa00000
 ROUNDS = 64
 
 
@@ -29,7 +23,7 @@ def num(v): return int(v, 0) if isinstance(v, str) else v
 
 
 def fixture(case, work, corrupt_cycle=0):
-    meta = life.fixture(case, work)
+    meta = virtio_lifecycle_program.fixture(case, work)
     original = (work / 'program.txt').read_text()
     initial = bytes.fromhex(next(line.split()[2] for line in original.splitlines() if line.startswith(f'memory {BASE:#x} ')))
     asm = (work / 'program.asm').read_text().removeprefix('.intel_syntax noprefix\n')
@@ -96,13 +90,13 @@ inc rax
 mov qword ptr [{BASE + 0x13008:#x}], rax
 '''
     main = prefix + body + check
-    code = life.ref.assemble(main)
+    code = ref.assemble(main)
     flags = bytearray(4096)
     for v in (2, 3): struct.pack_into('<Q', flags, 0x7c + (v - 2) * 64, 0x5555555555555555)
     regions = {BASE: initial, TEMPLATE: initial, EXPECT: expected_reads, FLAGS: bytes(flags)}
-    lines = ['identity', f'mmio {life.MMIO:#x} {life.MMIO:#x} unassigned', f'body {life.CODE:#x} {code.hex()}']
+    lines = ['identity', f'mmio {virtio_lifecycle_program.MMIO:#x} {virtio_lifecycle_program.MMIO:#x} unassigned', f'body {virtio_lifecycle_program.CODE:#x} {code.hex()}']
     lines += [f'memory {at:#x} {b.hex()}' for at, b in regions.items()]
-    ends = [life.CODE + len(code)]
+    ends = [virtio_lifecycle_program.CODE + len(code)]
     for v in range(1, 4):
         if v == 1:
             asm = f'mov qword ptr [{FLAGS + 8:#x}], 1\ncli\nhlt\nafter_hlt:\nmov r15, 0xbad\nnop\n'
@@ -117,15 +111,15 @@ je again
 mov qword ptr [{FLAGS + 32 + (v - 2) * 8:#x}], r14
 nop
 '''
-        peer, labels = life.ref.assemble(asm, labels=True)
-        start = life.CODE + v * 0x10000
+        peer, labels = ref.assemble(asm, labels=True)
+        start = virtio_lifecycle_program.CODE + v * 0x10000
         ends.append(start + (labels['after_hlt'] if v == 1 else len(peer)))
         lines.append(f'body {start:#x} {peer.hex()}')
         (work / f'cpu-{v}.asm').write_text('.intel_syntax noprefix\n' + asm)
-    for v in range(4): lines += [f'region {life.STACK + v * 0x1000:#x} 0x1000']
+    for v in range(4): lines += [f'region {virtio_lifecycle_program.STACK + v * 0x1000:#x} 0x1000']
     for v in range(4):
-        regs = [0] * 16; regs[4] = life.STACK + v * 0x1000 + 0xff0
-        lines += ['cpu', f'rip {life.CODE + v * 0x10000:#x}', 'gpr ' + ' '.join(map(hex, regs)), 'cpl 0', 'rflags 0x2', 'if 0']
+        regs = [0] * 16; regs[4] = virtio_lifecycle_program.STACK + v * 0x1000 + 0xff0
+        lines += ['cpu', f'rip {virtio_lifecycle_program.CODE + v * 0x10000:#x}', 'gpr ' + ' '.join(map(hex, regs)), 'cpl 0', 'rflags 0x2', 'if 0']
     (work / 'program.txt').write_text('\n'.join(lines) + '\n')
     (work / 'program.asm').write_text('.intel_syntax noprefix\n' + main)
     expected = bytearray((work / 'expected-memory.bin').read_bytes())
@@ -150,7 +144,7 @@ def judge(meta, report, states, trace, memories, disk, expected_disk, expected_m
     for e, count in [('backend-held', ROUNDS), ('backend-released', ROUNDS), ('commit', ROUNDS), ('barrier-timeout', 0), ('trace-overflow', 0)]: need(events.count(e) == count, e + ' count')
     sequence = []
     for i in range(ROUNDS): sequence += ['backend-held', meta['case'] + '-deferred', 'backend-released', 'read:0:512', 'read-result:Ok(512)', f'read:{512 * (i + 1)}:512', 'read-result:Ok(512)', 'commit']
-    need(life.ordered(events, sequence), 'every generation canceled then recovered in order')
+    need(virtio_lifecycle_program.ordered(events, sequence), 'every generation canceled then recovered in order')
     regions = {int(k):bytes.fromhex(v) for k,v in meta['regions'].items()}; regions[BASE] = expected_memory
     flags = bytearray(regions[FLAGS]); struct.pack_into('<QQQQ', flags, 0, 1, 1, 1, 1)
     for v in range(4):
@@ -195,43 +189,14 @@ def self_check():
     print(f'PASS: two repeated guests assembled; {controls} failing oracle controls; no VM')
 
 
-def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--self-check',action='store_true');p.add_argument('--prepare-only',action='store_true')
-    for n in ('host','launch','runtime','fexc','out'):p.add_argument('--'+n,type=Path)
-    p.add_argument('--case',choices=('reset','disable'),default='reset');p.add_argument('--corrupt-cycle',type=int,choices=range(1,ROUNDS+1),default=0,help='negative control: corrupt one fresh completion before its guest check; the unchanged positive oracle must fail')
-    p.add_argument('--lock',type=Path,default=VM_LOCK);a=p.parse_args()
-    if a.self_check:self_check();return 0
-    if not a.out or (not a.prepare_only and any(getattr(a,n) is None for n in ('host','launch','runtime','fexc'))):p.error('out and run artifacts required')
-    a.out=a.out.resolve();a.out.mkdir(parents=True,exist_ok=True);meta=fixture(a.case,a.out,a.corrupt_cycle)
-    manifest={'purpose':'64 real reset/disable generations under N4 active/sleeping peer load; not unloaded performance','limits':{'VMs':0 if a.prepare_only else 1,'seconds':120},'sources':{str(f):windows.digest(f) for f in (Path(__file__),Path(life.__file__),Path(windows.__file__),ROOT/'crates/host/src/virtio/testing.rs',ROOT/'crates/driver/src/drivers/program.rs')},'artifacts':{}}
-    for n in ('host','runtime','fexc'):
-        if getattr(a,n):v=getattr(a,n).resolve(strict=True);setattr(a,n,v);manifest['artifacts'][n]={'path':str(v),'sha256':windows.digest(v)}
-    save(a.out/'manifest.json',manifest)
-    if a.prepare_only:return 0
-    cmd=['/usr/bin/time','-lp',str(a.host),'--config',str(a.launch),str(a.runtime),'run-program',str(a.fexc),str(a.out/'program.txt'),str(a.out),'--code-shape','--io-disk',str(a.out/'disk.raw'),'--io-script',meta['mode']]
-    save(a.out/'command.json',cmd);start=time.monotonic();timeout=False
-    with a.lock.open('a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        with (a.out/'stdout.log').open('wb') as out,(a.out/'stderr.log').open('wb') as err:
-            child=subprocess.Popen(cmd,stdout=out,stderr=err,stdin=subprocess.DEVNULL,start_new_session=True)
-            try:child.wait(timeout=120)
-            except subprocess.TimeoutExpired:timeout=True;windows.stop_group(child)
-            except BaseException:windows.stop_group(child);raise
-    errors=[];stderr=(a.out/'stderr.log').read_text(errors='replace')
-    if timeout or child.returncode:errors.append('process status/timeout')
+def judge_run(meta,work,returncode,timeout,stderr,stdout):
+    errors=[]
+    if timeout or returncode:errors.append('process status/timeout')
     if 'teardown: vcpus 4 joined 4 destroyed 4 vm_destroy 0 children none' not in stderr.splitlines():errors.append('clean teardown')
     try:
-        report=json.loads((a.out/'stdout.log').read_text());states,trace,memory,_counts=life.final_records(stderr)
-        errors+=judge(meta,report,states,trace,memory,(a.out/'disk.raw').read_bytes(),(a.out/'expected-disk.raw').read_bytes(),(a.out/'expected-memory.bin').read_bytes())
+        report=json.loads(stdout);states,trace,memory,_counts=virtio_lifecycle_program.final_records(stderr)
+        errors+=judge(meta,report,states,trace,memory,(work/'disk.raw').read_bytes(),(work/'expected-disk.raw').read_bytes(),(work/'expected-memory.bin').read_bytes())
     except (ValueError,KeyError,TypeError,IndexError) as e:errors.append('invalid report: '+str(e))
     timing={k:float(v) for k,v in re.findall(r'^(real|user|sys)\s+([0-9.]+)$',stderr,re.M)}
     if set(timing) != {'real','user','sys'}:errors.append('complete host timing')
-    result={'pass':not errors,'errors':errors,'seconds':time.monotonic()-start,'host_time':timing,'timeout':timeout,'returncode':child.returncode,'rounds':ROUNDS};save(a.out/'result.json',result)
-    # a negative control (--corrupt-cycle) writes no results.json: its failing rows would fail the case the judge passes
-    if not a.corrupt_cycle: tkr.from_errors(errors).write(a.out/'results.json')
-    print(json.dumps(result));return int(bool(errors))
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    raise SystemExit(main())
+    return errors

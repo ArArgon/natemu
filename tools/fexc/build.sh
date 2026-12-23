@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the native macOS FEXCore compiler subset (static library, fexc CLI, smoke check).
+# Build the native macOS FEXCore compiler subset (static library, fexc CLI, link check).
 #   build.sh BUILD_DIR
 # Source: the FEX submodule third_party/FEX, pinned to a commit of the fork https://github.com/ArArgon/natemu-fex (branch
 # `natemu`: upstream 48d71752 plus the patch series, one commit per patch) plus the externals the build uses (fmt, xxhash,
@@ -14,7 +14,7 @@ root=$(CDPATH= cd -- "$here/../.." && pwd)
 fex=$root/third_party/FEX
 pin=3a371bb8bacc9804b320e3d1c3e5e95283455710   # == third_party/FEX gitlink: AVX2 deferred avx_high + AVXHIGHMAP + fused vpmovmskb + Variant C pinned avx_high
 # FEXC_PIN and FEXC_TOOLS (testkit's fexc_at): another revision's compiler, from its FEX pin and a copy of its tools/fexc;
-# the pin is then not this checkout's gitlink, and that copy's smoke check (which reads the checkout around it) is not run.
+# the pin is then not this checkout's gitlink.
 other=${FEXC_PIN:+1}
 pin=${FEXC_PIN:-$pin}
 tools=$here
@@ -25,8 +25,9 @@ externals="fmt xxhash unordered_dense"
 # So is a third_party/FEX that is a linked git worktree of the main checkout's submodule (its git dir is not the
 # submodule's common one): `git submodule update` there would rewrite the shared module's core.worktree to this checkout
 # and break the main checkout's FEX. The externals then come from the submodule's own module stores (below).
+# (In an empty third_party/FEX, a submodule not fetched yet, git would answer for the checkout around it: not linked.)
 linked=
-[ -L "$root/third_party/FEX" ] || [ "$(cd "$fex" 2>/dev/null && git rev-parse --absolute-git-dir 2>/dev/null)" = "$(cd "$fex" 2>/dev/null && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)" ] || linked=1
+[ -L "$root/third_party/FEX" ] || [ ! -e "$fex/.git" ] || [ "$(cd "$fex" 2>/dev/null && git rev-parse --absolute-git-dir 2>/dev/null)" = "$(cd "$fex" 2>/dev/null && cd "$(git rev-parse --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)" ] || linked=1
 if [ ! -L "$root/third_party/FEX" ] && [ -z "$linked" ]; then
   need_fex_update=
   if [ ! -e "$fex/.git" ]; then
@@ -122,14 +123,8 @@ fi
 jobs=${FEXC_JOBS:-4}
 "$cmake_bin" --build "$build/obj" --parallel "$jobs"
 
-if [ -n "$other" ]; then
-  smoke_hash=other
-else
-  smoke_hash=$(shasum -a 256 "$here/smoke.py" | awk '{print $1}')
-fi
-verify_sig=$(shasum -a 256 "$build/obj/fexc" "$build/obj/fexc_linktest" | awk '{print $1}' | tr '\n' ':')$smoke_hash
+verify_sig=$(shasum -a 256 "$build/obj/fexc" "$build/obj/fexc_linktest" | awk '{print $1}' | tr '\n' ':')
 if [ "$(cat "$build/.verified" 2>/dev/null || true)" != "$verify_sig" ]; then
   "$build/obj/fexc_linktest" --init
-  [ -n "$other" ] || python3 "$here/smoke.py" "$build/obj/fexc" "$build/smoke"
   printf '%s\n' "$verify_sig" > "$build/.verified"
 fi

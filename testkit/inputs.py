@@ -1,9 +1,10 @@
-"""The input root: one cache entry laid out as the old runners expect, which holds exactly the inputs the old runners (tools/run_*.py)
-read, each built on this machine from a recipe in the repo or a pinned download (spec R14), never copied. Run an old
-runner against it with NATEMU_RAW_ROOT=<root()> and NATEMU_STATE_ROOT=<a writable folder>: the entry is read-only and
-the runners' locks and caches go to the state root (tools/raw_root.py). Answers (expected.json) are not inputs: they
+"""The input root: one cache entry which holds exactly the inputs the tests
+read, each built on this machine from a recipe in the repo or a pinned download (spec R14), never copied. A driver
+finds it through NATEMU_RAW_ROOT=<root()> and a writable folder through NATEMU_STATE_ROOT: the entry is read-only and
+the tests' locks and caches go to the state root (tools/raw_root.py). Answers (expected.json) are not inputs: they
 come from the locks."""
 import hashlib
+import importlib
 import inspect
 import json
 import os
@@ -29,7 +30,7 @@ NETWORK_ROOTFS = 'io-network-tools-20261108-01/rootfs'
 I7_PROGRAMS = 'i7-corpus-20261103-01/programs.json'
 S2D_PROGRAMS = 's2d/corpus/programs.json'
 I2_FLOW_PROGRAMS = 'i2-corpus/flow/programs.json'          # gen_i2.py --flow: loopfaults-i2's mid-string faults
-FIO_PREP = 'io-benchmark-prep-20261108-01'                  # run_io_matrix.py / run_fio_admission.py --fio-prep
+FIO_PREP = 'io-benchmark-prep-20261108-01'                  # run_io_matrix.py prepare --fio-prep
 STRESS = 'io-safety-stress-20261108-01'                     # bin/stress-ng, source.tar.xz, provenance.json
 MATRIX = 'io-matrix-inputs-20261118-01'                     # run_io_matrix.py prepare's folder (the serial-stress and soak campaigns)
 PLATFORM = 'devices-platform/platform'                      # tests/devices/run_platform.py prepare's folder (its run --inputs)
@@ -66,10 +67,10 @@ def _kernel_symbols_recipe(out: pathlib.Path, inputs: list) -> None:
 
 def kernel_symbols() -> pathlib.Path:
     """The text symbols of the kernel the benchmarks and io5 boot (debian-kernel's bzImage; Debian's System.map is a stub),
-    read from its kallsyms by tests/bench/sample_symbols.py: `ADDRESS NAME` lines. Its zstd payload needs Python 3.14 or
+    read from its kallsyms by tests/lib/sample_symbols.py: `ADDRESS NAME` lines. Its zstd payload needs Python 3.14 or
     Homebrew's zstd (README); a BuildFailure that says so when neither is there."""
     return resources.derived('kernel-symbols', _kernel_symbols_recipe,
-                             [resources.fetch('debian-kernel'), paths.repo_root() / 'tests' / 'bench' / 'sample_symbols.py']) / 'kallsyms.txt'
+                             [resources.fetch('debian-kernel'), paths.repo_root() / 'tests' / 'lib' / 'sample_symbols.py']) / 'kallsyms.txt'
 
 
 def _runner(script, *args) -> None:
@@ -95,7 +96,7 @@ def rng_inputs() -> pathlib.Path:
     """tests/io/run_virtio_rng.py prepare's folder: the netboot kernel, stock modules from the netboot initrd, Debian's BusyBox."""
     t, io, lib = _tools(), _io(), _lib()
     srcs = [str(resources.fetch(n)) for n in ('debian-netboot-linux', 'debian-netboot-initrd', 'busybox-static-deb')]
-    return resources.derived('io-rng-inputs', _rng_recipe, srcs + [io / 'run_virtio_rng.py', lib / 'io_common.py', t / 'play/mkcpio.py']) / 'rng'
+    return resources.derived('io-rng-inputs', _rng_recipe, srcs + [io / 'run_virtio_rng.py', lib / 'debian_kernel.py', lib / 'io_common.py', t / 'play/mkcpio.py']) / 'rng'
 
 
 def _platform_recipe(out: pathlib.Path, inputs: list) -> None:
@@ -110,7 +111,7 @@ def platform_inputs() -> pathlib.Path:
     t, lib = _tools(), _lib()
     srcs = [str(resources.fetch(n)) for n in ('debian-netboot-linux', 'debian-kernel-deb', 'busybox-static-deb')]
     return resources.derived('devices-platform-inputs', _platform_recipe,
-                             srcs + [paths.repo_root() / 'tests' / 'devices' / 'run_platform.py', lib / 'io_common.py',
+                             srcs + [paths.repo_root() / 'tests' / 'devices' / 'run_platform.py', lib / 'netboot_guest.py', lib / 'io_common.py',
                                      t / 'raw_root.py', t / 'play/mkcpio.py']) / 'platform'
 
 
@@ -126,7 +127,7 @@ def console_inputs() -> pathlib.Path:
     t, lib, dev = _tools(), _lib(), paths.repo_root() / 'tests' / 'devices'
     srcs = [str(resources.fetch(n)) for n in ('debian-netboot-linux', 'debian-kernel-deb', 'busybox-static-deb')]
     return resources.derived('devices-console-inputs', _console_recipe,
-                             srcs + [dev / 'run_console.py', dev / 'run_platform.py', lib / 'io_common.py',
+                             srcs + [dev / 'run_console.py', lib / 'netboot_guest.py', lib / 'io_common.py',
                                      t / 'raw_root.py', t / 'play/mkcpio.py']) / 'console'
 
 
@@ -142,7 +143,7 @@ def control_inputs() -> pathlib.Path:
     t, lib, dev = _tools(), _lib(), paths.repo_root() / 'tests' / 'devices'
     srcs = [str(resources.fetch(n)) for n in ('debian-netboot-linux', 'debian-kernel-deb', 'busybox-static-deb')]
     return resources.derived('devices-control-inputs', _control_recipe,
-                             srcs + [dev / 'run_control.py', dev / 'run_platform.py', lib / 'io_common.py',
+                             srcs + [dev / 'run_control.py', lib / 'netboot_guest.py', lib / 'io_common.py',
                                      t / 'raw_root.py', t / 'play/mkcpio.py']) / 'control'
 
 
@@ -190,7 +191,7 @@ def display_inputs() -> pathlib.Path:
     t, lib, dev = _tools(), _lib(), paths.repo_root() / 'tests' / 'devices'
     srcs = [str(kms_pattern())] + [str(resources.fetch(n)) for n in ('debian-netboot-linux', 'debian-kernel-deb', 'busybox-static-deb')]
     return resources.derived('devices-display-inputs', _display_recipe,
-                             srcs + [dev / 'run_display.py', dev / 'run_control.py', dev / 'run_platform.py',
+                             srcs + [dev / 'run_display.py', lib / 'netboot_guest.py',
                                      lib / 'io_common.py', t / 'raw_root.py', t / 'play/mkcpio.py']) / 'display'
 
 
@@ -206,7 +207,7 @@ def audio_inputs() -> pathlib.Path:
     t, lib, dev = _tools(), _lib(), paths.repo_root() / 'tests' / 'devices'
     srcs = [str(static_program('pcm_tone'))] + [str(resources.fetch(n)) for n in ('debian-netboot-linux', 'debian-kernel-deb', 'busybox-static-deb')]
     return resources.derived('devices-audio-inputs', _audio_recipe,
-                             srcs + [dev / 'run_audio.py', dev / 'run_control.py', dev / 'run_platform.py',
+                             srcs + [dev / 'run_audio.py', lib / 'netboot_guest.py',
                                      lib / 'io_common.py', t / 'raw_root.py', t / 'play/mkcpio.py']) / 'audio'
 
 
@@ -232,7 +233,7 @@ def block_inputs() -> pathlib.Path:
     host = [prefix / 'sbin' / n for n in ('mke2fs', 'e2fsck', 'debugfs')] + ([conf] if conf.exists() else [])
     srcs = [str(rng_inputs()), str(resources.fetch('debian-kernel-deb')), str(prefix), version, _clang()]
     return resources.derived('io-block-inputs', _block_recipe,
-                             srcs + host + [io / 'run_virtio_block.py', io / 'run_virtio_rng.py', lib / 'io_common.py',
+                             srcs + host + [io / 'run_virtio_block.py', lib / 'debian_kernel.py', lib / 'io_common.py',
                                             t / 'play/mkcpio.py', t / 'reference/ref.py']) / 'inputs-01'
 
 
@@ -247,7 +248,7 @@ def _network_recipe(out: pathlib.Path, inputs: list) -> None:
 
 
 def network_rootfs() -> pathlib.Path:
-    """The iperf3/curl/openssl tree tests/io/run_net_linux.py copies into its guest: tools/io/network-rootfs, pinned Debian
+    """The iperf3/curl/openssl/CA certificates tree tests/io/run_net_linux.py copies into its guest: tools/io/network-rootfs, pinned Debian
     packages unpacked in an amd64 Debian container (the bench image's builder)."""
     recipe = _tools() / 'io' / 'network-rootfs'
     return resources.derived('io-network-rootfs', _network_recipe, [recipe, artifacts.build_env()]) / 'rootfs'
@@ -403,8 +404,8 @@ def matrix_inputs() -> pathlib.Path:
     t, io, lib = _tools(), _io(), _lib()
     srcs = [str(fio_prep()), str(block_inputs()), inspect.getsource(writable_clone)]
     return resources.derived('io-matrix-inputs', _matrix_recipe,
-                             srcs + [io / 'run_io_matrix.py', io / 'run_fio_admission.py', io / 'run_fio_baselines.py',
-                                     io / 'run_virtio_block.py', io / 'run_virtio_rng.py', lib / 'io_common.py']) / 'inputs'
+                             srcs + [io / 'run_io_matrix.py', io / 'fio_inputs.py', io / 'watched_launch.py', lib / 'debian_kernel.py',
+                                     lib / 'io_common.py']) / 'inputs'
 
 
 def _io5_recipe(out: pathlib.Path, inputs: list) -> None:
@@ -423,7 +424,7 @@ def io5_inputs() -> pathlib.Path:
     prefix, version = e2fsprogs()
     srcs = [str(resources.fetch('debian-cloud-nocloud')), str(resources.fetch('cpython-src')), str(prefix), version]   # paths: keyed by their pins
     return resources.derived('io5-inputs', _io5_recipe,
-                             srcs + [io / 'run_io5.py', lib / 'io_common.py', io / 'run_net_linux.py', t / 'raw_root.py']) / 'inputs'
+                             srcs + [io / 'run_io5.py', lib / 'debian_kernel.py', lib / 'io_common.py', paths.repo_root() / 'testkit' / 'cloud_image.py', t / 'raw_root.py']) / 'inputs'
 
 
 def _paper_recipe(out: pathlib.Path, inputs: list) -> None:
@@ -732,3 +733,25 @@ def root() -> pathlib.Path:
             else: os.link(src, dest)
 
     return cache.get_or_build('input-root', k, build)
+
+
+# The inputs a case can name in `uses` (testkit.uses).
+RESOLVERS = {'corpus-slice1': lambda: corpus('gen_slice1.py').parent, 'corpus-i7': lambda: corpus('gen_i7.py').parent,
+             'corpus-i2-flow': lambda: corpus('gen_i2.py', '--flow').parent,
+             'input-root': lambda: root(), 'io5-inputs': lambda: io5_inputs(), 'paper-inputs': lambda: paper_inputs(),
+             'geekbench-inputs': lambda: geekbench_inputs(), 'display-inputs': lambda: display_inputs(),
+             'control-inputs': lambda: control_inputs(),
+             'kernel-symbols': lambda: kernel_symbols(), 'glmark2-inputs': lambda: glmark2_inputs(),
+             'web-tooling-inputs': lambda: web_tooling_inputs(), 'speedometer-inputs': lambda: speedometer_inputs(),
+             'desktop-inputs': lambda: desktop_inputs(), 'platform-inputs': lambda: platform_inputs(),
+             'console-inputs': lambda: console_inputs(), 'audio-inputs': lambda: audio_inputs(),
+             **{n: (lambda n=n: _boot_built(n)) for n in (
+                 'kvm-unit-tests', 'ovmf', 'ovmf-24mhz', 'debian-cloud', 'debian-netinst', 'fedora-server', 'qemu-arm64', 'debian-cloud-arm64')}}
+
+
+def _boot_built(name: str) -> pathlib.Path:
+    """An input tests/boot builds in the builder container (tests/boot/built_inputs.py BUILDERS), for a driver's `uses`."""
+    paths.use_test_scripts()
+    folder = str(paths.repo_root() / 'tests' / 'boot')
+    if folder not in sys.path: sys.path.insert(1, folder)
+    return importlib.import_module('built_inputs').BUILDERS[name]()

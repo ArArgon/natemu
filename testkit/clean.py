@@ -58,7 +58,7 @@ def finished_runs(worktree: pathlib.Path, busy: bool) -> list[pathlib.Path]:
         except (OSError, ValueError):
             if busy: continue
             meta = None
-        if meta and not (r / 'result.json').exists() and runs._alive(meta.get('pid', 0)): continue
+        if meta and not (r / 'result.json').exists() and runs._running(meta.get('pid', 0), meta.get('started', 0)): continue
         out.append(r)
     return out
 
@@ -95,7 +95,7 @@ def _forget_dead_registry() -> None:
     for f in runs._registry().glob('*.json'):
         try: rec = json.loads(f.read_text())
         except ValueError: continue                     # being written: leave it
-        if not runs._alive(rec['pid']) and not pathlib.Path(rec['dir']).exists(): f.unlink(missing_ok=True)
+        if not runs._running(rec['pid'], f.stat().st_mtime) and not pathlib.Path(rec['dir']).exists(): f.unlink(missing_ok=True)
 
 
 def clean(dry: bool = False, purge: bool = False, all_worktrees: bool = False) -> int:

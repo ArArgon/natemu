@@ -6,7 +6,6 @@ Each control corrupts one thing in memory, re-checksums the touched table, and r
 import os
 import pathlib
 import struct
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,7 +20,7 @@ from models import acpi_model as am  # noqa: E402
 def dump_n2():
     if os.environ.get('L2_DUMP'):
         return pathlib.Path(os.environ['L2_DUMP']).read_bytes()
-    from testkit import artifacts, cache, launchfile, resources
+    from testkit import artifacts, cache, launchfile, program_harness, resources
     try:
         with cache.peek():
             n, fexc, kernel = artifacts.natemu(), artifacts.fexc(), resources.fetch('debian-netboot-linux')
@@ -31,8 +30,7 @@ def dump_n2():
         p = pathlib.Path(d) / 'n2.dump'
         launch = launchfile.write({'machine': {'ram': '128M', 'vcpus': 2}, 'boot': {'kernel': {'image': str(kernel)}},
                                    'engine': {'fexc': str(fexc), 'runtime': str(n.runtime)}}, pathlib.Path(d) / 'launch.toml')
-        subprocess.run([n.host, '--config', launch, 'unused', 'boot-linux', '--load-only', '--dump', p],
-                       check=True, capture_output=True, timeout=300)
+        program_harness.boot_linux(n.host, 'unused', launch, ['--load-only', '--dump', p], 300).check_returncode()
         return p.read_bytes()
 
 

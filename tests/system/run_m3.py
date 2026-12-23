@@ -2,8 +2,8 @@
 """M3 checks: guest accesses to device pages (guest-physical pages that are not RAM) complete exactly once, with x86
 semantics, through the host's device registry (boot-features plan, M3).
 
-    tests/system/run_m3.py --fexc FEXC --out DIR [--programs 60] [--seed S] [--kicks 1000]
-        [--iterations 20000] [--cpus 1 2 3 4] [--xmc-iterations N] [--xmc-peer N] [--only corpus,faults,refusals,unassigned,strings,kicks,contain,xmc,boundary]
+    tools/natemu-test run tests/system -k m3       (driver `run_m3:M3`; parameters only, programs, seed, parallel, kicks,
+        iterations, cpus, xmc_iterations, xmc_peer)
 
 Every description maps linear page 0x200000 to guest-physical 0xfeb00000 (`mmio` item), where the driver registers its
 test device (`crates/driver/src/drivers/test_devices.rs` TestDevice: a counter register at 0xf00 whose every read counts, a sequence
@@ -45,18 +45,21 @@ every access counted and logged). Needs fexc series23-m3 (completion records on 
 - `contain`: a device reply with an unknown status (`--tamper mmio`) halts `bad_reply` with nothing committed (RIP and RAX
   at the instruction).
 - `xmc`: cross-modifying code at a device access (see `xmc`): old or new instruction, never a stop, exactly one access per
-  round.
-
-Writes DIR/m3.json; exit status 1 on any failure."""
+  round; a combination in which vCPU 0 never met the rewrite, in `TRIES` runs, fails.
+- `boundary`: an interrupt pending with IF = 0 that a POPF or STI written by a peer makes eligible (see `boundary`): delivered
+  at the model's boundary; a combination that delivers none in `TRIES` runs fails.
+"""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 from testkit import launch, program_harness  # noqa: E402
-import argparse, concurrent.futures as cf, json, os, pathlib, random, subprocess, sys, types
+import concurrent.futures as cf, contextlib, dataclasses, functools, io, json, pathlib, random, sys, types
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools' / 'reference')); sys.path.insert(0, str(ROOT / 'tools' / 'models'))
 import testkit.results as tkr  # noqa: E402
-import ref, run_slice1_vm as vm  # noqa: E402
-from run_slice3_vm import kick_checks  # noqa: E402
+from testkit.driver import Check, Driver, Group, build  # noqa: E402
+from dataclasses import dataclass, field  # noqa: E402
+import ref, program_judge  # noqa: E402
+from vcpu_checks import kick_checks  # noqa: E402
 
 CODE, DEV, GPA, PREV, NEXT = 0x100000, 0x200000, 0xfeb0_0000, 0x1ff000, 0x201000
 M64 = 2**64 - 1
@@ -72,11 +75,15 @@ BASE, INDEX, FS_PTR, GS_PTR = 3, 6, 12, 13          # rbx = DEV, rsi = small ind
 DATA_REGS = [0, 1, 2, 5, 7, 8, 9, 10, 11, 14, 15]   # never an address register or rsp
 
 
+DRY = 'dry'                                          # as `launch`: no VM (`M3.groups` wants the names)
+
+
 def driver(host, runtime, fexc, text, work, extra=(), sets=(), launch=None):
+    if launch == DRY: return 0, None, 'dry'
     work.mkdir(parents=True, exist_ok=True)
     (work / 'program.txt').write_text(text)
     run = program_harness.execute(program_harness.command(host, runtime, fexc, work / 'program.txt', work, launch, sets,
-                                                          [*vm.CODE_SHAPE, *extra]), 600)
+                                                          [*program_harness.CODE_SHAPE, *extra]), 600)
     return run.returncode, run.report, run.stderr[-4000:]
 
 
@@ -85,15 +92,6 @@ def _parse_kv_json(err, prefix):
         if line.startswith(prefix):
             return json.loads(line[len(prefix):])
     return None
-
-
-def _hooks(a):
-    if not hasattr(a, 'hooks_host'):
-        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-        from run_k1 import hooks_build
-        ns = types.SimpleNamespace(hooks_host=None, hooks_runtime=None)
-        a.hooks_host, a.hooks_runtime = hooks_build(ns)
-    return a.hooks_host, a.hooks_runtime
 
 
 def mmio_lines(data=None):
@@ -161,6 +159,7 @@ class Gen:
             self.add(text, {'op': 'mov', 'width': 8 * w})
 
 
+@functools.cache
 def corpus_programs(n, seed):
     rng, out = random.Random(seed), []
     for i in range(n):
@@ -192,11 +191,11 @@ def corpus_programs(n, seed):
 
 def corpus(a, host, runtime, report):
     import mmio_model
-    progs = corpus_programs(a.programs, a.seed)
+    progs = getattr(a, 'corpus', None) or corpus_programs(a.programs, a.seed)
     failures = []
     def one(job):
         p, block, cpl = job
-        text = vm.description(dict(p, memory=[]) | ({'cpl': cpl})) + mmio_lines(bytes.fromhex(p['memory'][0]['data']))
+        text = program_judge.description(dict(p, memory=[]) | ({'cpl': cpl})) + mmio_lines(bytes.fromhex(p['memory'][0]['data']))
         rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'corpus' / f"{p['name']}-{block}-{cpl}", [block] if block else [], launch=a.launch)
         if out is None: return [f'driver {rc}: {err}']
         diffs = [] if out['stop'] == 'reached' else [f"stopped {out['stop']} {out['reason']}"]
@@ -805,7 +804,7 @@ def flush_return(a, host, runtime, report):
             )
 
     # S3b 2-vCPU Case B: deferred TestDevice MMIO polling with Header invariant, and barrier release.
-    hooks_host, hooks_runtime = _hooks(a)
+    hooks_host, hooks_runtime = a.hooks_host, a.hooks_runtime
     d_sig, d_go, d_cmd, d_code = 0x3d1000, 0x3d1008, 0x3d1010, 0x120000
     dc0 = ref.assemble(
         f'1: pause\ncmp qword ptr [{d_cmd:#x}], 1\njne 1b\n'
@@ -1243,7 +1242,7 @@ def flush_return(a, host, runtime, report):
 
 def held_exit_race(a, report):
     """3-vCPU held-exit + split-owner indirect race (SPLIT_BEFORE_ASK -> away exit -> leader barrier -> release)."""
-    hooks_host, hooks_runtime = _hooks(a)
+    hooks_host, hooks_runtime = a.hooks_host, a.hooks_runtime
     chain, jumps = 0x180000, b'\x74\x00' * 81_920 + bytes.fromhex('49ffc7c3')
     sig1, go0, go1, go2, done1, target_page = 0x3d1000, 0x3d1008, 0x3d1010, 0x3d1018, 0x3d1020, 0x240000
     c0 = ref.assemble(f'1: pause\ncmp qword ptr [{go0:#x}], 1\njne 1b\nmov rax, 0x1122334455667788\nlock xadd qword ptr [{target_page + 0xffc:#x}], rax\n')
@@ -1276,7 +1275,7 @@ def held_exit_race(a, report):
 
 def midblock_shadow(a, report):
     """Deterministic 3-vCPU mid-block shadow-drop schedule (peer_flush services SHADOWS inside while !b.over(e))."""
-    hooks_host, hooks_runtime = _hooks(a)
+    hooks_host, hooks_runtime = a.hooks_host, a.hooks_runtime
     chain, jumps = 0x180000, b'\x74\x00' * 81_920 + bytes.fromhex('49ffc7c3')
     sig1, go0, go2, done = 0x3d1000, 0x3d1008, 0x3d1010, 0x3d1018
     c0 = ref.assemble(f'1: pause\ncmp qword ptr [{go0:#x}], 1\njne 1b\nmov rax, 0x1122334455667788\nlock xadd qword ptr [0x240ffc], rax\n')
@@ -1306,40 +1305,70 @@ def midblock_shadow(a, report):
     return failures
 
 
+TRIES = 5                  # xmc, boundary: runs of one combination before "vCPU 0 never met the rewrite" is a failure
+# Loop rounds, times --xmc-iterations, of a vCPU 0 that makes no device access: it must still run when vCPU 1 has started.
+LONG = 100
+
+
+def until_met(tag, run):
+    """A race with a peer's rewrites: `run(k)` -> (problems, met, what was seen) again until vCPU 0 met the rewrite, at most
+    TRIES times; a problem ends it at once. Never meeting it is a problem: such runs check nothing."""
+    for k in range(TRIES):
+        problems, met, seen = run(k)
+        print(f"{tag} try {k + 1}: {'FAIL' if problems else 'met' if met else 'not met'} {seen}", flush=True)
+        if problems or met: return problems
+    return [f'vCPU 0 never met the rewrite in {TRIES} runs (the last: {seen})']
+
+
 def xmc(a, host, runtime, report):
     """Cross-modifying code at a device access (the independent review's repro): vCPU 0 loops `mov eax, [rbx + 0x10]` on the
     device page while vCPU 1 rewrites it (the same byte; load <-> store; another register; INT3 <-> the load, as Linux's
     text_poke_bp does), with no synchronisation. x86 runs the old or the new instruction: vCPU 0 must reach its end, or
     (INT3) take #BP (a trap: RIP after the INT3), never stop otherwise; every iteration makes exactly one device access (accesses =
-    iterations done). Also INT3 over a plain RAM load (a step that meets a system instruction)."""
+    iterations done). Also INT3 over a plain RAM load (a step that meets a system instruction).
+    A run in which vCPU 0 never met the rewrite shows nothing, so each combination runs until it did (`until_met`): its page
+    was invalidated, and for `toggle` the device saw loads and stores, for `reg` RDX holds the device's value, for INT3 it
+    took #BP."""
     asm, failures, runs = ref.assemble, [], []
     c0 = asm('1: mov eax, dword ptr [rbx + 0x10]\ndec rcx\njnz 1b')
     peer = {'same': 'mov byte ptr [0x100000], 0x8b', 'toggle': 'mov byte ptr [0x100000], 0x89\nmov byte ptr [0x100000], 0x8b',
             'reg': 'mov byte ptr [0x100001], 0x53\nmov byte ptr [0x100001], 0x43',
             'int3': 'mov byte ptr [0x100000], 0xcc\nmov byte ptr [0x100000], 0x8b'}
+    value = 0x11223344                                    # the device's dword at 0x10, which `reg`'s new instruction loads into EDX
     for mode, ram in [(m, False) for m in peer] + [('int3', True)]:
         c1 = asm(f'1: {peer[mode]}\ndec rcx\njnz 1b')
+        rounds = a.xmc_iterations * (LONG if ram else 1)
         for block in (None, 1):
-            text = f'body {CODE:#x} {c0.hex()}\nbody 0x101000 {c1.hex()}\nmemory 0x100800 00\n{mmio_lines(bytes(16))}'
-            text += ('region 0x300000 0x1000\n' if ram else '') + f'cpu\nrip {CODE:#x}\nrflags 0\n{regs(rcx=a.xmc_iterations, rbx=0x300000 if ram else DEV)}\n'
+            text = f'body {CODE:#x} {c0.hex()}\nbody 0x101000 {c1.hex()}\nmemory 0x100800 00\n{mmio_lines(bytes(16) + value.to_bytes(4, "little"))}'
+            text += ('region 0x300000 0x1000\n' if ram else '') + f'cpu\nrip {CODE:#x}\nrflags 0\n{regs(rcx=rounds, rbx=0x300000 if ram else DEV)}\n'
             text += f'cpu\nrip 0x101000\nrflags 0\n{regs(rcx=a.xmc_peer)}\n'
-            rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'xmc' / f'{mode}-{ram}-{block}', [block] if block else [], launch=a.launch)
-            problems = []
-            if out is None: problems.append(f'driver {rc}: {err}')
-            else:
+            def run(k):
+                rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'xmc' / f'{mode}-{ram}-{block}-{k}', [block] if block else [], launch=a.launch)
+                if out is None: return [f'driver {rc}: {err}'], False, None
+                problems = []
                 c, peer_out = out['cpus']
                 left = int(c['gpr'][1], 0)
                 bp = c['stop'] == 'guest_fault' and [int(x, 0) for x in c['fault']] == [3, 0, 0, CODE + 1]   # a trap: RIP after it
                 if not (c['stop'] == 'reached' and left == 0) and not (mode == 'int3' and bp):
                     problems.append(f"vCPU 0 stop {c['stop']} {c['reason']} fault {c['fault']} rip {c['rip']} rcx {left}")
                 if peer_out['stop'] != 'reached': problems.append(f"vCPU 1 stop {peer_out['stop']} {peer_out['reason']}")
-                done = a.xmc_iterations - left
+                done = rounds - left
+                seen = {'mode': mode, 'ram': ram, 'block': block, 'stop': c['stop'], 'iterations': done, 'steps': c['stats']['steps'],
+                        'invalidations': c['stats']['invalidations']}
+                met = seen['invalidations'] >= 1
                 if not ram:
                     d = out['devices'][0]
-                    if d['reads'][0] + d['writes'][0] != done or c['mmio']['completed'] != done:
-                        problems.append(f"device accesses {d['reads'][0]}+{d['writes'][0]}, completed {c['mmio']['completed']} != iterations {done}")
-                runs.append({'mode': mode, 'ram': ram, 'block': block, 'stop': c['stop'], 'iterations': done, 'steps': c['stats']['steps'],
-                             'invalidations': c['stats']['invalidations']})
+                    reads, writes = d['reads'][0], d['writes'][0]
+                    seen.update(reads=reads, writes=writes)
+                    if reads + writes != done or c['mmio']['completed'] != done:
+                        problems.append(f"device accesses {reads}+{writes}, completed {c['mmio']['completed']} != iterations {done}")
+                    if mode == 'toggle': met = met and reads >= 1 and writes >= 1
+                    elif writes: problems.append(f'{writes} device writes, but neither instruction stores')
+                if mode == 'reg': met = met and int(c['gpr'][2], 0) == value
+                if mode == 'int3': met = met and bp
+                runs.append(seen)
+                return problems, met, seen
+            problems = until_met(f'xmc {mode} ram={ram} block={block}', run)
             if problems: failures.append(f"xmc {mode} ram={ram} block={block}: {'; '.join(problems)}")
     report['xmc'] = {'runs': runs, 'failures': failures}
     return failures
@@ -1350,7 +1379,7 @@ def boundary(a, host, runtime, report):
     runs at CPL 0 with IF = 0 and vector 0x40 pending, looping `push 0x202; X; dec rcx; jnz` while vCPU 1 toggles X between
     POP RAX and POPF (which sets IF: no shadow), or `X; dec rcx; jnz` with X toggling NOP <-> STI (a shadow: one more
     instruction). The delivery must be at the boundary tools/models/delivery_model.py `recognise` first allows after X; a run in
-    which X never changed reaches its end (counted)."""
+    which vCPU 0 never met the changed X reaches its end, and each combination runs until one is delivered (`until_met`)."""
     import delivery_model as dm
     asm, failures, runs = ref.assemble, [], []
     state = {'rflags': 0x2, 'shadow': None, 'halted': False, 'nmi_blocked': False}
@@ -1369,61 +1398,80 @@ def boundary(a, host, runtime, report):
         peer = asm(f'1: mov byte ptr [{x}], {toggle[1]}\nmov byte ptr [{x}], {toggle[0]}\ndec rcx\njnz 1b')
         for block in (None, 1):
             text = (f'body {CODE:#x} {code.hex()}\nbody 0x101000 {peer.hex()}\nmemory 0x100800 00\nregion 0x3e0000 0x10000\n'
-                    f'cpu\nrip {CODE:#x}\nrflags 0\nif 0\ncpl 0\nsvr 0x1ff\npost {CODE:#x} 0x40\n{regs(rcx=a.xmc_iterations)}\n'
+                    f'cpu\nrip {CODE:#x}\nrflags 0\nif 0\ncpl 0\nsvr 0x1ff\npost {CODE:#x} 0x40\n{regs(rcx=a.xmc_iterations * LONG)}\n'
                     f'cpu\nrip 0x101000\nrflags 0\n{regs(rcx=a.xmc_peer)}\n')
-            rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'boundary' / f'{name}-{block}', [block] if block else [], launch=a.launch)
-            problems = []
-            if out is None: problems.append(f'driver {rc}: {err}')
-            else:
-                c = out['cpus'][0]
+            def run(k):
+                rc, out, err = driver(host, runtime, a.fexc, text, a.out / 'boundary' / f'{name}-{block}-{k}', [block] if block else [], launch=a.launch)
+                if out is None: return [f'driver {rc}: {err}'], False, None
+                problems, c = [], out['cpus'][0]
                 if c['stop'] == 'guest_fault':
                     d = c.get('delivered', {})
                     got = (d.get('vector'), int(d.get('frame', ['0'])[0], 0))
                     if got != (64, want): problems.append(f'delivered {got}, want (64, {want:#x})')
                 elif c['stop'] != 'reached': problems.append(f"vCPU 0 stop {c['stop']} {c['reason']}")
-                runs.append({'mode': name, 'block': block, 'stop': c['stop'], 'steps': c['stats']['steps']})
+                seen = {'mode': name, 'block': block, 'stop': c['stop'], 'steps': c['stats']['steps'], 'invalidations': c['stats']['invalidations']}
+                runs.append(seen)
+                return problems, c['stop'] == 'guest_fault', seen
+            problems = until_met(f'boundary {name} block={block}', run)
             if problems: failures.append(f"boundary {name} block={block}: {'; '.join(problems)}")
     report['boundary'] = {'runs': runs, 'failures': failures}
     return failures
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--programs', type=int, default=60)
-    ap.add_argument('--seed', type=int, default=20261029)
-    ap.add_argument('--parallel', type=int, default=4)
-    ap.add_argument('--kicks', type=int, default=1000)
-    ap.add_argument('--iterations', type=int, default=20000)
-    ap.add_argument('--cpus', type=int, nargs='+', default=[1, 2, 3, 4])
-    ap.add_argument('--xmc-iterations', type=int, default=300_000, help='xmc: device-access loop rounds of vCPU 0')
-    ap.add_argument('--xmc-peer', type=int, default=20_000_000, help='xmc: code rewrites of vCPU 1')
-    ap.add_argument('--only', type=lambda s: s.split(','), default=['corpus', 'faults', 'refusals', 'unassigned', 'strings', 'kicks', 'contain', 'xmc', 'boundary'])
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    host, runtime = program_harness.release_build()
-    report, failures = {}, []
-    if 'corpus' in a.only: failures += corpus(a, host, runtime, report)
-    if 'faults' in a.only: failures += run_cases(a, host, runtime, fault_cases(), report, 'faults')
-    if 'refusals' in a.only: failures += run_cases(a, host, runtime, refusal_cases(), report, 'refusals')
-    if 'unassigned' in a.only: failures += run_cases(a, host, runtime, unassigned_cases(), report, 'unassigned')
-    if 'strings' in a.only: failures += run_cases(a, host, runtime, string_cases(), report, 'strings')
-    if 'kicks' in a.only: failures += kicks(a, host, runtime, report)
-    if 'flush-return' in a.only: failures += flush_return(a, host, runtime, report)
-    if 'held-exit-race' in a.only: failures += held_exit_race(a, report)
-    if 'midblock-shadow' in a.only: failures += midblock_shadow(a, report)
-    if 'contain' in a.only: failures += contain(a, host, runtime, report)
-    if 'xmc' in a.only: failures += xmc(a, host, runtime, report)
-    if 'boundary' in a.only: failures += boundary(a, host, runtime, report)
-    (a.out / 'm3.json').write_text(json.dumps(report, indent=1) + '\n')
-    tkr.from_failures([(f'{k}/{n}', pre) for k, g in report.items() for n, pre in (g.get('names') or [(k, k)])], failures).write(a.out / 'results.json')
-    for f in failures: print('FAIL', f)
-    print({k: {kk: (len(vv) if kk == 'failures' else vv) for kk, vv in v.items() if kk not in ('runs', 'names')} for k, v in report.items()})
-    sys.exit(1 if failures else 0)
+# The parts, in the order they run: name -> part(a, host, runtime, report).
+PARTS = {'corpus': corpus,
+         'faults': lambda a, host, runtime, report: run_cases(a, host, runtime, fault_cases(), report, 'faults'),
+         'refusals': lambda a, host, runtime, report: run_cases(a, host, runtime, refusal_cases(), report, 'refusals'),
+         'unassigned': lambda a, host, runtime, report: run_cases(a, host, runtime, unassigned_cases(), report, 'unassigned'),
+         'strings': lambda a, host, runtime, report: run_cases(a, host, runtime, string_cases(), report, 'strings'),
+         'kicks': kicks,
+         'flush-return': flush_return,
+         'held-exit-race': lambda a, host, runtime, report: held_exit_race(a, report),
+         'midblock-shadow': lambda a, host, runtime, report: midblock_shadow(a, report),
+         'contain': contain, 'xmc': xmc, 'boundary': boundary}
+HOOKED = ('flush-return', 'held-exit-race', 'midblock-shadow')     # parts that run the build `hooks`
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+def judged(report, failures):
+    """The results of the parts in `report`, given their failure lines."""
+    return tkr.from_failures([(f'{k}/{n}', pre) for k, g in report.items() for n, pre in (g.get('names') or [(k, k)])], failures).rows
+
+
+class M3(Driver):
+    """One group per part; its checks are the part's runs."""
+
+    @dataclass
+    class Params:
+        only: list = field(default_factory=lambda: ['corpus', 'faults', 'refusals', 'unassigned', 'strings', 'kicks', 'contain', 'xmc', 'boundary'])
+        programs: int = 60
+        seed: int = 20261029
+        parallel: int = 4
+        kicks: int = 1000
+        iterations: int = 20000
+        cpus: list = field(default_factory=lambda: [1, 2, 3, 4])
+        xmc_iterations: int = 300_000       # xmc: device-access loop rounds of vCPU 0
+        xmc_peer: int = 20_000_000          # xmc: code rewrites of vCPU 1
+
+    def args(self, case, out, launch, fexc, hooks_host, hooks_runtime):
+        return types.SimpleNamespace(**dataclasses.asdict(case.params), out=out, launch=launch, fexc=fexc,
+                                     hooks_host=hooks_host, hooks_runtime=hooks_runtime)
+
+    def groups(self, ctx, case):
+        if unknown := set(case.params.only) - set(PARTS): raise ValueError(f'no part {", ".join(sorted(unknown))}')
+        # `DRY`: `driver` starts no VM, and every part still names its results.
+        a = self.args(case, ctx.out, DRY, None, 'dry', 'dry')
+        for name, part in PARTS.items():
+            if name not in case.params.only: continue
+            report = {}
+            with contextlib.redirect_stdout(io.StringIO()): part(a, None, None, report)
+            # (the corpus: assembling it costs more than running it, and a run holds four cores)
+            yield Group(name, checks=tuple(r['name'] for r in judged(report, [])), data=corpus_programs(a.programs, a.seed) if name == 'corpus' else None)
+
+    def run(self, ctx, case, group):
+        hooks = build('hooks') if group.name in HOOKED else (None, None)
+        host, runtime = build('natemu')
+        a = self.args(case, ctx.out, ctx.launch_file, ctx.need('fexc'), *hooks)
+        a.corpus = group.data
+        report = {}
+        failures = PARTS[group.name](a, host, runtime, report)
+        for r in judged(report, failures): ctx.check(Check(r['name'], r['outcome'], r['diffs']))

@@ -2,7 +2,7 @@
 """L4a checks: the I/O APIC, the 8259 pair and their routing into the LAPICs (boot-features plan, L4a; programs in
 tools/bench/smp/irqs.py).
 
-    tests/system/run_l4a.py --fexc FEXC --out DIR [--only qemu,xapic,stress,halt] [--stress-rounds K]
+One check per program, `PART/PROGRAM`; the parts (`parts` in family.toml):
 
 - `qemu` (the name kept from when pinned QEMU ran these programs too; natemu only now): natemu at block sizes default
   and 1, one CPU in xAPIC and x2APIC mode: I/O APIC register read-backs; IRQ4 (the UART's THRE interrupt) edge through
@@ -31,53 +31,18 @@ tools/bench/smp/irqs.py).
 
 Where pinned QEMU (once compared here) departs (`ioapic.rs`, `irq.rs`): an edge input raised again while high (QEMU
 delivers; the programs make no such raise); the storm delay after 10,000 EOIs; an INTA cycle for a masked ExtINT entry;
-8-byte accesses. Writes DIR/l4a.json; exit status 1 on any failure."""
+8-byte accesses."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-from testkit import program_harness  # noqa: E402
-import argparse, json, pathlib, sys
+import pathlib, sys
+from dataclasses import dataclass, field
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
-import smp, answers, apic, irqs, events, run_slice1_vm as vm  # noqa: E402
-import testkit.results as tkr  # noqa: E402
-from run_slice3_vm import driver, per_vcpu_checks, body_end  # noqa: E402
-from run_x3 import natemu_memory  # noqa: E402
-
-
-def run_natemu(a, prog, work, extra=(), timeout=300, reached=True):
-    text = events.description(prog, [[] for _ in range(prog['ncpu'])])
-    for _ in range(2):  # one retry on a concurrent hv_vm_create (0xfae94007)
-        rc, out, err = driver(a.host, a.runtime, a.fexc, text, work, list(extra), timeout=timeout, launch=a.launch)
-        if rc == 0 or 'fae94007' not in err: break
-    if rc:
-        return None, [f'driver exit {rc}: {err.strip()[-400:]}']
-    problems = []
-    for v, c in enumerate(out['cpus']):
-        end = body_end(prog, smp.num(prog['cpus'][v]['rip']))
-        if reached and (c['stop'] != 'reached' or smp.num(c['rip']) != end):
-            problems.append(f"cpu{v} stopped {c['stop']} {c['reason']} at {c['rip']} (end {end:#x})")
-        problems += [f'cpu{v} ' + d for d in per_vcpu_checks(c)] if reached else []
-    return out, problems
-
-
-# ---- pinned QEMU, for run_r1 (r1 still compares with QEMU's answers; nothing here does) --------------------------
-def qemu(prog, work):
-    work.mkdir(parents=True, exist_ok=True)
-    serial = work / 'serial.out'
-    serial.unlink(missing_ok=True)
-    stub = smp.build_stub(work)
-    rc, err, dump, _ = smp.run_image(prog, smp.build_image(prog, stub), work, 'multi', extra=['-serial', f'file:{serial}'])
-    if rc != 1:
-        return None, None, f'{rc} {err}'
-    # (NATEMU_ANSWERS=locked: QEMU did not run, so no serial file; the UART comparison is by the answer's hash, uart_equal)
-    sent = None if answers.mode() == 'locked' else serial.read_bytes().split(b'Booting from ROM..')[-1]
-    return smp.parse_dump(prog, dump), sent, None
-
-
-def uart_problems(want, mine, sent):
-    """natemu's UART bytes against QEMU's serial output (`want`: QEMU's answer, the key of tools/reference/answers.py)."""
-    if answers.equal(want, 'uart', mine.hex(), sent.hex() if sent is not None else None): return []
-    return [f'UART bytes {mine!r} != QEMU {sent!r}' if sent is not None else f'UART bytes {mine!r}: {answers.HASH_ONLY}']
+import smp, apic, irqs, asmcache, qemucache, ref  # noqa: E402
+from testkit.driver import Check, Driver, Group  # noqa: E402
+from vcpu_run import MODES, described, ended, natemu_memory, programs  # noqa: E402
+asmcache.install(ref)      # clang runs once per distinct text (tests/lib/asmcache.py)
+qemucache.install(smp)     # reference runs of an unchanged image are served from disk (tests/lib/qemucache.py)
 
 
 # ---- the model: what the datasheets and the SDM give for each program ------------------------------------------
@@ -147,11 +112,11 @@ def uart_model_problems(prog, mine):
     return [] if want is None or mine == want else [f'UART bytes {mine!r} != {want!r}']
 
 
-def check_program(a, prog, label, modes=(None, 1)):
+def check_program(prog, label, results):
     """natemu at each block size: the model, and the UART bytes."""
     problems = []
-    for limit in modes:
-        out, p = run_natemu(a, prog, a.out / 'work' / f"{label}-{limit or 'd'}", [limit] if limit else [])
+    for limit in MODES:
+        out, p = ended(prog, results[f"{label}-{limit or 'd'}"])
         if out is not None:
             p += model_problems(prog, natemu_memory(out))
             p += uart_model_problems(prog, bytes.fromhex(out.get('uart', '')))
@@ -159,105 +124,98 @@ def check_program(a, prog, label, modes=(None, 1)):
     return problems
 
 
-def cmd_qemu(a, report):
+def qemu_programs():
     progs = [f(m) for m in ('x', 'x2') for f in (irqs.regs_program, irqs.edge_program, irqs.level_program, irqs.pic_program, irqs.tmr_program)]
     progs += [irqs.dest_program(n) for n in (2, 3, 4)]
-    return run_all(a, report, progs)
+    return progs
 
 
-def cmd_xapic(a, report):
-    return run_all(a, report, [irqs.dest_program(n, 'x') for n in (2, 3, 4)] + [irqs.lint0_program()])
+def xapic_programs():
+    return [irqs.dest_program(n, 'x') for n in (2, 3, 4)] + [irqs.lint0_program()]
 
 
-def run_all(a, report, progs):
-    failures = []
-    for prog, _ in progs:
-        label = prog['name']
-        problems = check_program(a, prog, label)
-        report.append({'name': label, 'problems': problems})
-        failures += [f'{label}: {p}' for p in problems]
-        print(f"{label}: {'FAIL' if problems else 'ok'}", *problems[:6], sep='\n  ', flush=True)
-    return failures
+def check_stress(prog, result, stress_rounds):
+    n = prog['ncpu']
+    out, problems = ended(prog, result)
+    counts = {}
+    if out is not None:
+        mem = natemu_memory(out)
+        for src in range(n):
+            tgt = (src + 1) % n
+            got = (q(mem, apic.COUNTS(tgt) + 8 * (0x70 + src)), q(mem, apic.SHARED + 0x200 + 8 * src))
+            counts[src] = got
+            if got != (2 * stress_rounds,) * 2:
+                problems.append(f'source {src} -> cpu{tgt}: deliveries, completions {got} != {2 * stress_rounds} each')
+    return problems, counts
 
 
-def cmd_stress(a, report):
-    failures = []
-    for n in (4, 2):
-        prog, _ = irqs.stress_program(n, a.stress_rounds)
-        label = prog['name']
-        out, problems = run_natemu(a, prog, a.out / 'work' / label, ['--irq-source', hex(irqs.SOURCE)], timeout=900)
-        counts = {}
-        if out is not None:
-            mem = natemu_memory(out)
-            for src in range(n):
-                tgt = (src + 1) % n
-                got = (q(mem, apic.COUNTS(tgt) + 8 * (0x70 + src)), q(mem, apic.SHARED + 0x200 + 8 * src))
-                counts[src] = got
-                if got != (2 * a.stress_rounds,) * 2:
-                    problems.append(f'source {src} -> cpu{tgt}: deliveries, completions {got} != {2 * a.stress_rounds} each')
-        report.append({'name': label, 'counts': counts, 'problems': problems})
-        failures += [f'{label}: {p}' for p in problems]
-        print(f"{label}: {'FAIL' if problems else 'ok'} {counts}", *problems[:6], sep='\n  ', flush=True)
-    return failures
+# Perf chunk 7 review: and with a 20 ms watchdog, shorter than the 60 ms halt: a halted vCPU is idle, never forced out.
+HALT = ((True, None), (False, None), (True, 20))  # veto, watchdog (ms)
 
 
-def cmd_halt(a, report):
-    failures = []
-    prog, _ = irqs.halt_program()
-    # Perf chunk 7 review: and with a 20 ms watchdog, shorter than the 60 ms halt: a halted vCPU is idle, never forced out.
-    for veto, watchdog in ((True, None), (False, None), (True, 20)):
-        label = f"{prog['name']}-{'veto' if veto else 'no-veto'}" + (f'-watchdog{watchdog}' if watchdog else '')
-        extra = ['--irq-source', hex(irqs.SOURCE)] + ([] if veto else ['--irq-source-no-veto']) + (program_harness.watchdog_ms(watchdog) if watchdog else [])
-        out, problems = run_natemu(a, prog, a.out / 'work' / label, extra, reached=veto)
-        if out is not None:
-            c0 = out['cpus'][0]
-            delivered = q(natemu_memory(out), apic.COUNTS(0) + 8 * 0x70)
-            if veto and delivered != 1:
-                problems.append(f'deliveries {delivered} != 1')
-            if not veto and not (c0['stop'] == 'resident' and 'halted' in c0['reason']):
-                problems.append(f"negative control: cpu0 {c0['stop']} {c0['reason']}, expected ended halted")
-        report.append({'name': label, 'problems': problems})
-        failures += [f'{label}: {p}' for p in problems]
-        print(f"{label}: {'FAIL' if problems else 'ok'}", *problems[:6], sep='\n  ', flush=True)
-    return failures
+def check_halt(prog, result, veto):
+    out, problems = ended(prog, result, reached=veto)
+    if out is not None:
+        c0 = out['cpus'][0]
+        delivered = q(natemu_memory(out), apic.COUNTS(0) + 8 * 0x70)
+        if veto and delivered != 1:
+            problems.append(f'deliveries {delivered} != 1')
+        if not veto and not (c0['stop'] == 'resident' and 'halted' in c0['reason']):
+            problems.append(f"negative control: cpu0 {c0['stop']} {c0['reason']}, expected ended halted")
+    return problems
 
 
-def cmd_lint1(a, report):
-    prog, _ = irqs.lint1_program()
-    label = prog['name']
-    out, problems = run_natemu(a, prog, a.out / 'work' / label, ['--irq-source', hex(irqs.SOURCE)])
+def check_lint1(prog, result):
+    out, problems = ended(prog, result)
     if out is not None:
         mem = natemu_memory(out)
         got = (q(mem, apic.COUNTS(0) + 8 * apic.NMI), q(mem, apic.DATA(0)))
         if got != (2, 3):
             problems.append(f'NMIs, pulses {got} != (2, 3)')
-    report.append({'name': label, 'problems': problems})
-    print(f"{label}: {'FAIL' if problems else 'ok'}", *problems[:6], sep='\n  ', flush=True)
-    return [f'{label}: {p}' for p in problems]
+    return problems
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--only', type=lambda s: s.split(','), default=['qemu', 'xapic', 'stress', 'halt', 'lint1'])
-    ap.add_argument('--stress-rounds', type=int, default=300)
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    a.host, a.runtime = program_harness.release_build()
-    report, failures = {}, []
-    for mode, fn in (('qemu', cmd_qemu), ('xapic', cmd_xapic), ('stress', cmd_stress), ('halt', cmd_halt), ('lint1', cmd_lint1)):
-        if mode in a.only:
-            report[mode] = []
-            failures += fn(a, report[mode])
-    (a.out / 'l4a.json').write_text(json.dumps({'report': report, 'failures': failures}, indent=1, default=str) + '\n')
-    tkr.from_report(report, failures).write(a.out / 'results.json')
-    for f in failures: print('FAIL', f)
-    print({k: f"{sum(1 for r in v if not r['problems'])}/{len(v)} ok" for k, v in report.items()})
-    sys.exit(1 if failures else 0)
+class L4a(Driver):
+    @dataclass
+    class Params:
+        parts: list = field(default_factory=lambda: ['qemu', 'xapic', 'stress', 'halt', 'lint1'])
+        stress_rounds: int = 300
 
+    def groups(self, ctx, case):
+        source = ['--irq-source', hex(irqs.SOURCE)]
+        for part in case.params.parts:
+            if part in ('qemu', 'xapic'):
+                for prog, _ in qemu_programs() if part == 'qemu' else xapic_programs():
+                    label = prog['name']
+                    yield Group(f'{part}/{label}', runs=tuple(described(prog, f"{label}-{limit or 'd'}", [limit] if limit else []) for limit in MODES),
+                                data=(part, prog, None))
+            elif part == 'stress':
+                for n in (4, 2):
+                    prog, _ = irqs.stress_program(n, case.params.stress_rounds)
+                    yield Group(f"stress/{prog['name']}", runs=(described(prog, prog['name'], source, timeout=900),), data=(part, prog, None))
+            elif part == 'halt':
+                prog, _ = irqs.halt_program()
+                for veto, watchdog in HALT:
+                    label = f"{prog['name']}-{'veto' if veto else 'no-veto'}" + (f'-watchdog{watchdog}' if watchdog else '')
+                    yield Group(f'halt/{label}', runs=(described(prog, label, source + ([] if veto else ['--irq-source-no-veto']),
+                                                                 sets={'debug.run.watchdog': watchdog / 1000} if watchdog else {}),), data=(part, prog, veto))
+            elif part == 'lint1':
+                prog, _ = irqs.lint1_program()
+                yield Group(f"lint1/{prog['name']}", runs=(described(prog, prog['name'], source),), data=(part, prog, None))
+            else: raise ValueError(f'no part {part}')
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+    def run(self, ctx, case, group):
+        for c in self.judge(ctx, case, group, programs(ctx, group.runs)): ctx.check(c)
+
+    def judge(self, ctx, case, group, results):
+        part, prog, veto = group.data
+        note = ''
+        if part in ('qemu', 'xapic'): problems = check_program(prog, prog['name'], results)
+        else:
+            result = results[group.runs[0].name]
+            if part == 'stress':
+                problems, counts = check_stress(prog, result, case.params.stress_rounds)
+                note = str(counts)
+            elif part == 'halt': problems = check_halt(prog, result, veto)
+            else: problems = check_lint1(prog, result)
+        yield Check(group.name, 'fail' if problems else 'match', problems, note)

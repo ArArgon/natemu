@@ -1,17 +1,8 @@
-"""The boot family's runner harness for suites whose cases read an input built in the amd64 builder container: the
-real-code suites of the boot-time interpreter (kvm-unit-tests and OVMF; docs/dev/real-code-suites.md).
-
-    [[suite]] harness = "built_inputs.py:Runner"  inputs = ["kvm-unit-tests"]     (names of BUILDERS below)
-
-Exactly testkit's runner harness (testkit/harness/runner.py) plus, per name in the suite's `inputs`, a requirement
-prepared before any case starts (built once per machine from the recipe and the pinned downloads, then taken from the
-cache; on the x86 builder when the machine has one, as testkit.inputs builds stress-ng) and, at run time, its folder in
-the case's environment as NATEMU_INPUT_<NAME> (upper case, '-' as '_'). Each folder holds the built files and
-provenance.json: `upstream`, what it is built from (each download's name and pinned sha256, the recipe folder's sha256,
-the builder image), which keys the cases' answers, and `built` and `builder`, what came out and where (recorded, never
-required: docs/dev/testing.md, "Where amd64 inputs are built").
-
-Loaded by testkit into its own process (testkit.family.harness_for), never run."""
+"""The boot family's inputs that are built in the amd64 builder container or come from pinned downloads: `ctx.need(NAME)` for a name of
+BUILDERS below (testkit/inputs.py), prepared before any case starts and taken from the cache afterwards; on the x86 builder when the
+machine has one. The folder of a built one holds its files and provenance.json: `upstream`, what it is built from (each download's name and
+pinned sha256, the recipe folder's sha256, the builder image), which keys the cases' answers, and `built` and `builder`, what came out and
+where (recorded, never required: docs/dev/testing.md, "Where amd64 inputs are built")."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import hashlib
 import inspect
@@ -20,9 +11,6 @@ import os
 import shutil
 
 from testkit import artifacts, cache, inputs, paths, resources
-from testkit.harness import Requirement, runner
-
-KIND = 'built-input'
 
 
 def _sha(p: pathlib.Path) -> str:
@@ -195,27 +183,3 @@ def fedora_server() -> pathlib.Path:
 BUILDERS = {'kvm-unit-tests': kvm_unit_tests, 'ovmf': ovmf, 'ovmf-24mhz': ovmf_24mhz,
             'debian-cloud': debian_cloud, 'debian-cloud-arm64': debian_cloud_arm64, 'qemu-arm64': qemu_arm64,
             'debian-netinst': debian_netinst, 'fedora-server': fedora_server}
-
-
-def env_name(name: str) -> str:
-    return 'NATEMU_INPUT_' + name.upper().replace('-', '_')
-
-
-class Runner(runner.Runner):
-    def _names(self, suite) -> list:
-        names = list(suite.extra.get('inputs', []))
-        if bad := [n for n in names if n not in BUILDERS]:
-            raise ValueError(f'suite {suite.name}: no builder for inputs {bad} (tests/boot/built_inputs.py BUILDERS)')
-        return names
-
-    def requirements(self, fam, suite, variant):
-        return super().requirements(fam, suite, variant) + [Requirement(KIND, n) for n in self._names(suite)]
-
-    def resolve(self, req):
-        if req.kind == KIND: return [BUILDERS[req.name]()]
-        return super().resolve(req)
-
-    def run(self, batch, config):
-        for suite in {id(it.suite): it.suite for it in batch}.values():
-            for n in self._names(suite): os.environ[env_name(n)] = str(BUILDERS[n]())   # the entry this run prepared
-        return super().run(batch, config)

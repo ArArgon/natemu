@@ -10,10 +10,8 @@ FAMILY = '''[family]
 name = "f"
 [[suite]]
 name = "f"
-kind = "judged"
-harness = "runner"
+driver = "x:X"
 [suite.cases.c1]
-argv = ["tools/run_x.py"]
 '''
 
 

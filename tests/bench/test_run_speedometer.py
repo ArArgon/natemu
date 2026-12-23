@@ -82,11 +82,11 @@ class CompileCache(unittest.TestCase):
         import tempfile
         a = args(pathlib.Path(tempfile.mkdtemp())); self.addCleanup(shutil.rmtree, a.launch.parent, True)
         write_launch(a)
-        off = sp.gu.natemu_command(a, 'initrd', 'cmd', pathlib.Path('/x/serial')).launch
+        off = sp.guest_boot.natemu_command(a, 'initrd', 'cmd', pathlib.Path('/x/serial')).launch
         self.assertEqual(off.get('engine.compile_cache'), 'off')
         self.assertIsNone(off.get('engine.compile_cache_mb'))
-        self.assertIsNone(sp.gu.natemu_command(a, 'initrd', 'cmd', pathlib.Path('/x/serial'), cache_mb=64).launch.get('engine.compile_cache_mb'))   # no cap without a folder
-        on = sp.gu.natemu_command(a, 'initrd', 'cmd', pathlib.Path('/x/serial'), pathlib.Path('/x/cc'), cache='/x/cache', cache_mb=8192).launch
+        self.assertIsNone(sp.guest_boot.natemu_command(a, 'initrd', 'cmd', pathlib.Path('/x/serial'), cache_mb=64).launch.get('engine.compile_cache_mb'))   # no cap without a folder
+        on = sp.guest_boot.natemu_command(a, 'initrd', 'cmd', pathlib.Path('/x/serial'), pathlib.Path('/x/cc'), cache='/x/cache', cache_mb=8192).launch
         self.assertEqual((on.get('engine.compile_cache'), on.get('engine.compile_cache_mb'), on.get('debug.run.perf_log')), ('/x/cache', 8192, '/x/cc'))
 
     def run_with(self, compile_cache, perf_log=False, fill_ok=True, boots=3, sample_us=None, **kw):
@@ -118,7 +118,7 @@ class CompileCache(unittest.TestCase):
         def boot_perf(out, i, cmd, cap, stamper=None):
             if cmd.launch.get('debug.run.perf_log'): pathlib.Path(cmd.launch.get('debug.run.perf_log')).write_text(perf + '\n')
             return real_boot(out, i, cmd, cap, stamper)
-        with mock.patch.object(sp.gu, 'boot_local', boot_perf), mock.patch.object(sp.tgu, 'make_initrd', initrd), \
+        with mock.patch.object(sp.guest_boot, 'boot_local', boot_perf), mock.patch.object(sp.tgu, 'make_initrd', initrd), \
                 mock.patch('builtins.print'):
             rc = sp.run(a)
         return rc, seen, json.loads((a.out / 'result.json').read_text()), a.out
@@ -147,7 +147,7 @@ class CompileCache(unittest.TestCase):
     def test_a_sampled_boot_gets_the_sampler_its_markers_and_the_elf_image(self):
         from unittest import mock
         made = []
-        with mock.patch.object(sp.gu, 'elf_image', lambda src, dest: made.append((src.name, dest.name))):
+        with mock.patch.object(sp, 'elf_image', lambda src, dest: made.append((src.name, dest.name))):
             rc, seen, r, out = self.run_with('off', perf_log=True, boots=1, sample_us=250)
         self.assertEqual((rc, made), (0, [('userland.cpio.zst', 'userland.cpio')]))
         lf = self.cmds[0]

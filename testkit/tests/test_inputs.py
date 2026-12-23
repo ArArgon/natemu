@@ -42,7 +42,10 @@ def test_every_component_is_declared():
 
 @pytest.mark.slow
 def test_root_builds_once_and_holds_exactly_the_inputs():
-    r = inputs.root()
+    try: r = inputs.root()
+    except BuildFailure as e:
+        if 'container system start' in str(e): pytest.skip("not checked: an input must be built and Apple's container service is not running")
+        raise
     with cache.peek():          # the second build finds every component and the root itself: anything rebuilt raises Miss
         assert inputs.root() == r
     for rel in inputs.PATHS:
@@ -74,7 +77,7 @@ def test_kernel_symbols_need_a_zstd_decompressor(monkeypatch, tmp_path):
     when neither Python's compression.zstd nor zstd is there; with one it writes the table."""
     import sys
     from testkit import paths
-    script = paths.repo_root() / 'tests' / 'bench' / 'sample_symbols.py'
+    script = paths.repo_root() / 'tests' / 'lib' / 'sample_symbols.py'
     img = bytearray(5 * 512 + 0x100) + b'\x28\xb5\x2f\xfd' + bytes(16)
     img[0x1f1] = 4
     img[0x202:0x206] = b'HdrS'      # the bzImage's setup header

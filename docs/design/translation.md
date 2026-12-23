@@ -210,8 +210,7 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
   `DEC`/`NEG`/`NOT` to memory) commit their store before clobbering guest flags (`FEX 5f7ee31`) while pure-ALU ops
   preserve `RegToSSA` values across block IR.
 - **REP strings.** With `--bulk`, REP STOS (64-byte `Loop64` `dup v0.2d, xD` + two `stp q0, q0, [x11]` rounds ahead of a
-  16-byte `Loop16` tail in 64-bit mode, pinned in `admission/structure.rs:bulk_loop` and bounded in
-  `tools/fexc/replay.py:only_bulk_stos`) and REP MOVSB/MOVSQ move the part inside the page(s) in bulk, each store a site
+  16-byte `Loop16` tail in 64-bit mode, pinned in `admission/structure.rs:bulk_loop`) and REP MOVSB/MOVSQ move the part inside the page(s) in bulk, each store a site
   at an iteration boundary; a step runs one element. When any string instruction (`MOVS`/`STOS`/`LODS`/`CMPS`/`SCAS`,
   with or without `REP*`, single-element or bulk) reaches non-RAM/MMIO, `fexc` tags the site with a `StringCompletion`
   record and the resident completes that iteration cleanly in `execution/strings.rs` ([memory](memory.md)).

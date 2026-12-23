@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """kvm-unit-tests a2891d95's smptest and dummy on the references (docs/dev/real-code-suites.md).
 
-    tests/boot/run_kut.py --backend qemu|kvm [--tests smptest dummy] [--cpus 1 2 3 4] --out DIR
-    tests/boot/run_kut.py --backend natemu --launch LAUNCH [--tests smptest dummy] [--cpus 1 2 3 4] --out DIR
+Parameters: `backend` (qemu, kvm, natemu), `tests` (smptest, dummy) and `cpus` (1 2 3 4).
 
 The images come from the framework's build (NATEMU_INPUT_KVM_UNIT_TESTS, tests/boot/built_inputs.py: x86/<test>.flat
 and provenance.json). Each runs as kvm-unit-tests runs it (x86/run), here as natemu does: Multiboot v1 through QEMU's
@@ -23,13 +22,13 @@ Answers (tools/reference/answers.py, NATEMU_ANSWERS): seed runs the backend and 
 it: the lock's answer must pass the judge; live (unset) runs it.
 natemu (real-code-suites.md, "The natemu cases"): natemu's program driver boots the image (`boot-linux`: its Multiboot
 loader, the module, 128 MiB (`machine.ram` in the case's launch), N vCPUs whose APs wait for INIT and SIPI, `--debug-exit`, COM1 into a file); the answer
-is natemu's debug-exit status and COM1's lines, judged by `judge` and equal in its lines to the locked KVM answer. Writes DIR/results.json (one result per test and N, and
-per image's code) and DIR/kut.json (the images' provenance and code, the answers, the reference machine); exit 1 on a
-failure."""
+is natemu's debug-exit status and COM1's lines, judged by `judge` and equal in its lines to the locked KVM answer. One result per test and N, and
+per image's code; kut.json (the images' provenance and code, the answers, the reference machine)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 from testkit import program_harness  # noqa: E402
-import testkit.results as tkr  # noqa: E402
-import argparse, json, os, pathlib, re, shlex, struct, subprocess, sys, tempfile
+import json, os, pathlib, re, shlex, struct, subprocess, sys, tempfile, types
+from dataclasses import dataclass, field
+from testkit.driver import Check, Driver, Group, build
 from testkit.launchfile import LaunchFile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -166,15 +165,14 @@ def run_tcg(test, n, img: pathlib.Path, work: pathlib.Path) -> dict:
 
 def run_natemu(test, n, img: pathlib.Path, work: pathlib.Path, launch) -> dict:
     """One boot under natemu: the answer (`exit` the debug exit's status, QEMU's form: 1 for the test's status 0)."""
-    host, runtime = program_harness.release_build()
+    host, runtime = build('natemu')
     work.mkdir(parents=True, exist_ok=True)
     env, out = work / f'env-{n}', work / f'{test}-{n}.com1'
     env.write_text(environment(n)); out.unlink(missing_ok=True)
     lf = LaunchFile.load(launch).set('boot.kernel.image', str(img)).set('boot.kernel.initrd', str(env))
     lf.set('machine.vcpus', n).set('serial.output', str(out))      # (machine.ram, MEM_MB, is in family.toml's launch)
-    cmd = [host, '--config', lf.save(work / f'{test}-{n}.launch.toml'), runtime, 'boot-linux', '--debug-exit']
     try:
-        r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=QEMU_TIMEOUT)
+        r = program_harness.boot_linux(host, runtime, lf.save(work / f'{test}-{n}.launch.toml'), ['--debug-exit'], QEMU_TIMEOUT)
     except subprocess.TimeoutExpired:
         return {'exit': 'timeout', 'lines': []}
     (work / f'{test}-{n}.json').write_text(r.stdout)
@@ -206,37 +204,29 @@ def run_kvm(runs: list, d: pathlib.Path, work: pathlib.Path) -> tuple:
     return got, ref
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--backend', choices=('qemu', 'kvm', 'natemu'), required=True)
-    ap.add_argument('--tests', nargs='+', choices=TESTS, default=list(TESTS))
-    ap.add_argument('--cpus', type=int, nargs='+', default=list(CPUS))
-    ap.add_argument('--launch', type=pathlib.Path)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    d, prov = inputs()
-    runs = [(t, n) for t in a.tests for n in a.cpus]
-    if a.backend == 'natemu':
-        if not a.launch: raise SystemExit('--backend natemu needs --launch')
-        results, got = [], {}
-        for t, n in runs:
-            got[(t, n)] = run_natemu(t, n, d / f'{t}.flat', a.out / 'natemu', a.launch)
-            diffs = judge(t, n, got[(t, n)])
-            try:                                    # the lines of the locked reference answer (KVM's; QEMU's agree)
-                e = answers.lookup(key(t, n, 'kvm', prov))
-                want = json.loads(e.value)['lines'] if e.value is not None else None
-            except answers.Missing:
-                want = None
-            if want is None: diffs.append('no KVM answer locked with its lines')
-            elif got[(t, n)].get('lines') != want:
-                diffs.append(f"COM1 differs from KVM's: natemu {got[(t, n)].get('lines')}, KVM {want}")
-            results.append({'name': f'{t}-natemu N={n}', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
-            print(f"{t} natemu N={n}: {'pass' if not diffs else 'FAIL ' + '; '.join(diffs)}", flush=True)
-        tkr.from_entries(results).write(a.out / 'results.json')
-        (a.out / 'kut.json').write_text(json.dumps({'backend': 'natemu', 'provenance': prov,
-                                                    'answers': {f'{t} N={n}': got[(t, n)] for t, n in runs}}, indent=1) + '\n')
-        return 1 if any(r['diffs'] for r in results) else 0
+def natemu_boots(a, d: pathlib.Path, prov: dict, runs: list) -> list:
+    """`--backend natemu`: each (test, N) of `runs`, judged and compared with KVM's locked lines."""
+    results, got = [], {}
+    for t, n in runs:
+        got[(t, n)] = run_natemu(t, n, d / f'{t}.flat', a.out / 'natemu', a.launch)
+        diffs = judge(t, n, got[(t, n)])
+        try:                                    # the lines of the locked reference answer (KVM's; QEMU's agree)
+            e = answers.lookup(key(t, n, 'kvm', prov))
+            want = json.loads(e.value)['lines'] if e.value is not None else None
+        except answers.Missing:
+            want = None
+        if want is None: diffs.append('no KVM answer locked with its lines')
+        elif got[(t, n)].get('lines') != want:
+            diffs.append(f"COM1 differs from KVM's: natemu {got[(t, n)].get('lines')}, KVM {want}")
+        results.append({'name': f'{t}-natemu N={n}', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
+        print(f"{t} natemu N={n}: {'pass' if not diffs else 'FAIL ' + '; '.join(diffs)}", flush=True)
+    (a.out / 'kut.json').write_text(json.dumps({'backend': 'natemu', 'provenance': prov,
+                                                'answers': {f'{t} N={n}': got[(t, n)] for t, n in runs}}, indent=1) + '\n')
+    return results
+
+
+def reference_boots(a, d: pathlib.Path, prov: dict, runs: list) -> tuple:
+    """`--backend qemu|kvm`: each (test, N) on the reference (or the lock's answer), judged: (results, mode, answers, machine)."""
     keys = {r: key(*r, a.backend, prov) for r in runs}
     mode, got, ref = answers.mode(), {}, {}
     if mode == 'locked':
@@ -262,22 +252,61 @@ def main():
         results.append({'name': f'{t}-{a.backend} N={n}', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
         print(f"{t} {a.backend} N={n}: {'pass' if not diffs else 'FAIL ' + '; '.join(diffs)}", flush=True)
         for line in got[(t, n)].get('lines') or []: print(f'  COM1: {line}', flush=True)
+    return results, mode, got, ref
+
+
+def code_results(d: pathlib.Path, tests: list) -> tuple:
+    """Each image's 16- and 32-bit code: (results, {test: regions})."""
+    results = []
     regions = {}
     with tempfile.TemporaryDirectory(prefix='natemu-kut-') as tmp:
-        for t in a.tests:
+        for t in tests:
             regions[t], bad = code((d / f'{t}.flat').read_bytes(), pathlib.Path(tmp))
             results.append({'name': f'{t} 16- and 32-bit code', 'outcome': 'fail' if bad else 'match', 'diffs': bad})
             print(f"{t} 16- and 32-bit code: {'first-version instructions only' if not bad else 'FAIL ' + '; '.join(bad)}", flush=True)
             for sym, rows in regions[t].items():
                 print(f'  {sym}: ' + '; '.join(txt for _, txt in rows), flush=True)
-    tkr.from_entries(results).write(a.out / 'results.json')
-    (a.out / 'kut.json').write_text(json.dumps({
-        'mode': mode, 'backend': a.backend, 'provenance': prov, 'reference': ref,
-        'code': {t: {s: [f'{x:#x} {txt}' for x, txt in rows] for s, rows in r.items()} for t, r in regions.items()},
-        'answers': {f'{t} N={n}': got[(t, n)] for t, n in runs}}, indent=1, default=str) + '\n')
-    return 1 if any(r['diffs'] for r in results) else 0
+    return results, regions
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+class Kut(Driver):
+    @dataclass
+    class Params:
+        backend: str                    # qemu, kvm or natemu
+        tests: list = field(default_factory=lambda: list(TESTS))
+        cpus: list = field(default_factory=lambda: list(CPUS))
+
+    def groups(self, ctx, case):
+        p = case.params
+        runs = [(t, n) for t in p.tests for n in p.cpus]
+        name = lambda t, n: f'{t}-{p.backend} N={n}'
+        if p.backend == 'kvm':          # every boot in one session on the reference machine
+            yield Group('kvm', checks=tuple(name(t, n) for t, n in runs), data=runs)
+        else:
+            for t, n in runs: yield Group(name(t, n), data=[(t, n)])
+        if p.backend != 'natemu':
+            for t in p.tests: yield Group(f'{t} 16- and 32-bit code', data=t)
+
+    def run(self, ctx, case, group):
+        backend = case.params.backend
+        a = types.SimpleNamespace(backend=backend, out=ctx.out,
+                                  launch=ctx.launch_file if backend == 'natemu' else None)
+        os.environ[INPUT] = str(ctx.need('kvm-unit-tests'))
+        d, prov = inputs()
+        if isinstance(group.data, str):
+            results, regions = code_results(d, [group.data])
+            mode, got, ref = answers.mode(), {}, {}
+            runs = []
+        else:
+            runs, regions = group.data, {}
+            if backend == 'natemu':
+                results = natemu_boots(a, d, prov, runs)
+            else:
+                results, mode, got, ref = reference_boots(a, d, prov, runs)
+        if backend != 'natemu':
+            (a.out / 'kut.json').write_text(json.dumps({
+                'mode': mode, 'backend': a.backend, 'provenance': prov, 'reference': ref,
+                'code': {t: {s: [f'{x:#x} {txt}' for x, txt in rows] for s, rows in r.items()} for t, r in regions.items()},
+                'answers': {f'{t} N={n}': got[(t, n)] for t, n in runs}}, indent=1, default=str) + '\n')
+        for r in results:
+            ctx.check(Check(r['name'], r['outcome'], r['diffs']))

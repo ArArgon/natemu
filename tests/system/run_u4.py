@@ -2,11 +2,10 @@
 """U4's new K1 cases: the concurrency gaps of the unified code store (docs/restructure/kde-desktop-plan.md, U4 "New K1
 cases"; what each attacks: docs/restructure/shared-code-plan.md sections 4, 6, 6a and 9).
 
-    tests/system/run_u4.py --fexc FEXC --out DIR --case CASE [--variant V] [--cpus 1 2 4] [--blocks 0 1]
-        [--strict-counters] [--mutate]
+One check per run: `CASE-TAG/nVCPUS/bBLOCK` (the case and its variant come from the case's `params` in family.toml).
 
-Every case is a small bare-metal CPL 0 program per vCPU (K1's program driver, `run-program`), run at each `--cpus` count
-and each block size limit of `--blocks` (0: the default). Each vCPU first loads its own page tables (identity 4 KiB pages
+Every case is a small bare-metal CPL 0 program per vCPU (K1's program driver, `run-program`), run at each count of `cpus`
+and each block size limit of `blocks` (0: the default). Each vCPU first loads its own page tables (identity 4 KiB pages
 for 0x100000-0x1fffff, where all code lives; one identity 2 MiB page for 0x200000-0x3fffff, the data), its IDT (#DB
 counts and records its RIP and resumes with RF; vector 0x50, the IPI, is counted; vector 0x80 ends compat32 code) and
 x2APIC. The verdict is the guest-visible oracle only: values, checksums, #DB taken, every vCPU at its end within the
@@ -115,54 +114,41 @@ Cases (vCPU 0 is the writer or coordinator; the others are readers):
 Counters (separate from the verdict): the U2/U3 counters (each vCPU's `stats.k1.unified`, summed: `adoptions`,
 `lost_cases`, `refusals`, `refusals_debug`, `kills`, `drains`, `links_local`, `links_guarded`, `links_checked`,
 `guard_miss_dead`, `gen16_wraps`, `resets.*`, ...) and a few older ones (`k1.barrier_requests`, `stats.flushes`). A check
-whose object or field is absent is skipped ("counter absent"); `--strict-counters` (every family entry) makes a failed
-one fail the case. The D11 and debug refusals are checked at the default block size only (a one-instruction block has
-no guess test and no later instruction). `link-peer` reports `link_trips` and `links_deferred_synced` as metrics.
+whose object or field is absent fails ("counter absent"), but for the groups the host leaves out while all their counters
+are zero (ZERO_GROUPS), which count as zero; with `strict_counters` a failed counter fails the run's check; the counters are in its note either way. The D11 and debug refusals are checked at the default block size only (a one-instruction block has
+no guess test and no later instruction). `link-peer` reports `link_trips` and `links_deferred_synced` in the note.
 
-`--mutate` is the negative control: each case's program is changed so that its oracle must fail (a stale value written
+`mutate` is the negative control: each case's program is changed so that its oracle must fail (a stale value written
 last, a wrong chain constant, one of `alias-chain`'s pages on another frame, T counting twice, SF reading another stack register, DR7 written disabled, B's last
-immediate stale, every vCPU's T on vCPU 0's frame, vCPU 0 never dropping T's old translation, `l1-direct`'s, `sys-drop`'s and
-`flush-stubs`' vCPUs never dropping theirs, `cr3-list`'s never loading CR3 in step (e)); the run must then end
-red. `--expect-fail` (with `--mutate`: the family's negative-control entries) passes exactly when every run's oracle
-found a problem and no run failed any other way.
-
-Writes DIR/u4.json and DIR/results.json; exit status 1 on any failure."""
+immediate stale, every vCPU's T on vCPU 0's frame, `stop-at-fast`'s stop behind the payload, vCPU 0 never dropping T's old translation, `l1-direct`'s, `sys-drop`'s and
+`flush-stubs`' vCPUs never dropping theirs, `cr3-list`'s never loading CR3 in step (e)); each check then
+passes exactly when its run's oracle found a problem and the run failed no other way."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-from testkit import program_harness  # noqa: E402
-from testkit import launch  # noqa: E402
-import argparse, json, os, types
+import functools
+from dataclasses import dataclass, field as dataclass_field
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
-import run_slice1_vm as vm, run_slice3_vm as s3, smp, programs as P  # noqa: E402
+import smp, programs as P, vcpu_checks  # noqa: E402
 from models import segment_model as sm  # noqa: E402
-import testkit.results as tkr  # noqa: E402
-from run_k1 import hooks_build, link_check_runtime  # noqa: E402
+from testkit.driver import Check, Driver, Group, Run  # noqa: E402
+from testkit import program_harness  # noqa: E402
+from k1_counters import counter_checks, counter_value
+from multi_vcpu_program import (AREA, CNT, CODE, FIRST, GDT, GPR, HI, HIGH_TABLES, H_DB, H_END, H_EXIT, H_IPI, IDT,
+                                IDTR, LEAF2M, LEAF4K, NONLEAF, RES, RSP0, SHARED, STACK, TABLES, TSS, USTACK, VALS,
+                                gate, gprs, lab, qwords, tables, to_user)
 
 # ---- Layout (all below 4 MiB, guest-physical = linear except the `xas-link` high pages) ----------------------------
-CODE = lambda v: 0x110000 + 0x4000 * v        # vCPU v's program (handlers at fixed offsets, its end last)
-H_IPI, H_DB, H_EXIT, H_END = 0x3800, 0x3880, 0x3900, 0x3980
 H_SVC, VEC_SVC = 0x3700, 0x81                  # a case's own CPL 0 service for its CPL 3 code (`svc`: INT 0x81)
-AREA = lambda v: 0x300000 + 0x10000 * v       # +0 IDT, +0x1000 IDTR, +0x2000 counts by vector (+0x800 the last #DB RIP),
-IDT, IDTR, CNT = (lambda v: AREA(v)), (lambda v: AREA(v) + 0x1000), (lambda v: AREA(v) + 0x2000)
-GDT, TSS, RSP0 = (lambda v: AREA(v) + 0x3000), (lambda v: AREA(v) + 0x4000), (lambda v: AREA(v) + 0x6000)
-USTACK, VALS, RES = (lambda v: AREA(v) + 0x8000), (lambda v: AREA(v) + 0x9000), (lambda v: AREA(v) + 0x9100)
-STACK = lambda v: 0x3A1000 + 0x1000 * v       # top of vCPU v's stack (its page below)
-SHARED = 0x3D0000                              # flags: READY + 8v, DONE + 8v, SIG, GO, ...
 READY, DONE, SIG, GO, LINKED, ARR = SHARED, SHARED + 0x100, SHARED + 0x200, SHARED + 0x208, SHARED + 0x210, SHARED + 0x218
-TABLES = 0x3C0000                              # PML4, PDPT, PD, PT (low)
-HIGH_TABLES = 0x390000                         # xas-link: vCPU v's PML4, PDPT, PD, PT at + 0x4000 v
-NONLEAF, LEAF4K, LEAF2M = 0x27, 0x67, 0xE7
 FP = 0x140000                                  # the storm's function page(s)
 PA, PB = 0x150000, 0x151000                    # guard-xkill: A, B's page
 BA = 0x158000                                  # bp-adopt
 CH, NF = 0x160000, 512                         # herd's chain
 LP = 0x168000                                  # link-peer
 XS, XT = 0x170000, (lambda v: 0x171000 + 0x1000 * v)   # xas-link frames
-HI = 0x80_0000_0000                            # xas-link: S at HI + 0x1100 (frame XS), T at HI + 0x2100 (frame XT(v))
 SF, UCODE = 0x17F000, (lambda v: 0x180000 + 0x1000 * v)  # spec-mix
 VEC_IPI = 0x50
-GPR = ('rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi', 'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15')
 
 CASES = {'xsmc-storm': ('direct', 'in-page', 'checked', 'guarded', 'computed', 'crossing', 'ram-alias', 'dma', 'one-region'),
          'herd': ('base',), 'link-peer': ('base',), 'link-fast': ('base', 'pic'), 'link-moved': ('base',), 'stop-at-fast': ('sys-cpuid', 'nop-cpuid', 'miss-ind', 'guard-miss'), 'spec-mix': ('base',), 'bp-adopt': ('base',),
@@ -170,32 +156,6 @@ CASES = {'xsmc-storm': ('direct', 'in-page', 'checked', 'guarded', 'computed', '
          'l1-direct': ('base', 'off', 'rate'), 'sys-drop': ('base',), 'cr3-list': ('base',), 'alias-chain': ('base',),
          'global-dirty': ('base',), 'flush-stubs': ('base', 'pic'), 'frame-sys': ('base', 'barriers'),
          'ldmxcsr-fast': ('base', 'no-afp', 'accurate', 'trap32', 'watch')}
-
-
-def gate(addr, dpl=0):
-    lo = addr & 0xffff | 0x08 << 16 | (0x8e | dpl << 5) << 40 | (addr >> 16 & 0xffff) << 48
-    return lo.to_bytes(8, 'little') + (addr >> 32).to_bytes(8, 'little')
-
-
-def qwords(entries, count=512):
-    return b''.join(entries.get(k, 0).to_bytes(8, 'little') for k in range(count))
-
-
-def tables(n, high=None):
-    """(memory items, CR3 per vCPU). `high(v)`: {page index under HI: frame} for a vCPU's own PML4."""
-    pml4, pdpt, pd, pt = TABLES, TABLES + 0x1000, TABLES + 0x2000, TABLES + 0x3000
-    mem = [(pdpt, qwords({0: pd | NONLEAF})), (pd, qwords({0: pt | NONLEAF, 1: 0x200000 | LEAF2M})),
-           (pt, qwords({k: (k << 12) | LEAF4K for k in range(256, 512)}))]
-    if not high:
-        return mem + [(pml4, qwords({0: pdpt | NONLEAF}))], [pml4] * n
-    cr3 = []
-    for v in range(n):
-        b = HIGH_TABLES + 0x4000 * v
-        mem += [(b, qwords({0: pdpt | NONLEAF, (HI >> 39) & 511: (b + 0x1000) | NONLEAF})),
-                (b + 0x1000, qwords({0: (b + 0x2000) | NONLEAF})), (b + 0x2000, qwords({0: (b + 0x3000) | NONLEAF})),
-                (b + 0x3000, qwords({k: f | LEAF4K for k, f in high(v).items()}))]
-        cr3.append(b)
-    return mem, cr3
 
 
 def program(v, cr3, body, svc=None, tail='    nop\n'):
@@ -274,12 +234,6 @@ def description(n, bodies, cr3, memory=(), funcs=(), svc=False, gates=None):
 
 
 # ---- Guest snippets ---------------------------------------------------------------------------------------------
-_lab = [0]
-
-
-def lab(stem):
-    _lab[0] += 1
-    return f'.{stem}{_lab[0]}'
 
 
 def wait_eq(addr, value):
@@ -336,9 +290,6 @@ def reader(v, call, imm):
 """
 
 
-FIRST = '    test r14, r14\n    jnz {l}\n    mov r14d, {tag}\n    mov r15d, eax\n'   # the first mismatch: where (r14), what (r15)
-
-
 def check(want, tag):
     """eax must be `want`; else r9 counts it (and r14, r15 record the first: `tag`, eax)."""
     l = lab('c')
@@ -347,10 +298,6 @@ def check(want, tag):
 
 def wait_readers(n, flag=READY):
     return ''.join(wait_eq(flag + 8 * j, 1) for j in range(1, n))
-
-
-def gprs(c):
-    return {r: smp.num(x) for r, x in zip(GPR, c['gpr'])}
 
 
 def user_mode(v):
@@ -366,12 +313,6 @@ def user_mode(v):
     mem = [(GDT(v), bytes(image)), (GDT(v) + 0x100, (0x3f).to_bytes(2, 'little') + GDT(v).to_bytes(8, 'little')),
            (TSS(v), bytes(tss)), (RSP0(v) - 0x1000, bytes(0x1000)), (USTACK(v) - 0x1000, bytes(0x1000))]
     return mem, f'    lgdt [{GDT(v) + 0x100:#x}]\n    mov eax, 0x30\n    ltr ax\n'
-
-
-def to_user(v, target, cs=0x23, rflags=0x3202):
-    """IRETQ to `target` at CPL 3 (64-bit by default; RFLAGS IF = 1, IOPL = 3: the readers' STI and CLI run there)."""
-    return (f'    push 0x1b\n    mov rax, {USTACK(v):#x}\n    push rax\n    push {rflags:#x}\n    push {cs:#x}\n    mov rax, {target}\n'
-            '    push rax\n    iretq\n')
 
 
 def user_body(v, text):
@@ -2073,14 +2014,22 @@ def link_moved(n, variant, mutate):
 
 def stop_at_fast(n, variant, mutate):
     """Verify fast dispatch paths (sys_fast, try_frame_sys NOP_RUN, miss_fast, non-PIC guard_miss_fast) honor vCPU0
-    s.stop_at even when vCPU1 has already warmed the target RIP into the shared cache."""
+    s.stop_at even when vCPU1 has already warmed the target RIP into the shared cache. `mutate`: vCPU0's stop lies behind the
+    payload, so it runs the payload as one that missed its stop would."""
     if n < 2:
         return []
     tail0 = {'sys-cpuid': '    cpuid\n', 'nop-cpuid': '    nop\n    nop\n', 'miss-ind': '    nop\n', 'guard-miss': '    nop\n'}[variant]
     x_addr = CODE(0) + H_END + {'sys-cpuid': 2, 'nop-cpuid': 2, 'miss-ind': 1, 'guard-miss': 1}[variant]
     # Payload placed right at x_addr (= stop_at of vCPU0): marks r15d=1 before returning; must NOT run on vCPU0.
     cpuid_prefix = '    xor eax, eax\n    cpuid\n' if variant in ('sys-cpuid', 'nop-cpuid') else ''
-    x_bytes = P.asm(f"org {x_addr:#x}\n{cpuid_prefix}    mov r15d, 1\n    ret\n")
+    payload = f'{cpuid_prefix}    mov r15d, 1\n'
+    x_bytes = P.asm(f"org {x_addr:#x}\n{payload}    ret\n")
+    x_mem = (x_addr, x_bytes)
+    if mutate:   # the payload is the end of vCPU0's own program; only its `ret` is left for x_mem, a block of its own as x_addr is
+        payload += '    jmp short $ + 2\n'
+        x_bytes = P.asm(f"org {x_addr:#x}\n{payload}    ret\n")
+        tail0 += payload
+        x_mem = (x_addr + len(x_bytes) - 1, x_bytes[-1:])
 
     def judge(g):
         if g[0]['r15'] != 0:
@@ -2093,7 +2042,7 @@ def stop_at_fast(n, variant, mutate):
         funcs = [(PA, P.asm(f"org {PA:#x}\n    jmp {x_addr:#x}\n"))]
         umem0, body0 = user_body(0, wait_nonzero(READY) + f'    xor r15d, r15d\n    call {PA:#x}\n')
         umem1, body1 = user_body(1, f'    call {PA:#x}\n    call {PA:#x}\n    xor r15d, r15d\n    mov qword [{READY:#x}], 1\n')
-        mem += umem0 + umem1 + [(x_addr, x_bytes)]
+        mem += umem0 + umem1 + [x_mem]
         bodies = [body0, body1] + ['' for _ in range(2, n)]
         return [dict(tag=variant, cr3=cr3, bodies=bodies, tails=[tail0] + ['    nop\n'] * (n - 1), funcs=funcs,
                      memory=mem, sets={'debug.translation.pic': 'off'}, shape=False, judge=judge, counters=[])]
@@ -2112,7 +2061,7 @@ def stop_at_fast(n, variant, mutate):
     )
     bodies = [b0, b1] + ['' for _ in range(2, n)]
     return [dict(tag=variant, bodies=bodies, tails=[tail0] + ['    nop\n'] * (n - 1), funcs=[],
-                 memory=[(x_addr, x_bytes)], sets={'debug.translation.pic': 'off'}, shape=False,
+                 memory=[x_mem], sets={'debug.translation.pic': 'off'}, shape=False,
                  judge=judge, counters=[])]
 
 
@@ -2121,72 +2070,29 @@ BUILD = {'flush-stubs': flush_stubs, 'alias-chain': alias_chain, 'cr3-list': cr3
 
 
 # ---- Running and judging ------------------------------------------------------------------------------------------
-def field(obj, name):
-    """A dotted name inside nested objects (`resets.breakpoint`), or a sum of such (`resets.code+resets.l2`); a list
-    ([supervisor, user]) counts as its sum. None when any part is absent."""
-    if '+' in name:
-        parts = [field(obj, x) for x in name.split('+')]
-        return None if None in parts else sum(parts)
-    for part in name.split('.'):
-        obj = obj.get(part) if isinstance(obj, dict) else None
-    return sum(obj) if isinstance(obj, list) else obj if isinstance(obj, int) else None
 
 
-def counter_value(out, cpus, where, name):
-    """Summed over vCPUs; None when absent. `unified`: the run's object, or each vCPU's (`stats.k1.unified` on u23)."""
-    if where == 'unified':
-        if isinstance(out.get('unified'), dict):
-            return field(out['unified'], name)
-        found = [c['stats'].get('unified') or c['stats'].get('k1', {}).get('unified') for c in cpus]
-        found = [f for f in found if isinstance(f, dict)]
-        if not found or any(field(f, name) is None for f in found):
-            return None
-        return sum(field(f, name) for f in found)
-    vals = [field(c['stats'] if where == 'stats' else c['stats'].get('k1', {}), name) for c in cpus]
-    return None if None in vals else sum(vals)
-
-
-def counter_checks(out, checks, block):
-    """Each check (where, name, op, bound[, 'default-block' | 'block-1']); the last forms only at the default block
-    size, or only at block size 1."""
-    cpus = out.get('cpus') or [out]
-    res = {}
-    for where, name, op, bound, *only in checks:
-        if only and (block if only[0] == 'default-block' else not block):
-            continue
-        got = counter_value(out, cpus, where, name)
-        if isinstance(bound, tuple):   # (another counter times a factor)
-            bw, bn, factor = bound
-            other = counter_value(out, cpus, bw, bn)
-            key = f'{where}.{name} {op} {factor} * {bw}.{bn}'
-            bound = None if other is None else factor * other
-        else:
-            key = f'{where}.{name} {op} {bound}'
-        if got is None or bound is None:
-            res[key] = 'skip: counter absent'
-        else:
-            ok = got >= bound if op == '>=' else got <= bound
-            res[key] = 'pass' if ok else f'fail: {got}'
-    return res
-
-
-def run_one(a, case, n, block, r):
+def run_of(case, n, block, r):
+    """(the run of `r` at `n` vCPUs and block size limit `block`, each vCPU's end)."""
     mem, cr3 = (r['memory'], r['cr3']) if 'cr3' in r else tables(n)
     mem = mem + ([] if 'cr3' in r else r.get('memory', []))
     tails = r.get('tails') or ['    nop\n'] * n
     bodies = [program(v, cr3[v], body, r.get('svc'), tails[v]) for v, body in enumerate(r['bodies'])]
     text, ends = description(n, bodies, cr3, mem, r['funcs'], svc='svc' in r, gates=r.get('gates'))
     name = f"{case}-{r['tag']}/n{n}/b{block}"
-    work = a.out / 'work' / name.replace('/', '-')
     extra = list(r.get('extra', [])) + ['--compile-deadline-ms', '30000']
-    host, runtime = (a.host, a.runtime)
+    build = 'natemu'
     if r.get('s3b'):
-        host, runtime = hooks_build(a)
+        build = 'hooks'
         extra += ['--s3b-test', r['s3b']]
     elif r.get('link_check_runtime'):
-        runtime = link_check_runtime(a)
-    rc, out, err = s3.driver(host, runtime, a.fexc, text, work, extra + ([str(block)] if block else []), timeout=a.timeout,
-                             sets=launch.sets(r.get('sets', {})), shape=r.get('shape', True), launch=a.launch)
+        build = 'link-check-runtime'
+    options = (*(program_harness.CODE_SHAPE if r.get('shape', True) else []), *extra, *([str(block)] if block else []))
+    return Run(name, text, options, sets=r.get('sets', {}), build=build, deadline=300), ends
+
+
+def judge_run(r, block, ends, rc, out, err, strict_counters):
+    """(problems, those of them the oracle found, counters, metrics) of one run."""
     problems, counters, metrics, oracle = [], {}, {}, []
     if rc != 0 or not out:
         problems.append(f'driver exit {rc}: {err.strip()[-600:]}')
@@ -2195,7 +2101,7 @@ def run_one(a, case, n, block, r):
         for v, c in enumerate(cpus):
             if c['stop'] != 'reached' or smp.num(c['rip']) != ends[v]:
                 problems.append(f"cpu{v} stopped {c['stop']} {c['reason']} at {c['rip']} (end {ends[v]:#x})")
-            problems += [f'cpu{v} {p}' for p in s3.per_vcpu_checks(c) if 'host requests' not in p]
+            problems += [f'cpu{v} {p}' for p in vcpu_checks.per_vcpu_checks(c) if 'host requests' not in p]
         if r.get('check_links'):   # (`debug.translation.check_links`: the host's self-check, one line a vCPU)
             ok, failed = err.count('check_links ok'), err.count('check_links FAILED')
             if failed or ok != len(cpus):
@@ -2206,52 +2112,46 @@ def run_one(a, case, n, block, r):
         counters = counter_checks(out, r['counters'], block)
         cpus_ = out.get('cpus') or [out]
         metrics = {f'{w}.{m}': counter_value(out, cpus_, w, m) for w, m in r.get('metrics', [])}
-        if a.strict_counters:
+        if strict_counters:
             problems += [f'counter {k}: {v}' for k, v in counters.items() if v.startswith('fail')]
-    print(f"{name}: {'ok' if not problems else problems} counters {counters}" + (f' metrics {metrics}' if metrics else ''), flush=True)
-    return {'name': name, 'problems': problems, 'counters': counters, 'metrics': metrics, 'oracle': oracle}
+    return problems, oracle, counters, metrics
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--case', required=True, choices=sorted(CASES))
-    ap.add_argument('--variant', help='one variant (default: all of the case\'s)')
-    ap.add_argument('--cpus', type=int, nargs='+', default=[1, 2, 4])
-    ap.add_argument('--blocks', type=int, nargs='+', default=[0, 1], help='block size limits (0: the default)')
-    ap.add_argument('--strict-counters', action='store_true', help='a failed counter check fails the case')
-    ap.add_argument('--mutate', action='store_true', help='the negative control: the oracle must fail')
-    ap.add_argument('--expect-fail', action='store_true', help='with --mutate: pass exactly when every run\'s oracle failed and nothing else did')
-    ap.add_argument('--timeout', type=int, default=300)
-    ap.add_argument('--host', type=pathlib.Path)
-    ap.add_argument('--runtime', type=pathlib.Path)
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    if not (a.host and a.runtime):
-        a.host, a.runtime = program_harness.release_build()
-    a.hooks_host = a.hooks_runtime = None
-    variants = [a.variant] if a.variant else CASES[a.case]
-    report = []
-    for variant in variants:
-        for n in a.cpus:
-            for block in a.blocks:
-                for r in BUILD[a.case](n, variant, a.mutate):
-                    report.append(run_one(a, a.case, n, block, r))
-    failures = [f"{e['name']}: {p}" for e in report for p in e['problems']]
-    if a.expect_fail:
-        # The negative control: each run passes when the oracle found a problem and nothing else did (its findings are
-        # kept as `oracle`; what the framework judges, `problems`, is then empty).
-        for e in report:
-            other = [p for p in e['problems'] if p not in e['oracle']]
-            e['problems'] = ['the oracle found nothing'] if not e['oracle'] and not other else [f'not the oracle: {p}' for p in other]
-        failures = [f"{e['name']}: {p}" for e in report for p in e['problems']]
-    (a.out / 'u4.json').write_text(json.dumps({'case': a.case, 'mutate': a.mutate, 'report': report}, indent=1) + '\n')
-    tkr.from_report(report, failures).write(a.out / 'results.json')
-    return int(bool(failures))
+class U4(Driver):
+    @dataclass
+    class Params:
+        case: str
+        variant: str = ''                       # one variant ('': all of the case's)
+        cpus: list = dataclass_field(default_factory=lambda: [1, 2, 4])
+        blocks: list = dataclass_field(default_factory=lambda: [0, 1])      # block size limits (0: the default)
+        strict_counters: bool = False           # a failed counter check fails the run's check
+        mutate: bool = False                    # the negative control: the oracle must fail, and nothing else
 
+    @functools.cache
+    def built(self, case, variant, n, mutate):
+        return BUILD[case](n, variant, mutate)
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+    def groups(self, ctx, case):
+        p = case.params
+        if p.variant and p.variant not in CASES[p.case]:
+            raise ValueError(f"variant {p.variant}: {p.case} has {', '.join(CASES[p.case])}")
+        for variant in [p.variant] if p.variant else CASES[p.case]:
+            for n in p.cpus:
+                for block in p.blocks:
+                    for k, r in enumerate(self.built(p.case, variant, n, p.mutate)):
+                        run, ends = run_of(p.case, n, block, r)
+                        yield Group(run.name, runs=(run,), data=(variant, n, block, k, ends))
+
+    def judge(self, ctx, case, group, results):
+        p, res = case.params, results[group.name]
+        variant, n, block, k, ends = group.data
+        r = self.built(p.case, variant, n, p.mutate)[k]         # (built again: an oracle is a closure, which cannot be stored)
+        err = res.stderr[-1800:] if res.status == 'timeout' else res.stderr[-2000:]
+        problems, oracle, counters, metrics = judge_run(r, block, ends, res.status, res.report, err, p.strict_counters)
+        note = f'counters {counters}' + (f' metrics {metrics}' if metrics else '')
+        if p.mutate:
+            # The negative control: each run passes when the oracle found a problem and nothing else did.
+            note += f' oracle {oracle}'
+            other = [p for p in problems if p not in oracle]
+            problems = ['the oracle found nothing'] if not oracle and not other else [f'not the oracle: {p}' for p in other]
+        yield Check(group.name, 'fail' if problems else 'match', problems, note)

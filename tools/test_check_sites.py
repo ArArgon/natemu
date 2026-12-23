@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / 'fexc'))
-import check_sites as C
+import access_sites as C
 
 
 class BitTestSites(unittest.TestCase):

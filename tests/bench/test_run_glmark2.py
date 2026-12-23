@@ -1,6 +1,7 @@
 """run_glmark2's console parsing, its verdict on a boot, the summary and the appended cpio."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import shlex, sys, unittest
+import shlex, sys, tempfile, types, unittest
+from unittest import mock
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import run_glmark2 as g
 
@@ -35,9 +36,14 @@ class Parse(unittest.TestCase):
         r = g.parse(console(validate=['Success'] * 9 + ['Failure']))
         self.assertEqual(r['validation']['conditionals'], 'Failure')
         self.assertEqual(g.problems(r, 'native', True, 4), ['validation failed: conditionals Failure'])
-        ok = g.parse(console(validate=['Success', 'Unknown'] * 5))
+        ok = g.parse(console(validate=['Success'] * 7 + ['Unknown'] * 3))
         self.assertEqual(g.problems(ok, 'native', True, 4), [])
-        self.assertEqual(g.problems(g.parse(console()), 'native', True, 4), ['validation ran no scene'])
+        names = ', '.join(n for n, _ in g.SCENES)
+        self.assertEqual(g.problems(g.parse(console()), 'native', True, 4), [f'validation missing: {names}'])
+        self.assertEqual(g.problems(g.parse(console(validate=['Success'] * 7)), 'native', True, 4),
+                         ['validation missing: jellyfish, refract, conditionals'])
+        unknown = g.problems(g.parse(console(validate=['Unknown'] * 10)), 'native', True, 4)
+        self.assertEqual(unknown, ['validation failed: ' + ', '.join(f'{n} Unknown' for n in sorted(n for n, _ in g.SCENES[:7]))])
 
     def test_a_boot_that_did_not_finish_or_ran_other_code_does_not_count(self):
         self.assertIn('scenes missing: conditionals', g.problems(g.parse(console(fps=FPS[:9], score=None, end=False)), 'native', False, 4))
@@ -47,6 +53,23 @@ class Parse(unittest.TestCase):
         self.assertEqual(g.problems(g.parse(console(caps='sse4.1', width='128 bits')), 'sse4.1', False, 4), [])
         self.assertEqual(g.problems(g.parse(console(rc=1)), 'native', False, 4), ['glmark2 exit status [1]'])
         self.assertEqual(g.problems(g.parse(console()), 'native', False, 2), ['guest saw 4 CPUs, not 2'])
+
+
+class Boot(unittest.TestCase):
+    def test_a_natemu_boot_records_its_system_instruction_counts(self):
+        class Vm:
+            def __init__(self, binary, launch, work, sets):
+                work.mkdir(); (work / 'stderr.log').write_text('natemu-system-counts vcpu 0 stack 0 kinds 7:3 cold_exits 0\n')
+                pathlib.Path(launch.get('serial.output')).write_text(console())
+                self.proc = types.SimpleNamespace(args=[], poll=lambda: 0, returncode=0)
+            def start(self): pass
+            def stop(self): pass
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(g, 'Natemu', Vm):
+            out = pathlib.Path(d); (out / 'launch.toml').write_text('')
+            args = types.SimpleNamespace(emu='natemu', out=out, launch=out / 'launch.toml', kernel='k', vcpus=4, ram=4, cap=5, natemu='n', natemu_set=[])
+            r = g.boot_local(args, 1, out / 'initrd', 'x')
+        self.assertEqual(r['system_counts']['kinds'], {'7': 3})
+        self.assertEqual(g.problems(r, 'native', False, 4), [])
 
 
 class Summary(unittest.TestCase):

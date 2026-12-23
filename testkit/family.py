@@ -15,12 +15,26 @@ covers; a family's `rules.py` decides which cases apply to a variant (R2.13); th
     input = "i8"
     reference = "qemu"                                 # qemu | x86 (seeding only)
     matrix = { "engine.fp" = ["fast", "accurate"], "host.afp" = [true, false] }
-    needs = { cores = 1 }                              # cores, exclusive + why, perf, dedicated, network
+    needs = { cores = 1 }                              # cores, exclusive + why, perf, mixed
+    uses = ["nasm"]                                    # tools, builds, inputs, downloads (testkit.uses); a case adds its own
     smoke = ["i8-forms-000"]                           # or true: every case
     batch = 64
-    [suite.launch]                                     # runner and bench suites: natemu's launch table, rendered
-    machine = { vcpus = 1 }                            #   to {out}/launch.toml and passed as {launch} (testkit.launchfile);
-    [suite.cases.<name>.launch]                        #   a case's own table is merged over it
+
+A test written as a driver (testkit/driver.py) names its class instead of a harness and a kind; its checks are in checks.lock:
+
+    [[suite]]
+    name = "slice1"
+    driver = "slice1_faults:Slice1Faults"              # MODULE:CLASS, a module of this folder
+    matrix = { "param.max_block" = [0, 1] }            # `param.x` sets a parameter
+    params = { ... }                                   # the driver's Params; a case's own are merged over them
+    timeout = 3600                                     # seconds one group may take
+    batch = 500                                        # groups per worker process
+    [suite.launch]                                     # natemu's launch table (testkit.launchfile)
+    machine = { vcpus = 1 }
+    [suite.cases.<name>.launch]                        # merged over the suite's
+    [suite.cases.<name>]                               # DRIVER_CASE says which keys
+    smoke = 32                                         # that many checks spread over the list, or true
+    why_long = "..."                                   # what the time buys, once recorded at over 100 s
 """
 import dataclasses
 import functools
@@ -28,6 +42,7 @@ import importlib
 import importlib.util
 import itertools
 import pathlib
+import re
 import tomllib
 from typing import Callable
 
@@ -44,8 +59,6 @@ class Needs:
     exclusive: bool = False
     why: str = ''
     perf: bool = False
-    dedicated: bool = False
-    network: bool = False
     # with `perf` and more cores than the Mac has performance cores: take the whole machine instead (vCPU threads then run on
     # efficiency cores too). Never on an M1, whose efficiency cores have no TSO: there the claim stays unsatisfiable.
     mixed: bool = False
@@ -68,11 +81,14 @@ class Suite:
     reference: str | None = None
     matrix: dict = dataclasses.field(default_factory=dict)
     needs: Needs = Needs()
+    uses: list = dataclasses.field(default_factory=list)       # tools, builds, inputs, downloads (testkit.uses); a case adds its own
     smoke: object = False
     batch: int = 1
     judge: str | None = None
     params: dict = dataclasses.field(default_factory=dict)
-    rerun: int = 0
+    driver: str = ''            # MODULE:CLASS (testkit/driver.py); then `harness` is 'driver'
+    timeout: float = 3600       # driver suites: seconds one group may take
+    rerun: str = ''             # why a failed case runs once more, and the work that tracks it (testkit/flaky.py)
     launch: dict = dataclasses.field(default_factory=dict)     # [suite.launch]: natemu's launch table (testkit.launchfile)
     extra: dict = dataclasses.field(default_factory=dict)
 
@@ -105,12 +121,32 @@ class Variant:
 
 SUITE_KEYS = {f.name for f in dataclasses.fields(Suite)} - {'extra', 'needs'}
 KINDS = {'deterministic', 'judged', 'bench', 'units'}
+# What a driver's case may say, and what its suite may beside the fields of Suite: a misspelled key must not pass unread.
+DRIVER_CASE = {'uses', 'params', 'smoke', 'needs', 'launch', 'timeout', 'rerun', 'why_long', 'control', 'seed_only', 'driver'}
+DRIVER_SUITE = SUITE_KEYS - {'harness', 'input', 'reference', 'judge'} | {'needs', 'tier', 'cases'}
 
 
 def _load_module(path: pathlib.Path, name: str):
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
     return mod
+
+
+def driver_suite(path, s: dict) -> dict:
+    """The suite, checked: every key known, `smoke` and `why_long` of the right kind."""
+    where = f'{path}: suite {s.get("name")}'
+    if not re.fullmatch(r'\w+:\w+', s['driver']): raise FamilyError(f'{where}: driver = "MODULE:CLASS"')
+    if s.get('kind', 'judged') not in ('judged', 'bench'): raise FamilyError(f'{where}: a driver\'s kind is judged or bench')
+    if bad := set(s) - DRIVER_SUITE: raise FamilyError(f'{where}: unknown {sorted(bad)}')
+    if not s.get('cases'): raise FamilyError(f'{where}: no cases')
+    for c, t in s['cases'].items():
+        if bad := set(t) - DRIVER_CASE: raise FamilyError(f'{where}: case {c}: unknown {sorted(bad)}')
+        if 'driver' in t and not re.fullmatch(r'\w+:\w+', t['driver']): raise FamilyError(f'{where}: case {c}: driver = "MODULE:CLASS"')
+        k = t.get('smoke', s.get('smoke', False))
+        if not (isinstance(k, bool) or isinstance(k, int) and k > 0):
+            raise FamilyError(f'{where}: case {c}: smoke is a count or true')
+        if 'why_long' in t and not str(t['why_long']).strip(): raise FamilyError(f'{where}: case {c}: why_long = "what the time buys"')
+    return s
 
 
 @functools.cache
@@ -121,11 +157,14 @@ def load(path: pathlib.Path) -> Family:
     name = fam.get('name') or path.parent.name
     suites = []
     for s in d.get('suite', []):
+        if 'driver' in s: s = {'kind': 'judged', 'harness': 'driver', **driver_suite(path, s)}
         needs = dict(s.get('needs', {}))
         if needs.get('exclusive') and not needs.get('why'):
             raise FamilyError(f'{path}: suite {s.get("name")}: exclusive needs a why')
-        if needs.get('dedicated'): needs['perf'] = True
         if s.get('kind') not in KINDS: raise FamilyError(f'{path}: suite {s.get("name")}: kind must be one of {sorted(KINDS)}')
+        for where, t in ((s.get('name'), s), *((f'{s.get("name")}/{c}', t) for c, t in s.get('cases', {}).items())):
+            if 'rerun' in t and not (isinstance(t['rerun'], str) and t['rerun'].strip()):
+                raise FamilyError(f'{path}: {where}: rerun = "<the reason, and the work that tracks it>"')
         known = {k: v for k, v in s.items() if k in SUITE_KEYS}
         suites.append(Suite(**known, needs=Needs(**needs), extra={k: v for k, v in s.items() if k not in SUITE_KEYS | {'needs'}}))
     rules = None

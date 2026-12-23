@@ -6,9 +6,9 @@ every one (and mutations of it) and compares each result with the digest kept be
     admission_corpus.py --fexc FEXC --stream REQUESTS.stream --out crates/host/tests/admission-corpus/boot.corpus
         [--cpl0 N] [--cpl3 N]
 
-The stream is debug.translation.record_requests' format (tools/fexc/replay.py): the `fexc-replay` case records one (1 vCPU, the Debian
-kernel to a busybox power-off, with boot-i386's 32-bit program); `tools/natemu-test run tests/static -k "fexc-replay and
-not order" --keep-outputs` keeps it as `out/fexc-replay/requests.stream` in the run's folder. Kept: every request for
+The stream is debug.translation.record_requests' format (tools/fexc/replay.py): the `fexc-replay` suite records one (1 vCPU, the Debian
+kernel to a busybox power-off, with boot-i386's 32-bit program); `tools/natemu-test run tests/static -k "fexc-replay and base" --keep-outputs`
+keeps it as `requests.stream` in the group's folder under `out/`. Kept: every request for
 32-bit code, and every k-th of the 64-bit ones at CPL 0 and at CPL 3 (k per kind, so that about N of each are kept), each
 RIP and bytes once, whose reply holds an object. The corpus is fixed bytes once written: admission is a function of them,
 so the test needs neither fexc nor a boot, and a new fexc changes nothing it checks. The file (zlib-compressed): b'NATADMC1', u32 count, then
@@ -17,7 +17,7 @@ u32 object length, the source (the request's bytes up to the reply's extent), th
 import argparse, hashlib, pathlib, struct, sys, zlib
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import replay  # noqa: E402
+import fexc_compile  # noqa: E402
 
 MAGIC = b'NATADMC1'
 
@@ -48,14 +48,14 @@ def main():
     for _, args, _ in requests(a.stream): total[kind(flags_of(args))] += 1
     every = {'bits32': 1, 'cpl0': max(1, total['cpl0'] // a.cpl0), 'cpl3': max(1, total['cpl3'] // a.cpl3)}
     nth = {'bits32': 0, 'cpl0': 0, 'cpl3': 0}
-    server = replay.serve(a.fexc)
+    server = fexc_compile.serve(a.fexc)
     seen, out = set(), []
     for rec, args, data in requests(a.stream):
         fl = flags_of(args)
         nth[kind(fl)] += 1
         if nth[kind(fl)] % every[kind(fl)]: continue
         rip = int(args[args.index(b'--rip') + 1], 0)
-        reply = replay.answer(server, rec)
+        reply = fexc_compile.answer(server, rec)
         code, json_len, obj_len, extent, _ = struct.unpack_from('<5I', reply, 0)
         obj = reply[20 + json_len:20 + json_len + obj_len]
         src = data[:min(len(data), extent)]

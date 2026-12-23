@@ -3,7 +3,7 @@
 plan, chunk I10), judged by the SDM rules below and against natemu's own run of the same program cut before the instruction
 (run_i8_faults' harness).
 
-    tests/faults/run_i10_faults.py --fexc FEXC --out DIR [--max-block N] [--only SUBSTR]
+One check per case, fetch case and MMIO case (the driver I10Faults below, testkit/driver.py).
 
 Expected:
   - 0x67 (SDM Vol.1 3.3.7, Vol.3 4.5.1): the effective address is computed, truncated to 32 bits and zero-extended, then
@@ -25,14 +25,18 @@ Expected:
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 from testkit import program_harness  # noqa: E402
-import argparse, json, pathlib, subprocess, sys
+import json, pathlib, struct, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools/reference'))
-import run_slice1_vm as vm1, ref, fp_deviations as dev
-import run_i8_faults as i8
-from run_i5a_faults import D, CODE, NONCANON
+import ref, program_judge
+import simd_fault_program
+from dataclasses import dataclass
+import types
+import functools
+from testkit.driver import Check, Driver, Group, Run, build
+from simd_fault_program import D, CODE, NONCANON
 
-case = i8.case
+case = simd_fault_program.case
 GARBAGE = 0xdead_beef_0000_0000
 PF = lambda cr2, write, present: [14, cr2, (1 if present else 0) | (2 if write else 0) | 4]
 GP, UD, AC = [13, 0, 0], [6, 0, 0], [17, 0, 0]
@@ -51,10 +55,60 @@ FORMS = [('load32', 'mov eax, dword ptr {m}', 4, False), ('load64', 'mov rax, qw
          ('fldcw', 'fldcw word ptr {m}', 2, False), ('ldmxcsr', 'ldmxcsr dword ptr {m}', 4, False)]
 
 
+# What the no-fault forms move: distinct bytes at D + 0x100, so a wrong address (the data region repeats every 256 bytes)
+# shows. A load must deliver them, a store must change them.
+MARK = bytes((0x7b + 37 * i) & 0xff for i in range(32))
+AT = D + 0x100
+
+
+def loaded(c, name):
+    """A no-fault case made to check the value the instruction loaded or stored at `AT` (`MARK` there before it): `expect`
+    for a general register, else simd_fault_program's `want`. INVLPG moves no value."""
+    q = lambda b, i: int.from_bytes(b[8 * i:8 * i + 8], 'little')
+    le = lambda n: int.from_bytes(MARK[:n], 'little')
+    xmm = lambda i: b''.join(v.to_bytes(8, 'little') for v in simd_fault_program.XMM[i])
+    mem = lambda b, at=AT: ['mem', at, b.hex()]
+    after = lambda b: mem(b + MARK[len(b):len(b) + 8])     # the bytes stored, and the next ones unchanged
+    gpr = lambda values, copy=(): c.update(expect=values, lines=c['lines'] + list(copy))
+    c['setup'] = c['setup'] + [f'memory {AT:#x} {MARK.hex()}']
+    insn = c['lines'][0]
+    if name == 'load32': gpr({'rax': le(4)})
+    elif name == 'load64': gpr({'rax': le(8)})
+    elif name == 'movzx': gpr({'r12': le(2)}, ['mov r12, rcx'])      # simd_fault_program.AFTER writes ECX
+    elif name == 'movbe': gpr({'r12': int.from_bytes(MARK[:4], 'big')}, ['mov r12, rcx'])
+    elif name == 'ac-load32-4': gpr({'r12': q(MARK[4:8], 0)}, ['mov r12, rcx'])
+    elif name == 'push-m': gpr({'r12': le(8)}, ['pop r12'])
+    elif name == 'bt-imm':
+        c['regs'] = dict(c['regs'], r12=0xff)
+        gpr({'r12': MARK[0] >> 5 & 1}, ['setc r12b'])
+    elif name == 'cmpxchg16b': gpr({'rax': q(MARK, 0), 'r12': q(MARK, 1)}, ['mov r12, rdx'])      # unequal: RDX:RAX = it
+    elif name == 'store64': c['want'] = after((0xabcdef).to_bytes(8, 'little'))
+    elif name == 'store16': c['want'] = after((0xcdef).to_bytes(2, 'little'))
+    elif name in ('rmw32', 'lock-add'): c['want'] = after(((le(4) + 0x1234) & 0xffffffff).to_bytes(4, 'little'))
+    elif name == 'xchg': gpr({'r12': le(8), 'r13': 0x1234}, ['mov r12, rcx', f'mov r13, qword ptr [{AT:#x}]'])
+    elif name == 'inc8': c['want'] = after(bytes([(MARK[0] + 1) & 0xff]))
+    elif name == 'movdqu': c['want'] = ['reg', 1, [q(MARK, 0), q(MARK, 1)]]
+    elif name == 'vmovdqu-y': c['want'] = ['reg', 3, [q(MARK, i) for i in range(4)]]
+    elif name == 'movdqu-st': c['want'] = after(xmm(2))
+    elif name == 'vmovdqu-y-st': c['want'] = mem(xmm(4) + bytes(range(0x40, 0x50)))     # YMM4's upper half: simd_fault_program.YMMH's load
+    elif name == 'fld': c['want'], c['lines'] = mem(MARK[:8], D + 0x400), [insn, f'fstp qword ptr [{D + 0x400:#x}]']
+    elif name == 'fstp': c['want'], c['lines'] = after(struct.pack('<f', 1.0)), ['fld1', insn]
+    elif name == 'fldcw':
+        c['setup'][-1] = f'memory {AT:#x} 7f0f'
+        c['want'], c['lines'] = mem(bytes.fromhex('7f0f'), D + 0x400), [insn, f'fnstcw word ptr [{D + 0x400:#x}]']
+    elif name == 'ldmxcsr':
+        c['setup'][-1] = f'memory {AT:#x} 805f0000'
+        c['want'] = ['mxcsr', 0x5f80]
+    elif name == 'fxsave': c['want'] = mem(xmm(0), D + 0x200 + 160)      # the image at D + 0x200: its XMM0
+    elif name == 'eip': gpr({'rax': le(4)})
+    else: raise ValueError(name)
+    return c
+
+
 def gpr_case(name, insn, regs, expect, prelude=(), **k):
     """Runs to its hlt; then the general registers in `expect` must hold those values (`insn` lines split at newlines)."""
     c = case(name, insn, [], None, regs=regs, prelude=prelude, **k)
-    # i8.AFTER's `mov ecx, 1` follows: RCX is checked through a copy in R12
+    # simd_fault_program.AFTER's `mov ecx, 1` follows: RCX is checked through a copy in R12
     c['lines'] = insn.split('\n') + ['mov r12, rcx']
     c['expect'] = {('r12' if r == 'rcx' else r): v for r, v in expect.items()}
     return c
@@ -66,7 +120,11 @@ def cases():
         al = 16 if name == 'cmpxchg16b' else 1
         # a valid MXCSR / FCW (all exceptions masked) where the runs load them
         pre = {'ldmxcsr': [f'mov dword ptr [{D + 0x100:#x}], 0x1f80'], 'fldcw': [f'mov word ptr [{D + 0x100:#x}], 0x37f']}.get(name, [])
-        c = lambda tag, m, regs, want, setup=(), **k: out.append(case(f'{name}-{tag}', text.format(m=m), list(setup), want, regs=regs, prelude=pre, **k))
+        def c(tag, m, regs, want, setup=(), **k):
+            # (the loaded FCW and MXCSR are written by `loaded`: the prelude's, equal to the reset values, is left out)
+            ok = tag in ('garbage-ok', 'noncanon64-ok', 'fs-ok')
+            made = case(f'{name}-{tag}', text.format(m=m), list(setup), want, regs=regs, prelude=() if ok else pre, **k)
+            out.append(loaded(made, name) if ok else made)
         a = D + 0x1020
         # garbage upper half: the truncated address is used (a 64-bit use would be #GP: non-canonical)
         c('garbage-ok', '[edi]', {'rdi': GARBAGE | (D + 0x100)}, None)
@@ -89,7 +147,7 @@ def cases():
             c('fs-ok', 'fs:[edi]', {'rdi': GARBAGE | ((D + 0x100 - 0xffff_ffff_8000_0000) & 0xffffffff)}, None, ['fsbase 0xffffffff80000000'])
     # EIP-relative: RIP + disp truncated (CODE is 0x10000, so -0x20000 wraps to 0xfffxxxxx)
     out.append(case('eip-wrap-pf', 'mov eax, dword ptr [eip - 0x20000]', [], ['eip', -0x20000, False]))
-    out.append(case('eip-ok', f'mov eax, dword ptr [eip + {{D}}]', [], None))
+    out.append(loaded(case('eip-ok', f'mov eax, dword ptr [eip + {{D}}]', [], None), 'eip'))
     # moffs32 (67 a1 imm32), xlat (67 d7: EBX + AL)
     out.append(case('moffs-pf', '.byte 0x67, 0xa1, 0x20, 0x10, 0x20, 0x00', [f'unmap {D + 0x1000:#x}'], PF(D + 0x1020, False, False)))
     out.append(case('moffs-st-pf', '.byte 0x67, 0x48, 0xa3, 0x20, 0x10, 0x20, 0x00', [f'readonly {D + 0x1000:#x}'], PF(D + 0x1020, True, True)))
@@ -99,15 +157,16 @@ def cases():
     out.append(case('xlat64-noncanonical', 'xlatb', [], GP, regs={'rbx': GARBAGE | (D + 0x10), 'rax': 0}))
     # host-decoded memory forms with 0x67: INVLPG of a garbage-upper address runs; FXSAVE through it
     out.append(case('invlpg-garbage-ok', 'invlpg byte ptr [edi]', [], None, regs={'rdi': GARBAGE | D}, cpl=0))
-    out.append(case('fxsave-garbage-ok', 'fxsave [edi]', [], None, regs={'rdi': GARBAGE | (D + 0x200)}))
+    out.append(loaded(case('fxsave-garbage-ok', 'fxsave [edi]', [], None, regs={'rdi': GARBAGE | (D + 0x200)}), 'fxsave'))
     out.append(case('fxsave-garbage-pf', 'fxsave [edi]', [f'readonly {D + 0x1000:#x}'], PF(D + 0x1000, True, True), regs={'rdi': GARBAGE | (D + 0xf00)}))
     # #AC at CPL 3 by the truncated address
     head = ['mov rax, cr0', 'bts rax, 18', 'mov cr0, rax']
-    nop_at = CODE + len(ref.assemble('\n'.join(i8.YMMH + head)))
+    nop_at = CODE + len(ref.assemble('\n'.join(simd_fault_program.YMMH + head)))
     for tag, insn, ac in [('load32-2', 'mov ecx, dword ptr [edi + 2]', True), ('load32-4', 'mov ecx, dword ptr [edi + 4]', False),
                           ('store64-4', 'mov qword ptr [edi + 4], rcx', True), ('rep-movsd', 'rep movsd dword ptr es:[edi], dword ptr [esi]', True)]:
         out.append(case(f'ac-{tag}', insn, ['rflags 0x40202', f'switch {nop_at:#x} 3'], AC if ac else None, prelude=head + ['nop'], cpl=0,
                         regs={'rdi': GARBAGE | (D + 0x100), 'rsi': GARBAGE | (D + 0x202), 'rcx': GARBAGE | 4}))
+        if not ac: loaded(out[-1], 'ac-load32-4')
     # COR-05: the register bit index selects the operand eight bytes beyond the base; upper address bits are ignored.
     for g in ['bt dword ptr [edi], ecx', 'bts qword ptr [edi], rcx']:
         out.append(case(f'addr32-{g.split()[0]}-index-pf', g, [f'unmap {D + 0x1000:#x}'],
@@ -206,24 +265,25 @@ def fetch_cases():
 
 
 def judge(a, host, runtime, c):
-    lines = c['pre'] + c['lines'] + i8.AFTER
+    lines = c['pre'] + c['lines'] + simd_fault_program.AFTER
     want = c['want']
     if isinstance(want, list) and want[0] == 'eip':     # #PF at the truncated EIP-relative address
         code, labels = ref.assemble('\n'.join(f'{l}\nl{i}:' for i, l in enumerate(lines)), labels=True)
         end = CODE + labels[f'l{len(c["pre"])}']
         c = dict(c, want=PF((end + want[1]) & 0xffffffff, want[2], False))
-        return i8.judge(a, host, runtime, c)
+        return simd_fault_program.judge(a, host, runtime, c)
     if '{D}' in c['insn']:     # EIP-relative to D + 0x100: the displacement from the instruction's end
         code, labels = ref.assemble('\n'.join(f'{l.replace("{D}", "0")}\nl{i}:' for i, l in enumerate(lines)), labels=True)
         end = CODE + labels[f'l{len(c["pre"])}']
-        return i8.judge(a, host, runtime, dict(c, lines=[l.replace('{D}', str(D + 0x100 - end)) for l in c['lines']]))
+        c = dict(c, lines=[l.replace('{D}', str(D + 0x100 - end)) for l in c['lines']])
+        lines = c['pre'] + c['lines'] + simd_fault_program.AFTER
     if 'expect' not in c:
-        return i8.judge(a, host, runtime, c)
-    vm, offsets, err = i8.run(a, host, runtime, c, lines, c['name'])
+        return simd_fault_program.judge(a, host, runtime, c)
+    vm, offsets, err = simd_fault_program.run(a, host, runtime, c, lines, c['name'])
     if vm is None: return [f'driver: {err}']
     problems = []
     if c['want'] is None:
-        if not vm1.at_hlt(vm, CODE + offsets[-1]): return [f"did not reach hlt: {vm['stop']} {vm['reason']} {vm['fault']} rip {vm['rip']}"]
+        if not program_judge.at_hlt(vm, CODE + offsets[-1]): return [f"did not reach hlt: {vm['stop']} {vm['reason']} {vm['fault']} rip {vm['rip']}"]
     else:
         rip = CODE + offsets[len(c['pre']) + c['at']]
         got = [int(v, 0) for v in vm['fault']]
@@ -236,48 +296,46 @@ def judge(a, host, runtime, c):
     return problems
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True); ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, required=True, help='the launch file (the framework renders it from the case\'s family.toml)')
-    ap.add_argument('--max-block', type=int); ap.add_argument('--no-build', action='store_true'); ap.add_argument('--only')
-    a = ap.parse_args()
-    host, runtime = (ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else program_harness.release_build()
-    results, bad = [], 0
-    for c in cases():
-        if a.only and a.only not in c['name']: continue
-        problems = judge(a, host, runtime, c)
-        bad += bool(problems)
-        results.append({'name': c['name'], 'insn': c['insn'], 'ok': not problems, 'problems': problems})
-        if problems: print('FAIL', c['name'], '; '.join(problems)[:400], flush=True)
-    for name, rip, code, setup, want in fetch_cases():
-        if a.only and a.only not in name: continue
-        work = a.out / 'work' / name; work.mkdir(parents=True, exist_ok=True)
-        g = ' '.join(['0x0'] * 4 + ['0x3e8000'] + ['0x0'] * 11)
-        (work / 'program.txt').write_text(f'rip {rip:#x}\nrflags 0x202\ngpr {g}\ncode {code}\nregion 0x3e0000 0x10000\n' + ''.join(l + '\n' for l in setup))
-        r = subprocess.run(program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, a.launch) + ([str(a.max_block)] if a.max_block else []) +
-                           vm1.CODE_SHAPE, capture_output=True, text=True)
-        if r.returncode: problems = [f'driver: {r.stderr.strip()[-300:]}']
-        else:
-            vm = json.loads(r.stdout); got = [int(v, 0) for v in vm['fault']]
-            problems = [] if vm['stop'] == 'guest_fault' and got[:3] == want and got[3] == rip else [f"{vm['stop']} {vm['reason']} {vm['fault']}, want {want} at {rip:#x}"]
-        bad += bool(problems)
-        results.append({'name': name, 'insn': code, 'ok': not problems, 'problems': problems})
-        if problems: print('FAIL', name, '; '.join(problems)[:400], flush=True)
-    for name, asm, rbx, check, text in mmio_cases():
-        if a.only and a.only not in name: continue
-        work = a.out / 'work' / name; work.mkdir(parents=True, exist_ok=True)
-        (work / 'program.txt').write_text(text(asm, rbx))
-        r = subprocess.run(program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, a.launch) + ([str(a.max_block)] if a.max_block else []) +
-                           vm1.CODE_SHAPE, capture_output=True, text=True)
-        problems = [f'driver: {r.stderr.strip()[-300:]}'] if r.returncode else check(json.loads(r.stdout))
-        bad += bool(problems)
-        results.append({'name': name, 'insn': asm, 'ok': not problems, 'problems': problems})
-        if problems: print('FAIL', name, '; '.join(problems)[:400], flush=True)
-    dev.write_results(a.out / 'results.json', results)
-    print(f'{len(results)} cases, {len(results) - bad} as expected, {bad} not')
-    sys.exit(1 if bad else 0)
+def check_fetch(start, name, rip, code, setup, want):
+    g = ' '.join(['0x0'] * 4 + ['0x3e8000'] + ['0x0'] * 11)
+    r = start(name, f'rip {rip:#x}\nrflags 0x202\ngpr {g}\ncode {code}\nregion 0x3e0000 0x10000\n' + ''.join(l + '\n' for l in setup))
+    if r.status != 0: problems = [f'driver: {r.stderr.strip()[-300:]}']
+    else:
+        vm = json.loads(r.stdout); got = [int(v, 0) for v in vm['fault']]
+        problems = [] if vm['stop'] == 'guest_fault' and got[:3] == want and got[3] == rip else [f"{vm['stop']} {vm['reason']} {vm['fault']}, want {want} at {rip:#x}"]
+    return problems
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+
+def check_mmio(start, name, asm, rbx, check, text):
+    r = start(name, text(asm, rbx))
+    problems = [f'driver: {r.stderr.strip()[-300:]}'] if r.status != 0 else check(json.loads(r.stdout))
+    return problems
+
+
+@functools.cache
+def _by_name():
+    """{check name: (kind, the case)}"""
+    every = [(c['name'], ('case', c)) for c in cases()] + [(c[0], ('fetch', c)) for c in fetch_cases()] + [(c[0], ('mmio', c)) for c in mmio_cases()]
+    assert len(dict(every)) == len(every)
+    return dict(every)
+
+
+class I10Faults(Driver):
+    @dataclass
+    class Params:
+        max_block: int = 0                      # instructions per block; 0: no cap
+
+    def groups(self, ctx, case):
+        for name in _by_name(): yield Group(name)
+
+    def run(self, ctx, case, group):
+        kind, c = _by_name()[group.name]
+        if kind == 'case':
+            a = types.SimpleNamespace(fexc=ctx.need('fexc'), out=ctx.out, launch=ctx.launch_file, max_block=case.params.max_block)
+            host, runtime = build('natemu')
+            problems = judge(a, host, runtime, c)
+        else:
+            options = (*([str(case.params.max_block)] if case.params.max_block else []), *program_harness.CODE_SHAPE)
+            start = lambda tag, text: ctx.program(Run(tag, text, options))
+            problems = (check_fetch if kind == 'fetch' else check_mmio)(start, *c)
+        ctx.check(Check(group.name, 'fail' if problems else 'match', [str(p) for p in problems]))

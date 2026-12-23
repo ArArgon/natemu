@@ -2,10 +2,8 @@
 """geekbench-*: Geekbench 7.1.2 CPU (single-core and multi-core) under natemu or QEMU, from pinned inputs
 (docs/dev/benchmarks.md).
 
-    tests/bench/run_geekbench.py run --emu natemu|qemu --inputs IO5_INPUTS --geekbench-inputs GB_INPUTS --out DIR
-        [--vcpus 4] [--ram 8] [--boots 1] [--cap 1800]
-        [--launch LAUNCH --natemu NATEMU [--perf-log] [--natemu-set KEY=VALUE ...]]
-        [--qemu QEMU_SYSTEM]
+Driver: run_geekbench:Geekbench (tests/bench/family.toml). Parameters: emu natemu|qemu, vcpus, ram (GiB), boots, cap,
+perf_log.
 
 The guest is the stock Debian 13 cloud image IO5 boots (input io5-inputs: disk.raw, vmlinuz, initrd.img) booted with
 `mitigations=off` on both emulators (matching the other guest benchmarks), plus a second read-only virtio-blk disk
@@ -16,10 +14,8 @@ Geekbench's result upload), parses the printed Single-Core and Multi-Core scores
 Results: OUT/result.json and OUT/bench.jsonl (one summary line). Exit 0 when every boot finished and parsed both
 scores; 3 when another VM ran during a boot (contended: not comparable); 1 otherwise."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import argparse
 import json
 import re
-import signal
 import statistics
 from pathlib import Path
 
@@ -27,7 +23,13 @@ from io_common import digest, write_json
 from testkit.cache import clone
 from testkit.launch import Natemu, stop_group
 from testkit.launchfile import LaunchFile
-from run_io5 import CMDLINE, QCPU, QEMU, launch, others, serve_files, stderr_log
+from testkit.cloud_image import CMDLINE, launch
+from testkit.contention import others
+from testkit.guest_files import serve_files
+from testkit.qemu_machine import QCPU, QEMU, QMACHINE
+import dataclasses, types
+from testkit import driver as drivers, inputs as tinputs
+from testkit.driver import Check, Driver, Group
 
 GB_VERSION = '7.1.2'
 GB_TARBALL_SHA = '95bf6b6daaa69114fec0f512220e2465600151bd75af799a6548dcf427247c5f'  # = tests/resources.toml geekbench-tarball
@@ -84,7 +86,7 @@ def phase_command(args, disk: Path, gb_disk: Path, phase: str):
     if args.emu == 'natemu':
         return Natemu(args.natemu, natemu_launch(args, disk, gb_disk, phase), args.out / phase,
                       [w for kv in getattr(args, 'natemu_set', []) for w in ('--set', kv)])
-    return [args.qemu, '-nodefaults', '-machine', 'pc-i440fx-11.1,hpet=off,i8042=off,vmport=off',
+    return [args.qemu, '-nodefaults', '-machine', f'{QMACHINE},hpet=off,i8042=off,vmport=off',
             '-accel', 'tcg,thread=multi', '-cpu', QCPU, '-m', str(args.ram * 1024), '-smp', str(args.vcpus),
             '-kernel', str(args.inputs / 'vmlinuz'), '-initrd', str(args.inputs / 'initrd.img'),
             '-append', GB_CMDLINE, '-display', 'none', '-monitor', 'none', '-serial', 'stdio', '-no-reboot',
@@ -214,30 +216,28 @@ def run(args) -> int:
     return 0 if result['pass'] else 1
 
 
-def main():
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    sub = ap.add_subparsers(dest='cmd', required=True)
-    p = sub.add_parser('run')
-    p.add_argument('--emu', choices=('natemu', 'qemu'), required=True)
-    p.add_argument('--inputs', type=Path, required=True)
-    p.add_argument('--geekbench-inputs', type=Path, required=True)
-    p.add_argument('--out', type=Path, required=True)
-    p.add_argument('--launch', type=Path)
-    p.add_argument('--natemu', type=Path)
-    p.add_argument('--qemu', default=QEMU)
-    p.add_argument('--vcpus', type=int, default=4)
-    p.add_argument('--ram', type=int, default=8)
-    p.add_argument('--boots', type=int, default=1)
-    p.add_argument('--cap', type=int, default=1800)
-    p.add_argument('--perf-log', action='store_true')
-    p.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE')
-    args = ap.parse_args()
-    if args.emu == 'natemu' and (not args.launch or not args.natemu):
-        ap.error('--emu natemu requires --launch and --natemu')
-    sys.exit(run(args))
+class Geekbench(Driver):
+    @dataclasses.dataclass
+    class Params:
+        emu: str
+        vcpus: int = 4
+        ram: int = 8                    # GiB
+        boots: int = 1
+        cap: int = 1800                 # seconds per boot
+        perf_log: bool = False
 
+    def groups(self, ctx, case):
+        return [Group(case.name)]
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+    def run(self, ctx, case, group):
+        disks = ctx.out / 'inputs-src'      # writable: every boot writes a clone of disk.raw, which keeps its mode
+        tinputs.writable_clone(ctx.need('io5-inputs'), disks)
+        args = types.SimpleNamespace(**dataclasses.asdict(case.params), inputs=disks, geekbench_inputs=ctx.need('geekbench-inputs'),
+                                     out=ctx.out, launch=None, natemu=None, natemu_set=[], qemu=QEMU)
+        if args.emu == 'natemu':
+            ctx.need('natemu')
+            args.launch, args.natemu = ctx.launch_file, drivers.natemu().stub
+        if args.emu == 'qemu': args.qemu = ctx.need('qemu-system') / 'qemu-system-x86_64'
+        rc = run(args)
+        why = 'contended: another VM ran during the measurement' if rc == 3 else f'exit {rc}: see the log and result.json in {ctx.out}'
+        ctx.check(Check(case.name) if rc == 0 else Check(case.name, 'fail', [why]))

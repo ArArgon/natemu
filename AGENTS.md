@@ -63,18 +63,19 @@ should; docs-only changes and pushes of work branches need none, and the user ma
 give the details: prototype to prove the goal first, iterate on narrow runs, and pool heavy runs (gate, stress,
 benchmarks) into checkpoints rather than running them per fix. Large runs
 are split across Macs ([machines and resources](docs/dev/testing.md#machines-and-resources)), and a test's time goes into
-what it checks ([efficient tests](docs/dev/testing.md#efficient-tests)). A new
-test is a case in a family under `tests/`, not a new script; the scripts a family runs live in its folder or
-`tests/lib` ([tests/README.md](tests/README.md)) and refuse to start outside the framework. Do not start VMs outside the
+what it checks ([efficient tests](docs/dev/testing.md#efficient-tests)). Do not start VMs outside the
 framework's queue, and do not read test inputs from outside the framework's cache: it builds or downloads them into its cache.
-Retired pages ([docs/retired.md](docs/retired.md)) that run `tools/run_suite.py` or scripts under `tools/` are
-historical records; those commands no longer run.
+Older pages that run `tools/run_suite.py`, or a test script under `tools/` or `tests/` by hand, are historical records;
+those commands no longer run.
 
-A case declares natemu's launch in its `family.toml` (`[suite.launch]`, `[suite.cases.<n>.launch]`) and the framework
-renders it as `{launch}`. A script starts natemu only through `testkit.launch` (or `testkit.program_harness` for
-`run-program`) and overrides only run-time values ([A case's launch](docs/dev/testing.md#a-cases-launch)). Plumbing
-scripts share (`launch`, `results`, `program_harness`, `control_client`, `guest_userland`, `boot_timing`) lives in
-`testkit/`; `tests/lib` keeps only shared test logic.
+A new test is a case in a family under `tests/`, not a new script: [tests/README.md](tests/README.md#adding-a-test) has
+the steps, and how to move a test from an older branch. Nearly every test is a driver, a class that `family.toml` names
+([A test driver](docs/dev/testing.md#a-test-driver)); its code lives in the family's folder or `tests/lib`. A case
+declares natemu's launch in its `family.toml` (`[suite.launch]`, `[suite.cases.<n>.launch]`); the driver starts natemu
+through `ctx` and sets only run-time values ([A case's launch](docs/dev/testing.md#a-cases-launch)). What a test needs
+from outside is named in `uses`. Every check a driver makes is listed in the family's `checks.lock`: after adding,
+renaming or removing one, run `tools/natemu-test lock tests/<family>` and commit the lock, whose deleted lines are lost
+checks. Shared plumbing lives in `testkit/`; `tests/lib` keeps only shared test logic.
 `testkit/tests/test_layout.py` checks these rules and that no file outside `docs/` names the retired input folder.
 
 ### Every test is self-contained
@@ -113,11 +114,12 @@ beyond the case's noise (the spread of its repeated runs on that machine). Run a
 - **Fail fast.** Build both sides and run one short case before a long run; stop at the first difference far beyond
   the noise and find its cause first.
 
-A comparison with the page's numbers does not measure a change (they may come from another machine or another day). The A/B and what caused the difference go in the commit message, or in the plan or findings page
-of the work; an A/B on another machine is evidence there, never the page's numbers. The page may say in a sentence what
-moved a number, without the old value. An experiment (a profile, a prototype, an A/B of two builds, a case run with
-other options) may show its numbers where it is discussed, labelled as an experiment; they become the page's numbers
-once a bench case measures them.
+A comparison with the page's numbers does not measure a change (they may come from another machine or another day). The
+A/B and what caused the difference go in the commit message, or in the plan or findings page of the work; an A/B on
+another machine is evidence there, never the page's numbers. The page may say in a sentence what moved a number, without
+the old value. An experiment (a profile, a prototype, an A/B of two builds, a case run with other options) may show its
+numbers where it is discussed, labelled as an experiment; they become the page's numbers once a bench case measures
+them.
 
 ## README
 

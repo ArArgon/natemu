@@ -21,5 +21,6 @@ if [ ! -x "$venv/bin/python" ]; then
     # venv scripts embed their own path; the interpreter itself does not, so -m works from the moved folder.
 fi
 export PYTHONPATH="$repo${PYTHONPATH:+:$PYTHONPATH}"
+[ "${1-}" != --python ] || { shift; exec "$venv/bin/python" "$@"; }     # tools/vmlock.py: this Python, in the caller's folder
 cd "$repo"
 exec "$venv/bin/python" -m testkit "$@"

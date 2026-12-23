@@ -6,7 +6,7 @@
 #   remote.sh sysroot and play; Debian's python3.13 3.13.5-2+deb13u5 through apt-get source -d (the .dsc checked
 #   against the signed Sources, the orig and Debian tarballs against the .dsc), pinned in cpy/sources.sha256;
 #   cpy-remote.sh deps (CPython's build dependencies, pinned in cpy/deps-debs.sha256) and pysrc (orig + Debian's patch
-#   series, mtimes uniform); then
+#   series and timerfd-resolution.patch, mtimes uniform); then
 #   cpyt: cpy-remote.sh pybuild (cpy-build.sh, make -j4) and imgt (the build tree minus objects);
 #   cpyb: cpy-remote.sh imgb (the pristine source; the guest builds it).
 #

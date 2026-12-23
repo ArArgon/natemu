@@ -6,6 +6,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import speedometer_ab as ab
 import run_desktop as rd
 import run_speedometer as sp
+import speedometer_output  # noqa: E402
 
 HERE = pathlib.Path(__file__).parent
 EXCERPT = (HERE / 'speedometer_ab_chromium.serial').read_text(errors='replace')   # trimmed from a real desktop-kde-browser boot-1.serial
@@ -31,7 +32,7 @@ def side(boots, machine='M', ua=FF, runs=1):
 
 class Reading(unittest.TestCase):
     def test_the_chromium_results_line_in_a_console_excerpt_gives_every_suites_iterations(self):
-        d = ab.parse_json_line(EXCERPT, '/done')
+        d = speedometer_output.parse_json_line(EXCERPT, '/done')
         b = ab.boot_from_done(d)
         self.assertEqual(sorted(b['suites']), sorted(SUITES))
         self.assertEqual([round(x, 1) for x in b['suites']['TodoMVC-JavaScript-ES5']], [864.4, 188.1, 211.1, 247.9, 200.2])
@@ -41,13 +42,13 @@ class Reading(unittest.TestCase):
 
     def test_a_cut_off_or_failed_results_line_is_not_a_boot(self):
         cut = EXCERPT[:EXCERPT.index('SP /done') + 500]
-        self.assertIsNone(ab.parse_json_line(cut, '/done'))
-        self.assertIsNone(ab.boot_from_done(ab.parse_json_line('SP /done {"error":"boom"}\n', '/done')))
+        self.assertIsNone(speedometer_output.parse_json_line(cut, '/done'))
+        self.assertIsNone(ab.boot_from_done(speedometer_output.parse_json_line('SP /done {"error":"boom"}\n', '/done')))
         self.assertIsNone(ab.boot_from_done(None))
 
     def test_garbage_before_the_tag_and_a_second_line_are_fine_the_last_one_counts(self):
         text = 'xx\x00\r\nSP /done {"suites":{"a":{"mean":1,"values":[1,2]}}}\r\nnoise SP /done {"suites":{"a":{"mean":3,"values":[3,4]}}} trailing\r\n'
-        self.assertEqual(ab.boot_from_done(ab.parse_json_line(text, '/done'))['suites'], {'a': [3.0, 4.0]})
+        self.assertEqual(ab.boot_from_done(speedometer_output.parse_json_line(text, '/done'))['suites'], {'a': [3.0, 4.0]})
 
     def test_desktop_runner_keeps_the_suites_iterations_and_steps_and_the_report_has_a_table(self):
         lines = EXCERPT.replace('\r', '').splitlines() + ['SP /steps {"steps":{"TodoMVC-Vue/Adding":{"parent":"TodoMVC-Vue","mean":3.5,"values":[1,2,3.5]}}}']
@@ -90,7 +91,7 @@ class FusedLines(unittest.TestCase):
         r = rd.sp_results(self.TEXT.splitlines())
         self.assertEqual((len(r['suites']), len(r['per_iteration'])), (20, 5))
         self.assertTrue(r['steps'])
-        self.assertEqual(len(ab.boot_from_done(ab.parse_json_line(self.TEXT, '/done'))['suites']), 20)
+        self.assertEqual(len(ab.boot_from_done(speedometer_output.parse_json_line(self.TEXT, '/done'))['suites']), 20)
 
     def test_the_guest_server_starts_every_line_on_a_new_line(self):
         self.assertIn("print(f'\\nSP {self.path}", (HERE / 'speedometer' / 'serve.py').read_text())
@@ -122,6 +123,15 @@ class Loading(unittest.TestCase):
         s = ab.load_side([run], None)
         self.assertEqual((s['browser'], s['machine'], s['cases'], len(s['boots'])), ('chromium', 'M1', ['desktop-kde-browser'], 1))
         self.assertEqual(ab.load_run(run / 'bench' / 'M1' / 'desktop-kde-browser')['machine'], 'M1')
+
+    def test_a_drivers_files_are_in_its_groups_folder(self):
+        b = boot()
+        run = self.case('g', {'bench.jsonl': [self.rec(b)]}, case='speedometer-natemu/speedometer-natemu')
+        self.case('g', {'bench.jsonl': [self.rec(b)]}, case='speedometer-qemu/speedometer-qemu')
+        for r in (ab.load_run(run, 'speedometer-natemu'), ab.load_run(run / 'bench/M1/speedometer-natemu'),
+                  ab.load_run(run / 'bench/M1/speedometer-natemu/speedometer-natemu')):
+            self.assertEqual((r['case'], r['machine'], len(r['boots'])), ('speedometer-natemu', 'M1', 1))
+        with self.assertRaisesRegex(ab.Refused, 'several cases'): ab.load_run(run)
 
     def test_a_run_without_values_is_refused_and_two_cases_need_a_choice(self):
         with self.assertRaises(ab.Refused): ab.load_run(self.case('e', {'boot-1.serial': 'nothing\n'}))

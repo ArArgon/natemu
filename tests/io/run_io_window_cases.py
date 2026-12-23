@@ -1,25 +1,17 @@
 #!/usr/bin/env python3
 """Additional live window development cases using the unchanged program-driver worker.
 
-Serial N=2 cases, each capped at 120 seconds; no builds, retries or VM launch
-in --prepare-only mode. High RAM and PTE alias cases check concrete addressing /
+N=2 cases, each capped at 120 seconds; no builds or retries. High RAM and PTE alias cases check concrete addressing /
 translation outcomes; the guest invalidates the entry the window wrote (INVLPG), as software must. HLT and AP cases check native waiting plus successful window
 interleavings, not which individual grant was acknowledged in a waiting state.
 This script shares authorship with run_io_windows.py and is not independent evidence.
-Run by the io family (tests/io/family.toml, suite io-program) with --no-lock; alone it takes the VM lock itself.
+io_window_cases.py is its driver (tests/io/family.toml, suite io-window-cases).
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import testkit.results as tkr  # noqa: E402
-from testkit.launch import sets
-import argparse
-import fcntl
 import json
 import pathlib
-import subprocess
-import time
 
-import run_io_windows as windows
-from io_common import ROOT, VM_LOCK
+import ref, window_program
 CASES = ('high', 'pte', 'hlt', 'ap', 'pte-code', 'pde-code')
 A, B = 0x1122334455667788, 0x8877665544332211
 
@@ -29,8 +21,8 @@ def word(buf, index, value):
 
 
 def fixture(case, work):
-    base, code, function, ram = windows.BASE, windows.CODE, windows.FUNCTION, 0x4000000
-    stack = windows.STACK
+    base, code, function, ram = window_program.BASE, window_program.CODE, window_program.FUNCTION, 0x4000000
+    stack = window_program.STACK
     if case == 'high':
         base, code, function, ram = 0x100180000, 0x100100000, 0x100110000, 0xc0200000
     if case in ('pte', 'pte-code'): base = 0x200002
@@ -79,7 +71,7 @@ def fixture(case, work):
     iretq
 '''
         (work / 'interrupt.asm').write_text('.intel_syntax noprefix\n' + handler)
-        lines.append(f'body 0x120000 {windows.ref.assemble(handler).hex()}')
+        lines.append(f'body 0x120000 {ref.assemble(handler).hex()}')
         idt = bytearray(4096)
         vector, target = 0x40, 0x120000
         word(idt, vector * 16, target & 0xffff | 8 << 16 | 0x8e << 40 | (target >> 16 & 0xffff) << 48)
@@ -146,7 +138,7 @@ wait_ack:
     jne done
 ''' + ('    hlt\n' if case == 'hlt' else '') + '    jmp again\ndone:\n' + tail + '    nop\n'
         (work / f'cpu-{v}.asm').write_text('.intel_syntax noprefix\n' + assembly)
-        lines += [f'body {code + v * 0x1000:#x} {windows.ref.assemble(assembly).hex()}',
+        lines += [f'body {code + v * 0x1000:#x} {ref.assemble(assembly).hex()}',
                   f'region {stack + v * 0x1000:#x} 0x1000']
     for v in range(2):
         lines += ['cpu', f'rip {code + v * 0x1000:#x}', 'cpl 0', 'rflags 0x2', 'if 0']
@@ -174,7 +166,7 @@ def judge(report, case):
             errors.append(f'CPU {v} did not halt and take an interrupt')
     if io['snapshots'] != 64 or io['windows'] < 68 or not io['ordered_overlap'] or io['code_observed'] != 2:
         errors.append('window protocol checks failed')
-    if case in ('pte-code', 'pde-code'): errors.extend(windows.cache_preservation_errors(cpus))
+    if case in ('pte-code', 'pde-code'): errors.extend(window_program.cache_preservation_errors(cpus))
     before, after = io['progress_before'], io['progress_after']
     if len(before) != 2 or len(after) != 2 or any(b <= a for a, b in zip(before, after)):
         errors.append('no progress between snapshots')
@@ -185,77 +177,15 @@ def judge(report, case):
     return errors
 
 
-def run(args, case, work, config):
-    command = [str(args.host), '--config', str(args.launch), *sets({'machine.ram': hex(config['ram'])}), str(args.runtime), 'run-program', str(args.fexc),
-               str(work / 'program.txt'), str(work), '--code-shape',
-               '--io-windows', hex(config['base']), '--io-window-code', hex(config['function']), *config['extra']]
-    (work / 'command.json').write_text(json.dumps(command, indent=2) + '\n')
-    started, timed_out = time.monotonic(), False
-    with (work / 'stdout.log').open('wb') as stdout, (work / 'stderr.log').open('wb') as stderr:
-        process = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, start_new_session=True)
-        try: process.wait(timeout=120)
-        except subprocess.TimeoutExpired:
-            timed_out = True; windows.stop_group(process)
-        except BaseException:
-            windows.stop_group(process); raise
+def judge_run(case, returncode, timed_out, stderr, stdout):
     errors = []
-    if process.returncode != 0 or timed_out: errors.append('VM did not exit successfully')
-    if 'teardown: vcpus 2 joined 2 destroyed 2 vm_destroy 0 children none' not in (work / 'stderr.log').read_text(errors='replace').splitlines():
+    if returncode != 0 or timed_out: errors.append('VM did not exit successfully')
+    if 'teardown: vcpus 2 joined 2 destroyed 2 vm_destroy 0 children none' not in stderr.splitlines():
         errors.append('missing clean teardown')
     report = None
     try:
-        report = json.loads((work / 'stdout.log').read_text())
+        report = json.loads(stdout)
         errors += judge(report, case)
     except (ValueError, KeyError, TypeError, IndexError) as error:
         errors.append(f'invalid report: {error}')
-    result = {'case': case, 'pass': not errors, 'errors': errors, 'returncode': process.returncode,
-              'timeout': timed_out, 'seconds': time.monotonic() - started,
-              'io_windows': report.get('io_windows') if isinstance(report, dict) else None}
-    (work / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
-    print(f"{case}: {'PASS' if result['pass'] else 'FAIL'} {errors}", flush=True)
-    return result
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--out', required=True, type=pathlib.Path)
-    parser.add_argument('--cases', nargs='+', choices=CASES, default=list(CASES))
-    parser.add_argument('--prepare-only', action='store_true')
-    for name in ('host', 'launch', 'runtime', 'fexc'): parser.add_argument('--' + name, type=pathlib.Path)
-    parser.add_argument('--lock', type=pathlib.Path, default=VM_LOCK)
-    parser.add_argument('--no-lock', action='store_true', help='the caller holds the machine (the test framework queues the case)')
-    args = parser.parse_args()
-    if len(set(args.cases)) != len(args.cases): parser.error('duplicate cases')
-    if not args.prepare_only:
-        for name in ('host', 'launch', 'runtime', 'fexc'):
-            if getattr(args, name) is None: parser.error('--host, --launch, --runtime and --fexc are required for VM runs')
-            setattr(args, name, getattr(args, name).resolve(strict=True))
-    args.out = args.out.resolve(); args.out.mkdir(parents=True, exist_ok=True)
-    sources = [p for p in (ROOT / 'crates').rglob('*') if p.is_file()]
-    sources += [ROOT / p for p in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tests/io/run_io_window_cases.py',
-                                 'tests/io/run_io_windows.py', 'tools/reference/ref.py', 'tools/reference/flags.py')]
-    manifest = {'purpose': 'development; shared fixture authorship, separate review required', 'source_root': str(ROOT),
-                'source_sha256': {str(p.relative_to(ROOT)): windows.digest(p) for p in sorted(sources)},
-                'cases': args.cases, 'limits': {'vm_launches': 0 if args.prepare_only else len(args.cases), 'seconds_per_vm': 120},
-                'excluded': ['pending compiler', 'forced per-grant HLT/AP overlap'],
-                'artifacts': {} if args.prepare_only else {name: {'path': str(getattr(args, name)), 'sha256': windows.digest(getattr(args, name))}
-                                                           for name in ('host', 'runtime', 'fexc')}}
-    (args.out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-    prepared = []
-    for case in args.cases:
-        work = args.out / case; work.mkdir(); prepared.append((case, work, fixture(case, work)))
-    if args.prepare_only: return 0
-    results = []
-    with args.lock.open('a') as lock:
-        if not args.no_lock: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        for case, work, config in prepared:
-            results.append(run(args, case, work, config))
-            if not results[-1]['pass']: break
-    rows = [dict(r, name=r['case'], outcome='match' if r['pass'] else 'fail', diffs=r['errors']) for r in results]   # per-case rows for the framework
-    tkr.from_entries(rows).write(args.out / 'results.json')
-    return 0 if len(results) == len(args.cases) and all(r['pass'] for r in results) else 1
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    raise SystemExit(main())
+    return errors

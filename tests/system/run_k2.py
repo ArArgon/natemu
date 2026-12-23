@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """K2 checks: system instructions run from the decoded record kept in the code cache (boot-features plan, K2).
 
-    tests/system/run_k2.py --fexc FEXC --out DIR [--only cost,rdrand,xmc,coherence,rollback,nopruns,tsc,swapgs,sysfast,stifirst,stmxcsr,repbulk,repmovs,cr2,verw,gather] [--n 100000] [--reps 3]
-        [--xmc-rewrites N] [--host HOST --runtime RUNTIME]
+The driver K2 runs one part per case (`params.part`), a function of this file with the part's name: one group, whose checks are the
+part's programs.
 
 - `cost`: microseconds per loop iteration of one system instruction (CLI, STI, PUSHFQ+POPFQ, SWAPGS, RDTSC, CPUID,
   WRMSR KERNEL_GS_BASE, FLD+FSTP m80) at CPL 0 on 1 vCPU, as the slope (t(2N) - t(N)) / N of the driver's wall time
@@ -58,17 +58,21 @@
   scale and mask pattern, faults on each element with the partial state and the restart, #UD and gating, data breakpoints
   (the trap in lieu of a fault), TF, UC and device pages, TSO (see `gather`).
 
-Writes DIR/k2.json; exit status 1 on any failure."""
+The microseconds `cost` measures are the metrics of its checks."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-from testkit import launch, program_harness  # noqa: E402
-import argparse, json, os, pathlib, statistics, subprocess, sys, time
+from testkit import launch  # noqa: E402
+import json, pathlib, statistics, sys
+import re, types
+from dataclasses import dataclass
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
-import testkit.results as tkr  # noqa: E402
-import ref, run_slice1_vm as vm, programs as P, fp_deviations as dev  # noqa: E402
+from testkit.driver import Check, Driver, Group, Run  # noqa: E402
+import ref, programs as P, fp_deviations as dev  # noqa: E402
+import asmcache  # noqa: E402
+from single_vcpu_run import CODE, DATA, STACK, driver, gprs
+asmcache.install(ref)      # clang runs once per distinct text (tests/lib/asmcache.py)
 
-CODE, DATA, STACK = 0x100000, 0x300000, 0x3f0000
 F80_ONE = bytes.fromhex('0000000000000080ff3f')
 # xmc: vCPU 0 iterations between the peer's rewrites; RFLAGS.IF after X (old CLI: 0).
 XMC_K = 100
@@ -176,21 +180,6 @@ def syscall_program(user, kernel, regs, extra=''):
             f'memory {USER_GS:#x} {bytes(32).hex()}\nmemory {KERNEL_GS:#x} {bytes(32).hex()}\nregion 0x3e0000 0x10000\n{extra}')
 
 
-def driver(a, text, work, extra=(), sets=(), watchdog=600):
-    """One run-program (`watchdog` seconds, `sets` over the case's launch)."""
-    t0 = time.perf_counter()
-    run = program_harness.run_program(a, text, work, [*vm.frame_alias_args(), *extra],
-                                      [*launch.sets({'debug.run.watchdog': watchdog}), *sets], timeout=900)
-    return time.perf_counter() - t0, run.report, run.stderr[-1500:]
-
-
-def gprs(values):
-    g = [0] * 16
-    g[4] = STACK
-    for r, v in values.items(): g[r] = v
-    return 'gpr ' + ' '.join(f'{v:#x}' for v in g)
-
-
 def gp_at(out, rip, regs, cpl, flags=2, cr2=None):
     """An intercepted #GP must identify the rejected instruction and preserve its inputs."""
     fault = [int(x, 0) for x in out.get('fault', [])]
@@ -246,9 +235,10 @@ ENTROPY_WORDS = 30   # natemu_abi ENTROPY_WORDS (30 since the pool's state-page 
 def rdrand(a, report):
     """RDRAND in a loop far beyond the pool (32 words): every one succeeds (CF = 1, counted in r10), the pool refilled by
     one host exit each time it runs dry (`entropy_exits`), and the values are not all equal (r11 ORs their XOR with the first)."""
-    n, failures = 4000, []
+    n, failures, ran = 4000, [], []
+    def run(name, text): ran.append(name); return driver(a, text, a.out / name)
     code = ref.assemble('rdrand r9\nmov r12, r9\n1: rdrand rax\nadc r10, 0\nxor rax, r12\nor r11, rax\ndec r8\njnz 1b')
-    _, out, err = driver(a, f'rip {CODE:#x}\nrflags 0x2\n{gprs({8: n})}\ncode {code.hex()}\n', a.out / 'rdrand')
+    _, out, err = run('rdrand', f'rip {CODE:#x}\nrflags 0x2\n{gprs({8: n})}\ncode {code.hex()}\n')
     if out is None: failures.append(f'rdrand: driver {err}')
     else:
         g = [int(v, 0) for v in out['gpr']]
@@ -280,7 +270,7 @@ def rdrand(a, report):
         dec r8
         jnz 1b
     """)
-    _, out, err = driver(a, f'rip {CODE:#x}\nrflags 0x2\n{gprs({8: n_seed, 4: STACK})}\nregion 0x3e0000 0x10000\ncode {seed_code.hex()}\n', a.out / 'rdseed')
+    _, out, err = run('rdseed', f'rip {CODE:#x}\nrflags 0x2\n{gprs({8: n_seed, 4: STACK})}\nregion 0x3e0000 0x10000\ncode {seed_code.hex()}\n')
     if out is None: failures.append(f'rdseed: driver {err}')
     else:
         g = [int(v, 0) for v in out['gpr']]
@@ -315,13 +305,13 @@ def rdrand(a, report):
         pop r12
         and r12d, 0x8d5
     """)
-    _, out, err = driver(a, f'rip {CODE:#x}\nrflags 0x2\ncpl 0\n{gprs({4: STACK})}\nregion 0x3e0000 0x10000\ncode {pid_code.hex()}\n', a.out / 'rdpid')
+    _, out, err = run('rdpid', f'rip {CODE:#x}\nrflags 0x2\ncpl 0\n{gprs({4: STACK})}\nregion 0x3e0000 0x10000\ncode {pid_code.hex()}\n')
     if out is None: failures.append(f'rdpid: driver {err}')
     else:
         g = [int(v, 0) for v in out['gpr']]
         if out['stop'] != 'reached' or g[15] != 0x13579bdf or g[10] != g[13] or g[14] != 0x13579bdf or g[12] != 0x8d5:
             failures.append(f"rdpid: stop {out['stop']} {out['reason']} r15={g[15]:#x} r14={g[14]:#x} flags0={g[10]:#x}->{g[13]:#x} flags3={g[12]:#x}")
-    _, out, err = driver(a, f'rip {CODE:#x}\nrflags 0x2\ncpl 3\ncode 66f30fc7f8\n', a.out / 'rdpid-66-ud')
+    _, out, err = run('rdpid-66-ud', f'rip {CODE:#x}\nrflags 0x2\ncpl 3\ncode 66f30fc7f8\n')
     if out is None or out['stop'] != 'guest_fault' or [int(x, 0) for x in out.get('fault', [])[:3]] != [6, 0, 0]:
         failures.append(f"rdpid-66-ud: {err if out is None else (out['stop'], out.get('fault'))}")
     # CPUID bits + execution of PREFETCHW, CLDEMOTE, VAES, VPCLMULQDQ, AVX_VNNI (including exact VPDPBUSD/VPDPWSSD math).
@@ -361,7 +351,7 @@ def rdrand(a, report):
     # vpdpwssd per dword: 10 + 2 * (514 * 771) = 10 + 2 * 396294 = 792598.
     # vpclmulqdq (imm=0, low qwords 0x0202... * 0x0303...): check both 128-bit lanes equal!
     buf = bytes([2] * 32 + [3] * 32) + b''.join((10).to_bytes(4, 'little') for _ in range(8)) + bytes(96)
-    _, out, err = driver(a, f'rip {CODE:#x}\nrflags 0x2\ncpl 3\nxcr0 7\n{gprs({6: DATA})}\nmemory {DATA:#x} {buf.hex()}\ncode {feat_code.hex()}\n', a.out / 'new-cpu-features')
+    _, out, err = run('new-cpu-features', f'rip {CODE:#x}\nrflags 0x2\ncpl 3\nxcr0 7\n{gprs({6: DATA})}\nmemory {DATA:#x} {buf.hex()}\ncode {feat_code.hex()}\n')
     if out is None: failures.append(f'new-cpu-features: driver {err}')
     else:
         g = [int(v, 0) for v in out['gpr']]
@@ -373,7 +363,7 @@ def rdrand(a, report):
                     and (g[10] >> 22 & 1) and (g[10] >> 25 & 1) and (g[11] >> 4 & 1) and (g[12] >> 8 & 1))
         if out['stop'] != 'reached' or not cpuid_ok or len(vpcl) != 32 or vpcl[:16] != vpcl[16:] or vpcl[:16] == bytes(16) or busd != [34] * 8 or wssd != [792598] * 8:
             failures.append(f"new-cpu-features: stop {out['stop']} {out['reason']} cpuid={cpuid_ok} ({g[8]:#x},{g[9]:#x},{g[10]:#x},{g[11]:#x},{g[12]:#x}) busd={busd} wssd={wssd}")
-    report.setdefault('rdrand', {})['failures'] = failures
+    report.setdefault('rdrand', {}).update(failures=failures, ran=ran)
     return failures
 
 
@@ -3275,45 +3265,67 @@ def gather(a, report):
     return failures
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--only', type=lambda s: s.split(','), default=['cost', 'rdrand', 'xmc', 'coherence', 'rollback', 'nopruns', 'tsc', 'swapgs', 'sysfast', 'stifirst', 'stmxcsr', 'repbulk', 'repmovs', 'cr2', 'verw', 'gather'])
-    ap.add_argument('--n', type=int, default=100_000)
-    ap.add_argument('--reps', type=int, default=3)
-    ap.add_argument('--cost-rows', type=lambda s: s.split(','), default=None, help='cost: only these rows')
-    ap.add_argument('--xmc-rewrites', type=int, default=2000, help='xmc: rewrites, each checked (one per XMC_K or more iterations of vCPU 0)')
-    ap.add_argument('--host', type=pathlib.Path, help='the host binary, or the directory holding it (keeps its name out of the command line)')
-    ap.add_argument('--runtime', type=pathlib.Path)
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    if a.host and a.host.is_dir(): a.host = a.host / 'natemu-host'
-    if not (a.host and a.runtime): a.host, a.runtime = program_harness.release_build()
-    report, failures = {}, []
-    if 'cost' in a.only: failures += cost(a, report)
-    if 'rdrand' in a.only: failures += rdrand(a, report)
-    if 'xmc' in a.only: failures += xmc(a, report)
-    if 'coherence' in a.only: failures += coherence(a, report)
-    if 'rollback' in a.only: failures += rollback(a, report)
-    if 'nopruns' in a.only: failures += nopruns(a, report)
-    if 'tsc' in a.only: failures += tsc(a, report)
-    if 'swapgs' in a.only: failures += swapgs(a, report)
-    if 'sysfast' in a.only: failures += sysfast(a, report)
-    if 'stifirst' in a.only: failures += stifirst(a, report)
-    if 'stmxcsr' in a.only: failures += stmxcsr(a, report)
-    if 'repbulk' in a.only: failures += repbulk(a, report)
-    if 'repmovs' in a.only: failures += repmovs(a, report)
-    if 'cr2' in a.only: failures += cr2(a, report)
-    if 'verw' in a.only: failures += verw(a, report)
-    if 'gather' in a.only: failures += gather(a, report)
-    (a.out / 'k2.json').write_text(json.dumps(report, indent=1) + '\n')
-    tkr.from_groups(report).write(a.out / 'results.json')
-    for f in failures: print('FAIL', f)
-    sys.exit(1 if failures else 0)
+def checks(part, g) -> dict:
+    """{check: Check} of a part's report `g`. `cost`, `rdrand` and `xmc` name the program in each failure line; the others
+    judge each run (`ok`, `problems`). A failure line of no known program is a check `PART/?`, which no group announces: it fails."""
+    out = {}
+    if part in ('cost', 'rdrand', 'xmc'):
+        names = {'cost': lambda: g['rows'], 'rdrand': lambda: g['ran'], 'xmc': lambda: [f"{x['mode']}-b{x['block']}" for x in g['runs']]}[part]()
+        lines = {n: [] for n in names}
+        for f in g['failures']:
+            m = re.match({'cost': r'cost ([^ :]+)', 'rdrand': r'([^ :]+): ', 'xmc': r'xmc (\S+) block=(\w+): '}[part], f)
+            lines.setdefault('-b'.join(m.groups()) if m else '?', []).append(f)
+        return {f'{part}/{n}': Check(f'{part}/{n}', 'fail' if fs else 'match', fs) for n, fs in lines.items()}
+    for x in g['runs']:
+        parts = [x['case']]
+        if x.get('vcpus') is not None: parts.append(f"v{x['vcpus']}")
+        if 'block' in x: parts.append(f"b{x['block']}")
+        name = f"{part}/{'-'.join(parts)}"
+        if name in out: raise ValueError(f'two runs are named {name}')
+        if not x['ok']: out[name] = Check(name, 'fail', [str(p) for p in x.get('problems') or [x]])
+        elif x.get('excluded'): out[name] = Check(name, 'excluded', [f"excluded by name: {', '.join(sorted(x['excluded']))}"])
+        else: out[name] = Check(name)
+    if part == 'verw' and 'verw/table-agree' not in out:        # recorded only when the block sizes differ
+        ran = all(not re.match('driver: |stop ', str(d)) for b in (None, 1) for d in out[f'verw/table-{b}'].diffs[:1])
+        out['verw/table-agree'] = Check('verw/table-agree') if ran else Check('verw/table-agree', 'fail', ['not compared: a table run did not end'])
+    return out
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+class K2(Driver):
+    @dataclass
+    class Params:
+        part: str                               # cost, rdrand, xmc, ...: the function that runs and judges it
+        n: int = 100_000                        # cost: iterations of a loop (and twice as many)
+        reps: int = 3                           # cost: timed repetitions
+        cost_rows: list | None = None           # cost: only these rows
+        xmc_rewrites: int = 2000                # xmc: rewrites, each checked (one per XMC_K or more iterations of vCPU 0)
+        guest_state_alias: str | None = None    # run-program's --guest-state-alias
+
+    def part(self, ctx, case, out) -> dict:
+        """The part's report; without `ctx` no program runs, and it tells only which checks there are."""
+        def start(text, work, extra, sets, watchdog):
+            if ctx is None: return 0.0, None, 'not run'
+            alias = ['--guest-state-alias', p.guest_state_alias] if p.guest_state_alias else []
+            words = [*launch.sets({'debug.run.watchdog': watchdog}), *sets]
+            name = '-'.join(work.relative_to(out).parts[1:]) or work.name
+            r = ctx.program(Run(name, text, (*alias, *extra), dict(w.split('=', 1) for w in words[1::2]), deadline=900))
+            return r.elapsed, r.report, r.stderr[-1500:]
+        p, report = case.params, {}
+        PARTS[p.part](types.SimpleNamespace(**vars(p), start=start, out=out), report)
+        return report[p.part]
+
+    def groups(self, ctx, case):
+        yield Group(case.params.part, tuple(checks(case.params.part, self.part(None, case, ctx.out))))
+
+    def run(self, ctx, case, group):
+        g = self.part(ctx, case, ctx.out)
+        for c in checks(group.name, g).values(): ctx.check(c)
+        for name, row in g.get('rows', {}).items():
+            us = row['us_per_iteration']
+            ctx.metric('iteration', us, 'us', check=f'cost/{name}', better='lower', labels={'row': name}, note='' if us is not None else 'a run failed')
+        for name, d in g.get('l1way', {}).items():
+            ctx.metric('l1-way1-hit', d['ns_per_iteration'], 'ns', check=f'cost/{name}', better='lower', labels={'row': name},
+                       note=f"per {d['per']}; gate {d['gate_ns']} ns, {'within' if d['within_gate'] else 'NOT within'}")
+
+
+PARTS = {f.__name__: f for f in (cost, rdrand, xmc, coherence, rollback, nopruns, tsc, swapgs, sysfast, stifirst, stmxcsr, repbulk, repmovs, cr2, verw, gather)}

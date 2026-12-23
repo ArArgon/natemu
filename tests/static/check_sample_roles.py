@@ -3,7 +3,7 @@
 64-bit and 32-bit forms, compiled with the host's own options (crates/host/src/execution.rs body_with: --profile slice1,
 TRANSLATION_ARGS' --ext-conds 4, --push-run, --narrow-cmp, the `--feature NAME=0` overrides of every feature this Mac's vCPU
 lacks (admission.rs feature_overrides; afp=0 on M1 and M2), --bitness 32, an x87 guess as x87_args gives a fresh process;
-the kernel's --cpl0 --tsc --bulk), each object classified by tests/bench/sample_roles.py. Three checks per idiom:
+the kernel's --cpl0 --tsc --bulk), each object classified by tests/lib/sample_roles.py. Three checks per idiom:
 - HAND: words derived from the idiom itself (the guest-code review's anatomy and fexc's fixed register map: RAX x4, RCX x7,
   RDX x5, RBX x6, RSP x8, RDI x11, the PF and AF registers x26 and x27, the temporary x20), each with the role it must
   have: these fail when the classifier errs.
@@ -11,11 +11,11 @@ the kernel's --cpl0 --tsc --bulk), each object classified by tests/bench/sample_
   with each word's encoding, so the classifier is revised with it.
 - the guest-instruction tests the report uses (REP string bodies, VEX.256). No word may be `unknown`.
 
-    check_sample_roles.py FEXC [--print]    (--print: the sequences as compiled, to review when revising the corpus)
+Run by the framework (the driver below): one check per idiom, plus `rep tests` and `vector tests`. An idiom that differs
+prints every word with its role, to review when revising the corpus.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402
 import subprocess
-import tempfile
 
 import sample_roles as R
 
@@ -113,10 +113,8 @@ CORPUS = {
 
 
 # Each idiom's role sequence as fexc compiles it with the host's options, reviewed against the idiom; per AFP (a Mac with
-# it compiles x87 and SSE code otherwise). A Mac whose kind has no entry yet checks the HAND words only, and says so.
-# Each idiom's role sequence as fexc compiles it with the host's options, reviewed against the idiom; per AFP (a Mac with
-# it compiles x87 and SSE code otherwise). A Mac whose kind has no entry checks the HAND words and the rest only.
-WANT = {'afp': {}, 'no_afp': {
+# it compiles x87 code otherwise). Every idiom has one for both kinds: a missing entry fails.
+WANT = {'no_afp': {
     'push rbx; ret':
         'entry stack_check*2 fex_mem*2 guard_check*2 fex_alu exit_computed*2 stub*2',
     'mov [rdi+8],rax; mov [rdi],ecx; jmp':
@@ -128,6 +126,9 @@ WANT = {'afp': {}, 'no_afp': {
     'add dword [rdi+8],1; dec rcx; jnz':
         'entry fex_mem fex_alu split_check*4 fex_mem fex_alu flags fex_alu flags*2 fex_alu fex_branch '
         'exit_literal*6 split_stub*2 literal',
+    'adc dword [rdi+8],1; ret':
+        'entry nzcv_save fex_const fex_mem flags fex_alu split_check*4 fex_mem flags*2 fex_mem guard_check*2 '
+        'fex_alu flags exit_computed*2 split_stub*2 stub literal',
     'cmp rax,rbx; sete al; ret':
         'entry flags fex_alu flags fex_alu fex_mem guard_check*2 fex_alu exit_computed*2 stub',
     'movaps xmm0,[rdi]; lock add [rdi],eax; ret':
@@ -184,6 +185,21 @@ WANT = {'afp': {}, 'no_afp': {
         'fex_alu*2 fex_state fex_const fex_alu*2 fex_state*2 fex_mem guard_check*2 fex_alu exit_computed*2 '
         'stub*2 split_stub*2 stub literal',
 }}
+
+# With AFP only the x87 idioms differ: FEX reads FPSR for the denormal-operand flag around the conversion.
+WANT['afp'] = {**WANT['no_afp'],
+    '32: fld; faddp; fstp (x87 guess)':
+        'entry x87_check*5 fex_mem x87_run*18 fex_fpctl fex_branch*2 fex_fpctl fex_alu fex_state fex_alu fex_state '
+        'fex_fpctl fex_simd fex_state fex_const fex_state*2 fex_const fex_state fex_const*2 x87_check*2 fex_const '
+        'fex_simd*2 fex_fpctl fex_alu fex_state fex_simd split_check*3 fex_mem fex_const fex_state*4 fex_mem '
+        'guard_check*2 fex_alu exit_computed*2 stub*2 split_stub*2 stub',
+    '32: fld dword [eax]; faddp; fstp dword [eax]; ret':
+        'entry fex_state fex_alu*3 fex_state x87_check*2 fex_mem x87_run*18 fex_fpctl fex_branch*2 fex_fpctl fex_alu '
+        'fex_state fex_alu fex_state fex_fpctl fex_simd fex_state*2 fex_alu fex_state fex_const fex_alu*2 fex_state '
+        'x87_check*2 fex_alu fex_state fex_simd fex_state fex_alu fex_state fex_const fex_alu*2 fex_state fex_fpctl '
+        'fex_alu fex_state fex_simd split_check*3 fex_mem fex_alu*2 fex_state fex_const fex_alu*2 fex_state*2 fex_mem '
+        'guard_check*2 fex_alu exit_computed*2 stub*2 split_stub*2 stub',
+}
 
 # Words each idiom must hold, with the role the idiom gives them (derived from the idiom, not from the classifier).
 X87_RUN_TEST, MSR_FPCR_X0 = 0x3950_5380, 0xd51b_4400
@@ -257,52 +273,42 @@ def rle(roles):
     return ' '.join(r if n == 1 else f'{r}*{n}' for r, n in out)
 
 
-def main(argv):
-    if not argv: sys.exit(__doc__)
-    fexc, show = argv[0], '--print' in argv[1:]
+def idiom(fexc, d, name, afp, features):
+    """(what differs from the reviewed roles, the code, its roles) of one CORPUS entry."""
+    bits, extra, rip, hexs, must, want, tests = CORPUS[name]
+    want = WANT['afp' if afp else 'no_afp'].get(name)
+    code, guest = compile_(fexc, d, name, bits, extra, rip, hexs, features)
+    roles = R.roles(code)
+    got = rle(roles)
+    insns = code.word_insns()
+    bad = []
+    if 'unknown' in roles: bad.append('a word has no role')
+    for w, role, why in HAND.get(name, ()):
+        ws = w if isinstance(w, tuple) else (w,)
+        at = [i for i, x in enumerate(code.words) if x in ws]
+        if not at: bad.append(f'no word {ws[0]:08x} ({why})')
+        elif any(roles[i] != role for i in at): bad.append(f'{code.words[at[0]]:08x} ({why}) is {roles[at[0]]}, not {role}')
+    if missing := must - set(roles): bad.append(f'no {", ".join(sorted(missing))}')
+    if want is None: bad.append(f'no reviewed role sequence: add to WANT after reading it (--print)\n      got  {got}')
+    elif got != want: bad.append(f'roles\n      got  {got}\n      want {want}')
+    for g, kind in tests.items():
+        ib = R.insn_bytes(code, guest, g)
+        k = R.x86_rep_string(ib, bits) if kind in ('movs', 'stos') else R.x86_wide_vector(ib, bits)
+        if k != kind: bad.append(f'guest offset {g} ({ib.hex()}): {k}, not {kind}')
+    return bad, code, roles
+
+
+def rep_tests():
     failures = []
-    features = feature_overrides()
-    print('host features off:', ' '.join(features[1::2]) or 'none')
-    afp = 'afp=0' not in features
-    if not WANT['afp' if afp else 'no_afp']: print('note: no reviewed sequences for a Mac ' + ('with' if afp else 'without') + ' AFP: HAND words and the rest only')
-    with tempfile.TemporaryDirectory() as t:
-        d = pathlib.Path(t)
-        for name, (bits, extra, rip, hexs, must, want, tests) in CORPUS.items():
-            want = WANT['afp' if afp else 'no_afp'].get(name)
-            code, guest = compile_(fexc, d, name, bits, extra, rip, hexs, features)
-            roles = R.roles(code)
-            got = rle(roles)
-            insns = code.word_insns()
-            bad = []
-            if 'unknown' in roles: bad.append('a word has no role')
-            for w, role, why in HAND.get(name, ()):
-                ws = w if isinstance(w, tuple) else (w,)
-                at = [i for i, x in enumerate(code.words) if x in ws]
-                if not at: bad.append(f'no word {ws[0]:08x} ({why})')
-                elif any(roles[i] != role for i in at): bad.append(f'{code.words[at[0]]:08x} ({why}) is {roles[at[0]]}, not {role}')
-            if missing := must - set(roles): bad.append(f'no {", ".join(sorted(missing))}')
-            if want is not None and got != want: bad.append(f'roles\n      got  {got}\n      want {want}')
-            for g, kind in tests.items():
-                ib = R.insn_bytes(code, guest, g)
-                k = R.x86_rep_string(ib, bits) if kind in ('movs', 'stos') else R.x86_wide_vector(ib, bits)
-                if k != kind: bad.append(f'guest offset {g} ({ib.hex()}): {k}, not {kind}')
-            if show: print(f'{name}: {got}')
-            if bad:
-                failures.append(name)
-                print(f'FAIL {name}: ' + '; '.join(bad))
-                for i, (w, r) in enumerate(zip(code.words, roles)): print(f'      {4 * i:#06x} {w:08x} g={insns[i]} {r}')
-            else: print(f'ok   {name}')
-    # The guest tests alone, on forms the corpus does not compile.
     for ib, bits, kind in ((b'\xf3\x48\xa5', 64, 'movs'), (b'\x66\xf3\xab', 64, 'stos'), (b'\xf3\xa6', 64, None), (b'\xa4', 64, None),
                            (b'\xf3\x41\xaa', 32, None), (b'\xf3\xa5', 32, 'movs')):
         if R.x86_rep_string(ib, bits) != kind: failures.append(ib.hex()); print(f'FAIL rep test {ib.hex()} ({bits}): not {kind}')
+    return failures
+
+
+def vector_tests():
+    failures = []
     for ib, bits, kind in ((b'\xc4\xe2\x7d\x17\xc1', 64, 'vex256'), (b'\xc5\xf9\xd7\xc1', 64, None), (b'\x62\xf1\x7d\x48\x74\xc1', 64, 'evex'),
                            (b'\xc5\x00', 32, None), (b'\xc5\xfd\xd7\xc1', 32, 'vex256')):
         if R.x86_wide_vector(ib, bits) != kind: failures.append(ib.hex()); print(f'FAIL vector test {ib.hex()} ({bits}): not {kind}')
-    print(f'{len(CORPUS)} idioms, {len(failures)} failed')
-    return 1 if failures else 0
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main(sys.argv[1:]))
+    return failures

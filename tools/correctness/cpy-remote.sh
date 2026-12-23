@@ -3,7 +3,8 @@
 # WORKDIR needs remote.sh's `sysroot` and `play` stages first, and src/ holding Debian's python3.13 and glibc sources
 # (`apt-get source -d python3.13 glibc` with WORKDIR's apt configuration: checked against the signed snapshot Sources).
 #   deps      CPython's build dependencies (Debian trixie, snapshot SNAP) unpacked into the sysroot; the list in out/.
-#   pysrc     WORKDIR/pysrc: Debian's python3.13 3.13.5-2+deb13u5 (orig + Debian's patch series), every mtime set to
+#   pysrc     WORKDIR/pysrc: Debian's python3.13 3.13.5-2+deb13u5 (orig + Debian's patch series), then CPython 3.13.6's
+#             correction of test_os's timerfd limits (recipes/cpy/timerfd-resolution.patch); every mtime set to
 #             SOURCE_DATE_EPOCH (the guest image's cpio has uniform mtimes too); WORKDIR/py a copy to build in.
 #   pybuild   cpy-build.sh natively in WORKDIR/py (make -j4) into out/native-cpyb.txt.
 #   pytest K/N.. run-cpy.sh natively (the native build; all parts when none given) into out/native-cpy[-K].txt.
@@ -45,6 +46,7 @@ pysrc() {
     tar xJf src/python3.13_3.13.5.orig.tar.xz -C pysrc --strip-components=1
     tar xJf src/python3.13_3.13.5-2+deb13u5.debian.tar.xz -C pysrc
     (cd pysrc && grep -v '^#' debian/patches/series | while read -r p _; do [ -n "$p" ] && patch -p1 -s < "debian/patches/$p"; done) > "$W/log/py-patch.log" 2>&1
+    patch -p1 --no-backup-if-mismatch -d pysrc < "$here/recipes/cpy/timerfd-resolution.patch" >> "$W/log/py-patch.log" 2>&1
     rm -rf pysrc/debian; find pysrc -exec touch -h -d @$SDE {} +
     cp -a pysrc py; du -sh pysrc
 }

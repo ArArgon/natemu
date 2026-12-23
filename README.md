@@ -39,12 +39,13 @@ Check everything before building with `tools/natemu-setup check` (this installs 
 If you plan to run the test suite (`tools/natemu-test`, [testing guide](docs/dev/testing.md)), you also need:
 
 - Python 3.11 or later.
-- From Homebrew: `brew install glib pixman zstd nasm e2fsprogs` (`libslirp`, `pkg-config`, `cmake`, and `ninja` above are
+- From Homebrew: `brew install glib pixman zstd nasm e2fsprogs acpica dtc` (`libslirp`, `pkg-config`, `cmake`, and `ninja` above are
   also used).
 - Apple's `container` (`brew install container`, started with `container system start`) for tests that build Linux inputs
   or seed reference answers.
 
-Check test prerequisites too with `tools/natemu-setup check --tests`.
+Check test prerequisites too with `tools/natemu-setup check --tests`. Before a test run starts anything,
+`tools/natemu-test` also lists every tool that is missing and how to install it.
 
 ## Setup and first boot
 

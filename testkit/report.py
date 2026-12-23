@@ -13,11 +13,14 @@ CATEGORIES = {
     'exclusion-changed': ('C', 'EXCLUSION CHANGED'),
     'known-bug': ('k', 'KNOWN BUG'),                    # testkit/known_bugs.py: reported, never a gate failure
     'known-bug-passed': ('K', 'KNOWN BUG PASSED'),
-    # campaigns (testkit/harness/campaign.py): a test's own verdict, adjusted by the suite's expected and flaky lists
+    'flaky': ('~', 'FLAKY'),                            # failed, then passed on its one rerun (testkit/flaky.py): shown first
+    'missing': ('m', 'MISSING'),                        # a check that was due but not reported (crash, hang): fails
+    # a driver's checks against checks.lock (testkit/worker.py)
+    'unlocked': ('n', 'UNLOCKED'),                      # reported, but no check of its group in the lock: fails
+    'duplicate': ('d', 'DUPLICATE'),                    # reported twice: fails
+    # campaigns (testkit/harness/campaign.py): a test's own verdict, adjusted by the suite's expected list
     'expected-fail': ('x', 'EXPECTED FAIL'),            # listed in `expected` (with its reason) and failed: not a failure
-    'flaky': ('~', 'FLAKY'),                            # listed in `flaky`, failed twice (the part was rerun once)
     'unverified': ('?', 'UNVERIFIED'),                  # ran to the end, but nothing decides it is right: never a pass
-    'missing': ('m', 'MISSING'),                        # in the image's list, not in the output (crash, hang): fails
     'unexpected-pass': ('X', 'UNEXPECTED PASS'),        # listed in `expected` but passed: fails until the entry goes
     'stale-entry': ('!', 'STALE ENTRY'),                # an `expected`/`flaky` entry naming no test of the image: fails
     'changed': ('c', 'CHANGED'),                        # failed otherwise than its recorded failure (libm32): fails
@@ -26,11 +29,11 @@ CATEGORIES = {
 # (not-runnable, the machine being too small or lacking a feature, is not a failure: a gate then passes only when another machine's run covers it or a person accepts it, plugin.accepted_without).
 RUN_FAILS = ('stale-lock', 'build-failure', 'unpreparable', 'exclusion-changed')
 GATE_FAILS = ('failed', 'error', 'stale-lock', 'build-failure', 'unpreparable', 'exclusion-changed',
-              'missing', 'unexpected-pass', 'stale-entry', 'changed')
+              'missing', 'unlocked', 'duplicate', 'unexpected-pass', 'stale-entry', 'changed')
 
 
 def category(report) -> str | None:
-    return dict(report.user_properties).get('testkit')
+    return dict(getattr(report, 'user_properties', ())).get('testkit')         # a collection error's report has none
 
 
 def teststatus(report):

@@ -6,25 +6,29 @@ import pathlib
 
 import pytest
 
-from testkit import report
+from testkit import checks, report
 
 
 def pytest_addoption(parser):
     g = parser.getgroup('testkit')
-    g.addoption('--tier', default=None, choices=['smoke', 'affected', 'gate', 'campaign', 'bench', 'debug'])
+    g.addoption('--tier', default=None, choices=['smoke', 'affected', 'gate', 'campaign', 'bench', 'debug'],
+                help='which tests (default for run: affected, unless a path or test id is named)')
     g.addoption('--gate', action='store_true', help='the merge gate: every category in report.GATE_FAILS fails the run')
     g.addoption('--accept-not-runnable', action='store_true',
                 help='a person decided to pass this gate without the tests this machine cannot run (risk: high)')
     g.addoption('--base', default=None, help='base revision for --tier affected (default: merge-base with main)')
     g.addoption('--require-real', action='append', default=[], help='a host feature that must really be absent or present')
     g.addoption('--fresh', action='store_true', help='never reuse an earlier result')
-    g.addoption('--priority', default=None, choices=['interactive', 'gate'])
+    g.addoption('--priority', default=None, choices=['interactive', 'gate'], help='place in the queue (default: gate for --gate)')
     g.addoption('--diff', action='store_true', help='on a failure, seed the one case to show what differs')
     g.addoption('--keep-outputs', action='store_true', help="keep passed cases' output folders in the run folder")
+    g.addoption('--set', action='append', default=[], metavar='KEY=VALUE', dest='testkit_set',
+                help="an experiment: this natemu setting in every test of the run, over what the test wrote; param.NAME: a "
+                     'parameter of the test (docs/dev/testing.md, "Settings")')
     g.addoption('--testkit-worker', default=None, help=argparse_hidden())
     g.addoption('--testkit-report', default=None, help=argparse_hidden())
-    g.addoption('--testkit-inprocess', action='store_true', help='run items in this process (no run loop)')
-    g.addoption('--testkit-prepare-only', action='store_true', help='prepare what the selection needs; run nothing')
+    g.addoption('--testkit-inprocess', action='store_true', help=argparse_hidden())     # no run loop (the framework's tests)
+    g.addoption('--testkit-prepare-only', action='store_true', help=argparse_hidden())  # `natemu-test prepare`
     g.addoption('--complete', default=None, metavar='RUN', help='with --gate: run only what the gate in run folder RUN (this commit, a '
                 'less capable machine) could not run; the verdict is that run and this one together')
     g.addoption('--with-run', action='append', default=[], help='another run folder of the same commit whose passes '
@@ -37,10 +41,15 @@ def argparse_hidden():
 
 
 def pytest_configure(config):
+    from testkit import settings
+    before = settings.RUN
+    config.add_cleanup(lambda: setattr(settings, 'RUN', before))        # a pytest inside pytest (the framework's own tests)
+    try: settings.configure(config.getoption('testkit_set'), config.getoption('gate'))
+    except settings.SettingsError as e: raise pytest.UsageError(str(e))
     if config.getoption('keep_outputs'):
         import os
-        os.environ['TESTKIT_KEEP_OUTPUTS'] = '1'       # workers inherit it (testkit.harness.runner.drop_outputs)
-    config.pluginmanager.register(Summary(), 'testkit-summary')
+        os.environ['TESTKIT_KEEP_OUTPUTS'] = '1'       # workers inherit it
+    config.pluginmanager.register(Summary(config), 'testkit-summary')
     import importlib
     config.pluginmanager.register(importlib.import_module('testkit.runloop'), 'testkit-runloop')
     config.pluginmanager.register(importlib.import_module('testkit.select'), 'testkit-select')
@@ -69,34 +78,72 @@ def pytest_report_teststatus(report: pytest.TestReport, config):
     return rep.teststatus(report)
 
 
+class Collected(set):
+    """The ids pytest's progress counts: only collected tests. A case's many results came on top (seen: 3476 %). As text: an
+    item's id and the one a report's text is parsed into differ for a name with brackets or `::` (seen: a run ending at 45 %)."""
+    def __init__(self, items):
+        super().__init__(); self.items = {i.nodeid for i in items}
+
+    def add(self, id):
+        if str(id) in self.items: super().add(str(id))
+
+
+def pytest_collection_finish(session):
+    if tr := session.config.pluginmanager.get_plugin('terminalreporter'):
+        tr._progress_nodeids_reported = Collected(session.items)
+
+
 class Summary:
     """Collects every item that did not simply pass or fail, and prints them grouped by category and reason, with
-    counts (spec R2.13, R5.4)."""
-    def __init__(self):
+    counts (spec R2.13, R5.4); writes each result to the run's checks.jsonl as it arrives (testkit/checks.py)."""
+    def __init__(self, config):
+        self.config = config
         self.items = []
+        self.settings = {}          # what --set did (testkit.settings) -> node ids
         self.outcome = {}           # nodeid -> category or pytest outcome (coverage.json)
 
     def pytest_runtest_logreport(self, report):
         from testkit import report as rep
         c = rep.category(report)
         if report.when == 'call' or (report.when == 'setup' and not report.passed) or (report.when == 'teardown' and report.failed):
-            self.outcome[report.nodeid] = c if c else report.outcome
+            if self.outcome.get(report.nodeid) not in rep.GATE_FAILS:      # a doubled name keeps its failure
+                self.outcome[report.nodeid] = c if c else report.outcome
+            self.record(report)
+        if report.when == 'call':
+            for k, note in report.user_properties:
+                if k == 'testkit-settings': self.settings.setdefault(note, []).append(report.nodeid)
         if c and (report.when == 'call' or (report.when == 'setup' and report.skipped)):
             reason = report.longrepr[2] if report.skipped and isinstance(report.longrepr, tuple) else \
                 dict(report.user_properties).get('testkit-note', '')
             self.items.append((c, report.nodeid, reason))
 
+    def record(self, report):
+        if self.config.getoption('testkit_worker'): return      # the controller writes them
+        d = os.environ.get('TESTKIT_RUN_DIR') or getattr(self.config, '_testkit_run_dir', None)
+        if d and 'family.toml::' in report.nodeid: checks.append(pathlib.Path(d), checks.line(report))
+
     def pytest_terminal_summary(self, terminalreporter):
         t = getattr(terminalreporter.config, '_testkit_timings', None)
         if t and t.get('collected'):
             import time
-            from testkit import timings
+            from testkit import durations, family, timings
             terminalreporter.section('times')
-            try: lines = timings.brief(dict(t, pytest_end=time.time()))
+            try:
+                lines = timings.brief(dict(t, pytest_end=time.time()))
+                table = durations.load()
+                if long := timings.long_without_a_reason(family.families(), {i: table[i] for i in self.outcome if i in table}):
+                    lines.append('  over 100 s without a why_long = "what the time buys" in family.toml: ' + ', '.join(long))
             except Exception as e: lines = [f'could not summarize the times: {e!r}']
             for line in lines:
                 terminalreporter.write_line(line)
             terminalreporter.write_line('  (cleanup and per-unit detail: tools/natemu-test times %s --detail)' % t['run'])
+        if self.settings:
+            from testkit import settings
+            terminalreporter.section('settings: ' + ' '.join(settings.RUN.words()))
+            for note, ids in sorted(self.settings.items()):
+                terminalreporter.write_line(f'({len(ids)}) {note}')
+                for i in ids[:3]: terminalreporter.write_line(f'    {i}')
+                if len(ids) > 3: terminalreporter.write_line(f'    ... and {len(ids) - 3} more')
         groups = {}
         for c, nodeid, reason in self.items:
             if c == 'reused': continue
@@ -104,7 +151,7 @@ class Summary:
             groups.setdefault((c, reason.removeprefix('Skipped: ')), []).append(nodeid)
         if not groups: return
         terminalreporter.section('testkit')
-        for (c, reason), ids in sorted(groups.items()):
+        for (c, reason), ids in sorted(groups.items(), key=lambda g: (g[0][0] != 'flaky', g[0])):      # flaky first
             terminalreporter.write_line(f'{c} ({len(ids)}): {reason}')
             for i in ids[:5]: terminalreporter.write_line(f'    {i}')
             if len(ids) > 5: terminalreporter.write_line(f'    ... and {len(ids) - 5} more')
@@ -122,15 +169,18 @@ def _commit():
     return r('rev-parse', 'HEAD').strip() + (('+' + hashlib.sha256(diff.encode()).hexdigest()[:12]) if diff else '')
 
 
-def write_coverage(session):
+def write_coverage(session, exitstatus):
+    """The run's outcome per test, for --with-run and --complete."""
     import json, os
-    from testkit import host
+    from testkit import host, settings
     d = os.environ.get('TESTKIT_RUN_DIR')
     s = session.config.pluginmanager.get_plugin('testkit-summary')
     if not d or s is None: return
     h = host.detect()
     (pathlib.Path(d) / 'coverage.json').write_text(json.dumps(
-        {'commit': _commit(), 'machine': h.machine_id, 'chip': h.chip, 'items': s.outcome}, indent=0))
+        {'commit': _commit(), 'machine': h.machine_id, 'chip': h.chip, 'settings': settings.RUN.words(),
+         'gate': session.config.getoption('gate') and exitstatus in (0, 1),       # one that ran to its end
+         'items': s.outcome}, indent=0))
 
 
 def accepted_without(session, tr, missing) -> bool:
@@ -160,7 +210,8 @@ def accepted_without(session, tr, missing) -> bool:
 
 
 def run_to_complete(config) -> dict | None:
-    """--complete RUN: that run's recorded outcomes {nodeid: outcome}; it must be of this commit (and the same uncommitted changes)."""
+    """--complete RUN: that run's recorded outcomes {nodeid: outcome}; it must be a finished gate of this commit (and the same
+    uncommitted changes)."""
     import json
     d = config.getoption('complete', None)
     if not d: return None
@@ -168,6 +219,8 @@ def run_to_complete(config) -> dict | None:
     if not f.exists(): raise pytest.UsageError(f'--complete: no coverage.json in {d} (a finished run folder, .natemu/runs/<id>)')
     c = json.loads(f.read_text())
     if c['commit'] != _commit(): raise pytest.UsageError(f"--complete: {d} tested {c['commit']}, this checkout is {_commit()}")
+    if c.get('settings'): raise pytest.UsageError(f"--complete: {d} ran with {' '.join(c['settings'])}, not as shipped")
+    if not c.get('gate'): raise pytest.UsageError(f'--complete: {d} is not a gate that ran to its end')
     return c['items']
 
 
@@ -178,19 +231,26 @@ def covered_elsewhere(session) -> set:
         f = pathlib.Path(d) / 'coverage.json'
         if not f.exists(): continue
         c = json.loads(f.read_text())
-        if c['commit'] != commit: continue          # same commit and the same uncommitted changes only
-        out |= {n for n, o in c['items'].items() if o in ('passed', 'reused')}
+        if c['commit'] != commit or c.get('settings'): continue     # same commit and uncommitted changes, the shipped settings
+        out |= {n for n, o in c['items'].items() if o in ('passed', 'reused', 'flaky')}
     return out
 
 
 def pytest_sessionstart(session):
-    _commit()
+    commit = _commit()
+    d = os.environ.get('TESTKIT_RUN_DIR')
+    f = pathlib.Path(d) / 'run.json' if d else None
+    if f and f.exists() and not session.config.getoption('testkit_worker'):    # the machine and commit of every result (checks.py)
+        import json
+        from testkit import host
+        h = host.detect()
+        f.write_text(json.dumps({**json.loads(f.read_text()), 'commit': commit, 'machine': h.machine_id, 'chip': h.chip}))
 
 
 @pytest.hookimpl(trylast=True)
 def pytest_sessionfinish(session, exitstatus):
-    if session.config.getoption('testkit_worker'): return
-    write_coverage(session)
+    if session.config.getoption('testkit_worker') or session.config.option.collectonly: return
+    write_coverage(session, exitstatus)
     tr = session.config.pluginmanager.get_plugin('terminalreporter')
     stats = dict(tr.stats) if tr else {}
     if not session.config.getoption('gate', False):
@@ -205,6 +265,8 @@ def pytest_sessionfinish(session, exitstatus):
     if first := run_to_complete(session.config):       # the other machine's gate counts as it was, except what this run ran for it
         theirs = [o for o in first.values() if o in report.GATE_FAILS]
         if theirs: ok, bad = False, bad + [f'{len(theirs)} not passed in the run being completed']
+        here = session.config.pluginmanager.get_plugin('testkit-summary').outcome.keys() | covered_elsewhere(session)
+        if left := [n for n, o in first.items() if o == 'not-runnable' and n not in here]: ok, bad = False, bad + [f'{len(left)} still without a result']
     if ok and session.items and stats.get('not-runnable') and not accepted_without(session, tr, stats['not-runnable']):
         ok, bad = False, [f"incomplete: {len(stats['not-runnable'])} tests did not run on this machine (options above)"]
     if not session.items:

@@ -2,21 +2,25 @@
 """Directed in-VM regression test for direct-to-SRA 4 KiB page-crossing load #PF recovery.
 
 Verifies that plain single-register 32/64/128-bit loads compiled by `fexc` directly into guest static registers
-(`mov rax, [rsi]`, `mov eax, [rsi]`, `movups xmm0, [rsi]`, `mov rax, [rax]`, `pop rbx`) preserve both the
-destination guest register (including upper 32 bits on 32-bit `mov eax`) and the base/SP register on a 4 KiB
-page-crossing `#PF`, and complete with the exact loaded value after remapping the second page and `iretq`.
+(`mov rax, [rsi]`, `mov eax, [rsi]`, `movups xmm0, [rsi]`, `movsd xmm0, [rsi]`, `mov rax, [rax]`) preserve both the
+destination guest register (including upper 32 bits on 32-bit `mov eax`) and the base register on a 4 KiB
+page-crossing `#PF`, and complete with the exact loaded value after remapping the second page and `iretq`. `pop rbx`
+(a post-indexed load through a temporary, then a move into RBX) preserves RBX and RSP the same way.
 
-Writes DIR/fexc_load_sra_fault.json and DIR/results.json; exit status 1 on any failure.
+One check per load (the driver FexcLoadSraFault below, testkit/driver.py).
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "tests" / "lib")); import testenv  # noqa: E401,E402 (tests/README.md)
 from testkit import program_harness  # noqa: E402
 from testkit.launch import sets  # noqa: E402
-import testkit.results as tkr  # noqa: E402
-import argparse, json, subprocess, tempfile
+import json, tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "tools"), str(ROOT / "tools" / "reference"), str(ROOT / "tools" / "fexc"), str(ROOT / "tools" / "bench" / "smp")]
-import check_sites, programs as P, ref, run_slice3_vm as s3, smp  # noqa: E402
+import programs as P, ref, smp, native_code  # noqa: E402
+import types
+from testkit.driver import Check, Driver, Group, build
+import asmcache  # noqa: E402
+asmcache.install(ref)      # clang runs once per distinct text (tests/lib/asmcache.py)
 
 CODE = 0x110000
 FN_ADDR = 0x120000
@@ -58,14 +62,76 @@ def _gate(addr):
     return lo.to_bytes(8, "little") + (addr >> 32).to_bytes(8, "little")
 
 
-def _check_direct_sra(fexc, insn_hex, expected_dst_prefix):
+# (name, instruction, its bytes, the data address, the prefix of the load fexc must have compiled)
+CASES = [
+    ("mov-rax-cross", "mov rax, qword ptr [rsi]", "488b06", 0x200ffc, "ldr x4, "),
+    ("mov-eax-cross", "mov eax, dword ptr [rsi]", "8b06", 0x200ffe, "ldr w4, "),
+    ("movups-xmm0-cross", "movups xmm0, xmmword ptr [rsi]", "0f1006", 0x200ff8, "ldr q16, "),
+    ("mov-rax-self-cross", "mov rax, qword ptr [rax]", "488b00", 0x200ffc, "ldr x4, "),
+    ("movsd-xmm0-cross", "movsd xmm0, qword ptr [rsi]", "f20f1006", 0x200ffc, "ldr d16, "),
+    ("pop-rbx-cross", "pop rbx", "5b", 0x200ffc, "ldr x20, [x8], #0x8"),
+]
+
+
+def _function(name, asm_insn):
+    """The code that runs the instruction under test, and that instruction's address. `pop rbx` must read the data, not
+    the caller's return address: RSP is the data address again for it, and back below the return address for `ret`."""
+    if name != "pop-rbx-cross":
+        return ref.assemble(f"{asm_insn}; ret"), FN_ADDR
+    lead = ref.assemble("add rsp, 8")
+    return lead + ref.assemble(f"{asm_insn}; mov r12, rsp; sub rsp, 16; ret"), FN_ADDR + len(lead)
+
+
+def _problems(name, addr, fault_at, log, g):
+    """What is wrong with the #PF handler's record (`log`, the LOG page) and the final general registers `g`."""
+    problems = []
+    q = lambda off: int.from_bytes(log[off:off + 8], "little")
+    pf_cnt, pf_rax, pf_rbx, pf_rsi, pf_rsp, pf_rip, pf_cr2, pf_err = (q(i * 8) for i in range(8))
+    pf_xmm0 = (q(0x40), q(0x48))
+    post_xmm0 = (q(0x80), q(0x88))
+    if pf_cnt != 1 or pf_rip != fault_at or pf_cr2 != DATA1 or pf_err != 0:
+        problems.append(f"#PF meta mismatch: cnt={pf_cnt} rip={pf_rip:#x} cr2={pf_cr2:#x} err={pf_err}")
+    if name == "mov-rax-cross":
+        if pf_rax != CANARY64 or pf_rsi != addr:
+            problems.append(f"pre-#PF clobbered: rax={pf_rax:#x} rsi={pf_rsi:#x}")
+        if g["rax"] != WANT64:
+            problems.append("post-recovery rax=%#x want %#x" % (g["rax"], WANT64))
+    elif name == "mov-eax-cross":
+        if pf_rax != CANARY64 or pf_rsi != addr:
+            problems.append(f"pre-#PF clobbered (upper 32b zeroed?): rax={pf_rax:#x} rsi={pf_rsi:#x}")
+        if g["rax"] != WANT32:
+            problems.append("post-recovery rax=%#x want %#x" % (g["rax"], WANT32))
+    elif name == "movups-xmm0-cross":
+        if pf_xmm0 != CANARY128 or pf_rsi != addr:
+            problems.append(f"pre-#PF xmm0 clobbered: {tuple(map(hex, pf_xmm0))} rsi={pf_rsi:#x}")
+        if post_xmm0 != WANT128:
+            problems.append(f"post-recovery xmm0={tuple(map(hex, post_xmm0))} want {tuple(map(hex, WANT128))}")
+    elif name == "mov-rax-self-cross":
+        if pf_rax != addr:
+            problems.append(f"pre-#PF self-base clobbered: rax={pf_rax:#x} want {addr:#x}")
+        if g["rax"] != WANT64:
+            problems.append("post-recovery rax=%#x want %#x" % (g["rax"], WANT64))
+    elif name == "movsd-xmm0-cross":
+        if pf_xmm0 != CANARY128 or pf_rsi != addr:
+            problems.append(f"pre-#PF movsd xmm0 clobbered: {tuple(map(hex, pf_xmm0))} rsi={pf_rsi:#x}")
+        if post_xmm0 != (WANT64, 0):
+            problems.append(f"post-recovery movsd xmm0={tuple(map(hex, post_xmm0))} want ({WANT64:#x}, 0x0)")
+    elif name == "pop-rbx-cross":
+        if pf_rbx != CANARY64 or pf_rsp != addr:
+            problems.append(f"pre-#PF clobbered: rbx={pf_rbx:#x} rsp={pf_rsp:#x} want rsp {addr:#x}")
+        if g["rbx"] != WANT64 or g["r12"] != addr + 8:
+            problems.append(f"post-recovery rbx={g['rbx']:#x} (want {WANT64:#x}) rsp after pop {g['r12']:#x} (want {addr + 8:#x})")
+    else:
+        problems.append(f"no judge for {name}")
+    return problems
+
+
+def _check_direct_sra(run, fexc, insn_hex, expected_dst_prefix):
     """Verify fexc actually compiled the load directly into its destination static register."""
-    out = subprocess.check_output(
-        [str(fexc), "--hex", insn_hex + "c3", "--rip", hex(FN_ADDR), "--profile", "slice1", "--push-run"]
-    ).decode()
+    out = run(fexc, "--hex", insn_hex + "c3", "--rip", hex(FN_ADDR), "--profile", "slice1", "--push-run", check=True).stdout
     d = json.loads(out)
     with tempfile.TemporaryDirectory() as td:
-        dis = check_sites.disassemble(
+        dis = native_code.disassemble(
             bytes.fromhex(d["code"]["hex"]),
             d["code"]["layout"]["code_region_end"],
             pathlib.Path(td),
@@ -77,191 +143,147 @@ def _check_direct_sra(fexc, insn_hex, expected_dst_prefix):
     return None
 
 
-def main():
-    ap = program_harness.options(__doc__)
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    host, runtime = program_harness.release_build()
+def check_load(a, host, runtime, name, asm_insn, insn_hex, addr, want_ldr):
+    """The problems of one of CASES."""
+    problems = []
+    sra_err = _check_direct_sra(a.run, a.fexc, insn_hex, want_ldr)
+    if sra_err:
+        problems.append(sra_err)
 
-    cases = [
-        ("mov-rax-cross", "mov rax, qword ptr [rsi]", "488b06", 0x200ffc, "ldr x4, "),
-        ("mov-eax-cross", "mov eax, dword ptr [rsi]", "8b06", 0x200ffe, "ldr w4, "),
-        ("movups-xmm0-cross", "movups xmm0, xmmword ptr [rsi]", "0f1006", 0x200ff8, "ldr q16, "),
-        ("mov-rax-self-cross", "mov rax, qword ptr [rax]", "488b00", 0x200ffc, "ldr x4, "),
-        ("movsd-xmm0-cross", "movsd xmm0, qword ptr [rsi]", "f20f1006", 0x200ffc, "ldr d16, "),
+    # Build main setup at CODE -> jumps to FN_ADDR -> executes faulting load -> jumps to DONE_ADDR -> hlt.
+    setup = [
+        "mov rax, cr0",
+        "and rax, -5",          # clear CR0.EM (bit 2)
+        "or rax, 2",            # set CR0.MP (bit 1)
+        "mov cr0, rax",
+        "mov rax, cr4",
+        "or rax, 0x600",        # set CR4.OSFXSR (bit 9) | CR4.OSXMMEXCPT (bit 10)
+        "mov cr4, rax",
+        f"mov rax, {IDTR:#x}",
+        "lidt [rax]",
+        f"mov rax, {TABLES:#x}",
+        "mov cr3, rax",
     ]
-
-    report, failures = [], []
-    for name, asm_insn, insn_hex, addr, want_ldr in cases:
-        problems = []
-        sra_err = _check_direct_sra(a.fexc, insn_hex, want_ldr)
-        if sra_err:
-            problems.append(sra_err)
-
-        # Build main setup at CODE -> jumps to FN_ADDR -> executes faulting load -> jumps to DONE_ADDR -> hlt.
-        setup = [
-            "mov rax, cr0",
-            "and rax, -5",          # clear CR0.EM (bit 2)
-            "or rax, 2",            # set CR0.MP (bit 1)
-            "mov cr0, rax",
-            "mov rax, cr4",
-            "or rax, 0x600",        # set CR4.OSFXSR (bit 9) | CR4.OSXMMEXCPT (bit 10)
-            "mov cr4, rax",
-            f"mov rax, {IDTR:#x}",
-            "lidt [rax]",
-            f"mov rax, {TABLES:#x}",
-            "mov cr3, rax",
+    if name in ("movups-xmm0-cross", "movsd-xmm0-cross"):
+        setup += [
+            f"mov rax, {LOG + 0x100:#x}",
+            "movups xmm0, xmmword ptr [rax]",
+            f"mov rsi, {addr:#x}",
         ]
-        if name in ("movups-xmm0-cross", "movsd-xmm0-cross"):
-            setup += [
-                f"mov rax, {LOG + 0x100:#x}",
-                "movups xmm0, xmmword ptr [rax]",
-                f"mov rsi, {addr:#x}",
-            ]
-        elif name == "mov-rax-self-cross":
-            setup += [f"mov rax, {addr:#x}"]
-        elif name == "pop-rbx-cross":
-            setup += [
-                f"mov rbx, {CANARY64:#x}",
-                f"mov rsp, {addr:#x}",
-            ]
+    elif name == "mov-rax-self-cross":
+        setup += [f"mov rax, {addr:#x}"]
+    elif name == "pop-rbx-cross":
+        setup += [
+            f"mov rbx, {CANARY64:#x}",
+            f"mov rsp, {addr:#x}",
+        ]
+    else:
+        setup += [
+            f"mov rax, {CANARY64:#x}",
+            f"mov rsi, {addr:#x}",
+        ]
+    setup += [f"mov rdx, {FN_ADDR:#x}", "call rdx"]
+    if name in ("movups-xmm0-cross", "movsd-xmm0-cross"):
+        setup += [f"mov r12, {LOG + 0x80:#x}", "movups xmmword ptr [r12], xmm0"]
+    main_bytes = ref.assemble("; ".join(setup))
+
+    fn_bytes, fault_at = _function(name, asm_insn)
+    end_rip = CODE + len(main_bytes)
+
+    # #PF handler at PF_ADDR: capture pre-fault registers BEFORE clobbering any of them!
+    # Save r15 first to LOG+0xf8? We never use r15 in FN_ADDR, so use r15 as LOG pointer!
+    pf_insns = [
+        f"mov r15, {LOG:#x}",
+        "inc qword ptr [r15]",                # +0x00: pf_cnt
+        "mov qword ptr [r15 + 0x08], rax",    # +0x08: pre-fault rax
+        "mov qword ptr [r15 + 0x10], rbx",    # +0x10: pre-fault rbx
+        "mov qword ptr [r15 + 0x18], rsi",    # +0x18: pre-fault rsi
+        "mov r14, qword ptr [rsp + 0x20]",    # pushed RSP from exception frame
+        "mov qword ptr [r15 + 0x20], r14",    # +0x20: pre-fault rsp
+        "mov r14, qword ptr [rsp + 0x08]",    # pushed RIP from exception frame
+        "mov qword ptr [r15 + 0x28], r14",    # +0x28: fault RIP
+        "mov r14, cr2",
+        "mov qword ptr [r15 + 0x30], r14",    # +0x30: CR2
+        "mov r14, qword ptr [rsp]",           # error code
+        "mov qword ptr [r15 + 0x38], r14",    # +0x38: error code
+        "movups xmmword ptr [r15 + 0x40], xmm0",  # +0x40..0x4f: pre-fault xmm0
+        # Map DATA1 (PT_HI[1] at TABLES + 0x4008) writable & invlpg
+        f"mov r14, {TABLES + 0x4008:#x}",
+        f"mov r13, {DATA1 | LEAF_RW:#x}",
+        "mov qword ptr [r14], r13",
+        f"mov r14, {DATA1:#x}",
+        "invlpg [r14]",
+        "add rsp, 8",                         # pop #PF error code
+        "iretq",
+    ]
+    pf_bytes = ref.assemble("; ".join(pf_insns))
+
+    idt_bytes = b"".join(_gate(PF_ADDR) if k == 14 else bytes(16) for k in range(256))
+    data0 = bytearray(0x1000)
+    data1 = bytearray(0x1000)
+    if name == "movups-xmm0-cross":
+        raw = WANT128[0].to_bytes(8, "little") + WANT128[1].to_bytes(8, "little")
+        data0[0xff8:0x1000] = raw[:8]
+        data1[0x000:0x008] = raw[8:]
+    elif name == "mov-eax-cross":
+        raw = WANT32.to_bytes(4, "little")
+        data0[0xffe:0x1000] = raw[:2]
+        data1[0x000:0x002] = raw[2:]
+    else:
+        raw = WANT64.to_bytes(8, "little")
+        data0[0xffc:0x1000] = raw[:4]
+        data1[0x000:0x004] = raw[4:]
+
+    log_init = bytearray(0x1000)
+    log_init[0x100:0x108] = CANARY128[0].to_bytes(8, "little")
+    log_init[0x108:0x110] = CANARY128[1].to_bytes(8, "little")
+
+    mem = _page_tables() + [
+        (DATA0, bytes(data0)),
+        (DATA1, bytes(data1)),
+        (IDT, idt_bytes),
+        (IDTR, (0xfff).to_bytes(2, "little") + IDT.to_bytes(8, "little")),
+        (LOG, bytes(log_init)),
+    ]
+    lines = [
+        "identity",
+        f"body {CODE:#x} {main_bytes.hex()}",
+        f"body {FN_ADDR:#x} {fn_bytes.hex()}",
+        f"body {PF_ADDR:#x} {pf_bytes.hex()}",
+    ] + [f"memory {a_:#x} {b_.hex()}" for a_, b_ in mem] + [
+        f"region {STACK_TOP - 0x1000:#x} 0x1000",
+        "cpu",
+        f"rip {CODE:#x}",
+        "rflags 0x2",
+        "cpl 0",
+        "if 0",
+        "gpr " + " ".join(hex(STACK_TOP) if r == "rsp" else "0x0" for r in P.REGS),
+    ]
+    text = "\n".join(lines) + "\n"
+    work = a.out / "work" / name
+    rc, out, err = program_harness.driver(
+        host, runtime, a.fexc, text, work, ["--compile-deadline-ms", "30000"],
+        timeout=60, shape=True, launch=a.launch, sets=sets({}),
+    )
+    if rc != 0 or not out:
+        problems.append(f"driver exit {rc}: {err.strip()[-600:]}")
+    else:
+        c = (out.get("cpus") or [out])[0]
+        if c["stop"] != "reached" or smp.num(c["rip"]) != end_rip:
+            problems.append("stopped %s %s at %s (want %#x)" % (c["stop"], c["reason"], c["rip"], end_rip))
         else:
-            setup += [
-                f"mov rax, {CANARY64:#x}",
-                f"mov rsi, {addr:#x}",
-            ]
-        setup += [f"mov rdx, {FN_ADDR:#x}", "call rdx"]
-        if name in ("movups-xmm0-cross", "movsd-xmm0-cross"):
-            setup += [f"mov r12, {LOG + 0x80:#x}", "movups xmmword ptr [r12], xmm0"]
-        main_bytes = ref.assemble("; ".join(setup))
-
-        fn_bytes = ref.assemble(f"{asm_insn}; ret")
-        end_rip = CODE + len(main_bytes)
-
-        # #PF handler at PF_ADDR: capture pre-fault registers BEFORE clobbering any of them!
-        # Save r15 first to LOG+0xf8? We never use r15 in FN_ADDR, so use r15 as LOG pointer!
-        pf_insns = [
-            f"mov r15, {LOG:#x}",
-            "inc qword ptr [r15]",                # +0x00: pf_cnt
-            "mov qword ptr [r15 + 0x08], rax",    # +0x08: pre-fault rax
-            "mov qword ptr [r15 + 0x10], rbx",    # +0x10: pre-fault rbx
-            "mov qword ptr [r15 + 0x18], rsi",    # +0x18: pre-fault rsi
-            "mov r14, qword ptr [rsp + 0x20]",    # pushed RSP from exception frame
-            "mov qword ptr [r15 + 0x20], r14",    # +0x20: pre-fault rsp
-            "mov r14, qword ptr [rsp + 0x08]",    # pushed RIP from exception frame
-            "mov qword ptr [r15 + 0x28], r14",    # +0x28: fault RIP
-            "mov r14, cr2",
-            "mov qword ptr [r15 + 0x30], r14",    # +0x30: CR2
-            "mov r14, qword ptr [rsp]",           # error code
-            "mov qword ptr [r15 + 0x38], r14",    # +0x38: error code
-            "movups xmmword ptr [r15 + 0x40], xmm0",  # +0x40..0x4f: pre-fault xmm0
-            # Map DATA1 (PT_HI[1] at TABLES + 0x4008) writable & invlpg
-            f"mov r14, {TABLES + 0x4008:#x}",
-            f"mov r13, {DATA1 | LEAF_RW:#x}",
-            "mov qword ptr [r14], r13",
-            f"mov r14, {DATA1:#x}",
-            "invlpg [r14]",
-            "add rsp, 8",                         # pop #PF error code
-            "iretq",
-        ]
-        pf_bytes = ref.assemble("; ".join(pf_insns))
-
-        idt_bytes = b"".join(_gate(PF_ADDR) if k == 14 else bytes(16) for k in range(256))
-        data0 = bytearray(0x1000)
-        data1 = bytearray(0x1000)
-        if name == "movups-xmm0-cross":
-            raw = WANT128[0].to_bytes(8, "little") + WANT128[1].to_bytes(8, "little")
-            data0[0xff8:0x1000] = raw[:8]
-            data1[0x000:0x008] = raw[8:]
-        elif name == "mov-eax-cross":
-            raw = WANT32.to_bytes(4, "little")
-            data0[0xffe:0x1000] = raw[:2]
-            data1[0x000:0x002] = raw[2:]
-        else:
-            raw = WANT64.to_bytes(8, "little")
-            data0[0xffc:0x1000] = raw[:4]
-            data1[0x000:0x004] = raw[4:]
-
-        log_init = bytearray(0x1000)
-        log_init[0x100:0x108] = CANARY128[0].to_bytes(8, "little")
-        log_init[0x108:0x110] = CANARY128[1].to_bytes(8, "little")
-
-        mem = _page_tables() + [
-            (DATA0, bytes(data0)),
-            (DATA1, bytes(data1)),
-            (IDT, idt_bytes),
-            (IDTR, (0xfff).to_bytes(2, "little") + IDT.to_bytes(8, "little")),
-            (LOG, bytes(log_init)),
-        ]
-        lines = [
-            "identity",
-            f"body {CODE:#x} {main_bytes.hex()}",
-            f"body {FN_ADDR:#x} {fn_bytes.hex()}",
-            f"body {PF_ADDR:#x} {pf_bytes.hex()}",
-        ] + [f"memory {a_:#x} {b_.hex()}" for a_, b_ in mem] + [
-            f"region {STACK_TOP - 0x1000:#x} 0x1000",
-            "cpu",
-            f"rip {CODE:#x}",
-            "rflags 0x2",
-            "cpl 0",
-            "if 0",
-            "gpr " + " ".join(hex(STACK_TOP) if r == "rsp" else "0x0" for r in P.REGS),
-        ]
-        text = "\n".join(lines) + "\n"
-        work = a.out / "work" / name
-        rc, out, err = s3.driver(
-            host, runtime, a.fexc, text, work, ["--compile-deadline-ms", "30000"],
-            timeout=60, shape=True, launch=a.launch, sets=sets({}),
-        )
-        if rc != 0 or not out:
-            problems.append(f"driver exit {rc}: {err.strip()[-600:]}")
-        else:
-            c = (out.get("cpus") or [out])[0]
-            if c["stop"] != "reached" or smp.num(c["rip"]) != end_rip:
-                problems.append("stopped %s %s at %s (want %#x)" % (c["stop"], c["reason"], c["rip"], end_rip))
-            else:
-                g = {r: smp.num(c["gpr"][idx]) for idx, r in enumerate(P.REGS)}
-                lb = next(smp.region_bytes(r) for r in c["memory"] if smp.num(r["addr"]) == LOG)
-                q = lambda off: int.from_bytes(lb[off:off + 8], "little")
-                pf_cnt, pf_rax, pf_rbx, pf_rsi, pf_rsp, pf_rip, pf_cr2, pf_err = (q(i * 8) for i in range(8))
-                pf_xmm0 = (q(0x40), q(0x48))
-                post_xmm0 = (q(0x80), q(0x88))
-                if pf_cnt != 1 or pf_rip != FN_ADDR or pf_cr2 != DATA1 or pf_err != 0:
-                    problems.append(f"#PF meta mismatch: cnt={pf_cnt} rip={pf_rip:#x} cr2={pf_cr2:#x} err={pf_err}")
-                if name == "mov-rax-cross":
-                    if pf_rax != CANARY64 or pf_rsi != addr:
-                        problems.append(f"pre-#PF clobbered: rax={pf_rax:#x} rsi={pf_rsi:#x}")
-                    if g["rax"] != WANT64:
-                        problems.append("post-recovery rax=%#x want %#x" % (g["rax"], WANT64))
-                elif name == "mov-eax-cross":
-                    if pf_rax != CANARY64 or pf_rsi != addr:
-                        problems.append(f"pre-#PF clobbered (upper 32b zeroed?): rax={pf_rax:#x} rsi={pf_rsi:#x}")
-                    if g["rax"] != WANT32:
-                        problems.append("post-recovery rax=%#x want %#x" % (g["rax"], WANT32))
-                elif name == "movups-xmm0-cross":
-                    if pf_xmm0 != CANARY128 or pf_rsi != addr:
-                        problems.append(f"pre-#PF xmm0 clobbered: {tuple(map(hex, pf_xmm0))} rsi={pf_rsi:#x}")
-                    if post_xmm0 != WANT128:
-                        problems.append(f"post-recovery xmm0={tuple(map(hex, post_xmm0))} want {tuple(map(hex, WANT128))}")
-                elif name == "mov-rax-self-cross":
-                    if pf_rax != addr:
-                        problems.append(f"pre-#PF self-base clobbered: rax={pf_rax:#x} want {addr:#x}")
-                    if g["rax"] != WANT64:
-                        problems.append("post-recovery rax=%#x want %#x" % (g["rax"], WANT64))
-                elif name == "movsd-xmm0-cross":
-                    if pf_xmm0 != CANARY128 or pf_rsi != addr:
-                        problems.append(f"pre-#PF movsd xmm0 clobbered: {tuple(map(hex, pf_xmm0))} rsi={pf_rsi:#x}")
-                    if post_xmm0 != (WANT64, 0):
-                        problems.append(f"post-recovery movsd xmm0={tuple(map(hex, post_xmm0))} want ({WANT64:#x}, 0x0)")
-        print("%s: %s" % (name, "ok" if not problems else problems), flush=True)
-        report.append({"name": name, "problems": problems})
-        failures += [f"{name}: {p}" for p in problems]
-
-    (a.out / "fexc_load_sra_fault.json").write_text(json.dumps({"report": report}, indent=1) + "\n")
-    tkr.from_report(report, failures).write(a.out / "results.json")
-    return int(bool(failures))
+            g = {r: smp.num(c["gpr"][idx]) for idx, r in enumerate(P.REGS)}
+            lb = next(smp.region_bytes(r) for r in c["memory"] if smp.num(r["addr"]) == LOG)
+            problems += _problems(name, addr, fault_at, lb, g)
+    return problems
 
 
-if __name__ == "__main__":
-    testenv.require_framework(__file__)
-    sys.exit(main())
+class FexcLoadSraFault(Driver):
+    def groups(self, ctx, case):
+        for c in CASES: yield Group(c[0])
+
+    def run(self, ctx, case, group):
+        a = types.SimpleNamespace(fexc=ctx.need('fexc'), out=ctx.out, launch=ctx.launch_file, run=ctx.run)
+        host, runtime = build('natemu')
+        problems = check_load(a, host, runtime, *next(c for c in CASES if c[0] == group.name))
+        ctx.check(Check(group.name, 'fail' if problems else 'match', [str(p) for p in problems]))

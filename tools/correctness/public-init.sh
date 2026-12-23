@@ -23,5 +23,7 @@ t0=$(cut -d' ' -f1 /proc/uptime)
 /ct/run-public.sh /ct "$part"
 rc=$?
 echo "CT-END suite=public part=$part rc=$rc guest_s=$(awk -v a="$t0" '{print $1-a}' /proc/uptime)"
+# poweroff -f does not wait for output still queued in the kernel: setting ttyS0's own mode again does (stty's TCSADRAIN).
+m=$(stty -F /dev/ttyS0 -g) && stty -F /dev/ttyS0 "$m"
 sync
 poweroff -f

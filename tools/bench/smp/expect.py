@@ -8,7 +8,7 @@ the captured memory regions' initial bytes with the given stores applied. smp.co
 
 `labels(text)` gives the offsets of a body's labels (from nasm's map), for registers that hold a code address
 (`lea r13, [rel .c0]`)."""
-import pathlib, re, subprocess, tempfile
+import functools, pathlib, re, subprocess, tempfile
 
 import smp
 
@@ -46,6 +46,7 @@ def q(addr, value, size=8):
     return (addr, (value & ((1 << 8 * size) - 1)).to_bytes(size, 'little'))
 
 
+@functools.cache
 def labels(text):
     """{label: offset} of the assembled body `text` (assembled at 0, as programs.asm does), from nasm's symbol map."""
     with tempfile.TemporaryDirectory() as d:

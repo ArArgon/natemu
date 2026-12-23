@@ -2,7 +2,7 @@
 """L3 checks: port I/O (IN/OUT/INS/OUTS), the I/O protection, the 16550A UART and the unassigned rule (boot-features
 plan, L3; programs in tools/bench/smp/ports.py).
 
-    tests/system/run_l3.py --fexc FEXC --out DIR [--only qemu,stress,cases,pages] [--kicks 2000]
+One check per program and block size, `PART/PROGRAM/block=B` (`pages`: one per program). The parts:
 
 - `qemu`: programs run by natemu at block sizes default and 1; final registers, the captured memory (every IN result with
   RAX preloaded, the exception log, string buffers) and the bytes the UART sent must equal the expected ones, written from
@@ -35,111 +35,93 @@ plan, L3; programs in tools/bench/smp/ports.py).
   counted, RMW/XCHG refused, strict read and write stops; a read crossing from RAM's last page; two vCPUs each filling;
   the xAPIC page disabled and in x2APIC mode (all-ones from the LAPIC, never shadowed, not counted) and a device at
   0xFEC00000, the I/O APIC's (L4a; never shadowed); the shadow drops: a write after a fill, a remap after INVLPG and after a CR3 reload (hole to
-  RAM, RAM to hole), an APIC base moved onto a filled page, and two vCPUs with different APIC bases.
-
-Writes DIR/l3.json; exit status 1 on any failure."""
+  RAM, RAM to hole), an APIC base moved onto a filled page, and two vCPUs with different APIC bases."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 from testkit import program_harness  # noqa: E402
-import argparse, json, os, pathlib, sys
+import functools, pathlib, sys
+from dataclasses import dataclass
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
-import ref, smp, answers, events, ports, run_slice1_vm as vm  # noqa: E402
-import testkit.results as tkr  # noqa: E402
-from run_slice3_vm import driver, per_vcpu_checks, body_end, vm_state, kick_checks  # noqa: E402
+import ref, smp, answers, events, ports  # noqa: E402
+from testkit.driver import Check, Driver, Group, Run  # noqa: E402
+from natemu_smp import vm_state  # noqa: E402
+from vcpu_checks import kick_checks  # noqa: E402
+from vcpu_run import ended, programs  # noqa: E402
+import asmcache  # noqa: E402
+asmcache.install(ref)      # clang runs once per distinct text (tests/lib/asmcache.py)
 
 RF = 1 << 16
 
 
-def natemu(a, prog, work, extra=(), timeout=300):
-    text = events.description(prog['natemu'], prog['hooks'])
-    for attempt in range(2):  # one retry on a concurrent hv_vm_create (0xfae94007)
-        rc, out, err = driver(a.host, a.runtime, a.fexc, text, work, list(extra), timeout=timeout, launch=a.launch)
-        if rc == 0 or 'fae94007' not in err: break
-    if rc: return None, [f'driver exit {rc}: {err.strip()[-400:]}']
-    problems = []
-    for v, c in enumerate(out['cpus']):
-        end = body_end(prog['natemu'], smp.num(prog['natemu']['cpus'][v]['rip']))
-        if c['stop'] != 'reached' or smp.num(c['rip']) != end:
-            problems.append(f"cpu{v} stopped {c['stop']} {c['reason']} at {c['rip']} (end {end:#x})")
-        problems += [f'cpu{v} ' + d for d in per_vcpu_checks(c)]
-    return out, problems
+BLOCKS = (None, 1)                                # block sizes: the default and 1
 
 
-def cmd_qemu(a, report):
+def described(prog, name, extra=(), timeout=300):
+    return Run(name, events.description(prog['natemu'], prog['hooks']), (*program_harness.CODE_SHAPE, *extra), deadline=timeout)
+
+
+def qemu_programs():
+    return [ports.uart_program(), ports.unassigned_program(), ports.strings_program()] + [ports.protection_program(n) for n in ports.IO_CONFIGS]
+
+
+def check_qemu(p, result):
     import l3_expected
-    progs = [ports.uart_program(), ports.unassigned_program(), ports.strings_program()] + [ports.protection_program(n) for n in ports.IO_CONFIGS]
-    failures = []
-    for p in progs:
-        name = p['qemu']['name']
-        want, sent = l3_expected.expected(p)        # written from the program (tests/system/l3_expected.py; equal to QEMU's answers)
-        entry = {'name': name, 'qemu_uart_bytes': len(sent) if sent is not None else None, 'runs': []}
-        for block in (None, 1):
-            out, problems = natemu(a, p, a.out / 'natemu' / f'{name}-{block}', [block] if block else [])
-            if out:
-                problems += smp.compare(p['qemu'], vm_state(p['natemu'], out), want)
-                got = bytes.fromhex(out.get('uart', ''))
-                if not answers.equal(want, 'uart', got.hex(), sent.hex() if sent is not None else None):
-                    problems.append(f'uart output {got!r} != expected {sent!r}')
-                if name.startswith('l3-unassigned'):
-                    counts = {int(e['port'], 0): (e['reads'], e['writes']) for e in out.get('ports', []) if e['unassigned']}
-                    if counts != tally(ports.UNASSIGNED_ACCESSES): problems.append(f'unassigned port counts {counts} != {tally(ports.UNASSIGNED_ACCESSES)}')
-                entry['ports'] = out.get('ports')
-                gp = [e for e in events.log(bytes.fromhex(next(m['data'] for m in out['cpus'][0]['memory'] if smp.num(m['addr']) == ports.LOG(0))))]
-                entry['exceptions'] = [(v, hex(r)) for v, _, r, *_ in gp]
-            entry['runs'].append({'block': block, 'problems': problems})
-            failures += [f'{name} block={block}: {d}' for d in problems]
-            print(f"{name} block={block}: {'ok' if not problems else problems[:4]}", flush=True)
-        report['qemu'].append(entry)
-    return failures
+    name = p['qemu']['name']
+    want, sent = l3_expected.expected(p)        # written from the program (tests/system/l3_expected.py; equal to QEMU's answers)
+    out, problems = ended(p['natemu'], result)
+    if out:
+        problems += smp.compare(p['qemu'], vm_state(p['natemu'], out), want)
+        got = bytes.fromhex(out.get('uart', ''))
+        if not answers.equal(want, 'uart', got.hex(), sent.hex() if sent is not None else None):
+            problems.append(f'uart output {got!r} != expected {sent!r}')
+        if name.startswith('l3-unassigned'):
+            counts = {int(e['port'], 0): (e['reads'], e['writes']) for e in out.get('ports', []) if e['unassigned']}
+            if counts != tally(ports.UNASSIGNED_ACCESSES): problems.append(f'unassigned port counts {counts} != {tally(ports.UNASSIGNED_ACCESSES)}')
+    return problems
 
 
-def cmd_stress(a, report):
+ROUNDS = 150
+
+
+def check_stress(p, result):
     """Deliveries between the elements of REP string instructions (RF = 1, RCX between its start and 0) and before the first
     (RF = 0, RCX unchanged), never elsewhere at a REP. The timer phase makes them deterministic: each of its one-shot
     interrupts must arrive between elements (at most two may come before the first, e.g. while the round's first
     translation is compiled); the driver's kicks (every 20 us plus up to 40 us at random, events 0x40/0x41) add coverage."""
-    rounds = 150
-    p = ports.stress_program(rounds)
+    rounds = ROUNDS
     labels = p['labels'][0]
     reps = {labels['l3_outs']: len(ports.SOURCE), labels['l3_loop_outs']: 16, labels['l3_ins']: 16, labels['l3_touts']: ports.TIMER_OUTS}
-    failures = []
-    for block in (None, 1):
-        extra = ([block] if block else []) + ['--kick-vcpu', 0, '--kicks', a.kicks, '--kick-every-us', 20, '--kick-jitter-us', 40,
-                                              '--kick-events', '0x40,0x41']
-        out, problems = natemu(a, p, a.out / 'stress' / f'{block}', extra, timeout=600)
-        stats = {}
-        if out:
-            c = out['cpus'][0]
-            # The timer's expiries ring the doorbell too (at most one per round): host doorbells are the kicks plus those.
-            problems += [d for d in kick_checks(c) if not d.startswith('host doorbells')]
-            k = c['kicks']
-            if not 0 <= k['irqs'] - k['irq_sgis'] + k['pending'] - k['issued'] <= ports.TIMER_ROUNDS:
-                problems.append(f"host doorbells {k['irqs'] - k['irq_sgis']} + pending {k['pending']}: not issued {k['issued']} plus timer rings")
-            memory = {smp.num(m['addr']): bytes.fromhex(m['data']) for m in c['memory']}
-            log = events.log(memory[ports.STRESS_LOG_AT])
-            mid, timer, timer_mid = 0, 0, 0
-            for vector, _, rip, rflags, _, rcx, _ in log:
-                if vector not in (0x40, 0x41, ports.TIMER_VECTOR):
-                    problems.append(f'vector {vector} at {rip:#x}'); continue
-                timer += vector == ports.TIMER_VECTOR
-                if rip in reps:
-                    n = reps[rip]
-                    if 0 < rcx < n and rflags & RF:
-                        mid += 1
-                        timer_mid += vector == ports.TIMER_VECTOR and rip == labels['l3_touts']
-                    elif not (rcx == n and not rflags & RF): problems.append(f'delivery at the REP {rip:#x}: RCX {rcx}, RF {rflags >> 16 & 1}')
-                elif rflags & RF: problems.append(f'RF = 1 at {rip:#x} (not a REP)')
-            if len(log) * 0x40 >= ports.STRESS_LOG: problems.append('the log is full: deliveries were not logged')
-            if timer != ports.TIMER_ROUNDS: problems.append(f'{timer} timer interrupts for {ports.TIMER_ROUNDS} rounds')
-            if timer_mid < ports.TIMER_ROUNDS - 2: problems.append(f'only {timer_mid} of {ports.TIMER_ROUNDS} timer interrupts between elements')
-            if bytes.fromhex(out.get('uart', '')) != ports.SOURCE * rounds: problems.append('UART output differs from the program\'s')
-            if memory[ports.DATA(0)][0x100:0x100 + 16 * rounds] != ports.SOURCE[:16] * rounds: problems.append('received bytes differ')
-            stats = {'deliveries': len(log), 'mid_string': mid, 'timer_mid': timer_mid, 'kicks': c['kicks']['issued']}
-        report['stress'].append({'block': block, 'stats': stats, 'problems': problems})
-        failures += [f'stress block={block}: {d}' for d in problems]
-        print(f"stress block={block}: {stats} {'ok' if not problems else problems[:4]}", flush=True)
-    return failures
+    out, problems = ended(p['natemu'], result)
+    stats = {}
+    if out:
+        c = out['cpus'][0]
+        # The timer's expiries ring the doorbell too (at most one per round): host doorbells are the kicks plus those.
+        problems += [d for d in kick_checks(c) if not d.startswith('host doorbells')]
+        k = c['kicks']
+        if not 0 <= k['irqs'] - k['irq_sgis'] + k['pending'] - k['issued'] <= ports.TIMER_ROUNDS:
+            problems.append(f"host doorbells {k['irqs'] - k['irq_sgis']} + pending {k['pending']}: not issued {k['issued']} plus timer rings")
+        memory = {smp.num(m['addr']): bytes.fromhex(m['data']) for m in c['memory']}
+        log = events.log(memory[ports.STRESS_LOG_AT])
+        mid, timer, timer_mid = 0, 0, 0
+        for vector, _, rip, rflags, _, rcx, _ in log:
+            if vector not in (0x40, 0x41, ports.TIMER_VECTOR):
+                problems.append(f'vector {vector} at {rip:#x}'); continue
+            timer += vector == ports.TIMER_VECTOR
+            if rip in reps:
+                n = reps[rip]
+                if 0 < rcx < n and rflags & RF:
+                    mid += 1
+                    timer_mid += vector == ports.TIMER_VECTOR and rip == labels['l3_touts']
+                elif not (rcx == n and not rflags & RF): problems.append(f'delivery at the REP {rip:#x}: RCX {rcx}, RF {rflags >> 16 & 1}')
+            elif rflags & RF: problems.append(f'RF = 1 at {rip:#x} (not a REP)')
+        if len(log) * 0x40 >= ports.STRESS_LOG: problems.append('the log is full: deliveries were not logged')
+        if timer != ports.TIMER_ROUNDS: problems.append(f'{timer} timer interrupts for {ports.TIMER_ROUNDS} rounds')
+        if timer_mid < ports.TIMER_ROUNDS - 2: problems.append(f'only {timer_mid} of {ports.TIMER_ROUNDS} timer interrupts between elements')
+        if bytes.fromhex(out.get('uart', '')) != ports.SOURCE * rounds: problems.append('UART output differs from the program\'s')
+        if memory[ports.DATA(0)][0x100:0x100 + 16 * rounds] != ports.SOURCE[:16] * rounds: problems.append('received bytes differ')
+        stats = {'deliveries': len(log), 'mid_string': mid, 'timer_mid': timer_mid, 'kicks': c['kicks']['issued']}
+    return problems, stats
 
 
 # ---- natemu-only cases --------------------------------------------------------------------------------------------
@@ -300,25 +282,6 @@ hlt'''
     return out
 
 
-def cmd_cases(a, report):
-    failures = []
-    for name, text, check, extra, code in cases():
-        for block in (None, 1):
-            w = a.out / 'cases' / f'{name}-{block}'
-            rc, out, err = driver(a.host, a.runtime, a.fexc, text, w, ([block] if block else []) + extra, timeout=120, launch=a.launch)
-            if rc == 0:
-                problems = check(out, code)
-                detail = {k: out.get(k) for k in ('stop', 'reason', 'rip', 'fault', 'mmio', 'ports')}
-            elif name == 'f3-in':
-                problems, detail = [], {'driver': err.strip().splitlines()[-1] if err.strip() else rc}
-            else:
-                problems, detail = [f'driver {rc}: {err.strip()[-300:]}'], {}
-            report['cases'].append({'name': name, 'block': block, 'detail': detail, 'problems': problems})
-            failures += [f'{name} block={block}: {d}' for d in problems]
-            print(f"{name} block={block}: {'ok' if not problems else problems} {detail.get('reason', detail.get('driver', ''))}", flush=True)
-    return failures
-
-
 # ---- unassigned pages (owner decision, October 29, and its amendment after L3) -------------------------------------
 # A CPL 0 program on its own tables (identity space, CR3 = TABLES): 0-4 MiB in 2 MiB pages, then 4 KiB pages: linear
 # 0x400000 onto BUF (RAM, 0xff bytes), and at WINDOW + 0x1000 k the guest-physical pages of PAGES[k]. Every RAM page is
@@ -440,44 +403,56 @@ def page_cases():
     return out
 
 
-def cmd_pages(a, report):
-    failures = []
-    for name, text, extra, check in page_cases():
-        w = a.out / 'pages' / name
-        for attempt in range(2):
-            rc, out, err = driver(a.host, a.runtime, a.fexc, text, w, extra, timeout=120, launch=a.launch)
-            if rc == 0 or 'fae94007' not in err: break
-        problems = check(out) if rc == 0 else [f'driver {rc}: {err.strip()[-300:]}']
-        report['pages'].append({'name': name, 'problems': problems, 'counts': out and out.get('unassigned_pages')})
-        failures += [f'{name}: {d}' for d in problems]
-        print(f"{name}: {'ok' if not problems else problems}", flush=True)
-    return failures
+class L3(Driver):
+    @dataclass
+    class Params:
+        kicks: int = 2000       # `stress`: the host's kicks per run
 
+    @functools.cached_property
+    def cases(self):
+        return {name: (text, check, extra, code) for name, text, check, extra, code in cases()}
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--host'); ap.add_argument('--runtime')
-    ap.add_argument('--only', type=lambda s: s.split(','), default=['qemu', 'stress', 'cases', 'pages'])
-    ap.add_argument('--kicks', type=int, default=2000)
-    a = ap.parse_args()
-    if not (a.host and a.runtime): a.host, a.runtime = program_harness.release_build()
-    set_ram(program_harness.ram_bytes(a))
-    a.out.mkdir(parents=True, exist_ok=True)
-    report, failures = {'qemu': [], 'stress': [], 'cases': [], 'pages': []}, []
-    if 'qemu' in a.only: failures += cmd_qemu(a, report)
-    if 'stress' in a.only: failures += cmd_stress(a, report)
-    if 'cases' in a.only: failures += cmd_cases(a, report)
-    if 'pages' in a.only: failures += cmd_pages(a, report)
-    report['failures'] = failures
-    (a.out / 'l3.json').write_text(json.dumps(report, indent=1, default=str) + '\n')
-    tkr.from_report(report, failures).write(a.out / 'results.json')
-    print(f'{len(failures)} failures')
-    sys.exit(1 if failures else 0)
+    @functools.lru_cache
+    def pages(self, ram):       # the checks are closures: the judge makes them again
+        set_ram(ram)
+        return {name: (text, extra, check) for name, text, extra, check in page_cases()}
 
+    def groups(self, ctx, case):
+        def group(part, name, block, run, prog=None):
+            return Group(f'{part}/{name}/block={block}' if name else f'{part}/block={block}', runs=(run,), data=(part, name, prog))
+        for p in qemu_programs():
+            name = p['qemu']['name']
+            for block in BLOCKS: yield group('qemu', name, block, described(p, f'{name}-{block}', [block] if block else []), p)
+        p = ports.stress_program(ROUNDS)
+        for block in BLOCKS:
+            extra = ([block] if block else []) + ['--kick-vcpu', 0, '--kicks', case.params.kicks, '--kick-every-us', 20, '--kick-jitter-us', 40,
+                                                  '--kick-events', '0x40,0x41']
+            yield group('stress', '', block, described(p, f'stress-{block}', extra, timeout=600), p)
+        for name, (text, check, extra, code) in self.cases.items():
+            for block in BLOCKS:
+                yield group('cases', name, block, Run(f'{name}-{block}', text, (*program_harness.CODE_SHAPE, *([block] if block else []), *extra), deadline=120))
+        for name, (text, extra, check) in self.pages(program_harness.ram_bytes(case)).items():
+            yield Group(f'pages/{name}', runs=(Run(name, text, (*program_harness.CODE_SHAPE, *extra), deadline=120),), data=('pages', name, None))
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+    def run(self, ctx, case, group):
+        for c in self.judge(ctx, case, group, programs(ctx, group.runs)): ctx.check(c)
+
+    def judge(self, ctx, case, group, results):
+        part, name, prog = group.data
+        r, note = results[group.runs[0].name], ''
+        rc, out, err = r.status, r.report, r.stderr
+        if part == 'qemu': problems = check_qemu(prog, r)
+        elif part == 'stress':
+            problems, stats = check_stress(prog, r)
+            note = str(stats)
+        elif part == 'cases':
+            text, check, extra, code = self.cases[name]
+            if rc == 0:
+                problems = check(out, code)
+                note = out.get('reason') or ''
+            else:
+                problems = [f'driver {rc}: {err.strip()[-300:]}']
+        else:
+            text, extra, check = self.pages(program_harness.ram_bytes(case))[name]
+            problems = check(out) if rc == 0 else [f'driver {rc}: {err.strip()[-300:]}']
+        yield Check(group.name, 'fail' if problems else 'match', problems, note)

@@ -3,7 +3,6 @@
 instruction's operand is checked inline) and through a flat-limit FS (Linux's TLS shape: no check), as dword MOV loads and
 stores and as a mix of other forms (read-modify-write, compare with an immediate, a byte load, a scalar SSE load)."""
 
-import argparse
 import json
 import pathlib
 import statistics
@@ -12,10 +11,13 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'lib'))
 import testenv
-from run_slice3_vm import body_end, driver, smp_description, vm_state
+from testkit.program_harness import driver
 
+sys.path[:0] = [str(testenv.ROOT / 'tools' / 'bench' / 'smp')]
 import compat
+from natemu_smp import body_end, smp_description, vm_state
 from smp import num
+from testkit.driver import Check, Driver, Group, build
 
 # 800,000 accesses per sample leaves time for the per-access resident check on both segments.
 ITERATIONS = 50_000
@@ -115,27 +117,32 @@ def measure(label, segment, flat_limit, mixed, host, runtime, fexc, out):
     return [end - start for start, end in times[1:]]
 
 
-def main():
-    testenv.require_framework(__file__)
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--out', type=pathlib.Path, required=True)
-    parser.add_argument('--natemu', nargs=3, metavar=('HOST', 'RUNTIME', 'FEXC'), required=True)
-    args = parser.parse_args()
+# flat, fs, gs: the dword MOV loop through flat DS and through a limited FS, GS. The others: the same loop through a
+# flat-limit FS (no check in its code), and the mixed loop through each kind of segment.
+VARIANTS = (('flat', 'ds', False, False), ('fs', 'fs', False, False), ('gs', 'gs', False, False),
+            ('fs-flat-limit', 'fs', True, False), ('mixed-flat', 'ds', False, True),
+            ('mixed-fs', 'fs', False, True), ('mixed-fs-flat-limit', 'fs', True, True))
+
+
+def measure_all(out, natemu):
+    """Every variant under `natemu` (host, runtime, fexc); writes out/compat-tls.json. Returns the variants measured."""
     variants = {}
-    # flat, fs, gs: the dword MOV loop through flat DS and through a limited FS, GS. The others: the same loop through a
-    # flat-limit FS (no check in its code), and the mixed loop through each kind of segment.
-    for label, segment, flat_limit, mixed in (('flat', 'ds', False, False), ('fs', 'fs', False, False), ('gs', 'gs', False, False),
-                                              ('fs-flat-limit', 'fs', True, False), ('mixed-flat', 'ds', False, True),
-                                              ('mixed-fs', 'fs', False, True), ('mixed-fs-flat-limit', 'fs', True, True)):
+    for label, segment, flat_limit, mixed in VARIANTS:
         accesses = (len(MIXED) if mixed else 2) * WORDS * ITERATIONS
-        ticks = measure(label, segment, flat_limit, mixed, *args.natemu, args.out)
+        ticks = measure(label, segment, flat_limit, mixed, *natemu, out)
         costs = [dt * 1e9 / TSC_HZ / accesses for dt in ticks]
         variants[label] = dict(tsc_ticks=ticks, accesses_per_sample=accesses, ns_per_access=costs, median_ns_per_access=statistics.median(costs))
     result = dict(tsc_hz=TSC_HZ, warmup_iterations=WARMUP, iterations_per_sample=ITERATIONS, variants=variants)
     text = json.dumps(result, indent=2)
-    (args.out / 'compat-tls.json').write_text(text + '\n')
+    (out / 'compat-tls.json').write_text(text + '\n')
     print(text)
+    return list(variants)
 
 
-if __name__ == '__main__':
-    main()
+class CompatTls(Driver):
+    def groups(self, ctx, case):
+        return [Group(case.name, checks=tuple(v[0] for v in VARIANTS))]
+
+    def run(self, ctx, case, group):
+        ctx.need('natemu')
+        for name in measure_all(ctx.out, (*build('natemu'), ctx.need('fexc'))): ctx.check(Check(name))

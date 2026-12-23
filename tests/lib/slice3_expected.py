@@ -7,39 +7,22 @@ end at the values their writers store last. `expected(prog)` -> the state smp.pa
 Every program's state equals QEMU 11.1.2's locked answer (tests/lib/test_slice3_expected.py, tools/reference/crosscheck/
 slice3.json)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import functools, pathlib, subprocess, sys, tempfile
+import functools, pathlib, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
 import expect, programs as P, smp  # noqa: E402
+from testkit import artifacts  # noqa: E402  (the build slice3-hot, prepared by the case's `uses`)
 
 M = (1 << 64) - 1
 END = 0x46                                        # every program ends in `cmp r11, r11` or a `dec` to 0 from 1
 rol = lambda x, k: ((x << k) | (x >> (64 - k))) & M if k % 64 else x
-HOT_C = r'''#include <stdio.h>
-#include <stdlib.h>
-#include <stdint.h>
-int main(int argc, char **argv) {
-    uint64_t a = strtoull(argv[1], 0, 0), n = strtoull(argv[2], 0, 0), d = strtoull(argv[3], 0, 0);
-    for (; n; n--) { a += n; d ^= a; d = d << 7 | d >> 57; }     /* add rax, rcx; xor rdx, rax; rol rdx, 7; dec rcx; jnz */
-    printf("%llu %llu\n", (unsigned long long)a, (unsigned long long)d);
-    return 0;
-}
-'''
-
-
-@functools.lru_cache(None)
-def _hot_tool():
-    d = pathlib.Path(tempfile.mkdtemp(prefix='natemu-hot-'))
-    (d / 'hot.c').write_text(HOT_C)
-    subprocess.run(['cc', '-O2', '-o', str(d / 'hot'), str(d / 'hot.c')], check=True)
-    return d / 'hot'
 
 
 @functools.lru_cache(None)
 def hot(rax, rcx, rdx):
-    """The hot loop (run_slice3_vm.HOT) from these registers: (rax, rdx) at its end (rcx 0); 4e8 rounds: in C."""
-    a, d = subprocess.run([str(_hot_tool()), str(rax), str(rcx), str(rdx)], capture_output=True, text=True, check=True).stdout.split()
+    """The hot loop (kick_programs.HOT) from these registers: (rax, rdx) at its end (rcx 0); 4e8 rounds: in C."""
+    a, d = subprocess.run([str(artifacts.slice3_hot()), str(rax), str(rcx), str(rdx)], capture_output=True, text=True, check=True).stdout.split()
     return int(a), int(d)
 
 

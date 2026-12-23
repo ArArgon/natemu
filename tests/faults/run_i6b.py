@@ -2,13 +2,7 @@
 """I6b checks: PCMPxSTRx (inline in the block; the resident's `svc #STRING` under debug.translation.inline_string = false) and the x87
 transcendental, remainder, scale and extract forms, run by the resident through `svc` (boot-features plan, chunk I6b).
 
-    tests/faults/run_i6b.py corpus --fexc FEXC --out DIR PROGRAMS.json EXPECTED.json [--max-block N]
-    tests/faults/run_i6b.py cases --fexc FEXC --out DIR [--max-block N] [--only TEXT]
-
-`corpus`: the tools/reference/gen_i6b.py programs against the pinned QEMU 7.2 (tools/reference/ref.py), compared as
-run_slice1_vm.py does except at the addresses a program lists under `tolerance` (an x87 result QEMU computes in 80 bits or with
-its host's libm): there two doubles agree when equal, both NaN with the same bits, or within TOLERANCE ulps (counted and
-reported; the reduced-precision deviation).
+The driver I6b below (testkit/driver.py) runs the `cases`: one check per case, `helper-counts` and `string-forms`.
 
 `cases`: natemu-only cases judged by the SDM rules in their table below (QEMU models no x87 stack fault and its FSIN/FCOS/FPTAN/
 FSINCOS raise no flag): the C2 out-of-range rule at and around 2^63, FPREM/FPREM1 quotient bits and partial remainders, stack
@@ -20,84 +14,23 @@ helper entries counted by kind (`x87`, `string`) equal the FSINs and PCMPISTRIs 
 inputs, inline and through `svc #STRING`, the two equal and equal to the SDM model.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-from testkit import launch as tklaunch, program_harness  # noqa: E402
-import testkit.results as tkr  # noqa: E402
-import argparse, json, pathlib, struct, subprocess, sys
+from testkit import program_harness  # noqa: E402
+import json, pathlib, struct, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools/reference'))
-import run_slice1_vm as vm1, ref, fp_deviations as dev
-
-TOLERANCE = 2
-
-
-def ulps(a, b):
-    ia, ib = (struct.unpack('<q', x)[0] for x in (a, b))
-    ia, ib = (v if v >= 0 else -(v & (2**63 - 1)) for v in (ia, ib))   # sign-magnitude to a monotonic line
-    return abs(ia - ib)
-
-
-def corpus(a, host, runtime):
-    expected = {r['name']: r for r in json.loads(a.expected.read_text())['results']}
-    counts, spread, results = {'match': 0, 'unsupported': 0, 'fail': 0}, {}, []
-    for p in json.loads(a.programs.read_text())['programs']:
-        if a.only and a.only not in p['name']: continue
-        work = a.out / 'work' / p['name']; work.mkdir(parents=True, exist_ok=True)
-        (work / 'program.txt').write_text(vm1.description(p))
-        run = subprocess.run(program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, a.launch) + ([str(a.max_block)] if a.max_block else []) +
-                             vm1.CODE_SHAPE, capture_output=True, text=True)
-        entry = {'name': p['name'], 'stderr': run.stderr[-1000:]}
-        if run.returncode:
-            entry['outcome'], entry['diffs'] = 'fail', ['driver failed']
-        else:
-            vm = json.loads(run.stdout)
-            q = expected[p['name']]['qemu']['memory'][0]
-            base, ours, theirs = ref.num(q['addr']), bytearray.fromhex(vm['memory'][0]['data']), bytes.fromhex(q['data'])
-            tol = []
-            for t in p.get('tolerance', []):
-                o = ref.num(t) - base
-                x, y = bytes(ours[o:o + 8]), theirs[o:o + 8]
-                nan = lambda b: (int.from_bytes(b, 'little') & (2**63 - 1)) > 0x7ff0 << 48
-                d = 0 if x == y else (None if nan(x) or nan(y) else ulps(x, y))
-                if d is not None and d <= TOLERANCE:
-                    spread[d] = spread.get(d, 0) + 1
-                    ours[o:o + 8] = y
-                else:
-                    tol.append(f'{t}: {x[::-1].hex()} vs qemu {y[::-1].hex()}')
-            vm['memory'][0]['data'] = ours.hex()
-            entry['outcome'], entry['diffs'] = vm1.evaluate(p, expected[p['name']], vm)
-            if entry['outcome'] != 'match': entry['vm'] = vm
-            if tol:
-                entry['outcome'], entry['diffs'] = 'fail', tol + entry['diffs']
-        counts[entry['outcome']] += 1
-        results.append(entry)
-        if entry['outcome'] != 'match': print(f"{p['name']}: {entry['outcome']} {'; '.join(entry['diffs'])[:400]} {entry['stderr'].strip()[-200:]}")
-    tkr.from_entries(results).write(a.out / 'results.json')
-    print(counts, 'tolerance-compared doubles by ulps:', dict(sorted(spread.items())))
-    return counts['fail'] == 0
-
-
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('mode', choices=('corpus', 'cases'))
-    ap.add_argument('programs', type=pathlib.Path, nargs='?'); ap.add_argument('expected', type=pathlib.Path, nargs='?')
-    ap.add_argument('--fexc', type=pathlib.Path, required=True); ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, required=True, help='the launch file (the framework renders it from the case\'s family.toml)')
-    ap.add_argument('--max-block', type=int); ap.add_argument('--no-build', action='store_true'); ap.add_argument('--only')
-    a = ap.parse_intermixed_args()
-    host, runtime = (ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else program_harness.release_build()
-    a.out.mkdir(parents=True, exist_ok=True)
-    ok = corpus(a, host, runtime) if a.mode == 'corpus' else cases(a, host, runtime)
-    sys.exit(0 if ok else 1)
-
+import ref
+from dataclasses import dataclass
+import functools
+from testkit.driver import Check, Driver, Group, Run
 
 # ---- cases: natemu only, judged by the SDM ----------------------------------------------------------------------------------
-import run_i6_faults as f6
-D, NONCANON, INDEF = f6.D, f6.NONCANON, 0xfff8000000000000
+import x87_fault_program
+from simd_fault_program import AFTER, D, NONCANON
+INDEF = 0xfff8000000000000
 IE, ZE, OE, UE, PE, SF = 1, 2, 4, 8, 0x10, 0x40
 def d2b(x): return struct.unpack('<Q', struct.pack('<d', x))[0]
-def b2d(b): return struct.unpack('<d', struct.pack('<Q', b))[0]
 ONE = d2b(1.0)
-KEEP = ['nop', 'nop', 'hlt']   # f6.AFTER's length (its judge counts from the end) without writing ECX
+KEEP = ['nop', 'nop', 'hlt']   # AFTER's length (its judge counts from the end) without writing ECX
 
 
 def x87_case(name, values, insn, want, pre=()):
@@ -105,7 +38,7 @@ def x87_case(name, values, insn, want, pre=()):
     'top': TOP, 'c': {k: Ck}, 'flags': exception word (IE ZE OE UE PE, SF)} after it."""
     loads = [f'fld qword ptr [rdi + {8 * k}]' for k in range(len(values))]
     setup = [f'memory {D + 0x200:#x} ' + b''.join(struct.pack('<Q', v if isinstance(v, int) else d2b(v)) for v in values).hex()] if values else []
-    return {'name': name, 'lines': ['fninit'] + loads + list(pre) + [insn] + f6.AFTER, 'setup': setup, 'want': None, 'cpl': 3, 'x87want': want}
+    return {'name': name, 'lines': ['fninit'] + loads + list(pre) + [insn] + AFTER, 'setup': setup, 'want': None, 'cpl': 3, 'x87want': want}
 
 
 def sdm_pcmp(lhs, rhs, imm, rax=0, rdx=0, explicit=False, wide=False):
@@ -222,7 +155,7 @@ def cases_list():
     out.append(x87_case('fsincos-push', [0.0], 'fsincos', {'st': {0: ONE, 1: 0}, 'top': 6, 'flags': 0}))
     # Gating: #NM under CR0.TS (CPL 0) for a helper form and a string compare.
     for f in ('fsin', 'fprem', 'pcmpistri xmm1, xmm2, 0', 'pcmpestrm xmm1, xmmword ptr [rax], 0x40'):
-        out.append({'name': f'ts-{f.split()[0]}', 'lines': ['mov rax, cr0', 'or rax, 8', 'mov cr0, rax', f'mov eax, {D + 0x100:#x}', f] + f6.AFTER,
+        out.append({'name': f'ts-{f.split()[0]}', 'lines': ['mov rax, cr0', 'or rax, 8', 'mov cr0, rax', f'mov eax, {D + 0x100:#x}', f] + AFTER,
                     'setup': [], 'want': ['nm', 7, 0, 0], 'cpl': 0})
     # PCMPxSTRx memory operands: no alignment requirement; #PF (not present, crossing), #GP/#SS non-canonical, precise.
     PF = lambda cr2: ['pf', 14, cr2, 4]
@@ -230,11 +163,11 @@ def cases_list():
         insn = lambda m: f'{form} xmm1, xmmword ptr [{m}], 0x0c'
         base = ['movdqu xmm1, xmmword ptr [rdi]']
         setup = (['xcr0 7'] if vex else []) + ['gpr-rax 5', 'gpr-rdx 9']
-        out.append({'name': f'{form}-notpresent', 'lines': base + [insn(D + 0x1010)] + f6.AFTER, 'setup': setup + [f'unmap {D + 0x1000:#x}'], 'want': PF(D + 0x1010), 'cpl': 3, 'pcmp': True})
-        out.append({'name': f'{form}-crossing', 'lines': base + [insn(D + 0x1000 - 7)] + f6.AFTER, 'setup': setup + [f'unmap {D + 0x1000:#x}'], 'want': PF(D + 0x1000), 'cpl': 3, 'pcmp': True})
-        out.append({'name': f'{form}-noncanonical', 'lines': base + [insn('rsi')] + f6.AFTER, 'setup': setup + [f'gpr-rsi {NONCANON:#x}'], 'want': ['gp', 13, 0, 0], 'cpl': 3, 'pcmp': True})
-        out.append({'name': f'{form}-noncanonical-rsp', 'lines': base + [insn('rsp')] + f6.AFTER, 'setup': setup + [f'gpr-rsp {NONCANON:#x}'], 'want': ['ss', 12, 0, 0], 'cpl': 3, 'pcmp': True})
-        out.append({'name': f'{form}-straddle', 'lines': base + [insn('rsi')] + f6.AFTER, 'setup': setup + [f'gpr-rsi {NONCANON - 8:#x}'], 'want': ['gp', 13, 0, 0], 'cpl': 3, 'pcmp': True})
+        out.append({'name': f'{form}-notpresent', 'lines': base + [insn(D + 0x1010)] + AFTER, 'setup': setup + [f'unmap {D + 0x1000:#x}'], 'want': PF(D + 0x1010), 'cpl': 3, 'pcmp': True})
+        out.append({'name': f'{form}-crossing', 'lines': base + [insn(D + 0x1000 - 7)] + AFTER, 'setup': setup + [f'unmap {D + 0x1000:#x}'], 'want': PF(D + 0x1000), 'cpl': 3, 'pcmp': True})
+        out.append({'name': f'{form}-noncanonical', 'lines': base + [insn('rsi')] + AFTER, 'setup': setup + [f'gpr-rsi {NONCANON:#x}'], 'want': ['gp', 13, 0, 0], 'cpl': 3, 'pcmp': True})
+        out.append({'name': f'{form}-noncanonical-rsp', 'lines': base + [insn('rsp')] + AFTER, 'setup': setup + [f'gpr-rsp {NONCANON:#x}'], 'want': ['ss', 12, 0, 0], 'cpl': 3, 'pcmp': True})
+        out.append({'name': f'{form}-straddle', 'lines': base + [insn('rsi')] + AFTER, 'setup': setup + [f'gpr-rsi {NONCANON - 8:#x}'], 'want': ['gp', 13, 0, 0], 'cpl': 3, 'pcmp': True})
         out.append({'name': f'{form}-misaligned', 'lines': base + [insn('rdi + 0x13')] + KEEP, 'setup': setup, 'want': None, 'cpl': 3,
                     'pcmp': (form, D + 0x213, 0x0c, False)})
     # The 64-bit lengths of REX.W/VEX.W PCMPESTRx (the pinned QEMU 7.2 drops the W bit): RAX/RDX read whole, then saturated.
@@ -252,7 +185,7 @@ def cases_list():
 
 
 def judge(c, code, vm, offsets, regs):
-    problems = f6.judge({**c, 'x87': None, 'mem_check': None}, code, vm, offsets, regs)
+    problems = x87_fault_program.judge({**c, 'x87': None, 'mem_check': None}, code, vm, offsets, regs)
     w = c.get('x87want')
     if w:
         x = vm['x87']
@@ -293,25 +226,20 @@ def judge(c, code, vm, offsets, regs):
 HELPER_COUNTS = {'x87': 37, 'string': 23}   # distinct, so a swap or a merge of the two counters shows
 
 
-def helper_counts(a, host):
+def helper_counts(start):
     """Trip-cost plan step 0 (docs/restructure/trip-cost-plan.md, T11): under the `perf` resident, the `helper` bucket's
     entries split by kind (K1 `systems.from`'s `x87` and `string`) count exactly the FSINs and PCMPISTRIs the program ran,
     each in a loop of its own (the counter in R8: PCMPISTRI writes ECX). PCMPISTRI is inline by default (no entry); with
     debug.translation.inline_string = false each is the resident's `svc #STRING`, counted."""
-    import run_k1
-    runtime = run_k1.perf_runtime(argparse.Namespace(perf_runtime=None))
     lines = ['fninit', f'mov r8d, {HELPER_COUNTS["x87"]}', '1:', 'fld1', 'fsin', 'fstp st(0)', 'dec r8d', 'jnz 1b',
              'movdqu xmm1, xmmword ptr [rdi]', 'movdqu xmm2, xmmword ptr [rdi + 16]',
              f'mov r8d, {HELPER_COUNTS["string"]}', '2:', 'pcmpistri xmm1, xmm2, 0x0c', 'dec r8d', 'jnz 2b']   # (the program ends where its code does)
     code = ref.assemble('\n'.join(lines))
     problems = []
     for mode, want in (('on', {**HELPER_COUNTS, 'string': 0}), ('off', HELPER_COUNTS)):
-        work = a.out / 'work' / f'helper-counts-{mode}'; work.mkdir(parents=True, exist_ok=True)
-        text, _ = f6.description({'setup': [], 'cpl': 0}, code)
-        (work / 'program.txt').write_text(text)
-        run = subprocess.run(program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, a.launch, tklaunch.sets({'debug.translation.inline_string': mode == 'on'})) + ([str(a.max_block)] if a.max_block else []) +
-                             vm1.CODE_SHAPE, capture_output=True, text=True)
-        if run.returncode: problems.append(f'{mode}: driver: {run.stderr.strip()[-300:]}'); continue
+        text, _ = x87_fault_program.description({'setup': [], 'cpl': 0}, code)
+        run = start(f'helper-counts-{mode}', text, {'debug.translation.inline_string': mode == 'on'}, 'perf-runtime')
+        if run.status != 0: problems.append(f'{mode}: driver: {run.stderr.strip()[-300:]}'); continue
         vm = json.loads(run.stdout)
         if vm['stop'] != 'reached': problems.append(f"{mode}: stopped {vm['stop']} {vm['reason']} at {vm['rip']}"); continue
         got = vm['stats']['k1']['systems']['from']
@@ -404,20 +332,17 @@ def string_want(form, imm):
     return h
 
 
-def string_forms(a, host, runtime):
+def string_forms(start):
     problems = []
     data = b''.join(l + r + rax.to_bytes(8, 'little') + rdx.to_bytes(8, 'little') for l, r, rax, rdx in string_inputs())
     for form in STRING_FORMS:
         code = string_program(form)
         got = {}
         for mode in ('on', 'off'):
-            work = a.out / 'work' / f'string-forms-{form[0]}-{mode}'; work.mkdir(parents=True, exist_ok=True)
             setup = (['xcr0 7'] if form[5] else []) + [f'memory {STRING_INPUTS:#x} {data.hex()}']
-            text, _ = f6.description({'setup': setup, 'cpl': 3}, code)
-            (work / 'program.txt').write_text(text)
-            run = subprocess.run(program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, a.launch, tklaunch.sets({'debug.translation.inline_string': mode == 'on'})) + ([str(a.max_block)] if a.max_block else []) +
-                                 vm1.CODE_SHAPE, capture_output=True, text=True)
-            if run.returncode:
+            text, _ = x87_fault_program.description({'setup': setup, 'cpl': 3}, code)
+            run = start(f'string-forms-{form[0]}-{mode}', text, {'debug.translation.inline_string': mode == 'on'})
+            if run.status != 0:
                 problems.append(f'{form[0]} {mode}: driver: {run.stderr.strip()[-300:]}'); break
             vm = json.loads(run.stdout)
             if vm['stop'] != 'reached':
@@ -433,39 +358,36 @@ def string_forms(a, host, runtime):
     return problems
 
 
-def cases(a, host, runtime):
-    results, bad = [], 0
-    if not a.only or a.only in 'helper-counts':
-        problems = helper_counts(a, host)
-        bad += bool(problems)
-        results.append({'name': 'helper-counts', 'ok': not problems, 'problems': problems})
-        if problems: print('FAIL helper-counts', '; '.join(problems)[:400])
-    if not a.only or a.only in 'string-forms':
-        problems = string_forms(a, host, runtime)
-        bad += bool(problems)
-        results.append({'name': 'string-forms', 'ok': not problems, 'problems': problems})
-        if problems: print('FAIL string-forms', len(problems), '; '.join(problems[:8])[:1200])
-    for c in cases_list():
-        if a.only and a.only not in c['name']: continue
-        code, labels = ref.assemble('\n'.join(f'{l}\nl{i}:' if not l.endswith(':') else l for i, l in enumerate(c['lines'])), labels=True)
-        n = len(c['lines'])
-        offsets = [0] + [labels.get(f'l{i}', None) for i in range(n - 1)]
-        offsets = [o if o is not None else offsets[k - 1] for k, o in enumerate(offsets)]
-        work = a.out / 'work' / c['name']; work.mkdir(parents=True, exist_ok=True)
-        text, regs = f6.description(c, code)
-        (work / 'program.txt').write_text(text)
-        run = subprocess.run(program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, a.launch) + ([str(a.max_block)] if a.max_block else []) +
-                             vm1.CODE_SHAPE, capture_output=True, text=True)
-        problems = [f'driver: {run.stderr.strip()[-300:]}'] if run.returncode else judge(c, code, json.loads(run.stdout), offsets, regs)
-        bad += bool(problems)
-        results.append({'name': c['name'], 'ok': not problems, 'problems': problems})
-        if problems: print('FAIL', c['name'], '; '.join(problems)[:400])
-    (a.out / 'cases.json').write_text(json.dumps(results, indent=1) + '\n')
-    dev.write_results(a.out / 'results.json', results)
-    print(f'{len(results)} cases, {len(results) - bad} as expected, {bad} not')
-    return bad == 0
+def check_case(c, start):
+    """The problems of one of cases_list()."""
+    code, labels = ref.assemble('\n'.join(f'{l}\nl{i}:' if not l.endswith(':') else l for i, l in enumerate(c['lines'])), labels=True)
+    n = len(c['lines'])
+    offsets = [0] + [labels.get(f'l{i}', None) for i in range(n - 1)]
+    offsets = [o if o is not None else offsets[k - 1] for k, o in enumerate(offsets)]
+    text, regs = x87_fault_program.description(c, code)
+    run = start(c['name'], text)
+    problems = [f'driver: {run.stderr.strip()[-300:]}'] if run.status != 0 else judge(c, code, json.loads(run.stdout), offsets, regs)
+    return problems
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+@functools.cache
+def _by_name():
+    return {c['name']: c for c in cases_list()}
+
+
+class I6b(Driver):
+    @dataclass
+    class Params:
+        max_block: int = 0                      # instructions per block; 0: no cap
+
+    def groups(self, ctx, case):
+        for name in ['helper-counts', 'string-forms'] + [c['name'] for c in cases_list()]: yield Group(name)
+
+    def run(self, ctx, case, group):
+        options = (*([str(case.params.max_block)] if case.params.max_block else []), *program_harness.CODE_SHAPE)
+        def start(tag, text, sets={}, build='natemu'):
+            return ctx.program(Run(tag, text, options, dict(sets), build))
+        if group.name == 'helper-counts': problems = helper_counts(start)
+        elif group.name == 'string-forms': problems = string_forms(start)
+        else: problems = check_case(_by_name()[group.name], start)
+        ctx.check(Check(group.name, 'fail' if problems else 'match', [str(p) for p in problems]))

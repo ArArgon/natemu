@@ -3,23 +3,25 @@
 (tools/bench/run.py) of the resident built with its `perf` and `profile` features, sampling off and on (`--sample-us N`),
 alternating (off then on in odd rounds, on then off in even ones), each configuration once per round, on this machine.
 
-    python3 tests/bench/run_sampler_cost.py --out DIR --kernel BZIMAGE --initrd CPIO --launch LAUNCH --natemu STUB
-        [--sample-us 250] [--rounds 3] [--configs build:1,hackbench:1,build:4] [--no-objects]
+Driver: run_sampler_cost:SamplerCost (tests/bench/family.toml): parameters sample_us, rounds, configs, no_objects.
 
 Both modes write the timing log (--perf-log), so they differ only in sampling. Per configuration and per run of the boot
 (run 1 cold, run 2 warm), it compares the medians over rounds of the wall time (run.py's host-timed START to END) and of
 the guest bucket's share of the vCPUs' busy time in that run (the resident's buckets from the timing log's 5 ms snapshots,
 between the run's markers). Accepted when every wall time differs by no more than the rounds' spread (the larger of the two
 modes' max - min) plus 2% of the off median, and every guest share by no more than 2 points (sampling costs build 1-2 points at any rate, docs/dev/el0-sampler.md chunk 0). Writes DIR/result.json and
-DIR/summary.md, and each sampling boot's report (tests/bench/sample_report.py: the measured samples per second). Exit 0
-accepted, 1 not (or a boot failed), 3 a boot was contended."""
+DIR/summary.md, and each sampling boot's report (tests/bench/sample_report.py: the measured samples per second)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import argparse
 import json
 import statistics
 import subprocess
 
-import sample_report as sr
+import perf_log
+from sampler_profile import report_one
+import dataclasses
+import types
+from testkit import driver as drivers
+from testkit.driver import Check, Driver, Group
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 WALL_SLACK = 0.02     # of the off median, beyond the rounds' spread
@@ -44,11 +46,11 @@ def guest_shares(d, bench, names):
     """{run1, run2: the guest bucket's share of busy time in that run, in %}, from the timing log and the markers."""
     perf, markers = d / f'{bench}.perf', d / f'{bench}.markers.tsv'
     if not perf.exists() or not markers.exists(): return {}
-    snap = sr.snaps(perf)
+    snap = perf_log.snaps(perf)
     out = {}
-    for n, t0, t1 in sr.marker_windows(sr.read_markers(markers), 0):
+    for n, t0, t1 in perf_log.marker_windows(perf_log.read_markers(markers), 0):
         if n in ('run1', 'run2'):
-            b = sr.buckets_between(snap, t0, t1, names)
+            b = perf_log.buckets_between(snap, t0, t1, names)
             busy = b and sum(b.values()) - b.get('halted', 0)
             if busy: out[n] = round(100 * b.get('guest', 0) / busy, 2)
     return out
@@ -97,18 +99,11 @@ def summary(res):
     return '\n'.join(lines)
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    for n in ('--out', '--kernel', '--initrd', '--launch', '--natemu'): ap.add_argument(n, required=True)
-    ap.add_argument('--sample-us', type=int, default=250)
-    ap.add_argument('--rounds', type=int, default=3)
-    ap.add_argument('--configs', default='build:1,hackbench:1,build:4')
-    ap.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE', help='natemu: passed on as --set KEY=VALUE (the bench harness turns the platform devices off with it)')
-    ap.add_argument('--no-objects', action='store_true', help='sampling runs write no NAME.objects (what writing it costs)')
-    a = ap.parse_args()
+def measure(a) -> dict:
+    """The rounds with the options of `a`; writes a.out/result.json and summary.md and returns the result."""
     out = pathlib.Path(a.out); out.mkdir(parents=True, exist_ok=True)
-    configs = [(c.split(':')[0], int(c.split(':')[1])) for c in a.configs.split(',')]
-    names = sr.bucket_names()
+    configs = parse_configs(a.configs)
+    names = perf_log.bucket_names()
     rows, failed, contended = [], [], False
     for k in range(1, a.rounds + 1):
         for bench, vcpus in configs:
@@ -122,7 +117,7 @@ def main():
                 row = dict(config=cfg, mode=mode, round=k, exit=code, wall_s=rec and rec.get('wall_s'), wall2_s=rec and rec.get('wall2_s'),
                            guest_share=guest_shares(d, bench, names))
                 if mode == 'on':
-                    problems = sr.report_one(d / bench, d / f'{bench}.markers.tsv', d / f'{bench}.perf')
+                    problems = report_one(d / bench, d / f'{bench}.markers.tsv', d / f'{bench}.perf')
                     if problems: failed += [f'{d.name}: {p}' for p in problems]
                     rep = d / f'{bench}.report.json'
                     if rep.exists():
@@ -136,9 +131,35 @@ def main():
     (out / 'summary.md').write_text(summary(res))
     print(summary(res))
     for f in failed: print('failed:', f)
-    return 3 if contended else 0 if res['accepted'] else 1
+    return res
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+def parse_configs(text):
+    return [(c.split(':')[0], int(c.split(':')[1])) for c in text.split(',')]
+
+
+class SamplerCost(Driver):
+    @dataclasses.dataclass
+    class Params:
+        sample_us: int = 250
+        rounds: int = 3
+        configs: str = 'build:1,hackbench:1,build:4'
+        no_objects: bool = False        # sampling runs write no NAME.objects (what writing it costs)
+
+    def groups(self, ctx, case):
+        names = [f'{b}-{v}/{run}' for b, v in parse_configs(case.params.configs) for run in ('run1', 'run2')]
+        return [Group(case.name, checks=('boots', *names))]
+
+    def run(self, ctx, case, group):
+        ctx.need('natemu')
+        p = case.params
+        a = types.SimpleNamespace(out=str(ctx.out), kernel=str(ctx.need('debian-kernel')), initrd=str(ctx.need('bench-image')),
+                                  launch=str(ctx.launch_file), natemu=str(drivers.natemu().stub), sample_us=p.sample_us,
+                                  rounds=p.rounds, configs=p.configs, natemu_set=[], no_objects=p.no_objects)
+        res = measure(a)
+        bad = res['failed'] + (['contended: another VM ran during a boot'] if res['contended'] else [])
+        ctx.check(Check('boots', 'fail' if bad else 'match', bad))
+        for name in group.checks[1:]:
+            e = res['compare'].get(name)
+            why = ['not compared'] if e is None else [] if e['accepted'] else [e['why']]
+            ctx.check(Check(name, 'fail' if why else 'match', why))

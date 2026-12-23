@@ -1,108 +1,145 @@
-# The smp family's runner cases: each runs one script in this folder (or tests/lib) unchanged, with its inputs from
-# the framework's input root and its QEMU answers locked in tests.lock (docs/dev/testing.md, tests/README.md).
+# The smp family: each suite is one script's driver (docs/dev/testing.md, "A test driver"), its QEMU answers locked in
+# tests.lock.
 [family]
 name = "smp"
 covers = ["crates/**", "third_party/FEX", "tools/**", "tests/smp/**", "tests/faults/**", "tests/lib/**"]
 
 [[suite]]
 name = "smp"
-kind = "judged"
-harness = "runner"
-params = { timeout = 3600 }
+driver = "run_slice3_vm:Slice3"
+uses = ["natemu", "fexc", "nasm"]
+timeout = 3600
+batch = 500                 # one worker per case, as for a script; only the corpora have more groups
 
 # run-program's defaults, written down: natemu-host reads this file through --launch (2 GiB of guest RAM).
 [suite.launch]
 machine = { ram = "2G" }
 
-[suite.cases."vector-ac"]
-argv = ["tests/smp/run_vector_ac.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-smoke = true
-
-[suite.cases."vector-split-smp"]
-argv = ["tests/smp/run_vector_split_smp.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-needs = { exclusive = true, why = "three vCPUs exercise split-lock ownership and vector completion concurrently" }
-smoke = true
-rerun = true
-
 [suite.cases."corpora-c2"]
-argv = ["tests/smp/run_slice3_vm.py", "corpora", "--cpus", "2", "--parallel", "2", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+why_long = "7,118 programs, two to a VM: every program of the slice-1 and flow corpora and every fault case beside another one"
+params = { mode = "corpora", cpus = [2] }
+uses = ["corpus-slice1", "input-root"]
 needs = { cores = 2, perf = true }
-smoke = true
+smoke = 32
 
 [suite.cases."corpora-c3"]
-argv = ["tests/smp/run_slice3_vm.py", "corpora", "--cpus", "3", "--parallel", "2", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+why_long = "as corpora-c2, three to a VM"
+params = { mode = "corpora", cpus = [3] }
+uses = ["corpus-slice1", "input-root"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."corpora-c4"]
-argv = ["tests/smp/run_slice3_vm.py", "corpora", "--cpus", "4", "--parallel", "2", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+why_long = "as corpora-c2, four to a VM"
+params = { mode = "corpora", cpus = [4] }
+uses = ["corpus-slice1", "input-root"]
 needs = { cores = 2, perf = true }
 
 [suite.cases."smp"]
-argv = ["tests/smp/run_slice3_vm.py", "smp", "--parallel", "2", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+params = { mode = "smp" }
 needs = { cores = 8, perf = true, mixed = true }
 smoke = true
 
 [suite.cases."limits"]
-argv = ["tests/smp/run_slice3_vm.py", "limits", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+params = { mode = "limits" }
+uses = ["corpus-slice1"]
 needs = { perf = true }
 smoke = true
 
 [suite.cases."kicks"]
-argv = ["tests/smp/run_slice3_vm.py", "kicks", "--kicks", "1000", "--cpus", "1", "2", "4", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+params = { mode = "kicks", kicks = 1000, cpus = [1, 2, 4] }
+uses = ["slice3-hot"]
 needs = { exclusive = true, why = "host kicker threads against hot loops (boot-handoff §5: timing-sensitive)" }
 smoke = true
-rerun = true
+rerun = "no stop at 'rearms' in some runs: a doorbell must arrive in the few instructions before a DIV, 0 to 4 hits in 30,000 stops; leaves once a directed program makes it happen (docs/work/test-drivers-migration.md, section 5)"
 
 [suite.cases."system"]
-argv = ["tests/smp/run_slice3_vm.py", "system", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+why_long = "258 system programs, each in a VM of its own, most at two block sizes"
+params = { mode = "system" }
+uses = ["qemu-system"]
 needs = { perf = true }
 smoke = true
 
 [suite.cases."coherence"]
-argv = ["tests/smp/run_slice3_vm.py", "coherence", "--reps", "1", "--parallel", "2", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+params = { mode = "coherence" }
 needs = { cores = 2, perf = true }
 smoke = true
 
 [suite.cases."sharedpt"]
-argv = ["tests/smp/run_slice3_vm.py", "sharedpt", "--reps", "1", "--parallel", "2", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+params = { mode = "sharedpt", cpus = [2, 4] }
+uses = ["qemu-system"]
 needs = { cores = 2, perf = true }
 smoke = true
 
 [suite.cases."litmus"]
-argv = ["tests/smp/run_slice3_vm.py", "litmus", "--k", "5000", "--runs", "1", "--parallel", "2", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+params = { mode = "litmus", k = 5000, runs = 1 }
+needs = { cores = 8, perf = true, mixed = true }
+smoke = true
+
+# The controls: the same runs without the MFENCEs (sb-mfence) or the LOCK prefixes (sb-xadd and the xadd counter) must
+# show a forbidden outcome in every cell, else `litmus` could not see one either (its vCPUs did not overlap enough).
+[suite.cases."litmus-drop-fence"]
+params = { mode = "litmus", control = "drop-fence", k = 5000, runs = 1 }
+needs = { cores = 8, perf = true, mixed = true }
+smoke = true
+
+[suite.cases."litmus-drop-lock"]
+params = { mode = "litmus", control = "drop-lock", k = 5000, runs = 1 }
 needs = { cores = 8, perf = true, mixed = true }
 smoke = true
 
 [suite.cases."contain"]
-argv = ["tests/smp/run_slice3_vm.py", "contain", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+why_long = "438 failures and progress programs, each failure followed by a fresh process, and the watchdog and deadline waits themselves"
+params = { mode = "contain" }
+uses = ["slice3-hot", "corpus-slice1"]
 needs = { exclusive = true, why = "wall-clock bounds: each failing run ends within 10 s (watchdog runs: + 5 s), a killed server within 2 s" }
-smoke = true
-rerun = true
+smoke = 32
+rerun = "the watchdog blamed the resident when it sampled a vCPU in the promotion bell's handler (December 21-22, M2 Max); fixed in 3ae96537, leaves after 20 runs (docs/work/test-drivers-migration.md, section 5)"
 
 [suite.cases."privilege"]
-argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000", "python3", "tests/smp/run_slice3_vm.py", "privilege", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+params = { mode = "privilege", guest_state_alias = "0xffff407abcde0000" }
 needs = { perf = true }
 smoke = true
 
 [suite.cases."delivery"]
-argv = ["tests/smp/run_slice3_vm.py", "delivery", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+params = { mode = "delivery" }
 needs = { perf = true }
 smoke = true
 
 [suite.cases."events"]
-argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000", "python3", "tests/smp/run_slice3_vm.py", "events", "--kicks", "2000", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+why_long = "106 event programs, each at two block sizes, and the random-time stress at 1, 2 and 4 vCPUs"
+params = { mode = "events", kicks = 2000, guest_state_alias = "0xffff407abcde0000" }
+uses = ["qemu-system"]
 needs = { perf = true }
 smoke = true
 
-# The capacity runners (docs/restructure/capacity.md).
+[[suite]]
+name = "vector-ac"
+driver = "run_vector_ac:VectorAc"
+uses = ["natemu", "fexc", "nasm"]
+launch = { machine = { ram = "2G" } }
+timeout = 300
+batch = 500
+[suite.cases."vector-ac"]
+smoke = true
+
+[[suite]]
+name = "vector-split-smp"
+driver = "run_vector_split_smp:VectorSplitSmp"
+uses = ["natemu", "fexc", "nasm"]
+launch = { machine = { ram = "2G" } }
+timeout = 300
+[suite.cases."vector-split-smp"]
+needs = { exclusive = true, why = "three vCPUs exercise split-lock ownership and vector completion concurrently" }
+smoke = true
+rerun = "by reading, no failure recorded: a fixed 30 s limit and 10 s watchdog; nothing proves that the vCPUs overlapped, which must be added before this leaves (docs/work/test-drivers-migration.md, section 5)"
+
+# The capacity tests (docs/restructure/capacity.md).
 [[suite]]
 name = "capacity-selfcheck"
-kind = "judged"
-harness = "runner"
-params = { timeout = 300 }
-
+driver = "run_capacity_apic:SelfCheck"
+uses = ["nasm", "xcode"]
+timeout = 300
 [suite.cases."capacity-apic-selfcheck"]
-argv = ["tests/smp/run_capacity_apic.py", "--self-check"]
 smoke = true
 
 # Campaign tier, never in the gate (`natemu-test run --tier campaign tests/smp/family.toml -k capacity`): the limits of
@@ -110,33 +147,35 @@ smoke = true
 # M2 Max.
 [[suite]]
 name = "capacity"
+driver = "run_capacity:Capacity"
 tier = "campaign"
-kind = "judged"
-harness = "runner"
+uses = ["natemu", "fexc", "nasm"]
 needs = { exclusive = true, why = "64 vCPUs: every core of the machine is busy for the whole case" }
-params = { timeout = 5400 }
-
-[suite.launch]
-machine = { ram = "2G" }     # capacity.py sets each run's RAM itself
-
+launch = { machine = { ram = "2G" } }     # each run sets its RAM itself
+timeout = 600
 [suite.cases."capacity"]
-argv = ["tests/smp/run_capacity.py", "--host", "{natemu_host}", "--runtime", "{natemu_runtime}", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+why_long = "64 spinning vCPUs on a Mac of ten cores: the limit is the test"
 
+[[suite]]
+name = "capacity-apic"
+driver = "run_capacity_apic:CapacityApic"
+tier = "campaign"
+uses = ["natemu", "fexc", "nasm"]
+needs = { exclusive = true, why = "64 vCPUs: every core of the machine is busy for the whole case" }
+launch = { machine = { ram = "2G" } }
+timeout = 600
 [suite.cases."capacity-apic"]
-argv = ["tests/smp/run_capacity_apic.py", "--host", "{natemu_host}", "--runtime", "{natemu_runtime}", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 
 # Native observations of compatibility segments. Two seed runs use NATEMU_X86_HOST on an AMD KVM host.
 [[suite]]
 name = "compat-kvm"
+driver = "run_compat_kvm:CompatKvm"
 tier = "campaign"
-kind = "judged"
-harness = "runner"
-params = { timeout = 2100 }
-
+uses = ["nasm", "xcode"]
+timeout = 2100
 [suite.cases."amd-reference"]
-argv = ["tests/smp/run_compat_kvm.py", "--out", "{out}"]
 
 # M2 checkpoint C: the generic FS/GS operand-check cases of compat_limits.py (every `*-generic-*` case but the recorded
 # deviation), whose expectations must be the AMD processor's.
 [suite.cases."amd-generic"]
-argv = ["tests/smp/run_compat_kvm.py", "--generic", "--out", "{out}"]
+params = { generic = true }

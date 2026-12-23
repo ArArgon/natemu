@@ -19,6 +19,8 @@ import subprocess
 import tarfile
 import tempfile
 import uuid
+import answers
+from testkit.artifacts import BENCH_BUILDER
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -30,7 +32,6 @@ MODE_CODE = {'R': 0, 'P16': 1, 'P32': 2, 'C32': 3}
 ID_MARK = 0xC0DE1D00
 QEMU_CPU = 'max,-pcid,-smap'           # = tools/bench/smp/smp.py SYSTEM_CPU, natemu's system CPU model in QEMU
 KVM_CPU = 'host,-pku'                  # = testkit/harness/campaign.py REFERENCE_CPU
-KVM_IMAGE = 'docker.io/library/debian@sha256:8f6a88feef3ed01a300dafb87f208977f39dccda1fd120e878129463f7fa3b8f'   # = testkit/artifacts.py BENCH_BUILDER
 SNAPSHOT_FILE = ROOT / 'tools/correctness/recipes/common.sh'                    # its SNAP: the KVM boots' QEMU
 QEMU_PIN = 'qemu-system 11.1.2 src'
 RAM_MB = 128
@@ -290,7 +291,7 @@ def rig_digest(ref: str, common: list) -> str:
     reference (QEMU: its pin, CPU model and arguments; KVM: the CPU flag, the arguments, the container image and the Debian
     snapshot its QEMU comes from; the machine's CPU is in the answers' repro, not here)."""
     import answers
-    ident = {'qemu': [QEMU_PIN, *qemu_args('IMG', 'COM1')], 'kvm': [*kvm_args('IMG', 'COM1'), KVM_IMAGE, snapshot()]}[ref]
+    ident = {'qemu': [QEMU_PIN, *qemu_args('IMG', 'COM1')], 'kvm': [*kvm_args('IMG', 'COM1'), BENCH_BUILDER, snapshot()]}[ref]
     return answers.digest(answers.canon([answers.digest(stub()), [capture_template(e).hex() for e in ENDS],
                                          [[b['addr'], answers.digest(b['data'])] for b in common], ident]))
 
@@ -338,7 +339,7 @@ def run_kvm(img: bytes, work: pathlib.Path, host: str, timeout: int = 900) -> tu
               'tar xf - -C "$d"; '
               "echo \"ref-cpu: $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//')\" >&2; "
               'echo "ref-kernel: $(uname -r)" >&2; echo "ref-virt: $(systemd-detect-virt 2>/dev/null || echo unknown)" >&2; '
-              f'{slots}docker run --rm -i --name {name} --device /dev/kvm -v "$d:/b:ro" {KVM_IMAGE} sh -c {shlex.quote(guest)} < /dev/null')
+              f'{slots}docker run --rm -i --name {name} --device /dev/kvm -v "$d:/b:ro" {BENCH_BUILDER} sh -c {shlex.quote(guest)} < /dev/null')
     try:
         with open(pack, 'rb') as f:
             r = subprocess.run(['ssh', '-o', 'BatchMode=yes', host, script], stdin=f, capture_output=True, timeout=timeout + 2000)
@@ -356,3 +357,18 @@ def run_kvm(img: bytes, work: pathlib.Path, host: str, timeout: int = 900) -> tu
 
 def corpus_digest(doc: dict) -> str:
     return hashlib.sha256(json.dumps(doc, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def locked(doc):
+    """Every case's two answers from the lock; one it lacks is reported missing (not seeded), as is every answer when
+    there is no lock yet."""
+    runs = {'qemu': {}, 'kvm': {}}
+    have = pathlib.Path(os.environ.get('NATEMU_ANSWERS_LOCK', '')).is_file()
+    for ref in runs:
+        for i, c in enumerate(doc['cases']):
+            k = key(c, ref, doc['common'])
+            e = answers.find(k) if have else None
+            if e is None: answers.Missing(k); continue
+            if e.value is None: continue          # a hash-only answer: the case reports it as missing a value
+            runs[ref][i] = json.loads(e.value)
+    return runs

@@ -2,10 +2,13 @@
 non-zero shift: OLD's two-word move against NEW's three-word twin, a cbz over the move. The real streams' self-check
 (fexc-replay-order) compares a compiler with itself, where every shift is 0. Also tests without_pc_table
 (lazy-exceptions A0: version 4 -> 5) and with_v6_version (Stage 2 Variant C: 64-bit non-region version 5 -> 6)."""
+import types
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import importlib.util, struct, unittest
+import contextlib, importlib.util, io, struct, tempfile, unittest
+from unittest import mock
 
 REPLAY = pathlib.Path(__file__).resolve().parents[2] / 'tools' / 'fexc' / 'replay.py'
+sys.path.insert(0, str(REPLAY.parent))
 
 
 def load(source):
@@ -154,6 +157,30 @@ class WithV6Version(unittest.TestCase):
         # Same-version replies are returned unchanged.
         self.assertEqual(r.with_v6_version(v5, v5), v5)
         self.assertEqual(r.with_v6_version(v6, v6), v6)
+
+
+class NoIntendedDifference(unittest.TestCase):
+    """The 64-bit replies must be identical (but for the two version normalizations above): no filter excuses a form of
+    difference, so a reply that differs in one word, or only in the args a compiler read, fails the replay."""
+
+    def replay(self, old, new):
+        record = struct.pack('<II', 4, 0)
+        with tempfile.TemporaryDirectory() as d:
+            stream = pathlib.Path(d) / 'stream'
+            stream.write_bytes(record)
+            replies = {'old': old, 'new': new}
+            with mock.patch.object(r, 'serve', lambda fexc: mock.Mock(which=fexc)), \
+                    mock.patch.object(r, 'answer', lambda p, rec: replies[p.which]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                return r.compare(types.SimpleNamespace(fexc='new', old='old', old32=None, program32=None), stream)
+
+    def test_identical_replies_pass_and_any_difference_fails(self):
+        v5 = versioned(OLD, 5)
+        self.assertEqual(self.replay(v5, v5), 0)
+        flipped = bytearray(v5); flipped[-20] ^= 1
+        args_read = bytearray(v5); args_read[17] ^= 4   # FEXC_ARG_BULK, bit 10
+        for new in (bytes(flipped), bytes(args_read)):
+            self.assertEqual(self.replay(v5, new), 1)
 
 
 if __name__ == '__main__':

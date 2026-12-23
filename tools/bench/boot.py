@@ -26,11 +26,8 @@ sys.path.insert(0, str(ROOT))
 from testkit.boot_timing import time_boot  # noqa: E402  (the boot-timing harness)
 from testkit.launch import Natemu  # noqa: E402  (natemu starts only through testkit.launch)
 from testkit.launchfile import LaunchFile  # noqa: E402
-# natemu's /proc/cpuinfo flags but: QEMU lacks xsavec (TCG implements no XSAVEC), nonstop_tsc and tsc_known_freq (TCG offers
-# no invtsc and no leaf 15H), and mce and mca: natemu presents them with no bank since December 2 (Windows requires them;
-# Linux's machine-check code then has nothing to poll), QEMU's TCG would present banks, so they stay off there and Linux's
-# machine-check work is nil on both.
-QCPU = 'Haswell,-pcid,-hle,-rtm,-invpcid,-tsc-deadline,-erms,-mca,-mce,+sha-ni,+adx,+clflushopt,+clwb,+smep,+umip'
+from testkit.qemu_machine import QCPU  # noqa: E402
+from testkit import qemu_machine  # noqa: E402
 
 
 def main():
@@ -43,14 +40,18 @@ def main():
     ap.add_argument('--natemu', default=str(ROOT / 'target/release/natemu'))
     ap.add_argument('--qemu', default='/opt/homebrew/bin/qemu-system-x86_64')
     ap.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE', help='natemu: passed on as --set KEY=VALUE (the bench harness turns the platform devices off with it)')
-    a = ap.parse_args()
+    sys.exit(boot(ap.parse_args()))
+
+
+def boot(a) -> int:
+    """One boot with the options of `a`: 0 reached, 1 not, 3 reached but contended."""
     out, name, emu, n, initrd, kaslr = a.out, a.name, a.emu, a.vcpus, a.initrd, a.kaslr
     cmdline = 'console=ttyS0 earlyprintk=serial mitigations=off' + ('' if kaslr else ' nokaslr')
     os.makedirs(out, exist_ok=True)
     serial = f'{out}/{name}.serial'
     vm = cache = None
     if emu == 'natemu':
-        if not a.launch: ap.error('--emu natemu needs --launch')
+        if not a.launch: raise SystemExit('--emu natemu needs --launch')
         lf = LaunchFile.load(a.launch).set('boot.kernel.image', a.kernel).set('boot.kernel.cmdline', cmdline) \
             .set('machine.vcpus', int(n)).set('serial.output', serial)
         if initrd: lf.set('boot.kernel.initrd', initrd)
@@ -58,7 +59,7 @@ def main():
         cache = lf.get('engine.compile_cache')
         vm = Natemu(a.natemu, lf, f'{out}/{name}', [w for kv in a.natemu_set for w in ('--set', kv)])
     else:
-        cmd = [a.qemu, '-nodefaults', '-machine', 'pc,hpet=off,i8042=off,vmport=off', '-accel', f"tcg,thread={emu.split('-')[1]}", '-cpu', QCPU,
+        cmd = [a.qemu, '-nodefaults', '-machine', 'pc,hpet=off,i8042=off,vmport=off', '-accel', f"tcg,thread={emu.split('-')[1]}", '-cpu', qemu_machine.QCPU,
                '-m', '2048', '-smp', n, '-kernel', a.kernel, '-append', cmdline, '-display', 'none', '-monitor', 'none',
                '-serial', f'file:{serial}', '-no-reboot'] + (['-initrd', initrd] if initrd else [])
     target = 'Select a language' if initrd else 'VFS: Unable to mount root fs'
@@ -86,7 +87,7 @@ def main():
                cmd=cmd, stderr=b.stderr()[-300:])
     open(f'{out}/boots.jsonl', 'a').write(json.dumps(rec) + '\n')
     print(json.dumps({k: rec[k] for k in ('name', 'reached', 'wall_s', 'contended')}))
-    sys.exit(1 if not rec['reached'] else 3 if others else 0)
+    return 1 if not rec['reached'] else 3 if others else 0
 
 
 if __name__ == '__main__':

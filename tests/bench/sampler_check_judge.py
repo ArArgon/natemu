@@ -3,7 +3,7 @@
 sampling boot of the bench image's sampler_check program (tools/bench/image/src/sampler_check.c, `bench=sampler-check`),
 then tests/bench/sample_report.py's report, then this judge of NAME.samples.
 
-    python3 tests/bench/sampler_check_judge.py --profile NAME [--markers FILE] [--perf FILE] [-- COMMAND ...]
+Driver: sampler_check_judge:SamplerCheck (tests/bench/family.toml).
 
 The program marks each phase on the control port (F9H 1-7, in order, in each of the boot's two runs; init's own mark, the
 run's number, comes before them) and, in phase 5, stops (F8H 2) and starts (F8H 1) sampling. Each phase is the time from its
@@ -31,14 +31,17 @@ mark to the next mark; phase 7 ends at the next stop (init's, after the run). Sa
   marks: the seven marks in order in both runs (init's own, 0x80 + the run's number, ignored; an older init's, the run's
      number before mark 1, is skipped by the search); the control port ignored nothing (sample_report's own check).
 
-Writes NAME.judge.json; exit 0 when the command, the report and every check pass, else the command's status or 1."""
+Writes NAME.judge.json."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import collections
 import json
 import re
 import subprocess
 
-import sample_report as sr
+import sampler_format as sr
+import dataclasses
+from testkit import driver as drivers
+from testkit.driver import Check, Driver, Group
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 ALU_SHARE = 95.0
@@ -218,22 +221,54 @@ def cold_exits(name):
     return out, []
 
 
-def main(argv):
-    command = []
-    if '--' in argv:
-        i = argv.index('--'); argv, command = argv[:i], argv[i + 1:]
-    if len(argv) < 2 or argv[0] != '--profile': sys.exit(__doc__)
+def boot_report_judge(command, argv):
+    """The command, then sample_report's report and this judge of argv's NAME: (command's status, report's, the judgement)."""
     name = argv[1]
     code = subprocess.run(command, cwd=ROOT).returncode if command else 0
-    problems = sr.main(argv) if pathlib.Path(f'{name}.samples').exists() else 1   # the report, its own checks
+    report = [sys.executable, str(ROOT / 'tests/bench/sample_report.py'), *argv]                  # its own checks
+    problems = subprocess.run(report, cwd=ROOT).returncode if pathlib.Path(f'{name}.samples').exists() else 1
     res = judge(name) if pathlib.Path(f'{name}.samples').exists() else dict(problems=[f'{name}.samples: missing'])
     pathlib.Path(f'{name}.judge.json').write_text(json.dumps(res, indent=1) + '\n')
     for n, r in res.get('runs', {}).items():
         print(f'run {n}: ' + '; '.join(f'{k} {json.dumps(v)}' for k, v in r.items()), flush=True)
     for p in res['problems']: print('problem:', p, flush=True)
-    return code if code else 1 if problems or res['problems'] else 0
+    return code, problems, res
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main(sys.argv[1:]))
+PER_RUN = ('a', 'b', 'd', 'e')      # d is recorded only; c is judged over both runs
+CHECKS = ('boot', 'report', 'marks', *(f'run{n}/{k}' for n in (1, 2) for k in PER_RUN), 'c', 'f')
+
+
+class SamplerCheck(Driver):
+    @dataclasses.dataclass
+    class Params:
+        sample_us: int = 250
+
+    def groups(self, ctx, case):
+        return [Group(case.name, checks=CHECKS)]
+
+    def run(self, ctx, case, group):
+        ctx.need('natemu')
+        out, name = ctx.out, ctx.out / 'sampler-check-sample'
+        command = [sys.executable, str(ROOT / 'tools/bench/run.py'), '--out', str(out), '--name', name.name, '--emu', 'natemu',
+                   '--vcpus', '1', '--bench', 'sampler-check', '--kernel', str(ctx.need('debian-kernel')),
+                   '--initrd', str(ctx.need('bench-image')), '--launch', str(ctx.launch_file),
+                   '--natemu', str(drivers.natemu().stub), '--sample-us', str(case.params.sample_us)]
+        argv = ['--profile', str(name), '--markers', f'{name}.markers.tsv', '--perf', f'{name}.perf', '--require-place', 'probe']
+        code, report, res = boot_report_judge(command, argv)
+        problems, runs = res['problems'], res.get('runs', {})
+        verdict = lambda check, bad, note='': ctx.check(Check(check, 'fail' if bad else 'match', bad, note))
+        verdict('boot', [f'run.py exit {code}'] if code else [])
+        verdict('report', [f'sample_report: {report}'] if report else [])
+        own = [f'run{n}/{k}' for n in (1, 2) for k in PER_RUN] + ['c', 'f']
+        named = {c: [p for p in problems if p.startswith(c.replace('run', 'run ').replace('/', ' ') + ':')] for c in own}
+        rest = [p for p in problems if not any(p in v for v in named.values())]
+        verdict('marks', rest)
+        judged = 'runs' in res
+        for n in (1, 2):
+            r = runs.get(n, {})
+            for k in PER_RUN:
+                bad = named[f'run{n}/{k}'] or ([] if k in r else [f'run {n}: phase {k} was not judged'])
+                verdict(f'run{n}/{k}', bad, json.dumps(r.get(k)) if k in r else '')
+        verdict('c', named['c'] or ([] if judged else ['not judged']), json.dumps(res.get('c')))
+        verdict('f', named['f'] or ([] if 'f' in res else ['not judged']), json.dumps(res.get('f')))

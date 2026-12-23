@@ -2,9 +2,7 @@
 """OVMF (the framework's `ovmf-24mhz` input: edk2-stable202608, OvmfPkgX64, DEBUG, the APIC rate natemu's) in natemu's UEFI
 boot from the reset vector to the EFI shell: milestone P-A of the UEFI plan (docs/restructure/ovmf-plan.md) and its stage 3.
 
-    tests/boot/run_fw_shell.py --natemu NATEMU --launch LAUNCH --out DIR
-                                [--end quit|poweroff|reset|reset-exit] [--image ovmf-24mhz|ovmf|ovmf-pair|qemu-edk2]
-                                [--countdown [--countdown-bounds LO,HI]]
+The driver FwShell; a case's `params` say how the run ends, the firmware and the rest (family.toml).
 
 One VM through the `natemu` CLI from the case's launch file (family.toml: the engine, 1 vCPU, 3 GiB unless the case says
 other, the Bochs display, the debug console (`debug.io.debugcon`, port 402H) into DIR/debug.log, COM1 on standard input
@@ -57,12 +55,11 @@ a benchmark), the firmware's PCI resource lines and error lines. A wait ends wit
 60 s; the run is capped at 300 s.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import testkit.results as tkr  # noqa: E402
-import argparse, json, os, re, shutil, subprocess, tempfile, threading, time
-from testkit.launch import Natemu
-from testkit.launchfile import LaunchFile
+import json, os, re, shutil, tempfile, threading, time
 
 from testkit.control_client import Control, RpcError, snapshot, tap, type_text
+from dataclasses import dataclass
+from testkit import driver as testkit_driver
 
 INPUTS = {'ovmf': 'NATEMU_INPUT_OVMF', 'ovmf-24mhz': 'NATEMU_INPUT_OVMF_24MHZ', 'ovmf-pair': 'NATEMU_INPUT_OVMF',
           'qemu-edk2': 'NATEMU_QEMU_SYSTEM'}
@@ -369,74 +366,72 @@ def firmware(image: str) -> dict:
     return {'boot.uefi.image': str(pathlib.Path(d) / 'OVMF.fd')}
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--natemu', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--end', choices=sorted(ENDS), default='quit', help='how the run ends (see the module doc)')
-    ap.add_argument('--image', choices=sorted(INPUTS), default='ovmf-24mhz', help='the firmware (see the module doc; default: the 24 MHz OVMF)')
-    ap.add_argument('--countdown', action='store_true', help="time the shell's start-up countdown instead of pressing Escape")
-    ap.add_argument('--countdown-esc-com1', action='store_true', help='send a lone ESC on COM1 at the first countdown line: the countdown ends when the terminal driver, after its 2 s timer event (TerminalConIn.c:1293), delivers it, so the time is the APIC-timer-driven event\'s (to the next whole second: the shell polls once per Stall)')
-    ap.add_argument('--countdown-bounds', help='LO,HI seconds the countdown must take (with --countdown)')
-    ap.add_argument('--set', action='append', default=[], help='more natemu settings (KEY=VALUE), after the launch file')
-    ap.add_argument('--high-bar', action='store_true', help="some function's BAR is in the 64-bit window (debug.io.mapped_testdev)")
-    a = ap.parse_args()
-    lf = LaunchFile.load(a.launch)
-    for k, v in firmware(a.image).items(): lf.set(k, v)
-    window = window64(ram_bytes(lf.get('machine.ram', '3G')))
-    out = a.out.resolve()
-    out.mkdir(parents=True, exist_ok=True)
-    folder = pathlib.Path(tempfile.mkdtemp(prefix='nm-', dir='/tmp'))      # a short path: a socket's is at most 104 bytes
-    sock = folder / 'c.sock'
-    lf.set('control.socket', str(sock))
-    started = time.monotonic()
-    try:
-        with Natemu(a.natemu.resolve(), lf, out, [w for s in a.set for w in ('--set', s)], stdin=subprocess.PIPE) as vm:
-            process = vm.proc
-            driver = Driver(out, sock, process, a.end, a.countdown, a.countdown_esc_com1)
-            if a.countdown_bounds: driver.notes['countdown_bounds'] = [float(x) for x in a.countdown_bounds.split(',')]
+class FwShell(testkit_driver.Driver):
+    @dataclass
+    class Params:
+        end: str = 'quit'                       # how the run ends (see the module doc)
+        image: str = 'ovmf-24mhz'               # the firmware (see the module doc)
+        countdown: bool = False                 # time the shell's start-up countdown instead of pressing Escape
+        countdown_esc_com1: bool = False        # send a lone ESC on COM1 at the first countdown line: the countdown ends when the terminal driver, after its 2 s timer event (TerminalConIn.c:1293), delivers it
+        countdown_bounds: str | None = None     # LO,HI seconds the countdown must take (with countdown)
+        high_bar: bool = False                  # some function's BAR is in the 64-bit window (debug.io.mapped_testdev)
 
-            def drive():
-                try: driver.drive()
-                except Exception as e: driver.error = f'{type(e).__name__}: {e}'
-            thread = threading.Thread(target=drive, daemon=True)
-            thread.start()
-            ended = None
-            try:
-                while process.poll() is None:
-                    if ended is None and not thread.is_alive(): ended = time.monotonic()
-                    if time.monotonic() - started >= VM_SECONDS or (ended and time.monotonic() - ended >= 20):
-                        driver.error = driver.error or 'the VM ran on: stopped by the runner'
-                        vm.stop()
-                        break
-                    time.sleep(0.1)
-            except BaseException:
-                vm.stop()
-                raise
-            thread.join(30)
-    finally:
-        shutil.rmtree(folder, ignore_errors=True)
-    debug, serial = driver.debug(), driver.serial()
-    stderr = (out / 'stderr.log').read_text(errors='replace')
-    last = (stderr.strip().splitlines() or [''])[-1]
-    diffs = judge(debug, serial, process.returncode, last, driver.error, driver.notes, a.end, stderr, window, a.high_bar)
-    if (a.image == 'qemu-edk2') != bool(driver.notes.get('shell_by_itself')) and PROMPT in serial:
-        diffs.append(f"the shell started by itself: {driver.notes.get('shell_by_itself')!r}; expected only of QEMU's build")
-    notes = dict(driver.notes, image=a.image, seconds=round(time.monotonic() - started, 1), debug_lines=len(debug.splitlines()),
-                 pci=[l for l in debug.splitlines() if re.search(r'PciBus: Resource Map|Base = 0x|PciHostBridge|Pci(Mem|Io)', l)][:80],
-                 errors=[l for l in debug.splitlines() if re.search(r'ASSERT|ERROR|[Ee]rror|Unsupported|Device Error|fail', l)][:80])
-    (out / 'fw-shell.json').write_text(json.dumps(notes, indent=1) + '\n')
-    for k, v in notes.items():
-        if k not in ('pci', 'errors'): print(f'{k}: {v}', flush=True)
-    print('debug log tail:\n  ' + '\n  '.join(debug.splitlines()[-25:]), flush=True)
-    print('COM1 tail:\n  ' + '\n  '.join(serial.splitlines()[-15:]), flush=True)
-    if diffs: print('natemu stderr tail:\n  ' + '\n  '.join(stderr.splitlines()[-25:]), flush=True)
-    print('fw-shell: ' + ('pass' if not diffs else 'FAIL ' + '; '.join(diffs)), flush=True)
-    tkr.from_entries([{'name': 'fw-shell', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs}]).write(out / 'results.json')
-    return 1 if diffs else 0
+    def groups(self, ctx, case):
+        yield testkit_driver.Group('fw-shell')
 
+    def run(self, ctx, case, group):
+        a = case.params
+        if a.image != 'qemu-edk2':      # the pinned QEMU's own pair: the framework names the QEMU for a case that uses it
+            os.environ[INPUTS[a.image]] = str(ctx.need('ovmf' if a.image == 'ovmf-pair' else a.image))
+        machine = ctx.natemu(case.launch)
+        out, lf = machine.workdir.resolve(), machine.launch
+        lf.set('engine.fexc', str(ctx.need('fexc'))).set('engine.runtime', str(testkit_driver.build('natemu')[1]))
+        lf.set('debug.io.debugcon', str(out / 'debug.log'))
+        for k, v in firmware(a.image).items(): lf.set(k, v)
+        window = window64(ram_bytes(lf.get('machine.ram', '3G')))
+        folder = pathlib.Path(tempfile.mkdtemp(prefix='nm-', dir='/tmp'))      # a short path: a socket's is at most 104 bytes
+        sock = folder / 'c.sock'
+        lf.set('control.socket', str(sock))
+        started = time.monotonic()
+        try:
+            with machine as vm:
+                process = vm.proc
+                driver = Driver(out, sock, process, a.end, a.countdown, a.countdown_esc_com1)
+                if a.countdown_bounds: driver.notes['countdown_bounds'] = [float(x) for x in a.countdown_bounds.split(',')]
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+                def drive():
+                    try: driver.drive()
+                    except Exception as e: driver.error = f'{type(e).__name__}: {e}'
+                thread = threading.Thread(target=drive, daemon=True)
+                thread.start()
+                ended = None
+                try:
+                    while process.poll() is None:
+                        if ended is None and not thread.is_alive(): ended = time.monotonic()
+                        if time.monotonic() - started >= VM_SECONDS or (ended and time.monotonic() - ended >= 20):
+                            driver.error = driver.error or 'the VM ran on: stopped by the runner'
+                            vm.stop()
+                            break
+                        time.sleep(0.1)
+                except BaseException:
+                    vm.stop()
+                    raise
+                thread.join(30)
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+        debug, serial = driver.debug(), driver.serial()
+        stderr = (out / 'stderr.log').read_text(errors='replace')
+        last = (stderr.strip().splitlines() or [''])[-1]
+        diffs = judge(debug, serial, process.returncode, last, driver.error, driver.notes, a.end, stderr, window, a.high_bar)
+        if (a.image == 'qemu-edk2') != bool(driver.notes.get('shell_by_itself')) and PROMPT in serial:
+            diffs.append(f"the shell started by itself: {driver.notes.get('shell_by_itself')!r}; expected only of QEMU's build")
+        notes = dict(driver.notes, image=a.image, seconds=round(time.monotonic() - started, 1), debug_lines=len(debug.splitlines()),
+                     pci=[l for l in debug.splitlines() if re.search(r'PciBus: Resource Map|Base = 0x|PciHostBridge|Pci(Mem|Io)', l)][:80],
+                     errors=[l for l in debug.splitlines() if re.search(r'ASSERT|ERROR|[Ee]rror|Unsupported|Device Error|fail', l)][:80])
+        (out / 'fw-shell.json').write_text(json.dumps(notes, indent=1) + '\n')
+        for k, v in notes.items():
+            if k not in ('pci', 'errors'): print(f'{k}: {v}', flush=True)
+        print('debug log tail:\n  ' + '\n  '.join(debug.splitlines()[-25:]), flush=True)
+        print('COM1 tail:\n  ' + '\n  '.join(serial.splitlines()[-15:]), flush=True)
+        if diffs: print('natemu stderr tail:\n  ' + '\n  '.join(stderr.splitlines()[-25:]), flush=True)
+        ctx.check(testkit_driver.Check(group.name, 'fail' if diffs else 'match', diffs))

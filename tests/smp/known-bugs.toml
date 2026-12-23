@@ -2,5 +2,6 @@
 # Recorded in docs/work/test-migration-findings.md ("natemu: suspected bugs", `kicks`).
 
 [bug.kicks-adversarial-no-resident-stop]
-note = "kicks adversarial: no stop at the 'resident' place (nor 'rearms') in any adversarial run; a peer's doorbell must be pending exactly as a vCPU enters the resident, so whether it is seen depends on timing. Passed in the gates of runs 20261119-010547-87de and -014037-79f5, failed in 20261119-021407-57b8 and on reruns of both 9cf60b4e and 158f16ad on the idle M2 (docs/work/test-migration-findings.md, kicks)"
+note = "kicks adversarial: no stop at the 'resident' or the 'rearms' place in any adversarial run; whether a doorbell is pending in those few instructions depends on timing (docs/work/test-migration-findings.md, kicks: 'resident' and 'rearms' 0 on November 19; since then only 'rearms')"
+message = "no stop at \\['(resident|rearms|rearms', 'resident)'\\]"        # another place without a stop is a new failure
 cases = ["smp/kicks::adversarial"]          # the case itself, failing only through this, follows (known-bugs-only)

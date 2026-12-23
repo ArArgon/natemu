@@ -4,7 +4,7 @@
 name = "unit"
 
 # The Rust tests, with the compiler attached (FEXC): a test that needs it returns early without it, so one run with it
-# checks everything. Split three ways so the disk-heavy qcow tests and the one long FP sweep (about 160 s) do not hold
+# checks everything. Split three ways so the disk-heavy qcow tests and the one long FP sweep (over a minute) do not hold
 # eight cores: rust-qcow and rust-fp name their tests; rust runs every test their filters leave (testkit.harness.units).
 # Performance cores only, as `cores = "all"` placed them before: on efficiency cores (background QoS) the channel tests'
 # wake-latency bounds (under 10 ms) and the qcow tests' disk I/O would be throttled.
@@ -36,12 +36,12 @@ name = "rust-viewer"
 kind = "units"
 harness = "units"
 params = { tool = "nextest", filter = "package(natemu-viewer)" }
-needs = { cores = 1 }
+needs = { cores = 1, perf = true }        # its writer sleeps 200 us 3000 times: 1 s, but 24 s under an efficiency core's timers
 
 [[suite]]
 name = "rust-fs-sweep"
-# M2 checkpoint C: admission's sweep of every 32-bit memory form through a limited FS or GS (about 170,000 compiles on
-# eight threads, four to five minutes): on its own, so the other Rust tests do not wait for it.
+# M2 checkpoint C: admission's sweep of every 32-bit memory form through a limited FS or GS (about 314,000 compiles,
+# four threads with a compile server each).
 kind = "units"
 harness = "units"
 params = { tool = "nextest", fexc = true, filter = "test(/every_limited_fs_form/)" }
@@ -77,9 +77,10 @@ needs = { exclusive = true, why = "a wall-clock bound on disk work (qcow write-z
 
 [[suite]]
 name = "python"
+uses = ["nasm", "slice3-hot"]
 kind = "units"
 harness = "units"
-params = { tool = "pytest", exclude = ["tools/test_vm_lock.py", "tools/test_check_setup.py"], fexc = true, natemu = true }
+params = { tool = "pytest", exclude = ["tools/test_vm_lock.py", "tools/test_check_setup.py", "testkit/tests/*"], fexc = true, natemu = true }
 batch = 8
 
 [[suite]]
@@ -89,3 +90,21 @@ kind = "units"
 harness = "units"
 params = { tool = "pytest", include = ["tools/test_vm_lock.py", "tools/test_check_setup.py"], fexc = true }
 needs = { perf = true }
+
+# The framework's own tests: only when the framework changed (owner, December 23, 2026). test_layout.py also checks the
+# families and their scripts, so a change under tests/ or docs/ runs it.
+[[suite]]
+name = "framework"
+uses = ["nasm"]
+kind = "units"
+harness = "units"
+params = { tool = "pytest", include = ["testkit/tests/*"], exclude = ["testkit/tests/test_layout.py"], fexc = true, natemu = true }
+when_changed = ["testkit/**", "tools/natemu-test", "pytest.ini"]
+
+[[suite]]
+name = "framework-layout"
+uses = ["nasm"]
+kind = "units"
+harness = "units"
+params = { tool = "pytest", include = ["testkit/tests/test_layout.py"] }
+when_changed = ["testkit/**", "tools/natemu-test", "pytest.ini", "tests/**", "docs/**", "tools/**"]

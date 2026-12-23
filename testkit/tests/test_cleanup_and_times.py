@@ -1,24 +1,14 @@
 import json
 import os
+import pathlib
 import time
 
 from testkit import cache, clean, paths, timings
-from testkit.harness import runner
 
 
-def test_drop_outputs_removes_a_passed_case_and_its_first_attempt(tmp_path, monkeypatch):
-    o = tmp_path / 'out' / 'c'; (o / 'x').mkdir(parents=True); (tmp_path / 'out' / 'c.first').mkdir()
-    monkeypatch.delenv('TESTKIT_KEEP_OUTPUTS', raising=False)
-    runner.drop_outputs(o)
-    assert not o.exists() and not (tmp_path / 'out' / 'c.first').exists()
-    (o / 'x').mkdir(parents=True); monkeypatch.setenv('TESTKIT_KEEP_OUTPUTS', '1')
-    runner.drop_outputs(o)
-    assert o.exists()
-
-
-def _run(root, name, finished=True, keep=False, pid=None):
+def _run(root, name, finished=True, keep=False, pid=None, started=0):
     d = paths.runs_dir(root) / name; d.mkdir(parents=True)
-    (d / 'run.json').write_text(json.dumps({'id': name, 'pid': pid or 999999, 'started': 0}))
+    (d / 'run.json').write_text(json.dumps({'id': name, 'pid': pid or 999999, 'started': started}))
     if finished: (d / 'result.json').write_text('{"exit": 0}')
     if keep: (d / 'keep').write_text('')
     (d / 'big').write_bytes(b'x' * 10000)
@@ -32,7 +22,8 @@ def test_clean_keeps_running_and_kept_runs_and_purge_empties_the_cache(tmp_path,
     monkeypatch.setattr(clean.tempfile, 'gettempdir', lambda: str(tmp_path / 'tmp'))
     (tmp_path / 'tmp' / 'testkit-seed-abc').mkdir(parents=True); (tmp_path / 'tmp' / 'other').mkdir()
     done, kept = _run(tmp_path / 'wt', 'a'), _run(tmp_path / 'wt', 'b', keep=True)
-    live = _run(tmp_path / 'wt', 'c', finished=False, pid=os.getpid())
+    live = _run(tmp_path / 'wt', 'c', finished=False, pid=os.getpid(), started=time.time())
+    reused = _run(tmp_path / 'wt', 'e', finished=False, pid=os.getpid())      # a killed run whose pid another process has now
     crashed = _run(tmp_path / 'wt', 'd', finished=False)
     e = paths.cache_root() / 'input' / 'k1'; e.mkdir(parents=True); (e / 'f').write_bytes(b'y' * 5000)
     monkeypatch.setattr(clean, 'other_testkit_processes', lambda: ['1 python -m testkit run'])
@@ -44,7 +35,7 @@ def test_clean_keeps_running_and_kept_runs_and_purge_empties_the_cache(tmp_path,
     clean.clean(dry=True)
     assert done.exists() and (tmp_path / 'tmp' / 'testkit-seed-abc').exists()
     clean.clean()
-    assert not done.exists() and not crashed.exists() and kept.exists() and live.exists()
+    assert not done.exists() and not crashed.exists() and not reused.exists() and kept.exists() and live.exists()
     assert not (tmp_path / 'tmp' / 'testkit-seed-abc').exists() and (tmp_path / 'tmp' / 'other').exists()
     assert e.exists()                                   # under the cap: clean leaves the cache
     os.utime(e, (time.time() - 60, time.time() - 60))
@@ -83,3 +74,12 @@ def test_clean_all_worktrees_reaches_other_checkouts(tmp_path, monkeypatch):
     assert old.exists()                                  # another checkout's runs are kept by default
     clean.clean(all_worktrees=True)
     assert not old.exists()
+
+
+def test_the_check_of_long_cases_adds_up_a_variants_checks():
+    from types import SimpleNamespace as NS
+    fam = lambda **spec: [NS(name='f', dir=pathlib.Path('tests/f'), suites=[NS(name='s', driver='m:C', extra={'cases': {'c': spec}})])]
+    ran = {f'tests/f/family.toml::s/c::{n}[v={v}]': 40.0 for n in 'ab' for v in (1, 2)}
+    assert not timings.long_without_a_reason(fam(), ran)
+    ran['tests/f/family.toml::s/c::x[v=2]'] = 30.0
+    assert timings.long_without_a_reason(fam(), ran) == ['f/s/c'] and not timings.long_without_a_reason(fam(why_long='each cell'), ran)

@@ -11,6 +11,9 @@ queues again, so it never holds the machine while waiting for something outside 
 (NATEMU_VM_LOCK_HELD=1 or a framework worker) the framework already holds both: the command just runs. Without the
 framework (no testkit, unreadable pool) it takes the lock alone, as it always did.
 
+The command runs with the framework's Python (its `python3`, with testkit and its packages), so a script under tests/ finds
+what it imports, as it does in a suite.
+
 The one lock primitive is BSD flock(2) on that file: Python's fcntl.flock, the suite, the I/O runners and `/usr/bin/lockf -k`
 (macOS lockf is flock-based and exclusive only) all exclude each other. fcntl.lockf / F_SETLK record locks do NOT: never use them
 on this file. Shared: many parallel, correctness-only VM runs. Exclusive: timing-sensitive runs and benchmarks (what
@@ -50,7 +53,10 @@ def take(fd: int, mode: str, blocking: bool) -> bool:
 
 def main():
     assert len(sys.argv) > 2 and sys.argv[1] in ('shared', 'exclusive'), __doc__
+    if sys.prefix == sys.base_prefix:                  # not in the framework's Python yet: once more, in it
+        os.execv(REPO / 'tools' / 'natemu-test', ['natemu-test', '--python', os.path.abspath(__file__), *sys.argv[1:]])
     mode, command = sys.argv[1], sys.argv[2:]
+    os.environ['PATH'] = f'{pathlib.Path(sys.executable).parent}:{os.environ.get("PATH", "")}'
     if os.environ.get('NATEMU_VM_LOCK_HELD') == '1' or os.environ.get('TESTKIT_CONTROLLER_PID'):
         os.execvp(command[0], command)                 # a framework unit: its controller holds the claim and the lock
     lock = paths.state_dir() / '.vm.lock'          # the file testkit.sched.pool.vm_lock takes

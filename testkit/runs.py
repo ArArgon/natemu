@@ -9,7 +9,7 @@ import sys
 import time
 import uuid
 
-from testkit import cache, paths
+from testkit import cache, paths, timings
 
 KEEP_RUNS = 20
 
@@ -44,7 +44,6 @@ def run(args: list[str], run_id: str | None = None) -> int:
     prune(paths.runs_dir(root))
     os.environ['TESTKIT_RUN_DIR'] = str(d)
     argv = ['-c', str(root / 'pytest.ini'), '--rootdir', str(root), f'--junitxml={d / "junit.xml"}', *args]
-    from testkit import timings
     try:
         code = int(pytest.main(argv))
     finally:
@@ -87,20 +86,32 @@ def _find(rid: str) -> pathlib.Path | None:
     return d if d.exists() else None
 
 
-def _alive(pid: int) -> bool:
-    try: os.kill(pid, 0); return True
-    except ProcessLookupError: return False
-    except PermissionError: return True
+def _running(pid: int, recorded: float) -> bool:
+    """The process that recorded itself at `recorded` still runs. A live pid alone does not say so: pids are reused, and
+    runs killed weeks ago were listed as active. A reuser started after the record was written."""
+    r = subprocess.run(['ps', '-o', 'lstart=', '-p', str(pid)], capture_output=True, text=True, env=dict(os.environ, LC_ALL='C'))
+    if not r.stdout.strip(): return False
+    return time.mktime(time.strptime(r.stdout.strip(), '%a %b %d %H:%M:%S %Y')) <= recorded + 1
+
+
+def _json(f: pathlib.Path) -> dict:
+    try: return json.loads(f.read_text())
+    except (OSError, ValueError): return {}
+
+
+def _counts(p: dict) -> str:
+    return f'{p["passed"]} passed and {p["failed"]} failed of {p["total"]} tests' if p else 'no progress recorded (not started, or an older checkout)'
 
 
 def describe(rid: str) -> str:
     d = _find(rid)
     if d is None: return f'{rid}: no such run'
-    res = d / 'result.json'
+    res, rec, progress = d / 'result.json', _json(d / 'run.json'), _json(d / 'progress.json')
     if res.exists(): state = f'finished, exit status {json.loads(res.read_text())["exit"]}'
-    elif (d / 'run.json').exists() and _alive(json.loads((d / 'run.json').read_text())['pid']): state = 'running'
-    elif (d / 'run.json').exists(): state = 'ended without a result (killed?)'
+    elif rec and _running(rec['pid'], rec['started']): state = 'running'
+    elif rec: state = 'ended without a result (killed?)'
     else: state = 'starting'
+    if progress: state += '; ' + _counts(progress)
     tail = ''
     if (d / 'run.log').exists():
         lines = (d / 'run.log').read_text(errors='replace').splitlines()
@@ -108,23 +119,74 @@ def describe(rid: str) -> str:
     return f'{rid}: {state} ({d})' + ('\n' + tail if tail else '')
 
 
+def _left(req, cfg, grant=None, now=0.0) -> float | None:
+    """Seconds of the unit's recorded duration still to go (all of it while it waits; negative once it is overdue)."""
+    if req.expected is None: return None
+    if grant is None: return req.expected
+    return grant.start + req.expected * (cfg.e_slowdown if grant.core_class == 'E' else 1.0) - now
+
+
+def _expected_end(held, waiting, cfg, now) -> str:
+    """When a run's claimed work is done if nothing else ran here: its exclusive units one after another, the others
+    spread over the performance cores, and never sooner than its longest unit. Other runs only make it later."""
+    units = [(g.request, _left(g.request, cfg, g, now)) for g in held] + [(r, _left(r, cfg)) for r in waiting]
+    if not units: return 'no unit queued (preparing or finishing)'
+    known = [(r, max(0.0, s)) for r, s in units if s is not None]
+    unknown = len(units) - len(known)
+    over = sum(s is not None and s < 0 for _, s in units)
+    if not known: return f'end unknown: no recorded duration for its {unknown} unit(s)'
+    total = sum(s for r, s in known if r.exclusive) + sum(s * r.cores for r, s in known if not r.exclusive) / cfg.p_cores
+    end = max(total, max(s for _, s in known))
+    if not end: return f'end unknown: its {over} unit(s) are over their recorded time'
+    note = ((f', not counting {unknown} unit(s) never timed here' if unknown else '')
+            + (f'; {over} unit(s) are over their recorded time, what they still need is not counted' if over else ''))
+    return f'ends in {timings.fmt(end)} at the soonest (about {time.strftime("%H:%M", time.localtime(now + end))}){note}'
+
+
+def _current(unit: dict) -> str:
+    if not unit.get('test'): return 'starting its worker'
+    if unit['items'] == 1: return unit['test']
+    if not unit['done']: return f'{unit["test"]} and {unit["items"] - 1} more, run as one batch'
+    return f'{unit["test"]} ({unit["done"]} of {unit["items"]} done)'
+
+
+def active_runs() -> list[tuple[str, pathlib.Path]]:
+    """(id, folder) of the runs whose process still runs, from every worktree."""
+    out = []
+    for f in sorted(_registry().glob('*.json')):
+        rec = _json(f)
+        if not rec: continue
+        d = pathlib.Path(rec['dir'])
+        if d.exists() and not (d / 'result.json').exists() and _running(rec['pid'], f.stat().st_mtime):
+            out.append((f.stem, d))
+    return out
+
+
 def status(rid: str | None) -> str:
     if rid: return describe(rid)
+    from testkit.sched.policy import run_of
     from testkit.sched.pool import Pool
     p = Pool()
     st = p.snapshot()
+    now = time.time()
+    active = active_runs()
+    progress = {r: _json(d / 'progress.json') for r, d in active}
     slow = f' ({p.cfg.e_slowdown:.1f}x as slow)' if p.cfg.e_cores else ''
     out = [f'machine: {p.cfg.p_cores} performance + {p.cfg.e_cores} efficiency cores{slow}; window budget {p.cfg.window_budget:.0f} s']
     for g in st.held:
         r = g.request
-        out.append(f'  running  {r.label:40} {g.core_class}{r.cores:<2} {r.worktree:20} {time.time() - g.start:6.0f} s')
+        left = _left(r, p.cfg, g, now)
+        eta = '' if left is None else f', ~{timings.fmt(left)} left' if left >= 0 else f', {timings.fmt(-left)} over its recorded time'
+        out.append(f'  running  {r.label:40} {g.core_class}{r.cores:<2} {r.worktree:20} {now - g.start:6.0f} s{eta}')
+        if unit := progress.get(run_of(r), {}).get('units', {}).get(r.id):
+            out.append(f'             {_current(unit)}')
     for r in sorted(st.waiting, key=lambda r: (-r.priority, r.asked)):
-        out.append(f'  waiting  {r.label:40} {"X " if r.exclusive else str(r.cores) + " "} {r.worktree:20} {p.waiting_reason(r.id)}')
-    active = []
-    for f in _registry().glob('*.json'):
-        rec = json.loads(f.read_text())
-        if _alive(rec['pid']): active.append(f.stem)
-    out.append('runs: ' + (', '.join(sorted(active)) if active else 'none active'))
+        out.append(f'  waiting  {r.label:40} {"X " if r.exclusive else str(r.cores) + " "} {r.worktree:20} {p.waiting_reason(r.id, st)}')
+    out.append('runs:' if active else 'runs: none active')
+    for r, d in active:
+        rec = _json(d / 'run.json')
+        end = _expected_end([g for g in st.held if run_of(g.request) == r], [w for w in st.waiting if run_of(w) == r], p.cfg, now)
+        out.append(f'  {r}  {pathlib.Path(rec.get("worktree", "?")).name}: {_counts(progress[r])}; {end}')
     return '\n'.join(out)
 
 
@@ -132,7 +194,7 @@ def wait(rid: str) -> int:
     d = _find(rid)
     if d is None: print(f'{rid}: no such run'); return 2
     while not (d / 'result.json').exists():
-        if (d / 'run.json').exists() and not _alive(json.loads((d / 'run.json').read_text())['pid']):
+        if (rec := _json(d / 'run.json')) and not _running(rec['pid'], rec['started']) and not (d / 'result.json').exists():
             print(f'{rid}: ended without a result'); return 3
         time.sleep(1)
     print(describe(rid))

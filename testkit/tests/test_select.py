@@ -1,5 +1,7 @@
-import dataclasses
+import json
 import pathlib
+
+import pytest
 
 from testkit import select
 from testkit.family import Family
@@ -92,7 +94,16 @@ def test_a_capable_machine_completes_a_gate_by_running_only_what_was_missing(pyt
     r = pytester.runpytest_subprocess('-p', 'testkit.plugin', '--testkit-inprocess', '--gate', '--rootdir', str(pytester.path),
                                       '--complete', str(tmp_path / 'm2'), 'tests')
     out = r.stdout.str()
-    assert r.ret == 0 and '6 of its 6 not-runnable tests selected here' in out and '6 passed' in out and 'DID NOT RUN ON THIS MACHINE' not in out, out
+    assert r.ret == 0 and '6 of the 6 tests it did not run selected here' in out and '6 passed' in out and 'DID NOT RUN ON THIS MACHINE' not in out, out
+    assert pytester.runpytest_subprocess('-p', 'testkit.plugin', '--testkit-inprocess', '--gate', '--rootdir', str(pytester.path),
+                                         '--complete', str(tmp_path / 'm2'), '-k', 'c0', 'tests').ret == 1       # the others still lack a result
+    f = tmp_path / 'm2' / 'coverage.json'
+    whole = f.read_text(); cov = json.loads(whole)
+    f.write_text(json.dumps(dict(cov, items=dict(list(cov['items'].items())[1:]))))       # a test it never ran runs here
+    r = pytester.runpytest_subprocess('-p', 'testkit.plugin', '--testkit-inprocess', '--gate', '--rootdir', str(pytester.path),
+                                      '--complete', str(tmp_path / 'm2'), 'tests')
+    assert '7 of the 7 tests' in r.stdout.str(), r.stdout.str()
+    f.write_text(whole)
     # option 1, on the first machine again: nothing runs, the acceptance closes its own gate
     monkeypatch.setenv('NATEMU_TEST_HOST_FEATURES', 'afp=0')
     monkeypatch.setenv('TESTKIT_RUN_DIR', str(tmp_path / 'm2b'))
@@ -103,6 +114,30 @@ def test_a_capable_machine_completes_a_gate_by_running_only_what_was_missing(pyt
     assert r.ret == 0 and 'passed WITHOUT them' in r.stdout.str() and ' passed' not in r.stdout.str().split('DID NOT RUN')[0].split('short test summary')[-1], r.stdout.str()
 
 
+@pytest.mark.parametrize('args, stop', [(('--tier', 'smoke'), False), (('--gate',), True)])
+def test_only_a_gate_that_ran_to_its_end_is_completed(pytester, family_dir, monkeypatch, tmp_path, args, stop):
+    folder = family_dir('fam')
+    monkeypatch.setenv('NATEMU_TEST_HOST_FEATURES', 'afp=1')
+    monkeypatch.setenv('TESTKIT_RUN_DIR', str(tmp_path))
+    if stop: (folder / 'harness.py').write_text((folder / 'harness.py').read_text().replace('    def run(', '    def run(self, *a): raise KeyboardInterrupt\n    def _run(', 1))
+    pytester.runpytest_subprocess('-p', 'testkit.plugin', '--testkit-inprocess', '--rootdir', str(pytester.path), *args, 'tests')
+    assert (tmp_path / 'coverage.json').exists()
+    r = pytester.runpytest_subprocess('-p', 'testkit.plugin', '--testkit-inprocess', '--rootdir', str(pytester.path), '--gate', '--complete', str(tmp_path), 'tests')
+    assert r.ret != 0 and 'is not a gate that ran to its end' in r.stderr.str() + r.stdout.str()
+
+
 def test_double_star_matches_zero_folders():
     assert select.matches('crates/runtime/src/fp.rs', ['crates/runtime/src/**/fp*'])
     assert select.matches('crates/runtime/src/a/b/fp.rs', ['crates/runtime/src/**/fp*'])
+
+
+def test_a_suite_with_when_changed_runs_only_after_such_a_change_or_when_that_is_unknown(monkeypatch):
+    when = ('testkit/**', 'pytest.ini')
+    for changed, runs in ((['crates/a.rs', 'tests/smp/x.py'], False), (['testkit/runs.py'], True), (['pytest.ini'], True), ([], False)):
+        select.due.cache_clear(); monkeypatch.setattr(select, 'changed_files', lambda base=None: changed)
+        assert select.due(when) is runs, changed
+        assert select.due(()) is True
+    def unknown(base=None): raise pytest.UsageError('no main')
+    select.due.cache_clear(); monkeypatch.setattr(select, 'changed_files', unknown)
+    assert select.due(when) is True
+    select.due.cache_clear()

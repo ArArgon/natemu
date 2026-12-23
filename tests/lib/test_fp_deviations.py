@@ -1,9 +1,62 @@
 """Accurate-FP plan chunk 0: the deviation registry, docs/design/floating-point.md's list of it, the judging rule, and each runner's no-VM self-check."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import json, pathlib, re, sys, unittest
+import json, os, pathlib, re, sys, unittest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools/reference'))
-import fp_deviations as dev
+import fp_deviations as dev, program_judge, ref
+
+
+def corpus_key(programs):
+    """The predictions' key of a corpus: the name of the folder `programs` is in, as given (a symlinked corpus folder keeps its
+    name: resolving it would give the link target's)."""
+    return pathlib.Path(os.path.abspath(programs)).parent.name
+
+
+def self_check(programs, expected):
+    """No VM: the corpus judging rule on synthetic reports of a corpus (`programs`, `expected` as the arguments of a run). A program
+    tagged in the predictions is judged against the model's state: the documented state is `deviated`, the exact (QEMU) one fails, a
+    different wrong one fails, and the M4 (afp true), accurate mode and a report that does not say judge it exactly; an untagged
+    program passes exactly and fails with one byte changed (a deviated state is no excuse)."""
+    sys.path.insert(0, str(ROOT / 'tools/models/afp_fp'))
+    import predict
+    tags = dev.corpus_deviations(corpus_key(programs))
+    progs = {p['name']: p for p in json.loads(programs.read_text())['programs']}
+    exp = {r['name']: r for r in json.loads(expected.read_text())['results']}
+    if not tags: sys.exit(f'{programs.parent.name}: no tagged programs in the predictions (nothing to check)')
+    stale = sorted(set(tags) - set(progs))
+    if stale: sys.exit(f'program_judge self-check FAILED: the predictions tag programs this corpus does not have (stale: '
+                       f'rerun tools/models/afp_fp/predict.py): {stale[:5]}')
+    def report(p, gpr, rflags, rip, memory, **extra):
+        pages = {}
+        for addr, size in [(ref.num(p['rip']), len(p['code']) // 2)] + [(ref.num(m['addr']), len(m['data']) // 2) for m in memory]:
+            for va in range(addr & ~4095, addr + size, 4096): pages[va] = {'va': hex(va), 'accessed': True, 'dirty': True}
+        return {'stop': 'reached', 'reason': '', 'gpr': [hex(v) for v in gpr], 'rflags': hex(rflags), 'rip': hex(rip), 'memory': memory,
+                'pages': list(pages.values()), 'afp': False, 'fp': 'fast', **extra}
+    def exact(n):
+        q = exp[n]['qemu']
+        return report(progs[n], [ref.num(v) for v in q['gpr']], ref.num(q['rflags']), ref.num(q['rip']), q['memory'])
+    def model(n):
+        gpr, fl, mem = predict.state(progs[n], predict.FAST)
+        return report(progs[n], gpr, fl, ref.num(exp[n]['qemu']['rip']), [{'addr': hex(a), 'data': d.hex()} for a, d in mem])
+    def judge(n, vm, **extra): return program_judge.evaluate(progs[n], exp[n], {**vm, **extra}, tags.get(n))[0]
+    def need(cond, what):
+        if not cond: sys.exit(f'program_judge self-check FAILED: {what}')
+    n = next(n for n in tags if n in progs)
+    dm, ex = model(n), exact(n)
+    need(judge(n, dm) == 'deviated', f'{n}: the predicted deviated state is not accepted')
+    need(judge(n, ex) == 'fail', f'{n}: a tagged program that comes out exact passes')
+    wrong = {**dm, 'gpr': [hex(int(dm['gpr'][0], 0) ^ 1)] + dm['gpr'][1:]}
+    need(judge(n, wrong) == 'fail', f'{n}: a different wrong result passes')
+    m0 = dm['memory'][0]; flipped = bytes.fromhex(m0['data']); flipped = bytes([flipped[0] ^ 1]) + flipped[1:]
+    need(judge(n, {**dm, 'memory': [{**m0, 'data': flipped.hex()}] + dm['memory'][1:]}) == 'fail', f'{n}: a changed memory byte passes')
+    for extra in ({'afp': True}, {'fp': 'accurate'}, {'afp': None}, {'afp': True, 'fp': 'accurate'}):
+        need(judge(n, dm, **extra) == 'fail' and judge(n, ex, **extra) == 'match', f'{n}: strict judging broken for {extra}')
+    u = next(n for n in progs if n not in tags)
+    need(judge(u, exact(u)) == 'match', f'{u}: an untagged exact program fails')
+    bad = {**exact(u), 'gpr': [hex(int(exact(u)['gpr'][0], 0) ^ 1)] + exact(u)['gpr'][1:]}
+    need(judge(u, bad) == 'fail', f'{u}: an untagged failure passes')
+    need(judge(u, model(n)) == 'fail', 'an untagged program accepts another program\'s deviated state')
+    print(f'program_judge self-check: ok ({programs.parent.name}: {sum(n in progs for n in tags)} tagged programs; {n} used)')
 
 
 def readme_list():   # (the list moved from the README to docs/design/floating-point.md)
@@ -95,18 +148,24 @@ class Runners(unittest.TestCase):
         run_i8_faults.self_check()
 
     def test_corpora(self):
-        """The corpora as gen_i8.py makes them now, in folders named by the predictions' keys, with answers from the model's QEMU
-        rules (they reproduce every QEMU answer: predict.py checks it): no raw-results folder is read."""
-        import shutil, tempfile, run_slice1_vm
+        """The corpora as gen_i8.py makes them now (the fp family's inputs i8 and i8b, once per version of the generator), in folders
+        named by the predictions' keys, with answers from the model's QEMU rules (they reproduce every QEMU answer: predict.py
+        checks it): no raw-results folder is read."""
+        import shutil, tempfile
         sys.path.insert(0, str(ROOT / 'tools/models/afp_fp'))
         import predict
+        from testkit import family
+        from testkit.harness.programs import build_input
+        fam = family.load(ROOT / 'tests/fp/family.toml')
         if not shutil.which('clang'): self.skipTest('no clang: gen_i8.py assembles the i8 corpora with it')
         with tempfile.TemporaryDirectory() as tmp:
-            for key in predict.CORPORA.values():
-                programs = predict.generate(key, tmp)
+            for name, key in predict.CORPORA.items():
+                self.assertEqual(list(fam.inputs[name].args), predict.GENERATE[key])
+                (programs := pathlib.Path(tmp) / key / 'programs.json').parent.mkdir()
+                shutil.copyfile(build_input(fam, name)[0] / 'programs.json', programs)
                 expected = programs.parent / 'expected.json'
                 expected.write_text(json.dumps({'results': [predict.model_result(p) for p in json.loads(programs.read_text())['programs']]}))
-                run_slice1_vm.self_check(programs, expected)
+                self_check(programs, expected)
 
 
 if __name__ == '__main__': unittest.main()

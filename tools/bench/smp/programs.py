@@ -1,5 +1,5 @@
 """Program generators for the SMP reference: deterministic programs (a) and litmus programs (b). Output: natemu-smp-v1 programs."""
-import pathlib, random, subprocess, sys, tempfile
+import functools, pathlib, random, subprocess, sys, tempfile
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent.parent))
 M64 = (1 << 64) - 1
@@ -9,6 +9,7 @@ STACK = lambda i: 0x3E1800 + 0x2000 * i          # per-CPU rsp (mapped, not regi
 LCG_MUL, LCG_INC = 6364136223846793005, 1442695040888963407
 
 
+@functools.cache
 def asm(text):
     with tempfile.TemporaryDirectory() as d:
         src, out = pathlib.Path(d, 'b.asm'), pathlib.Path(d, 'b.bin')

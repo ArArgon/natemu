@@ -216,32 +216,15 @@ def i386(name, f, extra):
     return 'failed', 'output differs from the x86 reference machine\'s:\n' + '\n'.join(diff[:3 * SHOWN])
 
 
-# Timing-sensitive cases (plan, format decision 3; Decision 4): exempt one by one, never their module. Each requires
-# timerfd_gettime's remaining time to equal the requested one to 1 ms (or three decimals) without subtracting the
-# execution before the call; the deficit is that execution (docs/restructure/correctness-cpython-string.md, "Every
-# failed or errored case", and its targeted follow-up's clock brackets); QEMU fails the first one too.
-CPY_FLAKY_CASES = {
-    f'test.test_os.TimerfdTests.{c}': 'timerfd remaining-time assertion with under 1 ms for the execution before '
-                                      'timerfd_gettime (docs/restructure/correctness-cpython-string.md, Every failed or errored case)'
-    for c in ('test_timerfd_TFD_TIMER_ABSTIME', 'test_timerfd_ns_TFD_TIMER_ABSTIME', 'test_timerfd_initval')}
-
-
 def cpyt(name, f, extra):
     """run-cpy.sh: `CT-RESULT cpy MODULE cases=C pass=P fail=F error=E skip=S sec=T` per regrtest module, with a
     `CT-CASE ID STATUS` line per case not passed. Fails on any failed or erroring case (named in the message); a module
-    whose every case skipped is unsupported. A module whose only failures are assertion failures (status fail, never
-    error: an error is the API itself failing) of cases in CPY_FLAKY_CASES, each named by a CT-CASE line and as many
-    as the line's fail, with error=0, is `flaky`: the harness reruns the part once
-    (verdict_flaky)."""
+    whose every case skipped is unsupported."""
     bad = [ln[len('CT-CASE '):] for ln in extra if ln.startswith('CT-CASE ') and ln.rsplit(None, 1)[-1] in ('fail', 'error')]
     missing = [k for k in ('cases', 'fail', 'error') if not str(f.get(k, '')).isdigit()]
     if missing: return 'failed', 'incomplete result line (' + ', '.join(f'{k}={f.get(k, "missing")}' for k in missing) + ')'
     if f.get('fail') != '0' or f.get('error') != '0':
         shown = _fields(f, 'cases', 'fail', 'error') + ('\n' + '\n'.join(bad[:SHOWN]) if bad else '')
-        fails = [b.rsplit(None, 1) for b in bad]           # (id, fail | error)
-        if (f['error'] == '0' and fails and len(fails) == int(f['fail'])
-                and all(st == 'fail' and i in CPY_FLAKY_CASES for i, st in fails)):
-            return 'flaky', f'only timing-sensitive cases failed: {CPY_FLAKY_CASES[fails[0][0]]}; ' + shown
         return 'failed', shown
     if f.get('cases') not in (None, '0') and f.get('skip') == f.get('cases'):
         return 'unsupported', f'every case skipped ({f.get("skip")})'

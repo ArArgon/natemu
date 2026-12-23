@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """X4 checks: AP start through the ACPI multiprocessor wakeup mailbox, version 0 (boot-features plan, X4).
 
-    tests/system/run_x4.py --fexc FEXC --out DIR [--only units,adversarial,trampoline] [--cpus 2 3 4]
+    tools/natemu-test run tests/system -k x4          (`params.only`, `params.cpus`)
 
 - `units` (natemu only; judged by `tools/models/mailbox_model.py`, written independently from ACPI 6.5 5.2.12.19): the BSP
   runs an OS script from a table (per step: APIC ID, vector, command; it writes the APIC ID, the vector, then the command,
@@ -37,19 +37,21 @@
   lookup, the per-CPU stack, the lock release), run by every AP at N = 2..4: on natemu the BSP wakes them through the
   mailbox; registers and memory compared with the final state written from the transcription (`trampoline_expected`;
   equal to pinned QEMU's run of the same APs started by its stub at the same vector, the program without the wake loop),
-  the APs' start RFLAGS.IOPL (which `verify_cpu`'s PUSHF leaves in memory) masked.
-
-Writes DIR/x4.json; exit status 1 on any failure."""
+  the APs' start RFLAGS.IOPL (which `verify_cpu`'s PUSHF leaves in memory) masked."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-from testkit import program_harness  # noqa: E402
-import argparse, json, pathlib, statistics, sys
+import pathlib, statistics, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools/bench/smp'))
 import testkit.results as tkr  # noqa: E402
-import smp, run_slice1_vm as vm  # noqa: E402
+import smp  # noqa: E402
 from programs import STACK, asm  # noqa: E402
-from run_slice3_vm import driver, per_vcpu_checks, smp_description  # noqa: E402
+from natemu_smp import smp_description  # noqa: E402
+from testkit.program_harness import driver  # noqa: E402
+from vcpu_checks import per_vcpu_checks  # noqa: E402
 from models import mailbox_model  # noqa: E402
+import types  # noqa: E402
+from dataclasses import dataclass, field  # noqa: E402
+from testkit import driver as drivers  # noqa: E402
 
 # Below 4 MiB (owner decision 7, November 2: the 4 MiB suite runs every runner; the mailbox's address is the program's
 # choice, nothing here depends on it), clear of the driver's identity-space stacks and logging pages (0x3e0000-0x3eefff).
@@ -755,32 +757,38 @@ def cmd_trampoline(a, report):
     return failures
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--only', type=lambda s: s.split(','), default=['units', 'adversarial', 'trampoline'])
-    ap.add_argument('--cpus', type=int, nargs='+', default=[2, 3, 4])
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    a.host, a.runtime = program_harness.release_build()
-    report, failures = {}, []
-    for mode, fn in (('units', cmd_units), ('adversarial', cmd_adversarial), ('trampoline', cmd_trampoline)):
-        if mode in a.only:
-            report[mode] = []
-            failures += fn(a, report[mode])
-    lat = [x for r in report.get('units', []) for x in r['latency_ns']]
-    summary = {k: f'{sum(1 for r in v if not r["problems"])}/{len(v)} ok' for k, v in report.items()}
-    if lat:
-        summary['wake_latency_us'] = {'n': len(lat), 'min': min(lat) / 1000, 'median': statistics.median(lat) / 1000, 'max': max(lat) / 1000}
-    (a.out / 'x4.json').write_text(json.dumps({'report': report, 'failures': failures, 'summary': summary}, indent=1) + '\n')
-    tkr.from_failures([c for m, v in report.items() for c in tkr.program_cases(m, v)], failures).write(a.out / 'results.json')
-    for f in failures: print('FAIL', f)
-    print(summary)
-    sys.exit(1 if failures else 0)
+# ---- the framework's driver (docs/dev/testing.md, "A test driver") ------------------------------------------------------
+MODES = {'units': cmd_units, 'adversarial': cmd_adversarial, 'trampoline': cmd_trampoline}
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+def check_names(mode, cpus):
+    """The checks of one mode: the names its `cmd_*` reports, through the same results mapping."""
+    if mode == 'units': names = [f"{name}@{n}{'-1' if block else ''}" for n in cpus for name in scripts(n) for block in ([], [1])] \
+        + [f'halting@{n}' for n in cpus]
+    elif mode == 'adversarial':
+        names = [f"{name}@{n}{'-1' if block else ''}" for name, (counts, _) in adversarial_cases().items() for n in counts if n in cpus for block in ([], [1])]
+    else: names = [f"{trampoline_program(n, True)['name']}{'-1' if block else ''}" for n in cpus for block in ([], [1])]
+    return tuple(r['name'] for r in tkr.from_failures(tkr.program_cases(mode, [{'name': n} for n in names]), []).rows)
+
+
+class X4(drivers.Driver):
+    @dataclass
+    class Params:
+        only: str = 'units,adversarial,trampoline'      # the modes, each one group
+        cpus: list = field(default_factory=lambda: [2, 3, 4])
+
+    def groups(self, ctx, case):
+        for mode in MODES:
+            if mode in case.params.only.split(','): yield drivers.Group(mode, checks=check_names(mode, case.params.cpus))
+
+    def run(self, ctx, case, group):
+        a = types.SimpleNamespace(out=ctx.out, fexc=ctx.need('fexc'), launch=ctx.launch_file, cpus=case.params.cpus)
+        a.host, a.runtime = drivers.build('natemu')
+        report = []
+        failures = MODES[group.name](a, report)
+        if group.name == 'units':
+            lat = [x for r in report for x in r['latency_ns']]
+            if lat:
+                print('wake_latency_us', {'n': len(lat), 'min': min(lat) / 1000, 'median': statistics.median(lat) / 1000, 'max': max(lat) / 1000})
+        for r in tkr.from_failures(tkr.program_cases(group.name, report), failures).rows:
+            ctx.check(drivers.Check(r['name'], r['outcome'], r['diffs']))

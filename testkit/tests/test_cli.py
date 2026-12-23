@@ -36,3 +36,13 @@ def test_a_recording_run_is_never_a_gate(monkeypatch):
             cli.with_default_tier(['--gate'])
         assert cli.with_default_tier(['--tier', 'campaign']) == ['--tier', 'campaign']       # recording itself is allowed
         monkeypatch.delenv(v)
+
+
+def test_a_command_that_deletes_does_nothing_on_help_or_an_unknown_option(monkeypatch, capsys):
+    from testkit import cache, clean, cli
+    def deleted(*a, **k): raise AssertionError('it cleaned')
+    monkeypatch.setattr(clean, 'clean', deleted); monkeypatch.setattr(cache, 'gc', deleted)
+    for command in ('gc', 'clean', 'purge'):
+        assert cli.dispatch(command, ['--help']) == 0 and '--dry-run' in capsys.readouterr().out
+        assert cli.dispatch(command, ['--dry']) == 2 and 'unknown: --dry' in capsys.readouterr().out
+    assert cli.dispatch('lock', ['--help']) == 0 and 'FAMILY_DIR' in capsys.readouterr().out

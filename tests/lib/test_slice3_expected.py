@@ -1,4 +1,4 @@
-"""tests/lib/slice3_expected.py against QEMU 11.1.2: every program run_slice3_vm's `kicks`, `coherence` and `contain` modes
+"""tests/lib/slice3_expected.py against QEMU 11.1.2: every program run_slice3_vm.py's `kicks`, `coherence` and `contain` modes
 judge by a whole expected state hashes like the answer QEMU gave when it still decided them
 (tools/reference/crosscheck/slice3.json)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
@@ -8,15 +8,15 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
 os.environ.setdefault('NATEMU_QEMU_PIN', 'qemu-system 11.1.2 src')     # part of an answer's key
 import answers, crosscheck, smp  # noqa: E402
-import run_slice3_vm as S, slice3_expected as E  # noqa: E402
+import slice3_expected as E, kick_programs  # noqa: E402
 
 
 def cases():
     """The programs with the runner's default sizes (tests/smp/family.toml passes none of them)."""
     out = []
     for n in (1, 2, 4):
-        out += [S.hot_program(n, 400_000_000), S.rep_program(n, 3000), S.adversarial_program(n, 2_000_000)]
-    out += [S.peer_program(400_000_000), S.unacked_program(4, 1)]
+        out += [kick_programs.hot_program(n, 400_000_000), kick_programs.rep_program(n, 3000), kick_programs.adversarial_program(n, 2_000_000)]
+    out += [kick_programs.peer_program(400_000_000), kick_programs.unacked_program(4, 1)]
     return out + json.loads((ROOT / 'tools/bench/smp/coherence.json').read_text())
 
 

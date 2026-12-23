@@ -1,32 +1,23 @@
 #!/usr/bin/env python3
 """Internal 64-vCPU x2APIC routing checks; no public test changes.
 
-tests/smp/run_capacity_apic.py --host HOST --runtime RUNTIME --fexc FEXC --out NEW_DIR
-tests/smp/run_capacity_apic.py --self-check
-
 Physical ring, physical broadcast and shorthand all/all-excluding-self, then an
 HLT ring. Every CPU must finish with exact vector counts and its own APIC ID.
 Runs default and one-instruction blocks. Full raw output survives failures/caps.
 This is a bounded internal architectural oracle, not a QEMU/native comparison;
 the HLT case requires observed HLT activity, not proof every CPU actually parked.
+No logical destination, timer, NMI, hotplug or high-RAM coverage.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import testkit.results as tkr  # noqa: E402
-import argparse
-import hashlib
-import json
 import pathlib
-import subprocess
 import sys
-import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools/bench/smp')]
 import programs  # noqa: E402
 import events  # noqa: E402
-import run_slice3_vm as s3  # noqa: E402
-import run_slice1_vm as vm  # noqa: E402
-from testkit import launch, program_harness  # noqa: E402
+import natemu_smp, vcpu_checks  # noqa: E402
+from testkit.driver import Check, Driver, Group, Run  # noqa: E402
 
 NCPU, ROUNDS = 64, 3
 CODE, HANDLER, STATE, IDT, STACK = 0x1000000, 0x1800000, 0x2000000, 0x2800000, 0x3000000
@@ -162,10 +153,10 @@ def judge(prog, output):
         return [f'{len(cpus)} CPU results, expected {NCPU}'], {}
     problems = []
     for cpu, result in enumerate(cpus):
-        end = s3.body_end(prog, int(prog['cpus'][cpu]['rip'], 0))
+        end = natemu_smp.body_end(prog, int(prog['cpus'][cpu]['rip'], 0))
         if result['stop'] != 'reached' or int(result['rip'], 0) != end:
             problems.append(f"cpu{cpu} stopped {result['stop']} at {result['rip']}, expected end {end:#x}")
-        problems += [f'cpu{cpu}: {p}' for p in s3.per_vcpu_checks(result)]
+        problems += [f'cpu{cpu}: {p}' for p in vcpu_checks.per_vcpu_checks(result)]
     data = next(bytes.fromhex(m['data']) for m in cpus[0]['memory'] if int(m['addr'], 0) == STATE)
     halts = [c['stats']['halts'] for c in cpus]
     errors, counts = check_state(prog['params']['kind'], data, halts)
@@ -197,66 +188,32 @@ def self_check():
     print('Assembly/layout and exact-count oracle self-checks passed; no VMs launched.')
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for name in ('host', 'runtime', 'fexc', 'out'):
-        parser.add_argument('--' + name, type=pathlib.Path)
-    parser.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    parser.add_argument('--self-check', action='store_true')
-    args = parser.parse_args()
-    if args.self_check:
+class CapacityApic(Driver):
+    def groups(self, ctx, case):
+        for kind in ('physical', 'broadcast', 'halt'):
+            prog = make_program(kind)
+            text = events.description(prog, [[] for _ in range(NCPU)])
+            for limit in (None, 1):
+                name = f'{kind}-{limit or "default"}'
+                yield Group(name, runs=(Run(name, text, (str(limit),) if limit else (), {'debug.run.watchdog': 60}, deadline=300),), data=prog)
+
+    def judge(self, ctx, case, group, results):
+        r, problems = results[group.name], []
+        if r.status == 0:
+            try:
+                problems, _ = judge(group.data, r.report)
+            except (KeyError, ValueError, TypeError, StopIteration, AssertionError) as exc:
+                problems.append(f'malformed/incomplete output: {exc}')
+        else:
+            problems.append(f'driver result {r.status}: {r.stderr[-500:]}')
+        yield Check(group.name, 'fail' if problems else 'match', problems)
+
+
+class SelfCheck(Driver):
+    """The judge and the programs without a VM: an assertion that fails is the check's failure."""
+    def groups(self, ctx, case):
+        yield Group('self-check')
+
+    def run(self, ctx, case, group):
         self_check()
-        return 0
-    if not all(getattr(args, name) for name in ('host', 'runtime', 'fexc', 'out')):
-        parser.error('--host, --runtime, --fexc and --out are required')
-    args.out.mkdir(parents=True, exist_ok=True)
-    pins = {str(p.resolve()): hashlib.sha256(p.read_bytes()).hexdigest() for p in (args.host, args.runtime, args.fexc, pathlib.Path(__file__))}
-    report = dict(pins=pins, planned=6, results=[], limitations=[
-        'Internal architectural oracle; no native/QEMU reference execution.',
-        'HLT counts establish activity; they do not prove every CPU parked.',
-        'No logical destination, timer, NMI, hotplug or high-RAM coverage.'])
-    for kind in ('physical', 'broadcast', 'halt'):
-        prog = make_program(kind)
-        text = events.description(prog, [[] for _ in range(NCPU)])
-        for limit in (None, 1):
-            work = args.out / f'{kind}-{limit or "default"}'
-            work.mkdir()
-            (work / 'program.txt').write_text(text)
-            cmd = program_harness.command(args.host.resolve(), args.runtime.resolve(), args.fexc.resolve(), (work / 'program.txt').resolve(),
-                                          work.resolve(), args.launch, launch.sets({'debug.run.watchdog': 60}), [*vm.frame_alias_args(), *([str(limit)] if limit else [])])
-            (work / 'command.json').write_text(json.dumps(cmd, indent=2) + '\n')
-            start, problems, detail = time.monotonic(), [], {}
-            with (work / 'stdout.json').open('w') as stdout, (work / 'stderr.txt').open('w') as stderr:
-                try:
-                    run = subprocess.run(cmd, stdout=stdout, stderr=stderr, timeout=300)
-                    rc = run.returncode
-                except subprocess.TimeoutExpired:
-                    rc = 'timeout'
-                except OSError as exc:
-                    rc = 'launch-error'
-                    problems.append(str(exc))
-            if rc == 0:
-                try:
-                    problems, detail = judge(prog, json.loads((work / 'stdout.json').read_text()))
-                except (KeyError, ValueError, TypeError, StopIteration, AssertionError) as exc:
-                    problems.append(f'malformed/incomplete output: {exc}')
-            else:
-                problems.append(f'driver result {rc}; raw stdout/stderr retained')
-            # name and outcome: the per-case row the test framework reads (testkit/harness/runner.py)
-            row = dict(name=f'{kind}-{limit or "default"}', outcome='fail' if problems else 'match', kind=kind, max_block=limit, returncode=rc, seconds=time.monotonic() - start,
-                       status='fail' if problems else 'pass', problems=problems, oracle=detail,
-                       hashes={p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in work.iterdir() if p.is_file()})
-            report['results'].append(row)
-            report['complete'] = len(report['results']) == report['planned']
-            (args.out / 'capacity-apic.json').write_text(json.dumps(report, indent=2) + '\n')
-            tkr.from_entries([{**r, 'diffs': r['problems']} for r in report['results']]).write(args.out / 'results.json')
-            print(f'{kind} max-block={limit}: {row["status"]}', *problems[:5], sep='\n  ', flush=True)
-            if rc == 'timeout':
-                # Do not launch another VM after a cap: the orchestrator must check child cleanup first.
-                return 1
-    return int(any(r['status'] != 'pass' for r in report['results']))
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    raise SystemExit(main())
+        ctx.check(Check('self-check'))

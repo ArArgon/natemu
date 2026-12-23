@@ -1,10 +1,11 @@
 // Runs straight-line AArch64 words natively (macOS arm64), for tests of fexc's emitted code: the semantic check of the AFP fallback's
 // software tests (tools/fexc/test_slice1.py, AfpDenormal), whose generated code only needs registers and memory.
-//   exec_words [FPCR] < in > out
-// FPCR (hex, default: the process's) is set before the words run: 0x6 is the M4 as natemu runs it (AH, NEP), 0 an M2's.
-// in (little-endian): u32 nwords, the words, u32 nptr, nptr x (u32 reg, u32 offset), x[32] u64, v[32] 16 bytes, buf[8192] bytes.
+//   exec_words < records > answers
+// One process answers any number of records, each as a fresh process would: code page, registers, buffer, FPCR and FPSR are all set anew.
+// FPCR (all ones: the process's) is set before the words run: 0x6 is the M4 as natemu runs it (AH, NEP), 0 an M2's.
+// a record (little-endian): u64 FPCR, u32 nwords, the words, u32 nptr, nptr x (u32 reg, u32 offset), x[32] u64, v[32] 16 bytes, buf[8192] bytes.
 // The words run with x28 = buf (FEX's state register), x<reg> = buf + offset for each pointer pair, the other registers as given, and
-// end by a jump back (FEX's code uses x30 as an ordinary temporary, so no `ret`; x16 is the jump's scratch). out: x[32] u64, v[32]
+// end by a jump back (FEX's code uses x30 as an ordinary temporary, so no `ret`; x16 is the jump's scratch). Its answer: x[32] u64, v[32]
 // 16 bytes, buf[8192].
 // 32-bit code (M2 checkpoint C): it forms every effective address in 32 bits, so a pointer into buf loses its upper half, and
 // macOS maps nothing below 4 GiB for an arm64 process. The access then faults at the truncated address: the handler gives the
@@ -52,6 +53,7 @@ __asm__(
   "  add sp, sp, #176\n  ret\n");
 
 #define BUF 8192
+#define BUF_PAGE 16384   // (what the kernel maps for BUF)
 static uint64_t buf_high;
 static void low_address(int sig, siginfo_t* info, void* context) {
   ucontext_t* uc = context;
@@ -65,38 +67,49 @@ static void low_address(int sig, siginfo_t* info, void* context) {
 }
 static void need(size_t n, size_t got) { if (n != got) { fprintf(stderr, "exec_words: short input\n"); exit(2); } }
 
-int main(int argc, char** argv) {
-  uint32_t n;
-  need(1, fread(&n, 4, 1, stdin));
-  uint32_t* words = calloc(n + 4, 4);
-  need(n, fread(words, 4, n, stdin));
-  words[n] = 0x58000050;   // ldr x16, #8
-  words[n + 1] = 0xd61f0200;   // br x16
-  *(uint64_t*)&words[n + 2] = (uint64_t)exec_resume;
-  uint32_t np;
-  need(1, fread(&np, 4, 1, stdin));
-  uint32_t ptr[64][2];
-  if (np > 64) return 2;
-  need(np, fread(ptr, 8, np, stdin));
-  Regs r;
-  need(1, fread(&r, sizeof r, 1, stdin));
-  uint8_t* buf = mmap(NULL, BUF, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-  need(BUF, fread(buf, 1, BUF, stdin));
-  for (uint32_t i = 0; i < np; ++i) r.x[ptr[i][0]] = (uint64_t)(buf + ptr[i][1]);
-  buf_high = (uint64_t)buf & ~0xffffffffull;
-  struct sigaction sa = {.sa_sigaction = low_address, .sa_flags = SA_SIGINFO};
-  sigaction(SIGSEGV, &sa, NULL);
-  sigaction(SIGBUS, &sa, NULL);
-  r.x[28] = (uint64_t)buf;
-  void* code = mmap(NULL, 16384, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
-  if (code == MAP_FAILED) { perror("mmap"); return 1; }
-  pthread_jit_write_protect_np(0);
-  memcpy(code, words, 4 * (n + 4));
-  pthread_jit_write_protect_np(1);
-  sys_icache_invalidate(code, 4 * (n + 4));
-  if (argc > 1) { uint64_t fpcr = strtoull(argv[1], NULL, 16); __asm__ volatile("msr fpcr, %0" ::"r"(fpcr)); }
-  exec_block(&r, code);
-  fwrite(&r, sizeof r, 1, stdout);
-  fwrite(buf, 1, BUF, stdout);
+#define CODE 16384
+int main(void) {
+  uint8_t* buf = mmap(NULL, BUF_PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  void* code = mmap(NULL, CODE, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+  if (buf == MAP_FAILED || code == MAP_FAILED) { perror("mmap"); return 1; }
+  uint64_t own_fpcr, fpcr;
+  __asm__ volatile("mrs %0, fpcr" : "=r"(own_fpcr));
+  for (size_t got; (got = fread(&fpcr, 1, 8, stdin)) != 0;) {
+    need(8, got);
+    static uint32_t words[CODE / 4];   // (zero after the words: no earlier record's code can be reached)
+    memset(words, 0, sizeof words);
+    uint32_t n;
+    need(1, fread(&n, 4, 1, stdin));
+    if (n > CODE / 4 - 4) return 2;
+    need(n, fread(words, 4, n, stdin));
+    words[n] = 0x58000050;   // ldr x16, #8
+    words[n + 1] = 0xd61f0200;   // br x16
+    memcpy(&words[n + 2], &(uint64_t){(uint64_t)exec_resume}, 8);
+    uint32_t np;
+    need(1, fread(&np, 4, 1, stdin));
+    uint32_t ptr[64][2];
+    if (np > 64) return 2;
+    need(np, fread(ptr, 8, np, stdin));
+    Regs r;
+    need(1, fread(&r, sizeof r, 1, stdin));
+    need(BUF, fread(buf, 1, BUF, stdin));
+    memset(buf + BUF, 0, BUF_PAGE - BUF);
+    for (uint32_t i = 0; i < np; ++i) r.x[ptr[i][0]] = (uint64_t)(buf + ptr[i][1]);
+    buf_high = (uint64_t)buf & ~0xffffffffull;
+    struct sigaction sa = {.sa_sigaction = low_address, .sa_flags = SA_SIGINFO};
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+    r.x[28] = (uint64_t)buf;
+    pthread_jit_write_protect_np(0);
+    memcpy(code, words, CODE);
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(code, CODE);
+    __asm__ volatile("msr fpcr, %0\n msr fpsr, xzr" ::"r"(fpcr == ~0ull ? own_fpcr : fpcr));
+    exec_block(&r, code);
+    __asm__ volatile("msr fpcr, %0" ::"r"(own_fpcr));
+    fwrite(&r, sizeof r, 1, stdout);
+    fwrite(buf, 1, BUF, stdout);
+    fflush(stdout);
+  }
   return 0;
 }

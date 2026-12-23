@@ -1,6 +1,9 @@
 # The Linux workload campaigns (plan docs/superpowers/plans/2026-11-18-campaign-onboarding.md, Part B): each case boots
 # one part of a campaign image under natemu and judges every test the image lists by the campaign's own verdict
 # (verdicts.py). No reference run, no lock. testkit/harness/campaign.py describes the suite keys.
+# A suite whose runner starts one single-threaded program at a time claims two cores, not one per vCPU: measured, its VM
+# keeps 0.5 to 1.4 cores busy, compiling included. LTP claims four: its race and stress programs use up to 4 cores and run
+# for a fixed time, so with fewer they would try less and still pass.
 [family]
 name = "correctness"
 covers = ["tools/correctness/**", "tests/correctness/**", "testkit/harness/campaign.py"]
@@ -15,7 +18,7 @@ parts = 2
 cap = 3600
 verdict = "verdicts:openssl"
 matrix = { "machine.vcpus" = [4] }
-needs = { cores = 4, perf = true }
+needs = { cores = 2, perf = true }
 
 [[suite]]
 name = "torture"
@@ -27,7 +30,7 @@ parts = 1
 cap = 3600
 verdict = "verdicts:torture"
 matrix = { "machine.vcpus" = [4] }
-needs = { cores = 4, perf = true }
+needs = { cores = 2, perf = true }
 
 [suite.expected]
 # docs/design/floating-point.md#x87-deviations-on-every-mac-registers-hold-doubles-x87-doubles-both-modes: an x87 register is a double, so FLD m80 of LDBL_MAX rounds to
@@ -51,7 +54,7 @@ parts = 1
 cap = 3600
 verdict = "verdicts:libm"
 matrix = { "machine.vcpus" = [4] }
-needs = { cores = 4, perf = true }
+needs = { cores = 2, perf = true }
 smoke = ["part-0"]    # its only part
 
 [suite.expected]
@@ -430,7 +433,7 @@ parts = 6
 cap = 3600
 verdict = "verdicts:gstr"
 matrix = { "machine.vcpus" = [4] }
-needs = { cores = 4, perf = true }
+needs = { cores = 2, perf = true }
 smoke = ["part-5"]    # the smallest part: 25 of the 155 programs
 
 [suite.expected]
@@ -448,7 +451,7 @@ parts = 49
 cap = 900
 verdict = "verdicts:x86st"
 matrix = { "machine.vcpus" = [4] }
-needs = { cores = 4, perf = true }
+needs = { cores = 2, perf = true }
 smoke = ["part-34"]    # sysret_rip_64: one quick program that passes
 
 [suite.expected]
@@ -471,7 +474,7 @@ cap = 3600
 verdict = "verdicts:torture32"
 check_reuse = true     # 32-bit code reuse (docs/restructure/m2-reuse32-findings.md): every reused block is compiled again and compared
 matrix = { "machine.vcpus" = [4] }
-needs = { cores = 4, perf = true }
+needs = { cores = 2, perf = true }
 
 [suite.expected]
 "ieee_inf-2.O0" = "natemu runs x87 in reduced precision (FEX): LDBL_MAX loads as +inf (docs/design/floating-point.md#x87-deviations-on-every-mac-registers-hold-doubles-x87-doubles-both-modes), as in the 64-bit torture suite"
@@ -505,7 +508,7 @@ verdict = "verdicts:libm32"
 check_reuse = true     # 32-bit code reuse (docs/restructure/m2-reuse32-findings.md): every reused block is compiled again and compared
 answers = ["libm32.txt", "libm32-fails-afp.txt", "libm32-fails-noafp.txt", "libm32-fails-noafp-accurate.txt"]
 matrix = { "machine.vcpus" = [4], "host.afp" = [true, false], "engine.fp" = ["fast", "accurate"] }
-needs = { cores = 4, perf = true }
+needs = { cores = 2, perf = true }
 smoke = ["part-0"]    # its only part: about 95 s of guest time with AFP
 
 [suite.expected]
@@ -1024,7 +1027,7 @@ cap = 3600
 smoke = ["part-0"]
 verdict = "verdicts:i386"
 matrix = { "machine.vcpus" = [1, 2, 4] }
-needs = { cores = 4, perf = true }
+needs = { cores = 2, perf = true }
 
 [suite.expected]
 "py-test_cmath-values" = "natemu's x87 registers are doubles: glibc's i386 hypot squares in the x87's extended exponent range, so cmath.acos(-1e299) is -inf (acos0046) in test_specific_values, run alone here; py-test_cmath runs the other cases and must pass (docs/restructure/m2-checkpoint-a-findings.md)"
@@ -1053,10 +1056,6 @@ cap = 3600
 verdict = "verdicts:cpyt"
 unreported = "verdicts:cpyt_unreported"
 smoke = ["part-6"]
-# Flaky at case level, not per module: verdicts.CPY_FLAKY_CASES, test_os's three TimerfdTests remaining-time cases
-# (docs/restructure/correctness-cpython-string.md, Every failed or errored case). A module whose only failures are
-# those is `flaky` and its part is rerun once; any other failure in it fails.
-verdict_flaky = true
 matrix = { "machine.vcpus" = [4] }
 needs = { cores = 4, perf = true }
 
@@ -1076,14 +1075,12 @@ tier = "campaign"
 # name no extension it could not build; each smoke module is judged as cpyt's, except that one skipped whole or in
 # every case fails (verdicts.cpyb, cpyb_unreported: the smoke modules exercise what the guest built). The CT-HASH lines
 # (compared with a native build in correctness-cpython-string.md) are a diagnostic: no reference build is compared
-# here. test_os's TimerfdTests cases are flaky at case level as in cpyt (the first cpyb run, November 19:
-# test_timerfd_TFD_TIMER_ABSTIME, 0.99753 != 1 within 3 places).
+# here.
 parts = 1
 cap = 7200
 verdict = "verdicts:cpyb"
 unreported = "verdicts:cpyb_unreported"
 smoke = ["part-0"]
-verdict_flaky = true
 matrix = { "machine.vcpus" = [4] }
 needs = { cores = 4, perf = true }
 
@@ -1195,8 +1192,8 @@ tier = "campaign"
 # boots at 4 vCPUs (its N=4 boots took 1-13 min each on the M2; a 900 s cap per boot there,
 # docs/restructure/correctness-stress.md). The cap here is 1,800 s: at full size ipc1, code1, split and split2 passed
 # 900 s on the M3 (4 performance cores; run 20261119-043949-c2b0), and the cap only guards against a hang:
-#   TESTKIT_PART_ARGS=stress:scale=1,timeout=240 tools/natemu-test run --tier campaign tests/correctness/family.toml -k stress
-# (TESTKIT_PART_ARGS's `stress:` entry replaces this suite's part_args for that run; empty: none, run-stress.sh's
+#   tools/natemu-test run --tier campaign tests/correctness/family.toml -k stress --set param.part_args=stress:scale=1,timeout=240
+# (param.part_args's `stress:` entry replaces this suite's part_args for that run; empty: none, run-stress.sh's
 # defaults, the same). Here: a smoke setting that only proves the campaign works end to end. --tier campaign runs all
 # 18 parts at it; the smoke list selects only mem1 (part-0, 12 stressors).
 parts = 18
@@ -1260,8 +1257,8 @@ tier = "campaign"
 # (size), the iterations per test being their product. The original campaign is the harnesses' compiled -r 100
 # -s 100000 (10 M iterations per test): 1,825 s in two boots at 4 vCPUs there; part-0 took 2,213 s of guest time on
 # the M2 Max (run 20261118-235104-6441). Run on request:
-#   TESTKIT_PART_ARGS=litmus: tools/natemu-test run --tier campaign tests/correctness/family.toml -k litmus
-# (TESTKIT_PART_ARGS's `litmus:` entry replaces this suite's part_args for that run; empty: none, the compiled values).
+#   tools/natemu-test run --tier campaign tests/correctness/family.toml -k litmus --set param.part_args=litmus:
+# (param.part_args's `litmus:` entry replaces this suite's part_args for that run; empty: none, the compiled values).
 # Here: a smoke setting, 1/100 of the iterations, that only proves the campaign works end to end (a forbidden state
 # still fails; fewer allowed relaxed outcomes show). --tier campaign runs both parts at it; the smoke list selects only
 # part-0 (659 of the 1,318 tests).

@@ -7,7 +7,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
 os.environ.setdefault('NATEMU_QEMU_PIN', 'qemu-system 11.1.2 src')     # part of an answer's key
 import answers, crosscheck, smp  # noqa: E402
-import m2_expected as E, run_m2 as X  # noqa: E402
+import m2_expected as E, run_m2 as X, m2_programs  # noqa: E402
 
 
 class M2Expected(unittest.TestCase):
@@ -15,7 +15,7 @@ class M2Expected(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             stub = smp.build_stub(pathlib.Path(d))
         for n in (1, 2):
-            for name in X.PROGRAMS:
+            for name in m2_programs.PROGRAMS:
                 prog = X.program(name, n)
                 key, _ = smp.answer_key(prog, smp.build_image(prog, stub))
                 self.assertIsNone(crosscheck.agrees('m2', key, answers.system_projection(E.expected(name, n, prog))), f'{name}@{n}')

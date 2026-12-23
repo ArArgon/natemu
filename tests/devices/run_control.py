@@ -5,9 +5,9 @@ crates/host/src/control) driven from the host, observed by stock Linux drivers i
 prepare builds one small initramfs: Debian's unchanged BusyBox and the stock modules evdev, psmouse and button (the
 ACPI power button driver) from the Debian kernel package (CONFIG_INPUT_EVDEV=m, CONFIG_MOUSE_PS2=m,
 CONFIG_ACPI_BUTTON=m; i8042 and atkbd are built in), and an init that runs the case the kernel command line names
-(`control_case=NAME`). run boots one VM with `--set control.socket=PATH`, connects to the socket with
+(`control_case=NAME`). control_socket.py boots one VM per case with a `control.socket`, connects to the socket with
 testkit/control_client.py once the guest says it is ready, sends the case's requests and judges what the guest's
-evdev devices reported, the answers and the `stopped` notification, and the host's exit line. self-check runs the
+evdev devices reported, the answers and the `stopped` notification, and the host's exit line. self_check runs the
 init's shell (syntax, and its device lookup on a sample listing), the event parser on what the host's hexdump prints
 for the init's format, and the judges' negative controls, without a VM.
 
@@ -61,43 +61,29 @@ import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().par
 import testkit.results as tkr  # noqa: E402
 import argparse
 import dataclasses
-import fcntl
-import importlib.util
-import json
-import os
 from pathlib import Path
 import re
-import shutil
 import struct
 import subprocess
-import tempfile
-import threading
 import time
 
-from testkit import control_client
-from testkit.control_client import Control, RpcError, key, tap
-from testkit.launch import Natemu
-from testkit.launchfile import LaunchFile
-from io_common import ROOT, VM_LOCK, digest, write_json
-from testkit.cache import clone
-from testkit.launch import stop_group
-from run_platform import KERNEL_DEB_SHA, KERNEL_SHA, KVER, busybox_from, busybox_applets, module_closure, modules_dep, stopped
+from testkit import control_vm
+from testkit.control_client import key, tap
+import netboot_guest
+from io_common import ROOT
+from netboot_guest import KVER
+import host_ending
 
-# Stock modules (run_platform.py's module_closure: each with what its depends= names). The self-check fails if one of
+# Stock modules (netboot_guest.module_closure: each with what its depends= names). The self-check fails if one of
 # these is missing or the init loads one that is not here.
 MODULES = ('evdev', 'psmouse', 'button', 'virtio_input')
 APPLETS = ('sh', 'mount', 'nproc', 'uname', 'modprobe', 'cat', 'grep', 'ls', 'readlink', 'dmesg', 'sync', 'poweroff',
            'sleep', 'stty', 'hexdump', 'dd', 'tail')
-VM_SECONDS = 240
-CMDLINE = 'console=ttyS0 earlyprintk=serial mitigations=off nokaslr'
-SUN_PATH = 103                  # the longest socket path macOS takes
-SOCKET_MARGIN = 16              # natemu makes the socket as DIR/.cPIDn/s first (docs/guide/control-api.md: about 10 bytes)
 KEYBOARD_PHYS = 'isa0060/serio0/input0'
 MOUSE_PHYS = 'isa0060/serio1/input0'
 POWER_NAME = 'Power Button'
 POWER_PHYS = 'LNXPWRBN/button/input0'   # drivers/acpi/button.c: the fixed power button (ACPI_BUTTON_HID_POWERF)
 TABLET_NAME = 'natemu Virtio Tablet'    # crates/host/src/virtio/input.rs: ID_NAME
-READY_SECONDS = 150             # boot, modprobe and the readers, at most
 KEYS_PER_SEND = 6               # 12 transitions, 36 events (and a lock key's EV_LED): within evdev's 64 per reader
 QUIET_SECONDS = 20              # how long the runner waits for an expected event before it gives up
 
@@ -345,18 +331,6 @@ for _k, _v in {'KVER': KVER, 'FORMAT': EVENT_FORMAT, 'KEYBOARD_PHYS': KEYBOARD_P
     INIT = INIT.replace(f'@{_k}@', str(_v))
 
 
-@dataclasses.dataclass(frozen=True)
-class Run:
-    """What one VM left for its judge."""
-    case: str
-    vcpus: int
-    serial: str                     # COM1, with \r removed
-    stderr: str
-    returncode: int | None
-    timeout: bool                   # killed at VM_SECONDS, or after the driver ended with the VM still running
-    control: dict                   # what the driver sent and got: answers, errors, the `stopped` reason
-
-
 def lines(serial: str) -> list:
     """The complete lines of the serial log (a last line still being written is left out)."""
     return serial.replace('\r', '').split('\n')[:-1]
@@ -418,7 +392,7 @@ def input_devices(serial: str) -> list:
     return devices
 
 
-def common(run: Run) -> list:
+def common(run: control_vm.Run) -> list:
     """Every case: the init started it on the pinned kernel, the guest and the driver reported no failure, the guest
     got ready, no kernel error, no timeout."""
     errors = []
@@ -429,24 +403,12 @@ def common(run: Run) -> list:
     if len(re.findall(r'^CONTROL-READY$', run.serial, re.M)) != 1: errors.append('the guest never reported its readers ready (CONTROL-READY)')
     if (bad := re.search(rf'^.*(?:{tkr.FORBIDDEN_RE}).*$', run.serial, re.M)):
         errors.append(f'kernel error: {bad.group(0)!r}')
-    if run.timeout: errors.append(f'timed out: no stop within {VM_SECONDS} s, or the VM ran on after the driver ended')
+    if run.timeout: errors.append(f'timed out: no stop within {control_vm.VM_SECONDS} s, or the VM ran on after the driver ended')
     if run.control.get('error'): errors.append(f'driver: {run.control["error"]}')
     for device in ('keyboard', 'mouse', 'power', 'tablet', 'tablet2'):
         if (EV_SYN, SYN_DROPPED) in [e[:2] for e in events(run.serial, device)]:
             errors.append(f'{device}: evdev dropped events (SYN_DROPPED): the guest\'s reader fell behind')
     return errors
-
-
-def ended(run: Run, reason: str, line: str, status: int) -> list:
-    """The driver got `stopped` with `reason`; the host's last line is `line` and its exit status `status`."""
-    errors = [] if run.control.get('stopped') == reason else [f'stopped reason {run.control.get("stopped")!r}, expected {reason!r}']
-    return errors + stopped(run, line, status)
-
-
-def cancelled(run: Run) -> list:
-    """Ended by the driver's quit: answered {}, `stopped: cancelled`, `natemu: Cancelled`, exit status 2."""
-    errors = [] if run.control.get('quit') == {} else [f'quit answered {run.control.get("quit")!r}, expected {{}}']
-    return errors + ended(run, 'cancelled', 'natemu: Cancelled', 2)
 
 
 def compare(got: list, want: list, what: str) -> list:
@@ -456,7 +418,7 @@ def compare(got: list, want: list, what: str) -> list:
             f'got {got[at:at + 3]}, expected {want[at:at + 3]}']
 
 
-def judge_keyboard(run: Run) -> list:
+def judge_keyboard(run: control_vm.Run) -> list:
     errors = common(run)
     if (KEYBOARD_PHYS not in [p for _, p in input_devices(run.serial)]):
         errors.append(f'no input device on {KEYBOARD_PHYS} listed')
@@ -473,10 +435,10 @@ def judge_keyboard(run: Run) -> list:
     if wrong := sorted({f'{names[w[0]][1]} gave {g[0]} not {names[w[0]][0]} ({w[0]})' for g, w in zip(got, want)
                         if g != w and w[0] in names and g[1] == w[1]}):
         errors.append('keys: ' + '; '.join(wrong[:8]))
-    return errors + cancelled(run)
+    return errors + host_ending.cancelled(run)
 
 
-def judge_mouse(run: Run) -> list:
+def judge_mouse(run: control_vm.Run) -> list:
     errors = common(run)
     if (MOUSE_PHYS not in [p for _, p in input_devices(run.serial)]):
         errors.append(f'no input device on {MOUSE_PHYS} listed')
@@ -484,20 +446,20 @@ def judge_mouse(run: Run) -> list:
     if answers != [{}] * len(MOUSE_STEPS): errors.append(f'the steps answered {answers}, expected {{}} each')
     if run.control.get('sentinel') != {}: errors.append(f'the sentinel answered {run.control.get("sentinel")!r}')
     errors += compare(merged(events(run.serial, 'mouse')), mouse_expected(), 'mouse EV_KEY and summed EV_REL')
-    return errors + cancelled(run)
+    return errors + host_ending.cancelled(run)
 
 
-def judge_power_button(run: Run) -> list:
+def judge_power_button(run: control_vm.Run) -> list:
     errors = common(run)
     if (buttons := [p for n, p in input_devices(run.serial) if n == POWER_NAME]) != [POWER_PHYS]:
         errors.append(f'"{POWER_NAME}" devices on {buttons}, expected one on {POWER_PHYS}')
     if run.control.get('power_button') != {}: errors.append(f'power_button answered {run.control.get("power_button")!r}')
     errors += compare(keys(events(run.serial, 'power')), [(KEY_POWER, 1), (KEY_POWER, 0)], 'power button EV_KEY')
     if len(re.findall(r'^CONTROL-POWEROFF$', run.serial, re.M)) != 1: errors.append('the init did not power off (CONTROL-POWEROFF)')
-    return errors + ended(run, 'power_off', 'natemu: Power(1)', 0)
+    return errors + host_ending.ended(run, 'power_off', 'natemu: Power(1)', 0)
 
 
-def judge_status(run: Run) -> list:
+def judge_status(run: control_vm.Run) -> list:
     errors = common(run)
     status = run.control.get('status')
     want = {'protocol': 1, 'state': 'running', 'vcpus': run.vcpus, 'devices': {'ps2': False}}
@@ -508,7 +470,7 @@ def judge_status(run: Run) -> list:
         got = run.control.get(what)
         if got != {'code': -32001, 'data': {'device': device}}:
             errors.append(f'send_input ({what}) gave {got!r}, expected error -32001 with data {{"device": "{device}"}}')
-    return errors + cancelled(run)
+    return errors + host_ending.cancelled(run)
 
 
 def tablet_events(serial: str, device='tablet') -> list:
@@ -521,7 +483,7 @@ def tablet_expected() -> tuple:
     return [e for _, t, _ in TABLET_STEPS for e in t], [e for _, _, m in TABLET_STEPS for e in m]
 
 
-def judge_tablet(run: Run) -> list:
+def judge_tablet(run: control_vm.Run) -> list:
     errors = common(run)
     if [p for n, p in input_devices(run.serial) if n == TABLET_NAME] == []:
         errors.append(f'no "{TABLET_NAME}" input device listed')
@@ -536,7 +498,7 @@ def judge_tablet(run: Run) -> list:
     want_tablet, want_mouse = tablet_expected()
     errors += compare(tablet_events(run.serial), want_tablet, 'tablet events')
     errors += compare(merged(events(run.serial, 'mouse')), want_mouse, 'PS/2 mouse EV_KEY and summed EV_REL')
-    return errors + cancelled(run)
+    return errors + host_ending.cancelled(run)
 
 
 # control-tablet-unbind: a position before the unbind, and one after the bind on the new event device.
@@ -544,7 +506,7 @@ UNBIND_BEFORE = [(EV_ABS, ABS_X, 16384), (EV_ABS, ABS_Y, 8192), SYN]
 UNBIND_AFTER = [(EV_ABS, ABS_X, 8192), (EV_ABS, ABS_Y, 24576), SYN]
 
 
-def judge_tablet_unbind(run: Run) -> list:
+def judge_tablet_unbind(run: control_vm.Run) -> list:
     errors = common(run)
     c = run.control
     for marker in ('CONTROL-UNBOUND', 'CONTROL-REBOUND'):
@@ -560,83 +522,32 @@ def judge_tablet_unbind(run: Run) -> list:
         errors.append(f'tablet_changed notifications {c.get("changed")!r}, expected live true, false, true')
     errors += compare(tablet_events(run.serial), UNBIND_BEFORE, 'tablet events before the unbind')
     errors += compare(tablet_events(run.serial, 'tablet2'), UNBIND_AFTER, 'tablet events after the bind')
-    return errors + cancelled(run)
+    return errors + host_ending.cancelled(run)
 
 
 @dataclasses.dataclass(frozen=True)
 class Case:
     words: tuple                    # kernel command line words beyond CMDLINE and control_case=NAME
     judge: object
-    drive: str                      # the driver function's name
+    drive: object                   # the driver, called with the control_vm.Driver
 
 
-CASES = {
-    'control-keyboard': Case((), judge_keyboard, 'drive_keyboard'),
-    'control-mouse': Case((), judge_mouse, 'drive_mouse'),
-    'control-power-button': Case((), judge_power_button, 'drive_power_button'),
-    'control-status': Case((), judge_status, 'drive_status'),
-    'control-tablet': Case((), judge_tablet, 'drive_tablet'),
-    'control-tablet-unbind': Case((), judge_tablet_unbind, 'drive_tablet_unbind'),
-}
-
-
-class Driver:
-    """The host's side of one run: the socket, the serial log, and whether natemu still runs."""
-    def __init__(self, sock: Path, serial: Path, process):
-        self.sock, self.serial, self.process, self.control = sock, serial, process, {}
-
-    def alive(self) -> bool:
-        return self.process.poll() is None
-
-    def text(self) -> str:
-        return self.serial.read_text(errors='replace').replace('\r', '') if self.serial.exists() else ''
-
-    def until(self, test, seconds: float, what: str):
-        """Waits until test(serial text) is true; raises if natemu ends or `seconds` pass first."""
-        end = time.monotonic() + seconds
-        while not test(self.text()):
-            if not self.alive(): raise RuntimeError(f'natemu exited while waiting for {what}')
-            if time.monotonic() >= end: raise RuntimeError(f'no {what} within {seconds} s')
-            time.sleep(0.1)
-
-    def connect(self) -> Control:
-        return Control.connect(self.sock, timeout=READY_SECONDS, alive=self.alive)
-
-    def ready(self) -> Control:
-        """A connection once the guest's readers are ready."""
-        vm = self.connect()
-        self.until(lambda t: re.search(r'^CONTROL-READY$', t, re.M), READY_SECONDS, 'CONTROL-READY from the guest')
-        return vm
-
-    def quit(self):
-        vm = self.connect()
-        self.control['quit'] = vm.call('quit')
-        self.control['stopped'] = vm.wait_stopped()
-        vm.close()
-
-
-def answer(call):
-    """A call's result, or its error as {'code', 'data'}."""
-    try: return call()
-    except RpcError as e: return {'code': e.code, 'data': e.data}
-
-
-def drive_keyboard(d: Driver):
+def drive_keyboard(d: control_vm.Driver):
     vm = d.ready()
     want = keyboard_expected()
     codes, d.control['sends'] = list(KEY_CODES), []
     for at in range(0, len(codes), KEYS_PER_SEND):
         part = codes[at:at + KEYS_PER_SEND]
-        d.control['sends'].append(answer(lambda: vm.send_input([e for k in part for e in tap(k)])))
+        d.control['sends'].append(control_vm.answer(lambda: vm.send_input([e for k in part for e in tap(k)])))
         d.until(lambda t: len(keys(events(t, 'keyboard'))) >= 2 * (at + len(part)), QUIET_SECONDS, f'{part} from the guest')
     holder = d.connect()
-    d.control['shift'] = answer(lambda: holder.send_input([key('ShiftLeft', True)]))
+    d.control['shift'] = control_vm.answer(lambda: holder.send_input([key('ShiftLeft', True)]))
     mark = keyboard_marks()
     d.until(lambda t: len(keys(events(t, 'keyboard'))) >= mark['shift_down'], QUIET_SECONDS, 'the ShiftLeft press from the guest')
     holder.close()                  # held: natemu must release it
     d.until(lambda t: len(keys(events(t, 'keyboard'))) >= mark['shift_up'], QUIET_SECONDS, 'the ShiftLeft release after the disconnect')
     last = d.connect()
-    d.control['sentinel'] = answer(lambda: last.send_input(tap(SENTINEL_KEY)))
+    d.control['sentinel'] = control_vm.answer(lambda: last.send_input(tap(SENTINEL_KEY)))
     d.until(lambda t: len(keys(events(t, 'keyboard'))) >= mark['sentinel'] and keys(events(t, 'keyboard'))[-1:] == want[-1:],
             QUIET_SECONDS, f'the sentinel {SENTINEL_KEY} from the guest')
     last.close()
@@ -644,13 +555,13 @@ def drive_keyboard(d: Driver):
     d.quit()
 
 
-def drive_mouse(d: Driver):
+def drive_mouse(d: control_vm.Driver):
     vm = d.ready()
-    d.control['steps'] = [answer(lambda s=s: vm.send_input(s)) for s, _ in MOUSE_STEPS]
+    d.control['steps'] = [control_vm.answer(lambda s=s: vm.send_input(s)) for s, _ in MOUSE_STEPS]
     want = mouse_expected()
     d.until(lambda t: len(merged(events(t, 'mouse'))) >= len(want) - 2, QUIET_SECONDS, 'every mouse step from the guest')
     last = d.connect()
-    d.control['sentinel'] = answer(lambda: last.send_input(MOUSE_SENTINEL[0]))
+    d.control['sentinel'] = control_vm.answer(lambda: last.send_input(MOUSE_SENTINEL[0]))
     d.until(lambda t: len(merged(events(t, 'mouse'))) >= len(want) and merged(events(t, 'mouse'))[-1:] == want[-1:],
             QUIET_SECONDS, 'the sentinel click from the guest')
     last.close()
@@ -658,44 +569,44 @@ def drive_mouse(d: Driver):
     d.quit()
 
 
-def drive_power_button(d: Driver):
+def drive_power_button(d: control_vm.Driver):
     vm = d.ready()
-    d.control['power_button'] = answer(lambda: vm.call('power_button'))
+    d.control['power_button'] = control_vm.answer(lambda: vm.call('power_button'))
     d.control['stopped'] = vm.wait_stopped(timeout=60)
     vm.close()
 
 
-def drive_status(d: Driver):
+def drive_status(d: control_vm.Driver):
     vm = d.ready()
-    d.control['status'] = answer(lambda: vm.call('query_status'))
-    d.control['input'] = answer(lambda: vm.send_input(tap('KeyA')))
-    d.control['empty'] = answer(lambda: vm.send_input([]))
-    d.control['position'] = answer(lambda: vm.send_input(_pos(0.5, 0.5)))
+    d.control['status'] = control_vm.answer(lambda: vm.call('query_status'))
+    d.control['input'] = control_vm.answer(lambda: vm.send_input(tap('KeyA')))
+    d.control['empty'] = control_vm.answer(lambda: vm.send_input([]))
+    d.control['position'] = control_vm.answer(lambda: vm.send_input(_pos(0.5, 0.5)))
     vm.close()
     d.quit()
 
 
-def drive_tablet(d: Driver):
+def drive_tablet(d: control_vm.Driver):
     vm = d.connect()
     d.control['before'] = vm.call('query_status')['devices'].get('tablet')
-    d.until(lambda t: re.search(r'^CONTROL-READY$', t, re.M), READY_SECONDS, 'CONTROL-READY from the guest')
+    d.until(lambda t: re.search(r'^CONTROL-READY$', t, re.M), control_vm.READY_SECONDS, 'CONTROL-READY from the guest')
     d.control['steps'] = []
     for step, want_tablet, want_mouse in TABLET_STEPS:
         tablet_before, mouse_before = len(tablet_events(d.text())), len(merged(events(d.text(), 'mouse')))
-        d.control['steps'].append(answer(lambda s=step: vm.send_input(s)))
+        d.control['steps'].append(control_vm.answer(lambda s=step: vm.send_input(s)))
         d.until(lambda t: len(tablet_events(t)) >= tablet_before + len(want_tablet)
                 and len(merged(events(t, 'mouse'))) >= mouse_before + len(want_mouse), QUIET_SECONDS, f'{step} from the guest')
     time.sleep(0.5)                 # anything extra the last step caused is in the log before the judge reads it
-    d.control['after'] = answer(lambda: vm.call('query_status'))['devices']
+    d.control['after'] = control_vm.answer(lambda: vm.call('query_status'))['devices']
     d.control['changed'] = [m.get('params') for m in vm.notifications if isinstance(m, dict) and m.get('method') == 'tablet_changed']
     vm.close()
     d.quit()
 
 
-def drive_tablet_unbind(d: Driver):
+def drive_tablet_unbind(d: control_vm.Driver):
     vm = d.connect()
     changed = lambda: [m.get('params') for m in vm.notifications if isinstance(m, dict) and m.get('method') == 'tablet_changed']
-    status = lambda: answer(lambda: vm.call('query_status'))['devices'].get('tablet')
+    status = lambda: control_vm.answer(lambda: vm.call('query_status'))['devices'].get('tablet')
 
     def seen(test, what):
         """Polls (each query_status reads the notifications queued before its answer) until `test` holds."""
@@ -704,17 +615,17 @@ def drive_tablet_unbind(d: Driver):
             if time.monotonic() > end: raise TimeoutError(f'no {what} within {QUIET_SECONDS} s')
             vm.call('query_status')
             time.sleep(0.05)
-    d.until(lambda t: re.search(r'^CONTROL-READY$', t, re.M), READY_SECONDS, 'CONTROL-READY from the guest')
-    d.control['first'] = answer(lambda: vm.send_input(_pos(0.5, 0.25)))
+    d.until(lambda t: re.search(r'^CONTROL-READY$', t, re.M), control_vm.READY_SECONDS, 'CONTROL-READY from the guest')
+    d.control['first'] = control_vm.answer(lambda: vm.send_input(_pos(0.5, 0.25)))
     d.until(lambda t: re.search(r'^CONTROL-UNBOUND$', t, re.M), QUIET_SECONDS, 'CONTROL-UNBOUND from the guest')
     seen(lambda: {'live': False} in changed(), 'tablet_changed live false')
     d.control['unbound'] = status()
-    d.control['refused'] = answer(lambda: vm.send_input(_pos(0.25, 0.75)))
-    d.control['power_button'] = answer(lambda: vm.call('power_button'))
+    d.control['refused'] = control_vm.answer(lambda: vm.send_input(_pos(0.25, 0.75)))
+    d.control['power_button'] = control_vm.answer(lambda: vm.call('power_button'))
     d.until(lambda t: re.search(r'^CONTROL-REBOUND$', t, re.M), QUIET_SECONDS, 'CONTROL-REBOUND from the guest')
     seen(lambda: changed().count({'live': True}) == 2, 'tablet_changed live true again')
     d.control['rebound'] = status()
-    d.control['second'] = answer(lambda: vm.send_input(_pos(0.25, 0.75)))
+    d.control['second'] = control_vm.answer(lambda: vm.send_input(_pos(0.25, 0.75)))
     d.until(lambda t: len(tablet_events(t, 'tablet2')) >= len(UNBIND_AFTER), QUIET_SECONDS, 'the position after the bind')
     time.sleep(0.5)
     d.control['changed'] = changed()
@@ -722,131 +633,14 @@ def drive_tablet_unbind(d: Driver):
     d.quit()
 
 
-def socket_folder(work: Path) -> tuple[Path, bool]:
-    """Where the socket goes: the case's folder if the path (with natemu's temporary folder) fits sun_path, else a
-    private folder the runner makes (and removes): (folder, made)."""
-    if len(str(work.resolve() / 'c.sock').encode()) + SOCKET_MARGIN <= SUN_PATH: return work.resolve(), False
-    folder = Path(tempfile.mkdtemp(prefix='nm-'))
-    if len(str(folder / 'c.sock').encode()) + SOCKET_MARGIN > SUN_PATH:     # a long TMPDIR
-        shutil.rmtree(folder)
-        folder = Path(tempfile.mkdtemp(prefix='nm-', dir='/tmp'))
-    return folder, True
-
-
-def boot(args, name: str, work: Path, cases=None, key='control_case', driver=None) -> Run:
-    """One VM for case `name`, its driver on a thread; stopped at VM_SECONDS, or 20 s after the driver ended. Another
-    runner of this family (run_display.py) passes its own cases, command-line key and Driver."""
-    case = (cases or CASES)[name]
-    folder, made = socket_folder(work)
-    sock = folder / 'c.sock'
-    serial = work / 'serial.log'
-    launch = LaunchFile.load(args.launch).set('machine.vcpus', args.vcpus).set('control.socket', str(sock))
-    launch.set('boot.kernel.cmdline', ' '.join([CMDLINE, *getattr(case, 'words', ()), f'{key}={name}']))
-    started, timeout = time.monotonic(), False
-    try:
-        with Natemu(args.natemu, launch, work, [w for kv in getattr(args, 'set', ()) for w in ('--set', kv)]) as vm:
-            process = vm.proc
-            driver = (driver or Driver)(sock, serial, process)
-            drive_case = case.drive if callable(case.drive) else globals()[case.drive]
-
-            def drive():
-                try: drive_case(driver)
-                except Exception as e: driver.control['error'] = f'{type(e).__name__}: {e}'
-            thread = threading.Thread(target=drive, daemon=True)
-            thread.start()
-            driver_end = None
-            try:
-                while process.poll() is None:
-                    if driver_end is None and not thread.is_alive(): driver_end = time.monotonic()
-                    if time.monotonic() - started >= VM_SECONDS or (driver_end and time.monotonic() - driver_end >= 20):
-                        timeout = True
-                        stop_group(process)
-                        break
-                    time.sleep(0.1)
-            except BaseException:
-                stop_group(process)
-                raise
-            thread.join(30)
-            if thread.is_alive(): driver.control.setdefault('error', 'the driver did not finish 30 s after natemu exited')
-        socket_left = os.path.lexists(sock)
-    finally:
-        if made: shutil.rmtree(folder, ignore_errors=True)
-    control = dict(driver.control, socket_left=socket_left)
-    if socket_left: control.setdefault('error', f'the socket {sock} is still there after natemu exited')
-    return Run(name, args.vcpus, serial.read_text(errors='replace').replace('\r', '') if serial.exists() else '',
-               (work / 'stderr.log').read_text(errors='replace'), process.returncode, timeout, control)
-
-
-def prepare(args, init=INIT, modules=MODULES, applets=APPLETS, cpio='control.cpio', files=None,
-            purpose="natemu's control socket observed by stock Linux evdev, psmouse and button (tests/devices)"):
-    """The initramfs: BusyBox with `applets`, `modules` and what they need, `init`, and `files` (path in the root ->
-    an executable to copy there; run_display.py's kms_pattern)."""
-    files = files or {}
-    args.out.mkdir(parents=True, exist_ok=True)
-    assert digest(args.kernel) == KERNEL_SHA, 'not the pinned Debian kernel'
-    assert digest(args.kernel_deb) == KERNEL_DEB_SHA, 'not the pinned Debian kernel package'
-    clone(args.kernel, args.out / 'linux')
-    root = args.out / 'rootfs'
-    for name in ('bin', 'dev', 'proc', 'sys', 'tmp', 'lib/modules/' + KVER):
-        (root / name).mkdir(parents=True, exist_ok=True)
-    busybox = busybox_from(args.busybox_deb)
-    assert not set(applets) - set(busybox_applets(busybox)), f'BusyBox lacks one of {applets}'
-    (root / 'bin/busybox').write_bytes(busybox)
-    (root / 'bin/busybox').chmod(0o755)
-    for applet in applets: (root / 'bin' / applet).symlink_to('busybox')
-    for rel, src in files.items():
-        (root / rel).write_bytes(src.read_bytes())
-        (root / rel).chmod(0o755)
-    modules = module_closure(args.kernel_deb, modules)
-    for rel, data, _ in modules.values():
-        dest = root / 'lib/modules' / KVER / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
-    (root / 'lib/modules' / KVER / 'modules.dep').write_text(modules_dep(modules))
-    (root / 'init').write_text(init)
-    (root / 'init').chmod(0o755)
-    spec = importlib.util.spec_from_file_location('mkcpio', ROOT / 'tools/play/mkcpio.py')
-    mkcpio = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mkcpio)
-    mkcpio.main(str(root), str(args.out / cpio))
-    platform = Path(__file__).resolve().parent / 'run_platform.py'
-    producer = Path(sys.modules['__main__'].__file__).resolve()
-    manifest = {'purpose': purpose,
-                'kernel_version': KVER, 'sources': {p.name: digest(p) for p in (args.kernel, args.kernel_deb, args.busybox_deb, *files.values())},
-                'producer': {str(p.relative_to(ROOT)): digest(p) for p in sorted({producer, Path(__file__).resolve(), platform, ROOT / 'tools/play/mkcpio.py'})},
-                'modules': {n: {'path': rel, 'sha256': digest(root / 'lib/modules' / KVER / rel), 'depends': deps}
-                            for n, (rel, _, deps) in sorted(modules.items())},
-                'outputs': {str(p.relative_to(args.out)): digest(p)
-                            for p in (args.out / 'linux', args.out / cpio, root / 'init', root / 'bin/busybox', *(root / r for r in files))}}
-    write_json(args.out / 'inputs.json', manifest)
-    print(json.dumps(manifest, indent=2))
-
-
-def run(args, cases=None, boot=boot, libs=()):
-    """One case's VM, judged; results.json in --out. run_display.py passes its cases, boot and extra libraries."""
-    cases = cases or CASES
-    args.out.mkdir(parents=True, exist_ok=True)      # the framework put launch.toml there
-    manifest = json.loads((args.inputs / 'inputs.json').read_text())
-    for name, sha in manifest['outputs'].items(): assert digest(args.inputs / name) == sha, name
-    client = [Path(m.__file__).resolve() for m in (control_client, *libs)]
-    main = Path(sys.modules['__main__'].__file__).resolve()
-    write_json(args.out / 'manifest.json', {'artifacts': {str(p.resolve()): digest(p) for p in (args.natemu, args.launch, main, *client)},
-                                            'inputs': manifest, 'case': args.case, 'vcpus': args.vcpus,
-                                            'seconds_per_vm': VM_SECONDS})
-    with args.lock.open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_SH)          # the VM lock, shared as the other Linux runners hold it
-        work = args.out / f'{args.case}-{args.vcpus}'
-        work.mkdir()
-        t0 = time.monotonic()
-        r = boot(args, args.case, work)
-        seconds = time.monotonic() - t0
-    errors = cases[args.case].judge(r)
-    result = {'name': work.name, 'ok': not errors, 'errors': errors, 'returncode': r.returncode, 'timeout': r.timeout,
-              'seconds': round(seconds, 1), 'control': r.control}
-    write_json(work / 'result.json', result)
-    tkr.from_rows([result]).write(args.out / 'results.json')
-    print(json.dumps(result), flush=True)
-    return int(bool(errors))
+CASES = {
+    'control-keyboard': Case((), judge_keyboard, drive_keyboard),
+    'control-mouse': Case((), judge_mouse, drive_mouse),
+    'control-power-button': Case((), judge_power_button, drive_power_button),
+    'control-status': Case((), judge_status, drive_status),
+    'control-tablet': Case((), judge_tablet, drive_tablet),
+    'control-tablet-unbind': Case((), judge_tablet_unbind, drive_tablet_unbind),
+}
 
 
 def ev_line(device: str, t: int, c: int, v: int) -> str:
@@ -859,7 +653,7 @@ def self_check():
     for name in CASES:
         assert f'\n  {name}) case_{name.replace("-", "_")};;\n' in INIT, f'{name}: no dispatch line in INIT'
         assert f'\ncase_{name.replace("-", "_")}() {{\n' in INIT, f'{name}: no case function in INIT'
-        assert callable(globals().get(CASES[name].drive)), f'{name}: no driver'
+        assert callable(CASES[name].drive), f'{name}: no driver'
     # The modules: evdev, psmouse and button are in MODULES (prepare takes each from the kernel package, or fails),
     # and every module the init loads is one of them.
     for needed in ('evdev', 'psmouse', 'button'): assert needed in MODULES, f'{needed} is not in MODULES'
@@ -921,7 +715,7 @@ def self_check_keyboard_driver():
         def call(self, method, params=None): return {}
         def wait_stopped(self, timeout=60.0): return 'cancelled'
 
-    class Fake(Driver):
+    class Fake(control_vm.Driver):
         def __init__(self): self.control = {}
         def connect(self): return Guest()
         def ready(self): return Guest()
@@ -944,21 +738,21 @@ def self_check_judges() -> int:
     kb_lines.insert(held, ev_line('keyboard', EV_KEY, KEY_LEFTSHIFT, 2))     # an autorepeat while held
     host = 'natemu: Cancelled\n'
     quit = {'quit': {}, 'stopped': 'cancelled'}
-    good_kb = Run('control-keyboard', 2, serial('control-keyboard', 2, '\n'.join(kb_lines) + '\n', kb_listing), host, 2, False,
+    good_kb = control_vm.Run('control-keyboard', 2, serial('control-keyboard', 2, '\n'.join(kb_lines) + '\n', kb_listing), host, 2, False,
                   dict(quit, sends=[{}] * -(-len(KEY_CODES) // KEYS_PER_SEND), shift={}, sentinel={}))
     mouse_listing = f'CONTROL-INPUT N: Name="ImPS/2 Generic Wheel Mouse"\nCONTROL-INPUT P: Phys={MOUSE_PHYS}\nCONTROL-INPUT \n'
     m_lines = [ev_line('mouse', EV_REL, REL_X, 255)] * 3 + [ev_line('mouse', EV_REL, REL_X, 235), ev_line('mouse', EV_SYN, 0, 0),
                                                              ev_line('mouse', EV_REL, REL_Y, 40)]
     m_lines += [ev_line('mouse', t, c, v) for t, c, v in mouse_expected()[2:]]
-    good_mouse = Run('control-mouse', 1, serial('control-mouse', 1, '\n'.join(m_lines) + '\n', mouse_listing), host, 2, False,
+    good_mouse = control_vm.Run('control-mouse', 1, serial('control-mouse', 1, '\n'.join(m_lines) + '\n', mouse_listing), host, 2, False,
                      dict(quit, steps=[{}] * len(MOUSE_STEPS), sentinel={}))
     p_listing = f'CONTROL-INPUT N: Name="{POWER_NAME}"\nCONTROL-INPUT P: Phys={POWER_PHYS}\nCONTROL-INPUT \n'
     p_body = '\n'.join([ev_line('power', EV_KEY, KEY_POWER, 1), ev_line('power', EV_SYN, 0, 0), ev_line('power', EV_KEY, KEY_POWER, 0),
                         ev_line('power', EV_SYN, 0, 0), 'CONTROL-POWEROFF', 'CONTROL-PASS', 'reboot: Power down']) + '\n'
-    good_power = Run('control-power-button', 1, serial('control-power-button', 1, p_body, p_listing), 'natemu: Power(1)\n', 0, False,
+    good_power = control_vm.Run('control-power-button', 1, serial('control-power-button', 1, p_body, p_listing), 'natemu: Power(1)\n', 0, False,
                      {'power_button': {}, 'stopped': 'power_off'})
     no_ps2 = {'code': -32001, 'data': {'device': 'ps2'}}
-    good_status = Run('control-status', 1, serial('control-status', 1, ''), host, 2, False,
+    good_status = control_vm.Run('control-status', 1, serial('control-status', 1, ''), host, 2, False,
                       dict(quit, status={'protocol': 1, 'state': 'running', 'vcpus': 1, 'uptime_ms': 900, 'devices': {'ps2': False}},
                            input=no_ps2, empty=no_ps2, position={'code': -32001, 'data': {'device': 'tablet'}}))
     t_listing = (f'CONTROL-INPUT N: Name="{TABLET_NAME}"\nCONTROL-INPUT P: Phys=virtio0/input0\nCONTROL-INPUT \n' + mouse_listing)
@@ -967,12 +761,12 @@ def self_check_judges() -> int:
     for _, want_tablet, want_mouse in TABLET_STEPS:
         # A button report's unchanged ABS values are dropped by the input core; an EV_MSC is not judged.
         t_body += tv('tablet', want_tablet) + tv('mouse', [(EV_MSC, 4, 1), *want_mouse])
-    good_tablet = Run('control-tablet', 1, serial('control-tablet', 1, t_body, t_listing), host, 2, False,
+    good_tablet = control_vm.Run('control-tablet', 1, serial('control-tablet', 1, t_body, t_listing), host, 2, False,
                       dict(quit, before=False, after={'ps2': True, 'tablet': True}, changed=[{'live': True}],
                            steps=[{}] * len(TABLET_STEPS)))
     u_body = (tv('tablet', UNBIND_BEFORE) + 'CONTROL-UNBOUND\n' + 'CONTROL-DEVICE tablet2=event3\nCONTROL-REBOUND\n'
               + tv('tablet2', UNBIND_AFTER))
-    good_unbind = Run('control-tablet-unbind', 1, serial('control-tablet-unbind', 1, u_body, t_listing), host, 2, False,
+    good_unbind = control_vm.Run('control-tablet-unbind', 1, serial('control-tablet-unbind', 1, u_body, t_listing), host, 2, False,
                       dict(quit, first={}, unbound=False, refused={'code': -32001, 'data': {'device': 'tablet'}},
                            power_button={}, rebound=True, second={}, changed=[{'live': True}, {'live': False}, {'live': True}]))
     for good in (good_kb, good_mouse, good_power, good_status, good_tablet, good_unbind):
@@ -1081,21 +875,18 @@ def self_check_judges() -> int:
     return len(bad)
 
 
+def prepare(args):
+    netboot_guest.prepare(args, INIT, MODULES, APPLETS, 'control.cpio',
+                          "natemu's control socket observed by stock Linux evdev, psmouse and button (tests/devices)")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest='command', required=True)
     prep = sub.add_parser('prepare')
     for name in ('kernel-deb', 'kernel', 'busybox-deb', 'out'): prep.add_argument('--' + name, type=Path, required=True)
-    runner = sub.add_parser('run')
-    for name in ('natemu', 'launch', 'inputs', 'out'): runner.add_argument('--' + name, type=Path, required=True)
-    runner.add_argument('--lock', type=Path, default=VM_LOCK, help='the VM lock file, held shared (default: the state root\'s)')
-    runner.add_argument('--case', choices=sorted(CASES), required=True)
-    runner.add_argument('--vcpus', type=int, default=1)
-    sub.add_parser('self-check')
     args = parser.parse_args()
-    if args.command == 'prepare': return prepare(args)
-    if args.command == 'self-check': return self_check()
-    return run(args)
+    return prepare(args)
 
 
 if __name__ == '__main__':

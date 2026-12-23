@@ -11,7 +11,7 @@ import textwrap
 
 import pytest
 
-from testkit import family, inputs, paths
+from testkit import family, inputs, paths, settings
 from testkit.harness import campaign
 
 REPO = paths.repo_root()
@@ -161,7 +161,7 @@ def _boot_one(tmp_path, monkeypatch):
     monkeypatch.setattr(campaign, 'image', lambda name: img)
     calls = []
 
-    def fake(image, s, part, vcpus, work, cap):
+    def fake(image, s, part, vcpus, work, cap, case=None):
         calls.append(part)
         text = (f'CT-BEGIN suite=stress part={part} cpus=4\n'
                 'CT-LOG vm | run-stress: ops=18442 timeout=20\n'
@@ -174,7 +174,6 @@ def _boot_one(tmp_path, monkeypatch):
 
 def test_part_args_extend_the_booted_part_word(tmp_path, monkeypatch):
     """Suite key part_args: appended to the kernel's part= word; the list and the CT-END check keep the base word."""
-    monkeypatch.delenv(campaign.PART_ARGS_ENV, raising=False)
     calls, res = _boot_one(tmp_path, monkeypatch)
     assert calls == ['mem1,seed=1,n=4,scale=0.05,timeout=20']
     assert res.outcome == 'passed', res.message
@@ -182,16 +181,16 @@ def test_part_args_extend_the_booted_part_word(tmp_path, monkeypatch):
     assert 'ran to the 20 s timeout' in res.sub[0].longrepr and 'scale=0.05,timeout=20' in res.message
 
 
-def test_part_args_overridden_from_the_environment(tmp_path, monkeypatch):
-    """TESTKIT_PART_ARGS replaces the suite's part_args for a run; empty means none (run-stress.sh's defaults)."""
+def test_part_args_overridden_for_a_run(tmp_path, monkeypatch):
+    """param.part_args replaces the suite's part_args for a run; empty means none (run-stress.sh's defaults)."""
     for env, want in (('scale=1,timeout=240', 'mem1,seed=1,n=4,scale=1,timeout=240'), ('', 'mem1,seed=1,n=4')):
-        monkeypatch.setenv(campaign.PART_ARGS_ENV, env)
+        monkeypatch.setattr(settings, 'RUN', settings.Run((settings.parse_set(f'param.part_args={env}'),)))
         calls, res = _boot_one(tmp_path / (env or 'none'), monkeypatch)
         assert calls == [want] and res.outcome == 'passed', res.message
 
 
-def test_part_args_from_the_environment_can_name_their_suite(tmp_path, monkeypatch):
-    """Review: a bare TESTKIT_PART_ARGS replaced part_args for every campaign suite of the run (stress's scale= went to
+def test_part_args_for_a_run_can_name_their_suite(tmp_path, monkeypatch):
+    """Review: a bare param.part_args replaced part_args for every campaign suite of the run (stress's scale= went to
     litmus too). `SUITE:ARGS` entries, `;`-separated, apply to their suite only; a bare entry still applies to every
     suite no entry names (docs/dev/testing.md promised it)."""
     for env, want in (('stress:scale=1,timeout=240', 'mem1,seed=1,n=4,scale=1,timeout=240'),
@@ -199,14 +198,14 @@ def test_part_args_from_the_environment_can_name_their_suite(tmp_path, monkeypat
                       ('litmus:r=100;stress:scale=2', 'mem1,seed=1,n=4,scale=2'),
                       ('stress:', 'mem1,seed=1,n=4'),
                       ('scale=3;litmus:', 'mem1,seed=1,n=4,scale=3')):
-        monkeypatch.setenv(campaign.PART_ARGS_ENV, env)
+        monkeypatch.setattr(settings, 'RUN', settings.Run((settings.parse_set(f'param.part_args={env}'),)))
         calls, res = _boot_one(tmp_path / str(abs(hash(env))), monkeypatch)
         assert calls == [want] and res.outcome == 'passed', (env, res.message)
 
 
-def test_part_args_from_the_environment_refuse_a_suite_named_twice():
+def test_part_args_for_a_run_refuse_a_suite_named_twice():
     for bad in ('stress:scale=1;stress:scale=2', 'scale=1;scale=2'):
-        with pytest.raises(ValueError, match='TESTKIT_PART_ARGS'):
+        with pytest.raises(ValueError, match='param.part_args'):
             campaign.part_args('stress', '', bad)
     assert campaign.part_args('stress', 'a=1', None) == 'a=1'
     assert campaign.part_args('stress', 'a=1', 'x=1:2') == 'x=1:2'        # a colon after "=" is a value, not a suite

@@ -1,6 +1,7 @@
 import itertools
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -26,6 +27,8 @@ def test_reports_replayed(pytester, env):
     assert '6 passed' in r.stdout.str(), r.stdout.str()
     assert (env / 'j.xml').read_text().count('<testcase') == 6
     assert len((env / 'run' / 'units').glob('*.jsonl').__iter__().__next__().read_text().splitlines()) > 0
+    p = json.loads((env / 'run' / 'progress.json').read_text())
+    assert (p['total'], p['passed'], p['failed'], p['units']) == (6, 6, 0, {}), p
 
 
 def test_worker_killed_items_error(pytester, env):
@@ -110,7 +113,7 @@ def test_a_unit_with_unrecorded_items_is_estimated_from_its_suite(monkeypatch, t
                variant=var, case='m0', harness=object(), place=NS(env={}))
     monkeypatch.setattr(runloop.durations, 'load', lambda: {'n0': 10.0, 'n1': 20.0})
     monkeypatch.setattr(runloop, 'run_dir', lambda c: tmp_path)
-    monkeypatch.setattr(runloop, 'it_needs', lambda it: NS(cores=1, exclusive=False, perf=False, dedicated=False))
+    monkeypatch.setattr(runloop, 'it_needs', lambda it: NS(cores=1, exclusive=False, perf=False))
     pool = NS(cfg=Config(p_cores=8, e_cores=4), unsatisfiable=lambda r: False)
     config = NS(getoption=lambda k: None)
     units, _ = runloop.build_units(items + [other], config, pool)
@@ -131,7 +134,7 @@ def test_units_that_never_ran_here_go_first(tmp_path, monkeypatch):
                 harness=object(), place=NS(env={})) for i in range(4)]
     monkeypatch.setattr(runloop.durations, 'load', lambda: {'n0': 300.0, 'n1': 10.0, 'n3': 200.0})    # n2: never ran
     monkeypatch.setattr(runloop, 'run_dir', lambda c: tmp_path)
-    monkeypatch.setattr(runloop, 'it_needs', lambda it: NS(cores=1, exclusive=False, perf=False, dedicated=False))
+    monkeypatch.setattr(runloop, 'it_needs', lambda it: NS(cores=1, exclusive=False, perf=False))
     pool = NS(cfg=Config(p_cores=8, e_cores=4), unsatisfiable=lambda r: False)
     units, _ = runloop.build_units(items, NS(getoption=lambda k: None), pool)
     assert [u.items[0].nodeid for u in units] == ['n2', 'n0', 'n3', 'n1']
@@ -158,7 +161,7 @@ def test_sigterm_to_the_controller_stops_a_campaign_vm(pytester, env):
     campaign handler stops the VM."""
     pidf = env / 'hold.pid'
     e = dict(os.environ, HOLD_PID=str(pidf))
-    c = subprocess.Popen([sys.executable, '-m', 'pytest', '-p', 'testkit.plugin', '-p', 'no:cacheprovider', '-q', '-k', 'hold',
+    c = subprocess.Popen([sys.executable, '-m', 'pytest', '-p', 'testkit.plugin', '-p', 'no:cacheprovider', '-q', '-k', 'hold and not script',
                           'tests'], cwd=pytester.path, env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     end = time.time() + 30
     while not pidf.exists() and time.time() < end: time.sleep(0.1)
@@ -172,13 +175,31 @@ def test_sigterm_to_the_controller_stops_a_campaign_vm(pytester, env):
         if _alive(vm): os.kill(vm, 9)
 
 
+def test_stopping_a_run_stops_the_vm_a_script_started(pytester, env):
+    """Seen on December 22: SIGTERM to a benchmark run's process group ended the script and left its natemu running."""
+    pidf = env / 'hold.pid'
+    c = subprocess.Popen([sys.executable, '-m', 'pytest', '-p', 'testkit.plugin', '-p', 'no:cacheprovider', '-q', '-k', 'hold-script',
+                          'tests'], cwd=pytester.path, env=dict(os.environ, HOLD_PID=str(pidf)), stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, start_new_session=True)
+    end = time.time() + 30
+    while not (pidf.exists() and pidf.read_text()) and time.time() < end: time.sleep(0.1)
+    assert pidf.exists(), c.communicate(timeout=60)[0]
+    vm = int(pidf.read_text())
+    try:
+        os.killpg(c.pid, signal.SIGTERM)
+        out = c.communicate(timeout=60)[0].decode()
+        assert _gone_within(vm, 5), out
+    finally:
+        if _alive(vm): os.kill(vm, 9)
+
+
 def test_a_sigkilled_workers_vm_is_stopped_by_the_controller(pytester, env):
     """Review: a worker killed outright (SIGKILL: no handler runs) left the natemu it started running in its own session,
     holding cores with no cap. The worker records each VM's group in its unit folder; the controller ending the unit
     SIGKILLs a recorded group that is still there."""
     pidf = env / 'hold.pid'
     e = dict(os.environ, HOLD_PID=str(pidf))
-    c = subprocess.Popen([sys.executable, '-m', 'pytest', '-p', 'testkit.plugin', '-p', 'no:cacheprovider', '-q', '-k', 'hold',
+    c = subprocess.Popen([sys.executable, '-m', 'pytest', '-p', 'testkit.plugin', '-p', 'no:cacheprovider', '-q', '-k', 'hold and not script',
                           'tests'], cwd=pytester.path, env=e, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     end = time.time() + 30
     while not pidf.exists() and time.time() < end: time.sleep(0.1)
@@ -243,18 +264,20 @@ def test_an_orphaned_worker_gives_its_handlers_time_then_kills_its_group(tmp_pat
         stubborn = subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, '
                                      'signal.SIG_IGN); print(flush=True); time.sleep(60)'], stdout=subprocess.PIPE)
         assert stubborn.stdout.readline() == b'\\n'  # it ignores SIGTERM before the controller is found dead (not a fixed sleep:
-        print(vm.pid, stubborn.pid, flush=True)    # a slow start would have let SIGTERM kill it, and the test pass untested)
+        apart = subprocess.Popen(['sleep', '61'], start_new_session=True)       # a script's natemu: no handler knows it
+        print(vm.pid, stubborn.pid, apart.pid, flush=True)    # a slow start would have let SIGTERM kill it, and the test pass untested)
         threading.Thread(target=runloop.Worker.watch, args=({dead.pid},), daemon=True).start()
         time.sleep(60)
     '''))
     w = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE, text=True, start_new_session=True)
-    vm, stubborn = map(int, w.stdout.readline().split())
+    vm, stubborn, apart = map(int, w.stdout.readline().split())
     try:
         assert _gone_within(vm, 20), 'the VM outlived its orphaned worker'
         w.wait(20)
         assert _gone_within(stubborn, 20), 'a child ignoring SIGTERM outlived the grace'
+        assert _gone_within(apart, 20), 'a process group of its own outlived the grace'
     finally:
-        for p in (vm, stubborn, w.pid):
+        for p in (vm, stubborn, apart, w.pid):
             if _alive(p): os.kill(p, 9)
 
 

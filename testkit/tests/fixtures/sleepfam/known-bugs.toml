@@ -1,0 +1,4 @@
+[bug.b]
+note = "wrong"
+message = "boom"
+cases = ["outcomes/known::c", "outcomes/new::c", "die/*"]

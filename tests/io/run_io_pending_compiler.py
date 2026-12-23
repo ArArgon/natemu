@@ -4,23 +4,18 @@
 The real unmodified compiler receives each request; only host response consumption
 is held. This does not assert the compiler process remains busy. All guest RAM
 observations use production copy windows or the final post-VM driver report.
-Run by the io family (tests/io/family.toml, suite io-program) with --no-lock; alone it takes the VM lock itself.
+io_pending_compiler.py is its driver (tests/io/family.toml, suite io-pending-compiler).
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import testkit.results as tkr  # noqa: E402
-import argparse
 import copy
-import fcntl
 import hashlib
 import json
 import pathlib
 import struct
-import subprocess
 import tempfile
-import time
 
-from run_io_windows import ROOT, digest, stop_group, ref
-from io_common import VM_LOCK
+import ref
 BASE, CODE, FUNCTION, STACK = 0x200000, 0x100000, 0x110000, 0x300000
 TARGETS = (0x120000, 0x130000)
 
@@ -211,50 +206,3 @@ def self_check():
         except (ValueError, KeyError, IndexError): errors = ['invalid report']
         assert errors, mutation; controls += 1
     print(f'PASS: two-CPU guest assembled; both legal marker boundaries accepted; {controls} rejected mutants')
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    sub = parser.add_subparsers(dest='action', required=True); sub.add_parser('self-check')
-    prepare = sub.add_parser('prepare'); prepare.add_argument('--out', type=pathlib.Path, required=True)
-    run = sub.add_parser('run')
-    for key in ('host', 'launch', 'runtime', 'fexc', 'out'): run.add_argument('--' + key, type=pathlib.Path, required=True)
-    run.add_argument('--lock', type=pathlib.Path, default=VM_LOCK)
-    run.add_argument('--no-lock', action='store_true', help='the caller holds the machine (the test framework queues the case)')
-    args = parser.parse_args()
-    if args.action == 'self-check': self_check(); return 0
-    args.out = args.out.resolve(); args.out.mkdir(parents=True, exist_ok=True); meta = fixture(args.out)
-    if args.action == 'prepare': return 0
-    for key in ('host', 'runtime', 'fexc'): setattr(args, key, getattr(args, key).resolve(strict=True))
-    sources = [p for p in (ROOT / 'crates').rglob('*') if p.is_file()]
-    sources += [ROOT / p for p in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tests/io/run_io_pending_compiler.py', 'tests/io/run_io_windows.py', 'tools/reference/ref.py', 'tools/reference/flags.py')]
-    manifest = {'purpose': 'posted real compiler request; response consumption held, not compiler busy-time evidence', 'source_root': str(ROOT),
-                'source_sha256': {str(p.relative_to(ROOT)): digest(p) for p in sorted(sources)},
-                'artifacts': {key: {'path': str(getattr(args, key)), 'sha256': digest(getattr(args, key))} for key in ('host', 'runtime', 'fexc')},
-                'limits': {'vm_launches': 1, 'seconds_per_vm': 120, 'cpus': 2, 'retained_bytes': 64 * 1024 * 1024}}
-    (args.out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-    command = [str(args.host), '--config', str(args.launch), str(args.runtime), 'run-program', str(args.fexc), str(args.out / 'program.txt'), str(args.out),
-               '--compile-deadline-ms', '10000', '--code-shape', '--io-pending']
-    (args.out / 'command.json').write_text(json.dumps(command, indent=2) + '\n')
-    started, timeout = time.monotonic(), False
-    with args.lock.open('a') as lock:
-        if not args.no_lock: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with (args.out / 'stdout.log').open('wb') as stdout, (args.out / 'stderr.log').open('wb') as stderr:
-            process = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, start_new_session=True)
-            try: process.wait(timeout=120)
-            except subprocess.TimeoutExpired: timeout = True; stop_group(process)
-            except BaseException: stop_group(process); raise
-    stderr = (args.out / 'stderr.log').read_text(errors='replace')
-    result = {'returncode': process.returncode, 'timeout': timeout, 'seconds': time.monotonic() - started}
-    try:
-        state, memory, pending = records(stderr); result['io_pending'] = pending
-        report = json.loads((args.out / 'stdout.log').read_text())
-        result['errors'] = judge(meta, report, state, memory, pending, stderr, process.returncode, timeout)
-    except (ValueError, KeyError, TypeError, IndexError, struct.error) as error: result['errors'] = [f'invalid report: {error}']
-    result['pass'] = not result['errors']; (args.out / 'result.json').write_text(json.dumps(result, indent=2) + '\n'); tkr.from_errors(result['errors']).write(args.out / 'results.json')
-    print(json.dumps(result, indent=2)); return 0 if result['pass'] else 1
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    raise SystemExit(main())

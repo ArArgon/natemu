@@ -1,8 +1,6 @@
 """The boot-time interpreter's per-instruction cases: the corpus generator and the case format
 (docs/dev/interp-cases.md, which is the format's description; this file is its definition).
 
-    python3 tests/interp/interp_cases.py -o cases.json [--seed N]
-
 Each case is a few instructions from section 1's first-version list, run from a known state in one of the interpreter's
 modes (R real mode; P16 the stretch between setting CR0.PE and the far jump, under the stale real-mode CS; P32 protected
 mode, paging off, CPL 0; C32 compatibility mode under 4-level paging, CPL 0). A case states the whole architectural
@@ -11,7 +9,6 @@ reference rig (interp_rig.py, interp_stub.asm) runs it on QEMU and under KVM, an
 same state directly. Deterministic: the same seed gives the same corpus, byte for byte.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402,E702
-import argparse
 import hashlib
 import json
 import random
@@ -835,18 +832,3 @@ def case_hash(case) -> str:
     """What decides a case's answers: everything but its name, notes and this hash (the answers' lock keys use it)."""
     keep = {k: v for k, v in case.items() if k not in ('name', 'note', 'hash', 'group', 'form')}
     return hashlib.sha256(json.dumps(keep, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-
-
-def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('-o', '--output', required=True)
-    ap.add_argument('--seed', type=int, default=SEED)
-    a = ap.parse_args(argv)
-    doc = corpus(a.seed)
-    pathlib.Path(a.output).write_text(json.dumps(doc, indent=1, sort_keys=True) + '\n')
-    print(f'{len(doc["cases"])} cases -> {a.output}')
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()

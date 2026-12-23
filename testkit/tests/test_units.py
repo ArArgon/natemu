@@ -35,8 +35,10 @@ def test_python_cases_match_unittest_discover():
     found = units.python_test_files()
     files = {f.removeprefix('tools/').removesuffix('.py').replace('/', '.') for f in found if f.startswith('tools/')}
     assert files == mods
-    beside = {f for f in found if not f.startswith('tools/')}     # next to the scripts they test (tests/README.md)
-    assert beside == {p.relative_to(paths.repo_root()).as_posix() for p in (paths.repo_root() / 'tests').glob('*/test_*.py')}
+    root = paths.repo_root()        # next to the scripts they test (tests/README.md), and the framework's own
+    beside = {f for f in found if not f.startswith('tools/')}
+    assert beside == {
+        p.relative_to(root).as_posix() for g in ('tests/*/test_*.py', 'testkit/tests/test_*.py') for p in root.glob(g)}
     assert beside
 
 
@@ -62,3 +64,27 @@ def test_the_unit_familys_rust_suites_are_consistent():
     for s in f.suites:
         if s.params.get('tool') == 'nextest': units.Units().cases(f, s)
 
+
+
+def test_nextest_suites_build_in_preparation_and_skip_cargo_when_the_stamp_is_current(tmp_path, monkeypatch):
+    """The test binaries are a requirement of every nextest suite (built under preparation's claim, never in rust-timed's
+    exclusive window); with the stamp current nothing runs, and a stale stamp while peeking asks for the claim."""
+    import pytest
+    from types import SimpleNamespace as NS
+    from testkit import artifacts, cache
+    reqs = units.HARNESS.requirements(None, NS(params={'tool': 'nextest'}), None)
+    assert units.NEXTEST_BUILD in reqs
+    assert units.NEXTEST_BUILD not in units.HARNESS.requirements(None, NS(params={'tool': 'pytest'}), None)
+    monkeypatch.setenv('CARGO_TARGET_DIR', str(tmp_path))
+    monkeypatch.setattr(artifacts, 'source_key', lambda *a: 'key-1')
+    ran = []
+    monkeypatch.setattr(units.subprocess, 'run', lambda *a, **k: ran.append(a) or NS(returncode=0, stdout='', stderr=''))
+    monkeypatch.setattr(artifacts, 'nextest', lambda: tmp_path / 'cargo-nextest')
+    with cache.peek(), pytest.raises(cache.Miss):
+        units.nextest_build()
+    assert not ran
+    assert units.nextest_build() == [] and len(ran) == 1 and '--no-run' in ran[0][0]
+    assert (tmp_path / 'debug' / '.testkit-nextest-build').read_text() == 'key-1'
+    with cache.peek():
+        assert units.nextest_build() == []
+    assert len(ran) == 1

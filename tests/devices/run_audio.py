@@ -8,8 +8,8 @@ fetches), through the `natemu` CLI.
 prepare builds one small initramfs: Debian's unchanged BusyBox, the stock snd_hda_intel and snd_hda_codec_generic
 modules with what they depend on (from the Debian kernel package, as run_platform.py takes modules), pcm_tone
 (tests/devices/pcm_tone.c: raw ALSA ioctls, built static by testkit/inputs.py static_program() in the amd64 Debian
-builder) and an init that runs the case the kernel command line names (`audio_case=NAME`). run boots one VM through
-run_control.boot (the control socket, `quit` at the end) with the WAV in the case's folder, then judges. self-check runs
+builder) and an init that runs the case the kernel command line names (`audio_case=NAME`). device_vms.py boots one VM through
+control_vm.attend (the control socket, `quit` at the end) with the WAV in the VM's folder, then judges. self_check runs
 the init's shell through `sh -n`, checks pcm_tone.c's constants, and runs the WAV analysis and the judges' negative
 controls on synthetic WAVs, without a VM.
 
@@ -51,16 +51,16 @@ import subprocess
 import time
 
 import testkit.results as tkr
-from io_common import VM_LOCK
-import run_control
-from run_control import Run, cancelled
-from run_platform import KVER
+from testkit import control_vm
+from testkit.control_vm import Run
+import netboot_guest
+from host_ending import cancelled
+from netboot_guest import KVER
 
 MODULES = ('snd_hda_intel', 'snd_hda_codec_generic')
 APPLETS = ('sh', 'mount', 'nproc', 'uname', 'modprobe', 'cat', 'ls', 'readlink', 'basename', 'dmesg', 'sync', 'poweroff',
            'sleep', 'stty')
 PCM_TONE = 'bin/pcm_tone'
-CMDLINE = 'console=ttyS0 earlyprintk=serial mitigations=off nokaslr'
 HDA_ID = '0x8086 0x2668'
 VENDOR = '0x1af4e001'
 RATE, CHANNELS = 48000, 2
@@ -261,7 +261,7 @@ def common(run: Run) -> list:
     errors += [f'guest: {why}' for why in re.findall(r'^(?:AUDIO|TONE)-FAIL (.*)$', run.serial, re.M)]
     if (bad := re.search(rf'^.*(?:{tkr.FORBIDDEN_RE}).*$', run.serial, re.M)):
         errors.append(f'kernel error: {bad.group(0)!r}')
-    if run.timeout: errors.append(f'timed out: no stop within {run_control.VM_SECONDS} s, or the VM ran on after the driver ended')
+    if run.timeout: errors.append(f'timed out: no stop within {control_vm.VM_SECONDS} s, or the VM ran on after the driver ended')
     if run.control.get('error'): errors.append(f'driver: {run.control["error"]}')
     if len(re.findall(r'^AUDIO-READY$', run.serial, re.M)) != 1: errors.append('the init never finished (AUDIO-READY)')
     dmesg = section(run.serial, 'DMESG')
@@ -309,10 +309,10 @@ def ring_words(m) -> list:
     return list(struct.unpack_from('<10Q', m, 0))
 
 
-def drive_ring(d: run_control.Driver):
+def drive_ring(d: control_vm.Driver):
     vm = d.connect()
     d.until(lambda t: len(re.findall(r'^TONE-START ', t, re.M)) >= 2 or re.search(r'^AUDIO-FAIL', t, re.M),
-            run_control.VM_SECONDS - 30, 'burst B')
+            control_vm.VM_SECONDS - 30, 'burst B')
     answer, fd = vm.audio(timeout=30)
     d.control['audio'] = answer
     try:
@@ -322,7 +322,7 @@ def drive_ring(d: run_control.Driver):
             time.sleep(RING_WINDOW)
             t1, w1 = time.monotonic(), ring_words(m)
             d.control['live'] = {'rate': round((w1[3] - w0[3]) / (t1 - t0), 1), 'running': [w0[5], w1[5]]}
-            d.until(lambda t: re.search(r'^(AUDIO-READY|AUDIO-FAIL .*)$', t, re.M), run_control.VM_SECONDS - 30, 'AUDIO-READY')
+            d.until(lambda t: re.search(r'^(AUDIO-READY|AUDIO-FAIL .*)$', t, re.M), control_vm.VM_SECONDS - 30, 'AUDIO-READY')
             words = ring_words(m)
             d.control['header'] = words
             n = min(words[3], RING_FRAMES)
@@ -357,9 +357,9 @@ def judge_ring(run: Run) -> list:
     return errors
 
 
-def drive(d: run_control.Driver):
+def drive(d: control_vm.Driver):
     vm = d.connect()
-    d.until(lambda t: re.search(r'^(AUDIO-READY|AUDIO-FAIL .*)$', t, re.M), run_control.VM_SECONDS - 30, 'AUDIO-READY')
+    d.until(lambda t: re.search(r'^(AUDIO-READY|AUDIO-FAIL .*)$', t, re.M), control_vm.VM_SECONDS - 30, 'AUDIO-READY')
     d.control['quit'] = vm.call('quit')
     d.control['stopped'] = vm.wait_stopped()
     vm.close()
@@ -378,10 +378,10 @@ CASES = {
 }
 
 
-def boot(args, name: str, work: Path) -> Run:
-    wav = work.resolve() / 'audio.wav'
-    args.set = [*getattr(args, 'set', []), f'debug.io.audio_wav={wav}', 'debug.run.counters=true']
-    r = run_control.boot(args, name, work, CASES, 'audio_case')
+def boot(vm, name: str) -> Run:
+    wav = vm.workdir.resolve() / 'audio.wav'
+    vm.launch.set('debug.io.audio_wav', str(wav)).set('debug.run.counters', True)
+    r = control_vm.attend(vm, name, CASES, 'audio_case')
     control = dict(r.control, counters=counters(r.stderr))
     try:
         data = wav.read_bytes()
@@ -395,12 +395,9 @@ def boot(args, name: str, work: Path) -> Run:
 def prepare(args):
     tone = args.pcm_tone.read_bytes()
     assert tone[:4] == b'\x7fELF' and int.from_bytes(tone[18:20], 'little') == 62, 'pcm_tone: not an x86-64 program'
-    run_control.prepare(args, INIT, MODULES, APPLETS, 'audio.cpio', {PCM_TONE: args.pcm_tone},
-                        "natemu's HDA controller driven by the stock snd_hda_intel driver and pcm_tone (tests/devices)")
-
-
-def run(args):
-    return run_control.run(args, CASES, boot)
+    netboot_guest.prepare(args, INIT, MODULES, APPLETS, 'audio.cpio',
+                          "natemu's HDA controller driven by the stock snd_hda_intel driver and pcm_tone (tests/devices)",
+                          {PCM_TONE: args.pcm_tone})
 
 
 # ---------------------------------------------------------------- self-check
@@ -531,16 +528,7 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
     prep = sub.add_parser('prepare')
     for name in ('kernel-deb', 'kernel', 'busybox-deb', 'pcm-tone', 'out'): prep.add_argument('--' + name, type=Path, required=True)
-    runner = sub.add_parser('run')
-    for name in ('natemu', 'launch', 'inputs', 'out'): runner.add_argument('--' + name, type=Path, required=True)
-    runner.add_argument('--lock', type=Path, default=VM_LOCK, help='the VM lock file, held shared (default: the state root\'s)')
-    runner.add_argument('--case', choices=sorted(CASES), required=True)
-    runner.add_argument('--vcpus', type=int, default=1)
-    sub.add_parser('self-check')
-    args = parser.parse_args()
-    if args.command == 'prepare': return prepare(args)
-    if args.command == 'self-check': return self_check()
-    return run(args)
+    return prepare(parser.parse_args())
 
 
 if __name__ == '__main__':

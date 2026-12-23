@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """S4a shared store: ChunkTable oracle, D14 reclamation, forward progress, and R4 DMA tests.
 
-    tests/system/run_s4a.py --fexc FEXC --out DIR [--only block-at-oracle,flush-store]
+The driver is s4a_store.py; its `only` parameter names the part, and every row of a part is a check.
 
 - `block-at-oracle`: independent `block_at` oracle across K1 stops (`debug.translation.check_block_at`).
 - `flush-store`: 2-4 vCPU store reclamation across code/record/`l2_limit` exhaustion with running peers, HLT/cold AP/INIT
@@ -10,33 +10,23 @@
   `STOP_TEST_FLUSH` handoff, `store_test` across last-region reclamation (`store_foreign == 0`), windowless DMA near-wrap
   (`GEN_ROLLED`), linker `PAGES`-only race, both requester-loses-space schedules (one reclamation per instruction: the requester completes with
   the peer refilling the store, `store_full_retries >= 1`; and `store_full_fallbacks >= 1` + `step_here`), repeated epoch loss during pooled validation
-  (`store-lost-epoch`: `store_lost_fallbacks >= 1`, the guest keeps advancing), and oversized `fits_empty_store == false -> BAD_REPLY`.
-
-Writes DIR/s4a.json; exit status 1 on any failure."""
+  (`store-lost-epoch`: `store_lost_fallbacks >= 1`, the guest keeps advancing), and oversized `fits_empty_store == false -> BAD_REPLY`."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 from testkit import program_harness  # noqa: E402
 from testkit.launch import sets as launch_sets  # noqa: E402
 from testkit.launchfile import LaunchFile  # noqa: E402
-import argparse, json, os, subprocess, types
+import json, types
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
-import apic, events, programs as P, ref, run_slice1_vm as vm, run_slice3_vm as s3, smp  # noqa: E402
+import apic, events, programs as P, ref, run_k1, run_stop, smp, natemu_smp, vcpu_checks, asmcache  # noqa: E402
+asmcache.install(ref)      # clang runs once per distinct text (tests/lib/asmcache.py)
 
 CODE, GPA = 0x100000, 0xfeb0_0000
 SYNC_BASE = 0x3d0000
 JUMPS = b'\x74\x00' * 81_920 + bytes.fromhex('49ffc7c3')  # > 512 KiB generated code, ends `inc r15; ret`
 CHAIN_A = 0x180000
 CHAIN_B = 0x1c0000
-
-
-def _hooks(a):
-    if not hasattr(a, 'hooks_host'):
-        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-        from run_k1 import hooks_build
-        ns = types.SimpleNamespace(hooks_host=None, hooks_runtime=None)
-        a.hooks_host, a.hooks_runtime = hooks_build(ns)
-    return a.hooks_host, a.hooks_runtime
 
 
 def _parse_kv_json(stderr, prefix):
@@ -57,7 +47,7 @@ def _mem_map(cpu):
 
 def _run_raw(host, runtime, fexc, text, work, extra=(), sets=None, timeout=180, launch=None):
     """One run-program: `sets` ({key: value}) over the case's launch file `launch`."""
-    return s3.driver(host, runtime, fexc, text, work, list(extra), timeout=timeout, sets=launch_sets(sets or {}), launch=launch)
+    return program_harness.driver(host, runtime, fexc, text, work, list(extra), timeout=timeout, sets=launch_sets(sets or {}), launch=launch)
 
 
 def _run_checked(host, runtime, fexc, text, work, ends, extra=(), sets=None, timeout=180, launch=None):
@@ -72,65 +62,33 @@ def _run_checked(host, runtime, fexc, text, work, ends, extra=(), sets=None, tim
     for v, c in enumerate(cpus):
         if ends[v] is not None and (c['stop'] != 'reached' or smp.num(c['rip']) != ends[v]):
             problems.append(f"cpu{v} stopped {c['stop']} {c['reason']} at {c['rip']} (end {ends[v]:#x})")
-        problems += [f'cpu{v}: {p}' for p in s3.per_vcpu_checks(c)]
+        problems += [f'cpu{v}: {p}' for p in vcpu_checks.per_vcpu_checks(c)]
     return out, err, problems
 
 
-def _run_subtool(cmd, log_path, env=None):
-    res = subprocess.run(cmd, env=env, stdout=open(log_path, 'w'), stderr=subprocess.STDOUT, text=True)
-    return res.returncode
+def _stop_mode(a, launch, out, mode, programs=run_stop.PROGRAMS):
+    """The K1 programs at 2 vCPUs under run_stop.py's stop test `mode`: its problems."""
+    out.mkdir(parents=True, exist_ok=True)
+    return run_stop.run_k1_mode(types.SimpleNamespace(out=out, fexc=a.fexc, launch=LaunchFile.load(launch), cpus=[2], programs=programs, build=a.build), mode)
 
 
 def case_block_at_oracle(a, _host, _runtime):
     """Independent `block_at` oracle across store K1 stops (`debug.translation.check_block_at`)."""
-    failures, rows = [], []
     out_dir = a.out / 'block-at-oracle'
     out_dir.mkdir(parents=True, exist_ok=True)
-    progs = 'probe-copy,pic-two,cr3-link,local-write,kill-out,regions'
-    # The sub-runs take the case's launch with the block_at oracle on (run_k1's `--check-block-at` also asserts its counters).
     oracle = LaunchFile.load(a.launch).set('debug.translation.check_block_at', True).save(out_dir / 'launch-oracle.toml')
-    runs = [
-        ('k1-store-oracle',
-         [sys.executable, str(ROOT / 'tests/system/run_k1.py'), '--fexc', a.fexc, '--out', str(out_dir / 'k1-store'),
-          '--launch', str(oracle), '--cpus', '1', '2', '--programs', progs, '--check-block-at', '--timeout', '300'],
-         {'NATEMU_K1_SUBRUN': '1'},
-         out_dir / 'k1-store' / 'k1.json'),
-        ('stop-store-oracle',
-         [sys.executable, str(ROOT / 'tests/system/run_stop.py'), '--fexc', a.fexc, '--out', str(out_dir / 'stop-store'),
-          '--launch', str(oracle), '--cpus', '2', '--modes', 'tail'],
-         {},
-         out_dir / 'stop-store' / 'results.json'),
-    ]
-    for label, cmd, extra_env, json_path in runs:
-        log = out_dir / f'{label}.log'
-        rc = _run_subtool(cmd, log, env={**os.environ, **extra_env})
-        probs = []
-        if rc != 0:
-            tail = log.read_text()[-400:] if log.exists() else ''
-            probs.append(f'{label}: exit {rc}: {tail}')
-        if not json_path.exists():
-            probs.append(f'{label}: missing {json_path}')
-        else:
-            data = json.loads(json_path.read_text())
-            if 'report' in data:
-                rep = data['report']
-                if not rep:
-                    probs.append(f'{label}: empty report')
-                for r in rep:
-                    if r.get('problems'):
-                        probs.append(f"{label}/{r['name']}: {r['problems'][:2]}")
-                    for st in r.get('stats') or []:
-                        k1 = (st or {}).get('k1', {})
-                        if k1.get('block_at_oracle_checks', 0) < 1 or k1.get('block_at_oracle_mismatches', 0) != 0:
-                            probs.append(f"{label}/{r['name']}: oracle={k1.get('block_at_oracle_checks')}/{k1.get('block_at_oracle_mismatches')}")
-            elif 'results' in data:
-                for r in data['results']:
-                    if r.get('outcome') != 'match':
-                        probs.append(f"{label}/{r['name']}: {r.get('diffs')}")
-        rows.append({'name': label, 'ok': not probs, 'problems': probs})
-        failures += probs
-        print(f"block-at-oracle/{label}: {'ok' if not probs else probs}", flush=True)
-    return rows, failures
+    report, failures = run_k1.whole(types.SimpleNamespace(
+        fexc=a.fexc, out=out_dir / 'k1-store', launch=oracle, cpus=[1, 2], build=a.build,
+        programs='probe-copy pic-two cr3-link local-write kill-out regions'.split())).values()
+    probs = list(failures)
+    for r in report:
+        for st in r.get('stats') or []:
+            k1 = (st or {}).get('k1', {})
+            if k1.get('block_at_oracle_checks', 0) < 1 or k1.get('block_at_oracle_mismatches', 0) != 0:
+                probs.append(f"{r['name']}: oracle={k1.get('block_at_oracle_checks')}/{k1.get('block_at_oracle_mismatches')}")
+    stop = _stop_mode(a, oracle, out_dir / 'stop-store', 'tail')
+    rows = [{'name': name, 'ok': not p, 'problems': p} for name, p in (('k1-store-oracle', probs), ('stop-store-oracle', stop))]
+    return rows, probs + stop
 
 
 def _active_peer_program(n, sig_done=SYNC_BASE):
@@ -163,7 +121,7 @@ def case_flush_store(a, host, runtime):
     """Comprehensive D14 reclamation, parked/held peers, rollover, STOP_TEST_FLUSH, store_test, DMA near-wrap, races, and forward-progress."""
     failures, rows = [], []
     out_dir = a.out / 'flush-store'
-    hooks_host, hooks_runtime = _hooks(a)
+    hooks_host, hooks_runtime = a.hooks_host, a.hooks_runtime
 
     def record(name, probs):
         rows.append({'name': name, 'ok': not probs, 'problems': probs})
@@ -286,7 +244,7 @@ w3: pause
     hlt_prog, _ = apic.build('s4a-hlt-epochs', 'x2', [hlt_bsp, *hlt_aps], [0x50])
     hlt_prog['bodies'] += [{'addr': hex(CHAIN_A), 'code': JUMPS.hex()}, {'addr': hex(CHAIN_B), 'code': JUMPS.hex()}]
     hlt_text = events.description(hlt_prog, [[], [], [], []])
-    hlt_ends = [s3.body_end(hlt_prog, apic.CODE(i)) for i in range(4)]
+    hlt_ends = [natemu_smp.body_end(hlt_prog, apic.CODE(i)) for i in range(4)]
     out, _err, probs = _run_checked(
         host, runtime, a.fexc, hlt_text, out_dir / 'hlt-epochs-n4', hlt_ends,
         extra=['--code-cache', str(2 << 20), '--compile-deadline-ms', '30000'],
@@ -361,7 +319,7 @@ irb4: pause
                + events.description(ir_prog, [[], []]))
     out, err, probs = _run_checked(
         host, runtime, a.fexc, ir_text, out_dir / 'init-repark',
-        [s3.body_end(ir_prog, apic.CODE(0)), None],
+        [natemu_smp.body_end(ir_prog, apic.CODE(0)), None],
         extra=['--code-cache', str(2 << 20), '--compile-deadline-ms', '30000',
                '--s3b-test', f'init-repark,{ir_sig:x},{ir_go:x}'],
         sets={'debug.store.code_limit': 524288}, timeout=240,
@@ -409,7 +367,7 @@ lh2: pause
                           {'addr': hex(t1), 'code': 'c3'}, {'addr': hex(t2), 'code': 'c3'}]
     out, err, probs = _run_checked(
         hooks_host, hooks_runtime, a.fexc, events.description(ap_prog, [[], [], []]), out_dir / 'active-peers',
-        [s3.body_end(ap_prog, apic.CODE(i)) for i in range(3)],
+        [natemu_smp.body_end(ap_prog, apic.CODE(i)) for i in range(3)],
         extra=['--code-cache', str(2 << 20), '--compile-deadline-ms', '30000',
                '--s3b-test', f'active-peers,{ap_sig1:x},{ap_sig2:x},{ap_go2:x},{ap_phase:x},{ap_done:x}'],
         sets={'debug.store.code_limit': 1048576}, timeout=240,
@@ -564,18 +522,8 @@ lh2: pause
             probs.append(f'bad rollover report: {s3b}')
     record('store-epoch-rollover', probs)
 
-    # 7. `STOP_TEST_FLUSH` handoff in store mode (`run_stop.py --modes flush`).
-    stf_out = out_dir / 'stop-test-flush'
-    stf_out.mkdir(parents=True, exist_ok=True)
-    stf_log = stf_out / 'run.log'
-    rc = _run_subtool(
-        [sys.executable, str(ROOT / 'tests/system/run_stop.py'), '--fexc', a.fexc, '--out', str(stf_out),
-         '--launch', str(a.launch), '--cpus', '2', '--programs', 'pic-pfault,pic-xm', '--modes', 'flush'],
-        stf_log,
-    )
-    probs = []
-    if rc != 0:
-        probs.append(f'run_stop flush exited {rc}: {stf_log.read_text()[-400:]}')
+    # 7. `STOP_TEST_FLUSH` handoff in store mode (run_stop.py's mode `flush`).
+    probs = _stop_mode(a, a.launch, out_dir / 'stop-test-flush', 'flush', 'pic-pfault,pic-xm')
     record('stop-test-flush', probs)
 
     # 8. `store_test` across last-region reclamation (`store_foreign == 0`).
@@ -758,7 +706,7 @@ sw2: pause
     sc_text = events.description(sc_prog, [[], []])
     out, _err, probs = _run_checked(
         hooks_host, hooks_runtime, a.fexc, sc_text, out_dir / 'store-contended-retry',
-        [s3.body_end(sc_prog, apic.CODE(i)) for i in range(2)],
+        [natemu_smp.body_end(sc_prog, apic.CODE(i)) for i in range(2)],
         extra=['--code-cache', str(2 << 20), '--compile-deadline-ms', '30000',
                '--s3b-test', f'store-contended-retry,{sc_sig0:x},{sc_go0:x},{sc_sig1:x},{sc_done1:x}'],
         sets={'debug.store.code_limit': 262144}, timeout=240,
@@ -816,7 +764,7 @@ fw2: mov rax, [{fb_ipi_sent:#x}]
     fb_text = f'region {fb_fn:#x} 0x1000\n' + events.description(fb_prog, [[], []])
     out, _err, probs = _run_checked(
         hooks_host, hooks_runtime, a.fexc, fb_text, out_dir / 'store-fallback-step',
-        [s3.body_end(fb_prog, apic.CODE(i)) for i in range(2)],
+        [natemu_smp.body_end(fb_prog, apic.CODE(i)) for i in range(2)],
         extra=['--compile-deadline-ms', '30000',
                '--s3b-test', f'store-fallback-step,{fb_sig0:x},{fb_go0:x},{fb_sig1:x},{fb_done1:x},{fb_ipi_req:x},{fb_ipi_ack:x},{fb_target:x},22222222'],
         sets={'debug.store.l2_limit': 1}, timeout=240,
@@ -856,7 +804,7 @@ le_h0: cmp qword [{le_done1:#x}], 1
     le_text = events.description(le_prog, [[], []])
     out, _err, probs = _run_checked(
         hooks_host, hooks_runtime, a.fexc, le_text, out_dir / 'store-lost-epoch',
-        [s3.body_end(le_prog, apic.CODE(i)) for i in range(2)],
+        [natemu_smp.body_end(le_prog, apic.CODE(i)) for i in range(2)],
         extra=['--compile-deadline-ms', '30000',
                '--s3b-test', f'store-lost-epoch,{le_sig0:x},{le_stop0:x},{le_sig1:x},{le_done1:x},{le_ctr:x}'],
         sets={'debug.pool.enabled': True, 'debug.store.l2_limit': 4,
@@ -888,7 +836,7 @@ def case_away_link_check(a, _host, _runtime):
     """Codex P1-3: vCPU 1 parked (away) with a populated L1 across a host flush window that reclaims the store and writes
     one of its page-table entries; vCPU 0 then reuses the reclaimed records; vCPU 1 wakes with a Hyper-V
     global flush pending, and its `tlb(true)` runs before its barrier catch-up. It must not follow the stale IDs, and vCPU 1 must see the new mapping."""
-    hooks_host, runtime = _hooks(a)
+    hooks_host, runtime = a.hooks_host, a.hooks_runtime
     out_dir = a.out / 'away-link-check'
     sig, go0, placed = SYNC_BASE + 0xd00, SYNC_BASE + 0xd08, SYNC_BASE + 0xd10
     pml4, pdpt, pd, pt = 0x500000, 0x501000, 0x502000, 0x503000
@@ -939,7 +887,7 @@ al_l1:
     text = mem + events.description(prog, [[], []])
     out, _err, probs = _run_checked(
         hooks_host, runtime, a.fexc, text, out_dir,
-        [s3.body_end(prog, apic.CODE(i)) for i in range(2)],
+        [natemu_smp.body_end(prog, apic.CODE(i)) for i in range(2)],
         extra=['--compile-deadline-ms', '30000',
                '--s3b-test', f'away-link-check,{sig:x},{go0:x},{placed:x},{pte_gpa:x},{page_b | 0x27:x}'],
         sets={}, timeout=240,
@@ -952,36 +900,3 @@ al_l1:
             probs.append(f'cpu1 r12/r14/r9 = {(hex(g1[12]), hex(g1[14]), g1[9])}')
     print(f"away-link-check: {'ok' if not probs else probs}", flush=True)
     return [{'name': 'away-link-check', 'ok': not probs, 'problems': probs}], [f'away-link-check: {p}' for p in probs]
-
-
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument('--fexc', required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--only', default='block-at-oracle,flush-store')
-    ap.add_argument('--host', type=pathlib.Path)
-    ap.add_argument('--runtime', type=pathlib.Path)
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    host, runtime = (a.host, a.runtime) if a.host and a.runtime else program_harness.release_build()
-    cases = {
-        'block-at-oracle': case_block_at_oracle,
-        'flush-store': case_flush_store,
-        'away-link-check': case_away_link_check,
-    }
-    results, failed = [], []
-    for name in [c.strip() for c in a.only.split(',') if c.strip()]:
-        if name not in cases:
-            raise SystemExit(f'unknown --only case: {name}')
-        rows, probs = cases[name](a, host, runtime)
-        results.append({'name': name, 'outcome': 'fail' if probs else 'match', 'rows': rows, 'diffs': probs})
-        if probs:
-            failed.append(name)
-    (a.out / 's4a.json').write_text(json.dumps({'results': results}, indent=2) + '\n')
-    return int(bool(failed))
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())

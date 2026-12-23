@@ -1,32 +1,38 @@
 #!/usr/bin/env python3
 """Deliberate mutations of PCID stage 1 (docs/restructure/pcid-design.md sections 3.1, 3.2 and 5): each breaks one
-architectural rule or invalidation in the resident's or the abi's sources, is built into its own target directory and run
-against the tests/system/run_pcid.py case and variant that must turn red, then reverted (restored in a `finally`, checked
-at the end).
+architectural rule or invalidation in a copy of the resident's or the abi's sources, is built by the framework
+(testkit.artifacts.patched_runtime; the checkout is not touched) and run against the case and variant of
+tests/system/run_pcid.py's driver that must turn red.
 
-    python3 tools/vmlock.py shared python3 tests/system/run_pcid_mutations.py --fexc FEXC --out DIR [--only NAME[,NAME]] [--list]
-        [--host HOST]      (a release host built from the unmutated sources, default target/release/natemu-host; mutations change
+    python3 tools/vmlock.py shared python3 tests/system/run_pcid_mutations.py --out DIR [--only NAME[,NAME]] [--list]
+        [--host HOST] [--fexc FEXC]      (built from the unmutated sources, default the framework's; mutations change
                             the resident only)
 
-The result of each is `red` (the case failed, as required), `GREEN` (it passed: the mutation survived, a defect of the
-tests), `build failed` or `pattern not found` (the sources changed: update the table). The baseline (every case and
+The result of each is `red` (the case's oracle failed, as required; for the mutations in STOPS, natemu's stop named there),
+`GREEN` (it passed: the mutation survived, a defect of the tests), `not the oracle` (only something else failed), `broken`
+(a run failed or timed out: nothing was shown), `build failed` or `pattern not found` (the
+sources changed: update the table). The baseline (every case and
 variant named below, unmutated) must be green first (`--only baseline`). Each case runs at 1 vCPU and the default block
-size (`--cpus 1 --blocks 0`). Exit status 1 when any mutation is not red.
+size, `pcid-smp` at 2. Exit status 1 when any mutation is not red.
 
 Not here: a no-flush load that keeps entries but switches to its PCID's own (stage 2's slots) has nothing to mutate in
 stage 1, which keeps none; the mutations of stage 1 that would keep them (`noflush-keeps`, `flush-ignored`) are the
 nearest, and pcid-flush must catch both."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import argparse, json, os, subprocess
+import argparse, json
+from testkit import artifacts, launch, program_harness
+from testkit.driver import Result
+from testkit.launchfile import LaunchFile
+from testkit.prepare import BuildFailure
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
+import pcid_program, run_pcid as P
+
 EXEC = 'crates/runtime/src/execution.rs'
 ABI = 'crates/abi/src/execution.rs'
 RULES = 'crates/abi/src/interp/system.rs'
 SHADOW = 'crates/abi/src/shadow.rs'
 CACHE = 'crates/runtime/src/cache.rs'
 WRITERS = 'crates/abi/src/writers.rs'
-SOURCES = (EXEC, ABI, RULES, SHADOW, CACHE, WRITERS)
 
 # name: ([(file, old, new)], (case, variant) that must go red)
 MUTATIONS = {
@@ -67,22 +73,29 @@ MUTATIONS = {
                                 '                0 if pcid == now => false,')], ('pcid-invpcid', 'base')),
     'invpcid-type1-ignored': ([(EXEC, '                1 | 3 => {', '                1 => false,\n                3 => {')], ('pcid-invpcid', 'base')),
     'invpcid-type3-ignored': ([(EXEC, '                1 | 3 => {', '                3 => false,\n                1 => {')], ('pcid-invpcid', 'base')),
-    # Stage 2: the slots (crates/abi/src/shadow.rs, the writable map)
+    # Stage 2: the slots (crates/abi/src/shadow.rs, the writable map). `switch` has two ways: each slot with its own roots
+    # (up to 10 vCPUs: what these cases run) and the saved and restored roots; a rule both keep is broken in both.
     'flush-keeps-slot': ([(SHADOW, '            if keep && k > 1 {', '            if k > 1 {'),
-                          (SHADOW, '                Some(s) if keep && self.record(s, SLOT_NSAVED) != u64::MAX => {',
-                           '                Some(s) if self.record(s, SLOT_NSAVED) != u64::MAX => {')], ('pcid-flush', 'base')),
+                          (SHADOW, 'Some(s) if keep && self.record(s, SLOT_NSAVED) != u64::MAX => {\n                    self.set(STATE_OFFSET, CURRENT, s as u64);',
+                           'Some(s) if self.record(s, SLOT_NSAVED) != u64::MAX => {\n                    self.set(STATE_OFFSET, CURRENT, s as u64);'),
+                          (SHADOW, 'Some(s) if keep && self.record(s, SLOT_NSAVED) != u64::MAX => {\n                    self.restore(s);',
+                           'Some(s) if self.record(s, SLOT_NSAVED) != u64::MAX => {\n                    self.restore(s);')], ('pcid-flush', 'base')),
     'switch-not-emptied': ([(SHADOW, '        self.set_record(slot, SLOT_GLOBALS, self.get(STATE_OFFSET, GLOBALS));\n        self.empty_current();\n        true',
                             '        self.set_record(slot, SLOT_GLOBALS, self.get(STATE_OFFSET, GLOBALS));\n        true')], ('pcid-flush', 'base')),
     'recycled-not-emptied': ([(SHADOW, '                    let evicted = free.is_none();\n                    self.drop_record(s);',
+                              '                    let evicted = free.is_none();'),
+                             (SHADOW, '                    let evicted = free.is_none();\n                    self.empty_slot_roots(s);\n                    self.drop_record(s);',
                               '                    let evicted = free.is_none();')], ('pcid-recycle', 'base')),
-    'kept-list-kept': ([(SHADOW, '        for i in 0..self.get(STATE_OFFSET, LISTED) as usize {\n            match self.leaf(self.get(STATE_OFFSET, LIST + i), false) {\n                Ok(Some((table, index))) => self.set(table, index, 0),\n                Ok(None) => {}\n                Err(_) => {\n                    self.reset(pcid);\n                    return Switch::Reset;',
-                          '        for i in 0..0 {\n            match self.leaf(self.get(STATE_OFFSET, LIST + i), false) {\n                Ok(Some((table, index))) => self.set(table, index, 0),\n                Ok(None) => {}\n                Err(_) => {\n                    self.reset(pcid);\n                    return Switch::Reset;')], ('pcid-nonglobal-kept', 'base')),
+    'kept-list-kept': ([(SHADOW, '        let listed = self.get(STATE_OFFSET, LISTED) as usize;\n', '        let listed = 0;\n')], ('pcid-nonglobal-kept', 'base')),
     'globals-ignored': ([(SHADOW, 'self.record(slot, SLOT_GLOBALS) & bit != 0 {', 'false {')], ('pcid-global', 'low')),
-    'globals-not-saved': ([(SHADOW, '        self.set_record(slot, SLOT_GLOBALS, self.get(STATE_OFFSET, GLOBALS));\n', '')], ('pcid-global', 'low')),
-    'compat-not-unlinked': ([(SHADOW, '        self.unlink_compat();\n        self.set(STATE_OFFSET, BOTTOM, 0);\n        self.set(STATE_OFFSET, GLOBALS, 0);',
-                              '        self.set(STATE_OFFSET, BOTTOM, 0);\n        self.set(STATE_OFFSET, GLOBALS, 0);')], ('pcid-compat', 'base')),
+    'globals-not-saved': ([(SHADOW, '        self.set_record(slot, SLOT_GLOBALS, self.get(STATE_OFFSET, GLOBALS));\n', ''),
+                           (SHADOW, '            self.set_record(current, SLOT_GLOBALS, self.get(STATE_OFFSET, GLOBALS));\n', '')], ('pcid-global', 'low')),
+    'compat-not-unlinked': ([(SHADOW, '            self.unlink_compat();\n        }\n        self.set(STATE_OFFSET, BOTTOM, 0);', '        }\n        self.set(STATE_OFFSET, BOTTOM, 0);'),
+                             (SHADOW, '        let compat_l1 = bank_root(slot, COMPAT_L1);\n        for index in 0..COMPAT_GIBS {\n            self.set(compat_l1, index, 0);\n        }\n', '')],
+                            ('pcid-compat', 'base')),
     'writer-elsewhere-ignored-smp': ([(CACHE, '        |slot| elsewhere |= 1 << slot,', '        |_| {},')], ('pcid-smp', 'shared', 2)),
-    'invpcid-other-ignored': ([(SHADOW, '            Some(slot) => {\n                self.drop_record(slot);\n                1 << slot\n            }',
+    'invpcid-other-ignored': ([(SHADOW, '            Some(slot) => {\n                if self.tlb.dedicated_roots() {\n                    self.empty_slot_roots(slot);\n                }\n'
+                                '                self.drop_record(slot);\n                1 << slot\n            }',
                                 '            Some(slot) => 1 << slot,')], ('pcid-invpcid', 'base')),
     'invpcid3-others-ignored': ([(SHADOW, '    pub fn drop_others(&mut self) -> u64 {\n        let current = self.current_slot();',
                                   '    pub fn drop_others(&mut self) -> u64 {\n        return 0;\n        let current = self.current_slot();')], ('pcid-invpcid', 'base')),
@@ -92,7 +105,7 @@ MUTATIONS = {
     # Stage 3: the code TLB per slot (crates/runtime/src/cache.rs)
     'ctlb-restore-ignores-tags': ([(CACHE, '    if (0..3).any(|i| unsafe { save.add(SAVE_TAGS + i).read() } != tags[i]) {', '    if false {')],
                                   ('pcid-kill', 'arena')),
-    'ctlb-global-unmarked': ([(CACHE, '        control().ctlb_globals |= 1 << ((rip >> 21) & 63);\n        crate::tables::mark_global(rip);\n', '')],
+    'ctlb-global-unmarked': ([(CACHE, '        let mask = 1u64 << ((rip >> 21) & 63);\n        control().ctlb_globals |= mask;\n        crate::tables::mark_globals(mask);\n', '')],
                              ('pcid-kill', 'global')),
     'ctlb-globals-not-saved': ([(CACHE, '        crate::tables::mark_globals(globals);\n', '')], ('pcid-kill', 'global-capacity')),
     'ctlb-restore-ignores-generation': ([(CACHE, '        if !live(entry) {', '        if false {')], ('pcid-kill', 'base')),
@@ -114,62 +127,59 @@ MUTATIONS = {
     'nxe-no-flush': ([(EXEC, '(s.cpu.efer ^ c.efer) & (EFER_NXE | EFER_LME | EFER_LMA) != 0', '(s.cpu.efer ^ c.efer) & (EFER_LME | EFER_LMA) != 0')],
                      ('pcid-controls', 'base')),
 }
+# Mutations whose case fails by natemu's own stop, not by the guest's oracle: the stop's name.
+STOPS = {'capacity-cross-no-progress': 'no_progress'}
 BASELINE = sorted({target for _, target in MUTATIONS.values()})
 
 
-def sh(cmd, **kw):
-    return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, **kw)
+def verdict(name, report):
+    """What `report`, a pcid_program.verdict per run, says of mutation `name` (the module's docstring)."""
+    if not report:
+        return 'broken: nothing ran'
+    problems = [p for e in report for p in e['problems']]
+    broken = [p for p in problems if p.startswith('driver exit')]
+    if broken:
+        return f'broken: {broken[0]}'
+    if any(e['oracle'] for e in report) or name in STOPS and any(STOPS[name] in p for p in problems):
+        return 'red'
+    return f'not the oracle: {problems[0]}' if problems else 'GREEN'
 
 
 def run_case(a, out, runtime, case, variant, cpus=1):
-    r = sh([sys.executable, 'tests/system/run_pcid.py', '--fexc', str(a.fexc), '--out', str(out), '--case', case, '--variant', variant,
-            '--cpus', str(cpus), '--blocks', '0', '--host', str(a.host), '--runtime', str(runtime)])
-    return r
+    """run_pcid.py's runs of one case and variant on `runtime`, each judged as its driver judges it."""
+    report = []
+    for r in P.BUILD[case](cpus, variant, False):
+        g = pcid_program.group_of(case, cpus, 0, r)
+        run, work = g.runs[0], out / g.name.replace('/', '-')
+        work.mkdir(parents=True, exist_ok=True)
+        (work / 'program.txt').write_text(run.program)
+        p = program_harness.execute(program_harness.command(a.host, runtime, a.fexc, work / 'program.txt', work, None, launch.sets(run.sets),
+                                                            run.options), run.deadline)
+        result = Result(LaunchFile({}), p.returncode, p.report, p.stdout, p.stderr, p.elapsed, work)
+        report.append({'name': g.name, **pcid_program.verdict(*g.data, result, False, False)})
+    return report
 
 
 def run_one(name, a):
+    edits, target = MUTATIONS[name] if name != 'baseline' else ([], None)
+    try: runtime = artifacts.patched_runtime(edits)
+    except BuildFailure as e: return e.reason if e.name == 'patch' else 'build failed: ' + e.reason[-400:]
     if name == 'baseline':
-        target = ROOT / 'target' / 'mut-pcid'
-        r = sh(['cargo', '+1.97.0', 'build', '--offline', '--locked', '--release', '-p', 'natemu-runtime', '--target', 'aarch64-unknown-none'],
-               env=dict(os.environ, CARGO_TARGET_DIR=str(target)))
-        if r.returncode != 0:
-            return 'build failed: ' + r.stderr[-400:]
-        logs, bad = [], []
-        for case, variant, *cpus in BASELINE:
-            r = run_case(a, a.out / 'baseline' / f'{case}-{variant}', target / 'aarch64-unknown-none/release/natemu-runtime', case, variant, *cpus)
-            logs.append(r.stdout[-4000:] + r.stderr[-1000:])
-            if r.returncode != 0:
-                bad.append(f'{case} {variant}')
-        (a.out / 'baseline.log').write_text('\n'.join(logs))
-        return 'green' if not bad else f'RED (the baseline fails: {bad})'
-    edits, (case, variant, *cpus) = MUTATIONS[name]
-    saved = {}
-    try:
-        for path, old, new in edits:
-            text = saved.get(path) or (ROOT / path).read_text()
-            saved.setdefault(path, text)
-            current = (ROOT / path).read_text()
-            if current.count(old) != 1:
-                return 'pattern not found or not unique (the source changed: update this table): ' + path
-            (ROOT / path).write_text(current.replace(old, new, 1))
-        target = ROOT / 'target' / 'mut-pcid'
-        r = sh(['cargo', '+1.97.0', 'build', '--offline', '--locked', '--release', '-p', 'natemu-runtime', '--target', 'aarch64-unknown-none'],
-               env=dict(os.environ, CARGO_TARGET_DIR=str(target)))
-        if r.returncode != 0:
-            return 'build failed: ' + r.stderr[-400:]
-        r = run_case(a, a.out / name, target / 'aarch64-unknown-none/release/natemu-runtime', case, variant, *cpus)
-        (a.out / f'{name}.log').write_text(r.stdout[-8000:] + r.stderr[-2000:])
-        return 'red' if r.returncode != 0 else 'GREEN'
-    finally:
-        for path, text in saved.items():
-            (ROOT / path).write_text(text)
+        report = [e for case, variant, *cpus in BASELINE for e in run_case(a, a.out / name, runtime, case, variant, *cpus)]
+    else:
+        case, variant, *cpus = target
+        report = run_case(a, a.out / name, runtime, case, variant, *cpus)
+    (a.out / f'{name}.json').write_text(json.dumps(report, indent=1))
+    if name != 'baseline': return verdict(name, report)
+    bad = [e['name'] for e in report if e['problems']]
+    return f'RED (the baseline fails: {bad})' if bad or not report else 'green'
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path)
+    ap.add_argument('--fexc', type=pathlib.Path, help="default: the framework's build")
     ap.add_argument('--out', type=pathlib.Path)
-    ap.add_argument('--host', type=pathlib.Path, default=ROOT / 'target/release/natemu-host')
+    ap.add_argument('--host', type=pathlib.Path, help="default: the framework's build of the unmutated sources")
     ap.add_argument('--only', type=lambda s: s.split(','))
     ap.add_argument('--list', action='store_true')
     a = ap.parse_args()
@@ -177,19 +187,15 @@ def main():
         for n, (edits, target) in MUTATIONS.items():
             print(f'{n}: {target}')
         return 0
-    if not (a.fexc and a.out):
-        ap.error('--fexc and --out are required')
+    if not a.out: ap.error('--out is required')
+    a.out = a.out.resolve()
     a.out.mkdir(parents=True, exist_ok=True)
-    before = {p: (ROOT / p).read_text() for p in SOURCES}
+    a.host, a.fexc = a.host or artifacts.natemu().host, a.fexc or artifacts.fexc()
     results = {}
     for name in a.only or ['baseline', *MUTATIONS]:
         results[name] = run_one(name, a)
         print(f'{name}: {results[name]}', flush=True)
     (a.out / 'mutations.json').write_text(json.dumps(results, indent=1))
-    changed = [p for p in SOURCES if (ROOT / p).read_text() != before[p]]
-    if changed:
-        print(f'sources not restored: {changed}')
-        return 1
     return 0 if all(v in ('red', 'green') for v in results.values()) else 1
 
 

@@ -1,20 +1,15 @@
 #!/usr/bin/env python3
 """Independent bounded COR-02/03/05/06 CPU/RAM probes (public tests unchanged).
 
-Run only with caller-held VM lock. Expected state comes from explicit Intel
+Driven by instruction_gaps.py. Expected state comes from explicit Intel
 profile rules, not the runtime decoder. ENTER prior stores follow the selected
 AMD-observed profile; Intel ordinary-WB partial-store survival is not yet proved.
 Near 66 branches follow Intel SDM Vol1 6.4.7, not QEMU's different 16-bit behavior.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import testkit.results as tkr  # noqa: E402
-from testkit import launch, program_harness  # noqa: E402
-import argparse
+from testkit import launch  # noqa: E402
 import copy
-import hashlib
-import json
 import pathlib
-import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -461,55 +456,3 @@ def judge(c,cpl,before,got):
         if found is None or bytes.fromhex(found['data'])!=bytes(raw):errors.append(f'memory effects at {base:#x}')
     if not got.get('frame_intact'):errors.append('frame sentinel changed')
     return errors
-
-
-def execute(a,text,out,block):
-    out.mkdir(parents=True,exist_ok=False);(out/'program.txt').write_text(text)
-    cmd=program_harness.command(a.host,a.runtime,a.fexc,out/'program.txt',out,a.launch,launch.sets({'debug.run.watchdog': 5}),
-                                ['--code-shape','--guest-state-alias',hex(ALIAS)]+([str(block)] if block else []))
-    (out/'command.json').write_text(json.dumps(cmd)+'\n')
-    try:
-        p=subprocess.run(cmd,capture_output=True,text=True,timeout=30)
-        (out/'stdout').write_text(p.stdout);(out/'stderr').write_text(p.stderr)
-        return json.loads(p.stdout) if p.returncode==0 else None,p.returncode
-    except subprocess.TimeoutExpired as e:
-        for name,value in [('stdout',e.stdout),('stderr',e.stderr)]:
-            (out/name).write_text(value.decode(errors='replace') if isinstance(value,bytes) else value or '')
-        (out/'status.json').write_text(json.dumps({'status':'timeout','limit_seconds':30})+'\n')
-        return None,'timeout'
-
-
-def main():
-    ap=argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--host',type=pathlib.Path,default=ROOT/'target/release/natemu-host')
-    ap.add_argument('--runtime',type=pathlib.Path,default=ROOT/'target/aarch64-unknown-none/release/natemu-runtime')
-    ap.add_argument('--fexc',type=pathlib.Path,required=True);ap.add_argument('--out',type=pathlib.Path,required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--only',default='');ap.add_argument('--max-block',type=int,help='omit to run both default and1')
-    a=ap.parse_args();a.out.mkdir(parents=True,exist_ok=True)
-    (a.out/'inputs.json').write_text(json.dumps({str(p.resolve()):hashlib.sha256(p.read_bytes()).hexdigest() for p in [a.host,a.runtime,a.fexc,pathlib.Path(__file__)]},indent=2)+'\n')
-    rows=[]
-    selected=[c for c in cases() if a.only in c['name']]
-    assert len({c['name'] for c in selected})==len(selected)
-    blocks=[a.max_block] if a.max_block is not None else [None,1]
-    plan=[f'{c["name"]}-cpl{p}-block{b}' for c in selected for p in c.get('cpls',(0,3)) for b in blocks]
-    (a.out/'plan.json').write_text(json.dumps(plan,indent=2)+'\n')
-    baselines={}      # (prefix-only description, block) -> its run: cases sharing a prefix state (395 of 980 distinct) run it once
-    for c in selected:
-        for cpl in c.get('cpls',(0,3)):
-            for block in blocks:
-                name=f'{c["name"]}-cpl{cpl}-block{block}'
-                prefix_text=description(c,cpl,True)
-                if (prefix_text,block) not in baselines: baselines[prefix_text,block]=(*execute(a,prefix_text,a.out/name/'prefix',block),name)
-                before,r0,baseline_from=baselines[prefix_text,block]      # baseline_from: the case whose prefix/ directory holds this run
-                got,rc=execute(a,description(c,cpl),a.out/name/'probe',block)
-                errors=[f'prefix/probe error {r0}/{rc}'] if not before or before['stop']!='reached' or not got else judge(c,cpl,before,got)
-                rows.append(dict(name=name,errors=errors,oracle_basis=c.get('oracle_basis','documented instruction contract'),baseline_from=baseline_from));print(name,'FAIL' if errors else 'PASS',errors,flush=True)
-                (a.out/'rows.json').write_text(json.dumps(rows,indent=2)+'\n');tkr.from_rows(rows).write(a.out/'results.json')
-    print(f'{len(rows)} executions, {sum(bool(r["errors"]) for r in rows)} failed',flush=True)
-    return int(not rows or any(r['errors'] for r in rows))
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())

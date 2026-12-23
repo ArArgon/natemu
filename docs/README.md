@@ -35,13 +35,14 @@ Every page, one line each. Keep each section sorted; add a page as one line.
 - [dev/retrospectives/track03-architecture-drift.md](dev/retrospectives/track03-architecture-drift.md): learning record: architecture framing drift.
 - [dev/retrospectives/track03-decision-displacement.md](dev/retrospectives/track03-decision-displacement.md): learning record: decision displacement.
 - [dev/retrospectives/track03-handoff-checkpoint-pc.md](dev/retrospectives/track03-handoff-checkpoint-pc.md): learning record: handoff checkpoint PC.
-- [dev/testing.md](dev/testing.md): how to run the tests.
+- [dev/testing.md](dev/testing.md): how to run and write the tests.
 - [dev/u-baselines.md](dev/u-baselines.md): stored benchmark baselines and noise to reuse.
 - [dev/workflow.md](dev/workflow.md): how plans, reviews and findings are done.
 
 ## Work in flight
 Pages not yet confirmed or retired; treat as unreviewed.
 - [work/address-space-switching.md](work/address-space-switching.md): CR3 switching, HVF and ASID experiments on M4 and M2 Max, Linux and Windows findings, and open design choices.
+- [work/batched-programs.md](work/batched-programs.md): proposal to run many small test programs in one natemu-host process.
 - [work/code-cache-lifecycle.md](work/code-cache-lifecycle.md): draft code store requirements for retention, safe reclamation and performance under pressure.
 - [work/flush-policy-plan.md](work/flush-policy-plan.md): parked flush-policy design (uncertain).
 - [work/frame-keyed-plan.md](work/frame-keyed-plan.md): frame-keyed user code design, not built (uncertain).
@@ -50,7 +51,7 @@ Pages not yet confirmed or retired; treat as unreviewed.
 - [work/questions.md](work/questions.md): open questions.
 - [work/root-retention-plan.md](work/root-retention-plan.md): parked CR3 root retention plan (no Speedometer gain).
 - [work/shadow-fault-cost.md](work/shadow-fault-cost.md): December 1 shadow fault cost experiment and leads.
-- [work/test-migration-findings.md](work/test-migration-findings.md): open bugs from the test migration.
+- [work/test-migration-findings.md](work/test-migration-findings.md): open bugs, flaky causes and later improvements from the test migrations.
 - [Windows performance investigation](work/windows-performance.md) covers desktop pacing, CR3 refills, application startup and CPU workloads on the M2 Max.
 
 ## Roadmap

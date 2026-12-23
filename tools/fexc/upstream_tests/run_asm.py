@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Run FEX's own 64-bit ASM suite (unittests/ASM/**/*.asm) through natemu's program driver (slice 2, S2f).
 
-usage: run_asm.py --fexc FEXC --out DIR [--src .../unittests/ASM] [--only SUBSTR] [--limit N] [--jobs N] [--keep]
-       run_asm.py --fexc FEXC --out DIR --selftest
-       run_asm.py --fexc FEXC --out DIR --compile32 --host NATEMU_HOST --src .../unittests/32Bit_ASM   (offline; see REFUSED32)
+Driven by tests/system/fex_asm.py (the suite, and the judge's selftest) and tests/static/fex_asm32.py (FEX's 32-bit suite,
+offline; see REFUSED32).
 
 Conventions, copied from FEX (CMakeLists.txt in unittests/ASM, Scripts/json_asm_config_parse.py,
 Source/Tools/TestHarnessRunner, CommonTools/HarnessHelpers.h) and checked against them:
@@ -47,8 +46,7 @@ sys.path.insert(0, str(ROOT / 'tools'))
 sys.path.insert(0, str(ROOT / 'tests' / 'lib')); import testenv  # noqa: E402,F401 (tests/README.md: the test scripts)
 from testkit import program_harness  # noqa: E402
 import testkit.results as tkr  # noqa: E402
-import run_slice1_vm as vm1  # noqa: E402
-sys.path.insert(0, str(ROOT / 'tools' / 'fexc')); import check_sites, verify_precision  # noqa: E402,E401
+sys.path.insert(0, str(ROOT / 'tools' / 'fexc')); import native_code  # noqa: E402,E401
 
 CODE = 0x10000
 PAGE = 4096
@@ -306,7 +304,7 @@ def mnemonic(binary, address):
     return ' '.join(words[:2] if words and words[0] in PREFIXES else words[:1]) or '?'
 
 
-def one(host, runtime, fexc, src, out, path, known, disabled, keep, max_block=None):
+def one(start, src, out, path, known, disabled, keep):
     name = str(path.relative_to(src))
     work = out / 'work' / name.replace('/', '__')
     work.mkdir(parents=True, exist_ok=True)
@@ -331,8 +329,7 @@ def one(host, runtime, fexc, src, out, path, known, disabled, keep, max_block=No
         # (I8: the upper half from the report's `ymmh`).
         vector = sorted(k for k in want if k not in GPR and k != 'RIP' and not (re.fullmatch(r'XMM\d+', k) and int(k[3:]) < 16)
                         and not re.fullmatch(r'MM[0-7]', k))
-        (work / 'program.txt').write_text(description(h, binary))
-        run = subprocess.run([host, runtime, 'run-program', fexc, work / 'program.txt', work] + ([str(max_block)] if max_block else []) + vm1.CODE_SHAPE, capture_output=True, text=True, timeout=120)
+        run = start(name, description(h, binary))       # (the driver's: fex_asm.py)
         if run.returncode:
             err = run.stderr.strip()[-300:]
             if 'guest RAM exhausted' in err: return {**rec, 'outcome': 'unsupported', 'reason': 'region beyond configured guest RAM'}
@@ -511,48 +508,32 @@ def compile32(fexc, src, out, path, objects):
             length = len(dis[0].split()[1]) // 2 if dis else 1
         todo.append(stop + length)
     # M2 checkpoint C: no native word of any block may leave a new upper half in the register of EAX..EDI
-    # (verify_precision.upper_half_writes). One disassembly per test: its blocks back to back, scanned one by one.
+    # (native_code.upper_half_writes). One disassembly per test: its blocks back to back, scanned one by one.
     if units:
-        dis = check_sites.disassemble(b''.join(u[1] for u in units), sum(len(u[1]) for u in units), work)
+        dis = native_code.disassemble(b''.join(u[1] for u in units), sum(len(u[1]) for u in units), work)
         base = 0
         for at, code, begin in units:
-            wide = verify_precision.upper_half_writes(verify_precision.rebased(dis, base + begin, base + len(code), base))
+            wide = native_code.upper_half_writes(native_code.rebased(dis, base + begin, base + len(code), base))
             if wide: return fail(wide[0][2], f"block at {CODE + at:#x} ({binary[at:at + 15].hex()}): " + '; '.join(f'{o:#x}: {t}' for o, t, _ in wide[:4]))
             base += len(code)
     shutil.rmtree(work, ignore_errors=True)
     return {**rec, 'cuts': dict(rec['cuts']), 'outcome': 'pass'}
 
 
-def main32(a):
-    objects = a.out / 'objects'
-    shutil.rmtree(objects, ignore_errors=True); objects.mkdir(parents=True)
-    tests = sorted(p for p in a.src.rglob('*.asm') if 'Includes' not in p.parts and header(p.read_text()).get('MODE', '').upper() == '32BIT')
-    if a.only: tests = [t for t in tests if a.only in str(t.relative_to(a.src))]
-    if not tests: sys.exit(f'no 32-bit ASM tests found under {a.src}')
-    with cf.ThreadPoolExecutor(a.jobs) as ex:
-        results = list(ex.map(lambda p: compile32(a.fexc, a.src, a.out, p, objects), tests))
-    # Admission, offline: every object of every test, with the code-shape check.
-    adm = subprocess.run([a.host, 'unused', 'admit-corpus', objects], capture_output=True, text=True)
+def tests32(src):
+    return sorted(p for p in src.rglob('*.asm') if 'Includes' not in p.parts and header(p.read_text()).get('MODE', '').upper() == '32BIT')
+
+
+def admit(host, objects, results):
+    """Admission, offline: every object in `objects`, with the code-shape check; a refused one fails its test in `results`."""
+    adm = program_harness.start([host, 'unused', 'admit-corpus', objects])
     refused = collections.defaultdict(list)
     for line in adm.stderr.splitlines():
         if '.obj: ' in line: refused[line.rsplit('-', 1)[0]].append(line)
     for r in results:
         bad = refused.get(r['test'].replace('/', '__'))
         if bad and r['outcome'] == 'pass': r.update(outcome='fail', reason='admission refused a block', detail='; '.join(bad[:3]))
-    (a.out / 'results.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in results))
-    tkr.from_entries([
-        {'name': r['test'], 'outcome': 'match' if r['outcome'] == 'pass' else 'fail',
-         'diffs': [f"{r.get('reason')} {r.get('detail', '')}"] if r['outcome'] != 'pass' else []} for r in results]).write(a.out / 'results.json')
-    cuts = collections.Counter()
-    for r in results: cuts.update(r['cuts'])
-    bad = [r for r in results if r['outcome'] != 'pass']
-    print(f"{len(results)} 32-bit tests compiled offline: {len(results) - len(bad)} pass, {len(bad)} fail; "
-          f"{sum(r['blocks'] for r in results)} blocks, {sum(r['insns'] for r in results)} instructions translated")
-    print('admission:', adm.stdout.strip() or adm.stderr.strip()[-300:])
-    for why, n in cuts.most_common(): print(f'  cut {n:5}  {why}')
-    for r in bad: print('FAIL', r['test'], r.get('reason'), r.get('detail', ''))
-    if not a.keep: shutil.rmtree(objects, ignore_errors=True)
-    sys.exit(1 if bad or adm.returncode else 0)
+    return adm
 
 
 def category(reason):
@@ -596,59 +577,26 @@ SELFTEST = {   # synthetic tests: (source, expected outcome, reason prefix)
 }
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--src', type=pathlib.Path, default=ROOT / 'third_party/FEX/unittests/ASM')
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--only')
-    ap.add_argument('--limit', type=int)
-    ap.add_argument('--jobs', type=int, default=6)
-    ap.add_argument('--max-block', type=int, help='block size limit in guest instructions (upstream jit_1 = 1, jit_500 = 500)')
-    ap.add_argument('--no-build', action='store_true', help='use the binaries already in target/')
-    ap.add_argument('--keep', action='store_true', help='keep per-test work dirs')
-    ap.add_argument('--selftest', action='store_true')
-    ap.add_argument('--compile32', action='store_true', help="FEX's 32-bit suite (--src .../unittests/32Bit_ASM), compiled and admitted offline; needs --host")
-    ap.add_argument('--host', type=pathlib.Path, help='natemu-host (its admit-corpus), for --compile32')
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    if a.compile32: return main32(a)
-    if a.selftest:
-        a.src = pathlib.Path(tempfile.mkdtemp(dir=a.out))
-        (a.src / 'Includes').mkdir()
-        for n, (t, _, _) in SELFTEST.items(): (a.src / n).write_text(t)
-    if a.no_build: host, runtime = ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime'
-    else: host, runtime = program_harness.release_build()
-    known, disabled = lists(a.src)
-    tests = sorted(p for p in a.src.rglob('*.asm') if 'Includes' not in p.parts)
-    if a.only: tests = [t for t in tests if a.only in str(t.relative_to(a.src))]
-    if a.limit: tests = tests[:a.limit]
-    if not tests: ap.error(f'no ASM tests found under {a.src} for the requested selection')
-    with cf.ThreadPoolExecutor(a.jobs) as ex:
-        results = list(ex.map(lambda p: one(host, runtime, a.fexc, a.src, a.out, p, known, disabled, a.keep, a.max_block), tests))
-    (a.out / 'results.jsonl').write_text(''.join(json.dumps(r) + '\n' for r in results))
-    # Per-test results for the test framework (outcome names: match, fail, unsupported, excluded); the exit rule is unchanged.
-    # A precision deviation is the documented x87 reduced-precision deviation (I6): excluded by name, with its reason.
-    outcome = {'pass': 'match', 'fail': 'fail', 'unsupported': 'unsupported', 'precision deviation': 'excluded'}
-    tkr.from_entries([
-        {'name': r['test'], 'outcome': outcome[r['outcome']],
-         'diffs': [' '.join(x for x in (r.get('reason'), r.get('detail')) if x)] if r['outcome'] != 'pass' else []}
-        for r in results]).write(a.out / 'results.json')
-    if a.selftest:
-        bad = [(r['test'], r['outcome'], r.get('reason'), SELFTEST[r['test']][1:]) for r in results
-               if (r['outcome'], (r.get('reason') or '')[:len(SELFTEST[r['test']][2])]) != SELFTEST[r['test']][1:]]
-        print('selftest', 'FAILED' if bad else 'ok', bad or [(r['test'], r['outcome'], r.get('reason')) for r in results])
-        sys.exit(1 if bad else 0)
-    c = collections.Counter(r['outcome'] for r in results)
-    print(f'{len(results)} tests: ' + ', '.join(f'{k} {v}' for k, v in sorted(c.items())))
-    by = collections.Counter((r['outcome'], category(r['reason']) if r['outcome'] == 'unsupported' else r.get('reason', '')) for r in results if r['outcome'] != 'pass')
-    for (o, why), n in by.most_common(): print(f'  {o:12} {n:5}  {why}')
-    for flag in ('known_failure', 'disabled'):
-        sel = [r for r in results if r[flag]]
-        print(f'{flag}: ' + ', '.join(f"{r['test']}={r['outcome']}" for r in sel))
-    for r in results:
-        if r['outcome'] == 'fail': print('FAIL', r['test'], r.get('reason'), r.get('detail', ''))
-    sys.exit(1 if c['fail'] else 0)
+def judge_selftest(results, out):
+    """Each synthetic test against the outcome SELFTEST expects of it (most of them must fail); a test that did not run
+    fails too. Writes results.json by that verdict and returns the exit status."""
+    got = {r['test']: r for r in results}
+    rows = []
+    for name, (_, want, reason) in SELFTEST.items():
+        r = got.get(name, {'outcome': 'did not run'})
+        diffs = [] if (r['outcome'], (r.get('reason') or '')[:len(reason)]) == (want, reason) else \
+            [f"got {r['outcome']} {r.get('reason') or ''}, expected {want} {reason}"]
+        rows.append({'name': name, 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
+    tkr.from_entries(rows).write(out / 'results.json')
+    bad = [(r['name'], r['diffs'][0]) for r in rows if r['diffs']]
+    print('selftest', 'FAILED' if bad else 'ok', bad or f'{len(rows)} synthetic tests')
+    return 1 if bad else 0
 
 
-if __name__ == '__main__': main()
+def tests64(src):
+    return sorted(p for p in src.rglob('*.asm') if 'Includes' not in p.parts)
+
+
+# Per-test results for the test framework (outcome names: match, fail, unsupported, excluded).
+# A precision deviation is the documented x87 reduced-precision deviation (I6): excluded by name, with its reason.
+OUTCOME = {'pass': 'match', 'fail': 'fail', 'unsupported': 'unsupported', 'precision deviation': 'excluded'}

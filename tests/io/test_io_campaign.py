@@ -1,4 +1,4 @@
-"""run_io_campaign's argument assembly (no VM)."""
+"""run_io_campaign's arguments of each step (no VM)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import unittest
 from pathlib import Path
@@ -12,33 +12,25 @@ def plan(case, out='/o'):
     return c.plan(case, ROOT, Path('/o/launch.toml'), Path('/b/release/natemu'), Path(out))
 
 
-def has(argv, *seq):
-    return any(argv[i:i + len(seq)] == list(seq) for i in range(len(argv)))
-
-
 class IoCampaign(unittest.TestCase):
     def test_serial_loaded_uses_factor_3_and_cpu_load(self):
         prepare, run, _, _ = plan('serial-loaded')
-        self.assertTrue(has(prepare, '--factor', '3', '--cpu-load', '--stress', '/root/io-safety-stress-20261108-01/bin/stress-ng'))
-        self.assertIn('--stress-provenance', prepare)
-        self.assertTrue(has(run, '--mode', 'unpaced'))
+        self.assertEqual((prepare.factor, prepare.cpu_load, prepare.stress), (3, True, ROOT / c.STRESS / 'bin/stress-ng'))
+        self.assertIsNotNone(prepare.stress_provenance)
+        self.assertEqual(run.mode, 'unpaced')
 
     def test_serial_unpaced_and_paced_run_factor_1_without_load(self):
         for case, mode in (('serial-unpaced', 'unpaced'), ('serial-paced', 'paced')):
             prepare, run, src, clone = plan(case)
-            self.assertNotIn('--cpu-load', prepare); self.assertNotIn('--factor', prepare); self.assertIsNone(clone)
-            self.assertTrue(has(prepare, '--matrix-inputs', '/root/io-matrix-inputs-20261118-01'))
-            self.assertTrue(has(run, '--mode', mode))
+            self.assertEqual((prepare.factor, prepare.cpu_load, prepare.stress, clone), (1, False, None, None))
+            self.assertEqual((prepare.matrix_inputs, run.mode), (ROOT / c.MATRIX, mode))
 
     def test_soak_prepares_on_a_writable_clone_inside_out(self):
         prepare, run, src, clone = plan('soak', '/o')
-        self.assertEqual((src, clone), (ROOT / c.MATRIX, Path('/o/matrix-clone')))
-        self.assertTrue(has(prepare, '--matrix-inputs', '/o/matrix-clone'))
-        self.assertIn('--stress-provenance', prepare)
-        self.assertTrue(has(run, '--backend', 'natemu', '--executable', '/b/release/natemu'))
-        self.assertTrue(has(run, '--build-manifest', '/o/build-manifest.json'))
-        self.assertTrue(has(run, '--launch', '/o/launch.toml'))
-        for removed in ('--runtime', '--fexc'): self.assertNotIn(removed, run)
+        self.assertEqual((src, clone, prepare.matrix_inputs), (ROOT / c.MATRIX, Path('/o/matrix-clone'), clone))
+        self.assertIsNotNone(prepare.stress_provenance)
+        self.assertEqual((run.backend, run.executable, run.build_manifest, run.launch),
+                         ('natemu', Path('/b/release/natemu'), Path('/o/build-manifest.json'), Path('/o/launch.toml')))
 
 
 if __name__ == '__main__': unittest.main()

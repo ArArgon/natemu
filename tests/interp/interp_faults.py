@@ -145,7 +145,7 @@ def _case(N, name, mode, asm, *, regs=None, segs=None, mem=(), stops=None, ctl=N
         c['state'][k] = G.h(v)
     if readonly:
         c['state']['cr0'] = G.h(num(c['state']['cr0']) | 0x10000)
-    common = [(num(b['addr']), bytes.fromhex(b['data'])) for b in G.corpus()['common']]
+    common = [(a, d) for _, a, d in G.common_blocks()]
     return c, [*common, *mem], (absent, readonly)
 
 

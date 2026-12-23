@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """X3 checks: the local APIC, its timer and IPIs (boot-features plan, X3; programs in tools/bench/smp/apic.py).
 
-    tests/system/run_x3.py --fexc FEXC --out DIR [--only qemu,ipi,timers,stress,cases] [--stress-iterations N]
+    tools/natemu-test run tests/system -k x3          (a case's `params.only` names its mode)
 
 - `qemu` (the name kept from when pinned QEMU ran these programs too; natemu only now): natemu at block sizes default
   and 1: register write/read-backs (xAPIC MMIO and x2APIC), priority/TPR/EOI order with nested interrupts and self IPIs
@@ -27,19 +27,25 @@
   relocation (to a device page: works; onto RAM: typed stop), INIT/start-up selecting no CPU (no effect) and INIT to self
   (the reset state, at the interpreter's entry), SMI (a typed stop), illegal vectors
   and the ESR, a software-disabled APIC, unimplemented xAPIC registers.
-
-Writes DIR/x3.json; exit status 1 on any failure."""
+"""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-from testkit import program_harness  # noqa: E402
 from testkit import launch  # noqa: E402
-import argparse, json, os, pathlib, sys, types
+import json, pathlib, sys
 from fractions import Fraction
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
 import testkit.results as tkr  # noqa: E402
-import ref, smp, apic, events, run_slice1_vm as vm  # noqa: E402
-from run_slice3_vm import driver, per_vcpu_checks, body_end  # noqa: E402
+import ref, smp, apic, events  # noqa: E402
+from testkit.program_harness import driver  # noqa: E402
+from vcpu_checks import per_vcpu_checks  # noqa: E402
+from natemu_smp import body_end  # noqa: E402
+import types  # noqa: E402
+from dataclasses import dataclass  # noqa: E402
+from testkit import driver as drivers  # noqa: E402
+import asmcache  # noqa: E402
+from vcpu_run import natemu_memory
+asmcache.install(ref)      # clang runs once per distinct text (tests/lib/asmcache.py)
 
 R = Fraction(125, 3)              # TSC ticks per crystal tick (CPUID.15H: 1 GHz / 24 MHz)
 LATE_TSC = 2_000_000              # 2 ms: the bound on a timer interrupt's lateness (doorbell + stop + HLT wake)
@@ -56,28 +62,6 @@ def run_natemu(a, prog, work, limit, timeout=300):
             problems.append(f"cpu{v} stopped {c['stop']} {c['reason']} at {c['rip']} (end {end:#x})")
         problems += [f'cpu{v} ' + d for d in per_vcpu_checks(c)]
     return out, problems
-
-
-class Memory:
-    """A run's captured regions, read by address."""
-    def __init__(self, regions):
-        self.regions = regions
-
-    def read(self, at, size=8):
-        for base, data in self.regions.items():
-            if base <= at and at + size <= base + len(data):
-                return int.from_bytes(data[at - base:at - base + size], 'little')
-        raise KeyError(hex(at))
-
-    def bytes(self, at, size):
-        for base, data in self.regions.items():
-            if base <= at and at + size <= base + len(data):
-                return data[at - base:at - base + size]
-        raise KeyError(hex(at))
-
-
-def natemu_memory(out):
-    return Memory({smp.num(m['addr']): bytes.fromhex(m['data']) for m in out['cpus'][0]['memory']})
 
 
 def logs(prog, mem):
@@ -154,10 +138,15 @@ def model_problems(prog, mem, labels=None):
     return out
 
 
-def cmd_qemu(a, report):
-    failures = []
+def qemu_programs():
     programs = [apic.regs_program('x'), apic.regs_program('x2'), apic.prio_program('x'), apic.prio_program('x2'), apic.prio_program('x2', indirect=True), apic.cr8_program(),
                 apic.faults_program()] + [apic.ipi_program(n) for n in (2, 3, 4)]
+    return programs
+
+
+def cmd_qemu(a, report):
+    failures = []
+    programs = qemu_programs()
     for prog, labels in programs:
         label = prog['name']
         entry = {'name': label, 'runs': []}
@@ -309,15 +298,6 @@ def _parse_kv_json(err, prefix):
     return None
 
 
-def _hooks(a):
-    if not hasattr(a, 'hooks_host'):
-        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-        from run_k1 import hooks_build
-        ns = types.SimpleNamespace(hooks_host=None, hooks_runtime=None)
-        a.hooks_host, a.hooks_runtime = hooks_build(ns)
-    return a.hooks_host, a.hooks_runtime
-
-
 def cmd_flush_peers(a, report):
     """Hold actual HLT, completed MMIO and posted FEX exits across two private capacity fills, plus active-peer
     participation, host_flush_window, and INIT re-park while away."""
@@ -435,7 +415,7 @@ finished:"""
             print(name, 'ok' if not problems else problems, 'capacity flushes', capacity, flush=True)
 
     # Active-peer participation witness across 2 leader capacity fills (3 vCPUs, io-test-hooks).
-    hooks_host, hooks_runtime = _hooks(a)
+    hooks_host, hooks_runtime = a.hooks_host, a.hooks_runtime
     sig1, sig2, go2, phase, done = 0x3d0100, 0x3d0108, 0x3d0110, 0x3d0118, 0x3d0120
     t1, t2 = 0x190000, 0x191000
     c_leader = f"""    mov eax, {chain:#x}
@@ -835,28 +815,50 @@ def cmd_cases(a, report):
     return failures
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--only', type=lambda s: s.split(','), default=['qemu', 'ipi', 'timers', 'stress', 'halt', 'cases'])
-    ap.add_argument('--stress-iterations', type=int, default=2000)
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    a.host, a.runtime = program_harness.release_build()
-    report, failures = {}, []
-    for mode, fn in (('qemu', cmd_qemu), ('ipi', cmd_ipi), ('timers', cmd_timers), ('stress', cmd_stress), ('halt', cmd_halt), ('shared-flush-private', cmd_flush_peers), ('cases', cmd_cases), ('cost', cmd_cost)):
-        if mode in a.only:
-            report[mode] = []
-            failures += fn(a, report[mode])
-    (a.out / 'x3.json').write_text(json.dumps({'report': report, 'failures': failures}, indent=1, default=str) + '\n')
-    tkr.from_failures([c for m, v in report.items() if m != 'cost' for c in tkr.program_cases(m, v)], failures).write(a.out / 'results.json')
-    for f in failures: print('FAIL', f)
-    print({k: f'{sum(1 for r in v if not (r.get("problems") or any(x["problems"] for x in r.get("runs", []))))}/{len(v)} ok' for k, v in report.items()})
-    sys.exit(1 if failures else 0)
+# ---- the framework's driver (docs/dev/testing.md, "A test driver") ------------------------------------------------------
+MODES = {'qemu': cmd_qemu, 'ipi': cmd_ipi, 'timers': cmd_timers, 'stress': cmd_stress, 'halt': cmd_halt,
+         'shared-flush-private': cmd_flush_peers, 'cases': cmd_cases, 'cost': cmd_cost}
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+def check_names(mode, stress_iterations):
+    """The checks of one mode: the names its `cmd_*` reports, through the same results mapping (`cost` reports no result:
+    one check, its failures)."""
+    if mode == 'cost': return ('cost',)
+    blocks = (None, 1)
+    if mode == 'shared-flush-private':
+        report = [{'name': f'shared-flush-private@{n}-{limit}'} for n in (2, 4) for limit in ('default', 'one')]
+        report += [{'name': n} for n in ('active-peers', 'host-flush-window', 'init-repark')]
+    else:
+        if mode == 'qemu': names = [prog['name'] for prog, _ in qemu_programs()]
+        elif mode == 'ipi': names = [apic.ipi_x_program(n)[0]['name'] for n in (2, 4)]
+        elif mode == 'timers': names = [apic.timer_program(name, m)[0]['name'] for name in apic.TIMERS for m in ('x2', 'x')]
+        elif mode == 'stress': names = [apic.stress_program(n, m, stress_iterations)[0]['name'] for n, m in ((4, 'x2'), (4, 'x'), (2, 'x2'))]
+        elif mode == 'halt':
+            names = [apic.pingpong_program(n)[0]['name'] for n in (2, 4)] + ['selfwake-timer', 'selfwake-illegal-timer-via-error', 'selfwake-none']
+        else: names = [c[0] for c in cases()]
+        if mode == 'qemu': report = [{'name': n, 'runs': [{'max_block': limit} for limit in blocks]} for n in names]
+        else: report = [{'name': n, 'max_block': limit} for n in names for limit in blocks]
+    return tuple(r['name'] for r in tkr.from_failures(tkr.program_cases(mode, report), []).rows)
+
+
+class X3(drivers.Driver):
+    @dataclass
+    class Params:
+        only: str = 'qemu,ipi,timers,stress,halt,cases'     # the modes, each one group
+        stress_iterations: int = 2000
+
+    def groups(self, ctx, case):
+        for mode in MODES:
+            if mode in case.params.only.split(','): yield drivers.Group(mode, checks=check_names(mode, case.params.stress_iterations))
+
+    def run(self, ctx, case, group):
+        a = types.SimpleNamespace(out=ctx.out, fexc=ctx.need('fexc'), launch=ctx.launch_file, stress_iterations=case.params.stress_iterations)
+        a.host, a.runtime = drivers.build('natemu')
+        if group.name == 'shared-flush-private': a.hooks_host, a.hooks_runtime = drivers.build('hooks')
+        report = []
+        failures = MODES[group.name](a, report)
+        if group.name == 'cost':
+            ctx.check(drivers.Check('cost', 'fail' if failures else 'match', failures))
+            return
+        for r in tkr.from_failures(tkr.program_cases(group.name, report), failures).rows:
+            ctx.check(drivers.Check(r['name'], r['outcome'], r['diffs']))

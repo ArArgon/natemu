@@ -6,7 +6,7 @@
 Each RUN is a framework run folder (`.natemu/runs/<id>`, or its path on another Mac's disk copied whole). It reads only
 what the framework wrote there: `run.json` (the selection and checkout), `result.json` (the run's exit) and each case's
 folder `bench/<machine id>/<case>/` (`result.json` of the desktop case, `bench.jsonl` of a guest benchmark). Every case
-present in both runs is compared, or only those --case names:
+present in both runs is compared, or only those --case names (its files are in its one group's folder, or in the case's own in older runs):
 
 - `desktop-kde-browser-profile` (and its other `run_desktop.py` cases): boot 1's seconds, the cold rows
   (`session:shell`, `session:idle-ready`, the browsers' first and second starts), Speedometer, each bucket's vCPU-seconds
@@ -59,7 +59,8 @@ def cases_of(run: Path) -> dict:
         for c in sorted(m.iterdir()):
             if c.is_dir():
                 if c.name in out: raise Refused(f'{run}: case {c.name} on two machines ({out[c.name][0]}, {m.name})')
-                out[c.name] = (m.name, c)
+                own = [d for d in (c, *sorted(c.iterdir())) if (d / 'result.json').exists() or (d / 'bench.jsonl').exists()]
+                out[c.name] = (m.name, own[0] if own else c)
     return out
 
 

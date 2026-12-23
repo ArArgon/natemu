@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Deliberate mutations of the shadow fault-around fill (docs/restructure/fault-around-plan.md section 7's M1-M16 and review 9.1's
-B1, B2): each is applied to the resident's or the abi's sources, built into its own target directory and run against the K1 fill
-programs that must turn red (tests/system/run_k1.py `fa_fill_setup`), then reverted (restored in a `finally`, checked clean at the end).
+B1, B2): each is applied to a copy of the resident's or the abi's sources, built by the framework (testkit.artifacts.patched_runtime; the
+checkout is not touched) and run against the K1 fill programs that must turn red (tests/system/run_k1.py `fa_fill_setup`).
 
-    python3 tools/vmlock.py shared python3 tests/system/run_fault_around_mutations.py --fexc FEXC --out DIR [--only NAME[,NAME]] [--list]
-        [--host HOST]      (a release host built from the unmutated sources, default target/release/natemu-host; mutations change the resident only)
+    python3 tools/vmlock.py shared python3 tests/system/run_fault_around_mutations.py --out DIR [--only NAME[,NAME]] [--list]
+        [--host HOST] [--fexc FEXC]      (built from the unmutated sources, default the framework's; mutations change the resident only)
 
-The result of each is `red` (the programs failed, as required), `GREEN` (they passed: the mutation survived, a defect of the tests),
-`build failed` or `pattern not found` (the sources changed: update the table). The baseline (the same programs unmutated) must be green
+The result of each is `red` (a named program's check failed, as required), `GREEN` (they passed: the mutation survived, a defect of the
+tests), `broken` (the driver failed or timed out, or there is no report of them: nothing was shown), `build failed` or `pattern not found` (the sources changed: update the table). The baseline (the same programs unmutated) must be green
 first (`--only baseline`). Exit status 1 when any mutation is not red.
 
 Not here, with where they are caught: M10 (a valid slot replaced, nothing published) is `Space::fill`'s, caught by its abi unit test
@@ -16,14 +16,16 @@ both that refusal and the resident's check before it); M12 (`Translation`'s pare
 `translation_hands_over_the_leaf_table_and_the_parents_bits`; M4 (a device page mapped as RAM) has no form here: the target IPA comes
 from guest RAM's own range, which refuses any other page (`fa-fill-mmio` checks the device's answer); M16 is chunk 0's study build."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import argparse, json, os, pathlib, subprocess, sys
+import argparse, json, pathlib, sys, types
+from testkit import artifacts
+from testkit.prepare import BuildFailure
+import run_k1  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 FILL = 'crates/runtime/src/execution/fault_around.rs'
 RULE = 'crates/abi/src/fault_around.rs'
 TABLES = 'crates/runtime/src/tables.rs'
 SHADOW = 'crates/abi/src/shadow.rs'
-SOURCES = (FILL, RULE, TABLES, SHADOW)
 
 # name: ([(file, old, new)], programs that must go red)
 MUTATIONS = {
@@ -53,42 +55,30 @@ MUTATIONS = {
 }
 
 
-def sh(cmd, **kw):
-    return subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, **kw)
+def verdict(programs, doc):
+    """What run_k1.whole's result says of the mutation that `programs` must catch (the module's docstring)."""
+    if not any(r['name'].startswith(f'k1-{programs}') for r in doc['report']):
+        return f'broken: no report of {programs}: {doc["failures"][:1]}'
+    broken = [f for f in doc['failures'] if 'driver exit' in f]
+    if broken:
+        return f'broken: {broken[0]}'
+    return 'red' if any(f.removeprefix('k1-').startswith(programs) for f in doc['failures']) else 'GREEN'
 
 
 def run_one(name, a):
     edits, programs = MUTATIONS[name] if name != 'baseline' else ([], 'fa-fill')
-    saved = {}
-    try:
-        for path, old, new in edits:
-            text = (ROOT / path).read_text()
-            saved.setdefault(path, text)
-            if text.count(old) != 1:
-                return 'pattern not found or not unique (the source changed: update this table): ' + path
-            (ROOT / path).write_text(text.replace(old, new, 1))
-        target = ROOT / 'target' / 'mut-fa'
-        r = sh(['cargo', 'build', '--offline', '--locked', '--release', '-p', 'natemu-runtime', '--target', 'aarch64-unknown-none'],
-               env=dict(os.environ, CARGO_TARGET_DIR=str(target)))
-        if r.returncode != 0:
-            return 'build failed: ' + r.stderr[-400:]
-        out = a.out / name
-        r = sh([sys.executable, 'tests/system/run_k1.py', '--fexc', str(a.fexc), '--out', str(out), '--cpus', '1', '--programs', programs,
-                '--host', str(a.host), '--runtime', str(target / 'aarch64-unknown-none/release/natemu-runtime')])
-        (a.out / f'{name}.log').write_text(r.stdout[-8000:] + r.stderr[-2000:])
-        if name == 'baseline':
-            return 'green' if r.returncode == 0 else 'RED (the baseline fails)'
-        return 'red' if r.returncode != 0 else 'GREEN'
-    finally:
-        for path, text in saved.items():
-            (ROOT / path).write_text(text)
+    try: runtime = artifacts.patched_runtime(edits)
+    except BuildFailure as e: return e.reason if e.name == 'patch' else 'build failed: ' + e.reason[-400:]
+    doc = run_k1.whole(types.SimpleNamespace(fexc=a.fexc, out=a.out / name, launch=None, cpus=[1], programs=[programs], build=lambda _: (a.host, runtime)))
+    if name == 'baseline': return 'RED (the baseline fails)' if doc['failures'] else 'green'
+    return verdict(programs, doc)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path)
+    ap.add_argument('--fexc', type=pathlib.Path, help="default: the framework's build")
     ap.add_argument('--out', type=pathlib.Path)
-    ap.add_argument('--host', type=pathlib.Path, default=ROOT / 'target/release/natemu-host')
+    ap.add_argument('--host', type=pathlib.Path, help="default: the framework's build of the unmutated sources")
     ap.add_argument('--only', type=lambda s: s.split(','))
     ap.add_argument('--list', action='store_true')
     a = ap.parse_args()
@@ -96,18 +86,15 @@ def main():
         for n, (edits, programs) in MUTATIONS.items():
             print(f'{n}: {programs}')
         return 0
-    if not (a.fexc and a.out):
-        ap.error('--fexc and --out are required')
+    if not a.out: ap.error('--out is required')
+    a.out = a.out.resolve()
     a.out.mkdir(parents=True, exist_ok=True)
+    a.host, a.fexc = a.host or artifacts.natemu().host, a.fexc or artifacts.fexc()
     results = {}
     for name in a.only or ['baseline', *MUTATIONS]:
         results[name] = run_one(name, a)
         print(f'{name}: {results[name]}', flush=True)
     (a.out / 'mutations.json').write_text(json.dumps(results, indent=1))
-    dirty = sh(['git', 'status', '--porcelain', '--', *SOURCES]).stdout
-    if dirty.strip():
-        print('sources not restored:\n' + dirty)
-        return 1
     return 0 if all(v in ('red', 'green') for v in results.values()) else 1
 
 

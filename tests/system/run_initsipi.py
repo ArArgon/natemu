@@ -3,7 +3,7 @@
 case one scenario of tools/models/initsipi_model.py run in the program driver and judged by tests/system/initsipi_expected.py
 against the model's architectural reference (`outcomes`).
 
-    tests/system/run_initsipi.py --fexc FEXC --out DIR [--only NAME,..] [--max-block N] [--regime entry|interpreter]
+The test driver is tests/system/initsipi.py: one check per scenario, in the regime `entry` or `interpreter`.
 
 Each scenario becomes one description (identity space, `nxe 0`, every vCPU at CPL 0 with IF as the scenario's): one
 body at 110000H assembled with nasm (with tests/boot/exit_ap.inc): the exit test's AP stub (its image, copied by the
@@ -27,20 +27,14 @@ that stopped at the interpreter's entry is observed as done with the start its s
 (the SIPI's CS VV00H, base VV000H, IP 0, or the BSP's reset state), each such state also checked field by field (CR0
 CD/NW as before | ET, EFER 0, EDX the signature, RFLAGS 2). `--regime interpreter` (the interpreter runs the stub):
 a start counts when its CPU arrived on the counter (the stub's per-APIC-ID arrival byte), and scenarios that need
-firmware at the reset vector (`bsp-init`) are left out.
-
-Writes DIR/initsipi.json and DIR/results.json (one case per scenario); exit status 1 on any failure."""
+firmware at the reset vector (`bsp-init`) are left out."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-from testkit import program_harness  # noqa: E402
-from testkit import launch  # noqa: E402
-import argparse, json, os, pathlib, re, subprocess, sys
+import pathlib, re, subprocess, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools/bench/smp'), str(ROOT / 'tests/smp')]
-import testkit.results as tkr  # noqa: E402
-import run_slice1_vm as vm  # noqa: E402
+from testkit import program_harness  # noqa: E402
 import initsipi_expected as expect  # noqa: E402
 from models import initsipi_model as m  # noqa: E402
-from run_slice3_vm import driver  # noqa: E402
 
 BOOT = ROOT / 'tests' / 'boot'
 BODY = 0x110000
@@ -246,49 +240,20 @@ def observe(name, out, vec, syms, regime):
     return (stop if stop else ('end', tuple(per))), problems
 
 
-def run(a, name):
-    if a.regime == 'interpreter' and name in FIRMWARE:
-        return None, []
-    work = a.out / name
-    text, vec, syms = description(name, a.regime, work)
-    extra = (['--entry-ends'] if a.regime == 'entry' else []) + ([a.max_block] if a.max_block else [])
+def options(regime, max_block):
+    """run-program's options and the settings of a scenario's run."""
+    extra = (['--entry-ends'] if regime == 'entry' else []) + ([max_block] if max_block else [])
     # The entry regime observes each start state at the interpreter's entry: debug.translation.interpreter = false keeps the
     # stop there, as before the interpreter ran, so the stop shows the state the start made.
-    sets = launch.sets({'debug.translation.interpreter': False}) if a.regime == 'entry' else ()
-    rc, out, err = driver(a.host, a.runtime, a.fexc, text, work, extra, timeout=300, sets=sets, launch=a.launch)
+    sets = {'debug.translation.interpreter': False} if regime == 'entry' else {}
+    return (*program_harness.CODE_SHAPE, *extra), sets
+
+
+def judge(name, regime, vec, syms, rc, out, err):
+    """What is wrong with a scenario's run, which ended with status `rc`, the report `out` and `err` on stderr."""
     if rc:
-        return None, [f'{name}: driver exit {rc}: {err.strip()[-600:]}']
+        return [f'{name}: driver exit {rc}: {err.strip()[-600:]}']
     if 'cpus' not in out:
         out = {'cpus': [out]}
-    (work / 'out.json').write_text(json.dumps(out, indent=1) + '\n')
-    observed, problems = observe(name, out, vec, syms, a.regime)
-    return observed, [f'{name}: {p}' for p in problems] + expect.judge(name, observed, a.regime)
-
-
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--only', type=lambda s: s.split(','), default=list(SCENARIOS))
-    ap.add_argument('--max-block', type=int, default=0)
-    ap.add_argument('--regime', choices=('entry', 'interpreter'), default='entry')
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    a.host, a.runtime = program_harness.release_build()
-    report, failures = [], []
-    for name in a.only:
-        observed, problems = run(a, name)
-        report.append({'name': name, 'observed': repr(observed), 'problems': problems})
-        failures += problems
-        print(name, 'skipped' if observed is None and not problems else 'ok' if not problems else problems[:3], flush=True)
-    (a.out / 'initsipi.json').write_text(json.dumps({'regime': a.regime, 'max_block': a.max_block, 'report': report,
-                                                      'failures': failures}, indent=1) + '\n')
-    tkr.from_failures([(r['name'], f"{r['name']}: ") for r in report], failures).write(a.out / 'results.json')
-    for f in failures: print('FAIL', f)
-    sys.exit(1 if failures else 0)
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+    observed, problems = observe(name, out, vec, syms, regime)
+    return [f'{name}: {p}' for p in problems] + expect.judge(name, observed, regime)

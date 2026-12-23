@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
 """RCPPS/RCPSS/RSQRTPS/RSQRTSS and their VEX forms on the inputs whose result the Intel SDM fixes, with the expected
 bits written here (no reference machine). One natemu `run-program` per instruction form (each also with one register as
-source and destination, `FORM-same`); each input is a case in
-OUT/results.json.
-
-    run_approx_special.py --launch L --host H --runtime R --fexc F --out OUT
+source and destination, `FORM-same`); each input is a check.
 
 The SDM (RCPPS, RSQRTPS): a 0.0 source gives infinity of its sign; a denormal source is treated as 0.0; RSQRT of a
 negative value (not -0.0) gives the floating-point indefinite (0xffc00000); an SNaN source gives the quieted NaN, a
@@ -12,23 +9,27 @@ QNaN source itself; RCP flushes tiny results to 0.0 of the source's sign. A sour
 2^125 never gives a tiny RCP result, one from 1.00000000000110000000001b * 2^126 always does (the SDM prints the two
 directions reversed; this is the arithmetic reading). Other results are approximations: |relative error| <= 1.5 *
 2^-12, checked as such. The approximation instructions set no MXCSR flags and ignore its rounding control.
+In fast mode without FEAT_AFP one result differs, as documented (tests/lib/fp_deviations.py, `nan-results`): RSQRT of a
+negative value gives the positive NaN 0x7fc00000; that value and no other passes there.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 from testkit import program_harness  # noqa: E402
-import testkit.results as tkr  # noqa: E402
-import argparse
 import json
 import pathlib
-import subprocess
 import sys
 from fractions import Fraction as Fr
+from testkit.driver import Check, Driver, Group, Run
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import ref  # noqa: E402
-import run_slice1_vm as v1  # noqa: E402
+import fp_deviations as dev  # noqa: E402
+import program_judge  # noqa: E402
 
 INF, NINF, INDEFINITE = 0x7f800000, 0xff800000, 0xffc00000
+# The one documented difference here (fp_deviations `nan-results`, fast mode without AFP): RSQRT's default NaN has the
+# other sign. Propagated NaNs are x86's.
+POSITIVE_NAN = 0x7fc00000
 BOUND = Fr(3, 2) / 2 ** 12
 NO_TINY_BELOW = Fr(int('1' + '11111111110100000000000', 2), 2 ** 23) * 2 ** 125
 TINY_FROM = Fr(int('100000000000110000000001', 2), 2 ** 23) * 2 ** 126
@@ -71,10 +72,6 @@ def within(kind: str, x: int, v: int) -> bool:
     return ((1 - BOUND) <= q <= (1 + BOUND)) if kind == 'rcp' else ((1 - BOUND) ** 2 <= q <= (1 + BOUND) ** 2)
 
 
-def is_nan(b: int) -> bool:
-    return b >> 23 & 0xff == 0xff and b & 0x7fffff != 0
-
-
 def check(kind: str, x: int, want, got: int) -> str | None:
     if isinstance(want, int):
         return None if got == want else f'{got:#010x}, the SDM gives {want:#010x}'
@@ -84,6 +81,17 @@ def check(kind: str, x: int, want, got: int) -> str | None:
 
 IN, OUT, SCALAR_DEST = 0x200000, 0x200400, 0x200800
 FILL = 0x5a5a5a5a      # the upper lanes a scalar form keeps
+
+
+def judge(kind: str, x: int, want, got: int, report: dict) -> tuple[str, str | None]:
+    """('ok' | 'deviated' | 'fail', problem or None) for the result `got` of source `x` in the run `report`."""
+    why = check(kind, x, want, got)
+    if want != INDEFINITE:
+        return ('fail' if why else 'ok'), why
+    out, note = dev.verdict('nan-results', report, got, INDEFINITE, POSITIVE_NAN)
+    if out == 'ok': return out, None
+    if out == 'deviated': return out, f'{why} (documented deviation nan-results: fast mode, no AFP)'
+    return out, f'{why}; {note}' if note else why
 
 
 def program(name: str, table) -> tuple[dict, list]:
@@ -125,38 +133,6 @@ def program(name: str, table) -> tuple[dict, list]:
     return p, lanes
 
 
-def run(args, form, kind, table, work: pathlib.Path) -> list[dict]:
-    p, lanes = program(form, table)
-    work.mkdir(parents=True, exist_ok=True)
-    (work / 'program.txt').write_text(v1.description(p))
-    r = subprocess.run(program_harness.command(args.host, args.runtime, args.fexc, work / 'program.txt', work, args.launch, extra=v1.CODE_SHAPE),
-                       capture_output=True, text=True)
-    want = dict(table)
-    if r.returncode != 0:
-        return [{'name': f'{form}/{x:#010x}', 'ok': False, 'problems': [f'natemu-host exit {r.returncode}: {r.stderr[-300:]}']}
-                for x, _ in table]
-    vm = json.loads(r.stdout)
-    if vm.get('stop') != 'reached':
-        return [{'name': f'{form}/{x:#010x}', 'ok': False, 'problems': [f"stopped {vm.get('stop')} {vm.get('reason')}"]}
-                for x, _ in table]
-    out = next(bytes.fromhex(m['data']) for m in vm['memory'] if ref.num(m['addr']) == OUT)
-    fast_without_afp = vm.get('fp') == 'fast' and vm.get('afp') is False
-    res = []
-    for i, g in enumerate(lanes):
-        words = [int.from_bytes(out[16 * i + 4 * j:16 * i + 4 * j + 4], 'little') for j in range(4)]
-        for j, x in enumerate(g):
-            why = check(kind, x, want[x], words[j])
-            r = {'name': f'{form}/{x:#010x}', 'ok': why is None, 'problems': [why] if why else []}
-            if why and fast_without_afp and isinstance(want[x], int) and is_nan(want[x]) and is_nan(words[j]):
-                # documented: fast mode without AFP gives NaNs Arm's sign and choice (afp-fallback-plan.md, nan-results)
-                r.update(outcome='deviated', problems=[why + ' (documented deviation nan-results: fast mode, no AFP)'])
-            res.append(r)
-        if form.removesuffix('-same').endswith('ss') and words[1:] != [FILL] * 3:
-            res.append({'name': f'{form}/{g[0]:#010x}/upper', 'ok': False,
-                        'problems': [f'upper lanes {[hex(w) for w in words[1:]]}, the destination kept {FILL:#x}']})
-    return res
-
-
 FORMS = [('rcpps', 'rcp', RCP), ('vrcpps', 'rcp', RCP), ('rcpss', 'rcp', RCP), ('vrcpss', 'rcp', RCP),
          ('rsqrtps', 'rsqrt', RSQRT), ('vrsqrtps', 'rsqrt', RSQRT), ('rsqrtss', 'rsqrt', RSQRT), ('vrsqrtss', 'rsqrt', RSQRT)]
 FORMS += [(f + '-same', k, t) for f, k, t in FORMS]
@@ -166,25 +142,56 @@ def self_check() -> None:
     assert check('rcp', 0x3f800000, 'approx', 0x3f800000) is None and check('rcp', 0x3f800000, 'approx', 0x3f801000)
     assert check('rcp', 0x7e800000, 'approx-or-zero', 0) is None and check('rcp', 0x00000001, INF, 0x7f000000)
     assert check('rsqrt', 0x40800000, 'approx', 0x3f000000) is None
+    m2, m4 = {'afp': False, 'fp': 'fast'}, {'afp': True, 'fp': 'fast'}
+    minus_one = 0xbf800000
+    assert judge('rsqrt', minus_one, INDEFINITE, POSITIVE_NAN, m2)[0] == 'deviated'
+    assert all(judge('rsqrt', minus_one, INDEFINITE, got, m2)[0] == 'fail' for got in (0x7fc12345, INDEFINITE, 0x7fa00000))
+    assert judge('rsqrt', minus_one, INDEFINITE, INDEFINITE, m4)[0] == 'ok' and judge('rsqrt', minus_one, INDEFINITE, POSITIVE_NAN, m4)[0] == 'fail'
+    assert judge('rcp', 0x7fa00000, 0x7fe00000, 0x7fa00000, m2)[0] == 'fail'     # an SNaN left unquieted
+    assert judge('rcp', 0xffc12345, 0xffc12345, 0x7fc12345, m2)[0] == 'fail'     # a propagated NaN's sign lost
     assert TINY_FROM > NO_TINY_BELOW and NO_TINY_BELOW < 2 ** 126 < TINY_FROM
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for n in ('host', 'runtime', 'fexc', 'out', 'launch'): ap.add_argument('--' + n, type=pathlib.Path)
-    ap.add_argument('--self-check', action='store_true')
-    a = ap.parse_args()
-    self_check()
-    if a.self_check: print('self-check passed'); return 0
-    a.out.mkdir(parents=True, exist_ok=True)
-    results = [r for form, kind, table in FORMS for r in run(a, form, kind, table, a.out / form)]
-    tkr.from_rows(results).write(a.out / 'results.json')
-    bad = [r for r in results if not r['ok'] and r.get('outcome') != 'deviated']
-    for r in bad: print(f"FAIL {r['name']}: {'; '.join(r['problems'])}")
-    print(f'{len(results) - len(bad)} of {len(results)} as the SDM requires')
-    return 1 if bad else 0
+def checks_of(form, table, lanes) -> list[str]:
+    names = [f'{form}/{x:#010x}' for x, _ in table]
+    return names + ([f'{form}/{g[0]:#010x}/upper' for g in lanes] if form.removesuffix('-same').endswith('ss') else [])
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+def rows(r, form, kind, table, lanes) -> list[dict]:
+    """The rows of the form's one run `r`: one per source, and one for a scalar form's upper lanes; of a run that did
+    not get to its end, a failed one per check."""
+    want, names = dict(table), checks_of(form, table, lanes)
+    if r.status != 0:
+        return [{'name': n, 'ok': False, 'problems': [f'natemu-host exit {r.status}: {r.stderr[-300:]}']} for n in names]
+    vm = json.loads(r.stdout)
+    if vm.get('stop') != 'reached':
+        return [{'name': n, 'ok': False, 'problems': [f"stopped {vm.get('stop')} {vm.get('reason')}"]} for n in names]
+    out = next(bytes.fromhex(m['data']) for m in vm['memory'] if ref.num(m['addr']) == OUT)
+    res = []
+    for i, g in enumerate(lanes):
+        words = [int.from_bytes(out[16 * i + 4 * j:16 * i + 4 * j + 4], 'little') for j in range(4)]
+        for j, x in enumerate(g):
+            outcome, why = judge(kind, x, want[x], words[j], vm)
+            r = {'name': f'{form}/{x:#010x}', 'ok': outcome == 'ok', 'problems': [why] if why else []}
+            if outcome == 'deviated': r['outcome'] = 'deviated'
+            res.append(r)
+        if form.removesuffix('-same').endswith('ss'):
+            kept = words[1:] == [FILL] * 3
+            res.append({'name': f'{form}/{g[0]:#010x}/upper', 'ok': kept,
+                        'problems': [] if kept else [f'upper lanes {[hex(w) for w in words[1:]]}, the destination kept {FILL:#x}']})
+    return res
+
+
+class ApproxSpecial(Driver):
+    """One group per instruction form: a check per source (`FORM/BITS`) and, for a scalar form, one per source for the
+    upper lanes it keeps (`FORM/BITS/upper`)."""
+
+    def groups(self, ctx, case):
+        self_check()
+        for form, kind, table in FORMS:
+            p, lanes = program(form, table)
+            yield Group(form, tuple(checks_of(form, table, lanes)), (Run(form, program_judge.description(p), tuple(program_harness.CODE_SHAPE)),), (kind, table, lanes))
+
+    def judge(self, ctx, case, group, results):
+        for r in rows(results[group.name], group.name, *group.data):
+            yield Check(r['name'], r.get('outcome') or ('match' if r['ok'] else 'fail'), r['problems'])

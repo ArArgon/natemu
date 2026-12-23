@@ -15,6 +15,7 @@ class CaseResult:
     sub: list = dataclasses.field(default_factory=list)      # [SubResult]: per-test results of a units suite
     output: bytes | None = None     # the normalized output (deterministic suites), for reuse
     own: bool = False               # failed for a reason of its own, not only through its sub-results (known_bugs)
+    record: dict = dataclasses.field(default_factory=dict)      # more fields of its line in checks.jsonl (attempts, ...)
 
 
 @dataclasses.dataclass
@@ -24,6 +25,8 @@ class SubResult:
     longrepr: str = ''
     duration: float = 0.0
     category: str | None = None     # a testkit category (expected-fail, missing, ...: testkit/report.py); longrepr its note
+    own: bool = False               # an error, not a failed check: no known bug excuses it
+    record: dict = dataclasses.field(default_factory=dict)      # more fields of its line in checks.jsonl (attempts, ...)
 
 
 @dataclasses.dataclass(frozen=True)

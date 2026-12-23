@@ -14,7 +14,7 @@ import pathlib, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
 import expect, programs as P  # noqa: E402
-import run_k1 as K  # noqa: E402
+import k1_programs as K  # noqa: E402
 
 SS0 = 0x10                     # the stub's CPL-0 data selector (stub_smp.asm: GDT entry 0x10, loaded into SS)
 PF_FETCH, PF_WRITE = 0x11, 0x3  # #PF error codes: a present page's instruction fetch (P, I/D); a present page's write (P, W/R)

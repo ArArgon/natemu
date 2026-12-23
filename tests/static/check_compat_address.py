@@ -4,8 +4,8 @@ import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().par
 import tempfile
 
 sys.path.insert(0, str(testenv.ROOT / 'tools' / 'fexc'))
-import check_sites
-import verify_precision
+import access_sites, fexc_compile, native_code
+from testkit.driver import Check, Driver, Group  # noqa: E402
 
 
 # Guest bytes, followed by each access in instruction order: its kind and its native instruction. 32-bit code runs under
@@ -101,7 +101,7 @@ UNCHECKED = {
 
 
 # No native word of 32-bit code may leave a new nonzero upper half in the register of EAX..EDI
-# (verify_precision.upper_half_writes; the 4 GiB roots make one harmless to addressing, this keeps them from arising).
+# (native_code.upper_half_writes; the 4 GiB roots make one harmless to addressing, this keeps them from arising).
 # Single instructions whose FEX lowering computes in 64 bits somewhere or writes part of a register: guest text and bytes
 # (nasm, `bits 32`). tests/static `fexc-asm32` runs the same scan over FEX's 32-bit test corpus.
 NARROW = {
@@ -160,18 +160,18 @@ def check_narrow(compiler):
     listing = lambda words: {4 + 4 * k: w for k, w in enumerate(words)}
     fixed = [w.replace('orr x21, x22, x21', 'orr w21, w22, w21') for w in OLD_SHLD]
     errors = []
-    if [o for o, *_ in verify_precision.upper_half_writes(listing(OLD_SHLD))] != [0x4c] or verify_precision.upper_half_writes(listing(fixed)):
+    if [o for o, *_ in native_code.upper_half_writes(listing(OLD_SHLD))] != [0x4c] or native_code.upper_half_writes(listing(fixed)):
         errors.append('the scan for 64-bit writes of 32-bit guest registers does not tell the old SHLD sequence from the fixed one')
     with tempfile.TemporaryDirectory() as tmp:
         for name, code in NARROW.items():
             for size in ([], ['--max-insts', '1']):
-                d = verify_precision.compile_(compiler, code, '0x401000', [*HOST, *size])
+                d = fexc_compile.compile_(compiler, code, '0x401000', [*HOST, *size])
                 if d['status'] != 'ok' or d['guest']['instructions_translated'] != 1:
                     errors.append(f'{name}: failed to translate the instruction')
                     continue
                 layout = d['code']['layout']
-                dis = check_sites.disassemble(bytes.fromhex(d['code']['hex']), layout['code_region_end'], pathlib.Path(tmp))
-                wide = verify_precision.upper_half_writes(verify_precision.rebased(dis, layout['code_region_begin'], layout['code_region_end'], 0))
+                dis = native_code.disassemble(bytes.fromhex(d['code']['hex']), layout['code_region_end'], pathlib.Path(tmp))
+                wide = native_code.upper_half_writes(native_code.rebased(dis, layout['code_region_begin'], layout['code_region_end'], 0))
                 errors += [f'{name}{" (alone)" if size else ""}: {why}: {text} at {o:#x}' for o, text, why in wide]
     return errors
 
@@ -181,7 +181,7 @@ def check_unchecked(compiler):
     errors = []
     for name, (code, *digests) in UNCHECKED.items():
         for digest, size in zip(digests, ([], ['--max-insts', '1'])):
-            d = verify_precision.compile_(compiler, code, '0x401000', [*HOST, *size])
+            d = fexc_compile.compile_(compiler, code, '0x401000', [*HOST, *size])
             if d['status'] != 'ok' or d['guest']['instructions_translated'] != 1:
                 errors.append(f'{name}: failed to translate the instruction')
                 continue
@@ -200,13 +200,13 @@ def check_forms(compiler, options):
     errors = []
     with tempfile.TemporaryDirectory() as tmp:
         for name, (code, accesses) in CASES.items():
-            d = verify_precision.compile_(compiler, code, '0x401000', ['--bitness', '32', '--push-run', *options])
+            d = fexc_compile.compile_(compiler, code, '0x401000', ['--bitness', '32', '--push-run', *options])
             if d['status'] != 'ok' or d['guest']['instructions_translated'] != 1:
                 errors.append(f'{name}: failed to translate the instruction')
                 continue
-            sites = [s for s in d['sites'] if s['kind'] not in verify_precision.STUBS]
+            sites = [s for s in d['sites'] if s['kind'] not in access_sites.STUBS]
             region = d['code']['layout']['code_region_end']
-            dis = check_sites.disassemble(bytes.fromhex(d['code']['hex']), region, pathlib.Path(tmp))
+            dis = native_code.disassemble(bytes.fromhex(d['code']['hex']), region, pathlib.Path(tmp))
             got = [(s['kind'], dis[s['native_offset']]) for s in sites]
             if got != accesses:
                 errors.append(f'{name}: expected {accesses}, got {got}')
@@ -215,13 +215,13 @@ def check_forms(compiler, options):
                 pc, base = s['native_offset'], s['base_reg']
                 if (s['imm'], s['index_reg'], s['writeback']) != (0, None, 'none'):
                     continue   # folded: a constant added to the base in 64 bits
-                writes = [insn for off, insn in dis.items() if off < pc and ('x', base) in verify_precision.writes(insn)]
+                writes = [insn for off, insn in dis.items() if off < pc and ('x', base) in native_code.writes(insn)]
                 if not writes or not writes[-1].partition(' ')[2].startswith(f'w{base},'):
                     errors.append(f'{name}: expected a 32-bit definition of the {s["kind"]} address, got {writes[-1:]}')
     for name, (code, expected) in SEGMENTS.items():
-        d = verify_precision.compile_(compiler, code, '0x401000', ['--bitness', '32', '--push-run', *options])
+        d = fexc_compile.compile_(compiler, code, '0x401000', ['--bitness', '32', '--push-run', *options])
         sites = d.get('sites', [])
-        actual = [(s['kind'], s['segment']) for s in sites if s['kind'] not in verify_precision.STUBS]
+        actual = [(s['kind'], s['segment']) for s in sites if s['kind'] not in access_sites.STUBS]
         if actual != expected:
             errors.append(f'{name}: expected {expected}, got {actual}')
     return errors
@@ -234,10 +234,10 @@ def check_inline_registers(compiler):
         for reg, root in enumerate((4, 7, 5, 6, 8, 9, 10, 11)):
             for opcode in ('648b', '6589'):
                 hexs = opcode + f'{(reg << 3) | 7:02x}'
-                d = verify_precision.compile_(compiler, hexs, '0x401000', ['--bitness', '32'])
+                d = fexc_compile.compile_(compiler, hexs, '0x401000', ['--bitness', '32'])
                 site, = (s for s in d['sites'] if s['kind'] in ('load', 'store'))
                 code = bytes.fromhex(d['code']['hex'])
-                dis = check_sites.disassemble(code, d['code']['layout']['code_region_end'], pathlib.Path(tmp))
+                dis = native_code.disassemble(code, d['code']['layout']['code_region_end'], pathlib.Path(tmp))
                 at = site['native_offset']
                 rt, = site['data_regs']
                 if site['kind'] == 'store':
@@ -246,22 +246,24 @@ def check_inline_registers(compiler):
                 elif rt != root or not dis[at].startswith(f'ldr w{root},'):
                     errors.append(f'{hexs}: missing load result for its ModRM GPR: {dis[at]}, {dis.get(at + 4)}')
     for hexs in ('64678b0f', '6765890f'):
-        d = verify_precision.compile_(compiler, hexs, '0x401000', ['--bitness', '32'])
+        d = fexc_compile.compile_(compiler, hexs, '0x401000', ['--bitness', '32'])
         if d['status'] != 'no_code':
             errors.append(f'{hexs}: compiled a 16-bit-address dword MOV')
     return errors
 
 
-def main(compiler):
-    errors = check_inline_registers(compiler) + check_unchecked(compiler) + check_narrow(compiler)
-    for size in ([], ['--max-insts', '1']):
-        label = 'single' if size else 'default'
-        errors.extend(f'{label}: {message}' for message in check_forms(compiler, size))
-    if errors:
-        sys.exit('\n'.join(errors))
-    print(f'{len(CASES)} address and stack forms, {len(SEGMENTS)} segment cases, {len(UNCHECKED)} unchecked FS/GS forms and {len(NARROW)} forms without a 64-bit write of a 32-bit register passed at both block sizes')
+# check name -> its errors for a compiler
+CHECKS = {'inline registers': check_inline_registers, 'unchecked segments': check_unchecked, 'narrow writes': check_narrow,
+          'forms, default blocks': lambda compiler: check_forms(compiler, []),
+          'forms, single instructions': lambda compiler: check_forms(compiler, ['--max-insts', '1'])}
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main(sys.argv[1])
+class CompatAddress(Driver):
+    def groups(self, ctx, case):
+        for name in CHECKS:
+            yield Group(name)
+
+    def run(self, ctx, case, group):
+        errors = CHECKS[group.name](str(ctx.need('fexc')))
+        print('\n'.join(errors))
+        ctx.check(Check(group.name, 'fail' if errors else 'match', errors))

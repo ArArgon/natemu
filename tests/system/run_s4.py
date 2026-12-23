@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """S4 checks: single-step (TF), INT1, instruction breakpoints and DR6/DR7 (boot-features plan, S4).
 
-    tests/system/run_s4.py --fexc FEXC --out DIR [--only programs,cases] [--host HOST --runtime RUNTIME]
+The driver is s4_debug.py; its `only` parameter names the parts (programs, cases, stop-fp, stop-rep).
 
 - `programs`: tools/bench/smp/debug.py's programs (TF through mixed instructions with REP strings, CPUID, CALL/RET;
   POPF and IRETQ setting and clearing TF; MOV SS; INT3, INT n and INT1 under TF and INT1 with DR6 preset; UD2, WRMSR #GP
@@ -15,18 +15,19 @@
   (Pinned QEMU, once compared here, keeps DR6 bit 12 written as 1, and ends a REP OUTSB after the element
   that met an I/O breakpoint.)
 - `cases`: natemu-only, judged by the SDM rules: HLT under TF (#DB with RIP after the HLT, no park; delivery_model A10),
-  and the refusals of data and I/O breakpoints (`unsupported_system`), an instruction breakpoint with LEN 01.
-
-Writes DIR/s4.json; exit status 1 on any failure."""
+  and the refusals of data and I/O breakpoints (`unsupported_system`), an instruction breakpoint with LEN 01. The
+  `fp-trap-*` rows are plain TF cases but under `engine.fp = "accurate"` with AFP hidden (suite case `s4-fp-accurate`),
+  where the word must have trapped (`fp_problem`)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 from testkit import program_harness  # noqa: E402
 from testkit import launch  # noqa: E402
-import argparse, json, os, pathlib, sys
+import json, os, pathlib, sys
+import contextlib
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
-import testkit.results as tkr  # noqa: E402
-import ref, run_slice1_vm as vm, run_slice3_vm as s3, smp, debug  # noqa: E402
+import ref, smp, debug, natemu_smp, vcpu_checks, asmcache  # noqa: E402
+asmcache.install(ref)      # clang runs once per distinct text (tests/lib/asmcache.py)
 
 
 def programs(a, report):
@@ -37,20 +38,20 @@ def programs(a, report):
         if name in debug.QUIET:
             # the same program with debugging off (debug.quiet): its end state is what the instructions leave
             q = debug.program(name, quiet_twin=True)
-            rc, out, err = s3.driver(a.host, a.runtime, a.fexc, s3.smp_description(q), a.out / 'vm' / f'{name}-quiet', [], timeout=300, launch=a.launch)
+            rc, out, err = program_harness.driver(a.host, a.runtime, a.fexc, natemu_smp.smp_description(q), a.out / 'vm' / f'{name}-quiet', [], timeout=300, launch=a.launch)
             if out is None:
                 failures.append(f'{name} quiet twin: driver {rc} {err[-600:]}')
                 continue
             cpu = out['cpus'][0]
             quiet = {'gpr': [smp.num(x) for x in cpu['gpr']], 'memory': {smp.num(m['addr']): bytes.fromhex(m['data']) for m in cpu['memory']}}
-            end = s3.body_end(q, smp.num(q['cpus'][0]['rip']))
+            end = natemu_smp.body_end(q, smp.num(q['cpus'][0]['rip']))
             bad = [f"stopped {cpu['stop']} {cpu['reason']} at {cpu['rip']} (end {end:#x})"] if cpu['stop'] != 'reached' or smp.num(cpu['rip']) != end else []
             bad += [f'#DB at {e[1]:#x}' for e in debug.log_of(q, quiet['memory']) if e[0] == 1]
             if bad:
                 failures += [f'{name} quiet twin: {d}' for d in bad]
                 continue
         for block in (None, 1):
-            rc, out, err = s3.driver(a.host, a.runtime, a.fexc, s3.smp_description(prog), a.out / 'vm' / f'{name}-{block}', [block] if block else [], timeout=300, launch=a.launch)
+            rc, out, err = program_harness.driver(a.host, a.runtime, a.fexc, natemu_smp.smp_description(prog), a.out / 'vm' / f'{name}-{block}', [block] if block else [], timeout=300, launch=a.launch)
             if out is None:
                 failures.append(f'{name} block={block}: driver {rc} {err[-600:]}')
                 continue
@@ -58,10 +59,10 @@ def programs(a, report):
             memory = {smp.num(m['addr']): bytes.fromhex(m['data']) for m in cpu['memory']}
             log = debug.log_of(prog, memory)
             vs_sdm = debug.judge(prog, log)
-            end = s3.body_end(prog, smp.num(prog['cpus'][0]['rip']))
+            end = natemu_smp.body_end(prog, smp.num(prog['cpus'][0]['rip']))
             if cpu['stop'] != 'reached' or smp.num(cpu['rip']) != end:
                 vs_sdm.append(f"stopped {cpu['stop']} {cpu['reason']} at {cpu['rip']} (end {end:#x})")
-            vs_sdm += s3.per_vcpu_checks(cpu) + debug.judge_regs(prog, [smp.num(x) for x in cpu['gpr']])
+            vs_sdm += vcpu_checks.per_vcpu_checks(cpu) + debug.judge_regs(prog, [smp.num(x) for x in cpu['gpr']])
             if quiet is not None:
                 vs_sdm += debug.quiet_problems(name, {'gpr': [smp.num(x) for x in cpu['gpr']], 'memory': memory}, quiet)
             st = cpu['stats']
@@ -72,6 +73,23 @@ def programs(a, report):
             failures += [f'{name} block={block} SDM: {d}' for d in vs_sdm]
     report['programs'] = {'rows': rows, 'failures': failures}
     return failures
+
+
+# The fp-trap cases' path: the resident performs MULSS from its table (no step), it re-runs CVTTSS2SI under a step.
+FP_STEPS = {'fp-trap-in-step-block-with-watchpoint': ('no step', lambda n: n == 0), 'fp-trap-step-fallback-with-watchpoint': ('a step', lambda n: n >= 1)}
+
+
+def fp_problem(name, out, asked):
+    """Why an fp-trap case's run did not do what the case is for, None if it did: in accurate mode without AFP the word must
+    really have trapped, and gone the path the case names. `asked`: the launch asks for that mode; the report must agree."""
+    accurate = out.get('afp') is False and out.get('fp') == 'accurate'
+    if not accurate:
+        return f"the launch asks for accurate FP without AFP, the run had fp {out.get('fp')}, afp {out.get('afp')}" if asked else None
+    st = (out.get('cpus') or [out])[0].get('stats', {})
+    what, right = FP_STEPS[name]
+    if st.get('fp_traps', 0) < 1 or not right(st.get('fp_steps', 0)):
+        return f"fp_traps {st.get('fp_traps')}, fp_steps {st.get('fp_steps')}; want a trap and {what}"
+    return None
 
 
 def cases(a, report):
@@ -112,18 +130,16 @@ def cases(a, report):
     table['fp-trap-in-step-block-with-watchpoint'] = (code(fp_tf), 'guest_fault', [1, 0, 0, before_nop(fp_tf)])
     fp_cvt = fp_setup + tf_on + 'cvttss2si eax, xmm1\nnop'
     table['fp-trap-step-fallback-with-watchpoint'] = (code(fp_cvt), 'guest_fault', [1, 0, 0, before_nop(fp_cvt)])
-    steps = {'fp-trap-in-step-block-with-watchpoint': lambda st: st.get('fp_steps', 0) == 0, 'fp-trap-step-fallback-with-watchpoint': lambda st: st.get('fp_steps', 0) >= 1}
+    asked = program_harness.setting(a, 'engine.fp') == 'accurate' and 'afp' in program_harness.setting(a, 'debug.translation.hide_features', [])
     for name, (hexcode, stop, fault) in table.items():
         for block in (None, 1):
-            rc, out, err = s3.driver(a.host, a.runtime, a.fexc, base + sse.get(name, '') + f'code {hexcode}\n', a.out / 'cases' / f'{name}-{block}', [block] if block else [], timeout=120, launch=a.launch)
+            rc, out, err = program_harness.driver(a.host, a.runtime, a.fexc, base + sse.get(name, '') + f'code {hexcode}\n', a.out / 'cases' / f'{name}-{block}', [block] if block else [], timeout=120, launch=a.launch)
             stopped = out and (out['reason'].split()[0] if out['stop'] == 'resident' else out['stop'])
             got = out and (stopped, [int(v, 0) for v in out.get('fault', [])] if out['stop'] == 'guest_fault' else None)
             ok = bool(out) and got[0] == stop and (fault is None or got[1] == fault)
-            # The thing the case is for: in accurate mode without AFP the word must really have trapped, and gone the path the case names.
-            if ok and name.startswith('fp-trap') and out.get('afp') is False and out.get('fp') == 'accurate':
-                st = (out.get('cpus') or [out])[0].get('stats', {})
-                ok = st.get('fp_traps', 0) >= 1 and steps[name](st)
-                got = (got, {k: st.get(k) for k in ('fp_traps', 'fp_steps')})
+            fp = fp_problem(name, out, asked) if ok and name in FP_STEPS else None
+            if fp:
+                ok, got = False, (got, fp)
             rows.append({'case': name, 'block': block, 'ok': ok, 'got': got, 'err': None if out else err[-300:]})
             print(json.dumps(rows[-1]), flush=True)
             if not ok: failures.append(f'case {name} block={block}: {rows[-1]}')
@@ -137,7 +153,7 @@ def cases(a, report):
     text = (f'body 0x100000 {c0.hex()}\nbody 0x101000 {c1.hex()}\nregion 0x200000 0x1000\nregion 0x3e0000 0x10000\n'
             'cpu\nrip 0x100000\nrflags 0x2\ncpl 0\nif 0\ncpu\nrip 0x101000\nrflags 0x2\ncpl 0\nif 0\n')
     for block in (None, 1):
-        rc, out, err = s3.driver(a.host, a.runtime, a.fexc, text, a.out / 'cases' / f'smp-{block}', [block] if block else [], timeout=120, launch=a.launch)
+        rc, out, err = program_harness.driver(a.host, a.runtime, a.fexc, text, a.out / 'cases' / f'smp-{block}', [block] if block else [], timeout=120, launch=a.launch)
         cpus = out and out['cpus']
         ok = bool(cpus) and cpus[0]['stop'] == 'guest_fault' and [int(v, 0) for v in cpus[0]['fault']] == [1, 0, 0, at0] and cpus[1]['stop'] == 'reached'
         rows.append({'case': 'smp-own-registers', 'block': block, 'ok': ok, 'got': cpus and [(c['stop'], c.get('fault')) for c in cpus], 'err': None if out else err[-300:]})
@@ -153,7 +169,7 @@ def stop_fp(a, report):
             'region 0x3e0000 0x10000\ngpr 0 0 0 0 0x3f0000 0 0 0 0 0 0 0 0 0 0 0\n')
     # Start the forced stop before FCVTZS and leave an ordinary instruction after it for the stop to rearm.
     code = ref.assemble('mov ebx, 1\n' + 'cvttss2si eax, xmm1\nadd ebx, 1\n' * 8)
-    rc, out, err = s3.driver(a.host, a.runtime, a.fexc, text + f'code {code.hex()}\n', a.out / 'stop-fp', [], timeout=120, launch=a.launch)
+    rc, out, err = program_harness.driver(a.host, a.runtime, a.fexc, text + f'code {code.hex()}\n', a.out / 'stop-fp', [], timeout=120, launch=a.launch)
     st = (out or {}).get('stats', {})
     tails = st.get('k1', {}).get('tail', [])
     ok = (out and out['stop'] == 'reached' and out.get('afp') is False and out.get('fp') == 'accurate'
@@ -179,7 +195,7 @@ def stop_rep(a, report):
     rows, failures = [], []
     for mode in ('rep-move', 'rep-svc'):
         for block in (None, 1):
-            rc, out, err = s3.driver(a.host, a.runtime, a.fexc, text + f'code {code.hex()}\n',
+            rc, out, err = program_harness.driver(a.host, a.runtime, a.fexc, text + f'code {code.hex()}\n',
                                      a.out / f'{mode}-{block}', [block] if block else [], timeout=120, sets=launch.sets({'debug.translation.stop_at': mode}), launch=a.launch)
             tails = (out or {}).get('stats', {}).get('k1', {}).get('tail', [])
             rings = (2, 1) if block is None else (0, 0)
@@ -196,30 +212,10 @@ def stop_rep(a, report):
     return failures
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--only', type=lambda s: s.split(','), default=['programs', 'cases'])
-    ap.add_argument('--programs', type=lambda s: s.split(','))
-    ap.add_argument('--host', type=pathlib.Path)
-    ap.add_argument('--runtime', type=pathlib.Path)
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    if not (a.host and a.runtime): a.host, a.runtime = program_harness.release_build()
-    report, failures = {}, []
-    if 'programs' in a.only: failures += programs(a, report)
-    if 'cases' in a.only: failures += cases(a, report)
-    if 'stop-fp' in a.only: failures += stop_fp(a, report)
-    if 'stop-rep' in a.only: failures += stop_rep(a, report)
-    (a.out / 's4.json').write_text(json.dumps(report, indent=1, default=str) + '\n')
-    tkr.from_failures([(f"programs/{r['program']}/block-{r['block']}", f"{r['program']} block={r['block']}") for r in report.get('programs', {}).get('rows', [])] +
-                       [(f"cases/{r['case']}/block-{r['block']}", f"case {r['case']} block={r['block']}") for r in report.get('cases', {}).get('rows', [])], failures).write(a.out / 'results.json')
-    for f in failures: print('FAIL', f)
-    sys.exit(1 if failures else 0)
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+@contextlib.contextmanager
+def guest_state_alias(va):
+    """run-program's `--guest-state-alias VA` for every run inside (program_harness.frame_alias_args); empty: none."""
+    if va: os.environ['NATEMU_TEST_GUEST_STATE_ALIAS'] = va
+    try: yield
+    finally:
+        if va: del os.environ['NATEMU_TEST_GUEST_STATE_ALIAS']

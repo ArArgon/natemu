@@ -4,10 +4,12 @@ Runs any straight-line x86-64 program under the pinned QEMU Linux-user (the imag
 first pinned by the I4-V QEMU check, now `ref.IMAGE`/`ref.PINS`; container flags copied from that check; no new image) and returns final GPRs,
 RFLAGS, RIP and memory. Nothing is keyed by program name. Independent of the compiler and the VM.
 
-    tools/with-env python3 tools/reference/build_slice1.py                                   # build fixtures/slice1/{programs,expected}.json
-    tools/with-env python3 tools/reference/gen_slice1.py -o OUT.json                         # (what the build runs) inputs, seeded, host clang
-    tools/with-env python3 tools/reference/ref.py PROGRAMS.json -o RESULTS.json              # (what the build runs) QEMU results
-    python3 -m unittest discover -s tools/reference                                        # self-check (needs Docker)
+    python3 tools/reference/build_slice1.py                        # build fixtures/slice1/{programs,expected}.json
+    python3 tools/reference/gen_slice1.py -o OUT.json              # (what the build runs) inputs, seeded, host clang
+    python3 tools/reference/ref.py PROGRAMS.json -o RESULTS.json   # (what the build runs) QEMU results
+    python3 -m unittest discover -s tools/reference                # self-check (needs Docker)
+
+For the test families the framework runs the generators and QEMU itself (`tools/natemu-test lock`).
 
 Defaults: QEMU at `$NATEMU_RAW_ROOT/reference-slice1-20261026-01/pin/qemu-x86_64-static` (copy of the pinned
 binary, SHA-256 checked against `ref.PINS`), run files in `.../run/` (ELFs, QEMU stdout/stderr/log
@@ -33,7 +35,7 @@ Prefix mode: a program with `"prefix": k` runs only bytes [0, k) of its code (k 
 allowed) and its result, which carries `prefix`, is the state at that boundary: the reference for an exception raised by
 the instruction at k (nothing of it or after it ran). `insns` annotates the whole program; it is cut to the instructions
 QEMU executed before the disassembly cross-check and the flag analysis, so the compare mask is the one at the boundary.
-A k inside an instruction is refused (QEMU's disassembly then covers bytes beyond k). Used by `tools/run_slice1_faults.py`.
+A k inside an instruction is refused (QEMU's disassembly then covers bytes beyond k). Used by `tests/lib/fault_cases.py`.
 
 GPR order rax rcx rdx rbx rsp rbp rsi rdi r8..r15. Integers are JSON numbers or `0x` strings; output is
 `0x%016x`. Result memory regions are in input order, same addresses and lengths; all are captured.
@@ -123,7 +125,7 @@ cross-checks every executed instruction against its annotation and the supplied 
 path, so `rflags_compare_mask` and `undefined_flags` are those of what ran (the result adds `executed_insns`). Control flow has
 annotations `jcc` (with `cc`), `jmp`, `call`, `ret`, `loop`, `loope`, `loopne`, `jrcxz`; a conditional branch or `loope/loopne`
 reading an undefined flag is rejected like `adc`. The generator is `gen_slice2.py` (structured, seeded; see its header);
-`tools/run_slice2_vm.py` runs the corpus in the VM.
+suite `flow` of `tests/programs` runs the corpus in the VM.
 
 **Fault mode** (`"faults": {"protect": [{"addr": page, "mode": "unmap"|"readonly"}, ...]}`, flow programs, at most two
 pages, each inside a memory region; `{}` or an empty list protects nothing): QEMU runs `-singlestep` with a SIGSEGV
@@ -133,9 +135,9 @@ and `si_addr`), restores the pages (an unmapped page comes back with its saved b
 writes the state and every region out like the capture sequence. The result's `qemu` is that state, `fault` the delivered
 error code and addresses, `executed_insns` the instructions completed before the fault and `path_ix` their static indices.
 A program whose page is never touched (or never written) runs to the end and has no `fault`. Known QEMU limits, handled by
-`tools/run_slice2_faults.py`: the sigcontext trap number is -1 (every fault here is a page fault), its error code is the
+`tests/faults/run_slice2_faults.py`: the sigcontext trap number is -1 (every fault here is a page fault), its error code is the
 access QEMU made (a read-modify-write's load is a read; a never-mapped address reports P=1), and the flags a `cmp` left lazily
-computed can be stale at a faulting `setcc` store (AF/CF) even single-stepped; the runner takes the exact state from the
+computed can be stale at a faulting `setcc` store (AF/CF) even single-stepped; the test takes the exact state from the
 unrolled executed path instead (`gen_slice2.unrolled`).
 
 ## Limits
@@ -187,12 +189,13 @@ otherwise it does nothing. Without Docker or the pinned QEMU it still builds `pr
 
 ## Locked answers (`answers.py`, NATEMU_ANSWERS)
 
-The runners (`tools/run_*.py`) compare natemu with QEMU at a few comparison points: `ref.compare` (user mode),
-`smp.compare` (system mode), and the runners' own ones (the UART output of l3/r1). Where a runner's own model, SDM rule
+The tests compare natemu with QEMU at a few comparison points: `ref.compare` (user mode),
+`smp.compare` (system mode), and their own ones (the UART output of l3/r1). Where a test's own model, SDM rule
 or written expectation decides, it asks QEMU nothing (x1, x3, l4a, l4b, m3, s4, i5b's `faults`, slice2's signal context:
-plan 2026-11-18-campaign-onboarding, Part C). `NATEMU_ANSWERS` chooses how:
+plan 2026-11-18-campaign-onboarding, Part C). `NATEMU_ANSWERS` chooses how; the framework sets it (`locked`, `seed` under
+`tools/natemu-test lock`, `live` for `--diff` and the benchmarks against QEMU):
 
-- `live` (default): QEMU runs as before and the comparison is field by field.
+- `live` (default): QEMU runs and the comparison is field by field.
 - `seed`: as live, and each answer is appended to `NATEMU_ANSWERS_LOG` (JSON lines): its key, the sha256 of the comparison's
   projection (exactly the fields it compares, after its masks), the projection itself when at most 1 KiB (`value`), how to
   reproduce it (`repro`: supplier, pin, program or image sha256, QEMU arguments) and small values the projection needs
@@ -202,6 +205,6 @@ plan 2026-11-18-campaign-onboarding, Part C). `NATEMU_ANSWERS` chooses how:
   `NATEMU_ANSWERS_LOCK` prints `ANSWER-MISSING <key>` and the run exits non-zero.
 
 A key is the program (or the image's sha256), the QEMU pin name (`NATEMU_QEMU_PIN`, e.g. `qemu-user 7.2 deb12u18;qemu-system
-11.1.2 src`) and QEMU's arguments; never the backend or a binary or code hash. A runner that changes an answer before
+11.1.2 src`) and QEMU's arguments; never the backend or a binary or code hash. A test that changes an answer before
 comparing it does so through `answers.view` (the key gains `/label`); one that reads a value of the answer to build a case
 or to check QEMU against a model uses `answers.derive` (`#label`, the value in aux).

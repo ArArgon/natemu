@@ -2,11 +2,8 @@
 """The cost of one resident trip to guest code (docs/dev/el0-sampler.md, chunk 3; bench case
 guest-coldtrip-profile).
 
-    coldtrip_report.py run --out DIR --kernel K --initrd CPIO --launch LAUNCH --natemu N [--append WORDS] [--natemu-set KEY=VALUE ...]  (passed on to run.py)
-    coldtrip_report.py report DIR
-
-`run` boots the bench image's coldtrip program once (tools/bench/run.py --bench coldtrip --perf-log, 1 vCPU: two runs of
-the program in the boot), then reports. `report` reads DIR/coldtrip.serial (the program's NATEMU-COLDTRIP lines),
+The case boots the bench image's coldtrip program once (tools/bench/run.py's boot, 1 vCPU, with the performance log: two
+runs of the program in the boot; tests/bench/profile_drivers.py Coldtrip), then reports. `report` reads DIR/coldtrip.serial (the program's NATEMU-COLDTRIP lines),
 DIR/coldtrip.perf (natemu's performance log: a `snap T NS...` line every 5 ms with each vCPU's time so far in each of the
 `perf` resident's buckets) and DIR/bench.jsonl (run.py's record: the image's own check of the program's sums, and the
 resident's count of CPUID instructions), and writes DIR/coldtrip.report.json.
@@ -37,11 +34,10 @@ spread over the rounds (min, max, stdev), never its median alone.
 The judge: both runs complete with every phase, each phase's trip count is ITERS / K (0 for k=0), every phase of a
 footprint has the same work sum (and run.py's record verified, which compares it with the sum pinned at build time),
 the resident ran at least as many CPUIDs as the trip phases and not many more, and every run's phases were placed in
-the snapshots, once. Exit 0 when it holds, 1 when not (the problems are listed), run.py's status otherwise."""
+the snapshots, once. `report` returns 0 when it holds, 1 when not (the problems are listed)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import argparse, json, math, re, statistics, subprocess
+import json, math, re, statistics
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
 NAME = 'coldtrip'
 BUCKETS = ('start guest host halted mailbox link miss division helper stop irq abort place system tlb delivery revalidate '
            'shadow fetch shootdown lookup patch enter l1 enter_copy reuse pool').split()   # natemu_abi::execution::perf::NAMES
@@ -269,29 +265,3 @@ def report(d: pathlib.Path) -> int:
         if v.get('slope') is not None: print(f'pooled guest slope {k}: {v["slope"]:.1f} ns/trip (se {v["se"] or 0:.1f})')
     print('\n'.join(f'PROBLEM: {p}' for p in problems) or 'judge: ok', f'\nreport: {d / (NAME + ".report.json")}')
     return 1 if problems else 0
-
-
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    sub = ap.add_subparsers(dest='cmd', required=True)
-    r = sub.add_parser('run')
-    for o in ('--out', '--kernel', '--initrd', '--launch', '--natemu'): r.add_argument(o, required=True)
-    r.add_argument('--append', default='', help='more kernel command-line words (passed to run.py)')
-    r.add_argument('--cap', default='900')
-    r.add_argument('--natemu-set', action='append', default=[], metavar='KEY=VALUE', help='natemu: passed on as --set KEY=VALUE (the bench harness turns the platform devices off with it)')
-    sub.add_parser('report').add_argument('dir')
-    a = ap.parse_args()
-    if a.cmd == 'report': return report(pathlib.Path(a.dir))
-    cmd = [sys.executable, str(ROOT / 'tools/bench/run.py'), '--out', a.out, '--name', NAME, '--emu', 'natemu', '--vcpus', '1',
-           '--bench', 'coldtrip', '--kernel', a.kernel, '--initrd', a.initrd, '--launch', a.launch, '--natemu', a.natemu,
-           '--perf-log', '--cap', a.cap, *(['--append', a.append] if a.append else []),
-           *(w for kv in a.natemu_set for w in ('--natemu-set', kv))]
-    print(' '.join(cmd), flush=True)
-    rc = subprocess.run(cmd).returncode
-    if rc not in (0, 1): return rc                # 3: contended
-    return report(pathlib.Path(a.out)) or rc
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())

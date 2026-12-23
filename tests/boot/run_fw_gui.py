@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """What a user sees of a distribution's graphical installer on natemu's display (OVMF plan stage 5; cases `fw-installer-gui-*`).
 
-    tests/boot/run_fw_gui.py --installer debian|fedora --natemu NATEMU --launch LAUNCH --out DIR
-                             [--timeout S] [--no-display] [--expect-size WxH]
+The driver FwGui; a case's `params` say the installer and the rest (family.toml).
 
 One VM through natemu's UEFI boot from the case's launch file (family.toml: the engine, RAM, vCPUs, PCI disk transport, Bochs
 display, the debug console into DIR/debug.log) plus the firmware (`[boot.uefi]`, the framework's `ovmf-24mhz` input) and the control
@@ -26,24 +25,23 @@ Pass (what can be judged without reading the picture's text):
   the installer's artwork have hundreds), at least 640 x 480, not the firmware's picture (the size differs or at least 50 % of the
   pixels differ from grub.png), and unchanged (under 1 % of pixels) for STABLE_S seconds, i.e. the installer waits there for its
   first answer: Debian's language list, Anaconda's welcome screen;
-- the installer reads the keyboard: after ArrowDown the picture changes (1 % to 50 % of the pixels differ from the stable one);
+- the installer reads the keyboard: after ArrowDown the picture changes (0.05 % to 50 % of the pixels differ from the stable one);
 - the display's mode (query_status and the `display_changed` notifications) is recorded; `--expect-size WxH` additionally requires it.
 `--no-display` starts without `[display]`: the run must fail at once (the VM has no display); `--expect-size` and a short `--timeout` are the
 other demonstrations that the verdict can fail (tests/boot/test_fw_gui.py has every check of the judgement failing on its own).
 Writes DIR/results.json, gui.json (every number above), timeline.json, serial.log, debug.log, grub.png, installer.png, after-key.png."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import testkit.results as tkr  # noqa: E402
-import argparse, json, os, re, shutil, subprocess, tempfile, time
-from testkit.launch import Natemu
-from testkit.launchfile import LaunchFile
+import json, os, re, shutil, tempfile, time
+from testkit.pty_session import plain
 
 from testkit.control_client import Control, Image, RpcError, key, snapshot, tap
+from dataclasses import dataclass
+from testkit.driver import Check, Driver, Group, build
 
 # per installer: the ISO's input variable and file, the Up presses from GRUB's default entry to the graphical installer's (Debian's first
 # entry is the default; Fedora's default is the second, "Test this media") and the Downs from the editor's first line to `linux`
 ISOS = {'debian': ('NATEMU_INPUT_DEBIAN_NETINST', 'netinst.iso', 0, 3),
         'fedora': ('NATEMU_INPUT_FEDORA_SERVER', 'server-dvd.iso', 1, 2)}
-ANSI = re.compile(r'\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()][A-B0-2]|\x1b[=>78cM]')
 KERNEL_RE = r'Linux version \d'
 APPEND = ' console=ttyS0,115200n8 console=tty0 loglevel=7'      # the LAST console is /dev/console: debian-installer starts its graphical frontend only on the framebuffer console
 # Fedora's Anaconda chooses its text interface when the kernel has a serial console (its log: "setting display mode to TUI"): the entry gets
@@ -58,10 +56,6 @@ FIRMWARE_DIFF = 0.5         # the installer's picture differs from GRUB's in at 
 KEY_DIFF = (0.0005, 0.5)    # what ArrowDown changes on the first screen: a highlighted row moves, not the whole picture
 # What Linux says about the display: a driver bound to the firmware's framebuffer, or its own, and the console's mode.
 DRIVER_RE = re.compile(r'^.*(?:bochs-drm|bochs_drm|\bbochs\b|simpledrm|simple-framebuffer|efifb|\[drm\] Initialized|fb0:|Console: switching to colour frame buffer).*$', re.M | re.I)
-
-
-def plain(raw: bytes) -> str:
-    return ANSI.sub('', raw.decode(errors='replace').replace('\r', ''))
 
 
 def judge(n: dict, serial: str, expect_size: str = None) -> list:
@@ -80,7 +74,7 @@ def judge(n: dict, serial: str, expect_size: str = None) -> list:
     if not t: d.append(f"no first screen: no stable picture of more than {MIN_COLOURS} colours; the last pictures: {n.get('timeline', [])[-3:]}")
     else:
         if t['colours'] <= MIN_COLOURS: d.append(f"the stable picture has {t['colours']} colours, expected more than {MIN_COLOURS}")
-        if (t['w'], t['h']) < MIN_SIZE: d.append(f"the picture is {t['w']}x{t['h']}, expected at least {MIN_SIZE[0]}x{MIN_SIZE[1]}")
+        if t['w'] < MIN_SIZE[0] or t['h'] < MIN_SIZE[1]: d.append(f"the picture is {t['w']}x{t['h']}, expected at least {MIN_SIZE[0]}x{MIN_SIZE[1]}")
         if t['diff_from_grub'] < FIRMWARE_DIFF: d.append(f"the picture differs from the firmware's (GRUB's) in {t['diff_from_grub']:.1%} of its pixels, expected {FIRMWARE_DIFF:.0%}")
         if t['stable_s'] < STABLE_S: d.append(f"the picture stood still for {t['stable_s']} s, expected {STABLE_S}")
         k = n.get('key_diff')
@@ -184,52 +178,51 @@ class Run:
         n['display_changed'] = self.vm.display_changes()[-12:]
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--installer', choices=sorted(ISOS), required=True)
-    ap.add_argument('--natemu', type=pathlib.Path, required=True); ap.add_argument('--launch', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--timeout', type=int, default=1500, help="seconds from the kernel's first line to the installer's first screen")
-    ap.add_argument('--grub-timeout', type=int, default=420, help="seconds to GRUB's menu")
-    ap.add_argument('--no-display', action='store_true', help='drop the launch\'s [display]: the run must fail at once')
-    ap.add_argument('--expect-size', help='WxH the display must have at the first screen')
-    a = ap.parse_args()
-    out = a.out; out.mkdir(parents=True, exist_ok=True)
-    ovmf_dir = os.environ.get('NATEMU_INPUT_OVMF_24MHZ'); var, fname = ISOS[a.installer][:2]
-    if not ovmf_dir or not os.environ.get(var): raise SystemExit(f'NATEMU_INPUT_OVMF_24MHZ and {var} are set by the framework')
-    iso = pathlib.Path(os.environ[var]) / fname
-    folder = pathlib.Path(tempfile.mkdtemp(prefix='nm-', dir='/tmp'))      # a short path: a socket's is at most 103 bytes
-    lf = LaunchFile.load(a.launch).set('boot.uefi.image', str(pathlib.Path(ovmf_dir) / 'OVMF.fd'))
-    lf.set('control.socket', str(folder / 'c.sock')).table['disk'] = [{'id': 'iso', 'path': str(iso), 'readonly': True}]
-    if a.no_display: lf.table.pop('display', None)
-    r = Run(a, out); r.sock = folder / 'c.sock'
-    try:
-        with Natemu(a.natemu.resolve(), lf, out) as vm:
-            r.process = vm.proc
-            try: r.drive()
-            except Exception as e: r.n['error'] = f'{type(e).__name__}: {e}'
-            finally:
-                if r.process.poll() is None:
-                    try: r.vm.call('quit', timeout=10); r.vm.wait_stopped(timeout=30)
-                    except Exception: pass
-                    if r.process.poll() is None: vm.stop()
-    finally:
-        shutil.rmtree(folder, ignore_errors=True)
-    serial = r.serial()
-    (out / 'gui.json').write_text(json.dumps(r.n, indent=1) + '\n')
-    (out / 'timeline.json').write_text(json.dumps(r.n['timeline'], indent=1) + '\n')
-    diffs = judge(r.n, serial, a.expect_size)
-    found = [m.group(0).strip()[:160] for m in DRIVER_RE.finditer(serial)]
-    print(f"seconds: grub {r.n.get('grub_s')}, kernel {r.n.get('kernel_s')}; grub {r.n.get('grub')}; first screen {r.n.get('first_screen')}; key_diff {r.n.get('key_diff')}", flush=True)
-    print('display driver lines:\n  ' + '\n  '.join(found[:20]), flush=True)
-    print('display_changed: ' + json.dumps(r.n.get('display_changed')), flush=True)
-    print('COM1 tail:\n  ' + '\n  '.join(serial.strip().splitlines()[-12:]), flush=True)
-    name = f'fw-installer-gui-{a.installer}-natemu'
-    print(f"{name}: " + ('pass' if not diffs else 'FAIL ' + '; '.join(diffs)), flush=True)
-    tkr.from_entries([{'name': name, 'outcome': 'fail' if diffs else 'match', 'diffs': diffs}]).write(out / 'results.json')
-    return 1 if diffs else 0
+class FwGui(Driver):
+    @dataclass
+    class Params:
+        installer: str                          # debian or fedora
+        timeout: int = 1500                     # seconds from the kernel's first line to the installer's first screen
+        grub_timeout: int = 420                 # seconds to GRUB's menu
+        no_display: bool = False                # drop the launch's [display]: the run must fail at once
+        expect_size: str | None = None          # WxH the display must have at the first screen
 
+    def groups(self, ctx, case):
+        yield Group(f'fw-installer-gui-{case.params.installer}-natemu')
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+    def run(self, ctx, case, group):
+        a = case.params
+        ovmf_dir = ctx.need('ovmf-24mhz'); var, fname = ISOS[a.installer][:2]
+        media = {'debian': 'debian-netinst', 'fedora': 'fedora-server'}[a.installer]
+        os.environ[var] = str(ctx.need(media))
+        iso = pathlib.Path(os.environ[var]) / fname
+        folder = pathlib.Path(tempfile.mkdtemp(prefix='nm-', dir='/tmp'))      # a short path: a socket's is at most 103 bytes
+        machine = ctx.natemu(case.launch)
+        out, lf = machine.workdir, machine.launch
+        lf.set('engine.fexc', str(ctx.need('fexc'))).set('engine.runtime', str(build('natemu')[1])).set('debug.io.debugcon', str(out / 'debug.log'))
+        lf.set('boot.uefi.image', str(pathlib.Path(ovmf_dir) / 'OVMF.fd'))
+        lf.set('control.socket', str(folder / 'c.sock')).table['disk'] = [{'id': 'iso', 'path': str(iso), 'readonly': True}]
+        if a.no_display: lf.table.pop('display', None)
+        r = Run(a, out); r.sock = folder / 'c.sock'
+        try:
+            with machine as vm:
+                r.process = vm.proc
+                try: r.drive()
+                except Exception as e: r.n['error'] = f'{type(e).__name__}: {e}'
+                finally:
+                    if r.process.poll() is None:
+                        try: r.vm.call('quit', timeout=10); r.vm.wait_stopped(timeout=30)
+                        except Exception: pass
+                        if r.process.poll() is None: vm.stop()
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+        serial = r.serial()
+        (out / 'gui.json').write_text(json.dumps(r.n, indent=1) + '\n')
+        (out / 'timeline.json').write_text(json.dumps(r.n['timeline'], indent=1) + '\n')
+        diffs = judge(r.n, serial, a.expect_size)
+        found = [m.group(0).strip()[:160] for m in DRIVER_RE.finditer(serial)]
+        print(f"seconds: grub {r.n.get('grub_s')}, kernel {r.n.get('kernel_s')}; grub {r.n.get('grub')}; first screen {r.n.get('first_screen')}; key_diff {r.n.get('key_diff')}", flush=True)
+        print('display driver lines:\n  ' + '\n  '.join(found[:20]), flush=True)
+        print('display_changed: ' + json.dumps(r.n.get('display_changed')), flush=True)
+        print('COM1 tail:\n  ' + '\n  '.join(serial.strip().splitlines()[-12:]), flush=True)
+        ctx.check(Check(group.name, 'fail' if diffs else 'match', diffs))

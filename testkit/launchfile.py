@@ -5,14 +5,14 @@ A family declares a launch table per suite and per case, in natemu's own format:
     [suite.launch]                  # every case of the suite
     machine = { vcpus = 1 }
     [suite.cases.boot.launch]       # this case: merged over the suite's, key by key; arrays (`[[disk]]`) replaced whole
-    engine = { fp = "{fp}" }        # placeholders as in argv; exactly one matrix placeholder takes the parameter's type
-    boot.kernel = { image = "{raw}/vmlinuz" }
+    engine = { fp = "{fp}" }        # placeholders; exactly one matrix placeholder takes the parameter's type
+    engine.runtime = "{natemu_runtime}"
 
-The framework adds `engine.compile_cache = "{compile_cache}"` under them (a table may say "off"), then the placement's
-settings (a hidden host feature), renders the placeholders and writes `{out}/launch.toml` before the case starts; the
-case's argv gets its path as `{launch}`. A script edits run-time settings on that file (`LaunchFile`, below) and starts
-natemu through `testkit.launch.Natemu`.
+testkit.settings puts the layers together (the framework's defaults under these tables, the placement's settings, a
+profile, the run's `--set`); the harness renders the placeholders and writes `{out}/launch.toml` before each group
+(`ctx.launch_file`). A test edits run-time settings on that file (`LaunchFile`, below) and starts natemu through `ctx.natemu`.
 """
+import copy
 import pathlib
 import re
 
@@ -93,33 +93,20 @@ def _has(table: dict, key: str) -> bool:
     return True
 
 
-def case_launch(suite, spec: dict, placement_settings: dict) -> dict | None:
-    """The case's launch table before rendering: the framework's default, the suite's table, the case's, then the
-    placement's settings (dotted keys). None when neither the suite nor the case has a table. Placement settings with no
-    table, or on a key the case sets itself, raise LaunchError: the variant would otherwise run without them."""
-    own = spec.get('launch') or {}
-    if not suite.launch and not own:
-        if placement_settings:
-            raise LaunchError(f'the variant needs {", ".join(sorted(placement_settings))} but the case has no launch table')
-        return None
-    table = merge(merge(DEFAULT, suite.launch), own)
-    if clash := sorted(k for k in placement_settings if _has(table, k)):
-        raise LaunchError(f'the variant sets {", ".join(clash)}, which the launch table sets too')
-    return merge(table, _nest(placement_settings))
-
-
-def collection_error(suite, spec: dict, variant, settings: dict, names: set[str], argv_uses_launch: bool) -> str | None:
-    """Why the case's launch cannot be rendered (`names`: the placeholders its harness fills), or None."""
+def collection_error(suite, spec: dict, variant, placement: dict, names: set[str],
+                     defaults: dict | None = None) -> str | None:
+    """Why the case's launch cannot be rendered (`names`: the placeholders its harness fills) or cannot take this run's
+    settings (testkit.settings), or None."""
+    from testkit import settings
     try:
-        table = case_launch(suite, spec, settings)
-        if table is None:
-            return 'the argv uses {launch} but the case has no launch table' if argv_uses_launch else None
+        case = settings.for_case(suite, spec, variant, placement, defaults)
+        if case is None: return None
         matrix = matrix_values(variant)
-        if unknown := sorted(placeholders(table) - set(names) - {'compile_cache'} - set(matrix)):
+        if unknown := sorted(placeholders(case.base) - set(names) - {'compile_cache'} - set(matrix)):
             return f'unknown placeholder {{{unknown[0]}}} in the launch table'
     except LaunchError as e:
         return str(e)
-    return None
+    return settings.error(case, variant, names)
 
 
 def _plain(v):
@@ -139,15 +126,28 @@ def write(table: dict, out: pathlib.Path) -> pathlib.Path:
 class LaunchFile:
     """A launch file a script edits before starting natemu: `set` run-time settings (dotted keys; `disk.<id>.<field>`
     addresses the `[[disk]]` (or `[[nic]]`, `[[rng]]`, `[[console]]`) entry with that id), then `save` next to the
-    framework's file. A script never builds a launch from nothing."""
+    framework's file. A script never builds a launch from nothing. What it sets is layer 4 of the VM's settings: `case`
+    (testkit.settings.Case, read from beside the file) keeps it apart, so a `--set` meets it knowingly."""
     ARRAYS = ('disk', 'nic', 'rng', 'console')
 
     def __init__(self, table: dict | None = None):
         self.table = table if table is not None else {}
+        self.case, self.loaded, self.asked = None, {}, set()
 
     @classmethod
     def load(cls, path) -> 'LaunchFile':
-        return cls(tomllib.loads(pathlib.Path(path).read_text()))
+        from testkit import settings
+        lf = cls(tomllib.loads(pathlib.Path(path).read_text()))
+        return lf.of_case(settings.Case.beside(path))
+
+    def of_case(self, case) -> 'LaunchFile':
+        """This launch as `case`'s: what the script sets from here on is the VM's own."""
+        self.case, self.loaded = case, copy.deepcopy(self.table) if case else {}
+        return self
+
+    def now(self):
+        """The case with what the script set, or None for a launch that is no case's."""
+        return self.case and self.case.with_test(self.loaded, self.table, self.asked)
 
     def _entry(self, kind: str, ident: str) -> dict:
         for e in self.table.get(kind, []):
@@ -175,7 +175,9 @@ class LaunchFile:
             d = self.table
         for p in parts[:-1]: d = d.setdefault(p, {})
         d[parts[-1]] = value
+        self.asked.add(key)
         return self
 
     def save(self, path) -> pathlib.Path:
-        return write(self.table, path)
+        case = self.now()
+        return case.save(path, None if case.changed else self.table) if case else write(self.table, path)

@@ -15,12 +15,13 @@ answered. No run reads them.
         a program whose static expectation changed (docs/testing.md, "Seeding and locks")
 
 In a unit test: `crosscheck.agrees('k1', key, projection)` -> None, or why not."""
-import hashlib, json, pathlib, sys
+import functools, hashlib, json, pathlib, sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 DIR = HERE / 'crosscheck'
 
 
+@functools.cache
 def load(row):
     return json.loads((DIR / f'{row}.json').read_text())
 

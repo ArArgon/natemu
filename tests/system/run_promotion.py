@@ -1,28 +1,39 @@
 #!/usr/bin/env python3
 """Directed Variant C hot-page and multiblock region promotion tests.
-
-Writes DIR/promotion.json and DIR/results.json; exit status 1 on any failure.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-from testkit import launch as tk_launch, program_harness  # noqa: E402
-from testkit.launchfile import LaunchFile  # noqa: E402
-import testkit.results as tkr  # noqa: E402
-import argparse, json, struct
+from dataclasses import dataclass  # noqa: E402
+from testkit.driver import Check, Driver, Group, Run  # noqa: E402
+import json, struct
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
-import programs as P, run_slice3_vm as s3, smp  # noqa: E402
+import programs as P, smp  # noqa: E402
+from testkit import program_harness  # noqa: E402
 
 CODE = 0x110000
 STACK_TOP = 0x121000
 SYNC_BASE = 0x280000
 
 
-def _runtime(a):
-    host, release_rt = program_harness.release_build()
-    lf = LaunchFile.load(a.launch)
-    rt = lf.get('engine.runtime')
-    return host, pathlib.Path(rt) if rt else release_rt, lf
+def _drive(ctx, name, text, extra, timeout, shape, sets=None):
+    """One run-program: (status, report or None, the end of its stderr)."""
+    r = ctx.program(Run(name, text, (*(program_harness.CODE_SHAPE if shape else []), *extra), sets=sets or {}, deadline=timeout))
+    return r.status, r.report, r.stderr[-1800:] if r.status == 'timeout' else r.stderr[-2000:]
+
+
+def _oracle_problems(k1):
+    """`debug.translation.check_block_at`: every block lookup by native address compared with a linear search. The lookups must
+    have been compared (the counters are left out of the report when zero) and never differ."""
+    checks, mismatches = (k1.get(f'block_at_oracle_{k}', 0) for k in ('checks', 'mismatches'))
+    return [] if checks >= 1 and mismatches == 0 else [f'block_at oracle: {checks} checks (want >= 1), {mismatches} mismatches (want 0)']
+
+
+def _preemption_problems(c):
+    """At least one of the host's doorbells (`--kicks`) stopped the guest inside a REGION's code."""
+    kicks = c.get('kicks') or {}
+    if kicks.get('stops', 0) >= 1 and kicks.get('stops_exit', 0) >= 1: return []
+    return [f'expected doorbell preemption stop inside REGION (stops_exit >= 1): kicks={kicks}']
 
 
 def _sum_from(start, end):
@@ -89,7 +100,7 @@ def _machine_desc(bodies, mem, cpus):
     return '\n'.join(lines) + '\n'
 
 
-def _run_hot_page_loop(a, host, runtime):
+def _run_hot_page_loop(ctx):
     """Tight Tier-0 loop on one 4 KiB page (never hitting find_from on its own) hits bounded fallback stop
     and promotes to fexc without detached blocks."""
     iters = 80_000_000
@@ -121,8 +132,8 @@ def _run_hot_page_loop(a, host, runtime):
         'if 0',
         'gpr ' + ' '.join(hex(STACK_TOP) if r == 'rsp' else '0x0' for r in P.REGS),
     ]
-    rc, out, err = s3.driver(host, runtime, a.fexc, '\n'.join(lines) + '\n', a.out / 'hot-page-loop',
-                             ['--compile-deadline-ms', '30000'], timeout=60, shape=True, launch=a.launch)
+    rc, out, err = _drive(ctx, 'hot-page-loop', '\n'.join(lines) + '\n',
+                          ['--compile-deadline-ms', '30000'], timeout=60, shape=True)
     if rc != 0 or not out:
         return [f'hot-page-loop exit {rc}: {err.strip()[-500:]}']
     c = out['cpus'][0]
@@ -147,8 +158,7 @@ def _run_hot_page_loop(a, host, runtime):
         problems.append(f"hot-page-loop expected turnover_attempts >= 1 and turnover_committed >= 1: {promo}")
     if c['stats'].get('compiles', 0) < 2:
         problems.append(f"hot-page-loop expected fexc compile of hot loop after turnover (compiles >= 2): stats={c['stats']}")
-    if k1.get('block_at_oracle_mismatches', 0) != 0:
-        problems.append(f"hot-page-loop block_at_oracle_mismatches={k1.get('block_at_oracle_mismatches')}")
+    problems += [f'hot-page-loop {p}' for p in _oracle_problems(k1)]
     if c.get('links_check') != 'ok' or 'check_links ok' not in err:
         problems.append(f"hot-page-loop links_check={c.get('links_check')} stderr_ok={'check_links ok' in err}")
     promo_lines = [json.loads(line.split(' ', 3)[3]) for line in err.splitlines() if line.startswith('natemu-promotion vcpu ')]
@@ -157,7 +167,7 @@ def _run_hot_page_loop(a, host, runtime):
     return problems
 
 
-def _run_hot_page_smp_smc(a, host, runtime):
+def _run_hot_page_smp_smc(ctx):
     """2-vCPU SMP hot-page turnover racing with concurrent SMC (`cache::written`) on the same 4 KiB page."""
     smc_page = 0x2a0000
     smc_data = smc_page + 0xf00
@@ -242,8 +252,8 @@ def _run_hot_page_smp_smc(a, host, runtime):
         halt_rips.append(code_va + len(code_bytes))
 
     mem = _sys_tables_all(2, {}) + [dict(P.zero(SYNC_BASE, 0x1000), capture=False)]
-    rc, out, err = s3.driver(host, runtime, a.fexc, _machine_desc(bodies, mem, cpus), a.out / 'hot-page-smp-smc',
-                             ['--compile-deadline-ms', '30000'], timeout=60, shape=False, launch=a.launch)
+    rc, out, err = _drive(ctx, 'hot-page-smp-smc', _machine_desc(bodies, mem, cpus),
+                          ['--compile-deadline-ms', '30000'], timeout=60, shape=False)
     if rc != 0 or not out:
         return [f'hot-page-smp-smc exit {rc}: {err.strip()[-500:]}']
     problems = []
@@ -268,7 +278,7 @@ def _run_hot_page_smp_smc(a, host, runtime):
     return problems
 
 
-def _run_hot_page_pic_forward(a, host, runtime):
+def _run_hot_page_pic_forward(ctx):
     """CPL-3 shared PIC | TIER0 pages with guarded direct links undergo hot-page turnover to fexc:
     - Phase 1 (Part B): fresh fexc replaces dead PIC stub directly via immediate PIC promotion (`guard_forwards >= 1`).
     - Phase 2 (Part A): dead PIC stub hitting an existing ABS fexc block converts via `check_stub` (`guard_checked >= 1`).
@@ -496,8 +506,8 @@ def _run_hot_page_pic_forward(a, host, runtime):
     c['rflags'] = '0x2'
     c['cr3'] = P.SYS_T(0, 0)
 
-    rc, out, err = s3.driver(host, runtime, a.fexc, _machine_desc(bodies, mem, [c]), a.out / 'hot-page-pic-forward',
-                             ['--compile-deadline-ms', '30000'], timeout=60, shape=False, launch=a.launch)
+    rc, out, err = _drive(ctx, 'hot-page-pic-forward', _machine_desc(bodies, mem, [c]),
+                          ['--compile-deadline-ms', '30000'], timeout=60, shape=False)
     if rc != 0 or not out:
         return [f'hot-page-pic-forward exit {rc}: {err.strip()[-500:]}']
     cpu = out['cpus'][0]
@@ -573,7 +583,7 @@ def _parse_region_lines(err):
     return out
 
 
-def _run_region_hot_page_qual(a, host, runtime, lf):
+def _run_region_hot_page_qual(ctx, lf):
     """Hot integer diamond-loop on one 4 KiB page under `promotion = true`:
     verifies Tier-0 -> Warm -> single turnover -> REGION (or `fexc` -> single turnover -> REGION when `tier0 = false`),
     zero double-turnover / re-turnover, compiles >= 2 Variant C regions, and produces exact checksum."""
@@ -626,8 +636,8 @@ def _run_region_hot_page_qual(a, host, runtime, lf):
         'if 0',
         'gpr ' + ' '.join(hex(STACK_TOP) if r == 'rsp' else '0x0' for r in P.REGS),
     ]
-    rc, out, err = s3.driver(host, runtime, a.fexc, '\n'.join(lines) + '\n', a.out / 'region-hot-page-qual',
-                             ['--compile-deadline-ms', '30000'], timeout=60, shape=True, launch=a.launch)
+    rc, out, err = _drive(ctx, 'region-hot-page-qual', '\n'.join(lines) + '\n',
+                          ['--compile-deadline-ms', '30000'], timeout=60, shape=True)
     if rc != 0 or not out:
         return [f'region-hot-page-qual exit {rc}: {err.strip()[-500:]}']
     c = out['cpus'][0]
@@ -664,14 +674,13 @@ def _run_region_hot_page_qual(a, host, runtime, lf):
     reg_lines = _parse_region_lines(err)
     if not reg_lines or reg_lines[0]['compiles'] < 1 or reg_lines[0]['admission_failures'] != 0:
         problems.append(f"expected natemu-region stderr line with compiles >= 1: {reg_lines}")
-    if k1.get('block_at_oracle_mismatches', 0) != 0:
-        problems.append(f"oracle_mismatches={k1.get('block_at_oracle_mismatches')}")
+    problems += _oracle_problems(k1)
     if c.get('links_check') != 'ok' or 'check_links ok' not in err:
         problems.append(f"links_check={c.get('links_check')} stderr_ok={'check_links ok' in err}")
     return problems
 
 
-def _run_region_loop_stop_fault(a, host, runtime):
+def _run_region_loop_stop_fault(ctx):
     """Single-page `H < A` backward-header loop under `multiblock = true`: exercises doorbell preemption stop at
     `RegionStop`, mid-region `#PF` page-base recovery (`(rip & !0xfff) + site.guest_offset`), and SMC
     invalidation on the same 4 KiB page."""
@@ -789,10 +798,10 @@ def _run_region_loop_stop_fault(a, host, runtime):
         dict(P.zero(kstack_pa, 0x1000), capture=False),
     ]
     c0 = {**P.cpu(0, code_va), 'cpl': 0, 'rflags': '0x2', 'cr3': P.SYS_T(0, 0)}
-    rc, out, err = s3.driver(
-        host, runtime, a.fexc, _machine_desc(bodies, mem, [c0]), a.out / 'region-loop-stop-fault',
+    rc, out, err = _drive(
+        ctx, 'region-loop-stop-fault', _machine_desc(bodies, mem, [c0]),
         ['--compile-deadline-ms', '30000', '--kick-vcpu', '0', '--kicks', '128', '--kick-every-us', '150'],
-        timeout=60, shape=True, launch=a.launch,
+        timeout=60, shape=True,
     )
     if rc != 0 or not out:
         return [f'region-loop-stop-fault exit {rc}: {err.strip()[-500:]}']
@@ -816,19 +825,16 @@ def _run_region_loop_stop_fault(a, host, runtime):
         )
     stats = c['stats']
     k1 = stats['k1']
-    kicks = c.get('kicks') or {}
     if stats.get('region_compiles', 0) < 1 or stats.get('region_admission_failures', 0) != 0:
         problems.append(f"expected region_compiles >= 1 and region_admission_failures == 0: stats={stats}")
-    if kicks.get('stops', 0) < 1 or kicks.get('stops_exit', 0) < 1:
-        problems.append(f"expected doorbell preemption stop inside REGION (stops_exit >= 1): kicks={kicks}")
-    if k1.get('block_at_oracle_mismatches', 0) != 0:
-        problems.append(f"oracle_mismatches={k1.get('block_at_oracle_mismatches')}")
+    problems += _preemption_problems(c)
+    problems += _oracle_problems(k1)
     if c.get('links_check') != 'ok' or 'check_links ok' not in err:
         problems.append(f"links_check={c.get('links_check')} stderr_ok={'check_links ok' in err}")
     return problems
 
 
-def _run_region_sse_avx(a, host, runtime):
+def _run_region_sse_avx(ctx):
     """Pure SSE/AVX hot page (which declines Tier-0 at its very first instruction!) qualifies via `fexc`
     samples -> `REGION`, compiles >= 1 Variant C SSE/AVX region, and produces bit-exact IEEE-754 output."""
     hot_pa = 0x2a0000
@@ -905,8 +911,8 @@ def _run_region_sse_avx(a, host, runtime):
         dict(P.zero(kstack_pa, 0x1000), capture=False),
     ]
     c0 = {**P.cpu(0, code_va), 'cpl': 0, 'rflags': '0x2', 'cr3': P.SYS_T(0, 0)}
-    rc, out, err = s3.driver(host, runtime, a.fexc, _machine_desc(bodies, mem, [c0]), a.out / 'region-sse-avx',
-                             ['--compile-deadline-ms', '30000'], timeout=60, shape=True, launch=a.launch)
+    rc, out, err = _drive(ctx, 'region-sse-avx', _machine_desc(bodies, mem, [c0]),
+                          ['--compile-deadline-ms', '30000'], timeout=60, shape=True)
     if rc != 0 or not out:
         return [f'region-sse-avx exit {rc}: {err.strip()[-500:]}']
     c = out['cpus'][0]
@@ -998,16 +1004,16 @@ def _run_region_sse_avx(a, host, runtime):
         dict(P.zero(out_pa, 0x1000), capture=False),
         dict(P.zero(kstack_pa, 0x1000), capture=False),
     ]
-    rf_sets = tk_launch.sets({
+    rf_sets = {
         'debug.translation.stop_at': 'tail',
         'debug.translation.promotion_interval_us': 500,
         'debug.translation.promotion_warm_threshold': 1,
         'debug.translation.promotion_hot_threshold': 1,
         'debug.translation.promotion_region_threshold': 1,
-    })
-    rc2, out2, err2 = s3.driver(
-        host, runtime, a.fexc, _machine_desc(rf_bodies, rf_mem, [c0]), a.out / 'region-sse-avx-rf-tail',
-        ['--compile-deadline-ms', '30000'], timeout=60, shape=True, launch=a.launch, sets=rf_sets,
+    }
+    rc2, out2, err2 = _drive(
+        ctx, 'region-sse-avx-rf-tail', _machine_desc(rf_bodies, rf_mem, [c0]),
+        ['--compile-deadline-ms', '30000'], timeout=60, shape=True, sets=rf_sets,
     )
     if rc2 != 0 or not out2:
         problems.append(f'region-sse-avx-rf-tail exit {rc2}: {err2.strip()[-500:]}')
@@ -1033,7 +1039,7 @@ def _run_region_sse_avx(a, host, runtime):
     return problems
 
 
-def _run_region_rf_breakpoint(a, host, runtime):
+def _run_region_rf_breakpoint(ctx):
     """Hardware `DR0` execution breakpoint & `RFLAGS.RF` inside a `REGION` (both at `lo < entry` and at
     `entry`), verifying exact hit counts, exact recorded RIPs, and no mis-owned `RF`."""
     hot_pa = 0x2a0000
@@ -1150,8 +1156,8 @@ def _run_region_rf_breakpoint(a, host, runtime):
         dict(P.zero(kstack_pa, 0x1000), capture=False),
     ]
     c0 = {**P.cpu(0, code_va), 'cpl': 0, 'rflags': '0x2', 'cr3': P.SYS_T(0, 0)}
-    rc, out, err = s3.driver(host, runtime, a.fexc, _machine_desc(bodies, mem, [c0]), a.out / 'region-rf-breakpoint',
-                             ['--compile-deadline-ms', '30000'], timeout=60, shape=True, launch=a.launch)
+    rc, out, err = _drive(ctx, 'region-rf-breakpoint', _machine_desc(bodies, mem, [c0]),
+                          ['--compile-deadline-ms', '30000'], timeout=60, shape=True)
     if rc != 0 or not out:
         return [f'region-rf-breakpoint exit {rc}: {err.strip()[-500:]}']
     c = out['cpus'][0]
@@ -1175,7 +1181,7 @@ def _run_region_rf_breakpoint(a, host, runtime):
     return problems
 
 
-def _run_region_b1_exits_and_rmw(a, host, runtime):
+def _run_region_b1_exits_and_rmw(ctx):
     """Track B1 end-to-end VM test (Part 1):
     - `>4` external literal exits (4 hot `svc #LINK` + 2 cold `dispatch_exit` + doorbell preemption),
     - Plain non-LOCK memory RMW (`add qword [rsi], rax`) hitting RO `#PF` with live incoming `CF=1` (`NZCV_SAVED`
@@ -1352,10 +1358,10 @@ def _run_region_b1_exits_and_rmw(a, host, runtime):
         dict(P.zero(kstack_pa, 0x1000), capture=False),
     ]
     c0 = {**P.cpu(0, code_va), 'cpl': 0, 'rflags': '0x2', 'cr3': P.SYS_T(0, 0)}
-    rc, out, err = s3.driver(
-        host, runtime, a.fexc, _machine_desc(bodies, mem, [c0]), a.out / 'region-b1-exits-and-rmw',
+    rc, out, err = _drive(
+        ctx, 'region-b1-exits-and-rmw', _machine_desc(bodies, mem, [c0]),
         ['--compile-deadline-ms', '30000', '--kick-vcpu', '0', '--kicks', '128', '--kick-every-us', '150'],
-        timeout=60, shape=True, launch=a.launch,
+        timeout=60, shape=True,
     )
     if rc != 0 or not out:
         return [f'region-b1-exits-and-rmw exit {rc}: {err.strip()[-500:]}']
@@ -1378,19 +1384,16 @@ def _run_region_b1_exits_and_rmw(a, host, runtime):
         )
     stats = c['stats']
     k1 = stats['k1']
-    kicks = c.get('kicks') or {}
     if stats.get('region_compiles', 0) < 2 or stats.get('region_admission_failures', 0) != 0:
         problems.append(f"expected region_compiles >= 2 and region_admission_failures == 0: stats={stats}")
-    if kicks.get('stops', 0) < 1 or kicks.get('stops_exit', 0) < 1:
-        problems.append(f"expected doorbell preemption stop inside REGION (stops_exit >= 1): kicks={kicks}")
-    if k1.get('block_at_oracle_mismatches', 0) != 0:
-        problems.append(f"oracle_mismatches={k1.get('block_at_oracle_mismatches')}")
+    problems += _preemption_problems(c)
+    problems += _oracle_problems(k1)
     if c.get('links_check') != 'ok' or 'check_links ok' not in err:
         problems.append(f"links_check={c.get('links_check')} stderr_ok={'check_links ok' in err}")
     return problems
 
 
-def _run_region_b1_irred_and_split(a, host, runtime):
+def _run_region_b1_irred_and_split(ctx):
     """Track B1 end-to-end VM test (Part 2):
     - Irreducible 2-entry loop entered through BOTH cycle headers,
     - Oversized single-block loop (>256 native words, 3x inline `pcmpistri`) split mid-block with doorbell preemption."""
@@ -1486,10 +1489,10 @@ def _run_region_b1_irred_and_split(a, host, runtime):
         dict(P.zero(kstack_pa, 0x1000), capture=False),
     ]
     c0 = {**P.cpu(0, code_va), 'cpl': 0, 'rflags': '0x2', 'cr3': P.SYS_T(0, 0)}
-    rc, out, err = s3.driver(
-        host, runtime, a.fexc, _machine_desc(bodies, mem, [c0]), a.out / 'region-b1-irred-and-split',
+    rc, out, err = _drive(
+        ctx, 'region-b1-irred-and-split', _machine_desc(bodies, mem, [c0]),
         ['--compile-deadline-ms', '30000', '--kick-vcpu', '0', '--kicks', '128', '--kick-every-us', '150'],
-        timeout=60, shape=True, launch=a.launch,
+        timeout=60, shape=True,
     )
     if rc != 0 or not out:
         return [f'region-b1-irred-and-split exit {rc}: {err.strip()[-500:]}']
@@ -1509,14 +1512,14 @@ def _run_region_b1_irred_and_split(a, host, runtime):
     k1 = stats['k1']
     if stats.get('region_compiles', 0) < 2 or stats.get('region_admission_failures', 0) != 0:
         problems.append(f"expected region_compiles >= 2 and region_admission_failures == 0: stats={stats}")
-    if k1.get('block_at_oracle_mismatches', 0) != 0:
-        problems.append(f"oracle_mismatches={k1.get('block_at_oracle_mismatches')}")
+    problems += _preemption_problems(c)
+    problems += _oracle_problems(k1)
     if c.get('links_check') != 'ok' or 'check_links ok' not in err:
         problems.append(f"links_check={c.get('links_check')} stderr_ok={'check_links ok' in err}")
     return problems
 
 
-def _run_region_rf_sti_shadow(a, host, runtime):
+def _run_region_rf_sti_shadow(ctx):
     """Fix 1 + [B-RF-STEP]/[B-SHADOW-RESUME] regression test:
     - Phase 1: qualify `loop_rip` (`hot_pa + 1`) as a loop-header `REGION` (`stops[0]` at `PrivateAOffset`).
     - Phase 2: `#PF -> IRETQ (RFLAGS.RF=1, DR7=0)` returning directly to `loop_rip` WITH concurrent async x2APIC IPIs
@@ -1775,10 +1778,9 @@ def _run_region_rf_sti_shadow(a, host, runtime):
         ]
         c0 = {**P.cpu(0, code0_va), 'cpl': 0, 'rflags': '0x2', 'cr3': P.SYS_T(0, 0)}
         c1 = {**P.cpu(1, code1_va), 'cpl': 0, 'rflags': '0x2', 'cr3': P.SYS_T(1, 0)}
-        sets = tk_launch.sets(extra_sets) if extra_sets else ()
-        rc, out, err = s3.driver(
-            host, runtime, a.fexc, _machine_desc(bodies, mem, [c0, c1]), a.out / tag,
-            ['--compile-deadline-ms', '30000'], timeout=90, shape=True, launch=a.launch, sets=sets,
+        rc, out, err = _drive(
+            ctx, tag, _machine_desc(bodies, mem, [c0, c1]),
+            ['--compile-deadline-ms', '30000'], timeout=90, shape=True, sets=extra_sets,
         )
         if rc != 0 or not out:
             return [f'{tag} exit {rc}: {err.strip()[-500:]}']
@@ -1809,8 +1811,7 @@ def _run_region_rf_sti_shadow(a, host, runtime):
         if max_steps is not None and stats.get('steps', 0) >= max_steps:
             probs.append(f"{tag}: REQUEST_STEP storm regressed: steps={stats.get('steps')} (want < {max_steps})")
         k1 = stats['k1']
-        if k1.get('block_at_oracle_mismatches', 0) != 0:
-            probs.append(f"{tag}: oracle_mismatches={k1.get('block_at_oracle_mismatches')}")
+        probs += [f'{tag}: {p}' for p in _oracle_problems(k1)]
         if c.get('links_check') != 'ok' or 'check_links ok' not in err:
             probs.append(f"{tag}: links_check={c.get('links_check')} stderr_ok={'check_links ok' in err}")
         return probs
@@ -1833,47 +1834,28 @@ def _run_region_rf_sti_shadow(a, host, runtime):
     return problems
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, required=True)
-    ap.add_argument('--case', choices=('hot-page-loop', 'hot-page-smp-smc', 'hot-page-pic-forward',
-                                       'region-hot-page-qual', 'region-loop-stop-fault',
-                                       'region-sse-avx', 'region-rf-breakpoint',
-                                       'region-b1-exits-and-rmw', 'region-b1-irred-and-split',
-                                       'region-rf-sti-shadow'), required=True)
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    host, runtime, lf = _runtime(a)
-    if a.case == 'hot-page-loop':
-        problems = _run_hot_page_loop(a, host, runtime)
-    elif a.case == 'hot-page-smp-smc':
-        problems = _run_hot_page_smp_smc(a, host, runtime)
-    elif a.case == 'hot-page-pic-forward':
-        problems = _run_hot_page_pic_forward(a, host, runtime)
-    elif a.case == 'region-hot-page-qual':
-        problems = _run_region_hot_page_qual(a, host, runtime, lf)
-    elif a.case == 'region-loop-stop-fault':
-        problems = _run_region_loop_stop_fault(a, host, runtime)
-    elif a.case == 'region-sse-avx':
-        problems = _run_region_sse_avx(a, host, runtime)
-    elif a.case == 'region-rf-breakpoint':
-        problems = _run_region_rf_breakpoint(a, host, runtime)
-    elif a.case == 'region-b1-exits-and-rmw':
-        problems = _run_region_b1_exits_and_rmw(a, host, runtime)
-    elif a.case == 'region-b1-irred-and-split':
-        problems = _run_region_b1_irred_and_split(a, host, runtime)
-    else:
-        problems = _run_region_rf_sti_shadow(a, host, runtime)
-    print(f"promotion-{a.case}: {'ok' if not problems else problems}", flush=True)
-    report = [{'name': f'promotion-{a.case}', 'problems': problems}]
-    failures = [f'promotion-{a.case}: {p}' for p in problems]
-    (a.out / 'promotion.json').write_text(json.dumps({'report': report}, indent=1) + '\n')
-    tkr.from_report(report, failures).write(a.out / 'results.json')
-    return int(bool(failures))
+TESTS = {'hot-page-loop': _run_hot_page_loop,
+         'hot-page-smp-smc': _run_hot_page_smp_smc,
+         'hot-page-pic-forward': _run_hot_page_pic_forward,
+         'region-hot-page-qual': _run_region_hot_page_qual,
+         'region-loop-stop-fault': _run_region_loop_stop_fault,
+         'region-sse-avx': _run_region_sse_avx,
+         'region-rf-breakpoint': _run_region_rf_breakpoint,
+         'region-b1-exits-and-rmw': _run_region_b1_exits_and_rmw,
+         'region-b1-irred-and-split': _run_region_b1_irred_and_split,
+         'region-rf-sti-shadow': _run_region_rf_sti_shadow}
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+class Promotion(Driver):
+    @dataclass
+    class Params:
+        test: str           # of TESTS
+
+    def groups(self, ctx, case):
+        if case.params.test not in TESTS: raise ValueError(f'no test {case.params.test}')
+        yield Group(f'promotion-{case.params.test}')
+
+    def run(self, ctx, case, group):
+        test = case.params.test
+        problems = TESTS[test](ctx, *([case.launch] if test == 'region-hot-page-qual' else []))
+        ctx.check(Check(group.name, 'fail' if problems else 'match', problems))

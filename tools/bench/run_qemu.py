@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """QEMU TCG baseline for natemu: steady-state ns per guest instruction of the benchmarks in benchmarks.json.
 
-    python3 tools/bench/run_qemu.py --out DIR [--reps 7] [--scale 1.0]
-                                    [--bench int,mem64] [--mults 1,2,4] [--no-linux-user] [--no-system]
+Driver: bench_drivers:MicroQemu (tests/bench/family.toml): parameters reps, scale, bench, mults, linux_user, system.
 
 System TCG (binding yardstick): the Homebrew qemu-system-x86_64 on this Mac boots stub.asm (long mode, 4 KiB identity paging, CPL3)
 and runs the body at N, 2N, 4N iterations (interleaved over repetitions). Linux-user (reference only): the same bytes as a
 tools/reference ELF under the pinned container's QEMU 7.2. Slope of wall time against exact dynamic instruction count (native C
 model) cancels startup. Every run's final GPRs are compared with the model, so a broken benchmark cannot look fast."""
-import argparse, datetime, hashlib, json, os, pathlib, platform, shutil, statistics, subprocess, sys, time, uuid
+import datetime, hashlib, json, os, pathlib, platform, shutil, statistics, subprocess, sys, time, uuid
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE)); sys.path.insert(0, str(HERE.parent / 'reference')); sys.path.insert(0, str(HERE.parent))
 import build_bench as bb
+from host_state import host_state, sh
+import host_state  # noqa: E402
 sys.path.insert(0, str(HERE.parents[1]))
 QEMU_SYS = shutil.which('qemu-system-x86_64') or '/opt/homebrew/bin/qemu-system-x86_64'
 
@@ -28,28 +29,20 @@ USER_FLAGS = ['-cpu', 'max']
 INIT_RCX = 0x7800 + 8        # offset of the rcx slot of the initial-GPR block inside the image
 
 
-def sh(cmd, **kw):
-    r = subprocess.run(cmd, shell=isinstance(cmd, str), capture_output=True, text=True, **kw)
-    return (r.stdout + r.stderr).strip()
-
 def sha(p): return hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest()
 
-def host_state():
-    return {'time': datetime.datetime.now().isoformat(timespec='seconds'), 'uptime': sh('uptime'),
-            'cpu_usage': sh("top -l 2 -n 0 -s 1 | grep 'CPU usage' | tail -1"), 'thermal': sh('pmset -g therm | head -3'),
-            'power': sh('pmset -g batt | head -2'), 'top_cpu': sh('ps -Ao pcpu,comm -r | head -6')}
 
 def manifest(out):
-    info = json.loads(sh(['brew', 'info', '--json=v2', 'qemu']))['formulae'][0]
+    info = json.loads(host_state.sh(['brew', 'info', '--json=v2', 'qemu']))['formulae'][0]
     inst = info['installed'][0]
-    m = {'qemu_system': {'path': str(pathlib.Path(QEMU_SYS).resolve()), 'sha256': sha(QEMU_SYS), 'version': sh([QEMU_SYS, '--version']).splitlines()[0],
+    m = {'qemu_system': {'path': str(pathlib.Path(QEMU_SYS).resolve()), 'sha256': sha(QEMU_SYS), 'version': host_state.sh([QEMU_SYS, '--version']).splitlines()[0],
                          'brew_version': info['versions']['stable'], 'bottle_rebuild': inst.get('bottle_rebuild'), 'installed_with_bottle': inst.get('poured_from_bottle'),
-                         'installed_size_mib': round(int(sh(f"du -sk {pathlib.Path(QEMU_SYS).resolve().parents[1]}").split()[0]) / 1024, 1),
+                         'installed_size_mib': round(int(host_state.sh(f"du -sk {pathlib.Path(QEMU_SYS).resolve().parents[1]}").split()[0]) / 1024, 1),
                          'runtime_dependencies': inst.get('runtime_dependencies')},
          'qemu_user': {'path': str(qemu_user()), 'sha256': sha(qemu_user()), 'note': 'Debian qemu-user-static 1:7.2+dfsg-7+deb12u18+b3 arm64, in the pinned image used by tools/reference/ref.py'},
          'sys_args': SYS_ARGS, 'user_flags': USER_FLAGS,
-         'host': {'chip': sh('sysctl -n machdep.cpu.brand_string'), 'os': sh('sw_vers -productVersion'), 'python': platform.python_version(),
-                  'nasm': sh('nasm -v'), 'cc': sh('cc --version | head -1'), 'ncpu': os.cpu_count()},
+         'host': {'chip': host_state.sh('sysctl -n machdep.cpu.brand_string'), 'os': host_state.sh('sw_vers -productVersion'), 'python': platform.python_version(),
+                  'nasm': host_state.sh('nasm -v'), 'cc': host_state.sh('cc --version | head -1'), 'ncpu': os.cpu_count()},
          'benchmarks_json_sha256': sha(HERE / 'benchmarks.json'), 'stub_asm_sha256': sha(HERE / 'stub.asm')}
     (out / 'manifest.json').write_text(json.dumps(m, indent=1) + '\n')
     return m
@@ -177,18 +170,15 @@ def analyse(b, mults, ns, models, rows):
             'startup_s': stats([p['startup_s'] for p in per]), 'reps': per}
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    ap.add_argument('--out', required=True, type=pathlib.Path); ap.add_argument('--reps', type=int, default=7)
-    ap.add_argument('--scale', type=float, default=1.0); ap.add_argument('--bench'); ap.add_argument('--mults', default='1,2,4')
-    ap.add_argument('--no-linux-user', action='store_true'); ap.add_argument('--no-system', action='store_true')
-    a = ap.parse_args(); out = a.out; out.mkdir(parents=True, exist_ok=True)
+def measure(a) -> dict:
+    """Measures with the options of `a`; writes a.out/results.json and returns it. A run that differs from the model exits."""
+    out = a.out; out.mkdir(parents=True, exist_ok=True)
     mults = [int(x) for x in a.mults.split(',')]
     benches = [b for b in bb.load()['benchmarks'] if not a.bench or b['name'] in a.bench.split(',')]
     logf = open(out / 'run.log', 'a')
     def log(s): print(s, flush=True); logf.write(s + '\n'); logf.flush()
     man = manifest(out); log(f"qemu-system {man['qemu_system']['version']} sha256 {man['qemu_system']['sha256']}")
-    h0 = host_state(); log('host start: ' + json.dumps(h0))
+    h0 = host_state.host_state(); log('host start: ' + json.dumps(h0))
     exe = out / 'build' / 'model'; exe.parent.mkdir(exist_ok=True); bb.build_model(exe)
     ns = build_images(out, benches, mults, a.scale)
     models = {}
@@ -201,7 +191,7 @@ def main():
     if not a.no_linux_user:
         raw, chk = run_user(out, benches, mults, ns, a.reps, models, log)
         result['linux_user'] = {b['name']: analyse(b, mults, ns, models, raw[b['name']]) for b in benches}; result['insn_count_check'] = chk
-    result['host_end'] = host_state()
+    result['host_end'] = host_state.host_state()
     result['expected'] = {f'{k[0]}-n{k[1]}': {'gpr': [f'0x{x:016x}' for x in v[0]], 'insns': v[1]} for k, v in models.items()}
     (out / 'results.json').write_text(json.dumps(result, indent=1) + '\n')
     print(f"\n{'bench':9} {'engine':11} {'insn/it':>7} {'ns/iter':>9} {'ns/insn':>8} {'range%':>7} {'cv%':>5} {'startup s':>9}")
@@ -211,6 +201,4 @@ def main():
             if r: print(f"{b['name']:9} {eng:11} {r['insns_per_iter']:7.3f} {r['ns_per_iter']['median']:9.3f} {r['ns_per_insn']['median']:8.4f} "
                         f"{r['ns_per_insn']['range_pct']:7.2f} {r['ns_per_insn']['cv_pct']:5.2f} {r['startup_s']['median']:9.3f}")
     if result['insn_count_check']: print('instruction-count check (linux-user -d exec vs model):', {k: v['ok'] for k, v in result['insn_count_check'].items()})
-
-if __name__ == '__main__':
-    main()
+    return result

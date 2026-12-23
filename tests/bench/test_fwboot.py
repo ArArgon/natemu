@@ -1,6 +1,7 @@
 """tools/bench/fwboot.py: the console events of a firmware boot and the two emulators' command lines."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import argparse, shutil, tempfile, unittest
+import argparse, contextlib, io, shutil, tempfile, unittest
+from unittest import mock
 import tomli_w
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tools' / 'bench'))
 import fwboot
@@ -58,6 +59,27 @@ class Commands(unittest.TestCase):
     def test_a_warm_boot_names_its_cache_directory_and_a_debug_boot_its_console_file(self):
         lf = fwboot.natemu_launch(self.args(), '/fw', '/d', '/s', 4, '/cache', '/dbg')
         self.assertEqual(lf.get('engine.compile_cache'), '/cache'); self.assertEqual(lf.get('debug.io.debugcon'), '/dbg')
+
+
+class Fill(unittest.TestCase):
+    def main(self, filled):
+        d = tempfile.mkdtemp(); self.addCleanup(shutil.rmtree, d)
+        boots = []
+
+        def one_boot(a, emu, fw, n, tag, cache, timed):
+            boots.append(tag)
+            return dict(emu=emu, arch='x86_64', vcpus=n, phase=tag, reached=filled or timed, contended=[], times={})
+        a = argparse.Namespace(out=d, emu='natemu', launch='/l', disk='/d', vcpus='1', firmware='/fw', phases='warm', reps=1, until='login')
+        with mock.patch.object(fwboot, 'one_boot', one_boot), contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaises(SystemExit) as e:
+            fwboot.campaign(a)
+        return e.exception.code, boots
+
+    def test_a_fill_that_did_not_boot_stops_before_the_timed_boot(self):
+        code, boots = self.main(filled=False)
+        self.assertEqual(boots, ['fill'])
+        self.assertIn('no warm boot is timed', code)
+        self.assertEqual(self.main(filled=True), (0, ['fill', 'warm']))
 
 
 if __name__ == '__main__':

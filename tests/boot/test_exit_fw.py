@@ -2,12 +2,13 @@
 boot mode and the program driver rely on, their 16- and 32-bit code uses only the boot-time interpreter's first-version
 instructions (plan section 1: anything else is a typed stop there), and the judges refuse wrong answers."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import re, subprocess
+import subprocess, tomllib, types
 
 import pytest
 
 import run_exit_fw as fw
 from first_version import disassemble, refused
+from testkit.launchfile import LaunchFile
 
 
 @pytest.fixture(scope='module')
@@ -116,3 +117,33 @@ def test_natemu_firmware_judge_and_bounds():
         assert fw.judge('firmware', n, {**done, 'exit': 'resident'}, want_exit='poweroff')
     assert fw.judge_bounds({'vcpus': [{'decodes': 0, 'shootdowns': 0}, {'decodes': fw.DECODES_MAX + 1, 'shootdowns': 0}]})
     assert fw.judge_bounds({'vcpus': [{'decodes': 0, 'shootdowns': fw.SHOOTDOWNS_MAX + 1}]})
+
+
+def test_every_natemu_case_runs_under_its_launch(tmp_path, monkeypatch):
+    """A natemu case that lost its launch would run without its suite's RAM, watchdog and any hidden host feature."""
+    suites = tomllib.loads((pathlib.Path(__file__).parent / 'family.toml').read_text())['suite']
+    suite = next(s for s in suites if s['name'] == 'exit-fw')
+    natemu = {name: c['params'] for name, c in suite['cases'].items() if c['params']['backend'] == 'natemu'}
+    assert {p['variant'] for p in natemu.values()} == {'firmware', 'program'}
+    used = []
+
+    def started(*args): used.append(LaunchFile.load(args[-1])); return {}
+    for f in ('run_natemu', 'run_natemu_firmware'): monkeypatch.setattr(fw, f, started)
+    for f in ('judge', 'judge_bounds'): monkeypatch.setattr(fw, f, lambda *a, **k: [])
+    monkeypatch.setattr(fw, 'build', lambda out: {})
+    monkeypatch.setattr(fw, 'build_of', lambda name: ('host', 'runtime'))
+    for name, params in natemu.items():
+        out = tmp_path / name; out.mkdir()
+        case = types.SimpleNamespace(params=fw.ExitFw.Params(**params), launch=LaunchFile(suite['launch']))
+        ctx = types.SimpleNamespace(out=out, need=lambda what: 'fexc', check=lambda c: None)
+        for group in fw.ExitFw().groups(ctx, case): fw.ExitFw().run(ctx, case, group)
+        assert len(used) == len(fw.CPUS), name
+        for lf in used:
+            assert lf.get('machine.ram') == '64M' and lf.get('debug.run.watchdog') == 30, name
+        used.clear()
+
+
+def test_the_program_variant_passes_the_launch_to_natemu(tmp_path):
+    cmd = fw.natemu_program_command('host', 'runtime', 'fexc', tmp_path, tmp_path / 'launch.toml')
+    assert cmd[cmd.index('--config') + 1] == str(tmp_path / 'launch.toml')
+    assert cmd[cmd.index('run-program') + 1:][:3] == ['fexc', str(tmp_path / 'program.txt'), str(tmp_path)]

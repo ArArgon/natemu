@@ -5,13 +5,13 @@ import json, pathlib, statistics, subprocess, sys, time
 S = pathlib.Path(__file__).resolve().parent; ROOT = S.parent.parent.parent
 sys.path.insert(0, str(ROOT / 'tools/bench')); sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools/reference'))
 sys.path.insert(0, str(ROOT / 'tests' / 'lib')); import testenv  # noqa: E402 (tests/README.md: the test scripts)
-from testkit import program_harness  # noqa: E402
-import build_bench as bench, run_slice1_vm as vm, ref
+from testkit import driver, program_harness  # noqa: E402
+import build_bench as bench, ref, program_judge
 sys.path.insert(0, str(ROOT))
 from testkit.launch import sets
 fexc, out, reps, n = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
 specs = [tuple(int(x, 0) for x in s.split(':')) for s in sys.argv[5:]]
-host, runtime = program_harness.release_build()
+host, runtime = driver.build('natemu')
 MM = pathlib.Path(__import__('tempfile').gettempdir()) / 'natemu-attr-mm'
 subprocess.run(['cc', '-O2', '-o', str(MM), str(S / 'mm.c')], check=True)   # independent model of the loop's final registers
 b = [x for x in bench.load()['benchmarks'] if x['name'] == 'mem64'][0]
@@ -31,13 +31,13 @@ for stride, pages, off in specs:
              'gpr': [f'0x{g:x}' for g in [0, k, 0, base, 0x301800, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]],
              'memory': [{'addr': 0x300000, 'data': '00' * 8192}, {'addr': base, 'data': '00' * size}], 'insns': b['insns']}
         work = out / p['name']; work.mkdir(parents=True, exist_ok=True)
-        (work / 'program.txt').write_text(vm.description(p))
+        (work / 'program.txt').write_text(program_judge.description(p))
         exp = subprocess.run([str(MM), str(k), str(stride), str(size - 1)], capture_output=True, text=True).stdout.split()
         cases[(stride, pages, off, k)] = (work, [int(x, 16) for x in exp])
 def run(key):
     work, exp = cases[key]
     t0 = time.perf_counter()
-    r = subprocess.run([host, *sets({'debug.run.watchdog': 600}), runtime, 'run-program', fexc, work / 'program.txt', work], capture_output=True, text=True)
+    r = program_harness.start(program_harness.command(host, runtime, fexc, work / 'program.txt', work, sets=sets({'debug.run.watchdog': 600})))
     dt = time.perf_counter() - t0
     s = json.loads(r.stdout); g = [ref.num(v) for v in s['gpr']]
     assert s['stop'] == 'reached' and [g[0], g[8], g[6]] == exp, (key, s['stop'], s['reason'], g[0], g[8], g[6], exp)

@@ -2,8 +2,7 @@
 """An installer run to its end under QEMU with the stock OVMF as ROM, then a fresh boot of the installed disk (OVMF plan stage 5,
 experiment S5a: is persistent variable storage needed for M3's exit?).
 
-    tests/boot/run_fw_install.py --distro debian --out DIR [--vcpus N] [--iso-device virtio|cdrom] [--keep-disk]
-    tests/boot/run_fw_install.py --distro debian --backend natemu --launch LAUNCH --stub NATEMU --out DIR ...
+The driver FwInstall; a case's `params` say the distribution, the backend and the rest (family.toml).
 
 `--backend natemu` (plan stage 4, D1) runs both launches under natemu's UEFI boot instead (the 24 MHz image,
 NATEMU_INPUT_OVMF_24MHZ, the case's launch file with `machine.on_reset = "exit"` as QEMU's `-no-reboot`) with one variables
@@ -11,7 +10,7 @@ file for the VM (`[boot.uefi] nvram`, DIR/vm.nvram): natemu creates it at the in
 variables into it when the installer's reboot ends the run, so the boot entry the installer wrote is there at the second
 launch, which must boot the installed system by it (case fw-install-debian-noremovable-natemu: no removable-media loader).
 `--guest-checks` then logs in at that login prompt as root and checks the machine as the fw-debian cases do
-(run_fw_boot.GUEST_SCRIPT: SMBIOS vendor, nproc, root on /dev/vda, ...): result `<case>/guest`. `--net` gives the VM a NIC
+(firmware_guest.GUEST_SCRIPT: SMBIOS vendor, nproc, root on /dev/vda, ...): result `<case>/guest`. `--net` gives the VM a NIC
 (natemu's slirp NAT, QEMU's user network) and answers that install from the distribution's own mirrors: a network install,
 not reproducible (the mirrors change); its cases are labelled so.
 
@@ -35,22 +34,27 @@ the image is ROM, so OVMF keeps its variables in RAM and loses them at power-off
    distribution's own loader from the shell (`FS0:\\EFI\\<dir>\\shimx64.efi`) as a diagnostic.
 
 Results (DIR/results.json): `<case>/install` (the installer ended by itself after its last step), `<case>/fresh-boot` (the
-installed disk reached a login prompt with no variables: the answer S5a asks, judged against `--expect-fresh-boot`), and,
+installed disk reached a login prompt with no variables: the answer S5a asks, judged against `--expect-fresh-boot`;
+`no-login` needs the firmware's own "no bootable option" or its shell, not merely the lack of a login), and,
 when the shell came up, `<case>/shell-launch` (recorded, not judged). DIR/summary.json has the answers and times; each launch's
 COM1 log and what the run typed are in DIR/install/ and DIR/boot/ (serial.log, transcript.txt). At the end, pass or fail, the
 run's temporaries are deleted (owner): the target disk, the seed disk and its answers file, natemu's variables file; only logs,
 COM1 and results stay. --keep-disk, or a framework run that keeps outputs (TESTKIT_KEEP_OUTPUTS=1), keeps them."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import testkit.results as tkr  # noqa: E402
-import argparse, json, os, re, struct, time, uuid
+import json, os, re, struct, time, uuid
+import copy, dataclasses, types
+from dataclasses import dataclass
 
 from testkit.launchfile import LaunchFile
-import run_fw_boot as fb        # Session (a VM on a pty), plain(): the boot cases' own
-import fwboot                   # CREDENTIALS: the root password the boot cases use
+from firmware_guest import FADT_GAS, VENDOR, guest_checks, guest_fields, judge_guest
+from testkit.cloud_image import CREDENTIALS
+from testkit.pty_session import NatemuCmd, Session, cmd_text, plain
+from testkit import artifacts
+from testkit.driver import Check, Driver, Group, build
 
 RAM_MIB = 2048
 TARGET_BYTES = 10 << 30
-ROOT_PASSWORD = fwboot.CREDENTIALS['passwd.plaintext-password.root']
+ROOT_PASSWORD = CREDENTIALS['passwd.plaintext-password.root']
 
 
 # --- the answers -------------------------------------------------------------------------------------------------------
@@ -402,7 +406,7 @@ def qemu(args, ovmf: pathlib.Path, disks: list) -> list:
     return cmd
 
 
-def natemu(args, ovmf: pathlib.Path, disks: list, work: pathlib.Path, tag: str) -> fb.NatemuCmd:
+def natemu(args, ovmf: pathlib.Path, disks: list, work: pathlib.Path, tag: str) -> NatemuCmd:
     """natemu's UEFI boot of `disks` (virtio-PCI or SATA CD-ROM, in order) with the VM's variables file: the case's launch
     (a reset ends the run there: `machine.on_reset = "exit"`) with the firmware, the vCPUs, the disks and, with --net, the NIC."""
     lf = LaunchFile.load(args.launch).set('boot.uefi.image', str(ovmf)).set('boot.uefi.nvram', str(work / 'vm.nvram')).set('machine.vcpus', args.vcpus)
@@ -415,7 +419,7 @@ def natemu(args, ovmf: pathlib.Path, disks: list, work: pathlib.Path, tag: str) 
         else:
             raise SystemExit(f'unknown disk kind {kind!r}')
     if args.net: lf.table['nic'] = [{'id': 'net0'}]                # slirp: the host's network, NAT
-    return fb.NatemuCmd(args.stub, lf)
+    return NatemuCmd(args.stub, lf)
 
 
 def vm(args, ovmf: pathlib.Path, disks: list, work: pathlib.Path, tag: str) -> list:
@@ -423,10 +427,10 @@ def vm(args, ovmf: pathlib.Path, disks: list, work: pathlib.Path, tag: str) -> l
 
 
 def launch(cmd, work: pathlib.Path, tag: str):
-    (work / f'{tag}.command.txt').write_text(fb.cmd_text(cmd) + '\n')
-    print(f'{tag}:', fb.cmd_text(cmd), flush=True)
+    (work / f'{tag}.command.txt').write_text(cmd_text(cmd) + '\n')
+    print(f'{tag}:', cmd_text(cmd), flush=True)
     sub = work / tag; sub.mkdir(exist_ok=True)
-    return fb.Session(cmd, sub)
+    return Session(cmd, sub)
 
 
 DIALOG_STALL = 180        # seconds a critical dialog ([!!]: an answer the preseed did not give, a failed step) may stand silent
@@ -492,15 +496,20 @@ def install(args, d, ovmf, iso, target, seed, work) -> dict:
     return {'diffs': diffs, 'seconds': round(secs), 'end': how, 'rc': rc, 'dialogs': titles[-12:]}
 
 
-SHELL_RE = r'Shell> |UEFI Interactive Shell'
 NO_BOOT_RE = r'BdsDxe: No bootable option or device was found'     # this OVMF build does not fall to its shell by itself
 # The installed system's getty on COM1 ("s5a login: "). Its kernel boots `quiet` (Debian's default), so there may be no
 # "Linux version" line before it; the hostname is the one the answers set, so the installer's own screens never match.
 LOGIN_RE = r'\bs5a(?:\.\S+)? login: '
 BOOT_LINE = r'BdsDxe: (?:loading|starting|failed)[^\n]*'
 # Operating system commands (ESC ] ... BEL or ST):Fedora 45's systemd marks each shell command with one (OSC 3008) on
-# the line of the command's first output, which run_fw_boot.plain() leaves in place.
+# the line of the command's first output, which testkit.pty_session.plain() leaves in place.
 OSC = re.compile(rb'\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)')
+
+
+def answer_ok(reached: str, expect: str) -> bool:
+    """Is the fresh boot's end the answer `expect`? `login`: a login prompt. `no-login`: the firmware said it has nothing to
+    boot (its words, or its shell); a VM that ended ('exited') or said nothing in time ('cap') answers neither."""
+    return reached == 'login' if expect == 'login' else reached in ('no bootable option', 'shell')
 
 
 def fresh_boot(args, d, ovmf, target, work, esp: list) -> dict:
@@ -516,8 +525,8 @@ def fresh_boot(args, d, ovmf, target, work, esp: list) -> dict:
             if re.search(LOGIN_RE, t):
                 got = 'login'
                 if args.guest_checks:
-                    s.pos, k = len(t), len(s.raw); fb.guest_checks(s)
-                    out['guest'] = fb.guest_fields(fb.plain(OSC.sub(b'', s.raw[k:])))
+                    s.pos, k = len(t), len(s.raw); guest_checks(s)
+                    out['guest'] = guest_fields(plain(OSC.sub(b'', s.raw[k:])))
                 break
             if re.search(r'Shell> ', t): got = 'shell'; break
             if re.search(NO_BOOT_RE, t): got = 'no bootable option'; break
@@ -551,84 +560,91 @@ def fresh_boot(args, d, ovmf, target, work, esp: list) -> dict:
     return out
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--distro', choices=sorted(DISTROS), required=True)
-    ap.add_argument('--vcpus', type=int, default=2)
-    ap.add_argument('--iso-device', choices=('virtio', 'cdrom'), default='virtio')
-    ap.add_argument('--expect-fresh-boot', choices=('login', 'no-login'), default='login',
-                    help='the answer the fresh boot (no variables) must give: login (the default) or no-login (a known need)')
-    ap.add_argument('--grub-timeout', type=int, default=600, help='seconds to the ISO\'s GRUB menu')
-    ap.add_argument('--install-cap', type=int, default=6000, help='seconds the installation may take')
-    ap.add_argument('--stall', type=int, default=1200, help='seconds of COM1 silence that end the installation as stuck')
-    ap.add_argument('--boot-cap', type=int, default=600, help='seconds to a login prompt or the shell on the fresh boot')
-    ap.add_argument('--removable', choices=('default', 'yes', 'no'), default='default',
-                    help='debian: answer "Force GRUB installation to the EFI removable media path?" (default: the installer\'s own)')
-    ap.add_argument('--guest-checks', action='store_true',
-                    help='at the fresh boot\'s login prompt, log in as root and check the machine (run_fw_boot.GUEST_SCRIPT)')
-    ap.add_argument('--net', action='store_true', help='a NIC on the host\'s network and the distribution\'s own mirror (not reproducible)')
-    ap.add_argument('--keep-disk', action='store_true', help='keep the target disk (DIR/target.raw), the seed disk and the variables file')
-    ap.add_argument('--backend', choices=('qemu', 'natemu'), default='qemu')
-    ap.add_argument('--stub'); ap.add_argument('--launch', type=pathlib.Path)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    args = ap.parse_args()
-    if args.backend == 'natemu' and not (args.launch and args.stub): raise SystemExit('--backend natemu needs --launch and --stub')
-    work = args.out; work.mkdir(parents=True, exist_ok=True)
-    d = DISTROS[args.distro]()
-    d.removable = {'default': None, 'yes': True, 'no': False}[args.removable]
-    d.net = args.net
-    ovmf = pathlib.Path(os.environ['NATEMU_INPUT_OVMF_24MHZ' if args.backend == 'natemu' else 'NATEMU_INPUT_OVMF']) / 'OVMF.fd'
-    (work / 'vm.nvram').unlink(missing_ok=True)          # natemu's: a new VM, created from the image's variables
-    iso = d.iso = pathlib.Path(os.environ[d.iso_env]) / d.iso_file
-    target = work / 'target.raw'
-    target.unlink(missing_ok=True)
-    with open(target, 'wb') as f: f.truncate(TARGET_BYTES)        # sparse: no block is written until the installer writes
-    seed = d.seed(work)
-    case = f'fw-install-{d.name}' + ('-noremovable' if args.removable == 'no' else '') + ('-net' if args.net else '') + f'-{args.backend}' + ('-cdrom' if args.iso_device == 'cdrom' else '')
-    results, summary = [], {'case': case, 'iso': str(iso), 'iso_device': args.iso_device, 'vcpus': args.vcpus, 'ram_mib': RAM_MIB}
-    try:
-        inst = install(args, d, ovmf, iso, target, seed, work)
-        summary['install'] = {k: v for k, v in inst.items() if k != 'diffs'}
-        results.append({'name': f'{case}/install', 'outcome': 'fail' if inst['diffs'] else 'match', 'diffs': inst['diffs']})
-        try: esp = list_esp(target)
-        except (ValueError, OSError) as e: esp, summary['esp_error'] = [], str(e)
-        (work / 'esp.txt').write_text(''.join(f'{p}\t{"" if sz is None else sz}\n' for p, sz in esp))
-        summary['esp'] = [p for p, sz in esp if sz is not None and p.lower().endswith(('.efi', '.csv'))]
-        print('ESP:', summary['esp'] or summary.get('esp_error'), flush=True)
-        if not inst['diffs']:
-            boot = fresh_boot(args, d, ovmf, target, work, esp)
-            summary['fresh_boot'] = boot
-            ok = boot['reached'] == 'login'
-            want = args.expect_fresh_boot == 'login'
-            what = 'with the variables the installation left' if args.backend == 'natemu' else 'with no variables'
-            diffs = [] if ok == want else [
-                f"fresh boot {what}: {boot['reached']} (want {args.expect_fresh_boot}); firmware: {' | '.join(boot['firmware_lines'])[:500]}"]
-            # natemu: the boot manager started exactly the installer's own entry (its description, e.g. "debian" or "Fedora",
-            # with its loader under \\EFI\\<loader_dir>), first and alone; when the installer was told not to write the
-            # removable-media path, the disk must not have that loader to fall back to.
-            if args.backend == 'natemu' and ok:
-                starts = [l for l in boot['firmware_lines'] if l.startswith('BdsDxe: starting ')]
-                if len(starts) != 1 or not re.match(rf'BdsDxe: starting Boot[0-9A-F]{{4}} "{d.entry}" from .*\\EFI\\{d.loader_dir}\\', starts[0], re.I):
-                    diffs.append(f"the fresh boot did not start the installer's entry \"{d.entry}\" alone: {boot['firmware_lines']}")
-                if args.removable == 'no' and any(p.upper() == '\\EFI\\BOOT\\BOOTX64.EFI' for p, _ in esp):
-                    diffs.append('the ESP has the removable-media loader \\EFI\\BOOT\\BOOTX64.EFI: the fresh boot does not show the entry was needed')
-            results.append({'name': f'{case}/fresh-boot', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
-            if args.guest_checks and ok:
-                g = fb.judge_guest(boot.get('guest', {}), fb.VENDOR[args.backend], args.vcpus, fb.FADT_GAS.get(args.backend))
-                results.append({'name': f'{case}/guest', 'outcome': 'fail' if g else 'match', 'diffs': g})
-            if 'shell_launch' in boot:
-                results.append({'name': f'{case}/shell-launch', 'outcome': 'match' if boot['shell_launch'] == 'login' else 'fail',
-                                'diffs': [] if boot['shell_launch'] == 'login' else [f"{boot['shell_tried']} from the shell: {boot['shell_launch']}"]})
-    finally:
-        if not (args.keep_disk or os.environ.get('TESTKIT_KEEP_OUTPUTS') == '1'):
-            for f in (target, seed, work / 'preseed.cfg', work / 'ks.cfg', work / 'vm.nvram'): f.unlink(missing_ok=True)
-    (work / 'summary.json').write_text(json.dumps(summary, indent=1) + '\n')
-    tkr.from_entries(results).write(work / 'results.json')
-    for r in results: print(f"{r['name']}: {'pass' if r['outcome'] == 'match' else 'FAIL ' + '; '.join(r['diffs'])}", flush=True)
-    print('summary:', json.dumps(summary), flush=True)
-    return 0 if all(r['outcome'] == 'match' for r in results) else 1
+def case_name(args) -> str:
+    return f'fw-install-{args.distro}' + ('-noremovable' if args.removable == 'no' else '') + ('-net' if args.net else '') + f'-{args.backend}' + ('-cdrom' if args.iso_device == 'cdrom' else '')
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+class FwInstall(Driver):
+    @dataclass
+    class Params:
+        distro: str                             # debian or fedora
+        backend: str = 'qemu'                   # qemu or natemu
+        vcpus: int = 2
+        iso_device: str = 'virtio'              # virtio or cdrom
+        expect_fresh_boot: str = 'login'        # the answer the fresh boot (no variables) must give: login or no-login
+        grub_timeout: int = 600                 # seconds to the ISO's GRUB menu
+        install_cap: int = 6000                 # seconds the installation may take
+        stall: int = 1200                       # seconds of COM1 silence that end the installation as stuck
+        boot_cap: int = 600                     # seconds to a login prompt or the shell on the fresh boot
+        removable: str = 'default'              # debian: default, yes or no (the EFI removable media path)
+        guest_checks: bool = False              # at the fresh boot's login prompt, log in as root and check the machine
+        net: bool = False                       # a NIC on the host's network and the distribution's own mirror
+        keep_disk: bool = False                 # keep the target disk, the seed disk and the variables file
+
+    def groups(self, ctx, case):
+        name = case_name(case.params)
+        checks = ('install', 'fresh-boot', *(('guest',) if case.params.guest_checks else ()), 'shell-launch')
+        yield Group(name, tuple(f'{name}/{c}' for c in checks))
+
+    def run(self, ctx, case, group):
+        args = types.SimpleNamespace(**dataclasses.asdict(case.params))
+        work = ctx.out / 'vm'; work.mkdir(parents=True, exist_ok=True)
+        args.launch = args.stub = None
+        if args.backend == 'natemu':
+            args.stub = artifacts.natemu().stub
+            lf = copy.deepcopy(case.launch).set('engine.fexc', str(ctx.need('fexc'))).set('engine.runtime', str(build('natemu')[1]))
+            args.launch = lf.save(ctx.out / 'natemu-launch.toml')
+        d = DISTROS[args.distro]()
+        d.removable = {'default': None, 'yes': True, 'no': False}[args.removable]
+        d.net = args.net
+        ovmf = ctx.need('ovmf-24mhz' if args.backend == 'natemu' else 'ovmf') / 'OVMF.fd'
+        media = {'debian': 'debian-netinst', 'fedora': 'fedora-server'}[args.distro]
+        os.environ[d.iso_env] = str(ctx.need(media))
+        (work / 'vm.nvram').unlink(missing_ok=True)          # natemu's: a new VM, created from the image's variables
+        iso = d.iso = pathlib.Path(os.environ[d.iso_env]) / d.iso_file
+        target = work / 'target.raw'
+        target.unlink(missing_ok=True)
+        with open(target, 'wb') as f: f.truncate(TARGET_BYTES)        # sparse: no block is written until the installer writes
+        seed = d.seed(work)
+        case = case_name(args)
+        results, summary = [], {'case': case, 'iso': str(iso), 'iso_device': args.iso_device, 'vcpus': args.vcpus, 'ram_mib': RAM_MIB}
+        try:
+            inst = install(args, d, ovmf, iso, target, seed, work)
+            summary['install'] = {k: v for k, v in inst.items() if k != 'diffs'}
+            results.append({'name': f'{case}/install', 'outcome': 'fail' if inst['diffs'] else 'match', 'diffs': inst['diffs']})
+            try: esp = list_esp(target)
+            except (ValueError, OSError) as e: esp, summary['esp_error'] = [], str(e)
+            (work / 'esp.txt').write_text(''.join(f'{p}\t{"" if sz is None else sz}\n' for p, sz in esp))
+            summary['esp'] = [p for p, sz in esp if sz is not None and p.lower().endswith(('.efi', '.csv'))]
+            print('ESP:', summary['esp'] or summary.get('esp_error'), flush=True)
+            if not inst['diffs']:
+                boot = fresh_boot(args, d, ovmf, target, work, esp)
+                summary['fresh_boot'] = boot
+                what = 'with the variables the installation left' if args.backend == 'natemu' else 'with no variables'
+                diffs = [] if answer_ok(boot['reached'], args.expect_fresh_boot) else [
+                    f"fresh boot {what}: {boot['reached']} (want {args.expect_fresh_boot}); firmware: {' | '.join(boot['firmware_lines'])[:500]}"]
+                # natemu: the boot manager started exactly the installer's own entry (its description, e.g. "debian" or "Fedora",
+                # with its loader under \\EFI\\<loader_dir>), first and alone; when the installer was told not to write the
+                # removable-media path, the disk must not have that loader to fall back to.
+                ok = boot['reached'] == 'login'
+                if args.backend == 'natemu' and ok:
+                    starts = [l for l in boot['firmware_lines'] if l.startswith('BdsDxe: starting ')]
+                    if len(starts) != 1 or not re.match(rf'BdsDxe: starting Boot[0-9A-F]{{4}} "{d.entry}" from .*\\EFI\\{d.loader_dir}\\', starts[0], re.I):
+                        diffs.append(f"the fresh boot did not start the installer's entry \"{d.entry}\" alone: {boot['firmware_lines']}")
+                    if args.removable == 'no' and any(p.upper() == '\\EFI\\BOOT\\BOOTX64.EFI' for p, _ in esp):
+                        diffs.append('the ESP has the removable-media loader \\EFI\\BOOT\\BOOTX64.EFI: the fresh boot does not show the entry was needed')
+                results.append({'name': f'{case}/fresh-boot', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
+                if args.guest_checks and ok:
+                    g = judge_guest(boot.get('guest', {}), VENDOR[args.backend], args.vcpus, FADT_GAS.get(args.backend))
+                    results.append({'name': f'{case}/guest', 'outcome': 'fail' if g else 'match', 'diffs': g})
+                if 'shell_launch' in boot:
+                    results.append({'name': f'{case}/shell-launch', 'outcome': 'match' if boot['shell_launch'] == 'login' else 'fail',
+                                    'diffs': [] if boot['shell_launch'] == 'login' else [f"{boot['shell_tried']} from the shell: {boot['shell_launch']}"]})
+        finally:
+            if not (args.keep_disk or os.environ.get('TESTKIT_KEEP_OUTPUTS') == '1'):
+                for f in (target, seed, work / 'preseed.cfg', work / 'ks.cfg', work / 'vm.nvram'): f.unlink(missing_ok=True)
+        (work / 'summary.json').write_text(json.dumps(summary, indent=1) + '\n')
+        print('summary:', json.dumps(summary), flush=True)
+        for r in results: ctx.check(Check(r['name'], r['outcome'], r['diffs']))
+        if f'{case}/shell-launch' not in [r['name'] for r in results]:      # recorded only when the firmware ended in its shell
+            ctx.check(Check(f'{case}/shell-launch', 'unsupported', note='the firmware\'s shell did not come up'))

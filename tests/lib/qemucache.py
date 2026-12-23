@@ -13,10 +13,10 @@ strike (never served), a second fresh timeout for the same key with no finished 
 is served only to a caller whose limit is at most the one observed. Other exit statuses are never stored. An unreadable row or
 database is a miss (reported once on stderr), never an error.
 
-Where it applies: every runner that imports tests/smp/run_slice3_vm.py or tests/system/run_i5b.py (K1 and the PIC modes, slice 3's
+Where it applies: every runner that installs it or imports one that does (tests/smp/run_slice3_vm.py, tests/system/run_i5b.py; K1 and the PIC modes, slice 3's
 corpora, kicks, events and system, x1, x3, m2, l3, l4, r1, s4, capacity, vector_split_smp ...), including their stress steps,
 whose QEMU references are deterministic final states. Not wrapped: runs with extra QEMU arguments (a serial file the caller
-reads back), and the benchmarks' and smp.py's own calls (timing, determinism samples), which never import this module.
+reads back), and the benchmarks' and run_smp.py's calls (timing, determinism samples), which never import this module.
 Stored in NATEMU_STATE_ROOT/qemu-cache.sqlite (else NATEMU_RAW_ROOT; no persistence without either; WAL; NATEMU_QEMU_CACHE=off disables it,
 e.g. for a final gate)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)

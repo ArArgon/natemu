@@ -1,206 +1,179 @@
-# The faults family's runner cases: each runs one script in this folder (or tests/lib) unchanged, with its inputs from
-# the framework's input root and its QEMU answers locked in tests.lock (docs/dev/testing.md, tests/README.md).
+# The faults family: each suite's driver is a class of a file in this folder; QEMU's answers are locked in tests.lock
+# (docs/dev/testing.md, tests/README.md).
 [family]
 name = "faults"
 covers = ["crates/**", "third_party/FEX", "tools/**", "tests/faults/**", "tests/lib/**", "tests/smp/compat_limits.py", "tests/smp/compat_smp_limits.py", "tests/smp/run_slice3_vm.py", "tests/system/k1_expected.py", "tests/system/run_k1.py"]
 
+# MXCSR.DE per SSE form with the host's real FEAT_AFP, every case judged exactly (i5a-de-m2f and -m2a above hide AFP). Only
+# on a Mac with AFP: a suite of its own because the matrix is per suite; elsewhere it is not-runnable, never hidden.
 [[suite]]
-name = "faults"
-kind = "judged"
-harness = "runner"
-params = { timeout = 3600 }
+name = "faults-afp"
+driver = "i5a_de_faults:I5aDe"
+uses = ["natemu", "fexc"]
+matrix = { "host.afp" = [true] }
+launch = { machine = { ram = "2G" } }
+[suite.cases."i5a-de"]
+needs = { perf = true }
 
-# What every case of the suite runs with; the framework renders it to {out}/launch.toml (docs/dev/testing.md, "A case's launch").
-# run-program's machine, spelled out (its default RAM); cases add what differs.
-[suite.launch]
-machine = { ram = "2G" }
+# Page faults inside loops against QEMU's signal context (run_slice2_faults.py), at each block size. loopfaults-i2-*: the I2
+# string instructions faulting mid-string (gen_i2.py --flow, its overlapping REP MOVS included;
+# docs/restructure/bulk-rep-plan.md 9.3).
+[[suite]]
+name = "loopfaults"
+driver = "slice2_faults:Slice2Faults"
+uses = ["natemu", "fexc"]
+launch = { machine = { ram = "2G" } }
+batch = 500
+[suite.cases."loopfaults-default"]
+smoke = 32
+[suite.cases."loopfaults-1"]
+params = { size = "1" }
+[suite.cases."loopfaults-2"]
+params = { size = "2" }
+[suite.cases."loopfaults-i2-default"]
+uses = ["corpus-i2-flow"]
+params = { corpus = "corpus-i2-flow" }
+[suite.cases."loopfaults-i2-1"]
+uses = ["corpus-i2-flow"]
+params = { corpus = "corpus-i2-flow", size = "1" }
 
-[suite.cases."faults@1"]
-argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000", "python3", "tests/faults/run_slice1_faults.py", "--shard", "1/5", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-smoke = true
+[[suite]]
+name = "probes"
+batch = 32
+driver = "slice2_probes:Slice2Probes"
+uses = ["natemu", "fexc", "nasm", "fex-asm"]
+launch = { machine = { ram = "2G" } }
+[suite.cases."probes"]
+needs = { perf = true }
+smoke = 32
 
-[suite.cases."faults@2"]
-argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000", "python3", "tests/faults/run_slice1_faults.py", "--shard", "2/5", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+# run_slice1_faults.py's cases, as a driver (testkit/driver.py).
+[[suite]]
+name = "slice1"
+driver = "slice1_faults:Slice1Faults"
+uses = ["natemu", "fexc"]
+matrix = { "param.max_block" = [0, 1] }
+launch = { machine = { ram = "2G" } }
+batch = 500
+[suite.cases.slice1]
+uses = ["corpus-slice1"]
+params = { corpus = "corpus-slice1", access_slices = 5, guest_state_alias = "0xffff407abcde0000" }
+smoke = 32
+why_long = "7,917 cases, each its own program and page or table mutation, in a natemu-host of its own"
+[suite.cases.i7]
+uses = ["corpus-i7"]
+params = { corpus = "corpus-i7", access_slices = 2, probes = false }
+smoke = 32
+why_long = "as slice1, over the 6,313 cases of the FS and GS segment-override corpus"
 
-[suite.cases."faults@3"]
-argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000", "python3", "tests/faults/run_slice1_faults.py", "--shard", "3/5", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."faults@4"]
-argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000", "python3", "tests/faults/run_slice1_faults.py", "--shard", "4/5", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."faults@5"]
-argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000", "python3", "tests/faults/run_slice1_faults.py", "--shard", "5/5", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."i7-faults@1"]
-argv = ["tests/faults/run_slice1_faults.py", "--no-probes", "{raw}/i7-corpus-20261103-01/programs.json", "--shard", "1/2", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-smoke = true
-
-[suite.cases."i7-faults@2"]
-argv = ["tests/faults/run_slice1_faults.py", "--no-probes", "{raw}/i7-corpus-20261103-01/programs.json", "--shard", "2/2", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."i6-faults"]
-argv = ["tests/faults/run_i6_faults.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-smoke = true
-
-[suite.cases."i8-faults"]
-argv = ["tests/faults/run_i8_faults.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-smoke = true
-
-[suite.cases."i9-faults"]
-argv = ["tests/faults/run_i9_faults.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-smoke = true
-
-[suite.cases."i10-faults"]
-argv = ["tests/faults/run_i10_faults.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-smoke = true
-
+[[suite]]
+name = "i5c"
+driver = "i5c_faults:I5c"
+uses = ["natemu", "fexc"]
+launch = { machine = { ram = "2G" } }
+batch = 500
 [suite.cases."i5c"]
-argv = ["tests/faults/run_i5c.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-smoke = true
-
-[suite.cases."i6b-cases"]
-argv = ["tests/faults/run_i6b.py", "cases", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-smoke = true
-
-[suite.cases."faults-1@1"]
-argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000", "python3", "tests/faults/run_slice1_faults.py", "--max-block", "1", "--shard", "1/5", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."faults-1@2"]
-argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000", "python3", "tests/faults/run_slice1_faults.py", "--max-block", "1", "--shard", "2/5", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."faults-1@3"]
-argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000", "python3", "tests/faults/run_slice1_faults.py", "--max-block", "1", "--shard", "3/5", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."faults-1@4"]
-argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000", "python3", "tests/faults/run_slice1_faults.py", "--max-block", "1", "--shard", "4/5", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."faults-1@5"]
-argv = ["env", "NATEMU_TEST_GUEST_STATE_ALIAS=0xffff407abcde0000", "python3", "tests/faults/run_slice1_faults.py", "--max-block", "1", "--shard", "5/5", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."i7-faults-1@1"]
-argv = ["tests/faults/run_slice1_faults.py", "--no-probes", "--max-block", "1", "{raw}/i7-corpus-20261103-01/programs.json", "--shard", "1/2", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."i7-faults-1@2"]
-argv = ["tests/faults/run_slice1_faults.py", "--no-probes", "--max-block", "1", "{raw}/i7-corpus-20261103-01/programs.json", "--shard", "2/2", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."i6-faults-1"]
-argv = ["tests/faults/run_i6_faults.py", "--max-block", "1", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-smoke = true
-
-[suite.cases."i8-faults-1"]
-argv = ["tests/faults/run_i8_faults.py", "--max-block", "1", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."i9-faults-1"]
-argv = ["tests/faults/run_i9_faults.py", "--max-block", "1", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."i10-faults-1"]
-argv = ["tests/faults/run_i10_faults.py", "--max-block", "1", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
+smoke = 32
 [suite.cases."i5c-1"]
-argv = ["tests/faults/run_i5c.py", "--max-block", "1", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."i6b-cases-1"]
-argv = ["tests/faults/run_i6b.py", "cases", "--max-block", "1", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
+params = { max_block = 1 }
 [suite.cases."i5c-m2f"]
-argv = ["tests/faults/run_i5c.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 launch = { debug.translation.hide_features = ["afp"] }
-
-[suite.cases."i5a-de-m2f"]
-argv = ["tests/faults/run_i5a_de.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation.hide_features = ["afp"] }
-needs = { perf = true }
-
-[suite.cases."i6-faults-m2f"]
-argv = ["tests/faults/run_i6_faults.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation.hide_features = ["afp"] }
-
-[suite.cases."i8-faults-m2f"]
-argv = ["tests/faults/run_i8_faults.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-launch = { debug.translation.hide_features = ["afp"] }
-
 [suite.cases."i5c-m2a"]
-argv = ["tests/faults/run_i5c.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 launch = { debug.translation.hide_features = ["afp"], engine.fp = "accurate" }
 
+[[suite]]
+name = "i5a-de"
+driver = "i5a_de_faults:I5aDe"
+uses = ["natemu", "fexc"]
+launch = { machine = { ram = "2G" } }
+[suite.cases."i5a-de-m2f"]
+launch = { debug.translation.hide_features = ["afp"] }
+needs = { perf = true }
 [suite.cases."i5a-de-m2a"]
-argv = ["tests/faults/run_i5a_de.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 launch = { debug.translation.hide_features = ["afp"], engine.fp = "accurate" }
 needs = { perf = true }
 
+[[suite]]
+name = "i6-faults"
+driver = "run_i6_faults:I6Faults"
+uses = ["natemu", "fexc"]
+launch = { machine = { ram = "2G" } }
+batch = 500
+[suite.cases."i6-faults"]
+smoke = 32
+[suite.cases."i6-faults-1"]
+params = { max_block = 1 }
+smoke = 32
+[suite.cases."i6-faults-m2f"]
+launch = { debug.translation.hide_features = ["afp"] }
 [suite.cases."i6-faults-m2a"]
-argv = ["tests/faults/run_i6_faults.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 launch = { debug.translation.hide_features = ["afp"], engine.fp = "accurate" }
 
+[[suite]]
+name = "i8-faults"
+driver = "run_i8_faults:I8Faults"
+uses = ["natemu", "fexc"]
+launch = { machine = { ram = "2G" } }
+batch = 500
+[suite.cases."i8-faults"]
+smoke = 32
+[suite.cases."i8-faults-1"]
+params = { max_block = 1 }
+[suite.cases."i8-faults-m2f"]
+launch = { debug.translation.hide_features = ["afp"] }
 [suite.cases."i8-faults-m2a"]
-argv = ["tests/faults/run_i8_faults.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 launch = { debug.translation.hide_features = ["afp"], engine.fp = "accurate" }
 
-[suite.cases."loopfaults-default@1"]
-argv = ["tests/faults/run_slice2_faults.py", "--sizes", "default", "--shard", "1/3", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
+[[suite]]
+name = "i9-faults"
+driver = "run_i9_faults:I9Faults"
+uses = ["natemu", "fexc"]
+launch = { machine = { ram = "2G" } }
+batch = 500
+[suite.cases."i9-faults"]
+smoke = 32
+[suite.cases."i9-faults-1"]
+params = { max_block = 1 }
+
+[[suite]]
+name = "i10-faults"
+driver = "run_i10_faults:I10Faults"
+uses = ["natemu", "fexc"]
+launch = { machine = { ram = "2G" } }
+batch = 500
+[suite.cases."i10-faults"]
+smoke = 32
+[suite.cases."i10-faults-1"]
+params = { max_block = 1 }
+
+[[suite]]
+name = "i6b"
+driver = "run_i6b:I6b"
+uses = ["natemu", "fexc", "perf-runtime"]
+launch = { machine = { ram = "2G" } }
+batch = 500
+[suite.cases."i6b-cases"]
+smoke = true
+[suite.cases."i6b-cases-1"]
+params = { max_block = 1 }
 smoke = true
 
-[suite.cases."loopfaults-default@2"]
-argv = ["tests/faults/run_slice2_faults.py", "--sizes", "default", "--shard", "2/3", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."loopfaults-default@3"]
-argv = ["tests/faults/run_slice2_faults.py", "--sizes", "default", "--shard", "3/3", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."loopfaults-1@1"]
-argv = ["tests/faults/run_slice2_faults.py", "--sizes", "1", "--shard", "1/3", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."loopfaults-1@2"]
-argv = ["tests/faults/run_slice2_faults.py", "--sizes", "1", "--shard", "2/3", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."loopfaults-1@3"]
-argv = ["tests/faults/run_slice2_faults.py", "--sizes", "1", "--shard", "3/3", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."loopfaults-2@1"]
-argv = ["tests/faults/run_slice2_faults.py", "--sizes", "2", "--shard", "1/3", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."loopfaults-2@2"]
-argv = ["tests/faults/run_slice2_faults.py", "--sizes", "2", "--shard", "2/3", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."loopfaults-2@3"]
-argv = ["tests/faults/run_slice2_faults.py", "--sizes", "2", "--shard", "3/3", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-# I2 string instructions faulting mid-string (gen_i2.py --flow, its overlapping REP MOVS included), at block sizes
-# default and 1 in each shard, against QEMU's signal context (docs/restructure/bulk-rep-plan.md 9.3).
-[suite.cases."loopfaults-i2@1"]
-argv = ["tests/faults/run_slice2_faults.py", "--programs", "{raw}/i2-corpus/flow/programs.json", "--sizes", "default", "1", "--shard", "1/6", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."loopfaults-i2@2"]
-argv = ["tests/faults/run_slice2_faults.py", "--programs", "{raw}/i2-corpus/flow/programs.json", "--sizes", "default", "1", "--shard", "2/6", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."loopfaults-i2@3"]
-argv = ["tests/faults/run_slice2_faults.py", "--programs", "{raw}/i2-corpus/flow/programs.json", "--sizes", "default", "1", "--shard", "3/6", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."loopfaults-i2@4"]
-argv = ["tests/faults/run_slice2_faults.py", "--programs", "{raw}/i2-corpus/flow/programs.json", "--sizes", "default", "1", "--shard", "4/6", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."loopfaults-i2@5"]
-argv = ["tests/faults/run_slice2_faults.py", "--programs", "{raw}/i2-corpus/flow/programs.json", "--sizes", "default", "1", "--shard", "5/6", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."loopfaults-i2@6"]
-argv = ["tests/faults/run_slice2_faults.py", "--programs", "{raw}/i2-corpus/flow/programs.json", "--sizes", "default", "1", "--shard", "6/6", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-
-[suite.cases."probes@1"]
-argv = ["tests/faults/run_slice2_probes.py", "--shard", "1/2", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-needs = { perf = true }
-smoke = true
-
-[suite.cases."probes@2"]
-argv = ["tests/faults/run_slice2_probes.py", "--shard", "2/2", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
-needs = { perf = true }
-
-# Directed regression test for Tier-0 second-page RMW #PF recovery preserving live arithmetic flags (`cf_inv` = false/true).
+[[suite]]
+name = "tier0-rmw"
+driver = "run_tier0_rmw_fault:Tier0RmwFault"
+uses = ["natemu", "fexc", "nasm"]
+launch = { machine = { ram = "2G" } }
+batch = 500
 [suite.cases."tier0-rmw-split-flags"]
-argv = ["tests/faults/run_tier0_rmw_fault.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 launch = { debug.translation = { tier0 = true, promotion = false } }
 smoke = true
 
-# Directed regression test for direct-to-SRA 4 KiB page-crossing load #PF recovery in fexc.
+[[suite]]
+name = "fexc-load-sra"
+driver = "run_fexc_load_sra_fault:FexcLoadSraFault"
+uses = ["natemu", "fexc", "nasm"]
+launch = { machine = { ram = "2G" } }
+batch = 500
 [suite.cases."fexc-load-sra-fault"]
-argv = ["tests/faults/run_fexc_load_sra_fault.py", "--launch", "{launch}", "--fexc", "{fexc}", "--out", "{out}"]
 launch = { debug.translation = { tier0 = false, promotion = false } }
 smoke = true

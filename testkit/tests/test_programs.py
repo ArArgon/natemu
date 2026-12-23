@@ -91,11 +91,13 @@ def _host(tmp_path):
 
 def test_programs_passes_the_framework_cache(tmp_path, monkeypatch):
     """run-program gets the framework's compile cache and the FP mode as natemu-host --set words, before its runtime."""
-    import run_slice1_vm as v1
+    import program_judge
+    from testkit import family, launch, settings
     n = _host(tmp_path)
-    monkeypatch.setattr(v1, 'description', lambda p: 'program')
+    monkeypatch.setattr(program_judge, 'description', lambda p: 'program')
     monkeypatch.setattr(programs.artifacts, 'compile_cache', lambda n: tmp_path / 'cc')
-    vm = programs.Programs._run_natemu(n, tmp_path / 'fexc', {'name': 'p'}, programs.Programs.sets(n, 'accurate'),
+    vm = programs.Programs._run_natemu(n, tmp_path / 'fexc', {'name': 'p'}, launch.sets(settings.flat(programs.Programs.settings(
+        tmp_path / 'cc', family.Variant((('engine.fp', 'accurate'),))).base)),
                                        tmp_path / 'w', None)
     assert vm.startswith('natemu-host exit 3')
     argv = json.loads((tmp_path / 'natemu-host.argv').read_text())
@@ -106,7 +108,8 @@ def test_programs_passes_the_framework_cache(tmp_path, monkeypatch):
 def test_hidden_feature_reaches_run_program(tmp_path, monkeypatch):
     """A host.afp = false variant on a Mac with AFP: every run-program of the batch hides AFP (the placement's setting),
     or the variant would pass while running with AFP."""
-    from testkit import family, lock
+    from testkit import family, lock, runloop
+    monkeypatch.setattr(runloop, 'run_dir', lambda config: tmp_path)
     p = {'name': 'p1'}
     monkeypatch.setattr(programs, 'build_input', lambda fam, name: (tmp_path, [p]))
     monkeypatch.setattr(programs, 'corpus_hash', lambda ps: 'h')
@@ -116,7 +119,7 @@ def test_hidden_feature_reaches_run_program(tmp_path, monkeypatch):
     monkeypatch.setattr(programs.artifacts, 'fexc', lambda: tmp_path / 'fexc')
     monkeypatch.setattr(programs.artifacts, 'compile_cache', lambda n: tmp_path / 'cc')
     seen = []
-    monkeypatch.setattr(programs.Programs, '_run_natemu', staticmethod(lambda n, fexc, p, sets, work, mb: (seen.append(sets), 'x')[1]))
+    monkeypatch.setattr(programs.Programs, '_run_natemu', staticmethod(lambda n, fexc, p, sets, work, mb, confirm: (seen.append(sets), 'x')[1]))
     suite = types.SimpleNamespace(name='s', input='i', judge=None)
     place = family.Placement(True, (('debug.translation.hide_features', ('afp',)),), (('afp', 'hidden'),))
     it = types.SimpleNamespace(fam=None, suite=suite, case='p1', nodeid='p1', place=place,

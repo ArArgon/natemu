@@ -1,12 +1,14 @@
-"""run_web_tooling's console parsing and verdict, and guest_userland's appended cpio and timing-log summary."""
+"""run_web_tooling's console parsing and verdict, the appended cpio, and perf_log's timing-log summary."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import json, shutil, sys, unittest
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
-import guest_userland as gu
+import perf_log
 import run_web_tooling as w
+from testkit import guest_boot
+import web_tooling_output  # noqa: E402
 
 
-def console(tools=w.TOOLS, gm='2.35', rc=0, cpus=4, end=True):
+def console(tools=web_tooling_output.TOOLS, gm='2.35', rc=0, cpus=4, end=True):
     lines = [f'WTB-BEGIN cpus={cpus} node=v20.19.2 MemTotal: 4000212 kB', 'WTB Running Web Tooling Benchmark v0.5.3…',
              'WTB -------------------------------------']
     lines += [f'WTB {t:>14}: {1 + i / 10:5.2f} runs/s' for i, t in enumerate(tools)]
@@ -20,17 +22,17 @@ def console(tools=w.TOOLS, gm='2.35', rc=0, cpus=4, end=True):
 class Parse(unittest.TestCase):
     def test_every_tool_the_geometric_mean_and_the_guest(self):
         r = w.parse(console())
-        self.assertEqual(list(r['tools']), w.TOOLS)
+        self.assertEqual(list(r['tools']), web_tooling_output.TOOLS)
         self.assertEqual((r['tools']['acorn'], r['tools']['uglify-js'], r['geomean']), (1.0, 2.7, 2.35))
         self.assertEqual((r['max_rss_mib'], r['rc'], r['cpus'], r['node'], r['uptime']), (696, 0, 4, 'v20.19.2', 438.26))
         self.assertEqual(w.problems(r, 4), [])
 
     def test_a_boot_that_did_not_finish_does_not_count(self):
-        self.assertEqual(w.problems(w.parse(console(tools=w.TOOLS[:17], gm=None, end=False)), 4),
+        self.assertEqual(w.problems(w.parse(console(tools=web_tooling_output.TOOLS[:17], gm=None, end=False)), 4),
                          ['no WTB-END line', 'tools missing: uglify-js', 'no geometric mean'])
         self.assertEqual(w.problems(w.parse(console(rc=1)), 4), ['node exit status 1'])
         self.assertEqual(w.problems(w.parse(console(cpus=1)), 4), ['guest saw 1 CPUs, not 4'])
-        self.assertEqual(w.problems(w.parse(console(tools=w.TOOLS + ['jquery'])), 4), ['unknown tools: jquery'])
+        self.assertEqual(w.problems(w.parse(console(tools=web_tooling_output.TOOLS + ['jquery'])), 4), ['unknown tools: jquery'])
 
 
 class Rerun(unittest.TestCase):
@@ -40,11 +42,11 @@ class Rerun(unittest.TestCase):
         runs = w.split_runs(text)
         self.assertEqual([(r['run'], len(r['tools']), r['geomean']) for r in runs], [(1, 18, 2.35), (2, 6, None)])
         self.assertIn('lebab', runs[0]['tools']); self.assertNotIn('lebab', runs[1]['tools'])
-        self.assertIn('0.00', w.runs_lines([{**runs[0]}, {**runs[1], 'tools': {'acorn': 0.001}}])[-18])
+        self.assertIn('0.00', web_tooling_output.runs_lines([{**runs[0]}, {**runs[1], 'tools': {'acorn': 0.001}}])[-18])
 
     def test_stamped_lines_cut_the_timing_log_per_run_and_per_tool(self):
         import tempfile
-        from sample_report import bucket_names
+        from perf_log import bucket_names
         nb = len(bucket_names()); g = bucket_names().index('guest')
         with tempfile.TemporaryDirectory() as d:
             d = pathlib.Path(d)
@@ -65,7 +67,7 @@ class Rerun(unittest.TestCase):
                          [(20.0, True, {'guest': 20.0}, 20, {'guest': 20}), (30.0, True, {'guest': 30.0}, 30, {'guest': 30})])
         self.assertEqual([r['windows']['acorn']['wall_s'] for r in runs], [10.0, 20.0])
         self.assertEqual(runs[1]['windows']['acorn']['counters']['page_faults'], 40)
-        self.assertTrue(any(l.startswith('  acorn run 2: wall 20.0 s') for l in w.runs_lines(runs)))
+        self.assertTrue(any(l.startswith('  acorn run 2: wall 20.0 s') for l in web_tooling_output.runs_lines(runs)))
 
     def test_the_bundle_runs_its_suite_again_when_it_completes(self):
         import re
@@ -88,7 +90,7 @@ class PerfSummary(unittest.TestCase):
     def test_vcpu_lines_summed_and_buckets_as_shares_of_cpu_ns(self):
         log = '\n'.join(['mark main 1', 'snap 2 0 0', vcpu(0, 1000, 250, 230, 9000, 100, 4, 20),
                          vcpu(1, 3000, 750, 690, 1000, 300, 6, 60), 'pool {"published":1}', 'mark destroyed 3']) + '\n'
-        s = gu.perf_summary(log)
+        s = perf_log.perf_summary(log)
         self.assertEqual((s['vcpus'], s['cpu_ns'], s['halted_ns']), (2, 4000, 10000))
         self.assertEqual(list(s['buckets']), ['guest', 'shadow', 'abort', 'host', 'tlb'])   # largest first, no halted
         self.assertEqual((s['buckets']['shadow']['ns'], s['buckets']['shadow']['share'], s['buckets']['abort']['share']), (1000, 0.25, 0.23))
@@ -100,29 +102,29 @@ class PerfSummary(unittest.TestCase):
         # The host bucket (400 ns over both vCPUs) by what the vCPU thread did on the host: no `run`, no empty part.
         self.assertEqual(s['host_split'], {'translate': {'ns': 300, 'of_host': 0.75}, 'log': {'ns': 20, 'of_host': 0.05},
                                            'unaccounted': {'ns': 80, 'of_host': 0.2}})
-        text = '\n'.join(gu.perf_lines(s))
+        text = '\n'.join(perf_log.perf_lines(s))
         self.assertIn('shadow        25.0%', text)
         self.assertIn('host bucket 0.00 s: translate 75%, log 5%, unaccounted 20%', text)
         self.assertIn('CR3 loads 10', text)
 
     def test_a_log_without_vcpu_lines_has_no_summary(self):
-        self.assertIsNone(gu.perf_summary('mark main 1\nsnap 2 0\n'))
-        self.assertIn('no vcpu lines', gu.perf_lines(None)[0])
+        self.assertIsNone(perf_log.perf_summary('mark main 1\nsnap 2 0\n'))
+        self.assertIn('no vcpu lines', perf_log.perf_lines(None)[0])
 
 
 class Sampling(unittest.TestCase):
     def test_the_stamper_marks_each_pattern_once_and_waits_for_a_whole_line(self):
         import tempfile
         f = pathlib.Path(tempfile.mkdtemp()) / 'm.tsv'
-        st = gu.Stamper(f, w.MARKS)
+        st = guest_boot.Stamper(f, w.MARKS)
         st.feed('boot\nWTB-KTEXT ffffffff81000000\nWTB-BEG', 5)
         st.feed('boot\nWTB-KTEXT ffffffff81000000\nWTB-BEGIN cpus=4\nWTB acorn: 1 runs/s\n', 7)
         st.feed('boot\nWTB-KTEXT ffffffff81000000\nWTB-BEGIN cpus=4\nWTB acorn: 1 runs/s\nWTB-END uptime=1\nWTB-END uptime=2\n', 9)
         st.close()
         self.assertEqual(f.read_text(), '5\tNATEMU-BENCH-KTEXT ffffffff81000000\n7\tNATEMU-BENCH-START\n9\tNATEMU-BENCH-END\n')
-        import sample_report, sample_symbols
+        import sample_symbols
         self.assertEqual(sample_symbols.ktext(f), (0xffffffff81000000, None))
-        self.assertEqual([n for n, *_ in sample_report.marker_windows(sample_report.read_markers(f), 20)], ['boot', 'run1', 'after'])
+        self.assertEqual([n for n, *_ in perf_log.marker_windows(perf_log.read_markers(f), 20)], ['boot', 'run1', 'after'])
 
     def test_natemu_command_samples_only_when_asked(self):
         import argparse
@@ -130,8 +132,8 @@ class Sampling(unittest.TestCase):
         d = pathlib.Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, d, True)
         (d / 'launch.toml').write_text(tomli_w.dumps({'engine': {'fexc': 'f', 'runtime': 'r', 'compile_cache': 'off'}}))
         a = argparse.Namespace(natemu='n', launch=d / 'launch.toml', kernel='k', vcpus=4, ram=4, natemu_set=[])
-        self.assertIsNone(gu.natemu_command(a, 'i', 'c', d / 's.serial').launch.get('debug.profile.name'))
-        vm = gu.natemu_command(a, 'i', 'c', d / 's.serial', 'p', sample=('o/x', 250))
+        self.assertIsNone(guest_boot.natemu_command(a, 'i', 'c', d / 's.serial').launch.get('debug.profile.name'))
+        vm = guest_boot.natemu_command(a, 'i', 'c', d / 's.serial', 'p', sample=('o/x', 250))
         self.assertEqual((vm.launch.get('debug.profile.name'), vm.launch.get('debug.profile.interval_us'), vm.launch.get('debug.run.perf_log')),
                          ('o/x', 250, 'p'))
 
@@ -163,7 +165,7 @@ class Sampling(unittest.TestCase):
                         mock.patch.object(sample_symbols, 'zstd_tool', lambda: mode):
                     d = pathlib.Path(tempfile.mkdtemp())
                     (d / 'userland.cpio.zst').write_bytes(packed + pad)      # padded to 4 bytes, as the recipes'
-                    got = gu.elf_image(d / 'userland.cpio.zst', d / 'userland.cpio')
+                    got = sample_symbols.elf_image(d / 'userland.cpio.zst', d / 'userland.cpio')
                     files = sample_symbols.cpio_files((d / 'userland.cpio').read_bytes())
                     self.assertEqual((got['files'], sorted(files)), (2, ['usr/bin/node', 'usr/lib/libxul.so']))
                     self.assertEqual(list(d.glob('*.cpio')), [d / 'userland.cpio'])      # the decompressed copy is gone
@@ -171,7 +173,7 @@ class Sampling(unittest.TestCase):
                     mock.patch.object(sample_symbols, 'zstd_tool', lambda: mode):
                 d = pathlib.Path(tempfile.mkdtemp())
                 (d / 'userland.cpio.zst').write_bytes(packed + b'\0x')      # not zeros after the frame: refused
-                with self.assertRaises(SystemExit): gu.elf_image(d / 'userland.cpio.zst', d / 'userland.cpio')
+                with self.assertRaises(SystemExit): sample_symbols.elf_image(d / 'userland.cpio.zst', d / 'userland.cpio')
 
 
 class Tail(unittest.TestCase):
@@ -183,7 +185,7 @@ class Tail(unittest.TestCase):
 
     def test_report_handles_non_perf_natemu_and_qemu(self):
         base = {'name': 'web-tooling-qemu', 'emu': 'qemu', 'qemu': '0123456789abcdef00', 'vcpus': 4, 'ram_gib': 4,
-                'seconds': 312.5, 'tools': {t: 1.0 for t in w.TOOLS}, 'geomean': 1.23, 'max_rss_mib': 512, 'perf': None}
+                'seconds': 312.5, 'tools': {t: 1.0 for t in web_tooling_output.TOOLS}, 'geomean': 1.23, 'max_rss_mib': 512, 'perf': None}
         md = w.report(base)
         self.assertIn('qemu 0123456789abcdef', md)
         self.assertIn('| **geometric mean** | **1.23** |', md)

@@ -6,8 +6,10 @@
     campaign, bench, debug   only suites declaring that tier (`tier = "campaign"`); debug: profiling workloads, whose
               output is where the time goes, not a score (docs/dev/testing.md, "The debug tier")
 
-Unit suites run in every tier (R6.3a). A changed file matching a `shared` rule of tests/selection.toml selects every
-family's smoke cases. A changed file no rule claims is listed, never guessed at.
+Unit suites run in every tier (R6.3a), but one with `when_changed = [GLOB, ...]` only if a file matching it differs from
+main (the framework's own tests), or if there is no main to compare with. A changed file matching a `shared` rule of tests/selection.toml selects every
+family's smoke cases. A changed file no rule claims is listed, never guessed at. In the smoke tier alone, a driver's case
+runs its smoke checks; the affected tier, which small changes merge on, runs every check of the same cases.
 """
 import functools
 import re
@@ -75,13 +77,22 @@ def keep(item: CaseItem, tier: str, chosen: set) -> bool:
     if t in OPT_IN: return False
     if item.suite.kind == 'units' or tier == 'gate': return True
     if item.get_closest_marker('smoke'): return True
-    return tier == 'affected' and item.fam.name in chosen
+    return tier == 'affected' and (item.whole_smoke_case or item.fam.name in chosen)
+
+
+@functools.cache
+def due(when: tuple, base: str | None = None) -> bool:
+    """Whether a suite with this `when_changed` runs."""
+    if not when: return True
+    try: return any(matches(f, when) for f in changed_files(base))
+    except pytest.UsageError: return True
 
 
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(session, config, items):
     tier = config.getoption('tier') or ('gate' if config.getoption('gate') else None)
-    if tier is None or config.getoption('testkit_worker'): return
+    if config.getoption('testkit_worker'): return
+    if tier is None: return
     chosen = set()
     tr = config.pluginmanager.get_plugin('terminalreporter')
     if tier == 'affected':
@@ -94,12 +105,18 @@ def pytest_collection_modifyitems(session, config, items):
                 tr.write_line(f'testkit: {len(unmapped)} changed file(s) no family covers (widen with --tier gate or name them):')
                 for f in unmapped[:20]: tr.write_line(f'    {f}')
     kept = [i for i in items if not isinstance(i, CaseItem) or keep(i, tier, chosen)]
+    idle = {i for i in kept if isinstance(i, CaseItem) and not due(tuple(i.suite.extra.get('when_changed', ())), config.getoption('base'))}
+    kept = [i for i in kept if i not in idle]
+    if idle and tr:
+        tr.write_line(f'testkit: not run, nothing they cover changed since main: {", ".join(sorted({f"{i.fam.name}/{i.suite.name}" for i in idle}))}')
     from testkit import plugin
     if (first := plugin.run_to_complete(config)) is not None:     # --complete RUN: only what that run could not run
-        missing = {n for n, o in first.items() if o == 'not-runnable'}
-        kept = [i for i in kept if i.nodeid in missing]
-        if tr: tr.write_line(f'testkit: completing {config.getoption("complete")}: {len(kept)} of its {len(missing)} not-runnable tests selected here')
-    dropped = [i for i in items if i not in kept]
+        missing = {n for n, o in first.items() if o == 'not-runnable'} | {i.nodeid for i in kept if i.nodeid not in first}
+        # (a case that could not run some of its own tests here, `case::test`, runs whole)
+        kept = [i for i in kept if i.nodeid in missing or any(m.startswith(i.nodeid + '::') for m in missing)]
+        if tr: tr.write_line(f'testkit: completing {config.getoption("complete")}: {len(kept)} of the {len(missing)} tests it did not run selected here')
+    chosen_items = set(kept)
+    dropped = [i for i in items if i not in chosen_items]
     if dropped: config.hook.pytest_deselected(items=dropped)
     items[:] = kept
     if not kept and tr:

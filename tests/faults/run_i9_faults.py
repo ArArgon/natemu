@@ -4,7 +4,7 @@
 same program cut before the instruction (run_i8_faults' harness; QEMU user mode cannot set CR0/CR4 and its fault state lacks
 the x87/MMX registers).
 
-    tests/faults/run_i9_faults.py --fexc FEXC --out DIR [--max-block N] [--only SUBSTR]
+One check per case (the driver I9Faults below, testkit/driver.py).
 
 Expected (SDM Vol.2 per instruction; Vol.3 Table 12-1 and 6.15):
   - #PF (CR2 the first faulting byte in address order; error P | W | U), #GP(0) for a non-canonical operand or one straddling
@@ -24,15 +24,18 @@ Expected (SDM Vol.2 per instruction; Vol.3 Table 12-1 and 6.15):
   - MASKMOVQ completes with TOP zero and all tags valid (focused byte-mask/fault tests: run_maskmovq.py).
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-from testkit import program_harness  # noqa: E402
-import argparse, json, pathlib, sys
+import pathlib, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools/reference'))
-import run_slice1_vm as vm1, ref
-import run_i8_faults as i8, fp_deviations as dev
-from run_i5a_faults import D, CODE, NONCANON
+import ref, program_judge
+import simd_fault_program
+from dataclasses import dataclass
+import types
+import functools
+from testkit.driver import Check, Driver, Group, build
+from simd_fault_program import D, CODE, NONCANON
 
-case = i8.case
+case = simd_fault_program.case
 X87PRE = ['fninit', 'fld1', 'fldpi']   # TOP 6, two valid tags: an MMX instruction must leave them so when it faults
 
 # (name, instruction, bytes accessed, alignment required, store)
@@ -160,7 +163,7 @@ def cases():
     out.append(case('f3f2-0f38f6', '.byte 0xf3, 0xf2, 0x0f, 0x38, 0xf6, 0xca', [], UD))
     # #AC at CPL 3 (CR0.AM, RFLAGS.AC): the operand's size (SDM Vol.3 6.15 Interrupt 17).
     head = ['mov rax, cr0', 'bts rax, 18', 'mov cr0, rax']
-    nop_at = CODE + len(ref.assemble('\n'.join(i8.YMMH + head)))
+    nop_at = CODE + len(ref.assemble('\n'.join(simd_fault_program.YMMH + head)))
     for tag, insn, ac in [('movbe16-1', 'movbe cx, word ptr [rdi + 1]', True), ('movbe32-2', 'movbe ecx, dword ptr [rdi + 2]', True),
                           ('movbe64-4', 'movbe rcx, qword ptr [rdi + 4]', True), ('movbe64-8', 'movbe rcx, qword ptr [rdi + 8]', False),
                           ('movbe32-st-2', 'movbe dword ptr [rdi + 2], ecx', True), ('movq-mm-4', 'movq mm1, qword ptr [rdi + 4]', True),
@@ -191,29 +194,22 @@ def cases():
     return out
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True); ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, required=True, help='the launch file (the framework renders it from the case\'s family.toml)')
-    ap.add_argument('--max-block', type=int); ap.add_argument('--no-build', action='store_true'); ap.add_argument('--only')
-    a = ap.parse_args()
-    host, runtime = (ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else program_harness.release_build()
+def check_case(a, host, runtime, c):
+    """The problems of one case."""
     seen = {}
-    run0 = i8.run
+    run0 = simd_fault_program.run
     def run(a_, h, r, c, lines, tag):   # keep each run's state: the x87/MMX comparison below
         vm, offsets, err = run0(a_, h, r, c, lines, tag)
         seen[tag] = vm
         return vm, offsets, err
-    i8.run = run
-    results, bad = [], 0
-    for c in cases():
-        if a.only and a.only not in c['name']: continue
+    simd_fault_program.run = run
+    try:
         seen.clear()
         if isinstance(c['want'], list) and c['want'][0] in ('x87', 'mm'):   # runs to its hlt; the x87/MMX state after it
-            lines = c['pre'] + c['lines'] + i8.AFTER
+            lines = c['pre'] + c['lines'] + simd_fault_program.AFTER
             vm, offsets, err = run(a, host, runtime, c, lines, c['name'])
             if vm is None: problems = [f'driver: {err}']
-            elif not vm1.at_hlt(vm, CODE + offsets[-1]): problems = [f"did not reach hlt: {vm['stop']} {vm['reason']} {vm['fault']}"]
+            elif not program_judge.at_hlt(vm, CODE + offsets[-1]): problems = [f"did not reach hlt: {vm['stop']} {vm['reason']} {vm['fault']}"]
             elif c['want'][0] == 'x87':
                 got = (int(vm['x87']['top']), int(vm['x87']['ftw'], 0))
                 problems = [] if got == tuple(c['want'][1:]) else [f'TOP, tag byte {got}, want {tuple(c["want"][1:])}']
@@ -221,17 +217,38 @@ def main():
                 got = int(vm['x87']['mm'][c['want'][1]], 0)
                 problems = [] if got == c['want'][2] else [f"mm{c['want'][1]} {got:#x}, want {c['want'][2]:#x}"]
         else:
-            problems = i8.judge(a, host, runtime, c)
+            problems = simd_fault_program.judge(a, host, runtime, c)
         vm, cut = seen.get(c['name']), seen.get(c['name'] + '-cut')
         if vm and cut and isinstance(c['want'], list) and isinstance(c['want'][0], int) and vm['x87'] != cut['x87']:
             problems.append(f"x87/MMX state changed at the fault: {vm['x87']} vs {cut['x87']}")
-        bad += bool(problems)
-        results.append({'name': c['name'], 'insn': c['insn'], 'ok': not problems, 'problems': problems})
-        if problems: print('FAIL', c['name'], '; '.join(problems)[:400], flush=True)
-    dev.write_results(a.out / 'results.json', results)
-    print(f'{len(results)} cases, {len(results) - bad} as expected, {bad} not')
-    sys.exit(1 if bad else 0)
+    finally:
+        simd_fault_program.run = run0
+    return problems
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+
+@functools.cache
+def _by_name():
+    """{check name: case}; some gating rows of two forms share a name, so the second is NAME#2."""
+    out = {}
+    for c in cases():
+        n, k = c['name'], 1
+        while n in out: k += 1; n = f"{c['name']}#{k}"
+        out[n] = c
+    simd_fault_program.assemble_cases(out.values())
+    return out
+
+
+class I9Faults(Driver):
+    @dataclass
+    class Params:
+        max_block: int = 0                      # instructions per block; 0: no cap
+
+    def groups(self, ctx, case):
+        for name in _by_name(): yield Group(name)
+
+    def run(self, ctx, case, group):
+        c = _by_name()[group.name]
+        a = types.SimpleNamespace(fexc=ctx.need('fexc'), out=ctx.out, launch=ctx.launch_file, max_block=case.params.max_block)
+        host, runtime = build('natemu')
+        problems = check_case(a, host, runtime, c)
+        ctx.check(Check(group.name, 'fail' if problems else 'match', [str(p) for p in problems]))

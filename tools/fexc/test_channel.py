@@ -2,12 +2,12 @@
 """fexc --serve --channel FD (perf chunk 21) from the server's side, as a client the host is not (test_serve.py covers the
 payloads over the pipe; the host's tests and replays cover its own client):
 
-    test_channel.py FEXC
+Run by the framework (tests/static/fexc_channel.py).
 
 Replies through the channel equal the pipe's (a few requests, both serve modes); a reply over the reply cap
 (`--channel-reply-cap`) is an error reply, not a crash; an empty request, stdin's EOF and a request over the request area end
 the server (exit 0, 0 and 3); bad `--channel` arguments, a mapping too small and one without the layout's magic are refused
-at start. Exit status 1 on any failure."""
+at start."""
 import ctypes, mmap, os, struct, subprocess, sys, tempfile, time
 
 BYTES, REQ, REQ_CAP, MAGIC = 16 << 20, 4096, 1 << 20, 0x314E4843
@@ -66,10 +66,8 @@ def pipe_replies(fexc, mode, reqs):
     return out
 
 
-def main():
-    fexc = sys.argv[1]
-    fails = []
-    check = lambda ok, what: (print(('ok   ' if ok else 'FAIL ') + what, flush=True), ok or fails.append(what))
+def checks(fexc, check):
+    """Every check in order: check(ok, what)."""
     reqs = [body(ARGS, c) for c in CODES] + [body(['--profile', 'slice1', '--rip', '0x7f0000001000', '--cpl0'], c) for c in CODES]
     for mode in ('reuse', 'fork'):
         c = Chan(fexc, ['--serve-mode', mode])
@@ -102,9 +100,3 @@ def main():
         c.p.stdin.close()
         msg = c.p.stderr.read().decode()
         check(c.exit() == 2 and want in msg, f'{kw} refused: {msg.strip()}')
-    print(f'{len(fails)} failures')
-    sys.exit(1 if fails else 0)
-
-
-if __name__ == '__main__':
-    main()

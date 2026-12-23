@@ -5,17 +5,22 @@ MTTCG `-accel tcg,thread=multi`; `thread=single` where noted) and the final stat
 and per-CPU initial registers (the `natemu-smp-v1` schema below) are what natemu runs later. Independent of natemu: nothing here reads the
 emulator or its crates.
 
-    python3 tools/bench/smp/smp.py selftest --out DIR     # known program vs model, then corrupted-dump controls
-    python3 tools/bench/smp/smp.py det      --out DIR [--reps 5] [--cpus 2,3,4] [--programs a,b] [--modes multi,single]
-    python3 tools/bench/smp/smp.py litmus   --out DIR [--runs 20] [--k 32768] [--tests sb,mp] [--single-runs 3 --single-k 4096]
-    python3 tools/bench/smp/smp.py build    [--k 32768]    # rewrite programs.json / litmus.json from programs.py
+    tools/natemu-test run --tier bench tests/bench -k smp-selftest    # known program vs model, then corrupted-dump controls
+    tools/natemu-test run --tier bench tests/bench -k smp-det         # programs.json at 2 and 4 CPUs
+    tools/natemu-test run --tier bench tests/bench -k smp-litmus      # sb and mp
+    python3 tools/bench/smp/run_smp.py build [--k 32768]              # rewrite programs.json / litmus.json from programs.py
 
-Needs `nasm`, QEMU, python3. `det` fails (exit 1) if any run differs from the model or if repeated runs give different dumps. `litmus` fails
-only on tool errors; allowed/forbidden labelling comes from `tools/models/ordering_model.py` (`enumerate_outcomes`), reported in the results.
+`--set param.reps=N` (`smp-det`) and `param.runs=N` or `param.k=N` (`smp-litmus`) change a run. Other CPU counts, programs or tests
+are the case's `params` in `tests/bench/family.toml` (`tests/bench/smp_driver.py`), with its checks locked again.
+
+Needs `nasm`, QEMU, python3. `smp-det` fails if any run differs from the model or if repeated runs give different dumps. `smp-litmus` fails
+on tool errors and, after writing its results, on any outcome outside the allowed set of `tools/models/ordering_model.py`
+(`enumerate_outcomes`).
 
 ## Files
 
-- `stub_smp.asm` - the boot stub (flat Multiboot-1 image, no linker), `smp.py` - image builder, runner, dump parser/comparer, commands above.
+- `stub_smp.asm` - the boot stub (flat Multiboot-1 image, no linker), `smp.py` - image builder, runner, dump parser/comparer, `run_smp.py` - the runs above,
+  `natemu_smp.py` - the same programs on natemu: description, ends, final state.
 - `programs.py` - generators for `programs.json` (deterministic programs) and `litmus.json` (litmus programs at k = 32768 iterations, with and
   without PAUSE in the spin loops). `model_smp.py` - independent expected final state of the deterministic programs, written from the
   per-program specification below (not from the assembly), using only Python integers.
@@ -87,7 +92,7 @@ per CPU); and a PTE change without INVLPG (either history is legal: not compared
 0..4 MiB with A/D preset except on its test pages (their A/D are compared). Bodies end by restoring the start-up controls. Fault cases
 (`sysfault-*`, `params.fault_at` = the instruction under test): reserved CR0/CR3/CR4 bits, PCIDE, SMAP, clearing PE/PG/PAE, NW without CD,
 LOCK, CR1/CR5, CPL3 forms, reserved EFER bits, LME cleared with paging on, unknown MSRs. QEMU 11.1.2 is not a reference for most of these
-(it accepts some writes the SDM faults and hangs on others); `tests/smp/run_slice3_vm.py system` judges them with `tests/lib/system_fault_model.py`.
+(it accepts some writes the SDM faults and hangs on others); case `smp/system` (`tests/smp/run_slice3_vm.py`) judges them with `tests/lib/system_fault_model.py`.
 S1 adds MSR read-backs compared with QEMU (`sys-msr-syscall`: STAR/LSTAR/CSTAR/FMASK, SYSENTER, FS/GS/KERNEL_GS_BASE, TSC_AUX, per-CPU
 values, the stub's GS base saved and restored; `sys-msr-mtrr`: PAT, MTRR_DEF_TYPE, variable and fixed MTRRs) and fault cases for more
 profile MSR rules and LOCK CPUID/RDTSC. CPUID values, MSR reset values and the like are natemu's CPU, not QEMU's: the runner judges them
@@ -117,7 +122,7 @@ then never finishes `stale` (2 of 8 runs at 3 CPUs, 1 of 10 at 4); the runner re
 
 ## (f) Shared guest page-table programs (`sharedpt.py`; S3f)
 
-Generated at run time (no json), judged by `tests/smp/run_slice3_vm.py sharedpt` against `tools/models/coherence_model.py` (walks, `Cache`,
+Generated at run time (no json), judged by case `smp/sharedpt` (`tests/smp/run_slice3_vm.py`) against `tools/models/coherence_model.py` (walks, `Cache`,
 `access_outcomes`, `check_observation`) and, for what is schedule-independent, QEMU. Every program is a system program (CPL0) with ONE shared body
 and ONE shared table set (identity map of 0..4 MiB, 4 KiB pages, A/D preset except on the test pages) loaded by every CPU; CPU `rbx` logs what it saw in
 a private log area (not captured) and the judge replays the logs through the model. Handshakes are plain stores and loads.

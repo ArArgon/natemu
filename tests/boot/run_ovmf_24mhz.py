@@ -3,15 +3,12 @@
 stock one (NATEMU_INPUT_OVMF): the `--pcd` override of the DSC's fixed-at-build value took (U1 of docs/restructure/
 ovmf-plan.md).
 
-    tests/boot/run_ovmf_24mhz.py --out DIR
-
 Pass: both are built from the same pinned sources (their recipes differ: the wrapper over the stock script); the PCD
 report of each (report.txt) gives PcdFSBClock as 1000000000 (stock) and 24000000 (new), and the new build's generated
-AutoGen.h files (recorded in its build.log) define it as 24000000; both images are 4 MiB and the new one differs from the stock one; both SECFV maps name SecMain. Writes
-DIR/results.json."""
+AutoGen.h files (recorded in its build.log) define it as 24000000; both images are 4 MiB and the new one differs from the stock one; both SECFV maps name SecMain. One result, pcd-override."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import testkit.results as tkr  # noqa: E402
-import argparse, json, os, re
+import json, re
+from testkit.driver import Check, Driver, Group
 
 
 def report_values(text: str) -> set:
@@ -25,13 +22,8 @@ def autogen_values(log: str) -> set:
     return {int(m.group(1)) for m in re.finditer(r'_PCD_VALUE_PcdFSBClock\s+(\d+)', part)}
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--out', type=__import__('pathlib').Path, required=True)
-    a = ap.parse_args()
-    import pathlib
-    a.out.mkdir(parents=True, exist_ok=True)
-    stock, new = (pathlib.Path(os.environ[v]) for v in ('NATEMU_INPUT_OVMF', 'NATEMU_INPUT_OVMF_24MHZ'))
+def pcd_override(stock, new) -> list:
+    """The differences from the pass (module doc) of the two inputs' folders."""
     diffs = []
     ps, pn = (json.loads((d / 'provenance.json').read_text()) for d in (stock, new))
     if pn['upstream']['sources'] != ps['upstream']['sources']: diffs.append('the two inputs are built from different sources')
@@ -49,10 +41,13 @@ def main():
         if not re.search(r'^\S*SecMain\b|SecMain', (d / 'SECFV.Fv.map').read_text(errors='replace')): diffs.append(f'{label}: no SecMain in SECFV.Fv.map')
     if (stock / 'OVMF.fd').read_bytes() == (new / 'OVMF.fd').read_bytes(): diffs.append('the two images are identical')
     print('pass' if not diffs else 'FAIL ' + '; '.join(diffs), flush=True)
-    tkr.from_entries([{'name': 'pcd-override', 'outcome': 'fail' if diffs else 'match', 'diffs': diffs}]).write(a.out / 'results.json')
-    return 1 if diffs else 0
+    return diffs
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+class Ovmf24mhz(Driver):
+    def groups(self, ctx, case):
+        yield Group('pcd-override')
+
+    def run(self, ctx, case, group):
+        diffs = pcd_override(ctx.need('ovmf'), ctx.need('ovmf-24mhz'))
+        ctx.check(Check(group.name, 'fail' if diffs else 'match', diffs))

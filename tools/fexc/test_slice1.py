@@ -22,8 +22,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import check_sites  # noqa: E402  (disassemble, object reader)
-import scan_skips  # noqa: E402
+import native_code, fexc_compile, access_sites  # noqa: E402  (disassemble, object reader)
+import scan_skips, memory_forms  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1])); from raw_root import RAW_ROOT  # noqa: E402
 FEXC = os.environ.get('FEXC', str(RAW_ROOT / 'fexc-native-20261026-01/series20/obj/fexc'))
@@ -31,7 +31,8 @@ FEXC = os.environ.get('FEXC', str(RAW_ROOT / 'fexc-native-20261026-01/series20/o
 # the FPCR bits do nothing, so the reference itself is wrong (seen on an M2 Max: 12 such tests failed). The afp=0 code
 # the M2 runs is checked by the tests without this mark.
 HOST_AFP = subprocess.run(['sysctl', '-n', 'hw.optional.arm.FEAT_AFP'], capture_output=True, text=True).stdout.strip() == '1'
-needs_afp_host = unittest.skipUnless(HOST_AFP, "runs the M4's afp=1 code natively as the reference: this Mac has no FEAT_AFP")
+# ("not on this Mac: " is how tests/lib/run_unittest.py tells this from a missing input: reported not-runnable, not passed)
+needs_afp_host = unittest.skipUnless(HOST_AFP, "not on this Mac: runs the M4's afp=1 code natively as the reference, and it has no FEAT_AFP")
 REPO = HERE.parents[1]
 RIP = 0x102000
 PRE = '4801d8' + '4831c9'   # add rax, rbx ; xor rcx, rcx
@@ -718,13 +719,13 @@ class Slice1Cutting(unittest.TestCase):
                 obj = Path(tmp) / 'o.bin'
                 d, rc = run(x, RIP, '--object', str(obj))
                 self.assertEqual(rc, 0)
-                o = check_sites.read_object(obj)
-                self.assertEqual(check_sites.object_vs_json(o, d), [])
+                o = fexc_compile.read_object(obj)
+                self.assertEqual(fexc_compile.object_vs_json(o, d), [])
                 self.assertEqual((o['profile'], o['settings']), (1, 4))   # slice1; only the dense PC table is on
                 self.assertTrue(all(s[24] == 1 for s in o['sites']))      # located
                 self.assertEqual(o['pre_nzcv'], d['state_abi']['state_offsets']['natemu_pre_nzcv_register'])   # x25
             d, _ = run(PRE + SYSTEM['cli'], RIP, '--object', str(obj))
-            self.assertEqual(check_sites.END_REASONS[check_sites.read_object(obj)['end_reason']], 'system_instruction')
+            self.assertEqual(fexc_compile.END_REASONS[fexc_compile.read_object(obj)['end_reason']], 'system_instruction')
 
     # M2 checkpoint C: (hex, operand width, intent) of 32-bit forms with an FS operand, one of each class the per-opcode
     # checks left out or trapped on; the admission sweep (crates/host, every_limited_fs_form_is_checked_or_refused) has all.
@@ -758,7 +759,7 @@ class Slice1Cutting(unittest.TestCase):
                             code = bytes.fromhex(data['code']['hex'])
                             check, = (s for s in data['sites'] if s['kind'] == 'segment')
                             self.assertEqual((check['guest_offset'], check['segment'], check['width'], check['intent']), (at, seg, width, intent))
-                            start = check_sites.segment_check_start(check, code)
+                            start = access_sites.segment_check_start(check, code)
                             self.assertIsNotNone(start)
                             through = [s for s in data['sites'] if s['guest_offset'] == at and s['segment'] == seg and
                                        s['kind'] in ('load', 'store', 'swap', 'atomic', 'load_pair', 'store_pair')]
@@ -771,9 +772,9 @@ class Slice1Cutting(unittest.TestCase):
                             load = (0xb9400380 | (cached // 4) << 10, 0xf9400380 | (cached // 8) << 10)   # ldr wN|xN, [x28, #cached]
                             end = data['code']['layout']['code_region_end']
                             self.assertFalse([o for o in range(4, end, 4) if struct.unpack_from('<I', code, o)[0] & ~31 in load])
-                            obj = check_sites.read_object(path)
+                            obj = fexc_compile.read_object(path)
                             self.assertEqual(obj['version'], 8)
-                            self.assertEqual(check_sites.object_vs_json(obj, data), [])
+                            self.assertEqual(fexc_compile.object_vs_json(obj, data), [])
                             self.assertEqual(verify_precision.verify(data, Path(t))[0], [])
                             binary = path.read_bytes()
                             reply = struct.pack('<5I', 0, 0, len(binary), 0, 0) + binary
@@ -916,7 +917,7 @@ class AfpFlush(unittest.TestCase):
         code = bytes.fromhex(d['code']['hex'])
         lits = [(r['offset'], r['size']) for r in d['code']['relocations'] if r['kind'] == 'guest_rip_literal']
         with tempfile.TemporaryDirectory() as t:
-            dis = check_sites.disassemble(code, lay['code_region_end'], Path(t), lits)
+            dis = native_code.disassemble(code, lay['code_region_end'], Path(t), lits)
         mn = [re.split(r'[. ]', x.strip())[0] for o, x in sorted(dis.items()) if o >= lay['code_region_begin']]
         self.assertEqual(lay['spill_bytes'], 0, (hexs, extra))
         return mn, region(d)
@@ -1012,7 +1013,7 @@ class AfpFlush(unittest.TestCase):
         lay = d['code']['layout']
         lits = [(r['offset'], r['size']) for r in d['code']['relocations'] if r['kind'] == 'guest_rip_literal']
         with tempfile.TemporaryDirectory() as t:
-            dis = check_sites.disassemble(bytes.fromhex(d['code']['hex']), lay['code_region_end'], Path(t), lits)
+            dis = native_code.disassemble(bytes.fromhex(d['code']['hex']), lay['code_region_end'], Path(t), lits)
         return [x.strip() for o, x in sorted(dis.items()) if o >= lay['code_region_begin']]
 
     @staticmethod
@@ -1096,23 +1097,32 @@ class AfpFlush(unittest.TestCase):
 _NATIVE = {}
 
 
-def native_exe():
+def native_process():
+    """This process's exec_words, started at the first use and again after one that ended."""
     if 'exe' not in _NATIVE:
-        tmp = tempfile.mkdtemp(prefix='exec_words')
-        exe = Path(tmp) / 'exec_words'
+        exe = Path(tempfile.mkdtemp(prefix='exec_words')) / 'exec_words'
         subprocess.run(['clang', '-O1', '-o', str(exe), str(HERE / 'exec_words.c')], check=True, capture_output=True)
         _NATIVE['exe'] = exe
-    return _NATIVE['exe']
+    if 'process' not in _NATIVE:
+        _NATIVE['process'] = subprocess.Popen([str(_NATIVE['exe'])], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    return _NATIVE['process']
 
 
 def native_run(words, x=None, v=None, buf=b'', ptrs=(), fpcr=None):
     """Runs `words` with x[i], v[i] (128-bit ints), buf (8 KiB: x28 points at it) and x<reg> = buf + offset for `ptrs`, under FPCR `fpcr`
     (default the process's: an M2's, no AH; 6 is the M4 as natemu runs it); returns (x, v, buf) after."""
     x, v = list(x or [0] * 32), list(v or [0] * 32)
-    inp = struct.pack('<I', len(words)) + struct.pack(f'<{len(words)}I', *words) + struct.pack('<I', len(ptrs))
+    inp = struct.pack('<QI', (1 << 64) - 1 if fpcr is None else fpcr, len(words)) + struct.pack(f'<{len(words)}I', *words) + struct.pack('<I', len(ptrs))
     for reg, off in ptrs: inp += struct.pack('<II', reg, off)
     inp += struct.pack('<32Q', *x) + b''.join(int(q).to_bytes(16, 'little') for q in v) + buf.ljust(8192, b'\0')
-    out = subprocess.run([str(native_exe())] + ([] if fpcr is None else [f'{fpcr:x}']), input=inp, capture_output=True, check=True).stdout
+    p = native_process()
+    try:
+        p.stdin.write(inp); p.stdin.flush()
+        out = p.stdout.read(768 + 8192)
+    except BrokenPipeError: out = b''
+    if len(out) != 768 + 8192:
+        del _NATIVE['process']      # (the next run starts another)
+        raise RuntimeError(f'the native code ended its process (exit status {p.wait()})')
     return (list(struct.unpack_from('<32Q', out, 0)), [int.from_bytes(out[256 + 16 * i:272 + 16 * i], 'little') for i in range(32)], out[768:])
 
 
@@ -1167,7 +1177,7 @@ def native_words(hexs, *extra):
         code = bytes.fromhex(d['code']['hex'])
         lits = [(r['offset'], r['size']) for r in d['code']['relocations'] if r['kind'] == 'guest_rip_literal']
         with tempfile.TemporaryDirectory() as t:
-            dis = check_sites.disassemble(code, lay['code_region_end'], Path(t), lits)
+            dis = native_code.disassemble(code, lay['code_region_end'], Path(t), lits)
         b, e = lay['code_region_begin'], lay['code_region_end']
         _NATIVE[key] = (list(struct.unpack(f'<{(e - b) // 4}I', code[b:e])), [dis[o].strip() for o in range(b, e, 4)], lay['spill_bytes'])
     return _NATIVE[key]
@@ -1514,7 +1524,7 @@ def check_exits(test, d, tmp, what):
     test.assertIsNone(d['code']['layout']['end_marker_offset'], what)
     code = bytes.fromhex(d['code']['hex'])
     end = d['code']['layout']['code_region_end']
-    dis = check_sites.disassemble(code, end, tmp)
+    dis = native_code.disassemble(code, end, tmp)
     lines = sorted(dis.items())
     moves = {r['offset'] for r in d['code']['relocations'] if r['kind'] == 'guest_rip_move' and r['register'] == 0}
     dispatch = {r['offset'] for r in d['code']['relocations'] if r['kind'] == 'dispatch_branch'}
@@ -1552,8 +1562,7 @@ def check_exits(test, d, tmp, what):
 # ops, the values that make a register's upper bits known zero (loads, zeroing idioms, MOVQ/MOVD, copies, scalar results) and the ones
 # that make them unknown (live-in registers with garbage upper bits, packed and shuffle ops, MOVSS/MOVSD/MOVLPD/MOVHPS merges, 256-bit
 # ops), run natively. The oracle is the code FEX compiles for a host with AFP (its scalar ops merge in hardware: FPCR.NEP) run under the
-# M4's FPCR, the code without AFP running with FPCR.AH too (else its default NaN differs, a deviation of its own); with $FEXC_OLD (a
-# compiler without the change), also that compiler's code without AFP, both with an M2's FPCR. Bit for bit.
+# M4's FPCR, the code without AFP running with FPCR.AH too (else its default NaN differs, a deviation of its own). Bit for bit.
 UZ_GPRS = [7, 5, 6, 8, 11, 12, 13, 14, 15, 19, 29, 26, 27]   # the static GPRs (rcx, rdx, ... PF, AF) but rax and the harness's x9 x10 x16 x17
 UZ_FORMS = [
     # known zero above the element
@@ -1612,7 +1621,7 @@ def uz_block(fexc, hexs, *extra):
     code = bytes.fromhex(d['code']['hex'])
     lits = [(x['offset'], x['size']) for x in d['code']['relocations'] if x['kind'] == 'guest_rip_literal']
     with tempfile.TemporaryDirectory() as t:
-        dis = check_sites.disassemble(code, lay['code_region_end'], Path(t), lits)
+        dis = native_code.disassemble(code, lay['code_region_end'], Path(t), lits)
     b, e = lay['code_region_begin'], lay['code_region_end']
     lines = [dis[o].strip() for o in range(b, e, 4)]
     n = next(k for k, l in enumerate(lines) if l.startswith('svc'))
@@ -1743,10 +1752,6 @@ class AfpX87(unittest.TestCase):
                 for a, st0 in self.D.items():
                     for m in (0, 1, 5, 0x7fffffff, 0x80000000, 0xffff): judge((form, a, m, rc), form, st0, None, m & ((1 << 8 * e) - 1), e, [st0], rc)
         for k, n in seen.items(): self.assertGreater(n, 400, k)
-
-
-def kind_of(name):
-    return name.rstrip('0123456789psd').replace('vfnmsub', 'vfnmsub')
 
 
 @unittest.skipUnless(os.access(FEXC, os.X_OK), f'fexc not built: {FEXC} (set $FEXC)')
@@ -1910,33 +1915,37 @@ class AfpAccurateDe(unittest.TestCase):
                 continue                 # fast mode's own code is the replay gate's and AfpAccurateFma's)
             self.assertEqual(unmasked, native_words(form, '--feature', 'afp=0', '--simd-unmasked', '0x2')[1], name)   # DE unmasked: as fast mode
 
-FEXC_BASE = os.environ.get('FEXC_BASE')   # the compiler before AFP accurate chunk 6b (the unscreened DAZ input flush): AfpDazScreen's oracle
+def screen_branches(words, lines):
+    """The indices of the DAZ screens' branches: a `cbz` / `cbnz` six words forward (over the next five) with a flush behind it."""
+    mn = [re.split(r'[. \t]', l)[0] for l in lines]
+    return [k for k, w in enumerate(words) if w & 0x7e000000 == 0x34000000 and w >> 5 & 0x7ffff == 6 and mn[k + 1:k + 6] == FLUSH_IN]
 
 
-@unittest.skipUnless(os.access(FEXC, os.X_OK) and FEXC_BASE and os.access(FEXC_BASE, os.X_OK), 'needs $FEXC and $FEXC_BASE (the compiler before the screen)')
+@unittest.skipUnless(os.access(FEXC, os.X_OK), f'fexc not built: {FEXC} (set $FEXC)')
 class AfpDazScreen(unittest.TestCase):
     """AFP accurate plan, chunk 6b: row 4's DAZ input flush runs behind an exact screen (FexcFlush mode bit 2: skipped when no examined lane has
-    a zero exponent field). Both compilers' code for every FP form of AfpAccurateDe (registers, memory, 256-bit, the upper halves) is run natively
-    on operands that take the screen both ways (every lane normal or inf or NaN: skipped; one denormal or zero lane in any source: falls into
-    the flush; and the random classes) under DAZ alone (fast and accurate) and accurate DAZ + FTZ: every result bit, the memory and FPSR equal
-    to the unscreened code's. $ORACLE_TRIALS trials per form (default 40)."""
-    def words(self, fexc, form, extra):
-        key = (fexc, form, tuple(extra))
-        if key not in _NATIVE:
-            d = json.loads(subprocess.run([fexc, '--profile', 'slice1', '--hex', form, '--rip', hex(RIP), '--feature', 'afp=0', *extra], capture_output=True, text=True, check=True).stdout)
-            lay = d['code']['layout']
-            code = bytes.fromhex(d['code']['hex'])
-            lits = [(r['offset'], r['size']) for r in d['code']['relocations'] if r['kind'] == 'guest_rip_literal']
-            with tempfile.TemporaryDirectory() as t:
-                dis = check_sites.disassemble(code, lay['code_region_end'], Path(t), lits)
-            b, e = lay['code_region_begin'], lay['code_region_end']
-            lines = [dis[o].strip() for o in range(b, e, 4)]
-            self.assertEqual(lay['spill_bytes'], 0, (form, extra))
-            _NATIVE[key] = (list(struct.unpack(f'<{(e - b) // 4}I', code[b:e])), lines)
-        return _NATIVE[key]
+    a zero exponent field). The oracle is the same code with each screen's branch made a `nop`, so the flush always runs: every FP form of
+    AfpAccurateDe (registers, memory, 256-bit, the upper halves) is run natively both ways, on operands that take the screen both ways (every
+    lane normal or inf or NaN: skipped; one denormal or zero lane in any source: falls into the flush; and the random classes) under DAZ alone
+    (fast and accurate) and accurate DAZ + FTZ: every result bit, the memory and FPSR are equal. $ORACLE_TRIALS trials per form (default 40)."""
+    NOP, SKIP_ALWAYS = 0xd503201f, 0x14000006   # nop; b .+24 (the screen's target, whatever the operands hold)
+    KEYS = (['--daz'], ['--accurate', '--daz'], ['--accurate', '--daz', '--ftz'])
+    # flushes with no screen in front: the 64-bit memory operand of CVTPS2PD (chunk 6b keeps the plain flush), and DPPS's between its add
+    # levels, which runs under one of DAZ and FTZ only (FexcFlushStep)
+    UNSCREENED = {'cvtps2pd m': 1}
+    UNSCREENED_WITHOUT_FTZ = {'dpps ff': 1, 'dpps 71': 1, 'dpps 3f': 1, 'dpps f1 m': 1, 'vdpps 71': 1, 'vdpps ymm ff': 2, 'vdpps ymm 7f m': 2}
 
-    def run_one(self, fexc, form, extra, xmm, hi, mem):
-        words, lines = self.words(fexc, form, extra)
+    def words(self, form, extra):
+        words, lines, spills = native_words(form, '--feature', 'afp=0', *extra)
+        self.assertEqual(spills, 0, (form, extra))
+        return words, lines
+
+    def run_one(self, form, extra, xmm, hi, mem, branch=None):
+        """`branch`: what each screen's branch is replaced with."""
+        words, lines = self.words(form, extra)
+        words = list(words)
+        if branch is not None:
+            for k in screen_branches(words, lines): words[k] = branch
         i = max(k for k, l in enumerate(lines) if l.startswith('svc'))
         while lines[i - 1].startswith(('mov w0', 'movk w0')): i -= 1
         words = [0xd51b443f] + words[:i] + [0xd53b4420]
@@ -1951,26 +1960,46 @@ class AfpDazScreen(unittest.TestCase):
     def test_the_screen_changes_no_result_and_no_flag(self):
         trials = int(os.environ.get('ORACLE_TRIALS', 40))
         rnd = random.Random(61)
-        gen = AfpAccurateDe(); n = skipped = 0
+        gen = AfpAccurateDe(); n = 0
         for name, form, e, _ in AfpAccurateDe.FORMS:
             if e == 2: e = 4
-            for extra in (['--daz'], ['--accurate', '--daz'], ['--accurate', '--daz', '--ftz']):
+            for extra in self.KEYS:
                 if name.startswith('vcvtph2ps'): continue   # (no FP source: no flush)
-                if extra[-1] == '--ftz' and 'dpp' in name: continue   # (chunk 6b: a product feeds the adds unflushed there, as the handler flushes it: AfpDazFree and the VM judge those)
+                words, lines = self.words(form, extra)
+                flushes = sum([re.split(r'[. \t]', l)[0] for l in lines[k:k + 5]] == FLUSH_IN for k in range(len(lines)))
+                unscreened = self.UNSCREENED if '--ftz' in extra else {**self.UNSCREENED, **self.UNSCREENED_WITHOUT_FTZ}
+                self.assertEqual(flushes - len(screen_branches(words, lines)), unscreened.get(name, 0), (name, extra))
                 for t in range(trials):
                     xmm, hi, mem = gen.make(rnd, e, (0, 1, 2, 2)[t % 4])
-                    a = self.run_one(FEXC_BASE, form, extra, xmm, hi, mem)
-                    b = self.run_one(FEXC, form, extra, xmm, hi, mem)
+                    a = self.run_one(form, extra, xmm, hi, mem, self.NOP)
+                    b = self.run_one(form, extra, xmm, hi, mem)
                     self.assertEqual(a[0], b[0], (name, extra, t, 'FPSR'))
                     self.assertEqual((a[1], a[2]), (b[1], b[2]), (name, extra, t, [hex(q) for q in xmm[:4]], hex(mem)))
                     n += 1
         self.assertGreater(n, 3000)
 
-    def test_keys_without_daz_and_fast_daz_ftz_are_unchanged(self):
+    def test_a_screen_that_always_skips_is_caught(self):
+        """The comparison can fail: with the flush skipped on every operand, denormal sources give other results."""
+        rnd = random.Random(61)
+        gen = AfpAccurateDe()
+        caught = 0
+        for form in ('0f58ca', 'f30f59ca', '660f5eca'):   # addps, mulss, divpd
+            e = 8 if form.startswith('66') else 4
+            for _ in range(20):
+                xmm, hi, mem = gen.make(rnd, e, 0)
+                caught += self.run_one(form, ['--daz'], xmm, hi, mem, self.NOP) != self.run_one(form, ['--daz'], xmm, hi, mem, self.SKIP_ALWAYS)
+        self.assertGreater(caught, 5)
+
+    def test_keys_without_daz_and_fast_daz_ftz_have_no_screen(self):
         for name, form, e, _ in AfpAccurateDe.FORMS:
             for extra in ([], ['--accurate'], ['--ftz'], ['--accurate', '--ftz'], ['--daz', '--ftz'], ['--simd-unmasked', '0x2'], ['--accurate', '--simd-unmasked', '0x3f'],
                           ['--simd-unmasked', '0x20', '--ftz']):
-                self.assertEqual(self.words(FEXC, form, extra), self.words(FEXC_BASE, form, extra), (name, extra))
+                d, rc = run(form, RIP, '--feature', 'afp=0', *extra)
+                self.assertEqual(rc, 0, (name, extra))
+                lay, code = d['code']['layout'], bytes.fromhex(d['code']['hex'])
+                words = struct.unpack(f'<{(lay["code_region_end"] - lay["code_region_begin"]) // 4}I', code[lay['code_region_begin']:lay['code_region_end']])
+                if any(w & 0x7e000000 == 0x34000000 and w >> 5 & 0x7ffff == 6 for w in words):   # (disassemble only a candidate: it is slow)
+                    self.assertEqual(screen_branches(*self.words(form, extra)), [], (name, extra))
 
 
 @unittest.skipUnless(os.access(FEXC, os.X_OK), f'fexc not built: {FEXC} (set $FEXC)')
@@ -1989,7 +2018,7 @@ class AfpDazFree(unittest.TestCase):
         code = bytes.fromhex(d['code']['hex'])
         lits = [(r['offset'], r['size']) for r in d['code']['relocations'] if r['kind'] == 'guest_rip_literal']
         with tempfile.TemporaryDirectory() as t:
-            dis = check_sites.disassemble(code, lay['code_region_end'], Path(t), lits)
+            dis = native_code.disassemble(code, lay['code_region_end'], Path(t), lits)
         self.assertEqual(lay['spill_bytes'], 0, (hexs, extra))
         mn = [re.split(r'[. ]', x.strip())[0] for o, x in sorted(dis.items()) if o >= lay['code_region_begin']]
         return mn.count('cbnz') + mn.count('uminv')
@@ -2038,7 +2067,7 @@ class AfpDazFree(unittest.TestCase):
             code = bytes.fromhex(d['code']['hex'])
             lits = [(r['offset'], r['size']) for r in d['code']['relocations'] if r['kind'] == 'guest_rip_literal']
             with tempfile.TemporaryDirectory() as t:
-                dis = check_sites.disassemble(code, lay['code_region_end'], Path(t), lits)
+                dis = native_code.disassemble(code, lay['code_region_end'], Path(t), lits)
             got = 0
             for o in range(lay['code_region_begin'], lay['code_region_end'], 4):
                 mn = re.split(r'[. ]', dis[o].strip())[0]
@@ -2167,8 +2196,7 @@ class AfpNegation(unittest.TestCase):
     combination of operand classes (zeros, denormals, infinities, QNaN, negative QNaN, SNaN) in every lane position, under every DAZ/FTZ key:
     the result lanes and the FPSR's flags (IOC DZC OFC UFC IXC) are identical. Not compared, as documented fast-mode deviations of
     other causes: more than one NaN operand (FMA's NaN order), a NaN first multiplicand of VFNMSUB (its fmls is one op), inf * 0 beside a NaN (class D) and invalid operations without a NaN operand
-    (the default NaN's sign). Every 13th batch, all of them with $AFP_NEG_FULL=1 (18 minutes). $FEXC_OLD (the compiler before the change) must fail the same comparison, and differ from the new afp=0 code
-    in the sign of NaN lanes only (flags never, IDC included)."""
+    (the default NaN's sign). Every 13th batch, all of them with $AFP_NEG_FULL=1 (18 minutes)."""
     FPSR_MASK = 0x1f   # IOC DZC OFC UFC IXC against the M4. IDC (0x80) is left out there: AH = 1 sets it for a denormal, FIZ does not, FZ does; an M2 sets it with FZ only (DE is software)
     CLASSES = {4: dict(one=0x3f800000, den=1, dneg=0x80000001, zero=0, nzero=0x80000000, inf=0x7f800000, ninf=0xff800000, qnan=0x7fc00000,
                        nqnan=0xffc00000, snan=0x7f800001),
@@ -2242,27 +2270,6 @@ class AfpNegation(unittest.TestCase):
         self.assertGreater(n, 500)
         self.assertEqual(bad[:3], [], f'{len(bad)} of {n} batches differ')
 
-    @unittest.skipUnless(os.environ.get('FEXC_OLD'), 'set $FEXC_OLD to the compiler before the change')
-    def test_the_old_compiler_differs_in_nan_signs_only(self):
-        old = os.environ['FEXC_OLD']
-        fma, add = self.forms()
-        bad, n = self.compare(old, fma + add)
-        self.assertGreater(len(bad), 20)
-        for name, key, lanes, a0, a1, f0, f1 in bad:
-            e = 4 if name.endswith('ps') else 8
-            self.assertEqual(f0, f1, (name, key, lanes))
-            for x, y in zip(a0, a1):
-                x, y = int(x, 16), int(y, 16)
-                if x != y: self.assertTrue(fp_class(x, e)['nan'] and fp_class(y, e)['nan'] and x ^ y == 1 << 8 * e - 1, (name, key, hex(x), hex(y)))
-        # the new compiler against the old one: the same flags everywhere, the results the same but a NaN's sign
-        for name, e, roles, text, nops, kind in fma + add:
-            hexs = x86_asm([text])
-            for key in self.KEYS:
-                for b in self.batches(e, roles, kind, nops, '--daz' in key):
-                    a0, f0 = self.exec(FEXC, hexs, e, b, key, False)
-                    a1, f1 = self.exec(old, hexs, e, b, key, False)
-                    self.assertEqual(f0, f1, (name, key))
-
     SNAN, SNAN2, QNAN, NQNAN, INF = 0x7f800001, 0x7f800002, 0x7fc00000, 0xffc00000, 0x7f800000
 
     def lanes(self, fexc, text, ops, afp, e=4):
@@ -2289,51 +2296,12 @@ class AfpNegation(unittest.TestCase):
         for text in ('addsubps xmm0, xmm1', 'vaddsubps xmm0, xmm0, xmm1'):
             self.assertEqual(self.lanes(FEXC, text, (Q, S), False)[0], [Q] * 4)
             self.assertEqual(self.lanes(FEXC, text, (Q, S), True)[0], [Q] * 4)
-        old = os.environ.get('FEXC_OLD')
-        if old:
-            self.assertEqual(self.lanes(old, 'vfmsub231ps xmm0, xmm1, xmm2', (S, INF, 0), False)[0], [0xffc00001] * 4)
-            lanes = self.lanes(old, 'vfmaddsub231ps xmm0, xmm1, xmm2', (S, INF, 0), False)[0]
-            self.assertEqual(sorted(lanes), [S | 1 << 22, S | 1 << 22, 0xffc00001, 0xffc00001])
 
-    @unittest.skipUnless(os.environ.get('FEXC_OLD'), 'set $FEXC_OLD to the compiler before the change')
-    def test_no_exact_case_becomes_wrong(self):
-        """Every combination of operand classes (zeros, one, infinity, QNaN, negative QNaN, two SNaNs) in every position, all lanes alike, for
-        each changed form: where the old compiler's afp=0 code equals the M4's result and flags, the new code does too, but for the packed
-        FMSUB/FNMSUB with several QNaNs of both signs (the old negation flipped the addend's sign, which matched the M4 by chance; the choice
-        between two NaNs is Arm's order, a documented difference whichever sign comes out)."""
-        old = os.environ['FEXC_OLD']
-        fma, add = self.forms()
-        worse = []
-        for name, e, roles, text, nops, kind in fma + add:
-            cl = [0, self.CLASSES[e]['one'], self.CLASSES[e]['inf'], self.CLASSES[e]['qnan'], self.CLASSES[e]['nqnan'], self.CLASSES[e]['snan'], self.CLASSES[e]['snan'] + 1]
-            hexs = x86_asm([text])
-            for ops in itertools.product(cl, repeat=nops):
-                lanes = [ops] * (16 // e)
-                m4 = self.exec(FEXC, hexs, e, lanes, (), True)
-                o, n = self.exec(old, hexs, e, lanes, (), False), self.exec(FEXC, hexs, e, lanes, (), False)
-                m4, o, n = [(r[0], r[1] & self.FPSR_MASK) for r in (m4, o, n)]
-                if o == m4 and n != m4: worse.append((name, ops, e))
-        for name, ops, e in worse:
-            k = [fp_class(x, e) for x in ops]
-            qs = [x for x, c in zip(ops, k) if c['nan']]
-            self.assertTrue(kind_of(name) in ('vfmsub', 'vfnmsub') and len(qs) >= 2 and not any(fp_class(x, e)['snan'] for x in qs) and len(set(qs)) > 1, (name, [hex(x) for x in ops]))
-
-    def test_only_the_changed_forms_change_and_the_m4_code_is_the_old_code(self):
-        """The changed forms' afp=0 code differs from the AFP code (the new lowering); the one-op forms (scalar fmsub/fnmsub, packed
-        fnmadd) and the rest are as they were: with $FEXC_OLD the M4's code is byte-identical to the old compiler's for every line, and the
-        afp=0 code differs from the old one for the changed lines only."""
-        old = os.environ.get('FEXC_OLD')
-        same = ['vfmadd231ps xmm0, xmm1, xmm2', 'vfnmadd231ps xmm0, xmm1, xmm2', 'vfmsub231sd xmm0, xmm1, xmm2', 'vfnmsub231ss xmm0, xmm1, xmm2',
-                'vfmadd231pd ymm0, ymm1, ymm2', 'vfnmadd231pd ymm0, ymm1, ymm2', 'haddps xmm0, xmm1', 'subps xmm0, xmm1', 'xorps xmm0, xmm1']
-        changed = ['vfmsub231ps xmm0, xmm1, xmm2', 'vfnmsub231pd xmm0, xmm1, xmm2', 'vfmaddsub231ps ymm0, ymm1, ymm2', 'vfmsubadd231pd xmm0, xmm1, xmm2',
-                   'addsubps xmm0, xmm1', 'vaddsubpd ymm0, ymm1, ymm2']
-        for line in same + changed:
+    def test_the_changed_forms_have_their_own_lowering_without_afp(self):
+        for line in ('vfmsub231ps xmm0, xmm1, xmm2', 'vfnmsub231pd xmm0, xmm1, xmm2', 'vfmaddsub231ps ymm0, ymm1, ymm2',
+                     'vfmsubadd231pd xmm0, xmm1, xmm2', 'addsubps xmm0, xmm1', 'vaddsubpd ymm0, ymm1, ymm2'):
             h = x86_asm([line])
-            afp, afp0 = uz_block(FEXC, h)[0], uz_block(FEXC, h, '--feature', 'afp=0')[0]
-            if line in changed: self.assertNotEqual(afp0, afp, line)
-            if old:
-                self.assertEqual(afp, uz_block(old, h)[0], line)
-                self.assertEqual(afp0 == uz_block(old, h, '--feature', 'afp=0')[0], line in same, line)
+            self.assertNotEqual(uz_block(FEXC, h, '--feature', 'afp=0')[0], uz_block(FEXC, h)[0], line)
 
 
 @unittest.skipUnless(os.access(FEXC, os.X_OK), f'fexc not built: {FEXC} (set $FEXC)')
@@ -2374,10 +2342,9 @@ class AfpUpperZero(unittest.TestCase):
     @needs_afp_host
     def test_sequences_keep_every_bit(self):
         rnd = random.Random(11)
-        old = os.environ.get('FEXC_OLD')
         flt = lambda: struct.unpack('<I', struct.pack('<f', rnd.choice((1, -1)) * rnd.uniform(0.5, 100)))[0]
         vec = lambda: sum(flt() << 32 * k for k in range(4))
-        n = removed = 0
+        n = 0
         for case in range(220):
             regs = [f'xmm{k}' for k in range(6)]
             lines = []
@@ -2395,18 +2362,15 @@ class AfpUpperZero(unittest.TestCase):
             buf = bytearray(8192)
             for k in range(0x1000, 0x1100, 4): buf[k:k + 4] = struct.pack('<I', flt())
             for k in range(0x1800, 0x1a00, 4): buf[k:k + 4] = struct.pack('<I', flt())   # (the frame's upper YMM halves and around)
-            words, text, spills = uz_block(FEXC, hexs, *self.AFP0, *extra)
+            words, _, spills = uz_block(FEXC, hexs, *self.AFP0, *extra)
             self.assertEqual(spills, 0, lines)
             run = lambda w, fpcr: native_run(w, x=x, v=v, buf=bytes(buf), ptrs=[(4, 0x1000)], fpcr=fpcr)
             state = lambda r: ([r[0][k] for k in UZ_GPRS], r[1][16:], r[2])
             # the AFP code ignores the keys (the M4's FPCR flushes: FIZ for DAZ, FZ for FTZ); AH for both, so their NaNs agree
             afp = 6 | ('--daz' in extra) | ('--ftz' in extra) << 24
             self.assertEqual(state(run(words, 2)), state(run(uz_block(FEXC, hexs, *extra)[0], afp)), (lines, extra))
-            if old: self.assertEqual(state(run(words, 0)), state(run(uz_block(old, hexs, *self.AFP0, *extra)[0], 0)), (lines, extra))
             n += sum(bool(UZ_SCALAR.match(l)) for l in lines)
-            if old: removed += self.ins(uz_block(old, hexs, *self.AFP0, *extra)[1]) - self.ins(text)
         self.assertGreater(n, 300)
-        if old: print(f'\nAfpUpperZero: {n} scalar ops, {removed} inserts removed against $FEXC_OLD', file=sys.stderr)
 
 
 @unittest.skipUnless(os.access(FEXC, os.X_OK), f'fexc not built: {FEXC} (set $FEXC)')
@@ -2508,13 +2472,13 @@ class Slice1Exits(unittest.TestCase):
         print('\nexit sequences of "add; xor; jne +5" under slice1:\n' + text)
 
     def test_fixture_programs(self):
-        programs = check_sites.fixture_programs()
+        programs = access_sites.fixture_programs()
         full = cut = 0
         with tempfile.TemporaryDirectory() as t:
             tmp = Path(t)
             for p in programs:
                 with self.subTest(p['name']):
-                    k = check_sites.first_cut(p['asm'])
+                    k = access_sites.first_cut(p['asm'])
                     d, rc = run(p['code'], int(p['rip'], 16))
                     g = d['guest']
                     if k is None:
@@ -2570,9 +2534,9 @@ class Slice1X87Commit(unittest.TestCase):
         code = bytes.fromhex(d['code']['hex'])
         with tempfile.TemporaryDirectory() as t:
             self.assertEqual(vp.verify(d, Path(t))[0], [])
-            dis = check_sites.disassemble(code, d['code']['layout']['code_region_end'], Path(t))
+            dis = native_code.disassemble(code, d['code']['layout']['code_region_end'], Path(t))
             at = next(o for o, text in dis.items()
-                      if check_sites.native_access(text) == ('store', 1, 'x28', None, vp.X87_PENDING, 'none'))
+                      if native_code.native_access(text) == ('store', 1, 'x28', None, vp.X87_PENDING, 'none'))
             old = int.from_bytes(code[at:at + 4], 'little')
             # Change the scratch-byte store to a word store into architectural x87 exception flags.
             word = 0xb9000000 | (0x4b4 // 4) << 10 | (old & 0x3ff)
@@ -2683,7 +2647,7 @@ class Slice1X87Commit(unittest.TestCase):
                     self.assertEqual((rc, d['guest']['instructions_translated'], d['code']['layout']['spill_bytes']), (0, len(each), 0), (bits, prog))
                     ptr = d['state_abi']['static_registers_gpr_order_rax_rcx_rdx_rbx_rsp_rbp_rsi_rdi_r8_to_r15_then_pf_af'][3]
                     code = bytes.fromhex(d['code']['hex'])
-                    stubs = {s['native_offset'] for s in d['sites'] if s['kind'] in check_sites.STUBS}
+                    stubs = {s['native_offset'] for s in d['sites'] if s['kind'] in access_sites.STUBS}
                     self.assertEqual(any(s['kind'] == 'x87guess' for s in d['sites']), guess, (bits, prog))
                     maps = {m['insn_native_offset']: m for m in d['x87_maps']}
                     self.assertTrue(guess or not maps, (bits, prog))   # (the map needs the guess: every register's number)
@@ -2696,7 +2660,7 @@ class Slice1X87Commit(unittest.TestCase):
                         c1 = bytes.fromhex(one['code']['hex'])
                         lay = one['code']['layout']
                         end = next(o for o in range(lay['code_region_begin'], lay['code_region_end'], 4) if int.from_bytes(c1[o:o + 4], 'little') & 0xffe0001f == 0xd4000001)
-                        ref, fpsr = self.x87_run(one, end, ref, ptr, {s['native_offset'] for s in one['sites'] if s['kind'] in check_sites.STUBS}, fpcr)
+                        ref, fpsr = self.x87_run(one, end, ref, ptr, {s['native_offset'] for s in one['sites'] if s['kind'] in access_sites.STUBS}, fpcr)
                         word = int.from_bytes(ref[0x4b4:0x4b8], 'little') | ((ref[0x412] if ref[0x412] & 0x20 else fpsr) & 0x9f if ref[0x414] else 0)
                         ref[0x4b4:0x4b8] = word.to_bytes(4, 'little')   # as the resident's bank does; the next unit starts with no run open
                         ref[0x411] = ref[0x412] = ref[0x414] = 0
@@ -2705,7 +2669,7 @@ class Slice1X87Commit(unittest.TestCase):
                         i = starts.index(s['guest_offset'])
                         if fault is not None and i > fault: continue
                         cut = s['native_offset']
-                        if s['kind'] in check_sites.STUBS:
+                        if s['kind'] in access_sites.STUBS:
                             if s['kind'] not in ('x87tag', 'x87guess'): continue   # (a split store's check: its store site is checked)
                             cut = next(o for o in range(d['code']['layout']['code_region_begin'], s['native_offset'], 4)
                                        if (w := int.from_bytes(code[o:o + 4], 'little')) & 0x7e000000 == (0x34000000 if s['kind'] == 'x87guess' else 0x36000000) and
@@ -2753,7 +2717,7 @@ class Slice1X87Commit(unittest.TestCase):
         end = d['code']['layout']['code_region_end']
         lits = [(r['offset'], r['size']) for r in d['code']['relocations'] if r['size']]
         with tempfile.TemporaryDirectory() as t:
-            return check_sites.disassemble(code, end, Path(t), lits), code[:end]
+            return native_code.disassemble(code, end, Path(t), lits), code[:end]
 
     def test_no_fpsr_or_mrs_fpcr_and_shadow_words(self):
         lines = [
@@ -2894,7 +2858,7 @@ class Slice1DivisionChecks(unittest.TestCase):
         code = bytes.fromhex(d['code']['hex'])
         with tempfile.TemporaryDirectory() as t:
             self.assertEqual(vp.verify(d, Path(t))[0], [])
-            dis = check_sites.disassemble(code, d['code']['layout']['code_region_end'], Path(t))
+            dis = native_code.disassemble(code, d['code']['layout']['code_region_end'], Path(t))
             for text, change, why in (('sub x0, x0, w7, uxtw', lambda w: w & ~(7 << 13) | 1 << 13, 'exact #DE check'),   # uxth
                                       ('ubfx x0, x23, #8, #8', lambda w: w + (1 << 16) + (1 << 10), 'exact #DE check'),   # #9, #8
                                       ('sub x0, x0, w20, uxtb', lambda w: w + (1 << 16), 'operands'),                     # w21
@@ -2930,7 +2894,7 @@ class Slice1SelfLoopsAndStop(unittest.TestCase):
                         code = bytes.fromhex(d['code']['hex'])
                         end = d['code']['layout']['code_region_end']
                         lit = [(r['offset'], r['size']) for r in d['code']['relocations'] if r['size']]
-                        dis = check_sites.disassemble(code, end, Path(t), lit)
+                        dis = native_code.disassemble(code, end, Path(t), lit)
                         self.assertEqual(vp.entry_and_branches(d, dis, sorted(dis)), [])   # P12, P13
 
     def test_self_loop_exits_of_loop_and_jrcxz(self):
@@ -2949,7 +2913,7 @@ class Slice1SelfLoopsAndStop(unittest.TestCase):
                     code = bytes.fromhex(d['code']['hex'])
                     end = d['code']['layout']['code_region_end']
                     lit = [(r['offset'], r['size']) for r in d['code']['relocations'] if r['size']]
-                    dis = check_sites.disassemble(code, end, Path(t), lit)
+                    dis = native_code.disassemble(code, end, Path(t), lit)
                     self.assertEqual(vp.entry_and_branches(d, dis, sorted(dis)), [])   # P12, P13
 
     def test_no_block_has_a_stop_check(self):
@@ -2969,7 +2933,7 @@ class Slice1SelfLoopsAndStop(unittest.TestCase):
             code = bytes.fromhex(d['code']['hex'])
             end = d['code']['layout']['code_region_end']
             lit = [(r['offset'], r['size']) for r in d['code']['relocations'] if r['size']]
-            dis = check_sites.disassemble(code, end, Path(t), lit)
+            dis = native_code.disassemble(code, end, Path(t), lit)
             order = sorted(dis)
             self.assertEqual(vp.entry_and_branches(d, dis, order), [])
             for what, mutate, why in (
@@ -3016,7 +2980,7 @@ class ApproxSdm(unittest.TestCase):
         code = bytes.fromhex(d['code']['hex'])
         lits = [(r['offset'], r['size']) for r in d['code']['relocations'] if r['kind'] == 'guest_rip_literal']
         with tempfile.TemporaryDirectory() as t:
-            dis = check_sites.disassemble(code, lay['code_region_end'], Path(t), lits)
+            dis = native_code.disassemble(code, lay['code_region_end'], Path(t), lits)
         return [re.split(r'[. ]', x.strip())[0] for o, x in sorted(dis.items()) if o >= lay['code_region_begin']]
 
     def expected(self, recp, scalar, dies):
@@ -3083,7 +3047,7 @@ class GatherInline(unittest.TestCase):
         lay = d['code']['layout']
         lits = [(r['offset'], r['size']) for r in d['code']['relocations'] if r['size']]
         with tempfile.TemporaryDirectory() as t:
-            return check_sites.disassemble(code, lay['code_region_end'], Path(t), lits)
+            return native_code.disassemble(code, lay['code_region_end'], Path(t), lits)
 
     def test_every_form_inline_with_bulk(self):
         for mn, ew, iw, L in GATHER_FORMS:
@@ -3107,7 +3071,7 @@ class GatherInline(unittest.TestCase):
                         self.assertEqual(dis[o - 4], f'tbz {r}, #{bit}, {o + 4:#x}')
                         self.assertEqual(dis[o], f'ldr {"d" if ew == 8 else "s"}{s["data_regs"][0]}, [x{s["base_reg"]}]')
                     # Nothing else of the block reads or writes guest memory: every other access is the guest-state page's.
-                    others = [o for o, w in dis.items() if (a := check_sites.native_access(w)) and a[2] not in ('x28', 'sp')
+                    others = [o for o, w in dis.items() if (a := native_code.native_access(w)) and a[2] not in ('x28', 'sp')
                               and o not in {s['native_offset'] for s in sites}]
                     self.assertEqual(others, [], text)
 
@@ -3271,7 +3235,7 @@ class Slice1InlineMaskmov(unittest.TestCase):
 
     def words(self, d):
         with tempfile.TemporaryDirectory() as t:
-            return check_sites.disassemble(bytes.fromhex(d['code']['hex']), d['code']['layout']['code_region_end'],
+            return native_code.disassemble(bytes.fromhex(d['code']['hex']), d['code']['layout']['code_region_end'],
                                            Path(t), [(r['offset'], r['size']) for r in d['code']['relocations'] if r['size']])
 
     def test_all_forms_inline_64_and_32(self):
@@ -3367,7 +3331,6 @@ class Slice1AvxOpt(unittest.TestCase):
         """Systematic C2 invariant: prepend `vpcmpeqd ymm0, ymm0, ymm0` before every matrix opcode + C2 regressions
         (PUSHFQ, MOV moffs, FWAIT --x87-unmasked, MOV CR8 --cpl0) and verify every instruction with a site either
         flushed avx_high[0] to [x28, #0xc0] beforehand OR emitted an AVXHIGHMAP naming ymm0.hi."""
-        import scan_skips
         dirty_ymm0 = 'c5fd76c0'  # vpcmpeqd ymm0, ymm0, ymm0 (4 bytes, dirties ymm0.hi in host V-reg)
         extra_cases = [
             ('pushfq', '9c', []),
@@ -3392,12 +3355,12 @@ class Slice1AvxOpt(unittest.TestCase):
                 self.assertTrue(flushed or mapped,
                                 f'{name}: dirty ymm0.hi neither flushed before +{insn_start} nor mapped by AVXHIGHMAP')
 
-        # Sweep every single-instruction opcode in scan_skips.matrix() with dirty ymm0.hi.
+        # Sweep every single-instruction opcode in memory_forms.matrix() with dirty ymm0.hi.
         import verify_precision
         verify_precision.FEXC = FEXC
         bad = []
-        for name, h in scan_skips.matrix().items():
-            d = verify_precision.compile_(FEXC, dirty_ymm0 + h + '90', '0x102000', ())
+        for name, h in memory_forms.matrix().items():
+            d = fexc_compile.compile_(FEXC, dirty_ymm0 + h + '90', '0x102000', ())
             if d.get('status') != 'ok':
                 continue
             sites_at_4 = [s for s in d['sites'] if s['guest_offset'] == 4]

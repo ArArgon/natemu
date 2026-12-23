@@ -172,7 +172,7 @@ def test_preparation_turns_any_error_into_a_build_failure(monkeypatch, tmp_path)
         def requirements(self, fam, suite, variant): return [Requirement('artifact', 'x')]
         def resolve(self, req):
             subprocess.run(['true'], env=dict(os.environ, TESTKIT_SECRET=SECRET), check=True, cwd=tmp_path / 'missing')
-    item = SimpleNamespace(harness=H(), fam=None, suite=None, variant=None, nodeid='n')
+    item = SimpleNamespace(harness=H(), fam=None, suite=SimpleNamespace(uses=(), extra={}), case='c', variant=None, nodeid='n')
     config = SimpleNamespace(pluginmanager=SimpleNamespace(get_plugin=lambda n: None), rootpath=tmp_path)
     monkeypatch.setattr('testkit.runloop.run_dir', lambda c: tmp_path / 'run')
     failed = prepare.prepare([item], SimpleNamespace(), config)

@@ -1,12 +1,11 @@
 """Launch tables in family.toml (testkit.launchfile): merge, render, and the errors a case reports before it starts."""
 import pathlib
-import tomllib
 from types import SimpleNamespace as NS
 
 import pytest
 
-from testkit import family, launchfile
-from testkit.harness import runner
+from testkit import family, launchfile, settings
+from testkit.harness.driver import HARNESS
 
 
 def _family(tmp_path, text):
@@ -39,35 +38,21 @@ def test_exact_matrix_placeholder_takes_the_type():
 def test_unknown_placeholder_is_a_collection_error(tmp_path):
     fam = _family(tmp_path, '''[[suite]]
 name = "s"
-kind = "judged"
-harness = "runner"
+driver = "x:X"
 [suite.launch]
 machine = { vcpus = "{vcpu}" }
 [suite.cases.typo]
-argv = ["tests/f/run_x.py", "--launch", "{launch}"]
-[suite.cases.nolaunch]
-argv = ["tests/f/run_x.py"]
 ''')
-    s = fam.suite('s')
-    place = family.Placement(True)
-    why = runner.HARNESS.launch_error(fam, s, 'typo', family.Variant(()), place)
+    why = HARNESS.launch_error(fam, fam.suite('s'), 'typo', family.Variant(()), family.Placement(True))
     assert why == 'unknown placeholder {vcpu} in the launch table'
-    fam = _family(tmp_path / 'b', '''[[suite]]
-name = "s"
-kind = "judged"
-harness = "runner"
-[suite.cases.c]
-argv = ["tests/f/run_x.py", "--launch", "{launch}"]
-''')
-    assert 'no launch table' in runner.HARNESS.launch_error(fam, fam.suite('s'), 'c', family.Variant(()), place)
 
 
 def test_placement_settings_without_a_launch_table_are_refused():
     suite = NS(launch={})
     with pytest.raises(launchfile.LaunchError, match='debug.translation.hide_features'):
-        launchfile.case_launch(suite, {'argv': []}, {'debug.translation.hide_features': ['afp']})
-    assert launchfile.case_launch(suite, {'argv': []}, {}) is None
-    got = launchfile.case_launch(NS(launch={'machine': {'vcpus': 1}}), {}, {'debug.translation.hide_features': ['afp']})
+        settings.for_case(suite, {}, None, {'debug.translation.hide_features': ['afp']})
+    assert settings.for_case(suite, {}, None, {}) is None
+    got = settings.for_case(NS(launch={'machine': {'vcpus': 1}}), {}, None, {'debug.translation.hide_features': ['afp']}).base
     assert got == {'engine': {'compile_cache': '{compile_cache}'}, 'machine': {'vcpus': 1},
                    'debug': {'translation': {'hide_features': ['afp']}}}
 
@@ -76,11 +61,11 @@ def test_placement_and_case_setting_the_same_key_is_refused():
     suite = NS(launch={'machine': {'vcpus': 1}})
     spec = {'launch': {'debug': {'translation': {'hide_features': []}}}}
     with pytest.raises(launchfile.LaunchError, match='sets debug.translation.hide_features'):
-        launchfile.case_launch(suite, spec, {'debug.translation.hide_features': ['afp']})
+        settings.for_case(suite, spec, None, {'debug.translation.hide_features': ['afp']})
 
 
 def test_a_case_may_turn_the_framework_cache_off():
-    t = launchfile.case_launch(NS(launch={}), {'launch': {'engine': {'compile_cache': 'off'}}}, {})
+    t = settings.for_case(NS(launch={}), {'launch': {'engine': {'compile_cache': 'off'}}}, None, {}).base
     assert launchfile.render(t, {'compile_cache': '/c'}, {}) == {'engine': {'compile_cache': 'off'}}
-    t = launchfile.case_launch(NS(launch={'machine': {'vcpus': 2}}), {}, {})
+    t = settings.for_case(NS(launch={'machine': {'vcpus': 2}}), {}, None, {}).base
     assert launchfile.render(t, {'compile_cache': '/c'}, {})['engine'] == {'compile_cache': '/c'}

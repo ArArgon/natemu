@@ -116,7 +116,7 @@ Stage A0 of the lazy-exceptions design (branch `lazy-exc`, `docs/restructure/laz
 carries natemu's PC table (`PcEntry`, 12 bytes an entry, 1.11 entries per guest instruction): it repeated, entry for
 entry, FEX's own RIP-reconstruction stream in the code's tail (`DebugData.GuestOpcodes`, both written from the same
 vector; checked equal on every reply of both streams, and on every object of the admission corpus and the test fixtures).
-Its CF byte had no reader. Admission, the sampler's role tool (`tests/bench/sample_roles.py`), `check_sites.py` and the
+Its CF byte had no reader. Admission, the sampler's role tool (`tests/lib/sample_roles.py`), `check_sites.py` and the
 replay gate read the stream instead (`code_object::pc_entries`); object version 5 (32-bit code 8); the generated code is
 unchanged word for word. `JoinSites` and `MmioRecord` find their partners through a sorted index (`CfInverted` is left
 only in the `--report` JSON). The objects are 13.6 bytes per guest instruction smaller (78.5 to 64.9 on build).

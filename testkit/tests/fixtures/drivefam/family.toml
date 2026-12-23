@@ -1,0 +1,26 @@
+# A fake driver (testkit/tests/test_driver.py): each case breaks one rule of testkit/worker.py or testkit/groups.py.
+[family]
+name = "drivefam"
+
+[[suite]]
+name = "s"
+driver = "fake:Fake"
+batch = 2
+[suite.cases.good]
+smoke = 2
+[suite.cases.bad]
+[suite.cases.variants]
+
+[[suite]]
+name = "v"
+driver = "fake:Fake"
+matrix = { "param.level" = [1, 2] }
+[suite.cases.two]
+params = { names = ["a", "b"] }
+
+[[suite]]
+name = "vm"
+driver = "fake:Fake"
+uses = ["natemu"]
+launch = { machine = { vcpus = 1 } }
+[suite.cases.hold]

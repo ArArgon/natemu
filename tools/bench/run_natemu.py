@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Steady-state ns per guest instruction of the benchmarks (benchmarks.json) under natemu: a measurement, no tuning.
 
-    python3 tools/bench/run_natemu.py --fexc FEXC --out DIR [--reps 5] [--scale 1.0] [--bench int,mem64]
+    python3 tools/bench/run_natemu.py --fexc FEXC --host HOST --runtime RUNTIME --out DIR [--reps 5] [--scale 1.0] [--bench int,mem64]
                                                        [--max-block N]
 
 Each benchmark runs through the program driver (`natemu-host RUNTIME run-program`) at N and 2N iterations (N = n_default x
@@ -10,15 +10,15 @@ Each benchmark runs through the program driver (`natemu-host RUNTIME run-program
 intercept). Every run's final GPRs must equal the native model (build_bench.model) and it must stop at the program end; the
 runs at N and 2N must compile the same blocks, make the same resident entries and links (steady state: per iteration only
 generated code and, for computed exits, the dispatcher's L1 hits). Writes DIR/results.json; prints a table next to QEMU's system-TCG numbers."""
-import argparse, json, pathlib, statistics, subprocess, sys, time
+import argparse, json, pathlib, statistics, sys, time
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE)); sys.path.insert(0, str(HERE.parent)); sys.path.insert(0, str(HERE.parent / 'reference'))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E402 (tests/README.md: the test scripts)
-from testkit import program_harness  # noqa: E402
-import build_bench as bench, run_slice1_vm as vm, ref  # noqa: E402
-from run_qemu import host_state  # noqa: E402
 sys.path.insert(0, str(HERE.parents[1]))
+from testkit import program_harness  # noqa: E402
+import build_bench as bench, ref, program_judge  # noqa: E402
+from host_state import host_state  # noqa: E402
 from testkit.launch import sets  # noqa: E402
 
 # qemu-system-x86_64 TCG on the same host, steady-state ns/insn (S2p, bench-qemu-20261027-01).
@@ -29,13 +29,20 @@ STATS = ('blocks', 'compiles', 'linker', 'links', 'linked', 'flushes', 'retries'
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--fexc', type=pathlib.Path, required=True)
+    ap.add_argument('--host', type=pathlib.Path, required=True, help='natemu-host')
+    ap.add_argument('--runtime', type=pathlib.Path, required=True, help='its resident, natemu-runtime')
     ap.add_argument('--out', type=pathlib.Path, required=True)
     ap.add_argument('--reps', type=int, default=5)
     ap.add_argument('--scale', type=float, default=1.0)
     ap.add_argument('--bench')
     ap.add_argument('--max-block')
     a = ap.parse_args()
-    host, runtime = program_harness.release_build()
+    results = measure(a, a.host, a.runtime)
+    sys.exit(0 if all(r['steady'] for r in results) else 1)
+
+
+def measure(a, host, runtime) -> list:
+    """Measures with the options of `a`, writes a.out/results.json and returns its `results`."""
     a.out.mkdir(parents=True, exist_ok=True)
     model_exe = a.out / 'model'
     bench.build_model(model_exe)
@@ -46,15 +53,15 @@ def main():
         for k in (n, 2 * n):
             work = a.out / 'work' / f"{b['name']}-{k}"
             work.mkdir(parents=True, exist_ok=True)
-            (work / 'program.txt').write_text(vm.description(bench.program(b, k)))
+            (work / 'program.txt').write_text(program_judge.description(bench.program(b, k)))
             cases[(b['name'], k)] = (work, *bench.model(b, k, model_exe))
 
     def run(name, k):
         work, gpr, insns = cases[(name, k)]
-        args = [host, *sets({'debug.run.watchdog': 600}), runtime, 'run-program', a.fexc, work / 'program.txt', work]
-        args += [a.max_block] if a.max_block else []
+        args = program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, sets=sets({'debug.run.watchdog': 600}),
+                                       extra=[a.max_block] if a.max_block else [])
         t0 = time.perf_counter()
-        r = subprocess.run(args, capture_output=True, text=True)
+        r = program_harness.start(args)
         dt = time.perf_counter() - t0
         if r.returncode != 0:
             sys.exit(f'{name} N={k}: host error {r.stderr.strip()[-400:]}')
@@ -95,7 +102,7 @@ def main():
     print('host end:', json.dumps(h1))
     (a.out / 'results.json').write_text(json.dumps({'reps': a.reps, 'scale': a.scale, 'max_block': a.max_block, 'host_start': h0,
                                                      'host_end': h1, 'results': results}, indent=1) + '\n')
-    sys.exit(0 if all(r['steady'] for r in results) else 1)
+    return results
 
 
 if __name__ == '__main__': main()

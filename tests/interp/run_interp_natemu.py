@@ -9,7 +9,7 @@ interpreter asks at CS.base + EIP before each decode, and the host never makes a
 
     tools/natemu-test run tests/interp -k natemu      # the corpus (case `natemu`) and the self-tests (`natemu-machine`)
 
-The corpus case runs every case, `--jobs` at a time; every one must match its answers. `--selftest` runs machine
+The corpus case runs every case, `jobs` at a time; every one must match its answers. Mode `selftest` runs machine
 descriptions with the fields each must leave: in 64-bit mode (translated code), in the interpreted modes (the
 interpreter's own rules: an unaligned LOCK inside and across 16 bytes, an instruction ending at a page end or at the CS
 limit and one running past it, unassigned and device pages, self-modifying code, the typed stops' records, HLT, the
@@ -18,22 +18,26 @@ with a firmware image (`firmware HEX`, docs/restructure/firmware-mode.md: the re
 dropped by the interpreter, by translated code and by the resident's `copy`, the resident's reads of it, code run from
 it while a RAM page holding translations is written, the same above 3 GiB of RAM, and a LOCKed access to it refused, the
 recorded deviation), and with a legacy ROM page (`legacy_rom GPA HEX`, the SMBIOS entry point's page at F0000H: Linux's
-DMI scan's string reads of it run natively, stores to it are dropped). `--faults` runs the fault and transition cases against the models (interp_faults.py: the typed stop
+DMI scan's string reads of it run natively, stores to it are dropped). Mode `faults` runs the fault and transition cases against the models (interp_faults.py: the typed stop
 and record the model gives with nothing committed, or the state it reaches; modes_model's programs to where the model
-ends them). `--litmus` runs litmus patterns between an interpreting vCPU and a translated one (interp_litmus.py: every
-outcome in ordering_model's allowed set, each pattern's overlap outcomes seen), `--runs` runs of `--k` iterations each.
+ends them). Mode `litmus` runs litmus patterns between an interpreting vCPU and a translated one (interp_litmus.py: every
+outcome in ordering_model's allowed set, each pattern's overlap outcomes seen), `runs` runs of `k` iterations each.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402,E702
-import testkit.results as tkr  # noqa: E402
-import argparse
+from testkit import program_harness  # noqa: E402
 import concurrent.futures
 import fnmatch
 import json
 import subprocess
 import tempfile
+from dataclasses import dataclass
+
+from testkit import artifacts
+from testkit.driver import Check, Driver, Group
 
 import interp_cases as G
 import interp_rig as R
+import run_interp_ref
 from testkit.launch import sets
 from testkit.launchfile import LaunchFile
 
@@ -87,9 +91,8 @@ def run(host, launch, text: str, work: pathlib.Path, ram: int | None = None, ext
     work.mkdir(parents=True, exist_ok=True)
     (work / 'program.txt').write_text(text)
     lf = LaunchFile.load(launch)
-    r = subprocess.run([str(host), '--config', str(launch), *sets({'machine.ram': hex(ram)} if ram else {}), str(lf.get('engine.runtime')),
-                        'run-program', str(lf.get('engine.fexc')), str(work / 'program.txt'), str(work), *extra],
-                       capture_output=True, text=True, timeout=300)
+    r = program_harness.start(program_harness.command(host, lf.get('engine.runtime'), lf.get('engine.fexc'), work / 'program.txt', work,
+                                                      launch, sets({'machine.ram': hex(ram)} if ram else {}), extra), 300)
     (work / 'stderr.txt').write_text(r.stderr)
     try: out = json.loads(r.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError): return {'stop': 'driver', 'reason': f'exit {r.returncode}: {r.stderr.strip()[-600:]}'}
@@ -472,77 +475,93 @@ def reached(out: dict, want: dict, got, reason: str) -> list:
     return [f'{k}: natemu {R._show(got.get(k))}, want {R._show(v)}' for k, v in fields.items() if got.get(k) != v]
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--host', required=True)
-    ap.add_argument('--launch', required=True, type=pathlib.Path, help="the case's launch file (engine.runtime and engine.fexc name the runtime and FEXC)")
-    ap.add_argument('--out', required=True, type=pathlib.Path)
-    ap.add_argument('--selftest', action='store_true', help='the machine descriptions with their expected fields only')
-    ap.add_argument('--faults', action='store_true', help='the fault and transition cases against the models')
-    ap.add_argument('--litmus', action='store_true', help='ordering between an interpreting and a translated vCPU')
-    ap.add_argument('--k', type=int, default=25_000, help='litmus: iterations per run (at most 131,072)')
-    ap.add_argument('--runs', type=int, default=4, help='litmus: runs per pattern')
-    ap.add_argument('--patterns', type=lambda t: t.split(','), help='litmus: these patterns only (interp_litmus.CELLS)')
-    ap.add_argument('--cases', default='*', help='a glob over case names (the corpus)')
-    ap.add_argument('--jobs', type=int, default=1, help='runs at once')
-    a = ap.parse_args(argv)
-    a.out.mkdir(parents=True, exist_ok=True)
-    doc = G.corpus()
-    common = doc['common']
-    results = []
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, a.jobs))
-    go = lambda name, case: run(a.host, a.launch, description(case, common), a.out / 'work' / name, case.get('ram'))
-    if a.litmus:
-        import interp_litmus
-        results, report = interp_litmus.run_cells(lambda text, work, extra: run(a.host, a.launch, text, work, extra=extra),
-                                                  a.out / 'work', a.k, a.runs, a.patterns)
-        (a.out / 'litmus.json').write_text(json.dumps({'k': a.k, 'runs': a.runs, 'report': report}, indent=1) + '\n')
-    elif a.faults:
-        import interp_faults
-        tests = interp_faults.all_cases(sys.modules[__name__])
-        for (name, case, want), out in zip(tests, pool.map(lambda t: go(t[0], t[1]), tests)):
-            diffs = judge_fault(case, out, want)
-            results.append({'name': name, 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
-    elif a.selftest:
-        tests = selftests() + interp_selftests() + firmware_selftests() + legacy_rom_selftests()
-        for (name, case, want), out in zip(tests, pool.map(lambda t: go(t[0], t[1]), tests)):
-            got = out.get('machine')
-            fields = {k: v for k, v in want.items() if k not in ('resident', 'fault', 'rip', 'gpr')}
-            diffs = typed_stop(out, want) + ([f'no machine output: {out.get("reason")}'] if got is None else
-                                             [f'{k}: natemu {R._show(got.get(k))}, want {R._show(v)}'
-                                              for k, v in fields.items() if got.get(k) != v])
-            if 'rip' in want and num(out.get('rip', '0x0')) != want['rip']:
-                diffs.append(f'rip: natemu {out.get("rip")}, want {want["rip"]:#x}')
-            gpr = out.get('gpr') or []
-            diffs += [f'r{k}: natemu {gpr[k] if k < len(gpr) else None}, want {v:#x}' for k, v in want.get('gpr', {}).items()
-                      if k >= len(gpr) or num(gpr[k]) != v]
-            results.append({'name': name, 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
-        for name, text, want in two_cpu_selftests():
-            out = run(a.host, a.launch, text, a.out / 'work' / name)
-            cpus = out.get('cpus') or [out]
-            diffs = [] if len(cpus) == len(want) else [f'{len(cpus)} CPUs reported: {out.get("stop")}: {out.get("reason")}']
-            for k, (o, w) in enumerate(zip(cpus, want)):
-                got = o.get('machine') or {}
-                diffs += [f'cpu{k} {d}' for d in typed_stop(o, w)]
-                diffs += [f'cpu{k} {f}: natemu {R._show(got.get(f))}, want {R._show(v)}' for f, v in w.items()
-                          if f not in ('resident', 'fault') and got.get(f) != v]
-            results.append({'name': name, 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
-    else:
-        import run_interp_ref
-        locked = run_interp_ref.locked(doc)
-        chosen = [(i, c) for i, c in enumerate(doc['cases']) if fnmatch.fnmatch(c['name'], a.cases)]
-        for (i, c), out in zip(chosen, pool.map(lambda ic: go(ic[1]['name'], ic[1]), chosen)):
-            diffs = judge(c, out.get('machine'), {r: locked[r].get(i) for r in locked})
-            if out.get('machine') is None or out['machine'].get('stop') is None:
-                diffs.insert(0, f'driver stop {out.get("stop")}: {out.get("reason")}')
-            results.append({'name': c['name'], 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
-    tkr.from_entries(results).write(a.out / 'results.json')
-    failed = [r for r in results if r['outcome'] == 'fail']
-    for r in failed: print(f'FAIL {r["name"]}: {"; ".join(r["diffs"])[:600]}', flush=True)
-    print(f'{len(results) - len(failed)} of {len(results)} pass; {len(failed)} fail', flush=True)
-    sys.exit(1 if failed or not results else 0)
+class Interp(Driver):
+    """Every case of the `interp` suite, by `mode`: `references` (run_interp_ref.References, no natemu), `corpus`, `selftest`,
+    `faults`, `litmus`. One group per mode, its runs `jobs` at a time."""
+    @dataclass
+    class Params:
+        mode: str
+        jobs: int = 1               # runs at once
+        cases: str = '*'            # a glob over case names (the corpus)
+        k: int = 25_000             # litmus: iterations per run (at most 131,072)
+        runs: int = 4               # litmus: runs per pattern
+        patterns: list | None = None    # litmus: these patterns only (interp_litmus.CELLS)
+        seed: int = G.SEED          # references: the corpus's seed
 
+    def groups(self, ctx, case):
+        p = case.params
+        if p.mode == 'references':
+            yield from run_interp_ref.References().groups(ctx, case)
+        elif p.mode == 'litmus':
+            import interp_litmus
+            names = [f'litmus-{c[0]}' for c in interp_litmus.CELLS if not p.patterns or c[0] in p.patterns]
+            yield Group('litmus', tuple(names))
+        elif p.mode == 'faults':
+            import interp_faults
+            tests = interp_faults.all_cases(sys.modules[__name__])
+            yield Group('faults', tuple(t[0] for t in tests), data=(G.corpus()['common'], tests))
+        elif p.mode == 'selftest':
+            tests = selftests() + interp_selftests() + firmware_selftests() + legacy_rom_selftests()
+            two = two_cpu_selftests()
+            yield Group('selftest', tuple(t[0] for t in [*tests, *two]), data=(G.corpus()['common'], tests, two))
+        elif p.mode == 'corpus':
+            doc = G.corpus()
+            chosen = [(i, c) for i, c in enumerate(doc['cases']) if fnmatch.fnmatch(c['name'], p.cases)]
+            yield Group('corpus', tuple(c['name'] for _, c in chosen), data=(doc, chosen))
+        else:
+            raise ValueError(f'no mode {p.mode!r}')
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+    def run(self, ctx, case, group):
+        p = case.params
+        if p.mode == 'references': return run_interp_ref.References().run(ctx, case, group)
+        host, launch = artifacts.natemu().host, ctx.launch_file
+        lf = LaunchFile.load(launch)
+        lf.set('engine.runtime', str(artifacts.natemu().runtime)).set('engine.fexc', str(ctx.need('fexc'))).save(launch)
+        results = []
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, p.jobs))
+        if p.mode == 'litmus':
+            import interp_litmus
+            results, report = interp_litmus.run_cells(lambda text, work, extra: run(host, launch, text, work, extra=extra),
+                                                      ctx.out / 'work', p.k, p.runs, p.patterns)
+            (ctx.out / 'litmus.json').write_text(json.dumps({'k': p.k, 'runs': p.runs, 'report': report}, indent=1) + '\n')
+        else:
+            common = group.data[0]['common'] if p.mode == 'corpus' else group.data[0]
+            go = lambda name, case: run(host, launch, description(case, common), ctx.out / 'work' / name, case.get('ram'))
+        if p.mode == 'faults':
+            tests = group.data[1]
+            for (name, case, want), out in zip(tests, pool.map(lambda t: go(t[0], t[1]), tests)):
+                diffs = judge_fault(case, out, want)
+                results.append({'name': name, 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
+        elif p.mode == 'selftest':
+            tests, two = group.data[1:]
+            for (name, case, want), out in zip(tests, pool.map(lambda t: go(t[0], t[1]), tests)):
+                got = out.get('machine')
+                fields = {k: v for k, v in want.items() if k not in ('resident', 'fault', 'rip', 'gpr')}
+                diffs = typed_stop(out, want) + ([f'no machine output: {out.get("reason")}'] if got is None else
+                                                 [f'{k}: natemu {R._show(got.get(k))}, want {R._show(v)}'
+                                                  for k, v in fields.items() if got.get(k) != v])
+                if 'rip' in want and num(out.get('rip', '0x0')) != want['rip']:
+                    diffs.append(f'rip: natemu {out.get("rip")}, want {want["rip"]:#x}')
+                gpr = out.get('gpr') or []
+                diffs += [f'r{k}: natemu {gpr[k] if k < len(gpr) else None}, want {v:#x}' for k, v in want.get('gpr', {}).items()
+                          if k >= len(gpr) or num(gpr[k]) != v]
+                results.append({'name': name, 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
+            for name, text, want in two:
+                out = run(host, launch, text, ctx.out / 'work' / name)
+                cpus = out.get('cpus') or [out]
+                diffs = [] if len(cpus) == len(want) else [f'{len(cpus)} CPUs reported: {out.get("stop")}: {out.get("reason")}']
+                for k, (o, w) in enumerate(zip(cpus, want)):
+                    got = o.get('machine') or {}
+                    diffs += [f'cpu{k} {d}' for d in typed_stop(o, w)]
+                    diffs += [f'cpu{k} {f}: natemu {R._show(got.get(f))}, want {R._show(v)}' for f, v in w.items()
+                              if f not in ('resident', 'fault') and got.get(f) != v]
+                results.append({'name': name, 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
+        elif p.mode == 'corpus':
+            doc, chosen = group.data
+            locked = R.locked(doc)
+            for (i, c), out in zip(chosen, pool.map(lambda ic: go(ic[1]['name'], ic[1]), chosen)):
+                diffs = judge(c, out.get('machine'), {r: locked[r].get(i) for r in locked})
+                if out.get('machine') is None or out['machine'].get('stop') is None:
+                    diffs.insert(0, f'driver stop {out.get("stop")}: {out.get("reason")}')
+                results.append({'name': c['name'], 'outcome': 'fail' if diffs else 'match', 'diffs': diffs})
+        for r in results: ctx.check(Check(r['name'], r['outcome'], r['diffs']))

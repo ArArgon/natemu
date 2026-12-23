@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """M1 checks: guest RAM of a run-time size, its top, the hole above it, placement across 0xA0000 (boot-features plan, M1).
 
-    tests/system/run_m1.py --fexc FEXC --out DIR [--host HOST --runtime RUNTIME]
+    tools/natemu-test run tests/system -k m1       (driver `run_m1:M1`)
 
 - `top`: at 4 MiB, 2 GiB and 3 GiB, every table and data page placed in RAM's last MiB (`--place`): a store and a load
   there complete and CR3 (read at CPL 0) lies in that MiB.
@@ -24,17 +24,18 @@
   as natemu runs by default and with `debug.memory.ram_ipa = "check"` (every arithmetic IPA also made by AT, a mismatch stops
   `ram_ipa`); when the launch sets `debug.memory.ram_ipa` already (the `m1-ram-ipa-off` case: every IPA by AT), once with it.
 
-`--only NAME[,NAME]`: only the cases whose names start with one of these.
-
-Writes DIR/m1.json; exit status 1 on any failure."""
+The case's parameter `only`: only the checks whose names start with one of these; one that selects no check fails."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import testkit.results as tkr  # noqa: E402
+from testkit.driver import Check, Driver, Group, build  # noqa: E402
+from testkit.launchfile import write  # noqa: E402
+from dataclasses import dataclass, field  # noqa: E402
 from testkit import launch, program_harness  # noqa: E402
-import argparse, json, os, pathlib, subprocess, sys
+import json, pathlib, sys, types
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference')]
-import ref, run_slice1_vm as vm  # noqa: E402
+import ref, asmcache  # noqa: E402
+asmcache.install(ref)      # clang runs once per distinct text (tests/lib/asmcache.py)
 
 MIB, GIB = 1 << 20, 1 << 30
 CODE, X, FLAG, PEER = 0x100000, 0x100800, 0x300000, 0x101000
@@ -130,32 +131,40 @@ def cases(a):
         yield f'smc-high-{block}', c['stop'] == 'reached' and int(c['gpr'][6], 0) == 2, c
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--host')
-    ap.add_argument('--runtime')
-    ap.add_argument('--only', type=lambda s: s.split(','), help='only the cases whose names start with these')
-    a = ap.parse_args()
-    if not (a.host and a.runtime): a.host, a.runtime = program_harness.release_build()
-    results, failures = [], []
-    for name, ok, detail in cases(a):
-        if a.only and not any(name.startswith(o) for o in a.only): continue
-        keep = {k: detail.get(k) for k in ('stop', 'reason', 'rip', 'mmio')} if isinstance(detail, dict) else [
-            {k: c.get(k) for k in ('stop', 'reason', 'rip')} for c in detail]
-        results.append({'case': name, 'ok': ok, 'detail': keep})
-        print(f"{name}: {'ok' if ok else 'FAIL'} {'' if ok else keep}", flush=True)
-        if not ok: failures.append(name)
-    (a.out / 'm1.json').write_text(json.dumps({'results': results, 'failures': failures}, indent=1) + '\n')
-    tkr.from_entries([
-        {'name': r['case'], 'outcome': 'match' if r['ok'] else 'fail', 'diffs': [] if r['ok'] else [json.dumps(r['detail'])]}
-        for r in results]).write(a.out / 'results.json')
-    print(f'{len(results)} cases, {len(failures)} failures')
-    sys.exit(1 if failures else 0)
+def unmatched(only, ran):
+    """The `--only` prefixes that selected none of the cases that ran: a renamed case must not pass by running nothing."""
+    return [o for o in only or [] if not any(name.startswith(o) for name in ran)]
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+def kept(detail):
+    """What a check's failure says of its run's report."""
+    keep = {k: detail.get(k) for k in ('stop', 'reason', 'rip', 'mmio')} if isinstance(detail, dict) else [
+        {k: c.get(k) for k in ('stop', 'reason', 'rip')} for c in detail]
+    return keep
+
+
+class M1(Driver):
+    """One group per check (`high-ram` with `high-ram-check`): one run-program each."""
+
+    @dataclass
+    class Params:
+        only: list = field(default_factory=list)        # only the checks whose names start with one of these
+
+    def groups(self, ctx, case):
+        only = case.params.only
+        # `only` matches no name, so `run` starts no VM and `cases` still names every check.
+        a = types.SimpleNamespace(only=['\0'], out=ctx.out, launch=write(case.launch.table, ctx.out / f'{case.name}-launch.toml'))
+        names = [n for n, _, _ in cases(a) if not only or any(n.startswith(o) for o in only)]
+        groups = {}
+        for n in names: groups.setdefault('high-ram' if n == 'high-ram-check' else n, []).append(n)
+        for name, checks in groups.items(): yield Group(name, checks=tuple(checks))
+        for o in unmatched(only, names): yield Group(f'--only {o}', data='unmatched')
+
+    def run(self, ctx, case, group):
+        if group.data == 'unmatched':
+            ctx.check(Check(group.name, 'fail', [json.dumps('no case has a name starting with this')])); return
+        host, runtime = build('natemu')
+        a = types.SimpleNamespace(only=list(group.checks), out=ctx.out, launch=ctx.launch_file, host=host, runtime=runtime,
+                                  fexc=ctx.need('fexc'))
+        for name, ok, detail in cases(a):
+            if name in group.checks: ctx.check(Check(name, 'match' if ok else 'fail', [] if ok else [json.dumps(kept(detail))]))

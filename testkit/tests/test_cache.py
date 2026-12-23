@@ -1,8 +1,9 @@
+import fcntl
 import multiprocessing as mp
 import os
 import signal
+import struct
 import subprocess
-import sys
 import time
 
 import pytest
@@ -52,12 +53,12 @@ def _hanger():
 def test_killed_builder_never_served(root):
     p = mp.Process(target=_hanger); p.start()
     deadline = time.time() + 5
-    while not list((root / 'x').glob('.tmp-k2-*')) and time.time() < deadline: time.sleep(0.05)
+    while not (root / 'x' / '.tmp-k2').exists() and time.time() < deadline: time.sleep(0.05)
     os.kill(p.pid, signal.SIGKILL); p.join()
     assert not cache.entry_path('x', 'k2').exists()
     got = cache.get_or_build('x', 'k2', lambda d: (d / 'out').write_text('ok'))
     assert (got / 'out').read_text() == 'ok' and not (got / 'partial').exists()
-    assert not list((root / 'x').glob('.tmp-k2-*'))
+    assert not (root / 'x' / '.tmp-k2').exists()
 
 
 def _sleeper():
@@ -78,6 +79,12 @@ def test_gc_respects_leases_and_roots(root):
         assert not any(e.exists() for e in deleted)
     finally:
         holder.kill(); holder.join()
+
+
+def test_gc_survives_an_entry_another_gc_deleted(root, monkeypatch):
+    es = [cache.get_or_build('x', f'e{i}', lambda d: (d / 'f').write_bytes(b'0' * 100_000)) for i in range(2)]
+    monkeypatch.setattr(cache, 'entries', lambda: [*es, es[0].with_name('gone')])
+    assert set(cache.gc(cap_bytes=0, roots=set())) == set(es)
 
 
 def test_key_directory_stable(tmp_path):
@@ -116,17 +123,22 @@ def _is_apfs(path) -> bool:
     return 'apfs' in out.stdout.lower()
 
 
+def _on_disk(p):
+    """Where each MiB of the file lies on the disk (F_LOG2PHYS_EXT)."""
+    with open(p, 'rb') as f:
+        return [struct.unpack('=Iqq', fcntl.fcntl(f, 65, struct.pack('=Iqq', 0, 1, at)))[2] for at in range(0, p.stat().st_size, 1 << 20)]
+
+
 def test_clone_shares_blocks_on_apfs(tmp_path):
     if not _is_apfs(tmp_path): pytest.skip('not an APFS volume')
     src = tmp_path / 'big'
     src.write_bytes(os.urandom(1 << 20) * 64)
     os.sync()
-    before = os.statvfs(tmp_path).f_bavail * os.statvfs(tmp_path).f_frsize
     cache.clone(src, tmp_path / 'copy')
     os.sync()
-    after = os.statvfs(tmp_path).f_bavail * os.statvfs(tmp_path).f_frsize
+    (tmp_path / 'written').write_bytes(src.read_bytes()); os.sync()
     assert (tmp_path / 'copy').read_bytes() == src.read_bytes()
-    assert before - after < (1 << 20)
+    assert _on_disk(tmp_path / 'copy') == _on_disk(src) != _on_disk(tmp_path / 'written')
 
 
 def test_clone_falls_back_to_copy(tmp_path, monkeypatch, capsys):

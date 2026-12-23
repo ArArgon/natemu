@@ -1,65 +1,71 @@
-"""The firmware-boot benchmarks' harness (docs/restructure/ovmf-plan.md, P8): testkit's bench harness plus one placeholder,
-
-    {ovmf}   the framework's `ovmf` input (tests/boot/built_inputs.py: OVMF.fd and the rest, with provenance.json), prepared
-             before the run starts like every other input a case names
-
-    {ovmf_24mhz}  the framework's `ovmf-24mhz` input (the same image with PcdFSBClock=24000000, natemu's APIC rate)
-
-so `fw-boot-qemu` and `fw-boot-natemu` boot the same stock OVMF image the boot family's `ovmf` suite builds. A case with
-`shared_cores = N` (an attribution case whose numbers are the guest's own account, not the machine's wall clock) claims N
-cores instead of the bench harness's exclusive window. The bench harness's
-own placeholders ({io5_inputs}: the Debian cloud image's disk.raw, {qemu_system}, {natemu}, ...) work unchanged. Loaded by testkit
-into its own process (testkit.family.harness_for), never run."""
+"""The firmware-boot benchmarks (docs/restructure/ovmf-plan.md, P8) as a driver: tools/bench/fwboot.py's boots, one check per boot
+(`EMU-Ncpu-PHASE`, the cache-filling boot `EMU-Ncpu-fill` too). A boot fails when it did not reach its last console line, or
+when another VM ran meanwhile. The firmware and the disk are the framework's inputs (`uses`): the same stock OVMF image the boot
+family's `ovmf` suite builds."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import importlib.util
+import json
+import types
+from dataclasses import dataclass
 
-from testkit.family import Needs
-from testkit.harness import Requirement
-from testkit.harness.bench import Bench, _uses
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tools' / 'bench'))
+import fwboot  # noqa: E402
 
-ROOT = pathlib.Path(__file__).resolve().parents[2]
-
-
-def _built_inputs():
-    name = 'testkit_h_bench_fw_boot_built_inputs'
-    if name in sys.modules: return sys.modules[name]
-    spec = importlib.util.spec_from_file_location(name, ROOT / 'tests' / 'boot' / 'built_inputs.py')
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
+from testkit import driver as drivers  # noqa: E402
+from testkit.driver import Check, Driver, Group  # noqa: E402
 
 
-# The arm64 reference case's inputs (tests/boot/built_inputs.py BUILDERS name -> the placeholders that need it): {qemu_arm64} is the
-# Arm-capable QEMU 11.1.2's qemu-system-aarch64, {edk2_aarch64} its bundled edk2 firmware (ArmVirtQemu), {debian_arm64} the arm64
-# image's folder (disk.raw).
-ARM64 = {'qemu-arm64': ('qemu_arm64', 'edk2_aarch64'), 'debian-cloud-arm64': ('debian_arm64',)}
+class FwBoot(Driver):
+    @dataclass
+    class Params:
+        emu: str = 'natemu'             # natemu | qemu
+        arch: str = 'x86_64'            # arm64: the reference of another guest architecture (qemu only)
+        firmware: str = 'ovmf'          # ovmf | ovmf-24mhz (x86_64)
+        vcpus: str = '1,4'
+        phases: str = 'cold,warm'       # qemu: cold alone
+        reps: int = 1
+        cap: float = 900
+        until: str = 'login'
+        debug_log: bool = False
+        analyze: bool = False
+        kernel_args: str = ''
+        qemu_modern: bool = False
+        qemu_i8042: bool = False
 
+    def _boots(self, p):
+        phases = ['cold'] if p.emu == 'qemu' else p.phases.split(',')
+        for n in (int(x) for x in p.vcpus.split(',')):
+            for phase in phases:
+                if phase == 'warm': yield f'{p.emu}-{n}cpu-fill'
+                for r in range(p.reps): yield f'{p.emu}-{n}cpu-{phase if p.reps == 1 else f"{phase}{r}"}'
 
-class FwBoot(Bench):
-    def case_needs(self, fam, suite, case, variant=None):
-        n = suite.extra['cases'][case].get('shared_cores')
-        return Needs(cores=int(n)) if n else super().case_needs(fam, suite, case, variant)
+    def groups(self, ctx, case):
+        yield Group('boots', checks=tuple(dict.fromkeys(self._boots(case.params))))
 
-    def requirements(self, fam, suite, variant):
-        reqs = super().requirements(fam, suite, variant)
-        for spec in suite.extra.get('cases', {}).values():
-            if _uses(spec, 'ovmf'): reqs.append(Requirement(_built_inputs().KIND, 'ovmf'))
-            if _uses(spec, 'ovmf_24mhz'): reqs.append(Requirement(_built_inputs().KIND, 'ovmf-24mhz'))
-            for name, placeholders in ARM64.items():
-                if any(_uses(spec, ph) for ph in placeholders): reqs.append(Requirement(_built_inputs().KIND, name))
-        return list(dict.fromkeys(reqs))
-
-    def resolve(self, req):
-        if req.kind == _built_inputs().KIND: return [_built_inputs().BUILDERS[req.name]()]
-        return super().resolve(req)
-
-    def _values(self, spec, d, *args, **kw):
-        vals = super()._values(spec, d, *args, **kw)
-        if _uses(spec, 'ovmf'): vals['ovmf'] = _built_inputs().ovmf()
-        bi = _built_inputs()
-        if _uses(spec, 'qemu_arm64'): vals['qemu_arm64'] = bi.qemu_arm64() / 'bin' / 'qemu-system-aarch64'
-        if _uses(spec, 'edk2_aarch64'): vals['edk2_aarch64'] = bi.qemu_arm64() / 'share' / 'qemu' / 'edk2-aarch64-code.fd'
-        if _uses(spec, 'debian_arm64'): vals['debian_arm64'] = bi.debian_cloud_arm64()
-        if _uses(spec, 'ovmf_24mhz'): vals['ovmf_24mhz'] = bi.ovmf_24mhz()
-        return vals
+    def run(self, ctx, case, group):
+        p = case.params
+        if p.arch == 'arm64':
+            q = ctx.need('qemu-arm64')
+            qemu, fw = q / 'bin' / 'qemu-system-aarch64', q / 'share' / 'qemu' / 'edk2-aarch64-code.fd'
+            disk = ctx.need('debian-cloud-arm64') / 'disk.raw'
+        else:
+            qemu = ctx.need('qemu-system') / 'qemu-system-x86_64' if p.emu == 'qemu' else None
+            fw, disk = ctx.need(p.firmware) / 'OVMF.fd', ctx.need('io5-inputs') / 'disk.raw'
+        natemu = p.emu == 'natemu'
+        a = types.SimpleNamespace(out=str(ctx.out), emu=p.emu, arch=p.arch, disk=str(disk), firmware=str(fw), vcpus=p.vcpus,
+                                  phases=p.phases, reps=p.reps, cap=p.cap, ram=None, qemu=qemu and str(qemu),
+                                  launch=str(ctx.launch_file) if natemu else None,
+                                  natemu=str(drivers.natemu().stub) if natemu else None, natemu_set=[], debug_log=p.debug_log,
+                                  analyze=p.analyze, kernel_args=p.kernel_args, qemu_modern=p.qemu_modern,
+                                  qemu_i8042=p.qemu_i8042, until=p.until)
+        ended = ''
+        try: fwboot.campaign(a)
+        except SystemExit as e: ended = str(e.code); print(e, flush=True)
+        log = ctx.out / 'fwboot.jsonl'
+        records = {r['name']: r for r in map(json.loads, log.read_text().splitlines())} if log.exists() else {}
+        for name in group.checks:
+            r = records.get(name)
+            if r is None: problems = [f'not booted: {ended}']
+            else:
+                problems = [] if r['reached'] else [f"{p.until} not reached (exit status {r['rc']}); {r['stderr'][-300:]!r}"]
+                if r['contended']: problems.append(f"contended: another VM ran during the measurement: {r['contended']}")
+            ctx.check(Check(name, 'fail' if problems else 'match', problems))

@@ -2,7 +2,7 @@
 """No-stop checks (correctness pass, November 6, 2026: no instruction a guest program can execute stops the machine;
 docs/design/translation.md#faults-stops-and-self-modifying-code). Programs for the `run-program` driver, natemu only, judged by the models here.
 
-    tests/system/run_nostop.py --fexc FEXC --out DIR [--only maskmov,splitlock,refused,sweep] [--host H --runtime R]
+The test driver is tests/system/nostop.py: one check per program (`splitlock/cost`: one for its eight runs).
 
 Every program installs its own IDT (all 32 exception vectors, IST 1): a handler logs (vector, error, CR2, RIP) per entry,
 counts entries per vector, and resumes at the address in RESUME (each case stores where it ends), so one program runs many
@@ -22,17 +22,17 @@ faulting cases; at CPL 3 the program switches there (`switch`) after LIDT.
 - `refused`: forms natemu does not run yet are #UD at the instruction (the REFUSED decode counted), at CPL 3 and 0.
 - `sweep`: every one-byte and two-byte opcode with ModRM.reg 0..7 (memory [rax]/[r8] at an unmapped address, and register
   forms), under 15 prefix combinations, and the VEX maps 1-3 with every pp, L and W, at CPL 3: the program must reach its
-  end (every encoding a guest-visible outcome: a fault the IDT took, or completion), never a machine stop.
-
-Writes DIR/nostop.json; exit status 1 on any failure."""
+  end (every encoding a guest-visible outcome: a fault the IDT took, or completion), never a machine stop, and each part's
+  exceptions by vector and REFUSED decodes must be the recorded ones (`SWEEP_WANT`)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-from testkit import launch, program_harness  # noqa: E402
-import argparse, json, pathlib, random, struct, subprocess, sys, time
+from testkit.driver import Run  # noqa: E402
+import json, pathlib, random, struct, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference')]
-import testkit.results as tkr  # noqa: E402
-import ref, run_slice1_vm as vm  # noqa: E402
+import ref  # noqa: E402
+import asmcache  # noqa: E402
+asmcache.install(ref)      # clang runs once per distinct text (tests/lib/asmcache.py)
 
 CODE = 0x100000
 IDT, IDTR, RESUME, CNT, HIST, LOG = 0x300000, 0x301000, 0x302000, 0x302008, 0x302100, 0x303000
@@ -41,9 +41,9 @@ ERR = {8, 10, 11, 12, 13, 14, 17, 21}
 
 
 def driver(a, text, work, extra=()):
-    t0 = time.perf_counter()
-    run = program_harness.run_program(a, text, work, extra, launch.sets({'debug.run.watchdog': 600}), timeout=900)
-    return time.perf_counter() - t0, run.report, run.stderr[-1500:]
+    """(seconds, report, stderr) of one program, named like the folder `work`; `a.ctx` runs it."""
+    run = a.ctx.program(Run(work.name, text, tuple(extra), {'debug.run.watchdog': 600}, deadline=900))
+    return run.elapsed, run.report, run.stderr[-1500:]
 
 
 def gprs(values=None):
@@ -403,6 +403,34 @@ def split_ops(w):
     return ops
 
 
+def unreached(out, err):
+    """The vCPUs that did not reach their end."""
+    if not out: return [f'driver: {err}']
+    return [f"cpu{k} {c['stop']} {c.get('reason')}" for k, c in enumerate(out['cpus']) if c['stop'] != 'reached']
+
+
+def splitlock_cost(a, X, B):
+    """N split LOCK XADDs (at X) against N aligned ones (in B's second line), 1 and 4 vCPUs (the others spinning in a linked loop
+    on their own data): (problems, microseconds per operation). Every run must reach its end; the times are not judged."""
+    problems, cost = [], {}
+    for n in (1, 4):
+        for name, addr in (('split', X), ('aligned', B + 64)):
+            times = []
+            for count in (20_000, 40_000):
+                code = ref.assemble(f'mov ecx, {count}\n1: lock xadd qword ptr [{addr:#x}], rax\ndec ecx\njnz 1b\nnop')
+                spin = ref.assemble(f'mov ecx, {count * 50}\n1: add qword ptr [rsp - 64], 1\ndec ecx\njnz 1b\nnop')
+                text = f'body {CODE:#x} {code.hex()}\n' + ''.join(f'body {CODE + 0x10000 * v:#x} {spin.hex()}\n' for v in range(1, n))
+                text += f'memory {B:#x} {bytes(128).hex()}\nregion 0x3e0000 0x10000\n' + ''.join(
+                    f'cpu\nrip {CODE + 0x10000 * v:#x}\nrflags 0x2\n{gprs({4: STACK - 0x2000 * v})}\n' for v in range(n))
+                tag = f'cost-{name}-{n}-{count}'
+                dt, out, err = driver(a, text, a.out / 'splitlock' / tag)
+                failed = unreached(out, err)
+                problems += [f'{tag}: {p}' for p in failed]
+                times.append(None if failed else dt)
+            cost[f'{name}-n{n}'] = None if None in times else round((times[1] - times[0]) / 20_000 * 1e6, 3)
+    return problems, cost
+
+
 def splitlock(a, report):
     r = Report('splitlock')
     rng = random.Random(61106)
@@ -493,26 +521,13 @@ def splitlock(a, report):
             cpus += f'cpu\nrip {at:#x}\nrflags 0x2\n{gprs({4: STACK - 0x2000 * v})}\n'
         text = bodies + f'memory {B:#x} {bytes(128).hex()}\nregion 0x3e0000 0x10000\n' + cpus
         dt, out, err = driver(a, text, a.out / 'splitlock' / f'smp-{n}')
-        problems = [f'driver: {err}'] if not out else [f"cpu{k} {c['stop']} {c.get('reason')}" for k, c in enumerate(out['cpus']) if c['stop'] != 'reached']
+        problems = unreached(out, err)
         want = n * N + ((N << 16) if n > 1 else 0)
         got = out and int.from_bytes(mem(out, X, 8), 'little')
         if out and got != want: problems.append(f'sum {got:#x}, want {want:#x}')
         r.record(f'smp-{n}', problems, seconds=round(dt, 2))
-    # Cost: N split LOCK XADDs against N aligned ones, 1 and 4 vCPUs (the others spinning in a linked loop on their own data).
-    cost = {}
-    for n in (1, 4):
-        for name, addr in (('split', X), ('aligned', B + 64)):
-            times = []
-            for count in (20_000, 40_000):
-                code = ref.assemble(f'mov ecx, {count}\n1: lock xadd qword ptr [{addr:#x}], rax\ndec ecx\njnz 1b\nnop')
-                spin = ref.assemble(f'mov ecx, {count * 50}\n1: add qword ptr [rsp - 64], 1\ndec ecx\njnz 1b\nnop')
-                text = f'body {CODE:#x} {code.hex()}\n' + ''.join(f'body {CODE + 0x10000 * v:#x} {spin.hex()}\n' for v in range(1, n))
-                text += f'memory {B:#x} {bytes(128).hex()}\nregion 0x3e0000 0x10000\n' + ''.join(
-                    f'cpu\nrip {CODE + 0x10000 * v:#x}\nrflags 0x2\n{gprs({4: STACK - 0x2000 * v})}\n' for v in range(n))
-                dt, out, err = driver(a, text, a.out / 'splitlock' / f'cost-{name}-{n}-{count}')
-                times.append(dt if out else None)
-            cost[f'{name}-n{n}'] = None if None in times else round((times[1] - times[0]) / 20_000 * 1e6, 3)
-    r.record('cost', [], us_per_op=cost)
+    problems, cost = splitlock_cost(a, X, B)
+    r.record('cost', problems, us_per_op=cost)
     report['splitlock'] = r.__dict__
     return r.failures
 
@@ -573,6 +588,32 @@ def sweep_slots(kind):
     return out
 
 
+# Each part's exceptions taken by vector (an encoding that completes meets the slot's zero padding: #PF) and its REFUSED
+# decodes, as natemu gives them (M2 Max, December 22, 2026; the same in every run of one build). A change that makes natemu run
+# or refuse another form moves them: check that the form is the reason, then copy the numbers the failure prints.
+SWEEP_WANT = {
+    'one-0': ({6: 10201, 13: 24, 14: 9775}, 5756),
+    'one-1': ({6: 9358, 13: 12, 14: 10610}, 5284),
+    'one-2': ({0: 32, 1: 129, 6: 10573, 13: 390, 14: 8862}, 6257),
+    'one-3': ({6: 784, 13: 256, 14: 400}, 392),
+    'two-0': ({6: 11734, 13: 1541, 14: 6725}, 3522),
+    'two-1': ({6: 9856, 13: 5, 14: 10087}, 4033),
+    'two-2': ({6: 10894, 13: 8, 14: 9098}, 3956),
+    'two-3': ({6: 800, 14: 640}, 160),
+    'vex-0': ({6: 17392, 14: 2608}, 0),
+    'vex-1': ({6: 17368, 14: 2632}, 0),
+    'vex-2': ({6: 18992, 14: 1008}, 0),
+    'vex-3': ({6: 18998, 14: 1002}, 0),
+    'vex-4': ({6: 16492, 13: 3, 14: 1809}, 0),
+}
+
+
+def sweep_problems(tag, hist, refused):
+    """An encoding that completes when it must fault, or faults with another vector, moves the part's counts."""
+    want = SWEEP_WANT.get(tag)
+    return [] if (hist, refused) == want else [f'exceptions by vector and refused decodes {(hist, refused)}, want {want}']
+
+
 def sweep(a, report):
     r = Report('sweep')
     setup = b''.join(bytes([0xb8 + k]) + UNMAPPED.to_bytes(4, 'little') for k in (0, 2, 3, 5, 6, 7))   # mov eax/edx/ebx/ebp/esi/edi
@@ -593,37 +634,12 @@ def sweep(a, report):
             tag = f'{kind}-{part // 20_000}'
             dt, out, err = driver(a, text, a.out / 'sweep' / tag)
             problems = stopped(out, err)
-            hist = {}
+            hist, refused = {}, None
             if out:
                 raw = mem(out, HIST, 8 * 32)
                 hist = {v: int.from_bytes(raw[8 * v:8 * v + 8], 'little') for v in range(32) if raw[8 * v:8 * v + 8] != bytes(8)}
-            r.record(tag, problems, slots=len(chunk), seconds=round(dt, 1), vectors=hist,
-                     refused=out and out['stats']['decodes'].get(f'{0x7b:#x}', 0))
+                refused = out['stats']['decodes'].get(f'{0x7b:#x}', 0)
+                if not problems: problems += sweep_problems(tag, hist, refused)
+            r.record(tag, problems, slots=len(chunk), seconds=round(dt, 1), vectors=hist, refused=refused)
     report['sweep'] = r.__dict__
     return r.failures
-
-
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--only', type=lambda s: s.split(','), default=['maskmov', 'splitlock', 'refused', 'sweep'])
-    ap.add_argument('--host', type=pathlib.Path)
-    ap.add_argument('--runtime', type=pathlib.Path)
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    if a.host and a.host.is_dir(): a.host = a.host / 'natemu-host'
-    if not (a.host and a.runtime): a.host, a.runtime = program_harness.release_build()
-    report, failures = {}, []
-    for g in ('maskmov', 'splitlock', 'refused', 'sweep'):
-        if g in a.only: failures += globals()[g](a, report)
-    (a.out / 'nostop.json').write_text(json.dumps(report, indent=1) + '\n')
-    tkr.from_groups(report).write(a.out / 'results.json')
-    for f in failures: print('FAIL', f)
-    sys.exit(1 if failures else 0)
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()

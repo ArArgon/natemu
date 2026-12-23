@@ -14,9 +14,9 @@ cases build to.
 | `tools/boot/kvm-unit-tests/` | The recipe: `container.sh` (upstream's `./configure --arch=x86_64; make`), `debs.sha256` (gcc 14, binutils, make). |
 | `tools/boot/ovmf/` | The recipe: `container.sh` (`make -C BaseTools`, `build ... OvmfPkgX64.dsc`), `debs.sha256` (gcc 14, g++, nasm, iasl, uuid-dev, python3). |
 | `tests/resources.toml` | The sources: `kvm-unit-tests-src`, `edk2-src` and the five edk2 submodules the build reads. |
-| `tests/boot/built_inputs.py` | The family's harness: testkit's runner harness plus a suite's built `inputs`, prepared before any case (on the x86 builder when the machine has one) and handed to the case as `NATEMU_INPUT_<NAME>`. |
-| `tests/boot/run_kut.py` | The kvm-unit-tests cases: the references, the answers, the judge, the 16- and 32-bit code check. |
-| `tests/boot/run_ovmf.py` | The OVMF cases: the references, the answers, the judge, the image's addresses. |
+| `tests/boot/built_inputs.py` | The family's inputs, built once per machine (on the x86 builder when the machine has one); a case names them in `uses`. |
+| `tests/boot/run_kut.py` | The kvm-unit-tests driver (`Kut`): the references, the answers, the judge, the 16- and 32-bit code check. |
+| `tests/boot/run_ovmf.py` | The OVMF driver (`Ovmf`): the references, the answers, the judge, the image's addresses. |
 | `tests/boot/kvm_ref.py` | One KVM session on the reference machine (both suites). |
 | `tools/reference/gdbrsp.py` | A GDB remote-protocol client for QEMU's gdbstub: stop at an address and read the CPU there, under TCG and KVM alike. |
 | `tests/boot/first_version.py` | The first version's instruction list as a check over ndisasm (shared with the exit test). |
@@ -41,7 +41,7 @@ required. A rebuild elsewhere keeps the answers; a changed recipe or source need
 
 ## What runs now
 
-Cases of `tests/boot/family.toml`, suites `kvm-unit-tests` and `ovmf`:
+The reference cases of `tests/boot/family.toml`, suites `kvm-unit-tests` and `ovmf` (their natemu cases are below):
 
 | Case | Reference | What it checks |
 | --- | --- | --- |
@@ -72,7 +72,7 @@ The images' 16- and 32-bit code (both images alike): 61 instructions, all in the
 | reset | RIP = RSI = FFFD5E24H, RBP FFFCC000H, RDI 5042H (`BP`), RCX 1, RAX RBX RDX RSP R8-R15 0, RFLAGS 46H (AF, RF masked), CS 38H, SS DS ES FS GS 18H, FS/GS base 0, CR0 80000033H, CR3 800000H, CR4 660H, EFER 500H | none | `SecCoreStartupWithStack(0xFFFCC000, 0x820000)` |
 | main32 | the same but RDI 0, CR0 E0000011H, CR4 20H | none | the same |
 
-Shown to fail when they should: with the lock missing one answer, that case fails `ANSWER-MISSING`; with the OVMF
+Shown to fail when they should: with the lock missing one answer, that check fails (`no answer locked`); with the OVMF
 answers' CR3 changed (value and hash kept consistent), all four OVMF results fail; `test_real_code.py` refuses wrong
 answers field by field, a trace that saw nothing, an image whose SEC entry differs from the answer's, port I/O in the
 16- or 32-bit code, and a GDB client that reads the CPU without refreshing it.

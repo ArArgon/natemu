@@ -1,15 +1,18 @@
 """Measure one syscall or one token hop. See docs/dev/benchmarks.md, Context switches."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402
-import argparse
 import bisect
 import json
 import re
 import subprocess
-from pathlib import Path
 
-import guest_userland
-from run_desktop import snapc, counts_between
-from sample_report import snaps, bucket_names, buckets_between
+from testkit import guest_boot  # noqa: E402
+from testkit import metrics
+from perf_log import bucket_names, buckets_between, counts_between, snapc, snaps
+import dataclasses
+import types
+from bench_boot import exit_check, vcpus
+from testkit import driver as drivers
+from testkit.driver import Driver, Group
 
 ROWS = ('getpid0', 'pipe1', 'thread2', 'process2', 'process4', 'process8', 'process16', 'process64')
 EXITS = ('link', 'miss', 'division', 'helper', 'stop', 'irq', 'abort')
@@ -78,21 +81,22 @@ def profile(out, runs, cpus):
                        exits_per_op=sum(hits[k] for k in EXITS) / row['ops'])
 
 
-def main():
-    p = argparse.ArgumentParser()
-    for opt in ('out', 'kernel', 'initrd'):
-        p.add_argument('--' + opt, type=Path, required=True)
-    p.add_argument('--vcpus', type=int, required=True)
-    p.add_argument('--emu', choices=('natemu', 'qemu-multi', 'kvm'), default='natemu')
-    p.add_argument('--pti', action='store_true')
-    p.add_argument('--perf-log', action='store_true')
-    a, rest = p.parse_known_args()
+def record_metrics(out, runs, settings):
+    """One number per loop, the mean of the two passes, as the context switch table of docs/dev/microbenchmarks.md shows it."""
+    for name in ROWS:
+        us = sum(run[name]['ns_per_op'] for run in runs) / len(runs) / 1000
+        metrics.record(out, name, us, 'us', 'lower', settings=settings)
+
+
+def measure(a, rest):
+    """One boot with the options of `a` (`rest`: run.py's further words): its rows checked, a.out/switch.json and the metrics
+    written; run.py's exit status when that is not 0."""
     pti = 'pti=on' if a.pti else 'pti=off'
     if a.emu == 'kvm':
-        if rest or a.perf_log: p.error('unexpected reference arguments')
+        if rest or a.perf_log: raise SystemExit('unexpected reference arguments')
         a.ram, a.cap = 2, 600
         cmd = f'console=ttyS0 earlyprintk=serial nokaslr bench=switch jobs={a.vcpus} {pti}'
-        boot, = guest_userland.boots_kvm(a, a.initrd, [cmd], 'switch')
+        boot, = guest_boot.boots_kvm(a, a.initrd, [cmd], 'switch')
         text = boot.pop('text')
         if boot['exit'] != 0 or boot['capped']: raise SystemExit(str(boot))
     else:
@@ -108,10 +112,31 @@ def main():
     if a.perf_log: profile(a.out, runs, a.vcpus)
     record = dict(emu=a.emu, pti=a.pti, vcpus=a.vcpus, profile=a.perf_log, runs=runs, reference=boot.get('reference'))
     (a.out / 'switch.json').write_text(json.dumps(record, indent=1) + '\n')
+    # A profiled boot is not a timing; the KVM reference runs on another machine than the one a record names.
+    if not a.perf_log and a.emu != 'kvm':
+        record_metrics(a.out, runs, {k: boot[k] for k in metrics.GUEST})
     for run in runs:
         print('ns/op', ' '.join(f'{k}={v["ns_per_op"]:.1f}' for k, v in run.items()))
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+class Switch(Driver):
+    @dataclasses.dataclass
+    class Params:
+        emu: str = 'natemu'             # natemu, qemu-multi, kvm
+        pti: bool = False
+        perf_log: bool = False
+        vcpus: int | None = None
+
+    def groups(self, ctx, case):
+        return [Group(case.name)]
+
+    def run(self, ctx, case, group):
+        p = case.params
+        a = types.SimpleNamespace(out=ctx.out, kernel=ctx.need('debian-kernel'), initrd=ctx.need('bench-image'),
+                                  vcpus=int(vcpus(p.vcpus)), emu=p.emu, pti=p.pti, perf_log=p.perf_log)
+        rest = []
+        if p.emu == 'natemu':
+            ctx.need('natemu')
+            rest = ['--launch', ctx.launch_file, '--natemu', drivers.natemu().stub]
+        if p.emu == 'qemu-multi': rest = ['--qemu', ctx.need('qemu-system') / 'qemu-system-x86_64']
+        exit_check(ctx, case.name, measure(a, rest))

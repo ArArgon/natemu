@@ -6,9 +6,12 @@ or the gate, so bug fixes are never a dependency of test or feature work.
     note = "what is wrong, and where it is recorded"
     cases = ["<suite>/<case>[*]", ...]          # patterns over the node id after `family.toml::` (sub-results included):
                                                 # `*` and `?` are wildcards, everything else literal (brackets too)
+    message = "REGEX"                           # what the bug's failure says: every line of the failure (blank ones
+                                                # aside) must match the whole expression (alternatives with `|`)
 
-A failing test a glob matches is reported as `known-bug` (grouped by bug; the failure's first line is kept in
-junit.xml), not as a failure.
+A failing test that a glob and the message match is reported as `known-bug` (grouped by bug; the failure's first line is
+kept in junit.xml), not as a failure. Another failure of the same test stays a failure. Only a check that ran and failed is
+excused: never a missing check, an error (an exception, a crash, a failure outside the checks) or a dead worker.
 A matching test that passes is reported as `known-bug-passed`: the bug looks fixed, remove its entry. Neither is in
 report.GATE_FAILS. A glob that matches nothing collected is not an error (the variant may not run on this machine).
 """
@@ -29,15 +32,27 @@ def _bugs(family_dir: str) -> tuple:
     f = pathlib.Path(family_dir) / FILE
     if not f.exists(): return ()
     d = tomllib.loads(f.read_text()).get('bug', {})
-    return tuple((bid, b['note'], tuple(_pattern(g) for g in b['cases'])) for bid, b in d.items())
+    for bid, b in d.items():
+        if not b.get('message'): raise ValueError(f'{f}: bug.{bid} needs message = "REGEX", what its failure says')
+    return tuple((bid, b['note'], tuple(_pattern(g) for g in b['cases']), re.compile(b['message'])) for bid, b in d.items())
 
 
-def match(nodeid: str, root: pathlib.Path) -> tuple[str, str] | None:
-    """(bug id, note) for a node id one of its family's known bugs covers."""
+def check(family_dir: pathlib.Path) -> None:
+    """Raises on an entry that cannot be used: asked at collection, so a bad entry stops the run before it starts."""
+    _bugs(str(family_dir))
+
+
+def says_only(message: re.Pattern, failure: str) -> bool:
+    lines = [l.strip() for l in failure.splitlines() if l.strip()]
+    return bool(lines) and all(message.fullmatch(l) for l in lines)
+
+
+def match(nodeid: str, root: pathlib.Path) -> tuple[str, str, re.Pattern] | None:
+    """(bug id, note, message) for a node id one of its family's known bugs covers."""
     path, sep, rest = nodeid.partition('::')
     if not sep or not path.endswith('family.toml'): return None
-    for bid, note, globs in _bugs(str(root / pathlib.Path(path).parent)):
-        if any(g.match(rest) for g in globs): return bid, note
+    for bid, note, globs, message in _bugs(str(root / pathlib.Path(path).parent)):
+        if any(g.match(rest) for g in globs): return bid, note, message
     return None
 
 
@@ -55,12 +70,18 @@ class Tracker:
         parent = '::'.join(parts[:2]) if len(parts) >= 3 else None     # family file and case: a sub-result's name may
                                                                         # hold `::` itself (a cargo test's path)
         m = match(rep.nodeid, self.root)
-        own = dict(rep.user_properties).get('testkit-own-failure')      # e.g. a campaign part without CT-END
-        if m is None and rep.failed and parent is None and not own and self.subs.get(rep.nodeid, [0, 0])[0] and \
-                not self.subs[rep.nodeid][1]:
-            m = ('known-bugs-only', 'every failed sub-result of this case is a known bug')
-        if m is not None and not rep.skipped:
-            bid, note = m
+        props = dict(rep.user_properties)
+        if rep.failed:
+            # An error is no check's verdict: a harness marks it `own` (a campaign part without CT-END, a crashed script)
+            # or gives a category (missing); an exception's report is a traceback object, not a string.
+            error = rep.when != 'call' or props.get('testkit-own-failure') or props.get('testkit') or \
+                not isinstance(rep.longrepr, str)
+            if error or (m and not says_only(m[2], rep.longrepr)): m = None
+            if not error and m is None and parent is None and self.subs.get(rep.nodeid, [0, 0])[0] and \
+                    not self.subs[rep.nodeid][1]:
+                m = ('known-bugs-only', 'every failed sub-result of this case is a known bug', None)
+        if m is not None and not rep.skipped and props.get('testkit') != 'flaky':       # flaky: it failed once, so not fixed
+            bid, note, _ = m
             if rep.failed:
                 first = str(rep.longrepr).strip().splitlines()
                 rep.outcome = 'skipped'

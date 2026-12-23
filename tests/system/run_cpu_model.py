@@ -3,7 +3,7 @@
 against values written from the SDM (tools/models/cpu_profile.json sources.WIN, December 2, 2026), not read from the profile:
 a profile entry changed back would fail here.
 
-    tests/system/run_cpu_model.py --launch LAUNCH --fexc FEXC --out DIR [--blocks 0 1] [--mutate --expect-fail]
+The driver is `CpuModel` (testkit/driver.py): one check per block size limit, cpu-model-msrs/n1/bBLOCK.
 
 One vCPU at CPL 0 in 64-bit mode runs a small bare-metal program (run_pcid.py's layout and check snippets: every check
 counts in r8, a failed one in r9, the first in r14 (its tag) and r15 (its value's low half); #GP is caught and recorded).
@@ -24,17 +24,16 @@ The verdict is the guest's oracle: r9 = 0 and r8 its number of checks. Checked:
 - What MCG_CAP = 0 leaves absent, RDMSR #GP(0): IA32_MCG_CTL (17BH, MCG_CTL_P clear), IA32_MC0_CTL2 (280H, no CMCI),
   IA32_MC0_CTL (400H) and IA32_MC28_MISC (473H, no bank), IA32_MCG_EXT_CTL (4D0H, MCG_LMCE_P clear).
 
-`--mutate` is the negative control (the family's `-mutated` entry): the program's first check expects a wrong value, and
-the control passes only when every check ran and that one alone failed. Writes DIR/cpu-model.json and DIR/results.json; exit status 1 on any failure."""
+`mutate` is the negative control (the family's `-mutated` entry): the program's first check expects a wrong value, and
+the control passes only when every check ran and that one alone failed."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-from testkit import program_harness  # noqa: E402
-import argparse, json
+import functools
+from dataclasses import dataclass, field
+from testkit.driver import Driver  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
-import run_slice1_vm as vm  # noqa: E402
-import testkit.results as tkr  # noqa: E402
-import run_pcid as K  # noqa: E402
+import multi_vcpu_program as U, pcid_program as K  # noqa: E402
 
 GP = 13
 WINDOWS_EDX = 0x789F3FD                 # KiInitializeProcessor's CPUID.1:EDX mask (APIC, bit 9, is set while APIC_BASE.EN = 1)
@@ -48,15 +47,9 @@ FAULTED = 0xfa17_fa17_fa17_fa17          # what `rd` leaves when the RDMSR fault
 def rd(index):
     """RDMSR `index` into rax (EDX:EAX); FAULTED if it raised #GP (the handler resumes at r10), so a check of the value fails
     instead of the program looping back to an earlier resume point."""
-    l = K.U.lab('m')
+    l = U.lab('m')
     return (f'    lea r10, [rel {l}_gp]\n    mov ecx, {index:#x}\n    rdmsr\n    shl rdx, 32\n    or rax, rdx\n    jmp {l}_done\n'
             f'{l}_gp:\n    mov rax, {FAULTED:#x}\n{l}_done:\n')
-
-
-def wr(index, value):
-    """WRMSR; a #GP resumes after it (r10). Inside `Checks.fault`, which sets r10 itself, use `wrmsr_only`."""
-    l = K.U.lab('m')
-    return f'    lea r10, [rel {l}]\n' + wrmsr_only(index, value) + f'{l}:\n'
 
 
 def rdmsr_only(index):
@@ -134,56 +127,35 @@ def body(c):
     return t
 
 
-def mutated_judge(c):
+def mutated_judge(c, g):
     """The negative control's oracle: every check ran and exactly the mutated one (the first) failed. Its finding is that
-    failure (non-empty: `--expect-fail` passes); any other outcome (a check not reached, another failing) is no finding, so
+    failure (non-empty: the control passes); any other outcome (a check not reached, another failing) is no finding, so
     the control fails."""
-    def judge(g):
-        r = g[0]
-        if (r['r8'], r['r9'], r['r14']) == (c.count, 1, 1):
-            return [f'cpu0: the mutated check alone failed (1 of {c.count}: #1 {c.tags[1]})']
-        print(f"mutated control: {r['r9']} of {r['r8']} checks failed (want 1 of {c.count}), first #{r['r14']} "
-              f"{c.tags.get(r['r14'], '?')}", flush=True)
-        return []
-    return judge
+    r = g[0]
+    if (r['r8'], r['r9'], r['r14']) == (c.count, 1, 1):
+        return [f'cpu0: the mutated check alone failed (1 of {c.count}: #1 {c.tags[1]})']
+    print(f"mutated control: {r['r9']} of {r['r8']} checks failed (want 1 of {c.count}), first #{r['r14']} "
+          f"{c.tags.get(r['r14'], '?')}", flush=True)
+    return []
 
 
 def build(mutate):
     v = 0
     mem, p4, *_ = K.roots(v)
     c = K.Checks(v, mutate)
-    judge = mutated_judge(c) if mutate else K.judge_of([c])
+    judge = functools.partial(mutated_judge, c) if mutate else K.judge_of([c])
     return [dict(tag='msrs', bodies=[K.program(v, p4, body(c))], memory=mem, judge=judge, counters=[])]
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, required=True, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--blocks', type=int, nargs='+', default=[0, 1], help='block size limits (0: the default)')
-    ap.add_argument('--mutate', action='store_true', help='the negative control: the oracle must fail')
-    ap.add_argument('--expect-fail', action='store_true', help="with --mutate: pass exactly when every run's oracle failed and nothing else did")
-    ap.add_argument('--timeout', type=int, default=300)
-    ap.add_argument('--host', type=pathlib.Path)
-    ap.add_argument('--runtime', type=pathlib.Path)
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    a.slots, a.strict_counters = 8, False          # run_pcid.run_one's settings: its default slots, no counters here
-    if not (a.host and a.runtime):
-        a.host, a.runtime = program_harness.release_build()
-    report = [K.run_one(a, 'cpu-model', 1, block, r) for block in a.blocks for r in build(a.mutate)]
-    failures = [f"{e['name']}: {p}" for e in report for p in e['problems']]
-    if a.expect_fail:
-        for e in report:
-            other = [p for p in e['problems'] if p not in e['oracle']]
-            e['problems'] = ['the oracle found nothing'] if not e['oracle'] and not other else [f'not the oracle: {p}' for p in other]
-        failures = [f"{e['name']}: {p}" for e in report for p in e['problems']]
-    (a.out / 'cpu-model.json').write_text(json.dumps({'mutate': a.mutate, 'report': report}, indent=1) + '\n')
-    tkr.from_report(report, failures).write(a.out / 'results.json')
-    return int(bool(failures))
+class CpuModel(Driver):
+    @dataclass
+    class Params:
+        blocks: list = field(default_factory=lambda: [0, 1])        # block size limits (0: the default)
+        mutate: bool = False                                        # the negative control: the oracle must fail
 
+    def groups(self, ctx, case):
+        for block in case.params.blocks:
+            for r in build(case.params.mutate): yield K.group_of('cpu-model', 1, block, r)
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+    def judge(self, ctx, case, group, results):
+        yield K.check_of(group, results, case.params.mutate)

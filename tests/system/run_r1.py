@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """R1 checks: composites that chain features already built, each judged against pinned QEMU system mode and the SDM
-(boot-features plan, R1a; R1b, the SMP composites, comes later as its own mode).
+(boot-features plan, R1a; R1b, the SMP composites, are described below at their programs).
 
-    tests/system/run_r1.py r1a --fexc FEXC --out DIR [--host HOST --runtime RUNTIME] [--programs a,b] [--no-negative]
+Checks of a composite C: `C/qemu` (QEMU's answer against the SDM; not for r1b-mpstart, whose answer is only compared with),
+`C/block=None` and `C/block=1` (natemu at each block size), `C/negative`.
 
 `r1a`: seven single-vCPU programs (natemu-smp-v1, CPL 0 start; QEMU runs them under the smp stub with COM1 = a
 `-serial file:`), each run by QEMU once and by natemu at block sizes default and 1. natemu must equal QEMU (every GPR,
@@ -35,20 +36,20 @@ must pass the program's SDM expectations (`expect`), so a defect QEMU shares is 
 - `r1-serial`: the 8250 THRE-interrupt transmit path: IRQ4 routed through I/O APIC pin 4 (edge, vector 44H), IER = 2,
   the handler reads IIR, writes the next byte to THR or clears IER at the end; the main line halts until done.
 
-Negative controls (run unless `--no-negative`): each composite has a deliberately wrong program variant (or, for
-`r1-timer`, a mutated QEMU expectation) that natemu must be flagged on; see NEGATIVE. Writes DIR/r1a.json; exit status 1
-on any failure."""
+Negative controls: each composite has a deliberately wrong program variant (or, for
+`r1-timer`, a mutated QEMU expectation) that natemu must be flagged on; see NEGATIVE."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-from testkit import program_harness  # noqa: E402
-import argparse, json, pathlib, sys
+import pathlib, sys
+from dataclasses import dataclass, field
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
-import smp, answers, apic, irqs, programs as P, run_slice1_vm as vm  # noqa: E402
-import testkit.results as tkr  # noqa: E402
+import smp, answers, apic, irqs, programs as P  # noqa: E402
+from testkit import program_harness  # noqa: E402
+from testkit.driver import Check, Driver, Group, Run  # noqa: E402
 from models import segment_model as sm  # noqa: E402
-from run_slice3_vm import vm_state  # noqa: E402
-from run_l4a import run_natemu, qemu, uart_problems  # noqa: E402
+from natemu_smp import vm_state  # noqa: E402
+from vcpu_run import MODES, described, ended, programs  # noqa: E402
 
 D = P.SYS_D(0)                    # 0x280000: data of the sys_text programs
 SAVE = D + P.SAVE                 # +0 CR3 (sys_text), +8 GS base, +0x10 IDTR
@@ -736,57 +737,74 @@ NEGATIVE = {'r1-boot': 'LRETQ to 0x08 instead of __KERNEL_CS 0x10', 'r1-demand':
             'r1-serial': 'the handler stops one byte early'}
 
 
-def run_one(a, name, report):
-    build, expect = COMPOSITES[name]
+def negative_verdict(name, change, out, problems, flagged):
+    """A negative control counts only when its program ran to an end state (`out`) and the judge rejected that (`flagged`): a
+    crash or timeout of its run (`problems`) proves nothing about the judge."""
+    bad = []
+    if out is None: bad.append(f"negative control did not run ({change}): {'; '.join(problems)}")
+    elif not flagged: bad.append(f'negative control not flagged ({change})')
+    return verdict(f'{name}/negative', bad, f'{change}: flagged {flagged[:8]}')
+
+
+def verdict(name, problems, note=''):
+    return Check(name, 'fail' if problems else 'match', problems, note)
+
+
+def runs_of(prog, vprog, name):
+    """natemu at each block size, and the negative control's run."""
+    return (*(described(prog, f"{name}-{limit or 'd'}", [limit] if limit else []) for limit in MODES), described(vprog, f'{name}-negative'))
+
+
+def group_r1a(name):
+    build, _ = COMPOSITES[name]
     prog, labels = build()
     labels = labels[0] if isinstance(labels, list) else labels
-    want, sent, err = qemu(prog, a.out / 'qemu' / name)
-    entry = {'name': name, 'runs': [], 'problems': []}
+    vprog = prog if name == 'r1-timer' else build(variant=True)[0]
+    return Group(name, (f'{name}/qemu', *(f'{name}/block={limit}' for limit in MODES), f'{name}/negative'), runs_of(prog, vprog, name),
+                 ('r1a', name, prog, labels, vprog))
+
+
+def judge_r1a(ctx, group, results):
+    _, name, prog, labels, vprog = group.data
+    expect = COMPOSITES[name][1]
+    want, sent, err = qemu(prog, ctx.out / 'qemu' / name)
     if want is None:
-        entry['problems'].append(f'QEMU run failed ({err})')
-        report.append(entry)
-        return entry['problems']
-    entry['problems'] += [f'QEMU vs SDM: {p}' for p in answers.derive(want, 'sdm', lambda w: judge(expect, State(w, sent), labels))]
-    for limit in (None, 1):
-        out, problems = run_natemu(a, prog, a.out / 'work' / f"{name}-{limit or 'd'}", [limit] if limit else [])
+        for c in group.checks: yield verdict(c, [f'QEMU run failed ({err})'])
+        return
+    yield verdict(f'{name}/qemu', [f'QEMU vs SDM: {p}' for p in answers.derive(want, 'sdm', lambda w: judge(expect, State(w, sent), labels))])
+    for limit in MODES:
+        out, problems = ended(prog, results[f"{name}-{limit or 'd'}"])
         if out is not None:
             got = vm_state(prog, out)
             mine = bytes.fromhex(out.get('uart') or '')
             problems += smp.compare(prog, masked(got), answers.view(want, 'tsc-masked', masked))
             problems += uart_problems(want, mine, sent)
             problems += [f'natemu vs SDM: {p}' for p in judge(expect, State(got, mine), labels)]
-        entry['runs'].append({'max_block': limit, 'problems': problems})
-        entry['problems'] += [f'max-block {limit}: {p}' for p in problems]
-    if a.negative:
-        if name == 'r1-timer':
-            def mutated(want):
-                bad = {'cpus': want['cpus'], 'memory': []}
-                for reg in want['memory']:
-                    data = bytearray(reg['data'])
-                    if reg['addr'] == apic.LOG(0):
-                        for k in range(0, len(data), 0x40):
-                            rip = int.from_bytes(data[k + 8:k + 16], 'little')
-                            if int.from_bytes(data[k:k + 8], 'little') == TV and rip == labels['r1t_after_hlt']:
-                                data[k + 8:k + 16] = (rip - 1).to_bytes(8, 'little')
-                    bad['memory'].append({'addr': reg['addr'], 'data': bytes(data)})
-                return bad
-            vprog, vwant = prog, answers.view(want, f"negative/wake-rip/{labels['r1t_after_hlt']:#x}", mutated)
-        else:
-            vprog, vwant = build(variant=True)[0], want
-        out, problems = run_natemu(a, vprog, a.out / 'work' / f'{name}-negative', [], reached=False)
-        flagged = list(problems)
-        if out is not None:
-            got = vm_state(vprog, out)
-            mine = bytes.fromhex(out.get('uart') or '')
-            flagged += smp.compare(vprog, masked(got), answers.view(vwant, 'tsc-masked', masked)) + (
-                [] if answers.equal(want, 'uart', mine.hex(), sent.hex() if sent is not None else None) else [f'UART {mine!r}'])
-            flagged += judge(expect, State(got, mine), labels) if vprog is prog else []
-        entry['negative'] = {'change': NEGATIVE[name], 'flagged': flagged[:8]}
-        if not flagged: entry['problems'].append(f'negative control not flagged ({NEGATIVE[name]})')
-    report.append(entry)
-    print(f"{name}: {'FAIL' if entry['problems'] else 'ok'}" + (f"; negative flagged {len(entry['negative']['flagged'])}+: {entry['negative']['flagged'][0]}"
-          if a.negative and entry['negative']['flagged'] else ''), *entry['problems'][:8], sep='\n  ', flush=True)
-    return [f'{name}: {p}' for p in entry['problems']]
+        yield verdict(f'{name}/block={limit}', problems)
+    if name == 'r1-timer':
+        def mutated(want):
+            bad = {'cpus': want['cpus'], 'memory': []}
+            for reg in want['memory']:
+                data = bytearray(reg['data'])
+                if reg['addr'] == apic.LOG(0):
+                    for k in range(0, len(data), 0x40):
+                        rip = int.from_bytes(data[k + 8:k + 16], 'little')
+                        if int.from_bytes(data[k:k + 8], 'little') == TV and rip == labels['r1t_after_hlt']:
+                            data[k + 8:k + 16] = (rip - 1).to_bytes(8, 'little')
+                bad['memory'].append({'addr': reg['addr'], 'data': bytes(data)})
+            return bad
+        vprog, vwant = prog, answers.view(want, f"negative/wake-rip/{labels['r1t_after_hlt']:#x}", mutated)
+    else:
+        vwant = want
+    out, problems = ended(vprog, results[f'{name}-negative'], reached=False)
+    flagged = []
+    if out is not None:
+        got = vm_state(vprog, out)
+        mine = bytes.fromhex(out.get('uart') or '')
+        flagged += smp.compare(vprog, masked(got), answers.view(vwant, 'tsc-masked', masked)) + (
+            [] if answers.equal(want, 'uart', mine.hex(), sent.hex() if sent is not None else None) else [f'UART {mine!r}'])
+        flagged += judge(expect, State(got, mine), labels) if vprog is prog else []
+    yield negative_verdict(name, NEGATIVE[name], out, problems, flagged)
 
 
 # ==================================================================================================================
@@ -802,7 +820,12 @@ def run_one(a, name, report):
 # (CR4.FSGSBASE on), and the start-up GS base differs between the machines, so it is never compared.
 import entry as E  # noqa: E402
 from models import delivery_model as dm  # noqa: E402
-from run_slice3_vm import qemu_reference, smp_description as s3_desc, driver as s3_driver  # noqa: E402
+from smp import qemu_reference  # noqa: E402
+from natemu_smp import smp_description as s3_desc  # noqa: E402
+import asmcache, ref  # noqa: E402
+import qemucache  # noqa: E402
+qemucache.install(smp)     # reference runs of an unchanged image are served from disk (tests/lib/qemucache.py)
+asmcache.install(ref)      # clang runs once per distinct text (tests/lib/asmcache.py)
 
 # Clear every GPR but RSP, then the flag-defining compare apic/sys append: machine-specific end registers compare equal.
 CLEAR = '\n'.join(f'    xor {r}, {r}' for r in ('eax', 'ebx', 'ecx', 'edx', 'esi', 'edi', 'ebp', 'r8d', 'r9d', 'r10d', 'r11d', 'r12d', 'r13d', 'r14d', 'r15d'))
@@ -819,22 +842,6 @@ def nat_desc(prog, mailbox=None):
             out.append('if 0')
             if mailbox and k in mailbox: out.append(f'mailbox {mailbox[k]:#x}')
     return '\n'.join(out) + '\n'
-
-
-def run_nat(a, prog_or_desc, work, extra, desc=False, prog=None):
-    work.mkdir(parents=True, exist_ok=True)
-    text = prog_or_desc if desc else nat_desc(prog_or_desc)
-    rc, out, err = s3_driver(a.host, a.runtime, a.fexc, text, work, extra, timeout=300, launch=a.launch)
-    if rc: return None, [f'driver exit {rc}: {err.strip()[-300:]}']
-    problems = []
-    if prog is not None:
-        from run_slice3_vm import body_end, per_vcpu_checks
-        for v, c in enumerate(out['cpus']):
-            end = body_end(prog, smp.num(prog['cpus'][v]['rip']))
-            if c['stop'] != 'reached' or smp.num(c['rip']) != end:
-                problems.append(f"cpu{v} stopped {c['stop']} {c['reason']} at {c['rip']} (end {end:#x})")
-            problems += [f'cpu{v} ' + d for d in per_vcpu_checks(c)]
-    return out, problems
 
 
 def captured(prog, out):
@@ -1231,85 +1238,82 @@ COMPOSITES_R1B = {
 }
 
 
-def run_one_r1b(a, name, n, report):
-    build, expect_f, neg, dual = COMPOSITES_R1B[name]
-    expect = expect_f(n)
-    entry = {'name': f'{name}@{n}', 'runs': [], 'problems': []}
-    mailbox = {i: MP_MB for i in range(1, n)} if dual else None
+def group_r1b(name, n):
+    build, _, _, dual = COMPOSITES_R1B[name]
+    at = f'{name}@{n}'
+    checks = (*(f'{at}/block={limit}' for limit in MODES), f'{at}/negative')
     if dual:
-        qprog, want = build(n), qemu_reference(build(n), a.out / 'qemu' / f'{name}@{n}')
+        mailbox = {i: MP_MB for i in range(1, n)}
+        np, vnp = build(n, natemu=True), build(n, variant=True, natemu=True)
+        run = lambda prog, tag, extra=(): Run(f'{at}-{tag}', nat_desc(prog, mailbox), (*program_harness.CODE_SHAPE, *extra), deadline=300)
+        runs = (*(run(np, limit or 'd', [limit] if limit else []) for limit in MODES), run(vnp, 'negative'))
+        return Group(at, checks, runs, ('r1b', name, n, build(n), {}, np, vnp, {}))
+    (prog, labels), (vnp, vlab) = build(n), build(n, variant=True)
+    return Group(at, (f'{at}/qemu', *checks), runs_of(prog, vnp, at), ('r1b', name, n, prog, labels, prog, vnp, vlab))
+
+
+def judge_r1b(ctx, group, results):
+    _, name, n, cprog, labels, np, vnp, vlab = group.data      # cprog: QEMU's program, np: natemu's, vnp: the negative control's
+    _, expect_f, neg, dual = COMPOSITES_R1B[name]
+    expect, at = expect_f(n), group.name
+    if dual:
+        want = qemu_reference(cprog, ctx.out / 'qemu' / at)
     else:
-        prog, labels = build(n)
-        want, _, err = qemu(prog, a.out / 'qemu' / f'{name}@{n}')
+        want, _, err = qemu(cprog, ctx.out / 'qemu' / at)
         if want is None:
-            entry['problems'].append(f'QEMU run failed ({err})'); report.append(entry); return [f'{name}@{n}: QEMU fail']
-        entry['problems'] += [f'QEMU vs SDM: {p}' for p in answers.derive(want, 'sdm', lambda w: judge(expect, State(w), labels))]
-    for limit in (None, 1):
-        work = a.out / 'work' / f"{name}@{n}-{limit or 'd'}"
-        if dual:
-            np = build(n, natemu=True)
-            out, problems = run_nat(a, nat_desc(np, mailbox), work, [limit] if limit else [], desc=True, prog=np)
-            cprog = qprog
-        else:
-            out, problems = run_natemu(a, prog, work, [limit] if limit else [])
-            np, cprog = prog, prog
+            for c in group.checks: yield verdict(c, [f'QEMU run failed ({err})'])
+            return
+        yield verdict(f'{at}/qemu', [f'QEMU vs SDM: {p}' for p in answers.derive(want, 'sdm', lambda w: judge(expect, State(w), labels))])
+    for limit in MODES:
+        out, problems = ended(np, results[f"{at}-{limit or 'd'}"])
         if out is not None:
             got = captured(np, out)
             problems += smp.compare(cprog, got, want)
             problems += [f'natemu vs SDM: {p}' for p in judge(expect, State(got), labels if not dual else {})]
-        entry['runs'].append({'max_block': limit, 'problems': problems})
-        entry['problems'] += [f'max-block {limit}: {p}' for p in problems]
-    if a.negative:
-        if dual:
-            vnp = build(n, variant=True, natemu=True)
-            out, flagged = run_nat(a, nat_desc(vnp, mailbox), a.out / 'work' / f'{name}@{n}-neg', [], desc=True)
-            cprog, vlab = qprog, {}
-        else:
-            vnp, vlab = build(n, variant=True)
-            out, flagged = run_natemu(a, vnp, a.out / 'work' / f'{name}@{n}-neg', [], reached=False)
-            cprog = vnp
-        flagged = list(flagged)
-        if out is not None:
-            got = captured(vnp, out)
-            flagged += smp.compare(cprog if dual else vnp, got, want) + judge(expect, State(got), vlab)
-        entry['negative'] = {'change': neg, 'flagged': flagged[:8]}
-        if not flagged: entry['problems'].append(f'negative control not flagged ({neg})')
-    report.append(entry)
-    print(f"{name}@{n}: {'FAIL' if entry['problems'] else 'ok'}" + (f"; negative flagged {len(entry['negative']['flagged'])}+"
-          if a.negative and entry.get('negative', {}).get('flagged') else ''), *entry['problems'][:6], sep='\n  ', flush=True)
-    return [f'{name}@{n}: {p}' for p in entry['problems']]
+        yield verdict(f'{at}/block={limit}', problems)
+    out, problems = ended(vnp, results[f'{at}-negative'], reached=False)
+    flagged = []
+    if out is not None:
+        got = captured(vnp, out)
+        flagged += smp.compare(cprog if dual else vnp, got, want) + judge(expect, State(got), vlab)
+    yield negative_verdict(at, neg, out, problems, flagged)
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('mode', choices=['r1a', 'r1b'])
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--host', type=pathlib.Path)
-    ap.add_argument('--runtime', type=pathlib.Path)
-    ap.add_argument('--programs', type=lambda s: s.split(','))
-    ap.add_argument('--cpus', type=int, nargs='+', default=[2, 3, 4])
-    ap.add_argument('--no-negative', dest='negative', action='store_false')
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    if not (a.host and a.runtime): a.host, a.runtime = program_harness.release_build()
-    report, failures = [], []
-    if a.mode == 'r1a':
-        for name in COMPOSITES:
-            if not a.programs or name in a.programs:
-                failures += run_one(a, name, report)
-    else:
-        for name in COMPOSITES_R1B:
-            if not a.programs or name in a.programs:
-                for n in a.cpus:
-                    failures += run_one_r1b(a, name, n, report)
-    (a.out / f'{a.mode}.json').write_text(json.dumps({'report': report, 'failures': failures}, indent=1, default=str) + '\n')
-    tkr.from_report(report, failures).write(a.out / 'results.json')
-    for f in failures: print('FAIL', f)
-    sys.exit(1 if failures else 0)
+def qemu(prog, work):
+    work.mkdir(parents=True, exist_ok=True)
+    serial = work / 'serial.out'
+    serial.unlink(missing_ok=True)
+    stub = smp.build_stub(work)
+    rc, err, dump, _ = smp.run_image(prog, smp.build_image(prog, stub), work, 'multi', extra=['-serial', f'file:{serial}'])
+    if rc != 1:
+        return None, None, f'{rc} {err}'
+    # (NATEMU_ANSWERS=locked: QEMU did not run, so no serial file; the UART comparison is by the answer's hash, uart_equal)
+    sent = None if answers.mode() == 'locked' else serial.read_bytes().split(b'Booting from ROM..')[-1]
+    return smp.parse_dump(prog, dump), sent, None
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+def uart_problems(want, mine, sent):
+    """natemu's UART bytes against QEMU's serial output (`want`: QEMU's answer, the key of tools/reference/answers.py)."""
+    if answers.equal(want, 'uart', mine.hex(), sent.hex() if sent is not None else None): return []
+    return [f'UART bytes {mine!r} != QEMU {sent!r}' if sent is not None else f'UART bytes {mine!r}: {answers.HASH_ONLY}']
+
+
+class R1(Driver):
+    @dataclass
+    class Params:
+        mode: str                                                       # r1a or r1b
+        cpus: list = field(default_factory=lambda: [2, 3, 4])           # r1b: the vCPU counts
+
+    def groups(self, ctx, case):
+        if case.params.mode == 'r1a':
+            for name in COMPOSITES: yield group_r1a(name)
+        elif case.params.mode == 'r1b':
+            for name in COMPOSITES_R1B:
+                for n in case.params.cpus: yield group_r1b(name, n)
+        else: raise ValueError(f'no mode {case.params.mode}')
+
+    def run(self, ctx, case, group):
+        for c in self.judge(ctx, case, group, programs(ctx, group.runs)): ctx.check(c)
+
+    def judge(self, ctx, case, group, results):
+        return (judge_r1a if group.data[0] == 'r1a' else judge_r1b)(ctx, group, results)

@@ -161,7 +161,7 @@ def build(name, body, n=1, nmi_action='', cpl3='', expect=None, regs=None, log_s
 def description(prog, hooks, rflags=0x3000):
     """natemu's driver description of a variant: identity space, one `cpu` section per CPU with its event hooks. RFLAGS
     starts with IOPL = 3 and IF = 0, as on QEMU's stub."""
-    from run_slice3_vm import smp_description
+    from natemu_smp import smp_description
     lines = smp_description(prog).splitlines()
     out, k = [], -1
     for line in lines:

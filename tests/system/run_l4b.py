@@ -2,7 +2,7 @@
 """L4b checks: the PIT and port 61H, the RTC, the ACPI PM block (PM1, PM timer, SCI), S5 and the reset register
 (boot-features plan, L4b; programs in tools/bench/smp/timers.py).
 
-    tests/system/run_l4b.py --fexc FEXC --out DIR [--only qemu,halt,stress,cases,clocks] [--programs pit,rtc,pm]
+One check per program, `PART/PROGRAM`. The parts:
 
 - `qemu` (the name kept from when pinned QEMU ran these programs too; natemu only now): natemu at block sizes default
   and 1, one CPU in x2APIC mode: the PIT (read-back status and count latches, access modes, a latch held across a second latch
@@ -22,21 +22,19 @@
 - `cases` (natemu only): S5 and the reset register as typed stops, other reset values and SLP_TYP refused or ignored,
   SCI_EN read-only, TMR_STS clear until the first toggle, a 32-bit PM1 access.
 - `clocks` (natemu only): over 10 s (400 samples 25 ms apart) the PM timer, the PIT (channel 2, mode 2, unwrapped),
-  the LAPIC timer's count and the RTC's seconds agree with the TSC within one tick of each (`timers.check_clocks`).
-
-Writes DIR/l4b.json; exit status 1 on any failure."""
+  the LAPIC timer's count and the RTC's seconds agree with the TSC within one tick of each (`timers.check_clocks`)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-from testkit import program_harness  # noqa: E402
-import argparse, json, pathlib, sys
+import functools, pathlib, sys
 from fractions import Fraction
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
-import smp, apic, timers, ref, run_slice1_vm as vm  # noqa: E402
-import testkit.results as tkr  # noqa: E402
-from run_slice3_vm import driver  # noqa: E402
-from run_x3 import natemu_memory  # noqa: E402
-from run_l4a import run_natemu  # noqa: E402
+import smp, apic, timers, ref  # noqa: E402
+from testkit import program_harness  # noqa: E402
+from testkit.driver import Check, Driver, Group, Run  # noqa: E402
+from vcpu_run import MODES, described, ended, natemu_memory, programs  # noqa: E402
+import asmcache  # noqa: E402
+asmcache.install(ref)      # clang runs once per distinct text (tests/lib/asmcache.py)
 
 CHECKS = {'l4b-pit': timers.check_pit, 'l4b-rtc': timers.check_rtc, 'l4b-pm': timers.check_pm, 'l4b-more': timers.check_more}
 NAMED = {'l4b-pit': timers.PIT_WANT, 'l4b-rtc': timers.RTC_WANT, 'l4b-pm': timers.PM_WANT, 'l4b-more': timers.MORE_WANT}
@@ -52,75 +50,59 @@ def unnamed_slots(name, mem):
             if k not in NAMED[name] and k not in TIMED.get(name, ()) and (v := mem.read(apic.DATA(0) + 8 * k))]
 
 
-def cmd_qemu(a, report):
-    failures = []
-    for prog, _ in [f() for f in (timers.pit_program, timers.rtc_program, timers.pm_program, timers.more_program) if not a.programs or f.__name__.split("_")[0] in a.programs]:
-        label, check = prog['name'], CHECKS[prog['name'].split('-x')[0]]
-        problems = []
-        summaries = {}
-        for limit in (None, 1):
-            out, p = run_natemu(a, prog, a.out / 'work' / f"{label}-{limit or 'd'}", [limit] if limit else [])
-            if out is not None:
-                mem = natemu_memory(out)
-                p2, summaries[limit or 'default'] = check(mem, True)
-                p += p2
-                p += unnamed_slots(label.split('-x')[0], mem)
-            problems += [f'max-block {limit}: {x}' for x in p]
-        report.append({'name': label, 'problems': problems, 'summary': summaries})
-        failures += [f'{label}: {p}' for p in problems]
-        print(f"{label}: {'FAIL' if problems else 'ok'} {summaries}", *problems[:8], sep='\n  ', flush=True)
-    # S5 (SLP_TYP 0 with SLP_EN: a power-off, ACPI 4.7.2.6): natemu stops `poweroff` at the OUT.
-    prog, labels = timers.s5_program()
-    label = prog['name']
-    out, problems = run_natemu(a, prog, a.out / 'work' / label, reached=False)
-    if out is not None and out['cpus'][0]['stop'] != 'poweroff':
-        problems.append(f"natemu: {out['cpus'][0]['stop']} {out['cpus'][0]['reason']}")
-    report.append({'name': label, 'problems': problems})
-    failures += [f'{label}: {x}' for x in problems]
-    print(f"{label}: {'FAIL' if problems else 'ok'}", *problems[:4], sep='\n  ', flush=True)
-    return failures
-
-
-def cmd_halt(a, report):
-    failures = []
-    for unmasked in (True, False):
-        prog, _ = timers.halt_program(unmasked)
-        label = prog['name']
-        out, problems = run_natemu(a, prog, a.out / 'work' / label, reached=unmasked, timeout=120)
-        if out is not None and not unmasked:
-            c = out['cpus'][0]
-            if not (c['stop'] == 'resident' and 'halted' in c['reason']):
-                problems.append(f"cpu0 {c['stop']} {c['reason']}, expected ended halted")
-        report.append({'name': label, 'problems': problems})
-        failures += [f'{label}: {p}' for p in problems]
-        print(f"{label}: {'FAIL' if problems else 'ok'}", *problems[:4], sep='\n  ', flush=True)
-    return failures
-
-
-def cmd_stress(a, report, k=200):
-    failures = []
-    for n in (1, 2, 4):
-        prog, _ = timers.stress_program(n, k)
-        label = prog['name']
-        out, problems = run_natemu(a, prog, a.out / 'work' / label, timeout=300)
-        counts = []
+def check_qemu(prog, results):
+    label, check = prog['name'], CHECKS[prog['name'].split('-x')[0]]
+    problems = []
+    summaries = {}
+    for limit in MODES:
+        out, p = ended(prog, results[f"{label}-{limit or 'd'}"])
         if out is not None:
             mem = natemu_memory(out)
-            for i in range(n):
-                c = (mem.read(apic.DATA(i)), mem.read(apic.DATA(i) + 8))
-                counts.append(c)
-                if c[0] < k or c[1] < k:
-                    problems.append(f'cpu{i}: IRQ0, IRQ8 counts {c} < {k}')
-                # IRQ 0's rising edges between the CPU's WARM-th and last deliveries (warm code): one per delivery, within
-                # one for the handlers' delivery latencies; more would be merged ones (lost: with the PIT's default policy,
-                # reinject, a merged one is delivered later, so the count still matches).
-                span = Fraction(mem.read(apic.DATA(i) + 0x10) - mem.read(apic.DATA(i) + 0x20)) * timers.PIT_HZ / (1193 * timers.NS)
-                if abs(span - (c[0] - timers.WARM)) > 1:
-                    problems.append(f'cpu{i}: {float(span):.2f} IRQ0 periods between its deliveries {timers.WARM} and {c[0]} (merged ones)')
-        report.append({'name': label, 'counts': counts, 'problems': problems})
-        failures += [f'{label}: {p}' for p in problems]
-        print(f"{label}: {'FAIL' if problems else 'ok'} {counts}", *problems[:4], sep='\n  ', flush=True)
-    return failures
+            p2, summaries[limit or 'default'] = check(mem, True)
+            p += p2
+            p += unnamed_slots(label.split('-x')[0], mem)
+        problems += [f'max-block {limit}: {x}' for x in p]
+    return problems, summaries
+
+
+def check_s5(prog, result):
+    # S5 (SLP_TYP 0 with SLP_EN: a power-off, ACPI 4.7.2.6): natemu stops `poweroff` at the OUT.
+    out, problems = ended(prog, result, reached=False)
+    if out is not None and out['cpus'][0]['stop'] != 'poweroff':
+        problems.append(f"natemu: {out['cpus'][0]['stop']} {out['cpus'][0]['reason']}")
+    return problems
+
+
+def check_halt(prog, result, unmasked):
+    out, problems = ended(prog, result, reached=unmasked)
+    if out is not None and not unmasked:
+        c = out['cpus'][0]
+        if not (c['stop'] == 'resident' and 'halted' in c['reason']):
+            problems.append(f"cpu0 {c['stop']} {c['reason']}, expected ended halted")
+    return problems
+
+
+STRESS_K = 200
+
+
+def check_stress(prog, result):
+    n, k = prog['ncpu'], STRESS_K
+    out, problems = ended(prog, result)
+    counts = []
+    if out is not None:
+        mem = natemu_memory(out)
+        for i in range(n):
+            c = (mem.read(apic.DATA(i)), mem.read(apic.DATA(i) + 8))
+            counts.append(c)
+            if c[0] < k or c[1] < k:
+                problems.append(f'cpu{i}: IRQ0, IRQ8 counts {c} < {k}')
+            # IRQ 0's rising edges between the CPU's WARM-th and last deliveries (warm code): one per delivery, within
+            # one for the handlers' delivery latencies; more would be merged ones (lost: with the PIT's default policy,
+            # reinject, a merged one is delivered later, so the count still matches).
+            span = Fraction(mem.read(apic.DATA(i) + 0x10) - mem.read(apic.DATA(i) + 0x20)) * timers.PIT_HZ / (1193 * timers.NS)
+            if abs(span - (c[0] - timers.WARM)) > 1:
+                problems.append(f'cpu{i}: {float(span):.2f} IRQ0 periods between its deliveries {timers.WARM} and {c[0]} (merged ones)')
+    return problems, counts
 
 
 BASE = 0x110000
@@ -182,91 +164,96 @@ def cases():
     ]
 
 
-def cmd_cases(a, report):
-    failures = []
-    for name, asm, check in cases():
-        if a.cases and name not in a.cases:
-            continue
-        code = ref.assemble(asm + 'cmp r11, r11')
-        text = f'cpl 0\nif 0\nrip {BASE:#x}\nregion 0x200000 0x1000\ncode {code.hex()}\n'
-        rc, out, err = driver(a.host, a.runtime, a.fexc, text, a.out / 'cases' / name, [], timeout=120, launch=a.launch)
-        problems = [f'driver exit {rc}: {err.strip()[-300:]}'] if rc else check(out)
-        report.append({'name': name, 'problems': problems})
-        failures += [f'case {name}: {p}' for p in problems]
-        print(f"case {name}: {'FAIL' if problems else 'ok'}", *problems[:3], sep='\n  ', flush=True)
-    return failures
+def modes67_problems(mem):
+    """l4b-modes67's DATA words: IRQ 0 deliveries in modes 6 and 7, then the channel's status in each (OUT masked off by the
+    program). Returns (problems, summary)."""
+    got = [mem.read(apic.DATA(0) + 8 * k) for k in range(4)]
+    ok = got[0] >= 15 and got[1] >= 15 and got[2:] == [0x3c, 0x3e]
+    return ([] if ok else [f'mode 6, 7: deliveries {got[:2]} (>= 15 each), status {[hex(x) for x in got[2:]]} (0x3c, 0x3e)'],
+            {'deliveries': got[:2]})
 
 
-def cmd_modes(a, report):
-    """PIT modes 6 and 7 against the 8254 datasheet (natemu only), and the lost-tick policies of the PIT, the RTC and
-    the LAPIC timer, each run under reinject and discard."""
-    failures = []
-    def done(label, problems, summary=None):
-        report.append({'name': label, 'problems': problems, 'summary': summary})
-        failures.extend(f'{label}: {p}' for p in problems)
-        print(f"{label}: {'FAIL' if problems else 'ok'} {summary or ''}", *problems[:4], sep='\n  ', flush=True)
-    prog, _ = timers.modes67_program()
-    out, problems = run_natemu(a, prog, a.out / 'work' / prog['name'])
+# PIT modes 6 and 7 against the 8254 datasheet (natemu only), and the lost-tick policies of the PIT, the RTC and
+# the LAPIC timer, each run under reinject and discard.
+def check_modes67(prog, result):
+    out, problems = ended(prog, result)
+    summary = None
+    if out is not None:
+        p, summary = modes67_problems(natemu_memory(out))
+        problems += p
+    return problems, summary
+
+
+def check_policy(prog, result, source, policy):
+    out, problems = ended(prog, result)
+    summary = None
     if out is not None:
         mem = natemu_memory(out)
-        got = [mem.read(apic.DATA(0) + 8 * k) for k in range(4)]
-        if not (got[0] >= 15 and got[1] >= 15 and got[2:] == [0x3c, 0x3e] or got[2:] == [0xbc, 0xbe] or got[2] & 0x7f == 0x3c and got[3] & 0x7f == 0x3e):
-            problems.append(f'mode 6, 7: deliveries {got[:2]} (>= 15 each), status {[hex(x) for x in got[2:]]}')
-        done(prog['name'], problems, {'deliveries': got[:2]})
-    for source in ('pit', 'rtc', 'lapic'):
-        for policy in ('reinject', 'discard'):
-            prog, _ = timers.policy_program(source)
-            label = f"{prog['name']}-{policy}"
-            out, problems = run_natemu(a, prog, a.out / 'work' / label, ['--lost-ticks', f'{source}={policy}'])
-            summary = None
-            if out is not None:
-                mem = natemu_memory(out)
-                got = mem.read(apic.DATA(0))
-                total, window = (int(mem.read(apic.DATA(0) + 8 * (timers.RAW + j)) / timers.POLICY_PERIOD_NS[source]) for j in (0, 1))
-                summary = {'deliveries': got, 'periods': total, 'periods_with_if': window}
-                lo, hi = (total - 2, total + 1) if policy == 'reinject' else (window - 1, window + 2)
-                if not lo <= got <= hi:
-                    problems.append(f'{got} deliveries ({total} periods, {window} with IF = 1): {policy} expects [{lo}, {hi}]')
-            done(label, problems, summary)
-    return failures
+        got = mem.read(apic.DATA(0))
+        total, window = (int(mem.read(apic.DATA(0) + 8 * (timers.RAW + j)) / timers.POLICY_PERIOD_NS[source]) for j in (0, 1))
+        summary = {'deliveries': got, 'periods': total, 'periods_with_if': window}
+        lo, hi = (total - 2, total + 1) if policy == 'reinject' else (window - 1, window + 2)
+        if not lo <= got <= hi:
+            problems.append(f'{got} deliveries ({total} periods, {window} with IF = 1): {policy} expects [{lo}, {hi}]')
+    return problems, summary
 
 
-def cmd_clocks(a, report):
-    prog, _ = timers.clocks_program()
-    label = prog['name']
-    out, problems = run_natemu(a, prog, a.out / 'work' / label, program_harness.watchdog_ms(60000), timeout=300)
+def check_clocks(prog, result):
+    out, problems = ended(prog, result)
     summary = None
     if out is not None:
         p, summary = timers.check_clocks(natemu_memory(out))
         problems += p
-    report.append({'name': label, 'problems': problems, 'summary': summary})
-    print(f"{label}: {'FAIL' if problems else 'ok'} {summary}", *problems[:6], sep='\n  ', flush=True)
-    return [f'{label}: {p}' for p in problems]
+    return problems, summary
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--only', type=lambda s: s.split(','), default=['qemu', 'halt', 'stress', 'cases', 'modes', 'clocks'])
-    ap.add_argument('--programs', type=lambda s: s.split(','), default=[], help='qemu: only these of pit,rtc,pm')
-    ap.add_argument('--cases', type=lambda s: s.split(','), default=[], help='cases: only these names')
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    a.host, a.runtime = program_harness.release_build()
-    report, failures = {}, []
-    for mode, fn in (('qemu', cmd_qemu), ('halt', cmd_halt), ('stress', cmd_stress), ('cases', cmd_cases), ('modes', cmd_modes), ('clocks', cmd_clocks)):
-        if mode in a.only:
-            report[mode] = []
-            failures += fn(a, report[mode])
-    (a.out / 'l4b.json').write_text(json.dumps({'report': report, 'failures': failures}, indent=1, default=str) + '\n')
-    tkr.from_report(report, failures).write(a.out / 'results.json')
-    for f in failures: print('FAIL', f)
-    print({k: f"{sum(1 for r in v if not r['problems'])}/{len(v)} ok" for k, v in report.items()})
-    sys.exit(1 if failures else 0)
+class L4b(Driver):
+    @functools.cached_property
+    def cases(self):            # the checks are closures: the judge makes them again
+        return {name: (asm, check) for name, asm, check in cases()}
 
+    def groups(self, ctx, case):
+        for f in (timers.pit_program, timers.rtc_program, timers.pm_program, timers.more_program):
+            prog, _ = f()
+            label = prog['name']
+            yield Group(f'qemu/{label}', runs=tuple(described(prog, f"{label}-{limit or 'd'}", [limit] if limit else []) for limit in MODES), data=('qemu', prog))
+        prog, _ = timers.s5_program()
+        yield Group(f"qemu/{prog['name']}", runs=(described(prog, prog['name']),), data=('s5', prog))
+        for unmasked in (True, False):
+            prog, _ = timers.halt_program(unmasked)
+            yield Group(f"halt/{prog['name']}", runs=(described(prog, prog['name'], timeout=120),), data=('halt', prog, unmasked))
+        for n in (1, 2, 4):
+            prog, _ = timers.stress_program(n, STRESS_K)
+            yield Group(f"stress/{prog['name']}", runs=(described(prog, prog['name'], timeout=300),), data=('stress', prog))
+        for name, (asm, check) in self.cases.items():
+            code = ref.assemble(asm + 'cmp r11, r11')
+            text = f'cpl 0\nif 0\nrip {BASE:#x}\nregion 0x200000 0x1000\ncode {code.hex()}\n'
+            yield Group(f'cases/{name}', runs=(Run(name, text, tuple(program_harness.CODE_SHAPE), deadline=120),), data=('cases', name))
+        prog, _ = timers.modes67_program()
+        yield Group(f"modes/{prog['name']}", runs=(described(prog, prog['name']),), data=('modes67', prog))
+        for source in ('pit', 'rtc', 'lapic'):
+            for policy in ('reinject', 'discard'):
+                prog, _ = timers.policy_program(source)
+                label = f"{prog['name']}-{policy}"
+                yield Group(f'modes/{label}', runs=(described(prog, label, ['--lost-ticks', f'{source}={policy}']),), data=('policy', prog, source, policy))
+        prog, _ = timers.clocks_program()
+        yield Group(f"clocks/{prog['name']}", runs=(described(prog, prog['name'], timeout=300, sets={'debug.run.watchdog': 60}),), data=('clocks', prog))
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()
+    def run(self, ctx, case, group):
+        for c in self.judge(ctx, case, group, programs(ctx, group.runs)): ctx.check(c)
+
+    def judge(self, ctx, case, group, results):
+        part, prog, *more = group.data
+        r, note = results[group.runs[0].name], None
+        if part == 'qemu': problems, note = check_qemu(prog, results)
+        elif part == 's5': problems = check_s5(prog, r)
+        elif part == 'halt': problems = check_halt(prog, r, *more)
+        elif part == 'stress': problems, note = check_stress(prog, r)
+        elif part == 'cases':
+            rc, out, err = r.status, r.report, r.stderr
+            asm, check = self.cases[prog]
+            problems = [f'driver exit {rc}: {err.strip()[-300:]}'] if rc else check(out)
+        elif part == 'modes67': problems, note = check_modes67(prog, r)
+        elif part == 'policy': problems, note = check_policy(prog, r, *more)
+        else: problems, note = check_clocks(prog, r)
+        yield Check(group.name, 'fail' if problems else 'match', problems, str(note or ''))

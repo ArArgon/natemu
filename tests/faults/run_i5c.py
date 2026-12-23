@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """Unmasked floating-point exceptions (boot-features plan, chunk I5c), judged by the SDM rules below.
 
-    tests/faults/run_i5c.py --fexc FEXC --out DIR [--max-block N] [--only SUBSTR] [--host H --runtime R]
-
 SIMD (SDM Vol.1 11.5, Vol.3 events 19 and 6): for each SSE/AVX/FMA/F16C form and the flags it raises, the run with every
 exception masked (no fault, MXCSR's flags), with each raised flag unmasked alone (#XM at the instruction, the destination
 unchanged, MXCSR with the flags the precedence leaves: an unmasked pre-computation exception (IE, DE, ZE) sets only the
@@ -21,11 +19,10 @@ QEMU 7.2 (Linux-user) raises no #XM at all and delivers #MF only at FWAIT, witho
 judge these cases: the expectations are the SDM's.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-from testkit import program_harness  # noqa: E402
-import argparse, json, pathlib, struct, subprocess, sys
+import pathlib, struct, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools/reference'))
-import run_slice1_vm as vm1, ref, fp_deviations as dev
+import ref, fp_deviations as dev, program_judge
 
 D = 0x200000
 CODE = 0x10000
@@ -734,7 +731,7 @@ def judge(c, vm, offsets):
         got = [int(v, 0) for v in vm['fault']]
         if vm['stop'] != 'guest_fault' or got[0] != want[1] or got[3] != rip:
             problems.append(f"fault {vm['stop']} {vm['reason']} {vm['fault']} rip {vm['rip']}, want vector {want[1]} at {rip:#x}")
-    elif not vm1.at_hlt(vm, CODE + offsets[-1]):
+    elif not program_judge.at_hlt(vm, CODE + offsets[-1]):
         problems.append(f"did not reach hlt: {vm['stop']} {vm['reason']} {vm['fault']} rip {vm['rip']}")
     kind = 'ok'
     if not problems:
@@ -801,40 +798,3 @@ def self_check():
         got = judge(c, vmd(value, **report), offsets)[1]
         if got != kind: sys.exit(f"run_i5c self-check FAILED: judge({c['name']}, {report}, {value[0]:#x} {value[1]:#x}) is {got}, want {kind}")
     print(f'{len(cs)} cases ({len(simd)} SIMD), {len(tagged)} tagged masked-sse-de, {sum(1 for c in cs if c.get("value"))} with a value deviation (ftz-band, daz-ftz-band)')
-
-
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path); ap.add_argument('--out', type=pathlib.Path)
-    ap.add_argument('--launch', type=pathlib.Path, help='the launch file (the framework renders it from the case\'s family.toml)')
-    ap.add_argument('--max-block', type=int); ap.add_argument('--only'); ap.add_argument('--host'); ap.add_argument('--runtime')
-    ap.add_argument('--self-check', action='store_true', help='no VM: the case tags and the judging rule (tests/lib/fp_deviations.py)')
-    a = ap.parse_args()
-    if a.self_check: return self_check()
-    if not (a.fexc and a.out and a.launch): ap.error('--fexc, --out and --launch are required')
-    host, runtime = (a.host, a.runtime) if a.host else program_harness.release_build()
-    results, counts, reports = [], dev.Counts(), set()
-    for c in cases():
-        if a.only and a.only not in c['name']: continue
-        code, labels = ref.assemble('\n'.join(f'{l}\nl{i}:' for i, l in enumerate(c['lines'])), labels=True)
-        offsets = [0] + [labels[f'l{i}'] for i in range(len(c['lines']) - 1)]
-        work = a.out / 'work' / c['name']; work.mkdir(parents=True, exist_ok=True)
-        (work / 'program.txt').write_text(description(c, code))
-        run = subprocess.run(program_harness.command(host, runtime, a.fexc, work / 'program.txt', work, a.launch) + ([str(a.max_block)] if a.max_block else []) +
-                             vm1.CODE_SHAPE, capture_output=True, text=True)
-        if run.returncode: problems, kind = [f'driver: {run.stderr.strip()[-300:]}'], 'fail'
-        else:
-            vm = json.loads(run.stdout)
-            reports.add((vm.get('afp'), vm.get('fp')))
-            problems, kind = judge(c, vm, offsets)
-        tag = (c['mx'] and c['mx']['tag']) or (c.get('value') or {}).get('tag') or (c['xdev'] and c['xdev'][0])
-        counts.add(kind, tag)
-        results.append({'name': c['name'], 'ok': not problems, 'outcome': kind, 'tag': tag, 'problems': problems})
-        if problems: print('FAIL', c['name'], '; '.join(problems)[:400])
-    dev.write_results(a.out / 'results.json', results)
-    print(f'afp/fp as reported: {sorted(reports, key=str)}: ' + counts.line())
-    sys.exit(1 if counts.bad else 0)
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()

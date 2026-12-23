@@ -1,6 +1,5 @@
 """The campaign harness (testkit/harness/campaign.py) and the campaigns' verdicts (tests/correctness/verdicts.py). `boot` is
 replaced by a fake that returns canned serial text: nothing here starts a VM or builds an image."""
-import pathlib
 import re
 import shutil
 import textwrap
@@ -62,7 +61,7 @@ class FakeBoot:
         self.by_part = {k: list(v) if isinstance(v, list) else [v] for k, v in by_part.items()}
         self.calls = []
 
-    def __call__(self, image, suite, part, vcpus, work, cap, settings=None):
+    def __call__(self, image, suite, part, vcpus, work, cap, settings=None, case=None):
         self.calls.append(dict(image=image, suite=suite, part=part, vcpus=vcpus, work=work, cap=cap, settings=settings))
         work.mkdir(parents=True, exist_ok=True)
         q = self.by_part[part]
@@ -218,25 +217,51 @@ FLAKY = '''
     '''
 
 
-def test_flaky_test_rerun_once_then_reported_flaky(setup):
+def test_flaky_test_that_fails_twice_fails(setup):
     bad = serial('0/2', 'CT-RESULT openssl default:test_a rc=1 ok=2 notok=1', 'CT-RESULT openssl generic:test_a rc=1 ok=2 notok=1')
     run, fake, _ = setup(OSSL_LIST, {'0/2': [bad, bad, bad]}, extra=FLAKY)
     res = run('part-0')
     assert len(fake.calls) == 2                                         # one rerun, not more
     assert fake.calls[1]['work'] != fake.calls[0]['work']
     s = subs(res)
-    assert s['default:test_a'] == ('skipped', 'flaky')
+    assert s['default:test_a'] == ('failed', None)
+    assert 'first boot:' in next(x.longrepr for x in res.sub if x.name == 'default:test_a')
     assert s['generic:test_a'] == ('failed', None)                      # not flaky: its first result stands
     assert res.outcome == 'failed'
 
 
-def test_flaky_test_that_passes_on_the_rerun_passes(setup):
+def test_flaky_test_that_passes_on_the_rerun_is_flaky(setup):
     bad = serial('0/2', 'CT-RESULT openssl default:test_a rc=1 ok=2 notok=1', 'CT-RESULT openssl generic:test_a rc=0 ok=3 notok=0')
     good = serial('0/2', 'CT-RESULT openssl default:test_a rc=0 ok=3 notok=0', 'CT-RESULT openssl generic:test_a rc=0 ok=3 notok=0')
     run, fake, _ = setup(OSSL_LIST, {'0/2': [bad, good]}, extra=FLAKY)
     res = run('part-0')
-    assert len(fake.calls) == 2 and res.outcome == 'passed', res.message
-    assert subs(res)['default:test_a'] == ('passed', None)
+    assert len(fake.calls) == 2 and (res.outcome, res.category) == ('passed', 'flaky'), res.message
+    assert subs(res) == {'default:test_a': ('passed', 'flaky'), 'generic:test_a': ('passed', None)}
+    note = next(s.longrepr for s in res.sub if s.name == 'default:test_a')
+    assert 'timing assertion' in note and 'first boot:' in note and 'notok=1' in note and 'rerun: passed' in note
+
+
+GEN = 'CT-RESULT openssl generic:test_a rc=0 ok=3 notok=0'
+DEF = {bad: f'CT-RESULT openssl default:test_a rc={bad} ok=3 notok={bad}' for bad in (0, 1)}
+
+
+@pytest.mark.parametrize('first,again,boots,verdict,own', [
+    (serial('0/2', GEN), serial('0/2', DEF[0], GEN), 1, ('failed', 'missing'), False),                  # lost in the first boot
+    (serial('0/2', DEF[1], GEN), serial('0/2', GEN), 2, ('failed', 'missing'), False),                  # lost in the rerun
+    (serial('0/2', DEF[1], GEN, end=False), serial('0/2', DEF[0], GEN), 1, ('failed', None), True),     # the first boot died
+    (serial('0/2', DEF[1], GEN), serial('0/2', DEF[0], GEN, end=False), 2, ('passed', 'flaky'), True)])   # the rerun boot died
+def test_a_rerun_excuses_no_lost_test_and_no_dead_boot(setup, first, again, boots, verdict, own):
+    run, fake, _ = setup(OSSL_LIST, {'0/2': [first, again]}, extra=FLAKY)
+    res = run('part-0')
+    assert (len(fake.calls), res.outcome, subs(res)['default:test_a'], res.own) == (boots, 'failed', verdict, own), res.message
+
+
+def test_a_test_that_fails_only_in_the_rerun_boot_is_named(setup):
+    a = lambda bad: f'CT-RESULT openssl default:test_a rc={bad} ok=3 notok={bad}'
+    b = lambda bad: f'CT-RESULT openssl generic:test_a rc={bad} ok=3 notok={bad}'
+    run, _, _ = setup(OSSL_LIST, {'0/2': [serial('0/2', a(1), b(0)), serial('0/2', a(0), b(1))]}, extra=FLAKY)
+    res = run('part-0')
+    assert res.category == 'flaky' and 'passed in the first boot only: generic:test_a' in res.message
 
 
 def test_flaky_test_that_passes_is_not_rerun(setup):
@@ -1185,12 +1210,12 @@ def test_a_part_failing_on_its_own_is_not_masked_by_a_known_bug(tmp_path):
     from _pytest.reports import TestReport
     from testkit import known_bugs
     (tmp_path / 'tests' / 'f').mkdir(parents=True)
-    (tmp_path / 'tests' / 'f' / 'known-bugs.toml').write_text('[bug.b]\nnote = "n"\ncases = ["s/part-0::t1"]\n')
+    (tmp_path / 'tests' / 'f' / 'known-bugs.toml').write_text('[bug.b]\nnote = "n"\nmessage = "x"\ncases = ["s/part-0::t1"]\n')
     known_bugs._bugs.cache_clear()
     t = known_bugs.Tracker(tmp_path)
     mk = lambda nid, out, props=(): TestReport(nid, ('tests/f/family.toml', 0, nid), {}, out, None if out == 'passed' else 'x',
                                                'call', user_properties=list(props))
-    t.adjust(mk('tests/f/family.toml::s/part-0::t1', 'failed'))
+    assert t.adjust(mk('tests/f/family.toml::s/part-0::t1', 'failed')).skipped
     r = t.adjust(mk('tests/f/family.toml::s/part-0', 'failed', [('testkit-own-failure', '1')]))
     assert r.failed
 
@@ -1349,17 +1374,13 @@ def test_correctness_family_declares_cpython():
     v = verdicts()
     for s in (t, b):
         assert callable(getattr(v, s.extra['unreported'].split(':')[1]))
-    # flaky at case level only (verdicts.CPY_FLAKY_CASES), never a whole module
-    assert 'flaky' not in t.extra and 'flaky' not in b.extra and t.extra['verdict_flaky'] is b.extra['verdict_flaky'] is True
-    assert sorted(c.rsplit('.', 1)[1] for c in v.CPY_FLAKY_CASES) == [
-        'test_timerfd_TFD_TIMER_ABSTIME', 'test_timerfd_initval', 'test_timerfd_ns_TFD_TIMER_ABSTIME']
-    assert all('docs/restructure/correctness-cpython-string.md' in why for why in v.CPY_FLAKY_CASES.values())
+    assert 'flaky' not in t.extra and 'flaky' not in b.extra       # no failure of theirs gets a rerun
     assert (t.extra['unreported'], b.extra['unreported']) == ('verdicts:cpyt_unreported', 'verdicts:cpyb_unreported')
     # the /dev/stdin and ZIP-mtime failures are fixed in the image (recipes/common.sh): never expected
     assert not {'test_asyncio.test_subprocess', 'test_zipfile', 'test_cmd_line_script'} & set(t.extra.get('expected', {}))
 
 
-# --- review fixes: a regrtest that died, cpyb's smoke modules, flaky cases not modules ---
+# --- review fixes: a regrtest that died, cpyb's smoke modules ---
 
 DIED = ['CT-LOG rc=137',
         'CT-LOG | 0:00:01 load avg: 0.00 [1/4] test_a passed',
@@ -1409,19 +1430,9 @@ def test_cpyb_smoke_module_not_exercised_fails():
 TFD = 'CT-CASE test.test_os.TimerfdTests.test_timerfd_TFD_TIMER_ABSTIME fail'
 
 
-def test_only_the_timerfd_cases_are_flaky():
-    v = verdicts()
-    f = lambda fail, error='0': {'cases': '300', 'pass': '299', 'fail': fail, 'error': error, 'skip': '0'}
-    r = v.cpyt('test_os', f('1'), [TFD])
-    assert r[0] == 'flaky' and 'docs/restructure/correctness-cpython-string.md' in r[1]
-    assert v.cpyt('test_os', f('2'), [TFD, 'CT-CASE test.test_os.FileTests.test_write fail'])[0] == 'failed'
-    assert v.cpyt('test_os', f('2'), [TFD])[0] == 'failed'               # a failure no CT-CASE line names
-    assert v.cpyt('test_os', f('1'), ['CT-CASE test.test_os.FileTests.test_write fail'])[0] == 'failed'
-    assert v.cpyt('test_time', f('1'), ['CT-CASE test.test_time.T.test_timerfd_initval fail'])[0] == 'failed'
-    # an error is the timerfd API itself failing (EINVAL from timerfd_settime, say), never a timing budget
-    errs = [f'CT-CASE {c} error' for c in v.CPY_FLAKY_CASES]
-    assert v.cpyt('test_os', f('0', '3'), errs)[0] == 'failed'
-    assert v.cpyt('test_os', f('1', '1'), [TFD, errs[1]])[0] == 'failed'
+def test_a_failed_timerfd_case_fails_its_module():
+    r = verdicts().cpyt('test_os', {'cases': '300', 'pass': '299', 'fail': '1', 'error': '0', 'skip': '0'}, [TFD])
+    assert r[0] == 'failed' and 'test_timerfd_TFD_TIMER_ABSTIME' in r[1]
 
 
 def test_make_fails_on_a_failed_extension_line_in_any_case():
@@ -1458,65 +1469,41 @@ def _os(fail, *cases):
                   'CT-RESULT cpy test_a cases=1 pass=1 fail=0 error=0 skip=0 sec=1', suite='cpy')
 
 
-VFLAKY = '''\
+OS_FLAKY = '''\
     ct = "cpy"
-    verdict_flaky = true
+    flaky = { test_os = "why" }
     '''
 
 
-def test_flaky_verdict_reruns_once_and_a_pass_counts(setup):
-    run, fake, _ = setup(OS_LIST, {'0/1': [_os(1, TFD), _os(0)]}, suite='cpyt', verdict='cpyt', parts=1, extra=VFLAKY)
-    res = run('part-0')
-    assert len(fake.calls) == 2 and res.outcome == 'passed', res.message
-    assert subs(res)['test_os'] == ('passed', None)
-
-
-def test_flaky_verdict_twice_is_flaky(setup):
-    run, fake, _ = setup(OS_LIST, {'0/1': [_os(1, TFD), _os(1, TFD)]}, suite='cpyt', verdict='cpyt', parts=1, extra=VFLAKY)
-    res = run('part-0')
-    assert len(fake.calls) == 2 and res.outcome == 'passed' and subs(res)['test_os'] == ('skipped', 'flaky'), res.message
-
-
-def test_flaky_verdict_then_a_real_failure_fails(setup):
-    other = 'CT-CASE test.test_os.FileTests.test_write fail'
-    run, fake, _ = setup(OS_LIST, {'0/1': [_os(1, TFD), _os(1, other)]}, suite='cpyt', verdict='cpyt', parts=1, extra=VFLAKY)
-    res = run('part-0')
-    assert res.outcome == 'failed' and subs(res)['test_os'] == ('failed', None)
-
-
-def test_a_module_failing_beyond_the_timerfd_cases_is_not_rerun(setup):
-    other = 'CT-CASE test.test_os.FileTests.test_write fail'
-    run, fake, _ = setup(OS_LIST, {'0/1': _os(2, TFD, other)}, suite='cpyt', verdict='cpyt', parts=1, extra=VFLAKY)
-    res = run('part-0')
-    assert len(fake.calls) == 1 and subs(res)['test_os'] == ('failed', None)
-
-
-def test_verdict_flaky_leaves_room_for_the_rerun(tmp_path):
-    fam, suite = make_family(tmp_path / 'a', suite='cpyt', verdict='cpyt', extra=VFLAKY)
+def test_a_flaky_list_leaves_room_for_the_rerun(tmp_path):
+    fam, suite = make_family(tmp_path / 'a', suite='cpyt', verdict='cpyt', extra=OS_FLAKY)
     plain_fam, plain = make_family(tmp_path / 'b', suite='cpyt', verdict='cpyt', extra='ct = "cpy"\n')
     one = 60 + campaign.AFTER_END + 30
     assert campaign.HARNESS.case_timeout(plain_fam, plain, 'part-0') == one + 120
     assert campaign.HARNESS.case_timeout(fam, suite, 'part-0') == 2 * one + 120
 
 
-def test_a_flaky_verdict_without_verdict_flaky_fails_and_is_not_rerun(setup):
-    run, fake, _ = setup(OS_LIST, {'0/1': [_os(1, TFD), _os(0)]}, suite='cpyt', verdict='cpyt', parts=1,
-                         extra='ct = "cpy"\n')
+def test_a_failed_timerfd_case_is_not_rerun(setup):
+    run, fake, _ = setup(OS_LIST, {'0/1': [_os(1, TFD), _os(0)]}, suite='cpyt', verdict='cpyt', parts=1, extra='ct = "cpy"\n')
     res = run('part-0')
-    assert len(fake.calls) == 1 and subs(res)['test_os'] == ('failed', None) and 'no verdict_flaky' in res.sub[0].longrepr
+    assert len(fake.calls) == 1 and res.outcome == 'failed' and subs(res)['test_os'] == ('failed', None)
+
+
+def test_a_verdict_function_cannot_call_a_test_flaky():
+    br = campaign.BootResult(True, _os(1, TFD))
+    assert campaign.judge(br, lambda name, f, extra: ('flaky', 'm'), None)['test_os'] == ('failed', "the verdict returned 'flaky': m")
 
 
 def test_every_boot_gets_the_ct_word_part_options_and_boot_file(setup, monkeypatch):
-    """The first boot and the verdict-flaky rerun alike: ct= word, the part word with part_args, the part's
+    """The first boot and the rerun alike: ct= word, the part word with part_args, the part's
     <suite>-boot.txt kernel and words."""
     run, fake, img = setup(OS_LIST, {'0/1,scale=2': [_os(1, TFD), _os(0)]}, suite='cpyt', verdict='cpyt', parts=1,
-                           extra=VFLAKY + 'part_args = "scale=2"\n')
+                           extra=OS_FLAKY + 'part_args = "scale=2"\n')
     (img / 'k').write_bytes(b'bzImage')
     (img / 'cpyt-boot.txt').write_text('0/1 kernel=k x=1\n')
-    monkeypatch.delenv(campaign.PART_ARGS_ENV, raising=False)
     got = []
 
-    def fake_kw(image, suite, part, vcpus, work, cap, **kw):
+    def fake_kw(image, suite, part, vcpus, work, cap, case=None, **kw):
         got.append((suite, part, kw))
         return fake(image, suite, part, vcpus, work, cap)
     monkeypatch.setattr(campaign, 'boot', fake_kw)
@@ -1536,7 +1523,7 @@ def test_boot_file_gives_each_part_its_kernel_and_words(setup, monkeypatch):
     (img / 'openssl-boot.txt').write_text('0/2 pubcap=300\n1/2 kernel=test-kernel pubcap=90 x=1\n')
     got = []
 
-    def fake_kw(image, suite, part, vcpus, work, cap, **kw):
+    def fake_kw(image, suite, part, vcpus, work, cap, case=None, **kw):
         got.append((part, kw))
         return fake(image, suite, part, vcpus, work, cap)
     monkeypatch.setattr(campaign, 'boot', fake_kw)

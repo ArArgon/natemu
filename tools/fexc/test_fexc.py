@@ -208,9 +208,9 @@ class FexcStructure(unittest.TestCase):
             magic, version, hsize, total, bitness, rip = struct.unpack_from('<8sIIIIQ', f, 0)
             self.assertEqual((magic, version, hsize, total, bitness, rip), (b'NFXOBJ\0\x01', 6, 128, len(f), 64, 0x102000))
             sys.path.insert(0, str(HERE))
-            import check_sites
-            obj = check_sites.read_object(o)
-            self.assertEqual(check_sites.object_vs_json(obj, d), [])   # profile, settings, end reason, feature profile, counts
+            import fexc_compile
+            obj = fexc_compile.read_object(o)
+            self.assertEqual(fexc_compile.object_vs_json(obj, d), [])   # profile, settings, end reason, feature profile, counts
             self.assertEqual((obj['profile'], obj['settings']), (0, 1 | 4 | 8))   # default profile: TSO, dense PC, end marker
             self.assertEqual(obj['pre_nzcv'], 0xFFFFFFFF)   # default profile: no saved-NZCV sites
             self.assertTrue(all(s[24] == 1 for s in obj['sites']))
@@ -247,7 +247,7 @@ class FexcRegionVariantC(unittest.TestCase):
     def test_zstd_loop_diamond_h_lt_a_and_top_canonical_page(self):
         import struct, tempfile
         sys.path.insert(0, str(HERE))
-        import check_sites
+        import fexc_compile
         # H at 0x10 < A at 0x40: loop with internal diamond + two RETs + RSP/RBP SEG_SS + MMIO loads.
         page = bytearray(b'\x90' * 4096)
         # 0x10 (H): movzx eax, byte [rdi]; add rdi, 1; test eax, eax; je 0x20
@@ -271,7 +271,7 @@ class FexcRegionVariantC(unittest.TestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 op = Path(tmp) / 'r.nfx'
                 op.write_bytes(obj_bytes)
-                obj = check_sites.read_object(op)
+                obj = fexc_compile.read_object(op)
             self.assertEqual(obj['version'], 6)
             self.assertEqual(obj['settings'] & 16, 16)
             self.assertEqual(obj['span_lo'], 0x10)

@@ -4,26 +4,24 @@
 The independent owned-packet endpoint echoes each TX once, with no native network
 or guest-memory access. These are frontend development checks, not native backend
 acceptance or performance evidence. No builds, retries, privileges or network calls.
-Run by the io family (tests/io/family.toml, suite io-program) with --no-lock; alone it takes the VM lock itself.
+Run by the io family (tests/io/family.toml, suite virtio-net).
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import testkit.results as tkr  # noqa: E402
-import argparse
 import copy
-import fcntl
+import dataclasses
 import hashlib
 import json
 import pathlib
 import struct
-import subprocess
 import sys
 import tempfile
-import time
+from dataclasses import dataclass, field
 
-from run_io_windows import ROOT, digest, stop_group
+from io_common import ROOT
 sys.path.insert(0, str(ROOT / 'tools/reference'))
 import ref
-from io_common import VM_LOCK
+from testkit.driver import Check, Driver, Group, Run
 BASE, CODE, STACK, MMIO = 0x400000, 0x100000, 0x300000, 0xf0001000
 SIZE = 0x60000
 CASES = ('headers', 'short-rx', 'queues', 'malformed', 'halt-irq', 'active-other-queue', 'active-power')
@@ -321,35 +319,6 @@ def judge(meta, report, state, memory, net, expected, stderr, returncode, timeou
     return errors
 
 
-def run_case(args, case):
-    work = args.out / case; meta = fixture(case, work)
-    command = [str(args.host), '--config', str(args.launch), str(args.runtime), 'run-program', str(args.fexc), str(work / 'program.txt'), str(work),
-               '--code-shape', '--io-net']
-    if case == 'halt-irq': command += ['--io-net-arrival', str(work / 'arrival.bin')]
-    if case in ('active-other-queue', 'active-power'):
-        command += ['--io-net-hold', 'power' if case == 'active-power' else 'guest']
-    (work / 'command.json').write_text(json.dumps(command, indent=2) + '\n')
-    started, timeout = time.monotonic(), False
-    with (work / 'stdout.log').open('wb') as stdout, (work / 'stderr.log').open('wb') as stderr:
-        process = subprocess.Popen(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, start_new_session=True)
-        try: process.wait(timeout=120)
-        except subprocess.TimeoutExpired: timeout = True; stop_group(process)
-        except BaseException: stop_group(process); raise
-    stderr = (work / 'stderr.log').read_text(errors='replace')
-    result = {'case': case, 'expect_idle_end': args.expect_idle_end, 'returncode': process.returncode, 'timeout': timeout, 'seconds': time.monotonic() - started}
-    try:
-        state, memory, net = records(stderr)
-        report = json.loads((work / 'stdout.log').read_text())
-        result['io_net'] = net
-        expected = work / ('idle-memory.bin' if args.expect_idle_end else 'expected-memory.bin')
-        result['errors'] = judge(meta, report, state, memory, net, expected.read_bytes(), stderr, process.returncode, timeout, args.expect_idle_end)
-    except (ValueError, KeyError, TypeError, IndexError) as error: result['errors'] = [f'invalid report: {error}']
-    result['pass'] = not result['errors']
-    (work / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
-    print(f"{case}: {'PASS' if result['pass'] else 'FAIL'} ({result['seconds']:.2f}s) {result['errors']}", flush=True)
-    return result
-
-
 def self_check():
     controls = 0
     lines = ['io-state: []', 'io-memory: []', 'io-net: {}']
@@ -419,44 +388,47 @@ def self_check():
     print(f'PASS: assembled {len(CASES)} guests; {controls} negative controls')
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    sub = parser.add_subparsers(dest='action', required=True); sub.add_parser('self-check')
-    prepare = sub.add_parser('prepare'); prepare.add_argument('--out', type=pathlib.Path, required=True)
-    run = sub.add_parser('run')
-    for key in ('host', 'launch', 'runtime', 'fexc', 'out'): run.add_argument('--' + key, type=pathlib.Path, required=True)
-    run.add_argument('--cases', nargs='+', choices=CASES, default=list(CASES))
-    run.add_argument('--expect-idle-end', action='store_true', help='isolated missing-guard control only: require Halted without RX/IRQ effects')
-    run.add_argument('--lock', type=pathlib.Path, default=VM_LOCK)
-    run.add_argument('--no-lock', action='store_true', help='the caller holds the machine (the test framework queues the case)')
-    args = parser.parse_args()
-    if args.action == 'self-check': self_check(); return 0
-    args.out = args.out.resolve(); args.out.mkdir(parents=True, exist_ok=True)
-    if args.action == 'prepare':
-        for case in CASES: fixture(case, args.out / case)
-        return 0
-    if len(set(args.cases)) != len(args.cases): parser.error('no duplicate cases')
-    if args.expect_idle_end and args.cases != ['halt-irq']: parser.error('idle-end control requires exactly halt-irq')
-    for key in ('host', 'runtime', 'fexc'): setattr(args, key, getattr(args, key).resolve(strict=True))
-    sources = [p for p in (ROOT / 'crates').rglob('*') if p.is_file()]
-    sources += [ROOT / p for p in ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'tests/io/run_virtio_net.py', 'tests/io/run_io_windows.py', 'tools/reference/ref.py', 'tools/reference/flags.py')]
-    manifest = {'purpose': 'network frontend development; no native-network acceptance or performance claims',
-                'source_root': str(ROOT), 'source_sha256': {str(p.relative_to(ROOT)): digest(p) for p in sorted(sources)},
-                'artifacts': {key: {'path': str(getattr(args, key)), 'sha256': digest(getattr(args, key))} for key in ('host', 'runtime', 'fexc')},
-                'limits': {'vm_launches': len(args.cases), 'seconds_per_vm': 120, 'cpus': 1}, 'expect_idle_end': args.expect_idle_end,
-                'excluded': ['native networking and privileges', 'SMP reset peers', 'performance', 'concurrent malicious ring mutation']}
-    (args.out / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n')
-    results = []
-    with args.lock.open('a') as lock:
-        if not args.no_lock: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        for case in args.cases:
-            result = run_case(args, case); results.append(result)
-            rows = [dict(r, name=r['case'], outcome='match' if r['pass'] else 'fail', diffs=r['errors']) for r in results]   # per-case rows for the framework
-            tkr.from_entries(rows).write(args.out / 'results.json')
-            if not result['pass']: break
-    return 0 if len(results) == len(args.cases) and all(r['pass'] for r in results) else 1
+class VirtioNet(Driver):
+    """One check per name of `cases`: a guest program of its own, in a VM of its own."""
+    @dataclass
+    class Params:
+        cases: list = field(default_factory=lambda: list(CASES))
+        expect_idle_end: bool = False       # isolated missing-guard control only: require Halted without RX/IRQ effects
+
+    def groups(self, ctx, case):
+        p = case.params
+        if p.expect_idle_end and p.cases != ['halt-irq']: raise ValueError('idle-end control requires exactly halt-irq')
+        for name in p.cases:
+            if name not in CASES: raise ValueError(f'no case {name}')
+            yield Group(name)
+
+    def run(self, ctx, case, group):
+        name, work = group.name, ctx.out / 'fixture'
+        meta = fixture(name, work)
+        options = ['--code-shape', '--io-net']
+        if name == 'halt-irq': options += ['--io-net-arrival', str(work / 'arrival.bin')]
+        if name in ('active-other-queue', 'active-power'):
+            options += ['--io-net-hold', 'power' if name == 'active-power' else 'guest']
+        results = ctx.programs([Run('vm', (work / 'program.txt').read_text(), tuple(options), deadline=120)])
+        for c in self.judge(ctx, case, dataclasses.replace(group, data=meta), results): ctx.check(c)
+
+    def judge(self, ctx, case, group, results):
+        r, meta, work, idle_end = results['vm'], group.data, ctx.out / 'fixture', case.params.expect_idle_end
+        timeout = r.status == 'timeout'
+        try:
+            state, memory, net = records(r.stderr)
+            report = json.loads(r.stdout)
+            expected = work / ('idle-memory.bin' if idle_end else 'expected-memory.bin')
+            errors = judge(meta, report, state, memory, net, expected.read_bytes(), r.stderr, r.status, timeout, idle_end)
+        except (ValueError, KeyError, TypeError, IndexError) as error: errors = [f'invalid report: {error}']
+        yield Check(group.name, 'fail' if errors else 'match', errors, note='timeout' if timeout else '')
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    raise SystemExit(main())
+class VirtioNetSelfCheck(Driver):
+    """Every guest assembles, and the judge accepts its synthetic pass and rejects each negative control (no VM)."""
+    def groups(self, ctx, case):
+        yield Group('self-check')
+
+    def run(self, ctx, case, group):
+        self_check()
+        ctx.check(Check('self-check'))

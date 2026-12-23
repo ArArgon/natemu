@@ -3,60 +3,33 @@
 # built on the Mac from tools/bench/image (testkit/artifacts.py:bench_image); the kernel is Debian's pinned package.
 [family]
 name = "bench"
-covers = ["tools/bench/**", "tests/bench/**", "tests/io/**", "tests/lib/**", "tests/devices/run_control.py", "tests/devices/run_display.py", "tests/devices/run_platform.py", "tests/faults/run_slice1_faults.py", "tests/smp/compat_limits.py", "tests/smp/compat_smp_limits.py", "tests/smp/run_slice3_vm.py", "testkit/guest_userland.py", "testkit/launch.py", "testkit/boot_timing.py"]
+covers = ["tools/bench/**", "tests/bench/**", "tests/io/**", "tests/lib/**", "tests/devices/device_vms.py", "tests/devices/run_audio.py", "tests/devices/run_console.py", "tests/devices/run_control.py", "tests/devices/run_display.py", "tests/devices/run_platform.py", "tests/faults/run_slice1_faults.py", "tests/smp/compat_limits.py", "tests/smp/compat_smp_limits.py", "tests/smp/run_slice3_vm.py", "testkit/guest_userland.py", "testkit/launch.py", "testkit/boot_timing.py", "testkit/cloud_image.py", "testkit/contention.py", "testkit/control_vm.py", "testkit/guest_boot.py", "testkit/guest_files.py", "testkit/qemu_machine.py", "testkit/system_counts.py"]
 
 [[suite]]
-name = "bench"
+name = "bench-run"
 kind = "bench"
-harness = "bench"
+driver = "bench_drivers:Boot"
 tier = "bench"
-params = { timeout = 7200 }
-
-[suite.cases.micro-qemu]
-argv = ["python3", "tools/bench/run_qemu.py", "--out", "{out}", "--reps", "3", "--no-linux-user"]
-
-[suite.cases.micro-natemu]
-argv = ["python3", "tools/bench/run_natemu.py", "--fexc", "{fexc}", "--out", "{out}", "--reps", "3"]
-
-[suite.cases.smp-selftest]
-argv = ["python3", "tools/bench/smp/smp.py", "selftest", "--out", "{out}"]
-
-[suite.cases.smp-det]
-argv = ["python3", "tools/bench/smp/smp.py", "det", "--out", "{out}", "--reps", "2", "--cpus", "2,4"]
-
-[suite.cases.smp-litmus]
-argv = ["python3", "tools/bench/smp/smp.py", "litmus", "--out", "{out}", "--runs", "3", "--tests", "sb,mp"]
-
-[suite.cases.boot-natemu]
-argv = ["python3", "tools/bench/boot.py", "--out", "{out}", "--name", "boot", "--emu", "natemu", "--vcpus", "1",
-        "--kernel", "{kernel}", "--launch", "{launch}", "--natemu", "{natemu}"]
-[suite.cases.boot-natemu.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
-
-[suite.cases.boot-qemu]
-argv = ["python3", "tools/bench/boot.py", "--out", "{out}", "--name", "boot", "--emu", "qemu-multi", "--vcpus", "1",
-        "--kernel", "{kernel}"]
+timeout = 7200
+uses = ["debian-kernel"]
 
 [suite.cases.guest-build]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "build", "--emu", "natemu", "--vcpus", "{vcpus}",
-        "--bench", "build", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "build" }
 [suite.cases.guest-build.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.guest-zstd]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "zstd", "--emu", "natemu", "--vcpus", "{vcpus}",
-        "--bench", "zstd", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "zstd" }
 [suite.cases.guest-zstd.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.guest-hackbench]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "hackbench", "--emu", "natemu", "--vcpus", "{vcpus}",
-        "--bench", "hackbench", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "hackbench" }
 [suite.cases.guest-hackbench.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 # guest-hackbench-pti: the PTI canary of docs/restructure/pcid-design.md (section 6, risk 3): guest-hackbench on natemu's
 # default guest command line, the kernel's mitigations at their defaults and `pti=on` (natemu presents no RDCL_NO without
@@ -64,464 +37,355 @@ engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
 # presented Linux gives the two copies two PCIDs and stops mapping its own image global. The boot is capped at 1800 s
 # (both runs: each loads CR3 tens of millions of times).
 [suite.cases.guest-hackbench-pti]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "hackbench-pti", "--emu", "natemu",
-        "--vcpus", "{vcpus}", "--bench", "hackbench", "--kernel", "{kernel}", "--initrd", "{bench_image}",
-        "--launch", "{launch}", "--natemu", "{natemu}", "--mitigations", "on", "--append", "pti=on", "--cap", "1800"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "hackbench", cap = 1800, append = "pti=on", mitigations = "on" }
 [suite.cases.guest-hackbench-pti.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 # guest-build-pti, guest-mem-pti: guest-build and guest-mem as guest-hackbench-pti runs guest-hackbench (the kernel's
 # default mitigations and `pti=on`): what page-table isolation costs a compile and a memory benchmark beside their
 # mitigations=off twins (docs/dev/benchmarks.md, "CPU vulnerability mitigations").
 [suite.cases.guest-build-pti]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "build-pti", "--emu", "natemu", "--vcpus", "{vcpus}",
-        "--bench", "build", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--mitigations", "on", "--append", "pti=on", "--cap", "1800"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "build", cap = 1800, append = "pti=on", mitigations = "on" }
 [suite.cases.guest-build-pti.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.guest-mem-pti]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "mem-pti", "--emu", "natemu", "--vcpus", "{vcpus}",
-        "--bench", "mem", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--mitigations", "on", "--append", "pti=on", "--cap", "1800"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "mem", cap = 1800, append = "pti=on", mitigations = "on" }
 [suite.cases.guest-mem-pti.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.guest-locks]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "locks", "--emu", "natemu", "--vcpus", "{vcpus}",
-        "--bench", "locks", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "locks" }
 [suite.cases.guest-locks.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.guest-luajit]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "luajit", "--emu", "natemu", "--vcpus", "{vcpus}",
-        "--bench", "luajit", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "luajit" }
 [suite.cases.guest-luajit.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.guest-luajit-interp]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "luajit-interp", "--emu", "natemu",
-        "--vcpus", "{vcpus}", "--bench", "luajit-interp", "--kernel", "{kernel}", "--initrd", "{bench_image}",
-        "--launch", "{launch}", "--natemu", "{natemu}"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "luajit-interp" }
 [suite.cases.guest-luajit-interp.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.guest-mem]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "mem", "--emu", "natemu", "--vcpus", "{vcpus}",
-        "--bench", "mem", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "mem" }
 [suite.cases.guest-mem.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.guest-cray]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "cray", "--emu", "natemu", "--vcpus", "{vcpus}",
-        "--bench", "cray", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "cray" }
 [suite.cases.guest-cray.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.guest-cray-strict]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "cray-strict", "--emu", "natemu", "--vcpus", "{vcpus}",
-        "--bench", "cray-strict", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "cray-strict" }
 [suite.cases.guest-cray-strict.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.guest-7zip]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "7zip", "--emu", "natemu", "--vcpus", "{vcpus}",
-        "--bench", "7zip", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "7zip" }
 [suite.cases.guest-7zip.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.guest-sqlite]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "sqlite", "--emu", "natemu", "--vcpus", "{vcpus}",
-        "--bench", "sqlite", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "sqlite" }
 [suite.cases.guest-sqlite.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.guest-avx]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "avx", "--emu", "natemu", "--vcpus", "{vcpus}",
-        "--bench", "avx", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "avx" }
 [suite.cases.guest-avx.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 # M2: 32-bit builds (i686, x87) of hackbench, c-ray and speedtest1 under the 64-bit kernel. `-int80`: the kernel's 32-bit vDSO
 # off (vdso32=0), so glibc makes every system call by INT 0x80 instead of the vDSO's SYSENTER.
 [suite.cases.guest-hackbench32]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "hackbench32", "--emu", "natemu", "--vcpus", "1",
-        "--bench", "hackbench32", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "hackbench32", vcpus = 1 }
 [suite.cases.guest-hackbench32.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.guest-hackbench32-int80]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "hackbench32-int80", "--emu", "natemu", "--vcpus", "1",
-        "--bench", "hackbench32", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--append", "vdso32=0"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "hackbench32", vcpus = 1, append = "vdso32=0" }
 [suite.cases.guest-hackbench32-int80.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.guest-cray32]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "cray32", "--emu", "natemu", "--vcpus", "{vcpus}",
-        "--bench", "cray32", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--cap", "1800"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "cray32", cap = 1800 }
 [suite.cases.guest-cray32.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.guest-sqlite32]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "sqlite32", "--emu", "natemu", "--vcpus", "1",
-        "--bench", "sqlite32", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "sqlite32", vcpus = 1 }
 [suite.cases.guest-sqlite32.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.guest-cray32-small]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "cray32-small", "--emu", "natemu", "--vcpus", "{vcpus}",
-        "--bench", "cray32-small", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "cray32-small" }
 [suite.cases.guest-cray32-small.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 # More 32-bit floating point (the owner's request, M2 task 4): c-ray as x87 code without -ffast-math and as SSE2 code, each
 # also at 320x240, and SciMark 2.0 (64-bit, 32-bit x87, 32-bit SSE2; its result is the Mflops it prints, in the serial log).
 [suite.cases.guest-cray32-strict]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "cray32-strict", "--emu", "natemu",
-        "--vcpus", "{vcpus}", "--bench", "cray32-strict", "--kernel", "{kernel}", "--initrd", "{bench_image}",
-        "--launch", "{launch}", "--natemu", "{natemu}"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "cray32-strict" }
 [suite.cases.guest-cray32-strict.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.guest-cray32-strict-small]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "cray32-strict-small", "--emu", "natemu",
-        "--vcpus", "{vcpus}", "--bench", "cray32-strict-small", "--kernel", "{kernel}", "--initrd", "{bench_image}",
-        "--launch", "{launch}", "--natemu", "{natemu}"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "cray32-strict-small" }
 [suite.cases.guest-cray32-strict-small.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.guest-cray32-sse2]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "cray32-sse2", "--emu", "natemu", "--vcpus", "{vcpus}",
-        "--bench", "cray32-sse2", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "cray32-sse2" }
 [suite.cases.guest-cray32-sse2.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.guest-cray32-sse2-small]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "cray32-sse2-small", "--emu", "natemu",
-        "--vcpus", "{vcpus}", "--bench", "cray32-sse2-small", "--kernel", "{kernel}", "--initrd", "{bench_image}",
-        "--launch", "{launch}", "--natemu", "{natemu}"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "cray32-sse2-small" }
 [suite.cases.guest-cray32-sse2-small.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.guest-scimark]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "scimark", "--emu", "natemu", "--vcpus", "1",
-        "--bench", "scimark", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "scimark", vcpus = 1 }
 [suite.cases.guest-scimark.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.guest-scimark32]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "scimark32", "--emu", "natemu", "--vcpus", "1",
-        "--bench", "scimark32", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "scimark32", vcpus = 1 }
 [suite.cases.guest-scimark32.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.guest-scimark32-sse2]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "scimark32-sse2", "--emu", "natemu", "--vcpus", "1",
-        "--bench", "scimark32-sse2", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "scimark32-sse2", vcpus = 1 }
 [suite.cases.guest-scimark32-sse2.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.guest-startup32]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "startup32", "--emu", "natemu", "--vcpus", "1",
-        "--bench", "startup32", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}"]
+uses = ["natemu", "fexc", "bench-image"]
+params = { bench = "startup32", vcpus = 1 }
 [suite.cases.guest-startup32.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 # Profiles, not timings: the resident built with its `perf` feature and natemu's timing log (OUT/NAME.perf: time by bucket,
 # system instructions by kind, requests and compile time; docs/restructure/perf-plan.md section 2).
 [suite.cases.guest-cray32-small-profile]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "cray32-small-profile", "--emu", "natemu",
-        "--vcpus", "1", "--bench", "cray32-small", "--kernel", "{kernel}", "--initrd", "{bench_image}",
-        "--launch", "{launch}", "--natemu", "{natemu}", "--perf-log"]
+uses = ["natemu", "fexc", "perf-runtime", "bench-image"]
+params = { bench = "cray32-small", vcpus = 1, perf_log = true }
 [suite.cases.guest-cray32-small-profile.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
 
 [suite.cases.guest-startup32-profile]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "startup32-profile", "--emu", "natemu", "--vcpus", "1",
-        "--bench", "startup32", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--perf-log"]
+uses = ["natemu", "fexc", "perf-runtime", "bench-image"]
+params = { bench = "startup32", vcpus = 1, perf_log = true }
 [suite.cases.guest-startup32-profile.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
 
 [suite.cases.guest-hackbench32-profile]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "hackbench32-profile", "--emu", "natemu",
-        "--vcpus", "1", "--bench", "hackbench32", "--kernel", "{kernel}", "--initrd", "{bench_image}",
-        "--launch", "{launch}", "--natemu", "{natemu}", "--perf-log"]
+uses = ["natemu", "fexc", "perf-runtime", "bench-image"]
+params = { bench = "hackbench32", vcpus = 1, perf_log = true }
 [suite.cases.guest-hackbench32-profile.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
 
 [suite.cases.guest-hackbench32-int80-profile]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "hackbench32-int80-profile", "--emu", "natemu",
-        "--vcpus", "1", "--bench", "hackbench32", "--kernel", "{kernel}", "--initrd", "{bench_image}",
-        "--launch", "{launch}", "--natemu", "{natemu}", "--perf-log", "--append", "vdso32=0"]
+uses = ["natemu", "fexc", "perf-runtime", "bench-image"]
+params = { bench = "hackbench32", vcpus = 1, append = "vdso32=0", perf_log = true }
 [suite.cases.guest-hackbench32-int80-profile.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
-
-# Matched syscall and pipe handoffs. A profile uses the same guest loop and a perf resident.
-[suite.cases.guest-switch]
-argv = ["python3", "tests/bench/switch_report.py", "--out", "{out}", "--vcpus", "{vcpus}",
-        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--emu", "natemu",
-        "--launch", "{launch}", "--natemu", "{natemu}"]
-[suite.cases.guest-switch.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
-
-[suite.cases.guest-switch-profile]
-argv = ["python3", "tests/bench/switch_report.py", "--out", "{out}", "--vcpus", "{vcpus}",
-        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--emu", "natemu",
-        "--launch", "{launch}", "--natemu", "{natemu}", "--perf-log"]
-[suite.cases.guest-switch-profile.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
-
-[suite.cases.guest-switch-pti]
-argv = ["python3", "tests/bench/switch_report.py", "--out", "{out}", "--vcpus", "{vcpus}",
-        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--emu", "natemu",
-        "--launch", "{launch}", "--natemu", "{natemu}", "--pti"]
-[suite.cases.guest-switch-pti.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
-
-[suite.cases.guest-switch-pti-profile]
-argv = ["python3", "tests/bench/switch_report.py", "--out", "{out}", "--vcpus", "{vcpus}",
-        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--emu", "natemu",
-        "--launch", "{launch}", "--natemu", "{natemu}", "--pti", "--perf-log"]
-[suite.cases.guest-switch-pti-profile.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
-
-[suite.cases.guest-switch-qemu]
-argv = ["python3", "tests/bench/switch_report.py", "--out", "{out}", "--vcpus", "{vcpus}",
-        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--emu", "qemu-multi", "--qemu", "{qemu_system}"]
-
-[suite.cases.guest-switch-reference]
-remote = true
-argv = ["python3", "tests/bench/switch_report.py", "--out", "{out}", "--vcpus", "{vcpus}",
-        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--emu", "kvm"]
 
 # guest-hackbench-profile: guest-hackbench at {vcpus} with the `perf` resident and its timing log (from exp-shadow-cost):
 # where a process-switching workload's time goes, its CR3 loads by form and its INVPCIDs (PCID stage 2's diagnosis).
 [suite.cases.guest-hackbench-profile]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "hackbench-profile", "--emu", "natemu", "--vcpus", "{vcpus}",
-        "--bench", "hackbench", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--perf-log"]
+uses = ["natemu", "fexc", "perf-runtime", "bench-image"]
+params = { bench = "hackbench", perf_log = true }
 [suite.cases.guest-hackbench-profile.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
 
 # guest-hackbench-pti-profile: guest-hackbench-pti (the kernel's default mitigations and `pti=on`, 1 vCPU) with the `perf`
 # resident and its timing log: where a page-table-isolated system call's time goes (two CR3 loads each).
 [suite.cases.guest-hackbench-pti-profile]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "hackbench-pti-profile", "--emu", "natemu",
-        "--vcpus", "1", "--bench", "hackbench", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--perf-log", "--mitigations", "on", "--append", "pti=on", "--cap", "3000"]
+uses = ["natemu", "fexc", "perf-runtime", "bench-image"]
+params = { bench = "hackbench", vcpus = 1, cap = 3000, append = "pti=on", mitigations = "on", perf_log = true }
 [suite.cases.guest-hackbench-pti-profile.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
 
 # (U7: `guest-mem`'s profile: stress-ng's vm, mmap and fork phases, 1 vCPU.)
 [suite.cases.guest-mem-profile]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "mem-profile", "--emu", "natemu", "--vcpus", "1",
-        "--bench", "mem", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--perf-log"]
+uses = ["natemu", "fexc", "perf-runtime", "bench-image"]
+params = { bench = "mem", vcpus = 1, perf_log = true }
 [suite.cases.guest-mem-profile.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
 
 [suite.cases.guest-scimark-profile]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "scimark-profile", "--emu", "natemu", "--vcpus", "1",
-        "--bench", "scimark", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--perf-log"]
+uses = ["natemu", "fexc", "perf-runtime", "bench-image"]
+params = { bench = "scimark", vcpus = 1, perf_log = true }
 [suite.cases.guest-scimark-profile.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
 
 [suite.cases.guest-scimark32-profile]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "scimark32-profile", "--emu", "natemu", "--vcpus", "1",
-        "--bench", "scimark32", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--perf-log"]
+uses = ["natemu", "fexc", "perf-runtime", "bench-image"]
+params = { bench = "scimark32", vcpus = 1, perf_log = true }
 [suite.cases.guest-scimark32-profile.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
 
 [suite.cases.guest-scimark32-sse2-profile]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "scimark32-sse2-profile", "--emu", "natemu",
-        "--vcpus", "1", "--bench", "scimark32-sse2", "--kernel", "{kernel}", "--initrd", "{bench_image}",
-        "--launch", "{launch}", "--natemu", "{natemu}", "--perf-log"]
+uses = ["natemu", "fexc", "perf-runtime", "bench-image"]
+params = { bench = "scimark32-sse2", vcpus = 1, perf_log = true }
 [suite.cases.guest-scimark32-sse2-profile.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
 
-# The cost of one resident trip to guest code (docs/dev/el0-sampler.md, chunk 3): the image's coldtrip program
-# (CPUID every K iterations against an inline control, a small and a large code footprint, 100 ms halted gaps between phases)
-# under the `perf` resident; tests/bench/coldtrip_report.py places each phase in the log's 5 ms bucket snapshots and gives
-# the guest bucket's ns per trip: the gate's fixed cost and the cold state's (OUT/coldtrip.report.json). A profile, not a
-# timing; its judge checks the program's sums, the trip counts against K and the resident's CPUID count.
-[suite.cases.guest-coldtrip-profile]
-argv = ["python3", "tests/bench/coldtrip_report.py", "run", "--out", "{out}", "--kernel", "{kernel}",
-        "--initrd", "{bench_image}", "--launch", "{launch}", "--natemu", "{natemu}"]
-[suite.cases.guest-coldtrip-profile.launch]
+[suite.cases.guest-zstd-qemu]
+uses = ["bench-image"]
+params = { bench = "zstd", emu = "qemu-multi" }
+
+# M2 checkpoint B: the QEMU side (TCG) of the 32-bit cases, and of the two 64-bit cases the November 14 QEMU round did
+# not have (cray-strict, scimark). QEMU runs x87 in software, so 32-bit c-ray is the small scene (320x240) only; cray-strict is the full 64-bit scene, as cray
+# was on November 14 (130 s a run). vCPUs as the natemu case of the same name. Each boot (both runs) is capped at 10 minutes (the owner's bound); a
+# capped boot is a result (bench.jsonl `capped`, `capped_in`, `at_least_s`), not a failure. Once per QEMU version.
+[suite.cases.guest-hackbench32-qemu]
+uses = ["bench-image"]
+params = { bench = "hackbench32", emu = "qemu-multi", vcpus = 1, cap = 600 }
+
+[suite.cases.guest-hackbench32-int80-qemu]
+uses = ["bench-image"]
+params = { bench = "hackbench32", emu = "qemu-multi", vcpus = 1, cap = 600, append = "vdso32=0" }
+
+[suite.cases.guest-sqlite32-qemu]
+uses = ["bench-image"]
+params = { bench = "sqlite32", emu = "qemu-multi", vcpus = 1, cap = 600 }
+
+[suite.cases.guest-startup32-qemu]
+uses = ["bench-image"]
+params = { bench = "startup32", emu = "qemu-multi", vcpus = 1, cap = 600 }
+
+[suite.cases.guest-cray32-strict-small-qemu]
+uses = ["bench-image"]
+params = { bench = "cray32-strict-small", emu = "qemu-multi", cap = 600 }
+
+[suite.cases.guest-cray32-sse2-small-qemu]
+uses = ["bench-image"]
+params = { bench = "cray32-sse2-small", emu = "qemu-multi", cap = 600 }
+
+[suite.cases.guest-cray32-small-qemu]
+uses = ["bench-image"]
+params = { bench = "cray32-small", emu = "qemu-multi", cap = 600 }
+
+[suite.cases.guest-scimark32-qemu]
+uses = ["bench-image"]
+params = { bench = "scimark32", emu = "qemu-multi", vcpus = 1, cap = 600 }
+
+[suite.cases.guest-scimark32-sse2-qemu]
+uses = ["bench-image"]
+params = { bench = "scimark32-sse2", emu = "qemu-multi", vcpus = 1, cap = 600 }
+
+[suite.cases.guest-cray-strict-qemu]
+uses = ["bench-image"]
+params = { bench = "cray-strict", emu = "qemu-multi", cap = 600 }
+
+[suite.cases.guest-scimark-qemu]
+uses = ["bench-image"]
+params = { bench = "scimark", emu = "qemu-multi", vcpus = 1, cap = 600 }
+
+[suite.cases.boot-natemu]
+driver = "bench_drivers:DebianBoot"
+uses = ["natemu", "fexc"]
+params = {}
+[suite.cases.boot-natemu.launch]
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
+
+[suite.cases.boot-qemu]
+driver = "bench_drivers:DebianBoot"
+uses = []
+params = { emu = "qemu-multi" }
+
+[suite.cases.micro-natemu]
+driver = "bench_drivers:Micro"
+uses = ["natemu", "fexc", "nasm"]
+params = { reps = 3 }
+
+[suite.cases.micro-qemu]
+driver = "bench_drivers:MicroQemu"
+uses = ["nasm"]
+params = { reps = 3, linux_user = false }
+
+# Matched syscall and pipe handoffs. A profile uses the same guest loop and a perf resident.
+[suite.cases.guest-switch]
+driver = "switch_report:Switch"
+control = "guest-switch-qemu"
+uses = ["natemu", "fexc", "bench-image"]
+params = {}
+[suite.cases.guest-switch.launch]
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
+
+[suite.cases.guest-switch-profile]
+driver = "switch_report:Switch"
+uses = ["natemu", "fexc", "perf-runtime", "bench-image"]
+params = { perf_log = true }
+[suite.cases.guest-switch-profile.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
+
+[suite.cases.guest-switch-pti]
+driver = "switch_report:Switch"
+uses = ["natemu", "fexc", "bench-image"]
+params = { pti = true }
+[suite.cases.guest-switch-pti.launch]
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
+
+[suite.cases.guest-switch-pti-profile]
+driver = "switch_report:Switch"
+uses = ["natemu", "fexc", "perf-runtime", "bench-image"]
+params = { pti = true, perf_log = true }
+[suite.cases.guest-switch-pti-profile.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
+
+[suite.cases.guest-switch-qemu]
+driver = "switch_report:Switch"
+uses = ["qemu-system", "bench-image"]
+params = { emu = "qemu-multi" }
+
+[suite.cases.guest-switch-reference]
+driver = "switch_report:Switch"
+seed_only = true
+needs = { cores = 1 }
+uses = ["bench-image"]
+params = { emu = "kvm" }
 
 # The bulk REP plan's kill-test (docs/restructure/bulk-rep-plan.md section 8): the image's repmicro programs (REP MOVSB, MOVSQ
 # and 32-bit MOVSD rows: hot, short, declined; each about 50 ms three times) under the ordinary resident, 1 vCPU; ns per copy
 # per row in OUT/repmicro.report.json (run 2's medians). Its judge checks every row's destination against a byte-by-byte
 # copy (pinned at build time) in both runs; `tests/bench/repmicro_report.py compare` gives the kill-test over runs.
 [suite.cases.guest-repmicro]
-argv = ["python3", "tests/bench/repmicro_report.py", "run", "--out", "{out}", "--kernel", "{kernel}",
-        "--initrd", "{bench_image}", "--launch", "{launch}", "--natemu", "{natemu}"]
+driver = "repmicro_report:Repmicro"
+uses = ["natemu", "fexc", "bench-image"]
+params = {}
 [suite.cases.guest-repmicro.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
-
-# Profiles, not timings: where the vCPUs were, sampled every 250 us (the EL0 sampler, docs/dev/el0-sampler.md
-# chunk 0): the resident built with its `perf` and `profile` features, natemu --profile OUT/NAME (NAME.samples, NAME.objects),
-# natemu.profile=1 on the kernel command line, the timing log. tests/bench/sample_report.py runs the boot, then writes
-# NAME.report.json and NAME.report.md: samples by kind and place per phase (boot, run1 and its phases, run2, ...), the top blocks,
-# and (chunk 1) block samples by word role and the top symbols: the kernel's from the booted bzImage's kallsyms, the user's by
-# finding each block's guest bytes in the image's binaries. Their buckets are perturbed by sampling: reported, never a decision (the unperturbed -profile cases above decide).
-[suite.cases.guest-build-sample]
-argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/build-sample",
-        "--markers", "{out}/build-sample.markers.tsv", "--perf", "{out}/build-sample.perf",
-        "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{bench_image}", "--", "python3",
-        "tools/bench/run.py", "--out", "{out}", "--name", "build-sample", "--emu", "natemu", "--vcpus", "1",
-        "--bench", "build", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--sample-us", "{sample_us}"]
-[suite.cases.guest-build-sample.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
-
-[suite.cases.guest-hackbench-sample]
-argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/hackbench-sample",
-        "--markers", "{out}/hackbench-sample.markers.tsv", "--perf", "{out}/hackbench-sample.perf",
-        "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{bench_image}", "--", "python3",
-        "tools/bench/run.py", "--out", "{out}", "--name", "hackbench-sample", "--emu", "natemu", "--vcpus", "1",
-        "--bench", "hackbench", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--sample-us", "{sample_us}"]
-[suite.cases.guest-hackbench-sample.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
-
-[suite.cases.guest-mem-sample]
-argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/mem-sample",
-        "--markers", "{out}/mem-sample.markers.tsv", "--perf", "{out}/mem-sample.perf",
-        "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{bench_image}", "--", "python3",
-        "tools/bench/run.py", "--out", "{out}", "--name", "mem-sample", "--emu", "natemu", "--vcpus", "1", "--bench", "mem",
-        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}", "--natemu", "{natemu}",
-        "--sample-us", "{sample_us}"]
-[suite.cases.guest-mem-sample.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
-
-[suite.cases.guest-luajit-sample]
-argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/luajit-sample",
-        "--markers", "{out}/luajit-sample.markers.tsv", "--perf", "{out}/luajit-sample.perf",
-        "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{bench_image}", "--", "python3",
-        "tools/bench/run.py", "--out", "{out}", "--name", "luajit-sample", "--emu", "natemu", "--vcpus", "1",
-        "--bench", "luajit", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--sample-us", "{sample_us}"]
-[suite.cases.guest-luajit-sample.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
-
-[suite.cases.guest-sqlite-sample]
-argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/sqlite-sample",
-        "--markers", "{out}/sqlite-sample.markers.tsv", "--perf", "{out}/sqlite-sample.perf",
-        "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{bench_image}", "--", "python3",
-        "tools/bench/run.py", "--out", "{out}", "--name", "sqlite-sample", "--emu", "natemu", "--vcpus", "1",
-        "--bench", "sqlite", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--sample-us", "{sample_us}"]
-[suite.cases.guest-sqlite-sample.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
-
-[suite.cases.guest-zstd-sample]
-argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/zstd-sample",
-        "--markers", "{out}/zstd-sample.markers.tsv", "--perf", "{out}/zstd-sample.perf",
-        "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{bench_image}", "--", "python3",
-        "tools/bench/run.py", "--out", "{out}", "--name", "zstd-sample", "--emu", "natemu", "--vcpus", "1",
-        "--bench", "zstd", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--sample-us", "{sample_us}"]
-[suite.cases.guest-zstd-sample.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
-
-[suite.cases.guest-startup32-sample]
-argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/startup32-sample",
-        "--markers", "{out}/startup32-sample.markers.tsv", "--perf", "{out}/startup32-sample.perf",
-        "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{bench_image}", "--", "python3",
-        "tools/bench/run.py", "--out", "{out}", "--name", "startup32-sample", "--emu", "natemu", "--vcpus", "1",
-        "--bench", "startup32", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--sample-us", "{sample_us}"]
-[suite.cases.guest-startup32-sample.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
-
-[suite.cases.guest-scimark32-sse2-sample]
-argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/scimark32-sse2-sample",
-        "--markers", "{out}/scimark32-sse2-sample.markers.tsv", "--perf", "{out}/scimark32-sse2-sample.perf",
-        "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{bench_image}", "--", "python3",
-        "tools/bench/run.py", "--out", "{out}", "--name", "scimark32-sse2-sample", "--emu", "natemu", "--vcpus", "1",
-        "--bench", "scimark32-sse2", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--sample-us", "{sample_us}"]
-[suite.cases.guest-scimark32-sse2-sample.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
-
-# 64-bit SciMark 2.0 at 1 vCPU under the sampler (docs/restructure/u7-scimark.md): where sparse's and montecarlo's time goes
-# on the unified store against main's fast and slow boots.
-[suite.cases.guest-scimark-sample]
-argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/scimark-sample",
-        "--markers", "{out}/scimark-sample.markers.tsv", "--perf", "{out}/scimark-sample.perf",
-        "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{bench_image}", "--", "python3",
-        "tools/bench/run.py", "--out", "{out}", "--name", "scimark-sample", "--emu", "natemu", "--vcpus", "1",
-        "--bench", "scimark", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--sample-us", "{sample_us}"]
-[suite.cases.guest-scimark-sample.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
-
-[suite.cases.guest-build-sample-4]
-argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/build-sample-4",
-        "--markers", "{out}/build-sample-4.markers.tsv", "--perf", "{out}/build-sample-4.perf",
-        "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{bench_image}", "--", "python3",
-        "tools/bench/run.py", "--out", "{out}", "--name", "build-sample-4", "--emu", "natemu", "--vcpus", "4",
-        "--bench", "build", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--sample-us", "{sample_us}"]
-[suite.cases.guest-build-sample-4.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
-
-# guest-locks at 4 vCPUs under the sampler (U6, docs/restructure/u6-locks.md): where the four lock threads are, by block word
-# and dispatcher target, to place samples inside and outside the mutex's critical section.
-[suite.cases.guest-locks-sample-4]
-argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/locks-sample-4",
-        "--markers", "{out}/locks-sample-4.markers.tsv", "--perf", "{out}/locks-sample-4.perf",
-        "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{bench_image}", "--", "python3",
-        "tools/bench/run.py", "--out", "{out}", "--name", "locks-sample-4", "--emu", "natemu", "--vcpus", "4",
-        "--bench", "locks", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--sample-us", "{sample_us}"]
-[suite.cases.guest-locks-sample-4.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
-
-# The compute cases of U7's small worse rows under the sampler (docs/restructure/u7-small.md): guard stubs on cross-page
-# calls in steady state, by block word. c-ray strict at 4 vCPUs and 7-Zip at 1 (scimark32-sse2 has its case above).
-[suite.cases.guest-cray-strict-sample-4]
-argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/cray-strict-sample-4",
-        "--markers", "{out}/cray-strict-sample-4.markers.tsv", "--perf", "{out}/cray-strict-sample-4.perf",
-        "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{bench_image}", "--", "python3",
-        "tools/bench/run.py", "--out", "{out}", "--name", "cray-strict-sample-4", "--emu", "natemu", "--vcpus", "4",
-        "--bench", "cray-strict", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--sample-us", "{sample_us}"]
-[suite.cases.guest-cray-strict-sample-4.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
-
-[suite.cases.guest-7zip-sample]
-argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/7zip-sample",
-        "--markers", "{out}/7zip-sample.markers.tsv", "--perf", "{out}/7zip-sample.perf",
-        "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{bench_image}", "--", "python3",
-        "tools/bench/run.py", "--out", "{out}", "--name", "7zip-sample", "--emu", "natemu", "--vcpus", "1",
-        "--bench", "7zip", "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--sample-us", "{sample_us}"]
-[suite.cases.guest-7zip-sample.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 # The sampler's validity case (the plan's chunk 0): the image's sampler_check program (bench=sampler-check: a one-block loop,
 # an indirect call, a page-crossing store, cache-missing loads, the control port's stop and start), sampled every 250 us,
@@ -531,12 +395,9 @@ engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off"
 # samples on the loop before the stop and after the start. A crossing store under sampling is also the case of the bell's
 # return through a probe (a probe PC mapped to its block before a wanted stop is armed again): the boot must not halt.
 [suite.cases.guest-sampler-check-sample]
-argv = ["python3", "tests/bench/sampler_check_judge.py", "--profile", "{out}/sampler-check-sample",
-        "--markers", "{out}/sampler-check-sample.markers.tsv", "--perf", "{out}/sampler-check-sample.perf",
-        "--require-place", "probe", "--", "python3", "tools/bench/run.py", "--out", "{out}",
-        "--name", "sampler-check-sample", "--emu", "natemu", "--vcpus", "1", "--bench", "sampler-check",
-        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--launch", "{launch}", "--natemu", "{natemu}",
-        "--sample-us", "{sample_us}"]
+driver = "sampler_check_judge:SamplerCheck"
+uses = ["natemu", "fexc", "profile-runtime", "bench-image"]
+params = {}
 [suite.cases.guest-sampler-check-sample.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
 
@@ -544,89 +405,172 @@ engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off"
 # 250 us with the same `perf,profile` resident and timing log, alternating, three rounds (tests/bench/run_sampler_cost.py).
 # Accepted when each wall time is within the rounds' spread plus 2% and the guest bucket's share within 2 points. About 15 minutes.
 [suite.cases.guest-sampler-cost]
+driver = "run_sampler_cost:SamplerCost"
 timeout = 3600
-argv = ["python3", "tests/bench/run_sampler_cost.py", "--out", "{out}", "--kernel", "{kernel}", "--initrd", "{bench_image}",
-        "--launch", "{launch}", "--natemu", "{natemu}", "--sample-us", "{sample_us}", "--rounds", "3",
-        "--configs", "build:1,hackbench:1,build:4"]
+uses = ["natemu", "fexc", "profile-runtime", "bench-image"]
+params = {}
 [suite.cases.guest-sampler-cost.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
 
 # The same with the sampling runs' objects file off (natemu --profile-objects=false): what writing NAME.objects on the
 # translation request path costs, against guest-sampler-cost.
 [suite.cases.guest-sampler-cost-no-objects]
+driver = "run_sampler_cost:SamplerCost"
 timeout = 3600
-argv = ["python3", "tests/bench/run_sampler_cost.py", "--out", "{out}", "--kernel", "{kernel}", "--initrd", "{bench_image}",
-        "--launch", "{launch}", "--natemu", "{natemu}", "--sample-us", "{sample_us}", "--rounds", "3",
-        "--configs", "build:1,hackbench:1,build:4", "--no-objects"]
+uses = ["natemu", "fexc", "profile-runtime", "bench-image"]
+params = { no_objects = true }
 [suite.cases.guest-sampler-cost-no-objects.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
 
-[suite.cases.guest-zstd-qemu]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "zstd", "--emu", "qemu-multi", "--vcpus", "{vcpus}", "--bench", "zstd",
-        "--kernel", "{kernel}", "--initrd", "{bench_image}"]
+# The cost of one resident trip to guest code (docs/dev/el0-sampler.md, chunk 3): the image's coldtrip program
+# (CPUID every K iterations against an inline control, a small and a large code footprint, 100 ms halted gaps between phases)
+# under the `perf` resident; tests/bench/coldtrip_report.py places each phase in the log's 5 ms bucket snapshots and gives
+# the guest bucket's ns per trip: the gate's fixed cost and the cold state's (OUT/coldtrip.report.json). A profile, not a
+# timing; its judge checks the program's sums, the trip counts against K and the resident's CPUID count.
+[suite.cases.guest-coldtrip-profile]
+driver = "profile_drivers:Coldtrip"
+uses = ["natemu", "fexc", "bench-image", "perf-runtime"]
+params = { bench = "coldtrip", vcpus = 1, perf_log = true, cap = 900 }
+[suite.cases.guest-coldtrip-profile.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
 
-# M2 checkpoint B: the QEMU side (TCG) of the 32-bit cases, and of the two 64-bit cases the November 14 QEMU round did
-# not have (cray-strict, scimark). QEMU runs x87 in software, so 32-bit c-ray is the small scene (320x240) only; cray-strict is the full 64-bit scene, as cray
-# was on November 14 (130 s a run). vCPUs as the natemu case of the same name. Each boot (both runs) is capped at 10 minutes (the owner's bound); a
-# capped boot is a result (bench.jsonl `capped`, `capped_in`, `at_least_s`), not a failure. Once per QEMU version.
-[suite.cases.guest-hackbench32-qemu]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "hackbench32", "--emu", "qemu-multi", "--vcpus", "1", "--bench", "hackbench32",
-        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--cap", "600"]
+# Profiles, not timings: where the vCPUs were, sampled every 250 us (the EL0 sampler, docs/dev/el0-sampler.md
+# chunk 0): the resident built with its `perf` and `profile` features, natemu --profile OUT/NAME (NAME.samples, NAME.objects),
+# natemu.profile=1 on the kernel command line, the timing log. tests/bench/sample_report.py runs the boot, then writes
+# NAME.report.json and NAME.report.md: samples by kind and place per phase (boot, run1 and its phases, run2, ...), the top blocks,
+# and (chunk 1) block samples by word role and the top symbols: the kernel's from the booted bzImage's kallsyms, the user's by
+# finding each block's guest bytes in the image's binaries. Their buckets are perturbed by sampling: reported, never a decision (the unperturbed -profile cases above decide).
+[suite.cases.guest-build-sample]
+driver = "profile_drivers:Sample"
+uses = ["natemu", "fexc", "bench-image", "profile-runtime", "kernel-symbols"]
+params = { bench = "build", vcpus = 1, sample_us = 250 }
+[suite.cases.guest-build-sample.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
 
-[suite.cases.guest-hackbench32-int80-qemu]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "hackbench32-int80", "--emu", "qemu-multi", "--vcpus", "1", "--bench", "hackbench32",
-        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--cap", "600", "--append", "vdso32=0"]
+[suite.cases.guest-hackbench-sample]
+driver = "profile_drivers:Sample"
+uses = ["natemu", "fexc", "bench-image", "profile-runtime", "kernel-symbols"]
+params = { bench = "hackbench", vcpus = 1, sample_us = 250 }
+[suite.cases.guest-hackbench-sample.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
 
-[suite.cases.guest-sqlite32-qemu]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "sqlite32", "--emu", "qemu-multi", "--vcpus", "1", "--bench", "sqlite32",
-        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--cap", "600"]
+[suite.cases.guest-mem-sample]
+driver = "profile_drivers:Sample"
+uses = ["natemu", "fexc", "bench-image", "profile-runtime", "kernel-symbols"]
+params = { bench = "mem", vcpus = 1, sample_us = 250 }
+[suite.cases.guest-mem-sample.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
 
-[suite.cases.guest-startup32-qemu]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "startup32", "--emu", "qemu-multi", "--vcpus", "1", "--bench", "startup32",
-        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--cap", "600"]
+[suite.cases.guest-luajit-sample]
+driver = "profile_drivers:Sample"
+uses = ["natemu", "fexc", "bench-image", "profile-runtime", "kernel-symbols"]
+params = { bench = "luajit", vcpus = 1, sample_us = 250 }
+[suite.cases.guest-luajit-sample.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
 
-[suite.cases.guest-cray32-strict-small-qemu]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "cray32-strict-small", "--emu", "qemu-multi", "--vcpus", "{vcpus}", "--bench", "cray32-strict-small",
-        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--cap", "600"]
+[suite.cases.guest-sqlite-sample]
+driver = "profile_drivers:Sample"
+uses = ["natemu", "fexc", "bench-image", "profile-runtime", "kernel-symbols"]
+params = { bench = "sqlite", vcpus = 1, sample_us = 250 }
+[suite.cases.guest-sqlite-sample.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
 
-[suite.cases.guest-cray32-sse2-small-qemu]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "cray32-sse2-small", "--emu", "qemu-multi", "--vcpus", "{vcpus}", "--bench", "cray32-sse2-small",
-        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--cap", "600"]
+[suite.cases.guest-zstd-sample]
+driver = "profile_drivers:Sample"
+uses = ["natemu", "fexc", "bench-image", "profile-runtime", "kernel-symbols"]
+params = { bench = "zstd", vcpus = 1, sample_us = 250 }
+[suite.cases.guest-zstd-sample.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
 
-[suite.cases.guest-cray32-small-qemu]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "cray32-small", "--emu", "qemu-multi", "--vcpus", "{vcpus}", "--bench", "cray32-small",
-        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--cap", "600"]
+[suite.cases.guest-startup32-sample]
+driver = "profile_drivers:Sample"
+uses = ["natemu", "fexc", "bench-image", "profile-runtime", "kernel-symbols"]
+params = { bench = "startup32", vcpus = 1, sample_us = 250 }
+[suite.cases.guest-startup32-sample.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
 
-[suite.cases.guest-scimark32-qemu]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "scimark32", "--emu", "qemu-multi", "--vcpus", "1", "--bench", "scimark32",
-        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--cap", "600"]
+[suite.cases.guest-scimark32-sse2-sample]
+driver = "profile_drivers:Sample"
+uses = ["natemu", "fexc", "bench-image", "profile-runtime", "kernel-symbols"]
+params = { bench = "scimark32-sse2", vcpus = 1, sample_us = 250 }
+[suite.cases.guest-scimark32-sse2-sample.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
 
-[suite.cases.guest-scimark32-sse2-qemu]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "scimark32-sse2", "--emu", "qemu-multi", "--vcpus", "1", "--bench", "scimark32-sse2",
-        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--cap", "600"]
+# 64-bit SciMark 2.0 at 1 vCPU under the sampler (docs/restructure/u7-scimark.md): where sparse's and montecarlo's time goes
+# on the unified store against main's fast and slow boots.
+[suite.cases.guest-scimark-sample]
+driver = "profile_drivers:Sample"
+uses = ["natemu", "fexc", "bench-image", "profile-runtime", "kernel-symbols"]
+params = { bench = "scimark", vcpus = 1, sample_us = 250 }
+[suite.cases.guest-scimark-sample.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
 
-[suite.cases.guest-cray-strict-qemu]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "cray-strict", "--emu", "qemu-multi", "--vcpus", "{vcpus}", "--bench", "cray-strict",
-        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--cap", "600"]
+[suite.cases.guest-build-sample-4]
+driver = "profile_drivers:Sample"
+uses = ["natemu", "fexc", "bench-image", "profile-runtime", "kernel-symbols"]
+params = { bench = "build", vcpus = 4, sample_us = 250 }
+[suite.cases.guest-build-sample-4.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
 
-[suite.cases.guest-scimark-qemu]
-argv = ["python3", "tools/bench/run.py", "--out", "{out}", "--name", "scimark", "--emu", "qemu-multi", "--vcpus", "1", "--bench", "scimark",
-        "--kernel", "{kernel}", "--initrd", "{bench_image}", "--cap", "600"]
+# guest-locks at 4 vCPUs under the sampler (U6, docs/restructure/u6-locks.md): where the four lock threads are, by block word
+# and dispatcher target, to place samples inside and outside the mutex's critical section.
+[suite.cases.guest-locks-sample-4]
+driver = "profile_drivers:Sample"
+uses = ["natemu", "fexc", "bench-image", "profile-runtime", "kernel-symbols"]
+params = { bench = "locks", vcpus = 4, sample_us = 250 }
+[suite.cases.guest-locks-sample-4.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
+
+# The compute cases of U7's small worse rows under the sampler (docs/restructure/u7-small.md): guard stubs on cross-page
+# calls in steady state, by block word. c-ray strict at 4 vCPUs and 7-Zip at 1 (scimark32-sse2 has its case above).
+[suite.cases.guest-cray-strict-sample-4]
+driver = "profile_drivers:Sample"
+uses = ["natemu", "fexc", "bench-image", "profile-runtime", "kernel-symbols"]
+params = { bench = "cray-strict", vcpus = 4, sample_us = 250 }
+[suite.cases.guest-cray-strict-sample-4.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
+
+[suite.cases.guest-7zip-sample]
+driver = "profile_drivers:Sample"
+uses = ["natemu", "fexc", "bench-image", "profile-runtime", "kernel-symbols"]
+params = { bench = "7zip", vcpus = 1, sample_us = 250 }
+[suite.cases.guest-7zip-sample.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
 
 # The same compatibility user loop and linear addresses via flat DS, a limited FS and GS (variants flat, fs, gs: dword MOV
 # loads and stores; each instruction's operand is checked inline), a flat-limit FS (fs-flat-limit: Linux's TLS shape, no
 # check in the code), and a mix of other forms (mixed-flat, mixed-fs, mixed-fs-flat-limit: inc, add m,r, cmp m,imm, a byte
 # load, a scalar SSE load). The guest TSC times each warmed loop within the VM, with its final words checked before
 # recording the results.
+# tools/bench/smp/smp.py's QEMU runs: each a driver of tests/bench/smp_driver.py.
+[[suite]]
+name = "bench-smp"
+driver = "smp_driver:Selftest"
+kind = "bench"
+tier = "bench"
+uses = ["nasm", "xcode"]
+timeout = 7200
+
+[suite.cases.smp-selftest]
+
+[suite.cases.smp-det]
+driver = "smp_driver:Det"
+params = { reps = 2, cpus = "2,4" }
+
+[suite.cases.smp-litmus]
+driver = "smp_driver:Litmus"
+params = { runs = 3, tests = "sb,mp" }
+
 [[suite]]
 name = "compat-tls"
+uses = ["nasm"]
 kind = "bench"
-harness = "bench"
+driver = "run_compat_tls:CompatTls"
 tier = "bench"
-params = { timeout = 120 }
+timeout = 120
 
 [suite.cases.compat-tls-natemu]
-argv = ["python3", "tests/bench/run_compat_tls.py", "--out", "{out}", "--natemu", "{host}", "{runtime}", "{fexc}"]
+uses = ["natemu", "fexc"]
 
 # The Debian cloud-image workload (tests/io/run_io5.py, docs/dev/benchmarks.md "Context-switch-heavy Debian workload") with its
 # build timed alone (--solo-build: configure and make -j4 again after the run, without the download and disk loops):
@@ -635,15 +579,15 @@ argv = ["python3", "tests/bench/run_compat_tls.py", "--out", "{out}", "--natemu"
 # its own, so that preparing the other benchmarks never builds the IO5 inputs.
 [[suite]]
 name = "io5"
+driver = "io5_driver:Io5"
 kind = "bench"
-harness = "bench"
 tier = "bench"
-params = { timeout = 7200 }
+timeout = 7200
 
 [suite.cases.io5-solo]
-argv = ["python3", "tests/io/run_io5.py", "run", "--backend", "natemu", "--inputs", "{io5_inputs}", "--out", "{out}/io5",
-        "--natemu", "{natemu}", "--launch", "{launch}", "--mitigations-off", "--solo-build", "--lock", "{out}/vm.lock"]
-launch = { machine = { ram = "8G", vcpus = 4, transport = { disk = "mmio", nic = "mmio", rng = "mmio" } }, engine = { fexc = "{fexc}", runtime = "{runtime}" }, serial = { stdin = true, output = "stdout" }, disk = [{ id = "disk0", path = "{out}/io5/disk.raw" }], nic = [{ id = "net0" }], rng = [{ id = "rng0" }] }
+uses = ["io5-inputs", "natemu", "fexc"]
+params = { mitigations_off = true, solo_build = true }
+launch = { machine = { ram = "8G", vcpus = 4, transport = { disk = "mmio", nic = "mmio", rng = "mmio" } }, engine = { fexc = "{fexc}", runtime = "{natemu_runtime}" }, serial = { stdin = true, output = "stdout" }, disk = [{ id = "disk0", path = "set-by-the-test" }], nic = [{ id = "net0" }], rng = [{ id = "rng0" }] }
 
 # The 32-bit toolchain build (M2 checkpoint B; run_io5.py --i386): in one boot, CPython's configure and make -j4 by the 64-bit
 # userland (steps configure, make; nothing else running) and by a Debian i386 userland debootstrapped into /i386 (steps
@@ -653,14 +597,14 @@ launch = { machine = { ram = "8G", vcpus = 4, transport = { disk = "mmio", nic =
 # its step times are real x86's. `remote`: it uses none of this Mac's cores, takes no exclusive window, and runs only when
 # seeding (TESTKIT_SEED_ANSWERS=1 NATEMU_X86_HOST=user@host), never in an ordinary bench round.
 [suite.cases.io5-solo32]
-argv = ["python3", "tests/io/run_io5.py", "run", "--backend", "natemu", "--inputs", "{io5_inputs}", "--out", "{out}/io5",
-        "--natemu", "{natemu}", "--launch", "{launch}", "--mitigations-off", "--i386", "--lock", "{out}/vm.lock"]
-launch = { machine = { ram = "8G", vcpus = 4, transport = { disk = "mmio", nic = "mmio", rng = "mmio" } }, engine = { fexc = "{fexc}", runtime = "{runtime}" }, serial = { stdin = true, output = "stdout" }, disk = [{ id = "disk0", path = "{out}/io5/disk.raw" }], nic = [{ id = "net0" }], rng = [{ id = "rng0" }] }
+uses = ["io5-inputs", "natemu", "fexc"]
+params = { mitigations_off = true, i386 = true }
+launch = { machine = { ram = "8G", vcpus = 4, transport = { disk = "mmio", nic = "mmio", rng = "mmio" } }, engine = { fexc = "{fexc}", runtime = "{natemu_runtime}" }, serial = { stdin = true, output = "stdout" }, disk = [{ id = "disk0", path = "set-by-the-test" }], nic = [{ id = "net0" }], rng = [{ id = "rng0" }] }
 
 [suite.cases.io5-solo32-profile]
-argv = ["python3", "tests/io/run_io5.py", "run", "--backend", "natemu", "--inputs", "{io5_inputs}", "--out", "{out}/io5",
-        "--natemu", "{natemu}", "--launch", "{launch}", "--mitigations-off", "--i386", "--perf-log", "--lock", "{out}/vm.lock"]
-launch = { machine = { ram = "8G", vcpus = 4, transport = { disk = "mmio", nic = "mmio", rng = "mmio" } }, engine = { fexc = "{fexc}", runtime = "{runtime_perf}" }, serial = { stdin = true, output = "stdout" }, disk = [{ id = "disk0", path = "{out}/io5/disk.raw" }], nic = [{ id = "net0" }], rng = [{ id = "rng0" }] }
+uses = ["io5-inputs", "natemu", "fexc", "perf-runtime"]
+params = { mitigations_off = true, i386 = true, perf_log = true }
+launch = { machine = { ram = "8G", vcpus = 4, transport = { disk = "mmio", nic = "mmio", rng = "mmio" } }, engine = { fexc = "{fexc}", runtime = "{runtime_perf}" }, serial = { stdin = true, output = "stdout" }, disk = [{ id = "disk0", path = "set-by-the-test" }], nic = [{ id = "net0" }], rng = [{ id = "rng0" }] }
 
 # A profile, not a timing: io5-solo32 sampled every 250 us (the EL0 sampler; the `perf,profile` resident, natemu.profile=1 on the
 # kernel command line, the timing log): OUT/io5/sample-PHASE.samples and .objects per launch, then
@@ -668,22 +612,20 @@ launch = { machine = { ram = "8G", vcpus = 4, transport = { disk = "mmio", nic =
 # and 10 s windows. Roles and kernel symbols as the guest cases' (io5 boots the same bzImage); user samples stay at block level:
 # its binaries are installed in the guest's disk during the run, which the inputs do not hold.
 [suite.cases.io5-solo32-sample]
-argv = ["python3", "tests/bench/sample_report.py", "--window", "10", "--kernel-symbols", "{kernel_symbols}", "--boots", "{io5_inputs}/vmlinuz",
-        "--profile", "{out}/io5/sample-use", "--markers", "{out}/io5/markers-use.tsv", "--perf", "{out}/io5/perf-use.log",
-        "--profile", "{out}/io5/sample-verify", "--markers", "{out}/io5/markers-verify.tsv", "--perf", "{out}/io5/perf-verify.log",
-        "--", "python3", "tests/io/run_io5.py", "run", "--backend", "natemu", "--inputs", "{io5_inputs}", "--out", "{out}/io5",
-        "--natemu", "{natemu}", "--launch", "{launch}", "--mitigations-off", "--i386", "--sample-us", "{sample_us}", "--lock", "{out}/vm.lock"]
-launch = { machine = { ram = "8G", vcpus = 4, transport = { disk = "mmio", nic = "mmio", rng = "mmio" } }, engine = { fexc = "{fexc}", runtime = "{runtime_profile}" }, serial = { stdin = true, output = "stdout" }, disk = [{ id = "disk0", path = "{out}/io5/disk.raw" }], nic = [{ id = "net0" }], rng = [{ id = "rng0" }] }
+uses = ["io5-inputs", "natemu", "fexc", "profile-runtime", "kernel-symbols"]
+params = { mitigations_off = true, i386 = true, sample = true }
+launch = { machine = { ram = "8G", vcpus = 4, transport = { disk = "mmio", nic = "mmio", rng = "mmio" } }, engine = { fexc = "{fexc}", runtime = "{runtime_profile}" }, serial = { stdin = true, output = "stdout" }, disk = [{ id = "disk0", path = "set-by-the-test" }], nic = [{ id = "net0" }], rng = [{ id = "rng0" }] }
 
 [suite.cases.io5-solo32-qemu]
 timeout = 3900
-argv = ["python3", "tests/io/run_io5.py", "run", "--backend", "qemu", "--inputs", "{io5_inputs}", "--out", "{out}/io5",
-        "--vcpus", "4", "--ram", "8", "--mitigations-off", "--i386", "--limit", "2700", "--lock", "{out}/vm.lock"]
+uses = ["io5-inputs"]
+params = { backend = "qemu", mitigations_off = true, i386 = true, limit = 2700 }
 
 [suite.cases.io5-solo32-reference]
-remote = true                   # nothing runs or is timed on this Mac: not an exclusive window
-argv = ["python3", "tests/io/run_io5.py", "run", "--backend", "kvm", "--inputs", "{io5_inputs}", "--out", "{out}/io5",
-        "--vcpus", "4", "--ram", "8", "--mitigations-off", "--i386", "--lock", "{out}/vm.lock"]
+seed_only = true                # records on the x86 machine (NATEMU_X86_HOST): only when seeding
+needs = { cores = 1 }           # nothing runs or is timed on this Mac: not an exclusive window
+uses = ["io5-inputs"]
+params = { backend = "kvm", mitigations_off = true, i386 = true }
 
 # A Paper (Minecraft server) start on 4 vCPUs and 2 GiB, a fixed 1 GiB Java heap (tests/bench/run_paper.py), air-gapped: the IO5 cloud image, the pinned
 # JDK packages, Paper jar and Mojang jar (input paper-inputs); a setup boot (packages, world), then 3 boots of two timed starts
@@ -692,33 +634,28 @@ argv = ["python3", "tests/io/run_io5.py", "run", "--backend", "kvm", "--inputs",
 [[suite]]
 name = "paper"
 kind = "bench"
-harness = "bench"
+driver = "run_paper:Paper"
 tier = "bench"
-params = { timeout = 7200 }
+timeout = 7200
+uses = ["natemu", "fexc", "io5-inputs", "paper-inputs"]
 
 [suite.cases.guest-paper]
-argv = ["python3", "tests/bench/run_paper.py", "run", "--inputs", "{io5_inputs}", "--paper-inputs", "{paper_inputs}",
-        "--out", "{out}", "--launch", "{launch}", "--natemu", "{natemu}", "--vcpus", "4", "--ram", "2", "--starts", "2",
-        "--boots", "3"]
 [suite.cases.guest-paper.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off", speculation_barriers = true }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off", speculation_barriers = true }
 machine = { transport = { disk = "mmio", nic = "mmio", rng = "mmio", console = "mmio" } }
 serial = { stdin = true }
-disk = [{ id = "root", path = "{out}/disk.raw" }]
+disk = [{ id = "root", path = "disk.raw" }]
 nic = [{ id = "net0" }]
 rng = [{ id = "rng0" }]
 
 # The same start on a host without FEAT_AFP (an M1 or M2), shown on any Mac: fexc is told the host lacks AFP
 # (the launch's debug.translation.hide_features = ["afp"], tests/features.toml's way of hiding it), so the code and the resident take the no-AFP paths.
 [suite.cases.guest-paper-noafp]
-argv = ["python3", "tests/bench/run_paper.py", "run", "--inputs", "{io5_inputs}", "--paper-inputs", "{paper_inputs}",
-        "--out", "{out}", "--launch", "{launch}", "--natemu", "{natemu}", "--vcpus", "4", "--ram", "2", "--starts", "2",
-        "--boots", "3"]
 [suite.cases.guest-paper-noafp.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off", speculation_barriers = true }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off", speculation_barriers = true }
 machine = { transport = { disk = "mmio", nic = "mmio", rng = "mmio", console = "mmio" } }
 serial = { stdin = true }
-disk = [{ id = "root", path = "{out}/disk.raw" }]
+disk = [{ id = "root", path = "disk.raw" }]
 nic = [{ id = "net0" }]
 rng = [{ id = "rng0" }]
 debug = { translation = { hide_features = ["afp"] } }
@@ -727,14 +664,13 @@ debug = { translation = { hide_features = ["afp"] } }
 # log of each boot (OUT/perf-PHASE.log: host time by part and exit kind, the resident's buckets, the translation requests and
 # their parts, the fexc server's CPU time).
 [suite.cases.guest-paper-noafp-profile]
-argv = ["python3", "tests/bench/run_paper.py", "run", "--inputs", "{io5_inputs}", "--paper-inputs", "{paper_inputs}",
-        "--out", "{out}", "--launch", "{launch}", "--natemu", "{natemu}", "--vcpus", "4", "--ram", "2", "--starts", "2",
-        "--boots", "1", "--perf-log"]
+uses = ["perf-runtime"]
+params = { boots = 1, perf_log = true }
 [suite.cases.guest-paper-noafp-profile.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off", speculation_barriers = true }
 machine = { transport = { disk = "mmio", nic = "mmio", rng = "mmio", console = "mmio" } }
 serial = { stdin = true }
-disk = [{ id = "root", path = "{out}/disk.raw" }]
+disk = [{ id = "root", path = "disk.raw" }]
 nic = [{ id = "net0" }]
 rng = [{ id = "rng0" }]
 debug = { translation = { hide_features = ["afp"] } }
@@ -742,41 +678,48 @@ debug = { translation = { hide_features = ["afp"] } }
 # Four same-CPL far transfers per 64→32→64 user iteration. Both engines run identical program bytes.
 [[suite]]
 name = "mixed-far"
+driver = "smp_driver:MixedCost"
+uses = ["nasm"]
 kind = "bench"
-harness = "bench"
 tier = "bench"
-params = { timeout = 1500 }
+timeout = 1500
 
 [suite.cases.mixed-far-natemu]
-argv = ["python3", "tools/bench/smp/smp.py", "mixed-cost", "--out", "{out}", "--natemu", "{host}", "{runtime}", "{fexc}"]
+uses = ["natemu", "fexc"]
 
 # (A profile, not a timing: the `perf` resident, whose counters and time per system-instruction kind go to OUT/stats-N.json.)
 [suite.cases.mixed-far-natemu-profile]
-argv = ["python3", "tools/bench/smp/smp.py", "mixed-cost", "--out", "{out}", "--natemu", "{host}", "{runtime_perf}", "{fexc}"]
+uses = ["natemu", "fexc", "perf-runtime"]
+params = { build = "perf-runtime" }
 
 [suite.cases.mixed-far-qemu]
-argv = ["python3", "tools/bench/smp/smp.py", "mixed-cost", "--out", "{out}"]
-env = { NATEMU_QEMU_SYSTEM = "{qemu_system}" }
+uses = ["qemu-system"]
+params = { emu = "qemu" }
 
 # Bochs display plan Task 4: kms_pattern (tests/devices/kms_pattern.c) copies 1 GiB of full 1024 x 768 frames into the
 # mapped framebuffer and the same into guest RAM (the in-guest reference: the ratio shows the framebuffer runs at RAM
 # speed), then natemu's runner takes 100 PNG snapshots through the control socket (mean time each). The control group:
-# QEMU's bochs-display (TCG) on the same Mac, the same guest and program. tests/devices/run_display.py bench.
+# QEMU's bochs-display (TCG) on the same Mac, the same guest and program. tests/devices/run_display.py bench_natemu, bench_qemu.
 [[suite]]
 name = "display"
+driver = "display_fill:DisplayFill"
+uses = ["display-inputs"]
 kind = "bench"
-harness = "bench"
 tier = "bench"
-params = { timeout = 1800 }
+timeout = 1800
+
+[suite.launch]                  # bench_qemu gives QEMU the same RAM and vCPU
+machine = { ram = "2G", vcpus = 1 }
+engine = { compile_cache = "off" }
+display = { device = "bochs" }
 
 [suite.cases.display-fill]
-argv = ["python3", "tests/devices/run_display.py", "bench", "--emu", "natemu", "--inputs", "{display_inputs}", "--out", "{out}",
-        "--natemu", "{natemu}", "--launch", "{launch}"]
-launch = { machine = { ram = "2G" }, boot = { kernel = { image = "{display_inputs}/linux", initrd = "{display_inputs}/display.cpio" } }, engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }, display = { device = "bochs" } }
+uses = ["natemu", "fexc"]
+params = { emu = "natemu" }
 
 [suite.cases.display-fill-qemu]
-argv = ["python3", "tests/devices/run_display.py", "bench", "--emu", "qemu", "--inputs", "{display_inputs}", "--out", "{out}",
-        "--qemu", "{qemu_system}"]
+uses = ["qemu-system"]
+params = { emu = "qemu" }
 
 # OpenGL on the CPU (docs/dev/benchmarks.md; tests/bench/run_glmark2.py): glmark2 2023.01 off-screen under Xvfb on Mesa's
 # llvmpipe, ten 5-second scenes, 4 vCPUs, 4 GiB, 5 boots (the median per scene), the first boot also checking glmark2's
@@ -789,39 +732,40 @@ argv = ["python3", "tests/devices/run_display.py", "bench", "--emu", "qemu", "--
 [[suite]]
 name = "glmark2"
 kind = "bench"
-harness = "bench"
+driver = "run_glmark2:Glmark2"
 tier = "bench"
-params = { timeout = 1500 }
+timeout = 1500
+uses = ["debian-kernel", "glmark2-inputs"]
 
 [suite.cases.glmark2-natemu]
-argv = ["python3", "tests/bench/run_glmark2.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{glmark2_inputs}", "--out", "{out}", "--launch", "{launch}", "--natemu", "{natemu}"]
+uses = ["natemu", "fexc"]
+params = { emu = "natemu" }
 [suite.cases.glmark2-natemu.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.glmark2-natemu-sse41]
-argv = ["python3", "tests/bench/run_glmark2.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{glmark2_inputs}", "--out", "{out}", "--launch", "{launch}", "--natemu", "{natemu}", "--caps", "sse4.1"]
+uses = ["natemu", "fexc"]
+params = { emu = "natemu", caps = "sse4.1" }
 [suite.cases.glmark2-natemu-sse41.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.glmark2-qemu]
-argv = ["python3", "tests/bench/run_glmark2.py", "run", "--emu", "qemu", "--kernel", "{kernel}", "--inputs", "{glmark2_inputs}",
-        "--out", "{out}", "--qemu", "{qemu_system}"]
+uses = ["qemu-system"]
+params = { emu = "qemu" }
 
 [suite.cases.glmark2-qemu-sse41]
-argv = ["python3", "tests/bench/run_glmark2.py", "run", "--emu", "qemu", "--kernel", "{kernel}", "--inputs", "{glmark2_inputs}",
-        "--out", "{out}", "--qemu", "{qemu_system}", "--caps", "sse4.1"]
+uses = ["qemu-system"]
+params = { emu = "qemu", caps = "sse4.1" }
 
 [suite.cases.glmark2-kvm]
-remote = true                   # nothing runs or is timed on this Mac: not an exclusive window
-argv = ["python3", "tests/bench/run_glmark2.py", "run", "--emu", "kvm", "--kernel", "{kernel}", "--inputs", "{glmark2_inputs}",
-        "--out", "{out}"]
+seed_only = true                # runs on the x86 machine, only when seeding
+needs = { cores = 1 }
+params = { emu = "kvm" }
 
 [suite.cases.glmark2-kvm-sse41]
-remote = true
-argv = ["python3", "tests/bench/run_glmark2.py", "run", "--emu", "kvm", "--kernel", "{kernel}", "--inputs", "{glmark2_inputs}",
-        "--out", "{out}", "--caps", "sse4.1"]
+seed_only = true                # runs on the x86 machine, only when seeding
+needs = { cores = 1 }
+params = { emu = "kvm", caps = "sse4.1" }
 
 # Web browsing (docs/dev/benchmarks.md; tests/bench/run_speedometer.py): WebKit's Speedometer 3.1 (release/3.1) in headless
 # Firefox ESR 140, served from inside the guest, 4 vCPUs, 4 GiB, 3 boots of 5 iterations (the median of the boots'
@@ -833,70 +777,67 @@ argv = ["python3", "tests/bench/run_glmark2.py", "run", "--emu", "kvm", "--kerne
 [[suite]]
 name = "speedometer"
 kind = "bench"
-harness = "bench"
+driver = "run_speedometer:Speedometer"
 tier = "bench"
-params = { timeout = 1800 }
+timeout = 1800
+uses = ["debian-kernel", "speedometer-inputs"]
 
 [suite.cases.speedometer-natemu]
-argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{speedometer_inputs}", "--out", "{out}", "--name", "speedometer-natemu", "--launch", "{launch}",
-        "--natemu", "{natemu}"]
+uses = ["natemu", "fexc"]
+params = { emu = "natemu" }
 [suite.cases.speedometer-natemu.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 # speedometer-natemu-pti: speedometer-natemu with the kernel's default mitigations and `pti=on` (page-table isolation
-# forced on: result.json's vulnerabilities say "Mitigation: PTI" for meltdown), one boot capped at 1500 s.
+# forced on: the boot log says "Kernel/User page tables isolation: enabled"), one boot capped at 1500 s.
 [suite.cases.speedometer-natemu-pti]
-argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{speedometer_inputs}", "--out", "{out}", "--name", "speedometer-natemu-pti", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--mitigations", "on", "--append", "pti=on", "--boots", "1", "--cap", "1500"]
+uses = ["natemu", "fexc"]
+params = { emu = "natemu", mitigations = "on", append = "pti=on", boots = 1, cap = 1500 }
 [suite.cases.speedometer-natemu-pti.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.speedometer-qemu]
-argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "qemu", "--kernel", "{kernel}", "--inputs", "{speedometer_inputs}",
-        "--out", "{out}", "--name", "speedometer-qemu", "--qemu", "{qemu_system}"]
+uses = ["qemu-system"]
+params = { emu = "qemu" }
 
 # speedometer-natemu-warm: as a desktop runs Firefox, its translated code kept on disk from earlier sessions: natemu's
 # persistent compile cache in the case's folder, filled by one untimed boot of the same iterations, then the 3 timed
 # boots reuse it (run_speedometer.py --compile-cache warm).
 [suite.cases.speedometer-natemu-warm]
-argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{speedometer_inputs}", "--out", "{out}", "--name", "speedometer-natemu-warm", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--compile-cache", "warm"]
+uses = ["natemu", "fexc"]
+params = { emu = "natemu", compile_cache = "warm" }
 [suite.cases.speedometer-natemu-warm.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}" }
 
 [suite.cases.speedometer-kvm]
-remote = true                   # nothing runs or is timed on this Mac: not an exclusive window
-argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "kvm", "--kernel", "{kernel}", "--inputs", "{speedometer_inputs}",
-        "--out", "{out}", "--name", "speedometer-kvm"]
+seed_only = true                # runs on the x86 machine, only when seeding
+needs = { cores = 1 }
+params = { emu = "kvm" }
 
 # Web Tooling Benchmark v0.5.3 (docs/dev/benchmarks.md, "Web browsing"; tests/bench/run_web_tooling.py): 18 JavaScript
 # developer tools on Debian 13's Node.js 20, 4 vCPUs, 4 GiB, ordinary resident (no perf logging), translation cache off.
 [[suite]]
 name = "web-tooling"
 kind = "bench"
-harness = "bench"
+driver = "run_web_tooling:WebTooling"
 tier = "bench"
-params = { timeout = 3600 }
+timeout = 3600
+uses = ["debian-kernel", "web-tooling-inputs"]
 
 [suite.cases.web-tooling-natemu]
-argv = ["python3", "tests/bench/run_web_tooling.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{web_tooling_inputs}", "--out", "{out}", "--name", "web-tooling-natemu", "--launch", "{launch}",
-        "--natemu", "{natemu}"]
+uses = ["natemu", "fexc"]
+params = { emu = "natemu" }
 [suite.cases.web-tooling-natemu.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 
 [suite.cases.web-tooling-qemu]
-argv = ["python3", "tests/bench/run_web_tooling.py", "run", "--emu", "qemu", "--kernel", "{kernel}",
-        "--inputs", "{web_tooling_inputs}", "--out", "{out}", "--name", "web-tooling-qemu", "--qemu", "{qemu_system}",
-        "--cap", "3000"]
+uses = ["qemu-system"]
+params = { emu = "qemu", cap = 3000 }
 
 # The debug tier (docs/dev/testing.md, "The debug tier"): profiles whose output is where natemu's time goes, not a score for
 # the benchmarks page; run only with `--tier debug`. natemu with the `perf` resident ({runtime_perf}) and its timing log
 # (--perf-log), 4 vCPUs, 4 GiB, translation cache off, one boot; the runner sums the log's vcpu lines
-# (tests/bench/guest_userland.py: buckets as shares of cpu_ns, host.translate, shadow resets, evictions, page faults,
+# (tests/lib/perf_log.py: buckets as shares of cpu_ns, host.translate, shadow resets, evictions, page faults,
 # CR3 loads, INVLPGs) into OUT/result.json and OUT/report.md.
 # web-tooling-profile: the V8 team's Web Tooling Benchmark v0.5.3 (18 JavaScript tools on Node.js 20; input
 # web-tooling-inputs, tools/bench/web-tooling), all 18 tools (the bundle ignores --only), about 7.5 minutes; its known
@@ -913,14 +854,14 @@ argv = ["python3", "tests/bench/run_web_tooling.py", "run", "--emu", "qemu", "--
 [[suite]]
 name = "debug"
 kind = "bench"
-harness = "bench"
+driver = "run_web_tooling:WebTooling"
 tier = "debug"
-params = { timeout = 2400 }
+timeout = 2400
+uses = ["debian-kernel"]
 
 [suite.cases.web-tooling-profile]
-argv = ["python3", "tests/bench/run_web_tooling.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{web_tooling_inputs}", "--out", "{out}", "--name", "web-tooling-profile", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--perf-log"]
+uses = ["web-tooling-inputs", "natemu", "fexc", "perf-runtime"]
+params = { emu = "natemu", perf_log = true }
 [suite.cases.web-tooling-profile.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
 
@@ -929,16 +870,15 @@ engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
 # speculation barriers, as speedometer-desktop-profile); each run's tools, wall time, buckets and counters split at the
 # stamped RUN-BEGIN lines. The boot is capped at 2000 s: a second run that crawls still reports the tools it finished.
 [suite.cases.web-tooling-rerun]
-argv = ["python3", "tests/bench/run_web_tooling.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{web_tooling_inputs}", "--out", "{out}", "--name", "web-tooling-rerun", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--runs", "2", "--cap", "2000", "--mitigations", "on"]
+uses = ["web-tooling-inputs", "natemu", "fexc", "perf-runtime"]
+params = { emu = "natemu", runs = 2, cap = 2000, mitigations = "on" }
 [suite.cases.web-tooling-rerun.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off", speculation_barriers = true }
 
 [suite.cases.speedometer-profile]
-argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{speedometer_inputs}", "--out", "{out}", "--name", "speedometer-profile", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--perf-log", "--boots", "1"]
+driver = "run_speedometer:Speedometer"
+uses = ["speedometer-inputs", "natemu", "fexc", "perf-runtime"]
+params = { emu = "natemu", perf_log = true, boots = 1 }
 [suite.cases.speedometer-profile.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
 
@@ -946,33 +886,33 @@ engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
 # per CR3 load, the shadow misses and revalidations that re-created what the address space held before the load, in the
 # timing log's k1.pcid_study counters. A measurement build: its buckets are perturbed and decide nothing.
 [suite.cases.speedometer-pcid-study]
-argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{speedometer_inputs}", "--out", "{out}", "--name", "speedometer-pcid-study", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--perf-log", "--boots", "1"]
+driver = "run_speedometer:Speedometer"
+uses = ["speedometer-inputs", "natemu", "fexc", "pcid-runtime"]
+params = { emu = "natemu", perf_log = true, boots = 1 }
 [suite.cases.speedometer-pcid-study.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_pcid}", compile_cache = "off" }
 
 # speedometer-profile-fa-off: speedometer-profile with fault-around off (from exp-shadow-cost): beside it, the share of
 # fault-around's neighbours that are used, (retries off - retries on) / neighbours (docs/work/shadow-fault-cost.md 3).
 [suite.cases.speedometer-profile-fa-off]
-argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{speedometer_inputs}", "--out", "{out}", "--name", "speedometer-profile-fa-off", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--perf-log", "--boots", "1"]
+driver = "run_speedometer:Speedometer"
+uses = ["speedometer-inputs", "natemu", "fexc", "perf-runtime"]
+params = { emu = "natemu", perf_log = true, boots = 1 }
 [suite.cases.speedometer-profile-fa-off.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off" }
 debug = { memory = { fault_around = "off" } }
 
 [suite.cases.speedometer-profile-warm]
-argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{speedometer_inputs}", "--out", "{out}", "--name", "speedometer-profile-warm", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--perf-log", "--boots", "1", "--compile-cache", "warm"]
+driver = "run_speedometer:Speedometer"
+uses = ["speedometer-inputs", "natemu", "fexc", "perf-runtime"]
+params = { emu = "natemu", perf_log = true, boots = 1, compile_cache = "warm" }
 [suite.cases.speedometer-profile-warm.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_perf}" }
 
 [suite.cases.speedometer-desktop-profile]
-argv = ["python3", "tests/bench/run_speedometer.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{speedometer_inputs}", "--out", "{out}", "--name", "speedometer-desktop-profile",
-        "--launch", "{launch}", "--natemu", "{natemu}", "--perf-log", "--boots", "1", "--mitigations", "on"]
+driver = "run_speedometer:Speedometer"
+uses = ["speedometer-inputs", "natemu", "fexc", "perf-runtime"]
+params = { emu = "natemu", perf_log = true, boots = 1, mitigations = "on" }
 [suite.cases.speedometer-desktop-profile.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off", speculation_barriers = true }
 
@@ -982,22 +922,15 @@ engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off", s
 # slots, the top symbols: the kernel's from {kernel_symbols}, the user's from the userland's ELF files, which the runner
 # writes as OUT/userland.cpio). One boot each; the phases boot, run1 (the benchmark) and after from the console.
 [suite.cases.web-tooling-sample]
-argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/web-tooling-sample",
-        "--markers", "{out}/web-tooling-sample.markers.tsv", "--perf", "{out}/web-tooling-sample.perf",
-        "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{out}/userland.cpio", "--", "python3",
-        "tests/bench/run_web_tooling.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{web_tooling_inputs}", "--out", "{out}", "--name", "web-tooling-sample", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--sample-us", "{sample_us}"]
+uses = ["web-tooling-inputs", "natemu", "fexc", "profile-runtime", "kernel-symbols"]
+params = { emu = "natemu", sample_us = 250 }
 [suite.cases.web-tooling-sample.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
 
 [suite.cases.speedometer-sample]
-argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/speedometer-sample",
-        "--markers", "{out}/speedometer-sample.markers.tsv", "--perf", "{out}/boot-1.perf",
-        "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{out}/userland.cpio", "--", "python3",
-        "tests/bench/run_speedometer.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{speedometer_inputs}", "--out", "{out}", "--name", "speedometer-sample", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--boots", "1", "--sample-us", "{sample_us}"]
+driver = "run_speedometer:Speedometer"
+uses = ["speedometer-inputs", "natemu", "fexc", "profile-runtime", "kernel-symbols"]
+params = { emu = "natemu", sample_us = 250, boots = 1 }
 [suite.cases.speedometer-sample.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
 
@@ -1018,175 +951,71 @@ engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off"
 # seeding runs only), real x86's times.
 [[suite]]
 name = "desktop"
+driver = "kde_desktop:Desktop"
 kind = "bench"
-harness = "bench"
 tier = "debug"
-params = { timeout = 7200 }
+timeout = 7200
+uses = ["natemu", "fexc", "debian-kernel", "desktop-inputs"]
+[suite.launch]
+engine = { compile_cache = "off", speculation_barriers = true }
+machine = { ps2 = true, transport = { disk = "pci", nic = "pci", rng = "pci", console = "pci" } }
+disk = [{ id = "root" }]                        # its path is each boot's own clone
+rng = [{ id = "rng0" }]
 
 [suite.cases.desktop-kde-sample]
-argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/desktop-kde-sample",
-        "--markers", "{out}/desktop-kde-sample.markers.tsv", "--perf", "{out}/boot-1.perf",
-        "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{out}/userland.cpio", "--", "python3",
-        "tests/bench/run_desktop.py", "run", "--emu", "natemu", "--kernel", "{kernel}", "--inputs", "{desktop_inputs}",
-        "--out", "{out}", "--name", "desktop-kde-sample", "--launch", "{launch}", "--natemu", "{natemu}",
-        "--phases", "idle,ui,apps", "--sample-us", "{sample_us}", "--guest-perf"]
-[suite.cases.desktop-kde-sample.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off", speculation_barriers = true }
-machine = { ps2 = true, transport = { disk = "pci", nic = "pci", rng = "pci", console = "pci" } }
-disk = [{ id = "root", path = "{out}/root.disk" }]
-rng = [{ id = "rng0" }]
-
+uses = ["profile-runtime", "kernel-symbols"]
+params = { phases = ["idle", "ui", "apps"], sample_us = 250, guest_perf = true }
 [suite.cases.desktop-kde]
-argv = ["python3", "tests/bench/run_desktop.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{desktop_inputs}", "--out", "{out}", "--name", "desktop-kde", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--phases", "idle,ui,apps"]
-[suite.cases.desktop-kde.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off", speculation_barriers = true }
-machine = { ps2 = true, transport = { disk = "pci", nic = "pci", rng = "pci", console = "pci" } }
-disk = [{ id = "root", path = "{out}/root.disk" }]
-rng = [{ id = "rng0" }]
-
+params = { phases = ["idle", "ui", "apps"] }
 [suite.cases.desktop-kde-profile]
-argv = ["python3", "tests/bench/run_desktop.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{desktop_inputs}", "--out", "{out}", "--name", "desktop-kde-profile", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--phases", "idle,ui,apps", "--perf-log"]
-[suite.cases.desktop-kde-profile.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off", speculation_barriers = true }
-machine = { ps2 = true, transport = { disk = "pci", nic = "pci", rng = "pci", console = "pci" } }
-disk = [{ id = "root", path = "{out}/root.disk" }]
-rng = [{ id = "rng0" }]
-
+uses = ["perf-runtime"]
+params = { phases = ["idle", "ui", "apps"], perf_log = true }
 [suite.cases.desktop-kde-profile-warm]
-argv = ["python3", "tests/bench/run_desktop.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{desktop_inputs}", "--out", "{out}", "--name", "desktop-kde-profile-warm", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--phases", "idle,ui,apps", "--perf-log", "--compile-cache", "warm"]
-[suite.cases.desktop-kde-profile-warm.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_perf}", speculation_barriers = true }
-machine = { ps2 = true, transport = { disk = "pci", nic = "pci", rng = "pci", console = "pci" } }
-disk = [{ id = "root", path = "{out}/root.disk" }]
-rng = [{ id = "rng0" }]
-
+uses = ["perf-runtime"]
+params = { phases = ["idle", "ui", "apps"], perf_log = true, compile_cache = "warm" }
 [suite.cases.desktop-kde-profile-warm-8g]
-argv = ["python3", "tests/bench/run_desktop.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{desktop_inputs}", "--out", "{out}", "--name", "desktop-kde-profile-warm-8g", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--phases", "idle,ui,apps", "--perf-log", "--compile-cache", "warm",
-        "--compile-cache-mb", "8192"]
-[suite.cases.desktop-kde-profile-warm-8g.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_perf}", speculation_barriers = true }
-machine = { ps2 = true, transport = { disk = "pci", nic = "pci", rng = "pci", console = "pci" } }
-disk = [{ id = "root", path = "{out}/root.disk" }]
-rng = [{ id = "rng0" }]
-
+uses = ["perf-runtime"]
+params = { phases = ["idle", "ui", "apps"], perf_log = true, compile_cache = "warm", compile_cache_mb = 8192 }
 [suite.cases.desktop-kde-click-profile]
-argv = ["python3", "tests/bench/run_desktop.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{desktop_inputs}", "--out", "{out}", "--name", "desktop-kde-click-profile", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--phases", "idle,click", "--perf-log"]
-[suite.cases.desktop-kde-click-profile.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off", speculation_barriers = true }
-machine = { ps2 = true, transport = { disk = "pci", nic = "pci", rng = "pci", console = "pci" } }
-disk = [{ id = "root", path = "{out}/root.disk" }]
-rng = [{ id = "rng0" }]
-
+uses = ["perf-runtime"]
+params = { phases = ["idle", "click"], perf_log = true }
+why_long = "a whole desktop session, then four app starts by keyboard"
 [suite.cases.desktop-kde-click-sample]
-argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/desktop-kde-click-sample",
-        "--markers", "{out}/desktop-kde-click-sample.markers.tsv", "--perf", "{out}/boot-1.perf",
-        "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{out}/userland.cpio", "--", "python3",
-        "tests/bench/run_desktop.py", "run", "--emu", "natemu", "--kernel", "{kernel}", "--inputs", "{desktop_inputs}",
-        "--out", "{out}", "--name", "desktop-kde-click-sample", "--launch", "{launch}", "--natemu", "{natemu}",
-        "--phases", "idle,click", "--sample-us", "{sample_us}", "--guest-perf"]
-[suite.cases.desktop-kde-click-sample.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off", speculation_barriers = true }
-machine = { ps2 = true, transport = { disk = "pci", nic = "pci", rng = "pci", console = "pci" } }
-disk = [{ id = "root", path = "{out}/root.disk" }]
-rng = [{ id = "rng0" }]
-
+uses = ["profile-runtime", "kernel-symbols"]
+params = { phases = ["idle", "click"], sample_us = 250, guest_perf = true }
+why_long = "as desktop-kde-click-profile, and the sampler's report"
 # desktop-kde-profile-norandmaps: an experiment beside desktop-kde-profile, the guest kernel's `norandmaps` (every process
 # maps its libraries at the same addresses): how much of a second app start is its blocks placed again at new addresses.
 [suite.cases.desktop-kde-profile-norandmaps]
-argv = ["python3", "tests/bench/run_desktop.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{desktop_inputs}", "--out", "{out}", "--name", "desktop-kde-profile-norandmaps", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--phases", "idle,ui,apps", "--perf-log", "--norandmaps"]
-[suite.cases.desktop-kde-profile-norandmaps.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off", speculation_barriers = true }
-machine = { ps2 = true, transport = { disk = "pci", nic = "pci", rng = "pci", console = "pci" } }
-disk = [{ id = "root", path = "{out}/root.disk" }]
-rng = [{ id = "rng0" }]
-
+uses = ["perf-runtime"]
+params = { phases = ["idle", "ui", "apps"], perf_log = true, norandmaps = true }
 [suite.cases.desktop-kde-browser-sample]
-argv = ["python3", "tests/bench/sample_report.py", "--profile", "{out}/desktop-kde-browser-sample",
-        "--markers", "{out}/desktop-kde-browser-sample.markers.tsv", "--perf", "{out}/boot-1.perf",
-        "--kernel-symbols", "{kernel_symbols}", "--boots", "{kernel}", "--image", "{out}/userland.cpio", "--", "python3",
-        "tests/bench/run_desktop.py", "run", "--emu", "natemu", "--kernel", "{kernel}", "--inputs", "{desktop_inputs}",
-        "--out", "{out}", "--name", "desktop-kde-browser-sample", "--launch", "{launch}", "--natemu", "{natemu}",
-        "--phases", "idle,browsers", "--sample-us", "{sample_us}", "--guest-perf"]
-[suite.cases.desktop-kde-browser-sample.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off", speculation_barriers = true }
-machine = { ps2 = true, transport = { disk = "pci", nic = "pci", rng = "pci", console = "pci" } }
-disk = [{ id = "root", path = "{out}/root.disk" }]
-rng = [{ id = "rng0" }]
-
+uses = ["profile-runtime", "kernel-symbols"]
+params = { phases = ["idle", "browsers"], sample_us = 250, guest_perf = true }
 [suite.cases.desktop-kde-browser]
-argv = ["python3", "tests/bench/run_desktop.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{desktop_inputs}", "--out", "{out}", "--name", "desktop-kde-browser", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--phases", "idle,browsers,speedometer"]
-[suite.cases.desktop-kde-browser.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off", speculation_barriers = true }
-machine = { ps2 = true, transport = { disk = "pci", nic = "pci", rng = "pci", console = "pci" } }
-disk = [{ id = "root", path = "{out}/root.disk" }]
-rng = [{ id = "rng0" }]
-
+params = { phases = ["idle", "browsers", "speedometer"] }
 [suite.cases.desktop-kde-browser-profile]
-argv = ["python3", "tests/bench/run_desktop.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{desktop_inputs}", "--out", "{out}", "--name", "desktop-kde-browser-profile", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--phases", "idle,browsers,speedometer", "--perf-log"]
-[suite.cases.desktop-kde-browser-profile.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off", speculation_barriers = true }
-machine = { ps2 = true, transport = { disk = "pci", nic = "pci", rng = "pci", console = "pci" } }
-disk = [{ id = "root", path = "{out}/root.disk" }]
-rng = [{ id = "rng0" }]
-
+uses = ["perf-runtime"]
+params = { phases = ["idle", "browsers", "speedometer"], perf_log = true }
 # desktop-kde-webtooling-profile: the Web Tooling Benchmark's browser page in Chromium, run twice on the same page
 # (phase webtooling: wtb-hook.js clicks "Start test", then "Test again"; the page is web-tooling-inputs' browser build),
 # for at most 1800 guest seconds: each run's and each tool's runs/s, wall time, seconds per iteration and buckets, from
 # the hook's lines. A second run the cap cuts short reports the rate it had.
 [suite.cases.desktop-kde-webtooling-profile]
-argv = ["python3", "tests/bench/run_desktop.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{desktop_inputs}", "--out", "{out}", "--name", "desktop-kde-webtooling-profile", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--phases", "idle,webtooling", "--perf-log", "--web-tooling-inputs", "{web_tooling_inputs}",
-        "--wtb-cap", "1800", "--cap", "3300"]
-[suite.cases.desktop-kde-webtooling-profile.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_perf}", compile_cache = "off", speculation_barriers = true }
-machine = { ps2 = true, transport = { disk = "pci", nic = "pci", rng = "pci", console = "pci" } }
-disk = [{ id = "root", path = "{out}/root.disk" }]
-rng = [{ id = "rng0" }]
-
+uses = ["perf-runtime", "web-tooling-inputs"]
+params = { phases = ["idle", "webtooling"], perf_log = true, wtb_cap = 1800, cap = 3300 }
 # -warm: with the compile cache as a desktop has it (natemu's default cap), filled by an untimed boot of the same two
 # runs, as desktop-kde-browser-profile-warm.
 [suite.cases.desktop-kde-webtooling-profile-warm]
-argv = ["python3", "tests/bench/run_desktop.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{desktop_inputs}", "--out", "{out}", "--name", "desktop-kde-webtooling-profile-warm",
-        "--launch", "{launch}", "--natemu", "{natemu}", "--phases", "idle,webtooling", "--perf-log",
-        "--web-tooling-inputs", "{web_tooling_inputs}", "--wtb-cap", "1800", "--cap", "3300", "--compile-cache", "warm"]
-[suite.cases.desktop-kde-webtooling-profile-warm.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_perf}", speculation_barriers = true }
-machine = { ps2 = true, transport = { disk = "pci", nic = "pci", rng = "pci", console = "pci" } }
-disk = [{ id = "root", path = "{out}/root.disk" }]
-rng = [{ id = "rng0" }]
-
+uses = ["perf-runtime", "web-tooling-inputs"]
+params = { phases = ["idle", "webtooling"], perf_log = true, wtb_cap = 1800, cap = 3300, compile_cache = "warm" }
 [suite.cases.desktop-kde-browser-profile-warm]
-argv = ["python3", "tests/bench/run_desktop.py", "run", "--emu", "natemu", "--kernel", "{kernel}",
-        "--inputs", "{desktop_inputs}", "--out", "{out}", "--name", "desktop-kde-browser-profile-warm",
-        "--launch", "{launch}", "--natemu", "{natemu}", "--phases", "idle,browsers", "--perf-log", "--compile-cache", "warm"]
-[suite.cases.desktop-kde-browser-profile-warm.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime_perf}", speculation_barriers = true }
-machine = { ps2 = true, transport = { disk = "pci", nic = "pci", rng = "pci", console = "pci" } }
-disk = [{ id = "root", path = "{out}/root.disk" }]
-rng = [{ id = "rng0" }]
-
+uses = ["perf-runtime"]
+params = { phases = ["idle", "browsers"], perf_log = true, compile_cache = "warm" }
 [suite.cases.desktop-kde-kvm]
-argv = ["python3", "tests/bench/run_desktop.py", "run", "--emu", "kvm", "--kernel", "{kernel}", "--inputs", "{desktop_inputs}",
-        "--out", "{out}", "--name", "desktop-kde-kvm", "--phases", "idle,ui,apps,click,browsers,speedometer"]
-remote = true                   # nothing runs or is timed on this Mac: not an exclusive window
+params = { phases = ["idle", "ui", "apps", "click", "browsers", "speedometer"], emu = "kvm" }
+seed_only = true
+needs = { cores = 1 }           # nothing runs or is timed on this Mac: not an exclusive window
 
 # The computed-exit census (docs/dev/el0-sampler.md, chunk 2; tests/bench/run_census.py): QEMU 11.1.2 built with
 # plugins (artifacts.qemu_plugins, its own cache key: the control group's qemu-system is not this build) and the census plugin
@@ -1195,12 +1024,12 @@ remote = true                   # nothing runs or is timed on this Mac: not an e
 # (tests/bench/plugins/census_check.asm) and compares every count; it runs whenever the family does.
 [[suite]]
 name = "census-check"
+driver = "run_census:SelfCheck"
+uses = ["nasm", "qemu-plugins", "census-plugin"]
 kind = "judged"
-harness = "census_harness.py:Census"
-params = { timeout = 600 }
+timeout = 600
 
 [suite.cases.census-check]
-argv = ["tests/bench/run_census.py", "check", "--qemu", "{qemu_plugins}", "--plugin", "{census_plugin}", "--out", "{out}"]
 needs = { cores = 1 }
 
 # The benchmarks' census: tools/bench/run.py's QEMU boot (its like-for-like CPU model QCPU) at 1 vCPU with the plugin; the
@@ -1210,51 +1039,52 @@ needs = { cores = 1 }
 # step that did). Profiles of the guest program, not timings, and not on the benchmarks page.
 [[suite]]
 name = "census"
+driver = "run_census:Guest"
+uses = ["nasm", "qemu-plugins", "census-plugin"]
 kind = "bench"
-harness = "census_harness.py:Census"
 tier = "bench"
-params = { timeout = 3600 }
+timeout = 3600
 
 [suite.cases.guest-build-census]
-argv = ["tests/bench/run_census.py", "guest", "--qemu", "{qemu_plugins}", "--plugin", "{census_plugin}", "--out", "{out}",
-        "--name", "build", "--bench", "build", "--kernel", "{kernel}", "--initrd", "{bench_image}"]
+uses = ["debian-kernel", "bench-image"]
+params = { bench = "build" }
 needs = { cores = 2 }
 
 [suite.cases.guest-hackbench-census]
-argv = ["tests/bench/run_census.py", "guest", "--qemu", "{qemu_plugins}", "--plugin", "{census_plugin}", "--out", "{out}",
-        "--name", "hackbench", "--bench", "hackbench", "--kernel", "{kernel}", "--initrd", "{bench_image}"]
+uses = ["debian-kernel", "bench-image"]
+params = { bench = "hackbench" }
 needs = { cores = 2 }
 
 [suite.cases.guest-luajit-census]
-argv = ["tests/bench/run_census.py", "guest", "--qemu", "{qemu_plugins}", "--plugin", "{census_plugin}", "--out", "{out}",
-        "--name", "luajit", "--bench", "luajit", "--kernel", "{kernel}", "--initrd", "{bench_image}"]
+uses = ["debian-kernel", "bench-image"]
+params = { bench = "luajit" }
 needs = { cores = 2 }
 
 [suite.cases.guest-sqlite-census]
-argv = ["tests/bench/run_census.py", "guest", "--qemu", "{qemu_plugins}", "--plugin", "{census_plugin}", "--out", "{out}",
-        "--name", "sqlite", "--bench", "sqlite", "--kernel", "{kernel}", "--initrd", "{bench_image}"]
+uses = ["debian-kernel", "bench-image"]
+params = { bench = "sqlite" }
 needs = { cores = 2 }
 
 [suite.cases.guest-zstd-census]
-argv = ["tests/bench/run_census.py", "guest", "--qemu", "{qemu_plugins}", "--plugin", "{census_plugin}", "--out", "{out}",
-        "--name", "zstd", "--bench", "zstd", "--kernel", "{kernel}", "--initrd", "{bench_image}"]
+uses = ["debian-kernel", "bench-image"]
+params = { bench = "zstd" }
 needs = { cores = 2 }
 
 [suite.cases.guest-startup32-census]
-argv = ["tests/bench/run_census.py", "guest", "--qemu", "{qemu_plugins}", "--plugin", "{census_plugin}", "--out", "{out}",
-        "--name", "startup32", "--bench", "startup32", "--kernel", "{kernel}", "--initrd", "{bench_image}"]
+uses = ["debian-kernel", "bench-image"]
+params = { bench = "startup32" }
 needs = { cores = 2 }
 
 [suite.cases.guest-scimark32-sse2-census]
-argv = ["tests/bench/run_census.py", "guest", "--qemu", "{qemu_plugins}", "--plugin", "{census_plugin}", "--out", "{out}",
-        "--name", "scimark32-sse2", "--bench", "scimark32-sse2", "--kernel", "{kernel}", "--initrd", "{bench_image}"]
+uses = ["debian-kernel", "bench-image"]
+params = { bench = "scimark32-sse2" }
 needs = { cores = 2 }
 
 [suite.cases.io5-solo32-census]
+driver = "run_census:Io5"
 timeout = 3900
-argv = ["tests/bench/run_census.py", "io5", "--qemu", "{qemu_plugins}", "--plugin", "{census_plugin}", "--out", "{out}",
-        "--inputs", "{io5_inputs}", "--vcpus", "4", "--ram", "8", "--budget", "2700"]
-needs = { cores = 5, network = true }
+uses = ["io5-inputs"]
+needs = { cores = 5 }
 
 # Firmware boots (docs/restructure/ovmf-plan.md, P8; tools/bench/fwboot.py): the Debian 13 cloud image IO5 boots ({io5_inputs}:
 # disk.raw, nocloud, build 20260914-2601) through the stock OVMF image ({ovmf}: the boot family's `ovmf` input, OVMF.fd) on
@@ -1262,17 +1092,17 @@ needs = { cores = 5, network = true }
 # control (QEMU 11.1.2 TCG, machine `pc`; no translation cache survives a process: one phase); fw-boot-natemu times cold
 # (the launch's engine.compile_cache = "off") and warm (a cache filled by an untimed boot). The debug console is off; the natemu case needs the
 # firmware board of the plan's P1-P6 (it refuses to start before them, with the reason). Their own suite: the harness
-# (tests/bench/fw_boot.py) adds the {ovmf} input to the bench harness.
+# (tests/bench/fw_boot.py) is their driver; `uses` names the {ovmf} input.
 [[suite]]
 name = "fw-boot"
 kind = "bench"
-harness = "fw_boot.py:FwBoot"
+driver = "fw_boot:FwBoot"
 tier = "bench"
-params = { timeout = 7200 }
+timeout = 7200
 
 [suite.cases.fw-boot-qemu]
-argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "qemu", "--firmware", "{ovmf}/OVMF.fd",
-        "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1,4", "--cap", "400", "--qemu", "{qemu_system}"]
+uses = ["ovmf", "io5-inputs", "qemu-system"]
+params = { emu = "qemu", cap = 400 }
 
 # fw-boot-qemu-arm64-hvf is a REFERENCE OF A DIFFERENT GUEST ARCHITECTURE, not a competitor of the two cases above: QEMU 11.1.2's `virt`
 # machine on the Hypervisor framework (`-accel hvf -cpu host`), edk2's Arm firmware (QEMU's bundled edk2-aarch64-code.fd), the Debian 13
@@ -1280,34 +1110,31 @@ argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "qemu", "
 # floor for a native-Arm-firmware idea (the kernel and login times measure another kernel build and userland). {qemu_arm64} is the pinned
 # QEMU tarball built with aarch64-softmmu and HVF (tests/boot/built_inputs.py), its own entry; the control group's build is untouched.
 [suite.cases.fw-boot-qemu-arm64-hvf]
-argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "qemu", "--arch", "arm64", "--firmware", "{edk2_aarch64}",
-        "--disk", "{debian_arm64}/disk.raw", "--vcpus", "1,4", "--cap", "400", "--qemu", "{qemu_arm64}"]
+uses = ["qemu-arm64", "debian-cloud-arm64"]
+params = { emu = "qemu", arch = "arm64", cap = 400 }
 
 [suite.cases.fw-boot-natemu]
-argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "natemu", "--firmware", "{ovmf}/OVMF.fd",
-        "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1,4", "--phases", "cold,warm", "--launch", "{launch}",
-        "--natemu", "{natemu}"]
+uses = ["ovmf", "io5-inputs", "natemu", "fexc"]
 [suite.cases.fw-boot-natemu.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 machine = { ram = "2048M", transport = { disk = "pci", nic = "pci", rng = "pci", console = "pci" } }
-disk = [{ id = "root", path = "{out}/root.disk" }]
+disk = [{ id = "root", path = "set-by-the-test" }]
 
 # fw-boot-qemu-modern: the control with a modern-only virtio disk (`disable-legacy=on`, natemu's device has no legacy
 # interface), so both firmwares drive the disk through the same virtio 1.0 driver (OVMF plan stage 6).
 [suite.cases.fw-boot-qemu-modern]
-argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "qemu", "--firmware", "{ovmf}/OVMF.fd",
-        "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1,4", "--cap", "400", "--qemu", "{qemu_system}", "--qemu-modern"]
+uses = ["ovmf", "io5-inputs", "qemu-system"]
+params = { emu = "qemu", cap = 400, qemu_modern = true }
 
 # fw-boot-natemu-24mhz: the same with the `ovmf-24mhz` image (PcdFSBClock=24000000: the APIC rate natemu's timer runs at, where
 # the stock image assumes 1 GHz and every EFI timer event runs about 42 times late; OVMF plan U1 and U11).
 [suite.cases.fw-boot-natemu-24mhz]
-argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "natemu", "--firmware", "{ovmf_24mhz}/OVMF.fd",
-        "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1,4", "--phases", "cold,warm", "--launch", "{launch}",
-        "--natemu", "{natemu}"]
+uses = ["ovmf-24mhz", "io5-inputs", "natemu", "fexc"]
+params = { firmware = "ovmf-24mhz" }
 [suite.cases.fw-boot-natemu-24mhz.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 machine = { ram = "2048M", transport = { disk = "pci", nic = "pci", rng = "pci", console = "pci" } }
-disk = [{ id = "root", path = "{out}/root.disk" }]
+disk = [{ id = "root", path = "set-by-the-test" }]
 
 # Where a firmware boot's time goes (OVMF plan U11): one boot as fw-boot's, 1 vCPU, to Linux's first line, with OVMF's debug
 # console on and every line of its log stamped on the host as it arrives (fwboot.py --debug-log: NAME.debug.tsv, and in
@@ -1316,96 +1143,83 @@ disk = [{ id = "root", path = "{out}/root.disk" }]
 [[suite]]
 name = "fw-boot-debug"
 kind = "bench"
-harness = "fw_boot.py:FwBoot"
+driver = "fw_boot:FwBoot"
 tier = "debug"
-params = { timeout = 1800 }
+timeout = 1800
 
 [suite.cases.fw-boot-debuglog-qemu]
-argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "qemu", "--firmware", "{ovmf}/OVMF.fd",
-        "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1", "--cap", "300", "--qemu", "{qemu_system}", "--debug-log", "--until", "kernel"]
+uses = ["ovmf", "io5-inputs", "qemu-system"]
+params = { emu = "qemu", vcpus = "1", cap = 300, until = "kernel", debug_log = true }
 
 [suite.cases.fw-boot-debuglog-natemu]
-argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "natemu", "--firmware", "{ovmf}/OVMF.fd",
-        "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1", "--phases", "cold", "--cap", "300", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--debug-log", "--until", "kernel"]
+uses = ["ovmf", "io5-inputs", "natemu", "fexc"]
+params = { vcpus = "1", phases = "cold", cap = 300, until = "kernel", debug_log = true }
 [suite.cases.fw-boot-debuglog-natemu.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 machine = { ram = "2048M", transport = { disk = "pci", nic = "pci", rng = "pci", console = "pci" } }
-disk = [{ id = "root", path = "{out}/root.disk" }]
+disk = [{ id = "root", path = "set-by-the-test" }]
 
 # fw-boot-analyze-*: where the time from Linux's first line to the login prompt goes, from the guest's own account: one cold
 # boot at 1 vCPU to the login prompt with a unit seeded into the disk's clone that prints systemd-analyze's time,
 # blame and critical chain and the boot's warnings on ttyS0 once the boot has finished (fwboot.py --analyze: NAME.analyze.txt),
 # and every COM1 line stamped on the host as it arrives (NAME.serial.tsv). No debug console. -qemu is the control.
 [suite.cases.fw-boot-analyze-qemu]
-shared_cores = 2   # the guest's own account, not a timing of the machine: two cores, no exclusive window (fw_boot.py)
-argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "qemu", "--firmware", "{ovmf}/OVMF.fd",
-        "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1", "--cap", "400", "--qemu", "{qemu_system}", "--analyze"]
+uses = ["ovmf", "io5-inputs", "qemu-system"]
+params = { emu = "qemu", vcpus = "1", cap = 400, analyze = true }
 
 [suite.cases.fw-boot-analyze-natemu]
-shared_cores = 2   # the guest's own account, not a timing of the machine: two cores, no exclusive window (fw_boot.py)
-argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "natemu", "--firmware", "{ovmf}/OVMF.fd",
-        "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1", "--phases", "cold", "--cap", "400", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--analyze"]
+uses = ["ovmf", "io5-inputs", "natemu", "fexc"]
+params = { vcpus = "1", phases = "cold", cap = 400, analyze = true }
 [suite.cases.fw-boot-analyze-natemu.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 machine = { ram = "2048M", transport = { disk = "pci", nic = "pci", rng = "pci", console = "pci" } }
-disk = [{ id = "root", path = "{out}/root.disk" }]
+disk = [{ id = "root", path = "set-by-the-test" }]
 
 # -nomit: the same with `mitigations=off` appended to the image's GRUB entries (fwboot.py --kernel-args), an input change: what
 # Linux's CPU-vulnerability mitigations cost the boot on each side.
 [suite.cases.fw-boot-analyze-nomit-qemu]
-shared_cores = 2   # the guest's own account, not a timing of the machine: two cores, no exclusive window (fw_boot.py)
-argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "qemu", "--firmware", "{ovmf}/OVMF.fd",
-        "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1", "--cap", "400", "--qemu", "{qemu_system}", "--analyze",
-        "--kernel-args", "mitigations=off"]
+uses = ["ovmf", "io5-inputs", "qemu-system"]
+params = { emu = "qemu", vcpus = "1", cap = 400, kernel_args = "mitigations=off", analyze = true }
 
 [suite.cases.fw-boot-analyze-nomit-natemu]
-shared_cores = 2   # the guest's own account, not a timing of the machine: two cores, no exclusive window (fw_boot.py)
-argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "natemu", "--firmware", "{ovmf}/OVMF.fd",
-        "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1", "--phases", "cold", "--cap", "400", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--analyze", "--kernel-args", "mitigations=off"]
+uses = ["ovmf", "io5-inputs", "natemu", "fexc"]
+params = { vcpus = "1", phases = "cold", cap = 400, kernel_args = "mitigations=off", analyze = true }
 [suite.cases.fw-boot-analyze-nomit-natemu.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 machine = { ram = "2048M", transport = { disk = "pci", nic = "pci", rng = "pci", console = "pci" } }
-disk = [{ id = "root", path = "{out}/root.disk" }]
+disk = [{ id = "root", path = "set-by-the-test" }]
 
 # -specbar-natemu: natemu with its speculation barriers (engine.speculation_barriers: RDCL_NO, so Linux leaves PTI off,
 # the README's advice); the image's command line unchanged.
 [suite.cases.fw-boot-analyze-specbar-natemu]
-shared_cores = 2
-argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "natemu", "--firmware", "{ovmf}/OVMF.fd",
-        "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1", "--phases", "cold", "--cap", "400", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--analyze"]
+uses = ["ovmf", "io5-inputs", "natemu", "fexc"]
+params = { vcpus = "1", phases = "cold", cap = 400, analyze = true }
 [suite.cases.fw-boot-analyze-specbar-natemu.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off", speculation_barriers = true }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off", speculation_barriers = true }
 machine = { ram = "2048M", transport = { disk = "pci", nic = "pci", rng = "pci", console = "pci" } }
-disk = [{ id = "root", path = "{out}/root.disk" }]
+disk = [{ id = "root", path = "set-by-the-test" }]
 
 # -i8042-qemu: the control with QEMU's 8042 (natemu's board has a PS/2 keyboard, fw-boot-qemu's machine none); -nops2-natemu:
 # natemu without its 8042 (machine.ps2 = false), as fw-boot-qemu's machine.
 [suite.cases.fw-boot-debuglog-i8042-qemu]
-argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "qemu", "--firmware", "{ovmf}/OVMF.fd",
-        "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1", "--cap", "300", "--qemu", "{qemu_system}", "--debug-log", "--until", "kernel",
-        "--qemu-i8042"]
+uses = ["ovmf", "io5-inputs", "qemu-system"]
+params = { emu = "qemu", vcpus = "1", cap = 300, until = "kernel", debug_log = true, qemu_i8042 = true }
 
 [suite.cases.fw-boot-debuglog-nops2-natemu]
-argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "natemu", "--firmware", "{ovmf}/OVMF.fd",
-        "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1", "--phases", "cold", "--cap", "300", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--debug-log", "--until", "kernel"]
+uses = ["ovmf", "io5-inputs", "natemu", "fexc"]
+params = { vcpus = "1", phases = "cold", cap = 300, until = "kernel", debug_log = true }
 [suite.cases.fw-boot-debuglog-nops2-natemu.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 machine = { ram = "2048M", transport = { disk = "pci", nic = "pci", rng = "pci", console = "pci" }, ps2 = false }
-disk = [{ id = "root", path = "{out}/root.disk" }]
+disk = [{ id = "root", path = "set-by-the-test" }]
 
 [suite.cases.fw-boot-debuglog-24mhz-natemu]
-argv = ["python3", "tools/bench/fwboot.py", "--out", "{out}", "--emu", "natemu", "--firmware", "{ovmf_24mhz}/OVMF.fd",
-        "--disk", "{io5_inputs}/disk.raw", "--vcpus", "1", "--phases", "cold", "--cap", "300", "--launch", "{launch}",
-        "--natemu", "{natemu}", "--debug-log", "--until", "kernel"]
+uses = ["ovmf-24mhz", "io5-inputs", "natemu", "fexc"]
+params = { firmware = "ovmf-24mhz", vcpus = "1", phases = "cold", cap = 300, until = "kernel", debug_log = true }
 [suite.cases.fw-boot-debuglog-24mhz-natemu.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 machine = { ram = "2048M", transport = { disk = "pci", nic = "pci", rng = "pci", console = "pci" } }
-disk = [{ id = "root", path = "{out}/root.disk" }]
+disk = [{ id = "root", path = "set-by-the-test" }]
 
 # Geekbench 7.1.2 CPU (single-core and multi-core; docs/dev/benchmarks.md, tests/bench/run_geekbench.py): stock Debian 13
 # cloud image (io5-inputs, mitigations=off on both emulators), 4 vCPUs, 8 GiB, second read-only virtio-blk disk carrying
@@ -1413,24 +1227,22 @@ disk = [{ id = "root", path = "{out}/root.disk" }]
 [[suite]]
 name = "geekbench"
 kind = "bench"
-harness = "bench"
+driver = "run_geekbench:Geekbench"
 tier = "bench"
-params = { timeout = 9000 }
+timeout = 9000
+uses = ["io5-inputs", "geekbench-inputs"]
 
 [suite.cases.geekbench-natemu]
-argv = ["python3", "tests/bench/run_geekbench.py", "run", "--emu", "natemu", "--inputs", "{io5_inputs}",
-        "--geekbench-inputs", "{geekbench_inputs}", "--out", "{out}", "--launch", "{launch}", "--natemu", "{natemu}",
-        "--vcpus", "4", "--ram", "8", "--boots", "1"]
+uses = ["natemu", "fexc"]
+params = { emu = "natemu" }
 [suite.cases.geekbench-natemu.launch]
-engine = { fexc = "{fexc}", runtime = "{runtime}", compile_cache = "off" }
+engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" }
 machine = { transport = { disk = "mmio", nic = "mmio", rng = "mmio", console = "mmio" } }
 serial = { stdin = true }
-disk = [{ id = "root", path = "{out}/disk.raw" }, { id = "gb7", path = "{geekbench_inputs}/gb7.ext4", readonly = true }]
+disk = [{ id = "root", path = "disk.raw" }, { id = "gb7", path = "gb7.ext4", readonly = true }]
 nic = [{ id = "net0" }]
 rng = [{ id = "rng0" }]
 
 [suite.cases.geekbench-qemu]
-argv = ["python3", "tests/bench/run_geekbench.py", "run", "--emu", "qemu", "--inputs", "{io5_inputs}",
-        "--geekbench-inputs", "{geekbench_inputs}", "--out", "{out}", "--qemu", "{qemu_system}",
-        "--vcpus", "4", "--ram", "8", "--boots", "1", "--cap", "7200"]
-
+uses = ["qemu-system"]
+params = { emu = "qemu", cap = 7200 }

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Resident stack bound (contract 62) and ERET-path audit (what contract 61 still covers) of the runtime binary.
 
-    python3 tests/static/check_resident_stack.py [--profile] [RUNTIME]
+Run by the framework (the driver below), one check `audit` per build.
 
---profile: RUNTIME is the EL0 sampler's resident (`--features perf,profile`), whose resume_exception also stores CNTVCT to
+`profile`: RUNTIME is the EL0 sampler's resident (`--features perf,profile`), whose resume_exception also stores CNTVCT to
 Head::resume_time before `mov sp` (refused in any other build).
 
-RUNTIME defaults to target/aarch64-unknown-none/release/natemu-runtime (build it first). Disassembles it with
-`objdump -d -C` and fails (exit 1) on any violation of:
+RUNTIME is the binary to judge: the framework's build. Disassembles it with
+`objdump -d -C` and fails on any violation of:
 
 Stack. Every resident entry starts on a known stack. The gates (exception vectors, which take generated code's `svc`
 entries too, and the IRQ gate) start on SP_EL1 at EXCEPTION_STACK_TOP: the only way back to generated code,
@@ -37,11 +37,10 @@ code's entries; the rest: the resident's own faults, which `returned` halts on).
 
 Stack tops and reservations are read from the abi and host sources, so a layout change cannot pass silently."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import bisect, pathlib, re, subprocess, sys
+import bisect, pathlib, re, sys
+from objdump_listing import parse
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-DEFAULT = ROOT / 'target/aarch64-unknown-none/release/natemu-runtime'
-
 GATES = ('vectors',)
 SAVES = {'exception_capture': 1, 'irq_gate': 3}  # gate -> `finish` kind
 NO_STACK = ('dispatch_template',)                 # run by generated code (EL0) with a 0-byte budget
@@ -106,25 +105,6 @@ def constants(root=ROOT):
     tops['LOOKUP'] = (lo, min(v for v in vas.values() if v > lo))
     tops['HEAD_RESUME_TIME'] = 8 * fields.index('resume_time')
     return tops, num(exc[1]), num(stack[1])
-
-
-def parse(text):
-    """Functions (name -> [(address, normalized instruction)]) and literal words (address -> 32-bit value) of an
-    `objdump -d -C --no-show-raw-insn` listing; names drop LLVM's ` (.llvm.N)` suffix."""
-    funcs, words, current = {}, {}, None
-    for line in text.splitlines():
-        if m := re.match(r'^([0-9a-f]+) <(.+)>:$', line):
-            # Two codegen units may each keep a copy of one function (one of them with the suffix): later copies of a
-            # name are keyed `name #2`, ... so each is analysed at its own address.
-            name, k = re.sub(r' \(\.llvm\.\d+\)$', '', m[2]), 1
-            while funcs.get(key := name if k == 1 else f'{name} #{k}'):
-                k += 1
-            current = funcs.setdefault(key, [])
-        elif m := re.match(r'^\s*([0-9a-f]+):\s+(?:[0-9a-f]{2} ){4}\s*\.word\s+(0x[0-9a-f]+)', line):
-            words[int(m[1], 16)] = int(m[2], 16)
-        elif (m := re.match(r'^\s*([0-9a-f]+):\s+(\S+)(?:\s+([^/]*?))?\s*(?://.*)?$', line)) and current is not None:
-            current.append((int(m[1], 16), f'{m[2].lower()} {(m[3] or "").lower()}'.strip()))
-    return funcs, words
 
 
 def literal(words, insns, i):
@@ -361,20 +341,3 @@ def check(text, root=ROOT, profile=False):
             problems.append(f'{entry}: uses the stack or a literal ({uses}) or is missing; its budget is 0')
     problems += eret_problems(funcs, words, tops, profile)
     return lines, list(dict.fromkeys(problems))
-
-
-def main():
-    args = sys.argv[1:]
-    profile = '--profile' in args            # the EL0 sampler's resident (`--features perf,profile`)
-    args = [a for a in args if a != '--profile']
-    runtime = pathlib.Path(args[0]) if args else DEFAULT
-    text = subprocess.run(['objdump', '-d', '-C', '--no-show-raw-insn', str(runtime)], check=True,
-                          capture_output=True, text=True).stdout
-    lines, problems = check(text, profile=profile)
-    print('\n'.join(lines + [f'FAIL {p}' for p in problems] + ['ok' if not problems else f'{len(problems)} problem(s)']))
-    return 1 if problems else 0
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())

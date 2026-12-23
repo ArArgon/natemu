@@ -20,12 +20,8 @@
   bytes, the share eligible and the share a bulk loop would move (task 0 stops the first cut under half), and the same
   for 32-bit MOVSD (section 3.2).
 
-    python3 tests/bench/census_report.py CENSUS.json [--window run1] [--json OUT.json]
-
-run_census.py calls reduce() and markdown() for each case; run as a program it refuses outside the framework."""
+run_census.py calls reduce() and markdown() for each case, and for a kept census file (`run_census.py report`)."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-import argparse
-import json
 
 MODES = ('user', 'kernel')
 CLASSES = ('1', '2', '3', '4', '5+')
@@ -237,17 +233,3 @@ def rep_markdown(r: dict) -> list[str]:
     out += ['', f'Continued instances (QEMU re-entered one): {rp["continued"]:,}; instances whose direction was not found (taken '
             f'as DF 0): {rp.get("df_unknown") or 0:,}.', '']
     return out
-
-
-def main():
-    ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
-    ap.add_argument('census'); ap.add_argument('--window', default='run1'); ap.add_argument('--json')
-    a = ap.parse_args()
-    r = reduce(json.loads(pathlib.Path(a.census).read_text()), a.window)
-    if a.json: pathlib.Path(a.json).write_text(json.dumps(r, indent=1) + '\n')
-    print(markdown(r, pathlib.Path(a.census).stem))
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()

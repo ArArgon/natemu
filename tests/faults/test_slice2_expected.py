@@ -6,13 +6,13 @@ import pathlib, sys, unittest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference')]
 import answers, crosscheck, ref  # noqa: E402
-import run_slice2_probes as S, slice2_expected as E  # noqa: E402
+import run_slice2_probes as S, slice2_expected as E, loop_programs  # noqa: E402
 
 
 class Slice2Expected(unittest.TestCase):
     def test_every_loop_probe_equals_qemus_answer(self):
         for p in S.PROBES:
-            _, reference, _ = S.build(p)
+            _, reference, _ = loop_programs.build(p)
             q = ref.norm(reference)
             key, _ = answers.user_key(q, ref.qemu_args(q))
             r = E.expected(p)['qemu']

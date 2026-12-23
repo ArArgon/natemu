@@ -1,187 +1,209 @@
-# The static family's runner cases: each runs one script in this folder (or tests/lib) unchanged, with its inputs from
-# the framework's input root and its QEMU answers locked in tests.lock (docs/dev/testing.md, tests/README.md).
+# The static family: each suite's driver is a class of a file in this folder; QEMU's answers are locked in tests.lock
+# (docs/dev/testing.md, tests/README.md).
 [family]
 name = "static"
-covers = ["crates/**", "third_party/FEX", "tools/**", "tests/static/**", "tests/lib/**", "tests/bench/sample_roles.py"]
+covers = ["crates/**", "third_party/FEX", "tools/**", "tests/static/**", "tests/lib/**"]
 
+# tools/fexc/verify_precision.py: the precision guarantee on the code fexc emits, one check per program, no VM.
 [[suite]]
-name = "static"
-kind = "judged"
-harness = "runner"
-params = { timeout = 3600 }
-
-[suite.cases."stack"]
-argv = ["tests/static/check_resident_stack.py"]
-needs = { perf = true }
-smoke = true
-
-# The same bounds and ERET audit of the EL0 sampler's resident (`--features perf,profile`: the sample bell's record on the
-# IRQ path, docs/dev/el0-sampler.md).
-[suite.cases."stack-profile"]
-argv = ["tests/static/check_resident_stack.py", "--profile", "{runtime_profile}"]
-needs = { perf = true }
-
-[suite.cases."barriers"]
-argv = ["tests/static/check_resident_barriers.py"]
-needs = { perf = true }
-smoke = true
-
-# The compiler's own checks on the code fexc emits, no VM. Each judges itself and is judged here by its exit status; test_fexc.py and test_slice1.py are
-# unittest files (tools/fexc is not a package, so the unit family's discovery does not load them).
-[[suite]]
-name = "fexc"
-kind = "judged"
-harness = "runner"
-params = { timeout = 3600 }
-
-[suite.cases."fexc-smoke"]
-argv = ["tools/fexc/smoke.py", "{fexc}", "{out}"]
-smoke = true
-
-[suite.cases."fexc-sites"]
-# --known-ok: the default profile's eliminated compare loads are reported, not failed (check_sites.py's header)
-argv = ["tools/fexc/check_sites.py", "--known-ok", "{fexc}"]
-
-[suite.cases."fexc-sites-slice1"]
-argv = ["tools/fexc/check_sites.py", "--slice1", "{fexc}"]
-smoke = true
-
-# verify_precision.py in four shards (--shard I/N: every 4th program of each corpus): the programs are checked one by one,
-# independently, and as one case the check ran 6 to 7 minutes on one core.
-[suite.cases."fexc-precision-0"]
-argv = ["env", "FEXC={fexc}", "python3", "tools/fexc/verify_precision.py", "--shard", "0/4"]
-
-[suite.cases."fexc-precision-1"]
-argv = ["env", "FEXC={fexc}", "python3", "tools/fexc/verify_precision.py", "--shard", "1/4"]
-
-[suite.cases."fexc-precision-2"]
-argv = ["env", "FEXC={fexc}", "python3", "tools/fexc/verify_precision.py", "--shard", "2/4"]
-
-[suite.cases."fexc-precision-3"]
-argv = ["env", "FEXC={fexc}", "python3", "tools/fexc/verify_precision.py", "--shard", "3/4"]
-
-# M2: the same checks on 32-bit code (--bitness 32): its own single-instruction forms and programs (PROGRAMS32).
-[suite.cases."fexc-precision-32"]
-argv = ["env", "FEXC={fexc}", "python3", "tools/fexc/verify_precision.py", "--bits32"]
-
-# The EL0 sampler report's word roles (tests/bench/sample_roles.py) on an idiom corpus fexc compiles with the host's options,
-# 64- and 32-bit (docs/dev/el0-sampler.md chunk 1): every word must get its idiom's role, so a change in fexc's
-# output shape fails here and the classifier is revised with it.
-[suite.cases."sample-roles"]
-argv = ["tests/static/check_sample_roles.py", "{fexc}"]
-smoke = true
-
-[suite.cases."fexc-address32"]
-argv = ["tests/static/check_compat_address.py", "{fexc}"]
+name = "fexc-precision"
+driver = "fexc_precision:FexcPrecision"
+uses = ["fexc"]
+batch = 500
+[suite.cases.bits64]
+why_long = "1,936 programs (every memory form of the matrix, plain and through FS and GS), each compiled and disassembled on its own"
+# M2: the same checks on 32-bit code: its own single-instruction forms and programs (PROGRAMS32).
+[suite.cases.bits32]
+why_long = "as bits64, over the 2,810 32-bit forms and programs"
+params = { bits32 = true }
 
 # M2: FEX's 32-bit ASM suite (245 tests), offline: every reachable block compiled for 32-bit code and admitted by the
 # host with the code-shape check. Running them waits for 32-bit code in the VM (M2 task 3).
 # M2 checkpoint C: each block's native words are also scanned for a write that could leave bits above 31 in the register of
-# EAX..EDI (verify_precision.upper_half_writes): none may. (`fexc-address32` runs the scan on single instructions the
+# EAX..EDI (native_code.upper_half_writes): none may. (`fexc-address32` runs the scan on single instructions the
 # corpus lacks.)
+[[suite]]
+name = "asm32"
+driver = "fex_asm32:FexAsm32"
+uses = ["natemu", "fexc", "fex-asm", "nasm"]
+batch = 32
 [suite.cases."fexc-asm32"]
-argv = ["tools/fexc/upstream_tests/run_asm.py", "--compile32", "--jobs", "4", "--fexc", "{fexc}", "--host", "{natemu_host}", "--out", "{out}",
-        "--src", "{fex_asm}/../32Bit_ASM"]
-needs = { cores = 4 }
+why_long = "245 programs, every reachable block of each compiled and then admitted by the host"
+smoke = true
+
+# fexc's access sites against the fixture programs and against the emitted code (tools/fexc/check_sites.py), no VM.
+[[suite]]
+name = "fexc-sites"
+batch = 32
+driver = "fexc_sites:FexcSites"
+uses = ["fexc"]
+[suite.cases.default]
+# known_ok: the default profile's eliminated compare loads are reported, not failed (check_sites.py's header)
+params = { known_ok = true }
+[suite.cases.slice1]
+params = { slice1 = true }
 smoke = true
 
 # The replay gate (tools/fexc/README.md): the requests of one recorded boot (1 vCPU, to a busybox power-off), answered by
 # the compiler of this checkout's merge base with main and by this checkout's: every reply identical. A change that means
 # to alter 64-bit output fails here by design; such a change says so and is judged by the other suites. The boot also
 # runs boot-i386's 32-bit program (M2 checkpoint A): the stream mixes both modes, the new compiler answers all of it
-# and the old one the 64-bit requests (replay.py, --program32).
-[suite.cases."fexc-replay"]
-argv = ["tools/fexc/replay.py", "--fexc", "{fexc}", "--old", "{fexc_base}", "--stub", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}",
-        "--program32", "tests/boot/i386_static.asm"]
-launch = { machine = { vcpus = 1 }, boot = { kernel = { image = "{raw}/kernel-census-20261028-01/dl/linux", initrd = "{raw}/kernel-census-20261028-01/dl/initrd.gz" } }, engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" } }
+# and the old one the 64-bit requests.
+[[suite]]
+name = "fexc-replay"
+driver = "fexc_replay:FexcReplay"
+uses = ["fexc", "natemu", "input-root", "nasm"]
 needs = { cores = 2, perf = true }
-
+[suite.launch]                                  # the driver sets the kernel, the initrd, fexc and the runtime
+machine = { vcpus = 1 }
+engine = { compile_cache = "off" }
+[suite.cases.base]
+uses = ["fexc-base"]
 # The same stream answered twice by the new compiler, one process answering every request and one only the 64-bit ones: a
-# 64-bit reply does not depend on the 32-bit requests answered before it. (fexc-replay showed this as a by-product while
+# 64-bit reply does not depend on the 32-bit requests answered before it. (The base case showed this as a by-product while
 # OLD and NEW gave the same replies; since M2 task 4's split stubs they differ, within replay.py's `only_probes`.)
-# --old32: a third process answers the 32-bit requests, compared with NEW's by `only_moves` (identical here), so the
+# A third process answers the 32-bit requests, compared with NEW's by `only_moves` (identical here), so the
 # comparison and its mutation check run on every boot's 32-bit replies.
-[suite.cases."fexc-replay-order"]
-argv = ["tools/fexc/replay.py", "--fexc", "{fexc}", "--old", "{fexc}", "--old32", "{fexc}", "--stub", "{natemu_stub}", "--launch", "{launch}", "--out", "{out}",
-        "--program32", "tests/boot/i386_static.asm"]
-launch = { machine = { vcpus = 1 }, boot = { kernel = { image = "{raw}/kernel-census-20261028-01/dl/linux", initrd = "{raw}/kernel-census-20261028-01/dl/initrd.gz" } }, engine = { fexc = "{fexc}", runtime = "{natemu_runtime}", compile_cache = "off" } }
-needs = { cores = 2, perf = true }
+[suite.cases.order]
+params = { order = true }
 
-[suite.cases."fexc-skips"]
-argv = ["tools/fexc/scan_skips.py", "{fexc}"]
+# The resident's stack bounds and ERET path (tests/static/check_resident_stack.py).
+[[suite]]
+name = "resident-stack"
+driver = "resident_stack_audit:ResidentStack"
+[suite.cases.default]
+uses = ["natemu", "xcode"]
+smoke = true
+# The same bounds and ERET audit of the EL0 sampler's resident (`--features perf,profile`: the sample bell's record on the
+# IRQ path, docs/dev/el0-sampler.md).
+[suite.cases.profile]
+uses = ["profile-runtime", "xcode"]
+params = { profile = true }
 
-[suite.cases."fexc-serve"]
-argv = ["tools/fexc/test_serve.py", "{fexc}"]
-
-[suite.cases."fexc-channel"]
-argv = ["tools/fexc/test_channel.py", "{fexc}"]
+# Speculation barriers of the resident's page walk (tests/static/check_resident_barriers.py).
+[[suite]]
+name = "resident-barriers"
+driver = "resident_barriers_audit:ResidentBarriers"
+uses = ["natemu", "xcode"]
+[suite.cases.default]
 smoke = true
 
+# The EL0 sampler report's word roles (tests/lib/sample_roles.py) on an idiom corpus fexc compiles with the host's options,
+# 64- and 32-bit (docs/dev/el0-sampler.md chunk 1): every word must get its idiom's role, so a change in fexc's
+# output shape fails here and the classifier is revised with it.
+[[suite]]
+name = "sample-roles"
+batch = 32
+driver = "sample_roles_check:SampleRoles"
+uses = ["fexc"]
+[suite.cases.default]
+smoke = true
+
+# 32-bit addressing and stack forms: the native operands fexc emits for them (tests/static/check_compat_address.py).
+[[suite]]
+name = "fexc-address32"
+driver = "check_compat_address:CompatAddress"
+uses = ["fexc"]
+[suite.cases.default]
+
+# fexc --serve answers as the one-shot CLI does (tools/fexc/test_serve.py).
+[[suite]]
+name = "fexc-serve"
+driver = "fexc_serve:FexcServe"
+uses = ["fexc"]
+[suite.cases.default]
+
+# No access site of fexc's code can be skipped inside its instruction (tools/fexc/scan_skips.py).
+[[suite]]
+name = "fexc-skips"
+driver = "fexc_skips:FexcSkips"
+uses = ["fexc"]
+[suite.cases.default]
+why_long = "the whole matrix of memory forms and the 64 fixture programs, each compiled and its branches followed"
+
+# fexc --serve --channel as its server sees it (tools/fexc/test_channel.py).
+[[suite]]
+name = "fexc-channel"
+driver = "fexc_channel:FexcChannel"
+uses = ["fexc"]
+[suite.cases.default]
+smoke = true
+
+# unittest files, each test method its own check (tests/lib/run_unittest.py).
+[[suite]]
+name = "fexc-unittest"
+driver = "unittest_driver:Unittest"
 [suite.cases."fexc-unit"]
-argv = ["env", "FEXC={fexc}", "python3", "-B", "-m", "unittest", "tools/fexc/test_fexc.py"]
+uses = ["fexc"]
+params = { name = "tools.fexc.test_fexc" }
 smoke = true
-
 # The CF table (fexc_cf_inverted, shim/fexc_hook.h) against the std::map it replaced, on random sets and lookups: no fexc
 # binary, the check built here with clang++ (tools/fexc/cf_table_check.cpp).
 [suite.cases."fexc-cf-table"]
-argv = ["python3", "-B", "-m", "unittest", "tools/fexc/test_cf_table.py"]
+params = { name = "tools.fexc.test_cf_table" }
 smoke = true
-
 # test_slice1.py, one case per test class: the classes are independent (each process builds its own native helper and
 # keeps its own compile cache), and as one case its 92 tests ran 8 to 9 minutes on one core. testkit/tests/test_layout.py
 # checks that the cases name every class of the file.
 [suite.cases."fexc-slice1-cutting"]
-argv = ["env", "FEXC={fexc}", "python3", "-B", "-m", "unittest", "--durations", "0", "tools.fexc.test_slice1.Slice1Cutting"]
-
+uses = ["fexc"]
+params = { name = "tools.fexc.test_slice1.Slice1Cutting" }
+why_long = "38 tests of where a block ends, each over many instruction forms, every form its own compile"
 [suite.cases."fexc-slice1-afp-flush"]
-argv = ["env", "FEXC={fexc}", "python3", "-B", "-m", "unittest", "--durations", "0", "tools.fexc.test_slice1.AfpFlush"]
-
+uses = ["fexc"]
+params = { name = "tools.fexc.test_slice1.AfpFlush" }
+why_long = "every FP form under each combination of the DAZ and FTZ keys, compiled, and its flushes found in the code"
 [suite.cases."fexc-slice1-afp-denormal"]
-argv = ["env", "FEXC={fexc}", "python3", "-B", "-m", "unittest", "--durations", "0", "tools.fexc.test_slice1.AfpDenormal"]
-
+uses = ["fexc"]
+params = { name = "tools.fexc.test_slice1.AfpDenormal" }
 [suite.cases."fexc-slice1-afp-x87"]
-argv = ["env", "FEXC={fexc}", "python3", "-B", "-m", "unittest", "--durations", "0", "tools.fexc.test_slice1.AfpX87"]
-
+uses = ["fexc"]
+params = { name = "tools.fexc.test_slice1.AfpX87" }
+why_long = "the emitted x87 code run natively over the operand and control-word combinations, in accurate and in fast mode"
 [suite.cases."fexc-slice1-afp-accurate-de"]
-argv = ["env", "FEXC={fexc}", "python3", "-B", "-m", "unittest", "--durations", "0", "tools.fexc.test_slice1.AfpAccurateDe"]
-
+uses = ["fexc"]
+params = { name = "tools.fexc.test_slice1.AfpAccurateDe" }
 [suite.cases."fexc-slice1-afp-daz-screen"]
-argv = ["env", "FEXC={fexc}", "python3", "-B", "-m", "unittest", "--durations", "0", "tools.fexc.test_slice1.AfpDazScreen"]
-
+uses = ["fexc"]
+params = { name = "tools.fexc.test_slice1.AfpDazScreen" }
+why_long = "each screened form run natively on 40 random operand sets, with its screen and without"
 [suite.cases."fexc-slice1-afp-daz-free"]
-argv = ["env", "FEXC={fexc}", "python3", "-B", "-m", "unittest", "--durations", "0", "tools.fexc.test_slice1.AfpDazFree"]
-
+uses = ["fexc"]
+params = { name = "tools.fexc.test_slice1.AfpDazFree" }
 [suite.cases."fexc-slice1-afp-accurate-fma"]
-argv = ["env", "FEXC={fexc}", "python3", "-B", "-m", "unittest", "--durations", "0", "tools.fexc.test_slice1.AfpAccurateFma"]
-
+uses = ["fexc"]
+params = { name = "tools.fexc.test_slice1.AfpAccurateFma" }
+why_long = "every FMA form compiled in accurate mode and run natively up to its check"
 [suite.cases."fexc-slice1-afp-negation"]
-argv = ["env", "FEXC={fexc}", "python3", "-B", "-m", "unittest", "--durations", "0", "tools.fexc.test_slice1.AfpNegation"]
-
+uses = ["fexc"]
+params = { name = "tools.fexc.test_slice1.AfpNegation" }
 [suite.cases."fexc-slice1-afp-upper-zero"]
-argv = ["env", "FEXC={fexc}", "python3", "-B", "-m", "unittest", "--durations", "0", "tools.fexc.test_slice1.AfpUpperZero"]
-
+uses = ["fexc"]
+params = { name = "tools.fexc.test_slice1.AfpUpperZero" }
 [suite.cases."fexc-slice1-afp-tiny"]
-argv = ["env", "FEXC={fexc}", "python3", "-B", "-m", "unittest", "--durations", "0", "tools.fexc.test_slice1.AfpTiny"]
-
+uses = ["fexc"]
+params = { name = "tools.fexc.test_slice1.AfpTiny" }
 [suite.cases."fexc-slice1-exits"]
-argv = ["env", "FEXC={fexc}", "python3", "-B", "-m", "unittest", "--durations", "0", "tools.fexc.test_slice1.Slice1Exits"]
-
+uses = ["fexc"]
+params = { name = "tools.fexc.test_slice1.Slice1Exits" }
 [suite.cases."fexc-slice1-x87-commit"]
-argv = ["env", "FEXC={fexc}", "python3", "-B", "-m", "unittest", "--durations", "0", "tools.fexc.test_slice1.Slice1X87Commit"]
-
+uses = ["fexc"]
+params = { name = "tools.fexc.test_slice1.Slice1X87Commit" }
 [suite.cases."fexc-slice1-division-checks"]
-argv = ["env", "FEXC={fexc}", "python3", "-B", "-m", "unittest", "--durations", "0", "tools.fexc.test_slice1.Slice1DivisionChecks"]
-
+uses = ["fexc"]
+params = { name = "tools.fexc.test_slice1.Slice1DivisionChecks" }
 [suite.cases."fexc-slice1-self-loops-and-stop"]
-argv = ["env", "FEXC={fexc}", "python3", "-B", "-m", "unittest", "--durations", "0", "tools.fexc.test_slice1.Slice1SelfLoopsAndStop"]
-
+uses = ["fexc"]
+params = { name = "tools.fexc.test_slice1.Slice1SelfLoopsAndStop" }
 [suite.cases."fexc-slice1-approx-sdm"]
-argv = ["env", "FEXC={fexc}", "python3", "-B", "-m", "unittest", "--durations", "0", "tools.fexc.test_slice1.ApproxSdm"]
+uses = ["fexc"]
+params = { name = "tools.fexc.test_slice1.ApproxSdm" }
 [suite.cases."fexc-slice1-gather-inline"]
-argv = ["env", "FEXC={fexc}", "python3", "-B", "-m", "unittest", "--durations", "0", "tools.fexc.test_slice1.GatherInline"]
-
+uses = ["fexc"]
+params = { name = "tools.fexc.test_slice1.GatherInline" }
 [suite.cases."fexc-slice1-maskmov"]
-argv = ["env", "FEXC={fexc}", "python3", "-B", "-m", "unittest", "--durations", "0", "tools.fexc.test_slice1.Slice1InlineMaskmov"]
-
+uses = ["fexc"]
+params = { name = "tools.fexc.test_slice1.Slice1InlineMaskmov" }
 [suite.cases."fexc-slice1-avx-opt"]
-argv = ["env", "FEXC={fexc}", "python3", "-B", "-m", "unittest", "--durations", "0", "tools.fexc.test_slice1.Slice1AvxOpt"]
+uses = ["fexc"]
+params = { name = "tools.fexc.test_slice1.Slice1AvxOpt" }

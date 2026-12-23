@@ -6,9 +6,9 @@ driven by the stock bochs DRM driver in the guest and read from the host through
 prepare builds one small initramfs: Debian's unchanged BusyBox, the stock bochs module with the DRM modules it depends
 on (from the Debian kernel package, as run_platform.py's display-probe takes them), kms_pattern (tests/devices/
 kms_pattern.c, built static by testkit/inputs.py kms_pattern() in the amd64 Debian builder) and an init that runs the
-case the kernel command line names (`display_case=NAME`). run boots one VM with `--set control.socket=PATH`, connects
+case the kernel command line names (`display_case=NAME`). device_vms.py boots one VM with a `control.socket`, connects
 to the socket at once (before the guest's driver loads, so every display_changed reaches it), waits for the guest's
-marker, takes what the case reads through testkit/control_client.py and judges it, then quits. self-check runs the
+marker, takes what the case reads through testkit/control_client.py and judges it, then quits. self_check runs the
 init's shell through `sh -n`, checks the pattern against kms_pattern.c, and runs the judges' negative controls (the
 pixel comparisons included: B and R swapped, the offset ignored) without a VM.
 
@@ -67,19 +67,19 @@ import types
 
 import testkit.results as tkr
 from testkit.control_client import Control, Image, snapshot
-from io_common import VM_LOCK
+from io_common import MAPPED_LINE
 from testkit.launch import stop_group
-import run_control
-from run_control import Run, answer, cancelled
-from run_platform import KVER
+from testkit import control_vm
+from testkit.control_vm import Run, answer
+import netboot_guest
+from host_ending import cancelled
+from netboot_guest import KVER
+from testkit import qemu_machine  # noqa: E402
 
 MODULES = ('bochs', 'drm_kms_helper', 'virtio_gpu')
 APPLETS = ('sh', 'mount', 'nproc', 'uname', 'modprobe', 'cat', 'ls', 'readlink', 'basename', 'dmesg', 'sync', 'poweroff',
            'sleep', 'stty')
 KMS_PATTERN = 'bin/kms_pattern'
-VM_SECONDS = 240
-READY_SECONDS = 150
-CMDLINE = 'console=ttyS0 earlyprintk=serial mitigations=off nokaslr'
 DISPLAY_ID = '0x1234 0x1111'
 # The virtio-gpu cases (crates/host/src/display/virtio_gpu.rs): the present object's header fields and layout.
 PRESENT_HEADER = 65536
@@ -101,7 +101,6 @@ MODE_4K = (3840, 2160)
 WINDOW64 = (0x8_0000_0000, 0x10_0000_0000)
 BAR0_4K = WINDOW64[0]
 VRAM_4K_MIN = 128 << 20
-MAPPED_LINE = re.compile(r'^natemu: mapped (\{.*\})$', re.M)
 # display-boot-console: fbdev's mode (the EDID's preferred, [display]'s default) and the text it must show.
 CONSOLE_MODE = (1024, 768)
 CONSOLE_TEXT = (0.0005, 0.25)        # the share of pixels not the background's colour
@@ -325,7 +324,7 @@ def common(run: Run) -> list:
     errors += [f'guest: {why}' for why in re.findall(r'^(?:DISPLAY|KMS)-FAIL (.*)$', run.serial, re.M)]
     if (bad := re.search(rf'^.*(?:{tkr.FORBIDDEN_RE}).*$', run.serial, re.M)):
         errors.append(f'kernel error: {bad.group(0)!r}')
-    if run.timeout: errors.append(f'timed out: no stop within {VM_SECONDS} s, or the VM ran on after the driver ended')
+    if run.timeout: errors.append(f'timed out: no stop within {control_vm.VM_SECONDS} s, or the VM ran on after the driver ended')
     if run.control.get('error'): errors.append(f'driver: {run.control["error"]}')
     return errors
 
@@ -605,13 +604,13 @@ def judge_rebind(run: Run) -> list:
 
 # ---------------------------------------------------------------- drivers
 
-class Driver(run_control.Driver):
-    """run_control's driver, waiting for one marker line, with the case's output folder for its PNGs."""
+class Driver(control_vm.Driver):
+    """control_vm's driver, waiting for one marker line, with the case's output folder for its PNGs."""
     def __init__(self, sock: Path, serial: Path, process, out: Path):
         super().__init__(sock, serial, process)
         self.out = out
 
-    def until(self, marker: str, seconds: float = READY_SECONDS):
+    def until(self, marker: str, seconds: float = control_vm.READY_SECONDS):
         super().until(lambda t: re.search(rf'^{marker}$', t, re.M), seconds, marker)
 
     def quit_with(self, vm: Control):
@@ -699,26 +698,22 @@ CASES = {
 }
 
 
-def boot(args, name: str, work: Path) -> Run:
-    return run_control.boot(args, name, work, CASES, 'display_case',
-                            lambda sock, serial, process: Driver(sock, serial, process, args.out))
+def boot(vm, name: str, out: Path) -> Run:
+    """`out`: where the case's PNGs go."""
+    return control_vm.attend(vm, name, CASES, 'display_case',
+                              lambda sock, serial, process: Driver(sock, serial, process, out))
 
 
 def prepare(args):
     kms = args.kms_pattern.read_bytes()
     assert kms[:4] == b'\x7fELF' and int.from_bytes(kms[18:20], 'little') == 62, 'kms_pattern: not an x86-64 program'
-    run_control.prepare(args, INIT, MODULES, APPLETS, 'display.cpio', {KMS_PATTERN: args.kms_pattern},
-                        "natemu's Bochs display driven by the stock bochs DRM driver and kms_pattern (tests/devices)")
-
-
-def run(args):
-    import png
-    return run_control.run(args, CASES, boot, (png,))
+    netboot_guest.prepare(args, INIT, MODULES, APPLETS, 'display.cpio',
+                          "natemu's Bochs display driven by the stock bochs DRM driver and kms_pattern (tests/devices)",
+                          {KMS_PATTERN: args.kms_pattern})
 
 
 # ---------------------------------------------------------------- bench (tests/bench/family.toml display-fill)
 
-QCPU = 'Haswell,-pcid,-hle,-rtm,-invpcid,-tsc-deadline,-erms,-mca,-mce,+sha-ni,+adx,+clflushopt,+clwb,+smep,+umip'   # = tools/bench/run.py QCPU (self-checked)
 BENCH_SECONDS = 600
 
 
@@ -730,54 +725,45 @@ def bench_line(serial: str) -> dict:
             'vram_gib_s': b / 2**30 / (vram / 1e9), 'ram_gib_s': b / 2**30 / (ram / 1e9), 'vram_over_ram': vram / ram}
 
 
-def bench(args):
-    """kms_pattern bench under natemu (then `snapshots` PNG snapshots through the socket, timed) or QEMU's bochs-display
-    (TCG, the control group); bench.json in --out (the bench harness makes the folder)."""
-    args.out.mkdir(parents=True, exist_ok=True)
-    words = f'display_case=display-bench bench_bytes={args.bytes}'
-    if args.emu == 'natemu':
-        def drive(d: Driver):
-            vm = d.connect()
-            d.until('READY', BENCH_SECONDS)
-            times = []
-            for _ in range(args.snapshots):
-                t = time.monotonic(); width, height, data = vm.snapshot(timeout=60); times.append(time.monotonic() - t)
-            d.control['snapshot'] = {'count': len(times), 'mean_ms': 1000 * sum(times) / len(times), 'size': [width, height],
-                                     'png_bytes': len(data)}
-            d.quit_with(vm)
-        args.case, args.vcpus = 'display-bench', 1
-        work = args.out / 'natemu'; work.mkdir()
-        r = run_control.boot(args, 'display-bench', work, {'display-bench': types.SimpleNamespace(judge=None, drive=drive, words=(f'bench_bytes={args.bytes}',))},
-                             'display_case', lambda sock, serial, process: Driver(sock, serial, process, args.out))
-        if r.control.get('error'): raise RuntimeError(r.control['error'])
-        result = dict(bench_line(r.serial), snapshot=r.control['snapshot'])
-    else:
-        serial = args.out / 'serial.log'
-        cmd = [str(args.qemu), '-nodefaults', '-machine', 'pc,hpet=off,vmport=off', '-accel', 'tcg,thread=multi', '-cpu', QCPU,
-               '-m', '2048', '-smp', '1', '-kernel', str(args.inputs / 'linux'), '-initrd', str(args.inputs / 'display.cpio'),
-               '-append', f'{CMDLINE} {words}', '-device', 'bochs-display', '-display', 'none', '-monitor', 'none',
-               '-serial', f'file:{serial}', '-no-reboot']
-        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=(args.out / 'stderr.log').open('wb'),
-                             start_new_session=True)
-        end = time.monotonic() + BENCH_SECONDS
-        try:
-            while p.poll() is None and time.monotonic() < end:
-                if serial.exists() and re.search(r'^(READY|DISPLAY-FAIL)', serial.read_text(errors='replace'), re.M): break
-                time.sleep(0.2)
-        finally:
-            stop_group(p)
-        result = bench_line(serial.read_text(errors='replace').replace('\r', '') if serial.exists() else '')
-    result.update(emu=args.emu, bytes_asked=args.bytes)
-    (args.out / 'bench.json').write_text(json.dumps(result, indent=1) + '\n')
-    print(json.dumps(result), flush=True)
-    return 0
+def bench_natemu(vm, out: Path, size: int, snapshots: int) -> dict:
+    """kms_pattern bench under natemu, then `snapshots` PNG snapshots through the socket, timed."""
+    def drive(d: Driver):
+        vm = d.connect()
+        d.until('READY', BENCH_SECONDS)
+        times = []
+        for _ in range(snapshots):
+            t = time.monotonic(); width, height, data = vm.snapshot(timeout=60); times.append(time.monotonic() - t)
+        d.control['snapshot'] = {'count': len(times), 'mean_ms': 1000 * sum(times) / len(times), 'size': [width, height],
+                                 'png_bytes': len(data)}
+        d.quit_with(vm)
+    r = control_vm.attend(vm, 'display-bench', {'display-bench': types.SimpleNamespace(judge=None, drive=drive, words=(f'bench_bytes={size}',))},
+                           'display_case', lambda sock, serial, process: Driver(sock, serial, process, out))
+    if r.control.get('error'): raise RuntimeError(r.control['error'])
+    return dict(bench_line(r.serial), snapshot=r.control['snapshot'])
 
 
+def bench_qemu(qemu: Path, inputs: Path, out: Path, size: int) -> dict:
+    """kms_pattern bench under QEMU's bochs-display (TCG, the control group)."""
+    words = f'display_case=display-bench bench_bytes={size}'
+    serial = out / 'serial.log'
+    cmd = [str(qemu), '-nodefaults', '-machine', 'pc,hpet=off,vmport=off', '-accel', 'tcg,thread=multi', '-cpu', qemu_machine.QCPU,
+           '-m', '2048', '-smp', '1', '-kernel', str(inputs / 'linux'), '-initrd', str(inputs / 'display.cpio'),
+           '-append', f'{control_vm.CMDLINE} {words}', '-device', 'bochs-display', '-display', 'none', '-monitor', 'none',
+           '-serial', f'file:{serial}', '-no-reboot']
+    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=(out / 'stderr.log').open('wb'),
+                         start_new_session=True)
+    end = time.monotonic() + BENCH_SECONDS
+    try:
+        while p.poll() is None and time.monotonic() < end:
+            if serial.exists() and re.search(r'^(READY|DISPLAY-FAIL)', serial.read_text(errors='replace'), re.M): break
+            time.sleep(0.2)
+    finally:
+        stop_group(p)
+    return bench_line(serial.read_text(errors='replace').replace('\r', '') if serial.exists() else '')
 
 
 def self_check():
     subprocess.run(['sh', '-n'], input=INIT, text=True, check=True)
-    assert f"QCPU = '{QCPU}'" in (Path(__file__).resolve().parents[2] / 'tools/bench/run.py').read_text(), 'QCPU differs from tools/bench/run.py'
     assert '@' not in INIT, 'a placeholder left in INIT'
     for name in CASES:
         assert f'\n  {name}) case_{name.replace("-", "_")};;\n' in INIT, f'{name}: no dispatch line in INIT'
@@ -998,25 +984,7 @@ def main():
     sub = parser.add_subparsers(dest='command', required=True)
     prep = sub.add_parser('prepare')
     for name in ('kernel-deb', 'kernel', 'busybox-deb', 'kms-pattern', 'out'): prep.add_argument('--' + name, type=Path, required=True)
-    runner = sub.add_parser('run')
-    for name in ('natemu', 'launch', 'inputs', 'out'): runner.add_argument('--' + name, type=Path, required=True)
-    runner.add_argument('--lock', type=Path, default=VM_LOCK, help='the VM lock file, held shared (default: the state root\'s)')
-    runner.add_argument('--case', choices=sorted(CASES), required=True)
-    runner.add_argument('--vcpus', type=int, default=1)
-    sub.add_parser('self-check')
-    b = sub.add_parser('bench')
-    b.add_argument('--emu', choices=('natemu', 'qemu'), required=True)
-    for name in ('inputs', 'out'): b.add_argument('--' + name, type=Path, required=True)
-    for name in ('natemu', 'launch', 'qemu'): b.add_argument('--' + name, type=Path)
-    b.add_argument('--bytes', type=int, default=1 << 30)
-    b.add_argument('--snapshots', type=int, default=100)
-    b.add_argument('--natemu-set', dest='set', action='append', default=[], metavar='KEY=VALUE',
-                   help="natemu's --set, over the launch file (the bench harness adds the platform devices off)")
-    args = parser.parse_args()
-    if args.command == 'bench': return bench(args)
-    if args.command == 'prepare': return prepare(args)
-    if args.command == 'self-check': return self_check()
-    return run(args)
+    return prepare(parser.parse_args())
 
 
 if __name__ == '__main__':

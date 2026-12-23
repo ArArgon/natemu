@@ -4,18 +4,15 @@
 - `on` / `off`: baseline EL1 Tier-0-only compilation vs `fexc`-only fallback.
 - `handoff`: straight-line blocks with an instruction only `fexc` compiles (FP, DIV) go to it whole: exact results,
   entered at the top and at the FP instruction, and no Tier-0 block for the integer prefix.
-
-Writes DIR/tier0.json and DIR/results.json; exit status 1 on any failure.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-from testkit import program_harness  # noqa: E402
-from testkit.launchfile import LaunchFile  # noqa: E402
-import testkit.results as tkr  # noqa: E402
-import argparse, json
+from dataclasses import dataclass  # noqa: E402
+from testkit.driver import Check, Driver, Group, Run  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
-import programs as P, run_slice3_vm as s3, smp  # noqa: E402
+import programs as P, smp  # noqa: E402
+from testkit import program_harness  # noqa: E402
 
 CODE = 0x110000
 CROSS_PAGE = 0x111ffe  # 5-byte `add eax, 0x1234` crosses into 0x112000 -> Tier-0 declines, FEX compiles
@@ -116,27 +113,7 @@ def _build_handoff_program():
     return '\n'.join(lines) + '\n', end_rip
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path, required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, required=True)
-    ap.add_argument('--mode', choices=('on', 'off', 'handoff'), required=True)
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    host, release_rt = program_harness.release_build()
-    lf = LaunchFile.load(a.launch)
-    rt = lf.get('engine.runtime')
-    runtime = pathlib.Path(rt) if rt else release_rt
-
-    if a.mode in ('on', 'off'):
-        text, end_rip = _build_program()
-    else:
-        text, end_rip = _build_handoff_program()
-
-    work = a.out / 'work' / a.mode
-    rc, out, err = s3.driver(host, runtime, a.fexc, text, work, ['--compile-deadline-ms', '30000'],
-                             timeout=60, shape=True, launch=a.launch)
+def _problems(mode, rc, out, err, end_rip):
     problems = []
     if rc != 0 or not out:
         problems.append(f'driver exit {rc}: {err.strip()[-600:]}')
@@ -148,11 +125,11 @@ def main():
             g = {r: smp.num(c['gpr'][idx]) for idx, r in enumerate(P.REGS)}
             k1 = c['stats']['k1']
             t0 = k1.get('tier0')
-            if a.mode in ('on', 'off'):
+            if mode in ('on', 'off'):
                 want_rax = (64 * 65 // 2) + 0x1234
                 if g['rax'] != want_rax or g['rbx'] != 64:
                     problems.append(f"wrong result: rax={g['rax']:#x} (want {want_rax:#x}), rbx={g['rbx']} (want 64)")
-                if a.mode == 'off':
+                if mode == 'off':
                     if t0 is not None:
                         problems.append(f'tier0={t0}, want omitted when debug.translation.tier0 = false')
                 else:
@@ -167,15 +144,22 @@ def main():
                 # Tier-0 compiles the two setup blocks; a third would be the integer prefix of `fp`, `quot` or `top`.
                 if not t0 or t0['blocks_compiled'] != 2 or t0['stop_index'].get('0f_2a') != 3 or t0['stop_index'].get('f7') != 1:
                     problems.append(f'tier0={t0}, want blocks_compiled 2 and the stops 0f_2a 3 (fp, top, mid), f7 1 (quot)')
-    tag = f'tier0-{a.mode}'
-    print(f"{tag}: {'ok' if not problems else problems}", flush=True)
-    report = [{'name': tag, 'problems': problems}]
-    failures = [f'{tag}: {p}' for p in problems]
-    (a.out / 'tier0.json').write_text(json.dumps({'report': report}, indent=1) + '\n')
-    tkr.from_report(report, failures).write(a.out / 'results.json')
-    return int(bool(failures))
+    return problems
 
 
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
+class Tier0(Driver):
+    @dataclass
+    class Params:
+        mode: str           # on, off or handoff
+
+    def groups(self, ctx, case):
+        mode = case.params.mode
+        text, end_rip = {'on': _build_program, 'off': _build_program, 'handoff': _build_handoff_program}[mode]()
+        run = Run(mode, text, (*program_harness.CODE_SHAPE, '--compile-deadline-ms', '30000'), deadline=60)
+        yield Group(f'tier0-{mode}', runs=(run,), data=end_rip)
+
+    def judge(self, ctx, case, group, results):
+        mode = case.params.mode
+        r = results[mode]
+        problems = _problems(mode, r.status, r.report, r.stderr, group.data)
+        yield Check(group.name, 'fail' if problems else 'match', problems)

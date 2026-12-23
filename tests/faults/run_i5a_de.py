@@ -2,9 +2,6 @@
 """MXCSR.DE (denormal operand) per SSE form (boot-features plan, chunk I5a), judged by the SDM's exception tables: QEMU 7.2
 never sets DE, so it cannot arbitrate.
 
-    tests/faults/run_i5a_de.py --fexc FEXC --out DIR [--max-block N]
-    python3 tests/faults/run_i5a_de.py --self-check        (no VM: the case tags and the judging rule's mutation checks)
-
 Expected (SDM Vol.2, each instruction's "SIMD Floating-Point Exceptions"; Vol.1 4.9.2 and 11.5.2 precedence; every exception
 masked): DE is set when an operand the instruction computes on is a denormal and MXCSR.DAZ is 0, for the forms that list
 Denormal (add/sub/mul/div/min/max/sqrt, horizontal and alternating adds, compares and (U)COMIS, DPPS/DPPD on selected elements,
@@ -17,11 +14,10 @@ masked is judged against the documented deviation `masked-sse-de` (DE missing, t
 there fails, and so does any other result; everywhere else every case is judged as the SDM says.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-from testkit import program_harness  # noqa: E402
-import argparse, json, pathlib, struct, subprocess, sys
+import pathlib, struct, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools/reference'))
-import run_slice1_vm as vm1, ref, fp_deviations as dev
+import ref, fp_deviations as dev
 
 D = 0x200000
 F32 = dict(one=0x3f800000, den=0x00000001, qnan=0x7fc00000, zero=0)
@@ -153,56 +149,3 @@ def self_check():
     if n != TAGGED: sys.exit(f'run_i5a_de self-check FAILED: {n} tagged cases, expected {TAGGED}')
     dev.self_check(next(t for t in tags if t['tag']), next(t for t in tags if not t['tag'] and t['want'] & 2 == 0), 'run_i5a_de')
     print(f'{len(cs)} cases, {n} tagged masked-sse-de')
-
-
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--fexc', type=pathlib.Path); ap.add_argument('--out', type=pathlib.Path)
-    ap.add_argument('--launch', type=pathlib.Path, help='the launch file (the framework renders it from the case\'s family.toml)')
-    ap.add_argument('--max-block', type=int); ap.add_argument('--no-build', action='store_true')
-    ap.add_argument('--self-check', action='store_true')
-    a = ap.parse_args()
-    if a.self_check: return self_check()
-    if not (a.fexc and a.out and a.launch): ap.error('--fexc, --out and --launch are required')
-    host, runtime = (ROOT / 'target/release/natemu-host', ROOT / 'target/aarch64-unknown-none/release/natemu-runtime') if a.no_build else program_harness.release_build()
-    cs = cases()
-    mem, lines = bytearray(0x40 * len(cs) + 0x40), []
-    for i, (name, text, x, y, mx, _, _) in enumerate(cs):
-        base = 0x40 * i
-        mem[base:base + 16], mem[base + 16:base + 32] = vec(32 if len(x) == 4 else 64, x), vec(32 if len(y) == 4 else 64, y)
-        struct.pack_into('<I', mem, base + 32, mx)
-        for tag, at in (('@mid', 40), ('@tmp', 48), ('@y1', 24), ('@mx', 32)): text = text.replace(tag, str(D + base + at))
-        lines += [f'ldmxcsr dword ptr [{D + base + 32}]', f'movdqu xmm1, xmmword ptr [{D + base}]',
-                  f'movdqu xmm2, xmmword ptr [{D + base + 16}]'] + text.split('\n') + [f'stmxcsr dword ptr [{D + base + 36}]']
-    code = ref.assemble('\n'.join(lines + ['hlt']))
-    a.out.mkdir(parents=True, exist_ok=True)
-    desc = f"rip 0x100000\nrflags 0x2\ngpr {' '.join(['0x0'] * 4 + ['0x301000'] + ['0x0'] * 11)}\ncode {code.hex()}\nmemory {D:#x} {mem.hex()}\nsse 1\n"
-    (a.out / 'program.txt').write_text(desc)
-    run = subprocess.run(program_harness.command(host, runtime, a.fexc, a.out / 'program.txt', a.out, a.launch) + ([str(a.max_block)] if a.max_block else []) +
-                         vm1.CODE_SHAPE, capture_output=True, text=True)
-    if run.returncode: sys.exit(f'driver: {run.stderr[-500:]}')
-    d = json.loads(run.stdout); got = bytes.fromhex(d['memory'][0]['data'])
-    if not vm1.at_hlt(d, 0x100000 + len(code) - 1): sys.exit(f"stopped {d['stop']} {d['reason']} at {d['rip']}")
-    counts, results = dev.Counts(), []
-    for i, (name, text, x, y, mx, de, mid) in enumerate(cs):
-        out = struct.unpack_from('<I', got, 0x40 * i + 36)[0]
-        m = mx_of(mx, de)
-        kind, why = dev.mxcsr_verdict(m, d, (mx & ~2) | out & 2)      # DE only
-        counts.add(kind, m['tag'])
-        results.append({'case': name, 'mxcsr_in': hex(mx), 'mxcsr_out': hex(out), 'de_expected': de, 'tag': m['tag'], 'outcome': kind, 'ok': kind != 'fail'})
-        if kind == 'fail': print('MISMATCH', name, f'MXCSR {out:#x}, DE expected {de}' + (f': {why}' if why else ''))
-        if mid is not None:   # the STMXCSR in the middle of a sequence (expected DE clear: no deviation applies)
-            got_mid = struct.unpack_from('<I', got, 0x40 * i + 40)[0]
-            kind, why = dev.mxcsr_verdict(mx_of(mx, mid), d, (mx & ~2) | got_mid & 2)
-            counts.add(kind, None)
-            if kind == 'fail': print('MISMATCH', name, '(STMXCSR in the middle)', f'MXCSR {got_mid:#x}, DE expected {mid}' + (f': {why}' if why else ''))
-            bad_mid = kind == 'fail'
-            results[-1]['mid_ok'] = not bad_mid
-    dev.write_results(a.out / 'results.json', results)
-    print(f"afp {d.get('afp')}, fp {d.get('fp')}: " + counts.line().replace('cases,', f'cases ({len(FORMS)} forms),', 1))
-    bad = counts.bad
-    sys.exit(1 if bad else 0)
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    main()

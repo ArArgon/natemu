@@ -13,7 +13,7 @@ report the same `natemu` build hash (`f65a93df…`). Only `desktop-kde-browser-p
 it was run at `29426291` in a new checkout (`~/natemu-ubase`, cloned from a bundle of `main`).
 
 Selections, as the S-steps ran them: guest benchmarks through `--tier bench` with their `family.toml` node ids
-(4 vCPUs through `TESTKIT_BENCH_VCPUS=4`, as the runs' `vcpus` fields show), the desktop case through
+(4 vCPUs through `TESTKIT_BENCH_VCPUS=4`, today `--set machine.vcpus=4`, as the runs' `vcpus` fields show), the desktop case through
 `tools/natemu-test run tests/bench -k "desktop-kde-browser-profile and not warm"` (the `perf` and `profile` residents).
 
 | case | vCPUs | run id | checkout (M4) | commit | date | headline |

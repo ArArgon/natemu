@@ -6,19 +6,27 @@ ST slots' reserved bytes, the MXCSR QEMU leaves for RFBM = AVX alone) are compar
 `expected(prog, mask)` -> the state smp.parse_dump gives, with the masked bytes zero (the runner's view). Equal to QEMU
 11.1.2's answers (tests/system/test_i5b_expected.py, tools/reference/crosscheck/i5b.json). `expected(prog, mask,
 'masked-x87-de')`: the state fast mode gives on a Mac without AFP (tests/lib/fp_deviations.py), where an FLD of a denormal
-m64 sets no DE; `deviation(prog, mask)` names that class for a program whose expected state it changes."""
+m64 sets no DE; `deviation(prog, mask)` names that class for a program whose expected state it changes.
+`after(case, before, data)`: the state after the last instruction of a `faults` case that runs without a fault.
+XSAVEC and the compacted XRSTOR (Vol.1 13.10, 13.8.2) are used there only: QEMU 11.1.2 has neither."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import pathlib, re, struct, sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
 import expect, smp  # noqa: E402
-import run_i5b as I  # noqa: E402
 
+CODE, D, SIZE, STACK = 0x110000, 0x200000, 0x4000, 0x3e1800
 M = (1 << 64) - 1
 MXCSR_MASK = 0xffff           # the profile's (DAZ supported)
 START_CR4 = 0x20              # the stub's: PAE
 CPUID_D = lambda xcr0: (7, 832 if xcr0 & 4 else 576, 832, 0)       # leaf 0DH.0: supported XCR0, size for XCR0, maximum size
+
+
+def fxm(off, x87=True):
+    """The bytes of a legacy region at `off` QEMU and natemu legitimately differ in: FOP, FIP, FCS, FDP, FDS (QEMU tracks
+    them; natemu stores 0, I6 deviation 8) and each ST slot's reserved bytes 10..15 (QEMU leaves them, natemu writes 0)."""
+    return [(off + 6, 18)] + [(off + 32 + 16 * k + 10, 6) for k in range(8)] if x87 else []
 
 
 def f80(d):
@@ -45,7 +53,7 @@ class State:
     def __init__(self, d, masked_x87_de=False):
         self.masked_x87_de = masked_x87_de                             # fp_deviations `masked-x87-de`: no DE from a memory operand
         self.mem = bytearray(d)
-        self.g = {r: 0 for r in smp.REGS}; self.g.update(rdi=I.D, rsp=I.STACK)
+        self.g = {r: 0 for r in smp.REGS}; self.g.update(rdi=D, rsp=STACK)
         self.flags, self.cr4, self.xcr0 = 0x2, START_CR4, 1
         self.fcw, self.fsw, self.top = 0x37f, 0, 0
         self.r = [(0, 0)] * 8                                          # physical registers (power-up +0.0)
@@ -152,6 +160,26 @@ class State:
                 for k in range(16): self.put(o + 576 + 16 * k, self.ymmh[k])
             bv = struct.unpack('<Q', self.get(o + 512, 8))[0]
             self.put(o + 512, struct.pack('<Q', bv | rfbm))                              # XINUSE: every component in use
+        elif op == 'xsavec':     # RFBM & XINUSE, each component's exact initial state not in use (natemu's choice, xsave.rs)
+            o = self.addr(a[0]); rfbm = self.g['rax'] & 7 & self.xcr0
+            init = [self.fcw == 0x37f and not self.fsw_word() and not any(self.full) and not any(m for m, _ in self.r),
+                    self.mxcsr == 0x1f80 and not any(map(any, self.xmm)), not any(map(any, self.ymmh))]
+            bv = sum(1 << k for k in range(3) if rfbm >> k & 1 and not init[k])
+            if bv & 1: self.legacy_x87(o)
+            if bv & 2: self.mxcsr_out(o); self.xmm_out(o)
+            if bv & 4:
+                for k in range(16): self.put(o + 576 + 16 * k, self.ymmh[k])
+            self.put(o + 512, struct.pack('<QQ', bv, 1 << 63 | rfbm))
+        elif op == 'xrstor' and self.get(self.addr(a[0]) + 527, 1)[0] & 0x80:       # XCOMP_BV[63]: the compacted form
+            o = self.addr(a[0]); rfbm = self.g['rax'] & 7 & self.xcr0
+            bv, comp = struct.unpack('<QQ', self.get(o + 512, 16))
+            bv &= comp
+            if rfbm & 1: self.load_x87(o) if bv & 1 else self.init_x87()
+            if rfbm & 2:
+                self.mxcsr = struct.unpack('<I', self.get(o + 24, 4))[0] if bv & 2 else 0x1f80
+                if bv & 2: self.xmm_in(o)
+                else: self.xmm = [bytes(16)] * 16
+            if rfbm & 4: self.ymmh = [self.get(o + 576 + 16 * k, 16) if bv & 4 else bytes(16) for k in range(16)]
         elif op == 'xrstor':
             o = self.addr(a[0]); rfbm = (self.g['rax'] & 0xffffffff | (self.g['rdx'] & 0xffffffff) << 32) & self.xcr0
             bv = struct.unpack('<Q', self.get(o + 512, 8))[0]
@@ -173,7 +201,7 @@ def expected(prog, mask, deviation=None):
     data = bytearray(s.mem)
     for off, n, *_ in mask: data[off:off + n] = bytes(n)             # the runner's view: masked bytes zero on both sides
     regs = {r: v for r, v in s.g.items()}
-    return expect.state(prog, [dict(regs, rflags=s.flags, fault=None)], [(I.D, bytes(data))])
+    return expect.state(prog, [dict(regs, rflags=s.flags, fault=None)], [(D, bytes(data))])
 
 
 def deviation(prog, mask):
@@ -181,3 +209,102 @@ def deviation(prog, mask):
     expected state, derived from the model and never written by hand: `masked-x87-de` where a denormal m64 operand's DE
     reaches the final state (fxsave-full-stack: the prelude's FLD of 2^-1060, then FXSAVE), else None."""
     return 'masked-x87-de' if expected(prog, mask) != expected(prog, mask, 'masked-x87-de') else None
+
+
+# ---- the `faults` cases that run (no fault) ----------------------------------------------------------------------------
+FLAGS = 0x8d5                                                         # CF PF AF ZF SF OF
+CF_ONLY = FLAGS & ~1                                                  # the flags a BT* leaves undefined or as they were
+
+
+class After(State):
+    """One instruction from a given state. Its memory operand is written `[rdi + offset]`, an offset into the data region,
+    whatever registers and prefixes the real instruction reaches it by."""
+    undefined = 0                                                    # flags not compared
+    pushed = None                                                    # the quadword a PUSH leaves at [RSP]
+
+    def arith(self, x, y, sub=False):
+        """The flags of a 64-bit ADD x + y or SUB/CMP x - y; its result."""
+        r = (x - y if sub else x + y) & M
+        over = (x ^ y) & (x ^ r) if sub else ~(x ^ y) & (x ^ r)
+        self.flags = self.flags & ~FLAGS | (x < y if sub else x + y > M) | (bin(r & 0xff).count('1') % 2 == 0) << 2 | \
+            (x ^ y ^ r) & 0x10 | (r == 0) << 6 | (r >> 63) << 7 | (over >> 63 & 1) << 11
+        return r
+
+    def q(self, o): return struct.unpack('<Q', self.get(o, 8))[0]
+    def putq(self, o, v): self.put(o, struct.pack('<Q', v & M))
+
+    def run(self, line):
+        """The instructions `faults` cases use beside State's, by the SDM."""
+        op, _, rest = line.removeprefix('lock ').partition(' ')
+        a = [x.strip() for x in rest.split(',')] if rest else []
+        at = self.addr(line) if '[rdi' in line else None
+        reg = self.g.get(a[-1]) if a else None
+        if op == 'mov' and a[0] == 'rax' and at is not None: self.g['rax'] = self.q(at)
+        elif op == 'mov' and a[0].startswith('qword'): self.putq(at, reg)
+        elif op == 'add' and at is None: self.g[a[0]] = self.arith(self.g[a[0]], reg)
+        elif op == 'add': self.putq(at, self.arith(self.q(at), int(a[1], 0) if reg is None else reg))
+        elif op in ('btr', 'bts'):                                   # a bit string: the bit offset reaches past the operand
+            bit = int(a[1], 0) if reg is None else reg
+            at += 8 * (bit >> 6); v, b = self.q(at), 1 << (bit & 63)
+            self.putq(at, v | b if op == 'bts' else v & ~b)
+            self.flags, self.undefined = self.flags & ~1 | (v & b != 0), CF_ONLY
+        elif op == 'xlat': self.g['rax'] = self.g['rax'] & ~0xff | self.mem[at + (self.g['rax'] & 0xff)]
+        elif op == 'lodsq': self.g['rax'] = self.q(at); self.g['rsi'] += 8
+        elif op == 'stosq': self.putq(at, self.g['rax']); self.g['rdi'] += 8
+        elif op == 'scasq': self.arith(self.g['rax'], self.q(at), sub=True); self.g['rdi'] += 8
+        elif op in ('movsq', 'cmpsq'):                               # the second operand at +0x1800
+            if op == 'movsq': self.putq(0x1800, self.q(at))
+            else: self.arith(self.q(at), self.q(0x1800), sub=True)
+            self.g['rsi'] += 8; self.g['rdi'] += 8
+        elif op == 'push': self.pushed = reg if at is None else self.q(at); self.g['rsp'] -= 8
+        elif op == 'pop':                                            # (its quadword is RCX's, pushed just before)
+            if at is not None: self.putq(at, self.g['rcx'])
+            self.g['rsp'] += 8
+        elif op == 'clwb': pass
+        else: super().run(line)
+
+
+def quads(report, k):
+    """A report's 16 registers `xmm` or `ymmh` (two quadwords each) as bytes."""
+    v = [smp.num(x) for x in report[k]]
+    return [struct.pack('<2Q', *v[2 * r:2 * r + 2]) for r in range(16)]
+
+
+def after(case, before, data):
+    """The state after `case`'s last instruction (`case['does']` where that is written otherwise), from natemu's own state just
+    before it: `before`, its report of the program cut there, and `data`, the data region then. The x87 registers, which a
+    report does not give whole, come from the case's prefix (none of the lines after it touches them)."""
+    s = After(case['d'])
+    for line in case['prefix']: s.run(line)
+    s.g = dict(zip(smp.REGS, map(smp.num, before['gpr'])))
+    s.flags, s.mem, s.mxcsr = smp.num(before['rflags']), bytearray(data), smp.num(before['mxcsr'])
+    s.xmm, s.ymmh = quads(before, 'xmm'), quads(before, 'ymmh')
+    line = case.get('does') or case['lines'][-1]
+    s.run(line)
+    op, rfbm = line.split()[0], s.g['rax'] & s.xcr0
+    if op.startswith('fxsave') or op.startswith('xsave') and rfbm & 1:       # natemu's zeros where it keeps no state
+        for off, n in fxm(s.addr(line)): s.put(off, bytes(n))
+    return s
+
+
+def after_problems(case, before, data0, got, data):
+    """The differences between natemu's report of the whole program (`got`, `data`) and `after`."""
+    s, out = after(case, before, data0), []
+    def same(what, value, want):
+        if value != want: out.append(f'{what} {value} != {want}')
+    for r, v in zip(smp.REGS, got['gpr']): same(r, hex(smp.num(v)), hex(s.g[r] & M))
+    seen = FLAGS & ~s.undefined
+    same('rflags', hex(smp.num(got['rflags']) & seen), hex(s.flags & seen))
+    same('mxcsr', hex(smp.num(got['mxcsr'])), hex(s.mxcsr))
+    for k, want in (('xmm', s.xmm), ('ymmh', s.ymmh)):
+        for r, v in enumerate(quads(got, k)): same(f'{k}{r}', v.hex(), want[r].hex())
+    if 'rstor' in (case.get('does') or case['lines'][-1]): same('fcw, top', (smp.num(got['x87']['fcw']), got['x87']['top']), (s.fcw, s.top))
+    else: same('x87', got['x87'], before['x87'])
+    if data != s.mem:
+        j = next(k for k in range(len(data)) if data[k] != s.mem[k])
+        out.append(f'memory at +{j:#x}: {data[j]:#04x} != {s.mem[j]:#04x}')
+    if s.pushed is not None:
+        stack = next(m for m in got['memory'] if smp.num(m['addr']) == STACK - 0x1000)['data']
+        k = 2 * ((s.g['rsp'] & M) - (STACK - 0x1000))
+        same('[rsp]', hex(int.from_bytes(bytes.fromhex(stack[k:k + 16]), 'little')), hex(s.pushed))
+    return out

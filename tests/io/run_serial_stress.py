@@ -7,7 +7,6 @@ counterfactual, not a UART fix or a production performance benchmark.
 """
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import testkit.results as tkr  # noqa: E402
-import argparse
 import copy
 import fcntl
 import hashlib
@@ -20,10 +19,10 @@ import shutil
 import subprocess
 import tempfile
 import time
-import run_virtio_rng as rng
+import debian_kernel
 from testkit.launch import Natemu
 from testkit.launchfile import LaunchFile
-from io_common import digest, write_json, ROOT, VM_LOCK
+from io_common import digest, write_json, ROOT
 from testkit.cache import clone
 BUSYBOX_SHA='7ae95c260622412ceba6eb9f45d68f616cdc091a1d71d6c0a08b5875bb2c31dd'
 PAYLOAD_BYTES=4_656_640
@@ -184,7 +183,7 @@ def init(data,cpu_load=False):
         text=text.replace("echo SERIAL-STRESS-DMESG-BEGIN",LOAD_FINISH+"echo SERIAL-STRESS-DMESG-BEGIN")
         # Drain the final queued payload tail before the measured overlap endpoint; no per-burst pacing.
         text=text.replace("echo SERIAL-STRESS-PAYLOAD-END","stty -F /dev/console opost onlcr || fail load-payload-drain\necho SERIAL-STRESS-PAYLOAD-END")
-    for key,value in {'KVER':rng.KVER,'BYTES':len(data),'SHA':hashlib.sha256(data).hexdigest(),'CHUNKS':(len(data)+CHUNK-1)//CHUNK,'CHUNK':CHUNK}.items():text=text.replace('@'+key+'@',str(value))
+    for key,value in {'KVER':debian_kernel.KVER,'BYTES':len(data),'SHA':hashlib.sha256(data).hexdigest(),'CHUNKS':(len(data)+CHUNK-1)//CHUNK,'CHUNK':CHUNK}.items():text=text.replace('@'+key+'@',str(value))
     return text
 
 def stress_pin(a):
@@ -203,7 +202,7 @@ def stress_pin(a):
 def prepare(a):
     origin=a.matrix_inputs.resolve(strict=True);pin=json.loads((origin/'inputs.json').read_text())
     kernel=origin/'linux';busybox=origin/'rootfs/bin/busybox'
-    if digest(kernel)!=rng.KERNEL_SHA or pin['outputs']['linux']!=rng.KERNEL_SHA:raise ValueError('pinned kernel mismatch')
+    if digest(kernel)!=debian_kernel.KERNEL_SHA or pin['outputs']['linux']!=debian_kernel.KERNEL_SHA:raise ValueError('pinned kernel mismatch')
     if digest(busybox)!=BUSYBOX_SHA or pin['rootfs']['bin/busybox']['sha256']!=BUSYBOX_SHA:raise ValueError('pinned BusyBox mismatch')
     stress=stress_pin(a) if a.cpu_load else None
     if a.stress_provenance is not None and not a.cpu_load:raise ValueError('--stress-provenance needs --cpu-load')
@@ -223,12 +222,12 @@ def prepare(a):
     helper=Path(__file__).with_name('mkcpio.py')
     if not helper.is_file():helper=ROOT/'tools/play/mkcpio.py'
     spec=importlib.util.spec_from_file_location('serial_mkcpio',helper);module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module);module.main(str(root),str(a.out/'serial.cpio'))
-    sources=(Path(__file__),Path(rng.__file__),helper)
+    sources=(Path(__file__),Path(debian_kernel.__file__),helper)
     oracle=a.out/'oracle';oracle.mkdir()
     for p in sources:shutil.copyfile(p,oracle/p.name)
     shutil.copyfile(origin/'inputs.json',a.out/'prior-inputs.json')
     wire=data.replace(b'\n',b'\r\n')
-    write_json(a.out/'inputs.json',{'purpose':__doc__,'kernel':rng.KVER,'cpus':4,'cpu_load':a.cpu_load,'stress':stress,'payload_factor':a.factor,'payload_bytes':len(data),'payload_sha256':hashlib.sha256(data).hexdigest(),'wire_bytes':len(wire),'wire_sha256':hashlib.sha256(wire).hexdigest(),
+    write_json(a.out/'inputs.json',{'purpose':__doc__,'kernel':debian_kernel.KVER,'cpus':4,'cpu_load':a.cpu_load,'stress':stress,'payload_factor':a.factor,'payload_bytes':len(data),'payload_sha256':hashlib.sha256(data).hexdigest(),'wire_bytes':len(wire),'wire_sha256':hashlib.sha256(wire).hexdigest(),
         'paced':{'chunk_bytes':CHUNK,'sleep_seconds':0.05},'origin':{'path':str(origin),'manifest_sha256':digest(origin/'inputs.json')},
         'sources':{str(p):digest(p) for p in sources},'outputs':{name:digest(a.out/name) for name in ('linux','serial.cpio','rootfs/payload','rootfs/init','rootfs/heartbeat','rootfs/bin/busybox','rootfs/inputs.sha256','prior-inputs.json',*(['rootfs/bin/stress-ng','rootfs/load-worker','rootfs/load-observer'] if a.cpu_load else []))}})
 
@@ -257,7 +256,7 @@ def judge(raw,mode,expected,cpu_load=False):
         actual=raw[starts[0].end():ends[0].start()];wire=expected.replace(b'\n',b'\r\n')
         need(actual==wire,'exact raw payload bytes (including CRLF)')
         metrics.update(payload_bytes=len(actual),payload_sha256=hashlib.sha256(actual).hexdigest(),expected_wire_sha256=hashlib.sha256(wire).hexdigest())
-    need(re.findall(r'^SERIAL-STRESS-BEGIN mode=(\S+) cpus=(\d+) online=(\S+) kernel=(\S+)$',text,re.M)==[(mode,'4','0-3',rng.KVER)],'mode/kernel/all4-online binding')
+    need(re.findall(r'^SERIAL-STRESS-BEGIN mode=(\S+) cpus=(\d+) online=(\S+) kernel=(\S+)$',text,re.M)==[(mode,'4','0-3',debian_kernel.KVER)],'mode/kernel/all4-online binding')
     need(text.splitlines().count('SERIAL-STRESS-PASS')==1,'guest pass')
     done=re.findall(r'^SERIAL-STRESS-OUTPUT-DONE uptime=([0-9]+\.[0-9]+)$',text,re.M)
     records={}
@@ -351,7 +350,7 @@ def self_check():
     records={'irq-before':'4: 0 0 1 0 IO-APIC 4-edge ttyS0\n','irq-after':'4: 0 0 500 0 IO-APIC 4-edge ttyS0\n',
         'softirq-before':'TIMER: 1 1 1 1\nRCU: 2 2 2 2\n','softirq-after':'TIMER: 5 5 5 5\nRCU: 6 6 6 6\n','termios':'opost onlcr\n'}
     for v in range(4):records['live-'+str(v)]=''.join(f'cpu={v} sample={i} uptime={i+1:.2f} pid={20+v} start=100 current={v} ticks={i}\n' for i in range(6))
-    before=f'SERIAL-STRESS-BEGIN mode=unpaced cpus=4 online=0-3 kernel={rng.KVER}\nSERIAL-STRESS-PAYLOAD-BEGIN bytes={len(data)} sha256={hashlib.sha256(data).hexdigest()} uptime=2.00\n'.encode().replace(b'\n',b'\r\n')
+    before=f'SERIAL-STRESS-BEGIN mode=unpaced cpus=4 online=0-3 kernel={debian_kernel.KVER}\nSERIAL-STRESS-PAYLOAD-BEGIN bytes={len(data)} sha256={hashlib.sha256(data).hexdigest()} uptime=2.00\n'.encode().replace(b'\n',b'\r\n')
     after='SERIAL-STRESS-PAYLOAD-END\nSERIAL-STRESS-OUTPUT-DONE uptime=4.00\n'+''.join(f'SERIAL-STRESS-RECORD-BEGIN {n}\n{t}SERIAL-STRESS-RECORD-END {n}\n' for n,t in records.items())+'SERIAL-STRESS-PASS\n'
     good=before+wire+after.encode().replace(b'\n',b'\r\n');assert not judge(good,'unpaced',data)[0],judge(good,'unpaced',data)[0]
     corruptions=[good.replace(wire,wire[:-1],1),good.replace(wire,wire+b'x',1),good.replace(wire,wire.replace(b'0',b'1',1),1),good.replace(wire,wire+b'rcu: INFO: rcu_preempt detected stalls on CPUs/tasks:\r\n',1),good.replace(b'cpu=2 sample=3',b'cpu=2 sample=9'),good.replace(b'current=2',b'current=1'),good.replace(b'RCU: 6 6 6 6',b'RCU: 2 2 2 2'),good.replace(b'SERIAL-STRESS-PASS',b'NO-PASS'),good+before,good.replace(b'cpus=4',b'cpus=2')]
@@ -461,10 +460,10 @@ def run(a):
                         if line.startswith(b'SERIAL-STRESS-'):
                             markers.append({'host_seconds':time.monotonic()-began,'line':line.decode(errors='replace').rstrip('\r')})
                 limited=sum(f.stat().st_size for f in a.out.glob('*.log'))>LOG_BOUND;timeout=time.monotonic()-began>=240
-                if timeout or limited:vm.stop();break
+                if timeout or limited:break
                 try:process.wait(timeout=0.25)
                 except subprocess.TimeoutExpired:pass
-        except BaseException:vm.stop();raise
+        finally:vm.stop()                       # also one that ended by itself: it confirms its settings
     raw=(a.out/'serial.log').read_bytes() if (a.out/'serial.log').exists() else b''
     limited |= sum(f.stat().st_size for f in a.out.glob('*.log'))>LOG_BOUND
     try:errors,metrics,records=judge(raw,a.mode,expected,pin.get('cpu_load',False))
@@ -478,20 +477,3 @@ def run(a):
     for name,text in records.items():(exported/name).write_text(text)
     result={'pass':not errors,'errors':errors,'mode':a.mode,'cpu_load':pin.get('cpu_load',False),'returncode':process.returncode,'timeout':timeout,'log_limit':limited,'seconds':time.monotonic()-began,'host_time':timing,'serial_sha256':hashlib.sha256(raw).hexdigest(),'metrics':metrics,'markers':markers}
     write_json(a.out/'result.json',result);tkr.from_errors(errors).write(a.out/'results.json');print(json.dumps(result),flush=True);return int(bool(errors))
-
-
-def main():
-    p=argparse.ArgumentParser(description=__doc__);sub=p.add_subparsers(dest='command',required=True)
-    sub.add_parser('self-check')
-    prep=sub.add_parser('prepare');prep.add_argument('--matrix-inputs',type=Path,required=True);prep.add_argument('--out',type=Path,required=True);prep.add_argument('--factor',type=int,choices=(1,3),default=1);prep.add_argument('--cpu-load',action='store_true');prep.add_argument('--stress',type=Path);prep.add_argument('--stress-source',type=Path)
-    prep.add_argument('--stress-provenance',type=Path,help="the framework's stress-ng build (tools/io/stress-ng's provenance.json): its binary_sha256 replaces STRESS_SHA")
-    runp=sub.add_parser('run');runp.add_argument('--mode',choices=('unpaced','paced'),required=True)
-    for name in ('inputs','natemu','launch','out'):runp.add_argument('--'+name,type=Path,required=True)
-    runp.add_argument('--lock',type=Path,default=VM_LOCK)
-    a=p.parse_args()
-    if a.command=='self-check':self_check();return 0
-    if a.command=='prepare':prepare(a);return 0
-    return run(a)
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    raise SystemExit(main())

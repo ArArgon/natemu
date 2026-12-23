@@ -27,19 +27,15 @@ values (k1_expected, the QEMU-decided states), at block sizes default and 1 and 
 - `d5-guard` (D5): cross-page guarded link stop clearing stale `RF` (`completed` on `in_guard`), plus second real IRQ
   in `DISPATCH` after a `STEP` IRQ set `stop_wanted` (`stops + merged == irqs`).
 
-    tests/system/run_stop.py --fexc FEXC --out DIR [--cpus 2 4] [--modes tail,step] [--programs a,b]
-
-Run by tools/natemu-test (tests/system/family.toml), which holds the VM lock; exit 1 on any failure."""
+The test driver is tests/system/stop.py: `tail`, `step`, `flush` and `rep-entry` are one check each, the others one per program."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
-from testkit import program_harness  # noqa: E402
-import testkit.results as tkr  # noqa: E402
-from testkit.launch import sets as launch_sets  # noqa: E402
-from testkit.launchfile import LaunchFile  # noqa: E402
-import argparse, json, os, subprocess
+from testkit.driver import Check, Run  # noqa: E402
+import types
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'tools'), str(ROOT / 'tools' / 'reference'), str(ROOT / 'tools' / 'bench' / 'smp')]
-import run_k1 as K, run_slice1_vm as vm, run_slice3_vm as s3, smp, programs as P, compat  # noqa: E402
+import smp, programs as P, compat, natemu_smp, vcpu_checks, run_k1, k1_programs as K  # noqa: E402
+from testkit import program_harness  # noqa: E402
 
 # `natemu_abi::execution::cache::tail` and `natemu_abi::pic::count`.
 BUILT, AT_RESUME, PROBE, DEAD, REP, RUN, SVC_LINKED, SPLIT, STOPS, IN_TAIL, REFUSED, AT_EXIT, TEST, STEPS, FLUSH_AT_ABORT, REP_SCHEDULE, FP_RERUN, REP_LAST, X87_GUESS = range(19)
@@ -92,30 +88,33 @@ def _high_alias_tables(i, mapping):
             for a, es in slices]
 
 
-def _run_driver(host, runtime, fexc, prog, out_dir, extra=(), sets=None, timeout=180, shape=True, launch=None):
-    """One run-program of a program description: `sets` ({key: value}) over the case's launch file `launch`."""
-    sets = sets or {}
-    rc, out, err = s3.driver(host, runtime, fexc, s3.smp_description(prog), out_dir, list(extra), timeout=timeout,
-                             sets=launch_sets(sets), shape=shape, launch=launch)
+def _check(ctx, name, problems, note=''):
+    ctx.check(Check(name, 'fail' if problems else 'match', problems, note))
+
+
+def _run_driver(ctx, name, prog, extra=(), sets=None, timeout=180, shape=True, build='natemu'):
+    """One run-program of a program description: `sets` ({key: value}) over the case's launch."""
+    r = ctx.program(Run(name, natemu_smp.smp_description(prog), (*(program_harness.CODE_SHAPE if shape else []), *extra), sets or {}, build, timeout))
+    rc, out, err = r.status, r.report, r.stderr
     problems = []
     if rc != 0 or not out:
         return None, [f'driver exit {rc}: {err[-400:]}']
     cpus = out.get('cpus') or [out]
     for v, c in enumerate(cpus):
-        end = s3.body_end(prog, smp.num(prog['cpus'][v]['rip']))
+        end = natemu_smp.body_end(prog, smp.num(prog['cpus'][v]['rip']))
         if c['stop'] != 'reached' or smp.num(c['rip']) != end:
             problems.append(f"cpu{v} stopped {c['stop']} {c['reason']} at {c['rip']} (end {end:#x})")
-        if sets.get('debug.translation.check_block_at') or (launch and LaunchFile.load(launch).get('debug.translation.check_block_at')):
+        if r.launch.get('debug.translation.check_block_at'):
             k1 = c['stats']['k1']
             if k1.get('block_at_oracle_checks', 0) < 1:
                 problems.append(f"cpu{v}: block_at_oracle_checks={k1.get('block_at_oracle_checks', 0)}, want >= 1")
             if k1.get('block_at_oracle_mismatches', 0) != 0:
                 problems.append(f"cpu{v}: block_at_oracle_mismatches={k1.get('block_at_oracle_mismatches', 0)}, want 0")
-        problems += [f'cpu{v}: {p}' for p in s3.per_vcpu_checks(c)]
+        problems += [f'cpu{v}: {p}' for p in vcpu_checks.per_vcpu_checks(c)]
     return cpus, problems
 
 
-def run_r3_probe(a, host, runtime):
+def run_r3_probe(ctx):
     """D8: region-3 crossing store under `tail`, asserting region-3 probe return into region-3 tail."""
     d = P.SYS_D(0)
     owner = d + K.GS + 0x600
@@ -137,7 +136,7 @@ def run_r3_probe(a, host, runtime):
         ],
     }
     sets = {'debug.translation.guards': True, 'debug.translation.pic': 'off', 'debug.translation.fast_miss': True, 'debug.store.region_bytes': K.REGION4_CAP, 'debug.translation.stop_at': 'tail'}
-    cpus, problems = _run_driver(host, runtime, a.fexc, prog, a.out / 'r3-probe', extra=K.REGIONS4_CODE, sets={**sets, **K.REGIONS4_SETS}, launch=a.launch)
+    cpus, problems = _run_driver(ctx, 'r3-probe', prog, extra=K.REGIONS4_CODE, sets={**sets, **K.REGIONS4_SETS})
     summary = {}
     if cpus:
         c = cpus[0]
@@ -185,11 +184,10 @@ def run_r3_probe(a, host, runtime):
         want_bytes = (K.RG_VALUE + n_iters).to_bytes(8, 'little')
         if got_bytes != want_bytes:
             problems.append(f'memory[d+0x5ffc]={got_bytes.hex()}, want {want_bytes.hex()}')
-    print(f"r3-probe: {'FAIL ' + '; '.join(problems) if problems else 'ok'} {summary}", flush=True)
-    return problems
+    _check(ctx, 'r3-probe', problems, str(summary))
 
 
-def run_d6_shadow(a, host, runtime):
+def run_d6_shadow(ctx):
     """D6: shadowed non-REP PIC entry at two RIP aliases plus `first_test_fires` (`X87GUESS`) under shadow."""
     d = P.SYS_D(0)
     start = P.SYS_CODE(0)
@@ -233,7 +231,6 @@ def run_d6_shadow(a, host, runtime):
             {'addr': f'0x{frame:x}', 'data': bytes(frame_img).hex(), 'capture': False},
         ],
     }
-    failures = []
     want_r8 = 4 * n_rounds
     want_r9 = n_rounds * ((K.RV1 + 3) + (K.RV3 + 3) + (K.RV1 + 0x202) + (K.RV3 + 0x202))
     want_r10 = 4 * n_rounds * 20
@@ -248,7 +245,7 @@ def run_d6_shadow(a, host, runtime):
     ):
         tag = f"pic-{mode}{'-tail-irq' if stop_mode else ''}"
         sets = {'debug.translation.pic_test': mode, **({'debug.translation.stop_at': stop_mode} if stop_mode else {})}
-        cpus, problems = _run_driver(host, runtime, a.fexc, pic_prog, a.out / 'd6' / tag, extra=extra, sets=sets, launch=a.launch)
+        cpus, problems = _run_driver(ctx, tag, pic_prog, extra=extra, sets=sets)
         if cpus:
             c = cpus[0]
             k1 = c['stats']['k1']
@@ -274,8 +271,7 @@ def run_d6_shadow(a, host, runtime):
                 rv3_ok = any(K.RV3 + 3 + inc_len <= r < K.RV3 + 0x200 or K.RV3 + 0x202 + inc_len <= r < K.RV3 + 0x400 for r in rips)
                 if cnt < 1 or not (rv1_ok and rv3_ok):
                     problems.append(f"want IRQ delivery at both alias successor ranges, got cnt={cnt} rv1={rv1_ok} rv3={rv3_ok} sample={[hex(r) for r in rips[:8]]}")
-        print(f"d6/{tag}: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
-        failures += [f'{tag}: {p}' for p in problems]
+        _check(ctx, tag, problems)
 
     # Sub-case 2: `first_test_fires` (32-bit `X87GUESS`) under MOV SS / STI shadow.
     x87_target, x87_t2 = compat.U + 0x200, compat.U + 0x300
@@ -303,8 +299,8 @@ def run_d6_shadow(a, host, runtime):
     x87_prog = compat.program('d6-first-test-fires', x87_body, x87_user,
                               [P.zero(x87_log, 0x2000), dict(P.zero(d + P.SAVE, 8), capture=False)], log=0x1000)
     extra_irq = ('--kick-vcpu', '0', '--kick-events', '0x45', '--kicks', '2000', '--kick-every-us', '1')
-    cpus, problems = _run_driver(host, runtime, a.fexc, x87_prog, a.out / 'd6' / 'first-test-fires',
-                                 extra=extra_irq, sets={'debug.translation.pic': 'off'}, launch=a.launch)
+    cpus, problems = _run_driver(ctx, 'first-test-fires', x87_prog,
+                                 extra=extra_irq, sets={'debug.translation.pic': 'off'})
     if cpus:
         c = cpus[0]
         rdi = smp.num(c['gpr'][P.REGS.index('rdi')])
@@ -323,8 +319,7 @@ def run_d6_shadow(a, host, runtime):
         succ_ok = any(x87_target + fadd_len <= r < x87_target + 0x20 or x87_t2 + fadd_len <= r < x87_t2 + 0x20 for r in rips)
         if cnt < 1 or not succ_ok:
             problems.append(f"want IRQ delivery at x87 successor RIP, got cnt={cnt} sample={[hex(r) for r in rips[:8]]}")
-    print(f"d6/first-test-fires: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
-    failures += [f'first-test-fires: {p}' for p in problems]
+    _check(ctx, 'first-test-fires', problems)
 
     # Sub-case 3: refused tail (`step_stop`) must publish `post_pending` so inline `STI; NOP; CLI` sees an IRQ held mid-block.
     # Enter `.sl` with `IF = 1` (`enter()` clears `EVENT_PENDING`), then in one straight-line block run `cli`, signal CPU 1
@@ -370,8 +365,8 @@ def run_d6_shadow(a, host, runtime):
             dict(P.zero(d0 + P.SAVE, 8), capture=False), dict(P.zero(d1 + P.SAVE, 8), capture=False),
         ],
     }
-    cpus, problems = _run_driver(host, runtime, a.fexc, sti_prog, a.out / 'd6' / 'step-sti-pending',
-                                 sets={'debug.translation.pic': 'off', 'debug.translation.stop_at': 'fp-step'}, launch=a.launch)
+    cpus, problems = _run_driver(ctx, 'step-sti-pending', sti_prog,
+                                 sets={'debug.translation.pic': 'off', 'debug.translation.stop_at': 'fp-step'})
     if cpus:
         c = cpus[0]
         if c['stats']['k1']['tail'][STEPS] < 1:
@@ -385,8 +380,7 @@ def run_d6_shadow(a, host, runtime):
         rips = [int.from_bytes(buf[0x1000 + 8 * k:0x1000 + 8 * (k + 1)], 'little') for k in range(min(cnt, 250))]
         if not after_nops & set(rips):
             problems.append(f'want pending IRQ delivered at an .after_nop ({after_nop_rip:#x} + k * {copy:#x}), got {[hex(r) for r in rips[:8]]}')
-    print(f"d6/step-sti-pending: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
-    failures += [f'step-sti-pending: {p}' for p in problems]
+    _check(ctx, 'step-sti-pending', problems)
 
     # Sub-case 4: doorbell in a 32-bit `X87GUESS` block builds a relocated tail, then `X87GUESS` traps inside the tail
     # (`x87_guess_miss` must retire `tail_origin` rather than calling `discard_id` on `TAIL_RECORD`).
@@ -440,8 +434,8 @@ def run_d6_shadow(a, host, runtime):
         'cpus': [dict(P.cpu(0, P.SYS_CODE(0)), cpl=0)],
         'memory': xg_mem, 'params': {},
     }
-    cpus, problems = _run_driver(host, runtime, a.fexc, xg_prog, a.out / 'd6' / 'tail-x87-guess',
-                                 sets={'debug.translation.pic': 'off', 'debug.translation.stop_at': 'tail-x87'}, launch=a.launch)
+    cpus, problems = _run_driver(ctx, 'tail-x87-guess', xg_prog,
+                                 sets={'debug.translation.pic': 'off', 'debug.translation.stop_at': 'tail-x87'})
     if cpus:
         c = cpus[0]
         rdi = smp.num(c['gpr'][P.REGS.index('rdi')])
@@ -456,14 +450,11 @@ def run_d6_shadow(a, host, runtime):
             problems.append(f'tail[DEAD]={tails[DEAD]}, want 0')
         if tails[BUILT] < 1 or tails[REFUSED] != 0:
             problems.append(f'tail built={tails[BUILT]} refused={tails[REFUSED]}, want >= 1 and 0')
-    print(f"d6/tail-x87-guess: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
-    failures += [f'tail-x87-guess: {p}' for p in problems]
-    return failures
+    _check(ctx, 'tail-x87-guess', problems)
 
 
-def run_d5_guard(a, host, runtime):
+def run_d5_guard(ctx):
     """D5: cross-page guarded link stop clearing stale RF, plus second IRQ in DISPATCH after STEP / wanted stop."""
-    failures = []
     # Sub-case 1: 2 vCPUs; CPL-3 IRET (IF=1, IOPL=3, RF=1) -> P (page 1, cross-page link) -> owner (page 2, non-global GUARDED).
     # Warm P -> owner before CPU 1 sends 0x45 SGIs; `.h_rf` verifies `RF == 0` on stops delivered at `owner`.
     d0, d1 = P.SYS_D(0), P.SYS_D(1)
@@ -532,7 +523,7 @@ def run_d5_guard(a, host, runtime):
         ],
     }
     sets = {'debug.translation.guards': True, 'debug.translation.pic': 'off', 'debug.translation.fast_miss': False, 'debug.pcid.low_cr3': 'off', 'debug.translation.stop_at': 'tail'}
-    cpus, problems = _run_driver(host, runtime, a.fexc, guard_prog, a.out / 'd5' / 'guard-rf', sets=sets, shape=False, launch=a.launch)
+    cpus, problems = _run_driver(ctx, 'guard-rf', guard_prog, sets=sets, shape=False)
     if cpus:
         c = cpus[0]
         k1 = c['stats']['k1']
@@ -551,9 +542,6 @@ def run_d5_guard(a, host, runtime):
         brf = int.from_bytes(sp[24:32], 'little')
         if oh < want_hits or brf != 0:
             problems.append(f'owner_hits={oh} bad_rf={brf}, want >= {want_hits} and 0 (completed() clears RF)')
-    a.hooks_host = getattr(a, 'hooks_host', None)
-    a.hooks_runtime = getattr(a, 'hooks_runtime', None)
-    h_host, h_rt = K.hooks_build(a)
     stub_u_body = (f'{_call_reg("warm", owner)}'
                    + '    mov ecx, 16\n.wpl:\n' + _call_reg('wp', p_addr) + '    dec ecx\n    jnz .wpl\n'
                    + '    xor r8d, r8d\n    xor r9d, r9d\n'
@@ -579,8 +567,8 @@ def run_d5_guard(a, host, runtime):
         ],
     }
     stub_env = {'debug.translation.guards': True, 'debug.translation.pic': 'off', 'debug.translation.fast_miss': False, 'debug.pcid.low_cr3': 'off', 'debug.translation.guard_stop': f'{owner:x},{p_addr:x},4,0'}
-    rc, out, err = s3.driver(h_host, h_rt, a.fexc, s3.smp_description(stub_prog), a.out / 'd5' / 'guard-rf-stub',
-                             timeout=300, sets=launch_sets(stub_env), shape=False, launch=a.launch)
+    r = ctx.program(Run('guard-rf-stub', natemu_smp.smp_description(stub_prog), (), stub_env, 'hooks', 300))
+    rc, out, err = r.status, r.report, r.stderr[-2000:]
     if rc != 0 or not out:
         problems.append(f'guard-rf-stub exit {rc}: {err}')
     else:
@@ -600,8 +588,7 @@ def run_d5_guard(a, host, runtime):
                 problems.append(f'guard-rf-stub store={gk1.get("store")} fkeys={gfk}')
             if gk1.get('guard_stop_break', [0, 0, 0]) != [0, 0, 0]:
                 problems.append(f"guard-rf-stub guard_stop_break={gk1.get('guard_stop_break')}")
-    print(f"d5/guard-rf: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
-    failures += [f'guard-rf: {p}' for p in problems]
+    _check(ctx, 'guard-rf', problems)
 
     # Sub-case 2: 2 vCPUs; CPU 0 runs a TF=1 STEP loop, a DISPATCH indirect-jump loop of short blocks, then one of long
     # blocks, with IF = 0; CPU 1 sends it SGI IPIs. A vector already pending in the IRR merges into it, with no doorbell
@@ -665,9 +652,9 @@ def run_d5_guard(a, host, runtime):
     # run takes all three kinds; every run must end exactly and account for every IRQ (`stops + merged == irqs`).
     MERGE_RUNS = 4
     for attempt in range(MERGE_RUNS):
-        cpus, problems = _run_driver(host, runtime, a.fexc, merge_prog, a.out / 'd5' / f'step-dispatch-merge-{attempt}',
+        cpus, problems = _run_driver(ctx, f'step-dispatch-merge-{attempt}', merge_prog,
                                      extra=('--kick-vcpu', '0', '--kicks', '100', '--kick-every-us', '0'),
-                                     sets={'debug.translation.pic': 'off'}, launch=a.launch)
+                                     sets={'debug.translation.pic': 'off'})
         if not cpus:
             break
         k0 = cpus[0]['kicks']
@@ -686,8 +673,7 @@ def run_d5_guard(a, host, runtime):
         print(f'd5/step-dispatch-merge: run {attempt + 1} of {MERGE_RUNS}: {miss}', flush=True)
         if attempt == MERGE_RUNS - 1:
             problems.append(f'in {MERGE_RUNS} runs: {miss}')
-    print(f"d5/step-dispatch-merge: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
-    failures += [f'step-dispatch-merge: {p}' for p in problems]
+    _check(ctx, 'step-dispatch-merge', problems)
 
     # Sub-case 3: 2 vCPUs; CPU 0 enters DISPATCH with stop_wanted = 1 (`STOP_TEST=fp-step`) while CPU 1 sends 0x45 SGI -> `at_once` merges.
     # CPU 1 waits IPI_GAP rounds between IPIs: more than CPU 0's stop and return (3 to 4 us), so its SGIs land where CPU 0
@@ -724,15 +710,14 @@ def run_d5_guard(a, host, runtime):
             dict(P.zero(d0 + P.SAVE, 8), capture=False), dict(P.zero(d1 + P.SAVE, 8), capture=False),
         ],
     }
-    cpus, problems = _run_driver(host, runtime, a.fexc, dm_prog, a.out / 'd5' / 'dispatch-merge',
-                                 sets={'debug.translation.pic': 'off', 'debug.translation.stop_at': 'fp-step'}, launch=a.launch)
+    cpus, problems = _run_driver(ctx, 'dispatch-merge', dm_prog,
+                                 sets={'debug.translation.pic': 'off', 'debug.translation.stop_at': 'fp-step'})
     if cpus:
         c = cpus[0]
         if c['stats']['k1'].get('dispatch_merged', 0) < 1 or c['kicks']['stops_dispatch'] < 1:
             problems.append(f"dispatch_merged={c['stats']['k1'].get('dispatch_merged', 0)} stops_dispatch={c['kicks']['stops_dispatch']}, want >= 1 "
                             f"(rounds past 40000: {smp.num(c['gpr'][P.REGS.index('r9')])}; kicks {[x['kicks'] for x in cpus]})")
-    print(f"d5/dispatch-merge: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
-    failures += [f'dispatch-merge: {p}' for p in problems]
+    _check(ctx, 'dispatch-merge', problems)
 
     # Sub-case 4: IRET (RF=1) into a warmed non-REP self-linked loop (`sloop: inc r8; dec r11; jnz sloop`) must clear RF on re-entry.
     guard_sync = d0 + 0x7800
@@ -781,8 +766,8 @@ def run_d5_guard(a, host, runtime):
             {'addr': f'0x{sloop_addr:x}', 'data': sloop_bytes.hex(), 'capture': False},
         ],
     }
-    cpus, problems = _run_driver(host, runtime, a.fexc, self_prog, a.out / 'd5' / 'self-link-rf',
-                                 sets={'debug.translation.pic': 'off'}, shape=False, launch=a.launch)
+    cpus, problems = _run_driver(ctx, 'self-link-rf', self_prog,
+                                 sets={'debug.translation.pic': 'off'}, shape=False)
     if cpus:
         if cpus[0]['kicks']['stops_entry'] < 1:
             problems.append(f"stops_entry={cpus[0]['kicks']['stops_entry']}, want >= 1")
@@ -790,8 +775,7 @@ def run_d5_guard(a, host, runtime):
         sh, sbrf = int.from_bytes(sp[40:48], 'little'), int.from_bytes(sp[48:56], 'little')
         if sh < 1 or sbrf != 0:
             problems.append(f'self_hits={sh} self_bad_rf={sbrf}, want >= 1 and 0 (self-link RF cleared)')
-    print(f"d5/self-link-rf: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
-    failures += [f'self-link-rf: {p}' for p in problems]
+    _check(ctx, 'self-link-rf', problems)
 
     # Sub-case 5: `resume_interrupted` with `stop_wanted = 1` at guard stub and in `DISPATCH` via spurious INTID (io-test-hooks).
     # CPU 0 runs on until an IRQ was taken at `owner` (after sp_min_iters rounds). One comes there only while CPU 1's
@@ -844,7 +828,7 @@ def run_d5_guard(a, host, runtime):
         ],
     }
     sp_env = {'debug.translation.guards': True, 'debug.translation.pic': 'off', 'debug.translation.fast_miss': False, 'debug.pcid.low_cr3': 'off', 'debug.translation.stop_at': 'spurious'}
-    cpus, problems = _run_driver(h_host, h_rt, a.fexc, sp_guard_prog, a.out / 'd5' / 'spurious-guard', sets=sp_env, shape=False, launch=a.launch)
+    cpus, problems = _run_driver(ctx, 'spurious-guard', sp_guard_prog, sets=sp_env, shape=False, build='hooks')
     if cpus:
         k0 = cpus[0]['kicks']
         sp = _mem_map(cpus[0])[guard_sync]
@@ -853,7 +837,7 @@ def run_d5_guard(a, host, runtime):
             problems.append(f"spurious guard: irqs={k0['irqs']} merged={k0['merged']} stops_entry={k0['stops_entry']} oh={oh} brf={brf} "
                             f"(CPU 1's ICR writes {int.from_bytes(sp[64:72], 'little')}) "
                             f"(kicks {[c['kicks'] for c in cpus]})")
-    cpus2, p2 = _run_driver(h_host, h_rt, a.fexc, dm_prog, a.out / 'd5' / 'spurious-dispatch', sets={'debug.translation.pic': 'off', 'debug.translation.stop_at': 'spurious'}, launch=a.launch)
+    cpus2, p2 = _run_driver(ctx, 'spurious-dispatch', dm_prog, sets={'debug.translation.pic': 'off', 'debug.translation.stop_at': 'spurious'}, build='hooks')
     problems += p2
     if cpus2:
         k0 = cpus2[0]['kicks']
@@ -863,59 +847,22 @@ def run_d5_guard(a, host, runtime):
                             f"(kicks {[c['kicks'] for c in cpus2]}; cpu0 links {cpus2[0]['stats'].get('links')} "
                             f"{ {x: u0.get(x) for x in ('links_local', 'links_guarded', 'links_checked', 'links_checked_by', 'transfers', 'links_deferred_synced', 'l1_direct_fills', 'low_cr3_entries', 'synced_kicks')} } "
                             f"tail {cpus2[0]['stats']['k1'].get('tail')} dispatch_misses {cpus2[0]['stats']['k1'].get('dispatch_misses')} fkeys {cpus2[0]['stats']['k1'].get('fkeys')})")
-    print(f"d5/spurious-resume: {'FAIL ' + '; '.join(problems) if problems else 'ok'}", flush=True)
-    failures += [f'spurious-resume: {p}' for p in problems]
-    return failures
+    _check(ctx, 'spurious-resume', problems)
 
 
 def run_k1_mode(a, mode):
-    out = a.out / mode
-    env = dict(os.environ, NATEMU_K1_SUBRUN='1')
-    stop = LaunchFile.load(a.launch).set('debug.translation.stop_at', mode).save(a.out / f'launch-{mode}.toml')
-    rc = subprocess.run([sys.executable, str(ROOT / 'tests/system/run_k1.py'), '--fexc', a.fexc, '--out', str(out),
-                         '--launch', str(stop), '--cpus', *a.cpus, '--programs', a.programs],
-                        env=env, stdout=open(a.out / f'{mode}.log', 'w'), stderr=subprocess.STDOUT).returncode
-    k1 = out / 'k1.json'
-    report = json.loads(k1.read_text())['report'] if k1.exists() else []
+    """The K1 programs `a.programs` at `a.cpus` under `mode`: the mode's problems. `a` has `out`, `fexc`, `launch` and `build` too (run_k1.whole)."""
+    stop = a.launch.set('debug.translation.stop_at', mode).save(a.out / f'launch-{mode}.toml')
+    report, failures = run_k1.whole(types.SimpleNamespace(fexc=a.fexc, out=a.out / mode, launch=stop, cpus=a.cpus, programs=a.programs.split(','),
+                                                          build=a.build)).values()
     tails = [s['k1']['tail'] for r in report for s in r.get('stats') or [] if s and 'k1' in s]
     total = [sum(t[i] for t in tails) for i in range(len(NAMES))]
     problems = [f"{r['name']}{' (max-block 1)' if r['max_block'] else ''}: {p}" for r in report for p in r['problems']]
     bad = []
-    if rc != 0 or problems or not report:
-        bad.append(f'run_k1 exit {rc}, {len(report)} runs, {len(problems)} problems (first: {problems[:3]})')
+    if failures or problems:
+        bad.append(f'{len(report)} runs, {len(problems)} problems (first: {(problems or failures)[:3]})')
     bad += [f'tail counter {NAMES[k]} {total[k]}, want at least {m}' for k, m in LEAST[mode] if total[k] < m]
     bad += [f'tail counter {NAMES[k]} {total[k]}, want at most {m}' for k, m in MOST[mode] if total[k] > m]
     print(f"{mode}: {'FAIL ' + '; '.join(bad) if bad else 'ok'} ({len(report)} runs; "
           f"{', '.join(f'{n} {v}' for n, v in zip(NAMES, total))})", flush=True)
     return bad
-
-
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument('--fexc', required=True)
-    ap.add_argument('--out', type=pathlib.Path, required=True)
-    ap.add_argument('--launch', type=pathlib.Path, help="the case's launch file (the framework's `{launch}`)")
-    ap.add_argument('--cpus', nargs='+', default=['2', '4'])
-    ap.add_argument('--modes', default='tail,step')
-    ap.add_argument('--programs', default=PROGRAMS, help="run_k1.py's --programs")
-    a = ap.parse_args()
-    a.out.mkdir(parents=True, exist_ok=True)
-    direct = {'r3-probe': run_r3_probe, 'd6-shadow': run_d6_shadow, 'd5-guard': run_d5_guard}
-    built = None
-    failed, results = [], []
-    for mode in a.modes.split(','):
-        if mode in direct:
-            if built is None:
-                built = program_harness.release_build()
-            bad = direct[mode](a, *built)
-        else:
-            bad = run_k1_mode(a, mode)
-        failed += [mode] * bool(bad)
-        results.append((mode, bad))
-    tkr.from_entries([{'name': m, 'outcome': 'fail' if b else 'match', 'diffs': b} for m, b in results]).write(a.out / 'results.json')
-    return int(bool(failed))
-
-
-if __name__ == '__main__':
-    testenv.require_framework(__file__)
-    sys.exit(main())
