@@ -107,3 +107,5 @@ MFENCE need no extra barriers in generated code.
 - Installer boot at 4 vCPUs: a small unexplained cost (median +0.06 s on a roughly 4.5 s boot) after the capacity change; profiling is an open
   question in [`docs/work/questions.md`](../work/questions.md).
 - Known flaky case: `smp/kicks::adversarial` (a peer's doorbell must be pending exactly as a vCPU enters the resident); see `tests/smp/known-bugs.toml`.
+- Open correctness bug: a Hyper-V TLB flush can be acknowledged while its target still holds, and then uses or records, a page walk made
+  before it; see [the open findings](../work/test-migration-findings.md#a-hyper-v-tlb-flush-is-acknowledged-while-the-target-still-holds-an-older-page-walk-december-23).

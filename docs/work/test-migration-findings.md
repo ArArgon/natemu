@@ -47,6 +47,49 @@ so in its claims; whether either also hides a missing natemu path is open.
 - `l4b`, case `cases/frozen` (a 100 µs PIT/IRR window over 20,000 trials): "reached rbx=1, want 0" on both attempts of
   one seeding run with all 8 performance cores busy; passed in the other seeding run and in the locked run.
 
+### A Hyper-V TLB flush is acknowledged while the target still holds an older page walk (December 23)
+
+Open, not assigned. A correctness bug that was in main before December 23; no real crash has been linked to it.
+
+**What goes wrong.** vCPU A walks an address and then waits. vCPU B changes the PTE and flushes by hypercall
+(`HvCallFlushVirtualAddressSpace` or `List`), which returns once A has acknowledged, or at once if A is away in the host
+(`flush_targets` in crates/runtime/src/execution/hv.rs skips a target for which `cache::is_host_away` holds). During or at the
+end of its wait A applies the flush (`serve_in_barrier`, `finish_invalidations`), and then goes on with the walk it made before.
+B has been told that the old translation is gone, and A still uses it; where A records it, nothing stays pending that would
+remove it. An example that no order of the two vCPUs explains: B remaps, flushes and sets a flag; A reads the flag as set and
+then runs code through the old translation. A shootdown by IPI is not affected on the fetch path: A takes the interrupt
+at the next boundary, after the translation was recorded, and B waits for that.
+
+**Reproduced: instruction fetch.** `find_from` (crates/runtime/src/execution.rs) walks the fetch address, leaves for the host's
+compile, applies the flush on return (`barrier_return_host`) and then fills L1 and the code TLB from the old walk. The
+flush's own doorbell usually hides it, by stopping the vCPU at the block's first word; a block that begins with a REP string is
+not stopped there. The case `pcid-hv-flush-ask` (24 rounds, two vCPUs) shows it: on the Mac mini M4, without a fix, five of
+its six variants failed in 6 of 6 runs and the sixth in 1 of 6. The case is not in the tree, since it would fail; it is in
+commit bf6ea775 on the local branch `fix-flush-during-ask` (not pushed). It takes about 0.6 s. It has run only on an idle M4,
+and it depends on timing: it waits a fixed 1 to 8 us and fails if fewer than 4 of 24 rounds hit the window. Its whole-space
+variants do not check whether the old code ran during the first call, because of the data-abort case below.
+
+**Observed once in a trace.** A data abort inside a block applies and acknowledges a pending flush (`finish_invalidations` in the
+abort entry) and resumes the old block. It failed an earlier, stricter form of the case in 3 of 20 runs.
+
+**From reading the code only, each confirmed by a second reader, none reproduced:**
+
+| Place | Effect |
+| --- | --- |
+| `readable_pages` and `install_ones` (execution/mmio.rs, execution.rs): a read of an unassigned page, across `REQUEST_PAGE` | recorded: later reads return all ones, though the address now maps to RAM, until another invalidation |
+| `install_with_old` (execution.rs), across `split_wait` | recorded: a data shadow of the old frame |
+| `split_lock` and `split_atomic` (execution.rs), across `split_begin` | one locked read-modify-write goes to the old frame |
+| INS, MOVS from device memory and `Span::copy` (execution/ports.rs, strings.rs, segments/span.rs), across a host exit or `split_wait` | one store goes to the old frame |
+| a single-step answer (`step`, `step_here`), if the code page is unmapped, rewritten and mapped again during the request | one old instruction runs |
+
+The list is not known to be complete. The boot interpreter's use of `split_begin` was not followed.
+
+**Tried, neither accepted.** (1) bf6ea775 compares the flush counters (`Control::epoch`, `invlpg_serial`) after each wait and walks
+again. Its case then passed in 25 of 25 runs, but the review found the places above that it does not cover, and a retry in
+`find_from` that has no bound while a peer flushes without pause. (2) Acknowledging only between instructions was not
+built. From reading the code, one wait would deadlock under it as it stands: a vCPU that waits for all others to join a store flush barrier (`peer_flush`,
+`flush_with_preclaim`), while a sender in `flush_targets` does not join it. The other waits were not worked through.
+
 ## M1 performance check, set D not run (November 18)
 
 `m1-perf` (a case of tests/bench, since retired; every input built on the M2 Max) ran once, 1 h 04 min. Set A
