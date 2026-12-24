@@ -585,6 +585,16 @@ params = { case = "pcid-nonpcid-roots" }
 launch = { debug.pcid = { check = true, list_max = 4, subpool_pages = 40, slots = 4 } }
 needs = { cores = 2, perf = true }
 
+# pcid-hv-flush: a Hyper-V flush of one address space while the target vCPU is at CPL 3 on the process's other root (page-table
+# isolation), with and without PCID: the changed data and code pages must be seen. `-same` variants are the control.
+[suite.cases."pcid-hv-flush"]
+params = { case = "pcid-hv-flush", cpus = [2] }
+needs = { cores = 2, perf = true }
+
+[suite.cases."pcid-hv-flush-mutated"]
+params = { case = "pcid-hv-flush", cpus = [2], mutate = true }
+needs = { cores = 2, perf = true }
+
 # The machine-check architecture and the MSRs Windows reads without a fault handler (tools/models/cpu_profile.json sources.WIN):
 # CPUID.1:EDX MCE and MCA, IA32_FEATURE_CONTROL, IA32_TSC_ADJUST (its coupling to the TSC), IA32_MCG_CAP and IA32_MCG_STATUS,
 # and what no bank leaves absent, against values written from the SDM (tests/system/run_cpu_model.py). `-mutated`: the

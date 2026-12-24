@@ -15018,6 +15018,50 @@
   pcid-global-pf/n2/b0
   pcid-global-pf/n2/b1
 
+[pcid/pcid-hv-flush]
+  pcid-hv-flush-space-local/n2/b0
+  pcid-hv-flush-space-local/n2/b1
+  pcid-hv-flush-list-local/n2/b0
+  pcid-hv-flush-list-local/n2/b1
+  pcid-hv-flush-space-same/n2/b0
+  pcid-hv-flush-space-same/n2/b1
+  pcid-hv-flush-list-same/n2/b0
+  pcid-hv-flush-list-same/n2/b1
+  pcid-hv-flush-space-user/n2/b0
+  pcid-hv-flush-space-user/n2/b1
+  pcid-hv-flush-list-user/n2/b0
+  pcid-hv-flush-list-user/n2/b1
+  pcid-hv-flush-space-other/n2/b0
+  pcid-hv-flush-space-other/n2/b1
+  pcid-hv-flush-list-user-global/n2/b0
+  pcid-hv-flush-list-user-global/n2/b1
+  pcid-hv-flush-space-user-nopcid/n2/b0
+  pcid-hv-flush-space-user-nopcid/n2/b1
+  pcid-hv-flush-list-user-nopcid/n2/b0
+  pcid-hv-flush-list-user-nopcid/n2/b1
+
+[pcid/pcid-hv-flush-mutated]
+  pcid-hv-flush-space-local/n2/b0
+  pcid-hv-flush-space-local/n2/b1
+  pcid-hv-flush-list-local/n2/b0
+  pcid-hv-flush-list-local/n2/b1
+  pcid-hv-flush-space-same/n2/b0
+  pcid-hv-flush-space-same/n2/b1
+  pcid-hv-flush-list-same/n2/b0
+  pcid-hv-flush-list-same/n2/b1
+  pcid-hv-flush-space-user/n2/b0
+  pcid-hv-flush-space-user/n2/b1
+  pcid-hv-flush-list-user/n2/b0
+  pcid-hv-flush-list-user/n2/b1
+  pcid-hv-flush-space-other/n2/b0
+  pcid-hv-flush-space-other/n2/b1
+  pcid-hv-flush-list-user-global/n2/b0
+  pcid-hv-flush-list-user-global/n2/b1
+  pcid-hv-flush-space-user-nopcid/n2/b0
+  pcid-hv-flush-space-user-nopcid/n2/b1
+  pcid-hv-flush-list-user-nopcid/n2/b0
+  pcid-hv-flush-list-user-nopcid/n2/b1
+
 [pcid/pcid-invpcid]
   pcid-invpcid-base/n1/b0
   pcid-invpcid-base/n1/b1

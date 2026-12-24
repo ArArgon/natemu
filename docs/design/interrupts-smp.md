@@ -26,12 +26,16 @@ code is the evidence; this page names where to look.
   Hyper-V SynIC/synthetic timers (including Direct Mode) armed against `lapic::effective_deadline`, `VP_ASSIST_PAGE`
   Lazy EOI synced against `Lapic::isr`, and `ud2; ret` hypercalls for `HvCallSendIpi`, `HvCallNotifyLongSpinWait`, and
   `HvCallFlushVirtualAddressSpace`/`List` remote TLB shootdowns (serviced through `cache::HV_TLB` alongside `SHADOWS`/`DROPS`
-  in barriers, scoping non-global flushes by `address_space` / `HV_FLUSH_ALL_VIRTUAL_ADDRESS_SPACES`, retaining inactive
-  non-PCID slots across non-global, range, and global flushes (`tlb_hv_global` -> `Space::reset_current_and_kept`) so
-  `root_cache` validates them on return, and handling up to
-  32 VA ranges / 256 pages via a 4-slot shared pool in `HvGlobal` with generation-tagged `va_busy` handshaking). Controlled
-  by `machine.hyperv` (default `true`; `false` sets `HOST_CPU_NO_HYPERV` in `HostCpu::flags`, hiding CPUID
-  `0x40000000..=0x40000005` / `CPUID.1.ECX[31]` and refusing `0x40000000..=0x4000ffff` MSRs with `#GP`).
+  in barriers, retaining inactive non-PCID slots across non-global, range, and global flushes (`tlb_global_keep_slots` ->
+  `Space::reset_current_and_kept`) so `root_cache` validates them on return, and handling up to 32 VA ranges / 256 pages
+  via a 4-slot shared pool in `HvGlobal` with generation-tagged `va_busy` handshaking). Controlled by `machine.hyperv`
+  (default `true`; `false` sets `HOST_CPU_NO_HYPERV` in `HostCpu::flags`, hiding CPUID `0x40000000..=0x40000005` /
+  `CPUID.1.ECX[31]` and refusing `0x40000000..=0x4000ffff` MSRs with `#GP`).
+  A flush always covers the target's running address space, whatever AddressSpace the caller names (`apply_flush`): under
+  page-table isolation a vCPU in user mode runs the same process on another CR3 than the one Linux names, and nothing tells
+  natemu which CR3s share page tables. Flushing more than asked is always allowed, and guests rely on it: Linux's commit
+  617ab45c records Microsoft's statement that "in practice, the AddressSpace argument is ignored on any VM that supports
+  PCIDs". Case: `pcid-hv-flush` (`tests/system`).
 
 ## Interrupts at instruction boundaries
 

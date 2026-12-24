@@ -1133,6 +1133,45 @@ def page_record_case(n, variant, mutate):
     return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters)]
 
 
+HC_PAGE = 0x3D1000                              # the Hyper-V hypercall page
+HV_READY = U.SHARED + 0x310
+HV_IN = lambda v: AREA(v) + 0x9300              # vCPU v's hypercall input
+HV_ALL_PROCS, HV_ALL_SPACES, HV_NON_GLOBAL = 1 << 0, 1 << 1, 1 << 2
+
+
+def wrmsr(msr, val):
+    return (f'    mov ecx, {msr:#x}\n'
+            f'    mov eax, {val & 0xffff_ffff:#x}\n'
+            f'    mov edx, {(val >> 32) & 0xffff_ffff:#x}\n'
+            f'    wrmsr\n')
+
+
+def hv_flush_list(v, addr_space, flags, proc_mask, va):
+    inp = HV_IN(v)
+    return (mov('rdi', inp)
+            + mov('rax', addr_space) + '    mov [rdi], rax\n'
+            + mov('rax', flags) + '    mov [rdi + 8], rax\n'
+            + mov('rax', proc_mask) + '    mov [rdi + 16], rax\n'
+            + mov('rax', va) + '    mov [rdi + 24], rax\n'
+            + mov('rcx', (1 << 32) | 0x0003)
+            + mov('rdx', inp)
+            + mov('rax', HC_PAGE) + '    call rax\n')
+
+
+def hv_flush_space(v, addr_space, flags, proc_mask):
+    inp = HV_IN(v)
+    return (mov('rdi', inp)
+            + mov('rax', addr_space) + '    mov [rdi], rax\n'
+            + mov('rax', flags) + '    mov [rdi + 8], rax\n'
+            + mov('rax', proc_mask) + '    mov [rdi + 16], rax\n'
+            + mov('rcx', 0x0002)
+            + mov('rdx', inp)
+            + mov('rax', HC_PAGE) + '    call rax\n')
+
+
+HV_ENABLE = wrmsr(0x40000000, 0x0100_0000_0000_0000) + wrmsr(0x40000001, HC_PAGE | 1)
+
+
 def nonpcid_hv_flush(n, mutate):
     """Non-PCID (`CR4.PCIDE == 0`) Hyper-V `HvCallFlushVirtualAddressList`/`Space` with `debug.pcid.check = true`:
     1) `all_spaces` range flushes and global `HvCallFlushVirtualAddressSpace` (`ALL_PROCESSORS | ALL_SPACES`,
@@ -1142,40 +1181,9 @@ def nonpcid_hv_flush(n, mutate):
        data, code, or lower-half global PTEs in an inactive slot never reuse stale entries on returning `MOV CR3`.
     3) Global upper-half remap while inactive + global `HvCallFlushVirtualAddressList`/`Space` exposes the new frame."""
     ROUNDS = 8
-    HC_PAGE = 0x3D1000
-    HV_READY = U.SHARED + 0x310
-    HV_IN = lambda v: AREA(v) + 0x9300
     UNREL = HIGH + 0x20_0000  # unmapped VA in a separate 2 MiB region from V, D, and G
     LG_BUCKET_UNREL = LOW + (64 << 21) + 0x1000  # same 2 MiB hash bucket ((va >> 21) & 63) as LG
-    HV_ALL_PROCS, HV_ALL_SPACES, HV_NON_GLOBAL = 1 << 0, 1 << 1, 1 << 2
     mem, bodies, checks = [(HC_PAGE, bytes(0x1000))], [], []
-
-    def wrmsr(msr, val):
-        return (f'    mov ecx, {msr:#x}\n'
-                f'    mov eax, {val & 0xffff_ffff:#x}\n'
-                f'    mov edx, {(val >> 32) & 0xffff_ffff:#x}\n'
-                f'    wrmsr\n')
-
-    def hv_flush_list(v, addr_space, flags, proc_mask, va):
-        inp = HV_IN(v)
-        return (mov('rdi', inp)
-                + mov('rax', addr_space) + '    mov [rdi], rax\n'
-                + mov('rax', flags) + '    mov [rdi + 8], rax\n'
-                + mov('rax', proc_mask) + '    mov [rdi + 16], rax\n'
-                + mov('rax', va) + '    mov [rdi + 24], rax\n'
-                + mov('rcx', (1 << 32) | 0x0003)
-                + mov('rdx', inp)
-                + mov('rax', HC_PAGE) + '    call rax\n')
-
-    def hv_flush_space(v, addr_space, flags, proc_mask):
-        inp = HV_IN(v)
-        return (mov('rdi', inp)
-                + mov('rax', addr_space) + '    mov [rdi], rax\n'
-                + mov('rax', flags) + '    mov [rdi + 8], rax\n'
-                + mov('rax', proc_mask) + '    mov [rdi + 16], rax\n'
-                + mov('rcx', 0x0002)
-                + mov('rdx', inp)
-                + mov('rax', HC_PAGE) + '    call rax\n')
 
     for v in range(n):
         m, p4, q4, p1, q1, h1 = roots(v)
@@ -1184,8 +1192,7 @@ def nonpcid_hv_flush(n, mutate):
         l = U.lab('hv')
         # vCPU 0 enables the shared Hyper-V hypercall page; APs wait for it.
         if v == 0:
-            hv_init = (wrmsr(0x40000000, 0x0100_0000_0000_0000)
-                       + wrmsr(0x40000001, HC_PAGE | 1)
+            hv_init = (HV_ENABLE
                        + mov('rdi', HV_READY) + '    mov qword [rdi], 1\n')
         else:
             hv_init = (mov('rdi', HV_READY) + f'{l}_w:\n    pause\n    cmp qword [rdi], 0\n    je {l}_w\n')
@@ -1426,6 +1433,57 @@ def nonpcid_pge_flush(n, mutate):
     ]
     return [dict(tag='pge-flush', bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters,
                  sets={'debug.pcid.check': 'true'})]
+
+
+HV_FLUSH = {                    # pcid-hv-flush's variants: (the hypercall, its flags, the target's root, CR4.PCIDE)
+    'space-local': ('space', HV_NON_GLOBAL, 'user', True), 'list-local': ('list', HV_NON_GLOBAL, 'user', True),
+    'space-same': ('space', HV_NON_GLOBAL, 'same', True), 'list-same': ('list', HV_NON_GLOBAL, 'same', True),
+    'space-user': ('space', HV_NON_GLOBAL, 'user', True), 'list-user': ('list', HV_NON_GLOBAL, 'user', True),
+    'space-other': ('space', HV_NON_GLOBAL, 'other', True), 'list-user-global': ('list', 0, 'user', True),
+    'space-user-nopcid': ('space', HV_NON_GLOBAL, 'user', False), 'list-user-nopcid': ('list', HV_NON_GLOBAL, 'user', False)}
+
+
+def hv_flush(n, variant, mutate):
+    """A Hyper-V flush of address space K reaches a processor that runs the same process on another CR3, as under page-table
+    isolation. vCPU 1 stays at CPL 3 on one root the whole time and uses D (data) and V (code) in a loop; the roots K, `user`
+    (K + 0x1000, Linux's user half) and `other` (an unrelated address) share the tables below their PML4. Each round vCPU 0
+    changes both PTEs, flushes K on vCPU 1 by hypercall (`space`, or `list` naming the two pages) and says so; vCPU 1 must
+    then see both new frames. The TLFS lets a hypervisor flush more than AddressSpace, and Hyper-V ignores that argument in a VM
+    that has PCIDs, which guests rely on. `same`: vCPU 1 runs on K itself (the control). `local`: vCPU 1 does it all itself, at CPL 0 on `user`."""
+    call, flags, where, pcide = HV_FLUSH[variant]
+    ROUNDS = 8
+    local = variant.endswith('-local')
+    by = 1 if local else 0                                              # the vCPU that changes the PTEs and flushes
+    flag, ack = U.SHARED + 0x300, U.SHARED + 0x308
+    m0, own, *_ = roots(0)
+    m1, other, _, p1, *_ = roots(1)
+    kernel, user = TB(1) + 0xe000, TB(1) + 0xf000
+    pml4 = next(b for a, b in m1 if a == other)
+    mem = [(HC_PAGE, bytes(0x1000)), *m0, *m1, (kernel, pml4), (user, pml4)]
+    target = {'same': kernel, 'user': user, 'other': other}[where]
+    c0, c1 = Checks(0, mutate), Checks(1, mutate)
+    l = U.lab('hf')
+    wait = lambda at, k, name, use='': (f'{l}_{name}{k}:\n    pause\n{use}' + mov('rdi', at) + f'    cmp qword [rdi], {k}\n    jne {l}_{name}{k}\n')
+    say = lambda at, k: mov('rdi', at) + f'    mov qword [rdi], {k}\n'
+    sender, reader = HV_ENABLE + say(flag, 1) + wait(ack, 1, 'a'), wait(flag, 1, 'f') + read(D) + call_v(V) + say(ack, 1)
+    for k in range(2, ROUNDS + 2):
+        data, code = (FA2D, FA2C) if k % 2 == 0 else (FAD, FAC)
+        flush = (hv_flush_space(by, kernel, flags, 1 << 1) if call == 'space'
+                 else hv_flush_list(by, kernel, flags, 1 << 1, V | 1))        # V and the page after it, D
+        change = (pte(p1, 1, FR(1, code) | LEAF) + pte(p1, 2, FR(1, data) | LEAF)
+                  + (c1 if local else c0).value(flush, [0 if call == 'space' else 1 << 32], f'round {k}: the hypercall succeeded'))
+        if local:
+            reader += change
+        else:
+            sender += change + say(flag, k) + wait(ack, k, 'a')
+            reader += wait(flag, k, 'f', read(D) + call_v(V))
+        reader += (c1.value(read(D), [VAL(1, data)], f'round {k}: D after the flush')
+                   + c1.value(call_v(V), [VAL(1, code)], f'round {k}: V after the flush') + say(ack, k))
+    enable = cr4_or(PGE | (PCIDE if pcide else 0))
+    bodies = [program(0, own, enable + sender),
+              program(1, other, enable + set_cr3(target | (2 if pcide else 0))
+                      + (reader if local else U.to_user(1, 'hv_user') + 'hv_user:\n' + reader + '    int 0x80\n'))]
+    return [dict(tag=variant, bodies=bodies, memory=mem, judge=judge_of([c0, c1]), counters=[])]
 
 
 def nonpcid_ng_kcode(n, mutate):
@@ -1730,11 +1788,12 @@ CASES = {'pcid-arch': ('base', 'user', 'interp-pg', 'interp-cr3', 'interp-nolma'
          'pcid-nonglobal-kept': ('base', 'many', 'reset'), 'pcid-smc': ('base', 'peer', 'kept', 'user-upper'),
          'pcid-smp': ('shared', 'swap'), 'pcid-compat': ('base',), 'pcid-kill': ('base', 'global', 'global-capacity', 'arena'),
          'pcid-capacity': ('cross',), 'pcid-page-record': ('base',),
-         'pcid-nonpcid-roots': ('base', 'hv-flush', 'pge-flush', 'ng-kcode')}
+         'pcid-nonpcid-roots': ('base', 'hv-flush', 'pge-flush', 'ng-kcode'),
+         'pcid-hv-flush': tuple(HV_FLUSH)}
 BUILD = {'pcid-arch': arch, 'pcid-flush': flush, 'pcid-invpcid': invpcid_case, 'pcid-pcide': pcide, 'pcid-controls': controls,
          'pcid-recycle': recycle, 'pcid-root-swap': root_swap, 'pcid-global': global_pages, 'pcid-nonglobal-kept': nonglobal_kept,
          'pcid-smc': smc, 'pcid-smp': smp_case, 'pcid-compat': compat, 'pcid-kill': kill, 'pcid-capacity': capacity,
-         'pcid-page-record': page_record_case, 'pcid-nonpcid-roots': nonpcid_roots}
+         'pcid-page-record': page_record_case, 'pcid-nonpcid-roots': nonpcid_roots, 'pcid-hv-flush': hv_flush}
 
 
 class Pcid(Driver):

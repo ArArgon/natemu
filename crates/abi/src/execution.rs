@@ -1885,11 +1885,9 @@ pub mod cache {
         pub ack_global: u64,
         /// 0 = free, 1 = sender writing, 2 = pending, 3 = peer copying pool, 4 = peer flushing.
         pub va_busy: u64,
-        /// Low bits: bit 0 = global, bit 1 = all_spaces, bit 2 = has_ranges; bits 8..16 = count; bits 16..24 = pool slot.
+        /// Bit 0 = global; bits 8..16 = the number of ranges; bits 16..24 = pool slot.
         pub va_meta: u64,
-        /// Masked CR3 physical address (`addr_space & PA_MASK`).
-        pub va_addr_space: u64,
-        /// Inline single-range entry when `has_ranges && count == 1` (no shared pool slot needed).
+        /// The range when there is one (no shared pool slot needed).
         pub va_range0: u64,
     }
     const _: () = assert!(core::mem::size_of::<HvTlb>() == 64);

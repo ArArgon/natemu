@@ -477,8 +477,6 @@ pub(super) fn wrmsr(s: &mut State, index: u32, val: u64) -> Result<(), Exception
 
 const HV_TLB_MAX_PAGES: u64 = 256;
 const VA_FLAG_GLOBAL: u64 = 1 << 0;
-const VA_FLAG_ALL_SPACES: u64 = 1 << 1;
-const VA_FLAG_HAS_RANGES: u64 = 1 << 2;
 const VA_COUNT_SHIFT: u32 = 8;
 const VA_POOL_SHIFT: u32 = 16;
 
@@ -494,41 +492,27 @@ pub(super) fn has_pending_tlb(v: u64) -> bool {
         || atomic(&raw const t.va_busy).load(SeqCst) & 7 == 2
 }
 
-/// Applies a Hyper-V TLB flush on the current vCPU, scoped by `global`, `all_spaces`, `addr_space`, and optional `ranges`.
-fn apply_flush(s: &mut State, global: bool, all_spaces: bool, addr_space: u64, ranges: Option<&[u64]>) {
-    let cr3_pa = s.cpu.cr3 & paging::PA_MASK;
-    let target_pa = addr_space & paging::PA_MASK;
-    let pcide = s.cpu.cr4 & CR4_PCIDE != 0;
-    let matches_current = all_spaces || cr3_pa == target_pa;
-
+/// Applies a Hyper-V TLB flush on the current vCPU: `ranges`, or everything (`global`: global entries too). It covers the
+/// running address space whatever AddressSpace the hypercall names: a vCPU may run the same process on another CR3
+/// (page-table isolation), whose entries the guest expects to go as well.
+fn apply_flush(s: &mut State, global: bool, ranges: Option<&[u64]>) {
     if let Some(rs) = ranges {
-        if global || matches_current {
-            for &entry in rs {
-                let base = entry & !0xfff;
-                let pages = (entry & 0xfff) + 1;
-                for k in 0..pages {
-                    super::invlpg(s, base.wrapping_add(k << 12));
-                }
+        for &entry in rs {
+            let base = entry & !0xfff;
+            let pages = (entry & 0xfff) + 1;
+            for k in 0..pages {
+                super::invlpg(s, base.wrapping_add(k << 12));
             }
         }
-        // Under CR4.PCIDE == 0, every inactive slot validates all lower-half and user entries
-        // (including G = 1 pages) top-down via `root_cache` before reuse, so only PCID slots need
-        // eager drops here.
-        if pcide {
-            super::drop_other_slots(s);
-        }
-        return;
-    }
-
-    if global {
-        super::tlb_global_keep_slots(s);
-        return;
-    }
-
-    if matches_current {
+    } else if global {
+        return super::tlb_global_keep_slots(s);
+    } else {
         super::tlb(s, false);
     }
-    if pcide {
+    // Under CR4.PCIDE == 0, every inactive slot validates all lower-half and user entries
+    // (including G = 1 pages) top-down via `root_cache` before reuse, so only PCID slots need
+    // eager drops here.
+    if s.cpu.cr4 & CR4_PCIDE != 0 {
         super::drop_other_slots(s);
     }
 }
@@ -543,35 +527,24 @@ pub(super) fn serve_tlb(s: &mut State) {
     {
         let tag = cur & !7;
         let meta = atomic(&raw const t.va_meta).load(Relaxed);
-        let addr_space = atomic(&raw const t.va_addr_space).load(Relaxed);
         let range0 = atomic(&raw const t.va_range0).load(Relaxed);
 
         let is_global = meta & VA_FLAG_GLOBAL != 0;
-        let all_spaces = meta & VA_FLAG_ALL_SPACES != 0;
-        let has_ranges = meta & VA_FLAG_HAS_RANGES != 0;
         let count = ((meta >> VA_COUNT_SHIFT) as usize & 0xff).min(HV_TLB_MAX_RANGES);
         let pool_idx = ((meta >> VA_POOL_SHIFT) as usize & 0xff).min(HV_TLB_POOL_SLOTS - 1);
 
         let mut ranges = [0u64; HV_TLB_MAX_RANGES];
-        if has_ranges {
-            if count == 1 {
-                ranges[0] = range0;
-            } else if count > 1 {
-                for (i, dst) in ranges.iter_mut().take(count).enumerate() {
-                    *dst = atomic(&raw const global().tlb_pool[pool_idx][i]).load(Relaxed);
-                }
+        if count == 1 {
+            ranges[0] = range0;
+        } else {
+            for (i, dst) in ranges.iter_mut().take(count).enumerate() {
+                *dst = atomic(&raw const global().tlb_pool[pool_idx][i]).load(Relaxed);
             }
         }
         core::sync::atomic::fence(SeqCst);
         atomic(&raw const t.va_busy).store(tag | 4, SeqCst);
 
-        apply_flush(
-            s,
-            is_global,
-            all_spaces,
-            addr_space,
-            has_ranges.then_some(&ranges[..count]),
-        );
+        apply_flush(s, is_global, Some(&ranges[..count]));
 
         core::sync::atomic::fence(SeqCst);
         atomic(&raw const t.va_busy).store(tag, SeqCst);
@@ -582,35 +555,24 @@ pub(super) fn serve_tlb(s: &mut State) {
     let ack_g = atomic(&raw const t.ack_global).load(Relaxed);
     let ack_ng = atomic(&raw const t.ack_nonglobal).load(Relaxed);
     if ack_g < req_g {
-        super::tlb_global_keep_slots(s);
+        apply_flush(s, true, None);
         atomic(&raw const t.ack_global).store(req_g, SeqCst);
         if ack_ng < req_ng {
             atomic(&raw const t.ack_nonglobal).store(req_ng, SeqCst);
         }
     } else if ack_ng < req_ng {
-        super::tlb(s, false);
-        if s.cpu.cr4 & CR4_PCIDE != 0 {
-            super::drop_other_slots(s);
-        }
+        apply_flush(s, false, None);
         atomic(&raw const t.ack_nonglobal).store(req_ng, SeqCst);
     }
 }
 
-fn flush_targets(
-    s: &mut State,
-    targets: u64,
-    is_global: bool,
-    all_spaces: bool,
-    addr_space: u64,
-    ranges: Option<&[u64]>,
-) {
+fn flush_targets(s: &mut State, targets: u64, is_global: bool, ranges: Option<&[u64]>) {
     let me = s.vcpu;
-    let addr_space = addr_space & paging::PA_MASK;
     let peers = targets & !(1u64 << me) & natemu_abi::execution::vcpu_mask(s.vcpus);
 
     // Local vCPU first.
     if targets >> me & 1 != 0 {
-        apply_flush(s, is_global, all_spaces, addr_space, ranges);
+        apply_flush(s, is_global, ranges);
     }
     if peers == 0 {
         return;
@@ -637,16 +599,11 @@ fn flush_targets(
         }
     }
 
-    let use_scoped_va = effective_ranges.is_some() || (!is_global && !all_spaces);
+    // Page ranges go through the peer's `va_*` slot; everything else, and ranges that find the slot busy, are a counted
+    // request, which flushes everything.
     let meta = (if is_global { VA_FLAG_GLOBAL } else { 0 })
-        | (if all_spaces { VA_FLAG_ALL_SPACES } else { 0 })
-        | if let Some(rs) = effective_ranges {
-            VA_FLAG_HAS_RANGES
-                | ((rs.len() as u64) << VA_COUNT_SHIFT)
-                | ((pool_slot.unwrap_or(0) as u64) << VA_POOL_SHIFT)
-        } else {
-            0
-        };
+        | ((effective_ranges.map_or(0, <[u64]>::len) as u64) << VA_COUNT_SHIFT)
+        | ((pool_slot.unwrap_or(0) as u64) << VA_POOL_SHIFT);
     let range0 = effective_ranges.and_then(|rs| rs.first().copied()).unwrap_or(0);
 
     let mut seqs = [0u64; MAX_VCPUS];
@@ -659,7 +616,7 @@ fn flush_targets(
             continue;
         }
         let t = tlb_of(p);
-        if use_scoped_va {
+        if effective_ranges.is_some() {
             let cur = atomic(&raw const t.va_busy).load(SeqCst);
             if cur & 7 == 0 {
                 let next = (cur & !7).wrapping_add(8);
@@ -668,7 +625,6 @@ fn flush_targets(
                     .is_ok()
                 {
                     atomic(&raw const t.va_meta).store(meta, Relaxed);
-                    atomic(&raw const t.va_addr_space).store(addr_space, Relaxed);
                     atomic(&raw const t.va_range0).store(range0, Relaxed);
                     atomic(&raw const t.va_busy).store(next | 2, SeqCst);
                     va_gens[p] = next;
@@ -761,22 +717,21 @@ pub(super) fn hypercall_regs(s: &mut State, rcx: u64, rdx: u64, r8: u64) -> u64 
             let Some(p) = guest_ram().range(rdx, 24) else {
                 return cpu::HV_STATUS_INVALID_PARAMETER;
             };
-            let (addr_space, flags, proc_mask) = unsafe {
+            // (AddressSpace, at offset 0, is not used: `apply_flush`.)
+            let (flags, proc_mask) = unsafe {
                 (
-                    (p as *const u64).read_volatile(),
                     (p.add(8) as *const u64).read_volatile(),
                     (p.add(16) as *const u64).read_volatile(),
                 )
             };
             stat_inc(HV_STAT_TLB_SPACE);
-            let all_spaces = flags & cpu::HV_FLUSH_ALL_VIRTUAL_ADDRESS_SPACES != 0;
             let global = flags & cpu::HV_FLUSH_NON_GLOBAL_MAPPINGS_ONLY == 0;
             let targets = if flags & cpu::HV_FLUSH_ALL_PROCESSORS != 0 {
                 natemu_abi::execution::vcpu_mask(s.vcpus)
             } else {
                 proc_mask
             };
-            flush_targets(s, targets, global, all_spaces, addr_space, None);
+            flush_targets(s, targets, global, None);
             cpu::HV_STATUS_SUCCESS
         }
         cpu::HVCALL_FLUSH_VIRTUAL_ADDRESS_LIST => {
@@ -794,15 +749,14 @@ pub(super) fn hypercall_regs(s: &mut State, rcx: u64, rdx: u64, r8: u64) -> u64 
             let Some(p) = guest_ram().range(rdx, 24 + rep_count * 8) else {
                 return cpu::HV_STATUS_INVALID_PARAMETER;
             };
-            let (addr_space, flags, proc_mask) = unsafe {
+            // (AddressSpace, at offset 0, is not used: `apply_flush`.)
+            let (flags, proc_mask) = unsafe {
                 (
-                    (p as *const u64).read_volatile(),
                     (p.add(8) as *const u64).read_volatile(),
                     (p.add(16) as *const u64).read_volatile(),
                 )
             };
             stat_inc(HV_STAT_TLB_LIST);
-            let all_spaces = flags & cpu::HV_FLUSH_ALL_VIRTUAL_ADDRESS_SPACES != 0;
             let is_global = flags & cpu::HV_FLUSH_NON_GLOBAL_MAPPINGS_ONLY == 0;
             let extended = flags & cpu::HV_FLUSH_USE_EXTENDED_RANGE_FORMAT != 0;
             let targets = if flags & cpu::HV_FLUSH_ALL_PROCESSORS != 0 {
@@ -825,16 +779,9 @@ pub(super) fn hypercall_regs(s: &mut State, rcx: u64, rdx: u64, r8: u64) -> u64 
             if !extended && count <= HV_TLB_MAX_RANGES as u64 && total_pages <= HV_TLB_MAX_PAGES {
                 atomic(&raw const global().stats[HV_STAT_TLB_INVLPG_PAGES])
                     .fetch_add(total_pages, Relaxed);
-                flush_targets(
-                    s,
-                    targets,
-                    is_global,
-                    all_spaces,
-                    addr_space,
-                    Some(&ranges[..count as usize]),
-                );
+                flush_targets(s, targets, is_global, Some(&ranges[..count as usize]));
             } else {
-                flush_targets(s, targets, is_global, all_spaces, addr_space, None);
+                flush_targets(s, targets, is_global, None);
             }
             (rep_count << 32) | cpu::HV_STATUS_SUCCESS
         }
