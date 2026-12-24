@@ -307,7 +307,8 @@ pub const fn is_supported_mode(i: &decode::Insn, bits32: bool, string_helper_ok:
                 && i.mem()
                 && ((i.imm as u8) & if i.op == 0xc1 && i.w() { 0x3f } else { 0x1f }) == 0)
         }
-        0xd0..=0xd3 => true,
+        0xd0 | 0xd1 => true,
+        0xd2 | 0xd3 => !(matches!(i.group(), 2 | 3) && i.mem()),
         0xc2 | 0xc3 | 0xc9 | 0xd7 | 0xe0..=0xe3 | 0xe8 | 0xe9 | 0xeb | 0xf5 | 0xf8 | 0xf9 | 0xfc | 0xfd => true,
         0xc6 | 0xc7 => i.group() == 0,
         0xf6 | 0xf7 => i.group() != 1,

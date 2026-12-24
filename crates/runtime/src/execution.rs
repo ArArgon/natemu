@@ -1179,6 +1179,7 @@ unsafe fn try_tier0_step(s: &mut State, walks: &mut WalkCache) -> Option<&'stati
         bits32,
         seg_null: if bits32 { ((context >> 5) & 0xf) as u8 } else { 0 },
         seg_limited: if bits32 { ((context >> 34) & 0x3) as u8 } else { 0 },
+        string_helper_ok: false,
         max_insns: 1,
         ..natemu_abi::tier0::EmitConfig::default()
     };

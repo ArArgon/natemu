@@ -7,6 +7,15 @@ compile_error!("`profile` and `pcid-study` both use the study part of the lookup
 use crate::cache;
 use natemu_abi::NativeFrame;
 
+/// Whether an IRQ is currently pending at the GIC CPU interface (`ISR_EL1.I`, bit 7).
+#[inline(always)]
+pub fn irq_pending() -> bool {
+    let isr: u64;
+    // SAFETY: reads the pending-interrupt status.
+    unsafe { core::arch::asm!("isb", "mrs {}, isr_el1", out(reg) isr) };
+    isr & (1 << 7) != 0
+}
+
 /// The GIC CPU interface's registers (enabled at start).
 pub struct Gic;
 impl natemu_abi::sample::Gic for Gic {

@@ -435,6 +435,19 @@ pub(super) fn pages(
     supervisor: bool,
     range: impl Into<OperandRange>,
 ) -> Result<[u64; 2], Exception> {
+    Ok(pages_with_uncached(s, va, n, write, supervisor, range)?.0)
+}
+
+/// As [`pages`], also returning whether any walked RAM page requires uncached single-element stepping
+/// (`UC`, or a write to `WT`/`WP`).
+pub(super) fn pages_with_uncached(
+    s: &mut State,
+    va: u64,
+    n: u64,
+    write: bool,
+    supervisor: bool,
+    range: impl Into<OperandRange>,
+) -> Result<([u64; 2], bool), Exception> {
     let range = range.into();
     let va = range.line(&s.cpu, va);
     let last = va.wrapping_add(n - 1);
@@ -463,11 +476,12 @@ pub(super) fn pages(
             super::split_wait(s, &[pa]);
             // Waiting can acknowledge a remote TLB flush. Never carry an old hit past it.
             if cache::control().system_translation(va, write) == Some(pa) {
-                return Ok([pa, 0]);
+                return Ok(([pa, 0], false));
             }
         }
     }
     let mut gpa = [0u64; 2];
+    let mut any_uncached = false;
     for (k, at) in [va, range.line(&s.cpu, last & !4095)]
         .into_iter()
         .enumerate()
@@ -490,6 +504,15 @@ pub(super) fn pages(
                     };
                     let kind = super::mmio::ram(t.gpa).then(|| cpu::memory_type(msrs(), t.gpa, t.pat));
                     let uncached = kind == Some(cpu::memory_type::UC);
+                    if uncached
+                        || (write
+                            && matches!(
+                                kind,
+                                Some(cpu::memory_type::WT | cpu::memory_type::WP)
+                            ))
+                    {
+                        any_uncached = true;
+                    }
                     if uncached {
                         let c = cache::control();
                         (c.uncached_fence, c.uncached_resident) = (1, c.uncached_resident + 1);
@@ -511,7 +534,7 @@ pub(super) fn pages(
         };
     }
     super::split_wait(s, &gpa[..1 + usize::from(crosses)]);
-    Ok(gpa)
+    Ok((gpa, any_uncached))
 }
 /// Updates the guest byte at linear `va` atomically, as an implicit supervisor write (walked for write first: a
 /// read-only page is #PF(3) at `va`): `update` maps the current value to the new one, or `None` to leave it (then

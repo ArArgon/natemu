@@ -141,9 +141,9 @@ def _problems(mode, rc, out, err, end_rip):
                 wrong = {r: (g[r], v) for r, v in want.items() if g[r] != v}
                 if wrong:
                     problems.append(f'wrong results (got, want): {wrong}')
-                # Tier-0 compiles the two setup blocks; a third would be the integer prefix of `fp`, `quot` or `top`.
-                if not t0 or t0['blocks_compiled'] != 2 or t0['stop_index'].get('0f_2a') != 3 or t0['stop_index'].get('f7') != 1:
-                    problems.append(f'tier0={t0}, want blocks_compiled 2 and the stops 0f_2a 3 (fp, top, mid), f7 1 (quot)')
+                # Tier-0 compiles the two setup blocks plus `quot` (`div r9`); a fourth would be the integer prefix of `fp` or `top`.
+                if not t0 or t0['blocks_compiled'] != 3 or t0['stop_index'].get('0f_2a') != 3 or t0['stop_index'].get('f7', 0) != 0:
+                    problems.append(f'tier0={t0}, want blocks_compiled 3 and the stops 0f_2a 3 (fp, top, mid), f7 0 (quot compiled)')
     return problems
 
 

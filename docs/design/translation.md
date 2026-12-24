@@ -304,8 +304,8 @@ blocks.
 - **Subset & ABI contract:** covers core 32- and 64-bit integer instructions — including `DIV`/`IDIV` (8/16/32-bit
   inline without modifying `NZCV` + cold `kind::DIVIDE` `brk #3`; 64-bit via in-frame `svc::DIV_U`/`svc::DIV_S`),
   `SHLD`/`SHRD` (32/64-bit and 16-bit imm8 `<= 16`), `POPCNT`, `SAHF`/`LAHF`, `PUSHF`/`PUSHFD`/`PUSHFQ`, `XLAT`,
-  `LOOPNE`/`LOOPE`/`LOOP`/`JECXZ`/`JRCXZ`, `LFENCE`/`MFENCE`/`SFENCE`, `MOVNTI`, `RCL`/`RCR` (except memory zero-count
-  imm8), `CMPXCHG8B`/`CMPXCHG16B` (`caspal`), and 32-bit 1-byte `INC`/`DEC` — plus `LOCK` atomics / memory `XCHG`,
+  `LOOPNE`/`LOOPE`/`LOOP`/`JECXZ`/`JRCXZ`, `LFENCE`/`MFENCE`/`SFENCE`, `MOVNTI`, `RCL`/`RCR` (except memory `CL` and
+  zero-count imm8), `CMPXCHG8B`/`CMPXCHG16B` (`caspal`), and 32-bit 1-byte `INC`/`DEC` — plus `LOCK` atomics / memory `XCHG`,
   `REP`/string operations (`MOVS`, `STOS`, `LODS`, `CMPS`, `SCAS`) via inline `kind::STRING_OP` (`brk #18`), and leaf
   SSE moves/XORs (gated on `CR0.EM`/`CR0.TS`/`CR4.OSFXSR`). Leaves FP/SIMD beyond leaf moves, `0x67` addressing,
   system instructions, and a first instruction that crosses the page to `fexc`. Emits directly to FEX's exact `slice1`
@@ -315,11 +315,13 @@ blocks.
 - **Inline string helper (`kind::STRING_OP`, `brk #18`):** `MOVS`/`STOS`/`LODS`/`CMPS`/`SCAS` (with or without `REP*`,
   carrying a `StringCompletion` record) emit inline `brk #18` (preceded by a `cbz` zero-count skip for `REP*` so
   zero-count loops stay in EL0) without cutting the block. On trap, `execution/strings.rs::tier0_string_op` runs up to
-  16 chunks via an intra-page Normal-WB RAM bulk fast path (`try_bulk_ram`, honoring watchpoints, AC, code-page marks
-  with `cache::rechecked`, forward `MOVS` overlap, and 32-bit 4 GiB offset limits), falling back to `execute` for
-  page crossings, device/MMIO, or code writes; when finished cleanly with the code store intact and no pending
-  interrupts, invalidations, barriers, or stops, it updates `RAX`/`RCX`/`RSI`/`RDI` (plus `NZCV`/`PF`/`AF` for
-  `CMPS`/`SCAS`) in the captured frame and resumes directly at `elr + 4`.
+  16 chunks via an intra-page Normal-WB RAM bulk fast path (`try_bulk_ram`, honoring `IA32_MISC_ENABLE` fast strings,
+  `UC`/`WT`/`WP` memory types, watchpoints, AC, code-page marks with `cache::rechecked`, forward `MOVS` overlap, and
+  32-bit 4 GiB offset limits) while polling pending GIC IRQs (`ISR_EL1.I`) and `events::held` between chunks, falling
+  back to `execute` for page crossings, uncached/device/MMIO pages, or code writes; when finished cleanly with the code
+  store intact and no pending interrupts, invalidations, barriers, or stops, it updates `RAX`/`RCX`/`RSI`/`RDI` (plus
+  `NZCV`/`PF`/`AF` for `CMPS`/`SCAS`) in the captured frame and resumes directly at `elr + 4` (`try_tier0_step` keeps
+  `string_helper_ok = false` so uncached/single-step blocks retain `fexc`'s EL0 single-element path).
 - **32-bit compatibility mode & segments (`EmitConfig::{bits32, seg_null, seg_limited}`):** reuses the 64-bit decoder,
   liveness pass, and emitter with 32-bit pointer/stack width (`and x0, x8, #3` stack checks, 32-bit EA wrap, 3-word
   `load_rip_u32` relocations for lazy `cache::share` PIC, and a `base == index` `DirectIndex` guard so `access_aborted`

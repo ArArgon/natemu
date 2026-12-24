@@ -37,6 +37,7 @@ struct Preflight {
     width: usize,
     crosses: bool,
     write: bool,
+    uncached: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -77,7 +78,7 @@ fn preflight(
     if s.cpu.alignment_check() && va & (width as u64 - 1) != 0 {
         return Err([17, 0, 0]);
     }
-    let gpa = segments::pages(s, va, width as u64, write, false, range)?;
+    let (gpa, uncached) = segments::pages_with_uncached(s, va, width as u64, write, false, range)?;
     let head = width.min((4096 - (va & 4095)) as usize);
     Ok(Preflight {
         va,
@@ -86,6 +87,7 @@ fn preflight(
         width,
         crosses: head < width,
         write,
+        uncached,
     })
 }
 
@@ -466,7 +468,9 @@ enum BulkResult {
 fn try_bulk_ram(s: &mut State, spec: StringSpec) -> BulkResult {
     let compat = s.cpu.code_mode() != Some(CodeMode::Bits64);
     let mask32 = compat || spec.addr32;
-    if spec.repeat == object::STRING_REP_NONE
+    let fast_strings = msr_get(const { cpu::msr(cpu::MSR_MISC_ENABLE).unwrap() }) & 1 != 0;
+    if !fast_strings
+        || spec.repeat == object::STRING_REP_NONE
         || s.cpu.rflags & RFLAGS_DF != 0
         || s.cpu.data_breakpoints()
         || s.cpu.alignment_check()
@@ -505,8 +509,11 @@ fn try_bulk_ram(s: &mut State, spec: StringSpec) -> BulkResult {
         return BulkResult::Fallback;
     };
     if pf0.crosses
+        || pf0.uncached
         || !mmio::ram(pf0.gpa[0])
-        || pf1.as_ref().is_some_and(|p| p.crosses || !mmio::ram(p.gpa[0]))
+        || pf1
+            .as_ref()
+            .is_some_and(|p| p.crosses || p.uncached || !mmio::ram(p.gpa[0]))
     {
         return BulkResult::Fallback;
     }
@@ -757,7 +764,7 @@ pub(super) unsafe fn tier0_string_op(
         match try_bulk_ram(&mut s, spec) {
             BulkResult::Done => break,
             BulkResult::More => {
-                if s.stop_wanted != 0 {
+                if s.stop_wanted != 0 || events::held(&s) || crate::bell::irq_pending() {
                     break;
                 }
             }
@@ -768,6 +775,8 @@ pub(super) unsafe fn tier0_string_op(
                 }
                 if s.mid_string == 0
                     || s.stop_wanted != 0
+                    || events::held(&s)
+                    || crate::bell::irq_pending()
                     || s.generation != entry_gen
                     || cache::store_epoch() != entry_epoch
                 {
@@ -783,7 +792,7 @@ pub(super) unsafe fn tier0_string_op(
             .pending(cache::control().barrier_epoch)
             .is_some();
     // Never dereference `b` or resume at `elr + 4` if a parked MMIO transfer flushed/reclaimed the store
-    // or a synchronous device/LAPIC write made an interrupt pending.
+    // or a synchronous device/LAPIC write or pending GIC IRQ made an interrupt deliverable.
     let store_intact = s.generation == entry_gen && cache::store_epoch() == entry_epoch;
     let can_resume = store_intact
         && s.mid_string == 0
@@ -792,6 +801,7 @@ pub(super) unsafe fn tier0_string_op(
         && s.cpu.mov_ss == 0
         && s.sti_shadow == 0
         && !events::held(&s)
+        && !crate::bell::irq_pending()
         && pending == 0
         && !barrier
         && {
