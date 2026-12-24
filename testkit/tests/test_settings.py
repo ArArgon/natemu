@@ -63,6 +63,7 @@ def test_every_case_launches_natemu_with_the_settings_it_had(run, monkeypatch):
                         seen['program'] += 1; continue
                     if isinstance(h, campaign.Campaign):
                         old = dict(hidden, **({'engine.fp': v.get('engine.fp')} if v.get('engine.fp') else {}),
+                                   **({'debug.translation.tier0': v.get('debug.translation.tier0')} if v.get('debug.translation.tier0') is not None else {}),
                                    **({'debug.translation.check_reuse': True} if s.extra.get('check_reuse') else {}))
                         got, _ = h.settings(s, v, place)
                         a, b = (campaign.launch('i', s.name, 'p', int(v.get('machine.vcpus', 4)), 's', 'k', (), x).table for x in (old, got))
