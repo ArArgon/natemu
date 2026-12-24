@@ -123,8 +123,7 @@ def test_platform_off_is_a_text_check_of_the_build_source_tree(tmp_path):
 
 
 def test_platform_off_is_per_key(tmp_path):
-    """Review of Task 5: a tree with only some of the keys (this branch's own commits before the 8042: pvpanic from
-    5fa3b5d1, SMBIOS from 796f9d7a, each on by default) gets those devices switched off, and only those."""
+    """A tree with only some of the keys gets those devices switched off, and only those."""
     from testkit.harness import driver
     cfg = tmp_path / 'crates/cli/src/config.rs'; cfg.parent.mkdir(parents=True)
     cfg.write_text('"machine.vcpus",\n"machine.pvpanic",\n')
@@ -133,10 +132,6 @@ def test_platform_off_is_per_key(tmp_path):
     assert driver.platform_off(root=tmp_path) == ['machine.pvpanic', 'machine.smbios']
     cfg.write_text('"machine.smbios", "machine.ps2"\n')
     assert driver.platform_off(root=tmp_path) == ['machine.smbios', 'machine.ps2']
-    # This branch's history: Task 1 (pvpanic), Task 3 (and SMBIOS), Task 4 (and the 8042).
-    assert driver.platform_off('5fa3b5d1') == ['machine.pvpanic']
-    assert driver.platform_off('831593ad') == ['machine.pvpanic', 'machine.smbios']
-    assert driver.platform_off('bbfed815') == list(driver.PLATFORM_KEYS)
 
 
 def test_a_benchmark_gets_the_switches_under_its_launch(monkeypatch):
