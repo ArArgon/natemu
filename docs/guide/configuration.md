@@ -121,8 +121,6 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | `[audio]` | `device` | `"none"` | `"hda"` gives the guest a sound card (see below) |
 
 Debug settings (tests and measurements only; the defaults are right for normal use): run `natemu --help-debug` ([below](#debug-tier-0-promotion-profiling-and-counters)).
-A run that is given any, or changes one itself, starts with one line on standard error, `natemu-settings: {...}`: the debug settings
-in effect that were given or are not at their default.
 
 `[boot]` must name exactly one boot method: `[boot.kernel]`, `[boot.uefi]` or `[boot.firmware]`.
 

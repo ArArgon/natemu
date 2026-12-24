@@ -190,6 +190,9 @@ fn transports(cfg: &Config) -> Transports {
 pub(crate) fn run(resident: &str, args: Args, cfg: &Config) -> Result<()> {
     let Args { rsdp, code_bytes, load_only, dump, stop_at, save, max_block, code_shape, strict, lost, trace, debug_exit } =
         args;
+    let t = &cfg.debug.translation;
+    super::not_overruled(cfg, "tier0", max_block.is_some() && t.tier0, "--max-block")?;
+    super::not_overruled(cfg, "promotion", max_block.is_some() && t.promotion, "--max-block")?;
     let (pvpanic, smbios, ps2, host_info) = (
         cfg.gave("machine.pvpanic") && cfg.pvpanic,
         cfg.gave("machine.smbios") && cfg.smbios,
@@ -334,7 +337,6 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &Config) -> Result<()> {
                 d.translation.tier0 = false;
                 d.translation.promotion = false;
             }
-            super::say_settings(cfg, &d);
             std::sync::Arc::new(d)
         },
         profile: natemu_launch::config::profile(&cfg.debug),

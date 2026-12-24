@@ -1890,6 +1890,10 @@ pub(crate) fn pool(cfg: &natemu_launch::config::Config) -> bool {
 }
 
 pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Config) -> Result<()> {
+    let (t, capped) = (&cfg.debug.translation, args.max_instructions.is_some());
+    super::not_overruled(cfg, "tier0", capped && t.tier0, "the block cap")?;
+    super::not_overruled(cfg, "promotion", capped && t.promotion, "the block cap")?;
+    super::not_overruled(cfg, "check_reuse", args.code_shape && !t.check_reuse, "--code-shape")?;
     // The launch's settings, with run-program's defaults where it gives none.
     let pool = pool(cfg);
     let check_reuse = cfg.debug.translation.check_reuse;
@@ -2077,7 +2081,6 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
             d.translation.tier0 = false;
             d.translation.promotion = false;
         }
-        super::say_settings(cfg, &d);
         std::sync::Arc::new(d)
     };
     let backing = match args.guest_state_alias {

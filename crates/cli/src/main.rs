@@ -606,9 +606,6 @@ fn boot(cli: Cli) -> natemu::Result<Stop> {
         stdin: None,
         nvram,
     };
-    if let Some(line) = natemu_launch::debug::in_effect(&launch.cfg.given, &launch.cfg.debug) {
-        eprintln!("{line}");
-    }
     let mut starts = 0;
     loop {
         let stop = run(&mut launch, starts)?;

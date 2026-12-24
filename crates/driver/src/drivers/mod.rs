@@ -49,7 +49,8 @@ fn used(key: &str, uses: &[&str]) -> bool {
 }
 
 /// The launch: the file, then `--set`, then the checks every launch needs (a key unknown to the format is an error; a
-/// boot's own checks are the subcommand's). The keys given that `uses` does not name are listed once on stderr.
+/// boot's own checks are the subcommand's). A `--set` key that `uses` does not name is refused; those of the file, which
+/// may serve other programs too, are listed once on stderr.
 fn launch(cli: &Cli, subcommand: &str, uses: &[&str]) -> Result<natemu_launch::config::Config> {
     use natemu_launch::config;
     let mut cfg = match &cli.config {
@@ -60,6 +61,9 @@ fn launch(cli: &Cli, subcommand: &str, uses: &[&str]) -> Result<natemu_launch::c
     for arg in &cli.set {
         config::set(&mut cfg, arg, &mut seen)?;
     }
+    if let Some(key) = seen.iter().find(|k| !used(k, uses)) {
+        return Err(format!("natemu-host {subcommand}: --set {key}: not used here"));
+    }
     config::validate_settings(&cfg)?;
     let unused = unused(&cfg, uses);
     if !unused.is_empty() {
@@ -68,16 +72,15 @@ fn launch(cli: &Cli, subcommand: &str, uses: &[&str]) -> Result<natemu_launch::c
     Ok(cfg)
 }
 
-/// Says on standard error which debug settings the run has (`debug`: the launch's after the driver's own changes).
-fn say_settings(cfg: &natemu_launch::config::Config, debug: &natemu::debug::Settings) {
-    if let Some(line) = natemu_launch::debug::in_effect(&cfg.given, debug) {
-        eprintln!("{line}");
-    }
-}
-
 /// The keys the launch gave that `uses` does not name.
 fn unused<'a>(cfg: &'a natemu_launch::config::Config, uses: &[&str]) -> Vec<&'a str> {
     cfg.given.iter().map(String::as_str).filter(|k| !used(k, uses)).collect()
+}
+
+/// Refuses `debug.translation.KEY` where the launch gives it and the command line's option `by` would turn it round.
+fn not_overruled(cfg: &natemu_launch::config::Config, key: &str, overruled: bool, by: &str) -> Result<()> {
+    let key = format!("debug.translation.{key}");
+    if overruled && cfg.gave(&key) { Err(format!("{key}: {by} overrules it")) } else { Ok(()) }
 }
 
 /// Dispatches the host CLI (`natemu-host RUNTIME.elf run-program|boot-linux ...`) to its driver. A refused command line
@@ -253,6 +256,40 @@ mod tests {
         );
         let c = launch(toml, &LINUX, &[]).unwrap();
         assert_eq!(super::unused(&c, super::linux::LINUX_USES), ["disk.root"]);
+    }
+
+    /// A `--set` key the subcommand does not read is an error, though the file may hold it.
+    #[test]
+    fn a_set_that_is_not_used_is_refused() {
+        for (sub, arg) in [(&PROGRAM[..], "machine.vcpus=2"), (&LINUX[..], "engine.runtime=r")] {
+            let e = launch("[machine]\nvcpus = 4\n[engine]\nruntime = \"f\"\n", sub, &["--set", arg]).unwrap_err();
+            assert!(e.contains("not used here"), "{e}");
+        }
+    }
+
+    /// A debug setting the launch gives and the command line's options overrule is an error; the same options with the
+    /// defaults, or with the value they stand for, go on (to the error of the missing input).
+    #[test]
+    fn a_setting_the_options_overrule_is_refused() {
+        let run = |sub: &[&str], options: &[&str], set: &str| {
+            let cfg = launch(&if set.is_empty() { String::new() } else { format!("[debug.translation]\n{set}\n") }, &sub[..], options).unwrap();
+            match super::Cli::try_parse_from([&["natemu-host", "r"], sub, options].concat()).unwrap().command {
+                super::Command::RunProgram(args) => super::program::run("r", args, &cfg),
+                super::Command::BootLinux(args) => super::linux::run("r", args, &cfg),
+                _ => unreachable!(),
+            }
+            .unwrap_err()
+            .contains("overrules it")
+        };
+        for (sub, cap) in [(&PROGRAM[..], &["1"][..]), (&LINUX[..], &["--max-block", "1"])] {
+            for key in ["tier0", "promotion"] {
+                assert!(run(sub, cap, &format!("{key} = true")), "{sub:?} {key}");
+                assert!(!run(sub, cap, &format!("{key} = false")) && !run(sub, &[], &format!("{key} = true")), "{sub:?} {key}");
+            }
+            assert!(!run(sub, cap, "") && !run(sub, &["--code-shape"], ""), "{sub:?}");
+        }
+        assert!(run(&PROGRAM, &["--code-shape"], "check_reuse = false"));
+        assert!(!run(&PROGRAM, &["--code-shape"], "check_reuse = true") && !run(&PROGRAM, &[], "check_reuse = false"));
     }
 
     /// run-program's template pool stays off unless the launch turns it on; boot-linux's machine keeps its defaults where
