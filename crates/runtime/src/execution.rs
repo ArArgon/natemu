@@ -5390,14 +5390,20 @@ pub(super) fn tlb(s: &mut State, global: bool) {
     crate::study::flushed(true, ticks() - t0);
     crate::perf::leave(p);
 }
-/// Hyper-V global TLB flush (`HvCallFlushVirtualAddressSpace` with `global = true` or remote
-/// `req_global`): under `CR4.PCIDE == 0` with paging enabled and multiple slots, clears only the
-/// kept supervisor upper half, the current slot, `system_tlb`, `page_record` (`GLOBAL_SLOT` +
-/// current), and live `DL1`/`GTLB`/`CTLB`, preserving inactive slots' saved tables, `CODE_SAVE`,
-/// `page_record` epochs, and `root_cache` entries (each validates top-down on the next `MOV CR3`).
-/// Falls back to a full [`tlb`]`(s, true)` reset under PCID, single-slot, or unpaged modes.
-pub(super) fn tlb_hv_global(s: &mut State) {
-    if s.cpu.cr4 & CR4_PCIDE != 0 || s.cpu.paging().is_none() || tables::slots() <= 1 {
+/// Global TLB flush that preserves inactive non-PCID slots (used for Hyper-V global flushes
+/// `HvCallFlushVirtualAddressSpace` / `req_global` and architectural `CR4.PGE`-only toggles):
+/// under `CR4.PCIDE == 0` with paging enabled, an upper half (`TCR_EL1.EPD1 == 0`), and multiple
+/// slots, clears only the kept supervisor upper half, the current slot, `system_tlb`, `page_record`
+/// (`GLOBAL_SLOT` + current), and live `DL1`/`GTLB`/`CTLB`, preserving inactive slots' saved
+/// tables, `CODE_SAVE`, `page_record` epochs, and `root_cache` entries (each validates controls and
+/// recorded PTEs top-down on the next `MOV CR3`). Falls back to a full [`tlb`]`(s, true)` reset
+/// under PCID, single-slot, legacy no-upper-half, or unpaged modes.
+pub(super) fn tlb_global_keep_slots(s: &mut State) {
+    if s.cpu.cr4 & CR4_PCIDE != 0
+        || s.cpu.paging().is_none()
+        || tables::slots() <= 1
+        || !tables::has_upper()
+    {
         return tlb(s, true);
     }
     let p = crate::perf::enter(crate::perf::TLB);
@@ -7444,10 +7450,16 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
                 4 => {
                     // [`cr4_write_ok`]: the profile's bits, PAE and LA57 fixed in IA-32e mode, PCIDE set only with
                     // CR3[11:0] = 0 (SDM Vol.3A 5.10.1). A PCIDE change is in [`CR4_PAGING`]: everything is dropped.
+                    // A CR4.PGE-only toggle under CR4.PCIDE == 0 flushes global entries and the current slot while
+                    // preserving inactive non-PCID slots, which validate `CR4_PAGING` (including PGE) and recorded
+                    // PTEs top-down via `root_cache` on return.
                     if !cr4_write_ok(c.cr3, c.cr4, c.efer, v) {
                         return Err(GP);
                     }
                     s.cpu.cr4 = v;
+                    if (s.cpu.cr4 ^ c.cr4) & CR4_PAGING == CR4_PGE {
+                        return Ok(commit_flush(s, i, SystemFlush::GlobalKeepSlots));
+                    }
                 }
                 // CR2 takes any value (no canonical check, SDM Vol.2 MOV CR); CR8 bits 63:4 are reserved. Neither
                 // touches a translation.
@@ -7745,19 +7757,30 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
     };
     Ok(commit(s, i, changed))
 }
+#[derive(Clone, Copy)]
+enum SystemFlush {
+    None,
+    Global,
+    GlobalKeepSlots,
+}
 /// Ends a system transaction: RIP past the instruction (it completed: RF ends, except the RF an IRET just loaded); with
 /// `flush_all`, a global TLB flush ([`tlb`]: shadows go, translations stay). M2 Part 2: a state the boot-time interpreter
 /// runs ([`ends_in_mode`]) completes the same way, and the next boundary enters it: none of this needs walk controls (the
 /// flush drops shadows, which the interpreter never uses; the interpreter applies its own IP width to RIP).
 fn commit(s: &mut State, i: System, flush_all: bool) {
+    commit_flush(s, i, if flush_all { SystemFlush::Global } else { SystemFlush::None });
+}
+fn commit_flush(s: &mut State, i: System, flush: SystemFlush) {
     ends_in_mode(s);
     if i.kind != system::IRET {
         completed(s);
     } else {
         stepped(s); // an IRET with TF at its start traps after it, whatever TF it loads
     }
-    if flush_all {
-        tlb(s, true);
+    match flush {
+        SystemFlush::None => {}
+        SystemFlush::Global => tlb(s, true),
+        SystemFlush::GlobalKeepSlots => tlb_global_keep_slots(s),
     }
     s.cpu.rip = segments::wrap(&s.cpu, s.cpu.rip.wrapping_add(u64::from(i.length)));
 }

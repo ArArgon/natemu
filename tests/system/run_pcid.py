@@ -1302,6 +1302,132 @@ def nonpcid_hv_flush(n, mutate):
                  sets={'debug.pcid.check': 'true'})]
 
 
+def nonpcid_pge_flush(n, mutate):
+    """Non-PCID (`CR4.PCIDE == 0`) architectural `CR4.PGE` toggle (`1 -> 0 -> 1`) with `debug.pcid.check = true`:
+    1) `CR4.PGE` `1 -> 0 -> 1` while another warm root `P` is cached in an inactive slot preserves `P` across
+       all rounds (`drop_invpcid == 0`, `drop_global == 0`, `reset == 0`, `restored >= ROUNDS * n`).
+    2) Global upper-half `G` remap + `CR4.PGE` `1 -> 0 -> 1` exposes the new frame immediately while keeping `P`.
+    3) Modifying warm cached data `D`, code `V`, or lower-half global `LG` PTEs in inactive `P` + `CR4.PGE`
+       `1 -> 0 -> 1` invalidates `P` via `root_cache::validate_slot` (`root_cache.l1 >= 4 * n`).
+    4) CPL-3 user code/data (`USER_LOWER_ROOT`, `u(s)` ASID, `CTLB`/`CODE_SAVE`) in inactive `P` survives
+       `CR4.PGE` `1 -> 0 -> 1` when unchanged (`pcid.code.restores >= n`) and is invalidated when remapped.
+    5) Switching into an inactive `PGE=1` slot while `CR4.PGE == 0` misses `root_cache` controls (`controls >= n`)."""
+    ROUNDS = 8
+    pge_toggle = cr4_clear(PGE) + cr4_or(PGE)
+    mem, bodies, checks = [], [], []
+    # INT 0x81 service: rdi=0 -> MOV CR3, rax; rdi=1 -> CR4.PGE 1->0->1 then MOV CR3, rax.
+    svc = (
+        '    test rdi, rdi\n'
+        '    jz .s_cr3\n'
+        '    push rax\n'
+        + pge_toggle
+        + '    pop rax\n'
+        '.s_cr3:\n'
+        '    mov cr3, rax\n'
+    )
+    for v in range(n):
+        m, p4, q4, p1, q1, h1 = roots(v)
+        mem += m
+        c = Checks(v, mutate)
+        l = U.lab('pge')
+        warm_p = read(D) + call_v(V) + read(LG)
+        setup = (
+            pte(p1, 8, FR(v, FG1) | 0x163)
+            + pte(q1, 8, FR(v, FG1) | 0x163)
+            + cr4_or(PGE)
+            + set_cr3(p4)
+            + warm_p + read(G)
+            + set_cr3(q4)
+            + read(D) + call_v(V) + read(LG)
+        )
+        base_checks = c.count
+        # Toggle CR4.PGE under Q so warm P ({D, V, LG}) stays inactive and is restored non-vacuously every round.
+        loop_body = (
+            pge_toggle
+            + set_cr3(p4)
+            + c.value(read(D) + '    mov eax, eax\n', [VAL(v, FAD)], 'P restored warm D after CR4.PGE toggle')
+            + c.value(call_v(V) + '    mov eax, eax\n', [VAL(v, FAC)], 'P restored warm V after CR4.PGE toggle')
+            + c.value(read(LG) + '    mov eax, eax\n', [VAL(v, FG1)], 'P restored warm LG after CR4.PGE toggle')
+            + set_cr3(q4)
+            + read(D) + call_v(V) + read(LG)
+        )
+        c.count += (c.count - base_checks) * (ROUNDS - 1)
+        tail = (
+            # 1) Global upper-half remap while warm P is inactive + CR4.PGE toggle clears kept half immediately.
+            pte(h1, 3, FR(v, FG2) | 0x63 | GLOBAL)
+            + pge_toggle
+            + c.value(read(G) + '    mov eax, eax\n', [VAL(v, FG2)], 'CR4.PGE toggle sees new G under Q')
+            + set_cr3(p4)
+            + c.value(read(G) + '    mov eax, eax\n', [VAL(v, FG2)], 'CR4.PGE toggle sees new G under P')
+            + c.value(read(D) + '    mov eax, eax\n', [VAL(v, FAD)], 'CR4.PGE toggle kept unedited warm P D')
+            # 2) Edit warm inactive slot P data PTE D + CR4.PGE toggle -> validate_slot L1 miss invalidates P.
+            + warm_p
+            + set_cr3(q4)
+            + pte(p1, 2, FR(v, FA2D) | LEAF)
+            + pge_toggle
+            + set_cr3(p4)
+            + c.value(read(D) + '    mov eax, eax\n', [VAL(v, FA2D)], 'CR4.PGE toggle sees edited warm D in P')
+            # 3) Edit warm inactive slot P code PTE V + CR4.PGE toggle -> validate_slot L1 miss invalidates P.
+            + warm_p
+            + set_cr3(q4)
+            + pte(p1, 1, FR(v, FA2C) | LEAF)
+            + pge_toggle
+            + set_cr3(p4)
+            + c.value(call_v(V) + '    mov eax, eax\n', [VAL(v, FA2C)], 'CR4.PGE toggle sees edited warm V in P')
+            # 4) Edit warm inactive slot P global lower-half LG + CR4.PGE toggle -> validate_slot L1 miss invalidates P.
+            + warm_p
+            + set_cr3(q4)
+            + pte(p1, 8, FR(v, FG2) | 0x163)
+            + pge_toggle
+            + set_cr3(p4)
+            + c.value(read(LG) + '    mov eax, eax\n', [VAL(v, FG2)], 'CR4.PGE toggle sees edited warm LG in P')
+            # 5) Switch into inactive PGE=1 slot P while CR4.PGE == 0 -> controls mismatch drops slot P.
+            + warm_p
+            + set_cr3(q4)
+            + cr4_clear(PGE)
+            + pte(h1, 3, FR(v, FG1) | 0x63 | GLOBAL)
+            + set_cr3(p4)
+            + c.value(read(D) + '    mov eax, eax\n', [VAL(v, FA2D)], 'CR4.PGE==0 reload reads D cleanly')
+            + c.value(read(G) + '    mov eax, eax\n', [VAL(v, FG1)], 'CR4.PGE==0 reload sees new G')
+            + cr4_or(PGE)
+            # 6) CPL-3 user shadows + u(s) ASID + CTLB/CODE_SAVE across CR4.PGE toggle (keep unchanged, drop edited).
+            + pte(p1, 1, FR(v, FAC) | LEAF)
+            + pte(p1, 2, FR(v, FAD) | LEAF)
+            + set_cr3(p4)
+            + U.to_user(v, 'pge_user') + 'pge_user:\n'
+            + c.value(read(D) + '    mov eax, eax\n', [VAL(v, FAD)], 'CPL 3 warms D in P')
+            + c.value(call_v(V) + '    mov eax, eax\n', [VAL(v, FAC)], 'CPL 3 warms V in P CTLB')
+            + '    xor edi, edi\n' + mov('rax', q4) + f'    int {VEC_SVC:#x}\n'
+            + c.value(read(D) + '    mov eax, eax\n', [VAL(v, FBD)], 'CPL 3 warms D in Q')
+            + c.value(call_v(V) + '    mov eax, eax\n', [VAL(v, FBC)], 'CPL 3 warms V in Q')
+            + '    mov edi, 1\n' + mov('rax', p4) + f'    int {VEC_SVC:#x}\n'
+            + c.value(read(D) + '    mov eax, eax\n', [VAL(v, FAD)], 'CPL 3 restores D in P after CR4.PGE toggle')
+            + c.value(call_v(V) + '    mov eax, eax\n', [VAL(v, FAC)], 'CPL 3 restores V CTLB in P after CR4.PGE toggle')
+            + '    xor edi, edi\n' + mov('rax', q4) + f'    int {VEC_SVC:#x}\n'
+            + pte(p1, 1, FR(v, FA2C) | LEAF)
+            + pte(p1, 2, FR(v, FA2D) | LEAF)
+            + '    mov edi, 1\n' + mov('rax', p4) + f'    int {VEC_SVC:#x}\n'
+            + c.value(read(D) + '    mov eax, eax\n', [VAL(v, FA2D)], 'CPL 3 sees remapped D in P after CR4.PGE toggle')
+            + c.value(call_v(V) + '    mov eax, eax\n', [VAL(v, FA2C)], 'CPL 3 sees remapped V in P after CR4.PGE toggle')
+            + '    int 0x80\n'
+        )
+        text = setup + f'    mov r12d, {ROUNDS}\n{l}:\n' + loop_body + f'    dec r12d\n    jnz {l}\n' + tail
+        checks.append(c)
+        bodies.append(program(v, p4, text, svc=svc))
+    counters = [
+        ('k1', 'pcid.switch.drop_invpcid', '==', 0),
+        ('k1', 'pcid.switch.drop_global', '==', 0),
+        ('k1', 'pcid.switch.restored', '>=', (ROUNDS + 1) * n),
+        ('k1', 'pcid.switch.reset', '==', 0),
+        ('k1', 'pcid.root_cache.kept', '>=', (ROUNDS + 1) * n),
+        ('k1', 'pcid.root_cache.l1', '>=', 4 * n),
+        ('k1', 'pcid.root_cache.controls', '>=', n),
+        ('k1', 'pcid.code.restores', '>=', n),
+    ]
+    return [dict(tag='pge-flush', bodies=bodies, memory=mem, judge=judge_of(checks), counters=counters,
+                 sets={'debug.pcid.check': 'true'})]
+
+
 def nonpcid_ng_kcode(n, mutate):
     """Non-PCID (`CR4.PCIDE == 0`) non-global upper-half supervisor code retention (`debug.pcid.check = true`):
     verifies upper-half non-global kernel code stays retained in `DL1` and per-slot `CTLB` across `P <-> Q` CR3
@@ -1427,6 +1553,8 @@ def nonpcid_roots(n, variant, mutate):
     drops on PAT changes, and keeps Windows-style recursive PML4 self-map non-global upper-half walks isolated."""
     if variant == 'hv-flush':
         return nonpcid_hv_flush(n, mutate)
+    if variant == 'pge-flush':
+        return nonpcid_pge_flush(n, mutate)
     if variant == 'ng-kcode':
         return nonpcid_ng_kcode(n, mutate)
     ROUNDS = 8
@@ -1601,7 +1729,8 @@ CASES = {'pcid-arch': ('base', 'user', 'interp-pg', 'interp-cr3', 'interp-nolma'
          'pcid-recycle': ('base', 'pool'), 'pcid-root-swap': ('base',), 'pcid-global': ('high', 'low', 'pf'),
          'pcid-nonglobal-kept': ('base', 'many', 'reset'), 'pcid-smc': ('base', 'peer', 'kept', 'user-upper'),
          'pcid-smp': ('shared', 'swap'), 'pcid-compat': ('base',), 'pcid-kill': ('base', 'global', 'global-capacity', 'arena'),
-         'pcid-capacity': ('cross',), 'pcid-page-record': ('base',), 'pcid-nonpcid-roots': ('base', 'hv-flush', 'ng-kcode')}
+         'pcid-capacity': ('cross',), 'pcid-page-record': ('base',),
+         'pcid-nonpcid-roots': ('base', 'hv-flush', 'pge-flush', 'ng-kcode')}
 BUILD = {'pcid-arch': arch, 'pcid-flush': flush, 'pcid-invpcid': invpcid_case, 'pcid-pcide': pcide, 'pcid-controls': controls,
          'pcid-recycle': recycle, 'pcid-root-swap': root_swap, 'pcid-global': global_pages, 'pcid-nonglobal-kept': nonglobal_kept,
          'pcid-smc': smc, 'pcid-smp': smp_case, 'pcid-compat': compat, 'pcid-kill': kill, 'pcid-capacity': capacity,

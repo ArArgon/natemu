@@ -521,7 +521,7 @@ fn apply_flush(s: &mut State, global: bool, all_spaces: bool, addr_space: u64, r
     }
 
     if global {
-        super::tlb_hv_global(s);
+        super::tlb_global_keep_slots(s);
         return;
     }
 
@@ -582,7 +582,7 @@ pub(super) fn serve_tlb(s: &mut State) {
     let ack_g = atomic(&raw const t.ack_global).load(Relaxed);
     let ack_ng = atomic(&raw const t.ack_nonglobal).load(Relaxed);
     if ack_g < req_g {
-        super::tlb_hv_global(s);
+        super::tlb_global_keep_slots(s);
         atomic(&raw const t.ack_global).store(req_g, SeqCst);
         if ack_ng < req_ng {
             atomic(&raw const t.ack_nonglobal).store(req_ng, SeqCst);

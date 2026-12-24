@@ -643,6 +643,12 @@ pub fn current_label() -> u64 {
 pub fn slots() -> usize {
     space(false).slots()
 }
+/// Whether TTBR1 (`UPPER_ROOT`, the kept supervisor upper half) is enabled in `TCR_EL1` (`EPD1 == 0`).
+pub fn has_upper() -> bool {
+    let tcr: u64;
+    unsafe { asm!("mrs {0}, tcr_el1", out(reg) tcr) };
+    tcr & (1 << 23) == 0
+}
 /// Small limits (tests only, [`Space::set_limits`]).
 pub fn set_limits(list: usize, subpool: usize) {
     space(false).set_limits(list, subpool)

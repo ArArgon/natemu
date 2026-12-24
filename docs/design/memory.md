@@ -167,9 +167,10 @@ in the history; what follows is the code).
   supervisor upper-half data walks (such as Windows' recursive PML4 self-map) install only into `UPPER_ROOT` (`LIST`)
   which `Space::switch` clears every load, and multi-level/aliased walks validate independently per level. Because every
   lower-half and user entry in an inactive non-PCID slot (including `G = 1` pages such as `KUSER_SHARED_DATA`) is
-  covered by `root_cache`, `INVLPG`/`#PF` skip `drop_globals_elsewhere` under `CR4.PCIDE = 0`, and Hyper-V global
-  flushes (`tlb_hv_global` -> `Space::reset_current_and_kept` + `page_record::flush_global_and_slot`) clear only the
-  kept supervisor upper half and current slot while preserving inactive slots. `INVLPG` clears `USED | MIXED` on
+  covered by `root_cache`, `INVLPG`/`#PF` skip `drop_globals_elsewhere` under `CR4.PCIDE = 0`, and both Hyper-V global
+  flushes and architectural `CR4.PGE`-only toggles (`tlb_global_keep_slots` -> `Space::reset_current_and_kept` +
+  `page_record::flush_global_and_slot`) clear only the kept supervisor upper half and current slot while preserving
+  inactive slots (which validate `CR4_PAGING` including `CR4.PGE` and recorded PTEs top-down on return). `INVLPG` clears `USED | MIXED` on
   matching non-aliased 4 KiB L1 and 2 MiB L2 leaf entries, while `#PF` clears 4 KiB L1 leaves only; active entry edits
   without `INVLPG` latch `MIXED`. At a CR3 load into an existing slot, `validate_slot` issues `dsb ish`, checks paging
   controls (including `IA32_PAT` and `mtrr_gen`), and walks recorded `USED` entries top-down (`L4` through `L1` with
