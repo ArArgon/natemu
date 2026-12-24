@@ -2069,6 +2069,7 @@
   p32-limit-past
   p32-limit-cross
   p32-device
+  p32-device-crossing
   p32-self-modifying
   p32-ud2
   p32-init-before-tf

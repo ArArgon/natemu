@@ -149,15 +149,19 @@ def cases():
     out.append(case('xsave-roundtrip-avx-only', 'xsave', [f'memory {D + 0xa00:#x} ' + '00' * 64], ['roundtrip'],
                     lines=['mov eax, 4', 'xor edx, edx', f'xsave [{D + 0x800}]', 'vzeroupper', f'xrstor [{D + 0x800}]']))
     # Device and unassigned pages (M3, L3): VA 0x210000 mapped to an unassigned page (0xFEB00000: the all-ones shadow, every read
-    # form native) or to the I/O APIC's page (a device: no VEX site has a completion record, `unsupported_mmio`); a store to the
-    # unassigned page is no MOV form: refused too.
+    # form native) or to a device page: pure vector moves (`vmovdqu`, `vmovdqa`) complete via the unified MMIO executor, while
+    # vector ALU/broadcast forms (`vpor`, `vbroadcastss`) remain refused (`unsupported_mmio`).
     ones, dev = ['mmio 0x210000 0xfeb00000 unassigned'], ['mmio 0x210000 0xfeb00000']
-    for tag, insn in [('vmovdqu-y', 'vmovdqu ymm1, ymmword ptr [0x210000]'), ('vpor-y', 'vpor ymm1, ymm1, ymmword ptr [0x210010]'),
-                      ('vbroadcastss', 'vbroadcastss ymm1, dword ptr [0x210004]'), ('vmovdqa-x', 'vmovdqa xmm1, xmmword ptr [0x210000]')]:
+    for tag, insn, dev_want in [
+        ('vmovdqu-y', 'vmovdqu ymm1, ymmword ptr [0x210000]', None),
+        ('vpor-y', 'vpor ymm1, ymm1, ymmword ptr [0x210010]', ['stop', 'unsupported_mmio']),
+        ('vbroadcastss', 'vbroadcastss ymm1, dword ptr [0x210004]', ['stop', 'unsupported_mmio']),
+        ('vmovdqa-x', 'vmovdqa xmm1, xmmword ptr [0x210000]', None),
+    ]:
         out.append(case(f'ones-{tag}', insn, ones, ['ones', 1]))
-        out.append(case(f'device-{tag}', insn, dev, ['stop', 'unsupported_mmio']))
+        out.append(case(f'device-{tag}', insn, dev, dev_want))
     out.append(case('ones-vmovdqu-y-st', 'vmovdqu ymmword ptr [0x210000], ymm1', ones, None))
-    out.append(case('device-vmovdqu-y-st', 'vmovdqu ymmword ptr [0x210000], ymm1', dev, ['stop', 'unsupported_mmio']))
+    out.append(case('device-vmovdqu-y-st', 'vmovdqu ymmword ptr [0x210000], ymm1', dev, None))
     # I8 review: the YMM upper halves stay cached across register-only vector instructions and are stored before any
     # instruction that can fault or exit: a fault right after such a run (a VEX or GPR memory access, a #DE, an SSE load)
     # reports them exactly (the cut run's state). Twelve registers written (more than the six kept cached).

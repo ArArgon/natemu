@@ -14361,38 +14361,6 @@
   faults/fault-ac-misaligned block=1
   faults/fault-ac-aligned block=None
   faults/fault-ac-aligned block=1
-  refusals/refuse-add block=None
-  refusals/refuse-add block=1
-  refusals/refuse-cmp block=None
-  refusals/refuse-cmp block=1
-  refusals/refuse-test block=None
-  refusals/refuse-test block=1
-  refusals/refuse-inc block=None
-  refusals/refuse-inc block=1
-  refusals/refuse-bt block=None
-  refusals/refuse-bt block=1
-  refusals/refuse-bts block=None
-  refusals/refuse-bts block=1
-  refusals/refuse-cmpxchg block=None
-  refusals/refuse-cmpxchg block=1
-  refusals/refuse-setcc block=None
-  refusals/refuse-setcc block=1
-  refusals/refuse-push block=None
-  refusals/refuse-push block=1
-  refusals/refuse-pop block=None
-  refusals/refuse-pop block=1
-  refusals/refuse-movnti block=None
-  refusals/refuse-movnti block=1
-  refusals/refuse-call block=None
-  refusals/refuse-call block=1
-  refusals/refuse-lock-add block=None
-  refusals/refuse-lock-add block=1
-  refusals/refuse-lock-xadd block=None
-  refusals/refuse-lock-xadd block=1
-  refusals/refuse-xchg block=None
-  refusals/refuse-xchg block=1
-  refusals/refuse-lock-cmpxchg block=None
-  refusals/refuse-lock-cmpxchg block=1
   refusals/refuse-crossing-load block=None
   refusals/refuse-crossing-load block=1
   refusals/refuse-crossing-store block=None
@@ -14403,28 +14371,42 @@
   refusals/refuse-crossing-out-load block=1
   refusals/refuse-crossing-out-store block=None
   refusals/refuse-crossing-out-store block=1
-  refusals/refuse-movups block=None
-  refusals/refuse-movups block=1
-  refusals/refuse-movq block=None
-  refusals/refuse-movq block=1
-  refusals/refuse-movd-store block=None
-  refusals/refuse-movd-store block=1
+  refusals/refuse-crossing-add block=None
+  refusals/refuse-crossing-add block=1
+  refusals/refuse-paddb block=None
+  refusals/refuse-paddb block=1
+  refusals/refuse-x87-fld block=None
+  refusals/refuse-x87-fld block=1
   refusals/refuse-device block=None
   refusals/refuse-device block=1
   refusals/refuse-unassigned block=None
   refusals/refuse-unassigned block=1
+  emulated/emu-win7-hal-or block=None
+  emulated/emu-win7-hal-or block=1
+  emulated/emu-alu-rmw-flags block=None
+  emulated/emu-alu-rmw-flags block=1
+  emulated/emu-bit-ops block=None
+  emulated/emu-bit-ops block=1
+  emulated/emu-shifts block=None
+  emulated/emu-shifts block=1
+  emulated/emu-atomics block=None
+  emulated/emu-atomics block=1
+  emulated/emu-misc-scalar block=None
+  emulated/emu-misc-scalar block=1
+  emulated/emu-push-pop-call block=None
+  emulated/emu-push-pop-call block=1
+  emulated/emu-sse-moves block=None
+  emulated/emu-sse-moves block=1
+  emulated/emu-sse-movaps-gp block=None
+  emulated/emu-sse-movaps-gp block=1
+  emulated/emu-compat32-rmw block=None
+  emulated/emu-compat32-rmw block=1
   unassigned/rule-movs block=None
   unassigned/rule-movs block=1
   unassigned/rule-reads block=None
   unassigned/rule-reads block=1
-  unassigned/rule-refuse-add block=None
-  unassigned/rule-refuse-add block=1
-  unassigned/rule-refuse-pop block=None
-  unassigned/rule-refuse-pop block=1
-  unassigned/rule-refuse-lock-add block=None
-  unassigned/rule-refuse-lock-add block=1
-  unassigned/rule-refuse-xchg block=None
-  unassigned/rule-refuse-xchg block=1
+  unassigned/rule-rmw-unassigned block=None
+  unassigned/rule-rmw-unassigned block=1
   unassigned/rule-refuse-crossing block=None
   unassigned/rule-refuse-crossing block=1
   unassigned/rule-refuse-lgdt block=None
@@ -15171,6 +15153,10 @@
   pcid-nonpcid-roots-hv-flush/n1/b1
   pcid-nonpcid-roots-hv-flush/n2/b0
   pcid-nonpcid-roots-hv-flush/n2/b1
+  pcid-nonpcid-roots-pge-flush/n1/b0
+  pcid-nonpcid-roots-pge-flush/n1/b1
+  pcid-nonpcid-roots-pge-flush/n2/b0
+  pcid-nonpcid-roots-pge-flush/n2/b1
   pcid-nonpcid-roots-ng-kcode/n1/b0
   pcid-nonpcid-roots-ng-kcode/n1/b1
   pcid-nonpcid-roots-ng-kcode/n2/b0
@@ -15185,6 +15171,10 @@
   pcid-nonpcid-roots-hv-flush/n1/b1
   pcid-nonpcid-roots-hv-flush/n2/b0
   pcid-nonpcid-roots-hv-flush/n2/b1
+  pcid-nonpcid-roots-pge-flush/n1/b0
+  pcid-nonpcid-roots-pge-flush/n1/b1
+  pcid-nonpcid-roots-pge-flush/n2/b0
+  pcid-nonpcid-roots-pge-flush/n2/b1
   pcid-nonpcid-roots-ng-kcode/n1/b0
   pcid-nonpcid-roots-ng-kcode/n1/b1
   pcid-nonpcid-roots-ng-kcode/n2/b0
@@ -15199,6 +15189,10 @@
   pcid-nonpcid-roots-hv-flush/n1/b1
   pcid-nonpcid-roots-hv-flush/n2/b0
   pcid-nonpcid-roots-hv-flush/n2/b1
+  pcid-nonpcid-roots-pge-flush/n1/b0
+  pcid-nonpcid-roots-pge-flush/n1/b1
+  pcid-nonpcid-roots-pge-flush/n2/b0
+  pcid-nonpcid-roots-pge-flush/n2/b1
   pcid-nonpcid-roots-ng-kcode/n1/b0
   pcid-nonpcid-roots-ng-kcode/n1/b1
   pcid-nonpcid-roots-ng-kcode/n2/b0
