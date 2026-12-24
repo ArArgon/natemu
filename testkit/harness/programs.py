@@ -147,7 +147,7 @@ class Programs:
         if fexp := by_ref.get('fex'):
             n, fexc = artifacts.natemu(), artifacts.fexc()
             for p in fexp:
-                vm = self._run_natemu(n, fexc, p, launch.sets({'engine.compile_cache': artifacts.compile_cache(n)}), work / 'fex' / p['name'], None)
+                vm = self._run_natemu(n, fexc, p, [], work / 'fex' / p['name'], None)
                 answers[p['name']] = answer(p, vm) if isinstance(vm, dict) and vm.get('stop') == 'reached' else ''
             tools.add(f'fex: natemu {n.key[:12]} (FEX reduced-precision x87)')
         excluded = {}
@@ -167,29 +167,27 @@ class Programs:
                 'model_cases': sorted(p['name'] for p in by_ref.get('model', [])), 'masks': masks}
 
     @staticmethod
-    def settings(cache_dir, variant=None, place=None, case: str = '', log=None) -> settings.Case:
-        """A program's settings: the framework's compile cache, the variant's FP mode, the placement's (a hidden host
-        feature), then the run's (testkit.settings)."""
+    def settings(variant=None, place=None) -> tuple[dict, dict]:
+        """A program's launch table (the variant's FP mode, the placement's hidden host feature) and its fixed keys, as testkit.settings.for_case."""
         fp = {'engine.fp': v} if variant and (v := variant.get('engine.fp')) else {}
         hidden = place.natemu_settings() if place else {}
-        base = launchfile._nest({'engine.compile_cache': str(cache_dir), **fp, **hidden})
-        return settings.Case.of(base, {**dict.fromkeys(fp, 'variant'), **dict.fromkeys(hidden, 'placement')}, case, log)
+        table = launchfile._nest({**fp, **hidden})
+        return table, {**dict.fromkeys(fp, 'variant'), **dict.fromkeys(hidden, 'placement')}
 
     def launch_error(self, fam, suite, case, variant, place):
         try: settings.params({})
         except settings.SettingsError as e: return str(e)
-        return settings.error(self.settings('', variant, place))
+        return settings.error(*self.settings(variant, place))
 
     @staticmethod
-    def _run_natemu(n, fexc, p, sets: list[str], work, max_block, confirm=lambda text: None):
-        """One program in natemu (`run-program`): the driver's report, or an error string. `confirm` gets what it printed."""
+    def _run_natemu(n, fexc, p, sets: list[str], work, max_block):
+        """One program in natemu (`run-program`): the driver's report, or an error string."""
         import program_judge
         work.mkdir(parents=True, exist_ok=True)
         (work / 'program.txt').write_text(program_judge.description(p))
         from testkit import program_harness
         r = program_harness.start(program_harness.command(n.host, n.runtime, fexc, work / 'program.txt', work, None, sets,
                                                           [*([max_block] if max_block else []), *program_harness.CODE_SHAPE]))
-        confirm(r.stderr + r.stdout)
         if r.returncode != 0: return f'natemu-host exit {r.returncode}: {r.stderr[-1500:]}'
         return json.loads(r.stdout)
 
@@ -197,7 +195,6 @@ class Programs:
 
     def run(self, batch, config) -> dict:
         import program_judge
-        from testkit import runloop
         fam, suite = batch[0].fam, batch[0].suite
         entry, programs = build_input(fam, suite.input)
         locked = lock.read(fam)['suite'][suite.name]
@@ -206,7 +203,6 @@ class Programs:
             return {it.nodeid: CaseResult('skipped', msg, 'build-failure') for it in batch}
         by = {p['name']: p for p in programs}
         n = artifacts.natemu(); fexc = artifacts.fexc()
-        log = runloop.run_dir(config) / 'settings.jsonl'
         out = {}
         with tempfile.TemporaryDirectory() as td:
             for it in batch:
@@ -216,20 +212,16 @@ class Programs:
                 want = locked['cases'].get(it.case)
                 if not want:
                     out[it.nodeid] = CaseResult('skipped', 'no answer yet (needs its reference)', 'stale-lock'); continue
-                case = self.settings(artifacts.compile_cache(n), it.variant, it.place, it.nodeid, log)
-                e = launch.sets(settings.flat(case.resolve(it.case).table))
+                e = settings.over(launch.sets(settings.flat(self.settings(it.variant, it.place)[0])))
                 key = self._reuse_key(n, locked, it, e)
                 judged = suite.judge == 'approx' and _approx().uses_approx(p)
-                # a run with --set always starts natemu: only a VM says what it ran with
-                if not judged and not case.changed and not config.getoption('fresh') and (hit := self._reused(key)):
+                if not judged and not settings.RUN and not config.getoption('fresh') and (hit := self._reused(key)):
                     ok = hashlib.sha256(hit).hexdigest() == want
                     out[it.nodeid] = CaseResult('passed' if ok else 'failed', '' if ok else 'reused output differs from the lock',
                                                 'reused' if ok else None); continue
                 if (cpl := it.variant.get('program.cpl')) is not None:
                     p = dict(p, cpl=cpl)            # run at this CPL against the same answer (the programs are CPL-neutral)
-                _, record = case.start(it.case)
-                vm = self._run_natemu(n, fexc, p, e, pathlib.Path(td) / it.case, it.variant.get('engine.max_block') or None,
-                                      lambda text, case=case, record=record: case.confirm(record, text))
+                vm = self._run_natemu(n, fexc, p, e, pathlib.Path(td) / it.case, it.variant.get('engine.max_block') or None)
                 if isinstance(vm, str):
                     out[it.nodeid] = CaseResult('failed', vm); continue
                 if limit := program_judge.declared_limit(vm):

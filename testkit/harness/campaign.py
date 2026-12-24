@@ -130,18 +130,16 @@ def launch(image: pathlib.Path, suite: str, part: str, vcpus: int, serial: pathl
 
 
 def boot(image: pathlib.Path, suite: str, part: str, vcpus: int, work: pathlib.Path, cap: float,
-         kernel: pathlib.Path | None = None, args: tuple = (), settings: dict | None = None, case=None) -> BootResult:
+         kernel: pathlib.Path | None = None, args: tuple = (), settings: dict | None = None) -> BootResult:
     """One boot of `image` under natemu (launch(): the netboot 6.12.107 kernel unless `kernel`, `args` added to the
     command line from the image's <suite>-boot.txt), with the serial console, the launch file and natemu's output in
     `work`, a folder no other boot uses. The image is only read. Ends AFTER_END seconds after CT-END, when natemu exits,
-    or at `cap` seconds. `case` makes the launch table a case's settings (testkit.settings.Case), as run_part()'s."""
+    or at `cap` seconds."""
     kernel = kernel or resources.fetch('debian-netboot-linux')
     work.mkdir(parents=True, exist_ok=True)
     serial = work / 'serial.txt'
     serial.unlink(missing_ok=True)
-    lf = launch(image, suite, part, vcpus, serial, kernel, args, settings)
-    if case: lf.of_case(case(lf.table))
-    vm = Natemu(artifacts.natemu().stub, lf, work)
+    vm = Natemu(artifacts.natemu().stub, launch(image, suite, part, vcpus, serial, kernel, args, settings), work)
     t0 = time.monotonic()
     end_at, how = None, None
     _on_term()                      # before the VM starts: a SIGTERM right after it starts still stops it
@@ -158,7 +156,6 @@ def boot(image: pathlib.Path, suite: str, part: str, vcpus: int, work: pathlib.P
             time.sleep(POLL)
     finally:
         _stop(p); _LIVE.discard(p); _record_group(p, '')     # stopped: its pid may be reused
-        if vm.record: vm.case.confirm(vm.record, vm.stderr())
     took = time.monotonic() - t0
     text = _read(serial)
     note = f'{how or f"natemu exited with status {p.returncode}"} after {took:.0f} s'
@@ -528,22 +525,21 @@ class Campaign:
         out = {}
         for it in batch:
             try:
-                out[it.nodeid] = self.run_part(it.fam, it.suite, it.case, it.variant, rundir, it.place, it.nodeid)
+                out[it.nodeid] = self.run_part(it.fam, it.suite, it.case, it.variant, rundir, it.place)
             except Exception as e:          # a bad list or verdict module fails this part, not the batch
                 out[it.nodeid] = CaseResult('failed', f'{type(e).__name__}: {e}')
         return out
 
     @staticmethod
     def settings(suite, variant, place) -> tuple[dict, dict]:
-        """A part's settings beside its boot (natemu's dotted keys), and the layer of each (testkit.settings): the
+        """A part's settings beside its boot (natemu's dotted keys), and the fixed keys (testkit.settings.for_case): the
         placement (a hidden feature), the variant (engine.fp) and the suite (check_reuse)."""
         s = place.natemu_settings() if place else {}
-        owner = dict.fromkeys(s, 'placement')
-        if fp := variant.get('engine.fp'): s['engine.fp'] = fp; owner['engine.fp'] = 'variant'
-        if suite.extra.get('check_reuse'):
-            s['debug.translation.check_reuse'] = True; owner['debug.translation.check_reuse'] = settingsmod.SUITE
-        if variant.get('machine.vcpus'): owner['machine.vcpus'] = 'variant'
-        return s, owner
+        fixed = dict.fromkeys(s, 'placement')
+        if fp := variant.get('engine.fp'): s['engine.fp'] = fp; fixed['engine.fp'] = 'variant'
+        if suite.extra.get('check_reuse'): s['debug.translation.check_reuse'] = True
+        if variant.get('machine.vcpus'): fixed['machine.vcpus'] = 'variant'
+        return s, fixed
 
     @staticmethod
     def asked_part_args() -> str | None:
@@ -551,14 +547,14 @@ class Campaign:
         return None if v is None else str(v)
 
     def launch_error(self, fam, suite, case, variant, place):
-        s, owner = self.settings(suite, variant, place)
+        s, fixed = self.settings(suite, variant, place)
         try:
             part_args(suite.name, '', self.asked_part_args())
         except ValueError as e: return str(e)
         table = launchfile._nest({'machine.vcpus': int(variant.get('machine.vcpus', 4)), **s})
-        return settingsmod.error(settingsmod.Case.of(table, owner))
+        return settingsmod.error(table, fixed)
 
-    def run_part(self, fam, suite, case, variant, rundir: pathlib.Path, place=None, nodeid: str = '') -> CaseResult:
+    def run_part(self, fam, suite, case, variant, rundir: pathlib.Path, place=None) -> CaseResult:
         """One part. Its boot's settings: settings(), then the run's `--set`; never this process's
         environment."""
         ex = suite.extra
@@ -567,16 +563,16 @@ class Campaign:
         vcpus = int(variant.get('machine.vcpus', 4))
         expected, flaky = dict(ex.get('expected', {})), dict(ex.get('flaky', {}))
         without = {f: dict(d) for f, d in ex.get('expected_without', {}).items()}
-        settings, owner = self.settings(suite, variant, place)
-        of_case = functools.partial(settingsmod.Case.of, owner=owner, case=nodeid, log=rundir / 'settings.jsonl')
-        now = LaunchFile(of_case(launchfile._nest({'machine.vcpus': vcpus, **settings})).resolve().table)
+        settings, _ = self.settings(suite, variant, place)
+        now = LaunchFile(launchfile._nest({'machine.vcpus': vcpus, **settings}))
+        settingsmod.apply(now.table)
         vcpus = int(now.get('machine.vcpus'))
         off = now.get('debug.translation.hide_features', [])            # hidden (a host.afp = false variant)
         have = {f: v and f not in off for f, v in host.detect().features.items()}
         fp = now.get('engine.fp') or 'fast'
         accurate = fp == 'accurate'
         mode = {'afp': bool(have.get('afp')), 'fp': fp}
-        boot_env = {**({'settings': settings} if settings else {}), 'case': of_case}
+        boot_env = {'settings': settings} if settings else {}
         for f, d in without.items():
             if f in have and not have[f]:
                 expected.update({t: why for t, why in d.items() if not (f == 'afp' and accurate) or kept_in_accurate(why)})

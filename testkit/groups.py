@@ -21,7 +21,7 @@ import traceback
 import zlib
 
 from testkit import driver as drivers, family, settings
-from testkit.launchfile import LaunchFile, matrix_values
+from testkit.launchfile import LaunchFile, matrix_values, render
 
 FILE = 'checks.lock'
 HEAD = '# Every check of this family\'s drivers. Written by `natemu-test lock`; do not edit (docs/dev/testing.md, "A test driver").\n'
@@ -116,7 +116,6 @@ def _store(file: pathlib.Path, groups) -> list:
 def make_here(spec: dict) -> None:
     """In the process of its own: every variant's groups, stored; an error of one is in its index."""
     out = pathlib.Path(spec['out'])
-    settings.configure(spec['settings'])
     fam = family.load(pathlib.Path(spec['family']))
     suite, driver = fam.suite(spec['suite']), None
     from testkit import uses
@@ -127,8 +126,9 @@ def make_here(spec: dict) -> None:
         file, index, error = out / f'{drivers.folder_name(v.id or "-")}.bin', [], ''
         try:
             driver = driver or drivers.load(suite.extra['cases'][spec['case']].get('driver', suite.driver), fam.dir)
-            of = settings.for_case(suite, suite.extra['cases'][spec['case']], v, {})
-            table = of.render({n: '{' + n + '}' for n in (*BUILDS, 'compile_cache')}, matrix_values(v)).resolve().table if of else {}
+            got = settings.for_case(suite, suite.extra['cases'][spec['case']], v, {})
+            table = render(got[0], {n: '{' + n + '}' for n in (*BUILDS, 'compile_cache')}, matrix_values(v)) if got else {}
+            settings.apply(table, final=False)
             case = drivers.Case(spec['case'], v.id, drivers.params(driver, suite, spec['case'], v), LaunchFile(table))
             index = _store(file, driver.groups(ctx, case))
         except (Exception, SystemExit): index, error = [], traceback.format_exc()
@@ -147,7 +147,7 @@ def make(jobs: list[tuple], out: pathlib.Path, env, at_once: int = 1, done=lambd
                 d = out / drivers.folder_name(f'{fam.name}-{suite.name}-{case}')
                 d.mkdir(parents=True)
                 (d / 'spec.json').write_text(json.dumps({'family': str(fam.dir / 'family.toml'), 'suite': suite.name, 'case': case, 'variants': variants,
-                                                         'out': str(d), 'settings': settings.RUN.given()}))
+                                                         'out': str(d)}))
                 with open(d / 'log', 'wb') as log:
                     p = subprocess.Popen([sys.executable, '-m', 'testkit.groups', str(d / 'spec.json')], env=env(job), stdout=log, stderr=subprocess.STDOUT)
                 running.append((job, d, p, time.time()))

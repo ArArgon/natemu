@@ -43,6 +43,8 @@ COMMANDS = {
 
 def main(argv: list[str]) -> int:
     os.environ.setdefault('NATEMU_TESTKIT', '1')   # what tests/lib/testenv.py's guard looks for in everything started from here
+    from testkit import settings
+    settings.use(())                            # a run's `--set` is its own: none comes from the caller's environment
     if argv[:2] == ['-m', 'pytest']:
         import pytest
         return pytest.main(argv[2:])

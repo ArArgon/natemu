@@ -80,10 +80,9 @@ unit. `tools/natemu-test times [RUN] --detail` shows it again later with the cle
 into queue, start-up and test time, and the slowest requirements to prepare.
 
 Every result, of a case and of each check in it, is also a line of the run's `checks.jsonl`, written as it arrives, so a
-run that is still going can be read: id, outcome, seconds, attempts, message and, with `--set`, what it did
-(`settings`). `tools/natemu-test compare OLD NEW [--json]` (run ids or run folders) names the checks lost, gained and
-with another verdict, and gives each family's time when one machine ran both; it exits with 0 only when both runs have
-the same checks with the same verdicts.
+run that is still going can be read: id, outcome, seconds, attempts and message. `tools/natemu-test compare OLD NEW
+[--json]` (run ids or run folders) names the checks lost, gained and with another verdict, and gives each family's time
+when one machine ran both; it exits with 0 only when both runs have the same checks with the same verdicts.
 
 ## When the gate is needed
 
@@ -523,33 +522,34 @@ file and that `tests/lib` starts none.
 
 `testkit/settings.py` puts the settings of every natemu together. Later wins:
 
-| Layer | Written in |
-| --- | --- |
-| 1 framework | the framework's defaults: its compile cache, the benchmarks' platform devices off |
-| 2 suite, 3 case | `launch` in `family.toml` |
-| 4 vm | what the driver sets: `case.launch.set`, the `sets` of one `Run` |
-| 5 `--set` | `run --set KEY=VALUE` |
-
-The variant and a hidden host feature are fixed: a `--set` that would change them fails the case before it starts.
+1. the framework's defaults: its compile cache, the benchmarks' platform devices off
+2. the suite's `launch` in `family.toml`
+3. the case's `launch`
+4. what the driver sets for one VM: `case.launch.set`, the `sets` of one `Run`
+5. `run --set KEY=VALUE`
 
 **One setting for a run.** `run --set debug.pcid.slots=2 tests/system` tries a value in every natemu the selection
-starts, also where the test sets that key itself; the summary says which value it replaced. VALUE is written as in a
-launch file; what is no TOML boolean, number, string or list is text. `param.NAME=VALUE` is a parameter of the test: a
-field of the driver's `Params`, such as `param.sample_us` (the sampler), or `param.part_args` (campaigns). One that changes which checks a case makes stops it as `stale-lock`.
-`machine.vcpus` also reaches the guest benchmarks that run on QEMU, so their numbers carry the right count.
+starts, also where the test sets that key itself. VALUE is written as in a launch file; what is no TOML boolean, number,
+string or list is text. `param.NAME=VALUE` is a parameter of the test: a field of the driver's `Params`, such as
+`param.sample_us` (the sampler), or `param.part_args` (campaigns). One that changes which checks a case makes stops it
+as `stale-lock`. `machine.vcpus` also reaches the guest benchmarks that run on QEMU, so their numbers carry the right
+count.
 
-**What was really used.** natemu prints the debug settings in effect after its own changes (`natemu-settings: {...}`; a
-block cap, for example, turns Tier-0 and promotion off). A `--set` fails the test unless it is seen to be in effect:
-natemu has another value, nobody showed the framework what natemu printed, or the test starts no natemu from its launch
-or has no such parameter. (A key that is no debug setting counts as in effect once a VM started from the launch that
-holds it: natemu never changes those.) `<run>/settings.jsonl` has a line per VM: each key the driver or `--set` gave,
-its layer, and what natemu said (a VM's last line counts).
+**What is refused**, before the test starts: a `--set` that is not `KEY=VALUE` or names a key twice; one that would
+change what the variant or a hidden host feature fixes; a parameter the test does not have; and a natemu setting for a
+test that starts no natemu from a launch. The rest fails when the VM starts: a device (`disk.root.bus`) that the launch
+does not have, a key that `natemu-host` does not read (`machine.vcpus` for `run-program`), and Tier-0 or promotion turned
+on together with a block cap, or the reuse check off with `--code-shape`.
 
-Such runs are experiments: `--gate`, `lock` and runs that record answers refuse `--set`, stored results are neither used
-nor made to stand for a shipped one, and `--with-run` and `--complete` do not take such a run.
+**What a run ran with.** A natemu VM's folder has the `launch.toml` it started from, the run's `--set` included.
+`natemu-host` (`run-program`, `boot-linux`) starts from the group's `launch.toml` or one that the driver wrote from it, and
+gets the `sets` of a `Run` and then the run's `--set` on its command line, which is not kept; a program suite has no
+launch file, only the command line. `--keep-outputs` keeps the files of tests that passed. A key that a program reads but
+that has no effect on the test is not noticed.
 
-natemu-host's `boot-linux` (`program_harness.boot_linux`) gets the case's launch file with the run's settings in it, but
-nothing is recorded of what it used: with `--set` such a test fails with `settings not confirmed`.
+Runs with `--set` are experiments, and their summary says so: `--gate`, `lock` and runs that record answers refuse
+`--set`, stored results are neither used nor made to stand for a shipped one, and `--with-run` and `--complete` do not
+take such a run.
 
 ## Seeding and locks
 

@@ -52,7 +52,7 @@ def test_placement_settings_without_a_launch_table_are_refused():
     with pytest.raises(launchfile.LaunchError, match='debug.translation.hide_features'):
         settings.for_case(suite, {}, None, {'debug.translation.hide_features': ['afp']})
     assert settings.for_case(suite, {}, None, {}) is None
-    got = settings.for_case(NS(launch={'machine': {'vcpus': 1}}), {}, None, {'debug.translation.hide_features': ['afp']}).base
+    got = settings.for_case(NS(launch={'machine': {'vcpus': 1}}), {}, None, {'debug.translation.hide_features': ['afp']})[0]
     assert got == {'engine': {'compile_cache': '{compile_cache}'}, 'machine': {'vcpus': 1},
                    'debug': {'translation': {'hide_features': ['afp']}}}
 
@@ -65,7 +65,7 @@ def test_placement_and_case_setting_the_same_key_is_refused():
 
 
 def test_a_case_may_turn_the_framework_cache_off():
-    t = settings.for_case(NS(launch={}), {'launch': {'engine': {'compile_cache': 'off'}}}, None, {}).base
+    t = settings.for_case(NS(launch={}), {'launch': {'engine': {'compile_cache': 'off'}}}, None, {})[0]
     assert launchfile.render(t, {'compile_cache': '/c'}, {}) == {'engine': {'compile_cache': 'off'}}
-    t = settings.for_case(NS(launch={'machine': {'vcpus': 2}}), {}, None, {}).base
+    t = settings.for_case(NS(launch={'machine': {'vcpus': 2}}), {}, None, {})[0]
     assert launchfile.render(t, {'compile_cache': '/c'}, {})['engine'] == {'compile_cache': '/c'}

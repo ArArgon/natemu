@@ -353,7 +353,7 @@ class Controller:
         ids.write_text('\n'.join(i.nodeid for i in u.items) + '\n')
         files = sorted({str(i.path) for i in u.items})
         passthrough = [a for o in ('fresh', 'diff') if self.config.getoption(o) for a in (f'--{o}',)]
-        passthrough += settings.RUN.words()
+        passthrough += settings.options()
         passthrough += [a for f in self.config.getoption('require_real') or () for a in ('--require-real', f)]
         cmd = ([sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', '--rootdir', str(self.config.rootpath)]
                + (['-c', str(self.config.inipath)] if self.config.inipath else ['-p', 'testkit.plugin'])
@@ -379,7 +379,7 @@ class Controller:
         it, f = u.items[0], self.dir / f'{u.n}.json'
         f.write_text(json.dumps({'family': str(it.fam.dir / 'family.toml'), 'suite': it.suite.name, 'case': it.case, 'variant': it.variant.id,
                                  'path': it.nodeid.split('::')[0], 'made': str(it.made.file), 'groups': u.groups, 'rundir': str(self.dir.parent),
-                                 'report': str(self.dir / f'{u.n}.jsonl'), 'settings': settings.RUN.given(), 'diff': self.config.getoption('diff'),
+                                 'report': str(self.dir / f'{u.n}.jsonl'), 'diff': self.config.getoption('diff'),
                                  'require_real': self.config.getoption('require_real') or []}))
         return f
 
@@ -470,7 +470,7 @@ class Controller:
 
     def record_durations(self, u):
         f = self.dir / f'{u.n}.jsonl'
-        if not f.exists() or settings.RUN.words(): return       # a run with other settings says nothing about the usual times
+        if not f.exists() or settings.RUN: return       # a run with other settings says nothing about the usual times
         total = {}
         for line in f.read_text().splitlines():
             ev = json.loads(line)

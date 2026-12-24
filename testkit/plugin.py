@@ -43,7 +43,7 @@ def argparse_hidden():
 def pytest_configure(config):
     from testkit import settings
     before = settings.RUN
-    config.add_cleanup(lambda: setattr(settings, 'RUN', before))        # a pytest inside pytest (the framework's own tests)
+    config.add_cleanup(lambda: settings.use(before))        # a pytest inside pytest (the framework's own tests)
     try: settings.configure(config.getoption('testkit_set'), config.getoption('gate'))
     except settings.SettingsError as e: raise pytest.UsageError(str(e))
     if config.getoption('keep_outputs'):
@@ -99,7 +99,6 @@ class Summary:
     def __init__(self, config):
         self.config = config
         self.items = []
-        self.settings = {}          # what --set did (testkit.settings) -> node ids
         self.outcome = {}           # nodeid -> category or pytest outcome (coverage.json)
 
     def pytest_runtest_logreport(self, report):
@@ -109,9 +108,6 @@ class Summary:
             if self.outcome.get(report.nodeid) not in rep.GATE_FAILS:      # a doubled name keeps its failure
                 self.outcome[report.nodeid] = c if c else report.outcome
             self.record(report)
-        if report.when == 'call':
-            for k, note in report.user_properties:
-                if k == 'testkit-settings': self.settings.setdefault(note, []).append(report.nodeid)
         if c and (report.when == 'call' or (report.when == 'setup' and report.skipped)):
             reason = report.longrepr[2] if report.skipped and isinstance(report.longrepr, tuple) else \
                 dict(report.user_properties).get('testkit-note', '')
@@ -137,13 +133,8 @@ class Summary:
             for line in lines:
                 terminalreporter.write_line(line)
             terminalreporter.write_line('  (cleanup and per-unit detail: tools/natemu-test times %s --detail)' % t['run'])
-        if self.settings:
-            from testkit import settings
-            terminalreporter.section('settings: ' + ' '.join(settings.RUN.words()))
-            for note, ids in sorted(self.settings.items()):
-                terminalreporter.write_line(f'({len(ids)}) {note}')
-                for i in ids[:3]: terminalreporter.write_line(f'    {i}')
-                if len(ids) > 3: terminalreporter.write_line(f'    ... and {len(ids) - 3} more')
+        from testkit import settings
+        if settings.RUN: terminalreporter.section('an experiment, not as shipped: ' + ' '.join(settings.options()))
         groups = {}
         for c, nodeid, reason in self.items:
             if c == 'reused': continue
@@ -178,7 +169,7 @@ def write_coverage(session, exitstatus):
     if not d or s is None: return
     h = host.detect()
     (pathlib.Path(d) / 'coverage.json').write_text(json.dumps(
-        {'commit': _commit(), 'machine': h.machine_id, 'chip': h.chip, 'settings': settings.RUN.words(),
+        {'commit': _commit(), 'machine': h.machine_id, 'chip': h.chip, 'settings': settings.options(),
          'gate': session.config.getoption('gate') and exitstatus in (0, 1),       # one that ran to its end
          'items': s.outcome}, indent=0))
 

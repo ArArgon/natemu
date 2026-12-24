@@ -18,8 +18,8 @@ from dataclasses import dataclass
 from typing import NamedTuple, Sequence
 
 from testkit.launch import stop_group
-from testkit.launchfile import LaunchFile, write
-from testkit.settings import Case
+from testkit import settings
+from testkit.launchfile import LaunchFile
 
 
 @dataclass
@@ -32,26 +32,11 @@ class Run:
     elapsed: float = 0.0
 
 
-_STARTED: dict = {}         # a command's fixed part -> (its case, its settings record): _host() completes the record
-
-
 def command(host, runtime, fexc, program, work, launch=None, sets: Sequence[str] = (), extra: Sequence = ()) -> list[str]:
-    """`natemu-host [--config LAUNCH] [--set K=V ...] RUNTIME run-program FEXC PROGRAM WORK EXTRA`. A profile or `--set`
-    gives it its own launch file, WORK/vm-launch.toml (testkit.settings)."""
-    record = None
-    if launch and (case := Case.beside(launch)):
-        r, record = case.start(pathlib.Path(work).name, sets)
-        if case.changed: launch, sets = write(r.table, pathlib.Path(work) / 'vm-launch.toml'), r.words
+    """`natemu-host [--config LAUNCH] [--set K=V ...] RUNTIME run-program FEXC PROGRAM WORK EXTRA`. The run's
+    `--set` comes after `sets`."""
     cfg = ['--config', str(launch)] if launch else []
-    cmd = [str(host), *cfg, *sets, str(runtime), 'run-program', str(fexc), str(program), str(work)]
-    if record: _STARTED[_fixed(cmd)] = case, record
-    return [*cmd, *map(str, extra)]
-
-
-def _fixed(cmd: Sequence) -> tuple | None:
-    """RUNTIME run-program FEXC PROGRAM WORK of a command, which name one run."""
-    words = tuple(map(str, cmd))
-    return words[(i := words.index('run-program')) - 1:i + 4] if 'run-program' in words else None
+    return [str(host), *cfg, *settings.over(sets), str(runtime), 'run-program', str(fexc), str(program), str(work), *map(str, extra)]
 
 
 class Ended(NamedTuple):
@@ -63,8 +48,10 @@ class Ended(NamedTuple):
     elapsed: float
 
 
-def _run(cmd: list[str], timeout, stdout, stderr, group: bool) -> Ended:
-    t0 = time.monotonic()
+def _host(cmd: Sequence, timeout: float | None, stdout=None, stderr=None, group=False) -> Ended:
+    """The one place natemu-host starts. `stdout`, `stderr`: open files (None: captured as text). `group`: a process group
+    of its own, stopped as a whole at the time limit, without standard input."""
+    cmd, t0 = [str(c) for c in cmd], time.monotonic()
     ended = lambda *a: Ended(*a, time.monotonic() - t0)
     if group:
         p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, start_new_session=True)
@@ -76,17 +63,6 @@ def _run(cmd: list[str], timeout, stdout, stderr, group: bool) -> Ended:
     try: r = subprocess.run(cmd, stdout=pipe(stdout), stderr=pipe(stderr), text=True, timeout=timeout)
     except subprocess.TimeoutExpired as e: return ended(None, True, e.stdout, e.stderr)
     return ended(r.returncode, False, r.stdout, r.stderr)
-
-
-def _host(cmd: Sequence, timeout: float | None, stdout=None, stderr=None, group=False) -> Ended:
-    """The one place natemu-host starts. `stdout`, `stderr`: open files (None: captured as text). `group`: a process group
-    of its own, stopped as a whole at the time limit, without standard input."""
-    cmd = [str(c) for c in cmd]
-    e = _run(cmd, timeout, stdout, stderr, group)
-    if started := _STARTED.pop(_fixed(cmd), None):
-        text = lambda s, f: pathlib.Path(f.name).read_text(errors='replace') if f else s.decode(errors='replace') if isinstance(s, bytes) else s or ''
-        started[0].confirm(started[1], text(e.stderr, stderr) + text(e.stdout, stdout))
-    return e
 
 
 def start(cmd: Sequence, timeout: float | None = None, stdout=None, stderr=None) -> subprocess.CompletedProcess:
@@ -106,8 +82,9 @@ def logged(cmd: Sequence, work: pathlib.Path, timeout: float = 120) -> tuple[int
 
 
 def boot_linux(host, runtime, launch, extra: Sequence = (), timeout: float | None = None) -> subprocess.CompletedProcess:
-    """`natemu-host --config LAUNCH RUNTIME boot-linux EXTRA` (a kernel, or a firmware image, as LAUNCH says), as start()."""
-    return start([host, '--config', launch, runtime, 'boot-linux', *extra], timeout)
+    """`natemu-host --config LAUNCH RUNTIME boot-linux EXTRA` (a kernel, or a firmware image, as LAUNCH says), with the
+    run's `--set`, as start()."""
+    return start([host, '--config', launch, *settings.over(), runtime, 'boot-linux', *extra], timeout)
 
 
 def run_program(args, program_text: str, work: pathlib.Path, extra: Sequence = (), sets: Sequence[str] = (),

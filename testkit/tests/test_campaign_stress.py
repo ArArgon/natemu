@@ -184,7 +184,7 @@ def test_part_args_extend_the_booted_part_word(tmp_path, monkeypatch):
 def test_part_args_overridden_for_a_run(tmp_path, monkeypatch):
     """param.part_args replaces the suite's part_args for a run; empty means none (run-stress.sh's defaults)."""
     for env, want in (('scale=1,timeout=240', 'mem1,seed=1,n=4,scale=1,timeout=240'), ('', 'mem1,seed=1,n=4')):
-        monkeypatch.setattr(settings, 'RUN', settings.Run((settings.parse_set(f'param.part_args={env}'),)))
+        monkeypatch.setattr(settings, 'RUN', (settings.parse_set(f'param.part_args={env}'),))
         calls, res = _boot_one(tmp_path / (env or 'none'), monkeypatch)
         assert calls == [want] and res.outcome == 'passed', res.message
 
@@ -198,7 +198,7 @@ def test_part_args_for_a_run_can_name_their_suite(tmp_path, monkeypatch):
                       ('litmus:r=100;stress:scale=2', 'mem1,seed=1,n=4,scale=2'),
                       ('stress:', 'mem1,seed=1,n=4'),
                       ('scale=3;litmus:', 'mem1,seed=1,n=4,scale=3')):
-        monkeypatch.setattr(settings, 'RUN', settings.Run((settings.parse_set(f'param.part_args={env}'),)))
+        monkeypatch.setattr(settings, 'RUN', (settings.parse_set(f'param.part_args={env}'),))
         calls, res = _boot_one(tmp_path / str(abs(hash(env))), monkeypatch)
         assert calls == [want] and res.outcome == 'passed', (env, res.message)
 

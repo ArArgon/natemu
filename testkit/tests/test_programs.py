@@ -89,27 +89,24 @@ def _host(tmp_path):
     return types.SimpleNamespace(host=h, runtime=tmp_path / 'rt', key='k', entry=tmp_path)
 
 
-def test_programs_passes_the_framework_cache(tmp_path, monkeypatch):
-    """run-program gets the framework's compile cache and the FP mode as natemu-host --set words, before its runtime."""
+def test_programs_passes_the_fp_mode(tmp_path, monkeypatch):
+    """run-program gets the FP mode as a natemu-host --set word, before its runtime, and nothing it does not read."""
     import program_judge
     from testkit import family, launch, settings
     n = _host(tmp_path)
     monkeypatch.setattr(program_judge, 'description', lambda p: 'program')
-    monkeypatch.setattr(programs.artifacts, 'compile_cache', lambda n: tmp_path / 'cc')
     vm = programs.Programs._run_natemu(n, tmp_path / 'fexc', {'name': 'p'}, launch.sets(settings.flat(programs.Programs.settings(
-        tmp_path / 'cc', family.Variant((('engine.fp', 'accurate'),))).base)),
+        family.Variant((('engine.fp', 'accurate'),)))[0])),
                                        tmp_path / 'w', None)
     assert vm.startswith('natemu-host exit 3')
     argv = json.loads((tmp_path / 'natemu-host.argv').read_text())
-    assert argv[:6] == ['--set', f'engine.compile_cache={tmp_path / "cc"}', '--set', 'engine.fp=accurate',
-                        str(tmp_path / 'rt'), 'run-program']
+    assert argv[:4] == ['--set', 'engine.fp=accurate', str(tmp_path / 'rt'), 'run-program']
 
 
-def test_hidden_feature_reaches_run_program(tmp_path, monkeypatch):
+def test_hidden_feature_and_set_reach_run_program(tmp_path, monkeypatch):
     """A host.afp = false variant on a Mac with AFP: every run-program of the batch hides AFP (the placement's setting),
-    or the variant would pass while running with AFP."""
-    from testkit import family, lock, runloop
-    monkeypatch.setattr(runloop, 'run_dir', lambda config: tmp_path)
+    or the variant would pass while running with AFP. A run's `--set` reaches it too, and takes no stored result."""
+    from testkit import family, lock, settings
     p = {'name': 'p1'}
     monkeypatch.setattr(programs, 'build_input', lambda fam, name: (tmp_path, [p]))
     monkeypatch.setattr(programs, 'corpus_hash', lambda ps: 'h')
@@ -117,14 +114,17 @@ def test_hidden_feature_reaches_run_program(tmp_path, monkeypatch):
     n = _host(tmp_path)
     monkeypatch.setattr(programs.artifacts, 'natemu', lambda: n)
     monkeypatch.setattr(programs.artifacts, 'fexc', lambda: tmp_path / 'fexc')
-    monkeypatch.setattr(programs.artifacts, 'compile_cache', lambda n: tmp_path / 'cc')
     seen = []
-    monkeypatch.setattr(programs.Programs, '_run_natemu', staticmethod(lambda n, fexc, p, sets, work, mb, confirm: (seen.append(sets), 'x')[1]))
+    monkeypatch.setattr(programs.Programs, '_run_natemu', staticmethod(lambda n, fexc, p, sets, work, mb: (seen.append(sets), 'x')[1]))
     suite = types.SimpleNamespace(name='s', input='i', judge=None)
     place = family.Placement(True, (('debug.translation.hide_features', ('afp',)),), (('afp', 'hidden'),))
     it = types.SimpleNamespace(fam=None, suite=suite, case='p1', nodeid='p1', place=place,
                                variant=family.Variant((('engine.fp', 'fast'), ('host.afp', False))))
     res = programs.HARNESS.run([it], types.SimpleNamespace(getoption=lambda o: o == 'fresh'))
     assert res['p1'].outcome == 'failed'
-    assert seen == [['--set', f'engine.compile_cache={tmp_path / "cc"}', '--set', 'engine.fp=fast',
-                     '--set', 'debug.translation.hide_features=afp']]
+    assert seen == [['--set', 'engine.fp=fast', '--set', 'debug.translation.hide_features=afp']]
+    monkeypatch.setattr(programs.Programs, '_reused', staticmethod(lambda key: b'stored'))
+    config = types.SimpleNamespace(getoption=lambda o: False)
+    programs.HARNESS.run([it], config); assert len(seen) == 1                     # as shipped: the stored result
+    monkeypatch.setattr(settings, 'RUN', (settings.parse_set('debug.pcid.slots=2'),))
+    programs.HARNESS.run([it], config); assert seen[1:] == [[*seen[0], '--set', 'debug.pcid.slots=2']]

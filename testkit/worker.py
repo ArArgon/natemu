@@ -5,7 +5,6 @@ into the run's results, so a worker that dies loses only the group it was in.
 Per group: the checks the driver reported, each once and under a name the lock has (testkit/groups.py compared `groups` with it);
 else `missing`, `unlocked` or `duplicate`. An exception, clean-up included, is one more failing item, `GROUP(error)`. A
 group that failed only through its checks runs once more where testkit/flaky.py allows it."""
-import dataclasses
 import json
 import os
 import pathlib
@@ -37,7 +36,6 @@ def needs_diff(log_text: str) -> bool:
 
 class Worker:
     def __init__(self, spec: dict):
-        settings.configure(spec['settings'])
         self.fam = family.load(pathlib.Path(spec['family']))
         self.suite, self.name = self.fam.suite(spec['suite']), spec['case']
         self.variant = next(v for v in family.expand(self.suite) if v.id == spec['variant'])
@@ -47,15 +45,15 @@ class Worker:
         v = f'[{self.variant.id}]' if self.variant.id else ''
         self.out = self.rundir / 'out' / drivers.folder_name(f'{self.fam.name}-{self.suite.name}-{self.name}{v}')
         if self.suite.kind == 'bench': self.out = self.rundir / 'bench' / host.detect().machine_id / drivers.folder_name(self.name + v)
-        self.log = self.rundir / 'settings.jsonl'
         self.driver = drivers.load(self.spec.get('driver', self.suite.driver), self.fam.dir)
         self.params = drivers.params(self.driver, self.suite, self.name, self.variant)
         place = family.placement(self.variant, host.detect(), frozenset(spec['require_real'])).natemu_settings()
-        self.settings = settings.for_case(self.suite, self.spec, self.variant, place, harness.defaults(self.suite), log=self.log)
-        if self.settings:
-            cache = artifacts.compile_cache(drivers.natemu()) if {'natemu', 'hooks', *artifacts.RUNTIME_FEATURES} & set(self.uses) else 'off'
-            self.settings = self.settings.render({**harness.launch_values(self.suite, self.name, self.uses), 'compile_cache': cache},
-                                                 launchfile.matrix_values(self.variant))
+        got, self.table = settings.for_case(self.suite, self.spec, self.variant, place, harness.defaults(self.suite)), None
+        if got:
+            cache = artifacts.compile_cache(drivers.natemu()) if harness.NATEMU_BUILDS & set(self.uses) else 'off'
+            self.table = launchfile.render(got[0], {**harness.launch_values(self.suite, self.name, self.uses), 'compile_cache': cache},
+                                           launchfile.matrix_values(self.variant))
+            settings.apply(self.table, final=False)
         self.report = open(spec['report'], 'a', buffering=1)
 
     def id(self, check: str) -> str:
@@ -79,17 +77,10 @@ class Worker:
             self.tell(kind='group', name=name, state='start')
             said = self.diff(name, out)
             for c in hashed: c.longrepr += '\n--diff, rerun with live QEMU answers: ' + said(self.id(c.name))
-        fails, notes = [], []
-        if settings.RUN.words():         # also of a case without a launch: a `--set` it would ignore
-            # a QEMU benchmark that takes its vCPUs from the run: its driver passed them on, and no natemu can confirm it
-            passed = self.suite.kind == 'bench' and 'natemu' not in self.uses and getattr(self.params, 'vcpus', 1) is None
-            fails, notes = settings.verdict(self.log, self.id(name), {'machine.vcpus'} if passed else ())
-        keep = os.environ.get('TESTKIT_KEEP_OUTPUTS') == '1' or bool(fails) or not first.ok or self.suite.kind == 'bench'    # its numbers
+        keep = os.environ.get('TESTKIT_KEEP_OUTPUTS') == '1' or not first.ok or self.suite.kind == 'bench'    # its numbers
         for c in checks:
-            if fails: c.outcome, c.longrepr, c.category, c.own = 'failed', '\n'.join([c.longrepr, *fails]).strip(), None, True
             if keep: c.record = {**c.record, 'out': os.path.relpath(out, self.rundir)}
             rep = sub_report(self.path, self.id(c.name), c)
-            rep.user_properties += [('testkit-settings', n) for n in notes]
             self.tell(kind='report', data={**rep._to_json(), '$report_type': 'TestReport'})
         if not keep: shutil.rmtree(out, ignore_errors=True)
         self.tell(kind='group', name=name, state='end')
@@ -118,8 +109,8 @@ class Worker:
         shutil.rmtree(out, ignore_errors=True)
         out.mkdir(parents=True)
         launch, table = None, LaunchFile()
-        if self.settings:
-            launch = dataclasses.replace(self.settings, case=self.id(g.name)).save(out / 'launch.toml')
+        if self.table is not None:
+            launch = launchfile.write(self.table, out / 'launch.toml')
             table = LaunchFile.load(launch)
         ctx = drivers.Ctx(out, self.uses, launch, self.id)
         case, errors = drivers.Case(self.name, self.variant.id, self.params, table), []
@@ -151,7 +142,7 @@ class Worker:
             metrics.collect(self.rundir, out, check=self.id(g.name), commit=metrics.measured_commit(drivers.revision()), inputs=self.inputs(),
                             launch=table.table, valid=ok and busy == {},
                             # recorded per vCPU count: another count is no experiment
-                            asked=[w for w in settings.RUN.words() if not (bench and w.startswith('--set=machine.vcpus='))])
+                            asked=[w for w in settings.options() if not (bench and w.startswith('--set=machine.vcpus='))])
             if ok and busy != {}:
                 why = f'the machine was not idle: {contention.summary(busy)}' if busy else 'nobody watched for other work'
                 for r in checks:

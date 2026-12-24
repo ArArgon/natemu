@@ -8,11 +8,10 @@ A family declares a launch table per suite and per case, in natemu's own format:
     engine = { fp = "{fp}" }        # placeholders; exactly one matrix placeholder takes the parameter's type
     engine.runtime = "{natemu_runtime}"
 
-testkit.settings puts the layers together (the framework's defaults under these tables, the placement's settings, a
-profile, the run's `--set`); the harness renders the placeholders and writes `{out}/launch.toml` before each group
+testkit.settings puts the layers together (the framework's defaults under these tables, the placement's settings, the
+run's `--set`); the harness renders the placeholders and writes `{out}/launch.toml` before each group
 (`ctx.launch_file`). A test edits run-time settings on that file (`LaunchFile`, below) and starts natemu through `ctx.natemu`.
 """
-import copy
 import pathlib
 import re
 
@@ -99,14 +98,15 @@ def collection_error(suite, spec: dict, variant, placement: dict, names: set[str
     settings (testkit.settings), or None."""
     from testkit import settings
     try:
-        case = settings.for_case(suite, spec, variant, placement, defaults)
-        if case is None: return None
-        matrix = matrix_values(variant)
-        if unknown := sorted(placeholders(case.base) - set(names) - {'compile_cache'} - set(matrix)):
+        got = settings.for_case(suite, spec, variant, placement, defaults)
+        if got is None: return None
+        table, fixed = got
+        matrix, filled = matrix_values(variant), {*names, 'compile_cache'}
+        if unknown := sorted(placeholders(table) - filled - set(matrix)):
             return f'unknown placeholder {{{unknown[0]}}} in the launch table'
+        return settings.error(render(table, {n: '{' + n + '}' for n in filled}, matrix), fixed, final=False)
     except LaunchError as e:
         return str(e)
-    return settings.error(case, variant, names)
 
 
 def _plain(v):
@@ -126,28 +126,16 @@ def write(table: dict, out: pathlib.Path) -> pathlib.Path:
 class LaunchFile:
     """A launch file a script edits before starting natemu: `set` run-time settings (dotted keys; `disk.<id>.<field>`
     addresses the `[[disk]]` (or `[[nic]]`, `[[rng]]`, `[[console]]`) entry with that id), then `save` next to the
-    framework's file. A script never builds a launch from nothing. What it sets is layer 4 of the VM's settings: `case`
-    (testkit.settings.Case, read from beside the file) keeps it apart, so a `--set` meets it knowingly."""
+    framework's file. A script never builds a launch from nothing. The run's `--set` still wins: the start of a natemu
+    puts it on again (testkit.settings.apply)."""
     ARRAYS = ('disk', 'nic', 'rng', 'console')
 
     def __init__(self, table: dict | None = None):
         self.table = table if table is not None else {}
-        self.case, self.loaded, self.asked = None, {}, set()
 
     @classmethod
     def load(cls, path) -> 'LaunchFile':
-        from testkit import settings
-        lf = cls(tomllib.loads(pathlib.Path(path).read_text()))
-        return lf.of_case(settings.Case.beside(path))
-
-    def of_case(self, case) -> 'LaunchFile':
-        """This launch as `case`'s: what the script sets from here on is the VM's own."""
-        self.case, self.loaded = case, copy.deepcopy(self.table) if case else {}
-        return self
-
-    def now(self):
-        """The case with what the script set, or None for a launch that is no case's."""
-        return self.case and self.case.with_test(self.loaded, self.table, self.asked)
+        return cls(tomllib.loads(pathlib.Path(path).read_text()))
 
     def _entry(self, kind: str, ident: str) -> dict:
         for e in self.table.get(kind, []):
@@ -175,9 +163,7 @@ class LaunchFile:
             d = self.table
         for p in parts[:-1]: d = d.setdefault(p, {})
         d[parts[-1]] = value
-        self.asked.add(key)
         return self
 
     def save(self, path) -> pathlib.Path:
-        case = self.now()
-        return case.save(path, None if case.changed else self.table) if case else write(self.table, path)
+        return write(self.table, path)

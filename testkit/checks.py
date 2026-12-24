@@ -4,8 +4,7 @@ is still going or was stopped can be read too. `natemu-test compare OLD NEW` com
     {"id": "tests/smp/family.toml::smp/kicks::adversarial", "outcome": "flaky", "seconds": null, "attempts": 2, "message": "..."}
 
 `outcome` is passed, failed, skipped or a category of testkit/report.py; `seconds` is null where the harness has no time for a
-part of a case; `settings` says what `--set`
-did; a harness adds fields through its result's `record` (testkit/harness).
+part of a case; a harness adds fields through its result's `record` (testkit/harness).
 The machine and the commit are the run's, once, in run.json."""
 import json
 import pathlib
@@ -20,10 +19,9 @@ GOOD = ('passed', 'reused', 'measured')         # results that need no message i
 def line(rep) -> dict:
     props = dict(rep.user_properties)
     why = rep.longrepr[2] if isinstance(rep.longrepr, tuple) else str(rep.longrepr) if rep.longrepr else props.get('testkit-note', '')
-    notes = [v for k, v in rep.user_properties if k == 'testkit-settings']         # what --set did (testkit.settings)
     if 'testkit-failure' in props: why += f'\n{props["testkit-failure"]}'          # a known bug's own text
     return {'id': rep.nodeid, 'outcome': reports.category(rep) or rep.outcome, 'seconds': round(rep.duration, 3) or None,
-            'attempts': 1, **({'settings': notes} if notes else {}), **props.get('testkit-record', {}),
+            'attempts': 1, **props.get('testkit-record', {}),
             'message': why[:MESSAGE]}
 
 

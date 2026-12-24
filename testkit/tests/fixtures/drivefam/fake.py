@@ -29,6 +29,7 @@ class Fake(Driver):
 
     def groups(self, ctx, case):
         log('groups', case.name, case.variant, os.getpid())
+        if v := case.launch.get('machine.vcpus'): log('vcpus in groups', v)
         for n in case.params.names: yield Group(n)
         plan = json.loads(pathlib.Path(os.environ['FAKE_PLAN']).read_text()).get(case.name, {})
         for name, g in plan.items():
@@ -50,6 +51,7 @@ class Fake(Driver):
             elif what == 'vm':
                 vm = ctx.natemu().start()
                 pathlib.Path(arg).write_text(str(vm.proc.pid)); vm.wait(60)
+            elif what == 'vcpus': log('vcpus in run', case.launch.get('machine.vcpus')); ctx.check(Check(group.name))
             elif what == 'cleanup': ctx.close = lambda: 1 / 0
             elif what == 'hashed':          # natemu differs from a locked answer; QEMU's own says where, or agrees
                 live = os.environ['NATEMU_ANSWERS'] == 'live' and 'NATEMU_ANSWERS_LOCK' not in os.environ

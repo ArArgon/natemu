@@ -61,7 +61,7 @@ class FakeBoot:
         self.by_part = {k: list(v) if isinstance(v, list) else [v] for k, v in by_part.items()}
         self.calls = []
 
-    def __call__(self, image, suite, part, vcpus, work, cap, settings=None, case=None):
+    def __call__(self, image, suite, part, vcpus, work, cap, settings=None):
         self.calls.append(dict(image=image, suite=suite, part=part, vcpus=vcpus, work=work, cap=cap, settings=settings))
         work.mkdir(parents=True, exist_ok=True)
         q = self.by_part[part]
@@ -642,6 +642,11 @@ def test_engine_fp_variant_boots_with_natemu_fp_and_tells_the_verdict(tmp_path, 
     campaign.HARNESS.run_part(fam, suite, 'part-0', variant, tmp_path / 'run', family.Placement(True, (('debug.translation.hide_features', ('afp',)),)))
     assert fake.calls[0]['settings'] == {'debug.translation.hide_features': ['afp'], 'engine.fp': 'accurate'}
     assert seen[0] == {'afp': False, 'fp': 'accurate'}
+    # A suite whose matrix has neither key takes them from the run's `--set`, for its verdicts too.
+    from testkit import settings
+    monkeypatch.setattr(settings, 'RUN', tuple(map(settings.parse_set, ('engine.fp=accurate', 'machine.vcpus=2'))))
+    campaign.HARNESS.run_part(fam, suite, 'part-0', family.Variant(()), tmp_path / 'run-2', family.Placement(True))
+    assert fake.calls[1]['vcpus'] == 2 and seen[-1] == {'afp': True, 'fp': 'accurate'}
 
 
 def test_campaign_part_hides_afp_through_set(tmp_path, monkeypatch):

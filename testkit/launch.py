@@ -22,7 +22,7 @@ import time
 from typing import Sequence
 
 from testkit.launchfile import LaunchError, LaunchFile
-from testkit.settings import word
+from testkit.settings import apply, word
 
 POLL = 0.1
 STOP_GRACE = 5.0            # seconds between SIGTERM and SIGKILL
@@ -70,7 +70,6 @@ class Natemu:
         self.launch = launch if isinstance(launch, LaunchFile) else LaunchFile.load(launch)
         self.proc: subprocess.Popen | None = None
         self.console: int | None = None
-        self.case = self.record = None          # the case's settings and this VM's record (testkit.settings), once started
 
     @property
     def argv(self) -> list[str]:
@@ -78,10 +77,7 @@ class Natemu:
         return [str(self.binary), '--config', str(self.workdir / 'launch.toml'), *self.sets]
 
     def start(self) -> 'Natemu':
-        if case := self.launch.now():           # this VM's settings: the run's --set meets what the script set
-            r, self.record = case.start(self.workdir.name, self.sets)
-            self.case, self.sets = case, r.words
-            if case.changed: self.launch.table = r.table
+        self.sets = apply(self.launch.table, self.sets)
         if not self.launch.get('engine.compile_cache'):
             raise LaunchError('the launch names no engine.compile_cache: every launch gets the framework\'s cache '
                               '(the rendered launch file) or "off"')
@@ -164,7 +160,6 @@ class Natemu:
                 self.proc.wait()
         self._signal(signal.SIGKILL)            # whatever the group left behind
         if self.console is not None: os.close(self.console); self.console = None
-        if self.record: self.case.confirm(self.record, self.stderr())
         return self.proc.returncode
 
     def _signal(self, sig: int) -> None:

@@ -1,30 +1,34 @@
-"""testkit.settings: the layers of a natemu's settings, --set, and what a run says it ran with."""
+"""testkit.settings: the layers of a natemu's settings, and `run --set`: what it changes and what refuses it."""
 import json
+import os
 import pathlib
+import subprocess
 import sys
 import tomllib
 from types import SimpleNamespace as NS
 
 import pytest
 
-from testkit import cli, family, launch, launchfile, program_harness, settings
-from testkit.harness import campaign, driver as drivers, programs
+from testkit import __main__, cli, family, launch, launchfile, program_harness, settings, uses
+from testkit.harness import campaign, driver as driver_harness, programs
 from testkit.launchfile import LaunchFile
-
-CC = {'engine.compile_cache': '{compile_cache}'}
 
 
 @pytest.fixture
-def run(monkeypatch):
-    """Sets this process's run: run('KEY=V', ...)."""
-    def make(*sets):
-        monkeypatch.setattr(settings, 'RUN', settings.Run(tuple(map(settings.parse_set, sets))))
+def run():
+    """Sets this process's `--set`: run('KEY=V', ...)."""
+    before = settings.RUN
+    def make(*sets): settings.use(tuple(map(settings.parse_set, sets)))
     make()
-    return make
+    yield make
+    settings.use(before)
 
 
-def _case(suite=None, own=None, variant=(), placement=None, defaults=None, **kw):
-    return settings.for_case(NS(launch=suite or {}), {'launch': own or {}}, family.Variant(tuple(variant)), placement or {}, defaults, **kw)
+def _case(suite=None, own=None, variant=(), placement=None, defaults=None):
+    """(table, fixed keys) of a case, rendered."""
+    v = family.Variant(tuple(variant))
+    table, fixed = settings.for_case(NS(launch=suite or {}), {'launch': own or {}}, v, placement or {}, defaults)
+    return launchfile.render(table, {'compile_cache': '/cc'}, launchfile.matrix_values(v)), fixed
 
 
 # --- the launches of today's tests ---
@@ -52,29 +56,29 @@ def test_every_case_launches_natemu_with_the_settings_it_had(run, monkeypatch):
                     hidden = place.natemu_settings()
                     if not place.runnable: continue
                     if isinstance(h, programs.Programs):
-                        old = {'engine.compile_cache': '/cc', **({'engine.fp': v.get('engine.fp')} if v.get('engine.fp') else {}), **hidden}
-                        now = h.settings('/cc', v, place).resolve('x')
-                        assert launch.sets(settings.flat(now.table)) == launch.sets(old), (fam.name, s.name, v.id)
+                        old = {**({'engine.fp': v.get('engine.fp')} if v.get('engine.fp') else {}), **hidden}
+                        now, _ = h.settings(v, place)
+                        assert launch.sets(settings.flat(now)) == launch.sets(old), (fam.name, s.name, v.id)
                         assert not s.launch and h.launch_error(fam, s, 'x', v, place) is None
                         seen['program'] += 1; continue
                     if isinstance(h, campaign.Campaign):
                         old = dict(hidden, **({'engine.fp': v.get('engine.fp')} if v.get('engine.fp') else {}),
                                    **({'debug.translation.check_reuse': True} if s.extra.get('check_reuse') else {}))
-                        got, owner = h.settings(s, v, place)
+                        got, _ = h.settings(s, v, place)
                         a, b = (campaign.launch('i', s.name, 'p', int(v.get('machine.vcpus', 4)), 's', 'k', (), x).table for x in (old, got))
-                        assert settings.Case.of(b, owner).resolve('x').table == a, (fam.name, s.name, v.id)
+                        assert b == a, (fam.name, s.name, v.id)
                         assert not s.launch and h.launch_error(fam, s, 'part-0', v, place) is None
                         seen['campaign'] += 1; continue
                     for name, spec in s.extra.get('cases', {}).items():
                         where = f'{fam.name}/{s.name}/{name}[{v.id}]'
                         old, defaults = _before(s, spec, hidden), {}
                         if s.kind == 'bench' and old:
-                            defaults = drivers.defaults(s)
-                            for key in drivers.PLATFORM_KEYS:                   # was: `--set` words, unless the table says otherwise
+                            defaults = driver_harness.defaults(s)
+                            for key in driver_harness.PLATFORM_KEYS:                   # was: `--set` words, unless the table says otherwise
                                 if LaunchFile(old).get(key) is None: LaunchFile(old).set(key, False)
                             seen['bench'] += 1
                         now = settings.for_case(s, spec, v, hidden, defaults)
-                        assert (now and now.resolve('x').table) == old, where
+                        assert (now and now[0]) == old, where
                         if hasattr(h, 'launch_error'): assert h.launch_error(fam, s, name, v, place) is None, where
                         seen['table' if old else 'none'] += 1
     assert seen['table'] > 300 and seen['bench'] > 50 and seen['program'] > 20 and seen['campaign'] > 15 and seen['none'], seen
@@ -83,43 +87,50 @@ def test_every_case_launches_natemu_with_the_settings_it_had(run, monkeypatch):
 # --- the layers ---
 
 def test_each_layer_wins_over_the_one_before(run):
-    run('debug.pcid.slots=6', 'machine.ram=4G')
-    c = _case({'machine': {'ram': '1G', 'vcpus': 1}, 'debug': {'pcid': {'slots': 1}}}, {'machine': {'vcpus': 2}, 'debug': {'pcid': {'slots': 2}}},
-              defaults={'machine': {'pvpanic': False}})
-    r = c.resolve('vm', launch.sets({'debug.run.watchdog': 5, 'debug.pcid.slots': 3}))
-    assert settings.flat(r.table) == {**CC, 'machine.pvpanic': False, 'machine.ram': '4G', 'machine.vcpus': 2, 'debug.pcid.slots': 6}
-    assert r.words == ['--set', 'debug.run.watchdog=5']
-    assert r.owner == {'engine.compile_cache': 'framework', 'machine.pvpanic': 'framework', 'machine.ram': '--set', 'machine.vcpus': 'case',
-                       'debug.pcid.slots': '--set'}
-    assert r.beaten == {'machine.ram': ['1G', 'suite'], 'debug.pcid.slots': ['3', 'vm']}
-
-
-def test_without_a_set_nothing_is_touched(run):
-    c = _case({'machine': {'vcpus': 1}})
-    r = c.resolve('vm', ['--set', 'machine.vcpus=2'])
-    assert r.table == c.base and r.words == ['--set', 'machine.vcpus=2'] and not c.changed
+    """framework < suite < case < what the driver sets for a VM (on the launch, or as words) < --set."""
+    run('debug.pcid.slots=6', 'machine.ram=4G', 'debug.run.inspect=on')
+    table, _ = _case({'machine': {'ram': '1G', 'vcpus': 1}, 'debug': {'pcid': {'slots': 1}}}, {'machine': {'vcpus': 2, 'pvpanic': True}},
+                     defaults={'machine': {'pvpanic': False, 'ps2': False}})
+    LaunchFile(table).set('machine.ram', '2G').set('machine.smbios', True).set('debug.run.inspect', False)
+    words = settings.apply(table, launch.sets({'debug.run.watchdog': 5, 'debug.pcid.slots': 3}))
+    assert settings.flat(table) == {'engine.compile_cache': '/cc', 'machine.pvpanic': True, 'machine.ps2': False, 'machine.smbios': True,
+                                    'machine.ram': '4G', 'machine.vcpus': 2, 'debug.pcid.slots': 6, 'debug.run.inspect': True}
+    assert words == ['--set', 'debug.run.watchdog=5']
 
 
 def test_the_variant_and_the_placement_are_fixed(run):
-    fp = [('engine.fp', 'accurate')]
-    run('engine.fp=fast')
-    c = _case({'engine': {'fp': '{fp}'}}, variant=fp)
-    assert settings.error(c, family.Variant(tuple(fp))) == '--set engine.fp=fast: engine.fp = accurate is fixed by the variant'
-    run('engine.fp=accurate')
-    assert settings.error(_case({'engine': {'fp': '{fp}'}}, variant=fp), family.Variant(tuple(fp))) is None
-    run('debug.translation.hide_features=sha')
-    c = _case({'machine': {'vcpus': 1}}, placement={'debug.translation.hide_features': ['afp']})
-    assert 'fixed by the placement' in settings.error(c)
+    def why(suite, **kw): return settings.error(*_case(suite, **kw))
+    fp = dict(suite={'engine': {'fp': '{fp}'}}, variant=[('engine.fp', 'accurate')])
+    run('engine.fp=fast'); assert why(**fp) == '--set engine.fp=fast: engine.fp = accurate is fixed by the variant'
+    run('engine.fp=accurate'); assert why(**fp) is None
+    hidden = dict(suite={'machine': {'vcpus': 1}}, placement={'debug.translation.hide_features': ['afp']})
+    for a in ('debug.translation.hide_features=sha', 'debug.translation=1'):        # the key itself, the table it is in
+        run(a); assert 'fixed by the placement' in why(**hidden)
+    run('debug.translation.hide_features=afp', 'machine.vcpus=2'); assert why(**hidden) is None
 
 
-def test_a_device_the_script_adds_is_met_at_the_vm(run):
+def test_a_campaigns_and_a_program_suites_variant_is_fixed_too(run):
+    hidden = family.Placement(True, (('debug.translation.hide_features', ('afp',)),))
+    for h, v in ((campaign.HARNESS, (('machine.vcpus', 4), ('engine.fp', 'fast'))), (programs.HARNESS, (('engine.fp', 'fast'),))):
+        why = lambda *sets: run(*sets) or h.launch_error(None, NS(name='s', extra={}), 'part-0', family.Variant(v), hidden)
+        for key, _ in v: assert 'is fixed by the variant' in why(f'{key}={dict(v, **{"machine.vcpus": 2, "engine.fp": "accurate"})[key]}')
+        assert 'is fixed by the placement' in why('debug.translation.hide_features=sha')
+        assert why(*(f'{k}={x}' for k, x in v), 'debug.translation.hide_features=afp', 'debug.pcid.slots=2') is None
+
+
+def test_a_set_for_a_device_waits_for_the_driver_to_add_it(run):
     run('disk.root.bus=sata')
-    c = _case({'machine': {'vcpus': 1}})
-    assert 'disk' not in c.resolve().table                      # the case's launch file: not there yet
-    with pytest.raises(settings.SettingsError, match='no such device'): c.resolve('vm')
-    run('disk.root.bus=sata', 'disk.root.path=/b')
-    r = _case({'disk': [{'id': 'root', 'path': '/a'}]}).resolve('vm')
-    assert r.table['disk'] == [{'id': 'root', 'path': '/b', 'bus': 'sata'}] and r.beaten == {'disk.root.path': ['/a', 'suite']}
+    table, fixed = _case({'machine': {'vcpus': 1}})
+    assert settings.error(table, fixed, final=False) is None and 'disk' not in table        # the case's launch file: not there yet
+    with pytest.raises(settings.SettingsError, match='no such device'): settings.apply(table)
+    table['disk'] = [{'id': 'root', 'path': '/a'}]
+    settings.apply(table)
+    assert table['disk'] == [{'id': 'root', 'path': '/a', 'bus': 'sata'}]
+
+
+def test_a_key_under_a_single_value_is_refused(run):
+    run('machine.ram.size=1')
+    assert 'already a single value' in settings.error(*_case({'machine': {'ram': '1G'}}))
 
 
 def test_parse_set():
@@ -131,114 +142,83 @@ def test_parse_set():
         with pytest.raises(settings.SettingsError): p(bad)
 
 
+def test_a_key_given_twice_is_refused(run):
+    with pytest.raises(settings.SettingsError, match='gives machine.ram twice'): settings.configure(['machine.ram=1G', 'machine.ram=2G'])
+
+
 def test_params(run):
     run('param.sample_us=100')
     assert settings.params({'sample_us': '250'}) == {'sample_us': '100'}
     with pytest.raises(settings.SettingsError, match='no parameter sample_us'): settings.params({'part_args': None})
-    assert not _case({'machine': {'vcpus': 1}}).changed         # a parameter is no setting of natemu
+    table, _ = _case({'machine': {'vcpus': 1}})
+    settings.apply(table)
+    assert 'param' not in table                                 # a parameter is no setting of natemu
 
 
-# --- what a script sets itself ---
+# --- where a natemu starts ---
 
-def test_a_script_needs_to_know_nothing(run, tmp_path):
-    """The framework writes the launch file; the script loads, edits and saves it, and starts VMs from both."""
+def test_set_wins_at_every_start(run, tmp_path):
+    """A driver changed its launch file, then starts natemu-host (run-program, boot-linux) and natemu, here and from another process."""
     run('machine.vcpus=4', 'debug.pcid.slots=1')
-    log = tmp_path / 'settings.jsonl'
-    f = _case({'machine': {'vcpus': 1}, 'engine': {'compile_cache': 'off'}}, case='t', log=log).save(tmp_path / 'launch.toml')
-    assert tomllib.loads(f.read_text())['machine'] == {'vcpus': 4}
-    lf = LaunchFile.load(f).set('machine.vcpus', 2).set('boot.kernel.cmdline', 'x')
-    g = lf.save(tmp_path / 'two.toml')
-    assert LaunchFile.load(g).get('machine.vcpus') == 4 and LaunchFile.load(g).get('boot.kernel.cmdline') == 'x'
-    cmd = program_harness.command('host', 'rt', 'fexc', 'p', tmp_path / 'b', g, launch.sets({'debug.pool.enabled': True}), ['1'])
-    assert cmd[:2] == ['host', '--config'] and cmd[3:5] == ['--set', 'debug.pool.enabled=true'] and cmd[-1] == '1'
-    t = tomllib.loads(pathlib.Path(cmd[2]).read_text())
-    assert t['machine'] == {'vcpus': 4} and t['debug'] == {'pcid': {'slots': 1}} and t['boot']['kernel']['cmdline'] == 'x'
-    rec, = settings.records(log, 't')
-    assert rec['vm'] == 'b'
-    assert rec['beaten'] == {'machine.vcpus': ['2', 'vm']}
-    assert rec['settings'] == {'boot.kernel.cmdline': ['x', 'vm'], 'machine.vcpus': ['4', '--set'], 'debug.pcid.slots': ['1', '--set'],
-                               'debug.pool.enabled': ['true', 'vm']}
+    f = LaunchFile({'machine': {'vcpus': 1}, 'engine': {'compile_cache': 'off'}}).set('boot.kernel.cmdline', 'x').save(tmp_path / 'two.toml')
+    want, run_words = ({'machine': {'vcpus': 4}, 'debug': {'pcid': {'slots': 1}}, 'engine': {'compile_cache': 'off'}, 'boot': {'kernel': {'cmdline': 'x'}}},
+                       ['--set', 'machine.vcpus=4', '--set', 'debug.pcid.slots=1'])
+    cmd = program_harness.command('host', 'rt', 'fexc', 'p', tmp_path / 'b', f, launch.sets({'debug.pool.enabled': True, 'debug.pcid.slots': 3}), ['1'])
+    assert cmd[:10] == ['host', '--config', str(f), '--set', 'debug.pool.enabled=true', *run_words, 'rt'] and cmd[-1] == '1'
+    fake = tmp_path / 'fake'
+    fake.write_text(f'#!{sys.executable}\nimport sys; print(" ".join(sys.argv))\n'); fake.chmod(0o755)
+    assert program_harness.boot_linux(fake, 'rt', f).stdout.split()[1:] == ['--config', str(f), *run_words, 'rt', 'boot-linux']
+    code = 'import pathlib, sys\nfrom testkit.launch import Natemu\nwith Natemu(sys.argv[1], pathlib.Path(sys.argv[2]), sys.argv[3]) as vm: vm.wait(20)'
+    with launch.Natemu(fake, f, tmp_path / 'here') as vm: vm.wait(20)
+    subprocess.run([sys.executable, '-c', code, fake, f, tmp_path / 'there'], check=True, cwd=pathlib.Path(settings.__file__).parents[1])
+    for d in ('here', 'there'):
+        got = tomllib.loads((tmp_path / d / 'launch.toml').read_text())
+        assert got.pop('serial') and got == want
 
 
-def test_a_run_without_options_gives_the_script_the_same_files(run, tmp_path):
-    f = _case({'machine': {'vcpus': 1}}, case='t', log=tmp_path / 'l').save(tmp_path / 'launch.toml')
+def test_values_reach_natemu_host_as_its_set_takes_them(run):
+    run('debug.translation.tier0=off', 'debug.translation.hide_features=["afp", "sha"]', 'machine.ram=0x100000', 'param.x=1')
+    assert settings.over()[1::2] == ['debug.translation.tier0=off', 'debug.translation.hide_features=afp,sha', 'machine.ram=1048576']
+
+
+def test_natemu_test_takes_no_set_from_its_environment(run, monkeypatch):
+    """`lock` would write the checks of a case with that setting."""
+    run('param.level=2')
+    monkeypatch.setattr(cli, 'dispatch', lambda command, args: (settings.RUN, os.environ[settings.PASSED_ON]))
+    assert __main__.main(['lock', 'tests/fp']) == ((), '[]')
+
+
+def test_a_run_without_set_starts_from_the_files_as_they_are(run, tmp_path):
+    f = LaunchFile({'machine': {'vcpus': 1}}).save(tmp_path / 'launch.toml')
     words = launch.sets({'debug.pcid.slots': 2})
     assert program_harness.command('h', 'r', 'f', 'p', tmp_path / 'w', f, words) == \
         ['h', '--config', str(f), *words, 'r', 'run-program', 'f', 'p', str(tmp_path / 'w')]
-    rec, = settings.records(tmp_path / 'l', 't')
-    assert rec['settings'] == {'debug.pcid.slots': ['2', 'vm']} and 'asked' not in rec
-
-
-# --- what natemu says ---
-
-SAID = 'natemu-settings: {"debug.translation.promotion":false,"debug.run.watchdog":5.0,"debug.translation.hide_features":["afp","sha"]}\n'
-
-
-def test_compare_with_what_natemu_runs():
-    now = settings.effective('x\n' + SAID + 'natemu: Power(1)\n')
-    asked = {'debug.translation.promotion': True, 'debug.run.watchdog': 5, 'debug.translation.hide_features': ['afp', 'sha'], 'machine.ram': '2G',
-             'debug.pcid.slots': 2, 'machine.vcpus': 4}
-    assert settings.compare(asked, now, ['machine.vcpus']) == ({'debug.translation.promotion': 'false', 'machine.vcpus': 'no use of it'},
-                                                              ['debug.pcid.slots'])
-    assert settings.compare({'debug.pcid.slots': 2}, settings.effective(''), []) == ({}, ['debug.pcid.slots'])
-    assert settings.unused('natemu-host run-program: not used here: disk.root, machine.vcpus\n') == ['disk.root', 'machine.vcpus']
-
-
-def test_a_verdict_needs_what_was_asked_in_effect(run, tmp_path):
-    log = tmp_path / 'l'
-
-    def one(case, said, **kw):
-        c = _case({'machine': {'vcpus': 1}}, case=case, log=log, **kw)
-        _, rec = c.start('vm'); c.confirm(rec, said)
-        return settings.verdict(log, case)
-    run('debug.translation.promotion=true')
-    assert one('a', SAID)[0] == ['--set debug.translation.promotion=true is not in effect in vm: natemu has false']
-    assert one('b', SAID.replace('false', 'true')) == ([], [])
-    assert one('c', '') == (['--set debug.translation.promotion is not confirmed in vm: natemu did not say what it runs with'], [])
-    unseen = "no natemu was seen to start from the case's launch: settings not confirmed"
-    assert settings.verdict(log, 'none') == ([f'--set debug.translation.promotion=true: {unseen}'], [])
-    run('machine.vcpus=2')
-    assert settings.verdict(log, 'none')[0] and settings.verdict(log, 'none', given={'machine.vcpus'}) == ([], [])
-    _case({'machine': {'vcpus': 1}}, case='killed', log=log).start('vm')        # nobody read what this one printed
-    assert settings.verdict(log, 'killed')[0] == ['--set machine.vcpus is not confirmed in vm: natemu did not say what it runs with']
-    run('param.sample_us=9')
-    assert settings.verdict(log, 'none') == ([], [])        # refused before the case starts where it is no parameter of it
 
 
 # --- whole runs ---
 
 HARNESS = '''
-import pathlib, sys
-from testkit import launchfile, settings
+import pathlib
+from testkit import launchfile, runloop, settings
 from testkit.harness import CaseResult
 from testkit.launch import Natemu
 
 class Fake:
-    """Each case boots a stand-in natemu that says what it runs with; `capped` turns promotion off by itself."""
-    def cases(self, fam, suite): return ["plain", "capped"]
+    """One case that boots a stand-in natemu and tells which vCPUs its launch file had."""
+    def cases(self, fam, suite): return ["plain"]
     def launch_error(self, fam, suite, case, variant, place):
         try: settings.params({})
         except settings.SettingsError as e: return str(e)
         return launchfile.collection_error(suite, {}, variant, {}, set())
     def run(self, batch, config):
-        from testkit import runloop
         out = {}
         for it in batch:
             d = runloop.run_dir(config) / it.case
-            c = settings.for_case(it.suite, {}, it.variant, {}, case=it.nodeid, log=runloop.run_dir(config) / "settings.jsonl")
-            f = c.render({"compile_cache": "off"}, {}).save(d / "launch.toml")
-            lf = launchfile.LaunchFile.load(f).set("debug.run.inspect", it.case == "capped")
-            with Natemu(pathlib.Path(__file__).parent / "natemu", lf, d / "boot-1") as vm: vm.wait(20)
+            table, _ = settings.for_case(it.suite, {}, it.variant, {})
+            f = launchfile.write(launchfile.render(table, {"compile_cache": "off"}, {}), d / "launch.toml")
+            with Natemu(pathlib.Path(__file__).parent / "natemu", f, d / "boot-1") as vm: vm.wait(20)
             out[it.nodeid] = CaseResult("passed" if vm.exit_status == 0 else "failed", vm.stderr())
         return out
-'''
-NATEMU = '''#!{python}
-import json, sys, tomllib
-t = tomllib.loads(open(sys.argv[2]).read())
-g = lambda d, p="": {{k: v for a, b in d.items() for k, v in (g(b, p + a + ".") if isinstance(b, dict) else {{p + a: b}}).items()}}
-now = {{k: v for k, v in g(t).items() if k.startswith("debug.")}}
-if now.pop("debug.run.inspect"): now["debug.translation.promotion"] = False
-print("natemu-settings: " + json.dumps(now), file=sys.stderr)
 '''
 
 
@@ -248,7 +228,7 @@ def fam(pytester, monkeypatch, tmp_path):
     (d / 'family.toml').write_text('[family]\nname = "f"\n[[suite]]\nname = "s"\nkind = "judged"\nharness = "h.py:Fake"\nbatch = 8\n'
                                    '[suite.launch]\nmachine = { vcpus = 1 }\n')
     (d / 'h.py').write_text(HARNESS)
-    (d / 'natemu').write_text(NATEMU.format(python=sys.executable)); (d / 'natemu').chmod(0o755)
+    (d / 'natemu').write_text('#!/bin/sh\nexit 0\n'); (d / 'natemu').chmod(0o755)
     monkeypatch.setenv('NATEMU_TEST_CORES', '4,0'); monkeypatch.setenv('NATEMU_TEST_WINDOW', '600,0')
 
     def go(*a):
@@ -259,14 +239,16 @@ def fam(pytester, monkeypatch, tmp_path):
     return go
 
 
-def test_a_run_with_set(fam, tmp_path):
-    r = fam('--set', 'debug.translation.promotion=true'); out = r.stdout.str()
-    assert r.ret == 1 and '1 passed' in out and '1 failed' in out, out
-    assert '--set debug.translation.promotion=true is not in effect in boot-1: natemu has false' in out
-    assert json.loads((tmp_path / 'run-1' / 'coverage.json').read_text())['settings'] == ['--set=debug.translation.promotion=true']
+def test_a_run_with_set_is_an_experiment(fam, tmp_path):
+    r = fam('--set', 'machine.vcpus=2'); out = r.stdout.str()
+    assert r.ret == 0 and 'an experiment, not as shipped: --set=machine.vcpus=2' in out, out
+    vm = lambda n: tomllib.loads((tmp_path / f'run-{n}/plain/boot-1/launch.toml').read_text())['machine']
+    asked = lambda n: json.loads((tmp_path / f'run-{n}/coverage.json').read_text())['settings']
+    assert vm(1) == {'vcpus': 2} and asked(1) == ['--set=machine.vcpus=2']
+    assert fam().ret == 0 and vm(2) == {'vcpus': 1} and asked(2) == []
 
 
-def test_a_set_the_case_ignores_fails_it(fam, pytester):
+def test_a_set_the_case_would_ignore_is_refused(fam, pytester):
     r = fam('--set', 'param.nonsense=1'); out = r.stdout.str()
     assert r.ret == 1 and 'passed' not in out.splitlines()[-1] and 'has no parameter nonsense' in out, out
     h = pytester.path / 'tests/f/h.py'
@@ -277,18 +259,21 @@ def test_a_set_the_case_ignores_fails_it(fam, pytester):
     assert fam().ret == 0
 
 
-def test_every_script_case_refuses_a_parameter_it_does_not_have(run):
-    run('param.nonsense=1')
-    seen = 0
+def test_every_harness_refuses_a_set_it_cannot_apply(run):
+    """Over every suite: a parameter no test has, and for a driver's case without a natemu of its own, a setting of natemu."""
+    seen = {'param': 0, 'no natemu': 0}
     for fam in family.families():
         for s in fam.suites:
             h = family.harness_for(fam, s)
-            if not hasattr(h, 'launch_error') or s.driver: continue          # a driver's: test_driver.py
+            if not hasattr(h, 'launch_error'): continue
             for v in family.expand(s):
                 place = family.placement(v, NS(features={'afp': True}))
-                for c in h.cases(fam, s)[:1]:
-                    assert 'no parameter nonsense' in (h.launch_error(fam, s, c, v, place) or ''), (fam.name, s.name, v.id); seen += 1
-    assert seen > 50
+                for c in s.extra['cases'] if s.driver else h.cases(fam, s)[:1]:
+                    why = lambda *a: run(*a) or h.launch_error(fam, s, c, v, place) or ''
+                    assert 'no parameter nonsense' in why('param.nonsense=1'), (fam.name, s.name, c, v.id); seen['param'] += 1
+                    if s.driver and not driver_harness.NATEMU_BUILDS & set(uses.declared(s, c)):
+                        assert 'starts no natemu' in why('debug.pcid.slots=2'), (fam.name, s.name, c, v.id); seen['no natemu'] += 1
+    assert seen['param'] > 300 and seen['no natemu'] > 20, seen
 
 
 def test_the_gate_and_recording_refuse_a_set(fam, monkeypatch):
@@ -318,7 +303,11 @@ def test_a_run_with_other_settings_covers_nothing(tmp_path, monkeypatch):
 def test_the_settings_are_in_the_key_of_a_stored_result(run, monkeypatch, tmp_path):
     monkeypatch.setattr(programs.artifacts, 'fexc', lambda: tmp_path / 'fexc')
     it = NS(case='c', variant=family.Variant(()), place=family.Placement(True))
-    key = lambda: programs.Programs._reuse_key(NS(key='k'), {}, it, launch.sets(settings.flat(programs.HARNESS.settings('/cc').resolve('c').table)))
+
+    def key():
+        table, _ = programs.HARNESS.settings()
+        settings.apply(table)
+        return programs.Programs._reuse_key(NS(key='k'), {}, it, launch.sets(settings.flat(table)))
     plain = key()
     run('debug.pcid.slots=2')
     assert key() != plain

@@ -67,7 +67,7 @@ def decide(fam, suite, case, variant, place, harness, lock_status) -> tuple:
     # So does one whose harness starts nothing from a launch, where the run has a `--set` it would ignore.
     if skip: return skip, None
     if hasattr(harness, 'launch_error'): return None, harness.launch_error(fam, suite, case, variant, place)
-    return None, f'--set {settings.RUN.sets[0]}: this test has no launch and no parameters' if settings.RUN.sets else None
+    return None, f'--set {settings.RUN[0]}: this test has no launch and no parameters' if settings.RUN else None
 
 
 def check_id(path: str, suite: str, case: str, check: str, variant: str) -> str:
@@ -125,23 +125,12 @@ class CaseItem(pytest.Item):
         r: CaseResult = results.get(self.nodeid) or CaseResult('failed', 'the harness reported nothing for this case')
         for s in r.sub:
             emit_sub(self, s)
-        fails = self.settings_verdict() if r.outcome != 'skipped' else []
-        # a run without the settings asked for is a failure of its own: no category and no known bug hides it
-        if r.category and not fails: self.user_properties.append(('testkit', r.category))
-        if getattr(r, 'own', False) or fails: self.user_properties.append(('testkit-own-failure', '1'))
+        if r.category: self.user_properties.append(('testkit', r.category))
+        if getattr(r, 'own', False): self.user_properties.append(('testkit-own-failure', '1'))
         if r.record: self.user_properties.append(('testkit-record', r.record))
         if r.category in ('measured', 'flaky'): self.user_properties.append(('testkit-note', r.message))
         if r.outcome == 'skipped': pytest.skip(f'{r.category or "skipped"}: {r.message}')
-        if r.outcome == 'failed' or fails: raise CaseFailure('\n'.join(x for x in (r.message, *fails) if x))
-
-    def settings_verdict(self) -> list[str]:
-        """With `--set` (testkit.settings): notes what the case's VMs ran with, returns why it fails."""
-        from testkit import runloop
-        if not settings.RUN.words(): return []
-        given = self.harness.given_settings(self.suite, self.case) if hasattr(self.harness, 'given_settings') else ()
-        fails, notes = settings.verdict(runloop.run_dir(self.config) / 'settings.jsonl', self.nodeid, given)
-        self.user_properties += [('testkit-settings', n) for n in notes]
-        return fails
+        if r.outcome == 'failed': raise CaseFailure(r.message)
 
     def repr_failure(self, excinfo):
         if isinstance(excinfo.value, CaseFailure): return str(excinfo.value)

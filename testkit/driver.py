@@ -230,10 +230,9 @@ class Ctx(GroupsCtx):
     def _program(self, run: Run, work: pathlib.Path) -> Result:
         (work / 'program.txt').write_text(run.program)
         words = launching.sets(run.sets)
-        used = settings.Case.beside(self.launch_file).resolve(work.name, words)
-        lf = LaunchFile(used.table)
-        for k, v in run.sets.items():
-            if f'{k}={settings.word(v)}' in used.words: lf.set(k, v)
+        lf = LaunchFile.load(self.launch_file)          # what the run really has, for the driver to judge by
+        for k, v in run.sets.items(): lf.set(k, v)
+        settings.apply(lf.table)
         cmd = program_harness.command(*build(run.build), self.need('fexc'), work / 'program.txt', work, self._launch, words, run.options)
         t0 = time.monotonic()
         if run.timed:       # execute's timeout would kill /usr/bin/time alone

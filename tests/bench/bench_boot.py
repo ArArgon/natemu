@@ -11,7 +11,7 @@ from testkit.driver import Check, Driver, Group
 def vcpus(given: int | None) -> str:
     """The guest's vCPUs: the case's, else `--set machine.vcpus=N`, else 1."""
     if given is not None: return str(given)
-    return str(next((s.value for s in settings.RUN.sets if s.key == 'machine.vcpus'), 1))
+    return str(next((s.value for s in settings.RUN if s.key == 'machine.vcpus'), 1))
 
 
 def exit_check(ctx, name: str, rc: int) -> None:

@@ -81,8 +81,9 @@ def test_a_number_is_valid_only_from_a_passed_benchmark_on_a_machine_seen_idle(f
 def test_a_qemu_benchmarks_vcpus_are_its_own_parameter(fake, word, ret):
     got, r = fake({'good': {'g': {'do': ['number m', 'g']}}}, '-k', 'good', '--set', word,
                   toml=[('driver = "fake:Fake"\nbatch', 'driver = "fake:Fake"\nkind = "bench"\nbatch')])
-    line = json.loads((fake.run / 'metrics.jsonl').read_text())
-    assert r.ret == ret and ('asked' in line['settings']) == bool(ret), r.stdout.str()
+    assert r.ret == ret, r.stdout.str()
+    if ret: assert 'starts no natemu from a launch' in got['s/good::g']['message']
+    else: assert 'asked' not in json.loads((fake.run / 'metrics.jsonl').read_text())['settings']
 
 
 def test_only_a_benchmark_measures_another_revision(monkeypatch, tmp_path):
@@ -163,7 +164,7 @@ def test_diff_says_what_live_answers_say_and_changes_no_verdict(fake):
     assert '--diff' not in got['s/bad::h']['message']
 
 
-@pytest.mark.parametrize('word,says', [('machine.vcpus=2', 'settings not confirmed'), ('param.nonsense=1', 'no parameter nonsense')])
+@pytest.mark.parametrize('word,says', [('machine.vcpus=2', 'starts no natemu from a launch'), ('param.nonsense=1', 'no parameter nonsense')])
 def test_a_set_that_reaches_nothing_fails_the_check(fake, word, says):
     got, r = fake({'good': {'g': {}}}, '-k', 'good', '--set', word)
     assert r.ret == 1 and 'passed' not in outcomes(got).values() and says in ' '.join(c['message'] for c in got.values()), r.stdout.str()
@@ -294,7 +295,13 @@ def test_set_param_reaches_groups_and_run_but_not_a_variants(fake):
     got, r = fake({'good': {'g': {}}}, '-k', 'good', '--set', 'param.level=7', '--keep-outputs')
     assert r.ret == 0 and (fake.run / 'out/drivefam-s-good/g/left').read_text() == '7', r.stdout.str()
     got, r = fake({}, '-k', 'two', '--set', 'param.level=7', lock=TWO)
-    assert r.ret == 1 and 'the variant fixes it' in got['v/two::(error)[level=1]']['message']
+    assert r.ret == 1 and 'the variant fixes it' in got['v/two::a[level=1]']['message']
+
+
+def test_a_driver_reads_the_runs_set_from_its_launch(fake, monkeypatch):
+    monkeypatch.setenv('TESTKIT_ARTIFACTS', json.dumps({'natemu': {'entry': str(fake.folder), 'key': 'k'}}))
+    got, r = fake({'hold': {'g': {'do': ['vcpus']}}}, '-k', 'hold', '--set', 'machine.vcpus=3', lock={('vm/hold', ''): ['g']})
+    assert r.ret == 0 and [l for l in fake.log() if l.startswith('vcpus')] == ['vcpus in groups 3', 'vcpus in run 3'], r.stdout.str()
 
 
 # --- family.toml, the lock ---
@@ -371,7 +378,7 @@ def test_ctx_gives_only_what_the_case_uses(tmp_path):
 @pytest.fixture
 def programs(tmp_path, monkeypatch):
     """A Ctx whose natemu-host is a script: it prints a report with its options, or does what the program says."""
-    from testkit import settings
+    from testkit import launchfile, settings
     host = tmp_path / 'host'
     host.write_text('#!/bin/sh\nfor a; do last=$a; done\n'
                     'while [ "$1" != run-program ]; do shift; done\ncase "$(cat "$3")" in slow) exec sleep 60;; bad) echo no >&2; exit 3;; esac\n'
@@ -380,10 +387,10 @@ def programs(tmp_path, monkeypatch):
     monkeypatch.setattr(driver, 'build', lambda name: (host, tmp_path / f'{name}-runtime'))
     monkeypatch.setattr(driver, '_need', lambda name: tmp_path / name)
 
-    def make(run=settings.Run(), names=('natemu', 'fexc')):
+    def make(run=(), names=('natemu', 'fexc')):
         monkeypatch.setattr(settings, 'RUN', run)
         base = {'engine': {'compile_cache': 'off'}, 'machine': {'ram': '1G', 'vcpus': 2}}
-        launch = settings.Case.of(base, {'machine.ram': 'suite'}, case='c', log=tmp_path / 'settings.jsonl').save(tmp_path / 'launch.toml')
+        launch = launchfile.write(base, tmp_path / 'launch.toml')
         out = tmp_path / 'out'; out.mkdir()
         return driver.Ctx(out, list(names), launch, 'id-{}'.format)
     return make
@@ -403,7 +410,7 @@ def test_a_run_is_a_result_however_it_ends(programs):
 
 def test_a_result_has_the_settings_its_run_really_had(programs):
     from testkit import settings
-    r = programs(settings.Run(sets=(settings.parse_set('machine.ram=4G'),))).program(driver.Run('r', 'p', sets={'debug.run.watchdog': 5, 'machine.ram': '2G'}))
+    r = programs((settings.parse_set('machine.ram=4G'),)).program(driver.Run('r', 'p', sets={'debug.run.watchdog': 5, 'machine.ram': '2G'}))
     assert (r.launch.get('machine.ram'), r.launch.get('debug.run.watchdog'), r.launch.get('machine.vcpus')) == ('4G', 5, 2)      # --set wins
 
 

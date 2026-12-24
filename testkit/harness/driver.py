@@ -5,7 +5,7 @@ import pathlib
 import subprocess
 import sys
 
-from testkit import artifacts, driver as drivers, inputs, launchfile, paths, uses
+from testkit import artifacts, driver as drivers, inputs, launchfile, paths, settings, uses
 from testkit.family import Needs
 
 
@@ -19,6 +19,7 @@ BUILDS = {'fexc_base': ('fexc-base', lambda: artifacts.fexc_base()),
           'hooks_host': ('hooks', lambda: artifacts.hooks().host), 'hooks_runtime': ('hooks', lambda: artifacts.hooks().runtime),
           **{'runtime_' + n.removesuffix('-runtime').replace('-', '_'): (n, lambda n=n: drivers.build(n)[1]) for n in artifacts.RUNTIME_FEATURES},
           'fexc': ('fexc', lambda: drivers._need('fexc')), 'natemu_runtime': ('natemu', lambda: drivers.natemu().runtime)}
+NATEMU_BUILDS = {'natemu', 'hooks', *artifacts.RUNTIME_FEATURES}        # a case that starts a natemu has one in `uses`
 PLATFORM_KEYS = ('machine.pvpanic', 'machine.smbios', 'machine.ps2')
 CLI_CONFIG = 'crates/cli/src/config.rs'
 LAUNCH_CONFIG = 'crates/launch/src/config.rs'    # where config.rs lives from the natemu-launch crate on
@@ -110,8 +111,19 @@ class Harness:
     def launch_error(self, fam, suite, case, variant, place) -> str | None:
         if suite.kind == 'bench' and (rev := drivers.revision()) and not reads_launch_files(rev):
             return f'{rev} has no crates/launch/: a build before crates/launch cannot read this launch format'
+        if settings.RUN and (why := self.set_error(fam, suite, case, variant)): return why
         return launchfile.collection_error(suite, spec_of(suite, case), variant, place.natemu_settings(),
                                            set(BUILDS), defaults(suite))
+
+    def set_error(self, fam, suite, case, variant) -> str | None:
+        """Why the case cannot take the run's `--set`, whatever its launch says: a parameter it has not, or a setting for natemu
+        where it starts none from a launch. A QEMU benchmark whose vCPUs are the run's (`vcpus` left open) takes machine.vcpus."""
+        spec = spec_of(suite, case)
+        try: params = drivers.params(drivers.load(spec.get('driver', suite.driver), fam.dir), suite, case, variant)
+        except settings.SettingsError as e: return str(e)
+        if (suite.launch or spec.get('launch')) and NATEMU_BUILDS & set(uses.declared(suite, case)): return None
+        taken = {'machine.vcpus'} if suite.kind == 'bench' and getattr(params, 'vcpus', 1) is None else set()
+        return next((f'--set {s}: this test starts no natemu from a launch' for s in settings.RUN if s.param is None and s.key not in taken), None)
 
 
 HARNESS = Harness()
