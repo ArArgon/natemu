@@ -696,6 +696,32 @@ def test_libm32_accurate_variant_only_without_afp():
     assert rules.applies('libm32', 'part-0', v(**{'host.afp': True, 'engine.fp': 'fast'}), {}) is None
 
 
+def test_i386_tier0_variant_rule_and_settings(setup):
+    rules = family._load_module(REPO / 'tests' / 'correctness' / 'rules.py', 'test_correctness_rules')
+    v = lambda **p: family.Variant(tuple(sorted(p.items())))
+    assert rules.applies('i386', 'part-0', v(**{'machine.vcpus': 1, 'debug.translation.tier0': False}), {}) is None
+    assert rules.applies('i386', 'part-0', v(**{'machine.vcpus': 2, 'debug.translation.tier0': False}), {})
+    assert rules.applies('i386', 'part-1', v(**{'machine.vcpus': 1, 'debug.translation.tier0': False}), {})
+    assert rules.applies('i386', 'part-1', v(**{'machine.vcpus': 4, 'debug.translation.tier0': True}), {}) is None
+    run, fake, _ = setup(OSSL_LIST, {'0/2': serial('0/2', 'CT-RESULT openssl default:test_a rc=0 ok=1 notok=0',
+                                                   'CT-RESULT openssl generic:test_a rc=0 ok=1 notok=0')})
+    res = run('part-0', v(**{'machine.vcpus': 1, 'debug.translation.tier0': False}))
+    assert res.outcome == 'passed', res.message
+    assert fake.calls[0]['settings'] == {'debug.translation.tier0': False}
+
+
+def test_i386_verdict_handles_empty_output(tmp_path, monkeypatch):
+    v = verdicts()
+    monkeypatch.setattr(v, 'I386', tmp_path)
+    monkeypatch.setattr(v, 'I386_SEEDED', set())
+    monkeypatch.setenv('TESTKIT_SEED_ANSWERS', '1')
+    assert v.i386('silent', {'rc': '0'}, [])[0] == 'unverified'
+    assert (tmp_path / 'silent.txt').read_text() == ''
+    monkeypatch.delenv('TESTKIT_SEED_ANSWERS')
+    assert v.i386('silent', {'rc': '0'}, []) == ('passed', '')
+    assert v.i386('silent', {'rc': '0'}, ['CT-LOG silent | unexpected'])[0] == 'failed'
+
+
 def test_native_vm_boots_the_same_kernel_and_command_line_under_kvm(tmp_path, monkeypatch):
     """native_vm(): the kernel and image go to the x86 machine in one tar, and QEMU there boots them under KVM with
     boot()'s command line, vCPUs and 2 GiB, in a named container the session's end kills; the serial output is the

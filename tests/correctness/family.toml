@@ -1026,7 +1026,7 @@ parts = 2
 cap = 3600
 smoke = ["part-0"]
 verdict = "verdicts:i386"
-matrix = { "machine.vcpus" = [1, 2, 4] }
+matrix = { "machine.vcpus" = [1, 2, 4], "debug.translation.tier0" = [true, false] }
 needs = { cores = 2, perf = true }
 
 [suite.expected]

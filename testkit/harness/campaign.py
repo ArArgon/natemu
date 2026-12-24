@@ -537,6 +537,9 @@ class Campaign:
         s = place.natemu_settings() if place else {}
         fixed = dict.fromkeys(s, 'placement')
         if fp := variant.get('engine.fp'): s['engine.fp'] = fp; fixed['engine.fp'] = 'variant'
+        if (tier0 := variant.get('debug.translation.tier0')) is not None:
+            s['debug.translation.tier0'] = tier0
+            fixed['debug.translation.tier0'] = 'variant'
         if suite.extra.get('check_reuse'): s['debug.translation.check_reuse'] = True
         if variant.get('machine.vcpus'): fixed['machine.vcpus'] = 'variant'
         return s, fixed

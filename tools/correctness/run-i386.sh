@@ -8,7 +8,7 @@
 # (testkit/harness/campaign.py, native).
 D=$1/i386; T=${TMPDIR:-/tmp}/ct-i386
 for f in $(ls "$D/tests" | sort); do
-    case $2:$f in smoke:hello.static) ;; smoke:* | *:hello.static) continue;; esac
+    case $2:$f in smoke:hello.static | smoke:qemu-*) ;; smoke:* | *:hello.static | *:qemu-*) continue;; esac
     rm -rf "$T"; mkdir -p "$T"
     t0=$(date +%s.%N)
     (cd "$T" && I386_ENV=set exec timeout -s KILL 900 "$D/tests/$f" one) > "$T.out" 2>&1 < /dev/null; rc=$?

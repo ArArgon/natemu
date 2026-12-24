@@ -1312,6 +1312,11 @@ needs = { perf = true }
 params = { bits32 = true }
 needs = { perf = true }
 smoke = true
+[suite.cases."asm32-vm-fexc"]
+params = { bits32 = true }
+launch = { debug.translation = { tier0 = false, promotion = false } }
+needs = { perf = true }
+smoke = true
 [suite.cases."asm-selftest"]
 params = { selftest = true }
 needs = { cores = 4 }

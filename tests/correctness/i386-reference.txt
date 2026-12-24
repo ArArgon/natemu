@@ -1,0 +1,5 @@
+# The x86 reference machine of the i386 answers (testkit/harness/campaign.py writes it when seeding).
+boot: chroot
+cpu: AMD Ryzen 7 8845HS w/ Radeon 780M Graphics
+kernel: 7.0.0-43-generic
+image: sha256 de292c323f8dfa6754429393ce0313eb858e54a99733b03741134e118a1cfa5e, cache entry b11e8bd258cbd26fbcf57c3d3d48d458438bf1d4ff34ba2a6b7834b86f85b70e

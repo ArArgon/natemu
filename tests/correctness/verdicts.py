@@ -204,7 +204,7 @@ def i386(name, f, extra):
     want = I386 / f'{program}.txt'
     if f.get('rc') != '0': return 'failed', _fields(f, 'rc', 'out') + _output(extra)
     if os.environ.get('TESTKIT_SEED_ANSWERS'):
-        text = '\n'.join(got) + '\n'
+        text = '\n'.join(got) + ('\n' if got else '')
         if program in I386_SEEDED and want.read_text() != text:
             return 'failed', f'{name} and another build of {program} print different output on the reference machine'
         want.parent.mkdir(exist_ok=True); want.write_text(text); I386_SEEDED.add(program)
