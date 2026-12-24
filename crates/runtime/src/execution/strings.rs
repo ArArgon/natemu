@@ -26,6 +26,7 @@ struct StringSpec {
     src_seg: u8,
     length: u8,
     from_system: bool,
+    save_entry_flags: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -313,7 +314,7 @@ fn execute(s: &mut State, spec: StringSpec) -> Result<(), Exception> {
     let (pf0, pf1) = match pair {
         Ok(p) => p,
         Err(e) => {
-            if spec.from_system && spec.repeat != object::STRING_REP_NONE && spec.op == StringOp::Cmps {
+            if spec.save_entry_flags && spec.repeat != object::STRING_REP_NONE && spec.op == StringOp::Cmps {
                 s.cpu.rflags = (s.cpu.rflags & !arithmetic) | saved;
             }
             return Err(e);
@@ -389,7 +390,7 @@ fn execute(s: &mut State, spec: StringSpec) -> Result<(), Exception> {
         ends_in_mode(s);
     }
     if again {
-        s.mid_string = if spec.from_system && spec.op == StringOp::Cmps {
+        s.mid_string = if spec.save_entry_flags && spec.op == StringOp::Cmps {
             2 | saved
         } else {
             1
@@ -433,6 +434,7 @@ pub(super) fn transaction(s: &mut State, i: System) -> Result<(), Exception> {
             src_seg: i.segment as u8,
             length: i.length as u8,
             from_system: true,
+            save_entry_flags: true,
         },
     )
 }
@@ -447,9 +449,388 @@ pub(super) fn mmio_step(mut s: State, sc: object::StringCompletion) -> ! {
         src_seg: sc.src_seg,
         length: sc.length,
         from_system: false,
+        save_entry_flags: false,
     };
     if let Err(e) = execute(&mut s, spec) {
         deliver(&mut s, Event::Exception(e));
+    }
+    unsafe { dispatch(&mut s) }
+}
+
+enum BulkResult {
+    Done,
+    More,
+    Fallback,
+}
+
+fn try_bulk_ram(s: &mut State, spec: StringSpec) -> BulkResult {
+    let compat = s.cpu.code_mode() != Some(CodeMode::Bits64);
+    let mask32 = compat || spec.addr32;
+    if spec.repeat == object::STRING_REP_NONE
+        || s.cpu.rflags & RFLAGS_DF != 0
+        || s.cpu.data_breakpoints()
+        || s.cpu.alignment_check()
+        || !matches!(
+            spec.op,
+            StringOp::Stos | StringOp::Movs | StringOp::Scas | StringOp::Cmps
+        )
+    {
+        return BulkResult::Fallback;
+    }
+    let count = if mask32 {
+        u64::from(s.cpu.gpr[1] as u32)
+    } else {
+        s.cpu.gpr[1]
+    };
+    if count <= 1 {
+        return BulkResult::Fallback;
+    }
+    if compat
+        && matches!(spec.op, StringOp::Movs | StringOp::Cmps)
+        && matches!(usize::from(spec.src_seg), SREG_FS | SREG_GS)
+        && s.cpu.limited_segment(usize::from(spec.src_seg))
+    {
+        return BulkResult::Fallback;
+    }
+    let w = spec.width;
+    let Ok((pf0, pf1)) = (match spec.op {
+        StringOp::Stos => preflight(s, SREG_ES as u8, 7, w, true, mask32).map(|p| (p, None)),
+        StringOp::Scas => preflight(s, SREG_ES as u8, 7, w, false, mask32).map(|p| (p, None)),
+        StringOp::Movs => preflight(s, spec.src_seg, 6, w, false, mask32)
+            .and_then(|p0| preflight(s, SREG_ES as u8, 7, w, true, mask32).map(|p1| (p0, Some(p1)))),
+        StringOp::Cmps => preflight(s, SREG_ES as u8, 7, w, false, mask32)
+            .and_then(|p0| preflight(s, spec.src_seg, 6, w, false, mask32).map(|p1| (p0, Some(p1)))),
+        StringOp::Lods => return BulkResult::Fallback,
+    }) else {
+        return BulkResult::Fallback;
+    };
+    if pf0.crosses
+        || !mmio::ram(pf0.gpa[0])
+        || pf1.as_ref().is_some_and(|p| p.crosses || !mmio::ram(p.gpa[0]))
+    {
+        return BulkResult::Fallback;
+    }
+    let dst_gpa = match spec.op {
+        StringOp::Stos => Some(pf0.gpa[0]),
+        StringOp::Movs => Some(pf1.as_ref().unwrap().gpa[0]),
+        _ => None,
+    };
+    if dst_gpa.is_some_and(cache::marked) {
+        return BulkResult::Fallback;
+    }
+    let rem0 = (4096 - (pf0.va & 4095) as usize) / w;
+    let rem1 = pf1
+        .as_ref()
+        .map_or(usize::MAX, |p| (4096 - (p.va & 4095) as usize) / w);
+    let mut n = (count.min(4096) as usize).min(rem0).min(rem1);
+    if mask32 {
+        // Respect the 4 GiB flat segment-offset limit even when FS/GS has a non-page-aligned base.
+        let lim = |reg: usize| (((1u64 << 32) - u64::from(s.cpu.gpr[reg] as u32)) / w as u64) as usize;
+        match spec.op {
+            StringOp::Stos | StringOp::Scas => n = n.min(lim(7)),
+            StringOp::Movs | StringOp::Cmps => n = n.min(lim(6)).min(lim(7)),
+            StringOp::Lods => {}
+        }
+    }
+    if n <= 1 {
+        return BulkResult::Fallback;
+    }
+    if let Some(p1) = &pf1 {
+        super::split_wait(s, &[pf0.gpa[0], p1.gpa[0]]);
+    } else {
+        super::split_wait(s, &[pf0.gpa[0]]);
+    }
+    if dst_gpa.is_some_and(cache::marked) {
+        return BulkResult::Fallback;
+    }
+    let ram = guest_ram();
+    let bytes = (n * w) as u64;
+    let Some(p0_ptr) = ram.range(pf0.gpa[0], bytes) else {
+        return BulkResult::Fallback;
+    };
+    let p1_ptr = match &pf1 {
+        Some(p1) => match ram.range(p1.gpa[0], bytes) {
+            Some(p) => Some(p),
+            None => return BulkResult::Fallback,
+        },
+        None => None,
+    };
+    let arithmetic = u64::from(ARITHMETIC);
+    let saved = if s.mid_string & 2 != 0 {
+        s.mid_string & arithmetic
+    } else {
+        s.cpu.rflags & arithmetic
+    };
+
+    let mut done = n;
+    let mut stopped = false;
+    match spec.op {
+        StringOp::Stos => {
+            let v = s.cpu.gpr[0];
+            unsafe {
+                match w {
+                    1 => core::ptr::write_bytes(p0_ptr, v as u8, n),
+                    2 => {
+                        let e = (v as u16).to_le();
+                        for k in 0..n {
+                            p0_ptr.add(k * 2).cast::<u16>().write_unaligned(e);
+                        }
+                    }
+                    4 => {
+                        let e = (v as u32).to_le();
+                        for k in 0..n {
+                            p0_ptr.add(k * 4).cast::<u32>().write_unaligned(e);
+                        }
+                    }
+                    _ => {
+                        let e = v.to_le();
+                        for k in 0..n {
+                            p0_ptr.add(k * 8).cast::<u64>().write_unaligned(e);
+                        }
+                    }
+                }
+            }
+            cache::rechecked(pf0.gpa[0]);
+        }
+        StringOp::Movs => {
+            let p1 = pf1.as_ref().unwrap();
+            let dst = p1_ptr.unwrap();
+            unsafe { asm!("dmb ish", options(nostack)) };
+            let overlap_fwd = pf0.gpa[0] >> 12 == p1.gpa[0] >> 12
+                && p1.gpa[0] > pf0.gpa[0]
+                && (p1.gpa[0] - pf0.gpa[0]) < bytes;
+            unsafe {
+                if overlap_fwd {
+                    for k in 0..n {
+                        let off = k * w;
+                        match w {
+                            1 => *dst.add(off) = *p0_ptr.add(off),
+                            2 => dst
+                                .add(off)
+                                .cast::<u16>()
+                                .write_unaligned(p0_ptr.add(off).cast::<u16>().read_unaligned()),
+                            4 => dst
+                                .add(off)
+                                .cast::<u32>()
+                                .write_unaligned(p0_ptr.add(off).cast::<u32>().read_unaligned()),
+                            _ => dst
+                                .add(off)
+                                .cast::<u64>()
+                                .write_unaligned(p0_ptr.add(off).cast::<u64>().read_unaligned()),
+                        }
+                    }
+                } else {
+                    core::ptr::copy(p0_ptr, dst, n * w);
+                }
+            }
+            cache::rechecked(p1.gpa[0]);
+        }
+        StringOp::Scas => {
+            unsafe { asm!("dmb ish", options(nostack)) };
+            let want_eq = spec.repeat == object::STRING_REP;
+            let mask = if w == 8 { u64::MAX } else { (1u64 << (w * 8)) - 1 };
+            let acc = s.cpu.gpr[0] & mask;
+            let mut last_elem = 0u64;
+            for k in 0..n {
+                let elem = unsafe {
+                    match w {
+                        1 => u64::from(*p0_ptr.add(k)),
+                        2 => u64::from(u16::from_le(p0_ptr.add(k * 2).cast::<u16>().read_unaligned())),
+                        4 => u64::from(u32::from_le(p0_ptr.add(k * 4).cast::<u32>().read_unaligned())),
+                        _ => u64::from_le(p0_ptr.add(k * 8).cast::<u64>().read_unaligned()),
+                    }
+                };
+                last_elem = elem;
+                if (acc == elem) != want_eq {
+                    done = k + 1;
+                    stopped = true;
+                    break;
+                }
+            }
+            let flags = sub_flags(s.cpu.gpr[0], last_elem, w as u8);
+            s.cpu.rflags = (s.cpu.rflags & !u64::from(ARITHMETIC)) | flags;
+        }
+        StringOp::Cmps => {
+            unsafe { asm!("dmb ish", options(nostack)) };
+            let want_eq = spec.repeat == object::STRING_REP;
+            let rsi_ptr = p1_ptr.unwrap();
+            let mut last_lhs = 0u64;
+            let mut last_rhs = 0u64;
+            for k in 0..n {
+                let (lhs, rhs) = unsafe {
+                    match w {
+                        1 => (u64::from(*rsi_ptr.add(k)), u64::from(*p0_ptr.add(k))),
+                        2 => (
+                            u64::from(u16::from_le(rsi_ptr.add(k * 2).cast::<u16>().read_unaligned())),
+                            u64::from(u16::from_le(p0_ptr.add(k * 2).cast::<u16>().read_unaligned())),
+                        ),
+                        4 => (
+                            u64::from(u32::from_le(rsi_ptr.add(k * 4).cast::<u32>().read_unaligned())),
+                            u64::from(u32::from_le(p0_ptr.add(k * 4).cast::<u32>().read_unaligned())),
+                        ),
+                        _ => (
+                            u64::from_le(rsi_ptr.add(k * 8).cast::<u64>().read_unaligned()),
+                            u64::from_le(p0_ptr.add(k * 8).cast::<u64>().read_unaligned()),
+                        ),
+                    }
+                };
+                last_lhs = lhs;
+                last_rhs = rhs;
+                if (lhs == rhs) != want_eq {
+                    done = k + 1;
+                    stopped = true;
+                    break;
+                }
+            }
+            let flags = sub_flags(last_lhs, last_rhs, w as u8);
+            s.cpu.rflags = (s.cpu.rflags & !u64::from(ARITHMETIC)) | flags;
+        }
+        StringOp::Lods => unreachable!(),
+    }
+
+    let delta = (done * w) as u64;
+    if matches!(spec.op, StringOp::Movs | StringOp::Cmps) {
+        step_ptr(s, 6, delta, mask32);
+    }
+    step_ptr(s, 7, delta, mask32);
+    let next_cnt = count - done as u64;
+    s.cpu.gpr[1] = if mask32 {
+        u64::from(next_cnt as u32)
+    } else {
+        next_cnt
+    };
+    (s.cpu.mov_ss, s.sti_shadow) = (0, 0);
+    if next_cnt == 0 || stopped {
+        s.mid_string = 0;
+        completed(s);
+        s.cpu.rip = segments::wrap(&s.cpu, s.cpu.rip.wrapping_add(u64::from(spec.length)));
+        BulkResult::Done
+    } else {
+        s.mid_string = if spec.save_entry_flags && spec.op == StringOp::Cmps {
+            2 | saved
+        } else {
+            1
+        };
+        completed(s);
+        BulkResult::More
+    }
+}
+
+/// Inline EL1 Tier-0 string helper (`kind::STRING_OP`, `brk #18`): completes a covered `REP`/string
+/// instruction inside EL1 without escalating the block to `fexc`, resuming directly at `elr + 4`
+/// when finished cleanly or yielding via `dispatch` on `mid_string`, SMC, or pending stops.
+pub(super) unsafe fn tier0_string_op(
+    mut s: State,
+    f: &NativeFrame,
+    b: &Block,
+    site: &Site,
+    elr: u64,
+    mut spsr: u64,
+) -> ! {
+    let Some(sc) = object::string_completion(site) else {
+        halt(&s, stop::SITE_MISMATCH)
+    };
+    bank_at(&mut s, f, b, site);
+    let compat = s.cpu.code_mode() != Some(CodeMode::Bits64);
+    let spec = StringSpec {
+        op: sc.op,
+        width: usize::from(sc.width),
+        repeat: sc.repeat,
+        addr32: sc.addr32,
+        src_seg: sc.src_seg,
+        length: sc.length,
+        from_system: false,
+        save_entry_flags: compat && matches!(usize::from(sc.src_seg), SREG_FS | SREG_GS),
+    };
+    let single = b.flags & cache::STEP != 0 || s.cpu.rflags & RFLAGS_TF != 0;
+    if single {
+        if let Err(e) = execute(&mut s, spec) {
+            deliver(&mut s, Event::Exception(e));
+        }
+        unsafe { dispatch(&mut s) }
+    }
+
+    let entry_gen = s.generation;
+    let entry_epoch = cache::store_epoch();
+    const MAX_CHUNKS: usize = 16;
+    for _ in 0..MAX_CHUNKS {
+        match try_bulk_ram(&mut s, spec) {
+            BulkResult::Done => break,
+            BulkResult::More => {
+                if s.stop_wanted != 0 {
+                    break;
+                }
+            }
+            BulkResult::Fallback => {
+                if let Err(e) = execute(&mut s, spec) {
+                    deliver(&mut s, Event::Exception(e));
+                    unsafe { dispatch(&mut s) }
+                }
+                if s.mid_string == 0
+                    || s.stop_wanted != 0
+                    || s.generation != entry_gen
+                    || cache::store_epoch() != entry_epoch
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    let pending = cache::drain();
+    let barrier = !cache::is_away()
+        && cache::store_barrier(s.vcpus as usize)
+            .pending(cache::control().barrier_epoch)
+            .is_some();
+    // Never dereference `b` or resume at `elr + 4` if a parked MMIO transfer flushed/reclaimed the store
+    // or a synchronous device/LAPIC write made an interrupt pending.
+    let store_intact = s.generation == entry_gen && cache::store_epoch() == entry_epoch;
+    let can_resume = store_intact
+        && s.mid_string == 0
+        && s.stop_wanted == 0
+        && s.debug == 0
+        && s.cpu.mov_ss == 0
+        && s.sti_shadow == 0
+        && !events::held(&s)
+        && pending == 0
+        && !barrier
+        && {
+            let origin = if b.flags & cache::TAIL_FLAG != 0 {
+                cache::tail_origin(b)
+            } else {
+                b
+            };
+            origin.flags & (cache::DEAD | cache::STEP) == 0 && cache::gens_live(origin)
+        };
+    if can_resume {
+        let compat = s.cpu.code_mode() != Some(CodeMode::Bits64);
+        let mask = |v: u64| if compat { u64::from(v as u32) } else { v };
+        unsafe {
+            let frame = &raw mut (*shared()).captured;
+            (*frame).x[SRA[0] as usize] = mask(s.cpu.gpr[0]);
+            (*frame).x[SRA[1] as usize] = mask(s.cpu.gpr[1]);
+            (*frame).x[SRA[6] as usize] = mask(s.cpu.gpr[6]);
+            (*frame).x[SRA[7] as usize] = mask(s.cpu.gpr[7]);
+            if matches!(spec.op, StringOp::Cmps | StringOp::Scas) {
+                let (nzcv, pf, af) = native_flags(s.cpu.rflags);
+                (*frame).x[SRA[16] as usize] = pf;
+                (*frame).x[SRA[17] as usize] = af;
+                spsr = (spsr & !(0xf << 28)) | (nzcv & (0xf << 28));
+            }
+            s.cpu.rflags &= !RFLAGS_RF;
+            cache::control().rf_entry_pc = 0;
+            write_record(record(), &s);
+            resume(&s, frame, elr.wrapping_add(4), spsr)
+        }
+    }
+    if pending != 0 || barrier {
+        let force_flush = pending & cache::FLUSH != 0 || cache::gen_wrapped() != 0;
+        let barrier_e = if cache::is_away() {
+            None
+        } else {
+            cache::store_barrier(s.vcpus as usize).pending(cache::control().barrier_epoch)
+        };
+        finish_invalidations(&mut s, pending, barrier_e, force_flush);
     }
     unsafe { dispatch(&mut s) }
 }

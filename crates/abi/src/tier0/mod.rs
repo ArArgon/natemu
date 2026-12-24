@@ -77,6 +77,7 @@ pub const fn lockable(i: &decode::Insn) -> bool {
             0xf6 | 0xf7 => matches!(i.group(), 2 | 3),
             0xfe | 0xff => i.group() < 2,
             0x1ba => i.group() >= 5,
+            0x1c7 => i.group() == 1,
             _ => false,
         }
 }
@@ -84,9 +85,15 @@ pub const fn lockable(i: &decode::Insn) -> bool {
 /// Fallback-histogram index for an instruction's bytes: first byte after legacy/REX prefixes,
 /// or `256 + b` after a `0F` escape (range `0..512`).
 pub fn stop_index(bytes: &[u8]) -> usize {
+    stop_index_mode(bytes, false)
+}
+
+/// [`stop_index`] in 32-bit (`bits32 = true`, where `0x40..=0x4f` are opcodes) or 64-bit mode.
+pub fn stop_index_mode(bytes: &[u8], bits32: bool) -> usize {
     let mut i = 0;
     while i < bytes.len()
-        && matches!(bytes[i], 0x26 | 0x2e | 0x36 | 0x3e | 0x64..=0x67 | 0xf0 | 0xf2 | 0xf3 | 0x40..=0x4f)
+        && (matches!(bytes[i], 0x26 | 0x2e | 0x36 | 0x3e | 0x64..=0x67 | 0xf0 | 0xf2 | 0xf3)
+            || (!bits32 && matches!(bytes[i], 0x40..=0x4f)))
     {
         i += 1;
     }
@@ -174,6 +181,15 @@ pub struct EmitStop {
     pub reason: StopReason,
 }
 
+/// Bitmask bits for [`EmitConfig::seg_null`] matching `Cpu::code_context` bits 5..8 (`NULL_SREGS`: FS, GS, DS, ES).
+pub const SEG_NULL_FS: u8 = 1 << 0;
+pub const SEG_NULL_GS: u8 = 1 << 1;
+pub const SEG_NULL_DS: u8 = 1 << 2;
+pub const SEG_NULL_ES: u8 = 1 << 3;
+/// Bitmask bits for [`EmitConfig::seg_limited`] matching `Cpu::code_context` bits 34..35 (`LIMITED_SREGS`: FS, GS).
+pub const SEG_LIM_FS: u8 = 1 << 0;
+pub const SEG_LIM_GS: u8 = 1 << 1;
+
 /// Block-cutting parameters for Tier-0 emission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EmitConfig {
@@ -181,12 +197,20 @@ pub struct EmitConfig {
     pub max_guest_bytes: usize,
     pub max_link_points: usize,
     pub sse_enabled: bool,
-    /// Allow speculative 8-byte `RSP` alignment checks (`kind::STACK`, `brk #10`) to elide
+    /// Allow speculative stack-slot alignment checks (`kind::STACK`, `brk #10`) to elide
     /// redundant split checks across aligned stack/frame stores in the block.
     /// Set to `false` once a vCPU hits `STACK_TRAP_LIMIT` stack alignment traps.
     pub push_run_ok: bool,
     /// Emit position-independent (`fexc`-PIC-ABI-identical) code directly (`STORE_BASE` at `+0`, `pic::form` / `pic::form_wide` RIP moves).
     pub pic: bool,
+    /// Compile 32-bit compatibility-mode code (`CodeMode::Compat32`).
+    pub bits32: bool,
+    /// 32-bit null-selector mask (`SEG_NULL_FS | SEG_NULL_GS | SEG_NULL_DS | SEG_NULL_ES`).
+    pub seg_null: u8,
+    /// 32-bit limited-segment mask (`SEG_LIM_FS | SEG_LIM_GS`).
+    pub seg_limited: u8,
+    /// Allow emitting inline `kind::STRING_OP` (`brk #18`) resident helpers for `REP`/string instructions.
+    pub string_helper_ok: bool,
 }
 
 impl Default for EmitConfig {
@@ -198,6 +222,10 @@ impl Default for EmitConfig {
             sse_enabled: true,
             push_run_ok: true,
             pic: false,
+            bits32: false,
+            seg_null: 0,
+            seg_limited: 0,
+            string_helper_ok: true,
         }
     }
 }
@@ -223,10 +251,10 @@ pub struct EmittedBlock {
     pub pic: bool,
 }
 
-/// Whether `i` is a conditional branch (`Jcc rel8 / rel32`).
+/// Whether `i` is a conditional branch (`Jcc rel8 / rel32`, `LOOPcc`, `JECXZ`/`JRCXZ`).
 #[inline(always)]
 pub const fn is_cond_branch(i: &decode::Insn) -> bool {
-    matches!(i.op, 0x70..=0x7f | 0x180..=0x18f)
+    matches!(i.op, 0x70..=0x7f | 0xe0..=0xe3 | 0x180..=0x18f)
 }
 
 /// Whether `i` terminates sequential fall-through execution (`RET`, `JMP`, `CALL`, indirect `CALL`/`JMP`).
@@ -244,8 +272,13 @@ pub const fn is_sse(i: &decode::Insn) -> bool {
     )
 }
 
-/// Whether `i` belongs to Tier-0's implemented integer, Option 2B-lite atomic, and leaf SSE subset.
+/// Whether `i` belongs to Tier-0's implemented integer, atomic, string helper, and leaf SSE subset.
 pub const fn is_supported(i: &decode::Insn) -> bool {
+    is_supported_mode(i, false, true)
+}
+
+/// [`is_supported`] parameterized by 32/64-bit mode and string-helper availability.
+pub const fn is_supported_mode(i: &decode::Insn, bits32: bool, string_helper_ok: bool) -> bool {
     if i.lock {
         if !lockable(i) {
             return false;
@@ -260,16 +293,24 @@ pub const fn is_supported(i: &decode::Insn) -> bool {
     }
     match i.op {
         0x00..=0x3f => (i.op & 7) < 6,
-        0x50..=0x5f | 0x63 | 0x68..=0x6b | 0x70..=0x7f => true,
+        0x40..=0x4f => bits32,
+        0x50..=0x5f | 0x68..=0x6b | 0x70..=0x7f => true,
+        0x63 => !bits32,
         0x80 | 0x81 | 0x83..=0x8b => true,
         0x8d => i.mem(),
         0x8f => i.group() == 0,
-        0x90..=0x99 => true,
+        0x90..=0x99 | 0x9c | 0x9e | 0x9f => true,
         0xa0..=0xa3 | 0xa8..=0xa9 | 0xb0..=0xbf => true,
-        0xc0 | 0xc1 | 0xd0..=0xd3 => !matches!(i.group(), 2 | 3),
-        0xc2 | 0xc3 | 0xc9 | 0xe8 | 0xe9 | 0xeb | 0xf5 | 0xf8 | 0xf9 | 0xfc | 0xfd => true,
+        0xa4..=0xa7 | 0xaa..=0xaf => string_helper_ok,
+        0xc0 | 0xc1 => {
+            !(matches!(i.group(), 2 | 3)
+                && i.mem()
+                && ((i.imm as u8) & if i.op == 0xc1 && i.w() { 0x3f } else { 0x1f }) == 0)
+        }
+        0xd0..=0xd3 => true,
+        0xc2 | 0xc3 | 0xc9 | 0xd7 | 0xe0..=0xe3 | 0xe8 | 0xe9 | 0xeb | 0xf5 | 0xf8 | 0xf9 | 0xfc | 0xfd => true,
         0xc6 | 0xc7 => i.group() == 0,
-        0xf6 | 0xf7 => matches!(i.group(), 0 | 2 | 3 | 4 | 5),
+        0xf6 | 0xf7 => i.group() != 1,
         0xfe => i.group() < 2,
         0xff => match i.group() {
             0 | 1 | 6 => true,
@@ -280,17 +321,28 @@ pub const fn is_supported(i: &decode::Insn) -> bool {
         0x110 | 0x111 | 0x128 | 0x129 | 0x157 | 0x16e | 0x16f | 0x17e | 0x17f | 0x1d6 | 0x1ef => true,
         0x118..=0x11f | 0x140..=0x14f | 0x180..=0x19f => true,
         0x1a3 | 0x1ab | 0x1b3 | 0x1bb => true,
-        0x1af..=0x1b1 | 0x1b6 | 0x1b7 | 0x1bc..=0x1c1 => true,
+        0x1a4 | 0x1ac => i.osz() != 2 || ((i.imm as u8) & 0x1f) <= 16,
+        0x1a5 | 0x1ad => i.osz() != 2,
+        0x1ae => !i.mem() && i.group() >= 5,
+        0x1af..=0x1b1 | 0x1b6 | 0x1b7 | 0x1b8 | 0x1bc..=0x1c1 => true,
         0x1ba => i.group() >= 4,
+        0x1c3 => i.mem(),
+        0x1c7 => i.mem() && i.group() == 1,
         0x1c8..=0x1cf => !i.opsize || i.w(),
         _ => false,
     }
 }
 
-/// Whether `i` is supported under `sse_enabled` (cuts SSE cleanly to FEX for `#UD`/`#NM` when false).
+/// Whether `i` is supported under `cfg` (cuts SSE cleanly to FEX for `#UD`/`#NM` when disabled).
 #[inline(always)]
 pub const fn is_supported_for(i: &decode::Insn, sse_enabled: bool) -> bool {
     (!is_sse(i) || sse_enabled) && is_supported(i)
+}
+
+/// [`is_supported_for`] with full [`EmitConfig`] mode flags.
+#[inline(always)]
+pub const fn is_supported_cfg(i: &decode::Insn, cfg: &EmitConfig) -> bool {
+    (!is_sse(i) || cfg.sse_enabled) && is_supported_mode(i, cfg.bits32, cfg.string_helper_ok)
 }
 
 /// Whether `fexc` translates the instruction at the start of `bytes`, which Tier-0 does not, into the same block as the
@@ -298,15 +350,14 @@ pub const fn is_supported_for(i: &decode::Insn, sse_enabled: bool) -> bool {
 /// FP/SIMD under `CR0.EM`/`CR0.TS`, ...) and for `REP` strings and `LOCK NEG`, which can restart at their own RIP. Only a
 /// choice of compiler: whatever the answer, the block then runs as it does with Tier-0 off. The forms are
 /// `tools/fexc/shim/fexc_slice1.inc`'s.
-fn fexc_joins(bytes: &[u8], sse_enabled: bool) -> bool {
-    let (mut opsize, mut rep, mut lock) = (false, false, false);
+fn fexc_joins(bytes: &[u8], sse_enabled: bool, bits32: bool) -> bool {
+    let mut lock = false;
     let mut i = 0;
     while let Some(&p) = bytes.get(i) {
         match p {
-            0x66 => opsize = true,
-            0xf2 | 0xf3 => rep = true,
             0xf0 => lock = true,
-            0x26 | 0x2e | 0x36 | 0x3e | 0x40..=0x4f | 0x64 | 0x65 | 0x67 => {}
+            0x26 | 0x2e | 0x36 | 0x3e | 0x64..=0x67 | 0xf2 | 0xf3 => {}
+            0x40..=0x4f if !bits32 => {}
             _ => break,
         }
         i += 1;
@@ -315,31 +366,21 @@ fn fexc_joins(bytes: &[u8], sse_enabled: bool) -> bool {
     let is_reg = |modrm: u8| modrm >> 6 == 3;
     let group = |modrm: u8| modrm >> 3 & 7;
     if lock {
-        // ADC, SBB and CMPXCHG8B/16B with a memory destination.
+        // ADC, SBB with a memory destination.
         return match at(0) {
-            0x0f => at(1) == 0xc7 && !opsize && !is_reg(at(2)) && group(at(2)) == 1,
             0x10 | 0x11 | 0x18 | 0x19 => !is_reg(at(1)),
             0x80 | 0x81 | 0x83 => !is_reg(at(1)) && matches!(group(at(1)), 2 | 3),
             _ => false,
         };
     }
     match at(0) {
-        // VEX (AVX, FMA, BMI) and x87.
-        0xc4 | 0xc5 | 0xd8..=0xdf => sse_enabled,
-        // DIV, IDIV; RCL, RCR of a register; PUSHF, SAHF, LAHF, XLAT; LOOPcc, JRCXZ; a string instruction without REP.
-        0xf6 | 0xf7 => group(at(1)) >= 6,
-        0xc0 | 0xc1 | 0xd0..=0xd3 => is_reg(at(1)),
-        0x9c | 0x9e | 0x9f | 0xa4..=0xa7 | 0xaa..=0xaf | 0xd7 | 0xe0..=0xe3 => !rep,
+        // VEX (AVX, FMA, BMI; in 32-bit mode only when next byte has bits [7:6] == 11) and x87.
+        0xc4 | 0xc5 => (!bits32 || (at(1) >> 6 == 3)) && sse_enabled,
+        0xd8..=0xdf => sse_enabled,
         0x0f => match at(1) {
             // MMX and SSE to SSE4.2, AES, SHA, and the general-register forms of the three-byte maps.
             0x12..=0x17 | 0x2a..=0x2f | 0x38 | 0x3a | 0x50..=0x77 | 0x7c..=0x7f => sse_enabled,
             0xc2 | 0xc4..=0xc6 | 0xd0..=0xf6 | 0xf8..=0xfe => sse_enabled,
-            // SHLD, SHRD; POPCNT; MOVNTI; CMPXCHG8B/16B; LFENCE, MFENCE, SFENCE.
-            0xa4 | 0xa5 | 0xac | 0xad => !opsize && !rep,
-            0xb8 => rep,
-            0xc3 => !opsize && !rep,
-            0xc7 => !opsize && !rep && !is_reg(at(2)) && group(at(2)) == 1,
-            0xae => !opsize && !rep && is_reg(at(2)) && group(at(2)) >= 5,
             _ => false,
         },
         _ => false,
@@ -367,7 +408,7 @@ pub fn decode_block_into(
     cfg: &EmitConfig,
     insns_out: &mut [MaybeUninit<DecodedInsn>],
 ) -> Result<BlockHeader, EmitStop> {
-    if !decode::canonical(rip) {
+    if (!cfg.bits32 && !decode::canonical(rip)) || (cfg.bits32 && rip >> 32 != 0) {
         return Err(EmitStop {
             stop_index: 0,
             is_system: false,
@@ -387,14 +428,14 @@ pub fn decode_block_into(
     let limit = bytes.len().min(page_rem).min(cfg.max_guest_bytes);
     if max_insns == 0 {
         return Err(EmitStop {
-            stop_index: stop_index(bytes) as u16,
+            stop_index: stop_index_mode(bytes, cfg.bits32) as u16,
             is_system: false,
             reason: StopReason::Unsupported,
         });
     }
     if limit == 0 {
         return Err(EmitStop {
-            stop_index: stop_index(bytes) as u16,
+            stop_index: stop_index_mode(bytes, cfg.bits32) as u16,
             is_system: false,
             reason: StopReason::Truncated,
         });
@@ -410,24 +451,24 @@ pub fn decode_block_into(
     while count < max_insns && off < limit {
         let rem = &bytes[off..limit];
         let cur_rip = rip.wrapping_add(off as u64);
-        match decode::decode_in_page_into(rem, cur_rip, &mut insn) {
+        match decode::decode_in_page_into_mode(rem, cur_rip, cfg.bits32, &mut insn) {
             Ok(()) => {
-                if !is_supported_for(&insn, cfg.sse_enabled) {
+                if !is_supported_cfg(&insn, cfg) {
                     if count == 0 {
                         return Err(EmitStop {
-                            stop_index: stop_index(rem) as u16,
+                            stop_index: stop_index_mode(rem, cfg.bits32) as u16,
                             is_system: false,
                             reason: StopReason::Unsupported,
                         });
                     }
                     reason = end_reason::UNSUPPORTED_FORM;
-                    next_stop = Some(stop_index(rem) as u16);
+                    next_stop = Some(stop_index_mode(rem, cfg.bits32) as u16);
                     break;
                 }
                 if is_cond_branch(&insn) && cond_exits + 1 >= max_links {
                     if count == 0 {
                         return Err(EmitStop {
-                            stop_index: stop_index(rem) as u16,
+                            stop_index: stop_index_mode(rem, cfg.bits32) as u16,
                             is_system: false,
                             reason: StopReason::Unsupported,
                         });
@@ -450,7 +491,7 @@ pub fn decode_block_into(
                 }
             }
             Err(DecodeOutcome::System) => {
-                let si = stop_index(rem) as u16;
+                let si = stop_index_mode(rem, cfg.bits32) as u16;
                 if count == 0 {
                     return Err(EmitStop {
                         stop_index: si,
@@ -463,7 +504,7 @@ pub fn decode_block_into(
                 break;
             }
             Err(DecodeOutcome::Stop) => {
-                let si = stop_index(rem) as u16;
+                let si = stop_index_mode(rem, cfg.bits32) as u16;
                 if count == 0 {
                     return Err(EmitStop {
                         stop_index: si,
@@ -487,7 +528,7 @@ pub fn decode_block_into(
                         StopReason::Fault(f)
                     };
                     return Err(EmitStop {
-                        stop_index: stop_index(rem) as u16,
+                        stop_index: stop_index_mode(rem, cfg.bits32) as u16,
                         is_system: false,
                         reason: sr,
                     });
@@ -503,9 +544,12 @@ pub fn decode_block_into(
     }
 
     // (After a conditional exit the unsupported instruction may never run, so that block is still cut before it.)
-    if reason == end_reason::UNSUPPORTED_FORM && cond_exits == 0 && fexc_joins(&bytes[off..limit], cfg.sse_enabled) {
+    if reason == end_reason::UNSUPPORTED_FORM
+        && cond_exits == 0
+        && fexc_joins(&bytes[off..limit], cfg.sse_enabled, cfg.bits32)
+    {
         return Err(EmitStop {
-            stop_index: stop_index(&bytes[off..limit]) as u16,
+            stop_index: stop_index_mode(&bytes[off..limit], cfg.bits32) as u16,
             is_system: false,
             reason: StopReason::Handoff,
         });

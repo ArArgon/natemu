@@ -1123,11 +1123,18 @@ unsafe fn try_tier0_step(s: &mut State, walks: &mut WalkCache) -> Option<&'stati
     }
     let rip = s.cpu.rip;
     let context = s.cpu.code_context();
+    let bits32 = cache::bits32(context);
+    let mode_ok = match s.cpu.code_mode() {
+        Some(CodeMode::Bits64) => !bits32,
+        Some(CodeMode::Compat32) => {
+            bits32 && s.cpu.cpl == 3 && rip >> 32 == 0 && s.cpu.compat_refused().is_none()
+        }
+        _ => false,
+    };
     if rip == s.stop_at
         || s.plain_step != 0
         || s.mid_string != 0
-        || cache::bits32(context)
-        || s.cpu.code_mode() != Some(CodeMode::Bits64)
+        || !mode_ok
         || s.cpu.alignment_check()
         || s.cpu.cr0 & (1 << 30) != 0
         || s.cpu.dr[5] & DR7_ENABLES != 0
@@ -1167,6 +1174,9 @@ unsafe fn try_tier0_step(s: &mut State, walks: &mut WalkCache) -> Option<&'stati
         sse_enabled: s.cpu.cr0 & (CR0_EM | CR0_TS) == 0 && s.cpu.cr4 & CR4_OSFXSR != 0,
         push_run_ok: false,
         pic: false,
+        bits32,
+        seg_null: if bits32 { ((context >> 5) & 0xf) as u8 } else { 0 },
+        seg_limited: if bits32 { ((context >> 34) & 0x3) as u8 } else { 0 },
         max_insns: 1,
         ..natemu_abi::tier0::EmitConfig::default()
     };
@@ -3551,7 +3561,7 @@ fn shared_fast(
         *unknown = true;
         return None;
     }
-    let region_mode = if cache::multiblock_enabled() && !cache::bits32(context) {
+    let region_mode = if cache::multiblock_enabled() {
         cache::page_region_mode_live(page)
     } else {
         cache::HotPageRegionMode::None
@@ -4118,7 +4128,7 @@ unsafe fn reused(
     if cache::entered_moved(rip, s.fetch[0], None, s.fetch[0] != u64::MAX && global, true) {
         cache::control().remapped += 1;
     }
-    let region_mode = if !cache::bits32(context) && s.fetch[0] != u64::MAX {
+    let region_mode = if s.fetch[0] != u64::MAX {
         cache::page_region_mode(s.fetch[0], cache::control().fetch_gen[0])
     } else {
         cache::HotPageRegionMode::None
@@ -4356,11 +4366,18 @@ unsafe fn try_tier0(
     }
     let rip = s.cpu.rip;
     let gpa0 = s.fetch[0];
-    // Admit all 64-bit privilege levels (CPL-0 and CPL-3).
+    let bits32 = cache::bits32(context);
+    let mode_ok = match s.cpu.code_mode() {
+        Some(CodeMode::Bits64) => !bits32,
+        Some(CodeMode::Compat32) => {
+            bits32 && s.cpu.cpl == 3 && rip >> 32 == 0 && s.cpu.compat_refused().is_none()
+        }
+        _ => false,
+    };
+    // Admit all 64-bit privilege levels (CPL-0 and CPL-3) and 32-bit user compatibility mode (CPL-3).
     // `find_from` skips `REUSE_CHECK` byte-comparison against FEX for `TIER0` blocks.
     if gpa0 == u64::MAX
-        || cache::bits32(context)
-        || s.cpu.code_mode() != Some(CodeMode::Bits64)
+        || !mode_ok
         || cache::control().pages != natemu_abi::execution::cache::PAGES_ON
         || cache::control().reuse == cache::REUSE_OFF
         || s.debug != 0
@@ -4423,6 +4440,9 @@ unsafe fn try_tier0(
         sse_enabled: s.cpu.cr0 & (CR0_EM | CR0_TS) == 0 && s.cpu.cr4 & CR4_OSFXSR != 0,
         push_run_ok: s.cpu.stack_traps < natemu_abi::execution::STACK_TRAP_LIMIT,
         pic: can_pic,
+        bits32,
+        seg_null: if bits32 { ((context >> 5) & 0xf) as u8 } else { 0 },
+        seg_limited: if bits32 { ((context >> 34) & 0x3) as u8 } else { 0 },
         ..natemu_abi::tier0::EmitConfig::default()
     };
 
@@ -8782,6 +8802,7 @@ unsafe fn aborted_slow(f: &NativeFrame, esr: u64, far: u64, elr: u64, spsr: u64)
                     object::kind::LDMXCSR => brk(15),
                     object::kind::CR8 => brk(16),
                     object::kind::MASKMOV => brk(17),
+                    object::kind::STRING_OP => brk(18),
                     // S4: a watchpoint (EC 0x34, from EL0) at an access site: FAR names a watched byte, not necessarily the access's.
                     _ if esr >> 26 == 0x34 => !matches!(site.kind, object::kind::OTHER),
                     _ => {
@@ -8924,6 +8945,8 @@ unsafe fn aborted_slow(f: &NativeFrame, esr: u64, far: u64, elr: u64, spsr: u64)
             object::kind::GUARD => guest_fault(s, f, b, &site, noncanonical(&site)),
             // #DE: no error code.
             object::kind::DIVIDE => guest_fault(s, f, b, &site, [0, 0, 0]),
+            // Inline EL1 Tier-0 string helper (`brk #18`).
+            object::kind::STRING_OP => strings::tier0_string_op(s, f, b, &site, elr, spsr),
             // A legacy SSE operand that is not 16-byte aligned (I5a): #GP(0) before any walk.
             object::kind::ALIGN => guest_fault(s, f, b, &site, [13, 0, 0]),
             object::kind::SIMD | object::kind::X87 | object::kind::PENDING => {

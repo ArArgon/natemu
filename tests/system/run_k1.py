@@ -644,6 +644,9 @@ def run(a, prog, extra, build='natemu', tag='', check=True, page_mode=None, sets
         sets['debug.pool.enabled'] = True
         sets['debug.translation.tier0'] = False
         sets['debug.translation.promotion'] = False
+    if prog['name'][3:].split('@')[0] == 'pic-repexit':
+        # White-box test of fexc's REP self-exit link vs next-block link; Tier-0 inlines REP inside the block.
+        sets['debug.translation.tier0'] = False
     mode = PIC_ENV.get(prog['name'][3:].split('@')[0])
     if mode:
         sets['debug.translation.pic'] = mode

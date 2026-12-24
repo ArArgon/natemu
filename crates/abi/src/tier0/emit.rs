@@ -5,13 +5,21 @@ use core::mem::MaybeUninit;
 use super::a64::{AtomicOp, CodeBuf, Cond, Extend, Shift, XZR};
 use super::decode::{Insn, NONE, RIP, Seg, canonical};
 use super::liveness::{F_CF, F_NZCV, F_OF, F_PF, F_SF, F_ZF, FlagInfo};
-use super::{BlockHeader, BlockPlan, DecodedInsn, EmitConfig, EmitStop, EmittedBlock, MAX_LINK_POINTS, StopReason};
+use super::{
+    BlockHeader, BlockPlan, DecodedInsn, EmitConfig, EmitStop, EmittedBlock, MAX_LINK_POINTS,
+    SEG_LIM_FS, SEG_LIM_GS, SEG_NULL_DS, SEG_NULL_ES, SEG_NULL_FS, SEG_NULL_GS, StopReason,
+};
 use crate::code_object::{
     CLASS_FPR, CLASS_GPR, EFFECTS_NONE, EXT_NONE, INTENT_READ, INTENT_WRITE, NONE32, NO_REG,
-    ORD_PLAIN, RMW_LOAD, RMW_NONE, RMW_STORE, SEG_DS, SEG_SS, Site, WB_NONE, WB_POST, WB_PRE,
+    ORD_PLAIN, RMW_LOAD, RMW_NONE, RMW_STORE, SEG_DS, SEG_FS, SEG_GS, SEG_SS, STRING_REP,
+    STRING_REPNE, STRING_REP_NONE, Site, StringCompletion, StringOp, WB_NONE, WB_POST, WB_PRE,
     kind,
 };
-use crate::execution::{LinkPoint, RELOC_MOVE, SRA, XMM_VREG, cache::MAX_RELOCS, frame, logical_immediate, svc};
+use crate::execution::{
+    LinkPoint, RELOC_MOVE, SRA, SREG_CS, SREG_DS, SREG_ES, SREG_FS, SREG_GS, SREG_SS, XMM_VREG,
+    cache::{MAX_RELOCS, SEGMENT_SLOTS},
+    frame, logical_immediate, svc,
+};
 
 const SCR_ADDR: u8 = 20;
 const SCR_T1: u8 = 21;
@@ -114,6 +122,15 @@ enum ColdStub {
         branch_off: u32,
         site: Site,
     },
+    Divide {
+        branch_off: u32,
+        branch_off2: Option<u32>,
+        site: Site,
+    },
+    Segment {
+        branch_off: u32,
+        site: Site,
+    },
     Align {
         branch_off: u32,
         site: Site,
@@ -139,6 +156,7 @@ enum ColdStub {
         branch_off: u32,
         after_hot_off: u32,
         len: u8,
+        size: u8,
         cf_inv: u8,
         regs: [u8; 6],
         guest_offs: [u32; 6],
@@ -153,7 +171,7 @@ enum EaMode {
     DirectIndex { base: u8, index: u8, shift: u8 },
 }
 
-const MAX_COLD_STUBS: usize = 40;
+const MAX_COLD_STUBS: usize = 48;
 
 pub fn emit_block(
     plan: &BlockPlan,
@@ -209,6 +227,9 @@ pub fn emit_block_parts(
         relocatable: !cfg.pic,
         pic: cfg.pic,
         pic_reach: false,
+        bits32: cfg.bits32,
+        seg_null: if cfg.bits32 { cfg.seg_null } else { 0 },
+        seg_limited: if cfg.bits32 { cfg.seg_limited } else { 0 },
         sse_enabled: cfg.sse_enabled,
         push_run_ok: cfg.push_run_ok,
         aligned_mask: 0,
@@ -244,9 +265,12 @@ struct Emitter<'a> {
     relocatable: bool,
     pic: bool,
     pic_reach: bool,
+    bits32: bool,
+    seg_null: u8,
+    seg_limited: u8,
     sse_enabled: bool,
     push_run_ok: bool,
-    /// Bitmask of x86 GPRs (`0..16`) currently proven 8-byte aligned along the straight-line body.
+    /// Bitmask of x86 GPRs (`0..16`) currently proven stack-slot aligned (8-byte in 64-bit, 4-byte in 32-bit).
     aligned_mask: u16,
     cf_inv: bool,
     exits: [MaybeUninit<ExitStub>; MAX_LINK_POINTS],
@@ -257,6 +281,81 @@ struct Emitter<'a> {
 }
 
 impl<'a> Emitter<'a> {
+    #[inline(always)]
+    const fn ptr_size(&self) -> u8 {
+        if self.bits32 { 4 } else { 8 }
+    }
+
+    #[inline(always)]
+    const fn ptr_wide(&self) -> bool {
+        !self.bits32
+    }
+
+    #[inline(always)]
+    const fn slot_mask(&self) -> u64 {
+        if self.bits32 { 3 } else { 7 }
+    }
+
+    #[inline(always)]
+    const fn wrap_rip(&self, addr: u64) -> u64 {
+        if self.bits32 { addr & 0xffff_ffff } else { addr }
+    }
+
+    #[inline(always)]
+    const fn valid_branch_target(&self, addr: u64) -> bool {
+        self.bits32 || canonical(addr)
+    }
+
+    #[inline(always)]
+    const fn is_null_seg_default_ds(&self, seg: Seg) -> bool {
+        if !self.bits32 || self.seg_null == 0 {
+            return false;
+        }
+        match seg {
+            Seg::Fs => self.seg_null & SEG_NULL_FS != 0,
+            Seg::Gs => self.seg_null & SEG_NULL_GS != 0,
+            Seg::Es => self.seg_null & SEG_NULL_ES != 0,
+            Seg::Ds | Seg::None => self.seg_null & SEG_NULL_DS != 0,
+            Seg::Cs | Seg::Ss => false,
+        }
+    }
+
+    #[inline(always)]
+    const fn is_null_mem_seg(&self, i: &Insn) -> bool {
+        if !self.bits32 || self.seg_null == 0 {
+            return false;
+        }
+        match i.seg {
+            Seg::Fs => self.seg_null & SEG_NULL_FS != 0,
+            Seg::Gs => self.seg_null & SEG_NULL_GS != 0,
+            Seg::Es => self.seg_null & SEG_NULL_ES != 0,
+            Seg::Ds => self.seg_null & SEG_NULL_DS != 0,
+            Seg::None => !matches!(i.base, 4 | 5) && (self.seg_null & SEG_NULL_DS != 0),
+            Seg::Cs | Seg::Ss => false,
+        }
+    }
+
+    #[inline(always)]
+    const fn is_limited_seg(&self, seg: Seg) -> bool {
+        if !self.bits32 || self.seg_limited == 0 {
+            return false;
+        }
+        match seg {
+            Seg::Fs => self.seg_limited & SEG_LIM_FS != 0,
+            Seg::Gs => self.seg_limited & SEG_LIM_GS != 0,
+            _ => false,
+        }
+    }
+
+    fn emit_null_seg_gp(&mut self, guest_off: u32, insn_nat_off: u32, insn_cf_inv: bool) -> Result<bool, ()> {
+        let br = self.code.b(0)?;
+        self.push_cold(ColdStub::Guard {
+            branch_off: br,
+            site: self.guard_site(guest_off, insn_nat_off, insn_cf_inv, NO_REG),
+        })?;
+        Ok(true)
+    }
+
     fn push_site(&mut self, site: Site) -> Result<(), ()> {
         if self.sites_len >= self.sites.len() {
             return Err(());
@@ -298,11 +397,28 @@ impl<'a> Emitter<'a> {
     }
 
     fn load_rip_reloc(&mut self, rd: u8, val: u64) -> Result<u32, ()> {
+        let val = self.wrap_rip(val);
         if self.pic {
             let base = self.rip & !0xfff;
+            let reg = u32::from(rd & 31);
+            if self.bits32 {
+                let k = (val.wrapping_sub(base) as i32) as i64;
+                if reg == 28 || k.unsigned_abs() >= crate::pic::REACH {
+                    self.pic_reach = true;
+                    return Err(());
+                }
+                let Some(words) = crate::pic::form(3, reg, k, true) else {
+                    self.pic_reach = true;
+                    return Err(());
+                };
+                let at_off = self.code.offset();
+                for &w in &words[..3] {
+                    self.code.emit(w)?;
+                }
+                return Ok(at_off);
+            }
             let k = val.wrapping_sub(base) as i64;
             let abs = k.unsigned_abs();
-            let reg = u32::from(rd & 31);
             let (n, words) = if abs < crate::pic::REACH {
                 if reg == 28 {
                     self.pic_reach = true;
@@ -330,8 +446,11 @@ impl<'a> Emitter<'a> {
             }
             return Ok(at_off);
         }
-        let at_off = self.code.load_rip_u64(rd, val)?;
-        let n_words = if val >> 48 != 0 { 4 } else { 3 };
+        let (at_off, n_words) = if self.bits32 {
+            (self.code.load_rip_u32(rd, val)?, 3u32)
+        } else {
+            (self.code.load_rip_u64(rd, val)?, if val >> 48 != 0 { 4 } else { 3 })
+        };
         if self.relocatable {
             let cap = self.relocs.len().min(MAX_RELOCS as usize);
             if (at_off & 3) == 0
@@ -353,6 +472,7 @@ impl<'a> Emitter<'a> {
         if self.links_len >= self.links.len() {
             return Err(());
         }
+        let target = self.wrap_rip(target);
         let lp_off = self.load_rip_reloc(0, target)?;
         let word = self.code.word_at(lp_off)?;
         self.code.svc(svc::LINK)?;
@@ -409,29 +529,36 @@ impl<'a> Emitter<'a> {
                 idx += len;
                 continue;
             }
-            if idx + 1 < insn_cap && super::is_cond_branch(&insns[idx + 1].insn)
+            if idx + 1 < insn_cap && matches!(insns[idx + 1].insn.op, 0x70..=0x7f | 0x180..=0x18f)
                 && !live[idx + 1].need_pf_or_af()
+                && !(dec.insn.mem() && self.is_null_mem_seg(&dec.insn))
                 && self.try_emit_flag_exit(dec, &insns[idx + 1], live[idx + 1])?
             {
                 idx += 2;
                 continue;
             }
             let fl = live[idx];
-            let next_rip = self
-                .rip
-                .wrapping_add(u64::from(dec.guest_offset))
-                .wrapping_add(u64::from(dec.insn.len));
+            let next_rip = self.wrap_rip(
+                self.rip
+                    .wrapping_add(u64::from(dec.guest_offset))
+                    .wrapping_add(u64::from(dec.insn.len)),
+            );
             ended_by_insn = self.emit_insn(&dec.insn, u32::from(dec.guest_offset), next_rip, fl)?;
-            if !ended_by_insn {
-                self.update_aligned_after_insn(&dec.insn);
+            if ended_by_insn {
+                break;
             }
+            self.update_aligned_after_insn(&dec.insn);
             idx += 1;
         }
 
         let hot_body_end = if !ended_by_insn {
             self.ensure_cf_inverted(true)?;
             let lp_off = self.code.offset();
-            let fall_target = self.rip.wrapping_add(u64::from(header.guest_bytes));
+            let raw_fall = self.rip.wrapping_add(u64::from(header.guest_bytes));
+            if self.bits32 && raw_fall >= (1u64 << 32) && !self.pic {
+                self.mark_non_relocatable();
+            }
+            let fall_target = self.wrap_rip(raw_fall);
             self.emit_link_point(fall_target)?;
             lp_off
         } else if self.dispatch_exit != 0 {
@@ -481,6 +608,21 @@ impl<'a> Emitter<'a> {
             match stub {
                 ColdStub::Guard { branch_off, mut site } => {
                     let off = self.code.brk(1)?;
+                    self.code.patch_branch(branch_off, off)?;
+                    site.native_offset = off;
+                    self.push_site(site)?;
+                }
+                ColdStub::Divide { branch_off, branch_off2, mut site } => {
+                    let off = self.code.brk(3)?;
+                    self.code.patch_branch(branch_off, off)?;
+                    if let Some(br2) = branch_off2 {
+                        self.code.patch_branch(br2, off)?;
+                    }
+                    site.native_offset = off;
+                    self.push_site(site)?;
+                }
+                ColdStub::Segment { branch_off, mut site } => {
+                    let off = self.code.brk(14)?;
                     self.code.patch_branch(branch_off, off)?;
                     site.native_offset = off;
                     self.push_site(site)?;
@@ -539,6 +681,7 @@ impl<'a> Emitter<'a> {
                     branch_off,
                     after_hot_off,
                     len,
+                    size,
                     cf_inv,
                     regs,
                     guest_offs,
@@ -547,19 +690,21 @@ impl<'a> Emitter<'a> {
                     self.code.patch_branch(branch_off, cold_entry)?;
                     let mut split_info = [(0u32, 0u32); 6];
                     let rsp = gpr(4);
+                    let delta = -i16::from(size);
+                    let mask = 0x1000u64 - u64::from(size);
                     for j in 0..usize::from(len) {
-                        self.code.and_imm(false, 0, rsp, 0xff8)?;
+                        self.code.and_imm(false, 0, rsp, mask)?;
                         let split_br = self.code.cbz(false, 0, 0)?;
                         let rt = gpr(regs[j]);
-                        let str_off = self.code.str_pre(8, rt, rsp, -8)?;
+                        let str_off = self.code.str_pre(size, rt, rsp, delta)?;
                         self.push_site(Site {
                             native_offset: str_off,
                             guest_offset: guest_offs[j],
                             guest_offset2: NONE32,
                             insn_native_offset: str_off,
-                            imm: -8,
+                            imm: i32::from(delta),
                             kind: kind::PUSH,
-                            width: 8,
+                            width: size,
                             intent: INTENT_WRITE,
                             rmw: RMW_NONE,
                             segment: SEG_SS,
@@ -568,7 +713,7 @@ impl<'a> Emitter<'a> {
                             extend: EXT_NONE,
                             shift: 0,
                             writeback: WB_PRE,
-                            writeback_delta: -8,
+                            writeback_delta: delta as i8,
                             data_reg: [rt, 0],
                             data_class: CLASS_GPR,
                             nzcv: 0,
@@ -591,9 +736,9 @@ impl<'a> Emitter<'a> {
                             guest_offset: guest_offs[j],
                             guest_offset2: str_off,
                             insn_native_offset: str_off,
-                            imm: -8,
+                            imm: i32::from(delta),
                             kind: kind::SPLIT,
-                            width: 8,
+                            width: size,
                             intent: INTENT_WRITE,
                             rmw: RMW_NONE,
                             segment: SEG_SS,
@@ -602,7 +747,7 @@ impl<'a> Emitter<'a> {
                             extend: EXT_NONE,
                             shift: 0,
                             writeback: WB_PRE,
-                            writeback_delta: -8,
+                            writeback_delta: delta as i8,
                             data_reg: [gpr(regs[j]), 0],
                             data_class: CLASS_GPR,
                             nzcv: 0,
@@ -675,6 +820,7 @@ impl<'a> Emitter<'a> {
 
     fn store_has_aligned_offset(&self, i: &Insn, size: u8) -> bool {
         matches!(size, 2 | 4 | 8)
+            && size <= self.ptr_size()
             && !matches!(i.seg, Seg::Fs | Seg::Gs)
             && (i.disp & u64::from(size - 1)) == 0
             && (i.index == NONE
@@ -700,15 +846,15 @@ impl<'a> Emitter<'a> {
         if self.is_aligned(4) {
             return Ok(false);
         }
-        if size == 8 && self.push_run_ok {
-            self.emit_stack_check(guest_off, insn_nat_off, insn_cf_inv, 8)?;
+        if size == self.ptr_size() && self.push_run_ok {
+            self.emit_stack_check(guest_off, insn_nat_off, insn_cf_inv, size)?;
             return Ok(false);
         }
         Ok(true)
     }
 
-    /// Emits `and x0, xRSP, #7; cbnz x0, cold_stack` (`kind::STACK`, `brk #10`) and marks `RSP`
-    /// 8-byte aligned on the fall-through path.
+    /// Emits `and x0, xRSP, #7|#3; cbnz x0, cold_stack` (`kind::STACK`, `brk #10`) and marks `RSP`/`ESP`
+    /// slot-aligned on the fall-through path.
     fn emit_stack_check(
         &mut self,
         guest_off: u32,
@@ -717,7 +863,7 @@ impl<'a> Emitter<'a> {
         size: u8,
     ) -> Result<(), ()> {
         let rsp = gpr(4);
-        self.code.and_imm(true, 0, rsp, 7)?;
+        self.code.and_imm(true, 0, rsp, self.slot_mask())?;
         let branch_off = self.code.cbnz(true, 0, 0)?;
         self.push_cold(ColdStub::Stack {
             branch_off,
@@ -779,16 +925,17 @@ impl<'a> Emitter<'a> {
         rhs_reg: Option<u8>,
         rhs_imm: Option<u64>,
     ) {
-        if size != 8 {
+        if size != self.ptr_size() {
             self.clear_x86_reg(dst, size, rex);
             return;
         }
+        let mask = self.slot_mask();
         let aligned = match (alu, rhs_reg, rhs_imm) {
-            (AluOp::Add | AluOp::Sub, _, Some(imm)) => self.is_aligned(dst) && (imm & 7) == 0,
+            (AluOp::Add | AluOp::Sub, _, Some(imm)) => self.is_aligned(dst) && (imm & mask) == 0,
             (AluOp::Add | AluOp::Sub, Some(r), _) => self.is_aligned(dst) && self.is_aligned(r),
-            (AluOp::And, _, Some(imm)) => (imm & 7) == 0 || self.is_aligned(dst),
+            (AluOp::And, _, Some(imm)) => (imm & mask) == 0 || self.is_aligned(dst),
             (AluOp::And, Some(r), _) => self.is_aligned(dst) || self.is_aligned(r),
-            (AluOp::Or | AluOp::Xor, _, Some(imm)) => self.is_aligned(dst) && (imm & 7) == 0,
+            (AluOp::Or | AluOp::Xor, _, Some(imm)) => self.is_aligned(dst) && (imm & mask) == 0,
             (AluOp::Or | AluOp::Xor, Some(r), _) => self.is_aligned(dst) && self.is_aligned(r),
             _ => false,
         };
@@ -800,11 +947,13 @@ impl<'a> Emitter<'a> {
     }
 
     /// Updates `aligned_mask` after executing non-terminating instruction `i`.
-    /// Any write not guaranteed to preserve 8-byte alignment clears the destination bit;
+    /// Any write not guaranteed to preserve slot alignment clears the destination bit;
     /// any unrecognized opcode conservatively clears the entire mask.
     fn update_aligned_after_insn(&mut self, i: &Insn) {
         let osz = i.osz();
         let bsize = if i.op & 1 == 0 { 1 } else { osz };
+        let psize = self.ptr_size();
+        let smask = self.slot_mask();
         match i.op {
             0x00..=0x3f => {
                 let alu = AluOp::from_bits(i.op as u8 >> 3);
@@ -829,6 +978,7 @@ impl<'a> Emitter<'a> {
                     }
                 }
             }
+            0x40..=0x4f => self.clear_aligned(i.opreg()),
             0x80 | 0x81 | 0x83 => {
                 let alu = AluOp::from_bits(i.group());
                 if !i.mem() && alu.writes_dst() {
@@ -837,7 +987,7 @@ impl<'a> Emitter<'a> {
                 }
             }
             0x84 | 0x85 | 0xa8 | 0xa9 => {}
-            0x50..=0x57 | 0x68 | 0x6a => {
+            0x50..=0x57 | 0x68 | 0x6a | 0x9c => {
                 if i.opsize && !i.w() {
                     self.clear_aligned(4);
                 }
@@ -856,10 +1006,12 @@ impl<'a> Emitter<'a> {
                     self.clear_aligned(4);
                 }
             }
-            0x63 | 0x69 | 0x6b | 0x1af | 0x140..=0x14f | 0x1b6 | 0x1b7 | 0x1be | 0x1bf | 0x1bc | 0x1bd => {
+            0x63 | 0x69 | 0x6b | 0x1af | 0x140..=0x14f | 0x1b6 | 0x1b7 | 0x1b8 | 0x1be | 0x1bf | 0x1bc | 0x1bd => {
                 self.clear_aligned(i.reg);
             }
-            0x70..=0x7f | 0x180..=0x18f => {}
+            0x70..=0x7f | 0x180..=0x18f | 0x9e | 0xe3 | 0x1ae | 0x1c3 => {}
+            0x9f | 0xd7 => self.clear_aligned(0),
+            0xe0..=0xe2 => self.clear_aligned(1),
             0x86 | 0x87 => {
                 self.clear_x86_reg(i.reg, bsize, i.rex);
                 if !i.mem() {
@@ -868,7 +1020,7 @@ impl<'a> Emitter<'a> {
             }
             0x88 | 0x89 => {
                 if !i.mem() {
-                    if bsize == 8 {
+                    if bsize == psize {
                         self.copy_aligned(i.rm, i.reg);
                     } else {
                         self.clear_x86_reg(i.rm, bsize, i.rex);
@@ -876,19 +1028,20 @@ impl<'a> Emitter<'a> {
                 }
             }
             0x8a | 0x8b => {
-                if !i.mem() && bsize == 8 {
+                if !i.mem() && bsize == psize {
                     self.copy_aligned(i.reg, i.rm);
                 } else {
                     self.clear_x86_reg(i.reg, bsize, i.rex);
                 }
             }
             0x8d => {
-                let aligned = osz == 8
+                let min_scale = if self.bits32 { 2 } else { 3 };
+                let aligned = osz == psize
                     && !matches!(i.seg, Seg::Fs | Seg::Gs)
                     && i.base < 16
                     && self.is_aligned(i.base)
-                    && (i.disp & 7) == 0
-                    && (i.index == NONE || i.scale == 3 || (i.index < 16 && self.is_aligned(i.index)));
+                    && (i.disp & smask) == 0
+                    && (i.index == NONE || i.scale >= min_scale || (i.index < 16 && self.is_aligned(i.index)));
                 if aligned {
                     self.set_aligned(i.reg);
                 } else {
@@ -909,6 +1062,12 @@ impl<'a> Emitter<'a> {
                     self.clear_aligned(0);
                 }
             }
+            0xa4..=0xa7 | 0xaa..=0xaf => {
+                self.clear_aligned(0);
+                self.clear_aligned(1);
+                self.clear_aligned(6);
+                self.clear_aligned(7);
+            }
             0xb0..=0xb7 => self.clear_x86_reg(i.opreg(), 1, i.rex),
             0xb8..=0xbf => self.clear_aligned(i.opreg()),
             0xc6 | 0xc7 | 0xc0 | 0xc1 | 0xd0..=0xd3 => {
@@ -917,7 +1076,7 @@ impl<'a> Emitter<'a> {
                 }
             }
             0xc9 => {
-                // LEAVE: RSP = RBP + 8; RBP = [RBP].
+                // LEAVE: RSP = RBP + ptr_size; RBP = [RBP].
                 self.copy_aligned(4, 5);
                 self.clear_aligned(5);
             }
@@ -929,7 +1088,7 @@ impl<'a> Emitter<'a> {
                         self.clear_x86_reg(i.rm, bsize, i.rex);
                     }
                 }
-                4 | 5 => {
+                4 | 5 | 6 | 7 => {
                     self.clear_aligned(0);
                     self.clear_aligned(2);
                 }
@@ -965,6 +1124,11 @@ impl<'a> Emitter<'a> {
                     self.clear_aligned(i.rm);
                 }
             }
+            0x1a4 | 0x1a5 | 0x1ac | 0x1ad => {
+                if !i.mem() {
+                    self.clear_aligned(i.rm);
+                }
+            }
             0x1b0 | 0x1b1 => {
                 self.clear_aligned(0);
                 if !i.mem() {
@@ -976,6 +1140,10 @@ impl<'a> Emitter<'a> {
                 if !i.mem() {
                     self.clear_x86_reg(i.rm, bsize, i.rex);
                 }
+            }
+            0x1c7 => {
+                self.clear_aligned(0);
+                self.clear_aligned(2);
             }
             0x1c8..=0x1cf => self.clear_aligned(i.opreg()),
             _ => self.aligned_mask = 0,
@@ -1049,9 +1217,17 @@ impl<'a> Emitter<'a> {
 
     // ---- Effective Address & Site Helpers ----
 
-    /// Segment tag for an explicit memory operand in 64-bit mode (`SEG_SS` for RSP/RBP without FS/GS, else `SEG_DS`).
-    const fn mem_segment(i: &Insn) -> u8 {
-        if matches!(i.seg, Seg::Fs | Seg::Gs) {
+    /// Segment tag for an explicit memory operand (`SEG_FS`/`SEG_GS` in 32-bit mode, else `SEG_SS` for SS/RSP/RBP or `SEG_DS`).
+    const fn mem_segment(&self, i: &Insn) -> u8 {
+        if self.bits32 {
+            match i.seg {
+                Seg::Fs => SEG_FS,
+                Seg::Gs => SEG_GS,
+                Seg::Ss => SEG_SS,
+                Seg::Cs | Seg::Ds | Seg::Es => SEG_DS,
+                Seg::None => if matches!(i.base, 4 | 5) { SEG_SS } else { SEG_DS },
+            }
+        } else if matches!(i.seg, Seg::Fs | Seg::Gs) {
             SEG_DS
         } else if matches!(i.base, 4 | 5) {
             SEG_SS
@@ -1060,15 +1236,115 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// Computes EA (`offset + seg_base`) into `SCR_ADDR` (`x20`), adding `extra_disp` (used by `POP [RSP+disp]`).
+    /// Applies FS/GS base (and 32-bit limited-segment `kind::SEGMENT` check when `self.is_limited_seg(seg)`)
+    /// to an offset register, returning the final address register (`SCR_ADDR` when FS/GS is active).
     /// Never touches `NZCV`, `PF_REG`, `AF_REG`, `SCR_T1`, or `SCR_T2`.
-    fn compute_ea(
+    #[allow(clippy::too_many_arguments)]
+    fn apply_seg_base(
+        &mut self,
+        offset_reg: Option<u8>,
+        seg: Seg,
+        width: u8,
+        write: bool,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+    ) -> Result<u8, ()> {
+        if !matches!(seg, Seg::Fs | Seg::Gs) {
+            return Ok(offset_reg.unwrap_or(SCR_ADDR));
+        }
+        if self.is_limited_seg(seg) {
+            // Ensure 32-bit offset lives in `SCR_ADDR` (`x20`, valid `3..31 && != 28` for `kind::SEGMENT`).
+            match offset_reg {
+                Some(r) if r == SCR_ADDR => {}
+                Some(r) => {
+                    self.code.mov_reg(false, SCR_ADDR, r)?;
+                }
+                None => {
+                    self.code.movz(false, SCR_ADDR, 0, 0)?;
+                }
+            }
+            let seg_code = if seg == Seg::Fs { SEG_FS } else { SEG_GS };
+            let slot = SEGMENT_SLOTS[usize::from(seg_code - SEG_FS)] as u32 * 16;
+            let start = self.code.offset();
+            let head = [
+                0x926b_ab81,
+                0xd355_7782,
+                0x9100_0442,
+                0xd349_fc42,
+                0x9148_0021,
+                0xcb02_5821,
+                0xf940_0021 | (slot / 8) << 10,
+                0xd360_fc22,
+                0xd100_0042 | u32::from(width) << 10,
+                0xcb20_4042 | u32::from(SCR_ADDR) << 16,
+            ];
+            for w in head {
+                self.code.emit(w)?;
+            }
+            let sub_off = start + 32;
+            let br = self.code.tbnz(2, 63, 0)?;
+            let back = self.code.mov_reg(false, SCR_T3, 1)?;
+            self.push_cold(ColdStub::Segment {
+                branch_off: br,
+                site: Site {
+                    native_offset: 0,
+                    guest_offset: guest_off,
+                    guest_offset2: sub_off,
+                    insn_native_offset: insn_nat_off,
+                    imm: back as i32,
+                    kind: kind::SEGMENT,
+                    width,
+                    intent: u8::from(write),
+                    rmw: RMW_NONE,
+                    segment: seg_code,
+                    base_reg: SCR_ADDR,
+                    index_reg: NO_REG,
+                    extend: EXT_NONE,
+                    shift: 0,
+                    writeback: WB_NONE,
+                    writeback_delta: 0,
+                    data_reg: [0, 0],
+                    data_class: CLASS_GPR,
+                    nzcv: 0,
+                    cf_inverted: insn_cf_inv as u8,
+                    flags_written_before: 0,
+                    ordering: ORD_PLAIN,
+                    completed_effects: EFFECTS_NONE,
+                    located: 1,
+                },
+            })?;
+            self.code.add_shifted(false, SCR_ADDR, SCR_ADDR, SCR_T3, Shift::Lsl, 0)?;
+            return Ok(SCR_ADDR);
+        }
+
+        let off = if seg == Seg::Fs {
+            frame::FS_BASE
+        } else {
+            frame::GS_BASE
+        };
+        let pw = self.ptr_wide();
+        self.code.ldr_uimm(self.ptr_size(), SCR_T3, STATE_REG, off)?;
+        if let Some(base) = offset_reg {
+            self.code.add_shifted(pw, SCR_ADDR, base, SCR_T3, Shift::Lsl, 0)?;
+        } else {
+            self.code.mov_reg(pw, SCR_ADDR, SCR_T3)?;
+        }
+        Ok(SCR_ADDR)
+    }
+
+    /// Computes EA (`offset` alone when `seg_ctx.is_none()`, or `offset + seg_base` with optional
+    /// 32-bit limited-segment check when `seg_ctx = Some((width, write, guest_off, insn_nat_off, insn_cf_inv))`)
+    /// into `SCR_ADDR` (`x20`), adding `extra_disp` (used by `POP [RSP+disp]`).
+    /// Never touches `NZCV`, `PF_REG`, `AF_REG`, `SCR_T1`, or `SCR_T2`.
+    fn compute_ea_raw(
         &mut self,
         i: &Insn,
         next_rip: u64,
         extra_disp: u64,
-        with_seg: bool,
+        seg_ctx: Option<(u8, bool, u32, u32, bool)>,
     ) -> Result<u8, ()> {
+        let pw = self.ptr_wide();
         let mut cur: Option<u8> = match i.base {
             NONE => None,
             RIP => {
@@ -1083,67 +1359,69 @@ impl<'a> Emitter<'a> {
             let idx = gpr(i.index);
             if let Some(base) = cur {
                 self.code
-                    .add_shifted(true, SCR_ADDR, base, idx, Shift::Lsl, i.scale)?;
+                    .add_shifted(pw, SCR_ADDR, base, idx, Shift::Lsl, i.scale)?;
             } else if i.scale == 0 {
-                self.code.mov_reg(true, SCR_ADDR, idx)?;
+                self.code.mov_reg(pw, SCR_ADDR, idx)?;
             } else {
-                self.code.lsl_imm(true, SCR_ADDR, idx, i.scale)?;
+                self.code.lsl_imm(pw, SCR_ADDR, idx, i.scale)?;
             }
             cur = Some(SCR_ADDR);
         }
 
         if i.base != RIP {
             let disp = i.disp.wrapping_add(extra_disp);
+            let disp_eff = if self.bits32 { disp & 0xffff_ffff } else { disp };
             if let Some(base) = cur {
-                if disp != 0 {
-                    let sdisp = disp as i64;
+                if disp_eff != 0 {
+                    let sdisp = if self.bits32 {
+                        (disp_eff as u32 as i32) as i64
+                    } else {
+                        disp_eff as i64
+                    };
                     if (1..=4095).contains(&sdisp) {
-                        self.code.add_imm(true, SCR_ADDR, base, sdisp as u16, false)?;
+                        self.code.add_imm(pw, SCR_ADDR, base, sdisp as u16, false)?;
                     } else if (-4095..=-1).contains(&sdisp) {
-                        self.code.sub_imm(true, SCR_ADDR, base, (-sdisp) as u16, false)?;
+                        self.code.sub_imm(pw, SCR_ADDR, base, (-sdisp) as u16, false)?;
                     } else if sdisp > 0 && (sdisp & 0xfff) == 0 && (sdisp >> 12) <= 4095 {
                         self.code
-                            .add_imm(true, SCR_ADDR, base, (sdisp >> 12) as u16, true)?;
+                            .add_imm(pw, SCR_ADDR, base, (sdisp >> 12) as u16, true)?;
                     } else if sdisp < 0 && ((-sdisp) & 0xfff) == 0 && ((-sdisp) >> 12) <= 4095 {
                         self.code
-                            .sub_imm(true, SCR_ADDR, base, ((-sdisp) >> 12) as u16, true)?;
+                            .sub_imm(pw, SCR_ADDR, base, ((-sdisp) >> 12) as u16, true)?;
                     } else {
-                        self.code.load_u64(SCR_T3, disp)?;
+                        if self.bits32 {
+                            self.code.load_u32(SCR_T3, disp_eff as u32)?;
+                        } else {
+                            self.code.load_u64(SCR_T3, disp_eff)?;
+                        }
                         self.code
-                            .add_shifted(true, SCR_ADDR, base, SCR_T3, Shift::Lsl, 0)?;
+                            .add_shifted(pw, SCR_ADDR, base, SCR_T3, Shift::Lsl, 0)?;
                     }
                     cur = Some(SCR_ADDR);
                 }
             } else {
-                self.code.load_u64(SCR_ADDR, disp)?;
+                if self.bits32 {
+                    self.code.load_u32(SCR_ADDR, disp_eff as u32)?;
+                } else {
+                    self.code.load_u64(SCR_ADDR, disp_eff)?;
+                }
                 cur = Some(SCR_ADDR);
             }
         }
 
-        if with_seg && matches!(i.seg, Seg::Fs | Seg::Gs) {
-            let off = if i.seg == Seg::Fs {
-                frame::FS_BASE
-            } else {
-                frame::GS_BASE
-            };
-            self.code.ldr_uimm(8, SCR_T3, STATE_REG, off)?;
-            if let Some(base) = cur {
-                self.code
-                    .add_shifted(true, SCR_ADDR, base, SCR_T3, Shift::Lsl, 0)?;
-            } else {
-                self.code.mov_reg(true, SCR_ADDR, SCR_T3)?;
-            }
-            cur = Some(SCR_ADDR);
-        }
-
-        let reg = cur.unwrap_or(SCR_ADDR);
+        let reg = if let Some((width, write, guest_off, insn_nat_off, insn_cf_inv)) = seg_ctx {
+            self.apply_seg_base(cur, i.seg, width, write, guest_off, insn_nat_off, insn_cf_inv)?
+        } else {
+            cur.unwrap_or(SCR_ADDR)
+        };
         if reg != SCR_ADDR && i.base == NONE {
-            self.code.mov_reg(true, SCR_ADDR, reg)?;
+            self.code.mov_reg(pw, SCR_ADDR, reg)?;
         }
         Ok(reg)
     }
 
     /// Chooses direct `[base, #imm]` / `[base, index, lsl #s]` when legal, else computes EA into `SCR_ADDR`.
+    #[allow(clippy::too_many_arguments)]
     fn prepare_ea(
         &mut self,
         i: &Insn,
@@ -1151,6 +1429,10 @@ impl<'a> Emitter<'a> {
         next_rip: u64,
         allow_offset: bool,
         allow_index: bool,
+        write: bool,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
     ) -> Result<EaMode, ()> {
         if !matches!(i.seg, Seg::Fs | Seg::Gs) && i.base < 16 {
             let base = gpr(i.base);
@@ -1159,7 +1441,11 @@ impl<'a> Emitter<'a> {
                     return Ok(EaMode::DirectImm { base, imm: 0 });
                 }
                 if allow_offset {
-                    let sd = i.disp as i64;
+                    let sd = if self.bits32 {
+                        (i.disp as u32 as i32) as i64
+                    } else {
+                        i.disp as i64
+                    };
                     let sz = i64::from(size);
                     if sd >= 0 && sd % sz == 0 && (sd / sz) < 4096 {
                         return Ok(EaMode::DirectImm {
@@ -1176,6 +1462,7 @@ impl<'a> Emitter<'a> {
                 }
             } else if allow_index
                 && i.disp == 0
+                && !(self.bits32 && i.base == i.index)
                 && (i.scale == 0 || i.scale == size.trailing_zeros() as u8)
             {
                 return Ok(EaMode::DirectIndex {
@@ -1185,25 +1472,33 @@ impl<'a> Emitter<'a> {
                 });
             }
         }
-        let reg = self.compute_ea(i, next_rip, 0, true)?;
+        let reg = self.compute_ea_raw(i, next_rip, 0, Some((size, write, guest_off, insn_nat_off, insn_cf_inv)))?;
         Ok(EaMode::DirectImm { base: reg, imm: 0 })
     }
 
     /// Chooses direct `[base, #imm]` when legal for stores (allowing `imm == -size` or
     /// `imm % size == 0` with `imm in -256..4096` when `base` is a guest GPR), else computes EA into `SCR_ADDR`.
+    #[allow(clippy::too_many_arguments)]
     fn prepare_ea_store(
         &mut self,
         i: &Insn,
         size: u8,
         next_rip: u64,
         allow_offset: bool,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
     ) -> Result<EaMode, ()> {
         if size == 1 {
-            return self.prepare_ea(i, 1, next_rip, allow_offset, allow_offset);
+            return self.prepare_ea(i, 1, next_rip, allow_offset, allow_offset, true, guest_off, insn_nat_off, insn_cf_inv);
         }
         if !matches!(i.seg, Seg::Fs | Seg::Gs) && i.base < 16 && i.index == NONE {
             let base = gpr(i.base);
-            let sd = i.disp as i64;
+            let sd = if self.bits32 {
+                (i.disp as u32 as i32) as i64
+            } else {
+                i.disp as i64
+            };
             let sz = i64::from(size);
             if sd == 0 || (allow_offset && sd % sz == 0 && (-256..4096).contains(&sd)) {
                 return Ok(EaMode::DirectImm {
@@ -1212,16 +1507,29 @@ impl<'a> Emitter<'a> {
                 });
             }
         }
-        let reg = self.compute_ea(i, next_rip, 0, true)?;
+        let reg = self.compute_ea_raw(i, next_rip, 0, Some((size, true, guest_off, insn_nat_off, insn_cf_inv)))?;
         Ok(EaMode::DirectImm { base: reg, imm: 0 })
     }
 
     /// Chooses `[base, #imm]` with `imm % 16 == 0` when encodable for 16-byte aligned SSE operands,
     /// else computes EA into `SCR_ADDR`.
-    fn prepare_ea_aligned16(&mut self, i: &Insn, next_rip: u64) -> Result<EaMode, ()> {
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_ea_aligned16(
+        &mut self,
+        i: &Insn,
+        next_rip: u64,
+        write: bool,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+    ) -> Result<EaMode, ()> {
         if !matches!(i.seg, Seg::Fs | Seg::Gs) && i.base < 16 && i.index == NONE {
             let base = gpr(i.base);
-            let sd = i.disp as i64;
+            let sd = if self.bits32 {
+                (i.disp as u32 as i32) as i64
+            } else {
+                i.disp as i64
+            };
             if sd % 16 == 0 {
                 if sd == 0 {
                     return Ok(EaMode::DirectImm { base, imm: 0 });
@@ -1234,7 +1542,7 @@ impl<'a> Emitter<'a> {
                 }
             }
         }
-        let reg = self.compute_ea(i, next_rip, 0, true)?;
+        let reg = self.compute_ea_raw(i, next_rip, 0, Some((16, write, guest_off, insn_nat_off, insn_cf_inv)))?;
         Ok(EaMode::DirectImm { base: reg, imm: 0 })
     }
 
@@ -1435,8 +1743,8 @@ impl<'a> Emitter<'a> {
         let nat_off = match ea {
             EaMode::DirectImm { base, imm } => {
                 if pre_index {
-                    debug_assert!(!is_fpr && size == 8 && imm == -8 && base != rt);
-                    self.code.str_pre(8, rt, base, -8)?
+                    debug_assert!(!is_fpr && (size == 4 || size == 8) && imm == -i32::from(size) && base != rt);
+                    self.code.str_pre(size, rt, base, -i16::from(size))?
                 } else if imm == 0 {
                     if is_fpr {
                         self.code.str_fp_uimm(size, rt, base, 0)?
@@ -1483,7 +1791,7 @@ impl<'a> Emitter<'a> {
             extend: EXT_NONE,
             shift,
             writeback: if pre_index { WB_PRE } else { WB_NONE },
-            writeback_delta: if pre_index { -8 } else { 0 },
+            writeback_delta: if pre_index { -(size as i8) } else { 0 },
             data_reg: [rt, 0],
             data_class: if is_fpr { CLASS_FPR } else { CLASS_GPR },
             nzcv: 0,
@@ -1562,9 +1870,10 @@ impl<'a> Emitter<'a> {
         } else {
             self.resolve_store_split_check(i, size, guest_off, insn_nat_off, insn_cf_inv)?
         };
+        let seg = self.mem_segment(i);
         self.emit_store_ea_raw(
             ea, rt, size, guest_off, insn_nat_off, insn_cf_inv, kind::STORE, RMW_NONE,
-            Self::mem_segment(i), Self::completion_store(i.len, size), false, need_split,
+            seg, Self::completion_store(i.len, size), false, need_split,
         )?;
         Ok(())
     }
@@ -1586,10 +1895,16 @@ impl<'a> Emitter<'a> {
         let mut len = 0;
         for dec in insns.iter().take(4) {
             let i = &dec.insn;
+            let disp = if self.bits32 {
+                (i.disp as u32 as i32) as i64
+            } else {
+                i.disp as i64
+            };
             if !(i.op == 0x89 || (i.op == 0xc7 && i.imm == 0))
                 || !i.mem() || i.lock || i.osz() != size || i.base != first.base
                 || i.index != NONE || matches!(i.seg, Seg::Fs | Seg::Gs)
-                || i.disp & u64::from(size - 1) != 0 || !(-256..4096).contains(&(i.disp as i64))
+                || self.is_null_mem_seg(i)
+                || disp & i64::from(size - 1) != 0 || !(-256..4096).contains(&disp)
             {
                 break;
             }
@@ -1605,11 +1920,13 @@ impl<'a> Emitter<'a> {
         let branch_off = self.code.cbnz(false, 0, 0)?;
         for dec in &insns[..len] {
             let i = &dec.insn;
+            let disp = if self.bits32 { i.disp as u32 as i32 } else { i.disp as i32 };
+            let seg = self.mem_segment(i);
             self.emit_store_ea_raw(
-                EaMode::DirectImm { base, imm: i.disp as i32 },
+                EaMode::DirectImm { base, imm: disp },
                 if i.op == 0x89 { gpr(i.reg) } else { XZR },
                 size, u32::from(dec.guest_offset), self.code.offset(), self.cf_inv,
-                kind::STORE, RMW_NONE, Self::mem_segment(i), Self::completion_store(i.len, size),
+                kind::STORE, RMW_NONE, seg, Self::completion_store(i.len, size),
                 false, false,
             )?;
         }
@@ -1649,21 +1966,22 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    fn emit_push64_pre(
+    fn emit_push_pre(
         &mut self,
         rt: u8,
         guest_off: u32,
         insn_nat_off: u32,
         insn_cf_inv: bool,
     ) -> Result<(), ()> {
-        let emit_split = self.push_need_split(8, guest_off, insn_nat_off, insn_cf_inv)?;
+        let psize = self.ptr_size();
+        let emit_split = self.push_need_split(psize, guest_off, insn_nat_off, insn_cf_inv)?;
         self.emit_store_ea_inner(
             EaMode::DirectImm {
                 base: gpr(4),
-                imm: -8,
+                imm: -i32::from(psize),
             },
             rt,
-            8,
+            psize,
             guest_off,
             insn_nat_off,
             insn_cf_inv,
@@ -1679,7 +1997,7 @@ impl<'a> Emitter<'a> {
     }
 
     #[inline(always)]
-    const fn is_push64_gpr(i: &Insn) -> Option<u8> {
+    const fn is_push_slot_gpr(i: &Insn) -> Option<u8> {
         if matches!(i.op, 0x50..=0x57) && (!i.opsize || i.w()) {
             let r = i.opreg();
             if r != 4 {
@@ -1700,7 +2018,7 @@ impl<'a> Emitter<'a> {
         let mut guest_offs = [0u32; 6];
         let mut k = 0usize;
         while k < max_k {
-            let Some(r) = Self::is_push64_gpr(&insns[idx + k].insn) else {
+            let Some(r) = Self::is_push_slot_gpr(&insns[idx + k].insn) else {
                 break;
             };
             regs[k] = r;
@@ -1714,21 +2032,23 @@ impl<'a> Emitter<'a> {
         if k < 2 || self.cold_len >= MAX_COLD_STUBS {
             return Ok(None);
         }
+        let psize = self.ptr_size();
+        let delta = -i16::from(psize);
         let rsp = gpr(4);
         let cf_inv = self.cf_inv as u8;
-        self.code.and_imm(false, 0, rsp, 7)?;
+        self.code.and_imm(false, 0, rsp, self.slot_mask())?;
         let branch_off = self.code.cbnz(false, 0, 0)?;
         for j in 0..k {
             let rt = gpr(regs[j]);
-            let nat_off = self.code.str_pre(8, rt, rsp, -8)?;
+            let nat_off = self.code.str_pre(psize, rt, rsp, delta)?;
             self.push_site(Site {
                 native_offset: nat_off,
                 guest_offset: guest_offs[j],
                 guest_offset2: NONE32,
                 insn_native_offset: nat_off,
-                imm: -8,
+                imm: i32::from(delta),
                 kind: kind::PUSH,
-                width: 8,
+                width: psize,
                 intent: INTENT_WRITE,
                 rmw: RMW_NONE,
                 segment: SEG_SS,
@@ -1737,7 +2057,7 @@ impl<'a> Emitter<'a> {
                 extend: EXT_NONE,
                 shift: 0,
                 writeback: WB_PRE,
-                writeback_delta: -8,
+                writeback_delta: delta as i8,
                 data_reg: [rt, 0],
                 data_class: CLASS_GPR,
                 nzcv: 0,
@@ -1753,6 +2073,7 @@ impl<'a> Emitter<'a> {
             branch_off,
             after_hot_off,
             len: k as u8,
+            size: psize,
             cf_inv,
             regs,
             guest_offs,
@@ -2386,9 +2707,9 @@ impl<'a> Emitter<'a> {
         if matches!(cc, 10 | 11) {
             return Ok(false);
         }
-        let next = self.rip.wrapping_add(u64::from(jcc.guest_offset));
-        let target = next.wrapping_add(u64::from(jcc.insn.len)).wrapping_add(jcc.insn.imm);
-        if !canonical(target) {
+        let next = self.wrap_rip(self.rip.wrapping_add(u64::from(jcc.guest_offset)));
+        let target = self.wrap_rip(next.wrapping_add(u64::from(jcc.insn.len)).wrapping_add(jcc.insn.imm));
+        if !self.valid_branch_target(target) {
             return Ok(false);
         }
 
@@ -2447,7 +2768,7 @@ impl<'a> Emitter<'a> {
             return Ok(false);
         }
         let (dst, src) = if mov.op == 0x89 { (mov.rm, mov.reg) } else { (mov.reg, mov.rm) };
-        if matches!(i.op, 0xc1 | 0xd1) && i.rm == dst {
+        if matches!(i.op, 0xc1 | 0xd1) && !matches!(i.group(), 2 | 3) && i.rm == dst {
             self.emit_wide_shift(i, size, gpr(src), fl)?;
             return Ok(true);
         }
@@ -2489,6 +2810,18 @@ impl<'a> Emitter<'a> {
         let insn_cf_inv = self.cf_inv;
         let osz = i.osz();
         let bsize = if i.op & 1 == 0 { 1 } else { osz };
+        let psize = self.ptr_size();
+        let pw = self.ptr_wide();
+
+        // In 32-bit mode, a memory access through a null segment raises #GP(0) before any side effect
+        // (except LEA/PREFETCH/NOP which do not access memory, POP [mem] which pops the stack first,
+        // and string ops which the resident validates).
+        if i.mem()
+            && !matches!(i.op, 0x8d | 0x8f | 0x10d | 0x118..=0x11f)
+            && self.is_null_mem_seg(i)
+        {
+            return self.emit_null_seg_gp(guest_off, insn_nat_off, insn_cf_inv);
+        }
 
         match i.op {
             // ALU: 00..3F (op & 7 in 0..=5)
@@ -2535,7 +2868,8 @@ impl<'a> Emitter<'a> {
                     }
                     2 | 3 => {
                         let rhs = if i.mem() {
-                            let ea = self.prepare_ea(i, bsize, next_rip, true, true)?;
+                            let ea = self.prepare_ea(i, bsize, next_rip, true, true, false, guest_off, insn_nat_off, insn_cf_inv)?;
+                            let seg = self.mem_segment(i);
                             self.emit_load_ea(
                                 ea,
                                 SCR_T1,
@@ -2546,7 +2880,7 @@ impl<'a> Emitter<'a> {
                                 kind::LOAD,
                                 INTENT_READ,
                                 RMW_NONE,
-                                Self::mem_segment(i),
+                                seg,
                                 NONE32,
                             )?;
                             SCR_T1
@@ -2593,6 +2927,19 @@ impl<'a> Emitter<'a> {
                 }
             }
 
+            // 32-bit 1-byte INC r16/32 (40..47) / DEC r16/32 (48..4F)
+            0x40..=0x4f => {
+                let is_dec = i.op >= 0x48;
+                let r = i.opreg();
+                let old = self.reg_or_tmp(SCR_T1, r, osz, 0, osz < 4)?;
+                let direct = osz >= 4;
+                let res_out = if direct { gpr(r) } else { SCR_T2 };
+                self.emit_inc_dec_flags(is_dec, osz, old, res_out, fl)?;
+                if !direct {
+                    self.write_reg(r, osz, 0, SCR_T2)?;
+                }
+            }
+
             // Group 1: 80 / 81 / 83 (ALU r/m, imm)
             0x80 | 0x81 | 0x83 => {
                 let size = if i.op == 0x80 { 1 } else { osz };
@@ -2608,7 +2955,8 @@ impl<'a> Emitter<'a> {
             // TEST r/m, r (84 / 85) and TEST AL/rAX, imm (A8 / A9)
             0x84 | 0x85 => {
                 if i.mem() {
-                    let ea = self.prepare_ea(i, bsize, next_rip, true, true)?;
+                    let ea = self.prepare_ea(i, bsize, next_rip, true, true, false, guest_off, insn_nat_off, insn_cf_inv)?;
+                    let seg = self.mem_segment(i);
                     self.emit_load_ea(
                         ea,
                         SCR_T1,
@@ -2619,7 +2967,7 @@ impl<'a> Emitter<'a> {
                         kind::LOAD,
                         INTENT_READ,
                         RMW_NONE,
-                        Self::mem_segment(i),
+                        seg,
                         NONE32,
                     )?;
                     let rhs = self.reg_or_tmp(SCR_T3, i.reg, bsize, i.rex, bsize < 4)?;
@@ -2655,14 +3003,14 @@ impl<'a> Emitter<'a> {
 
             // PUSH r (50..57)
             0x50..=0x57 => {
-                let size = if i.opsize && !i.w() { 2 } else { 8 };
+                let size = if i.opsize && !i.w() { 2 } else { psize };
                 let r = i.opreg();
-                if size == 8 && r != 4 {
-                    self.emit_push64_pre(gpr(r), guest_off, insn_nat_off, insn_cf_inv)?;
+                if size == psize && r != 4 {
+                    self.emit_push_pre(gpr(r), guest_off, insn_nat_off, insn_cf_inv)?;
                 } else {
                     let val_reg = self.reg_or_tmp(SCR_T2, r, size, i.rex, false)?;
                     let need_split = self.push_need_split(size, guest_off, insn_nat_off, insn_cf_inv)?;
-                    self.code.sub_imm(true, SCR_ADDR, gpr(4), u16::from(size), false)?;
+                    self.code.sub_imm(pw, SCR_ADDR, gpr(4), u16::from(size), false)?;
                     let ea = EaMode::DirectImm {
                         base: SCR_ADDR,
                         imm: 0,
@@ -2681,16 +3029,16 @@ impl<'a> Emitter<'a> {
                         false,
                         need_split,
                     )?;
-                    self.code.mov_reg(true, gpr(4), SCR_ADDR)?;
+                    self.code.mov_reg(pw, gpr(4), SCR_ADDR)?;
                 }
             }
 
             // POP r (58..5F)
             0x58..=0x5f => {
-                let size = if i.opsize && !i.w() { 2 } else { 8 };
+                let size = if i.opsize && !i.w() { 2 } else { psize };
                 let r = i.opreg();
-                if size == 8 && r != 4 {
-                    let nat_off = self.code.ldr_post(8, gpr(r), gpr(4), 8)?;
+                if size == psize && r != 4 {
+                    let nat_off = self.code.ldr_post(psize, gpr(r), gpr(4), i16::from(psize))?;
                     self.push_site(Site {
                         native_offset: nat_off,
                         guest_offset: guest_off,
@@ -2698,7 +3046,7 @@ impl<'a> Emitter<'a> {
                         insn_native_offset: insn_nat_off,
                         imm: 0,
                         kind: kind::POP,
-                        width: 8,
+                        width: psize,
                         intent: INTENT_READ,
                         rmw: RMW_NONE,
                         segment: SEG_SS,
@@ -2707,7 +3055,7 @@ impl<'a> Emitter<'a> {
                         extend: EXT_NONE,
                         shift: 0,
                         writeback: WB_POST,
-                        writeback_delta: 8,
+                        writeback_delta: psize as i8,
                         data_reg: [gpr(r), 0],
                         data_class: CLASS_GPR,
                         nzcv: 0,
@@ -2736,7 +3084,7 @@ impl<'a> Emitter<'a> {
                         NONE32,
                     )?;
                     if r != 4 {
-                        self.code.add_imm(true, gpr(4), gpr(4), u16::from(size), false)?;
+                        self.code.add_imm(pw, gpr(4), gpr(4), u16::from(size), false)?;
                     }
                     self.write_reg(r, size, i.rex, SCR_T1)?;
                 }
@@ -2744,7 +3092,7 @@ impl<'a> Emitter<'a> {
 
             // PUSH imm (68 / 6A)
             0x68 | 0x6a => {
-                let size = if i.opsize && !i.w() { 2 } else { 8 };
+                let size = if i.opsize && !i.w() { 2 } else { psize };
                 let val = i.imm & size_mask(size);
                 let val_reg = if val == 0 {
                     XZR
@@ -2752,11 +3100,11 @@ impl<'a> Emitter<'a> {
                     self.code.load_u64(SCR_T2, val)?;
                     SCR_T2
                 };
-                if size == 8 {
-                    self.emit_push64_pre(val_reg, guest_off, insn_nat_off, insn_cf_inv)?;
+                if size == psize {
+                    self.emit_push_pre(val_reg, guest_off, insn_nat_off, insn_cf_inv)?;
                 } else {
                     let need_split = !self.is_aligned(4);
-                    self.code.sub_imm(true, SCR_ADDR, gpr(4), u16::from(size), false)?;
+                    self.code.sub_imm(pw, SCR_ADDR, gpr(4), u16::from(size), false)?;
                     let ea = EaMode::DirectImm {
                         base: SCR_ADDR,
                         imm: 0,
@@ -2775,13 +3123,13 @@ impl<'a> Emitter<'a> {
                         false,
                         need_split,
                     )?;
-                    self.code.mov_reg(true, gpr(4), SCR_ADDR)?;
+                    self.code.mov_reg(pw, gpr(4), SCR_ADDR)?;
                 }
             }
 
             // POP r/m (8F /0)
             0x8f => {
-                let size = if i.opsize && !i.w() { 2 } else { 8 };
+                let size = if i.opsize && !i.w() { 2 } else { psize };
                 let stack_ea = EaMode::DirectImm {
                     base: gpr(4),
                     imm: 0,
@@ -2800,12 +3148,21 @@ impl<'a> Emitter<'a> {
                     NONE32,
                 )?;
                 if i.mem() {
+                    if self.is_null_mem_seg(i) {
+                        return self.emit_null_seg_gp(guest_off, insn_nat_off, insn_cf_inv);
+                    }
                     let extra = if i.base == 4 { u64::from(size) } else { 0 };
-                    let dst_base = self.compute_ea(i, next_rip, extra, true)?;
+                    let dst_base = self.compute_ea_raw(
+                        i,
+                        next_rip,
+                        extra,
+                        Some((size, true, guest_off, insn_nat_off, insn_cf_inv)),
+                    )?;
                     let dst_ea = EaMode::DirectImm {
                         base: dst_base,
                         imm: 0,
                     };
+                    let seg = self.mem_segment(i);
                     self.emit_store_ea_for_insn(
                         i,
                         dst_ea,
@@ -2816,24 +3173,25 @@ impl<'a> Emitter<'a> {
                         insn_cf_inv,
                         kind::STORE,
                         RMW_NONE,
-                        Self::mem_segment(i),
+                        seg,
                         NONE32,
                         false,
                     )?;
-                    self.code.add_imm(true, gpr(4), gpr(4), u16::from(size), false)?;
+                    self.code.add_imm(pw, gpr(4), gpr(4), u16::from(size), false)?;
                 } else {
                     if i.rm != 4 {
-                        self.code.add_imm(true, gpr(4), gpr(4), u16::from(size), false)?;
+                        self.code.add_imm(pw, gpr(4), gpr(4), u16::from(size), false)?;
                     }
                     self.write_reg(i.rm, size, i.rex, SCR_T2)?;
                 }
             }
 
-            // MOVSXD / MOV (0x63)
+            // MOVSXD / MOV (0x63, 64-bit only)
             0x63 => {
                 let (src_sz, dst_sz, signed) = if i.w() { (4, 8, true) } else { (osz, osz, false) };
                 let src = if i.mem() {
-                    let ea = self.prepare_ea(i, src_sz, next_rip, true, true)?;
+                    let ea = self.prepare_ea(i, src_sz, next_rip, true, true, false, guest_off, insn_nat_off, insn_cf_inv)?;
+                    let seg = self.mem_segment(i);
                     let comp = Self::completion_load(i.len, i.reg, false, dst_sz, src_sz, signed);
                     self.emit_load_ea(
                         ea,
@@ -2845,7 +3203,7 @@ impl<'a> Emitter<'a> {
                         kind::LOAD,
                         crate::code_object::INTENT_READ,
                         RMW_NONE,
-                        Self::mem_segment(i),
+                        seg,
                         comp,
                     )?;
                     SCR_T1
@@ -2861,10 +3219,11 @@ impl<'a> Emitter<'a> {
 
             // IMUL 2-op (0F AF) and 3-op (69 / 6B)
             0x69 | 0x6b | 0x1af => {
+                let seg = self.mem_segment(i);
                 let lhs = if i.op == 0x1af {
                     self.reg_or_tmp(SCR_T1, i.reg, osz, i.rex, false)?
                 } else if i.mem() {
-                    let ea = self.prepare_ea(i, osz, next_rip, true, true)?;
+                    let ea = self.prepare_ea(i, osz, next_rip, true, true, false, guest_off, insn_nat_off, insn_cf_inv)?;
                     self.emit_load_ea(
                         ea,
                         SCR_T1,
@@ -2875,7 +3234,7 @@ impl<'a> Emitter<'a> {
                         kind::LOAD,
                         crate::code_object::INTENT_READ,
                         RMW_NONE,
-                        Self::mem_segment(i),
+                        seg,
                         NONE32,
                     )?;
                     SCR_T1
@@ -2884,7 +3243,7 @@ impl<'a> Emitter<'a> {
                 };
                 let rhs = if i.op == 0x1af {
                     if i.mem() {
-                        let ea = self.prepare_ea(i, osz, next_rip, true, true)?;
+                        let ea = self.prepare_ea(i, osz, next_rip, true, true, false, guest_off, insn_nat_off, insn_cf_inv)?;
                         self.emit_load_ea(
                             ea,
                             SCR_T3,
@@ -2895,7 +3254,7 @@ impl<'a> Emitter<'a> {
                             kind::LOAD,
                             crate::code_object::INTENT_READ,
                             RMW_NONE,
-                            Self::mem_segment(i),
+                            seg,
                             NONE32,
                         )?;
                         SCR_T3
@@ -2912,8 +3271,8 @@ impl<'a> Emitter<'a> {
             // Jcc rel8 (70..7F) and rel32 (0F 80..8F)
             0x70..=0x7f | 0x180..=0x18f => {
                 let cc = (i.op & 15) as u8;
-                let target = next_rip.wrapping_add(i.imm);
-                if canonical(target) {
+                let target = self.wrap_rip(next_rip.wrapping_add(i.imm));
+                if self.valid_branch_target(target) {
                     if cc == 10 || cc == 11 {
                         self.compute_pf_bit_in_t3()?;
                         let br = if cc == 10 {
@@ -2959,11 +3318,12 @@ impl<'a> Emitter<'a> {
             // XCHG r/m, r (86 / 87)
             0x86 | 0x87 => {
                 if i.mem() {
-                    let ea = self.prepare_ea(i, bsize, next_rip, false, false)?;
+                    let ea = self.prepare_ea(i, bsize, next_rip, false, false, true, guest_off, insn_nat_off, insn_cf_inv)?;
                     let base = match ea {
                         EaMode::DirectImm { base, .. } => base,
                         EaMode::DirectIndex { .. } => unreachable!(),
                     };
+                    let seg = self.mem_segment(i);
                     self.read_reg(SCR_T1, i.reg, bsize, i.rex, bsize < 4)?;
                     let nat_off = self.code.swpal(bsize, SCR_T1, SCR_T2, base)?;
                     self.push_site(Site {
@@ -2976,7 +3336,7 @@ impl<'a> Emitter<'a> {
                         width: bsize,
                         intent: crate::code_object::INTENT_WRITE,
                         rmw: RMW_NONE,
-                        segment: Self::mem_segment(i),
+                        segment: seg,
                         base_reg: base,
                         index_reg: NO_REG,
                         extend: EXT_NONE,
@@ -3004,7 +3364,7 @@ impl<'a> Emitter<'a> {
             // MOV r/m, r (88 / 89)
             0x88 | 0x89 => {
                 if i.mem() {
-                    let ea = self.prepare_ea_store(i, bsize, next_rip, true)?;
+                    let ea = self.prepare_ea_store(i, bsize, next_rip, true, guest_off, insn_nat_off, insn_cf_inv)?;
                     let val_reg = self.reg_or_tmp(SCR_T2, i.reg, bsize, i.rex, false)?;
                     self.emit_mov_store(i, ea, val_reg, bsize, next_rip, guest_off, insn_nat_off, insn_cf_inv)?;
                 } else {
@@ -3016,7 +3376,8 @@ impl<'a> Emitter<'a> {
             // MOV r, r/m (8A / 8B)
             0x8a | 0x8b => {
                 if i.mem() {
-                    let ea = self.prepare_ea(i, bsize, next_rip, true, true)?;
+                    let ea = self.prepare_ea(i, bsize, next_rip, true, true, false, guest_off, insn_nat_off, insn_cf_inv)?;
+                    let seg = self.mem_segment(i);
                     let comp = Self::completion_load(
                         i.len,
                         if is_high8(bsize, i.rex, i.reg) { i.reg - 4 } else { i.reg },
@@ -3037,7 +3398,7 @@ impl<'a> Emitter<'a> {
                         kind::LOAD,
                         crate::code_object::INTENT_READ,
                         RMW_NONE,
-                        Self::mem_segment(i),
+                        seg,
                         comp,
                     )?;
                     if !direct_dst {
@@ -3051,7 +3412,7 @@ impl<'a> Emitter<'a> {
 
             // LEA r, m (8D)
             0x8d => {
-                if osz >= 4 && !matches!(i.seg, Seg::Fs | Seg::Gs) {
+                if osz >= 4 {
                     let d = gpr(i.reg);
                     let w = osz == 8;
                     if i.base == NONE && i.index == NONE {
@@ -3070,8 +3431,8 @@ impl<'a> Emitter<'a> {
                     }
                     if i.base < 16 && i.index == NONE {
                         let b = gpr(i.base);
-                        let sdisp = i.disp as i64;
-                        if sdisp == 0 {
+                        let disp = i.disp & size_mask(osz);
+                        if disp == 0 {
                             if !w || d != b {
                                 self.code.mov_reg(w, d, b)?;
                             }
@@ -3085,11 +3446,11 @@ impl<'a> Emitter<'a> {
                             }
                             return Ok(false);
                         }
-                        self.code.load_u64(SCR_T3, i.disp & size_mask(osz))?;
+                        self.code.load_u64(SCR_T3, disp)?;
                         self.code.add_shifted(w, d, b, SCR_T3, Shift::Lsl, 0)?;
                         return Ok(false);
                     }
-                    if i.disp == 0 {
+                    if (i.disp & size_mask(osz)) == 0 {
                         if i.base < 16 && i.index != NONE {
                             self.code.add_shifted(w, d, gpr(i.base), gpr(i.index), Shift::Lsl, i.scale)?;
                             return Ok(false);
@@ -3100,7 +3461,7 @@ impl<'a> Emitter<'a> {
                         }
                     } else if i.base < 16 && i.index != NONE {
                         if let Some((neg, imm12, shift12)) = Self::encode_add_sub_imm12(w, i.disp) {
-                            self.code.add_shifted(true, SCR_ADDR, gpr(i.base), gpr(i.index), Shift::Lsl, i.scale)?;
+                            self.code.add_shifted(w, SCR_ADDR, gpr(i.base), gpr(i.index), Shift::Lsl, i.scale)?;
                             if neg {
                                 self.code.sub_imm(w, d, SCR_ADDR, imm12, shift12)?;
                             } else {
@@ -3110,7 +3471,7 @@ impl<'a> Emitter<'a> {
                         }
                     }
                 }
-                let ea_reg = self.compute_ea(i, next_rip, 0, false)?;
+                let ea_reg = self.compute_ea_raw(i, next_rip, 0, None)?;
                 self.write_reg(i.reg, osz, i.rex, ea_reg)?;
             }
 
@@ -3158,25 +3519,53 @@ impl<'a> Emitter<'a> {
                 }
             }
 
+            // PUSHF / PUSHFD / PUSHFQ (9C)
+            0x9c => {
+                self.emit_pushf(i, guest_off, insn_nat_off, insn_cf_inv)?;
+            }
+
+            // SAHF (9E) / LAHF (9F)
+            0x9e => {
+                self.emit_sahf()?;
+            }
+            0x9f => {
+                self.emit_lahf()?;
+            }
+
             // MOV moffs (A0..A3)
             0xa0..=0xa3 => {
-                let seg = if matches!(i.seg, Seg::Ss) { SEG_SS } else { SEG_DS };
-                self.code.load_u64(SCR_ADDR, i.imm)?;
-                if matches!(i.seg, Seg::Fs | Seg::Gs) {
-                    let off = if i.seg == Seg::Fs {
-                        frame::FS_BASE
-                    } else {
-                        frame::GS_BASE
-                    };
-                    self.code.ldr_uimm(8, SCR_T3, STATE_REG, off)?;
-                    self.code
-                        .add_shifted(true, SCR_ADDR, SCR_ADDR, SCR_T3, Shift::Lsl, 0)?;
+                if self.is_null_seg_default_ds(i.seg) {
+                    return self.emit_null_seg_gp(guest_off, insn_nat_off, insn_cf_inv);
                 }
-                let ea = EaMode::DirectImm {
-                    base: SCR_ADDR,
-                    imm: 0,
+                let is_write = i.op >= 0xa2;
+                let seg = if self.bits32 {
+                    match i.seg {
+                        Seg::Fs => SEG_FS,
+                        Seg::Gs => SEG_GS,
+                        Seg::Ss => SEG_SS,
+                        _ => SEG_DS,
+                    }
+                } else if matches!(i.seg, Seg::Ss) {
+                    SEG_SS
+                } else {
+                    SEG_DS
                 };
-                if i.op < 0xa2 {
+                if self.bits32 {
+                    self.code.load_u32(SCR_ADDR, i.imm as u32)?;
+                } else {
+                    self.code.load_u64(SCR_ADDR, i.imm)?;
+                }
+                let base = self.apply_seg_base(
+                    Some(SCR_ADDR),
+                    i.seg,
+                    bsize,
+                    is_write,
+                    guest_off,
+                    insn_nat_off,
+                    insn_cf_inv,
+                )?;
+                let ea = EaMode::DirectImm { base, imm: 0 };
+                if !is_write {
                     let comp = Self::completion_load(i.len, 0, false, bsize, bsize, false);
                     let direct_dst = bsize >= 4;
                     let rt = if direct_dst { gpr(0) } else { SCR_T1 };
@@ -3213,6 +3602,11 @@ impl<'a> Emitter<'a> {
                 }
             }
 
+            // String ops: MOVS (A4/A5), CMPS (A6/A7), STOS (AA/AB), LODS (AC/AD), SCAS (AE/AF)
+            0xa4..=0xa7 | 0xaa..=0xaf => {
+                self.emit_string_op(i, bsize, guest_off, insn_nat_off)?;
+            }
+
             // MOV r8, imm8 (B0..B7) / MOV r, imm (B8..BF)
             0xb0..=0xb7 => {
                 let r = i.opreg();
@@ -3245,7 +3639,7 @@ impl<'a> Emitter<'a> {
             0xc6 | 0xc7 => {
                 let val = i.imm & size_mask(bsize);
                 if i.mem() {
-                    let ea = self.prepare_ea_store(i, bsize, next_rip, true)?;
+                    let ea = self.prepare_ea_store(i, bsize, next_rip, true, guest_off, insn_nat_off, insn_cf_inv)?;
                     let rt = if val == 0 {
                         XZR
                     } else {
@@ -3277,7 +3671,7 @@ impl<'a> Emitter<'a> {
                 self.emit_load_ea(
                     ea,
                     SCR_T1,
-                    8,
+                    psize,
                     guest_off,
                     insn_nat_off,
                     insn_cf_inv,
@@ -3287,16 +3681,18 @@ impl<'a> Emitter<'a> {
                     SEG_SS,
                     NONE32,
                 )?;
-                self.emit_canonical_guard(SCR_T1, guest_off, insn_nat_off, insn_cf_inv)?;
-                let release = 8u64 + if i.op == 0xc2 { i.imm & 0xffff } else { 0 };
+                if !self.bits32 {
+                    self.emit_canonical_guard(SCR_T1, guest_off, insn_nat_off, insn_cf_inv)?;
+                }
+                let release = u64::from(psize) + if i.op == 0xc2 { i.imm & 0xffff } else { 0 };
                 if release <= 4095 {
-                    self.code.add_imm(true, gpr(4), gpr(4), release as u16, false)?;
+                    self.code.add_imm(pw, gpr(4), gpr(4), release as u16, false)?;
                 } else {
                     self.code.load_u64(SCR_T3, release)?;
-                    self.code.add_shifted(true, gpr(4), gpr(4), SCR_T3, Shift::Lsl, 0)?;
+                    self.code.add_shifted(pw, gpr(4), gpr(4), SCR_T3, Shift::Lsl, 0)?;
                 }
                 self.ensure_cf_inverted(true)?;
-                self.code.mov_reg(true, 0, SCR_T1)?;
+                self.code.mov_reg(pw, 0, SCR_T1)?;
                 self.dispatch_exit = self.code.b(0)?;
                 return Ok(true);
             }
@@ -3310,7 +3706,7 @@ impl<'a> Emitter<'a> {
                 self.emit_load_ea(
                     ea,
                     SCR_T1,
-                    8,
+                    psize,
                     guest_off,
                     insn_nat_off,
                     insn_cf_inv,
@@ -3320,16 +3716,125 @@ impl<'a> Emitter<'a> {
                     SEG_SS,
                     NONE32,
                 )?;
-                self.code.add_imm(true, gpr(4), gpr(5), 8, false)?;
-                self.code.mov_reg(true, gpr(5), SCR_T1)?;
+                self.code.add_imm(pw, gpr(4), gpr(5), u16::from(psize), false)?;
+                self.code.mov_reg(pw, gpr(5), SCR_T1)?;
+            }
+
+            // XLAT (D7): AL = [seg : rBX + zero_ext(AL)]
+            0xd7 => {
+                if self.is_null_seg_default_ds(i.seg) {
+                    return self.emit_null_seg_gp(guest_off, insn_nat_off, insn_cf_inv);
+                }
+                let seg = if self.bits32 {
+                    match i.seg {
+                        Seg::Fs => SEG_FS,
+                        Seg::Gs => SEG_GS,
+                        Seg::Ss => SEG_SS,
+                        _ => SEG_DS,
+                    }
+                } else if matches!(i.seg, Seg::Ss) {
+                    SEG_SS
+                } else {
+                    SEG_DS
+                };
+                self.code.uxtb(false, SCR_T3, gpr(0))?;
+                self.code.add_shifted(pw, SCR_ADDR, gpr(3), SCR_T3, Shift::Lsl, 0)?;
+                let base = self.apply_seg_base(
+                    Some(SCR_ADDR),
+                    i.seg,
+                    1,
+                    false,
+                    guest_off,
+                    insn_nat_off,
+                    insn_cf_inv,
+                )?;
+                self.emit_load_ea(
+                    EaMode::DirectImm { base, imm: 0 },
+                    SCR_T1,
+                    1,
+                    guest_off,
+                    insn_nat_off,
+                    insn_cf_inv,
+                    kind::LOAD,
+                    INTENT_READ,
+                    RMW_NONE,
+                    seg,
+                    NONE32,
+                )?;
+                self.code.bfi(true, gpr(0), SCR_T1, 0, 8)?;
+            }
+
+            // LOOPNE (E0), LOOPE (E1), LOOP (E2), JECXZ/JRCXZ (E3)
+            0xe0..=0xe3 => {
+                let target = self.wrap_rip(next_rip.wrapping_add(i.imm));
+                let rcx = gpr(1);
+                if self.valid_branch_target(target) {
+                    if i.op != 0xe3 {
+                        self.code.sub_imm(pw, rcx, rcx, 1, false)?;
+                    }
+                    match i.op {
+                        0xe3 => {
+                            let br = self.code.cbz(pw, rcx, 0)?;
+                            self.push_exit_stub(br, target, ExitFlags::Ready)?;
+                        }
+                        0xe2 => {
+                            let br = self.code.cbnz(pw, rcx, 0)?;
+                            self.push_exit_stub(br, target, ExitFlags::Ready)?;
+                        }
+                        _ => {
+                            let skip = self.code.cbz(pw, rcx, 0)?;
+                            let cond = if i.op == 0xe1 { Cond::Eq } else { Cond::Ne };
+                            let br = self.code.b_cond(cond, 0)?;
+                            self.push_exit_stub(br, target, ExitFlags::Ready)?;
+                            let after = self.code.offset();
+                            self.code.patch_branch(skip, after)?;
+                        }
+                    }
+                } else {
+                    if self.pic {
+                        self.pic_reach = true;
+                        return Err(());
+                    }
+                    // Fault-class #GP(0) on a non-canonical taken target must leave RCX unmodified.
+                    let cnt = if i.op != 0xe3 {
+                        self.code.sub_imm(pw, SCR_T2, rcx, 1, false)?;
+                        SCR_T2
+                    } else {
+                        rcx
+                    };
+                    let inv1 = match i.op {
+                        0xe3 => self.code.cbnz(pw, cnt, 0)?,
+                        _ => self.code.cbz(pw, cnt, 0)?,
+                    };
+                    let inv2 = match i.op {
+                        0xe1 => Some(self.code.b_cond(Cond::Ne, 0)?),
+                        0xe0 => Some(self.code.b_cond(Cond::Eq, 0)?),
+                        _ => None,
+                    };
+                    self.mark_non_relocatable();
+                    self.code.load_u64(SCR_T1, target)?;
+                    let gbr = self.code.b(0)?;
+                    self.push_cold(ColdStub::Guard {
+                        branch_off: gbr,
+                        site: self.guard_site(guest_off, insn_nat_off, self.cf_inv, SCR_T1),
+                    })?;
+                    let skip = self.code.offset();
+                    self.code.patch_branch(inv1, skip)?;
+                    if let Some(b2) = inv2 {
+                        self.code.patch_branch(b2, skip)?;
+                    }
+                    if i.op != 0xe3 {
+                        self.code.mov_reg(pw, rcx, SCR_T2)?;
+                    }
+                }
             }
 
             // CALL rel32 (E8)
             0xe8 => {
-                let target = next_rip.wrapping_add(i.imm);
-                if canonical(target) {
+                let target = self.wrap_rip(next_rip.wrapping_add(i.imm));
+                if self.valid_branch_target(target) {
                     self.load_rip_reloc(SCR_T2, next_rip)?;
-                    self.emit_push64_pre(SCR_T2, guest_off, insn_nat_off, insn_cf_inv)?;
+                    self.emit_push_pre(SCR_T2, guest_off, insn_nat_off, insn_cf_inv)?;
                     self.ensure_cf_inverted(true)?;
                     self.emit_link_point(target)?;
                 } else {
@@ -3350,8 +3855,8 @@ impl<'a> Emitter<'a> {
 
             // JMP rel32 / rel8 (E9 / EB)
             0xe9 | 0xeb => {
-                let target = next_rip.wrapping_add(i.imm);
-                if canonical(target) {
+                let target = self.wrap_rip(next_rip.wrapping_add(i.imm));
+                if self.valid_branch_target(target) {
                     self.ensure_cf_inverted(true)?;
                     self.emit_link_point(target)?;
                 } else {
@@ -3393,7 +3898,7 @@ impl<'a> Emitter<'a> {
                 self.code.str_uimm(1, SCR_ADDR, STATE_REG, frame::DF)?;
             }
 
-            // Group 3: F6 / F7 (/0 TEST, /2 NOT, /3 NEG, /4 MUL, /5 IMUL)
+            // Group 3: F6 / F7 (/0 TEST, /2 NOT, /3 NEG, /4 MUL, /5 IMUL, /6 DIV, /7 IDIV)
             0xf6 | 0xf7 => {
                 self.emit_group3(i, bsize, guest_off, insn_nat_off, insn_cf_inv, next_rip, fl)?;
             }
@@ -3415,7 +3920,8 @@ impl<'a> Emitter<'a> {
             0x140..=0x14f => {
                 let cc = (i.op & 15) as u8;
                 let src = if i.mem() {
-                    let ea = self.prepare_ea(i, osz, next_rip, true, true)?;
+                    let ea = self.prepare_ea(i, osz, next_rip, true, true, false, guest_off, insn_nat_off, insn_cf_inv)?;
+                    let seg = self.mem_segment(i);
                     self.emit_load_ea(
                         ea,
                         SCR_T1,
@@ -3426,7 +3932,7 @@ impl<'a> Emitter<'a> {
                         kind::LOAD,
                         crate::code_object::INTENT_READ,
                         RMW_NONE,
-                        Self::mem_segment(i),
+                        seg,
                         NONE32,
                     )?;
                     SCR_T1
@@ -3475,7 +3981,8 @@ impl<'a> Emitter<'a> {
                 let cc = (i.op & 15) as u8;
                 if i.mem() {
                     self.emit_cond_byte_no_nzcv(cc, SCR_T2)?;
-                    let ea = self.prepare_ea(i, 1, next_rip, true, true)?;
+                    let ea = self.prepare_ea(i, 1, next_rip, true, true, true, guest_off, insn_nat_off, insn_cf_inv)?;
+                    let seg = self.mem_segment(i);
                     self.emit_store_ea(
                         ea,
                         SCR_T2,
@@ -3485,7 +3992,7 @@ impl<'a> Emitter<'a> {
                         insn_cf_inv,
                         kind::STORE,
                         RMW_NONE,
-                        Self::mem_segment(i),
+                        seg,
                         NONE32,
                     )?;
                 } else {
@@ -3499,6 +4006,27 @@ impl<'a> Emitter<'a> {
                 self.emit_bit_test(i, osz, guest_off, insn_nat_off, insn_cf_inv, next_rip, fl)?;
             }
 
+            // SHLD / SHRD (0F A4 / A5 / AC / AD)
+            0x1a4 | 0x1a5 | 0x1ac | 0x1ad => {
+                self.emit_shld_shrd(i, osz, guest_off, insn_nat_off, insn_cf_inv, next_rip, fl)?;
+            }
+
+            // LFENCE / MFENCE / SFENCE (0F AE /5..7, reg-only)
+            0x1ae => {
+                match i.group() {
+                    5 => {
+                        self.code.dmb_ishld()?;
+                    }
+                    6 => {
+                        self.code.dmb_ish()?;
+                    }
+                    7 => {
+                        self.code.dmb_ishst()?;
+                    }
+                    _ => return Err(()),
+                }
+            }
+
             // CMPXCHG (0F B0 / B1)
             0x1b0 | 0x1b1 => {
                 self.emit_cmpxchg(i, bsize, guest_off, insn_nat_off, insn_cf_inv, next_rip, fl)?;
@@ -3508,9 +4036,10 @@ impl<'a> Emitter<'a> {
             0x1b6 | 0x1b7 | 0x1be | 0x1bf => {
                 let ssize = if i.op & 1 == 0 { 1 } else { 2 };
                 let signed = i.op >= 0x1be;
+                let seg = self.mem_segment(i);
                 if !signed {
                     if i.mem() {
-                        let ea = self.prepare_ea(i, ssize, next_rip, true, true)?;
+                        let ea = self.prepare_ea(i, ssize, next_rip, true, true, false, guest_off, insn_nat_off, insn_cf_inv)?;
                         let comp = Self::completion_load(i.len, i.reg, false, osz, ssize, false);
                         let direct_dst = osz >= 4;
                         let rt = if direct_dst { gpr(i.reg) } else { SCR_T1 };
@@ -3524,7 +4053,7 @@ impl<'a> Emitter<'a> {
                             kind::LOAD,
                             INTENT_READ,
                             RMW_NONE,
-                            Self::mem_segment(i),
+                            seg,
                             comp,
                         )?;
                         if !direct_dst {
@@ -3545,7 +4074,7 @@ impl<'a> Emitter<'a> {
                     }
                 } else {
                     let src = if i.mem() {
-                        let ea = self.prepare_ea(i, ssize, next_rip, true, true)?;
+                        let ea = self.prepare_ea(i, ssize, next_rip, true, true, false, guest_off, insn_nat_off, insn_cf_inv)?;
                         let comp = Self::completion_load(i.len, i.reg, false, osz, ssize, true);
                         self.emit_load_ea(
                             ea,
@@ -3557,7 +4086,7 @@ impl<'a> Emitter<'a> {
                             kind::LOAD,
                             INTENT_READ,
                             RMW_NONE,
-                            Self::mem_segment(i),
+                            seg,
                             comp,
                         )?;
                         SCR_T1
@@ -3577,6 +4106,11 @@ impl<'a> Emitter<'a> {
                 }
             }
 
+            // POPCNT (F3 0F B8)
+            0x1b8 => {
+                self.emit_popcnt(i, osz, guest_off, insn_nat_off, insn_cf_inv, next_rip, fl)?;
+            }
+
             // BSF / BSR / TZCNT / LZCNT (0F BC / BD)
             0x1bc | 0x1bd => {
                 self.emit_bit_scan(i, osz, guest_off, insn_nat_off, insn_cf_inv, next_rip, fl)?;
@@ -3585,6 +4119,18 @@ impl<'a> Emitter<'a> {
             // XADD (0F C0 / C1)
             0x1c0 | 0x1c1 => {
                 self.emit_xadd(i, bsize, guest_off, insn_nat_off, insn_cf_inv, next_rip, fl)?;
+            }
+
+            // MOVNTI (0F C3)
+            0x1c3 => {
+                let msize = if i.w() { 8u8 } else { 4u8 };
+                let ea = self.prepare_ea_store(i, msize, next_rip, true, guest_off, insn_nat_off, insn_cf_inv)?;
+                self.emit_mov_store(i, ea, gpr(i.reg), msize, next_rip, guest_off, insn_nat_off, insn_cf_inv)?;
+            }
+
+            // CMPXCHG8B / CMPXCHG16B (0F C7 /1)
+            0x1c7 => {
+                self.emit_cmpxchg8b_16b(i, guest_off, insn_nat_off, insn_cf_inv, next_rip, fl)?;
             }
 
             // BSWAP r32 / r64 (0F C8..CF)
@@ -3612,10 +4158,10 @@ impl<'a> Emitter<'a> {
         next_rip: u64,
         fl: FlagInfo,
     ) -> Result<(), ()> {
-        let seg = Self::mem_segment(i);
+        let seg = self.mem_segment(i);
         if i.lock {
             // LOCK {ADD, OR, AND, SUB, XOR} [mem], src
-            let ea = self.prepare_ea(i, size, next_rip, false, false)?;
+            let ea = self.prepare_ea(i, size, next_rip, false, false, true, guest_off, insn_nat_off, insn_cf_inv)?;
             let base = match ea {
                 EaMode::DirectImm { base, .. } => base,
                 EaMode::DirectIndex { .. } => unreachable!(),
@@ -3675,9 +4221,9 @@ impl<'a> Emitter<'a> {
 
         // Unlocked RMW or CMP [mem], rhs
         let ea = if alu.writes_dst() {
-            self.prepare_ea_store(i, size, next_rip, true)?
+            self.prepare_ea_store(i, size, next_rip, true, guest_off, insn_nat_off, insn_cf_inv)?
         } else {
-            self.prepare_ea(i, size, next_rip, true, true)?
+            self.prepare_ea(i, size, next_rip, true, true, false, guest_off, insn_nat_off, insn_cf_inv)?
         };
         let intent = if alu.writes_dst() {
             crate::code_object::INTENT_WRITE
@@ -3743,13 +4289,13 @@ impl<'a> Emitter<'a> {
         next_rip: u64,
         fl: FlagInfo,
     ) -> Result<(), ()> {
-        let seg = Self::mem_segment(i);
+        let seg = self.mem_segment(i);
         match i.group() {
             0 | 1 => {
                 // TEST r/m, imm
                 let imm = i.imm & size_mask(size);
                 let lhs = if i.mem() {
-                    let ea = self.prepare_ea(i, size, next_rip, true, true)?;
+                    let ea = self.prepare_ea(i, size, next_rip, true, true, false, guest_off, insn_nat_off, insn_cf_inv)?;
                     self.emit_load_ea(
                         ea,
                         SCR_T1,
@@ -3772,7 +4318,7 @@ impl<'a> Emitter<'a> {
             2 => {
                 // NOT r/m (no flags)
                 if i.mem() && i.lock {
-                    let ea = self.prepare_ea(i, size, next_rip, false, false)?;
+                    let ea = self.prepare_ea(i, size, next_rip, false, false, true, guest_off, insn_nat_off, insn_cf_inv)?;
                     let base = match ea {
                         EaMode::DirectImm { base, .. } => base,
                         EaMode::DirectIndex { .. } => unreachable!(),
@@ -3806,7 +4352,7 @@ impl<'a> Emitter<'a> {
                         located: 1,
                     })?;
                 } else if i.mem() {
-                    let ea = self.prepare_ea_store(i, size, next_rip, true)?;
+                    let ea = self.prepare_ea_store(i, size, next_rip, true, guest_off, insn_nat_off, insn_cf_inv)?;
                     self.emit_load_ea(
                         ea,
                         SCR_T1,
@@ -3844,7 +4390,7 @@ impl<'a> Emitter<'a> {
             3 => {
                 // NEG r/m
                 if i.mem() {
-                    let ea = self.prepare_ea_store(i, size, next_rip, true)?;
+                    let ea = self.prepare_ea_store(i, size, next_rip, true, guest_off, insn_nat_off, insn_cf_inv)?;
                     self.emit_load_ea(
                         ea,
                         SCR_T1,
@@ -3890,7 +4436,7 @@ impl<'a> Emitter<'a> {
                 // 1-op MUL / IMUL
                 let signed = i.group() == 5;
                 let src = if i.mem() {
-                    let ea = self.prepare_ea(i, size, next_rip, true, true)?;
+                    let ea = self.prepare_ea(i, size, next_rip, true, true, false, guest_off, insn_nat_off, insn_cf_inv)?;
                     self.emit_load_ea(
                         ea,
                         SCR_T1,
@@ -3910,6 +4456,10 @@ impl<'a> Emitter<'a> {
                 };
                 self.emit_mul_1op(signed, size, src, fl)?;
             }
+            6 | 7 => {
+                // 1-op DIV / IDIV
+                self.emit_div(i, i.group() == 7, size, guest_off, insn_nat_off, insn_cf_inv, next_rip)?;
+            }
             _ => return Err(()),
         }
         Ok(())
@@ -3926,13 +4476,15 @@ impl<'a> Emitter<'a> {
         next_rip: u64,
         fl: FlagInfo,
     ) -> Result<bool, ()> {
-        let seg = Self::mem_segment(i);
+        let seg = self.mem_segment(i);
+        let psize = self.ptr_size();
+        let pw = self.ptr_wide();
         match i.group() {
             0 | 1 => {
                 // INC / DEC
                 let is_dec = i.group() == 1;
                 if i.mem() && i.lock {
-                    let ea = self.prepare_ea(i, size, next_rip, false, false)?;
+                    let ea = self.prepare_ea(i, size, next_rip, false, false, true, guest_off, insn_nat_off, insn_cf_inv)?;
                     let base = match ea {
                         EaMode::DirectImm { base, .. } => base,
                         EaMode::DirectIndex { .. } => unreachable!(),
@@ -3975,7 +4527,7 @@ impl<'a> Emitter<'a> {
                         self.emit_inc_dec_flags(is_dec, size, SCR_T2, SCR_T1, fl)?;
                     }
                 } else if i.mem() {
-                    let ea = self.prepare_ea_store(i, size, next_rip, true)?;
+                    let ea = self.prepare_ea_store(i, size, next_rip, true, guest_off, insn_nat_off, insn_cf_inv)?;
                     self.emit_load_ea(
                         ea,
                         SCR_T1,
@@ -4023,43 +4575,12 @@ impl<'a> Emitter<'a> {
                 Ok(false)
             }
             2 | 4 => {
-                // CALL r/m64 (2) / JMP r/m64 (4)
+                // CALL r/m (2) / JMP r/m (4)
                 if i.mem() {
-                    let ea = self.prepare_ea(i, 8, next_rip, true, true)?;
+                    let ea = self.prepare_ea(i, psize, next_rip, true, true, false, guest_off, insn_nat_off, insn_cf_inv)?;
                     self.emit_load_ea(
                         ea,
                         SCR_T1,
-                        8,
-                        guest_off,
-                        insn_nat_off,
-                        insn_cf_inv,
-                        kind::LOAD,
-                        crate::code_object::INTENT_READ,
-                        RMW_NONE,
-                        seg,
-                        NONE32,
-                    )?;
-                } else {
-                    self.code.mov_reg(true, SCR_T1, gpr(i.rm))?;
-                }
-                self.emit_canonical_guard(SCR_T1, guest_off, insn_nat_off, insn_cf_inv)?;
-                if i.group() == 2 {
-                    self.load_rip_reloc(SCR_T2, next_rip)?;
-                    self.emit_push64_pre(SCR_T2, guest_off, insn_nat_off, insn_cf_inv)?;
-                }
-                self.ensure_cf_inverted(true)?;
-                self.code.mov_reg(true, 0, SCR_T1)?;
-                self.dispatch_exit = self.code.b(0)?;
-                Ok(true)
-            }
-            6 => {
-                // PUSH r/m
-                let psize = if i.opsize && !i.w() { 2 } else { 8 };
-                if i.mem() {
-                    let ea = self.prepare_ea(i, psize, next_rip, true, true)?;
-                    self.emit_load_ea(
-                        ea,
-                        SCR_T2,
                         psize,
                         guest_off,
                         insn_nat_off,
@@ -4071,13 +4592,46 @@ impl<'a> Emitter<'a> {
                         NONE32,
                     )?;
                 } else {
-                    self.read_reg(SCR_T2, i.rm, psize, i.rex, false)?;
+                    self.code.mov_reg(pw, SCR_T1, gpr(i.rm))?;
                 }
-                if psize == 8 {
-                    self.emit_push64_pre(SCR_T2, guest_off, insn_nat_off, insn_cf_inv)?;
+                if !self.bits32 {
+                    self.emit_canonical_guard(SCR_T1, guest_off, insn_nat_off, insn_cf_inv)?;
+                }
+                if i.group() == 2 {
+                    self.load_rip_reloc(SCR_T2, next_rip)?;
+                    self.emit_push_pre(SCR_T2, guest_off, insn_nat_off, insn_cf_inv)?;
+                }
+                self.ensure_cf_inverted(true)?;
+                self.code.mov_reg(pw, 0, SCR_T1)?;
+                self.dispatch_exit = self.code.b(0)?;
+                Ok(true)
+            }
+            6 => {
+                // PUSH r/m
+                let push_sz = if i.opsize && !i.w() { 2 } else { psize };
+                if i.mem() {
+                    let ea = self.prepare_ea(i, push_sz, next_rip, true, true, false, guest_off, insn_nat_off, insn_cf_inv)?;
+                    self.emit_load_ea(
+                        ea,
+                        SCR_T2,
+                        push_sz,
+                        guest_off,
+                        insn_nat_off,
+                        insn_cf_inv,
+                        kind::LOAD,
+                        crate::code_object::INTENT_READ,
+                        RMW_NONE,
+                        seg,
+                        NONE32,
+                    )?;
+                } else {
+                    self.read_reg(SCR_T2, i.rm, push_sz, i.rex, false)?;
+                }
+                if push_sz == psize {
+                    self.emit_push_pre(SCR_T2, guest_off, insn_nat_off, insn_cf_inv)?;
                 } else {
                     let need_split = !self.is_aligned(4);
-                    self.code.sub_imm(true, SCR_ADDR, gpr(4), u16::from(psize), false)?;
+                    self.code.sub_imm(pw, SCR_ADDR, gpr(4), u16::from(push_sz), false)?;
                     let push_ea = EaMode::DirectImm {
                         base: SCR_ADDR,
                         imm: 0,
@@ -4085,7 +4639,7 @@ impl<'a> Emitter<'a> {
                     self.emit_store_ea_raw(
                         push_ea,
                         SCR_T2,
-                        psize,
+                        push_sz,
                         guest_off,
                         insn_nat_off,
                         insn_cf_inv,
@@ -4096,7 +4650,7 @@ impl<'a> Emitter<'a> {
                         false,
                         need_split,
                     )?;
-                    self.code.mov_reg(true, gpr(4), SCR_ADDR)?;
+                    self.code.mov_reg(pw, gpr(4), SCR_ADDR)?;
                 }
                 Ok(false)
             }
@@ -4392,7 +4946,10 @@ impl<'a> Emitter<'a> {
         fl: FlagInfo,
     ) -> Result<(), ()> {
         let g = i.group();
-        let seg = Self::mem_segment(i);
+        if matches!(g, 2 | 3) {
+            return self.emit_rcl_rcr(i, g == 3, size, guest_off, insn_nat_off, insn_cf_inv, next_rip, fl);
+        }
+        let seg = self.mem_segment(i);
         let cmask: u32 = if size == 8 { 63 } else { 31 };
         let by_cl = matches!(i.op, 0xd2 | 0xd3);
         if !by_cl && !i.mem() && size >= 4 {
@@ -4409,7 +4966,7 @@ impl<'a> Emitter<'a> {
         // Read destination (memory or register) into SCR_T1 before checking count == 0
         // because RMW memory still faults on read-only/unmapped pages when count == 0.
         let mem_ea = if i.mem() {
-            let ea = self.prepare_ea_store(i, size, next_rip, !by_cl)?;
+            let ea = self.prepare_ea_store(i, size, next_rip, !by_cl, guest_off, insn_nat_off, insn_cf_inv)?;
             self.emit_load_ea(
                 ea,
                 SCR_T1,
@@ -4877,15 +5434,17 @@ impl<'a> Emitter<'a> {
         };
         let bits = u32::from(size) * 8;
         let bit_mask_bits = u64::from(bits - 1);
-        let seg = Self::mem_segment(i);
+        let seg = self.mem_segment(i);
         let is_imm = i.op == 0x1ba;
 
         if i.mem() {
-            // Compute base EA (copying to `SCR_ADDR` when shifted by a register bit index).
-            let mut ea_base = self.compute_ea(i, next_rip, 0, true)?;
+            let writes = kind_op != 0;
+            // Compute base offset first, add bit-index word offset if non-immediate, then apply FS/GS base & limit check.
+            let mut ea_base = self.compute_ea_raw(i, next_rip, 0, None)?;
             if !is_imm {
+                let pw = self.ptr_wide();
                 if ea_base != SCR_ADDR {
-                    self.code.mov_reg(true, SCR_ADDR, ea_base)?;
+                    self.code.mov_reg(pw, SCR_ADDR, ea_base)?;
                     ea_base = SCR_ADDR;
                 }
                 let sh = bits.trailing_zeros() as u8;
@@ -4903,8 +5462,17 @@ impl<'a> Emitter<'a> {
                 }
                 self.code.asr_imm(true, SCR_T3, SCR_T3, sh)?;
                 self.code
-                    .add_shifted(true, SCR_ADDR, SCR_ADDR, SCR_T3, Shift::Lsl, sh - 3)?;
+                    .add_shifted(pw, SCR_ADDR, SCR_ADDR, SCR_T3, Shift::Lsl, sh - 3)?;
             }
+            ea_base = self.apply_seg_base(
+                Some(ea_base),
+                i.seg,
+                size,
+                writes,
+                guest_off,
+                insn_nat_off,
+                insn_cf_inv,
+            )?;
 
             if i.lock {
                 if is_imm {
@@ -5093,10 +5661,10 @@ impl<'a> Emitter<'a> {
         fl: FlagInfo,
     ) -> Result<(), ()> {
         let rax = gpr(0);
-        let seg = Self::mem_segment(i);
+        let seg = self.mem_segment(i);
         if i.mem() {
             if i.lock {
-                let ea = self.prepare_ea(i, size, next_rip, false, false)?;
+                let ea = self.prepare_ea(i, size, next_rip, false, false, true, guest_off, insn_nat_off, insn_cf_inv)?;
                 let base = match ea {
                     EaMode::DirectImm { base, .. } => base,
                     EaMode::DirectIndex { .. } => unreachable!(),
@@ -5150,7 +5718,7 @@ impl<'a> Emitter<'a> {
             }
 
             // Unlocked CMPXCHG [mem], r
-            let ea = self.prepare_ea_store(i, size, next_rip, true)?;
+            let ea = self.prepare_ea_store(i, size, next_rip, true, guest_off, insn_nat_off, insn_cf_inv)?;
             self.emit_load_ea(
                 ea,
                 SCR_T1,
@@ -5243,10 +5811,10 @@ impl<'a> Emitter<'a> {
         next_rip: u64,
         fl: FlagInfo,
     ) -> Result<(), ()> {
-        let seg = Self::mem_segment(i);
+        let seg = self.mem_segment(i);
         if i.mem() {
             if i.lock {
-                let ea = self.prepare_ea(i, size, next_rip, false, false)?;
+                let ea = self.prepare_ea(i, size, next_rip, false, false, true, guest_off, insn_nat_off, insn_cf_inv)?;
                 let base = match ea {
                     EaMode::DirectImm { base, .. } => base,
                     EaMode::DirectIndex { .. } => unreachable!(),
@@ -5289,7 +5857,7 @@ impl<'a> Emitter<'a> {
             }
 
             // Unlocked XADD [mem], r
-            let ea = self.prepare_ea_store(i, size, next_rip, true)?;
+            let ea = self.prepare_ea_store(i, size, next_rip, true, guest_off, insn_nat_off, insn_cf_inv)?;
             self.emit_load_ea(
                 ea,
                 SCR_T1,
@@ -5348,9 +5916,9 @@ impl<'a> Emitter<'a> {
         next_rip: u64,
         fl: FlagInfo,
     ) -> Result<(), ()> {
-        let seg = Self::mem_segment(i);
+        let seg = self.mem_segment(i);
         let src = if i.mem() {
-            let ea = self.prepare_ea(i, size, next_rip, true, true)?;
+            let ea = self.prepare_ea(i, size, next_rip, true, true, false, guest_off, insn_nat_off, insn_cf_inv)?;
             self.emit_load_ea(
                 ea,
                 SCR_T1,
@@ -5454,13 +6022,13 @@ impl<'a> Emitter<'a> {
         if !self.sse_enabled {
             return Err(());
         }
-        let seg = Self::mem_segment(i);
+        let seg = self.mem_segment(i);
         match i.op {
             // XORPS (0F 57), XORPD (66 0F 57), PXOR (66 0F EF)
             0x157 | 0x1ef => {
                 let vd = xmm(i.reg);
                 if i.mem() {
-                    let ea = self.prepare_ea_aligned16(i, next_rip)?;
+                    let ea = self.prepare_ea_aligned16(i, next_rip, false, guest_off, insn_nat_off, insn_cf_inv)?;
                     let base = match ea {
                         EaMode::DirectImm { base, .. } => base,
                         EaMode::DirectIndex { .. } => unreachable!(),
@@ -5524,7 +6092,7 @@ impl<'a> Emitter<'a> {
                     }
                 } else if is_store {
                     if aligned16 {
-                        let ea = self.prepare_ea_aligned16(i, next_rip)?;
+                        let ea = self.prepare_ea_aligned16(i, next_rip, true, guest_off, insn_nat_off, insn_cf_inv)?;
                         let base = match ea {
                             EaMode::DirectImm { base, .. } => base,
                             EaMode::DirectIndex { .. } => unreachable!(),
@@ -5553,7 +6121,7 @@ impl<'a> Emitter<'a> {
                             },
                         })?;
                     } else {
-                        let ea = self.prepare_ea_store(i, scalar_bytes, next_rip, true)?;
+                        let ea = self.prepare_ea_store(i, scalar_bytes, next_rip, true, guest_off, insn_nat_off, insn_cf_inv)?;
                         self.emit_store_ea_for_insn(
                             i,
                             ea,
@@ -5570,7 +6138,7 @@ impl<'a> Emitter<'a> {
                         )?;
                     }
                 } else if aligned16 {
-                    let ea = self.prepare_ea_aligned16(i, next_rip)?;
+                    let ea = self.prepare_ea_aligned16(i, next_rip, false, guest_off, insn_nat_off, insn_cf_inv)?;
                     let base = match ea {
                         EaMode::DirectImm { base, .. } => base,
                         EaMode::DirectIndex { .. } => unreachable!(),
@@ -5599,7 +6167,7 @@ impl<'a> Emitter<'a> {
                         },
                     })?;
                 } else {
-                    let ea = self.prepare_ea(i, scalar_bytes, next_rip, true, true)?;
+                    let ea = self.prepare_ea(i, scalar_bytes, next_rip, true, true, false, guest_off, insn_nat_off, insn_cf_inv)?;
                     self.emit_load_ea_raw(
                         ea,
                         dst,
@@ -5621,7 +6189,7 @@ impl<'a> Emitter<'a> {
                 let size = if i.w() { 8u8 } else { 4u8 };
                 let vd = xmm(i.reg);
                 if i.mem() {
-                    let ea = self.prepare_ea(i, size, next_rip, true, true)?;
+                    let ea = self.prepare_ea(i, size, next_rip, true, true, false, guest_off, insn_nat_off, insn_cf_inv)?;
                     self.emit_load_ea_raw(
                         ea,
                         vd,
@@ -5647,7 +6215,7 @@ impl<'a> Emitter<'a> {
                 if i.rep == 0xf3 {
                     let vd = xmm(i.reg);
                     if i.mem() {
-                        let ea = self.prepare_ea(i, 8, next_rip, true, true)?;
+                        let ea = self.prepare_ea(i, 8, next_rip, true, true, false, guest_off, insn_nat_off, insn_cf_inv)?;
                         self.emit_load_ea_raw(
                             ea,
                             vd,
@@ -5669,7 +6237,7 @@ impl<'a> Emitter<'a> {
                     let size = if i.w() { 8u8 } else { 4u8 };
                     let vs = xmm(i.reg);
                     if i.mem() {
-                        let ea = self.prepare_ea_store(i, size, next_rip, true)?;
+                        let ea = self.prepare_ea_store(i, size, next_rip, true, guest_off, insn_nat_off, insn_cf_inv)?;
                         self.emit_store_ea_for_insn(
                             i,
                             ea,
@@ -5695,7 +6263,7 @@ impl<'a> Emitter<'a> {
             0x1d6 => {
                 let vs = xmm(i.reg);
                 if i.mem() {
-                    let ea = self.prepare_ea_store(i, 8, next_rip, true)?;
+                    let ea = self.prepare_ea_store(i, 8, next_rip, true, guest_off, insn_nat_off, insn_cf_inv)?;
                     self.emit_store_ea_for_insn(
                         i,
                         ea,
@@ -5715,6 +6283,948 @@ impl<'a> Emitter<'a> {
                 }
             }
             _ => return Err(()),
+        }
+        Ok(())
+    }
+
+    // ---- DIV / IDIV (F6 /6..7, F7 /6..7) ----
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_div(
+        &mut self,
+        i: &Insn,
+        signed: bool,
+        size: u8,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+        next_rip: u64,
+    ) -> Result<(), ()> {
+        let seg = self.mem_segment(i);
+        let div_src = if i.mem() {
+            let ea = self.prepare_ea(i, size, next_rip, true, true, false, guest_off, insn_nat_off, insn_cf_inv)?;
+            self.emit_load_ea(
+                ea,
+                SCR_T3,
+                size,
+                guest_off,
+                insn_nat_off,
+                insn_cf_inv,
+                kind::LOAD,
+                INTENT_READ,
+                RMW_NONE,
+                seg,
+                NONE32,
+            )?;
+            SCR_T3
+        } else {
+            self.reg_or_tmp(SCR_T3, i.rm, size, i.rex, size < 4)?
+        };
+        let make_div_site = || Site {
+            native_offset: 0,
+            guest_offset: guest_off,
+            guest_offset2: NONE32,
+            insn_native_offset: insn_nat_off,
+            imm: 0,
+            kind: kind::DIVIDE,
+            width: 0,
+            intent: INTENT_READ,
+            rmw: RMW_NONE,
+            segment: SEG_DS,
+            base_reg: NO_REG,
+            index_reg: NO_REG,
+            extend: EXT_NONE,
+            shift: 0,
+            writeback: WB_NONE,
+            writeback_delta: 0,
+            data_reg: [0, 0],
+            data_class: CLASS_GPR,
+            nzcv: 0,
+            cf_inverted: insn_cf_inv as u8,
+            flags_written_before: 0,
+            ordering: ORD_PLAIN,
+            completed_effects: EFFECTS_NONE,
+            located: 1,
+        };
+        let rax = gpr(0);
+        let rdx = gpr(2);
+
+        // 64-bit DIV/IDIV (128/64): call existing in-frame resident helper `svc::DIV_U` / `svc::DIV_S`.
+        if size == 8 {
+            self.code.mov_reg(true, 0, rdx)?;
+            self.code.mov_reg(true, 1, rax)?;
+            self.code.mov_reg(true, 2, div_src)?;
+            self.code.svc(if signed { svc::DIV_S } else { svc::DIV_U })?;
+            let br_de = self.code.cbnz(true, 2, 0)?;
+            self.push_cold(ColdStub::Divide {
+                branch_off: br_de,
+                branch_off2: None,
+                site: make_div_site(),
+            })?;
+            self.code.mov_reg(true, rax, 0)?;
+            self.code.mov_reg(true, rdx, 1)?;
+            return Ok(());
+        }
+
+        // 8-, 16-, and 32-bit DIV/IDIV run inline in 64-bit AArch64 without touching NZCV!
+        // Divisor -> SCR_T3 (sign- or zero-extended to 64-bit).
+        match (size, signed) {
+            (1, false) => {
+                self.code.uxtb(false, SCR_T3, div_src)?;
+            }
+            (1, true) => {
+                self.code.sxtb(true, SCR_T3, div_src)?;
+            }
+            (2, false) => {
+                self.code.uxth(false, SCR_T3, div_src)?;
+            }
+            (2, true) => {
+                self.code.sxth(true, SCR_T3, div_src)?;
+            }
+            (4, false) => {
+                self.code.mov_reg(false, SCR_T3, div_src)?;
+            }
+            _ => {
+                self.code.sxtw(SCR_T3, div_src)?;
+            }
+        }
+        let br_zero = self.code.cbz(true, SCR_T3, 0)?;
+
+        // Dividend -> SCR_T1 (sign- or zero-extended to 64-bit).
+        match (size, signed) {
+            (1, false) => {
+                self.code.uxth(false, SCR_T1, rax)?;
+            }
+            (1, true) => {
+                self.code.sxth(true, SCR_T1, rax)?;
+            }
+            (2, false) => {
+                self.code.uxth(false, SCR_T1, rax)?;
+                self.code.bfi(false, SCR_T1, rdx, 16, 16)?;
+            }
+            (2, true) => {
+                self.code.uxth(false, SCR_T1, rax)?;
+                self.code.bfi(false, SCR_T1, rdx, 16, 16)?;
+                self.code.sxtw(SCR_T1, SCR_T1)?;
+            }
+            _ => {
+                // 32-bit: EDX:EAX -> 64-bit xSCR_T1 (signed and unsigned use identical 64-bit two's complement!).
+                self.code.mov_reg(false, SCR_T1, rax)?;
+                self.code.orr_shifted(true, SCR_T1, SCR_T1, rdx, Shift::Lsl, 32)?;
+            }
+        }
+
+        // Quotient in SCR_T2, remainder in SCR_T4.
+        if signed {
+            self.code.sdiv(true, SCR_T2, SCR_T1, SCR_T3)?;
+        } else {
+            self.code.udiv(true, SCR_T2, SCR_T1, SCR_T3)?;
+        }
+        // Check quotient fits in `size` without touching NZCV!
+        if signed {
+            match size {
+                1 => {
+                    self.code.sxtb(true, SCR_T4, SCR_T2)?;
+                }
+                2 => {
+                    self.code.sxth(true, SCR_T4, SCR_T2)?;
+                }
+                _ => {
+                    self.code.sxtw(SCR_T4, SCR_T2)?;
+                }
+            }
+            self.code.eor_shifted(true, SCR_T4, SCR_T4, SCR_T2, Shift::Lsl, 0)?;
+        } else {
+            self.code.lsr_imm(true, SCR_T4, SCR_T2, size * 8)?;
+        }
+        let br_ov = self.code.cbnz(true, SCR_T4, 0)?;
+        self.push_cold(ColdStub::Divide {
+            branch_off: br_zero,
+            branch_off2: Some(br_ov),
+            site: make_div_site(),
+        })?;
+
+        self.code.msub(true, SCR_T4, SCR_T2, SCR_T3, SCR_T1)?;
+        match size {
+            1 => {
+                self.code.bfi(true, rax, SCR_T2, 0, 8)?;
+                self.code.bfi(true, rax, SCR_T4, 8, 8)?;
+            }
+            2 => {
+                self.code.bfi(true, rax, SCR_T2, 0, 16)?;
+                self.code.bfi(true, rdx, SCR_T4, 0, 16)?;
+            }
+            _ => {
+                self.code.mov_reg(false, rax, SCR_T2)?;
+                self.code.mov_reg(false, rdx, SCR_T4)?;
+            }
+        }
+        Ok(())
+    }
+
+    // ---- PUSHF / SAHF / LAHF ----
+
+    fn emit_lahf(&mut self) -> Result<(), ()> {
+        // AH = SF(7) | ZF(6) | 0(5) | AF(4) | 0(3) | PF(2) | 1(1) | CF(0). Never touches NZCV.
+        self.code.mrs_nzcv(SCR_T1)?;
+        self.code.movz(false, SCR_T2, 0x02, 0)?;
+        // CF = (NZCV >> 29 & 1) ^ cf_inv
+        self.code.ubfx(false, SCR_T3, SCR_T1, 29, 1)?;
+        if self.cf_inv {
+            self.code.eor_imm(false, SCR_T3, SCR_T3, 1)?;
+        }
+        self.code.orr_shifted(false, SCR_T2, SCR_T2, SCR_T3, Shift::Lsl, 0)?;
+        // ZF (bit 30 -> 6) and SF (bit 31 -> 7)
+        self.code.ubfx(false, SCR_T3, SCR_T1, 30, 2)?;
+        self.code.orr_shifted(false, SCR_T2, SCR_T2, SCR_T3, Shift::Lsl, 6)?;
+        // AF = (AF_REG ^ PF_REG) & 0x10
+        self.code.eor_shifted(false, SCR_T3, AF_REG, PF_REG, Shift::Lsl, 0)?;
+        self.code.and_imm(false, SCR_T3, SCR_T3, 0x10)?;
+        self.code.orr_shifted(false, SCR_T2, SCR_T2, SCR_T3, Shift::Lsl, 0)?;
+        // PF = (parity_odd(PF_REG) ^ 1) << 2
+        self.compute_pf_bit_in_t3()?;
+        self.code.eor_imm(false, SCR_T3, SCR_T3, 1)?;
+        self.code.and_imm(false, SCR_T3, SCR_T3, 1)?;
+        self.code.orr_shifted(false, SCR_T2, SCR_T2, SCR_T3, Shift::Lsl, 2)?;
+        self.code.bfi(true, gpr(0), SCR_T2, 8, 8)?;
+        Ok(())
+    }
+
+    fn emit_sahf(&mut self) -> Result<(), ()> {
+        // Load SF(7), ZF(6), AF(4), PF(2), CF(0) from AH; OF preserved.
+        self.code.ubfx(false, SCR_T1, gpr(0), 8, 8)?;
+        // N = bit 7, Z = bit 6 (`rmif(SCR_T1, 4, 0b1100)` rotates right by 4 so bits 7,6 land on N,Z).
+        self.code.rmif(SCR_T1, 4, 12)?;
+        // C = bit 0 (`cf_inv = false`).
+        self.code.rmif(SCR_T1, 63, 2)?;
+        self.cf_inv = false;
+        // PF_REG = pf ^ 1 (parity(PF_REG) == pf)
+        self.code.ubfx(false, SCR_T2, SCR_T1, 2, 1)?;
+        self.code.eor_imm(false, PF_REG, SCR_T2, 1)?;
+        // AF_REG = (AH & 0x10) ^ PF_REG
+        self.code.and_imm(false, SCR_T2, SCR_T1, 0x10)?;
+        self.code.eor_shifted(false, AF_REG, SCR_T2, PF_REG, Shift::Lsl, 0)?;
+        Ok(())
+    }
+
+    fn emit_pushf(
+        &mut self,
+        i: &Insn,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+    ) -> Result<(), ()> {
+        let psize = self.ptr_size();
+        let pw = self.ptr_wide();
+        let size = if i.opsize && !i.w() { 2 } else { psize };
+        // Build RFLAGS in SCR_T2 without touching NZCV (safe if the stack store faults).
+        self.code.mrs_nzcv(SCR_T1)?;
+        self.code.movz(false, SCR_T2, 0x02, 0)?;
+        // CF -> bit 0
+        self.code.ubfx(false, SCR_T3, SCR_T1, 29, 1)?;
+        if self.cf_inv {
+            self.code.eor_imm(false, SCR_T3, SCR_T3, 1)?;
+        }
+        self.code.orr_shifted(false, SCR_T2, SCR_T2, SCR_T3, Shift::Lsl, 0)?;
+        // ZF (bit 30 -> 6), SF (bit 31 -> 7)
+        self.code.ubfx(false, SCR_T3, SCR_T1, 30, 2)?;
+        self.code.orr_shifted(false, SCR_T2, SCR_T2, SCR_T3, Shift::Lsl, 6)?;
+        // OF (bit 28 -> 11)
+        self.code.ubfx(false, SCR_T3, SCR_T1, 28, 1)?;
+        self.code.orr_shifted(false, SCR_T2, SCR_T2, SCR_T3, Shift::Lsl, 11)?;
+        // AF -> bit 4
+        self.code.eor_shifted(false, SCR_T3, AF_REG, PF_REG, Shift::Lsl, 0)?;
+        self.code.and_imm(false, SCR_T3, SCR_T3, 0x10)?;
+        self.code.orr_shifted(false, SCR_T2, SCR_T2, SCR_T3, Shift::Lsl, 0)?;
+        // PF -> bit 2
+        self.compute_pf_bit_in_t3()?;
+        self.code.eor_imm(false, SCR_T3, SCR_T3, 1)?;
+        self.code.and_imm(false, SCR_T3, SCR_T3, 1)?;
+        self.code.orr_shifted(false, SCR_T2, SCR_T2, SCR_T3, Shift::Lsl, 2)?;
+        // TF(8), IF(9), DF(10: bit 7 of byte), IOPL(13:12), NT(14) from guest-state page
+        self.code.ldr_uimm(1, SCR_T3, STATE_REG, frame::FLAGS + 8)?;
+        self.code.orr_shifted(false, SCR_T2, SCR_T2, SCR_T3, Shift::Lsl, 8)?;
+        self.code.ldr_uimm(1, SCR_T3, STATE_REG, frame::IF)?;
+        self.code.orr_shifted(false, SCR_T2, SCR_T2, SCR_T3, Shift::Lsl, 9)?;
+        self.code.ldr_uimm(1, SCR_T3, STATE_REG, frame::DF)?;
+        self.code.lsr_imm(false, SCR_T3, SCR_T3, 7)?;
+        self.code.orr_shifted(false, SCR_T2, SCR_T2, SCR_T3, Shift::Lsl, 10)?;
+        self.code.ldr_uimm(1, SCR_T3, STATE_REG, frame::FLAGS + 12)?;
+        self.code.orr_shifted(false, SCR_T2, SCR_T2, SCR_T3, Shift::Lsl, 12)?;
+        self.code.ldr_uimm(1, SCR_T3, STATE_REG, frame::FLAGS + 14)?;
+        self.code.orr_shifted(false, SCR_T2, SCR_T2, SCR_T3, Shift::Lsl, 14)?;
+        if size > 2 {
+            // AC(18), VIF(19), VIP(20), ID(21); RF(16) and VM(17) are always pushed as 0.
+            for bit in [18u32, 19, 20, 21] {
+                self.code.ldr_uimm(1, SCR_T3, STATE_REG, frame::FLAGS + bit)?;
+                self.code.orr_shifted(false, SCR_T2, SCR_T2, SCR_T3, Shift::Lsl, bit as u8)?;
+            }
+        }
+        if size == psize {
+            self.emit_push_pre(SCR_T2, guest_off, insn_nat_off, insn_cf_inv)?;
+        } else {
+            let need_split = !self.is_aligned(4);
+            self.code.sub_imm(pw, SCR_ADDR, gpr(4), u16::from(size), false)?;
+            self.emit_store_ea_raw(
+                EaMode::DirectImm { base: SCR_ADDR, imm: 0 },
+                SCR_T2,
+                size,
+                guest_off,
+                insn_nat_off,
+                insn_cf_inv,
+                kind::PUSH,
+                RMW_NONE,
+                SEG_SS,
+                NONE32,
+                false,
+                need_split,
+            )?;
+            self.code.mov_reg(pw, gpr(4), SCR_ADDR)?;
+        }
+        Ok(())
+    }
+
+    // ---- REP / String Helper (A4..A7, AA..AF -> inline brk #18) ----
+
+    fn emit_string_op(
+        &mut self,
+        i: &Insn,
+        size: u8,
+        guest_off: u32,
+        insn_nat_off: u32,
+    ) -> Result<(), ()> {
+        let op = match i.op {
+            0xa4 | 0xa5 => StringOp::Movs,
+            0xa6 | 0xa7 => StringOp::Cmps,
+            0xaa | 0xab => StringOp::Stos,
+            0xac | 0xad => StringOp::Lods,
+            _ => StringOp::Scas,
+        };
+        let repeat = match i.rep {
+            0 => STRING_REP_NONE,
+            0xf3 => STRING_REP,
+            0xf2 if matches!(op, StringOp::Cmps | StringOp::Scas) => STRING_REPNE,
+            _ => STRING_REP,
+        };
+        let src_seg = if matches!(op, StringOp::Stos | StringOp::Scas) {
+            SREG_DS as u8
+        } else {
+            match i.seg {
+                Seg::Es => SREG_ES as u8,
+                Seg::Cs => SREG_CS as u8,
+                Seg::Ss => SREG_SS as u8,
+                Seg::Fs => SREG_FS as u8,
+                Seg::Gs => SREG_GS as u8,
+                Seg::None | Seg::Ds => SREG_DS as u8,
+            }
+        };
+        let sc = StringCompletion {
+            length: i.len,
+            op,
+            width: size,
+            repeat,
+            addr32: false,
+            src_seg,
+        };
+        // Canonicalize cf_inv = true before `cbz`/`brk #18` so both the zero-count skip path
+        // and the resident `tier0_string_op` resume path agree on cf_inv = true.
+        self.ensure_cf_inverted(true)?;
+        if repeat != STRING_REP_NONE {
+            self.code.cbz(self.ptr_wide(), gpr(1), 2)?;
+        }
+        let nat_off = self.code.brk(18)?;
+        self.push_site(Site {
+            native_offset: nat_off,
+            guest_offset: guest_off,
+            guest_offset2: sc.encode(),
+            insn_native_offset: insn_nat_off,
+            imm: 0,
+            kind: kind::STRING_OP,
+            width: size,
+            intent: if matches!(op, StringOp::Movs | StringOp::Stos) {
+                INTENT_WRITE
+            } else {
+                INTENT_READ
+            },
+            rmw: RMW_NONE,
+            segment: SEG_DS,
+            base_reg: NO_REG,
+            index_reg: NO_REG,
+            extend: EXT_NONE,
+            shift: 0,
+            writeback: WB_NONE,
+            writeback_delta: 0,
+            data_reg: [0, 0],
+            data_class: CLASS_GPR,
+            nzcv: 0,
+            cf_inverted: 1,
+            flags_written_before: 0,
+            ordering: ORD_PLAIN,
+            completed_effects: EFFECTS_NONE,
+            located: 1,
+        })?;
+        Ok(())
+    }
+
+    // ---- RCL / RCR (C0/C1/D0..D3 /2../3) ----
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_rcl_rcr(
+        &mut self,
+        i: &Insn,
+        is_rcr: bool,
+        size: u8,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+        next_rip: u64,
+        fl: FlagInfo,
+    ) -> Result<(), ()> {
+        let seg = self.mem_segment(i);
+        let bits = u32::from(size) * 8;
+        let cmask: u32 = if size == 8 { 63 } else { 31 };
+        let by_cl = matches!(i.op, 0xd2 | 0xd3);
+
+        // Load destination BEFORE checking count == 0 (RMW still faults on RO/unmapped memory).
+        let mem_ea = if i.mem() {
+            let ea = self.prepare_ea_store(i, size, next_rip, !by_cl, guest_off, insn_nat_off, insn_cf_inv)?;
+            self.emit_load_ea(
+                ea,
+                SCR_T1,
+                size,
+                guest_off,
+                insn_nat_off,
+                insn_cf_inv,
+                kind::LOAD,
+                INTENT_WRITE,
+                RMW_LOAD,
+                seg,
+                NONE32,
+            )?;
+            Some(ea)
+        } else {
+            self.read_reg(SCR_T1, i.rm, size, i.rex, size < 4)?;
+            None
+        };
+
+        // Helper: emit RCL/RCR value (SCR_T1 + CF bit in x0 -> result in SCR_T2, new CF bit 0 in SCR_T4)
+        // for non-zero effective count `k` (either constant or in w1).
+        if !by_cl {
+            let raw = if matches!(i.op, 0xd0 | 0xd1) {
+                1
+            } else {
+                (i.imm as u32) & cmask
+            };
+            let k = match size {
+                1 => raw % 9,
+                2 => raw % 17,
+                _ => raw,
+            };
+            if k == 0 {
+                if let Some(ea) = mem_ea {
+                    self.emit_store_ea_for_insn(
+                        i, ea, SCR_T1, size, guest_off, insn_nat_off, insn_cf_inv,
+                        kind::STORE, RMW_STORE, seg, NONE32, false,
+                    )?;
+                } else if size == 4 {
+                    self.write_reg(i.rm, size, i.rex, SCR_T1)?;
+                }
+                return Ok(());
+            }
+            // Read incoming CF without modifying NZCV (important before memory store!).
+            let cf_cond = if self.cf_inv { Cond::Cc } else { Cond::Cs };
+            self.code.cset(true, SCR_T3, cf_cond)?;
+            if size < 8 {
+                // Pack `(val | (cf << bits) | (val << (bits + 1)))` in 64-bit xSCR_T4.
+                self.code.orr_shifted(true, SCR_T4, SCR_T1, SCR_T3, Shift::Lsl, bits as u8)?;
+                self.code.orr_shifted(true, SCR_T4, SCR_T4, SCR_T1, Shift::Lsl, (bits + 1) as u8)?;
+                let shift = if is_rcr { k } else { bits + 1 - k };
+                self.code.lsr_imm(true, SCR_T2, SCR_T4, shift as u8)?;
+                // New CF: for RCR bit `bits` of shifted (i.e. bit `k-1` of val); for RCL bit `bits - k` of val.
+                if is_rcr {
+                    self.code.lsr_imm(true, SCR_T4, SCR_T2, bits as u8)?;
+                } else {
+                    self.code.lsr_imm(true, SCR_T4, SCR_T1, (bits - k) as u8)?;
+                }
+                match size {
+                    1 => {
+                        self.code.uxtb(false, SCR_T2, SCR_T2)?;
+                    }
+                    2 => {
+                        self.code.uxth(false, SCR_T2, SCR_T2)?;
+                    }
+                    _ => {
+                        self.code.mov_reg(false, SCR_T2, SCR_T2)?;
+                    }
+                }
+            } else if is_rcr {
+                // 64-bit RCR by k in 1..=63:
+                // res = (val >> k) | (cf << (64 - k)) | ((val << 1) << (64 - k)); new_cf = val >> (k - 1).
+                self.code.lsr_imm(true, SCR_T2, SCR_T1, k as u8)?;
+                self.code.orr_shifted(true, SCR_T2, SCR_T2, SCR_T3, Shift::Lsl, (64 - k) as u8)?;
+                if k > 1 {
+                    self.code.orr_shifted(true, SCR_T2, SCR_T2, SCR_T1, Shift::Lsl, (65 - k) as u8)?;
+                }
+                self.code.lsr_imm(true, SCR_T4, SCR_T1, (k - 1) as u8)?;
+            } else {
+                // 64-bit RCL by k in 1..=63:
+                // res = (val << k) | (cf << (k - 1)) | (val >> (65 - k)); new_cf = val >> (64 - k).
+                self.code.lsl_imm(true, SCR_T2, SCR_T1, k as u8)?;
+                if k == 1 {
+                    self.code.orr_shifted(true, SCR_T2, SCR_T2, SCR_T3, Shift::Lsl, 0)?;
+                } else {
+                    self.code.orr_shifted(true, SCR_T2, SCR_T2, SCR_T3, Shift::Lsl, (k - 1) as u8)?;
+                    self.code.orr_shifted(true, SCR_T2, SCR_T2, SCR_T1, Shift::Lsr, (65 - k) as u8)?;
+                }
+                self.code.lsr_imm(true, SCR_T4, SCR_T1, (64 - k) as u8)?;
+            }
+
+            if let Some(ea) = mem_ea {
+                self.emit_store_ea_for_insn(
+                    i, ea, SCR_T2, size, guest_off, insn_nat_off, insn_cf_inv,
+                    kind::STORE, RMW_STORE, seg, NONE32, false,
+                )?;
+            }
+            if fl.need_cf() || fl.need_of() {
+                if fl.need_cf() {
+                    self.code.rmif(SCR_T4, 63, 2)?;
+                    self.cf_inv = false;
+                }
+                if fl.need_of() {
+                    if is_rcr {
+                        self.code.eor_shifted(wide(size), SCR_T3, SCR_T2, SCR_T2, Shift::Lsl, 1)?;
+                        self.code.rmif(SCR_T3, (bits - 1) as u8, 1)?;
+                    } else {
+                        self.code.eor_shifted(wide(size), SCR_T3, SCR_T4, SCR_T2, Shift::Lsr, (bits - 1) as u8)?;
+                        self.code.rmif(SCR_T3, 0, 1)?;
+                    }
+                }
+            }
+            if mem_ea.is_none() {
+                self.write_reg(i.rm, size, i.rex, SCR_T2)?;
+            }
+            return Ok(());
+        }
+
+        // Dynamic CL count: compute masked + reduced count in w1 without touching NZCV!
+        self.code.and_imm(false, 1, gpr(1), u64::from(cmask))?;
+        if size == 1 || size == 2 {
+            let modulus = if size == 1 { 9u16 } else { 17u16 };
+            self.code.movz(false, 2, modulus, 0)?;
+            self.code.udiv(false, 3, 1, 2)?;
+            self.code.msub(false, 1, 3, 2, 1)?;
+        }
+        // Default result = old value (for k == 0).
+        self.code.mov_reg(wide(size), SCR_T2, SCR_T1)?;
+        let skip_calc = self.code.cbz(false, 1, 0)?;
+
+        let cf_cond = if self.cf_inv { Cond::Cc } else { Cond::Cs };
+        self.code.cset(true, SCR_T3, cf_cond)?;
+        if size < 8 {
+            self.code.orr_shifted(true, SCR_T4, SCR_T1, SCR_T3, Shift::Lsl, bits as u8)?;
+            self.code.orr_shifted(true, SCR_T4, SCR_T4, SCR_T1, Shift::Lsl, (bits + 1) as u8)?;
+            if is_rcr {
+                self.code.lsrv(true, SCR_T2, SCR_T4, 1)?;
+                self.code.lsr_imm(true, SCR_T4, SCR_T2, bits as u8)?;
+            } else {
+                self.code.movz(false, 2, (bits + 1) as u16, 0)?;
+                self.code.sub_shifted(false, 2, 2, 1, Shift::Lsl, 0)?;
+                self.code.lsrv(true, SCR_T2, SCR_T4, 2)?;
+                self.code.movz(false, 2, bits as u16, 0)?;
+                self.code.sub_shifted(false, 2, 2, 1, Shift::Lsl, 0)?;
+                self.code.lsrv(true, SCR_T4, SCR_T1, 2)?;
+            }
+            match size {
+                1 => {
+                    self.code.uxtb(false, SCR_T2, SCR_T2)?;
+                }
+                2 => {
+                    self.code.uxth(false, SCR_T2, SCR_T2)?;
+                }
+                _ => {
+                    self.code.mov_reg(false, SCR_T2, SCR_T2)?;
+                }
+            }
+        } else {
+            // 64-bit dynamic k in 1..=63 (w2 = 64 - w1, w3 = w1 - 1).
+            self.code.movz(false, 2, 64, 0)?;
+            self.code.sub_shifted(false, 2, 2, 1, Shift::Lsl, 0)?;
+            self.code.sub_imm(false, 3, 1, 1, false)?;
+            if is_rcr {
+                // res = (val >> k) | (cf << (64 - k)) | ((val << 1) << (64 - k)); new_cf = val >> (k - 1).
+                self.code.lsrv(true, SCR_T2, SCR_T1, 1)?;
+                self.code.lslv(true, SCR_T4, SCR_T3, 2)?;
+                self.code.orr_shifted(true, SCR_T2, SCR_T2, SCR_T4, Shift::Lsl, 0)?;
+                self.code.lsl_imm(true, SCR_T4, SCR_T1, 1)?;
+                self.code.lslv(true, SCR_T4, SCR_T4, 2)?;
+                self.code.orr_shifted(true, SCR_T2, SCR_T2, SCR_T4, Shift::Lsl, 0)?;
+                self.code.lsrv(true, SCR_T4, SCR_T1, 3)?;
+            } else {
+                // res = (val << k) | (cf << (k - 1)) | ((val >> 1) >> (64 - k)); new_cf = val >> (64 - k).
+                self.code.lslv(true, SCR_T2, SCR_T1, 1)?;
+                self.code.lslv(true, SCR_T4, SCR_T3, 3)?;
+                self.code.orr_shifted(true, SCR_T2, SCR_T2, SCR_T4, Shift::Lsl, 0)?;
+                self.code.lsr_imm(true, SCR_T4, SCR_T1, 1)?;
+                self.code.lsrv(true, SCR_T4, SCR_T4, 2)?;
+                self.code.orr_shifted(true, SCR_T2, SCR_T2, SCR_T4, Shift::Lsl, 0)?;
+                self.code.lsrv(true, SCR_T4, SCR_T1, 2)?;
+            }
+        }
+        let after_calc = self.code.offset();
+        self.code.patch_branch(skip_calc, after_calc)?;
+
+        if let Some(ea) = mem_ea {
+            self.emit_store_ea_for_insn(
+                i, ea, SCR_T2, size, guest_off, insn_nat_off, insn_cf_inv,
+                kind::STORE, RMW_STORE, seg, NONE32, false,
+            )?;
+        }
+
+        if fl.need_cf() || fl.need_of() {
+            if fl.need_cf() {
+                self.ensure_cf_inverted(false)?;
+            }
+            let skip_fl = self.code.cbz(false, 1, 0)?;
+            if fl.need_cf() {
+                self.code.rmif(SCR_T4, 63, 2)?;
+            }
+            if fl.need_of() {
+                if is_rcr {
+                    self.code.eor_shifted(wide(size), SCR_T3, SCR_T2, SCR_T2, Shift::Lsl, 1)?;
+                    self.code.rmif(SCR_T3, (bits - 1) as u8, 1)?;
+                } else {
+                    self.code.eor_shifted(wide(size), SCR_T3, SCR_T4, SCR_T2, Shift::Lsr, (bits - 1) as u8)?;
+                    self.code.rmif(SCR_T3, 0, 1)?;
+                }
+            }
+            let end_fl = self.code.offset();
+            self.code.patch_branch(skip_fl, end_fl)?;
+        }
+
+        if mem_ea.is_none() {
+            self.write_reg(i.rm, size, i.rex, SCR_T2)?;
+        }
+        Ok(())
+    }
+
+    // ---- SHLD / SHRD (0F A4 / A5 / AC / AD) ----
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_shld_shrd(
+        &mut self,
+        i: &Insn,
+        size: u8,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+        next_rip: u64,
+        fl: FlagInfo,
+    ) -> Result<(), ()> {
+        let is_shrd = matches!(i.op, 0x1ac | 0x1ad);
+        let by_cl = matches!(i.op, 0x1a5 | 0x1ad);
+        let seg = self.mem_segment(i);
+        let bits = u32::from(size) * 8;
+        let cmask: u32 = if size == 8 { 63 } else { 31 };
+        let w = wide(size);
+        let sh = shift_amt(size);
+
+        let mem_ea = if i.mem() {
+            let ea = self.prepare_ea_store(i, size, next_rip, !by_cl, guest_off, insn_nat_off, insn_cf_inv)?;
+            self.emit_load_ea(
+                ea,
+                SCR_T1,
+                size,
+                guest_off,
+                insn_nat_off,
+                insn_cf_inv,
+                kind::LOAD,
+                INTENT_WRITE,
+                RMW_LOAD,
+                seg,
+                NONE32,
+            )?;
+            Some(ea)
+        } else {
+            self.read_reg(SCR_T1, i.rm, size, i.rex, size < 4)?;
+            None
+        };
+        let src_reg = self.reg_or_tmp(SCR_T3, i.reg, size, i.rex, size < 4)?;
+
+        if !by_cl {
+            let cnt = (i.imm as u32) & cmask;
+            if cnt == 0 {
+                if let Some(ea) = mem_ea {
+                    self.emit_store_ea_for_insn(
+                        i, ea, SCR_T1, size, guest_off, insn_nat_off, insn_cf_inv,
+                        kind::STORE, RMW_STORE, seg, NONE32, false,
+                    )?;
+                } else if size == 4 {
+                    self.write_reg(i.rm, size, i.rex, SCR_T1)?;
+                }
+                return Ok(());
+            }
+            if size == 2 {
+                // 16-bit: pack into 64-bit `(dst << 32) | (src << 16) | dst` (SHLD) or `(dst << 32) | (src << 16) | dst` (SHRD).
+                if is_shrd {
+                    self.code.orr_shifted(true, SCR_T4, SCR_T1, src_reg, Shift::Lsl, 16)?;
+                    self.code.orr_shifted(true, SCR_T4, SCR_T4, SCR_T1, Shift::Lsl, 32)?;
+                    self.code.lsr_imm(true, SCR_T2, SCR_T4, cnt as u8)?;
+                    self.code.uxth(false, SCR_T2, SCR_T2)?;
+                    self.code.lsr_imm(true, SCR_T4, SCR_T4, (cnt - 1) as u8)?;
+                } else {
+                    self.code.orr_shifted(true, SCR_T4, src_reg, SCR_T1, Shift::Lsl, 16)?;
+                    self.code.orr_shifted(true, SCR_T4, SCR_T4, src_reg, Shift::Lsl, 32)?;
+                    self.code.lsl_imm(true, SCR_T4, SCR_T4, cnt as u8)?;
+                    self.code.ubfx(true, SCR_T2, SCR_T4, 16, 16)?;
+                    self.code.lsr_imm(true, SCR_T4, SCR_T4, 32)?;
+                }
+            } else if is_shrd {
+                self.code.extr(w, SCR_T2, src_reg, SCR_T1, cnt as u8)?;
+                self.code.lsr_imm(w, SCR_T4, SCR_T1, (cnt - 1) as u8)?;
+            } else {
+                self.code.extr(w, SCR_T2, SCR_T1, src_reg, (bits - cnt) as u8)?;
+                self.code.lsr_imm(w, SCR_T4, SCR_T1, (bits - cnt) as u8)?;
+            }
+
+            if let Some(ea) = mem_ea {
+                self.emit_store_ea_for_insn(
+                    i, ea, SCR_T2, size, guest_off, insn_nat_off, insn_cf_inv,
+                    kind::STORE, RMW_STORE, seg, NONE32, false,
+                )?;
+            }
+            if fl.live_out != 0 {
+                if fl.need_nzcv() {
+                    if size == 2 {
+                        self.code.lsl_imm(false, 2, SCR_T2, sh)?;
+                        self.code.tst_shifted(false, 2, 2, Shift::Lsl, 0)?;
+                    } else {
+                        self.code.tst_shifted(w, SCR_T2, SCR_T2, Shift::Lsl, 0)?;
+                    }
+                    self.cf_inv = false;
+                    if fl.need_cf() {
+                        self.code.rmif(SCR_T4, 63, 2)?;
+                    }
+                    if fl.need_of() {
+                        self.code.eor_shifted(w, 2, SCR_T2, SCR_T1, Shift::Lsl, 0)?;
+                        self.code.rmif(2, (bits - 1) as u8, 1)?;
+                    }
+                }
+                self.emit_pf_af_logic(fl, SCR_T2)?;
+            }
+            if mem_ea.is_none() {
+                self.write_reg(i.rm, size, i.rex, SCR_T2)?;
+            }
+            return Ok(());
+        }
+
+        // Dynamic CL count: w1 = CL & cmask.
+        self.code.and_imm(false, 1, gpr(1), u64::from(cmask))?;
+        self.code.mov_reg(w, SCR_T2, SCR_T1)?;
+        let skip_calc = self.code.cbz(false, 1, 0)?;
+        if size == 2 {
+            self.code.sub_imm(false, 2, 1, 1, false)?;
+            if is_shrd {
+                self.code.orr_shifted(true, SCR_T4, SCR_T1, src_reg, Shift::Lsl, 16)?;
+                self.code.orr_shifted(true, SCR_T4, SCR_T4, SCR_T1, Shift::Lsl, 32)?;
+                self.code.lsrv(true, SCR_T2, SCR_T4, 1)?;
+                self.code.uxth(false, SCR_T2, SCR_T2)?;
+                self.code.lsrv(true, SCR_T4, SCR_T4, 2)?;
+            } else {
+                self.code.orr_shifted(true, SCR_T4, src_reg, SCR_T1, Shift::Lsl, 16)?;
+                self.code.orr_shifted(true, SCR_T4, SCR_T4, src_reg, Shift::Lsl, 32)?;
+                self.code.lslv(true, SCR_T4, SCR_T4, 1)?;
+                self.code.ubfx(true, SCR_T2, SCR_T4, 16, 16)?;
+                self.code.lsr_imm(true, SCR_T4, SCR_T4, 32)?;
+            }
+        } else {
+            self.code.movz(false, 2, bits as u16, 0)?;
+            self.code.sub_shifted(false, 2, 2, 1, Shift::Lsl, 0)?;
+            if is_shrd {
+                self.code.lsrv(w, SCR_T2, SCR_T1, 1)?;
+                self.code.lslv(w, SCR_T4, src_reg, 2)?;
+                self.code.orr_shifted(w, SCR_T2, SCR_T2, SCR_T4, Shift::Lsl, 0)?;
+                self.code.sub_imm(false, 2, 1, 1, false)?;
+                self.code.lsrv(w, SCR_T4, SCR_T1, 2)?;
+            } else {
+                self.code.lslv(w, SCR_T2, SCR_T1, 1)?;
+                self.code.lsrv(w, SCR_T4, src_reg, 2)?;
+                self.code.orr_shifted(w, SCR_T2, SCR_T2, SCR_T4, Shift::Lsl, 0)?;
+                self.code.lsrv(w, SCR_T4, SCR_T1, 2)?;
+            }
+        }
+        let after_calc = self.code.offset();
+        self.code.patch_branch(skip_calc, after_calc)?;
+
+        if let Some(ea) = mem_ea {
+            self.emit_store_ea_for_insn(
+                i, ea, SCR_T2, size, guest_off, insn_nat_off, insn_cf_inv,
+                kind::STORE, RMW_STORE, seg, NONE32, false,
+            )?;
+        }
+        if fl.live_out != 0 {
+            if fl.need_cf() {
+                self.ensure_cf_inverted(false)?;
+            }
+            let skip_fl = self.code.cbz(false, 1, 0)?;
+            if fl.need_nzcv() {
+                if size == 2 {
+                    self.code.lsl_imm(false, 2, SCR_T2, sh)?;
+                    self.code.tst_shifted(false, 2, 2, Shift::Lsl, 0)?;
+                } else {
+                    self.code.tst_shifted(w, SCR_T2, SCR_T2, Shift::Lsl, 0)?;
+                }
+                if fl.need_cf() {
+                    self.code.rmif(SCR_T4, 63, 2)?;
+                }
+                if fl.need_of() {
+                    self.code.eor_shifted(w, 2, SCR_T2, SCR_T1, Shift::Lsl, 0)?;
+                    self.code.rmif(2, (bits - 1) as u8, 1)?;
+                }
+            }
+            self.emit_pf_af_logic(fl, SCR_T2)?;
+            if !fl.need_cf() {
+                self.cf_inv = false;
+            }
+            let end_fl = self.code.offset();
+            self.code.patch_branch(skip_fl, end_fl)?;
+        }
+        if mem_ea.is_none() {
+            self.write_reg(i.rm, size, i.rex, SCR_T2)?;
+        }
+        Ok(())
+    }
+
+    // ---- POPCNT (F3 0F B8) ----
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_popcnt(
+        &mut self,
+        i: &Insn,
+        size: u8,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+        next_rip: u64,
+        fl: FlagInfo,
+    ) -> Result<(), ()> {
+        let seg = self.mem_segment(i);
+        let src = if i.mem() {
+            let ea = self.prepare_ea(i, size, next_rip, true, true, false, guest_off, insn_nat_off, insn_cf_inv)?;
+            self.emit_load_ea(
+                ea,
+                SCR_T1,
+                size,
+                guest_off,
+                insn_nat_off,
+                insn_cf_inv,
+                kind::LOAD,
+                INTENT_READ,
+                RMW_NONE,
+                seg,
+                NONE32,
+            )?;
+            SCR_T1
+        } else {
+            self.reg_or_tmp(SCR_T1, i.rm, size, i.rex, size < 4)?
+        };
+        if size == 4 {
+            self.code.mov_reg(false, SCR_T1, src)?;
+            self.code.fmov_d_from_x(0, SCR_T1)?;
+        } else {
+            self.code.fmov_d_from_x(0, src)?;
+        }
+        self.code.cnt_8b(0, 0)?;
+        self.code.addv_8b(0, 0)?;
+        self.code.umov_b0(SCR_T2, 0)?;
+        // ZF = (result == 0); CF = OF = SF = AF = PF = 0.
+        if fl.need_nzcv() {
+            self.code.cmp_imm(false, SCR_T2, 0, false)?;
+            self.cf_inv = true; // C = 1 from `subs wzr, wT2, #0` -> CF = !C = 0.
+        }
+        if fl.need_pf_or_af() {
+            // PF = 0 requires odd parity (PF_REG = 1); AF = 0 requires bit4(AF_REG ^ PF_REG) == 0 (AF_REG = 1).
+            self.code.movz(false, PF_REG, 1, 0)?;
+            if fl.need_af() {
+                self.code.movz(false, AF_REG, 1, 0)?;
+            }
+        }
+        self.write_reg(i.reg, size, i.rex, SCR_T2)?;
+        Ok(())
+    }
+
+    // ---- CMPXCHG8B / CMPXCHG16B (0F C7 /1) ----
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_cmpxchg8b_16b(
+        &mut self,
+        i: &Insn,
+        guest_off: u32,
+        insn_nat_off: u32,
+        insn_cf_inv: bool,
+        next_rip: u64,
+        fl: FlagInfo,
+    ) -> Result<(), ()> {
+        let is16 = i.w() && !self.bits32;
+        let width = if is16 { 16u8 } else { 8u8 };
+        let seg = self.mem_segment(i);
+        let ea = self.prepare_ea(i, width, next_rip, false, false, true, guest_off, insn_nat_off, insn_cf_inv)?;
+        let base = match ea {
+            EaMode::DirectImm { base, .. } => base,
+            EaMode::DirectIndex { .. } => unreachable!(),
+        };
+        let rax = gpr(0);
+        let rcx = gpr(1);
+        let rdx = gpr(2);
+        let rbx = gpr(3);
+        // Expected pair in x2:x3 (Rs = 2), new pair in x0:x1 (Rt = 0).
+        self.code.mov_reg(is16, 2, rax)?;
+        self.code.mov_reg(is16, 3, rdx)?;
+        self.code.mov_reg(is16, 0, rbx)?;
+        self.code.mov_reg(is16, 1, rcx)?;
+        self.code.dmb_ish()?;
+        let nat_off = self.code.caspal(is16, 2, 0, base)?;
+        self.push_site(Site {
+            native_offset: nat_off,
+            guest_offset: guest_off,
+            guest_offset2: NONE32,
+            insn_native_offset: insn_nat_off,
+            imm: 0,
+            kind: kind::ATOMIC,
+            width,
+            intent: INTENT_WRITE,
+            rmw: RMW_NONE,
+            segment: seg,
+            base_reg: base,
+            index_reg: NO_REG,
+            extend: EXT_NONE,
+            shift: 0,
+            writeback: WB_NONE,
+            writeback_delta: 0,
+            data_reg: [0, 2],
+            data_class: CLASS_GPR,
+            nzcv: 0,
+            cf_inverted: insn_cf_inv as u8,
+            flags_written_before: 0,
+            ordering: ORD_PLAIN,
+            completed_effects: EFFECTS_NONE,
+            located: 1,
+        })?;
+        // Check if old (x2:x3) == expected (rax:rdx); update ZF only (preserve N, C, V, cf_inv).
+        let preserve_other = fl.live_out & (F_CF | F_SF | F_OF) != 0;
+        if preserve_other {
+            self.code.mrs_nzcv(SCR_T4)?;
+        }
+        self.code.eor_shifted(is16, 0, 2, rax, Shift::Lsl, 0)?;
+        self.code.eor_shifted(is16, 1, 3, rdx, Shift::Lsl, 0)?;
+        self.code.orr_shifted(is16, 0, 0, 1, Shift::Lsl, 0)?;
+        self.code.tst_shifted(is16, 0, 0, Shift::Lsl, 0)?;
+        // On mismatch (NE): write old pair into RAX:RDX (zero-extending EAX/EDX for 8B; 64-bit CSEL preserves RAX/RDX on match).
+        self.code.csel(true, rax, rax, 2, Cond::Eq)?;
+        self.code.csel(true, rdx, rdx, 3, Cond::Eq)?;
+        if preserve_other {
+            self.code.rmif(SCR_T4, 28, 11)?;
+        } else if fl.need_nzcv() {
+            self.cf_inv = false;
         }
         Ok(())
     }

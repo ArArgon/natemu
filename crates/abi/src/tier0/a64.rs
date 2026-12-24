@@ -7,6 +7,8 @@ pub const XZR: u8 = 31;
 pub const SP: u8 = 31;
 pub const NOP: u32 = 0xd503_201f;
 pub const DMB_ISH: u32 = 0xd503_3bbf;
+pub const DMB_ISHLD: u32 = 0xd503_39bf;
+pub const DMB_ISHST: u32 = 0xd503_3abf;
 pub const CFINV: u32 = 0xd500_401f;
 
 #[repr(u8)]
@@ -232,6 +234,17 @@ impl<'a> CodeBuf<'a> {
         if val >> 48 != 0 {
             self.movk(true, rd, ((val >> 48) & 0xffff) as u16, 3)?;
         }
+        Ok(first)
+    }
+
+    /// Loads a RIP-dependent 32-bit constant into `w[rd]` (zero-extending `x[rd]`) using 32-bit mode's
+    /// fixed 3-word form (`movz wR, #lo; movk wR, #hi, lsl #16; nop`) required by `link_point`,
+    /// `relocate_move_mode`, and `pic::rewrite`.
+    pub fn load_rip_u32(&mut self, rd: u8, val: u64) -> Result<u32, ()> {
+        let [z, k] = crate::execution::guest_rip_move32(val, u32::from(rd & 31));
+        let first = self.emit(z)?;
+        self.emit(k)?;
+        self.nop()?;
         Ok(first)
     }
 
@@ -662,6 +675,63 @@ impl<'a> CodeBuf<'a> {
         self.emit(0x9bc0_7c00 | (u32::from(rm & 31) << 16) | (u32::from(rn & 31) << 5) | u32::from(rd & 31))
     }
 
+    pub fn msub(&mut self, wide: bool, rd: u8, rn: u8, rm: u8, ra: u8) -> Result<u32, ()> {
+        self.emit(
+            0x1b00_8000
+                | (Self::sf(wide) << 31)
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(ra & 31) << 10)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        )
+    }
+
+    pub fn udiv(&mut self, wide: bool, rd: u8, rn: u8, rm: u8) -> Result<u32, ()> {
+        self.emit(
+            0x1ac0_0800
+                | (Self::sf(wide) << 31)
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        )
+    }
+
+    pub fn sdiv(&mut self, wide: bool, rd: u8, rn: u8, rm: u8) -> Result<u32, ()> {
+        self.emit(
+            0x1ac0_0c00
+                | (Self::sf(wide) << 31)
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        )
+    }
+
+    pub fn extr(&mut self, wide: bool, rd: u8, rn: u8, rm: u8, lsb: u8) -> Result<u32, ()> {
+        let sf = Self::sf(wide);
+        let imms = if wide { lsb & 63 } else { lsb & 31 };
+        self.emit(
+            0x1380_0000
+                | (sf << 31)
+                | (sf << 22)
+                | (u32::from(rm & 31) << 16)
+                | (u32::from(imms) << 10)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rd & 31),
+        )
+    }
+
+    pub fn cnt_8b(&mut self, vd: u8, vn: u8) -> Result<u32, ()> {
+        self.emit(0x0e20_5800 | (u32::from(vn & 31) << 5) | u32::from(vd & 31))
+    }
+
+    pub fn addv_8b(&mut self, vd: u8, vn: u8) -> Result<u32, ()> {
+        self.emit(0x0e31_b800 | (u32::from(vn & 31) << 5) | u32::from(vd & 31))
+    }
+
+    pub fn umov_b0(&mut self, wd: u8, vn: u8) -> Result<u32, ()> {
+        self.emit(0x0e01_3c00 | (u32::from(vn & 31) << 5) | u32::from(wd & 31))
+    }
+
     pub fn rbit(&mut self, wide: bool, rd: u8, rn: u8) -> Result<u32, ()> {
         self.emit(0x5ac0_0000 | (Self::sf(wide) << 31) | (u32::from(rn & 31) << 5) | u32::from(rd & 31))
     }
@@ -981,8 +1051,29 @@ impl<'a> CodeBuf<'a> {
         )
     }
 
+    /// `CASPAL` (`wide = false`: 8-byte `w` pair, `wide = true`: 16-byte `x` pair).
+    /// `rs` and `rt` must be even registers (`rs:rs+1` expected/old, `rt:rt+1` new).
+    pub fn caspal(&mut self, wide: bool, rs: u8, rt: u8, rn: u8) -> Result<u32, ()> {
+        debug_assert!(rs & 1 == 0 && rt & 1 == 0);
+        self.emit(
+            (u32::from(wide) << 30)
+                | 0x0860_fc00
+                | (u32::from(rs & 31) << 16)
+                | (u32::from(rn & 31) << 5)
+                | u32::from(rt & 31),
+        )
+    }
+
     pub fn dmb_ish(&mut self) -> Result<u32, ()> {
         self.emit(DMB_ISH)
+    }
+
+    pub fn dmb_ishld(&mut self) -> Result<u32, ()> {
+        self.emit(DMB_ISHLD)
+    }
+
+    pub fn dmb_ishst(&mut self) -> Result<u32, ()> {
+        self.emit(DMB_ISHST)
     }
 
     // ---- FlagM & System ----

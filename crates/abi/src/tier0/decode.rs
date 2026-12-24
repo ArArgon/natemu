@@ -10,11 +10,13 @@ pub const NONE: u8 = 0xff;
 /// [`Insn::base`]: RIP-relative.
 pub const RIP: u8 = 16;
 
-/// The segment prefix in force (the last one; CS, DS and ES name base 0, as does no prefix).
+/// The segment prefix in force (in 64-bit mode CS/DS/ES/SS do not override FS/GS; in 32-bit mode the last prefix wins).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Seg {
     None,
+    Cs,
     Ds,
+    Es,
     Ss,
     Fs,
     Gs,
@@ -244,6 +246,7 @@ const fn shape(op: u16) -> Shape {
             5 => Run(false, Z),
             _ => Stop,
         },
+        0x40..=0x4f => Run(false, No),
         0x50..=0x5f => Run(false, No),
         0x63 => Run(true, No),
         0x68 => Run(false, Z),
@@ -255,7 +258,7 @@ const fn shape(op: u16) -> Shape {
         0x80 | 0x83 => Run(true, B),
         0x81 => Run(true, Z),
         0x84..=0x8d | 0x8f => Run(true, No),
-        0x90..=0x99 | 0x9c => Run(false, No),
+        0x90..=0x99 | 0x9c | 0x9e | 0x9f => Run(false, No),
         0xa0..=0xa3 => Run(false, Q),
         0xa4..=0xa7 | 0xaa..=0xaf => Run(false, No),
         0xa8 => Run(false, B),
@@ -268,7 +271,8 @@ const fn shape(op: u16) -> Shape {
         0xc6 => Run(true, B),
         0xc7 => Run(true, Z),
         0xcc | 0xcd | 0xcf | 0xf1 | 0xf4 | 0xfa | 0xfb | 0xe4..=0xe7 | 0xec..=0xef => System,
-        0xd0..=0xd3 => Run(true, No),
+        0xd0..=0xd3 | 0xd7 => Run(true, No),
+        0xe0..=0xe3 => Run(false, B),
         0xe8 | 0xe9 => Run(false, D),
         0xeb => Run(false, B),
         0xf5 | 0xf8 | 0xf9 | 0xfc | 0xfd => Run(false, No),
@@ -285,10 +289,10 @@ const fn shape(op: u16) -> Shape {
         }
         0x140..=0x14f | 0x190..=0x19f => Run(true, No),
         0x180..=0x18f => Run(false, D),
-        0x1a3 | 0x1ab | 0x1b3 | 0x1bb | 0x1af | 0x1b0 | 0x1b1 | 0x1b6 | 0x1b7 | 0x1be | 0x1bf | 0x1c0 | 0x1c1 => {
+        0x1a3 | 0x1a5 | 0x1ab | 0x1ad | 0x1ae | 0x1b3 | 0x1b8 | 0x1bb | 0x1af | 0x1b0 | 0x1b1 | 0x1b6 | 0x1b7 | 0x1be | 0x1bf | 0x1c0 | 0x1c1 | 0x1c3 | 0x1c7 => {
             Run(true, No)
         }
-        0x1ba => Run(true, B),
+        0x1a4 | 0x1ac | 0x1ba => Run(true, B),
         0x1bc | 0x1bd => Run(true, No),
         0x1c8..=0x1cf => Run(false, No),
         _ => Stop,
@@ -310,13 +314,18 @@ const fn build_shape_lut() -> [u8; 512] {
 
 static SHAPE_LUT: [u8; 512] = build_shape_lut();
 
-/// Near branches: with 66 they are Stop (Intel ignores it in 64-bit mode, AMD does not).
+/// Near branches: with 66 they are Stop (Intel ignores it in 64-bit mode, AMD does not; in 32-bit mode it is 16-bit).
 const fn near_branch(op: u16) -> bool {
-    matches!(op, 0x70..=0x7f | 0x180..=0x18f | 0xc2 | 0xc3 | 0xe8 | 0xe9 | 0xeb | 0xc9)
+    matches!(op, 0x70..=0x7f | 0x180..=0x18f | 0xc2 | 0xc3 | 0xc9 | 0xe0..=0xe3 | 0xe8 | 0xe9 | 0xeb)
 }
 
-/// Decodes the instruction at `rip`.
+/// Decodes the instruction at `rip` (64-bit mode).
 pub fn decode<F: Fetch>(m: &mut F, rip: u64) -> Result<Insn, DecodeOutcome> {
+    decode_mode(m, rip, false)
+}
+
+/// Decodes the instruction at `rip` in 64-bit (`bits32 = false`) or 32-bit (`bits32 = true`) mode.
+pub fn decode_mode<F: Fetch>(m: &mut F, rip: u64, bits32: bool) -> Result<Insn, DecodeOutcome> {
     let mut c = Code {
         m,
         rip,
@@ -324,36 +333,53 @@ pub fn decode<F: Fetch>(m: &mut F, rip: u64) -> Result<Insn, DecodeOutcome> {
         have: 0,
         len: 0,
     };
-    decode_with(&mut c)
+    decode_with(&mut c, bits32)
 }
 
-/// Decodes one instruction from a single-page slice `bytes` starting at `rip`.
+/// Decodes one instruction from a single-page slice `bytes` starting at `rip` (64-bit mode).
 /// Returns `Fault(PageFault)` if the instruction needs bytes past `bytes.len()`.
 pub fn decode_in_page(bytes: &[u8], rip: u64) -> Result<Insn, DecodeOutcome> {
+    decode_in_page_mode(bytes, rip, false)
+}
+
+/// Decodes one instruction from a single-page slice `bytes` starting at `rip` in 32- or 64-bit mode.
+pub fn decode_in_page_mode(bytes: &[u8], rip: u64, bits32: bool) -> Result<Insn, DecodeOutcome> {
+    let valid_base = if bits32 { rip >> 32 == 0 } else { canonical(rip) };
     let canonical_page =
-        canonical(rip) && bytes.len() <= 0x1000usize.saturating_sub((rip as usize) & 0xfff);
+        valid_base && bytes.len() <= 0x1000usize.saturating_sub((rip as usize) & 0xfff);
     let mut c = PageSlice {
         bytes,
         rip,
         len: 0,
         canonical_page,
     };
-    decode_with(&mut c)
+    decode_with(&mut c, bits32)
 }
 
-/// Decodes one instruction directly into `out` from a known-canonical single-page slice.
+/// Decodes one instruction directly into `out` from a known-canonical single-page slice (64-bit mode).
 #[inline(always)]
 pub fn decode_in_page_into(bytes: &[u8], rip: u64, out: &mut Insn) -> Result<(), DecodeOutcome> {
+    decode_in_page_into_mode(bytes, rip, false, out)
+}
+
+/// Decodes one instruction directly into `out` from a known-valid single-page slice in 32- or 64-bit mode.
+#[inline(always)]
+pub fn decode_in_page_into_mode(
+    bytes: &[u8],
+    rip: u64,
+    bits32: bool,
+    out: &mut Insn,
+) -> Result<(), DecodeOutcome> {
     let mut c = PageSlice {
         bytes,
         rip,
         len: 0,
         canonical_page: true,
     };
-    decode_with_into(&mut c, out)
+    decode_with_into(&mut c, bits32, out)
 }
 
-fn decode_with<S: ByteSource>(c: &mut S) -> Result<Insn, DecodeOutcome> {
+fn decode_with<S: ByteSource>(c: &mut S, bits32: bool) -> Result<Insn, DecodeOutcome> {
     let mut out = Insn {
         op: 0,
         len: 0,
@@ -372,12 +398,12 @@ fn decode_with<S: ByteSource>(c: &mut S) -> Result<Insn, DecodeOutcome> {
         disp: 0,
         imm: 0,
     };
-    decode_with_into(c, &mut out)?;
+    decode_with_into(c, bits32, &mut out)?;
     Ok(out)
 }
 
 #[inline(always)]
-fn decode_with_into<S: ByteSource>(c: &mut S, i: &mut Insn) -> Result<(), DecodeOutcome> {
+fn decode_with_into<S: ByteSource>(c: &mut S, bits32: bool, i: &mut Insn) -> Result<(), DecodeOutcome> {
     i.opsize = false;
     i.rex = 0;
     i.rep = 0;
@@ -395,7 +421,8 @@ fn decode_with_into<S: ByteSource>(c: &mut S, i: &mut Insn) -> Result<(), Decode
     let mut b;
     loop {
         b = c.read_byte()?;
-        // A REX byte counts only immediately before the opcode: a legacy prefix after it discards it.
+        // A REX byte counts only immediately before the opcode in 64-bit mode: a legacy prefix after it discards it.
+        // In 32-bit mode 0x40..=0x4f are 1-byte INC/DEC opcodes, not prefixes, and the last segment prefix wins.
         match b {
             0x66 => i.opsize = true,
             0x67 => return Err(DecodeOutcome::Stop),
@@ -406,13 +433,17 @@ fn decode_with_into<S: ByteSource>(c: &mut S, i: &mut Insn) -> Result<(), Decode
                 }
                 i.rep = b;
             }
+            0x26 if bits32 => i.seg = Seg::Es,
+            0x2e if bits32 => i.seg = Seg::Cs,
+            0x36 if bits32 => i.seg = Seg::Ss,
+            0x3e if bits32 => i.seg = Seg::Ds,
             // In 64-bit mode CS/DS/ES/SS are null prefixes: they do not replace an earlier FS/GS override.
             0x26 | 0x2e | 0x3e if !matches!(i.seg, Seg::Fs | Seg::Gs) => i.seg = Seg::Ds,
             0x36 if !matches!(i.seg, Seg::Fs | Seg::Gs) => i.seg = Seg::Ss,
             0x26 | 0x2e | 0x36 | 0x3e => {}
             0x64 => i.seg = Seg::Fs,
             0x65 => i.seg = Seg::Gs,
-            0x40..=0x4f => {
+            0x40..=0x4f if !bits32 => {
                 i.rex = b;
                 continue;
             }
@@ -435,6 +466,10 @@ fn decode_with_into<S: ByteSource>(c: &mut S, i: &mut Insn) -> Result<(), Decode
     } else {
         u16::from(b)
     };
+    if bits32 && matches!(i.op, 0x60..=0x63 | 0xd4) {
+        // 32-bit PUSHA, POPA, BOUND, ARPL, AAM are resident-handled system instructions.
+        return Err(DecodeOutcome::System);
+    }
     let code = SHAPE_LUT[usize::from(i.op)];
     if code >= 0xfe {
         return Err(if code == 0xfe {
@@ -443,7 +478,7 @@ fn decode_with_into<S: ByteSource>(c: &mut S, i: &mut Insn) -> Result<(), Decode
             DecodeOutcome::Stop
         });
     }
-    let modrm = (code & 8) != 0;
+    let modrm = (code & 8) != 0 && i.op != 0xd7;
     let imm_code = code & 7;
     if i.opsize && near_branch(i.op) {
         return Err(DecodeOutcome::Stop);
@@ -456,10 +491,13 @@ fn decode_with_into<S: ByteSource>(c: &mut S, i: &mut Insn) -> Result<(), Decode
         0x16f | 0x17e | 0x17f => {
             !saw_rep_conflict && ((i.opsize && i.rep == 0) || (!i.opsize && i.rep == 0xf3))
         }
-        0xa6 | 0xa7 | 0xae | 0xaf => true,
-        0xa4 | 0xa5 | 0xaa..=0xad | 0xc3 | 0x90 | 0x118..=0x11f | 0x1bc | 0x1bd => {
-            i.rep == 0 || i.rep == 0xf3
+        0xa6 | 0xa7 | 0xae | 0xaf => !saw_rep_conflict,
+        0xa4 | 0xa5 | 0xaa..=0xad | 0xc3 | 0x118..=0x11f | 0x1bc | 0x1bd => {
+            !saw_rep_conflict && (i.rep == 0 || i.rep == 0xf3)
         }
+        0x90 => !saw_rep_conflict && (i.rep == 0 || (i.rep == 0xf3 && (i.rex & 1) == 0)),
+        0x1b8 => !saw_rep_conflict && i.rep == 0xf3,
+        0x1ae | 0x1c3 | 0x1c7 => !i.opsize && i.rep == 0,
         _ => i.rep == 0,
     };
     if !prefix_ok {
@@ -488,18 +526,31 @@ fn decode_with_into<S: ByteSource>(c: &mut S, i: &mut Insn) -> Result<(), Decode
                     i.base = (sib & 7) | rexb;
                 }
             } else if low == 5 && i.md == 0 {
-                i.base = RIP;
+                i.base = if bits32 { NONE } else { RIP };
                 disp32 = true;
             } else {
                 i.base = low | rexb;
             }
             i.disp = if disp32 {
-                imm_from(c, 4)? as u32 as i32 as i64 as u64
+                let d = imm_from(c, 4)? as u32;
+                if bits32 {
+                    u64::from(d)
+                } else {
+                    d as i32 as i64 as u64
+                }
             } else if i.md == 1 {
                 imm_from(c, 1)? as u8 as i8 as i64 as u64
             } else {
                 0
             };
+        }
+        match i.op {
+            0x1ae if !(i.md == 3 && (i.rm & 7) == 0 && i.group() >= 5) => {
+                return Err(DecodeOutcome::Stop);
+            }
+            0x1c3 if i.md == 3 => return Err(DecodeOutcome::Stop),
+            0x1c7 if !(i.md != 3 && i.group() == 1) => return Err(DecodeOutcome::Stop),
+            _ => {}
         }
     }
     let osz = i.osz();
@@ -510,7 +561,7 @@ fn decode_with_into<S: ByteSource>(c: &mut S, i: &mut Insn) -> Result<(), Decode
         3 if osz == 2 => imm_from(c, 2)? as u16 as i16 as i64 as u64,
         3 | 4 => imm_from(c, 4)? as u32 as i32 as i64 as u64,
         5 => imm_from(c, u32::from(osz))?,
-        6 => imm_from(c, 8)?,
+        6 => imm_from(c, if bits32 { 4 } else { 8 })?,
         _ if i.group() < 2 => {
             if i.op == 0xf6 {
                 imm_from(c, 1)?

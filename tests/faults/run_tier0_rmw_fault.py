@@ -4,8 +4,8 @@
 Covers alias write, split-store (`add`, `xadd`, `cmpxchg`), and split-lock (`lock add`, `lock xadd`, `lock cmpxchg`)
 crossing `0x200ffe..0x201002` (or VA alias `0x240ffe..0x241002`) with page 1 read-only or unmapped and all 6 live
 arithmetic flags right after `add` (`cf_inv = false`) and `sub` (`cf_inv = true`). The RMW's block ends at a `jmp` with
-those flags live; `pushfq`, which would send the whole block to `fexc`, reads them in the next one. The requests `fexc` got
-(`debug.translation.record_requests`) show which compiler made each.
+those flags live; `pushfq` reads them in the next block. The requests `fexc` got (`debug.translation.record_requests`)
+show which compiler made each.
 
 One check per matrix row (the driver Tier0RmwFault below, testkit/driver.py).
 """
@@ -318,11 +318,12 @@ def check_row(a, host, runtime, rmw_asm, row):
             problems += _result_problems(op, init_val, operand, eax_in, g)
             t0 = c['stats']['k1'].get('tier0', {})
             asked = _requested_rips(stream)
-            # Tier-0 makes 7 blocks, the RMW's among them, and fexc never sees that one. (`pushfq` is always fexc's: its
-            # request shows that the stream records.)
-            if FN_ADDR in asked or FLAGS_ADDR not in asked or t0.get('blocks_compiled') != 7 or c['stats']['steps'] != 0:
+            # Tier-0 makes all 8 non-system blocks (the RMW's and `pushfq`'s among them), and fexc never sees the RMW
+            # block; system instructions (`mov cr3`, `lidt`, `invlpg`, `iretq`) still appear in `asked` to show that
+            # the request stream records.
+            if FN_ADDR in asked or not asked or t0.get('blocks_compiled') != 8 or c['stats']['steps'] != 0:
                 problems.append(f"the RMW block {FN_ADDR:#x} is not Tier-0's: asked of fexc {sorted(map(hex, asked))}, "
-                                f"steps={c['stats']['steps']}, tier0={t0} (want 7 blocks compiled)")
+                                f"steps={c['stats']['steps']}, tier0={t0} (want 8 blocks compiled)")
     return problems
 
 

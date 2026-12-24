@@ -1,6 +1,6 @@
 # Translation: from x86 bytes to code that runs in the VM
 
-Status: current as of December 22, 2026 (`MODE = 72`, FEX `3a371bb`). Written from the code; where an
+Status: current as of December 23, 2026 (`MODE = 72`, FEX `3a371bb`). Written from the code; where an
 older page says otherwise, the code holds. Numbers live on [the benchmarks page](../dev/benchmarks.md); how a compile's
 cost is measured is in [fexc-compile-cost.md](../dev/fexc-compile-cost.md).
 
@@ -287,33 +287,56 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
 
 ## EL1 Tier-0 template compiler
 
-`crates/abi/src/tier0/` is a zero-allocation, single-pass x86-64 → ARM64 template compiler that runs synchronously inside
-the EL1 resident (`try_tier0` inside `reused()` in `crates/runtime/src/execution.rs`), avoiding the `hvc #TRANSLATE`
-round trip, FEX IR/register allocation, and host admission for covered 64-bit blocks.
+`crates/abi/src/tier0/` is a zero-allocation, single-pass x86 / x86-64 → ARM64 template compiler that runs synchronously
+inside the EL1 resident (`try_tier0` inside `reused()` in `crates/runtime/src/execution.rs`), avoiding the
+`hvc #TRANSLATE` round trip, FEX IR/register allocation, and host admission for covered 64-bit and 32-bit compatibility
+blocks.
 
 - **Switch (`debug.translation.tier0`, default `true`):**
   - `true` (default): on an L2/reuse miss (after `apply_first` and `template` lookup, before `pooled()`),
     `try_tier0` compiles the block in EL1 and places it into the unified store; anything it declines falls straight
-    through to synchronous blocking `fexc`. Admits all 64-bit privilege levels (CPL-0 and CPL-3) and declines under
+    through to synchronous blocking `fexc`. Admits all 64-bit privilege levels (CPL-0 and CPL-3) and 32-bit CPL-3
+    compatibility mode (`CodeMode::Compat32`, `rip >> 32 == 0`, `compat_refused().is_none()`); declines under
     `REUSE_OFF`, debug/stepping, fences, and non-RAM pages.
   - `false`: synchronous blocking `fexc` path, with a single early return in `try_tier0` and zero layout or fast-path
     changes. Orthogonal to `debug.translation.promotion` (all four `(tier0, promotion)` combinations are valid; with
     `tier0 = false, promotion = true`, hot `fexc` pages still promote to Variant C multiblock regions).
-- **Subset & ABI contract:** covers core 64-bit integer instructions, `LOCK` atomics / memory `XCHG`, and leaf SSE
-  moves/XORs (gated on `CR0.EM`/`CR0.TS`/`CR4.OSFXSR`); leaves the rest (`REP` strings, 32-bit mode, FP/SIMD beyond leaf
-  moves, system instructions, a first instruction that crosses the page) to `fexc`. Emits directly to FEX's exact
-  `slice1` register map (`SRA`), boundary flag convention (`NZCV` with `C = !CF`, `x26` PF, `x27` AF), and
-  commit-after-memory `Site` contracts so faults, split stores, split locks, and doorbell `cache::tail` stops work
-  identically to `fexc` blocks.
+- **Subset & ABI contract:** covers core 32- and 64-bit integer instructions — including `DIV`/`IDIV` (8/16/32-bit
+  inline without modifying `NZCV` + cold `kind::DIVIDE` `brk #3`; 64-bit via in-frame `svc::DIV_U`/`svc::DIV_S`),
+  `SHLD`/`SHRD` (32/64-bit and 16-bit imm8 `<= 16`), `POPCNT`, `SAHF`/`LAHF`, `PUSHF`/`PUSHFD`/`PUSHFQ`, `XLAT`,
+  `LOOPNE`/`LOOPE`/`LOOP`/`JECXZ`/`JRCXZ`, `LFENCE`/`MFENCE`/`SFENCE`, `MOVNTI`, `RCL`/`RCR` (except memory zero-count
+  imm8), `CMPXCHG8B`/`CMPXCHG16B` (`caspal`), and 32-bit 1-byte `INC`/`DEC` — plus `LOCK` atomics / memory `XCHG`,
+  `REP`/string operations (`MOVS`, `STOS`, `LODS`, `CMPS`, `SCAS`) via inline `kind::STRING_OP` (`brk #18`), and leaf
+  SSE moves/XORs (gated on `CR0.EM`/`CR0.TS`/`CR4.OSFXSR`). Leaves FP/SIMD beyond leaf moves, `0x67` addressing,
+  system instructions, and a first instruction that crosses the page to `fexc`. Emits directly to FEX's exact `slice1`
+  register map (`SRA`, where `SRA32 == SRA[0..8]`), boundary flag convention (`NZCV` with `C = !CF`, `x26` PF, `x27`
+  AF), and commit-after-memory `Site` contracts so faults, split stores, split locks, and doorbell `cache::tail` stops
+  work identically to `fexc` blocks.
+- **Inline string helper (`kind::STRING_OP`, `brk #18`):** `MOVS`/`STOS`/`LODS`/`CMPS`/`SCAS` (with or without `REP*`,
+  carrying a `StringCompletion` record) emit inline `brk #18` (preceded by a `cbz` zero-count skip for `REP*` so
+  zero-count loops stay in EL0) without cutting the block. On trap, `execution/strings.rs::tier0_string_op` runs up to
+  16 chunks via an intra-page Normal-WB RAM bulk fast path (`try_bulk_ram`, honoring watchpoints, AC, code-page marks
+  with `cache::rechecked`, forward `MOVS` overlap, and 32-bit 4 GiB offset limits), falling back to `execute` for
+  page crossings, device/MMIO, or code writes; when finished cleanly with the code store intact and no pending
+  interrupts, invalidations, barriers, or stops, it updates `RAX`/`RCX`/`RSI`/`RDI` (plus `NZCV`/`PF`/`AF` for
+  `CMPS`/`SCAS`) in the captured frame and resumes directly at `elr + 4`.
+- **32-bit compatibility mode & segments (`EmitConfig::{bits32, seg_null, seg_limited}`):** reuses the 64-bit decoder,
+  liveness pass, and emitter with 32-bit pointer/stack width (`and x0, x8, #3` stack checks, 32-bit EA wrap, 3-word
+  `load_rip_u32` relocations for lazy `cache::share` PIC, and a `base == index` `DirectIndex` guard so `access_aborted`
+  never double-scales on 4 GiB wrap). Flat `FS`/`GS` add 32-bit base and tag `SEG_FS`/`SEG_GS`; null `FS`/`GS`/`DS`/`ES`
+  emit `kind::GUARD` (`brk #1` `#GP(0)`, leaving `LEA`/`PREFETCH` untouched); limited `FS`/`GS` emit `fexc`'s 10-word
+  inline check + `kind::SEGMENT` (`brk #14`) against `SEGMENT_SLOTS`. Hot 32-bit Tier-0 pages warm up and promote
+  `Tier-0 -> fexc` through `HotPageRegionMode` (`shared_fast`/`reused`), while Variant C multiblock regions remain
+  64-bit-only (`region_request` requires 64-bit mode).
 - **Whole-block handoff.** Where straight-line code reaches an instruction Tier-0 does not support but `fexc` translates
-  inside a block (FP/SIMD while SSE is enabled; DIV, SHLD, POPCNT, PUSHF, fences and the like: `fexc_joins` in
-  `tier0/mod.rs`), Tier-0 declines the whole block, so `fexc` makes one block instead of a Tier-0 prefix and a `fexc`
-  rest. The decision uses the decode loop's state at the stop; nothing has been emitted or placed. The block is still cut
-  before that instruction when a conditional exit precedes it (it may never run), and before what would not join: system
-  instructions, `REP` strings and `LOCK NEG` (they can restart at their own RIP), and forms `fexc` cuts or the resident
-  runs. `blocks_cut` counts every block Tier-0 declined but for a first system instruction (`blocks_system`) or one that
-  crosses the page (`blocks_cross_page`): handoffs, an unsupported first instruction, truncated bytes, a full emission
-  buffer. `stop_index` counts the instruction each of those stopped at, and also the one that ended a block Tier-0 compiled.
+  inside a block (FP/SIMD/VEX/x87 while SSE is enabled, `LOCK ADC`/`SBB`: `fexc_joins` in `tier0/mod.rs`), Tier-0
+  declines the whole block, so `fexc` makes one block instead of a Tier-0 prefix and a `fexc` rest. The decision uses
+  the decode loop's state at the stop; nothing has been emitted or placed. The block is still cut before that
+  instruction when a conditional exit precedes it (it may never run), and before what would not join: system
+  instructions, `LOCK NEG`, and forms `fexc` cuts or the resident runs. `blocks_cut` counts every block Tier-0 declined
+  but for a first system instruction (`blocks_system`) or one that crosses the page (`blocks_cross_page`): handoffs, an
+  unsupported first instruction, truncated bytes, a full emission buffer. `stop_index` counts the instruction each of
+  those stopped at, and also the one that ended a block Tier-0 compiled.
 - **Local instruction selection and fusion.** The emitter uses the existing flag liveness results to choose the
   destination of a compare or test and to avoid copies on constant shifts and rotates. A 32- or 64-bit register
   `MOV` can supply the source of the next same-width register shift, rotate, or simple ALU operation if it overwrites

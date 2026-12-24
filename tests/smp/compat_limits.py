@@ -1452,7 +1452,7 @@ def mixed_user_fold():
 """
     prog = C.program('mixed-user-fold', C.ENTER(cs=0x23) + C.handlers(), user, memory)
     prog['requests'] = 23   # (the 32-bit code is one unit: see run_slice3_vm.py cmd_compat_limits)
-    prog['requests_tier0'] = 2   # (under Tier-0, the 64-bit setup compiles locally; the 32-bit code is still 2 host requests)
+    prog['requests_tier0'] = 1   # (under Tier-0, both 64-bit setup and 32-bit code compile locally; only the system op reaches fexc)
     return prog, {C.LOG: struct.pack('<Q', 1), C.REC: struct.pack('<QQ', 128, 0),
                   C.REC + 0x40: struct.pack('<4Q', 0x10ad0008, 0x70b0fff4, 0x70b0fff4, 0xffffe000),
                   C.REC + 0x68: struct.pack('<2Q', 0xfffff7f4, 0x10ad0008),
@@ -1486,7 +1486,7 @@ def mixed_user_shld():
 """
     prog = C.program('mixed-user-shld', C.ENTER(cs=0x23) + C.handlers(), user, C.WRAP + FAR + [C.P.zero(C.XPAGE, 12)])
     prog['requests'] = 23   # (the 32-bit code is one unit: see run_slice3_vm.py cmd_compat_limits)
-    prog['requests_tier0'] = 2   # (under Tier-0, the 64-bit setup compiles locally; the 32-bit code is still 2 host requests)
+    prog['requests_tier0'] = 1   # (under Tier-0, both 64-bit setup and 32-bit code compile locally; only the system op reaches fexc)
     return prog, {C.LOG: struct.pack('<Q', 1), C.REC: struct.pack('<QQ', 128, 0), C.REC + 0x40: struct.pack('<Q', 0x1000),
                   C.REC + 0x50: struct.pack('<Q', 0x10ad0000), C.REC + 0x68: struct.pack('<3Q', 0x10ad0008, 0x10ad0008, 0x10ad0000),
                   C.XPAGE: struct.pack('<3I', 0x5eed0000, 0, 0x5eed0008)}

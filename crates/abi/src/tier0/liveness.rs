@@ -56,21 +56,38 @@ pub const fn cond_reads(cc: u8) -> u8 {
     }
 }
 
-/// Whether `i` emits a `Site` (memory access or guarded branch) where `BankSite::bank` can inspect
-/// all 6 architectural flags as they stood at instruction start.
+/// Whether `i` emits a `Site` (memory access, `#DE`, string helper, or guarded branch) where `BankSite::bank`
+/// can inspect all 6 architectural flags as they stood at instruction start.
 #[inline(always)]
 pub const fn is_site_barrier(i: &Insn) -> bool {
     (i.mem() && !matches!(i.op, 0x8d | 0x10d | 0x118..=0x11f))
-        || matches!(i.op, 0x50..=0x5f | 0x68 | 0x6a | 0x8f | 0xa0..=0xa3 | 0xc2 | 0xc3 | 0xc9 | 0xe8)
+        || matches!(
+            i.op,
+            0x50..=0x5f
+                | 0x68
+                | 0x6a
+                | 0x8f
+                | 0x9c
+                | 0xa0..=0xa7
+                | 0xaa..=0xaf
+                | 0xc2
+                | 0xc3
+                | 0xc9
+                | 0xd7
+                | 0xe8
+        )
+        || (matches!(i.op, 0xf6 | 0xf7) && i.group() >= 6)
         || (i.op == 0xff && i.group() == 6)
 }
 
-/// Whether `i` is a control-flow exit (`Jcc`, `JMP`, `CALL`, `RET`) whose taken/exit path requires
-/// all 6 architectural flags to be valid.
+/// Whether `i` is a control-flow exit (`Jcc`, `LOOPcc`, `JECXZ`/`JRCXZ`, `JMP`, `CALL`, `RET`) whose
+/// taken/exit path requires all 6 architectural flags to be valid.
 #[inline(always)]
 pub const fn is_exit_barrier(i: &Insn) -> bool {
-    matches!(i.op, 0x70..=0x7f | 0x180..=0x18f | 0xc2 | 0xc3 | 0xe8 | 0xe9 | 0xeb)
-        || (i.op == 0xff && matches!(i.group(), 2 | 4))
+    matches!(
+        i.op,
+        0x70..=0x7f | 0x180..=0x18f | 0xc2 | 0xc3 | 0xe0..=0xe3 | 0xe8 | 0xe9 | 0xeb
+    ) || (i.op == 0xff && matches!(i.group(), 2 | 4))
 }
 
 /// Returns `(reads, writes)` bitmasks over `F_*` for `i`'s flag effect.
@@ -81,6 +98,7 @@ pub const fn flag_effect(i: &Insn) -> (u8, u8) {
             2 | 3 => (F_CF, F_ALL), // ADC, SBB
             _ => (0, F_ALL),        // ADD, OR, AND, SUB, XOR, CMP
         },
+        0x40..=0x4f => (0, F_PF | F_AF | F_ZF | F_SF | F_OF), // 32-bit INC, DEC preserve CF
         0x69 | 0x6b | 0x1af => (0, F_ALL), // IMUL 2/3-op
         0x70..=0x7f | 0x180..=0x18f => (cond_reads(i.op as u8 & 15), 0),
         0x80 | 0x81 | 0x83 => match i.group() {
@@ -88,6 +106,10 @@ pub const fn flag_effect(i: &Insn) -> (u8, u8) {
             _ => (0, F_ALL),
         },
         0x84 | 0x85 | 0xa8 | 0xa9 => (0, F_ALL), // TEST
+        0x9c => (F_ALL, 0),                      // PUSHF
+        0x9e => (0, F_CF | F_PF | F_AF | F_ZF | F_SF), // SAHF preserves OF
+        0x9f => (F_CF | F_PF | F_AF | F_ZF | F_SF, 0), // LAHF
+        0xa6 | 0xa7 | 0xae | 0xaf => (0, 0),     // CMPS/SCAS (site barrier; REP count may be 0)
         0xc0 | 0xc1 | 0xd0 | 0xd1 => {
             let count = if i.op >= 0xd0 {
                 1
@@ -99,22 +121,37 @@ pub const fn flag_effect(i: &Insn) -> (u8, u8) {
                 (0, 0)
             } else if i.group() < 2 {
                 (0, F_CF | F_OF) // ROL, ROR
+            } else if i.group() < 4 {
+                (F_CF, F_CF | F_OF) // RCL, RCR
             } else {
                 (0, F_ALL) // SHL, SHR, SAR
             }
         }
-        // Dynamic CL shifts/rotates keep flags unchanged when CL & mask == 0.
-        0xd2 | 0xd3 => (0, 0),
-        0xf5 => (0, 0),     // CMC: preserves liveness (toggles CF if live)
+        // Dynamic CL shifts/rotates keep flags unchanged when CL & mask == 0; RCL/RCR read CF.
+        0xd2 | 0xd3 => {
+            if matches!(i.group(), 2 | 3) {
+                (F_CF, 0)
+            } else {
+                (0, 0)
+            }
+        }
+        0xe0 | 0xe1 => (F_ZF, 0), // LOOPNE, LOOPE
+        0xf5 => (0, 0),           // CMC: preserves liveness (toggles CF if live)
         0xf8 | 0xf9 => (0, F_CF), // CLC, STC
         0xf6 | 0xf7 => match i.group() {
             0 | 1 | 3 | 4 | 5 => (0, F_ALL), // TEST (/0, /1), NEG, MUL, IMUL
-            _ => (0, 0),                     // NOT
+            _ => (0, 0),                     // NOT, DIV, IDIV (preserve flags on non-fault)
         },
         0xfe | 0xff if i.group() < 2 => (0, F_PF | F_AF | F_ZF | F_SF | F_OF), // INC, DEC preserve CF
         0x140..=0x14f | 0x190..=0x19f => (cond_reads(i.op as u8 & 15), 0), // CMOVcc, SETcc
         0x1a3 | 0x1ab | 0x1b3 | 0x1bb | 0x1ba => (0, F_CF), // BT, BTS, BTR, BTC
+        0x1a4 | 0x1ac => {
+            let mask = if i.w() { 63 } else { 31 };
+            if (i.imm as u32) & mask == 0 { (0, 0) } else { (0, F_ALL) }
+        }
+        0x1a5 | 0x1ad => (0, 0), // SHLD/SHRD by CL (count may be 0)
         0x1b0 | 0x1b1 | 0x1c0 | 0x1c1 => (0, F_ALL), // CMPXCHG, XADD
+        0x1b8 => (0, F_ALL), // POPCNT
         0x1bc | 0x1bd => {
             if i.rep == 0xf3 {
                 (0, F_ALL) // TZCNT, LZCNT
@@ -122,6 +159,7 @@ pub const fn flag_effect(i: &Insn) -> (u8, u8) {
                 (0, F_ZF) // BSF, BSR
             }
         }
+        0x1c7 => (0, F_ZF), // CMPXCHG8B/16B writes ZF only
         _ => (0, 0),
     }
 }

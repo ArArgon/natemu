@@ -121,6 +121,10 @@ pub mod kind {
     /// No access and no stub: deferred AVX YMM upper-128-bit state at the fault points of the guest instruction whose
     /// translation starts at `insn_native_offset` ([`super::avx_high_map`]). Its `native_offset` is `insn_native_offset | 2`.
     pub const AVXHIGHMAP: u8 = 29;
+    /// Inline EL1 Tier-0 string helper trap (`brk #18`): `guest_offset2` carries [`super::StringCompletion::encode`];
+    /// the resident completes the string instruction in EL1 (fast intra-page RAM bulk path or `execution/strings.rs`)
+    /// and resumes at `elr + 4` when finished, or delivers a fault / yields at `mid_string`.
+    pub const STRING_OP: u8 = 30;
 }
 /// [`Site::segment`] of an access through FS or GS in a 32-bit object (the x86 segment register numbers); 64-bit objects
 /// have only [`SEG_DS`] and [`SEG_SS`].
@@ -566,6 +570,27 @@ pub struct StringCompletion {
     pub src_seg: u8,
 }
 
+impl StringCompletion {
+    /// Packs into the `Site::guest_offset2` representation decoded by [`string_completion`].
+    pub const fn encode(self) -> u32 {
+        let op_bits = match self.op {
+            StringOp::Movs => 0u32,
+            StringOp::Stos => 1,
+            StringOp::Lods => 2,
+            StringOp::Cmps => 3,
+            StringOp::Scas => 4,
+        };
+        let w_bits = self.width.trailing_zeros();
+        (1u32 << 30)
+            | ((self.src_seg as u32 & 7) << 12)
+            | ((self.addr32 as u32) << 11)
+            | ((self.repeat as u32 & 3) << 9)
+            | ((w_bits & 3) << 7)
+            | (op_bits << 4)
+            | (self.length as u32 & 15)
+    }
+}
+
 /// The site's [`StringCompletion`], when it carries a well-formed one consistent with it (`None` for every other site).
 pub fn string_completion(site: &Site) -> Option<StringCompletion> {
     let r = site.guest_offset2;
@@ -593,25 +618,29 @@ pub fn string_completion(site: &Site) -> Option<StringCompletion> {
     {
         return None;
     }
-    let site_ok = match op {
-        StringOp::Movs => {
-            (matches!(site.kind, kind::LOAD | kind::STORE)
-                && site.data_class == CLASS_GPR
-                && site.width == width)
-                || (repeat == STRING_REP
-                    && matches!(width, 1 | 8)
-                    && matches!(site.kind, kind::LOAD_PAIR | kind::STORE_PAIR)
+    let site_ok = if site.kind == kind::STRING_OP {
+        site.width == width
+    } else {
+        match op {
+            StringOp::Movs => {
+                (matches!(site.kind, kind::LOAD | kind::STORE)
                     && site.data_class == CLASS_GPR
-                    && site.width == 16)
-        }
-        StringOp::Stos => {
-            (site.kind == kind::STORE && site.data_class == CLASS_GPR && site.width == width)
-                || (repeat == STRING_REP
-                    && site.kind == kind::STORE_PAIR
-                    && matches!((site.width, site.data_class), (16, CLASS_GPR) | (32, CLASS_FPR)))
-        }
-        StringOp::Lods | StringOp::Cmps | StringOp::Scas => {
-            site.kind == kind::LOAD && site.data_class == CLASS_GPR && site.width == width
+                    && site.width == width)
+                    || (repeat == STRING_REP
+                        && matches!(width, 1 | 8)
+                        && matches!(site.kind, kind::LOAD_PAIR | kind::STORE_PAIR)
+                        && site.data_class == CLASS_GPR
+                        && site.width == 16)
+            }
+            StringOp::Stos => {
+                (site.kind == kind::STORE && site.data_class == CLASS_GPR && site.width == width)
+                    || (repeat == STRING_REP
+                        && site.kind == kind::STORE_PAIR
+                        && matches!((site.width, site.data_class), (16, CLASS_GPR) | (32, CLASS_FPR)))
+            }
+            StringOp::Lods | StringOp::Cmps | StringOp::Scas => {
+                site.kind == kind::LOAD && site.data_class == CLASS_GPR && site.width == width
+            }
         }
     };
     site_ok.then_some(StringCompletion {
