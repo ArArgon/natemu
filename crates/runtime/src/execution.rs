@@ -457,7 +457,7 @@ unsafe fn find_from(
                 s.shadow_steps += 1;
             }
             let cache_sys = !traced && s.debug & debug::TRAP == 0;
-            match unsafe { step_here(s, cache_sys) } {
+            match unsafe { step_here(s, cache_sys, true) } {
                 Some(block) => return Some((block, 0)),
                 None => continue,
             }
@@ -565,7 +565,7 @@ unsafe fn find_from(
                         if lost_epoch(&mut full_retries) {
                             continue;
                         }
-                        match unsafe { step_here(s, false) } {
+                        match unsafe { step_here(s, false, false) } {
                             Some(block) => return Some((block, 0)),
                             None => {
                                 full_retries = 0;
@@ -578,7 +578,7 @@ unsafe fn find_from(
                         if handle_store_full(s, &mut full_retries, 1) {
                             continue;
                         }
-                        match unsafe { step_here(s, false) } {
+                        match unsafe { step_here(s, false, false) } {
                             Some(block) => return Some((block, 0)),
                             None => {
                                 full_retries = 0;
@@ -652,7 +652,7 @@ unsafe fn find_from(
                                 if handle_store_full(s, &mut full_retries, 1) {
                                     continue;
                                 }
-                                match unsafe { step_here(s, false) } {
+                                match unsafe { step_here(s, false, false) } {
                                     Some(block) => return Some((block, 0)),
                                     None => {
                                         full_retries = 0;
@@ -700,7 +700,7 @@ unsafe fn find_from(
                                     if handle_store_full(s, &mut full_retries, 2) {
                                         continue;
                                     }
-                                    match unsafe { step_here(s, false) } {
+                                    match unsafe { step_here(s, false, false) } {
                                         Some(block) => return Some((block, 0)),
                                         None => {
                                             full_retries = 0;
@@ -761,7 +761,7 @@ unsafe fn find_from(
         if (step_for_shadow && first_test_fires(block))
             || (region_needs_step(s) && code_flags & cache::REGION != 0)
         {
-            match unsafe { step_here(s, true) } {
+            match unsafe { step_here(s, true, true) } {
                 Some(block) => return Some((block, 0)),
                 None => continue,
             }
@@ -771,7 +771,7 @@ unsafe fn find_from(
         // runs alone, in the step slot (debugging speed, by design). This vCPU's own are cut at its own already.
         if block.owner != s.vcpu as u32 && debug_refuses(s, s.cpu.rip, block, false) {
             cache::control().unified.refusals_debug += 1;
-            match unsafe { step_here(s, false) } {
+            match unsafe { step_here(s, false, true) } {
                 Some(block) => return Some((block, 0)),
                 None => continue,
             }
@@ -1087,7 +1087,7 @@ fn entered_shared(s: &mut State, t_id: u32, missed: u64) -> bool {
 unsafe fn executed(s: &mut State, i: System) -> Option<&'static Block> {
     system(s, i);
     if s.plain_step != 0 {
-        unsafe { step_here(s, false) }
+        unsafe { step_here(s, false, false) }
     } else {
         None
     }
@@ -1118,7 +1118,7 @@ fn kept_system(s: &mut State, walks: &mut WalkCache) -> Option<System> {
 /// without marking any source page, avoiding a host `REQUEST_STEP` VM-exit on covered instructions.
 #[inline(never)]
 unsafe fn try_tier0_step(s: &mut State, walks: &mut WalkCache) -> Option<&'static Block> {
-    if cache::control().tier0 == 0 {
+    if cfg!(feature = "io-test-hooks") || cache::control().tier0 == 0 {
         return None;
     }
     let rip = s.cpu.rip;
@@ -1253,7 +1253,11 @@ fn step_system_cacheable(i: &System, cpu: &Cpu) -> bool {
 /// a system instruction (executed) or its fetch faulted (delivered): the caller looks at the next boundary.
 /// When `allow_cache_system` is true, an eligible host-decoded `Reply::System` is placed in L2 (at most one attempt so
 /// forward progress is guaranteed under SMP write contention) so subsequent steps hit [`kept_system`] without a VM-exit.
-unsafe fn step_here(s: &mut State, mut allow_cache_system: bool) -> Option<&'static Block> {
+unsafe fn step_here(
+    s: &mut State,
+    mut allow_cache_system: bool,
+    allow_tier0_step: bool,
+) -> Option<&'static Block> {
     let mut walks = WalkCache::new();
     // A system instruction whose decode is kept runs from it (K2): nothing to compile.
     if let Some(i) = kept_system(s, &mut walks) {
@@ -1262,7 +1266,7 @@ unsafe fn step_here(s: &mut State, mut allow_cache_system: bool) -> Option<&'sta
             return None;
         }
     }
-    if let Some(placed) = unsafe { try_tier0_step(s, &mut walks) } {
+    if allow_tier0_step && let Some(placed) = unsafe { try_tier0_step(s, &mut walks) } {
         return Some(placed);
     }
     loop {
@@ -6377,7 +6381,7 @@ unsafe fn try_step_region_entry_shadow(
     taken(&mut s);
     s.stops_entry += 1;
     take_invalidations(&mut s);
-    match unsafe { step_here(&mut s, true) } {
+    match unsafe { step_here(&mut s, true, true) } {
         Some(_) => unsafe {
             try_enter(&mut s, None);
             dispatch(&mut s)
