@@ -275,6 +275,8 @@ struct Section {
     machine: Option<MachineState>,
     /// M2 Part 2: the vCPU starts waiting for a SIPI (`wait-for-sipi`, module doc).
     wait_sipi: bool,
+    /// Start at CPL 3 in 32-bit compatibility mode (flat 32-bit CS 0x23 and flat DS/ES/SS 0x1b).
+    compat32: bool,
 }
 /// M2 Part 2: a `machine` section's control registers, segments, tables, stops and windows (module doc).
 #[derive(Debug, PartialEq, Clone)]
@@ -413,6 +415,7 @@ fn parse(text: &str) -> Result<Description> {
         mailbox: 0,
         machine: machine.then(|| reset.clone()),
         wait_sipi: false,
+        compat32: false,
     };
     let mut d = Description {
         spaces: vec![Space::default()],
@@ -520,6 +523,7 @@ fn items(lines: &[&str], space: &mut Space, mut cpu: Option<&mut Section>) -> Re
                 state(&mut cpu, line)?.mailbox = number(g)?
             }
             ("wait-for-sipi", []) => state(&mut cpu, line)?.wait_sipi = true,
+            ("compat32", []) => state(&mut cpu, line)?.compat32 = true,
             ("wp" | "smep" | "nxe" | "sse" | "fsgsbase" | "ne", [v @ ("0" | "1")]) => {
                 let c = state(&mut cpu, line)?;
                 *match words[0] {
@@ -2442,6 +2446,12 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
                 dr: exec::DR_RESET,
                 seg: {
                     let mut seg = exec::flat_segments(c.cpl);
+                    if c.compat32 && c.cpl == 3 {
+                        let data = exec::Segment::loaded(0x1b, 0x00cf_f300_0000_ffff);
+                        seg[exec::SREG_CS] = exec::Segment::loaded(0x23, 0x00cf_fb00_0000_ffff);
+                        seg[exec::SREG_DS] = data;
+                        seg[exec::SREG_ES] = data;
+                    }
                     (seg[exec::SREG_FS].base, seg[exec::SREG_GS].base) = (c.fs_base, c.gs_base);
                     seg
                 },

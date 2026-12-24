@@ -91,6 +91,8 @@ FEX_EXPECTS_ITS_BUG = {'X87/FXAM_Simple.asm': "expects FEX's FXAM of +0 (its com
 # plain one (F2/F3 ignored as on the reference AMD machine, plan §5; 66 with REX.W: 64 bits).
 SDM_EXPECTED = {'Secondary/07_XX_04.asm': {**dict.fromkeys(['RAX', 'RBX', 'RDI', 'RSP', 'RBP'], [0x80010011]),
                                            **dict.fromkeys(['RCX', 'RDX', 'R8', 'R9', 'R10'], [0x4142434445460011])}}
+SDM_EXPECTED32 = {'Secondary/07_XX_04.asm': {**dict.fromkeys(['RAX', 'RBX', 'RDI', 'RSP'], [0x80010011]),
+                                             **dict.fromkeys(['RCX', 'RDX', 'RBP'], [0x41420011])}}
 # Tests of AMD's 66 on a near direct branch (rel16, IP truncated to 16 bits; FEX lists both as disabled, "can't test this in a
 # real environment"). Intel ignores 66 in 64-bit mode (SDM Vol.2 CALL/JMP; fexc patch 0029): the rel32 that the following bytes
 # form is taken and the fetch there faults (#PF at 0x6ec0017 and 0x7ec0017, the Intel targets).
@@ -98,17 +100,24 @@ AMD_REL16 = {'Primary/Primary_E8.asm', 'Primary/Primary_E9.asm'}
 NEEDS_OS = {'syscall'}   # #UD with EFER.SCE = 0: no OS has set up SYSCALL here
 OS_SEGMENTS = {'Primary/Primary_8C.asm', 'Primary/Primary_8C_2.asm', 'Primary/Primary_CF.asm', 'PrimaryGroup/5_FF_05.asm',
                'PrimaryGroup/5_FF_05_03_o64.asm', 'PrimaryGroup/5_FF_05_03_o64_imm.asm', 'Secondary/07_XX_00.asm'}
+# 32-bit tests that hardcode FEX's Linux user-mode LDT selector 0x17 (`mov es/ds, 0x17`) or `pop ss` of 0 (#GP(0) on x86).
+OS_SEGMENTS32 = OS_SEGMENTS | {
+    'Primary/Pop_Segments.asm',
+    'Primary/Primary_A6_REP.asm', 'Primary/Primary_A6_REP_Equal.asm', 'Primary/Primary_A6_REP_Smaller.asm',
+    'Primary/Primary_A6_REP_down.asm', 'Primary/Primary_A6_REP_down_Equal.asm',
+    'Primary/Primary_A6_REPNE.asm', 'Primary/Primary_A6_REPNE_Equal.asm',
+}
 
 # The forms natemu refuses (`unsupported_form`, a typed stop) by a recorded decision, as the handoff lists them
 # (docs/restructure/boot-handoff.md §4, "Typed refusals", where each has its SDM status): (name there, test on the
 # instruction's legacy prefixes, REX, the bytes from its opcode on, and ndisasm's mnemonic). An `unsupported_form` stop at
 # any other instruction fails, as does every other no-code stop.
 LEGACY = {0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65, 0x66, 0x67, 0xf0, 0xf2, 0xf3}
-def split(code):
+def split(code, bits32=False):
     """The legacy prefixes (a set), the REX in force (0: none) and the bytes from the opcode on."""
     i, p, rex = 0, set(), 0
-    while i < len(code) and (code[i] in LEGACY or 0x40 <= code[i] <= 0x4f):
-        rex = code[i] if code[i] >= 0x40 and code[i] <= 0x4f else 0
+    while i < len(code) and (code[i] in LEGACY or (not bits32 and 0x40 <= code[i] <= 0x4f)):
+        rex = code[i] if not bits32 and 0x40 <= code[i] <= 0x4f else 0
         p |= {code[i]} & LEGACY
         i += 1
     return p, rex, code[i:] + bytes(6)
@@ -146,10 +155,12 @@ def imm8(op):
     n = at + 1 + (rm == 4 and mod != 3)
     n += {0: 4 if rm == 5 or (rm == 4 and op[at + 1] & 7 == 5) else 0, 1: 1, 2: 4, 3: 0}[mod]
     return op[n]
-def refused(code, at):
+def refused(code, at, bits32=False):
     """The REFUSED name of the instruction at the start of `code` (`at`: its ndisasm mnemonic), or None."""
-    p, rex, op = split(code)
+    p, rex, op = split(code, bits32=bits32)
     w = at.split()[-1] if at else ''
+    if bits32 and 0x67 in p:
+        return '16-bit addressing (0x67) in 32-bit code'
     return next((name for name, test in REFUSED if test(p, rex, op, w)), None)
 
 
@@ -281,8 +292,10 @@ def lists(src):
     return read('Known_Failures', 'Known_Failures_jit'), read('Disabled_Tests', 'Disabled_Tests_ARMv8.4')
 
 
-def description(h, binary):
+def description(h, binary, bits32=False):
     lines = [f'rip {CODE:#x}', 'rflags 0x202', 'gpr ' + ' '.join(['0'] * 16), f'code {binary.hex()}', 'sse 1', 'fsgsbase 1', 'xcr0 7']   # I5a: CR4.OSFXSR, S3: CR4.FSGSBASE, I5b: CR4.OSXSAVE and XCR0 7, as Linux
+    if bits32:
+        lines += ['compat32', 'nxe 0']   # FEX's 32-bit tests execute dynamically generated code from 0xe0000000 / MemoryRegions
     regions = DEFAULT_REGIONS + [(int(a, 0), int(n, 0)) for a, n in h.get('MEMORYREGIONS', {}).items()]
     regions.append((CODE, -(-len(binary) // PAGE) * PAGE))   # FEX maps the code RWX
     lines += [f'region {a:#x} {n:#x}' for a, n in regions]
@@ -293,18 +306,18 @@ def description(h, binary):
 PREFIXES = ('lock', 'rep', 'repe', 'repne', 'repz', 'repnz', 'a32', 'o16', 'o32', 'o64', 'a16', 'xacquire', 'xrelease')
 
 
-def mnemonic(binary, address):
-    r = subprocess.run(['ndisasm', '-b', '64', '-o', hex(CODE), '-e', str(address - CODE), '/dev/stdin'], input=binary, capture_output=True)
+def mnemonic(binary, address, bits32=False):
+    r = subprocess.run(['ndisasm', '-b', '32' if bits32 else '64', '-o', hex(CODE), '-e', str(address - CODE), '/dev/stdin'], input=binary, capture_output=True)
     first = r.stdout.decode(errors='replace').splitlines()[:1]
     words = first[0].split()[2:] if first else []
-    if words and words[0].startswith('rex'):
+    if not bits32 and words and words[0].startswith('rex'):
         # R2 review: ndisasm prints a REX that is not the last before the opcode as an instruction of its own; x86 ignores
         # it (SDM Vol.2 2.2.1), so the instruction is the one after it (FEX_bugs/REX/0F_38.asm: `4f 66 48 0f 38 f6`, adcx).
-        return mnemonic(binary, address + 1)
+        return mnemonic(binary, address + 1, False)
     return ' '.join(words[:2] if words and words[0] in PREFIXES else words[:1]) or '?'
 
 
-def one(start, src, out, path, known, disabled, keep):
+def one(start, src, out, path, known, disabled, keep, bits32=False):
     name = str(path.relative_to(src))
     work = out / 'work' / name.replace('/', '__')
     work.mkdir(parents=True, exist_ok=True)
@@ -312,24 +325,26 @@ def one(start, src, out, path, known, disabled, keep):
     try:
         text = path.read_text()
         h = header(text)
-        if h.get('MODE', '64BIT').upper() != '64BIT':
-            return {**rec, 'outcome': 'unsupported', 'reason': '32-bit code'}
-        if name in OS_SEGMENTS:
+        want_mode = '32BIT' if bits32 else '64BIT'
+        if h.get('MODE', '64BIT').upper() != want_mode:
+            return {**rec, 'outcome': 'unsupported', 'reason': '32-bit code' if not bits32 else 'non-32-bit code'}
+        if name in (OS_SEGMENTS32 if bits32 else OS_SEGMENTS):
             return {**rec, 'outcome': 'unsupported', 'reason': "needs FEX's Linux user-mode descriptor tables"}
         rec['env'] = h.get('ENV')
         rec['host_features'] = h.get('HOSTFEATURES')
-        (work / 't.asm').write_text('BITS 64\n' + text + '\nret\n')
+        prolog = 'BITS 32\norg 10000h\nmov eax, 0x1b\nmov ds, ax\nmov es, ax\n' if bits32 else 'BITS 64\n'
+        (work / 't.asm').write_text(prolog + text + '\nret\n')
         n = subprocess.run(['nasm', '-i', str(src / 'Includes') + '/', work / 't.asm', '-o', work / 't.bin'], capture_output=True, text=True)
         if n.returncode:
             return {**rec, 'outcome': 'fail', 'reason': 'harness: nasm failed', 'detail': n.stderr[-500:]}
         binary = (work / 't.bin').read_bytes()
         want = {k.upper(): [int(v, 0) for v in (vals if isinstance(vals, list) else [vals])] for k, vals in h.get('REGDATA', {}).items()}
-        want.update(SDM_EXPECTED.get(name, {}))
+        want.update((SDM_EXPECTED32 if bits32 else SDM_EXPECTED).get(name, {}))
         # Expectations natemu cannot check: XMM16+ (AVX-512). MMn is x87/MMX (I6); XMM0..15 with four values a YMM register
         # (I8: the upper half from the report's `ymmh`).
         vector = sorted(k for k in want if k not in GPR and k != 'RIP' and not (re.fullmatch(r'XMM\d+', k) and int(k[3:]) < 16)
                         and not re.fullmatch(r'MM[0-7]', k))
-        run = start(name, description(h, binary))       # (the driver's: fex_asm.py)
+        run = start(name, description(h, binary, bits32=bits32))       # (the driver's: fex_asm.py)
         if run.returncode:
             err = run.stderr.strip()[-300:]
             if 'guest RAM exhausted' in err: return {**rec, 'outcome': 'unsupported', 'reason': 'region beyond configured guest RAM'}
@@ -339,13 +354,14 @@ def one(start, src, out, path, known, disabled, keep):
         # X2: HLT is the resident's transaction, and these tests run at CPL 3, where HLT is #GP(0) with RIP at it and the
         # state banked there (delivered through the driver's logging IDT): that is reaching the hlt. (Before X2: no code.)
         hlt_gp = s['stop'] == 'guest_fault' and [int(x, 0) for x in s['fault']] == [13, 0, 0, rip]
-        at_hlt = (hlt_gp or (s['stop'] == 'no_code' and s['reason'] == 'system_instruction')) and CODE <= rip < CODE + len(binary) and binary[rip - CODE] == 0xF4
+        dyn_hlt32 = bits32 and hlt_gp and rip == 0xe0000005 and name in ('TwoByte/0F_82.asm', 'Primary/Primary_E8.asm', 'Primary/Primary_E9.asm')
+        at_hlt = dyn_hlt32 or ((hlt_gp or (s['stop'] == 'no_code' and s['reason'] == 'system_instruction')) and CODE <= rip < CODE + len(binary) and binary[rip - CODE] == 0xF4)
         if not at_hlt:
             rec['stop'] = f"{s['stop']} {s['reason']} rip={rip:#x}"
-            if CODE <= rip < CODE + len(binary): rec['at'] = mnemonic(binary, rip); rec['bytes'] = binary[rip - CODE:rip - CODE + 8].hex()
+            if CODE <= rip < CODE + len(binary): rec['at'] = mnemonic(binary, rip, bits32=bits32); rec['bytes'] = binary[rip - CODE:rip - CODE + 8].hex()
             if s['stop'] == 'no_code':
                 # fexc's end reason; the instruction is the one at RIP. Unsupported only for a documented refusal.
-                form = s['reason'] == 'unsupported_form' and 'at' in rec and refused(binary[rip - CODE:rip - CODE + 15], rec['at'])
+                form = s['reason'] == 'unsupported_form' and 'at' in rec and refused(binary[rip - CODE:rip - CODE + 15], rec['at'], bits32=bits32)
                 if form: return {**rec, 'outcome': 'unsupported', 'reason': f"refused form (handoff §4): {form}: {rec['at']}"}
                 return {**rec, 'outcome': 'fail', 'reason': f"no code: {s['reason']}", 'detail': rec['stop']}
             if s['stop'] == 'resident' and s['reason'].startswith('unsupported_atomic'):
@@ -366,7 +382,7 @@ def one(start, src, out, path, known, disabled, keep):
             # No-stop change: a form natemu does not run yet is #UD at it (`REFUSED`, counted in the decodes): unsupported for a
             # documented refusal, as its no-code stop was before; anywhere else a failure.
             if vector == 6 and s['stats']['decodes'].get(f'{0x7b:#x}') and CODE <= rip < CODE + len(binary):
-                form = 'at' in rec and refused(binary[rip - CODE:rip - CODE + 15], rec['at'])
+                form = 'at' in rec and refused(binary[rip - CODE:rip - CODE + 15], rec['at'], bits32=bits32)
                 if form: return {**rec, 'outcome': 'unsupported', 'reason': f"refused form (handoff §4): {form}: {rec['at']}"}
                 return {**rec, 'outcome': 'fail', 'reason': 'no code: refused (#UD) outside the documented list', 'detail': rec['stop']}
             if vector == 6 and (rec.get('at') or '').split()[-1:] and (rec.get('at') or '').split()[-1] in NOT_ADVERTISED:

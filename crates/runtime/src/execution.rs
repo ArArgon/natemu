@@ -220,7 +220,9 @@ pub unsafe fn start() -> ! {
     // M2 Part 2: a vCPU that starts in a state the boot-time interpreter runs enters it directly once it is set up (below).
     let interpreted = !broken && s.cpu.interpreted_mode().is_some();
     let unusable = broken || s.cpu.paging().is_none();
-    if !interpreted && (unusable || s.cpu.code_mode() != Some(CodeMode::Bits64)) {
+    let mode_ok = s.cpu.code_mode() == Some(CodeMode::Bits64)
+        || (s.cpu.cpl == 3 && s.cpu.code_mode() == Some(CodeMode::Compat32) && s.cpu.compat_refused().is_none());
+    if !interpreted && (unusable || !mode_ok) {
         // Before anything is shadowed or marked (and before the vCPU number is known to be valid). The code segment is
         // named only when all else is usable (as [`controls`]).
         s.stop = if unusable {
