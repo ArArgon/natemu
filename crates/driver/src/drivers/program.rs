@@ -8,8 +8,9 @@
 //! `--code-cache BYTES` sets each code cache's capacity and `debug.run.watchdog`
 //! (seconds, fractions allowed, else 10 s) sets the watchdog. The launch (`--config FILE`, `--set KEY=VALUE`; natemu's format,
 //! [`PROGRAM_USES`] the keys read) gives the rest: M1's `machine.ram` is the VM's installed guest RAM (a 2 MiB multiple;
-//! default 2 GiB), `machine.shadow_pool_pages`, `machine.shared_code_mib`, `engine.fp` and the debug settings (the
-//! template pool off unless `debug.pool.enabled` is given). `--place GPA` is the guest-physical page the driver places
+//! default 2 GiB), `machine.shadow_pool_pages`, `machine.shared_code_mib`, `engine.fp`, `engine.speculation_barriers`
+//! (off by default) and the debug settings (the template pool off unless `debug.pool.enabled` is given).
+//! `--place GPA` is the guest-physical page the driver places
 //! tables and pages from, upwards (default 0x1000). After the run each vCPU's cache link points are
 //! self-checked ([`execution::check_links`]). Run-time defence checks, which corrupt what admission or the resident
 //! would never produce, on vCPU `--tamper-vcpu V` (default 0): `--forge-exit` makes every literal exit move another RIP than its link
@@ -1874,6 +1875,7 @@ pub(crate) const PROGRAM_USES: &[&str] = &[
     "machine.shadow_pool_pages",
     "machine.shared_code_mib",
     "engine.fp",
+    "engine.speculation_barriers",
     "debug.translation",
     "debug.store",
     "debug.pool",
@@ -1899,6 +1901,7 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
     let check_reuse = cfg.debug.translation.check_reuse;
     let page_currency = cfg.debug.translation.page_currency.word();
     let fp = cfg.fp;
+    let speculation_barriers = cfg.speculation_barriers.unwrap_or(false);
     let (shadow_pool_pages, shared_code_mib) =
         (cfg.shadow_pool_pages.unwrap_or(natemu_abi::shadow::POOL_MAX_PAGES), cfg.shared_code_mib);
     let watchdog_time = cfg.debug.run.watchdog_or(std::time::Duration::from_secs(10));
@@ -2464,11 +2467,7 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
             None if c.wait_sipi => MachineState::power_on().1,
             None => driver_cpu(),
         };
-        execution::set_cpu(
-            backing.vcpu(v),
-            start,
-            false, // the program driver's slice tests never run the speculation barriers
-        )?;
+        execution::set_cpu(backing.vcpu(v), start, speculation_barriers)?;
         execution::set_lapic(
             backing.vcpu(v),
             natemu_abi::lapic::Lapic {
