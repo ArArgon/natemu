@@ -106,6 +106,11 @@ means the processors draw. For Vulkan, `vulkaninfo --summary` (package `vulkan-t
 **32-bit programs** need the 32-bit drivers too: `dpkg --add-architecture i386`, `apt update`, then
 install `mesa-vulkan-drivers:i386` and, for OpenGL, `libgl1-mesa-dri:i386` the same way. Their version must be the 64-bit ones'.
 
+**A Vulkan game that freezes for seconds.** A game on a Wayland desktop can stop for about 5 seconds, again and again, while the
+guest's processors have little to do (seen with Minecraft 26.4.1 on GNOME). Two threads of Mesa's Venus driver then wait for
+each other (seen in 26.3.3). Start the game with `VN_PERF=no_async_present` in its environment. The freezes stop; the game may
+draw fewer frames per second.
+
 **A faster KDE.** KWin, KDE's window manager, works more than it needs to on this display. With this file, moving and resizing
 windows is smoother and a game in a window gets more frames; video plays as before with less work. Create
 `/etc/systemd/user/plasma-kwin_wayland.service.d/natemu.conf` and restart the guest:
