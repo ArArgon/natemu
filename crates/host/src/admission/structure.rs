@@ -3116,34 +3116,81 @@ impl<'a> Verifier<'a> {
         (out, n)
     }
 
+    /// Walks back over an optional sunk `COMISS`/`UCOMISS` flag-restore prelude immediately before a cold
+    /// literal exit (`[cset x26, vc]?`, `[mov w27, #0]?`, `[axflag]?`, emitted by
+    /// `DeadFlagCalculationEliminination::SinkComissFlags`). Stops at `ENTRY_OFFSET`, any guest-instruction
+    /// PC boundary, or any branch target; accepts the walked-back entry only when it is reached by a branch
+    /// or directly follows a conditional branch (ruling out straight-line non-sunk `COMISS` instructions).
+    fn exit_flag_prelude(&self, base: u32, span_hi: u32) -> u32 {
+        const AXFLAG: u32 = 0xd500_405f;
+        const MOV_W27_0: u32 = 0x5280_001b;
+        const CSET_X26_VC: u32 = 0x9a9f_67fa;
+        const CSET_W26_VC: u32 = 0x1a9f_67fa;
+        let has_branch_to = |off: u32| {
+            self.branches.partition_point(|&(_, t)| t < off)
+                < self.branches.partition_point(|&(_, t)| t <= off)
+        };
+        let is_pc = |off: u32| {
+            self.c
+                .pcs
+                .iter()
+                .any(|p| p.native_offset == off && p.guest_offset < span_hi)
+        };
+        let mut entry = base;
+        let mut saw_axflag = false;
+        if entry > ENTRY_OFFSET && !has_branch_to(entry) && !is_pc(entry) && self.word(entry - 4) == AXFLAG {
+            entry -= 4;
+            saw_axflag = true;
+        }
+        if entry > ENTRY_OFFSET && !has_branch_to(entry) && !is_pc(entry) && self.word(entry - 4) == MOV_W27_0 {
+            entry -= 4;
+        }
+        if saw_axflag
+            && entry > ENTRY_OFFSET
+            && !has_branch_to(entry)
+            && !is_pc(entry)
+            && matches!(self.word(entry - 4), CSET_X26_VC | CSET_W26_VC)
+        {
+            entry -= 4;
+        }
+        if entry < base
+            && (has_branch_to(entry)
+                || (entry > ENTRY_OFFSET && matches!(self.insn(entry - 4), Some(Insn::Cond(_)))))
+        {
+            entry
+        } else {
+            base
+        }
+    }
+
     /// Tier 3: walks back over up to 4 pinned `avx_high` epilogue stores (`str q{rt}, [x28, #0xc0..0x1b0]`)
     /// preceding a Variant C exit, matching only exact `(rt, imm)` pairs loaded by the region prologue in
-    /// strictly decreasing `rt` order and stopping at any guest-instruction PC boundary or `+4`.
+    /// strictly decreasing `rt` order and stopping at any guest-instruction PC boundary or `+4`, followed
+    /// by an optional sunk `COMISS`/`UCOMISS` flag-restore prelude.
     fn region_exit_entry(&self, offset: u32, span_hi: u32) -> u32 {
         let (pinned, n_pin) = self.region_pinned_prologue();
-        if n_pin == 0 {
-            return offset;
-        }
         let mut entry = offset;
-        let mut prev_rt = 16u32;
-        while entry > ENTRY_OFFSET
-            && offset - entry < (n_pin as u32) * 4
-            && !self.c.pcs.iter().any(|p| p.native_offset == entry && p.guest_offset < span_hi)
-        {
-            let w = self.word(entry - 4);
-            let imm = (w >> 10) & 0xfff;
-            let rt = w & 31;
-            if w & 0xffc0_03e0 == 0x3d80_0380
-                && rt < prev_rt
-                && pinned[..n_pin].contains(&(rt, imm))
+        if n_pin > 0 {
+            let mut prev_rt = 16u32;
+            while entry > ENTRY_OFFSET
+                && offset - entry < (n_pin as u32) * 4
+                && !self.c.pcs.iter().any(|p| p.native_offset == entry && p.guest_offset < span_hi)
             {
-                entry -= 4;
-                prev_rt = rt;
-            } else {
-                break;
+                let w = self.word(entry - 4);
+                let imm = (w >> 10) & 0xfff;
+                let rt = w & 31;
+                if w & 0xffc0_03e0 == 0x3d80_0380
+                    && rt < prev_rt
+                    && pinned[..n_pin].contains(&(rt, imm))
+                {
+                    entry -= 4;
+                    prev_rt = rt;
+                } else {
+                    break;
+                }
             }
         }
-        entry
+        self.exit_flag_prelude(entry, span_hi)
     }
 
     /// Mandatory verification for every literal exit in a `SETTING_REGION` object (both `LinkPoint`s ending in
@@ -3235,9 +3282,15 @@ impl<'a> Verifier<'a> {
                         "exit at {at:#x}: literal {target:#x} is neither the block end nor its branch target"
                     ));
                 }
-                let at_exit = self.instruction(offset);
+                let entry = self.exit_flag_prelude(offset, self.c.guest_bytes);
+                if entry < offset && self.branches_into(entry, offset).next().is_some() {
+                    return Err(format!(
+                        "exit at {at:#x}: branch enters interior of exit flag prelude {entry:#x}..{offset:#x}"
+                    ));
+                }
+                let at_exit = self.instruction(entry);
                 let srcs = &self.branches
-                    [self.branches.partition_point(|&(_, t)| t < offset)..self.branches.partition_point(|&(_, t)| t <= offset)];
+                    [self.branches.partition_point(|&(_, t)| t < entry)..self.branches.partition_point(|&(_, t)| t <= entry)];
                 // An exit a branch inside the unit reaches is the exit of one guest instruction: the one whose code starts at the
                 // exit if the branch comes from the instruction right before it (its skip branch), else the branch's own (a conditional's taken
                 // exit, placed after the last instruction). Only the unit's last instruction may exit to the whole set (end,
@@ -3251,7 +3304,7 @@ impl<'a> Verifier<'a> {
                 for src in srcs.iter().map(|&(s, _)| Some(s)).chain(srcs.is_empty().then_some(None)) {
                     let owner = match (at_exit, src.map(|s| self.instruction(s))) {
                         (Some((g, start)), Some(Some((s, _))))
-                            if start == offset
+                            if start == entry
                                 && Some(s) == before
                                 && super::branch_target(self.guest_insn(s), 0).is_none() =>
                         {
@@ -9177,6 +9230,67 @@ mod tests {
         let src_bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
         page[..src_bytes.len()].copy_from_slice(&src_bytes);
         super::super::admit(&obj, 0x20000, &page, u64::MAX, true, false).expect("region COMISS FoldBranch must admit");
+
+        // 8. Variant C region with SinkComissFlags cold exit:
+        //    .Lloop: comiss xmm0, xmm1; ja +0x20 (outside region); add eax, 1; dec ecx; jnz .Lloop; ret
+        //    Verifies BOTH release (shape=false) AND verify_region_iced / shape=true admission!
+        let p = std::env::temp_dir().join(format!("natemu-comiss-reg-sink-{}.obj", std::process::id()));
+        // 00: 0f 2f c1 (comiss xmm0, xmm1)
+        // 03: 77 20    (ja +0x20 -> 0x25, outside loop/region -> cold exit!)
+        // 05: 83 c0 01 (add eax, 1)
+        // 08: ff c9    (dec ecx)
+        // 0a: 75 f4    (jnz -12 -> 0x00)
+        // 0c: c3       (ret)
+        let hex = "0f2fc1772083c001ffc975f4c3";
+        let out = std::process::Command::new(&fexc)
+            .args(["--hex", hex, "--rip", "0x20000", "--profile", "slice1", "--region", "--narrow-cmp", "--push-run", "--object"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let obj = std::fs::read(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        let h: Header = super::super::record(&obj, 0);
+        assert_ne!(h.settings & object::SETTING_REGION, 0, "expected SETTING_REGION");
+        // Verify SinkComissFlags actually fired (sunk cset x26, vc + mov w27, #0 + axflag before the cold exit).
+        let code_slice = &obj[h.code_offset as usize..h.code_offset as usize + h.code_region_end as usize];
+        let words: Vec<u32> = code_slice.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert!(
+            words.windows(3).any(|w| w == [0x9a9f_67fa, 0x5280_001b, 0xd500_405f]),
+            "expected sunk COMISS prelude in region cold exit: {words:#x?}"
+        );
+        let mut page = vec![0u8; 4096];
+        let src_bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        page[..src_bytes.len()].copy_from_slice(&src_bytes);
+        super::super::admit(&obj, 0x20000, &page, u64::MAX, false, false).expect("region COMISS sunk cold exit must admit in release mode");
+        super::super::admit(&obj, 0x20000, &page, u64::MAX, true, false).expect("region COMISS sunk cold exit must admit with shape=true + iced");
+
+        // 9. Non-region --ext-conds block with sunk COMISS + Jcc cold exit NOT ending in `ret` (owner != last!):
+        //    comiss xmm0, xmm1; jbe +0x20; add eax, 1; jmp +0x30
+        let p = std::env::temp_dir().join(format!("natemu-comiss-nonret-{}.obj", std::process::id()));
+        // 00: 0f 2f c1 (comiss xmm0, xmm1)
+        // 03: 76 20    (jbe +0x20 -> 0x25)
+        // 05: 83 c0 01 (add eax, 1)
+        // 08: eb 30    (jmp +0x30 -> 0x3a)
+        let hex = "0f2fc1762083c001eb30";
+        let out = std::process::Command::new(&fexc)
+            .args(["--hex", hex, "--rip", "0x10000", "--profile", "slice1", "--ext-conds", "4", "--narrow-cmp", "--push-run", "--object"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let obj = std::fs::read(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        let h: Header = super::super::record(&obj, 0);
+        let code_slice = &obj[h.code_offset as usize..h.code_offset as usize + h.code_region_end as usize];
+        let words: Vec<u32> = code_slice.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert!(
+            words.windows(3).any(|w| w == [0x9a9f_67fa, 0x5280_001b, 0xd500_405f]),
+            "expected sunk COMISS prelude in non-ret --ext-conds cold exit: {words:#x?}"
+        );
+        let src_bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        super::super::admit(&obj, 0x10000, &src_bytes, u64::MAX, false, false).expect("non-ret sunk COMISS cold exit must admit in release mode");
+        super::super::admit(&obj, 0x10000, &src_bytes, u64::MAX, true, false).expect("non-ret sunk COMISS cold exit must admit with shape=true");
     }
 
     #[test]
