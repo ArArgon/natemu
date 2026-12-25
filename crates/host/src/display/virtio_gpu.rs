@@ -414,9 +414,11 @@ pub struct Screen {
     shown: Shown,
     stats: Arc<Stats>,
     turn: Mutex<Turn>,
-    /// Tests only: runs on the copying thread between two bands of a flush.
+    /// How many wait for `turn`: a copy lets them go first between two of its bands (the lock alone would mostly go back to it).
+    waiting: AtomicU32,
+    /// Tests only: runs on the copying thread at the end of a flush's next band but the last, `turn` still locked.
     #[cfg(test)]
-    pub between: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub band: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 #[derive(Default)]
 struct Turn {
@@ -431,19 +433,30 @@ type Shown = Arc<dyn Fn(Option<Mode>) + Send + Sync>;
 /// The most a blob's flush copies before it lets another take the screen's lock.
 const BAND: u64 = 1 << 20;
 impl Screen {
+    /// The screen's lock, for all but the copy: at most one band's wait.
+    fn turn(&self) -> MutexGuard<'_, Turn> {
+        self.waiting.fetch_add(1, SeqCst);
+        let turn = lock(&self.turn);
+        self.waiting.fetch_sub(1, SeqCst);
+        turn
+    }
+    #[cfg(test)]
+    pub fn waiting(&self) -> u32 {
+        self.waiting.load(SeqCst)
+    }
     fn end_turn(&self) {
-        lock(&self.turn).number += 1;
+        self.turn().number += 1;
     }
     /// A device reset: the picture and the cursor go, with all that is queued for them.
     fn reset(&self) {
-        let mut turn = lock(&self.turn);
+        let mut turn = self.turn();
         *turn = Turn { number: turn.number + 1, cursors: turn.cursors, ..Turn::default() };
         if self.present.publish_disabled() {
             (self.shown)(None);
         }
     }
     fn move_cursor(&self, x: i32, y: i32) {
-        let mut turn = lock(&self.turn);
+        let mut turn = self.turn();
         (turn.cursor.x, turn.cursor.y) = (x, y);
         if let Some((_, next)) = &mut turn.next {
             (next.x, next.y) = (x, y);
@@ -452,13 +465,13 @@ impl Screen {
     }
     /// Shows `cursor` with a new image, or hides it.
     fn set_cursor(&self, cursor: Cursor, image: Option<&[u8]>) {
-        let mut turn = lock(&self.turn);
+        let mut turn = self.turn();
         (turn.cursor, turn.next) = (cursor, None);
         self.present.publish_cursor(cursor, image);
     }
     /// Shows `cursor` once [`Screen::cursor_image`] brings its image; its number.
     fn next_cursor(&self, cursor: Cursor) -> u64 {
-        let mut turn = lock(&self.turn);
+        let mut turn = self.turn();
         turn.cursors += 1;
         turn.next = Some((turn.cursors, cursor));
         turn.cursors
@@ -468,7 +481,7 @@ impl Screen {
     pub fn cursor_image(&self, number: u64, memory: &LiveMemory) {
         let mut image = [0u8; CURSOR_BYTES as usize];
         memory.read(0, &mut image);
-        let mut turn = lock(&self.turn);
+        let mut turn = self.turn();
         if let Some((_, cursor)) = turn.next.take_if(|n| n.0 == number) {
             turn.cursor = cursor;
             self.present.publish_cursor(cursor, Some(&image));
@@ -480,6 +493,9 @@ impl Screen {
         let mut buf = vec![0u8; row as usize];
         let (mut y, end) = (s.area.y, s.area.y + s.area.h);
         loop {
+            while self.waiting.load(SeqCst) != 0 {
+                std::thread::yield_now();
+            }
             let turn = lock(&self.turn);
             if turn.number != s.turn {
                 return false;
@@ -500,11 +516,8 @@ impl Screen {
             }
             #[cfg(test)]
             {
-                drop(turn);
-                let f = lock(&self.between).take();
-                if let Some(f) = f {
-                    f();
-                }
+                let f = lock(&self.band).take();
+                f.into_iter().for_each(|f| f());
             }
         }
     }
@@ -639,7 +652,15 @@ impl VirtioGpu {
     ) -> crate::Result<Arc<VirtioGpu>> {
         let queue = |max| QueueSpec { max, direction: Direction::DeviceReads, stream: false };
         let (present, stats, shown) = (Arc::new(Present::new(max)?), Arc::new(Stats::default()), Shown::from(shown));
-        let screen = Screen { present: present.clone(), shown: shown.clone(), stats: stats.clone(), turn: Mutex::default(), #[cfg(test)] between: Mutex::default() };
+        let screen = Screen {
+            present: present.clone(),
+            shown: shown.clone(),
+            stats: stats.clone(),
+            turn: Mutex::default(),
+            waiting: AtomicU32::new(0),
+            #[cfg(test)]
+            band: Mutex::default(),
+        };
         Ok(Arc::new(VirtioGpu {
             queues: [queue(256), queue(16)],
             max,
@@ -930,7 +951,7 @@ impl VirtioGpu {
             return Err(venus::Refusal::new(cmd::ERR_INVALID_PARAMETER, format!("{rect:?} of {}x{}", layout.width, layout.height)));
         }
         let area = if std::mem::take(&mut sc.needs_all) { Some(sc.rect) } else { rect.intersect(&sc.rect) };
-        let turn = lock(&self.screen.turn).number;
+        let turn = self.screen.turn().number;
         Ok(area.map(|area| Show { layout, rect: sc.rect, area, turn }))
     }
 
@@ -1032,7 +1053,7 @@ impl VirtioGpu {
                 let (id, hot_x, hot_y) = (u32_at(b, HDR + 16), u32_at(b, HDR + 20), u32_at(b, HDR + 24));
                 self.stats.cursor_updates.fetch_add(1, Relaxed);
                 if id == 0 {
-                    let last = lock(&self.screen.turn).cursor;
+                    let last = self.screen.turn().cursor;
                     self.screen.set_cursor(Cursor { visible: false, x, y, ..last }, None);
                     return cmd::OK_NODATA;
                 }

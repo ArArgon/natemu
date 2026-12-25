@@ -182,7 +182,8 @@ survives the kill and keeps the call waiting 20 s more, the run ends with an err
 two queues' sizes together, wait for their answers; a guest that resets a queue to send more is told it is out of memory. Guest-memory
 blobs and virgl are refused. `SET_SCANOUT_BLOB` shows a blob's picture (32-bit, linear; its size, stride and offset checked against the
 blob's length): at each flush the 3D thread copies the damaged rows from the blob's shared memory into the present object, 1 MiB at a time
-under a lock that a scanout change or a reset takes to end what is still queued; a queued flush that a later one covers is skipped. Linux
+under a lock that a scanout change or a reset takes to end what is still queued (whoever waits for it, a cursor move too, goes first at
+the next MiB); a queued flush that a later one covers is skipped. Linux
 neither fences such a flush nor waits for the drawing, so a guest program must wait for the GPU before it flips (Mesa's swapchains do),
 and one that redraws a buffer sooner than a copy takes shows torn frames. Before Linux 6.19 the driver reports each flip done at once, and
 no command of such a flip waits for the device, so natemu cannot pace the guest; later ones pace it with a timer of their own. A cursor

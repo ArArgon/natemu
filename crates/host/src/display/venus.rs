@@ -1701,30 +1701,48 @@ mod tests {
             s.finish(thread);
         }
     }
+    /// Whoever comes while a band is copied goes next: a reset and another scanout end the copy there, a cursor move is shown.
     #[test]
-    fn a_reset_or_another_scanout_ends_a_copy_in_its_middle() {
+    fn a_copy_lets_others_in_between_its_bands() {
         let _one = lock(&fake::ONE);
-        for reset in [true, false] {
+        for other in ["reset", "scanout", "cursor"] {
             let s = Screened::with((1024, 1024), 8 << 20);
             assert_eq!(s.send(blob(1, 7, 8 << 20)), None);
             // 4 MiB: four bands.
             assert_eq!(s.set([0, 0, 1024, 1024, 0, 7, 1024, 1024, 2, 0, 4096, 4]), Some(OK));
             assert_eq!(s.flush(7, [0, 0, 1024, 1024]), None);
-            let (gpu, venus) = (s.gpu.clone(), s.venus.clone());
-            *lock(&s.gpu.screen().between) = Some(Box::new(move || {
-                assert!(venus.after_queued(), "the copy is not over");
-                if reset {
-                    gpu.reset();
-                } else {
-                    let off = request(cmd::SET_SCANOUT, 0, &[0, 0, 0, 0, 0, 0]);
-                    assert!(matches!(gpu.request_with(0, &off, true, 4096, &mut NoRam), Reply::Done(_)));
+            let (gpu, (came, comes), (seen, sees)) = (s.gpu.clone(), channel(), channel());
+            *lock(&s.gpu.screen().band) = Some(Box::new(move || {
+                let waiter = gpu.clone();
+                let step = request(cmd::MOVE_CURSOR, 0, &[0, 5, 6, 0, 0, 0, 0, 0]);
+                let off = request(cmd::SET_SCANOUT, 0, &[0, 0, 0, 0, 0, 0]);
+                let waits = std::thread::spawn(move || match other {
+                    "reset" => waiter.reset(),
+                    "scanout" => drop(waiter.request_with(0, &off, true, 4096, &mut NoRam)),
+                    _ => drop(waiter.request_with(1, &step, true, 4096, &mut NoRam)),
+                });
+                came.send(waits).unwrap();
+                while gpu.screen().waiting() == 0 {
+                    std::thread::yield_now();
                 }
+                // The next band's end, if there is one.
+                let present = gpu.present().clone();
+                *lock(&gpu.screen().band) = Some(Box::new(move || {
+                    let at = |f| present.shared().word(f).load(Relaxed);
+                    seen.send((at(field::CURSOR_X), at(field::CURSOR_Y))).unwrap();
+                }));
             }));
             let thread = s.start();
+            comes.recv_timeout(Duration::from_secs(20)).expect("a band").join().unwrap();
             s.settle();
-            assert!(lock(&s.gpu.screen().between).is_none(), "it ran");
-            assert_eq!((s.pixel(1023, 255), s.pixel(0, 256)), (1 + 256 * 1024 - 1, 0), "one band, and nothing after");
-            assert_eq!((s.header(field::ENABLED), s.gpu.stats.flushes.load(Relaxed)), (0, 0));
+            if other == "cursor" {
+                assert_eq!(sees.try_recv(), Ok((5, 6)), "shown before the copy went on");
+                assert_eq!(s.gpu.stats.flushes.load(Relaxed), 1);
+            } else {
+                assert!(sees.try_recv().is_err(), "a second band");
+                assert_eq!((s.pixel(1023, 255), s.pixel(0, 256)), (1 + 256 * 1024 - 1, 0), "one band, and nothing after");
+                assert_eq!((s.header(field::ENABLED), s.gpu.stats.flushes.load(Relaxed)), (0, 0));
+            }
             s.finish(thread);
         }
     }
