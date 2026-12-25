@@ -241,10 +241,8 @@ keys! {
     io.audio_wav: Kind::Path, "", "the HDA controller's output as a 48 kHz 16-bit stereo WAV (192 KB/s from the first stream start)",
         |s, t| s.io.audio_wav = path(t);
 
-    display.memory_window_mib: Kind::Unsigned, "0", "the virtio-gpu display's memory window, a power of two up to 8192 (0: none, and with display.3d 4096)",
+    display.memory_window_mib: Kind::Unsigned, "0", "the virtio-gpu display's memory window, a power of two up to 8192 (0: none, and with display.acceleration 4096)",
         |s, t| s.display.memory_window_mib = unsigned(t)?;
-    display.venus_driver: Kind::Text, "", "the Mac's Vulkan driver for display.3d, a folder of engine.renderer's drivers (unset: kosmickrisp on macOS 26 and later, else moltenvk)",
-        |s, t| s.display.venus_driver = text(t);
     display.venus_log: Kind::Bool, "false", "a line on standard error for each 3D command",
         |s, t| s.display.venus_log = boolean(t)?;
 
@@ -341,7 +339,7 @@ pub(crate) mod tests {
         let mut sorted = declared.clone();
         sorted.sort();
         assert_eq!(found, sorted);
-        assert_eq!(KEYS.len(), 61);
+        assert_eq!(KEYS.len(), 60);
         // Groups appear in one run each (the listing's grouping).
         let mut groups: Vec<&str> = KEYS.iter().map(|k| k.group).collect();
         groups.dedup();

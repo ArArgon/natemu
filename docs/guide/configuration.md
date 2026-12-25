@@ -89,7 +89,7 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `stdin` | `false` | Feed standard input to COM1 |
 | `[engine]` | `fexc` | `../lib/fexc` or `fexc` beside `natemu`, else required | The fexc compiler |
 | | `runtime` | `../lib/natemu-runtime`, sibling, or target build | The resident runtime ELF |
-| | `renderer` | `../lib/renderer` or `renderer` beside `natemu` | The folder `tools/natemu-setup renderer` builds; used with `display.3d` only |
+| | `renderer` | `../lib/renderer` or `renderer` beside `natemu` | The folder `tools/natemu-setup renderer` builds; used with `display.acceleration` only |
 | | `fp` | `"fast"` | `"fast"` or `"accurate"` |
 | | `compile_cache` | the user cache folder | A folder, or `"off"` |
 | | `compile_cache_mb` | the guest's RAM, at most a tenth of the cache folder's free disk space, at least 1024 | Cache cap in MiB: when a run starts above 3/4 of it, other fexc builds' code goes first, then the code no run has used for longest ([why these numbers](../restructure/disk-cache-cap-plan.md)) |
@@ -119,7 +119,8 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `vram_mib` | `32` (`64` with virtio-gpu) | The display's video memory in MiB: 4, 8, 16, 32, 64, 128 or 256 |
 | | `width`, `height` | `1024`, `768` | The picture size the display tells the guest it prefers |
 | | `max_width`, `max_height` | `3840`, `2160` | virtio-gpu only: the largest size the guest can be asked to take |
-| | `3d` | `false` | virtio-gpu only: programs in the guest draw on the Mac's GPU ([3D graphics](graphics.md)) |
+| `[display.acceleration]` | `enabled` | `false` | virtio-gpu only: programs in the guest draw on the Mac's GPU ([3D graphics](graphics.md)) |
+| | `backend` | `"auto"` | The Mac's Vulkan driver: `"kosmickrisp"` (macOS 26 and later), `"moltenvk"`, or `"auto"` for the better one this macOS can run |
 | `[audio]` | `device` | `"none"` | `"hda"` gives the guest a sound card (see below) |
 
 Debug settings (tests and measurements only; the defaults are right for normal use): run `natemu --help-debug` ([below](#debug-tier-0-promotion-profiling-and-counters)).
@@ -574,8 +575,9 @@ none) and the key. All of these are found before the VM starts, and the process 
 | `c.toml: display.width, display.height: 63 x 768: not a mode the EDID can describe (...)` | A side under 64 or over 4095, or a size too large for 60 pictures a second |
 | `c.toml: display.vram_mib: 4 MiB holds fewer than two 1024 x 768 frames; 1024 x 768 needs at least 8` | The video memory is too small for the preferred size |
 | `c.toml: display.max_width, display.max_height: 800 x 600: at least display.width x display.height (1024 x 768) and a mode the EDID can describe (...)` | virtio-gpu's largest size is below the preferred size, or too large |
-| `c.toml: display.3d: needs display.device = "virtio-gpu"` | 3D without a display, or with the Bochs display |
-| `display.3d: there is no 3D renderer beside natemu (../lib/renderer): build it with tools/natemu-setup renderer, or name its folder in engine.renderer` | 3D is on and its Mac side was never built |
+| `c.toml: display.acceleration.enabled: needs display.device = "virtio-gpu"` | 3D without a display, or with the Bochs display |
+| `display.acceleration.backend: kosmickrisp needs macOS 26 or later, and this is macOS 15.7: use auto or moltenvk` | KosmicKrisp was asked for on an older macOS |
+| `display.acceleration: there is no 3D renderer beside natemu (../lib/renderer): build it with tools/natemu-setup renderer, or name its folder in engine.renderer` | 3D is on and its Mac side was never built |
 | `engine.renderer: DIR: built for another version of natemu (...): build it again with tools/natemu-setup renderer` | natemu was updated and the renderer was not. If `engine.renderer` names another folder than the one the command fills, remove it. Also `no FILE, so this is not a whole 3D renderer`, `no drivers/kosmickrisp, the Vulkan driver that macOS 26.1 needs` (it was built on an older macOS) and `cannot load ...` |
 | `--set bad: expected key=value` | `--set` without `=` |
 | `--set disk.zz.path: no disk with id "zz" (an override cannot create a device)` | Unknown device id |
@@ -603,7 +605,7 @@ none) and the key. All of these are found before the VM starts, and the process 
 - One NIC and one entropy device.
 - A console on MMIO needs one of the interrupt lines 16-23 that no other MMIO device holds, and one on
   PCI a slot after the disks'; a launch without one is refused, naming the console.
-- One display, of at most 256 MiB of video memory; virtio-gpu is 2D only, with one screen (see [A display](#a-display)).
+- One display, of at most 256 MiB of video memory; virtio-gpu has one screen (see [A display](#a-display)).
 - One sound card, output only, 48 kHz 16-bit stereo (see [Sound](#sound)).
 - A UEFI boot keeps the firmware's variables in memory, saved to the VM's variables file (`nvram`) only when natemu
   stops the machine; it has no Secure Boot, and takes OVMF images that need no System Management Mode

@@ -11,7 +11,7 @@ Build the part that runs on the Mac, once:
 tools/natemu-setup renderer
 ```
 
-It puts a folder of about 14 MB into the workspace's `lib/renderer`, where natemu finds it. `tools/natemu-setup update`
+It puts a folder of about 25 MB (15 MB on macOS 15) into the workspace's `lib/renderer`, where natemu finds it. `tools/natemu-setup update`
 builds it again when a newer natemu needs another one. What it needs depends on the Mac:
 
 - **macOS 26 or later:** what building natemu needs, Python 3.11 or later, and Linux for one step. Apple's `container` provides
@@ -38,8 +38,18 @@ Then turn it on in the VM's file:
 ```toml
 [display]
 device = "virtio-gpu"
-3d = true
+
+[display.acceleration]
+enabled = true
 ```
+
+`backend` in the same table chooses the Mac's Vulkan driver. The default, `"auto"`, is right for nearly everyone:
+
+| `backend` | Driver |
+|---|---|
+| `"auto"` | KosmicKrisp on macOS 26 and later, MoltenVK on macOS 15 |
+| `"kosmickrisp"` | KosmicKrisp; needs macOS 26 or later |
+| `"moltenvk"` | MoltenVK, on any macOS; [some things are missing](#macos-15) |
 
 natemu says at start what it uses:
 

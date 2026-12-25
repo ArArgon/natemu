@@ -446,7 +446,7 @@ A name is one of:
 | `perf-runtime`, `profile-runtime`, `pcid-runtime` | `{runtime_perf}`, `{runtime_profile}`, `{runtime_pcid}` | measuring residents |
 | `page-study-runtime`, `link-check-runtime` | `{runtime_page_study}`, `{runtime_link_check}` | residents that check the page record and the links |
 | `fexc-base` | `{fexc_base}` | fexc as the checkout's merge base with `main` has it |
-| `renderer`, `renderer-moltenvk` | none: `ctx.need` gives the folder | the 3D renderer ([3D](#3d)) with KosmicKrisp, or with MoltenVK's release |
+| `renderer`, `renderer-moltenvk` | none: `ctx.need` gives the folder | the 3D renderer ([3D](#3d)) with KosmicKrisp and MoltenVK's release, or with MoltenVK alone |
 
 - A build or input that **fails** to build fails only the cases that need it; the others run.
 - `run_pcid_mutations.py` and `run_fault_around_mutations.py` break natemu on purpose. `artifacts.patched_runtime`

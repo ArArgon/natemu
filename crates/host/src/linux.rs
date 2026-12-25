@@ -628,7 +628,7 @@ pub struct Boot {
     /// functions, the debug console and the exit counters among them. The `natemu` CLI and the test driver fill them
     /// from the launch file and `--set` (`natemu-launch`).
     pub debug: Arc<crate::debug::Settings>,
-    /// The 3D renderer's folder (`engine.renderer`), used with `display.3d` alone.
+    /// The 3D renderer's folder (`engine.renderer`), used with `display.acceleration` alone.
     pub renderer: Option<PathBuf>,
     /// Debug: admission's code-shape check on every object (`Compiler::shape`; the test driver's `boot-linux --code-shape`).
     pub code_shape: bool,
@@ -1172,7 +1172,7 @@ impl Boot {
                         let venus = match &window {
                             Some(w) if spec.three_d => {
                                 let macos = renderer::macos()?;
-                                let found = renderer::find(self.renderer.as_deref(), debug.venus_driver.as_deref(), &macos)?;
+                                let found = renderer::find(self.renderer.as_deref(), spec.backend, &macos)?;
                                 let says = renderer::describe(&found.driver, &macos);
                                 let venus = Venus::new(found, w.len(), debug.venus_log)?;
                                 eprintln!("{says}");
@@ -2771,7 +2771,7 @@ mod tests {
         }
     }
 
-    /// `display.3d` gives the display its window, and a launch whose renderer cannot be used is refused, not run without 3D.
+    /// `display.acceleration` gives the display its window, and a launch whose renderer cannot be used is refused, not run without 3D.
     #[test]
     fn a_launch_with_3d_needs_its_renderer() {
         use crate::display::{Device, Spec, renderer::WINDOW_MIB};
@@ -2783,7 +2783,7 @@ mod tests {
         assert_eq!(boot.memory_window_mib(), WINDOW_MIB);
         let refused = boot.prepare().err().expect("no renderer");
         std::fs::remove_file(&resident).unwrap();
-        assert!(refused.starts_with("display.3d: there is no 3D renderer"), "{refused}");
+        assert!(refused.starts_with("display.acceleration: there is no 3D renderer"), "{refused}");
     }
 
     /// R2's blocker: the chipset must post into the guest memory of the `Prepared` it ends up in, after `prepare`

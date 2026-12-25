@@ -545,8 +545,8 @@ def renderer_is_current(repo: Path, workspace: Path) -> bool:
 
 
 def build_renderer(repo: Path, workspace: Path) -> None:
-    """The 3D renderer (`display.3d`), built by the test framework's recipe and copied to lib/renderer, where natemu looks: with
-    KosmicKrisp from macOS 26 on, before it with MoltenVK's release, which needs no Linux container."""
+    """The 3D renderer (`display.acceleration`), built by the test framework's recipe and copied to lib/renderer, where natemu looks: with
+    KosmicKrisp and MoltenVK's release from macOS 26 on, before it with MoltenVK alone, which needs no Linux container."""
     macos = subprocess.run(["sysctl", "-n", "kern.osproductversion"], capture_output=True, text=True, check=True).stdout.strip()
     new = int(macos.split(".")[0]) >= 26
     driver = "KosmicKrisp" if new else "MoltenVK"
@@ -570,7 +570,7 @@ def build_renderer(repo: Path, workspace: Path) -> None:
             old.rename(lib_dir / "renderer")     # stopped between the two renames
         shutil.rmtree(staged, ignore_errors=True)
         shutil.rmtree(old, ignore_errors=True)
-    print(f"Ready: {lib_dir / 'renderer'}. Turn 3D on with device = \"virtio-gpu\" and 3d = true under [display] (docs/guide/graphics.md).")
+    print(f"Ready: {lib_dir / 'renderer'}. Turn 3D on with device = \"virtio-gpu\" under [display] and enabled = true under [display.acceleration] (docs/guide/graphics.md).")
 
 
 def update_and_reexec(

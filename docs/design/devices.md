@@ -167,12 +167,12 @@ BAR2 its registers, as above, plus the legacy IBM VGA register file (`display/vg
 BAR2 `0x400..0x420` (so VGA-probing drivers like Windows 7's `vga.sys` pass detection and draw through the BAR0
 fallback), so firmware and boot screens use the Bochs path (OVMF's `QemuVideoDxe` drives 1050 through
 BAR2; `Virtio10Dxe` skips it); BAR4 (32 KiB) holds the virtio structures and MSI-X; it has an INTx line.
-With `display.3d` (4096 MiB) or `debug.display.memory_window_mib` (a power of two up to 8192) BAR4-5 is instead a live window, named
+With `display.acceleration.enabled` (4096 MiB) or `debug.display.memory_window_mib` (a power of two up to 8192) BAR4-5 is instead a live window, named
 to the driver as shared memory region 1 (host-visible memory), and the virtio structures sit in BAR3; the window is empty unless 3D
 uses it.
 
-**3D** (`display/venus.rs`; `[display] 3d`, off by default; debug keys `debug.display.venus_driver`, `venus_log`). `display/renderer.rs`
-checks the renderer's folder (`engine.renderer`) at launch and picks its driver: KosmicKrisp on macOS 26 and later, MoltenVK before.
+**3D** (`display/venus.rs`; `[display.acceleration] enabled`, off by default; debug key `debug.display.venus_log`). `display/renderer.rs`
+checks the renderer's folder (`engine.renderer`) at launch and picks its driver by `backend`: `auto` is KosmicKrisp on macOS 26 and later, MoltenVK before.
 Anything missing refuses the launch, never a run without 3D. `renderer.pins` holds the sources' commits; natemu has it inside,
 `tools/renderer/build.sh` builds from it and copies it into the folder, and a different copy is refused. A guest that does not use 3D
 keeps its 2D display.
@@ -325,7 +325,7 @@ answer is bounded separately so it never delays that notification. `stopped` is 
   that rewrites BDL entries of a running stream is not followed (Linux does not; the Windows trial played cleanly). The counters' `bdl_mismatch`
   counts runs whose BDL does not add up to CBL, `format_mismatch` runs started with another format (played as 48 kHz
   16-bit stereo all the same).
-- virtio-gpu: 2D only but for the 3D prototype, one scanout; the viewer rescales the whole window when the guest flushed
+- virtio-gpu: one scanout; the viewer rescales the whole window when the guest flushed
   anything (not only the damaged part), and its present-object path has unit tests but no automated run against a live
   VM yet.
 - NVMe and IDE are not built (multi-BAR PCI exists for them).

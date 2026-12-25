@@ -232,11 +232,9 @@ pub struct Io {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Display {
-    /// The virtio-gpu display's host-visible memory window in MiB (`display::check_window`); 0: none, and with `display.3d`
+    /// The virtio-gpu display's host-visible memory window in MiB (`display::check_window`); 0: none, and with `display.acceleration`
     /// [`crate::display::renderer::WINDOW_MIB`].
     pub memory_window_mib: u64,
-    /// The Mac's Vulkan driver for 3D, a folder of the renderer's `drivers` (`None`: by macOS's version).
-    pub venus_driver: Option<String>,
     /// A line on standard error for each 3D command.
     pub venus_log: bool,
 }

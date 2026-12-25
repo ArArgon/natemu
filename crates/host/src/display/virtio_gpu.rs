@@ -24,7 +24,7 @@
 //! 16384 pages, the cap itself, and a larger `vram_mib` leaves Windows unable to show anything); a request's readable part at most [`MAX_REQUEST`] bytes. Over a cap:
 //! `ERR_OUT_OF_MEMORY`.
 //!
-//! **3D.** With `display.3d` the scanout may show a blob, which the 3D thread copies ([`Screen`], [`super::venus`]).
+//! **3D.** With `display.acceleration` the scanout may show a blob, which the 3D thread copies ([`Screen`], [`super::venus`]).
 //!
 //! **Threads and locks.** Requests run on the device's owner thread under the model's own lock ([`Owner`]), which
 //! reads guest RAM (the virtio state lock) while held. [`Model::reset`] runs under the virtio state lock after every
@@ -622,7 +622,7 @@ pub struct VirtioGpu {
     incarnation: AtomicU64,
     owner: Mutex<Owner>,
     present: Arc<Present>,
-    /// 3D commands' half (`display.3d`).
+    /// 3D commands' half (`display.acceleration`).
     venus: Option<Arc<Venus>>,
     screen: Arc<Screen>,
     shown: Shown,

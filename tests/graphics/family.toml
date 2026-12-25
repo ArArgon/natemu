@@ -21,10 +21,14 @@ needs = { cores = 2, perf = true }
 machine = { ram = "2G", vcpus = 2 }
 engine = { compile_cache = "off" }
 boot.kernel = { cmdline = "console=ttyS0 mitigations=off quiet venus_timeout=120 venus_again" }
-display = { device = "virtio-gpu", 3d = true }
+display = { device = "virtio-gpu", acceleration = { enabled = true } }
 
 [suite.cases.venus-test]
 smoke = true
+
+# The renderer built on macOS 26 has MoltenVK too, for `backend`.
+[suite.cases.venus-moltenvk]
+launch = { display = { acceleration = { backend = "moltenvk" } } }
 
 # The same program with MoltenVK as the Mac's driver, which also runs on a Mac before macOS 26: only that it works, as KosmicKrisp is the better one.
 [[suite]]
@@ -38,8 +42,7 @@ needs = { cores = 2, perf = true }
 machine = { ram = "2G", vcpus = 2 }
 engine = { compile_cache = "off" }
 boot.kernel = { cmdline = "console=ttyS0 mitigations=off quiet venus_timeout=120 venus_again" }
-display = { device = "virtio-gpu", 3d = true }
-debug.display.venus_driver = "moltenvk"
+display = { device = "virtio-gpu", acceleration = { enabled = true, backend = "moltenvk" } }
 
 [suite.cases.moltenvk]
 
@@ -57,7 +60,7 @@ needs = { cores = 2, perf = true }
 machine = { ram = "2G", vcpus = 2 }
 engine = { compile_cache = "off" }
 boot.kernel = { cmdline = "console=ttyS0 mitigations=off quiet venus_timeout=120" }
-display = { device = "virtio-gpu", 3d = true }
+display = { device = "virtio-gpu", acceleration = { enabled = true } }
 
 [suite.cases.dx-test]
 
@@ -75,7 +78,7 @@ needs = { cores = 2, perf = true }
 machine = { ram = "4G", vcpus = 2 }
 engine = { compile_cache = "off" }
 boot.kernel = { cmdline = "console=ttyS0 mitigations=off quiet" }
-display = { device = "virtio-gpu", 3d = true }
+display = { device = "virtio-gpu", acceleration = { enabled = true } }
 
 [suite.cases.weston]
 uses = ["weston-guest"]
@@ -93,7 +96,7 @@ needs = { cores = 4, perf = true }
 [suite.launch]
 machine = { ram = "4G", vcpus = 4 }
 boot.kernel = { cmdline = "root=/dev/vda rw console=ttyS0 quiet mitigations=off systemd.show_status=false" }
-display = { device = "virtio-gpu", width = 1600, height = 1000, 3d = true }
+display = { device = "virtio-gpu", width = 1600, height = 1000, acceleration = { enabled = true } }
 
 [[suite.launch.disk]]
 id = "root"
@@ -113,7 +116,7 @@ needs = { cores = 4, perf = true }
 [suite.launch]
 machine = { ram = "4G", vcpus = 4 }
 boot.kernel = { cmdline = "root=/dev/vda rw console=ttyS0 quiet mitigations=off systemd.show_status=false" }
-display = { device = "virtio-gpu", width = 1600, height = 1000, 3d = true }
+display = { device = "virtio-gpu", width = 1600, height = 1000, acceleration = { enabled = true } }
 
 [[suite.launch.disk]]
 id = "root"
@@ -136,7 +139,7 @@ needs = { cores = 2, perf = true }
 machine = { ram = "4G", vcpus = 2 }
 engine = { compile_cache = "off" }
 boot.kernel = { cmdline = "console=ttyS0 mitigations=off quiet venus_timeout=1400" }
-display = { device = "virtio-gpu", 3d = true }
+display = { device = "virtio-gpu", acceleration = { enabled = true } }
 
 [suite.cases.quick]
 params = { list = "quick", driver = "kosmickrisp" }
@@ -161,7 +164,7 @@ needs = { cores = 2, perf = true }
 machine = { ram = "4G", vcpus = 2 }
 engine = { compile_cache = "off" }
 boot.kernel = { cmdline = "console=ttyS0 mitigations=off quiet venus_timeout=1400" }
-display = { device = "virtio-gpu", 3d = true }
+display = { device = "virtio-gpu", acceleration = { enabled = true } }
 
 [suite.cases.large]
 params = { list = "large", driver = "kosmickrisp" }

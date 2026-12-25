@@ -23,7 +23,7 @@
 //! display does. The picture shown is the fallback's (the Bochs mode) until the guest's first flush after a scanout is
 //! set, then the virtio picture (a [`Mode`] with `present`, in the present object) until a device reset.
 //!
-//! With `display.3d` (or `debug.display.memory_window_mib`) the function also has a window for the Mac's GPU memory
+//! With `display.acceleration.enabled` (or `debug.display.memory_window_mib`) the function also has a window for the Mac's GPU memory
 //! ([`crate::pci::live::Window`]), which needs a 64-bit BAR: BAR4-5 is the window, named to the driver as virtio-gpu's
 //! shared memory region 1 (host-visible memory), and the virtio structures sit in BAR3. Without 3D
 //! ([`venus`]) nothing maps memory there, so all of it reads all-ones. Off by default: installed guests keep the device they know.
@@ -88,15 +88,16 @@ pub struct Spec {
     pub height: u32,
     pub max_width: u32,
     pub max_height: u32,
-    /// `display.3d`: Vulkan in the guest on the Mac's GPU ([`venus`]).
+    /// `display.acceleration.enabled`: Vulkan in the guest on the Mac's GPU ([`venus`]), and `.backend`, which draws there.
     pub three_d: bool,
+    pub backend: renderer::Backend,
 }
 impl Default for Spec {
     /// Bochs, 32 MiB and 1024 x 768. QEMU's `bochs-display` has 16; a compositor (Weston) at 1920 x 1080 needs room for
     /// fbcon's buffer and its own two, which 16 MiB lacks. (virtio-gpu's fallback defaults to [`VIRTIO_VRAM_MIB`]: the
     /// launch file reader applies it when `vram_mib` is not set.)
     fn default() -> Self {
-        Spec { device: Device::Bochs, vram_mib: 32, width: 1024, height: 768, max_width: MAX_DEFAULT.0, max_height: MAX_DEFAULT.1, three_d: false }
+        Spec { device: Device::Bochs, vram_mib: 32, width: 1024, height: 768, max_width: MAX_DEFAULT.0, max_height: MAX_DEFAULT.1, three_d: false, backend: renderer::Backend::Auto }
     }
 }
 /// virtio-gpu's default fallback framebuffer, in MiB: the largest that keeps BAR0 in the 32-bit window (where OVMF's

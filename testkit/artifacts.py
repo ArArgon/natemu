@@ -392,7 +392,7 @@ def pinned_source(name: str) -> tuple[str, str]:
 
 def _renderer(kind: str, opencl: pathlib.Path | None = None, moltenvk: pathlib.Path | None = None) -> pathlib.Path:
     if p := _pinned(kind): return pathlib.Path(p)
-    k = source_key(['tools/renderer/build.sh', 'tools/renderer/requirements.lock', 'crates/host/src/display/renderer.pins'], kind, (opencl or moltenvk.parent).name)
+    k = source_key(['tools/renderer/build.sh', 'tools/renderer/requirements.lock', 'crates/host/src/display/renderer.pins'], kind, *(e.name for e in (opencl, moltenvk and moltenvk.parent) if e))
 
     def build(out: pathlib.Path):
         scratch = paths.cache_root() / 'build-tmp' / f'{kind}-{k[:16]}-{os.getpid()}'
@@ -410,19 +410,23 @@ def _renderer(kind: str, opencl: pathlib.Path | None = None, moltenvk: pathlib.P
 
 
 def renderer() -> pathlib.Path:
-    """The 3D renderer's folder (`engine.renderer`) with the KosmicKrisp driver, built by tools/renderer/build.sh from the
+    """The 3D renderer's folder (`engine.renderer`) with both drivers, KosmicKrisp and MoltenVK's release, built by tools/renderer/build.sh from the
     pinned forks and Mesa's shader library from the amd64 builder (testkit.inputs.mesa_opencl, whose key has Mesa's commit)."""
     from testkit import inputs
-    return _renderer('renderer', opencl=inputs.mesa_opencl())
+    return _renderer('renderer', opencl=inputs.mesa_opencl(), moltenvk=_moltenvk())
 
 
-def renderer_moltenvk() -> pathlib.Path:
-    """The same renderer with MoltenVK's release as its driver: what a Mac before macOS 26 can build and run."""
+def _moltenvk() -> pathlib.Path:
     from testkit import resources
     pins = (paths.repo_root() / 'crates/host/src/display/renderer.pins').read_text()
     if not any(f'moltenvk {u.split("/")[-2].removeprefix("v")}\n' in pins for u in resources.declarations()['moltenvk']['urls']):
-        raise BuildFailure('renderer-moltenvk', 'renderer.pins has another release of MoltenVK than tests/resources.toml: change both together')
-    return _renderer('renderer-moltenvk', moltenvk=resources.fetch('moltenvk'))
+        raise BuildFailure('moltenvk', 'renderer.pins has another release of MoltenVK than tests/resources.toml: change both together')
+    return resources.fetch('moltenvk')
+
+
+def renderer_moltenvk() -> pathlib.Path:
+    """The same renderer with MoltenVK's release as its only driver: what a Mac before macOS 26 can build and run."""
+    return _renderer('renderer-moltenvk', moltenvk=_moltenvk())
 
 
 def nextest() -> pathlib.Path:

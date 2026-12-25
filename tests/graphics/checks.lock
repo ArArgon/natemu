@@ -49,5 +49,8 @@
 [vulkan-moltenvk/moltenvk]
   venus-test
 
+[vulkan/venus-moltenvk] macos26=True
+  venus-test
+
 [vulkan/venus-test] macos26=True
   venus-test

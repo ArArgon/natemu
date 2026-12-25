@@ -1,4 +1,4 @@
-//! 3D for the virtio-gpu display (`display.3d`): Vulkan programs in the guest draw on the Mac's GPU
+//! 3D for the virtio-gpu display (`display.acceleration`): Vulkan programs in the guest draw on the Mac's GPU
 //! through Mesa's Venus driver, virglrenderer's render server and a Vulkan driver for the Mac. `engine.renderer` names the folder that
 //! holds them: `lib/libvirglrenderer.dylib` (loaded here, never linked), `libexec/virgl_render_server` and the driver.
 //!
@@ -378,7 +378,7 @@ struct Call {
 pub struct Venus {
     library: Library,
     folder: PathBuf,
-    /// `debug.display.venus_driver`: a folder of `drivers/`.
+    /// A folder of `drivers/` ([`super::renderer::Renderer`]).
     driver: String,
     /// The memory window's length.
     window: u64,
@@ -656,7 +656,7 @@ fn raise_descriptors() -> crate::Result<()> {
         }
         limit.rlim_cur = DESCRIPTORS;
         if limit.rlim_max < DESCRIPTORS || libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
-            return Err(format!("display.3d: needs {DESCRIPTORS} file descriptors (ulimit -n)"));
+            return Err(format!("display.acceleration: needs {DESCRIPTORS} file descriptors (ulimit -n)"));
         }
     }
     Ok(())
@@ -674,7 +674,7 @@ impl Renderer<'_> {
             (venus.library.set_log)(library_log, log, std::ptr::null());
             (venus.library.init)(cookie, INIT_FLAGS, &CALLBACKS)
         };
-        if started == 0 { Ok(renderer) } else { Err(format!("display.3d: virgl_renderer_init: {started}")) }
+        if started == 0 { Ok(renderer) } else { Err(format!("display.acceleration: virgl_renderer_init: {started}")) }
     }
 }
 impl Drop for Renderer<'_> {

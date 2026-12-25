@@ -71,7 +71,7 @@ without repeating setup. Verify input, display and audio together during browsin
 | Shared folders | P3 | Open | Share selected directories read-only or read/write. Respect access boundaries, propagate file changes and restore shares after reboot. |
 | 64-bit PCI memory window | P2 | Built | Places large device memory ranges above RAM. |
 | [Host-visible GPU memory](design/memory.md#live-device-memory) | P2† | Partial | Mac memory can be mapped and unmapped in a window of up to 8 GiB while the VM runs, and virtio-gpu's 3D uses that window. Still needed: the instructions that stop the VM on device memory. |
-| [Accelerated graphics](guide/graphics.md) | P3† | Partial | Linux guests draw on the Mac's GPU with `display.3d` (off by default). Still needed: Direct3D in Windows guests, frame pacing, Chromium's WebGPU. |
+| [Accelerated graphics](guide/graphics.md) | P3† | Partial | Linux guests draw on the Mac's GPU with `display.acceleration` (off by default). Still needed: Direct3D in Windows guests, frame pacing, Chromium's WebGPU. |
 | Hardware video decoding in Linux guests | P3† | Open | After Direct3D in Windows guests: offer the Mac's decoder to the guest through virtio-media, whose Linux driver was not yet in the mainline kernel in December 2026. It mostly saves power: 1080p already plays without it. |
 | Zero-copy presentation | P3† | Open | Present a shared display surface without copying pixels through the viewer. |
 | Native Mac VM management | P3† | Partial | Add a VM manager and lifecycle menus. Package and sign the app bundle. The command-line emulator is already signed. |
