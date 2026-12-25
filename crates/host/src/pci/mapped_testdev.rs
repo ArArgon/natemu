@@ -25,7 +25,7 @@ use super::live::{LiveMemory, MapError, Vm, Window};
 use super::{BARS, Bar, BarKind, Bars, DeviceMemory, Function};
 use crate::devices::{Access, mask};
 use crate::execution::io::{Drops, Pause, Revoked};
-use std::sync::atomic::{AtomicBool, Ordering::{Acquire, SeqCst}, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, SeqCst}, fence};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -44,8 +44,10 @@ pub const FILL: u64 = 16;
 /// pause); reads 1 until it is done.
 pub const RESET: u64 = 24;
 /// With the live window: a write keeps the writing vCPU in this exit for so many milliseconds (1000 at most), so it cannot
-/// park.
+/// park. With [`STALL_END`] the access is then refused, which ends the run: the only way one ends while an unmap waits, since
+/// the vCPUs that parked for it cannot end it.
 pub const STALL: u64 = 32;
+pub const STALL_END: u64 = 1 << 32;
 
 /// BAR3's live window.
 pub const WINDOW: u64 = 1 << 30;
@@ -72,6 +74,8 @@ pub mod mail {
     pub const BEGIN: u64 = 4;
     /// Ends it: one `natemu: live {json}` line on standard error, `NEXT` its label.
     pub const END: u64 = 5;
+    /// How many times a vCPU has entered [`super::STALL`]'s wait.
+    pub const STALLS: u64 = 80;
 }
 /// One series' times, in nanoseconds, and the region table's `seq` at its start.
 #[derive(Default)]
@@ -125,6 +129,7 @@ pub struct MappedTestDev {
     live: Option<Arc<Window>>,
     /// A reset is asked for and not done ([`RESET`]).
     resetting: AtomicBool,
+    stalls: AtomicU64,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -165,7 +170,7 @@ impl MappedTestDev {
         }
         let bars = Bars::new(&requests);
         bars.publish(&config);
-        Ok(Arc::new(MappedTestDev { config: Mutex::new(config), requests, bars, memory, view, live: live.map(Arc::new), resetting: AtomicBool::new(false) }))
+        Ok(Arc::new(MappedTestDev { config: Mutex::new(config), requests, bars, memory, view, live: live.map(Arc::new), resetting: AtomicBool::new(false), stalls: AtomicU64::new(0) }))
     }
     /// The live window's thread: serves the mailbox until the run ends (`cancel`, or [`MappedTestDev::stop`]). It holds the VM busy, so a
     /// guest whose vCPUs all halt for an answer is not ended.
@@ -225,7 +230,10 @@ impl MappedTestDev {
                             0
                         }
                         Err(Revoked::NotParked) => 1,
-                        Err(Revoked::Stopping) => return Ok(()),
+                        Err(Revoked::Stopping) => {
+                            eprintln!("natemu: live unmap given up: the run ended");
+                            return Ok(());
+                        }
                         Err(Revoked::Refused(e) | Revoked::Failed(e)) => return Err(e),
                     }
                 }
@@ -306,7 +314,11 @@ impl Function for MappedTestDev {
                 0
             }
             (2, STALL, 8, Some(ms)) if self.live.is_some() => {
-                std::thread::sleep(Duration::from_millis(ms.min(1000)));
+                self.memory.write_words(mail::STALLS, &[self.stalls.fetch_add(1, SeqCst) + 1]);
+                std::thread::sleep(Duration::from_millis((ms & (STALL_END - 1)).min(1000)));
+                if ms & STALL_END != 0 {
+                    return Access::Refused;
+                }
                 0
             }
             (2, SUM, 8, None) => self.sum(),

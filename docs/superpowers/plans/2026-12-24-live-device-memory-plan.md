@@ -1,10 +1,12 @@
 # Live device memory: build plan (December 24, 2026)
 
-Status: approved by the owner December 24, 2026; steps 1 to 3 done ([results](#results-of-steps-1-to-3)). Written against `main`
+Status: approved by the owner December 24, 2026; steps 1 to 4 done ([1 to 3](#results-of-steps-1-to-3),
+[4](#4-build-it-properly)). Written against `main`
 at `5c774dcb`.
 
 > For agents: carry it out with superpowers:subagent-driven-development or superpowers:executing-plans, one step at a
 > time. Steps 1 to 3 are experiments: do not start step 4 before the owner has seen their results.
+> Steps 5 and 6 wait for the owner's word.
 
 ## Goal
 
@@ -140,20 +142,42 @@ Experiments of December 24, 2026, on macOS 26.6.2 (M2 Max, M4) and 15.7.3 (M3).
 
 ### 4. Build it properly
 
-- [ ] The full table (1024 entries to begin with; a full table refuses the map). A reader clamps the count and uses a result
+- [x] The full table (1024 entries to begin with; a full table refuses the map). A reader clamps the count and uses a result
       only after re-reading the sequence word.
-- [ ] A pool and alias as large as the window, counted in the VM's IPA size. A window the Mac cannot hold is refused at launch,
+- [x] A pool and alias as large as the window, counted in the VM's IPA size. A window the Mac cannot hold is refused at launch,
       naming both sizes.
-- [ ] The guest sees exactly the length it asked for; the rest of a 16 KiB page stays invisible.
-- [ ] Memory from a descriptor: a too-short object is refused.
-- [ ] The interpreter keeps an alias across a device wait (`crates/runtime/src/execution/interpret.rs`): it re-checks a window page
+- [x] The guest sees exactly the length it asked for; the rest of a 16 KiB page stays invisible.
+- [x] Memory from a descriptor: a too-short object is refused.
+- [x] The interpreter keeps an alias across a device wait (`crates/runtime/src/execution/interpret.rs`): it re-checks a window page
       before using it.
-- [ ] Moving the window, turning decoding off, probing its size (choice 5); device reset (choice 6); VM stop.
+- [x] Moving the window, turning decoding off, probing its size (choice 5); device reset (choice 6); VM stop.
 
 **Check:** unit tests of the table (in `crates/abi`) and the pool, both without a VM: each refusal, neighbours sharing 16 KiB of the
 window, no IPA reused before its unmap finished, a reader racing a writer. Cases: `live-map-move` (another vCPU keeps reading the
 old address and must see all-ones), `live-map-reset`, and a stop in the middle of many unmaps. A test hook holds one
 vCPU so the pause times out: the mapping still works, and a retry succeeds.
+
+**Result (December 24, 2026).** Done, with one addition from step 3's numbers: an unmap asks only the vCPUs that may hold a
+translation of the window to drop theirs. Each vCPU sets a mark of its own before every lookup inside the window, a hole's too; only a
+full drop of its shadows clears it; the unmap reads the marks while every vCPU is parked. Three reviewers looked for an order of
+events that breaks this, before it was built, and one more after; none found any.
+
+- **Speed** (case `live-rate-4cpu`, M4, commit `40af4bb0`, one run; the quiet stretches differed by up to 5%): the three vCPUs that do
+  not use the window ran at 103%, 100%, 97% and 96% of their speed at 60, 250, 1,000 and 4,000 unmaps a second. Step 3's build, which
+  asked every vCPU, had 97%, 88%, 70% and 43%. A vCPU that does use the window still pays for its own drop.
+- **Cases** (`devices-live`, M2 Max): the step 3 cases, and `live-move-1cpu/-4cpu`, `live-reset-4cpu` (1,024 mappings gone in one
+  pause; the refusals), `live-late-4cpu` (a vCPU that does not park in time: nothing changes, and a second try works) and
+  `live-stop-4cpu` (the run ends while an unmap waits).
+- **Each new check was shown to fail:** without the mark, the VM stopped at the removed IPA; with every vCPU asked, `live-reset` failed;
+  without the window's own notice, `live-move`; without the stop signal, `live-stop`; without the re-read of the sequence word, the
+  table's race test.
+- **Not tested: the interpreter's second look.** The interpreter runs only boot code (real mode, protected mode before 64-bit mode, and
+  compatibility mode at CPL 0), never 32-bit programs under a 64-bit kernel. Of what it runs, only a far return with one stack slot on a
+  slow device register and the other in the window needs the second look. It was checked by reading. A test would be a small bare
+  program like case `mapped-interpreter`, whose driver has no live window.
+- **Unit family** (M2 Max): passed, but for the listed known bug and `test_stop_kills_the_group`, which read a file between its creation
+  and its first write; that file passed when run again. This branch does not touch it.
+- **For step 5:** the VM has one live table, so one live window; the bus does not refuse a second.
 
 ### 5. The PCI side of virtio-gpu
 

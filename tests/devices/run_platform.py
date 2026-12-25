@@ -50,7 +50,6 @@ MAPPED_FILL = 0x0123_4567_89AB_CDEF
 MAPPED_NEW = 0x10_0000_0000 - MAPPED_REGION
 MAPPED_TOOL = 'bin/mapped-tool'
 LIVE_MAP = 'bin/live_map'
-LIVE_OTHER = 0xC_0000_0000               # where live-move moves the 1 GiB window: 48 GiB, inside the 64-bit window above RAM
 # Read back at the old base after the move with devmem's 8-byte loads (it is a device page there, where natemu refuses
 # string forms: a copy through write() would stop unsupported_mmio): each must be all-ones.
 MAPPED_OLD_OFFSETS = (0, 0x1000, 0x1_0000, MAPPED_REGION - 8)
@@ -485,7 +484,7 @@ case_live_map() {
 }
 case_live_move() {
   live_function
-  /@LIVE_MAP@ move "$bar0" "$bar3" "$dev/config" @LIVE_OTHER@ || fail "live_map exit $?"
+  /@LIVE_MAP@ move "$bar0" "$bar3" "$dev/config" || fail "live_map exit $?"
   pass
 }
 case_live_reset() {
@@ -498,11 +497,10 @@ case_live_late() {
   /@LIVE_MAP@ late "$bar0" "$bar3" "$bar2" || fail "live_map exit $?"
   pass
 }
-# (PM1a_CNT at B004H: SLP_EN with SLP_TYP 0, natemu's S5: crates/host/src/pm.rs.)
 case_live_stop() {
   live_function
   drain_console || fail console-drain
-  /@LIVE_MAP@ stop "$bar0" "$bar3" "$bar2" b004 2000
+  /@LIVE_MAP@ stop "$bar0" "$bar3" "$bar2"
   fail "live_map exit $?"
 }
 case_live_rate() {
@@ -589,7 +587,7 @@ case "$name" in
 esac
 fail "case $name returned"
 '''.replace('@KVER@', netboot_guest.KVER).replace('@CAPABILITY@', PVPANIC_CAPABILITY).replace('@MOUSE_PHYS@', PS2_MOUSE_PHYS) \
-   .replace('@MAPPED_SUBSYSTEM@', MAPPED_SUBSYSTEM).replace('@LIVE_MAP@', LIVE_MAP).replace('@LIVE_OTHER@', hex(LIVE_OTHER)) \
+   .replace('@MAPPED_SUBSYSTEM@', MAPPED_SUBSYSTEM).replace('@LIVE_MAP@', LIVE_MAP) \
    .replace('@MAPPED_FILL@', hex(MAPPED_FILL)).replace('@MAPPED_NEW@', hex(MAPPED_NEW)).replace('@MAPPED_TOOL@', MAPPED_TOOL) \
    .replace('@MAPPED_REGION_HEX@', f'{MAPPED_REGION:x}') \
    .replace('@MAPPED_OLD_OFFSETS@', ' '.join(map(str, MAPPED_OLD_OFFSETS))).replace('@DISPLAY_ID@', DISPLAY_ID)
@@ -854,11 +852,13 @@ def judge_live_steps(run: Run) -> list:
 
 
 def judge_live_stop(run: Run) -> list:
-    """Powered off while an unmap waited for a vCPU that was busy for a second: the VM ends as ever, not after the unmap's 4 s."""
+    """The run ended while an unmap waited: at once, not after the unmap's 4 s."""
     errors = common(run)
-    if 'LIVE-STOPPING wrong=0' not in run.serial: errors.append('the guest never got to the power-off')
+    if 'LIVE-STOPPING wrong=0' not in run.serial: errors.append('the guest never got to the stop')
+    if 'natemu: live unmap given up: the run ended' not in run.stderr: errors.append('no unmap was waiting when the run ended')
     if run.after_trigger is None or run.after_trigger > 3: errors.append(f'the VM ended {run.after_trigger} s after the trigger, expected at most 3')
-    return errors + host_ending.stopped(run, 'natemu: Power(1)', 0)
+    # (48: a device access that was refused, which is how the guest ends it.)
+    return errors + host_ending.stopped(run, 'natemu: Resident { stop: 48, status: 1, detail: 48 }', 2)
 
 
 def judge_live_rate(run: Run) -> list:

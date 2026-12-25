@@ -4,10 +4,10 @@
  *
  *   live_map check BAR0 WINDOW ROUNDS DROPS    the safety rounds
  *   live_map rate BAR0 WINDOW                  how much unmapping slows the other CPUs' work
- *   live_map move BAR0 WINDOW CONFIG OTHER     moves the window between WINDOW and OTHER through the function's config file
+ *   live_map move BAR0 WINDOW CONFIG           moves the window to WINDOW + 16 GiB and back through the function's config file
  *   live_map reset BAR0 WINDOW BAR2            fills the table, tries what must be refused, and resets the device
  *   live_map late BAR0 WINDOW BAR2             an unmap that cannot park every CPU in time, then again
- *   live_map stop BAR0 WINDOW BAR2 PORT VALUE  powers off (VALUE to PORT) while an unmap waits for a CPU that does not park
+ *   live_map stop BAR0 WINDOW BAR2             ends the run from a device access while an unmap waits for that CPU
  *
  * check: one thread pinned to each CPU. Each round maps a new object at a new 4 KiB-aligned offset, beside a neighbour that stays
  * for the whole run; every thread reads it; CPU 0 and the Mac write and check each other's patterns; then, while CPU 0 has it
@@ -23,14 +23,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/io.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
-enum { REQUEST = 0, OP = 1, DONE = 8, RESULT = 9 };                     /* words of BAR0 */
+enum { REQUEST = 0, OP = 1, DONE = 8, RESULT = 9, STALLS = 10 };                     /* words of BAR0 */
 enum { RESET = 3, STALL = 4 };                                           /* words of BAR2 */
 enum { MAP = 1, EXCHANGE = 2, UNMAP = 3, BEGIN = 4, END = 5 };
 enum part { HALT, READ, MOVS, SWITCH, TIMER, PARTS };
@@ -295,11 +294,17 @@ static void move_step(int cpu, int round, int k) {
             uint32_t low = (uint32_t)at | 0xc, high = (uint32_t)(at >> 32);
             if (pread(config, &command, 2, 4) != 2) die("config read");
             uint16_t off = command & ~2;
-            put(4, &off, 2);
-            all_words(from, 0, 1, "decoding off");
-            put(0x1c, &low, 4);
-            put(0x20, &high, 4);
-            put(4, &command, 2);
+            /* Two rounds of four move it in one write, decoding all along: nothing else of the function changes, so only the
+             * window's own notice drops the old address's shadows. */
+            if (round & 2) {
+                put(0x20, &high, 4);
+            } else {
+                put(4, &off, 2);
+                all_words(from, 0, 1, "decoding off");
+                put(0x1c, &low, 4);
+                put(0x20, &high, 4);
+                put(4, &command, 2);
+            }
             atomic_store(&unmapped, 1);
         }
         break;
@@ -348,6 +353,8 @@ static void reset_step(int cpu, int round, int k) {
     }
 }
 
+/* Until a CPU is in its nth long device access (BAR0 is memory, so the wait makes no exit). */
+static void stalled(uint64_t n) { while (mail[STALLS] < n) __builtin_ia32_pause(); }
 /* late: CPU 1 sits in a device access that takes 400 ms; an unmap that waits 50 ms must give up and change nothing. */
 static void late_step(int cpu, int round, int k) {
     uint64_t seed = 0x99 + round;
@@ -356,7 +363,7 @@ static void late_step(int cpu, int round, int k) {
     case 1: all_words(window + NEAR / 8, seed, 0, "mapped"); break;
     case 2:
         if (cpu == 1) control[STALL] = 400;
-        if (!cpu) { usleep(20000); expect(ask(UNMAP, NEAR, LEN, 0, 50), 1, "an unmap that cannot park every CPU", 0); all_words(window + NEAR / 8, seed, 0, "still mapped"); }
+        if (!cpu) { stalled(round + 1); expect(ask(UNMAP, NEAR, LEN, 0, 50), 1, "an unmap that cannot park every CPU", 0); all_words(window + NEAR / 8, seed, 0, "still mapped"); }
         break;
     case 3: all_words(window + NEAR / 8, seed, 0, "still mapped everywhere"); break;
     case 4: if (!cpu) expect(ask(UNMAP, NEAR, LEN, 0, 0), 0, "the unmap again", 0); break;
@@ -364,21 +371,19 @@ static void late_step(int cpu, int round, int k) {
     }
 }
 
-static void *staller(void *arg) { pin(1); control[STALL] = 1000; return arg; }
-static _Noreturn void stop(uint16_t port, uint16_t value) {
+/* stop: this CPU's device access takes 300 ms and then ends the run, while the unmap CPU 0 asked for waits for it. */
+static void *unmapper(void *arg) { pin(0); atomic_store(&waiting, 1); stalled(1); ask(UNMAP, NEAR, LEN, 0, 0); return arg; }
+static _Noreturn void stop(void) {
     pthread_t t;
-    if (iopl(3)) die("iopl");
+    pin(1);
     expect(ask(MAP, NEAR, LEN, 1, 0), 0, "map", 0);
-    printf("LIVE-STOPPING wrong=%llu\nPLATFORM-TRIGGER poweroff\n", (unsigned long long)wrong);
+    printf("LIVE-STOPPING wrong=%llu\nPLATFORM-TRIGGER stop\n", (unsigned long long)wrong);
     tcdrain(1);
-    if (pthread_create(&t, NULL, staller, NULL)) die("pthread_create");
-    usleep(50000);
-    mail[OP] = UNMAP; mail[OP + 1] = NEAR; mail[OP + 2] = LEN; mail[OP + 3] = 0; mail[OP + 4] = 0;
-    atomic_thread_fence(memory_order_seq_cst);
-    mail[REQUEST] += 1;
-    for (uint64_t until = now() + 50000000; now() < until;) __builtin_ia32_pause();
-    outw(value, port);
-    for (;;) pause();
+    if (pthread_create(&t, NULL, unmapper, NULL)) die("pthread_create");
+    while (!atomic_load(&waiting)) sched_yield();
+    control[STALL] = 1ull << 32 | 300;
+    puts("LIVE-WRONG the run went on");
+    exit(1);
 }
 
 int main(int argc, char **argv) {
@@ -394,8 +399,8 @@ int main(int argc, char **argv) {
     if (mail == MAP_FAILED || window == MAP_FAILED) die("mmap /dev/mem");
     pin(0);
     if (!strcmp(argv[1], "rate")) return rate();
-    if (!strcmp(argv[1], "move") && argc == 6) {
-        other_at = strtoull(argv[5], NULL, 16);
+    if (!strcmp(argv[1], "move") && argc == 5) {
+        other_at = window_at + (16ull << 30);
         other = mmap(NULL, SPAN, PROT_READ | PROT_WRITE, MAP_SHARED, fd, other_at);
         config = open(argv[4], O_RDWR);
         if (other == MAP_FAILED || config < 0) die("move");
@@ -406,7 +411,7 @@ int main(int argc, char **argv) {
         if (control == MAP_FAILED) die("mmap control");
         if (!strcmp(argv[1], "reset")) return run_steps("reset", 3, 5, reset_step);
         if (!strcmp(argv[1], "late")) return run_steps("late", 4, 6, late_step);
-        if (!strcmp(argv[1], "stop") && argc == 7) stop(strtoul(argv[5], NULL, 16), strtoul(argv[6], NULL, 16));
+        if (!strcmp(argv[1], "stop")) stop();
         return 2;
     }
     if (argc != 6) return 2;

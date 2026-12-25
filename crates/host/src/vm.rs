@@ -707,6 +707,13 @@ mod tests {
         let end = (64 << 30) - (2 * M);
         assert_eq!(mapping_plan(end, &[]).ipa_bits, 36);
         assert_eq!(mapping_plan(end, &[256 * M]).ipa_bits, 37);
+        // A live pool: at the next GiB after everything else, all of it counted.
+        let plan = mapping_plan(end, &[2 * M]).with_live(end, 1024 * M);
+        assert_eq!((plan.live, plan.ipa_bits), (Some((65 << 30, 1024 * M)), 37));
+        let end = 62 << 30;
+        let live = |gib: u64| mapping_plan(end, &[]).with_live(end, gib << 30);
+        assert_eq!((live(2).live, live(2).ipa_bits), (Some((62 << 30, 2 << 30)), 36));
+        assert_eq!(live(4).ipa_bits, 37);
     }
     #[test]
     fn hv_denied_explains_entitlement() {

@@ -9984,6 +9984,7 @@ mod tests {
         let table: std::boxed::Box<LiveRegions> = unsafe { std::boxed::Box::new_zeroed().assume_init() };
         // Entry k of generation g: at k * 16 KiB, 4 KiB long, its place in the pool naming both.
         let region = |g: u64, k: u64| LiveRegion { offset: k << 14, len: 4096, pool: g << 32 | k << 14 };
+        table.publish(0, (0..MAX_LIVE as u64).map(|k| region(0, k)).collect::<std::vec::Vec<_>>().into_iter());
         let done = AtomicBool::new(false);
         std::thread::scope(|t| {
             for start in 0..3u64 {
@@ -9991,6 +9992,8 @@ mod tests {
                 t.spawn(move || {
                     let (mut k, mut seen) = (start, 0u64);
                     while !done.load(Relaxed) || seen == 0 {
+                        // Entry 2 is in every publication, in slot 2 or 1: never missed.
+                        assert!(table.find((2 << 14) + 8).is_some_and(|r| r.offset == 2 << 14));
                         k = (k * 5 + 1) % MAX_LIVE as u64;
                         assert_eq!(table.find((k << 14) + 4096), None, "past the entry's end");
                         if let Some(r) = table.find((k << 14) + 8) {
@@ -10003,7 +10006,7 @@ mod tests {
             for g in 1..4000u64 {
                 // All of them, then a tail cut, then every second one (each entry moves to another slot).
                 table.publish(0, (0..MAX_LIVE as u64).map(|k| region(g, k)).collect::<std::vec::Vec<_>>().into_iter());
-                table.publish((g % 1024) as usize, core::iter::empty());
+                table.publish(3 + (g % 1021) as usize, core::iter::empty());
                 table.publish(0, (0..512).map(|k| region(g, 2 * k)).collect::<std::vec::Vec<_>>().into_iter());
             }
             done.store(true, Relaxed);
