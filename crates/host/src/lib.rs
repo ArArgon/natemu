@@ -37,6 +37,7 @@ pub mod perf;
 mod publisher;
 mod pic;
 mod pit;
+pub mod priority;
 mod probe;
 pub mod pm;
 pub mod ps2;

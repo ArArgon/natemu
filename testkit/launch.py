@@ -12,11 +12,13 @@ the framework's rendered launch file, sets what it decides at run time and start
 
 natemu-host takes the same format (testkit.program_harness.command).
 """
+import ctypes
 import os
 import pathlib
 import pty
 import re
 import signal
+import struct
 import subprocess
 import time
 from typing import Sequence
@@ -161,6 +163,21 @@ class Natemu:
         self._signal(signal.SIGKILL)            # whatever the group left behind
         if self.console is not None: os.close(self.console); self.console = None
         return self.proc.returncode
+
+    def threads(self) -> list[tuple[bool, str, int]]:
+        """(in a child process, name, base priority) of every thread of natemu and its children now, from macOS's libproc
+        (sys/proc_info.h: PROC_PIDLISTTHREADIDS, PROC_PIDTHREADID64INFO; struct proc_threadinfo is 2 u64, 8 i32, the name)."""
+        lib, found = ctypes.CDLL('/usr/lib/libproc.dylib'), []
+        children = (ctypes.c_int * 1024)()
+        n = lib.proc_listchildpids(self.proc.pid, children, ctypes.sizeof(children))
+        for pid in (self.proc.pid, *children[:max(n, 0)]):
+            ids, info = (ctypes.c_uint64 * 1024)(), ctypes.create_string_buffer(112)
+            size = lib.proc_pidinfo(pid, 28, ctypes.c_uint64(0), ids, ctypes.sizeof(ids))
+            for t in ids[:max(size, 0) // 8]:
+                if lib.proc_pidinfo(pid, 15, ctypes.c_uint64(t), info, len(info)) == len(info):
+                    name = info.raw[48:].split(b'\0')[0].decode(errors='replace')
+                    found.append((pid != self.proc.pid, name, struct.unpack_from('8i', info.raw, 16)[6]))
+        return found
 
     def _signal(self, sig: int) -> None:
         try: os.killpg(self.proc.pid, sig)

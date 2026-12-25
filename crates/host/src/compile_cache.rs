@@ -392,6 +392,7 @@ impl DiskCache {
         let thread = std::thread::Builder::new()
             .name("compile-cache".into())
             .spawn(move || {
+                crate::priority::background(); // not lower: natemu's end waits for it
                 loop {
                     match rx.recv_timeout(PACK_AGE) {
                         Ok(Msg::Put(Stored::Key(k), payload)) => w.put(k, &payload),

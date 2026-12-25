@@ -740,6 +740,7 @@ fn stop_reason(stop: &natemu::Result<Stop>) -> natemu::control::protocol::StopRe
 }
 
 fn main() {
+    natemu::priority::raise();
     let cli = match parse_cli(std::env::args_os()) {
         Ok(cli) => cli,
         Err(e) if !e.use_stderr() => e.exit(), // --help: standard output, exit 0

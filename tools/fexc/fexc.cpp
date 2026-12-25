@@ -27,6 +27,9 @@
 #include <os/os_sync_wait_on_address.h>
 #include <mach/mach_time.h>
 #include <poll.h>
+#include <mach/mach.h>
+#include <mach/task_policy.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -2968,6 +2971,11 @@ int main(int argc, char** argv) {
       else return Fail("--serve [--serve-mode reuse|fork] [--report] [--channel FD [--channel-reply-cap N]]");
     }
     if (mode != "fork" && mode != "reuse") return Fail("--serve-mode reuse|fork");
+    // A vCPU waits for each reply, so the server runs above the vCPUs, at the class of natemu's own threads that serve them
+    // (crates/host/src/priority.rs). A child inherits neither the class nor the task role without which macOS ignores it.
+    task_category_policy_data_t role = {.role = TASK_DEFAULT_APPLICATION};
+    task_policy_set(mach_task_self(), TASK_CATEGORY_POLICY, task_policy_t(&role), TASK_CATEGORY_POLICY_COUNT);
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     if (cap >= 0 && (channel < 0 || cap < 20 || size_t(cap) > kRepCap)) return Fail("--channel-reply-cap: 20 to " + std::to_string(kRepCap) + ", with --channel");
     if (channel >= 0) {
       struct stat st;

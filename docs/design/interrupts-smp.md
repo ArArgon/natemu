@@ -89,6 +89,27 @@ the target entering the wait and a sender seeing it.
   `tools/natemu-test run --tier campaign tests/smp/family.toml -k capacity` (64 vCPUs, 34 GiB, code coherence, split
   atomics, the APIC cases).
 
+## Thread priority
+
+**What serves a vCPU runs above it.** [`priority.rs`](../../crates/host/src/priority.rs) sets this in one place, for `natemu` and
+`natemu-host`:
+
+| Threads | QoS class | Priority |
+|---|---|---|
+| timers, sound, serial output pacing | time-constraint policy | 97 |
+| everything else, and the children a guest waits for (the 3D renderer; the fexc servers, a debug setting: by default a vCPU compiles on its own thread): disk, net, input, console, control socket, watchdogs, 3D | user-interactive | 46, as the interface of the Mac's apps |
+| vCPUs | user-initiated | 37 |
+| the compile cache's writer; for comparison, compilers and other programs started from a shell | default | 31 |
+
+- A vCPU can run without a pause on every core. A thread below the vCPUs then gets next to no time: with disk workers at 31, 4 KB
+  disk reads were over ten times slower. A thread level with them waits its turn behind them, which cost 3D a third of its frame rate.
+- A hook that libpthread calls on each new thread sets the serving class, so a new thread needs no code. A thread may choose another.
+  The SDK calls the hook a debugging interface, not one for shipping code to rely on, and it does not govern libdispatch's workers. If it
+  is never called, the vCPUs stay at the default class, so nothing is below them.
+- macOS ignores the class unless the process has a task role (`TASK_DEFAULT_APPLICATION`), which a program started from a shell does
+  not have. A child process inherits neither role nor class: `fexc --serve` and the renderer's processes set both themselves.
+- `tests/io`'s `busy-vcpus` case checks the speed and the priorities, those of the children too.
+
 ## Memory ordering
 
 Guest RAM is mapped Normal write-back, inner shareable, and each vCPU runs with TSO on (`ACTLR_EL1` bit 1, set in

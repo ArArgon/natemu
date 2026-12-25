@@ -58,6 +58,7 @@ pub fn supervise<T: Send>(
             let owner = thread::Builder::new()
                 .name(format!("vcpu-{id}"))
                 .spawn_scoped(scope, move || -> Result<T> {
+                    crate::priority::vcpu();
                     let cpu =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare(id)))
                             .unwrap_or_else(|_| Err("owner panicked during setup".into()));

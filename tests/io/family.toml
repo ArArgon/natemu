@@ -214,6 +214,26 @@ uses = ["natemu", "fexc"]
 params = { case = "reset", corrupt_cycle = 17 }
 launch = { machine = { ram = "0x4000000" }, debug = { run = { watchdog = 60 } } }
 
+# Every core of the Mac running a spinning vCPU: the disk still answers, and no natemu thread is below the vCPUs (busy_vcpus.py).
+[[suite]]
+name = "busy-vcpus"
+driver = "busy_vcpus:BusyVcpus"
+uses = ["natemu", "fexc", "input-root"]
+needs = { exclusive = true, why = "a time limit on disk reads while the guest takes every core" }
+timeout = 600
+
+[suite.launch]
+machine = { ram = "2G", transport = { disk = "mmio" } }
+boot = { kernel = { cmdline = "console=ttyS0 mitigations=off quiet" } }
+engine = { compile_cache = "off" }
+disk = [{ id = "disk0" }]
+
+[suite.cases."busy-vcpus"]
+
+[suite.cases."busy-vcpus-servers"]
+params = { servers = true }
+launch = { debug = { translation = { fexc_subprocess = true } } }
+
 # Two vCPUs in HLT across page-table and code writes and a later read-only grant (--io-quiet).
 [[suite]]
 name = "io-quiet"

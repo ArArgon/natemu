@@ -10,6 +10,7 @@ use std::mem::size_of;
 mod drivers;
 
 fn main() {
+    natemu::priority::raise();
     if let Err(error) = drivers::run() {
         eprintln!("{error}");
         std::process::exit(1);

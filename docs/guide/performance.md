@@ -9,6 +9,9 @@ Some things to know when you expect speed:
 - The first run of a program is the slowest, because natemu translates the x86 code it meets. A translation cache
   (see [configuration](configuration.md)) keeps the translated code, so later runs and boots start faster.
 - More virtual CPUs help programs that use several threads; give the guest as many as it can use.
+- On a busy Mac a running guest gets its share: its virtual CPUs run above compilers and other command-line programs,
+  and below the windows of the Mac's apps. The parts of natemu that serve them, which mostly wait, run level with those windows. While the guest works hard, those programs get slower, because it takes about as many of the
+  Mac's cores, usually the fast ones, as it has busy virtual CPUs.
 
 ## CPU vulnerability mitigations
 
