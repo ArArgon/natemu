@@ -116,6 +116,22 @@ def test_container_build_timeout_is_a_build_failure(monkeypatch, tmp_path):
     assert ['container', 'kill'] in calls                 # the container is stopped, not only its client
 
 
+def test_the_container_reads_a_copy_of_the_recipe_in_the_cache(monkeypatch, tmp_path):
+    """macOS asks before `container` may read a clone in Documents, and the build would wait for the answer in silence."""
+    recipe, work, seen = tmp_path / 'r', tmp_path / 'w', []
+    recipe.mkdir(); work.mkdir(); (recipe / 'container.sh').write_text('true\n')
+    monkeypatch.setattr(inputs.paths, 'cache_root', lambda: tmp_path / 'cache')
+    monkeypatch.setattr(inputs.artifacts, 'container_builder', lambda: 'local')
+    monkeypatch.setattr(inputs.shutil, 'which', lambda n: '/usr/bin/true')
+    def run(cmd, **k):
+        seen.append(mounted := inputs.pathlib.Path(next(c for c in cmd if c.endswith(':/recipe:ro')).split(':')[0]))
+        assert (mounted / 'container.sh').read_text() == 'true\n'
+        return subprocess.CompletedProcess(cmd, 0, '', '')
+    monkeypatch.setattr(inputs.subprocess, 'run', run)
+    inputs._in_container('stress-ng', recipe, work)
+    assert seen[0].is_relative_to(tmp_path / 'cache') and not seen[0].exists()
+
+
 @pytest.mark.parametrize('pinned', ['a 1\n', 'a 0\n', None])
 def test_only_pins_the_recipe_lacks_are_reported_as_new(monkeypatch, tmp_path, pinned):
     """A recipe copies its own pins to /work too: a build that fails after that says why, not `no pins`."""

@@ -269,14 +269,18 @@ def _in_container(name: str, recipe: pathlib.Path, work: pathlib.Path, memory: s
     try:
         if builder == 'local':
             if not shutil.which('container'): raise BuildFailure(name, "needs Apple's `container` (brew install container)")
+            # From a copy in the cache: macOS asks the user before `container` may read a clone in Documents, and the build waits, silent.
+            mounted = paths.cache_root() / 'build-tmp' / f'recipe-{cname}'
+            shutil.copytree(recipe, mounted)
             cmd = ['container', 'run', '--rm', '--name', cname, '--arch', 'amd64', '--cpus', '4', '--memory', memory,
-                   '--volume', f'{recipe}:/recipe:ro', '--volume', f'{work}:/work', artifacts.BENCH_BUILDER, 'bash', f'/recipe/{script}']
+                   '--volume', f'{mounted}:/recipe:ro', '--volume', f'{work}:/work', artifacts.BENCH_BUILDER, 'bash', f'/recipe/{script}']
             try:
                 r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
             except subprocess.TimeoutExpired:
                 try: subprocess.run(['container', 'kill', cname], capture_output=True, timeout=60)  # the client's death does not stop it
                 except (OSError, subprocess.SubprocessError): pass
                 raise
+            finally: shutil.rmtree(mounted, ignore_errors=True)
         else:
             r = _in_docker_over_ssh(builder[4:], cname, recipe, work, memory, timeout, script)
     except subprocess.TimeoutExpired:

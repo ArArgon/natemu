@@ -11,20 +11,27 @@ Build the part that runs on the Mac, once:
 tools/natemu-setup renderer
 ```
 
-It puts a folder of about 14 MB into the workspace's `lib/renderer`, where natemu finds it. The first build takes some
-minutes and downloads the sources; `tools/natemu-setup update` builds it again when a newer natemu needs another one.
-What it needs depends on the Mac:
+It puts a folder of about 14 MB into the workspace's `lib/renderer`, where natemu finds it. `tools/natemu-setup update`
+builds it again when a newer natemu needs another one. What it needs depends on the Mac:
 
-- **macOS 26 or later:** what building natemu needs, Python 3.11 or later, and Linux for one step, either in Apple's
-  `container` (`brew install container`, then `container system start`) or with Docker on an x86-64 Linux machine that
-  you name in `.natemu/config.toml`:
+- **macOS 26 or later:** what building natemu needs, Python 3.11 or later, and Linux for one step. Apple's `container` provides
+  it:
+
+  ```sh
+  brew install container
+  container system start      # the first time it asks to download a Linux kernel
+  ```
+
+  The first build takes less than 10 minutes on an M2 Max. While it runs, it uses up to 5 GB of memory and 4 GB of disk, of which
+  less than 1 GB stays in caches. `container system stop` ends the service afterwards. If you have an x86-64 Linux machine with Docker
+  that you reach over ssh, it can do the step instead; name it in `.natemu/config.toml`:
 
   ```toml
   [build]
   builder = "ssh:user@host"
   ```
 
-- **macOS 15:** what building natemu needs and Python 3.11 or later.
+- **macOS 15:** what building natemu needs and Python 3.11 or later. It takes a minute or two.
 
 Then turn it on in the VM's file:
 
@@ -58,7 +65,8 @@ colours are missing.
 The guest needs Mesa, the graphics drivers of Linux, with its Venus driver (Vulkan) and its Zink driver (OpenGL on top of
 Vulkan).
 
-**1. A new enough Mesa.** Use 26.3.3 or later. Debian 13 comes with 25.0.7, with which KDE's screen stays black once Zink
+**1. A new enough Mesa.** Use 26.3.3 or later. A newer Debian, or another distribution, that already has it needs nothing from
+this step. Debian 13 comes with 25.0.7, with which KDE's screen stays black once Zink
 is on. Its backports have 26.1.6 (December 2026), with which programs can crash when they end and an OpenGL game sometimes hangs at
 its start. Debian unstable has 26.3.3. In Debian 13, as root, this takes Mesa and the few libraries it needs (the C library is one
 of them) from unstable and leaves every other package alone:
