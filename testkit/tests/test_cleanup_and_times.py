@@ -1,9 +1,10 @@
 import json
 import os
 import pathlib
+import subprocess
 import time
 
-from testkit import cache, clean, paths, timings
+from testkit import artifacts, cache, clean, paths, runs, timings
 
 
 def _run(root, name, finished=True, keep=False, pid=None, started=0):
@@ -74,6 +75,42 @@ def test_clean_all_worktrees_reaches_other_checkouts(tmp_path, monkeypatch):
     assert old.exists()                                  # another checkout's runs are kept by default
     clean.clean(all_worktrees=True)
     assert not old.exists()
+
+
+def test_a_run_drops_the_cargo_folders_of_deleted_checkouts(tmp_path, monkeypatch):
+    monkeypatch.setenv('NATEMU_TEST_CACHE', str(tmp_path / 'cache'))
+    live, gone = tmp_path / 'live', tmp_path / 'gone'
+    others = ['1 python -m testkit run']
+    monkeypatch.setattr(clean, 'other_testkit_processes', lambda: others)
+
+    def folder(checkout, suffix='', days=0):
+        monkeypatch.setattr(paths, 'repo_root', lambda: checkout); checkout.mkdir(exist_ok=True)
+        with artifacts._worktree_target(suffix) as d: (d / 'release').mkdir()
+        os.utime(d, (time.time() - days * 86400,) * 2)
+        return d
+    kept, stale, dead, held = folder(live), folder(live, '-perf', 15), folder(gone), folder(gone, '-hooks')
+    old, older = folder(live, '-old', 13), folder(live, '-older', 15)
+    for d in old, older:                                 # made before folders named their checkout
+        t = d.stat().st_mtime; (d / 'checkout').unlink(); os.utime(d, (t, t))
+    gone.rmdir()
+    left = lambda: {d for d in (kept, stale, dead, held, old, older) if d.exists()}
+    assert clean.drop_build_folders(dry=True) == sorted([dead, held]) and dead.exists()
+    with cache.build_folder_lock(held):                  # a build is using it
+        runs.cleanup('r', live)
+        assert left() == {kept, stale, held, old, older}     # by age only while no other testkit process runs
+    others.clear()
+    runs.cleanup('r', live)
+    assert left() == {kept, old}
+    with artifacts._worktree_target('-old') as d: pass
+    assert time.time() - d.stat().st_mtime < 60          # a build is a use
+
+
+def test_a_shell_that_mentions_natemu_test_is_not_one(monkeypatch):
+    from types import SimpleNamespace as NS
+    ps = ('  11 /bin/zsh -c cd x; tools/natemu-test run\n  12 /bin/bash tools/natemu-test run\n'
+          '  13 /v/bin/python -m testkit run\n  14 vim a.py\n')
+    monkeypatch.setattr(subprocess, 'run', lambda *a, **k: NS(stdout=ps))
+    assert [l.split()[0] for l in clean.other_testkit_processes()] == ['12', '13']
 
 
 def test_the_check_of_long_cases_adds_up_a_variants_checks():

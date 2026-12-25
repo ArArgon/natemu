@@ -645,8 +645,10 @@ of the screen, since a desktop says it is ready while it still shows its splash 
 Everything a machine builds or downloads lives in `~/Library/Caches/natemu/testkit` (`NATEMU_TEST_CACHE` to move it),
 identified by what it was built from, and is shared by every checkout. Entries are read-only once built. After each
 run the cache is cleaned down to its cap (100 GiB; `NATEMU_TEST_CACHE_CAP`), least recently used first, keeping what
-any live checkout used last and what running runs hold. `tools/natemu-test gc` cleans on demand. Each checkout's own
-cargo `target/` folder is not part of it.
+any live checkout used last and what running runs hold. `tools/natemu-test gc` cleans on demand. Both also
+delete the cargo folders that the framework's builds keep per checkout (`build-tmp/`), once the checkout is gone or,
+when no other natemu-test runs, after 14 days without a build. Each checkout's own cargo `target/` folder is not part
+of the cache.
 
 ```sh
 tools/natemu-test clean      # this checkout's finished run folders and leftover temporary folders; cache down to its cap

@@ -85,7 +85,7 @@ def cmd_prepare(args):
 
 
 def cmd_gc(args):
-    from testkit import cache, runs
+    from testkit import cache, clean
     import pathlib
     from testkit import paths
     import json
@@ -95,7 +95,7 @@ def cmd_gc(args):
         if pathlib.Path(rec['worktree']).exists(): roots |= {pathlib.Path(p) for p in rec['paths']}
     dry = '--dry-run' in args
     deleted = cache.gc(cache.cap_bytes(), roots, dry)
-    print(f'{"would delete" if dry else "deleted"} {len(deleted)} entries')
+    print(f'{"would delete" if dry else "deleted"} {len(deleted)} entries, {len(clean.drop_build_folders(dry))} unused cargo folders')
     return 0
 
 

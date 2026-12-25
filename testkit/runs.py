@@ -68,6 +68,8 @@ def cleanup(rid: str, worktree: pathlib.Path) -> None:
         if pathlib.Path(rec['worktree']).exists(): roots |= {pathlib.Path(p) for p in rec['paths']}
         else: f.unlink(missing_ok=True)
     cache.gc(cache.cap_bytes(), roots)
+    from testkit import clean
+    clean.drop_build_folders()
 
 
 def submit(args: list[str]) -> str:

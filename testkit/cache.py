@@ -85,6 +85,11 @@ def _flock(path: pathlib.Path, mode=fcntl.LOCK_EX):
         fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)
 
 
+def build_folder_lock(folder: pathlib.Path, mode=fcntl.LOCK_EX):
+    """Held by a build in the cargo folder `folder` of build-tmp, and by whoever deletes it."""
+    return _flock(paths.cache_root() / 'locks' / folder.name, mode)
+
+
 class Miss(Exception):
     """Raised instead of building while peeking (testkit.prepare's first pass)."""
 

@@ -1,5 +1,6 @@
 """Built and fetched tools the harnesses need, each a cache entry keyed by what it is built from (spec R8.3): natemu's
 binaries (signed), the fexc compiler at the FEX pin, cargo-nextest and the QEMU reference binary."""
+import contextlib
 import dataclasses
 import hashlib
 import os
@@ -107,12 +108,11 @@ def natemu() -> Natemu:
     root = paths.repo_root()
 
     def build(out: pathlib.Path):
-        # A private target folder per worktree: never the worktree's target/, which old runners and other runs execute from.
-        target = paths.cache_root() / 'build-tmp' / ('target-' + hashlib.sha256(str(root).encode()).hexdigest()[:12])
-        _cargo_build(root, target)
-        if source_key(NATEMU_SOURCES, 'natemu-v1') != k:
-            raise BuildFailure('natemu', 'the sources changed while building; run again')
-        _install(root, target, out)
+        with _worktree_target() as target:
+            _cargo_build(root, target)
+            if source_key(NATEMU_SOURCES, 'natemu-v1') != k:
+                raise BuildFailure('natemu', 'the sources changed while building; run again')
+            _install(root, target, out)
 
     n = Natemu(cache.get_or_build('natemu', k, build), k)
     pin_for_run('natemu', {'entry': str(n.entry), 'key': k})
@@ -133,9 +133,18 @@ RUNTIME_FEATURES = {'perf-runtime': 'perf', 'profile-runtime': 'perf,profile', '
 RUNTIME = 'aarch64-unknown-none/release/natemu-runtime'
 
 
-def _worktree_target(suffix: str) -> pathlib.Path:
-    """A private cargo target folder of this worktree for one kind of build."""
-    return paths.cache_root() / 'build-tmp' / ('target-' + hashlib.sha256(str(paths.repo_root()).encode()).hexdigest()[:12] + suffix)
+@contextlib.contextmanager
+def _worktree_target(suffix: str = ''):
+    """A private cargo target folder of this worktree for one kind of build, locked while in use: never the worktree's
+    target/, which old runners and other runs execute from. Its file `checkout` names the worktree and its modification
+    time is its last use, for clean.drop_build_folders."""
+    root = str(paths.repo_root())
+    target = paths.cache_root() / 'build-tmp' / ('target-' + hashlib.sha256(root.encode()).hexdigest()[:12] + suffix)
+    with cache.build_folder_lock(target):
+        target.mkdir(parents=True, exist_ok=True)
+        (target / 'checkout').write_text(root)
+        os.utime(target)
+        yield target
 
 
 def _feature_build(name: str, cargo_args: list[list], install) -> pathlib.Path:
@@ -145,12 +154,13 @@ def _feature_build(name: str, cargo_args: list[list], install) -> pathlib.Path:
     k = key()
 
     def build(out: pathlib.Path):
-        target, root = _worktree_target('-' + name.removesuffix('-runtime')), paths.repo_root()
-        env = dict(os.environ, CARGO_TARGET_DIR=str(target))
-        _run(['cargo', '+1.97.0', 'fetch', '--locked'], cwd=root, env=env)
-        for args in cargo_args: _run(CARGO + args, cwd=root, env=env)
-        if key() != k: raise BuildFailure(name, 'the sources changed while building; run again')
-        install(target, out)
+        root = paths.repo_root()
+        with _worktree_target('-' + name.removesuffix('-runtime')) as target:
+            env = dict(os.environ, CARGO_TARGET_DIR=str(target))
+            _run(['cargo', '+1.97.0', 'fetch', '--locked'], cwd=root, env=env)
+            for args in cargo_args: _run(CARGO + args, cwd=root, env=env)
+            if key() != k: raise BuildFailure(name, 'the sources changed while building; run again')
+            install(target, out)
     return cache.get_or_build(f'natemu-{name}', k, build)
 
 
@@ -201,8 +211,7 @@ def patched_runtime(edits: list[tuple[str, str, str]]) -> pathlib.Path:
         files[path] = files[path].replace(old.encode(), new.encode())
 
     def build(out: pathlib.Path):
-        work = _worktree_target('-patched')
-        with cache._flock(work.with_name(work.name + '.lock')):
+        with _worktree_target('-patched') as work:
             src = work / 'src'
             for f in [p for p in src.rglob('*') if p.is_file() and p.relative_to(src).as_posix() not in files]: f.unlink()
             for rel, data in files.items():             # only what differs is written: cargo goes by modification times

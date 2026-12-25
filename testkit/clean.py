@@ -1,7 +1,8 @@
 """`natemu-test clean` and `natemu-test purge`: free disk by hand.
 
     clean   this worktree's finished run folders (except kept ones: a `keep` file in the folder), the framework's
-            leftover temporary folders, then the cache down to its cap (what every run does when it ends)
+            leftover temporary folders, then the cache down to its cap and the cargo folders of deleted checkouts
+            (what every run does when it ends)
     purge   what clean removes, and every cache entry no running run is using: builds, tools, images, inputs, stored
             outputs; Python environments of other requirements.lock versions; the compile cache and build scratch
             too when no run is active on this machine. Kept: the current Python environment and the machine's state
@@ -12,15 +13,18 @@ while any other natemu-test process runs on this machine (a run, seeding, xref, 
 any worktree): not everything those use is leased, so only an idle machine can be emptied safely. `clean` then removes
 only temporary folders untouched for a day.
 """
+import fcntl
 import json
 import os
 import pathlib
+import re
 import shutil
 import tempfile
 import time
 
 from testkit import cache, paths, runs
 
+UNTOUCHED = 14 * 86400          # seconds after which a bench resume folder or a cargo folder counts as unused
 TEMP_PREFIXES = ('testkit-seed-', 'testkit-diff-', 'testkit-xref-')
 
 
@@ -43,6 +47,7 @@ def other_testkit_processes() -> list[str]:
     for line in r.stdout.splitlines():
         pid, _, cmd = line.strip().partition(' ')
         if not pid.isdigit() or int(pid) in me: continue
+        if re.match(r'\S*sh -c ', cmd): continue         # a shell that only mentions one; what it started is listed itself
         if '-m testkit' in cmd or '--testkit-worker' in cmd or 'natemu-test' in cmd: out.append(f'{pid} {cmd[:100]}')
     return out
 
@@ -91,6 +96,26 @@ def resume_folders(older_than: float | None) -> list[pathlib.Path]:
     return out
 
 
+def drop_build_folders(dry: bool = False) -> list[pathlib.Path]:
+    """Delete the cargo folders (build-tmp/target-*, artifacts._worktree_target) whose checkout is gone, and those
+    UNTOUCHED while no other testkit process runs (a checkout of an older commit builds in them without the lock).
+    One that a build holds stays. `dry`: only say which."""
+    out, idle = [], None
+    for d in sorted((paths.cache_root() / 'build-tmp').glob('target-*')):
+        try:
+            if not d.is_dir(): continue
+            with cache.build_folder_lock(d, fcntl.LOCK_EX | fcntl.LOCK_NB):
+                f = d / 'checkout'                      # missing in folders made before it was recorded: age decides
+                if not f.exists() or pathlib.Path(f.read_text()).exists():
+                    if time.time() - d.stat().st_mtime <= UNTOUCHED: continue
+                    if idle is None: idle = not other_testkit_processes()
+                    if not idle: continue
+                if not dry: shutil.rmtree(d, ignore_errors=True)
+                out.append(d)
+        except (BlockingIOError, FileNotFoundError): continue      # being built in, or another run's clean deleted it
+    return out
+
+
 def _forget_dead_registry() -> None:
     for f in runs._registry().glob('*.json'):
         try: rec = json.loads(f.read_text())
@@ -119,7 +144,7 @@ def clean(dry: bool = False, purge: bool = False, all_worktrees: bool = False) -
     print(f'temporary folders: {len(ts)}, {verb} {_human(freed_tmp)}'
           + (' (only those untouched for a day: other natemu-test processes are running)' if busy else ''))
     if not dry: _forget_dead_registry()
-    old = resume_folders(None if purge else 14 * 86400) if not busy or not purge else []
+    old = resume_folders(None if purge else UNTOUCHED) if not busy or not purge else []
     print(f'bench resume folders: {len(old)}{" (all)" if purge else " untouched for 14 days"}, {verb} {_human(_remove(old, dry))}')
     if purge:
         if dry and others: print(f'(purge would refuse now: {len(others)} other natemu-test processes running)')
@@ -149,4 +174,5 @@ def clean(dry: bool = False, purge: bool = False, all_worktrees: bool = False) -
             print(f'cache: {_human(before)}, cap {_human(cache.cap_bytes())}: {len(gone)} entries deleted')
         else:
             print(f'cache: {_human(before)}, cap {_human(cache.cap_bytes())} (purge empties it)')
+        print(f'unused cargo folders: {len(drop_build_folders(dry))} {"would be " if dry else ""}deleted')
     return 0
