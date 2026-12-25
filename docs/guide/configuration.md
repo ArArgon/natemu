@@ -6,7 +6,8 @@ the flags cannot express. Flags still work alone, exactly as before.
 
 Settings are layered, lowest first: built-in defaults, the file, the flags, then `--set KEY=VALUE`. A later layer overrides an earlier one. Paths in the
 file are relative to the file's folder; paths in flags and `--set` are relative to the working
-directory. `--fexc` is optional when `fexc` sits in `../lib/fexc` or beside the `natemu` binary (as in a workspace built by `tools/natemu-setup`), and `--kernel` is only required when
+directory. natemu does not look for its own files (`fexc`, `runtime`, `renderer` under `[engine]`): in a workspace, `natemu-run` passes those of the
+workspace unless the file or the command line names others; started any other way, natemu must be told. `--kernel` is only required when
 the file gives no `[boot.kernel] image` and the boot is not through UEFI (`--uefi` or `[boot.uefi]`) or a firmware
 image (`--firmware` or `[boot.firmware]`).
 
@@ -28,6 +29,7 @@ stdin = false                # true: the terminal is the console (Ctrl-A x quits
 
 [engine]                     # how natemu runs the guest
 fexc = "../build/fexc"
+runtime = "../build/natemu-runtime"
 fp = "fast"                  # or "accurate"
 compile_cache = "off"        # a folder or "off"; left out, the user cache folder
 compile_cache_mb = 512
@@ -87,9 +89,9 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `shared_code_mib` | an eighth of the guest's RAM, less on a Mac with little memory to spare | Room for the translated code, which all processors share, in MiB, rounded up to whole 126 MiB parts (at most 16) ([below](#shared-code)) |
 | `[serial]` | `output` | standard output | A file path, or the word `stdout` |
 | | `stdin` | `false` | Feed standard input to COM1 |
-| `[engine]` | `fexc` | `../lib/fexc` or `fexc` beside `natemu`, else required | The fexc compiler |
-| | `runtime` | `../lib/natemu-runtime`, sibling, or target build | The resident runtime ELF |
-| | `renderer` | `../lib/renderer` or `renderer` beside `natemu` | The folder `tools/natemu-setup renderer` builds; used with `display.acceleration` only |
+| `[engine]` | `fexc` | required; `natemu-run` passes `lib/fexc` | The fexc compiler |
+| | `runtime` | required; `natemu-run` passes `lib/natemu-runtime` | The resident runtime ELF |
+| | `renderer` | none; `natemu-run` passes `lib/renderer` | The folder `tools/natemu-setup renderer` builds; used with `display.acceleration` only |
 | | `fp` | `"fast"` | `"fast"` or `"accurate"` |
 | | `compile_cache` | the user cache folder | A folder, or `"off"` |
 | | `compile_cache_mb` | the guest's RAM, at most a tenth of the cache folder's free disk space, at least 1024 | Cache cap in MiB: when a run starts above 3/4 of it, other fexc builds' code goes first, then the code no run has used for longest ([why these numbers](../restructure/disk-cache-cap-plan.md)) |
@@ -140,6 +142,7 @@ ram = "2G"
 
 [engine]
 fexc = "build/fexc"
+runtime = "build/natemu-runtime"
 
 [boot.uefi]
 image = "OVMF.fd"                 # or: code = "OVMF_CODE.fd" and vars = "OVMF_VARS.fd"
@@ -150,7 +153,7 @@ id = "root"
 path = "debian.raw"
 ```
 
-The same from the command line: `natemu --uefi OVMF.fd --disk debian.raw` (adding `--fexc FILE` if `fexc` is not beside `natemu`), or
+The same from the command line: `natemu --uefi OVMF.fd --disk debian.raw` (with `--fexc` and `--runtime`), or
 `--uefi OVMF_CODE.fd,OVMF_VARS.fd` for the two files (a path with a comma in it needs the file).
 
 **The firmware image.** The firmware is OVMF, the UEFI firmware the edk2 project builds for virtual machines. natemu
@@ -557,7 +560,7 @@ none) and the key. All of these are found before the VM starts, and the process 
 | `c.toml: [boot.firmware] needs image (or pass --firmware FILE)` | The table has no image |
 | `c.toml: a UEFI boot takes no initrd or kernel command line` | The firmware's bootloader loads those itself (`a firmware boot ...` with `[boot.firmware]`) |
 | `c.toml: a UEFI boot finds virtio devices on PCI only (...), and the disk is on mmio: set machine.transport = "pci" (...)` | A UEFI or firmware boot with a disk, nic, rng or console on `mmio`: OVMF only looks for them on PCI |
-| `c.toml: no fexc: --fexc FILE, or [engine] fexc in a --config file` | No compiler anywhere |
+| `c.toml: no fexc: name it in [engine] fexc or --fexc FILE; natemu-run passes the workspace's` | natemu was started without `natemu-run` and not told where its compiler is; `no runtime: ...` is the same for the runtime |
 | `c.toml: device id "A b" must match [a-z0-9_-]+ (disk 1)` | An id has other characters |
 | `c.toml: device id "a" is used twice (disk 1 and nic 1)` | Ids are unique across all device kinds |
 | `c.toml: at most one [[nic]] is supported in M1; found 2` | Also for `[[rng]]` |
@@ -577,8 +580,8 @@ none) and the key. All of these are found before the VM starts, and the process 
 | `c.toml: display.max_width, display.max_height: 800 x 600: at least display.width x display.height (1024 x 768) and a mode the EDID can describe (...)` | virtio-gpu's largest size is below the preferred size, or too large |
 | `c.toml: display.acceleration.enabled: needs display.device = "virtio-gpu"` | 3D without a display, or with the Bochs display |
 | `display.acceleration.backend: kosmickrisp needs macOS 26 or later, and this is macOS 15.7: use auto or moltenvk` | KosmicKrisp was asked for on an older macOS |
-| `display.acceleration: there is no 3D renderer beside natemu (../lib/renderer): build it with tools/natemu-setup renderer, or name its folder in engine.renderer` | 3D is on and its Mac side was never built |
-| `engine.renderer: DIR: built for another version of natemu (...): build it again with tools/natemu-setup renderer` | natemu was updated and the renderer was not. If `engine.renderer` names another folder than the one the command fills, remove it. Also `no FILE, so this is not a whole 3D renderer`, `no drivers/kosmickrisp, the Vulkan driver that macOS 26.1 needs` (it was built on an older macOS) and `cannot load ...` |
+| `display.acceleration: there is no 3D renderer: build it with tools/natemu-setup renderer and start the VM with natemu-run, or name its folder in engine.renderer` | 3D is on and its Mac side was never built |
+| `engine.renderer: DIR: built for another version of natemu (...): build it again with tools/natemu-setup renderer` | natemu was updated and the renderer was not. If `engine.renderer` names another folder than the one the command fills, remove it. Also `no FILE, so this is not a whole 3D renderer`, `no drivers/kosmickrisp, the Vulkan driver this launch uses` (it was built on an older macOS) and `cannot load ...` |
 | `--set bad: expected key=value` | `--set` without `=` |
 | `--set disk.zz.path: no disk with id "zz" (an override cannot create a device)` | Unknown device id |
 | `--set machine.nope: unknown key; expected one of ...` | Unknown key; the message lists all valid keys |

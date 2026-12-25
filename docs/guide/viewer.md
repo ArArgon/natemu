@@ -15,7 +15,7 @@ cargo build --release -p natemu-viewer
 Start natemu with a display and a control socket, then point the viewer at the socket:
 
 ```sh
-target/release/natemu ... --set display.device=bochs --set control.socket=vm.sock
+natemu-run VM --no-viewer --set display.device=bochs --set control.socket=vm.sock
 target/release/natemu-viewer vm.sock
 ```
 

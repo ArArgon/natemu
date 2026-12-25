@@ -68,7 +68,7 @@ does not depend on the source checkout:
 ~/natemu-workspace/
   workspace.toml       # workspace version and installed build info
   bin/                 # natemu, natemu-viewer, natemu-run
-  lib/                 # fexc, natemu-runtime (found automatically by natemu)
+  lib/                 # fexc, natemu-runtime (natemu-run passes them to natemu)
   resources/           # shared base images and UEFI firmware files
   vms/<name>/vm.toml   # one self-contained folder per VM
 ```
@@ -81,7 +81,7 @@ If you chose the Debian 13 cloud image, start it with:
 ~/natemu-workspace/bin/natemu-run debian
 ```
 
-(Or `~/natemu-workspace/bin/natemu --config ~/natemu-workspace/vms/debian/vm.toml` directly.) You see Linux's start-up
+You see Linux's start-up
 messages, then Debian's first-boot setup wizard on the console (language, time zone, keyboard, root password). The
 first boot takes longer than later ones, because natemu translates code it meets for the first time and keeps the
 result for later boots. `poweroff` in the guest ends natemu; to stop it at any time, press Ctrl-A, then x (Ctrl-C goes
@@ -116,7 +116,7 @@ tools/natemu-setup vm template [NAME]
 
 Both the guided wizard (`tools/natemu-setup vm`) and CLI let you pick storage buses (`virtio`, `mmio` on Linux kernel
 boots, or `sata`), disk formats (`qcow2` or `raw`, plus throwaway `--snapshot`), installer CD-ROMs and a second driver
-ISO, display (`virtio-gpu`, `bochs`, or headless `none`), optional viewer/control socket (`--viewer` / `--no-viewer`),
+ISO, display (`virtio-gpu`, `bochs`, or headless `none`), [3D graphics](docs/guide/graphics.md) for Linux guests (`--3d`), optional viewer/control socket (`--viewer` / `--no-viewer`),
 [tablet](docs/guide/configuration.md#a-tablet), [HD Audio](docs/guide/configuration.md#sound), port forwards, and
 floating-point mode.
 

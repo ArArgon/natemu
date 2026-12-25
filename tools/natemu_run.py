@@ -263,6 +263,23 @@ def parse_args(argv: Optional[List[str]] = None) -> Tuple[argparse.Namespace, Li
     return args, extra
 
 
+def engine_args(ws: Path, cfg: Dict[str, Any], extra: List[str]) -> List[str]:
+    """natemu's own files, which it does not look for itself: this workspace's, but for one the VM's file or the command line names."""
+    engine = cfg.get('engine') or {}
+    named = set(engine) if isinstance(engine, dict) else set(re.findall(r'(\w+)\s*=', str(engine)))     # (load_toml's fallback keeps { } as text)
+    named |= {k[len('engine.'):] for k in cfg if k.startswith('engine.')}     # (and a dotted key as it is)
+    for i, arg in enumerate(extra):
+        flag, _, value = arg.partition('=')
+        if flag in ('--fexc', '--runtime'):
+            named.add(flag[2:])
+        elif flag == '--set':
+            key = (value or ''.join(extra[i + 1:i + 2])).partition('=')[0]
+            named.add(key[len('engine.'):] if key.startswith('engine.') else '')
+    files = (('fexc', 'fexc'), ('runtime', 'natemu-runtime'), ('renderer', 'renderer'))
+    return [a for key, name in files if key not in named and (ws / 'lib' / name).exists()
+            for a in ('--set', f"engine.{key}={ws / 'lib' / name}")]
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args, extra = parse_args(argv)
     ws = workspace_root()
@@ -289,10 +306,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f'natemu-run: missing {natemu_bin}', file=sys.stderr)
         return 1
 
-    sock_path = None if args.no_viewer else viewer_socket_from_config(cfg_path)
+    try:
+        cfg = load_toml(cfg_path.read_text(encoding='utf-8'))
+        sock_path = None if args.no_viewer else viewer_socket_from_config(cfg_path)
+    except ValueError:
+        cfg, sock_path = {}, None     # natemu says what is wrong with the file
     pre_existing_sock_id = _socket_id(sock_path) if sock_path is not None else None
     viewer_bin = ws / 'bin' / 'natemu-viewer'
-    cmd = [str(natemu_bin), '--config', str(cfg_path), *extra]
+    cmd = [str(natemu_bin), '--config', str(cfg_path), *engine_args(ws, cfg, extra), *extra]
 
     proc = subprocess.Popen(cmd)
     stop_event = threading.Event()

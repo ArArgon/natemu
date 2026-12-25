@@ -70,7 +70,7 @@ pub fn find(folder: Option<&Path>, backend: Backend, macos: &str) -> crate::Resu
         _ => KOSMICKRISP,
     };
     let folder = folder.ok_or_else(|| {
-        format!("display.acceleration: there is no 3D renderer beside natemu (../lib/renderer): build it with {BUILD}, or name its folder in engine.renderer")
+        format!("display.acceleration: there is no 3D renderer: build it with {BUILD} and start the VM with natemu-run, or name its folder in engine.renderer")
     })?;
     let error = |what: &str| format!("engine.renderer: {}: {what} with {BUILD}, and remove engine.renderer if it names another folder than the one that command fills", folder.display());
     let has = |file: &str| folder.join(file).is_file();

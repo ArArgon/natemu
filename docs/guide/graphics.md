@@ -11,7 +11,7 @@ Build the part that runs on the Mac, once:
 tools/natemu-setup renderer
 ```
 
-It puts a folder of about 25 MB (15 MB on macOS 15) into the workspace's `lib/renderer`, where natemu finds it. `tools/natemu-setup update`
+It puts a folder of about 25 MB (15 MB on macOS 15) into the workspace's `lib/renderer`; `natemu-run` tells natemu where it is. `tools/natemu-setup update`
 builds it again when a newer natemu needs another one. What it needs depends on the Mac:
 
 - **macOS 26 or later:** what building natemu needs, Python 3.11 or later, and Linux for one step. Apple's `container` provides
@@ -33,7 +33,8 @@ builds it again when a newer natemu needs another one. What it needs depends on 
 
 - **macOS 15:** what building natemu needs and Python 3.11 or later. It takes a minute or two.
 
-Then turn it on in the VM's file:
+For a new VM, choose 3D graphics in `tools/natemu-setup vm`, or add `--3d`; setup also offers to build the part above. For a VM you
+have, turn it on in its file:
 
 ```toml
 [display]

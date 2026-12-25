@@ -239,6 +239,9 @@ class SetupApp(App):
                     with Horizontal(classes="row", id="row-display"):
                         yield Label("Display", classes="field-label")
                         yield Select(DISPLAY_OPTIONS, value="none", allow_blank=False, id="vm-display", classes="field-input")
+                    with Horizontal(classes="row", id="row-3d"):
+                        yield Label("3D graphics", classes="field-label")
+                        yield Checkbox("Linux guests only; needs a few steps in the guest", value=False, id="vm-3d")
                     with Horizontal(classes="row", id="row-desktop-opts"):
                         yield Label("Desktop devices", classes="field-label")
                         with Vertical(classes="checks"):
@@ -335,6 +338,7 @@ class SetupApp(App):
         sid = event.select.id
         if sid == "vm-display":
             self._apply_display_defaults(str(event.value))
+            self._sync_visibility()
         elif sid == "vm-disk-format":
             self._sync_visibility()
 
@@ -359,6 +363,7 @@ class SetupApp(App):
         self.query_one("#row-iso").display = kind == "iso"
         self.query_one("#row-iso-media").display = kind == "iso"
         self.query_one("#row-forwards").display = is_full and net_on
+        self.query_one("#row-3d").display = self.query_one("#vm-display", Select).value == "virtio-gpu"
 
     def action_cancel(self) -> None:
         self.exit(130, return_code=130)
@@ -430,6 +435,7 @@ class SetupApp(App):
                     "disk_bus": disk_bus,
                     "snapshot": snapshot,
                     "display": display_dev,
+                    "three_d": display_dev == "virtio-gpu" and self.query_one("#vm-3d", Checkbox).value,
                     "control_socket": use_viewer,
                     "tablet": use_tablet,
                     "audio": audio_dev,

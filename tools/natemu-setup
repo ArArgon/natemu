@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -20,6 +21,18 @@ import check_setup
 import setup_lib
 
 
+def _finish_three_d(repo: Path, ws: Path) -> None:
+    """After a VM with 3D was made: natemu does not start it without the renderer, so offer to build a missing or outdated one."""
+    print("3D needs a few steps inside the Linux guest too: docs/guide/graphics.md")
+    if setup_lib.renderer_is_current(repo, ws):
+        return
+    print("The Mac's side of 3D is not built yet, and the VM does not start without it.")
+    if sys.stdin.isatty() and sys.stdout.isatty() and input("Build it now? It takes several minutes. [Y/n] ").strip().lower() in ("", "y", "yes"):
+        setup_lib.build_renderer(repo, ws)
+    else:
+        print(f"Before you start the VM, run:\n  tools/natemu-setup --workspace {shlex.quote(str(ws))} renderer")
+
+
 def _dispatch_vm(ws: Path, choice: dict) -> None:
     kind = choice.get("kind")
     if kind == "skip":
@@ -30,6 +43,7 @@ def _dispatch_vm(ws: Path, choice: dict) -> None:
         "snapshot": bool(choice.get("snapshot", False)),
         "net": bool(choice.get("net", True)),
         "display": choice.get("display"),
+        "three_d": bool(choice.get("three_d", False)),
         "tablet": choice.get("tablet"),
         "audio": choice.get("audio"),
         "control_socket": choice.get("control_socket"),
@@ -118,6 +132,7 @@ def _add_common_vm_args(p: argparse.ArgumentParser, *, default_display: str, def
         default=default_display,
         help=f"display device (default: {default_display})",
     )
+    p.add_argument("--3d", dest="three_d", action="store_true", help="3D graphics for a Linux guest on the Mac's GPU; needs --display virtio-gpu (docs/guide/graphics.md)")
     p.add_argument("--no-display", action="store_true", help="headless serial only (shorthand for --display none)")
     p.add_argument(
         "--tablet",
@@ -267,6 +282,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 ws = setup_lib.init_workspace(repo, Path(choice["workspace"]))
                 setup_lib.build_and_install(repo, ws, debug=args.debug, update_manifest=True)
                 _dispatch_vm(ws, choice["vm"])
+                if choice["vm"].get("three_d"):
+                    _finish_three_d(repo, ws)
             else:
                 ws = setup_lib.init_workspace(repo, initial_ws)
                 setup_lib.build_and_install(repo, ws, debug=args.debug, update_manifest=True)
@@ -298,6 +315,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     return 2
                 choice = _run_guided_ui("vm", workspace=ws)
                 _dispatch_vm(ws, choice["vm"])
+                if choice["vm"].get("three_d"):
+                    _finish_three_d(repo, ws)
                 return 0
             if args.vm_kind == "template":
                 setup_lib.create_template_vm(ws, args.name)
@@ -311,6 +330,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "net": not args.no_net,
                 "forwards": _resolve_cli_forwards(args),
                 "display": display,
+                "three_d": args.three_d,
                 "tablet": args.tablet,
                 "audio": args.audio,
                 "control_socket": args.control_socket,
@@ -350,6 +370,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     uefi=args.uefi,
                     **common,
                 )
+            if args.three_d:
+                _finish_three_d(repo, ws)
             return 0
     except setup_lib.SetupError as exc:
         print(f"natemu-setup: {exc}", file=sys.stderr)

@@ -38,13 +38,12 @@ target/release/natemu`; FEXC is a compiler built by `tools/fexc/build.sh`):
 
 ```sh
 P=~/Library/Caches/natemu/play
-target/release/natemu --fexc "$FEXC" --kernel $P/bzImage --initrd $P/play.cpio.zst \
+target/release/natemu --fexc "$FEXC" --runtime target/aarch64-unknown-none/release/natemu-runtime --kernel $P/bzImage --initrd $P/play.cpio.zst \
   --cmdline 'console=ttyS0 mitigations=off nokaslr' --ram 2G --vcpus 2 --serial-stdin \
   --net --disk ~/play-disk.raw     # both optional
 ```
 
-`--runtime FILE` names the resident; left out, it is the one built beside the binary
-(`target/aarch64-unknown-none/release/natemu-runtime`). `target/release/natemu --help` lists every option.
+`--runtime` names the resident. `target/release/natemu --help` lists every option.
 `--serial-stdin` makes the terminal the guest's console (raw mode; Ctrl-C goes to the guest; Ctrl-A x quits natemu,
 Ctrl-A Ctrl-A sends Ctrl-A). The first boot compiles everything (a few seconds); later boots reuse the compile cache
 (`--compile-cache off` disables it). TERM is `xterm-256color` (`term=NAME` on the kernel command line overrides it).

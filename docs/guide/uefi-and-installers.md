@@ -28,7 +28,8 @@ start it with `natemu-run NAME`. To boot an existing UEFI disk image, run `tools
 ram = "2G"
 
 [engine]
-fexc = "build/fexc"           # omit when running from a setup workspace (../lib/fexc is auto-discovered)
+fexc = "build/fexc"           # leave [engine] out in a workspace: natemu-run passes both
+runtime = "build/natemu-runtime"
 
 [boot.uefi]
 image = "OVMF.fd"             # or, with Homebrew's QEMU (above):

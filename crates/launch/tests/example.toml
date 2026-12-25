@@ -11,6 +11,7 @@ stdin = false                # true: the terminal is the console (Ctrl-A x quits
 
 [engine]                     # how natemu runs the guest
 fexc = "../build/fexc"
+runtime = "../build/natemu-runtime"
 fp = "fast"                  # or "accurate"
 compile_cache = "off"        # a folder or "off"; left out, the user cache folder
 compile_cache_mb = 512

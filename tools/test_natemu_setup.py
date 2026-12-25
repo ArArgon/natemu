@@ -421,6 +421,38 @@ class SetupLibTests(unittest.TestCase):
             self.assertTrue(args.no_viewer)
             self.assertEqual(extra, ["--set", "machine.ram=8G"])
 
+    def test_natemu_run_passes_the_workspaces_files_unless_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "lib").mkdir()
+            for f in ("fexc", "natemu-runtime"):
+                (ws / "lib" / f).write_text("")
+
+            def passed(cfg, *extra):
+                args = natemu_run.engine_args(ws, cfg, list(extra))
+                self.assertEqual(set(args[::2]) - {"--set"}, set())
+                return [a.replace(f"{ws}/lib/", "") for a in args[1::2]]
+
+            both = ["engine.fexc=fexc", "engine.runtime=natemu-runtime"]
+            self.assertEqual(passed({}), both)
+            (ws / "lib" / "renderer").mkdir()
+            self.assertEqual(passed({"engine": {"fp": "fast"}}, "--set", "machine.ram=8G"), [*both, "engine.renderer=renderer"])
+            self.assertEqual(passed({"engine": {"fexc": "mine", "renderer": "mine"}}), both[1:])
+            self.assertEqual(passed({"engine": '{ fexc = "mine", renderer = "mine" }'}), both[1:])
+            self.assertEqual(passed({"engine.fexc": "mine", "engine.renderer": "mine"}), both[1:])
+            for extra in (["--fexc", "x"], ["--fexc=x"], ["--set", "engine.fexc=x"], ["--set=engine.fexc=x"]):
+                self.assertEqual(passed({}, *extra), [both[1], "engine.renderer=renderer"], extra)
+
+    def test_natemu_run_leaves_a_broken_file_to_natemu(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "bin").mkdir()
+            (ws / "bin" / "natemu").write_text("#!/bin/sh\nexit 7\n")
+            (ws / "bin" / "natemu").chmod(0o755)
+            (ws / "vm.toml").write_text("[display\n")
+            with patch.object(natemu_run, "workspace_root", return_value=ws):
+                self.assertEqual(natemu_run.main([str(ws / "vm.toml")]), 7)
+
     def test_natemu_run_viewer_respawns_on_reset_and_stops_on_user_close(self):
         import io
         import threading
@@ -512,6 +544,17 @@ class SetupLibTests(unittest.TestCase):
         self.assertTrue(d.hyperv)
         self.assertTrue(d.snapshot)
         self.assertTrue(d.no_net)
+
+        self.assertFalse(d.three_d)
+        self.assertTrue(p.parse_args(["vm", "disk", "imp", "--disk", "a", "--3d"]).three_d)
+        for three_d, device, want in ((True, "virtio-gpu", {"enabled": True}), (False, "virtio-gpu", None)):
+            lines = []
+            setup_lib._append_common_sections(lines, net=False, forwards=[], display_dev=device, three_d=three_d, audio_dev="hda", control_socket=True)
+            made = setup_lib.load_toml("\n".join(lines))
+            self.assertEqual((made["display"].get("acceleration"), made["audio"]["device"]), (want, "hda"))
+        for device in ("bochs", "none"):
+            with self.assertRaisesRegex(setup_lib.SetupError, "needs the virtio-gpu display"):
+                setup_lib.check_three_d(True, device)
 
         e = p.parse_args(["vm", "disk", "imp", "--disk", "a.qcow2", "--disk-mode", "overlay", "--disk-bus", "sata"])
         self.assertEqual((e.vm_kind, e.disk, e.disk_mode, e.disk_bus), ("disk", "a.qcow2", "overlay", "sata"))

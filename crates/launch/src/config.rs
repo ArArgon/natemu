@@ -1208,7 +1208,7 @@ pub fn validate_boot(cfg: &Config) -> Res<()> {
         cfg.restarts().map_err(|e| format!("{who}: machine.on_reset = \"restart\": {e}"))?;
     }
     if cfg.fexc.is_none() {
-        return Err(format!("{who}: no fexc: --fexc FILE, or [engine] fexc in a --config file"));
+        return Err(format!("{who}: no fexc: name it in [engine] fexc or --fexc FILE; natemu-run passes the workspace's"));
     }
     Ok(())
 }

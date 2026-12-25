@@ -545,7 +545,7 @@ def renderer_is_current(repo: Path, workspace: Path) -> bool:
 
 
 def build_renderer(repo: Path, workspace: Path) -> None:
-    """The 3D renderer (`display.acceleration`), built by the test framework's recipe and copied to lib/renderer, where natemu looks: with
+    """The 3D renderer (`display.acceleration`), built by the test framework's recipe and copied to lib/renderer, which natemu-run passes on: with
     KosmicKrisp and MoltenVK's release from macOS 26 on, before it with MoltenVK alone, which needs no Linux container."""
     macos = subprocess.run(["sysctl", "-n", "kern.osproductversion"], capture_output=True, text=True, check=True).stdout.strip()
     new = int(macos.split(".")[0]) >= 26
@@ -798,12 +798,18 @@ def validate_control_socket_path(vm_dir: Path) -> None:
         )
 
 
+def check_three_d(three_d: bool, display_dev: str) -> None:
+    if three_d and display_dev != "virtio-gpu":
+        raise SetupError("3D graphics needs the virtio-gpu display")
+
+
 def _append_common_sections(
     lines: List[str],
     *,
     net: bool,
     forwards: List[str],
     display_dev: str,
+    three_d: bool,
     audio_dev: str,
     control_socket: bool,
 ) -> None:
@@ -814,6 +820,8 @@ def _append_common_sections(
     lines.extend(["", "[[rng]]", 'id = "rng0"'])
     if display_dev == "virtio-gpu":
         lines.extend(["", "[display]", 'device = "virtio-gpu"'])
+        if three_d:
+            lines.extend(["", "[display.acceleration]", "enabled = true"])
     elif display_dev == "bochs":
         lines.extend(["", "[display]", 'device = "bochs"', "width = 1024", "height = 768"])
     if audio_dev == "hda":
@@ -837,6 +845,7 @@ def create_debian_vm(
     forwards: Optional[Sequence[str]] = None,
     net: bool = True,
     display: Any = "none",
+    three_d: bool = False,
     tablet: Optional[bool] = None,
     audio: Any = None,
     control_socket: Optional[bool] = None,
@@ -851,6 +860,7 @@ def create_debian_vm(
     bus = normalize_disk_bus(disk_bus, uefi=False)
     fmt = normalize_disk_format(disk_format, default="raw")
     display_dev = normalize_display(display, default="none")
+    check_three_d(three_d, display_dev)
     use_tablet = (display_dev != "none") if tablet is None else bool(tablet)
     audio_dev = normalize_audio(audio, default=("hda" if display_dev != "none" else "none"))
     use_control = (display_dev != "none") if control_socket is None else bool(control_socket)
@@ -941,6 +951,7 @@ def create_debian_vm(
         net=net,
         forwards=fwd_list,
         display_dev=display_dev,
+        three_d=three_d,
         audio_dev=audio_dev,
         control_socket=use_control,
     )
@@ -981,6 +992,7 @@ def _write_uefi_vm(
     net: bool,
     forwards: List[str],
     display_dev: str,
+    three_d: bool,
     use_tablet: bool,
     audio_dev: str,
     use_control: bool,
@@ -1052,6 +1064,7 @@ def _write_uefi_vm(
         net=net,
         forwards=forwards,
         display_dev=display_dev,
+        three_d=three_d,
         audio_dev=audio_dev,
         control_socket=use_control,
     )
@@ -1076,6 +1089,7 @@ def create_iso_vm(
     snapshot: bool = False,
     uefi: Optional[str] = None,
     display: Any = "virtio-gpu",
+    three_d: bool = False,
     tablet: Optional[bool] = None,
     audio: Any = None,
     control_socket: Optional[bool] = None,
@@ -1099,6 +1113,7 @@ def create_iso_vm(
         )
     media = normalize_iso_media(iso_media)
     display_dev = normalize_display(display, default="virtio-gpu")
+    check_three_d(three_d, display_dev)
     use_tablet = (display_dev != "none") if tablet is None else bool(tablet)
     audio_dev = normalize_audio(audio, default=("hda" if display_dev != "none" else "none"))
     use_control = (display_dev != "none") if control_socket is None else bool(control_socket)
@@ -1145,6 +1160,7 @@ def create_iso_vm(
         net=net,
         forwards=fwd_list,
         display_dev=display_dev,
+        three_d=three_d,
         use_tablet=use_tablet,
         audio_dev=audio_dev,
         use_control=use_control,
@@ -1179,6 +1195,7 @@ def create_disk_vm(
     snapshot: bool = False,
     uefi: Optional[str] = None,
     display: Any = "virtio-gpu",
+    three_d: bool = False,
     tablet: Optional[bool] = None,
     audio: Any = None,
     control_socket: Optional[bool] = None,
@@ -1194,6 +1211,7 @@ def create_disk_vm(
     bus = normalize_disk_bus(disk_bus, uefi=True)
     mode = normalize_disk_import_mode(disk_mode)
     display_dev = normalize_display(display, default="virtio-gpu")
+    check_three_d(three_d, display_dev)
     use_tablet = (display_dev != "none") if tablet is None else bool(tablet)
     audio_dev = normalize_audio(audio, default=("hda" if display_dev != "none" else "none"))
     use_control = (display_dev != "none") if control_socket is None else bool(control_socket)
@@ -1245,6 +1263,7 @@ def create_disk_vm(
         net=net,
         forwards=fwd_list,
         display_dev=display_dev,
+        three_d=three_d,
         use_tablet=use_tablet,
         audio_dev=audio_dev,
         use_control=use_control,
@@ -1320,6 +1339,9 @@ id = "rng0"
 # Optional graphical display, sound, and viewer control socket:
 # [display]
 # device = "virtio-gpu"      # resizable display, or "bochs" for fixed resolution
+#
+# [display.acceleration]     # 3D for Linux guests, with virtio-gpu; first: tools/natemu-setup renderer
+# enabled = true
 #
 # [audio]
 # device = "hda"             # Intel HD Audio stereo output (played by natemu-viewer)
