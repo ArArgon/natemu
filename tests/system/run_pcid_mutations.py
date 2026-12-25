@@ -37,14 +37,14 @@ WRITERS = 'crates/abi/src/writers.rs'
 # name: ([(file, old, new)], (case, variant) that must go red)
 MUTATIONS = {
     # MOV to CR3 (pcid-flush, pcid-arch)
-    'noflush-keeps': ([(EXEC, '    tlb_load(s, key, keep); // a load of the same value too\n    let c = cache::control();\n    if c.pcid_seen',
-                        '    if !keep {\n        tlb_load(s, key, false);\n    }\n    let c = cache::control();\n    if c.pcid_seen')],
+    'noflush-keeps': ([(EXEC, '    tlb_load(s, key, keep, &repaired_buf[..repaired_len]); // a load of the same value too\n    let c = cache::control();\n    if c.pcid_seen',
+                        '    if !keep {\n        tlb_load(s, key, false, &[]);\n    }\n    let c = cache::control();\n    if c.pcid_seen')],
                       ('pcid-flush', 'base')),
-    'noflush-keeps-user': ([(EXEC, '    tlb_load(s, key, keep); // a load of the same value too\n    let c = cache::control();\n    if c.pcid_seen',
-                             '    if !keep {\n        tlb_load(s, key, false);\n    }\n    let c = cache::control();\n    if c.pcid_seen')],
+    'noflush-keeps-user': ([(EXEC, '    tlb_load(s, key, keep, &repaired_buf[..repaired_len]); // a load of the same value too\n    let c = cache::control();\n    if c.pcid_seen',
+                             '    if !keep {\n        tlb_load(s, key, false, &[]);\n    }\n    let c = cache::control();\n    if c.pcid_seen')],
                            ('pcid-flush', 'user')),
-    'flush-ignored': ([(EXEC, '    tlb_load(s, key, keep); // a load of the same value too\n    let c = cache::control();\n    if c.pcid_seen',
-                        '    if s.cpu.cr4 & CR4_PCIDE == 0 {\n        tlb_load(s, key, false);\n    }\n    let c = cache::control();\n    if c.pcid_seen')],
+    'flush-ignored': ([(EXEC, '    tlb_load(s, key, keep, &repaired_buf[..repaired_len]); // a load of the same value too\n    let c = cache::control();\n    if c.pcid_seen',
+                        '    if s.cpu.cr4 & CR4_PCIDE == 0 {\n        tlb_load(s, key, false, &[]);\n    }\n    let c = cache::control();\n    if c.pcid_seen')],
                       ('pcid-flush', 'base')),
     'bit63-stored': ([(ABI, '    Some((v, noflush))\n}', '    Some((v | if noflush { CR3_NOFLUSH } else { 0 }, noflush))\n}')], ('pcid-arch', 'base')),
     'bit63-without-pcide': ([(ABI, 'let noflush = cr4 & CR4_PCIDE != 0 && v & CR3_NOFLUSH != 0;', 'let noflush = v & CR3_NOFLUSH != 0;')],

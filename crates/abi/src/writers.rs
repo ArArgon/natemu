@@ -12,11 +12,11 @@
 //! only costs an extra unmap. Under-approximation never happens while the map is not lossy: every writable shadow
 //! installed since the last full reset has a live entry until its shadow is gone.
 
-/// Entries (16 bytes each).
-pub const ENTRIES: usize = 1 << 17;
+/// Entries (16 bytes each; 8 MiB per vCPU, demand-paged by the OS).
+pub const ENTRIES: usize = 1 << 19;
 pub const BYTES: usize = ENTRIES * 16;
 /// Slots probed from an entry's home slot (inserts and lookups alike).
-pub const WINDOW: usize = 16;
+pub const WINDOW: usize = 64;
 pub const VALID: u64 = 1;
 pub const KEPT: u64 = 2;
 const TAG_MASK: u64 = 0xffff;
@@ -202,12 +202,12 @@ mod tests {
         let mut e = Epochs { full: 1, cr3: 1, lossy: 0, ..Epochs::default() };
         // Fill page 5's window with live entries of pages sharing its home.
         let h = home(5);
-        let mut same: Vec<u64> = (0..1u64 << 24).filter(|&p| home(p) == h).take(WINDOW).collect();
+        let mut same: Vec<u64> = (0..1u64 << 26).filter(|&p| home(p) == h).take(WINDOW).collect();
         assert_eq!(same.len(), WINDOW);
         for (i, &p) in same.iter().enumerate() {
             assert!(insert(&mut t, &e, true, 0x10_0000 + 4096 * i as u64, p));
         }
-        let extra = (1u64 << 24..).find(|&p| home(p) == h).unwrap();
+        let extra = (1u64 << 26..).find(|&p| home(p) == h).unwrap();
         assert!(!insert(&mut t, &e, true, 0x90_0000, extra)); // full of live entries: lossy
         e.cr3 += 1; // they die
         assert!(insert(&mut t, &e, true, 0x90_0000, extra));
@@ -298,5 +298,19 @@ mod tests {
         assert!(e.lossy());
         e.full += 1;
         assert!(!e.lossy());
+    }
+
+    #[test]
+    fn high_working_set_inserts_without_overflow() {
+        // 200,000 distinct writable pages (781 MiB) fit cleanly without a single probe-window overflow.
+        let mut t = table();
+        let e = Epochs { full: 1, cr3: 1, lossy: 0, ..Epochs::default() };
+        for p in 0..200_000u64 {
+            assert!(
+                insert(&mut t, &e, true, 0x1_0000_0000 + (p << 12), p),
+                "unexpected overflow at page {p}"
+            );
+        }
+        assert_eq!(dropped(&mut t, &e, 199_999), vec![0x1_0000_0000 + (199_999u64 << 12)]);
     }
 }
