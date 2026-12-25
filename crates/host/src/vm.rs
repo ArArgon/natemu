@@ -671,7 +671,7 @@ mod tests {
             let today = 64 - (IPA + bytes - 1).leading_zeros();
             assert_eq!(
                 mapping_plan(IPA + bytes, &[]),
-                MappingPlan { ipa_bits: today, maps: vec![], aliases: vec![] },
+                MappingPlan { ipa_bits: today, ..Default::default() },
                 "{bytes:#x}"
             );
         }

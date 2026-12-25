@@ -1,6 +1,6 @@
 # Live device memory: build plan (December 24, 2026)
 
-Status: approved by the owner December 24, 2026; steps 1 to 3 in progress. Written against `main`
+Status: approved by the owner December 24, 2026; steps 1 to 3 done ([results](#results-of-steps-1-to-3)). Written against `main`
 at `5c774dcb`.
 
 > For agents: carry it out with superpowers:subagent-driven-development or superpowers:executing-plans, one step at a
@@ -79,20 +79,20 @@ Each step ends with its check passing and a commit.
 
 ### 1. Can mappings change while vCPUs run? (experiment)
 
-- [ ] Declare `hv_vm_unmap`. From a device thread, map and unmap a reserved IPA range while vCPUs run a guest that takes
+- [x] Declare `hv_vm_unmap`. From a device thread, map and unmap a reserved IPA range while vCPUs run a guest that takes
       interrupts and device doorbells. natemu has met one deadlock between Hypervisor.framework calls before
       (`crates/host/src/vm.rs`, the comment on `GIC`).
-- [ ] Time both calls. Read the largest IPA size on the M2 Max, M3 and M4.
-- [ ] Probe a shortcut: keep the `hv_vm_map` and replace the memory behind its Mac address (`mmap` with `MAP_FIXED`). If the
+- [x] Time both calls. Read the largest IPA size on the M2 Max, M3 and M4.
+- [x] Probe a shortcut: keep the `hv_vm_map` and replace the memory behind its Mac address (`mmap` with `MAP_FIXED`). If the
       guest sees the new bytes, unmapping might need no pause, and step 3 is redesigned.
 
 **Stop and report** if a call errors, hangs or stalls the VM.
 
 ### 2. What does Venus hand out? (experiment, no VM)
 
-- [ ] Build UTM's virglrenderer fork (`utmapp/virglrenderer`, branch `macos-next`, a pinned commit) in a scratch folder,
+- [x] Build UTM's virglrenderer fork (`utmapp/virglrenderer`, branch `macos-next`, a pinned commit) in a scratch folder,
       with only Venus on, OpenGL off and its helper process on.
-- [ ] A small Mac program creates a context, one shared blob and one blob backed by a Vulkan allocation, renders into the second
+- [x] A small Mac program creates a context, one shared blob and one blob backed by a Vulkan allocation, renders into the second
       and reads its pixels through an `mmap` of the descriptor.
 
 **Record** the commit, the Vulkan driver, each blob's handle type and size. If a blob is not a shared-memory descriptor, the form of
@@ -100,15 +100,15 @@ Each step ends with its check passing and a commit.
 
 ### 3. Is unmapping safe? (prototype)
 
-- [ ] The pause of choice 3, a 1 GiB window, pool and alias, and a small version of the new table (8 entries, its own
+- [x] The pause of choice 3, a 1 GiB window, pool and alias, and a small version of the new table (8 entries, its own
       sequence word). Not today's table: its notice would hide a missing shadow drop.
-- [ ] The test function gets the window as a third BAR and a device thread, behind its own debug key, so that `mapped-bar`
+- [x] The test function gets the window as a third BAR and a device thread, behind its own debug key, so that `mapped-bar`
       keeps its addresses.
-- [ ] A guest program in C, built as `kms_pattern.c` is, with one thread pinned to each vCPU. Every thread reads the mapping first,
+- [x] A guest program in C, built as `kms_pattern.c` is, with one thread pinned to each vCPU. Every thread reads the mapping first,
       so every vCPU holds a shadow of it. Then one keeps reading while the others halt, run long `REP MOVS` on RAM, switch
       address spaces or take interrupts. They learn of completion from a word in the fixed BAR0, not from a register, so
       they make no exit in between.
-- [ ] Each round: guest and Mac write and check each other's patterns; unmap; **every thread reads the hole and must get
+- [x] Each round: guest and Mac write and check each other's patterns; unmap; **every thread reads the hole and must get
       all-ones**; map another object there; none of the old bytes may show.
 
 **Check:** case `live-map` in `tests/devices` at 1, 4 and 8 vCPUs, its number of rounds a parameter. The device
@@ -118,6 +118,25 @@ did not help. Two controls must fail, each with a stopped VM: no shadow drop at 
 
 **Then the owner sees the results of steps 1 to 3.** Whether the pause is cheap enough is decided in the Venus plan, with the
 rate real programs unmap at. The finer versions fit behind the same calls.
+
+### Results of steps 1 to 3
+
+Experiments of December 24, 2026, on macOS 26.6.2 (M2 Max, M4) and 15.7.3 (M3).
+
+1. **Mappings can change while vCPUs run.** A bare Hypervisor.framework program, at 1, 4 and 8 vCPUs on all three Macs: no
+   error, deadlock or wrong byte while interrupts arrived; 20,000 mappings at once were accepted. Typical times are 1 to 2 µs
+   to map 64 KiB and 2 to 8 µs to unmap it, with rare calls of several ms on the M2 Max and M3. The largest IPA size is 40 bits
+   on each. Replacing the memory behind a mapped address does not work: the guest keeps the old memory, so the pause stays.
+2. **Venus hands out shared-memory descriptors**, with OpenGL off, for its own blobs and for host-visible Vulkan memory, under
+   MoltenVK 1.4.2 and KosmicKrisp (virglrenderer `dd0652b1`, no patch, M2 Max). What the GPU wrote was right through `mmap`, and
+   `hv_vm_map` took every descriptor; no guest read one. Objects are rounded up to 16 KiB, so the size comes from `fstat`. A
+   later Vulkan driver could make it return other handle types: refuse them.
+3. **Unmapping is safe in a Linux guest** (cases `live-map-*`, M2 Max): 2,000 rounds each at 1, 4 and 8 vCPUs without a wrong
+   read, today's notice never involved. Both controls stopped the VM at the removed memory's IPA.
+4. **The pause is short; what follows costs more** (case `live-rate-4cpu`, M4). Parking 4 vCPUs takes about 13 µs and they are held
+   about 6 µs (99th percentile: under 30 and 25 µs). But each vCPU then rebuilds every shadow it had. The three others, reading all over
+   16 MiB each and never touching the window, ran at 97% of their speed at 60 unmaps a second, 88% at 250, 70% at 1,000 and 43%
+   at 4,000.
 
 ### 4. Build it properly
 

@@ -202,11 +202,13 @@ def test_matrix_inputs_prepares_from_writable_clones(monkeypatch, tmp_path):
 
 
 def test_platform_inputs_runs_the_devices_prepare(monkeypatch, tmp_path):
-    """tests/devices/run_platform.py prepare, from the netboot kernel, its package and the BusyBox package."""
+    """tests/devices/run_platform.py prepare, from the netboot kernel, its package, the BusyBox package and live_map."""
     monkeypatch.setenv('NATEMU_TEST_CACHE', str(tmp_path / 'c'))
     files = {n: tmp_path / n for n in ('debian-netboot-linux', 'debian-kernel-deb', 'busybox-static-deb')}
     for f in files.values(): f.write_text(f.name)
     monkeypatch.setattr(inputs.resources, 'fetch', lambda n: files[n])
+    live = tmp_path / 'live'; live.mkdir(); (live / 'live_map').write_text('live_map')
+    monkeypatch.setattr(inputs, 'static_program', lambda source: {'live_map': live}[source])
     calls = []
     def runner(script, *args):
         a = dict(zip(args[1::2], args[2::2])); calls.append((script, args[0], a))
@@ -217,7 +219,8 @@ def test_platform_inputs_runs_the_devices_prepare(monkeypatch, tmp_path):
     assert script.as_posix().endswith('tests/devices/run_platform.py') and command == 'prepare'
     assert {k: v for k, v in a.items() if k != '--out'} == {'--kernel': str(files['debian-netboot-linux']),
                                                            '--kernel-deb': str(files['debian-kernel-deb']),
-                                                           '--busybox-deb': str(files['busybox-static-deb'])}
+                                                           '--busybox-deb': str(files['busybox-static-deb']),
+                                                           '--live-map': live / 'live_map'}
     assert d.name == 'platform' and (d / 'inputs.json').exists()
 
 
