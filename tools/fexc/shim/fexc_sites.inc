@@ -196,9 +196,79 @@ static bool FexcApproxScalar(const IR::IROp_Header* IROp) {
 static bool FexcApproxRecp(const IR::IROp_Header* IROp) {
   return IROp->Op == IR::IROps::OP_VFRECP || IROp->Op == IR::IROps::OP_VFRECPSCALARINSERT;
 }
+static ARMEmitter::ForwardLabel FexcQuietSlow;
+static bool FexcQuietFast = false;
+static uint32_t FexcQuietBegin = 0;
+
+static void FexcQuietPreOp(Arm64JITCore& J, bool Scalar, bool Recp, ARMEmitter::VRegister Dst, ARMEmitter::VRegister Src) {
+  constexpr auto S = ARMEmitter::SubRegSize::i32Bit;
+  const bool Dies = Dst == Src;
+  if (Dies && !(Recp && Scalar)) {   // the dying source's flush (first: the op waits for it; H does not change)
+    J.movi(S, VTMP1.Q(), 0xff, 24);
+    J.ushr(S, VTMP1.Q(), VTMP1.Q(), 1);
+    J.cmtst(S, VTMP1.Q(), Src.Q(), VTMP1.Q());
+    J.dc32(0x4f04'7400 | VTMP1.Idx());   // orr v0.4s, #0x80, lsl #24 (the emitter has no vector ORR immediate)
+    if (Scalar) {
+      J.movi(ARMEmitter::SubRegSize::i64Bit, VTMP2.Q(), ~0ULL);
+      J.ins(S, VTMP2, 0, VTMP1, 0);
+      J.and_(Src.Q(), Src.Q(), VTMP2.Q());
+    } else {
+      J.and_(Src.Q(), Src.Q(), VTMP1.Q());
+    }
+  }
+  if (Recp) {   // H, into VTMP2
+    J.shl(S, VTMP2.Q(), Src.Q(), 1);
+    J.movi(S, VTMP1.Q(), 3, 24);
+    J.add(S, VTMP2.Q(), VTMP2.Q(), VTMP1.Q());
+    J.ushr(S, VTMP2.Q(), VTMP2.Q(), 25);
+    J.cmeq(S, VTMP2.Q(), VTMP2.Q());
+    if (Scalar) {
+      J.movi(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), 0);
+      J.ins(S, VTMP1, 0, VTMP2, 0);
+      J.ushr(S, VTMP2.Q(), VTMP1.Q(), 1);
+    } else {
+      J.ushr(S, VTMP2.Q(), VTMP2.Q(), 1);
+    }
+  }
+}
+static void FexcQuietPostOp(Arm64JITCore& J, bool Scalar, bool Recp, ARMEmitter::VRegister Dst, ARMEmitter::VRegister Src,
+                            uint32_t OpBegin, const uint8_t* BlockBegin) {
+  constexpr auto S = ARMEmitter::SubRegSize::i32Bit;
+  if (Recp) {
+    // H lives in VTMP2 across the op: no word FEX emitted for it may write v1 (an SIMD/FP data-processing word with Rd = 1;
+    // RCP's lowering writes VTMP1, the destination and nothing else).
+    for (auto* w = reinterpret_cast<const uint32_t*>(BlockBegin + OpBegin); w < J.GetCursorAddress<const uint32_t*>(); ++w)
+      if ((*w & 0x0e00'0000) == 0x0e00'0000 && (*w & 31) == VTMP2.Idx()) std::abort();   // a hard check
+    J.bic(Dst.Q(), Dst.Q(), VTMP2.Q());
+  }
+  if (Dst != Src) {
+    J.shl(S, VTMP1.Q(), Src.Q(), 1);
+    J.ushr(S, VTMP2.Q(), VTMP1.Q(), 24);
+    J.cmeq(S, VTMP2.Q(), VTMP2.Q());
+    J.cmeq(S, VTMP1.Q(), VTMP1.Q());
+    auto A = VTMP1, B = VTMP2;
+    if (Scalar) {
+      J.bic(VTMP1.Q(), VTMP2.Q(), VTMP1.Q());
+      J.movi(ARMEmitter::SubRegSize::i64Bit, VTMP2.Q(), 0);
+      J.ins(S, VTMP2, 0, VTMP1, 0);
+      J.shl(S, VTMP2.Q(), VTMP2.Q(), 24);
+    } else {
+      J.bic(VTMP1.Q(), VTMP2.Q(), VTMP1.Q());
+      J.shl(S, VTMP2.Q(), VTMP1.Q(), 24);
+    }
+    J.mov(A.Q(), Src.Q());
+    J.sri(S, A.Q(), B.Q(), 1);
+    J.sshr(S, B.Q(), B.Q(), 31);
+    J.bit(Dst.Q(), A.Q(), B.Q());
+  }
+}
 // I5a: ROUND* with imm8 bit 3 clear, FISTP m64 and FRNDINT (PE when inexact): whether the op raises it, with a `frintx`.
+// With MXCSR.PM == 1 and MXCSR.PE == 1 already committed (`fexc_sse_pe_set`), skip the redundant `frintx` for SSE/AVX ROUND*.
 bool Arm64JITCore::FexcRoundInexact() {
-  return fexc_slice1 && fexc_round_inexact.count(FexcGuestBase(Entry) + FexcGuest);
+  const uint64_t Rip = FexcGuestBase(Entry) + FexcGuest;
+  if (!fexc_slice1 || !fexc_round_inexact.count(Rip)) return false;
+  if (!fexc_x87.count(Rip) && !FexcX87TrapFlags() && fexc_sse_pe_set) return false;
+  return true;
 }
 
 // I6: the floating-point ops of an admitted x87 instruction (reduced precision: scalar doubles). Each runs with FPSR cleared
@@ -403,7 +473,8 @@ DEF_OP(FexcLdmxcsr) {
   }
   ldr(TMP1.W(), STATE, offsetof(FEXCore::Core::CPUState, mxcsr));
   eor(ARMEmitter::Size::i32Bit, TMP1, TMP1, New);
-  and_(ARMEmitter::Size::i32Bit, TMP1, TMP1, ~uint32_t(0x3f));
+  // Under --pe-set (MXCSR.PE == 1 in code_context), clearing bit 5 (PE) must trap to the stub to re-dispatch.
+  and_(ARMEmitter::Size::i32Bit, TMP1, TMP1, fexc_sse_pe_set ? ~uint32_t(0x1f) : ~uint32_t(0x3f));
   cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, Label);
   msr(ARMEmitter::SystemRegister::FPSR, ARMEmitter::XReg::zr);
   strb(ARMEmitter::WReg::zr, STATE, FEXC_SIMD_FLAGS);
@@ -845,6 +916,7 @@ void Arm64JITCore::FexcHoistPlan() {
   // (Per JIT attempt: the run state of the unit's entry again, and whether its test stands at the top, fexc_hook.h.)
   fexc_x87_run = fexc_x87_run_entry;
   fexc_x87_run_top = false;
+  FexcQuietFast = false;
   FexcRunEndStub = {}; FexcRunEndBack = {}; FexcRunEndUsed = false;
   if (fexc_bits32 && FexcX87Runs() && !fexc_step_unit && fexc_x87.empty() && fexc_x87_run == FEXC_RUN_UNKNOWN) {
     for (auto [BlockNode, BlockHeader] : IR->GetBlocks())
@@ -1543,41 +1615,37 @@ bool Arm64JITCore::FexcX87NanOp(const IR::IROp_Header* IROp) {
 // operand takes precedence over IDC on the M4, verified by the AfpX87 oracle). Hosts without AFP have the software test instead.
 //   tbz w2, #7, done; tbnz w1, #1, clear; [fmov x3, Dd; ubfx; movz; sub; tbnz x3, #63, clear]...; b done; clear: and w2, w2, #~0x80; strb w2
 void Arm64JITCore::FexcAfterOp(const IR::IROp_Header* IROp, IR::Ref Node, uint32_t Begin) {
+  uint32_t AlignBegin = Begin;
   if (FexcQuietOp(IROp)) {   // the SDM's fixed results (above FexcApproxScalar), then FPSR back
     const bool Scalar = FexcApproxScalar(IROp), Recp = FexcApproxRecp(IROp);
     const auto Dst = GetVReg(Node), Src = GetVReg(IROp->Args[Scalar ? 1 : 0]);
-    constexpr auto S = ARMEmitter::SubRegSize::i32Bit;
-    if (Recp) {
-      // H lives in VTMP2 across the op: no word FEX emitted for it may write v1 (an SIMD/FP data-processing word with Rd = 1;
-      // RCP's lowering writes VTMP1, the destination and nothing else).
-      for (auto* w = reinterpret_cast<const uint32_t*>(CodeData.BlockBegin + Begin); w < GetCursorAddress<const uint32_t*>(); ++w)
-        if ((*w & 0x0e00'0000) == 0x0e00'0000 && (*w & 31) == VTMP2.Idx()) std::abort();   // a hard check
-      bic(Dst.Q(), Dst.Q(), VTMP2.Q());
-    }
-    if (Dst != Src) {
-      shl(S, VTMP1.Q(), Src.Q(), 1);
-      ushr(S, VTMP2.Q(), VTMP1.Q(), 24);
-      cmeq(S, VTMP2.Q(), VTMP2.Q());
-      cmeq(S, VTMP1.Q(), VTMP1.Q());
-      auto A = VTMP1, B = VTMP2;
-      if (Scalar) {
-        bic(VTMP1.Q(), VTMP2.Q(), VTMP1.Q());
-        movi(ARMEmitter::SubRegSize::i64Bit, VTMP2.Q(), 0);
-        ins(S, VTMP2, 0, VTMP1, 0);
-        shl(S, VTMP2.Q(), VTMP2.Q(), 24);
-      } else {
-        bic(VTMP1.Q(), VTMP2.Q(), VTMP1.Q());
-        shl(S, VTMP2.Q(), VTMP1.Q(), 24);
+    if (FexcQuietFast) {
+      FexcQuietFast = false;
+      AlignBegin = FexcQuietBegin;
+      ARMEmitter::ForwardLabel Done;
+      (void)b(&Done);
+      (void)Bind(&FexcQuietSlow);
+      mrs(TMP4, ARMEmitter::SystemRegister::FPSR);
+      FexcQuietPreOp(*this, Scalar, Recp, Dst, Src);
+      if (Dst == Src && Recp && Scalar) FexcFlushWords(Src, Src, 4, true, true, false);
+      const uint32_t SlowBegin = uint32_t(GetCursorAddress<uint8_t*>() - CodeData.BlockBegin);
+      switch (IROp->Op) {
+      case IR::IROps::OP_VFRECP: Op_VFRecp(IROp, Node); break;
+      case IR::IROps::OP_VFRSQRT: Op_VFRSqrt(IROp, Node); break;
+      case IR::IROps::OP_VFRECPSCALARINSERT: Op_VFRecpScalarInsert(IROp, Node); break;
+      case IR::IROps::OP_VFRSQRTSCALARINSERT: Op_VFRSqrtScalarInsert(IROp, Node); break;
+      default: std::abort();
       }
-      mov(A.Q(), Src.Q());
-      sri(S, A.Q(), B.Q(), 1);
-      sshr(S, B.Q(), B.Q(), 31);
-      bit(Dst.Q(), A.Q(), B.Q());
-    }
-    if (FexcX87TrapFlags()) {
-      msr(ARMEmitter::SystemRegister::FPCR, TMP4);
-    } else {
+      FexcQuietPostOp(*this, Scalar, Recp, Dst, Src, SlowBegin, CodeData.BlockBegin);
       msr(ARMEmitter::SystemRegister::FPSR, TMP4);
+      (void)Bind(&Done);
+    } else {
+      FexcQuietPostOp(*this, Scalar, Recp, Dst, Src, Begin, CodeData.BlockBegin);
+      if (FexcX87TrapFlags()) {
+        msr(ARMEmitter::SystemRegister::FPCR, TMP4);
+      } else {
+        msr(ARMEmitter::SystemRegister::FPSR, TMP4);
+      }
     }
   }
   if (fexc_slice1) FexcTinyCheck(IROp, Node);
@@ -1651,7 +1719,7 @@ void Arm64JITCore::FexcAfterOp(const IR::IROp_Header* IROp, IR::Ref Node, uint32
     std::map<uint32_t, uint32_t> At;
     uint32_t m = FexcAlignedMask;
     bool Dead = false;
-    for (uint32_t off = Begin; off < End; off += 4) {
+    for (uint32_t off = AlignBegin; off < End; off += 4) {
       if (const auto it = At.find(off); it != At.end()) m = Dead ? it->second : m & it->second;
       else if (Dead) m = 0;
       Dead = false;
@@ -1660,12 +1728,12 @@ void Arm64JITCore::FexcAfterOp(const IR::IROp_Header* IROp, IR::Ref Node, uint32
       const int64_t T = FexcBranchTarget(w, off);
       if (T >= 0 && (w & 0xfc000000u) != 0x94000000u) {
         if (T > off && T <= End) { auto [it, fresh] = At.try_emplace(uint32_t(T), m); if (!fresh) it->second &= m; }
-        for (int64_t o = T; o >= Begin && o < off; o += 4) {
+        for (int64_t o = T; o >= AlignBegin && o < off; o += 4) {
           uint32_t x;
           std::memcpy(&x, CodeData.BlockBegin + o, 4);
           m &= ~((1u << (x & 31)) | (1u << ((x >> 5) & 31)) | (1u << ((x >> 10) & 31)) | (1u << ((x >> 16) & 31)));
         }
-        if (T < Begin) m = 0;
+        if (T < AlignBegin) m = 0;
         Dead = (w & 0xfc000000u) == 0x14000000u;
         continue;
       }
@@ -2068,45 +2136,61 @@ void Arm64JITCore::FexcBeforeOp(const IR::IROp_Header* IROp, IR::Ref Node) {
     }
   }
   if (FexcQuietOp(IROp)) {
+    const bool Scalar = FexcApproxScalar(IROp), Recp = FexcApproxRecp(IROp);
+    const auto Dst = GetVReg(Node), Src = GetVReg(IROp->Args[Scalar ? 1 : 0]);
     if (FexcX87TrapFlags()) {
+      FexcQuietFast = false;
       ldr(TMP4.W(), STATE, FEXC_CUR_FPCR);
       and_(ARMEmitter::Size::i64Bit, TMP1, TMP4, ~(uint64_t(0x1f) << 8));
       msr(ARMEmitter::SystemRegister::FPCR, TMP1);
+      FexcQuietPreOp(*this, Scalar, Recp, Dst, Src);
+      if (Dst == Src && Recp && Scalar) FexcFlushWords(Src, Src, 4, true, true, false);
+    } else if (fexc_sse_pe_set) {
+      // With MXCSR.PM == 1 && MXCSR.PE == 1 already committed, screen active lanes for the safe finite normal range
+      // where 1/x (1 <= exp <= 252 -> result in (2^-126, 2^126]) or 1/sqrt(x) (sign == 0 && 1 <= exp <= 254 ->
+      // result in [2^-64, 2^63]) can raise at most IXC and needs no denormal/tiny fixup. Safe lanes fall straight
+      // into FEX's op with zero mrs/msr FPSR; cold lanes branch to the exact slow path emitted in FexcAfterOp.
+      FexcQuietFast = true;
+      FexcQuietSlow = {};
+      FexcQuietBegin = uint32_t(GetCursorAddress<uint8_t*>() - CodeData.BlockBegin);
+      constexpr auto S = ARMEmitter::SubRegSize::i32Bit;
+      if (Scalar) {
+        fmov(ARMEmitter::Size::i32Bit, TMP1, Src.S());
+        if (Recp) {
+          ubfx(ARMEmitter::Size::i32Bit, TMP1, TMP1, 23, 8);
+          sub(ARMEmitter::Size::i32Bit, TMP1, TMP1, 1);
+          sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 252);
+        } else {
+          lsr(ARMEmitter::Size::i32Bit, TMP1, TMP1, 23);
+          sub(ARMEmitter::Size::i32Bit, TMP1, TMP1, 1);
+          sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 254);
+        }
+        (void)tbz(TMP1, 63, &FexcQuietSlow);
+      } else {
+        if (Recp) {
+          shl(S, VTMP1.Q(), Src.Q(), 1);
+          movi(S, VTMP2.Q(), 1, 24);
+          sub(S, VTMP1.Q(), VTMP1.Q(), VTMP2.Q());
+          umaxv(S, VTMP1.Q(), VTMP1.Q());
+          fmov(ARMEmitter::Size::i32Bit, TMP1, VTMP1.S());
+          lsr(ARMEmitter::Size::i32Bit, TMP1, TMP1, 24);
+          sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 252);
+        } else {
+          movi(S, VTMP2.Q(), 0x80, 16);
+          sub(S, VTMP1.Q(), Src.Q(), VTMP2.Q());
+          umaxv(S, VTMP1.Q(), VTMP1.Q());
+          fmov(ARMEmitter::Size::i32Bit, TMP1, VTMP1.S());
+          lsr(ARMEmitter::Size::i32Bit, TMP1, TMP1, 24);
+          sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 0x7f);
+        }
+        (void)tbz(TMP1, 63, &FexcQuietSlow);
+      }
     } else {
+      FexcQuietFast = false;
       mrs(TMP4, ARMEmitter::SystemRegister::FPSR);
+      FexcQuietPreOp(*this, Scalar, Recp, Dst, Src);
+      if (Dst == Src && Recp && Scalar) FexcFlushWords(Src, Src, 4, true, true, false);
     }
-    const bool Scalar = FexcApproxScalar(IROp), Recp = FexcApproxRecp(IROp);   // the SDM's fixed results (above FexcApproxScalar)
-    const auto Src = GetVReg(IROp->Args[Scalar ? 1 : 0]);
-    constexpr auto S = ARMEmitter::SubRegSize::i32Bit;
-    const bool Dies = GetVReg(Node) == Src;
-    if (Dies && !(Recp && Scalar)) {   // the dying source's flush (first: the op waits for it; H does not change)
-      movi(S, VTMP1.Q(), 0xff, 24);
-      ushr(S, VTMP1.Q(), VTMP1.Q(), 1);
-      cmtst(S, VTMP1.Q(), Src.Q(), VTMP1.Q());
-      dc32(0x4f04'7400 | VTMP1.Idx());   // orr v0.4s, #0x80, lsl #24 (the emitter has no vector ORR immediate)
-      if (Scalar) {
-        movi(ARMEmitter::SubRegSize::i64Bit, VTMP2.Q(), ~0ULL);
-        ins(S, VTMP2, 0, VTMP1, 0);
-        and_(Src.Q(), Src.Q(), VTMP2.Q());
-      } else {
-        and_(Src.Q(), Src.Q(), VTMP1.Q());
-      }
-    }
-    if (Recp) {   // H, into VTMP2
-      shl(S, VTMP2.Q(), Src.Q(), 1);
-      movi(S, VTMP1.Q(), 3, 24);
-      add(S, VTMP2.Q(), VTMP2.Q(), VTMP1.Q());
-      ushr(S, VTMP2.Q(), VTMP2.Q(), 25);
-      cmeq(S, VTMP2.Q(), VTMP2.Q());
-      if (Scalar) {
-        movi(ARMEmitter::SubRegSize::i64Bit, VTMP1.Q(), 0);
-        ins(S, VTMP1, 0, VTMP2, 0);
-        ushr(S, VTMP2.Q(), VTMP1.Q(), 1);
-      } else {
-        ushr(S, VTMP2.Q(), VTMP2.Q(), 1);
-      }
-    }
-    if (Dies && Recp && Scalar) FexcFlushWords(Src, Src, 4, true, true, false);   // VTMP1 only: VTMP2 holds H
   }
   if (FexcX87Op(IROp)) FexcX87Begin();
   if (FexcX87NanOp(IROp)) {   // the sources the op overwrites, for the NaN fix-up (FexcAfterOp)

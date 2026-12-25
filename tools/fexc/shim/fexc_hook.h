@@ -288,10 +288,14 @@ struct FexcArg {
 };
 enum : int { FEXC_ARG_SSE_GATED, FEXC_ARG_AVX_GATED, FEXC_ARG_ALIGNMENT_GATED, FEXC_ARG_X87_GATED, FEXC_ARG_WAIT_GATED, FEXC_ARG_X87_FPCR,
              FEXC_ARG_SIMD_UNMASKED, FEXC_ARG_X87_UNMASKED, FEXC_ARG_CPL0, FEXC_ARG_TSC, FEXC_ARG_BULK, FEXC_ARG_DAZ, FEXC_ARG_FTZ,
-             FEXC_ARG_ACCURATE, FEXC_ARG_PUSH_RUN, FEXC_ARG_X87_GUESS };
+             FEXC_ARG_ACCURATE, FEXC_ARG_PUSH_RUN, FEXC_ARG_SSE_PE_SET, FEXC_ARG_X87_GUESS };
 // `--push-run` (the host asks for it unless the vCPU's stack pointer keeps tripping the run check): a gating argument, so an answer
 // compiled with it is not reused for a request without it.
 inline FexcArg<bool, FEXC_ARG_PUSH_RUN> fexc_push_run;
+// `--pe-set`: MXCSR.PM == 1 (precision masked), MXCSR.PE == 1 (sticky precision already committed in frame::MXCSR), and
+// trap-once sticky FP flags off. Lets explicit-mode ROUND* emit 1-insn frint{n,m,p,z} without FPCR switches, lets
+// RCP*/RSQRT* bypass mrs/msr FPSR + fixups on safe normal inputs, and makes inline LDMXCSR trap if bit 5 (PE) clears.
+inline FexcArg<bool, FEXC_ARG_SSE_PE_SET> fexc_sse_pe_set;
 // Profile slice1 (perf chunk 26): the host asks for bulk REP STOS (`--bulk`: never for a single-instruction step, nor while
 // alignment checking or a data breakpoint, DR7 R/W 01 or 11, gates the block: the host's `Cpu::bit_tests_cut`, part of the
 // code context): FexcStringOp stores the part of the string inside RDI's page

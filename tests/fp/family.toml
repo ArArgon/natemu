@@ -60,3 +60,19 @@ smoke = true
 
 [suite.cases.approx-special-fast]
 launch = { engine.fp = "fast" }
+
+# End-to-end SSE_PE_SET (`--pe-set`) transitions, VROUND* explicit modes, VRCP*/VRSQRT* fast/slow paths, and LDMXCSR.
+[[suite]]
+name = "pe-set"
+kind = "judged"
+driver = "run_pe_set:PeSet"
+batch = 500
+uses = ["natemu", "fexc"]
+needs = { cores = 1 }
+
+[suite.cases.pe-set-fast]
+launch = { engine.fp = "fast" }
+smoke = true
+
+[suite.cases.pe-set-accurate]
+launch = { engine.fp = "accurate" }

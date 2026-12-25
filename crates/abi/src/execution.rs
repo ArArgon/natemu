@@ -5305,6 +5305,13 @@ pub fn trap_flags_mode(c: &Cpu) -> bool {
         && daz_key(c.mxcsr, true) == 0
         && ftz_key(c.mxcsr, true) == 0
 }
+/// Whether SSE sticky precision (`MXCSR.PE`, bit 5) is already set and masked (`MXCSR.PM`, bit 12) outside
+/// [`trap_flags_mode`]. Part of [`Cpu::code_context`] (bit 37) and fexc's `--pe-set`: explicit-mode `(V)ROUND*`
+/// emits `frint{n,m,p,z}` directly without `FPCR` switches, `(V)RCP*`/`(V)RSQRT*` bypasses `mrs/msr FPSR` on
+/// safe finite normal lanes, and inline `(V)LDMXCSR` traps if bit 5 (`PE`) is cleared.
+pub fn sse_pe_set(c: &Cpu) -> bool {
+    c.mxcsr & ((1 << 12) | (1 << 5)) == ((1 << 12) | (1 << 5)) && !trap_flags_mode(c)
+}
 /// Desired hardware FPCR inside an x87 run for trap-once sticky flag tracking: RMode from `fcw`, plus trap enables for
 /// whichever of IOC/DZC/OFC/UFC/IXC (FPSR bits 4:0) are currently clear in `x87_flags_fpsr`.
 pub const fn x87_fpcr_trap(fcw: u64, x87_flags_fpsr: u64) -> u32 {
@@ -5723,8 +5730,8 @@ pub enum InterpretedMode {
     Compat32 = 5,
 }
 
-/// [`Cpu::code_context`] uses bits 0 to 36 only ([`CODE_CONTEXT_BITS`]; its code mode field, bits 4:2, holds 0 to 3).
-pub const CODE_CONTEXT_BITS: u32 = 37;
+/// [`Cpu::code_context`] uses bits 0 to 37 only ([`CODE_CONTEXT_BITS`]; its code mode field, bits 4:2, holds 0 to 3).
+pub const CODE_CONTEXT_BITS: u32 = 38;
 /// M2 Part 2: the bit every context of a boot-time interpreter record has and no [`Cpu::code_context`] has, so a lookup in
 /// translatable state never finds one ([`interpreted_context`]).
 pub const INTERPRETED_CONTEXT: u64 = 1 << 63;
@@ -5934,7 +5941,9 @@ impl Cpu {
             | bit(self.limited_segment(SREG_FS), 34)
             | bit(self.limited_segment(SREG_GS), 35)
             // CPL-3 inline RDTSC: keyed on CR4.TSD at CPL 3 so RDTSC raises #GP(0) when TSD = 1.
-            | bit(self.cpl == 3 && self.cr4 & CR4_TSD != 0, 36);
+            | bit(self.cpl == 3 && self.cr4 & CR4_TSD != 0, 36)
+            // SSE sticky PE already set and masked outside trap_flags_mode (`--pe-set`).
+            | bit(sse_pe_set(self), 37);
         word
     }
 }
@@ -9110,11 +9119,11 @@ mod tests {
             c.mxcsr = mxcsr;
             let keyed = c.code_context();
             assert_eq!((daz_key(mxcsr, true), ftz_key(mxcsr, true)), (daz, ftz));
-            assert_eq!(keyed >> 30, daz | ftz << 1, "{mxcsr:#x}");
+            assert_eq!((keyed >> 30) & 3, daz | ftz << 1, "{mxcsr:#x}");
             assert_eq!(fpcr(mxcsr, true) >> 24 & 1, daz & ftz, "{mxcsr:#x}");
             c.no_afp = 0;
             assert_eq!((daz_key(mxcsr, false), ftz_key(mxcsr, false)), (0, 0));
-            assert_eq!(c.code_context() >> 30, 0, "{mxcsr:#x}: with AFP no key bit");
+            assert_eq!((c.code_context() >> 30) & 3, 0, "{mxcsr:#x}: with AFP no key bit");
             assert_eq!(fpcr(mxcsr, false) >> 24 & 1, ftz, "{mxcsr:#x}: AFP keeps FZ = FTZ");
         }
         // The same MXCSR with another mode is another context, so a mode change re-keys (LDMXCSR is a resident transaction).
@@ -9829,6 +9838,39 @@ mod tests {
         c.mxcsr = MXCSR_RESET;
         c.seg[SREG_CS].attributes = 0xa0fb; // 64-bit
         assert!(!trap_flags_mode(&c));
+    }
+
+    #[test]
+    fn sse_pe_set_tracks_pm_pe_and_trap_flags_mode() {
+        let mut c: Cpu = unsafe { core::mem::zeroed() };
+        c.cr0 = CR0_PE | CR0_PG;
+        c.efer = EFER_LME | EFER_LMA;
+        c.cr4 = CR4_PAE;
+        c.seg[SREG_CS].attributes = 0xa0fb; // 64-bit
+        c.fcw = FCW_INIT;
+        c.mxcsr = MXCSR_RESET;
+        assert!(!sse_pe_set(&c));
+        assert_eq!(c.code_context() >> 37, 0);
+        // Setting sticky PE (bit 5) with PM (bit 12) set enables sse_pe_set and bit 37.
+        c.mxcsr = MXCSR_RESET | (1 << 5);
+        assert!(sse_pe_set(&c));
+        assert_eq!(c.code_context() >> 37, 1);
+        // Unmasking PM (clearing bit 12) disables sse_pe_set.
+        c.mxcsr = (MXCSR_RESET | (1 << 5)) & !(1 << 12);
+        assert!(!sse_pe_set(&c));
+        assert_eq!(c.code_context() >> 37, 0);
+        // Accurate mode without AFP still allows sse_pe_set (FPCR.IXE == 0).
+        c.no_afp = 1;
+        c.accurate_fp = 1;
+        c.mxcsr = MXCSR_RESET | (1 << 5);
+        assert!(sse_pe_set(&c));
+        assert_eq!(c.code_context() >> 37, 1);
+        // 32-bit trap_flags_mode disables sse_pe_set.
+        c.accurate_fp = 0;
+        c.seg[SREG_CS].attributes = 0xc0fb; // Compat32
+        assert!(trap_flags_mode(&c));
+        assert!(!sse_pe_set(&c));
+        assert_eq!(c.code_context() >> 37, 0);
     }
 
     #[test]

@@ -3990,7 +3990,7 @@ impl Answer {
 }
 /// The number of fexc's gating arguments (`FEXC_ARG_*`, [`Compiler::gating`]): the low bits of its `args_read`. The next
 /// bit is the x87 guess's, which is not one of them: 32-bit code's answers carry it in their tagged RIP ([`tag32`]).
-pub(crate) const GATING: usize = 15;
+pub(crate) const GATING: usize = 16;
 /// M2 reuse: the kept answers' RIP of 32-bit code, tagged in its upper half, which a 32-bit address leaves free, with
 /// everything of the request that 64-bit code has not: bit 62 (32-bit code; with bit 63 clear, so no canonical address:
 /// 64-bit code also runs below 4 GiB, and never shares an entry), the null FS, GS, DS and ES (bits 32 to 35), the limited
@@ -5457,8 +5457,10 @@ pub struct Compiler {
     /// iteration, and the watchpoint, UC and code-write paths step the element that met them.
     pub(crate) bulk: bool,
     /// fexc's `--push-run` (the default; false for a vCPU past [`exec::STACK_TRAP_LIMIT`] stack-check firings: part of the
-    /// code context, bit 33, and the last gating argument).
+    /// code context, bit 33, and the gating argument before `--pe-set`).
     pub(crate) push_run: bool,
+    /// fexc's `--pe-set` ([`exec::sse_pe_set`]: MXCSR.PM == 1 && MXCSR.PE == 1 && !trap_flags_mode; code context bit 37).
+    pub(crate) sse_pe_set: bool,
     /// M2 task 4: fexc's `--x87-guess` for a request for 32-bit code ([`exec::State::x87_guess`]; 0: none).
     pub(crate) x87_guess: u64,
     /// M2: a request for 32-bit code (the code segment's mode): fexc's `--bitness 32` and admission's 32-bit rules
@@ -5728,6 +5730,7 @@ impl Compiler {
             runtime_code: false,
             bulk: false,
             push_run: true,
+            sse_pe_set: false,
             x87_guess: 0,
             bits32: false,
             null_segments: [false; 4],
@@ -5776,6 +5779,7 @@ impl Compiler {
     }
     fn set_x87(&mut self, cpu: &exec::Cpu) {
         self.x87_fast = X87Gating::compute(cpu, self.supported);
+        self.sse_pe_set = exec::sse_pe_set(cpu);
         self.x87.clear();
     }
     fn in_process(&mut self) -> Result<Option<Arc<InProcessFexc>>> {
@@ -5811,6 +5815,7 @@ impl Compiler {
                 x.ftz.into(),
                 x.accurate.into(),
                 self.push_run.into(),
+                self.sse_pe_set.into(),
             ];
         }
         let flag = |a: &str| u64::from(self.x87.iter().any(|x| x == a));
@@ -5839,6 +5844,7 @@ impl Compiler {
             flag("--ftz"),
             flag("--accurate"),
             self.push_run.into(),
+            self.sse_pe_set.into(),
         ]
     }
     /// `rip` as the answers table holds it: 32-bit code's with the request's null segments, as [`Compiler::body_with`]
@@ -6608,6 +6614,9 @@ impl Compiler {
         };
         if self.push_run {
             arg(body, b"--push-run");
+        }
+        if self.sse_pe_set {
+            arg(body, b"--pe-set");
         }
         arg(body, b"--narrow-cmp");
         for (on, a) in [
@@ -12272,6 +12281,9 @@ mod tests {
             if c.push_run {
                 args.push("--push-run".into());
             }
+            if c.sse_pe_set {
+                args.push("--pe-set".into());
+            }
             args.push("--narrow-cmp".into());
             for (on, a) in [(c.sse_gated, "--sse-gated"), (c.avx_gated, "--avx-gated"), (c.alignment_gated, "--alignment-gated")] {
                 if on {
@@ -12413,9 +12425,15 @@ mod tests {
         assert_eq!(c.at(0x40_0000, 0).unwrap(), 0x40_0000);
         assert!(c.at(at, 0).is_err() && c.at(0xffff_8000_0000_0000, 0).is_ok());
         // An argument beyond the key: the guess is 32-bit code's (in its tag), nothing above it is anyone's.
-        assert_eq!((c.keyed_read(0x7fff), c.keyed_read(0x8000).is_err(), c.keyed_read(0x1_0000).is_err()), (Ok(0x7fff), true, true));
+        let all_gating = (1u32 << super::GATING) - 1;
+        let guess_bit = 1u32 << super::GATING;
+        let beyond = 1u32 << (super::GATING + 1);
+        assert_eq!(
+            (c.keyed_read(all_gating), c.keyed_read(guess_bit).is_err(), c.keyed_read(beyond).is_err()),
+            (Ok(all_gating), true, true)
+        );
         c.bits32 = true;
-        assert_eq!((c.keyed_read(0x8081), c.keyed_read(0x1_0000).is_err()), (Ok(0x8081), true));
+        assert_eq!((c.keyed_read(guess_bit | 0x81), c.keyed_read(beyond).is_err()), (Ok(guess_bit | 0x81), true));
         c.check_reuse = false;
         c.cpl3 = true; // (32-bit code is user code: admission refuses an FS or GS operand of any other request)
         // M2 task 3a: system cuts are decoded in 32-bit mode (40 is INC EAX before the INT, not a REX prefix), and an
@@ -14532,8 +14550,9 @@ mod tests {
             let args = x87_args(&off, u64::MAX & !(1 << AFP));
             assert_eq!(args.iter().any(|a| a == "--daz"), mxcsr >> 6 & 1 == 1, "{mxcsr:#x}");
             assert_eq!(args.iter().any(|a| a == "--ftz"), mxcsr >> 15 & mxcsr >> 11 & 1 == 1, "{mxcsr:#x}");
-            assert_eq!(off.code_context() >> 30, mxcsr >> 6 & 1 | (mxcsr >> 15 & mxcsr >> 11 & 1) << 1, "{mxcsr:#x}");
-            assert_eq!(cpu.code_context() >> 30, 0);
+            assert_eq!((off.code_context() >> 30) & 3, mxcsr >> 6 & 1 | (mxcsr >> 15 & mxcsr >> 11 & 1) << 1, "{mxcsr:#x}");
+            assert_eq!((cpu.code_context() >> 30) & 3, 0);
+            assert_eq!(cpu.code_context() >> 37 & 1, u64::from(exec::sse_pe_set(&cpu)), "{mxcsr:#x}");
             assert!(!x87_args(&cpu, afp).iter().any(|a| a == "--daz" || a == "--ftz"));
             // FCW: every RC (bits 11:10) with every combination of the six masks (5:0); precision control and the rest fixed.
             for rc in 0..4u64 {
@@ -14546,7 +14565,7 @@ mod tests {
                         "x87_fpcr {fcw:#x} {mxcsr:#x}"
                     );
                     assert_eq!(
-                        cpu.code_context(),
+                        cpu.code_context() & !(1 << 37),
                         before_no_afp::code_context(&cpu),
                         "code_context {fcw:#x} {mxcsr:#x}"
                     );
@@ -14642,9 +14661,9 @@ mod tests {
                     let (cf, ca) = (compiler(f), compiler(a));
                     assert_ne!(cf.body_with(&[0x90], "0x1000".into(), None), ca.body_with(&[0x90], "0x1000".into(), None));
                     assert_ne!(cf.gating(), ca.gating());
-                    // The accurate-mode flag is the gating argument before the last (`--push-run`).
-                    assert_eq!(ca.gating()[GATING - 2], 1);
-                    assert_eq!(cf.gating()[GATING - 2], 0);
+                    // The accurate-mode flag is at index 13 (before `--push-run` and `--pe-set`).
+                    assert_eq!(ca.gating()[GATING - 3], 1);
+                    assert_eq!(cf.gating()[GATING - 3], 0);
                 }
                 // The pool's key and the publication tag hash the whole 64-bit word.
                 let key = |c: &Cpu| natemu_abi::pool::Key::new(c.code_context(), 0x1000, &[0x90], 1);
