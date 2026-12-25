@@ -178,7 +178,7 @@ params = { case = "live-map" }
 launch = { machine = { vcpus = 8 } }
 needs = { cores = 8, perf = true, mixed = true }
 
-# The other ways a mapping ends: the window moves or stops decoding, the device is reset (1024 mappings, a full table), a vCPU does not
+# The other ways a mapping ends: the window moves or stops decoding, the device is reset (4096 mappings, a full table), a vCPU does not
 # park in time (nothing changes, and a second try works), and the run ends while an unmap waits.
 [suite.cases."live-move-1cpu"]
 params = { case = "live-move" }

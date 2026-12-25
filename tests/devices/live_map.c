@@ -39,7 +39,8 @@ enum part { HALT, READ, MOVS, SWITCH, TIMER, PARTS };
 #define WORDS (LEN / 8)
 #define NEAR (3 * PAGE)                                                  /* the neighbour's offset */
 #define SLOTS 24u                                                        /* offsets the rounds move through, 4 KiB apart */
-#define SPAN ((2 * 1024 + 2) * PAGE)
+#define MANY 4096u                                                       /* the most mappings a window holds (natemu-abi MAX_LIVE) */
+#define SPAN ((2 * MANY + 2) * PAGE)
 #define ONES (~0ull)
 #define MOVS_BYTES (4u << 20)
 
@@ -316,8 +317,7 @@ static void move_step(int cpu, int round, int k) {
     }
 }
 
-/* reset: 1024 mappings of 4 KiB, 8 KiB apart. */
-#define MANY 1024u
+/* reset: MANY mappings of 4 KiB, 8 KiB apart. */
 static void reset_step(int cpu, int round, int k) {
     uint64_t seed = 0x77 + ((uint64_t)round << 40);
     switch (k) {

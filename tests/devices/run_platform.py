@@ -828,11 +828,11 @@ def judge_live_break(run: Run) -> list:
 
 # Per round of live_map's move, reset and late (its *_step functions): the pauses and the mappings they took away. (late's refused
 # unmap is no pause.)
-LIVE_ROUND = {'live-move': (1, 1), 'live-reset': (3, 1026), 'live-late': (1, 1)}
+LIVE_ROUND = {'live-move': (1, 1), 'live-reset': (3, 4096 + 2), 'live-late': (1, 1)}
 
 
 def judge_live_steps(run: Run) -> list:
-    """Every read as expected, and as many pauses as there should be: a device reset takes 1024 mappings away in one. Only a move
+    """Every read as expected, and as many pauses as there should be: a device reset takes 4096 mappings away in one. Only a move
     of the window may move the region table (decoding off, and on again); S5."""
     errors = common(run) + [f'guest: {line}' for line in re.findall(r'^LIVE-WRONG .*$', run.serial, re.M)]
     done, reports = re.findall(r'^LIVE-DONE (\S+) cpus=(\d+) rounds=(\d+) reads=(\d+) wrong=(\d+)$', run.serial, re.M), LIVE_LINE.findall(run.stderr)

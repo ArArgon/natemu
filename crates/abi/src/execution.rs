@@ -2033,7 +2033,8 @@ pub mod cache {
         }
     }
     const _: () = assert!(PORTS + core::mem::size_of::<ResidentPorts>() <= CODE_PAGES && PORTS % 64 == 0);
-    /// Mappings a live window holds at once: as many as virtio-gpu's 3D device allows blobs.
+    /// Mappings a live window holds at once: as many as virtio-gpu's 3D device allows blobs. The
+    /// devices-live/live-reset case fills it (tests/devices: `MANY` in live_map.c, `LIVE_ROUND` in run_platform.py).
     pub const MAX_LIVE: usize = 4096;
     /// One mapping of a live window: `len` bytes at `offset` of the window, at `pool` of the IPA pool.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
