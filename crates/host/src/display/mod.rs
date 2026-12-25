@@ -36,6 +36,7 @@ use std::time::Duration;
 
 pub mod bochs;
 pub mod edid;
+pub mod venus;
 pub mod vga;
 pub mod virtio_gpu;
 
@@ -242,7 +243,7 @@ impl Display {
     }
     /// A virtio-gpu display (module documentation) for PCI `slot`: `vram` the fallback framebuffer (BAR0), the EDID in
     /// BAR2 and the size reported until a client sets one `preferred`, pictures up to `max`. `firmware`: the Subsystem
-    /// Device ID a firmware boot needs. `window`: its memory window, if any (module documentation). The virtio device goes to the caller's owner threads.
+    /// Device ID a firmware boot needs. `window`: its memory window, if any (module documentation), and `venus` the 3D that uses it. The virtio device goes to the caller's owner threads.
     pub fn virtio(
         vram: Arc<DeviceMemory>,
         preferred: (u32, u32),
@@ -252,12 +253,14 @@ impl Display {
         slot: u8,
         firmware: bool,
         window: Option<Arc<Window>>,
+        venus: Option<Arc<venus::Venus>>,
     ) -> crate::Result<(Arc<Self>, Arc<crate::virtio::Virtio>)> {
         let published = Arc::new(Published::default());
         let p = published.clone();
         let model = virtio_gpu::VirtioGpu::new(
             preferred,
             max,
+            venus,
             Box::new(move |mode| {
                 let mut s = lock(&p.state);
                 s.present = mode;

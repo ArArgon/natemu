@@ -241,8 +241,14 @@ keys! {
     io.audio_wav: Kind::Path, "", "the HDA controller's output as a 48 kHz 16-bit stereo WAV (192 KB/s from the first stream start)",
         |s, t| s.io.audio_wav = path(t);
 
-    display.memory_window_mib: Kind::Unsigned, "0", "the virtio-gpu display's memory window for 3D, a power of two up to 8192 (0: none); nothing maps memory there yet",
+    display.memory_window_mib: Kind::Unsigned, "0", "the virtio-gpu display's memory window for 3D, a power of two up to 8192 (0: none)",
         |s, t| s.display.memory_window_mib = unsigned(t)?;
+    display.venus: Kind::Path, "", "3D on the virtio-gpu display (Vulkan through Mesa's Venus): the folder with virglrenderer and the Mac's Vulkan driver; needs display.memory_window_mib",
+        |s, t| s.display.venus = path(t);
+    display.venus_driver: Kind::Text, "", "the Mac's Vulkan driver in that folder: moltenvk (unset) or kosmickrisp",
+        |s, t| s.display.venus_driver = text(t);
+    display.venus_log: Kind::Bool, "false", "a line on standard error for each 3D command",
+        |s, t| s.display.venus_log = boolean(t)?;
 
     profile.name: Kind::Path, "", "sample every vCPU into NAME.samples and NAME.objects (a resident built with profile)",
         |s, t| s.profile.name = path(t);

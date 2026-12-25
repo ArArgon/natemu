@@ -31,7 +31,7 @@
 //! the present object's writer lock. `set_size` runs on the control thread and calls the port's `config_changed` with
 //! no lock of the model held. Lock order: model owner lock, then virtio state lock, then the present writer lock, then
 //! the display's published mode; nothing takes them the other way.
-use super::{Mode, edid};
+use super::{Mode, edid, venus::{self, Venus}};
 use crate::execution::io::MAX_BYTES;
 use crate::pci::configuration::PciClassCode;
 use crate::shared::{KIND_PRESENT, PAGE, Shared};
@@ -50,6 +50,10 @@ pub const DEVICE_ID: u32 = 16;
 pub const F_EDID: u64 = 1 << 1;
 pub const CONTROLQ: u16 = 0;
 pub const CURSORQ: u16 = 1;
+/// `VIRTIO_GPU_F_VIRGL`, `_RESOURCE_BLOB` and `_CONTEXT_INIT`, offered with 3D ([`super::venus`]).
+const F_3D: u64 = 1 << 0 | 1 << 3 | 1 << 4;
+/// `VIRTIO_GPU_FLAG_INFO_RING_IDX`: the header names the ring its fence is on.
+pub(super) const FLAG_RING: u32 = 2;
 /// `VIRTIO_GPU_EVENT_DISPLAY` (§5.7.4).
 pub const EVENT_DISPLAY: u32 = 1;
 
@@ -462,6 +466,8 @@ pub struct VirtioGpu {
     incarnation: AtomicU64,
     owner: Mutex<Owner>,
     present: Arc<Present>,
+    /// 3D commands' half (`debug.display.venus`).
+    venus: Option<Arc<Venus>>,
     /// Told the shown virtio mode, or `None` when the picture returns to the fallback.
     shown: Box<dyn Fn(Option<Mode>) + Send + Sync>,
     pub stats: Stats,
@@ -470,10 +476,10 @@ pub struct VirtioGpu {
     frozen: Mutex<Option<Instant>>,
 }
 
-fn u32_at(b: &[u8], at: usize) -> u32 {
+pub(super) fn u32_at(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
 }
-fn u64_at(b: &[u8], at: usize) -> u64 {
+pub(super) fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
 }
 fn rect_at(b: &[u8], at: usize) -> Rect {
@@ -485,6 +491,7 @@ impl VirtioGpu {
     pub fn new(
         size: (u32, u32),
         max: (u32, u32),
+        venus: Option<Arc<Venus>>,
         shown: Box<dyn Fn(Option<Mode>) + Send + Sync>,
     ) -> crate::Result<Arc<VirtioGpu>> {
         let queue = |max| QueueSpec { max, direction: Direction::DeviceReads, stream: false };
@@ -497,11 +504,16 @@ impl VirtioGpu {
             incarnation: AtomicU64::new(0),
             owner: Mutex::new(Owner::default()),
             present: Arc::new(Present::new(max)?),
+            venus,
             shown,
             stats: Stats::default(),
             #[cfg(test)]
             frozen: Mutex::new(None),
         }))
+    }
+    /// The 3D half, whose thread the run starts ([`Venus::run`]).
+    pub fn venus(&self) -> Option<&Arc<Venus>> {
+        self.venus.as_ref()
     }
     pub fn present(&self) -> &Arc<Present> {
         &self.present
@@ -726,6 +738,41 @@ impl VirtioGpu {
         }
     }
 
+    /// One control command with 3D offered: a 3D one, or a blob's unref, goes to the 3D thread, which answers it; the rest is
+    /// [`VirtioGpu::control`]'s, answered at once unless its fence must wait for 3D commands before it.
+    fn control_3d(&self, v: &Arc<Venus>, o: &mut Owner, b: &[u8], overflow: bool, guest: &mut dyn GuestReader) -> Reply {
+        if b.len() < HDR || overflow {
+            return Reply::Done(Some(self.control(o, b, overflow, guest)));
+        }
+        let (kind, id) = (u32_at(b, 0), b.get(HDR..HDR + 4).map_or(0, |w| u32_at(w, 0)));
+        let command = match venus::parse(b, v.window()) {
+            // Linux attaches each buffer of a file to the file's context: a 2D one means nothing there.
+            Some(Ok(venus::Command::Attach { .. } | venus::Command::Detach { .. })) if o.resources.contains_key(&id) => {
+                venus::Command::Done(reply(b, cmd::OK_NODATA))
+            }
+            Some(Ok(venus::Command::CreateBlob { .. })) if o.resources.contains_key(&id) => {
+                venus::Command::Done(reply(b, cmd::ERR_INVALID_RESOURCE_ID))
+            }
+            Some(Ok(command)) => command,
+            Some(Err(refusal)) => venus::Command::Done(v.refused(b, &refusal)),
+            None if kind == cmd::RESOURCE_UNREF && v.is_blob(id) => venus::Command::Unref { resource: id },
+            None if kind == cmd::RESOURCE_CREATE_2D && v.is_blob(id) => venus::Command::Done(reply(b, cmd::ERR_INVALID_RESOURCE_ID)),
+            None => venus::Command::Done(self.control(o, b, false, guest)),
+        };
+        match command {
+            venus::Command::Done(r) if u32_at(b, 4) & cmd::FLAG_FENCE == 0 || !v.after_queued() => return Reply::Done(Some(r)),
+            command => {
+                let (port, ticket) = (lock(&self.port).clone(), guest.ticket());
+                v.submit(b, command, Box::new(move |r| {
+                    if let Some(port) = port {
+                        port.complete(ticket, Some(r));
+                    }
+                }));
+            }
+        }
+        Reply::Later
+    }
+
     /// One cursor command (no reply body).
     fn cursor(&self, o: &mut Owner, b: &[u8], guest: &mut dyn GuestReader) -> u32 {
         if b.len() < HDR + 16 {
@@ -791,7 +838,7 @@ impl VirtioGpu {
 }
 
 /// A reply header of `kind` for request `b` (its fence flag, fence id, context and ring echoed).
-fn reply(b: &[u8], kind: u32) -> Vec<u8> {
+pub(super) fn reply(b: &[u8], kind: u32) -> Vec<u8> {
     let mut r = vec![0u8; HDR];
     r[..4].copy_from_slice(&kind.to_le_bytes());
     if b.len() >= HDR {
@@ -817,16 +864,17 @@ impl Model for VirtioGpu {
         DEVICE_ID
     }
     fn features(&self) -> u64 {
-        F_EDID
+        F_EDID | if self.venus.is_some() { F_3D } else { 0 }
     }
     fn accepts(&self, _: u64) -> bool {
         true
     }
-    /// `events_read`, `events_clear` (reads 0), `num_scanouts` 1, `num_capsets` 0.
+    /// `events_read`, `events_clear` (reads 0), `num_scanouts` 1, `num_capsets` 0 (1 with 3D).
     fn config(&self) -> Vec<u8> {
         let mut c = vec![0u8; 16];
         c[..4].copy_from_slice(&self.events.load(SeqCst).to_le_bytes());
         c[8..12].copy_from_slice(&1u32.to_le_bytes());
+        c[12] = self.venus.is_some().into();
         c
     }
     /// `events_clear` (offset 4): each 1 bit written clears that bit of `events_read`; other fields are read-only.
@@ -870,6 +918,9 @@ impl Model for VirtioGpu {
             let kind = self.cursor(&mut o, &bytes, guest);
             return Reply::Done((writable >= HDR).then(|| reply(&bytes, kind)));
         }
+        if let Some(v) = &self.venus {
+            return self.control_3d(v, &mut o, &bytes, overflow, guest);
+        }
         Reply::Done(Some(self.control(&mut o, &bytes, overflow, guest)))
     }
     fn started(&self, port: ModelPort) {
@@ -880,6 +931,9 @@ impl Model for VirtioGpu {
         self.incarnation.fetch_add(1, SeqCst);
         self.events.store(0, SeqCst);
         *lock(&self.port) = None;
+        if let Some(v) = &self.venus {
+            v.reset();
+        }
         if self.present.publish_disabled() {
             (self.shown)(None);
         }
@@ -951,7 +1005,7 @@ mod tests {
     fn rig(max: (u32, u32)) -> Rig {
         let shown = Arc::new(Mutex::new(Vec::new()));
         let s = shown.clone();
-        let gpu = VirtioGpu::new((1024, 768), max, Box::new(move |m| s.lock().unwrap().push(m))).unwrap();
+        let gpu = VirtioGpu::new((1024, 768), max, None, Box::new(move |m| s.lock().unwrap().push(m))).unwrap();
         Rig { gpu, ram: Ram::new(4 << 20), shown, fence: 0 }
     }
     fn hdr(kind: u32, fence: Option<u64>) -> Vec<u8> {

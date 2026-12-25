@@ -829,6 +829,9 @@ impl Boot {
         }
         self.net_options.validate()?;
         crate::display::check_window(self.debug.display.memory_window_mib, self.display.as_ref())?;
+        if self.debug.display.venus.is_some() && self.debug.display.memory_window_mib == 0 {
+            return Err("debug.display.venus: needs debug.display.memory_window_mib".into());
+        }
         if let Some(spec) = &self.display {
             spec.check()?;
             // Mapped device memory is at most `MAX_MAPPED_BYTES` together (VM creation refuses more): 256 MiB of video
@@ -1152,6 +1155,21 @@ impl Boot {
                         crate::display::Display::new(vram, (spec.width, spec.height), bus_use != BusUse::Firmware)
                     }
                     crate::display::Device::VirtioGpu => {
+                        let debug = &self.debug.display;
+                        let window = Some(debug.memory_window_mib << 20)
+                            .filter(|&len| len != 0)
+                            .map(|len| Arc::new(crate::pci::live::Window::new(backing.live_table(), len)));
+                        let venus = match (&debug.venus, &window) {
+                            (Some(folder), Some(w)) => {
+                                Some(crate::display::venus::Venus::new(
+                                    folder,
+                                    debug.venus_driver.as_deref().unwrap_or("moltenvk"),
+                                    w.len(),
+                                    debug.venus_log,
+                                )?)
+                            }
+                            _ => None,
+                        };
                         let (d, v) = crate::display::Display::virtio(
                             vram,
                             (spec.width, spec.height),
@@ -1160,9 +1178,8 @@ impl Boot {
                             p.intx as usize,
                             p.slot,
                             bus_use == BusUse::Firmware,
-                            Some(self.debug.display.memory_window_mib << 20)
-                                .filter(|&len| len != 0)
-                                .map(|len| Arc::new(crate::pci::live::Window::new(backing.live_table(), len))),
+                            window,
+                            venus,
                         )?;
                         virtio.push(v);
                         if let Some(vga) = d.vga() {
@@ -1804,6 +1821,22 @@ impl Prepared {
                     result
                 })
             });
+            // 3D: the thread that calls the renderer and fills the display's memory window.
+            let venus = self.display.as_ref().and_then(|d| d.gpu()).and_then(|g| g.venus());
+            let venus_thread = venus.zip(self.live_window.as_ref()).map(|(v, window)| {
+                let (machine, stops) = (&machine, &stops);
+                scope.spawn(move || {
+                    let vm = crate::pci::live::Vm { backing, machine, stops };
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        v.run(vm, window, &self.irqs, &self.cancel)
+                    }))
+                    .unwrap_or_else(|_| Err("3D thread panicked".into()));
+                    if result.is_err() {
+                        owners::cancel_owners(&self.cancel);
+                    }
+                    result
+                })
+            });
             // The network backend ends once the device stops or drains.
             let net = self.net.lock().unwrap().take().map(|backend| {
                 scope.spawn(|| {
@@ -1863,8 +1896,11 @@ impl Prepared {
             if let Some(w) = &self.live_window {
                 w.stop();
             }
+            if let Some(v) = venus {
+                v.stop();
+            }
             let mut io_result = Ok(());
-            for thread in io.into_iter().chain(ahci_thread).chain(hda_thread).chain(live_thread).chain(net) {
+            for thread in io.into_iter().chain(ahci_thread).chain(hda_thread).chain(live_thread).chain(venus_thread).chain(net) {
                 let result = thread
                     .join()
                     .unwrap_or_else(|_| Err("device owner panicked".into()));

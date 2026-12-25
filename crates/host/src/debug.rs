@@ -234,6 +234,12 @@ pub struct Io {
 pub struct Display {
     /// The virtio-gpu display's host-visible memory window in MiB (`display::check_window`); 0: none.
     pub memory_window_mib: u64,
+    /// 3D ([`crate::display::venus`]): the folder of its renderer; needs the window. `None`: 2D only.
+    pub venus: Option<PathBuf>,
+    /// The Mac's Vulkan driver there (`None`: MoltenVK).
+    pub venus_driver: Option<String>,
+    /// A line on standard error for each 3D command.
+    pub venus_log: bool,
 }
 
 /// The EL0 sampler.
