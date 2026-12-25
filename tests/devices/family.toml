@@ -188,6 +188,12 @@ launch = { machine = { vcpus = 1 } }
 params = { case = "live-move" }
 launch = { machine = { vcpus = 4 } }
 
+# Locked instructions on misaligned counters that every vCPU adds to, some whole and some one aligned half, and on an aligned one that a
+# Mac thread adds to as well. (Without install_mapped's split_wait the halves' sums come out short.)
+[suite.cases."live-lock-4cpu"]
+params = { case = "live-lock" }
+launch = { machine = { vcpus = 4 } }
+
 [suite.cases."live-reset-4cpu"]
 params = { case = "live-reset" }
 launch = { machine = { vcpus = 4 } }

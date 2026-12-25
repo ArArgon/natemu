@@ -197,7 +197,7 @@ reads and writes directly; the primitive the Bochs display stands on.
   resident's per-page arrays span): its address costs no IPA bits and indexes no per-page array (`cache.rs` `post`
   refuses a page past the span all the same).
 - **Classification.** A guest access to such a page is classified in the resident as device memory, not RAM and not
-  MMIO; RAM-only completion paths (atomics' emulation, DMA) must not take it. String instructions (`MOVS`, `STOS`,
+  MMIO; RAM-only completion paths (DMA) must not take it. String instructions (`MOVS`, `STOS`,
   `LODS`, `CMPS`, `SCAS`) execute element by element through unified `execution/strings.rs`, handling RAM, mapped device
   memory, ROM, unassigned reads/writes, and claimed device MMIO (`fexc_mmio.inc` `StringCompletion` records on translated
   sites, including bulk `FexcRepMovs`/`FexcRepStos`, and the compat-32 `FS`/`GS` system transaction). Non-MOV scalar,
@@ -210,6 +210,14 @@ reads and writes directly; the primitive the Bochs display stands on.
   unassigned/ROM pages, or to currently undecoded PCI memory-window pages (e.g., a framebuffer BAR temporarily disabled
   during guest PCI re-enumeration, classified live via `Direct::page_claim`), are dropped (`mmio::drop_unassigned_store`,
   still honoring `--strict-unassigned` outside the PCI window and mapped-region remap retries).
+- **Locked instructions.** Inside 16 bytes they are one Arm atomic, so atomic against the Mac's threads too (`live-lock-4cpu`). An
+  operand that crosses 16 bytes, a page, RAM and a region, or two regions takes the VM's split lock, as in RAM (`split_atomic`):
+  every other vCPU drops its shadows, and waits before it reaches either page again (`install_mapped`, and each completion's
+  `split_wait`). The owner looks the region up after its wait, as a remap may have moved it; an unmap waits for the owner, which
+  does not park meanwhile. Two limits. It is atomic for all vCPUs, but not against a Mac thread or the GPU touching the same
+  misaligned bytes. And the lock goes by guest-physical page, so it does not hold off a vCPU that reaches the same Mac memory at
+  another window offset. In translated code, an operand partly on a page that is neither RAM nor mapped (a hole, a device) still
+  stops the VM.
 - **Users:** the Bochs display's framebuffer BAR (`crates/host/src/display/`) and natemu's own test function
   (`pci/mapped_testdev.rs`, `[debug] mapped_testdev`).
 
@@ -256,11 +264,12 @@ two controls leave the drops out and must stop the VM.
 
 - **Live memory, before 3D is on for users.** On any device memory, some ordinary instructions still stop the VM: AVX2 gathers and
   masked moves on first touch, `VCVTPS2PH` stores, rotates through carry, `XSAVE` and `FXSAVE` images, `LDMXCSR`/`STMXCSR`, `INS`, and
-  locked operations that cross 16 bytes, and a store or string element that crosses a page from one live mapping into another (two
+  a store or string element that crosses a page from one live mapping into another (two
   allocations next to each other in a program's addresses are enough). So do unusual accesses to a hole; Linux programs should not
   reach one, but Windows may write late during a device reset.
-- **The interpreter's second look at live memory is untested** (`interpret.rs` `pointer`). Only boot code runs there, and only a far
-  return with one stack slot on a slow device register and the other in the window needs it.
+- **The second look at mapped memory after a wait is untested**: the split lock's (`split_atomic`) and the interpreter's
+  (`interpret.rs` `pointer`). It matters only when a region moves or goes while a locked instruction waits for its turn, or, in
+  boot code, during a far return with one stack slot on a slow device register and the other in the window.
 
 - **#PF and fractured large-page shadows** (unverified, unfixed). On a #PF the SDM (4.10.2.3) allows dropping all
   translations of a large page's region; natemu drops the faulting page and the region's large-page shadow but may keep a

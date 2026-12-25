@@ -487,6 +487,11 @@ case_live_move() {
   /@LIVE_MAP@ move "$bar0" "$bar3" "$dev/config" || fail "live_map exit $?"
   pass
 }
+case_live_lock() {
+  live_function
+  /@LIVE_MAP@ lock "$bar0" "$bar3" || fail "live_map exit $?"
+  pass
+}
 case_live_reset() {
   live_function
   /@LIVE_MAP@ reset "$bar0" "$bar3" "$bar2" || fail "live_map exit $?"
@@ -575,6 +580,7 @@ case "$name" in
   mapped-bar) case_mapped_bar;;
   live-map) case_live_map;;
   live-move) case_live_move;;
+  live-lock) case_live_lock;;
   live-reset) case_live_reset;;
   live-late) case_live_late;;
   live-stop) case_live_stop;;
@@ -828,7 +834,7 @@ def judge_live_break(run: Run) -> list:
 
 # Per round of live_map's move, reset and late (its *_step functions): the pauses and the mappings they took away. (late's refused
 # unmap is no pause.)
-LIVE_ROUND = {'live-move': (1, 1), 'live-reset': (3, 4096 + 2), 'live-late': (1, 1)}
+LIVE_ROUND = {'live-lock': (2, 2), 'live-move': (1, 1), 'live-reset': (3, 4096 + 2), 'live-late': (1, 1)}
 
 
 def judge_live_steps(run: Run) -> list:
@@ -891,7 +897,7 @@ def self_check_live():
              {'wrong read': (' wrong=0', ' wrong=1'), 'wrong on the Mac': ('mac_wrong=0', 'mac_wrong=1'), 'no reads': ('reads=9', 'reads=0'),
               'a part not played': ('1,1,1,1,1', '1,1,0,1,1'), 'fewer CPUs': ('LIVE-CHECK cpus=4', 'LIVE-CHECK cpus=3'), 'no check': ('LIVE-CHECK', 'LIVE-NOT'),
               'a LIVE-WRONG line': ('LIVE-CHECK', 'LIVE-WRONG x\nLIVE-CHECK'), 'stopped': {'returncode': 1}})
-    for case, moved, dropped, seq in ('live-move', 500, 400, 0), ('live-reset', 0, 1200, 2), ('live-late', 0, 400, 2):
+    for case, moved, dropped, seq in ('live-lock', 0, 800, 2), ('live-move', 500, 400, 0), ('live-reset', 0, 1200, 2), ('live-late', 0, 400, 2):
         pauses, unmaps = (100 * n for n in LIVE_ROUND[case])
         steps = report | {'pauses': pauses, 'unmaps': unmaps, 'region_seq_moved': moved, 'asked_to_drop': dropped - (case == 'live-reset')}
         controls(run(case, 4, [f'LIVE-DONE {case[5:]} cpus=4 rounds=100 reads=9 wrong=0'], [steps]),
@@ -1172,6 +1178,7 @@ CASES = {
     'live-map': Case((), judge_live_map),
     'live-rate': Case((), judge_live_rate),
     'live-move': Case((), judge_live_steps),
+    'live-lock': Case((), judge_live_steps),
     'live-reset': Case((), judge_live_steps),
     'live-late': Case((), judge_live_steps),
     'live-stop': Case((), judge_live_stop),

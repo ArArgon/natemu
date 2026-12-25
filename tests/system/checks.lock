@@ -15071,8 +15071,6 @@
 [mapped/mapped-interpreter]
   mapped-interpreter/data/block-None
   mapped-interpreter/data/block-1
-  mapped-interpreter/split-lock/block-None
-  mapped-interpreter/split-lock/block-1
   mapped-interpreter/descriptor-table/block-None
   mapped-interpreter/descriptor-table/block-1
 
@@ -15091,8 +15089,6 @@
   mapped-refusals/fetch/block-1
   mapped-refusals/page-table/block-None
   mapped-refusals/page-table/block-1
-  mapped-refusals/split-lock/block-None
-  mapped-refusals/split-lock/block-1
   mapped-refusals/descriptor-table/block-None
   mapped-refusals/descriptor-table/block-1
   mapped-refusals/idt/block-None

@@ -108,6 +108,9 @@
 [devices-live/live-late-4cpu]
   live-late
 
+[devices-live/live-lock-4cpu]
+  live-lock
+
 [devices-live/live-map-1cpu]
   live-map
 

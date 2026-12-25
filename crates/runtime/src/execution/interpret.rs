@@ -657,10 +657,10 @@ impl Mem<'_> {
         match (0..self.count).find(|&k| self.pages[k][1] == page | MAPPED) {
             Some(k) if (gpa & 4095) + u64::from(n) <= 4096 => {
                 let mut alias = self.aliases[k];
-                // Live device memory: an earlier access of this instruction may have waited in a device request, where an
-                // unmap takes the memory away and resets this vCPU's shadows. Then the page is looked up again; gone, it is
-                // a hole: all-ones, and a store goes nowhere. (A fixed region's alias stays valid for the VM's life.)
-                if alias >= natemu_abi::execution::LIVE_VA && self.s.shadow_generation != self.generation {
+                // An access of this instruction may have waited (in a device request, or for its split lock), and served a
+                // reset there: a region moved, or live memory taken away. Then the page is looked up again; gone, it is a
+                // hole: all-ones, and a store goes nowhere.
+                if self.s.shadow_generation != self.generation {
                     let Some(r) = mmio::mapped(page) else {
                         self.hole = [u64::MAX; 2];
                         return (&raw mut self.hole).cast();
@@ -822,12 +822,12 @@ impl Memory for Mem<'_> {
                 }
                 continue;
             }
-            // Re-establish split-lock exclusion over ALL staged RAM pages (e.g., RET_FAR with RAM `l0` + unassigned
+            // Re-establish split-lock exclusion over ALL staged RAM and mapped pages (e.g., RET_FAR with RAM `l0` + unassigned
             // `l1` after classifying `l1` left `HOST_AWAY` and allowed a peer to acquire a split lock on `l0`).
             let mut ram_gpas = [0u64; 4];
             let mut ram_n = 0;
             for &[_, entry] in &self.pages[..self.count] {
-                if entry & 7 == RAM {
+                if matches!(entry & 7, RAM | MAPPED) {
                     ram_gpas[ram_n] = entry & !7;
                     ram_n += 1;
                 }
@@ -945,10 +945,6 @@ impl Memory for Mem<'_> {
                 self.write(linear, size, new);
             }
             return m;
-        }
-        // Mapped device memory: a split lock there is refused (as translated code's, a stated deviation).
-        if class == MAPPED || last_class == MAPPED {
-            mmio::stop_with(self.s, natemu_abi::execution::mmio::ATOMIC)
         }
         // Crossing 16 bytes, or partly RAM: under the VM's split lock, as translated code's (`split_lock`); a byte of the
         // image is read and its store dropped.

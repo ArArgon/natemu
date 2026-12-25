@@ -7,6 +7,7 @@
  *   live_map move BAR0 WINDOW CONFIG           moves the window to WINDOW + 16 GiB and back through the function's config file
  *   live_map reset BAR0 WINDOW BAR2            fills the table, tries what must be refused, and resets the device
  *   live_map late BAR0 WINDOW BAR2             an unmap that cannot park every CPU in time, then again
+ *   live_map lock BAR0 WINDOW                  locked instructions on counters that cross 16 bytes, a page and two mappings
  *   live_map stop BAR0 WINDOW BAR2             ends the run from a device access while an unmap waits for that CPU
  *
  * check: one thread pinned to each CPU. Each round maps a new object at a new 4 KiB-aligned offset, beside a neighbour that stays
@@ -31,7 +32,7 @@
 
 enum { REQUEST = 0, OP = 1, DONE = 8, RESULT = 9, STALLS = 10 };                     /* words of BAR0 */
 enum { RESET = 3, STALL = 4 };                                           /* words of BAR2 */
-enum { MAP = 1, EXCHANGE = 2, UNMAP = 3, BEGIN = 4, END = 5 };
+enum { MAP = 1, EXCHANGE = 2, UNMAP = 3, BEGIN = 4, END = 5, ADD = 6 };
 enum part { HALT, READ, MOVS, SWITCH, TIMER, PARTS };
 #define PAGE 4096u
 #define PAGES 5u                                                         /* a mapping: not a multiple of 16 KiB */
@@ -386,6 +387,79 @@ static _Noreturn void stop(void) {
     exit(1);
 }
 
+/* lock: every CPU adds to the same misaligned counters, which cross 16 bytes, a cache line, a page and two mappings. Each adds a
+ * value whose halves are equal, so a sum made of two CPUs' halves shows. Then the even CPUs add across 16 bytes, or a page, to one
+ * half of a counter while the odd ones add to its other half with instructions that cross nothing: an access let in during a
+ * crossing one is lost. Last, the CPUs and the Mac add to one aligned counter. */
+#define ADDS 400u
+#define MANY_ADDS 200000u
+#define ADD4 0x00010001u
+#define ADD8 0x0000000100000001ull
+static _Atomic int crossing;                                             /* CPUs still making crossing adds */
+static _Atomic uint64_t halves;                                          /* adds to one half */
+static void lock_step(int cpu, int round, int k) {
+    volatile char *at = (volatile char *)window + NEAR;
+    volatile uint32_t *in16 = (volatile uint32_t *)(at + 0x10e), *maps = (volatile uint32_t *)(at + LEN - 2);
+    volatile uint64_t *line = (volatile uint64_t *)(at + 0x23c), *page = (volatile uint64_t *)(at + PAGE - 4), *both = (volatile uint64_t *)(at + 0x300);
+    volatile uint16_t *half16 = (volatile uint16_t *)(at + 0x40e), *halfpage = (volatile uint16_t *)(at + 2 * PAGE - 2);
+    const unsigned adders = (cpus + 1) / 2;
+    (void)round;
+    switch (k) {
+    case 0:
+        if (cpu) break;
+        expect(ask(MAP, NEAR, LEN, 1, 0), 0, "map", 0);
+        expect(ask(MAP, NEAR + LEN, LEN, 2, 0), 0, "map the next", 0);
+        __asm__ volatile("lock andl $0, %0" : "+m"(*maps) :: "memory", "cc"); /* (a plain store across two mappings stops the VM) */
+        *in16 = 0; *line = 0; *page = 0; *both = 0;
+        for (int i = 0; i < 2; i++) half16[i] = halfpage[i] = 0;
+        atomic_store(&crossing, adders);
+        atomic_store(&halves, 0);
+        break;
+    case 1:
+        for (unsigned i = 0; i < ADDS; i++) {
+            uint32_t a = ADD4, b = ADD4;
+            uint64_t c = ADD8, d = ADD8;
+            __asm__ volatile("lock xaddl %0, %1" : "+r"(a), "+m"(*in16) :: "memory", "cc");
+            __asm__ volatile("lock xaddl %0, %1" : "+r"(b), "+m"(*maps) :: "memory", "cc");
+            __asm__ volatile("lock xaddq %0, %1" : "+r"(c), "+m"(*line) :: "memory", "cc");
+            __asm__ volatile("lock xaddq %0, %1" : "+r"(d), "+m"(*page) :: "memory", "cc");
+            expect(a >> 16, a & 0xffff, "half a sum across 16 bytes", i);
+            expect(b >> 16, b & 0xffff, "half a sum across two mappings", i);
+            expect(c >> 32, (uint32_t)c, "half a sum across a cache line", i);
+            expect(d >> 32, (uint32_t)d, "half a sum across a page", i);
+        }
+        break;
+    case 2:
+        if (cpu & 1) {
+            uint64_t n = 0;
+            for (; atomic_load(&crossing); n++) __asm__ volatile("lock incw %0\n\tlock incw %1" : "+m"(half16[0]), "+m"(halfpage[1]) :: "memory", "cc");
+            atomic_fetch_add(&halves, n);
+        } else {
+            for (unsigned i = 0; i < ADDS; i++)
+                __asm__ volatile("lock addl $0x10000, %0\n\tlock addl $1, %1" : "+m"(*(volatile uint32_t *)half16), "+m"(*(volatile uint32_t *)halfpage) :: "memory", "cc");
+            atomic_fetch_sub(&crossing, 1);
+        }
+        break;
+    case 3:
+        if (!cpu) ask(ADD, NEAR, 0, MANY_ADDS, 0x300 / 8);
+        else for (unsigned i = 0; i < MANY_ADDS; i++) __asm__ volatile("lock incq %0" : "+m"(*both) :: "memory", "cc");
+        break;
+    default:
+        if (cpu) break;
+        expect(*in16, ADD4 * ADDS * cpus, "the sum across 16 bytes", 0);
+        expect(*maps, ADD4 * ADDS * cpus, "the sum across two mappings", 0);
+        expect(*line, ADD8 * ADDS * cpus, "the sum across a cache line", 0);
+        expect(*page, ADD8 * ADDS * cpus, "the sum across a page", 0);
+        expect(half16[0], (uint16_t)halves, "one half's sum, across 16 bytes", halves);
+        expect(half16[1], ADDS * adders, "the crossing sum, across 16 bytes", halves);
+        expect(halfpage[1], (uint16_t)halves, "one half's sum, across a page", halves);
+        expect(halfpage[0], ADDS * adders, "the crossing sum, across a page", halves);
+        expect(*both, (uint64_t)MANY_ADDS * cpus, "the sum with the Mac's", 0);
+        expect(ask(UNMAP, NEAR, LEN, 0, 0), 0, "unmap", 0);
+        expect(ask(UNMAP, NEAR + LEN, LEN, 0, 0), 0, "unmap the next", 0);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) { fprintf(stderr, "usage: live_map check BAR0 WINDOW ROUNDS DROPS | rate BAR0 WINDOW\n"); return 2; }
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -399,6 +473,7 @@ int main(int argc, char **argv) {
     if (mail == MAP_FAILED || window == MAP_FAILED) die("mmap /dev/mem");
     pin(0);
     if (!strcmp(argv[1], "rate")) return rate();
+    if (!strcmp(argv[1], "lock")) return run_steps("lock", 3, 5, lock_step);
     if (!strcmp(argv[1], "move") && argc == 5) {
         other_at = window_at + (16ull << 30);
         other = mmap(NULL, SPAN, PROT_READ | PROT_WRITE, MAP_SHARED, fd, other_at);

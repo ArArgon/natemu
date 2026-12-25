@@ -7036,7 +7036,8 @@ pub fn shadows_reset() {
 /// each other both progress). The x86 locked access is atomic against every access of every vCPU and orders as a fence:
 /// a peer's reset completes its earlier stores (the TLB invalidation's `dsb`), and the owner's stores complete before it
 /// releases. While waiting, a vCPU serves only shadow-drop requests ([`take_shadows`]): enough for every wait to progress
-/// (peers wait on one another only for shadow resets), and safe with a block of its own live.
+/// (peers wait on one another only for shadow resets), and safe with a block of its own live. Mapped device memory's pages
+/// too, by guest-physical page: the same memory mapped at a second address is not held.
 fn split_word(k: usize) -> &'static AtomicU64 {
     unsafe { AtomicU64::from_ptr(global::<u64>(area::SPLIT).wrapping_add(k)) }
 }

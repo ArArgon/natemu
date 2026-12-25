@@ -77,7 +77,7 @@ abort entry) and resumes the old block. It failed an earlier, stricter form of t
 | Place | Effect |
 | --- | --- |
 | `readable_pages` and `install_ones` (execution/mmio.rs, execution.rs): a read of an unassigned page, across `REQUEST_PAGE` | recorded: later reads return all ones, though the address now maps to RAM, until another invalidation |
-| `install_with_old` (execution.rs), across `split_wait` | recorded: a data shadow of the old frame |
+| `install_with_old` and, for mapped device memory, `install_mapped` (execution.rs), across `split_wait` | recorded: a data shadow of the old frame |
 | `split_lock` and `split_atomic` (execution.rs), across `split_begin` | one locked read-modify-write goes to the old frame |
 | INS, MOVS from device memory and `Span::copy` (execution/ports.rs, strings.rs, segments/span.rs), across a host exit or `split_wait` | one store goes to the old frame |
 | a single-step answer (`step`, `step_here`), if the code page is unmapped, rewritten and mapped again during the request | one old instruction runs |

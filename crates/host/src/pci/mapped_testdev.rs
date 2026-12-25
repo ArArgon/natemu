@@ -74,6 +74,8 @@ pub mod mail {
     pub const BEGIN: u64 = 4;
     /// Ends it: one `natemu: live {json}` line on standard error, `NEXT` its label.
     pub const END: u64 = 5;
+    /// Adds 1 to word `NEXT` of the mapping at `OFFSET`, `SEED` times, each an atomic of the Mac's.
+    pub const ADD: u64 = 6;
     /// How many times a vCPU has entered [`super::STALL`]'s wait.
     pub const STALLS: u64 = 80;
 }
@@ -221,6 +223,10 @@ impl MappedTestDev {
                     (0..len / 8).for_each(|k| m.word(k).store(fill_word(next, k), SeqCst));
                     wrong as u64
                 }).ok_or("live test device: nothing there to exchange")?,
+                mail::ADD => window.with(offset, |m| {
+                    (0..seed).for_each(|_| { m.word(next).fetch_add(1, SeqCst); });
+                    0
+                }).ok_or("live test device: nothing there to add to")?,
                 mail::UNMAP => {
                     let drops = [Drops::Needed, Drops::None, Drops::NotHalted][seed.min(2) as usize];
                     let wait = if next == 0 { WAIT } else { Duration::from_millis(next) };

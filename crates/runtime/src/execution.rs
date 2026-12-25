@@ -9745,8 +9745,8 @@ unsafe fn split(
 /// result registers are written as the Arm instruction's and the block resumes after it: FEX's code around it computes the
 /// x86 result and flags as for an aligned operand. Faults first, before any byte moves: both pages walked for write in
 /// address order (a locked access is a write whatever it computes: #PF with CR2 the first faulting byte's page start);
-/// #AC was checked before; a device page is refused (`unsupported_mmio`, as any atomic there). A data breakpoint on the
-/// operand runs the instruction alone (step block) so its trap follows it. Cost: one shadow reset of every other vCPU
+/// #AC was checked before; a device page is refused (`unsupported_mmio`, as any atomic there), mapped device memory is not.
+/// A data breakpoint on the operand runs the instruction alone (step block) so its trap follows it. Cost: one shadow reset of every other vCPU
 /// holding shadows, and their refaults, paid only by split locks.
 #[allow(clippy::too_many_arguments)]
 unsafe fn split_lock(
@@ -9773,8 +9773,7 @@ unsafe fn split_lock(
                 write_record(record(), &s);
                 resume(&s, &raw mut (*shared()).captured, elr, spsr)
             },
-            // Mapped device memory too: a split lock there is refused (a stated deviation).
-            Some((g, Class::Ram(_))) => gpa[k] = g & !4095,
+            Some((g, Class::Ram(_) | Class::Mapped(_))) => gpa[k] = g & !4095,
             Some(_) => mmio::refuse(s, f, b, site, natemu_abi::execution::mmio::ATOMIC),
         }
     }
@@ -9805,7 +9804,7 @@ unsafe fn split_lock(
     }
     let x = |r: usize| if r == 31 { 0 } else { f.x[r] };
     gpa[0] |= address & 4095;
-    let [lo, hi] = split_atomic(&mut s, gpa, width, size, |lo, hi, mask| match kind {
+    let done = split_atomic(&mut s, gpa, width, size, |lo, hi, mask| match kind {
         0 => [x(rs) & mask, 0],
         1 => [
             match word >> 12 & 7 {
@@ -9825,6 +9824,13 @@ unsafe fn split_lock(
             }
         }
     });
+    // Mapped device memory gone while this vCPU waited for its turn: the retry classifies the page again.
+    let Some([lo, hi]) = done else {
+        unsafe {
+            write_record(record(), &s);
+            resume(&s, &raw mut (*shared()).captured, elr, spsr)
+        }
+    };
     // The Arm results: SWP and LD<op> Rt := the old value, CAS Rs := it, CASP Rs, Rs+1 := the old pair (XZR discards).
     let frame = unsafe { &raw mut (*shared()).captured };
     let set = |r: usize, v: u64| {
@@ -9843,14 +9849,16 @@ unsafe fn split_lock(
     }
 }
 
-/// Atomically update preflighted physical RAM: the first address includes its page offset.
+/// Atomically update preflighted physical RAM or mapped device memory: the first address includes its page offset. Atomic
+/// for every vCPU; the Mac's own threads and GPU are not held off device memory. `None`, nothing done: a page is in no
+/// mapped region any more.
 fn split_atomic(
     s: &mut State,
     gpa: [u64; 2],
     width: u64,
     size: u64,
     update: impl FnOnce(u64, u64, u64) -> [u64; 2],
-) -> [u64; 2] {
+) -> Option<[u64; 2]> {
     let mask = if size == 8 {
         u64::MAX
     } else {
@@ -9876,10 +9884,21 @@ fn split_atomic(
         s.vcpu as usize,
         natemu_abi::execution::cache::io_test::IN_SPLIT_LOCK,
     );
+    // Each page's memory, a region's looked up only now: serving a peer's remap while waiting may have moved it. From here to
+    // `split_end` this vCPU serves nothing, so a remap or an unmap waits for it.
+    let memory = gpa.map(|g| {
+        let page = g & !4095;
+        if mmio::ram(page) { Some(guest_ram()) } else { mmio::mapped(page).map(mmio::Region::memory) }
+    });
+    let [Some(first), Some(second)] = memory else {
+        cache::split_end();
+        return None;
+    };
+    let memory = [first, second];
     let mut old = [0u8; 24];
     let mut done = 0;
-    for &(g, n) in &parts {
-        if n != 0 && !guest_ram().copy_out(g, &mut old[done..done + n]) {
+    for (&(g, n), memory) in parts.iter().zip(&memory) {
+        if n != 0 && !memory.copy_out(g, &mut old[done..done + n]) {
             halt(s, stop::SHADOW)
         }
         done += n;
@@ -9897,12 +9916,12 @@ fn split_atomic(
         bytes[size as usize..size as usize + 8].copy_from_slice(&new[1].to_le_bytes());
     }
     let mut done = 0;
-    for &(g, n) in &parts {
+    for (&(g, n), memory) in parts.iter().zip(&memory) {
         if n != 0 {
             if cache::translated(g) {
                 FetchWrites(s).code_write(g);
             }
-            if !guest_ram().copy_in(g, &bytes[done..done + n]) {
+            if !memory.copy_in(g, &bytes[done..done + n]) {
                 halt(s, stop::SHADOW)
             }
             cache::rechecked(g);
@@ -9911,7 +9930,7 @@ fn split_atomic(
     }
     cache::split_end();
     s.splits += 1;
-    [lo, hi]
+    Some([lo, hi])
 }
 
 /// Protects all pages of a resident access from split locks. Serving a shadow-drop request clears our holding bit:
@@ -10004,12 +10023,15 @@ fn reclassify(s: &State, generation: u64, class: &[Class]) -> bool {
 /// table is read again. Writable as RAM's: W and D (the D=1 read upgrade of fault-around chunk 1 with it, unless that is
 /// off), the walk's A/D updates made; global as the walk's G with CR4.PGE. No memory-type stepping (a stated deviation:
 /// device memory has no side effects), no code mark and no writable-page bit (those index RAM's pages; no fetch or walk
-/// uses a mapped page), no split wait (split locks are refused on mapped pages: none holds one).
+/// uses a mapped page). A peer's split lock on the page is waited for, before each table read: serving its shadow drop is a
+/// reset too.
 fn install_mapped(s: &mut State, va: u64, t: &paging::Translation, access: Access) -> Option<mmio::Region> {
     let writable = t.writable
         && t.dirty
         && (access == Access::Write || cache::control().writable_on_read_off == 0);
     let global = t.global && s.cpu.cr4 & CR4_PGE != 0;
+    mmio::mapped(t.gpa)?;
+    split_wait(s, &[t.gpa]);
     let mut region = mmio::mapped(t.gpa)?;
     // The holder race's test point: held here, after the table read, while a peer publishes and shoots down.
     #[cfg(feature = "io-test-hooks")]
@@ -10022,6 +10044,7 @@ fn install_mapped(s: &mut State, va: u64, t: &paging::Translation, access: Acces
                 reset_shadows(s);
                 s.evictions += 1;
                 evicted = true;
+                split_wait(s, &[t.gpa]);
                 region = mmio::mapped(t.gpa)?;
             }
             Err(_) => halt(s, stop::SHADOW),

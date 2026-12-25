@@ -8,9 +8,9 @@ Driven by mapped.py, one family case per group below.
 
 - `mapped-load-store`: stores and loads of 1, 2, 4, 8, 16 and 32 bytes, an unaligned 16-byte store across two pages of
   the region and a 32-byte one, a store crossing from RAM into the region, unaligned `rep movsb` (from RAM) and
-  `rep stosq` across pages, two aligned LOCK ADDs: the loads' values, the region's words (the driver's report, read
-  through the object's second mapping) equal the model's, the control page's `SUM` (read by the guest) and the report's
-  sum are the model's, no access to the region's range reached the host, and shadows were installed onto the region.
+  `rep stosq` across pages, two aligned LOCK ADDs, and four locked ones that cross 16 bytes, a page of the region, or from
+  RAM into it: the loads' values, the region's words (the driver's report, read through the object's second mapping)
+  equal the model's, the control page's `SUM` (read by the guest) and the report's sum are the model's, no access to the region's range reached the host, and shadows were installed onto the region.
 - `mapped-permissions`: a store through a read-only mapping of a region page (#PF, its error code and CR2) and a store
   through a D=0 mapping (D set by it, not by the read before it) give what the same program gives on RAM pages.
 - `mapped-host-fill`: the guest writes the control page's `FILL` and reads the host's pattern (also on a page it had
@@ -18,16 +18,15 @@ Driven by mapped.py, one family case per group below.
 - `mapped-uc`: a UC mapping (PCD|PWT) of region pages runs natively: values right, no host access, no instruction run
   alone, mapped installs counted.
 - `mapped-refusals`: each refusal of the audit gives its typed stop (the plan's Global constraints): an instruction
-  fetch (`fetch_not_ram`), a page table in the region (`unsupported_mode`), a split lock (`unsupported_mmio` atomic), a
-  store crossing from the region onto an unassigned page and one across two adjacent regions (`unsupported_mmio`
+  fetch (`fetch_not_ram`), a page table in the region (`unsupported_mode`), a store crossing from the region onto an unassigned page and one across two adjacent regions (`unsupported_mmio`
   crossing), a descriptor table, the IDT (INT3's gate), a system transaction's stack (POPF, IRETQ's frame), FXSAVE and
   XSAVE images, the resident's operand completions (RCL m
   with a CL count, ENTER with nesting, INS, MASKMOVDQU, FLD m80, standalone `--max-block 1` LDMXCSR, VCVTPS2PH m, a
   gather's element) (`unsupported_mmio` system). At the default block size, inline `LDMXCSR` loads from mapped device
   memory natively and updates `MXCSR` with zero host step trips.
 - `mapped-interpreter`: 32-bit protected-mode code with paging off, which the boot-time interpreter runs: its data
-  accesses (a store and load, a store across two region pages, an aligned LOCK ADD) are the region's; a LOCK crossing
-  16 bytes there (`unsupported_mmio` atomic) and a descriptor table there (the interpreter's device stop) are refused.
+  accesses (a store and load, a store across two region pages, an aligned LOCK ADD, one crossing 16 bytes and one
+  crossing a page) are the region's; a descriptor table there (the interpreter's device stop) is refused.
 - `lapic_beats_mapped_region`: a region covering the xAPIC page: the vCPU's APIC answers there, the region the next page.
 - `overlapping_regions_pick_lowest`: two overlapping regions: the lowest-numbered table entry (the first `--mapped-at`)
   holds the shared range.
@@ -179,6 +178,8 @@ setz bpl
 mov rdx, {w(8):#x}
 mov rax, 0x1122334455667788
 mov qword ptr [rdx + 0xffc], rax
+mov rcx, 0x0000000100000001
+lock add qword ptr [rdx + 0xffc], rcx
 mov r14, qword ptr [rdx + 0xffc]
 mov rsi, {BUF + 1:#x}
 mov rdi, {w(2) + 0xf83:#x}
@@ -192,6 +193,12 @@ rep stosq
 lock add qword ptr [rbx + 0x100], 5
 lock add qword ptr [rbx + 0x100], 7
 mov r15, qword ptr [rbx + 0x100]
+lock add dword ptr [rbx + 0x20e], 5
+mov eax, 7
+lock xadd dword ptr [rbx + 0x20e], eax
+add r15, rax
+mov rdx, {w(4):#x}
+lock add qword ptr [rdx + 0xffc], 9
 mov rsi, {w(31):#x}
 mov rax, qword ptr [rsi + {SUM}]'''
     model = bytearray(LEN)
@@ -200,12 +207,12 @@ mov rax, qword ptr [rsi + {SUM}]'''
     put(8, (0x8899aabbccddeeff).to_bytes(8, 'little'))
     x0 = bytes(range(16)); x4 = bytes(range(8, 16)) + bytes(range(8))
     put(0x20, x0); put(0xff8, x0); put(0x1ff0, x0 + x4)
-    put(0x8000, (0x1122334455667788).to_bytes(8, 'little')[4:])
+    put(0x8000, (0x1122334555667789).to_bytes(8, 'little')[4:])
     put(0x2f83, pattern[1:301])
     put(0x3f05, (0x0123456789abcdef).to_bytes(8, 'little') * 40)
-    put(0x100, (12).to_bytes(8, 'little'))
+    put(0x100, (12).to_bytes(8, 'little')); put(0x20e, (12).to_bytes(4, 'little')); put(0x4ffc, (9).to_bytes(8, 'little'))
     want = {'r8': 0x11, 'r9': 0x2233, 'r10': 0x44556677, 'r11': 0x8899aabbccddeeff, 'r12': 0x0706050403020100,
-            'r13': 0x0f0e0d0c0b0a0908, 'r14': 0x1122334455667788, 'r15': 12, 'rbp': 1}
+            'r13': 0x0f0e0d0c0b0a0908, 'r14': 0x1122334555667789, 'r15': 12 + 5, 'rbp': 1}
     def check(o):
         c = o['cpus'][0]
         p = halted(c) + installs(c)
@@ -307,7 +314,6 @@ def refusals():
     cases = {
         'fetch': (f'mov rax, {va(10):#x}\ncall rax', ('no_code', 'fetch_not_ram', None)),
         'page-table': ('mov rax, qword ptr [0x600000]', ('resident', 'unsupported_mode', None)),
-        'split-lock': (f'mov rbx, {base:#x}\nmov eax, 1\nlock xadd dword ptr [rbx + 0x0e], eax', ('resident', 'unsupported_mmio', 'atomic')),
         'descriptor-table': (f'lgdt [{GDTPTR:#x}]\nmov ax, 0x10\nmov ds, ax', ('resident', 'unsupported_mmio', 'system')),
         'idt': (f'lidt [{GDTPTR:#x}]\nint3', ('resident', 'unsupported_mmio', 'system')),
         'iret-frame': (iret, ('resident', 'unsupported_mmio', 'system')),
@@ -400,7 +406,7 @@ def overlapping():
 # ---- mapped-interpreter -------------------------------------------------------------------------------------------
 def interpreter():
     """32-bit protected-mode code with paging off (the boot-time interpreter's), on a machine description: the core's data
-    accesses to the region complete as RAM's; a LOCK crossing 16 bytes and a descriptor table there are refused."""
+    accesses to the region complete as RAM's, a LOCK crossing 16 bytes too; a descriptor table there is refused."""
     code_at, ptr = 0x10000, 0x20000
     def machine(text, memory=()):
         code = ref.assemble('.code32\n' + text + '\nnop')
@@ -412,11 +418,14 @@ def interpreter():
         return '\n'.join(lines) + '\n'
     data = (f'mov dword ptr [{R0 + 0x10:#x}], 0x12345678\nmov eax, dword ptr [{R0 + 0x10:#x}]\n'
             f'mov word ptr [{R0 + 0xfff:#x}], 0xabcd\nmovzx ebx, word ptr [{R0 + 0xfff:#x}]\n'
-            f'lock add dword ptr [{R0 + 0x20:#x}], 3\nmov ecx, dword ptr [{R0 + 0x20:#x}]')
+            f'lock add dword ptr [{R0 + 0x20:#x}], 3\nmov ecx, dword ptr [{R0 + 0x20:#x}]\n'
+            f'lock add dword ptr [{R0 + 0x2e:#x}], 4\nlock add dword ptr [{R0 + 0x1ffe:#x}], 6')
     model = bytearray(LEN)
     model[0x10:0x14] = (0x12345678).to_bytes(4, 'little')
     model[0xfff:0x1001] = (0xabcd).to_bytes(2, 'little')
     model[0x20:0x24] = (3).to_bytes(4, 'little')
+    model[0x2e:0x32] = (4).to_bytes(4, 'little')
+    model[0x1ffe:0x2002] = (6).to_bytes(4, 'little')
     def check_data(o):
         c = o.get('cpus', [o])[0]
         m = c.get('machine') or {}
@@ -433,7 +442,6 @@ def interpreter():
         return check
     gdt = (0xffff).to_bytes(2, 'little') + R0.to_bytes(4, 'little')
     return [('mapped-interpreter/data', machine(data), MAPPED, check_data),
-            ('mapped-interpreter/split-lock', machine(f'lock add dword ptr [{R0 + 0x0e:#x}], 1'), MAPPED, refused('unsupported_mmio', 'atomic')),
             ('mapped-interpreter/descriptor-table', machine(f'lgdt [{ptr:#x}]\nmov ax, 0x10\nmov ds, ax', [(ptr, gdt)]), MAPPED,
              refused('interp_memory', None))]
 
