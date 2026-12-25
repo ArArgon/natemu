@@ -208,6 +208,20 @@ pub fn main() {
     }
 }
 
+/// Puts the calling thread at the user-interactive class, as natemu's own threads that serve a guest: at the default class it would be
+/// below the vCPUs (docs/design/interrupts-smp.md, "Thread priority"), and with a vCPU on every core input and pictures would wait.
+fn serving() {
+    unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0) };
+}
+
+/// Starts a thread that carries input, pictures or sound.
+fn serve(work: impl FnOnce() + Send + 'static) {
+    std::thread::spawn(move || {
+        serving();
+        work();
+    });
+}
+
 /// `Ok(Some(why))` when the VM stopped, `Ok(None)` when the window was closed, `Err` when the viewer could not go on.
 fn run(args: &Args) -> Result<Option<String>, String> {
     let socket = &args.socket;
@@ -216,7 +230,7 @@ fn run(args: &Args) -> Result<Option<String>, String> {
     let resize = display.try_clone().map_err(what)?.ids_from(RESIZE_IDS);
     let input = Connection::open(socket).map_err(what)?;
     let sound = Connection::open(socket).map_err(what)?;
-    std::thread::spawn(move || {
+    serve(move || {
         if let Err(e) = play_audio(sound) {
             eprintln!("natemu-viewer: audio: {e}; no sound");
         }
@@ -229,14 +243,14 @@ fn run(args: &Args) -> Result<Option<String>, String> {
     {
         let picture = picture.clone();
         let wake_pending = wake_pending.clone();
-        std::thread::spawn(move || {
+        serve(move || {
             let end = follow_display(display, &picture, wake_pending, &proxy);
             let _ = proxy.send_event(Note::Gone(end));
         });
     }
     let (tx, rx) = channel();
     let input_proxy = event_loop.create_proxy();
-    std::thread::spawn(move || {
+    serve(move || {
         if let Err(e) = send_input(input, rx, input_proxy) {
             eprintln!("natemu-viewer: input connection: {e}; keyboard and mouse no longer reach the guest");
         }
@@ -259,6 +273,7 @@ impl WakeGuard {
         let thread = std::thread::Builder::new()
             .name("viewer-present-wake".into())
             .spawn(move || {
+                serving();
                 let p_wake = proxy.clone();
                 let p_eof = proxy;
                 watch_present_wake(
@@ -580,7 +595,7 @@ fn retain_after_stall(msgs: impl IntoIterator<Item = InputMsg>, stalled_epoch: u
 fn send_input(c: Connection, rx: Receiver<InputMsg>, proxy: EventLoopProxy<Note>) -> std::io::Result<()> {
     let (answers_tx, answers) = channel();
     let mut reader = c.try_clone()?;
-    std::thread::spawn(move || {
+    serve(move || {
         while let Ok(Some(msg)) = reader.next() {
             if let Some(id) = msg.get("id").and_then(Value::as_u64) {
                 if answers_tx.send((id, msg.get("error").cloned())).is_err() {
@@ -1730,6 +1745,16 @@ impl ApplicationHandler<Note> for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_serving_thread_is_above_the_vcpus() {
+        unsafe extern "C" {
+            fn qos_class_self() -> libc::qos_class_t;
+        }
+        let (tx, rx) = channel();
+        serve(move || tx.send(unsafe { qos_class_self() } as u32).unwrap());
+        assert_eq!(rx.recv().unwrap(), libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE as u32);
+    }
 
     #[test]
     fn zoom_steps_through_the_levels() {

@@ -97,7 +97,7 @@ the target entering the wait and a sender seeing it.
 | Threads | QoS class | Priority |
 |---|---|---|
 | timers, sound, serial output pacing | time-constraint policy | 97 |
-| everything else, and the children a guest waits for (the 3D renderer; the fexc servers, a debug setting: by default a vCPU compiles on its own thread): disk, net, input, console, control socket, watchdogs, 3D | user-interactive | 46, as the interface of the Mac's apps |
+| everything else, and the children a guest waits for (the 3D renderer): disk, net, input, console, control socket, watchdogs, 3D | user-interactive | 46, as the interface of the Mac's apps |
 | vCPUs | user-initiated | 37 |
 | the compile cache's writer; for comparison, compilers and other programs started from a shell | default | 31 |
 
@@ -107,7 +107,11 @@ the target entering the wait and a sender seeing it.
   The SDK calls the hook a debugging interface, not one for shipping code to rely on, and it does not govern libdispatch's workers. If it
   is never called, the vCPUs stay at the default class, so nothing is below them.
 - macOS ignores the class unless the process has a task role (`TASK_DEFAULT_APPLICATION`), which a program started from a shell does
-  not have. A child process inherits neither role nor class: `fexc --serve` and the renderer's processes set both themselves.
+  not have. A child process inherits neither role nor class, so the renderer's processes set both themselves.
+- A vCPU compiles on its own thread, with `libfexc.dylib` loaded into natemu, so no other thread or process has to get a core for it. Only
+  the debug setting `debug.translation.fexc_subprocess` compiles in child processes (`fexc --serve`), which then set role and class too.
+- `natemu-viewer`, a program of its own, puts its threads for input, pictures and sound at the user-interactive class (`serve` in
+  [`app.rs`](../../crates/viewer/src/app.rs)).
 - `tests/io`'s `busy-vcpus` case checks the speed and the priorities, those of the children too.
 
 ## Memory ordering
