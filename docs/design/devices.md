@@ -80,7 +80,10 @@ the concurrency contract).
 - **Entropy** (`mod.rs`): one 8-entry queue, one request in flight, at most 256 bytes returned.
 - **Hosted models** (`model.rs`): a device written as a `Model` (the console, the tablet, virtio-gpu) gets the generic
   queue engine. `Model::request_with` gives a model guest reads during a request (virtio-gpu's flushes), and
-  `ModelPort::config_changed` raises a configuration interrupt once the driver is running.
+  `ModelPort::config_changed` raises a configuration interrupt once the driver is running. A model may answer a request
+  `Later` and give its reply through `ModelPort::complete` from any thread, in any order, while the queue goes on; the
+  owner thread copies it. A reset, stop or power-off drops unanswered requests without waiting; until then they keep a
+  halted VM alive.
   Its device configuration is `Model::config`; on PCI a 1, 2 or 4-byte write inside it goes to `Model::config_write`
   (block and network ignore such writes; MMIO refuses them). `ModelPort::deliver_all` queues a group of messages whole
   or not at all.

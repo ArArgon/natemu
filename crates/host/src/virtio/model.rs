@@ -797,7 +797,7 @@ fn receive_room(chain: &[Descriptor]) -> Result<usize> {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::{Copier, Guest, RNG_RESOURCE, reg, status, tests::device};
+    use super::super::{Copier, EVENT_IDX, Guest, RNG_RESOURCE, reg, status, tests::device};
     use super::*;
     use crate::{
         devices::Access,
@@ -825,6 +825,13 @@ pub(super) mod tests {
         echo: AtomicBool,
         /// The reply to a request's last piece.
         reply: Mutex<Option<Vec<u8>>>,
+        /// Last pieces are answered Later; `early`, the replies given before that answer returns.
+        later: AtomicBool,
+        early: Mutex<Vec<Vec<u8>>>,
+        /// The ticket of each request answered Later.
+        tickets: Mutex<Vec<Ticket>>,
+        /// Feature bits offered besides 0 and 1.
+        features: AtomicU64,
         drained: AtomicBool,
         starts: AtomicUsize,
         resets: AtomicUsize,
@@ -849,6 +856,10 @@ pub(super) mod tests {
                 busy: AtomicBool::new(false),
                 echo: AtomicBool::new(true),
                 reply: Mutex::new(None),
+                later: AtomicBool::new(false),
+                early: Mutex::new(Vec::new()),
+                tickets: Mutex::new(Vec::new()),
+                features: AtomicU64::new(0),
                 drained: AtomicBool::new(true),
                 starts: AtomicUsize::new(0),
                 resets: AtomicUsize::new(0),
@@ -863,7 +874,7 @@ pub(super) mod tests {
             ECHO_ID
         }
         fn features(&self) -> u64 {
-            0b11
+            0b11 | self.features.load(SeqCst)
         }
         fn accepts(&self, accepted: u64) -> bool {
             accepted & 0b10 == 0 || accepted & 0b01 != 0
@@ -895,6 +906,25 @@ pub(super) mod tests {
             } else {
                 None
             })
+        }
+        fn request_with(
+            &self,
+            queue: u16,
+            readable: &[u8],
+            last: bool,
+            writable: usize,
+            guest: &mut dyn GuestReader,
+        ) -> Reply {
+            let reply = self.request(queue, readable, last, writable);
+            if !last || matches!(reply, Reply::Busy) || !self.later.load(SeqCst) {
+                return reply;
+            }
+            let port = self.port.lock().unwrap().clone().unwrap();
+            for reply in self.early.lock().unwrap().drain(..) {
+                port.complete(guest.ticket(), Some(reply));
+            }
+            self.tickets.lock().unwrap().push(guest.ticket());
+            Reply::Later
         }
         fn started(&self, port: ModelPort) {
             self.starts.fetch_add(1, SeqCst);
@@ -1457,5 +1487,228 @@ pub(super) mod tests {
             let size = d.pci_register(&mut s, reg::PCI | 2 << 16 | 0x18, None);
             assert_eq!(size, Access::Completed(max), "queue {q}");
         }
+    }
+
+    /// The echo rig with its model answering Later and echoing nothing.
+    fn late_rig() -> Rig {
+        let rig = Rig::new(true);
+        rig.model.echo.store(false, SeqCst);
+        rig.model.later.store(true, SeqCst);
+        rig
+    }
+    impl Rig {
+        /// Request `i` on the transmit queue, one byte with room for `room` at [`Self::answer`]; its head.
+        fn ask(&self, i: u64, room: u32) -> u16 {
+            self.put(TX + i * 0x1000, &[i as u8]);
+            let head = self.post(1, &[(TX + i * 0x1000, 1, false), (BIG + i * 0x1000, room, true)]);
+            self.kick(1);
+            head
+        }
+        fn answer(&self, i: u64, len: usize) -> Vec<u8> {
+            self.get(BIG + i * 0x1000, len)
+        }
+        /// The ticket of the `i`th request answered Later, once the owner has recorded that answer.
+        fn ticket(&self, i: usize) -> Ticket {
+            until("answered Later", || {
+                let tickets = self.model.tickets.lock().unwrap().len();
+                tickets > i && !self.d.lock().queue_active(1)
+            });
+            self.model.tickets.lock().unwrap()[i]
+        }
+        fn holds_the_vm(&self) -> bool {
+            self.d.lock().busy.is_some()
+        }
+    }
+    /// Long enough for the owner to have published, had it been going to.
+    fn settle() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    #[test]
+    fn late_replies_publish_in_the_order_they_come() {
+        let rig = late_rig();
+        rig.run(|rig| {
+            let port = rig.port();
+            let heads: Vec<u32> = (0..3).map(|i| rig.ask(i, 64).into()).collect();
+            let tickets: Vec<Ticket> = (0..3).map(|i| rig.ticket(i)).collect();
+            settle();
+            assert_eq!(rig.used(1), 0);
+            assert!(rig.holds_the_vm(), "an unanswered request keeps a halted VM alive");
+            port.complete(tickets[2], Some(b"third".to_vec()));
+            until("the third", || rig.used(1) == 1);
+            assert_eq!(rig.element(1, 0), (heads[2], 5));
+            assert_eq!(rig.answer(2, 5), b"third");
+            // Both queues are served meanwhile, this one also with an answer at once.
+            rig.model.later.store(false, SeqCst);
+            *rig.model.reply.lock().unwrap() = Some(b"now".to_vec());
+            let now = rig.ask(3, 64).into();
+            until("the one answered at once", || rig.used(1) == 2);
+            assert_eq!(rig.element(1, 1), (now, 3));
+            rig.post_rx(0, 16);
+            rig.kick(0);
+            assert_eq!(port.deliver(0, b"rx"), 2);
+            until("the other queue", || rig.used(0) == 1);
+            // From other threads; one with no reply.
+            std::thread::scope(|s| {
+                s.spawn(|| port.complete(tickets[0], None));
+            });
+            until("the first", || rig.used(1) == 3);
+            assert_eq!(rig.element(1, 2), (heads[0], 0));
+            assert!(rig.holds_the_vm(), "the second is unanswered");
+            port.complete(tickets[1], Some(b"second".to_vec()));
+            until("the second", || rig.used(1) == 4);
+            assert_eq!(rig.element(1, 3), (heads[1], 6));
+            assert_eq!(rig.answer(1, 6), b"second");
+            until("idle", || !rig.holds_the_vm());
+            assert_eq!(rig.model.offered().len(), 4, "each request offered once");
+            assert!(!rig.needs_reset());
+        });
+    }
+    #[test]
+    fn only_the_first_late_reply_counts_even_before_the_model_returns() {
+        let rig = late_rig();
+        rig.run(|rig| {
+            *rig.model.early.lock().unwrap() = vec![b"one".to_vec(), b"other".to_vec()];
+            let head = rig.ask(0, 64);
+            until("answered", || rig.used(1) == 1);
+            assert_eq!(rig.element(1, 0), (head.into(), 3));
+            let old = rig.ticket(0);
+            // The driver uses the head again: the old ticket does not name the new request.
+            rig.next.lock().unwrap()[1].0 = head;
+            assert_eq!(rig.ask(0, 64), head);
+            let new = rig.ticket(1);
+            rig.port().complete(old, Some(b"again".to_vec()));
+            settle();
+            assert_eq!(rig.used(1), 1);
+            assert_eq!(rig.answer(0, 5), b"one\0\0");
+            rig.port().complete(new, Some(b"new".to_vec()));
+            until("the new one", || rig.used(1) == 2);
+            assert_eq!(rig.element(1, 1), (head.into(), 3));
+            assert_eq!(rig.answer(0, 5), b"new\0\0");
+            assert!(!rig.needs_reset());
+        });
+    }
+    #[test]
+    fn a_late_reply_over_its_room_is_cut_and_counted() {
+        let rig = late_rig();
+        rig.run(|rig| {
+            let head = rig.ask(0, 4);
+            rig.port().complete(rig.ticket(0), Some(b"longer".to_vec()));
+            until("answered", || rig.used(1) == 1);
+            assert_eq!(rig.element(1, 0), (head.into(), 4));
+            assert_eq!(rig.answer(0, 6), b"long\0\0");
+            assert_eq!(lost(&rig.d), 1);
+        });
+    }
+    #[test]
+    fn a_reset_drops_unanswered_requests_without_waiting() {
+        let rig = late_rig();
+        rig.run(|rig| {
+            let old = rig.port();
+            rig.ask(0, 64);
+            let dropped = rig.ticket(0);
+            // The device's reset: done at once, with nothing holding the VM.
+            assert_eq!(rig.d.access(0, reg::STATUS, 4, Some(0)), Access::Completed(0));
+            assert!(!rig.holds_the_vm());
+            rig.reinit();
+            // The same head, unanswered in the new incarnation.
+            let head = rig.ask(0, 64);
+            let kept = rig.ticket(1);
+            old.complete(dropped, Some(b"late".to_vec()));
+            rig.port().complete(dropped, Some(b"late".to_vec()));
+            settle();
+            assert_eq!(rig.used(1), 0);
+            assert_eq!(rig.answer(0, 4), [0; 4]);
+            rig.port().complete(kept, Some(b"kept".to_vec()));
+            until("the new one", || rig.used(1) == 1);
+            assert_eq!(rig.element(1, 0), (head.into(), 4));
+            // The queue's own reset.
+            rig.ask(1, 64);
+            let dropped = rig.ticket(2);
+            write(&rig.d, reg::QUEUE_SEL, 1);
+            write(&rig.d, reg::QUEUE_READY, 0);
+            assert!(!rig.holds_the_vm());
+            rig.port().complete(dropped, Some(b"late".to_vec()));
+            settle();
+            assert_eq!(rig.used(1), 1);
+            assert_eq!(rig.answer(1, 4), [0; 4]);
+        });
+    }
+    #[test]
+    fn power_off_and_stop_drop_unanswered_requests() {
+        for power_off in [true, false] {
+            let rig = late_rig();
+            let mut late = None;
+            rig.run(|rig| {
+                rig.ask(0, 64);
+                let (port, ticket) = (rig.port(), rig.ticket(0));
+                if power_off {
+                    until("quiet", || rig.d.quiesce().unwrap());
+                    assert!(!rig.holds_the_vm());
+                    port.complete(ticket, Some(b"late".to_vec()));
+                    settle();
+                }
+                late = Some((port, ticket));
+            });
+            // The owner has ended.
+            let (port, ticket) = late.unwrap();
+            port.complete(ticket, Some(b"late".to_vec()));
+            assert_eq!(rig.used(1), 0);
+            assert_eq!(rig.answer(0, 4), [0; 4]);
+        }
+    }
+    #[test]
+    fn a_head_posted_again_before_its_reply_fails_the_device() {
+        let rig = late_rig();
+        rig.run(|rig| {
+            let head = rig.ask(0, 64);
+            let ticket = rig.ticket(0);
+            rig.next.lock().unwrap()[1].0 = head;
+            rig.ask(0, 64);
+            until("failed", || rig.needs_reset());
+            assert_eq!(rig.model.offered().len(), 1);
+            // The one accepted before still completes, once.
+            rig.port().complete(ticket, Some(b"ok".to_vec()));
+            until("answered", || rig.used(1) == 1);
+            assert_eq!(rig.element(1, 0), (head.into(), 2));
+        });
+    }
+    #[test]
+    fn a_late_reply_passes_a_busy_request() {
+        let rig = late_rig();
+        rig.run(|rig| {
+            let first = rig.ask(0, 64);
+            let ticket = rig.ticket(0);
+            rig.model.busy.store(true, SeqCst);
+            let second = rig.ask(1, 64);
+            until("parked", || rig.d.lock().parked[1].is_some());
+            rig.port().complete(ticket, Some(b"a".to_vec()));
+            until("the first", || rig.used(1) == 1);
+            assert_eq!(rig.element(1, 0), (first.into(), 1));
+            rig.model.busy.store(false, SeqCst);
+            rig.port().resume(1);
+            rig.port().complete(rig.ticket(1), Some(b"bc".to_vec()));
+            until("the second", || rig.used(1) == 2);
+            assert_eq!(rig.element(1, 1), (second.into(), 2));
+        });
+    }
+    #[test]
+    fn an_unanswered_request_still_asks_for_the_next_notification() {
+        let model = Arc::new(Echo::new(true));
+        model.echo.store(false, SeqCst);
+        model.later.store(true, SeqCst);
+        model.features.store(EVENT_IDX, SeqCst);
+        let rig = Rig::with(model);
+        let avail_event = RINGS[1][2] + 4 + u64::from(SIZES[1]) * 8;
+        rig.run(|rig| {
+            for i in 0..2 {
+                rig.ask(i, 64);
+                rig.ticket(i as usize);
+                assert_eq!(rig.word(avail_event).load(SeqCst), i as u16 + 1);
+            }
+            // A late reply does not move it back.
+            rig.port().complete(rig.ticket(0), None);
+            until("answered", || rig.used(1) == 1);
+            assert_eq!(rig.word(avail_event).load(SeqCst), 2);
+        });
     }
 }

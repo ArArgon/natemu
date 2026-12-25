@@ -385,6 +385,16 @@ model publishes nothing). It never writes guest RAM except its replies.
 `ModelPort::config_changed` raises its configuration interrupt (a display
 event) once the driver set DRIVER_OK.
 
+Late replies (`model.rs`): a model that answers a request's last piece with `Reply::Later` gives the reply through
+`ModelPort::complete(ticket, reply)`, with the ticket `GuestReader::ticket` gave it. `complete` only appends to a list
+under its own lock and rings the owner, so it may be called from any thread, under the model's locks, and before
+`Later` has returned. The owner matches the ticket against the unanswered requests (`State::late`), then copies and
+publishes the reply as any other, in the order the replies came; a ticket that matches none (answered before, or its
+incarnation reset, stopped or powered off) is ignored. The request's head is consumed when the model takes it and its
+used slot when the reply is published. Unanswered requests are not in flight, so no reset waits for them, but they hold
+the VM's busy guard. A driver that posts the head of an unanswered request again breaks the protocol (NEEDS_RESET),
+which also bounds them by the queue's size.
+
 Disk over PCI (branch `halt-poll`, November 14): one request queue per vCPU up to 8
 (VIRTIO_BLK_F_MQ, a vector each), queue size 256, and the
 interrupt hold: a completion whose MSI-X message names one vCPU that is running is
