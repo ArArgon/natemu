@@ -216,6 +216,10 @@ def build_program() -> tuple[dict, list[tuple]]:
     rcp_vecs = [
         ('rcp-safe-bounds', [F32_MIN_NORM, F32_NMIN_NORM, F32_EXP252_MAX, F32_NEXP252_MAX],
          ['approx', 'approx', 'approx', 'approx']),
+        ('rcp-mixed-zero', [F32_ONE, F32_THREE, F32_NZERO, F32_ZERO],
+         ['approx', 'approx', NINF, INF]),
+        ('rcp-all-zero', [F32_ZERO, F32_NZERO, F32_ZERO, F32_NZERO],
+         [INF, NINF, INF, NINF]),
         ('rcp-mixed-exp253', [F32_THREE, F32_2P126, F32_FIVE, F32_SEVEN],
          ['approx', 'approx-or-zero', 'approx', 'approx']),
         ('rcp-mixed-denorm', [F32_THREE, F32_DENORM, F32_FIVE, F32_NDENORM],
@@ -236,6 +240,10 @@ def build_program() -> tuple[dict, list[tuple]]:
     rsqrt_vecs = [
         ('rsqrt-safe-bounds', [F32_MIN_NORM, F32_MAX, F32_ONE, F32_THREE],
          ['approx', 'approx', 'approx', 'approx']),
+        ('rsqrt-mixed-pzero', [F32_ONE, F32_4P0, F32_THREE, F32_ZERO],
+         ['approx', 'approx', 'approx', INF]),
+        ('rsqrt-mixed-nzero', [F32_ONE, F32_4P0, F32_ZERO, F32_NZERO],
+         ['approx', 'approx', INF, NINF]),
         ('rsqrt-mixed-neg', [F32_THREE, F32_MONE, F32_FIVE, F32_SEVEN],
          ['approx', INDEFINITE, 'approx', 'approx']),
         ('rsqrt-cold-zero-denorm', [F32_ZERO, F32_NZERO, F32_DENORM, F32_NDENORM],

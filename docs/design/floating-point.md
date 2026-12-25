@@ -112,9 +112,13 @@ clearing bit 5 traps to its stub and re-dispatches). Under `--pe-set`:
 
 - Explicit-mode `(V)ROUND*` with PE unsuppressed emits 1-instruction `frintn`/`frintm`/`frintp`/`frintz` directly
   with no `mrs`/`msr FPCR` switches (preserving exact rounding, SNaN `IOC`/quieting, DAZ/FTZ, and `NEP`).
-- `(V)RCP*`/`(V)RSQRT*` screens active lanes with a flag-free integer exponent check (`1 <= exp <= 252` for RCP,
-  `sign == 0 && 1 <= exp <= 254` for RSQRT) so safe normal finite lanes fall directly into `fdiv`/`fsqrt+fdiv`
-  with no `mrs`/`msr FPSR` and no denormal/tiny fixups, while cold lanes take the exact slow path.
+- `(V)RCP*`/`(V)RSQRT*` screens active lanes with a flag-free integer exponent check (`1 <= exp <= 252` or `±0.0`
+  for packed RCP; `sign == 0 && 1 <= exp <= 254` or `+0.0` for packed RSQRT; normal finite range for scalar forms)
+  so safe lanes bypass `mrs`/`msr FPSR` and denormal/tiny fixups, substituting `±1.0` for zero lanes in a scratch
+  vector and patching them back to `±Inf` with zero `DZC`. When a host's live HVF boot probe detects `FEAT_RPRES`
+  alongside `FEAT_AFP` (`FPCR.AH = 1`, M3 and M4; disabled whenever `afp` is absent or hidden), the fast path uses
+  12-bit `frecpe`/`frsqrte` directly and applies even when `MXCSR.PE = 0` (since neither sets `IXC` on safe lanes).
+  Cold lanes (denormals, `exp >= 253` for RCP, negatives/`-0.0` for RSQRT, infinities, NaNs) take the exact slow path.
 
 ## Open
 

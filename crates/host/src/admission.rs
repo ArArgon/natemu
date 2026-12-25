@@ -113,7 +113,11 @@ pub(crate) const FEATURES: [Feature; 32] = [
     feature("sve128", Fields(&[(PFR0, 32, 1)]), Unused, false),
     feature("sve256", Unverifiable, Unused, false),
     feature("preserve_all_abi", Nothing, Setting, false),
-    feature("rpres", Unverifiable, KEPT_OFF, false),
+    Feature {
+        encodes: "VRCP*/VRSQRT*: 12-bit frecpe/frsqrte with AFP+RPRES, else fdiv/fsqrt",
+        arm: "FEAT_RPRES",
+        ..feature("rpres", Unverifiable, Speed, false)
+    },
     feature("wfxt", Unverifiable, KEPT_OFF, false),
     feature("flagm", Fields(&[(ISAR0, 52, 1)]), Required, true),
     Feature {
@@ -212,12 +216,17 @@ pub(crate) fn supported_features(id: &[u64; ID_REGISTERS.len()]) -> u64 {
         .filter(|(_, f)| detected(&f.detect, id, true))
         .fold(0, |bits, (i, _)| bits | 1 << i)
 }
-/// fexc `--feature` overrides that turn off every feature the vCPU lacks.
+/// fexc `--feature` overrides that turn off every feature the vCPU lacks, plus `rpres=1` when live-probed (fexc's
+/// default profile keeps `rpres` off so standalone fexc tests keep their reference baseline).
 pub(crate) fn feature_overrides(supported: u64) -> Vec<String> {
-    (FEATURES.iter().enumerate())
+    let mut out: Vec<String> = (FEATURES.iter().enumerate())
         .filter(|&(i, _)| supported & 1 << i == 0)
         .map(|(_, f)| format!("{}=0", f.name))
-        .collect()
+        .collect();
+    if supported & (1 << index("rpres")) != 0 {
+        out.push("rpres=1".to_string());
+    }
+    out
 }
 /// The feature bits `debug.translation.hide_features` (comma-separated fexc names; test only: the fallback gate, plan
 /// section 2.2a) names. An unknown name is an error, and so is one that is not a Speed or Exactness feature (Required ones have no off
@@ -2163,7 +2172,9 @@ mod tests {
         );
         let class = |name| FEATURES[index(name)].class;
         assert_eq!(class("afp"), Class::Exactness);
-        assert!(matches!(class("rpres"), Class::Off("kept off to match the reference producer")));
+        assert_eq!(class("rpres"), Class::Speed);
+        assert!(feature_overrides(1 << index("rpres")).contains(&"rpres=1".to_string()));
+        assert!(feature_overrides(0).contains(&"rpres=0".to_string()));
     }
 
     /// The host table and the guest catalogue (tools/models/cpu_profile.json, through its generated `cpu_gates` lists) name

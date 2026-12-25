@@ -38,6 +38,7 @@ unsafe extern "C" {
     fn hv_vm_destroy() -> i32;
     fn hv_vm_map(address: *const c_void, ipa: u64, size: usize, flags: u64) -> i32;
     fn hv_vm_unmap(ipa: u64, size: usize) -> i32;
+    fn sys_icache_invalidate(start: *const c_void, length: usize);
     fn hv_vcpu_create(vcpu: *mut u64, exit: *mut *const HvExit, config: *const c_void) -> i32;
     fn hv_vcpu_destroy(vcpu: u64) -> i32;
     fn hv_vcpu_set_reg(vcpu: u64, reg: u32, value: u64) -> i32;
@@ -108,6 +109,168 @@ fn gic() -> std::sync::MutexGuard<'static, ()> {
 /// Forces the listed vCPUs (owned by other threads) out of `hv_vcpu_run`.
 pub(crate) fn exit_vcpus(ids: &mut [u64]) -> i32 {
     unsafe { hv_vcpus_exit(ids.as_mut_ptr(), ids.len() as u32) }
+}
+
+/// Hardware features probed directly by executing inside a tiny throwaway HVF VM before the main VM is created, because
+/// HVF masks their architectural ID-register fields (`ID_AA64MMFR0_EL1.ECV`, `ID_AA64ISAR2_EL1.RPRES`) to zero even when
+/// silicon executes them natively at EL1 and EL0 without trapping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LiveFeatures {
+    /// `mrs xT, cntvctss_el0` executes natively at both EL1 and EL0 (with `CNTKCTL_EL1.EL0VCTEN=1`) and tracks `cntvct_el0`.
+    pub ecv: bool,
+    /// With `FEAT_AFP` (`FPCR.AH=1`), `frecpe`/`frsqrte` deliver 12-bit precision matching x86 `RCP*`/`RSQRT*`.
+    pub rpres: bool,
+}
+
+static LIVE_FEATURES: std::sync::OnceLock<LiveFeatures> = std::sync::OnceLock::new();
+
+/// Returns the cached live-probe result (`LiveFeatures::default()` if no VM has been created in this process yet).
+pub(crate) fn live_features() -> LiveFeatures {
+    LIVE_FEATURES.get().copied().unwrap_or_default()
+}
+
+/// Runs the one-shot live HVF probe before the process's first `hv_vm_create`. Safe on any Mac: catches `UNDEF` traps
+/// via a minimal EL1/EL0 vector table and falls back to `false` on any HVF error.
+fn probe_live_features() -> LiveFeatures {
+    *LIVE_FEATURES.get_or_init(run_live_probe)
+}
+
+fn run_live_probe() -> LiveFeatures {
+    const PROBE_IPA: u64 = 0x10000;
+    const PROBE_SIZE: usize = 16384;
+    const VBAR_EL1: u16 = 0xc600;
+    const ID_AA64MMFR1_EL1: u16 = 0xc039;
+
+    // EL1 sync handler: mark trap in x20 and skip the faulting word.
+    const EL1_SYNC_VEC: [u32; 5] = [
+        0xd2800034, // mov x20, #1
+        0xd5384033, // mrs x19, ELR_EL1
+        0x91001273, // add x19, x19, #4
+        0xd5184033, // msr ELR_EL1, x19
+        0xd69f03e0, // eret
+    ];
+    // EL0 sync handler: SVC #0 exits cleanly via HVC #1; any other fault marks x20=1 and skips the word.
+    const EL0_SYNC_VEC: [u32; 10] = [
+        0xd5385213, // mrs x19, ESR_EL1
+        0xd35afe73, // lsr x19, x19, #26
+        0xf100567f, // cmp x19, #0x15 (EC_SVC64)
+        0x54000041, // b.ne #8
+        0xd4000022, // hvc #1
+        0xd2800034, // mov x20, #1
+        0xd5384033, // mrs x19, ELR_EL1
+        0x91001273, // add x19, x19, #4
+        0xd5184033, // msr ELR_EL1, x19
+        0xd69f03e0, // eret
+    ];
+    // EL1 entry at PROBE_IPA + 0x800: probe RPRES (when x9 != 0, i.e. AFP present), then probe CNTVCTSS at EL1 and drop to EL0.
+    const EL1_PROBE: [u32; 30] = [
+        0xd2800014, // mov x20, #0
+        0xd2800015, // mov x21, #0
+        0xb4000209, // cbz x9, #64 (skip to isb)
+        0xd280004a, // mov x10, #2 (FPCR.AH=1)
+        0xd51b440a, // msr FPCR, x10
+        0xd5033fdf, // isb
+        0x52a7f807, // movz w7, #0x3fc0, lsl #16 (1.5f)
+        0x1e2700e0, // fmov s0, w7
+        0x5ea1d800, // frecpe s0, s0
+        0x1e260007, // fmov w7, s0
+        0x52a80008, // movz w8, #0x4000, lsl #16 (2.0f)
+        0x1e270101, // fmov s1, w8
+        0x7ea1d821, // frsqrte s1, s1
+        0x1e260028, // fmov w8, s1
+        0xd51b441f, // msr FPCR, xzr
+        0xd5033fdf, // isb
+        0xaa1403f5, // mov x21, x20 (save RPRES trap flag)
+        0xd2800014, // mov x20, #0  (clear for ECV)
+        0xd5033fdf, // isb
+        0xd53be041, // mrs x1, CNTVCT_EL0
+        0xd53be0c2, // mrs x2, CNTVCTSS_EL0
+        0xd53be0c3, // mrs x3, CNTVCTSS_EL0
+        0xd5033fdf, // isb
+        0xd53be044, // mrs x4, CNTVCT_EL0
+        0xd280780a, // movz x10, #0x3c0 (EL0t, DAIF masked)
+        0xd518400a, // msr SPSR_EL1, x10
+        0xd281200a, // movz x10, #0x0900
+        0xf2a0002a, // movk x10, #1, lsl #16 (0x10900)
+        0xd518402a, // msr ELR_EL1, x10
+        0xd69f03e0, // eret
+    ];
+    // EL0 probe at PROBE_IPA + 0x900: verify CNTVCTSS_EL0 executes at EL0 without trapping, then SVC #0 back to EL1 -> HVC #1.
+    const EL0_PROBE: [u32; 4] = [
+        0xd53be0c5, // mrs x5, CNTVCTSS_EL0
+        0xd5033fdf, // isb
+        0xd53be046, // mrs x6, CNTVCT_EL0
+        0xd4000001, // svc #0
+    ];
+
+    let layout = std::alloc::Layout::from_size_align(PROBE_SIZE, PROBE_SIZE).unwrap();
+    let page = unsafe { std::alloc::alloc_zeroed(layout) };
+    if page.is_null() {
+        return LiveFeatures::default();
+    }
+    let write_words = |off: usize, words: &[u32]| unsafe {
+        let dst = page.add(off).cast::<u32>();
+        for (i, &w) in words.iter().enumerate() {
+            dst.add(i).write(w);
+        }
+    };
+    write_words(0x000, &EL1_SYNC_VEC);
+    write_words(0x200, &EL1_SYNC_VEC);
+    write_words(0x400, &EL0_SYNC_VEC);
+    write_words(0x800, &EL1_PROBE);
+    write_words(0x900, &EL0_PROBE);
+    unsafe { sys_icache_invalidate(page.cast(), PROBE_SIZE) };
+
+    let mut result = LiveFeatures::default();
+    unsafe {
+        if hv_vm_create(ptr::null()) == 0 {
+            if hv_vm_map(page.cast(), PROBE_IPA, PROBE_SIZE, MAPPED) == 0 {
+                let mut vcpu = 0u64;
+                let mut exit: *const HvExit = ptr::null();
+                if hv_vcpu_create(&mut vcpu, &mut exit, ptr::null()) == 0 {
+                    let mut mmfr1 = 0u64;
+                    let afp = hv_vcpu_get_sys_reg(vcpu, ID_AA64MMFR1_EL1, &mut mmfr1) == 0
+                        && ((mmfr1 >> 44) & 0xf) >= 1;
+                    let ok = hv_vcpu_set_reg(vcpu, PC, PROBE_IPA + 0x800) == 0
+                        && hv_vcpu_set_reg(vcpu, CPSR, 0x3c5) == 0
+                        && hv_vcpu_set_reg(vcpu, 9, u64::from(afp)) == 0
+                        && hv_vcpu_set_sys_reg(vcpu, SCTLR_EL1, 0x30d00800) == 0
+                        && hv_vcpu_set_sys_reg(vcpu, CPACR_EL1, 3 << 20) == 0
+                        && hv_vcpu_set_sys_reg(vcpu, CNTKCTL_EL1, 1 << 1) == 0
+                        && hv_vcpu_set_sys_reg(vcpu, VBAR_EL1, PROBE_IPA) == 0
+                        && hv_vcpu_run(vcpu) == 0;
+                    if ok {
+                        let ex = &*exit;
+                        if ex.reason == 1 && (ex.exception.syndrome >> 26) == 0x16 && (ex.exception.syndrome & 0xffff) == 1 {
+                            let get = |r: u32| -> u64 {
+                                let mut v = 0u64;
+                                let _ = hv_vcpu_get_reg(vcpu, r, &mut v);
+                                v
+                            };
+                            let (x1, x2, x3, x4, x5, x6) = (get(1), get(2), get(3), get(4), get(5), get(6));
+                            let (w7, w8) = (get(7) as u32, get(8) as u32);
+                            let (ecv_trapped, rpres_trapped) = (get(20), get(21));
+                            result.ecv = ecv_trapped == 0
+                                && x2 >= x1
+                                && x3 >= x2
+                                && x4 >= x3
+                                && x5 >= x1
+                                && x6 >= x5
+                                && x4.wrapping_sub(x1) < 24_000_000
+                                && x6.wrapping_sub(x1) < 24_000_000
+                                && (x2 != 0 || x4 != 0);
+                            result.rpres = afp && rpres_trapped == 0 && w7 == 0x3f2a_a000 && w8 == 0x3f34_f800;
+                        }
+                    }
+                    let _ = hv_vcpu_destroy(vcpu);
+                }
+                let _ = hv_vm_unmap(PROBE_IPA, PROBE_SIZE);
+            }
+            let _ = hv_vm_destroy();
+        }
+        std::alloc::dealloc(page, layout);
+    }
+    result
 }
 
 /// Guest memory rights: read/write/execute.
@@ -217,6 +380,8 @@ impl Machine {
         if let Some(len) = live {
             plan = plan.with_live(end, len);
         }
+        // Probe ECV/RPRES once in a tiny throwaway VM before the main process VM is created (HVF allows one VM per process).
+        let _ = probe_live_features();
         unsafe {
             let config = hv_vm_config_create();
             // M1: the IPA space must hold the whole backing (guest RAM included) and the mapped regions above it; HVF's

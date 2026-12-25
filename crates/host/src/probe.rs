@@ -7,9 +7,9 @@
 //! process: the program driver's stderr stays as it was. The interrupt-controller API is a deployment fact (its functions
 //! are strong imports: macOS 15 or later, stated in the README), not probed.
 use crate::admission::{
-    Class, FEATURES, ID_REGISTERS, MACHINE, detected, supported_features,
+    Class, FEATURES, ID_REGISTERS, MACHINE, detected, index, supported_features,
 };
-use crate::vm::{ACTLR_EL1, Vcpu, config_id_register};
+use crate::vm::{ACTLR_EL1, LiveFeatures, Vcpu, config_id_register, live_features};
 use natemu_abi::FPTRAPS_MASK;
 use std::sync::OnceLock;
 
@@ -49,6 +49,7 @@ pub(crate) struct Probe {
     pub id: [u64; ID_REGISTERS.len()],
     pub tso: bool,
     pub forced_off: u64,
+    pub live: LiveFeatures,
 }
 impl Probe {
     /// Reads a created vCPU, after the resident's setup wrote ACTLR_EL1 (`vm.rs enter_resident_with_asid`); `hidden` are the
@@ -62,6 +63,7 @@ impl Probe {
             id,
             tso: cpu.sys(ACTLR_EL1)? & 2 != 0,
             forced_off: hidden,
+            live: live_features(),
         })
     }
     /// Every `Required` item the host lacks (fexc features by fexc's name, then the machine's rows).
@@ -72,12 +74,34 @@ impl Probe {
     pub(crate) fn inexact(&self) -> Vec<&'static str> {
         self.lacking(Class::Exactness)
     }
+    fn has_afp(&self) -> bool {
+        let afp = index("afp");
+        (self.forced_off >> afp & 1 == 0) && detected(&FEATURES[afp].detect, &self.id, self.tso)
+    }
+    fn feature_present(&self, i: usize) -> bool {
+        if self.forced_off >> i & 1 != 0 {
+            return false;
+        }
+        if detected(&FEATURES[i].detect, &self.id, self.tso) {
+            return true;
+        }
+        // Live-probed silicon features that HVF masks in architectural ID registers.
+        if i == index("ecv") {
+            return self.live.ecv;
+        }
+        if i == index("rpres") {
+            // 12-bit RPRES requires FPCR.AH=1 (FEAT_AFP); never expose it when AFP is absent or hidden.
+            return self.live.rpres && self.has_afp();
+        }
+        false
+    }
     fn lacking(&self, class: Class) -> Vec<&'static str> {
-        let off = |i: usize| self.forced_off >> i & 1 != 0;
-        let features = (FEATURES.iter().enumerate()).map(|(i, f)| (f.name, &f.detect, f.class, off(i)));
-        let machine = MACHINE.iter().map(|&(n, ref d, c)| (n, d, c, false));
+        let features = (FEATURES.iter().enumerate()).map(|(i, f)| (f.name, f.class, self.feature_present(i)));
+        let machine = MACHINE
+            .iter()
+            .map(|&(n, ref d, c)| (n, c, detected(d, &self.id, self.tso)));
         (features.chain(machine))
-            .filter(|&(_, d, c, off)| c == class && (off || !detected(d, &self.id, self.tso)))
+            .filter(|&(_, c, present)| c == class && !present)
             .map(|(n, ..)| n)
             .collect()
     }
@@ -164,9 +188,20 @@ impl Probe {
         let names = self.inexact();
         (FEATURES.iter()).filter(|f| names.contains(&f.name)).map(|f| f.arm).collect()
     }
-    /// The fexc feature bits fexc is told: those this vCPU can execute, less `debug.translation.hide_features`.
+    /// The fexc feature bits fexc is told: those this vCPU can execute (ID registers + live HVF probes), less `debug.translation.hide_features`.
     pub(crate) fn supported(&self) -> u64 {
-        supported_features(&self.id) & !self.forced_off
+        let mut bits = supported_features(&self.id);
+        if self.live.ecv {
+            bits |= 1 << index("ecv");
+        }
+        if self.live.rpres {
+            bits |= 1 << index("rpres");
+        }
+        bits &= !self.forced_off;
+        if bits & (1 << index("afp")) == 0 {
+            bits &= !(1 << index("rpres"));
+        }
+        bits
     }
 }
 
@@ -273,7 +308,7 @@ mod tests {
         promotion_region_threshold: natemu_abi::execution::cache::store::PROMOTION_REGION_THRESHOLD_DEFAULT,
     };
     fn probe(f: impl FnOnce(&mut Probe)) -> Probe {
-        let mut p = Probe { id: FULL, tso: true, forced_off: 0 };
+        let mut p = Probe { id: FULL, tso: true, forced_off: 0, live: LiveFeatures::default() };
         f(&mut p);
         p
     }
@@ -311,7 +346,7 @@ mod tests {
         assert_eq!(lines[1], "natemu: fp: fast mode");
         assert_eq!(
             lines[2],
-            "natemu: acceleration: +FEAT_FlagM2 -FEAT_CSSC +FEAT_FRINTTS -FEAT_MOPS -FEAT_I8MM +FEAT_DotProd -FEAT_ECV"
+            "natemu: acceleration: -FEAT_RPRES +FEAT_FlagM2 -FEAT_CSSC +FEAT_FRINTTS -FEAT_MOPS -FEAT_I8MM +FEAT_DotProd -FEAT_ECV"
         );
         assert_eq!(lines[3], "natemu: meltdown: none");
         assert_eq!(lines[4], "natemu: code cache: pool on, disk off");
@@ -453,6 +488,33 @@ mod tests {
         assert_eq!(speed.lines(&LAUNCH)[..2], probe(|_| {}).lines(&LAUNCH)[..2]);
         assert!(speed.lines(&LAUNCH)[2].contains("-FEAT_FlagM2"));
         assert_eq!(speed.supported() & 1 << index("flagm2"), 0);
+    }
+
+    #[test]
+    fn live_ecv_and_rpres_respect_afp_and_hide_features() {
+        let live = probe(|p| p.live = LiveFeatures { ecv: true, rpres: true });
+        assert_ne!(live.supported() & (1 << index("ecv")), 0);
+        assert_ne!(live.supported() & (1 << index("rpres")), 0);
+        assert!(live.lines(&LAUNCH)[2].contains("+FEAT_ECV"));
+        assert!(live.lines(&LAUNCH)[2].contains("+FEAT_RPRES"));
+        // Hiding AFP must also disable RPRES (12-bit precision requires FPCR.AH=1), while keeping ECV.
+        let no_afp = probe(|p| {
+            p.live = LiveFeatures { ecv: true, rpres: true };
+            p.forced_off = 1 << index("afp");
+        });
+        assert_ne!(no_afp.supported() & (1 << index("ecv")), 0);
+        assert_eq!(no_afp.supported() & (1 << index("rpres")), 0);
+        assert!(no_afp.lines(&LAUNCH)[2].contains("-FEAT_RPRES"));
+        assert!(no_afp.lines(&LAUNCH)[2].contains("+FEAT_ECV"));
+        // Hiding ECV or RPRES individually disables only that feature.
+        let hide_both = probe(|p| {
+            p.live = LiveFeatures { ecv: true, rpres: true };
+            p.forced_off = (1 << index("ecv")) | (1 << index("rpres"));
+        });
+        assert_eq!(hide_both.supported() & (1 << index("ecv")), 0);
+        assert_eq!(hide_both.supported() & (1 << index("rpres")), 0);
+        assert!(hide_both.lines(&LAUNCH)[2].contains("-FEAT_ECV"));
+        assert!(hide_both.lines(&LAUNCH)[2].contains("-FEAT_RPRES"));
     }
 
     /// The startup probe reads the vCPU's registers; so does [`config_view`], and CSV3 and SB answered from it equal sysctl's
