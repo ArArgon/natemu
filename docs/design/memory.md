@@ -1,7 +1,7 @@
 # Memory: shadow paging, page currency, PCID, mapped and live device memory
 
 How natemu gives the guest its linear address space and keeps translations and code exact against it. What is
-described is what the code does at December 22, 2026 (`main` `f43f94df`); where a page and
+described is what the code does at December 22, 2026 (`main` `f43f94df`), live device memory at December 24; where a page and
 the code disagreed, the code won. For the translator (blocks, the store, links) see [translation.md](translation.md); for
 the 80-bit and SIMD pieces [floating-point.md](floating-point.md).
 
@@ -226,7 +226,7 @@ again: what 3D needs for GPU memory. A VM has at most one (the bus refuses a sec
   every resident gets one EL1 alias of the whole pool (`LIVE_VA`, 1 GiB blocks). Afterwards only `hv_vm_map` and `hv_vm_unmap`
   change what is behind them. A window the Mac's IPA size cannot hold is refused at launch. Without a window nothing is reserved.
 - **The table** (`cache::LiveRegions` in the global area): up to 1024 mappings by window offset, sorted, read by binary search under
-  a sequence word. It is separate from the region table, whose every change stops all vCPUs that are in a device exit. The guest sees
+  a sequence word. It is separate from the region table, whose every change makes each vCPU then in a device exit have all the others drop their shadows, and drop its own. The guest sees
   exactly the length mapped, in 4 KiB pages; in the pool each mapping has 16 KiB pages of its own, so neighbours never show.
 - **Two writers.** The device thread owns the entries, the PCI bus the window's base. When the base or its decoding changes the bus
   moves the region table's sequence word in the same exit, and today's remap shootdown drops the old shadows.

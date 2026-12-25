@@ -282,7 +282,7 @@ used_by = ["qemu-system", "qemu-plugins", "qemu-arm64", "desktop-inputs", "kerne
 [tool.nasm]
 brew = "nasm"
 programs = ["nasm", "ndisasm"]
-used_by = ["input-root"]
+used_by = ["input-root", "platform-inputs"]
 
 [tool.iasl]
 brew = "acpica"
@@ -298,4 +298,4 @@ used_by = ["input-root", "io5-inputs", "geekbench-inputs", "debian-cloud"]
 brew = "container"
 programs = ["container"]
 used_by = ["input-root", "campaign-image", "bench-image", "display-inputs", "glmark2-inputs", "web-tooling-inputs",
-           "speedometer-inputs", "desktop-inputs", "ovmf", "ovmf-24mhz", "kvm-unit-tests"]
+           "speedometer-inputs", "desktop-inputs", "ovmf", "ovmf-24mhz", "kvm-unit-tests", "platform-inputs", "audio-inputs"]

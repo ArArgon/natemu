@@ -176,7 +176,7 @@ launch = { machine = { vcpus = 4 } }
 [suite.cases."live-map-8cpu"]
 params = { case = "live-map" }
 launch = { machine = { vcpus = 8 } }
-needs = { cores = 8 }
+needs = { cores = 8, perf = true, mixed = true }
 
 # The other ways a mapping ends: the window moves or stops decoding, the device is reset (1024 mappings, a full table), a vCPU does not
 # park in time (nothing changes, and a second try works), and the run ends while an unmap waits.
@@ -209,9 +209,10 @@ launch = { machine = { vcpus = 4 } }
 params = { case = "live-map", drops = 2 }
 launch = { machine = { vcpus = 4 } }
 
-# live-rate: what the pauses cost the other vCPUs at 60 to 4000 unmaps a second (an experiment's numbers).
+# live-rate: what the pauses cost the other vCPUs at 60 to 4000 unmaps a second (docs/dev/microbenchmarks.md).
 [[suite]]
 name = "devices-live-rate"
+kind = "bench"
 driver = "device_vms:Live"
 uses = ["natemu", "fexc", "platform-inputs"]
 timeout = 600

@@ -868,6 +868,49 @@ def judge_live_rate(run: Run) -> list:
     return errors + host_ending.stopped(run, 'natemu: Power(1)', 0)
 
 
+
+def self_check_live():
+    """The live window's judges, each on a synthetic passing log and on broken ones."""
+    def run(case, vcpus, lines, reports, code=0, last='natemu: Power(1)', after=None):
+        serial = f'PLATFORM-BEGIN case={case} cpus={vcpus} kernel={netboot_guest.KVER}\n' + ''.join(f'{l}\n' for l in lines)
+        return Run(case, vcpus, serial, ''.join(f'natemu: live {json.dumps(r)}\n' for r in reports) + last + '\n', code, False, after)
+    def controls(good, host, bad):
+        judge = CASES[good.case].judge
+        assert not judge(good), (good.case, judge(good))
+        def swap(old, new):
+            assert old in good.serial, old
+            return dataclasses.replace(good, serial=good.serial.replace(old, new))
+        bad = {what: swap(*b) if isinstance(b, tuple) else dataclasses.replace(good, **b) for what, b in bad.items()}
+        for key, value in host.items():
+            bad[f'{key} {value}'] = dataclasses.replace(good, stderr=re.sub(rf'"{key}": \d+', f'"{key}": {value}', good.stderr))
+        if CASES[good.case].judge is not judge_live_stop: bad['no host report'] = dataclasses.replace(good, stderr='natemu: Power(1)\n')
+        for what, r in bad.items(): assert r != good and judge(r), f'{good.case} {what}: passed'
+    report = {'pauses': 2000, 'unmaps': 2000, 'region_seq_moved': 0, 'asked_to_drop': 8000, 'halted_at_unmap': 9}
+    controls(run('live-map', 4, ['LIVE-CHECK cpus=4 rounds=2000 reads=9 wrong=0 mac_wrong=0 parts=1,1,1,1,1 ms=1'], [report]),
+             {'unmaps': 1999, 'region_seq_moved': 2, 'halted_at_unmap': 0},
+             {'wrong read': (' wrong=0', ' wrong=1'), 'wrong on the Mac': ('mac_wrong=0', 'mac_wrong=1'), 'no reads': ('reads=9', 'reads=0'),
+              'a part not played': ('1,1,1,1,1', '1,1,0,1,1'), 'fewer CPUs': ('LIVE-CHECK cpus=4', 'LIVE-CHECK cpus=3'), 'no check': ('LIVE-CHECK', 'LIVE-NOT'),
+              'a LIVE-WRONG line': ('LIVE-CHECK', 'LIVE-WRONG x\nLIVE-CHECK'), 'stopped': {'returncode': 1}})
+    for case, moved, dropped, seq in ('live-move', 500, 400, 0), ('live-reset', 0, 1200, 2), ('live-late', 0, 400, 2):
+        pauses, unmaps = (100 * n for n in LIVE_ROUND[case])
+        steps = report | {'pauses': pauses, 'unmaps': unmaps, 'region_seq_moved': moved, 'asked_to_drop': dropped - (case == 'live-reset')}
+        controls(run(case, 4, [f'LIVE-DONE {case[5:]} cpus=4 rounds=100 reads=9 wrong=0'], [steps]),
+                 {'pauses': pauses - 1, 'unmaps': unmaps - 1, 'region_seq_moved': seq} | ({'asked_to_drop': dropped} if case == 'live-reset' else {}),
+                 {'wrong read': (' wrong=0', ' wrong=1'), 'no reads': ('reads=9', 'reads=0'), 'other steps': (f'DONE {case[5:]}', 'DONE x'),
+                  'not done': ('LIVE-DONE', 'LIVE-NOT'), 'stopped': {'returncode': 1}})
+    stop = 'natemu: live unmap given up: the run ended\n'
+    end = 'natemu: Resident { stop: 48, status: 1, detail: 48 }'
+    controls(run('live-stop', 4, ['LIVE-STOPPING wrong=0'], [], 2, stop + end, 0.5), {},
+             {'wrong read': ('wrong=0', 'wrong=1'), 'no unmap waited': {'stderr': end + '\n'}, 'slow end': {'after_trigger': 4.0},
+              'no trigger': {'after_trigger': None}, 'S5': {'stderr': stop + 'natemu: Power(1)\n', 'returncode': 0}})
+    controls(run('live-rate', 4, ['LIVE-RATE x'] * 4, [report] * 4), {},
+             {'three rates': ('LIVE-RATE x\nLIVE-RATE x\nLIVE-RATE x\n', 'LIVE-RATE x\nLIVE-RATE x\n'), 'a LIVE-WRONG line': ('LIVE-RATE x\n', 'LIVE-WRONG x\nLIVE-RATE x\n')})
+    stopped = run('live-map', 4, ['PLATFORM-LIVE-BARS'], [], 1, LIVE_STOP)
+    assert not judge_live_break(stopped), judge_live_break(stopped)
+    for what in {'returncode': 0}, {'stderr': 'natemu: other\n'}, {'serial': ''}, {'timeout': True}:
+        assert judge_live_break(dataclasses.replace(stopped, **what)), f'live break {what}: passed'
+
+
 def self_check_mapped_bar():
     """mapped-bar's judge on a synthetic passing log and its negative controls, among them what the remap break gives
     (the probe's mapping of the old base still reading the region)."""
@@ -1349,6 +1392,7 @@ def self_check():
     assert any('serio' in e for e in judge(off_bad['PS/2 on'])), judge(off_bad['PS/2 on'])
     self_check_pci_multibar()
     self_check_mapped_bar()
+    self_check_live()
     self_check_display_probe()
     print(f'Init shell syntax, {len(CASES)} case dispatch(es) and {len(bad) + len(platform_bad) + len(off_bad)} negative '
           'judge controls passed; no VM launched.')

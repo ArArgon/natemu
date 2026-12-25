@@ -19,7 +19,7 @@ Every page, one line each. Keep each section sorted; add a page as one line.
 - [design/floating-point.md](design/floating-point.md): x87 and SSE deviations, accurate-mode mechanism, open items.
 - [design/interpreter.md](design/interpreter.md): the boot-time 16/32-bit interpreter: forms, stops, mode transitions.
 - [design/interrupts-smp.md](design/interrupts-smp.md): interrupt controllers, boundary delivery, INIT/SIPI, vCPU limits, memory ordering.
-- [design/memory.md](design/memory.md): shadow paging, page currency, PCID, mapped device memory, open items.
+- [design/memory.md](design/memory.md): shadow paging, page currency, PCID, mapped and live device memory, open items.
 - [design/overview.md](design/overview.md): the whole system in a page, with a link per subsystem.
 - [design/translation.md](design/translation.md): how x86 code becomes ARM64 blocks: fexc, admission, the unified code store, dispatch, 32-bit code, EL1 Tier-0, promotion and Variant C regions.
 
