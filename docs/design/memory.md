@@ -228,7 +228,9 @@ again: what 3D needs for GPU memory. A VM has at most one (the bus refuses a sec
   change what is behind them. A window the Mac's IPA size cannot hold is refused at launch. Without a window nothing is reserved.
 - **The table** (`cache::LiveRegions` in the global area): up to 4096 mappings by window offset, sorted, read by binary search under
   a sequence word. That is the number of blobs the 3D device allows a guest, which may map them all at once (Mesa keeps many of 4 KiB):
-  with fewer places a map would fail that the guest had every right to, and its program with it. The build checks that the table is no smaller. It is separate from the region table, whose every change makes each vCPU then in a device exit have all the others drop their shadows, and drop its own. The guest sees
+  with fewer places a map would fail that the guest had every right to, and its program with it. The build checks that the table is no smaller. The number
+  is not higher because each blob is a descriptor: with 4096, natemu asks for the 10240 that macOS gives a process on a Mac with 8 GB.
+  A program that needs more, or several together, gets "out of memory" for the next blob; Mesa 25.0.7 (Debian 13's) can crash on that, the source of newer ones returns the error. It is separate from the region table, whose every change makes each vCPU then in a device exit have all the others drop their shadows, and drop its own. The guest sees
   exactly the length mapped, in 4 KiB pages; in the pool each mapping has 16 KiB pages of its own, so neighbours never show.
 - **Two writers.** The device thread owns the entries, the PCI bus the window's base. When the base or its decoding changes the bus
   moves the region table's sequence word in the same exit, and today's remap shootdown drops the old shadows.

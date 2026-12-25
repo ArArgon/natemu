@@ -68,6 +68,8 @@ pub(crate) const MAX_BLOBS: usize = 4096;
 const _: () = assert!(MAX_BLOBS <= MAX_LIVE);
 /// The descriptors a run with 3D needs: these and some for everything else, twice over, since the compile cache may keep half.
 const DESCRIPTORS: libc::rlim_t = 2 * (MAX_BLOBS + 8 * MAX_CONTEXTS + 512) as libc::rlim_t;
+// All that macOS gives a process on a Mac with 8 GB (`kern.maxfilesperproc`): with more blobs 3D would not start there.
+const _: () = assert!(DESCRIPTORS <= 10240);
 /// virglrenderer's timelines per context.
 const MAX_RINGS: u32 = 64;
 const MAX_CAPSET: u32 = 4096;
@@ -1222,7 +1224,7 @@ mod tests {
     struct Kept(RefCell<HashMap<u64, LiveMemory>>, Option<Arc<Screen>>);
     impl Place for Kept {
         fn map(&self, offset: u64, _: u64, memory: LiveMemory) -> Result<(), MapError> {
-            self.0.borrow_mut().insert(offset, memory);
+            assert!(self.0.borrow_mut().insert(offset, memory).is_none(), "{offset:#x} is still mapped");
             Ok(())
         }
         fn unmap(&self, offset: u64) -> Result<(), End> {
@@ -1312,8 +1314,9 @@ mod tests {
             unsafe { (*kind, *fd) = (FD_SHM, memory.try_clone().unwrap().into_raw_fd()) };
             0
         }
-        extern "C" fn map_info(_: u32, _: *mut u32) -> c_int {
-            -1
+        extern "C" fn map_info(_: u32, info: *mut u32) -> c_int {
+            unsafe { *info = 1 };
+            0
         }
         pub fn venus(limits: (Duration, Duration)) -> Arc<Venus> {
             use std::os::unix::fs::PermissionsExt;
@@ -1735,6 +1738,44 @@ mod tests {
         guest.send("the rest", blob(1, 8, WINDOW as u32 - 4096));
         assert_eq!(guest.next(), ("the rest", OK));
         finish(&venus, thread);
+    }
+
+    /// The guest maps every blob it may have, is told it is out of memory at the next one, and can do it all again after it gave
+    /// them back, with an unmap first (as Linux does) or without: no mapping stays behind.
+    #[test]
+    fn every_blob_may_be_mapped_and_none_stays_mapped() {
+        const LAST: u32 = MAX_BLOBS as u32;
+        let _one = lock(&fake::ONE);
+        let venus = fake::venus((HOUR, HOUR));
+        let name = CString::new(format!("/natemu-blobs-{}", std::process::id())).unwrap();
+        *lock(&fake::MEMORY) = Some(unsafe {
+            let fd = libc::shm_open(name.as_ptr(), libc::O_RDWR | libc::O_CREAT, 0o600 as c_int);
+            assert!(fd >= 0 && libc::shm_unlink(name.as_ptr()) == 0 && libc::ftruncate(fd, 16384) == 0);
+            OwnedFd::from_raw_fd(fd)
+        });
+        let guest = Guest::new(&venus);
+        guest.context(1);
+        let thread = start(&venus);
+        assert_eq!(guest.next(), ("context", OK));
+        let ask = |label, b, answer| {
+            guest.send(label, b);
+            assert_eq!(guest.next(), (label, answer));
+        };
+        for _ in 0..2 {
+            for r in 1..=LAST {
+                ask("create", blob(1, r, 4096), OK);
+                ask("map", request(kind::MAP_BLOB, 0, &[r, 0, r * 4096, 0]), kind::OK_MAP_INFO);
+            }
+            ask("one more", blob(1, LAST + 1, 4096), cmd::ERR_OUT_OF_MEMORY);
+            for r in 1..=LAST {
+                if r % 2 == 0 {
+                    ask("unmap", request(kind::UNMAP_BLOB, 0, &[r, 0]), OK);
+                }
+                ask("unref", unref(r), OK);
+            }
+        }
+        finish(&venus, thread);
+        *lock(&fake::MEMORY) = None;
     }
 
     /// The real library and render server, without a VM: `cargo test -- --ignored` with the renderer's folder in the file
