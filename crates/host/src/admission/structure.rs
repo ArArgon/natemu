@@ -938,6 +938,8 @@ struct Verifier<'a> {
     bulk: Vec<Range<u32>>,
     /// Stack check runs (fexc --push-run): [`Verifier::aligned`], computed with the code shape (after `stub_checks`).
     aligned_before: Vec<u32>,
+    /// 16-byte alignment from prior `ALIGN` checks (lazy: computed only when a 16-byte store omits both `ALIGN` and `SPLIT`).
+    aligned16_before: Option<Vec<u32>>,
     /// M2 checkpoint C: the loads of the read-only FS/GS records, each proved part of an operand check by `segment_checks`.
     segment_view_reads: Vec<u32>,
 }
@@ -1379,6 +1381,7 @@ impl<'a> Verifier<'a> {
             dispatch,
             bulk: Vec::new(),
             aligned_before: Vec::new(),
+            aligned16_before: None,
             segment_view_reads: Vec::new(),
         };
         // A probing split stub's branch back to its store, and the branch back from the run's end of a top x87 run test:
@@ -2757,6 +2760,24 @@ impl<'a> Verifier<'a> {
             if aligned_by_check && splits.is_empty() && (size <= 16 || size == 32) {
                 continue;
             }
+            // A 16-byte store at `Base + 16*k` whose base is already proven 16-byte aligned by an earlier dominating
+            // `ALIGN` check cannot cross a 4 KiB page either, so it needs neither a duplicate `ALIGN` nor a `SPLIT` stub.
+            if store
+                && size == 16
+                && !bulk
+                && splits.is_empty()
+                && addr.index.is_none()
+                && addr.imm % 16 == 0
+                && addr.base < 31
+                && matches!(self.insn(at), Some(Insn::Mem(m)) if m.form != Form::Pair)
+            {
+                if self.aligned16_before.is_none() {
+                    self.aligned16_before = Some(self.aligned_for(16, false));
+                }
+                if self.aligned16_before.as_ref().unwrap()[at as usize / 4] & (1u32 << addr.base) != 0 {
+                    continue;
+                }
+            }
             // Stack check runs (fexc --push-run): a store of 2, 4 or 8 bytes at base + k*width, its base known 8-byte aligned
             // ([`Verifier::aligned`]), is naturally aligned and stays inside its page: it may have instead of the split check
             // its own stack alignment check, or none.
@@ -2841,16 +2862,23 @@ impl<'a> Verifier<'a> {
     /// with xzr) set D from an aligned N; every other write clears its registers ([`Insn::writes`]), an `svc` all. A branch
     /// target meets the intersection of its sources; a bulk REP STOS loop's back edge clears what the loop writes.
     fn aligned(&self) -> Vec<u32> {
+        self.aligned_for(self.slot() as i64, true)
+    }
+    fn aligned_for(&self, align: i64, include_stack: bool) -> Vec<u32> {
         let n = self.c.code.len() / 4;
         let mut before = vec![0u32; n];
         let mut pending: Vec<Option<u32>> = vec![None; n + 1];
-        // (32-bit code: multiples of 4, and the 32-bit forms `add|sub{s} wD, wN, #imm` and `mov wD, wN` too: the low bits are the same.)
-        let (slot, sf) = (self.slot() as i64, if self.c.bits32 { 0x7fff_ffffu32 } else { !0 });
-        let mut checks: Vec<(u32, u8)> = (0..self.c.stubs.len())
-            .filter(|&i| self.stack_check(i).is_some())
-            .map(|i| (self.checks[i].end, self.c.stubs[i].base_reg))
-            .collect();
-        // An `ALIGN` check (`and x0, xA, #15|#31; cbnz x0, stub`) on `Base + k*slot` also proves `Base` is `slot`-aligned.
+        // (32-bit code: multiples of 4/16, and the 32-bit forms `add|sub{s} wD, wN, #imm` and `mov wD, wN` too: the low bits are the same.)
+        let sf = if self.c.bits32 { 0x7fff_ffffu32 } else { !0 };
+        let mut checks: Vec<(u32, u8)> = if include_stack {
+            (0..self.c.stubs.len())
+                .filter(|&i| self.stack_check(i).is_some())
+                .map(|i| (self.checks[i].end, self.c.stubs[i].base_reg))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // An `ALIGN` check (`and x0, xA, #15|#31; cbnz x0, stub`) on `Base + k*align` also proves `Base` is `align`-aligned.
         for i in 0..self.c.stubs.len() {
             let Some((st, c)) = self.checks.get(i).map(|c| (self.c.stubs[i], *c)) else { continue };
             if st.kind != object::kind::ALIGN || st.imm != 0 || c.cond != Some(CBNZ_X) || c.start != c.end {
@@ -2868,7 +2896,7 @@ impl<'a> Verifier<'a> {
                 let lo = st.insn_native_offset;
                 if let Some((addr, from)) = self.address_in(1, lo, and) {
                     if addr.index.is_none()
-                        && addr.imm % slot == 0
+                        && addr.imm % align == 0
                         && addr.base >= 2
                         && addr.base < 31
                         && !self.written(1 << addr.base, from, c.end)
@@ -2886,7 +2914,7 @@ impl<'a> Verifier<'a> {
             match insn {
                 Insn::Mem(x) if matches!(x.form, Form::Pre | Form::Post) => {
                     if m & bit(u32::from(x.addr.base)) != 0
-                        && i64::from(x.delta) % slot == 0
+                        && i64::from(x.delta) % align == 0
                         && !(x.load && !x.vector && (x.rt == x.addr.base || x.rt2 == Some(x.addr.base)))
                     {
                         next |= bit(u32::from(x.addr.base));
@@ -2895,7 +2923,7 @@ impl<'a> Verifier<'a> {
                 Insn::Data(Some(d)) => {
                     let (rn, rm) = (w >> 5 & 31, w >> 16 & 31);
                     let imm = (w >> 10 & 0xfff) << (12 * (w >> 22 & 1));
-                    if (w & 0x9f80_0000 & sf == 0x9100_0000 & sf && m & bit(rn) != 0 && i64::from(imm) % slot == 0)
+                    if (w & 0x9f80_0000 & sf == 0x9100_0000 & sf && m & bit(rn) != 0 && i64::from(imm) % align == 0)
                         || (w & 0xffe0_ffe0 & sf == 0xaa00_03e0 & sf && m & bit(rm) != 0)
                     {
                         next |= bit(u32::from(d));
@@ -6179,8 +6207,9 @@ mod tests {
             return;
         };
         let path = std::env::temp_dir().join(format!("natemu-nonbulk-str-{}.obj", std::process::id()));
+        // vmovaps [rdi], ymm0 (c5 fc 29 07): non-bulk 32-byte FPR STORE_PAIR.
         let out = std::process::Command::new(fexc)
-            .args(["--hex", "0f2807", "--rip", "0x1000", "--profile", "slice1", "--object"])
+            .args(["--hex", "c5fc2907", "--rip", "0x1000", "--profile", "slice1", "--object"])
             .arg(&path)
             .output()
             .unwrap();
@@ -6191,12 +6220,13 @@ mod tests {
         let sites_at = h.sites_offset as usize;
         let site_size = std::mem::size_of::<object::Site>();
         let idx = (0..h.sites_count as usize)
-            .find(|&i| super::super::record::<object::Site>(&obj, sites_at + i * site_size).kind == object::kind::LOAD_PAIR)
-            .expect("movaps LOAD_PAIR site");
-        let forged = 3u32 | (0 << 4) | (0 << 7) | (1 << 9) | (3 << 12) | (1u32 << 30);
+            .find(|&i| super::super::record::<object::Site>(&obj, sites_at + i * site_size).kind == object::kind::STORE_PAIR)
+            .expect("vmovaps ymm STORE_PAIR site");
+        // STOS (op=1) with lw=3 (8B) on a 32-byte FPR STORE_PAIR passes object::string_completion, then fails shape outside bulk loop.
+        let forged = 4u32 | (1 << 4) | (3 << 7) | (1 << 9) | (3 << 12) | (1u32 << 30);
         let g2 = sites_at + idx * site_size + std::mem::offset_of!(object::Site, guest_offset2);
         obj[g2..g2 + 4].copy_from_slice(&forged.to_le_bytes());
-        let src = [0x0f, 0x28, 0x07];
+        let src = [0xc5, 0xfc, 0x29, 0x07];
         assert!(super::super::admit(&obj, h.guest_rip, &src, u64::MAX, false, false).unwrap().bulk);
         let e = admit((&obj, &src)).unwrap_err();
         assert!(e.contains("outside a bulk REP loop"), "{e}");
@@ -9110,6 +9140,43 @@ mod tests {
         super::super::admit(&obj, 0x10000, &src_bytes, u64::MAX, true, false).expect("unaligned-imm store must admit");
         assert_eq!(count_kind(&obj, object::kind::ALIGN), 1);
         assert_eq!(count_kind(&obj, object::kind::SPLIT), 1);
+
+        // 5. Consecutive 16-byte aligned movaps loads + store off [rbp-96..-48]:
+        //    1 ALIGN stub (at -96), 0 SPLIT stubs (second/third/fourth skip duplicate align & split checks!).
+        let (obj, src_bytes) = compile("0f2845a00f284db00f2855c00f2945d0c3", 0x10000);
+        super::super::admit(&obj, 0x10000, &src_bytes, u64::MAX, true, false).expect("dedup 16B aligned movaps store must admit");
+        assert_eq!(count_kind(&obj, object::kind::ALIGN), 1);
+        assert_eq!(count_kind(&obj, object::kind::SPLIT), 0);
+
+        // 6. COMISS + jbe + COMISS + ja + add eax, 1 + ret (one-sided flag/AXFLAG sinking into cold exits).
+        let p = std::env::temp_dir().join(format!("natemu-comiss-{}.obj", std::process::id()));
+        let hex = "0f2fc176080f2fc2770383c001c3";
+        let out = std::process::Command::new(&fexc)
+            .args(["--hex", hex, "--rip", "0x10000", "--profile", "slice1", "--ext-conds", "4", "--narrow-cmp", "--push-run", "--object"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let obj = std::fs::read(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        let src_bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        super::super::admit(&obj, 0x10000, &src_bytes, u64::MAX, true, false).expect("sunk COMISS flags must admit");
+
+        // 7. Variant C region diamond: COMISS + ja + addss + COMISS + jbe loop + ret (FoldBranch eliminates AXFLAG).
+        let p = std::env::temp_dir().join(format!("natemu-comiss-reg-{}.obj", std::process::id()));
+        let hex = "0f2fc17704f30f58c20f2fc376f2c3";
+        let out = std::process::Command::new(&fexc)
+            .args(["--hex", hex, "--rip", "0x20000", "--profile", "slice1", "--region", "--narrow-cmp", "--push-run", "--object"])
+            .arg(&p)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let obj = std::fs::read(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        let mut page = vec![0u8; 4096];
+        let src_bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        page[..src_bytes.len()].copy_from_slice(&src_bytes);
+        super::super::admit(&obj, 0x20000, &page, u64::MAX, true, false).expect("region COMISS FoldBranch must admit");
     }
 
     #[test]

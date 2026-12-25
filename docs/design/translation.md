@@ -206,10 +206,15 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
 - **Stack checks.** `--push-run` checks page crossing once per run of stack stores on a base known aligned; when it
   fires the instruction runs alone in a step block, and after 16 firings the vCPU's code context changes to code with
   one check per store.
-- **Page-crossing stores & direct-to-SRA loads.** A store that may cross a page has a split check; the stub may probe
-  (`FexcProbes`) and return to its store; the resident completes split stores from the site record. Naturally aligned
-  16-byte SSE/AVX stores (`MOVAPS`/`MOVAPD`/`MOVDQA`/`VMOVAPS`/`VMOVAPD`/`VMOVDQA`) and 32-byte aligned AVX stores
-  elide the redundant split check once aligned (16-byte aligned stores still carry `#GP` alignment checks where required).
+- **Page-crossing stores, direct-to-SRA loads & SSE compare flags.** A store that may cross a page has a split check;
+  the stub may probe (`FexcProbes`) and return to its store; the resident completes split stores from the site record.
+  Naturally aligned 16-byte SSE/AVX moves (`MOVAPS`/`MOVAPD`/`MOVDQA`/`VMOVAPS`/`VMOVAPD`/`VMOVDQA`) emit direct
+  `ldr q`/`str q` (single-copy atomic under required `FEAT_LSE2`) instead of GPR `ldp`/`stp` + `fmov` crossings, elide
+  split checks once aligned, and track 16-byte base alignment (`FexcAligned16Mask`, verified by `Verifier::aligned_for(16, false)`)
+  to skip duplicate `#GP` alignment checks on subsequent `Base + 16k` accesses (32-byte aligned AVX stores likewise
+  elide split checks). `COMISS`/`UCOMISS`/`COMISD`/`UCOMISD` followed by `ja`/`jbe`/`jb`/`jae` fold `axflag` into raw
+  Arm `fcmpe`/`fcmp` branch conditions (`b.gt`/`b.le`/`b.lt`/`b.ge`) when NZCV is dead, and sink `cset x26, vc`,
+  `mov w27, #0`, and `axflag` into single-predecessor cold exits when the other path overwrites flags before any fault.
   32-, 64-, and 128-bit `OP_LOADMEM`/`OP_LOADMEMTSO` loads write directly into the destination SRA register (`x4..x29`
   or `v16..v31`) when the load cannot fault after partial destination corruption (verified by the EL0 4 KiB page-crossing
   fault test `tests/faults/run_fexc_load_sra_fault.py`), and unlocked memory RMWs (`ADD`/`SUB`/`AND`/`OR`/`XOR`/`INC`/

@@ -3565,6 +3565,209 @@ class Slice1AvxOpt(unittest.TestCase):
             code = x86_asm([insn])
             self.assertEqual(words_of(code), words_of(code, '--pe-set'), insn)
 
+    def test_aligned_mov128_direct_q_and_dedup(self):
+        """16-byte aligned MOVAPS/MOVAPD/MOVDQA and VEX.128 VMOVAPS/VMOVAPD/VMOVDQA emit direct ldr/str q
+        (zero GPR ldp/stp + fmov domain crossings), preserve #GP(0) alignment checks, and skip duplicate
+        16-byte alignment checks off the same proven-aligned base."""
+        import verify_precision as vp
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            # 1. Direct ldr/str q (width=16, data_class='fpr'), zero ldp/stp/fmov, #GP(0) align stub preserved.
+            for name, asm_lines in [
+                ('movaps', ['movaps xmm0, [rdi]', 'movaps [rsi], xmm0', 'ret']),
+                ('movapd', ['movapd xmm0, [rdi]', 'movapd [rsi], xmm0', 'ret']),
+                ('movdqa', ['movdqa xmm0, [rdi]', 'movdqa [rsi], xmm0', 'ret']),
+                ('vmovaps128', ['vmovaps xmm0, [rdi]', 'vmovaps [rsi], xmm0', 'ret']),
+                ('vmovapd128', ['vmovapd xmm0, [rdi]', 'vmovapd [rsi], xmm0', 'ret']),
+                ('vmovdqa128', ['vmovdqa xmm0, [rdi]', 'vmovdqa [rsi], xmm0', 'ret']),
+            ]:
+                with self.subTest(name):
+                    d, rc = run(x86_asm(asm_lines), RIP, '--push-run')
+                    self.assertEqual((rc, d['status']), (0, 'ok'), d)
+                    self.assertEqual(vp.verify(d, tdp)[0], [], name)
+                    mem_sites = [s for s in d['sites'] if s['kind'] in ('load', 'store', 'load_pair', 'store_pair') and s['width'] == 16]
+                    self.assertEqual([(s['kind'], s['data_class']) for s in mem_sites], [('load', 'fpr'), ('store', 'fpr')], (name, mem_sites))
+                    self.assertEqual([s['kind'] for s in d['sites']].count('align'), 2, name)
+                    self.assertEqual([s['kind'] for s in d['sites']].count('split'), 0, name)
+                    dis = native_code.disassemble(bytes.fromhex(d['code']['hex']), d['code']['layout']['code_region_end'], tdp)
+                    mnems = [t.split()[0] for t in dis.values()]
+                    self.assertNotIn('ldp', mnems, dis)
+                    self.assertNotIn('stp', [t for t in dis.values() if '[x10' in t or '[x11' in t], dis)
+                    self.assertNotIn('fmov', mnems, dis)
+
+            # 2. Consecutive 16-byte aligned accesses off the same base skip duplicate ALIGN checks (and SPLIT checks).
+            for name, asm_lines, want_align in [
+                ('4x rbp -96,-80,-64,-48', ['movaps xmm0, [rbp-96]', 'movaps xmm1, [rbp-80]', 'movaps xmm2, [rbp-64]', 'movaps [rbp-48], xmm0', 'ret'], 1),
+                ('rbp aligned + add 16', ['movaps xmm0, [rbp]', 'add rbp, 16', 'movaps [rbp], xmm0', 'ret'], 1),
+                ('rbp aligned then misaligned -92', ['movaps xmm0, [rbp-96]', 'movaps xmm1, [rbp-92]', 'ret'], 2),
+                ('rbp aligned + add 8 breaks 16B align', ['movaps xmm0, [rbp]', 'add rbp, 8', 'movaps xmm1, [rbp]', 'ret'], 2),
+            ]:
+                with self.subTest(name):
+                    d, rc = run(x86_asm(asm_lines), RIP, '--push-run')
+                    self.assertEqual((rc, d['status']), (0, 'ok'), d)
+                    self.assertEqual(vp.verify(d, tdp)[0], [], name)
+                    kinds = [s['kind'] for s in d['sites']]
+                    self.assertEqual(kinds.count('align'), want_align, (name, kinds))
+                    self.assertEqual(kinds.count('split'), 0, (name, kinds))
+
+            # 3. Native execution: aligned movaps transfers exact 128-bit values; misaligned movaps branches to brk #4.
+            #    (Use rdi = x11 because exec_words.c uses x9 as its branch trampoline register.)
+            d, rc = run(x86_asm(['movaps xmm0, [rdi-96]', 'movaps [rdi-48], xmm0', 'jmp .Lend', '.Lend:']), RIP, '--push-run')
+            self.assertEqual((rc, d['status']), (0, 'ok'), d)
+            end = d['code']['layout']['code_region_end']
+            raw = bytes.fromhex(d['code']['hex'])[:end]
+            base_words = [int.from_bytes(raw[i:i + 4], 'little') for i in range(4, end, 4)]
+            # Patch svc #1 -> b ok_idx, brk #4 -> b fault_idx.
+            def run_movaps(rdi_off):
+                w = list(base_words)
+                ok_idx = len(w)
+                fault_idx = ok_idx + 1
+                end_idx = fault_idx + 2
+                w.append(0x14000000 | (end_idx - ok_idx))         # b end
+                w.append(0xd2800896)                              # movz x22, #0x44
+                w.append(0x14000000 | (end_idx - fault_idx - 1))  # b end
+                for i, word in enumerate(w[:ok_idx]):
+                    if word == 0xd4000021:                        # svc #1 -> b ok_idx
+                        w[i] = 0x14000000 | (ok_idx - i)
+                    elif word == 0xd4200080:                      # brk #4 -> b fault_idx
+                        w[i] = 0x14000000 | (fault_idx - i)
+                buf = bytearray(8192)
+                payload = bytes.fromhex('0123456789abcdef1032547698badcfe')
+                buf[rdi_off - 96:rdi_off - 80] = payload
+                x_out, v_out, buf_out = native_run(w, ptrs=[(11, rdi_off)], buf=bytes(buf))
+                return x_out[22], v_out[16], buf_out[rdi_off - 48:rdi_off - 32], payload
+
+            fault_flag, xmm0_val, stored, payload = run_movaps(4096)  # aligned (4096 % 16 == 0)
+            self.assertEqual(fault_flag, 0)
+            self.assertEqual(xmm0_val, int.from_bytes(payload, 'little'))
+            self.assertEqual(stored, payload)
+            fault_flag_bad, _, _, _ = run_movaps(4100)                # misaligned (4100 % 16 == 4) -> #GP(0)
+            self.assertEqual(fault_flag_bad, 0x44)
+
+    def test_comiss_flag_sinking_and_branch_folding(self):
+        """COMISS/UCOMISS/COMISD/UCOMISD + ja/jbe/jb/jae eliminate PF/AF/AXFLAG on the hot path
+        (both via FoldBranch in regions and one-sided sinking to cold exits), while preserving exact
+        branch direction and architectural RFLAGS for GT, EQ, LT, and NaN (and keeping AXFLAG for jle)."""
+        import verify_precision as vp
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            # 1. Code-shape check: hot path has fcmpe/fcmp + b.{gt,le,lt,ge} with ZERO cset/mov w27/axflag before branch;
+            #    taken exit restores cset x26, vc; mov w27, #0; axflag before svc #1.
+            for insn, jcc, want_b in [
+                ('comiss xmm0, xmm1', 'ja', 'b.gt'),
+                ('comiss xmm0, xmm1', 'jbe', 'b.le'),
+                ('comiss xmm0, xmm1', 'jb', 'b.lt'),
+                ('comiss xmm0, xmm1', 'jae', 'b.ge'),
+                ('ucomiss xmm0, xmm1', 'ja', 'b.gt'),
+                ('ucomiss xmm0, xmm1', 'jbe', 'b.le'),
+                ('ucomisd xmm0, xmm1', 'jb', 'b.lt'),
+                ('comisd xmm0, xmm1', 'jae', 'b.ge'),
+            ]:
+                with self.subTest((insn, jcc)):
+                    asm = [insn, f'{jcc} .Ltaken', 'add eax, 1', 'jmp .Lfall', '.Ltaken:', '.Lfall:']
+                    d, rc = run(x86_asm(asm), RIP, '--ext-conds', '4', '--narrow-cmp', '--push-run')
+                    self.assertEqual((rc, d['status']), (0, 'ok'), d)
+                    self.assertEqual(vp.verify(d, tdp)[0], [], (insn, jcc))
+                    dis = native_code.disassemble(bytes.fromhex(d['code']['hex']), d['code']['layout']['code_region_end'], tdp)
+                    # Offset 4 must be fcmp/fcmpe and offset 8 must be the folded branch directly!
+                    self.assertTrue(dis[4].startswith(('fcmp ', 'fcmpe ')), dis)
+                    self.assertTrue(dis[8].startswith(want_b + ' '), (insn, jcc, dis))
+                    # Taken target must contain cset x26, vc + mov w27, #0 + axflag before svc #1.
+                    taken_off = int(dis[8].split()[-1], 16)
+                    self.assertEqual(dis[taken_off], 'cset x26, vc', dis)
+                    self.assertEqual(dis[taken_off + 4], 'mov w27, #0x0', dis)
+                    self.assertEqual(dis[taken_off + 8], 'axflag', dis)
+
+            # 2. Negative: comiss + jle MUST keep axflag before b.le (raw Arm b.le is true on LT!).
+            d_le, rc_le = run(x86_asm(['comiss xmm0, xmm1', 'jle .Ltaken', 'add eax, 1', '.Ltaken:', 'ret']),
+                              RIP, '--ext-conds', '4', '--narrow-cmp', '--push-run')
+            self.assertEqual((rc_le, d_le['status']), (0, 'ok'), d_le)
+            self.assertEqual(vp.verify(d_le, tdp)[0], [])
+            dis_le = native_code.disassemble(bytes.fromhex(d_le['code']['hex']), d_le['code']['layout']['code_region_end'], tdp)
+            self.assertEqual(dis_le[12], 'axflag', dis_le)
+
+            # 3. Negative: comiss + jbe followed by faulting load MUST keep PF/AF/AXFLAG before the branch.
+            d_flt, rc_flt = run(x86_asm(['comiss xmm0, xmm1', 'jbe .Ltaken', 'mov eax, [rdi]', '.Ltaken:', 'ret']),
+                                RIP, '--ext-conds', '4', '--narrow-cmp', '--push-run')
+            self.assertEqual((rc_flt, d_flt['status']), (0, 'ok'), d_flt)
+            self.assertEqual(vp.verify(d_flt, tdp)[0], [])
+            dis_flt = native_code.disassemble(bytes.fromhex(d_flt['code']['hex']), d_flt['code']['layout']['code_region_end'], tdp)
+            self.assertEqual(dis_flt[8], 'cset x26, vc', dis_flt)
+            self.assertEqual(dis_flt[12], 'mov w27, #0x0', dis_flt)
+            self.assertEqual(dis_flt[16], 'axflag', dis_flt)
+
+            # 4. Variant C region diamond: FoldBranch eliminates axflag across OP_GUESTOPCODE completely.
+            d_reg, rc_reg = run('0f2fc17704f30f58c20f2fc376f2c3', RIP, '--region', '--narrow-cmp', '--push-run')
+            self.assertEqual((rc_reg, d_reg['status']), (0, 'ok'), d_reg)
+            dis_reg = native_code.disassemble(bytes.fromhex(d_reg['code']['hex']), d_reg['code']['layout']['code_region_end'], tdp)
+            fcmp_off = next(o for o, t in sorted(dis_reg.items()) if t.startswith('fcmpe '))
+            self.assertTrue(dis_reg[fcmp_off + 4].startswith('b.gt '), dis_reg)
+
+            # 5. Native execution across ALL 4 outcomes (GT, EQ, LT, NaN) for comiss/ucomiss/comisd/ucomisd x {ja,jbe,jb,jae,jle}:
+            #    verifies BOTH branch direction AND exact architectural x86 RFLAGS (CF, PF, AF, ZF, SF, OF) at the taken exit!
+            #    x86 COMISx RFLAGS: GT=(0,0,0,0,0,0), EQ=(0,0,0,1,0,0), LT=(1,0,0,0,0,0), UN=(1,1,0,1,0,0) for (CF,PF,AF,ZF,SF,OF).
+            f32 = lambda val: int.from_bytes(struct.pack('<f', val), 'little')
+            f64 = lambda val: int.from_bytes(struct.pack('<d', val), 'little')
+            cases_32 = [('GT', f32(3.0), f32(1.0)), ('EQ', f32(2.0), f32(2.0)),
+                        ('LT', f32(1.0), f32(3.0)), ('NaN', 0x7fc00000, f32(1.0))]
+            cases_64 = [('GT', f64(3.0), f64(1.0)), ('EQ', f64(2.0), f64(2.0)),
+                        ('LT', f64(1.0), f64(3.0)), ('NaN', 0x7ff8000000000000, f64(1.0))]
+            want_taken = {
+                'ja':  {'GT': True,  'EQ': False, 'LT': False, 'NaN': False},
+                'jbe': {'GT': False, 'EQ': True,  'LT': True,  'NaN': True},
+                'jb':  {'GT': False, 'EQ': False, 'LT': True,  'NaN': True},
+                'jae': {'GT': True,  'EQ': True,  'LT': False, 'NaN': False},
+                'jle': {'GT': False, 'EQ': True,  'LT': False, 'NaN': True},
+            }
+            want_flags = {  # (CF, PF, AF, ZF, SF, OF)
+                'GT':  (0, 0, 0, 0, 0, 0),
+                'EQ':  (0, 0, 0, 1, 0, 0),
+                'LT':  (1, 0, 0, 0, 0, 0),
+                'NaN': (1, 1, 0, 1, 0, 0),
+            }
+            for insn, outcomes in [
+                ('comiss xmm0, xmm1', cases_32),
+                ('ucomiss xmm0, xmm1', cases_32),
+                ('comisd xmm0, xmm1', cases_64),
+                ('ucomisd xmm0, xmm1', cases_64),
+            ]:
+                for jcc in ('ja', 'jbe', 'jb', 'jae', 'jle'):
+                    asm = [insn, f'{jcc} .Ltaken', 'add eax, 1', 'jmp .Lfall', '.Ltaken:', '.Lfall:']
+                    d, rc = run(x86_asm(asm), RIP, '--ext-conds', '4', '--narrow-cmp', '--push-run')
+                    self.assertEqual((rc, d['status']), (0, 'ok'), d)
+                    end = d['code']['layout']['code_region_end']
+                    raw = bytes.fromhex(d['code']['hex'])[:end]
+                    w = [int.from_bytes(raw[i:i + 4], 'little') for i in range(4, end, 4)]
+                    # Find taken vs fallthrough RIPs from relocations (the taken exit has RIP == entry + bytes_translated).
+                    # Patch every `svc #1` to branch to a tail that captures `mrs x22, nzcv` and returns.
+                    cap_idx = len(w)
+                    w.append(0xd53b4216)  # mrs x22, nzcv
+                    for i in range(cap_idx):
+                        if w[i] == 0xd4000021:
+                            w[i] = 0x14000000 | (cap_idx - i)
+                    # Determine exact fallthrough vs taken RIP:
+                    # add eax, 1 sets eax = 1 on fallthrough (eax starts at 0).
+                    for label, a_bits, b_bits in outcomes:
+                        x_in = [0] * 32
+                        x_in[26] = 0x55  # poison PF
+                        x_in[27] = 0xaa  # poison AF
+                        v_in = [0] * 32
+                        v_in[16] = a_bits
+                        v_in[17] = b_bits
+                        x_out, _, _ = native_run(w, x=x_in, v=v_in)
+                        taken = (x_out[4] == 0)  # eax == 0 iff branch taken (skipped `add eax, 1`)
+                        self.assertEqual(taken, want_taken[jcc][label], (insn, jcc, label, x_out[0], x_out[4]))
+                        if taken:
+                            nzcv = x_out[22]
+                            # Decode FEX canonical exit flags (cf_inverted=True):
+                            cf = ((nzcv >> 29) & 1) ^ 1
+                            zf = (nzcv >> 30) & 1
+                            sf = (nzcv >> 31) & 1
+                            of = (nzcv >> 28) & 1
+                            pf = 1 if bin(x_out[26] & 0xff).count('1') % 2 == 0 else 0
+                            af = ((x_out[26] ^ x_out[27]) >> 4) & 1
+                            self.assertEqual((cf, pf, af, zf, sf, of), want_flags[label], (insn, jcc, label, hex(nzcv), hex(x_out[26]), hex(x_out[27])))
+
 
 if __name__ == '__main__':
     unittest.main()
