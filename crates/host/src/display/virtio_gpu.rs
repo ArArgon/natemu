@@ -24,16 +24,18 @@
 //! 16384 pages, the cap itself, and a larger `vram_mib` leaves Windows unable to show anything); a request's readable part at most [`MAX_REQUEST`] bytes. Over a cap:
 //! `ERR_OUT_OF_MEMORY`.
 //!
+//! **3D.** With `debug.display.venus` the scanout may show a blob, which the 3D thread copies ([`Screen`], [`super::venus`]).
+//!
 //! **Threads and locks.** Requests run on the device's owner thread under the model's own lock ([`Owner`]), which
 //! reads guest RAM (the virtio state lock) while held. [`Model::reset`] runs under the virtio state lock after every
 //! request of the closed incarnation retired: it only bumps the incarnation (the owner forgets resources at its next
 //! request), clears `events_read` and publishes the reset (the picture back to the fallback, the cursor hidden) under
 //! the present object's writer lock. `set_size` runs on the control thread and calls the port's `config_changed` with
-//! no lock of the model held. Lock order: model owner lock, then virtio state lock, then the present writer lock, then
-//! the display's published mode; nothing takes them the other way.
+//! no lock of the model held. Lock order: model owner lock, then virtio state lock, then the screen's turn, then the
+//! present writer lock, then the display's published mode; nothing takes them the other way.
 use super::{Mode, edid, venus::{self, Venus}};
 use crate::execution::io::MAX_BYTES;
-use crate::pci::configuration::PciClassCode;
+use crate::pci::{configuration::PciClassCode, live::LiveMemory};
 use crate::shared::{KIND_PRESENT, PAGE, Shared};
 use crate::virtio::{Direction, GuestReader, Model, ModelPort, QueueSpec, Read, Reply};
 use std::collections::HashMap;
@@ -68,6 +70,7 @@ pub mod cmd {
     pub const RESOURCE_ATTACH_BACKING: u32 = 0x0106;
     pub const RESOURCE_DETACH_BACKING: u32 = 0x0107;
     pub const GET_EDID: u32 = 0x010a;
+    pub const SET_SCANOUT_BLOB: u32 = 0x010d;
     pub const UPDATE_CURSOR: u32 = 0x0300;
     pub const MOVE_CURSOR: u32 = 0x0301;
     pub const OK_NODATA: u32 = 0x1100;
@@ -191,6 +194,9 @@ impl Rect {
         let (r, b) = (self.right().min(o.right()), self.bottom().min(o.bottom()));
         (u64::from(x) < r && u64::from(y) < b).then(|| Rect { x, y, w: (r - u64::from(x)) as u32, h: (b - u64::from(y)) as u32 })
     }
+    fn empty(&self) -> bool {
+        self.w == 0 || self.h == 0
+    }
     fn union(&self, o: &Rect) -> Rect {
         let (x, y) = (self.x.min(o.x), self.y.min(o.y));
         let (r, b) = (self.right().max(o.right()), self.bottom().max(o.bottom()));
@@ -276,8 +282,8 @@ impl Present {
     pub fn mode(&self, width: u32, height: u32, big_endian: bool) -> Mode {
         Mode { width, height, stride: self.stride() as u32, offset: HEADER_LEN, big_endian, present: true }
     }
-    /// Pixels at (`x`, `y`) of the picture (owner thread only, outside the seqlock: a reader may see them torn, and the
-    /// next flush heals them).
+    /// Pixels at (`x`, `y`) of the picture (the owner thread, or the 3D thread as [`Screen`] orders them; outside the seqlock: a
+    /// reader may see them torn, and the next flush heals them).
     fn write_pixels(&self, x: u32, y: u32, bytes: &[u8]) {
         self.shared.write_data(u64::from(y) * self.stride() + u64::from(x) * 4, bytes);
     }
@@ -368,6 +374,82 @@ impl Present {
     }
 }
 
+/// How a blob holds a picture (`SET_SCANOUT_BLOB`), checked against the blob's size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub offset: u32,
+    pub big_endian: bool,
+}
+impl Layout {
+    /// Where the picture ends in the blob.
+    pub fn end(&self) -> u64 {
+        u64::from(self.offset) + u64::from(self.stride) * u64::from(self.height - 1) + u64::from(self.width) * 4
+    }
+}
+/// A flush of a blob, for the 3D thread: `area` of the blob's picture, of which the screen shows `rect`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Show {
+    layout: Layout,
+    rect: Rect,
+    area: Rect,
+    turn: u64,
+}
+impl Show {
+    pub fn end(&self) -> u64 {
+        self.layout.end()
+    }
+    /// Nothing of `earlier` would be left on the screen after this one.
+    pub fn replaces(&self, earlier: &Show) -> bool {
+        self.turn == earlier.turn && self.area == self.rect
+    }
+}
+/// The present object as the 3D thread writes it. The owner thread writes it too, for 2D resources: a turn is a stretch in which the
+/// scanout shows blobs, and once it is over (another scanout, or a reset) a flush still queued writes nothing more.
+pub struct Screen {
+    present: Arc<Present>,
+    shown: Shown,
+    stats: Arc<Stats>,
+    turn: Mutex<u64>,
+}
+/// Told the shown virtio mode, or `None` when the picture returns to the fallback.
+type Shown = Arc<dyn Fn(Option<Mode>) + Send + Sync>;
+/// The most a blob's flush copies before it lets another take the screen's lock.
+const BAND: u64 = 1 << 20;
+impl Screen {
+    fn end_turn(&self) {
+        *lock(&self.turn) += 1;
+    }
+    /// Copies and publishes a flush, `memory` being its blob's, at least [`Layout::end`] long. False: its turn is over.
+    pub fn show(&self, s: &Show, memory: &LiveMemory) -> bool {
+        let (row, stride) = (u64::from(s.area.w) * 4, u64::from(s.layout.stride));
+        let mut buf = vec![0u8; row as usize];
+        let (mut y, end) = (s.area.y, s.area.y + s.area.h);
+        loop {
+            let turn = lock(&self.turn);
+            if *turn != s.turn {
+                return false;
+            }
+            for _ in 0..(BAND / row).max(1).min(u64::from(end - y)) {
+                memory.read(u64::from(s.layout.offset) + u64::from(y) * stride + u64::from(s.area.x) * 4, &mut buf);
+                self.present.write_pixels(s.area.x - s.rect.x, y - s.rect.y, &buf);
+                y += 1;
+            }
+            if y == end {
+                self.stats.bytes.fetch_add(row * u64::from(s.area.h), Relaxed);
+                self.stats.flushes.fetch_add(1, Relaxed);
+                let damage = Rect { x: s.area.x - s.rect.x, y: s.area.y - s.rect.y, ..s.area };
+                if let Some(mode) = self.present.publish_flush(s.rect.w, s.rect.h, s.layout.big_endian, damage, Instant::now()) {
+                    (self.shown)(Some(mode));
+                }
+                return true;
+            }
+        }
+    }
+}
+
 /// A 2D resource: its format, size and backing (guest-physical address, length), with each entry's start in the
 /// resource's bytes.
 struct Resource {
@@ -414,6 +496,8 @@ struct Scanout {
     resource: u32,
     rect: Rect,
     needs_all: bool,
+    /// The resource is a blob, and holds its picture so.
+    blob: Option<Layout>,
 }
 
 /// What the owner thread keeps (under the model's owner lock).
@@ -468,9 +552,9 @@ pub struct VirtioGpu {
     present: Arc<Present>,
     /// 3D commands' half (`debug.display.venus`).
     venus: Option<Arc<Venus>>,
-    /// Told the shown virtio mode, or `None` when the picture returns to the fallback.
-    shown: Box<dyn Fn(Option<Mode>) + Send + Sync>,
-    pub stats: Stats,
+    screen: Arc<Screen>,
+    shown: Shown,
+    pub stats: Arc<Stats>,
     /// Tests only: the time flushes see (`None`, the default, is the clock), so a damage union's age is not wall time.
     #[cfg(test)]
     frozen: Mutex<Option<Instant>>,
@@ -495,6 +579,8 @@ impl VirtioGpu {
         shown: Box<dyn Fn(Option<Mode>) + Send + Sync>,
     ) -> crate::Result<Arc<VirtioGpu>> {
         let queue = |max| QueueSpec { max, direction: Direction::DeviceReads, stream: false };
+        let (present, stats, shown) = (Arc::new(Present::new(max)?), Arc::new(Stats::default()), Shown::from(shown));
+        let screen = Screen { present: present.clone(), shown: shown.clone(), stats: stats.clone(), turn: Mutex::new(0) };
         Ok(Arc::new(VirtioGpu {
             queues: [queue(256), queue(16)],
             max,
@@ -503,13 +589,18 @@ impl VirtioGpu {
             port: Mutex::new(None),
             incarnation: AtomicU64::new(0),
             owner: Mutex::new(Owner::default()),
-            present: Arc::new(Present::new(max)?),
+            present,
             venus,
+            screen: Arc::new(screen),
             shown,
-            stats: Stats::default(),
+            stats,
             #[cfg(test)]
             frozen: Mutex::new(None),
         }))
+    }
+    /// What the 3D thread shows blobs on.
+    pub fn screen(&self) -> &Arc<Screen> {
+        &self.screen
     }
     /// The 3D half, whose thread the run starts ([`Venus::run`]).
     pub fn venus(&self) -> Option<&Arc<Venus>> {
@@ -663,7 +754,7 @@ impl VirtioGpu {
                 if rect.w == 0 || rect.h == 0 || !rect.inside(r.width, r.height) || rect.w > self.max.0 || rect.h > self.max.1 {
                     return reply(b, cmd::ERR_INVALID_PARAMETER);
                 }
-                o.scanout = Some(Scanout { resource: id, rect, needs_all: true });
+                o.scanout = Some(Scanout { resource: id, rect, needs_all: true, blob: None });
                 reply(b, cmd::OK_NODATA)
             }
             cmd::TRANSFER_TO_HOST_2D if need(32) => {
@@ -738,6 +829,51 @@ impl VirtioGpu {
         }
     }
 
+    /// `SET_SCANOUT_BLOB`: rectangle, scanout, resource, width, height, format, padding, four strides, four offsets.
+    fn set_scanout_blob(&self, v: &Venus, o: &mut Owner, b: &[u8]) -> Result<(), venus::Refusal> {
+        let refuse = |kind, why: String| Err(venus::Refusal::new(kind, why));
+        if b.len() < HDR + 72 {
+            return refuse(cmd::ERR_INVALID_PARAMETER, format!("{} bytes of 72", b.len() - HDR));
+        }
+        let word = |at| u32_at(b, HDR + at);
+        let (rect, id, format) = (rect_at(b, HDR), word(20), word(32));
+        if word(16) != 0 {
+            return refuse(cmd::ERR_INVALID_SCANOUT_ID, format!("scanout {}", word(16)));
+        }
+        if id == 0 {
+            o.scanout = None;
+            self.screen.end_turn();
+            return Ok(());
+        }
+        let Some(size) = v.blob_size(id) else { return refuse(cmd::ERR_INVALID_RESOURCE_ID, format!("no blob {id}")) };
+        let big_endian = match format {
+            format::B8G8R8A8 | format::B8G8R8X8 => false,
+            format::A8R8G8B8 | format::X8R8G8B8 => true,
+            _ => return refuse(cmd::ERR_INVALID_PARAMETER, format!("format {format}")),
+        };
+        let l = Layout { width: word(24), height: word(28), stride: word(40), offset: word(56), big_endian };
+        let sides = (1..=MAX_SIDE).contains(&l.width) && (1..=MAX_SIDE).contains(&l.height);
+        if !sides || l.stride % 4 != 0 || l.offset % 4 != 0 || l.stride < l.width * 4 || l.end() > size {
+            return refuse(cmd::ERR_INVALID_PARAMETER, format!("{l:?} in blob {id} of {size:#x} bytes"));
+        }
+        if rect.empty() || !rect.inside(l.width, l.height) || rect.w > self.max.0 || rect.h > self.max.1 {
+            return refuse(cmd::ERR_INVALID_PARAMETER, format!("{rect:?} of {}x{}", l.width, l.height));
+        }
+        o.scanout = Some(Scanout { resource: id, rect, needs_all: true, blob: Some(l) });
+        Ok(())
+    }
+    /// `RESOURCE_FLUSH` of a blob: what the 3D thread is to copy, if the scanout shows any of it.
+    fn flush_blob(&self, o: &mut Owner, id: u32, rect: Rect) -> Result<Option<Show>, venus::Refusal> {
+        let Some(sc) = o.scanout.as_mut().filter(|s| s.resource == id) else { return Ok(None) };
+        let Some(layout) = sc.blob else { return Ok(None) };
+        if !rect.inside(layout.width, layout.height) {
+            return Err(venus::Refusal::new(cmd::ERR_INVALID_PARAMETER, format!("{rect:?} of {}x{}", layout.width, layout.height)));
+        }
+        let area = if std::mem::take(&mut sc.needs_all) { Some(sc.rect) } else { rect.intersect(&sc.rect) };
+        let turn = *lock(&self.screen.turn);
+        Ok(area.map(|area| Show { layout, rect: sc.rect, area, turn }))
+    }
+
     /// One control command with 3D offered: a 3D one, or a blob's unref, goes to the 3D thread, which answers it; the rest is
     /// [`VirtioGpu::control`]'s, answered at once unless its fence must wait for 3D commands before it.
     fn control_3d(&self, v: &Arc<Venus>, o: &mut Owner, b: &[u8], overflow: bool, guest: &mut dyn GuestReader) -> Reply {
@@ -755,7 +891,29 @@ impl VirtioGpu {
             }
             Some(Ok(command)) => command,
             Some(Err(refusal)) => venus::Command::Done(v.refused(b, &refusal)),
-            None if kind == cmd::RESOURCE_UNREF && v.is_blob(id) => venus::Command::Unref { resource: id },
+            None if kind == cmd::RESOURCE_UNREF && v.is_blob(id) => {
+                // (What of it is flushed already is still shown: that is queued before this.)
+                o.scanout = o.scanout.filter(|s| s.resource != id);
+                venus::Command::Unref { resource: id }
+            }
+            None if kind == cmd::SET_SCANOUT_BLOB => venus::Command::Done(match self.set_scanout_blob(v, o, b) {
+                Ok(()) => reply(b, cmd::OK_NODATA),
+                Err(refusal) => v.refused(b, &refusal),
+            }),
+            None if kind == cmd::RESOURCE_FLUSH && b.len() >= HDR + 24 && v.is_blob(u32_at(b, HDR + 16)) => {
+                match self.flush_blob(o, u32_at(b, HDR + 16), rect_at(b, HDR)) {
+                    Ok(Some(show)) => venus::Command::Show { resource: u32_at(b, HDR + 16), show },
+                    Ok(None) => venus::Command::Done(reply(b, cmd::OK_NODATA)),
+                    Err(refusal) => venus::Command::Done(v.refused(b, &refusal)),
+                }
+            }
+            None if kind == cmd::SET_SCANOUT => {
+                let r = self.control(o, b, false, guest);
+                if o.scanout.is_none_or(|s| s.blob.is_none()) {
+                    self.screen.end_turn();
+                }
+                venus::Command::Done(r)
+            }
             None if kind == cmd::RESOURCE_CREATE_2D && v.is_blob(id) => venus::Command::Done(reply(b, cmd::ERR_INVALID_RESOURCE_ID)),
             None => venus::Command::Done(self.control(o, b, false, guest)),
         };
@@ -937,6 +1095,7 @@ impl Model for VirtioGpu {
         *lock(&self.port) = None;
         if let Some(v) = &self.venus {
             v.reset();
+            self.screen.end_turn();
         }
         if self.present.publish_disabled() {
             (self.shown)(None);

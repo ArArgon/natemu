@@ -21,10 +21,15 @@
 //! then kills the server), the thread starts the library anew, and every context there was is dead. The guest's numbers are bounded
 //! before the library sees them.
 //!
+//! **The screen.** A framebuffer over a blob is copied to the present object by the 3D thread ([`Screen::show`]), from a view of
+//! the blob of our own, at the guest's flush: after the commands before it, and so before the blob's unref. Nothing here waits for
+//! the GPU: no command says which work a picture needs, and Linux sends the flush without a fence. The guest program must wait
+//! before it flips; Mesa's swapchains do.
+//!
 //! **Reset and end.** A device reset arrives in a vCPU's exit: [`Venus::reset`] drops what is queued and kills the render server,
 //! so that no library call goes on waiting for it, and leaves the rest to the thread, which empties the window and starts the
 //! library and a server anew before it takes a later command. The end of a run ([`Venus::stop`]) kills the server too.
-use super::virtio_gpu::{FLAG_RING, HDR, cmd, reply, u32_at, u64_at};
+use super::virtio_gpu::{FLAG_RING, HDR, Screen, Show, cmd, reply, u32_at, u64_at};
 use crate::execution::io::{Drops, Revoked};
 use crate::pci::live::{LiveMemory, MapError, Vm, Window};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -96,12 +101,19 @@ pub enum Command {
     Map { resource: u32, offset: u64 },
     Unmap { resource: u32 },
     Unref { resource: u32 },
+    /// A flush of a blob the scanout shows.
+    Show { resource: u32, show: Show },
     /// A 2D command already carried out, with its reply ([`Venus::after_queued`]).
     Done(Vec<u8>),
 }
 /// Why a command is refused: the error reply's type, and what the log says.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal(u32, String);
+impl Refusal {
+    pub fn new(kind: u32, why: String) -> Refusal {
+        Refusal(kind, why)
+    }
+}
 type Outcome<T> = Result<T, Refusal>;
 fn refuse<T>(kind: u32, why: impl Into<String>) -> Outcome<T> {
     Err(Refusal(kind, why.into()))
@@ -332,8 +344,8 @@ struct Queue {
     /// The library has been given a command since it started: a reset has something to undo.
     used: bool,
     stop: bool,
-    /// The blob resources there are or will be once the queue is empty, and the job that creates each.
-    blobs: HashMap<u32, u64>,
+    /// The blob resources there are or will be once the queue is empty: the job that creates each, and its size.
+    blobs: HashMap<u32, (u64, u64)>,
 }
 
 /// The library call the 3D thread is in.
@@ -398,7 +410,10 @@ impl Venus {
     }
     /// Whether `resource` is a blob, as the queued commands leave it.
     pub fn is_blob(&self, resource: u32) -> bool {
-        lock(&self.queue).blobs.contains_key(&resource)
+        self.blob_size(resource).is_some()
+    }
+    pub fn blob_size(&self, resource: u32) -> Option<u64> {
+        lock(&self.queue).blobs.get(&resource).map(|b| b.1)
     }
     /// Queues a command of the owner thread's; `header` is the request's.
     pub fn submit(&self, header: &[u8], command: Command, answer: Answer) {
@@ -412,8 +427,8 @@ impl Venus {
             Command::CreateBlob { resource, .. } if q.blobs.contains_key(&resource) => {
                 Some(Refusal(cmd::ERR_INVALID_RESOURCE_ID, format!("resource {resource} is there already")))
             }
-            Command::CreateBlob { resource, .. } => {
-                q.blobs.insert(resource, number);
+            Command::CreateBlob { resource, size, .. } => {
+                q.blobs.insert(resource, (number, size));
                 None
             }
             Command::Unref { resource } => {
@@ -556,8 +571,8 @@ impl Venus {
     }
 
     /// The 3D thread: serves the queue until the run ends (`cancel`, or [`Venus::stop`]). `window` is where the guest sees blobs.
-    pub fn run(&self, vm: Vm, window: &Window, irqs: &crate::irq::Irqs, cancel: &AtomicBool) -> crate::Result<()> {
-        self.serve(&Live { vm, window, irqs, cancel }, cancel)
+    pub fn run(&self, vm: Vm, window: &Window, irqs: &crate::irq::Irqs, screen: &Screen, cancel: &AtomicBool) -> crate::Result<()> {
+        self.serve(&Live { vm, window, irqs, screen, cancel }, cancel)
     }
     fn serve(&self, place: &dyn Place, cancel: &AtomicBool) -> crate::Result<()> {
         let done = AtomicBool::new(false);
@@ -638,12 +653,14 @@ trait Place {
     fn clear(&self) -> Result<(), End>;
     /// Keeps the VM from ending while every vCPU is halted. (A command not yet answered does so by itself.)
     fn busy(&self) -> Option<crate::irq::Busy>;
+    fn show(&self, show: &Show, memory: &LiveMemory);
 }
 /// The running VM's window.
 struct Live<'a> {
     vm: Vm<'a>,
     window: &'a Window,
     irqs: &'a crate::irq::Irqs,
+    screen: &'a Screen,
     cancel: &'a AtomicBool,
 }
 impl Live<'_> {
@@ -673,6 +690,9 @@ impl Place for Live<'_> {
     fn busy(&self) -> Option<crate::irq::Busy> {
         Some(self.irqs.busy())
     }
+    fn show(&self, show: &Show, memory: &LiveMemory) {
+        self.screen.show(show, memory);
+    }
 }
 
 /// A reply header of `kind`: [`reply`]'s, with the ring flag echoed too.
@@ -684,6 +704,8 @@ fn answer_header(header: &[u8], kind: u32) -> Vec<u8> {
 fn name(command: u32) -> String {
     match command {
         cmd::RESOURCE_UNREF => "RESOURCE_UNREF",
+        cmd::RESOURCE_FLUSH => "RESOURCE_FLUSH",
+        cmd::SET_SCANOUT_BLOB => "SET_SCANOUT_BLOB",
         kind::GET_CAPSET_INFO => "GET_CAPSET_INFO",
         kind::GET_CAPSET => "GET_CAPSET",
         kind::CREATE_BLOB => "RESOURCE_CREATE_BLOB",
@@ -704,6 +726,8 @@ struct Blob {
     size: u64,
     /// Where the guest sees it.
     mapped: Option<u64>,
+    /// Our own view of it, once the screen showed it: it need not be mapped, and its context may be gone.
+    seen: Option<LiveMemory>,
 }
 /// A reply on a ring, waiting for its fence, or only for its turn behind the ring's earlier ones: Linux takes a fence's reply for
 /// all before it on the ring.
@@ -854,7 +878,7 @@ impl Thread<'_> {
             Err(refusal) => {
                 // The blob the owner counted on is not there.
                 let mut q = lock(&self.venus.queue);
-                if let Some(resource) = created.filter(|r| q.blobs.get(r) == Some(&number)) {
+                if let Some(resource) = created.filter(|r| q.blobs.get(r).is_some_and(|b| b.0 == number)) {
                     q.blobs.remove(&resource);
                 }
                 drop(q);
@@ -1007,10 +1031,16 @@ impl Thread<'_> {
                 if made != 0 {
                     return Ok(refuse(cmd::ERR_UNSPEC, format!("no blob {resource} of memory {id:#x}, {size:#x} bytes: {made}")));
                 }
-                self.blobs.insert(resource, Blob { flags, size, mapped: None });
+                self.blobs.insert(resource, Blob { flags, size, mapped: None, seen: None });
                 ok
             }
             Command::Map { resource, offset } => Ok(self.map(resource, offset)),
+            Command::Show { resource, show } => {
+                if let Err(e) = self.see(resource, &show) {
+                    return Ok(Err(e));
+                }
+                ok
+            }
             Command::Unmap { resource } => {
                 let at = match self.blob(resource) {
                     Ok(blob) => blob.mapped,
@@ -1035,6 +1065,25 @@ impl Thread<'_> {
             }
         }
     }
+    fn see(&mut self, resource: u32, show: &Show) -> Outcome<()> {
+        // Linux ends a page flip without waiting for its flush, so a program faster than the copies queues many: only the newest
+        // picture is worth one, and the other 3D commands wait less. (Such a program still draws into a buffer being copied.)
+        let replaced = |job: &Job| matches!(&job.command, Command::Show { show: later, .. } if later.replaces(show));
+        if lock(&self.venus.queue).jobs.iter().any(replaced) {
+            return Ok(());
+        }
+        let (library, place) = (self.renderer.as_ref().map(|_| &self.venus.library), self.place);
+        let blob = self.blob(resource)?;
+        if show.end() > blob.size {
+            return parameter(format!("blob {resource} is shorter than its picture"));
+        }
+        if blob.seen.is_none() {
+            let Some(library) = library else { return refuse(cmd::ERR_UNSPEC, "the renderer did not start") };
+            blob.seen = Some(memory(library, resource, blob.size)?);
+        }
+        place.show(show, blob.seen.as_ref().unwrap());
+        Ok(())
+    }
     fn map(&mut self, resource: u32, offset: u64) -> Outcome<(u32, Vec<u8>)> {
         let (venus, place) = (self.venus, self.place);
         let Some(library) = self.renderer.as_ref().map(|_| &venus.library) else {
@@ -1044,24 +1093,12 @@ impl Thread<'_> {
         if blob.flags & MAPPABLE == 0 || blob.mapped.is_some() {
             return parameter(format!("blob {resource} is mapped already, or was not made to be"));
         }
-        let (mut info, mut kind, mut fd) = (0, 0, -1);
-        // SAFETY: as `command`; the descriptor is a new one, ours.
-        let (exported, fd) = unsafe {
-            let exported = (library.export_blob)(resource, &mut kind, &mut fd);
-            (exported, (exported == 0 && fd >= 0).then(|| OwnedFd::from_raw_fd(fd)))
-        };
-        let Some(fd) = fd else {
-            return refuse(cmd::ERR_UNSPEC, format!("blob {resource} has no descriptor: {exported}"));
-        };
-        if kind != FD_SHM {
-            return refuse(cmd::ERR_UNSPEC, format!("blob {resource}: descriptor type {kind}, not shared memory"));
-        }
+        let mut info = 0;
+        let memory = memory(library, resource, blob.size)?;
         // SAFETY: as `command`.
         if unsafe { (library.map_info)(resource, &mut info) } != 0 {
             return refuse(cmd::ERR_UNSPEC, format!("blob {resource} has no caching type"));
         }
-        // (The object is as long as the blob, up to the Mac's next page: checked there.)
-        let memory = LiveMemory::from_fd(fd, blob.size).map_err(|e| Refusal(cmd::ERR_UNSPEC, e))?;
         if let Err(e) = place.map(offset, blob.size, memory) {
             let kind = match e {
                 MapError::BadRange | MapError::Overlap => cmd::ERR_INVALID_PARAMETER,
@@ -1074,6 +1111,23 @@ impl Thread<'_> {
         Ok((kind::OK_MAP_INFO, [info & 0xf, 0].iter().flat_map(|w: &u32| w.to_le_bytes()).collect()))
     }
 }
+/// A blob's memory.
+fn memory(library: &Library, resource: u32, size: u64) -> Outcome<LiveMemory> {
+    let (mut kind, mut fd) = (0, -1);
+    // SAFETY: as `Thread::command`; the descriptor is a new one, ours.
+    let (exported, fd) = unsafe {
+        let exported = (library.export_blob)(resource, &mut kind, &mut fd);
+        (exported, (exported == 0 && fd >= 0).then(|| OwnedFd::from_raw_fd(fd)))
+    };
+    let Some(fd) = fd else {
+        return refuse(cmd::ERR_UNSPEC, format!("blob {resource} has no descriptor: {exported}"));
+    };
+    if kind != FD_SHM {
+        return refuse(cmd::ERR_UNSPEC, format!("blob {resource}: descriptor type {kind}, not shared memory"));
+    }
+    // (The object is as long as the blob, up to the Mac's next page: checked there.)
+    LiveMemory::from_fd(fd, size).map_err(|e| Refusal(cmd::ERR_UNSPEC, e))
+}
 /// The Venus capability set's number, greatest version and size; no size if the library has none (or one too large).
 fn capset(library: &Library) -> (u32, u32, u32) {
     let (mut version, mut size) = (0, 0);
@@ -1085,6 +1139,8 @@ fn capset(library: &Library) -> (u32, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::display::virtio_gpu::{VirtioGpu, field};
+    use crate::virtio::{GuestReader, Model, Read, Reply};
     use std::cell::RefCell;
     use std::sync::mpsc::{Receiver, channel};
 
@@ -1148,7 +1204,7 @@ mod tests {
 
     /// Keeps what is mapped, by offset.
     #[derive(Default)]
-    struct Kept(RefCell<HashMap<u64, LiveMemory>>);
+    struct Kept(RefCell<HashMap<u64, LiveMemory>>, Option<Arc<Screen>>);
     impl Place for Kept {
         fn map(&self, offset: u64, _: u64, memory: LiveMemory) -> Result<(), MapError> {
             self.0.borrow_mut().insert(offset, memory);
@@ -1164,6 +1220,11 @@ mod tests {
         }
         fn busy(&self) -> Option<crate::irq::Busy> {
             None
+        }
+        fn show(&self, show: &Show, memory: &LiveMemory) {
+            if let Some(screen) = &self.1 {
+                screen.show(show, memory);
+            }
         }
     }
     /// A library that keeps its render server's socket (a `cat` holds the other end) and, as the real one, waits on it for ever
@@ -1231,8 +1292,12 @@ mod tests {
         extern "C" fn create_blob(args: *const BlobArgs) -> c_int {
             if unsafe { (*args).id } == u64::from(NO_SUCH_MEMORY) { -1 } else { 0 }
         }
-        extern "C" fn export_blob(_: u32, _: *mut u32, _: *mut c_int) -> c_int {
-            -1
+        /// Every blob's memory, if a test has given one.
+        pub static MEMORY: Mutex<Option<OwnedFd>> = Mutex::new(None);
+        extern "C" fn export_blob(_: u32, kind: *mut u32, fd: *mut c_int) -> c_int {
+            let Some(memory) = &*lock(&MEMORY) else { return -1 };
+            unsafe { (*kind, *fd) = (FD_SHM, memory.try_clone().unwrap().into_raw_fd()) };
+            0
         }
         extern "C" fn map_info(_: u32, _: *mut u32) -> c_int {
             -1
@@ -1301,6 +1366,187 @@ mod tests {
     const OK: u32 = cmd::OK_NODATA;
     const FAILED: u32 = cmd::ERR_UNSPEC;
 
+    /// A display with 3D, its blobs all one shared memory whose word i is i, driven as the guest does.
+    struct Screened {
+        gpu: Arc<VirtioGpu>,
+        venus: Arc<Venus>,
+        words: LiveMemory,
+    }
+    impl Screened {
+        const LEN: u64 = 1 << 20;
+        fn new() -> Screened {
+            let name = CString::new(format!("/natemu.t{}", std::process::id())).unwrap();
+            // SAFETY: a fresh object, unlinked at once.
+            let fd = unsafe {
+                let fd = libc::shm_open(name.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o600 as libc::c_uint);
+                assert!(fd >= 0 && libc::shm_unlink(name.as_ptr()) == 0 && libc::ftruncate(fd, Self::LEN as _) == 0);
+                OwnedFd::from_raw_fd(fd)
+            };
+            let words = LiveMemory::from_fd(fd.try_clone().unwrap(), Self::LEN).unwrap();
+            for i in 0..Self::LEN / 8 {
+                words.word(i).store((2 * i + 1) << 32 | 2 * i, Relaxed);
+            }
+            *lock(&fake::MEMORY) = Some(fd);
+            let venus = fake::venus((HOUR, HOUR));
+            let gpu = VirtioGpu::new((64, 64), (128, 128), Some(venus.clone()), Box::new(|_| ())).unwrap();
+            let s = Screened { gpu, venus, words };
+            let mut context = vec![4, CAPSET];
+            context.extend([0x6161_6161; 16]);
+            assert_eq!(s.send(request(kind::CTX_CREATE, 1, &context)), None);
+            s
+        }
+        /// The reply's type, or `None` for one that comes later.
+        fn send(&self, b: Vec<u8>) -> Option<u32> {
+            struct NoRam;
+            impl GuestReader for NoRam {
+                fn read(&mut self, _: &[(u64, usize)], _: &mut [u8]) -> crate::Result<Read> {
+                    Ok(Read::Outside)
+                }
+                fn in_ram(&self, _: u64, _: u64) -> bool {
+                    false
+                }
+                fn current(&self) -> bool {
+                    true
+                }
+                fn ticket(&self) -> crate::virtio::Ticket {
+                    crate::virtio::Ticket::test(0)
+                }
+            }
+            match self.gpu.request_with(0, &b, true, 4096, &mut NoRam) {
+                Reply::Done(r) => Some(u32_at(&r.unwrap(), 0)),
+                Reply::Later => None,
+                Reply::Busy => panic!("busy"),
+            }
+        }
+        /// Shows `rect` of a 100 x 50 picture, 110 words a row, 3 words into the blob.
+        fn scanout(&self, blob: u32, rect: [u32; 4]) -> Option<u32> {
+            self.set([rect[0], rect[1], rect[2], rect[3], 0, blob, 100, 50, 2, 0, 440, 12])
+        }
+        fn set(&self, w: [u32; 12]) -> Option<u32> {
+            let mut body = w[..11].to_vec();
+            body.extend([0, 0, 0, w[11], 0, 0, 0]);
+            self.send(request(cmd::SET_SCANOUT_BLOB, 0, &body))
+        }
+        fn flush(&self, blob: u32, rect: [u32; 4]) -> Option<u32> {
+            self.send(request(cmd::RESOURCE_FLUSH, 0, &[rect[0], rect[1], rect[2], rect[3], blob, 0]))
+        }
+        fn start(&self) -> std::thread::JoinHandle<crate::Result<()>> {
+            let (v, screen) = (self.venus.clone(), self.gpu.screen().clone());
+            std::thread::spawn(move || v.serve(&Kept(RefCell::default(), Some(screen)), &AtomicBool::new(false)))
+        }
+        fn settle(&self) {
+            let end = Instant::now() + Duration::from_secs(20);
+            while self.venus.after_queued() {
+                assert!(Instant::now() < end);
+                std::thread::yield_now();
+            }
+        }
+        fn pixel(&self, x: u64, y: u64) -> u32 {
+            let present = self.gpu.present();
+            u32_at(&present.shared().read_data(y * present.stride() + 4 * x, 4), 0)
+        }
+        fn header(&self, field: u64) -> u64 {
+            self.gpu.present().shared().word(field).load(Relaxed)
+        }
+        fn finish(self, thread: std::thread::JoinHandle<crate::Result<()>>) {
+            finish(&self.venus, thread);
+            *lock(&fake::MEMORY) = None;
+        }
+    }
+    const ALL: [u32; 4] = [0, 0, 100, 50];
+
+    #[test]
+    fn a_blob_s_picture_must_lie_inside_it() {
+        let _one = lock(&fake::ONE);
+        let s = Screened::new();
+        // 3 words, 49 rows of 110 and one of 100 are 22 KiB less some: 6 pages hold it, 5 do not.
+        assert_eq!([s.send(blob(1, 7, 6 * 4096)), s.send(blob(1, 8, 5 * 4096))], [None; 2]);
+        assert_eq!((s.scanout(7, ALL), s.scanout(8, ALL)), (Some(OK), Some(cmd::ERR_INVALID_PARAMETER)));
+        assert_eq!(s.scanout(9, ALL), Some(cmd::ERR_INVALID_RESOURCE_ID));
+        let good = [0, 0, 100, 50, 0, 7, 100, 50, 2, 0, 440, 12];
+        let end = 6 * 4096 - (49 * 440 + 400);
+        for (at, value, right) in [
+            (11, end, true), (11, end + 4, false), (11, 13, false), (11, u32::MAX - 3, false),
+            (10, 400, true), (10, 396, false), (10, 442, false), (10, u32::MAX - 3, false),
+            (8, 4, true), (8, 67, false), (8, 0, false), (4, 1, false),
+            (6, 0, false), (6, 16385, false), (7, 0, false), (7, u32::MAX, false),
+            (0, 1, false), (0, u32::MAX, false), (2, 0, false), (3, 51, false),
+        ] {
+            let mut w = good;
+            w[at] = value;
+            assert_eq!(s.set(w) == Some(OK), right, "word {at}: {value}");
+        }
+        // Larger than the screen's most, though the blob holds it.
+        assert_eq!(s.set([0, 0, 129, 1, 0, 7, 129, 1, 2, 0, 516, 0]), Some(cmd::ERR_INVALID_PARAMETER));
+        assert_eq!(s.send(request(cmd::SET_SCANOUT_BLOB, 0, &good)), Some(cmd::ERR_INVALID_PARAMETER), "short");
+        assert_eq!(s.scanout(7, ALL), Some(OK));
+        assert_eq!(s.flush(7, [0, 0, 101, 50]), Some(cmd::ERR_INVALID_PARAMETER));
+        let thread = s.start();
+        s.finish(thread);
+    }
+    #[test]
+    fn a_flush_shows_the_damaged_part_of_a_blob() {
+        let _one = lock(&fake::ONE);
+        let s = Screened::new();
+        assert_eq!([s.send(blob(1, 7, 1 << 20)), s.send(blob(1, 8, 4096))], [None; 2]);
+        // Its own screen part, 5 right and 7 down.
+        assert_eq!((s.scanout(7, [5, 7, 81, 40]), s.flush(7, [0, 0, 1, 1])), (Some(OK), None));
+        let thread = s.start();
+        s.settle();
+        let word = |x: u64, y: u64| (3 + (y + 7) * 110 + x + 5) as u32;
+        let shown = || (0..40).all(|y| (0..81).all(|x| s.pixel(x, y) == word(x, y)));
+        assert!(shown(), "the first flush shows all of it");
+        assert_eq!([field::ENABLED, field::WIDTH, field::HEIGHT].map(|f| s.header(f)), [1, 81, 40]);
+        assert_eq!((s.pixel(81, 0), s.pixel(0, 40)), (0, 0));
+        // Everything changes, two rectangles are flushed, one outside the screen's part.
+        for i in 0..Screened::LEN / 8 {
+            s.words.word(i).store(0, Relaxed);
+        }
+        assert_eq!((s.flush(7, [0, 0, 5, 50]), s.flush(8, [0, 0, 1, 1])), (Some(OK), Some(OK)), "nothing of it shows");
+        assert_eq!(s.flush(7, [8, 7, 2, 3]), None);
+        s.settle();
+        for (x, y) in (0..81).flat_map(|x| (0..40).map(move |y| (x, y))) {
+            assert_eq!(s.pixel(x, y), if (3..5).contains(&x) && y < 3 { 0 } else { word(x, y) }, "{x}, {y}");
+        }
+        // Its unref and its context's end leave the picture.
+        assert_eq!([s.send(unref(7)), s.send(request(kind::CTX_DESTROY, 1, &[]))], [None; 2]);
+        s.settle();
+        assert_eq!((s.header(field::ENABLED), s.pixel(80, 39)), (1, word(80, 39)));
+        assert_ne!(s.flush(7, ALL), None, "no such resource");
+        s.finish(thread);
+    }
+    #[test]
+    fn a_queued_flush_yields_to_a_later_picture() {
+        let _one = lock(&fake::ONE);
+        for end in ["a later flush", "unref", "off", "2D", "reset"] {
+            let s = Screened::new();
+            assert_eq!(s.send(blob(1, 7, 1 << 20)), None);
+            assert_eq!((s.scanout(7, ALL), s.flush(7, ALL)), (Some(OK), None));
+            match end {
+                // One of a part does not make up for it; one of all does.
+                "a later flush" => assert_eq!((s.flush(7, [0, 0, 1, 1]), s.flush(7, ALL), s.flush(7, [0, 0, 2, 2])), (None, None, None)),
+                "unref" => assert_eq!(s.send(unref(7)), None),
+                "off" => assert_eq!(s.send(request(cmd::SET_SCANOUT, 0, &[0, 0, 0, 0, 0, 0])), Some(OK)),
+                "2D" => {
+                    assert_eq!(s.send(request(cmd::RESOURCE_CREATE_2D, 0, &[2, 2, 64, 64])), Some(OK));
+                    assert_eq!(s.send(request(cmd::SET_SCANOUT, 0, &[0, 0, 64, 64, 0, 2])), Some(OK));
+                }
+                _ => s.gpu.reset(),
+            }
+            let thread = s.start();
+            s.settle();
+            let flushes = match end {
+                "a later flush" => 2,
+                "unref" => 1,
+                _ => 0,
+            };
+            // (A reset counts as a publication of its own.)
+            assert_eq!(s.gpu.stats.flushes.load(Relaxed), flushes, "{end}");
+            let got = (s.header(field::ENABLED), s.pixel(0, 0), s.pixel(99, 49));
+            assert_eq!(got, if flushes == 0 { (0, 0, 0) } else { (1, 3, 3 + 49 * 110 + 99) }, "{end}");
+            s.finish(thread);
+        }
+    }
     #[test]
     fn a_reset_drops_what_is_queued() {
         let _one = lock(&fake::ONE);

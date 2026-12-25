@@ -9,7 +9,7 @@ use crate::vm::Machine;
 use natemu_abi::execution::{MAX_LIVE_BYTES, cache::{LiveRegion, MAX_LIVE}};
 use std::collections::BTreeMap;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::{Mutex, atomic::{AtomicBool, AtomicU64, Ordering::SeqCst}};
+use std::sync::{Mutex, atomic::{AtomicBool, AtomicU64, Ordering::{Relaxed, SeqCst}}};
 use std::time::Duration;
 
 /// A Mac page: what `hv_vm_map` takes.
@@ -72,6 +72,25 @@ impl LiveMemory {
         assert!(i < self.len / 8);
         // SAFETY: inside the mapping, aligned; shared with the guest, so atomic.
         unsafe { AtomicU64::from_ptr(self.base.cast::<u64>().add(i as usize)) }
+    }
+    /// Copies the bytes from `at` on into `out`; both `at` and `out`'s length are whole 4-byte pixels.
+    pub fn read(&self, at: u64, out: &mut [u8]) {
+        assert!(at % 4 == 0 && out.len() % 4 == 0);
+        let high = |i: u64| ((self.word(i).load(Relaxed) >> 32) as u32).to_le_bytes();
+        let (first, rest) = out.split_at_mut(if at % 8 == 0 { 0 } else { out.len().min(4) });
+        if !first.is_empty() {
+            first.copy_from_slice(&high(at / 8));
+        }
+        let mut i = at.div_ceil(8);
+        let mut words = rest.chunks_exact_mut(8);
+        for w in &mut words {
+            w.copy_from_slice(&self.word(i).load(Relaxed).to_le_bytes());
+            i += 1;
+        }
+        let last = words.into_remainder();
+        if !last.is_empty() {
+            last.copy_from_slice(&(self.word(i).load(Relaxed) as u32).to_le_bytes());
+        }
     }
 }
 impl Drop for LiveMemory {

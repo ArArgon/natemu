@@ -1822,13 +1822,14 @@ impl Prepared {
                 })
             });
             // 3D: the thread that calls the renderer and fills the display's memory window.
-            let venus = self.display.as_ref().and_then(|d| d.gpu()).and_then(|g| g.venus());
-            let venus_thread = venus.zip(self.live_window.as_ref()).map(|(v, window)| {
+            let gpu = self.display.as_ref().and_then(|d| d.gpu());
+            let venus = gpu.and_then(|g| Some((g.venus()?, g.screen())));
+            let venus_thread = venus.zip(self.live_window.as_ref()).map(|((v, screen), window)| {
                 let (machine, stops) = (&machine, &stops);
                 scope.spawn(move || {
                     let vm = crate::pci::live::Vm { backing, machine, stops };
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        v.run(vm, window, &self.irqs, &self.cancel)
+                        v.run(vm, window, &self.irqs, screen, &self.cancel)
                     }))
                     .unwrap_or_else(|_| Err("3D thread panicked".into()));
                     if result.is_err() {
@@ -1896,7 +1897,7 @@ impl Prepared {
             if let Some(w) = &self.live_window {
                 w.stop();
             }
-            if let Some(v) = venus {
+            if let Some((v, _)) = venus {
                 v.stop();
             }
             let mut io_result = Ok(());

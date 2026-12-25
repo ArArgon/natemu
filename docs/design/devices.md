@@ -171,13 +171,17 @@ With `debug.display.memory_window_mib` (a power of two up to 8192; 0, the defaul
 to the driver as shared memory region 1 (host-visible memory), and the virtio structures sit in BAR3; the window is empty unless 3D
 uses it.
 
-**3D, a prototype** (`display/venus.rs`; `debug.display.venus` names the renderer's folder, needs the window; `venus_driver`, `venus_log`). Headless
+**3D, a prototype** (`display/venus.rs`; `debug.display.venus` names the renderer's folder, needs the window; `venus_driver`, `venus_log`).
 Vulkan in a Linux guest through Mesa's Venus: the device also offers VIRGL, RESOURCE_BLOB and CONTEXT_INIT and one capability set, Venus. The
 owner thread parses and bounds a 3D command and queues it; one 3D thread alone calls virglrenderer (loaded at run time), maps a
 blob's shared memory into the window and answers late; a fence on a ring is answered when the library reports it. The renderer is a separate process,
 and one more per context: when one dies its commands get errors and the VM goes on. A device reset kills and restarts it, and so
 do a library call of over 60 s and a context that cannot be made: every 3D context is then lost, not the VM. Guest-memory
-blobs, virgl and showing a blob on screen are refused. Open: a context whose process never answers holds up the others for
+blobs and virgl are refused. `SET_SCANOUT_BLOB` shows a blob's picture (32-bit, linear; its size, stride and offset checked against the
+blob's length): at each flush the 3D thread copies the damaged rows from the blob's shared memory into the present object, 1 MiB at a time
+under a lock that a scanout change or a reset takes to end what is still queued; a queued flush that a later one covers is skipped. Linux
+neither fences such a flush nor waits for the drawing, so a guest program must wait for the GPU before it flips (Mesa's swapchains do),
+and one that redraws a buffer sooner than a copy takes shows torn frames. Open: a context whose process never answers holds up the others for
 those 60 s; no framework test runs 3D yet, since the framework does not build the renderer or the guest.
 
 Without 3D the model is 2D only, one scanout: control queue 256, cursor queue 16; VERSION_1 and EDID; `GET_DISPLAY_INFO`, `GET_EDID`,
@@ -308,7 +312,7 @@ answer is bounded separately so it never delays that notification. `stopped` is 
   that rewrites BDL entries of a running stream is not followed (Linux does not; the Windows trial played cleanly). The counters' `bdl_mismatch`
   counts runs whose BDL does not add up to CBL, `format_mismatch` runs started with another format (played as 48 kHz
   16-bit stereo all the same).
-- virtio-gpu: 2D only, one scanout, no blob resources; the viewer rescales the whole window when the guest flushed
+- virtio-gpu: 2D only but for the 3D prototype, one scanout; the viewer rescales the whole window when the guest flushed
   anything (not only the damaged part), and its present-object path has unit tests but no automated run against a live
   VM yet.
 - NVMe and IDE are not built (multi-BAR PCI exists for them).
