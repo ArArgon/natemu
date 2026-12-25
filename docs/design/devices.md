@@ -174,7 +174,8 @@ uses it.
 **3D, a prototype** (`display/venus.rs`; `debug.display.venus` names the renderer's folder, needs the window; `venus_driver`, `venus_log`).
 Vulkan in a Linux guest through Mesa's Venus: the device also offers VIRGL, RESOURCE_BLOB and CONTEXT_INIT and one capability set, Venus. The
 owner thread parses and bounds a 3D command and queues it; one 3D thread alone calls virglrenderer (loaded at run time), maps a
-blob's shared memory into the window and answers late; a fence on a ring is answered when the library reports it. The renderer is a separate process,
+blob's shared memory into the window and answers late; a fence on a ring is answered when the library reports it. With 3D
+both threads run at the user-initiated QoS class, like the renderer's: a guest's frame waits for them. The renderer is a separate process,
 and one more per context: when one dies its commands get errors and the VM goes on. A device reset kills and restarts it, and so
 do a library call of over 60 s and a context that cannot be made: every 3D context is then lost, not the VM. Guest-memory
 blobs and virgl are refused. `SET_SCANOUT_BLOB` shows a blob's picture (32-bit, linear; its size, stride and offset checked against the

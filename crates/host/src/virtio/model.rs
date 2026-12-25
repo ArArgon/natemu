@@ -101,6 +101,8 @@ pub(crate) trait Model: Send + Sync {
     /// reply is cut to it and counted. Runs without the state lock; returns promptly and never waits for the guest
     /// or a backend. `Later` (to the last piece): the reply comes through [`ModelPort::complete`].
     fn request(&self, queue: u16, readable: &[u8], last: bool, writable: usize) -> Reply;
+    /// On the owner's thread, before its first request.
+    fn owner_starts(&self) {}
     /// [`Model::request`] with `guest`, read-only access to guest RAM for this request (virtio-gpu reads resources'
     /// backing at a flush). The default ignores it.
     fn request_with(

@@ -1125,6 +1125,11 @@ impl Model for VirtioGpu {
     fn pci_class(&self) -> (PciClassCode, u8) {
         (PciClassCode::DisplayController, 0x00)
     }
+    fn owner_starts(&self) {
+        if self.venus.is_some() {
+            venus::raise_thread();
+        }
+    }
     fn request(&self, _: u16, _: &[u8], _: bool, _: usize) -> Reply {
         unreachable!("the owner calls request_with")
     }

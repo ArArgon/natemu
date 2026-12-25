@@ -582,6 +582,7 @@ impl Venus {
         self.serve(&Live { vm, window, irqs, screen, cancel }, cancel)
     }
     fn serve(&self, place: &dyn Place, cancel: &AtomicBool) -> crate::Result<()> {
+        raise_thread();
         let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
             let watchdog = scope.spawn(|| self.watch(&done));
@@ -606,6 +607,12 @@ impl Venus {
             }
         })
     }
+}
+/// Puts the calling thread, which a guest's frame waits for, at the user-initiated QoS class, as the renderer's threads are: above
+/// compilers and the like, below the vCPUs. (A failure leaves it at the default class.)
+pub(crate) fn raise_thread() {
+    // SAFETY: sets the calling thread's own class.
+    unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0) };
 }
 /// Raises the process's descriptor limit to [`DESCRIPTORS`], or says that it cannot.
 fn raise_descriptors() -> crate::Result<()> {

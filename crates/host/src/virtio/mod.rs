@@ -1687,6 +1687,9 @@ impl Virtio {
             profile::report();
             return result;
         }
+        if let Profile::Model(hosted) = &self.profile {
+            hosted.model.owner_starts();
+        }
         let mut snapshot = Snapshot::new(self.profile.queue_max());
         loop {
             let (queue, id, received, resumed) = match self.next_work(cancel)? {
