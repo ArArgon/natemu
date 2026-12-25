@@ -102,6 +102,20 @@ operation (fast mode does it once per run of x87 instructions), so 32-bit x87 co
 To check a Mac: `sh tools/fp_check/run.sh` runs the trap probe and the floating-point and fault families (`tests/fp`,
 `tests/faults`) in both modes and writes `$TMPDIR/fp_check/report.txt`.
 
+## `SSE_PE_SET` code-context specialization (both modes, every Mac)
+
+Once a thread's sticky precision flag `MXCSR.PE` (bit 5) is set with `MXCSR.PM` (bit 12) masked and 32-bit
+`trap_flags_mode` inactive (`natemu_abi::execution::sse_pe_set`, `Cpu::code_context` bit 37, fexc `--pe-set`),
+`MXCSR.PE = 1` is already committed in `frame::MXCSR` and cannot be cleared in EL0 without exiting through
+`LDMXCSR`/`FXRSTOR`/`XRSTOR` (inline `LDMXCSR` widens its mask from `~0x3f` to `~0x1f` under `--pe-set` so
+clearing bit 5 traps to its stub and re-dispatches). Under `--pe-set`:
+
+- Explicit-mode `(V)ROUND*` with PE unsuppressed emits 1-instruction `frintn`/`frintm`/`frintp`/`frintz` directly
+  with no `mrs`/`msr FPCR` switches (preserving exact rounding, SNaN `IOC`/quieting, DAZ/FTZ, and `NEP`).
+- `(V)RCP*`/`(V)RSQRT*` screens active lanes with a flag-free integer exponent check (`1 <= exp <= 252` for RCP,
+  `sign == 0 && 1 <= exp <= 254` for RSQRT) so safe normal finite lanes fall directly into `fdiv`/`fsqrt+fdiv`
+  with no `mrs`/`msr FPSR` and no denormal/tiny fixups, while cold lanes take the exact slow path.
+
 ## Open
 
 - musl's i386 libm assumes 64-bit x87 precision (above); no fix planned, since the 80-bit work would cover it.

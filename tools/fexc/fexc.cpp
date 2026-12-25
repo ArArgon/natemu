@@ -504,7 +504,7 @@ static void ResetGlobals() {
   fexc_rip_relative.clear(); fexc_target_check.clear(); fexc_div_width.clear(); fexc_movs.clear(); fexc_lock_cas.clear();
   fexc_align16.clear(); fexc_align32.clear(); fexc_avx_gated = false; fexc_sse_gated = false; fexc_alignment_gated = false; fexc_fp_signal.clear(); fexc_fp_quiet.clear(); fexc_round_inexact.clear(); fexc_mmio.clear();
   fexc_x87_gated = false; fexc_wait_gated = false; fexc_cpl0 = false; fexc_tsc = false; fexc_bulk = false; fexc_no_bulk_movs = false; fexc_no_inline_gather = false; fexc_no_inline_maskmov = false; fexc_fp_trap_flags = false; fexc_string_svc = false; fexc_x87_fpcr = 0; fexc_x87.clear();
-  fexc_simd_unmasked = 0; fexc_x87_unmasked = 0; fexc_x87_guess = 0; fexc_daz = false; fexc_ftz = false; fexc_no_afp = false; fexc_accurate = false; fexc_x87_waiting.clear(); fexc_x87_store.clear(); fexc_x87_m32.clear(); fexc_x87_length.clear(); fexc_ldmxcsr_length.clear(); fexc_x87_quiet.clear(); fexc_x87_int_pair.clear(); fexc_x87_fp.clear(); fexc_x87_hold.clear(); fexc_x87_hold_wanted = fexc_x87_held = fexc_x87_fp_seen = fexc_x87_hold_missing = fexc_x87_hold_all = false; fexc_simd_checked.clear(); fexc_simd_de_masked.clear(); fexc_x87_extra.clear(); FexcKeepList.clear();
+  fexc_simd_unmasked = 0; fexc_x87_unmasked = 0; fexc_x87_guess = 0; fexc_daz = false; fexc_ftz = false; fexc_no_afp = false; fexc_accurate = false; fexc_sse_pe_set = false; fexc_x87_waiting.clear(); fexc_x87_store.clear(); fexc_x87_m32.clear(); fexc_x87_length.clear(); fexc_ldmxcsr_length.clear(); fexc_x87_quiet.clear(); fexc_x87_int_pair.clear(); fexc_x87_fp.clear(); fexc_x87_hold.clear(); fexc_x87_hold_wanted = fexc_x87_held = fexc_x87_fp_seen = fexc_x87_hold_missing = fexc_x87_hold_all = false; fexc_simd_checked.clear(); fexc_simd_de_masked.clear(); fexc_x87_extra.clear(); FexcKeepList.clear();
   fexc_args_read = 0; Extent = 0; fexc_null_segments = 0; fexc_limited_segments = 0; fexc_x87_run = FEXC_RUN_CLOSED; fexc_probe_branches.clear();
   fexc_region = false; fexc_region_cut = false; fexc_region_edges.clear(); fexc_region_stop_guest_offs.clear(); fexc_region_limit_links = false; fexc_region_link_targets.clear(); fexc_region_link_calls.clear(); fexc_region_stop_blocks.clear(); fexc_region_stops.clear();
   fexc_region_pin_count = 0; std::memset(fexc_region_xmm_to_pin, -1, sizeof(fexc_region_xmm_to_pin));
@@ -528,7 +528,7 @@ struct Setup {
   std::vector<std::pair<std::string, bool>> overrides;
   std::vector<std::pair<std::string, std::string>> configs;   // --config NAME=VALUE, applied after fexc's own Config::Set calls
   // The gating arguments (shim FexcArg values; Arm sets them for each request).
-  bool sse_gated = false, avx_gated = false, alignment_gated = false, x87_gated = false, wait_gated = false, cpl0 = false, tsc = false, bulk = false, no_bulk_movs = false, no_inline_gather = false, no_inline_maskmov = false, fp_trap_flags = false, string_svc = false, daz = false, ftz = false, accurate = false, push_run = false, narrow_cmp = false;
+  bool sse_gated = false, avx_gated = false, alignment_gated = false, x87_gated = false, wait_gated = false, cpl0 = false, tsc = false, bulk = false, no_bulk_movs = false, no_inline_gather = false, no_inline_maskmov = false, fp_trap_flags = false, string_svc = false, daz = false, ftz = false, accurate = false, push_run = false, sse_pe_set = false, narrow_cmp = false;
   uint64_t x87_fpcr = 0, simd_unmasked = 0, x87_unmasked = 0, x87_guess = 0;
   uint8_t limited_segments = 0;   // M2 checkpoint C (--fs-limited 1, --gs-limited 2): 32-bit code only
   uint8_t null_segments = 0;   // M2 task 3a (--fs-null 1, --gs-null 2, --ds-null 4, --es-null 8): 32-bit code only
@@ -592,6 +592,7 @@ static int ParseArgs(const std::vector<std::string>& args, Setup& s, bool serve)
     else if (a == "--string-svc") s.string_svc = true; // slice1, tests only: PCMPxSTRx through the resident's `svc #STRING`, not inline
     else if (a == "--bulk") s.bulk = true;             // slice1 (perf chunk 26): not a step, no alignment gating: bulk REP STOS
     else if (a == "--push-run") s.push_run = true;     // (slice1; the host always asks) one RSP alignment check covers aligned stack stores (fexc_hook.h)
+    else if (a == "--pe-set") s.sse_pe_set = true;     // slice1: MXCSR.PM == 1 && MXCSR.PE == 1 && !trap_flags_mode
     else if (a == "--narrow-cmp") s.narrow_cmp = true; // (slice1; the host always asks) 8/16-bit compares with an inline constant (fexc_hook.h)
     else if (a == "--tsc") s.tsc = true;               // slice1 (perf chunk 15): CPL 0, a 24 MHz counter: RDTSC inline
     else if (a == "--fs-null") s.null_segments |= 1;   // slice1 (M2 task 3a), 32-bit code: FS is null: an access through it is a system cut (#GP)
@@ -673,7 +674,7 @@ static void Arm(const Setup& s) {
   fexc_x87_guess = s.x87_guess; fexc_x87_unmasked = s.x87_unmasked; fexc_daz = s.daz; fexc_ftz = s.ftz; fexc_accurate = s.accurate;
   LogMan::Throw::InstallHandler(AssertHandler);
   LogMan::Msg::InstallHandler(MsgHandler);
-  fexc_push_run = s.push_run && s.slice1; fexc_narrow_cmp = s.narrow_cmp && s.slice1; fexc_step_unit = s.st.max_insts == 1;
+  fexc_push_run = s.push_run && s.slice1; fexc_sse_pe_set = s.sse_pe_set && s.slice1; fexc_narrow_cmp = s.narrow_cmp && s.slice1; fexc_step_unit = s.st.max_insts == 1;
   fexc_compile_hook = Hook;
   fexc_ext_abandon = ExtAbandon;
   Utils::PoolBufferKeepClaimed = true;   // (one compile thread compiling all the time: FEX's pools keep their buffers)

@@ -3522,6 +3522,49 @@ class Slice1AvxOpt(unittest.TestCase):
         stp4, _ = count_avx_zero_stps(d4)
         self.assertEqual(stp4, 2, f'256-bit write must invalidate zero-mask so block 2 re-emits stp xzr, got {stp4}')
 
+    def test_pe_set_round_quiet_and_ldmxcsr_codegen(self):
+        """--pe-set removes FPCR switches on explicit-mode ROUND*, emits fast/slow screen on RCP*/RSQRT*,
+        and makes inline LDMXCSR trap on clearing bit 5 (PE) without polluting unrelated blocks."""
+        def words_of(code, *extra):
+            d, rc = run(code, RIP, *extra)
+            self.assertEqual((rc, d['status']), (0, 'ok'), d)
+            end = d['code']['layout']['code_region_end']
+            raw = bytes.fromhex(d['code']['hex'])[:end]
+            return [int.from_bytes(raw[i:i + 4], 'little') for i in range(0, len(raw), 4)]
+
+        # 1. Explicit-mode VROUNDPS/VROUNDSS with PE unsuppressed: --pe-set removes all mrs/msr FPCR.
+        for insn in ('vroundps xmm1, xmm0, 1', 'vroundss xmm1, xmm2, xmm0, 2', 'roundpd xmm1, xmm0, 3'):
+            code = x86_asm([insn])
+            w_off = words_of(code)
+            w_on = words_of(code, '--pe-set')
+            self.assertTrue(any((w & 0xffffffe0) == 0xd51b4400 for w in w_off), insn)
+            self.assertFalse(any((w & 0xffffffe0) == 0xd51b4400 for w in w_on), insn)
+            self.assertFalse(any((w & 0xffffffe0) == 0xd53b4400 for w in w_on), insn)
+
+        # 2. VRCPPS/VRSQRTPS/VRCPSS/VRSQRTSS: --pe-set emits a tbz fast-path screen before mrs FPSR.
+        for insn in ('vrcpps xmm1, xmm0', 'vrsqrtps xmm1, xmm0', 'vrcpss xmm1, xmm2, xmm0', 'vrsqrtss xmm1, xmm2, xmm0'):
+            code = x86_asm([insn])
+            w_off = words_of(code)
+            w_on = words_of(code, '--pe-set')
+            mrs_off = next(i for i, w in enumerate(w_off) if (w & 0xffffffe0) == 0xd53b4420)
+            mrs_on = next(i for i, w in enumerate(w_on) if (w & 0xffffffe0) == 0xd53b4420)
+            self.assertGreater(mrs_on, mrs_off, f'{insn}: expected fast path before mrs FPSR')
+            # Fast path before mrs FPSR must contain tbz x0, #63 and an unconditional b over the slow path.
+            self.assertTrue(any((w & 0xfff8001f) == 0xb6f80000 for w in w_on[:mrs_on]), insn)
+            self.assertTrue(any((w & 0xfc000000) == 0x14000000 for w in w_on[:mrs_on]), insn)
+
+        # 3. Inline LDMXCSR: mask changes from ~0x3f (0x121a6400) to ~0x1f (0x121b6800) under --pe-set.
+        code_ld = x86_asm(['ldmxcsr dword ptr [rdi]'])
+        w_ld_off = words_of(code_ld)
+        w_ld_on = words_of(code_ld, '--pe-set')
+        self.assertIn(0x121a6400, w_ld_off)
+        self.assertIn(0x121b6800, w_ld_on)
+
+        # 4. Unrelated integer/FP blocks produce byte-identical code with and without --pe-set.
+        for insn in ('add rax, rbx', 'vaddps xmm1, xmm2, xmm3'):
+            code = x86_asm([insn])
+            self.assertEqual(words_of(code), words_of(code, '--pe-set'), insn)
+
 
 if __name__ == '__main__':
     unittest.main()

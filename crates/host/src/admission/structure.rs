@@ -3808,8 +3808,9 @@ impl Verifier<'_> {
                 }
                 LDMXCSR => {
                     // Inline (V)LDMXCSR: either the legacy check + FPSR/SIMD_FLAGS clear + MXCSR store:
-                    //   `ldr w0, [x28, #MXCSR]; eor w0, w0, wN; and w0, w0, #0xffffffc0; cbnz w0, stub`
+                    //   `ldr w0, [x28, #MXCSR]; eor w0, w0, wN; and w0, w0, #0xffffffc0|#0xffffffe0; cbnz w0, stub`
                     //   followed by `msr fpsr, xzr; strb wzr, [x28, #SIMD_FLAGS]; str wN, [x28, #MXCSR]`
+                    //   (`0xffffffe0` under `--pe-set`: clearing sticky bit 5 PE also traps to the stub)
                     // or Fix 2's trap-once 2-word check (full 32-bit compare, no inline store):
                     //   `ldr w0, [x28, #MXCSR]; eor w0, w0, wN; cbnz w0, stub`
                     let ok_legacy = c.cond == Some(CBNZ_W)
@@ -3818,7 +3819,7 @@ impl Verifier<'_> {
                             let rn = (w[1] >> 16) & 31;
                             w[0] == ldr_state(4, 0, frame::MXCSR)
                                 && w[1] & 0xffe0_ffff == 0x4a00_0000
-                                && w[2] == 0x121a_6400
+                                && (w[2] == 0x121a_6400 || w[2] == 0x121b_6800)
                                 && st.base_reg == rn as u8
                                 && st.imm as u32 == c.end + 16
                                 && self.word(c.end + 4) == 0xd51b_443f
@@ -5036,20 +5037,42 @@ mod tests {
             assert!(super::super::admit_mode(&bad_imm, h.guest_rip, guest, u64::MAX, true, false, bits32).is_err());
         };
         check_ldmxcsr_mutations(tb.0, tb.1, true);
-        // Legacy 64-bit inline LDMXCSR + VLDMXCSR.
+        // Legacy 64-bit inline LDMXCSR + VLDMXCSR (with and without `--pe-set`).
         for (hex, guest) in [
             ("0fae1090", &[0x0fu8, 0xae, 0x10, 0x90][..]),
             ("c5f8ae1090", &[0xc5u8, 0xf8, 0xae, 0x10, 0x90][..]),
         ] {
+            for pe_set in [false, true] {
+                let mut cmd = std::process::Command::new(&fexc);
+                cmd.args(["--hex", hex, "--rip", "0x100000", "--profile", "slice1", "--narrow-cmp", "--ext-conds", "4"]);
+                if pe_set {
+                    cmd.arg("--pe-set");
+                }
+                let out = cmd.arg("--object").arg(&object).output().unwrap();
+                assert!(out.status.success(), "{hex} pe_set={pe_set}: {}", String::from_utf8_lossy(&out.stderr));
+                let bytes = std::fs::read(&object).unwrap();
+                let _ = std::fs::remove_file(&object);
+                check_ldmxcsr_mutations(&bytes, guest, false);
+            }
+        }
+        // `--pe-set` fast paths for explicit-mode ROUND* and RCP*/RSQRT* admit cleanly under --code-shape.
+        for (hex, guest) in [
+            ("c4e37908c801c3", &[0xc4u8, 0xe3, 0x79, 0x08, 0xc8, 0x01, 0xc3][..]), // vroundps xmm1, xmm0, 1; ret
+            ("c4e3690ac801c3", &[0xc4u8, 0xe3, 0x69, 0x0a, 0xc8, 0x01, 0xc3][..]), // vroundss xmm1, xmm2, xmm0, 1; ret
+            ("c5f853c8c3", &[0xc5u8, 0xf8, 0x53, 0xc8, 0xc3][..]),                 // vrcpps xmm1, xmm0; ret
+            ("c5f852c8c3", &[0xc5u8, 0xf8, 0x52, 0xc8, 0xc3][..]),                 // vrsqrtps xmm1, xmm0; ret
+            ("c5ea53c8c3", &[0xc5u8, 0xea, 0x53, 0xc8, 0xc3][..]),                 // vrcpss xmm1, xmm2, xmm0; ret
+            ("c5ea52c8c3", &[0xc5u8, 0xea, 0x52, 0xc8, 0xc3][..]),                 // vrsqrtss xmm1, xmm2, xmm0; ret
+        ] {
             let out = std::process::Command::new(&fexc)
-                .args(["--hex", hex, "--rip", "0x100000", "--profile", "slice1", "--narrow-cmp", "--ext-conds", "4", "--object"])
+                .args(["--hex", hex, "--rip", "0x100000", "--profile", "slice1", "--push-run", "--narrow-cmp", "--ext-conds", "4", "--pe-set", "--object"])
                 .arg(&object)
                 .output()
                 .unwrap();
             assert!(out.status.success(), "{hex}: {}", String::from_utf8_lossy(&out.stderr));
             let bytes = std::fs::read(&object).unwrap();
             let _ = std::fs::remove_file(&object);
-            check_ldmxcsr_mutations(&bytes, guest, false);
+            assert!(super::super::admit_mode(&bytes, 0x100000, guest, u64::MAX, true, false, false).is_ok(), "{hex}");
         }
     }
 
