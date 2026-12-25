@@ -1166,7 +1166,7 @@ mod tests {
             None
         }
     }
-    /// A library that keeps its render server's socket (a `sleep` holds the other end) and, as the real one, waits on it for ever
+    /// A library that keeps its render server's socket (a `cat` holds the other end) and, as the real one, waits on it for ever
     /// when a worker is stuck: until the server is killed.
     mod fake {
         use super::*;
@@ -1242,7 +1242,7 @@ mod tests {
             let folder = std::env::temp_dir().join(format!("natemu-venus-{}", std::process::id()));
             std::fs::create_dir_all(folder.join("libexec")).unwrap();
             let server = folder.join("libexec/virgl_render_server");
-            std::fs::write(&server, "#!/bin/sh\nexec sleep 600\n").unwrap();
+            std::fs::write(&server, "#!/bin/sh\nexec cat <&$2 >/dev/null\n").unwrap();
             std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
             let library = Library {
                 set_log, init, cleanup, capset_info, capset, create_context, destroy_context: one, attach: two, detach: two,

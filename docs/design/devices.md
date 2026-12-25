@@ -175,9 +175,10 @@ uses it.
 Vulkan in a Linux guest through Mesa's Venus: the device also offers VIRGL, RESOURCE_BLOB and CONTEXT_INIT and one capability set, Venus. The
 owner thread parses and bounds a 3D command and queues it; one 3D thread alone calls virglrenderer (loaded at run time), maps a
 blob's shared memory into the window and answers late; a fence on a ring is answered when the library reports it. The renderer is a separate process,
-and one more per context: when one dies its commands get errors and the VM goes on. A device reset kills and restarts it. Guest-memory
-blobs, virgl and showing a blob on screen are refused. Open: a context whose process never answers holds up the others until a
-reset; no framework test runs 3D yet, since the framework does not build the renderer or the guest.
+and one more per context: when one dies its commands get errors and the VM goes on. A device reset kills and restarts it, and so
+do a library call of over 60 s and a context that cannot be made: every 3D context is then lost, not the VM. Guest-memory
+blobs, virgl and showing a blob on screen are refused. Open: a context whose process never answers holds up the others for
+those 60 s; no framework test runs 3D yet, since the framework does not build the renderer or the guest.
 
 Without 3D the model is 2D only, one scanout: control queue 256, cursor queue 16; VERSION_1 and EDID; `GET_DISPLAY_INFO`, `GET_EDID`,
 `RESOURCE_CREATE_2D` (B8G8R8X8, B8G8R8A8, X8R8G8B8, A8R8G8B8), `UNREF`, `ATTACH_BACKING`, `DETACH_BACKING`,
