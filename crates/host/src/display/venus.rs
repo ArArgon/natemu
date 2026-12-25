@@ -293,7 +293,7 @@ macro_rules! library {
                         let e = libc::dlerror();
                         if e.is_null() { "no reason given".into() } else { CStr::from_ptr(e).to_string_lossy().into_owned() }
                     };
-                    format!("engine.renderer: {what} {}: {text}: build it again with tools/natemu-setup renderer", path.display())
+                    format!("engine.renderer: {what} {}: {text}: build it again with tools/natemu-setup renderer, or remove engine.renderer", path.display())
                 };
                 let name = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
                 // SAFETY: loads the library the user named; each symbol has the type its header gives it.

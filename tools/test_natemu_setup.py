@@ -582,7 +582,16 @@ class SetupLibTests(unittest.TestCase):
                 status = 1
                 with self.assertRaisesRegex(setup_lib.SetupError, "not built"):
                     setup_lib.build_renderer(repo, ws)
-            self.assertTrue((ws / "lib/renderer/stale").is_file(), "a failed build leaves the old one")
+                status, rename = 0, Path.rename
+
+                def stop(path, target):
+                    if Path(target).name == "renderer" and "old" not in path.name:
+                        raise KeyboardInterrupt
+                    return rename(path, target)
+
+                with patch.object(Path, "rename", stop), self.assertRaises(KeyboardInterrupt):
+                    setup_lib.build_renderer(repo, ws)
+            self.assertTrue((ws / "lib/renderer/stale").is_file(), "a failed or stopped build leaves the old one")
             self.assertEqual([p.name for p in (ws / "lib").iterdir()], ["renderer"])
             (made / "lib").chmod(0o755)
 

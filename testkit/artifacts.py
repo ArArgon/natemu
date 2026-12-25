@@ -419,6 +419,9 @@ def renderer() -> pathlib.Path:
 def renderer_moltenvk() -> pathlib.Path:
     """The same renderer with MoltenVK's release as its driver: what a Mac before macOS 26 can build and run."""
     from testkit import resources
+    pins = (paths.repo_root() / 'crates/host/src/display/renderer.pins').read_text()
+    if not any(f'moltenvk {u.split("/")[-2].removeprefix("v")}\n' in pins for u in resources.declarations()['moltenvk']['urls']):
+        raise BuildFailure('renderer-moltenvk', 'renderer.pins has another release of MoltenVK than tests/resources.toml: change both together')
     return _renderer('renderer-moltenvk', moltenvk=resources.fetch('moltenvk'))
 
 

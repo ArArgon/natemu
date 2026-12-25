@@ -271,6 +271,7 @@ def _in_container(name: str, recipe: pathlib.Path, work: pathlib.Path, memory: s
             if not shutil.which('container'): raise BuildFailure(name, "needs Apple's `container` (brew install container)")
             # From a copy in the cache: macOS asks the user before `container` may read a clone in Documents, and the build waits, silent.
             mounted = paths.cache_root() / 'build-tmp' / f'recipe-{cname}'
+            shutil.rmtree(mounted, ignore_errors=True)     # a killed build's, which had the same process id
             shutil.copytree(recipe, mounted)
             cmd = ['container', 'run', '--rm', '--name', cname, '--arch', 'amd64', '--cpus', '4', '--memory', memory,
                    '--volume', f'{mounted}:/recipe:ro', '--volume', f'{work}:/work', artifacts.BENCH_BUILDER, 'bash', f'/recipe/{script}']

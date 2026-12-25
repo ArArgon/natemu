@@ -1,9 +1,9 @@
 //! The 3D renderer's folder (`engine.renderer`) as a launch with `display.3d` checks it: built by `tools/natemu-setup renderer`
-//! (tools/renderer/build.sh) from the commits in `renderer.pins`, which the build copies into the folder and this natemu has inside,
+//! (tools/renderer/build.sh) from the versions in `renderer.pins`, which the build copies into the folder and this natemu has inside,
 //! so that a renderer left from another natemu is named instead of failing in the guest. [`super::venus`] uses it.
 use std::path::{Path, PathBuf};
 
-/// The sources' commits, a `NAME COMMIT` a line; build.sh takes them from this file too.
+/// The sources' commits, MoltenVK's release and the build's own number, a `NAME VERSION` a line; build.sh takes the commits from this file too.
 const PINS: &str = include_str!("renderer.pins");
 /// The memory window of a display with 3D, in MiB: address space alone until the guest maps the Mac's GPU memory there.
 pub const WINDOW_MIB: u64 = 4096;
@@ -45,15 +45,20 @@ pub fn find(folder: Option<&Path>, driver: Option<&str>, macos: &str) -> crate::
     let folder = folder.ok_or_else(|| {
         format!("display.3d: there is no 3D renderer beside natemu (../lib/renderer): build it with {BUILD}, or name its folder in engine.renderer")
     })?;
-    let error = |what: &str| format!("engine.renderer: {}: {what} with {BUILD}", folder.display());
+    let error = |what: &str| format!("engine.renderer: {}: {what} with {BUILD}, and remove engine.renderer if it names another folder than the one that command fills", folder.display());
     let has = |file: &str| folder.join(file).is_file();
     if let Some(file) = ["lib/libvirglrenderer.dylib", "lib/libepoxy.0.dylib", "libexec/virgl_render_server"].iter().find(|f| !has(f)) {
         return Err(error(&format!("no {file}, so this is not a whole 3D renderer: build one")));
     }
     let pins = std::fs::read_to_string(folder.join("pins")).unwrap_or_default();
     if pins != PINS {
-        let list = |p| format!("virglrenderer {}, Mesa {}", pin(p, "virglrenderer"), pin(p, "mesa"));
-        return Err(error(&format!("built for another version of natemu ({}; this natemu needs {}): build it again", list(&pins), list(PINS))));
+        let names = PINS.lines().filter_map(|l| l.split_once(' ')).map(|(name, _)| name);
+        let name = names.filter(|n| *n != "#").find(|n| pin(&pins, n) != pin(PINS, n)).unwrap_or("pins");
+        return Err(error(&format!(
+            "built for another version of natemu ({name} {}; this natemu needs {}): build it again",
+            pin(&pins, name),
+            pin(PINS, name)
+        )));
     }
     let chosen = driver.unwrap_or(if has_metal4(macos) { KOSMICKRISP } else { MOLTENVK });
     if chosen.contains('/') || !["libvulkan.dylib", "icd.json"].iter().all(|f| has(&format!("drivers/{chosen}/{f}"))) {
@@ -67,7 +72,7 @@ pub fn find(folder: Option<&Path>, driver: Option<&str>, macos: &str) -> crate::
 pub fn describe(driver: &str, macos: &str) -> String {
     let named = match driver {
         KOSMICKRISP => format!("KosmicKrisp (Mesa {})", pin(PINS, "mesa")),
-        MOLTENVK => "MoltenVK".into(),
+        MOLTENVK => format!("MoltenVK {}", pin(PINS, "moltenvk")),
         other => other.into(),
     };
     let mut text = format!("natemu: 3D: virglrenderer {} with {named} on macOS {macos}", pin(PINS, "virglrenderer"));
@@ -118,7 +123,11 @@ mod tests {
         }
         let d = folder("other");
         std::fs::write(d.join("pins"), PINS.replace("virglrenderer 9", "virglrenderer 0")).unwrap();
-        refused(Some(&d), None, &["another version of natemu", &format!("needs virglrenderer {}", pin(PINS, "virglrenderer"))]);
+        refused(Some(&d), None, &["another version of natemu", &format!("needs {})", pin(PINS, "virglrenderer"))]);
+        for line in ["moltenvk ", "build "] {
+            std::fs::write(d.join("pins"), PINS.replace(&format!("\n{line}"), &format!("\n{line}0"))).unwrap();
+            refused(Some(&d), None, &[&format!("another version of natemu ({line}0"), "remove engine.renderer"]);
+        }
         std::fs::remove_file(d.join("pins")).unwrap();
         refused(Some(&d), None, &["another version of natemu (virglrenderer none"]);
         std::fs::write(d.join("pins"), PINS).unwrap();
@@ -133,6 +142,6 @@ mod tests {
         let new = describe(KOSMICKRISP, "27.3.1");
         assert!(new.contains("KosmicKrisp (Mesa ") && new.ends_with("on macOS 27.3.1") && !new.contains("limited"), "{new}");
         let old = describe(MOLTENVK, "15.7.2");
-        assert!(old.contains("with MoltenVK on macOS 15.7.2\n") && old.contains("3D is limited"), "{old}");
+        assert!(old.contains("with MoltenVK 1.") && old.contains(" on macOS 15.7.2\n") && old.contains("3D is limited"), "{old}");
     }
 }

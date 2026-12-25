@@ -119,6 +119,7 @@ On a Mac before macOS 26 the limits above come on top.
 ## Memory
 
 GPU memory that guest programs use is the Mac's memory, on top of the guest's RAM. 3D by itself reserves 4 GiB of address
-space, which costs nothing until it is used. A KDE desktop takes roughly 1 GB this way,
-and each program that draws adds to it: a small game about 400 MB. A guest can hold 4096 pieces of GPU memory
-at a time; a program that asks for more is told that memory ran out.
+space, which costs nothing until it is used. A KDE desktop takes roughly 1 GB this way, and each program that draws adds to
+it: a small game about 400 MB. A guest can hold 4096 pieces of GPU memory at a time; a program that asks for more is told
+that memory ran out. Their number is limited, their size is not: a program in the guest that uses 3D can make the renderer
+take any amount of the Mac's memory.

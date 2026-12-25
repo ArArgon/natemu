@@ -3,3 +3,6 @@ libepoxy c84bc9459357a40e46e2fec0408d04fbdde2c973
 mesa 60d7499111d4217526623a5bf1893048eca0b242
 vulkan-headers ca4ece43971296ea761ab4d80425b2bdc142db71
 vulkan-loader 664d675319b3b59671709f9af46563ac65a51e6b
+moltenvk 1.4.2
+# Raise this number when tools/renderer/build.sh changes what it makes.
+build 1

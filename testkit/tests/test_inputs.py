@@ -128,6 +128,7 @@ def test_the_container_reads_a_copy_of_the_recipe_in_the_cache(monkeypatch, tmp_
         assert (mounted / 'container.sh').read_text() == 'true\n'
         return subprocess.CompletedProcess(cmd, 0, '', '')
     monkeypatch.setattr(inputs.subprocess, 'run', run)
+    (tmp_path / 'cache/build-tmp' / f'recipe-natemu-build-stress-ng-{inputs.os.getpid()}').mkdir(parents=True)     # a killed build's
     inputs._in_container('stress-ng', recipe, work)
     assert seen[0].is_relative_to(tmp_path / 'cache') and not seen[0].exists()
 

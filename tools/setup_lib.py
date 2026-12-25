@@ -566,6 +566,8 @@ def build_renderer(repo: Path, workspace: Path) -> None:
             (lib_dir / "renderer").rename(old)
         staged.rename(lib_dir / "renderer")
     finally:
+        if old.exists() and not (lib_dir / "renderer").exists():
+            old.rename(lib_dir / "renderer")     # stopped between the two renames
         shutil.rmtree(staged, ignore_errors=True)
         shutil.rmtree(old, ignore_errors=True)
     print(f"Ready: {lib_dir / 'renderer'}. Turn 3D on with device = \"virtio-gpu\" and 3d = true under [display] (docs/guide/graphics.md).")
