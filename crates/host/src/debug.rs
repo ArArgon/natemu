@@ -589,8 +589,8 @@ mod tests {
         assert!(d.translation.tier0 && d.translation.promotion);
         assert_eq!(d.translation.promotion_interval_us, None);
         assert_eq!(d.translation.effective_promotion_interval_us(), 10_000);
-        assert_eq!(d.translation.promotion_warm_threshold, 12);
-        assert_eq!(d.translation.promotion_hot_threshold, 20);
+        assert_eq!(d.translation.promotion_warm_threshold, 4);
+        assert_eq!(d.translation.promotion_hot_threshold, 12);
         assert_eq!(d.translation.promotion_fallback_samples, 2);
         assert_eq!(d.translation.promotion_region_threshold, 20);
         d.validate().unwrap();

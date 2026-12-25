@@ -5345,6 +5345,7 @@ pub struct Compiler {
     in_process: Option<Arc<InProcessFexc>>,
     pub(crate) use_in_process: bool,
     body_buf: Vec<u8>,
+    page_buf: Vec<u8>,
     supported: u64,
     /// The request body's `--feature NAME=0` arguments for `supported`, NUL-terminated (formatted once: `body_with`).
     feature_args: Vec<u8>,
@@ -5676,6 +5677,7 @@ impl Compiler {
             in_process: None,
             use_in_process: true,
             body_buf: Vec::with_capacity(256),
+            page_buf: Vec::new(),
             supported,
             feature_args: admission::feature_overrides(supported)
                 .iter()
@@ -6694,6 +6696,10 @@ impl Compiler {
         use_cache: bool,
         hook: &mut impl Hook,
     ) -> Result<Option<admission::Admitted>> {
+        if !region_precheck(page, rip, cuts) {
+            self.region_declined += 1;
+            return Ok(None);
+        }
         #[cfg(feature = "testing")]
         let force_subprocess = hook.needs_subprocess();
         #[cfg(not(feature = "testing"))]
@@ -8141,6 +8147,125 @@ fn mapping_frames(rip: u64, guest_bytes: u32, fetch: [u64; 2]) -> [u64; 2] {
     let crosses = (rip & 4095) as usize + guest_bytes as usize > 4096;
     [fetch[0], if crosses { fetch[1] } else { u64::MAX }]
 }
+/// Fast host-side `iced-x86` pre-screen for Variant C single-page region requests.
+/// Returns `false` only when the entire same-page reachable instruction graph from `rip & 4095`
+/// (within the 128-instruction / 32-entry worklist budget) is provably a cut-free directed tree with
+/// zero cycles and zero reconverging joins — guaranteeing `fexc --region` would decline with
+/// `no_multiblock_gain` or `root_cut:*`. Any cycle, join, or budget hit returns `true` so `fexc`
+/// decides (zero false negatives).
+fn region_precheck(page: &[u8], rip: u64, cuts: &[u16]) -> bool {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl, OpKind};
+    if page.len() != 4096 {
+        return true;
+    }
+    let page_base = rip & !0xfff;
+    let entry_off = (rip & 0xfff) as usize;
+    let mut cut_mask = [0u64; 64];
+    for &c in cuts {
+        if c < 4096 {
+            cut_mask[(c >> 6) as usize] |= 1u64 << (c & 63);
+        }
+    }
+    let is_cut = |off: usize, len: usize| -> bool {
+        let end = off + len;
+        if end > 4096 {
+            return true;
+        }
+        for b in off..end {
+            if (cut_mask[b >> 6] >> (b & 63)) & 1 != 0 {
+                return true;
+            }
+        }
+        false
+    };
+    let mut seen = [0u64; 64];
+    let mut queued = [0u64; 64];
+    let mut stack = [0u16; 32];
+    let mut sp = 0usize;
+    queued[entry_off >> 6] |= 1u64 << (entry_off & 63);
+    stack[sp] = entry_off as u16;
+    sp += 1;
+    let mut insns = 0u32;
+
+    while sp > 0 {
+        sp -= 1;
+        let start_off = stack[sp] as usize;
+        let mut cur = start_off;
+        if (seen[cur >> 6] >> (cur & 63)) & 1 != 0 {
+            return true;
+        }
+        let mut dec = Decoder::with_ip(64, &page[cur..], page_base + cur as u64, DecoderOptions::NONE);
+        while cur < 4096 {
+            if (seen[cur >> 6] >> (cur & 63)) & 1 != 0
+                || (cur != start_off && (queued[cur >> 6] >> (cur & 63)) & 1 != 0)
+            {
+                return true;
+            }
+            if (cut_mask[cur >> 6] >> (cur & 63)) & 1 != 0 {
+                break;
+            }
+            if insns >= 128 {
+                return true;
+            }
+            let insn = dec.decode();
+            let len = insn.len();
+            if insn.is_invalid() || len == 0 || is_cut(cur, len) {
+                break;
+            }
+            seen[cur >> 6] |= 1u64 << (cur & 63);
+            insns += 1;
+            if insn.has_lock_prefix() {
+                break;
+            }
+            let next = cur + len;
+            match insn.flow_control() {
+                FlowControl::Next => {
+                    cur = next;
+                }
+                FlowControl::UnconditionalBranch => {
+                    if insn.op0_kind() == OpKind::NearBranch64
+                        && let Some(toff) = insn.near_branch_target().checked_sub(page_base).filter(|&d| d < 4096)
+                    {
+                        let toff = toff as usize;
+                        if (cut_mask[toff >> 6] >> (toff & 63)) & 1 == 0 {
+                            if ((seen[toff >> 6] | queued[toff >> 6]) >> (toff & 63)) & 1 != 0 {
+                                return true;
+                            }
+                            if sp >= stack.len() {
+                                return true;
+                            }
+                            queued[toff >> 6] |= 1u64 << (toff & 63);
+                            stack[sp] = toff as u16;
+                            sp += 1;
+                        }
+                    }
+                    break;
+                }
+                FlowControl::ConditionalBranch => {
+                    if insn.op0_kind() == OpKind::NearBranch64
+                        && let Some(toff) = insn.near_branch_target().checked_sub(page_base).filter(|&d| d < 4096)
+                    {
+                        let toff = toff as usize;
+                        if (cut_mask[toff >> 6] >> (toff & 63)) & 1 == 0 {
+                            if ((seen[toff >> 6] | queued[toff >> 6]) >> (toff & 63)) & 1 != 0 {
+                                return true;
+                            }
+                            if sp >= stack.len() {
+                                return true;
+                            }
+                            queued[toff >> 6] |= 1u64 << (toff & 63);
+                            stack[sp] = toff as u16;
+                            sp += 1;
+                        }
+                    }
+                    cur = next;
+                }
+                _ => break,
+            }
+        }
+    }
+    false
+}
 /// Collects all host-side cut page offsets in `[0, 4096)` for `page_base = rip & !0xfff` (armed code breakpoints,
 /// `stop_at`, `hook.boundary`, and `hook.fences`). Uses inclusive `page_last = page_base | 0xfff` so the top canonical
 /// page `0xffff_ffff_ffff_f000` never wraps. Returns `None` if a cut lands at `entry = (rip & 4095) as u16` or if a
@@ -8239,10 +8364,14 @@ fn translation(
     {
         if let Some(cuts) = region_cuts_in_page(rip, state, stop_at, hook) {
             let t = compiler.stamp();
-            let mut page = Vec::with_capacity(4096);
+            let mut page = std::mem::take(&mut compiler.page_buf);
+            page.clear();
+            if page.capacity() < 4096 {
+                page.reserve(4096);
+            }
             let ok_ram = copy_out(&area.ram, state.fetch[0], 4096, &mut page);
             compiler.charge(crate::perf::FETCH, t);
-            if ok_ram {
+            let region_res = if ok_ram {
                 compiler.sse_gated = sse_gated(&state.cpu);
                 compiler.avx_gated = avx_gated(&state.cpu);
                 compiler.set_x87(&state.cpu);
@@ -8260,53 +8389,58 @@ fn translation(
                 compiler.bulk = !compiler.alignment_gated;
                 compiler.push_run = state.cpu.stack_traps < exec::STACK_TRAP_LIMIT;
                 compiler.note_gating(state.cpu.code_context())?;
-                if let Some(block) = compiler.compile_region_inner(&page, rip, &cuts, !is_check, hook)? {
-                    state.relocatable = u64::from(cuts.is_empty() && exec::safe_32bit_window(rip & !0xfff));
-                    let t = compiler.stamp();
-                    area.copy(exec::STAGING_OFFSET, &block.object);
-                    if let Some(objects) = &compiler.objects {
-                        let span_lo = if block.object.len() >= size_of::<natemu_abi::code_object::Header>() {
-                            let h: natemu_abi::code_object::Header =
-                                unsafe { std::ptr::read_unaligned(block.object.as_ptr().cast()) };
-                            usize::from(h.span_lo)
-                        } else {
-                            0
-                        };
-                        let hi = (span_lo + block.guest_bytes as usize).min(page.len());
-                        objects.served(
-                            area.vcpu,
-                            false,
-                            rip,
-                            [state.fetch[0], u64::MAX],
-                            state.cpu.code_context(),
-                            &block.object,
-                            &page[span_lo..hi],
-                        );
-                    }
-                    state.system = exec::System::NONE;
-                    requests.blocks += 1;
-                    if let Some(rips) = &mut requests.rips {
-                        rips.insert(rip);
-                    }
-                    if !is_check {
-                        requests.ordinary_blocks += 1;
-                        if let Some(mappings) = &mut requests.mappings {
-                            mappings.insert((
-                                rip,
-                                state.cpu.code_context(),
-                                [state.fetch[0], u64::MAX],
-                            ));
-                        }
-                    }
-                    state.link_points = [exec::LinkPoint::NONE; exec::MAX_LINK_POINTS];
-                    state.link_points[..block.links.len()].copy_from_slice(&block.links);
-                    state.dispatch_exit = block.dispatch_exit.map_or(0, u64::from);
-                    state.rep_exits = 0;
-                    state.sti_first = 0;
-                    compiler.charge(crate::perf::STAGE, t);
-                    return Ok(Ok(exec::REPLY_ADMITTED));
+                compiler.compile_region_inner(&page, rip, &cuts, !is_check, hook)?
+            } else {
+                None
+            };
+            if let Some(block) = region_res {
+                state.relocatable = u64::from(cuts.is_empty() && exec::safe_32bit_window(rip & !0xfff));
+                let t = compiler.stamp();
+                area.copy(exec::STAGING_OFFSET, &block.object);
+                if let Some(objects) = &compiler.objects {
+                    let span_lo = if block.object.len() >= size_of::<natemu_abi::code_object::Header>() {
+                        let h: natemu_abi::code_object::Header =
+                            unsafe { std::ptr::read_unaligned(block.object.as_ptr().cast()) };
+                        usize::from(h.span_lo)
+                    } else {
+                        0
+                    };
+                    let hi = (span_lo + block.guest_bytes as usize).min(page.len());
+                    objects.served(
+                        area.vcpu,
+                        false,
+                        rip,
+                        [state.fetch[0], u64::MAX],
+                        state.cpu.code_context(),
+                        &block.object,
+                        &page[span_lo..hi],
+                    );
                 }
+                compiler.page_buf = page;
+                state.system = exec::System::NONE;
+                requests.blocks += 1;
+                if let Some(rips) = &mut requests.rips {
+                    rips.insert(rip);
+                }
+                if !is_check {
+                    requests.ordinary_blocks += 1;
+                    if let Some(mappings) = &mut requests.mappings {
+                        mappings.insert((
+                            rip,
+                            state.cpu.code_context(),
+                            [state.fetch[0], u64::MAX],
+                        ));
+                    }
+                }
+                state.link_points = [exec::LinkPoint::NONE; exec::MAX_LINK_POINTS];
+                state.link_points[..block.links.len()].copy_from_slice(&block.links);
+                state.dispatch_exit = block.dispatch_exit.map_or(0, u64::from);
+                state.rep_exits = 0;
+                state.sti_first = 0;
+                compiler.charge(crate::perf::STAGE, t);
+                return Ok(Ok(exec::REPLY_ADMITTED));
             }
+            compiler.page_buf = page;
         }
     }
     // Blocks end at the stop RIP and at the hook's next RIP.
@@ -14907,6 +15041,43 @@ mod tests {
     }
 
     #[test]
+    fn region_precheck_filters_trees_and_accepts_loops_and_joins() {
+        let mut page = vec![0x90u8; 4096];
+        // 1. Straight-line `add rax, 1; ret` -> false.
+        page[0x00..0x05].copy_from_slice(&[0x48, 0x83, 0xc0, 0x01, 0xc3]);
+        assert!(!region_precheck(&page, 0x40_1000, &[]));
+
+        // 2. Early-return tree (`test rdi, rdi; je 0x20; add rax, 1; ret; 0x20: xor eax, eax; ret`) -> false.
+        page[0x10..0x1a].copy_from_slice(&[0x48, 0x85, 0xff, 0x74, 0x0b, 0x48, 0x83, 0xc0, 0x01, 0xc3]);
+        page[0x20..0x23].copy_from_slice(&[0x31, 0xc0, 0xc3]);
+        assert!(!region_precheck(&page, 0x40_1010, &[]));
+
+        // 3. Call-only block (`call +0x100; ret`) -> false.
+        page[0x30..0x36].copy_from_slice(&[0xe8, 0x00, 0x01, 0x00, 0x00, 0xc3]);
+        assert!(!region_precheck(&page, 0x40_1030, &[]));
+
+        // 4. Self-loop (`add rax, 1; sub rcx, 1; jne -10; ret`) -> true, including on top canonical page.
+        page[0x40..0x4b].copy_from_slice(&[0x48, 0x83, 0xc0, 0x01, 0x48, 0x83, 0xe9, 0x01, 0x75, 0xf6, 0xc3]);
+        assert!(region_precheck(&page, 0x40_1040, &[]));
+        assert!(region_precheck(&page, 0xffff_ffff_ffff_f040, &[]));
+        // Same loop with cut at 0x44 -> breaks back-edge -> false.
+        assert!(!region_precheck(&page, 0x40_1040, &[0x44]));
+
+        // 5. Acyclic diamond (`test rdi, rdi; je 0x6b; add rax, 1; jmp 0x6f; 0x6b: sub rax, 1; 0x6f: ret`) -> true.
+        page[0x60..0x70].copy_from_slice(&[
+            0x48, 0x85, 0xff, 0x74, 0x06,
+            0x48, 0x83, 0xc0, 0x01, 0xeb, 0x04,
+            0x48, 0x83, 0xe8, 0x01,
+            0xc3,
+        ]);
+        assert!(region_precheck(&page, 0x40_1060, &[]));
+
+        // 6. Lock-cut before a loop (`lock inc qword [rdi]; jne -5`) -> false (root cut on LOCK).
+        page[0x80..0x86].copy_from_slice(&[0xf0, 0x48, 0xff, 0x07, 0x75, 0xfa]);
+        assert!(!region_precheck(&page, 0x40_1080, &[]));
+    }
+
+    #[test]
     fn region_cuts_in_page_handles_top_canonical_page_and_hooks() {
         struct FenceHook {
             fences: Vec<std::ops::Range<u64>>,
@@ -17348,21 +17519,33 @@ mod tests {
         assert_eq!((c.region_compiles, c.region_cache_hits), (3, 2));
         c.inline_string = true;
 
-        // 6. Declined straight-line page hits standalone RegionAnswers negative cache across ASLR VAs.
+        // 6. Straight-line page is rejected cheaply by `region_precheck` (0 extra fexc compiles).
         let mut plain_page = vec![0x90u8; 4096];
         plain_page[0..4].copy_from_slice(&[0x48, 0x83, 0xc0, 0x01]);
         plain_page[4] = 0xc3;
-        let d1 = c.compile_region(&plain_page, 0x7f12_3456_8000, &[], &mut ()).unwrap();
-        assert!(d1.is_none());
+        let compiles_before_plain = c.region_compiles;
+        let d0 = c.compile_region(&plain_page, 0x7f12_3456_8000, &[], &mut ()).unwrap();
+        assert!(d0.is_none());
+        assert_eq!(c.region_compiles, compiles_before_plain, "straight-line page must be pre-filtered without fexc");
         assert_eq!((c.region_declined, c.region_neg_hits), (1, 0));
-        let d2 = c.compile_region(&plain_page, 0x7f12_9876_9000, &[], &mut ()).unwrap();
+
+        // 7. Page that passes `region_precheck` (has a loop in iced-x86) but `fexc --region` declines
+        //    (e.g. loop containing 64-bit `div rcx` cut by Variant C) populates standalone RegionAnswers negative cache.
+        let mut cut_loop_page = vec![0x90u8; 4096];
+        // 0x00: div rcx (48 f7 f1); sub rbx, 1 (48 83 eb 01); jne 0x00 (75 f7); ret (c3)
+        let cut_loop: &[u8] = &[0x48, 0xf7, 0xf1, 0x48, 0x83, 0xeb, 0x01, 0x75, 0xf7, 0xc3];
+        cut_loop_page[..cut_loop.len()].copy_from_slice(cut_loop);
+        let d1 = c.compile_region(&cut_loop_page, 0x7f12_3456_8000, &[], &mut ()).unwrap();
+        assert!(d1.is_none());
+        assert_eq!((c.region_declined, c.region_neg_hits), (2, 0));
+        let d2 = c.compile_region(&cut_loop_page, 0x7f12_9876_9000, &[], &mut ()).unwrap();
         assert!(d2.is_none());
-        assert_eq!((c.region_declined, c.region_neg_hits), (1, 1));
-        // Full-page byte change on declined page misses negative cache.
-        plain_page[0xe00] ^= 0x55;
-        let d3 = c.compile_region(&plain_page, 0x7f12_9876_9000, &[], &mut ()).unwrap();
-        assert!(d3.is_none());
         assert_eq!((c.region_declined, c.region_neg_hits), (2, 1));
+        // Full-page byte change on declined page misses negative cache.
+        cut_loop_page[0xe00] ^= 0x55;
+        let d3 = c.compile_region(&cut_loop_page, 0x7f12_9876_9000, &[], &mut ()).unwrap();
+        assert!(d3.is_none());
+        assert_eq!((c.region_declined, c.region_neg_hits), (3, 1));
     }
 
     #[test]

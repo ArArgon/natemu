@@ -1865,69 +1865,119 @@ static StopBoundResult AnalyzeRegionStopBound(const std::vector<uint8_t>& code, 
   return res;
 }
 
-// Tier 3b: pick up to max_k (<= 4) hottest 256-bit YMM registers to pin in top FPR temp registers v{16-K}..v15
-// across internal branches and loop backedges of a Variant C region.
-static void PlanRegionPinnedAVXHigh(const std::vector<FEXCore::X86Tables::DecodedInst>& insts, uint8_t max_k) {
+// Tier 3b: pick up to max_k (<= 4) hottest in-cycle YMM registers to pin in top FPR temp registers v{16-K}..v15
+// across internal branches and loop backedges of a Variant C loop region.
+// - Skips acyclic regions (`dr.closed_cycles == 0`) to eliminate needless `ldr q` / `str q` prologue/epilogue
+//   spills on cross-page loop fragments and diamonds.
+// - Prioritizes 256-bit in-cycle YMM registers, then fills remaining slots with 128-bit VEX-written in-cycle
+//   registers (unless already zeroed in a non-cycle preheader `B0`, where CFG dataflow elides stores with 0 ops).
+static void PlanRegionPinnedAVXHigh(const DiscoveredRegion& dr, uint8_t max_k) {
   fexc_region_pin_count = 0;
   std::memset(fexc_region_xmm_to_pin, -1, sizeof(fexc_region_xmm_to_pin));
-  if (max_k == 0) return;
+  if (max_k == 0 || dr.closed_cycles == 0 || dr.blocks.empty()) return;
+
+  const size_t N = dr.blocks.size();
+  uint16_t reach[kRegionMaxBlocks] {};
+  for (const auto& e : dr.internal_edges) {
+    int u = -1, v = -1;
+    for (size_t bi = 0; bi < N; ++bi) {
+      if (u < 0 && e.src_pc >= dr.blocks[bi].Entry && e.src_pc < dr.blocks[bi].Entry + dr.blocks[bi].Size) u = int(bi);
+      if (v < 0 && e.target_rip == dr.blocks[bi].Entry) v = int(bi);
+    }
+    if (u >= 0 && v >= 0) reach[u] |= uint16_t(1u << v);
+  }
+  for (size_t k = 0; k < N; ++k) {
+    for (size_t i = 0; i < N; ++i) {
+      if ((reach[i] >> k) & 1u) reach[i] |= reach[k];
+    }
+  }
+  bool in_cycle[kRegionMaxBlocks] {};
+  for (size_t bi = 0; bi < N; ++bi) in_cycle[bi] = ((reach[bi] >> bi) & 1u) != 0;
 
   uint32_t uses256[16] {};
+  uint32_t writes128[16] {};
   bool written[16] {};
+  bool written256_any[16] {};
+  bool preheader_zero128[16] {};
   bool has_fp = false;
-  for (const auto& d : insts) {
-    if (d.FexcMap != FEXC_MAP_VEX) {
-      const uint8_t M = d.FexcMap, Op = d.OPRaw;
-      if ((M >= FEXC_MAP_TWO && M <= FEXC_MAP_TWO_F3 &&
-           (Op == 0x2A || (Op >= 0x2C && Op <= 0x2F) || (Op >= 0x51 && Op <= 0x53) ||
-            (Op >= 0x58 && Op <= 0x5F) || Op == 0x7C || Op == 0x7D || Op == 0xC2 || Op == 0xD0 || Op == 0xE6)) ||
-          (M == FEXC_MAP_0F3A && ((Op >= 0x08 && Op <= 0x0B) || Op == 0x40 || Op == 0x41))) {
+
+  auto reg_of = [](const FEXCore::X86Tables::DecodedOperand& o) -> int {
+    if (!o.IsGPR()) return -1;
+    auto g = o.Data.GPR.GPR;
+    if (g >= FEXCore::X86State::REG_XMM_0 && g <= FEXCore::X86State::REG_XMM_15)
+      return int(g - FEXCore::X86State::REG_XMM_0);
+    return -1;
+  };
+
+  for (size_t bi = 0; bi < N; ++bi) {
+    const auto& blk = dr.blocks[bi];
+    const bool cyc = in_cycle[bi];
+    const bool is_preheader = (bi == 0 && !cyc);
+    for (uint32_t ii = 0; ii < blk.NumInstructions; ++ii) {
+      const auto& d = dr.insts[blk.FirstInst + ii];
+      if (d.FexcMap != FEXC_MAP_VEX) {
+        const uint8_t M = d.FexcMap, Op = d.OPRaw;
+        if ((M >= FEXC_MAP_TWO && M <= FEXC_MAP_TWO_F3 &&
+             (Op == 0x2A || (Op >= 0x2C && Op <= 0x2F) || (Op >= 0x51 && Op <= 0x53) ||
+              (Op >= 0x58 && Op <= 0x5F) || Op == 0x7C || Op == 0x7D || Op == 0xC2 || Op == 0xD0 || Op == 0xE6)) ||
+            (M == FEXC_MAP_0F3A && ((Op >= 0x08 && Op <= 0x0B) || Op == 0x40 || Op == 0x41))) {
+          has_fp = true;
+        }
+        continue;
+      }
+      const uint8_t map = d.FexcVex & 3;
+      const uint8_t pp = (d.FexcVex >> 2) & 3;
+      const bool L = (d.FexcVex & 16) != 0;
+      const uint8_t vop = d.FexcVexOp;
+      if (map == 1 && pp == 0 && vop == 0x77) return; // vzeroupper/vzeroall: skip pinning
+      if ((map == 1 && (vop == 0x2A || (vop >= 0x2C && vop <= 0x2F) ||
+                        (vop >= 0x51 && vop <= 0x53) || (vop >= 0x58 && vop <= 0x5F) ||
+                        vop == 0x7C || vop == 0x7D || vop == 0xC2 || vop == 0xD0 || vop == 0xE6)) ||
+          (map == 2 && (vop == 0x13 || (vop >= 0x96 && vop <= 0xBF))) ||
+          (map == 3 && ((vop >= 0x08 && vop <= 0x0B) || vop == 0x1D || vop == 0x40 || vop == 0x41))) {
         has_fp = true;
       }
-      continue;
-    }
-    const uint8_t map = d.FexcVex & 3;
-    const uint8_t pp = (d.FexcVex >> 2) & 3;
-    const bool L = (d.FexcVex & 16) != 0;
-    const uint8_t vop = d.FexcVexOp;
-    if (map == 1 && pp == 0 && vop == 0x77) return; // vzeroupper/vzeroall: skip pinning
-    if ((map == 1 && (vop == 0x2A || (vop >= 0x2C && vop <= 0x2F) ||
-                      (vop >= 0x51 && vop <= 0x53) || (vop >= 0x58 && vop <= 0x5F) ||
-                      vop == 0x7C || vop == 0x7D || vop == 0xC2 || vop == 0xD0 || vop == 0xE6)) ||
-        (map == 2 && (vop == 0x13 || (vop >= 0x96 && vop <= 0xBF))) ||
-        (map == 3 && ((vop >= 0x08 && vop <= 0x0B) || vop == 0x1D || vop == 0x40 || vop == 0x41))) {
-      has_fp = true;
-    }
-    const bool is_gather = (map == 2 && pp == 1 && vop >= 0x90 && vop <= 0x93);
-    const bool touches_hi = L || (map == 3 && (vop == 0x18 || vop == 0x19 || vop == 0x38 || vop == 0x39));
-    auto reg_of = [](const FEXCore::X86Tables::DecodedOperand& o) -> int {
-      if (!o.IsGPR()) return -1;
-      auto g = o.Data.GPR.GPR;
-      if (g >= FEXCore::X86State::REG_XMM_0 && g <= FEXCore::X86State::REG_XMM_15)
-        return int(g - FEXCore::X86State::REG_XMM_0);
-      return -1;
-    };
-    if (int r = reg_of(d.Dest); r >= 0) {
-      written[r] = true; // both 128-bit (zeroing) and 256-bit VEX write avx_high[r]
-      if (touches_hi) uses256[r] += 2;
-    }
-    // VPCMPESTRM (VEX.66.0F3A 60) and VPCMPISTRM (VEX.66.0F3A 62) implicitly write XMM0 (zeroing YMM0[255:128]).
-    if (map == 3 && pp == 1 && (vop == 0x60 || vop == 0x62)) {
-      written[0] = true;
-    }
-    if (is_gather) {
-      if (int r = reg_of(d.Src[1]); r >= 0) {
-        written[r] = true;
-        if (touches_hi) uses256[r] += 1;
+      const bool is_non_writing_vex =
+        (map == 1 && (vop == 0x2E || vop == 0x2F)) ||                          // VCOMIS* / VUCOMIS*
+        (map == 2 && pp == 1 && (vop == 0x0E || vop == 0x0F || vop == 0x17)) || // VTESTP* / VPTEST
+        (map == 3 && pp == 1 && (vop == 0x61 || vop == 0x63));                 // VPCMP*STRI
+      const bool is_gather = (map == 2 && pp == 1 && vop >= 0x90 && vop <= 0x93);
+      const bool touches_hi = L || (map == 3 && (vop == 0x18 || vop == 0x19 || vop == 0x38 || vop == 0x39));
+      if (!is_non_writing_vex) {
+        if (int r = reg_of(d.Dest); r >= 0) {
+          written[r] = true; // both 128-bit (zeroing) and 256-bit VEX write avx_high[r]
+          if (L) written256_any[r] = true;
+          if (cyc) {
+            if (touches_hi) uses256[r] += 2;
+            else writes128[r] += 1;
+          } else if (is_preheader && !L && !touches_hi) {
+            preheader_zero128[r] = true;
+          }
+        }
       }
-    }
-    if (touches_hi) {
-      for (int s = 0; s < 3; ++s) {
-        if (int r = reg_of(d.Src[s]); r >= 0) uses256[r] += 1;
-        if (d.Src[s].IsSIB() || d.Src[s].IsSIBRelocation()) {
-          auto idx = d.Src[s].Data.SIB.Index;
-          if (idx >= FEXCore::X86State::REG_XMM_0 && idx <= FEXCore::X86State::REG_XMM_15)
-            uses256[idx - FEXCore::X86State::REG_XMM_0] += 1;
+      // VPCMPESTRM (VEX.66.0F3A 60) and VPCMPISTRM (VEX.66.0F3A 62) implicitly write XMM0 (zeroing YMM0[255:128]).
+      if (map == 3 && pp == 1 && (vop == 0x60 || vop == 0x62)) {
+        written[0] = true;
+        if (cyc) writes128[0] += 1;
+        else if (is_preheader) preheader_zero128[0] = true;
+      }
+      if (is_gather) {
+        if (int r = reg_of(d.Src[1]); r >= 0) {
+          written[r] = true;
+          if (cyc) {
+            if (touches_hi) uses256[r] += 1;
+            else writes128[r] += 1;
+          }
+        }
+      }
+      if (cyc && touches_hi) {
+        for (int s = 0; s < 3; ++s) {
+          if (int r = reg_of(d.Src[s]); r >= 0) uses256[r] += 1;
+          if (d.Src[s].IsSIB() || d.Src[s].IsSIBRelocation()) {
+            auto idx = d.Src[s].Data.SIB.Index;
+            if (idx >= FEXCore::X86State::REG_XMM_0 && idx <= FEXCore::X86State::REG_XMM_15)
+              uses256[idx - FEXCore::X86State::REG_XMM_0] += 1;
+          }
         }
       }
     }
@@ -1936,14 +1986,24 @@ static void PlanRegionPinnedAVXHigh(const std::vector<FEXCore::X86Tables::Decode
   uint8_t order[16];
   uint8_t nc = 0;
   for (uint8_t r = 0; r < 16; ++r) {
-    if (uses256[r] > 0) order[nc++] = r;
+    if (uses256[r] > 0) {
+      order[nc++] = r;
+    } else if (writes128[r] > 0 && !(preheader_zero128[r] && !written256_any[r])) {
+      order[nc++] = r;
+    }
   }
   if (nc == 0) return;
-  // Check FP trap modes only when the region has both 256-bit VEX candidates and FP ops (avoids polluting fexc_args_read).
+  // Check FP trap modes only when the region has both VEX pin candidates and FP ops (avoids polluting fexc_args_read).
   if (has_fp && (fexc_simd_unmasked != 0 || (fexc_no_afp && fexc_accurate))) return;
   std::sort(order, order + nc, [&](uint8_t a, uint8_t b) {
-    if (uses256[a] != uses256[b]) return uses256[a] > uses256[b];
-    if (written[a] != written[b]) return !written[a];
+    const bool a256 = uses256[a] > 0, b256 = uses256[b] > 0;
+    if (a256 != b256) return a256;
+    if (a256) {
+      if (uses256[a] != uses256[b]) return uses256[a] > uses256[b];
+      if (written[a] != written[b]) return !written[a];
+      return a < b;
+    }
+    if (writes128[a] != writes128[b]) return writes128[a] > writes128[b];
     return a < b;
   });
   const uint8_t k = std::min<uint8_t>(nc, std::min<uint8_t>(max_k, 4));
@@ -2057,7 +2117,7 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
         for (uint64_t t : dr.link_targets) fexc_region_link_targets.insert(t);
         for (uint64_t c : dr.link_calls) fexc_region_link_calls.insert(c);
         fexc_x87_run = fexc_x87_run_entry = FEXC_RUN_CLOSED;
-        PlanRegionPinnedAVXHigh(dr.insts, pin_max_k);
+        PlanRegionPinnedAVXHigh(dr, pin_max_k);
 
         thread->FrontendDecoder->SetupDecodedRegion(
           rip, page_base + region_lo, page_base + region_hi, true,

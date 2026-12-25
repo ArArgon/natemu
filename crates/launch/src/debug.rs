@@ -173,10 +173,10 @@ keys! {
     translation.promotion_interval_us: Kind::Unsigned, "",
         "non-profile promotion bell interval in microseconds (unset: 10000)",
         |s, t| s.translation.promotion_interval_us = optional(t)?;
-    translation.promotion_warm_threshold: Kind::Unsigned, "12",
+    translation.promotion_warm_threshold: Kind::Unsigned, "4",
         "TIER0 samples on a 4 KiB page before marking it Warm (prefer fexc on new misses)",
         |s, t| s.translation.promotion_warm_threshold = unsigned(t)?;
-    translation.promotion_hot_threshold: Kind::Unsigned, "20",
+    translation.promotion_hot_threshold: Kind::Unsigned, "12",
         "TIER0 samples on a 4 KiB page before queuing deferred page turnover",
         |s, t| s.translation.promotion_hot_threshold = unsigned(t)?;
     translation.promotion_fallback_samples: Kind::Unsigned, "2",

@@ -414,8 +414,8 @@ bookkeeping.
   `[Site[]][RegionStop[] (if REGION)][u32 Reloc[] (if RELOCATABLE)]` so relocatable and direct-PIC regions carry both
   stops and guest-RIP relocations.
 - **Qualification & single turnover (`HOT_PAGE_STATE_REGION = 5`):**
-  - `TIER0` samples advance `Cold -> Warm` (`promotion_warm_threshold`, default `12`, publishing `prefer_fexc`
-    immediately so new misses skip Tier-0) and then `Warm -> TurnoverPending` (`promotion_hot_threshold`, default `20`,
+  - `TIER0` samples advance `Cold -> Warm` (`promotion_warm_threshold`, default `4`, publishing `prefer_fexc`
+    immediately so new misses skip Tier-0) and then `Warm -> TurnoverPending` (`promotion_hot_threshold`, default `12`,
     `0` = `Warm`-only; fallback stop at `K_hot + F` via `Ring::Promote`, `promotion_fallback_samples`, default `2`).
   - Non-`TIER0`, non-`REGION` `fexc` samples count in both `Cold` and `Warm` (covering `tier0 = false`, pure-`fexc`
     FP/SIMD pages, and mixed pages) toward `promotion_region_threshold` (default `20`, `0` disables `fexc -> region`
