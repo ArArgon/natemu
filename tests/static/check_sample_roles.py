@@ -70,7 +70,7 @@ CORPUS = {
     'adc dword [rdi+8],1; ret': (64, [], U64, '83570801c3', {'nzcv_save', 'split_check'},
                                           None, {}),
     'cmp rax,rbx; sete al; ret': (64, [], U64, '4839d80f94c0c3', {'flags', 'fex_alu'}, None, {}),
-    'movaps xmm0,[rdi]; lock add [rdi],eax; ret': (64, [], U64, '0f2807f00107c3', {'align_check', 'load_move', 'flags'},
+    'movaps xmm0,[rdi]; lock add [rdi],eax; ret': (64, [], U64, '0f2807f00107c3', {'align_check', 'flags'},
                                                    None, {}),
     'rep movsb': (64, [], U64, 'f3a4', {'fex_mem'},
                   None, {0: 'movs'}),
@@ -132,7 +132,7 @@ WANT = {'no_afp': {
     'cmp rax,rbx; sete al; ret':
         'entry flags fex_alu flags fex_alu fex_mem guard_check*2 fex_alu exit_computed*2 stub',
     'movaps xmm0,[rdi]; lock add [rdi],eax; ret':
-        'entry align_check*2 fex_mem load_move*2 fex_mem flags fex_alu fex_mem guard_check*2 fex_alu flags '
+        'entry align_check*2 fex_mem*2 flags fex_alu fex_mem guard_check*2 fex_alu flags '
         'exit_computed*2 stub*2',
     'rep movsb':
         'entry fex_branch fex_mem*2 fex_state fex_alu*3 exit_literal*6',
@@ -227,9 +227,7 @@ HAND = {
     'cmp rax,rbx; sete al; ret': [(0xca06_009b, 'flags', 'eor x27, x4, x6: AF\'s operands'),
                                   (0xeb06_009a, 'fex_alu', 'subs x26, x4, x6: the compare itself (result kept for PF)')],
     'movaps xmm0,[rdi]; lock add [rdi],eax; ret': [(0x9240_0d60, 'align_check', 'and x0, x11, #15: MOVAPS\'s alignment'),
-                                                   (0xa940_5574, 'fex_mem', 'ldp x20, x21, [x11]: the 16 bytes'),
-                                                   (0x9e67_0290, 'load_move', 'fmov d16, x20: into XMM0\'s low half'),
-                                                   (0x9eaf_02b0, 'load_move', 'fmov v16.d[1], x21: its high half'),
+                                                   (0x3dc0_0170, 'fex_mem', 'ldr q16, [x11]: direct 128-bit vector load'),
                                                    (0xb8e4_0174, 'fex_mem', 'ldaddal w4, w20, [x11]: the locked add'),
                                                    (0xca04_029b, 'flags', 'eor x27, x20, x4: AF\'s operands'),
                                                    (0x2b04_029a, 'fex_alu', 'adds w26, w20, w4: the sum and its flags')],

@@ -383,50 +383,54 @@ def guards(d, dis, order):
     # branch targets meet their sources; svc clears all; a back edge clears what its loop writes.
     # M2 task 4, 32-bit code: the slot is 4 bytes, the check `and x0, xB, #0x3`, and the 32-bit add/sub/mov forms carry it too.
     SLOT, XW = (4, '[xw]') if d['input']['bitness'] == 32 else (8, 'x')
-    aligned_at = {}
-    est = {tx: x['base_reg'] for x in stubs.values() if x['kind'] == 'stack' for tx in [stack_check(x)] if tx is not None}
-    for x in stubs.values():
-        if x['kind'] != 'align' or x['imm'] != 0:
-            continue
-        tx = check_at.get(x['native_offset'])
-        A = x['base_reg']
-        if tx is None or dis.get(tx) != f'cbnz x0, {x["native_offset"]:#x}' or dis.get(tx - 4) not in (f'and x0, x{A}, #0xf', f'and x0, x{A}, #0x1f'):
-            continue
-        if 2 <= A < 31:
-            est[tx] = A
-        elif A == 1:
-            ce = checked_expr(1, x['insn_native_offset'], tx - 4, dis, order)
-            if ce is not None and ce[1] is None and ce[4] % SLOT == 0 and 2 <= ce[0] < 31 and not written(ce[0], x['insn_native_offset'], tx):
-                est[tx] = ce[0]
-    pend, mm, dead = {}, 0, False
-    for o in order:
-        if o in pend: mm = pend.pop(o) if dead else mm & pend.pop(o)
-        elif dead: mm = 0
-        dead = False
-        aligned_at[o] = mm
-        tx = dis[o]
-        bit = lambda r: 1 << r if r < 31 else 0
-        nxt = mm
-        for k, r in writes(tx):
-            if k == 'x': nxt &= ~bit(r)
-        if tx.startswith('svc'): nxt = 0
-        if (ww := re.search(r'\[x(\d+)(?:, #(-?(?:0x)?[0-9a-f]+))?\]!$', tx)) or (ww := re.search(r'\[x(\d+)\], #(-?(?:0x)?[0-9a-f]+)$', tx)):
-            R, dd = int(ww[1]), int(ww[2] or '0', 0)
-            loads_base = tx.startswith('ld') and re.match(rf'ld\w* (?:x{R}|[wx]\d+, x{R}),', tx)
-            if mm >> R & 1 and dd % SLOT == 0 and not loads_base: nxt |= bit(R)
-            elif mm >> R & 1: nxt &= ~bit(R)
-        if (aa := re.fullmatch(rf'(?:add|sub)s? {XW}(\d+), {XW}(\d+), #((?:0x)?[0-9a-f]+)(, lsl #12)?', tx)) and mm >> int(aa[2]) & 1 and (aa[4] or int(aa[3], 0) % SLOT == 0):
-            nxt |= bit(int(aa[1]))
-        if (aa := re.fullmatch(rf'mov {XW}(\d+), {XW}(\d+)', tx)) and mm >> int(aa[2]) & 1:
-            nxt |= bit(int(aa[1]))
-        if o in est: nxt |= bit(est[o])
-        if (br := BRANCH.match(tx)):
-            T = int(br[4], 16)
-            if T > o: pend[T] = pend[T] & mm if T in pend else mm
-            else: nxt &= ~sum(bit(r) for q in order if T <= q < o for k, r in writes(dis[q]) if k == 'x')
-            dead = br[1] == 'b'
-        if tx.startswith('udf') or tx.startswith('brk') or tx == 'svc #0x1' or re.fullmatch(r'b 0x[0-9a-f]+', tx): dead = True
-        mm = nxt & ~3 & ~(1 << 31)
+    def compute_aligned(align, include_stack):
+        out_at = {}
+        est = {tx: x['base_reg'] for x in stubs.values() if include_stack and x['kind'] == 'stack' for tx in [stack_check(x)] if tx is not None}
+        for x in stubs.values():
+            if x['kind'] != 'align' or x['imm'] != 0:
+                continue
+            tx = check_at.get(x['native_offset'])
+            A = x['base_reg']
+            if tx is None or dis.get(tx) != f'cbnz x0, {x["native_offset"]:#x}' or dis.get(tx - 4) not in (f'and x0, x{A}, #0xf', f'and x0, x{A}, #0x1f'):
+                continue
+            if 2 <= A < 31:
+                est[tx] = A
+            elif A == 1:
+                ce = checked_expr(1, x['insn_native_offset'], tx - 4, dis, order)
+                if ce is not None and ce[1] is None and ce[4] % align == 0 and 2 <= ce[0] < 31 and not written(ce[0], x['insn_native_offset'], tx):
+                    est[tx] = ce[0]
+        pend, mm, dead = {}, 0, False
+        for o in order:
+            if o in pend: mm = pend.pop(o) if dead else mm & pend.pop(o)
+            elif dead: mm = 0
+            dead = False
+            out_at[o] = mm
+            tx = dis[o]
+            bit = lambda r: 1 << r if r < 31 else 0
+            nxt = mm
+            for k, r in writes(tx):
+                if k == 'x': nxt &= ~bit(r)
+            if tx.startswith('svc'): nxt = 0
+            if (ww := re.search(r'\[x(\d+)(?:, #(-?(?:0x)?[0-9a-f]+))?\]!$', tx)) or (ww := re.search(r'\[x(\d+)\], #(-?(?:0x)?[0-9a-f]+)$', tx)):
+                R, dd = int(ww[1]), int(ww[2] or '0', 0)
+                loads_base = tx.startswith('ld') and re.match(rf'ld\w* (?:x{R}|[wx]\d+, x{R}),', tx)
+                if mm >> R & 1 and dd % align == 0 and not loads_base: nxt |= bit(R)
+                elif mm >> R & 1: nxt &= ~bit(R)
+            if (aa := re.fullmatch(rf'(?:add|sub)s? {XW}(\d+), {XW}(\d+), #((?:0x)?[0-9a-f]+)(, lsl #12)?', tx)) and mm >> int(aa[2]) & 1 and (aa[4] or int(aa[3], 0) % align == 0):
+                nxt |= bit(int(aa[1]))
+            if (aa := re.fullmatch(rf'mov {XW}(\d+), {XW}(\d+)', tx)) and mm >> int(aa[2]) & 1:
+                nxt |= bit(int(aa[1]))
+            if o in est: nxt |= bit(est[o])
+            if (br := BRANCH.match(tx)):
+                T = int(br[4], 16)
+                if T > o: pend[T] = pend[T] & mm if T in pend else mm
+                else: nxt &= ~sum(bit(r) for q in order if T <= q < o for k, r in writes(dis[q]) if k == 'x')
+                dead = br[1] == 'b'
+            if tx.startswith('udf') or tx.startswith('brk') or tx == 'svc #0x1' or re.fullmatch(r'b 0x[0-9a-f]+', tx): dead = True
+            mm = nxt & ~3 & ~(1 << 31)
+        return out_at
+    aligned_at = compute_aligned(SLOT, True)
+    aligned16_at = compute_aligned(16, False)
     for s in sorted(by_off.values(), key=lambda s: s['native_offset']):
         at, lo = s['native_offset'], s['insn_native_offset']
         tag = f'site +{at} ({s["kind"]}, guest +{s["guest_offset"]})'
@@ -506,8 +510,9 @@ def guards(d, dis, order):
                     ok.add(t)
             elif not (aligned_at.get(at, 0) >> b & 1):
                 out.append(f'{tag}: store with neither a split check nor a stack alignment check covering its base')
-        # Aligned SSE/AVX store: the alignment check already proves it stays within one 4 KiB page (no split check).
-        elif pure and len(al) == 1 and (s['width'] <= 16 or s['width'] == 32):
+        # Aligned SSE/AVX store: the alignment check (or a prior dominating 16-byte ALIGN check on Base) proves it stays within one 4 KiB page (no split check).
+        elif pure and ((len(al) == 1 and (s['width'] <= 16 or s['width'] == 32))
+                       or (not sp and ix is None and s['width'] == 16 and s['imm'] % 16 == 0 and s['kind'] == 'store' and (aligned16_at.get(at, 0) >> b & 1))):
             if sp:
                 out.append(f'{tag}: aligned store of {s["width"]} bytes has redundant {len(sp)} split stub(s)')
         # P8 split check

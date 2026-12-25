@@ -12,7 +12,7 @@ case $build in /*) ;; *) build=$PWD/$build ;; esac   # git -C below would resolv
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../.." && pwd)
 fex=$root/third_party/FEX
-pin=19cff71ef1a6873d3fe12545c6f4e8f2a5d4dd1c   # == third_party/FEX gitlink: AVX-high CFG zero-store + VZEROUPPER elision
+pin=29f0b5ff837b8a0fe495db73eac64ec73b3ed6c9   # == third_party/FEX gitlink: aligned LDR/STR Q + COMISS fold/sink
 # FEXC_PIN and FEXC_TOOLS (testkit's fexc_at): another revision's compiler, from its FEX pin and a copy of its tools/fexc;
 # the pin is then not this checkout's gitlink.
 other=${FEXC_PIN:+1}
