@@ -2896,7 +2896,7 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
                         }
                         for _ in 0..kicks {
                             let area = backing.vcpu(v);
-                            let taken = stops.taken(area);
+                            let (taken, acknowledged) = (stops.taken(area), stops.acknowledged(area));
                             if !kick_events.is_empty() && !stops.ended(v) {
                                 let _ = execution::post(
                                     backing.memory(),
@@ -2913,10 +2913,10 @@ pub(crate) fn run(resident: &str, args: Args, cfg: &natemu_launch::config::Confi
                                 // Acknowledged (a doorbell rung again before that would merge into this one in the GIC) and a
                                 // stop taken since (peers' doorbells stop the vCPU too); or the vCPU ended.
                                 let moved = stops.taken(area) != taken;
-                                let Some(ringing) = stops.ringing(machine, v)? else {
+                                if stops.ended(v) {
                                     break;
-                                };
-                                if moved && !ringing {
+                                }
+                                if moved && stops.acknowledged(area) != acknowledged {
                                     stops.followed(area);
                                     break;
                                 }

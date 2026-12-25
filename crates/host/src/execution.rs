@@ -2939,6 +2939,13 @@ impl Stops {
     pub fn taken(&self, area: Area) -> u64 {
         area.read_record(exec::STATE_OFFSET + std::mem::offset_of!(State, stops))
     }
+    /// Interrupts other than peers' SGIs `v` (`area`) has acknowledged (the resident's count): its host doorbell's, and
+    /// its timer's. A kicker that waits for its doorbell to be taken asks this, not the GIC: on macOS 27.3 the doorbell of
+    /// a vCPU that stays in the VM reads as pending long after it was taken, though the next ring is delivered.
+    pub fn acknowledged(&self, area: Area) -> u64 {
+        let word = |field| area.read_record::<u64>(cache::LOOKUP_OFFSET + cache::CONTROL + field);
+        word(std::mem::offset_of!(cache::Control, irqs)).wrapping_sub(word(std::mem::offset_of!(cache::Control, irq_sgis)))
+    }
     /// A stop of `area`'s vCPU followed the last kick (a kicker that waits for it says so): its latency is kept.
     pub fn followed(&self, area: Area) {
         let mut k = self.kicks[area.vcpu].lock().unwrap();
