@@ -28,7 +28,9 @@
 //!
 //! **Reset and end.** A device reset arrives in a vCPU's exit: [`Venus::reset`] drops what is queued and kills the render server,
 //! so that no library call goes on waiting for it, and leaves the rest to the thread, which empties the window and starts the
-//! library and a server anew before it takes a later command. The end of a run ([`Venus::stop`]) kills the server too.
+//! library and a server anew before it takes a later command. The end of a run ([`Venus::stop`]) kills the server too. A process of
+//! the renderer's that the kill does not end (one that left the server's group, or hangs in the kernel) can keep a call waiting: the
+//! run then ends with an error, and the process without that call ([`or_exit`]).
 use super::virtio_gpu::{CURSOR_BYTES, FLAG_RING, HDR, Screen, Show, cmd, reply, u32_at, u64_at};
 use crate::execution::io::{Drops, Revoked};
 use crate::pci::live::{LiveMemory, MapError, Vm, Window};
@@ -85,6 +87,8 @@ const PARK: Duration = Duration::from_secs(4);
 const CALL_LIMIT: Duration = Duration::from_secs(60);
 /// How long a reply waits for its fence. Longer than any GPU work the Mac lets run.
 const FENCE_LIMIT: Duration = Duration::from_secs(60);
+/// How long a library call may go on once the render server is killed. Only a renderer process that is still there keeps it.
+const KILL_LIMIT: Duration = Duration::from_secs(20);
 /// Commands taken and not yet answered: as many as both queues hold. A guest that resets a queue while its commands wait, and
 /// fills it again, gets no more than one that does not.
 const MAX_UNANSWERED: usize = 256 + 16;
@@ -366,6 +370,8 @@ struct Call {
     since: Option<Instant>,
     /// It took too long, and the watchdog killed the render server; or a context could not be made. The library starts anew.
     failed: bool,
+    /// Nor did it end after that: the run is over.
+    lost: bool,
 }
 
 /// The 3D half of a virtio-gpu display.
@@ -384,8 +390,8 @@ pub struct Venus {
     server: Mutex<Option<libc::pid_t>>,
     refusals: AtomicU64,
     call: Mutex<Call>,
-    /// [`CALL_LIMIT`] and [`FENCE_LIMIT`], but for tests.
-    limits: (Duration, Duration),
+    /// [`CALL_LIMIT`], [`FENCE_LIMIT`] and [`KILL_LIMIT`], but for tests.
+    limits: (Duration, Duration, Duration),
 }
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -414,7 +420,7 @@ impl Venus {
             server: Mutex::new(None),
             refusals: AtomicU64::new(0),
             call: Mutex::default(),
-            limits: (CALL_LIMIT, FENCE_LIMIT),
+            limits: (CALL_LIMIT, FENCE_LIMIT, KILL_LIMIT),
         }
     }
     pub fn window(&self) -> u64 {
@@ -503,8 +509,8 @@ impl Venus {
         drop(q);
         self.bell.notify_one();
     }
-    /// Kills the render server when a library call has lasted too long, until `done`.
-    fn watch(&self, done: &AtomicBool) {
+    /// Kills the render server when a library call has lasted too long, until `done`; ends the run when that does not end the call.
+    fn watch(&self, done: &AtomicBool, cancel: &AtomicBool) {
         while !done.load(SeqCst) {
             std::thread::park_timeout((self.limits.0 / 8).min(Duration::from_secs(1)));
             // Held over the kill: the call cannot end, and another server start, in between.
@@ -513,14 +519,22 @@ impl Venus {
                 call.failed = true;
                 eprintln!("natemu: venus: the renderer has not answered for {:?}", self.limits.0);
                 self.kill_server();
+            } else if !call.lost && call.since.is_some_and(|t| t.elapsed() > self.limits.0 + self.limits.2) {
+                call.lost = true;
+                eprintln!("natemu: venus: a renderer process does not end: the run is over");
+                crate::owners::cancel_owners(cancel);
             }
         }
     }
-    /// (Takes the server's lock alone, which nothing holds while it takes another.) The server leads a process group of its own, which its workers are in: all of it goes.
+    /// (Takes the server's lock alone, which nothing holds while it takes another.) The server leads a process group of its own, which
+    /// its workers are in: all of it goes, and the server also if it left the group.
     fn kill_server(&self) {
         if let Some(server) = *lock(&self.server) {
-            // SAFETY: a signal to the group of a child not yet waited for.
-            unsafe { libc::kill(-server, libc::SIGKILL) };
+            // SAFETY: signals to a child not yet waited for, and to its group.
+            unsafe {
+                libc::kill(-server, libc::SIGKILL);
+                libc::kill(server, libc::SIGKILL);
+            }
         }
     }
     /// Starts the render server on one end of a socket pair; the other end. Only the child gets the variables it and its workers
@@ -599,7 +613,7 @@ impl Venus {
         raise_thread();
         let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
-            let watchdog = scope.spawn(|| self.watch(&done));
+            let watchdog = scope.spawn(|| self.watch(&done, cancel));
             /// Ends the watchdog, however the thread ends.
             struct Off<'a>(&'a AtomicBool, &'a std::thread::Thread);
             impl Drop for Off<'_> {
@@ -617,9 +631,24 @@ impl Venus {
             let thread = Thread { venus: self, renderer, place, cancel, contexts: HashMap::new(), blobs: HashMap::new(), fences: BTreeMap::new(), last: 0 };
             match thread.serve() {
                 Err(End::Failed(e)) => Err(format!("venus: {e}")),
+                _ if lock(&self.call).lost => Err("venus: a renderer process did not end".into()),
                 _ => Ok(()),
             }
         })
+    }
+}
+/// Waits until the 3D thread has `finished` after [`Venus::stop`], as the last of the run's threads. If a renderer process keeps it
+/// ([`KILL_LIMIT`]), nothing can end it: the process exits without it.
+pub(crate) fn or_exit(limit: Option<Duration>, finished: impl Fn() -> bool) {
+    let end = Instant::now() + limit.unwrap_or(KILL_LIMIT);
+    while !finished() {
+        if Instant::now() > end {
+            eprintln!("natemu: venus: a renderer process does not end: natemu exits without it");
+            crate::linux::restore_terminal();
+            // SAFETY: ends the process; not `exit`, whose handlers would run beside the thread.
+            unsafe { libc::_exit(1) };
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 /// Puts the calling thread, which a guest's frame waits for, at the user-initiated QoS class, as the renderer's threads are: above
@@ -856,7 +885,7 @@ impl Thread<'_> {
     }
     fn start_anew(&mut self) {
         drop(self.renderer.take());
-        *lock(&self.venus.call) = Call::default();
+        lock(&self.venus.call).failed = false;
         // (Another reset or the end may kill this server too: the next turn sees that.)
         let started = Renderer::start(self.venus);
         self.renderer = started.map_err(|e| eprintln!("natemu: {e}: every 3D command fails until the next reset")).ok();
@@ -1340,11 +1369,16 @@ mod tests {
             0
         }
         pub fn venus(limits: (Duration, Duration)) -> Arc<Venus> {
+            with_server((limits.0, limits.1, KILL_LIMIT), "exec cat <&$2 >/dev/null")
+        }
+        /// Its render server is the shell script `script`, its socket descriptor `$2`.
+        pub fn with_server(limits: (Duration, Duration, Duration), script: &str) -> Arc<Venus> {
             use std::os::unix::fs::PermissionsExt;
             let folder = std::env::temp_dir().join(format!("natemu-venus-{}", std::process::id()));
             std::fs::create_dir_all(folder.join("libexec")).unwrap();
             let server = folder.join("libexec/virgl_render_server");
-            std::fs::write(&server, "#!/bin/sh\nexec cat <&$2 >/dev/null\n").unwrap();
+            let _ = std::fs::remove_file(folder.join("left"));
+            std::fs::write(&server, format!("#!/bin/sh\n{script}\n")).unwrap();
             std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
             let library = Library {
                 set_log, init, cleanup, capset_info, capset, create_context, destroy_context: one, attach: two, detach: two,
@@ -1796,6 +1830,71 @@ mod tests {
         guest.context(3);
         while guest.next() != ("context", OK) {}
         finish(&venus, thread);
+    }
+    /// A command of the server's script: a process that goes to the process group `GROUP`, says so and holds the socket.
+    const LEAVES: &str = r#"/usr/bin/perl -e 'setpgrp(0, GROUP); open(F, ">$ARGV[0]"); close(F); exec "cat"' "${0%/*}/../left" <&$2 >/dev/null"#;
+    fn left(venus: &Venus) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !venus.folder.join("left").exists() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    #[test]
+    fn a_server_that_left_its_group_is_killed() {
+        let _one = lock(&fake::ONE);
+        let script = format!("exec {}", LEAVES.replace("GROUP", "getpgrp(getppid)"));
+        let venus = fake::with_server((Duration::from_millis(400), HOUR, HOUR), &script);
+        let (guest, thread) = (Guest::new(&venus), start(&venus));
+        guest.context(1);
+        assert_eq!(guest.next(), ("context", OK));
+        left(&venus);
+        guest.send("stuck", commands(1, fake::STUCK));
+        assert_eq!(guest.next(), ("stuck", FAILED));
+        finish(&venus, thread);
+    }
+    const CHILD: &str = "NATEMU_TEST_VENUS_CHILD";
+    /// A worker that no kill of ours reaches holds a call: the run is told to end, and the process ends without the 3D thread.
+    #[test]
+    fn a_worker_that_does_not_end_holds_up_nothing() {
+        let _one = lock(&fake::ONE);
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "display::venus::tests::held_child", "--ignored", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&child.stderr);
+        assert_eq!(child.status.code(), Some(1), "{said}");
+        assert!(said.contains("the run is over") && said.contains("natemu exits without it"), "{said}");
+    }
+    /// The process that must end, with 1. In any ordinary run of ignored tests it does nothing.
+    #[test]
+    #[ignore = "run by a_worker_that_does_not_end_holds_up_nothing in a child process"]
+    fn held_child() {
+        if std::env::var_os(CHILD).is_none() {
+            return;
+        }
+        let script = format!("{} &\nexec sleep 1000", LEAVES.replace("GROUP", "0"));
+        let limit = Duration::from_millis(400);
+        let venus = fake::with_server((limit, HOUR, limit), &script);
+        let (guest, cancel) = (Guest::new(&venus), Arc::new(AtomicBool::new(false)));
+        let (v, c) = (venus.clone(), cancel.clone());
+        let thread = std::thread::spawn(move || v.serve(&Kept::default(), &c));
+        guest.context(1);
+        assert_eq!(guest.next(), ("context", OK));
+        left(&venus);
+        guest.send("stuck", commands(1, fake::STUCK));
+        let end = Instant::now() + Duration::from_secs(20);
+        while !cancel.load(SeqCst) {
+            if Instant::now() > end {
+                unsafe { libc::_exit(3) };
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let _ = std::fs::remove_dir_all(&venus.folder);
+        venus.stop();
+        or_exit(Some(limit), || thread.is_finished());
+        unsafe { libc::_exit(4) };
     }
     #[test]
     fn a_ring_s_replies_keep_their_order() {

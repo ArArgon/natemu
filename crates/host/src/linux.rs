@@ -1530,7 +1530,7 @@ unsafe extern "C" {
     fn atexit(f: extern "C" fn()) -> i32;
 }
 /// Puts back the terminal settings [`serial_stdin`] replaced (async-signal-safe: `tcsetattr` only).
-extern "C" fn restore_terminal() {
+pub(crate) extern "C" fn restore_terminal() {
     if let Some(t) = TERMINAL.get() {
         unsafe { tcsetattr(0, 0, t) }; // TCSANOW
     }
@@ -1901,7 +1901,13 @@ impl Prepared {
                 v.stop();
             }
             let mut io_result = Ok(());
-            for thread in io.into_iter().chain(ahci_thread).chain(hda_thread).chain(live_thread).chain(venus_thread).chain(net) {
+            // (The 3D thread last: the process may have to end without it.)
+            for (thread, last) in io.into_iter().chain(ahci_thread).chain(hda_thread).chain(live_thread).chain(net).map(|t| (t, false))
+                .chain(venus_thread.map(|t| (t, true)))
+            {
+                if last {
+                    crate::display::venus::or_exit(None, || thread.is_finished());
+                }
                 let result = thread
                     .join()
                     .unwrap_or_else(|_| Err("device owner panicked".into()));
