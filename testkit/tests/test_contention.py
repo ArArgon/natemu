@@ -7,8 +7,9 @@ from testkit import contention
 def test_busy_foreign_process_is_seen_and_own_group_is_not():
     p = subprocess.Popen(['python3', '-c', 'while True: pass'], start_new_session=True)
     try:
-        time.sleep(2.5)                             # let ps's decaying %cpu rise
-        assert any(pid == p.pid for pid, _, _ in contention.sample(root=1 << 30))     # not ours: seen
+        seen = lambda: any(pid == p.pid for pid, _, _ in contention.sample(root=1 << 30))     # not ours: seen
+        end = time.monotonic() + 60                 # ps's %cpu rises slowly, and more slowly on a busy machine
+        while not seen(): assert time.monotonic() < end; time.sleep(0.5)
         assert not any(pid == p.pid for pid, _, _ in contention.sample())           # our child: part of the run
     finally:
         p.kill(); p.wait()
