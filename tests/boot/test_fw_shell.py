@@ -99,6 +99,10 @@ def test_the_64_bit_window():
     assert not [d for d in high(stderr=shown(TEST_ON, off(DISPLAY_ON))) if '64-bit BAR 0x800000000' in d]
     assert [d for d in high(stderr=shown(off(TEST_ON), DISPLAY_ON)) if 'mapped report' in d and '64-bit BAR 0x800000000' in d]
     assert not [d for d in high(stderr=shown(off(TEST_ON), DISPLAY_ON)) if "display's BAR0" in d]
+    # the live memory window as that BAR: natemu reports where it decodes, or null
+    live = lambda base: '{"window": {"base": %s, "len": 4294967296}, "regions": [%s], "publishes": 9}' % (base, DISPLAY_ON)
+    assert high(stderr=f'natemu: mapped {live(32 << 30)}\n') == []
+    assert [d for d in high(stderr=f'natemu: mapped {live("null")}\n') if '64-bit BAR 0x800000000' in d]
     # no display discovered, or its BAR0 unplaced; the 32 MiB display's region not decoding
     assert any('does not name one display function' in d for d in judge(*end, debug=DEBUG.replace(FOUND, '')))
     assert any("does not place the display's BAR0" in d for d in judge(*end, debug=DEBUG.replace(BAR0, FOUND)))

@@ -42,6 +42,8 @@ Cases (each ends with `quit`: `stopped: cancelled`, `natemu: Cancelled`, exit st
   seconds of an idle desktop (the guest polls its connector, nothing flushes the scanout). A `snapshot`
   ({out}/virtio-gpu.png) shows the pattern; display_changed and query_status carry the mode with kind and version;
   `display_resizable` is true.
+- virtio-gpu-window (`debug.display.memory_window_mib` 4096): all of virtio-gpu's, and the driver's `Host memory window` line and
+  natemu's `natemu: mapped` report both name 4 GiB at 0x800000000.
 - virtio-gpu-resize (`max_width` 1920, `max_height` 1080): from READY, `set_display_size` 1600 x 900 makes the guest
   take that size (kms_pattern sees its connector's new preferred mode: KMS-RESIZED 1600x900), display_changed
   announces it and a snapshot ({out}/resize-1600x900.png) shows the pattern at that size; then 63 x 900 and 1921 x
@@ -100,6 +102,7 @@ STRIDE = BUF_W * 4
 MODE_4K = (3840, 2160)
 WINDOW64 = (0x8_0000_0000, 0x10_0000_0000)
 BAR0_4K = WINDOW64[0]
+MEMORY_WINDOW = {'base': WINDOW64[0], 'len': 4 << 30}      # virtio-gpu-window's: the only 64-bit BAR
 VRAM_4K_MIN = 128 << 20
 # display-boot-console: fbdev's mode (the EDID's preferred, [display]'s default) and the text it must show.
 CONSOLE_MODE = (1024, 768)
@@ -214,6 +217,13 @@ case_virtio_gpu() {
   wait_for /dev/dri/card0
   /@KMS_PATTERN@ virtio || fail "kms_pattern exited ($?)"
 }
+# virtio-gpu-window: as virtio-gpu, and what the driver says of the memory window.
+case_virtio_gpu_window() {
+  modprobe virtio_gpu || fail modprobe-virtio_gpu
+  wait_for /dev/dri/card0
+  dmesg | grep -e 'Host memory window' | while read -r line; do echo "DISPLAY-DMESG $line"; done
+  /@KMS_PATTERN@ virtio || fail "kms_pattern exited ($?)"
+}
 case_virtio_gpu_resize() {
   case_virtio_gpu
 }
@@ -242,6 +252,7 @@ case "$name" in
   display-4k) case_display_4k;;
   display-off) case_display_off;;
   virtio-gpu) case_virtio_gpu;;
+  virtio-gpu-window) case_virtio_gpu_window;;
   virtio-gpu-resize) case_virtio_gpu_resize;;
   virtio-gpu-rebind) case_virtio_gpu_rebind;;
   *) fail "unknown case '$name'";;
@@ -567,6 +578,18 @@ def judge_virtio(run: Run) -> list:
     return errors + cancelled(run)
 
 
+def judge_window(run: Run) -> list:
+    """virtio-gpu's judgement, and the memory window where natemu put it, at its whole length, by the driver's own words."""
+    errors = judge_virtio(run)
+    said = re.findall(r'^DISPLAY-DMESG .*Host memory window: (0x[0-9a-f]+) \+(0x[0-9a-f]+)$', run.serial, re.M)
+    if [(int(b, 16), int(n, 16)) for b, n in said] != [(MEMORY_WINDOW['base'], MEMORY_WINDOW['len'])]:
+        errors.append(f'the driver found the memory window {said}, expected {MEMORY_WINDOW}')
+    reports = MAPPED_LINE.findall(run.stderr)
+    window = json.loads(reports[-1]).get('window') if reports else None
+    if window != MEMORY_WINDOW: errors.append(f'natemu\'s mapped report has the window {window!r}, expected {MEMORY_WINDOW}')
+    return errors
+
+
 def judge_resize(run: Run) -> list:
     errors = common(run)
     c = run.control
@@ -693,6 +716,7 @@ CASES = {
     'display-4k': Case(judge_4k, drive_4k),
     'display-off': Case(judge_off, drive_off),
     'virtio-gpu': Case(judge_virtio, drive_virtio),
+    'virtio-gpu-window': Case(judge_window, drive_virtio),
     'virtio-gpu-resize': Case(judge_resize, drive_resize),
     'virtio-gpu-rebind': Case(judge_rebind, drive_rebind),
 }
@@ -873,6 +897,10 @@ def self_check_judges() -> int:
                       host, 2, False, dict(quit, present=note, snapshot=[WIDTH, HEIGHT], snapshot_mismatch=[0, []],
                                            status_display=pmode, resizable=True, idle_seq=[40, 40],
                                            display_changed=[dict(pmode, enabled=True)]))
+    window_report = lambda **w: 'natemu: mapped ' + json.dumps({'window': dict(MEMORY_WINDOW, **w), 'regions': []}) + '\n'
+    good_window = dataclasses.replace(good_virtio, case='virtio-gpu-window', stderr=window_report() + host, serial=serial(
+        'virtio-gpu-window', 'DISPLAY-DMESG [    2.0] [drm] Host memory window: 0x800000000 +0x100000000\n'
+        'KMS-MODE connector=35 crtc=34 fb=36\nKMS-CURSOR x=100 y=50 hot=4,5\nREADY\n'))
     limits = {'code': -32602, 'data': {'min_width': 64, 'min_height': 64, 'max_width': MAX_RESIZE[0], 'max_height': MAX_RESIZE[1]}}
     good_resize = Run('virtio-gpu-resize', 1, serial('virtio-gpu-resize', 'READY\nKMS-RESIZED 1600x900\nKMS-RESIZED 1024x768\n'),
                       host, 2, False, dict(quit, sizes={'1600x900': {}, '63x900': limits, '1921x900': limits, 'again': {}, '1024x768': {}},
@@ -884,7 +912,7 @@ def self_check_judges() -> int:
                                                                           'DISPLAY-BOUND\nREADY\n'),
                       host, 2, False, dict(quit, before=note, after=after, signal={}, unbound_display=None,
                                            display_changed=[dict(pmode, enabled=True), {'enabled': False}, dict(pmode, enabled=True)]))
-    for good in (good_display, good_console, good_off, good_4k, good_virtio, good_resize, good_rebind):
+    for good in (good_display, good_console, good_off, good_4k, good_virtio, good_window, good_resize, good_rebind):
         assert not CASES[good.case].judge(good), (good.case, CASES[good.case].judge(good))
     ctl = lambda r, **kw: dataclasses.replace(r, control=dict(r.control, **kw))
     swap = lambda r, old, new: dataclasses.replace(r, serial=r.serial.replace(old, new, 1))
@@ -954,6 +982,10 @@ def self_check_judges() -> int:
         'virtio: no display_changed': ctl(good_virtio, display_changed=[]),
         'virtio: busy while idle': ctl(good_virtio, idle_seq=[40, 42]),
         'virtio: resized': swap(good_virtio, 'READY\n', 'READY\nKMS-RESIZED 1024x768\n'),
+        'window: not found': swap(good_window, 'DISPLAY-DMESG', 'DISPLAY-OTHER'),
+        'window: short': swap(good_window, '+0x100000000', '+0x10000000'),
+        'window: elsewhere': dataclasses.replace(good_window, stderr=window_report(base=None) + host),
+        'window: pixels': ctl(good_window, snapshot_mismatch=[1, []]),
         'resize: not followed': swap(good_resize, 'KMS-RESIZED 1600x900\n', ''),
         'resize: refused': ctl(good_resize, sizes=dict(good_resize.control['sizes'], **{'1600x900': limits})),
         'resize: limits taken': ctl(good_resize, sizes=dict(good_resize.control['sizes'], **{'1921x900': {}})),

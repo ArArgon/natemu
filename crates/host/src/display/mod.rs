@@ -22,9 +22,14 @@
 //! transport owns the one configuration space; this function routes BAR4 to it and serves BAR0 and BAR2 as the Bochs
 //! display does. The picture shown is the fallback's (the Bochs mode) until the guest's first flush after a scanout is
 //! set, then the virtio picture (a [`Mode`] with `present`, in the present object) until a device reset.
+//!
+//! With `debug.display.memory_window_mib` the function also has a window for the Mac's GPU memory
+//! ([`crate::pci::live::Window`]), which needs a 64-bit BAR: BAR4-5 is the window, named to the driver as virtio-gpu's
+//! shared memory region 1 (host-visible memory), and the virtio structures sit in BAR3. Nothing maps memory there yet, so
+//! all of it reads all-ones. Off by default: installed guests keep the device they know.
 use crate::devices::{Access, mask};
 use crate::pci::configuration::PciConfiguration;
-use crate::pci::{BARS, Bar, BarKind, Bars, DeviceMemory, Function};
+use crate::pci::{BARS, Bar, BarKind, Bars, DeviceMemory, Function, live::Window};
 use std::os::fd::BorrowedFd;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -169,14 +174,37 @@ struct Published {
 
 /// The virtio half of a virtio-gpu display.
 struct Gpu {
-    /// The virtio-PCI transport's function: configuration space and BAR4.
+    /// The virtio-PCI transport's function: configuration space and the virtio BAR.
     function: Arc<dyn Function>,
+    /// The BAR of the virtio structures.
+    bar: u8,
+    window: Option<Arc<Window>>,
     model: Arc<virtio_gpu::VirtioGpu>,
     /// Legacy IBM VGA register file (`0x3B0..=0x3DF` I/O ports and BAR2 `0x400..0x420` alias).
     vga: Arc<Mutex<vga::Vga>>,
 }
-/// The virtio BAR of a virtio-gpu display.
-pub const VIRTIO_BAR: u8 = 4;
+/// The virtio BAR of a virtio-gpu display, and with a memory window, which takes BAR4-5.
+const VIRTIO_BAR: u8 = 4;
+const VIRTIO_BAR_BESIDE_WINDOW: u8 = 3;
+const WINDOW_BAR: u8 = 4;
+/// VIRTIO_GPU_SHM_ID_HOST_VISIBLE (virtio 1.2 5.7.6.6): the shared memory region a host-visible blob is mapped in.
+const HOST_VISIBLE: u8 = 1;
+
+/// `debug.display.memory_window_mib`: `Err` unless it is 0, or a power of two that a live window can have
+/// ([`natemu_abi::execution::MAX_LIVE_BYTES`]) on a virtio-gpu display.
+pub fn check_window(mib: u64, display: Option<&Spec>) -> Result<(), String> {
+    const MAX_MIB: u64 = natemu_abi::execution::MAX_LIVE_BYTES >> 20;
+    if mib == 0 {
+        return Ok(());
+    }
+    if !mib.is_power_of_two() || mib > MAX_MIB {
+        return Err(format!("debug.display.memory_window_mib: {mib}: 0, or a power of two up to {MAX_MIB} (MiB)"));
+    }
+    if display.is_none_or(|d| d.device != Device::VirtioGpu) {
+        return Err("debug.display.memory_window_mib: needs display.device = \"virtio-gpu\"".into());
+    }
+    Ok(())
+}
 
 /// The display function.
 pub struct Display {
@@ -214,7 +242,7 @@ impl Display {
     }
     /// A virtio-gpu display (module documentation) for PCI `slot`: `vram` the fallback framebuffer (BAR0), the EDID in
     /// BAR2 and the size reported until a client sets one `preferred`, pictures up to `max`. `firmware`: the Subsystem
-    /// Device ID a firmware boot needs. The virtio device goes to the caller's owner threads.
+    /// Device ID a firmware boot needs. `window`: its memory window, if any (module documentation). The virtio device goes to the caller's owner threads.
     pub fn virtio(
         vram: Arc<DeviceMemory>,
         preferred: (u32, u32),
@@ -223,6 +251,7 @@ impl Display {
         gsi: usize,
         slot: u8,
         firmware: bool,
+        window: Option<Arc<Window>>,
     ) -> crate::Result<(Arc<Self>, Arc<crate::virtio::Virtio>)> {
         let published = Arc::new(Published::default());
         let p = published.clone();
@@ -237,8 +266,11 @@ impl Display {
         )?;
         let device = crate::virtio::Virtio::model(irqs, gsi, model.clone());
         let bochs = bochs::requests(vram.len(), !firmware);
-        let extra: Vec<_> = bochs.iter().map(|&(i, k, l)| (i, k, l, i == 0)).collect();
-        let function = device.pci_composite(slot, firmware, VIRTIO_BAR, &extra);
+        let mut extra: Vec<_> = bochs.iter().map(|&(i, k, l)| (i, k, l, i == 0)).collect();
+        let bar = if window.is_some() { VIRTIO_BAR_BESIDE_WINDOW } else { VIRTIO_BAR };
+        extra.extend(window.iter().map(|w| (WINDOW_BAR, BarKind::Mem64, w.len(), true)));
+        let shared = window.is_some().then_some((HOST_VISIBLE, WINDOW_BAR));
+        let function = device.pci_composite(slot, firmware, bar, &extra, shared);
         let requests = function.bar_requests();
         let display = Arc::new(Display {
             config: Mutex::new(bochs::configuration(&[])),
@@ -247,7 +279,7 @@ impl Display {
             edid: edid::block(preferred.0, preferred.1),
             vram,
             published,
-            gpu: Some(Gpu { function, model, vga: Arc::new(Mutex::new(vga::Vga::new())) }),
+            gpu: Some(Gpu { function, bar, window, model, vga: Arc::new(Mutex::new(vga::Vga::new())) }),
         });
         Ok((display, device))
     }
@@ -413,6 +445,9 @@ impl Function for Display {
     fn mapped(&self, bar: u8) -> Option<Arc<DeviceMemory>> {
         (bar == 0).then(|| self.vram.clone())
     }
+    fn live(&self) -> Option<(u8, Arc<Window>)> {
+        Some((WINDOW_BAR, self.gpu.as_ref()?.window.clone()?))
+    }
     fn assign(&self, index: u8, base: u64) {
         match &self.gpu {
             Some(g) => g.function.assign(index, base),
@@ -420,10 +455,10 @@ impl Function for Display {
         }
     }
     fn bar_access(&self, vcpu: usize, bar: u8, offset: u64, size: u64, value: Option<u64>) -> Access {
+        if let Some(g) = self.gpu.as_ref().filter(|g| g.bar == bar) {
+            return g.function.bar_access(vcpu, bar, offset, size, value);
+        }
         match bar {
-            VIRTIO_BAR if self.gpu.is_some() => {
-                self.gpu.as_ref().unwrap().function.bar_access(vcpu, bar, offset, size, value)
-            }
             2 => {
                 if let Some(g) = &self.gpu
                     && offset < 0x420
@@ -477,12 +512,14 @@ impl Function for Display {
             // BAR0 is mapped (`mapped`): guest accesses run natively on `vram`, and one that still reaches the bus
             // reads all-ones and its write is dropped (`Function::mapped`'s rule).
             0 => Access::Completed(if value.is_none() { mask(size) } else { 0 }),
+            // A hole of the memory window: the same (`Function::live`).
+            WINDOW_BAR if self.live().is_some() => Access::Completed(if value.is_none() { mask(size) } else { 0 }),
             _ => Access::Refused,
         }
     }
     fn bar_poll(&self, vcpu: usize, bar: u8, token: u64) -> Access {
         match &self.gpu {
-            Some(g) if bar == VIRTIO_BAR => g.function.bar_poll(vcpu, bar, token),
+            Some(g) if bar == g.bar => g.function.bar_poll(vcpu, bar, token),
             _ => Access::Refused,
         }
     }

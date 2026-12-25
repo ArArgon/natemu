@@ -99,6 +99,9 @@
 [devices-display/virtio-gpu-resize]
   virtio-gpu-resize
 
+[devices-display/virtio-gpu-window]
+  virtio-gpu-window
+
 [devices-live-rate/live-rate-4cpu]
   live-rate
 

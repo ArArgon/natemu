@@ -286,6 +286,9 @@
 [fw-shell/fw-shell-natemu-virtio-gpu]
   fw-shell
 
+[fw-shell/fw-shell-natemu-virtio-gpu-window]
+  fw-shell
+
 [kvm-unit-tests/kut-kvm]
   smptest-kvm N=1
   smptest-kvm N=2

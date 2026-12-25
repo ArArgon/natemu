@@ -20,6 +20,7 @@ pub struct Settings {
     pub pcid: Pcid,
     pub memory: Memory,
     pub io: Io,
+    pub display: Display,
     pub profile: Profile,
 }
 
@@ -225,6 +226,14 @@ pub struct Io {
     pub debugcon: Option<PathBuf>,
     /// The HDA controller's output as a WAV file (`hda::wav`).
     pub audio_wav: Option<PathBuf>,
+}
+
+/// The display's unfinished parts.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Display {
+    /// The virtio-gpu display's host-visible memory window in MiB (`display::check_window`); 0: none.
+    pub memory_window_mib: u64,
 }
 
 /// The EL0 sampler.

@@ -181,6 +181,10 @@ impl Window {
     pub fn len(&self) -> u64 {
         self.len
     }
+    /// Where the window decodes, if it does.
+    pub fn base(&self) -> Option<u64> {
+        Some(self.table.base.load(SeqCst)).filter(|&b| b != 0)
+    }
     /// The bus's: the window decodes at `base` from now on (`None`: nowhere). True when that changed; the caller then moves
     /// the region table's `seq`, in the same exit, so no shadow of the old base survives it.
     pub(super) fn decode(&self, base: Option<u64>) -> bool {

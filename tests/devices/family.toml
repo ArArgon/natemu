@@ -274,6 +274,12 @@ params = { case = "virtio-gpu" }
 launch = { display = { device = "virtio-gpu" } }
 smoke = true
 
+# The same with a 4 GiB memory window (debug.display.memory_window_mib): the stock driver also finds it, at the right address and
+# length; quit.
+[suite.cases."virtio-gpu-window"]
+params = { case = "virtio-gpu-window" }
+launch = { display = { device = "virtio-gpu" }, debug = { display = { memory_window_mib = 4096 } } }
+
 # set_display_size 1600 x 900 and 1024 x 768 under max 1920 x 1080: the guest follows each, the limits refuse; quit.
 [suite.cases."virtio-gpu-resize"]
 params = { case = "virtio-gpu-resize" }

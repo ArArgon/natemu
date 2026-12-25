@@ -82,6 +82,7 @@ const COMMON_CFG: u8 = 1;
 const NOTIFY_CFG: u8 = 2;
 const ISR_CFG: u8 = 3;
 const DEVICE_CFG: u8 = 4;
+const SHARED_MEMORY_CFG: u8 = 8;
 /// VIRTIO_MSI_NO_VECTOR (virtio 1.2 4.1.5.1.2).
 pub(super) const NO_VECTOR: u16 = 0xffff;
 /// Command register bits (PCI 3.0 6.2.2): Memory Space (the tests' driver sets it; `Bars::publish` reads it), Bus
@@ -128,6 +129,15 @@ impl VendorCap {
         b.extend((offset as u32).to_le_bytes());
         b.extend((STRUCTURE as u32).to_le_bytes());
         b.extend(extra);
+        Self(b)
+    }
+    /// Shared memory region `id` (virtio 1.2 4.1.4.7): all `len` bytes of BAR `bar`, in a `struct virtio_pci_cap64`, whose
+    /// high halves of the offset and the length follow the 32-bit capability.
+    fn shared_memory(bar: u8, id: u8, len: u64) -> Self {
+        let mut b = vec![24, SHARED_MEMORY_CFG, bar, id, 0, 0];
+        for word in [0, len as u32, 0, (len >> 32) as u32] {
+            b.extend(word.to_le_bytes());
+        }
         Self(b)
     }
 }
@@ -322,22 +332,24 @@ impl Virtio {
     /// A composite function for `slot` (the virtio-gpu display, `crate::display`): the virtio structures and MSI-X in
     /// BAR `bar` instead of BAR0, beside `extra` BARs (index, kind, length, prefetchable) that the caller serves itself:
     /// the returned function answers configuration space and BAR `bar`; the caller routes the other BARs' accesses
-    /// and mapped memory. `firmware` gives the Subsystem Device ID as [`Self::pci_firmware`] does.
+    /// and mapped memory. `shared`: a shared memory region, its ID and the `extra` BAR it fills. `firmware` gives the
+    /// Subsystem Device ID as [`Self::pci_firmware`] does.
     pub fn pci_composite(
         self: &Arc<Self>,
         slot: u8,
         firmware: bool,
         bar: u8,
         extra: &[(u8, bus::BarKind, u64, bool)],
+        shared: Option<(u8, u8)>,
     ) -> Arc<dyn bus::Function> {
         let irqs = self.irqs.clone();
         let id = self.profile.device_id() as u16;
         let subsystem = if firmware { SUBSYSTEM_BASE + id } else { id };
-        self.pci_shaped(slot, Arc::new(move |address, data| { irqs.msi(address, data); }), subsystem, bar, extra)
+        self.pci_shaped(slot, Arc::new(move |address, data| { irqs.msi(address, data); }), subsystem, bar, extra, shared)
     }
     /// [`Self::pci_with`] with the PCI Subsystem Device ID `subsystem`.
     fn pci_as(self: &Arc<Self>, slot: u8, deliver: Deliver, subsystem: u16) -> Arc<PciFunction> {
-        self.pci_shaped(slot, deliver, subsystem, 0, &[])
+        self.pci_shaped(slot, deliver, subsystem, 0, &[], None)
     }
     /// [`Self::pci_as`] with the virtio structures in BAR `bar` and the `extra` BARs ([`Self::pci_composite`]).
     fn pci_shaped(
@@ -347,6 +359,7 @@ impl Virtio {
         subsystem: u16,
         virtio_bar: u8,
         extra: &[(u8, bus::BarKind, u64, bool)],
+        shared: Option<(u8, u8)>,
     ) -> Arc<PciFunction> {
         let id = self.profile.device_id() as u16;
         // One vector per queue and one for configuration changes.
@@ -414,6 +427,10 @@ impl Virtio {
         ] {
             let cap = VendorCap::new(cfg_type, virtio_bar, offset, extra);
             config.add_capability(&cap).expect("virtio capability");
+        }
+        if let Some((id, bar)) = shared {
+            let len = extra.iter().find(|b| b.0 == bar).expect("the shared memory region's BAR").2;
+            config.add_capability(&VendorCap::shared_memory(bar, id, len)).expect("shared memory capability");
         }
         // Interrupt Line: the GSI, as a firmware routes INTA# (PCI 3.0 6.2.4; the pin is added in `config_read`).
         config.write_config_register(15, 0, &[self.gsi as u8]);

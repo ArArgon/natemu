@@ -241,6 +241,9 @@ keys! {
     io.audio_wav: Kind::Path, "", "the HDA controller's output as a 48 kHz 16-bit stereo WAV (192 KB/s from the first stream start)",
         |s, t| s.io.audio_wav = path(t);
 
+    display.memory_window_mib: Kind::Unsigned, "0", "the virtio-gpu display's memory window for 3D, a power of two up to 8192 (0: none); nothing maps memory there yet",
+        |s, t| s.display.memory_window_mib = unsigned(t)?;
+
     profile.name: Kind::Path, "", "sample every vCPU into NAME.samples and NAME.objects (a resident built with profile)",
         |s, t| s.profile.name = path(t);
     profile.interval_us: Kind::Unsigned, "", "the sampler's interval in microseconds (unset: 250)",
@@ -334,11 +337,11 @@ pub(crate) mod tests {
         let mut sorted = declared.clone();
         sorted.sort();
         assert_eq!(found, sorted);
-        assert_eq!(KEYS.len(), 58);
+        assert_eq!(KEYS.len(), 59);
         // Groups appear in one run each (the listing's grouping).
         let mut groups: Vec<&str> = KEYS.iter().map(|k| k.group).collect();
         groups.dedup();
-        assert_eq!(groups, ["run", "translation", "store", "pool", "pcid", "memory", "io", "profile"]);
+        assert_eq!(groups, ["run", "translation", "store", "pool", "pcid", "memory", "io", "display", "profile"]);
     }
 
     #[test]

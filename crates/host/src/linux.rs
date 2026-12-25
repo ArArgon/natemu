@@ -828,6 +828,7 @@ impl Boot {
             return Err("network: forwarding and host-loopback options require --net".into());
         }
         self.net_options.validate()?;
+        crate::display::check_window(self.debug.display.memory_window_mib, self.display.as_ref())?;
         if let Some(spec) = &self.display {
             spec.check()?;
             // Mapped device memory is at most `MAX_MAPPED_BYTES` together (VM creation refuses more): 256 MiB of video
@@ -1115,7 +1116,7 @@ impl Boot {
             self.disks.iter().filter(|d| d.bus == DiskBus::Virtio).collect();
         let mut serials = Vec::new();
         let mut bus = crate::pci::Bus::with_windows(crate::pci::platform::Windows { low: window, high });
-        let mut mapped = crate::pci::Mapped { regions: Vec::new(), publishes: Arc::default() };
+        let mut mapped = crate::pci::Mapped { regions: Vec::new(), publishes: Arc::default(), window: None };
         if bus_use == BusUse::Firmware {
             // OVMF plan P4: the chipset functions the firmware looks for (the ISA bridge, the PM function) and the reset
             // control register.
@@ -1159,6 +1160,9 @@ impl Boot {
                             p.intx as usize,
                             p.slot,
                             bus_use == BusUse::Firmware,
+                            Some(self.debug.display.memory_window_mib << 20)
+                                .filter(|&len| len != 0)
+                                .map(|len| Arc::new(crate::pci::live::Window::new(backing.live_table(), len))),
                         )?;
                         virtio.push(v);
                         if let Some(vga) = d.vga() {
@@ -1272,6 +1276,7 @@ impl Boot {
             backing,
             mapped: mapped.regions,
             mapped_publishes: mapped.publishes,
+            live_window: mapped.window,
             live_testdev,
             loaded,
             uart,
@@ -1355,6 +1360,8 @@ pub struct Prepared {
     mapped: Vec<Arc<crate::pci::DeviceMemory>>,
     /// The test function with a live window (`debug.io.live_testdev`): its thread runs beside the vCPUs.
     live_testdev: Option<Arc<crate::pci::mapped_testdev::MappedTestDev>>,
+    /// The live memory window, if a function has one: the VM reserves its pool.
+    live_window: Option<Arc<crate::pci::live::Window>>,
     /// The bus's publishes of mapped BARs ([`crate::pci::Mapped::publishes`]).
     mapped_publishes: Arc<std::sync::atomic::AtomicU64>,
     loaded: Loaded,
@@ -1561,7 +1568,7 @@ impl Prepared {
         }
         crate::perf::mark("run");
         let (backing, vcpus) = (&self.backing, self.backing.n);
-        let live = self.live_testdev.as_ref().map(|_| crate::pci::mapped_testdev::WINDOW);
+        let live = self.live_window.as_ref().map(|w| w.len());
         let mut machine = backing.machine_with(&self.mapped, live)?;
         // Shared sample bells (`--profile` and/or promotion): allocate one bell per vCPU,
         // store its INTID into `cache::Control::bell_intid` before any vCPU runs, and initialize sampler if enabled.
@@ -2012,6 +2019,7 @@ impl Prepared {
         };
         let n = self.backing.n;
         Some(serde_json::json!({
+            "window": self.live_window.as_ref().map(|w| serde_json::json!({"base": w.base(), "len": w.len()})),
             "regions": regions,
             "publishes": self.mapped_publishes.load(SeqCst),
             "mapped_installs": (0..n).map(|v| control(v).mapped_installs).collect::<Vec<_>>(),
@@ -2612,6 +2620,110 @@ mod tests {
         "00.0 8086:1237,01.0 1af4:1042,02.0 1af4:1041,03.0 1af4:1044,04.0 1af4:1042,05.0 1af4:1043,06.0 1b36:0005,06.1 1b36:0005,07.0 1b36:0005,08.0 1234:1111|7079483677219859809",
         "00.0 8086:1237,01.0 1af4:1042,02.0 1af4:1041,03.0 1234:1111,04.0 1af4:1043|833027347371579340",
     ];
+
+    /// The virtio-gpu display's configuration space ([`crate::display::Display::virtio`]) in a kernel boot, read through the
+    /// configuration ports: its 64 registers.
+    fn gpu_registers(vram_mib: u64, window_mib: u64) -> Vec<u32> {
+        let resident = std::env::temp_dir().join(format!("natemu-linux-gpu-{}-{vram_mib}-{window_mib}.elf", std::process::id()));
+        std::fs::write(&resident, crate::memory::tests::resident_elf(&[(crate::PRIVATE, 4)])).unwrap();
+        let mut boot = Boot::new(&resident, "fexc", boot::tests::image(0x1000));
+        (boot.ram, boot.code_bytes) = (64 << 20, exec::cache::MAX_BLOCK_BYTES);
+        boot.display = Some(crate::display::Spec { device: crate::display::Device::VirtioGpu, vram_mib, ..Default::default() });
+        Arc::make_mut(&mut boot.debug).display.memory_window_mib = window_mib;
+        let prepared = boot.prepare().unwrap();
+        std::fs::remove_file(&resident).unwrap();
+        let read = |reg: u64| {
+            prepared.devices().port(0, 0xcf8, 4, Some(1 << 31 | 1 << 11 | reg << 2)).unwrap();
+            prepared.devices().port(0, 0xcfc, 4, None).unwrap() as u32
+        };
+        (0..64).map(read).collect()
+    }
+    /// Without `debug.display.memory_window_mib`, installed guests keep the device they know: every register as before that key
+    /// existed (RECORDED by this test at ee9faf1f), with a 32-bit and a 64-bit BAR0.
+    #[test]
+    fn a_virtio_gpu_display_without_a_window_is_unchanged() {
+        let digest = |vram_mib| {
+            let bytes = gpu_registers(vram_mib, 0).into_iter().flat_map(u32::to_le_bytes);
+            bytes.fold(0xcbf2_9ce4_8422_2325u64, |d, b| (d ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+        };
+        assert_eq!([digest(64), digest(128)], [8482643690832751001, 2135279401721529225], "{:x?}", gpu_registers(128, 0));
+    }
+    /// With the window: the virtio structures in BAR3, 32-bit; BAR4-5 a 64-bit prefetchable BAR of the window's size in the
+    /// 64-bit PCI window; and one capability more, virtio 1.2's shared memory region 1 (type 8, 24 bytes) naming all of it.
+    #[test]
+    fn a_virtio_gpu_display_with_a_window_names_it() {
+        for (vram_mib, window_mib) in [(64, 256), (128, 4096), (64, 8192)] {
+            let r = gpu_registers(vram_mib, window_mib);
+            let len = window_mib << 20;
+            let base = u64::from(r[8] & !15) | u64::from(r[9]) << 32;
+            assert_eq!((r[8] & 15, r[7] & 15), (0xc, 0), "BAR4-5 64-bit and prefetchable, BAR3 neither");
+            assert!(base >= 32 << 30 && base % len == 0, "{base:#x}");
+            let mut at = r[13] as usize;
+            let mut found = Vec::new();
+            while at != 0 {
+                let w = &r[at / 4..];
+                let bar = if w[0] & 0xff == 9 { w[1] & 0xff } else { w[1] & 7 };
+                found.push((w[0] & 0xff, w[0] >> 24, bar));
+                if w[0] >> 24 == 8 {
+                    assert_eq!((w[0] >> 16 & 0xff, w[1] >> 8 & 0xff), (24, 1), "cap_len, id");
+                    assert_eq!((w[2], w[4]), (0, 0), "offset");
+                    assert_eq!(u64::from(w[3]) | u64::from(w[5]) << 32, len, "length");
+                }
+                at = (w[0] >> 8 & 0xff) as usize;
+            }
+            let virtio: Vec<_> = found.iter().filter(|f| f.0 == 9).map(|f| (f.1, f.2)).collect();
+            assert_eq!(virtio, [(1, 3), (2, 3), (3, 3), (4, 3), (8, 4)]);
+            assert!(found.iter().any(|f| f.0 == 0x11 && f.2 == 3), "MSI-X in BAR3");
+        }
+    }
+    /// The window as the guest finds it, empty: once decoding is on, reads anywhere in it give all-ones and writes are dropped,
+    /// natemu reports where it decodes, and the virtio structures answer in BAR3. A second window in the VM is refused.
+    #[test]
+    fn an_empty_memory_window_reads_all_ones() {
+        let resident = std::env::temp_dir().join(format!("natemu-linux-hole-{}.elf", std::process::id()));
+        std::fs::write(&resident, crate::memory::tests::resident_elf(&[(crate::PRIVATE, 4)])).unwrap();
+        let prepare = |second| {
+            let mut boot = Boot::new(&resident, "fexc", boot::tests::image(0x1000));
+            (boot.ram, boot.code_bytes) = (64 << 20, exec::cache::MAX_BLOCK_BYTES);
+            boot.display = Some(crate::display::Spec { device: crate::display::Device::VirtioGpu, vram_mib: 64, ..Default::default() });
+            let debug = Arc::make_mut(&mut boot.debug);
+            (debug.display.memory_window_mib, debug.io.live_testdev) = (4096, second);
+            boot.prepare()
+        };
+        let prepared = prepare(false).unwrap();
+        let d = prepared.devices();
+        let config = |reg: u64, v: Option<u64>| {
+            d.port(0, 0xcf8, 4, Some(1 << 31 | 1 << 11 | reg << 2)).unwrap();
+            d.port(0, 0xcfc, 4, v).unwrap()
+        };
+        let (base, len) = (config(8, None) & !15 | config(9, None) << 32, 4u64 << 30);
+        let window = || prepared.mapped_report().unwrap()["window"].clone();
+        assert_eq!(window(), serde_json::json!({"base": null, "len": len}));
+        config(1, Some(2));
+        assert_eq!(window(), serde_json::json!({"base": base, "len": len}));
+        let access = |gpa: u64, size, v| {
+            let (device, offset) = d.find(gpa).expect("a PCI window");
+            device.lock().unwrap().access(0, offset, size, v)
+        };
+        for at in [0, 0x1234_5678, len - 8] {
+            assert_eq!(access(base + at, 8, Some(7)), devices::Access::Completed(0));
+            assert_eq!(access(base + at, 8, None), devices::Access::Completed(u64::MAX));
+        }
+        assert_eq!(access((config(7, None) & !15) + 0x12, 2, None), devices::Access::Completed(2), "num_queues, in BAR3");
+        assert!(prepare(true).is_err_and(|e| e.contains("2 live memory windows")));
+        std::fs::remove_file(&resident).unwrap();
+    }
+    #[test]
+    fn a_memory_window_that_cannot_be_is_refused() {
+        use crate::display::{Device, Spec, check_window};
+        let gpu = Spec { device: Device::VirtioGpu, ..Default::default() };
+        assert_eq!(check_window(0, None), Ok(()));
+        assert_eq!(check_window(1, Some(&gpu)), Ok(()));
+        assert_eq!(check_window(8192, Some(&gpu)), Ok(()));
+        for (mib, display) in [(3, Some(&gpu)), (16384, Some(&gpu)), (u64::MAX, Some(&gpu)), (256, None), (256, Some(&Spec::default()))] {
+            assert!(check_window(mib, display).is_err_and(|e| e.starts_with("debug.display.memory_window_mib")), "{mib}");
+        }
+    }
 
     /// R2's blocker: the chipset must post into the guest memory of the `Prepared` it ends up in, after `prepare`
     /// returned and the value moved (it once kept a pointer to `prepare`'s local backing). No VM: COM1's THRE interrupt

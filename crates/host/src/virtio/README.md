@@ -374,7 +374,8 @@ state lock, and Bus Master, BAR0's base and the ISR are published in atomics.
 
 virtio-gpu (`display/virtio_gpu.rs`) is a composite function: its own BARs (the
 Bochs framebuffer and registers) come first and the virtio structures sit in BAR4
-(`Virtio::pci_composite`; MSI-X table and PBA in the same BAR). It is the one
+(`Virtio::pci_composite`; MSI-X table and PBA in the same BAR), or in BAR3 beside a
+memory window in BAR4-5 (`debug.display.memory_window_mib`). It is the one
 stated exception to copy-first: a resource's backing is kept as guest-physical
 addresses (numbers, checked to lie in RAM when attached, never pointers) from one
 request to the next, and each `RESOURCE_FLUSH` reads them through

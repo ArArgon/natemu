@@ -24,8 +24,8 @@ Pass:
 - the firmware's 64-bit PCI window is the one natemu forwards and declares (crates/host/src/pci/mod.rs `Window64`: 32
   GiB from where RAM ends, aligned to 32 GiB): `AddressWidthInitialization`'s `Pci64Base`/`Pci64Size` and every
   root-bridge dump's `MemAbove4G:` line name it, and every 64-bit BAR the resource map places (`Type = Mem64`/`PMem64`
-  lines with a `Base`) lies inside it; with `--high-bar` some function's BAR is one of them (the mapped test function's)
-  and natemu's `natemu: mapped` report shows a region enabled at its base;
+  lines with a `Base`) lies inside it; with `--high-bar` some function's BAR is one of them (the mapped test function's, or
+  the virtio-gpu display's memory window) and natemu's `natemu: mapped` report shows a region enabled at its base;
 - the display's BAR0 (the function PciBus discovers as `VID = 0x1234, DID = 0x1111`, or `0x1AF4, 0x1050` for virtio-gpu), where the resource map places
   it, decodes: natemu's
   `natemu: mapped` report shows its region enabled at that base (a firmware boot keeps a 32-bit BAR0 at any size,
@@ -136,6 +136,8 @@ def check_window64(debug: str, window: tuple, high_bar: bool, stderr: str) -> li
     if (out := [l for b, l in bases if not lo <= b < hi]): d.append(f'a 64-bit BAR outside natemu\'s 64-bit window: {out[0][:160]!r}')
     reports = MAPPED.findall(stderr)
     regions = json.loads(reports[-1]).get('regions', []) if reports else []
+    # (the live memory window, debug.display.memory_window_mib, decodes there or nowhere: base null)
+    if reports and (w := json.loads(reports[-1]).get('window')): regions = regions + [dict(w, enabled=int(w['base'] is not None))]
     def enabled(base): return any(r.get('enabled') and r.get('base') == base for r in regions)
     # with --high-bar: some function's BAR in the 64-bit window, and natemu decodes it there (a mapped region enabled)
     high = [b for b, l in bases if 'Owner = PCI [' in l]
@@ -374,7 +376,7 @@ class FwShell(testkit_driver.Driver):
         countdown: bool = False                 # time the shell's start-up countdown instead of pressing Escape
         countdown_esc_com1: bool = False        # send a lone ESC on COM1 at the first countdown line: the countdown ends when the terminal driver, after its 2 s timer event (TerminalConIn.c:1293), delivers it
         countdown_bounds: str | None = None     # LO,HI seconds the countdown must take (with countdown)
-        high_bar: bool = False                  # some function's BAR is in the 64-bit window (debug.io.mapped_testdev)
+        high_bar: bool = False                  # some function's BAR is in the 64-bit window (debug.io.mapped_testdev, or the display's memory window)
 
     def groups(self, ctx, case):
         yield testkit_driver.Group('fw-shell')

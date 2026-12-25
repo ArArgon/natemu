@@ -454,6 +454,11 @@ impl Bus {
             .flat_map(|(s, fs)| fs.iter().enumerate().map(move |(n, f)| ((s, n), f)))
             .filter_map(|(at, f)| f.as_ref()?.live().map(|(bar, w)| (at, bar, w)))
             .collect();
+        // The VM has one table of live mappings ([`live::Window::new`]) and one pool.
+        if live.len() > 1 {
+            return Err(format!("PCI: {} live memory windows, at most one", live.len()));
+        }
+        let window = live.first().map(|(_, _, w)| w.clone());
         let mapped = match (&self.table, found.is_empty() && live.is_empty()) {
             (_, true) => None,
             (None, false) => return Err("PCI: mapped BARs without a region table".into()),
@@ -478,6 +483,7 @@ impl Bus {
         let installed = Mapped {
             regions: found.into_iter().map(|m| m.3).collect(),
             publishes,
+            window,
         };
         let io = requests.iter().any(|r| r.kind == BarKind::Io);
         let (mut ports, window, io_window) = self.into_parts();
@@ -604,6 +610,8 @@ pub struct Mapped {
     pub regions: Vec<Arc<DeviceMemory>>,
     /// Publishes made so far (effective decode changes).
     pub publishes: Arc<AtomicU64>,
+    /// The live memory window, if a function has one ([`Function::live`]).
+    pub window: Option<Arc<live::Window>>,
 }
 /// The mapped BARs, entry i of the region table each, and where each decodes as last published.
 struct MappedBars {

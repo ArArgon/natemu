@@ -1046,7 +1046,7 @@ fn framebuffer_wake_signals_on_present_publications() {
     // 2. virtio-gpu present object: default call stays 1 fd; `wake: true` returns 2 fds and wakes on publish.
     let vram = DeviceMemory::new(16 * (1 << 20)).unwrap();
     let b = board();
-    let (vgpu_display, _virtio) = Display::virtio(vram, (1024, 768), (1920, 1080), b.irqs.clone(), 16, 2, false).unwrap();
+    let (vgpu_display, _virtio) = Display::virtio(vram, (1024, 768), (1920, 1080), b.irqs.clone(), 16, 2, false, None).unwrap();
     let gpu = vgpu_display.gpu().unwrap().clone();
     // Drive a tiny resource flush through `VirtioGpu` so `Display`'s published mode switches to `present: true`.
     let ram_buf = vec![0u8; 64 * 64 * 4];

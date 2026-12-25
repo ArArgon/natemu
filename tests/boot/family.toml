@@ -298,6 +298,18 @@ timeout = 420
 [suite.cases."fw-shell-natemu-virtio-gpu".launch]
 display = { device = "virtio-gpu" }
 
+# That display with a 4 GiB memory window (debug.display.memory_window_mib): OVMF places the 64-bit BAR4 in the 64-bit PCI
+# window, natemu decodes it there, and the shell shows as before.
+[suite.cases."fw-shell-natemu-virtio-gpu-window"]
+uses = ["ovmf-24mhz"]
+params = { end = "poweroff", high_bar = true }
+needs = { cores = 1, perf = true }
+timeout = 420
+
+[suite.cases."fw-shell-natemu-virtio-gpu-window".launch]
+display = { device = "virtio-gpu" }
+debug.display = { memory_window_mib = 4096 }
+
 # The same with 2 GiB: low RAM ends at 2 GiB, so the firmware's PCI window starts at 80000000H instead of C0000000H
 # (plan P5, unknown U4): the display's mapped framebuffer and the shell work there too. Then the shell's `reset` (the
 # firmware's reset through CF9H): natemu starts the machine again in the same process (a UEFI boot's default,
