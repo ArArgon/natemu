@@ -760,7 +760,11 @@ impl VirtioGpu {
             None => venus::Command::Done(self.control(o, b, false, guest)),
         };
         match command {
-            venus::Command::Done(r) if u32_at(b, 4) & cmd::FLAG_FENCE == 0 || !v.after_queued() => return Reply::Done(Some(r)),
+            // (One on a ring may have to wait for others there: the 3D thread knows.)
+            venus::Command::Done(r) if match u32_at(b, 4) & (cmd::FLAG_FENCE | FLAG_RING) {
+                cmd::FLAG_FENCE => !v.after_queued(),
+                flags => flags & cmd::FLAG_FENCE == 0,
+            } => return Reply::Done(Some(r)),
             command => {
                 let (port, ticket) = (lock(&self.port).clone(), guest.ticket());
                 v.submit(b, command, Box::new(move |r| {

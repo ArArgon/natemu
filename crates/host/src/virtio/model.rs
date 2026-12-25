@@ -1608,6 +1608,7 @@ pub(super) mod tests {
             let dropped = rig.ticket(0);
             // The device's reset: done at once, with nothing holding the VM.
             assert_eq!(rig.d.access(0, reg::STATUS, 4, Some(0)), Access::Completed(0));
+            assert!(rig.d.lock().late.is_empty(), "dropped with the reset");
             assert!(!rig.holds_the_vm());
             rig.reinit();
             // The same head, unanswered in the new incarnation.
@@ -1626,6 +1627,7 @@ pub(super) mod tests {
             let dropped = rig.ticket(2);
             write(&rig.d, reg::QUEUE_SEL, 1);
             write(&rig.d, reg::QUEUE_READY, 0);
+            assert!(rig.d.lock().late.is_empty(), "dropped with the queue's reset");
             assert!(!rig.holds_the_vm());
             rig.port().complete(dropped, Some(b"late".to_vec()));
             settle();

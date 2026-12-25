@@ -16,9 +16,10 @@
 //! is answered with an error after [`FENCE_LIMIT`], the second with its context.
 //!
 //! **Failure.** The render server is another process, and one more per context. When one dies, library calls fail and each command
-//! gets an error reply; the VM goes on, and a device reset starts anew. A context whose process died takes nothing more until the
-//! guest destroys it. The guest's numbers are bounded before the library sees them. Open: a worker the guest keeps waiting blocks
-//! the thread, and so every context, until a reset or the end of the run.
+//! gets an error reply; the VM goes on. A context whose process died takes nothing more until the guest destroys it. When a context
+//! cannot be made, or a call outlasts [`CALL_LIMIT`] (a guest can make its worker wait for ever, and the call with it: a watchdog
+//! then kills the server), the thread starts the library anew, and every context there was is dead. The guest's numbers are bounded
+//! before the library sees them.
 //!
 //! **Reset and end.** A device reset arrives in a vCPU's exit: [`Venus::reset`] drops what is queued and kills the render server,
 //! so that no library call goes on waiting for it, and leaves the rest to the thread, which empties the window and starts the
@@ -26,7 +27,7 @@
 use super::virtio_gpu::{FLAG_RING, HDR, cmd, reply, u32_at, u64_at};
 use crate::execution::io::{Drops, Revoked};
 use crate::pci::live::{LiveMemory, MapError, Vm, Window};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -53,9 +54,12 @@ mod kind {
     pub const OK_MAP_INFO: u32 = 0x1106;
     pub const ERR_INVALID_CONTEXT_ID: u32 = 0x1204;
 }
-/// A context is a process of the render server's; a blob a descriptor of ours.
+/// A context is a process of the render server's, and a few descriptors of ours; a blob is one descriptor. All blobs together are at
+/// most as large as the window, which must hold every one the guest maps.
 const MAX_CONTEXTS: usize = 64;
 const MAX_BLOBS: usize = 4096;
+/// The descriptors a run with 3D needs: these and some for everything else, twice over, since the compile cache may keep half.
+const DESCRIPTORS: libc::rlim_t = 2 * (MAX_BLOBS + 8 * MAX_CONTEXTS + 512) as libc::rlim_t;
 /// virglrenderer's timelines per context.
 const MAX_RINGS: u32 = 64;
 const MAX_CAPSET: u32 = 4096;
@@ -65,6 +69,10 @@ const MAPPABLE: u32 = 1;
 const BLOB_FLAGS: u32 = 7;
 /// How long one try to park the vCPUs for an unmap lasts; it is repeated until they park or the run ends.
 const PARK: Duration = Duration::from_secs(4);
+/// How long one library call may take. A blob waits for its context's earlier commands, among them shader compiles, for which the
+/// driver has no limit of its own and one large pipeline takes seconds, on a loaded Mac tens of them: tripping early would end
+/// every 3D program for one that is only slow, tripping late only makes them wait longer for a stuck one.
+const CALL_LIMIT: Duration = Duration::from_secs(60);
 /// How long a reply waits for its fence. Longer than any GPU work the Mac lets run.
 const FENCE_LIMIT: Duration = Duration::from_secs(60);
 /// Refusals written to standard error in one run: a guest makes as many as it likes.
@@ -304,8 +312,8 @@ const INIT_FLAGS: c_int = 1 << 1 | 1 << 8 | 1 << 6 | 1 << 7 | 1 << 9;
 const FD_SHM: u32 = 3;
 
 struct Job {
-    /// The queue's reset count when it came.
-    epoch: u64,
+    /// This job's number: what a blob it creates is known by in [`Queue::blobs`], as its resource ID may be used again.
+    number: u64,
     header: [u8; HDR],
     command: Command,
     answer: Answer,
@@ -317,14 +325,23 @@ struct Queue {
     working: bool,
     /// Our numbers of the fences reached.
     retired: Vec<u64>,
-    epoch: u64,
+    /// The last job's number; never starts over.
+    last: u64,
     /// A reset the thread has not done yet; the jobs all came after it.
     reset: bool,
     /// The library has been given a command since it started: a reset has something to undo.
     used: bool,
     stop: bool,
-    /// The blob resources there are or will be once the queue is empty.
-    blobs: HashSet<u32>,
+    /// The blob resources there are or will be once the queue is empty, and the job that creates each.
+    blobs: HashMap<u32, u64>,
+}
+
+/// The library call the 3D thread is in.
+#[derive(Default)]
+struct Call {
+    since: Option<Instant>,
+    /// It took too long, and the watchdog killed the render server; or a context could not be made. The library starts anew.
+    failed: bool,
 }
 
 /// The 3D half of a virtio-gpu display.
@@ -342,6 +359,9 @@ pub struct Venus {
     /// The render server's process ID, until it is waited for.
     server: Mutex<Option<libc::pid_t>>,
     refusals: AtomicU64,
+    call: Mutex<Call>,
+    /// [`CALL_LIMIT`] and [`FENCE_LIMIT`], but for tests.
+    limits: (Duration, Duration),
 }
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -355,7 +375,11 @@ impl Venus {
             return Err(format!("debug.display.venus_driver: no {driver:?} in {}", folder.join("drivers").display()));
         }
         let library = Library::load(&folder.join("lib/libvirglrenderer.dylib"))?;
-        Ok(Arc::new(Venus {
+        raise_descriptors()?;
+        Ok(Arc::new(Self::with(library, folder, driver, window, log)))
+    }
+    fn with(library: Library, folder: PathBuf, driver: &str, window: u64, log: bool) -> Venus {
+        Venus {
             library,
             folder,
             driver: driver.into(),
@@ -365,24 +389,32 @@ impl Venus {
             bell: Condvar::new(),
             server: Mutex::new(None),
             refusals: AtomicU64::new(0),
-        }))
+            call: Mutex::default(),
+            limits: (CALL_LIMIT, FENCE_LIMIT),
+        }
     }
     pub fn window(&self) -> u64 {
         self.window
     }
     /// Whether `resource` is a blob, as the queued commands leave it.
     pub fn is_blob(&self, resource: u32) -> bool {
-        lock(&self.queue).blobs.contains(&resource)
+        lock(&self.queue).blobs.contains_key(&resource)
     }
     /// Queues a command of the owner thread's; `header` is the request's.
     pub fn submit(&self, header: &[u8], command: Command, answer: Answer) {
         let mut q = lock(&self.queue);
+        q.last += 1;
+        let number = q.last;
         let new = match command {
             Command::CreateBlob { resource, .. } if q.blobs.len() >= MAX_BLOBS => {
                 Some(Refusal(cmd::ERR_OUT_OF_MEMORY, format!("resource {resource}: {MAX_BLOBS} blobs already")))
             }
-            Command::CreateBlob { resource, .. } if !q.blobs.insert(resource) => {
+            Command::CreateBlob { resource, .. } if q.blobs.contains_key(&resource) => {
                 Some(Refusal(cmd::ERR_INVALID_RESOURCE_ID, format!("resource {resource} is there already")))
+            }
+            Command::CreateBlob { resource, .. } => {
+                q.blobs.insert(resource, number);
+                None
             }
             Command::Unref { resource } => {
                 q.blobs.remove(&resource);
@@ -394,7 +426,7 @@ impl Venus {
             drop(q);
             return answer(self.refused(header, &refusal));
         }
-        let job = Job { epoch: q.epoch, header: header[..HDR].try_into().unwrap(), command, answer };
+        let job = Job { number, header: header[..HDR].try_into().unwrap(), command, answer };
         q.jobs.push_back(job);
         self.bell.notify_one();
     }
@@ -417,23 +449,38 @@ impl Venus {
     /// A device reset, under the virtio state lock: records and signals.
     pub fn reset(&self) {
         let mut q = lock(&self.queue);
-        let next = Queue { epoch: q.epoch + 1, working: q.working, reset: q.reset | q.used, used: q.used, stop: q.stop, ..Queue::default() };
+        let next = Queue { last: q.last, working: q.working, reset: q.reset | q.used, used: q.used, stop: q.stop, ..Queue::default() };
         let old = std::mem::replace(&mut *q, next);
-        let undo = old.used;
-        drop(q);
-        drop(old);
-        if undo {
+        if old.used {
+            // Under the queue's lock, so that the thread, which takes the reset there, cannot have started another server yet.
             self.kill_server();
         }
+        drop(q);
+        drop(old);
         self.bell.notify_one();
     }
     /// The run is ending: nothing more is answered, and no library call goes on waiting for the render server.
     pub fn stop(&self) {
-        lock(&self.queue).stop = true;
+        let mut q = lock(&self.queue);
+        q.stop = true;
         self.kill_server();
+        drop(q);
         self.bell.notify_one();
     }
-    /// The server leads a process group of its own, which its workers are in: all of it goes.
+    /// Kills the render server when a library call has lasted too long, until `done`.
+    fn watch(&self, done: &AtomicBool) {
+        while !done.load(SeqCst) {
+            std::thread::park_timeout((self.limits.0 / 8).min(Duration::from_secs(1)));
+            // Held over the kill: the call cannot end, and another server start, in between.
+            let mut call = lock(&self.call);
+            if !call.failed && call.since.is_some_and(|t| t.elapsed() > self.limits.0) {
+                call.failed = true;
+                eprintln!("natemu: venus: the renderer has not answered for {:?}", self.limits.0);
+                self.kill_server();
+            }
+        }
+    }
+    /// (Takes the server's lock alone, which nothing holds while it takes another.) The server leads a process group of its own, which its workers are in: all of it goes.
     fn kill_server(&self) {
         if let Some(server) = *lock(&self.server) {
             // SAFETY: a signal to the group of a child not yet waited for.
@@ -510,30 +557,48 @@ impl Venus {
 
     /// The 3D thread: serves the queue until the run ends (`cancel`, or [`Venus::stop`]). `window` is where the guest sees blobs.
     pub fn run(&self, vm: Vm, window: &Window, irqs: &crate::irq::Irqs, cancel: &AtomicBool) -> crate::Result<()> {
-        // As the live test device: a guest whose vCPUs all halt for an answer is not ended.
-        let _busy = irqs.busy();
-        self.serve(&Live { vm, window, cancel }, cancel)
+        self.serve(&Live { vm, window, irqs, cancel }, cancel)
     }
     fn serve(&self, place: &dyn Place, cancel: &AtomicBool) -> crate::Result<()> {
-        let mut renderer = Some(Renderer::start(self)?);
-        loop {
-            let library = renderer.as_ref().map(|r| &r.0.library);
-            let thread = Thread { venus: self, library, place, cancel, contexts: HashMap::new(), blobs: HashMap::new(), fences: HashMap::new(), last: 0 };
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let watchdog = scope.spawn(|| self.watch(&done));
+            /// Ends the watchdog, however the thread ends.
+            struct Off<'a>(&'a AtomicBool, &'a std::thread::Thread);
+            impl Drop for Off<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, SeqCst);
+                    self.1.unpark();
+                }
+            }
+            let _off = Off(&done, watchdog.thread());
+            let renderer = match Renderer::start(self) {
+                Ok(renderer) => Some(renderer),
+                Err(_) if lock(&self.queue).stop => return Ok(()),
+                Err(e) => return Err(e),
+            };
+            let thread = Thread { venus: self, renderer, place, cancel, contexts: HashMap::new(), blobs: HashMap::new(), fences: BTreeMap::new(), last: 0 };
             match thread.serve() {
-                Ok(()) | Err(End::Stopped) => return Ok(()),
-                Err(End::Failed(e)) => return Err(format!("venus: {e}")),
-                Err(End::Reset) => {}
+                Err(End::Failed(e)) => Err(format!("venus: {e}")),
+                _ => Ok(()),
             }
-            match place.clear() {
-                Ok(()) => {}
-                Err(End::Failed(e)) => return Err(format!("venus: {e}")),
-                Err(_) => return Ok(()),
-            }
-            drop(renderer.take());
-            // (Another reset or the end may kill this server too: the next turn sees that.)
-            renderer = Renderer::start(self).map_err(|e| eprintln!("natemu: {e}: every 3D command fails until the next reset")).ok();
+        })
+    }
+}
+/// Raises the process's descriptor limit to [`DESCRIPTORS`], or says that it cannot.
+fn raise_descriptors() -> crate::Result<()> {
+    // SAFETY: plain numbers in a local.
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur >= DESCRIPTORS {
+            return Ok(());
+        }
+        limit.rlim_cur = DESCRIPTORS;
+        if limit.rlim_max < DESCRIPTORS || libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
+            return Err(format!("debug.display.venus: needs {DESCRIPTORS} file descriptors (ulimit -n)"));
         }
     }
+    Ok(())
 }
 
 /// The library, started: its state is the process's, and gone when this is, however the thread ends.
@@ -556,8 +621,9 @@ impl Drop for Renderer<'_> {
         self.0.kill_server();
         // SAFETY: on the thread that initialized it (after a failed start, it does nothing). It joins the fence threads.
         unsafe { (self.0.library.cleanup)(std::ptr::null_mut()) };
-        let mut server = lock(&self.0.server);
-        if let Some(pid) = server.take() {
+        // (Not waited for under the lock, which a vCPU's reset takes.)
+        let server = lock(&self.0.server).take();
+        if let Some(pid) = server {
             // SAFETY: our own child, killed above, waited for once.
             unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
         }
@@ -570,11 +636,14 @@ trait Place {
     /// Returns once the guest can no longer reach the mapping at `offset`.
     fn unmap(&self, offset: u64) -> Result<(), End>;
     fn clear(&self) -> Result<(), End>;
+    /// Keeps the VM from ending while every vCPU is halted. (A command not yet answered does so by itself.)
+    fn busy(&self) -> Option<crate::irq::Busy>;
 }
 /// The running VM's window.
 struct Live<'a> {
     vm: Vm<'a>,
     window: &'a Window,
+    irqs: &'a crate::irq::Irqs,
     cancel: &'a AtomicBool,
 }
 impl Live<'_> {
@@ -600,6 +669,9 @@ impl Place for Live<'_> {
     }
     fn clear(&self) -> Result<(), End> {
         self.leave(|| self.window.clear(self.vm, PARK))
+    }
+    fn busy(&self) -> Option<crate::irq::Busy> {
+        Some(self.irqs.busy())
     }
 }
 
@@ -633,9 +705,14 @@ struct Blob {
     /// Where the guest sees it.
     mapped: Option<u64>,
 }
+/// A reply on a ring, waiting for its fence, or only for its turn behind the ring's earlier ones: Linux takes a fence's reply for
+/// all before it on the ring.
 struct Fence {
     context: u32,
+    ring: u32,
     since: Instant,
+    /// The library has no fence for it.
+    ready: bool,
     reply: Vec<u8>,
     answer: Answer,
 }
@@ -647,41 +724,37 @@ enum Context {
     Dead,
     Ours,
 }
-/// Why the thread leaves its loop: the run is over, the device was reset, or the VM cannot go on.
+/// Why the thread ends: the run is over, or the VM cannot go on.
 enum End {
     Stopped,
-    Reset,
     Failed(String),
 }
 /// The 3D thread's state.
 struct Thread<'a> {
     venus: &'a Venus,
-    /// `None`: it did not start again after a reset.
-    library: Option<&'a Library>,
+    /// `None`: it did not start again after a reset or a failure.
+    renderer: Option<Renderer<'a>>,
     place: &'a dyn Place,
     cancel: &'a AtomicBool,
     contexts: HashMap<u32, Context>,
     blobs: HashMap<u32, Blob>,
-    /// The replies waiting for a fence, by our own number: the guest's need not be unique.
-    fences: HashMap<u64, Fence>,
+    /// The replies waiting for a fence, by our own number: the guest's need not be unique, and ours never start
+    /// over, so a callback of an earlier library's names none.
+    fences: BTreeMap<u64, Fence>,
     last: u64,
 }
 impl Thread<'_> {
     /// Serves the queue; what it leaves open when it returns, nobody waits for any more.
     fn serve(mut self) -> Result<(), End> {
         loop {
-            let (retired, job) = {
+            let (retired, reset, job, _busy) = {
                 let mut q = lock(&self.venus.queue);
                 q.working = false;
                 loop {
                     if q.stop || self.cancel.load(SeqCst) {
                         return Err(End::Stopped);
                     }
-                    if std::mem::take(&mut q.reset) {
-                        q.used = false;
-                        return Err(End::Reset);
-                    }
-                    if !q.retired.is_empty() || !q.jobs.is_empty() {
+                    if q.reset || !q.retired.is_empty() || !q.jobs.is_empty() {
                         break;
                     }
                     let (guard, timeout) = self.venus.bell.wait_timeout(q, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner());
@@ -691,29 +764,79 @@ impl Thread<'_> {
                         break;
                     }
                 }
-                let job = q.jobs.pop_front();
-                q.working = job.is_some();
-                q.used |= q.working;
-                (std::mem::take(&mut q.retired), job)
+                let reset = std::mem::take(&mut q.reset);
+                let job = if reset { None } else { q.jobs.pop_front() };
+                q.working = reset || job.is_some();
+                q.used = !reset && (q.used || q.working);
+                let busy = if q.working { self.place.busy() } else { None };
+                (std::mem::take(&mut q.retired), reset, job, busy)
             };
-            for fence in retired {
-                if let Some(f) = self.fences.remove(&fence) {
-                    (f.answer)(f.reply);
-                }
+            if reset {
+                self.place.clear()?;
+                self.blobs.clear();
+                self.contexts.clear();
+                self.fences.clear();
+                self.start_anew();
+                continue;
             }
-            let mut late: Vec<u64> = self.fences.iter().filter(|(_, f)| f.since.elapsed() > FENCE_LIMIT).map(|(&n, _)| n).collect();
-            late.sort_unstable();
-            for f in late.iter().filter_map(|n| self.fences.remove(n)) {
-                (f.answer)(self.venus.refused(&f.reply, &Refusal(cmd::ERR_UNSPEC, format!("its fence never came (ring {})", f.reply[20]))));
+            for fence in retired {
+                self.reached(fence);
+            }
+            let limit = self.venus.limits.1;
+            let late: Vec<u64> = self.fences.iter().filter(|(_, f)| f.since.elapsed() > limit).map(|(&n, _)| n).collect();
+            for n in late {
+                self.give_up(n, "its fence never came");
             }
             if let Some(job) = job {
                 self.carry_out(job)?;
             }
+            if lock(&self.venus.call).failed {
+                eprintln!("natemu: venus: the renderer starts anew: every 3D context there was is lost");
+                // The guest still has what it had, to give back: its contexts, dead, and its blobs, whose memory is ours too.
+                self.contexts.values_mut().filter(|c| **c == Context::Venus).for_each(|c| *c = Context::Dead);
+                for n in self.fences.keys().copied().collect::<Vec<_>>() {
+                    self.give_up(n, "the renderer failed");
+                }
+                self.start_anew();
+            }
+        }
+    }
+    fn start_anew(&mut self) {
+        drop(self.renderer.take());
+        *lock(&self.venus.call) = Call::default();
+        // (Another reset or the end may kill this server too: the next turn sees that.)
+        let started = Renderer::start(self.venus);
+        self.renderer = started.map_err(|e| eprintln!("natemu: {e}: every 3D command fails until the next reset")).ok();
+    }
+    /// A call into the library, under the watchdog's eye; `None` if it is not started.
+    fn call<T>(&self, call: impl FnOnce(&Library) -> T) -> Option<T> {
+        let library = &self.renderer.as_ref()?.0.library;
+        lock(&self.venus.call).since = Some(Instant::now());
+        let result = call(library);
+        lock(&self.venus.call).since = None;
+        Some(result)
+    }
+    /// Answers `fence`, and those that waited only for their turn behind it.
+    fn reached(&mut self, fence: u64) {
+        let Some(f) = self.fences.remove(&fence) else { return };
+        (f.answer)(f.reply);
+        loop {
+            let next = self.fences.iter().find(|(_, n)| (n.context, n.ring) == (f.context, f.ring));
+            let Some((&n, _)) = next.filter(|(_, n)| n.ready) else { return };
+            let f = self.fences.remove(&n).unwrap();
+            (f.answer)(f.reply);
+        }
+    }
+    /// Answers `fence` with an error, if it is still open.
+    fn give_up(&mut self, fence: u64, why: &str) {
+        if let Some(f) = self.fences.get_mut(&fence) {
+            f.reply = self.venus.refused(&f.reply, &Refusal(cmd::ERR_UNSPEC, format!("{why} (ring {})", f.ring)));
+            self.reached(fence);
         }
     }
     /// Carries out a command and answers it, now or at its fence.
     fn carry_out(&mut self, job: Job) -> Result<(), End> {
-        let Job { epoch, header, command, answer } = job;
+        let Job { number, header, command, answer } = job;
         let (context, flags) = (u32_at(&header, 16), u32_at(&header, 4));
         let began = Instant::now();
         let what = self.venus.log.then(|| match &command {
@@ -722,7 +845,7 @@ impl Thread<'_> {
             other => format!("{other:x?}"),
         });
         let created = if let Command::CreateBlob { resource, .. } = command { Some(resource) } else { None };
-        let reply = match self.command(context, command)? {
+        let mut reply = match self.command(context, command)? {
             Ok((kind, body)) => {
                 let mut r = if kind == 0 { Vec::new() } else { answer_header(&header, kind) };
                 r.extend(body);
@@ -731,7 +854,7 @@ impl Thread<'_> {
             Err(refusal) => {
                 // The blob the owner counted on is not there.
                 let mut q = lock(&self.venus.queue);
-                if let Some(resource) = created.filter(|_| q.epoch == epoch) {
+                if let Some(resource) = created.filter(|r| q.blobs.get(r) == Some(&number)) {
                     q.blobs.remove(&resource);
                 }
                 drop(q);
@@ -739,7 +862,7 @@ impl Thread<'_> {
             }
         };
         let ring = u32::from(header[20]);
-        let waits = flags & cmd::FLAG_FENCE != 0 && flags & FLAG_RING != 0 && self.contexts.get(&context) == Some(&Context::Venus);
+        let waits = flags & cmd::FLAG_FENCE != 0 && flags & FLAG_RING != 0;
         if let Some(what) = what {
             let fence = if waits { format!(", fence {:#x} on ring {ring}", u64_at(&header, 8)) } else { String::new() };
             eprintln!(
@@ -750,19 +873,25 @@ impl Thread<'_> {
             );
         }
         if waits {
-            // A refused command's too: its reply must not overtake the ring's earlier fences.
+            // A refused command's too: its reply must not overtake the ring's earlier ones.
             self.last += 1;
             let fence = self.last;
-            self.fences.insert(fence, Fence { context, since: Instant::now(), reply, answer });
-            // SAFETY: plain numbers, the ring one the library has.
-            let made = self.library.filter(|_| ring < MAX_RINGS).map_or(-1, |l| unsafe { (l.create_fence)(context, 0, ring, fence) });
-            if made != 0 {
-                if ring < MAX_RINGS {
-                    self.contexts.insert(context, Context::Dead);
+            let mut ready = true;
+            if self.contexts.get(&context) == Some(&Context::Venus) {
+                // SAFETY: plain numbers, the ring one the library has.
+                let made = if ring < MAX_RINGS { self.call(|l| unsafe { (l.create_fence)(context, 0, ring, fence) }) } else { None };
+                ready = made != Some(0);
+                if ready {
+                    if made.is_some() {
+                        self.contexts.insert(context, Context::Dead);
+                    }
+                    reply = self.venus.refused(&header, &Refusal(cmd::ERR_UNSPEC, format!("no fence on ring {ring}: {made:?}")));
                 }
-                if let Some(f) = self.fences.remove(&fence) {
-                    (f.answer)(self.venus.refused(&header, &Refusal(cmd::ERR_UNSPEC, format!("no fence on ring {ring}: {made}"))));
-                }
+            }
+            if ready && !self.fences.values().any(|f| (f.context, f.ring) == (context, ring)) {
+                answer(reply);
+            } else {
+                self.fences.insert(fence, Fence { context, ring, since: Instant::now(), ready, reply, answer });
             }
         } else {
             answer(reply);
@@ -778,7 +907,7 @@ impl Thread<'_> {
         if let Command::Done(reply) = command {
             return Ok(Ok((0, reply)));
         }
-        let Some(library) = self.library else { return Ok(refuse(cmd::ERR_UNSPEC, "the renderer did not start")) };
+        let off = || Ok(refuse(cmd::ERR_UNSPEC, "the renderer did not start"));
         let ok = Ok(Ok((cmd::OK_NODATA, Vec::new())));
         let known = self.contexts.get(&context).copied();
         let no_context = || {
@@ -789,16 +918,17 @@ impl Thread<'_> {
         match command {
             Command::Done(_) => unreachable!("above"),
             Command::CapsetInfo { index } => {
-                let (id, version, size) = if index == 0 { capset(library) } else { (0, 0, 0) };
+                let Some(ours) = self.call(capset) else { return off() };
+                let (id, version, size) = if index == 0 { ours } else { (0, 0, 0) };
                 Ok(Ok((kind::OK_CAPSET_INFO, [id, version, size, 0].iter().flat_map(|w| w.to_le_bytes()).collect())))
             }
             Command::Capset { id, version } => {
-                let (ours, max, size) = capset(library);
+                let Some((ours, max, size)) = self.call(capset) else { return off() };
                 if id != ours || version > max || size == 0 {
                     return Ok(parameter(format!("capability set {id} version {version}")));
                 }
                 let mut words = vec![0u64; size.div_ceil(8) as usize];
-                unsafe { (library.capset)(id, version, words.as_mut_ptr().cast()) };
+                self.call(|l| unsafe { (l.capset)(id, version, words.as_mut_ptr().cast()) });
                 let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
                 bytes.truncate(size as usize);
                 Ok(Ok((kind::OK_CAPSET, bytes)))
@@ -814,8 +944,11 @@ impl Thread<'_> {
                     return Ok(parameter(format!("capability set {capset}")));
                 }
                 if capset == CAPSET {
-                    let made = unsafe { (library.create_context)(context, capset, name.len() as u32, name.as_ptr().cast()) };
+                    let made = self.call(|l| unsafe { (l.create_context)(context, capset, name.len() as u32, name.as_ptr().cast()) });
+                    let Some(made) = made else { return off() };
                     if made != 0 {
+                        // The server died, or its connection is of no use any more: the next context may do better.
+                        lock(&self.venus.call).failed = true;
                         return Ok(refuse(cmd::ERR_UNSPEC, format!("the library made no context: {made}")));
                     }
                 }
@@ -827,10 +960,10 @@ impl Thread<'_> {
                     None => return no_context(),
                     Some(Context::Ours) => {}
                     Some(_) => {
-                        unsafe { (library.destroy_context)(context) };
+                        // (After a new start the library does not know it, which it lets pass.)
+                        self.call(|l| unsafe { (l.destroy_context)(context) });
                         // Its fences are never told now.
-                        let mut left: Vec<u64> = self.fences.iter().filter(|(_, f)| f.context == context).map(|(&n, _)| n).collect();
-                        left.sort_unstable();
+                        let left: Vec<u64> = self.fences.iter().filter(|(_, f)| f.context == context).map(|(&n, _)| n).collect();
                         for f in left.iter().filter_map(|n| self.fences.remove(n)) {
                             (f.answer)(f.reply);
                         }
@@ -844,8 +977,8 @@ impl Thread<'_> {
                     return Ok(Err(e));
                 }
                 if known == Context::Venus {
-                    let call = if matches!(command, Command::Attach { .. }) { library.attach } else { library.detach };
-                    unsafe { call(context as c_int, resource as c_int) };
+                    let attach = matches!(command, Command::Attach { .. });
+                    self.call(|l| unsafe { (if attach { l.attach } else { l.detach })(context as c_int, resource as c_int) });
                 }
                 ok
             }
@@ -853,7 +986,8 @@ impl Thread<'_> {
                 if known != Some(Context::Venus) {
                     return no_context();
                 }
-                let sent = if len == 0 { 0 } else { unsafe { (library.submit)(words.as_ptr().cast(), context as c_int, (len / 4) as c_int) } };
+                let send = |l: &Library| if len == 0 { 0 } else { unsafe { (l.submit)(words.as_ptr().cast(), context as c_int, (len / 4) as c_int) } };
+                let Some(sent) = self.call(send) else { return off() };
                 if sent != 0 {
                     self.contexts.insert(context, Context::Dead);
                     return Ok(refuse(cmd::ERR_UNSPEC, format!("{len} bytes not taken: {sent}")));
@@ -865,14 +999,18 @@ impl Thread<'_> {
                     return no_context();
                 }
                 let args = BlobArgs { resource, context, mem: HOST3D, flags, id, size, iovecs: std::ptr::null(), num_iovs: 0 };
-                let made = unsafe { (library.create_blob)(&args) };
+                // (The queue's count leaves out blobs whose unref is still queued.)
+                if self.blobs.len() >= MAX_BLOBS || self.blobs.values().map(|b| b.size).sum::<u64>() + size > self.venus.window {
+                    return Ok(refuse(cmd::ERR_OUT_OF_MEMORY, format!("blob {resource}, {size:#x} bytes: over {MAX_BLOBS} blobs, or the window's length in all")));
+                }
+                let Some(made) = self.call(|l| unsafe { (l.create_blob)(&args) }) else { return off() };
                 if made != 0 {
                     return Ok(refuse(cmd::ERR_UNSPEC, format!("no blob {resource} of memory {id:#x}, {size:#x} bytes: {made}")));
                 }
                 self.blobs.insert(resource, Blob { flags, size, mapped: None });
                 ok
             }
-            Command::Map { resource, offset } => Ok(self.map(library, resource, offset)),
+            Command::Map { resource, offset } => Ok(self.map(resource, offset)),
             Command::Unmap { resource } => {
                 let at = match self.blob(resource) {
                     Ok(blob) => blob.mapped,
@@ -892,13 +1030,16 @@ impl Thread<'_> {
                     self.place.unmap(offset)?;
                 }
                 self.blobs.remove(&resource);
-                unsafe { (library.unref)(resource) };
+                self.call(|l| unsafe { (l.unref)(resource) });
                 ok
             }
         }
     }
-    fn map(&mut self, library: &Library, resource: u32, offset: u64) -> Outcome<(u32, Vec<u8>)> {
-        let place = self.place;
+    fn map(&mut self, resource: u32, offset: u64) -> Outcome<(u32, Vec<u8>)> {
+        let (venus, place) = (self.venus, self.place);
+        let Some(library) = self.renderer.as_ref().map(|_| &venus.library) else {
+            return refuse(cmd::ERR_UNSPEC, "the renderer did not start");
+        };
         let blob = self.blob(resource)?;
         if blob.flags & MAPPABLE == 0 || blob.mapped.is_some() {
             return parameter(format!("blob {resource} is mapped already, or was not made to be"));
@@ -1021,7 +1162,250 @@ mod tests {
             self.0.borrow_mut().clear();
             Ok(())
         }
+        fn busy(&self) -> Option<crate::irq::Busy> {
+            None
+        }
     }
+    /// A library that keeps its render server's socket (a `sleep` holds the other end) and, as the real one, waits on it for ever
+    /// when a worker is stuck: until the server is killed.
+    mod fake {
+        use super::*;
+        /// One test at a time: the library's state is the process's.
+        pub static ONE: Mutex<()> = Mutex::new(());
+        #[derive(Clone, Copy)]
+        struct State {
+            cookie: usize,
+            socket: c_int,
+        }
+        static STATE: Mutex<Option<State>> = Mutex::new(None);
+        static FENCES: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+        pub const STUCK: u32 = 0xdead;
+        pub const NO_SUCH_MEMORY: u32 = 99;
+        pub const NO_SUCH_CONTEXT: u32 = 98;
+        extern "C" fn set_log(_: extern "C" fn(c_int, *const c_char, *mut c_void), _: *mut c_void, _: *const c_void) {}
+        extern "C" fn init(cookie: *mut c_void, _: c_int, calls: *const Callbacks) -> c_int {
+            let socket = unsafe { ((*calls).get_server_fd)(cookie, 0) };
+            *lock(&STATE) = Some(State { cookie: cookie as usize, socket });
+            if socket < 0 { -1 } else { 0 }
+        }
+        extern "C" fn cleanup(_: *mut c_void) {
+            if let Some(s) = lock(&STATE).take() {
+                unsafe { libc::close(s.socket) };
+            }
+            lock(&FENCES).clear();
+        }
+        extern "C" fn capset_info(_: u32, version: *mut u32, size: *mut u32) {
+            unsafe { (*version, *size) = (0, 160) };
+        }
+        extern "C" fn capset(_: u32, _: u32, _: *mut c_void) {}
+        extern "C" fn create_context(context: u32, _: u32, _: u32, _: *const c_char) -> c_int {
+            if context == NO_SUCH_CONTEXT { 12 } else { 0 }
+        }
+        extern "C" fn one(_: u32) {}
+        extern "C" fn two(_: c_int, _: c_int) {}
+        extern "C" fn submit(words: *const c_void, _: c_int, _: c_int) -> c_int {
+            if unsafe { *words.cast::<u32>() } != STUCK {
+                return 0;
+            }
+            let socket = lock(&STATE).unwrap().socket;
+            let mut byte = 0u8;
+            assert_eq!(unsafe { libc::read(socket, (&raw mut byte).cast(), 1) }, 0, "the server's end closed");
+            -1
+        }
+        /// Ring 9 cannot have one; the others' wait for [`reach`].
+        extern "C" fn create_fence(_: u32, _: u32, ring: u32, fence: u64) -> c_int {
+            if ring == 9 {
+                return -1;
+            }
+            lock(&FENCES).push((ring, fence));
+            0
+        }
+        /// The library tells of its oldest fence on `ring`.
+        pub fn reach(ring: u32) {
+            let mut fences = lock(&FENCES);
+            let i = fences.iter().position(|f| f.0 == ring).unwrap();
+            let (_, fence) = fences.remove(i);
+            let cookie = lock(&STATE).unwrap().cookie;
+            fence_done(cookie as *mut c_void, 1, ring, fence);
+        }
+        extern "C" fn create_blob(args: *const BlobArgs) -> c_int {
+            if unsafe { (*args).id } == u64::from(NO_SUCH_MEMORY) { -1 } else { 0 }
+        }
+        extern "C" fn export_blob(_: u32, _: *mut u32, _: *mut c_int) -> c_int {
+            -1
+        }
+        extern "C" fn map_info(_: u32, _: *mut u32) -> c_int {
+            -1
+        }
+        pub fn venus(limits: (Duration, Duration)) -> Arc<Venus> {
+            use std::os::unix::fs::PermissionsExt;
+            let folder = std::env::temp_dir().join(format!("natemu-venus-{}", std::process::id()));
+            std::fs::create_dir_all(folder.join("libexec")).unwrap();
+            let server = folder.join("libexec/virgl_render_server");
+            std::fs::write(&server, "#!/bin/sh\nexec sleep 600\n").unwrap();
+            std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let library = Library {
+                set_log, init, cleanup, capset_info, capset, create_context, destroy_context: one, attach: two, detach: two,
+                submit, create_fence, create_blob, export_blob, map_info, unref: one,
+            };
+            let mut venus = Venus::with(library, folder, "none", WINDOW, false);
+            venus.limits = limits;
+            Arc::new(venus)
+        }
+    }
+    const HOUR: Duration = Duration::from_secs(3600);
+    fn start(venus: &Arc<Venus>) -> std::thread::JoinHandle<crate::Result<()>> {
+        let v = venus.clone();
+        std::thread::spawn(move || v.serve(&Kept::default(), &AtomicBool::new(false)))
+    }
+    fn finish(venus: &Venus, thread: std::thread::JoinHandle<crate::Result<()>>) {
+        venus.stop();
+        thread.join().unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&venus.folder);
+    }
+    /// Sends requests as the owner thread does; each answer comes with its request's label.
+    struct Guest(Arc<Venus>, std::sync::mpsc::Sender<(&'static str, u32)>, Receiver<(&'static str, u32)>);
+    impl Guest {
+        fn new(venus: &Arc<Venus>) -> Guest {
+            let (tx, rx) = channel();
+            Guest(venus.clone(), tx, rx)
+        }
+        fn send(&self, label: &'static str, b: Vec<u8>) {
+            let command = match parse(&b, WINDOW) {
+                Some(Ok(c)) => c,
+                Some(Err(refusal)) => Command::Done(self.0.refused(&b, &refusal)),
+                None if u32_at(&b, 0) == cmd::RESOURCE_UNREF => Command::Unref { resource: u32_at(&b, HDR) },
+                None => Command::Done(reply(&b, cmd::OK_NODATA)),
+            };
+            let tx = self.1.clone();
+            self.0.submit(&b, command, Box::new(move |r| tx.send((label, u32_at(&r, 0))).unwrap_or(())));
+        }
+        fn next(&self) -> (&'static str, u32) {
+            self.2.recv_timeout(Duration::from_secs(20)).expect("an answer")
+        }
+        fn none(&self) {
+            assert!(self.2.recv_timeout(Duration::from_millis(300)).is_err());
+        }
+        fn context(&self, context: u32) {
+            let mut body = vec![4, CAPSET];
+            body.extend([0x6161_6161; 16]);
+            self.send("context", request(kind::CTX_CREATE, context, &body));
+        }
+    }
+    fn unref(resource: u32) -> Vec<u8> {
+        request(cmd::RESOURCE_UNREF, 0, &[resource, 0])
+    }
+    fn commands(context: u32, word: u32) -> Vec<u8> {
+        request(kind::SUBMIT, context, &[4, 0, word])
+    }
+    const OK: u32 = cmd::OK_NODATA;
+    const FAILED: u32 = cmd::ERR_UNSPEC;
+
+    #[test]
+    fn a_reset_drops_what_is_queued() {
+        let _one = lock(&fake::ONE);
+        let venus = fake::venus((HOUR, HOUR));
+        let guest = Guest::new(&venus);
+        guest.context(1);
+        guest.send("blob", blob(1, 7, 4096));
+        assert!(venus.is_blob(7) && venus.after_queued());
+        venus.reset();
+        assert!(!venus.is_blob(7) && !venus.after_queued());
+        let thread = start(&venus);
+        guest.none();
+        // Nothing of it was carried out: the context is not there, and can be made.
+        guest.send("blob", blob(1, 7, 4096));
+        assert_eq!(guest.next(), ("blob", kind::ERR_INVALID_CONTEXT_ID));
+        guest.context(1);
+        assert_eq!(guest.next(), ("context", OK));
+        finish(&venus, thread);
+    }
+    #[test]
+    fn a_stuck_call_ends_and_everything_waiting_is_answered() {
+        let _one = lock(&fake::ONE);
+        let venus = fake::venus((Duration::from_millis(400), HOUR));
+        let (guest, thread) = (Guest::new(&venus), start(&venus));
+        for context in [1, 2] {
+            guest.context(context);
+            assert_eq!(guest.next(), ("context", OK));
+        }
+        guest.send("blob", blob(1, 7, 4096));
+        assert_eq!(guest.next(), ("blob", OK));
+        guest.send("fence", fenced(commands(1, 0), 1, 5));
+        guest.send("stuck", commands(1, fake::STUCK));
+        guest.send("2D", request(cmd::RESOURCE_FLUSH, 0, &[]));
+        guest.send("other", commands(2, 0));
+        let got = [(); 4].map(|_| guest.next());
+        assert_eq!(got, [("stuck", FAILED), ("fence", FAILED), ("2D", OK), ("other", kind::ERR_INVALID_CONTEXT_ID)]);
+        // The guest gives back what it had, and goes on.
+        guest.send("unref", unref(7));
+        guest.send("destroy", request(kind::CTX_DESTROY, 1, &[]));
+        guest.context(1);
+        guest.send("commands", commands(1, 0));
+        assert_eq!([(); 4].map(|_| guest.next().1), [OK; 4]);
+        // A context that cannot be made: the same, at once.
+        guest.context(fake::NO_SUCH_CONTEXT);
+        guest.send("commands", commands(1, 0));
+        guest.context(3);
+        assert_eq!([(); 3].map(|_| guest.next().1), [FAILED, kind::ERR_INVALID_CONTEXT_ID, OK]);
+        // A reset ends a stuck call at once.
+        guest.send("stuck", commands(3, fake::STUCK));
+        venus.reset();
+        guest.context(3);
+        while guest.next() != ("context", OK) {}
+        finish(&venus, thread);
+    }
+    #[test]
+    fn a_ring_s_replies_keep_their_order() {
+        let _one = lock(&fake::ONE);
+        let venus = fake::venus((HOUR, Duration::from_secs(4)));
+        let (guest, thread) = (Guest::new(&venus), start(&venus));
+        guest.context(1);
+        assert_eq!(guest.next(), ("context", OK));
+        guest.send("first", fenced(commands(1, 0), 1, 1));
+        guest.send("other ring", fenced(commands(1, 0), 2, 2));
+        guest.send("malformed", fenced(request(kind::SUBMIT, 1, &[3, 0]), 1, 3));
+        guest.none();
+        fake::reach(1);
+        assert_eq!(guest.next(), ("first", OK));
+        guest.none();
+        fake::reach(1);
+        assert_eq!(guest.next(), ("malformed", cmd::ERR_INVALID_PARAMETER));
+        // The library refuses a fence: the context is dead, and what follows on ring 2 still waits for that ring's first.
+        guest.send("no fence", fenced(commands(1, 0), 9, 4));
+        assert_eq!(guest.next(), ("no fence", FAILED));
+        guest.send("dead", fenced(commands(1, 0), 2, 5));
+        guest.none();
+        fake::reach(2);
+        assert_eq!(guest.next(), ("other ring", OK));
+        assert_eq!(guest.next(), ("dead", kind::ERR_INVALID_CONTEXT_ID));
+        // A fence that never comes.
+        guest.context(2);
+        assert_eq!(guest.next(), ("context", OK));
+        guest.send("never", fenced(commands(2, 0), 5, 6));
+        assert_eq!(guest.next(), ("never", FAILED));
+        finish(&venus, thread);
+    }
+    #[test]
+    fn a_failed_blob_s_number_may_be_in_use_again_and_all_are_bounded() {
+        let _one = lock(&fake::ONE);
+        let venus = fake::venus((HOUR, HOUR));
+        let guest = Guest::new(&venus);
+        guest.context(1);
+        guest.send("fails", request(kind::CREATE_BLOB, 1, &[7, HOST3D, MAPPABLE, 0, fake::NO_SUCH_MEMORY, 0, 4096, 0]));
+        guest.send("unref", unref(7));
+        guest.send("again", blob(1, 7, 4096));
+        let thread = start(&venus);
+        let got = [(); 4].map(|_| guest.next());
+        assert_eq!(got, [("context", OK), ("fails", FAILED), ("unref", cmd::ERR_INVALID_RESOURCE_ID), ("again", OK)]);
+        assert!(venus.is_blob(7), "the second one");
+        guest.send("too much", blob(1, 8, WINDOW as u32));
+        assert_eq!(guest.next(), ("too much", cmd::ERR_OUT_OF_MEMORY));
+        guest.send("the rest", blob(1, 8, WINDOW as u32 - 4096));
+        assert_eq!(guest.next(), ("the rest", OK));
+        finish(&venus, thread);
+    }
+
     /// The real library and render server, without a VM: `cargo test -- --ignored` with the renderer's folder in the file
     /// `target/venus-folder`.
     #[test]
@@ -1081,11 +1465,26 @@ mod tests {
                         assert!(Instant::now() < deadline);
                     }
                     assert_eq!(kind(request(super::kind::CTX_DESTROY, 1, &[])), cmd::OK_NODATA);
+                    // The first context finds the server gone, and the next one another server.
                     assert_ne!(kind(request(super::kind::CTX_CREATE, 1, &create)), cmd::OK_NODATA);
+                    assert_eq!(kind(request(super::kind::CTX_CREATE, 1, &create)), cmd::OK_NODATA);
                 }
             }
             venus.reset();
         }
+        // No descriptor left for a blob: the library loses the reply and gives the context up, so no later blob finds it.
+        assert_eq!(kind(request(super::kind::CTX_CREATE, 1, &create)), cmd::OK_NODATA);
+        assert_eq!(kind(blob(1, 7, 4096)), cmd::OK_NODATA);
+        let mut all = Vec::new();
+        while let Ok(f) = std::fs::File::open("/dev/null") {
+            all.push(f);
+        }
+        assert_eq!(kind(blob(1, 8, 4096)), cmd::ERR_UNSPEC);
+        drop(all);
+        assert_eq!(kind(blob(1, 9, 4096)), cmd::ERR_UNSPEC);
+        assert_eq!(kind(request(super::kind::CTX_DESTROY, 1, &[])), cmd::OK_NODATA);
+        assert_eq!(kind(request(super::kind::CTX_CREATE, 1, &create)), cmd::OK_NODATA);
+        assert_eq!(kind(blob(1, 9, 4096)), cmd::OK_NODATA);
         venus.stop();
         thread.join().unwrap().unwrap();
     }
