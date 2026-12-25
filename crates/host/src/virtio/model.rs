@@ -587,7 +587,8 @@ impl Virtio {
                     return self.model_reply(guest, q, request.id, request.head, writable, reply);
                 }
                 Reply::Later => {
-                    // No publication reads the available index for this chain: ask for the next one's notification.
+                    // No publication reads the available index for this chain, so it is read here: the kick of a request
+                    // added since the snapshot may be the one this pass consumed.
                     let next = q.next_avail.wrapping_add(1);
                     let Some(pending) = self.ask_for_buffer(guest, q, request.id, next)? else {
                         return Ok(Request::Canceled);
@@ -832,6 +833,8 @@ pub(super) mod tests {
         early: Mutex<Vec<Vec<u8>>>,
         /// The ticket of each request answered Later.
         tickets: Mutex<Vec<Ticket>>,
+        /// A test that holds it keeps the owner in a request answered Later.
+        hold: Mutex<()>,
         /// Feature bits offered besides 0 and 1.
         features: AtomicU64,
         drained: AtomicBool,
@@ -861,6 +864,7 @@ pub(super) mod tests {
                 later: AtomicBool::new(false),
                 early: Mutex::new(Vec::new()),
                 tickets: Mutex::new(Vec::new()),
+                hold: Mutex::new(()),
                 features: AtomicU64::new(0),
                 drained: AtomicBool::new(true),
                 starts: AtomicUsize::new(0),
@@ -921,6 +925,7 @@ pub(super) mod tests {
             if !last || matches!(reply, Reply::Busy) || !self.later.load(SeqCst) {
                 return reply;
             }
+            drop(self.hold.lock());
             let port = self.port.lock().unwrap().clone().unwrap();
             for reply in self.early.lock().unwrap().drain(..) {
                 port.complete(guest.ticket(), Some(reply));
@@ -1693,6 +1698,21 @@ pub(super) mod tests {
             rig.port().complete(rig.ticket(1), Some(b"bc".to_vec()));
             until("the second", || rig.used(1) == 2);
             assert_eq!(rig.element(1, 1), (second.into(), 2));
+        });
+    }
+    /// A request added while the owner serves the last but one of its copy of the ring, which consumes the kick: without
+    /// EVENT_IDX too it is found.
+    #[test]
+    fn a_request_added_while_its_queue_is_served_is_found() {
+        let rig = late_rig();
+        rig.ask(0, 64);
+        rig.ask(1, 64);
+        let hold = rig.model.hold.lock().unwrap();
+        rig.run(|rig| {
+            until("the first", || rig.model.offered().len() == 1);
+            rig.ask(2, 64);
+            drop(hold);
+            rig.ticket(2);
         });
     }
     #[test]

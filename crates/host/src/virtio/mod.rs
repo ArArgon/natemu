@@ -1543,10 +1543,11 @@ impl Virtio {
         // again. A head added after that read is notified (avail_event or no suppression at all).
         Ok(Some(used.avail_index() != next))
     }
-    /// RX found no buffer at available index `at`: ask the driver to notify when it adds one (with
-    /// EVENT_IDX by avail_event; without it the driver always notifies, the network device never
-    /// suppressing), then read the available index again (Dekker with the driver's index store and
-    /// avail_event read). None if a reset or stop came first; else whether a buffer appeared.
+    /// Nothing is known at available index `at`: ask the driver to notify when it adds a buffer (with
+    /// EVENT_IDX by avail_event; without it the driver always notifies, no device here suppressing it),
+    /// then read the available index again (Dekker with the driver's index store and avail_event
+    /// read). Without EVENT_IDX too: the snapshot may be older than a kick already consumed. None if
+    /// a reset or stop came first; else whether a buffer appeared.
     fn ask_for_buffer(
         &self,
         guest: Guest<'_>,
@@ -1554,20 +1555,18 @@ impl Virtio {
         id: Identity,
         at: u16,
     ) -> Result<Option<bool>> {
-        if !self.accepted(EVENT_IDX) {
-            return Ok(Some(false));
-        }
         let (event, mut index) = (at.to_le_bytes(), [0; 2]);
-        let mut transfers = vec![
-            Transfer::Write {
+        let mut transfers = Vec::with_capacity(2);
+        if self.accepted(EVENT_IDX) {
+            transfers.push(Transfer::Write {
                 gpa: q.used + 4 + u64::from(q.size) * 8,
                 bytes: &event,
-            },
-            Transfer::Read {
-                gpa: q.avail + 2,
-                bytes: &mut index,
-            },
-        ];
+            });
+        }
+        transfers.push(Transfer::Read {
+            gpa: q.avail + 2,
+            bytes: &mut index,
+        });
         if !self.copy(guest, id, &mut transfers, None)? {
             return Ok(None);
         }
