@@ -6,6 +6,7 @@ Every page, one line each. Keep each section sorted; add a page as one line.
 - [guide/configuration.md](guide/configuration.md): the VM configuration file.
 - [guide/control-api.md](guide/control-api.md): control API client reference.
 - [guide/floating-point.md](guide/floating-point.md): fast vs accurate floating-point mode, M1/M2 vs M4.
+- [guide/graphics.md](guide/graphics.md): 3D on the Mac's GPU: turning it on, setting up a Linux guest, what works.
 - [guide/performance.md](guide/performance.md): what speed to expect, Meltdown mitigations.
 - [guide/uefi-and-installers.md](guide/uefi-and-installers.md): boot a disk through UEFI, install Debian or Fedora from an ISO.
 - [guide/running.md](guide/running.md): what natemu prints, exit statuses, a stuck guest (Ctrl-T, watchdog), port forwarding to the guest.

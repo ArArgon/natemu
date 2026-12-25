@@ -15,7 +15,7 @@ def boot(ctx, case, overlay: str | None = None, files: list = (), seconds: float
     """The guest's VM after its power-off, with the archive of the input OVERLAY-guest and `files` (guest_userland.cpio's) unpacked over it."""
     guest, initrd = ctx.need('vulkan-guest') / 'guest.cpio.zst', ctx.out / 'initrd'
     launch = case.launch.set('boot.kernel.image', str(ctx.need('debian-kernel'))).set('boot.kernel.initrd', str(initrd))
-    launch.set('debug.display.venus', str(ctx.need('renderer-moltenvk' if 'renderer-moltenvk' in ctx.uses else 'renderer')))
+    launch.set('engine.renderer', str(ctx.need('renderer-moltenvk' if 'renderer-moltenvk' in ctx.uses else 'renderer')))
     guest_userland.append(guest, initrd, (ctx.need(f'{overlay}-guest') / f'{overlay}.cpio.zst').read_bytes() + guest_userland.cpio(files) if overlay else b'')
     try:
         with ctx.natemu(launch) as vm: vm.wait(seconds)

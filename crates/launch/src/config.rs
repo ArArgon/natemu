@@ -89,6 +89,8 @@ pub struct Config {
     pub serial_stdin: bool,
     pub fexc: Option<PathBuf>,
     pub runtime: Option<PathBuf>,
+    /// The 3D renderer's folder, for `display.3d`.
+    pub renderer: Option<PathBuf>,
     pub fp: bool,
     pub compile_cache: Option<PathBuf>, // a folder or the word `off`; None = the user cache folder
     pub compile_cache_mb: Option<u64>,
@@ -218,6 +220,7 @@ impl Config {
             serial_stdin: false,
             fexc: None,
             runtime: None,
+            renderer: None,
             fp: false,
             compile_cache: None,
             compile_cache_mb: None,
@@ -471,6 +474,7 @@ struct FSerial {
 struct FEngine {
     fexc: Option<PathBuf>,
     runtime: Option<PathBuf>,
+    renderer: Option<PathBuf>,
     fp: Option<String>,
     compile_cache: Option<String>,
     compile_cache_mb: Option<u64>,
@@ -548,6 +552,8 @@ struct FDisplay {
     height: Option<u32>,
     max_width: Option<u32>,
     max_height: Option<u32>,
+    #[serde(rename = "3d")]
+    three_d: Option<bool>,
 }
 
 /// A file value's path: relative ones are taken from the file's folder.
@@ -702,6 +708,7 @@ fn apply_file(cfg: &mut Config, f: FileConfig, base: &Path) -> Res<()> {
     if let Some(e) = f.engine {
         cfg.fexc = e.fexc.map(|p| rel(base, &p)).or(cfg.fexc.take());
         cfg.runtime = e.runtime.map(|p| rel(base, &p)).or(cfg.runtime.take());
+        cfg.renderer = e.renderer.map(|p| rel(base, &p)).or(cfg.renderer.take());
         if let Some(v) = e.fp {
             cfg.fp = natemu::execution::parse_fp(&v).map_err(|e| format!("{who}: engine.fp: {e}"))?;
         }
@@ -806,6 +813,7 @@ fn apply_file(cfg: &mut Config, f: FileConfig, base: &Path) -> Res<()> {
         cfg.display.height = d.height.unwrap_or(cfg.display.height);
         cfg.display.max_width = d.max_width.unwrap_or(cfg.display.max_width);
         cfg.display.max_height = d.max_height.unwrap_or(cfg.display.max_height);
+        cfg.display.three_d = d.three_d.unwrap_or(cfg.display.three_d);
     }
     if let Some(v) = f.audio.and_then(|a| a.device) {
         cfg.audio_on = audio_device(&v).map_err(|e| format!("{who}: audio.device: {e}"))?;
@@ -817,7 +825,7 @@ fn apply_file(cfg: &mut Config, f: FileConfig, base: &Path) -> Res<()> {
 
 /// Every setting name `--set` accepts besides the debug keys ([`crate::debug::KEYS`]) and the per-device `disk.ID.*` and
 /// `nic.ID.*` (`set_key` has a handler for each; a test walks this table).
-pub const KEYS: [&str; 42] = [
+pub const KEYS: [&str; 44] = [
     "machine.ram",
     "machine.vcpus",
     "machine.transport",
@@ -839,6 +847,7 @@ pub const KEYS: [&str; 42] = [
     "serial.stdin",
     "engine.fexc",
     "engine.runtime",
+    "engine.renderer",
     "engine.fp",
     "engine.compile_cache",
     "engine.compile_cache_mb",
@@ -859,6 +868,7 @@ pub const KEYS: [&str; 42] = [
     "display.height",
     "display.max_width",
     "display.max_height",
+    "display.3d",
     "audio.device",
 ];
 const DEVICE_KEYS: &str = "disk.ID.{path,readonly,backing,snapshot,bus,media}, nic.ID.{forward,host_loopback}";
@@ -968,6 +978,7 @@ fn set_key(cfg: &mut Config, key: &str, text: &str) -> Res<()> {
         "serial.stdin" => cfg.serial_stdin = boolish(text)?,
         "engine.fexc" => cfg.fexc = Some(path()),
         "engine.runtime" => cfg.runtime = Some(path()),
+        "engine.renderer" => cfg.renderer = Some(path()),
         "engine.fp" => cfg.fp = natemu::execution::parse_fp(text)?,
         "engine.compile_cache" => cfg.compile_cache = Some(path()),
         "engine.compile_cache_mb" => cfg.compile_cache_mb = Some(text.parse().map_err(|_| count())?),
@@ -989,6 +1000,7 @@ fn set_key(cfg: &mut Config, key: &str, text: &str) -> Res<()> {
         "display.height" => cfg.display.height = text.parse().map_err(|_| count())?,
         "display.max_width" => cfg.display.max_width = text.parse().map_err(|_| count())?,
         "display.max_height" => cfg.display.max_height = text.parse().map_err(|_| count())?,
+        "display.3d" => cfg.display.three_d = boolish(text)?,
         "audio.device" => cfg.audio_on = audio_device(text)?,
         _ => return Err("internal error: no handler for this key".into()),
     }
@@ -1007,6 +1019,9 @@ pub fn validate_settings(cfg: &Config) -> Res<()> {
     let who = cfg.who();
     // [display]'s values, whether or not the device is on: the framebuffer's size and the preferred mode.
     cfg.display_spec().check().map_err(|e| format!("{who}: {e}"))?;
+    if cfg.display.three_d && !(cfg.display_on && cfg.display.device == natemu::display::Device::VirtioGpu) {
+        return Err(format!("{who}: display.3d: needs display.device = \"virtio-gpu\""));
+    }
     cfg.debug.validate().map_err(|e| format!("{who}: {e}"))?;
     let p = &cfg.debug.profile;
     if p.name.is_none() && (p.interval_us.is_some() || p.start != natemu::debug::ProfileStart::Run || !p.objects) {
@@ -1241,6 +1256,7 @@ pub fn to_boot(cfg: &Config, runtime: PathBuf, kernel: Vec<u8>, initrd: Option<V
         .collect();
     boot.debug = std::sync::Arc::new(cfg.debug.clone());
     boot.display = cfg.display_on.then(|| cfg.display_spec());
+    boot.renderer = cfg.renderer.clone();
     boot.audio = cfg.audio_on;
     boot.profile = profile(&cfg.debug);
     boot.transports = cfg.transports;

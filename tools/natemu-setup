@@ -204,6 +204,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_update.add_argument("--rev", help="git branch, tag, or commit to check out instead of pulling")
     p_update.add_argument("--debug", action="store_true", help="build debug Rust binaries instead of release")
 
+    sub.add_parser("renderer", parents=[ws_parent], help="build what 3D graphics needs on the Mac into the workspace (docs/guide/graphics.md)")
+
     p_vm = sub.add_parser("vm", parents=[ws_parent], help="create a VM inside the workspace (guided when run without a subcommand)")
     vm_sub = p_vm.add_subparsers(dest="vm_kind")
 
@@ -277,6 +279,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             setup_lib.build_and_install(
                 repo, ws, debug=args.debug, update_manifest=is_real_ws, source_note=note
             )
+            return 0
+
+        if args.command == "renderer":
+            ws, _ = setup_lib.resolve_workspace(repo, ws_arg, allow_repo_fallback=True)
+            setup_lib.build_renderer(repo, ws)
             return 0
 
         if args.command == "update":

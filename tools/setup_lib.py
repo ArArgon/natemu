@@ -35,6 +35,20 @@ ISO_MEDIA_KINDS = ("cdrom", "disk")
 FP_MODES = ("fast", "accurate")
 _FORWARD_RE = re.compile(r"^(?:(tcp|udp):)?([0-9]+):([0-9]+)$")
 
+RENDERER_PINS = "crates/host/src/display/renderer.pins"
+# Run by the test framework's Python: the build, after a check of the tools it needs.
+RENDERER_BUILD = """
+import sys
+from testkit import artifacts, prepare, resources, uses
+kind = sys.argv[1]
+local = artifacts.container_builder() == 'local'
+gone = [f'{n}: {why}; install it with: {uses.install(d)}' for n, d in uses.tools().items()
+        if kind in d.get('used_by', []) and (local or n != 'container') and (why := uses.absent(d))]
+if gone: sys.exit('Missing on this Mac:\\n  ' + '\\n  '.join(gone))
+try: print(artifacts.renderer() if kind == 'renderer' else artifacts.renderer_moltenvk())
+except (prepare.BuildFailure, resources.Unpreparable) as e: sys.exit(str(e))
+"""
+
 
 class SetupError(RuntimeError):
     pass
@@ -519,6 +533,42 @@ def build_and_install(
         write_workspace_manifest(workspace, profile=profile, commit=commit)
 
     print(f"Ready: {bin_dir / 'natemu'} (runtime + fexc in {lib_dir})")
+    if (lib_dir / "renderer").is_dir() and not renderer_is_current(repo, workspace):
+        print("==> The 3D renderer in the workspace is for another version of natemu")
+        build_renderer(repo, workspace)
+
+
+def renderer_is_current(repo: Path, workspace: Path) -> bool:
+    """Whether the workspace's 3D renderer was built from the commits this checkout's natemu needs."""
+    built = workspace / "lib" / "renderer" / "pins"
+    return built.is_file() and built.read_bytes() == (repo / RENDERER_PINS).read_bytes()
+
+
+def build_renderer(repo: Path, workspace: Path) -> None:
+    """The 3D renderer (`display.3d`), built by the test framework's recipe and copied to lib/renderer, where natemu looks: with
+    KosmicKrisp from macOS 26 on, before it with MoltenVK's release, which needs no Linux container."""
+    macos = subprocess.run(["sysctl", "-n", "kern.osproductversion"], capture_output=True, text=True, check=True).stdout.strip()
+    new = int(macos.split(".")[0]) >= 26
+    driver = "KosmicKrisp" if new else "MoltenVK"
+    print(f"==> Building the 3D renderer with {driver} for macOS {macos} (several minutes, nearly silent)", flush=True)
+    kind = "renderer" if new else "renderer-moltenvk"
+    r = subprocess.run([str(repo / "tools" / "natemu-test"), "--python", "-c", RENDERER_BUILD, kind], cwd=str(repo), stdout=subprocess.PIPE, text=True)
+    if r.returncode:
+        raise SetupError("The 3D renderer was not built; the reason is above.")
+    lib_dir = workspace / "lib"
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    staged, old = lib_dir / f".renderer.{os.getpid()}", lib_dir / f".renderer-old.{os.getpid()}"
+    try:
+        shutil.copytree(r.stdout.splitlines()[-1], staged)
+        for p in (staged, *staged.rglob("*")):
+            p.chmod(p.stat().st_mode | 0o200)     # the framework's cache is read-only
+        if (lib_dir / "renderer").exists():
+            (lib_dir / "renderer").rename(old)
+        staged.rename(lib_dir / "renderer")
+    finally:
+        shutil.rmtree(staged, ignore_errors=True)
+        shutil.rmtree(old, ignore_errors=True)
+    print(f"Ready: {lib_dir / 'renderer'}. Turn 3D on with device = \"virtio-gpu\" and 3d = true under [display] (docs/guide/graphics.md).")
 
 
 def update_and_reexec(

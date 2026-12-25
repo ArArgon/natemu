@@ -628,6 +628,8 @@ pub struct Boot {
     /// functions, the debug console and the exit counters among them. The `natemu` CLI and the test driver fill them
     /// from the launch file and `--set` (`natemu-launch`).
     pub debug: Arc<crate::debug::Settings>,
+    /// The 3D renderer's folder (`engine.renderer`), used with `display.3d` alone.
+    pub renderer: Option<PathBuf>,
     /// Debug: admission's code-shape check on every object (`Compiler::shape`; the test driver's `boot-linux --code-shape`).
     pub code_shape: bool,
     /// PCID plan P1 (owner, November 5): turn on the resident's page-walk speculation barriers. Off in a `Boot` made by
@@ -746,6 +748,7 @@ impl Boot {
             stop_at: None,
             compile_cache: compile_cache::Config::OFF,
             debug: Arc::default(),
+            renderer: None,
             code_shape: false,
             speculation_barriers: false,
             accurate_fp: false,
@@ -821,6 +824,14 @@ impl Boot {
         Ok((plan.layout, plan.tables))
     }
 
+    /// The display's memory window: `debug.display.memory_window_mib`, or 3D's.
+    fn memory_window_mib(&self) -> u64 {
+        match (self.debug.display.memory_window_mib, &self.display) {
+            (0, Some(d)) if d.three_d => crate::display::renderer::WINDOW_MIB,
+            (mib, _) => mib,
+        }
+    }
+
     /// The checks of options every boot kind makes before allocating anything: the network options, the display's
     /// mode, and the speculation barriers' host feature.
     fn check_options(&self) -> Result<()> {
@@ -829,9 +840,6 @@ impl Boot {
         }
         self.net_options.validate()?;
         crate::display::check_window(self.debug.display.memory_window_mib, self.display.as_ref())?;
-        if self.debug.display.venus.is_some() && self.debug.display.memory_window_mib == 0 {
-            return Err("debug.display.venus: needs debug.display.memory_window_mib".into());
-        }
         if let Some(spec) = &self.display {
             spec.check()?;
             // Mapped device memory is at most `MAX_MAPPED_BYTES` together (VM creation refuses more): 256 MiB of video
@@ -1054,6 +1062,7 @@ impl Boot {
         let acpi_board = self.board();
         // L3: COM1 and the unassigned rule.
         let uart = Arc::new(Mutex::new(uart::Uart::new()));
+        let window_mib = self.memory_window_mib();
         uart.lock().unwrap().sink = self.serial;
         let mut devices = devices::Devices::new(self.ram);
         // L4a: the I/O APIC, the 8259 pair and their wires.
@@ -1155,18 +1164,19 @@ impl Boot {
                         crate::display::Display::new(vram, (spec.width, spec.height), bus_use != BusUse::Firmware)
                     }
                     crate::display::Device::VirtioGpu => {
+                        use crate::display::{renderer, venus::Venus};
                         let debug = &self.debug.display;
-                        let window = Some(debug.memory_window_mib << 20)
+                        let window = Some(window_mib << 20)
                             .filter(|&len| len != 0)
                             .map(|len| Arc::new(crate::pci::live::Window::new(backing.live_table(), len)));
-                        let venus = match (&debug.venus, &window) {
-                            (Some(folder), Some(w)) => {
-                                Some(crate::display::venus::Venus::new(
-                                    folder,
-                                    debug.venus_driver.as_deref().unwrap_or("moltenvk"),
-                                    w.len(),
-                                    debug.venus_log,
-                                )?)
+                        let venus = match &window {
+                            Some(w) if spec.three_d => {
+                                let macos = renderer::macos()?;
+                                let found = renderer::find(self.renderer.as_deref(), debug.venus_driver.as_deref(), &macos)?;
+                                let says = renderer::describe(&found.driver, &macos);
+                                let venus = Venus::new(found, w.len(), debug.venus_log)?;
+                                eprintln!("{says}");
+                                Some(venus)
                             }
                             _ => None,
                         };
@@ -2759,6 +2769,21 @@ mod tests {
         for (mib, display) in [(3, Some(&gpu)), (16384, Some(&gpu)), (u64::MAX, Some(&gpu)), (256, None), (256, Some(&Spec::default()))] {
             assert!(check_window(mib, display).is_err_and(|e| e.starts_with("debug.display.memory_window_mib")), "{mib}");
         }
+    }
+
+    /// `display.3d` gives the display its window, and a launch whose renderer cannot be used is refused, not run without 3D.
+    #[test]
+    fn a_launch_with_3d_needs_its_renderer() {
+        use crate::display::{Device, Spec, renderer::WINDOW_MIB};
+        let resident = std::env::temp_dir().join(format!("natemu-linux-3d-{}.elf", std::process::id()));
+        std::fs::write(&resident, crate::memory::tests::resident_elf(&[(crate::PRIVATE, 4)])).unwrap();
+        let mut boot = Boot::new(&resident, "fexc", boot::tests::image(0x1000));
+        (boot.ram, boot.code_bytes) = (64 << 20, exec::cache::MAX_BLOCK_BYTES);
+        boot.display = Some(Spec { device: Device::VirtioGpu, three_d: true, ..Default::default() });
+        assert_eq!(boot.memory_window_mib(), WINDOW_MIB);
+        let refused = boot.prepare().err().expect("no renderer");
+        std::fs::remove_file(&resident).unwrap();
+        assert!(refused.starts_with("display.3d: there is no 3D renderer"), "{refused}");
     }
 
     /// R2's blocker: the chipset must post into the guest memory of the `Prepared` it ends up in, after `prepare`

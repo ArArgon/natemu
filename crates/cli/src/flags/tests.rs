@@ -1472,6 +1472,12 @@ fn display_keys() {
     assert_eq!(boot(&c.unwrap()).display, Some(Spec { vram_mib: 32, max_width: 1920, max_height: 1080, ..gpu }));
     let c = load_old(&["--set", "display.device=virtio-gpu", "--set", "display.max_width=2560", "--set", "display.max_height=1600"]).unwrap();
     assert_eq!(boot(&c).display, Some(Spec { max_width: 2560, max_height: 1600, ..gpu }));
+    // 3D: off unless asked for, with the renderer's folder relative to the file; both keys from the command line too.
+    let (d, c) = load_file(&format!("{}[display]\ndevice = \"virtio-gpu\"\n3d = true\n", MIN.replace("[engine]\n", "[engine]\nrenderer = \"r\"\n")), &[]);
+    let b = boot(&c.unwrap());
+    assert_eq!((b.display, b.renderer), (Some(Spec { three_d: true, ..gpu }), Some(d.join("r"))));
+    let c = load_old(&["--set", "display.device=virtio-gpu", "--set", "display.3d=true", "--set", "engine.renderer=/r"]).unwrap();
+    assert_eq!((boot(&c).display, boot(&c).renderer), (Some(Spec { three_d: true, ..gpu }), Some("/r".into())));
     let c = load_old(&["--set", "display.device=bochs", "--set", "display.vram_mib=128", "--set", "display.width=3840",
                        "--set", "display.height=2160"]).unwrap();
     assert_eq!(boot(&c).display, Some(Spec { vram_mib: 128, width: 3840, height: 2160, ..Spec::default() }));
@@ -1482,6 +1488,8 @@ fn display_keys() {
     // refusals, each naming the key
     for (toml, want) in [
         ("device = \"vga\"\n", "vm.toml: display.device: unknown display device \"vga\": bochs, virtio-gpu or none"),
+        ("3d = true\n", "vm.toml: display.3d: needs display.device = \"virtio-gpu\""),
+        ("device = \"bochs\"\n3d = true\n", "vm.toml: display.3d: needs display.device = \"virtio-gpu\""),
         ("device = \"virtio-gpu\"\nmax_width = 800\n", "vm.toml: display.max_width, display.max_height: 800 x 2160"),
         ("device = \"virtio-gpu\"\nmax_width = 4096\n", "vm.toml: display.max_width, display.max_height: 4096 x 2160"),
         ("device = \"bochs\"\nvram_mib = 3\n", "vm.toml: display.vram_mib: 3: a power of two from 4 to 256 (MiB)"),

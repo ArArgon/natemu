@@ -167,11 +167,15 @@ BAR2 its registers, as above, plus the legacy IBM VGA register file (`display/vg
 BAR2 `0x400..0x420` (so VGA-probing drivers like Windows 7's `vga.sys` pass detection and draw through the BAR0
 fallback), so firmware and boot screens use the Bochs path (OVMF's `QemuVideoDxe` drives 1050 through
 BAR2; `Virtio10Dxe` skips it); BAR4 (32 KiB) holds the virtio structures and MSI-X; it has an INTx line.
-With `debug.display.memory_window_mib` (a power of two up to 8192; 0, the default: none) BAR4-5 is instead a live window, named
+With `display.3d` (4096 MiB) or `debug.display.memory_window_mib` (a power of two up to 8192) BAR4-5 is instead a live window, named
 to the driver as shared memory region 1 (host-visible memory), and the virtio structures sit in BAR3; the window is empty unless 3D
 uses it.
 
-**3D, a prototype** (`display/venus.rs`; `debug.display.venus` names the renderer's folder, needs the window; `venus_driver`, `venus_log`).
+**3D** (`display/venus.rs`; `[display] 3d`, off by default; debug keys `debug.display.venus_driver`, `venus_log`). `display/renderer.rs`
+checks the renderer's folder (`engine.renderer`) at launch and picks its driver: KosmicKrisp on macOS 26 and later, MoltenVK before.
+Anything missing refuses the launch, never a run without 3D. `renderer.pins` holds the sources' commits; natemu has it inside,
+`tools/renderer/build.sh` builds from it and copies it into the folder, and a different copy is refused. A guest that does not use 3D
+keeps its 2D display.
 Vulkan in a Linux guest through Mesa's Venus: the device also offers VIRGL, RESOURCE_BLOB and CONTEXT_INIT and one capability set, Venus. The
 owner thread parses and bounds a 3D command and queues it; one 3D thread alone calls virglrenderer (loaded at run time), maps a
 blob's shared memory into the window and answers late; a fence on a ring is answered when the library reports it. The renderer is a separate process,
@@ -190,6 +194,7 @@ image may be a blob too (its first 64 x 64 pixels, B8G8R8A8). Open: a guest prog
 memory; a context whose process never answers holds up the others for those 60 s. The framework builds the renderer, its drivers and the
 guests (`tests/graphics`, [3D](../dev/testing.md#3d)). A guest needs Mesa 26.3.3 or later: Debian 13's 25.0.7 leaves KDE's screen off, and
 26.1.6 crashes programs at their exit.
+[The guide](../guide/graphics.md) says how to set one up and what works.
 
 Without 3D the model is 2D only, one scanout: control queue 256, cursor queue 16; VERSION_1 and EDID; `GET_DISPLAY_INFO`, `GET_EDID`,
 `RESOURCE_CREATE_2D` (B8G8R8X8, B8G8R8A8, X8R8G8B8, A8R8G8B8), `UNREF`, `ATTACH_BACKING`, `DETACH_BACKING`,

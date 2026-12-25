@@ -479,6 +479,12 @@ fn built_fexc() -> Option<PathBuf> {
     built_fexc_from(&std::env::current_exe().ok()?)
 }
 
+/// The 3D renderer's folder beside this binary (`../lib/renderer`, then sibling `renderer`).
+fn built_renderer_from(exe: &Path) -> Option<PathBuf> {
+    let dirs: Vec<PathBuf> = sibling_candidates(exe).iter().filter_map(|c| c.parent().map(Path::to_path_buf)).collect();
+    dirs.iter().flat_map(|d| [d.parent().map(|p| p.join("lib/renderer")), Some(d.join("renderer"))]).flatten().find(|r| r.is_dir())
+}
+
 /// The resident beside this binary (`../lib/natemu-runtime`, sibling `natemu-runtime`, or
 /// `<target>/aarch64-unknown-none/<profile>/natemu-runtime`).
 fn built_runtime_from(exe: &Path) -> Option<PathBuf> {
@@ -556,7 +562,10 @@ fn starts_again(stop: &Stop, restarts: bool, asked: bool) -> Result<bool, Stop> 
 /// Runs the machine to its end: one run, or, where a guest reset starts it again (`machine.on_reset`,
 /// [`config::Config::restarts`]), one run after another until a run ends another way.
 fn boot(cli: Cli) -> natemu::Result<Stop> {
-    let cfg = flags::load_with_default_fexc(&cli, built_fexc())?;
+    let mut cfg = flags::load_with_default_fexc(&cli, built_fexc())?;
+    if cfg.renderer.is_none() {
+        cfg.renderer = std::env::current_exe().ok().and_then(|exe| built_renderer_from(&exe));
+    }
     cfg.net_options().validate()?;
     // Performance phase (perf plan §2): the library's timing log (`natemu::perf`), off unless set.
     if let Some(path) = &cfg.debug.run.perf_log {
@@ -1328,6 +1337,9 @@ mod tests {
         std::fs::write(&ws_fexc, b"").unwrap();
         std::fs::write(ws.join("bin").join("natemu-runtime"), b"").unwrap();
         std::fs::write(ws.join("bin").join("fexc"), b"").unwrap();
+        assert_eq!(super::built_renderer_from(&ws_exe), None);
+        std::fs::create_dir(ws.join("lib/renderer")).unwrap();
+        assert_eq!(super::built_renderer_from(&ws_exe), Some(ws.join("lib/renderer")));
         assert_eq!(super::built_runtime_from(&ws_exe), Some(ws_rt.clone()));
         assert_eq!(super::built_fexc_from(&ws_exe), Some(ws_fexc.clone()));
 

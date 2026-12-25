@@ -392,7 +392,7 @@ def pinned_source(name: str) -> tuple[str, str]:
 
 def _renderer(kind: str, opencl: pathlib.Path | None = None, moltenvk: pathlib.Path | None = None) -> pathlib.Path:
     if p := _pinned(kind): return pathlib.Path(p)
-    k = source_key(['tools/renderer/build.sh', 'tools/renderer/requirements.lock'], kind, pinned_source('virglrenderer')[1], (opencl or moltenvk.parent).name)
+    k = source_key(['tools/renderer/build.sh', 'tools/renderer/requirements.lock', 'crates/host/src/display/renderer.pins'], kind, (opencl or moltenvk.parent).name)
 
     def build(out: pathlib.Path):
         scratch = paths.cache_root() / 'build-tmp' / f'{kind}-{k[:16]}-{os.getpid()}'
@@ -410,7 +410,7 @@ def _renderer(kind: str, opencl: pathlib.Path | None = None, moltenvk: pathlib.P
 
 
 def renderer() -> pathlib.Path:
-    """The 3D renderer's folder (`debug.display.venus`) with the KosmicKrisp driver, built by tools/renderer/build.sh from the
+    """The 3D renderer's folder (`engine.renderer`) with the KosmicKrisp driver, built by tools/renderer/build.sh from the
     pinned forks and Mesa's shader library from the amd64 builder (testkit.inputs.mesa_opencl, whose key has Mesa's commit)."""
     from testkit import inputs
     return _renderer('renderer', opencl=inputs.mesa_opencl())

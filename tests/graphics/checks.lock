@@ -31,6 +31,10 @@
   kde-webgl
   kde-picture
 
+[desktop-stock/stock] macos26=True
+  kde-renderer
+  kde-picture
+
 [desktop/weston] macos26=True
   weston-renderer
   weston-client

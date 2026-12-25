@@ -15,9 +15,11 @@ natemu is experimental. What works today:
 - **Programs:** 64-bit Linux programs, and 32-bit ones inside a 64-bit system.
 - **Devices:** disks (raw or qcow2 image files), CD-ROMs, IPv4 networking with port forwarding, a serial console,
   a random-number device, a resizable display, keyboard and mouse input, and stereo audio playback.
+- **3D graphics:** Linux programs can draw on the Mac's GPU. This is new and off by default
+  ([3D graphics](docs/guide/graphics.md)).
 
-Not yet supported: Windows, 32-bit operating systems, Secure Boot, IPv6, USB, shared folders, 3D graphics
-acceleration and AVX-512 instructions. Some old 32-bit programs that use extra-precise floating-point maths get
+Not yet supported: Windows, 32-bit operating systems, Secure Boot, IPv6, USB, shared folders and
+AVX-512 instructions. Some old 32-bit programs that use extra-precise floating-point maths get
 slightly less precise results than on a PC ([floating point](docs/guide/floating-point.md)).
 
 ## Requirements
@@ -132,6 +134,7 @@ Use `--no-viewer` to keep it headless and `natemu-run --list` to list your VMs.
   `brew install qemu` provides one that works, and the page says how to use it.
 - [The viewer](docs/guide/viewer.md): `natemu-viewer` (built with natemu above) shows the guest's screen in a window
   on the Mac.
+- [3D graphics](docs/guide/graphics.md): let programs in a Linux guest draw on the Mac's GPU, and which ones can.
 - [The control API](docs/guide/control-api.md): let other programs on the Mac take screenshots of the guest, type into
   it or stop it.
 - [Performance](docs/guide/performance.md): what speed to expect, and one guest setting that matters for speed on

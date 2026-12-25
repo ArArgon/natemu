@@ -552,6 +552,40 @@ class SetupLibTests(unittest.TestCase):
             self.assertEqual((ws / "lib" / "libfexc.dylib").read_bytes(), b"libfexc")
             self.assertEqual((ws / "lib" / "natemu-runtime").read_bytes(), b"runtime")
 
+    def test_renderer_goes_by_macos_replaces_the_old_one_and_follows_the_pins(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, ws, made = Path(tmp) / "repo", Path(tmp) / "ws", Path(tmp) / "cache"
+            (repo / setup_lib.RENDERER_PINS).parent.mkdir(parents=True)
+            (repo / setup_lib.RENDERER_PINS).write_text("mesa 1\n")
+            (made / "lib").mkdir(parents=True)
+            (made / "pins").write_text("mesa 1\n")
+            (made / "pins").chmod(0o444)
+            (made / "lib").chmod(0o555)
+            asked = []
+
+            def run(cmd, **_):
+                if cmd[0] == "sysctl":
+                    return subprocess.CompletedProcess(cmd, 0, macos + "\n")
+                asked.append(cmd[-1])
+                return subprocess.CompletedProcess(cmd, status, f"{made}\n")
+
+            status = 0
+            with patch.object(setup_lib.subprocess, "run", run):
+                for macos in ("15.7.2", "26.0"):
+                    setup_lib.build_renderer(repo, ws)
+                    self.assertFalse((ws / "lib/renderer/stale").exists())
+                    (ws / "lib/renderer/stale").write_text("")
+                self.assertEqual(asked, ["renderer-moltenvk", "renderer"])
+                self.assertTrue(setup_lib.renderer_is_current(repo, ws))
+                (repo / setup_lib.RENDERER_PINS).write_text("mesa 2\n")
+                self.assertFalse(setup_lib.renderer_is_current(repo, ws))
+                status = 1
+                with self.assertRaisesRegex(setup_lib.SetupError, "not built"):
+                    setup_lib.build_renderer(repo, ws)
+            self.assertTrue((ws / "lib/renderer/stale").is_file(), "a failed build leaves the old one")
+            self.assertEqual([p.name for p in (ws / "lib").iterdir()], ["renderer"])
+            (made / "lib").chmod(0o755)
+
 
 if __name__ == "__main__":
     unittest.main()

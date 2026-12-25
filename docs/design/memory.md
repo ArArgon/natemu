@@ -226,8 +226,8 @@ reads and writes directly; the primitive the Bochs display stands on.
 Mapped device memory is fixed at launch. A **live window** (`crates/host/src/pci/live.rs`) is a 64-bit memory BAR, a power of two up
 to 8 GiB and mostly holes, into which a device thread maps pieces of Mac memory while vCPUs run, and from which it takes them away
 again: what 3D needs for GPU memory. A VM has at most one (the bus refuses a second). Users: the test function
-(`debug.io.live_testdev`), and the virtio-gpu display's window (`debug.display.memory_window_mib`), which
-3D fills ([devices.md](devices.md), `debug.display.venus`) and which is empty without it.
+(`debug.io.live_testdev`), and the virtio-gpu display's window (4 GiB with `display.3d`, or
+`debug.display.memory_window_mib`), which 3D fills ([devices.md](devices.md)) and which is empty without it.
 
 - **Memory.** A shared-memory descriptor, our own or another process's (`LiveMemory::from_fd`). An object shorter than the mapping is
   refused, since an access past its end would end the VM; so is a file, which its owner could cut short later.

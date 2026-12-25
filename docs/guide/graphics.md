@@ -1,0 +1,116 @@
+# 3D graphics
+
+With 3D on, programs in a Linux guest draw on the Mac's GPU: Vulkan programs, OpenGL programs, the desktop itself and
+web pages in Chromium. Without it the guest's processors draw everything. 3D is new and off by default.
+
+## Turning it on
+
+Build the part that runs on the Mac, once:
+
+```sh
+tools/natemu-setup renderer
+```
+
+It puts a folder of about 14 MB into the workspace's `lib/renderer`, where natemu finds it. The first build takes some
+minutes and downloads the sources; `tools/natemu-setup update` builds it again when a newer natemu needs another one.
+What it needs depends on the Mac:
+
+- **macOS 26 or later:** what building natemu needs, Python 3.11 or later, and Linux for one step, either in Apple's
+  `container` (`brew install container`, then `container system start`) or with Docker on an x86-64 Linux machine that
+  you name in `.natemu/config.toml`:
+
+  ```toml
+  [build]
+  builder = "ssh:user@host"
+  ```
+
+- **macOS 15:** what building natemu needs and Python 3.11 or later.
+
+Then turn it on in the VM's file:
+
+```toml
+[display]
+device = "virtio-gpu"
+3d = true
+```
+
+natemu says at start what it uses:
+
+```text
+natemu: 3D: virglrenderer 9160dd7c with KosmicKrisp (Mesa 60d74991) on macOS 26.1
+```
+
+If something is missing or was built for another version of natemu, natemu does not start and says what to do. You can
+leave 3D on for a guest that is not set up for it: Debian 13 as installed shows its desktop, drawn by the guest's
+processors.
+
+## macOS 15
+
+On macOS 15, 3D is limited. It uses MoltenVK, a community-maintained driver that lacks some features. The desktop,
+Chromium and WebGL 1 work; some OpenGL programs and WebGL 2 do not. For the full experience use macOS 26 or newer, where
+natemu can use KosmicKrisp.
+
+With the MoltenVK version natemu uses, OpenGL stops at 3.2, and geometry shaders (`glxgears` has one) and custom border
+colours are missing.
+
+## Setting up a Debian guest
+
+The guest needs Mesa, the graphics drivers of Linux, with its Venus driver (Vulkan) and its Zink driver (OpenGL on top of
+Vulkan).
+
+**1. A new enough Mesa.** Use 26.3.3 or later. Debian 13 comes with 25.0.7, with which KDE's screen stays black once Zink
+is on. Its backports have 26.1.6 (December 2026), with which programs can crash when they end and an OpenGL game sometimes hangs at
+its start. Debian unstable has 26.3.3. In Debian 13, as root, this takes Mesa and the few libraries it needs (the C library is one
+of them) from unstable and leaves every other package alone:
+
+```sh
+echo 'deb http://deb.debian.org/debian unstable main' > /etc/apt/sources.list.d/unstable.list
+printf 'Package: *\nPin: release a=unstable\nPin-Priority: 100\n' > /etc/apt/preferences.d/unstable
+apt update
+apt install -t unstable mesa-vulkan-drivers libgl1-mesa-dri libegl-mesa0 libglx-mesa0 libgbm1
+```
+
+Take a copy of the disk first: going back to Debian 13's own C library is hard.
+
+**2. OpenGL through Zink.** Add this line to `/etc/environment` and restart the guest:
+
+```text
+MESA_LOADER_DRIVER_OVERRIDE=zink
+```
+
+Without it Mesa looks for a driver natemu does not have and then draws OpenGL, the desktop included, on the guest's
+processors. Vulkan programs do not need the line.
+
+**3. Check it.** `eglinfo -B` (package `mesa-utils`) must name `zink Vulkan 1.4 (Virtio-GPU Venus (Apple ...))`; `llvmpipe`
+means the processors draw. For Vulkan, `vulkaninfo --summary` (package `vulkan-tools`) lists `Virtio-GPU Venus`.
+
+**32-bit programs** need the 32-bit drivers too: `dpkg --add-architecture i386`, `apt update`, then
+install `mesa-vulkan-drivers:i386` and, for OpenGL, `libgl1-mesa-dri:i386` the same way. Their version must be the 64-bit ones'.
+
+**A faster KDE.** KWin, KDE's window manager, works more than it needs to on this display. With this file, moving and resizing
+windows is smoother and a game in a window gets more frames; video plays as before with less work. Create
+`/etc/systemd/user/plasma-kwin_wayland.service.d/natemu.conf` and restart the guest:
+
+```ini
+[Service]
+Environment=KWIN_DRM_DISABLE_TRIPLE_BUFFERING=1 MESA_GL_VERSION_OVERRIDE=3.2 MESA_EXTENSION_OVERRIDE=-GL_ARB_timer_query
+```
+
+## What works
+
+| Works | Does not |
+|---|---|
+| Vulkan programs, 64-bit and 32-bit | Chromium's WebGPU on the GPU |
+| OpenGL programs, through Zink | Chromium's own Vulkan mode on Wayland |
+| KDE Plasma and Weston | Decoding video on the Mac: the guest's processors do it, fast enough for 1080p |
+| WebGL and WebGL 2 in Chromium | Direct3D in Windows guests |
+| Direct3D 9 and 11 through DXVK, tried with small tests only | |
+
+On a Mac before macOS 26 the limits above come on top.
+
+## Memory
+
+GPU memory that guest programs use is the Mac's memory, on top of the guest's RAM. 3D by itself reserves 4 GiB of address
+space, which costs nothing until it is used. A KDE desktop takes roughly 1 GB this way,
+and each program that draws adds to it: a small game about 400 MB. A guest can hold 4096 pieces of GPU memory
+at a time; a program that asks for more is told that memory ran out.

@@ -93,7 +93,7 @@ fn word<T: FromStr<Err = String>>(text: &str) -> Res<T> {
 
 macro_rules! keys {
     ($( $group:ident . $name:ident : $kind:expr, $default:literal, $help:literal, |$s:ident, $t:ident| $body:expr; )*) => {
-        /// Every debug key (60), by group, in [`Settings`]' order.
+        /// Every debug key, by group, in [`Settings`]' order.
         pub const KEYS: &[Key] = &[$(Key {
             group: stringify!($group),
             name: stringify!($name),
@@ -241,11 +241,9 @@ keys! {
     io.audio_wav: Kind::Path, "", "the HDA controller's output as a 48 kHz 16-bit stereo WAV (192 KB/s from the first stream start)",
         |s, t| s.io.audio_wav = path(t);
 
-    display.memory_window_mib: Kind::Unsigned, "0", "the virtio-gpu display's memory window for 3D, a power of two up to 8192 (0: none)",
+    display.memory_window_mib: Kind::Unsigned, "0", "the virtio-gpu display's memory window, a power of two up to 8192 (0: none, and with display.3d 4096)",
         |s, t| s.display.memory_window_mib = unsigned(t)?;
-    display.venus: Kind::Path, "", "3D on the virtio-gpu display (Vulkan through Mesa's Venus): the folder with virglrenderer and the Mac's Vulkan driver; needs display.memory_window_mib",
-        |s, t| s.display.venus = path(t);
-    display.venus_driver: Kind::Text, "", "the Mac's Vulkan driver in that folder: moltenvk (unset) or kosmickrisp",
+    display.venus_driver: Kind::Text, "", "the Mac's Vulkan driver for display.3d, a folder of engine.renderer's drivers (unset: kosmickrisp on macOS 26 and later, else moltenvk)",
         |s, t| s.display.venus_driver = text(t);
     display.venus_log: Kind::Bool, "false", "a line on standard error for each 3D command",
         |s, t| s.display.venus_log = boolean(t)?;
@@ -343,7 +341,7 @@ pub(crate) mod tests {
         let mut sorted = declared.clone();
         sorted.sort();
         assert_eq!(found, sorted);
-        assert_eq!(KEYS.len(), 62);
+        assert_eq!(KEYS.len(), 61);
         // Groups appear in one run each (the listing's grouping).
         let mut groups: Vec<&str> = KEYS.iter().map(|k| k.group).collect();
         groups.dedup();

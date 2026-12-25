@@ -1,5 +1,5 @@
-//! 3D for the virtio-gpu display (`debug.display.venus`, a prototype): Vulkan programs in the guest draw on the Mac's GPU
-//! through Mesa's Venus driver, virglrenderer's render server and a Vulkan driver for the Mac. The key names the folder that
+//! 3D for the virtio-gpu display (`display.3d`): Vulkan programs in the guest draw on the Mac's GPU
+//! through Mesa's Venus driver, virglrenderer's render server and a Vulkan driver for the Mac. `engine.renderer` names the folder that
 //! holds them: `lib/libvirglrenderer.dylib` (loaded here, never linked), `libexec/virgl_render_server` and the driver.
 //!
 //! **Threads.** The virtio owner thread parses and checks a 3D command ([`parse`]) and queues it ([`Venus::submit`]); the
@@ -293,7 +293,7 @@ macro_rules! library {
                         let e = libc::dlerror();
                         if e.is_null() { "no reason given".into() } else { CStr::from_ptr(e).to_string_lossy().into_owned() }
                     };
-                    format!("debug.display.venus: {what} {}: {text}", path.display())
+                    format!("engine.renderer: {what} {}: {text}: build it again with tools/natemu-setup renderer", path.display())
                 };
                 let name = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
                 // SAFETY: loads the library the user named; each symbol has the type its header gives it.
@@ -398,15 +398,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Venus {
-    /// Loads the library in `folder`, for a window of `window` bytes.
-    pub fn new(folder: &Path, driver: &str, window: u64, log: bool) -> crate::Result<Arc<Venus>> {
-        let folder = folder.canonicalize().map_err(|e| format!("debug.display.venus: {}: {e}", folder.display()))?;
-        if driver.contains('/') || !folder.join("drivers").join(driver).join("libvulkan.dylib").exists() {
-            return Err(format!("debug.display.venus_driver: no {driver:?} in {}", folder.join("drivers").display()));
-        }
+    /// Loads the library of the renderer that [`super::renderer::find`] found, for a window of `window` bytes.
+    pub fn new(super::renderer::Renderer { folder, driver }: super::renderer::Renderer, window: u64, log: bool) -> crate::Result<Arc<Venus>> {
         let library = Library::load(&folder.join("lib/libvirglrenderer.dylib"))?;
         raise_descriptors()?;
-        Ok(Arc::new(Self::with(library, folder, driver, window, log)))
+        Ok(Arc::new(Self::with(library, folder, &driver, window, log)))
     }
     fn with(library: Library, folder: PathBuf, driver: &str, window: u64, log: bool) -> Venus {
         Venus {
@@ -660,7 +656,7 @@ fn raise_descriptors() -> crate::Result<()> {
         }
         limit.rlim_cur = DESCRIPTORS;
         if limit.rlim_max < DESCRIPTORS || libc::setrlimit(libc::RLIMIT_NOFILE, &limit) != 0 {
-            return Err(format!("debug.display.venus: needs {DESCRIPTORS} file descriptors (ulimit -n)"));
+            return Err(format!("display.3d: needs {DESCRIPTORS} file descriptors (ulimit -n)"));
         }
     }
     Ok(())
@@ -678,7 +674,7 @@ impl Renderer<'_> {
             (venus.library.set_log)(library_log, log, std::ptr::null());
             (venus.library.init)(cookie, INIT_FLAGS, &CALLBACKS)
         };
-        if started == 0 { Ok(renderer) } else { Err(format!("debug.display.venus: virgl_renderer_init: {started}")) }
+        if started == 0 { Ok(renderer) } else { Err(format!("display.3d: virgl_renderer_init: {started}")) }
     }
 }
 impl Drop for Renderer<'_> {
@@ -2055,7 +2051,7 @@ mod tests {
     #[ignore = "needs the renderer: the suite rust-renderer of tests/unit names its folder in NATEMU_TEST_RENDERER"]
     fn the_real_library_answers() {
         let folder = PathBuf::from(std::env::var_os("NATEMU_TEST_RENDERER").expect("run by the suite rust-renderer"));
-        let venus = Venus::new(&folder, "moltenvk", WINDOW, true).unwrap();
+        let venus = Venus::new(super::super::renderer::Renderer { folder: folder.clone(), driver: "moltenvk".into() }, WINDOW, true).unwrap();
         let v = venus.clone();
         let thread = std::thread::spawn(move || v.serve(&Kept::default(), &AtomicBool::new(false)));
         let send = |b: Vec<u8>| -> Receiver<Vec<u8>> {

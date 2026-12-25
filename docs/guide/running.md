@@ -15,6 +15,8 @@ this Mac:
   `none` (see [Performance](performance.md)).
 - `natemu: code cache:` whether translated code is kept between runs, and where.
 - `natemu: translation:` the translator mode (`fexc`, `tier0 (no promotion)`, or `tier0 (promotion ..., threshold ..., budget ...)`).
+- `natemu: 3D:` with [3D graphics](graphics.md) on: the renderer, its driver and the macOS version; a second line on a Mac before
+  macOS 26, where 3D is limited.
 
 After that, the guest's serial console appears on standard output. Anything natemu has to say later, such as a network
 problem (`natemu: network: ...`), a report of where a processor stopped, or end-of-run `natemu-fp-traps` /
