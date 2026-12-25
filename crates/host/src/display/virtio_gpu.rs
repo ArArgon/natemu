@@ -937,6 +937,9 @@ mod tests {
         fn current(&self) -> bool {
             self.current
         }
+        fn ticket(&self) -> crate::virtio::Ticket {
+            crate::virtio::Ticket::test(0)
+        }
     }
 
     struct Rig {
@@ -976,7 +979,7 @@ mod tests {
         fn raw(&mut self, q: u16, b: &[u8]) -> Vec<u8> {
             match self.gpu.request_with(q, b, true, 4096, &mut self.ram) {
                 Reply::Done(r) => r.unwrap_or_default(),
-                Reply::Busy => panic!("busy"),
+                Reply::Busy | Reply::Later => panic!("no answer"),
             }
         }
         fn ok(&mut self, kind: u32, body: &[u32]) {

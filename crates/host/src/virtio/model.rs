@@ -6,7 +6,7 @@
 //! Locking: [`Model::started`], [`Model::reset`] and the [`ModelPort::on_ready`] callback run under the device's state
 //! lock and only record and signal; [`Model::request`] and [`Model::drain`] run without it.
 use super::{
-    Arrival, Chain, Guest, Identity, Profile, Request, Virtio, descriptors_in, gather,
+    Arrival, Bell, Chain, Guest, Identity, Profile, Request, Virtio, descriptors_in, gather,
     queue::{Descriptor, Queue, Snapshot},
     scatter,
 };
@@ -17,6 +17,7 @@ use crate::{
     pci::configuration::PciClassCode,
 };
 use std::{
+    collections::VecDeque,
     sync::{
         Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
@@ -54,7 +55,26 @@ pub(crate) struct QueueSpec {
 pub(crate) enum Reply {
     Done(Option<Vec<u8>>),
     Busy,
+    /// To the last piece only: the model took the whole request and answers it with [`ModelPort::complete`]. Until then
+    /// the queue's later requests are served, and the request's buffers stay the device's.
+    Later,
 }
+/// Names one request of one incarnation ([`GuestReader::ticket`]), for a late reply. Never reused: a ticket already
+/// answered, or dropped by a reset or stop, names nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ticket {
+    id: Identity,
+    serial: u64,
+}
+#[cfg(test)]
+impl Ticket {
+    /// A ticket for a model's own tests, without a device.
+    pub(crate) fn test(serial: u64) -> Self {
+        Self { id: Identity { queue: 0, device: 0, generation: 0 }, serial }
+    }
+}
+/// Late replies on their way to the owner, which alone reads them: `ModelPort::complete` takes no other lock.
+type Answers = Arc<Mutex<VecDeque<(Ticket, Option<Vec<u8>>)>>>;
 pub(crate) trait Model: Send + Sync {
     /// The virtio device ID (virtio 1.2 §5).
     fn device_id(&self) -> u32;
@@ -79,7 +99,7 @@ pub(crate) trait Model: Send + Sync {
     /// `Done(reply)`: the reply (at most `writable` bytes) goes to the chain's writable part with the last piece;
     /// earlier pieces return `Done(None)`. `writable` is the writable part's size, at most `REPLY` (64 KiB); a longer
     /// reply is cut to it and counted. Runs without the state lock; returns promptly and never waits for the guest
-    /// or a backend.
+    /// or a backend. `Later` (to the last piece): the reply comes through [`ModelPort::complete`].
     fn request(&self, queue: u16, readable: &[u8], last: bool, writable: usize) -> Reply;
     /// [`Model::request`] with `guest`, read-only access to guest RAM for this request (virtio-gpu reads resources'
     /// backing at a flush). The default ignores it.
@@ -95,11 +115,13 @@ pub(crate) trait Model: Send + Sync {
     }
     /// DRIVER_OK: `port` serves this incarnation. Under the state lock: record and signal only (never a port call).
     fn started(&self, port: ModelPort);
-    /// Device reset. Under the state lock, with no request of the incarnation in flight: record and signal, or publish
+    /// Device reset. Under the state lock, with no request of the incarnation in flight (those answered `Later` are
+    /// dropped, and a late reply to one does nothing): record and signal, or publish
     /// what needs no port and no guest memory (virtio-gpu returns its picture to the fallback).
     fn reset(&self);
     /// Power-off drain: true once every accepted transmit byte has reached its backend. Polled, never waits; turns
-    /// true within the model's own grace, discarding (and counting) what its backend did not take by then.
+    /// true within the model's own grace, discarding (and counting) what its backend did not take by then. Requests
+    /// answered `Later` are already dropped.
     fn drain(&self) -> bool;
 }
 
@@ -124,12 +146,15 @@ pub(crate) trait GuestReader {
     fn in_ram(&self, gpa: u64, len: u64) -> bool;
     /// Whether the request's incarnation is still current (no reset closing it).
     fn current(&self) -> bool;
+    /// This request's name for [`ModelPort::complete`]: the same for each of its pieces.
+    fn ticket(&self) -> Ticket;
 }
 /// The owner's [`GuestReader`] for one request.
 struct Reader<'a> {
     device: &'a Virtio,
     guest: Guest<'a>,
     id: Identity,
+    ticket: Ticket,
 }
 impl GuestReader for Reader<'_> {
     fn read(&mut self, extents: &[(u64, usize)], mut bytes: &mut [u8]) -> crate::Result<Read> {
@@ -169,6 +194,9 @@ impl GuestReader for Reader<'_> {
     fn current(&self) -> bool {
         self.device.current(self.id)
     }
+    fn ticket(&self) -> Ticket {
+        self.ticket
+    }
 }
 
 /// One device incarnation's endpoint for its model ([`Model::started`]): data for DeviceWrites queues, and resuming
@@ -178,8 +206,19 @@ pub struct ModelPort {
     device: Weak<Virtio>,
     /// The device incarnation (`State::generation`) this port serves.
     generation: u64,
+    answers: Answers,
+    wake: Arc<Bell>,
 }
 impl ModelPort {
+    /// The reply to the request `ticket` names, which the model answered [`Reply::Later`]: at most its `writable`
+    /// bytes, as for `Done`. From any thread, in any order, also before `request_with` has returned `Later`. It only
+    /// records the reply and rings the owner, which copies it: it takes no lock of the device's state, so the caller may
+    /// hold any lock of the model's. The first reply counts; another, or one after a reset, stop or power-off, does
+    /// nothing.
+    pub fn complete(&self, ticket: Ticket, reply: Option<Vec<u8>>) {
+        self.answers.lock().unwrap_or_else(|e| e.into_inner()).push_back((ticket, reply));
+        self.wake.ring();
+    }
     /// For a DeviceWrites queue: takes as many bytes as fit in posted buffers and the queue's bounded backlog
     /// (stream queues split across chains; a message queue takes a message whole or not at all) and returns the
     /// count taken; 0 after the device was reset. A message over `BACKLOG` bytes is taken and dropped (counted).
@@ -346,8 +385,21 @@ pub(super) struct Hosted {
     /// Messages dropped because they were over `BACKLOG` or the posted chain could not hold them whole, and replies cut
     /// to `REPLY`.
     pub lost: AtomicU64,
+    /// The last ticket's serial.
+    serial: AtomicU64,
+    answers: Answers,
 }
 impl Hosted {
+    /// The next late reply to a request in `late`, taken out of it; replies that name none are dropped.
+    pub fn answered(&self, late: &mut Vec<Late>) -> Option<(Late, Option<Vec<u8>>)> {
+        let mut answers = self.answers.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some((ticket, reply)) = answers.pop_front() {
+            if let Some(i) = late.iter().position(|l| l.ticket == ticket) {
+                return Some((late.swap_remove(i), reply));
+            }
+        }
+        None
+    }
     /// `queue` is a DeviceWrites queue.
     pub fn receives(&self, queue: usize) -> bool {
         self.model
@@ -356,9 +408,9 @@ impl Hosted {
             .is_some_and(|q| q.direction == Direction::DeviceWrites)
     }
     /// DRIVER_OK of incarnation `generation` (under the state lock).
-    pub fn start(&self, generation: u64) {
+    pub fn start(&self, generation: u64, wake: Arc<Bell>) {
         let device = self.this.get().cloned().unwrap_or_default();
-        self.model.started(ModelPort { device, generation });
+        self.model.started(ModelPort { device, generation, answers: self.answers.clone(), wake });
     }
     /// Ring the model's doorbell, if it set one (under the state lock).
     pub fn ring(&self) {
@@ -374,6 +426,7 @@ impl Hosted {
 /// outside the in-flight set, so a reset never waits for it.
 pub(super) struct Parked {
     id: Identity,
+    ticket: Ticket,
     head: u16,
     descriptors: Vec<Descriptor>,
     offset: usize,
@@ -382,6 +435,19 @@ pub(super) struct Parked {
 impl Parked {
     pub fn id(&self) -> Identity {
         self.id
+    }
+}
+
+/// A request the model answered `Later` (`State::late`): outside the in-flight set, so a reset never waits for it.
+pub(super) struct Late {
+    ticket: Ticket,
+    head: u16,
+    /// The chain's writable part.
+    writable: Vec<Descriptor>,
+}
+impl Late {
+    pub fn id(&self) -> Identity {
+        self.ticket.id
     }
 }
 
@@ -406,6 +472,8 @@ impl Virtio {
                 this: OnceLock::new(),
                 ready: Mutex::new(None),
                 lost: AtomicU64::new(0),
+                serial: AtomicU64::new(0),
+                answers: Answers::default(),
             }),
         );
         if let Profile::Model(hosted) = &device.profile {
@@ -424,8 +492,15 @@ impl Virtio {
         received: Option<Arrival>,
     ) -> Result<Request> {
         if !hosted.receives(chain.id.queue) {
+            // An unanswered request's chain is still the device's (so a queue has at most its size of them).
+            let owned = |l: &Late| l.id() == chain.id && l.head == chain.head;
+            if self.lock().late.iter().any(owned) {
+                return Ok(Request::Invalid("model chain: its head is still in use".into()));
+            }
+            let serial = hosted.serial.fetch_add(1, SeqCst) + 1;
             let request = Parked {
                 id: chain.id,
+                ticket: Ticket { id: chain.id, serial },
                 head: chain.head,
                 descriptors: chain.descriptors.to_vec(),
                 offset: 0,
@@ -475,11 +550,7 @@ impl Virtio {
             ));
         }
         let total: usize = readable.iter().map(|d| d.len() as usize).sum();
-        let room = writable
-            .iter()
-            .map(|d| d.len() as usize)
-            .sum::<usize>()
-            .min(REPLY);
+        let room = reply_room(writable);
         loop {
             let piece = match request.piece.take() {
                 Some(piece) => piece,
@@ -499,7 +570,7 @@ impl Virtio {
                 return Ok(Request::Canceled);
             }
             let last = request.offset + piece.len() == total;
-            let mut reader = Reader { device: self, guest, id: request.id };
+            let mut reader = Reader { device: self, guest, id: request.id, ticket: request.ticket };
             match hosted
                 .model
                 .request_with(request.id.queue as u16, &piece, last, room, &mut reader)
@@ -509,29 +580,66 @@ impl Virtio {
                     request.descriptors = descriptors;
                     return Ok(Request::Parked(request));
                 }
-                Reply::Done(_) if !last => request.offset += piece.len(),
+                Reply::Done(_) | Reply::Later if !last => request.offset += piece.len(),
                 Reply::Done(reply) => {
-                    let mut reply = reply.unwrap_or_default();
-                    if reply.len() > room {
-                        hosted.lost.fetch_add(1, SeqCst);
-                        reply.truncate(room);
-                    }
-                    let writes = scatter(writable, &reply);
-                    if writes.len() + 4 > MAX_SPANS {
-                        return Ok(Request::Invalid(
-                            "model reply buffers too fragmented".into(),
-                        ));
-                    }
-                    let used = [(request.head, reply.len() as u32)];
-                    return Ok(
-                        match self.complete_chains(guest, request.id, q, &used, writes)? {
-                            Some(pending) => Request::Committed { pending, count: 1 },
-                            None => Request::Canceled,
-                        },
-                    );
+                    return self.model_reply(guest, q, request.id, request.head, writable, reply);
+                }
+                Reply::Later => {
+                    // No publication reads the available index for this chain: ask for the next one's notification.
+                    let next = q.next_avail.wrapping_add(1);
+                    let Some(pending) = self.ask_for_buffer(guest, q, request.id, next)? else {
+                        return Ok(Request::Canceled);
+                    };
+                    let late = Late {
+                        ticket: request.ticket,
+                        head: request.head,
+                        writable: writable.to_vec(),
+                    };
+                    return Ok(Request::Late { late, pending });
                 }
             }
         }
+    }
+    /// The model's reply into a chain's `writable` part, and the chain's publication.
+    fn model_reply(
+        &self,
+        guest: Guest<'_>,
+        q: Queue,
+        id: Identity,
+        head: u16,
+        writable: &[Descriptor],
+        reply: Option<Vec<u8>>,
+    ) -> Result<Request> {
+        let Profile::Model(hosted) = &self.profile else {
+            unreachable!("only a model replies")
+        };
+        let mut reply = reply.unwrap_or_default();
+        let room = reply_room(writable);
+        if reply.len() > room {
+            hosted.lost.fetch_add(1, SeqCst);
+            reply.truncate(room);
+        }
+        let writes = scatter(writable, &reply);
+        if writes.len() + 4 > MAX_SPANS {
+            return Ok(Request::Invalid(
+                "model reply buffers too fragmented".into(),
+            ));
+        }
+        let used = [(head, reply.len() as u32)];
+        Ok(match self.complete_chains(guest, id, q, &used, writes)? {
+            Some(pending) => Request::Committed { pending, count: 1 },
+            None => Request::Canceled,
+        })
+    }
+    /// A late reply (`ModelPort::complete`), on its queue's registers `q` as if its head were the one taken last.
+    pub(super) fn model_late(
+        &self,
+        guest: Guest<'_>,
+        q: Queue,
+        late: Late,
+        reply: Option<Vec<u8>>,
+    ) -> Result<Request> {
+        self.model_reply(guest, q, late.id(), late.head, &late.writable, reply)
     }
     /// One message into `chain`, whole; one too large for it is dropped (and counted), as the network device drops a
     /// frame.
@@ -672,6 +780,11 @@ fn next_piece(readable: &[Descriptor], offset: usize) -> Vec<(u64, usize)> {
         start = end;
     }
     extents
+}
+
+/// The bytes of a reply `writable` takes.
+fn reply_room(writable: &[Descriptor]) -> usize {
+    writable.iter().map(|d| d.len() as usize).sum::<usize>().min(REPLY)
 }
 
 /// The bytes a DeviceWrites chain holds; every buffer must be device-writable.

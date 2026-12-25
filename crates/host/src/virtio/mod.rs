@@ -17,7 +17,7 @@ mod slirp;
 pub(crate) use block::CALL_LIMIT as DISK_CALL_LIMIT;
 pub(crate) use console::{Console, SUN_PATH, claim_socket_path};
 pub use input::{Tablet, TabletInput};
-pub use model::ModelPort;
+pub use model::{ModelPort, Ticket};
 pub(crate) use model::{Direction, GuestReader, Model, QueueSpec, Read, Reply};
 pub use net::{Frame, Gso, Offloads, PacketPort, RxChecksum, RxMeta, TxMeta};
 pub use slirp::{ForwardProtocol, PortForward, Slirp, SlirpOptions};
@@ -252,6 +252,9 @@ struct State {
     parked: [Option<model::Parked>; MAX_QUEUES],
     /// Model, per queue: [`model::ModelPort::resume`] since the queue's last admission.
     resumed: [bool; MAX_QUEUES],
+    /// Model: the requests it answered Later, until the owner takes their reply ([`model::ModelPort::complete`]). Not in
+    /// flight: a reset or power-off drops them.
+    late: Vec<model::Late>,
     backend_error: Option<String>,
     /// Block, per queue: the incarnation whose used ring holds VIRTQ_USED_F_NO_NOTIFY (the owner's kick suppression).
     /// A reset waits for the owner to clear it, so no incarnation ends with its driver's kicks suppressed.
@@ -318,12 +321,13 @@ impl State {
             && !self.waiting.iter().any(|w| w.vcpu == vcpu)
             && self.token != u64::MAX
     }
-    /// Drop the data waiting for `queue`'s buffers and its parked request.
+    /// Drop the data waiting for `queue`'s buffers, its parked request and its unanswered ones.
     fn drop_held(&mut self, queue: usize) {
         self.received[queue].clear();
         self.rx_starved[queue] = false;
         self.parked[queue] = None;
         self.resumed[queue] = false;
+        self.late.retain(|l| l.id().queue != queue);
     }
     /// A notification of `queue` is dropped now, as every earlier one not yet admitted: the queue does not accept work,
     /// the device stopped, or a reset of the queue is closing.
@@ -828,6 +832,9 @@ enum Request {
     },
     /// The model answered Busy: the request waits outside the in-flight set for a resume.
     Parked(model::Parked),
+    /// The model answered Later: the chain is consumed and waits outside the in-flight set for its reply. `pending` as
+    /// for `Committed`.
+    Late { late: model::Late, pending: bool },
     /// The driver broke the protocol; the device asks for a reset.
     Invalid(String),
 }
@@ -840,6 +847,12 @@ enum Work {
         received: Option<Arrival>,
         /// A model's resumed request.
         resumed: Option<model::Parked>,
+    },
+    /// A model's late reply to publish.
+    Late {
+        queue: Queue,
+        late: model::Late,
+        reply: Option<Vec<u8>>,
     },
     Drain,
     Stop,
@@ -1094,12 +1107,12 @@ impl Virtio {
         self.irq(s);
         self.settle(s);
     }
-    /// Release the busy guard once no work is notified, nothing is in flight or parked and the block owner holds no
+    /// Release the busy guard once no work is notified, nothing is in flight, parked or unanswered and the block owner holds no
     /// interrupt back (`block::Hold`: the guard vetoes the all-halted end while this device may still post).
     fn settle(&self, s: &mut State) {
         let held = s.owing != 0 && matches!(self.profile, Profile::Block(_));
         let parked = s.parked.iter().any(Option::is_some);
-        if !s.pending() && s.in_flight.is_empty() && !held && !parked {
+        if !s.pending() && s.in_flight.is_empty() && !held && !parked && s.late.is_empty() {
             s.busy = None;
         }
     }
@@ -1316,7 +1329,7 @@ impl Virtio {
     /// notification-driven, as QEMU's are (a ring the driver filled before DRIVER_OK is looked at on its first kick).
     fn went_live(&self, s: &mut State) {
         if let Profile::Model(hosted) = &self.profile {
-            hosted.start(s.generation);
+            hosted.start(s.generation, self.wake.clone());
         }
         if matches!(self.profile, Profile::Entropy) {
             s.live_scan = true;
@@ -1683,6 +1696,12 @@ impl Virtio {
                     received,
                     resumed,
                 } => (queue, id, received, resumed),
+                Work::Late { queue, late, reply } => {
+                    let id = late.id();
+                    let result = self.model_late(guest, queue, late, reply);
+                    self.finish_request(result, &mut snapshot, queue, id)?;
+                    continue;
+                }
                 Work::Stop => return Ok(()),
                 Work::Drain => {
                     // A model first passes its transmitted bytes on; a stop meanwhile ends the owner undrained.
@@ -1735,11 +1754,22 @@ impl Virtio {
     }
     /// Take the next notified queue, round-robin, unless a reset or a deferred access must go
     /// first (a queue with a parked request only once resumed). The taken queue becomes active; a
-    /// receive queue takes the data tagged with its incarnation, a resumed one its parked request.
+    /// receive queue takes the data tagged with its incarnation, a resumed one its parked request. A model's late
+    /// replies go before new requests.
     fn admit(&self, s: &mut State) -> Option<Work> {
         self.take_kicks(s);
         if !s.admission_open() {
             return None;
+        }
+        if let Profile::Model(hosted) = &self.profile {
+            if let Some((late, reply)) = hosted.answered(&mut s.late) {
+                let id = late.id();
+                s.in_flight.push(id);
+                let mut queue = s.queues[id.queue];
+                // Its head was consumed long ago: completing it must leave the available index where it is.
+                queue.next_avail = queue.next_avail.wrapping_sub(1);
+                return Some(Work::Late { queue, late, reply });
+            }
         }
         let count = self.profile.queue_count();
         let i = (0..count)
@@ -1810,6 +1840,14 @@ impl Virtio {
                 if s.current(id) {
                     s.received[id.queue].push_front((id, Arrival::Bytes(rest)));
                     s.rx_starved[id.queue] = !posted && !s.rx_kicked[id.queue];
+                }
+            }
+            Request::Late { late, pending } => {
+                // The head is consumed, but no used slot is.
+                let taken = Queue { next_used: q.next_used.wrapping_sub(1), ..q };
+                self.retire_request(&mut s, snapshot, taken, id, pending, 1);
+                if s.current(id) && !s.quiescing {
+                    s.late.push(late);
                 }
             }
             Request::Parked(parked) => {

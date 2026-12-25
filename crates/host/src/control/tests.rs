@@ -1066,6 +1066,7 @@ fn framebuffer_wake_signals_on_present_publications() {
             gpa >= self.1 && gpa + len <= self.1 + self.0.len() as u64
         }
         fn current(&self) -> bool { true }
+        fn ticket(&self) -> crate::virtio::Ticket { crate::virtio::Ticket::test(0) }
     }
     let ctl = |kind: u32, body: &[u32]| {
         let mut b = vec![0u8; 24];
