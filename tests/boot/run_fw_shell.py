@@ -137,7 +137,11 @@ def check_window64(debug: str, window: tuple, high_bar: bool, stderr: str) -> li
     reports = MAPPED.findall(stderr)
     regions = json.loads(reports[-1]).get('regions', []) if reports else []
     # (the live memory window, debug.display.memory_window_mib, decodes there or nowhere: base null)
-    if reports and (w := json.loads(reports[-1]).get('window')): regions = regions + [dict(w, enabled=int(w['base'] is not None))]
+    if reports and (w := json.loads(reports[-1]).get('window')):
+        regions = regions + [dict(w, enabled=int(w['base'] is not None))]
+        sized = [int(m.group(1), 16) for b, l in bases if 'Owner = PCI [' in l and b == w['base'] and (m := re.search(r'Length = (0x[0-9A-Fa-f]+);', l))]
+        if w['base'] is not None and sized[-1:] != [w['len']]:
+            d.append(f'the firmware sized the memory window {[hex(n) for n in sized]}, natemu\'s is {w["len"]:#x}')
     def enabled(base): return any(r.get('enabled') and r.get('base') == base for r in regions)
     # with --high-bar: some function's BAR in the 64-bit window, and natemu decodes it there (a mapped region enabled)
     high = [b for b, l in bases if 'Owner = PCI [' in l]

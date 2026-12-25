@@ -1,12 +1,12 @@
 # Live device memory: build plan (December 24, 2026)
 
-Status: approved by the owner December 24, 2026; steps 1 to 4 done ([1 to 3](#results-of-steps-1-to-3),
-[4](#4-build-it-properly)). Written against `main`
+Status: approved by the owner December 24, 2026; steps 1 to 5 done ([1 to 3](#results-of-steps-1-to-3),
+[4](#4-build-it-properly), [5](#5-the-pci-side-of-virtio-gpu)). Written against `main`
 at `5c774dcb`.
 
 > For agents: carry it out with superpowers:subagent-driven-development or superpowers:executing-plans, one step at a
 > time. Steps 1 to 3 are experiments: do not start step 4 before the owner has seen their results.
-> Steps 5 and 6 wait for the owner's word.
+> Step 6 waits for the owner's word.
 
 ## Goal
 
@@ -177,19 +177,31 @@ events that breaks this, before it was built, and one more after; none found any
   program like case `mapped-interpreter`, whose driver has no live window.
 - **Unit family** (M2 Max): passed, but for the listed known bug and `test_stop_kills_the_group`, which read a file between its creation
   and its first write; that file passed when run again. This branch does not touch it.
-- **For step 5:** the VM has one live table, so one live window; the bus does not refuse a second.
+- **For step 5:** the VM has one live table, so one live window (step 5 makes the bus refuse a second).
 
 ### 5. The PCI side of virtio-gpu
 
 Off by default, so installed guests keep their device layout.
 
-- [ ] Debug key `debug.display.memory_window_mib` (0: off), replaced by a user setting in the Venus plan.
-- [ ] With it on: the virtio structures move from BAR4 to BAR3, BAR4-5 becomes the window, and the function gains the
+- [x] Debug key `debug.display.memory_window_mib` (0: off), replaced by a user setting in the Venus plan.
+- [x] With it on: the virtio structures move from BAR4 to BAR3, BAR4-5 becomes the window, and the function gains the
       shared-memory capability (type 8, id 1, 24 bytes). The window holds only holes until Venus.
 
 **Check:** case `virtio-gpu-window`: Linux's stock driver logs `Host memory window` with the right address and length, and draws in 2D
 as in case `virtio-gpu`. Case `fw-shell-natemu-virtio-gpu-window`: OVMF places a 4 GiB window and reaches its shell. With
 the key off, a unit test shows the configuration space unchanged.
+
+**Result (December 24, 2026).** Done as planned; the window is a power of two up to 8 GiB.
+
+- **Linux** (case `virtio-gpu-window`, M2 Max): the stock driver logs `Host memory window: 0x800000000 +0x100000000` (4 GiB at 32 GiB) and
+  draws as in `virtio-gpu`.
+- **OVMF** (case `fw-shell-natemu-virtio-gpu-window`, M2 Max): places the 4 GiB window at the same address, where natemu decodes it, and
+  reaches its shell.
+- **Off:** unit tests show a kernel boot's registers unchanged, compared with digests recorded before the change.
+- The bus now refuses a second live window, so the test device's window and this one cannot be on together.
+- Two reviewers: nothing wrong in the code; one test gap, closed (the firmware case now checks the size OVMF gave the window).
+- The unit family passes but for the listed known bug (M2 Max).
+- Windows with the window on was not tried ([not in this plan](#not-in-this-plan)).
 
 ### 6. Finish
 

@@ -2638,8 +2638,9 @@ mod tests {
         };
         (0..64).map(read).collect()
     }
-    /// Without `debug.display.memory_window_mib`, installed guests keep the device they know: every register as before that key
-    /// existed (RECORDED by this test at ee9faf1f), with a 32-bit and a 64-bit BAR0.
+    /// Without `debug.display.memory_window_mib`, guests keep the device they know: every register of a kernel boot's as
+    /// before that key existed (RECORDED by this test at ee9faf1f), with a 32-bit and a 64-bit BAR0. (A firmware boot's
+    /// differs in the Subsystem Device ID and a 32-bit BAR0 at any size, neither of which the window touches.)
     #[test]
     fn a_virtio_gpu_display_without_a_window_is_unchanged() {
         let digest = |vram_mib| {
