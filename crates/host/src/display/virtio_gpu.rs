@@ -101,8 +101,9 @@ pub const MAX_ENTRIES: usize = 1 << 20;
 pub const MAX_RESOURCE_ENTRIES: usize = 16384;
 /// The largest side of a 2D resource.
 pub const MAX_SIDE: u32 = 16384;
-/// The cursor image's side.
+/// The cursor image's side, and its length.
 pub const CURSOR: u32 = 64;
+pub const CURSOR_BYTES: u64 = 4 * (CURSOR * CURSOR) as u64;
 
 /// The present object (shared kind [`KIND_PRESENT`], version [`VERSION`]): a 64 KiB header, then the pixels, rows
 /// `max_width x 4` bytes apart. Header words (u64, little-endian) after the common 32 bytes, at these offsets:
@@ -412,7 +413,18 @@ pub struct Screen {
     present: Arc<Present>,
     shown: Shown,
     stats: Arc<Stats>,
-    turn: Mutex<u64>,
+    turn: Mutex<Turn>,
+    /// Tests only: runs on the copying thread between two bands of a flush.
+    #[cfg(test)]
+    pub between: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+#[derive(Default)]
+struct Turn {
+    number: u64,
+    cursor: Cursor,
+    /// The cursor to show once the 3D thread has its image from a blob, and which of them it is.
+    next: Option<(u64, Cursor)>,
+    cursors: u64,
 }
 /// Told the shown virtio mode, or `None` when the picture returns to the fallback.
 type Shown = Arc<dyn Fn(Option<Mode>) + Send + Sync>;
@@ -420,7 +432,47 @@ type Shown = Arc<dyn Fn(Option<Mode>) + Send + Sync>;
 const BAND: u64 = 1 << 20;
 impl Screen {
     fn end_turn(&self) {
-        *lock(&self.turn) += 1;
+        lock(&self.turn).number += 1;
+    }
+    /// A device reset: the picture and the cursor go, with all that is queued for them.
+    fn reset(&self) {
+        let mut turn = lock(&self.turn);
+        *turn = Turn { number: turn.number + 1, cursors: turn.cursors, ..Turn::default() };
+        if self.present.publish_disabled() {
+            (self.shown)(None);
+        }
+    }
+    fn move_cursor(&self, x: i32, y: i32) {
+        let mut turn = lock(&self.turn);
+        (turn.cursor.x, turn.cursor.y) = (x, y);
+        if let Some((_, next)) = &mut turn.next {
+            (next.x, next.y) = (x, y);
+        }
+        self.present.publish_cursor(turn.cursor, None);
+    }
+    /// Shows `cursor` with a new image, or hides it.
+    fn set_cursor(&self, cursor: Cursor, image: Option<&[u8]>) {
+        let mut turn = lock(&self.turn);
+        (turn.cursor, turn.next) = (cursor, None);
+        self.present.publish_cursor(cursor, image);
+    }
+    /// Shows `cursor` once [`Screen::cursor_image`] brings its image; its number.
+    fn next_cursor(&self, cursor: Cursor) -> u64 {
+        let mut turn = lock(&self.turn);
+        turn.cursors += 1;
+        turn.next = Some((turn.cursors, cursor));
+        turn.cursors
+    }
+    /// The image of cursor `number`, from the start of its blob, at least [`CURSOR_BYTES`] long: Linux sends neither its stride nor
+    /// its format, which are those of its cursor plane, 64 pixels of B8G8R8A8 a row. Not shown if another has come since.
+    pub fn cursor_image(&self, number: u64, memory: &LiveMemory) {
+        let mut image = [0u8; CURSOR_BYTES as usize];
+        memory.read(0, &mut image);
+        let mut turn = lock(&self.turn);
+        if let Some((_, cursor)) = turn.next.take_if(|n| n.0 == number) {
+            turn.cursor = cursor;
+            self.present.publish_cursor(cursor, Some(&image));
+        }
     }
     /// Copies and publishes a flush, `memory` being its blob's, at least [`Layout::end`] long. False: its turn is over.
     pub fn show(&self, s: &Show, memory: &LiveMemory) -> bool {
@@ -429,7 +481,7 @@ impl Screen {
         let (mut y, end) = (s.area.y, s.area.y + s.area.h);
         loop {
             let turn = lock(&self.turn);
-            if *turn != s.turn {
+            if turn.number != s.turn {
                 return false;
             }
             for _ in 0..(BAND / row).max(1).min(u64::from(end - y)) {
@@ -445,6 +497,14 @@ impl Screen {
                     (self.shown)(Some(mode));
                 }
                 return true;
+            }
+            #[cfg(test)]
+            {
+                drop(turn);
+                let f = lock(&self.between).take();
+                if let Some(f) = f {
+                    f();
+                }
             }
         }
     }
@@ -507,7 +567,6 @@ struct Owner {
     resources: HashMap<u32, Resource>,
     entries: usize,
     scanout: Option<Scanout>,
-    cursor: Cursor,
     /// Each queue's request so far (pieces until the last), and whether it went past [`MAX_REQUEST`].
     pieces: [Vec<u8>; 2],
     overflow: [bool; 2],
@@ -580,7 +639,7 @@ impl VirtioGpu {
     ) -> crate::Result<Arc<VirtioGpu>> {
         let queue = |max| QueueSpec { max, direction: Direction::DeviceReads, stream: false };
         let (present, stats, shown) = (Arc::new(Present::new(max)?), Arc::new(Stats::default()), Shown::from(shown));
-        let screen = Screen { present: present.clone(), shown: shown.clone(), stats: stats.clone(), turn: Mutex::new(0) };
+        let screen = Screen { present: present.clone(), shown: shown.clone(), stats: stats.clone(), turn: Mutex::default(), #[cfg(test)] between: Mutex::default() };
         Ok(Arc::new(VirtioGpu {
             queues: [queue(256), queue(16)],
             max,
@@ -870,7 +929,7 @@ impl VirtioGpu {
             return Err(venus::Refusal::new(cmd::ERR_INVALID_PARAMETER, format!("{rect:?} of {}x{}", layout.width, layout.height)));
         }
         let area = if std::mem::take(&mut sc.needs_all) { Some(sc.rect) } else { rect.intersect(&sc.rect) };
-        let turn = *lock(&self.screen.turn);
+        let turn = lock(&self.screen.turn).number;
         Ok(area.map(|area| Show { layout, rect: sc.rect, area, turn }))
     }
 
@@ -935,6 +994,20 @@ impl VirtioGpu {
         Reply::Later
     }
 
+    /// An `UPDATE_CURSOR` to a blob, whose image the 3D thread is to fetch.
+    fn blob_cursor(&self, v: &Venus, b: &[u8]) -> Option<venus::Command> {
+        if b.len() < HDR + 28 || u32_at(b, 0) != cmd::UPDATE_CURSOR || u32_at(b, HDR) != 0 {
+            return None;
+        }
+        let resource = u32_at(b, HDR + 16);
+        if !v.is_blob(resource) {
+            return None;
+        }
+        self.stats.cursor_updates.fetch_add(1, Relaxed);
+        let (x, y) = (u32_at(b, HDR + 4) as i32, u32_at(b, HDR + 8) as i32);
+        let number = self.screen.next_cursor(Cursor { visible: true, x, y, hot_x: u32_at(b, HDR + 20), hot_y: u32_at(b, HDR + 24) });
+        Some(venus::Command::Cursor { resource, number })
+    }
     /// One cursor command (no reply body).
     fn cursor(&self, o: &mut Owner, b: &[u8], guest: &mut dyn GuestReader) -> u32 {
         if b.len() < HDR + 16 {
@@ -948,9 +1021,7 @@ impl VirtioGpu {
                     return cmd::ERR_INVALID_SCANOUT_ID;
                 }
                 self.stats.cursor_moves.fetch_add(1, Relaxed);
-                o.cursor.x = x;
-                o.cursor.y = y;
-                self.present.publish_cursor(o.cursor, None);
+                self.screen.move_cursor(x, y);
                 cmd::OK_NODATA
             }
             cmd::UPDATE_CURSOR if b.len() >= HDR + 28 => {
@@ -960,8 +1031,8 @@ impl VirtioGpu {
                 let (id, hot_x, hot_y) = (u32_at(b, HDR + 16), u32_at(b, HDR + 20), u32_at(b, HDR + 24));
                 self.stats.cursor_updates.fetch_add(1, Relaxed);
                 if id == 0 {
-                    o.cursor = Cursor { visible: false, x, y, ..o.cursor };
-                    self.present.publish_cursor(o.cursor, None);
+                    let last = lock(&self.screen.turn).cursor;
+                    self.screen.set_cursor(Cursor { visible: false, x, y, ..last }, None);
                     return cmd::OK_NODATA;
                 }
                 let Some(r) = o.resources.get(&id) else { return cmd::ERR_INVALID_RESOURCE_ID };
@@ -990,8 +1061,7 @@ impl VirtioGpu {
                         image[(row * CURSOR as usize + col) * 4..][..4].copy_from_slice(&bgra);
                     }
                 }
-                o.cursor = Cursor { visible: true, x, y, hot_x, hot_y };
-                self.present.publish_cursor(o.cursor, Some(&image));
+                self.screen.set_cursor(Cursor { visible: true, x, y, hot_x, hot_y }, Some(&image));
                 cmd::OK_NODATA
             }
             _ => cmd::ERR_UNSPEC,
@@ -1077,6 +1147,16 @@ impl Model for VirtioGpu {
         let bytes = std::mem::take(&mut o.pieces[q]);
         let overflow = std::mem::take(&mut o.overflow[q]);
         if queue == CURSORQ {
+            let blob = self.venus.as_ref().filter(|_| !overflow).and_then(|v| Some((v, self.blob_cursor(v, &bytes)?)));
+            if let Some((v, command)) = blob {
+                let (port, ticket) = (lock(&self.port).clone(), guest.ticket());
+                v.submit(&bytes, command, Box::new(move |r| {
+                    if let Some(port) = port {
+                        port.complete(ticket, (writable >= HDR).then_some(r));
+                    }
+                }));
+                return Reply::Later;
+            }
             let kind = self.cursor(&mut o, &bytes, guest);
             return Reply::Done((writable >= HDR).then(|| reply(&bytes, kind)));
         }
@@ -1095,11 +1175,8 @@ impl Model for VirtioGpu {
         *lock(&self.port) = None;
         if let Some(v) = &self.venus {
             v.reset();
-            self.screen.end_turn();
         }
-        if self.present.publish_disabled() {
-            (self.shown)(None);
-        }
+        self.screen.reset();
     }
     fn drain(&self) -> bool {
         true

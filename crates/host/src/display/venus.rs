@@ -29,7 +29,7 @@
 //! **Reset and end.** A device reset arrives in a vCPU's exit: [`Venus::reset`] drops what is queued and kills the render server,
 //! so that no library call goes on waiting for it, and leaves the rest to the thread, which empties the window and starts the
 //! library and a server anew before it takes a later command. The end of a run ([`Venus::stop`]) kills the server too.
-use super::virtio_gpu::{FLAG_RING, HDR, Screen, Show, cmd, reply, u32_at, u64_at};
+use super::virtio_gpu::{CURSOR_BYTES, FLAG_RING, HDR, Screen, Show, cmd, reply, u32_at, u64_at};
 use crate::execution::io::{Drops, Revoked};
 use crate::pci::live::{LiveMemory, MapError, Vm, Window};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -103,6 +103,8 @@ pub enum Command {
     Unref { resource: u32 },
     /// A flush of a blob the scanout shows.
     Show { resource: u32, show: Show },
+    /// The image of the screen's cursor `number`, which a blob holds.
+    Cursor { resource: u32, number: u64 },
     /// A 2D command already carried out, with its reply ([`Venus::after_queued`]).
     Done(Vec<u8>),
 }
@@ -653,7 +655,7 @@ trait Place {
     fn clear(&self) -> Result<(), End>;
     /// Keeps the VM from ending while every vCPU is halted. (A command not yet answered does so by itself.)
     fn busy(&self) -> Option<crate::irq::Busy>;
-    fn show(&self, show: &Show, memory: &LiveMemory);
+    fn screen(&self) -> Option<&Screen>;
 }
 /// The running VM's window.
 struct Live<'a> {
@@ -690,8 +692,8 @@ impl Place for Live<'_> {
     fn busy(&self) -> Option<crate::irq::Busy> {
         Some(self.irqs.busy())
     }
-    fn show(&self, show: &Show, memory: &LiveMemory) {
-        self.screen.show(show, memory);
+    fn screen(&self) -> Option<&Screen> {
+        Some(self.screen)
     }
 }
 
@@ -706,6 +708,7 @@ fn name(command: u32) -> String {
         cmd::RESOURCE_UNREF => "RESOURCE_UNREF",
         cmd::RESOURCE_FLUSH => "RESOURCE_FLUSH",
         cmd::SET_SCANOUT_BLOB => "SET_SCANOUT_BLOB",
+        cmd::UPDATE_CURSOR => "UPDATE_CURSOR",
         kind::GET_CAPSET_INFO => "GET_CAPSET_INFO",
         kind::GET_CAPSET => "GET_CAPSET",
         kind::CREATE_BLOB => "RESOURCE_CREATE_BLOB",
@@ -1036,9 +1039,24 @@ impl Thread<'_> {
             }
             Command::Map { resource, offset } => Ok(self.map(resource, offset)),
             Command::Show { resource, show } => {
-                if let Err(e) = self.see(resource, &show) {
-                    return Ok(Err(e));
+                // Linux ends a page flip without waiting for its flush, so a program faster than the copies queues many: only the
+                // newest picture is worth one, and the other 3D commands wait less. (Such a program still draws into a buffer being
+                // copied.)
+                let replaced = |job: &Job| matches!(&job.command, Command::Show { show: later, .. } if later.replaces(&show));
+                if lock(&self.venus.queue).jobs.iter().any(replaced) {
+                    return ok;
                 }
+                match self.see(resource, show.end()) {
+                    Ok((screen, memory)) => screen.map(|s| s.show(&show, memory)),
+                    Err(e) => return Ok(Err(e)),
+                };
+                ok
+            }
+            Command::Cursor { resource, number } => {
+                match self.see(resource, CURSOR_BYTES) {
+                    Ok((screen, memory)) => screen.map(|s| s.cursor_image(number, memory)),
+                    Err(e) => return Ok(Err(e)),
+                };
                 ok
             }
             Command::Unmap { resource } => {
@@ -1065,24 +1083,18 @@ impl Thread<'_> {
             }
         }
     }
-    fn see(&mut self, resource: u32, show: &Show) -> Outcome<()> {
-        // Linux ends a page flip without waiting for its flush, so a program faster than the copies queues many: only the newest
-        // picture is worth one, and the other 3D commands wait less. (Such a program still draws into a buffer being copied.)
-        let replaced = |job: &Job| matches!(&job.command, Command::Show { show: later, .. } if later.replaces(show));
-        if lock(&self.venus.queue).jobs.iter().any(replaced) {
-            return Ok(());
-        }
+    /// The screen, and our own view of a blob of at least `len` bytes to show there.
+    fn see(&mut self, resource: u32, len: u64) -> Outcome<(Option<&Screen>, &LiveMemory)> {
         let (library, place) = (self.renderer.as_ref().map(|_| &self.venus.library), self.place);
         let blob = self.blob(resource)?;
-        if show.end() > blob.size {
+        if len > blob.size {
             return parameter(format!("blob {resource} is shorter than its picture"));
         }
         if blob.seen.is_none() {
             let Some(library) = library else { return refuse(cmd::ERR_UNSPEC, "the renderer did not start") };
             blob.seen = Some(memory(library, resource, blob.size)?);
         }
-        place.show(show, blob.seen.as_ref().unwrap());
-        Ok(())
+        Ok((place.screen(), blob.seen.as_ref().unwrap()))
     }
     fn map(&mut self, resource: u32, offset: u64) -> Outcome<(u32, Vec<u8>)> {
         let (venus, place) = (self.venus, self.place);
@@ -1221,10 +1233,8 @@ mod tests {
         fn busy(&self) -> Option<crate::irq::Busy> {
             None
         }
-        fn show(&self, show: &Show, memory: &LiveMemory) {
-            if let Some(screen) = &self.1 {
-                screen.show(show, memory);
-            }
+        fn screen(&self) -> Option<&Screen> {
+            self.1.as_deref()
         }
     }
     /// A library that keeps its render server's socket (a `cat` holds the other end) and, as the real one, waits on it for ever
@@ -1366,6 +1376,21 @@ mod tests {
     const OK: u32 = cmd::OK_NODATA;
     const FAILED: u32 = cmd::ERR_UNSPEC;
 
+    struct NoRam;
+    impl GuestReader for NoRam {
+        fn read(&mut self, _: &[(u64, usize)], _: &mut [u8]) -> crate::Result<Read> {
+            Ok(Read::Outside)
+        }
+        fn in_ram(&self, _: u64, _: u64) -> bool {
+            false
+        }
+        fn current(&self) -> bool {
+            true
+        }
+        fn ticket(&self) -> crate::virtio::Ticket {
+            crate::virtio::Ticket::test(0)
+        }
+    }
     /// A display with 3D, its blobs all one shared memory whose word i is i, driven as the guest does.
     struct Screened {
         gpu: Arc<VirtioGpu>,
@@ -1375,20 +1400,23 @@ mod tests {
     impl Screened {
         const LEN: u64 = 1 << 20;
         fn new() -> Screened {
+            Self::with((128, 128), Self::LEN)
+        }
+        fn with(max: (u32, u32), len: u64) -> Screened {
             let name = CString::new(format!("/natemu.t{}", std::process::id())).unwrap();
             // SAFETY: a fresh object, unlinked at once.
             let fd = unsafe {
                 let fd = libc::shm_open(name.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, 0o600 as libc::c_uint);
-                assert!(fd >= 0 && libc::shm_unlink(name.as_ptr()) == 0 && libc::ftruncate(fd, Self::LEN as _) == 0);
+                assert!(fd >= 0 && libc::shm_unlink(name.as_ptr()) == 0 && libc::ftruncate(fd, len as _) == 0);
                 OwnedFd::from_raw_fd(fd)
             };
-            let words = LiveMemory::from_fd(fd.try_clone().unwrap(), Self::LEN).unwrap();
-            for i in 0..Self::LEN / 8 {
+            let words = LiveMemory::from_fd(fd.try_clone().unwrap(), len).unwrap();
+            for i in 0..len / 8 {
                 words.word(i).store((2 * i + 1) << 32 | 2 * i, Relaxed);
             }
             *lock(&fake::MEMORY) = Some(fd);
             let venus = fake::venus((HOUR, HOUR));
-            let gpu = VirtioGpu::new((64, 64), (128, 128), Some(venus.clone()), Box::new(|_| ())).unwrap();
+            let gpu = VirtioGpu::new((64, 64), max, Some(venus.clone()), Box::new(|_| ())).unwrap();
             let s = Screened { gpu, venus, words };
             let mut context = vec![4, CAPSET];
             context.extend([0x6161_6161; 16]);
@@ -1397,22 +1425,18 @@ mod tests {
         }
         /// The reply's type, or `None` for one that comes later.
         fn send(&self, b: Vec<u8>) -> Option<u32> {
-            struct NoRam;
-            impl GuestReader for NoRam {
-                fn read(&mut self, _: &[(u64, usize)], _: &mut [u8]) -> crate::Result<Read> {
-                    Ok(Read::Outside)
-                }
-                fn in_ram(&self, _: u64, _: u64) -> bool {
-                    false
-                }
-                fn current(&self) -> bool {
-                    true
-                }
-                fn ticket(&self) -> crate::virtio::Ticket {
-                    crate::virtio::Ticket::test(0)
-                }
-            }
-            match self.gpu.request_with(0, &b, true, 4096, &mut NoRam) {
+            self.send_on(0, b)
+        }
+        fn cursor(&self, command: u32, x: i32, y: i32, resource: u32) -> Option<u32> {
+            self.send_on(1, request(command, 0, &[0, x as u32, y as u32, 0, resource, 4, 5, 0]))
+        }
+        /// Visible, where, and the image's first and last pixel.
+        fn cursor_shown(&self) -> (u64, i64, i64, u32, u32) {
+            let px = |i: u64| (self.header(field::CURSOR_IMAGE + i / 2 * 8) >> (i % 2 * 32)) as u32;
+            (self.header(field::CURSOR_VISIBLE), self.header(field::CURSOR_X) as i64, self.header(field::CURSOR_Y) as i64, px(0), px(4095))
+        }
+        fn send_on(&self, queue: u16, b: Vec<u8>) -> Option<u32> {
+            match self.gpu.request_with(queue, &b, true, 4096, &mut NoRam) {
                 Reply::Done(r) => Some(u32_at(&r.unwrap(), 0)),
                 Reply::Later => None,
                 Reply::Busy => panic!("busy"),
@@ -1544,6 +1568,64 @@ mod tests {
             assert_eq!(s.gpu.stats.flushes.load(Relaxed), flushes, "{end}");
             let got = (s.header(field::ENABLED), s.pixel(0, 0), s.pixel(99, 49));
             assert_eq!(got, if flushes == 0 { (0, 0, 0) } else { (1, 3, 3 + 49 * 110 + 99) }, "{end}");
+            s.finish(thread);
+        }
+    }
+    #[test]
+    fn a_cursor_s_image_may_be_a_blob() {
+        let _one = lock(&fake::ONE);
+        let s = Screened::new();
+        assert_eq!([s.send(blob(1, 7, 16384)), s.send(blob(1, 8, 12288))], [None; 2]);
+        let (update, step) = (cmd::UPDATE_CURSOR, cmd::MOVE_CURSOR);
+        assert_eq!(s.cursor(update, 1, 2, 8), None);
+        assert_eq!(s.cursor(update, 10, 20, 7), None);
+        assert_eq!(s.cursor_shown().0, 0, "not before its image is there");
+        // It moves before that.
+        assert_eq!(s.cursor(step, -3, 30, 7), Some(OK));
+        let thread = s.start();
+        s.settle();
+        assert_eq!(s.cursor_shown(), (1, -3, 30, 0, 4095));
+        assert_eq!([field::CURSOR_HOT_X, field::CURSOR_HOT_Y, field::CURSOR_SHAPE].map(|f| s.header(f)), [4, 5, 1], "one image: the other blob is too short");
+        s.finish(thread);
+        // Hidden, or reset, before the image is there: it stays so.
+        for reset in [false, true] {
+            let s = Screened::new();
+            assert_eq!([s.send(blob(1, 7, 16384)), s.cursor(update, 10, 20, 7)], [None; 2]);
+            if reset {
+                s.gpu.reset();
+            } else {
+                assert_eq!(s.cursor(update, 11, 21, 0), Some(OK));
+            }
+            let thread = s.start();
+            s.settle();
+            assert_eq!((s.cursor_shown().0, s.header(field::CURSOR_SHAPE)), (0, 0));
+            s.finish(thread);
+        }
+    }
+    #[test]
+    fn a_reset_or_another_scanout_ends_a_copy_in_its_middle() {
+        let _one = lock(&fake::ONE);
+        for reset in [true, false] {
+            let s = Screened::with((1024, 1024), 8 << 20);
+            assert_eq!(s.send(blob(1, 7, 8 << 20)), None);
+            // 4 MiB: four bands.
+            assert_eq!(s.set([0, 0, 1024, 1024, 0, 7, 1024, 1024, 2, 0, 4096, 4]), Some(OK));
+            assert_eq!(s.flush(7, [0, 0, 1024, 1024]), None);
+            let (gpu, venus) = (s.gpu.clone(), s.venus.clone());
+            *lock(&s.gpu.screen().between) = Some(Box::new(move || {
+                assert!(venus.after_queued(), "the copy is not over");
+                if reset {
+                    gpu.reset();
+                } else {
+                    let off = request(cmd::SET_SCANOUT, 0, &[0, 0, 0, 0, 0, 0]);
+                    assert!(matches!(gpu.request_with(0, &off, true, 4096, &mut NoRam), Reply::Done(_)));
+                }
+            }));
+            let thread = s.start();
+            s.settle();
+            assert!(lock(&s.gpu.screen().between).is_none(), "it ran");
+            assert_eq!((s.pixel(1023, 255), s.pixel(0, 256)), (1 + 256 * 1024 - 1, 0), "one band, and nothing after");
+            assert_eq!((s.header(field::ENABLED), s.gpu.stats.flushes.load(Relaxed)), (0, 0));
             s.finish(thread);
         }
     }

@@ -181,7 +181,9 @@ blobs and virgl are refused. `SET_SCANOUT_BLOB` shows a blob's picture (32-bit, 
 blob's length): at each flush the 3D thread copies the damaged rows from the blob's shared memory into the present object, 1 MiB at a time
 under a lock that a scanout change or a reset takes to end what is still queued; a queued flush that a later one covers is skipped. Linux
 neither fences such a flush nor waits for the drawing, so a guest program must wait for the GPU before it flips (Mesa's swapchains do),
-and one that redraws a buffer sooner than a copy takes shows torn frames. Open: a context whose process never answers holds up the others for
+and one that redraws a buffer sooner than a copy takes shows torn frames. Before Linux 6.19 the driver reports each flip done at once, and
+no command of such a flip waits for the device, so natemu cannot pace the guest; later ones pace it with a timer of their own. A cursor
+image may be a blob too (its first 64 x 64 pixels, B8G8R8A8). Open: a context whose process never answers holds up the others for
 those 60 s; no framework test runs 3D yet, since the framework does not build the renderer or the guest.
 
 Without 3D the model is 2D only, one scanout: control queue 256, cursor queue 16; VERSION_1 and EDID; `GET_DISPLAY_INFO`, `GET_EDID`,
