@@ -252,8 +252,9 @@ two controls leave the drops out and must stop the VM.
 
 - **Live memory, before 3D is on for users.** On any device memory, some ordinary instructions still stop the VM: AVX2 gathers and
   masked moves on first touch, `VCVTPS2PH` stores, rotates through carry, `XSAVE` and `FXSAVE` images, `LDMXCSR`/`STMXCSR`, `INS`, and
-  locked operations that cross 16 bytes. So do unusual accesses to a hole; Linux programs should not reach one, but Windows may
-  write late during a device reset.
+  locked operations that cross 16 bytes, and a store or string element that crosses a page from one live mapping into another (two
+  allocations next to each other in a program's addresses are enough). So do unusual accesses to a hole; Linux programs should not
+  reach one, but Windows may write late during a device reset.
 - **The interpreter's second look at live memory is untested** (`interpret.rs` `pointer`). Only boot code runs there, and only a far
   return with one stack slot on a slow device register and the other in the window needs it.
 

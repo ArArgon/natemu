@@ -1860,8 +1860,8 @@ impl Prepared {
             if let Some(controller) = &self.hda {
                 controller.stop();
             }
-            if let Some(f) = &self.live_testdev {
-                f.stop();
+            if let Some(w) = &self.live_window {
+                w.stop();
             }
             let mut io_result = Ok(());
             for thread in io.into_iter().chain(ahci_thread).chain(hda_thread).chain(live_thread).chain(net) {

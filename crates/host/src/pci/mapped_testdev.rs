@@ -172,7 +172,7 @@ impl MappedTestDev {
         bars.publish(&config);
         Ok(Arc::new(MappedTestDev { config: Mutex::new(config), requests, bars, memory, view, live: live.map(Arc::new), resetting: AtomicBool::new(false), stalls: AtomicU64::new(0) }))
     }
-    /// The live window's thread: serves the mailbox until the run ends (`cancel`, or [`MappedTestDev::stop`]). It holds the VM busy, so a
+    /// The live window's thread: serves the mailbox until the run ends (`cancel`, or [`Window::stop`]). It holds the VM busy, so a
     /// guest whose vCPUs all halt for an answer is not ended.
     pub fn run(&self, vm: Vm, irqs: &crate::irq::Irqs, cancel: &AtomicBool) -> crate::Result<()> {
         let Some(window) = &self.live else { return Ok(()) };
@@ -263,10 +263,6 @@ impl MappedTestDev {
             self.memory.write_words(mail::DONE, &[last]);
         }
         Ok(())
-    }
-    /// The run is ending: [`MappedTestDev::run`] returns, also from a wait for the vCPUs.
-    pub fn stop(&self) {
-        self.live.iter().for_each(|w| w.stop());
     }
     /// The wrapping sum of the region's words, through the view.
     pub fn sum(&self) -> u64 {
