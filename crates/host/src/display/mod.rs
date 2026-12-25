@@ -25,8 +25,8 @@
 //!
 //! With `debug.display.memory_window_mib` the function also has a window for the Mac's GPU memory
 //! ([`crate::pci::live::Window`]), which needs a 64-bit BAR: BAR4-5 is the window, named to the driver as virtio-gpu's
-//! shared memory region 1 (host-visible memory), and the virtio structures sit in BAR3. Nothing maps memory there yet, so
-//! all of it reads all-ones. Off by default: installed guests keep the device they know.
+//! shared memory region 1 (host-visible memory), and the virtio structures sit in BAR3. Without 3D
+//! (`debug.display.venus`, [`venus`]) nothing maps memory there, so all of it reads all-ones. Off by default: installed guests keep the device they know.
 use crate::devices::{Access, mask};
 use crate::pci::configuration::PciConfiguration;
 use crate::pci::{BARS, Bar, BarKind, Bars, DeviceMemory, Function, live::Window};
