@@ -39,9 +39,10 @@ every access counted and logged). Needs fexc series23-m3 (completion records on 
   instruction's own access (LGDT: `system`) keep their typed refusals, uncounted; `--strict-unassigned` turns a load or
   store into the `unassigned` stop (counted).
 - `kicks`: 1-4 vCPUs loop `iterations` times over a counter read (each vCPU checks the values it gets increase) and a
-  sequence write (n-th write carries n) while host kickers stop each vCPU at random times (`--kicks` per vCPU): every vCPU
-  reaches its end, the device saw exactly `iterations` reads and writes from each (no access dropped or repeated by a
-  stop), no order error, no non-increasing counter value, kick accounting exact. Block sizes default and 1.
+  sequence write (n-th write carries n) while host kickers stop each vCPU at random times (`--kicks` per vCPU), then halt
+  until every kicker is done: every vCPU ends halted, the device saw exactly `iterations` reads and writes from each (no
+  access dropped or repeated by a stop), no order error, no non-increasing counter value, kick accounting exact. Block
+  sizes default and 1.
 - `contain`: a device reply with an unknown status (`--tamper mmio`) halts `bad_reply` with nothing committed (RIP and RAX
   at the instruction).
 - `xmc`: cross-modifying code at a device access (see `xmc`): old or new instruction, never a stop, exactly one access per
@@ -78,12 +79,12 @@ DATA_REGS = [0, 1, 2, 5, 7, 8, 9, 10, 11, 14, 15]   # never an address register 
 DRY = 'dry'                                          # as `launch`: no VM (`M3.groups` wants the names)
 
 
-def driver(host, runtime, fexc, text, work, extra=(), sets=(), launch=None):
+def driver(host, runtime, fexc, text, work, extra=(), sets=(), launch=None, timeout=600):
     if launch == DRY: return 0, None, 'dry'
     work.mkdir(parents=True, exist_ok=True)
     (work / 'program.txt').write_text(text)
     run = program_harness.execute(program_harness.command(host, runtime, fexc, work / 'program.txt', work, launch, sets,
-                                                          [*program_harness.CODE_SHAPE, *extra]), 600)
+                                                          [*program_harness.CODE_SHAPE, *extra]), timeout)
     return run.returncode, run.report, run.stderr[-4000:]
 
 
@@ -819,9 +820,16 @@ def run_cases(a, host, runtime, cases, report, key):
 
 # ---- kicks (exactly once under random stops, 1-4 vCPUs) ----------------------------------------------------------------
 def kick_program(n, iterations):
-    """Each vCPU: rcx iterations of a counter read (r10 counts values not above the previous one) and a sequence write
-    of its iteration number (r9)."""
-    body = ref.assemble(f'''
+    """Each vCPU, at CPL 3: rcx iterations of a counter read (r10 counts values not above the previous one) and a sequence
+    write of its iteration number (r9); then a SYSCALL to a HLT. A halted vCPU still takes kicks,
+    and the driver ends it once every kicker is done, so no kick is cut off however late a busy Mac runs the kickers."""
+    wrmsr = lambda index, value: f'mov ecx, {index:#x}\nmov eax, {value & 0xffffffff:#x}\nmov edx, {value >> 32:#x}\nwrmsr\n'
+    halt = CODE + 0x1000
+    # EFER.SCE, STAR, LSTAR
+    start = ref.assemble('mov ecx, 0xc0000080\nrdmsr\nor eax, 1\nwrmsr\n' + wrmsr(0xc0000081, 0x23 << 48 | 0x10 << 32)
+                         + wrmsr(0xc0000082, halt) + f'mov ecx, {iterations}')
+    body = start + ref.assemble(f'''
+        nop
         mov r11, -1
     1:  mov eax, dword ptr [rbx + {0xf00}]
         lea r12, [r11 + 1]
@@ -833,30 +841,31 @@ def kick_program(n, iterations):
         inc r9
         dec rcx
         jnz 1b
-        cmp r11, r11''')
-    text = f'body {CODE:#x} {body.hex()}\n{mmio_lines()}'
+        syscall''')
+    text = f'body {CODE:#x} {body.hex()}\nbody {halt:#x} f4\n{mmio_lines()}'
     for v in range(n):
-        text += f'cpu\nrip {CODE:#x}\nrflags 0\n{regs(rcx=iterations)}\n'
+        text += f'cpu\nrip {CODE:#x}\nrflags 0\ncpl 0\nswitch {CODE + len(start):#x} 3\n{regs()}\n'
     return text
 
 
 def kicks(a, host, runtime, report):
-    failures, runs = [], []
+    failures, runs, rc = [], [], 0
     for n in a.cpus:
         for block in (None, 1):
             extra = [x for v in range(n) for x in ('--kick-vcpu', v)] + ['--kicks', a.kicks] + ([block] if block else [])
-            rc, out, err = driver(host, runtime, a.fexc, kick_program(n, a.iterations), a.out / 'kicks' / f'{n}-{block}', extra, launch=a.launch)
+            if rc == 'timeout': break          # a lost kick: its kicker waits for ever, here and in every other run
+            rc, out, err = driver(host, runtime, a.fexc, kick_program(n, a.iterations), a.out / 'kicks' / f'{n}-{block}', extra, launch=a.launch, timeout=60)
             problems = []
             if out is None: problems.append(f'driver {rc}: {err}')
             else:
                 dev = out['devices'][0]
                 for v, c in enumerate(out['cpus']):
-                    if c['stop'] != 'reached': problems.append(f"cpu{v} stop {c['stop']} {c['reason']}")
+                    if c['stop'] != 'resident' or not c['reason'].startswith('halted '): problems.append(f"cpu{v} stop {c['stop']} {c['reason']}")
                     g = [int(x, 0) for x in c['gpr']]
                     if g[9] != a.iterations or g[10] != 0: problems.append(f'cpu{v} r9 {g[9]} r10 {g[10]}')
                     if dev['reads'][v] != a.iterations or dev['writes'][v] != a.iterations or c['mmio']['completed'] != 2 * a.iterations:
                         problems.append(f"cpu{v} device reads {dev['reads'][v]} writes {dev['writes'][v]} completed {c['mmio']['completed']} != {a.iterations}")
-                    problems += [f'cpu{v} {p}' for p in kick_checks(c, a.kicks)]
+                    problems += [f'cpu{v} {p}' for p in kick_checks(c, a.kicks + 1)]     # and the driver's own, to end it
                 if dev['order_errors']: problems.append(f"{dev['order_errors']} order errors")
                 stops = [c['kicks']['stops'] for c in out['cpus']]
                 runs.append({'cpus': n, 'block': block, 'stops': stops})
