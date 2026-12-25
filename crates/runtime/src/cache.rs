@@ -7018,6 +7018,11 @@ pub fn drop_writable(gpa: u64) -> Result<bool, natemu_abi::shadow::Error> {
 /// (a peer waiting for this vCPU to drop its writable shadows waits for the counter to change).
 pub fn shadows_reset() {
     split_word(3 + vcpu()).store(0, SeqCst);
+    // (Only this vCPU writes it; tested first, so a VM without a live window never shares the line for it.)
+    let live = &live_regions().held[vcpu()];
+    if live.load(SeqCst) != 0 {
+        live.store(0, SeqCst);
+    }
     clear_own(area::WRITABLE_PAGES);
     resets(vcpu()).fetch_add(1, SeqCst);
 }

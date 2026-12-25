@@ -102,6 +102,9 @@
 [devices-live-rate/live-rate-4cpu]
   live-rate
 
+[devices-live/live-late-4cpu]
+  live-late
+
 [devices-live/live-map-1cpu]
   live-map
 
@@ -116,6 +119,18 @@
 
 [devices-live/live-map-break-halted]
   live-map
+
+[devices-live/live-move-1cpu]
+  live-move
+
+[devices-live/live-move-4cpu]
+  live-move
+
+[devices-live/live-reset-4cpu]
+  live-reset
+
+[devices-live/live-stop-4cpu]
+  live-stop
 
 [devices-pci/display-probe]
   display-probe

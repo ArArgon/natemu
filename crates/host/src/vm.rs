@@ -167,15 +167,15 @@ pub struct MappingPlan {
     pub ipa_bits: u32,
     pub maps: Vec<(u64, u64)>,
     pub aliases: Vec<(u64, u64)>,
-    /// Live device memory's IPA pool (`LIVE_BYTES` from here), in a VM with a live window: nothing behind it at launch.
-    pub live: Option<u64>,
+    /// Live device memory's IPA pool, in a VM with a live window: its IPA and length, nothing behind it at launch.
+    pub live: Option<(u64, u64)>,
 }
 impl MappingPlan {
-    /// This plan with the live pool after everything else, 1 GiB-aligned (its alias is 1 GiB blocks).
-    fn with_live(mut self, backing_end: u64) -> Self {
+    /// This plan with a live pool of `len` bytes after everything else, 1 GiB-aligned (its alias is 1 GiB blocks).
+    fn with_live(mut self, backing_end: u64, len: u64) -> Self {
         let end = self.maps.last().map_or(backing_end, |&(ipa, len)| ipa + len).next_multiple_of(1 << 30);
-        self.live = Some(end);
-        self.ipa_bits = 64 - (end + natemu_abi::execution::LIVE_BYTES - 1).leading_zeros();
+        self.live = Some((end, len));
+        self.ipa_bits = 64 - (end + len - 1).leading_zeros();
         self
     }
 }
@@ -201,8 +201,8 @@ impl Machine {
     /// The VM mapping `memory` at `IPA` and each of `mapped` (at most `MAX_MAPPED_REGIONS`, `MAX_MAPPED_BYTES` together)
     /// where [`mapping_plan`] places it, read/write and never executable. Only through `execution::Backing::machine`,
     /// which also writes the resident's aliases of the regions (from [`Machine::mapping`]).
-    /// `live`: also reserves the live pool ([`MappingPlan::live`]).
-    pub(crate) fn create(memory: std::sync::Arc<Memory>, mapped: &[std::sync::Arc<crate::pci::DeviceMemory>], live: bool) -> Result<Self> {
+    /// `live`: also reserves the pool of a live window that long ([`MappingPlan::live`]).
+    pub(crate) fn create(memory: std::sync::Arc<Memory>, mapped: &[std::sync::Arc<crate::pci::DeviceMemory>], live: Option<u64>) -> Result<Self> {
         use natemu_abi::execution::{MAX_MAPPED_BYTES, MAX_MAPPED_REGIONS};
         let lens: Vec<u64> = mapped.iter().map(|m| m.len()).collect();
         if lens.len() > MAX_MAPPED_REGIONS || lens.iter().sum::<u64>() > MAX_MAPPED_BYTES {
@@ -214,8 +214,8 @@ impl Machine {
         }
         let end = IPA + memory.1 as u64;
         let mut plan = mapping_plan(end, &lens);
-        if live {
-            plan = plan.with_live(end);
+        if let Some(len) = live {
+            plan = plan.with_live(end, len);
         }
         unsafe {
             let config = hv_vm_config_create();
@@ -231,7 +231,13 @@ impl Machine {
             .and_then(|()| match bits {
                 b if b <= default => Ok(()),
                 b if b <= max => hv(hv_vm_config_set_ipa_size(config, b), "set IPA size"),
-                b => Err(format!("backing needs {b} IPA bits; HVF allows {max}")),
+                b => Err(match live {
+                    Some(len) => format!(
+                        "a {} MiB live memory window beside the guest's memory needs {b} address bits; this Mac allows a VM {max}",
+                        len >> 20
+                    ),
+                    None => format!("backing needs {b} IPA bits; HVF allows {max}"),
+                }),
             });
             if let Err(e) = sized {
                 os_release(config);
@@ -323,13 +329,13 @@ impl Machine {
     /// # Safety
     /// The memory stays mapped in this process until [`Machine::unmap_live`] of the same range, or the VM's end.
     pub(crate) unsafe fn map_live(&self, pool: u64, address: *const u8, len: u64) -> Result<()> {
-        let ipa = self.plan.live.ok_or("no live pool")? + pool;
+        let ipa = self.plan.live.ok_or("no live pool")?.0 + pool;
         hv(unsafe { hv_vm_map(address.cast(), ipa, len as usize, READ | WRITE) }, "hv_vm_map live memory")
     }
     /// Takes that mapping away. A vCPU that still reaches it leaves the VM with an abort, which ends the run: only inside
     /// `execution::Backing::revoke`.
     pub(crate) fn unmap_live(&self, pool: u64, len: u64) -> Result<()> {
-        let ipa = self.plan.live.ok_or("no live pool")? + pool;
+        let ipa = self.plan.live.ok_or("no live pool")?.0 + pool;
         hv(unsafe { hv_vm_unmap(ipa, len as usize) }, "hv_vm_unmap live memory")
     }
     /// Configures SPIs `spis` as host doorbells: group 1, edge-triggered, priority 0x80, enabled (one register write

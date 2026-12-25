@@ -1741,7 +1741,6 @@ impl Prepared {
         let sampling = AtomicBool::new(crate::perf::on());
         // EL0 sampler: its ringing and drain threads end once every vCPU has.
         let sampler_done = AtomicBool::new(false);
-        let live_stopped = AtomicBool::new(false);
         let (supervision, io_result) = std::thread::scope(|scope| {
             let io: Vec<_> = self
                 .virtio
@@ -1785,12 +1784,11 @@ impl Prepared {
                     result
                 })
             });
-            let live_stopped = &live_stopped;
             let live_thread = self.live_testdev.as_ref().map(|f| {
                 scope.spawn(|| {
                     let vm = crate::pci::live::Vm { backing, machine: &machine, stops: &stops };
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        f.run(vm, &self.irqs, &self.cancel, live_stopped)
+                        f.run(vm, &self.irqs, &self.cancel)
                     }))
                     .unwrap_or_else(|_| Err("live test device panicked".into()));
                     if result.is_err() {
@@ -1855,7 +1853,9 @@ impl Prepared {
             if let Some(controller) = &self.hda {
                 controller.stop();
             }
-            live_stopped.store(true, SeqCst);
+            if let Some(f) = &self.live_testdev {
+                f.stop();
+            }
             let mut io_result = Ok(());
             for thread in io.into_iter().chain(ahci_thread).chain(hda_thread).chain(live_thread).chain(net) {
                 let result = thread

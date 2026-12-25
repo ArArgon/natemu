@@ -51,28 +51,36 @@ impl Drop for CancelPending<'_> {
     }
 }
 
-/// Which vCPUs [`Backing::revoke`] asks to drop their shadows: all of them, but for the test device's controls, which show
-/// that a missing drop is caught.
+/// Which vCPUs [`Backing::revoke`] asks to drop their shadows: those that may hold one of the window
+/// ([`cache::LiveRegions::held`]), but for the test device's controls, which show that a missing drop is caught.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Drops {
-    All,
+    Needed,
     None,
     NotHalted,
 }
 /// Why [`Backing::revoke`] did not finish.
 #[derive(Debug)]
 pub(crate) enum Revoked {
+    /// The request names something that is not there: nothing has changed.
+    Refused(String),
     /// The vCPUs did not all park in time: nothing has changed.
-    NotParked(String),
+    NotParked,
+    /// The run is ending: nothing has changed, and no vCPU will reach the memory again.
+    Stopping,
     /// The change itself failed: fatal to the VM.
     Failed(String),
 }
 /// A finished [`Backing::revoke`]: the wait for the vCPUs, the time they were held after it, and how many were in a HLT.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Pause {
     pub admit: Duration,
     pub held: Duration,
     pub halted: u32,
+    /// vCPUs asked to drop their shadows.
+    pub asked: u32,
+    /// Mappings taken away (`pci::live` counts them).
+    pub unmapped: u64,
 }
 
 /// Copies occur in order, including overlapping guest destinations. The caller owns every buffer;
@@ -604,40 +612,45 @@ impl Backing {
         })
     }
 
-    /// Parks every vCPU, asks each to drop all its shadows, runs `change` (which removes live mappings), and releases them:
+    /// Parks every vCPU, asks those that used the live window to drop all their shadows ([`Drops`]), runs `change` (which removes live mappings), and releases them:
     /// no vCPU touches the guest again before its drop (a parked or waking vCPU serves it in `io_checkpoint`). As
     /// [`Backing::copy_guest`]'s caller, an independent device thread, holding no lock a vCPU's exit needs and keeping the
-    /// VM busy. [`Revoked::NotParked`]: nothing has changed.
+    /// VM busy. [`Revoked::NotParked`]: nothing has changed. `stopping` ends the wait early ([`Revoked::Stopping`]): a vCPU
+    /// whose run has ended never parks.
     pub(crate) fn revoke(
         &self,
         machine: &Machine,
         stops: &Stops,
         timeout: Duration,
         drops: Drops,
+        stopping: &dyn Fn() -> bool,
         change: impl FnOnce() -> Result<()>,
     ) -> std::result::Result<Pause, Revoked> {
         let began = Instant::now();
         let deadline = began + timeout;
-        let mut sequence = self.lock_epoch(None, deadline).map_err(Revoked::NotParked)?;
+        let refused = |_| if stopping() { Revoked::Stopping } else { Revoked::NotParked };
+        let mut sequence = self.lock_epoch(stopping, deadline).map_err(refused)?;
         let epoch = *sequence + 1;
         *sequence = epoch;
         let release = Release { memory: &self.memory, epoch };
         word(&self.memory, offset_of!(IoWindow, request)).store(epoch, SeqCst);
         // As `window_with_flush`: either we see a vCPU leave its HLT, or it sees our request.
         unsafe { std::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
-        self.admit(epoch, None, deadline, |v, acknowledged| stops.kick_if_needed(machine, v, !acknowledged))
-            .map_err(Revoked::NotParked)?;
+        self.admit(epoch, stopping, deadline, |v, acknowledged| stops.kick_if_needed(machine, v, !acknowledged))
+            .map_err(refused)?;
         let parked = Instant::now();
-        let mut halted = 0;
+        let (mut halted, mut asked) = (0, 0);
+        let live = super::live_regions(&self.memory);
         for v in 0..self.n {
             let asleep = self.halted(v);
             halted += u32::from(asleep);
             if match drops {
-                Drops::All => true,
+                Drops::Needed => live.held[v].load(SeqCst) != 0,
                 Drops::None => false,
                 Drops::NotHalted => !asleep,
             } {
                 record_word(&self.memory, v, None).fetch_or(cache::SHADOWS, SeqCst);
+                asked += 1;
             }
         }
         // The accesses made before parking complete before the memory goes.
@@ -645,7 +658,7 @@ impl Backing {
         let changed = change();
         drop(release);
         changed.map_err(Revoked::Failed)?;
-        Ok(Pause { admit: parked - began, held: parked.elapsed(), halted })
+        Ok(Pause { admit: parked - began, held: parked.elapsed(), halted, asked, unmapped: 0 })
     }
 
     /// The window protocol: validate, take the epoch lock, announce an epoch, wait for every
@@ -698,7 +711,8 @@ impl Backing {
         kick: impl FnMut(usize, bool) -> Result<bool>,
     ) -> Result<()> {
         let locking = Instant::now();
-        let mut sequence = self.lock_epoch(permit, deadline)?;
+        let canceled = || permit.is_some_and(CopyPermit::canceled);
+        let mut sequence = self.lock_epoch(&canceled, deadline)?;
         let announced = Instant::now();
         let epoch = sequence
             .checked_add(1)
@@ -715,7 +729,7 @@ impl Backing {
         word(&self.memory, offset_of!(IoWindow, request)).store(epoch, SeqCst);
         // Pair with HLT withdrawal: either we see it leave, or it sees our request before RAM access.
         unsafe { std::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
-        self.admit(epoch, permit, deadline, kick)?;
+        self.admit(epoch, &canceled, deadline, kick)?;
         let admitted = Instant::now();
         #[cfg(feature = "io-test-hooks")]
         super::io_test::point(&self.memory, cache::io_test::BEFORE_GRANT);
@@ -1018,11 +1032,11 @@ impl Backing {
     /// Take the window sequence, polling so cancellation and the deadline still apply.
     fn lock_epoch(
         &self,
-        permit: Option<&CopyPermit>,
+        canceled: &dyn Fn() -> bool,
         deadline: Instant,
     ) -> Result<std::sync::MutexGuard<'_, u64>> {
         loop {
-            if permit.is_some_and(CopyPermit::canceled) {
+            if canceled() {
                 return Err("I/O window canceled".into());
             }
             match self.io_epoch.try_lock() {
@@ -1044,12 +1058,12 @@ impl Backing {
     fn admit(
         &self,
         epoch: u64,
-        permit: Option<&CopyPermit>,
+        canceled: &dyn Fn() -> bool,
         deadline: Instant,
         mut kick: impl FnMut(usize, bool) -> Result<bool>,
     ) -> Result<()> {
         for v in 0..self.n {
-            if permit.is_some_and(CopyPermit::canceled) {
+            if canceled() {
                 return Err("I/O window canceled".into());
             }
             let ready = acknowledged_or_halted(&self.memory, v, epoch);
@@ -1058,7 +1072,7 @@ impl Backing {
             }
         }
         loop {
-            if permit.is_some_and(CopyPermit::canceled) {
+            if canceled() {
                 return Err("I/O window canceled".into());
             }
             if Instant::now() >= deadline {

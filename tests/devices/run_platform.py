@@ -50,6 +50,7 @@ MAPPED_FILL = 0x0123_4567_89AB_CDEF
 MAPPED_NEW = 0x10_0000_0000 - MAPPED_REGION
 MAPPED_TOOL = 'bin/mapped-tool'
 LIVE_MAP = 'bin/live_map'
+LIVE_OTHER = 0xC_0000_0000               # where live-move moves the 1 GiB window: 48 GiB, inside the 64-bit window above RAM
 # Read back at the old base after the move with devmem's 8-byte loads (it is a device page there, where natemu refuses
 # string forms: a copy through write() would stop unsupported_mmio): each must be all-ones.
 MAPPED_OLD_OFFSETS = (0, 0x1000, 0x1_0000, MAPPED_REGION - 8)
@@ -473,7 +474,7 @@ live_function() {
   echo 1 > "$dev/enable" || fail enable
   bar=0
   while test $bar -lt 6 && read -r start end flags; do eval "bar$bar=$start"; bar=$((bar + 1)); done < "$dev/resource"
-  echo "PLATFORM-LIVE-BARS $bar0 $bar3"
+  echo "PLATFORM-LIVE-BARS $bar0 $bar2 $bar3"
 }
 case_live_map() {
   live_function
@@ -481,6 +482,28 @@ case_live_map() {
   for item in $cmdline; do case "$item" in live_rounds=*) rounds=${item#*=};; live_drops=*) drops=${item#*=};; esac; done
   /@LIVE_MAP@ check "$bar0" "$bar3" "$rounds" "$drops" || fail "live_map exit $?"
   pass
+}
+case_live_move() {
+  live_function
+  /@LIVE_MAP@ move "$bar0" "$bar3" "$dev/config" @LIVE_OTHER@ || fail "live_map exit $?"
+  pass
+}
+case_live_reset() {
+  live_function
+  /@LIVE_MAP@ reset "$bar0" "$bar3" "$bar2" || fail "live_map exit $?"
+  pass
+}
+case_live_late() {
+  live_function
+  /@LIVE_MAP@ late "$bar0" "$bar3" "$bar2" || fail "live_map exit $?"
+  pass
+}
+# (PM1a_CNT at B004H: SLP_EN with SLP_TYP 0, natemu's S5: crates/host/src/pm.rs.)
+case_live_stop() {
+  live_function
+  drain_console || fail console-drain
+  /@LIVE_MAP@ stop "$bar0" "$bar3" "$bar2" b004 2000
+  fail "live_map exit $?"
 }
 case_live_rate() {
   live_function
@@ -553,6 +576,10 @@ case "$name" in
   pci-multibar) case_pci_multibar;;
   mapped-bar) case_mapped_bar;;
   live-map) case_live_map;;
+  live-move) case_live_move;;
+  live-reset) case_live_reset;;
+  live-late) case_live_late;;
+  live-stop) case_live_stop;;
   live-rate) case_live_rate;;
   display-probe) case_display_probe;;
   pvpanic-panic) case_pvpanic_panic;;
@@ -562,7 +589,7 @@ case "$name" in
 esac
 fail "case $name returned"
 '''.replace('@KVER@', netboot_guest.KVER).replace('@CAPABILITY@', PVPANIC_CAPABILITY).replace('@MOUSE_PHYS@', PS2_MOUSE_PHYS) \
-   .replace('@MAPPED_SUBSYSTEM@', MAPPED_SUBSYSTEM).replace('@LIVE_MAP@', LIVE_MAP) \
+   .replace('@MAPPED_SUBSYSTEM@', MAPPED_SUBSYSTEM).replace('@LIVE_MAP@', LIVE_MAP).replace('@LIVE_OTHER@', hex(LIVE_OTHER)) \
    .replace('@MAPPED_FILL@', hex(MAPPED_FILL)).replace('@MAPPED_NEW@', hex(MAPPED_NEW)).replace('@MAPPED_TOOL@', MAPPED_TOOL) \
    .replace('@MAPPED_REGION_HEX@', f'{MAPPED_REGION:x}') \
    .replace('@MAPPED_OLD_OFFSETS@', ' '.join(map(str, MAPPED_OLD_OFFSETS))).replace('@DISPLAY_ID@', DISPLAY_ID)
@@ -799,6 +826,39 @@ def judge_live_break(run: Run) -> list:
     if LIVE_STOP not in run.stderr: errors.append(f'no {LIVE_STOP!r} on standard error: the missing drop was not caught')
     if 'PLATFORM-LIVE-BARS' not in run.serial: errors.append('the VM stopped before the test began')
     return errors
+
+
+# Per round of live_map's move, reset and late (its *_step functions): the pauses and the mappings they took away. (late's refused
+# unmap is no pause.)
+LIVE_ROUND = {'live-move': (1, 1), 'live-reset': (3, 1026), 'live-late': (1, 1)}
+
+
+def judge_live_steps(run: Run) -> list:
+    """Every read as expected, and as many pauses as there should be: a device reset takes 1024 mappings away in one. Only a move
+    of the window may move the region table (decoding off, and on again); S5."""
+    errors = common(run) + [f'guest: {line}' for line in re.findall(r'^LIVE-WRONG .*$', run.serial, re.M)]
+    done, reports = re.findall(r'^LIVE-DONE (\S+) cpus=(\d+) rounds=(\d+) reads=(\d+) wrong=(\d+)$', run.serial, re.M), LIVE_LINE.findall(run.stderr)
+    if len(done) != 1 or len(reports) != 1:
+        return errors + [f'{len(done)} LIVE-DONE lines and {len(reports)} host reports, expected one each']
+    rounds, reads, wrong, host = int(done[0][2]), int(done[0][3]), int(done[0][4]), json.loads(reports[0])
+    pauses, unmaps = (rounds * n for n in LIVE_ROUND[run.case])
+    if (done[0][0], int(done[0][1])) != (run.case.removeprefix('live-'), run.vcpus): errors.append(f'ran {done[0][:2]}')
+    if wrong or not reads: errors.append(f'{wrong} wrong of {reads}')
+    if (host['pauses'], host['unmaps']) != (pauses, unmaps):
+        errors.append(f'{host["pauses"]} pauses took {host["unmaps"]} mappings away, expected {pauses} and {unmaps}')
+    # reset's last mapping is one CPU's alone.
+    if run.case == 'live-reset' and not pauses <= host['asked_to_drop'] < pauses * run.vcpus:
+        errors.append(f'{host["asked_to_drop"]} vCPUs asked to drop their shadows in {pauses} pauses: not only those that used the window')
+    if bool(host['region_seq_moved']) != (run.case == 'live-move'): errors.append(f'the region table moved by {host["region_seq_moved"]}')
+    return errors + host_ending.stopped(run, 'natemu: Power(1)', 0)
+
+
+def judge_live_stop(run: Run) -> list:
+    """Powered off while an unmap waited for a vCPU that was busy for a second: the VM ends as ever, not after the unmap's 4 s."""
+    errors = common(run)
+    if 'LIVE-STOPPING wrong=0' not in run.serial: errors.append('the guest never got to the power-off')
+    if run.after_trigger is None or run.after_trigger > 3: errors.append(f'the VM ended {run.after_trigger} s after the trigger, expected at most 3')
+    return errors + host_ending.stopped(run, 'natemu: Power(1)', 0)
 
 
 def judge_live_rate(run: Run) -> list:
@@ -1068,6 +1128,10 @@ CASES = {
     'mapped-bar': Case((), judge_mapped_bar),
     'live-map': Case((), judge_live_map),
     'live-rate': Case((), judge_live_rate),
+    'live-move': Case((), judge_live_steps),
+    'live-reset': Case((), judge_live_steps),
+    'live-late': Case((), judge_live_steps),
+    'live-stop': Case((), judge_live_stop),
     'display-probe': Case((), judge_display_probe),
     'pvpanic-panic': Case(('panic=0',), judge_pvpanic_panic),
     'platform': Case((), judge_platform),

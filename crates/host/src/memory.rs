@@ -515,12 +515,12 @@ pub(crate) fn mapped_spans(plan: &crate::vm::MappingPlan) -> Vec<Span> {
         .collect()
 }
 
-/// The resident's alias of the live pool at IPA `ipa` (`execution::LIVE_VA`), in the address space of the owner whose block
+/// The resident's alias of the live pool of `len` bytes at IPA `ipa` (`execution::LIVE_VA`), in the address space of the owner whose block
 /// starts at `window`: EL1 read/write 1 GiB blocks in its level-1 table, never executable, whatever is behind the pool.
-pub(crate) fn map_live(memory: &Memory, window: usize, ipa: u64) {
-    use natemu_abi::execution::{LIVE_BYTES, LIVE_VA};
-    assert!(ipa % (1 << 30) == 0);
-    for g in 0..LIVE_BYTES >> 30 {
+pub(crate) fn map_live(memory: &Memory, window: usize, (ipa, len): (u64, u64)) {
+    use natemu_abi::execution::{LIVE_VA, MAX_LIVE_BYTES};
+    assert!(ipa % (1 << 30) == 0 && len <= MAX_LIVE_BYTES);
+    for g in 0..len.div_ceil(1 << 30) {
         let entry = 1 + ((LIVE_VA - PRIVATE) >> 30) + g;
         memory.word(window + 0x12000 + 8 * entry as usize, (ipa + (g << 30)) | BLOCK | Rights::Data.protection());
     }

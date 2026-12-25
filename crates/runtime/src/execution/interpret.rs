@@ -472,6 +472,7 @@ fn execute(s: &mut State, paging: Option<paging::Control>, i: &Insn) -> Result<(
         paging,
         pages: [[0; 2]; 4],
         aliases: [0; 4],
+        hole: [u64::MAX; 2],
         data: true,
         count: 0,
         stopped: [0; 2],
@@ -602,6 +603,8 @@ struct Mem<'a> {
     pages: [[u64; 2]; 4],
     /// For a [`MAPPED`] page of `pages`, the resident's alias of it (the region's, found by the check).
     aliases: [u64; 4],
+    /// What a page of live memory taken away reads as ([`Mem::pointer`]).
+    hole: [u64; 2],
     /// The core's data accesses (true), which may be [`MAPPED`]; a resident operation's (descriptor tables, far
     /// transfers' and deliveries' frames: `transitions`) stop at a mapped page as at a device's, as translated code's
     /// system transactions do (`segments::copy`'s `system` stop).
@@ -641,7 +644,7 @@ impl Mem<'_> {
         }
     }
     /// The resident's pointer to `n` bytes of guest RAM or ROM (the firmware image, legacy ROM, or PAM shadow RAM) at `gpa`.
-    fn pointer(&self, gpa: u64, n: u8) -> *mut u8 {
+    fn pointer(&mut self, gpa: u64, n: u8) -> *mut u8 {
         if let Some(p) = ram_and_roms().range(gpa, u64::from(n)) {
             return p;
         }
@@ -652,7 +655,20 @@ impl Mem<'_> {
             return p;
         }
         match (0..self.count).find(|&k| self.pages[k][1] == page | MAPPED) {
-            Some(k) if (gpa & 4095) + u64::from(n) <= 4096 => (self.aliases[k] + (gpa & 4095)) as *mut u8,
+            Some(k) if (gpa & 4095) + u64::from(n) <= 4096 => {
+                let mut alias = self.aliases[k];
+                // Live device memory: an earlier access of this instruction may have waited in a device request, where an
+                // unmap takes the memory away and resets this vCPU's shadows. Then the page is looked up again; gone, it is
+                // a hole: all-ones, and a store goes nowhere. (A fixed region's alias stays valid for the VM's life.)
+                if alias >= natemu_abi::execution::LIVE_VA && self.s.shadow_generation != self.generation {
+                    let Some(r) = mmio::mapped(page) else {
+                        self.hole = [u64::MAX; 2];
+                        return (&raw mut self.hole).cast();
+                    };
+                    alias = r.alias + (page - r.base);
+                }
+                (alias + (gpa & 4095)) as *mut u8
+            }
             _ => halt(self.s, stop::INTERP_BUG), // a RAM page whose bytes are not: a classification bug
         }
     }
@@ -660,7 +676,7 @@ impl Mem<'_> {
     fn single(linear: u32, size: u8) -> bool {
         (linear & 15) + u32::from(size) <= 16
     }
-    fn byte(&self, linear: u32) -> u32 {
+    fn byte(&mut self, linear: u32) -> u32 {
         match self.page(linear) {
             (g, RAM | ROM | MAPPED) => {
                 let p = self.pointer(g | u64::from(linear & 4095), 1);

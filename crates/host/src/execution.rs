@@ -138,12 +138,12 @@ impl Backing {
     }
     /// [`Backing::machine`], with the pool and alias of live device memory for a window of `live` bytes.
     pub fn machine_with(&self, mapped: &[Arc<crate::pci::DeviceMemory>], live: Option<u64>) -> Result<Machine> {
-        let machine = Machine::create(self.memory.clone(), mapped, live.is_some())?;
-        if let (Some(ipa), Some(len)) = (machine.mapping().live, live) {
+        let machine = Machine::create(self.memory.clone(), mapped, live)?;
+        if let Some(pool) = machine.mapping().live {
             for v in 0..self.n {
-                crate::memory::map_live(&self.memory, v * self.stride, ipa);
+                crate::memory::map_live(&self.memory, v * self.stride, pool);
             }
-            live_regions(&self.memory).len.store(len, SeqCst);
+            live_regions(&self.memory).len.store(pool.1, SeqCst);
             // Nonzero from the start, as with a fixed region: the residents then look, and notice the window's moves.
             self.mapped_regions().bump();
         }

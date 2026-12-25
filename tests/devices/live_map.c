@@ -4,6 +4,10 @@
  *
  *   live_map check BAR0 WINDOW ROUNDS DROPS    the safety rounds
  *   live_map rate BAR0 WINDOW                  how much unmapping slows the other CPUs' work
+ *   live_map move BAR0 WINDOW CONFIG OTHER     moves the window between WINDOW and OTHER through the function's config file
+ *   live_map reset BAR0 WINDOW BAR2            fills the table, tries what must be refused, and resets the device
+ *   live_map late BAR0 WINDOW BAR2             an unmap that cannot park every CPU in time, then again
+ *   live_map stop BAR0 WINDOW BAR2 PORT VALUE  powers off (VALUE to PORT) while an unmap waits for a CPU that does not park
  *
  * check: one thread pinned to each CPU. Each round maps a new object at a new 4 KiB-aligned offset, beside a neighbour that stays
  * for the whole run; every thread reads it; CPU 0 and the Mac write and check each other's patterns; then, while CPU 0 has it
@@ -19,12 +23,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/io.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
 enum { REQUEST = 0, OP = 1, DONE = 8, RESULT = 9 };                     /* words of BAR0 */
+enum { RESET = 3, STALL = 4 };                                           /* words of BAR2 */
 enum { MAP = 1, EXCHANGE = 2, UNMAP = 3, BEGIN = 4, END = 5 };
 enum part { HALT, READ, MOVS, SWITCH, TIMER, PARTS };
 #define PAGE 4096u
@@ -33,7 +40,7 @@ enum part { HALT, READ, MOVS, SWITCH, TIMER, PARTS };
 #define WORDS (LEN / 8)
 #define NEAR (3 * PAGE)                                                  /* the neighbour's offset */
 #define SLOTS 24u                                                        /* offsets the rounds move through, 4 KiB apart */
-#define SPAN (NEAR + LEN + (SLOTS + PAGES) * PAGE)
+#define SPAN ((2 * 1024 + 2) * PAGE)
 #define ONES (~0ull)
 #define MOVS_BYTES (4u << 20)
 
@@ -244,6 +251,136 @@ static int rate(void) {
     return wrong != 0;
 }
 
+/* What follows: every CPU's thread does `step(cpu, round, k)` for k = 0.. in lockstep; a step that is CPU 0's alone is the others' wait. */
+static volatile uint64_t *other, *control;
+static int config = -1;
+static uint64_t window_at, other_at;
+static int steps;
+static void (*step)(int cpu, int round, int k);
+static void *lockstep(void *arg) {
+    int cpu = (int)(intptr_t)arg;
+    pin(cpu);
+    for (int r = 0; r < rounds; r++) for (int k = 0; k < steps; k++) { meet(); step(cpu, r, k); }
+    meet();
+    return NULL;
+}
+static int run_steps(const char *name, int n, int count, void (*f)(int, int, int)) {
+    pthread_t t[64];
+    rounds = n; steps = count; step = f;
+    ask(BEGIN, 0, 0, 0, 0);
+    for (int c = 1; c < cpus; c++) if (pthread_create(&t[c], NULL, lockstep, (void *)(intptr_t)c)) die("pthread_create");
+    lockstep(NULL);
+    for (int c = 1; c < cpus; c++) pthread_join(t[c], NULL);
+    ask(END, 0, 0, 0, 0);
+    printf("LIVE-DONE %s cpus=%d rounds=%d reads=%llu wrong=%llu\n", name, cpus, n, (unsigned long long)reads, (unsigned long long)wrong);
+    return wrong != 0;
+}
+static void all_words(volatile uint64_t *at, uint64_t seed, int hole, const char *what) {
+    for (unsigned k = 0; k < WORDS; k += hole ? 97 : 1) expect(at[k], hole ? ONES : word(seed, k), what, k);
+}
+static void put(int at, const void *data, size_t n) { if (pwrite(config, data, n, at) != (ssize_t)n) die("config write"); }
+
+/* move: the other CPUs read the old address all the while: its data, then all-ones for good. */
+static void move_step(int cpu, int round, int k) {
+    volatile uint64_t *from = (round & 1 ? other : window) + NEAR / 8, *to = (round & 1 ? window : other) + NEAR / 8;
+    uint64_t at = round & 1 ? window_at : other_at, seed = 0x1234567 + round, last = seed + 1;
+    static uint16_t command;
+    switch (k) {
+    case 0: if (!cpu) { expect(ask(MAP, NEAR, LEN, seed, 0), 0, "map", 0); atomic_store(&unmapped, 0); } break;
+    case 1: all_words(from, seed, 0, "before the move"); all_words(to, 0, 1, "where it goes"); break;
+    case 2:
+        if (cpu) {
+            while (!atomic_load(&unmapped)) { uint64_t v = from[7]; if (v != ONES) expect(v, word(seed, 7), "during the move", 7); }
+        } else {
+            uint32_t low = (uint32_t)at | 0xc, high = (uint32_t)(at >> 32);
+            if (pread(config, &command, 2, 4) != 2) die("config read");
+            uint16_t off = command & ~2;
+            put(4, &off, 2);
+            all_words(from, 0, 1, "decoding off");
+            put(0x1c, &low, 4);
+            put(0x20, &high, 4);
+            put(4, &command, 2);
+            atomic_store(&unmapped, 1);
+        }
+        break;
+    case 3: all_words(from, 0, 1, "the old address"); all_words(to, seed, 0, "the new address"); break;
+    case 4: if (!cpu) { expect(ask(EXCHANGE, NEAR, LEN, seed, last), 0, "the Mac's view", 0); } break;
+    case 5: all_words(to, last, 0, "the Mac's data there"); break;
+    case 6: if (!cpu) expect(ask(UNMAP, NEAR, LEN, 0, 0), 0, "unmap", 0); break;
+    default: all_words(to, 0, 1, "unmapped there"); all_words(from, 0, 1, "and still gone here");
+    }
+}
+
+/* reset: 1024 mappings of 4 KiB, 8 KiB apart. */
+#define MANY 1024u
+static void reset_step(int cpu, int round, int k) {
+    uint64_t seed = 0x77 + ((uint64_t)round << 40);
+    switch (k) {
+    case 0:
+        if (cpu) break;
+        for (uint64_t i = 0; i < MANY; i++) { uint64_t m = i * 5 % MANY; expect(ask(MAP, m * 2 * PAGE, PAGE, seed + m, 0), 0, "map", m); }
+        expect(ask(MAP, 2 * MANY * PAGE, PAGE, 0, 0), 3, "a full table", 0);
+        break;
+    case 1: case 3:
+        for (uint64_t m = 0; m < MANY; m++) {
+            uint64_t w = (m + cpu) % 512;
+            expect(window[m * 1024 + w], k == 1 ? word(seed + m, w) : ONES, k == 1 ? "one of many" : "after the reset", m);
+            if (m % 64 == 0) expect(window[m * 1024 + 512 + w], ONES, "between two", m);
+        }
+        break;
+    case 2:
+        if (cpu) break;
+        control[RESET] = 1;
+        while (control[RESET]) usleep(100);
+        break;
+    default:
+        if (cpu) break;
+        expect(ask(MAP, PAGE, 2 * PAGE, seed, 0), 0, "map after the reset", 0);
+        expect(ask(MAP, 2 * PAGE, PAGE, seed, 0), 2, "an overlap", 0);
+        expect(ask(MAP, 100, PAGE, seed, 0), 1, "a bad range", 0);
+        expect(window[512 + 5], word(seed, 5), "map after the reset", 5);
+        expect(ask(UNMAP, PAGE, 2 * PAGE, 0, 0), 0, "unmap", 0);
+        /* Every CPU has dropped its translations now, and only this one looks again: the others need not be asked. */
+        expect(ask(MAP, PAGE, PAGE, seed, 0), 0, "map for this CPU", 0);
+        expect(window[512 + 6], word(seed, 6), "map for this CPU", 6);
+        expect(ask(UNMAP, PAGE, PAGE, 0, 0), 0, "unmap for this CPU", 0);
+        expect(window[512 + 6], ONES, "unmapped for this CPU", 6);
+    }
+}
+
+/* late: CPU 1 sits in a device access that takes 400 ms; an unmap that waits 50 ms must give up and change nothing. */
+static void late_step(int cpu, int round, int k) {
+    uint64_t seed = 0x99 + round;
+    switch (k) {
+    case 0: if (!cpu) expect(ask(MAP, NEAR, LEN, seed, 0), 0, "map", 0); break;
+    case 1: all_words(window + NEAR / 8, seed, 0, "mapped"); break;
+    case 2:
+        if (cpu == 1) control[STALL] = 400;
+        if (!cpu) { usleep(20000); expect(ask(UNMAP, NEAR, LEN, 0, 50), 1, "an unmap that cannot park every CPU", 0); all_words(window + NEAR / 8, seed, 0, "still mapped"); }
+        break;
+    case 3: all_words(window + NEAR / 8, seed, 0, "still mapped everywhere"); break;
+    case 4: if (!cpu) expect(ask(UNMAP, NEAR, LEN, 0, 0), 0, "the unmap again", 0); break;
+    default: all_words(window + NEAR / 8, 0, 1, "gone");
+    }
+}
+
+static void *staller(void *arg) { pin(1); control[STALL] = 1000; return arg; }
+static _Noreturn void stop(uint16_t port, uint16_t value) {
+    pthread_t t;
+    if (iopl(3)) die("iopl");
+    expect(ask(MAP, NEAR, LEN, 1, 0), 0, "map", 0);
+    printf("LIVE-STOPPING wrong=%llu\nPLATFORM-TRIGGER poweroff\n", (unsigned long long)wrong);
+    tcdrain(1);
+    if (pthread_create(&t, NULL, staller, NULL)) die("pthread_create");
+    usleep(50000);
+    mail[OP] = UNMAP; mail[OP + 1] = NEAR; mail[OP + 2] = LEN; mail[OP + 3] = 0; mail[OP + 4] = 0;
+    atomic_thread_fence(memory_order_seq_cst);
+    mail[REQUEST] += 1;
+    for (uint64_t until = now() + 50000000; now() < until;) __builtin_ia32_pause();
+    outw(value, port);
+    for (;;) pause();
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) { fprintf(stderr, "usage: live_map check BAR0 WINDOW ROUNDS DROPS | rate BAR0 WINDOW\n"); return 2; }
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -252,10 +389,26 @@ int main(int argc, char **argv) {
     int fd = open("/dev/mem", O_RDWR | O_SYNC);
     if (fd < 0) die("/dev/mem");
     mail = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, strtoull(argv[2], NULL, 16));
-    window = mmap(NULL, SPAN, PROT_READ | PROT_WRITE, MAP_SHARED, fd, strtoull(argv[3], NULL, 16));
+    window_at = strtoull(argv[3], NULL, 16);
+    window = mmap(NULL, SPAN, PROT_READ | PROT_WRITE, MAP_SHARED, fd, window_at);
     if (mail == MAP_FAILED || window == MAP_FAILED) die("mmap /dev/mem");
     pin(0);
     if (!strcmp(argv[1], "rate")) return rate();
+    if (!strcmp(argv[1], "move") && argc == 6) {
+        other_at = strtoull(argv[5], NULL, 16);
+        other = mmap(NULL, SPAN, PROT_READ | PROT_WRITE, MAP_SHARED, fd, other_at);
+        config = open(argv[4], O_RDWR);
+        if (other == MAP_FAILED || config < 0) die("move");
+        return run_steps("move", 100, 8, move_step);
+    }
+    if (argc >= 5 && strcmp(argv[1], "check")) {
+        control = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, strtoull(argv[4], NULL, 16));
+        if (control == MAP_FAILED) die("mmap control");
+        if (!strcmp(argv[1], "reset")) return run_steps("reset", 3, 5, reset_step);
+        if (!strcmp(argv[1], "late")) return run_steps("late", 4, 6, late_step);
+        if (!strcmp(argv[1], "stop") && argc == 7) stop(strtoul(argv[5], NULL, 16), strtoul(argv[6], NULL, 16));
+        return 2;
+    }
     if (argc != 6) return 2;
     rounds = atoi(argv[4]);
     drops = atoi(argv[5]);

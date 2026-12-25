@@ -21,10 +21,10 @@ use super::configuration::{
     PciBarConfiguration, PciBarPrefetchable, PciClassCode, PciConfiguration, PciHeaderType, PciSubclass,
 };
 use super::memory::View;
-use super::live::{LiveMemory, Vm, Window};
+use super::live::{LiveMemory, MapError, Vm, Window};
 use super::{BARS, Bar, BarKind, Bars, DeviceMemory, Function};
 use crate::devices::{Access, mask};
-use crate::execution::io::{Drops, Revoked};
+use crate::execution::io::{Drops, Pause, Revoked};
 use std::sync::atomic::{AtomicBool, Ordering::{Acquire, SeqCst}, fence};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -40,6 +40,12 @@ const CONTROL: u64 = 0x1000;
 /// The control page's registers.
 pub const SUM: u64 = 8;
 pub const FILL: u64 = 16;
+/// With the live window: a write asks for a device reset, which the function's thread does later (every mapping goes, in one
+/// pause); reads 1 until it is done.
+pub const RESET: u64 = 24;
+/// With the live window: a write keeps the writing vCPU in this exit for so many milliseconds (1000 at most), so it cannot
+/// park.
+pub const STALL: u64 = 32;
 
 /// BAR3's live window.
 pub const WINDOW: u64 = 1 << 30;
@@ -54,11 +60,13 @@ pub mod mail {
     pub const NEXT: u64 = 40;
     pub const DONE: u64 = 64;
     pub const RESULT: u64 = 72;
-    /// Map `LEN` bytes of a new object at `OFFSET`, word k = `fill_word(SEED, k)`.
+    /// Map `LEN` bytes of a new object at `OFFSET`, word k = `fill_word(SEED, k)`. `RESULT`: 0, or why it was refused, with
+    /// nothing changed: 1 a bad range, 2 an overlap, 3 the table is full, 4 the pool is.
     pub const MAP: u64 = 1;
     /// `RESULT` = the words that are not `SEED`'s; then writes `NEXT`'s.
     pub const EXCHANGE: u64 = 2;
-    /// Unmap `OFFSET`. `SEED`: 0, or a control that breaks it: 1 asks no vCPU to drop its shadows, 2 no halted one.
+    /// Unmap `OFFSET`, waiting `NEXT` ms at most for the vCPUs (0: 4000). `RESULT`: 0, or 1 when they did not park in time.
+    /// `SEED`: 0, or a control that breaks it: 1 asks no vCPU to drop its shadows, 2 no halted one.
     pub const UNMAP: u64 = 3;
     /// Starts a new series: the report's counts and times begin here.
     pub const BEGIN: u64 = 4;
@@ -70,10 +78,25 @@ pub mod mail {
 struct Series {
     seq: u64,
     map: Vec<u64>,
+    /// Mappings taken away, in `held.len()` pauses.
+    unmaps: u64,
     admit: Vec<u64>,
     held: Vec<u64>,
     halted: u64,
+    /// vCPUs asked to drop their shadows.
+    asked: u64,
 }
+impl Series {
+    fn paused(&mut self, p: Pause) {
+        self.admit.push(p.admit.as_nanos() as u64);
+        self.held.push(p.held.as_nanos() as u64);
+        self.halted += u64::from(p.halted);
+        self.asked += u64::from(p.asked);
+        self.unmaps += p.unmapped;
+    }
+}
+/// How long an unmap waits for every vCPU to park.
+const WAIT: Duration = Duration::from_secs(4);
 fn spread(v: &mut [u64]) -> serde_json::Value {
     v.sort_unstable();
     let at = |q: usize| v.get(v.len().saturating_sub(1) * q / 1000).copied().unwrap_or(0);
@@ -100,6 +123,8 @@ pub struct MappedTestDev {
     memory: Arc<DeviceMemory>,
     view: View,
     live: Option<Arc<Window>>,
+    /// A reset is asked for and not done ([`RESET`]).
+    resetting: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -140,16 +165,26 @@ impl MappedTestDev {
         }
         let bars = Bars::new(&requests);
         bars.publish(&config);
-        Ok(Arc::new(MappedTestDev { config: Mutex::new(config), requests, bars, memory, view, live: live.map(Arc::new) }))
+        Ok(Arc::new(MappedTestDev { config: Mutex::new(config), requests, bars, memory, view, live: live.map(Arc::new), resetting: AtomicBool::new(false) }))
     }
-    /// The live window's thread: serves the mailbox until the run ends (`cancel`, `stopped`). It holds the VM busy, so a
+    /// The live window's thread: serves the mailbox until the run ends (`cancel`, or [`MappedTestDev::stop`]). It holds the VM busy, so a
     /// guest whose vCPUs all halt for an answer is not ended.
-    pub fn run(&self, vm: Vm, irqs: &crate::irq::Irqs, cancel: &AtomicBool, stopped: &AtomicBool) -> crate::Result<()> {
+    pub fn run(&self, vm: Vm, irqs: &crate::irq::Irqs, cancel: &AtomicBool) -> crate::Result<()> {
         let Some(window) = &self.live else { return Ok(()) };
         let _busy = irqs.busy();
         let mut last = 0;
         let mut series = Series::default();
-        while !cancel.load(SeqCst) && !stopped.load(SeqCst) {
+        while !cancel.load(SeqCst) && !window.stopped() {
+            if self.resetting.load(SeqCst) {
+                match window.clear(vm, WAIT) {
+                    Ok(p) => series.paused(p),
+                    Err(Revoked::Stopping) => return Ok(()),
+                    // Still in place: the guest goes on waiting for its reset, and this tries again.
+                    Err(Revoked::NotParked) => continue,
+                    Err(Revoked::Refused(e) | Revoked::Failed(e)) => return Err(e),
+                }
+                self.resetting.store(false, SeqCst);
+            }
             let mut mail = [0u64; 6];
             self.memory.read_words(mail::REQUEST, &mut mail[..1]);
             if mail[0] == last {
@@ -165,27 +200,33 @@ impl MappedTestDev {
                     let memory = LiveMemory::new(len)?;
                     (0..len / 8).for_each(|k| memory.word(k).store(fill_word(seed, k), SeqCst));
                     let began = Instant::now();
-                    window.map(vm, offset, len, memory)?;
+                    let mapped = window.map(vm, offset, len, memory);
                     series.map.push(began.elapsed().as_nanos() as u64);
-                    0
+                    match mapped {
+                        Ok(()) => 0,
+                        Err(MapError::BadRange) => 1,
+                        Err(MapError::Overlap) => 2,
+                        Err(MapError::TableFull) => 3,
+                        Err(MapError::PoolFull) => 4,
+                        Err(MapError::Host(e)) => return Err(e),
+                    }
                 }
                 mail::EXCHANGE => window.with(offset, |m| {
                     let wrong = (0..len / 8).filter(|&k| m.word(k).load(SeqCst) != fill_word(seed, k)).count();
                     (0..len / 8).for_each(|k| m.word(k).store(fill_word(next, k), SeqCst));
                     wrong as u64
-                })?,
+                }).ok_or("live test device: nothing there to exchange")?,
                 mail::UNMAP => {
-                    let drops = [Drops::All, Drops::None, Drops::NotHalted][seed.min(2) as usize];
-                    match window.unmap(vm, offset, Duration::from_secs(4), drops) {
+                    let drops = [Drops::Needed, Drops::None, Drops::NotHalted][seed.min(2) as usize];
+                    let wait = if next == 0 { WAIT } else { Duration::from_millis(next) };
+                    match window.unmap(vm, &[offset], wait, drops) {
                         Ok(p) => {
-                            series.admit.push(p.admit.as_nanos() as u64);
-                            series.held.push(p.held.as_nanos() as u64);
-                            series.halted += u64::from(p.halted);
+                            series.paused(p);
                             0
                         }
-                        // The run is ending: its vCPUs no longer park.
-                        Err(_) if cancel.load(SeqCst) || (0..vm.backing.vcpus()).any(|v| vm.stops.ended(v)) => return Ok(()),
-                        Err(Revoked::NotParked(e) | Revoked::Failed(e)) => return Err(e),
+                        Err(Revoked::NotParked) => 1,
+                        Err(Revoked::Stopping) => return Ok(()),
+                        Err(Revoked::Refused(e) | Revoked::Failed(e)) => return Err(e),
                     }
                 }
                 mail::BEGIN => {
@@ -193,10 +234,11 @@ impl MappedTestDev {
                     0
                 }
                 mail::END => {
-                    let n = series.held.len();
                     let report = serde_json::json!({
                         "label": next,
-                        "unmaps": n,
+                        "pauses": series.held.len(),
+                        "unmaps": series.unmaps,
+                        "asked_to_drop": series.asked,
                         "region_seq_moved": vm.backing.mapped_regions().seq.load(SeqCst) - series.seq,
                         "halted_at_unmap": series.halted,
                         "map_ns": spread(&mut series.map),
@@ -213,6 +255,10 @@ impl MappedTestDev {
             self.memory.write_words(mail::DONE, &[last]);
         }
         Ok(())
+    }
+    /// The run is ending: [`MappedTestDev::run`] returns, also from a wait for the vCPUs.
+    pub fn stop(&self) {
+        self.live.iter().for_each(|w| w.stop());
     }
     /// The wrapping sum of the region's words, through the view.
     pub fn sum(&self) -> u64 {
@@ -254,6 +300,15 @@ impl Function for MappedTestDev {
         Access::Completed(match (bar, offset, size, value) {
             // The mapped region: what reaches the bus reads all-ones, its writes are dropped.
             (0 | 3, _, _, None) => mask(size),
+            (2, RESET, 8, None) => self.resetting.load(SeqCst).into(),
+            (2, RESET, 8, Some(_)) if self.live.is_some() => {
+                self.resetting.store(true, SeqCst);
+                0
+            }
+            (2, STALL, 8, Some(ms)) if self.live.is_some() => {
+                std::thread::sleep(Duration::from_millis(ms.min(1000)));
+                0
+            }
             (2, SUM, 8, None) => self.sum(),
             (2, FILL, 8, Some(v)) => {
                 let words: Vec<u64> = (0..self.memory.len() / 8).map(|k| fill_word(v, k)).collect();

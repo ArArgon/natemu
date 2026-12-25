@@ -237,12 +237,12 @@ const _: () = assert!(
 /// above the code store. Written once, before any vCPU runs, only in a VM with a live window: `hv_vm_map` and
 /// `hv_vm_unmap` alone change what is behind it.
 pub const LIVE_VA: u64 = cache::store::END_VA;
-/// The pool's size, and the largest live window (the prototype's; step 4 of the plan sizes it from the window).
-pub const LIVE_BYTES: u64 = 1 << 30;
+/// The largest live window; its pool is as large as itself.
+pub const MAX_LIVE_BYTES: u64 = 8 << 30;
 const _: () = assert!(
     LIVE_VA % (1 << 30) == 0
-        && 1 + (LIVE_VA + LIVE_BYTES - PRIVATE) / (1 << 30) <= 512
-        && (LIVE_VA + LIVE_BYTES - 1) >> 47 == 1
+        && 1 + (LIVE_VA + MAX_LIVE_BYTES - PRIVATE) / (1 << 30) <= 512
+        && (LIVE_VA + MAX_LIVE_BYTES - 1) >> 47 == 1
 );
 /// Capacity follows the private page-table space below the resident stacks.
 pub const MAX_GUEST_RAM_BYTES: usize =
@@ -1607,7 +1607,9 @@ pub mod cache {
     pub const RAM_IPA_OFF: u64 = 1;
     pub const RAM_IPA_CHECK: u64 = 2;
     pub const GLOBAL_VA: u64 = PRIVATE + (1 << 30);
-    pub const GLOBAL_BYTES: usize = (RECORDS + MAX_VCPUS * core::mem::size_of::<Record>()).next_multiple_of(BLOCK);
+    /// Live device memory's table ([`LiveRegions`]), last in the area.
+    pub const LIVE: usize = (RECORDS + MAX_VCPUS * core::mem::size_of::<Record>()).next_multiple_of(64);
+    pub const GLOBAL_BYTES: usize = (LIVE + core::mem::size_of::<LiveRegions>()).next_multiple_of(BLOCK);
     /// The template pool ([`crate::pool`], cross-vCPU reuse plan chunk 2): one span shared by all vCPUs like the global
     /// area, written by the host only and mapped EL1 read-only, in the window's room between the global area and the
     /// guest-RAM alias. In the backing it follows the last vCPU's block and precedes guest RAM (the host's `prepare`).
@@ -2030,12 +2032,9 @@ pub mod cache {
         }
     }
     const _: () = assert!(PORTS + core::mem::size_of::<ResidentPorts>() <= CODE_PAGES && PORTS % 64 == 0);
-    /// Live device memory's table ([`LiveRegions`]).
-    pub const LIVE: usize = (PORTS + core::mem::size_of::<ResidentPorts>()).next_multiple_of(64);
-    const _: () = assert!(LIVE + core::mem::size_of::<LiveRegions>() <= CODE_PAGES);
-    /// Mappings a live window holds at once (the prototype's).
-    pub const MAX_LIVE: usize = 8;
-    /// One mapping of a live window: `len` bytes (0: none) at `offset` of the window, at `pool` of the IPA pool.
+    /// Mappings a live window holds at once.
+    pub const MAX_LIVE: usize = 1024;
+    /// One mapping of a live window: `len` bytes at `offset` of the window, at `pool` of the IPA pool.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct LiveRegion {
         pub offset: u64,
@@ -2051,29 +2050,41 @@ pub mod cache {
     /// The live window and its mappings. Two writers, each its own words: the PCI bus writes `base` (0: the window does not
     /// decode) and then moves [`MappedRegions::seq`], whose notice drops the shadows of the old base; the window's device
     /// thread writes the entries under `seq`, a seqlock as [`MappedRegions`]'. An entry is removed only while every vCPU is
-    /// parked, each dropping its shadows before it runs the guest again (the host's `Backing::revoke`).
+    /// parked (the host's `Backing::revoke`).
     #[repr(C)]
     pub struct LiveRegions {
         pub base: core::sync::atomic::AtomicU64,
         /// The window's length: written before any vCPU runs.
         pub len: core::sync::atomic::AtomicU64,
         pub seq: core::sync::atomic::AtomicU64,
-        pub entries: [LiveSlot; MAX_LIVE],
+        /// Per vCPU, 1 while it may hold a shadow of the window or an alias of its memory: the vCPU sets it before each lookup
+        /// inside the window (a hole's too) and clears it when all its shadows are gone. Only that vCPU writes it; an unmap
+        /// reads it while every vCPU is parked, and asks only those with 1 to drop their shadows.
+        pub held: [core::sync::atomic::AtomicU64; MAX_VCPUS],
+        count: core::sync::atomic::AtomicU64,
+        /// The first `count`, disjoint, in ascending offset order.
+        entries: [LiveSlot; MAX_LIVE],
     }
     impl LiveRegions {
-        /// Replaces entry `i` (the window's device thread only).
-        pub fn set(&self, i: usize, r: LiveRegion) {
+        /// Replaces the entries from index `from` on with `rest`, which end the table (the window's device thread only).
+        /// They are ordered and disjoint, and at most [`MAX_LIVE`] together.
+        pub fn publish(&self, from: usize, rest: impl ExactSizeIterator<Item = LiveRegion>) {
             use core::sync::atomic::{Ordering::{Relaxed, Release}, fence};
+            let count = from + rest.len();
+            assert!(count <= MAX_LIVE);
             let seq = self.seq.load(Relaxed);
             self.seq.store(seq + 1, Relaxed);
             fence(Release);
-            let e = &self.entries[i];
-            e.offset.store(r.offset, Relaxed);
-            e.len.store(r.len, Relaxed);
-            e.pool.store(r.pool, Relaxed);
+            for (e, r) in self.entries[from..count].iter().zip(rest) {
+                e.offset.store(r.offset, Relaxed);
+                e.len.store(r.len, Relaxed);
+                e.pool.store(r.pool, Relaxed);
+            }
+            self.count.store(count as u64, Relaxed);
             self.seq.store(seq + 2, Release);
         }
-        /// The mapping holding byte `offset` of the window, from one publication's entries.
+        /// The mapping holding byte `offset` of the window, from one publication's entries. A search that raced a
+        /// publication may have read any mix of entries: it stays in bounds and ends, and its result is dropped.
         pub fn find(&self, offset: u64) -> Option<LiveRegion> {
             use core::sync::atomic::{Ordering::{Acquire, Relaxed}, fence};
             loop {
@@ -2082,17 +2093,23 @@ pub mod cache {
                     core::hint::spin_loop();
                     continue;
                 }
-                let mut found = None;
-                for e in &self.entries {
-                    let r = LiveRegion { offset: e.offset.load(Relaxed), len: e.len.load(Relaxed), pool: e.pool.load(Relaxed) };
-                    if offset.wrapping_sub(r.offset) < r.len {
-                        found = Some(r);
-                        break;
+                // The entries that start at or before `offset` are `..low`.
+                let (mut low, mut high) = (0, (self.count.load(Relaxed) as usize).min(MAX_LIVE));
+                while low < high {
+                    let mid = (low + high) / 2;
+                    if self.entries[mid].offset.load(Relaxed) <= offset {
+                        low = mid + 1;
+                    } else {
+                        high = mid;
                     }
                 }
+                let found = low.checked_sub(1).map(|i| {
+                    let e = &self.entries[i];
+                    LiveRegion { offset: e.offset.load(Relaxed), len: e.len.load(Relaxed), pool: e.pool.load(Relaxed) }
+                });
                 fence(Acquire);
                 if self.seq.load(Relaxed) == seq {
-                    return found;
+                    return found.filter(|r| offset.wrapping_sub(r.offset) < r.len);
                 }
             }
         }
@@ -9955,6 +9972,44 @@ mod tests {
             (data.attributes, data.limit, data.base),
             (0x00f3, 0x1234, 0xff00_0001)
         );
+    }
+
+    /// Live device memory: a reader racing the writer finds each offset as some publication had it, never a mix of two, in a
+    /// table that grows, shrinks and shifts by whole entries.
+    #[test]
+    fn a_live_table_reader_never_sees_a_torn_entry() {
+        extern crate std;
+        use cache::{LiveRegion, LiveRegions, MAX_LIVE};
+        use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let table: std::boxed::Box<LiveRegions> = unsafe { std::boxed::Box::new_zeroed().assume_init() };
+        // Entry k of generation g: at k * 16 KiB, 4 KiB long, its place in the pool naming both.
+        let region = |g: u64, k: u64| LiveRegion { offset: k << 14, len: 4096, pool: g << 32 | k << 14 };
+        let done = AtomicBool::new(false);
+        std::thread::scope(|t| {
+            for start in 0..3u64 {
+                let (table, done) = (&table, &done);
+                t.spawn(move || {
+                    let (mut k, mut seen) = (start, 0u64);
+                    while !done.load(Relaxed) || seen == 0 {
+                        k = (k * 5 + 1) % MAX_LIVE as u64;
+                        assert_eq!(table.find((k << 14) + 4096), None, "past the entry's end");
+                        if let Some(r) = table.find((k << 14) + 8) {
+                            assert_eq!((r.offset, r.len, r.pool & 0xffff_ffff), (k << 14, 4096, k << 14));
+                            seen += 1;
+                        }
+                    }
+                });
+            }
+            for g in 1..4000u64 {
+                // All of them, then a tail cut, then every second one (each entry moves to another slot).
+                table.publish(0, (0..MAX_LIVE as u64).map(|k| region(g, k)).collect::<std::vec::Vec<_>>().into_iter());
+                table.publish((g % 1024) as usize, core::iter::empty());
+                table.publish(0, (0..512).map(|k| region(g, 2 * k)).collect::<std::vec::Vec<_>>().into_iter());
+            }
+            done.store(true, Relaxed);
+        });
+        assert_eq!(table.find(1 << 14), None);
+        assert_eq!(table.find(2 << 14), Some(region(3999, 2)));
     }
 
     #[test]

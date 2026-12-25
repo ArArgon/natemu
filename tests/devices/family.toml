@@ -152,7 +152,7 @@ launch = { display = { device = "bochs" } }
 
 # live-map (live device memory plan step 3): Mac memory mapped into the running guest's PCI window and taken away again, thousands
 # of times, while every vCPU uses it (tests/devices/live_map.c). Every read on every vCPU is checked: the mapping's own data, and
-# all-ones once it is gone. The two break cases leave shadow drops out and must stop the VM.
+# all-ones once it is gone.
 [[suite]]
 name = "devices-live"
 driver = "device_vms:Live"
@@ -178,6 +178,29 @@ params = { case = "live-map" }
 launch = { machine = { vcpus = 8 } }
 needs = { cores = 8 }
 
+# The other ways a mapping ends: the window moves or stops decoding, the device is reset (1024 mappings, a full table), a vCPU does not
+# park in time (nothing changes, and a second try works), and the VM powers off while an unmap waits.
+[suite.cases."live-move-1cpu"]
+params = { case = "live-move" }
+launch = { machine = { vcpus = 1 } }
+
+[suite.cases."live-move-4cpu"]
+params = { case = "live-move" }
+launch = { machine = { vcpus = 4 } }
+
+[suite.cases."live-reset-4cpu"]
+params = { case = "live-reset" }
+launch = { machine = { vcpus = 4 } }
+
+[suite.cases."live-late-4cpu"]
+params = { case = "live-late" }
+launch = { machine = { vcpus = 4 } }
+
+[suite.cases."live-stop-4cpu"]
+params = { case = "live-stop" }
+launch = { machine = { vcpus = 4 } }
+
+# Controls: with shadow drops left out, the VM must stop.
 [suite.cases."live-map-break-all"]
 params = { case = "live-map", drops = 1 }
 launch = { machine = { vcpus = 4 } }

@@ -97,6 +97,8 @@ fn live(gpa: u64) -> Option<Region> {
     if base == 0 || offset >= table.len.load(Relaxed) {
         return None;
     }
+    // Before the entries are read, and for a hole too. No fence: an unmap reads it only once this vCPU has parked.
+    table.held[cache::vcpu()].store(1, core::sync::atomic::Ordering::SeqCst);
     let r = table.find(offset)?;
     Some(Region { base: base + r.offset, len: r.len, alias: natemu_abi::execution::LIVE_VA + r.pool })
 }
