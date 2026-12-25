@@ -281,6 +281,15 @@ def test_an_orphaned_worker_gives_its_handlers_time_then_kills_its_group(tmp_pat
             if _alive(p): os.kill(p, 9)
 
 
+def test_a_worker_of_a_background_run_starts_programs_that_sigint_stops():
+    code = (f'import signal, subprocess, sys; sys.path.insert(0, {str(paths.repo_root())!r}); from testkit import runloop\n'
+            'signal.signal(signal.SIGINT, signal.SIG_IGN); runloop.take_sigint()\n'
+            'p = subprocess.Popen(["sleep", "60"]); p.send_signal(signal.SIGINT)\n'
+            'try: print(p.wait(10))\nfinally: p.kill()\n')
+    r = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True, timeout=60)
+    assert r.stdout == f'{-signal.SIGINT}\n', r.stderr
+
+
 def test_kill_waits_longer_than_a_campaign_stop(tmp_path):
     """Review: kill() sent SIGKILL 5 s after SIGTERM, while a campaign worker's handler may take campaign.STOP_WAIT
     (natemu's clean stop, then its SIGKILL) to stop its VM."""

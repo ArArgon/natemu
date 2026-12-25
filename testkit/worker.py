@@ -161,6 +161,7 @@ def main(file: str) -> int:
     if pid := int(os.environ.get('TESTKIT_CONTROLLER_PID', '0')):
         threading.Thread(target=runloop.Worker.watch, args=(pid,), daemon=True).start()
     campaign._on_term()                     # stopped: its VMs first
+    runloop.take_sigint()
     spec = json.loads(pathlib.Path(file).read_text())
     if not spec['made']:                    # --diff: `groups` with this process's answers
         fam = family.load(pathlib.Path(spec['family']))

@@ -602,10 +602,17 @@ def reap_vm_groups(f: pathlib.Path) -> list[int]:
     return kill_groups(live)
 
 
+def take_sigint() -> None:
+    """A run started in the background (`natemu-test run ... &`) inherits SIGINT ignored, and so would every program its tests stop
+    with SIGINT. A worker is in a session of its own, which no terminal's Ctrl-C reaches, so it takes the signal back for them."""
+    if signal.getsignal(signal.SIGINT) is signal.SIG_IGN: signal.signal(signal.SIGINT, signal.default_int_handler)
+
+
 class Worker:
     def __init__(self, config):
         self.out = open(config.getoption('testkit_report'), 'a', buffering=1)
         self.config = config
+        take_sigint()
         pid = int(os.environ.get('TESTKIT_CONTROLLER_PID', '0'))
         if pid: threading.Thread(target=self.watch, args=(pid,), daemon=True).start()
 
