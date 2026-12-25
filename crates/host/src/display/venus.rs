@@ -32,6 +32,7 @@
 use super::virtio_gpu::{CURSOR_BYTES, FLAG_RING, HDR, Screen, Show, cmd, reply, u32_at, u64_at};
 use crate::execution::io::{Drops, Revoked};
 use crate::pci::live::{LiveMemory, MapError, Vm, Window};
+use natemu_abi::execution::cache::MAX_LIVE;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
@@ -62,7 +63,9 @@ mod kind {
 /// A context is a process of the render server's, and a few descriptors of ours; a blob is one descriptor. All blobs together are at
 /// most as large as the window, which must hold every one the guest maps.
 const MAX_CONTEXTS: usize = 64;
-const MAX_BLOBS: usize = 4096;
+pub(crate) const MAX_BLOBS: usize = 4096;
+// A guest may map every blob it has.
+const _: () = assert!(MAX_BLOBS <= MAX_LIVE);
 /// The descriptors a run with 3D needs: these and some for everything else, twice over, since the compile cache may keep half.
 const DESCRIPTORS: libc::rlim_t = 2 * (MAX_BLOBS + 8 * MAX_CONTEXTS + 512) as libc::rlim_t;
 /// virglrenderer's timelines per context.

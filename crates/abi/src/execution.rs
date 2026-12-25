@@ -79,7 +79,8 @@ use crate::{
 /// 73: `cache::TABLE_PAGES` and `cache::IoWindow::tables_written` removed.
 /// 74: Partition-wide EL1 resident port mirrors (`cache::PORTS`, [`cache::ResidentPorts`]) in `GLOBAL_VA`.
 /// 75: Live device memory (`cache::LIVE`, [`cache::LiveRegions`]) and its alias window ([`LIVE_VA`]).
-pub const MODE: u64 = 75;
+/// 76: `cache::MAX_LIVE` 4096 (was 1024).
+pub const MODE: u64 = 76;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -2032,8 +2033,8 @@ pub mod cache {
         }
     }
     const _: () = assert!(PORTS + core::mem::size_of::<ResidentPorts>() <= CODE_PAGES && PORTS % 64 == 0);
-    /// Mappings a live window holds at once.
-    pub const MAX_LIVE: usize = 1024;
+    /// Mappings a live window holds at once: as many as virtio-gpu's 3D device allows blobs.
+    pub const MAX_LIVE: usize = 4096;
     /// One mapping of a live window: `len` bytes at `offset` of the window, at `pool` of the IPA pool.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct LiveRegion {
@@ -10017,7 +10018,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 75);
+        assert_eq!(MODE, 76);
         assert_eq!(cache::REGION, 1 << 29);
         assert_eq!(core::mem::offset_of!(cache::Block, span_lo), core::mem::offset_of!(cache::Block, spec) + 4);
         assert_eq!(core::mem::offset_of!(cache::Block, region_stops), core::mem::offset_of!(cache::Block, spec) + 6);

@@ -324,6 +324,15 @@ mod tests {
         assert_eq!(l.mappings.len(), 4);
     }
 
+    /// A guest maps thousands of 4 KiB blobs at once: Mesa's Venus keeps 16 semaphore values in each while submits are pending.
+    #[test]
+    fn a_window_holds_every_blob_the_3d_device_allows() {
+        let mut l = Layout::new(WINDOW);
+        for k in 0..crate::display::venus::MAX_BLOBS as u64 {
+            assert!(add(&mut l, k * 4096, 4096).is_ok(), "blob {k}");
+        }
+    }
+
     /// A place in the pool is given again only once its mapping was removed, which `Window::unmap` does after the pause.
     #[test]
     fn the_pool_is_reused_only_after_a_removal() {
