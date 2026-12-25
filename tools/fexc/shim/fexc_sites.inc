@@ -2124,7 +2124,7 @@ void Arm64JITCore::FexcCheckTarget(IR::Ref Node) {
   tbnz_OrRestart(TMP1, 63, L);
 }
 
-void Arm64JITCore::FexcBeforeOp(const IR::IROp_Header* IROp, IR::Ref Node) {
+bool Arm64JITCore::FexcBeforeOp(const IR::IROp_Header* IROp, IR::Ref Node) {
   using IR::IROps;
   if (fexc_x87_held && (IROp->Op == IROps::OP_JUMP || IROp->Op == IROps::OP_CONDJUMP || IROp->Op == IROps::OP_EXITFUNCTION || IROp->Op == IROps::OP_BREAK))
     FexcX87HoldEnd(*this);   // (an x87 instruction that ends its IR block)
@@ -2157,11 +2157,13 @@ void Arm64JITCore::FexcBeforeOp(const IR::IROp_Header* IROp, IR::Ref Node) {
       msr(ARMEmitter::SystemRegister::FPCR, TMP1);
       FexcQuietPreOp(*this, Scalar, Recp, Dst, Src);
       if (Dst == Src && Recp && Scalar) FexcFlushWords(Src, Src, 4, true, true, false);
-    } else if (fexc_sse_pe_set) {
-      // With MXCSR.PM == 1 && MXCSR.PE == 1 already committed, screen active lanes for the safe finite normal range
-      // where 1/x (1 <= exp <= 252 -> result in (2^-126, 2^126]) or 1/sqrt(x) (sign == 0 && 1 <= exp <= 254 ->
-      // result in [2^-64, 2^63]) can raise at most IXC and needs no denormal/tiny fixup. Safe lanes fall straight
-      // into FEX's op with zero mrs/msr FPSR; cold lanes branch to the exact slow path emitted in FexcAfterOp.
+    } else if (HostSupportsRPRES || fexc_sse_pe_set) {
+      // Fast path avoiding mrs/msr FPSR:
+      // - With FEAT_RPRES (FPCR.AH=1), frecpe/frsqrte on safe lanes raise ZERO FPSR flags (not even IXC), so this
+      //   applies even when MXCSR.PE == 0.
+      // - Without FEAT_RPRES, fdiv/fsqrt+fdiv can raise IXC, so require MXCSR.PM == 1 && MXCSR.PE == 1 (--pe-set).
+      // Packed 128-bit f32 forms also accept +-0.0f (RCP) and +0.0f (RSQRT) on the fast path by substituting +-1.0f
+      // into VTMP1 (zero DZC/IOC) and patching zero lanes to +-Inf (0x7f80_0000 / 0xff80_0000) without touching Src.
       FexcQuietFast = true;
       FexcQuietSlow = {};
       FexcQuietBegin = uint32_t(GetCursorAddress<uint8_t*>() - CodeData.BlockBegin);
@@ -2180,22 +2182,62 @@ void Arm64JITCore::FexcBeforeOp(const IR::IROp_Header* IROp, IR::Ref Node) {
         (void)tbz(TMP1, 63, &FexcQuietSlow);
       } else {
         if (Recp) {
+          // Accept 1 <= exp <= 252 OR +-0.0f: u = |Src|<<1; d = u + 0xFF00_0000 (= u - 0x0100_0000);
+          // d == 0xFF00_0000 iff Src is +-0.0f (unique among all 2^32 float32 bit patterns).
           shl(S, VTMP1.Q(), Src.Q(), 1);
-          movi(S, VTMP2.Q(), 1, 24);
-          sub(S, VTMP1.Q(), VTMP1.Q(), VTMP2.Q());
+          movi(S, VTMP2.Q(), 0xff, 24);
+          add(S, VTMP1.Q(), VTMP1.Q(), VTMP2.Q());
+          cmeq(S, VTMP2.Q(), VTMP1.Q(), VTMP2.Q());   // VTMP2 = Z (all 1s iff +-0.0f)
+          bic(VTMP1.Q(), VTMP1.Q(), VTMP2.Q());       // clear +-0.0f lanes to 0
           umaxv(S, VTMP1.Q(), VTMP1.Q());
           fmov(ARMEmitter::Size::i32Bit, TMP1, VTMP1.S());
           lsr(ARMEmitter::Size::i32Bit, TMP1, TMP1, 24);
           sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 252);
+          (void)tbz(TMP1, 63, &FexcQuietSlow);
+          // Build safe_src in VTMP1: +-0.0f -> +-1.0f (sign preserved), normal lanes unchanged, Src untouched.
+          fmov(S, VTMP1.Q(), 1.0f);
+          and_(VTMP1.Q(), VTMP2.Q(), VTMP1.Q());
+          orr(VTMP1.Q(), Src.Q(), VTMP1.Q());
+          if (HostSupportsRPRES) {
+            frecpe(S, Dst.Q(), VTMP1.Q());
+            dc32(0x4f02'7400 | VTMP1.Idx());          // orr v0.4s, #0x40, lsl #24: +-1.0f -> +-Inf
+            bit(Dst.Q(), VTMP1.Q(), VTMP2.Q());
+          } else {
+            fmov(S, Dst.Q(), 1.0f);
+            fdiv(S, Dst.Q(), Dst.Q(), VTMP1.Q());     // 1.0 / +-1.0 == +-1.0 bit-exact in all 4 rounding modes
+            movi(S, VTMP1.Q(), 0x40, 24);
+            and_(VTMP2.Q(), VTMP2.Q(), VTMP1.Q());
+            orr(Dst.Q(), Dst.Q(), VTMP2.Q());         // +-1.0f | 0x4000_0000 == +-Inf
+          }
         } else {
-          movi(S, VTMP2.Q(), 0x80, 16);
-          sub(S, VTMP1.Q(), Src.Q(), VTMP2.Q());
+          // Accept (sign == 0 && 1 <= exp <= 254) OR +0.0f (-0.0f falls to SLOW -> -Inf).
+          cmeq(S, VTMP2.Q(), Src.Q());                // VTMP2 = Z (all 1s iff +0.0f)
+          movi(S, VTMP1.Q(), 0x80, 16);
+          sub(S, VTMP1.Q(), Src.Q(), VTMP1.Q());
+          bic(VTMP1.Q(), VTMP1.Q(), VTMP2.Q());       // clear +0.0f lanes to 0
           umaxv(S, VTMP1.Q(), VTMP1.Q());
           fmov(ARMEmitter::Size::i32Bit, TMP1, VTMP1.S());
           lsr(ARMEmitter::Size::i32Bit, TMP1, TMP1, 24);
           sub(ARMEmitter::Size::i64Bit, TMP1, TMP1, 0x7f);
+          (void)tbz(TMP1, 63, &FexcQuietSlow);
+          // Build safe_src in VTMP1: +0.0f -> +1.0f, +normal unchanged, Src untouched.
+          fmov(S, VTMP1.Q(), 1.0f);
+          and_(VTMP1.Q(), VTMP2.Q(), VTMP1.Q());
+          orr(VTMP1.Q(), Src.Q(), VTMP1.Q());
+          if (HostSupportsRPRES) {
+            frsqrte(S, Dst.Q(), VTMP1.Q());
+            dc32(0x4f02'7400 | VTMP1.Idx());          // orr v0.4s, #0x40, lsl #24: +1.0f -> +Inf
+            bit(Dst.Q(), VTMP1.Q(), VTMP2.Q());
+          } else {
+            fsqrt(S, VTMP1.Q(), VTMP1.Q());           // sqrt(+1.0) == +1.0 bit-exact
+            fmov(S, Dst.Q(), 1.0f);
+            fdiv(S, Dst.Q(), Dst.Q(), VTMP1.Q());     // 1.0 / +1.0 == +1.0 bit-exact in all 4 rounding modes
+            movi(S, VTMP1.Q(), 0x40, 24);
+            and_(VTMP2.Q(), VTMP2.Q(), VTMP1.Q());
+            orr(Dst.Q(), Dst.Q(), VTMP2.Q());         // +1.0f | 0x4000_0000 == +Inf
+          }
         }
-        (void)tbz(TMP1, 63, &FexcQuietSlow);
+        return true;
       }
     } else {
       FexcQuietFast = false;
@@ -2217,7 +2259,7 @@ void Arm64JITCore::FexcBeforeOp(const IR::IROp_Header* IROp, IR::Ref Node) {
   int64_t Imm = 0;
   uint32_t W = IR::OpSizeToSize(IROp->Size);
   bool Store = false, Pair = false;
-  if (!FexcPrecision::FaultPoint(IROp->Op)) return;   // (the cases below are fault points; the default returns)
+  if (!FexcPrecision::FaultPoint(IROp->Op)) return false;   // (the cases below are fault points; the default returns)
   switch (IROp->Op) {
 #define FEXC_MEM(OP, T, ST) \
   case IROps::OP: { const auto Op = IROp->C<IR::T>(); Addr = &Op->Addr; Offset = &Op->Offset; Type = Op->OffsetType; \
@@ -2243,9 +2285,9 @@ void Arm64JITCore::FexcBeforeOp(const IR::IROp_Header* IROp, IR::Ref Node) {
   case IROps::OP_POP: { const auto Op = IROp->C<IR::IROp_Pop>(); Addr = &Op->InoutAddr; W = IR::OpSizeToSize(Op->Size); break; }
   // Memory xchg: no split check: an operand crossing 16 bytes (a page included) takes an alignment fault at the swap
   // itself, before any effect (LSE2), which the runtime stops as unsupported.
-  case IROps::OP_ATOMICSWAP: return;   // likewise every LOCK atomic (I3; the default case)
-  case IROps::OP_UDIV: case IROps::OP_DIV: FexcDivCheck(IROp); return;
-  default: return;
+  case IROps::OP_ATOMICSWAP: return false;   // likewise every LOCK atomic (I3; the default case)
+  case IROps::OP_UDIV: case IROps::OP_DIV: FexcDivCheck(IROp); return false;
+  default: return false;
   }
   // Every store wider than one byte gets the split check, read-modify-write stores included: with both pages already
   // shadowed readable the load does not fault, only the store faults on the second page, and Arm may commit the first
@@ -2259,7 +2301,7 @@ void Arm64JITCore::FexcBeforeOp(const IR::IROp_Header* IROp, IR::Ref Node) {
   const bool Align = fexc_slice1 && (Offset || Pair) && FexcLoadSite < 0 && !FexcStoreSeen && (Align32 || fexc_align16.count(FexcGuestBase(Entry) + FexcGuest));
   const uint64_t AlignMask = Align32 ? 31 : 15;
   const bool Split = Store && W >= 2;
-  if (!Align && !Split) return;
+  if (!Align && !Split) return false;
   bool Index = false;
   uint64_t C;
   if (Offset && !Offset->IsInvalid()) {
@@ -2277,9 +2319,9 @@ void Arm64JITCore::FexcBeforeOp(const IR::IROp_Header* IROp, IR::Ref Node) {
   const auto Rip = fexc_rip_relative.find(IR->GetID(Node).Value);
   if (Rip != fexc_rip_relative.end() && !Index) {   // RIP-relative: a compile-time address
     const uint64_t A = Entry + Rip->second + Imm;
-    if (Align && (A & AlignMask)) { b_OrRestart(Stub(Base, Imm, FEXC_SITE_ALIGN)); return; }
+    if (Align && (A & AlignMask)) { b_OrRestart(Stub(Base, Imm, FEXC_SITE_ALIGN)); return false; }
     if (Split && ((A ^ (A + W - 1)) & 0x1000)) b_OrRestart(Stub(Base, Imm));
-    return;
+    return false;
   }
   // --push-run: a store of 2, 4 or 8 bytes (push, call's push, `mov [rsp + k], r`, a spill or argument save) at base + k*width, its
   // base 8-byte aligned, is naturally aligned and stays inside its page: no split check. The base is known aligned after
@@ -2291,19 +2333,19 @@ void Arm64JITCore::FexcBeforeOp(const IR::IROp_Header* IROp, IR::Ref Node) {
   // store (an x87 double on the stack) keeps its split check.
   if (fexc_push_run && !fexc_step_unit && Split && !Index && !Pair && !Align && W <= FexcSlot() && Imm % int64_t(W) == 0) {
     const uint32_t R = Base.Idx();
-    if (R > 1 && R < 31 && (FexcAlignedMask >> R & 1)) return;
+    if (R > 1 && R < 31 && (FexcAlignedMask >> R & 1)) return false;
     if (StaticRegisters.size() > 4 && Base == StaticRegisters[4]) {   // the guest RSP
       auto* L = Stub(Base, 0, FEXC_SITE_STACK);
       and_(ARMEmitter::Size::i64Bit, TMP1, Base, FexcSlot() - 1);
       cbnz_OrRestart(ARMEmitter::Size::i64Bit, TMP1, L);
       FexcAlignedMask |= 1u << R;
-      return;
+      return false;
     }
   }
   // Skip duplicate 16-byte alignment (and split) check when Base is already proven 16-byte aligned and Imm is a multiple of 16.
   if (Align && !fexc_step_unit && !Align32 && !Index && Imm % 16 == 0 && W <= 16) {
     const uint32_t R = Base.Idx();
-    if (R > 1 && R < 31 && (FexcAligned16Mask >> R & 1)) return;
+    if (R > 1 && R < 31 && (FexcAligned16Mask >> R & 1)) return false;
   }
   ARMEmitter::Register A = Base;
   if (Index) {
@@ -2327,9 +2369,9 @@ void Arm64JITCore::FexcBeforeOp(const IR::IROp_Header* IROp, IR::Ref Node) {
         if (Imm % 16 == 0) FexcAligned16Mask |= 1u << R;
       }
     }
-    if (W <= AlignMask + 1) return;   // aligned to AlignMask+1 (16 or 32), which divides 4096: cannot cross a page
+    if (W <= AlignMask + 1) return false;   // aligned to AlignMask+1 (16 or 32), which divides 4096: cannot cross a page
   }
-  if (!Split) return;
+  if (!Split) return false;
   add(ARMEmitter::Size::i64Bit, TMP1, A, W - 1);
   eor(ARMEmitter::Size::i64Bit, TMP1, TMP1, A);
   auto* L = Stub(A, 0);
@@ -2342,6 +2384,7 @@ void Arm64JITCore::FexcBeforeOp(const IR::IROp_Header* IROp, IR::Ref Node) {
     P.Width = uint32_t(W);
     Bind(&P.Back);
   }
+  return false;
 }
 
 // The stubs, after the block body (reached only by their checks; the body before them ends in an exit: `svc #1` or the

@@ -723,6 +723,8 @@ static int Configure(Setup& s) {   // (Prepare has run for this request)
   }
   if (s.slice1) for (size_t i = 0; i < table.size(); ++i) if (std::string(table[i].name) == "flagm" && !value[i]) return Fail("profile slice1 requires flagm");
   for (size_t i = 0; i < table.size(); ++i) table[i].set(hf, value[i]);
+  // 12-bit FRECPE/FRSQRTE (FEAT_RPRES) requires FPCR.AH=1 (FEAT_AFP); never enable RPRES without AFP.
+  if (!hf.SupportsAFP) hf.SupportsRPRES = false;
   hf.DCacheLineLog2 = st.dcache_line_log2;
   hf.IsInstCountCI = st.end_marker;
   hf.HostType = HostFeatures::HostTypeEnum::Linux;

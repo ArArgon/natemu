@@ -3565,6 +3565,34 @@ class Slice1AvxOpt(unittest.TestCase):
             code = x86_asm([insn])
             self.assertEqual(words_of(code), words_of(code, '--pe-set'), insn)
 
+        # 5. FEAT_RPRES: emits fast-path frecpe/frsqrte even without --pe-set, and afp=0 forces rpres off.
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            for insn, want_op in [
+                ('vrcpps xmm1, xmm0', 'frecpe'),
+                ('vrsqrtps xmm1, xmm0', 'frsqrte'),
+                ('vrcpss xmm1, xmm2, xmm0', 'frecpe'),
+                ('vrsqrtss xmm1, xmm2, xmm0', 'frsqrte'),
+            ]:
+                code = x86_asm([insn])
+                d, rc = run(code, RIP, '--feature', 'rpres=1')
+                self.assertEqual((rc, d['status']), (0, 'ok'), d)
+                dis = native_code.disassemble(bytes.fromhex(d['code']['hex']), d['code']['layout']['code_region_end'], tdp)
+                mnems = [t.split()[0].split('.')[0] for t in dis.values()]
+                self.assertIn(want_op, mnems, (insn, dis))
+                # Fast path before mrs FPSR exists even without --pe-set.
+                w_rpres = words_of(code, '--feature', 'rpres=1')
+                mrs_i = next(i for i, w in enumerate(w_rpres) if (w & 0xffffffe0) == 0xd53b4420)
+                self.assertTrue(any((w & 0xfff8001f) == 0xb6f80000 for w in w_rpres[:mrs_i]), insn)
+                # Packed forms include the zero-lane patch (orr v0.4s, #0x40, lsl #24 = 0x4f027400) before mrs FPSR.
+                if 'ps ' in insn:
+                    self.assertIn(0x4f027400, w_rpres[:mrs_i], insn)
+                # Belt-and-suspenders: afp=0 forces rpres off (no frecpe/frsqrte).
+                d0, rc0 = run(code, RIP, '--feature', 'afp=0', '--feature', 'rpres=1')
+                self.assertEqual((rc0, d0['status']), (0, 'ok'), d0)
+                dis0 = native_code.disassemble(bytes.fromhex(d0['code']['hex']), d0['code']['layout']['code_region_end'], tdp)
+                self.assertNotIn(want_op, [t.split()[0].split('.')[0] for t in dis0.values()], (insn, dis0))
+
     def test_aligned_mov128_direct_q_and_dedup(self):
         """16-byte aligned MOVAPS/MOVAPD/MOVDQA and VEX.128 VMOVAPS/VMOVAPD/VMOVDQA emit direct ldr/str q
         (zero GPR ldp/stp + fmov domain crossings), preserve #GP(0) alignment checks, and skip duplicate
