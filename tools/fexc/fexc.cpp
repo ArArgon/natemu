@@ -845,8 +845,8 @@ static bool Attempt(Context::ContextImpl* impl, Core::InternalThreadState* threa
 // ---------------------------------------------------------------- Stage 2 Variant C region discovery & stop bound
 namespace {
 constexpr uint32_t kRegionNoOff = 0xFFFFFFFFu;
-constexpr uint32_t kRegionMaxBlocks = 16;
-constexpr uint32_t kRegionMaxInsns = 128;
+constexpr uint32_t kRegionMaxBlocks = 32;
+constexpr uint32_t kRegionMaxInsns = 384;
 constexpr uint32_t kRegionMaxLiteralExits = 4;
 constexpr uint32_t kRegionMaxWordsToSink = 256;
 constexpr uint32_t kRegionMaxBlockBytes = 32768;
@@ -1387,12 +1387,12 @@ static DiscoveredRegion DiscoverRegion(Frontend::Decoder* decoder, uint64_t rip,
       for (size_t i = 0; i < n; ++i) if (src[i].start == st) return int(i);
       return -1;
     };
-    uint16_t reach[kRegionMaxBlocks] {};
+    uint32_t reach[kRegionMaxBlocks] {};
     for (size_t u = 0; u < n; ++u) {
       for (const auto& e : src[u].outs) {
         if (e.is_call || e.is_computed || e.is_cut || e.target_off == kRegionNoOff) continue;
         const int v = find_idx(e.target_off);
-        if (v >= 0) reach[u] |= uint16_t(1u << v);
+        if (v >= 0) reach[u] |= uint32_t(1u << v);
       }
     }
     for (size_t k = 0; k < n; ++k) {
@@ -1400,9 +1400,9 @@ static DiscoveredRegion DiscoverRegion(Frontend::Decoder* decoder, uint64_t rip,
         if ((reach[i] >> k) & 1u) reach[i] |= reach[k];
       }
     }
-    uint16_t cycle_mask = 0;
+    uint32_t cycle_mask = 0;
     for (size_t u = 0; u < n; ++u) {
-      if ((reach[u] >> u) & 1u) cycle_mask |= uint16_t(1u << u);
+      if ((reach[u] >> u) & 1u) cycle_mask |= uint32_t(1u << u);
     }
     if (cycle_mask == 0) return false;
     std::vector<WorkBlock> cand;
@@ -1464,7 +1464,7 @@ static DiscoveredRegion DiscoverRegion(Frontend::Decoder* decoder, uint64_t rip,
       };
       int fall_dst[kRegionMaxBlocks];
       int taken_dst[kRegionMaxBlocks];
-      uint16_t reach[kRegionMaxBlocks] {};
+      uint32_t reach[kRegionMaxBlocks] {};
       for (size_t u = 0; u < n; ++u) {
         fall_dst[u] = -1;
         taken_dst[u] = -1;
@@ -1472,7 +1472,7 @@ static DiscoveredRegion DiscoverRegion(Frontend::Decoder* decoder, uint64_t rip,
           if (e.is_call || e.is_computed || e.is_cut || e.target_off == kRegionNoOff) continue;
           const int v = find_b(e.target_off);
           if (v < 0) continue;
-          reach[u] |= uint16_t(1u << v);
+          reach[u] |= uint32_t(1u << v);
           if (e.is_taken) {
             if (taken_dst[u] < 0) taken_dst[u] = v;
           } else {
@@ -1486,10 +1486,10 @@ static DiscoveredRegion DiscoverRegion(Frontend::Decoder* decoder, uint64_t rip,
         }
       }
       bool in_cycle[kRegionMaxBlocks] {};
-      uint16_t cycle_mask = 0;
+      uint32_t cycle_mask = 0;
       for (size_t u = 0; u < n; ++u) {
         in_cycle[u] = ((reach[u] >> u) & 1u) != 0;
-        if (in_cycle[u]) cycle_mask |= uint16_t(1u << u);
+        if (in_cycle[u]) cycle_mask |= uint32_t(1u << u);
       }
 
       bool placed[kRegionMaxBlocks] {};
@@ -1557,14 +1557,14 @@ static DiscoveredRegion DiscoverRegion(Frontend::Decoder* decoder, uint64_t rip,
   // If total external literal exits exceed the 4 `svc #LINK` slots, select the hottest 4 slots in priority order
   // and route all colder external literal exits through `FexcSharedDispatchLabel` (0 relocs, 0 link slots).
   if (chosen_eval.merged_literal_exits > kRegionMaxLiteralExits) {
-    uint16_t reach[kRegionMaxBlocks] {};
+    uint32_t reach[kRegionMaxBlocks] {};
     std::vector<std::vector<uint8_t>> adj(N);
     for (size_t u = 0; u < N; ++u) {
       for (const auto& e : B[u].outs) {
         if (e.is_call || e.is_computed || e.is_cut || e.target_off == kRegionNoOff) continue;
         const int v = find_chosen(e.target_off);
         if (v >= 0) {
-          reach[u] |= uint16_t(1u << v);
+          reach[u] |= uint32_t(1u << v);
           adj[u].push_back(uint8_t(v));
         }
       }
@@ -1868,8 +1868,8 @@ static StopBoundResult AnalyzeRegionStopBound(const std::vector<uint8_t>& code, 
   return res;
 }
 
-// Tier 3b: pick up to max_k (<= 4) hottest in-cycle YMM registers to pin in top FPR temp registers v{16-K}..v15
-// across internal branches and loop backedges of a Variant C loop region.
+// Tier 3b: pick up to max_k (<= kFexcMaxRegionPins = 10) hottest in-cycle YMM registers to pin in top FPR temp
+// registers v{16-K}..v15 across internal branches and loop backedges of a Variant C loop region.
 // - Skips acyclic regions (`dr.closed_cycles == 0`) to eliminate needless `ldr q` / `str q` prologue/epilogue
 //   spills on cross-page loop fragments and diamonds.
 // - Prioritizes 256-bit in-cycle YMM registers, then fills remaining slots with 128-bit VEX-written in-cycle
@@ -1880,22 +1880,24 @@ static void PlanRegionPinnedAVXHigh(const DiscoveredRegion& dr, uint8_t max_k) {
   if (max_k == 0 || dr.closed_cycles == 0 || dr.blocks.empty()) return;
 
   const size_t N = dr.blocks.size();
-  uint16_t reach[kRegionMaxBlocks] {};
+  // Mid-block stop splits can grow `dr.blocks.size()` beyond `kRegionMaxBlocks` (32) up to 32 + 8 = 40.
+  if (N > 64) return;
+  std::vector<uint64_t> reach(N, 0);
   for (const auto& e : dr.internal_edges) {
     int u = -1, v = -1;
     for (size_t bi = 0; bi < N; ++bi) {
       if (u < 0 && e.src_pc >= dr.blocks[bi].Entry && e.src_pc < dr.blocks[bi].Entry + dr.blocks[bi].Size) u = int(bi);
       if (v < 0 && e.target_rip == dr.blocks[bi].Entry) v = int(bi);
     }
-    if (u >= 0 && v >= 0) reach[u] |= uint16_t(1u << v);
+    if (u >= 0 && v >= 0) reach[u] |= uint64_t(1ULL << v);
   }
   for (size_t k = 0; k < N; ++k) {
     for (size_t i = 0; i < N; ++i) {
-      if ((reach[i] >> k) & 1u) reach[i] |= reach[k];
+      if ((reach[i] >> k) & 1ULL) reach[i] |= reach[k];
     }
   }
-  bool in_cycle[kRegionMaxBlocks] {};
-  for (size_t bi = 0; bi < N; ++bi) in_cycle[bi] = ((reach[bi] >> bi) & 1u) != 0;
+  std::vector<uint8_t> in_cycle(N, 0);
+  for (size_t bi = 0; bi < N; ++bi) in_cycle[bi] = ((reach[bi] >> bi) & 1ULL) != 0 ? 1 : 0;
 
   uint32_t uses256[16] {};
   uint32_t writes128[16] {};
@@ -2009,7 +2011,7 @@ static void PlanRegionPinnedAVXHigh(const DiscoveredRegion& dr, uint8_t max_k) {
     if (writes128[a] != writes128[b]) return writes128[a] > writes128[b];
     return a < b;
   });
-  const uint8_t k = std::min<uint8_t>(nc, std::min<uint8_t>(max_k, 4));
+  const uint8_t k = std::min<uint8_t>(nc, std::min<uint8_t>(max_k, kFexcMaxRegionPins));
   fexc_region_pin_count = k;
   for (uint8_t i = 0; i < k; ++i) {
     const uint8_t r = order[i];
@@ -2102,9 +2104,9 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
       std::vector<uint32_t> stop_offs = dr.initial_stop_offs;
       const uint64_t page_base = rip & ~0xfffULL;
       region_decline.clear();
-      uint8_t pin_max_k = 4;
+      uint8_t pin_max_k = kFexcMaxRegionPins;
       int stop_splits = 0;
-      for (int pass = 0; pass < 7; ++pass) {
+      for (int pass = 0; pass < 16; ++pass) {
         const Window w = W; const uint64_t extent = Extent; const uint32_t read = fexc_args_read;
         ResetGlobals();
         W = w; Extent = extent; fexc_args_read = read;
@@ -2133,7 +2135,7 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
         if (!Cap.fired || fexc_region_cut) { region_decline = "region_lowering_cut"; break; }
         if (Cap.spill_bytes != 0) {
           if (fexc_region_pin_count > 0) {
-            pin_max_k = (fexc_region_pin_count > 2) ? 2 : 0;
+            pin_max_k = (fexc_region_pin_count > 2) ? uint8_t(fexc_region_pin_count - 2) : 0;
             continue;
           }
           region_decline = "spill";
@@ -2166,7 +2168,7 @@ static int CompileRequest(const Setup& s, uint64_t rip, const uint8_t* data, siz
           region_decline.clear();
           break;
         }
-        if (stop_splits < 3 && sb.ok && sb.acyclic && sb.max_words > kRegionMaxWordsToSink) {
+        if (stop_splits < 8 && sb.ok && sb.acyclic && sb.max_words > kRegionMaxWordsToSink) {
           ++stop_splits;
           // Trace longest path and insert an extra canonical stop on the interior guest block closest to midpoint,
           // or split an oversized block mid-block at the instruction boundary closest to weighted midpoint.

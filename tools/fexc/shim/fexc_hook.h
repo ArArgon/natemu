@@ -131,9 +131,10 @@ inline uint8_t fexc_avx_high_slots[16] = {
 };
 inline uint32_t fexc_avx_high_slots_guest = ~0u;
 // Tier 3: Variant C region-wide pinned avx_high halves (stored in top K FPR temps v{16-K}..v15 across internal branches/loops).
+inline constexpr uint8_t kFexcMaxRegionPins = 10;
 inline uint8_t fexc_region_pin_count = 0;
-inline uint8_t fexc_region_pin_xmm[4] = {};
-inline bool    fexc_region_pin_ro[4] = {};
+inline uint8_t fexc_region_pin_xmm[kFexcMaxRegionPins] = {};
+inline bool    fexc_region_pin_ro[kFexcMaxRegionPins] = {};
 inline int8_t  fexc_region_xmm_to_pin[16] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
 inline std::vector<FexcInsnInfo> fexc_insns;
 // guest offset -> CF inversion at that instruction's start (dispatcher state): the dispatcher sets one per instruction in

@@ -568,9 +568,9 @@ class FexcRegionVariantC(unittest.TestCase):
         pin_reg0 = maps_s[stop_s][0]
         self.assertIn(0x3d803380 | pin_reg0, w_s, f'missing epilogue str q{pin_reg0}, [x28, #0xc0]')
 
-        # 2. Tight 3-insn loop followed by a giant cold post-loop tail (10x inline `pcmpistri` > 1024 words, exceeding
-        #    even 3 mid-block splits): must succeed via `loop_core` fallback instead of declining `stop_bound_exceeded`!
-        giant_tail = bytes.fromhex('4883c0014883e90175f6' + '660f3a63c100' * 10 + 'c3')
+        # 2. Tight 3-insn loop followed by a giant cold post-loop tail (25x inline `pcmpistri` > 2500 words, exceeding
+        #    even 8 mid-block splits): must succeed via `loop_core` fallback instead of declining `stop_bound_exceeded`!
+        giant_tail = bytes.fromhex('4883c0014883e90175f6' + '660f3a63c100' * 25 + 'c3')
         d2, rc2, obj2 = run_region_bytes(giant_tail, 0x100000)
         self.assertEqual(rc2, 0, d2)
         self.assertEqual(d2.get('status'), 'ok', d2)
@@ -646,6 +646,49 @@ class FexcRegionVariantC(unittest.TestCase):
         maps6 = {m['insn_native_offset']: m['regs'] for m in d6.get('avx_high_maps', [])}
         self.assertIn(stop6, maps6)
         self.assertTrue(12 <= maps6[stop6][8] <= 15, f'256-bit in-cycle ymm8 must stay pinned: {maps6[stop6]}')
+
+        # 7. 8 live 256-bit YMMs in a loop (4 RW accumulators ymm0..3 + 4 RO constants ymm4..7):
+        #    pin_max_k=10 pins all 8 into v8..v15 (beyond the old v12..v15 cap), with 8 prologue ldrs,
+        #    4 epilogue strs (RW only), and 0 avx_high reloads in the loop body.
+        #    vaddps ymm0,ymm0,ymm4 (c5 fc 58 c4); vaddps ymm1,ymm1,ymm5 (c5 f4 58 cd);
+        #    vaddps ymm2,ymm2,ymm6 (c5 ec 58 d6); vaddps ymm3,ymm3,ymm7 (c5 e4 58 df);
+        #    sub rcx,1 (48 83 e9 01); jne 0 (75 ea); ret (c3)
+        wide_loop = bytes.fromhex('c5fc58c4c5f458cdc5ec58d6c5e458df4883e90175eac3')
+        d7, rc7, _ = run_region_bytes(wide_loop, 0x100000)
+        self.assertEqual((rc7, d7.get('status')), (0, 'ok'), d7)
+        stop7 = d7['region']['stops'][0]['native_offset']
+        w7 = words_in(d7['code']['hex'], d7['code']['layout']['code_region_end'])
+        # Prologue (before stop7) loads all 8 pinned avx_high slots into q8..q15 (`ldr qT, [x28, #0xc0..0x1b0]`).
+        pro_ldrs = [w & 31 for w in w7[:stop7 // 4] if (w & 0xffc003e0) == 0x3dc00380 and 0x0c <= ((w >> 10) & 0xfff) <= 0x1b]
+        self.assertEqual(sorted(pro_ldrs), list(range(8, 16)), f'expected 8 pinned prologue ldrs into q8..q15, got {pro_ldrs}')
+        # Epilogue stores only the 4 RW accumulators (not the 4 RO constants).
+        epi_strs = [w & 31 for w in w7[stop7 // 4:] if (w & 0xffc003e0) == 0x3d800380 and 0x0c <= ((w >> 10) & 0xfff) <= 0x1b]
+        self.assertEqual(len(epi_strs), 4, f'expected 4 RW epilogue strs (0 for RO constants), got {epi_strs}')
+        # Zero avx_high ldrs in the loop body (at or after stop7).
+        body_ldrs = [w for w in w7[stop7 // 4:] if (w & 0xffc003e0) == 0x3dc00380 and 0x0c <= ((w >> 10) & 0xfff) <= 0x1b]
+        self.assertEqual(len(body_ldrs), 0, f'expected 0 avx_high reloads in loop body, got {len(body_ldrs)}')
+
+        # 8. Regression for FPRFixed >= 20 (pin slots 4..9) with a faulting memory access inside the loop:
+        #    8 live YMMs (4 RW ymm0..3 + 4 RO ymm4..7) + aligned load `vmovaps ymm0, [rsi]` inside the loop
+        #    so RegisterAllocationPass FaultPoint/StaticBarrier must barrier all pinned FPRFixed slots 16..23!
+        #    vmovaps ymm0,[rsi] (c5 fc 28 06); vaddps ymm0,ymm0,ymm4 (c5 fc 58 c4);
+        #    vaddps ymm1,ymm1,ymm5 (c5 f4 58 cd); vaddps ymm2,ymm2,ymm6 (c5 ec 58 d6);
+        #    vaddps ymm3,ymm3,ymm7 (c5 e4 58 df); add rsi,32 (48 83 c6 20);
+        #    sub rcx,1 (48 83 e9 01); jne 0 (75 e2); ret (c3)
+        wide_mem_loop = bytes.fromhex('c5fc2806c5fc58c4c5f458cdc5ec58d6c5e458df4883c6204883e90175e2c3')
+        d8, rc8, _ = run_region_bytes(wide_mem_loop, 0x100000)
+        self.assertEqual((rc8, d8.get('status')), (0, 'ok'), d8)
+        stop8 = d8['region']['stops'][0]['native_offset']
+        w8 = words_in(d8['code']['hex'], d8['code']['layout']['code_region_end'])
+        pro8 = [w & 31 for w in w8[:stop8 // 4] if (w & 0xffc003e0) == 0x3dc00380 and 0x0c <= ((w >> 10) & 0xfff) <= 0x1b]
+        self.assertEqual(sorted(pro8), list(range(8, 16)), f'expected 8 pinned prologue ldrs with mem access, got {pro8}')
+        maps8 = {m['insn_native_offset']: m['regs'] for m in d8.get('avx_high_maps', [])}
+        load_sites8 = [s for s in d8['sites'] if s['kind'] in ('load', 'load_pair')]
+        self.assertTrue(load_sites8, d8['sites'])
+        self.assertIn(load_sites8[0]['insn_native_offset'], maps8, 'load site must carry pinned AVXHIGHMAP')
+        # All 4 RW accumulators ymm0..3 must be mapped in v8..v15 at the load site.
+        for r in range(4):
+            self.assertTrue(8 <= maps8[load_sites8[0]['insn_native_offset']][r] <= 15, maps8[load_sites8[0]['insn_native_offset']])
 
     def test_region_forward_carried_stack_alignment_and_stop_reset(self):
         # 1. Forward diamond inside a loop with `--push-run`: 4 stack stores share ONE STACK stub!

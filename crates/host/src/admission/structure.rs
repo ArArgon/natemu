@@ -940,6 +940,8 @@ struct Verifier<'a> {
     aligned_before: Vec<u32>,
     /// 16-byte alignment from prior `ALIGN` checks (lazy: computed only when a 16-byte store omits both `ALIGN` and `SPLIT`).
     aligned16_before: Option<Vec<u32>>,
+    /// 32-byte alignment from prior 32-byte `ALIGN` checks (lazy: computed only when a 32-byte store omits both `ALIGN` and `SPLIT`).
+    aligned32_before: Option<Vec<u32>>,
     /// M2 checkpoint C: the loads of the read-only FS/GS records, each proved part of an operand check by `segment_checks`.
     segment_view_reads: Vec<u32>,
 }
@@ -1382,6 +1384,7 @@ impl<'a> Verifier<'a> {
             bulk: Vec::new(),
             aligned_before: Vec::new(),
             aligned16_before: None,
+            aligned32_before: None,
             segment_view_reads: Vec::new(),
         };
         // A probing split stub's branch back to its store, and the branch back from the run's end of a top x87 run test:
@@ -2760,22 +2763,34 @@ impl<'a> Verifier<'a> {
             if aligned_by_check && splits.is_empty() && (size <= 16 || size == 32) {
                 continue;
             }
-            // A 16-byte store at `Base + 16*k` whose base is already proven 16-byte aligned by an earlier dominating
-            // `ALIGN` check cannot cross a 4 KiB page either, so it needs neither a duplicate `ALIGN` nor a `SPLIT` stub.
+            // A 16-byte or 32-byte store at `Base + align*k` whose base is already proven `align`-byte aligned by an earlier
+            // dominating `ALIGN` check cannot cross a 4 KiB page either, so it needs neither a duplicate `ALIGN` nor a `SPLIT` stub.
             if store
-                && size == 16
                 && !bulk
                 && splits.is_empty()
                 && addr.index.is_none()
-                && addr.imm % 16 == 0
                 && addr.base < 31
-                && matches!(self.insn(at), Some(Insn::Mem(m)) if m.form != Form::Pair)
             {
-                if self.aligned16_before.is_none() {
-                    self.aligned16_before = Some(self.aligned_for(16, false));
-                }
-                if self.aligned16_before.as_ref().unwrap()[at as usize / 4] & (1u32 << addr.base) != 0 {
-                    continue;
+                if size == 16
+                    && addr.imm % 16 == 0
+                    && matches!(self.insn(at), Some(Insn::Mem(m)) if m.form != Form::Pair)
+                {
+                    if self.aligned16_before.is_none() {
+                        self.aligned16_before = Some(self.aligned_for(16, false));
+                    }
+                    if self.aligned16_before.as_ref().unwrap()[at as usize / 4] & (1u32 << addr.base) != 0 {
+                        continue;
+                    }
+                } else if size == 32
+                    && addr.imm % 32 == 0
+                    && matches!(self.insn(at), Some(Insn::Mem(m)) if m.form == Form::Pair && m.vector)
+                {
+                    if self.aligned32_before.is_none() {
+                        self.aligned32_before = Some(self.aligned_for(32, false));
+                    }
+                    if self.aligned32_before.as_ref().unwrap()[at as usize / 4] & (1u32 << addr.base) != 0 {
+                        continue;
+                    }
                 }
             }
             // Stack check runs (fexc --push-run): a store of 2, 4 or 8 bytes at base + k*width, its base known 8-byte aligned
@@ -2887,7 +2902,9 @@ impl<'a> Verifier<'a> {
             let Some(and) = c.start.checked_sub(4) else { continue };
             let a = u32::from(st.base_reg);
             let w = self.word(and);
-            if w != (0x9240_0c00 | (a << 5)) && w != (0x9240_1000 | (a << 5)) {
+            let is_16 = w == (0x9240_0c00 | (a << 5));
+            let is_32 = w == (0x9240_1000 | (a << 5));
+            if !(is_32 || (align <= 16 && is_16)) {
                 continue;
             }
             if st.base_reg >= 2 && st.base_reg < 31 {
@@ -3092,9 +3109,9 @@ impl<'a> Verifier<'a> {
     }
 
     /// Tier 3: the pinned `(rt, imm12)` pairs loaded by the region entry prologue
-    /// (`ldr q{rt}, [x28, #0xc0..0x1b0]` with `rt in 12..=15`) before the first guest instruction PC entry.
-    fn region_pinned_prologue(&self) -> ([(u32, u32); 4], usize) {
-        let mut out = [(0u32, 0u32); 4];
+    /// (`ldr q{rt}, [x28, #0xc0..0x1b0]` with `rt in 6..=15`) before the first guest instruction PC entry.
+    fn region_pinned_prologue(&self) -> ([(u32, u32); 10], usize) {
+        let mut out = [(0u32, 0u32); 10];
         let mut n = 0usize;
         // `pcs[0]` is the synthetic entry at `ENTRY_OFFSET` (+4); prologue loads (`FexcHoistEmit` +
         // `FexcRegionPinEmitPrologue`) sit strictly in `(ENTRY_OFFSET .. prologue_end)` before the next PC entry.
@@ -3108,7 +3125,7 @@ impl<'a> Verifier<'a> {
             let w = self.word(off);
             let imm = (w >> 10) & 0xfff;
             let rt = w & 31;
-            if w & 0xffc0_03e0 == 0x3dc0_0380 && (0x0c..=0x1b).contains(&imm) && (12..=15).contains(&rt) && n < 4 {
+            if w & 0xffc0_03e0 == 0x3dc0_0380 && (0x0c..=0x1b).contains(&imm) && (6..=15).contains(&rt) && n < 10 {
                 out[n] = (rt, imm);
                 n += 1;
             }
@@ -3163,7 +3180,7 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    /// Tier 3: walks back over up to 4 pinned `avx_high` epilogue stores (`str q{rt}, [x28, #0xc0..0x1b0]`)
+    /// Tier 3: walks back over up to 10 pinned `avx_high` epilogue stores (`str q{rt}, [x28, #0xc0..0x1b0]`)
     /// preceding a Variant C exit, matching only exact `(rt, imm)` pairs loaded by the region prologue in
     /// strictly decreasing `rt` order and stopping at any guest-instruction PC boundary or `+4`, followed
     /// by an optional sunk `COMISS`/`UCOMISS` flag-restore prelude.
@@ -9459,12 +9476,12 @@ mod tests {
             .find(|(_, s)| s.kind == object::kind::AVXHIGHMAP)
             .expect("expected at least one AVXHIGHMAP site");
 
-        // Locate the LinkPoint and its immediately preceding pinned `avx_high` epilogue `str q{12..15}, [x28, #0xc0..0x1b0]`.
+        // Locate the LinkPoint and its immediately preceding pinned `avx_high` epilogue `str q{6..15}, [x28, #0xc0..0x1b0]`.
         let lp_off = a_rel.links[0].offset;
         let epilogue_str_off = lp_off - 4;
         let epilogue_w = u32::from_le_bytes(obj[code_at + epilogue_str_off as usize..][..4].try_into().unwrap());
         assert_eq!(epilogue_w & 0xffc0_03e0, 0x3d80_0380, "expected epilogue str qR, [x28, #avx_high] before LinkPoint");
-        assert!((12..=15).contains(&(epilogue_w & 31)), "epilogue str must use pinned v12..v15");
+        assert!((6..=15).contains(&(epilogue_w & 31)), "epilogue str must use pinned v6..v15");
 
         // Negative tamper 1: invalid host vector register (32) in AVXHIGHMAP -> refused!
         let mut bad_map = obj.clone();
@@ -9492,7 +9509,7 @@ mod tests {
         let mut epilogue_entry = lp_off;
         while epilogue_entry > ENTRY_OFFSET {
             let w = u32::from_le_bytes(obj[code_at + (epilogue_entry - 4) as usize..][..4].try_into().unwrap());
-            if w & 0xffc0_03e0 == 0x3d80_0380 && (12..=15).contains(&(w & 31)) {
+            if w & 0xffc0_03e0 == 0x3d80_0380 && (6..=15).contains(&(w & 31)) {
                 epilogue_entry -= 4;
             } else {
                 break;
@@ -9521,5 +9538,33 @@ mod tests {
             e3.contains("epilogue") || e3.contains("interior") || e3.contains("unreachable"),
             "branch skipping epilogue str must be refused: {e3}"
         );
+
+        // Positive admission for >4 pinned YMMs (8 live YMMs: 4 RW + 4 RO, pinned into v8..v15):
+        //   vaddps ymm0,ymm0,ymm4; vaddps ymm1,ymm1,ymm5; vaddps ymm2,ymm2,ymm6; vaddps ymm3,ymm3,ymm7;
+        //   sub rcx,1; jne 0; ret
+        let wide_code: &[u8] = &[
+            0xc5, 0xfc, 0x58, 0xc4, 0xc5, 0xf4, 0x58, 0xcd, 0xc5, 0xec, 0x58, 0xd6, 0xc5, 0xe4, 0x58, 0xdf,
+            0x48, 0x83, 0xe9, 0x01, 0x75, 0xea, 0xc3,
+        ];
+        let mut wide_page = [0x90u8; 4096];
+        wide_page[..wide_code.len()].copy_from_slice(wide_code);
+        let wbin = std::env::temp_dir().join(format!("natemu_wide_pin_{}.bin", std::process::id()));
+        let wobj = std::env::temp_dir().join(format!("natemu_wide_pin_{}.obj", std::process::id()));
+        std::fs::write(&wbin, wide_page).unwrap();
+        let wout = std::process::Command::new(&fexc)
+            .args([
+                "--profile", "slice1", "--region", "--guest-base", "0x100000", "--out",
+                wobj.to_str().unwrap(), wbin.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&wbin);
+        assert!(wout.status.success(), "fexc wide pin failed: {}", String::from_utf8_lossy(&wout.stderr));
+        let wbytes = std::fs::read(&wobj).unwrap();
+        let _ = std::fs::remove_file(&wobj);
+        super::super::admit_mode(&wbytes, 0x10_0000, &wide_page, u64::MAX, false, false, false)
+            .expect("8-YMM pinned region must admit (release)");
+        super::super::admit_mode(&wbytes, 0x10_0000, &wide_page, u64::MAX, true, false, false)
+            .expect("8-YMM pinned region must admit (code shape)");
     }
 }

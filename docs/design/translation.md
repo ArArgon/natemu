@@ -454,8 +454,8 @@ bookkeeping.
   `GUARDED | PIC | TIER0` stubs to forward directly (`NOP -> b`) to the new `GUARDED | PIC | REGION` stub; `guest_rip_at`
   and `try_step_region_entry_shadow` recover exact alias RIPs via `cache::running_rip(b)`.
 - **Variant C (+ SSE/AVX) CFG compiler (`tools/fexc/fexc.cpp` `DiscoverRegion` & FEX `3a371bb`):** discovers
-  single-page `[0, 4096)` CFGs (both reducible and irreducible multi-entry loops) within budgets of `<= 16` blocks and
-  `<= 128` instructions, requiring at least one closed loop or internal taken edge plus join. `MAX_LINK_POINTS = 4` is
+  single-page `[0, 4096)` CFGs (both reducible and irreducible multi-entry loops) within budgets of `<= 32` blocks and
+  `<= 384` instructions, requiring at least one closed loop or internal taken edge plus join. `MAX_LINK_POINTS = 4` is
   preserved unchanged by ranking the hottest 4 external literal exits into `svc #LINK` slots (in-cycle non-cut
   fallthrough/taken -> non-cycle non-cut by BFS hop -> `CALL` -> cut; `CALL` exits never merge) and routing any `>4`
   colder external literal exits through `FexcSharedDispatchLabel` (`InsertGuestRIPMove(TMP1, NewRIP)` +
@@ -466,9 +466,9 @@ bookkeeping.
   `--no-inline-gather` gathers, `XSAVE`/`XRSTOR`, `LOCK`/memory `XCHG`/`CMPXCHG`/`XADD`, `REP`/strings, helper
   `DIV`/`IDIV`, `SYSTEM`, CPL-0 inline self-exits, `CALL +0` fallthrough, non-root `EVEX`/`decoder_error` as external
   exits while declining root `EVEX`, and any host breakpoint/limit/fence on the page). For 256-bit AVX2 loops (without
-  `vzeroupper`/`vzeroall` or trapping FP modes on FP regions), `PlanRegionPinnedAVXHigh` pins up to `K <= 4` hottest
-  `avx_high` halves across internal branches and backedges in `v{16-K}..v15` (`FPRFixed` 16..19, shrinking RA's FPR
-  pool by `K` with adaptive `4 -> 2 -> 0` spill backoff): the entry prologue emits `ldr q{16-K+k}, [x28, #avx_high]`
+  `vzeroupper`/`vzeroall` or trapping FP modes on FP regions), `PlanRegionPinnedAVXHigh` pins up to `K <= 10` hottest
+  `avx_high` halves across internal branches and backedges in `v{16-K}..v15` (`FPRFixed` 16..25, shrinking RA's FPR
+  pool by `K` with adaptive `K -> K-2 -> ... -> 0` spill backoff): the entry prologue emits `ldr q{16-K+k}, [x28, #avx_high]`
   before the first PC entry, external exits emit epilogue `str`s for every writable pinned slot (including implicit
   `YMM0` zeroing by `VPCMPESTRM`/`VPCMPISTRM`, guarded in depth by clearing `fexc_region_pin_ro` in `StoreContext`),
   and `AugmentRegionPinnedAvxHighMaps` merges writable pinned slots into every site and `RegionStop` `AVXHIGHMAP`. Multiple `RET`/computed exits and `>4` cold
@@ -477,8 +477,8 @@ bookkeeping.
   taken edges), marking every DFS backedge target as a canonical `RegionStop` header. Finalized blocks are emitted in
   hot-trace / fallthrough-chain order (entry first, in-cycle chains contiguous, cold blocks last), with a `loop_core`
   fallback when cold post-loop tails exceed stop-bound, spill, byte, or exit budgets, and mid-block `RegionStop`
-  splitting across up to 4 lowering passes (`AnalyzeRegionStopBound` weighted DP) when a single block exceeds 256 native
-  words. `FexcAlignedMask` alignment propagation runs as a monotone fixed point across the CFG (including non-entry
+  splitting across up to 8 splits / 16 lowering passes (`AnalyzeRegionStopBound` weighted DP) when a single block exceeds 256 native
+  words. `FexcAlignedMask`/`FexcAligned16Mask`/`FexcAligned32Mask` alignment propagation runs as a monotone fixed point across the CFG (including non-entry
   `RegionStop`s and loop backedges, intersecting incoming masks at joins in `JIT.cpp`). Every region emits an
   unconditional `+4` entry `NOP` and a `NOP` at each canonical `RegionStop` header, with `FLAG_ALL` pinned on canonical
   stops in `RedundantFlagCalculationElimination`, `FoldBranch` forbidden into canonical stops, and `OptimizeParity`
@@ -488,7 +488,7 @@ bookkeeping.
   `0 <= span_lo <= (rip & 4095) < hi <= 4096`, `guest_bytes == hi - span_lo`, `spill_bytes == 0`, matching `RELOC_GUEST_RIP_MOVE` on every `ComputedExit::Literal`,
   `stops_count > 0`; `RegionStop` exclusion from `+0`/`+4`/exits/`svc`/`dispatch`/stubs/FMA/interior sealed moves,
   pinned `avx_high` epilogue stores, and access-site instructions; `region_exit_entry` matching only exact `(rt, imm)`
-  epilogue `str q{12..15}, [x28, #0xc0..0x1b0]` pairs loaded in the entry prologue `(ENTRY_OFFSET..prologue_end)` in
+  epilogue `str q{6..15}, [x28, #0xc0..0x1b0]` pairs loaded in the entry prologue `(ENTRY_OFFSET..prologue_end)` in
   strictly increasing `rt` order and rejecting any branch into `(entry, exit_end]` (skipping epilogue stores or exit
   move words); `ComputedExit::Literal` verification (0..=3 `movk` walkback, `move_sequence`, empty
   `branches_into(entry, src)`, `stop_forbidden` on `entry..=branch_at`, skipping `GUARD` for literals);

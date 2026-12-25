@@ -1714,7 +1714,7 @@ void Arm64JITCore::FexcAfterOp(const IR::IROp_Header* IROp, IR::Ref Node, uint32
   // FEXC_PUSH_RUN & 16-byte align tracking: the aligned registers through the op's words (FexcAlignedAfter). A forward
   // branch inside the op meets its target with the intersection (its end included); one beyond leaves for an exit, a
   // stub or a later IR block (FexcCarried); a backward branch (a bulk REP STOS loop) clears every register its loop names.
-  if (FexcAlignedMask || FexcAligned16Mask) {
+  if (FexcAlignedMask || FexcAligned16Mask || FexcAligned32Mask) {
     const uint32_t End = uint32_t(GetCursorAddress<uint8_t*>() - CodeData.BlockBegin);
     auto StepMask = [&](uint32_t init, int slot) -> uint32_t {
       if (!init) return 0;
@@ -1748,6 +1748,7 @@ void Arm64JITCore::FexcAfterOp(const IR::IROp_Header* IROp, IR::Ref Node, uint32
     };
     FexcAlignedMask = StepMask(FexcAlignedMask, FexcSlot());
     FexcAligned16Mask = StepMask(FexcAligned16Mask, 16);
+    FexcAligned32Mask = StepMask(FexcAligned32Mask, 32);
   }
 }
 
@@ -2069,6 +2070,7 @@ void Arm64JITCore::FexcCarryJump(IR::OrderedNodeWrapper Target) {
   auto& C = FexcCarried[ID];
   C.Mask = C.Seen ? C.Mask & FexcAlignedMask : FexcAlignedMask;
   C.Mask16 = C.Seen ? C.Mask16 & FexcAligned16Mask : FexcAligned16Mask;
+  C.Mask32 = C.Seen ? C.Mask32 & FexcAligned32Mask : FexcAligned32Mask;
   C.Seen = true;
   if (fexc_region && ID < FexcAlignEmitted.size() && FexcAlignEmitted[ID]) {
     if (FexcAlignIn[ID] & ~FexcAlignedMask) {
@@ -2077,6 +2079,10 @@ void Arm64JITCore::FexcCarryJump(IR::OrderedNodeWrapper Target) {
     }
     if (FexcAlign16In[ID] & ~FexcAligned16Mask) {
       FexcAlign16Seed[ID] &= FexcAligned16Mask;
+      FexcAlignRestart = true;
+    }
+    if (FexcAlign32In[ID] & ~FexcAligned32Mask) {
+      FexcAlign32Seed[ID] &= FexcAligned32Mask;
       FexcAlignRestart = true;
     }
   }
@@ -2342,10 +2348,13 @@ bool Arm64JITCore::FexcBeforeOp(const IR::IROp_Header* IROp, IR::Ref Node) {
       return false;
     }
   }
-  // Skip duplicate 16-byte alignment (and split) check when Base is already proven 16-byte aligned and Imm is a multiple of 16.
-  if (Align && !fexc_step_unit && !Align32 && !Index && Imm % 16 == 0 && W <= 16) {
+  // Skip duplicate 16-byte or 32-byte alignment (and split) check when Base is already proven aligned and Imm is a multiple.
+  if (Align && !fexc_step_unit && !Index) {
     const uint32_t R = Base.Idx();
-    if (R > 1 && R < 31 && (FexcAligned16Mask >> R & 1)) return false;
+    if (R > 1 && R < 31) {
+      if (!Align32 && Imm % 16 == 0 && W <= 16 && (FexcAligned16Mask >> R & 1)) return false;
+      if (Align32 && Imm % 32 == 0 && W <= 32 && (FexcAligned32Mask >> R & 1)) return false;
+    }
   }
   ARMEmitter::Register A = Base;
   if (Index) {
@@ -2367,6 +2376,7 @@ bool Arm64JITCore::FexcBeforeOp(const IR::IROp_Header* IROp, IR::Ref Node) {
       if (R > 1 && R < 31) {
         if (fexc_push_run && Imm % int64_t(FexcSlot()) == 0) FexcAlignedMask |= 1u << R;
         if (Imm % 16 == 0) FexcAligned16Mask |= 1u << R;
+        if (Align32 && Imm % 32 == 0) FexcAligned32Mask |= 1u << R;
       }
     }
     if (W <= AlignMask + 1) return false;   // aligned to AlignMask+1 (16 or 32), which divides 4096: cannot cross a page
