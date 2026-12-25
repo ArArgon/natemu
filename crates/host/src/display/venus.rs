@@ -1306,6 +1306,7 @@ mod tests {
         static STATE: Mutex<Option<State>> = Mutex::new(None);
         static FENCES: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
         pub const STUCK: u32 = 0xdead;
+        pub const FAILS: u32 = 0xbad;
         pub const NO_SUCH_MEMORY: u32 = 99;
         pub const NO_SUCH_CONTEXT: u32 = 98;
         extern "C" fn set_log(_: extern "C" fn(c_int, *const c_char, *mut c_void), _: *mut c_void, _: *const c_void) {}
@@ -1330,8 +1331,10 @@ mod tests {
         extern "C" fn one(_: u32) {}
         extern "C" fn two(_: c_int, _: c_int) {}
         extern "C" fn submit(words: *const c_void, _: c_int, _: c_int) -> c_int {
-            if unsafe { *words.cast::<u32>() } != STUCK {
-                return 0;
+            match unsafe { *words.cast::<u32>() } {
+                STUCK => {}
+                FAILS => return -1,
+                _ => return 0,
             }
             let socket = lock(&STATE).unwrap().socket;
             let mut byte = 0u8;
@@ -1394,8 +1397,16 @@ mod tests {
         let v = venus.clone();
         std::thread::spawn(move || v.serve(&Kept::default(), &AtomicBool::new(false)))
     }
+    fn until(what: &str, f: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !f() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
     fn finish(venus: &Venus, thread: std::thread::JoinHandle<crate::Result<()>>) {
         venus.stop();
+        until("the thread's end", || thread.is_finished());
         thread.join().unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&venus.folder);
     }
@@ -1536,11 +1547,7 @@ mod tests {
             std::thread::spawn(move || v.serve(&Kept(RefCell::default(), Some(screen)), &AtomicBool::new(false)))
         }
         fn settle(&self) {
-            let end = Instant::now() + Duration::from_secs(20);
-            while self.venus.after_queued() {
-                assert!(Instant::now() < end);
-                std::thread::yield_now();
-            }
+            until("nothing queued", || !self.venus.after_queued());
         }
         fn pixel(&self, x: u64, y: u64) -> u32 {
             let present = self.gpu.present();
@@ -1794,11 +1801,7 @@ mod tests {
             full(300);
             if !stuck {
                 // One answered makes room for one.
-                let end = Instant::now() + Duration::from_secs(20);
-                while venus.after_queued() {
-                    assert!(Instant::now() < end);
-                    std::thread::yield_now();
-                }
+                until("nothing queued", || !venus.after_queued());
                 fake::reach(1);
                 assert_eq!(guest.next(), ("waits", OK));
                 fill(1);
@@ -1842,21 +1845,78 @@ mod tests {
         guest.send("commands", commands(1, 0));
         guest.context(3);
         assert_eq!([(); 3].map(|_| guest.next().1), [FAILED, kind::ERR_INVALID_CONTEXT_ID, OK]);
-        // A reset ends a stuck call at once.
-        guest.send("stuck", commands(3, fake::STUCK));
-        venus.reset();
-        guest.context(3);
-        while guest.next() != ("context", OK) {}
         finish(&venus, thread);
+    }
+    /// Without the watchdog, whose limit is far off.
+    #[test]
+    fn a_reset_and_the_end_stop_a_stuck_call() {
+        let _one = lock(&fake::ONE);
+        let venus = fake::venus((HOUR, HOUR));
+        let (guest, thread) = (Guest::new(&venus), start(&venus));
+        for round in 0..2 {
+            guest.context(1);
+            while guest.next() != ("context", OK) {}
+            guest.send("stuck", commands(1, fake::STUCK));
+            until("the call", || lock(&venus.call).since.is_some());
+            if round == 0 {
+                venus.reset();
+            }
+        }
+        finish(&venus, thread);
+    }
+    #[test]
+    fn what_a_guest_may_not_do_with_contexts_and_blobs() {
+        let _one = lock(&fake::ONE);
+        // (For its blobs' memory.)
+        let s = Screened::new();
+        let (guest, thread) = (Guest::new(&s.venus), s.start());
+        let ask = |b, answer, what| {
+            guest.send("it", b);
+            assert_eq!(guest.next(), ("it", answer), "{what}");
+        };
+        let map = |resource, offset| request(kind::MAP_BLOB, 0, &[resource, 0, offset, 0]);
+        ask(blob(1, 7, 4096), OK, "a blob");
+        ask(map(7, 0), kind::OK_MAP_INFO, "a mapping");
+        ask(map(7, 0x10000), cmd::ERR_INVALID_PARAMETER, "a second one");
+        ask(request(kind::CREATE_BLOB, 1, &[8, HOST3D, 0, 0, 0, 0, 4096, 0]), OK, "a blob not to be mapped");
+        ask(map(8, 0x10000), cmd::ERR_INVALID_PARAMETER, "its mapping");
+        // A context's end answers its fences, which the library then never tells.
+        guest.send("fence", fenced(commands(1, 0), 1, 1));
+        guest.send("destroy", request(kind::CTX_DESTROY, 1, &[]));
+        assert_eq!([guest.next(), guest.next()], [("fence", OK), ("destroy", OK)]);
+        for context in 1..=MAX_CONTEXTS as u32 {
+            guest.context(context);
+            assert_eq!(guest.next(), ("context", OK), "{context}");
+        }
+        guest.context(MAX_CONTEXTS as u32 + 1);
+        assert_eq!(guest.next(), ("context", cmd::ERR_OUT_OF_MEMORY));
+        ask(commands(1, fake::FAILS), FAILED, "commands the library does not take");
+        ask(commands(1, 0), kind::ERR_INVALID_CONTEXT_ID, "its context is dead");
+        ask(commands(2, 0), OK, "another is not");
+        s.finish(thread);
+    }
+    /// The owner's side: a number names one resource, and a fence on the device's timeline waits for the 3D commands before it.
+    #[test]
+    fn blobs_and_2d_resources_share_numbers_and_fences() {
+        let _one = lock(&fake::ONE);
+        let s = Screened::new();
+        let create = |id| request(cmd::RESOURCE_CREATE_2D, 0, &[id, 2, 64, 64]);
+        assert_eq!(s.send(blob(1, 7, 4096)), None);
+        assert_eq!((s.send(create(7)), s.send(create(8))), (Some(cmd::ERR_INVALID_RESOURCE_ID), Some(OK)));
+        assert_eq!(s.send(blob(1, 8, 4096)), Some(cmd::ERR_INVALID_RESOURCE_ID));
+        let mut fence = create(9);
+        fence[4] = cmd::FLAG_FENCE as u8;
+        assert_eq!(s.send(fence.clone()), None, "3D commands are queued");
+        let thread = s.start();
+        s.settle();
+        fence[HDR] = 10;
+        assert_eq!(s.send(fence), Some(OK), "none is");
+        s.finish(thread);
     }
     /// A command of the server's script: a process that goes to the process group `GROUP`, says so and holds the socket.
     const LEAVES: &str = r#"/usr/bin/perl -e 'setpgrp(0, GROUP); open(F, ">$ARGV[0]"); close(F); exec "cat"' "${0%/*}/../left" <&$2 >/dev/null"#;
     fn left(venus: &Venus) {
-        let end = Instant::now() + Duration::from_secs(20);
-        while !venus.folder.join("left").exists() {
-            assert!(Instant::now() < end);
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        until("it left", || venus.folder.join("left").exists());
     }
     #[test]
     fn a_server_that_left_its_group_is_killed() {
@@ -1902,13 +1962,7 @@ mod tests {
         assert_eq!(guest.next(), ("context", OK));
         left(&venus);
         guest.send("stuck", commands(1, fake::STUCK));
-        let end = Instant::now() + Duration::from_secs(20);
-        while !cancel.load(SeqCst) {
-            if Instant::now() > end {
-                unsafe { libc::_exit(3) };
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        until("the run is told to end", || cancel.load(SeqCst));
         let _ = std::fs::remove_dir_all(&venus.folder);
         venus.stop();
         or_exit(Some(limit), || thread.is_finished());
