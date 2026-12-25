@@ -85,6 +85,9 @@ const PARK: Duration = Duration::from_secs(4);
 const CALL_LIMIT: Duration = Duration::from_secs(60);
 /// How long a reply waits for its fence. Longer than any GPU work the Mac lets run.
 const FENCE_LIMIT: Duration = Duration::from_secs(60);
+/// Commands taken and not yet answered: as many as both queues hold. A guest that resets a queue while its commands wait, and
+/// fills it again, gets no more than one that does not.
+const MAX_UNANSWERED: usize = 256 + 16;
 /// Refusals written to standard error in one run: a guest makes as many as it likes.
 const MAX_REFUSALS: u64 = 200;
 
@@ -353,6 +356,8 @@ struct Queue {
     stop: bool,
     /// The blob resources there are or will be once the queue is empty: the job that creates each, and its size.
     blobs: HashMap<u32, (u64, u64)>,
+    /// Each command not yet answered holds one; a device reset starts a new count.
+    unanswered: Arc<()>,
 }
 
 /// The library call the 3D thread is in.
@@ -428,6 +433,9 @@ impl Venus {
         q.last += 1;
         let number = q.last;
         let new = match command {
+            _ if Arc::strong_count(&q.unanswered) > MAX_UNANSWERED => {
+                Some(Refusal(cmd::ERR_OUT_OF_MEMORY, format!("{MAX_UNANSWERED} commands wait already")))
+            }
             Command::CreateBlob { resource, .. } if q.blobs.len() >= MAX_BLOBS => {
                 Some(Refusal(cmd::ERR_OUT_OF_MEMORY, format!("resource {resource}: {MAX_BLOBS} blobs already")))
             }
@@ -448,6 +456,12 @@ impl Venus {
             drop(q);
             return answer(self.refused(header, &refusal));
         }
+        let one = q.unanswered.clone();
+        // (First, as the guest may send another as soon as it has the answer.)
+        let answer = Box::new(move |r| {
+            drop(one);
+            answer(r)
+        });
         let job = Job { number, header: header[..HDR].try_into().unwrap(), command, answer };
         q.jobs.push_back(job);
         self.bell.notify_one();
@@ -1698,6 +1712,55 @@ mod tests {
         guest.context(1);
         assert_eq!(guest.next(), ("context", OK));
         finish(&venus, thread);
+    }
+    /// What a guest that resets a queue and fills it again, over and over, can leave waiting: behind a stuck call, and for a fence
+    /// that never comes.
+    #[test]
+    fn unanswered_commands_are_bounded() {
+        let _one = lock(&fake::ONE);
+        for stuck in [true, false] {
+            let venus = fake::venus((HOUR, HOUR));
+            let (guest, thread) = (Guest::new(&venus), start(&venus));
+            let fill = |n: usize| {
+                for _ in 0..n {
+                    guest.send("waits", fenced(commands(1, 0), 1, 1));
+                }
+            };
+            let full = |n: usize| {
+                for _ in 0..n {
+                    guest.send("one more", blob(1, 7, 4096));
+                    assert_eq!(guest.next(), ("one more", cmd::ERR_OUT_OF_MEMORY));
+                }
+                assert!(!venus.is_blob(7));
+            };
+            guest.context(1);
+            assert_eq!(guest.next(), ("context", OK));
+            if stuck {
+                guest.send("waits", commands(1, fake::STUCK));
+            }
+            fill(MAX_UNANSWERED - usize::from(stuck));
+            full(300);
+            if !stuck {
+                // One answered makes room for one.
+                let end = Instant::now() + Duration::from_secs(20);
+                while venus.after_queued() {
+                    assert!(Instant::now() < end);
+                    std::thread::yield_now();
+                }
+                fake::reach(1);
+                assert_eq!(guest.next(), ("waits", OK));
+                fill(1);
+                full(1);
+            }
+            // A device reset drops them all, and none of them counts for what comes after.
+            // (The stuck one ends, with an error.)
+            venus.reset();
+            guest.context(1);
+            while guest.next() != ("context", OK) {}
+            fill(MAX_UNANSWERED);
+            full(1);
+            finish(&venus, thread);
+        }
     }
     #[test]
     fn a_stuck_call_ends_and_everything_waiting_is_answered() {
