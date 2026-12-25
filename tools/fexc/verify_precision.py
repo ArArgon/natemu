@@ -391,7 +391,8 @@ def guards(d, dis, order):
                 continue
             tx = check_at.get(x['native_offset'])
             A = x['base_reg']
-            if tx is None or dis.get(tx) != f'cbnz x0, {x["native_offset"]:#x}' or dis.get(tx - 4) not in (f'and x0, x{A}, #0xf', f'and x0, x{A}, #0x1f'):
+            allowed_masks = (f'and x0, x{A}, #0x1f',) if align == 32 else (f'and x0, x{A}, #0xf', f'and x0, x{A}, #0x1f')
+            if tx is None or dis.get(tx) != f'cbnz x0, {x["native_offset"]:#x}' or dis.get(tx - 4) not in allowed_masks:
                 continue
             if 2 <= A < 31:
                 est[tx] = A
@@ -431,6 +432,7 @@ def guards(d, dis, order):
         return out_at
     aligned_at = compute_aligned(SLOT, True)
     aligned16_at = compute_aligned(16, False)
+    aligned32_at = compute_aligned(32, False)
     for s in sorted(by_off.values(), key=lambda s: s['native_offset']):
         at, lo = s['native_offset'], s['insn_native_offset']
         tag = f'site +{at} ({s["kind"]}, guest +{s["guest_offset"]})'
@@ -510,9 +512,10 @@ def guards(d, dis, order):
                     ok.add(t)
             elif not (aligned_at.get(at, 0) >> b & 1):
                 out.append(f'{tag}: store with neither a split check nor a stack alignment check covering its base')
-        # Aligned SSE/AVX store: the alignment check (or a prior dominating 16-byte ALIGN check on Base) proves it stays within one 4 KiB page (no split check).
+        # Aligned SSE/AVX store: the alignment check (or a prior dominating 16/32-byte ALIGN check on Base) proves it stays within one 4 KiB page (no split check).
         elif pure and ((len(al) == 1 and (s['width'] <= 16 or s['width'] == 32))
-                       or (not sp and ix is None and s['width'] == 16 and s['imm'] % 16 == 0 and s['kind'] == 'store' and (aligned16_at.get(at, 0) >> b & 1))):
+                       or (not sp and ix is None and s['width'] == 16 and s['imm'] % 16 == 0 and s['kind'] == 'store' and (aligned16_at.get(at, 0) >> b & 1))
+                       or (not sp and ix is None and s['width'] == 32 and s['imm'] % 32 == 0 and s['kind'] == 'store_pair' and (aligned32_at.get(at, 0) >> b & 1))):
             if sp:
                 out.append(f'{tag}: aligned store of {s["width"]} bytes has redundant {len(sp)} split stub(s)')
         # P8 split check

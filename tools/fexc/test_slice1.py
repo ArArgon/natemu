@@ -3629,6 +3629,10 @@ class Slice1AvxOpt(unittest.TestCase):
                 ('rbp aligned + add 16', ['movaps xmm0, [rbp]', 'add rbp, 16', 'movaps [rbp], xmm0', 'ret'], 1),
                 ('rbp aligned then misaligned -92', ['movaps xmm0, [rbp-96]', 'movaps xmm1, [rbp-92]', 'ret'], 2),
                 ('rbp aligned + add 8 breaks 16B align', ['movaps xmm0, [rbp]', 'add rbp, 8', 'movaps xmm1, [rbp]', 'ret'], 2),
+                ('4x ymm 32B aligned dedup', ['vmovaps ymm0, [rbp+64]', 'vmovaps ymm1, [rbp+96]', 'vmovaps ymm2, [rbp+128]', 'vmovaps [rbp+160], ymm0', 'ret'], 1),
+                ('ymm 32B aligned + add 32', ['vmovaps ymm0, [rbp]', 'add rbp, 32', 'vmovaps [rbp], ymm0', 'ret'], 1),
+                ('ymm 32B aligned + add 16 breaks 32B align', ['vmovaps ymm0, [rbp]', 'add rbp, 16', 'vmovaps ymm1, [rbp]', 'ret'], 2),
+                ('16B align does not prove 32B align', ['movaps xmm0, [rbp]', 'vmovaps ymm1, [rbp+32]', 'ret'], 2),
             ]:
                 with self.subTest(name):
                     d, rc = run(x86_asm(asm_lines), RIP, '--push-run')
