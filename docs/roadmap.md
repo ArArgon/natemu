@@ -38,12 +38,14 @@ is over a third of native speed or five times QEMU on comparable workloads.
 | 32-bit Tier 0 | P1† | Open | Prototype fast first-pass translation for 32-bit apps. Compare time to the first usable window or prompt and check warm execution. |
 | Resident `LDMXCSR` handling | P1† | Partial | Handle common mode changes from translated code without a host trip. The current fast path covers eligible system blocks. |
 | 32-bit hot-page promotion | P3† | Open | Extend sampling and region compilation to 32-bit code. Evaluate independently of Tier 0. |
-| Indirect branches and inline checks | P3† | Investigate | Measure branch prediction, repeated probes and code size in browsers and compilers. Separate dispatcher hits from misses. |
-| SSE/AVX lowering | P3† | Partial | Regions cache upper vector halves. Measure reciprocal estimates, redundant moves and spills in hot loops. |
+| SSE/AVX lowering | P3† | Partial | Regions cache upper vector halves, aligned 128-bit moves use direct `ldr`/`str q`, and `SSE_PE_SET` skips `FPCR`/`FPSR` on normal-range `VROUND*`/`VRCP*`/`VRSQRT*`. Next: screen zero lanes in `VRCP*`/`VRSQRT*` without `FPSR` save/restore, probe `FEAT_RPRES` on M3/M4, and trim cross-block legacy-SSE scalar-insert moves. |
+| HVF live feature probes (`FEAT_ECV`, `FEAT_RPRES`) | P3† | Open | Live HVF probes confirm `cntvctss_el0` executes natively on M2/M3/M4 (2.8×–4.9× faster than `isb; cntvct_el0`) and `FEAT_RPRES` (`FPCR.AH=1`) works on M3/M4 despite masked ID bits. Wire boot-time probes in `probe.rs` so `RDTSC` and reciprocal estimates use them when present. |
 | Idle wakeups | P3† | Investigate | Measure host CPU use with a quiet guest and viewer. Reduce polling without increasing input latency. |
 | Background compiler workers | P3† | Open | Revisit if avoiding synchronous compilation stalls outweighs contention with guest threads. |
-| Cross-page regions | P3† | Open | Extend regions where profiles show useful work lost at page boundaries. |
+| Cross-page regions | P3† | Open | Extend regions where profiles show useful work lost at page boundaries (e.g. AVX-high reloads and unlinked cross-page loops). |
+| Multi-VA ASLR dispatch & DL1 associativity | P3† | Open | Reduce guard-stub / lookup churn and 2-way DL1 conflicts in multi-process workloads such as `MC Clang`, plus stack-base `split_check` elision on fixed-offset `RSP`/`RBP` accesses. |
 | Profile-guided optimization | P3 | Open | Evaluate whether execution profiles improve hot code beyond today's sampling for promotion. |
+| Indirect branches and inline return cache | P3† | Investigate | **Lowest priority / deferred (assess separately after the clean wins above land and fresh readings are taken).** Prior return-prediction attempts regressed or added high risk ([decisions](design/decisions.md)); only revisit if post-win profiles still show `RET` dispatch dominating. |
 
 **Performance checkpoint for MU.** Compare [KDE startup, app launches and Speedometer](dev/benchmarks.md#web-browsing)
 against the baseline on the same M4 Mac. Show gains beyond noise. Check warm workloads
