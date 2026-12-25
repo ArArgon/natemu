@@ -1404,6 +1404,22 @@ mod tests {
             crate::virtio::Ticket::test(0)
         }
     }
+    /// Every address is RAM, but none may be read.
+    struct Untouched;
+    impl GuestReader for Untouched {
+        fn read(&mut self, extents: &[(u64, usize)], bytes: &mut [u8]) -> crate::Result<Read> {
+            panic!("a read of {} bytes: {extents:x?}", bytes.len())
+        }
+        fn in_ram(&self, _: u64, _: u64) -> bool {
+            true
+        }
+        fn current(&self) -> bool {
+            true
+        }
+        fn ticket(&self) -> crate::virtio::Ticket {
+            crate::virtio::Ticket::test(0)
+        }
+    }
     /// A display with 3D, its blobs all one shared memory whose word i is i, driven as the guest does.
     struct Screened {
         gpu: Arc<VirtioGpu>,
@@ -1583,6 +1599,28 @@ mod tests {
             assert_eq!(got, if flushes == 0 { (0, 0, 0) } else { (1, 3, 3 + 49 * 110 + 99) }, "{end}");
             s.finish(thread);
         }
+    }
+    /// The renderer refuses a blob the scanout already shows: a 2D resource of its number, smaller than that picture, is not on the
+    /// screen.
+    #[test]
+    fn a_2d_resource_is_not_shown_where_a_refused_blob_was() {
+        let _one = lock(&fake::ONE);
+        let s = Screened::new();
+        let refused = [7, HOST3D, MAPPABLE, 0, fake::NO_SUCH_MEMORY, 0, 1 << 20, 0];
+        assert_eq!((s.send(request(kind::CREATE_BLOB, 1, &refused)), s.scanout(7, ALL)), (None, Some(OK)));
+        let thread = s.start();
+        s.settle();
+        assert!(!s.venus.is_blob(7));
+        for (command, body) in [
+            (cmd::RESOURCE_CREATE_2D, &[7, 2, 4, 4][..]),
+            (cmd::RESOURCE_ATTACH_BACKING, &[7, 1, 0x1000, 0, 680, 0]),
+            (cmd::RESOURCE_FLUSH, &[0, 0, 4, 4, 7, 0]),
+        ] {
+            let answer = s.gpu.request_with(0, &request(command, 0, body), true, 4096, &mut Untouched);
+            assert!(matches!(answer, Reply::Done(Some(r)) if u32_at(&r, 0) == OK), "{command:#x}");
+        }
+        assert_eq!((s.header(field::ENABLED), s.gpu.stats.flushes.load(Relaxed)), (0, 0));
+        s.finish(thread);
     }
     #[test]
     fn a_cursor_s_image_may_be_a_blob() {

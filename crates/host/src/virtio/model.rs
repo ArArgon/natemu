@@ -134,7 +134,8 @@ pub(crate) enum Read {
     Done,
     /// A reset or stop overtook the request: nothing more may be read or published for it.
     Canceled,
-    /// An extent is not wholly installed guest RAM: nothing was read (the model decides the answer; virtio-gpu's flush answers OK_NODATA and keeps the picture).
+    /// An extent is not wholly installed guest RAM, or the extents are not as long as the buffer: nothing was read (the model decides the
+    /// answer; virtio-gpu's flush answers OK_NODATA and keeps the picture).
     Outside,
 }
 /// Read-only guest RAM for one model request ([`Model::request_with`]): windowless copies under the request's
@@ -160,8 +161,9 @@ struct Reader<'a> {
 }
 impl GuestReader for Reader<'_> {
     fn read(&mut self, extents: &[(u64, usize)], mut bytes: &mut [u8]) -> crate::Result<Read> {
-        assert_eq!(extents.iter().map(|e| e.1).sum::<usize>(), bytes.len(), "a read's buffer is its extents' length");
-        if !extents.iter().all(|&(gpa, len)| len == 0 || self.in_ram(gpa, len as u64)) {
+        // (A guest's numbers make the extents: a model that missed a check must not end the VM.)
+        let fits = extents.iter().map(|e| e.1).sum::<usize>() == bytes.len();
+        if !fits || !extents.iter().all(|&(gpa, len)| len == 0 || self.in_ram(gpa, len as u64)) {
             return Ok(Read::Outside);
         }
         // Split into batches of at most MAX_BYTES and MAX_SPANS, an extent across batches where it must.
@@ -1699,6 +1701,16 @@ pub(super) mod tests {
             until("the second", || rig.used(1) == 2);
             assert_eq!(rig.element(1, 1), (second.into(), 2));
         });
+    }
+    #[test]
+    fn a_read_of_another_length_reads_nothing() {
+        let rig = late_rig();
+        let guest = Guest { backing: &rig.b, copier: Copier::Test(&|_, _, _| panic!("a copy")) };
+        let id = rig.d.lock().identity(1);
+        let mut reader = Reader { device: &rig.d, guest, id, ticket: Ticket { id, serial: 1 } };
+        for extents in [&[(TX, 7)][..], &[(TX, 8), (BIG, 1)], &[]] {
+            assert_eq!(reader.read(extents, &mut [0; 8]), Ok(Read::Outside));
+        }
     }
     /// A request added while the owner serves the last but one of its copy of the ring, which consumes the kick: without
     /// EVENT_IDX too it is found.

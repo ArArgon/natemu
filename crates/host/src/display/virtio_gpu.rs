@@ -530,13 +530,13 @@ impl Resource {
     fn backed(&self) -> bool {
         !self.backing.is_empty() && self.covered >= self.bytes()
     }
-    /// The guest extents holding `len` bytes from byte `offset` of the resource (all inside its backing).
+    /// The guest extents holding `len` bytes from byte `offset` of the resource: fewer bytes if its backing ends before.
     fn extents(&self, mut offset: u64, mut len: u64, out: &mut Vec<(u64, usize)>) {
         let mut i = self.starts.partition_point(|&s| s <= offset).saturating_sub(1);
         while len > 0 && i < self.backing.len() {
             let (gpa, n) = self.backing[i];
             let skip = offset - self.starts[i];
-            let take = (u64::from(n) - skip).min(len);
+            let take = u64::from(n).saturating_sub(skip).min(len);
             if take > 0 {
                 out.push((gpa + skip, take as usize));
             }
@@ -843,7 +843,8 @@ impl VirtioGpu {
     /// `RESOURCE_FLUSH` of `rect` of resource `id`: the part the scanout shows (all of it if it needs all) read from
     /// the backing into the present object, then published, unless a reset overtook the request.
     fn flush(&self, o: &mut Owner, id: u32, rect: Rect, guest: &mut dyn GuestReader) {
-        let Some(sc) = o.scanout.filter(|s| s.resource == id) else { return };
+        // (The scanout may be left from a blob of this number that the renderer refused: its rectangle is not this resource's.)
+        let Some(sc) = o.scanout.filter(|s| s.resource == id && s.blob.is_none()) else { return };
         let r = &o.resources[&id];
         let area = if sc.needs_all { Some(sc.rect) } else { rect.intersect(&sc.rect) };
         let Some(area) = area else { return };
@@ -1553,6 +1554,20 @@ mod tests {
         let n = r.shown.lock().unwrap().len();
         r.gpu.reset();
         assert_eq!(r.shown.lock().unwrap().len(), n);
+    }
+
+    #[test]
+    fn extents_end_with_the_backing() {
+        let (backing, starts) = (vec![(BASE, 100), (BASE + 4096, 60)], vec![0, 100]);
+        let r = Resource { format: format::B8G8R8X8, width: 4, height: 4, backing, starts, covered: 160 };
+        let of = |offset, len| {
+            let mut out = Vec::new();
+            r.extents(offset, len, &mut out);
+            out
+        };
+        assert_eq!(of(90, 20), [(BASE + 90, 10), (BASE + 4096, 10)]);
+        assert_eq!(of(150, 20), [(BASE + 4096 + 50, 10)]);
+        assert_eq!((of(160, 4), of(400, 4)), (vec![], vec![]));
     }
 
     /// Caps: resources and backing entries; a request past MAX_REQUEST.
