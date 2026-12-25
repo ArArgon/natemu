@@ -44,7 +44,7 @@ device = "virtio-gpu"
 natemu says at start what it uses:
 
 ```text
-natemu: 3D: virglrenderer 9160dd7c with KosmicKrisp (Mesa 60d74991) on macOS 26.1
+natemu: 3D: virglrenderer bd57e81e with KosmicKrisp (Mesa bafecf22) on macOS 26.1
 ```
 
 If something is missing or was built for another version of natemu, natemu does not start and says what to do. You can

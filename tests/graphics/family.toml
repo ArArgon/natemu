@@ -122,7 +122,8 @@ id = "root"
 params = { stock = true }
 
 # Vulkan conformance cases (deqp-vk, guest/cts), each with the verdict its list has for the driver (cts/LIST.DRIVER.csv): quick is what a wrong
-# device breaks, sharing is memory, semaphores and fences passed as file descriptors.
+# device breaks, sharing is memory, semaphores and fences passed as file descriptors, timestamp
+# the order of the GPU's timestamps (it fails at random without the Mesa fork's fix).
 [[suite]]
 name = "cts"
 driver = "cts_guest:Cts"
@@ -142,6 +143,9 @@ params = { list = "quick", driver = "kosmickrisp" }
 
 [suite.cases.sharing]
 params = { list = "sharing", driver = "kosmickrisp" }
+
+[suite.cases.timestamp]
+params = { list = "timestamp", driver = "kosmickrisp" }
 
 # large: every 97th case of the conformance suite that a Mac passed, the geometry shaders, and cases that found faults before.
 [[suite]]

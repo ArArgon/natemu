@@ -26,6 +26,9 @@
 [cts/sharing] macos26=True
   sharing-1
 
+[cts/timestamp] macos26=True
+  timestamp-1
+
 [desktop-kde/kde] macos26=True
   kde-renderer
   kde-webgl
