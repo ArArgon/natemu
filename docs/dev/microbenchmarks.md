@@ -44,16 +44,16 @@ Bochs display (`1024×768`), `kms_pattern bench` copying 1 GiB into the mapped f
 ## Unmapping live device memory
 
 What removing [live device memory](../design/memory.md#live-device-memory) costs the vCPUs that do not use it: at 4 vCPUs, CPU 0 maps and
-unmaps while the others read all over 16 MiB of RAM each. Bench case `live-rate-4cpu` (Apple M4, natemu `40af4bb0`, December 24, 2026,
-one run). Without any unmaps their speed varies by up to 5%. Parking the vCPUs takes about 10 µs and they are then held for about 6 µs
+unmaps while the others read all over 16 MiB of RAM each. Bench case `live-rate-4cpu` (Apple M4, natemu `0cda5142`, December 24, 2026,
+one run). Without any unmaps their speed varies by up to 3%. Parking the vCPUs takes 9 to 14 µs and they are then held for 5 to 9 µs
 (medians).
 
 | Unmaps per second | Speed of the other vCPUs |
 | ---: | ---: |
-| 60 | 103% |
+| 60 | 101% |
 | 250 | 100% |
 | 1,000 | 97% |
-| 4,000 | 96% |
+| 4,000 | 97% |
 
 ## 32-bit compatibility loops
 
