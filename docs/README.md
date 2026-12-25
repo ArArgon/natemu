@@ -64,7 +64,6 @@ Pages not yet confirmed or retired; treat as unreviewed.
 ## Plans and specs
 New work's design specs and implementation plans go in `superpowers/specs/` and `superpowers/plans/` under `docs/` (created with the first one); they are
 retired (listed in retired.md) when the work lands.
-- [Live device memory plan](superpowers/plans/2026-12-24-live-device-memory-plan.md): placing Mac memory in a running guest and removing it, phase 1 of 3D.
 - [Multiblock optimization implementation plan](superpowers/plans/2026-12-14-multiblock-optimization-plan.md) starts with ordinary promotion, compares five loop variants and integrates the selected approach.
 - [Multiblock optimization for promoted code](superpowers/specs/2026-12-14-multiblock-optimization-design.md) compares five loop variants before choosing a compiler and recovery design for Step 3.
 - [Multiblock optimization amendment (hot-page tiering + Variant C)](superpowers/specs/2026-12-15-multiblock-optimization-amendment.md): Phase 1–4 evidence on why the December 14 design fell short on web/desktop, offline rate/page sizing data, and the proposed two-stage redesign.

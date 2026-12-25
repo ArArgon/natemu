@@ -150,7 +150,7 @@ launch = { machine = { vcpus = 2 }, debug = { io = { mapped_testdev = true } } }
 params = { case = "display-probe" }
 launch = { display = { device = "bochs" } }
 
-# live-map (live device memory plan step 3): Mac memory mapped into the running guest's PCI window and taken away again, thousands
+# live-map (live device memory, docs/design/memory.md): Mac memory mapped into the running guest's PCI window and taken away again, thousands
 # of times, while every vCPU uses it (tests/devices/live_map.c). Every read on every vCPU is checked: the mapping's own data, and
 # all-ones once it is gone.
 [[suite]]

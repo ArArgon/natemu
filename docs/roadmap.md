@@ -70,7 +70,7 @@ without repeating setup. Verify input, display and audio together during browsin
 | Partial redraws | P3† | Partial | The viewer copies changed rectangles but scales the whole picture. Measure the benefit of scaling only changed areas. |
 | Shared folders | P3 | Open | Share selected directories read-only or read/write. Respect access boundaries, propagate file changes and restore shares after reboot. |
 | 64-bit PCI memory window | P2 | Built | Places large device memory ranges above RAM. |
-| [Host-visible GPU memory](design/memory.md#mapped-device-memory) | P2† | Open | For this 3D path, raise the 256 MiB aggregate mapping limit and map or unmap parts of a region while the VM runs. |
+| [Host-visible GPU memory](design/memory.md#live-device-memory) | P2† | Partial | Mac memory can be mapped and unmapped in a window of up to 8 GiB while the VM runs, and virtio-gpu can offer that window (off by default). Still needed: 3D commands that use it, and the instructions that stop the VM on device memory. |
 | Accelerated graphics | P3† | Open | GPU-backed composition and 3D with a 2D fallback. Verify rendering, frame pacing and CPU cost. |
 | Zero-copy presentation | P3† | Open | Present a shared display surface without copying pixels through the viewer. |
 | Native Mac VM management | P3† | Partial | Add a VM manager and lifecycle menus. Package and sign the app bundle. The command-line emulator is already signed. |

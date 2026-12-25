@@ -1,4 +1,4 @@
-# Memory: shadow paging, page currency, PCID, mapped device memory
+# Memory: shadow paging, page currency, PCID, mapped and live device memory
 
 How natemu gives the guest its linear address space and keeps translations and code exact against it. What is
 described is what the code does at December 22, 2026 (`main` `f43f94df`); where a page and
@@ -213,7 +213,49 @@ reads and writes directly; the primitive the Bochs display stands on.
 - **Users:** the Bochs display's framebuffer BAR (`crates/host/src/display/`) and natemu's own test function
   (`pci/mapped_testdev.rs`, `[debug] mapped_testdev`).
 
+## Live device memory
+
+Mapped device memory is fixed at launch. A **live window** (`crates/host/src/pci/live.rs`) is a 64-bit memory BAR, a power of two up
+to 8 GiB and mostly holes, into which a device thread maps pieces of Mac memory while vCPUs run, and from which it takes them away
+again: what 3D needs for GPU memory. A VM has at most one (the bus refuses a second). Users: the test function
+(`debug.io.live_testdev`), and the virtio-gpu display's window (`debug.display.memory_window_mib`), which is still empty.
+
+- **Memory.** A shared-memory descriptor, our own or another process's (`LiveMemory::from_fd`). An object shorter than the mapping is
+  refused, since an access past its end would end the VM; so is a file, which its owner could cut short later.
+- **Reserved once.** At launch the VM reserves an IPA pool as large as the window after everything else (`MappingPlan::live`), and
+  every resident gets one EL1 alias of the whole pool (`LIVE_VA`, 1 GiB blocks). Afterwards only `hv_vm_map` and `hv_vm_unmap`
+  change what is behind them. A window the Mac's IPA size cannot hold is refused at launch. Without a window nothing is reserved.
+- **The table** (`cache::LiveRegions` in the global area): up to 1024 mappings by window offset, sorted, read by binary search under
+  a sequence word. It is separate from the region table, whose every change stops all vCPUs that are in a device exit. The guest sees
+  exactly the length mapped, in 4 KiB pages; in the pool each mapping has 16 KiB pages of its own, so neighbours never show.
+- **Two writers.** The device thread owns the entries, the PCI bus the window's base. When the base or its decoding changes the bus
+  moves the region table's sequence word in the same exit, and today's remap shootdown drops the old shadows.
+- **Mapping stops nobody:** a hole of a decoding window never has a shadow. Reads of a hole give all-ones and writes are dropped
+  (through the function's `bar_access`).
+- **Unmapping parks every vCPU** (`Backing::revoke`, on the I/O window's epochs): request, wait until each has parked or sleeps in HLT,
+  then remove the entries, `hv_vm_unmap`, release. Any number of mappings go in one pause. If a vCPU does not park in time nothing
+  has changed and the caller may retry; the end of the run ends the wait; a failed `hv_vm_unmap` ends the VM. The pause is needed
+  because an access that reaches a removed IPA ends the VM, and because replacing the memory behind a mapped address does not reach
+  the guest.
+- **Who drops shadows.** Dropping all shadows costs a vCPU far more than the pause, so only those that may hold one of the window are
+  asked. A vCPU sets its mark (`LiveRegions::held`) before every lookup inside the window, a hole's too; only a full reset of its
+  shadows clears it; the unmap reads the marks while every vCPU is parked. So `mmio::live` must stay the only source of a `LIVE_VA`
+  alias, no path may clear the mark after a partial drop, and the reset must move `shadow_generation` with it: code that keeps an
+  alias across a device wait (strings, the interpreter) compares that and looks up again.
+- **Reset and stop.** A device reset arrives in a vCPU's exit, which must not wait for the vCPUs: the device thread does it
+  (`Window::clear`), and holds no lock a vCPU's exit takes. At the end of a run there is no pause: the memory goes after the VM.
+
+Measured cost: [microbenchmarks](../dev/microbenchmarks.md#unmapping-live-device-memory). Checked by the `devices-live` cases, whose
+two controls leave the drops out and must stop the VM.
+
 ## Open items
+
+- **Live memory, before 3D is on for users.** On any device memory, some ordinary instructions still stop the VM: AVX2 gathers and
+  masked moves on first touch, `VCVTPS2PH` stores, rotates through carry, `XSAVE` and `FXSAVE` images, `LDMXCSR`/`STMXCSR`, `INS`, and
+  locked operations that cross 16 bytes. So do unusual accesses to a hole; Linux programs should not reach one, but Windows may
+  write late during a device reset.
+- **The interpreter's second look at live memory is untested** (`interpret.rs` `pointer`). Only boot code runs there, and only a far
+  return with one stack slot on a slow device register and the other in the window needs it.
 
 - **#PF and fractured large-page shadows** (unverified, unfixed). On a #PF the SDM (4.10.2.3) allows dropping all
   translations of a large page's region; natemu drops the faulting page and the region's large-page shadow but may keep a

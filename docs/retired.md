@@ -14,6 +14,7 @@ One line per page, sorted within its section, so that appends from parallel task
 - `docs/superpowers/plans/2026-12-05-string-mmio.md`: x86 string MMIO completion implementation plan; done (in commit c0cce4c7).
 - `docs/superpowers/plans/2026-12-12-tier0-only-migration-plan.md`: Step 1 clean EL1 Tier-0-only migration plan; done (in commit 1e920d12).
 - `docs/superpowers/plans/2026-12-13-promotion-foundation.md`: Tier-0 promotion foundation implementation plan; done (in commit 125f2862).
+- `docs/superpowers/plans/2026-12-24-live-device-memory-plan.md`: live device memory, phase 1 of 3D, with its experiments; done (in commit e93fd352).
 - `docs/superpowers/specs/2026-09-02-research-reset-design.md`: research reset design of September 2, 2026; done.
 - `docs/superpowers/specs/2026-12-02-docs-cleanup-design.md`: MU docs clean-up design; done (in commit dc047a4c).
 - `docs/superpowers/specs/2026-12-02-test-framework-cleanup-design.md`: MU test-framework clean-up design; done (in commit dc047a4c).

@@ -38,6 +38,8 @@ the concurrency contract).
 - **Mapped BARs** (`pci/memory.rs`, `DeviceMemory`): a function may return host shared memory (one POSIX shm object,
   2 MiB to `MAX_MAPPED_BYTES`) for a BAR. The bus publishes where it decodes into the VM's region table and the guest
   reads and writes it natively, with no exit; another process can map the same object (the display front end).
+- **A live window** (`pci/live.rs`, `Function::live`): a 64-bit BAR into which a device thread maps Mac memory while the guest runs
+  ([memory.md](memory.md#live-device-memory)). At most one in a VM.
 - **Message interrupts.** MSI-X (`pci/msix.rs`, adapted from Cloud Hypervisor) delivers through a callback to the LAPICs;
   it holds messages while Bus Master is clear. Without MSI-X a function uses INTx: a wired-OR line in the chipset
   (`Irqs::wired`, one bit per slot) shared among lines 16-23 for the functions that have no MMIO device on theirs.
@@ -161,7 +163,10 @@ function 1AF4:1050, class VGA (030000H), revision 1. BAR0 is the Bochs fallback 
 BAR2 its registers, as above, plus the legacy IBM VGA register file (`display/vga.rs`) on I/O ports `0x3B0..=0x3DF` and
 BAR2 `0x400..0x420` (so VGA-probing drivers like Windows 7's `vga.sys` pass detection and draw through the BAR0
 fallback), so firmware and boot screens use the Bochs path (OVMF's `QemuVideoDxe` drives 1050 through
-BAR2; `Virtio10Dxe` skips it); BAR4 (32 KiB) holds the virtio structures and MSI-X; it has an INTx line. The model is
+BAR2; `Virtio10Dxe` skips it); BAR4 (32 KiB) holds the virtio structures and MSI-X; it has an INTx line.
+With `debug.display.memory_window_mib` (a power of two up to 8192; 0, the default: none) BAR4-5 is instead a live window, named
+to the driver as shared memory region 1 (host-visible memory), and the virtio structures sit in BAR3; the window is empty until 3D
+uses it. The model is
 2D only, one scanout: control queue 256, cursor queue 16; VERSION_1 and EDID; `GET_DISPLAY_INFO`, `GET_EDID`,
 `RESOURCE_CREATE_2D` (B8G8R8X8, B8G8R8A8, X8R8G8B8, A8R8G8B8), `UNREF`, `ATTACH_BACKING`, `DETACH_BACKING`,
 `SET_SCANOUT`, `TRANSFER_TO_HOST_2D`, `RESOURCE_FLUSH`, `UPDATE_CURSOR`, `MOVE_CURSOR`. `SET_SCANOUT` with resource 0
@@ -180,7 +185,7 @@ returns the picture to the fallback (`display_changed` with the fallback's mode,
 resources at its next request. Locks: the model's owner lock, then the virtio state lock, then the present writer's,
 then the display's published state. With `debug.run.perf_log` the run ends with a `gpu {..}` line (flushes, bytes read,
 transfers, cursor updates, display events). Checked by the `devices-display` cases `virtio-gpu`, `virtio-gpu-resize`,
-`virtio-gpu-rebind`, the boot case `fw-shell-natemu-virtio-gpu`, and by hand on Windows 10 with viogpudo (December 18,
+`virtio-gpu-rebind`, `virtio-gpu-window`, the boot cases `fw-shell-natemu-virtio-gpu` and `fw-shell-natemu-virtio-gpu-window`, and by hand on Windows 10 with viogpudo (December 18,
 2026: binds, follows `set_display_size`, hardware cursor with `HWCursor` = 1, disable and enable).
 
 ## Audio (`hda/`)

@@ -1,4 +1,4 @@
-//! Live device memory (docs/superpowers/plans/2026-12-24-live-device-memory-plan.md): a window, one 64-bit memory BAR that is
+//! Live device memory (docs/design/memory.md): a window, one 64-bit memory BAR that is
 //! mostly holes, into which a device thread maps pieces of Mac memory while vCPUs run, and from which it takes them away. The
 //! guest reads and writes a mapping natively; a hole answers through the function's `bar_access`.
 //!

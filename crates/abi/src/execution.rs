@@ -232,7 +232,7 @@ const _: () = assert!(
         && FIRMWARE_END == HIGH_RAM_START
         && MAPPED_VA + MAX_MAPPED_BYTES <= PRIVATE + PRIVATE_BYTES
 );
-/// Live device memory (docs/superpowers/plans/2026-12-24-live-device-memory-plan.md): the resident's EL1-only alias of the
+/// Live device memory (docs/design/memory.md): the resident's EL1-only alias of the
 /// IPA pool that device threads map Mac memory into while vCPUs run, 1 GiB blocks of the private window's level-1 table
 /// above the code store. Written once, before any vCPU runs, only in a VM with a live window: `hv_vm_map` and
 /// `hv_vm_unmap` alone change what is behind it.
