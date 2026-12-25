@@ -1752,6 +1752,13 @@ mod tests {
     #[test]
     fn present_wake_notifies_and_prunes_closed_subscribers() {
         use std::io::Read;
+        // Not at once: a process another test is just starting holds copies of our descriptors for a moment.
+        let until = |done: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < end);
+            }
+        };
         let p = Present::new((256, 256)).unwrap();
         let rx_fd = p.subscribe().unwrap();
         let mut rx = UnixStream::from(rx_fd);
@@ -1778,8 +1785,10 @@ mod tests {
 
         // Closing the subscriber drops its write end on the next publication.
         drop(rx);
-        p.publish_cursor(Cursor { visible: false, x: 0, y: 0, hot_x: 0, hot_y: 0 }, None);
-        assert!(lock(&p.writer).wakers.is_empty());
+        until(&|| {
+            p.publish_cursor(Cursor { visible: false, x: 0, y: 0, hot_x: 0, hot_y: 0 }, None);
+            lock(&p.writer).wakers.is_empty()
+        });
 
         // Regression test: >MAX_WAKERS subscribe-and-drop cycles with NO intervening publish must prune dead wakers via
         // `peer_closed()` without evicting an earlier live subscriber.
@@ -1790,10 +1799,12 @@ mod tests {
             let transient = p.subscribe().unwrap();
             drop(transient);
         }
-        // Only the live subscriber (plus at most the last closed one before the next subscribe/publish) remains;
-        // triggering one more subscribe prunes that last closed one too.
+        // Only the live ones and the last closed one remain: closed subscribers are pruned before capping.
         let live2_fd = p.subscribe().unwrap();
-        assert_eq!(lock(&p.writer).wakers.len(), 2, "closed subscribers pruned before capping");
+        until(&|| {
+            drop(p.subscribe().unwrap());
+            lock(&p.writer).wakers.len() == 3
+        });
         p.publish_flush(128, 128, false, Rect { x: 0, y: 0, w: 8, h: 8 }, Instant::now());
         assert_eq!(live_rx.read(&mut buf).unwrap(), 1, "earlier live subscriber still receives wake");
         drop(live2_fd);
