@@ -37,6 +37,7 @@ unsafe extern "C" {
     fn hv_gic_set_redistributor_reg(vcpu: u64, reg: u32, value: u64) -> i32;
     fn hv_vm_destroy() -> i32;
     fn hv_vm_map(address: *const c_void, ipa: u64, size: usize, flags: u64) -> i32;
+    fn hv_vm_unmap(ipa: u64, size: usize) -> i32;
     fn hv_vcpu_create(vcpu: *mut u64, exit: *mut *const HvExit, config: *const c_void) -> i32;
     fn hv_vcpu_destroy(vcpu: u64) -> i32;
     fn hv_vcpu_set_reg(vcpu: u64, reg: u32, value: u64) -> i32;
@@ -166,6 +167,17 @@ pub struct MappingPlan {
     pub ipa_bits: u32,
     pub maps: Vec<(u64, u64)>,
     pub aliases: Vec<(u64, u64)>,
+    /// Live device memory's IPA pool (`LIVE_BYTES` from here), in a VM with a live window: nothing behind it at launch.
+    pub live: Option<u64>,
+}
+impl MappingPlan {
+    /// This plan with the live pool after everything else, 1 GiB-aligned (its alias is 1 GiB blocks).
+    fn with_live(mut self, backing_end: u64) -> Self {
+        let end = self.maps.last().map_or(backing_end, |&(ipa, len)| ipa + len).next_multiple_of(1 << 30);
+        self.live = Some(end);
+        self.ipa_bits = 64 - (end + natemu_abi::execution::LIVE_BYTES - 1).leading_zeros();
+        self
+    }
 }
 /// The [`MappingPlan`] of regions of `regions` bytes beside a backing whose IPA range ends at `backing_end`.
 pub fn mapping_plan(backing_end: u64, regions: &[u64]) -> MappingPlan {
@@ -189,7 +201,8 @@ impl Machine {
     /// The VM mapping `memory` at `IPA` and each of `mapped` (at most `MAX_MAPPED_REGIONS`, `MAX_MAPPED_BYTES` together)
     /// where [`mapping_plan`] places it, read/write and never executable. Only through `execution::Backing::machine`,
     /// which also writes the resident's aliases of the regions (from [`Machine::mapping`]).
-    pub(crate) fn create(memory: std::sync::Arc<Memory>, mapped: &[std::sync::Arc<crate::pci::DeviceMemory>]) -> Result<Self> {
+    /// `live`: also reserves the live pool ([`MappingPlan::live`]).
+    pub(crate) fn create(memory: std::sync::Arc<Memory>, mapped: &[std::sync::Arc<crate::pci::DeviceMemory>], live: bool) -> Result<Self> {
         use natemu_abi::execution::{MAX_MAPPED_BYTES, MAX_MAPPED_REGIONS};
         let lens: Vec<u64> = mapped.iter().map(|m| m.len()).collect();
         if lens.len() > MAX_MAPPED_REGIONS || lens.iter().sum::<u64>() > MAX_MAPPED_BYTES {
@@ -199,7 +212,11 @@ impl Machine {
                 lens.iter().sum::<u64>()
             ));
         }
-        let plan = mapping_plan(IPA + memory.1 as u64, &lens);
+        let end = IPA + memory.1 as u64;
+        let mut plan = mapping_plan(end, &lens);
+        if live {
+            plan = plan.with_live(end);
+        }
         unsafe {
             let config = hv_vm_config_create();
             // M1: the IPA space must hold the whole backing (guest RAM included) and the mapped regions above it; HVF's
@@ -300,6 +317,20 @@ impl Machine {
             )?;
         }
         Ok(machine)
+    }
+    /// Maps `len` bytes at `address` (both 16 KiB multiples) at `pool` of the live pool, while vCPUs run.
+    ///
+    /// # Safety
+    /// The memory stays mapped in this process until [`Machine::unmap_live`] of the same range, or the VM's end.
+    pub(crate) unsafe fn map_live(&self, pool: u64, address: *const u8, len: u64) -> Result<()> {
+        let ipa = self.plan.live.ok_or("no live pool")? + pool;
+        hv(unsafe { hv_vm_map(address.cast(), ipa, len as usize, READ | WRITE) }, "hv_vm_map live memory")
+    }
+    /// Takes that mapping away. A vCPU that still reaches it leaves the VM with an abort, which ends the run: only inside
+    /// `execution::Backing::revoke`.
+    pub(crate) fn unmap_live(&self, pool: u64, len: u64) -> Result<()> {
+        let ipa = self.plan.live.ok_or("no live pool")? + pool;
+        hv(unsafe { hv_vm_unmap(ipa, len as usize) }, "hv_vm_unmap live memory")
     }
     /// Configures SPIs `spis` as host doorbells: group 1, edge-triggered, priority 0x80, enabled (one register write
     /// each: these registers hold several INTIDs, so all are set at once). Their routes are written per vCPU ([`route`]).

@@ -78,7 +78,8 @@ use crate::{
 /// `GTLB`-guarded blocks from `CTLB`-guarded blocks, and `ctlb_entry` packs 26-bit frame + bit 26 upper-half tag.
 /// 73: `cache::TABLE_PAGES` and `cache::IoWindow::tables_written` removed.
 /// 74: Partition-wide EL1 resident port mirrors (`cache::PORTS`, [`cache::ResidentPorts`]) in `GLOBAL_VA`.
-pub const MODE: u64 = 74;
+/// 75: Live device memory (`cache::LIVE`, [`cache::LiveRegions`]) and its alias window ([`LIVE_VA`]).
+pub const MODE: u64 = 75;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -230,6 +231,18 @@ const _: () = assert!(
         && MAPPED_VA + MAX_MAPPED_BYTES <= GUEST_RAM_VA + FIRMWARE_END - MAX_FIRMWARE_BYTES
         && FIRMWARE_END == HIGH_RAM_START
         && MAPPED_VA + MAX_MAPPED_BYTES <= PRIVATE + PRIVATE_BYTES
+);
+/// Live device memory (docs/superpowers/plans/2026-12-24-live-device-memory-plan.md): the resident's EL1-only alias of the
+/// IPA pool that device threads map Mac memory into while vCPUs run, 1 GiB blocks of the private window's level-1 table
+/// above the code store. Written once, before any vCPU runs, only in a VM with a live window: `hv_vm_map` and
+/// `hv_vm_unmap` alone change what is behind it.
+pub const LIVE_VA: u64 = cache::store::END_VA;
+/// The pool's size, and the largest live window (the prototype's; step 4 of the plan sizes it from the window).
+pub const LIVE_BYTES: u64 = 1 << 30;
+const _: () = assert!(
+    LIVE_VA % (1 << 30) == 0
+        && 1 + (LIVE_VA + LIVE_BYTES - PRIVATE) / (1 << 30) <= 512
+        && (LIVE_VA + LIVE_BYTES - 1) >> 47 == 1
 );
 /// Capacity follows the private page-table space below the resident stacks.
 pub const MAX_GUEST_RAM_BYTES: usize =
@@ -2017,6 +2030,73 @@ pub mod cache {
         }
     }
     const _: () = assert!(PORTS + core::mem::size_of::<ResidentPorts>() <= CODE_PAGES && PORTS % 64 == 0);
+    /// Live device memory's table ([`LiveRegions`]).
+    pub const LIVE: usize = (PORTS + core::mem::size_of::<ResidentPorts>()).next_multiple_of(64);
+    const _: () = assert!(LIVE + core::mem::size_of::<LiveRegions>() <= CODE_PAGES);
+    /// Mappings a live window holds at once (the prototype's).
+    pub const MAX_LIVE: usize = 8;
+    /// One mapping of a live window: `len` bytes (0: none) at `offset` of the window, at `pool` of the IPA pool.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct LiveRegion {
+        pub offset: u64,
+        pub len: u64,
+        pub pool: u64,
+    }
+    #[repr(C)]
+    pub struct LiveSlot {
+        offset: core::sync::atomic::AtomicU64,
+        len: core::sync::atomic::AtomicU64,
+        pool: core::sync::atomic::AtomicU64,
+    }
+    /// The live window and its mappings. Two writers, each its own words: the PCI bus writes `base` (0: the window does not
+    /// decode) and then moves [`MappedRegions::seq`], whose notice drops the shadows of the old base; the window's device
+    /// thread writes the entries under `seq`, a seqlock as [`MappedRegions`]'. An entry is removed only while every vCPU is
+    /// parked, each dropping its shadows before it runs the guest again (the host's `Backing::revoke`).
+    #[repr(C)]
+    pub struct LiveRegions {
+        pub base: core::sync::atomic::AtomicU64,
+        /// The window's length: written before any vCPU runs.
+        pub len: core::sync::atomic::AtomicU64,
+        pub seq: core::sync::atomic::AtomicU64,
+        pub entries: [LiveSlot; MAX_LIVE],
+    }
+    impl LiveRegions {
+        /// Replaces entry `i` (the window's device thread only).
+        pub fn set(&self, i: usize, r: LiveRegion) {
+            use core::sync::atomic::{Ordering::{Relaxed, Release}, fence};
+            let seq = self.seq.load(Relaxed);
+            self.seq.store(seq + 1, Relaxed);
+            fence(Release);
+            let e = &self.entries[i];
+            e.offset.store(r.offset, Relaxed);
+            e.len.store(r.len, Relaxed);
+            e.pool.store(r.pool, Relaxed);
+            self.seq.store(seq + 2, Release);
+        }
+        /// The mapping holding byte `offset` of the window, from one publication's entries.
+        pub fn find(&self, offset: u64) -> Option<LiveRegion> {
+            use core::sync::atomic::{Ordering::{Acquire, Relaxed}, fence};
+            loop {
+                let seq = self.seq.load(Acquire);
+                if seq & 1 != 0 {
+                    core::hint::spin_loop();
+                    continue;
+                }
+                let mut found = None;
+                for e in &self.entries {
+                    let r = LiveRegion { offset: e.offset.load(Relaxed), len: e.len.load(Relaxed), pool: e.pool.load(Relaxed) };
+                    if offset.wrapping_sub(r.offset) < r.len {
+                        found = Some(r);
+                        break;
+                    }
+                }
+                fence(Acquire);
+                if self.seq.load(Relaxed) == seq {
+                    return found;
+                }
+            }
+        }
+    }
     /// One region as [`MappedRegions::read`] gives it: its guest-physical `base` and `len` (bytes), the resident's alias
     /// of its first byte (`alias`, at [`super::MAPPED_VA`] or above) and whether it decodes (`enabled` nonzero).
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2067,6 +2147,10 @@ pub mod cache {
             fence(Release);
             self.pam.store(pam, Relaxed);
             self.seq.store(seq + 2, Release);
+        }
+        /// Moves `seq` alone, so residents drop the shadows of a live window that moved (single writer, as above).
+        pub fn bump(&self) {
+            self.publish_pam(self.pam.load(core::sync::atomic::Ordering::Relaxed))
         }
         /// A consistent copy of every entry, the packed PAM state, and the (even) `seq` they were published under.
         pub fn read_with_pam(&self) -> (u64, [MappedRegion; super::MAX_MAPPED_REGIONS], u64) {
@@ -9875,7 +9959,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 74);
+        assert_eq!(MODE, 75);
         assert_eq!(cache::REGION, 1 << 29);
         assert_eq!(core::mem::offset_of!(cache::Block, span_lo), core::mem::offset_of!(cache::Block, spec) + 4);
         assert_eq!(core::mem::offset_of!(cache::Block, region_stops), core::mem::offset_of!(cache::Block, spec) + 6);

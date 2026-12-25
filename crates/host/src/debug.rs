@@ -220,6 +220,8 @@ impl Default for Memory {
 pub struct Io {
     pub pci_testdev: bool,
     pub mapped_testdev: bool,
+    /// That function with its live window (`pci::live`); implies it.
+    pub live_testdev: bool,
     pub debugcon: Option<PathBuf>,
     /// The HDA controller's output as a WAV file (`hda::wav`).
     pub audio_wav: Option<PathBuf>,

@@ -85,7 +85,20 @@ pub(super) fn mapped(gpa: u64) -> Option<Region> {
     if let Some((base, len)) = natemu_abi::execution::pam_rw_region(pam, gpa) {
         return Some(Region { base, len, alias: GUEST_RAM_VA + base });
     }
-    None
+    live(gpa)
+}
+/// The live window's mapping holding `gpa` ([`mapped`], after its holding flag and fence: the window's base and entries are
+/// read after both). Its shadow stays valid until this vCPU next parks: an entry goes only while every vCPU is parked.
+fn live(gpa: u64) -> Option<Region> {
+    use core::sync::atomic::Ordering::{Acquire, Relaxed};
+    let table = cache::live_regions();
+    let base = table.base.load(Acquire);
+    let offset = gpa.wrapping_sub(base);
+    if base == 0 || offset >= table.len.load(Relaxed) {
+        return None;
+    }
+    let r = table.find(offset)?;
+    Some(Region { base: base + r.offset, len: r.len, alias: natemu_abi::execution::LIVE_VA + r.pool })
 }
 /// `gpa`, which is not RAM, is ROM: read as RAM, a store to it dropped, as x86 drops a store to ROM. Asked only on the paths
 /// that found a page outside RAM, so RAM's paths are as without one. Either the firmware image ([`image`]), an i440FX PAM

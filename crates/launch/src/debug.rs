@@ -234,6 +234,8 @@ keys! {
         |s, t| s.io.pci_testdev = boolean(t)?;
     io.mapped_testdev: Kind::Bool, "false", "the mapped-memory test function",
         |s, t| s.io.mapped_testdev = boolean(t)?;
+    io.live_testdev: Kind::Bool, "false", "the mapped-memory test function with a live memory window",
+        |s, t| s.io.live_testdev = boolean(t)?;
     io.debugcon: Kind::Path, "", "the debug console at port 402H, written to this file",
         |s, t| s.io.debugcon = path(t);
     io.audio_wav: Kind::Path, "", "the HDA controller's output as a 48 kHz 16-bit stereo WAV (192 KB/s from the first stream start)",

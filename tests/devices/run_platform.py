@@ -49,6 +49,7 @@ MAPPED_REGION = 2 << 20
 MAPPED_FILL = 0x0123_4567_89AB_CDEF
 MAPPED_NEW = 0x10_0000_0000 - MAPPED_REGION
 MAPPED_TOOL = 'bin/mapped-tool'
+LIVE_MAP = 'bin/live_map'
 # Read back at the old base after the move with devmem's 8-byte loads (it is a device page there, where natemu refuses
 # string forms: a copy through write() would stop unsupported_mmio): each must be all-ones.
 MAPPED_OLD_OFFSETS = (0, 0x1000, 0x1_0000, MAPPED_REGION - 8)
@@ -461,6 +462,32 @@ case_display_probe() {
   pass
 }
 
+# live-map, live-rate (debug.io.live_testdev): Mac memory placed in the test function's 1 GiB window (BAR3-4) and taken away
+# while every CPU runs. bin/live_map (tests/devices/live_map.c) does the work; live_rounds= and live_drops= are the case's.
+live_function() {
+  dev=
+  for d in /sys/bus/pci/devices/*; do
+    test "$(cat "$d/vendor") $(cat "$d/device") $(cat "$d/subsystem_device")" = '0x1b36 0x0005 @MAPPED_SUBSYSTEM@' && dev=$d
+  done
+  test -n "$dev" || fail "no mapped test function"
+  echo 1 > "$dev/enable" || fail enable
+  bar=0
+  while test $bar -lt 6 && read -r start end flags; do eval "bar$bar=$start"; bar=$((bar + 1)); done < "$dev/resource"
+  echo "PLATFORM-LIVE-BARS $bar0 $bar3"
+}
+case_live_map() {
+  live_function
+  rounds= drops=
+  for item in $cmdline; do case "$item" in live_rounds=*) rounds=${item#*=};; live_drops=*) drops=${item#*=};; esac; done
+  /@LIVE_MAP@ check "$bar0" "$bar3" "$rounds" "$drops" || fail "live_map exit $?"
+  pass
+}
+case_live_rate() {
+  live_function
+  /@LIVE_MAP@ rate "$bar0" "$bar3" || fail "live_map exit $?"
+  pass
+}
+
 # pvpanic-panic: the stock driver finds the ACPI device and its capability (PANICKED and CRASH_LOADED), then a panic
 # (panic=0: the kernel does not reboot) must end the run through the device. platform_skip_capability (the runner's
 # --skip-capability) goes straight to the panic.
@@ -525,6 +552,8 @@ case_platform_off() {
 case "$name" in
   pci-multibar) case_pci_multibar;;
   mapped-bar) case_mapped_bar;;
+  live-map) case_live_map;;
+  live-rate) case_live_rate;;
   display-probe) case_display_probe;;
   pvpanic-panic) case_pvpanic_panic;;
   platform) case_platform;;
@@ -533,7 +562,7 @@ case "$name" in
 esac
 fail "case $name returned"
 '''.replace('@KVER@', netboot_guest.KVER).replace('@CAPABILITY@', PVPANIC_CAPABILITY).replace('@MOUSE_PHYS@', PS2_MOUSE_PHYS) \
-   .replace('@MAPPED_SUBSYSTEM@', MAPPED_SUBSYSTEM) \
+   .replace('@MAPPED_SUBSYSTEM@', MAPPED_SUBSYSTEM).replace('@LIVE_MAP@', LIVE_MAP) \
    .replace('@MAPPED_FILL@', hex(MAPPED_FILL)).replace('@MAPPED_NEW@', hex(MAPPED_NEW)).replace('@MAPPED_TOOL@', MAPPED_TOOL) \
    .replace('@MAPPED_REGION_HEX@', f'{MAPPED_REGION:x}') \
    .replace('@MAPPED_OLD_OFFSETS@', ' '.join(map(str, MAPPED_OLD_OFFSETS))).replace('@DISPLAY_ID@', DISPLAY_ID)
@@ -737,6 +766,45 @@ def judge_mapped_bar(run: Run) -> list:
             errors.append(f'remaps {remaps}: expected at least one per publish ({publishes}), each in the exit that made it')
         if len(installs) != run.vcpus or not sum(installs): errors.append(f'mapped_installs {installs}: expected some')
     if 'PLATFORM-PASS' not in run.serial: errors.append('the init did not finish (no PLATFORM-PASS)')
+    return errors + host_ending.stopped(run, 'natemu: Power(1)', 0)
+
+
+LIVE_CHECK = re.compile(r'^LIVE-CHECK cpus=(\d+) rounds=(\d+) reads=(\d+) wrong=(\d+) mac_wrong=(\d+) parts=(\S+) ms=(\d+)$', re.M)
+LIVE_LINE = re.compile(r'^natemu: live (\{.*\})$', re.M)
+LIVE_STOP = 'unexpected exit: reason=1 syndrome=0x9'                 # a guest access that reached memory already taken away (vm.rs run_until_exit)
+
+
+def judge_live_map(run: Run) -> list:
+    """Every read on every CPU and on the Mac as expected, holes all-ones; each part played (4 vCPUs or more); the region table's
+    old notice never ran in between (its sequence word did not move), so the unmap's own drops did the work; S5."""
+    errors = common(run)
+    errors += [f'guest: {line}' for line in re.findall(r'^LIVE-WRONG .*$', run.serial, re.M)]
+    done, reports = LIVE_CHECK.findall(run.serial), LIVE_LINE.findall(run.stderr)
+    if len(done) != 1 or len(reports) != 1:
+        return errors + [f'{len(done)} LIVE-CHECK lines and {len(reports)} host reports, expected one each'] + host_ending.stopped(run, 'natemu: Power(1)', 0)
+    cpus, rounds, reads, wrong, mac_wrong = map(int, done[0][:5])
+    parts, host = [int(n) for n in done[0][5].split(',')], json.loads(reports[0])
+    if cpus != run.vcpus: errors.append(f'{cpus} CPUs, expected {run.vcpus}')
+    if wrong or mac_wrong or not reads: errors.append(f'{wrong} wrong reads in the guest, {mac_wrong} on the Mac, of {reads}')
+    if not rounds or host['unmaps'] != rounds: errors.append(f'{host["unmaps"]} unmaps for {rounds} rounds')
+    if host['region_seq_moved']: errors.append(f'the region table moved ({host["region_seq_moved"]}): the old notice may have dropped shadows')
+    if run.vcpus >= 4 and not all(parts): errors.append(f'parts played {parts}: expected each')
+    if run.vcpus >= 4 and not host['halted_at_unmap']: errors.append('no vCPU was ever halted at an unmap')
+    return errors + host_ending.stopped(run, 'natemu: Power(1)', 0)
+
+
+def judge_live_break(run: Run) -> list:
+    """A control: with shadow drops left out, a vCPU reaches memory that is gone, and the VM stops with that access."""
+    errors = [] if run.returncode not in (0, None) and not run.timeout else [f'exit status {run.returncode}, timeout {run.timeout}: expected a stopped VM']
+    if LIVE_STOP not in run.stderr: errors.append(f'no {LIVE_STOP!r} on standard error: the missing drop was not caught')
+    if 'PLATFORM-LIVE-BARS' not in run.serial: errors.append('the VM stopped before the test began')
+    return errors
+
+
+def judge_live_rate(run: Run) -> list:
+    """A measurement: every rate ran, without a wrong read."""
+    errors = common(run) + [f'guest: {line}' for line in re.findall(r'^LIVE-WRONG .*$', run.serial, re.M)]
+    if (n := len(re.findall(r'^LIVE-RATE ', run.serial, re.M))) != 4 or len(LIVE_LINE.findall(run.stderr)) != 4: errors.append(f'{n} rates, expected 4')
     return errors + host_ending.stopped(run, 'natemu: Power(1)', 0)
 
 
@@ -998,6 +1066,8 @@ class Case:
 CASES = {
     'pci-multibar': Case((), judge_pci_multibar),
     'mapped-bar': Case((), judge_mapped_bar),
+    'live-map': Case((), judge_live_map),
+    'live-rate': Case((), judge_live_rate),
     'display-probe': Case((), judge_display_probe),
     'pvpanic-panic': Case(('panic=0',), judge_pvpanic_panic),
     'platform': Case((), judge_platform),
@@ -1029,6 +1099,8 @@ def prepare(args):
     tool_asm.write_text(MAPPED_TOOL_ASM)
     subprocess.run(['nasm', '-f', 'bin', '-o', str(root / MAPPED_TOOL), str(tool_asm)], check=True, timeout=60)
     (root / MAPPED_TOOL).chmod(0o755)
+    (root / LIVE_MAP).write_bytes(args.live_map.read_bytes())
+    (root / LIVE_MAP).chmod(0o755)
     (root / 'init').write_text(INIT)
     (root / 'init').chmod(0o755)
     spec = importlib.util.spec_from_file_location('mkcpio', ROOT / 'tools/play/mkcpio.py')
@@ -1042,15 +1114,15 @@ def prepare(args):
                             for n, (rel, _, deps) in sorted(modules.items())},
                 'outputs': {str(p.relative_to(args.out)): digest(p)
                             for p in (args.out / 'linux', args.out / 'platform.cpio', root / 'init', root / 'bin/busybox',
-                                      root / MAPPED_TOOL)}}
+                                      root / MAPPED_TOOL, root / LIVE_MAP)}}
     write_json(args.out / 'inputs.json', manifest)
     print(json.dumps(manifest, indent=2))
 
 
-def boot(vm: Natemu, name: str, skip_capability: bool = False) -> Run:
+def boot(vm: Natemu, name: str, skip_capability: bool = False, words: tuple = ()) -> Run:
     """Starts `vm` for case `name`: watched for the trigger marker, stopped at VM_SECONDS."""
     case = CASES[name]
-    words = [*case.words, f'platform_case={name}', *(['platform_skip_capability'] if skip_capability else [])]
+    words = [*case.words, *words, f'platform_case={name}', *(['platform_skip_capability'] if skip_capability else [])]
     work, launch = vm.workdir, vm.launch
     launch.set('boot.kernel.cmdline', ' '.join([CMDLINE, *words]))
     serial = work / 'serial.log'
@@ -1222,7 +1294,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest='command', required=True)
     prep = sub.add_parser('prepare')
-    for name in ('kernel-deb', 'kernel', 'busybox-deb', 'out'): prep.add_argument('--' + name, type=Path, required=True)
+    for name in ('kernel-deb', 'kernel', 'busybox-deb', 'live-map', 'out'): prep.add_argument('--' + name, type=Path, required=True)
     return prepare(parser.parse_args())
 
 

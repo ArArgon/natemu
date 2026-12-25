@@ -7064,6 +7064,11 @@ pub fn mapped_regions() -> &'static area::MappedRegions {
     // SAFETY: the table lies in the live global area at its fixed offset, aligned; its fields are atomics.
     unsafe { &*global::<area::MappedRegions>(area::MAPPED) }
 }
+/// Live device memory's table ([`area::LiveRegions`]) in the global area.
+pub fn live_regions() -> &'static area::LiveRegions {
+    // SAFETY: the table lies in the live global area at its fixed offset, aligned; its fields are atomics.
+    unsafe { &*global::<area::LiveRegions>(area::LIVE) }
+}
 /// Partition-wide EL1 resident port mirrors ([`area::ResidentPorts`]) in the global area.
 pub fn resident_ports() -> &'static area::ResidentPorts {
     // SAFETY: the table lies in the live global area at its fixed offset, 64-byte aligned; its fields are atomics.

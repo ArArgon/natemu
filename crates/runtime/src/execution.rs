@@ -116,9 +116,9 @@ fn from_el0(spsr: u64) -> bool {
     spsr & 0x1f == 0
 }
 /// The resident's private window (its pages are EL1-only, the code area EL0 execute-only; the guest-RAM alias included)
-/// and, above it, the code area's two aliases (the region row) and the store (`cache::store`), with the unmapped addresses
-/// between.
-const WINDOW: core::ops::Range<u64> = PRIVATE..cache::store::END_VA;
+/// and, above it, the code area's two aliases (the region row) and the store (`cache::store`), then live device
+/// memory's alias, with the unmapped addresses between.
+const WINDOW: core::ops::Range<u64> = PRIVATE..natemu_abi::execution::LIVE_VA + natemu_abi::execution::LIVE_BYTES;
 
 pub(crate) fn record() -> *mut State {
     STATE_VA as *mut State

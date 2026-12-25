@@ -51,6 +51,30 @@ impl Drop for CancelPending<'_> {
     }
 }
 
+/// Which vCPUs [`Backing::revoke`] asks to drop their shadows: all of them, but for the test device's controls, which show
+/// that a missing drop is caught.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Drops {
+    All,
+    None,
+    NotHalted,
+}
+/// Why [`Backing::revoke`] did not finish.
+#[derive(Debug)]
+pub(crate) enum Revoked {
+    /// The vCPUs did not all park in time: nothing has changed.
+    NotParked(String),
+    /// The change itself failed: fatal to the VM.
+    Failed(String),
+}
+/// A finished [`Backing::revoke`]: the wait for the vCPUs, the time they were held after it, and how many were in a HLT.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Pause {
+    pub admit: Duration,
+    pub held: Duration,
+    pub halted: u32,
+}
+
 /// Copies occur in order, including overlapping guest destinations. The caller owns every buffer;
 /// no guest pointer escapes the window. Zero-length spans have no effect.
 pub enum Transfer<'a> {
@@ -578,6 +602,50 @@ impl Backing {
         self.copy_with_permit(timeout, transfers, &CopyPermit::new(), |v, acknowledged| {
             if acknowledged { Ok(true) } else { kick(v) }
         })
+    }
+
+    /// Parks every vCPU, asks each to drop all its shadows, runs `change` (which removes live mappings), and releases them:
+    /// no vCPU touches the guest again before its drop (a parked or waking vCPU serves it in `io_checkpoint`). As
+    /// [`Backing::copy_guest`]'s caller, an independent device thread, holding no lock a vCPU's exit needs and keeping the
+    /// VM busy. [`Revoked::NotParked`]: nothing has changed.
+    pub(crate) fn revoke(
+        &self,
+        machine: &Machine,
+        stops: &Stops,
+        timeout: Duration,
+        drops: Drops,
+        change: impl FnOnce() -> Result<()>,
+    ) -> std::result::Result<Pause, Revoked> {
+        let began = Instant::now();
+        let deadline = began + timeout;
+        let mut sequence = self.lock_epoch(None, deadline).map_err(Revoked::NotParked)?;
+        let epoch = *sequence + 1;
+        *sequence = epoch;
+        let release = Release { memory: &self.memory, epoch };
+        word(&self.memory, offset_of!(IoWindow, request)).store(epoch, SeqCst);
+        // As `window_with_flush`: either we see a vCPU leave its HLT, or it sees our request.
+        unsafe { std::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+        self.admit(epoch, None, deadline, |v, acknowledged| stops.kick_if_needed(machine, v, !acknowledged))
+            .map_err(Revoked::NotParked)?;
+        let parked = Instant::now();
+        let mut halted = 0;
+        for v in 0..self.n {
+            let asleep = self.halted(v);
+            halted += u32::from(asleep);
+            if match drops {
+                Drops::All => true,
+                Drops::None => false,
+                Drops::NotHalted => !asleep,
+            } {
+                record_word(&self.memory, v, None).fetch_or(cache::SHADOWS, SeqCst);
+            }
+        }
+        // The accesses made before parking complete before the memory goes.
+        unsafe { std::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
+        let changed = change();
+        drop(release);
+        changed.map_err(Revoked::Failed)?;
+        Ok(Pause { admit: parked - began, held: parked.elapsed(), halted })
     }
 
     /// The window protocol: validate, take the epoch lock, announce an epoch, wait for every

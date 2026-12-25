@@ -6,6 +6,7 @@
 //! natively (docs/restructure/mapped-device-memory-plan.md).
 pub mod chipset;
 pub mod configuration;
+pub mod live;
 pub mod mapped_testdev;
 pub mod memory;
 pub mod msix;
@@ -196,6 +197,11 @@ pub trait Function: Send + Sync {
     /// and an access that still reaches the bus (`bar_access`) should read all-ones and drop its write. The bus publishes
     /// it into the region table on each effective decode change ([`Bus::install`]).
     fn mapped(&self, _bar: u8) -> Option<Arc<DeviceMemory>> {
+        None
+    }
+    /// The live window behind one of its memory BARs, and which ([`live::Window`]). As a mapped BAR, it runs natively where
+    /// something is mapped; its holes reach `bar_access`.
+    fn live(&self) -> Option<(u8, Arc<live::Window>)> {
         None
     }
     /// Program BAR `index` to `base` at launch, decoding still off.
@@ -441,7 +447,14 @@ impl Bus {
         // The aliases do not depend on where the backing ends (any nonzero end).
         let aliases = crate::vm::mapping_plan(1, &lens).aliases;
         let publishes = Arc::new(AtomicU64::new(0));
-        let mapped = match (&self.table, found.is_empty()) {
+        let live: Vec<_> = self
+            .slots
+            .iter()
+            .enumerate()
+            .flat_map(|(s, fs)| fs.iter().enumerate().map(move |(n, f)| ((s, n), f)))
+            .filter_map(|(at, f)| f.as_ref()?.live().map(|(bar, w)| (at, bar, w)))
+            .collect();
+        let mapped = match (&self.table, found.is_empty() && live.is_empty()) {
             (_, true) => None,
             (None, false) => return Err("PCI: mapped BARs without a region table".into()),
             (Some(table), false) => Some(MappedBars {
@@ -457,6 +470,7 @@ impl Bus {
                         decoding: None,
                     })
                     .collect(),
+                live,
                 publishes: publishes.clone(),
                 windows: ws,
             }),
@@ -595,6 +609,8 @@ pub struct Mapped {
 struct MappedBars {
     table: Table,
     entries: Vec<MappedBar>,
+    /// The live windows: (slot, function), BAR, window.
+    live: Vec<((usize, usize), u8, Arc<live::Window>)>,
     publishes: Arc<AtomicU64>,
     /// The bus's windows: a BAR decodes only wholly inside one.
     windows: platform::Windows,
@@ -629,6 +645,12 @@ impl MappedBars {
                 },
             );
             self.publishes.fetch_add(1, SeqCst);
+        }
+        for (_, bar, window) in self.live.iter().filter(|(a, ..)| *a == at) {
+            let f = slots[at.0][at.1].as_ref().expect("a function with a live window");
+            if window.decode(f.bars()[usize::from(*bar)].filter(|b| decodes(b, self.windows)).map(|b| b.base)) {
+                self.table.bump();
+            }
         }
     }
 }

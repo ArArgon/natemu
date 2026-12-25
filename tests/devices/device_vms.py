@@ -36,6 +36,25 @@ class Platform(Driver):
                 after_trigger=r.after_trigger, options=sorted(r.options))
 
 
+class Live(Driver):
+    @dataclass
+    class Params:
+        case: str                               # live-map or live-rate, of run_platform.py's CASES
+        rounds: int = 2000
+        drops: int = 0                          # live-map's controls: 1 no vCPU drops its shadows, 2 no halted one; the VM must stop
+
+    def groups(self, ctx, case):
+        yield Group(case.params.case)
+
+    def run(self, ctx, case, group):
+        p = case.params
+        r = run_platform.boot(device_vm(ctx, case, 'platform-inputs', 'platform.cpio'), group.name,
+                              words=(f'live_rounds={p.rounds}', f'live_drops={p.drops}'))
+        judge = run_platform.judge_live_break if p.drops else run_platform.CASES[group.name].judge
+        lines = [l for l in r.serial.splitlines() if l.startswith('LIVE-')] + [l for l in r.stderr.splitlines() if l.startswith('natemu: live')]
+        verdict(ctx, group, judge(r), returncode=r.returncode, timeout=r.timeout, live=lines)
+
+
 class Console(Driver):
     @dataclass
     class Params:

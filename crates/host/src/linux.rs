@@ -790,7 +790,7 @@ impl Boot {
                 .collect(),
             ahci: self.disks.iter().any(|d| d.bus == DiskBus::Sata),
             testdev: self.debug.io.pci_testdev,
-            mapped_testdev: self.debug.io.mapped_testdev,
+            mapped_testdev: self.debug.io.mapped_testdev || self.debug.io.live_testdev,
             display: self.display.is_some(),
             display_line: self.display.is_some_and(|d| d.device == crate::display::Device::VirtioGpu),
             audio: self.audio,
@@ -832,7 +832,7 @@ impl Boot {
             spec.check()?;
             // Mapped device memory is at most `MAX_MAPPED_BYTES` together (VM creation refuses more): 256 MiB of video
             // memory leaves no room for the mapped test function's region.
-            let others = if self.debug.io.mapped_testdev { crate::pci::mapped_testdev::REGION } else { 0 };
+            let others = if self.debug.io.mapped_testdev || self.debug.io.live_testdev { crate::pci::mapped_testdev::REGION } else { 0 };
             if (spec.vram_mib << 20) + others > exec::MAX_MAPPED_BYTES {
                 return Err(format!(
                     "display.vram_mib: {} MiB beside debug.io.mapped_testdev: mapped device memory is at most {} MiB together",
@@ -1124,6 +1124,7 @@ impl Boot {
         let mut net = None;
         let mut display = None;
         let mut hda = None;
+        let mut live_testdev = None;
         let mut tablet_input = None;
         for p in placed {
             if p.kind == Kind::TestDev {
@@ -1132,7 +1133,13 @@ impl Boot {
                 continue;
             }
             if p.kind == Kind::MappedTestDev {
-                bus.add(p.slot, 0, crate::pci::mapped_testdev::MappedTestDev::new()?)?;
+                use crate::pci::{live::Window, mapped_testdev};
+                let live = self.debug.io.live_testdev.then(|| Window::new(backing.live_table(), mapped_testdev::WINDOW));
+                let f = mapped_testdev::MappedTestDev::with(live)?;
+                if self.debug.io.live_testdev {
+                    live_testdev = Some(f.clone());
+                }
+                bus.add(p.slot, 0, f)?;
                 continue;
             }
             if p.kind == Kind::Display {
@@ -1265,6 +1272,7 @@ impl Boot {
             backing,
             mapped: mapped.regions,
             mapped_publishes: mapped.publishes,
+            live_testdev,
             loaded,
             uart,
             devices: devices.freeze(),
@@ -1345,6 +1353,8 @@ pub struct Prepared {
     /// the VM maps each above the backing and every window aliases it at `MAPPED_VA` (`vm::mapping_plan`). Empty: none,
     /// the default launch.
     mapped: Vec<Arc<crate::pci::DeviceMemory>>,
+    /// The test function with a live window (`debug.io.live_testdev`): its thread runs beside the vCPUs.
+    live_testdev: Option<Arc<crate::pci::mapped_testdev::MappedTestDev>>,
     /// The bus's publishes of mapped BARs ([`crate::pci::Mapped::publishes`]).
     mapped_publishes: Arc<std::sync::atomic::AtomicU64>,
     loaded: Loaded,
@@ -1551,7 +1561,8 @@ impl Prepared {
         }
         crate::perf::mark("run");
         let (backing, vcpus) = (&self.backing, self.backing.n);
-        let mut machine = backing.machine(&self.mapped)?;
+        let live = self.live_testdev.as_ref().map(|_| crate::pci::mapped_testdev::WINDOW);
+        let mut machine = backing.machine_with(&self.mapped, live)?;
         // Shared sample bells (`--profile` and/or promotion): allocate one bell per vCPU,
         // store its INTID into `cache::Control::bell_intid` before any vCPU runs, and initialize sampler if enabled.
         let need_bells = self.sampler.is_some() || backing.debug.translation.promotion;
@@ -1730,6 +1741,7 @@ impl Prepared {
         let sampling = AtomicBool::new(crate::perf::on());
         // EL0 sampler: its ringing and drain threads end once every vCPU has.
         let sampler_done = AtomicBool::new(false);
+        let live_stopped = AtomicBool::new(false);
         let (supervision, io_result) = std::thread::scope(|scope| {
             let io: Vec<_> = self
                 .virtio
@@ -1767,6 +1779,20 @@ impl Prepared {
                         controller.run(backing, &machine, &stops, &self.cancel)
                     }))
                     .unwrap_or_else(|_| Err("hda owner panicked".into()));
+                    if result.is_err() {
+                        owners::cancel_owners(&self.cancel);
+                    }
+                    result
+                })
+            });
+            let live_stopped = &live_stopped;
+            let live_thread = self.live_testdev.as_ref().map(|f| {
+                scope.spawn(|| {
+                    let vm = crate::pci::live::Vm { backing, machine: &machine, stops: &stops };
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        f.run(vm, &self.irqs, &self.cancel, live_stopped)
+                    }))
+                    .unwrap_or_else(|_| Err("live test device panicked".into()));
                     if result.is_err() {
                         owners::cancel_owners(&self.cancel);
                     }
@@ -1829,8 +1855,9 @@ impl Prepared {
             if let Some(controller) = &self.hda {
                 controller.stop();
             }
+            live_stopped.store(true, SeqCst);
             let mut io_result = Ok(());
-            for thread in io.into_iter().chain(ahci_thread).chain(hda_thread).chain(net) {
+            for thread in io.into_iter().chain(ahci_thread).chain(hda_thread).chain(live_thread).chain(net) {
                 let result = thread
                     .join()
                     .unwrap_or_else(|_| Err("device owner panicked".into()));

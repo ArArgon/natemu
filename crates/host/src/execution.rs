@@ -80,6 +80,21 @@ fn mapped_regions(memory: &Memory) -> &cache::MappedRegions {
     // SAFETY: inside the backing, aligned, plain atomics shared with the residents.
     unsafe { &*memory.0.add(at).cast::<cache::MappedRegions>() }
 }
+fn live_regions(memory: &Memory) -> &cache::LiveRegions {
+    let at = cache::GLOBAL_OFFSET + cache::LIVE;
+    assert!(at % 8 == 0 && at + size_of::<cache::LiveRegions>() <= memory.1);
+    // SAFETY: inside the backing, aligned, plain atomics shared with the residents.
+    unsafe { &*memory.0.add(at).cast::<cache::LiveRegions>() }
+}
+/// Live device memory's table, owned ([`Backing::live_table`]).
+#[derive(Clone)]
+pub struct LiveTable(Arc<Memory>);
+impl std::ops::Deref for LiveTable {
+    type Target = cache::LiveRegions;
+    fn deref(&self) -> &cache::LiveRegions {
+        live_regions(&self.0)
+    }
+}
 /// The region table of a backing, owned ([`Backing::mapped_table`]).
 #[derive(Clone)]
 pub struct MappedTable(Arc<Memory>);
@@ -119,7 +134,19 @@ impl Backing {
     /// maps each region above the backing ([`Machine::create`]), and every window's alias of it is written here before
     /// any vCPU exists, so no machine maps a region its residents cannot reach. The only way to create a machine.
     pub fn machine(&self, mapped: &[Arc<crate::pci::DeviceMemory>]) -> Result<Machine> {
-        let machine = Machine::create(self.memory.clone(), mapped)?;
+        self.machine_with(mapped, None)
+    }
+    /// [`Backing::machine`], with the pool and alias of live device memory for a window of `live` bytes.
+    pub fn machine_with(&self, mapped: &[Arc<crate::pci::DeviceMemory>], live: Option<u64>) -> Result<Machine> {
+        let machine = Machine::create(self.memory.clone(), mapped, live.is_some())?;
+        if let (Some(ipa), Some(len)) = (machine.mapping().live, live) {
+            for v in 0..self.n {
+                crate::memory::map_live(&self.memory, v * self.stride, ipa);
+            }
+            live_regions(&self.memory).len.store(len, SeqCst);
+            // Nonzero from the start, as with a fixed region: the residents then look, and notice the window's moves.
+            self.mapped_regions().bump();
+        }
         self.map_mapped(machine.mapping());
         publish_disabled(self.mapped_regions(), machine.mapping());
         Ok(machine)
@@ -151,6 +178,10 @@ impl Backing {
     /// sees (`seq` moved across the exit); one made by any other thread is not.
     pub fn mapped_table(&self) -> MappedTable {
         MappedTable(self.memory.clone())
+    }
+    /// Live device memory's table as an owned handle, for the window that writes it (`pci::live`).
+    pub fn live_table(&self) -> LiveTable {
+        LiveTable(self.memory.clone())
     }
     /// Guest RAM through the host's alias.
     ///
@@ -9644,7 +9675,7 @@ mod tests {
 
     #[test]
     fn shared_mode_rejects_mismatched_abi_version() {
-        assert_eq!(exec::MODE, 74);
+        assert_eq!(exec::MODE, 75);
         assert!(!exec::mode_accepted(73));
         assert!(!exec::mode_accepted(72));
         assert!(!exec::mode_accepted(70));

@@ -100,16 +100,17 @@ def rng_inputs() -> pathlib.Path:
 
 
 def _platform_recipe(out: pathlib.Path, inputs: list) -> None:
-    kernel, kernel_deb, busybox = inputs[:3]
+    live, kernel, kernel_deb, busybox = inputs[:4]
     _runner(paths.repo_root() / 'tests' / 'devices' / 'run_platform.py', 'prepare', '--kernel', kernel, '--kernel-deb', kernel_deb,
-            '--busybox-deb', busybox, '--out', out / 'platform')
+            '--busybox-deb', busybox, '--live-map', pathlib.Path(live) / 'live_map', '--out', out / 'platform')
 
 
 def platform_inputs() -> pathlib.Path:
     """tests/devices/run_platform.py prepare's folder: the netboot kernel, Debian's BusyBox, and the stock modules the
-    devices family's cases load (with their dependencies) from the same kernel's package, in platform.cpio."""
+    devices family's cases load (with their dependencies) from the same kernel's package, and live_map (static_program), in
+    platform.cpio."""
     t, lib = _tools(), _lib()
-    srcs = [str(resources.fetch(n)) for n in ('debian-netboot-linux', 'debian-kernel-deb', 'busybox-static-deb')]
+    srcs = [str(static_program('live_map'))] + [str(resources.fetch(n)) for n in ('debian-netboot-linux', 'debian-kernel-deb', 'busybox-static-deb')]
     return resources.derived('devices-platform-inputs', _platform_recipe,
                              srcs + [paths.repo_root() / 'tests' / 'devices' / 'run_platform.py', lib / 'netboot_guest.py', lib / 'io_common.py',
                                      t / 'raw_root.py', t / 'play/mkcpio.py']) / 'platform'

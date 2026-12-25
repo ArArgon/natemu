@@ -150,6 +150,58 @@ launch = { machine = { vcpus = 2 }, debug = { io = { mapped_testdev = true } } }
 params = { case = "display-probe" }
 launch = { display = { device = "bochs" } }
 
+# live-map (live device memory plan step 3): Mac memory mapped into the running guest's PCI window and taken away again, thousands
+# of times, while every vCPU uses it (tests/devices/live_map.c). Every read on every vCPU is checked: the mapping's own data, and
+# all-ones once it is gone. The two break cases leave shadow drops out and must stop the VM.
+[[suite]]
+name = "devices-live"
+driver = "device_vms:Live"
+uses = ["natemu", "fexc", "platform-inputs"]
+timeout = 600
+needs = { cores = 4, perf = true }
+
+[suite.launch]
+machine = { ram = "2G" }
+engine = { compile_cache = "off" }
+debug = { io = { live_testdev = true } }
+
+[suite.cases."live-map-1cpu"]
+params = { case = "live-map" }
+launch = { machine = { vcpus = 1 } }
+
+[suite.cases."live-map-4cpu"]
+params = { case = "live-map" }
+launch = { machine = { vcpus = 4 } }
+
+[suite.cases."live-map-8cpu"]
+params = { case = "live-map" }
+launch = { machine = { vcpus = 8 } }
+needs = { cores = 8 }
+
+[suite.cases."live-map-break-all"]
+params = { case = "live-map", drops = 1 }
+launch = { machine = { vcpus = 4 } }
+
+[suite.cases."live-map-break-halted"]
+params = { case = "live-map", drops = 2 }
+launch = { machine = { vcpus = 4 } }
+
+# live-rate: what the pauses cost the other vCPUs at 60 to 4000 unmaps a second (an experiment's numbers).
+[[suite]]
+name = "devices-live-rate"
+driver = "device_vms:Live"
+uses = ["natemu", "fexc", "platform-inputs"]
+timeout = 600
+tier = "bench"
+
+[suite.launch]
+machine = { ram = "2G", vcpus = 4 }
+engine = { compile_cache = "off" }
+debug = { io = { live_testdev = true } }
+
+[suite.cases."live-rate-4cpu"]
+params = { case = "live-rate" }
+
 # The display through the control API (tests/devices/run_display.py's docstring: kms_pattern's picture, read back by
 # `framebuffer` and `snapshot`), each at 1 vCPU. Input: display.cpio with kms_pattern, built in the amd64 container
 # (testkit/inputs.py display_inputs()), under the input root as devices-display/display.

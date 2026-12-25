@@ -99,6 +99,24 @@
 [devices-display/virtio-gpu-resize]
   virtio-gpu-resize
 
+[devices-live-rate/live-rate-4cpu]
+  live-rate
+
+[devices-live/live-map-1cpu]
+  live-map
+
+[devices-live/live-map-4cpu]
+  live-map
+
+[devices-live/live-map-8cpu]
+  live-map
+
+[devices-live/live-map-break-all]
+  live-map
+
+[devices-live/live-map-break-halted]
+  live-map
+
 [devices-pci/display-probe]
   display-probe
 
