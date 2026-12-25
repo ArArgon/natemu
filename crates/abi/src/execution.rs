@@ -80,7 +80,8 @@ use crate::{
 /// 74: Partition-wide EL1 resident port mirrors (`cache::PORTS`, [`cache::ResidentPorts`]) in `GLOBAL_VA`.
 /// 75: Live device memory (`cache::LIVE`, [`cache::LiveRegions`]) and its alias window ([`LIVE_VA`]).
 /// 76: `cache::MAX_LIVE` 4096 (was 1024).
-pub const MODE: u64 = 76;
+/// 77: Expanded `writers` (`512 Ki` entries, window `64`) and shared `PtPage`-pooled `root_cache` (`2048` PT pages).
+pub const MODE: u64 = 77;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -10019,7 +10020,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 76);
+        assert_eq!(MODE, 77);
         assert_eq!(cache::REGION, 1 << 29);
         assert_eq!(core::mem::offset_of!(cache::Block, span_lo), core::mem::offset_of!(cache::Block, spec) + 4);
         assert_eq!(core::mem::offset_of!(cache::Block, region_stops), core::mem::offset_of!(cache::Block, spec) + 6);
@@ -10104,7 +10105,8 @@ mod tests {
         // (72 MiB: the lookup area lost the zero-store table, the block index and the private page generations in U1.)
         // (78 MiB: U2 piece L doubled the L1 item arena, to 8 MiB, and added the linear heads.)
         // (82 MiB: added per-slot non-PCID `root_cache` validation records past `CTLB`.)
-        assert_eq!(cache::LOOKUP_BYTES, 82 * 1024 * 1024);
+        // (94 MiB: expanded `writers` to 512 Ki entries / window 64 and `root_cache` to a shared 2048-page `PtPage` pool.)
+        assert_eq!(cache::LOOKUP_BYTES, 94 * 1024 * 1024);
         let worst_block_rec = core::mem::size_of::<cache::Block>()
             + crate::execution::STAGING_BYTES
             + 4 * (cache::MAX_RELOCS as usize)

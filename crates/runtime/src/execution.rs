@@ -5405,7 +5405,7 @@ fn slot_key(cr3: u64, cr4: u64) -> u64 {
 pub(super) fn tlb(s: &mut State, global: bool) {
     if !global {
         let key = slot_key(s.cpu.cr3, s.cpu.cr4);
-        return tlb_load(s, key, false);
+        return tlb_load(s, key, false, &[]);
     }
     let p = crate::perf::enter(crate::perf::TLB);
     let t0 = ticks();
@@ -5465,7 +5465,7 @@ pub(super) fn tlb_global_keep_slots(s: &mut State) {
 /// whole. The writable-shadow map's entries of the slots whose shadows went die ([`cache::writers_dropped`]); this
 /// vCPU's writable bits stay (a superset) and its reset counter does not move. One slot: every load empties it, the
 /// layout before PCID.
-fn tlb_load(s: &mut State, pcid: u64, keep: bool) {
+fn tlb_load(s: &mut State, pcid: u64, keep: bool, repaired: &[u64]) {
     use area::pcid_switch::*;
     let p = crate::perf::enter(crate::perf::TLB);
     let t0 = ticks();
@@ -5526,6 +5526,12 @@ fn tlb_load(s: &mut State, pcid: u64, keep: bool) {
         if let shadow::Switch::Restored { slot, .. } | shadow::Switch::Kept { slot } = switch {
             if let Some((save, cap)) = tables::code_save(slot) {
                 cache::ctlb_restore(save, cap, code_tags(slot));
+            }
+            for &va in repaired {
+                if tables::unmap_invlpg(va).is_err() {
+                    halt(s, stop::SHADOW);
+                }
+                cache::invlpg(va, false);
             }
             if cache::control().pcid_check != 0 {
                 pcid_check_slot(s);
@@ -5597,14 +5603,25 @@ fn load_cr3(s: &mut State, v: u64, noflush: bool) {
     // trips the check `STACK_TRAP_LIMIT` times costs only its own space, not the vCPU's later code, kernel included.
     s.cpu.stack_traps = 0;
     let key = slot_key(v, s.cpu.cr4);
+    let mut repaired_buf = [0u64; natemu_abi::root_cache::REPAIR_MAX];
+    let mut repaired_len = 0usize;
     let keep = if s.cpu.cr4 & CR4_PCIDE != 0 {
         noflush
     } else if s.cpu.paging().is_some() && tables::slots() > 1 {
-        tables::find_slot(key).is_some_and(|slot| root_cache::validate_slot(s, slot))
+        if let Some(slot) = tables::find_slot(key) {
+            if let Some(n) = root_cache::validate_slot(s, slot, &mut repaired_buf) {
+                repaired_len = n;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
     } else {
         false
     };
-    tlb_load(s, key, keep); // a load of the same value too
+    tlb_load(s, key, keep, &repaired_buf[..repaired_len]); // a load of the same value too
     let c = cache::control();
     if c.pcid_seen[w] & bit == 0 {
         c.pcid[DISTINCT] += 1;
@@ -7655,7 +7672,7 @@ fn transaction(s: &mut State, i: System) -> Result<(), [u64; 3]> {
                     false
                 }
                 1 | 3 => {
-                    tlb_load(s, slot_key(c.cr3, c.cr4), false);
+                    tlb_load(s, slot_key(c.cr3, c.cr4), false, &[]);
                     if kind == 3 {
                         slots_dropped(tables::drop_others(), area::pcid_switch::DROP_INVPCID);
                     }

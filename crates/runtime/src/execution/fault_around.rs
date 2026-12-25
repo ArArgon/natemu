@@ -306,27 +306,45 @@ fn flush_batch(
         }
     }
     if any_want_write {
-        // Plan 3.3 item 6 batched: `translated` was checked above; set every writable bit, complete with one
-        // `SeqCst` fence, then re-check `translated` per page before installing writable.
+        // Plan 3.3 item 6 batched: `translated` was checked above; set every writable bit not already set,
+        // complete with one `SeqCst` fence if any bit was newly set, then re-check `translated` per page
+        // before installing writable. When all bits were already set, an earlier `SeqCst` already published
+        // them before the `translated` check above, so neither a fence nor a second `translated` load is needed.
+        let mut any_newly_set = false;
         for i in 0..n {
             if want_write[i] {
-                cache::shadowed_writable_release(gpas[i]);
+                any_newly_set |= cache::shadowed_writable_release(gpas[i]);
             }
         }
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        for i in 0..n {
-            if want_write[i] {
-                if !cache::translated(gpas[i]) {
+        if any_newly_set {
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            for i in 0..n {
+                if want_write[i] {
+                    if !cache::translated(gpas[i]) {
+                        batch[i].writable = true;
+                    } else {
+                        count(count::TRANSLATED);
+                    }
+                }
+            }
+        } else {
+            for i in 0..n {
+                if want_write[i] {
                     batch[i].writable = true;
-                } else {
-                    count(count::TRANSLATED);
                 }
             }
         }
     }
     let cpl = s.cpu.cpl;
     let user = cpl == 3;
-    let _ = tables::fill_table(cpl, table, region, &mut batch[..n]);
+    if tables::fill_table(cpl, table, region, &mut batch[..n]) == 0 {
+        return 0;
+    }
+    let mut pt_page = if t.leaf_bytes == 4096 && (user || region >> 47 == 0) {
+        super::root_cache::prepare_pt_page(s, t.table, region)
+    } else {
+        None
+    };
     let mut written = 0u64;
     let mut writable = 0u64;
     let mut large = 0u64;
@@ -335,8 +353,8 @@ fn flush_batch(
             continue;
         }
         let va = region + 4096 * u64::from(e.index);
-        if t.leaf_bytes == 4096 && (user || va >> 47 == 0) {
-            super::root_cache::record_leaf_l1(s, t.table + u64::from(e.index) * 8, raw_pte, va);
+        if let Some(pt) = pt_page.as_deref_mut() {
+            pt.record_entry(usize::from(e.index), raw_pte);
         }
         if e.writable {
             cache::writable_installed(user, va, gpa);

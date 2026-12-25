@@ -40,10 +40,14 @@ access runs with no exit and no walk.
 - **Writable shadows and code.** A vCPU never keeps a writable shadow of a page it holds translations from (so a write
   to translated code is seen). `cache::mark(gpa)` (`crates/runtime/src/cache.rs`) marks a page before its bytes are
   copied for a block and returns the vCPUs that may hold a writable shadow; `execution::mark` makes them drop it (the
-  one synchronous shootdown). Each vCPU keeps a bounded reverse map of its writable shadows (`crates/abi/src/writers.rs`,
-  128 Ki entries, tagged by epoch and PCID slot) so `drop_writable` removes exactly the shadows of one frame in both
-  spaces; when the map could not record one ("lossy") the vCPU resets all its shadows instead. A JIT that writes then
-  runs the same page was dominated by those full resets before this existed.
+  one synchronous shootdown). Only the owning vCPU sets or clears its own bit in `WRITABLE_PAGES` (and its own
+  `SPLIT` holding word), so `shadowed_writable` / `shadowed_writable_release` and `cache::holding` skip the atomic
+  write when their bit is already 1 (preserving Dekker ordering from the earlier `SeqCst` publication and eliminating
+  multi-core MESI ping-pong on shared pages). Each vCPU keeps a bounded reverse map of its writable shadows
+  (`crates/abi/src/writers.rs`, 512 Ki entries, probe window 64, tagged by epoch and PCID slot) so `drop_writable`
+  removes exactly the shadows of one frame in both spaces; when the map could not record one ("lossy") further inserts
+  short-circuit and the vCPU resets all its shadows on the next drop instead. A JIT that writes then runs the same page
+  was dominated by those full resets before this existed.
 - **Invalidation.** `INVLPG` unmaps only the single 4 KiB leaf entry in both spaces when the enclosing 2 MiB leaf table
   holds no large-page shadows (`tables::unmap_invlpg`), falling back to dropping the 2 MiB region only when large-page
   shadows are present; `#PF` drops the page's shadows in both spaces and any overlapping 2 MiB large-page shadows
@@ -172,13 +176,19 @@ in the history; what follows is the code).
   `page_record::flush_global_and_slot`) clear only the kept supervisor upper half and current slot while preserving
   inactive slots (which validate `CR4_PAGING` including `CR4.PGE` and recorded PTEs top-down on return). `INVLPG` clears `USED | MIXED` on
   matching non-aliased 4 KiB L1 and 2 MiB L2 leaf entries, while `#PF` clears 4 KiB L1 leaves only; active entry edits
-  without `INVLPG` latch `MIXED`. At a CR3 load into an existing slot, `validate_slot` issues `dsb ish`, checks paging
-  controls (including `IA32_PAT` and `mtrr_gen`), and walks recorded `USED` entries top-down (`L4` through `L1` with
-  `dmb ishld` between levels), folding additional `A/D` bits set and rejecting cleared `A/D`, `MIXED`, or modified
-  entries (`pcid-nonpcid-roots*` in `tests/system`). A device's write into a recorded entry is found the same way: nothing
-  else reacts to it (`virtio-lifecycle`'s `inactive-root` in `tests/io`). It compares four
-  entries at a time and looks at a group's entries one by one only when one differs. It reads them through the
-  guest-RAM alias without a range check: every recorded address was read from guest RAM by a walk.
+  without `INVLPG` latch `MIXED`. L1 entries are grouped by 4 KiB guest PT page (`PtPage`, 512 PTEs with `used`/`mixed`
+  bitmaps) allocated from a shared 2,048-page pool across all 8 slots (up to 4 GiB / 1,048,576 L1 entries, reclaiming
+  the largest inactive slot on pool exhaustion and batched per 2 MiB region during fault-around). At a CR3 load into an
+  existing slot, `validate_slot` issues `dsb ish`, checks paging controls (including `IA32_PAT` and `mtrr_gen`), and
+  walks recorded `USED` entries top-down (`L4` through `L1` with `dmb ishld` between levels), folding additional `A/D`
+  bits set and rejecting cleared `A/D`, `MIXED`, or modified entries (`pcid-nonpcid-roots*` in `tests/system`). When
+  controls and `L4`..`L2` are valid and at most `REPAIR_MAX` (64) non-aliased L1 leaves differ or were mixed,
+  `validate_slot` surgically clears only those L1 entries and `tlb_load` unmaps their VAs from data shadows, `CTLB`,
+  `DL1`, and `page_record` before resuming EL0 or running `pcid_check_slot`, preserving the rest of the slot. A device's
+  write into a recorded entry is found the same way: nothing else reacts to it (`virtio-lifecycle`'s `inactive-root` in
+  `tests/io`). Dense 64-entry L1 runs and upper levels compare four entries at a time and inspect a group entry by entry
+  only when one differs. It reads them through the guest-RAM alias without a range check: every recorded address was
+  read from guest RAM by a walk.
 
 ## Mapped device memory
 

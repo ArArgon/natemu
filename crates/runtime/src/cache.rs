@@ -913,6 +913,29 @@ fn summary(mask: usize) -> *mut u64 {
         area::WRITABLE_SUMMARY
     })
 }
+/// Sets this vCPU's bit of `page` in `WRITABLE_PAGES`, noting its word in `WRITABLE_SUMMARY`.
+/// Returns `true` iff the bit was newly set (requiring a `SeqCst` ordering point before reading
+/// `CODE_PAGES`), or `false` if this vCPU's bit was already 1.
+///
+/// Soundness: only this vCPU ever sets (`set_own_writable_ordered`) or clears (`drop_writable`,
+/// `clear_own`) its own bit in `WRITABLE_PAGES`; peers only read it via [`writable`]. When our bit
+/// is already 1, this vCPU previously set it with a `SeqCst` RMW (or a `Release` RMW followed by
+/// `fence(SeqCst)`) and has not cleared it since, so the bit is already globally visible before any
+/// subsequent `SeqCst` load of `CODE_PAGES`, and its `WRITABLE_SUMMARY` bit is already set.
+/// Skipping the redundant `fetch_or` avoids multi-core MESI write-invalidation storms on shared pages.
+fn set_own_writable_ordered(page: usize, order: core::sync::atomic::Ordering) -> bool {
+    let (m, shift) = mask(area::WRITABLE_PAGES, page);
+    let bit = u64::from(own()) << shift;
+    if m.load(core::sync::atomic::Ordering::Relaxed) & bit != 0 {
+        return false;
+    }
+    m.fetch_or(bit, order);
+    unsafe {
+        *summary(area::WRITABLE_PAGES).add(page / MASK_PAGES_PER_WORD / 64) |=
+            1 << (page / MASK_PAGES_PER_WORD % 64)
+    };
+    true
+}
 /// Sets this vCPU's bit of `page` in the mask at `mask_at`, noting its word in the summary.
 fn set_own_ordered(mask_at: usize, page: usize, order: core::sync::atomic::Ordering) {
     let (m, shift) = mask(mask_at, page);
@@ -6916,15 +6939,15 @@ pub fn translated(gpa: u64) -> bool {
 pub fn shadowed_writable(gpa: u64) {
     let page = (gpa >> 12) as usize;
     if page < pages() {
-        set_own(area::WRITABLE_PAGES, page);
+        set_own_writable_ordered(page, SeqCst);
     }
 }
 /// Same as [`shadowed_writable`], using `Release` ordering for batched fault-around followed by one `SeqCst` fence.
-pub fn shadowed_writable_release(gpa: u64) {
+/// Returns `true` iff this vCPU's writable bit was newly set (so a `SeqCst` fence is needed before re-checking
+/// `CODE_PAGES`).
+pub fn shadowed_writable_release(gpa: u64) -> bool {
     let page = (gpa >> 12) as usize;
-    if page < pages() {
-        set_own_ordered(area::WRITABLE_PAGES, page, Release);
-    }
+    page < pages() && set_own_writable_ordered(page, Release)
 }
 /// The reverse map of this vCPU's writable shadows (docs/writable-drop.md).
 fn writers_table() -> &'static mut [[u64; 2]] {
@@ -6943,6 +6966,9 @@ pub fn writable_installed(user: bool, va: u64, gpa: u64) {
     let e = writer_epochs();
     let c = control();
     c.writers[count::INSERTS] += 1;
+    if e.lossy() {
+        return;
+    }
     if !insert(writers_table(), &e, user, va & !4095, gpa >> 12) {
         c.writers[count::OVERFLOWS] += 1;
         c.writer_epochs[2] = e.full.wrapping_add(1);
@@ -7061,8 +7087,16 @@ fn bump_split_gen(gpa: [u64; 2]) {
     }
 }
 /// This vCPU may hold a shadow from now on (set before a shadow is installed, cleared by [`shadows_reset`]).
+///
+/// Only this vCPU sets (`holding`) or clears (`shadows_reset`) its own holding word; peers only read it.
+/// Skipping the redundant `SeqCst` store when already 1 avoids multi-core false-sharing ping-pong on the
+/// shared `SPLIT` cache line while preserving Dekker ordering with `split_held` and `mmio::mapped`/`rom`
+/// (the earlier `SeqCst` store of 1 already completed before subsequent `SeqCst` loads/fences).
 pub fn holding() {
-    split_word(3 + vcpu()).store(1, SeqCst);
+    let w = split_word(3 + vcpu());
+    if w.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+        w.store(1, SeqCst);
+    }
 }
 /// Mapped device memory (docs/restructure/mapped-device-memory-plan.md): the region table in the global area, which only
 /// the host writes ([`area::MappedRegions`], a seqlock).
@@ -7245,9 +7279,12 @@ pub fn split_owner() -> u64 {
 }
 /// Another vCPU holds the split lock over `gpa`'s page.
 pub fn split_held(gpa: u64) -> bool {
+    let owner = split_word(0).load(SeqCst);
+    if owner == 0 || owner == vcpu() as u64 + 1 {
+        return false;
+    }
     let page = (gpa >> 12) + 1;
-    split_word(0).load(SeqCst) != vcpu() as u64 + 1
-        && (split_word(1).load(SeqCst) == page || split_word(2).load(SeqCst) == page)
+    split_word(1).load(SeqCst) == page || split_word(2).load(SeqCst) == page
 }
 
 /// Perf chunk 22: [`drain`] would find something pending (its first load).

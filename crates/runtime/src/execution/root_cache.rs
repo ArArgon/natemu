@@ -6,7 +6,7 @@
 
 use super::*;
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use natemu_abi::root_cache::{RootCache, SlotControls, ValidateResult};
+use natemu_abi::root_cache::{PtPage, REPAIR_MAX, RootCache, SlotControls, ValidateResult};
 
 #[inline(always)]
 fn table() -> &'static mut RootCache {
@@ -70,11 +70,11 @@ pub(super) fn record_walk(s: &State, steps: &[(u64, u64)], va: u64) {
 }
 
 #[inline(never)]
-pub(super) fn record_leaf_l1(s: &State, entry_gpa: u64, val: u64, va: u64) {
+pub(super) fn prepare_pt_page(s: &State, pt_gpa: u64, region_va: u64) -> Option<&'static mut PtPage> {
     if s.cpu.cr4 & CR4_PCIDE != 0 || tables::slots() <= 1 || s.cpu.paging().is_none() {
-        return;
+        return None;
     }
-    table().record_leaf_l1(tables::current_slot(), entry_gpa, val, va);
+    table().prepare_pt_page(tables::current_slot(), pt_gpa, region_va)
 }
 
 #[inline(never)]
@@ -86,7 +86,7 @@ pub(super) fn invalidate_va(s: &State, va: u64, large_unmapped: bool) {
 }
 
 #[inline(never)]
-pub(super) fn validate_slot(s: &State, slot: usize) -> bool {
+pub(super) fn validate_slot(s: &State, slot: usize, repaired: &mut [u64; REPAIR_MAX]) -> Option<usize> {
     // Ensure all guest table writes visible to this vCPU before MOV CR3 complete before top-down compares.
     unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
     let res = table().validate(
@@ -99,9 +99,12 @@ pub(super) fn validate_slot(s: &State, slot: usize) -> bool {
             unsafe { AtomicU64::from_ptr((GUEST_RAM_VA + gpa) as *mut u64) }.load(Relaxed)
         },
         || unsafe { asm!("dmb ishld", options(nostack, preserves_flags)) },
+        repaired,
     );
     let idx = match res {
         ValidateResult::Valid => area::root_cache_stat::KEPT,
+        ValidateResult::Repaired { has_l1_mismatch: true, .. } => area::root_cache_stat::L1,
+        ValidateResult::Repaired { has_l1_mismatch: false, .. } => area::root_cache_stat::MIXED,
         ValidateResult::MissControls => area::root_cache_stat::CONTROLS,
         ValidateResult::MissUnretainable => area::root_cache_stat::UNRETAINABLE,
         ValidateResult::MissMixed => area::root_cache_stat::MIXED,
@@ -111,5 +114,9 @@ pub(super) fn validate_slot(s: &State, slot: usize) -> bool {
         ValidateResult::MissLevel(_) => area::root_cache_stat::L1,
     };
     cache::control().root_cache_stats[idx] += 1;
-    res == ValidateResult::Valid
+    match res {
+        ValidateResult::Valid => Some(0),
+        ValidateResult::Repaired { count, .. } => Some(count),
+        _ => None,
+    }
 }
