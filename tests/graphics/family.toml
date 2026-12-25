@@ -1,0 +1,148 @@
+# The graphics family: programs in a Linux guest that draw on the Mac's GPU, through Mesa's Venus driver, natemu's virtio-gpu 3D device and
+# the renderer testkit builds from third_party/virglrenderer and third_party/mesa (the build `renderer`, tools/renderer). KosmicKrisp needs
+# macOS 26. The guests are built by guest/*, all with the same Mesa (guest/mesa).
+[family]
+name = "graphics"
+covers = ["tests/graphics/**", "tests/lib/graphics_guest.py", "tests/lib/testenv.py", "tools/renderer/**", "third_party/virglrenderer", "third_party/mesa",
+          "crates/host/src/display/mod.rs", "crates/host/src/display/venus.rs", "crates/host/src/display/virtio_gpu.rs", "crates/host/src/pci/live.rs"]
+
+# venus-test (guest/vulkan/venus-test.c): one small Vulkan program, headless, in steps: a buffer filled, a compute shader's results, a triangle's
+# pixels read back, timeline semaphores, buffer addresses, dynamic rendering, fences shared with the kernel.
+[[suite]]
+name = "vulkan"
+driver = "vulkan_guest:Vulkan"
+uses = ["natemu", "fexc", "debian-kernel", "renderer", "vulkan-guest"]
+timeout = 300
+matrix = { "host.macos26" = [true] }
+needs = { cores = 2, perf = true }
+
+[suite.launch]
+machine = { ram = "2G", vcpus = 2 }
+engine = { compile_cache = "off" }
+boot.kernel = { cmdline = "console=ttyS0 mitigations=off quiet venus_timeout=120" }
+display = { device = "virtio-gpu" }
+debug = { display = { memory_window_mib = 4096, venus_driver = "kosmickrisp" } }
+
+[suite.cases.venus-test]
+smoke = true
+
+# The same program with MoltenVK as the Mac's driver, which also runs on a Mac before macOS 26: only that it works, as KosmicKrisp is the better one.
+[[suite]]
+name = "vulkan-moltenvk"
+driver = "vulkan_guest:Vulkan"
+uses = ["natemu", "fexc", "debian-kernel", "renderer-moltenvk", "vulkan-guest"]
+timeout = 300
+needs = { cores = 2, perf = true }
+
+[suite.launch]
+machine = { ram = "2G", vcpus = 2 }
+engine = { compile_cache = "off" }
+boot.kernel = { cmdline = "console=ttyS0 mitigations=off quiet venus_timeout=120" }
+display = { device = "virtio-gpu" }
+debug = { display = { memory_window_mib = 4096, venus_driver = "moltenvk" } }
+
+[suite.cases.moltenvk]
+
+# dx-test (guest/dx): Direct3D 11 through DXVK in the same guest, its pixels and buffers read back.
+[[suite]]
+name = "dx"
+tier = "gate"
+driver = "vulkan_guest:Dx"
+uses = ["natemu", "fexc", "debian-kernel", "renderer", "vulkan-guest", "dx-guest"]
+timeout = 300
+matrix = { "host.macos26" = [true] }
+needs = { cores = 2, perf = true }
+
+[suite.launch]
+machine = { ram = "2G", vcpus = 2 }
+engine = { compile_cache = "off" }
+boot.kernel = { cmdline = "console=ttyS0 mitigations=off quiet venus_timeout=120" }
+display = { device = "virtio-gpu" }
+debug = { display = { memory_window_mib = 4096, venus_driver = "kosmickrisp" } }
+
+[suite.cases.dx-test]
+
+# A Wayland desktop whose compositor and programs draw with OpenGL, through Mesa's Zink on Venus; the picture of the screen is judged.
+# weston: a small guest in RAM, one window of four colours.
+[[suite]]
+name = "desktop"
+driver = "desktop_guest:Weston"
+uses = ["natemu", "fexc", "debian-kernel", "renderer"]
+timeout = 300
+matrix = { "host.macos26" = [true] }
+needs = { cores = 2, perf = true }
+
+[suite.launch]
+machine = { ram = "4G", vcpus = 2 }
+engine = { compile_cache = "off" }
+boot.kernel = { cmdline = "console=ttyS0 mitigations=off quiet" }
+display = { device = "virtio-gpu" }
+debug = { display = { memory_window_mib = 4096, venus_driver = "kosmickrisp" } }
+
+[suite.cases.weston]
+uses = ["weston-guest"]
+
+# kde: the desktop benchmark's disk, KDE Plasma and Chromium with a WebGL page.
+[[suite]]
+name = "desktop-kde"
+tier = "gate"
+driver = "desktop_guest:Kde"
+uses = ["natemu", "fexc", "debian-kernel", "renderer", "desktop-inputs", "guest-mesa"]
+timeout = 900
+matrix = { "host.macos26" = [true] }
+needs = { cores = 4, perf = true }
+
+[suite.launch]
+machine = { ram = "4G", vcpus = 4 }
+boot.kernel = { cmdline = "root=/dev/vda rw console=ttyS0 quiet mitigations=off systemd.show_status=false" }
+display = { device = "virtio-gpu", width = 1600, height = 1000 }
+debug = { display = { memory_window_mib = 4096, venus_driver = "kosmickrisp" } }
+
+[[suite.launch.disk]]
+id = "root"
+
+[suite.cases.kde]
+
+# Vulkan conformance cases (deqp-vk, guest/cts), each with the verdict its list has for the driver (cts/LIST.DRIVER.csv): quick is what a wrong
+# device breaks, sharing is memory, semaphores and fences passed as file descriptors.
+[[suite]]
+name = "cts"
+driver = "cts_guest:Cts"
+uses = ["natemu", "fexc", "debian-kernel", "renderer", "vulkan-guest", "cts-guest"]
+timeout = 1800
+matrix = { "host.macos26" = [true] }
+needs = { cores = 2, perf = true }
+
+[suite.launch]
+machine = { ram = "4G", vcpus = 2 }
+engine = { compile_cache = "off" }
+boot.kernel = { cmdline = "console=ttyS0 mitigations=off quiet venus_timeout=1400" }
+display = { device = "virtio-gpu" }
+debug = { display = { memory_window_mib = 4096, venus_driver = "kosmickrisp" } }
+
+[suite.cases.quick]
+params = { list = "quick", driver = "kosmickrisp" }
+
+[suite.cases.sharing]
+params = { list = "sharing", driver = "kosmickrisp" }
+
+# large: every 97th case of the conformance suite that a Mac passed, the geometry shaders, and cases that found faults before.
+[[suite]]
+name = "cts-large"
+tier = "gate"
+driver = "cts_guest:Cts"
+uses = ["natemu", "fexc", "debian-kernel", "renderer", "vulkan-guest", "cts-guest"]
+timeout = 1800
+matrix = { "host.macos26" = [true] }
+needs = { cores = 2, perf = true }
+
+[suite.launch]
+machine = { ram = "4G", vcpus = 2 }
+engine = { compile_cache = "off" }
+boot.kernel = { cmdline = "console=ttyS0 mitigations=off quiet venus_timeout=1400" }
+display = { device = "virtio-gpu" }
+debug = { display = { memory_window_mib = 4096, venus_driver = "kosmickrisp" } }
+
+[suite.cases.large]
+params = { list = "large", driver = "kosmickrisp" }
+why_long = "one verdict each for 6445 conformance cases, 400 a boot"

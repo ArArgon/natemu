@@ -1,0 +1,38 @@
+#!/bin/sh
+# /venus-test of graphics/cts's guest: runs the cases of /cts/list with deqp-vk, starting it again after a crash or a hang. Prints
+# "CTS case,status" for each (deqp's statuses, and Crash, Timeout, Missing), "CTS-WHY case: reason" for one that failed, and
+# "CTS-END n" when every case has its line. The kernel's word cts_stall=SECONDS (default 60): a case that writes nothing for so long is a Timeout.
+/cts/busybox mkdir -p /tmp/bin; /cts/busybox --install -s /tmp/bin; export PATH=/tmp/bin
+stall=$(sed -n 's/.*cts_stall=\([0-9]*\).*/\1/p' /proc/cmdline); stall=${stall:-60}
+todo=/tmp/todo qpa=/tmp/run.qpa log=/tmp/deqp.log all=/tmp/all; cp /cts/list $todo; : > $all; cd /cts/data
+
+# parse WHY: the log's results as "case,status"; a case begun and not ended is WHY (empty: left out)
+parse() {
+    awk -v why="$1" '
+    /^#beginTestCaseResult / { c = $2; s = ""; next }
+    /<Result StatusCode="/ { s = $0; sub(/.*StatusCode="/, "", s); sub(/".*/, "", s) }
+    /^#endTestCaseResult/ { if (c != "") print c "," (s == "" ? "NoResult" : s); c = ""; next }
+    /^#terminateTestCaseResult/ { if (c != "") print c "," $2; c = "" }
+    END { if (c != "" && why != "") print c "," why }' $qpa
+}
+while [ -s $todo ]; do
+    : > $qpa; why=Crash last=-1 quiet=0
+    /cts/deqp-vk --deqp-caselist-file=$todo --deqp-log-filename=$qpa --deqp-log-images=disable --deqp-log-shader-sources=disable \
+        --deqp-shadercache-filename=/tmp/shadercache > $log 2>&1 &
+    pid=$!
+    while kill -0 $pid 2>/dev/null; do
+        sleep 1; size=$(wc -c < $qpa)
+        if [ "$size" = $last ]; then quiet=$((quiet + 1)); else quiet=0 last=$size; fi
+        [ $quiet -lt "$stall" ] || { why=Timeout; kill -9 $pid; break; }
+    done
+    wait $pid; code=$?; parse $why > /tmp/new; sed 's/^/CTS /' /tmp/new; cat /tmp/new >> $all
+    awk '/^#beginTestCaseResult / { c = $2 } /<Result StatusCode="/ && !/"(Pass|NotSupported)"/ {
+        t = $0; sub(/.*StatusCode="[A-Za-z]*">/, "", t); sub(/<\/Result>.*/, "", t); print "CTS-WHY " c ": " t }' $qpa
+    if [ ! -s /tmp/new ]; then       # nothing began: deqp-vk does not start, or does not know the names
+        [ $code = 0 ] || { tail -n 5 $log | sed 's/^/CTS-LOG /'; echo "VENUS-FAIL deqp-vk exit $code before any case"; exit 1; }
+        sed 's/^/CTS /; s/$/,Missing/' $todo; cat $todo >> $all; break
+    fi
+    [ $code = 0 ] || echo "CTS-LOG deqp-vk exit $code ($why)"
+    awk -F, 'NR == FNR { d[$1] = 1; next } !($1 in d)' $all $todo > /tmp/todo2; mv /tmp/todo2 $todo
+done
+echo "CTS-END $(wc -l < $all)"

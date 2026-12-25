@@ -45,7 +45,8 @@ def _detect() -> Host:
                       'machdep.cpu.brand_string').splitlines()[:3]
     uuid = re.search(r'"IOPlatformUUID" = "([0-9A-F-]{36})"', _out('ioreg', '-rd1', '-c', 'IOPlatformExpertDevice'))[1]
     return Host(machine_id=uuid, chip=chip.strip(), p_cores=int(p), e_cores=int(e),
-                os_build=_out('sw_vers', '-buildVersion').strip(), features=parse_sysctl(_out('sysctl', 'hw.optional.arm')))
+                os_build=_out('sw_vers', '-buildVersion').strip(),
+                features=parse_sysctl(_out('sysctl', 'hw.optional.arm')) | {'macos26': int(_out('sw_vers', '-productVersion').split('.')[0]) >= 26})
 
 
 def efficiency_cores_lack_tso(chip: str) -> bool:

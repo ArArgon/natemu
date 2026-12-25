@@ -1,0 +1,46 @@
+# Every check of this family's drivers. Written by `natemu-test lock`; do not edit (docs/dev/testing.md, "A test driver").
+
+[cts-large/large] macos26=True
+  large-1
+  large-2
+  large-3
+  large-4
+  large-5
+  large-6
+  large-7
+  large-8
+  large-9
+  large-10
+  large-11
+  large-12
+  large-13
+  large-14
+  large-15
+  large-16
+  large-17
+
+[cts/quick] macos26=True
+  quick-1
+  quick-2
+
+[cts/sharing] macos26=True
+  sharing-1
+
+[desktop-kde/kde] macos26=True
+  kde-renderer
+  kde-webgl
+  kde-picture
+
+[desktop/weston] macos26=True
+  weston-renderer
+  weston-client
+  weston-picture
+
+[dx/dx-test] macos26=True
+  dx-test
+
+[vulkan-moltenvk/moltenvk]
+  venus-test
+
+[vulkan/venus-test] macos26=True
+  venus-test

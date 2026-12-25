@@ -2,7 +2,7 @@
 
     smoke     unit suites, plus every family's smoke cases
     affected  smoke, plus every family whose `covers` rules match a changed file (the default of `natemu-test run`)
-    gate      everything except campaign, bench and debug suites
+    gate      everything except campaign, bench and debug suites; a suite with `tier = "gate"` runs in no smaller tier but by its smoke cases
     campaign, bench, debug   only suites declaring that tier (`tier = "campaign"`); debug: profiling workloads, whose
               output is where the time goes, not a score (docs/dev/testing.md, "The debug tier")
 
@@ -77,7 +77,7 @@ def keep(item: CaseItem, tier: str, chosen: set) -> bool:
     if t in OPT_IN: return False
     if item.suite.kind == 'units' or tier == 'gate': return True
     if item.get_closest_marker('smoke'): return True
-    return tier == 'affected' and (item.whole_smoke_case or item.fam.name in chosen)
+    return tier == 'affected' and (item.whole_smoke_case or item.fam.name in chosen and t != 'gate')
 
 
 @functools.cache

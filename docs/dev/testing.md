@@ -446,6 +446,7 @@ A name is one of:
 | `perf-runtime`, `profile-runtime`, `pcid-runtime` | `{runtime_perf}`, `{runtime_profile}`, `{runtime_pcid}` | measuring residents |
 | `page-study-runtime`, `link-check-runtime` | `{runtime_page_study}`, `{runtime_link_check}` | residents that check the page record and the links |
 | `fexc-base` | `{fexc_base}` | fexc as the checkout's merge base with `main` has it |
+| `renderer`, `renderer-moltenvk` | none: `ctx.need` gives the folder | the 3D renderer ([3D](#3d)) with KosmicKrisp, or with MoltenVK's release |
 
 - A build or input that **fails** to build fails only the cases that need it; the others run.
 - `run_pcid_mutations.py` and `run_fault_around_mutations.py` break natemu on purpose. `artifacts.patched_runtime`
@@ -616,6 +617,24 @@ The x86 machine runs one build at once per four of its CPUs (`BUILD_SLOTS` in `t
 that uses it, so the first images come back early instead of all of them late. While a campaign image builds there, its
 run holds only a *light* claim on this Mac: it takes no cores and never holds up an exclusive window or other runs'
 work.
+
+## 3D
+
+`tests/graphics` runs programs in a Linux guest that draw on the Mac's GPU. The framework builds all of it when a case needs it, and a clone
+that only builds natemu fetches none of it:
+
+- **The renderer** (`tools/renderer/build.sh`): virglrenderer and the KosmicKrisp driver from the commits `third_party/virglrenderer` and
+  `third_party/mesa` name. These submodules stay empty (`update = none`); the build fetches the one commit. To move to another commit, change
+  the submodule entry: `git update-index --cacheinfo 160000,COMMIT,third_party/mesa`, and commit it.
+- **What needs LLVM** in the driver's build comes from the amd64 builder (`tools/renderer/opencl`).
+- **The guests** (`tests/graphics/guest`): one Mesa for all; KDE uses the desktop benchmark's disk. The conformance program's sources, 2.3 GB, stay
+  in the builder's container.
+
+KosmicKrisp needs macOS 26. An older Mac runs `vulkan-moltenvk` alone; the other cases are not-runnable there.
+
+A conformance list (`cts/LIST.DRIVER.csv`) has the verdict of every case. A case may do better than its list, never worse, and nothing is run again. To
+refresh a list, run it with `--keep-outputs` and put the verdict files of its boots, in order, in its place. The desktops are judged from the picture
+of the screen, since a desktop says it is ready while it still shows its splash screen.
 
 ## The cache
 

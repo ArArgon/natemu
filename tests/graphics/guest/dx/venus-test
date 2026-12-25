@@ -1,0 +1,4 @@
+#!/bin/sh
+# /venus-test of graphics/dx's guest: Direct3D 11 through DXVK on Venus. dx-test prints DX- lines, the last DX-DONE n failed.
+export LD_LIBRARY_PATH=/opt/dxvk DXVK_WSI_DRIVER=SDL2 DXVK_LOG_PATH=none
+/opt/dxvk/dx-test; echo "DX-EXIT $?"

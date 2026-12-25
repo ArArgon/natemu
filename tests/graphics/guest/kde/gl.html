@@ -1,0 +1,32 @@
+<!doctype html><meta charset=utf-8><title>WebGL</title><body style="margin:20px;background:#fff"><canvas id=c width=320 height=320></canvas><script>
+// With WebGL and WebGL 2: a triangle whose every pixel is read back and compared with values computed here ("WEB ... PASS"). Then the canvas on the
+// page shows the four squares of tests/graphics/desktop_guest.py, for the picture of the screen.
+const say = s => console.log('WEB ' + s), S = 320;
+function context(canvas, version) {
+  const g = canvas.getContext(version, {antialias: false, preserveDrawingBuffer: true}); if (!g) return null;
+  const p = g.createProgram(), add = (t, s) => { const x = g.createShader(t); g.shaderSource(x, s); g.compileShader(x); g.attachShader(p, x); };
+  add(g.VERTEX_SHADER, 'attribute vec2 a; attribute vec3 b; varying vec3 q; void main() { q = b; gl_Position = vec4(a, 0, 1); }');
+  add(g.FRAGMENT_SHADER, 'precision highp float; varying vec3 q; void main() { gl_FragColor = vec4(q, 1); }');
+  g.bindAttribLocation(p, 0, 'a'); g.bindAttribLocation(p, 1, 'b'); g.linkProgram(p); g.useProgram(p); g.bindBuffer(g.ARRAY_BUFFER, g.createBuffer());
+  g.enableVertexAttribArray(0); g.enableVertexAttribArray(1); g.vertexAttribPointer(0, 2, g.FLOAT, false, 20, 0); g.vertexAttribPointer(1, 3, g.FLOAT, false, 20, 8);
+  return g;
+}
+const draw = (g, kind, v) => { g.bufferData(g.ARRAY_BUFFER, new Float32Array(v), g.STATIC_DRAW); g.drawArrays(kind, 0, v.length / 5); };
+for (const v of ['webgl', 'webgl2']) {
+  const g = context(Object.assign(document.createElement('canvas'), {width: S, height: S}), v);
+  if (!g) { say(v + ' FAIL no context'); continue; }
+  const d = g.getExtension('WEBGL_debug_renderer_info'); say(v + ' renderer ' + g.getParameter(d ? d.UNMASKED_RENDERER_WEBGL : g.RENDERER));
+  g.clearColor(0, 0, 0, 1); g.clear(g.COLOR_BUFFER_BIT); draw(g, g.TRIANGLES, [-.75, -.75, 1, 0, 0, .75, -.75, 0, 1, 0, 0, .75, 0, 0, 1]);
+  const b = new Uint8Array(S * S * 4); g.readPixels(0, 0, S, S, g.RGBA, g.UNSIGNED_BYTE, b); let bad = 0, inside = 0;
+  for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+    const X = (x + .5) / S * 4 / 3 - 1 / 6, Y = (y + .5) / S * 4 / 3 - 1 / 6, w = [1 - X - Y / 2, X - Y / 2, Y]; if (w.some(t => Math.abs(t) < .001)) continue;
+    const i = w.every(t => t > 0), q = 4 * (y * S + x); inside += i; if (w.some((t, n) => Math.abs(b[q + n] - (i ? 255 * t : 0)) > 1.1)) bad++;
+  }
+  say(v + (bad || g.getError() ? ' FAIL ' : ' PASS ') + inside + ' pixels inside, ' + bad + ' wrong');
+}
+const g = context(c, 'webgl2');
+[[230, 40, 20], [20, 200, 60], [40, 80, 220], [240, 220, 30]].forEach((k, i) => {
+  const x = i % 2 - 1, y = i < 2 ? 0 : -1; draw(g, g.TRIANGLE_STRIP, [[x, y], [x + 1, y], [x, y + 1], [x + 1, y + 1]].flatMap(p => [...p, ...k.map(t => t / 255)]));
+});
+say('end');
+</script>

@@ -39,7 +39,7 @@ def test_opt_in_tiers_run_only_their_own_suites():
     run selects nothing else."""
     from types import SimpleNamespace
     def item(tier, kind='runner', smoke=False):
-        return SimpleNamespace(suite=SimpleNamespace(extra={'tier': tier} if tier else {}, kind=kind), fam=SimpleNamespace(name='bench'),
+        return SimpleNamespace(whole_smoke_case=smoke, suite=SimpleNamespace(extra={'tier': tier} if tier else {}, kind=kind), fam=SimpleNamespace(name='bench'),
                                get_closest_marker=lambda m: smoke)
     for t in ('campaign', 'bench', 'debug'):
         for tier in ('smoke', 'affected', 'gate'):
@@ -47,6 +47,8 @@ def test_opt_in_tiers_run_only_their_own_suites():
         assert select.keep(item(t), t, set())
         assert not select.keep(item(None), t, set()) and not select.keep(item(None, kind='units'), t, set())
     assert not select.keep(item('bench'), 'debug', set()) and not select.keep(item('debug'), 'bench', set())
+    big = item('gate')          # a suite for the gate alone: not in the affected tier even when its family is
+    assert select.keep(big, 'gate', set()) and not select.keep(big, 'affected', {'bench'}) and select.keep(item(None), 'affected', {'bench'})
 
 
 def test_empty_selection_exit_5_and_gate_fails(pytester, family_dir, monkeypatch, tmp_path):

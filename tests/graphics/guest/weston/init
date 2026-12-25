@@ -1,0 +1,15 @@
+#!/bin/sh
+# /init of graphics/desktop's weston guest: the weston compositor on virtio-gpu, drawing through Mesa's Zink on Venus, and the window of quads.c.
+# Lines: WESTON-RENDERER (what weston draws with), WESTON-CLIENT, WESTON-READY (the screen is complete; it stays so) or WESTON-FAIL why.
+export PATH=/bin:/usr/bin HOME=/tmp XDG_RUNTIME_DIR=/tmp/run XDG_CACHE_HOME=/tmp WAYLAND_DISPLAY=wayland-1 VK_DRIVER_FILES=/opt/mesa/icd.json VN_DEBUG=result
+export MESA_LOADER_DRIVER_OVERRIDE=zink GALLIUM_DRIVER=zink GBM_BACKENDS_PATH=/opt/mesa/lib/gbm __EGL_VENDOR_LIBRARY_FILENAMES=/opt/mesa/share/glvnd/egl_vendor.d/50_mesa.json
+mount -t proc proc /proc; mount -t sysfs sysfs /sys; mount -t devtmpfs devtmpfs /dev; mkdir -p /dev/shm /run; mount -t tmpfs shm /dev/shm; mkdir -m 700 /tmp/run
+exec </dev/console >/dev/console 2>&1
+fail() { echo "WESTON-FAIL $*"; tail -n 40 /tmp/weston.log /tmp/out | sed 's/^/WESTON-LOG /'; dmesg | tail -n 20 | sed 's/^/WESTON-LOG /'; while :; do sleep 60; done; }
+modprobe virtio_gpu || fail modprobe
+i=0; while [ ! -e /dev/dri/renderD128 ]; do sleep 0.1; i=$((i + 1)); [ $i -lt 50 ] || fail 'no /dev/dri/renderD128'; done
+seatd > /tmp/seatd.log 2>&1 & sleep 0.5
+LIBSEAT_BACKEND=seatd weston --backend=drm --renderer=gl --continue-without-input --socket=$WAYLAND_DISPLAY --config=/etc/weston.ini --log=/tmp/weston.log --idle-time=0 > /tmp/out 2>&1 &
+i=0; while [ ! -S /tmp/run/$WAYLAND_DISPLAY ]; do sleep 0.2; i=$((i + 1)); [ $i -lt 300 ] || fail 'weston did not start'; done
+echo "WESTON-RENDERER $(sed -n 's/.*GL renderer: *//p' /tmp/weston.log)"
+quads || fail "quads exited ($?)"

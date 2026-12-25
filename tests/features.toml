@@ -4,3 +4,7 @@
 [feature.afp]
 detect = "afp"
 hide = { "debug.translation.hide_features" = ["afp"] }
+
+# macOS 26 or later (testkit/host.py), which the KosmicKrisp driver needs.
+[feature.macos26]
+detect = "macos26"

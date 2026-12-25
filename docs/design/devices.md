@@ -187,8 +187,10 @@ the next MiB); a queued flush that a later one covers is skipped. Linux
 neither fences such a flush nor waits for the drawing, so a guest program must wait for the GPU before it flips (Mesa's swapchains do),
 and one that redraws a buffer sooner than a copy takes shows torn frames. Before Linux 6.19 the driver reports each flip done at once, and
 no command of such a flip waits for the device, so natemu cannot pace the guest; later ones pace it with a timer of their own. A cursor
-image may be a blob too (its first 64 x 64 pixels, B8G8R8A8). Open: a guest program can make the renderer use any amount of the Mac's memory; a context whose process never answers holds up the
-others for those 60 s; no framework test runs 3D yet, since the framework does not build the renderer or the guest.
+image may be a blob too (its first 64 x 64 pixels, B8G8R8A8). Open: a guest program can make the renderer use any amount of the Mac's
+memory; a context whose process never answers holds up the others for those 60 s. The framework builds the renderer, its drivers and the
+guests (`tests/graphics`, [3D](../dev/testing.md#3d)). A guest needs Mesa 26.3.3 or later: Debian 13's 25.0.7 leaves KDE's screen off, and
+26.1.6 crashes programs at their exit.
 
 Without 3D the model is 2D only, one scanout: control queue 256, cursor queue 16; VERSION_1 and EDID; `GET_DISPLAY_INFO`, `GET_EDID`,
 `RESOURCE_CREATE_2D` (B8G8R8X8, B8G8R8A8, X8R8G8B8, A8R8G8B8), `UNREF`, `ATTACH_BACKING`, `DETACH_BACKING`,
