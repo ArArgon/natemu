@@ -3,3 +3,16 @@
 	url = https://github.com/ArArgon/natemu-fex.git
 	branch = natemu
 	shallow = true
+# The 3D renderer's sources: tools/renderer/build.sh fetches the pinned commits itself, only when something needs the renderer.
+[submodule "third_party/virglrenderer"]
+	path = third_party/virglrenderer
+	url = https://github.com/ArArgon/natemu-virglrenderer.git
+	branch = natemu
+	shallow = true
+	update = none
+[submodule "third_party/mesa"]
+	path = third_party/mesa
+	url = https://github.com/ArArgon/natemu-mesa.git
+	branch = natemu
+	shallow = true
+	update = none

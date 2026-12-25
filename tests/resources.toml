@@ -15,6 +15,12 @@ urls = ["https://deb.debian.org/debian/pool/main/q/qemu/qemu-user-static_7.2+dfs
 sha256 = "e420c417c12b42ca774795b62888d5388da0e08c1ef263dea1490e5ce4e32a0b"
 extract = "usr/bin/qemu-x86_64-static"
 
+[resource.moltenvk]
+# MoltenVK 1.4.2 (July 24, 2026), its macOS release: the Vulkan driver of graphics/vulkan-moltenvk; sha256 from the release.
+urls = ["https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-macos.tar"]
+sha256 = "f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e"
+extract = "MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib"
+
 [resource.debian-kernel]
 # Debian 13's signed linux-image 6.12.107+deb13-amd64 (the kernel natemu boots; tools/play/build.sh pins the same .deb);
 # its bzImage.
@@ -231,7 +237,7 @@ sha256 = "95bf6b6daaa69114fec0f512220e2465600151bd75af799a6548dcf427247c5f"
 [tool.xcode]
 install = "xcode-select --install"
 programs = ["clang", "cc", "xcrun", "codesign", "objdump", "git"]
-used_by = ["natemu", "fexc", "qemu-system", "qemu-plugins", "census-plugin", "nextest-build", "hvf-asid"]
+used_by = ["renderer", "renderer-moltenvk", "natemu", "fexc", "qemu-system", "qemu-plugins", "census-plugin", "nextest-build", "hvf-asid"]
 
 [tool.rust]
 install = "rustup, from https://rustup.rs (it fetches the pinned toolchain by itself)"
@@ -241,12 +247,12 @@ used_by = ["natemu", "nextest-build"]
 [tool.cmake]
 brew = "cmake"
 programs = ["cmake"]
-used_by = ["fexc"]
+used_by = ["renderer", "renderer-moltenvk", "fexc"]
 
 [tool.ninja]
 brew = "ninja"
 programs = ["ninja"]
-used_by = ["fexc", "qemu-system", "qemu-plugins", "qemu-arm64"]
+used_by = ["renderer", "renderer-moltenvk", "fexc", "qemu-system", "qemu-plugins", "qemu-arm64"]
 
 # The QEMU builds link Homebrew's libraries, so they need them to run, not only to build.
 [tool.glib]
@@ -267,7 +273,7 @@ used_by = ["qemu-system", "qemu-plugins", "qemu-arm64"]
 [tool.pkgconf]
 brew = "pkgconf"
 files = ["/opt/homebrew/opt/pkgconf"]
-used_by = ["qemu-system", "qemu-plugins", "qemu-arm64", "census-plugin"]
+used_by = ["renderer", "renderer-moltenvk", "qemu-system", "qemu-plugins", "qemu-arm64", "census-plugin"]
 
 [tool.dtc]
 brew = "dtc"
@@ -297,5 +303,5 @@ used_by = ["input-root", "io5-inputs", "geekbench-inputs", "debian-cloud"]
 [tool.container]
 brew = "container"
 programs = ["container"]
-used_by = ["input-root", "campaign-image", "bench-image", "display-inputs", "glmark2-inputs", "web-tooling-inputs",
+used_by = ["renderer", "guest-mesa", "vulkan-guest", "weston-guest", "cts-guest", "dx-guest", "input-root", "campaign-image", "bench-image", "display-inputs", "glmark2-inputs", "web-tooling-inputs",
            "speedometer-inputs", "desktop-inputs", "ovmf", "ovmf-24mhz", "kvm-unit-tests", "platform-inputs", "audio-inputs"]

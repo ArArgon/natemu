@@ -14,6 +14,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 from testkit import artifacts, cache, paths, resources
@@ -546,6 +547,63 @@ def desktop_inputs() -> pathlib.Path:
     return resources.derived('bench-desktop', _desktop_recipe, [_tools() / 'bench' / 'desktop', artifacts.build_env()])
 
 
+def _mesa_opencl_recipe(out: pathlib.Path, inputs: list) -> None:
+    recipe, url, pin = pathlib.Path(inputs[0]), *inputs[1:3]
+    tar, tmp = out / 'mesa.tar.gz', paths.cache_root() / 'build-tmp'; tmp.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=tmp) as d:
+        for a in (['init', '-q'], ['fetch', '-q', '--depth', '1', url, pin], ['archive', '--format=tar.gz', '-o', tar, pin]):
+            artifacts._run(['git', '-C', d, *a])
+    _in_container('mesa-opencl', recipe, out, memory='8g')
+    tar.unlink(missing_ok=True)                         # the builder removed its copy
+    for n in ('libkk.cpp', 'libkk.h', 'libkk_shaders.c', 'libkk_shaders.h', 'libkk.spv', 'libpoly.cpp', 'libpoly.h', 'libpoly.spv', 'vtn_asm.y.c', 'vtn_asm.y.h'):
+        if not (out / n).is_file(): raise BuildFailure('mesa-opencl', f'no {n} produced')
+
+
+def mesa_opencl() -> pathlib.Path:
+    """The KosmicKrisp driver's shader library, compiled from OpenCL C by Mesa's own tools and LLVM in the amd64 Debian builder
+    (tools/renderer/opencl), as the C, C++ and SPIR-V files its build on the Mac takes (tools/renderer/build.sh)."""
+    return resources.derived('mesa-opencl', _mesa_opencl_recipe,
+                             [_tools() / 'renderer' / 'opencl', *artifacts.pinned_source('mesa'), artifacts.build_env()])
+
+
+def _graphics_guest() -> pathlib.Path: return paths.repo_root() / 'tests' / 'graphics' / 'guest'
+
+
+def _guest_mesa_recipe(out: pathlib.Path, inputs: list) -> None:
+    _in_container('guest-mesa', pathlib.Path(inputs[0]), out, memory='8g')
+    if not (out / 'mesa.tar.zst').is_file(): raise BuildFailure('guest-mesa', 'no mesa.tar.zst produced')
+
+
+def guest_mesa() -> pathlib.Path:
+    """The Mesa of every graphics guest (tests/graphics/guest/mesa): mesa.tar.zst, unpacking to /opt/mesa."""
+    return resources.derived('guest-mesa', _guest_mesa_recipe, [_graphics_guest() / 'mesa', artifacts.build_env()])
+
+
+def _mesa_guest_recipe(out: pathlib.Path, inputs: list) -> None:
+    recipe, mesa = pathlib.Path(inputs[0]), out / 'mesa.tar.zst'
+    name = f'{recipe.name}-guest'
+    shutil.copy(pathlib.Path(inputs[1]) / mesa.name, mesa); mesa.chmod(0o644)
+    _in_container(name, recipe, out, memory='4g')
+    mesa.unlink(missing_ok=True)
+    if not (out / 'guest.cpio.zst').is_file(): raise BuildFailure(name, 'no guest.cpio.zst produced')
+
+
+def mesa_guest(name: str) -> pathlib.Path:
+    """A graphics guest's initramfs with guest_mesa's Mesa: guest.cpio.zst of tests/graphics/guest/NAME."""
+    return resources.derived(f'{name}-guest', _mesa_guest_recipe, [_graphics_guest() / name, str(guest_mesa()), artifacts.build_env()])
+
+
+def _overlay_recipe(out: pathlib.Path, inputs: list) -> None:
+    recipe = pathlib.Path(inputs[0])
+    _in_container(f'{recipe.name}-guest', recipe, out, memory='8g', timeout=7200)
+    if not (out / f'{recipe.name}.cpio.zst').is_file(): raise BuildFailure(f'{recipe.name}-guest', f'no {recipe.name}.cpio.zst produced')
+
+
+def graphics_overlay(name: str) -> pathlib.Path:
+    """A program for the guest of graphics/vulkan (tests/graphics/guest/NAME): NAME.cpio.zst, which the kernel unpacks over that initramfs."""
+    return resources.derived(f'{name}-guest', _overlay_recipe, [_graphics_guest() / name, artifacts.build_env()])
+
+
 def recipe_sha256(recipe: pathlib.Path) -> str:
     """sha256 of the recipe folder's `sha256sum` listing (every file, sorted relative paths)."""
     files = sorted(p for p in recipe.rglob('*') if p.is_file() and '__pycache__' not in p.parts)
@@ -745,7 +803,8 @@ RESOLVERS = {'corpus-slice1': lambda: corpus('gen_slice1.py').parent, 'corpus-i7
              'kernel-symbols': lambda: kernel_symbols(), 'glmark2-inputs': lambda: glmark2_inputs(),
              'web-tooling-inputs': lambda: web_tooling_inputs(), 'speedometer-inputs': lambda: speedometer_inputs(),
              'desktop-inputs': lambda: desktop_inputs(), 'platform-inputs': lambda: platform_inputs(),
-             'console-inputs': lambda: console_inputs(), 'audio-inputs': lambda: audio_inputs(),
+             'console-inputs': lambda: console_inputs(), 'audio-inputs': lambda: audio_inputs(), 'mesa-opencl': lambda: mesa_opencl(),
+             'guest-mesa': lambda: guest_mesa(), 'vulkan-guest': lambda: mesa_guest('vulkan'), 'weston-guest': lambda: mesa_guest('weston'), 'cts-guest': lambda: graphics_overlay('cts'), 'dx-guest': lambda: graphics_overlay('dx'),
              **{n: (lambda n=n: _boot_built(n)) for n in (
                  'kvm-unit-tests', 'ovmf', 'ovmf-24mhz', 'debian-cloud', 'debian-netinst', 'fedora-server', 'qemu-arm64', 'debian-cloud-arm64')}}
 

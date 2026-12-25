@@ -375,6 +375,44 @@ def fexc_base() -> pathlib.Path:
     return f
 
 
+def pinned_source(name: str) -> tuple[str, str]:
+    """(URL, commit) of third_party/NAME: its URL in .gitmodules and the commit its entry names in HEAD. For the renderer's
+    two forks nothing is checked out there (`update = none`): what builds them fetches that one commit."""
+    return _git('config', '-f', '.gitmodules', f'submodule.third_party/{name}.url').strip(), _git('rev-parse', f'HEAD:third_party/{name}').strip()
+
+
+def _renderer(kind: str, opencl: pathlib.Path | None = None, moltenvk: pathlib.Path | None = None) -> pathlib.Path:
+    if p := _pinned(kind): return pathlib.Path(p)
+    k = source_key(['tools/renderer/build.sh', 'tools/renderer/requirements.lock'], kind, pinned_source('virglrenderer')[1], (opencl or moltenvk.parent).name)
+
+    def build(out: pathlib.Path):
+        scratch = paths.cache_root() / 'build-tmp' / f'{kind}-{k[:16]}-{os.getpid()}'
+        shutil.rmtree(scratch, ignore_errors=True)
+        try: _run(['sh', paths.repo_root() / 'tools/renderer/build.sh', scratch, out, *([opencl] if opencl else [])])
+        finally: shutil.rmtree(scratch, ignore_errors=True)
+        if moltenvk:
+            (d := out / 'drivers' / 'moltenvk').mkdir(parents=True)
+            shutil.copy(moltenvk, d / 'libvulkan.dylib')
+            (d / 'icd.json').write_text('{"file_format_version": "1.0.1", "ICD": {"library_path": "./libvulkan.dylib", "api_version": "1.4.0", "is_portability_driver": true}}\n')
+
+    e = cache.get_or_build(kind, k, build)
+    pin_for_run(kind, str(e))
+    return e
+
+
+def renderer() -> pathlib.Path:
+    """The 3D renderer's folder (`debug.display.venus`) with the KosmicKrisp driver, built by tools/renderer/build.sh from the
+    pinned forks and Mesa's shader library from the amd64 builder (testkit.inputs.mesa_opencl, whose key has Mesa's commit)."""
+    from testkit import inputs
+    return _renderer('renderer', opencl=inputs.mesa_opencl())
+
+
+def renderer_moltenvk() -> pathlib.Path:
+    """The same renderer with MoltenVK's release as its driver: what a Mac before macOS 26 can build and run."""
+    from testkit import resources
+    return _renderer('renderer-moltenvk', moltenvk=resources.fetch('moltenvk'))
+
+
 def nextest() -> pathlib.Path:
     return resources.fetch('cargo-nextest')
 
@@ -703,7 +741,7 @@ RESOLVERS = {'natemu': lambda: [natemu().entry], 'fexc': lambda: [fexc()], 'next
              'qemu-system': lambda: [qemu_system()], 'fex-asm': lambda: [fex_asm()],
              'qemu-plugins': lambda: [qemu_plugins()], 'census-plugin': lambda: [census_plugin()],
              'fexc-base': lambda: [fexc_base()], 'hooks': lambda: [hooks().entry], 'hvf-asid': lambda: [hvf_asid()],
-             'slice3-hot': lambda: [slice3_hot()],
+             'slice3-hot': lambda: [slice3_hot()], 'renderer': lambda: [renderer()], 'renderer-moltenvk': lambda: [renderer_moltenvk()],
              **{n: (lambda n=n: [feature_runtime(n)]) for n in RUNTIME_FEATURES}}
 
 
