@@ -4,12 +4,25 @@ import unittest
 
 import vulkan_guest as v
 
-GOOD = '\r\n'.join(['VENUS-BEGIN kernel=x cpus=2', 'VENUS-DEVICE 0 name="Virtio-GPU Venus (Apple M2 Max)" type=1 driver="venus" info="Mesa 26.3.3"',
+ONE = '\r\n'.join(['VENUS-BEGIN kernel=x cpus=2', 'VENUS-DEVICE 0 name="Virtio-GPU Venus (Apple M2 Max)" type=1 driver="venus" info="Mesa 26.3.3"',
                     *(f'VENUS-OK {s} t=1.0s' for s in v.STEPS), 'VENUS-PASS', '[    5.0] reboot: Power down'])
+
+
+GOOD = f'{ONE}\r\nVENUS-AGAIN\r\n{ONE}'
 
 
 class Judge(unittest.TestCase):
     def test_whole_run(self): self.assertEqual(v.judge(GOOD, 'Power(1)'), [])
+
+    def test_both_runs_count(self):
+        bad = ONE.replace('VENUS-PASS', 'VENUS-FAIL x')
+        for serial in (ONE, f'{bad}\r\nVENUS-AGAIN\r\n{ONE}', f'{ONE}\r\nVENUS-AGAIN\r\n{bad}', f'{ONE}\r\nVENUS-AGAIN'):
+            with self.subTest(serial[-40:]): self.assertTrue(v.judge(serial, 'Power(1)'))
+
+    def test_what_natemu_says(self):
+        said = ['natemu: venus: SUBMIT_3D of context 2 refused (0x1200): its fence never came (ring 1)', 'natemu: venus: the renderer has not answered for 60s',
+                'natemu: venus: the renderer starts anew: every 3D context there was is lost']
+        self.assertEqual(v.complaints('\n'.join(['stop: Power(1)', *said, 'natemu: venus: SUBMIT_3D of context 2 refused (0x1204): no such Venus context'])), said)
 
     def test_faults(self):
         for name, serial, stop in [('a step missing', GOOD.replace('VENUS-OK triangle-image t=1.0s\r\n', ''), 'Power(1)'),

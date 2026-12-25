@@ -8,7 +8,7 @@ import dataclasses
 import re
 import stat
 
-from graphics_guest import boot
+from graphics_guest import boot, complaints
 from testkit import guest_userland
 from testkit.driver import Check, Driver, Group
 
@@ -54,6 +54,6 @@ class Cts(Driver):
         vm = boot(ctx, case, 'cts', [*guest_userland.dirs('cts'), ('cts/list', stat.S_IFREG | 0o644, ('\n'.join(want) + '\n').encode())], 1500)
         serial = vm.serial(); got = results(serial)
         (ctx.out / f'{case.params.list}.{case.params.driver}.csv').write_text(''.join(f'{c},{got.get(c, "Missing")}\n' for c in want))
-        errors = judge(want, got, dict(re.findall(r'^CTS-WHY (dEQP-VK\.[^ :]+): (.*?)\r?$', serial, re.M)))
+        errors = judge(want, got, dict(re.findall(r'^CTS-WHY (dEQP-VK\.[^ :]+): (.*?)\r?$', serial, re.M))) + complaints(vm.stderr())
         if not re.search(rf'^CTS-END {len(want)}\r?$', serial, re.M) or vm.stop_reason != 'Power(1)': errors.append(f'the guest did not finish: natemu stopped with {vm.stop_reason}')
         ctx.check(Check(group.name, 'fail' if errors else 'match', errors))

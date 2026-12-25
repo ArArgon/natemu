@@ -7,6 +7,7 @@ import shutil
 import stat
 import time
 
+from graphics_guest import complaints
 from testkit import cache, guest_userland
 from testkit.control_client import Control, Image, snapshot
 from testkit.control_vm import socket_folder
@@ -95,6 +96,7 @@ class Weston(Driver):
                 ctx.check(Check(name, 'match' if ok else 'fail', [] if ok else [got[1] if got else 'no line']))
             if not end or 'READY' not in end[0]: errors = [end[0].strip() if end else 'WESTON-READY did not come']
             else: errors = judge_weston(snapshot(control(), ctx.out / 'weston.png'))
+        errors += complaints(vm.stderr())
         ctx.check(Check('weston-picture', 'fail' if errors else 'match', errors))
 
 
@@ -125,4 +127,5 @@ class Kde(Driver):
                 errors += seen
         finally:
             for n in ('disk.raw', 'initrd'): (ctx.out / n).unlink(missing_ok=True)
+        errors += complaints(vm.stderr())
         ctx.check(Check('kde-picture', 'fail' if errors else 'match', errors))

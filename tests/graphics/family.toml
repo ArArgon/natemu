@@ -7,7 +7,8 @@ covers = ["tests/graphics/**", "tests/lib/graphics_guest.py", "tests/lib/testenv
           "crates/host/src/display/mod.rs", "crates/host/src/display/venus.rs", "crates/host/src/display/virtio_gpu.rs", "crates/host/src/pci/live.rs"]
 
 # venus-test (guest/vulkan/venus-test.c): one small Vulkan program, headless, in steps: a buffer filled, a compute shader's results, a triangle's
-# pixels read back, timeline semaphores, buffer addresses, dynamic rendering, fences shared with the kernel.
+# pixels read back, timeline semaphores, buffer addresses, dynamic rendering, fences shared with the kernel. Then again after the guest's driver
+# let the device go and took it back, as at a reboot.
 [[suite]]
 name = "vulkan"
 driver = "vulkan_guest:Vulkan"
@@ -19,7 +20,7 @@ needs = { cores = 2, perf = true }
 [suite.launch]
 machine = { ram = "2G", vcpus = 2 }
 engine = { compile_cache = "off" }
-boot.kernel = { cmdline = "console=ttyS0 mitigations=off quiet venus_timeout=120" }
+boot.kernel = { cmdline = "console=ttyS0 mitigations=off quiet venus_timeout=120 venus_again" }
 display = { device = "virtio-gpu" }
 debug = { display = { memory_window_mib = 4096, venus_driver = "kosmickrisp" } }
 
@@ -37,7 +38,7 @@ needs = { cores = 2, perf = true }
 [suite.launch]
 machine = { ram = "2G", vcpus = 2 }
 engine = { compile_cache = "off" }
-boot.kernel = { cmdline = "console=ttyS0 mitigations=off quiet venus_timeout=120" }
+boot.kernel = { cmdline = "console=ttyS0 mitigations=off quiet venus_timeout=120 venus_again" }
 display = { device = "virtio-gpu" }
 debug = { display = { memory_window_mib = 4096, venus_driver = "moltenvk" } }
 
