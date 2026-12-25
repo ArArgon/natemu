@@ -42,6 +42,7 @@ Every page, one line each. Keep each section sorted; add a page as one line.
 ## Work in flight
 Pages not yet confirmed or retired; treat as unreviewed.
 - [work/address-space-switching.md](work/address-space-switching.md): CR3 switching, HVF and ASID experiments on M4 and M2 Max, Linux and Windows findings, and open design choices.
+- [work/assessment-2026-12-24.md](work/assessment-2026-12-24.md): what the December 24 assessment of the core found, reproduced or read; nothing fixed.
 - [work/batched-programs.md](work/batched-programs.md): proposal to run many small test programs in one natemu-host process.
 - [work/code-cache-lifecycle.md](work/code-cache-lifecycle.md): draft code store requirements for retention, safe reclamation and performance under pressure.
 - [work/flush-policy-plan.md](work/flush-policy-plan.md): parked flush-policy design (uncertain).
