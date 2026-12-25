@@ -934,10 +934,10 @@ pub mod cache {
         pub const fn limits_at(v: usize) -> u64 {
             LIMITS_OFFSET + (16 * LIMITS * v) as u64
         }
-        /// Hot-page Variant C promotion defaults (100 Hz = 10_000 us, Warm K=12, Hot K=20, Region K=20, fallback F=2).
+        /// Hot-page Variant C promotion defaults (100 Hz = 10_000 us, Warm K=4, Hot K=12, Region K=20, fallback F=2).
         pub const PROMOTION_INTERVAL_US_DEFAULT: u64 = 10_000;
-        pub const PROMOTION_WARM_THRESHOLD_DEFAULT: u64 = 12;
-        pub const PROMOTION_HOT_THRESHOLD_DEFAULT: u64 = 20;
+        pub const PROMOTION_WARM_THRESHOLD_DEFAULT: u64 = 4;
+        pub const PROMOTION_HOT_THRESHOLD_DEFAULT: u64 = 12;
         pub const PROMOTION_FALLBACK_SAMPLES_DEFAULT: u64 = 2;
         pub const PROMOTION_REGION_THRESHOLD_DEFAULT: u64 = 20;
         /// Shared 4 KiB page-hotness table (16,384 entries = 2,048 disjoint 8-way sets * 32 B = 512 KiB
@@ -10026,8 +10026,8 @@ mod tests {
         assert_eq!(core::mem::offset_of!(cache::Block, region_stops), core::mem::offset_of!(cache::Block, spec) + 6);
         assert_eq!(State::new(0, crate::power_on::reset()).region_request, 0);
         assert_eq!(cache::store::PROMOTION_INTERVAL_US_DEFAULT, 10_000);
-        assert_eq!(cache::store::PROMOTION_WARM_THRESHOLD_DEFAULT, 12);
-        assert_eq!(cache::store::PROMOTION_HOT_THRESHOLD_DEFAULT, 20);
+        assert_eq!(cache::store::PROMOTION_WARM_THRESHOLD_DEFAULT, 4);
+        assert_eq!(cache::store::PROMOTION_HOT_THRESHOLD_DEFAULT, 12);
         assert_eq!(cache::store::PROMOTION_FALLBACK_SAMPLES_DEFAULT, 2);
         assert_eq!(cache::store::PROMOTION_REGION_THRESHOLD_DEFAULT, 20);
         assert_eq!(core::mem::size_of::<cache::store::HotPageEntry>(), 32);

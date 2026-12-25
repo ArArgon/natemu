@@ -485,8 +485,8 @@ These keys live under `[debug.translation]`, `[debug.run]`, and `[debug.profile]
 | `debug.translation.tier0` | `bool` | `true` | Enable synchronous EL1 Tier-0 compilation on miss (falls back to `fexc`) |
 | `debug.translation.promotion` | `bool` | `true` | Enable hot-page Variant C multiblock promotion (orthogonal to `tier0`) |
 | `debug.translation.promotion_interval_us` | `unsigned` (optional) | unset (`10000`) | Non-profile promotion bell interval in microseconds (100 Hz default) |
-| `debug.translation.promotion_warm_threshold` | `unsigned` (> 0) | `12` | `TIER0` samples on a 4 KiB page before marking it `Warm` (`prefer_fexc` on new misses) |
-| `debug.translation.promotion_hot_threshold` | `unsigned` | `20` | `TIER0` samples on a 4 KiB page before queuing deferred page turnover (`0` = `Warm`-only) |
+| `debug.translation.promotion_warm_threshold` | `unsigned` (> 0) | `4` | `TIER0` samples on a 4 KiB page before marking it `Warm` (`prefer_fexc` on new misses) |
+| `debug.translation.promotion_hot_threshold` | `unsigned` | `12` | `TIER0` samples on a 4 KiB page before queuing deferred page turnover (`0` = `Warm`-only) |
 | `debug.translation.promotion_fallback_samples` | `unsigned` | `2` | Extra samples past the turnover threshold before forcing a bounded fallback stop |
 | `debug.translation.promotion_region_threshold` | `unsigned` | `20` | `fexc` samples on a 4 KiB page before queuing Variant C region turnover (`0` disables `fexc -> region` turnover) |
 | `debug.run.counters` | `bool` | `false` | Print per-vCPU `natemu-fp-traps`, `natemu-system-counts`, `natemu-unified` JSON, and `natemu-promotion` JSON on stderr at exit |

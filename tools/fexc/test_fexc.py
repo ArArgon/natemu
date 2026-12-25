@@ -578,6 +578,75 @@ class FexcRegionVariantC(unittest.TestCase):
         self.assertEqual(len(d2['guest']['blocks']), 1)
         self.assertEqual(d2['guest']['instructions_translated'], 3)
 
+    def test_region_avx_high_zero_cfg_and_loop_pinning(self):
+        def stp_xzr_count(d):
+            ws = words_in(d['code']['hex'], d['code']['layout']['code_region_end'])
+            return sum(1 for w in ws if (w & 0xffc07fff) == 0xa9007f9f and 0x18 <= ((w >> 15) & 0x7f) <= 0x36)
+
+        def q12_15_mem_count(d):
+            ws = words_in(d['code']['hex'], d['code']['layout']['code_region_end'])
+            return sum(
+                1 for w in ws
+                if (w & 0xff8003e0) == 0x3d800380 and 0x0c <= ((w >> 10) & 0xfff) <= 0x1b and 12 <= (w & 31) <= 15
+            )
+
+        # 1. Preheader zeros xmm8/xmm9 then enters 128-bit VEX loop: loop body emits 0 stp xzr and 0 q12..15 spills!
+        #    vxorpd xmm8,xmm8,xmm8 (c4 41 39 57 c0); vxorpd xmm9,xmm9,xmm9 (c4 41 31 57 c9);
+        #    L0: vmovsd xmm8,[rsi] (c5 7b 10 06); vmulsd xmm8,xmm8,xmm0 (c5 3b 59 c0);
+        #        vaddsd xmm9,xmm9,xmm8 (c4 41 33 58 c8); add rsi,8 (48 83 c6 08); sub rcx,1 (48 83 e9 01); jne L0 (75 e7); ret (c3)
+        pre_loop = bytes.fromhex('c4413957c0c4413157c9c57b1006c53b59c0c4413358c84883c6084883e90175e9c3')
+        d1, rc1, _ = run_region_bytes(pre_loop, 0x100000)
+        self.assertEqual((rc1, d1.get('status')), (0, 'ok'), d1)
+        self.assertEqual(stp_xzr_count(d1), 2, 'only preheader should emit stp xzr for xmm8/xmm9 (0 in loop)')
+        self.assertEqual(q12_15_mem_count(d1), 0, 'preheader-zeroed 128-bit regs must not need q12..15 pinning')
+
+        # 2. 1-block 128-bit VEX self-loop (no preheader): xmm8/xmm9 pinned in v14..v15 -> 0 stp xzr inside loop,
+        #    with AVXHIGHMAP at RegionStop and epilogue stores at ret!
+        self_loop = bytes.fromhex('c57b1006c53b59c0c4413358c84883c6084883e90175e9c3')
+        d2, rc2, _ = run_region_bytes(self_loop, 0x100000)
+        self.assertEqual((rc2, d2.get('status')), (0, 'ok'), d2)
+        self.assertEqual(stp_xzr_count(d2), 0, '128-bit self-loop must eliminate stp xzr via loop pinning')
+        stop2 = d2['region']['stops'][0]['native_offset']
+        maps2 = {m['insn_native_offset']: m['regs'] for m in d2.get('avx_high_maps', [])}
+        self.assertIn(stop2, maps2)
+        self.assertTrue(12 <= maps2[stop2][8] <= 15 and 12 <= maps2[stop2][9] <= 15, maps2[stop2])
+
+        # 3. Diamond where BOTH arms zero xmm8: join elides stp xzr (2 total, not 3).
+        #    test rdi,rdi (48 85 ff); je +7 (74 07); vaddsd xmm8,xmm8,xmm0 (c5 3b 58 c0); jmp +4 (eb 04);
+        #    vsubsd xmm8,xmm8,xmm0 (c5 3b 5c c0); vmulsd xmm8,xmm8,xmm1 (c5 3b 59 c1); ret (c3)
+        diam_both = bytes.fromhex('4885ff7406c53b58c0eb04c53b5cc0c53b59c1c3')
+        d3, rc3, _ = run_region_bytes(diam_both, 0x100000)
+        self.assertEqual((rc3, d3.get('status')), (0, 'ok'), d3)
+        self.assertEqual(stp_xzr_count(d3), 2, 'join after both arms zeroing xmm8 must elide stp xzr')
+
+        # 4. Diamond where ONLY ONE arm zeros xmm8: intersection is empty -> join MUST keep stp xzr (2 total).
+        #    test rdi,rdi (48 85 ff); je +4 (74 04); vaddsd xmm8,xmm8,xmm0 (c5 3b 58 c0);
+        #    vmulsd xmm8,xmm8,xmm1 (c5 3b 59 c1); ret (c3)
+        diam_one = bytes.fromhex('4885ff7404c53b58c0c53b59c1c3')
+        d4, rc4, _ = run_region_bytes(diam_one, 0x100000)
+        self.assertEqual((rc4, d4.get('status')), (0, 'ok'), d4)
+        self.assertEqual(stp_xzr_count(d4), 2, 'join with unzeroed arm must preserve stp xzr')
+
+        # 5. Acyclic 256-bit diamond (no loop): must NOT pin avx_high in q12..15 (0 prologue/epilogue spills).
+        #    test rdi,rdi (48 85 ff); je +6 (74 06); vpaddd ymm0,ymm1,ymm2 (c5 f5 fe c2); jmp +4 (eb 04);
+        #    vpsubd ymm0,ymm1,ymm2 (c5 f5 fa c2); vmovdqu [rsi],ymm0 (c5 fe 7f 06); ret (c3)
+        diam_256 = bytes.fromhex('4885ff7406c5f5fec2eb04c5f5fac2c5fe7f06c3')
+        d5, rc5, _ = run_region_bytes(diam_256, 0x100000)
+        self.assertEqual((rc5, d5.get('status')), (0, 'ok'), d5)
+        self.assertEqual(q12_15_mem_count(d5), 0, 'acyclic diamond must not pin avx_high into q12..15')
+
+        # 6. Preheader zeros xmm8, loop writes 256-bit ymm8 then 128-bit xmm8: 256-bit kill must prevent unsound elision!
+        #    vxorpd xmm8,xmm8,xmm8 (c4 41 39 57 c0);
+        #    L0: vpaddd ymm8,ymm8,ymm1 (c5 3d fe c1); vaddsd xmm8,xmm8,xmm0 (c5 3b 58 c0);
+        #        sub rcx,1 (48 83 e9 01); jne L0 (75 f2); ret (c3)
+        kill_loop = bytes.fromhex('c4413957c0c53dfec1c53b58c04883e90175f2c3')
+        d6, rc6, _ = run_region_bytes(kill_loop, 0x100000)
+        self.assertEqual((rc6, d6.get('status')), (0, 'ok'), d6)
+        stop6 = d6['region']['stops'][0]['native_offset']
+        maps6 = {m['insn_native_offset']: m['regs'] for m in d6.get('avx_high_maps', [])}
+        self.assertIn(stop6, maps6)
+        self.assertTrue(12 <= maps6[stop6][8] <= 15, f'256-bit in-cycle ymm8 must stay pinned: {maps6[stop6]}')
+
     def test_region_forward_carried_stack_alignment_and_stop_reset(self):
         # 1. Forward diamond inside a loop with `--push-run`: 4 stack stores share ONE STACK stub!
         diamond = bytes.fromhex(

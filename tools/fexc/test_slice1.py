@@ -3450,6 +3450,78 @@ class Slice1AvxOpt(unittest.TestCase):
         fdivs = [w for w in words if (w & 0xffe0fc00) == 0x6e60fc00]
         self.assertEqual(len(fdivs), 2, f'expected 2 fdiv.2d words (low + dead high half), got {len(fdivs)}')
 
+    def test_avx_high_zero_elision_ext_conds_and_vzeroupper(self):
+        """Cross-block AVXHighZeroInMem elides redundant `stp xzr, xzr` across --ext-conds branches,
+        skips already-zeroed VZEROUPPER stores, and re-emits when a 256-bit write dirties a register."""
+        def count_avx_zero_stps(d):
+            end = d['code']['layout']['code_region_end']
+            raw = bytes.fromhex(d['code']['hex'])[:end]
+            words = [int.from_bytes(raw[i:i + 4], 'little') for i in range(4, len(raw), 4)]
+            # `stp xzr, xzr, [x28, #imm]` where imm in [0xc0, 0x1b0] (imm7 = imm/8 in 0x18..=0x36).
+            stp_xzr = [w for w in words if (w & 0xffc07fff) == 0xa9007f9f and 0x18 <= ((w >> 15) & 0x7f) <= 0x36]
+            # `stp q0, q0, [x28, #imm]` from ContextClear (VZEROUPPER).
+            stp_q = [w for w in words if (w & 0xffc003e0) == 0xad000380 and 0x0c <= ((w >> 15) & 0x7f) <= 0x1a]
+            return len(stp_xzr), len(stp_q)
+
+        # 1. --ext-conds 4 chain writing xmm8 in 3 consecutive blocks: only block 0 emits `stp xzr, xzr, [x28, #320]`.
+        chain = x86_asm([
+            'vaddsd xmm8, xmm8, xmm0',
+            'test rdi, rdi',
+            'je Lout',
+            'vmulsd xmm8, xmm8, xmm1',
+            'test rsi, rsi',
+            'je Lout',
+            'vsubsd xmm8, xmm8, xmm2',
+            'ret',
+            '.space 64, 0x90',
+            'Lout: ret',
+        ])
+        d1, rc1 = run(chain, RIP, '--ext-conds', '4')
+        self.assertEqual((rc1, d1['status']), (0, 'ok'), d1)
+        stp1, _ = count_avx_zero_stps(d1)
+        self.assertEqual(stp1, 1, f'expected 1 stp xzr across 3-block ext-conds chain, got {stp1}')
+
+        # 2. VZEROUPPER -> 128-bit VEX -> VZEROUPPER: second VZEROUPPER and 128-bit zero store are both elided.
+        vzu = x86_asm(['vzeroupper', 'vaddsd xmm8, xmm8, xmm0', 'vzeroupper', 'ret'])
+        d2, rc2 = run(vzu, RIP, '--ext-conds', '4')
+        self.assertEqual((rc2, d2['status']), (0, 'ok'), d2)
+        stp2, stpq2 = count_avx_zero_stps(d2)
+        self.assertEqual((stp2, stpq2), (0, 8), f'expected 0 stp xzr and 8 stp q (one ContextClear), got {(stp2, stpq2)}')
+
+        # 3. VZEROUPPER -> 256-bit write to ymm0 -> branch -> VZEROUPPER: second VZEROUPPER emits 1 stp xzr (not 8 stp q).
+        vzu_dirty = x86_asm([
+            'vzeroupper',
+            'vpaddd ymm0, ymm1, ymm2',
+            'test rdi, rdi',
+            'je Lout',
+            'vzeroupper',
+            'ret',
+            '.space 64, 0x90',
+            'Lout: ret',
+        ])
+        d3, rc3 = run(vzu_dirty, RIP, '--ext-conds', '4')
+        self.assertEqual((rc3, d3['status']), (0, 'ok'), d3)
+        stp3, stpq3 = count_avx_zero_stps(d3)
+        self.assertEqual((stp3, stpq3), (1, 8), f'expected 1 stp xzr (ymm0 only) + 8 stp q (first vzeroupper), got {(stp3, stpq3)}')
+
+        # 4. 256-bit write to ymm8 between two 128-bit writes across blocks invalidates zero-mask: 2nd 128-bit write re-emits stp xzr.
+        inval = x86_asm([
+            'vaddsd xmm8, xmm8, xmm0',
+            'test rdi, rdi',
+            'je Lout',
+            'vpaddd ymm8, ymm1, ymm2',
+            'test rsi, rsi',
+            'je Lout',
+            'vsubsd xmm8, xmm8, xmm2',
+            'ret',
+            '.space 64, 0x90',
+            'Lout: ret',
+        ])
+        d4, rc4 = run(inval, RIP, '--ext-conds', '4')
+        self.assertEqual((rc4, d4['status']), (0, 'ok'), d4)
+        stp4, _ = count_avx_zero_stps(d4)
+        self.assertEqual(stp4, 2, f'256-bit write must invalidate zero-mask so block 2 re-emits stp xzr, got {stp4}')
+
 
 if __name__ == '__main__':
     unittest.main()
