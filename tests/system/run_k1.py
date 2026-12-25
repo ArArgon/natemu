@@ -1124,14 +1124,22 @@ def variants_of(name):
     )
 
 
+LINK_RUNS = 5   # at most, of one variant (program_runs)
+
+
 def program_runs(a, n, name, report):
-    """A program's runs, each judged by all it must show. Returns the failures."""
+    """A program's runs, each judged by all it must show. Returns the failures.
+
+    A run in which a CPU made too few local links after it had put some off, and nothing else is wrong, is repeated (LINK_RUNS): a local
+    link into new code waits until every other vCPU has been in its resident since (cache.rs `behind`), and on a busy Mac a vCPU's thread may
+    get no core for as long as such a program runs. The last run counts in full: links that are never made still fail."""
     import k1_expected   # (the expected states: written from the programs, tests/system/k1_expected.py)
     failures = []
     prog = program(name, n, a.k)
     want = None if name in EITHER else k1_expected.expected(name, n, a.k, prog)
     variants = variants_of(name)
     for extra, check in variants:
+        waited = []   # the problems that are local links put off for another vCPU
         out, problems = run(a, prog, extra, check=check)
         if name in ('pic-ctx', 'pic-xm'):  # (as `contexts`: once per context)
             problems = [p for p in problems if 'host requests' not in p]
@@ -1260,6 +1268,8 @@ def program_runs(a, n, name, report):
                 want_min = (want_min[0], want_min[1], 0)
             if any(g < w for g, w in zip(got, want_min)):
                 problems.append(f'cpu{v} (instances, checked links, local links) {got}, at least {want_min}')
+                if got[0] >= want_min[0] and got[1] >= want_min[1] and k1['unified']['links_deferred_synced']:
+                    waited.append(problems[-1])
             for k, least, most in PIC_COUNT.get(name, []):
                 if pic[k] < least or most is not None and pic[k] > most:
                     problems.append(f'cpu{v} pic counter {k} = {pic[k]}, want {least}..{most}')
@@ -1404,6 +1414,10 @@ def program_runs(a, n, name, report):
                     problems.append(f"regions-guard K=1 warmup counts non-zero check failed: dispatch_misses={dm1}, fast_miss.taken={fm1}, r3_linker_traps={lt1}")
                 if lt16 != lt1 or not (0 <= dm16 - dm1 <= 1) or not (0 <= fm16 - fm1 <= 1) or r14_16 - r14_1 != 15:
                     problems.append(f"regions-guard K=16 vs K=1: r3_linker_traps {lt1}->{lt16}, dispatch_misses {dm1}->{dm16}, fast_miss {fm1}->{fm16}, r14 {r14_1}->{r14_16}")
+        link_runs = variants.count((extra, check))
+        if problems and problems == waited and link_runs < LINK_RUNS:
+            variants.append((extra, check))
+            continue
         seen = {}
         if out and name in EITHER:
             for v, c in enumerate(out['cpus']):
@@ -1412,7 +1426,8 @@ def program_runs(a, n, name, report):
                 seen[v] = got
                 problems += [f'cpu{v} {r} = {got[r]:#x}, allowed {[hex(x) for x in sorted(ok)]}' for r, ok in allowed.items() if got[r] not in ok]
         stats = out and [{k: c['stats'].get(k) for k in ('requests', 'compiles', 'flushes', 'shadow_resets', 'links', 'k1')} for c in out['cpus']]
-        entry = {'name': prog['name'], 'max_block': extra[0] if extra else None, 'check': check, 'problems': problems, 'seen': seen, 'stats': stats, **({'late': late} if late else {})}
+        entry = {'name': prog['name'], 'max_block': extra[0] if extra else None, 'check': check, 'problems': problems, 'seen': seen, 'stats': stats, **({'late': late} if late else {}),
+                 **({'link_runs': link_runs} if name in PIC and link_runs > 1 else {})}
         report.append(entry)
         print(json.dumps(entry), flush=True)
         failures += [f"{prog['name']}{' (max-block 1)' if extra else ''}{'' if check else ' (no check)'}: {p}" for p in problems]
