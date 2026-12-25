@@ -488,7 +488,8 @@ def serving(cases, host, prepared, out):
     """The host's HTTP and iperf3 servers that `cases` need, up; gives their processes."""
     # Serialize the fixed HTTP, iperf and forwarded ports across both transports.
     ports = open(STATE_ROOT / '.net-ports.lock', 'a'); fcntl.flock(ports, fcntl.LOCK_EX)
-    serve = ('import http.server as h, sys; h.ThreadingHTTPServer.request_queue_size = 512; '
+    # (No getfqdn: the server looks its own address up before it listens, 35 s when the network's DNS server does not answer.)
+    serve = ('import http.server as h, socket, sys; socket.getfqdn = str; h.ThreadingHTTPServer.request_queue_size = 512; '
              'h.ThreadingHTTPServer((sys.argv[1], 8000), h.SimpleHTTPRequestHandler).serve_forever()')
     http_hosts = set()
     if any(case in ('basic', 'rebind', 'reboot', 'stress') for case in cases): http_hosts.add(host)

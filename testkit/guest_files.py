@@ -18,6 +18,9 @@ def serve_files(directory):
     with socket.socket() as s:
         s.bind((lan_address(), 0))
         port = s.getsockname()[1]
-    server = subprocess.Popen([sys.executable, '-m', 'http.server', '-b', lan_address(), str(port)], cwd=directory,
+    # `-m http.server` without getfqdn: it looks the address up before it listens, 35 s when the network's DNS server does not answer.
+    serve = ('import http.server as h, socket, sys; socket.getfqdn = str; '
+             'h.ThreadingHTTPServer((sys.argv[1], int(sys.argv[2])), h.SimpleHTTPRequestHandler).serve_forever()')
+    server = subprocess.Popen([sys.executable, '-c', serve, lan_address(), str(port)], cwd=directory,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     return server, f'{lan_address()}:{port}'
