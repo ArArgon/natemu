@@ -122,7 +122,7 @@ mod tests {
             refused(Some(&d), None, &["engine.renderer: ", &format!("no {file}")]);
         }
         let d = folder("other");
-        std::fs::write(d.join("pins"), PINS.replace("virglrenderer 9", "virglrenderer 0")).unwrap();
+        std::fs::write(d.join("pins"), PINS.replace("virglrenderer ", "virglrenderer 0")).unwrap();
         refused(Some(&d), None, &["another version of natemu", &format!("needs {})", pin(PINS, "virglrenderer"))]);
         for line in ["moltenvk ", "build "] {
             std::fs::write(d.join("pins"), PINS.replace(&format!("\n{line}"), &format!("\n{line}0"))).unwrap();
