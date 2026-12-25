@@ -4,6 +4,7 @@ own result under the suite's item.
     [[suite]] harness = "units"  params = { tool = "nextest", fexc = true }
     [[suite]] harness = "units"  params = { tool = "nextest", filter = "package(x) | test(/y/)" }      # those tests only
     [[suite]] harness = "units"  params = { tool = "nextest", rest_of = ["SUITE", ...] }   # every test their filters leave
+    [[suite]] harness = "units"  params = { tool = "nextest", env = { VARIABLE = "BUILD" }, args = [...] }   # a build's path
     [[suite]] harness = "units"  params = { tool = "pytest", include = [...], exclude = [...] }
 
 A nextest suite runs as many test threads as it claims cores. `filter` and `rest_of` split one test list into suites
@@ -125,6 +126,7 @@ class Units:
         env = dict(os.environ, NATEMU_REQUIRE_QEMU_IMG='1', NATEMU_QEMU_IMG=str(qbin / 'qemu-img'),
                    PATH=f'{qbin}:{os.environ.get("PATH", "")}')
         if it.suite.params.get('fexc'): env['FEXC'] = str(artifacts.fexc())
+        for name, build in it.suite.params.get('env', {}).items(): env[name] = str(artifacts.resolve(build)[0])
         return env
 
     @staticmethod

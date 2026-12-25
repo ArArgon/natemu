@@ -67,6 +67,16 @@ matrix = { "host.afp" = [true] }
 needs = { cores = "all" }
 
 [[suite]]
+name = "rust-renderer"
+# natemu's 3D device with the real renderer library and no VM: resets, a server that dies, a process out of descriptors. #[ignore]d in the
+# rust suites, which do not build the renderer; with MoltenVK, so that every Mac runs it.
+uses = ["renderer-moltenvk"]
+kind = "units"
+harness = "units"
+params = { tool = "nextest", env = { NATEMU_TEST_RENDERER = "renderer-moltenvk" }, args = ["--run-ignored", "only", "-E", "test(/the_real_library_answers/)"] }
+needs = { cores = 1, perf = true }
+
+[[suite]]
 name = "rust-timed"
 # Rust tests with a wall-clock bound: #[ignore]d in the rust suites (where nextest runs disk-heavy tests beside them; the
 # 64 GiB write-zeroes took 13 s against its 5 s bound there on the M4, 0.04 s alone), run here alone.

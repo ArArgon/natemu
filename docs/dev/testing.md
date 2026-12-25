@@ -630,7 +630,11 @@ that only builds natemu fetches none of it:
 - **The guests** (`tests/graphics/guest`): one Mesa for all; KDE uses the desktop benchmark's disk. The conformance program's sources, 2.3 GB, stay
   in the builder's container.
 
-KosmicKrisp needs macOS 26. An older Mac runs `vulkan-moltenvk` alone; the other cases are not-runnable there.
+KosmicKrisp needs macOS 26. An older Mac runs `vulkan-moltenvk` alone; the other cases are not-runnable there. The unit suite `rust-renderer`
+takes natemu's 3D device through resets, a dead server and a lack of descriptors with the real library, without a VM, on every Mac.
+
+A case also fails when natemu says on its standard error that a fence never came, or that the renderer hung or was started again: the guest may
+have gone on all the same.
 
 A conformance list (`cts/LIST.DRIVER.csv`) has the verdict of every case. A case may do better than its list, never worse, and nothing is run again. To
 refresh a list, run it with `--keep-outputs` and put the verdict files of its boots, in order, in its place. The desktops are judged from the picture

@@ -2057,13 +2057,11 @@ mod tests {
         *lock(&fake::MEMORY) = None;
     }
 
-    /// The real library and render server, without a VM: `cargo test -- --ignored` with the renderer's folder in the file
-    /// `target/venus-folder`.
+    /// The real library and render server, without a VM.
     #[test]
-    #[ignore = "a lab check of the prototype: needs a renderer, which the framework does not build yet"]
+    #[ignore = "needs the renderer: the suite rust-renderer of tests/unit names its folder in NATEMU_TEST_RENDERER"]
     fn the_real_library_answers() {
-        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/venus-folder");
-        let folder = PathBuf::from(std::fs::read_to_string(file).unwrap().trim());
+        let folder = PathBuf::from(std::env::var_os("NATEMU_TEST_RENDERER").expect("run by the suite rust-renderer"));
         let venus = Venus::new(&folder, "moltenvk", WINDOW, true).unwrap();
         let v = venus.clone();
         let thread = std::thread::spawn(move || v.serve(&Kept::default(), &AtomicBool::new(false)));
