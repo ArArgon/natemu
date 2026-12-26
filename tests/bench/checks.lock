@@ -54,6 +54,9 @@
 [bench-run/guest-cray32-small-qemu]
   guest-cray32-small-qemu
 
+[bench-run/guest-cray32-small-sample]
+  guest-cray32-small-sample
+
 [bench-run/guest-cray32-sse2]
   guest-cray32-sse2
 
