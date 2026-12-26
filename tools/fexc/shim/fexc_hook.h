@@ -455,8 +455,9 @@ constexpr uint32_t FEXC_CR8 = 0xb5, FEXC_IRR_ANY = 0xb6;   // CPL-0 cached TPR (
 // again). At a bank inside a run the resident takes the saved byte when bit 5 is set, else FPSR.
 // Fast x87 without AFP: a host without AFP keeps the per-op wrapper (its NaN fix-up and software DE read each op's flags) in
 // accurate mode only; fast mode there runs x87 as a host with AFP does, with the deviations of docs/design/floating-point.md.
-// (`fexc_accurate` is read only without AFP, so no answer of a host with AFP depends on it.)
-inline bool FexcX87Exact() { return fexc_no_afp && fexc_accurate; }
+// (`fexc_accurate` is read only without AFP, so no answer of a host with AFP depends on it.) 80-bit x87 needs no wrapper: its
+// operations write the exception word themselves, and FPCR and FPSR play no part in them.
+inline bool FexcX87Exact() { return fexc_no_afp && fexc_accurate && !fexc_x87_80; }
 inline bool FexcX87Lazy() { return fexc_slice1 && !FexcX87Exact() && uint64_t(fexc_x87_unmasked) == 0; }
 inline bool FexcX87TrapFlags() {
   return fexc_slice1 && fexc_bits32 && !fexc_step_unit && fexc_fp_trap_flags &&
