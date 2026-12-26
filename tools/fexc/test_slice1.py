@@ -3532,12 +3532,15 @@ class Slice1AvxOpt(unittest.TestCase):
             raw = bytes.fromhex(d['code']['hex'])[:end]
             return [int.from_bytes(raw[i:i + 4], 'little') for i in range(0, len(raw), 4)]
 
-        # 1. Explicit-mode VROUNDPS/VROUNDSS with PE unsuppressed: --pe-set removes all mrs/msr FPCR.
+        # 1. Explicit-mode VROUNDPS/VROUNDSS with PE unsuppressed: without --pe-set, emits `frintx` into v1
+        #    (no FPCR switches); with --pe-set, drops the redundant `frintx` too.
+        is_frintx = lambda w: (w & 0xbfbffc00) == 0x2e219800 or (w & 0xffbffc00) == 0x1e274000
         for insn in ('vroundps xmm1, xmm0, 1', 'vroundss xmm1, xmm2, xmm0, 2', 'roundpd xmm1, xmm0, 3'):
             code = x86_asm([insn])
             w_off = words_of(code)
             w_on = words_of(code, '--pe-set')
-            self.assertTrue(any((w & 0xffffffe0) == 0xd51b4400 for w in w_off), insn)
+            self.assertTrue(any(is_frintx(w) for w in w_off), insn)
+            self.assertFalse(any(is_frintx(w) for w in w_on), insn)
             self.assertFalse(any((w & 0xffffffe0) == 0xd51b4400 for w in w_on), insn)
             self.assertFalse(any((w & 0xffffffe0) == 0xd53b4400 for w in w_on), insn)
 

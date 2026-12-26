@@ -455,9 +455,9 @@ bookkeeping.
   and `try_step_region_entry_shadow` recover exact alias RIPs via `cache::running_rip(b)`.
 - **Variant C (+ SSE/AVX) CFG compiler (`tools/fexc/fexc.cpp` `DiscoverRegion` & FEX `3a371bb`):** discovers
   single-page `[0, 4096)` CFGs (both reducible and irreducible multi-entry loops) within budgets of `<= 32` blocks and
-  `<= 384` instructions, requiring at least one closed loop or internal taken edge plus join. `MAX_LINK_POINTS = 4` is
-  preserved unchanged by ranking the hottest 4 external literal exits into `svc #LINK` slots (in-cycle non-cut
-  fallthrough/taken -> non-cycle non-cut by BFS hop -> `CALL` -> cut; `CALL` exits never merge) and routing any `>4`
+  `<= 384` instructions, requiring at least one closed loop or internal taken edge plus join. `MAX_LINK_POINTS = 8`
+  ranks the hottest 8 external literal exits into `svc #LINK` slots (in-cycle non-cut
+  fallthrough/taken -> non-cycle non-cut by BFS hop -> `CALL` -> cut; `CALL` exits never merge) and routes any `>8`
   colder external literal exits through `FexcSharedDispatchLabel` (`InsertGuestRIPMove(TMP1, NewRIP)` +
   `FexcDispatchExit()`, carrying `RELOC_GUEST_RIP_MOVE` verified by admission `computed_exits()`, 0 link slots;
   `fexc_region_limit_links`). Admits integer, plain non-`LOCK` memory RMWs, `CALL [mem]`/`PUSH [mem]`/
@@ -468,16 +468,18 @@ bookkeeping.
   exits while declining root `EVEX`, and any host breakpoint/limit/fence on the page). For 256-bit AVX2 loops (without
   `vzeroupper`/`vzeroall` or trapping FP modes on FP regions), `PlanRegionPinnedAVXHigh` pins up to `K <= 10` hottest
   `avx_high` halves across internal branches and backedges in `v{16-K}..v15` (`FPRFixed` 16..25, shrinking RA's FPR
-  pool by `K` with adaptive `K -> K-2 -> ... -> 0` spill backoff): the entry prologue emits `ldr q{16-K+k}, [x28, #avx_high]`
+  pool by `K` with adaptive `K -> K-2 -> ... -> 0` spill backoff, gating extra slots `6..9` to 256-bit read-only
+  constants or multi-use in-cycle 256-bit registers and scaling `Core.cpp`'s `FexcAVXHighBudget` to the free `RAFPR`
+  pool): the entry prologue emits `ldr q{16-K+k}, [x28, #avx_high]`
   before the first PC entry, external exits emit epilogue `str`s for every writable pinned slot (including implicit
   `YMM0` zeroing by `VPCMPESTRM`/`VPCMPISTRM`, guarded in depth by clearing `fexc_region_pin_ro` in `StoreContext`),
-  and `AugmentRegionPinnedAvxHighMaps` merges writable pinned slots into every site and `RegionStop` `AVXHIGHMAP`. Multiple `RET`/computed exits and `>4` cold
+  and `AugmentRegionPinnedAvxHighMaps` merges writable pinned slots into every site and `RegionStop` `AVXHIGHMAP`. Multiple `RET`/computed exits and `>8` cold
   literal exits share one `RELOC_DISPATCH_BRANCH` (`b .`) tail word (each exit loads its target RIP into `x0` and
   branches there). Irreducible multi-entry loops are handled via 3-color DFS from block 0 (fallthroughs ordered before
   taken edges), marking every DFS backedge target as a canonical `RegionStop` header. Finalized blocks are emitted in
   hot-trace / fallthrough-chain order (entry first, in-cycle chains contiguous, cold blocks last), with a `loop_core`
   fallback when cold post-loop tails exceed stop-bound, spill, byte, or exit budgets, and mid-block `RegionStop`
-  splitting across up to 8 splits / 16 lowering passes (`AnalyzeRegionStopBound` weighted DP) when a single block exceeds 256 native
+  splitting across up to 8 splits / 16 lowering passes (`AnalyzeRegionStopBound` weighted DP) when a single block exceeds 512 native
   words. `FexcAlignedMask`/`FexcAligned16Mask`/`FexcAligned32Mask` alignment propagation runs as a monotone fixed point across the CFG (including non-entry
   `RegionStop`s and loop backedges, intersecting incoming masks at joins in `JIT.cpp`). Every region emits an
   unconditional `+4` entry `NOP` and a `NOP` at each canonical `RegionStop` header, with `FLAG_ALL` pinned on canonical
@@ -494,7 +496,7 @@ bookkeeping.
   `branches_into(entry, src)`, `stop_forbidden` on `entry..=branch_at`, skipping `GUARD` for literals);
   region `link_point` sealing via `branches_into(at, words.end)` blocking backward branches from after `svc #LINK` into
   `(lp.offset, svc_off]`; reachability and 3-color DFS acyclicity after cutting at `RegionStop`s and external sinks;
-  DP longest-path `<= 256` retired native words from every reachable interruptible word (including inside probes via
+  DP longest-path `<= 512` retired native words from every reachable interruptible word (including inside probes via
   their return offset) to a stop or sink; `NZCV_SAVED`/`NZCV_PSTATE`/`cf_inverted` proof across all paths to sites,
   stubs, and computed exits; unified 16-step cycle-safe `walk_trivial_chain` (accepting only pure architectural x86
   NOPs and 64-bit unconditional direct near `jmp`s `0xeb`/`0xe9` without `0x66`) shared by `trivial_chain_reaches`,

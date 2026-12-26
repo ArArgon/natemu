@@ -81,7 +81,8 @@ use crate::{
 /// 75: Live device memory (`cache::LIVE`, [`cache::LiveRegions`]) and its alias window ([`LIVE_VA`]).
 /// 76: `cache::MAX_LIVE` 4096 (was 1024).
 /// 77: Expanded `writers` (`512 Ki` entries, window `64`) and shared `PtPage`-pooled `root_cache` (`2048` PT pages).
-pub const MODE: u64 = 77;
+/// 78: `MAX_LINK_POINTS` 8 (was 4), `REGION_MAX_WORDS_TO_STOP` 512 (was 256).
+pub const MODE: u64 = 78;
 /// Whether the resident accepts `Shared::mode` to enter execution mode before touching [`cache::Control`].
 pub const fn mode_accepted(mode: u64) -> bool {
     mode == MODE
@@ -5166,8 +5167,8 @@ pub mod probe {
         })
     }
 }
-/// Link points per block: a slice-1 block ends at one branch (a jcc has two literal exits); admission refuses more.
-pub const MAX_LINK_POINTS: usize = 4;
+/// Link points per block: up to 8 literal exits (Variant C regions use up to 8 direct `svc #LINK` slots); admission refuses more.
+pub const MAX_LINK_POINTS: usize = 8;
 /// The static-register map (FEX `x64::SRA`) admission pins for every block: native registers of RAX..R15, then PF
 /// and AF. Guest state is in these registers at every block entry and exit.
 pub const SRA: [u8; 18] = [
@@ -10062,7 +10063,7 @@ mod tests {
 
     #[test]
     fn global_area_split_gen_and_io_test_layout() {
-        assert_eq!(MODE, 77);
+        assert_eq!(MODE, 78);
         assert_eq!(cache::REGION, 1 << 29);
         assert_eq!(core::mem::offset_of!(cache::Block, span_lo), core::mem::offset_of!(cache::Block, spec) + 4);
         assert_eq!(core::mem::offset_of!(cache::Block, region_stops), core::mem::offset_of!(cache::Block, spec) + 6);
@@ -10203,12 +10204,12 @@ mod tests {
             flags: TIER0 | TRANSLATION | PIC | GUARDED,
             dispatch_exit: 0,
             rep_exits: 0,
-            links: [
-                super::LinkPoint { offset: 0x20, word: crate::pic::load_base(0), target: 0x7f00_0000_1030 },
-                super::LinkPoint { offset: 0x40, word: crate::pic::load_base(0), target: 0x7f00_0000_1050 },
-                super::LinkPoint::NONE,
-                super::LinkPoint::NONE,
-            ],
+            links: {
+                let mut l = [super::LinkPoint::NONE; super::MAX_LINK_POINTS];
+                l[0] = super::LinkPoint { offset: 0x20, word: crate::pic::load_base(0), target: 0x7f00_0000_1030 };
+                l[1] = super::LinkPoint { offset: 0x40, word: crate::pic::load_base(0), target: 0x7f00_0000_1050 };
+                l
+            },
             shared: 0,
             hot: 0x100,
             hot_size: 0x20,

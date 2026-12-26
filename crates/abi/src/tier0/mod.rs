@@ -218,7 +218,9 @@ impl Default for EmitConfig {
         Self {
             max_insns: MAX_INSNS,
             max_guest_bytes: MAX_GUEST_BYTES,
-            max_link_points: MAX_LINK_POINTS,
+            // Default Tier-0 blocks match FEX `--ext-conds 4` (up to 4 literal exits) to keep cold/warm blocks
+            // compact; Variant C hot regions use the full `MAX_LINK_POINTS = 8` link slots.
+            max_link_points: 4,
             sse_enabled: true,
             push_run_ok: true,
             pic: false,

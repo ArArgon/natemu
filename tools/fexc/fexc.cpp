@@ -847,8 +847,8 @@ namespace {
 constexpr uint32_t kRegionNoOff = 0xFFFFFFFFu;
 constexpr uint32_t kRegionMaxBlocks = 32;
 constexpr uint32_t kRegionMaxInsns = 384;
-constexpr uint32_t kRegionMaxLiteralExits = 4;
-constexpr uint32_t kRegionMaxWordsToSink = 256;
+constexpr uint32_t kRegionMaxLiteralExits = 8;
+constexpr uint32_t kRegionMaxWordsToSink = 512;
 constexpr uint32_t kRegionMaxBlockBytes = 32768;
 
 enum RegionInsnKind : uint8_t {
@@ -1554,7 +1554,7 @@ static DiscoveredRegion DiscoverRegion(Frontend::Decoder* decoder, uint64_t rip,
     return -1;
   };
 
-  // If total external literal exits exceed the 4 `svc #LINK` slots, select the hottest 4 slots in priority order
+  // If total external literal exits exceed the 8 `svc #LINK` slots, select the hottest 8 slots in priority order
   // and route all colder external literal exits through `FexcSharedDispatchLabel` (0 relocs, 0 link slots).
   if (chosen_eval.merged_literal_exits > kRegionMaxLiteralExits) {
     uint32_t reach[kRegionMaxBlocks] {};
@@ -2000,10 +2000,17 @@ static void PlanRegionPinnedAVXHigh(const DiscoveredRegion& dr, uint8_t max_k) {
   if (nc == 0) return;
   // Check FP trap modes only when the region has both VEX pin candidates and FP ops (avoids polluting fexc_args_read).
   if (has_fp && (fexc_simd_unmasked != 0 || (fexc_no_afp && fexc_accurate))) return;
+  auto is_extra_slot_profitable = [&](uint8_t r) {
+    // Beyond 6 pinned slots (leaving < 8 dynamic FPRs in x64::RAFPR), only pin 256-bit read-only constants
+    // (0 epilogue stores) or multi-use 256-bit in-cycle registers (e.g. read+write accumulators, uses256 >= 3).
+    return uses256[r] > 0 && (!written[r] || uses256[r] >= 3);
+  };
   std::sort(order, order + nc, [&](uint8_t a, uint8_t b) {
     const bool a256 = uses256[a] > 0, b256 = uses256[b] > 0;
     if (a256 != b256) return a256;
     if (a256) {
+      const bool ap = is_extra_slot_profitable(a), bp = is_extra_slot_profitable(b);
+      if (ap != bp) return ap;
       if (uses256[a] != uses256[b]) return uses256[a] > uses256[b];
       if (written[a] != written[b]) return !written[a];
       return a < b;
@@ -2011,7 +2018,8 @@ static void PlanRegionPinnedAVXHigh(const DiscoveredRegion& dr, uint8_t max_k) {
     if (writes128[a] != writes128[b]) return writes128[a] > writes128[b];
     return a < b;
   });
-  const uint8_t k = std::min<uint8_t>(nc, std::min<uint8_t>(max_k, kFexcMaxRegionPins));
+  uint8_t k = std::min<uint8_t>(nc, std::min<uint8_t>(max_k, kFexcMaxRegionPins));
+  while (k > 6 && !is_extra_slot_profitable(order[k - 1])) --k;
   fexc_region_pin_count = k;
   for (uint8_t i = 0; i < k; ++i) {
     const uint8_t r = order[i];

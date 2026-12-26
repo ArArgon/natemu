@@ -48,7 +48,7 @@ pub const ALIGN: usize = 64;
 /// The first position ever published (position 0 is reserved: a zero slot is empty).
 pub const FIRST_POSITION: u64 = ALIGN as u64;
 /// An entry's header, then its code, sites, packed relocations and prefix.
-pub const HEADER_BYTES: usize = 128;
+pub const HEADER_BYTES: usize = 192;
 /// The largest entry (the resident's staging area holds its private copy).
 pub const MAX_ENTRY_BYTES: usize = STAGING_BYTES;
 /// Most guest bytes a block's answer reads: two pages.

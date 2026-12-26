@@ -244,7 +244,9 @@ fn random(rng: &mut Rng, key: (u64, u64, [u8; 4]), max: usize) -> Owned {
 fn key_of(o: &Owned) -> Key {
     o.parts().key()
 }
-/// An entry of exactly `n` bytes (192 or more, a multiple of 64) under `(context, rip)` with lead bytes `lead`.
+const MIN_SIZED: usize = HEADER_BYTES + 64;
+
+/// An entry of exactly `n` bytes (`MIN_SIZED` or more, a multiple of 64) under `(context, rip)` with lead bytes `lead`.
 fn sized(n: usize, context: u64, rip: u64, lead: [u8; 4]) -> Owned {
     let mut prefix = vec![0xa5; n - HEADER_BYTES - 8];
     prefix[..4].copy_from_slice(&lead);
@@ -458,7 +460,7 @@ fn decoder_on_arbitrary_bytes_is_an_error_or_within_bounds() {
                 assert_eq!(e.position, position);
                 let n =
                     HEADER_BYTES + e.code.len() + e.sites.len() + e.relocs.len() + e.prefix.len();
-                // SAFETY: the entry's parts lie in the staging area, its header (128 bytes) before the code.
+                // SAFETY: the entry's parts lie in the staging area, its header (`HEADER_BYTES`) before the code.
                 let bytes = unsafe {
                     core::slice::from_raw_parts(
                         e.code.as_ptr().sub(HEADER_BYTES),
@@ -522,7 +524,7 @@ fn decoder_refuses_each_bound() {
         ("computed exit outside", dispatch, u32::MAX),
         ("computed exit unaligned", dispatch, 6),
         ("REP exit without a link point", rep, 2),
-        ("REP exit bit", rep, 1 << 4),
+        ("REP exit bit", rep, 1 << MAX_LINK_POINTS),
         ("link offset outside", 64, 64),
         ("link offset outside", 64, u32::MAX - 3),
         ("link offset unaligned", 64, 10),
@@ -564,9 +566,9 @@ fn forged_header_inside_a_newer_entrys_prefix_is_refused() {
     let (pool, mut w) = (span.pool(), span.writer());
     let mut scratch = vec![0u8; SCRATCH];
     let k = (7, 0x1000, [1, 2, 3, 4]);
-    let a = sized(192, k.0, k.1, k.2);
+    let a = sized(MIN_SIZED, k.0, k.1, k.2);
     let set = key_of(&a).set(pool.sets());
-    let filler = |c| sized(192, c, 0x2000, [0; 4]);
+    let filler = |c| sized(MIN_SIZED, c, 0x2000, [0; 4]);
     // Fillers in other sets than the real entry's, so its slot stays.
     let off_set: Vec<u64> = (100..)
         .filter(|&c| key_of(&filler(c)).set(pool.sets()) != set)
@@ -574,24 +576,24 @@ fn forged_header_inside_a_newer_entrys_prefix_is_refused() {
         .collect();
     assert_eq!(w.publish(&filler(off_set[0]).parts(), &mut scratch), Ok(64));
     let old = w.publish(&a.parts(), &mut scratch).unwrap();
-    assert_eq!(old, 256);
-    for &c in &off_set[1..7] {
+    assert_eq!(old, 64 + MIN_SIZED as u64);
+    for &c in &off_set[1..6] {
         w.publish(&filler(c).parts(), &mut scratch).unwrap();
     }
     let mut staging = vec![0u8; MAX_ENTRY_BYTES];
     // Before it is overwritten the real entry is served.
     same(&pool.fetch(old, &mut staging).unwrap(), &a, old);
-    // The newer entry starts the next lap (the ring's end cannot hold it) and carries, 120 bytes into its prefix, a header
+    // The newer entry starts the next lap (the ring's end cannot hold it) and carries, inside its prefix, a header
     // of its own making for position `old`: a whole entry in the guest-chosen bytes.
-    let mut forged = [0u8; 192];
-    sized(192, k.0, k.1, k.2)
+    let mut forged = [0u8; MIN_SIZED];
+    sized(MIN_SIZED, k.0, k.1, k.2)
         .parts()
         .encode(old, &mut forged)
         .unwrap();
-    let mut e = sized(512, 99, 0x3000, [5, 5, 5, 5]);
+    let mut e = sized(768, 99, 0x3000, [5, 5, 5, 5]);
     let prefix_at = HEADER_BYTES + e.code.len();
     let forged_at = (old as usize % TINY.ring_bytes) - prefix_at;
-    e.prefix[forged_at..forged_at + 192].copy_from_slice(&forged);
+    e.prefix[forged_at..forged_at + MIN_SIZED].copy_from_slice(&forged);
     let e = e.seal();
     let p = w.publish(&e.parts(), &mut scratch).unwrap();
     assert_eq!(p % TINY.ring_bytes as u64, 0);
@@ -600,7 +602,7 @@ fn forged_header_inside_a_newer_entrys_prefix_is_refused() {
         "the stale slot is still there"
     );
     // The forgery is what a reader would decode at that place, were it not refused.
-    let mut raw = vec![0u8; 192];
+    let mut raw = vec![0u8; MIN_SIZED];
     assert!(pool.copy_out(old as usize % TINY.ring_bytes, &mut raw));
     assert_eq!(decode(&raw).unwrap().position, old);
     assert_eq!(
@@ -618,33 +620,35 @@ fn a_slot_whose_entry_repeats_another_position_is_refused() {
     let span = Span::new(TINY);
     let (pool, mut w) = (span.pool(), span.writer());
     let mut scratch = vec![0u8; SCRATCH];
-    let a = sized(192, 1, 0x1000, [1, 2, 3, 4]);
+    let a = sized(MIN_SIZED, 1, 0x1000, [1, 2, 3, 4]);
     assert_eq!(
-        w.publish(&sized(192, 5, 0x2000, [0; 4]).parts(), &mut scratch),
+        w.publish(&sized(MIN_SIZED, 5, 0x2000, [0; 4]).parts(), &mut scratch),
         Ok(64)
     );
-    assert_eq!(w.publish(&a.parts(), &mut scratch), Ok(256));
-    // Fill the lap; the next entry (256 bytes) starts the next lap, covering places 0..256 and leaving `a` whole.
-    while w.peek(256) != 2048 {
-        w.publish(&sized(192, 10, 0x2000, [0; 4]).parts(), &mut scratch)
+    let a_pos = 64 + MIN_SIZED as u64;
+    assert_eq!(w.publish(&a.parts(), &mut scratch), Ok(a_pos));
+    // Fill the lap; the next entry (`a_pos` bytes) starts the next lap, covering places 0..a_pos and leaving `a` whole.
+    let lead_n = a_pos as usize;
+    while w.peek(lead_n) != 2048 {
+        w.publish(&sized(MIN_SIZED, 10, 0x2000, [0; 4]).parts(), &mut scratch)
             .unwrap();
     }
     assert_eq!(
-        w.publish(&sized(256, 6, 0x2000, [0; 4]).parts(), &mut scratch),
+        w.publish(&sized(lead_n, 6, 0x2000, [0; 4]).parts(), &mut scratch),
         Ok(2048)
     );
-    let k = sized(192, 8, 0x4000, [4, 3, 2, 1]);
-    let p = w.peek(192);
-    assert_eq!(p, 2304); // place 256: where `a` is
+    let k = sized(MIN_SIZED, 8, 0x4000, [4, 3, 2, 1]);
+    let p = w.peek(MIN_SIZED);
+    assert_eq!(p, 2048 + a_pos); // place `a_pos`: where `a` is
     // The first half of a publication: the tail and the slot, but not the data yet.
-    let place = w.begin(p, 192);
+    let place = w.begin(p, MIN_SIZED);
     w.link(&key_of(&k), p);
     assert!(p >= pool.tail());
     let mut staging = vec![0u8; MAX_ENTRY_BYTES];
     assert!(pool.probe(&key_of(&k)).contains(&p));
     assert_eq!(pool.fetch(p, &mut staging).err(), Some(Refusal::Position));
     // The data lands: now the entry is served.
-    let mut buffer = vec![0u8; 192];
+    let mut buffer = vec![0u8; MIN_SIZED];
     k.parts().encode(p, &mut buffer).unwrap();
     w.store(place, &buffer);
     same(&pool.fetch(p, &mut staging).unwrap(), &k, p);
@@ -657,7 +661,7 @@ fn slots_no_entry_can_have_are_refused() {
     let mut w = span.writer();
     let mut scratch = vec![0u8; SCRATCH];
     let p = w
-        .publish(&sized(192, 1, 0x1000, [1, 2, 3, 4]).parts(), &mut scratch)
+        .publish(&sized(MIN_SIZED, 1, 0x1000, [1, 2, 3, 4]).parts(), &mut scratch)
         .unwrap();
     let mut staging = vec![0u8; MAX_ENTRY_BYTES];
     for bad in [0, 1, 32, p + 8, u64::MAX, 1 << 60] {
@@ -673,10 +677,10 @@ fn slots_no_entry_can_have_are_refused() {
         Some(Refusal::Length)
     );
     assert_eq!(
-        pool.fetch(p, &mut staging[..191]).err(),
+        pool.fetch(p, &mut staging[..MIN_SIZED - 1]).err(),
         Some(Refusal::Length)
     );
-    assert!(pool.fetch(p, &mut staging[..192]).is_ok());
+    assert!(pool.fetch(p, &mut staging[..MIN_SIZED]).is_ok());
     // Too big for the pool, the scratch or an entry's limit; malformed parts are not published.
     let big = sized(512, 1, 0x1000, [1, 2, 3, 4]);
     assert_eq!(
@@ -709,7 +713,7 @@ fn the_ring_wraps_without_straddling_and_the_tail_follows() {
     let mut staging = vec![0u8; MAX_ENTRY_BYTES];
     let (mut last, mut laps) = (0, 0);
     for i in 0..400 {
-        let n = 192 + 64 * rng.below(11);
+        let n = MIN_SIZED + 64 * rng.below(11);
         let o = sized(n, i, 0x1000, [1, 2, 3, 4]);
         let p = w.publish(&o.parts(), &mut scratch).unwrap();
         assert!(p >= last.max(FIRST_POSITION) && p % 64 == 0);
@@ -732,7 +736,7 @@ fn the_switch_turns_lookups_off() {
     let span = Span::new(TINY);
     let (pool, mut w) = (span.pool(), span.writer());
     let mut scratch = vec![0u8; SCRATCH];
-    let o = sized(192, 1, 0x1000, [1, 2, 3, 4]);
+    let o = sized(MIN_SIZED, 1, 0x1000, [1, 2, 3, 4]);
     assert!(pool.enabled());
     let p = w.publish(&o.parts(), &mut scratch).unwrap();
     assert!(pool.probe(&key_of(&o)).contains(&p));
@@ -752,7 +756,7 @@ fn a_full_set_replaces_its_oldest_slot() {
     });
     let (pool, mut w) = (span.pool(), span.writer());
     let mut scratch = vec![0u8; SCRATCH];
-    let k = sized(192, 1, 0x1000, [1, 2, 3, 4]);
+    let k = sized(MIN_SIZED, 1, 0x1000, [1, 2, 3, 4]);
     let ps: Vec<u64> = (0..6)
         .map(|_| w.publish(&k.parts(), &mut scratch).unwrap())
         .collect();
@@ -839,16 +843,16 @@ fn readers_never_accept_a_torn_or_forged_entry() {
             let mut taken = 0;
             for &(q, kj) in history.iter().rev().take(40) {
                 let at = (q % 4096) as usize;
-                if at >= place + prefix_at + taken && at + 192 <= place + prefix_at + o.prefix.len()
+                if at >= place + prefix_at + taken && at + MIN_SIZED <= place + prefix_at + o.prefix.len()
                 {
                     let (c, rip, lead) = keys[kj];
-                    let mut forged = [0u8; 192];
-                    sized(192, c, rip, lead)
+                    let mut forged = [0u8; MIN_SIZED];
+                    sized(MIN_SIZED, c, rip, lead)
                         .parts()
                         .encode(q, &mut forged)
                         .unwrap();
-                    o.prefix[at - place - prefix_at..][..192].copy_from_slice(&forged);
-                    taken = at + 192 - place - prefix_at;
+                    o.prefix[at - place - prefix_at..][..MIN_SIZED].copy_from_slice(&forged);
+                    taken = at + MIN_SIZED - place - prefix_at;
                     forgeries.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -889,10 +893,10 @@ fn an_entry_never_extends_past_the_rings_end() {
     let ring = TINY.ring_bytes;
     // (entry size, its place: the header fits before the ring's end or it does not, the entry never does)
     for (n, place, want) in [
-        (1024, ring - 128, Refusal::Length),
-        (192, ring - 128, Refusal::Length),
-        (192, ring - 64, Refusal::Position),
-        (1024, ring - 64, Refusal::Position),
+        (1024, ring - HEADER_BYTES, Refusal::Length),
+        (MIN_SIZED, ring - HEADER_BYTES, Refusal::Length),
+        (MIN_SIZED, ring - (HEADER_BYTES - 64), Refusal::Position),
+        (1024, ring - (HEADER_BYTES - 64), Refusal::Position),
     ] {
         let o = sized(n, 1, 0x1000, [1, 2, 3, 4]);
         let position = place as u64; // lap 0, and the tail is 0

@@ -502,19 +502,19 @@ fn decode_block_boundaries_limits_and_stops() {
     assert!(p_bytes.guest_bytes <= MAX_GUEST_BYTES as u32);
     assert_eq!(p_bytes.count, 25);
 
-    // MAX_LINK_POINTS = 4: continues past 3 Jcc, stops before the 4th Jcc (so 3 Jcc + fall-through = 4 LinkPoints).
-    let four_jcc = [
-        0x74, 0x10, // je +0x10 (cond #1)
-        0x90,
-        0x75, 0x12, // jne +0x12 (cond #2)
-        0x01, 0xc8,
-        0x78, 0x14, // js +0x14 (cond #3)
-        0x48, 0xff, 0xc0, // inc rax
-        0x79, 0x16, // jns +0x16 (cond #4 -> must stop before this)
-        0x90,
-    ];
-    let p_jcc = decode_block(CODE, &four_jcc, &cfg).unwrap();
-    assert_eq!((p_jcc.count, p_jcc.guest_bytes), (6, 12));
+    // Default Tier-0 caps at 4 link points (3 Jcc + fallthrough, matching FEX `--ext-conds 4`),
+    // while `max_link_points = MAX_LINK_POINTS` (8) allows 7 Jcc + fallthrough.
+    let mut eight_jcc = Vec::new();
+    for i in 0..8u8 {
+        eight_jcc.extend_from_slice(&[0x74, 0x20 + i]); // je +disp (2B)
+        eight_jcc.push(0x90); // nop (1B)
+    }
+    let p_jcc4 = decode_block(CODE, &eight_jcc, &cfg).unwrap();
+    assert_eq!((p_jcc4.count, p_jcc4.guest_bytes), (6, 9));
+    let mut cfg8 = cfg;
+    cfg8.max_link_points = MAX_LINK_POINTS;
+    let p_jcc8 = decode_block(CODE, &eight_jcc, &cfg8).unwrap();
+    assert_eq!((p_jcc8.count, p_jcc8.guest_bytes), (14, 21));
 
     // Clean stops before what fexc would not join to the block either, and before LOCK NEG
     let cuts: &[(&[u8], bool, u8)] = &[
