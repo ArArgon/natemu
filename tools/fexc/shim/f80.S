@@ -71,6 +71,8 @@ _\name\()_end:
         add     wD, wB, #1
         orr     wC, wC, wD
         tbnz    wC, #15, \other
+        cbz     wA, \other              // (a pseudo-denormal: exponent 0 with the integer bit)
+        cbz     wB, \other
 .endm
 // PE when x2 (the bits below the result) is not zero.
 .macro INEXACT
@@ -240,6 +242,7 @@ FINISH f80_mul
         cbnz    xD, 9f
         // b is zero: a, when ordinary
         tbz     x0, #63, 9f
+        cbz     wA, 9f
         add     wC, wA, #1
         tbnz    wC, #15, 9f
         fmov    d0, x0
@@ -247,6 +250,7 @@ FINISH f80_mul
         b       8f
 21:     cbz     xD, 24f
         tbz     x2, #63, 9f
+        cbz     wB, 9f
         add     wC, wB, #1
         tbnz    wC, #15, 9f
         fmov    d0, x2
@@ -351,6 +355,7 @@ BEGIN f80_sqrt
         umov    w1, v0.h[4]
         tbz     x0, #63, 20f
         tbnz    w1, #15, 9f
+        cbz     w1, 9f
         add     wA, w1, #1
         tbnz    wA, #15, 9f
         mrs     xF, nzcv
@@ -544,9 +549,11 @@ BEGIN f80_cmp
         orr     xC, x0, xA
         cbz     xC, 1f
         tbz     x0, #63, 9f
+        cbz     wA, 9f                  // (a pseudo-denormal)
 1:      orr     xD, x2, xB
         cbz     xD, 2f
         tbz     x2, #63, 9f
+        cbz     wB, 9f
 2:      orr     xD, xC, xD
         cbz     xD, 5f                  // both zero: equal
         eor     wC, w1, w3

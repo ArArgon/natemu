@@ -24,6 +24,8 @@ static unsigned flags(const struct softfloat_state* s) {
   return (f & softfloat_flag_invalid ? IE : 0) | (f & softfloat_flag_infinite ? ZE : 0) | (f & softfloat_flag_overflow ? OE : 0) |
          (f & softfloat_flag_underflow ? UE : 0) | (f & softfloat_flag_inexact ? PE : 0);
 }
+// A pseudo-denormal (exponent 0 with the integer bit set) as the normal number it equals: SoftFloat's compares take the bits.
+static reg canonical(reg r) { if (!(r.s & 0x7fff) && r.m >> 63) r.s |= 1; return r; }
 static int expo(reg r) { return r.s & 0x7fff; }
 static int unsupported(reg r) { return expo(r) && !(r.m >> 63); }
 static int isnan80(reg r) { return expo(r) == 0x7fff && r.m << 1; }
@@ -50,6 +52,7 @@ unsigned natemu_f80_op(unsigned function, unsigned fcw, const reg* pa, const reg
     }
     if ((function <= 5 || function >= 10) && function < 16 && !isnan80(a) && !(binary && isnan80(b)) && (denormal(a) || (binary && denormal(b)))) extra = DE;
   }
+  if (function != 6 && function != 7) { a = canonical(a); b = canonical(b); }
   switch (function) {
   case 1: *out = R(extF80_mul(&s, X(a), X(b))); break;
   case 2: *out = R(extF80_add(&s, X(a), X(b))); break;
@@ -92,7 +95,7 @@ typedef struct {
 } effect;
 
 static struct softfloat_state near80(void) { return state(0x37f); }
-static float128_t Q(reg r) { struct softfloat_state s = near80(); return extF80_to_f128(&s, X(r)); }
+static float128_t Q(reg r) { struct softfloat_state s = near80(); return extF80_to_f128(&s, X(canonical(r))); }
 static float128_t qi(int64_t i) { reg r = {0, 0}; if (i) { u64 m = i < 0 ? -(u64)i : i; int z = __builtin_clzll(m); r.m = m << z; r.s = (i < 0 ? 0x8000 : 0) | (16383 + 63 - z); } return Q(r); }
 static float128_t mul(float128_t a, float128_t b) { struct softfloat_state s = near80(); return f128_mul(&s, a, b); }
 static float128_t add(float128_t a, float128_t b) { struct softfloat_state s = near80(); return f128_add(&s, a, b); }
@@ -102,6 +105,7 @@ static const float128_t LN2 = {{0xf35793c7673007e6ull, 0x3ffe62e42fefa39eull}}, 
 // The working value rounded to 80 bits by FCW.RC, always inexact unless `exact`.
 static reg pack(float128_t v, unsigned fcw, unsigned* f, int exact) {
   struct softfloat_state s = state(fcw | 0x300);
+  if (!exact && !(v.v[1] << 1 | v.v[0])) v.v[0] = 1;   // below even binary128's range: the smallest value, to round and underflow
   const reg r = R(f128_to_extF80(&s, v));
   // (a tiny inexact result underflows even when the working value itself, its last terms already lost, converts exactly)
   *f |= flags(&s) | (exact ? 0 : !(r.s & 0x7fff) && r.m && !(r.m >> 63) ? PE | UE : PE);
