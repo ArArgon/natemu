@@ -557,7 +557,7 @@ DEF_OP(FexcF80) {
   const bool Load = Op->Function == 6 || Op->Function == 7;
   if (Load) mov(VTMP1.D(), GetVReg(Op->A).D());
   else mov(VTMP1.Q(), GetVReg(Op->A).Q());
-  if (!Load && Op->A.ID() != Op->B.ID()) mov(VTMP2.Q(), GetVReg(Op->B).Q());
+  if (!Load) mov(VTMP2.Q(), GetVReg(Op->B).Q());
   FexcF80Emit(Op->Function, false, T, [&](uint32_t W) { dc32(W); });
   if (Load) {
     fmov(ARMEmitter::Size::i64Bit, GetVReg(Node).D(), GetReg(Op->T0));

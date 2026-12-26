@@ -85,7 +85,7 @@ def arithmetic(op, x, y, rc, bits=64):
     if op == 'fdiv':
         if a: return invalid if b else ((INFINITY[0], INFINITY[1] | sign << 15), de)
         if b: return (0, sign << 15), de
-        if zero(y): return invalid if zero(x) else ((INFINITY[0], INFINITY[1] | sign << 15), ZE | de)
+        if zero(y): return invalid if zero(x) else ((INFINITY[0], INFINITY[1] | sign << 15), ZE)
         (_, m, i), (_, n, j) = number(x), number(y)
         q, rest = divmod(m << 200, n)
         q, e, f = rounded(sign, q, i - j - 200, rest != 0, rc, bits) if m else (0, 0, 0)

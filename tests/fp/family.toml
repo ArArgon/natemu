@@ -76,7 +76,14 @@ launch = { engine.fp = "accurate" }
 smoke = true
 
 # The same with 15,000 operand pairs per check, 1.5 million in all.
+[[suite]]
+name = "x87-exact-long"
+kind = "judged"
+driver = "run_x87_exact:X87Exact"
+uses = ["natemu", "fexc"]
+needs = { cores = 4 }
+tier = "campaign"
+
 [suite.cases.x87-exact-long]
 params = { count = 15000 }
 launch = { engine.fp = "accurate" }
-tier = "campaign"
