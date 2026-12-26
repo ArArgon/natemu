@@ -196,39 +196,9 @@ static bool FexcApproxScalar(const IR::IROp_Header* IROp) {
 static bool FexcApproxRecp(const IR::IROp_Header* IROp) {
   return IROp->Op == IR::IROps::OP_VFRECP || IROp->Op == IR::IROps::OP_VFRECPSCALARINSERT;
 }
-// I5a: ROUND* with imm8 bit 3 clear (PE when inexact): `frintx`, under the instruction's own rounding mode when it names one
-// (FPCR.RMode switched around it: x2 keeps FPCR, x3 the temporary value). Returns whether to emit frintx.
-bool Arm64JITCore::FexcRoundBegin(IR::RoundMode Mode) {
-  if (!fexc_slice1 || !fexc_round_inexact.count(FexcGuestBase(Entry) + FexcGuest)) return false;
-  // x2/x3 hold the x87 wrapper's saved FPCR/FPSR around an x87 instruction's op (FexcX87Begin): x87 rounding ops (FRNDINT,
-  // FISTP m64) use the host mode only, which switches nothing here.
-  if (Mode != IR::RoundMode::Host && fexc_x87.count(FexcGuestBase(Entry) + FexcGuest)) std::abort();   // a hard check (LOGMAN asserts compile out)
-  if (Mode != IR::RoundMode::Host) {
-    const uint64_t RMode = Mode == IR::RoundMode::Nearest ? 0 : Mode == IR::RoundMode::PosInfinity ? 1 : Mode == IR::RoundMode::NegInfinity ? 2 : 3;
-    if (FexcX87TrapFlags()) {
-      ldr(TMP4.W(), STATE, FEXC_SSE_FPCR_TARGET);
-      and_(ARMEmitter::Size::i64Bit, TMP4, TMP4, ~(uint64_t(3) << 22));
-      if (RMode) orr(ARMEmitter::Size::i64Bit, TMP4, TMP4, RMode << 22);
-      str(TMP4.W(), STATE, FEXC_CUR_FPCR);
-    } else {
-      mrs(TMP3, ARMEmitter::SystemRegister::FPCR);
-      and_(ARMEmitter::Size::i64Bit, TMP4, TMP3, ~(uint64_t(3) << 22));
-      if (RMode) orr(ARMEmitter::Size::i64Bit, TMP4, TMP4, RMode << 22);
-    }
-    msr(ARMEmitter::SystemRegister::FPCR, TMP4);
-  }
-  return true;
-}
-void Arm64JITCore::FexcRoundEnd(IR::RoundMode Mode) {
-  if (Mode != IR::RoundMode::Host) {
-    if (FexcX87TrapFlags()) {
-      ldr(TMP1.W(), STATE, FEXC_SSE_FPCR_TARGET);
-      str(TMP1.W(), STATE, FEXC_CUR_FPCR);
-      msr(ARMEmitter::SystemRegister::FPCR, TMP1);
-    } else {
-      msr(ARMEmitter::SystemRegister::FPCR, TMP3);
-    }
-  }
+// I5a: ROUND* with imm8 bit 3 clear, FISTP m64 and FRNDINT (PE when inexact): whether the op raises it, with a `frintx`.
+bool Arm64JITCore::FexcRoundInexact() {
+  return fexc_slice1 && fexc_round_inexact.count(FexcGuestBase(Entry) + FexcGuest);
 }
 
 // I6: the floating-point ops of an admitted x87 instruction (reduced precision: scalar doubles). Each runs with FPSR cleared

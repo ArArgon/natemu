@@ -363,7 +363,7 @@ inline FexcArg<bool, FEXC_ARG_AVX_GATED> fexc_avx_gated;
 // COMISS/COMISD compare signalling (`fcmpe`: IE for a QNaN too; FEX emits UCOMIS's quiet `fcmp` for both); RCPPS/RCPSS/
 // RSQRTPS/RSQRTSS raise none (FEX divides exactly: FPSR is saved and restored around the op) and get the SDM's fixed results for
 // denormal sources and RCP's tiny results (integer words around the op, shim/fexc_sites.inc FexcApproxScalar); ROUNDPS/PD/SS/SD with imm8
-// bit 3 clear raise PE when inexact (`frintx`, under the instruction's rounding mode when imm8 bit 2 is clear).
+// bit 3 clear raise PE when inexact (`frintx`, into v1 beside the op when imm8 bit 2 is clear).
 inline FexcSetT<uint64_t> fexc_fp_signal, fexc_fp_quiet, fexc_round_inexact;
 // Profile slice1 (M3), recorded by the allowlist: guest RIP of each MOV-family instruction -> its completion record for a
 // device access (shim/fexc_mmio.inc); fexc.cpp attaches it to the instruction's one load or store site.
