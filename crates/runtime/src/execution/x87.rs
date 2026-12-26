@@ -37,6 +37,10 @@ fn set32(at: u32, v: u64) {
 pub(super) fn top() -> u64 {
     get8(frame::X87_TOP) & 7
 }
+/// FCW's rounding and precision control are to nearest and 64 bits: what a unit compiled for a guess takes for granted.
+pub(super) fn standard_control() -> bool {
+    get8(frame::X87_FCW + 1) & 15 == 3
+}
 /// Physical register `r` in the 80-bit format: (significand, sign and exponent).
 pub(super) fn f80(r: u64) -> (u64, u16) {
     let at = page(frame::X87_MM + 16 * (r as u32 & 7));

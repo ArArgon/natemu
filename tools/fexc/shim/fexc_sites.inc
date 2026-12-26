@@ -435,7 +435,12 @@ DEF_OP(FexcX87Guess) {
   const uint32_t V = IROp->C<IR::IROp_FexcX87Guess>()->Value;
   ldrb(TMP1.W(), STATE, offsetof(FEXCore::Core::CPUState, flags) + FEXCore::X86State::X87FLAG_TOP_LOC);
   ldrb(TMP2.W(), STATE, offsetof(FEXCore::Core::CPUState, AbridgedFTW));
+  // (80-bit x87: and FCW's rounding and precision control 0011, which the operations after the test then take for granted)
+  ldrh(TMP3.W(), STATE, offsetof(FEXCore::Core::CPUState, FCW));
   orr(ARMEmitter::Size::i32Bit, TMP1, TMP2, TMP1, ARMEmitter::ShiftType::LSL, 8);
+  eor(ARMEmitter::Size::i32Bit, TMP3, TMP3, 0x300);
+  and_(ARMEmitter::Size::i32Bit, TMP3, TMP3, 0xf00);
+  orr(ARMEmitter::Size::i32Bit, TMP1, TMP1, TMP3, ARMEmitter::ShiftType::LSL, 12);
   sub(ARMEmitter::Size::i32Bit, TMP1, TMP1, V);
   cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, FexcStub(FEXC_SITE_X87GUESS, false));
 }
@@ -511,6 +516,8 @@ DEF_OP(FexcX87Release) {
 template<typename Emit>
 static void FexcF80Emit(uint8_t Function, bool R, const uint32_t (&Regs)[10], Emit&& Word) {
   std::span<const FexcF80Word> W;
+  const bool Standard = Function & 0x40;   // FCW is known: the check of it, a sequence's first words, is left out
+  Function &= 0x3f;
   switch (Function) {
   case 1: W = R ? std::span<const FexcF80Word>(FexcF80R_mul) : FexcF80_mul; break;
   case 2: W = R ? std::span<const FexcF80Word>(FexcF80R_add) : FexcF80_add; break;
@@ -531,6 +538,7 @@ static void FexcF80Emit(uint8_t Function, bool R, const uint32_t (&Regs)[10], Em
   case 21: W = FexcF80_int64_1; break;
   default: std::abort();
   }
+  if (Standard) W = W.subspan(Function <= 5 ? 4 : Function == 8 || Function == 9 ? 3 : 0);
   for (const auto& X : W) {
     uint32_t V = X.Word;
     constexpr uint32_t At[4] = {0, 5, 10, 16};
@@ -559,7 +567,7 @@ DEF_OP(FexcF80R) {
   const uint32_t T[10] = {GetReg(Op->T0).Idx(), GetReg(Op->T1).Idx(), GetReg(Op->T2).Idx(), GetReg(Op->T3).Idx(), 0, 0,
                           GetReg(Op->ASig).Idx(), GetReg(Op->ASe).Idx(), GetReg(Op->BSig).Idx(), GetReg(Op->BSe).Idx()};
   FexcF80Emit(Op->Function, true, T, [&](uint32_t W) { dc32(W); });
-  if (Op->Function <= 3) {
+  if ((Op->Function & 0x3f) <= 3) {
     fmov(ARMEmitter::Size::i64Bit, GetVReg(Node).D(), GetReg(Op->T0));
     ins(ARMEmitter::SubRegSize::i64Bit, GetVReg(Node), 1, GetReg(Op->T1));
   } else mov(GetVReg(Node).Q(), VTMP1.Q());

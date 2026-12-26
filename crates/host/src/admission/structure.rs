@@ -3883,16 +3883,20 @@ impl Verifier<'_> {
                 X87GUESS => {
                     // M2 task 4, a unit compiled for an x87 stack top and tag byte: `ldrb w0, [x28, #TOP]; ldrb w1, [x28, #FTW];
                     // orr w0, w1, w0, lsl #8; sub w0, w0, #V; cbnz w0, stub`.
-                    let ok = c.cond == Some(CBNZ_W) && c.start == c.end && words(4).is_some_and(|w| {
+                    // (80-bit x87: and FCW's rounding and precision control, `ldrh w2, [x28, #FCW]; eor w2, w2, #0x300; and w2, w2,
+                    // #0xf00; orr w0, w0, w2, lsl #12`.)
+                    let ok = c.cond == Some(CBNZ_W) && c.start == c.end && words(8).is_some_and(|w| {
                         w[0] == ldr_state(1, 0, frame::X87_TOP)
                             && w[1] == ldr_state(1, 1, frame::X87_FTW)
-                            && w[2] == 0x2a00_2020
-                            && w[3] & 0xffc0_03ff == 0x5100_0000
+                            && w[2] == 0x7940_0382 | (frame::X87_FCW / 2) << 10
+                            && w[3] == 0x2a00_2020
+                            && w[4..7] == [0x5218_0442, 0x1218_0c42, 0x2a02_3000]
+                            && w[7] & 0xffc0_03ff == 0x5100_0000
                     });
                     if !ok {
                         return fail();
                     }
-                    c.start - 16
+                    c.start - 32
                 }
                 X87TAG => {
                     // M2 task 4, an x87 instruction's stack check: `lsr w0, wF, wI; tbz|tbnz w0, #0, stub`.
