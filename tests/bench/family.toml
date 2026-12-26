@@ -482,6 +482,13 @@ params = { bench = "zstd", vcpus = 1, sample_us = 250 }
 [suite.cases.guest-zstd-sample.launch]
 engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
 
+[suite.cases.guest-cray32-small-sample]
+driver = "profile_drivers:Sample"
+uses = ["natemu", "fexc", "bench-image", "profile-runtime", "kernel-symbols"]
+params = { bench = "cray32-small", vcpus = 1, sample_us = 250 }
+[suite.cases.guest-cray32-small-sample.launch]
+engine = { fexc = "{fexc}", runtime = "{runtime_profile}", compile_cache = "off" }
+
 [suite.cases.guest-startup32-sample]
 driver = "profile_drivers:Sample"
 uses = ["natemu", "fexc", "bench-image", "profile-runtime", "kernel-symbols"]

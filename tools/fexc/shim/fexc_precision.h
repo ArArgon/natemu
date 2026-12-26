@@ -534,7 +534,7 @@ inline bool Commits(FEXCore::IR::IROps Op) {
   case OP_CONDSUBNZCV: case OP_ADCWITHFLAGS: case OP_ADCZEROWITHFLAGS: case OP_SBBWITHFLAGS: case OP_ADCNZCV: case OP_SBBNZCV:
   case OP_SUBWITHFLAGS: case OP_CMPPAIRZ: case OP_SUBNZCV: case OP_ANDWITHFLAGS: case OP_TESTNZ: case OP_TESTZ: case OP_SHIFTFLAGS:
   case OP_ROTATEFLAGS: case OP_FEXCFLUSH: case OP_FEXCSEGMENTBASE: case OP_FEXCGATHERLOAD: case OP_FEXCMASKLOAD:
-  case OP_FEXCF80: case OP_FEXCF80WIDE: case OP_FEXCF80INT: return false;   // (F80: sticky flags only, reported by the next x87 instruction)
+  case OP_FEXCF80: case OP_FEXCF80R: case OP_FEXCF80RINT: case OP_FEXCF80WIDE: case OP_FEXCF80INT: return false;   // (F80: sticky flags only, reported by the next x87 instruction)
       // (the operand check of a limited FS or GS: a fault point, no effect)
   default: return HasSideEffects(Op);
   }

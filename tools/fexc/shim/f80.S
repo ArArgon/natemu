@@ -22,6 +22,16 @@
 #define wD CAT(w,T3)
 #define xE CAT(x,T4)
 #define xF CAT(x,T5)
+// REG (32-bit code): the operands are (significand, sign and exponent) in general registers, a = (I0, I1), b = (I2, I3).
+#ifdef REG
+#define NAME(n) f80r_##n
+#define xIA CAT(x,I0)
+#define wIA CAT(w,I1)
+#define xIAe CAT(x,I1)
+#define xIB CAT(x,I2)
+#define wIB CAT(w,I3)
+#define xIBe CAT(x,I3)
+#endif
 #define FCW 0x4b0
 #define EXC 0x4b4
 
@@ -52,15 +62,34 @@ _\name\()_end:
 #ifdef TEST
         mov     x17, #1
 #else
+#ifdef REG
+        fmov    d0, xIA
+        mov     v0.d[1], xIAe
+        fmov    d1, xIB
+        mov     v1.d[1], xIBe
+#endif
         movz    w0, #\code
         svc     #7
 #endif
 .endm
-.macro UNPACK
+.macro UNPACKA
+#ifdef REG
+        mov     x0, xIA
+        mov     w1, wIA
+#else
         fmov    x0, d0
         umov    w1, v0.h[4]
+#endif
+.endm
+.macro UNPACK
+        UNPACKA
+#ifdef REG
+        mov     x2, xIB
+        mov     w3, wIB
+#else
         fmov    x2, d1
         umov    w3, v1.h[4]
+#endif
         and     wA, w1, #0x7fff
         and     wB, w3, #0x7fff
 .endm
@@ -449,45 +478,57 @@ BEGIN f80_sqrt
 8:
 FINISH f80_sqrt
 
-// A double in d0 to 80 bits in v0.
-.macro LOADF ebits, mbits, bias, max, code
-        cbz     w1, 20f
-        eor     w3, w1, #\max
-        cbz     w3, 9f
-        orr     x0, x0, #0x8000000000000000
-        mov     w3, #\bias
-        add     w1, w1, w3
-        orr     w1, w1, w2, lsl #15
-        fmov    d0, x0
-        mov     v0.d[1], x1
+// A double or float in d0 to 80 bits, in (T0, T1); an exponent field in the middle half or a zero.
+.macro LOADF ebits, mbits, bias_hi, bias_lo, mid, code
+        add     w2, w1, #\mid
+        tbz     w2, #(\ebits - 1), 20f
+        tbnz    w2, #\ebits, 20f
+        orr     xA, x0, #0x8000000000000000
+        add     w1, w1, #\bias_hi, lsl #12
+        add     w1, w1, #\bias_lo
+21:     bfi     w1, w3, #15, #1
+        mov     wB, w1
         b       8f
-20:     cbnz    x0, 9f
-        lsl     x1, x2, #15
-        movi    d0, #0
-        mov     v0.d[1], x1
+.endm
+.macro LOADZ code
+20:     orr     x2, x0, x1
+        cbnz    x2, 9f
+        mov     xA, #0
+        lsl     wB, w3, #15
         b       8f
 9:      SLOW    \code
+#ifndef TEST
+        fmov    xA, d0
+        umov    wB, v0.h[4]
+#endif
 8:
+#ifdef TEST
+        cbnz    x17, 7f
+        fmov    d0, xA
+        mov     v0.d[1], xB
+7:
+#endif
 .endm
 BEGIN f80_ld64
         fmov    x0, d0
         ubfx    x1, x0, #52, #11
-        lsr     x2, x0, #63
+        lsr     x3, x0, #63
         ubfiz   x0, x0, #11, #52
-        LOADF   11, 52, 15360, 0x7ff, 6
+        LOADF   11, 52, 3, 0xc00, 0x200, 6
+        LOADZ   6
 FINISH f80_ld64
 BEGIN f80_ld32
         fmov    w0, s0
         ubfx    x1, x0, #23, #8
-        lsr     w2, w0, #31
+        lsr     w3, w0, #31
         ubfiz   x0, x0, #40, #23
-        LOADF   8, 23, 16256, 0xff, 7
+        LOADF   8, 23, 3, 0xf80, 0x40, 7
+        LOADZ   7
 FINISH f80_ld32
 
 .macro STOREF shift, mbits, bias, lim, code
         CONTROL_RC 9f
-        fmov    x0, d0
-        umov    w1, v0.h[4]
+        UNPACKA
         and     wA, w1, #0x7fff
         tbz     x0, #63, 20f
         mov     wB, #\bias + 1
@@ -583,8 +624,7 @@ FINISH f80_cmp
 
 // v0 to an integer in x0 (rounding control nearest or toward zero; the truncating forms ignore it).
 .macro TOINT lim, trunc, code
-        fmov    x0, d0
-        umov    w1, v0.h[4]
+        UNPACKA
         and     wA, w1, #0x7fff
 .if \trunc
         mov     w3, #3
