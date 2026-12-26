@@ -20,6 +20,11 @@ fn main() {
             sources.push(p);
         }
     }
+    // (not in FEX's list: it never converts a float NaN there)
+    let nan = external.join("SoftFloat-3e/src/s_f32UIToCommonNaN.c");
+    if nan.exists() && !sources.contains(&nan) {
+        sources.push(nan);
+    }
     sources.sort();
     for s in &sources {
         let o = out.join(s.with_extension("o").file_name().unwrap());

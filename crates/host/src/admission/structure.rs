@@ -193,7 +193,7 @@ impl Insn {
                 ..
             } => bit(rs) | bit(rs + 1),
             Insn::Svc(svc::DIV_U | svc::DIV_S) => 0b111, // the division's contract: x0-x2 change
-            Insn::Svc(svc::STRING) => 0b1, // the string compare's: w0 (`#X87` changes no register)
+            Insn::Svc(svc::STRING | svc::F80) => 0b1, // the string compare's: w0 (`#X87` changes no register)
             _ => 0,
         }
     }
@@ -2124,7 +2124,7 @@ impl<'a> Verifier<'a> {
                 }
                 Insn::Literal { .. } if shape => return fail(at, "literal load"),
                 // Division `svc`s are checked below, link points' by `exits`.
-                Insn::Svc(svc::LINK | svc::DIV_U | svc::DIV_S | svc::X87 | svc::STRING) => {}
+                Insn::Svc(svc::LINK | svc::DIV_U | svc::DIV_S | svc::X87 | svc::STRING | svc::F80) => {}
                 Insn::Svc(_) => return fail(at, "svc"),
                 Insn::Brk
                     if shape
