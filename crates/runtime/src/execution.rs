@@ -894,14 +894,16 @@ fn first_test_fires(block: &Block) -> bool {
         // SAFETY: the frame page is mapped EL1 read/write at FRAME_VA; the byte lies inside it.
         object::kind::DENORM => unsafe { (FRAME_VA as *const u8).add(frame::DE_PENDING as usize).read_volatile() != 0 },
         object::kind::X87GUESS => {
-            let guess = (0..16)
+            let eighty = x87::eighty();
+            let before = if eighty { 0x2a02_3000 } else { 0x2a00_2020 }; // (the `orr` before the `sub`)
+            let guess = (0..if eighty { 16 } else { 12 })
                 .map(|k| x.insn_native_offset + 4 * k)
                 .take_while(|&o| o + 4 < x.native_offset)
-                .find(|&o| word(o) == 0x2a02_3000 && word(o + 4) & 0xffc0_03ff == 0x5100_0000)
+                .find(|&o| word(o) == before && word(o + 4) & 0xffc0_03ff == 0x5100_0000)
                 .map(|o| u64::from(word(o + 4) >> 10 & 0xfff));
             // (The two bytes as the test reads them.)
             let byte = |at: u32| unsafe { u64::from((FRAME_VA as *const u8).add(at as usize).read_volatile()) };
-            guess != Some(byte(frame::X87_TOP) << 8 | byte(frame::X87_FTW)) || !x87::standard_control()
+            guess != Some(byte(frame::X87_TOP) << 8 | byte(frame::X87_FTW)) || eighty && !x87::standard_control()
         }
         _ => false,
     })
@@ -3974,7 +3976,7 @@ unsafe fn try_ask_opts(
     };
     if block && s.cpu.code_mode() == Some(CodeMode::Compat32) {
         let (word, bit) = natemu_abi::execution::cache::x87_varied_bit(s.cpu.rip);
-        if cache::control().x87_varied[word] & bit == 0 && x87::standard_control() {
+        if cache::control().x87_varied[word] & bit == 0 && (!x87::eighty() || x87::standard_control()) {
             let byte = |at: u32| u64::from(unsafe { (FRAME_VA as *const u8).add(at as usize).read_volatile() });
             s.x87_guess = 0x1000 | (byte(frame::X87_TOP) & 7) << 8 | byte(frame::X87_FTW);
         }

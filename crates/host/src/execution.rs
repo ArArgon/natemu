@@ -3990,7 +3990,7 @@ impl Answer {
 }
 /// The number of fexc's gating arguments (`FEXC_ARG_*`, [`Compiler::gating`]): the low bits of its `args_read`. The next
 /// bit is the x87 guess's, which is not one of them: 32-bit code's answers carry it in their tagged RIP ([`tag32`]).
-pub(crate) const GATING: usize = 15;
+pub(crate) const GATING: usize = 16;
 /// M2 reuse: the kept answers' RIP of 32-bit code, tagged in its upper half, which a 32-bit address leaves free, with
 /// everything of the request that 64-bit code has not: bit 62 (32-bit code; with bit 63 clear, so no canonical address:
 /// 64-bit code also runs below 4 GiB, and never shares an entry), the null FS, GS, DS and ES (bits 32 to 35), the limited
@@ -5512,6 +5512,7 @@ struct X87Gating {
     daz: bool,
     ftz: bool,
     accurate: bool,
+    x87_80: bool,
 }
 
 impl X87Gating {
@@ -5530,6 +5531,7 @@ impl X87Gating {
             daz: exec::daz_key(cpu.mxcsr, cpu.no_afp != 0) != 0,
             ftz: exec::ftz_key(cpu.mxcsr, cpu.no_afp != 0) != 0,
             accurate: exec::accurate_key(cpu.accurate_fp, cpu.no_afp) != 0,
+            x87_80: exec::x87_80_key(cpu.accurate_fp) != 0,
         }
     }
     #[cfg(test)]
@@ -5559,6 +5561,9 @@ impl X87Gating {
         }
         if self.accurate {
             args.push("--accurate".into());
+        }
+        if self.x87_80 {
+            args.push("--x87-80".into());
         }
         args
     }
@@ -5787,7 +5792,7 @@ impl Compiler {
     }
     /// The gating arguments' values, in fexc's `FEXC_ARG_*` order: SSE, AVX, alignment, x87, WAIT, x87 FPCR, (I5c) the
     /// unmasked SIMD and x87 exceptions, (perf chunk 15) CPL 0 and the inline TSC, (perf chunk 26) bulk REP STOS, and
-    /// (AFP fallback chunk 3a) DAZ and effective FTZ, (AFP accurate plan chunk 1) accurate mode, and `--push-run`. With the
+    /// (AFP fallback chunk 3a) DAZ and effective FTZ, (AFP accurate plan chunk 1) accurate mode, `--push-run`, and 80-bit x87. With the
     /// block limit, the RIP's half and page offset, the bytes read (the key), the features (one map per feature set) and
     /// 32-bit code's tag ([`Compiler::at`]) that is every part of a request ([`Compiler::body_with`]).
     fn gating(&self) -> [u64; GATING] {
@@ -5809,6 +5814,7 @@ impl Compiler {
                 x.ftz.into(),
                 x.accurate.into(),
                 self.push_run.into(),
+                x.x87_80.into(),
             ];
         }
         let flag = |a: &str| u64::from(self.x87.iter().any(|x| x == a));
@@ -5837,6 +5843,7 @@ impl Compiler {
             flag("--ftz"),
             flag("--accurate"),
             self.push_run.into(),
+            flag("--x87-80"),
         ]
     }
     /// `rip` as the answers table holds it: 32-bit code's with the request's null segments, as [`Compiler::body_with`]
@@ -6644,6 +6651,9 @@ impl Compiler {
             }
             if x.accurate {
                 arg(body, b"--accurate");
+            }
+            if x.x87_80 {
+                arg(body, b"--x87-80");
             }
         } else {
             for a in &self.x87 {

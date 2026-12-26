@@ -120,88 +120,59 @@ pub fn from_f80(mant: u64, se: u16, rc: u64) -> u64 {
 /// Preserves the sign of zero (`-0` -> `-0.0`); bits 6:0 of byte 9 are ignored (SDM Vol.2 `FBLD`). Non-BCD nibbles
 /// (`A..F`) follow hardware/FEX weighted digit accumulation without overflowing `u64`.
 pub fn from_bcd(bytes: [u8; 10], rc: u64) -> u64 {
-    let neg = bytes[9] & 0x80 != 0;
-    let mut mag: u64 = 0;
-    for &b in bytes[..9].iter().rev() {
-        mag = mag * 100 + u64::from(b >> 4) * 10 + u64::from(b & 0xf);
-    }
+    let (mant, se) = bcd_f80(bytes);
+    from_f80(mant, se, rc)
+}
+/// The packed BCD integer in the 80-bit format, which holds all 18 digits exactly.
+pub fn bcd_f80(bytes: [u8; 10]) -> (u64, u16) {
+    let sign = u16::from(bytes[9] >> 7) << 15;
+    let mag = bytes[..9].iter().rev().fold(0u64, |m, &b| m * 100 + u64::from(b >> 4) * 10 + u64::from(b & 0xf));
     if mag == 0 {
-        return u64::from(neg) << 63;
+        return (0, sign);
     }
     let lz = mag.leading_zeros();
-    let mant = mag << lz;
-    let se = (u16::from(neg) << 15) | (16383 + 63 - lz as u16);
-    from_f80(mant, se, rc)
+    (mag << lz, sign | (16383 + 63 - lz as u16))
 }
 
 /// A double converted to an 80-bit packed BCD integer (`FBSTP m80bcd`) under rounding control `rc` (FCW.RC).
 /// Returns `(bytes, flags, c1)` where `flags` uses [`flag`] bits (`IE` for NaN/Inf/out-of-range, `PE` when rounded)
 /// and `c1` is set iff inexact and rounded away from zero (increased magnitude; SDM Vol.2 `FBSTP`).
 pub fn to_bcd(d: u64, rc: u64) -> ([u8; 10], u32, bool) {
-    let neg = d >> 63 != 0;
-    let exp = (d >> 52 & 0x7ff) as i32;
-    let frac = d & ((1 << 52) - 1);
-    if exp == 0x7ff {
+    let (mant, se) = to_f80(d);
+    f80_bcd(mant, se, rc)
+}
+/// [`to_bcd`] of an 80-bit value; an unsupported encoding is invalid.
+pub fn f80_bcd(mant: u64, se: u16, rc: u64) -> ([u8; 10], u32, bool) {
+    let neg = se >> 15 != 0;
+    let e = i32::from(se & 0x7fff) - 16383;
+    if e >= 60 || (e > -16383 && mant >> 63 == 0) {
         return (BCD_INDEFINITE, IE, false);
     }
-    if exp == 0 && frac == 0 {
-        let mut out = [0u8; 10];
-        if neg {
-            out[9] = 0x80;
-        }
-        return (out, 0, false);
-    }
-    let (mag, flags, c1) = if exp < 1023 {
-        // 0 < |d| < 1: always inexact; magnitude rounds to 0 or 1.
-        let gt_half = exp == 1022 && frac != 0;
-        let round_up = match rc {
-            0 => gt_half, // 0 is even, so exact +-0.5 rounds to +-0
+    // The integer part, the bit below it and whether anything lies below that.
+    let (whole, half, rest) = match e {
+        0..=59 => (mant >> (63 - e), mant >> (62 - e) & 1 != 0, mant << e << 2 != 0),
+        -1 => (0, true, mant << 1 != 0),
+        _ => (0, false, mant != 0),
+    };
+    let inexact = half || rest;
+    let up = inexact
+        && match rc {
+            0 => half && (rest || whole & 1 != 0),
             1 => neg,
             2 => !neg,
             _ => false,
         };
-        (u64::from(round_up), PE, round_up)
-    } else {
-        let e = exp - 1023;
-        if e >= 60 {
-            return (BCD_INDEFINITE, IE, false);
-        }
-        let sig = (1u64 << 52) | frac;
-        if e >= 52 {
-            let mag = sig << (e - 52);
-            if mag > BCD_MAX {
-                return (BCD_INDEFINITE, IE, false);
-            }
-            (mag, 0, false)
-        } else {
-            let shift = 52 - e;
-            let int_part = sig >> shift;
-            let rem = sig & ((1u64 << shift) - 1);
-            if rem == 0 {
-                (int_part, 0, false)
-            } else {
-                let half = 1u64 << (shift - 1);
-                let round_up = match rc {
-                    0 => rem > half || (rem == half && int_part & 1 != 0),
-                    1 => neg,
-                    2 => !neg,
-                    _ => false,
-                };
-                (int_part + u64::from(round_up), PE, round_up)
-            }
-        }
-    };
+    let mut mag = whole + u64::from(up);
+    if mag > BCD_MAX {
+        return (BCD_INDEFINITE, IE, false);
+    }
     let mut out = [0u8; 10];
-    let mut v = mag;
-    for byte in &mut out[..9] {
-        let pair = (v % 100) as u8;
-        v /= 100;
-        *byte = ((pair / 10) << 4) | (pair % 10);
+    for b in &mut out[..9] {
+        *b = (mag % 10) as u8 | ((mag / 10 % 10) as u8) << 4;
+        mag /= 100;
     }
-    if neg {
-        out[9] = 0x80;
-    }
-    (out, flags, c1)
+    out[9] = u8::from(neg) << 7;
+    (out, if inexact { PE } else { 0 }, up)
 }
 
 // I6b: the transcendental, remainder, scale and extract instructions (D9 F0..FF), run whole by the resident (`svc #X87`,

@@ -1087,6 +1087,7 @@ inline bool Cut(const Frontend::Decoder::DecodedBlockStatus status, bool last, b
     if (v.x87 == 1) {   // I6: FSW exception flags from FPSR, the x87 FPCR; FCOM forms and FTST signal, FIST/FRNDINT raise PE
       const uint8_t m = d.ModRM, r = (m >> 3) & 7;
       fexc_x87.insert(rip);
+      (void)bool(fexc_x87_80);   // (every x87 instruction's code depends on it)
       const bool memory = (m >> 6) != 3;
       const bool fcom_m = memory && (op == 0xD8 || op == 0xDA || op == 0xDC || op == 0xDE) && (r == 2 || r == 3);   // fcom(p)/ficom(p) m
       const bool fcom_r = !memory && ((op == 0xD8 && (r == 2 || r == 3)) || (op == 0xDE && m == 0xD9) || ((op == 0xDB || op == 0xDF) && r == 6));

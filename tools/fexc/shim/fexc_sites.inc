@@ -436,11 +436,13 @@ DEF_OP(FexcX87Guess) {
   ldrb(TMP1.W(), STATE, offsetof(FEXCore::Core::CPUState, flags) + FEXCore::X86State::X87FLAG_TOP_LOC);
   ldrb(TMP2.W(), STATE, offsetof(FEXCore::Core::CPUState, AbridgedFTW));
   // (80-bit x87: and FCW's rounding and precision control 0011, which the operations after the test then take for granted)
-  ldrh(TMP3.W(), STATE, offsetof(FEXCore::Core::CPUState, FCW));
+  if (fexc_x87_80) ldrh(TMP3.W(), STATE, offsetof(FEXCore::Core::CPUState, FCW));
   orr(ARMEmitter::Size::i32Bit, TMP1, TMP2, TMP1, ARMEmitter::ShiftType::LSL, 8);
-  eor(ARMEmitter::Size::i32Bit, TMP3, TMP3, 0x300);
-  and_(ARMEmitter::Size::i32Bit, TMP3, TMP3, 0xf00);
-  orr(ARMEmitter::Size::i32Bit, TMP1, TMP1, TMP3, ARMEmitter::ShiftType::LSL, 12);
+  if (fexc_x87_80) {
+    eor(ARMEmitter::Size::i32Bit, TMP3, TMP3, 0x300);
+    and_(ARMEmitter::Size::i32Bit, TMP3, TMP3, 0xf00);
+    orr(ARMEmitter::Size::i32Bit, TMP1, TMP1, TMP3, ARMEmitter::ShiftType::LSL, 12);
+  }
   sub(ARMEmitter::Size::i32Bit, TMP1, TMP1, V);
   cbnz_OrRestart(ARMEmitter::Size::i32Bit, TMP1, FexcStub(FEXC_SITE_X87GUESS, false));
 }

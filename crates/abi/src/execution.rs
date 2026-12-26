@@ -5255,7 +5255,8 @@ pub struct Cpu {
     /// AFP accurate plan chunk 1: 1 when the process runs in accurate floating-point mode (`--fp accurate`, `NATEMU_FP`), on
     /// every host: the mode itself, 0 in fast mode and for every `Cpu` built before the probe ran. Set once per vCPU from the
     /// compiler's mode in `execution::run`, beside [`Self::no_afp`]; never written by the resident, carried by every copy of the
-    /// bank. The code differs only where the mode meets a host without AFP ([`accurate_key`], `code_context` bit 32), and the
+    /// bank. SIMD code differs only where the mode meets a host without AFP ([`accurate_key`], `code_context` bit 32), x87 code on
+    /// every host ([`x87_80_key`], bit 37), and the
     /// program driver reports it as `fp`.
     pub accurate_fp: u64,
     /// Times a block's stack alignment check (fexc `--push-run`: one `and x0, xS, #7; cbnz` for a run of stack stores) found
@@ -5347,6 +5348,11 @@ pub const FP_FAST_IOE: u64 = 4;
 /// `--accurate` is sent exactly then. The one place the two inputs meet.
 pub const fn accurate_key(accurate_fp: u64, no_afp: u64) -> u64 {
     (accurate_fp & 1 != 0 && no_afp != 0) as u64
+}
+/// 80-bit x87: 1 in accurate mode, on every host: [`Cpu::code_context`] bit 37, and fexc's `--x87-80` is sent exactly then. The page's
+/// x87 registers then hold 80-bit values (10 bytes of each 16-byte slot), else doubles.
+pub const fn x87_80_key(accurate_fp: u64) -> u64 {
+    accurate_fp & 1
 }
 /// AFP fallback chunk 3a: 1 when `no_afp` and MXCSR.DAZ is set, else 0. Part of [`Cpu::code_context`] (bit 30) and fexc's `--daz`:
 /// without AFP, code for DAZ flushes its FP source operands in software.
@@ -5456,7 +5462,8 @@ pub const X87_FPCR_EXPLICIT: u64 = 1 << 32;
 /// neither the rounding control nor MXCSR's flush bits key the code, and FLDCW is translated. Fast x87 without AFP: the same
 /// on a host without AFP in fast mode (fexc's `FexcX87Exact`: only accurate mode keeps the per-operation wrapper there).
 pub const fn x87_fpcr(fcw: u64, mxcsr: u64, no_afp: bool, mode: u64) -> u64 {
-    if accurate_key(mode, no_afp as u64) == 0 && x87_unmasked(fcw) == 0 {
+    // (80-bit x87 runs in integer registers: no FPCR.)
+    if x87_80_key(mode) != 0 || x87_unmasked(fcw) == 0 {
         return 0;
     }
     let afp = if no_afp { 0 } else { 1 << 1 | 1 << 2 };
@@ -5725,8 +5732,8 @@ pub enum InterpretedMode {
     Compat32 = 5,
 }
 
-/// [`Cpu::code_context`] uses bits 0 to 36 only ([`CODE_CONTEXT_BITS`]; its code mode field, bits 4:2, holds 0 to 3).
-pub const CODE_CONTEXT_BITS: u32 = 37;
+/// [`Cpu::code_context`] uses bits 0 to 37 only ([`CODE_CONTEXT_BITS`]; its code mode field, bits 4:2, holds 0 to 3).
+pub const CODE_CONTEXT_BITS: u32 = 38;
 /// M2 Part 2: the bit every context of a boot-time interpreter record has and no [`Cpu::code_context`] has, so a lookup in
 /// translatable state never finds one ([`interpreted_context`]).
 pub const INTERPRETED_CONTEXT: u64 = 1 << 63;
@@ -5936,7 +5943,9 @@ impl Cpu {
             | bit(self.limited_segment(SREG_FS), 34)
             | bit(self.limited_segment(SREG_GS), 35)
             // CPL-3 inline RDTSC: keyed on CR4.TSD at CPL 3 so RDTSC raises #GP(0) when TSD = 1.
-            | bit(self.cpl == 3 && self.cr4 & CR4_TSD != 0, 36);
+            | bit(self.cpl == 3 && self.cr4 & CR4_TSD != 0, 36)
+            // 80-bit x87: accurate mode, on every host.
+            | x87_80_key(self.accurate_fp) << 37;
         word
     }
 }

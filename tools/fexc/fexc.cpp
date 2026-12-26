@@ -504,7 +504,7 @@ static void ResetGlobals() {
   fexc_rip_relative.clear(); fexc_target_check.clear(); fexc_div_width.clear(); fexc_movs.clear(); fexc_lock_cas.clear();
   fexc_align16.clear(); fexc_align32.clear(); fexc_avx_gated = false; fexc_sse_gated = false; fexc_alignment_gated = false; fexc_fp_signal.clear(); fexc_fp_quiet.clear(); fexc_round_inexact.clear(); fexc_mmio.clear();
   fexc_x87_gated = false; fexc_wait_gated = false; fexc_cpl0 = false; fexc_tsc = false; fexc_bulk = false; fexc_no_bulk_movs = false; fexc_no_inline_gather = false; fexc_no_inline_maskmov = false; fexc_fp_trap_flags = false; fexc_string_svc = false; fexc_x87_fpcr = 0; fexc_x87.clear();
-  fexc_simd_unmasked = 0; fexc_x87_unmasked = 0; fexc_x87_guess = 0; fexc_daz = false; fexc_ftz = false; fexc_no_afp = false; fexc_accurate = false; fexc_x87_waiting.clear(); fexc_x87_store.clear(); fexc_x87_m32.clear(); fexc_x87_length.clear(); fexc_ldmxcsr_length.clear(); fexc_x87_quiet.clear(); fexc_x87_int_pair.clear(); fexc_x87_fp.clear(); fexc_x87_hold.clear(); fexc_x87_hold_wanted = fexc_x87_held = fexc_x87_fp_seen = fexc_x87_hold_missing = fexc_x87_hold_all = false; fexc_simd_checked.clear(); fexc_simd_de_masked.clear(); fexc_x87_extra.clear(); FexcKeepList.clear();
+  fexc_simd_unmasked = 0; fexc_x87_unmasked = 0; fexc_x87_guess = 0; fexc_daz = false; fexc_ftz = false; fexc_no_afp = false; fexc_accurate = false; fexc_x87_80 = false; fexc_x87_waiting.clear(); fexc_x87_store.clear(); fexc_x87_m32.clear(); fexc_x87_length.clear(); fexc_ldmxcsr_length.clear(); fexc_x87_quiet.clear(); fexc_x87_int_pair.clear(); fexc_x87_fp.clear(); fexc_x87_hold.clear(); fexc_x87_hold_wanted = fexc_x87_held = fexc_x87_fp_seen = fexc_x87_hold_missing = fexc_x87_hold_all = false; fexc_simd_checked.clear(); fexc_simd_de_masked.clear(); fexc_x87_extra.clear(); FexcKeepList.clear();
   fexc_args_read = 0; Extent = 0; fexc_null_segments = 0; fexc_limited_segments = 0; fexc_x87_run = FEXC_RUN_CLOSED; fexc_probe_branches.clear();
   fexc_region = false; fexc_region_cut = false; fexc_region_edges.clear(); fexc_region_stop_guest_offs.clear(); fexc_region_limit_links = false; fexc_region_link_targets.clear(); fexc_region_link_calls.clear(); fexc_region_stop_blocks.clear(); fexc_region_stops.clear();
   fexc_region_pin_count = 0; std::memset(fexc_region_xmm_to_pin, -1, sizeof(fexc_region_xmm_to_pin));
@@ -528,7 +528,7 @@ struct Setup {
   std::vector<std::pair<std::string, bool>> overrides;
   std::vector<std::pair<std::string, std::string>> configs;   // --config NAME=VALUE, applied after fexc's own Config::Set calls
   // The gating arguments (shim FexcArg values; Arm sets them for each request).
-  bool sse_gated = false, avx_gated = false, alignment_gated = false, x87_gated = false, wait_gated = false, cpl0 = false, tsc = false, bulk = false, no_bulk_movs = false, no_inline_gather = false, no_inline_maskmov = false, fp_trap_flags = false, string_svc = false, daz = false, ftz = false, accurate = false, push_run = false, narrow_cmp = false;
+  bool sse_gated = false, avx_gated = false, alignment_gated = false, x87_gated = false, wait_gated = false, cpl0 = false, tsc = false, bulk = false, no_bulk_movs = false, no_inline_gather = false, no_inline_maskmov = false, fp_trap_flags = false, string_svc = false, daz = false, ftz = false, accurate = false, x87_80 = false, push_run = false, narrow_cmp = false;
   uint64_t x87_fpcr = 0, simd_unmasked = 0, x87_unmasked = 0, x87_guess = 0;
   uint8_t limited_segments = 0;   // M2 checkpoint C (--fs-limited 1, --gs-limited 2): 32-bit code only
   uint8_t null_segments = 0;   // M2 task 3a (--fs-null 1, --gs-null 2, --ds-null 4, --es-null 8): 32-bit code only
@@ -608,6 +608,7 @@ static int ParseArgs(const std::vector<std::string>& args, Setup& s, bool serve)
     else if (a == "--daz") s.daz = true;               // slice1 (AFP fallback 3a): MXCSR.DAZ, without AFP only
     else if (a == "--ftz") s.ftz = true;               // slice1 (AFP fallback 3a): FTZ with UM masked, without AFP only
     else if (a == "--accurate") s.accurate = true;     // slice1 (AFP accurate plan 1): accurate FP mode, without AFP only
+    else if (a == "--x87-80") s.x87_80 = true;         // slice1: x87 in 80 bits (accurate mode), not in doubles
     else if (a == "--feature") { std::string v = next(); auto eq = v.find('='); if (eq == std::string::npos) return Fail("--feature NAME=0|1"); s.overrides.push_back({v.substr(0, eq), v.substr(eq + 1) != "0"}); }
     else if (a == "--config") { std::string v = next(); auto eq = v.find('='); Config::ConfigOption o; if (eq == std::string::npos || !ConfigOptionByName(v.substr(0, eq), o)) return Fail("--config NAME=VALUE (NAME: a FEX config option, e.g. X87REDUCEDPRECISION)"); s.configs.push_back({v.substr(0, eq), v.substr(eq + 1)}); }
     else if (a == "--out") s.out = next();
@@ -628,17 +629,18 @@ static int ParseArgs(const std::vector<std::string>& args, Setup& s, bool serve)
   if (!s.region_cuts.empty() && !st.region) return Fail("--region-cuts requires --region");
   if (s.slice1 && s.sparse_flag) return Fail("profile slice1 needs the dense PC table (sites would be attributed to the previous instruction)");
   if (s.slice1 && (st.tso || st.multiblock || st.end_marker)) return Fail("profile slice1 fixes TSO emulation off, multiblock off and no end marker");
-  for (auto& c : s.configs) {   // slice1 (I6): x87 runs in reduced precision only (the resident's state model is doubles)
+  for (auto& c : s.configs) {   // slice1: `--x87-80` alone chooses the x87 precision (the resident's state model is the same one)
     Config::ConfigOption o;
-    if (s.slice1 && ConfigOptionByName(c.first, o) && o == Config::CONFIG_X87REDUCEDPRECISION && c.second != "0")
-      return Fail("profile slice1 fixes X87REDUCEDPRECISION=0");
+    if (s.slice1 && ConfigOptionByName(c.first, o) && o == Config::CONFIG_X87REDUCEDPRECISION && c.second != (s.x87_80 ? "0" : "1"))
+      return Fail("profile slice1: --x87-80 chooses X87REDUCEDPRECISION");
   }
   s.sets = {
     {Config::CONFIG_IS64BIT_MODE, s.bitness == 64 ? "1" : "0"}, {Config::CONFIG_DISABLETELEMETRY, "1"},
     {Config::CONFIG_MULTIBLOCK, st.multiblock ? "1" : "0"}, {Config::CONFIG_TSOENABLED, st.tso ? "1" : "0"},
     {Config::CONFIG_VECTORTSOENABLED, st.tso ? "1" : "0"}, {Config::CONFIG_MEMCPYSETTSOENABLED, st.tso ? "1" : "0"}};
-  // slice1 (I6): x87 in FEX's reduced-precision mode (doubles; owner direction, boot-features plan I6).
-  if (s.slice1) s.sets.push_back({Config::CONFIG_X87REDUCEDPRECISION, "0"});
+  // slice1 (I6): x87 in FEX's reduced-precision mode (doubles; owner direction, boot-features plan I6); with `--x87-80` (accurate
+  // mode) in 80 bits, by the integer code of shim/f80.S.
+  if (s.slice1) s.sets.push_back({Config::CONFIG_X87REDUCEDPRECISION, s.x87_80 ? "0" : "1"});
   for (auto& c : s.configs) { Config::ConfigOption o; ConfigOptionByName(c.first, o); s.sets.push_back({o, c.second}); }
   return 0;
 }
@@ -670,7 +672,7 @@ static bool ExtAbandon(IR::IRListView& View);   // (below, with the compile atte
 static void Arm(const Setup& s) {
   fexc_sse_gated = s.sse_gated; fexc_avx_gated = s.avx_gated; fexc_alignment_gated = s.alignment_gated; fexc_x87_gated = s.x87_gated;
   fexc_cpl0 = s.cpl0; fexc_tsc = s.tsc; fexc_bulk = s.bulk; fexc_no_bulk_movs = s.no_bulk_movs; fexc_no_inline_gather = s.no_inline_gather; fexc_no_inline_maskmov = s.no_inline_maskmov; fexc_fp_trap_flags = s.fp_trap_flags; fexc_string_svc = s.string_svc; fexc_wait_gated = s.wait_gated; fexc_x87_fpcr = s.x87_fpcr; fexc_simd_unmasked = s.simd_unmasked;
-  fexc_x87_guess = s.x87_guess; fexc_x87_unmasked = s.x87_unmasked; fexc_daz = s.daz; fexc_ftz = s.ftz; fexc_accurate = s.accurate;
+  fexc_x87_guess = s.x87_guess; fexc_x87_unmasked = s.x87_unmasked; fexc_daz = s.daz; fexc_ftz = s.ftz; fexc_accurate = s.accurate; fexc_x87_80 = s.x87_80;
   LogMan::Throw::InstallHandler(AssertHandler);
   LogMan::Msg::InstallHandler(MsgHandler);
   fexc_push_run = s.push_run && s.slice1; fexc_narrow_cmp = s.narrow_cmp && s.slice1; fexc_step_unit = s.st.max_insts == 1;

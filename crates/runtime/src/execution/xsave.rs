@@ -27,6 +27,7 @@
 use super::segments::{Exception, address, linear, operand_range, span::Span};
 use super::*;
 
+use natemu_abi::x87::{f80_int, int_f80};
 
 const NM: Exception = [7, 0, 0];
 /// The legacy region bytes the processor writes, the XSAVE header and the AVX component (offset and size, CPUID.0DH.2).
@@ -274,7 +275,7 @@ pub(super) fn transaction(s: &mut State, i: System) -> Result<(), Exception> {
                     s.cpu.fcw = FCW_INIT;
                     x87::set_fsw(0);
                     x87::set_abridged(0);
-                    (0..8).for_each(|r| x87::set_f80(r, (0, 0)));
+                    (0..8).for_each(|r| x87::set_f80(r, (0, 0), 0));
                 }
             }
             if let Some(m) = mxcsr {
@@ -342,8 +343,13 @@ fn legacy(c: &Cpu, img: &mut [u8]) {
     img[24..28].copy_from_slice(&(c.mxcsr as u32).to_le_bytes());
     img[28..32].copy_from_slice(&(MXCSR_MASK as u32).to_le_bytes());
     let top = x87::top();
+    // M2 task 4: ST(0) standing for a kept integer is saved as that integer ([`x87::restored_integer`]).
+    let kept = x87::kept_integer(c.cr3 & !(1 << 63)).filter(|&i| i != 0);
     for k in 0..8 {
-        let (mant, se) = x87::f80(top + k);
+        let (mant, se) = match kept {
+            Some(i) if k == 0 => int_f80(i),
+            _ => x87::f80(top + k),
+        };
         let at = 32 + 16 * k as usize;
         img[at..at + 8].copy_from_slice(&mant.to_le_bytes());
         img[at + 8..at + 10].copy_from_slice(&se.to_le_bytes());
@@ -368,7 +374,17 @@ fn load_x87(s: &mut State, img: &[u8]) {
     for k in 0..8 {
         let at = 32 + 16 * k as usize;
         let mant = u64::from_le_bytes(img[at..at + 8].try_into().unwrap());
-        x87::set_f80((fsw >> 11) + k, (mant, u16::from_le_bytes([img[at + 8], img[at + 9]])));
+        x87::set_f80((fsw >> 11) + k, (mant, u16::from_le_bytes([img[at + 8], img[at + 9]])), fcw >> 10 & 3);
+    }
+    // M2 task 4: ST(0) an integer that no double holds (and not empty) is kept for a FISTP m64 ([`x87::restored_integer`]).
+    let st0 = f80_int(
+        u64::from_le_bytes(img[32..40].try_into().unwrap()),
+        u16::from_le_bytes([img[40], img[41]]),
+    );
+    // (Only a restore at CPL 0, the kernel's before it returns to the task: one a program makes itself has no return to
+    // bind the entry to, and an interrupt's would bind it to wherever the program then is.)
+    if let Some(i) = st0.filter(|_| s.cpu.cpl == 0 && img[4] >> (fsw >> 11 & 7) & 1 != 0) {
+        x87::restored_integer(i);
     }
 }
 /// XMM0..`n` from the image, or zero (their initial configuration).
@@ -477,8 +493,12 @@ pub(super) unsafe fn try_frame_xsave(
             dst.add(4).write(x87::abridged() as u8);
             core::ptr::write_bytes(dst.add(5), 0, 19);
             let top = x87::top();
+            let kept = x87::kept_integer(s.cpu.cr3 & !(1 << 63)).filter(|&v| v != 0);
             for k in 0..8u64 {
-                let (mant, se) = x87::f80(top + k);
+                let (mant, se) = match kept {
+                    Some(v) if k == 0 => int_f80(v),
+                    _ => x87::f80(top + k),
+                };
                 let slot = dst.add(32 + 16 * k as usize);
                 (slot as *mut u64).write_unaligned(mant);
                 (slot.add(8) as *mut u16).write_unaligned(se);
@@ -627,12 +647,20 @@ pub(super) unsafe fn try_frame_xrstor(
         }
         x87::set_fsw(fsw);
         x87::set_abridged(u64::from(ftw));
+        let rc = fcw >> 10 & 3;
         let top = fsw >> 11;
         for k in 0..8u64 {
             let slot = unsafe { src.add(32 + 16 * k as usize) };
             let mant = unsafe { (slot as *const u64).read_unaligned() };
             let se = unsafe { (slot.add(8) as *const u16).read_unaligned() };
-            x87::set_f80(top + k, (mant, se));
+            x87::set_f80(top + k, (mant, se), rc);
+        }
+        let st0 = f80_int(
+            unsafe { (src.add(32) as *const u64).read_unaligned() },
+            unsafe { (src.add(40) as *const u16).read_unaligned() },
+        );
+        if let Some(int) = st0.filter(|_| s.cpu.cpl == 0 && (ftw >> (top & 7)) & 1 != 0) {
+            x87::restored_integer(int);
         }
     } else if rfbm & 1 != 0 {
         x87::forget_integer();
@@ -652,7 +680,7 @@ pub(super) unsafe fn try_frame_xrstor(
             x87::set_fsw(0);
             x87::set_abridged(0);
             for r in 0..8 {
-                x87::set_f80(r, (0, 0));
+                x87::set_f80(r, (0, 0), 0);
             }
         } else {
             s.cpu.fcw = FCW_INIT;

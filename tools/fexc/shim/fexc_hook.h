@@ -288,7 +288,7 @@ struct FexcArg {
 };
 enum : int { FEXC_ARG_SSE_GATED, FEXC_ARG_AVX_GATED, FEXC_ARG_ALIGNMENT_GATED, FEXC_ARG_X87_GATED, FEXC_ARG_WAIT_GATED, FEXC_ARG_X87_FPCR,
              FEXC_ARG_SIMD_UNMASKED, FEXC_ARG_X87_UNMASKED, FEXC_ARG_CPL0, FEXC_ARG_TSC, FEXC_ARG_BULK, FEXC_ARG_DAZ, FEXC_ARG_FTZ,
-             FEXC_ARG_ACCURATE, FEXC_ARG_PUSH_RUN, FEXC_ARG_X87_GUESS };
+             FEXC_ARG_ACCURATE, FEXC_ARG_PUSH_RUN, FEXC_ARG_X87_80, FEXC_ARG_X87_GUESS };
 // `--push-run` (the host asks for it unless the vCPU's stack pointer keeps tripping the run check): a gating argument, so an answer
 // compiled with it is not reused for a request without it.
 inline FexcArg<bool, FEXC_ARG_PUSH_RUN> fexc_push_run;
@@ -375,6 +375,9 @@ inline FexcMapT<uint64_t, uint32_t> fexc_mmio;
 // runs under (FCW.RC, no flush to zero) when it differs from MXCSR's (the resident enters blocks with MXCSR's FPCR). V's low 32 bits
 // are the FPCR and bit 32 only makes V nonzero for an all-zero FPCR (AFP fallback chunk 1: without AFP, nearest rounding with no
 // flush is FPCR 0, which must still switch; the host sets bit 32 then, `X87_FPCR_EXPLICIT`).
+// `--x87-80` (accurate mode, on every host): ST(i) are 80-bit values in `mm[i]`'s 10 bytes, computed in integer registers
+// (shim/f80.S); no FPCR or FPSR is involved, each operation puts its flags into the exception word itself.
+inline FexcArg<bool, FEXC_ARG_X87_80> fexc_x87_80;
 inline FexcArg<bool, FEXC_ARG_X87_GATED> fexc_x87_gated;
 inline FexcArg<bool, FEXC_ARG_WAIT_GATED> fexc_wait_gated;
 inline FexcArg<uint64_t, FEXC_ARG_X87_FPCR> fexc_x87_fpcr;

@@ -689,7 +689,7 @@ template<class Emitter> inline void PlaceFPChecks(Emitter* IREmit) {   // (a tem
               if (Ref F = BuildSimdDe(IREmit, Insn[i].first, Op, R)) Des.push_back({i, F});
           }
         } else if (X87 && (uint64_t(fexc_x87_unmasked) >> 1 & 1)) {
-          if (Fp) X87De = BuildX87De(IREmit, Insn, First);   // (80-bit x87: no operation here, its flags are in the exception word)
+          if (Fp || !fexc_x87_80) X87De = BuildX87De(IREmit, Insn, First);   // (80-bit x87: no operation here, its flags are in the exception word)
         } else if (SimdDe) {
           fexc_simd_de_masked.insert(Rip);
           // The skipped operands of each op (bit k: operand k of its rule), only for the instruction's first floating-point op, which comes

@@ -2350,7 +2350,7 @@ impl<'a> Verifier<'a> {
         if at < ENTRY_OFFSET + 4
             || self.word(at - 4) & 0xffe0_ffff != 0x8b00_1380
             || (m.form, m.addr.index, m.size, m.addr.imm)
-                != (Form::Unsigned, None, 16, i64::from(frame::X87_MM))
+                != (Form::Unsigned, None, if m.size == 16 { 16 } else { 8 }, i64::from(frame::X87_MM))
         {
             return false;
         }
@@ -3893,10 +3893,16 @@ impl Verifier<'_> {
                             && w[4..7] == [0x5218_0442, 0x1218_0c42, 0x2a02_3000]
                             && w[7] & 0xffc0_03ff == 0x5100_0000
                     });
-                    if !ok {
+                    let doubles = c.cond == Some(CBNZ_W) && c.start == c.end && words(4).is_some_and(|w| {
+                        w[0] == ldr_state(1, 0, frame::X87_TOP)
+                            && w[1] == ldr_state(1, 1, frame::X87_FTW)
+                            && w[2] == 0x2a00_2020
+                            && w[3] & 0xffc0_03ff == 0x5100_0000
+                    });
+                    if !ok && !doubles {
                         return fail();
                     }
-                    c.start - 32
+                    c.start - if ok { 32 } else { 16 }
                 }
                 X87TAG => {
                     // M2 task 4, an x87 instruction's stack check: `lsr w0, wF, wI; tbz|tbnz w0, #0, stub`.
