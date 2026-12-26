@@ -1,5 +1,5 @@
 .text
-// 80-bit x87, register form: a value is (significand, sign and exponent) in two general registers. a = (I0, I1), b = (I2, I3),
+// 80-bit x87 in 32-bit code, register form: a value is (significand, sign and exponent) in two general registers. a = (I0, I1), b = (I2, I3),
 // result (T0, T1); x0-x3 and T2, T3 are scratch. The inputs are not written. Round to nearest, 64-bit precision; exponents
 // 0x2000..0x5fff (every double's), others in the resident.
 #ifndef T0
@@ -111,10 +111,10 @@ BEGIN f80r_mul
         mov     wE, wS
         b       8f
 20:     // a zero times an ordinary number or a zero
-        orr     x0, xA, xAe
-        and     x1, x0, #0xffffffffffff7fff
-        orr     x2, xB, xBe
-        and     x2, x2, #0xffffffffffff7fff
+        and     w1, wAe, #0x7fff
+        orr     x1, x1, xA
+        and     w2, wBe, #0x7fff
+        orr     x2, x2, xB
         eor     wS, wAe, wBe
         and     wS, wS, #0x8000
         cbz     x1, 21f
