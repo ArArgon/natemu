@@ -1344,7 +1344,7 @@ impl<'a> Verifier<'a> {
             match u32::try_from(t) {
                 Ok(t) if c.region => {
                     // Stage 2 Variant C: internal forward or backward branches may target any valid instruction
-                    // strictly past `ENTRY_OFFSET` (`+4`), never self or `+4`. Cycles and `<= 256`-word bounds
+                    // strictly past `ENTRY_OFFSET` (`+4`), never self or `+4`. Cycles and `<= 512`-word bounds
                     // are verified by `verify_region()`.
                     if t > ENTRY_OFFSET && t != at && insns.get(t as usize / 4).is_some_and(|x| x.is_some()) {
                         branches.push((at, t));
@@ -4060,10 +4060,10 @@ impl Verifier<'_> {
     /// - `RegionStop` placement (reachable, never on `+0`/`+4`/exits/`svc`/`dispatch`/stubs/FMA/inside sealed moves or checks),
     /// - Reachability BFS from `+4` (all reachable words valid; unreachable `Align(8)` `0x00000000` padding skipped),
     /// - Acyclicity after cutting at `RegionStop`s and external exits/sinks (3-color DFS),
-    /// - DP longest-path `<= 256` retired native words from every reachable interruptible word to a stop or sink,
+    /// - DP longest-path `<= 512` retired native words from every reachable interruptible word to a stop or sink,
     /// - `NZCV_SAVED`/`NZCV_PSTATE`/`cf_inverted` proof on all paths to every site and stub.
     fn verify_region(&self) -> Result<(), String> {
-        const REGION_MAX_WORDS_TO_STOP: u32 = 256;
+        const REGION_MAX_WORDS_TO_STOP: u32 = 512;
         let nwords = self.c.code.len() / 4;
         if nwords < 2 {
             return Err("region code shorter than entry".into());
@@ -4283,7 +4283,7 @@ impl Verifier<'_> {
                 ));
             }
         }
-        // 3-color DFS + DP longest-path `<= 256` retired native words from every reachable word to a stop or sink.
+        // 3-color DFS + DP longest-path `<= 512` retired native words from every reachable word to a stop or sink.
         // Edges INTO a stop/sink terminate with their weight (never recurse into a stop); starting from a stop node
         // itself measures its distance to the next stop or sink.
         let mut color = vec![0u8; nwords];
@@ -7636,7 +7636,7 @@ mod tests {
                 buf[*pos + 2..*pos + 6].copy_from_slice(&rel.to_le_bytes());
                 *pos += 6;
             };
-            for i in 0..6u8 {
+            for i in 0..10u8 {
                 p[cur..cur + 4].copy_from_slice(&[0x48, 0x83, 0xf8, i + 1]); // cmp rax, i+1
                 cur += 4;
                 emit_jcc32(&mut p, &mut cur, 0x84, 0x10_2000 + u64::from(i) * 0x100);
@@ -7650,21 +7650,21 @@ mod tests {
             p[cur] = 0xc3; // ret
             let obj6 = compile_region_obj(&p, base, &[]).unwrap();
             let adm6 = super::super::admit_mode(&obj6, base, &p, u64::MAX, true, false, false).unwrap();
-            assert_eq!(adm6.links.len(), 4, "expected 4 hot LinkPoints");
-            assert!(adm6.dispatch_exit.is_some(), "expected shared dispatch_exit for >4 cold literal exits");
-            check_both(&obj6, base, &p, "b1_gt4_literal_exits");
+            assert_eq!(adm6.links.len(), 8, "expected 8 hot LinkPoints");
+            assert!(adm6.dispatch_exit.is_some(), "expected shared dispatch_exit for >8 cold literal exits");
+            check_both(&obj6, base, &p, "b1_gt8_literal_exits");
         }
 
-        // 13. Track B1 Item 1: >4 with excess CALL exits (5 CALLs + 1 cut exit -> all 4 LinkPoints go to CALLs,
-        //     5th CALL and cut exit route via `dispatch_exit`).
+        // 13. Track B1 Item 1: >8 with excess CALL exits (9 CALLs + 1 cut exit -> all 8 LinkPoints go to CALLs,
+        //     9th CALL and cut exit route via `dispatch_exit`).
         {
             let mut p = vec![0x90u8; 4096];
             let base = 0x10_0000u64;
             let mut cur = 0usize;
-            for i in 0..5u8 {
+            for i in 0..9u8 {
                 p[cur..cur + 4].copy_from_slice(&[0x48, 0x83, 0xf8, i + 1]);
                 cur += 4;
-                let call_off = 0x80 + usize::from(i) * 8;
+                let call_off = 0x90 + usize::from(i) * 8;
                 let rel = (call_off as i64 - (cur as i64 + 6)) as i32;
                 p[cur] = 0x0f;
                 p[cur + 1] = 0x84;
@@ -7683,9 +7683,9 @@ mod tests {
             p[cur..cur + 5].copy_from_slice(&[0xf0, 0x48, 0x01, 0x07, 0xc3]); // lock add (cut!)
             let obj_calls = compile_region_obj(&p, base, &[]).unwrap();
             let adm_calls = super::super::admit_mode(&obj_calls, base, &p, u64::MAX, true, false, false).unwrap();
-            assert_eq!(adm_calls.links.len(), 4);
+            assert_eq!(adm_calls.links.len(), 8);
             assert!(adm_calls.dispatch_exit.is_some());
-            check_both(&obj_calls, base, &p, "b1_gt4_excess_calls");
+            check_both(&obj_calls, base, &p, "b1_gt8_excess_calls");
         }
 
         // 14. Track B1 Item 2: plain non-LOCK memory RMWs (`add [rdi], rax` with SPLIT + `NZCV_SAVED`, plus
@@ -7755,11 +7755,11 @@ mod tests {
             check_both(&obj_irred, 0x10_0000, &p, "b1_irreducible_2entry_loop");
         }
 
-        // 17. Track B1 Item 5: oversized >256w single-block loop split mid-block (3x `pcmpistri` + `add rdx, rcx`, >= 2 stops).
+        // 17. Track B1 Item 5: oversized >512w single-block loop split mid-block (6x `pcmpistri` + `add rdx, rcx`, >= 2 stops).
         {
             let mut p = vec![0x90u8; 4096];
             let mut code = Vec::new();
-            for _ in 0..3 {
+            for _ in 0..6 {
                 code.extend_from_slice(&[0x66, 0x0f, 0x3a, 0x63, 0xc1, 0x00, 0x48, 0x01, 0xca]); // pcmpistri; add rdx, rcx
             }
             code.extend_from_slice(&[0x48, 0x83, 0xef, 0x01, 0x75, (-(code.len() as i32 + 6)) as u8, 0xc3]);
@@ -8141,10 +8141,10 @@ mod tests {
             refuse(admit_rel(&dm, 0x10_0000, &dpage), "iced-x86", "iced_mid_instruction_branch");
         }
 
-        // 8. Acyclic path exceeding 256 retired native words to stop/exit (synthetic `SETTING_REGION` with 260 NOPs
+        // 8. Acyclic path exceeding 512 retired native words to stop/exit (synthetic `SETTING_REGION` with 520 NOPs
         //    before its exit `LinkPoint` -> must fail release admission with `"stop bound"`!).
         {
-            const NOPS: usize = 260;
+            const NOPS: usize = 520;
             // Guest: `90` (nop) at 0x00, `eb 00`? Use 2-byte `90 90` (`nop; nop`) with RegionStop at word 2 (native 8),
             // followed by 260 native NOPs and `movz x0, #0x1002; movk x0, #0x10, lsl #16; svc #LINK`.
             let mut spage = vec![0x90u8; 4096];
@@ -8228,7 +8228,7 @@ mod tests {
             sobj[128..128 + code_bytes.len()].copy_from_slice(&code_bytes);
             sobj[stops_offset..stops_offset + 8].copy_from_slice(raw_bytes(&stop));
             sobj[relocs_offset..relocs_offset + size_of::<Reloc>()].copy_from_slice(raw_bytes(&reloc));
-            refuse(admit_rel(&sobj, 0x10_0000, &spage), "stop bound", "exceeds_256_word_stop_bound");
+            refuse(admit_rel(&sobj, 0x10_0000, &spage), "stop bound", "exceeds_512_word_stop_bound");
         }
 
         // 9. Forged two-hop exit skip: retarget a word belonging to `0x00: add rax, 1` (which does NOT transition to
@@ -8493,7 +8493,7 @@ mod tests {
             let mut p = vec![0x90u8; 4096];
             let base = 0x10_0000u64;
             let mut cur = 0usize;
-            for i in 0..6u8 {
+            for i in 0..10u8 {
                 p[cur..cur + 4].copy_from_slice(&[0x48, 0x83, 0xf8, i + 1]);
                 cur += 4;
                 let target = 0x10_2000u64 + u64::from(i) * 0x100;
@@ -9553,8 +9553,11 @@ mod tests {
         std::fs::write(&wbin, wide_page).unwrap();
         let wout = std::process::Command::new(&fexc)
             .args([
-                "--profile", "slice1", "--region", "--guest-base", "0x100000", "--out",
-                wobj.to_str().unwrap(), wbin.to_str().unwrap(),
+                "--region",
+                "--file", wbin.to_str().unwrap(),
+                "--rip", "0x100000",
+                "--profile", "slice1",
+                "--object", wobj.to_str().unwrap(),
             ])
             .output()
             .unwrap();
