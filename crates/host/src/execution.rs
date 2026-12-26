@@ -14425,15 +14425,21 @@ mod tests {
                     );
                     let args = x87_args(&cpu, afp);
                     assert_eq!(args, before_no_afp::x87_args(&cpu), "x87_args {fcw:#x} {mxcsr:#x}");
-                    // AFP accurate plan chunk 1: accurate mode on an AFP host changes nothing: the context, the
-                    // request's arguments and the gating values are those of fast mode (and so the old ones). `fpcr`,
-                    // `x87_fpcr` and `mxcsr_flags` take no mode (their signatures are the proof; compared above).
+                    // Accurate mode on an AFP host changes x87 alone (80 bits): bit 37 of the context, `--x87-80` and its gating
+                    // value, and no FPCR word for x87 (bits 14-16, `--x87-fpcr`).
                     let accurate = Cpu { accurate_fp: 1, ..cpu };
-                    assert_eq!(accurate.code_context(), cpu.code_context(), "code_context {fcw:#x} {mxcsr:#x}");
+                    assert_eq!(accurate.code_context(), cpu.code_context() & !(7 << 14) | 1 << 37, "code_context {fcw:#x} {mxcsr:#x}");
                     let accurate_args = x87_args(&accurate, afp);
-                    assert_eq!(accurate_args, args, "x87_args {fcw:#x} {mxcsr:#x}");
+                    let mut want = args.clone();
+                    if let Some(i) = want.iter().position(|x| x == "--x87-fpcr") {
+                        want.drain(i..i + 2);
+                    }
+                    want.push("--x87-80".into());
+                    assert_eq!(accurate_args, want, "x87_args {fcw:#x} {mxcsr:#x}");
                     (fast_c.x87, accurate_c.x87) = (args, accurate_args);
-                    assert_eq!(fast_c.gating(), accurate_c.gating(), "gating {fcw:#x} {mxcsr:#x}");
+                    let mut want = fast_c.gating();
+                    (want[5], want[GATING - 1]) = (0, 1);
+                    assert_eq!(accurate_c.gating(), want, "gating {fcw:#x} {mxcsr:#x}");
                     tested += 1;
                     keyed += u64::from(exec::x87_fpcr(fcw, mxcsr, false, 0) != 0);
                 }
@@ -14487,12 +14493,12 @@ mod tests {
             for fcw in [exec::FCW_INIT, exec::FCW_INIT | 3 << 10, 0x3f | 2 << 10] {
                 (cpu.mxcsr, cpu.fcw) = (mxcsr, fcw);
                 let (fast, accurate) = (Cpu { accurate_fp: 0, ..cpu }, Cpu { accurate_fp: 1, ..cpu });
-                // Bit 32 alone is the difference, and no other bit moves.
+                // Bit 32, and 37 for 80-bit x87, are the difference, and no other bit moves.
                 assert_eq!(fast.code_context() >> 32, 0);
-                assert_eq!(accurate.code_context() >> 32, 1);
-                // (Chunk 3: but the x87 rounding bits 14-16 and `--x87-fpcr`, which accurate mode's UFE makes an x87 block switch to.)
+                assert_eq!(accurate.code_context() >> 32, 1 | 1 << 5);
+                // (But the x87 rounding bits 14-16 and `--x87-fpcr` of unmasked fast x87: 80-bit x87 has no FPCR.)
                 const X87_BITS: u64 = 7 << 14;
-                assert_eq!(accurate.code_context() & !(1 << 32 | X87_BITS), fast.code_context() & !X87_BITS);
+                assert_eq!(accurate.code_context() & !(1 << 37 | 1 << 32), fast.code_context() & !X87_BITS);
                 let strip = |mut v: Vec<String>| {
                     if let Some(i) = v.iter().position(|x| x == "--x87-fpcr") {
                         v.drain(i..i + 2);
@@ -14503,8 +14509,8 @@ mod tests {
                     let (f, a) = (x87_args(&fast, no_afp), strip(x87_args(&accurate, no_afp)));
                     let f = strip(f);
                     let mut with = f.clone();
-                    with.push("--accurate".into());
-                    assert_eq!(a, with, "the mode's argument follows the rest");
+                    with.extend(["--accurate".into(), "--x87-80".into()]);
+                    assert_eq!(a, with, "the mode's arguments follow the rest");
                     assert!(!f.iter().any(|x| x == "--accurate"));
                     // The two modes' requests differ, so a persistent-cache key and an in-memory answer differ.
                     let compiler = |args: Vec<String>| {
@@ -14515,17 +14521,18 @@ mod tests {
                     let (cf, ca) = (compiler(f), compiler(a));
                     assert_ne!(cf.body_with(&[0x90], "0x1000".into(), None), ca.body_with(&[0x90], "0x1000".into(), None));
                     assert_ne!(cf.gating(), ca.gating());
-                    // The accurate-mode flag is the gating argument before the last (`--push-run`).
-                    assert_eq!(ca.gating()[GATING - 2], 1);
-                    assert_eq!(cf.gating()[GATING - 2], 0);
+                    // The gating arguments end with the accurate-mode flag, `--push-run` and 80-bit x87.
+                    assert_eq!([GATING - 3, GATING - 1].map(|i| ca.gating()[i]), [1, 1]);
+                    assert_eq!([GATING - 3, GATING - 1].map(|i| cf.gating()[i]), [0, 0]);
                 }
                 // The pool's key and the publication tag hash the whole 64-bit word.
                 let key = |c: &Cpu| natemu_abi::pool::Key::new(c.code_context(), 0x1000, &[0x90], 1);
                 assert_ne!(key(&fast), key(&accurate));
                 assert_ne!(crate::publisher::context_tag_of(fast.code_context()), crate::publisher::context_tag_of(accurate.code_context()));
-                // Accurate mode on an AFP host, and fast mode anywhere, send and set nothing of the mode.
+                // Accurate mode on an AFP host sends and sets 80-bit x87 alone.
                 let on_afp = Cpu { no_afp: 0, accurate_fp: 1, ..cpu };
-                assert_eq!(on_afp.code_context() >> 32, 0);
+                assert_eq!(on_afp.code_context() >> 32, 1 << 5);
+                assert!(x87_args(&on_afp, afp).iter().any(|x| x == "--x87-80"));
                 assert!(!x87_args(&on_afp, afp).iter().any(|x| x == "--accurate"));
             }
         }

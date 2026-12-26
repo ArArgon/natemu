@@ -8965,8 +8965,8 @@ mod tests {
 
     /// I6: x87 arithmetic runs under MXCSR's FPCR when FCW.RC equals MXCSR.RC and neither FTZ nor DAZ is set, else under its own.
     /// AFP accurate plan chunks 3 and 4: IOE is on in accurate mode without AFP always, UFE where FZ is clear; they are the only bits that
-    /// differ from [`fpcr`] (so fast mode and AFP hosts are as before); x87 words never carry a trap bit and are explicit wherever the
-    /// SSE word has one (the block switches to them around every x87 operation), which is every word in accurate mode without AFP.
+    /// differ from [`fpcr`] (so fast mode and AFP hosts are as before). Accurate mode has no x87 word at all, on any host: its x87 runs
+    /// in integer registers ([`x87_80_key`]).
     #[test]
     fn accurate_mode_without_afp_enables_ioe_and_ufe_where_fz_is_clear() {
         let (mut on, mut off) = (0, 0);
@@ -8976,14 +8976,14 @@ mod tests {
                 if accurate && no_afp {
                     assert_eq!(w, base & !(1 << 24) | FPCR_IOE | FPCR_UFE, "{mxcsr:#x}");
                     on += 1;
-                    for fcw in [FCW_INIT, FCW_INIT | 3 << 10, 0x3f | 1 << 10] {
-                        let x87 = x87_fpcr(fcw, mxcsr, no_afp, u64::from(accurate));
-                        assert_eq!(x87 & crate::FPTRAPS_MASK, 0, "x87 never traps");
-                        assert_ne!(x87 & X87_FPCR_EXPLICIT, 0, "explicit, so a switch is emitted: {mxcsr:#x}");
-                    }
                 } else {
                     assert_eq!(w, base, "{mxcsr:#x} {no_afp} {accurate}");
                     off += 1;
+                }
+                if accurate {
+                    for fcw in [FCW_INIT, FCW_INIT | 3 << 10, 0x3f | 1 << 10, FCW_INIT & !1] {
+                        assert_eq!(x87_fpcr(fcw, mxcsr, no_afp, 1), 0, "{fcw:#x} {mxcsr:#x} {no_afp}");
+                    }
                 }
             }
         }
@@ -9064,8 +9064,6 @@ mod tests {
         assert_eq!(x87_fpcr(UNMASKED, MXCSR_RESET | 1 << 15 | 1 << 6, true, 0), X87_FPCR_EXPLICIT); // both: FZ = 1 (hardware flush)
         assert_eq!(x87_fpcr(UNMASKED, MXCSR_RESET | 1 << 13, true, 0), X87_FPCR_EXPLICIT);
         assert_eq!(x87_fpcr(UNMASKED | 3 << 10, MXCSR_RESET, true, 0), X87_FPCR_EXPLICIT | 3 << 22);
-        // Accurate mode keeps the keyed word with every exception masked too (the per-operation wrapper).
-        assert_eq!(x87_fpcr(FCW_INIT | 3 << 10, MXCSR_RESET, true, 1), X87_FPCR_EXPLICIT | 3 << 22);
     }
 
     /// `code_context` bit 33 is the stack check's state alone: set from [`STACK_TRAP_LIMIT`] firings, and clearing the count (what a
@@ -9086,20 +9084,17 @@ mod tests {
         assert_eq!(c.code_context(), shared);
     }
 
-    /// AFP accurate plan chunk 1: `code_context` bit 32 is accurate mode AND no AFP, and nothing else moves: accurate mode on an AFP
-    /// host and fast mode anywhere leave the word as it was (bit 32 clear).
+    /// AFP accurate plan chunk 1: `code_context` bit 32 is accurate mode AND no AFP; bit 37 is accurate mode on every host (80-bit x87).
+    /// Nothing else moves, and fast mode leaves both clear.
     #[test]
-    fn accurate_mode_keys_bit_32_only_without_afp() {
+    fn accurate_mode_keys_bit_37_and_without_afp_bit_32() {
         let c = |no_afp, accurate_fp| Cpu {
             gpr: [0; 16], rip: 0, rflags: 2, cr0: 0, cr3: 0, cr4: 0, efer: 0, cpl: 3, cr2: 0, cr8: 0,
             dr: DR_RESET, seg: flat_segments(3), ldtr: LDTR_RESET, tr: TR_RESET, gdtr: TABLE_RESET, idtr: TABLE_RESET, mov_ss: 0,
             xmm: [[0; 2]; 16], mxcsr: MXCSR_RESET, fcw: FCW_INIT, xcr0: 1, no_afp, accurate_fp, stack_traps: 0,
         };
         let base = c(0, 0).code_context();
-        assert_eq!([c(0, 1), c(1, 0)].map(|c| c.code_context()), [base, base]);
-        // Chunk 3: accurate mode without AFP also runs with UFE (`fpcr_run`), so x87 code switches to its own trap-free FPCR even at the default
-        // MXCSR, which the x87 rounding bits (14-16) key; nothing else moves.
-        assert_eq!(c(1, 1).code_context(), base | 1 << 32 | 1 << 14);
+        assert_eq!([c(0, 1), c(1, 0), c(1, 1)].map(|c| c.code_context()), [base | 1 << 37, base, base | 1 << 37 | 1 << 32]);
         assert_eq!(base >> 32, 0);
     }
 
