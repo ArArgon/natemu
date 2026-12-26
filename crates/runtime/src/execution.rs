@@ -5531,7 +5531,10 @@ fn tlb_load(s: &mut State, pcid: u64, keep: bool, repaired: &[u64]) {
                 if tables::unmap_invlpg(va).is_err() {
                     halt(s, stop::SHADOW);
                 }
-                cache::invlpg(va, false);
+                // `cache::tlb(false)` above already flushed all non-global L1 entries; only clear
+                // `page_record` and the just-restored CTLB (never `cache::invlpg`, which flushes global L1).
+                page_record::invalidated(va);
+                cache::ctlb_invalidate(va);
             }
             if cache::control().pcid_check != 0 {
                 pcid_check_slot(s);

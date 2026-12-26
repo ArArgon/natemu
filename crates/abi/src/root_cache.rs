@@ -42,6 +42,8 @@ const FLAG_HAS_VA: u64 = 1u64 << 60;
 
 /// Bits 5 and 6 in an x86 paging structure entry: Accessed (`0x20`) and Dirty (`0x40`).
 const AD_MASK: u64 = 0x60;
+const CR4_PGE: u64 = 1 << 7;
+const PTE_G: u64 = 1 << 8;
 
 /// Paging controls and guest-root identity under which a slot's translations were built.
 #[repr(C)]
@@ -147,7 +149,8 @@ impl PtPage {
         } else {
             let old = self.vals[idx];
             if old != val {
-                self.vals[idx] = val;
+                // Latch PTE_G across mixed updates so `validate` never surgically unmaps a global leaf under CR4.PGE=1.
+                self.vals[idx] = val | (old & PTE_G);
                 if !ad_only_set(old, val) {
                     self.mixed[w] |= bit;
                 }
@@ -704,6 +707,7 @@ impl RootCache {
         if upper != ValidateResult::Valid {
             return upper;
         }
+        let pge = current.cr4_bits & CR4_PGE != 0;
         let repair_cap = repaired.len().min(REPAIR_MAX);
         // Pending surgical L1 repairs: (pool_idx, entry_idx, canonical_va).
         // Applied atomically only if the entire L1 scan completes within `repair_cap`.
@@ -748,7 +752,7 @@ impl RootCache {
                                     vals[j] = mem;
                                     continue;
                                 }
-                                if !can_repair || pending_len >= repair_cap {
+                                if !can_repair || pending_len >= repair_cap || (pge && old & PTE_G != 0) {
                                     return ValidateResult::MissLevel(0);
                                 }
                                 let idx = base_idx + j;
@@ -766,7 +770,7 @@ impl RootCache {
                         u &= u - 1;
                         let idx = base_idx + bit_idx;
                         if m & bit != 0 {
-                            if !can_repair || pending_len >= repair_cap {
+                            if !can_repair || pending_len >= repair_cap || (pge && pt.vals[idx] & PTE_G != 0) {
                                 return ValidateResult::MissMixed;
                             }
                             pending[pending_len] = (pidx, idx as u16, va_base | ((idx as u64) << 12));
@@ -782,7 +786,7 @@ impl RootCache {
                             pt.vals[idx] = mem;
                             continue;
                         }
-                        if !can_repair || pending_len >= repair_cap {
+                        if !can_repair || pending_len >= repair_cap || (pge && old & PTE_G != 0) {
                             return ValidateResult::MissLevel(0);
                         }
                         pending[pending_len] = (pidx, idx as u16, va_base | ((idx as u64) << 12));
@@ -1168,5 +1172,38 @@ mod tests {
         assert_eq!(c.pt_pool[pidx].used[0], 0);
         assert_eq!(c.pt_pool[pidx].used[1], u64::MAX);
         assert_eq!(c.validate(0, ctrl(0x1000), |g| mem[&g], || {}, &mut rep), ValidateResult::Valid);
+    }
+
+    #[test]
+    fn surgical_repair_skips_global_leaves_under_cr4_pge() {
+        const CR4_PGE: u64 = 1 << 7;
+        const PTE_G: u64 = 1 << 8;
+        let mut c = make_cache();
+        let mut ctl = ctrl(0x1000);
+        ctl.cr4_bits = CR4_PGE;
+        c.init_slot(0, ctl);
+        let mut mem = BTreeMap::new();
+        let pt = c.prepare_pt_page(0, 0x5000, 0x40_0000).unwrap();
+        let g_pte = 0x20_0000 | 0x67 | PTE_G;
+        mem.insert(0x5000, g_pte);
+        pt.record_entry(0, g_pte);
+        // Changing a global (G=1) PTE under CR4.PGE=1 must NOT surgically repair via unmap_invlpg/CTLB:
+        // MOV CR3 must preserve global translations (returns MissLevel(0) so tlb_load preserves global L1).
+        mem.insert(0x5000, (0x20_1000) | 0x67 | PTE_G);
+        let mut rep = [0u64; REPAIR_MAX];
+        assert_eq!(c.validate(0, ctl, |g| mem[&g], || {}, &mut rep), ValidateResult::MissLevel(0));
+
+        // With CR4.PGE=0, G=1 is ignored by x86 architecture, so surgical repair is allowed.
+        let mut ctl_nopge = ctrl(0x1000);
+        ctl_nopge.cr4_bits = 0;
+        c.init_slot(1, ctl_nopge);
+        let pt1 = c.prepare_pt_page(1, 0x6000, 0x40_0000).unwrap();
+        mem.insert(0x6000, g_pte);
+        pt1.record_entry(0, g_pte);
+        mem.insert(0x6000, (0x20_1000) | 0x67 | PTE_G);
+        assert_eq!(
+            c.validate(1, ctl_nopge, |g| mem[&g], || {}, &mut rep),
+            ValidateResult::Repaired { count: 1, has_l1_mismatch: true }
+        );
     }
 }
