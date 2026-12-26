@@ -103,7 +103,8 @@ static const float128_t LN2 = {{0xf35793c7673007e6ull, 0x3ffe62e42fefa39eull}}, 
 static reg pack(float128_t v, unsigned fcw, unsigned* f, int exact) {
   struct softfloat_state s = state(fcw | 0x300);
   const reg r = R(f128_to_extF80(&s, v));
-  *f |= flags(&s) | (exact ? 0 : PE);
+  // (a tiny inexact result underflows even when the working value itself, its last terms already lost, converts exactly)
+  *f |= flags(&s) | (exact ? 0 : !(r.s & 0x7fff) && r.m && !(r.m >> 63) ? PE | UE : PE);
   return r;
 }
 static reg nan_of(reg a, reg b, unsigned* f) {
