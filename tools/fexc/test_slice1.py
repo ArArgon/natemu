@@ -922,6 +922,21 @@ class AfpFlush(unittest.TestCase):
         self.assertEqual(lay['spill_bytes'], 0, (hexs, extra))
         return mn, region(d)
 
+    def test_round_with_its_own_mode_does_not_switch_fpcr(self):
+        # Two FPCR writes cost about 18 ns on an M4 (Java's Math.floor is ROUNDSD): the immediate's FRINT gives the value, and with
+        # imm8 bit 3 clear a FRINTX beside it raises PE.
+        forms = {'roundps': '660f3a08ca', 'roundpd': '660f3a09ca', 'roundss': '660f3a0aca', 'roundsd': '660f3a0bca',
+                 'vroundsd': 'c4e3690bcb', 'vroundps ymm': 'c4e37d08ca'}
+        for afp in ([], self.AFP0):
+            for name, h in forms.items():
+                for imm, op in ((0, 'frintn'), (1, 'frintm'), (2, 'frintp'), (3, 'frintz'), (4, None), (9, 'frintm'), (12, 'frinti')):
+                    mn, code = self.words(f'{h}{imm:02x}', *afp)
+                    n = 2 if 'ymm' in name else 1
+                    want = ([op] if op else []) * n + ['frintx'] * (0 if imm & 8 else n)
+                    self.assertEqual(sorted(m for m in mn if m.startswith('frint')), sorted(want), (name, imm, afp))
+                    writes = [w for w, in struct.iter_unpack('<I', code) if w & ~31 == 0xd51b4400]   # msr fpcr, xT
+                    self.assertEqual(writes, [], (name, imm, afp))
+
     def test_a_host_with_afp_ignores_both_keys(self):
         for name, h in AFP_FP.items():
             for extra in ([], ['--simd-unmasked', '0x20']):
