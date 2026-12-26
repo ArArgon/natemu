@@ -630,15 +630,15 @@ static int ParseArgs(const std::vector<std::string>& args, Setup& s, bool serve)
   if (s.slice1 && (st.tso || st.multiblock || st.end_marker)) return Fail("profile slice1 fixes TSO emulation off, multiblock off and no end marker");
   for (auto& c : s.configs) {   // slice1 (I6): x87 runs in reduced precision only (the resident's state model is doubles)
     Config::ConfigOption o;
-    if (s.slice1 && ConfigOptionByName(c.first, o) && o == Config::CONFIG_X87REDUCEDPRECISION && c.second != "1")
-      return Fail("profile slice1 fixes X87REDUCEDPRECISION=1");
+    if (s.slice1 && ConfigOptionByName(c.first, o) && o == Config::CONFIG_X87REDUCEDPRECISION && c.second != "0")
+      return Fail("profile slice1 fixes X87REDUCEDPRECISION=0");
   }
   s.sets = {
     {Config::CONFIG_IS64BIT_MODE, s.bitness == 64 ? "1" : "0"}, {Config::CONFIG_DISABLETELEMETRY, "1"},
     {Config::CONFIG_MULTIBLOCK, st.multiblock ? "1" : "0"}, {Config::CONFIG_TSOENABLED, st.tso ? "1" : "0"},
     {Config::CONFIG_VECTORTSOENABLED, st.tso ? "1" : "0"}, {Config::CONFIG_MEMCPYSETTSOENABLED, st.tso ? "1" : "0"}};
   // slice1 (I6): x87 in FEX's reduced-precision mode (doubles; owner direction, boot-features plan I6).
-  if (s.slice1) s.sets.push_back({Config::CONFIG_X87REDUCEDPRECISION, "1"});
+  if (s.slice1) s.sets.push_back({Config::CONFIG_X87REDUCEDPRECISION, "0"});
   for (auto& c : s.configs) { Config::ConfigOption o; ConfigOptionByName(c.first, o); s.sets.push_back({o, c.second}); }
   return 0;
 }

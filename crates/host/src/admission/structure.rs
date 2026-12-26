@@ -2169,6 +2169,21 @@ impl<'a> Verifier<'a> {
                     );
                 }
             }
+            // 80-bit x87: `svc #F80` only inside an x87 instruction (D8..DF after prefixes), right after the `movz w0` of its
+            // operation (the resident refuses none: every number is handled or changes only the guest's own registers).
+            if let Insn::Svc(svc::F80) = i {
+                let x87 = self.instruction(at).is_some_and(|(g, _)| {
+                    let insn = self.guest_insn(g);
+                    let op = insn.iter().position(|b| !matches!(b, 0x26 | 0x2e | 0x36 | 0x3e | 0x40..=0x4f | 0x64..=0x67));
+                    op.is_some_and(|k| matches!(insn[k], 0xd8..=0xdf))
+                });
+                let movz = at >= ENTRY_OFFSET + 4
+                    && self.instruction(at - 4) == self.instruction(at)
+                    && self.word(at - 4) & 0xffff_fc1f == MOVZ_W0;
+                if !x87 || !movz {
+                    return fail(at, "80-bit x87 svc outside an x87 instruction or without its movz w0");
+                }
+            }
             // I6b: a helper `svc` only inside its x86 instruction, right after the `movz w0` of the instruction's function code
             // (x87) or control word (PCMPxSTRx), in the same instruction, with no branch to the `svc`.
             if let Insn::Svc(imm @ (svc::X87 | svc::STRING)) = i {
@@ -2335,7 +2350,7 @@ impl<'a> Verifier<'a> {
         if at < ENTRY_OFFSET + 4
             || self.word(at - 4) & 0xffe0_ffff != 0x8b00_1380
             || (m.form, m.addr.index, m.size, m.addr.imm)
-                != (Form::Unsigned, None, 8, i64::from(frame::X87_MM))
+                != (Form::Unsigned, None, 16, i64::from(frame::X87_MM))
         {
             return false;
         }

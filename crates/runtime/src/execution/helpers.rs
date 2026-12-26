@@ -42,3 +42,19 @@ pub(super) unsafe fn string(f: *mut NativeFrame, elr: u64, spsr: u64) -> ! {
         resume(&*record(), f, elr, spsr)
     }
 }
+
+/// `svc #F80` (80-bit x87): v0 and v1 the operands, w0 the operation; the result in v0 and, for a compare or an integer, x0.
+#[inline(never)]
+pub(super) unsafe fn f80(f: *mut NativeFrame, elr: u64, spsr: u64) -> ! {
+    unsafe {
+        let function = (*f).x[0];
+        if cache::block_at(elr.wrapping_sub(4)).is_none() {
+            halt_native([0, function, elr], stop::UNKNOWN_ABORT)
+        }
+        let fcw = u64::from((FRAME_VA as *const u16).byte_add(frame::X87_FCW as usize).read_volatile());
+        let r = x87::operation(function, fcw, u128::from_le_bytes((*f).q[0]), u128::from_le_bytes((*f).q[1]));
+        (*f).q[0] = r.to_le_bytes();
+        (*f).x[0] = r as u64;
+        resume(&*record(), f, elr, spsr)
+    }
+}

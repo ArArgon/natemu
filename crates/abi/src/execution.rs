@@ -132,6 +132,9 @@ pub mod svc {
     /// xmm2/m128, w0 = imm8 | REX.W/VEX.W << 8 | explicit << 9, x1 = RAX and x2 = RDX (explicit forms); w0 out = IntRes2
     /// (bits 15:0) | flags (bits 31:28: SF ZF CF OF as NZCV). Nothing else changes.
     pub const STRING: u16 = 6;
+    /// 80-bit x87: the operation w0 of tools/fexc/shim/f80.S for operands its inline code leaves out: v0 and v1 in, v0 and x0
+    /// out, the flags into the page's exception word. Nothing else changes.
+    pub const F80: u16 = 7;
 }
 /// The 128/64 division of [`svc::DIV_U`] / [`svc::DIV_S`] (FEX's LUDIV/LDIV helpers): the dividend `high:low`
 /// by `divisor`, as (quotient, remainder), or `None` for #DE (a zero divisor, or a quotient that does not fit 64

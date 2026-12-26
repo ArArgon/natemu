@@ -504,6 +504,66 @@ DEF_OP(FexcX87Release) {
   (void)Bind(&Done);
   FexcX87HoldEnd(*this);
 }
+// 80-bit x87: an operation of f80.S (fexc_f80.inc, its words) with its operands in v0 and v1 and its temporaries in the
+// allocated registers; the result in v0 or x0.
+#include "fexc_f80.inc"
+template<typename Emit>
+static void FexcF80Emit(uint8_t Function, const uint32_t* Temps, Emit&& Word) {
+  std::span<const FexcF80Word> W;
+  switch (Function) {
+  case 1: W = FexcF80_mul; break;
+  case 2: W = FexcF80_add; break;
+  case 3: W = FexcF80_sub; break;
+  case 4: W = FexcF80_div; break;
+  case 5: W = FexcF80_sqrt; break;
+  case 6: W = FexcF80_ld64; break;
+  case 7: W = FexcF80_ld32; break;
+  case 8: W = FexcF80_st64; break;
+  case 9: W = FexcF80_st32; break;
+  case 10: case 11: W = FexcF80_cmp; break;
+  case 12: Word(0x52800000u | 12u << 5); Word(0xd4000001u | uint32_t(FEXC_SVC_F80) << 5); return;   // FRNDINT: the resident's
+  case 16: W = FexcF80_int16_0; break;
+  case 17: W = FexcF80_int16_1; break;
+  case 18: W = FexcF80_int32_0; break;
+  case 19: W = FexcF80_int32_1; break;
+  case 20: W = FexcF80_int64_0; break;
+  case 21: W = FexcF80_int64_1; break;
+  default: std::abort();
+  }
+  for (const auto& X : W) {
+    uint32_t V = X.Word;
+    constexpr uint32_t At[4] = {0, 5, 10, 16};
+    for (uint32_t i = 0; i < 4; ++i) {
+      if (X.Temps >> i & 1) V = (V & ~(31u << At[i])) | Temps[(V >> At[i] & 31) - 9] << At[i];
+    }
+    if (Function == 11 && V == (0x52800000u | 10u << 5)) V = 0x52800000u | 11u << 5;   // (the quiet compare's own number)
+    Word(V);
+  }
+}
+DEF_OP(FexcF80) {
+  const auto Op = IROp->C<IR::IROp_FexcF80>();
+  const uint32_t T[4] = {GetReg(Op->T0).Idx(), GetReg(Op->T1).Idx(), GetReg(Op->T2).Idx(), GetReg(Op->T3).Idx()};
+  mov(VTMP1.Q(), GetVReg(Op->A).Q());
+  mov(VTMP2.Q(), GetVReg(Op->B).Q());
+  FexcF80Emit(Op->Function, T, [&](uint32_t W) { dc32(W); });
+  mov(GetVReg(Node).Q(), VTMP1.Q());
+}
+DEF_OP(FexcF80Wide) {
+  const auto Op = IROp->C<IR::IROp_FexcF80Wide>();
+  const uint32_t T[6] = {GetReg(Op->T0).Idx(), GetReg(Op->T1).Idx(), GetReg(Op->T2).Idx(), GetReg(Op->T3).Idx(), GetReg(Op->T4).Idx(), GetReg(Op->T5).Idx()};
+  mov(VTMP1.Q(), GetVReg(Op->A).Q());
+  mov(VTMP2.Q(), GetVReg(Op->B).Q());
+  FexcF80Emit(Op->Function, T, [&](uint32_t W) { dc32(W); });
+  mov(GetVReg(Node).Q(), VTMP1.Q());
+}
+DEF_OP(FexcF80Int) {
+  const auto Op = IROp->C<IR::IROp_FexcF80Int>();
+  const uint32_t T[4] = {GetReg(Op->T0).Idx(), GetReg(Op->T1).Idx(), GetReg(Op->T2).Idx(), GetReg(Op->T3).Idx()};
+  mov(VTMP1.Q(), GetVReg(Op->A).Q());
+  mov(VTMP2.Q(), GetVReg(Op->B).Q());
+  FexcF80Emit(Op->Function, T, [&](uint32_t W) { dc32(W); });
+  mov(ARMEmitter::Size::i64Bit, GetReg(Node), TMP1);
+}
 DEF_OP(FexcX87Svc) {
   const auto Op = IROp->C<IR::IROp_FexcX87Svc>();
   movz(ARMEmitter::Size::i32Bit, TMP1, Op->Function);

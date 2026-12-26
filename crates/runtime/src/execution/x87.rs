@@ -37,7 +37,21 @@ fn set32(at: u32, v: u64) {
 pub(super) fn top() -> u64 {
     get8(frame::X87_TOP) & 7
 }
-/// Physical register `r`'s double.
+/// Physical register `r` in the 80-bit format: (significand, sign and exponent).
+pub(super) fn f80(r: u64) -> (u64, u16) {
+    let at = page(frame::X87_MM + 16 * (r as u32 & 7));
+    unsafe { ((at as *mut u64).read_volatile(), (at.add(8) as *mut u16).read_volatile()) }
+}
+pub(super) fn set_f80(r: u64, (mant, se): (u64, u16)) {
+    let at = page(frame::X87_MM + 16 * (r as u32 & 7));
+    unsafe {
+        (at as *mut u64).write_volatile(mant);
+        (at.add(8) as *mut u64).write_volatile(u64::from(se));
+    }
+}
+/// The QNaN floating-point indefinite.
+const INDEFINITE80: (u64, u16) = (0xc000_0000_0000_0000, 0xffff);
+/// Physical register `r`'s low 64 bits (an MMX register).
 pub(super) fn mm(r: u64) -> u64 {
     unsafe { (page(frame::X87_MM + 16 * (r as u32 & 7)) as *mut u64).read_volatile() }
 }
@@ -118,18 +132,14 @@ pub(super) fn fold_run(fpsr: u64) {
 /// (A map that changes nothing leaves the kept integer: its FISTP m64, faulting again in its second run, is not a pair's
 /// site, so nothing would keep the integer anew.)
 pub(super) fn rebuild(map: &natemu_abi::code_object::X87Map, f: &NativeFrame) {
-    let before = (top(), abridged(), [0, 1, 2, 3, 4, 5, 6, 7].map(mm));
     for (r, &v) in map.reg.iter().enumerate() {
         if let Some(q) = f.q.get(v as usize) {
-            let d = u64::from_le_bytes(q[..8].try_into().unwrap());
-            unsafe { (page(frame::X87_MM + 16 * r as u32) as *mut u64).write_volatile(d) }
+            let half = |i: usize| u64::from_le_bytes(q[i..i + 8].try_into().unwrap());
+            set_f80(r as u64, (half(0), half(8) as u16));
         }
     }
     set8(frame::X87_TOP, u64::from(map.top));
     set_abridged(u64::from(map.tags));
-    if before != (top(), abridged(), [0, 1, 2, 3, 4, 5, 6, 7].map(mm)) {
-        forget_integer();
-    }
 }
 /// M2 task 4 ([`frame::X87_INT`]): the integer a faulting FISTP m64 at `rip` was storing under the address space `cr3`,
 /// with ST(0)'s bits as they are.
@@ -208,12 +218,12 @@ pub(super) fn bind_integer(rip: u64, cr3: u64) {
 /// double is a normal 80-bit value).
 pub(super) fn ftw() -> u64 {
     (0..8).fold(0, |t, r| {
-        let d = mm(r);
+        let (m, se) = f80(r);
         let tag = if !valid(r) {
             3
-        } else if d << 1 == 0 {
+        } else if m == 0 && se & 0x7fff == 0 {
             1
-        } else if d >> 52 & 0x7ff == 0x7ff {
+        } else if se & 0x7fff == 0x7fff || m >> 63 == 0 {
             2
         } else {
             0
@@ -222,49 +232,76 @@ pub(super) fn ftw() -> u64 {
     })
 }
 
+/// A register as `f80.c` has it, and what a helper instruction reads and does (its `effect`).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Reg {
+    m: u64,
+    s: u64,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Effect {
+    st0: Reg,
+    st1: Reg,
+    valid0: bool,
+    valid1: bool,
+    free: bool,
+    write0: bool,
+    write1: bool,
+    pop: bool,
+    push: bool,
+    c: [i8; 4],
+    pushed: Reg,
+    flags: u32,
+}
+unsafe extern "C" {
+    fn natemu_f80_helper(function: u32, fcw: u32, e: *mut Effect) -> u32;
+    fn natemu_f80_op(function: u32, fcw: u32, a: *const Reg, b: *const Reg, out: *mut Reg) -> u32;
+}
+/// `svc #F80`: the operation `function` of tools/fexc/shim/f80.S on `a` and `b`; its flags go into the exception word.
+pub(super) fn operation(function: u64, fcw: u64, a: u128, b: u128) -> u128 {
+    let reg = |v: u128| Reg { m: v as u64, s: (v >> 64) as u64 & 0xffff };
+    let mut out = Reg::default();
+    // SAFETY: plain C over the structures given.
+    let flags = unsafe { natemu_f80_op(function as u32, fcw as u32, &reg(a), &reg(b), &mut out) };
+    set32(frame::X87_EXCEPTIONS, get32(frame::X87_EXCEPTIONS) | u64::from(flags));
+    u128::from(out.m) | u128::from(out.s) << 64
+}
+
 /// I6b: the helper instruction D9 `function` (`svc #X87`, [`natemu_abi::x87::helper`]) on the page's stack under FCW `fcw`:
 /// reads ST(0), ST(1) and whether TOP - 1 is empty, writes the values, tags, TOP, the condition codes the instruction defines
 /// and ORs its flags into the exception word. False (nothing written) for a function that is no helper.
 pub(super) fn helper(function: u64, fcw: u64) -> bool {
     let t = top();
-    let reg = |i: u64| valid(t + i).then(|| mm(t + i));
-    let o = natemu_abi::x87::Operands {
+    let reg = |i: u64| {
+        let (m, s) = f80(t + i);
+        Reg { m, s: u64::from(s) }
+    };
+    let mut e = Effect {
         st0: reg(0),
         st1: reg(1),
+        valid0: valid(t),
+        valid1: valid(t + 1),
         free: !valid(t + 7),
-        rc: fcw >> 10 & 3,
+        ..Default::default()
     };
-    let Some(mut e) = u8::try_from(function)
-        .ok()
-        .and_then(|f| natemu_abi::x87::helper(f, o))
-    else {
+    // SAFETY: plain C over the structure given.
+    if unsafe { natemu_f80_helper(function as u32, fcw as u32, &mut e) } == 0 {
         return false;
-    };
+    }
     // I5c: an unmasked stack fault, IE or ZE leaves TOP and the operands unchanged, setting only its flags (and C1 for the
-    // stack fault: SDM Vol.1 8.5.1-8.5.3); OE, UE and PE store the result (a register destination; its exponent is the
-    // double's, not biased: the reduced-precision deviation) and #MF follows.
+    // stack fault: SDM Vol.1 8.5.1-8.5.3).
     use natemu_abi::x87::flag::{IE, SF, ZE};
     let unmasked = fpsr_bits(x87_unmasked(fcw)) as u32;
-    let pre = if e.flags & SF != 0 {
-        e.flags & (IE | SF)
-    } else {
-        e.flags & (IE | ZE)
-    };
+    let pre = e.flags & if e.flags & SF != 0 { IE | SF } else { IE | ZE };
     if pre & unmasked & (IE | ZE) != 0 {
-        e = natemu_abi::x87::Effect {
-            c: [
-                None,
-                if e.flags & SF != 0 { e.c[1] } else { None },
-                None,
-                None,
-            ],
-            flags: pre,
-            ..Default::default()
-        };
+        let c1 = if e.flags & SF != 0 { e.c[1] } else { -1 };
+        e = Effect { c: [-1, c1, -1, -1], flags: pre, ..Default::default() };
     }
-    for (i, v) in [(0, e.st0), (1, e.st1)] {
-        if let Some(v) = v {
-            set_mm(t + i, v);
+    for (i, w, v) in [(0, e.write0, e.st0), (1, e.write1, e.st1)] {
+        if w {
+            set_f80(t + i, (v.m, v.s as u16));
             set_valid(t + i, true);
         }
     }
@@ -273,20 +310,15 @@ pub(super) fn helper(function: u64, fcw: u64) -> bool {
         set_valid(t, false);
         t = (t + 1) & 7;
     }
-    if let Some(v) = e.push {
+    if e.push {
         t = (t + 7) & 7;
-        set_mm(t, v);
+        set_f80(t, (e.pushed.m, e.pushed.s as u16));
         set_valid(t, true);
     }
     set8(frame::X87_TOP, t);
-    for (at, c) in [
-        (frame::X87_C0, e.c[0]),
-        (frame::X87_C1, e.c[1]),
-        (frame::X87_C2, e.c[2]),
-        (frame::X87_C3, e.c[3]),
-    ] {
-        if let Some(c) = c {
-            set8(at, u64::from(c));
+    for (at, c) in [frame::X87_C0, frame::X87_C1, frame::X87_C2, frame::X87_C3].into_iter().zip(e.c) {
+        if c >= 0 {
+            set8(at, c as u64);
         }
     }
     set32(
@@ -401,7 +433,7 @@ pub(super) fn transaction(s: &mut State, i: System) -> Result<(), Exception> {
                 buf[k * stride..k * stride + 2].copy_from_slice(&(v as u16).to_le_bytes());
             }
             for k in 0..8 * u64::from(i.kind == system::FNSAVE) {
-                let (mant, se) = to_f80(mm(top() + k));
+                let (mant, se) = f80(top() + k);
                 let at = env as usize + 10 * k as usize;
                 buf[at..at + 8].copy_from_slice(&mant.to_le_bytes());
                 buf[at + 8..at + 10].copy_from_slice(&se.to_le_bytes());
@@ -441,7 +473,7 @@ pub(super) fn transaction(s: &mut State, i: System) -> Result<(), Exception> {
                     let at = env as usize + 10 * k as usize;
                     let mant = u64::from_le_bytes(buf[at..at + 8].try_into().unwrap());
                     let se = u16::from_le_bytes([buf[at + 8], buf[at + 9]]);
-                    set_mm(top + k, from_f80(mant, se, fcw >> 10 & 3));
+                    set_f80(top + k, (mant, se));
                 }
             }
         }
@@ -459,19 +491,18 @@ pub(super) fn transaction(s: &mut State, i: System) -> Result<(), Exception> {
                 return Ok(stack_fault(true));
             }
             let value = if overflow {
-                INDEFINITE
+                INDEFINITE80
             } else {
-                from_f80(
+                (
                     u64::from_le_bytes(buf[..8].try_into().unwrap()),
                     u16::from_le_bytes([buf[8], buf[9]]),
-                    s.cpu.fcw >> 10 & 3,
                 )
             };
             if overflow {
                 set_fsw(fsw(s.cpu.fcw) | FSW_IE | FSW_SF);
             }
             set8(frame::X87_C1, u64::from(overflow));
-            set_mm(new, value);
+            set_f80(new, value);
             set_valid(new, true);
             set8(frame::X87_TOP, new);
         }
@@ -488,7 +519,7 @@ pub(super) fn transaction(s: &mut State, i: System) -> Result<(), Exception> {
             let (mant, se) = if underflow {
                 (0xc000_0000_0000_0000, 0xffff)
             } else {
-                to_f80(mm(top()))
+                f80(top())
             };
             let mut buf = [0u8; 10];
             buf[..8].copy_from_slice(&mant.to_le_bytes());
@@ -513,15 +544,15 @@ pub(super) fn transaction(s: &mut State, i: System) -> Result<(), Exception> {
                 return Ok(stack_fault(true));
             }
             let value = if overflow {
-                INDEFINITE
+                INDEFINITE80
             } else {
-                from_bcd(buf, s.cpu.fcw >> 10 & 3)
+                to_f80(from_bcd(buf, s.cpu.fcw >> 10 & 3)) // (prototype: 18 digits rounded to a double)
             };
             if overflow {
                 set_fsw(fsw(s.cpu.fcw) | FSW_IE | FSW_SF);
             }
             set8(frame::X87_C1, u64::from(overflow));
-            set_mm(new, value);
+            set_f80(new, value);
             set_valid(new, true);
             set8(frame::X87_TOP, new);
         }
@@ -536,7 +567,10 @@ pub(super) fn transaction(s: &mut State, i: System) -> Result<(), Exception> {
                     false,
                 )
             } else {
-                to_bcd(mm(top()), s.cpu.fcw >> 10 & 3)
+                {
+                let (m, se) = f80(top());
+                to_bcd(from_f80(m, se, s.cpu.fcw >> 10 & 3), s.cpu.fcw >> 10 & 3)
+            }
             };
             // I5c: unmasked IE (#IS or #IA): nothing stored, no pop, only IE (and SF + C1 = 0 for #IS) set
             // (SDM Vol.1 8.5.1.1-8.5.1.2; address/#AC checks came first, no store is made so store #PF cannot).

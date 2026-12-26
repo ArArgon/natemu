@@ -6073,7 +6073,7 @@ pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u6
                 crate::perf::MISS
             }
             (_, 0x15, svc::DIV_U | svc::DIV_S) => crate::perf::DIVISION,
-            (_, 0x15, svc::X87 | svc::STRING) => crate::perf::HELPER,
+            (_, 0x15, svc::X87 | svc::STRING | svc::F80) => crate::perf::HELPER,
             _ => crate::perf::ABORT,
         });
         if !from_el0(spsr) {
@@ -6154,6 +6154,7 @@ pub unsafe fn returned(frame_ptr: *mut NativeFrame, kind: u64, esr: u64, far: u6
             }
             // (Trip-cost step 2: `frame_ptr` itself, which they write; `frame` is not used after these calls.)
             imm @ (svc::DIV_U | svc::DIV_S) => division(imm == svc::DIV_S, frame_ptr, elr, spsr),
+            svc::F80 => helpers::f80(frame_ptr, elr, spsr),
             svc::X87 => {
                 // Trip-cost plan step 0: the `helper` bucket's entries by kind (`perf` resident only).
                 #[cfg(feature = "perf")]
@@ -6188,7 +6189,7 @@ pub unsafe fn fp_cancel(frame: *mut NativeFrame, kind: u64) {
 pub fn frame_only(esr: u64) -> bool {
     esr >> 26 == fp::EC_FP_TRAP
         || esr >> 26 == 0x15
-            && matches!((esr & 0xffff) as u16, svc::LINK | svc::MISS | svc::DIV_U | svc::DIV_S | svc::X87 | svc::STRING)
+            && matches!((esr & 0xffff) as u16, svc::LINK | svc::MISS | svc::DIV_U | svc::DIV_S | svc::X87 | svc::STRING | svc::F80)
 }
 /// A block exit to the dispatcher's miss: guest state is in the static registers, NZCV (CF inverted) and PF/AF registers.
 /// Not inlined, as [`halt_native`]: `returned` holds no state copy (the nested-entry stack bound).
