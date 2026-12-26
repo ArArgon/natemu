@@ -24,7 +24,7 @@ while IFS="$tab" read -r name cwd cmd; do
                *) cat "$o";;
            esac > "$o.f"; echo "rc=$rc" >> "$o.f"
            echo "CT-RESULT libm $name rc=$rc fails=$(grep -ac '^Failure' < "$o") fp=$(md5sum < "$o.f" | cut -c1-12)"
-           head -n 60 "$o" | sed "s|^|CT-OUT $name \| |";;
+           grep -v ": ok$" "$o" | head -n 60 | sed "s|^|CT-OUT $name \| |";;
     esac
 done < "$D/libm-cmds.txt"
 rm -f "$o" "$o.f"
