@@ -97,7 +97,7 @@ static float128_t qi(int64_t i) { reg r = {0, 0}; if (i) { u64 m = i < 0 ? -(u64
 static float128_t mul(float128_t a, float128_t b) { struct softfloat_state s = near80(); return f128_mul(&s, a, b); }
 static float128_t add(float128_t a, float128_t b) { struct softfloat_state s = near80(); return f128_add(&s, a, b); }
 static float128_t divq(float128_t a, float128_t b) { struct softfloat_state s = near80(); return f128_div(&s, a, b); }
-static const float128_t LN2 = {{0xf35793c7673007e6ull, 0x3ffe62e42fefa39eull}}, LOG2E = {{0x7d0ffda0d23a7d12ull, 0x3fff71547652b82full}},
+static const float128_t LN2 = {{0xf35793c7673007e6ull, 0x3ffe62e42fefa39eull}}, LOG2E = {{0xe1777d0ffda0d23aull, 0x3fff71547652b82full}},
   PI = {{0x8469898cc51701b8ull, 0x4000921fb54442d1ull}};
 // The working value rounded to 80 bits by FCW.RC, always inexact unless `exact`.
 static reg pack(float128_t v, unsigned fcw, unsigned* f, int exact) {
