@@ -18,7 +18,7 @@
 //! 4. **the step fallback** ([`fptrap::Class::Keep`] words: compares, conversions to integer, min/max, roundings, widening converts and
 //!    the like, which trap only for invalid operands and whose result is the hardware's anyway): the word's source registers, FPCR and
 //!    FPSR go into `Shared::fp_rerun` (its `active` is the per-vCPU "FP re-run in flight" marker), and the word runs once in place: back
-//!    to ELR with the trap enables cleared in the frame's FPCR (the value captured at the trap, so ROUND's own rounding mode is kept),
+//!    to ELR with the trap enables cleared in the frame's FPCR (the value captured at the trap, so VCVTPS2PH's own rounding is kept),
 //!    FPSR cleared, and the hardware software step armed (MDSCR_EL1.SS, SPSR.SS, IRQs masked). The step exception ([`stepped`]) brings it
 //!    back: FPSR then holds this word's flags alone, they are patched, ORed into the FPSR from before the trap, and the trap enables are
 //!    put back in the frame's FPCR.
@@ -179,7 +179,7 @@ pub(super) unsafe fn trap(f: *mut NativeFrame, esr: u64, elr: u64, spsr: u64) ->
         }
         if let fptrap::Class::Patch(op) = class {
             if let Some(entry) = fptrap::slot(TABLE.as_ptr(), word, &op) {
-                // The table path: the operation performed here under the trapped FPCR without its enables (so ROUND's rounding mode is
+                // The table path: the operation performed here under the trapped FPCR without its enables (so VCVTPS2PH's rounding is
                 // kept), FPSR isolated. The sources are saved first: the result may overwrite one.
                 let q = &raw mut (*f).q;
                 let src = [(*q)[usize::from(op.rn)], (*q)[usize::from(op.rm)], (*q)[usize::from(op.ra)]];
