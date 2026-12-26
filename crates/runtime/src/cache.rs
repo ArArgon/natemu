@@ -4118,7 +4118,7 @@ fn gtlb_invalidate(address: u64) {
 /// Frame-keyed plan 8.2: INVLPG or #PF at `address` (SDM Vol.3 4.10.4.1): the slot of its page, whatever page it holds (a
 /// slot may hold another page's entry: emptying it is only conservative), and every slot of its 2 MiB region when a large
 /// leaf filled one there. Unconditional: a guarded block not current is reachable through the table alone.
-fn ctlb_invalidate(address: u64) {
+pub fn ctlb_invalidate(address: u64) {
     gtlb_invalidate(address);
     let c = control();
     if c.ctlb_listed == 0 {

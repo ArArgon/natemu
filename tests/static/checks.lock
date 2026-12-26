@@ -5246,10 +5246,14 @@
   ApproxSdm.test_the_words_around_the_op
 
 [fexc-unittest/fexc-slice1-avx-opt]
+  Slice1AvxOpt.test_aligned_mov128_direct_q_and_dedup
+  Slice1AvxOpt.test_avx_high_zero_elision_ext_conds_and_vzeroupper
+  Slice1AvxOpt.test_comiss_flag_sinking_and_branch_folding
   Slice1AvxOpt.test_dead_high_avx_fp_op_preserves_fpsr
   Slice1AvxOpt.test_dirty_avx_high_never_missing_map_on_sites
   Slice1AvxOpt.test_fused_vpmovmskb_and_paired_vsib_gather
   Slice1AvxOpt.test_integer_vex_no_fp_args_read_pollution
+  Slice1AvxOpt.test_pe_set_round_quiet_and_ldmxcsr_codegen
 
 [fexc-unittest/fexc-slice1-cutting]
   Slice1Cutting.test_32_bit_code_rows
@@ -5339,6 +5343,7 @@
   FexcRegionVariantC.test_hot_trace_block_ordering_and_loop_core_fallback
   FexcRegionVariantC.test_non_afp_accurate_sse_avx_fma_loop
   FexcRegionVariantC.test_parity_fixed_point_b6
+  FexcRegionVariantC.test_region_avx_high_zero_cfg_and_loop_pinning
   FexcRegionVariantC.test_region_call_push_pop_mem_admitted
   FexcRegionVariantC.test_region_forward_carried_stack_alignment_and_stop_reset
   FexcRegionVariantC.test_region_irreducible_multi_entry_loop

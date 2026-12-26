@@ -934,7 +934,9 @@ FILL_COUNTS = {   # least `k1.fault_around` counters a program shows at the defa
     'fa-fill-ad': {'user': 7, 'not_accessed': 8}, 'fa-fill-rw': {'writable': 1}, 'fa-fill-user': {'supervisor': 1, 'supervisor_page': 1, 'supervisor_read_only': 1},
     'fa-fill-smc': {'writable': 1, 'translated': 1}, 'fa-fill-wt': {'not_writable_type': 1, 'uncached': 1}, 'fa-fill-mmio': {'not_ram': 1},
     'fa-fill-kept': {'kept': 1, 'supervisor': 1},
-    'fa-fill-none': {'not_present': 1, 'reserved': 1}, 'fa-fill-invlpg': {'supervisor': 2}, 'fa-fill-large': {'large': 30, 'writable': 15},
+    # `fa-fill-invlpg`: surgical L1 repair retains unchanged `pg(w, 0)` across MOV CR3 while dropping changed `pg(w, 1)`
+    # (verified by `r10 == 0x1111`), so `pg(w, 0)` does not fault a second time -> 1 supervisor fault-around fill.
+    'fa-fill-none': {'not_present': 1, 'reserved': 1}, 'fa-fill-invlpg': {'supervisor': 1}, 'fa-fill-large': {'large': 30, 'writable': 15},
     'fa-fill-adaptive': {'user': 18, 'writable': 18},
 }
 FILL_MAX_COUNTS = {'fa-fill-adaptive': {'fills': 13}}
