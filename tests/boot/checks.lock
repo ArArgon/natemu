@@ -173,9 +173,6 @@
 [fw-debian/fw-debian-natemu-4]
   fw-debian-natemu-4
 
-[fw-debian/fw-debian-qemu]
-  fw-debian-qemu-1
-
 [fw-debian/fw-debian-reboot-natemu]
   fw-debian-reboot-natemu-2
 

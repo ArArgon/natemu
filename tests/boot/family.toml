@@ -385,8 +385,8 @@ needs = { cores = 1, perf = true }
 timeout = 420
 
 # A distribution's own UEFI boot through OVMF (milestone P-B of docs/restructure/ovmf-plan.md, tests/boot/run_fw_boot.py),
-# the disk a virtio-blk disk and the only boot device (natemu has no CD-ROM device), 2 GiB, COM1 the console. The -qemu cases are
-# the reference (the pinned QEMU 11.1.2 under TCG, machine pc, -bios the stock OVMF.fd: what a real firmware does on the same
+# the disk a virtio-blk disk and the only boot device (natemu has no CD-ROM device), 2 GiB, COM1 the console. The -qemu cases
+# (campaign tier) are the reference (the pinned QEMU 11.1.2 under TCG, machine pc, -bios the stock OVMF.fd: what a real firmware does on the same
 # inputs); the -natemu cases boot the same disks through natemu's UEFI boot (`[boot.uefi]`; its board:
 # docs/restructure/firmware-mode.md section 7) with the 24 MHz image.
 # fw-debian: the Debian 13 cloud image's own ESP (shim, GRUB) and kernel, at 1, 2 and 4 vCPUs on natemu, and the guest's checks
@@ -406,11 +406,6 @@ timeout = 1200
 [suite.launch]
 machine = { ram = "2048M", transport = { disk = "pci" } }
 serial = { output = "stdout", stdin = true }
-
-[suite.cases."fw-debian-qemu"]
-uses = ["qemu-system"]
-params = { image = "cloud", backend = "qemu" }
-needs = { cores = 2 }
 
 [suite.cases."fw-debian-natemu-1"]
 params = { image = "cloud", backend = "natemu", vcpus = 1 }
