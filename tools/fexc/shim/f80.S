@@ -479,22 +479,21 @@ BEGIN f80_sqrt
 FINISH f80_sqrt
 
 // A double or float in d0 to 80 bits, in (T0, T1); an exponent field in the middle half or a zero.
-.macro LOADF ebits, mbits, bias_hi, bias_lo, mid, code
-        add     w2, w1, #\mid
-        tbz     w2, #(\ebits - 1), 20f
-        tbnz    w2, #\ebits, 20f
-        orr     xA, x0, #0x8000000000000000
-        add     w1, w1, #\bias_hi, lsl #12
-        add     w1, w1, #\bias_lo
-21:     bfi     w1, w3, #15, #1
+// (No branch on a zero: which operands are zero depends on the data.)
+.macro LOADF ebits, bias, code
+        add     w2, w1, #(1 << \ebits) - 1
+        lsr     w2, w2, #\ebits         // 1: the exponent is not 0
+        orr     xA, x0, x2, lsl #63
+        sub     x0, xA, #1
+        orr     x0, x0, xA
+        tbz     x0, #63, 9f             // a denormal
+        add     w0, w1, #1
+        tbnz    w0, #\ebits, 9f         // an infinity or a NaN
+        neg     w2, w2
+        and     w2, w2, #\bias
+        add     w1, w1, w2
+        bfi     w1, w3, #15, #1
         mov     wB, w1
-        b       8f
-.endm
-.macro LOADZ code
-20:     orr     x2, x0, x1
-        cbnz    x2, 9f
-        mov     xA, #0
-        lsl     wB, w3, #15
         b       8f
 9:      SLOW    \code
 #ifndef TEST
@@ -514,16 +513,14 @@ BEGIN f80_ld64
         ubfx    x1, x0, #52, #11
         lsr     x3, x0, #63
         ubfiz   x0, x0, #11, #52
-        LOADF   11, 52, 3, 0xc00, 0x200, 6
-        LOADZ   6
+        LOADF   11, 0x3c00, 6
 FINISH f80_ld64
 BEGIN f80_ld32
         fmov    w0, s0
         ubfx    x1, x0, #23, #8
         lsr     w3, w0, #31
         ubfiz   x0, x0, #40, #23
-        LOADF   8, 23, 3, 0xf80, 0x40, 7
-        LOADZ   7
+        LOADF   8, 0x3f80, 7
 FINISH f80_ld32
 
 .macro STOREF shift, mbits, bias, lim, code

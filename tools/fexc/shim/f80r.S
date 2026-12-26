@@ -67,6 +67,14 @@ _\name\()_end:
         umov    wE, v0.h[4]
 #endif
 .endm
+// \r rounded to nearest, ties to even, by the 64 bits \lo below it, with no branch: whether a result is exact or a tie depends on
+// the data, so a branch on it is often predicted wrong. \t is scratch.
+.macro ROUND r, lo, t
+        sub     \t, \lo, #1
+        add     \r, \r, \lo, lsr #63    // up from the half on,
+        bic     \t, \lo, \t              // (bit 63: \lo is the half)
+        bic     \r, \r, \t, lsr #63     // and of a tie to even
+.endm
 BEGIN f80r_mul
         CONTROL 9f
         ORDINARY 20f
@@ -87,19 +95,15 @@ BEGIN f80r_mul
         orr     xR, xR, x3
         add     w3, w1, #8
         tbnz    w3, #15, 9f             // near the overflow threshold
-        add     xR, xR, x2, lsr #63
-        lsl     x3, x2, #1
-        cbz     x3, 5f                  // exact, or a tie
-4:      ldrb    w3, [x28, #EXC]
-        tbz     w3, #4, 6f
+        ROUND   xR, x2, x3
+        ldrb    w3, [x28, #EXC]
+        tbz     w3, #4, 6f              // the inexact flag is sticky: seldom clear
 3:      cbz     xR, 7f                  // a carry out
 2:      bfxil   wS, w1, #0, #15
         mov     wE, wS
         b       8f
-5:      cbz     x2, 2f
-        and     xR, xR, #~1             // a tie: to even
-        ldrb    w3, [x28, #EXC]
-6:      orr     w3, w3, #0x10
+6:      cbz     x2, 2f                  // exact
+        orr     w3, w3, #0x10
         strb    w3, [x28, #EXC]
         cbz     xR, 7f
 2:      bfxil   wS, w1, #0, #15
@@ -185,19 +189,15 @@ FINISH f80r_mul
         and     wE, w1, #0x7fff
         sub     w0, wE, w0              // the exponent
         and     w1, w1, #0x8000
-        add     xR, xR, x3, lsr #63
-        lsl     x2, x3, #1
-        cbz     x2, 5f                  // exact, or a tie
-        ldrb    w3, [x28, #EXC]
-        tbz     w3, #4, 6f
+        ROUND   xR, x3, x2
+        ldrb    w2, [x28, #EXC]
+        tbz     w2, #4, 6f              // the inexact flag is sticky: seldom clear
 3:      cbz     xR, 7f                  // a carry out
 2:      orr     wE, w0, w1
         b       8f
-5:      cbz     x3, 2f
-        and     xR, xR, #~1             // a tie: to even
-        ldrb    w3, [x28, #EXC]
-6:      orr     w3, w3, #0x10
-        strb    w3, [x28, #EXC]
+6:      cbz     x3, 2f                  // exact
+        orr     w2, w2, #0x10
+        strb    w2, [x28, #EXC]
         cbz     xR, 7f
 2:      orr     wE, w0, w1
         b       8f
