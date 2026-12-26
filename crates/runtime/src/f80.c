@@ -105,7 +105,8 @@ static const float128_t LN2 = {{0xf35793c7673007e6ull, 0x3ffe62e42fefa39eull}}, 
 // The sine, cosine and tangent of v, |v| < 2^63, v not 0. cephes' own reduction loses digits from 2^50 on and gives 0 above
 // 2^56, so v is reduced here: v = n * pi/2 + r, pi/2 in parts whose products with n are exact (50 bits each) and a last one.
 static float128_t neg(float128_t a) { a.v[1] ^= 1ull << 63; return a; }
-static int small(float128_t a) { return (a.v[1] >> 48 & 0x7fff) < 16383 - 40; }
+static int below(float128_t a, int e) { return (a.v[1] >> 48 & 0x7fff) < 16383 + e; }
+static int small(float128_t a) { return below(a, -40); }
 static float128_t sin_small(float128_t r) { return small(r) ? add(r, divq(mul(r, mul(r, r)), qi(-6))) : cephes_f128_sinl(r); }
 // (below 2^-40 a value just under 1, which rounds as the cosine does: cephes goes wrong once r * r underflows)
 static float128_t cos_small(float128_t r) { return small(r) ? (float128_t){{~0ull, 0x3ffeffffffffffffull}} : cephes_f128_cosl(r); }
@@ -118,7 +119,8 @@ static void trig(float128_t v, float128_t* sine, float128_t* cosine, float128_t*
   float128_t r = v;
   if (n) for (int i = 0; i < 4; ++i) r = add(r, neg(mul(qi(n), HALF_PI[i])));
   if (tangent) {
-    const float128_t t = small(r) ? add(r, divq(mul(r, mul(r, r)), qi(3))) : cephes_f128_tanl(r);
+    // (cephes' tangent is its argument alone below 2^-33: up to 0.03 units of the result off)
+    const float128_t t = below(r, -30) ? add(r, divq(mul(r, mul(r, r)), qi(3))) : cephes_f128_tanl(r);
     *tangent = n & 1 ? neg(divq(qi(1), t)) : t;
     return;
   }
