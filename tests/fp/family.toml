@@ -60,3 +60,23 @@ smoke = true
 
 [suite.cases.approx-special-fast]
 launch = { engine.fp = "fast" }
+
+# x87 in 80 bits (accurate mode, any Mac) on random operands, against exact integer arithmetic in Python
+# (tests/fp/x87_reference.py): every bit and flag of the arithmetic, and the transcendental functions' distance from the true value.
+[[suite]]
+name = "x87-exact"
+kind = "judged"
+driver = "run_x87_exact:X87Exact"
+uses = ["natemu", "fexc"]
+needs = { cores = 1 }
+
+[suite.cases.x87-exact]
+params = { count = 500 }
+launch = { engine.fp = "accurate" }
+smoke = true
+
+# The same with 15,000 operand pairs per check, 1.5 million in all.
+[suite.cases.x87-exact-long]
+params = { count = 15000 }
+launch = { engine.fp = "accurate" }
+tier = "campaign"

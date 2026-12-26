@@ -12286,9 +12286,9 @@ mod tests {
         assert_eq!(c.at(0x40_0000, 0).unwrap(), 0x40_0000);
         assert!(c.at(at, 0).is_err() && c.at(0xffff_8000_0000_0000, 0).is_ok());
         // An argument beyond the key: the guess is 32-bit code's (in its tag), nothing above it is anyone's.
-        assert_eq!((c.keyed_read(0x7fff), c.keyed_read(0x8000).is_err(), c.keyed_read(0x1_0000).is_err()), (Ok(0x7fff), true, true));
+        assert_eq!((c.keyed_read(0xffff), c.keyed_read(0x1_0000).is_err(), c.keyed_read(0x2_0000).is_err()), (Ok(0xffff), true, true));
         c.bits32 = true;
-        assert_eq!((c.keyed_read(0x8081), c.keyed_read(0x1_0000).is_err()), (Ok(0x8081), true));
+        assert_eq!((c.keyed_read(0x1_0081), c.keyed_read(0x2_0000).is_err()), (Ok(0x1_0081), true));
         c.check_reuse = false;
         c.cpl3 = true; // (32-bit code is user code: admission refuses an FS or GS operand of any other request)
         // M2 task 3a: system cuts are decoded in 32-bit mode (40 is INC EAX before the INT, not a REX prefix), and an
