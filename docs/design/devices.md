@@ -184,7 +184,7 @@ Anything missing refuses the launch, never a run without 3D. `renderer.pins` hol
 keeps its 2D display.
 The same virglrenderer build also has Neptune, Direct3D for Windows guests, on what `lib/renderer/neptune` holds: `dxmt/` (`tools/renderer/dxmt.sh`: the
 DXMT library, LGPL and so never linked into natemu) and `d3dmetal/` (`tools/renderer/d3dmetal.sh`: Apple's D3DMetal.framework as the user downloaded it, 3.0 or
-later, UTM's connector to it, and an Intel build of the render server, since D3DMetal 3.0 is Intel code and runs under Rosetta). Each script
+later, UTM's connector to it, and a render server for both processors, since D3DMetal 3.0 is Intel code and runs under Rosetta). Each script
 builds one folder, from its commits in `tools/renderer/neptune.pins` and, for the render server, `renderer.pins`; the folder's `pins` names them. A build that
 fails leaves the folder that was there. The guest's driver and the renderer are a pair: their protocol has changed without its version number changing, so
 virglrenderer moves only together with the Windows driver.
@@ -193,9 +193,9 @@ Windows through the Neptune driver: the same device and renderer with the capabi
 are enabled; one that is off is refused, by number and for a context, before the library hears of it. Neptune's `backend` is a library in
 `neptune/` of the renderer's folder, which the render server's process for each context loads: `dxmt/libdxmt-native.dylib`, or
 `d3dmetal/libd3dmetal-native.dylib` beside Apple's framework. That one is Intel code, so its folder has a render server of its own, which natemu
-then starts. That folder is built on its own, so natemu also compares the virglrenderer line of its `pins`: the server must match the library that
-talks to it. One program is every context's process: it must hold Intel code, and with Venus on too both processors' code; the server picks the
-Intel half for Neptune's contexts. natemu gives the choice to the server and the library in `NPT_` variables, and
+then starts: a universal file of an Intel build and the one in `libexec/`. The server runs as Apple silicon code. That folder is built on its own, so natemu also compares the virglrenderer line of its `pins`: the server must match the library that
+talks to it. One program is every context's process: natemu refuses one without Intel code and, with Venus on too, one without Apple silicon code; the
+server starts the Intel half for Neptune's contexts and the other for Venus's. natemu gives the choice to the server and the library in `NPT_` variables, and
 drops those it was started with. The owner thread parses and bounds a 3D command and queues it; one 3D thread alone calls virglrenderer (loaded at run time), maps a
 blob's shared memory into the window and answers late; a fence on a ring is answered when the library reports it. The renderer is a separate process,
 and one more per context: when one dies its commands get errors and the VM goes on. A device reset kills and restarts it, and so

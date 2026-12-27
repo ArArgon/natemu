@@ -415,7 +415,8 @@ def windows_3d_key(part: str, toolkit: pathlib.Path | None = None) -> str:
     if part == 'dxmt':
         return ' '.join([source_key(['tools/renderer/dxmt.sh', *shared], part, *pins('tools/renderer/neptune.pins', 'dxmt'), *_compilers_and_sdk()), *brew('llvm@15')])
     files = [f'{p.relative_to(toolkit)} {hashlib.sha256(p.read_bytes()).hexdigest()}' for p in sorted(toolkit.rglob('*')) if p.is_file() and not p.is_symlink()]
-    return source_key(['tools/renderer/d3dmetal.sh', *shared], part, *pins('tools/renderer/neptune.pins', 'd3dmetal-native'),
+    # (build.sh made the Apple silicon half of its render server.)
+    return source_key(['tools/renderer/d3dmetal.sh', 'tools/renderer/build.sh', *shared], part, *pins('tools/renderer/neptune.pins', 'd3dmetal-native'),
                       *pins('crates/host/src/display/renderer.pins', 'virglrenderer', 'libepoxy'), *_compilers_and_sdk(), *files)
 
 
