@@ -61,7 +61,7 @@ DISPLAY_OPTIONS: List[Tuple[str, str]] = [
     ("A window of 1024x768 (bochs; if the other stays black)", "bochs"),
     ("None: text in the terminal", "none"),
 ]
-SYSTEM_OPTIONS: List[Tuple[str, str]] = [("Linux", "linux"), ("Windows 10 or 11", "windows"), ("Windows 7, 64-bit", "windows7")]
+SYSTEM_OPTIONS: List[Tuple[str, str]] = [("Linux", "linux"), ("Windows 10", "windows"), ("Windows 7, 64-bit", "windows7")]
 OFFERED = {name: route for name, route in setup_lib.ROUTES.items() if route.offered}
 THREE_D_OPTIONS = [("None", setup_lib.NO_ROUTE),
                    *(({"kosmickrisp": "Linux, KosmicKrisp", "moltenvk": "Linux, MoltenVK (fewer features)"}[name], name) for name in setup_lib.linux_drivers()),

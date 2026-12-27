@@ -87,7 +87,7 @@ An install takes minutes, not hours: on a rented M4 the offline Debian netinst i
 
 ## Windows
 
-Windows guests are experimental. For Windows 10 and 11, `tools/workspace vm iso NAME --iso /path/to/windows.iso --os windows` makes a VM with what Windows needs, and
+Windows guests are experimental, and Windows 11 has not been tried. For Windows 10, `tools/workspace vm iso NAME --iso /path/to/windows.iso --os windows` makes a VM with what Windows needs, and
 the guided `tools/workspace vm` asks for the system too:
 
 - A SATA disk of 64 GB, which Windows installs to without a driver. Give another size with `--disk-size`.
@@ -110,7 +110,7 @@ expects ([configuration](configuration.md#booting-through-uefi)). Windows 7 also
 `legacy_video = true` under `[boot.uefi]` and `hyperv = false` under `[machine]`. If you once put UefiSeven on
 the disk by hand, it can stay.
 
-- Direct3D 10 and 11 can use the Mac's GPU, as an experiment: [3D graphics in Windows](windows-3d.md#windows-7).
+- With Direct3D in the workspace, the VM has it turned on, and the disc with natemu's driver. Direct3D 10 and 11 then use the Mac's GPU, as an experiment: [3D graphics in Windows](windows-3d.md#windows-7).
 - For the network, install the driver from `virtio-win.iso` by hand: open the Device Manager, right-click the network card (an "Ethernet
   Controller" under "Other devices"), choose "Update Driver Software", then "Browse my computer for driver software", and give the folder
   `NetKVM\w7\amd64` on that disc.

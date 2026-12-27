@@ -722,7 +722,7 @@ class WindowsTests(unittest.TestCase):
         app.on_input_changed(SimpleNamespace(input=SimpleNamespace(id="vm-driver-iso"), value="/some.iso"))
         self.assertFalse(boxes["#no-network"].display)
 
-    def test_a_windows_7_vm_gets_what_it_needs_to_start_and_no_direct3d(self):
+    def test_a_windows_7_vm_gets_what_it_needs_to_start_and_direct3d(self):
         setup_lib.write_settings(self.ws, self.settings())
         for made in ("renderer/neptune/dxmt", "windows"):
             (self.ws / "lib" / made).mkdir(parents=True)
@@ -734,18 +734,18 @@ class WindowsTests(unittest.TestCase):
         existing = tomllib.loads((self.ws / "vms/d/vm.toml").read_text())
         _, installed, out = self.vm("i", "--os", "windows7")
         self.assertEqual((self.ws / "vms/i/disk.raw").stat().st_size, 64 << 30)
-        for cfg, ids, text in ((existing, ["drivers", "root"], printed), (installed, ["iso", "drivers", "root"], out)):
+        for cfg, ids, text in ((existing, ["drivers", "natemu3d", "root"], printed), (installed, ["iso", "drivers", "natemu3d", "root"], out)):
             self.assertEqual([d["id"] for d in cfg["disk"]], ids)
             self.assertEqual((cfg["disk"][-1]["bus"], cfg["boot"]["uefi"]["legacy_video"], cfg["machine"]["hyperv"]), ("sata", True, False))
-            self.assertEqual(cfg["display"], {"device": "virtio-gpu"})
-            self.assertNotIn("install.cmd", text)
+            self.assertEqual(cfg["display"]["acceleration"], {"neptune": {"enabled": True, "backend": "dxmt"}})
+            self.assertIn("install.cmd", text)
         self.assertNotIn("legacy_video", self.vm("w", "--os", "windows")[1]["boot"]["uefi"])
 
     def test_a_template_fills_in_the_fields_and_hides_none(self):
         setup_lib.write_settings(self.ws, self.settings())
         app, boxes, pick = self.page()
         shown = None
-        for system, filled in (("windows", ("windows", "sata", "64G", True, False, str(self.iso), "dxmt")), ("windows7", ("windows7", "sata", "64G", False, True, str(self.iso), "none")),
+        for system, filled in (("windows", ("windows", "sata", "64G", True, False, str(self.iso), "dxmt")), ("windows7", ("windows7", "sata", "64G", False, True, str(self.iso), "dxmt")),
                                ("linux", ("linux", "virtio", "20G", True, False, "", "none"))):
             pick("#vm-system", system)
             self.assertEqual(tuple(boxes["#vm-" + n].value for n in ("name", "disk-bus", "disk-size", "hyperv", "legacy-video", "driver-iso", "3d")), filled)

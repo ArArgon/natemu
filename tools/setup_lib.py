@@ -1831,7 +1831,7 @@ class Preset(NamedTuple):
 
 
 PRESETS = {"linux": Preset(), "windows": Preset("64G", "sata", virtio_disc=True, direct3d=True),
-           "windows7": Preset("64G", "sata", hyperv=False, legacy_video=True, virtio_disc=True)}
+           "windows7": Preset("64G", "sata", hyperv=False, legacy_video=True, virtio_disc=True, direct3d=True)}
 
 
 SYSTEMS = tuple(PRESETS)
