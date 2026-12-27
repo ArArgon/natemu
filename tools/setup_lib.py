@@ -865,11 +865,13 @@ def _fingerprint(path: Path) -> Path:
     return path / "fingerprint" if path.is_dir() else path.with_name(path.name + ".fingerprint")
 
 
-def _disc_key(workspace: Path) -> str:
-    """What the driver disc was made from, "" without a disc. Its bytes say nothing: the tool that writes a disc image never writes the same ones twice."""
+def _disc_revision(workspace: Path) -> str:
+    """The revision of the driver on the disc, the end of its key; "" without a disc. Windows takes a driver only for a new revision: one that another
+    version of the compiler made is the same to it."""
     disc = workspace / "lib" / PARTS["driver"].path
     fingerprint = _fingerprint(disc)
-    return "" if not disc.is_file() else fingerprint.read_text(encoding="utf-8").partition("\n")[0] if fingerprint.is_file() else "unknown"
+    key = fingerprint.read_text(encoding="utf-8").partition("\n")[0] if fingerprint.is_file() else ""
+    return "" if not disc.is_file() else key.rpartition(" revision=")[2] if " revision=" in key else "unknown"
 
 
 def _write_fingerprint(path: Path, key: str) -> None:
@@ -898,7 +900,7 @@ def build_parts(repo: Path, workspace: Path, chk: check_setup.CheckResult) -> Op
     """Build each chosen part that is not current. Returns which were not built and why; the old ones then stay."""
     problems: List[str] = []
     lacking: List[check_setup.CheckItem] = []
-    settings, disc = read_settings(workspace), _disc_key(workspace)
+    settings, disc = read_settings(workspace), _disc_revision(workspace)
     for name in chosen_parts(settings):
         part, missing = PARTS[name], _missing_for(chk, name)
         path = workspace / "lib" / part.path
@@ -999,9 +1001,9 @@ ROUTE_WAITS = "enabled = false     # not built yet"
 
 
 def _tell_windows_vms(workspace: Path, disc_before: str) -> None:
-    """After a build: which VMs wait for a part that is there now, and with a new driver, whose key is not `disc_before`, which need it installed."""
+    """After a build: which VMs wait for a part that is there now, and with a new driver, whose revision is not `disc_before`, which need it installed."""
     lib = workspace / "lib"
-    disc = _disc_key(workspace)
+    disc = _disc_revision(workspace)
     have, without, waiting = [], [], []
     for file in sorted((workspace / "vms").glob("*/vm.toml")):
         text = file.read_text(encoding="utf-8", errors="replace")

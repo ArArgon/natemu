@@ -303,7 +303,7 @@ class WindowsTests(unittest.TestCase):
                            "taken-out": '# path = "../../lib/windows/natemu-neptune.iso"'}.items():
             (self.ws / "vms" / name).mkdir()
             (self.ws / "vms" / name / "vm.toml").write_text(text)
-        keys = {"renderer": "r", "dxmt": "x", "d3dmetal": "m", "driver": "d"}
+        keys = {"renderer": "r", "dxmt": "x", "d3dmetal": "m", "driver": "d llvm@22=22.1 lld@22=22.1 revision=8"}
         other = f"do not have its disc:\n  {self.ws}/vms/no-disc/vm.toml\nAdd these lines to each file:\n  [[disk]]\n"
         out = self.build(keys)[2]
         self.assertIn("is ready, and these VMs have its disc: has-disc\n", out)
@@ -314,7 +314,11 @@ class WindowsTests(unittest.TestCase):
         problem, built, out = self.build(keys)
         self.assertEqual((problem, built, disc.read_text() == before), (None, ["driver"], False))
         self.assertNotIn("VMs", out, "other bytes, but the same driver")
-        keys["driver"] = "d2"
+        keys["driver"] = keys["driver"].replace("llvm@22=22.1", "llvm@22=22.2")
+        problem, built, out = self.build(keys)
+        self.assertEqual((problem, built), (None, ["driver"]))
+        self.assertNotIn("VMs", out, "another compiler, but the same revision: Windows keeps the driver it has")
+        keys["driver"] = "d2 llvm@22=22.2 lld@22=22.1 revision=9"
         out = self.build(keys)[2]
         self.assertRegex(out, "has changed, and these VMs have its disc: has-disc\n.*run install.cmd on the disc NATEMU3D in Windows again")
         self.assertIn(other, out)

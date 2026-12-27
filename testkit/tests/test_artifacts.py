@@ -252,7 +252,7 @@ def test_each_part_for_direct3d_is_built_again_exactly_when_something_it_is_made
              'tools/windows-driver/include/new.h': {DRIVER}}
     pins = {'tools/renderer/neptune.pins': {'dxmt': {DXMT}, 'd3dmetal-native': {METAL}},
             'crates/host/src/display/renderer.pins': {'virglrenderer': {METAL}, 'libepoxy': {METAL}, 'mesa': set()}}
-    for f in files: (tmp_path / f).parent.mkdir(parents=True, exist_ok=True); (tmp_path / f).write_text('a')
+    for f in files: (tmp_path / f).parent.mkdir(parents=True, exist_ok=True); (tmp_path / f).write_text('a\nrevision = 1   # x\n')
     for f, names in pins.items(): (tmp_path / f).parent.mkdir(parents=True, exist_ok=True); (tmp_path / f).write_text(''.join(f'{n} a\n' for n in names))
     g = lambda *a: subprocess.run(['git', '-C', str(tmp_path), *a], check=True, capture_output=True)
     g('init', '-q'); g('add', '.'); g('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'x')
@@ -272,8 +272,10 @@ def test_each_part_for_direct3d_is_built_again_exactly_when_something_it_is_made
         return {p for p in old if old[p] != before[p]}
     assert rebuilt() == set()
     for f, parts in files.items():
-        (tmp_path / f).write_text('b')
+        (tmp_path / f).write_text('b\nrevision = 1   # x\n')
         assert rebuilt() == parts, f
+    (tmp_path / 'tools/windows-driver/pins.toml').write_text('b\nrevision = 2   # x\n')
+    assert rebuilt() == {DRIVER} and before[DRIVER].endswith(' revision=2')
     for f, names in pins.items():
         for n, parts in names.items():
             (tmp_path / f).write_text((tmp_path / f).read_text().replace(f'{n} a', f'{n} b'))

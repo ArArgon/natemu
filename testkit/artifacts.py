@@ -404,14 +404,15 @@ def homebrew_version(formula: str) -> str:
 def windows_3d_key(part: str, toolkit: pathlib.Path | None = None) -> str:
     """The key of what draws Direct3D for Windows guests: `dxmt`, `d3dmetal` (with Apple's framework from the user, `toolkit`) or `driver`, the disc.
     The one list of what each is built from, as renderer_key is; tools/workspace builds them. After the key come Homebrew's tools as NAME=VERSION, with
-    `-` for one that is not installed: a finished part does not need it any more."""
+    `-` for one that is not installed: a finished part does not need it any more. The driver's ends with its revision: Windows takes no other change."""
     def pins(file, *names):       # only this part's lines: another part's new version is not a change here
         f = paths.repo_root() / file
         return [l for l in f.read_text().splitlines() if l.split(' ')[0] in names]
     brew = lambda *formulas: [f'{f}={homebrew_version(f)}' for f in formulas]
     shared = ['tools/renderer/common.sh', 'tools/renderer/requirements.lock']
     if part == 'driver':          # Microsoft's packages are in it by their hashes, which its pins.toml has
-        return ' '.join([source_key(['tools/windows-driver'], part), *brew('llvm@22', 'lld@22')])
+        revision = pins('tools/windows-driver/pins.toml', 'revision')[0].split()[2]
+        return ' '.join([source_key(['tools/windows-driver'], part), *brew('llvm@22', 'lld@22'), f'revision={revision}'])
     if part == 'dxmt':
         return ' '.join([source_key(['tools/renderer/dxmt.sh', *shared], part, *pins('tools/renderer/neptune.pins', 'dxmt'), *_compilers_and_sdk()), *brew('llvm@15')])
     files = [f'{p.relative_to(toolkit)} {hashlib.sha256(p.read_bytes()).hexdigest()}' for p in sorted(toolkit.rglob('*')) if p.is_file() and not p.is_symlink()]
