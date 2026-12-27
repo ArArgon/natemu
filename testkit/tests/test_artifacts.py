@@ -242,3 +242,47 @@ def test_a_renderer_is_built_again_exactly_when_something_it_is_made_from_change
         assert rebuilt() == BOTH, name
     said['cc'] = 'clang 2\nTarget: another macOS'
     assert rebuilt() == set(), 'only the compiler\'s own version counts'
+
+
+def test_each_part_for_direct3d_is_built_again_exactly_when_something_it_is_made_from_changed(tmp_path, monkeypatch):
+    """tools/workspace builds DXMT, D3DMetal's part and the driver disc again when their keys change."""
+    DXMT, METAL, DRIVER = 'dxmt', 'd3dmetal', 'driver'
+    files = {'tools/renderer/dxmt.sh': {DXMT}, 'tools/renderer/d3dmetal.sh': {METAL}, 'tools/renderer/common.sh': {DXMT, METAL},
+             'tools/renderer/requirements.lock': {DXMT, METAL}, 'tools/renderer/build.sh': set(), 'tools/windows-driver/pins.toml': {DRIVER},
+             'tools/windows-driver/include/new.h': {DRIVER}}
+    pins = {'tools/renderer/neptune.pins': {'dxmt': {DXMT}, 'd3dmetal-native': {METAL}},
+            'crates/host/src/display/renderer.pins': {'virglrenderer': {METAL}, 'libepoxy': {METAL}, 'mesa': set()}}
+    for f in files: (tmp_path / f).parent.mkdir(parents=True, exist_ok=True); (tmp_path / f).write_text('a')
+    for f, names in pins.items(): (tmp_path / f).parent.mkdir(parents=True, exist_ok=True); (tmp_path / f).write_text(''.join(f'{n} a\n' for n in names))
+    g = lambda *a: subprocess.run(['git', '-C', str(tmp_path), *a], check=True, capture_output=True)
+    g('init', '-q'); g('add', '.'); g('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'x')
+    monkeypatch.setattr(paths, 'repo_root', lambda: tmp_path)
+    toolkit, brew = tmp_path / 'toolkit', {'llvm@15': '1', 'llvm@22': '1', 'lld@22': '1'}
+    (toolkit / 'Resources').mkdir(parents=True); (toolkit / 'Resources/Info.plist').write_text('3.0')
+    monkeypatch.setattr(artifacts, 'homebrew_version', brew.get)
+    said, run = {'cc': 'clang 1', 'clang': 'clang 1', '--show-sdk-version': '26.0', '--show-sdk-build-version': 'A1'}, artifacts._run
+    tool = lambda cmd: said.get(cmd[0]) or said.get(cmd[-1])
+    monkeypatch.setattr(artifacts, '_run', lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, t, '') if (t := tool(cmd)) else run(cmd, **kw))
+    keys = lambda: {p: artifacts.windows_3d_key(p, toolkit) for p in (DXMT, METAL, DRIVER)}
+    before = keys()
+
+    def rebuilt():
+        nonlocal before
+        old, before = before, keys()
+        return {p for p in old if old[p] != before[p]}
+    assert rebuilt() == set()
+    for f, parts in files.items():
+        (tmp_path / f).write_text('b')
+        assert rebuilt() == parts, f
+    for f, names in pins.items():
+        for n, parts in names.items():
+            (tmp_path / f).write_text((tmp_path / f).read_text().replace(f'{n} a', f'{n} b'))
+            assert rebuilt() == parts, n
+    for name, value in (('cc', 'clang 2'), ('--show-sdk-build-version', 'A2')):
+        said[name] = value
+        assert rebuilt() == {DXMT, METAL}, name
+    (toolkit / 'Resources/Info.plist').write_text('3.1')
+    assert rebuilt() == {METAL}, "Apple's toolkit"
+    for f, part in (('llvm@15', DXMT), ('llvm@22', DRIVER), ('lld@22', DRIVER)):
+        brew[f] = '2'
+        assert rebuilt() == {part} and f'{f}=2' in before[part].split(), f

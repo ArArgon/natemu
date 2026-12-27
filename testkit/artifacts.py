@@ -390,15 +390,42 @@ def pinned_source(name: str) -> tuple[str, str]:
     return _git('config', '-f', '.gitmodules', f'submodule.third_party/{name}.url').strip(), _git('rev-parse', f'HEAD:third_party/{name}').strip()
 
 
+def _compilers_and_sdk() -> list[str]:
+    return [_run([c, '--version']).stdout.splitlines()[0] for c in ('cc', 'clang')] + \
+        [_run(['xcrun', '--sdk', 'macosx', f'--show-sdk-{w}']).stdout.strip() for w in ('version', 'build-version')]      # meson takes clang for Objective-C
+
+
+def homebrew_version(formula: str) -> str:
+    """The version Homebrew has installed, with its own revision; `-` for none."""
+    links = (pathlib.Path(root, 'opt', formula) for root in ('/opt/homebrew', '/usr/local'))
+    return next((p.resolve().name for p in links if p.is_dir()), '-')
+
+
+def windows_3d_key(part: str, toolkit: pathlib.Path | None = None) -> str:
+    """The key of what draws Direct3D for Windows guests: `dxmt`, `d3dmetal` (with Apple's framework from the user, `toolkit`) or `driver`, the disc.
+    The one list of what each is built from, as renderer_key is; tools/workspace builds them. After the key come Homebrew's tools as NAME=VERSION, with
+    `-` for one that is not installed: a finished part does not need it any more."""
+    def pins(file, *names):       # only this part's lines: another part's new version is not a change here
+        f = paths.repo_root() / file
+        return [l for l in f.read_text().splitlines() if l.split(' ')[0] in names]
+    brew = lambda *formulas: [f'{f}={homebrew_version(f)}' for f in formulas]
+    shared = ['tools/renderer/common.sh', 'tools/renderer/requirements.lock']
+    if part == 'driver':          # Microsoft's packages are in it by their hashes, which its pins.toml has
+        return ' '.join([source_key(['tools/windows-driver'], part), *brew('llvm@22', 'lld@22')])
+    if part == 'dxmt':
+        return ' '.join([source_key(['tools/renderer/dxmt.sh', *shared], part, *pins('tools/renderer/neptune.pins', 'dxmt'), *_compilers_and_sdk()), *brew('llvm@15')])
+    files = [f'{p.relative_to(toolkit)} {hashlib.sha256(p.read_bytes()).hexdigest()}' for p in sorted(toolkit.rglob('*')) if p.is_file() and not p.is_symlink()]
+    return source_key(['tools/renderer/d3dmetal.sh', *shared], part, *pins('tools/renderer/neptune.pins', 'd3dmetal-native'),
+                      *pins('crates/host/src/display/renderer.pins', 'virglrenderer', 'libepoxy'), *_compilers_and_sdk(), *files)
+
+
 def renderer_key(kind: str) -> str:
     """The key of `renderer` or `renderer-moltenvk`: everything it is built from. This is the one list of that: tools/workspace compares the key
     with the one it noted beside a workspace's renderer and builds again when they differ."""
     from testkit import inputs
-    compilers = [_run([c, '--version']).stdout.splitlines()[0] for c in ('cc', 'clang')]       # meson takes the second for Objective-C
-    sdk = [_run(['xcrun', '--sdk', 'macosx', f'--show-sdk-{w}']).stdout.strip() for w in ('version', 'build-version')]
     opencl = [inputs.mesa_opencl_key()] if kind == 'renderer' else []
-    return source_key(['tools/renderer/build.sh', 'tools/renderer/requirements.lock', 'crates/host/src/display/renderer.pins'],
-                      kind, *compilers, *sdk, resources.declarations()['moltenvk']['sha256'], *opencl)
+    return source_key(['tools/renderer/build.sh', 'tools/renderer/common.sh', 'tools/renderer/requirements.lock', 'crates/host/src/display/renderer.pins'],
+                      kind, *_compilers_and_sdk(), resources.declarations()['moltenvk']['sha256'], *opencl)
 
 
 def _renderer(kind: str) -> pathlib.Path:
