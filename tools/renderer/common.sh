@@ -6,7 +6,10 @@ stage=$out.new.$$ old=$out.old.$$
 trap 'rm -rf "$stage"; [ ! -e "$old" ] || [ -e "$out" ] || mv "$old" "$out"' EXIT
 mkdir -p "$stage/licenses"
 
-commit() { git init -q "$work/src/$1"; git -C "$work/src/$1" fetch -q --depth 1 "$2" "$3"; git -C "$work/src/$1" -c advice.detachedHead=false checkout -q FETCH_HEAD; }     # NAME URL COMMIT
+commit() { # NAME URL COMMIT: without a whole commit git would take the newest there is
+  [ ${#3} = 40 ] || { echo "$1: no full commit in its pins or wrap file: '$3'" >&2; exit 1; }
+  git init -q "$work/src/$1"; git -C "$work/src/$1" fetch -q --depth 1 "$2" "$3"; git -C "$work/src/$1" -c advice.detachedHead=false checkout -q "$3"
+}
 fetch() { commit "$1" "$2" "$(sed -n "s/^$1 //p" "${3:-$pins}")"; }     # NAME URL [PINS]
 directx_native() { # NAME: directx-native at the commit that source's own wrap file names, where meson looks for it
   w=$work/src/$1/subprojects/directx-native.wrap

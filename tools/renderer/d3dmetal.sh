@@ -6,10 +6,10 @@
 # Makes an Intel virgl_render_server of the renderer's own source (renderer.pins) and UTM's connector to D3DMetal (neptune.pins).
 # Needs git, clang, ninja, pkg-config, python3 3.11 or later, Rosetta. For macOS 26 and later.
 set -eu
-work=$1 out=$2 framework=$3
+work=$1 out=$2 framework=$3 signed='-R=identifier "com.apple.D3DMetal" and anchor apple'
 v=$(plutil -extract CFBundleShortVersionString raw "$framework/Resources/Info.plist" 2>/dev/null) || { echo "$framework: not Apple's D3DMetal.framework" >&2; exit 1; }
 case $v in [012].*) echo "$framework: D3DMetal $v is too old: natemu needs 3.0 or later" >&2; exit 1;; esac
-codesign --verify --strict -R='anchor apple' "$framework" || { echo "$framework: not as Apple signed it: copy it again from Apple's disk image" >&2; exit 1; }
+codesign --verify --strict "$signed" "$framework" || { echo "$framework: not Apple's D3DMetal.framework, or changed since Apple signed it: copy it again from Apple's disk image" >&2; exit 1; }
 arch -x86_64 /usr/bin/true 2>/dev/null || { echo "D3DMetal needs Rosetta: softwareupdate --install-rosetta" >&2; exit 1; }
 . "$(dirname "$0")/common.sh"
 
@@ -50,5 +50,5 @@ cp "$work/virgl/server/virgl_render_server" "$work/connector/libd3dmetal-native.
 cp "$work/src/d3dmetal-native/LICENSE" "$stage/licenses/d3dmetal-native"
 grep -h '^virglrenderer \|^libepoxy \|^d3dmetal-native ' "$pins" "$here/neptune.pins" > "$stage/pins"
 ditto "$framework" "$stage/D3DMetal.framework"      # the connector looks for it beside itself
-codesign --verify --strict -R='anchor apple' "$stage/D3DMetal.framework"
+codesign --verify --strict "$signed" "$stage/D3DMetal.framework"
 cd "$stage"; publish virgl_render_server libd3dmetal-native.dylib
