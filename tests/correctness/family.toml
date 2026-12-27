@@ -512,7 +512,7 @@ needs = { cores = 2, perf = true }
 smoke = ["part-0"]    # its only part: about 95 s of guest time with AFP
 
 [suite.expected]
-# The x86 reference machine passes all 1427 (tests/correctness/libm32.txt). 468 fail under natemu in fast mode,
+# The x86 reference machine passes all 1427 (tests/correctness/libm32.txt). 466 fail under natemu in fast mode,
 # all from its x87 registers being doubles (seen November 21, 2026, on the M4 with AFP and with it hidden). 284 of
 # them, the 142 test-ldouble-* and 142 test-float64x-* programs, run no case at all: libm-test's start-up check
 # stops them (`ulp (0x0.0p0) is not FP_SUBNORMAL!`): the smallest 80-bit subnormal, held in an x87 register that is a
@@ -522,7 +522,6 @@ smoke = ["part-0"]    # its only part: about 95 s of guest time with AFP
 "math/basic-test" = "natemu's x87 registers are doubles (docs/design/floating-point.md#x87-deviations-of-fast-mode-on-every-mac-registers-hold-doubles-x87-doubles): the test checks 80-bit long double behaviour (range, payloads, non-canonical encodings, nexttoward's long double argument, excess precision)"
 "math/bug-nextafter" = "natemu's x87 registers are doubles (docs/design/floating-point.md#x87-deviations-of-fast-mode-on-every-mac-registers-hold-doubles-x87-doubles): the test checks 80-bit long double behaviour (range, payloads, non-canonical encodings, nexttoward's long double argument, excess precision)"
 "math/bug-nexttoward" = "natemu's x87 registers are doubles (docs/design/floating-point.md#x87-deviations-of-fast-mode-on-every-mac-registers-hold-doubles-x87-doubles): the test checks 80-bit long double behaviour (range, payloads, non-canonical encodings, nexttoward's long double argument, excess precision)"
-"math/test-canonical-ldbl-96" = "natemu's x87 registers are doubles (docs/design/floating-point.md#x87-deviations-of-fast-mode-on-every-mac-registers-hold-doubles-x87-doubles): the test checks 80-bit long double behaviour (range, payloads, non-canonical encodings, nexttoward's long double argument, excess precision)"
 "math/test-double-acos" = "natemu's x87 registers are doubles (docs/design/floating-point.md#x87-deviations-of-fast-mode-on-every-mac-registers-hold-doubles-x87-doubles): glibc's i386 libm computes this double function in x87 extended precision, so it loses ulps beyond the test's bound"
 "math/test-double-acosh" = "natemu's x87 registers are doubles (docs/design/floating-point.md#x87-deviations-of-fast-mode-on-every-mac-registers-hold-doubles-x87-doubles): glibc's i386 libm computes this double function in x87 extended precision, so it loses ulps beyond the test's bound"
 "math/test-double-acospi" = "natemu's x87 registers are doubles (docs/design/floating-point.md#x87-deviations-of-fast-mode-on-every-mac-registers-hold-doubles-x87-doubles): glibc's i386 libm computes this double function in x87 extended precision, so it loses ulps beyond the test's bound"
@@ -984,7 +983,6 @@ smoke = ["part-0"]    # its only part: about 95 s of guest time with AFP
 "math/test-ldouble-y1" = "natemu's x87 registers are doubles (docs/design/floating-point.md#x87-deviations-of-fast-mode-on-every-mac-registers-hold-doubles-x87-doubles): a long double, _Float64x or narrowing-from-long-double test"
 "math/test-ldouble-yn" = "natemu's x87 registers are doubles (docs/design/floating-point.md#x87-deviations-of-fast-mode-on-every-mac-registers-hold-doubles-x87-doubles): a long double, _Float64x or narrowing-from-long-double test"
 "math/test-misc" = "natemu's x87 registers are doubles (docs/design/floating-point.md#x87-deviations-of-fast-mode-on-every-mac-registers-hold-doubles-x87-doubles): the test checks 80-bit long double behaviour (range, payloads, non-canonical encodings, nexttoward's long double argument, excess precision)"
-"math/test-nan-payload" = "natemu's x87 registers are doubles (docs/design/floating-point.md#x87-deviations-of-fast-mode-on-every-mac-registers-hold-doubles-x87-doubles): the test checks 80-bit long double behaviour (range, payloads, non-canonical encodings, nexttoward's long double argument, excess precision)"
 "math/tst-ldbl-nonnormal-printf" = "natemu's x87 registers are doubles (docs/design/floating-point.md#x87-deviations-of-fast-mode-on-every-mac-registers-hold-doubles-x87-doubles): the test checks 80-bit long double behaviour (range, payloads, non-canonical encodings, nexttoward's long double argument, excess precision)"
 
 [suite.expected_without.afp]
