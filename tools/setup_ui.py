@@ -257,7 +257,7 @@ class SetupApp(App):
             if item.image:     # what is left to do comes after this page
                 item.ok, item.warn, item.hint = True, True, None
             if item.setting:
-                good = "the workspace has it; the download may go" if f"/{setup_lib.SUPPLIED}/" in item.detail else "the right one"
+                good = "the workspace has its own copy" if f"/{setup_lib.SUPPLIED}/" in item.detail else "the right one"
                 state = Text(f"✓ {good}", "green") if item.ok and not item.warn else Text(f"{'!' if item.ok else '✗'} {item.detail}", "yellow" if item.ok else "red")
                 self.query_one("#state-" + item.setting.replace(".", "-"), Static).update(state)
 

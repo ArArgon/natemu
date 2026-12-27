@@ -7,9 +7,14 @@ import io
 import os
 from pathlib import Path
 import plistlib
+import pty
+import shlex
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -341,9 +346,10 @@ class WindowsTests(unittest.TestCase):
     def test_apples_disk_image_is_opened_and_closed_and_only_the_framework_kept(self):
         inner = self.image("Evaluation environment for Windows games 3.0.dmg", self.toolkit("3.0"), licence=True)
         outer = self.image("Game_Porting_Toolkit_3.0.dmg", inner, self.wdk, self.image("Another.dmg", self.wdk))
+        setup_lib.init_workspace(self.repo, self.tmp / "remembered")
         asked, out = self.take_in(terminal=False, apple_toolkit=outer)
         self.assertEqual((asked, self.given("apple_toolkit"), self.kept.exists()), ([], str(outer), False))
-        self.assertIn("Run in a terminal: tools/workspace build", out)
+        self.assertIn(f"Run in a terminal: tools/workspace --path {self.ws} build", out)
         self.assertFalse(self.items(files__apple_toolkit=str(outer))["Apple's Game Porting Toolkit"].ok)
 
         asked, out = self.take_in(False)
@@ -376,21 +382,88 @@ class WindowsTests(unittest.TestCase):
                   "no D3DMetal.framework in empty.dmg": self.image("empty.dmg", self.wdk)}
         with patch.object(check_setup, "query", self.query):
             for says, image in images.items():
-                self.assertIn(says, self.take_in(apple_toolkit=image)[1])
-                self.assertEqual((check_setup.toolkit_version(self.kept / "D3DMetal.framework"), self.given("apple_toolkit")), ("3.0", str(image)), "the old one stays")
+                out = self.take_in(apple_toolkit=image)[1]
+                self.assertRegex(out, f"{says}(.|\n)*The one that the workspace has stays.\nTo give another file: .* config files.apple_toolkit=PATH")
+                self.assertEqual((check_setup.toolkit_version(self.kept / "D3DMetal.framework"), self.given("apple_toolkit")), ("3.0", str(self.kept / "D3DMetal.framework")))
+        shutil.rmtree(self.kept)
+        self.assertIn("is left out", self.take_in(apple_toolkit=images["no D3DMetal.framework in empty.dmg"])[1])
+        self.assertEqual((self.given("apple_toolkit"), self.take_in()), ("", ([], "")), "not opened at every build")
         half = self.file("half.dmg", images["too old"].read_bytes()[:-9])
         self.assertIn("not a disk image, or not all of it", self.run_tool("config", f"files.apple_toolkit={half}")[2])
 
     def test_an_image_that_the_user_has_open_stays_open(self):
-        image, folder = self.image("open.dmg", self.toolkit("3.0")), self.tmp / "opened"
+        image, folder = self.image("open.dmg", self.toolkit("3.0"), licence=True), self.tmp / "opened"
         subprocess.run(["hdiutil", "attach", str(image), "-readonly", "-nobrowse", "-mountpoint", str(folder)], check=True, capture_output=True)
         try:
             with patch.object(self, "closed"):
-                self.take_in(apple_toolkit=image)
-            self.assertTrue(os.path.ismount(folder))
+                for answer in (False, True):
+                    self.assertEqual(self.take_in(answer, apple_toolkit=image)[0], ["Do you agree to this licence?"], "hdiutil opened it without a word")
+                    self.assertEqual((os.path.ismount(folder), self.kept.exists()), (True, answer))
         finally:
             subprocess.run(["hdiutil", "detach", str(folder)], check=True, capture_output=True)
         self.assertEqual(check_setup.toolkit_version(self.kept / "D3DMetal.framework"), "3.0")
+
+    def test_a_copy_that_is_not_whole_is_not_kept(self):
+        def sealed(cmd, _):
+            return (None, "a sealed resource is missing") if cmd[0] == "codesign" and not Path(cmd[-1], "big").exists() else ("", None)
+        old, new = self.toolkit("3.0"), self.toolkit("3.1")
+        for folder in (old, new):
+            (folder / "big").touch()
+        image, kept = self.image("new.dmg", new), self.kept / "D3DMetal.framework"
+        full = self.tmp / "full"
+        full.mkdir()
+        (full / "ditto").write_text('#!/bin/sh\n/usr/bin/ditto "$1" "$2"; rm "$2/big"\necho "No space left on device" >&2\n')     # and exit 0, as the real one
+        (full / "ditto").chmod(0o755)
+        with patch.object(check_setup, "query", sealed):
+            self.take_in(apple_toolkit=old)
+            with patch.dict(os.environ, {"PATH": f"{full}:{os.environ['PATH']}"}):
+                out = self.take_in(apple_toolkit=image)[1]
+            self.assertIn("could not be copied into the workspace", out)
+            self.assertNotIn("any more", out)
+            self.assertEqual((check_setup.toolkit_version(kept), self.given("apple_toolkit"), [p.name for p in self.kept.iterdir()]), ("3.0", str(image), [kept.name]))
+            self.take_in()
+            self.assertEqual((check_setup.toolkit_version(kept), self.given("apple_toolkit")), ("3.1", str(kept)))
+            (kept / "big").unlink()
+            self.take_in(apple_toolkit=image)
+            self.assertTrue((kept / "big").exists(), "a damaged copy is made again from the same image")
+
+    def test_a_closed_terminal_leaves_no_image_open(self):
+        inner = self.image("Evaluation environment.dmg", self.toolkit("3.0"), licence=True)
+        setup_lib.write_settings(self.ws, {"files.apple_toolkit": str(self.image("outer.dmg", inner))})
+        tool = [sys.executable, str(Path(workspace.__file__)), "--path", str(self.ws), "build"]
+        env = {**os.environ, "PAGER": "cat", "TMPDIR": str(self.tmp)}
+
+        def at_the_question(fd):
+            said = b""
+            while b"[y/N]" not in said:
+                said += os.read(fd, 4096)
+        for shell in ("zsh", "bash"):
+            pid, fd = pty.fork()
+            if not pid:
+                os.execvpe(shell, [shell, "-f" if shell == "zsh" else "--norc", "-i"], env)
+            os.write(fd, f"{shlex.join(tool)}\n".encode())
+            at_the_question(fd)
+            os.close(fd)
+            os.waitpid(pid, 0)
+            self.closes()
+        master, slave = pty.openpty()
+        with subprocess.Popen(tool, stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True) as p:
+            at_the_question(master)
+            p.send_signal(signal.SIGHUP)
+            time.sleep(0.05)
+            p.send_signal(signal.SIGHUP)
+            self.assertEqual(p.wait(30), 128 + signal.SIGHUP)
+        os.close(master)
+        os.close(slave)
+        self.closed()
+
+    def closes(self):
+        """The tool ends on its own, and then nothing is open."""
+        for _ in range(200):
+            if subprocess.run(["pgrep", "-f", str(self.ws)], stdout=subprocess.DEVNULL).returncode:
+                break
+            time.sleep(0.1)
+        self.closed()
 
     def test_a_workspace_from_before_keeps_the_toolkit_it_was_built_with(self):
         given = self.toolkit("3.0")
@@ -398,6 +471,8 @@ class WindowsTests(unittest.TestCase):
         keys = {"renderer": "r", "dxmt": "x", "d3dmetal": "m", "driver": "d"}
         self.build(keys)
         shutil.rmtree(given.parent)
+        out = self.take_in(False, apple_toolkit=self.image("new.dmg", self.toolkit("3.1"), licence=True))[1]
+        self.assertIn("The one that the workspace has stays.", out)
         for value in (str(given), ""):
             setup_lib.write_settings(self.ws, {"files.apple_toolkit": value})
             self.assertEqual(self.given("apple_toolkit"), str(self.ws / "lib/renderer/neptune/d3dmetal/D3DMetal.framework"))
