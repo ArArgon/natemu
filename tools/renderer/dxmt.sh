@@ -15,7 +15,7 @@ directx_native dxmt
 headers=include/native/directx      # DXMT's one submodule that this build uses
 commit "dxmt/$headers" "$(git config -f "$work/src/dxmt/.gitmodules" "submodule.$headers.url")" "$(git -C "$work/src/dxmt" rev-parse "HEAD:$headers")"
 python
-cxx_headers; export MACOSX_DEPLOYMENT_TARGET=26.0 CXXFLAGS="$cxx"
+export MACOSX_DEPLOYMENT_TARGET=26.0 CXXFLAGS="$(sdk_headers)"
 meson setup "$work/dxmt" "$work/src/dxmt" --buildtype=release --wrap-mode=nodownload -Dnative_llvm_path="$llvm" -Dprebuilt_shaders=true
 ninja -C "$work/dxmt" -j "$jobs" src/dxmt-native/libdxmt-native.dylib
 

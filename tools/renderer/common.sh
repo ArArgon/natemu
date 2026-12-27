@@ -36,13 +36,8 @@ virglrenderer() { # [MESON OPTION...]: libepoxy into $work/prefix, virglrenderer
   cp "$work/src/virglrenderer/COPYING" "$stage/licenses/virglrenderer"; cp "$work/src/libepoxy/COPYING" "$stage/licenses/libepoxy"
   cp "$work/src/virglrenderer/subprojects/directx-native/LICENSE" "$stage/licenses/directx-native"
 }
-cxx_headers() { # sets `cxx` to the flags for the SDK's C++ headers, else the compiler's: an updated Mac can keep older or half-empty ones that hide the SDK's
-  sdk=$(xcrun --show-sdk-path); tools=$(dirname "$(dirname "$(xcrun -f clang)")")
-  for d in "$sdk/usr" "$(xcrun --sdk macosx --show-sdk-path)/usr" "$tools"; do
-    [ ! -e "$d/include/c++/v1/cstdint" ] || { cxx="-nostdinc++ -isystem $d/include/c++/v1"; return; }
-  done
-  echo "Apple's C++ headers are missing: no include/c++/v1/cstdint in $sdk/usr or $tools. Reinstall the command line tools, or choose others with xcode-select." >&2; exit 1
-}
+# An updated Mac can keep older C++ headers that hide the SDK's. Not -nostdinc++ with -isystem: meson drops an -isystem folder that is the compiler's own.
+sdk_headers() { echo "-stdlib++-isystem $(xcrun --show-sdk-path)/usr/include/c++/v1"; }
 
 publish() { # FILE...: signs these (the caller is in $stage), checks that they load no library from this Mac's own folders, and puts stage in out's place
   codesign --force --sign - "$@"
