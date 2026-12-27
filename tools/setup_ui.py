@@ -148,6 +148,7 @@ class SetupApp(App):
         self.initial_workspace = workspace
         self.result_file = result_file
         self.graphics = setup_lib.read_settings(workspace)["graphics.enabled"]
+        self.graphics_chosen = False     # the user changed the box, so another folder does not
         self.prereqs = self._check() if mode != "vm" else None
         self.has_qemu_img = bool(setup_lib.find_qemu_img())
         self.selected_kind = "skip" if self.mode == "config" else "debian"
@@ -165,7 +166,7 @@ class SetupApp(App):
             lines.append("natemu cannot be built without what is marked ✗ under natemu.")
         elif graphics and self.prereqs.missing("graphics"):
             lines.append("You can go on: 3D graphics is left out until what is marked ✗ is there.")
-        box.update("\n".join(["This Mac has everything needed." if not self.prereqs.missing(*groups) else "Something is missing:", *lines]))
+        box.update("\n".join(["Nothing was found missing." if not self.prereqs.missing(*groups) else "Something is missing:", *lines]))
         box.set_class(bool(self.prereqs.missing(*groups)), "bad")
 
     def compose(self) -> ComposeResult:
@@ -357,13 +358,32 @@ class SetupApp(App):
         elif sid == "vm-disk-format":
             self._sync_visibility()
 
+    def on_input_changed(self, event: Input.Changed) -> None:
+        """Another folder may be a workspace already: the 3D box shows that one's setting."""
+        if event.input.id != "ws-input" or self.graphics_chosen:
+            return
+        try:
+            graphics = setup_lib.read_settings(Path(event.value).expanduser())["graphics.enabled"]
+        except (RuntimeError, OSError, ValueError):     # half a path, or a broken file, which _submit reports
+            return
+        with self.prevent(Checkbox.Changed):
+            self.query_one("#set-3d", Checkbox).value = graphics
+        self._show_prereqs()
+        self._sync_visibility()
+
     def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
         if self._syncing:
             return
         if event.checkbox.id == "set-3d":
+            self.graphics_chosen = True
             self._show_prereqs()
+            self._sync_visibility()
         elif event.checkbox.id == "vm-net":
             self._sync_visibility()
+
+    def _vm_can_have_3d(self) -> bool:
+        """In init only with 3D in the workspace: its part is then built with the rest, and nothing is asked after the build."""
+        return self.query_one("#vm-display", Select).value == "virtio-gpu" and (self.mode != "init" or self.query_one("#set-3d", Checkbox).value)
 
     def _sync_visibility(self) -> None:
         kind = self.selected_kind
@@ -380,7 +400,7 @@ class SetupApp(App):
         self.query_one("#row-iso").display = kind == "iso"
         self.query_one("#row-iso-media").display = kind == "iso"
         self.query_one("#row-forwards").display = is_full and net_on
-        self.query_one("#row-3d").display = self.query_one("#vm-display", Select).value == "virtio-gpu"
+        self.query_one("#row-3d").display = self._vm_can_have_3d()
 
     def action_cancel(self) -> None:
         self.exit(130, return_code=130)
@@ -407,11 +427,16 @@ class SetupApp(App):
             err.update("natemu needs what is marked ✗ above. Install it, then choose Check again.")
             return
 
-        ws = (
-            Path(self.query_one("#ws-input", Input).value).expanduser().resolve()
-            if self.mode == "init"
-            else self.initial_workspace
-        )
+        try:
+            ws = (
+                Path(self.query_one("#ws-input", Input).value).expanduser().resolve()
+                if self.mode == "init"
+                else self.initial_workspace
+            )
+            setup_lib.read_settings(ws)
+        except (RuntimeError, OSError, ValueError) as exc:
+            err.update(str(exc))
+            return
         kind = self.selected_kind
         vm_payload: dict = {"kind": kind}
 
@@ -455,7 +480,7 @@ class SetupApp(App):
                     "disk_bus": disk_bus,
                     "snapshot": snapshot,
                     "display": display_dev,
-                    "three_d": display_dev == "virtio-gpu" and self.query_one("#vm-3d", Checkbox).value,
+                    "three_d": self._vm_can_have_3d() and self.query_one("#vm-3d", Checkbox).value,
                     "control_socket": use_viewer,
                     "tablet": use_tablet,
                     "audio": audio_dev,
@@ -464,6 +489,9 @@ class SetupApp(App):
                     "fp": fp_mode,
                     "hyperv": use_hyperv,
                 })
+
+            if kind == "debian" and not setup_lib.boot_files.find_debugfs():
+                raise setup_lib.SetupError("A Debian VM needs e2fsprogs: brew install e2fsprogs")
 
             if kind in ("debian", "iso"):
                 disk_format = setup_lib.normalize_disk_format(

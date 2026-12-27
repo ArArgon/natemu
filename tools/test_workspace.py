@@ -12,8 +12,9 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import check_setup
 import natemu_run
@@ -75,19 +76,55 @@ class SetupLibTests(unittest.TestCase):
     def test_toml_reader_of_old_pythons_agrees_with_tomllib_or_refuses(self):
         import tomllib
         value = {"files": {"iso": "/Käse/日本 😀/a, b # c = \"d\" \\ e", "list": ["dxmt, x", "ö", "[z]"], "none": [], "on": True, "n": -4}}
-        written = setup_lib.dump_simple_toml(value)
+        written = "[files]\n" + "".join(f"{k} = {setup_lib.format_toml_value(v)}\n" for k, v in value["files"].items())
+        dotted = "a.b = 1\na.c.d = 2\n[e.f]\ng = 3\n[e]\nh . i = 4\n"
         escaped = 'a = "\\u00e9 \\U0001F600\\t" # c\nb = [ \'C:\\x, y\', "z" , ]\n[c.d]\ne = 1\n'
         with patch.object(setup_lib.sys, "version_info", (3, 9, 6, "final", 0)):
-            for text in (written, escaped):
+            for text in (written, escaped, dotted, "graphics.enabled = true\n[workspace]\nversion = 1\n"):
                 self.assertEqual(setup_lib.load_toml(text), tomllib.loads(text))
-            for text in ("a = 1.5", "a = [1,", 'a = ["x]', "a = { b = 1 }", 'a = "x" y', "[[nic]]", 'a = "\\q"', "a = [[1, 2], [3]]", "word"):
+            for text in ("a = 1.5", "a = [1,", 'a = ["x]', "a = { b = 1 }", 'a = "x" y', "[[nic]]", 'a = "\\q"', "a = [[1, 2], [3]]", "word",
+                         '"a b" = 1', "'a' = 1", '["a"]', "a..b = 1", "= 1"):
                 with self.assertRaisesRegex(ValueError, "line 1"):
+                    setup_lib.load_toml(text)
+            for text in ("a = 1\na = 2", "a = 1\na.b = 2", "a = 1\n[a]", "[a]\n[a]", "a.b = 1\n[a]", "[a.b]\n[a]\nb.c = 1"):
+                with self.assertRaises(ValueError):
+                    tomllib.loads(text)
+                with self.assertRaisesRegex(ValueError, "line [23]"):
                     setup_lib.load_toml(text)
         self.assertEqual(tomllib.loads(written), value)
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "workspace.toml").write_text("[graphics\n")
             with self.assertRaisesRegex(setup_lib.SetupError, "workspace.toml: "):
                 setup_lib.read_settings(Path(tmp))
+
+    def test_a_change_leaves_the_rest_of_the_file_as_it_is(self):
+        import tomllib
+        with tempfile.TemporaryDirectory() as tmp:
+            path, change = Path(tmp) / "workspace.toml", {"graphics.enabled": True}
+            for before, after in (
+                ("", "[graphics]\nenabled = true\n"),
+                ("# keep\n\n[workspace]\nversion = 1", "# keep\n\n[workspace]\nversion = 1\n\n[graphics]\nenabled = true\n"),
+                ("[ graphics ] # a = b\nenabled=false   # why\n# end\n", "[ graphics ] # a = b\nenabled = true   # why\n# end\n"),
+                ("[graphics]\nother = 'x'\n\n# of z\n[z]\nenabled = 1\n", "[graphics]\nother = 'x'\nenabled = true\n\n# of z\n[z]\nenabled = 1\n"),
+                ("graphics.enabled = false\n[z]\ngraphics.enabled = 1\n", "graphics.enabled = true\n[z]\ngraphics.enabled = 1\n"),
+            ):
+                path.write_text(before)
+                for version in ((3, 9, 6), sys.version_info):
+                    with patch.object(setup_lib.sys, "version_info", version):
+                        self.assertEqual(setup_lib.edited_toml(path, change), after)
+                tomllib.loads(after)
+            path.write_text('[notes]\nx = 1.5\n"a b" = [\n  1,\n]\n[workspace]\nrepo = "r"\n')
+            setup_lib.write_workspace_manifest(Path(tmp), profile="release", commit="c")
+            self.assertEqual(path.read_text(), '[notes]\nx = 1.5\n"a b" = [\n  1,\n]\n[workspace]\nversion = 1\n\n[build]\nprofile = "release"\ncommit = "c"\n')
+            for unsafe in ("graphics = { enabled = false }\n", '["graphics"]\nenabled = false\n', "graphics.x = 1\n", 'a = """\n[graphics]\n"""\n'):
+                path.write_text(unsafe)
+                with self.assertRaisesRegex(setup_lib.SetupError, "cannot change graphics.enabled"):
+                    setup_lib.write_settings(Path(tmp), change)
+                self.assertEqual(path.read_text(), unsafe)
+            path.write_text("build = { profile = 'x' }\n")
+            with patch.object(setup_lib, "check") as check, self.assertRaisesRegex(setup_lib.SetupError, "cannot change"):
+                setup_lib.build(Path(tmp), Path(tmp))
+            check.assert_not_called()
 
     def test_settings_are_kept_shown_and_guessed_for_an_old_workspace(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -113,6 +150,23 @@ class SetupLibTests(unittest.TestCase):
             for bad in ("graphics.enabled", "graphics.enabled=yes", "graphics.x=true"):
                 self.assertEqual(run("config", bad)[0], 1, bad)
             self.assertEqual(run("config")[0], 1, "the questions need a terminal")
+
+            typo = Path(tmp).resolve() / "typo"
+            with patch.object(setup_lib, "build") as build, patch.object(setup_lib, "update_and_reexec") as update, \
+                 patch.object(setup_lib, "check", return_value=check_setup.CheckResult()) as check:
+                for argv in (["build"], ["vm", "template"], ["check"], ["update"], ["config", "--show"]):
+                    rc, _, err = run("--path", str(typo), *argv)
+                    self.assertEqual((rc, "is not a workspace" in err, typo.exists()), (1, True, False), argv)
+                for called in (build, update, check):
+                    called.assert_not_called()
+                with patch.object(setup_lib, "read_saved_workspace", return_value=typo / "a b"):
+                    rc, out, _ = run("check")
+                self.assertEqual(rc, 0, "the list for natemu alone")
+                self.assertIn(f"tools/workspace init '{typo}/a b'", out)
+                self.assertIn("natemu alone", out)
+                self.assertIsNone(check.call_args[0][1])
+                with self.assertRaises(SystemExit):
+                    run("--path", "w", "init", "d")
 
             other = Path(tmp).resolve() / "other one"
             self.assertEqual(run("path", str(other))[0], 1, "only an existing workspace")
@@ -162,7 +216,7 @@ class SetupLibTests(unittest.TestCase):
             self.assertIn("--path", note)
 
             ws_saved.rmdir()
-            with self.assertRaisesRegex(setup_lib.SetupError, "does not exist"):
+            with self.assertRaisesRegex(setup_lib.SetupError, "is not there"):
                 setup_lib.resolve_workspace(repo, None)
 
     def test_parse_size_and_vm_name(self):
@@ -768,8 +822,9 @@ class SetupLibTests(unittest.TestCase):
                     (ws / "lib/renderer/stale").write_text("")
                     self.assertEqual(build(), (None, []), "nothing changed")
                 self.assertTrue(setup_lib.renderer_is_current(repo, ws))
-                for spoil in (lambda f: f.write_text("damaged"), Path.unlink):
-                    spoil(ws / "lib/renderer/pins")
+                for name, spoil in (("pins", lambda f: f.write_text("damaged")), ("pins", Path.unlink),
+                                    *(("fingerprint", lambda f, b=b: f.write_bytes(b)) for b in (b"", b"abc\nxyz\n", b"\xff\xfe"))):
+                    spoil(ws / "lib/renderer" / name)
                     self.assertEqual(build(), (None, ["renderer"]), "a damaged folder")
                 (ws / "lib/renderer/fingerprint").unlink()
                 self.assertEqual(build(), (None, ["renderer"]), "one from before there were fingerprints")
@@ -817,6 +872,61 @@ class SetupLibTests(unittest.TestCase):
             self.assertEqual([p.name for p in (ws / "lib").iterdir()], ["renderer"])
             for made in cache.iterdir():
                 (made / "lib").chmod(0o755)
+
+    def test_init_says_what_happens_before_the_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, ws = Path(tmp).resolve() / "repo", Path(tmp).resolve() / "ws"
+            choice = {"workspace": str(ws), "vm": {"kind": "iso", "name": "w", "iso": "x"}, "settings": {"graphics.enabled": True}}
+            chk = check_setup.CheckResult([check_setup.CheckItem("container (Apple)", False, "not found", "graphics", "container")])
+            out = io.StringIO()
+            with patch.object(setup_lib, "REPO", repo), patch.object(setup_lib, "check", return_value=chk), \
+                 patch.object(setup_lib, "build_and_install", side_effect=lambda *a, **k: print("BUILD")), \
+                 patch.object(setup_lib, "build_graphics", return_value=None), patch.object(workspace, "_dispatch_vm"), \
+                 patch.object(workspace, "_run_guided_ui", return_value=choice), contextlib.redirect_stdout(out), \
+                 patch.object(workspace.sys, "stdin") as stdin, patch.object(out, "isatty", return_value=True, create=True):
+                stdin.isatty.return_value = True
+                self.assertEqual(workspace.main(["init"]), 0)
+        before = out.getvalue().split("BUILD")[0]
+        for line in (f"Workspace: {ws}", "3D graphics: yes, but its part is not built for now; missing: container (Apple)", "First VM: w, installed from an ISO"):
+            self.assertIn(line, before)
+
+    def test_init_page_takes_3d_from_the_typed_workspace_and_the_vm_follows(self):
+        """The page's own code with stand-ins for textual, which the test framework does not have."""
+        class App:
+            def prevent(self, *_):
+                return contextlib.nullcontext()
+
+        names = ("textual", "textual.app", "textual.containers", "textual.widgets")
+        stubs = {name: MagicMock() for name in names}
+        stubs["textual.app"].App = App
+        with patch.dict(sys.modules, stubs):
+            import setup_ui
+        sys.modules.pop("setup_ui", None)
+        with tempfile.TemporaryDirectory() as tmp:
+            with_3d = Path(tmp) / "ws"
+            setup_lib.init_workspace(Path(tmp), with_3d)
+            setup_lib.write_settings(with_3d, {"graphics.enabled": True})
+
+            def page():
+                with patch.object(setup_lib, "check", return_value=check_setup.CheckResult()):
+                    app = setup_ui.SetupApp("init", Path(tmp) / "new", Path(tmp) / "result")
+                app._syncing, boxes = False, {}
+                app.query_one = lambda name, *_: boxes.setdefault(name, MagicMock())
+                boxes["#set-3d"] = SimpleNamespace(id="set-3d", value=app.graphics)
+                boxes["#vm-display"] = SimpleNamespace(value="virtio-gpu")
+
+                def type_folder(text):
+                    app.on_input_changed(SimpleNamespace(input=SimpleNamespace(id="ws-input"), value=str(text)))
+                    return boxes["#set-3d"].value, boxes["#row-3d"].display
+                return app, boxes, type_folder
+
+            app, boxes, type_folder = page()
+            self.assertEqual(type_folder(with_3d), (True, True))
+            self.assertEqual(type_folder("~no-such-user/x"), (True, True), "half a path")
+            self.assertEqual(type_folder(Path(tmp) / "new"), (False, False), "no 3D for the VM without the workspace's")
+            boxes["#set-3d"].value = False
+            app.on_checkbox_changed(SimpleNamespace(checkbox=boxes["#set-3d"], value=False))
+            self.assertEqual(type_folder(with_3d), (False, False), "the user's own answer stays")
 
 
 if __name__ == "__main__":

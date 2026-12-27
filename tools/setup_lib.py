@@ -99,30 +99,52 @@ def _parse_scalar_or_list(raw: str) -> Any:
     raise ValueError(val)
 
 
+def _keys(dotted: str) -> List[str]:
+    keys = [k.strip() for k in dotted.split(".")]
+    if not all(re.fullmatch(r"[A-Za-z0-9_-]+", k) for k in keys):
+        raise ValueError(dotted)
+    return keys
+
+
 def load_toml(text: str) -> Dict[str, Any]:
     if sys.version_info >= (3, 11):
         import tomllib
         return tomllib.loads(text)
     root: Dict[str, Any] = {}
-    cur: Dict[str, Any] = root
-    for n, raw_line in enumerate(text.splitlines(), 1):
+    header: List[str] = []
+    seen, opened = set(), set()     # full names: the tables and keys set, and the tables that headers name
+
+    def table(keys: List[str]) -> Dict[str, Any]:
+        cur = root
+        for key in keys:
+            cur = cur.setdefault(key, {})
+            if not isinstance(cur, dict):
+                raise ValueError(key)
+        return cur
+
+    for n, raw_line in enumerate(text.split("\n"), 1):
         line = _strip_comment(raw_line).strip()
         if not line:
             continue
-        if line.startswith("[") and line.endswith("]") and not line.startswith("[["):
-            cur = root
-            for part in line[1:-1].strip().split("."):
-                part = part.strip()
-                nxt = cur.get(part)
-                if not isinstance(nxt, dict):
-                    nxt = {}
-                    cur[part] = nxt
-                cur = nxt
-            continue
-        k, _, v = line.partition("=")
         try:
-            cur[k.strip()] = _parse_scalar_or_list(v)
-        except (ValueError, KeyError):     # never guess: the file is written back
+            if line.startswith("[") and line.endswith("]"):
+                header = _keys(line[1:-1])
+                full = tuple(header)
+                table(header)
+                opened.update(full[:i] for i in range(1, len(full) + 1))
+            else:
+                k, _, v = line.partition("=")
+                *parents, name = _keys(k)
+                full = (*header, *parents, name)
+                made = {full[:i] for i in range(len(header) + 1, len(full))}     # a.b = 1 makes a, which then has no [a]
+                if made & opened or name in table(header + parents):
+                    raise ValueError(k)
+                table(header + parents)[name] = _parse_scalar_or_list(v)
+                seen |= made
+            if full in seen:
+                raise ValueError(line)
+            seen.add(full)
+        except (ValueError, KeyError):     # never guess: the file is changed by what this says
             raise ValueError(f"line {n}: {line}: Python before 3.11 reads only simple settings here") from None
     return root
 
@@ -147,27 +169,51 @@ def format_toml_value(value: Any) -> str:
     raise SetupError(f"unsupported TOML value: {value!r}")
 
 
-def dump_simple_toml(data: Dict[str, Any]) -> str:
-    lines: List[str] = []
-
-    def emit_table(prefix: str, tbl: Dict[str, Any]) -> None:
-        scalars = [(k, v) for k, v in tbl.items() if not isinstance(v, dict)]
-        subtables = [(k, v) for k, v in tbl.items() if isinstance(v, dict)]
-        if prefix and scalars:
-            if lines:
-                lines.append("")
-            lines.append(f"[{prefix}]")
-        for k, v in scalars:
-            lines.append(f"{k} = {format_toml_value(v)}")
-        for k, v in subtables:
-            sub = f"{prefix}.{k}" if prefix else k
-            emit_table(sub, v)
-
-    emit_table("", data)
-    text = "\n".join(lines) + ("\n" if lines else "")
-    if sys.version_info >= (3, 11):
-        import tomllib
-        tomllib.loads(text)
+def edited_toml(path: Path, changes: Dict[str, Any]) -> str:
+    """The file's text with each "table.key" set, or taken out for None. Every other line stays as it is, comments too."""
+    want = _load_file(path)
+    lines = path.read_text(encoding="utf-8").rstrip("\n").split("\n") if path.is_file() else []
+    lines = [] if lines == [""] else lines
+    for dotted, value in changes.items():
+        table, name = dotted.split(".")
+        if value is not None:
+            want[table] = {**(want[table] if isinstance(want.get(table), dict) else {}), name: value}
+        elif isinstance(want.get(table), dict):
+            want[table].pop(name, None)
+        header, end, found = None, 0, None     # the table's line, the line after its last key, the key's line
+        current = ""
+        for n, line in enumerate(lines):
+            code = _strip_comment(line).strip()
+            head = re.fullmatch(r"\[\s*([^=]*?)\s*\]", code)
+            if head:
+                current = head[1]
+                if current == table:
+                    header, end = n, n + 1
+                continue
+            key = "".join(code.partition("=")[0].split())
+            if current == table and code:
+                end = n + 1
+            if key == (name if current == table else dotted if not current else None):
+                found = n
+        if found is not None and value is None:
+            del lines[found]
+        elif found is not None:
+            code = _strip_comment(lines[found])
+            lines[found] = f"{code.partition('=')[0].rstrip()} = {format_toml_value(value)}{code[len(code.rstrip()):]}{lines[found][len(code):]}"
+        elif value is not None:
+            new = f"{name} = {format_toml_value(value)}"
+            if header is not None:
+                lines.insert(end, new)
+            else:
+                lines += [*([""] if lines else []), f"[{table}]", new]
+    text = "\n".join(lines) + "\n"
+    try:
+        safe = load_toml(text) == want
+    except ValueError:
+        safe = False
+    if not safe:     # a form the lines above do not know, such as graphics = { enabled = true }
+        raise SetupError(f"{path}: cannot change {', '.join(changes)} without harm to the rest of the file. "
+                         "Write each setting on a line of its own under its [table], then run this again.")
     return text
 
 
@@ -378,13 +424,7 @@ def read_saved_workspace(repo: Path) -> Optional[Path]:
 
 def save_workspace(repo: Path, workspace: Path) -> None:
     cfg = repo_config_path(repo)
-    data = _load_file(cfg)
-    build = data.get("build")
-    if not isinstance(build, dict):
-        build = {}
-        data["build"] = build
-    build["workspace"] = str(workspace)
-    _atomic_write_text(cfg, dump_simple_toml(data))
+    _atomic_write_text(cfg, edited_toml(cfg, {"build.workspace": str(workspace)}))
 
 
 def resolve_workspace(
@@ -399,8 +439,9 @@ def resolve_workspace(
     if saved is not None:
         if not saved.is_dir():
             raise SetupError(
-                f"Configured workspace does not exist: {saved}\n"
-                f"Run 'tools/workspace init {saved}', switch to another with 'tools/workspace path DIR', or pass --path PATH."
+                f"The remembered workspace is not there: {saved}\n"
+                f"Make it again with: tools/workspace init {shlex.quote(str(saved))}\n"
+                "or switch to another with: tools/workspace path DIR"
             )
         return saved.resolve(), "from .natemu/config.toml"
     if allow_repo_fallback:
@@ -416,7 +457,7 @@ def init_workspace(repo: Path, workspace: Path) -> Path:
         (ws / sub).mkdir(parents=True, exist_ok=True)
     manifest = ws / "workspace.toml"
     if not manifest.is_file():
-        _atomic_write_text(manifest, dump_simple_toml({"workspace": {"version": 1}}))
+        _atomic_write_text(manifest, edited_toml(manifest, {"workspace.version": 1}))
     save_workspace(repo, ws)
     return ws
 
@@ -442,7 +483,10 @@ def command(repo: Path, workspace: Path, rest: str) -> str:
 
 def read_settings(workspace: Path) -> Dict[str, Any]:
     """Every setting of SETTINGS. A workspace from before there were settings has 3D on if it has a 3D renderer."""
-    enabled = _load_file(workspace / "workspace.toml").get("graphics", {}).get("enabled")
+    graphics = _load_file(workspace / "workspace.toml").get("graphics", {})
+    if not isinstance(graphics, dict):
+        raise SetupError(f"{workspace / 'workspace.toml'}: graphics is a table: [graphics], then enabled = true or false")
+    enabled = graphics.get("enabled")
     if enabled is None:
         enabled = (workspace / "lib" / "renderer").is_dir()
     if not isinstance(enabled, bool):
@@ -460,29 +504,19 @@ def parse_setting(text: str) -> Tuple[str, Any]:
 
 
 def write_settings(workspace: Path, settings: Dict[str, Any]) -> None:
-    data = _load_file(workspace / "workspace.toml")
-    for key, value in settings.items():
-        table, name = key.split(".")
-        data.setdefault(table, {})[name] = value
-    _atomic_write_text(workspace / "workspace.toml", dump_simple_toml(data))
+    manifest = workspace / "workspace.toml"
+    _atomic_write_text(manifest, edited_toml(manifest, settings))
+
+
+def _manifest_with(workspace: Path, *, profile: str, commit: str) -> str:
+    return edited_toml(workspace / "workspace.toml", {
+        "workspace.version": 1, "workspace.repo": None,     # keep the workspace independent of any checkout
+        "build.profile": profile, "build.commit": commit,
+    })
 
 
 def write_workspace_manifest(workspace: Path, *, profile: str, commit: str) -> None:
-    manifest = workspace / "workspace.toml"
-    data = _load_file(manifest)
-    ws_tbl = data.get("workspace")
-    if not isinstance(ws_tbl, dict):
-        ws_tbl = {}
-        data["workspace"] = ws_tbl
-    ws_tbl["version"] = 1
-    ws_tbl.pop("repo", None)  # keep workspace independent of any checkout
-    bld = data.get("build")
-    if not isinstance(bld, dict):
-        bld = {}
-        data["build"] = bld
-    bld["profile"] = profile
-    bld["commit"] = commit
-    _atomic_write_text(manifest, dump_simple_toml(data))
+    _atomic_write_text(workspace / "workspace.toml", _manifest_with(workspace, profile=profile, commit=commit))
 
 
 # ---- Build & update ------------------------------------------------------------------------------
@@ -540,17 +574,32 @@ def _builds_linux_here(repo: Path) -> bool:
     return (builder or "local") == "local"
 
 
-def build(repo: Path, workspace: Path, *, debug: bool = False, is_workspace: bool = True, source_note: str = "") -> Optional[str]:
+def build(repo: Path, workspace: Path, *, debug: bool = False, is_workspace: bool = True, source_note: str = "",
+          first_vm: Optional[str] = None) -> Optional[str]:
     """Check, then build natemu and what the workspace's settings ask for. Returns why a chosen part is not there, None when all is; without
-    natemu itself it raises. `is_workspace`: False for a build into the checkout, which has no settings and gets natemu alone."""
+    natemu itself it raises. `is_workspace`: False for a build into the checkout, which has no settings and gets natemu alone.
+    `first_vm`: init's answer; the build then starts with a summary."""
+    if is_workspace:
+        _manifest_with(workspace, profile="", commit="")     # a file it cannot change stops it now, not after the build
     chk = check(repo, workspace if is_workspace else None)
     if chk.missing("build", "graphics"):
         print("\n".join(chk.lines()))
     if not chk.build_ok():
         raise SetupError("Something natemu needs is missing (marked ✗ above). Install it, then run this again:\n"
                          + "\n".join(f"  {c}" for c in check_setup.CheckResult(chk.missing("build")).fix_commands()))
+    if first_vm is not None:
+        print("\n".join(summary(workspace, chk, first_vm)))
     build_and_install(repo, workspace, debug=debug, update_manifest=is_workspace, source_note=source_note)
     return build_graphics(repo, workspace, chk) if is_workspace and read_settings(workspace)["graphics.enabled"] else None
+
+
+def summary(workspace: Path, chk: check_setup.CheckResult, first_vm: str) -> List[str]:
+    """What init does once its questions are answered."""
+    graphics = "no"
+    if read_settings(workspace)["graphics.enabled"]:
+        missing = ", ".join(i.label for i in chk.missing("graphics"))
+        graphics = f"yes, but its part is not built for now; missing: {missing}" if missing else "yes, built after natemu unless it is up to date"
+    return ["", "What happens now:", f"  Workspace: {workspace}", "  natemu: is built", f"  3D graphics: {graphics}", f"  First VM: {first_vm}", ""]
 
 
 def build_and_install(
@@ -643,8 +692,12 @@ def renderer_is_current(repo: Path, workspace: Path) -> bool:
     folder = workspace / "lib" / "renderer"
     if not (folder / "fingerprint").is_file():
         return False
-    key, *files = (folder / "fingerprint").read_text(encoding="utf-8").splitlines()
-    return all(_sha256(folder / name) == sha for sha, name in (f.split(" ", 1) for f in files)) and _framework(repo, "key") == key
+    try:
+        key, *files = (folder / "fingerprint").read_text(encoding="utf-8").splitlines()
+        whole = all(_sha256(folder / name) == sha for sha, name in (f.split(" ", 1) for f in files))
+    except ValueError:     # the fingerprint itself is damaged
+        return False
+    return whole and _framework(repo, "key") == key
 
 
 def build_graphics(repo: Path, workspace: Path, chk: check_setup.CheckResult) -> Optional[str]:

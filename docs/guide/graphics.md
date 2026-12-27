@@ -16,7 +16,7 @@ This saves the choice in the workspace's `workspace.toml` and offers to build th
 `tools/workspace update` look after it: they build it again when something it is made from has changed, such as its sources, the compiler
 or the macOS SDK, and otherwise leave it alone. If that fails, the old one stays and the command ends with an error.
 
-What it needs depends on the Mac; `tools/workspace check` lists it and says how to get what is missing:
+What it needs depends on the Mac. Once 3D is on, `tools/workspace check` lists it and says how to get what is missing:
 
 - **macOS 26 or later:** what building natemu needs, Python 3.11 or later, and Linux for one step. Apple's `container` provides
   it:

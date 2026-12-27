@@ -36,7 +36,8 @@ slightly less precise results than on a PC ([floating point](docs/guide/floating
 - Optional, for 3D graphics on macOS 26 or later: Python 3.11 or later and Apple's `container`, which runs one step of
   the build in Linux: `brew install container`, then `container system start`.
 
-`tools/workspace check` lists what your Mac has and what is missing, with the command that gets it. It installs nothing.
+`tools/workspace check` lists what your Mac has and what is missing, with the command that gets it. It lists what 3D
+graphics needs once your workspace has 3D on. It installs nothing.
 
 ### Testing requirements
 

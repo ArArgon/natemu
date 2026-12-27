@@ -44,8 +44,12 @@ def _fail_if(problem: Optional[str]) -> None:
         raise setup_lib.SetupError(problem)
 
 
+def _known_workspace(repo: Path, ws_arg: Optional[str]) -> Path:
+    """The workspace --path names, or the remembered one; an error when it is none."""
+    return setup_lib.require_workspace(setup_lib.resolve_workspace(repo, ws_arg)[0])
+
+
 def _config(repo: Path, ws: Path, args: argparse.Namespace) -> None:
-    setup_lib.require_workspace(ws)
     if args.show:
         print(f"# {ws / 'workspace.toml'}")
         for key, value in setup_lib.read_settings(ws).items():
@@ -139,6 +143,8 @@ def _run_guided_ui(mode: str, *, workspace: Optional[Path] = None) -> dict:
             f"The guided pages need uv: brew install uv\n"
             f"Install it, or do without the pages: {hint}"
         )
+    if workspace is not None:
+        setup_lib.read_settings(workspace)     # the pages start from them: a broken file is reported here
     ui_script = TOOLS_DIR / "setup_ui.py"
     fd, tmp_name = tempfile.mkstemp(prefix="natemu-ui-", suffix=".json")
     os.close(fd)
@@ -222,16 +228,15 @@ def _add_common_vm_args(p: argparse.ArgumentParser, *, default_display: str, def
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ws_parent = argparse.ArgumentParser(add_help=False)
-    ws_parent.add_argument(
-        "--path",
-        dest="workspace",
-        default=argparse.SUPPRESS,
-        help="use this workspace for this one command (default: the remembered one)",
-    )
+    def path_option(help: str) -> argparse.ArgumentParser:
+        parent = argparse.ArgumentParser(add_help=False)
+        parent.add_argument("--path", dest="workspace", default=argparse.SUPPRESS, help=help)
+        return parent
 
-    def add(group, name: str, help: str) -> argparse.ArgumentParser:
-        return group.add_parser(name, parents=[ws_parent], help=help, description=help[0].upper() + help[1:] + ".")
+    ws_parent = path_option("use this workspace for this one command (default: the remembered one)")
+
+    def add(group, name: str, help: str, parent: argparse.ArgumentParser = ws_parent) -> argparse.ArgumentParser:
+        return group.add_parser(name, parents=[parent], help=help, description=help[0].upper() + help[1:] + ".")
 
     parser = argparse.ArgumentParser(
         prog="tools/workspace",
@@ -240,8 +245,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_init = add(sub, "init", "create a workspace: a few questions, the build and, if you like, a first VM")
-    p_init.add_argument("path", nargs="?", help=f"workspace directory (default: {setup_lib.DEFAULT_WORKSPACE})")
+    p_init = add(sub, "init", "create a workspace and remember it: a few questions, the build and, if you like, a first VM",
+                 path_option("the same as DIR"))
+    p_init.add_argument("path", nargs="?", metavar="DIR", help=f"the workspace's folder (default: {setup_lib.DEFAULT_WORKSPACE})")
     p_init.add_argument("--no-guide", action="store_true", help="ask nothing: build natemu, turn nothing extra on, create no VM")
     p_init.add_argument("--debug", action="store_true", help="build debug Rust binaries instead of release")
 
@@ -316,12 +322,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         known_ws = bool(ws_arg) or setup_lib.read_saved_workspace(repo) is not None
         if args.command == "check":
-            ws = setup_lib.resolve_workspace(repo, ws_arg, allow_repo_fallback=True)[0] if known_ws else None
+            ws, about = None, "There is no workspace yet, so this is for natemu alone, without 3D graphics."
+            if known_ws:
+                try:
+                    ws = _known_workspace(repo, ws_arg)
+                    about = f"For the workspace {ws}"
+                except setup_lib.SetupError as exc:
+                    if ws_arg:
+                        raise
+                    about = f"{exc}\nSo this is for natemu alone, without 3D graphics."
             res = setup_lib.check(repo, ws, tests=args.tests)
-            print(f"For the workspace {ws}" if ws else "There is no workspace yet, so this is for natemu alone, without 3D graphics.")
+            print(about)
             print("\n".join(res.lines()))
             fixes = res.fix_commands(include_tests=args.tests)
-            print("\nMissing. To get it all:\n" + "\n".join(f"  {c}" for c in fixes) if not res.ok() else "\nEverything needed is there.")
+            print("\nMissing. To get it all:\n" + "\n".join(f"  {c}" for c in fixes) if not res.ok() else "\nNothing was found missing.")
             return 0 if res.ok() else 1
 
         if args.command == "path":
@@ -333,37 +347,46 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.command == "config":
             if args.show and (args.settings or args.build is not None):
                 parser.error("config --show changes nothing: use it alone")
-            _config(repo, setup_lib.resolve_workspace(repo, ws_arg)[0], args)
+            _config(repo, _known_workspace(repo, ws_arg), args)
             return 0
 
         if args.command == "init":
+            if args.path and ws_arg:
+                parser.error("init DIR and --path: give one of them")
             initial_ws = Path(args.path or ws_arg or setup_lib.DEFAULT_WORKSPACE).expanduser()
             if not args.no_guide and sys.stdin.isatty() and sys.stdout.isatty():
                 choice = _run_guided_ui("init", workspace=initial_ws)
                 ws = setup_lib.init_workspace(repo, Path(choice["workspace"]))
                 setup_lib.write_settings(ws, choice["settings"])
-                problem = setup_lib.build(repo, ws, debug=args.debug)
+                kind = {"debian": "Debian 13", "iso": "installed from an ISO", "disk": "from a disk you have", "template": "a starter vm.toml"}
+                vm = choice["vm"]
+                first_vm = "none" if vm["kind"] == "skip" else f"{vm['name']}, {kind[vm['kind']]}"
+                problem = setup_lib.build(repo, ws, debug=args.debug, first_vm=first_vm)
                 _dispatch_vm(ws, choice["vm"])
                 if choice["vm"].get("three_d") and not problem:
                     _finish_three_d(repo, ws)
                 _fail_if(problem)
             else:
                 ws = setup_lib.init_workspace(repo, initial_ws)
-                _fail_if(setup_lib.build(repo, ws, debug=args.debug))
+                _fail_if(setup_lib.build(repo, ws, debug=args.debug, first_vm="none"))
                 print(f"\nWorkspace ready at {ws}. Create a VM with:\n  tools/workspace vm debian")
             return 0
 
         if args.command == "build":
             ws, note = setup_lib.resolve_workspace(repo, ws_arg, allow_repo_fallback=True)
+            if known_ws:
+                setup_lib.require_workspace(ws)
             _fail_if(setup_lib.build(repo, ws, debug=args.debug, is_workspace=known_ws, source_note=note))
             return 0
 
         if args.command == "update":
+            if known_ws:
+                _known_workspace(repo, ws_arg)     # before anything is pulled
             setup_lib.update_and_reexec(repo, rev=args.rev, workspace=ws_arg, debug=args.debug)
             return 0
 
         if args.command == "vm":
-            ws, _ = setup_lib.resolve_workspace(repo, ws_arg, allow_repo_fallback=False)
+            ws = _known_workspace(repo, ws_arg)
             if args.vm_kind is None:
                 if not (sys.stdin.isatty() and sys.stdout.isatty()):
                     parser.parse_args(["vm", "--help"])

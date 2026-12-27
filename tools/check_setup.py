@@ -22,6 +22,7 @@ REPO = Path(__file__).resolve().parents[1]
 TARGETS = ("aarch64-apple-darwin", "aarch64-unknown-none")
 COMMAND_TIMEOUT = 3.0
 QUERY_BUDGET = 20.0
+NO_ANSWER = "could not check: no answer in time"
 MIN_MACOS = 15  # hv_gic_create, which natemu needs, arrived in macOS 15
 GROUPS = {"build": "natemu", "guided": "Guided setup pages", "vms": "Virtual machines", "graphics": "3D graphics", "tests": "Tests"}
 
@@ -87,7 +88,7 @@ def query(argv: Sequence[str], deadline: float) -> Tuple[Optional[str], Optional
     """Bound read-only queries and disable rustup's implicit toolchain install."""
     timeout = min(COMMAND_TIMEOUT, deadline - time.monotonic())
     if timeout <= 0:
-        return None, "query budget exhausted"
+        return None, NO_ANSWER
     env = dict(os.environ, RUSTUP_AUTO_INSTALL="0")
     try:
         result = subprocess.run(
@@ -96,7 +97,7 @@ def query(argv: Sequence[str], deadline: float) -> Tuple[Optional[str], Optional
             text=True, timeout=timeout,
         )
     except subprocess.TimeoutExpired:
-        return None, "query timed out"
+        return None, NO_ANSWER
     except OSError as error:
         return None, str(error)
     if result.returncode:
@@ -121,28 +122,32 @@ def installed_targets(output: str) -> set:
 
 
 def _has_libslirp(pkg_config: Optional[str], deadline: float) -> Tuple[bool, str]:
+    missing = "not found"
     if pkg_config:
         out, err = query([pkg_config, "--variable=libdir", "slirp"], deadline)
         if out and err is None and (Path(out) / "libslirp.dylib").is_file():
             return True, str(Path(out) / "libslirp.dylib")
+        missing = err if err == NO_ANSWER else missing
     for prefix in ("/opt/homebrew/opt/libslirp/lib", "/usr/local/opt/libslirp/lib"):
         dylib = Path(prefix) / "libslirp.dylib"
         if dylib.is_file():
             return True, str(dylib)
-    return False, "not found"
+    return False, missing
 
 
 def _has_pkg_or_brew_dir(
     pkg_config: Optional[str], pkg_name: str, formula: str, deadline: float
 ) -> Tuple[bool, str]:
+    missing = "not found"
     if pkg_config:
         out, err = query([pkg_config, "--modversion", pkg_name], deadline)
         if out and err is None:
             return True, f"{pkg_name} {out}"
+        missing = err if err == NO_ANSWER else missing
     for prefix in (f"/opt/homebrew/opt/{formula}/lib", f"/usr/local/opt/{formula}/lib"):
         if Path(prefix).is_dir():
             return True, prefix
-    return False, "not found"
+    return False, missing
 
 
 def _python311_ok(deadline: float) -> Tuple[bool, str]:
@@ -174,6 +179,8 @@ def check_all(include_tests: bool = False, *, graphics: bool = False, container:
 
     def report(ok: bool, label: str, detail: str, *, group: str = "build", brew_pkg: Optional[str] = None, hint: Optional[str] = None,
                warn: bool = False) -> None:
+        if not ok and detail == NO_ANSWER:     # a busy Mac is no reason to stop a build
+            ok, warn, brew_pkg, hint = True, True, None, None
         res.items.append(CheckItem(label, bool(ok), detail, group, brew_pkg, hint, warn))
 
     def program(name: str, brew_pkg: str, group: str, label: Optional[str] = None) -> None:
@@ -209,27 +216,32 @@ def check_all(include_tests: bool = False, *, graphics: bool = False, container:
 
     if paths["rustup"]:
         active, error = query([paths["rustup"], "show", "active-toolchain"], deadline)
-        report(bool(active) and error is None, "Rust version", error or active or "none", hint=rustup_hint)
+        # What rust-toolchain.toml names is no reason to stop a build: cargo then has rustup fetch it.
+        fetched = "not here yet; the build fetches it"
+        absent = fetched if "is not installed" in (error or "") else error or "none"
+        report(True, "Rust version", active or absent, warn=not active)
         if active and error is None:
             toolchain = active.split()[0]
             output, error = query([paths["rustup"], "target", "list", "--installed", "--toolchain", toolchain], deadline)
             present = installed_targets(output or "")
             for target in TARGETS:
-                report(target in present, f"Rust for {target}", "installed" if target in present else error or "not installed",
-                       hint=f"rustup target add {target} --toolchain {toolchain}")
+                report(True, f"Rust for {target}", "installed" if target in present else error or fetched, warn=target not in present)
 
     for name, brew_pkg in (("cmake", "cmake"), ("ninja", "ninja"), ("pkg-config", "pkgconf")):
         paths[name] = shutil.which(name)
         report(bool(paths[name]), name, paths[name] or "not found", brew_pkg=brew_pkg)
     slirp_ok, slirp_detail = _has_libslirp(paths["pkg-config"], deadline)
     report(slirp_ok, "libslirp", slirp_detail, brew_pkg="libslirp")
-    debugfs = boot_files.find_debugfs()
-    report(bool(debugfs), "e2fsprogs (debugfs)", debugfs or "not found", brew_pkg="e2fsprogs")
 
     program("uv", "uv", "guided", "uv (guided UI)")
 
     qemu_img = shutil.which("qemu-img")
     report(True, "qemu-img", qemu_img or "not found; only disks in the qcow2 format need it", group="vms", brew_pkg="qemu", warn=not qemu_img)
+
+    debugfs = boot_files.find_debugfs()
+    report(bool(debugfs) or not include_tests, "e2fsprogs (debugfs)", debugfs or "not found; only " + ("the tests and " if include_tests else "")
+           + "a Debian VM made from the cloud image need" + ("" if include_tests else "s") + " it",
+           group="tests" if include_tests else "vms", brew_pkg="e2fsprogs", warn=not debugfs)
 
     def shared(group: str) -> None:
         """What both 3D and the tests need, listed once."""
@@ -243,8 +255,11 @@ def check_all(include_tests: bool = False, *, graphics: bool = False, container:
             report(True, "container (Apple)", "not needed: another machine does the Linux steps ([build] builder in config.toml)", group=group)
             return
         path = shutil.which("container")
-        started = path and query([path, "system", "status"], deadline)[1] is None
-        if path and not started:
+        error = query([path, "system", "status"], deadline)[1] if path else None
+        started = path and error is None
+        if error == NO_ANSWER:
+            report(False, "container (Apple)", error, group=group)
+        elif path and not started:
             report(True, "container (Apple)", "installed, not started; needed only while something is built with it", group=group,
                    hint="container system start", warn=True)
         else:
