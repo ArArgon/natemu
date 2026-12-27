@@ -35,9 +35,11 @@ slightly less precise results than on a PC ([floating point](docs/guide/floating
 - Optional, for booting UEFI / ISO installers when you do not have an OVMF firmware file: `brew install qemu`.
 - Optional, for 3D graphics on macOS 26 or later: Python 3.11 or later and Apple's `container`, which runs one step of
   the build in Linux: `brew install container`, then `container system start`.
+- Optional, for Windows guests: `virtio-win.iso`, the disc with the drivers for natemu's network card. For 3D graphics in Windows there is
+  more to download, which depends on your choices: `tools/workspace check` names each file, with a link.
 
-`tools/workspace check` lists what your Mac has and what is missing, with the command that gets it. It lists what 3D
-graphics needs once your workspace has 3D on. It installs nothing.
+`tools/workspace check` lists what your Mac has and what is missing, with the command or the link that gets it. It lists what 3D
+graphics and Windows need once your workspace has them on. It installs nothing.
 
 ### Testing requirements
 
@@ -63,7 +65,7 @@ tools/workspace init
 ```
 
 `init` asks where the workspace goes (default `~/natemu-workspace`) and whether you want
-[3D graphics](docs/guide/graphics.md) for Linux guests, shows what is missing on your Mac, builds `natemu`, `natemu-viewer`,
+[3D graphics](docs/guide/graphics.md) and Windows guests, shows what is missing on your Mac, builds `natemu`, `natemu-viewer`,
 the in-VM runtime, and the `fexc` translator, signs `natemu` for Apple's hypervisor, and optionally sets up your first
 VM (a Debian 13 cloud image, an ISO installer, or a starter template). Once built, the workspace is self-contained and
 does not depend on the source checkout:
@@ -72,7 +74,8 @@ does not depend on the source checkout:
 ~/natemu-workspace/
   workspace.toml       # your settings, and which natemu is installed
   bin/                 # natemu, natemu-viewer, natemu-run
-  lib/                 # fexc, natemu-runtime and, with 3D, renderer (natemu-run passes them to natemu)
+  lib/                 # fexc, natemu-runtime and, with 3D, renderer (natemu-run passes them to natemu);
+                       # windows/ has the disc with the 3D driver for Windows
   resources/           # shared base images and UEFI firmware files
   vms/<name>/vm.toml   # one self-contained folder per VM
 ```
@@ -114,8 +117,12 @@ Change your answers later, or see them:
 ```sh
 tools/workspace config                          # asks the questions again, then offers to build
 tools/workspace config graphics.enabled=true    # changes one setting
-tools/workspace config --show                   # prints them all
+tools/workspace config --show                   # prints them all, with what each is for
 ```
+
+Some answers need files that you download, such as Windows drivers. The page has a field for each, or set it with
+`tools/workspace config files.virtio_iso=/path/to/virtio-win.iso`; the file is checked at once. You can leave a file for later: the tool
+then builds everything else and says what it left out.
 
 `tools/workspace path` prints the remembered workspace and `tools/workspace path DIR` switches to another one you have. To use
 another one for a single command, add `--path DIR`. `tools/workspace --help` lists every command. (Until December 2026 the tool was called
@@ -125,8 +132,8 @@ Create more VMs anytime with `tools/workspace vm` (guided), or directly:
 
 ```sh
 tools/workspace vm debian [NAME] [--disk-size 16G] [--disk-bus virtio|mmio|sata] [--disk-format raw|qcow2] [--display none|virtio-gpu|bochs]
-tools/workspace vm iso NAME --iso /path/to/installer.iso [--driver-iso /path/to/drivers.iso] [--disk-bus virtio|sata] [--disk-format qcow2|raw] [--disk-size 20G]
-tools/workspace vm disk NAME --disk /path/to/disk.qcow2 [--disk-mode use|overlay|copy] [--disk-bus virtio|sata]
+tools/workspace vm iso NAME --iso /path/to/installer.iso [--os linux|windows] [--driver-iso /path/to/drivers.iso] [--disk-bus virtio|sata] [--disk-format qcow2|raw] [--disk-size 20G]
+tools/workspace vm disk NAME --disk /path/to/disk.qcow2 [--os linux|windows] [--disk-mode use|overlay|copy] [--disk-bus virtio|sata]
 tools/workspace vm template [NAME]
 ```
 

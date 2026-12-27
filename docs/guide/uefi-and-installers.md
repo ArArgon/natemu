@@ -85,6 +85,38 @@ one they install from the ISO alone.
 An install takes minutes, not hours: on a rented M4 the offline Debian netinst install ran 154 s
 (case `fw-install-debian-natemu`, campaign tier). It is one observation from a campaign case, not a benchmark.
 
+## Windows
+
+Windows guests are experimental. `tools/workspace vm iso NAME --iso /path/to/windows.iso --os windows` makes a VM with what Windows needs, and
+the guided `tools/workspace vm` asks for the system too:
+
+- A SATA disk of 64 GB, which Windows installs to without a driver. Give another size with `--disk-size`.
+- `virtio-win.iso` as a second CD-ROM. Without its drivers Windows has no network, because natemu's only network card is a virtio one. Download it
+  from [Fedora](https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso) and name it once with
+  `tools/workspace config windows.enabled=true files.virtio_iso=/path/to/virtio-win.iso`. After the installation, run `virtio-win-guest-tools.exe` on
+  that disc in Windows. `--driver-iso none` leaves the disc out.
+- With Direct3D in the workspace, the disc with natemu's 3D driver as well, and Direct3D turned on in `vm.toml`. `--direct3d` chooses between
+  `dxmt` and `d3dmetal`, or `none`; `--no-3d-disc` leaves the disc out. A part that is not built yet is left turned off in `vm.toml`, with a note
+  there that says what to change once it is.
+
+For a Windows disk you already have: `tools/workspace vm disk NAME --disk PATH --os windows`.
+
+To have Direct3D in the workspace, choose it on the page of `tools/workspace config`, or:
+
+```sh
+tools/workspace config graphics.windows=dxmt            # or d3dmetal, or dxmt,d3dmetal
+```
+
+| Choice | Direct3D | You supply |
+|---|---|---|
+| `dxmt` | 10 and 11. Direct3D 9 programs stop working in that Windows, even without 3D | Microsoft's two packages |
+| `d3dmetal` | 10, 11 and 12. 9 ran in one benchmark; little else was tried | Microsoft's two packages, Apple's Game Porting Toolkit 3.0, Rosetta |
+
+It is for Windows 10 and needs macOS 26 or later. The driver is not signed by Microsoft, so Windows has to run in test-signing mode, which
+lowers the security of that Windows. `tools/workspace check` lists what is missing, with links; it checks that each file is the right one.
+`tools/workspace build` then builds what you chose, and later builds a part again only when something it is made from has changed. When the driver
+is a new one, `build` names the VMs that use it: start each and run `install.cmd` on the disc in Windows again.
+
 ## Current limits
 
 Secure Boot firmware builds are unsupported. Windows Setup can read the installation media, and an installed

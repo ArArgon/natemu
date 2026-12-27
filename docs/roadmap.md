@@ -90,7 +90,7 @@ P2 and P3 features shipped and explicitly defer the rest.
 | Feature or fix | Priority | Status | Delivered or still needed |
 | --- | --- | --- | --- |
 | [Installer and storage devices](design/boot.md#what-boots) | P1 | Built | AHCI SATA disk and ATAPI CD-ROMs expose the system disk, installation media and driver ISO to Windows Setup. |
-| [Installer setup options](../tools/setup_lib.py) | P1† | Built | Wizard, CLI (`vm iso`, `vm disk`) and templates expose SATA/virtio disks, `qcow2`/`raw` formats, CD-ROM media and a second driver ISO. |
+| [Installer setup options](../tools/setup_lib.py) | P1† | Built | Wizard, CLI (`vm iso`, `vm disk`) and templates expose SATA/virtio disks, `qcow2`/`raw` formats, CD-ROM media and a second driver ISO; for Windows, SATA, the driver discs and Direct3D by default. |
 | CPU and multiprocessor startup | P1 | Partial | PREFETCHW, MCE/MCA, required MSRs and INIT/SIPI support Windows 10. Verify the Windows 11 CPU requirements. |
 | [PAT and MTRRs](../tests/system/run_m2.py) | P1 | Built | Guest page and physical range settings determine effective memory types. |
 | [Timers and interrupts](design/interrupts-smp.md) | P1 | Built | APIC, RTC, ACPI PM timer and Hyper-V synthetic timers, interrupts and remote TLB flushes. |
