@@ -21,6 +21,7 @@ renderer=$(dirname "$(dirname "$out")") own=$renderer/libexec/virgl_render_serve
 
 python
 export MACOSX_DEPLOYMENT_TARGET=26.0
+cxx_headers
 cat > "$work/intel.txt" <<END
 [binaries]
 c = ['clang', '-arch', 'x86_64']
@@ -34,8 +35,8 @@ pkg-config = 'pkg-config'
 needs_exe_wrapper = false
 pkg_config_libdir = ['$work/prefix/lib/pkgconfig', '/usr/lib/pkgconfig']
 [built-in options]
-cpp_args = [$(printf "'%s', " $(sdk_headers))]
-objcpp_args = [$(printf "'%s', " $(sdk_headers))]
+cpp_args = [$(printf "'%s', " $cxx)]
+objcpp_args = [$(printf "'%s', " $cxx)]
 [host_machine]
 system = 'darwin'
 subsystem = 'macos'
