@@ -395,8 +395,9 @@ def _compilers_and_sdk() -> list[str]:
         [_run(['xcrun', '--sdk', 'macosx', f'--show-sdk-{w}']).stdout.strip() for w in ('version', 'build-version')]      # meson takes clang for Objective-C
 
 
-def homebrew_version(formula: str) -> str:
-    """The version Homebrew has installed, with its own revision; `-` for none."""
+def homebrew_version(formula: str, program: str = '') -> str:
+    """The version Homebrew has installed, with its own revision, or the folder `program` on PATH is from; `-` for none."""
+    if exe := shutil.which(program): return pathlib.Path(exe).resolve().parent.parent.name
     links = (pathlib.Path(root, 'opt', formula) for root in ('/opt/homebrew', '/usr/local'))
     return next((p.resolve().name for p in links if p.is_dir()), '-')
 
@@ -412,7 +413,7 @@ def windows_3d_key(part: str, toolkit: pathlib.Path | None = None) -> str:
     shared = ['tools/renderer/common.sh', 'tools/renderer/requirements.lock']
     if part == 'driver':          # Microsoft's packages are in it by their hashes, which its pins.toml has
         revision = pins('tools/windows-driver/pins.toml', 'revision')[0].split()[2]
-        return ' '.join([source_key(['tools/windows-driver'], part), *brew('llvm', 'lld'), f'revision={revision}'])
+        return ' '.join([source_key(['tools/windows-driver'], part), f'llvm={homebrew_version("llvm", "clang-cl")}', f'lld={homebrew_version("lld", "lld-link")}', f'revision={revision}'])
     if part == 'dxmt':
         return ' '.join([source_key(['tools/renderer/dxmt.sh', *shared], part, *pins('tools/renderer/neptune.pins', 'dxmt'), *_compilers_and_sdk()), *brew('llvm@15')])
     files = [f'{p.relative_to(toolkit)} {hashlib.sha256(p.read_bytes()).hexdigest()}' for p in sorted(toolkit.rglob('*')) if p.is_file() and not p.is_symlink()]

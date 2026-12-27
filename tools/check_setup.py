@@ -377,14 +377,14 @@ def check_windows(settings: Dict[str, Any], packages: Dict[str, Any], routes: Se
     if not routes:
         return items
 
-    def formula(name: str, group: str, why: str) -> None:
-        found = homebrew(name)
+    def formula(name: str, group: str, why: str, program: str = "") -> None:
+        found = shutil.which(program) or homebrew(name)
         items.append(CheckItem(name, bool(found), str(found) if found else f"not found; {why}", group, name))
 
     if int(macos.split(".")[0] or 0) < 26:
         items += [CheckItem("macOS 26", False, f"this is macOS {macos}; Direct3D for Windows guests needs 26 or later", r, always=True) for r in ("driver", *routes)]
-    for name in ("llvm", "lld"):
-        formula(name, "driver", "it compiles the driver")
+    for name, program in (("llvm", "clang-cl"), ("lld", "lld-link")):
+        formula(name, "driver", "it compiles the driver", program)
     for key, package in packages.items():
         def other(path: Path, package=package) -> Optional[str]:
             st = path.stat()

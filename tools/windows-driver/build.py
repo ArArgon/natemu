@@ -4,7 +4,7 @@
   build.py [--work DIR] WDK.nupkg SDK.nupkg OUT.iso
 
 WDK.nupkg and SDK.nupkg are Microsoft's packages, downloaded by the user; pins.toml names them. DIR keeps the sources and the unpacked
-packages for the next build. Needs Homebrew's llvm and lld, and git. OUT.iso is replaced only by a finished build.
+packages for the next build. Needs LLVM's clang-cl and lld-link, on PATH or Homebrew's llvm and lld, and git. OUT.iso is replaced only by a finished build.
 Nothing of Microsoft's goes on the disc. What each part is made from: docs/design/windows-3d-driver.md.
 """
 import argparse, concurrent.futures, datetime, hashlib, os, re, shutil, subprocess, sys, tempfile, zipfile
@@ -33,9 +33,10 @@ def run(*cmd, **kw):
 
 
 def tool(formula, name):
-    for prefix in ('/opt/homebrew', '/usr/local'):
+    if p := shutil.which(name): return Path(p)
+    for prefix in ('/opt/homebrew', '/usr/local'):      # Homebrew keeps llvm off PATH
         if (p := Path(prefix, 'opt', formula, 'bin', name)).exists(): return p
-    stop(f'{name} of Homebrew\'s {formula} is missing. Install it with: brew install {formula}')
+    stop(f'{name} is missing. Install it with: brew install {formula}')
 
 
 def unpack(pins, files, work):
@@ -83,8 +84,8 @@ class Build:
         self.kits, self.src, self.tmp = kits, src, tmp
         self.version = f'100.7.{pins["revision"]}.1'
         self.commits = {n: s['commit'][:10] for n, s in pins['sources'].items()}
-        llvm = lambda n: tool('llvm', n)
-        self.cl, self.rc, self.dlltool, self.nm = llvm('clang-cl'), llvm('llvm-rc'), llvm('llvm-dlltool'), llvm('llvm-nm')
+        self.cl = tool('llvm', 'clang-cl')
+        self.rc, self.dlltool, self.nm = (self.cl.with_name(n) for n in ('llvm-rc', 'llvm-dlltool', 'llvm-nm'))      # one LLVM's
         self.link = tool('lld', 'lld-link')
         self.sys_include = lambda kit, *dirs: [a for d in dirs for a in ('-imsvc', kits / kit / 'c/Include' / KIT / d)]
         # user-mode parts: ours in place of Visual Studio's headers, then Microsoft's C, driver interface and Windows headers

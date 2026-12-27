@@ -55,7 +55,8 @@ class WindowsDriver(unittest.TestCase):
         with self.stops(gone): build.unpack(*self.packages(gone), self.tmp / 'work')
 
     def test_missing_compiler(self):
-        with self.stops('brew install no-such-formula'): build.tool('no-such-formula', 'clang-cl')
+        with self.stops('brew install no-such-formula'): build.tool('no-such-formula', 'no-such-program')
+        self.assertEqual(build.tool('no-such-formula', 'sh'), pathlib.Path(build.shutil.which('sh')), 'one on PATH comes first')
 
     def package(self, sys_version=VERSION, extra=b''):
         d = self.tmp / 'driver'

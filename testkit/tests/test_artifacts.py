@@ -259,7 +259,7 @@ def test_each_part_for_direct3d_is_built_again_exactly_when_something_it_is_made
     monkeypatch.setattr(paths, 'repo_root', lambda: tmp_path)
     toolkit, brew = tmp_path / 'toolkit', {'llvm@15': '1', 'llvm': '1', 'lld': '1'}
     (toolkit / 'Resources').mkdir(parents=True); (toolkit / 'Resources/Info.plist').write_text('3.0')
-    monkeypatch.setattr(artifacts, 'homebrew_version', brew.get)
+    monkeypatch.setattr(artifacts, 'homebrew_version', lambda f, program='': brew[f])
     said, run = {'cc': 'clang 1', 'clang': 'clang 1', '--show-sdk-version': '26.0', '--show-sdk-build-version': 'A1'}, artifacts._run
     tool = lambda cmd: said.get(cmd[0]) or said.get(cmd[-1])
     monkeypatch.setattr(artifacts, '_run', lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, t, '') if (t := tool(cmd)) else run(cmd, **kw))

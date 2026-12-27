@@ -52,6 +52,10 @@ class WindowsTests(unittest.TestCase):
         self.kept = self.ws / "resources/supplied"
         (self.ws / "resources/OVMF.fd").write_bytes(b"ovmf")
         self.query = check_setup.query
+        which = shutil.which      # a compiler this Mac has on PATH is not the test's
+        p = patch.object(shutil, "which", lambda name, *a, **k: None if name in ("clang-cl", "lld-link") else which(name, *a, **k))
+        p.start()
+        self.addCleanup(p.stop)
         self.macos, self.brew, self.unsigned = "26.1", {"llvm@15", "llvm", "lld"}, []
         for target, name, new in ((setup_lib, "REPO", self.repo), (check_setup, "macos_version", lambda: self.macos),
                                   (check_setup, "homebrew", lambda f: Path("/brew", f) if f in self.brew else None),
