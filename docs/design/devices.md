@@ -180,7 +180,8 @@ uses it.
 **3D** (`display/venus.rs`; on with `[display.acceleration.venus]`, `[display.acceleration.neptune]` or both, off by default; debug key
 `debug.display.venus_log`). `display/renderer.rs` checks the renderer's folder (`engine.renderer`) at launch and picks Venus's driver by `backend`: `auto` is KosmicKrisp on macOS 26 and later, MoltenVK before.
 Anything missing refuses the launch, never a run without 3D. `renderer.pins` holds the sources' commits; natemu has it inside,
-`tools/renderer/build.sh` builds from it and copies it into the folder, and a different copy is refused. A guest that does not use 3D
+`tools/renderer` builds from it, and a folder with a different copy is refused. `testkit/artifacts.py` puts the folder together from virglrenderer
+(`build.sh`), KosmicKrisp with the Vulkan loader (`kosmickrisp.sh`), MoltenVK's release and the pins. A guest that does not use 3D
 keeps its 2D display.
 The same virglrenderer build also has Neptune, Direct3D for Windows guests, on what `lib/renderer/neptune` holds: `dxmt/` (`tools/renderer/dxmt.sh`: the
 DXMT library, LGPL and so never linked into natemu) and `d3dmetal/` (`tools/renderer/d3dmetal.sh`: Apple's D3DMetal.framework, 3.0 or later, unchanged, which

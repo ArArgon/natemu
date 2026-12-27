@@ -542,25 +542,24 @@ class WindowsTests(unittest.TestCase):
         self.assertRegex(out, "has changed, and these VMs have its disc: has-disc\n.*run install.cmd on the disc NATEMU3D in Windows again")
         self.assertIn(other, out)
 
-    def test_a_vm_made_before_the_parts_is_told_what_to_change(self):
+    def test_a_vm_made_before_the_parts_gets_3d_from_the_build(self):
         setup_lib.write_settings(self.ws, self.settings(microsoft_wdk=""))
         file, keys = self.ws / "vms/w/vm.toml", {"renderer": "r", "dxmt": "x", "d3dmetal": "m", "driver": "d"}
         self.vm("w", "--os", "windows")
         self.assertNotIn(str(file), self.build(keys)[2], "the disc is still missing")
         setup_lib.write_settings(self.ws, self.settings())
-        change = f"  {file}: take the # off the five lines of the disk natemu3d, and set enabled = true under [display.acceleration.neptune]\n"
-        for _ in range(2):
-            out = self.build(keys)[2]
-            self.assertIn(change, out, "at every build until it is done")
-            self.assertNotIn("have its disc", out)
-        lines = [f"# {line}" for line in setup_lib.DRIVER_DISC]
-        text = file.read_text()
-        self.assertIn("\n".join(lines), text)
-        file.write_text(text.replace("\n".join(lines), "\n".join(setup_lib.DRIVER_DISC)))
-        out = self.build(keys)[2]
-        self.assertIn(f"  {file}: set enabled = true under", out)
-        file.write_text(file.read_text().replace("enabled = false", "enabled = true"))
-        self.assertNotIn("VMs", self.build(keys)[2])
+        before = file.read_text().replace("cpus = 4", "cpus = 3     # mine")
+        file.write_text(before)
+        self.assertIn("now turned on in the VMs that waited for it: w\n", self.build(keys)[2])
+        after = file.read_text()
+        import tomllib
+        table = tomllib.loads(after)
+        self.assertEqual(table["display"]["acceleration"]["neptune"], {"enabled": True, "backend": "dxmt"})
+        self.assertIn("natemu3d", [d["id"] for d in table["disk"]])
+        self.assertIn("cpus = 3     # mine", after)
+        changed = set(before.splitlines()) - set(after.splitlines())
+        self.assertTrue(all(line.startswith(("# ", "enabled = false")) for line in changed), changed)
+        self.assertNotIn("VMs", self.build(keys)[2], "said once")
 
     def test_linux_3d_names_the_macs_driver(self):
         setup_lib.write_settings(self.ws, self.settings())
@@ -613,7 +612,7 @@ class WindowsTests(unittest.TestCase):
         _, cfg, out = self.vm("w2", "--os", "windows", "--direct3d", "d3dmetal", "--driver-iso", "none", "--no-3d-disc", "--disk-size", "80G", "--disk-bus", "virtio")
         self.assertEqual([d["id"] for d in cfg["disk"]], ["iso", "root"])
         self.assertEqual(cfg["display"]["acceleration"]["neptune"], {"enabled": False, "backend": "d3dmetal"}, "not built: the VM starts all the same")
-        self.assertIn("this VM starts without 3D. Run tools/workspace build, which then says what to change", out)
+        self.assertIn("this VM starts without 3D. Run tools/workspace build, which then turns it on", out)
         _, cfg, out = self.vm("w3", "--os", "windows", "--direct3d", "none")
         self.assertNotIn(setup_lib.TRUST_NOTE, out)
         self.assertNotIn("acceleration", cfg["display"])
@@ -723,7 +722,7 @@ class WindowsTests(unittest.TestCase):
         app.on_input_changed(SimpleNamespace(input=SimpleNamespace(id="vm-driver-iso"), value="/some.iso"))
         self.assertFalse(boxes["#no-network"].display)
 
-    def test_a_windows_7_vm_gets_what_it_needs_to_start_and_no_direct3d(self):
+    def test_a_windows_7_vm_gets_what_it_needs_to_start_and_direct3d(self):
         setup_lib.write_settings(self.ws, self.settings())
         for made in ("renderer/neptune/dxmt", "windows"):
             (self.ws / "lib" / made).mkdir(parents=True)
@@ -735,18 +734,18 @@ class WindowsTests(unittest.TestCase):
         existing = tomllib.loads((self.ws / "vms/d/vm.toml").read_text())
         _, installed, out = self.vm("i", "--os", "windows7")
         self.assertEqual((self.ws / "vms/i/disk.raw").stat().st_size, 64 << 30)
-        for cfg, ids, text in ((existing, ["drivers", "root"], printed), (installed, ["iso", "drivers", "root"], out)):
+        for cfg, ids, text in ((existing, ["drivers", "natemu3d", "root"], printed), (installed, ["iso", "drivers", "natemu3d", "root"], out)):
             self.assertEqual([d["id"] for d in cfg["disk"]], ids)
             self.assertEqual((cfg["disk"][-1]["bus"], cfg["boot"]["uefi"]["legacy_video"], cfg["machine"]["hyperv"]), ("sata", True, False))
-            self.assertEqual(cfg["display"], {"device": "virtio-gpu"})
-            self.assertNotIn("install.cmd", text)
+            self.assertEqual(cfg["display"]["acceleration"], {"neptune": {"enabled": True, "backend": "dxmt"}})
+            self.assertIn("install.cmd", text)
         self.assertNotIn("legacy_video", self.vm("w", "--os", "windows")[1]["boot"]["uefi"])
 
     def test_a_template_fills_in_the_fields_and_hides_none(self):
         setup_lib.write_settings(self.ws, self.settings())
         app, boxes, pick = self.page()
         shown = None
-        for system, filled in (("windows", ("windows", "sata", "64G", True, False, str(self.iso), "dxmt")), ("windows7", ("windows7", "sata", "64G", False, True, str(self.iso), "none")),
+        for system, filled in (("windows", ("windows", "sata", "64G", True, False, str(self.iso), "dxmt")), ("windows7", ("windows7", "sata", "64G", False, True, str(self.iso), "dxmt")),
                                ("linux", ("linux", "virtio", "20G", True, False, "", "none"))):
             pick("#vm-system", system)
             self.assertEqual(tuple(boxes["#vm-" + n].value for n in ("name", "disk-bus", "disk-size", "hyperv", "legacy-video", "driver-iso", "3d")), filled)

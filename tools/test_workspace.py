@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import importlib.util
 import io
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -295,8 +296,12 @@ class SetupLibTests(unittest.TestCase):
             cache = root / "testkit-cache"
             qemu_share = root / "qemu-share"
             qemu_share.mkdir()
-            (qemu_share / "edk2-x86_64-code.fd").write_bytes(b"qcode")
-            (qemu_share / "edk2-i386-vars.fd").write_bytes(b"qvars")
+            (qemu_share / "firmware").mkdir()
+            for name, features in (("secure", ["secure-boot"]), ("plain", [])):     # QEMU's own list, whatever its files are called
+                (qemu_share / f"{name}-code").write_bytes(b"\0" * ((4 << 20) - setup_lib.EMPTY_VARS_SIZE))
+                (qemu_share / "firmware" / f"{'50' if features else '60'}-{name}.json").write_text(json.dumps({
+                    "interface-types": ["uefi"], "targets": [{"architecture": "x86_64"}], "features": features,
+                    "mapping": {"executable": {"filename": str(qemu_share / f"{name}-code")}, "nvram-template": {"filename": str(qemu_share / "vars")}}}))
 
             # 1. Fallback to QEMU pair when nothing else exists.
             with patch.dict(os.environ, {"NATEMU_TEST_CACHE": str(cache)}), \
@@ -304,6 +309,12 @@ class SetupLibTests(unittest.TestCase):
                 found = setup_lib.find_ovmf(ws)
                 self.assertEqual(found["kind"], "pair")
                 self.assertIn("42x", found["note"])
+                self.assertEqual((found["code"].name, found["vars"]), ("plain-code", None))
+                other = root / "other"
+                staged = setup_lib.stage_ovmf(other, found, other / "vms" / "v")     # the variables file QEMU names is missing: an empty one
+                self.assertEqual(hashlib.sha256((other / "vms" / "v" / staged["vars"]).resolve().read_bytes()).hexdigest(), setup_lib.OVMF_VARS_SHA256)
+                (qemu_share / "vars").write_bytes(b"qvars")
+                self.assertEqual(setup_lib.find_ovmf(ws)["vars"].read_bytes(), b"qvars")
 
             # 2. Testkit ovmf-24mhz beats QEMU pair, and read-only 0444 copies as 0644.
             d1 = cache / "derived" / "abc"
@@ -317,17 +328,25 @@ class SetupLibTests(unittest.TestCase):
                 found = setup_lib.find_ovmf(ws)
                 self.assertEqual(found["kind"], "image")
                 self.assertEqual(found["image"], ovmf_cached.resolve())
-                staged = setup_lib.stage_ovmf(ws, found)
+                staged = setup_lib.stage_ovmf(ws, found, ws / "vms" / "v")
                 self.assertEqual(staged["image"], "../../resources/OVMF.fd")
                 self.assertEqual((res / "OVMF.fd").stat().st_mode & 0o777, 0o644)
 
             # 3. Staging resources/OVMF.fd again avoids SameFileError.
             found_ws = setup_lib.find_ovmf(ws)
             self.assertEqual(found_ws["image"], (res / "OVMF.fd").resolve())
-            staged_again = setup_lib.stage_ovmf(ws, found_ws)
+            staged_again = setup_lib.stage_ovmf(ws, found_ws, ws / "vms" / "v")
             self.assertEqual(staged_again["image"], "../../resources/OVMF.fd")
 
-            # 4. Secure Boot OVMF rejected.
+            # 4. The user's own pair goes to the VM's folder; the others' firmware stays.
+            mine = [root / "my,code.fd", root / "my vars.fd"]
+            for path in mine:
+                path.write_bytes(path.name.encode())
+            staged = setup_lib.stage_ovmf(ws, setup_lib.find_ovmf(ws, [str(p) for p in mine]), ws / "vms" / "v")
+            self.assertEqual([(ws / "vms" / "v" / staged[k]).read_bytes() for k in ("code", "vars")], [b"my,code.fd", b"my vars.fd"])
+            self.assertEqual((res / "OVMF.fd").read_bytes(), b"ovmf24")
+
+            # 5. Secure Boot OVMF rejected.
             sec = root / "edk2-x86_64-secure-code.fd"
             sec.write_bytes(b"sec")
             with self.assertRaisesRegex(setup_lib.SetupError, "Secure Boot"):

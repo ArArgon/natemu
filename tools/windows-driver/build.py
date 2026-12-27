@@ -12,8 +12,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 KIT = '10.0.26100.0'
-KERNEL_LIBS = ['bufferoverflowfastfailk', 'ntoskrnl', 'hal', 'wmilib', 'displib']
-UNPACK = {'wdk': [f'c/Include/{KIT}/{d}/' for d in ('km', 'shared', 'um')] + [f'c/Lib/{KIT}/km/x64/{n}.lib' for n in KERNEL_LIBS],
+KERNEL_LIBS = ['ntoskrnl', 'hal', 'wmilib', 'displib']
+START_LIBS = {False: 'bufferoverflowfastfailk', True: 'BufferOverflowK'}      # by windows7: the first leaves setting the stack cookie to Windows 8's loader and stops Windows 7
+UNPACK = {'wdk': [f'c/Include/{KIT}/{d}/' for d in ('km', 'shared', 'um')] + [f'c/Lib/{KIT}/km/x64/{n}.lib' for n in (*KERNEL_LIBS, *START_LIBS.values())],
           'sdk': [f'c/Include/{KIT}/{d}/' for d in ('ucrt', 'shared', 'um')]}
 # the display driver of virtio-win's disc has the same rank as ours, and Windows then takes the newer date; this is the newest one seen
 VIRTIO_WIN_DATE = datetime.date(2026, 7, 22)
@@ -42,7 +43,7 @@ def tool(formula, name):
 def unpack(pins, files, work):
     """The parts of Microsoft's packages the build reads, in work/kits."""
     kits = work / 'kits'
-    want = '\n'.join(p['sha512'] for p in pins['packages'].values())
+    want = '\n'.join([*(p['sha512'] for p in pins['packages'].values()), repr(UNPACK)])
     for key, file in files.items():
         p = pins['packages'][key]
         where = f'Download version {p["version"]} from https://www.nuget.org/packages/{p["name"]}/{p["version"]} ("Download package").'
@@ -133,23 +134,26 @@ BLOCK "VarFileInfo" {{ VALUE "Translation", 0x409, 1200 }} }}\n''')
             libs.append(d.with_suffix('.lib'))
         return libs
 
-    def kernel_driver(self, out):
-        s = self.src['viogpu-wddm']
-        names = ['common/' + n for n in ('edid.cpp', 'viogpu_idr.cpp', 'viogpu_pci.cpp', 'viogpu_pnp_fixup.cpp', 'viogpu_queue.cpp', 'baseobj.cpp', 'bitops.cpp')]
-        names += sorted(str(p.relative_to(s)) for p in (s / 'viogpu3d').glob('*.cpp'))
-        names += ['VirtIO/' + n for n in ('VirtIOPCICommon.c', 'VirtIOPCILegacy.c', 'VirtIOPCIModern.c', 'VirtIORing-Packed.c', 'VirtIORing.c')]
-        traces = self.tmp / 'traces'                 # what Microsoft's trace tool would write; the driver logs without it
+    def kernel_driver(self, out, windows7=False):
+        s = self.src['windows7' if windows7 else 'viogpu-wddm']
+        top = 'viogpu/' if windows7 else ''
+        names = [f'{top}common/{n}.cpp' for n in ('edid', 'viogpu_idr', 'viogpu_pci', 'viogpu_pnp_fixup', 'viogpu_queue', 'baseobj', 'bitops') if not (windows7 and n == 'viogpu_pnp_fixup')]
+        names += sorted(str(p.relative_to(s)) for p in (s / top / 'viogpu3d').glob('*.cpp'))
+        names += [f'VirtIO/{n}.c' for n in ('VirtIOPCICommon', 'VirtIOPCILegacy', 'VirtIOPCIModern', 'VirtIORing-Packed', 'VirtIORing') if not (windows7 and n == 'VirtIOPCILegacy')]
+        name = 'kernel7' if windows7 else 'kernel'
+        traces = self.tmp / f'{name}-traces'         # what Microsoft's trace tool would write; the driver logs without it
         traces.mkdir()
         for n in names: (traces / f'{Path(n).stem}.tmh').touch()
-        flags = ['/nologo', '-kernel', '/GS-', '/Gy', '/O2', '/W0', '-Zc:wchar_t-', '-Wno-error=incompatible-function-pointer-types', *WINDOWS_10, '-DNTDDI_VERSION=0x0A000008',
+        target = ['-DWINVER=0x0601', '-D_WIN32_WINNT=0x0601', '-DNTDDI_VERSION=0x06010000', '-DDXGKDDI_INTERFACE_VERSION=0x2005', '-DVIOGPU_WDDM2=0', '-DDBG=1'] if windows7 else [*WINDOWS_10, '-DNTDDI_VERSION=0x0A000008']
+        flags = ['/nologo', '-kernel', '/GS-', '/Gy', '/O2', '/W0', '-Zc:wchar_t-', '-Wno-error=incompatible-function-pointer-types', *target,
                  '-D_WIN64', '-D_AMD64_', '-DAMD64', '-D_KERNEL_MODE', '-DWINNT=1', '-DDEPRECATE_DDK_FUNCTIONS=1', '-DVIOGPU_3D=1',
-                 '-DWPP_INIT_TRACING(a,b)=((void)(a),(void)(b))', '-DWPP_CLEANUP(a)=((void)(a))', f'-I{traces}', '-Icommon', '-Ishared', '-IVirtIO', '-Iviogpu3d',
+                 '-DWPP_INIT_TRACING(a,b)=((void)(a),(void)(b))', '-DWPP_CLEANUP(a)=((void)(a))', f'-I{traces}', f'-I{top}common', f'-I{top}shared', '-IVirtIO', f'-I{top}viogpu3d',
                  *self.sys_include('wdk', 'km/crt', 'km', 'shared'), *self.sys_include('sdk', 'shared', 'um')]
-        objects = self.compile('kernel', 'x86_64', [*names, HERE / 'portio.c'], flags, s)
-        run(self.link, *self.link_flags, '/driver', '/subsystem:native,10.0', '/entry:GsDriverEntry', '/nodefaultlib', '/merge:_TEXT=.text', '/merge:_PAGE=PAGE', '/tsaware:no',
+        objects = self.compile(name, 'x86_64', [*names, HERE / 'portio.c'], flags, s)
+        run(self.link, *self.link_flags, '/driver', f'/subsystem:native,{"6.01" if windows7 else "10.0"}', '/entry:GsDriverEntry', '/nodefaultlib', '/merge:_TEXT=.text', '/merge:_PAGE=PAGE', '/tsaware:no',
             '/section:INIT,erd', '/section:.text,erp', '/section:.rdata,rp', '/section:.data,rwp', '/section:.pdata,rp', f'/out:{out}',
-            self.resource('viogpu3d', 'viogpu3d.sys', 'VirtIO GPU 3D kernel driver, changed for natemu', 4), *objects,
-            *(self.kits / 'wdk/c/Lib' / KIT / 'km/x64' / f'{n}.lib' for n in KERNEL_LIBS))
+            self.resource(name, 'viogpu3d.sys', 'VirtIO GPU 3D kernel driver, changed for natemu', 4), *objects,
+            *(self.kits / 'wdk/c/Lib' / KIT / 'km/x64' / f'{n}.lib' for n in (START_LIBS[windows7], *KERNEL_LIBS)))
 
     def direct3d_driver(self, arch, out):
         s, n = self.src['mesa'], self.src['mesa'] / 'src/virtio/neptune'
@@ -171,19 +175,34 @@ BLOCK "VarFileInfo" {{ VALUE "Translation", 0x409, 1200 }} }}\n''')
         run(self.link, *self.link_flags, '/dll', '/nodefaultlib', '/force:multiple', '/entry:start', f'/def:{n / "triton/neptune_umd.def"}', '/noimplib', f'/out:{out}',
             self.resource(name, 'neptune_umd.dll', 'Neptune Direct3D user-mode driver, changed for natemu', 4), *objects, *self.import_libs(name, arch, objects))
 
-    def helper(self, folder, out):
-        s = self.src['viogpu-wddm']
-        sources = sorted(str(p.relative_to(s)) for p in (s / folder).glob('*.cpp') if p.name != 'pch.cpp') + ['shared/log.cpp', 'shared/pipe.cpp']
-        flags = [*self.user, '/GR-', '-DINITGUID', '-DUNICODE', '-D_UNICODE', '-DNTDDI_VERSION=0x0A000008', '-D__FUNCTIONW__=L__FUNCTION__', '-DPROGRAM', f'-I{folder}', '-Ishared', '-Icommon']
-        objects = self.compile(folder, 'x86_64', [*sources, HERE / 'runtime.cpp'], flags, s)
+    def windows7_direct3d(self, arch, umd, out, stand_in):
+        """Windows 7's pair: the Direct3D driver as built, with the two DLL names it asks for calls that Windows 7 lacks changed to npt7.dll, and that stand-in."""
+        d = umd.read_bytes()
+        for old in (b'api-ms-win-core-synch-l1-2-0.dll\0', b'GDI32.dll\0'):
+            if d.count(old) != 1: stop(f'{umd.name} names {old[:-1].decode()} {d.count(old)} times: change windows7_direct3d() in {Path(__file__).name} with it')
+            d = d.replace(old, b'npt7.dll'.ljust(len(old), b'\0'))
+        out.write_bytes(d)
+        s, name = self.src['windows7'], 'npt7-' + arch
+        objects = self.compile(name, arch, ['npt7/npt7.c'], self.user, s)
+        run(self.link, *self.link_flags, '/dll', '/nodefaultlib', '/entry:DllMain', f'/def:{s / "npt7/npt7.def"}', '/noimplib', f'/out:{stand_in}',
+            self.resource(name, 'npt7.dll', 'Neptune on Windows 7, for natemu', 4), *objects, *self.import_libs(name, arch, objects))
+
+    def helper(self, folder, out, source='viogpu-wddm', top=''):
+        s = self.src[source]
+        sources = sorted(str(p.relative_to(s)) for p in (s / top / folder).glob('*.cpp') if p.name != 'pch.cpp') + [f'{top}shared/log.cpp', f'{top}shared/pipe.cpp']
+        flags = [*self.user, '/GR-', '-DINITGUID', '-DUNICODE', '-D_UNICODE', '-DNTDDI_VERSION=0x0A000008', '-D__FUNCTIONW__=L__FUNCTION__', '-DPROGRAM', f'-I{top}{folder}', f'-I{top}shared', f'-I{top}common']
+        name = f'{folder}-{source}'
+        objects = self.compile(name, 'x86_64', [*sources, HERE / 'runtime.cpp'], flags, s)
         run(self.link, *self.link_flags, '/nodefaultlib', '/subsystem:console', '/entry:start', f'/out:{out}',
-            self.resource(folder, out.name, 'VirtIO GPU window size helper, built for natemu', 0), *objects, *self.import_libs(folder, 'x86_64', objects))
+            self.resource(name, out.name, 'VirtIO GPU window size helper, built for natemu', 0), *objects, *self.import_libs(name, 'x86_64', objects))
 
     def licenses(self, out):
         """The terms of what is on the disc: the licence texts, and the copyright notices of the Mesa files that were compiled."""
         out.mkdir()
         w, m = self.src['viogpu-wddm'], self.src['mesa']
         for d in ('.', 'VirtIO', 'viogpusc', 'viogpuap'): shutil.copyfile(w / d / 'LICENSE', out / ('viogpu-wddm' + f'-{d}' * (d != '.') + '.txt'))
+        for f, to in {'LICENSE.venera': 'venera', 'LICENSE': 'viogpu', 'VirtIO/LICENSE': 'VirtIO', 'viogpu/viogpusc/LICENSE': 'viogpusc', 'viogpu/viogpuap/LICENSE': 'viogpuap'}.items():
+            shutil.copyfile(self.src['windows7'] / f, out / f'windows7-{to}.txt')
         for n in ('MIT', 'Apache-2.0', 'BSL-1.0'): shutil.copyfile(m / 'licenses' / n, out / f'mesa-{n}.txt')
         heads = (re.search(r'/\*.*?\*/', (m / s).read_text(errors='replace'), re.S) for s in self.mesa_sources)
         notices = sorted({re.sub(r' \*\n \* Generated by.*', ' */', h[0], flags=re.S) for h in heads if h and re.search('copyright', h[0], re.I)})     # one for all generated files
@@ -206,6 +225,17 @@ BLOCK "VarFileInfo" {{ VALUE "Translation", 0x409, 1200 }} }}\n''')
             t = t.replace(old, new)
         t = ''.join(l for l in t.splitlines(True) if not re.search(r'INX_|vulkan_virtio|virtio_icd|VulkanDriverName|TdrDebugMode|EnablePreemption', l))
         out.write_bytes(t.replace('\n', '\r\n').encode('ascii'))
+
+
+    def windows7(self, out, driver, date):
+        out.mkdir(parents=True)
+        self.kernel_driver(out / 'viogpu3d.sys', windows7=True)
+        for arch, x in ('x86_64', ''), ('i686', '_x86'): self.windows7_direct3d(arch, driver / f'neptune_umd{x}.dll', out / f'npt7umd{x}.dll', out / f'npt7{x}.dll')
+        self.helper('viogpusc', out / 'vgpusrv.exe', 'windows7', 'viogpu/')
+        self.helper('viogpuap', out / 'viogpuap.exe', 'windows7', 'viogpu/')
+        t = (HERE / 'windows7/viogpu3d.inf').read_text().replace('INX_VERSION', f'{date:%m/%d/%Y},{self.version}')
+        t = t.replace('INX_REVISION_KMD', self.commits['windows7']).replace('INX_REVISION_UMD', self.commits['mesa'])
+        (out / 'viogpu3d.inf').write_bytes(t.replace('\n', '\r\n').encode('ascii'))
 
 
 def check(folder, version, private):
@@ -249,8 +279,10 @@ def main():
         b.helper('viogpuap', driver / 'viogpuap.exe')
         b.inf(driver / 'viogpu3d.inf', date)
         b.licenses(tmp / 'disc/licenses')
-        check(driver, b.version, {str(tmp), str(work), str(HERE), str(Path.home())})
-        for f in ('install.cmd', 'install.ps1'): (tmp / 'disc' / f).write_bytes((HERE / f).read_bytes().replace(b'\n', b'\r\n'))
+        seven = tmp / 'disc/windows7/driver'
+        b.windows7(seven, driver, date)
+        for d in (driver, seven): check(d, b.version, {str(tmp), str(work), str(HERE), str(Path.home())})
+        for f in ('install.cmd', 'install.ps1', 'windows7/install.ps1'): (tmp / 'disc' / f).write_bytes((HERE / f).read_bytes().replace(b'\n', b'\r\n'))
         run('hdiutil', 'makehybrid', '-quiet', '-iso', '-joliet', '-default-volume-name', 'NATEMU3D', '-o', tmp / 'disc.iso', tmp / 'disc')
         a.out.parent.mkdir(parents=True, exist_ok=True)
         new = a.out.with_name(a.out.name + '.new')

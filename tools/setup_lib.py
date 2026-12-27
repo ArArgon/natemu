@@ -17,7 +17,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 try:
     import boot_files
@@ -1154,7 +1154,7 @@ def build_parts(repo: Path, workspace: Path, chk: check_setup.CheckResult) -> Op
 def build_renderer(repo: Path, workspace: Path) -> None:
     """The 3D renderer (`display.acceleration`), built by the test framework's recipe and copied to lib/renderer, which natemu-run passes on."""
     driver = "KosmicKrisp" if _renderer_kind() == "renderer" else "MoltenVK"
-    print(f"==> Building the 3D part with {driver} for macOS {check_setup.macos_version()} (several minutes, nearly silent)", flush=True)
+    print(f"==> Building the 3D part with {driver} for macOS {check_setup.macos_version()} (what changed in it; KosmicKrisp alone takes several minutes, nearly silent)", flush=True)
     made = _framework(repo, "build", _renderer_kind())
     if made is None:
         raise SetupError("the reason is above")
@@ -1226,18 +1226,21 @@ ROUTE_WAITS = "enabled = false     # not built yet"
 
 
 def _tell_windows_vms(workspace: Path, disc_before: str) -> None:
-    """After a build: which VMs wait for a part that is there now, and with a new driver, whose revision is not `disc_before`, which need it installed."""
+    """After a build: turns on, in the VMs that were made before it, the lines windows_parts wrote for a part that is there now, and nothing else in
+    those files; and with a new driver, whose revision is not `disc_before`, says which VMs need it installed."""
     lib = workspace / "lib"
     disc = _disc_revision(workspace)
     have, without, waiting = [], [], []
     for file in sorted((workspace / "vms").glob("*/vm.toml")):
-        text = file.read_text(encoding="utf-8", errors="replace")
+        text = file.read_text(encoding="utf-8", errors="surrogateescape")
         has_disc = re.search(r"^[ \t]*path\b.*natemu-neptune\.iso", text, re.M)
         disc_waits = not has_disc and DISC_WAITS in text and f"\n# {DRIVER_DISC[2]}" in text
         route = re.search(rf'^{ROUTE_WAITS}.*\nbackend = "(dxmt|d3dmetal)"', text, re.M)
         if (disc_waits or route) and (disc or not disc_waits) and (not route or (lib / PARTS[route[1]].path).is_dir()):
-            waiting.append(f"  {file}: " + ", and ".join([*(["take the # off the five lines of the disk natemu3d"] if disc_waits else []),
-                                                          *(["set enabled = true under [display.acceleration.neptune]"] if route else [])]))
+            ready = text.replace("\n".join([DISC_WAITS, *(f"# {line}" for line in DRIVER_DISC)]), "\n".join(DRIVER_DISC))
+            ready = re.sub(rf"^{ROUTE_WAITS}.*$", "enabled = true", ready, flags=re.M)
+            file.write_text(ready, encoding="utf-8", errors="surrogateescape")
+            waiting.append(file.parent.name)
         elif has_disc:
             have.append(file.parent.name)
         elif not disc_waits and re.search(r"^[ \t]*\[display\.acceleration\.neptune\][^\[]*^[ \t]*enabled\s*=\s*true", text, re.M):
@@ -1252,8 +1255,8 @@ def _tell_windows_vms(workspace: Path, disc_before: str) -> None:
             print("\n".join([f"The 3D driver for Windows {what}. These VMs draw Direct3D through natemu, but do not have its disc:", *without,
                              "Add these lines to each file:", *(f"  {line}" for line in DRIVER_DISC), f"Then start the VM and {install}{again}."]))
     if waiting:
-        print("\n".join(["3D for Windows is ready, and these VMs were made before it was. Change these files:", *waiting,
-                         f"Then start the VM. If the driver is not in its Windows yet, copy the VM's disk first and {install}."]))
+        print(f"3D for Windows is ready and now turned on in the VMs that waited for it: {', '.join(waiting)}\n"
+              f"It works from a VM's next start. If the driver is not in its Windows yet, copy the VM's disk first and {install}.")
 
 
 def update_and_reexec(
@@ -1313,47 +1316,73 @@ def _testkit_cache_root() -> Path:
 
 
 def _qemu_share_dirs() -> List[Path]:
-    dirs: List[Path] = []
-    brew = shutil.which("brew")
-    if brew:
-        r = subprocess.run([brew, "--prefix", "qemu"], capture_output=True, text=True)
-        if r.returncode == 0 and r.stdout.strip():
-            dirs.append(Path(r.stdout.strip()) / "share" / "qemu")
-    dirs.extend([
-        Path("/opt/homebrew/share/qemu"),
-        Path("/usr/local/share/qemu"),
-    ])
-    return dirs
+    """The data folders of the QEMU this Mac has, which QEMU itself tells; its usual places are tried when it is not on PATH."""
+    qemu = shutil.which("qemu-system-x86_64") or next((p for p in ("/opt/homebrew/bin/qemu-system-x86_64", "/usr/local/bin/qemu-system-x86_64", "/opt/local/bin/qemu-system-x86_64") if os.access(p, os.X_OK)), None)
+    if not qemu:
+        return []
+    try:
+        told = subprocess.run([qemu, "-L", "help"], capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return [Path(line.strip()) for line in told.stdout.splitlines() if line.startswith("/")]
 
 
-def find_ovmf(workspace: Path, explicit: Optional[str] = None) -> Dict[str, Any]:
-    """Locate OVMF firmware as either a single image or a (code, vars) pair."""
+OVMF_VARS_SHA256 = "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e"
+EMPTY_VARS_SIZE = 0x84000
+QEMU_CODE, QEMU_VARS = "edk2-x86_64-code.fd", "edk2-i386-vars.fd"     # the names in a workspace's resources/
+
+
+def empty_variables() -> bytes:
+    """The variables file of a 4 MiB OVMF with no variable set, byte for byte edk2's OVMF_VARS.fd and QEMU's edk2-i386-vars.fd:
+    a firmware volume's header, an empty variable store, and the header of the area that makes writes safe."""
+    out = bytearray(b"\xff" * EMPTY_VARS_SIZE)
+    out[:0x64] = bytes(16) + bytes.fromhex(
+        "8d2bf1ff96768b4ca9852747075b4f50" "0040080000000000" "5f465648" "fffe0400" "4800afb800000002" "8400000000100000" "0000000000000000"
+        "782cf3aa7b949a43a1802e144ec37792" "b8ff0300" "5afe0000" "00000000")
+    out[0x41000:0x41020] = bytes.fromhex("2b29589e687c7d49a0ce6500fd9f1b95" "2caf2c64" "feffffff" "e00f000000000000")
+    if hashlib.sha256(out).hexdigest() != OVMF_VARS_SHA256:
+        raise SetupError("the empty UEFI variables file came out wrong; this is a defect in tools/setup_lib.py")
+    return bytes(out)
+
+
+def _firmware_file(text: str, what: str) -> Path:
+    path = Path(user_file("", text)).resolve()
+    if not path.is_file():
+        raise SetupError(f"{what} not found: {path}")
+    if "secure-code" in path.name:
+        raise SetupError(f"Secure Boot OVMF is not supported by natemu: {path}")
+    return path
+
+
+def _qemu_firmware(share: Path) -> Iterator[Tuple[Path, Path]]:
+    """The (code, variables) files that the installed QEMU itself names for a PC's UEFI without Secure Boot. A file it names may be missing."""
+    for description in sorted((share / "firmware").glob("*.json")):
+        try:
+            told = json.loads(description.read_text(encoding="utf-8"))
+            if ("uefi" in told["interface-types"] and any(t["architecture"] == "x86_64" for t in told["targets"])
+                    and not {"secure-boot", "requires-smm"} & set(told["features"])):
+                files = told["mapping"]
+                yield Path(files["executable"]["filename"]), Path(files["nvram-template"]["filename"])
+        except (OSError, ValueError, KeyError, TypeError):     # another kind of firmware, or not one we can read
+            continue
+
+
+def find_ovmf(workspace: Path, explicit: Union[str, Sequence[str], None] = None) -> Dict[str, Any]:
+    """The UEFI firmware: `explicit` (a file, "CODE,VARS" or [CODE, VARS]), or what the workspace or this Mac has. An image, or a (code, vars) pair."""
     if explicit:
-        parts = [p.strip() for p in explicit.split(",")]
+        parts = [explicit] if isinstance(explicit, str) and Path(explicit).expanduser().is_file() else explicit.split(",") if isinstance(explicit, str) else list(explicit)
         if len(parts) == 1:
-            img = Path(parts[0]).expanduser().resolve()
-            if not img.is_file():
-                raise SetupError(f"UEFI firmware image not found: {img}")
-            if "secure-code" in img.name:
-                raise SetupError(f"Secure Boot OVMF is not supported by natemu: {img}")
-            return {"kind": "image", "image": img, "note": None}
-        if len(parts) == 2:
-            code = Path(parts[0]).expanduser().resolve()
-            vars_f = Path(parts[1]).expanduser().resolve()
-            for label, p in (("code", code), ("vars", vars_f)):
-                if not p.is_file():
-                    raise SetupError(f"UEFI {label} file not found: {p}")
-            if "secure-code" in code.name:
-                raise SetupError(f"Secure Boot OVMF is not supported by natemu: {code}")
-            return {"kind": "pair", "code": code, "vars": vars_f, "note": None}
-        raise SetupError(f"invalid --uefi value {explicit!r}: pass FILE or CODE,VARS")
+            return {"kind": "image", "image": _firmware_file(parts[0], "UEFI firmware file"), "note": None, "given": True}
+        if len(parts) == 2 and all(part.strip() for part in parts):
+            return {"kind": "pair", "code": _firmware_file(parts[0], "UEFI code file"), "vars": _firmware_file(parts[1], "UEFI variables file"), "note": None, "given": True}
+        raise SetupError(f"invalid UEFI firmware {explicit!r}: give FILE or CODE,VARS")
 
     ws_ovmf = workspace / "resources" / "OVMF.fd"
     if ws_ovmf.is_file():
         return {"kind": "image", "image": ws_ovmf.resolve(), "note": None}
 
-    ws_code = workspace / "resources" / "edk2-x86_64-code.fd"
-    ws_vars = workspace / "resources" / "edk2-i386-vars.fd"
+    ws_code = workspace / "resources" / QEMU_CODE
+    ws_vars = workspace / "resources" / QEMU_VARS
     if ws_code.is_file() and ws_vars.is_file():
         return {
             "kind": "pair",
@@ -1380,18 +1409,17 @@ def find_ovmf(workspace: Path, explicit: Optional[str] = None) -> Dict[str, Any]
             return {"kind": "image", "image": candidates[0][1].resolve(), "note": None}
 
     for share in _qemu_share_dirs():
-        code = share / "edk2-x86_64-code.fd"
-        vars_f = share / "edk2-i386-vars.fd"
-        if code.is_file() and vars_f.is_file():
-            return {
-                "kind": "pair",
-                "code": code.resolve(),
-                "vars": vars_f.resolve(),
-                "note": "Using Homebrew QEMU's OVMF (1 GHz timer): press Enter at menus instead of waiting (~42x slower timers).",
-            }
+        for code, vars_f in _qemu_firmware(share):
+            if code.is_file() and (vars_f.is_file() or code.stat().st_size + EMPTY_VARS_SIZE == 4 << 20):
+                return {
+                    "kind": "pair",
+                    "code": code.resolve(),
+                    "vars": vars_f.resolve() if vars_f.is_file() else None,     # None: stage_ovmf writes an empty one
+                    "note": "Using QEMU's OVMF (1 GHz timer): press Enter at menus instead of waiting (~42x slower timers).",
+                }
 
     raise SetupError(
-        "No OVMF UEFI firmware found.\n"
+        f"No OVMF UEFI firmware found. Looked in: {', '.join(str(p) for p in [workspace / 'resources', *_qemu_share_dirs()])}\n"
         "Options:\n"
         "  1. Pass --uefi PATH (OVMF.fd or CODE,VARS), or copy OVMF.fd into resources/OVMF.fd\n"
         "  2. Install QEMU for its OVMF files: brew install qemu\n"
@@ -1399,23 +1427,26 @@ def find_ovmf(workspace: Path, explicit: Optional[str] = None) -> Dict[str, Any]
     )
 
 
-def stage_ovmf(workspace: Path, ovmf: Dict[str, Any]) -> Dict[str, Any]:
-    """Copy auto-detected OVMF files into <workspace>/resources/ so vm.toml stays self-contained."""
-    res_dir = workspace / "resources"
-    res_dir.mkdir(parents=True, exist_ok=True)
+def stage_ovmf(workspace: Path, ovmf: Dict[str, Any], vm_dir: Path) -> Dict[str, Any]:
+    """Copy the firmware into the workspace, as paths from the VM's folder. What was found goes to resources/, which VMs share; what the user gave
+    for this VM goes into its own folder, so that it does not replace the others' firmware."""
+    folder, prefix = (vm_dir, "") if ovmf.get("given") else (workspace / "resources", "../../resources/")
+    folder.mkdir(parents=True, exist_ok=True)
 
-    def copy_into_resources(src: Path) -> str:
-        dst = res_dir / src.name
-        if not (dst.exists() and dst.resolve() == src.resolve()):
+    def copy_in(src: Optional[Path], name: str) -> str:
+        dst = folder / name
+        if src is None:
+            dst.write_bytes(empty_variables())
+        elif not (dst.exists() and dst.resolve() == src.resolve()):
             _atomic_copy(src, dst, 0o644)
-        return f"../../resources/{dst.name}"
+        return prefix + dst.name
 
     if ovmf["kind"] == "image":
-        return {"kind": "image", "image": copy_into_resources(ovmf["image"]), "note": ovmf.get("note")}
+        return {"kind": "image", "image": copy_in(ovmf["image"], "OVMF.fd"), "note": ovmf.get("note")}
     return {
         "kind": "pair",
-        "code": copy_into_resources(ovmf["code"]),
-        "vars": copy_into_resources(ovmf["vars"]),
+        "code": copy_in(ovmf["code"], "OVMF_CODE.fd" if ovmf.get("given") else QEMU_CODE),
+        "vars": copy_in(ovmf["vars"], "OVMF_VARS.fd" if ovmf.get("given") else QEMU_VARS),
         "note": ovmf.get("note"),
     }
 
@@ -1511,7 +1542,7 @@ class WindowsParts(NamedTuple):
 
 def windows_parts(workspace: Path, *, route: Optional[str], display_dev: str, driver_disc: Optional[bool], virtio_iso: bool) -> WindowsParts:
     """`route`: a Direct3D route, "none", or None for the first one the settings have. `driver_disc`: None for a VM that has a route. A part that
-    is not built yet is written so that the VM starts without it; the build that makes it says what to change (_tell_windows_vms)."""
+    is not built yet is written so that the VM starts without it; the build that makes it turns it on (_tell_windows_vms)."""
     routes = direct3d_routes(read_settings(workspace))
     if route not in (None, NO_ROUTE):
         check_three_d(True, display_dev)
@@ -1520,7 +1551,7 @@ def windows_parts(workspace: Path, *, route: Optional[str], display_dev: str, dr
     there = (workspace / "lib" / PARTS["driver"].path).is_file()
     wanted = [*routes, *([route] if route != NO_ROUTE and route not in routes else [])] or ["dxmt"]
     choose = "" if wanted == routes else f"{command(REPO, workspace, 'config graphics.windows=' + ','.join(wanted))}\nand "
-    build_first = f"{choose}{command(REPO, workspace, 'build')}, which then says what to change in this VM's vm.toml."
+    build_first = f"{choose}{command(REPO, workspace, 'build')}, which then turns it on in this VM."
     acceleration, discs, notes, steps = [], [], [], []
     if virtio_iso:
         steps.append("  Run virtio-win-guest-tools.exe on the virtio-win disc. It brings the drivers for the network and the pointer.")
@@ -1540,8 +1571,9 @@ def windows_parts(workspace: Path, *, route: Optional[str], display_dev: str, dr
         if not there:
             notes.append(f"The disc with natemu's 3D driver for Windows is not built yet. Run {build_first}")
         elif route != NO_ROUTE:
-            steps.append("  For 3D, copy the VM's disk first, then run install.cmd on the disc NATEMU3D. It asks, turns on test-signing\n"
-                         "  mode, which lowers the security of this Windows, and restarts Windows twice.")
+            steps.append("  For 3D, copy the VM's disk first, then run install.cmd on the disc NATEMU3D: of the two files that the\n"
+                         "  Explorer calls install, the one of type Windows Command Script. It asks, turns on test-signing mode, which lowers\n"
+                         "  the security of this Windows, and restarts Windows twice.")
         else:
             notes.append("This VM has the disc with the 3D driver, but no Direct3D, so installing that driver brings it nothing.")
     return WindowsParts(acceleration, discs, [*notes, *(["In Windows, once it is installed:", *steps] if steps else [])])
@@ -1777,7 +1809,7 @@ def _write_uefi_vm(
     if iso is not None:
         lines.extend([
             "",
-            "# Remove this ISO block once installation finishes so the VM boots from the target disk.",
+            "# The installer's disc. Once the system is installed, remove this block: the VM does not start when the ISO file is gone, and some systems start the installer again.",
             "[[disk]]",
             'id = "iso"',
             f"path = {json.dumps(str(iso))}",
@@ -1828,7 +1860,7 @@ class Preset(NamedTuple):
 
 
 PRESETS = {"linux": Preset(), "windows": Preset("64G", "sata", virtio_disc=True, direct3d=True),
-           "windows7": Preset("64G", "sata", hyperv=False, legacy_video=True, virtio_disc=True)}
+           "windows7": Preset("64G", "sata", hyperv=False, legacy_video=True, virtio_disc=True, direct3d=True)}
 
 
 SYSTEMS = tuple(PRESETS)
@@ -1892,7 +1924,7 @@ def create_iso_vm(
     iso_media: str = "cdrom",
     driver_iso: Optional[str] = None,
     snapshot: bool = False,
-    uefi: Optional[str] = None,
+    uefi: Union[str, Sequence[str], None] = None,
     display: Any = "virtio-gpu",
     three_d: Any = False,
     tablet: Optional[bool] = None,
@@ -1940,7 +1972,7 @@ def create_iso_vm(
     if use_control:
         validate_control_socket_path(vm_dir)
 
-    ovmf = stage_ovmf(workspace, find_ovmf(workspace, uefi))
+    ovmf = stage_ovmf(workspace, find_ovmf(workspace, uefi), vm_dir)
     if fmt == "qcow2":
         root_name = "disk.qcow2"
         create_qcow2_image(vm_dir / root_name, target_bytes)
@@ -1985,6 +2017,14 @@ def create_iso_vm(
         print("  (add --no-viewer to run without opening natemu-viewer)")
     extra_hint = ' (and id = "drivers")' if drv is not None else ""
     if filled.virtio_disc:
+        print('Press a key when the screen says "Press any key to boot from CD or DVD": that is about 2 seconds after the start, for 3 seconds.\n'
+              'If it says "Start PXE" instead, press Ctrl-A, then x in the terminal and start the VM again.')
+    if system == "windows":
+        if net:
+            print('Windows asks for a network before it has the driver for one: choose "I don\'t have internet", then "Continue with limited setup".')
+        print("Windows then starts from its disk, also with the ISO still attached. Before you move or delete the ISO file, remove the\n"
+              '[[disk]] id = "iso" block from vm.toml: without the file the VM does not start.')
+    elif filled.virtio_disc:
         print('Once Windows is installed, remove the [[disk]] id = "iso" block from vm.toml' + (', and id = "drivers" after its drivers are in.' if drv else "."))
     else:
         print(
@@ -2008,7 +2048,7 @@ def create_disk_vm(
     compress: str = "none",
     driver_iso: Optional[str] = None,
     snapshot: bool = False,
-    uefi: Optional[str] = None,
+    uefi: Union[str, Sequence[str], None] = None,
     display: Any = "virtio-gpu",
     three_d: Any = False,
     tablet: Optional[bool] = None,
@@ -2054,7 +2094,7 @@ def create_disk_vm(
     if use_control:
         validate_control_socket_path(vm_dir)
 
-    ovmf = stage_ovmf(workspace, find_ovmf(workspace, uefi))
+    ovmf = stage_ovmf(workspace, find_ovmf(workspace, uefi), vm_dir)
     root_backing: Optional[str] = None
     if mode == "use":
         root_ref = str(src_disk)

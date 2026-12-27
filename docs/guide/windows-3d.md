@@ -1,12 +1,13 @@
-# 3D graphics in Windows 10
+# 3D graphics in Windows 10 and Windows 7
 
-Programs in a Windows 10 guest that use Direct3D can draw on the Mac's GPU. It is experimental: small test programs, one benchmark (Heaven) and
+Programs in a Windows 10 or 64-bit Windows 7 guest that use Direct3D can draw on the Mac's GPU. It is experimental: small test programs, one benchmark (Heaven) and
 Microsoft Edge were tried, no games. It needs macOS 26 or later. `tools/workspace` builds what runs on the Mac and a disc with a driver for Windows; you run the disc's installer
 in Windows once.
 
 Before you start:
 
 - It is for 64-bit Windows 10, version 1709 or newer. It was tried on Windows 10 LTSC (build 19044) only.
+  Or for 64-bit Windows 7 with Service Pack 1, for Direct3D 10 and 11 with `dxmt`: [what is different there](#windows-7).
 - **It lowers the security of that Windows.** Microsoft has not signed the driver, so Windows must be put into its test-signing mode, in
   which it loads drivers that Microsoft has not signed. "Test Mode" then stands in the corner of the desktop.
 - **It also puts your Mac at risk from that Windows. Use it only with a Windows and programs you trust.** The program on the Mac that draws for
@@ -88,13 +89,25 @@ the size of the viewer's window.
 run `install` again. It names the new version and asks; Windows restarts once. Close the programs first because some can crash while the driver
 is replaced, just before the restart.
 
+## Windows 7
+
+The same disc and the same steps serve 64-bit Windows 7 with Service Pack 1. In `vm.toml` it also needs the settings on
+[the page about Windows guests](uefi-and-installers.md#windows-7), and `backend = "dxmt"`; `d3dmetal` was not tried.
+
+- If the installer says that Microsoft's update KB2999226 is missing, install that update first, then run the installer again.
+- For the see-through windows of Aero, right-click the desktop, choose "Personalize" and then the theme "Windows 7".
+- **Other programs can see your Direct3D windows.** Any program that runs in the same Windows session can read, and change, the picture of a window drawn
+  with Direct3D.
+- Programs that use Direct3D 9 get no help from the Mac's GPU. Full screen was not tried.
+- To remove the driver, go back to the copy of the VM's disk. The commands at the end of this page are for Windows 10.
+
 ## If it does not work
 
 - What the installer did is in `C:\Program Files\natemu-3d\install.log`.
 - "Secure Boot is on": turn it off in the firmware's settings and run the installer again.
 - The Device Manager shows an error at the display adapter: run `tools/workspace build` and then the installer again. If that does not help, go back to the
   copy of the disk.
-- To remove the driver and leave test-signing mode, right-click the Start button, choose "Windows PowerShell (Admin)", run these three lines, and
+- To remove the driver from Windows 10 and leave test-signing mode, right-click the Start button, choose "Windows PowerShell (Admin)", run these three lines, and
   restart Windows. They remove every version of the driver, the certificate that Windows trusts it by, and the mode:
 
   ```powershell
