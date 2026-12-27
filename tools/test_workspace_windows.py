@@ -692,12 +692,12 @@ class WindowsTests(unittest.TestCase):
         setup_lib.write_settings(self.ws, self.settings())
         app, boxes = setup_page("vm", self.ws)
         app.selected_kind = "iso"
-        boxes["#vm-system"], boxes["#vm-direct3d"] = SimpleNamespace(value="windows"), SimpleNamespace(id="vm-direct3d", value="", set_options=lambda _: None)
+        boxes["#vm-system"], boxes["#vm-3d"] = SimpleNamespace(value="windows"), SimpleNamespace(id="vm-3d", value="")
         boxes["#vm-net"], boxes["#vm-driver-iso"] = SimpleNamespace(value=True), SimpleNamespace(value="", display=None)
 
         def pick(route):
-            boxes["#vm-direct3d"].value = route
-            app.on_select_changed(SimpleNamespace(select=boxes["#vm-direct3d"], value=route))
+            boxes["#vm-3d"].value = route
+            app.on_select_changed(SimpleNamespace(select=boxes["#vm-3d"], value=route))
             return boxes["#vm-3d-disc"].display
         self.assertEqual([pick("d3dmetal"), pick("none"), pick("dxmt")], [True, False, True])
         self.assertFalse(boxes["#no-network"].display)
@@ -733,17 +733,37 @@ class WindowsTests(unittest.TestCase):
         setup_lib.write_settings(self.ws, self.settings())
         app, boxes = setup_page("vm", self.ws)
         app.selected_kind = "iso"
-        boxes["#vm-system"], boxes["#vm-direct3d"] = SimpleNamespace(id="vm-system", value="windows"), SimpleNamespace(id="vm-direct3d", value="dxmt")
+        boxes["#vm-system"], boxes["#vm-3d"] = SimpleNamespace(id="vm-system", value="windows"), SimpleNamespace(id="vm-3d", value="none")
         boxes["#vm-net"], boxes["#vm-name"] = SimpleNamespace(value=True), SimpleNamespace(value="linux")
 
         def pick(system):
             boxes["#vm-system"].value = system
             app.on_select_changed(SimpleNamespace(select=boxes["#vm-system"], value=system))
             return (boxes["#vm-name"].value, boxes["#vm-disk-bus"].value, boxes["#windows7-note"].display, boxes["#row-hyperv"].display,
-                    boxes["#row-direct3d"].display, boxes["#vm-3d-disc"].display)
-        self.assertEqual(pick("windows"), ("windows", "sata", False, True, True, True))
-        self.assertEqual(pick("windows7"), ("windows7", "sata", True, False, False, False))
-        self.assertEqual(pick("linux"), ("linux", "virtio", False, True, False, False))
+                    boxes["#vm-3d"].value, boxes["#vm-3d-disc"].display)
+        self.assertEqual(pick("windows"), ("windows", "sata", False, True, "dxmt", True))
+        self.assertEqual(pick("windows7"), ("windows7", "sata", True, False, "none", False))
+        self.assertEqual(pick("linux"), ("linux", "virtio", False, True, "none", False))
+
+    def test_the_vm_page_always_has_3d_and_says_what_is_missing(self):
+        off = {"graphics.enabled": False, "windows.enabled": False}
+        for settings, system, chosen, text in (
+                (self.settings(), "windows", "dxmt", ""), (self.settings(), "linux", "venus", ""), (off, "windows", "none", ""),
+                (self.settings(), "windows7", "dxmt", "Windows 7 gets no 3D"), (self.settings(), "linux", "dxmt", "for Windows 10 and 11"),
+                (self.settings(), "windows", "venus", "for Linux"), (off, "windows", "dxmt", "config graphics.windows=dxmt\n"),
+                (off, "linux", "venus", "config graphics.enabled=true\n")):
+            with self.subTest(system=system, chosen=chosen, text=text):
+                setup_lib.write_settings(self.ws, settings)
+                app, boxes = setup_page("vm", self.ws)
+                app.selected_kind = "iso"
+                boxes["#vm-system"], boxes["#vm-3d"] = SimpleNamespace(value=system), SimpleNamespace(id="vm-3d", value=chosen)
+                boxes["#vm-net"], boxes["#vm-display"] = SimpleNamespace(value=True), SimpleNamespace(id="vm-display", value="none")
+                app.on_select_changed(SimpleNamespace(select=boxes["#vm-3d"], value=chosen))
+                self.assertEqual(boxes["#vm-display"].value, "none" if chosen == "none" else "virtio-gpu", "3D needs this display")
+                self.assertEqual(boxes["#no-3d"].display, bool(text))
+                self.assertIn(text, app._no_3d())
+                app.on_select_changed(SimpleNamespace(select=boxes["#vm-display"], value="bochs"))
+                self.assertEqual(boxes["#vm-3d"].value, "none", "another display has no 3D")
 
     def test_linux_vms_stay_as_they_were(self):
         setup_lib.write_settings(self.ws, self.settings())

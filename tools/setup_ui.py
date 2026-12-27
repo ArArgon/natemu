@@ -62,6 +62,8 @@ DISPLAY_OPTIONS: List[Tuple[str, str]] = [
 ]
 SYSTEM_OPTIONS: List[Tuple[str, str]] = [("Linux", "linux"), ("Windows 10 or 11", "windows"), ("Windows 7, 64-bit", "windows7")]
 OFFERED = {name: route for name, route in setup_lib.ROUTES.items() if route.offered}
+VENUS = "venus"
+THREE_D_OPTIONS = [("None", setup_lib.NO_ROUTE), ("Linux: Vulkan and OpenGL (a few steps in the guest)", VENUS), *((f"Windows: {r.title}", name) for name, r in OFFERED.items())]
 FILES = {"files.virtio_iso": "virtio-win.iso", "files.microsoft_wdk": "Microsoft WDK", "files.microsoft_sdk": "Microsoft SDK",
          "files.apple_toolkit": "Game Porting Toolkit"}
 ASKED = {"files.virtio_iso": "virtio-win.iso, as downloaded", "files.microsoft_wdk": "the .nupkg file, as downloaded", "files.microsoft_sdk": "the .nupkg file, as downloaded",
@@ -412,11 +414,8 @@ class SetupApp(App):
                     yield Select(DISPLAY_OPTIONS, value="none", allow_blank=False, id="vm-display", classes="field-input")
                 with Horizontal(classes="row", id="row-3d"):
                     yield Label("3D graphics", classes="field-label")
-                    yield Checkbox("Linux guests only; needs a few steps in the guest", value=False, id="vm-3d")
-                with Horizontal(classes="row", id="row-direct3d"):
-                    yield Label("Direct3D", classes="field-label")
-                    yield Select([*((setup_lib.ROUTES[r].title, r) for r in self.vm_routes), ("None", setup_lib.NO_ROUTE)],
-                                 value=[*self.vm_routes, setup_lib.NO_ROUTE][0], allow_blank=False, id="vm-direct3d", classes="field-input")
+                    yield Select(THREE_D_OPTIONS, value=setup_lib.NO_ROUTE, allow_blank=False, id="vm-3d", classes="field-input")
+                yield Static("", id="no-3d", classes="hint", markup=False)
                 with Horizontal(classes="row", id="row-desktop-opts"):
                     yield Label("Desktop devices", classes="field-label")
                     with Vertical(classes="checks"):
@@ -459,6 +458,7 @@ class SetupApp(App):
             name.value = self._system()
         if size.value in ("20G", "64G"):
             size.value = "64G" if windows else "20G"
+        self.query_one("#vm-3d", Select).value = [*(self.vm_routes if self._system() == "windows" else []), setup_lib.NO_ROUTE][0]
         if windows:
             self.query_one("#vm-iso-media", Select).value = "cdrom"
 
@@ -535,11 +535,17 @@ class SetupApp(App):
         sid = event.select.id
         if sid == "vm-display":
             self._apply_display_defaults(str(event.value))
+            if event.value != "virtio-gpu":
+                self.query_one("#vm-3d", Select).value = setup_lib.NO_ROUTE
+            self._sync_visibility()
+        elif sid == "vm-3d":
+            if event.value != setup_lib.NO_ROUTE:       # it needs this display
+                self.query_one("#vm-display", Select).value = "virtio-gpu"
             self._sync_visibility()
         elif sid == "vm-system":
             self._apply_system()
             self._sync_visibility()
-        elif sid in ("vm-disk-format", "vm-disk-mode", "vm-compress", "vm-direct3d"):
+        elif sid in ("vm-disk-format", "vm-disk-mode", "vm-compress"):
             self._sync_visibility()
 
     def on_input_changed(self, event: Input.Changed) -> None:
@@ -577,14 +583,23 @@ class SetupApp(App):
         elif name == "vm-net":
             self._sync_visibility()
 
-    def _vm_can_have_3d(self) -> bool:
-        return not self._is_windows() and self.query_one("#vm-display", Select).value == "virtio-gpu"
+    def _three_d(self) -> str:
+        return str(self.query_one("#vm-3d", Select).value)
 
-    def _vm_can_have_direct3d(self) -> bool:
-        return self._system() == "windows" and bool(self.vm_routes) and self.query_one("#vm-display", Select).value == "virtio-gpu"
-
-    def _vm_has_direct3d(self) -> bool:
-        return self._vm_can_have_direct3d() and self.query_one("#vm-direct3d", Select).value != setup_lib.NO_ROUTE
+    def _no_3d(self) -> str:
+        """What is wrong with the 3D chosen, and what to do; empty when nothing is."""
+        chosen, system = self._three_d(), self._system()
+        if chosen == setup_lib.NO_ROUTE:
+            return ""
+        if system == "windows7":
+            return "Windows 7 gets no 3D graphics from natemu."
+        if (chosen == VENUS) == (system == "windows"):
+            return f"This one is for {'Linux' if chosen == VENUS else 'Windows 10 and 11'}."
+        if self.settings["graphics.enabled"] if chosen == VENUS else chosen in self.vm_routes:
+            return ""
+        rest = "graphics.enabled=true" if chosen == VENUS else f"graphics.windows={','.join([*self.vm_routes, chosen])}"
+        return ("This workspace is not set up for it. Leave this page (Esc) and run\n"
+                + setup_lib.command(setup_lib.REPO, self.initial_workspace, f"config {rest}") + "\nthen build and come back.")
 
     def _sync_visibility(self) -> None:
         kind = self.selected_kind
@@ -602,14 +617,15 @@ class SetupApp(App):
         self.query_one("#group-uefi").display = kind in ("iso", "disk")
         self.query_one("#row-iso").display = kind == "iso"
         self.query_one("#row-forwards").display = is_full and net_on
-        self.query_one("#row-3d").display = self._vm_can_have_3d()
-        windows, (virtio, why), disc = self._is_windows(), self._virtio_iso(), self._vm_has_direct3d()
+        no_3d = self._no_3d()
+        self.query_one("#no-3d").display = is_full and bool(no_3d)
+        self.query_one("#no-3d", Static).update(no_3d)
+        windows, (virtio, why), disc = self._is_windows(), self._virtio_iso(), self._system() == "windows" and self._three_d() in OFFERED
         windows7 = self._system() == "windows7"
         self.query_one("#row-system").display = kind in ("iso", "disk")
         self.query_one("#windows7-note").display = windows7
         self.query_one("#row-hyperv").display = is_full and not windows7
         self.query_one("#row-iso-media").display = kind == "iso" and not windows
-        self.query_one("#row-direct3d").display = self._vm_can_have_direct3d()
         self.query_one("#row-discs").display = windows and (bool(virtio) or disc)
         self.query_one("#vm-virtio").display = bool(virtio)
         self.query_one("#vm-3d-disc").display = disc
@@ -703,6 +719,8 @@ class SetupApp(App):
             use_hyperv = self.query_one("#vm-hyperv", Checkbox).value
             snapshot = self.query_one("#vm-snapshot", Checkbox).value
 
+            if why := self._no_3d():
+                raise setup_lib.SetupError(f"3D graphics: {why}")
             if use_viewer:
                 setup_lib.validate_control_socket_path(ws / "vms" / vm_payload["name"])
 
@@ -712,7 +730,7 @@ class SetupApp(App):
                 "disk_bus": disk_bus,
                 "snapshot": snapshot,
                 "display": display_dev,
-                "three_d": self._vm_can_have_3d() and self.query_one("#vm-3d", Checkbox).value,
+                "three_d": self._three_d() == VENUS,
                 "control_socket": use_viewer,
                 "tablet": use_tablet,
                 "audio": audio_dev,
@@ -761,8 +779,8 @@ class SetupApp(App):
                 "system": self._system(),
             })
             if windows:
-                has_3d = self._vm_has_direct3d()
-                vm_payload["direct3d"] = self.query_one("#vm-direct3d", Select).value if has_3d else setup_lib.NO_ROUTE
+                has_3d = self._three_d() in OFFERED
+                vm_payload["direct3d"] = self._three_d() if has_3d else setup_lib.NO_ROUTE
                 vm_payload["driver_disc"] = has_3d and self.query_one("#vm-3d-disc", Checkbox).value
 
         if kind == "iso":
