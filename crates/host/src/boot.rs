@@ -19,10 +19,10 @@ use std::fmt;
 
 pub mod acpi;
 pub mod firmware;
+pub mod legacy_video;
 pub mod multiboot;
 pub mod smbios;
 pub mod table_loader;
-pub mod windows7;
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;

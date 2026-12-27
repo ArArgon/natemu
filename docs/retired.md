@@ -179,7 +179,7 @@ One line per page, sorted within its section, so that appends from parallel task
 - `docs/restructure/ovmf-installers.md` — UEFI installer runs, QEMU comparison; user steps in guide/uefi-and-installers.md
 - `docs/restructure/ovmf-plan.md` — M3 UEFI/OVMF plan, closed December 2
 - `docs/restructure/ovmf-prototype-findings.md` — OVMF prototype stage P findings
-- `tools/boot/pam-unlock/`: a chainloader that let UefiSeven start Windows 7, put on the Windows disk by hand; `[boot.uefi] windows7` needs no change of
+- `tools/boot/pam-unlock/`: a chainloader that let UefiSeven start Windows 7, put on the Windows disk by hand; `[boot.uefi] legacy_video` needs no change of
   the disk (in commit 617dcb18). Its README has the EFI partition type wrong: it ends in 00A0C93EC93B.
 - `tools/correctness/campaign.sh` — queue runner for correctness boots, no callers
 - `tools/correctness/vm.sh` — one-boot wrapper under the shared VM lock, no callers

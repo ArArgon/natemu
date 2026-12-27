@@ -79,10 +79,10 @@ the old one (`Nvram::save`). Nothing is written while the machine runs. A guest 
 mode (`on_reset = "restart"`), after the save. Simple route chosen over emulating flash: the cost is that a killed
 natemu loses the run's changes.
 
-### Windows 7 (`[boot.uefi] windows7`)
+### The old video BIOS call (`[boot.uefi] legacy_video`)
 
 Windows 7 sets its first screen mode through the video BIOS call, interrupt 10h, which OVMF stopped providing (its VbeShim is gone).
-natemu carries an EFI program that provides it, `crates/host/src/boot/windows7.c`; `crates/host/build.rs` compiles it with Apple's clang and links it with
+natemu carries an EFI program that provides it, `crates/host/src/boot/legacy_video.c`; `crates/host/build.rs` compiles it with Apple's clang and links it with
 the Rust toolchain's `rust-lld`, so it needs nothing the README does not ask for, and the same tools give the same bytes. A rewrite after UefiSeven and
 OVMF's VbeShim, with their notices (`third_party/uefiseven/`).
 
@@ -98,9 +98,10 @@ OVMF's VbeShim, with their notices (`third_party/uefiseven/`).
   memory, which the system may reuse once it has left the firmware. A restart clears everything and the program runs again.
 - **A side effect**: the channel is a file system to the firmware, so its boot menu gets one more entry, "UEFI Non-Block Boot Device". It holds
   no bootloader, and the firmware passes over it.
-- `machine.hyperv` defaults to off with the setting: with it on and several processors, Windows 7 does not reserve page 0 and does not start.
+- The setting changes nothing else. Windows 7 also needs `machine.hyperv = false`, which `tools/workspace` writes for it: with Hyper-V on and several
+  processors it does not reserve page 0 and does not start.
 
-The cases `fw-shell-natemu-windows7*` (`tests/boot`) check all of this but Windows itself.
+The cases `fw-shell-natemu-legacy-video*` (`tests/boot`) check all of this but Windows itself.
 
 ### What boots
 
@@ -120,7 +121,8 @@ Cases are in `tests/boot/family.toml`; the long ones are in the campaign tier, n
   start the AHCI controller, mount both ATAPI CD-ROMs (`UDF` + `CDFS`), and detect the SATA hard disk in `diskpart`.
 
 - Windows 7 (64-bit, installed) starts to its desktop at 1 and 4 processors and after a restart from inside, on the tested firmware and on QEMU 11.1.2's
-  (an experiment, no test case: it needs a Windows disk). Its installer is untested.
+  (an experiment, no test case: it needs a Windows disk). Setup of the original Windows 7 SP1 disc reaches its first screen at 1 and 4 processors on
+  natemu's firmware, and stops with 0xc0000225 without the setting (an experiment too). A full installation is untested.
 
 ## Open items
 

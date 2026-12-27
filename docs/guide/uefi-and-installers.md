@@ -105,13 +105,15 @@ For a Windows disk you already have: `tools/workspace vm disk NAME --disk PATH -
 ### Windows 7
 
 64-bit Windows 7 starts from a disk it is installed on: `tools/workspace vm disk NAME --disk PATH --os windows7`, or choose Windows 7 in the
-guided `tools/workspace vm`. The disk needs no change: `windows7 = true` in the VM's `vm.toml` gives the firmware what Windows 7 expects
-([configuration](configuration.md#booting-through-uefi)). To a VM you already have, add that line under `[boot.uefi]`. If you once put UefiSeven on
+guided `tools/workspace vm`. The disk needs no change: `legacy_video = true` in the VM's `vm.toml` gives the firmware the old video BIOS call that Windows 7
+expects ([configuration](configuration.md#booting-through-uefi)). Windows 7 also needs Hyper-V off. To a VM you already have, add
+`legacy_video = true` under `[boot.uefi]` and `hyperv = false` under `[machine]`. If you once put UefiSeven on
 the disk by hand, it can stay.
 
 - There is no Direct3D on the Mac's GPU for Windows 7, and the VM has none.
 - The drivers for the network card are on `virtio-win.iso` too, in the folders called `w7`.
-- `tools/workspace vm iso NAME --iso PATH --os windows7` makes a VM to install Windows 7 from its disc. The installation is untested.
+- `tools/workspace vm iso NAME --iso PATH --os windows7` makes a VM to install Windows 7 from its disc. Setup of the original Windows 7
+  SP1 disc reaches its first screen, with 1 and 4 processors; a full installation is untested.
 - 32-bit Windows 7 does not start: it has no UEFI boot.
 
 ### 3D graphics

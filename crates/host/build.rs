@@ -1,4 +1,4 @@
-// What the crate links and embeds: libslirp, and the Windows 7 start helper.
+// What the crate links and embeds: libslirp, and the legacy video helper.
 //
 // libslirp (the user-mode network backend, virtio/slirp.rs): Homebrew's `libslirp`.
 use std::path::{Path, PathBuf};
@@ -8,18 +8,18 @@ fn has_libslirp(dir: &str) -> bool {
     !dir.is_empty() && Path::new(dir).join("libslirp.dylib").is_file()
 }
 
-/// `src/boot/windows7.c`, an EFI program for x86-64, as `OUT_DIR/windows7.efi`: compiled by Apple's clang (by its path: the
+/// `src/boot/legacy_video.c`, an EFI program for x86-64, as `OUT_DIR/legacy_video.efi`: compiled by Apple's clang (by its path: the
 /// command line tools have it, whatever is first on PATH) and linked by the linker of the Rust toolchain. The same tools
 /// give the same bytes.
-fn windows7() {
-    const SOURCE: &str = "src/boot/windows7.c";
+fn legacy_video() {
+    const SOURCE: &str = "src/boot/legacy_video.c";
     println!("cargo:rerun-if-changed={SOURCE}");
     let var = |name| PathBuf::from(std::env::var_os(name).unwrap());
     let run = |command: &mut Command| {
         let status = command.status().unwrap_or_else(|e| panic!("{:?}: {e}", command.get_program()));
         assert!(status.success(), "{command:?}: {status}");
     };
-    let (object, program) = (var("OUT_DIR").join("windows7.o"), var("OUT_DIR").join("windows7.efi"));
+    let (object, program) = (var("OUT_DIR").join("legacy_video.o"), var("OUT_DIR").join("legacy_video.efi"));
     run(Command::new("/usr/bin/clang")
         .args("--target=x86_64-unknown-windows -ffreestanding -fno-stack-protector -fshort-wchar -mno-red-zone -Os".split(' '))
         .args(["-Wall", "-Wextra", "-c", SOURCE, "-o"])
@@ -36,7 +36,7 @@ fn windows7() {
 }
 
 fn main() {
-    windows7();
+    legacy_video();
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
     let pkg = Command::new("pkg-config")
