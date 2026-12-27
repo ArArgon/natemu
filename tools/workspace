@@ -257,8 +257,8 @@ def _add_windows_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--driver-iso", help="a second CD-ROM with drivers, or none (default: for Windows virtio-win.iso from the settings, else none)")
     p.add_argument("--direct3d", choices=(*routes, setup_lib.NO_ROUTE), default=None,
                    help="for Windows: what draws Direct3D on the Mac's GPU (default: the first one the workspace has, if any)")
-    p.add_argument("--3d-disc", dest="driver_disc", action=argparse.BooleanOptionalAction, default=True,
-                   help="for Windows: attach the disc with natemu's 3D driver when the workspace has Direct3D (default: yes)")
+    p.add_argument("--3d-disc", dest="driver_disc", action=argparse.BooleanOptionalAction, default=None,
+                   help="for Windows: attach the disc with natemu's 3D driver (default: when the VM has Direct3D)")
 
 
 def build_parser() -> argparse.ArgumentParser:

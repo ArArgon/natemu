@@ -861,7 +861,8 @@ def part_is_current(repo: Path, workspace: Path, name: str) -> bool:
 def build_parts(repo: Path, workspace: Path, chk: check_setup.CheckResult) -> Optional[str]:
     """Build each chosen part that is not current. Returns which were not built and why; the old ones then stay."""
     problems: List[str] = []
-    for name in chosen_parts(read_settings(workspace)):
+    settings, disc = read_settings(workspace), _sha256(workspace / "lib" / PARTS["driver"].path)
+    for name in chosen_parts(settings):
         part, missing = PARTS[name], _missing_for(chk, name)
         path = workspace / "lib" / part.path
         if not any(i.label.startswith("python3") for i in missing) and part_is_current(repo, workspace, name):
@@ -877,6 +878,8 @@ def build_parts(repo: Path, workspace: Path, chk: check_setup.CheckResult) -> Op
             problems.append(f"{part.title}: not built: {exc}." + ("" if not path.exists() else " The one from before stays." if name == "driver" else
                                                                       " The one from before stays, but natemu may refuse it."))
             problems += [line for i in missing for line in i.lines()]
+    if direct3d_routes(settings):
+        _tell_windows_vms(workspace, disc)
     if not problems:
         return None
     return "natemu is ready, but not everything the settings ask for:\n" + "\n".join(problems) + f"\nThen run: {command(repo, workspace, 'build')}"
@@ -939,22 +942,52 @@ def build_driver_disc(repo: Path, workspace: Path) -> None:
     disc, key, settings = workspace / "lib" / PARTS["driver"].path, _part_key(repo, workspace, "driver"), read_settings(workspace)
     if key is None:
         raise SetupError("the reason is above")
-    before = _sha256(disc)
     _run_script(repo, "driver", ["python3", repo / "tools" / "windows-driver" / "build.py",
                                  settings["files.microsoft_wdk"], settings["files.microsoft_sdk"], disc])
     _write_fingerprint(disc, key)
     print(f"Ready: {disc}")
-    vms = windows_3d_vms(workspace)
-    if vms and _sha256(disc) != before:
-        what, again = ("has changed", " again") if before else ("is ready", "")
-        print(f"The 3D driver for Windows {what}, and these VMs use it: {', '.join(vms)}\n"
-              f"Start each of them and run install.cmd on the disc NATEMU3D in Windows{again}. A VM that runs now sees the new disc at its next start.")
 
 
-def windows_3d_vms(workspace: Path) -> List[str]:
-    """The VMs that have the driver's disc or draw Direct3D through natemu."""
-    uses = re.compile(r"^[^#\n]*(natemu-neptune\.iso|acceleration\.neptune)", re.M)
-    return sorted(f.parent.name for f in (workspace / "vms").glob("*/vm.toml") if uses.search(f.read_text(encoding="utf-8", errors="replace")))
+def _cdrom(name: str, path: str) -> List[str]:
+    """The lines of vm.toml for a CD-ROM."""
+    return ["[[disk]]", f'id = "{name}"', f"path = {json.dumps(path)}", 'media = "cdrom"', "readonly = true"]
+
+
+DRIVER_DISC = _cdrom("natemu3d", f"../../lib/{PARTS['driver'].path}")
+# What windows_parts writes for a part that is not built yet, and _tell_windows_vms looks for once it is.
+DISC_WAITS = "# It is not built yet. Once it is, take the # off these lines:"
+ROUTE_WAITS = "enabled = false     # not built yet"
+
+
+def _tell_windows_vms(workspace: Path, disc_before: str) -> None:
+    """After a build: which VMs wait for a part that is there now, and with a new driver, whose hash is not `disc_before`, which need it installed."""
+    lib = workspace / "lib"
+    disc = _sha256(lib / PARTS["driver"].path)
+    have, without, waiting = [], [], []
+    for file in sorted((workspace / "vms").glob("*/vm.toml")):
+        text = file.read_text(encoding="utf-8", errors="replace")
+        has_disc = re.search(r"^[ \t]*path\b.*natemu-neptune\.iso", text, re.M)
+        disc_waits = not has_disc and DISC_WAITS in text and f"\n# {DRIVER_DISC[2]}" in text
+        route = re.search(rf'^{ROUTE_WAITS}.*\nbackend = "(dxmt|d3dmetal)"', text, re.M)
+        if (disc_waits or route) and (disc or not disc_waits) and (not route or (lib / PARTS[route[1]].path).is_dir()):
+            waiting.append(f"  {file}: " + ", and ".join([*(["take the # off the five lines of the disk natemu3d"] if disc_waits else []),
+                                                          *(["set enabled = true under [display.acceleration.neptune]"] if route else [])]))
+        elif has_disc:
+            have.append(file.parent.name)
+        elif not disc_waits and re.search(r"^[ \t]*\[display\.acceleration\.neptune\][^\[]*^[ \t]*enabled\s*=\s*true", text, re.M):
+            without.append(f"  {file}")
+    install = "run install.cmd on the disc NATEMU3D in Windows"
+    if disc and disc != disc_before:
+        what, again = ("has changed", " again") if disc_before else ("is ready", "")
+        if have:
+            print(f"The 3D driver for Windows {what}, and these VMs have its disc: {', '.join(have)}\n"
+                  f"Start each of them and {install}{again}. A VM that runs now sees the new disc at its next start.")
+        if without:
+            print("\n".join([f"The 3D driver for Windows {what}. These VMs draw Direct3D through natemu, but do not have its disc:", *without,
+                             "Add these lines to each file:", *(f"  {line}" for line in DRIVER_DISC), f"Then start the VM and {install}{again}."]))
+    if waiting:
+        print("\n".join(["3D for Windows is ready, and these VMs were made before it was. Change these files:", *waiting,
+                         f"Then start the VM. If the driver is not in its Windows yet, copy the VM's disk first and {install}."]))
 
 
 def update_and_reexec(
@@ -1197,9 +1230,9 @@ class WindowsParts(NamedTuple):
     next_steps: List[str] = []       # what to tell the user
 
 
-def windows_parts(workspace: Path, *, route: Optional[str], display_dev: str, driver_disc: bool, virtio_iso: bool) -> WindowsParts:
-    """`route`: a Direct3D route, "none", or None for the first one the settings have. A part that is not built yet is written so that the
-    VM starts without it, with what to change later."""
+def windows_parts(workspace: Path, *, route: Optional[str], display_dev: str, driver_disc: Optional[bool], virtio_iso: bool) -> WindowsParts:
+    """`route`: a Direct3D route, "none", or None for the first one the settings have. `driver_disc`: None for a VM that has a route. A part that
+    is not built yet is written so that the VM starts without it; the build that makes it says what to change (_tell_windows_vms)."""
     routes = direct3d_routes(read_settings(workspace))
     if route not in (None, NO_ROUTE):
         check_three_d(True, display_dev)
@@ -1208,31 +1241,33 @@ def windows_parts(workspace: Path, *, route: Optional[str], display_dev: str, dr
                              + command(REPO, workspace, f"config graphics.windows={','.join([*routes, route])}"))
     elif route is None:
         route = routes[0] if routes and display_dev == "virtio-gpu" else NO_ROUTE
-    acceleration, discs = [], []
-    steps = ["In Windows, once it is installed:"]
+    there = (workspace / "lib" / PARTS["driver"].path).is_file()
+    if driver_disc and not routes and not there:
+        raise SetupError(f"this workspace has no 3D driver for Windows. Add it with: {command(REPO, workspace, 'config graphics.windows=dxmt')}")
+    build_first = f"{command(REPO, workspace, 'build')}, which then says what to change in this VM's vm.toml."
+    acceleration, discs, notes, steps = [], [], [], []
     if virtio_iso:
         steps.append("  Run virtio-win-guest-tools.exe on the virtio-win disc. It brings the drivers for the network and the pointer.")
     if route != NO_ROUTE:
         built = (workspace / "lib" / PARTS[route].path).is_dir()
         acceleration = ["", "[display.acceleration.neptune]     # Direct3D for Windows, with the driver on the disc natemu-neptune.iso",
-                        "enabled = true" if built else "enabled = false     # not built yet: true once tools/workspace build has made it",
+                        "enabled = true" if built else f"{ROUTE_WAITS}: true once tools/workspace build has made it",
                         f'backend = "{route}"' + (f"     # or: {', '.join(r for r in routes if r != route)}" if len(routes) > 1 else "")]
         if not built:
-            steps.insert(0, f"{PARTS[route].title} is not built yet, so this VM starts without 3D. After tools/workspace build, set enabled = true in its vm.toml.")
+            notes.append(f"{PARTS[route].title} is not built yet, so this VM starts without 3D. Run {build_first}")
         if route == "dxmt":
             steps.append("  With DXMT, Direct3D 9 programs do not work in this Windows once the 3D driver is installed.")
-    if driver_disc and routes:
-        there = (workspace / "lib" / PARTS["driver"].path).is_file()
-        block = ["[[disk]]", 'id = "natemu3d"', f'path = "../../lib/{PARTS["driver"].path}"', 'media = "cdrom"', "readonly = true"]
-        discs = ["", "# The 3D driver for Windows. Leave it here: tools/workspace build puts new versions on it."]
-        if there:
-            discs += block
+    if driver_disc if driver_disc is not None else route != NO_ROUTE:
+        discs = ["", "# The 3D driver for Windows. Leave it here: tools/workspace build puts new versions on it.",
+                 *(DRIVER_DISC if there else [DISC_WAITS, *(f"# {line}" for line in DRIVER_DISC)])]
+        if not there:
+            notes.append(f"The disc with natemu's 3D driver for Windows is not built yet. Run {build_first}")
+        elif route != NO_ROUTE:
             steps.append("  For 3D, copy the VM's disk first, then run install.cmd on the disc NATEMU3D. It asks, turns on test-signing\n"
                          "  mode, which lowers the security of this Windows, and restarts Windows twice.")
         else:
-            discs += ["# It is not built yet. Once it is, take the # off these lines:", *(f"# {line}" for line in block)]
-            steps.append("  For 3D, Windows needs natemu's driver, whose disc is not built yet. Run tools/workspace build, then see vm.toml.")
-    return WindowsParts(acceleration, discs, steps if len(steps) > 1 else [])
+            notes.append("This VM has the disc with the 3D driver, but no Direct3D, so installing that driver brings it nothing.")
+    return WindowsParts(acceleration, discs, [*notes, *(["In Windows, once it is installed:", *steps] if steps else [])])
 
 
 def _append_common_sections(
@@ -1474,11 +1509,7 @@ def _write_uefi_vm(
         lines.extend([
             "",
             "# Optional driver ISO (remove once guest drivers are installed).",
-            "[[disk]]",
-            'id = "drivers"',
-            f"path = {json.dumps(str(driver_iso))}",
-            'media = "cdrom"',
-            "readonly = true",
+            *_cdrom("drivers", str(driver_iso)),
         ])
 
     lines.extend([*discs, "", "[[disk]]", 'id = "root"'])
@@ -1515,17 +1546,29 @@ def _is_windows(system: str, three_d: bool, direct3d: Optional[str]) -> bool:
     return system == "windows"
 
 
-def _driver_iso(workspace: Path, given: Optional[str], windows: bool) -> Optional[Path]:
-    """The second CD-ROM: the one given, none for "none"; for Windows without an answer virtio-win's from the settings, when it is there."""
-    if given == "none":
-        return None
+def no_network(virtio_iso: str) -> Optional[str]:
+    """Why a Windows VM would have no network with this virtio-win.iso from the settings; None when it is good."""
+    item = check_setup.virtio_item(virtio_iso)
+    why = item.detail if virtio_iso else "virtio-win.iso, the disc with its drivers, is not chosen"
+    return None if item.ok else f"This Windows will have no network: {why}.\nDownload {check_setup.VIRTIO_WIN}"
+
+
+def _driver_iso(workspace: Path, given: Optional[str], windows: bool, net: bool) -> Tuple[Optional[Path], List[str]]:
+    """The second CD-ROM, and what to tell the user when a Windows VM goes without: the one given, none for "none"; for Windows without an answer
+    virtio-win's from the settings, when it is good."""
+    if given == "none" or not given and not windows:
+        return None, []
     if not given:
-        known = read_settings(workspace)["files.virtio_iso"] if windows else ""
-        return Path(known) if known and Path(known).is_file() else None
+        known = read_settings(workspace)["files.virtio_iso"]
+        why = no_network(known)
+        if why is None:
+            return Path(known), []
+        return None, [why, f"then: {command(REPO, workspace, 'config files.virtio_iso=PATH')}", "and give this VM the disc with these lines in its vm.toml:",
+                      *(f"  {line}" for line in _cdrom("drivers", "PATH"))] if net else []
     iso = Path(given).expanduser().resolve()
     if not iso.is_file():
         raise SetupError(f"Driver ISO file not found: {iso}")
-    return iso
+    return iso, []
 
 
 def create_iso_vm(
@@ -1554,7 +1597,7 @@ def create_iso_vm(
     hyperv: bool = True,
     system: str = "linux",
     direct3d: Optional[str] = None,
-    driver_disc: bool = True,
+    driver_disc: Optional[bool] = None,
 ) -> Path:
     parse_size(ram)
     windows = _is_windows(system, three_d, direct3d)
@@ -1583,7 +1626,7 @@ def create_iso_vm(
     iso = Path(iso_path).expanduser().resolve()
     if not iso.is_file():
         raise SetupError(f"ISO file not found: {iso}")
-    drv = _driver_iso(workspace, driver_iso, windows)
+    drv, no_drivers = _driver_iso(workspace, driver_iso, windows, net)
     extra = windows_parts(workspace, route=direct3d, display_dev=display_dev, driver_disc=driver_disc, virtio_iso=bool(drv)) if windows else WindowsParts()
 
     clean, vm_dir = _prepare_vm_dir(workspace, name)
@@ -1640,8 +1683,8 @@ def create_iso_vm(
             "During installation: install the bootloader onto the target disk (not the read-only ISO),\n"
             f'then remove the [[disk]] id = "iso"{extra_hint} block from vm.toml when finished.'
         )
-    if extra.next_steps:
-        print("\n".join(extra.next_steps))
+    if no_drivers or extra.next_steps:
+        print("\n".join([*no_drivers, *extra.next_steps]))
     return vm_toml
 
 
@@ -1669,7 +1712,7 @@ def create_disk_vm(
     hyperv: bool = True,
     system: str = "linux",
     direct3d: Optional[str] = None,
-    driver_disc: bool = True,
+    driver_disc: Optional[bool] = None,
 ) -> Path:
     parse_size(ram)
     if vcpus <= 0:
@@ -1688,7 +1731,7 @@ def create_disk_vm(
     src_disk = Path(disk_path).expanduser().resolve()
     if not src_disk.is_file():
         raise SetupError(f"Disk image not found: {src_disk}")
-    drv = _driver_iso(workspace, driver_iso, windows)
+    drv, no_drivers = _driver_iso(workspace, driver_iso, windows, net)
     extra = windows_parts(workspace, route=direct3d, display_dev=display_dev, driver_disc=driver_disc, virtio_iso=bool(drv)) if windows else WindowsParts()
 
     clean, vm_dir = _prepare_vm_dir(workspace, name)
@@ -1742,8 +1785,8 @@ def create_disk_vm(
     print(f"Start it with:\n  {workspace / 'bin' / 'natemu-run'} {clean}")
     if display_dev != "none" and use_control:
         print("  (add --no-viewer to run without opening natemu-viewer)")
-    if extra.next_steps:
-        print("\n".join(extra.next_steps))
+    if no_drivers or extra.next_steps:
+        print("\n".join([*no_drivers, *extra.next_steps]))
     return vm_toml
 
 

@@ -172,6 +172,7 @@ class SetupApp(App):
         self.settings = setup_lib.read_settings(workspace)
         self.settings_chosen = False     # the user changed an answer, so another folder does not
         self.windows_items: list = []
+        self.risky: Optional[str] = None     # the toolkit version that the tick at #set-risk is for
         self.prereqs = self._check() if mode != "vm" else None
         self.has_qemu_img = bool(setup_lib.find_qemu_img())
         self.selected_kind = "skip" if self.mode == "config" else "debian"
@@ -184,14 +185,14 @@ class SetupApp(App):
         return setup_lib.check(setup_lib.REPO, self.initial_workspace, {"graphics.enabled": True, "windows.enabled": False})
 
     def _routes_for(self, settings: dict) -> List[str]:
-        """The ticks to show: DXMT for someone who has not had Windows yet."""
-        return settings["graphics.windows"] if settings["windows.enabled"] else settings["graphics.windows"] or ["dxmt"]
+        """The ticks to show: DXMT for someone who was never asked, which takes both Windows and 3D."""
+        return settings["graphics.windows"] or ([] if settings["windows.enabled"] and settings["graphics.enabled"] else ["dxmt"])
 
     def _answers(self) -> dict:
         """The settings as the page has them now."""
         ticked = lambda name: self.query_one(name, Checkbox).value
         out = {"graphics.enabled": ticked("#set-3d"), "windows.enabled": ticked("#set-windows"),
-               "graphics.windows": [name for name in OFFERED if ticked(f"#route-{name}")] if ticked("#set-windows") else self.settings["graphics.windows"],
+               "graphics.windows": [name for name in OFFERED if ticked(f"#route-{name}")] if ticked("#set-windows") and ticked("#set-3d") else self.settings["graphics.windows"],
                "graphics.unsupported_toolkit": self.settings["graphics.unsupported_toolkit"]}
         for key in FILES:
             try:
@@ -206,6 +207,10 @@ class SetupApp(App):
         routes, graphics, windows = setup_lib.direct3d_routes(answers), answers["graphics.enabled"], answers["windows.enabled"]
         items = setup_lib.check_windows(setup_lib.REPO, self.initial_workspace, answers)
         risky = next((i.confirm for i in items if i.confirm), None)
+        if risky and risky != self.risky:     # a yes is for one version only
+            self.risky = risky
+            with self.prevent(Checkbox.Changed):
+                self.query_one("#set-risk", Checkbox).value = False
         if risky and self.query_one("#set-risk", Checkbox).value:
             answers["graphics.unsupported_toolkit"] = risky
             items = setup_lib.check_windows(setup_lib.REPO, self.initial_workspace, answers)
@@ -343,6 +348,7 @@ class SetupApp(App):
                         with Horizontal(classes="row", id="row-driver-iso"):
                             yield Label("Driver ISO (opt.)", classes="field-label")
                             yield Input(value="", placeholder="optional, e.g. /path/to/virtio-win.iso", id="vm-driver-iso", classes="field-input")
+                        yield Static("", id="no-network", classes="hint", markup=False)
                         with Horizontal(classes="row", id="row-discs"):
                             yield Label("Driver discs", classes="field-label")
                             with Vertical(classes="checks"):
@@ -409,10 +415,11 @@ class SetupApp(App):
     def _is_windows(self) -> bool:
         return self.selected_kind in ("iso", "disk") and self.query_one("#vm-system", Select).value == "windows"
 
-    def _virtio_iso(self) -> str:
-        """virtio-win.iso from the settings, or from the page above, when it is there."""
+    def _virtio_iso(self) -> Tuple[str, Optional[str]]:
+        """virtio-win.iso from the settings, or from the page above; "" when it is no good, with what to say then."""
         path = (self.answers if self.mode == "init" else self.settings)["files.virtio_iso"]
-        return path if path and Path(path).is_file() else ""
+        why = setup_lib.no_network(path)
+        return "" if why else path, why
 
     def _apply_system(self) -> None:
         """What suits the system: Windows starts from SATA without a driver and needs more room."""
@@ -503,7 +510,7 @@ class SetupApp(App):
         elif sid == "vm-system":
             self._apply_system()
             self._sync_visibility()
-        elif sid == "vm-disk-format":
+        elif sid in ("vm-disk-format", "vm-direct3d"):
             self._sync_visibility()
 
     def on_input_changed(self, event: Input.Changed) -> None:
@@ -513,6 +520,8 @@ class SetupApp(App):
             self.settings_chosen |= event.value != self.settings[name.replace("-", ".")]     # (not when the page puts the known one in)
             self._answers_changed()
             return
+        if name == "vm-driver-iso":
+            self._sync_visibility()
         if event.input.id != "ws-input" or self.settings_chosen:
             return
         try:
@@ -551,6 +560,9 @@ class SetupApp(App):
     def _vm_can_have_direct3d(self) -> bool:
         return self._is_windows() and bool(self.vm_routes) and self.query_one("#vm-display", Select).value == "virtio-gpu"
 
+    def _vm_has_direct3d(self) -> bool:
+        return self._vm_can_have_direct3d() and self.query_one("#vm-direct3d", Select).value != setup_lib.NO_ROUTE
+
     def _sync_visibility(self) -> None:
         kind = self.selected_kind
         is_full = kind in ("debian", "iso", "disk")
@@ -566,14 +578,19 @@ class SetupApp(App):
         self.query_one("#row-iso").display = kind == "iso"
         self.query_one("#row-forwards").display = is_full and net_on
         self.query_one("#row-3d").display = self._vm_can_have_3d()
-        windows, virtio, disc = self._is_windows(), bool(self._virtio_iso()), bool(self.vm_routes)
+        windows, (virtio, why), disc = self._is_windows(), self._virtio_iso(), self._vm_has_direct3d()
         self.query_one("#row-system").display = kind in ("iso", "disk")
         self.query_one("#row-iso-media").display = kind == "iso" and not windows
         self.query_one("#row-direct3d").display = self._vm_can_have_direct3d()
-        self.query_one("#row-discs").display = windows and (virtio or disc)
-        self.query_one("#vm-virtio").display = virtio
+        self.query_one("#row-discs").display = windows and (bool(virtio) or disc)
+        self.query_one("#vm-virtio").display = bool(virtio)
         self.query_one("#vm-3d-disc").display = disc
         self.query_one("#row-driver-iso").display = not (windows and virtio)
+        note = self.query_one("#no-network", Static)
+        note.display = windows and net_on and bool(why) and not self.query_one("#vm-driver-iso", Input).value.strip()
+        if why:
+            settings = "above" if self.mode == "init" else f"for every Windows VM with: {setup_lib.command(setup_lib.REPO, self.initial_workspace, 'config files.virtio_iso=PATH')}"
+            note.update(f"{why}\nThen give its path here, or {settings}")
 
     def action_cancel(self) -> None:
         self.exit(130, return_code=130)
@@ -691,7 +708,7 @@ class SetupApp(App):
             if kind in ("iso", "disk"):
                 uefi_raw = self.query_one("#vm-uefi", Input).value.strip() or None
                 setup_lib.find_ovmf(ws, uefi_raw)
-                windows, known = self._is_windows(), self._virtio_iso()
+                windows, (known, _) = self._is_windows(), self._virtio_iso()
                 driver_raw = "" if windows and known else self.query_one("#vm-driver-iso", Input).value.strip()
                 driver_iso: Optional[str] = None
                 if driver_raw:
@@ -699,16 +716,17 @@ class SetupApp(App):
                     if not drv_path.is_file():
                         raise setup_lib.SetupError(f"Driver ISO file not found: {drv_path}")
                     driver_iso = str(drv_path)
-                elif windows:
-                    driver_iso = known if known and self.query_one("#vm-virtio", Checkbox).value else "none"
+                elif windows and known:
+                    driver_iso = known if self.query_one("#vm-virtio", Checkbox).value else "none"
                 vm_payload.update({
                     "uefi": uefi_raw,
                     "driver_iso": driver_iso,
                     "system": "windows" if windows else "linux",
                 })
                 if windows:
-                    vm_payload["direct3d"] = self.query_one("#vm-direct3d", Select).value if self._vm_can_have_direct3d() else setup_lib.NO_ROUTE
-                    vm_payload["driver_disc"] = self.query_one("#vm-3d-disc", Checkbox).value
+                    has_3d = self._vm_has_direct3d()
+                    vm_payload["direct3d"] = self.query_one("#vm-direct3d", Select).value if has_3d else setup_lib.NO_ROUTE
+                    vm_payload["driver_disc"] = has_3d and self.query_one("#vm-3d-disc", Checkbox).value
 
             if kind == "iso":
                 iso_raw = self.query_one("#vm-iso", Input).value.strip()

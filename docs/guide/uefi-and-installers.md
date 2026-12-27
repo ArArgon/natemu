@@ -94,10 +94,11 @@ the guided `tools/workspace vm` asks for the system too:
 - `virtio-win.iso` as a second CD-ROM. Without its drivers Windows has no network, because natemu's only network card is a virtio one. Download it
   from [Fedora](https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso) and name it once with
   `tools/workspace config windows.enabled=true files.virtio_iso=/path/to/virtio-win.iso`. After the installation, run `virtio-win-guest-tools.exe` on
-  that disc in Windows. `--driver-iso none` leaves the disc out.
+  that disc in Windows. `--driver-iso none` leaves the disc out. When the file is not chosen or no longer there, the tool makes the VM without it
+  and says what to add to `vm.toml` later.
 - With Direct3D in the workspace, the disc with natemu's 3D driver as well, and Direct3D turned on in `vm.toml`. `--direct3d` chooses between
-  `dxmt` and `d3dmetal`, or `none`; `--no-3d-disc` leaves the disc out. A part that is not built yet is left turned off in `vm.toml`, with a note
-  there that says what to change once it is.
+  `dxmt` and `d3dmetal`, or `none`, which leaves the driver's disc out too; `--no-3d-disc` leaves out only the disc. A part that is not built yet
+  is left turned off in `vm.toml`; the build that makes it says what to change there.
 
 For a Windows disk you already have: `tools/workspace vm disk NAME --disk PATH --os windows`.
 
@@ -115,7 +116,8 @@ tools/workspace config graphics.windows=dxmt            # or d3dmetal, or dxmt,d
 It is for Windows 10 and needs macOS 26 or later. The driver is not signed by Microsoft, so Windows has to run in test-signing mode, which
 lowers the security of that Windows. `tools/workspace check` lists what is missing, with links; it checks that each file is the right one.
 `tools/workspace build` then builds what you chose, and later builds a part again only when something it is made from has changed. When the driver
-is a new one, `build` names the VMs that use it: start each and run `install.cmd` on the disc in Windows again.
+is a new one, `build` names the VMs that use it: start each and run `install.cmd` on the disc in Windows again. For a VM that you made before
+the driver was built, it names the file and the lines to change.
 
 ## Current limits
 

@@ -9,11 +9,12 @@ from pathlib import Path
 import plistlib
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import check_setup
 import setup_lib
-from test_workspace import workspace
+from test_workspace import setup_page, workspace
 
 # Stand-ins for tools/renderer/dxmt.sh and d3dmetal.sh and tools/windows-driver/build.py: the same arguments, and the finished part put in place last.
 FOLDER = '#!/bin/sh\nset -eu\n[ ! -e "$(dirname "$0")/fail" ] || { echo "it broke" >&2; exit 1; }\n' \
@@ -129,7 +130,6 @@ class WindowsTests(unittest.TestCase):
         self.assertIn("or damaged", self.items(files__microsoft_wdk=str(self.sdk))["Microsoft's WDK package"].detail)
         self.wdk.write_bytes(b"wdk, cut")
         self.assertFalse(self.items()["Microsoft's WDK package"].ok, "the file changed at the same path")
-
         header = bytes(0x8001) + b"CD001" + bytes(34) + b"virtio-win-0.1.285".ljust(40, b"\0") + (20).to_bytes(4, "little")
         for size, good in ((20 * 2048, True), (20 * 2048 - 1, False)):
             iso = self.file("download.iso", header.ljust(size, b"\0"))
@@ -151,6 +151,7 @@ class WindowsTests(unittest.TestCase):
         for key, path in (("virtio_iso", self.iso), ("virtio_iso", hidden), ("apple_toolkit", toolkit), ("apple_toolkit", closed)):
             rc, _, err = self.run_tool("config", f"files.{key}={path}")
             self.assertEqual((rc, "cannot be read: Permission denied" in err), (1, True), (path, err))
+
     def test_the_versions_of_apples_toolkit(self):
         def state(version, yes=""):
             i = self.items(files__apple_toolkit=str(self.toolkit(version)), graphics__unsupported_toolkit=yes)["Apple's D3DMetal.framework"]
@@ -236,13 +237,13 @@ class WindowsTests(unittest.TestCase):
         copy = str(self.ws / "lib/renderer/neptune/d3dmetal/D3DMetal.framework")
         self.assertEqual(self.build(keys)[:2], (None, []))
         self.assertIn(("key", "d3dmetal", copy), self.asked)
-
         item = self.items()["Apple's D3DMetal.framework"]
         self.assertEqual((item.ok, item.detail), (True, f"{given} is gone; using the copy in the workspace, 3.0"))
         self.assertFalse(self.items(files__apple_toolkit="/typo/D3DMetal.framework")["Apple's D3DMetal.framework"].ok, "the copy is not what was named")
         for path in ("/typo/D3DMetal.framework", given):
             rc, _, err = self.run_tool("config", f"files.apple_toolkit={path}")
             self.assertEqual((rc, "no such folder" in err), (1, True), err)
+
     def test_a_failed_part_keeps_the_old_one_and_the_others_go_on(self):
         setup_lib.write_settings(self.ws, self.settings())
         keys = {"renderer": "r", "dxmt": "x", "d3dmetal": "m", "driver": "d"}
@@ -267,20 +268,45 @@ class WindowsTests(unittest.TestCase):
         self.assertEqual(built, ["renderer", "driver"])
         self.assertEqual(problem.count("the 3D graphics it belongs to are not built"), 2)
 
-    def test_a_changed_disc_names_the_vms_that_use_it(self):
+    def test_a_new_disc_names_the_vms_that_need_it(self):
         setup_lib.write_settings(self.ws, self.settings())
-        for name, text in {"by-disc": 'path = "../../lib/windows/natemu-neptune.iso"', "by-key": "[display.acceleration.neptune]\nenabled = true",
-                           "linux": "[display.acceleration.venus]", "off": '# path = "../../lib/windows/natemu-neptune.iso"'}.items():
+        for name, text in {"has-disc": 'path = "../../lib/windows/natemu-neptune.iso"', "no-disc": "[display.acceleration.neptune]\nenabled = true",
+                           "linux": "[display.acceleration.venus]\nenabled = true", "off": "[display.acceleration.neptune]\nenabled = false",
+                           "taken-out": '# path = "../../lib/windows/natemu-neptune.iso"'}.items():
             (self.ws / "vms" / name).mkdir()
             (self.ws / "vms" / name / "vm.toml").write_text(text)
         keys = {"renderer": "r", "dxmt": "x", "d3dmetal": "m", "driver": "d"}
-        self.assertIn("is ready, and these VMs use it: by-disc, by-key\n", self.build(keys)[2])
+        other = f"do not have its disc:\n  {self.ws}/vms/no-disc/vm.toml\nAdd these lines to each file:\n  [[disk]]\n"
+        out = self.build(keys)[2]
+        self.assertIn("is ready, and these VMs have its disc: has-disc\n", out)
+        self.assertIn(other, out)
         keys["driver"] = "d2"
-        self.assertNotIn("these VMs", self.build(keys)[2], "the same disc came out")
+        self.assertNotIn("VMs", self.build(keys)[2], "the same disc came out")
         keys["driver"] = "d3"
         (self.repo / "tools/windows-driver/driver").write_text("driver 2")
         out = self.build(keys)[2]
-        self.assertRegex(out, "has changed, and these VMs use it: by-disc, by-key\n.*run install.cmd on the disc NATEMU3D in Windows again")
+        self.assertRegex(out, "has changed, and these VMs have its disc: has-disc\n.*run install.cmd on the disc NATEMU3D in Windows again")
+        self.assertIn(other, out)
+
+    def test_a_vm_made_before_the_parts_is_told_what_to_change(self):
+        setup_lib.write_settings(self.ws, self.settings(microsoft_wdk=""))
+        file, keys = self.ws / "vms/w/vm.toml", {"renderer": "r", "dxmt": "x", "d3dmetal": "m", "driver": "d"}
+        self.vm("w", "--os", "windows")
+        self.assertNotIn(str(file), self.build(keys)[2], "the disc is still missing")
+        setup_lib.write_settings(self.ws, self.settings())
+        change = f"  {file}: take the # off the five lines of the disk natemu3d, and set enabled = true under [display.acceleration.neptune]\n"
+        for _ in range(2):
+            out = self.build(keys)[2]
+            self.assertIn(change, out, "at every build until it is done")
+            self.assertNotIn("have its disc", out)
+        lines = [f"# {line}" for line in setup_lib.DRIVER_DISC]
+        text = file.read_text()
+        self.assertIn("\n".join(lines), text)
+        file.write_text(text.replace("\n".join(lines), "\n".join(setup_lib.DRIVER_DISC)))
+        out = self.build(keys)[2]
+        self.assertIn(f"  {file}: set enabled = true under", out)
+        file.write_text(file.read_text().replace("enabled = false", "enabled = true"))
+        self.assertNotIn("VMs", self.build(keys)[2])
 
     def test_init_says_which_parts_are_left_out(self):
         setup_lib.write_settings(self.ws, self.settings(virtio_iso="", microsoft_wdk=""))
@@ -323,14 +349,13 @@ class WindowsTests(unittest.TestCase):
         _, cfg, out = self.vm("w2", "--os", "windows", "--direct3d", "d3dmetal", "--driver-iso", "none", "--no-3d-disc", "--disk-size", "80G", "--disk-bus", "virtio")
         self.assertEqual([d["id"] for d in cfg["disk"]], ["iso", "root"])
         self.assertEqual(cfg["display"]["acceleration"]["neptune"], {"enabled": False, "backend": "d3dmetal"}, "not built: the VM starts all the same")
-        self.assertIn("set enabled = true", out)
+        self.assertIn("this VM starts without 3D. Run tools/workspace build, which then says what to change", out)
         _, cfg, _ = self.vm("w3", "--os", "windows", "--direct3d", "none")
         self.assertNotIn("acceleration", cfg["display"])
         _, cfg, _ = self.vm("w4", "--os", "windows", "--display", "bochs")
         self.assertNotIn("acceleration", cfg["display"])
         disk = self.file("old.raw", b"disk")
         self.assertEqual(self.run_tool("vm", "disk", "w5", "--disk", str(disk), "--os", "windows")[0], 0)
-        self.assertEqual(setup_lib.windows_3d_vms(self.ws), ["w1", "w2", "w3", "w4", "w5"])
 
     def test_a_disc_that_is_not_built_is_left_out_with_the_lines_to_add(self):
         import tomllib
@@ -339,6 +364,83 @@ class WindowsTests(unittest.TestCase):
         self.assertNotIn("natemu3d", [d["id"] for d in cfg["disk"]])
         later = tomllib.loads("\n".join(line[2:] if line.startswith(("# [[", "# id", "# path", "# media", "# readonly")) else line for line in text.splitlines()))
         self.assertIn("natemu3d", [d["id"] for d in later["disk"]])
+
+    def test_without_direct3d_the_driver_disc_stays_away(self):
+        setup_lib.write_settings(self.ws, self.settings())
+        (self.ws / "lib/windows").mkdir(parents=True)
+        (self.ws / "lib/windows/natemu-neptune.iso").write_text("disc")
+        for n, options in enumerate((["--direct3d", "none"], ["--display", "bochs"], ["--no-display"])):
+            text, _, out = self.vm(f"w{n}", "--os", "windows", *options)
+            self.assertNotIn("natemu3d", text, options)
+            self.assertNotIn("NATEMU3D", out, options)
+        _, cfg, out = self.vm("asked", "--os", "windows", "--direct3d", "none", "--3d-disc")
+        self.assertIn("natemu3d", [d["id"] for d in cfg["disk"]])
+        self.assertNotIn("install.cmd", out)
+        setup_lib.write_settings(self.ws, {"graphics.windows": []})
+        (self.ws / "lib/windows/natemu-neptune.iso").unlink()
+        rc, _, err = self.run_tool("vm", "iso", "x", "--iso", str(self.iso), "--os", "windows", "--3d-disc")
+        self.assertEqual((rc, "no 3D driver for Windows" in err), (1, True), err)
+
+    def test_a_windows_vm_without_the_virtio_drivers_says_so(self):
+        for n, (path, why) in enumerate((("", "is not chosen"), (str(self.tmp / "moved.iso"), "moved.iso: no such file"), (str(self.wdk), "not an ISO file"))):
+            setup_lib.write_settings(self.ws, {"files.virtio_iso": path})
+            _, cfg, out = self.vm(f"w{n}", "--os", "windows")
+            self.assertEqual([d["id"] for d in cfg["disk"]], ["iso", "root"])
+            for text in ("This Windows will have no network: ", why, check_setup.VIRTIO_WIN, "config files.virtio_iso=PATH", 'id = "drivers"'):
+                self.assertIn(text, out)
+        for n, options in enumerate((["--os", "windows", "--driver-iso", "none"], ["--os", "windows", "--no-net"], ["--os", "windows", "--driver-iso", str(self.iso)], [])):
+            self.assertNotIn("no network", self.vm(f"quiet{n}", *options)[2], options)
+
+    # ---- the pages
+
+    def test_a_yes_on_the_page_is_for_one_version_of_the_toolkit(self):
+        setup_lib.write_settings(self.ws, {**self.settings(), "graphics.windows": ["d3dmetal"]})
+        app, boxes = setup_page("config", self.ws)
+
+        def choose(version):
+            boxes["#files-apple_toolkit"].value = value = str(self.toolkit(version))
+            app.on_input_changed(SimpleNamespace(input=SimpleNamespace(id="files-apple_toolkit"), value=value))
+            return boxes["#set-risk"].value, app.answers["graphics.unsupported_toolkit"]
+        self.assertEqual(choose("4.0b4"), (False, ""))
+        boxes["#set-risk"].value = True
+        app.on_checkbox_changed(SimpleNamespace(checkbox=boxes["#set-risk"], value=True))
+        self.assertEqual(app.answers["graphics.unsupported_toolkit"], "4.0 beta 4")
+        choose("3.0")
+        self.assertEqual(choose("5.0"), (False, ""))
+
+    def test_the_page_saves_routes_only_when_it_asked(self):
+        for name, value in (("#set-windows", True), ("#set-3d", True)):
+            app, boxes = setup_page("config", self.ws)
+            boxes[name].value = value
+            app.on_checkbox_changed(SimpleNamespace(checkbox=boxes[name], value=value))
+            self.assertEqual(app.answers["graphics.windows"], [], name)
+        setup_lib.write_settings(self.ws, {"windows.enabled": True})
+        app, boxes = setup_page("config", self.ws)
+        boxes["#set-3d"].value = True
+        app.on_checkbox_changed(SimpleNamespace(checkbox=boxes["#set-3d"], value=True))
+        self.assertEqual(app.answers["graphics.windows"], ["dxmt"], "asked now, with DXMT ticked")
+
+    def test_the_vm_page_shows_the_disc_with_direct3d_and_the_missing_drivers(self):
+        setup_lib.write_settings(self.ws, self.settings())
+        app, boxes = setup_page("vm", self.ws)
+        app.selected_kind = "iso"
+        boxes["#vm-system"], boxes["#vm-direct3d"] = SimpleNamespace(value="windows"), SimpleNamespace(id="vm-direct3d", value="", set_options=lambda _: None)
+        boxes["#vm-net"], boxes["#vm-driver-iso"] = SimpleNamespace(value=True), SimpleNamespace(value="", display=None)
+        app._offer_routes()
+
+        def pick(route):
+            boxes["#vm-direct3d"].value = route
+            app.on_select_changed(SimpleNamespace(select=boxes["#vm-direct3d"], value=route))
+            return boxes["#vm-3d-disc"].display
+        self.assertEqual([pick("d3dmetal"), pick("none"), pick("dxmt")], [True, False, True])
+        self.assertFalse(boxes["#no-network"].display)
+        self.iso.unlink()
+        app._sync_visibility()
+        self.assertTrue(boxes["#no-network"].display)
+        self.assertIn(f"no network: {self.iso}: no such file", boxes["#no-network"].update.call_args[0][0])
+        boxes["#vm-driver-iso"].value = "/some.iso"
+        app.on_input_changed(SimpleNamespace(input=SimpleNamespace(id="vm-driver-iso"), value="/some.iso"))
+        self.assertFalse(boxes["#no-network"].display)
 
     def test_linux_vms_stay_as_they_were(self):
         setup_lib.write_settings(self.ws, self.settings())

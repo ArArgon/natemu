@@ -33,6 +33,31 @@ def _load_script(name):
 workspace, natemu_setup = _load_script("workspace"), _load_script("natemu-setup")
 
 
+def setup_page(mode, folder):
+    """The guided page's own code for this workspace, and its fields by name, with stand-ins for textual, which the test framework does not have."""
+    class App:
+        def prevent(self, *_):
+            return contextlib.nullcontext()
+
+    stubs = {name: MagicMock() for name in ("textual", "textual.app", "textual.containers", "textual.widgets")}
+    stubs["textual.app"].App = App
+    with patch.dict(sys.modules, stubs):
+        import setup_ui
+    sys.modules.pop("setup_ui", None)
+    with patch.object(setup_lib, "check", return_value=check_setup.CheckResult()):
+        app = setup_ui.SetupApp(mode, Path(folder), Path(folder) / "result")
+    app._syncing, app.OFFERED, boxes = False, setup_ui.OFFERED, {}
+    app.query_one = lambda name, *_: boxes.setdefault(name, MagicMock())
+    ticks = {"set-3d": app.settings["graphics.enabled"], "set-windows": app.settings["windows.enabled"], "set-risk": False,
+             **{f"route-{name}": name in app._routes_for(app.settings) for name in app.OFFERED}}
+    for name, value in ticks.items():
+        boxes["#" + name] = SimpleNamespace(id=name, value=value)
+    for key in setup_ui.FILES:
+        boxes["#" + key.replace(".", "-")] = SimpleNamespace(value=app.settings[key])
+    boxes["#vm-display"] = SimpleNamespace(value="virtio-gpu")
+    return app, boxes
+
+
 class SetupLibTests(unittest.TestCase):
     def test_toml_roundtrip_preserves_existing_keys_without_duplicate_headers(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -892,33 +917,13 @@ class SetupLibTests(unittest.TestCase):
             self.assertIn(line, before)
 
     def test_init_page_takes_3d_from_the_typed_workspace_and_the_vm_follows(self):
-        """The page's own code with stand-ins for textual, which the test framework does not have."""
-        class App:
-            def prevent(self, *_):
-                return contextlib.nullcontext()
-
-        names = ("textual", "textual.app", "textual.containers", "textual.widgets")
-        stubs = {name: MagicMock() for name in names}
-        stubs["textual.app"].App = App
-        with patch.dict(sys.modules, stubs):
-            import setup_ui
-        sys.modules.pop("setup_ui", None)
         with tempfile.TemporaryDirectory() as tmp:
             with_3d = Path(tmp) / "ws"
             setup_lib.init_workspace(Path(tmp), with_3d)
             setup_lib.write_settings(with_3d, {"graphics.enabled": True})
 
             def page():
-                with patch.object(setup_lib, "check", return_value=check_setup.CheckResult()):
-                    app = setup_ui.SetupApp("init", Path(tmp) / "new", Path(tmp) / "result")
-                app._syncing, boxes = False, {}
-                app.query_one = lambda name, *_: boxes.setdefault(name, MagicMock())
-                boxes["#set-3d"] = SimpleNamespace(id="set-3d", value=app.settings["graphics.enabled"])
-                for name in ("#set-windows", "#route-dxmt", "#route-d3dmetal", "#set-risk"):
-                    boxes[name] = SimpleNamespace(id=name[1:], value=name == "#route-dxmt")
-                for key in setup_ui.FILES:
-                    boxes["#" + key.replace(".", "-")] = SimpleNamespace(value="")
-                boxes["#vm-display"] = SimpleNamespace(value="virtio-gpu")
+                app, boxes = setup_page("init", Path(tmp) / "new")
 
                 def type_folder(text):
                     app.on_input_changed(SimpleNamespace(input=SimpleNamespace(id="ws-input"), value=str(text)))
@@ -947,13 +952,13 @@ class SetupLibTests(unittest.TestCase):
                          if boxes[n].display is True]
                 return shown, app.answers["graphics.windows"], app.vm_routes
 
-            self.assertEqual(tick("#set-windows"), (["#group-windows", "#no-direct3d", "#vm-virtio"], ["dxmt"], []))
+            self.assertEqual(tick("#set-windows"), (["#group-windows", "#no-direct3d", "#vm-virtio"], [], []), "the routes were not asked about")
             shown, _, routes = tick("#set-3d")
             self.assertEqual((shown, routes), (["#group-windows", "#group-direct3d", "#group-driver", "#row-direct3d", "#vm-virtio", "#vm-3d-disc"], ["dxmt"]))
             shown, _, routes = tick("#route-d3dmetal")
             self.assertEqual(("#group-d3dmetal" in shown, routes), (True, ["dxmt", "d3dmetal"]))
             self.assertFalse(boxes["#row-3d"].display, "that box is for Linux")
-            self.assertEqual(set(setup_ui.OFFERED), {"dxmt", "d3dmetal"}, "only what can be built")
+            self.assertEqual(set(app.OFFERED), {"dxmt", "d3dmetal"}, "only what can be built")
 
 
 if __name__ == "__main__":
