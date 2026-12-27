@@ -1,0 +1,70 @@
+# The Windows 3D driver for Neptune
+
+Neptune carries Direct3D calls from Windows to a Mac-side library (DXMT or D3DMetal). Inside Windows it needs a display driver.
+`tools/windows-driver/build.py` builds ours and an installer onto a disc image, on the user's Mac: Microsoft's packages may not be
+passed on, so there is no ready-made one. [The guide](../guide/windows-3d.md) is for the user of the disc.
+
+**The disc** (`lib/windows/natemu-neptune.iso` in a workspace, about 3 MB):
+
+| File | From |
+|---|---|
+| `driver/viogpu3d.sys` | kernel driver, our fork of viogpu-wddm |
+| `driver/neptune_umd.dll`, `neptune_umd_x86.dll` | Direct3D driver for 64-bit and 32-bit programs, our fork of Mesa (`src/virtio/neptune`) |
+| `driver/vgpusrv.exe`, `viogpuap.exe` | a service and its helper: Windows follows the size of the viewer's window |
+| `driver/viogpu3d.inf` | the fork's template, filled in by `build.py` |
+| `install.cmd`, `install.ps1` | the installer |
+
+Both backends use this one driver. It and the renderer on the Mac are a pair: the protocol between them has no version check that
+catches every change, so their pins move together. Neptune's Vulkan driver is left out of the package.
+
+## Building it
+
+`tools/windows-driver/pins.toml` holds the revision, the date, the commits and the SHA-512 of the two packages. The build unpacks from
+the packages only what it reads, fetches the two commits, compiles with Homebrew's `llvm@22` and `lld@22` in Visual C++'s mode, and
+replaces the disc only when everything has passed. The same inputs give the same driver files.
+
+Microsoft's two packages lack what belongs to Visual Studio, so the user-mode parts take it from this folder:
+
+- `include/`: `vcruntime.h` and its few companions, which Microsoft's C headers ask for, and as much of `std::wstring` and `std::list` as
+  the two helper programs use;
+- `imports.txt`: which Windows DLL has which function. The build makes import libraries from it (Microsoft's are in two more packages);
+  the C library is Windows' own `ucrtbase.dll`, and the compiler's helper functions come from `ntdll.dll`;
+- `runtime.cpp`: the entry points, thread-local data, and `new` and `delete`.
+
+A function missing from `imports.txt` stops the link with its name. The interface identifiers of Microsoft's
+`dxguid.lib` are made from the headers.
+
+**Still open:** the build has run with Microsoft's Windows and driver headers, but with a stand-in for the C headers (the SDK package's `ucrt`
+folder), because the whole packages were not at hand. The first build from the packages themselves has to confirm `include/vcruntime.h`.
+
+**Versions.** The version is `100.7.<revision>.1`, the same in the INF and in `viogpu3d.sys`: `dxgkrnl` leaves the device off
+(code 31, status 0xC0000182) if they differ, although the package installs without complaint. The build refuses a mismatch. Among drivers
+of the same rank Windows takes the newest date, then the highest version, and virtio-win's plain display driver has our rank. So every change
+raises the revision and takes a newer date, and the build refuses a date that is not after virtio-win's.
+
+**Paths.** No file on the disc may contain a folder of the Mac it was built on; the build looks for them and refuses.
+
+## The installer
+
+It checks for 64-bit Windows 10 (build 16299 to 21999) and for Secure Boot being off, asks, turns on test signing, sets
+`GraphicsDrivers\DisablePagingContextGpuVa` = 1 and restarts Windows. A task at the next sign-in goes on: it makes a certificate, trusts
+it, signs the files and a catalog with it, deletes its private key, installs with `pnputil` and restarts. With both settings in place it
+goes straight to the second part, which is the update. The log is `C:\ProgramData\natemu-3d\install.log`.
+
+The registry value has to be there before the driver: without it Windows 10 ended on its Recovery screen (one run, December 26, 2026;
+the stop code was not read).
+
+**Two settings are left out** that the fork's template writes for the whole of Windows. Both date from the first draft of the
+driver (July 2023), which could neither preempt nor recover:
+
+- `GraphicsDrivers\TdrDebugMode` = 1: Windows ignores every graphics time-out, so a hung driver is never reset. Microsoft documents it for
+  driver development only and says that users should not set it.
+- `GraphicsDrivers\Scheduler\EnablePreemption` = 0: Windows' scheduler does not ask the driver to give way. Also a debugging setting.
+
+The driver has since learned both: it answers a preemption at the next packet boundary, recovers from a reset, and lets no packet wait
+longer than 1.2 s for the host, inside Windows' limit of 2 s. An update does not remove the values from a Windows that has them. An experiment on Windows
+10 build 19044 with DXMT (December 27, 2026, M2 Max, one guest each) gave the same test results with the values and without them, and no
+graphics time-out in Windows' log. macOS itself ends a job that keeps the GPU for some seconds.
+
+**Direct3D 9** goes through Windows' own Direct3D 12 layer to our driver. DXMT offers no Direct3D 12, so with it Direct3D 9 programs fail,
+also those that ran on Windows' software renderer before.
