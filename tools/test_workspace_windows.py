@@ -633,8 +633,9 @@ class WindowsTests(unittest.TestCase):
         self.assertNotIn("install.cmd", out)
         setup_lib.write_settings(self.ws, {"graphics.windows": []})
         (self.ws / "lib/windows/natemu-neptune.iso").unlink()
-        rc, _, err = self.run_tool("vm", "iso", "x", "--iso", str(self.iso), "--os", "windows", "--3d-disc")
-        self.assertEqual((rc, "no 3D driver for Windows" in err), (1, True), err)
+        text, _, out = self.vm("x", "--os", "windows", "--3d-disc")
+        self.assertIn(setup_lib.DISC_WAITS, text)
+        self.assertIn("config graphics.windows=dxmt", out)
 
     def test_a_windows_vm_without_the_virtio_drivers_says_so(self):
         for n, (path, why) in enumerate((("", "is not chosen"), (str(self.tmp / "moved.iso"), "moved.iso: no such file"), (str(self.wdk), "not an ISO file"))):
@@ -688,18 +689,23 @@ class WindowsTests(unittest.TestCase):
         app.on_checkbox_changed(SimpleNamespace(checkbox=boxes["#set-3d"], value=True))
         self.assertEqual(app.answers["graphics.windows"], ["dxmt"], "asked now, with DXMT ticked")
 
-    def test_the_vm_page_shows_the_disc_with_direct3d_and_the_missing_drivers(self):
-        setup_lib.write_settings(self.ws, self.settings())
+    def page(self, system="windows", three_d="none"):
         app, boxes = setup_page("vm", self.ws)
         app.selected_kind = "iso"
-        boxes["#vm-system"], boxes["#vm-3d"] = SimpleNamespace(value="windows"), SimpleNamespace(id="vm-3d", value="")
-        boxes["#vm-net"], boxes["#vm-driver-iso"] = SimpleNamespace(value=True), SimpleNamespace(value="", display=None)
+        for name, value in (("system", system), ("3d", three_d), ("net", True), ("driver-iso", ""), ("name", "linux"), ("disk-size", "20G"), ("3d-disc", False)):
+            boxes[f"#vm-{name}"] = SimpleNamespace(id=f"vm-{name}", value=value, display=None)
 
-        def pick(route):
-            boxes["#vm-3d"].value = route
-            app.on_select_changed(SimpleNamespace(select=boxes["#vm-3d"], value=route))
-            return boxes["#vm-3d-disc"].display
-        self.assertEqual([pick("d3dmetal"), pick("none"), pick("dxmt")], [True, False, True])
+        def pick(box, value):
+            boxes[box].value = value
+            app.on_select_changed(SimpleNamespace(select=boxes[box], value=value))
+        return app, boxes, pick
+
+    def test_the_vm_page_ticks_the_disc_with_direct3d_and_says_which_drivers_are_missing(self):
+        setup_lib.write_settings(self.ws, self.settings())
+        app, boxes, pick = self.page()
+        for route, ticked in (("d3dmetal", True), ("none", False), ("dxmt", True), ("venus", False)):
+            pick("#vm-3d", route)
+            self.assertEqual(boxes["#vm-3d-disc"].value, ticked, route)
         self.assertFalse(boxes["#no-network"].display)
         self.iso.unlink()
         app._sync_visibility()
@@ -719,7 +725,7 @@ class WindowsTests(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         import tomllib
         existing = tomllib.loads((self.ws / "vms/d/vm.toml").read_text())
-        _, installed, out = self.vm("i", "--os", "windows7", "--hyperv")
+        _, installed, out = self.vm("i", "--os", "windows7")
         self.assertEqual((self.ws / "vms/i/disk.raw").stat().st_size, 64 << 30)
         for cfg, ids, text in ((existing, ["drivers", "root"], printed), (installed, ["iso", "drivers", "root"], out)):
             self.assertEqual([d["id"] for d in cfg["disk"]], ids)
@@ -729,41 +735,34 @@ class WindowsTests(unittest.TestCase):
             self.assertNotIn("install.cmd", text)
         self.assertNotIn("legacy_video", self.vm("w", "--os", "windows")[1]["boot"]["uefi"])
 
-    def test_the_vm_page_offers_windows_7_without_direct3d(self):
+    def test_a_template_fills_in_the_fields_and_hides_none(self):
         setup_lib.write_settings(self.ws, self.settings())
-        app, boxes = setup_page("vm", self.ws)
-        app.selected_kind = "iso"
-        boxes["#vm-system"], boxes["#vm-3d"] = SimpleNamespace(id="vm-system", value="windows"), SimpleNamespace(id="vm-3d", value="none")
-        boxes["#vm-net"], boxes["#vm-name"] = SimpleNamespace(value=True), SimpleNamespace(value="linux")
+        app, boxes, pick = self.page()
+        shown = None
+        for system, filled in (("windows", ("windows", "sata", "64G", True, False, True, "dxmt", True)), ("windows7", ("windows7", "sata", "64G", False, True, True, "none", False)),
+                               ("linux", ("linux", "virtio", "20G", True, False, False, "none", False))):
+            pick("#vm-system", system)
+            self.assertEqual(tuple(boxes["#vm-" + n].value for n in ("name", "disk-bus", "disk-size", "hyperv", "legacy-video", "virtio", "3d", "3d-disc")), filled)
+            rows = {name: box.display for name, box in boxes.items() if name.startswith("#row-") and isinstance(box.display, bool)}
+            self.assertEqual(rows, shown or rows, "the same rows for every template")
+            shown = rows
+        self.assertTrue(rows["#row-iso-media"])
 
-        def pick(system):
-            boxes["#vm-system"].value = system
-            app.on_select_changed(SimpleNamespace(select=boxes["#vm-system"], value=system))
-            return (boxes["#vm-name"].value, boxes["#vm-disk-bus"].value, boxes["#windows7-note"].display, boxes["#row-hyperv"].display,
-                    boxes["#vm-3d"].value, boxes["#vm-3d-disc"].display)
-        self.assertEqual(pick("windows"), ("windows", "sata", False, True, "dxmt", True))
-        self.assertEqual(pick("windows7"), ("windows7", "sata", True, False, "none", False))
-        self.assertEqual(pick("linux"), ("linux", "virtio", False, True, "none", False))
-
-    def test_the_vm_page_always_has_3d_and_says_what_is_missing(self):
+    def test_the_vm_page_always_has_3d_and_says_what_the_workspace_lacks(self):
         off = {"graphics.enabled": False, "windows.enabled": False}
-        for settings, system, chosen, text in (
-                (self.settings(), "windows", "dxmt", ""), (self.settings(), "linux", "venus", ""), (off, "windows", "none", ""),
-                (self.settings(), "windows7", "dxmt", "Windows 7 gets no 3D"), (self.settings(), "linux", "dxmt", "for Windows 10 and 11"),
-                (self.settings(), "windows", "venus", "for Linux"), (off, "windows", "dxmt", "config graphics.windows=dxmt\n"),
-                (off, "linux", "venus", "config graphics.enabled=true\n")):
-            with self.subTest(system=system, chosen=chosen, text=text):
-                setup_lib.write_settings(self.ws, settings)
-                app, boxes = setup_page("vm", self.ws)
-                app.selected_kind = "iso"
-                boxes["#vm-system"], boxes["#vm-3d"] = SimpleNamespace(value=system), SimpleNamespace(id="vm-3d", value=chosen)
-                boxes["#vm-net"], boxes["#vm-display"] = SimpleNamespace(value=True), SimpleNamespace(id="vm-display", value="none")
-                app.on_select_changed(SimpleNamespace(select=boxes["#vm-3d"], value=chosen))
-                self.assertEqual(boxes["#vm-display"].value, "none" if chosen == "none" else "virtio-gpu", "3D needs this display")
-                self.assertEqual(boxes["#no-3d"].display, bool(text))
-                self.assertIn(text, app._no_3d())
-                app.on_select_changed(SimpleNamespace(select=boxes["#vm-display"], value="bochs"))
-                self.assertEqual(boxes["#vm-3d"].value, "none", "another display has no 3D")
+        for settings, chosen, text in ((self.settings(), "dxmt", ""), (self.settings(), "venus", ""), (off, "none", ""),
+                                       (off, "dxmt", "config graphics.windows=dxmt"), (off, "venus", "config graphics.enabled=true")):
+            for system in setup_lib.SYSTEMS:
+                with self.subTest(system=system, chosen=chosen, text=text):
+                    setup_lib.write_settings(self.ws, settings)
+                    app, boxes, pick = self.page(system)
+                    boxes["#vm-display"] = SimpleNamespace(id="vm-display", value="none")
+                    pick("#vm-3d", chosen)
+                    self.assertEqual(boxes["#vm-display"].value, "none" if chosen == "none" else "virtio-gpu", "3D needs this display")
+                    self.assertEqual(boxes["#no-3d"].display, bool(text))
+                    self.assertIn(text, app._no_3d())
+                    pick("#vm-display", "bochs")
+                    self.assertEqual(boxes["#vm-3d"].value, "none", "another display has no 3D")
 
     def test_linux_vms_stay_as_they_were(self):
         setup_lib.write_settings(self.ws, self.settings())
@@ -773,18 +772,22 @@ class WindowsTests(unittest.TestCase):
         self.assertEqual((self.ws / "vms/l/disk.raw").stat().st_size, 20 << 30)
         self.assertEqual(cfg["display"]["acceleration"], {"venus": {"enabled": True}})
 
-    def test_vm_options_that_do_not_fit_are_refused(self):
+    def test_what_the_user_sets_wins_over_the_template(self):
         setup_lib.write_settings(self.ws, {**BOTH, "graphics.windows": ["dxmt"]})
+        _, cfg, out = self.vm("a", "--os", "windows7", "--direct3d", "dxmt", "--hyperv", "--no-legacy-video", "--disk-bus", "virtio", "--driver-iso", "none")
+        self.assertEqual(cfg["display"]["acceleration"]["neptune"]["backend"], "dxmt")
+        self.assertNotIn("hyperv", cfg["machine"])
+        self.assertNotIn("legacy_video", cfg["boot"]["uefi"])
+        self.assertIn(setup_lib.WINDOWS7_NOTE, out)
+        self.assertEqual(self.vm("b", "--direct3d", "dxmt", "--legacy-video")[1]["boot"]["uefi"]["legacy_video"], True)
+        self.assertEqual(self.vm("c", "--os", "windows", "--3d")[1]["display"]["acceleration"], {"venus": {"enabled": True}})
+        text, _, out = self.vm("d", "--os", "windows", "--direct3d", "d3dmetal")      # not chosen in this workspace: the VM waits for it
+        self.assertIn(setup_lib.ROUTE_WAITS, text)
+        self.assertIn("config graphics.windows=dxmt,d3dmetal", out)
         installer = str(self.file("installer.iso", b"iso"))
-        for options, says in ((["--os", "windows", "--3d"], "--3d is for Linux"), (["--direct3d", "dxmt"], "--direct3d is for Windows"),
-                              (["--os", "windows", "--direct3d", "d3dmetal"], "config graphics.windows=dxmt,d3dmetal"),
-                              (["--os", "windows", "--direct3d", "dxmt", "--display", "bochs"], "virtio-gpu"),
-                              (["--os", "windows", "--iso-media", "disk"], "CD-ROM"),
-                              (["--os", "windows7", "--direct3d", "dxmt"], "no 3D graphics"), (["--os", "windows7", "--3d"], "no 3D graphics"),
-                              (["--os", "windows7", "--3d-disc"], "no 3D graphics"), (["--os", "windows7", "--no-display"], "without a display")):
+        for options, says in ((["--direct3d", "dxmt", "--display", "bochs"], "virtio-gpu"), (["--direct3d", "dxmt", "--3d"], "one kind of 3D")):
             rc, _, err = self.run_tool("vm", "iso", "x", "--iso", installer, "--disk-format", "raw", *options)
             self.assertEqual((rc, says in err, (self.ws / "vms/x").exists()), (1, True, False), (options, err))
-
 
 if __name__ == "__main__":
     unittest.main()

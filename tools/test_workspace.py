@@ -746,7 +746,7 @@ class SetupLibTests(unittest.TestCase):
         ])
         self.assertEqual((d.vm_kind, d.disk_bus, d.disk_format, d.display), ("debian", "mmio", "qcow2", "bochs"))
         self.assertTrue(d.tablet)
-        self.assertTrue(d.hyperv)
+        self.assertIsNone(d.hyperv, "the template says")
         self.assertTrue(d.snapshot)
         self.assertTrue(d.no_net)
 

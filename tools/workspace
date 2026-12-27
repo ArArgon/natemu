@@ -97,9 +97,9 @@ def _dispatch_vm(ws: Path, choice: dict) -> None:
         "audio": choice.get("audio"),
         "control_socket": choice.get("control_socket"),
         "fp": choice.get("fp") or "fast",
-        "hyperv": choice.get("hyperv", True),
+        "hyperv": choice.get("hyperv"),
     }
-    windows = {k: choice[k] for k in ("system", "direct3d", "driver_disc") if k in choice}
+    windows = {k: choice[k] for k in ("system", "direct3d", "driver_disc", "legacy_video") if k in choice}
     if "forwards" in choice:
         common["forwards"] = choice["forwards"]
     else:
@@ -239,15 +239,16 @@ def _add_common_vm_args(p: argparse.ArgumentParser, *, default_display: str, def
     p.add_argument(
         "--hyperv",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Hyper-V enlightenments (default: enabled; always off with --os windows7)",
+        default=None,
+        help="Hyper-V enlightenments (default: enabled, but not with --os windows7)",
     )
 
 
 def _add_windows_args(p: argparse.ArgumentParser) -> None:
     routes = [name for name, route in setup_lib.ROUTES.items() if route.offered]
     p.add_argument("--os", dest="system", choices=setup_lib.SYSTEMS, default="linux",
-                   help="the guest's system; windows (10 and 11) takes a SATA disk and attaches the driver discs the workspace has; windows7 (64-bit) takes a SATA disk and has no 3D (default: linux)")
+                   help="a template: it only sets the defaults of the other options, which win when you give them (windows is 10 and 11, windows7 the 64-bit one; default: linux)")
+    p.add_argument("--legacy-video", action=argparse.BooleanOptionalAction, default=None, help="the old video BIOS call, which Windows 7 needs to start (default: with --os windows7)")
     p.add_argument("--driver-iso", help="a second CD-ROM with drivers, or none (default: for Windows virtio-win.iso from the settings, else none)")
     p.add_argument("--direct3d", choices=(*routes, setup_lib.NO_ROUTE), default=None,
                    help="for Windows: what draws Direct3D on the Mac's GPU (default: the first one the workspace has, if any)")
@@ -440,7 +441,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "fp": args.fp,
                 "hyperv": args.hyperv,
             }
-            windows = {"system": args.system, "direct3d": args.direct3d, "driver_disc": args.driver_disc} if args.vm_kind != "debian" else {}
+            windows = {"system": args.system, "direct3d": args.direct3d, "driver_disc": args.driver_disc, "legacy_video": args.legacy_video} if args.vm_kind != "debian" else {}
             if args.vm_kind == "debian":
                 setup_lib.create_debian_vm(
                     ws,
