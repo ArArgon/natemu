@@ -490,8 +490,13 @@ def main(argv: Optional[List[str]] = None) -> int:
 
 
 if __name__ == "__main__":
-    for sig in (signal.SIGHUP, signal.SIGTERM):     # a closed terminal ends the tool as Ctrl-C does, so that it closes the disk images it opened
+    def stop(number: int, _) -> None:     # a closed terminal ends the tool as Ctrl-C does, so that it closes the disk images it opened
+        for sig in (signal.SIGHUP, signal.SIGTERM):     # and it may say so more than once
+            signal.signal(sig, signal.SIG_IGN)
+        sys.exit(128 + number)
+
+    for sig in (signal.SIGHUP, signal.SIGTERM):
         if signal.getsignal(sig) == signal.SIG_DFL:
-            signal.signal(sig, lambda number, _: sys.exit(128 + number))
+            signal.signal(sig, stop)
     sys.stdout.reconfigure(line_buffering=True)     # in order with the builds' own output, and nothing lost when `update` starts the new version
     raise SystemExit(main())

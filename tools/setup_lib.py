@@ -1,6 +1,7 @@
 """Core workspace, build, update, and VM creation helpers for tools/workspace (Python 3.9+, stdlib only)."""
 from __future__ import annotations
 
+import atexit
 import contextlib
 import filecmp
 import hashlib
@@ -555,6 +556,14 @@ def command(repo: Path, workspace: Path, rest: str) -> str:
     return f"tools/workspace {path}{rest}"
 
 
+def _for_workspace(workspace: Optional[Path], items: List[check_setup.CheckItem]) -> List[check_setup.CheckItem]:
+    """The items, with the commands in their hints as `command` writes them for this workspace."""
+    for item in items:
+        if workspace and item.hint:
+            item.hint = item.hint.replace("tools/workspace ", command(REPO, workspace, ""))
+    return items
+
+
 def _checked(key: str, value: Any) -> Any:
     """The setting's value, or an error that says what it can be."""
     default = SETTINGS[key][0]
@@ -707,7 +716,7 @@ def check(repo: Path, workspace: Optional[Path], settings: Optional[Dict[str, An
     wanted = read_settings(workspace) if workspace else {key: default for key, (default, _) in SETTINGS.items()}
     wanted.update(settings or {})
     res = check_setup.check_all(tests, graphics=wanted["graphics.enabled"], container=_builds_linux_here(repo))
-    res.items += check_windows(repo, wanted)
+    res.items += _for_workspace(workspace, check_windows(repo, wanted))
     for name in chosen_parts(wanted) if workspace else []:
         lacking = [i for i in _missing_for(res, name) if not (i.always or i.confirm)]
         if lacking and not any(i.label.startswith("python3") for i in lacking) and part_is_current(repo, workspace, name):
@@ -733,7 +742,11 @@ def check(repo: Path, workspace: Optional[Path], settings: Optional[Dict[str, An
 Ask = Callable[[str], Optional[bool]]     # a question whose answer is no unless the user says yes; None when nobody can answer
 
 
-class Declined(SetupError):
+class Refused(SetupError):
+    """A toolkit that is not used, however often it is tried: it is the wrong one."""
+
+
+class Declined(Refused):
     """The user said no to a licence, or to a version that natemu does not support."""
 
 
@@ -741,7 +754,7 @@ def take_in(repo: Path, workspace: Path, ask: Ask) -> None:
     """Copy the files that the settings name into the workspace and name the copies there. It comes before a build, because Apple's disk image has
     questions for the user. A file that is not there or not the right one is left to the check, which says so."""
     settings = read_settings(workspace)
-    for item in check_files(repo, settings):
+    for item in _for_workspace(workspace, check_files(repo, settings)):
         key, given, kept = item.setting, Path(settings[item.setting]), workspace.resolve() / SUPPLIED / KEPT[item.setting]
         if not (item.ok or item.image or item.confirm):
             continue
@@ -753,10 +766,12 @@ def take_in(repo: Path, workspace: Path, ask: Ask) -> None:
                 done = _take_toolkit(workspace, given, kept, ask)
             else:
                 done = given == kept or _take_file(given, kept)
-        except Declined as exc:
-            print(f"{exc} This toolkit is not used." + (" The one that the workspace has stays." if kept.exists() else " Direct3D with D3DMetal is left out, and the rest goes on.")
-                  + f"\nTo be asked again: {command(repo, workspace, f'config {key}={shlex.quote(str(given))}')}")
+        except Refused as exc:
             write_settings(workspace, {key: str(kept) if kept.exists() else ""})
+            has = read_settings(workspace)[key]     # with the one that a workspace from before take_in was built with
+            again, file = ("be asked again", shlex.quote(str(given))) if isinstance(exc, Declined) else ("give another file", "PATH")
+            print(f"{exc} This toolkit is not used." + (" The one that the workspace has stays." if has else " Direct3D with D3DMetal is left out, and the rest goes on.")
+                  + f"\nTo {again}: {command(repo, workspace, f'config {key}={file}')}")
             continue
         except (SetupError, OSError) as exc:
             print(f"{given} could not be copied into the workspace: {exc}")
@@ -788,20 +803,21 @@ def _take_toolkit(workspace: Path, given: Path, kept: Path, ask: Ask) -> bool:
     """D3DMetal.framework alone, from Apple's disk image or a folder. False when a question has nobody to answer it."""
     note = kept.with_name(f"{kept.name}.from")     # which disk image it came from, so that the same one is not opened again
     image = _sha256(given)
-    if image and kept.is_dir() and note.is_file() and note.read_text(encoding="utf-8") == image:
+    look = lambda folder, name="": check_setup.toolkit_item(str(folder), read_settings(workspace)["graphics.unsupported_toolkit"], name)
+    if image and note.is_file() and note.read_text(encoding="utf-8") == image and look(kept).ok:
         return True
     with _toolkit_in(given, ask) if image else contextlib.nullcontext(given) as framework:
-        item = check_setup.toolkit_item(str(framework), read_settings(workspace)["graphics.unsupported_toolkit"], str(given))
+        item = look(framework, str(given))
         if item.confirm:
             yes = ask(f"{item.detail} Proceed at your own risk?")
             if yes is None:
-                print(check_setup.text(item.lines()))
+                print(check_setup.text(_for_workspace(workspace, [item])[0].lines()))
                 return False
             if not yes:
                 raise Declined(f"You chose not to go on with {item.confirm}.")
             write_settings(workspace, {"graphics.unsupported_toolkit": item.confirm})
         elif not item.ok:
-            raise SetupError(item.detail)
+            raise Refused(f"{item.detail}.")
         if framework == kept:
             return True
         kept.parent.mkdir(parents=True, exist_ok=True)
@@ -810,6 +826,8 @@ def _take_toolkit(workspace: Path, given: Path, kept: Path, ask: Ask) -> bool:
             for left in (new, old):
                 shutil.rmtree(left, ignore_errors=True)
             _run(["ditto", str(framework), str(new)])
+            if not look(new).ok:     # ditto says that the disk is full, and still ends with 0
+                raise SetupError("the copy is not whole. Is the disk full?")
             note.unlink(missing_ok=True)
             if kept.exists():
                 kept.rename(old)
@@ -836,7 +854,7 @@ def _toolkit_in(image: Path, ask: Ask, nested: bool = True) -> Iterator[Path]:
             with _toolkit_in(inner[0], ask, nested=False) as framework:
                 yield framework
         else:
-            raise SetupError(f"there is no D3DMetal.framework in {image.name}")
+            raise Refused(f"There is no D3DMetal.framework in {image.name}.")
 
 
 def _where_open(image: Path) -> Optional[Tuple[str, str]]:
@@ -851,14 +869,27 @@ def _where_open(image: Path) -> Optional[Tuple[str, str]]:
 @contextlib.contextmanager
 def _opened(image: Path, ask: Ask) -> Iterator[Path]:
     """What is in a disk image, as a folder: read-only, not shown in the Finder, and closed at the end whatever happens. One that the user has open is used
-    as it is and stays open."""
+    as it is and stays open; its licence is asked about all the same, because hdiutil may have opened it without a word."""
+    licence = _agree(image, ask)
     there = _where_open(image)
     if there and there[1]:
         yield Path(there[1])
         return
-    licence = _agree(image, ask)
     print(f"Opening {image.name} ...", flush=True)
     folder = Path(tempfile.mkdtemp(prefix="natemu-image-")).resolve()
+
+    def close() -> None:
+        before = {s: signal.signal(s, signal.SIG_IGN) for s in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)}     # a second one must not leave it open
+        try:
+            left = _where_open(image)
+            if left and subprocess.run(["hdiutil", "detach", left[0]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+                subprocess.run(["hdiutil", "detach", "-force", left[0]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            with contextlib.suppress(OSError):
+                folder.rmdir()
+        finally:
+            for s, handler in before.items():
+                signal.signal(s, handler)
+    atexit.register(close)     # a signal that comes while the `with` ends can skip the `finally` below
     try:
         # With a licence hdiutil gets the terminal, because it may ask as well. (No checksums: what counts is Apple's signature on the framework.)
         r = subprocess.run(["hdiutil", "attach", str(image), "-readonly", "-nobrowse", "-noautoopen", "-noverify", "-mountpoint", str(folder)],
@@ -869,15 +900,8 @@ def _opened(image: Path, ask: Ask) -> Iterator[Path]:
             raise SetupError(f"{image.name} cannot be opened: {(r.stderr.strip().splitlines() or ['no reason given'])[-1]}")
         yield folder
     finally:
-        before = signal.signal(signal.SIGINT, signal.SIG_IGN)     # a second Ctrl-C must not leave it open
-        try:
-            left = _where_open(image)
-            if left and subprocess.run(["hdiutil", "detach", left[0]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
-                subprocess.run(["hdiutil", "detach", "-force", left[0]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            with contextlib.suppress(OSError):
-                folder.rmdir()
-        finally:
-            signal.signal(signal.SIGINT, before)
+        close()
+        atexit.unregister(close)
 
 
 def _agree(image: Path, ask: Ask) -> bool:
@@ -890,13 +914,13 @@ def _agree(image: Path, ask: Ask) -> bool:
         try:
             parts = plistlib.loads(f.read(int.from_bytes(end[224:232], "big")))["resource-fork"]
         except (ValueError, KeyError, plistlib.InvalidFileException):
-            raise SetupError(f"{image.name}: cannot tell whether it has a licence") from None
+            raise Refused(f"{image.name}: cannot tell whether it has a licence.") from None
     if "TEXT" in parts or not {"LPic", "RTF "} & set(parts):
         return "TEXT" in parts
     texts = [subprocess.run(["textutil", "-stdin", "-stdout", "-format", "rtf", "-convert", "txt", "-encoding", "UTF-8"], input=p["Data"], stdout=subprocess.PIPE).stdout.decode()
              for p in parts.get("RTF ", [])]
     if not texts or not all(t.strip() for t in texts):
-        raise SetupError(f"{image.name} has a licence that cannot be shown here. Open it in the Finder, and give the D3DMetal.framework folder that is in it")
+        raise Refused(f"{image.name} has a licence that cannot be shown here. Open it in the Finder, and give the D3DMetal.framework folder that is in it.")
     print(f"{image.name} comes with a licence. Read it (space: the next page, q: the end), then say whether you agree.", flush=True)
     text = "\n".join(textwrap.fill(line, 78) for t in texts for line in t.splitlines()) + "\n"
     if subprocess.run("${PAGER:-more}", shell=True, input=text, text=True).returncode:
