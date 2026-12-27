@@ -1,4 +1,4 @@
-// 80-bit x87 (prototype): what generated code's inline sequences (tools/fexc/shim/f80.S) leave to the resident, and the D9 helper
+// 80-bit x87: what generated code's inline sequences (tools/fexc/shim/f80.S) leave to the resident, and the D9 helper
 // instructions, on SoftFloat's extFloat80 and the 128-bit cephes functions of the FEX tree. Flags are the exception word's (FPSR order).
 #include "platform.h"
 #include "softfloat.h"

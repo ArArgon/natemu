@@ -5420,13 +5420,13 @@ pub const FCW_MASKS: u64 = 0x3f;
 /// Bit 32 of fexc's `--x87-fpcr` value: without AFP the x87 FPCR can be 0 (nearest rounding, no AH/NEP), which `--x87-fpcr`
 /// would read as "none". [`x87_fpcr`] sets it then (only with `no_afp`); the shim loads the low 32 bits.
 pub const X87_FPCR_EXPLICIT: u64 = 1 << 32;
-/// The FPCR x87 arithmetic runs under for `fcw` (I6): AH and NEP as for SSE (clear with `no_afp`), RMode from FCW.RC (bits
+/// The FPCR x87 arithmetic runs under for `fcw` (I6): AH as for SSE (clear with `no_afp`), RMode from FCW.RC (bits
 /// 11:10, the same encoding as MXCSR.RC), no flush to zero; 0 when it equals MXCSR's ([`fpcr`]), which blocks are entered
 /// with. With `no_afp` a word that differs carries [`X87_FPCR_EXPLICIT`], so it is never 0 (a bare 0 would be that "equal").
 /// M2 task 4: 0 too on a host with AFP while every x87 exception is masked: translated code then switches FPCR once per run of
 /// x87 instructions and makes the word from FCW.RC as it is when the run starts (tools/fexc/shim/fexc_hook.h, "x87 runs"), so
-/// neither the rounding control nor MXCSR's flush bits key the code, and FLDCW is translated. Fast x87 without AFP: the same
-/// on a host without AFP in fast mode (fexc's `FexcX87Exact`: only accurate mode keeps the per-operation wrapper there).
+/// neither the rounding control nor MXCSR's flush bits key the code, and FLDCW is translated. Fast x87
+/// without AFP: the same.
 pub const fn x87_fpcr(fcw: u64, mxcsr: u64, no_afp: bool, mode: u64) -> u64 {
     // (80-bit x87 runs in integer registers: no FPCR.)
     if x87_80_key(mode) != 0 || x87_unmasked(fcw) == 0 {

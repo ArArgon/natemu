@@ -141,7 +141,7 @@ def cases(*, reference_control=False):
 
     def add(name, insn, *, base=tls, limit=3, access=0xf3, flags=4, segment='fs', prefix='', success=False,
             xmm1=INITIAL, xmm3=MASK, memory=VALUE, selector=0x2b, cpl3_mode=32, after_load='', mapped=(),
-            kernel_setup='', enter_flags=2, fault=13, ecx=None, eax=None, reload_limit=None, retry_regs=None, rflags=None, captured=None, error=0, cr2=CR2, after_trap=False, firmware=None, refuse=None, strict=False, fills=None, undefined_af=False, flags_mask=0x10ed5, production=False, frame_alias=None, require_link=False, ymm1_high=None, fp_controls=None, checks=None, whole_blocks=False):
+            kernel_setup='', enter_flags=2, fault=13, ecx=None, eax=None, reload_limit=None, retry_regs=None, rflags=None, captured=None, error=0, cr2=CR2, after_trap=False, firmware=None, refuse=None, strict=False, fills=None, undefined_af=False, flags_mask=0x10ed5, production=False, frame_alias=None, require_link=False, ymm1_high=None, fp_controls=None, checks=None):
         raw = descriptor(base, limit, access, flags)
         setup = (f'    mov rax, {raw:#x}\n    mov [{C.F["g"] + 0x28:#x}], rax\n'
                  '    mov rax, cr4\n    bts rax, 9\n    bts rax, 18\n    mov cr4, rax\n'
@@ -219,8 +219,6 @@ def cases(*, reference_control=False):
             expected[C.LOG] = struct.pack('<Q', 3)
         if production:
             prog['production_admission'] = True
-        if whole_blocks:
-            prog['whole_blocks'] = True   # not also one instruction per block
         if checks is not None:
             prog['segment_checks'] = [checks]   # operand checks the resident decides (0: all passed inline)
         if frame_alias is not None:
@@ -1157,7 +1155,7 @@ def cases(*, reference_control=False):
         return VALUE[:1] + (value & 0xffffffff).to_bytes(4, 'little') + VALUE[5:]
 
     regs = '    mov eax, 0x10\n    mov ecx, 0x01020304\n    cmp al, al\n    stc\n'
-    big = 2**53 + 1   # not a double: only the FILD m64, FISTP m64 pair's kept integer stores it exactly
+    big = 2**53 + 1   # not a double: only the integer kept beside it stores it exactly
     fild = (f'    fninit\n    mov dword [{C.W + 0x50:#x}], {big & 0xffffffff:#x}\n    mov dword [{C.W + 0x54:#x}], {big >> 32:#x}\n'
             f'    fild qword [{C.W + 0x50:#x}]\n')
     for name, insn, result, extra in [
@@ -1184,15 +1182,14 @@ def cases(*, reference_control=False):
         ('fild-fistp', 'fistp qword [fs:edi]', big.to_bytes(8, 'little') + VALUE[8:], dict(last=7, pre=fild)),
     ]:
         last, prefix = extra.get('last', 4), regs + extra.get('pre', '')
-        # (The x87 integer pair is formed in ordinary blocks only: alone in a block, FISTP converts the reduced-precision value.)
-        add(f'fs-generic-{name}', insn, limit=last, success=True, prefix=prefix, memory=result, checks=0, whole_blocks=name == 'fild-fistp')
+        add(f'fs-generic-{name}', insn, limit=last, success=True, prefix=prefix, memory=result, checks=0)
         frame = {C.REC + 0x28: struct.pack('<Q', extra['esp'])} if 'esp' in extra else None
         add(f'fs-generic-{name}-over', insn, limit=last - 1, prefix=prefix, rflags=0x10045, eax=extra.get('eax', 0x10),
             ecx=0x01020304, captured=frame, checks=1)
     # The FISTP of the pair faults at its operand check twice (the table is edited, then FS reloaded) and is retried:
     # the integer the FILD read is stored exactly.
     add('fs-generic-fild-fistp-retried', 'fistp qword [fs:edi]', limit=6, reload_limit=7, success=True, prefix=regs + fild,
-        memory=big.to_bytes(8, 'little') + VALUE[8:], retry_regs={C.REC + 0x48: struct.pack('<I', 0x01020304)}, whole_blocks=True)
+        memory=big.to_bytes(8, 'little') + VALUE[8:], retry_regs={C.REC + 0x48: struct.pack('<I', 0x01020304)})
     # Near indirect CALL and JMP read their target through the segment before anything else.
     for name, insn in [('call', 'call [fs:edi+1]'), ('jmp', 'jmp [fs:edi+1]')]:
         add(f'fs-generic-{name}-over', insn, prefix=regs, rflags=0x10045, eax=0x10, ecx=0x01020304, checks=1)

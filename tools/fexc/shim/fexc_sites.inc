@@ -210,7 +210,7 @@ bool Arm64JITCore::FexcX87Op(const IR::IROp_Header* IROp) {   // (the ops: FexcX
 // M2 task 4 (fexc_hook.h, "x87 runs"): whether x87 ops run in runs here; the start and the end of a run (x0 and x1 are free
 // before an op). `fexc_x87_run`: what is known at the emit cursor, FEXC_RUN_CLOSED, _OPEN, or (32-bit code, at an IR block's
 // start) _UNKNOWN: the run byte says, and the start or end is skipped by a branch when it is already so.
-static bool FexcX87Runs() { return fexc_slice1 && !FexcX87Exact() && uint64_t(fexc_x87_unmasked) == 0; }
+static bool FexcX87Runs() { return fexc_slice1 && uint64_t(fexc_x87_unmasked) == 0; }
 // M2 task 4, lazy x87 flags (fexc_hook.h): FPSR's flags of the run or-ed into the x87 exception word (x0 = FPSR's flag byte after).
 static void FexcX87FoldWords(Arm64JITCore& J) {
   J.mrs(TMP1, ARMEmitter::SystemRegister::FPSR);

@@ -429,9 +429,8 @@ constexpr uint32_t FEXC_SIMD_FLAGS = 0x3f0 + 33, FEXC_X87_PENDING = 0x3f0 + 34;
 // A stack fault drops its instruction's own flags; inside a run they stay in FPSR, but with AFP the only flag such an
 // instruction's ops can raise is IOC (an SNaN beside the substituted QNaN, a compare or integer conversion of it), and the
 // stack fault itself sets IE, so nothing changes. An instruction converting an m32 operand has a DE fix-up that reads its
-// own ops' DZC and IDC: it clears FPSR first when the run left one of them set. Kept per op, as before: unmasked exceptions,
-// and accurate mode on a host without AFP (its NaN and DE fix-ups read each op's flags; fast mode there runs in runs and
-// does without them: FexcX87Exact below, docs/restructure/m2-fast-x87-findings.md).
+// own ops' DZC and IDC: it clears FPSR first when the run left one of them set. Kept per op, as before: unmasked exceptions
+// (docs/restructure/m2-fast-x87-findings.md).
 // 64-bit code: a run ends at its IR block's end (every block of SSE code is entered with FPSR holding MXCSR's flags, as
 // before, and no SSE code changes). 32-bit code, where x87 is the usual floating point: a run stays open across blocks (links
 // and the dispatcher's hits keep FPSR, FPCR and the byte), each IR block's first x87 op asking the byte whether to start one
@@ -439,7 +438,7 @@ constexpr uint32_t FEXC_SIMD_FLAGS = 0x3f0 + 33, FEXC_X87_PENDING = 0x3f0 + 34;
 // the resident starts closed (FPSR clear, MXCSR's FPCR, the byte 0), and every change of mode or identity is one.
 // ponytail: 64-bit code pays two FPSR writes per block with x87; the 32-bit scheme there would put the load and branch in
 // every block of SSE code.
-// The cast fix (M2 task 4): a run's FPCR is made from FCW.RC when the run starts (AH and NEP, RMode from RC, no flush to
+// The cast fix (M2 task 4): a run's FPCR is made from FCW.RC when the run starts (AH, RMode from RC, no flush to
 // zero), so x87 rounding is honoured per run whatever MXCSR says and the rounding control is no part of the code identity;
 // FLDCW is translated when it keeps the exception masks (`FexcFldcwInline`): it ends the run and stores the word.
 constexpr uint32_t FEXC_X87_RUN = 0x3f0 + 36, FEXC_X87_FPCR = 0xb0;
@@ -453,13 +452,10 @@ constexpr uint32_t FEXC_CR8 = 0xb5, FEXC_IRR_ANY = 0xb6;   // CPL-0 cached TPR (
 // one whose floating-point op comes before a fault site of its own (the narrowing stores: fexc_x87_hold, checked when a site
 // is recorded), and one with a stack check (FexcX87Hold, FexcX87Release: after a stack fault FPSR's flags are the saved ones
 // again). At a bank inside a run the resident takes the saved byte when bit 5 is set, else FPSR.
-// Fast x87 without AFP: a host without AFP keeps the per-op wrapper (its NaN fix-up and software DE read each op's flags) in
-// accurate mode only; fast mode there runs x87 as a host with AFP does, with the deviations of docs/design/floating-point.md.
-// (`fexc_accurate` is read only without AFP, so no answer of a host with AFP depends on it.) 80-bit x87 needs no wrapper: its
+// Fast x87 runs the same way with and without AFP, with the deviations of docs/design/floating-point.md. 80-bit x87 needs no run: its
 // operations write the exception word themselves, and FPCR and FPSR play no part in them.
-inline bool FexcX87Exact() { return fexc_no_afp && fexc_accurate && !fexc_x87_80; }
 // (80-bit x87, whose flags are not FPSR's: not in a step unit, where a stack fault drops the instruction's own flags.)
-inline bool FexcX87Lazy() { return fexc_slice1 && !FexcX87Exact() && uint64_t(fexc_x87_unmasked) == 0 && !(fexc_x87_80 && fexc_step_unit); }
+inline bool FexcX87Lazy() { return fexc_slice1 && uint64_t(fexc_x87_unmasked) == 0 && !(fexc_x87_80 && fexc_step_unit); }
 inline bool FexcX87TrapFlags() {
   return fexc_slice1 && fexc_bits32 && !fexc_step_unit && fexc_fp_trap_flags &&
          fexc_no_afp && !fexc_accurate && uint64_t(fexc_x87_unmasked) == 0 &&
@@ -493,7 +489,7 @@ inline bool fexc_x87_hold_wanted = false, fexc_x87_held = false, fexc_x87_fp_see
 // A fault point after a floating-point op of its own x87 instruction that fexc_x87_hold does not list (none known): the unit is
 // compiled again with every x87 instruction held (fexc.cpp), which is exact for any form.
 inline bool fexc_x87_hold_missing = false, fexc_x87_hold_all = false;
-inline bool FexcFldcwInline() { return fexc_slice1 && !fexc_step_unit && !FexcX87Exact() && uint64_t(fexc_x87_unmasked) == 0; }
+inline bool FexcFldcwInline() { return fexc_slice1 && !fexc_step_unit && uint64_t(fexc_x87_unmasked) == 0; }
 inline bool FexcLdmxcsrInline() { return fexc_slice1 && !fexc_step_unit; }
 enum : int { FEXC_RUN_CLOSED, FEXC_RUN_OPEN, FEXC_RUN_UNKNOWN };
 // fexc_x87_run_entry: what it is at the unit's entry (a JIT attempt that starts over starts from it again).

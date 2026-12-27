@@ -1,5 +1,5 @@
 .text
-// 80-bit x87 operations for ordinary numbers and zeros, FCW round-to-nearest and 64-bit precision (natemu prototype).
+// 80-bit x87 operations for ordinary numbers and zeros, FCW round-to-nearest and 64-bit precision.
 // Forward branches only. x0-x3 and T0-T5 are written; x28 is the guest-state page. In v0, v1; out v0 (or x0).
 // Each op: falls out at its end when done; branches to its SLOW label otherwise (nothing written before that but scratch).
 #ifndef T0

@@ -1755,9 +1755,7 @@ def segment_runs(a, qemu, report, failures, progs):
                 if name in QEMU_DIFFERS: entry['qemu_differs'] = QEMU_DIFFERS[name]
                 else: failures.append(f"{name}: QEMU {qf}, segment_model permits {sorted(permitted, key=str)}")
             elif name in QEMU_DIFFERS: failures.append(f'{name}: listed in QEMU_DIFFERS but QEMU is permitted')
-        # (`whole_blocks`: a program about something natemu does within one block, as the FILD m64, FISTP m64 pair, which one
-        # instruction per block does not keep exact: the recorded x87-in-doubles deviation.)
-        for limit in ([],) if prog['params'].get('whole_blocks') else ([], [1]):
+        for limit in ([], [1]):
             rc, out, err = run_one(a, natemu_smp.smp_description(prog), f"{name}{'-1' if limit else ''}", limit)
             if rc:
                 diffs = [f'driver exit {rc}: {err.strip()[-300:]}']
@@ -1943,9 +1941,7 @@ def cmd_system(a):
             entry['modes_model'] = (model_profile, last['vector'])
             if last['vector'] != faults[0][0]:
                 failures.append(f"{name}: modes_model profile {model_profile} gives vector {last['vector']}")
-        # (`whole_blocks`: a program about something natemu does within one block, as the FILD m64, FISTP m64 pair, which one
-        # instruction per block does not keep exact: the recorded x87-in-doubles deviation.)
-        for limit in ([],) if prog['params'].get('whole_blocks') else ([], [1]):
+        for limit in ([], [1]):
             rc, out, err = run_one(a, natemu_smp.smp_description(prog), f"{name}{'-1' if limit else ''}", limit)
             if rc:
                 diffs = [f'driver exit {rc}: {err.strip()[-300:]}']
@@ -2646,7 +2642,7 @@ def work(a):
         import compat_limits, compat_smp_limits
         found = {}                          # two programs of one name are one check, as they always were
         for p, expected in (compat_smp_limits if a.mode == 'compat-smp-limits' else compat_limits).cases():
-            for limit in (([],) if p.get('whole_blocks') else ([], [1])) if chosen([p]) else ():
+            for limit in ([], [1]) if chosen([p]) else ():
                 found.setdefault(f"{p['name']}/{limit[0] if limit else 'default'}", []).append((p, expected, [limit]))
         for name, runs in found.items(): yield name, (), runs
     elif a.mode == 'coherence':

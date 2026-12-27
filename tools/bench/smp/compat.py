@@ -828,7 +828,7 @@ INT64_USER = REGS32 + f"""    fninit
 .max: dq 0x7fffffffffffffff
 """
 # The same store, with another address space between the fault and the instruction's second run (the security review of
-# the kept integer): the #PF handler maps the page, copies the top-level table to a free page and loads CR3 with it (another
+# x87 integer copies): the #PF handler maps the page, copies the top-level table to a free page and loads CR3 with it (another
 # process at the same addresses), replaces ST(0) by 2^62 itself, the double that 2^62 + 1 also converts to, and returns to
 # the same FISTP. It must store 2^62, the register's value, not the integer kept for the first address space.
 INT64_SPACE = f"""    cmp qword [rsp], 14
@@ -856,7 +856,7 @@ INT64_SPACE_USER = REGS32 + f"""    fninit
     int 0x80
 .odd: dq 0x4000000000000001
 """
-# The review of the kept integer, two cases.
+# The review of x87 integer copies, two cases.
 # (1) An entry that was used does not come back: the #PF handler loads CR3 again each time (a kernel with page-table
 # isolation does at every return). The FISTP's second run stores the kept 2^62 + 1; later the same FISTP is reached by a
 # jump, starting a block, with 2^62 in ST(0) (the double 2^62 + 1 was held as) after another fault: it stores 2^62.
@@ -921,7 +921,7 @@ INT64_AGAIN_USER = REGS32 + f"""    fninit
 # Three ways to save and restore: FXSAVE/FXRSTOR, XSAVE/XRSTOR, XSAVEOPT/XRSTOR. (FILD of 2^62 + 1 sets PE here: FNCLEX.) Then,
 # in user mode: the same double loaded again after the kept integer was used is saved as the double (FXSAVE); and an image
 # with the 80-bit 2^62 + 1 in ST(0) that the program restores itself, pops and replaces by the double 2^62 is saved as
-# 2^62 (a restore in user mode keeps no integer).
+# 2^62 (the restored integer went with its register).
 INT64_SAVED = lambda save, restore: _PF + f"""    mov eax, 7
     xor edx, edx
     {save} [{LOW1:#x}]
@@ -1135,16 +1135,16 @@ def positive32():
             program('c32-x87@1', X87_BODY, X87_USER, X87_MEMORY),
             program('c32-x87-depth@1', X87_BODY, DEPTH_USER, [P.zero(R, 0x100)]),
             program('c32-x87-int64@1', GATES + UNMAP + X87_BODY[:X87_BODY.index(ENTER())] + ENTER() + handlers(END + MAP + RESUME, **vec),
-                    INT64_USER, [P.zero(VPAGE, 0x1000), P.zero(XPAGE, 0x1000)], params={'whole_blocks': True}, log=0x1000),
+                    INT64_USER, [P.zero(VPAGE, 0x1000), P.zero(XPAGE, 0x1000)], log=0x1000),
             program('c32-x87-int64-space@1', GATES + UNMAP + X87_BODY[:X87_BODY.index(ENTER())] + ENTER() + handlers(END + INT64_SPACE + RESUME, **vec),
-                    INT64_SPACE_USER, [P.zero(VPAGE, 0x1000), P.zero(XPAGE, 0x1000)], params={'whole_blocks': True}, log=0x1000),
+                    INT64_SPACE_USER, [P.zero(VPAGE, 0x1000), P.zero(XPAGE, 0x1000)], log=0x1000),
             program('c32-x87-int64-again@1', GATES + UNMAP + X87_BODY[:X87_BODY.index(ENTER())] + ENTER() + handlers(END + INT64_AGAIN + RESUME, **vec),
-                    INT64_AGAIN_USER, [P.zero(VPAGE, 0x1000), P.zero(XPAGE, 0x1000)], params={'whole_blocks': True}, log=0x1000),
+                    INT64_AGAIN_USER, [P.zero(VPAGE, 0x1000), P.zero(XPAGE, 0x1000)], log=0x1000),
             program('c32-x87-int64-cross@1', GATES + UNMAP + X87_BODY[:X87_BODY.index(ENTER())] + ENTER() + handlers(END + MAP + RESUME, **vec),
-                    INT64_CROSS_USER, [P.zero(VPAGE, 0x1000), P.zero(XPAGE, 0x1000)], params={'whole_blocks': True}, log=0x1000),
+                    INT64_CROSS_USER, [P.zero(VPAGE, 0x1000), P.zero(XPAGE, 0x1000)], log=0x1000),
             *[program(f'c32-x87-int64-saved-{save}@1', GATES + UNMAP + X87_BODY[:X87_BODY.index(ENTER())] + ENTER() +
                       handlers(END + INT64_SAVED(save, restore) + RESUME, **vec),
-                      INT64_SAVED_USER, [P.zero(VPAGE, 0x1000), P.zero(XPAGE, 0x1000)], params={'whole_blocks': True}, log=0x1000)
+                      INT64_SAVED_USER, [P.zero(VPAGE, 0x1000), P.zero(XPAGE, 0x1000)], log=0x1000)
               for save, restore in (('fxsave', 'fxrstor'), ('xsave', 'xrstor'), ('xsaveopt', 'xrstor'))],   # (XSAVEC: the pinned QEMU's run of it fails)
             program('c32-x87-faults@1', GATES + UNMAP + X87_BODY[:X87_BODY.index(ENTER())] + ENTER() + handlers(END + MAP + RESUME, **vec),
                     X87FAULT_USER, [P.zero(VPAGE, 0x1000), P.zero(XPAGE, 0x1000)], log=0x1000),
