@@ -63,9 +63,9 @@ DISPLAY_OPTIONS: List[Tuple[str, str]] = [
 SYSTEM_OPTIONS: List[Tuple[str, str]] = [("Linux", "linux"), ("Windows", "windows")]
 OFFERED = {name: route for name, route in setup_lib.ROUTES.items() if route.offered}
 FILES = {"files.virtio_iso": "virtio-win.iso", "files.microsoft_wdk": "Microsoft WDK", "files.microsoft_sdk": "Microsoft SDK",
-         "files.apple_toolkit": "D3DMetal.framework"}
-ASKED = {"files.virtio_iso": "virtio-win.iso", "files.microsoft_wdk": "the .nupkg file, as downloaded", "files.microsoft_sdk": "the .nupkg file, as downloaded",
-         "files.apple_toolkit": "the D3DMetal.framework folder, or the folder it is in"}
+         "files.apple_toolkit": "Game Porting Toolkit"}
+ASKED = {"files.virtio_iso": "virtio-win.iso, as downloaded", "files.microsoft_wdk": "the .nupkg file, as downloaded", "files.microsoft_sdk": "the .nupkg file, as downloaded",
+         "files.apple_toolkit": "Game_Porting_Toolkit_3.0.dmg, as downloaded"}
 FP_OPTIONS: List[Tuple[str, str]] = [
     ("Fast (default)", "fast"),
     ("Accurate (strict x87/SSE)", "accurate"),
@@ -236,7 +236,7 @@ class SetupApp(App):
         """Bring the whole settings part up to date with its answers: what is asked, each file's state, and what is missing."""
         answers = self._answers()
         routes, graphics, windows = setup_lib.direct3d_routes(answers), answers["graphics.enabled"], answers["windows.enabled"]
-        items = setup_lib.check_windows(setup_lib.REPO, self.initial_workspace, answers)
+        items = setup_lib.check_windows(setup_lib.REPO, answers)
         risky = next((i.confirm for i in items if i.confirm), None)
         if risky and risky != self.risky:     # a yes is for one version only
             self.risky = risky
@@ -244,7 +244,7 @@ class SetupApp(App):
                 self.query_one("#set-risk", Checkbox).value = False
         if risky and self.query_one("#set-risk", Checkbox).value:
             answers["graphics.unsupported_toolkit"] = risky
-            items = setup_lib.check_windows(setup_lib.REPO, self.initial_workspace, answers)
+            items = setup_lib.check_windows(setup_lib.REPO, answers)
         self.answers, self.windows_items = answers, items
 
         self.query_one("#group-windows").display = windows
@@ -254,8 +254,11 @@ class SetupApp(App):
         self.query_one("#group-d3dmetal").display = "d3dmetal" in routes
         self.query_one("#set-risk").display = bool(risky)
         for item in items:
+            if item.image:     # what is left to do comes after this page
+                item.ok, item.warn, item.hint = True, True, None
             if item.setting:
-                state = Text("✓ the right one", "green") if item.ok and not item.warn else Text(f"{'!' if item.ok else '✗'} {item.detail}", "yellow" if item.ok else "red")
+                good = "the workspace has it; the download may go" if f"/{setup_lib.SUPPLIED}/" in item.detail else "the right one"
+                state = Text(f"✓ {good}", "green") if item.ok and not item.warn else Text(f"{'!' if item.ok else '✗'} {item.detail}", "yellow" if item.ok else "red")
                 self.query_one("#state-" + item.setting.replace(".", "-"), Static).update(state)
 
         groups = ("build", "guided", "vms", *(["graphics"] if graphics else []))

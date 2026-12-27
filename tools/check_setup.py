@@ -60,6 +60,7 @@ class CheckItem:
     warn: bool = False        # with ok: works, or is needed only sometimes; the detail says what to know
     setting: Optional[str] = None     # the setting that holds the file's path
     confirm: Optional[str] = None     # a version of Apple's toolkit that waits for the user's yes
+    image: bool = False       # Apple's toolkit as a disk image that setup_lib.take_in has not opened yet
     always: bool = False      # needed to run a part too, not only to build it
 
     def lines(self) -> List[Line]:
@@ -369,9 +370,9 @@ def virtio_item(path: str) -> CheckItem:
                       "not chosen; without them Windows has no network, because natemu's only network card is a virtio one", ("virtio-win.iso", VIRTIO_WIN), _not_virtio_win)
 
 
-def check_windows(settings: Dict[str, Any], packages: Dict[str, Any], routes: Sequence[str], toolkit: Optional[Path], macos: str) -> List[CheckItem]:
-    """What Windows guests and these Direct3D routes need. `packages`: Microsoft's, from the driver's pins.toml; `toolkit`: the copy the
-    workspace has, to use when the settings' own is gone. A few file reads and one short command: the pages run it at every change."""
+def check_windows(settings: Dict[str, Any], packages: Dict[str, Any], routes: Sequence[str], macos: str) -> List[CheckItem]:
+    """What Windows guests and these Direct3D routes need. `packages`: Microsoft's, from the driver's pins.toml. A few file reads and one short
+    command: the pages run it at every change."""
     items = [virtio_item(settings["files.virtio_iso"])]
     if not routes:
         return items
@@ -397,38 +398,49 @@ def check_windows(settings: Dict[str, Any], packages: Dict[str, Any], routes: Se
     if "dxmt" in routes:
         formula("llvm@15", "dxmt", "DXMT is built with it")
     if "d3dmetal" in routes:
-        items.append(_toolkit(settings, toolkit))
+        items.append(toolkit_item(settings["files.apple_toolkit"], settings["graphics.unsupported_toolkit"]))
         rosetta = query(["arch", "-x86_64", "/usr/bin/true"], time.monotonic() + COMMAND_TIMEOUT)[1]
         items.append(CheckItem("Rosetta", rosetta in (None, NO_ANSWER), rosetta if rosetta == NO_ANSWER else "not found; D3DMetal 3.0 is Intel code" if rosetta else "installed",
                                "d3dmetal", command="softwareupdate --install-rosetta", warn=rosetta == NO_ANSWER, always=True))
     return items
 
 
-def _toolkit(settings: Dict[str, Any], copy: Optional[Path]) -> CheckItem:
-    chosen = settings["files.apple_toolkit"]
-    path = copy if copy and not os.path.exists(chosen) else Path(chosen) if chosen else None
-    item = CheckItem("Apple's D3DMetal.framework", False, "not chosen; see below", "d3dmetal", setting="files.apple_toolkit",
-                     download=("Apple's Game Porting Toolkit 3.0 (open it and agree to Apple's licence; D3DMetal.framework is in it)", APPLE_TOOLKIT))
-    if not path:
+def is_disk_image(path: Path) -> bool:
+    """Whether it is one of Apple's disk images, and all of it: what they are known by stands at the end."""
+    with open(path, "rb") as f:
+        f.seek(max(0, path.stat().st_size - 512))
+        return f.read(4) == b"koly"
+
+
+def toolkit_item(chosen: str, accepted: str, name: str = "") -> CheckItem:
+    """Apple's toolkit: its disk image, or a D3DMetal.framework. `accepted`: the version the user takes at their own risk; `name`: what to call it."""
+    path, name = Path(chosen), name or chosen
+    item = CheckItem("Apple's Game Porting Toolkit", False, "not chosen; see below", "d3dmetal", setting="files.apple_toolkit",
+                     download=("Game_Porting_Toolkit_3.0.dmg, Apple's Game Porting Toolkit 3.0 (leave it closed: this tool opens it and shows you Apple's licence)", APPLE_TOOLKIT))
+    if not chosen:
+        return item
+    if path.is_file():
+        item.detail = f"{name}: " + (_no_access(path) or "not a disk image, or not all of it")
+        if not _no_access(path) and is_disk_image(path):
+            item.image, item.download = True, None
+            item.detail = f"{name}: not opened yet. That happens in the terminal once your settings are saved, and you are shown Apple's licence there"
+            item.hint = "Run in a terminal: tools/workspace build"
         return item
     version = toolkit_version(path)
-    signed = version and query(["codesign", "--verify", "--strict", "-R=anchor apple", str(path)], time.monotonic() + QUERY_BUDGET)[1]
+    signed = version and query(["codesign", "--verify", "--strict", '-R=identifier "com.apple.D3DMetal" and anchor apple', chosen], time.monotonic() + QUERY_BUDGET)[1]
     if not version:
-        item.detail = f"{path}: " + (_no_access(path / "Resources" / "Info.plist") or ("not Apple's D3DMetal.framework" if path.exists() else "no such folder"))
+        item.detail = f"{name}: " + (_no_access(path / "Resources" / "Info.plist") or ("not Apple's D3DMetal.framework" if path.exists() else "no such file or folder"))
     elif int(version.split(".")[0]) < 3:
-        item.detail = f"{path}: version {version} is too old; natemu needs 3.0 or later"
+        item.detail = f"{name}: version {version} is too old; natemu needs 3.0 or later"
     elif signed and signed != NO_ANSWER:
-        item.detail = f"{path}: not as Apple signed it; copy it again from Apple's disk image"
+        item.detail = f"{name}: D3DMetal.framework is not as Apple signed it; download the toolkit again"
     elif int(version.split(".")[0]) == 3:
-        item.ok, item.detail = True, f"{version}, {path}"
-    elif settings["graphics.unsupported_toolkit"] == version:
+        item.ok, item.detail = True, f"{version}, {name}"
+    elif accepted == version:
         item.ok, item.warn, item.detail = True, True, f"{toolkit_warning(version)} You chose to go on."
     else:
         item.confirm, item.download, item.detail = version, None, toolkit_warning(version)
         item.hint = f"Use 3.0, or at your own risk: tools/workspace config graphics.unsupported_toolkit='{version}'"
-    if item.ok and path == copy:     # a warning, so that the page says it too
-        item.detail = f"{chosen + ' is gone' if chosen else 'not chosen'}; using the copy in the workspace, {item.detail if item.warn else version}"
-        item.warn = True
     return item
 
 
