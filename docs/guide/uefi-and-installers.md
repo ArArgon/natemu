@@ -100,6 +100,18 @@ the guided `tools/workspace vm` asks for the system too:
   `dxmt` and `d3dmetal`, or `none`, which leaves the driver's disc out too; `--no-3d-disc` leaves out only the disc. A part that is not built yet
   is left turned off in `vm.toml`; the build that makes it turns it on.
 
+Installing Windows 10, with the VM made and started as the tool says:
+
+1. Press a key in the window when it says "Press any key to boot from CD or DVD". That is about 2 seconds after the start, for
+   3 seconds. If you miss it, the screen ends at "Start PXE": press Ctrl-A, then x in the terminal, and start the VM again.
+2. Answer Setup's questions. Choose "Custom" and the empty 64 GB drive. Windows restarts by itself; press no key then.
+3. Windows asks for a network, which it does not have yet. Choose "I don't have internet", at the bottom left, then "Continue with limited setup".
+4. On the desktop, run `virtio-win-guest-tools.exe` on the virtio-win disc and keep its choices. The network then works without a restart.
+
+Windows starts from its disk from then on, also with the ISO still attached. Before you move or delete the ISO file, remove its `[[disk]]` block
+from `vm.toml`: without the file the VM does not start. This was done once from start to finish, with Windows 10 Enterprise LTSC 2021 on an M2 Max.
+Windows 11 was not tried.
+
 For a Windows disk you already have: `tools/workspace vm disk NAME --disk PATH --os windows`.
 
 ### Windows 7
@@ -125,5 +137,5 @@ Direct3D on the Mac's GPU, what it needs and how to install its driver: [3D grap
 ## Current limits
 
 Secure Boot firmware builds are unsupported. Windows Setup can read the installation media, and an installed
-Windows 10 guest has run desktop apps. A repeatable installation guide for Windows 10 and 11 is still open. See the
+Windows 10 guest has run desktop apps. Installing Windows 11 is still open. See the
 [Windows milestone](../roadmap.md#windows-10-and-11-m4).
