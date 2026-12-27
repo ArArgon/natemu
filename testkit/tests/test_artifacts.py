@@ -257,7 +257,7 @@ def test_each_part_for_direct3d_is_built_again_exactly_when_something_it_is_made
     g = lambda *a: subprocess.run(['git', '-C', str(tmp_path), *a], check=True, capture_output=True)
     g('init', '-q'); g('add', '.'); g('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'x')
     monkeypatch.setattr(paths, 'repo_root', lambda: tmp_path)
-    toolkit, brew = tmp_path / 'toolkit', {'llvm@15': '1', 'llvm@22': '1', 'lld@22': '1'}
+    toolkit, brew = tmp_path / 'toolkit', {'llvm@15': '1', 'llvm': '1', 'lld': '1'}
     (toolkit / 'Resources').mkdir(parents=True); (toolkit / 'Resources/Info.plist').write_text('3.0')
     monkeypatch.setattr(artifacts, 'homebrew_version', brew.get)
     said, run = {'cc': 'clang 1', 'clang': 'clang 1', '--show-sdk-version': '26.0', '--show-sdk-build-version': 'A1'}, artifacts._run
@@ -285,6 +285,6 @@ def test_each_part_for_direct3d_is_built_again_exactly_when_something_it_is_made
         assert rebuilt() == {DXMT, METAL}, name
     (toolkit / 'Resources/Info.plist').write_text('3.1')
     assert rebuilt() == {METAL}, "Apple's toolkit"
-    for f, part in (('llvm@15', DXMT), ('llvm@22', DRIVER), ('lld@22', DRIVER)):
+    for f, part in (('llvm@15', DXMT), ('llvm', DRIVER), ('lld', DRIVER)):
         brew[f] = '2'
         assert rebuilt() == {part} and f'{f}=2' in before[part].split(), f

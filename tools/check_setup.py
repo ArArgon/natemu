@@ -383,7 +383,7 @@ def check_windows(settings: Dict[str, Any], packages: Dict[str, Any], routes: Se
 
     if int(macos.split(".")[0] or 0) < 26:
         items += [CheckItem("macOS 26", False, f"this is macOS {macos}; Direct3D for Windows guests needs 26 or later", r, always=True) for r in ("driver", *routes)]
-    for name in ("llvm@22", "lld@22"):
+    for name in ("llvm", "lld"):
         formula(name, "driver", "it compiles the driver")
     for key, package in packages.items():
         def other(path: Path, package=package) -> Optional[str]:

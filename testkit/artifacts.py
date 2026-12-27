@@ -412,7 +412,7 @@ def windows_3d_key(part: str, toolkit: pathlib.Path | None = None) -> str:
     shared = ['tools/renderer/common.sh', 'tools/renderer/requirements.lock']
     if part == 'driver':          # Microsoft's packages are in it by their hashes, which its pins.toml has
         revision = pins('tools/windows-driver/pins.toml', 'revision')[0].split()[2]
-        return ' '.join([source_key(['tools/windows-driver'], part), *brew('llvm@22', 'lld@22'), f'revision={revision}'])
+        return ' '.join([source_key(['tools/windows-driver'], part), *brew('llvm', 'lld'), f'revision={revision}'])
     if part == 'dxmt':
         return ' '.join([source_key(['tools/renderer/dxmt.sh', *shared], part, *pins('tools/renderer/neptune.pins', 'dxmt'), *_compilers_and_sdk()), *brew('llvm@15')])
     files = [f'{p.relative_to(toolkit)} {hashlib.sha256(p.read_bytes()).hexdigest()}' for p in sorted(toolkit.rglob('*')) if p.is_file() and not p.is_symlink()]

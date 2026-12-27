@@ -21,7 +21,7 @@ catches every change, so their pins move together. Neptune's Vulkan driver is le
 ## Building it
 
 `tools/windows-driver/pins.toml` holds the revision, the date, the commits and the SHA-512 of the two packages. The build unpacks from
-the packages only what it reads, fetches the two commits, compiles with Homebrew's `llvm@22` and `lld@22` in Visual C++'s mode, and
+the packages only what it reads, fetches the two commits, compiles with Homebrew's `llvm` and `lld` in Visual C++'s mode, and
 replaces the disc only when everything has passed. The same inputs give the same driver files.
 
 Microsoft's two packages lack what belongs to Visual Studio, so the user-mode parts take it from this folder:

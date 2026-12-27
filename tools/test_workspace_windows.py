@@ -47,7 +47,7 @@ class WindowsTests(unittest.TestCase):
         self.kept = self.ws / "resources/supplied"
         (self.ws / "resources/OVMF.fd").write_bytes(b"ovmf")
         self.query = check_setup.query
-        self.macos, self.brew, self.unsigned = "26.1", {"llvm@15", "llvm@22", "lld@22"}, []
+        self.macos, self.brew, self.unsigned = "26.1", {"llvm@15", "llvm", "lld"}, []
         for target, name, new in ((setup_lib, "REPO", self.repo), (check_setup, "macos_version", lambda: self.macos),
                                   (check_setup, "homebrew", lambda f: Path("/brew", f) if f in self.brew else None),
                                   (check_setup, "query", lambda cmd, _: (None, "exit 1: no") if cmd[0] in self.unsigned else ("", None))):
@@ -163,10 +163,10 @@ class WindowsTests(unittest.TestCase):
         self.brew.clear()
         self.unsigned = ["arch"]
         missing = [i.label for i in self.items().values() if not i.ok]
-        self.assertEqual(missing, ["llvm@22", "lld@22", "llvm@15", "Rosetta"])
+        self.assertEqual(missing, ["llvm", "lld", "llvm@15", "Rosetta"])
         res = check_setup.CheckResult(list(self.items(files__virtio_iso="", files__microsoft_wdk="").values()))
         lines = check_setup.text([*res.lines(), *res.fixes()])
-        for text in ("Windows has no network", check_setup.VIRTIO_WIN, "https://www.nuget.org/packages/Microsoft.wdk/1.2", "brew install llvm@22 lld@22 llvm@15\n",
+        for text in ("Windows has no network", check_setup.VIRTIO_WIN, "https://www.nuget.org/packages/Microsoft.wdk/1.2", "brew install llvm lld llvm@15\n",
                      "softwareupdate --install-rosetta", "config files.virtio_iso=PATH files.microsoft_wdk=PATH"):
             self.assertIn(text, lines)
         self.macos = "15.7"
@@ -259,7 +259,7 @@ class WindowsTests(unittest.TestCase):
 
     def test_parts_are_built_once_and_again_only_for_their_own_key(self):
         setup_lib.write_settings(self.ws, self.settings())
-        lib, keys = self.ws / "lib", {"renderer": "r1", "dxmt": "x1 llvm@15=15.0.7", "d3dmetal": "m1", "driver": "d1 llvm@22=22.1 lld@22=22.1"}
+        lib, keys = self.ws / "lib", {"renderer": "r1", "dxmt": "x1 llvm@15=15.0.7", "d3dmetal": "m1", "driver": "d1 llvm=22.1 lld=22.1"}
         every = ["renderer", "dxmt", "d3dmetal", "driver"]
         self.assertEqual(self.build(keys)[:2], (None, every))
         self.assertEqual((lib / "renderer/neptune/dxmt/made-with").read_text(), "/brew/llvm@15\n")
@@ -283,7 +283,7 @@ class WindowsTests(unittest.TestCase):
 
     def test_the_check_asks_for_nothing_that_only_finished_parts_needed(self):
         setup_lib.write_settings(self.ws, self.settings())
-        keys = {"renderer": "r", "dxmt": "x llvm@15=15.0.7", "d3dmetal": "m", "driver": "d llvm@22=22.1 lld@22=22.1"}
+        keys = {"renderer": "r", "dxmt": "x llvm@15=15.0.7", "d3dmetal": "m", "driver": "d llvm=22.1 lld=22.1"}
         self.build(keys)
         setup_lib.write_settings(self.ws, {"files.microsoft_wdk": "", "files.microsoft_sdk": ""})
         self.brew.clear()
@@ -296,8 +296,8 @@ class WindowsTests(unittest.TestCase):
         self.unsigned = ["arch"]
         self.assertEqual(missing(), ["Rosetta"], "D3DMetal does not run without it")
         self.unsigned = []
-        keys["driver"] = "d2 llvm@22=- lld@22=-"
-        self.assertEqual(missing(), ["llvm@22", "lld@22", "Microsoft's WDK package", "Microsoft's SDK package"], "a new version needs all of it again")
+        keys["driver"] = "d2 llvm=- lld=-"
+        self.assertEqual(missing(), ["llvm", "lld", "Microsoft's WDK package", "Microsoft's SDK package"], "a new version needs all of it again")
 
     # ---- the files, into the workspace
 
@@ -443,7 +443,7 @@ class WindowsTests(unittest.TestCase):
                            "taken-out": '# path = "../../lib/windows/natemu-neptune.iso"'}.items():
             (self.ws / "vms" / name).mkdir()
             (self.ws / "vms" / name / "vm.toml").write_text(text)
-        keys = {"renderer": "r", "dxmt": "x", "d3dmetal": "m", "driver": "d llvm@22=22.1 lld@22=22.1 revision=8"}
+        keys = {"renderer": "r", "dxmt": "x", "d3dmetal": "m", "driver": "d llvm=22.1 lld=22.1 revision=8"}
         other = f"do not have its disc:\n  {self.ws}/vms/no-disc/vm.toml\nAdd these lines to each file:\n  [[disk]]\n"
         out = self.build(keys)[2]
         self.assertIn("is ready, and these VMs have its disc: has-disc\n", out)
@@ -454,11 +454,11 @@ class WindowsTests(unittest.TestCase):
         problem, built, out = self.build(keys)
         self.assertEqual((problem, built, disc.read_text() == before), (None, ["driver"], False))
         self.assertNotIn("VMs", out, "other bytes, but the same driver")
-        keys["driver"] = keys["driver"].replace("llvm@22=22.1", "llvm@22=22.2")
+        keys["driver"] = keys["driver"].replace("llvm=22.1", "llvm=22.2")
         problem, built, out = self.build(keys)
         self.assertEqual((problem, built), (None, ["driver"]))
         self.assertNotIn("VMs", out, "another compiler, but the same revision: Windows keeps the driver it has")
-        keys["driver"] = "d2 llvm@22=22.2 lld@22=22.1 revision=9"
+        keys["driver"] = "d2 llvm=22.2 lld=22.1 revision=9"
         out = self.build(keys)[2]
         self.assertRegex(out, "has changed, and these VMs have its disc: has-disc\n.*run install.cmd on the disc NATEMU3D in Windows again")
         self.assertIn(other, out)

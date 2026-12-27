@@ -4,7 +4,7 @@
   build.py [--work DIR] WDK.nupkg SDK.nupkg OUT.iso
 
 WDK.nupkg and SDK.nupkg are Microsoft's packages, downloaded by the user; pins.toml names them. DIR keeps the sources and the unpacked
-packages for the next build. Needs Homebrew's llvm@22 and lld@22, and git. OUT.iso is replaced only by a finished build.
+packages for the next build. Needs Homebrew's llvm and lld, and git. OUT.iso is replaced only by a finished build.
 Nothing of Microsoft's goes on the disc. What each part is made from: docs/design/windows-3d-driver.md.
 """
 import argparse, concurrent.futures, datetime, hashlib, os, re, shutil, subprocess, sys, tempfile, zipfile
@@ -83,9 +83,9 @@ class Build:
         self.kits, self.src, self.tmp = kits, src, tmp
         self.version = f'100.7.{pins["revision"]}.1'
         self.commits = {n: s['commit'][:10] for n, s in pins['sources'].items()}
-        llvm = lambda n: tool('llvm@22', n)
+        llvm = lambda n: tool('llvm', n)
         self.cl, self.rc, self.dlltool, self.nm = llvm('clang-cl'), llvm('llvm-rc'), llvm('llvm-dlltool'), llvm('llvm-nm')
-        self.link = tool('lld@22', 'lld-link')
+        self.link = tool('lld', 'lld-link')
         self.sys_include = lambda kit, *dirs: [a for d in dirs for a in ('-imsvc', kits / kit / 'c/Include' / KIT / d)]
         # user-mode parts: ours in place of Visual Studio's headers, then Microsoft's C, driver interface and Windows headers
         self.user = ['/nologo', '/O2', '/MD', '/Zl', '/GS-', '/Gy', '/Gw', '/W0', '/Zc:tlsGuards-', *WINDOWS_10, '-DNDEBUG', '-imsvc', HERE / 'include',
@@ -236,7 +236,7 @@ def main():
         tmp = Path(tmp).resolve()
         work = (a.work or tmp / 'work').resolve()
         work.mkdir(parents=True, exist_ok=True)
-        tool('llvm@22', 'clang-cl'), tool('lld@22', 'lld-link')     # before the downloads
+        tool('llvm', 'clang-cl'), tool('lld', 'lld-link')     # before the downloads
         kits = unpack(pins, {'wdk': a.wdk, 'sdk': a.sdk}, work)
         b = Build(pins, kits, {n: fetch(n, s, work) for n, s in pins['sources'].items()}, tmp)
         driver = tmp / 'disc/driver'
