@@ -11,11 +11,13 @@ case $v in 15.*) ;; *) echo "$llvm: DXMT needs LLVM 15, and this is $v: brew ins
 . "$(dirname "$0")/common.sh"
 
 fetch dxmt https://github.com/ArArgon/natemu-dxmt.git "$here/neptune.pins"
-directx_native dxmt
+w=$work/src/dxmt/subprojects/directx-native.wrap      # directx-native at the commit that DXMT's own wrap file names, where meson looks for it
+commit dxmt/subprojects/directx-native "$(sed -n 's/^url *= *//p' "$w")" "$(sed -n 's/^revision *= *//p' "$w")"
 headers=include/native/directx      # DXMT's one submodule that this build uses
 commit "dxmt/$headers" "$(git config -f "$work/src/dxmt/.gitmodules" "submodule.$headers.url")" "$(git -C "$work/src/dxmt" rev-parse "HEAD:$headers")"
 python
-export MACOSX_DEPLOYMENT_TARGET=26.0 CXXFLAGS="$(sdk_headers)"
+# An updated Mac can keep older C++ headers that hide the SDK's. Not -nostdinc++ with -isystem: meson drops an -isystem folder that is the compiler's own.
+export MACOSX_DEPLOYMENT_TARGET=26.0 CXXFLAGS="-stdlib++-isystem $(xcrun --show-sdk-path)/usr/include/c++/v1"
 meson setup "$work/dxmt" "$work/src/dxmt" --buildtype=release --wrap-mode=nodownload -Dnative_llvm_path="$llvm" -Dprebuilt_shaders=true
 ninja -C "$work/dxmt" -j "$jobs" src/dxmt-native/libdxmt-native.dylib
 

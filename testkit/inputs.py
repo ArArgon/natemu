@@ -573,7 +573,7 @@ def mesa_opencl_key() -> str: return resources.derived_key(*_mesa_opencl())
 
 def mesa_opencl() -> pathlib.Path:
     """The KosmicKrisp driver's shader library, compiled from OpenCL C by Mesa's own tools and LLVM in the amd64 Debian builder
-    (tools/renderer/opencl), as the C, C++ and SPIR-V files its build on the Mac takes (tools/renderer/build.sh)."""
+    (tools/renderer/opencl), as the C, C++ and SPIR-V files its build on the Mac takes (tools/renderer/kosmickrisp.sh)."""
     return resources.derived(*_mesa_opencl())
 
 

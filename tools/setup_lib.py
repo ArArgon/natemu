@@ -1145,7 +1145,7 @@ def build_parts(repo: Path, workspace: Path, chk: check_setup.CheckResult) -> Op
 def build_renderer(repo: Path, workspace: Path) -> None:
     """The 3D renderer (`display.acceleration`), built by the test framework's recipe and copied to lib/renderer, which natemu-run passes on."""
     driver = "KosmicKrisp" if _renderer_kind() == "renderer" else "MoltenVK"
-    print(f"==> Building the 3D part with {driver} for macOS {check_setup.macos_version()} (several minutes, nearly silent)", flush=True)
+    print(f"==> Building the 3D part with {driver} for macOS {check_setup.macos_version()} (what changed in it; KosmicKrisp alone takes several minutes, nearly silent)", flush=True)
     made = _framework(repo, "build", _renderer_kind())
     if made is None:
         raise SetupError("the reason is above")
