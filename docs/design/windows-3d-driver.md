@@ -35,8 +35,13 @@ Microsoft's two packages lack what belongs to Visual Studio, so the user-mode pa
 A function missing from `imports.txt` stops the link with its name. The interface identifiers of Microsoft's
 `dxguid.lib` are made from the headers.
 
-**Still open:** revision 8 is the first one built from the two packages as Microsoft publishes them. Its disc has not run in Windows yet;
-the tests in Windows used revision 7, built with a stand-in for the C headers (the SDK package's `ucrt` folder).
+Revision 8 is the first one built from the two packages as Microsoft publishes them. Experiment (December 27, 2026, M2 Max, one fresh copy of
+Windows 10 build 19044, disc built by `tools/workspace build`): installed as the guide says; of the 36 tests of Venera's test panel 21 pass with
+DXMT, all 21 for Direct3D 11, and after changing only `backend` in `vm.toml` 32 with D3DMetal. The panel's two Vulkan tests fail with both.
+
+**Still open:** with D3DMetal, a 32-bit test program passes its checks and then crashes in `ntdll.dll` when it ends, every time. The Direct3D
+driver gives Windows a plain C function to call at the end of a thread (`tss_create` in Neptune's `npt_common.h`), where 32-bit Windows needs a
+`WINAPI` one. With that changed in a trial build the program ended normally, 4 of 4; the change is not in the pinned Mesa yet.
 
 **Versions.** The version is `100.7.<revision>.1`, the same in the INF and in `viogpu3d.sys`: `dxgkrnl` leaves the device off
 (code 31, status 0xC0000182) if they differ, although the package installs without complaint. The build refuses a mismatch. Among drivers

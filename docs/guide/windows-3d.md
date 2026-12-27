@@ -79,5 +79,6 @@ names the new version and asks; Windows restarts once.
 - "Secure Boot is on": turn it off in the firmware's settings and run the installer again.
 - The Device Manager shows an error at the display adapter: run `tools/workspace build` and then the installer again. If that does not help, go back to the
   copy of the disk.
+- With `d3dmetal`, a 32-bit program may report a crash when you close it. This is a known fault of the driver.
 - To leave test-signing mode, uninstall the display adapter in the Device Manager with "Delete the driver software for this device" ticked,
   run `bcdedit /set testsigning off` in a Command Prompt opened as administrator, and restart. Nobody has tried this yet.
