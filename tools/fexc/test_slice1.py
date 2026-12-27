@@ -2532,14 +2532,20 @@ class Slice1Exits(unittest.TestCase):
 
 @unittest.skipUnless(os.access(FEXC, os.X_OK), f'fexc not built: {FEXC} (set $FEXC)')
 class Slice1X87Commit(unittest.TestCase):
-    def test_the_integer_pair_is_taken_only_where_a_full_stack_leaves_the_unit(self):
-        # FILD m64, FISTP m64 stores the integer read, converting nothing back. With an x87 exception unmasked the FILD's
+    def test_a_loaded_integer_is_stored_without_converting_it_back(self):
+        # FILD m64 and FISTP m64 in one block, whatever lies between that only moves registers: the store stores the integer read, converting nothing back. With an x87 exception unmasked the FILD's
         # stack check is inline: onto a full stack it pushes the indefinite, which the FISTP must convert (the integer
-        # indefinite, IE; QEMU has no x87 stack faults to compare a VM case with), so no pair there.
+        # indefinite, IE; QEMU has no x87 stack faults to compare a VM case with).
         def converts(form, *extra):
             code = bytes.fromhex(run(form, RIP, *extra)[0]['code']['hex'])
             return any(w & 0xfffffc00 == 0x9e780000 for (w,) in struct.iter_unpack('<I', code[:len(code) & ~3]))   # fcvtzs xD, dN
-        self.assertFalse(converts('df2bdf7b08'))
+        for form in ('df2bdf7b08', 'df2bdd4b08', 'df2b83c303df7b08', 'df2bdf6b10df7b18df7b08', 'df2bdf6b10d9c9df7b18df7b08', 'df2bd9c0ddd8df7b08'):
+            self.assertFalse(converts(form, '--bitness', '32'), form)      # (apart, two, exchanged, duplicated)
+        self.assertTrue(converts('df2bd9e0df7b08', '--bitness', '32'))     # (FCHS: a new value)
+        # A store of the double tests for no signalling NaN (its quiet bit is 51).
+        words = lambda form: [w for (w,) in struct.iter_unpack('<I', bytes.fromhex(run(form, RIP, '--bitness', '32')[0]['code']['hex'])[:-4])]
+        self.assertFalse(any(w & 0xfffffc00 == 0xd373fc00 for w in words('df2bdd5b08')))   # lsr xD, xN, #51
+        self.assertTrue(any(w & 0xfffffc00 == 0xd373fc00 for w in words('dd5b08')))
         self.assertTrue(converts('df2bdf7b08', '--x87-unmasked', '0x4'))
         self.assertTrue(converts('df7b08', '--max-insts', '1'))   # (a step unit: the FISTP alone)
 

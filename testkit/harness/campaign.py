@@ -579,6 +579,7 @@ class Campaign:
         for f, d in without.items():
             if f in have and not have[f]:
                 expected.update({t: why for t, why in d.items() if not (f == 'afp' and accurate) or kept_in_accurate(why)})
+        if accurate: expected = {t: why for t, why in expected.items() if 'x87-doubles' not in why}     # (80-bit x87)
         img = image(suite.name)
         parts = read_list(img, suite.name)
         declared = int(ex.get('parts', 1))

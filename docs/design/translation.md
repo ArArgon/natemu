@@ -46,7 +46,7 @@ Every object, whether fresh from fexc, from a cache or relocated, passes single-
 in `crates/host/src/admission.rs` and `admission/structure.rs` before it reaches the VM. **Object validation** (always): header, profile, sizes, the feature
 profile against the vCPU's ID registers, sorted access sites of known kinds, check stubs, relocations; and the code:
 x28 (FEX's guest-state base) is never written and reaches only the guest-state fields listed in `frame::GUEST_STATE`;
-x25 is written only by the pre-NZCV save; the only `svc`s are `#LINK`, `#DIV_U`, `#DIV_S`, `#X87`, `#STRING`; direct
+x25 is written only by the pre-NZCV save; the only `svc`s are `#LINK`, `#DIV_U`, `#DIV_S`, `#X87`, `#F80`, `#STRING`; direct
 branches go forward inside the region (except a bulk REP STOS loop, a probing split stub's return, and Stage 2
 `SETTING_REGION` loops verified by `verify_region()`); every path ends
 at a link point, the one computed exit (`mov x0, xR; b .`) or a check stub. The **code-shape check** (that fexc emitted
@@ -156,7 +156,7 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
   FS and user GS reads use the CPU bank. Kernel GS reads use the live frame because inline `SWAPGS` can
   change it. Base writes check canonicality before updating both copies. 64-bit `SYSCALL`/`SYSRET` update the live
   frame, `FRAME_VA` CPL-0 fields/secrets, `post_pending`, and re-resolve the target block under the post-transition
-  `code_context`; `SYSRET` also calls `x87::bind_integer`. Hyper-V `ud2` hypercalls pass live `RCX`/`RDX`/`R8` into
+  `code_context`. Hyper-V `ud2` hypercalls pass live `RCX`/`RDX`/`R8` into
   `hv::hypercall_regs`, write `RAX`, refresh `post_pending`, and fall back at `rip + 2` if an event, timer, I/O
   window, invalidation or barrier is pending; normal `#UD`s decline cleanly. Faults take the full path.
 - **Switch instructions.** `XSAVEC` applies SDM Vol.1 §13.10 `XINUSE` init-state checks (omitting components in their
@@ -279,7 +279,7 @@ it; one shared absolute template per frame key, with a per-vCPU hint.
 - **Reuse.** 32-bit answers share the 64-bit machinery: kept answers carry a tagged RIP (`tag32`: bit 62, the segment
   flags and the x87 guess), are relocated, cached on disk and pooled; 32-bit user code is shared position-independent
   (every guest-RIP move is `movz w; movk w; nop`).
-- **x87.** Values are doubles in the fast mode; a unit of 32-bit code is compiled for the x87 stack top and tags of its
+- **x87.** Values are doubles in the fast mode, each with the exact integer or 80-bit value it was loaded from beside it, and 80-bit values in the accurate mode; a unit of 32-bit code is compiled for the x87 stack top and tags of its
   request (`--x87-guess`) and keeps the stack in host registers across the block. The floating-point page owns the
   precision rules.
 - **Resident instructions.** ARPL, BOUND, PUSHA/POPA and AAM (`execution/compat.rs`); string ops with an FS/GS source

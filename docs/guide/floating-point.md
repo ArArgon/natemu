@@ -5,12 +5,12 @@ How natemu runs x86 floating point, and when to change the mode. Internals and t
 
 ## The two modes
 
-- **Fast** (the default). On an M4 SSE and AVX are exact (x87 still uses double precision, below). On an M1 or M2 a few rare corner cases differ from real x86: the sign or
+- **Fast** (the default). On an M3 or M4 SSE and AVX are exact. On an M1 or M2 a few rare corner cases differ from real x86: the sign or
   choice of a NaN result, some exception flags (denormal, underflow), and results just below the smallest normal number
   when flush-to-zero is set. Ordinary programs never notice; a program that prints such a NaN shows `nan` where x86 shows
   `-nan`.
-- **Accurate** (`--fp accurate`, or `[engine] fp = "accurate"` in the launch file). Those cases are exact on an M1 or M2. On an M4
-  it changes nothing and costs nothing.
+- **Accurate** (`--fp accurate`, or `[engine] fp = "accurate"` in the launch file). Those cases are exact on an M1 or M2, and on every
+  Mac old 32-bit floating point (x87) is computed in its full 80 bits. SSE and AVX code on an M3 or M4 does not change.
 
 At startup natemu prints `natemu: fp: fast mode`, `fast mode, degraded (host lacks FEAT_AFP)` (M1, M2) or
 `accurate mode`.
@@ -18,20 +18,21 @@ At startup natemu prints `natemu: fp: fast mode`, `fast mode, degraded (host lac
 ## Choosing
 
 Stay in fast mode unless you are checking x86 floating-point results or flags bit for bit (a conformance suite, a
-numerical library's tests). Accurate mode needs a Mac that reports precise floating-point traps; M1 Pro, M2 Max and M4 do.
+numerical library's tests), or a 32-bit program needs the x87's extra precision. Accurate mode needs a Mac that reports precise floating-point traps; M1 Pro, M2 Max and M4 do.
 
-## The cost (M1 and M2 only)
+## The cost
 
-Only programs that really hit the corner cases, or are built to, slow down: from about 0% (zstd) and 2.5% (avx) to 5%
-(sqlite), 17 to 29% (LuaJIT) and 160 to 270% (the c-ray renderer, which uses flush-to-zero). 32-bit programs doing their
-arithmetic in the old x87 unit suffer most, more than a hundred times slower, because accurate mode then checks the
-floating-point status around every x87 operation.
+On an M1 or M2, only programs that really hit the corner cases, or are built to, slow down: from about 0% (zstd) and 2.5% (avx) to 5%
+(sqlite), 17 to 29% (LuaJIT) and 160 to 270% (the c-ray renderer, which uses flush-to-zero).
+
+On every Mac, 32-bit programs doing their arithmetic in the old x87 unit slow down most: GUIDE_X87_COST
 
 ## 32-bit programs on every Mac
 
-natemu's x87 registers hold 64-bit doubles, not the x87's 80-bit format, in both modes and on every Mac. A 32-bit
-program's `long double` therefore has the precision of `double`, and a few libm functions of 32-bit musl systems give wrong
-results. 64-bit programs use SSE and are not affected. Details in the design page.
+In fast mode natemu computes x87 code with 64-bit doubles, not the x87's 80-bit format. A 32-bit program's `long double`
+arithmetic therefore has the precision of `double`, and a few libm functions of 32-bit musl systems give wrong results; accurate
+mode fixes both. Data that a program only copies through x87 registers arrives unchanged in both modes. 64-bit programs use SSE
+and are mostly not affected. Details in the design page.
 
 ## Checking your Mac
 

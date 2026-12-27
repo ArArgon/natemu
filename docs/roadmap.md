@@ -114,8 +114,8 @@ where it enables a real workload. The optional items below carry forward from M1
 | [Device writes to translated pages](design/devices.md#open-items) | P1† | Open | Close the race that can publish a device write before stale code has stopped executing. Check this during MU code store work. |
 | Persistent firmware variables | P3† | Partial | UEFI boot entries survive restart. Resolve the [stale variable restore](design/boot.md#open-items) from a previously booted disk. |
 | [Differential tests](dev/testing.md) | P3 | Partial | Expand real-x86 comparisons, recheck assumptions inherited from QEMU and resolve [intermittent failures](work/test-migration-findings.md). |
-| [x87 integer copies](../tests/smp/compat_limits.py#L1160) | P3† | Built | Recognized `FILD`/`FISTP` pairs preserve the 64-bit integer, including on a store retry. |
-| [80-bit x87](design/floating-point.md) | P3 | Open | Both floating-point modes use doubles for x87 arithmetic. Extended precision would address the i386 musl math gap. |
+| [x87 copies](design/floating-point.md) | P3 | Built | 64-bit integers and 80-bit values copied through x87 registers arrive unchanged in both modes. |
+| [80-bit x87](design/floating-point.md) | P3 | Built | Accurate mode computes x87 code in 80 bits on every Mac; fast mode keeps doubles. |
 | Legacy 32-bit segments | P3† | Open | Support non-flat default segments when an application requires them. |
 | Disk snapshots | P3 | Built | Persistent qcow2 overlays and [throwaway snapshot disks](guide/configuration.md#limits) work. |
 | VHD/VHDX and NVMe | P3 | Open | Read and write Windows disk formats and offer an NVMe controller. SATA already serves the installer. |

@@ -31,16 +31,13 @@ CPU's floating-point status around every single x87 operation, which makes x87-h
 slower (the table under "Accurate mode"). In 32-bit fast mode on a Mac without FEAT_AFP (when all exceptions are masked and neither DAZ nor FTZ is active, the default Windows/Linux userland configuration), natemu eliminates per-run and per-store `FPSR`/`FPCR` polling by arming `FPCR`'s sticky exception trap enables (`IOE`, `DZE`, `OFE`, `UFE`, `IXE`) per clear sticky flag and disarming each bit in EL1 on its first trap while shadowing `FPCR` in the guest-state frame (`X87_FPCR_TARGET`, `CUR_FPCR`, `SSE_FPCR_TARGET`). `VCVTPS2PH` with a rounding mode of its own (`PushRoundingMode`/`PopRoundingMode`) also switches via `SSE_FPCR_TARGET` and `CUR_FPCR` so restoring rounding never re-arms a trap bit cleared during execution. `ROUND*` never writes `FPCR`: `FRINTN`/`P`/`M`/`Z` gives the value and, with imm8 bit 3 clear, a `FRINTX` into a scratch register raises `PE`. With an x87 exception unmasked (rare: Linux programs run with all of them masked) x87 code is exact in fast mode too, at the slow speed.
 
 
-## x87 deviations on every Mac: registers hold doubles (`x87-doubles`, both modes)
+## x87 deviations of fast mode on every Mac: registers hold doubles (`x87-doubles`)
 
-natemu's x87 registers are 64-bit doubles, not the x87's 80-bit format: 53 bits of precision instead of 64, and the
+In fast mode natemu's x87 registers are 64-bit doubles, not the x87's 80-bit format: 53 bits of precision instead of 64, and the
 double's exponent range. 64-bit programs rarely notice (their floating point is SSE). 32-bit programs use the x87 for
 everything, and these are the differences from hardware measured with Debian's i386 programs (M2 checkpoint A):
 
-- `long double` has the precision and range of `double`: `1 + LDBL_EPSILON == 1`, and `LDBL_MAX` loads as infinity.
-- A 64-bit integer does not survive a trip through an x87 register above 2^53: `(long long)(long double)x`, and gcc's
-  64-bit atomic load and store on a 32-bit target without SSE (FILD m64 then FISTP m64), which moves 8 bytes through
-  the x87 and loses the low bits.
+- `long double` arithmetic has the precision and range of `double`: `1 + LDBL_EPSILON == 1`, `LDBL_MAX / 2` is infinite.
 - An unsigned 64-bit integer above 2^63 converted to `double` can be one unit in the last place off (it is rounded
   twice).
 - Double code that relies on the extended exponent range overflows early: glibc's i386 `hypot` squares its arguments
@@ -58,52 +55,72 @@ everything, and these are the differences from hardware measured with Debian's i
   around float formatting) gets the same results as on hardware.
 
 - A computation whose intermediate result leaves the double's range or precision but fits the x87's sets the flags a
-  double computation sets (UE, OE, PE) where hardware, working in 80 bits, sets none until the value is stored.
+  double computation sets (UE, OE, PE) where hardware, working in 80 bits, sets none until the value is stored. Loading a
+  64-bit integer above 2^53 sets PE at the load; hardware sets it when the value is rounded, and not for a copy.
+
+**Copies are exact.** Programs also move data through the x87 without computing: gcc's 64-bit atomics on i686 and old
+`memcpy` loops use FILD m64 and FISTP m64, and `long double` variables FLD and FSTP m80. Beside its double each register keeps
+the value it stands for, in the upper half of its 16 bytes (`Exact` in `crates/abi/src/x87.rs`, `FEXC_X87_EXACT` in
+`tools/fexc/shim/fexc_hook.h`): 0 when that is the double, the 64-bit integer itself, or the number of an entry in a table of
+eight 80-bit values per vCPU, which only the resident writes and reads (FLD and FSTP m80 run there). FXCH, FLD ST(i), FCMOV,
+branches, faults and state saves carry both halves; FISTP m64 stores the integer without converting back. Arithmetic uses the
+double and clears the upper half, as an Arm scalar result does; with FEAT_AFP that needs FPCR.NEP clear, so x87 code runs with
+AH alone. A restore of the x87 state (a task switch, a signal) rounds each value to its double to nearest, whatever FCW says: the
+image does not tell how the value was rounded when it was loaded. A program that computes with another rounding mode can so see the
+double of an integer above 2^53, or of a wider 80-bit value, move by one unit in the last place at a task switch. Tested by
+`tests/fp/run_x87_copies.py`.
 
 Ordinary double arithmetic, casts to integers, the four rounding modes, comparisons, exception flags, and saving and
 restoring the x87 state (signal frames included) match hardware, apart from the items in the next section and, in fast
 mode on a Mac without FEAT_AFP, the two x87 items in the list above.
 
 
-## Other x87 deviations, by Mac (both modes)
+## Other x87 deviations of fast mode, by Mac
 
-Two smaller differences in the x87 status word's flags that neither mode changes. Both come from how the Mac's own
+Two smaller differences in the x87 status word's flags. Both come from how the Mac's own
 floating-point unit reports flags, and both were measured against a real x86 processor (an AMD Ryzen 7 8845HS):
 
 - `x87-band-ue-flag` (Macs without FEAT_AFP: M1, M2): with UE masked, a result just below the smallest normal number of
   its format that rounds up to it sets the status word's UE flag: FST or FSTP m32 of a value just below the smallest
   normal `float`, and arithmetic whose result lies just below the smallest normal double. Arm judges "too small" before
   rounding, x86 after: the real processor sets only PE for that store, and for the arithmetic no flag at all (it works
-  in 80 bits, `x87-doubles`). Accurate mode fixes the same case for SSE code (`band-ue-flag`), not for x87.
+  in 80 bits, `x87-doubles`).
 - `x87-register-de` (Macs with FEAT_AFP: M4): an x87 instruction on a register that holds a denormal double sets the
   status word's DE flag. On x86 that register holds an ordinary 80-bit number and DE stays clear. A Mac without FEAT_AFP
   does not set it, which is x86's behaviour. Removing it on an M4 would mean testing every memory operand in software
   instead of taking the CPU's flag, which was measured at 55 to 85% more time on x87-heavy code
   (M2 fast-x87 findings, retired), so it stays.
 
-The complete list of x87 deviations is therefore: `x87-doubles` everywhere; `x87-register-de` on Macs with FEAT_AFP;
-`x87-band-ue-flag` on Macs without it; and there, in fast mode only, `x87-nan-results` and `masked-x87-de`.
+The complete list of fast mode's x87 deviations is therefore: `x87-doubles` everywhere; `x87-register-de` on Macs with FEAT_AFP;
+`x87-band-ue-flag` on Macs without it; and there `x87-nan-results` and `masked-x87-de`.
 
 
 ## Accurate mode
 
-`--fp accurate` (or `[engine] fp = "accurate"` in the launch file) makes every item in the fast-mode list exact on a Mac without AFP
-(the x87 items of the two sections before this one stay). The CPU traps on the cases that differ and natemu's small EL1
-runtime corrects the result, so it needs a host with precise floating-point traps (M1 Pro, M2 Max and M4 have them; a required
-host feature). On an M4 (any Mac with AFP) it changes nothing: no code, no cost. Fast mode stays the default because
-fixing only the underflow or only the NaN cases always-on cost +16% to +18% on average.
+`--fp accurate` (or `[engine] fp = "accurate"` in the launch file) computes x87 code in the x87's own 80 bits on every Mac, and
+on a Mac without AFP makes every SSE and AVX item of the fast-mode list exact: the CPU traps on the cases that differ and
+natemu's small EL1 runtime corrects the result, so it needs a host with precise floating-point traps (M1 Pro, M2 Max and M4 have
+them; a required host feature). On a Mac with AFP SSE and AVX code is exact already and does not change. Fast mode stays the
+default because fixing only the underflow or only the NaN cases always-on cost +16% to +18% on average.
+
+**x87 in 80 bits.** A register's 16 bytes hold the 80-bit value. Add, subtract, multiply, divide, square root, compares and
+conversions are inline integer code for ordinary numbers (`tools/fexc/shim/f80.S`, `f80r.S`; 32-bit code keeps the values in
+general registers between instructions). Everything else calls the resident (`svc #F80`, `crates/runtime/src/f80.c`, SoftFloat and
+128-bit cephes): denormals, infinities, NaNs, a rounding or precision control other than the usual one, FRNDINT, and the
+transcendental instructions. Results and flags of the arithmetic are the hardware's, bit for bit; the transcendental ones are
+within the 1 unit in the last place that Intel's manual allows, but not always the same bit as a given processor, and FSIN, FCOS,
+FSINCOS and FPTAN reduce by the true π where processors use 66 bits of it. An instruction's flags wait in the pending byte where
+it may still be undone (a store that can fault, an exception unmasked) and otherwise go straight to the exception word. Two
+differences remain (`x87-80`): C1 does not report the rounding direction, and an overflow or underflow *unmasked* by the
+program leaves the masked result in a register, not the one with a rescaled exponent. Tested by `tests/fp/run_x87_exact.py`
+against integer arithmetic.
 
 Cost, accurate against fast mode on M2 emulation (the guide has the summary): cray (`-ffast-math`) +163%, cray-strict
-+273%, luajit +29%, luajit-interp +17%, sqlite about +5.5% (cause not attributed), avx about +2.5%, zstd about 0. Accurate
-mode keeps the x87 NaN results and DE flag exact by switching and reading the floating-point status around every x87
-operation (fast mode does it once per run of x87 instructions), so 32-bit x87 code is far slower: c-ray 32-bit about 110 to
-170 times, SciMark 2.0 32-bit about 1/36 of the speed (measured on an M3 with AFP hidden).
++273%, luajit +29%, luajit-interp +17%, sqlite about +5.5% (cause not attributed), avx about +2.5%, zstd about 0. x87 code: ACCURATE_X87_COST
 
 To check a Mac: `sh tools/fp_check/run.sh` runs the trap probe and the floating-point and fault families (`tests/fp`,
 `tests/faults`) in both modes and writes `$TMPDIR/fp_check/report.txt`.
 
 ## Open
 
-- musl's i386 libm assumes 64-bit x87 precision (above); no fix planned, since the 80-bit work would cover it.
-- x87 64-bit integer copies (FILD m64 then FISTP m64, which gcc uses for 64-bit atomics on i686): survey and fix candidates in
-  [work/m2-x87-int64-survey.md](../work/m2-x87-int64-survey.md), awaiting the owner.
+- musl's i386 libm assumes 64-bit x87 precision (above): wrong in fast mode, right in accurate mode.

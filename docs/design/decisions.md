@@ -181,6 +181,9 @@ Quoted as written, with the date and the page that recorded them (many of those 
   back 0." (November 16, 2026; same page)
 - "we have no immediate plan to make x87 exact. In the fast mode, x87 stays fast." (owner, November 19, 2026;
   `docs/restructure/m2-32bit-design.md`)
+- x87 in accurate mode: 80 bits in integer arithmetic. The trigonometric instructions reduce by the true π, not the processors'
+  66-bit one: "Good. We keep it" (owner, December 26, 2026). Data copied through x87 registers is exact in fast mode too: "Yes, fix the copies" (owner,
+  December 26, 2026).
 - "on such a Mac, fast mode (the default) runs x87 with task 4's machinery and takes documented deviations, as SSE code
   already does there; accurate mode keeps the exact behaviour and the wrapper" (owner, November 21, 2026;
   `docs/restructure/m2-fast-x87-findings.md`)
@@ -235,7 +238,7 @@ Quoted as written, with the date and the page that recorded them (many of those 
 Each one is known and kept; the code or test named pins it. The floating-point list, case by case, is in
 [floating point](floating-point.md).
 
-- **x87 registers hold doubles** (`x87-doubles`, every Mac, both modes): 80-bit `long double` loses precision. Named in
+- **x87 registers hold doubles** (`x87-doubles`, every Mac, fast mode): 80-bit `long double` arithmetic loses precision. Named in
   `tests/lib/fp_deviations.py` (checked by `tests/lib/test_fp_deviations.py`); listed in `docs/design/floating-point.md`.
 - **Fast mode on a Mac without FEAT_AFP** (M1, M2): eight named SSE/AVX and x87 corner cases (NaN results, masked DE,
   results in the band just below the smallest normal) differ; accurate mode makes them exact. Same files.
@@ -284,7 +287,6 @@ Set aside, with the reason; each can return when its reason changes.
 - Frame-keyed user code with a per-vCPU code TLB: `docs/restructure/frame-keyed-plan.md`, designed, not built.
 - Page-crossing stores, step B: `docs/restructure/split-check-plan.md`, not built.
 - Position-independent translations, stage 4: `docs/restructure/pic-plan.md`, not started.
-- Exact 80-bit x87 (an opt-in accurate mode): later, its own plan.
 - Non-flat default 32-bit segments and the CPL-3 non-flat fallback: on workload demand.
 - Secure Boot: with Windows (M4).
 - A PAC-protected return-address cache for CALL/RET: backlog only, not investigated (owner, November 5).

@@ -218,6 +218,7 @@ One line per page, sorted within its section, so that appends from parallel task
 - `docs/superpowers/specs/2026-11-17-test-framework-design.md` — test framework design; built
 - `docs/work/contracts.md` — October 26 validation contract inventory; superseded (in `1e920d12`)
 - `docs/work/correctness-backlog.md` — November 7 CPU/RAM correctness backlog; superseded (in `1e920d12`)
+- `docs/work/m2-x87-int64-survey.md` — how common x87 64-bit integer copies are, and fix candidates; built (design/floating-point.md; in `1c020aa21`)
 - `docs/work/programs.md` — October 26 validation suite program inventory; superseded (in `1e920d12`)
 - `docs/work/test-drivers-migration.md` — migration plan of the test drivers; done, open items in work/test-migration-findings.md (in `bca89f97`)
 

@@ -48,7 +48,6 @@ Pages not yet confirmed or retired; treat as unreviewed.
 - [work/code-cache-lifecycle.md](work/code-cache-lifecycle.md): draft code store requirements for retention, safe reclamation and performance under pressure.
 - [work/flush-policy-plan.md](work/flush-policy-plan.md): parked flush-policy design (uncertain).
 - [work/frame-keyed-plan.md](work/frame-keyed-plan.md): frame-keyed user code design, not built (uncertain).
-- [work/m2-x87-int64-survey.md](work/m2-x87-int64-survey.md): x87 64-bit integer copy survey, awaiting owner.
 - [work/multiblock-v2-findings-2026-12.md](work/multiblock-v2-findings-2026-12.md): December 2026 Stage 1 hot-page promotion and Stage 2 Variant C experimental findings.
 - [work/questions.md](work/questions.md): open questions.
 - [work/root-retention-plan.md](work/root-retention-plan.md): parked CR3 root retention plan (no Speedometer gain).

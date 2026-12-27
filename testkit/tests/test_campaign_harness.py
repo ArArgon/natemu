@@ -566,7 +566,7 @@ def test_libm32_failure_must_match_its_recorded_one(tmp_path, monkeypatch):
     monkeypatch.delenv('TESTKIT_SEED_FAILURES')
     assert v.libm32('math/test-x', f('aa'), [], mode=afp)[0] == 'failed'
     assert v.libm32('math/test-x', f('aa'), [], mode=noafp)[0] == 'changed'
-    assert v.libm32('math/test-x', f('aa'), [], mode=acc)[0] == 'changed'          # libm32-fails-noafp-accurate.txt
+    assert v.libm32('math/test-x', f('aa'), [], mode=acc)[0] == 'changed'          # (accurate mode has no recorded failure)
     assert v.libm32('math/test-x', {'rc': '1'}, [], mode=afp)[0] == 'changed'        # no fingerprint on the line
     assert campaign.adjust('math/test-x', 'changed', 'm', {'math/test-x': 'why'}).outcome == 'failed'
     monkeypatch.setenv('TESTKIT_SEED_FAILURES', '1')                         # a second recording that differs: fp=*
@@ -675,25 +675,16 @@ def test_campaign_part_hides_afp_through_set(tmp_path, monkeypatch):
     assert launches[0]['engine']['compile_cache'] == 'off'
 
 
-def test_expected_without_afp_kept_in_accurate_mode_by_its_deviation(setup, monkeypatch):
-    """In accurate mode with AFP hidden, an expected_without.afp entry applies only when its reason names a deviation
-    accurate mode keeps (x87-band-ue-flag); a band-ue-flag one must pass."""
+def test_an_expected_x87_failure_must_pass_in_accurate_mode(setup, monkeypatch):
+    """In accurate mode an expected failure whose reason names `x87-doubles` must pass: x87 has 80 bits there."""
     monkeypatch.setenv('NATEMU_TEST_HOST_FEATURES', 'afp=0')
     extra = '''
-        expected_without.afp = { "default:test_a" = "x87-band-ue-flag: x87 (docs/x.md)", "generic:test_a" = "band-ue-flag: sse (docs/x.md)" }
+        expected = { "default:test_a" = "a deviation of both modes (docs/x.md)", "generic:test_a" = "x87 (docs/x.md#x87-doubles)" }
         '''
     run, _, _ = setup(OSSL_LIST, {'0/2': serial('0/2', 'CT-RESULT openssl default:test_a rc=1 ok=2 notok=1',
                                                 'CT-RESULT openssl generic:test_a rc=1 ok=2 notok=1')}, extra=extra)
     s = subs(run('part-0', family.Variant((('engine.fp', 'accurate'),))))
     assert s['default:test_a'] == ('skipped', 'expected-fail') and s['generic:test_a'] == ('failed', None)
-
-
-def test_libm32_accurate_variant_only_without_afp():
-    rules = family._load_module(REPO / 'tests' / 'correctness' / 'rules.py', 'test_correctness_rules')
-    v = lambda **p: family.Variant(tuple(sorted({'machine.vcpus': 4, **p}.items())))
-    assert rules.applies('libm32', 'part-0', v(**{'host.afp': True, 'engine.fp': 'accurate'}), {})
-    assert rules.applies('libm32', 'part-0', v(**{'host.afp': False, 'engine.fp': 'accurate'}), {}) is None
-    assert rules.applies('libm32', 'part-0', v(**{'host.afp': True, 'engine.fp': 'fast'}), {}) is None
 
 
 def test_i386_tier0_variant_rule_and_settings(setup):
@@ -1156,12 +1147,13 @@ def test_correctness_family_declares_its_campaigns():
         for t, why in fam.suite(name).extra['expected_without']['afp'].items():
             assert why.split(':', 1)[0] in names, (name, t)
     kept = [t for t, why in fam.suite('libm32').extra['expected_without']['afp'].items() if campaign.kept_in_accurate(why)]
-    assert len(kept) == 15 and all(not t.endswith('fma') or '-float-double-' in t or '-float32-float' in t for t in kept)
+    assert not kept
     # libm32's recorded failures: in each mode exactly the programs expected to fail there, and none judged by failing
     # alone (`fp=*`, a failure that differed between two recordings) but those listed here, each with its reason
     libm32 = fam.suite('libm32').extra
     always, without = set(libm32['expected']), set(libm32['expected_without']['afp'])
-    for mode, want in (('afp', always), ('noafp', always | without), ('noafp-accurate', always | set(kept))):
+    assert all('x87-doubles' in why for why in libm32['expected'].values())      # (so accurate mode expects none)
+    for mode, want in (('afp', always), ('noafp', always | without)):
         recorded = v._answers(fam.dir / f'libm32-fails-{mode}.txt')
         assert set(recorded) == want, (mode, sorted(set(recorded) ^ want)[:5])
         assert {t for t, fp in recorded.items() if fp == 'fp=*'} == FP_STAR.get(mode, set()), mode
