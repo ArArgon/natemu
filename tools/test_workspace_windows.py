@@ -101,7 +101,7 @@ class WindowsTests(unittest.TestCase):
                 raise answer
             return answer
         with patch.object(setup_lib, "in_terminal", return_value=terminal), contextlib.redirect_stdout(out), \
-             patch.dict(os.environ, {"PAGER": f"tee -a {self.tmp}/shown"}):
+             patch.object(tempfile, "tempdir", str(self.tmp)), patch.dict(os.environ, {"PAGER": f"tee -a {self.tmp}/shown"}):
             setup_lib.take_in(self.repo, self.ws, ask)
         self.assertEqual(left, [], "every answer was asked for")
         self.closed()
@@ -109,7 +109,7 @@ class WindowsTests(unittest.TestCase):
 
     def closed(self):
         self.assertNotIn(str(self.tmp), subprocess.run(["hdiutil", "info"], capture_output=True, text=True).stdout, "an image is still open")
-        self.assertNotIn("/natemu-image-", subprocess.run(["mount"], capture_output=True, text=True).stdout)
+        self.assertEqual(list(self.tmp.glob("natemu-image-*")), [])
 
     def given(self, name):
         return setup_lib.read_settings(self.ws)[f"files.{name}"]
