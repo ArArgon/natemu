@@ -1481,12 +1481,25 @@ def validate_control_socket_path(vm_dir: Path) -> None:
         )
 
 
-def check_three_d(three_d: bool, display_dev: str) -> None:
+def check_three_d(three_d: Any, display_dev: str) -> None:
     if three_d and display_dev != "virtio-gpu":
         raise SetupError("3D graphics needs the virtio-gpu display")
 
 
-VENUS = ["", "[display.acceleration.venus]     # Vulkan, and OpenGL on top of it, for Linux guests", "enabled = true"]
+LINUX_3D = {"kosmickrisp": "KosmicKrisp", "moltenvk": "MoltenVK"}     # the Mac's Vulkan drivers
+
+
+def linux_drivers() -> List[str]:
+    """The ones this macOS can run, the better one first."""
+    return [name for name in LINUX_3D if name != "kosmickrisp" or int(check_setup.macos_version().split(".")[0] or 0) >= 26]
+
+
+def venus(driver: Any) -> List[str]:
+    """The lines of vm.toml for 3D in Linux. `driver`: True for natemu's own choice, or one of LINUX_3D."""
+    if isinstance(driver, str) and driver not in linux_drivers():
+        raise SetupError(f"{LINUX_3D[driver]} needs macOS 26 or later: use moltenvk")
+    return ["", "[display.acceleration.venus]     # Vulkan, and OpenGL on top of it, for Linux guests", "enabled = true",
+            *(['backend = "moltenvk"'] if driver == "moltenvk" else [])]
 
 
 class WindowsParts(NamedTuple):
@@ -1574,7 +1587,7 @@ def create_debian_vm(
     forwards: Optional[Sequence[str]] = None,
     net: bool = True,
     display: Any = "none",
-    three_d: bool = False,
+    three_d: Any = False,
     tablet: Optional[bool] = None,
     audio: Any = None,
     control_socket: Optional[bool] = None,
@@ -1681,7 +1694,7 @@ def create_debian_vm(
         net=net,
         forwards=fwd_list,
         display_dev=display_dev,
-        acceleration=VENUS if three_d else [],
+        acceleration=venus(three_d) if three_d else [],
         audio_dev=audio_dev,
         control_socket=use_control,
     )
@@ -1827,7 +1840,7 @@ def preset(system: str) -> Preset:
     return PRESETS[system]
 
 
-def _guest_extras(workspace: Path, system: str, *, three_d: bool, direct3d: Optional[str], display_dev: str, driver_disc: Optional[bool], virtio_iso: bool) -> WindowsParts:
+def _guest_extras(workspace: Path, system: str, *, three_d: Any, direct3d: Optional[str], display_dev: str, driver_disc: Optional[bool], virtio_iso: bool) -> WindowsParts:
     """3D and the driver discs, with what to do in the guest."""
     check_three_d(three_d, display_dev)
     if three_d and direct3d not in (None, NO_ROUTE):
@@ -1838,7 +1851,7 @@ def _guest_extras(workspace: Path, system: str, *, three_d: bool, direct3d: Opti
     notes = extra.next_steps
     if system == "windows7":
         notes = [*(["The drivers for Windows 7 are in the folders called w7 on the virtio-win disc."] if virtio_iso else []), *notes]
-    return extra._replace(acceleration=VENUS if three_d else extra.acceleration, next_steps=notes)
+    return extra._replace(acceleration=venus(three_d) if three_d else extra.acceleration, next_steps=notes)
 
 
 def no_network(virtio_iso: str) -> Optional[str]:
@@ -1881,7 +1894,7 @@ def create_iso_vm(
     snapshot: bool = False,
     uefi: Optional[str] = None,
     display: Any = "virtio-gpu",
-    three_d: bool = False,
+    three_d: Any = False,
     tablet: Optional[bool] = None,
     audio: Any = None,
     control_socket: Optional[bool] = None,
@@ -1997,7 +2010,7 @@ def create_disk_vm(
     snapshot: bool = False,
     uefi: Optional[str] = None,
     display: Any = "virtio-gpu",
-    three_d: bool = False,
+    three_d: Any = False,
     tablet: Optional[bool] = None,
     audio: Any = None,
     control_socket: Optional[bool] = None,

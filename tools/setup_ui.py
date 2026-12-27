@@ -63,8 +63,9 @@ DISPLAY_OPTIONS: List[Tuple[str, str]] = [
 ]
 SYSTEM_OPTIONS: List[Tuple[str, str]] = [("Linux", "linux"), ("Windows 10 or 11", "windows"), ("Windows 7, 64-bit", "windows7")]
 OFFERED = {name: route for name, route in setup_lib.ROUTES.items() if route.offered}
-VENUS = "venus"
-THREE_D_OPTIONS = [("None", setup_lib.NO_ROUTE), ("Linux", VENUS), *((f"Windows with {r.title}", name) for name, r in OFFERED.items())]
+THREE_D_OPTIONS = [("None", setup_lib.NO_ROUTE),
+                   *(({"kosmickrisp": "Linux, KosmicKrisp", "moltenvk": "Linux, MoltenVK (fewer features)"}[name], name) for name in setup_lib.linux_drivers()),
+                   *(({"dxmt": "Windows, DXMT (Direct3D 10 and 11)", "d3dmetal": "Windows, D3DMetal (Direct3D 9 to 12)"}[name], name) for name in OFFERED)]
 FILES = {"files.virtio_iso": "virtio-win.iso", "files.microsoft_wdk": "Microsoft WDK", "files.microsoft_sdk": "Microsoft SDK",
          "files.apple_toolkit": "Game Porting Toolkit"}
 ASKED = {"files.virtio_iso": "virtio-win.iso, as downloaded", "files.microsoft_wdk": "the .nupkg file, as downloaded", "files.microsoft_sdk": "the .nupkg file, as downloaded",
@@ -605,11 +606,11 @@ class SetupApp(App):
         chosen = self._three_d()
         if chosen == setup_lib.NO_ROUTE:
             return ""
-        steps = ("Linux needs a few steps too: docs/guide/graphics.md" if chosen == VENUS else
+        steps = ("Linux needs a few steps too: docs/guide/graphics.md" if chosen in setup_lib.LINUX_3D else
                  "Adds a CD with the 3D driver. Once Windows is installed, run install.cmd on it.")
-        if self.settings["graphics.enabled"] if chosen == VENUS else chosen in self.vm_routes:
+        if self.settings["graphics.enabled"] if chosen in setup_lib.LINUX_3D else chosen in self.vm_routes:
             return steps
-        rest = "graphics.enabled=true" if chosen == VENUS else f"graphics.windows={','.join([*self.vm_routes, chosen])}"
+        rest = "graphics.enabled=true" if chosen in setup_lib.LINUX_3D else f"graphics.windows={','.join([*self.vm_routes, chosen])}"
         return f"{steps}\nThis workspace is not set up for 3D yet. You can create the VM now; to add 3D, run afterwards:\n" + setup_lib.command(setup_lib.REPO, self.initial_workspace, f"config {rest}")
 
     def _sync_visibility(self) -> None:
@@ -737,7 +738,7 @@ class SetupApp(App):
                 "disk_bus": disk_bus,
                 "snapshot": snapshot,
                 "display": display_dev,
-                "three_d": self._three_d() == VENUS,
+                "three_d": self._three_d() if self._three_d() in setup_lib.LINUX_3D else False,
                 "control_socket": use_viewer,
                 "tablet": use_tablet,
                 "audio": audio_dev,

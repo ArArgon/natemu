@@ -754,7 +754,7 @@ class SetupLibTests(unittest.TestCase):
 
         self.assertFalse(d.three_d)
         self.assertTrue(p.parse_args(["vm", "disk", "imp", "--disk", "a", "--3d"]).three_d)
-        for lines_3d, device, want in ((setup_lib.VENUS, "virtio-gpu", {"venus": {"enabled": True}}), ([], "virtio-gpu", None)):
+        for lines_3d, device, want in ((setup_lib.venus(True), "virtio-gpu", {"venus": {"enabled": True}}), ([], "virtio-gpu", None)):
             lines = []
             setup_lib._append_common_sections(lines, net=False, forwards=[], display_dev=device, acceleration=lines_3d, audio_dev="hda", control_socket=True)
             made = setup_lib.load_toml("\n".join(lines))

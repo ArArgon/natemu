@@ -92,7 +92,7 @@ def _dispatch_vm(ws: Path, choice: dict) -> None:
         "snapshot": bool(choice.get("snapshot", False)),
         "net": bool(choice.get("net", True)),
         "display": choice.get("display"),
-        "three_d": bool(choice.get("three_d", False)),
+        "three_d": choice.get("three_d", False),
         "tablet": choice.get("tablet"),
         "audio": choice.get("audio"),
         "control_socket": choice.get("control_socket"),
@@ -188,6 +188,8 @@ def _add_common_vm_args(p: argparse.ArgumentParser, *, default_display: str, def
         help=f"display device (default: {default_display})",
     )
     p.add_argument("--3d", dest="three_d", action="store_true", help="3D graphics for a Linux guest on the Mac's GPU; needs --display virtio-gpu (see docs/guide/graphics.md). For Windows: --direct3d")
+    for name, title in setup_lib.LINUX_3D.items():     # with the =, so that a VM's name may follow --3d
+        p.add_argument(f"--3d={name}", dest="three_d", action="store_const", const=name, help=f"the same with the Mac's Vulkan driver {title}")
     p.add_argument("--no-display", action="store_true", help="headless serial only (shorthand for --display none)")
     p.add_argument(
         "--tablet",

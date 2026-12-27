@@ -562,6 +562,16 @@ class WindowsTests(unittest.TestCase):
         file.write_text(file.read_text().replace("enabled = false", "enabled = true"))
         self.assertNotIn("VMs", self.build(keys)[2])
 
+    def test_linux_3d_names_the_macs_driver(self):
+        setup_lib.write_settings(self.ws, self.settings())
+        self.assertEqual(self.vm("m", "--3d=moltenvk")[1]["display"]["acceleration"], {"venus": {"enabled": True, "backend": "moltenvk"}})
+        with patch.object(check_setup, "macos_version", return_value="26.1"):
+            self.assertEqual(self.vm("k", "--3d=kosmickrisp")[1]["display"]["acceleration"], {"venus": {"enabled": True}})
+        with patch.object(check_setup, "macos_version", return_value="15.7"):
+            self.assertEqual(setup_lib.linux_drivers(), ["moltenvk"])
+            with self.assertRaisesRegex(setup_lib.SetupError, "macOS 26"):
+                setup_lib.venus("kosmickrisp")
+
     def test_init_says_which_parts_are_left_out(self):
         setup_lib.write_settings(self.ws, self.settings(virtio_iso="", microsoft_wdk=""))
         self.brew.discard("llvm@15")
@@ -747,8 +757,8 @@ class WindowsTests(unittest.TestCase):
 
     def test_the_vm_page_always_has_3d_and_says_what_the_workspace_lacks(self):
         off = {"graphics.enabled": False, "windows.enabled": False}
-        for settings, chosen, text in ((self.settings(), "dxmt", "install.cmd"), (self.settings(), "venus", "graphics.md"), (off, "none", ""),
-                                       (off, "dxmt", "config graphics.windows=dxmt"), (off, "venus", "config graphics.enabled=true")):
+        for settings, chosen, text in ((self.settings(), "dxmt", "install.cmd"), (self.settings(), "moltenvk", "graphics.md"), (off, "none", ""),
+                                       (off, "dxmt", "config graphics.windows=dxmt"), (off, "moltenvk", "config graphics.enabled=true")):
             for system in setup_lib.SYSTEMS:
                 with self.subTest(system=system, chosen=chosen, text=text):
                     setup_lib.write_settings(self.ws, settings)

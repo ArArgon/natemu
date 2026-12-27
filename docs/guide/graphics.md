@@ -37,7 +37,7 @@ What it needs depends on the Mac. Once 3D is on, `tools/workspace check` lists i
 
 - **macOS 15:** what building natemu needs and Python 3.11 or later. It takes a minute or two.
 
-For a new VM, choose 3D graphics in `tools/workspace vm`, or add `--3d`; the tool also offers to build the part above if it is not there. For a VM you
+For a new VM, choose 3D graphics in `tools/workspace vm`, or add `--3d` (`--3d=moltenvk` for that driver); the tool also offers to build the part above if it is not there. For a VM you
 have, turn it on in its file:
 
 ```toml
