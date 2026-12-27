@@ -116,6 +116,7 @@ where it enables a real workload. The optional items below carry forward from M1
 | [Differential tests](dev/testing.md) | P3 | Partial | Expand real-x86 comparisons, recheck assumptions inherited from QEMU and resolve [intermittent failures](work/test-migration-findings.md). |
 | [x87 copies](design/floating-point.md) | P3 | Built | 64-bit integers and 80-bit values copied through x87 registers arrive unchanged in both modes. |
 | [80-bit x87](design/floating-point.md) | P3 | Built | Accurate mode computes x87 code in 80 bits on every Mac; fast mode keeps doubles. |
+| [x87 in Tier-0](design/translation.md) | P3 | Open | Optional. Tier-0 hands blocks with x87 code to `fexc`; it could call the resident for each x87 instruction instead. Measure what compiling cold x87 blocks costs first. |
 | Legacy 32-bit segments | P3† | Open | Support non-flat default segments when an application requires them. |
 | Disk snapshots | P3 | Built | Persistent qcow2 overlays and [throwaway snapshot disks](guide/configuration.md#limits) work. |
 | VHD/VHDX and NVMe | P3 | Open | Read and write Windows disk formats and offer an NVMe controller. SATA already serves the installer. |
