@@ -5322,6 +5322,7 @@
 
 [fexc-unittest/fexc-slice1-x87-commit]
   Slice1X87Commit.test_a_restarted_compile_keeps_no_x87_map_of_the_first_attempt
+  Slice1X87Commit.test_every_x87_instruction_alone_needs_no_spill_slot
   Slice1X87Commit.test_fault_site_allows_pending_flags_but_rejects_early_architectural_flags
   Slice1X87Commit.test_gate_conditions_disable_trap_flags
   Slice1X87Commit.test_no_fpsr_or_mrs_fpcr_and_shadow_words

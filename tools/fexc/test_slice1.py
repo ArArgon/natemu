@@ -2533,14 +2533,15 @@ class Slice1Exits(unittest.TestCase):
 @unittest.skipUnless(os.access(FEXC, os.X_OK), f'fexc not built: {FEXC} (set $FEXC)')
 class Slice1X87Commit(unittest.TestCase):
     def test_the_integer_pair_is_taken_only_where_a_full_stack_leaves_the_unit(self):
-        # FILD m64, FISTP m64 stores the integer read (the store's site marked for the resident). With an x87 exception
-        # unmasked the FILD's stack check is inline: onto a full stack it pushes the indefinite, which the FISTP must
-        # convert (the integer indefinite, IE; QEMU has no x87 stack faults to compare a VM case with), so no pair there.
-        marked = lambda *extra: [s['guest_offset2'] for s in run('df2bdf7b08', RIP, *extra)[0]['sites'] if s['kind'] == 'store']
-        self.assertEqual(marked(), [0xC0000001])
-        self.assertEqual(marked('--x87-unmasked', '0x4'), [None])
-        # (a step unit: the FISTP alone, its store not a pair's)
-        self.assertEqual([s['guest_offset2'] for s in run('df7b08', RIP, '--max-insts', '1')[0]['sites'] if s['kind'] == 'store'], [None])
+        # FILD m64, FISTP m64 stores the integer read, converting nothing back. With an x87 exception unmasked the FILD's
+        # stack check is inline: onto a full stack it pushes the indefinite, which the FISTP must convert (the integer
+        # indefinite, IE; QEMU has no x87 stack faults to compare a VM case with), so no pair there.
+        def converts(form, *extra):
+            code = bytes.fromhex(run(form, RIP, *extra)[0]['code']['hex'])
+            return any(w & 0xfffffc00 == 0x9e780000 for (w,) in struct.iter_unpack('<I', code[:len(code) & ~3]))   # fcvtzs xD, dN
+        self.assertFalse(converts('df2bdf7b08'))
+        self.assertTrue(converts('df2bdf7b08', '--x87-unmasked', '0x4'))
+        self.assertTrue(converts('df7b08', '--max-insts', '1'))   # (a step unit: the FISTP alone)
 
     def test_fault_site_allows_pending_flags_but_rejects_early_architectural_flags(self):
         import verify_precision as vp
