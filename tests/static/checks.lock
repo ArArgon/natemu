@@ -5235,9 +5235,9 @@
   AfpUpperZero.test_sequences_keep_every_bit
 
 [fexc-unittest/fexc-slice1-afp-x87]
-  AfpX87.test_fast_mode_differs_from_accurate_mode_only_by_its_documented_deviations
   AfpX87.test_integer_operands_follow_the_m4
   AfpX87.test_invalid_operations_give_the_negative_indefinite
+  AfpX87.test_masked_code_differs_from_the_exact_wrapper_only_by_its_documented_deviations
   AfpX87.test_memory_operands_follow_the_m4_and_x86
   AfpX87.test_register_forms_follow_the_m4
 

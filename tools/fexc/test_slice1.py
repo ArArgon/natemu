@@ -1450,11 +1450,10 @@ class AfpDenormal(unittest.TestCase):
                 self.assertEqual(soft_de_words(native_words(form, *self.AFP0, *extra)[1]), 1, name)
             for mask in ('0x0', '0x3d', '0x1'):   # DE masked: a host with AFP has none of it; without, the flag is or-ed into the pending byte (AfpX87 judges it)
                 self.assertFalse(any(l.startswith('and w') and l.endswith('#0x80') for l in native_words(form, '--x87-unmasked', mask)[1]), (name, mask))
-                # (fast mode with every x87 exception masked runs x87 in runs and has no such test: the `masked-x87-de` deviation;
-                # accurate mode and any unmasked exception keep the per-operation wrapper and the test)
+                # (with every x87 exception masked x87 runs in runs and has no such test: the `masked-x87-de` deviation; any unmasked
+                # exception keeps the per-operation wrapper and the test)
                 has = lambda *more: any(l.startswith('and w') and l.endswith('#0x80') for l in native_words(form, *self.AFP0, '--x87-unmasked', mask, *more)[1])
                 self.assertEqual(has(), mask != '0x0', (name, mask))
-                self.assertTrue(has('--accurate'), (name, mask))
         # not the integer forms (fiadd m32, fiadd m16, fild), the register forms: no memory operand to test
         for form in ('da03', 'de03', 'df03', 'd8c1', 'dec1', 'd9c0', 'd8d1', 'dfe9', 'd9e4'):
             self.assertEqual(soft_de_words(native_words(form, *self.AFP0, '--x87-unmasked', '0x2')[1]), 0, form)
@@ -1671,7 +1670,7 @@ class AfpX87(unittest.TestCase):
            'd9fa', 'd9fc', 'd8d1', 'd8d9', 'd9c0', 'd9e0', 'd9e1', 'dfe9']
 
     def run_form(self, form, afp, st0, st1, mem, e, fast=False, rc=0):
-        words, lines, spills = native_words(form, *([] if afp else ['--feature', 'afp=0'] if fast else ['--feature', 'afp=0', '--accurate']))
+        words, lines, spills = native_words(form, *([] if afp else ['--feature', 'afp=0'] if fast else ['--feature', 'afp=0', '--x87-unmasked', '0x20']))     # (PE unmasked: the per-operation wrapper)
         self.assertEqual(spills, 0, form)
         i = max(k for k, l in enumerate(lines) if l.startswith('svc'))
         while lines[i - 1].startswith(('mov w0', 'movk w0')): i -= 1
@@ -1720,7 +1719,7 @@ class AfpX87(unittest.TestCase):
 
     def test_invalid_operations_give_the_negative_indefinite(self):
         """x86's real indefinite is the negative QNaN (AH = 0's default is the positive one); the NaN-operand cases are judged by the M4 above.
-        Fast mode gives the positive one (`x87-nan-results`)."""
+        Without the wrapper (every exception masked) fast mode gives the positive one (`x87-nan-results`)."""
         for form, st0, st1 in (('d8f1', self.D['zero'], self.D['zero']), ('d8e1', self.D['inf'], self.D['inf']), ('d8c9', self.D['inf'], self.D['zero']),
                                ('d8c1', self.D['inf'], self.D['ninf']), ('d9fa', 0xbff0000000000000, None), ('d9fa', self.D['ninf'], None)):
             for fast, want in ((False, 0xfff8000000000000), (True, 0x7ff8000000000000)):
@@ -1729,13 +1728,14 @@ class AfpX87(unittest.TestCase):
                 self.assertEqual(got, want, (form, fast, hex(got)))
                 self.assertEqual(r[0x4b4] & 1, 1, (form, fast, 'IE'))
 
-    def test_fast_mode_differs_from_accurate_mode_only_by_its_documented_deviations(self):
-        """Every case of the three tests above, fast mode's code against accurate mode's (both afp=0, no AFP bit in FPCR), under each of the
+    def test_masked_code_differs_from_the_exact_wrapper_only_by_its_documented_deviations(self):
+        """Every case of the three tests above, the code with every exception masked against the per-operation wrapper's (`exact`: an
+        exception unmasked; both afp=0, no AFP bit in FPCR), under each of the
         four rounding modes. The whole state is equal but:
-        `masked-x87-de`: FSW.DE is never set by fast mode (accurate mode sets it for a denormal m32/m64 operand);
-        `x87-nan-results`: where accurate mode's result is a NaN, fast mode's may be another NaN: the positive default NaN where no
-        operand is a NaN (accurate: the negative one), or a signalling operand quieted where the other, quiet operand comes first
-        (Arm takes a signalling NaN first; accurate mode returns that quiet operand). The signalling operand is an m64 one or sits
+        `masked-x87-de`: FSW.DE is never set by masked code (the wrapper sets it for a denormal m32/m64 operand);
+        `x87-nan-results`: where the wrapper's result is a NaN, masked code's may be another NaN: the positive default NaN where no
+        operand is a NaN (the wrapper: the negative one), or a signalling operand quieted where the other, quiet operand comes first
+        (Arm takes a signalling NaN first; the wrapper returns that quiet operand). The signalling operand is an m64 one or sits
         in a register (seeded here; FLD m80 puts one there: run_i5c's nan-qnan-st0-snan-reg-fadd); an m32 one is quieted by its convert."""
         nan = lambda v: (v & 0x7fffffffffffffff) > 0x7ff0000000000000
         seen = {'de': 0, 'default': 0, 'choice': 0}
@@ -1751,7 +1751,7 @@ class AfpX87(unittest.TestCase):
                 if y == 0x7ff8000000000000 and x == 0xfff8000000000000 and not any(nan(o) for o in ops): seen['default'] += 1
                 else:
                     self.assertIn(y, [o | 1 << 51 for o in ops if nan(o) and not o >> 51 & 1], (what, hex(x), hex(y)))   # a signalling operand, quieted
-                    self.assertIn(x, [o for o in ops if nan(o) and o >> 51 & 1], (what, hex(x), hex(y)))                 # accurate: the quiet one
+                    self.assertIn(x, [o for o in ops if nan(o) and o >> 51 & 1], (what, hex(x), hex(y)))                 # the wrapper: the quiet one
                     seen['choice'] += 1
                 f[s:s + 8] = a[s:s + 8]
             self.assertEqual(a, f, what)

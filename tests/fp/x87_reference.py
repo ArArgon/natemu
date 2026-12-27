@@ -2,6 +2,7 @@
 exact result, flags and C1 of the arithmetic (`arithmetic`), and the true value of the transcendental functions to about
 150 bits (`true_value`), from which `error` measures a result in units in its last place. A register is (significand,
 sign and exponent), as FSTP m80 stores it."""
+import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import functools
 import math
 
