@@ -660,6 +660,11 @@ def check(repo: Path, workspace: Optional[Path], settings: Optional[Dict[str, An
     wanted.update(settings or {})
     res = check_setup.check_all(tests, graphics=wanted["graphics.enabled"], container=_builds_linux_here(repo))
     res.items += check_windows(repo, workspace, wanted)
+    for name in chosen_parts(wanted) if workspace else []:
+        lacking = [i for i in _missing_for(res, name) if not (i.always or i.confirm)]
+        if lacking and not any(i.label.startswith("python3") for i in lacking) and part_is_current(repo, workspace, name):
+            for item in lacking:
+                item.ok, item.detail = True, f"not needed now: {PARTS[name].title} is built and up to date"
     firmware = check_setup.CheckItem("UEFI firmware", True, "not found; only VMs that start through UEFI need it, such as one installed from an ISO",
                                      group="vms", hint="brew install qemu", warn=True)
     try:
@@ -836,6 +841,13 @@ def _fingerprint(path: Path) -> Path:
     return path / "fingerprint" if path.is_dir() else path.with_name(path.name + ".fingerprint")
 
 
+def _disc_key(workspace: Path) -> str:
+    """What the driver disc was made from, "" without a disc. Its bytes say nothing: the tool that writes a disc image never writes the same ones twice."""
+    disc = workspace / "lib" / PARTS["driver"].path
+    fingerprint = _fingerprint(disc)
+    return "" if not disc.is_file() else fingerprint.read_text(encoding="utf-8").partition("\n")[0] if fingerprint.is_file() else "unknown"
+
+
 def _write_fingerprint(path: Path, key: str) -> None:
     files = sorted(p for p in path.rglob("*") if p.is_file() and p != _fingerprint(path)) if path.is_dir() else [path]
     base = path if path.is_dir() else path.parent
@@ -861,7 +873,7 @@ def part_is_current(repo: Path, workspace: Path, name: str) -> bool:
 def build_parts(repo: Path, workspace: Path, chk: check_setup.CheckResult) -> Optional[str]:
     """Build each chosen part that is not current. Returns which were not built and why; the old ones then stay."""
     problems: List[str] = []
-    settings, disc = read_settings(workspace), _sha256(workspace / "lib" / PARTS["driver"].path)
+    settings, disc = read_settings(workspace), _disc_key(workspace)
     for name in chosen_parts(settings):
         part, missing = PARTS[name], _missing_for(chk, name)
         path = workspace / "lib" / part.path
@@ -960,9 +972,9 @@ ROUTE_WAITS = "enabled = false     # not built yet"
 
 
 def _tell_windows_vms(workspace: Path, disc_before: str) -> None:
-    """After a build: which VMs wait for a part that is there now, and with a new driver, whose hash is not `disc_before`, which need it installed."""
+    """After a build: which VMs wait for a part that is there now, and with a new driver, whose key is not `disc_before`, which need it installed."""
     lib = workspace / "lib"
-    disc = _sha256(lib / PARTS["driver"].path)
+    disc = _disc_key(workspace)
     have, without, waiting = [], [], []
     for file in sorted((workspace / "vms").glob("*/vm.toml")):
         text = file.read_text(encoding="utf-8", errors="replace")

@@ -46,6 +46,7 @@ class CheckItem:
     warn: bool = False        # with ok: works, or is needed only sometimes; the detail says what to know
     setting: Optional[str] = None     # the setting that holds the file's path
     confirm: Optional[str] = None     # a version of Apple's toolkit that waits for the user's yes
+    always: bool = False      # needed to run a part too, not only to build it
 
     def lines(self) -> List[str]:
         """The line of the list, with the way to fix it below when there is something to fix."""
@@ -361,7 +362,7 @@ def check_windows(settings: Dict[str, Any], packages: Dict[str, Any], routes: Se
         items.append(CheckItem(name, bool(found), str(found) if found else f"not found; {why}", group, name))
 
     if int(macos.split(".")[0] or 0) < 26:
-        items += [CheckItem("macOS 26", False, f"this is macOS {macos}; Direct3D for Windows guests needs 26 or later", r) for r in ("driver", *routes)]
+        items += [CheckItem("macOS 26", False, f"this is macOS {macos}; Direct3D for Windows guests needs 26 or later", r, always=True) for r in ("driver", *routes)]
     for name in ("llvm@22", "lld@22"):
         formula(name, "driver", "it compiles the driver")
     for key, package in packages.items():
@@ -379,7 +380,7 @@ def check_windows(settings: Dict[str, Any], packages: Dict[str, Any], routes: Se
         items.append(_toolkit(settings, toolkit))
         rosetta = query(["arch", "-x86_64", "/usr/bin/true"], time.monotonic() + COMMAND_TIMEOUT)[1]
         items.append(CheckItem("Rosetta", rosetta in (None, NO_ANSWER), rosetta if rosetta == NO_ANSWER else "not found; D3DMetal 3.0 is Intel code" if rosetta else "installed",
-                               "d3dmetal", hint="softwareupdate --install-rosetta", warn=rosetta == NO_ANSWER))
+                               "d3dmetal", hint="softwareupdate --install-rosetta", warn=rosetta == NO_ANSWER, always=True))
     return items
 
 

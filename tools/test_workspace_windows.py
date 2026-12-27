@@ -19,8 +19,9 @@ from test_workspace import setup_page, workspace
 # Stand-ins for tools/renderer/dxmt.sh and d3dmetal.sh and tools/windows-driver/build.py: the same arguments, and the finished part put in place last.
 FOLDER = '#!/bin/sh\nset -eu\n[ ! -e "$(dirname "$0")/fail" ] || { echo "it broke" >&2; exit 1; }\n' \
          'rm -rf "$2"; mkdir -p "$2"; echo "$3" > "$2/made-with"; [ ! -d "$3/Resources" ] || cp -R "$3" "$2/D3DMetal.framework"\n'
-DISC = 'import pathlib, sys\nhere = pathlib.Path(__file__).parent\nif (here / "fail").exists(): sys.exit("it broke")\n' \
-       'wdk, sdk, out = map(pathlib.Path, sys.argv[1:])\nout.parent.mkdir(parents=True, exist_ok=True)\nout.write_bytes((here / "driver").read_bytes())\n'
+DISC = 'import pathlib, sys, time\nhere = pathlib.Path(__file__).parent\nif (here / "fail").exists(): sys.exit("it broke")\n' \
+       'wdk, sdk, out = map(pathlib.Path, sys.argv[1:])\nout.parent.mkdir(parents=True, exist_ok=True)\n' \
+       'out.write_text(f"{(here / \'driver\').read_text()}, written at {time.time_ns()}")\n'     # as hdiutil: never the same bytes twice
 BOTH = {"graphics.enabled": True, "windows.enabled": True, "graphics.windows": ["dxmt", "d3dmetal"]}
 
 
@@ -211,7 +212,7 @@ class WindowsTests(unittest.TestCase):
         self.assertEqual(self.build(keys)[:2], (None, every))
         self.assertEqual((lib / "renderer/neptune/dxmt/made-with").read_text(), "/brew/llvm@15\n")
         self.assertTrue((lib / "renderer/neptune/d3dmetal/D3DMetal.framework/D3DMetal").is_file())
-        self.assertEqual((lib / "windows/natemu-neptune.iso").read_text(), "driver 1")
+        self.assertTrue((lib / "windows/natemu-neptune.iso").read_text().startswith("driver 1,"))
         self.assertEqual(self.build(keys)[:2], (None, []))
         for name in every:
             keys[name] = keys[name].replace("1 ", "2 ") if " " in keys[name] else keys[name] + "x"
@@ -227,6 +228,24 @@ class WindowsTests(unittest.TestCase):
         problem, built, _ = self.build(keys)
         self.assertEqual(built, [])
         self.assertRegex(problem, "Direct3D with DXMT: not built: something it needs is missing. The one from before stays(.|\n)*brew install llvm@15")
+
+    def test_the_check_asks_for_nothing_that_only_finished_parts_needed(self):
+        setup_lib.write_settings(self.ws, self.settings())
+        keys = {"renderer": "r", "dxmt": "x llvm@15=15.0.7", "d3dmetal": "m", "driver": "d llvm@22=22.1 lld@22=22.1"}
+        self.build(keys)
+        setup_lib.write_settings(self.ws, {"files.microsoft_wdk": "", "files.microsoft_sdk": ""})
+        self.brew.clear()
+
+        def missing():
+            plain = check_setup.CheckResult()
+            with patch.object(setup_lib, "_framework", lambda repo, what, kind, *a: keys[kind]), patch.object(check_setup, "check_all", lambda *a, **k: plain):
+                return [i.label for i in setup_lib.check(self.repo, self.ws).missing()]
+        self.assertEqual(missing(), [])
+        self.unsigned = ["arch"]
+        self.assertEqual(missing(), ["Rosetta"], "D3DMetal does not run without it")
+        self.unsigned = []
+        keys["driver"] = "d2 llvm@22=- lld@22=-"
+        self.assertEqual(missing(), ["llvm@22", "lld@22", "Microsoft's WDK package", "Microsoft's SDK package"], "a new version needs all of it again")
 
     def test_a_toolkit_that_is_gone_is_read_from_the_workspace(self):
         given = self.toolkit("3.0")
@@ -255,7 +274,7 @@ class WindowsTests(unittest.TestCase):
         self.assertEqual(built, ["renderer", "dxmt", "d3dmetal", "driver"])
         self.assertEqual(problem.count("The one from before stays"), 3)
         self.assertIn("it broke", out)
-        self.assertEqual((self.ws / "lib/windows/natemu-neptune.iso").read_text(), "driver 1")
+        self.assertTrue((self.ws / "lib/windows/natemu-neptune.iso").read_text().startswith("driver 1,"))
         self.assertTrue((self.ws / "lib/renderer/neptune/dxmt/made-with").is_file())
         for folder in ("renderer", "windows-driver"):
             (self.repo / "tools" / folder / "fail").unlink()
@@ -280,10 +299,13 @@ class WindowsTests(unittest.TestCase):
         out = self.build(keys)[2]
         self.assertIn("is ready, and these VMs have its disc: has-disc\n", out)
         self.assertIn(other, out)
+        disc = self.ws / "lib/windows/natemu-neptune.iso"
+        before = disc.read_text()
+        disc.write_text("damaged")
+        problem, built, out = self.build(keys)
+        self.assertEqual((problem, built, disc.read_text() == before), (None, ["driver"], False))
+        self.assertNotIn("VMs", out, "other bytes, but the same driver")
         keys["driver"] = "d2"
-        self.assertNotIn("VMs", self.build(keys)[2], "the same disc came out")
-        keys["driver"] = "d3"
-        (self.repo / "tools/windows-driver/driver").write_text("driver 2")
         out = self.build(keys)[2]
         self.assertRegex(out, "has changed, and these VMs have its disc: has-disc\n.*run install.cmd on the disc NATEMU3D in Windows again")
         self.assertIn(other, out)
