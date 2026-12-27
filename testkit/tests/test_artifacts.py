@@ -248,7 +248,7 @@ def test_each_part_for_direct3d_is_built_again_exactly_when_something_it_is_made
     """tools/workspace builds DXMT, D3DMetal's part and the driver disc again when their keys change."""
     DXMT, METAL, DRIVER = 'dxmt', 'd3dmetal', 'driver'
     files = {'tools/renderer/dxmt.sh': {DXMT}, 'tools/renderer/d3dmetal.sh': {METAL}, 'tools/renderer/common.sh': {DXMT, METAL},
-             'tools/renderer/requirements.lock': {DXMT, METAL}, 'tools/renderer/build.sh': set(), 'tools/windows-driver/pins.toml': {DRIVER},
+             'tools/renderer/requirements.lock': {DXMT, METAL}, 'tools/renderer/build.sh': {METAL}, 'tools/windows-driver/pins.toml': {DRIVER},
              'tools/windows-driver/include/new.h': {DRIVER}}
     pins = {'tools/renderer/neptune.pins': {'dxmt': {DXMT}, 'd3dmetal-native': {METAL}},
             'crates/host/src/display/renderer.pins': {'virglrenderer': {METAL}, 'libepoxy': {METAL}, 'mesa': set()}}
