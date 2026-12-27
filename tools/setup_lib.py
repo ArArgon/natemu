@@ -1226,18 +1226,21 @@ ROUTE_WAITS = "enabled = false     # not built yet"
 
 
 def _tell_windows_vms(workspace: Path, disc_before: str) -> None:
-    """After a build: which VMs wait for a part that is there now, and with a new driver, whose revision is not `disc_before`, which need it installed."""
+    """After a build: turns on, in the VMs that were made before it, the lines windows_parts wrote for a part that is there now, and nothing else in
+    those files; and with a new driver, whose revision is not `disc_before`, says which VMs need it installed."""
     lib = workspace / "lib"
     disc = _disc_revision(workspace)
     have, without, waiting = [], [], []
     for file in sorted((workspace / "vms").glob("*/vm.toml")):
-        text = file.read_text(encoding="utf-8", errors="replace")
+        text = file.read_text(encoding="utf-8", errors="surrogateescape")
         has_disc = re.search(r"^[ \t]*path\b.*natemu-neptune\.iso", text, re.M)
         disc_waits = not has_disc and DISC_WAITS in text and f"\n# {DRIVER_DISC[2]}" in text
         route = re.search(rf'^{ROUTE_WAITS}.*\nbackend = "(dxmt|d3dmetal)"', text, re.M)
         if (disc_waits or route) and (disc or not disc_waits) and (not route or (lib / PARTS[route[1]].path).is_dir()):
-            waiting.append(f"  {file}: " + ", and ".join([*(["take the # off the five lines of the disk natemu3d"] if disc_waits else []),
-                                                          *(["set enabled = true under [display.acceleration.neptune]"] if route else [])]))
+            ready = text.replace("\n".join([DISC_WAITS, *(f"# {line}" for line in DRIVER_DISC)]), "\n".join(DRIVER_DISC))
+            ready = re.sub(rf"^{ROUTE_WAITS}.*$", "enabled = true", ready, flags=re.M)
+            file.write_text(ready, encoding="utf-8", errors="surrogateescape")
+            waiting.append(file.parent.name)
         elif has_disc:
             have.append(file.parent.name)
         elif not disc_waits and re.search(r"^[ \t]*\[display\.acceleration\.neptune\][^\[]*^[ \t]*enabled\s*=\s*true", text, re.M):
@@ -1252,8 +1255,8 @@ def _tell_windows_vms(workspace: Path, disc_before: str) -> None:
             print("\n".join([f"The 3D driver for Windows {what}. These VMs draw Direct3D through natemu, but do not have its disc:", *without,
                              "Add these lines to each file:", *(f"  {line}" for line in DRIVER_DISC), f"Then start the VM and {install}{again}."]))
     if waiting:
-        print("\n".join(["3D for Windows is ready, and these VMs were made before it was. Change these files:", *waiting,
-                         f"Then start the VM. If the driver is not in its Windows yet, copy the VM's disk first and {install}."]))
+        print(f"3D for Windows is ready and now turned on in the VMs that waited for it: {', '.join(waiting)}\n"
+              f"It works from a VM's next start. If the driver is not in its Windows yet, copy the VM's disk first and {install}.")
 
 
 def update_and_reexec(
@@ -1511,7 +1514,7 @@ class WindowsParts(NamedTuple):
 
 def windows_parts(workspace: Path, *, route: Optional[str], display_dev: str, driver_disc: Optional[bool], virtio_iso: bool) -> WindowsParts:
     """`route`: a Direct3D route, "none", or None for the first one the settings have. `driver_disc`: None for a VM that has a route. A part that
-    is not built yet is written so that the VM starts without it; the build that makes it says what to change (_tell_windows_vms)."""
+    is not built yet is written so that the VM starts without it; the build that makes it turns it on (_tell_windows_vms)."""
     routes = direct3d_routes(read_settings(workspace))
     if route not in (None, NO_ROUTE):
         check_three_d(True, display_dev)
@@ -1520,7 +1523,7 @@ def windows_parts(workspace: Path, *, route: Optional[str], display_dev: str, dr
     there = (workspace / "lib" / PARTS["driver"].path).is_file()
     wanted = [*routes, *([route] if route != NO_ROUTE and route not in routes else [])] or ["dxmt"]
     choose = "" if wanted == routes else f"{command(REPO, workspace, 'config graphics.windows=' + ','.join(wanted))}\nand "
-    build_first = f"{choose}{command(REPO, workspace, 'build')}, which then says what to change in this VM's vm.toml."
+    build_first = f"{choose}{command(REPO, workspace, 'build')}, which then turns it on in this VM."
     acceleration, discs, notes, steps = [], [], [], []
     if virtio_iso:
         steps.append("  Run virtio-win-guest-tools.exe on the virtio-win disc. It brings the drivers for the network and the pointer.")

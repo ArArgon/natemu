@@ -98,7 +98,7 @@ the guided `tools/workspace vm` asks for the system too:
   and says what to add to `vm.toml` later.
 - With Direct3D in the workspace, the disc with natemu's 3D driver as well, and Direct3D turned on in `vm.toml`. `--direct3d` chooses between
   `dxmt` and `d3dmetal`, or `none`, which leaves the driver's disc out too; `--no-3d-disc` leaves out only the disc. A part that is not built yet
-  is left turned off in `vm.toml`; the build that makes it says what to change there.
+  is left turned off in `vm.toml`; the build that makes it turns it on.
 
 For a Windows disk you already have: `tools/workspace vm disk NAME --disk PATH --os windows`.
 

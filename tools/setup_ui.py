@@ -426,7 +426,7 @@ class SetupApp(App):
                     yield Checkbox("Old-style video BIOS under UEFI", value=False, id="vm-legacy-video")
                 with row("hyperv", "Hyper-V"):
                     yield Checkbox("Tell the system it runs in a VM", value=True, id="vm-hyperv")
-                with row("fp", "Decimal maths"):
+                with row("fp", "Floating point"):
                     yield Select(FP_OPTIONS, value="fast", allow_blank=False, id="vm-fp", classes="field-input")
 
     def on_mount(self) -> None:
