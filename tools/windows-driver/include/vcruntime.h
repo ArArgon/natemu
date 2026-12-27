@@ -8,11 +8,9 @@
 #ifdef __cplusplus
 #define _CRT_BEGIN_C_HEADER __pragma(pack(push, 8)) extern "C" {
 #define _CRT_END_C_HEADER } __pragma(pack(pop))
-typedef bool __crt_bool;
 #else
 #define _CRT_BEGIN_C_HEADER __pragma(pack(push, 8))
 #define _CRT_END_C_HEADER __pragma(pack(pop))
-typedef _Bool __crt_bool;
 #endif
 #define _CRT_PACKING 8
 

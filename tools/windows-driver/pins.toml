@@ -1,6 +1,6 @@
 # What natemu's Windows 3D driver for Neptune is built from.
-# A change to anything in this folder, or to a commit here, raises `revision` and takes a newer `date`: Windows ranks drivers by date, then version.
-revision = 6            # the driver is version 100.7.REVISION.1
+# A change to anything in this folder, or to a commit here, raises `revision`, and `date` never goes back: Windows ranks drivers by date, then version.
+revision = 7            # the driver is version 100.7.REVISION.1
 date = "2026-12-27"
 
 [sources.viogpu-wddm]   # the kernel driver and the two helper programs
@@ -10,7 +10,7 @@ commit = "e17ce6478b920ebc0b2d330d6280bbcea60fd5cd"
 [sources.mesa]          # the Direct3D driver
 url = "https://github.com/ArArgon/natemu-mesa"
 commit = "19ae8e80ceecf5680b51492adfc70e9fffbf71b6"
-paths = ["include", "src/c11", "src/util", "src/virtio"]
+paths = ["include", "licenses", "src/c11", "src/util", "src/virtio"]
 
 # Microsoft's packages, which the user downloads: nuget.org's own SHA-512 of each file.
 [packages.wdk]

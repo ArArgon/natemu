@@ -13,6 +13,7 @@ passed on, so there is no ready-made one. [The guide](../guide/windows-3d.md) is
 | `driver/vgpusrv.exe`, `viogpuap.exe` | a service and its helper: Windows follows the size of the viewer's window |
 | `driver/viogpu3d.inf` | the fork's template, filled in by `build.py` |
 | `install.cmd`, `install.ps1` | the installer |
+| `licenses/` | the licence texts of both forks, and the copyright notices of the Mesa files that were compiled |
 
 Both backends use this one driver. It and the renderer on the Mac are a pair: the protocol between them has no version check that
 catches every change, so their pins move together. Neptune's Vulkan driver is left out of the package.
@@ -40,7 +41,7 @@ folder), because the whole packages were not at hand. The first build from the p
 **Versions.** The version is `100.7.<revision>.1`, the same in the INF and in `viogpu3d.sys`: `dxgkrnl` leaves the device off
 (code 31, status 0xC0000182) if they differ, although the package installs without complaint. The build refuses a mismatch. Among drivers
 of the same rank Windows takes the newest date, then the highest version, and virtio-win's plain display driver has our rank. So every change
-raises the revision and takes a newer date, and the build refuses a date that is not after virtio-win's.
+raises the revision and never sets the date back, and the build refuses a date that is not after virtio-win's.
 
 **Paths.** No file on the disc may contain a folder of the Mac it was built on; the build looks for them and refuses.
 
@@ -49,7 +50,11 @@ raises the revision and takes a newer date, and the build refuses a date that is
 It checks for 64-bit Windows 10 (build 16299 to 21999) and for Secure Boot being off, asks, turns on test signing, sets
 `GraphicsDrivers\DisablePagingContextGpuVa` = 1 and restarts Windows. A task at the next sign-in goes on: it makes a certificate, trusts
 it, signs the files and a catalog with it, deletes its private key, installs with `pnputil` and restarts. With both settings in place it
-goes straight to the second part, which is the update. The log is `C:\ProgramData\natemu-3d\install.log`.
+goes straight to the second part, which is the update.
+
+It signs a copy of the files in `C:\Program Files\natemu-3d`, where its log `install.log` also is. Only administrators can write there. In
+`C:\ProgramData` any user can make the folder first, keep it, and swap a file before it is signed and loaded into the kernel. Whether it has
+administrator rights is asked by role, because Windows translates the name of the Administrators group.
 
 The registry value has to be there before the driver: without it Windows 10 ended on its Recovery screen (one run, December 26, 2026;
 the stop code was not read).
@@ -62,9 +67,13 @@ driver (July 2023), which could neither preempt nor recover:
 - `GraphicsDrivers\Scheduler\EnablePreemption` = 0: Windows' scheduler does not ask the driver to give way. Also a debugging setting.
 
 The driver has since learned both: it answers a preemption at the next packet boundary, recovers from a reset, and lets no packet wait
-longer than 1.2 s for the host, inside Windows' limit of 2 s. An update does not remove the values from a Windows that has them. An experiment on Windows
-10 build 19044 with DXMT (December 27, 2026, M2 Max, one guest each) gave the same test results with the values and without them, and no
-graphics time-out in Windows' log. macOS itself ends a job that keeps the GPU for some seconds.
+longer than 1.2 s for the host, inside Windows' limit of 2 s. An update does not remove the values from a Windows that has them.
+
+Experiments on Windows 10 build 19044 with DXMT (December 27, 2026, M2 Max) showed no difference. The Direct3D tests gave the same results
+with the values and without them. So did single GPU jobs of growing length, three runs each way in one guest: jobs of up to 2 s finished, and
+macOS ended all ten longer ones in every run ("Impacting Interactivity" in the host's log). Windows logged no graphics time-out. In one
+earlier run with the values, jobs of up to 4.5 s went through; it did not happen again. As macOS ends long jobs first, these runs do not show
+what Windows would do with a job that really hangs. The Windows program is not told that its job was ended: it reads old or partial results.
 
 **Direct3D 9** goes through Windows' own Direct3D 12 layer to our driver. DXMT offers no Direct3D 12, so with it Direct3D 9 programs fail,
 also those that ran on Windows' software renderer before.

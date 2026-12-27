@@ -1,14 +1,17 @@
 # install.ps1 [-Yes]: natemu's 3D graphics driver for Windows 10 (64 bit), from this disc.
 # First run: checks, asks, turns on test signing and one registry value, restarts, then goes on by itself after the next sign-in.
-param([switch]$Yes, [switch]$Resumed)
+param([switch]$Yes, [switch]$Resumed, [switch]$Elevated)
 $ErrorActionPreference = 'Stop'
 $me = $MyInvocation.MyCommand.Path; $src = Join-Path (Split-Path $me) 'driver'
-$work = "$env:ProgramData\natemu-3d"; $task = 'natemu 3D driver setup'; $subject = 'CN=natemu 3D driver (made on this PC)'
+# not ProgramData: a user without administrator rights could make the folder there first, and swap files in it before they are signed
+$work = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'natemu-3d'; $task = 'natemu 3D driver setup'; $subject = 'CN=natemu 3D driver (made on this PC)'
 $gfx = 'HKLM:\SYSTEM\CurrentControlSet\Control\GraphicsDrivers'
 
-$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators')
+# the role, not the group's name: Windows translates that
+$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $admin) {
-    $a = "-NoProfile -ExecutionPolicy Bypass -File `"$me`""; if ($Yes) { $a += ' -Yes' }
+    if ($Elevated) { Write-Host 'Windows did not give this administrator rights. Nothing was changed.'; if (-not $Yes) { Read-Host 'Press Enter to close' }; exit 1 }
+    $a = "-NoProfile -ExecutionPolicy Bypass -File `"$me`" -Elevated"; if ($Yes) { $a += ' -Yes' }
     Start-Process powershell.exe -Verb RunAs -ArgumentList $a; exit
 }
 New-Item -ItemType Directory -Force $work | Out-Null

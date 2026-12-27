@@ -1,7 +1,7 @@
 # 3D graphics in Windows 10
 
-Programs in a Windows 10 guest can draw on the Mac's GPU: games, browsers and anything else that uses Direct3D. It is experimental and
-needs macOS 26 or later. `tools/workspace` builds what runs on the Mac and a disc with a driver for Windows; you run the disc's installer
+Programs in a Windows 10 guest that use Direct3D can draw on the Mac's GPU. It is experimental: small test programs, one benchmark (Heaven) and
+Microsoft Edge were tried, no games. It needs macOS 26 or later. `tools/workspace` builds what runs on the Mac and a disc with a driver for Windows; you run the disc's installer
 in Windows once.
 
 Before you start:
@@ -75,7 +75,7 @@ names the new version and asks; Windows restarts once.
 
 ## If it does not work
 
-- What the installer did is in `C:\ProgramData\natemu-3d\install.log`.
+- What the installer did is in `C:\Program Files\natemu-3d\install.log`.
 - "Secure Boot is on": turn it off in the firmware's settings and run the installer again.
 - The Device Manager shows an error at the display adapter: run `tools/workspace build` and then the installer again. If that does not help, go back to the
   copy of the disk.
