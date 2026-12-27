@@ -27,7 +27,7 @@ launch = { machine = { transport = { disk = "pci", nic = "pci", rng = "pci" } } 
 smoke = true
 
 [suite.cases.qcow2]
-params = { cases = ["qcow2", "qcow2-trim", "overlay"] }
+params = { cases = ["qcow2", "qcow2-trim", "overlay", "qcow2-zlib", "qcow2-zstd"] }
 
 [suite.cases.multidisk]
 params = { cases = ["multidisk"] }

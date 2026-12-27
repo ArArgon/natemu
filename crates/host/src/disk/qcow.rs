@@ -39,7 +39,7 @@ pub(super) fn image(
         .map_err(|e| format!("disk {}: {e}", path.display()))?;
     let top = ImageFile::with_path(file, path);
     let header = QcowHeader::new(&top).map_err(|e| refused(path, &e))?;
-    check(&header, path, read_only)?;
+    check(&top, &header, path, read_only)?;
     let seen = vec![(info.dev(), info.ino())];
     let chain = chain(path, &header, backing, seen, id)?;
     let qcow =
@@ -55,9 +55,9 @@ pub(super) fn image(
 }
 
 /// The strict opener's refusals that the vendored parser does not make, or makes without saying what to do. Encryption,
-/// an external data file, extended L2 entries, a compression type other than zlib and unknown incompatible bits are
+/// an external data file, extended L2 entries, a compression type other than zlib and zstd and unknown incompatible bits are
 /// refused by [`QcowHeader::new`] already.
-fn check(header: &QcowHeader, path: &Path, read_only: bool) -> Result<()> {
+fn check(file: &ImageFile, header: &QcowHeader, path: &Path, read_only: bool) -> Result<()> {
     let p = path.display();
     if header.size == 0 || !header.size.is_multiple_of(512) {
         return Err(format!(
@@ -85,6 +85,12 @@ fn check(header: &QcowHeader, path: &Path, read_only: bool) -> Result<()> {
              or copy it without them (qemu-img convert -O qcow2)"
         ));
     }
+    if header.refcount_order > 6 {
+        return Err(format!(
+            "disk {p}: qcow2 refcount order {} is not one of 0 to 6",
+            header.refcount_order
+        ));
+    }
     // The vendored code never grows the refcount table, so allocation fails once the file outgrows what it covers
     // (qemu-img gives a small image a one-cluster table: about 4 GiB of file at 4 KiB clusters). Refuse up front
     // when the table cannot cover everything the image can need: every data cluster, its L2 tables twice (a moved
@@ -99,6 +105,16 @@ fn check(header: &QcowHeader, path: &Path, read_only: bool) -> Result<()> {
         return Err(format!(
             "disk {p}: its refcount table covers {covered} bytes of file, less than the {need} this image can grow to, \
              and natemu cannot grow it; copy the image (qemu-img convert -O qcow2 -o cluster_size=65536 {p} ...)"
+        ));
+    }
+    if let Some((need, limit)) =
+        natemu_qcow::compressed_outgrows(file, header).map_err(|e| refused(path, &e))?
+    {
+        return Err(format!(
+            "disk {p}: the image holds compressed clusters and can grow to {need} bytes of file, more than the {limit} \
+             natemu can write in such an image with {} byte clusters; copy the image uncompressed \
+             (qemu-img convert -O qcow2 -o cluster_size=65536 {p} ...), or use it read-only or as the backing of an overlay",
+            1u64 << header.cluster_bits
         ));
     }
     Ok(())

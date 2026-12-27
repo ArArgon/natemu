@@ -16,10 +16,6 @@ qcow2 image code vendored from Cloud Hypervisor, adapted to build and test on ma
 - `engine_sync.rs`, `engine_uring.rs` (async engines; coupled to vm-memory, virtio-queue,
   vm-virtio, `AsyncIo`). Their 65 + 15 tests went with them.
 - `DiskFile`/`AsyncDiskFile` wrappers in `mod.rs` and every `disk_file`/`async_io` trait.
-- Compression: `flate2` and `zstd` are not dependencies. Compressed clusters fail with EIO on read
-  and on copy-on-write; a header with compression type zstd (or any other non-zlib type) is
-  refused (`UnsupportedCompressionType`). The zlib header value is still accepted so an image that
-  merely declares the default opens; only reading a compressed cluster fails.
 - O_DIRECT / `AlignedBuffer` bounce paths; `/proc/self/fd` lookups; block-device ioctls
   (`BLKDISCARD`, `BLKZEROOUT`, `BLKGETSIZE64`) and `query_device_size` (regular files only).
 - `io_uring`, `test-utils` features, `vmm_sys_util` use (including `SeekHole`).
@@ -47,15 +43,39 @@ qcow2 image code vendored from Cloud Hypervisor, adapted to build and test on ma
   `cow_write_sync`, `scatter_read_sync`, `deallocate_range_result` with `AsyncIoOperation`
   replaced by slices and errno codes by `io::Result`). These are not the final facade: no locks
   beyond the metadata lock, no flush ordering, no exclusive file lock.
-- Test helpers: `vmm_sys_util` `TempFile`/`TempDir` -> small std versions in `test_util.rs`;
-  `compress_allocated_clusters` emits deflate "stored" blocks instead of using flate2.
+- Test helpers: `vmm_sys_util` `TempFile`/`TempDir` -> small std versions in `test_util.rs`.
+- The decoders of compressed clusters (`decoder.rs`), and their reads: see "Compressed clusters".
+
+## Compressed clusters
+
+Both types are read and never written: a write into a compressed cluster decompresses it into a new,
+uncompressed one, so an image keeps its type in the header and stays valid.
+
+- **zlib** is raw deflate, through flate2 with its zlib-rs backend. **zstd** is through zstd-safe,
+  which compiles the zstd C source its crate carries (no library from Homebrew). Each zstd frame is
+  decoded in one call straight into the cluster's buffer: zstd's streaming calls would allocate the
+  window the frame's header asks for, and an image can ask for 2 GiB. The one call refuses bytes
+  after the frame, so the frame's length is found first.
+- An L2 entry gives the data's length in whole 512-byte sectors. What follows the data in its last
+  sector is ignored, and a file may end inside that sector. As in QEMU, a zstd cluster may be several
+  frames, and of deflate data longer than a cluster the first cluster counts.
+- Data that does not decompress to exactly a cluster is EIO, for a read and for a write into it, and
+  never sets the corrupt bit (upstream set it on a write): the tables are sound, one cluster is not.
+- Memory: the stored data (at most 4 MiB) and the cluster (at most 2 MiB) of each read in progress,
+  and the last four clusters read in part (`CompressedReader`), so small sequential reads decompress
+  each cluster once. Whole-cluster reads decompress into the caller's buffer and keep nothing.
+- A read takes no lock while it reads the data and decompresses. A write to another part of the
+  cluster can move it meanwhile, but the space of compressed data is reused only after the next open
+  (`deallocate_compressed_cluster`), so the read still finds it. The write itself decompresses under
+  the table lock.
+- Limit: an image that holds compressed clusters is refused for writing if it can grow past what its
+  refcount table covers or, with clusters below 64 KiB, to more refcount blocks than the block cache
+  holds (50) (`compressed_outgrows`). Past 50 blocks scattered discards leak clusters and recurse in
+  `set_cluster_refcount`, also at 64 KiB clusters and without compression (an open defect); small clusters
+  reach that soonest and recurse deepest, until the stack overflows.
 
 ## Review fixes (after vendoring)
 
-- A copy-on-write into a compressed cluster returns EIO but no longer sets the corrupt bit when the
-  decoder says "unsupported" (upstream sets it for any decode failure; here that would flag a valid
-  image and make it reopen read-only). Genuine size mismatches still flag corruption. Test:
-  `write_into_compressed_cluster_is_eio_without_corrupt_bit`.
 - `punch_hole_fd` falls back to zero writes only on EOPNOTSUPP/ENOTSUP (as upstream `sparse.rs`);
   other errors propagate. `offset + length` is checked and must fit `off_t`.
 - No file-handle duplication per deallocate: `ImageFile` punch/zero methods take `&self`, and the
@@ -97,20 +117,16 @@ working directory. A symlinked image resolves against the link's directory, unli
 
 ## Tests
 
-`cargo test -p natemu-qcow`: 141 pass, 1 ignored, 0 fail (macOS aarch64).
+`cargo test -p natemu-qcow`: 148 pass, 0 fail (macOS aarch64).
 
 Upstream tests changed or not run:
 
-- Ignored: `metadata::tests::failed_l2_relocate_after_compressed_write_keeps_live_table` (needs
-  zlib decompression).
-- Adapted: `compression_type_requires_matching_feature_bit` (zstd+feature bit is now an error, not
-  valid); `header_write_matches_qcow2_layout` (zstd half now asserts the refusal);
-  `rebuild_refcounts_does_not_materialise_the_declared_table` (peak RSS via `getrusage`, not
-  `/proc/self/status`); the `common.rs` decompress tests (expect EIO from the failing decoder;
+- Adapted: `rebuild_refcounts_does_not_materialise_the_declared_table` (peak RSS via `getrusage`, not
+  `/proc/self/status`); the `common.rs` tests (the decompress tests are natemu's own;
   scatter-read tests use slices).
 - Removed: `raw_backing_file_uses_direct_io` (O_DIRECT is gone); upstream `aligned_file`, `sparse`
   and `block/src/lib.rs` tests; the 8 `mod.rs` engine tests (4 re-written without the engine).
-- Added (natemu): `file.rs` (2), `metadata.rs` (1, corrupt bit), `lib.rs` (4 backing-file and zero-over-backing tests that stand in
+- Added (natemu): `common.rs` (5, compressed clusters), `file.rs` (2), `metadata.rs` (1, corrupt bit), `lib.rs` (4 backing-file and zero-over-backing tests that stand in
   for part of the dropped engine tests).
 - Not ported: the 65 engine_sync tests. The behaviours they covered are rebuilt as facade tests in
   `crates/host/src/disk/qcow_tests.rs` (free-list reuse, out-of-bounds L2 entries, failed punch,
@@ -125,10 +141,14 @@ Upstream tests changed or not run:
 | crate | version | licence |
 |---|---|---|
 | bitflags | 2.13.2 | MIT OR Apache-2.0 |
+| flate2 | 1.1.11 | MIT OR Apache-2.0 |
 | libc | 0.2.191 | MIT OR Apache-2.0 |
 | log | 0.4.35 | MIT OR Apache-2.0 |
 | thiserror (+impl) | 2.0.21 | MIT OR Apache-2.0 |
 | zerocopy (+derive) | 0.8.63 | BSD-2-Clause OR Apache-2.0 OR MIT |
+| zlib-rs | 0.6.9 | Zlib |
+| zstd-safe, zstd-sys (Rust bindings) | 8.5.0, 2.2.1 | BSD-3-Clause, BSD-3-Clause AND BSD-2-Clause |
+| zstd (C source inside zstd-sys) | 1.6.0 | BSD-3-Clause OR GPL-2.0; natemu takes it under BSD-3-Clause |
 | proc-macro2, quote, syn | 1.0.107, 1.0.47, 2.0.119 | MIT OR Apache-2.0 |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
 

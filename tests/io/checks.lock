@@ -58,6 +58,8 @@
   qcow2
   qcow2-trim
   overlay
+  qcow2-zlib
+  qcow2-zstd
 
 [io-coverage/readonly]
   readonly

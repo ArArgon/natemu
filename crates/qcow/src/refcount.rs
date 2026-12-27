@@ -49,6 +49,9 @@ fn write_refcount_block(
     raw_file.write_refcount_block(addr, block.get_values())
 }
 
+/// natemu: how many refcount blocks stay in memory.
+pub(super) const CACHED_BLOCKS: usize = 50;
+
 #[derive(Debug, Error)]
 pub enum Error {
     /// `EvictingCache` - Error writing a refblock from the cache to disk.
@@ -136,7 +139,7 @@ impl RefCount {
             block_offsets: ClusterOffsets::new(ref_table.get_values()),
             ref_table,
             refcount_table_offset,
-            refblock_cache: CacheMap::new(50),
+            refblock_cache: CacheMap::new(CACHED_BLOCKS),
             refcount_block_entries,
             cluster_size,
             max_valid_cluster_offset,

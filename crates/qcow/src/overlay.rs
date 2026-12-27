@@ -6,12 +6,23 @@
 //! backing-format extension, end of extensions, backing name), the refcount table, one refcount block counting the
 //! metadata clusters, then the L1 table, all zero entries. Feature-name tables are optional and left out.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 
-use crate::ImageType;
-use crate::header::{DEFAULT_CLUSTER_BITS, DEFAULT_REFCOUNT_ORDER, HEADER_EXT_BACKING_FORMAT};
+use crate::file::ImageFile;
+use crate::header::{
+    DEFAULT_CLUSTER_BITS, DEFAULT_REFCOUNT_ORDER, HEADER_EXT_BACKING_FORMAT,
+    MAX_RAM_POINTER_TABLE_SIZE,
+};
+use crate::qcow_raw_file::{GROWTH, QcowRawFile};
+use crate::refcount::CACHED_BLOCKS;
+use crate::util::{
+    L1_TABLE_OFFSET_MASK, compressed_cluster_range_is_valid, l2_entry_compressed_cluster_layout,
+    l2_entry_is_compressed,
+};
+use crate::{ImageType, QcowHeader};
 
 /// File bytes an image of `size` bytes can grow to while natemu writes it: every data cluster, its L2 tables twice
 /// (a moved table and its old copy until a flush), the L1 table and header, the refcount blocks twice, and some
@@ -32,6 +43,74 @@ pub fn refcount_coverage(clusters: u64, cluster_bits: u32, refcount_order: u32) 
     (clusters * cluster / 8)
         .saturating_mul(per_block)
         .saturating_mul(cluster)
+}
+
+/// Whether the image in `file` holds compressed clusters and can grow past what natemu can write: then the file bytes
+/// it can grow to and that limit. The space of compressed data is not reused until the next open, so it comes on top of
+/// [`growth_bound`]. The limit is what the refcount table covers and, for clusters below 64 KiB, what the refcount
+/// blocks kept in memory count (always less: a table has room for 64 blocks at the least).
+/// Not counted, as in [`growth_bound`]: L2 tables evicted and moved again and again between two flushes.
+pub fn compressed_outgrows(
+    file: &ImageFile,
+    header: &QcowHeader,
+) -> io::Result<Option<(u64, u64)>> {
+    let (bits, order) = (header.cluster_bits, header.refcount_order);
+    let cluster = 1u64 << bits;
+    let limit = if bits < DEFAULT_CLUSTER_BITS {
+        CACHED_BLOCKS as u64 * (cluster * 8 / (1u64 << order)) * cluster
+    } else {
+        refcount_coverage(header.refcount_table_clusters.into(), bits, order)
+    };
+    let len = file.file_len()?;
+    // Compressed data counts as so much more guest data; the file's end is up to GROWTH past its last used cluster.
+    let grown = |compressed: u64| {
+        growth_bound(header.size.saturating_add(compressed), bits, order)
+            .saturating_add(GROWTH)
+            .max(len)
+    };
+    // Compressed data is never more than the whole file: most images need no look at their tables.
+    if grown(len) <= limit {
+        return Ok(None);
+    }
+    let compressed = compressed_clusters(file, header, len)? * cluster;
+    let need = grown(compressed);
+    Ok((compressed != 0 && need > limit).then_some((need, limit)))
+}
+
+/// How many clusters of the `len` bytes of `file` hold compressed data, from the L2 tables.
+fn compressed_clusters(file: &ImageFile, header: &QcowHeader, len: u64) -> io::Result<u64> {
+    let cluster = 1u64 << header.cluster_bits;
+    let damaged = |m: String| io::Error::new(io::ErrorKind::InvalidData, m);
+    if u64::from(header.l1_size) > MAX_RAM_POINTER_TABLE_SIZE {
+        return Err(damaged(format!("L1 table of {} entries", header.l1_size)));
+    }
+    let mut raw = QcowRawFile::from(file.try_clone()?, cluster, 1 << header.refcount_order)
+        .ok_or_else(|| damaged(format!("refcount order {}", header.refcount_order)))?;
+    let l1 = raw.read_pointer_table(
+        header.l1_table_offset,
+        header.l1_size.into(),
+        Some(L1_TABLE_OFFSET_MASK),
+    )?;
+    let last = len.saturating_sub(1) / cluster * cluster;
+    let mut found = HashSet::new();
+    for l2 in l1.into_iter().filter(|&l2| l2 != 0) {
+        if !l2.is_multiple_of(cluster) || l2 > last {
+            return Err(damaged(format!("L2 table at invalid offset {l2:#x}")));
+        }
+        for entry in raw.read_pointer_cluster(l2, None)? {
+            if !l2_entry_is_compressed(entry) {
+                continue;
+            }
+            let (at, size) = l2_entry_compressed_cluster_layout(entry, header.cluster_bits);
+            if !compressed_cluster_range_is_valid(at, size, cluster, last) {
+                return Err(damaged(format!(
+                    "compressed cluster at invalid offset {at:#x}"
+                )));
+            }
+            found.extend(at / cluster..=(at + size as u64 - 1) / cluster);
+        }
+    }
+    Ok(found.len() as u64)
 }
 
 /// Write a new v3 overlay of virtual `size` bytes (a nonzero multiple of 512) into the empty `file`: 64 KiB clusters,
@@ -113,7 +192,6 @@ pub fn create_overlay(file: &File, size: u64, backing: &str, format: ImageType) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::file::ImageFile;
     use crate::test_util::TempDir;
     use crate::{BackingFile, QcowDisk, QcowHeader};
     use std::fs::OpenOptions;

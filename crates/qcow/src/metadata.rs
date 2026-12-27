@@ -19,7 +19,7 @@
 use std::cmp::min;
 use std::collections::BTreeMap;
 use std::os::unix::fs::FileExt;
-use std::sync::{Arc, RwLock};
+use std::sync::RwLock;
 
 #[cfg(test)]
 use crate::file::SyncKind;
@@ -27,7 +27,7 @@ use std::{io, mem};
 
 use libc::{EINVAL, EIO};
 
-use super::decoder::Decoder;
+use super::common::{CompressedReader, decompress_cluster};
 use super::header::{MAX_QCOW_FILE_SIZE, MAX_RAM_POINTER_TABLE_SIZE};
 use super::qcow_raw_file::QcowRawFile;
 use super::refcount::RefCount;
@@ -284,7 +284,7 @@ pub(super) enum DeallocAction {
 /// write lock, so contention stays low and queues scale.
 pub(super) struct QcowMetadata {
     inner: RwLock<QcowState>,
-    decoder: Arc<dyn Decoder>,
+    compressed: CompressedReader,
 }
 
 /// The actual metadata state, accessible only through the RwLock.
@@ -308,7 +308,10 @@ pub(crate) struct QcowState {
 impl QcowMetadata {
     pub(crate) fn new(inner: QcowState) -> Self {
         QcowMetadata {
-            decoder: Arc::from(inner.header.get_decoder()),
+            compressed: CompressedReader::new(
+                inner.header.get_decoder(),
+                inner.raw_file.cluster_size(),
+            ),
             inner: RwLock::new(inner),
         }
     }
@@ -628,9 +631,9 @@ impl QcowMetadata {
         self.inner.read().unwrap().raw_file.cluster_size()
     }
 
-    /// Returns the shared decoder matching the image compression type.
-    pub(super) fn decoder(&self) -> Arc<dyn Decoder> {
-        Arc::clone(&self.decoder)
+    /// natemu: the reader of the image's compressed clusters.
+    pub(super) fn compressed(&self) -> &CompressedReader {
+        &self.compressed
     }
 
     #[cfg(test)]
@@ -1589,30 +1592,23 @@ impl QcowState {
         let (compressed_addr, compressed_size) =
             l2_entry_compressed_cluster_layout(l2_entry, self.header.cluster_bits);
         self.reject_invalid_compressed_range(compressed_addr, compressed_size)?;
-        let mut compressed = vec![0u8; compressed_size];
-        self.raw_file
-            .file_mut()
-            .read_exact_at(&mut compressed, compressed_addr)?;
-        let decoder = self.header.get_decoder();
-        let cluster_size = self.raw_file.cluster_size() as usize;
-        let mut decompressed = vec![0u8; cluster_size];
-        let decompressed_size = decoder
-            .decode(&compressed, &mut decompressed)
-            .map_err(|e| {
-                // natemu: "compression unsupported" is not corruption; do not flag the image.
-                if !matches!(e, super::decoder::Error::Unsupported) {
-                    self.set_corrupt_bit_best_effort();
-                }
-                io::Error::from_raw_os_error(EIO)
-            })?;
-        if decompressed_size as u64 != self.raw_file.cluster_size() {
-            self.set_corrupt_bit_best_effort();
-            return Err(io::Error::from_raw_os_error(EIO));
-        }
+        let mut decompressed = vec![0u8; self.raw_file.cluster_size() as usize];
+        // natemu: data that does not decompress does not mark the image corrupt (upstream did).
+        decompress_cluster(
+            self.raw_file.file(),
+            compressed_addr,
+            compressed_size,
+            &mut decompressed,
+            &*self.header.get_decoder(),
+        )?;
         Ok(decompressed)
     }
 
     /// Deallocates the clusters spanned by a compressed L2 entry.
+    ///
+    /// natemu: a cluster whose count drops to zero here goes to no free list (as upstream), so it is
+    /// reused only after the next open. A read that looked the entry up before a write to another
+    /// part of the guest cluster relies on that: it takes the data without a lock.
     fn deallocate_compressed_cluster(&mut self, l2_entry: u64) -> io::Result<()> {
         let (compressed_addr, compressed_size) =
             l2_entry_compressed_cluster_layout(l2_entry, self.header.cluster_bits);
@@ -2410,10 +2406,12 @@ mod tests {
         );
     }
 
-    // natemu: a write into a compressed cluster fails with EIO because compression is not
-    // supported; that must not flag a valid image as corrupt.
+    // natemu: a write into a compressed cluster that does not decompress fails with EIO; that
+    // must not flag the image as corrupt.
     #[test]
-    fn write_into_compressed_cluster_is_eio_without_corrupt_bit() {
+    fn unreadable_compressed_cluster_is_eio_without_corrupt_bit() {
+        use std::os::unix::fs::FileExt;
+
         let cluster_size: u64 = 1 << 16;
         let temp = TestImage::new(64 * cluster_size);
         {
@@ -2423,9 +2421,15 @@ mod tests {
                 .expect("seed write");
             inner.sync_caches().expect("flush");
         }
+        let plain = temp.as_file().metadata().unwrap().len();
         super::super::test_util::compress_allocated_clusters(
             &mut temp.as_file().try_clone().unwrap(),
         );
+        let compressed = temp.as_file().metadata().unwrap().len() - plain;
+        assert_ne!(compressed, 0);
+        temp.as_file()
+            .write_all_at(&vec![0xff; compressed as usize], plain)
+            .unwrap();
         let mut inner = open_state(&temp);
         let err = inner
             .map_write(0, Some(vec![0u8; cluster_size as usize]))
@@ -2445,7 +2449,6 @@ mod tests {
     // decompress -> append_data_cluster -> update_cluster_addr path, so every
     // such write relocates its L2 table.
     #[test]
-    #[ignore = "needs zlib decompression of a compressed cluster; compression is not supported in this vendoring"]
     fn failed_l2_relocate_after_compressed_write_keeps_live_table() {
         use std::os::unix::fs::FileExt;
 

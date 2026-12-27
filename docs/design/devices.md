@@ -97,11 +97,17 @@ the concurrency contract).
   offered). **Raw** (`disk/raw.rs`): regular file, sector-aligned, advisory exclusive lock (shared when read-only), holes via
   `F_PUNCHHOLE`. **qcow2** (`disk/qcow.rs` over `crates/qcow`, vendored from Cloud Hypervisor, see its README for what was
   dropped and replaced).
-- **qcow2 rules.** No compression (a compressed cluster reads as EIO, zstd headers are refused). Backing files form a chain
+- **qcow2 rules.** Compressed clusters, zlib and zstd, are read and never written: a write into one decompresses it (under
+  the table lock) into a new, uncompressed cluster. Reads decompress on the thread that runs the request, a disk worker or,
+  for a lone virtio request, the owner thread, without a lock, and keep the last four clusters read in part, so small sequential
+  reads decompress each once. A cluster that does not decompress is EIO, not a corrupt image. Backing files form a chain
   the caller opens read-only; a header's backing must match the configured `backing`. A link below the configured base
   must be relative, plain components, inside the referring image's folder, with a format extension, opened O_NOFOLLOW.
   An overlay is created under a temporary name and renamed in exclusively, so a path never holds a partial file. An image
-  whose refcount table cannot cover its growth is refused at open. A whole-cluster write over a backing file carries its own
+  whose refcount table cannot cover its growth is refused at open, with the space of compressed data counted on top
+  (a write into it takes a new cluster). A writable image with compressed clusters below 64 KiB must also stay within the
+  50 refcount blocks kept in memory (400 MiB of file at 4 KiB clusters). The L2 tables are read to tell only when the
+  sizes leave it open. A whole-cluster write over a backing file carries its own
   data as the fill, so a new cluster never holds zeros before its L2 entry exists.
 - **Flushes.** A guest FLUSH is fsync: it survives a natemu crash, not host power loss. The power-off drain ends with
   `F_FULLFSYNC`. qcow2 write order: data before tables (barrier), dirty L2/refcount blocks, barrier, then L1 and refcount
@@ -330,4 +336,4 @@ answer is bounded separately so it never delays that notification. `stopped` is 
   VM yet.
 - NVMe and IDE are not built (multi-BAR PCI exists for them).
 - IPv6 and a separate contained network process are not built.
-- qcow2 compression is not supported.
+- qcow2 images are not written compressed (compressed ones are read).

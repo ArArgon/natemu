@@ -16,7 +16,7 @@ use bitflags::bitflags;
 use zerocopy::big_endian::{U32 as BeU32, U64 as BeU64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
-use super::decoder::{Decoder, UnsupportedDecoder};
+use super::decoder::{Decoder, ZlibDecoder, ZstdDecoder};
 use super::parser::{Error, Result};
 use crate::error::{BlockError, BlockErrorKind, BlockResult};
 use crate::file::ImageFile;
@@ -416,12 +416,11 @@ impl QcowHeader {
                 let (compression, _) =
                     BeU64::ref_from_prefix(rest).expect("buffer covers the compression field");
                 let raw_compression_type = compression.get() >> (64 - 8);
-                header.compression_type = if raw_compression_type == COMPRESSION_TYPE_ZLIB {
-                    Ok(CompressionType::Zlib)
-                } else {
-                    // natemu: zstd (and any other type) is refused; see README.md.
-                    Err(Error::UnsupportedCompressionType)
-                }?;
+                header.compression_type = match raw_compression_type {
+                    COMPRESSION_TYPE_ZLIB => CompressionType::Zlib,
+                    COMPRESSION_TYPE_ZSTD => CompressionType::Zstd,
+                    _ => return Err(Error::UnsupportedCompressionType),
+                };
             }
         }
 
@@ -511,8 +510,10 @@ impl QcowHeader {
     }
 
     pub fn get_decoder(&self) -> Box<dyn Decoder> {
-        // natemu: compressed clusters are not supported; reading one is an I/O error.
-        Box::new(UnsupportedDecoder {})
+        match self.compression_type {
+            CompressionType::Zlib => Box::new(ZlibDecoder),
+            CompressionType::Zstd => Box::new(ZstdDecoder),
+        }
     }
 
     /// Check the combined table limit and return the L1 and refcount block cluster counts.

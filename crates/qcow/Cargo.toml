@@ -8,7 +8,9 @@ license = "Apache-2.0 AND BSD-3-Clause"
 
 [dependencies]
 bitflags.workspace = true
+flate2.workspace = true
 libc.workspace = true
 log.workspace = true
 thiserror.workspace = true
 zerocopy = { workspace = true, features = ["derive"] }
+zstd-safe.workspace = true

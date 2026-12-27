@@ -166,7 +166,7 @@ pub(super) struct QcowRawFile {
 /// natemu: how far the file grows at a time when clusters are allocated at its end. The unused tail
 /// (refcount 0) is cut by [`QcowRawFile::trim`] at a clean close; after an unclean one it is free
 /// space that the next open puts on the free list.
-const GROWTH: u64 = 1 << 20;
+pub(super) const GROWTH: u64 = 1 << 20;
 
 impl QcowRawFile {
     /// Creates a `QcowRawFile` from the given `File`, `None` is returned if `cluster_size` is not

@@ -97,6 +97,8 @@ Quoted as written, with the date and the page that recorded them (many of those 
   exact version pinned in the lockfile. No fork" (owner, November 19, 2026; `docs/restructure/m2-32bit-design.md`)
 - "The base is Cloud Hypervisor's qcow code (owner decision; Apache-2.0 and BSD-3-Clause)." (November 2026;
   `docs/m1-config-and-qcow2-design.md`)
+- Reading zlib and zstd compressed qcow2 images: "i am fine with extra library" (owner, December 26, 2026), the zstd one
+  being the C library, under its BSD license, compiled into natemu by its crate.
 
 ### CPU profile and guest features
 

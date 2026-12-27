@@ -32,7 +32,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub use error::{BlockError, BlockErrorKind, BlockResult, ErrorContext, ErrorOp};
-pub use overlay::{create_overlay, growth_bound, refcount_coverage};
+pub use overlay::{compressed_outgrows, create_overlay, growth_bound, refcount_coverage};
 pub use parser::{
     BackingFile, BackingFileConfig, CompressionType, Error, ImageType, IncompatFeatures,
     MissingFeatureError, QcowHeader,
@@ -245,8 +245,7 @@ impl QcowDisk {
             buf,
             &self.data_raw_file,
             &self.backing_file,
-            self.metadata.cluster_size(),
-            &*self.metadata.decoder(),
+            self.metadata.compressed(),
         )
     }
 

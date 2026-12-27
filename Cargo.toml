@@ -30,9 +30,12 @@ iced-x86 = { version = "=1.22.0", default-features = false, features = ["std", "
 # base64 in the control API's JSON answer.
 png = "=0.18.1"
 base64 = { version = "=0.23.1", default-features = false, features = ["std"] }
-# The host crate's tests alone: the admission corpus is zlib-compressed (crates/host/src/admission/corpus.rs); png already
-# depends on this version.
-flate2 = "=1.1.11"
+# natemu-qcow's compressed clusters, zlib and zstd (crates/qcow/src/decoder.rs), and the host crate's tests: the admission
+# corpus is zlib-compressed (crates/host/src/admission/corpus.rs). flate2, which png already depends on, with its zlib-rs
+# backend: the default one reads qcow2 clusters about 30% slower. zstd-safe compiles the zstd C source its crate carries
+# (BSD-3-Clause, of zstd's BSD-or-GPL choice); without its default features (old formats, dictionary building).
+flate2 = { version = "=1.1.11", features = ["zlib-rs"] }
+zstd-safe = { version = "=8.5.0", default-features = false }
 
 [profile.release]
 panic = "abort"
@@ -50,6 +53,10 @@ opt-level = 3
 [profile.dev.package.flate2]
 opt-level = 3
 [profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.dev.package.zlib-rs]
+opt-level = 3
+[profile.dev.package.zstd-sys]
 opt-level = 3
 [profile.dev.package.crc32fast]
 opt-level = 3

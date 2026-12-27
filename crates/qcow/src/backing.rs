@@ -10,10 +10,8 @@ use std::io;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
-use super::decoder::Decoder;
 use super::metadata::{BackingRead, ClusterReadMapping, QcowMetadata};
 use super::parser::{BackingFile, BackingKind, Error as QcowError};
-use crate::common::decompress_cluster;
 use crate::error::{BlockError, BlockErrorKind, BlockResult};
 use crate::file::ImageFile;
 
@@ -50,8 +48,6 @@ pub(crate) struct Qcow2Backing {
     pub(crate) metadata: Arc<QcowMetadata>,
     pub(crate) data_file: ImageFile,
     pub(crate) backing_file: Option<Arc<dyn BackingRead>>,
-    pub(crate) cluster_size: u64,
-    pub(crate) decoder: Arc<dyn Decoder>,
 }
 
 impl BackingRead for Qcow2Backing {
@@ -103,15 +99,13 @@ impl Qcow2Backing {
                     cluster_offset,
                     length,
                 } => {
-                    let mut compressed = vec![0u8; compressed_size];
-                    self.data_file.read_exact_at(&mut compressed, host_offset)?;
-                    let decompressed = decompress_cluster(
-                        &compressed,
-                        self.cluster_size as usize,
-                        &*self.decoder,
+                    self.metadata.compressed().read(
+                        &self.data_file,
+                        host_offset,
+                        compressed_size,
+                        cluster_offset,
+                        &mut buf[buf_offset..buf_offset + length],
                     )?;
-                    buf[buf_offset..buf_offset + length]
-                        .copy_from_slice(&decompressed[cluster_offset..cluster_offset + length]);
                     buf_offset += length;
                 }
                 ClusterReadMapping::Backing {
@@ -143,8 +137,6 @@ pub(super) fn shared_backing_from(bf: BackingFile) -> BlockResult<Arc<dyn Backin
                 })?;
             let metadata = Arc::new(QcowMetadata::new(*inner));
             Ok(Arc::new(Qcow2Backing {
-                cluster_size: metadata.cluster_size(),
-                decoder: metadata.decoder(),
                 metadata,
                 data_file,
                 backing_file: backing.map(|bf| shared_backing_from(*bf)).transpose()?,

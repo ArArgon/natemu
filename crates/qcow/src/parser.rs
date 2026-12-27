@@ -1218,8 +1218,9 @@ mod tests {
             (112, 0, 0, true),
             (112, IncompatFeatures::COMPRESSION.bits(), 0, false),
             (112, 0, 1, false),
-            // natemu: zstd is refused (upstream: valid).
-            (112, IncompatFeatures::COMPRESSION.bits(), 1, false),
+            (112, IncompatFeatures::COMPRESSION.bits(), 1, true),
+            (112, IncompatFeatures::COMPRESSION.bits(), 2, false),
+            (112, 0, 2, false),
         ] {
             let mut header = valid_header_v3();
             patch_u64(&mut header, header_field::INCOMPATIBLE_FEATURES, features);
@@ -1232,7 +1233,7 @@ mod tests {
             } else {
                 assert!(
                     matches!(result, Err(Error::InvalidCompressionFeature))
-                        || (compression == 1
+                        || (compression == 2
                             && matches!(result, Err(Error::UnsupportedCompressionType)))
                 );
             }
@@ -1282,11 +1283,15 @@ mod tests {
         expected.extend_from_slice(&HEADER_EXT_END.to_be_bytes());
         expected.extend_from_slice(&0u32.to_be_bytes());
 
-        // natemu: upstream round-trips a zstd header here; zstd is refused in this vendoring.
-        assert!(matches!(
-            QcowHeader::new(&basic_file(&expected)),
-            Err(Error::UnsupportedCompressionType)
-        ));
+        let header = QcowHeader::new(&basic_file(&expected)).expect("Failed to read header.");
+        assert!(matches!(header.compression_type, CompressionType::Zstd));
+        let disk_file: ImageFile = ImageFile::new(TempFile::new().unwrap().into_file());
+        header
+            .write_to(&disk_file)
+            .expect("Failed to write header.");
+        let mut actual = vec![0; expected.len()];
+        disk_file.read_exact_at(&mut actual, 0).unwrap();
+        assert_eq!(actual, expected);
     }
 
     #[test]

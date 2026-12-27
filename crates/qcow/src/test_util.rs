@@ -177,6 +177,21 @@ pub(super) fn compressed_l2_entry(
     COMPRESSED_FLAG | size_part | addr_part
 }
 
+/// Raw deflate, as qcow2's "zlib" clusters hold it.
+pub(super) fn deflate(data: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::new(6));
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
+}
+
+/// One zstd frame.
+pub(super) fn zstd(data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0; zstd_safe::compress_bound(data.len())];
+    let len = zstd_safe::compress(&mut out[..], data, 3).unwrap();
+    out.truncate(len);
+    out
+}
+
 /// Compress every allocated cluster in a QCOW2 image file in place.
 pub(super) fn compress_allocated_clusters(file: &mut File) {
     let mut buf4 = [0u8; 4];
@@ -227,16 +242,7 @@ pub(super) fn compress_allocated_clusters(file: &mut File) {
             file.read_exact_at(&mut cluster_data, host_cluster_addr)
                 .unwrap();
 
-            // natemu: flate2 is not a dependency; emit raw-deflate "stored" blocks instead
-            // (valid deflate, no compression). Stored blocks hold at most 65535 bytes.
-            let mut compressed = Vec::new();
-            let mut chunks = cluster_data.chunks(65535).peekable();
-            while let Some(chunk) = chunks.next() {
-                compressed.push(u8::from(chunks.peek().is_none()));
-                compressed.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
-                compressed.extend_from_slice(&(!(chunk.len() as u16)).to_le_bytes());
-                compressed.extend_from_slice(chunk);
-            }
+            let compressed = deflate(&cluster_data);
 
             file.write_all_at(&compressed, append_offset).unwrap();
 

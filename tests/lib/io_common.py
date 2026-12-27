@@ -154,11 +154,12 @@ def raw_shortfall(src, dst):
         return f'not enough free disk space for the raw copy of {src}: need ~{need / 2**30:.1f} GiB (+1 GiB margin), have {free / 2**30:.1f} GiB'
 
 
-def qcow2_convert(src, dst, fmt, *options, size=None):
-    """qemu-img convert SRC (raw or qcow2) into DST of format FMT ('raw': sparse; 'qcow2': with OPTIONS, e.g. preallocation=metadata).
+def qcow2_convert(src, dst, fmt, *options, size=None, compress=False):
+    """qemu-img convert SRC (raw or qcow2) into DST of format FMT ('raw': sparse; 'qcow2': with OPTIONS, e.g. preallocation=metadata,
+    its clusters compressed with COMPRESS).
     A raw target first checks the volume can hold the data (RuntimeError 'not enough free disk space'); qemu-img's stderr is always reported."""
     if fmt == 'raw' and (short := raw_shortfall(src, dst)): raise RuntimeError(short)
-    _qemu_img('convert', '-O', fmt, *(['-o', ','.join(options)] if options else []), src, dst)
+    _qemu_img('convert', *(['-c'] if compress else []), '-O', fmt, *(['-o', ','.join(options)] if options else []), src, dst)
     if size is not None: _qemu_img('resize', '-f', fmt, *(['--preallocation=metadata'] if fmt == 'qcow2' else []), dst, size)
 
 

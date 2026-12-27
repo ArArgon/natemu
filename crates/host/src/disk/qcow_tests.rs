@@ -217,6 +217,8 @@ struct Log {
     ops: Vec<Op>,
     /// Run (once) inside the next fsync, before it is recorded: what a worker does while a flush's fsync runs.
     on_sync: Option<Box<dyn FnOnce() + Send>>,
+    /// Run (once) inside the next read that starts at this file offset, before it.
+    on_read: Option<(u64, Box<dyn FnOnce() + Send>)>,
     /// Run (once) inside the next barrier, before it is recorded.
     on_barrier: Option<Box<dyn FnOnce() + Send>>,
     /// Run (once) inside the next punch, before it.
@@ -259,6 +261,10 @@ impl Recording {
 }
 impl FileLayer for Recording {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        let hook = self.log().on_read.take_if(|(at, _)| *at == offset);
+        if let Some((_, hook)) = hook {
+            hook();
+        }
         let log = self.log();
         let start = (offset as usize).min(log.live.len());
         let n = buf.len().min(log.live.len() - start);
@@ -1215,21 +1221,11 @@ fn qemu_img_fixtures_of_each_refused_kind_are_refused_with_a_clear_message() {
         &p("data-file.qcow2"),
         "1M",
     ]);
-    make(&[
-        "create",
-        "-f",
-        "qcow2",
-        "-o",
-        "compression_type=zstd",
-        &p("zstd.qcow2"),
-        "1M",
-    ]);
     for (name, why) in [
         ("luks.qcow2", "encryption method: 2"),
         ("aes.qcow2", "encryption method: 1"),
         ("ext-l2.qcow2", "extended L2"),
         ("data-file.qcow2", "external data file"),
-        ("zstd.qcow2", "compression type"),
     ] {
         for ro in [true, false] {
             let e = error(&dir.at(name), ro, None);
@@ -1264,33 +1260,194 @@ fn qemu_img_fixtures_of_each_refused_kind_are_refused_with_a_clear_message() {
     make(&["snapshot", "-c", "s1", &p("snap.qcow2")]);
     assert!(error(&dir.at("snap.qcow2"), false, None).contains("internal snapshots"));
     assert!(open(&dir.at("snap.qcow2"), true, None).is_ok());
-    // Compressed clusters: the image opens, a compressed cluster reads as an I/O error (never as zeros: the check
-    // for compression comes before the zero flag), an uncompressed one reads.
-    std::fs::write(dir.at("src.raw"), base_bytes(2048)).unwrap();
-    make(&[
-        "convert",
-        "-c",
-        "-f",
-        "raw",
-        "-O",
-        "qcow2",
-        &p("src.raw"),
-        &p("comp.qcow2"),
-    ]);
-    let c = open(&dir.at("comp.qcow2"), true, None).unwrap();
-    assert_eq!(
-        c.backend.read(&mut [0; 512], 0).unwrap_err().raw_os_error(),
-        Some(libc::EIO)
-    );
-    drop(c);
-    // A copy-on-write into a compressed cluster fails without marking the image corrupt.
-    let c = open(&dir.at("comp.qcow2"), false, None).unwrap();
-    assert!(c.backend.write(&[1; 512], 0).is_err());
-    drop(c);
+}
+
+/// `qemu-img convert -c` of the raw `from` to a new `to` of compression type `kind`, with more options.
+fn compress(from: &Path, to: &Path, kind: &str, cluster: u64, more: &[&str]) {
+    let options = format!("compression_type={kind},cluster_size={cluster}");
+    let mut args = vec!["convert", "-c", "-f", "raw", "-O", "qcow2", "-o", &options];
+    args.extend(more);
+    args.extend([from.to_str().unwrap(), to.to_str().unwrap()]);
+    let (ok, text) = qemu(&args);
+    assert!(ok, "qemu-img {args:?}: {text}");
+    assert!(compressed_clusters(to) > 0, "{args:?}");
+    let (_, info) = qemu(&["info", to.to_str().unwrap()]);
     assert!(
-        open(&dir.at("comp.qcow2"), false, None).is_ok(),
-        "the image was marked corrupt"
+        info.contains(&format!("compression type: {kind}")),
+        "{info}"
     );
+}
+fn compressed_clusters(path: &Path) -> u64 {
+    let (ok, text) = qemu(&["check", "--output=json", path.to_str().unwrap()]);
+    assert!(ok, "{text}");
+    let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+    report["compressed-clusters"].as_u64().unwrap_or(0)
+}
+/// A disk's bytes: 64 KiB runs of sectors that compress, random ones (qemu-img stores them as they are) and zeros.
+fn mixed_bytes(size: u64) -> Vec<u8> {
+    let mut rng = Rng(0x5eed);
+    let mut out = Vec::new();
+    for run in 0..size >> 16 {
+        match run % 4 {
+            0 | 1 => out.extend((run * 128..(run + 1) * 128).flat_map(|s| sector(0, BASE, s))),
+            2 => out.extend((0..8192).flat_map(|_| rng.next().to_le_bytes())),
+            _ => out.resize(out.len() + (1 << 16), 0),
+        }
+    }
+    out
+}
+
+/// Images qemu-img compressed, of both types: read, written (each write into a compressed cluster decompresses it), and
+/// sound afterwards.
+#[test]
+fn compressed_images_match_raw_and_stay_sound_when_written() {
+    if qemu_img().is_none() {
+        return skipped("compressed images");
+    }
+    const SIZE: u64 = 4 << 20;
+    let bytes = mixed_bytes(SIZE);
+    for (seed, kind, bits) in [
+        (1u64, "zlib", 16u32),
+        (2, "zstd", 16),
+        (3, "zlib", 9),
+        (4, "zstd", 9),
+        (5, "zlib", 21),
+        (6, "zstd", 21),
+        (7, "zstd", 12),
+    ] {
+        let label = format!("{kind}, {bits} cluster bits");
+        let dir = Dir::new("compressed");
+        let (raw, top) = (dir.at("same.raw"), dir.at("top.qcow2"));
+        std::fs::write(&raw, &bytes).unwrap();
+        compress(&raw, &top, kind, 1 << bits, &[]);
+        let before = compressed_clusters(&top);
+        let image = open(&top, true, None).unwrap();
+        assert!(read(&*image.backend, 0, bytes.len()) == bytes, "{label}");
+        // Small reads that start and end inside clusters.
+        for (k, part) in bytes.chunks(12800).enumerate() {
+            let at = k as u64 * 12800;
+            assert!(
+                read(&*image.backend, at, part.len()) == part,
+                "{label} at {at}"
+            );
+        }
+        drop(image);
+        random_ops_match_raw(&label, &top, None, &raw, 1 << bits, seed);
+        assert!(compressed_clusters(&top) < before, "{label}");
+        let (_, info) = qemu(&["info", top.to_str().unwrap()]);
+        assert!(info.contains(&format!("compression type: {kind}")), "{info}");
+    }
+}
+
+/// A plain overlay over a zstd image over a zlib one, and the types the other way round.
+#[test]
+fn a_backing_chain_mixes_compression_types() {
+    if qemu_img().is_none() {
+        return skipped("a compressed backing chain");
+    }
+    const SIZE: u64 = 4 << 20;
+    for (seed, low, high) in [(11u64, "zlib", "zstd"), (12, "zstd", "zlib")] {
+        let dir = Dir::new("compressed-chain");
+        let (raw, top) = (dir.at("same.raw"), dir.at("top.qcow2"));
+        let (base, mid) = (dir.at("base.qcow2"), dir.at("mid.qcow2"));
+        let mut bytes = mixed_bytes(SIZE);
+        std::fs::write(&raw, &bytes).unwrap();
+        compress(&raw, &base, low, 1 << 16, &[]);
+        // The middle image holds what differs from the base only.
+        let changed: Vec<u8> = (0..2048).flat_map(|s| sector(9, GUEST, s)).collect();
+        bytes[1 << 20..2 << 20].copy_from_slice(&changed);
+        std::fs::write(&raw, &bytes).unwrap();
+        compress(&raw, &mid, high, 1 << 15, &["-B", "base.qcow2", "-F", "qcow2"]);
+        create_ready(&top, SIZE, 16, Some((&mid, Some("qcow2"))));
+        let below = (std::fs::read(&base).unwrap(), std::fs::read(&mid).unwrap());
+        let image = open(&top, true, Some(&mid)).unwrap();
+        assert!(
+            read(&*image.backend, 0, bytes.len()) == bytes,
+            "{high} over {low}"
+        );
+        drop(image);
+        let label = format!("{high} over {low}");
+        random_ops_match_raw(&label, &top, Some(&mid), &raw, 1 << 16, seed);
+        assert!(below == (std::fs::read(&base).unwrap(), std::fs::read(&mid).unwrap()));
+    }
+}
+
+/// A compressed cluster that does not decompress: EIO for a read of it and a write into it, the rest of the image goes
+/// on, and the image is not marked corrupt.
+#[test]
+fn a_damaged_compressed_cluster_is_eio_and_nothing_more() {
+    if qemu_img().is_none() {
+        return skipped("a damaged compressed image");
+    }
+    for kind in ["zlib", "zstd"] {
+        let dir = Dir::new("compressed-damaged");
+        let (raw, top) = (dir.at("src.raw"), dir.at("top.qcow2"));
+        let bytes = base_bytes(2048);
+        std::fs::write(&raw, &bytes).unwrap();
+        compress(&raw, &top, kind, 1 << 16, &[]);
+        let (at, len) = compressed_extent(&std::fs::read(&top).unwrap(), 0);
+        let file = OpenOptions::new().write(true).open(&top).unwrap();
+        // The data's first 16 bytes: the next cluster's data may share its last sector.
+        assert!(len > 16);
+        file.write_all_at(&[0xff; 16], at).unwrap();
+        drop(file);
+        let image = open(&top, false, None).unwrap();
+        let b = &*image.backend;
+        for len in [512, 1 << 16] {
+            let e = b.read(&mut vec![0; len], 0).unwrap_err();
+            assert_eq!(e.raw_os_error(), Some(libc::EIO), "{kind}");
+        }
+        let e = b.write(&[1; 512], 0).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::EIO), "{kind}");
+        assert!(read(b, 1 << 16, 15 << 16) == bytes[1 << 16..], "{kind}");
+        write(b, 1 << 16, &[1; 512]);
+        b.sync(true).unwrap();
+        drop(image);
+        assert!(open(&top, false, None).is_ok(), "{kind}: marked corrupt");
+        check_clean(&top);
+    }
+}
+
+/// Where guest cluster `index` of the image bytes (64 KiB clusters) is compressed: host offset and length.
+fn compressed_extent(image: &[u8], index: usize) -> (u64, u64) {
+    let table = l2_tables(image)[0] as usize + index * 8;
+    let entry = u64::from_be_bytes(image[table..table + 8].try_into().unwrap());
+    assert_ne!(entry & 1 << 62, 0, "cluster {index} is not compressed");
+    let at = entry & ((1 << 54) - 1);
+    (at, ((entry >> 54 & 0xff) + 1) * 512 - at % 512)
+}
+
+/// While a read of a compressed cluster is between the table and the data, a write to another part of the cluster moves
+/// it, a flush completes and new clusters are written: the read still finds the compressed data.
+#[test]
+fn a_compressed_read_survives_a_write_to_its_cluster() {
+    if qemu_img().is_none() {
+        return skipped("a compressed read racing a write");
+    }
+    for kind in ["zlib", "zstd"] {
+        let dir = Dir::new("compressed-race");
+        let (raw, top) = (dir.at("src.raw"), dir.at("top.qcow2"));
+        // One compressed cluster, then unallocated space.
+        let mut bytes = base_bytes(2048);
+        bytes[1 << 16..].fill(0);
+        std::fs::write(&raw, &bytes).unwrap();
+        compress(&raw, &top, kind, 1 << 16, &[]);
+        let (at, _) = compressed_extent(&std::fs::read(&top).unwrap(), 0);
+        let (q, rec) = recorded(&top, None);
+        let writer = Arc::clone(&q);
+        let hook = move || {
+            writer.write(&[1; 512], 512).unwrap();
+            writer.sync(false).unwrap();
+            for k in 1..16 {
+                writer.write(&[0xff; 1 << 16], k << 16).unwrap();
+            }
+        };
+        rec.log().on_read = Some((at, Box::new(hook)));
+        assert!(read(&*q, 4096, 8192) == bytes[4096..][..8192], "{kind}");
+        let ran = rec.log().on_read.is_none();
+        assert!(ran, "{kind}: the compressed data was not read");
+        assert!(read(&*q, 512, 512) == [1; 512], "{kind}");
+    }
 }
 
 #[test]
@@ -1545,6 +1702,110 @@ fn an_image_whose_refcount_table_cannot_cover_it_is_refused_for_writing() {
     assert!(open(&small, false, None).is_ok());
 }
 
+/// A write into a compressed cluster needs a new cluster while the old space stays taken: an image that could need more
+/// refcount blocks that way than natemu keeps in memory (50: 6.25 MiB of file at 512-byte clusters) is refused for
+/// writing, and one just inside takes a full rewrite. With 64 KiB clusters only the refcount table limits it (16 TiB).
+#[test]
+fn a_compressed_image_that_could_outgrow_its_refcounts_is_refused_for_writing() {
+    if qemu_img().is_none() {
+        return skipped("compressed images near the refcount limit");
+    }
+    let dir = Dir::new("compressed-limit");
+    let make = |name: &str, size: u64, compressed: bool| {
+        let (raw, top) = (dir.at("same.raw"), dir.at(name));
+        let bytes: Vec<u8> = (0..size / 512).flat_map(|s| sector(0, BASE, s)).collect();
+        std::fs::write(&raw, bytes).unwrap();
+        if compressed {
+            compress(&raw, &top, "zlib", 512, &[]);
+        } else {
+            let (from, to) = (raw.to_str().unwrap(), top.to_str().unwrap());
+            let options = ["-O", "qcow2", "-o", "cluster_size=512"];
+            let (ok, text) = qemu(&[&["convert", "-f", "raw"], &options[..], &[from, to]].concat());
+            assert!(ok, "{text}");
+        }
+        top
+    };
+    let rewrite = |path: &Path, size: u64| {
+        let image = open(path, false, None).unwrap();
+        for s in 0..size / 512 {
+            write(&*image.backend, s * 512, &sector(1, BASE, s));
+        }
+        image.backend.sync(true).unwrap();
+        for s in 0..size / 512 {
+            assert!(read(&*image.backend, s * 512, 512) == sector(1, BASE, s));
+        }
+        drop(image);
+        check_clean(path);
+    };
+
+    const INSIDE: u64 = 4928 << 10;
+    for (name, size) in [("over.qcow2", INSIDE + (128 << 10)), ("big.qcow2", 7 << 20)] {
+        let top = make(name, size, true);
+        let e = error(&top, false, None);
+        assert!(
+            e.contains(name)
+                && e.contains("compressed clusters")
+                && e.contains("cluster_size=65536"),
+            "{e}"
+        );
+        assert!(!e.contains('\n'), "{e}");
+        assert!(open(&top, true, None).is_ok(), "read-only never allocates");
+        let overlay = dir.at(&format!("{name}.overlay"));
+        assert!(open(&overlay, false, Some(&top)).is_ok(), "a backing file");
+    }
+    let inside = make("inside.qcow2", INSIDE, true);
+    rewrite(&inside, INSIDE);
+    assert_eq!(compressed_clusters(&inside), 0);
+
+    // The same size as the refused one, fully allocated, without compressed clusters: as before.
+    rewrite(&make("plain.qcow2", 7 << 20, false), 7 << 20);
+
+    // 256 GiB with 64 KiB clusters, 128 refcount blocks when full: opens and takes writes.
+    let (raw, large) = (dir.at("same.raw"), dir.at("large.qcow2"));
+    std::fs::write(&raw, base_bytes(1 << 11)).unwrap();
+    let file = OpenOptions::new().write(true).open(&raw).unwrap();
+    file.set_len(256 << 30).unwrap();
+    compress(&raw, &large, "zstd", 1 << 16, &[]);
+    let image = open(&large, false, None).unwrap();
+    for at in [4096, (256 << 30) - 512] {
+        write(&*image.backend, at, &sector(1, GUEST, at));
+        assert!(read(&*image.backend, at, 512) == sector(1, GUEST, at));
+    }
+    assert!(read(&*image.backend, 0, 4096) == base_bytes(8));
+    image.backend.sync(true).unwrap();
+    drop(image);
+    check_clean(&large);
+
+    // Damaged tables of a compressed image: an error, for a pointer to an L2 table and for one to compressed data.
+    let l1 = l1_range(&std::fs::read(dir.at("big.qcow2")).unwrap()).0;
+    let l2 = l2_tables(&std::fs::read(dir.at("big.qcow2")).unwrap())[0];
+    for (at, bits, says) in [
+        (l1, 1 << 50, "L2 table at invalid offset"),
+        (l2, 1 << 50, "compressed cluster at invalid offset"),
+    ] {
+        let bad = dir.at("bad.qcow2");
+        std::fs::copy(dir.at("big.qcow2"), &bad).unwrap();
+        set_bits(&bad, at, bits);
+        let e = error(&bad, false, None);
+        assert!(e.contains("bad.qcow2") && e.contains(says), "{e}");
+    }
+}
+
+#[test]
+fn a_refcount_order_above_6_is_refused_before_it_is_used() {
+    let dir = Dir::new("order");
+    let path = dir.at("order.qcow2");
+    create_ready(&path, 1 << 20, 9, None);
+    for order in [7u32, 20, 64, u32::MAX] {
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.write_all_at(&order.to_be_bytes(), 96).unwrap();
+        drop(file);
+        let e = error(&path, false, None);
+        assert!(e.contains(&format!("refcount order {order} ")), "{e}");
+        assert!(open(&path, true, None).is_err(), "{order}, read-only");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Gate: whole-cluster writes over a backing file racing reads of the same clusters (the deviation from upstream:
 // the guest data is the new cluster's fill, so a reader never sees the unwritten cluster).
@@ -1771,55 +2032,70 @@ fn random_sequences_match_raw_and_pass_qemu_img_check_and_compare() {
         std::fs::write(&base, &start).unwrap();
         std::fs::write(&raw, &start).unwrap();
         create_ready(&top, size, bits, backed.then_some((&*base, Some("raw"))));
-        let (qi, ri) = (
-            open(&top, false, backed.then_some(&*base)).unwrap(),
-            open(&raw, false, None).unwrap(),
-        );
-        let (q, r) = (&*qi.backend, &*ri.backend);
-        let mut rng = Rng(seed * 0x1234_5678_9abc);
-        for i in 0..600u32 {
-            let s = rng.below(size / 512);
-            let n = 1 + rng.below((3 * cluster / 512).min(size / 512 - s));
-            match rng.below(10) {
-                0..5 => {
-                    let data: Vec<u8> = (s..s + n).flat_map(|x| sector(i, GUEST, x)).collect();
-                    write(q, s * 512, &data);
-                    write(r, s * 512, &data);
-                }
-                5 => {
-                    q.write_zeroes(s * 512, n * 512).unwrap();
-                    r.write_zeroes(s * 512, n * 512).unwrap();
-                }
-                6 => {
-                    // Whole clusters (both images then read zeros there).
-                    let c = s * 512 / cluster;
-                    let k = 1 + rng.below(3).min(size / cluster - c - 1);
-                    q.discard(c * cluster, k * cluster).unwrap();
-                    r.write_zeroes(c * cluster, k * cluster).unwrap();
-                }
-                7 => {
-                    q.sync(false).unwrap();
-                }
-                _ => assert!(
-                    read(q, s * 512, n as usize * 512) == read(r, s * 512, n as usize * 512),
-                    "seed {seed} op {i}"
-                ),
-            }
-        }
-        q.sync(true).unwrap();
-        r.sync(true).unwrap();
-        // Close both before qemu-img reads them.
-        drop((qi, ri));
-        check_clean(&top);
-        let (ok, text) = qemu(&[
-            "compare",
-            "-F",
-            "raw",
-            top.to_str().unwrap(),
-            raw.to_str().unwrap(),
-        ]);
-        assert!(ok, "seed {seed}: {text}");
+        let base = backed.then_some(&*base);
+        random_ops_match_raw(&format!("seed {seed}"), &top, base, &raw, cluster, seed);
     }
+}
+
+/// 600 random reads, writes, zeroes, discards and flushes, the same on the image `top` and on `raw`, which holds the same
+/// bytes: every read matches, and at the end `qemu-img check` is clean and `qemu-img compare` finds no difference.
+fn random_ops_match_raw(
+    label: &str,
+    top: &Path,
+    backing: Option<&Path>,
+    raw: &Path,
+    cluster: u64,
+    seed: u64,
+) {
+    let (qi, ri) = (
+        open(top, false, backing).unwrap(),
+        open(raw, false, None).unwrap(),
+    );
+    let size = std::fs::metadata(raw).unwrap().len();
+    let (q, r) = (&*qi.backend, &*ri.backend);
+    let mut rng = Rng(seed * 0x1234_5678_9abc);
+    for i in 0..600u32 {
+        let s = rng.below(size / 512);
+        let n = 1 + rng.below((3 * cluster.min(1 << 16) / 512).min(size / 512 - s));
+        match rng.below(10) {
+            0..5 => {
+                let data: Vec<u8> = (s..s + n).flat_map(|x| sector(i, GUEST, x)).collect();
+                write(q, s * 512, &data);
+                write(r, s * 512, &data);
+            }
+            5 => {
+                q.write_zeroes(s * 512, n * 512).unwrap();
+                r.write_zeroes(s * 512, n * 512).unwrap();
+            }
+            6 => {
+                // Whole clusters (both images then read zeros there).
+                let c = s * 512 / cluster;
+                let k = 1 + rng.below(3).min(size / cluster - c - 1);
+                q.discard(c * cluster, k * cluster).unwrap();
+                r.write_zeroes(c * cluster, k * cluster).unwrap();
+            }
+            7 => {
+                q.sync(false).unwrap();
+            }
+            _ => assert!(
+                read(q, s * 512, n as usize * 512) == read(r, s * 512, n as usize * 512),
+                "{label} op {i}"
+            ),
+        }
+    }
+    q.sync(true).unwrap();
+    r.sync(true).unwrap();
+    // Close both before qemu-img reads them.
+    drop((qi, ri));
+    check_clean(top);
+    let (ok, text) = qemu(&[
+        "compare",
+        "-F",
+        "raw",
+        top.to_str().unwrap(),
+        raw.to_str().unwrap(),
+    ]);
+    assert!(ok, "{label}: {text}");
 }
 
 // ---------------------------------------------------------------------------------------------------------------

@@ -80,6 +80,8 @@ Cases (the guest kernel has CONFIG_EFI_PARTITION=y and CONFIG_MSDOS_PARTITION=y 
                  raw copy is identical. qcow2-trim also needs `qemu-img map` to show the DISCARDed 128 KiB holding no data and
                  the 1 MiB pattern's data clusters shrunk from 16 to at most 12 (the discard and the ZEROOUT's whole clusters).
                  Their judge (qcow2_errors) is self-checked with mutations; no live control.
+  qcow2-zlib, qcow2-zstd  (not in the default list; need qemu-img) as qcow2, on an image whose clusters qemu-img compressed with that
+                 type: the guest reads the partitions and file systems from compressed clusters and writes into some of them.
   overlay        (not in the default list; needs qemu-img) the gpt guest on a qcow2 overlay over a raw base (an APFS clone of
                  the prepared gpt image): the write launch names an overlay path that does not exist with the base as its
                  `backing` in a generated config file, so natemu creates it; the verify launch boots the same overlay again.
@@ -134,7 +136,8 @@ CONTROL_ERRORS = {
                            'image differs from its exact expected contents', 'read-back differs'),
 }
 # qcow2 cases: the gpt and trim guests on a preallocated qcow2 image; the host checks read a temporary raw conversion.
-QCOW2_CASES = {'qcow2': 'gpt', 'qcow2-trim': 'trim', 'overlay': 'gpt'}
+QCOW2_CASES = {'qcow2': 'gpt', 'qcow2-trim': 'trim', 'overlay': 'gpt', 'qcow2-zlib': 'gpt', 'qcow2-zstd': 'gpt'}
+COMPRESSED = {'qcow2-zlib': 'zlib', 'qcow2-zstd': 'zstd'}    # made with `qemu-img convert -c` instead
 QCOW_CLUSTER = 65536
 # The image each case starts from, and its extra kernel parameters.
 IMAGE = {'trim': 'gpt.raw', 'gpt': 'gpt.raw', 'mbr': 'mbr.raw', 'reboot-acpi': 'data.raw', 'reboot-kbd': 'data.raw', 'reboot-triple': 'data.raw',
@@ -1390,6 +1393,9 @@ def run_case(args, case):
         elif volume:
             sparse_copy(args.prepared / IMAGE[base], image)
             with (volume / 'ballast').open('xb') as f: f.write(bytes(2 * MiB)); os.fsync(f.fileno())
+        elif case in COMPRESSED:
+            qcow2_convert(args.prepared / IMAGE[base], image, 'qcow2', f'compression_type={COMPRESSED[case]}', compress=True)
+            if not qcow2_problems(image)[1].get('compressed-clusters'): raise RuntimeError(f'{case}: qemu-img compressed no cluster')
         elif qcow: qcow2_convert(args.prepared / IMAGE[base], image, 'qcow2', 'preallocation=metadata')
         else: checked(['cp', '-c', args.prepared / IMAGE[base], image], work / 'clone.log')
         total = os.path.getsize(args.prepared / IMAGE[base]) // SECTOR
