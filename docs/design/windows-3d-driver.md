@@ -13,7 +13,8 @@ passed on, so there is no ready-made one. [The guide](../guide/windows-3d.md) is
 | `driver/vgpusrv.exe`, `viogpuap.exe` | a service and its helper: Windows follows the size of the viewer's window |
 | `driver/viogpu3d.inf` | the fork's template, filled in by `build.py` |
 | `install.cmd`, `install.ps1` | the installer |
-| `licenses/` | the licence texts of both forks, and the copyright notices of the Mesa files that were compiled |
+| `windows7/` | the driver for 64-bit Windows 7 SP1 and its installer: [below](#windows-7) |
+| `licenses/` | the licence texts of the forks, and the copyright notices of the Mesa files that were compiled |
 
 Both backends use this one driver. It and the renderer on the Mac are a pair: the protocol between them has no version check that
 catches every change, so their pins move together. Neptune's Vulkan driver is left out of the package.
@@ -21,7 +22,7 @@ catches every change, so their pins move together. Neptune's Vulkan driver is le
 ## Building it
 
 `tools/windows-driver/pins.toml` holds the revision, the date, the commits and the SHA-512 of the two packages. The build unpacks from
-the packages only what it reads, fetches the two commits, compiles with LLVM's `clang-cl` and `lld-link` (on PATH, or Homebrew's `llvm` and `lld`) in Visual C++'s mode, and
+the packages only what it reads, fetches the three commits, compiles with LLVM's `clang-cl` and `lld-link` (on PATH, or Homebrew's `llvm` and `lld`) in Visual C++'s mode, and
 replaces the disc only when everything has passed. The same inputs give the same driver files.
 
 Microsoft's two packages lack what belongs to Visual Studio, so the user-mode parts take it from this folder:
@@ -90,6 +91,43 @@ with the values and without them. So did single GPU jobs of growing length, thre
 macOS ended all ten longer ones in every run ("Impacting Interactivity" in the host's log). Windows logged no graphics time-out. In one
 earlier run with the values, jobs of up to 4.5 s went through; it did not happen again. As macOS ends long jobs first, these runs do not show
 what Windows would do with a job that really hangs. The Windows program is not told that its job was ended: it reads old or partial results.
+
+## Windows 7
+
+`install.cmd` asks `ver` and runs `windows7/install.ps1` on version 6.1. The folder has a driver of its own, with the same version number:
+
+| File in `windows7/driver` | From |
+|---|---|
+| `viogpu3d.sys`, `vgpusrv.exe`, `viogpuap.exe` | branch `windows7` of our fork viogpu-wddm: Venera v0.2.5's kernel driver and helpers (MIT and BSD), changed for WDDM 1.1 |
+| `npt7umd.dll`, `npt7umd_x86.dll` | the disc's own `neptune_umd` DLLs; the build only changes the two DLL names they ask for calls that Windows 7 lacks to `npt7.dll` |
+| `npt7.dll`, `npt7_x86.dll` | `npt7/npt7.c` on the same branch: what Windows 7 loads as its Direct3D driver |
+| `viogpu3d.inf` | `tools/windows-driver/windows7/viogpu3d.inf` |
+
+`npt7.dll` stands between Windows 7 and Neptune's driver. It provides `WaitOnAddress`, translates Neptune's private kernel calls to this kernel
+driver's, offers the Direct3D 10.x interface that Aero's compositor asks for, and presents.
+
+**Presenting is a copy through the processor**, because Windows 7 lets only the owner of a shared surface lock it: the picture is read back, put into a named piece
+of shared memory, and uploaded by the compositor. **That memory is open to every program of the same Windows session**, also to a browser's
+sandboxed processes, which have to reach it: another program in the session can read, and change, what a Direct3D window shows.
+
+**The start code of the kernel driver** comes from Microsoft's `BufferOverflowK`. The library the Windows 10 driver uses, `bufferoverflowfastfailk`,
+leaves a value to the loader of Windows 8 and later and stops Windows 7 as the driver loads.
+
+**The installer** does the same as the other, with what Windows 7 has. PowerShell 2 can make neither a certificate nor a catalog, and its
+`Set-AuthenticodeSignature` failed for every file on the tested Windows ("The parameter is incorrect"). So the certificate comes from Windows' enrolment objects,
+and signatures and catalog from the functions behind Microsoft's `signtool` and `makecat`. Signatures are SHA-1, which Windows 7 takes for drivers without
+an update. The key has a fixed name, so that a later run finds and deletes one that an interrupted run left behind, and the run fails if the key is still there.
+`pnputil` reported failure (259) on both tested installations although Windows had taken the driver, so the installer asks for the version of the adapter's driver instead.
+Without `ucrtbase.dll` it names Microsoft's update KB2999226 and changes nothing.
+
+The INF writes two settings for the whole of Windows: `Force10OnWDDM1_0` = 1, because Windows rates the driver WDDM 1.0 and would otherwise want a
+Direct3D 9 driver for Aero; and `TdrDebugMode` = 1, as in the trial this comes from: Windows then never resets a graphics chip that hangs.
+Interrupts are line interrupts: with message interrupts Windows 7 stopped at "Starting Windows".
+
+Experiment with revision 10 (December 27, 2026, M2 Max, one fresh copy of an updated Windows 7 SP1, DXMT): installed from the disc with one "y" and two restarts;
+the trial's small Direct3D 11 test passes in 64-bit and 32-bit, off screen; Unigine Heaven 4.0 (32-bit, Direct3D 11, 960x600, a window under Aero) ran its whole
+benchmark at 35.9 frames a second with the right picture, one run with other work on the Mac; Windows followed two changes of the window's size under Aero.
+Not tested: a Windows 7 without later updates, an update over an installed driver, D3DMetal, full screen, long sessions. There is no Direct3D 9 driver, and none for Windows Vista.
 
 ## Direct3D 9
 

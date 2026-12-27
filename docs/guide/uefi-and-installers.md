@@ -110,7 +110,7 @@ expects ([configuration](configuration.md#booting-through-uefi)). Windows 7 also
 `legacy_video = true` under `[boot.uefi]` and `hyperv = false` under `[machine]`. If you once put UefiSeven on
 the disk by hand, it can stay.
 
-- There is no Direct3D on the Mac's GPU for Windows 7, and the VM has none.
+- Direct3D 10 and 11 can use the Mac's GPU, as an experiment: [3D graphics in Windows](windows-3d.md#windows-7).
 - For the network, install the driver from `virtio-win.iso` by hand: open the Device Manager, right-click the network card (an "Ethernet
   Controller" under "Other devices"), choose "Update Driver Software", then "Browse my computer for driver software", and give the folder
   `NetKVM\w7\amd64` on that disc.

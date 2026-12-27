@@ -117,7 +117,7 @@ Next, in this order:
 Later:
 
 - Direct3D 9 speed: find out why it is [slow with D3DMetal](design/windows-3d-driver.md#direct3d-9).
-- Direct3D 9 on Windows 7.
+- Windows 7: Direct3D 9, full screen, and a window picture that only the user's own programs can read ([now](design/windows-3d-driver.md#windows-7)).
 - Windows Vista.
 - A ready-made driver, so that nobody has to build it.
 - A full Windows 7 installation test.
@@ -144,7 +144,7 @@ where it enables a real workload. The optional items below carry forward from M1
 | PCI expansion | P3† | Partial | Multiple functions and BARs, MSI-X and shared INTx work. Revisit option ROMs, per-pin routing, plain MSI, bridges and PCIe configuration as needed. |
 | Automated builds | P3† | Open | Establish a build service and verify which VM tests can run on its Mac workers. |
 | Software TPM | P3† | Open | Outside M4. Revisit if Windows 11 workloads require it. |
-| [Windows 7 boot](design/boot.md#the-old-video-bios-call-bootuefi-legacy_video) | P3† | Partial | An installed 64-bit Windows 7 starts through UEFI with an unchanged disk and two settings, which `tools/workspace` writes. Setup of the original Windows 7 SP1 disc reaches its first screen. A full installation is untested. No Direct3D. Vista is untried. Legacy BIOS emulation stays out of scope. |
+| [Windows 7 boot](design/boot.md#the-old-video-bios-call-bootuefi-legacy_video) | P3† | Partial | An installed 64-bit Windows 7 starts through UEFI with an unchanged disk and two settings, which `tools/workspace` writes. Setup of the original Windows 7 SP1 disc reaches its first screen. A full installation is untested. Direct3D 11 works with [the driver disc](design/windows-3d-driver.md#windows-7). Vista is untried. Legacy BIOS emulation stays out of scope. |
 
 **Hardware coverage runs in parallel.** Verify the CPU feature floor and guest behavior
 for each [supported Mac generation](../README.md#requirements). M1 verification remains open.

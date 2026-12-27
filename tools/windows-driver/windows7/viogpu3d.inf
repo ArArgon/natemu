@@ -1,0 +1,104 @@
+; natemu's 3D graphics driver for 64-bit Windows 7 SP1. build.py fills in the date and version.
+; Built from viogpu-wddm (branch windows7) INX_REVISION_KMD and mesa INX_REVISION_UMD.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %Provider%
+DriverVer = INX_VERSION
+CatalogFile = viogpu3d.cat
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+viogpu3d.sys = 1
+npt7.dll = 1
+npt7umd.dll = 1
+npt7_x86.dll = 1
+npt7umd_x86.dll = 1
+vgpusrv.exe = 1
+viogpuap.exe = 1
+
+[DestinationDirs]
+Files.Kernel = 12
+Files.System = 11
+Files.Wow = 10, SysWOW64
+
+[Files.Kernel]
+viogpu3d.sys
+
+[Files.System]
+npt7.dll
+npt7umd.dll
+vgpusrv.exe
+viogpuap.exe
+
+[Files.Wow]
+npt7.dll, npt7_x86.dll
+npt7umd.dll, npt7umd_x86.dll
+
+[Manufacturer]
+%Provider% = Models, NTamd64.6.1
+
+[Models.NTamd64.6.1]
+%Device% = Install, PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01, PCI\VEN_1AF4&DEV_1050
+
+[Install]
+Include      = msdv.inf
+FeatureScore = F9
+CopyFiles    = Files.Kernel, Files.System, Files.Wow
+AddReg       = Settings
+
+[Install.Services]
+AddService = VioGpu3D, 0x00000002, Service.Kernel, EventLog
+AddService = vgpusrv,, Service.Size
+
+[Service.Kernel]
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 0
+ServiceBinary = %12%\viogpu3d.sys
+
+; Starts viogpuap.exe in the user's session: Windows follows the size of the viewer's window.
+[Service.Size]
+DisplayName   = "VioGpu Resolution Service"
+ServiceType   = 0x10
+StartType     = 2
+ErrorControl  = 1
+ServiceBinary = %11%\vgpusrv.exe
+
+[EventLog]
+AddReg = EventLog.AddReg
+
+[EventLog.AddReg]
+HKR,, EventMessageFile, 0x00020000, "%%SystemRoot%%\System32\IoLogMsg.dll"
+HKR,, TypesSupported, 0x00010001, 7
+
+[Settings]
+HKR,, HWCursor, 0x00010001, 1
+HKR,, HWCursorSwapRB, 0x00010001, 0
+HKR,, FlexResolution, 0x00010001, 1
+HKR,, UsePhysicalMemory, 0x00010001, 0
+; The first name is Direct3D 9's driver, which there is none of. Windows does not start the device without a name here.
+HKR,, UserModeDriverName, 0x00010000, npt7none.dll, npt7.dll, npt7.dll
+HKR,, UserModeDriverNameWow, 0x00010000, npt7none.dll, npt7.dll, npt7.dll
+; Windows rates the driver below WDDM 1.1 and would want Direct3D 9 for Aero; this keeps its compositor on Direct3D 10.1.
+HKLM, "SOFTWARE\Microsoft\Windows\DWM", Force10OnWDDM1_0, 0x00010001, 1
+; A driver that cannot give way in the middle of a job: Windows must not reset it for that.
+HKLM, "SYSTEM\CurrentControlSet\Control\GraphicsDrivers", TdrDebugMode, 0x00010001, 1
+
+[Install.HW]
+AddReg = Interrupts
+
+; Line interrupts: with message interrupts Windows 7 stops at "Starting Windows".
+[Interrupts]
+HKR, "Interrupt Management",, 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties",, 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported, 0x00010001, 0
+
+[Strings]
+Provider = "natemu"
+DiskName = "natemu 3D driver disc"
+Device   = "VirtIO GPU 3D (natemu, Neptune)"
