@@ -17186,8 +17186,20 @@
   cases/xapic-version/max-block-1
   cases/xapic-byte/max-block-None
   cases/xapic-byte/max-block-1
+  cases/xapic-byte-2/max-block-None
+  cases/xapic-byte-2/max-block-1
   cases/xapic-word/max-block-None
   cases/xapic-word/max-block-1
+  cases/xapic-word-2/max-block-None
+  cases/xapic-word-2/max-block-1
+  cases/xapic-byte-cmp/max-block-None
+  cases/xapic-byte-cmp/max-block-1
+  cases/xapic-byte-hole/max-block-None
+  cases/xapic-byte-hole/max-block-1
+  cases/xapic-word-crossing/max-block-None
+  cases/xapic-word-crossing/max-block-1
+  cases/xapic-byte-write/max-block-None
+  cases/xapic-byte-write/max-block-1
   cases/xapic-qword/max-block-None
   cases/xapic-qword/max-block-1
   cases/xapic-misaligned/max-block-None
