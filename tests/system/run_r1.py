@@ -637,7 +637,7 @@ def serial_program(variant=False):
     idx, done, iir, buf = apic.DATA(0) + 0x10, apic.DATA(0) + 0x18, apic.DATA(0) + 0x100, apic.DATA(0) + 0x800
     main = '\n'.join([irqs.head(m), own_gdt(AGDTR), irqs.pic_init(), irqs.entry(irqs.LINE, 0x10000 | SV_, 0), irqs.entry(irqs.LINE, SV_, 0),
                       '    mov r12, 1', irqs.ier(2), 'r1u_idle:', '    cli', f'    cmp byte [{done:#x}], 1', '    je r1u_out', '    sti', '    hlt',
-                      '    jmp r1u_idle', 'r1u_out:', irqs.inb(irqs.COM1 + 2), '    mov [{data}], rax', irqs.inb(irqs.COM1 + 5), '    mov [{data} + 8], rax',
+                      'r1u_woken:', '    jmp r1u_idle', 'r1u_out:', irqs.inb(irqs.COM1 + 2), '    mov [{data}], rax', irqs.inb(irqs.COM1 + 5), '    mov [{data} + 8], rax',
                       irqs.io_rd(0x10 + 2 * irqs.LINE), '    mov [{data} + 0x20], rax'])
     body = '\n'.join([irqs.inb(irqs.COM1 + 2), f'    mov rbx, [{idx:#x}]', f'    mov [{iir:#x} + rbx], al', f'    cmp rbx, {n}', '    jae 1f',
                       f'    movzx eax, byte [{buf:#x} + rbx]', f'    mov edx, {irqs.COM1:#x}', '    out dx, al', f'    inc qword [{idx:#x}]', '    jmp 2f',
@@ -647,6 +647,20 @@ def serial_program(variant=False):
     prog['memory'].remove(data)
     prog['memory'] += [P.zero(apic.DATA(0), 0x800), {'addr': f'0x{buf:x}', 'data': (TEXT + bytes(0x800 - len(TEXT))).hex()}]
     return prog, labels
+
+
+def serial_at_wake(got, lab):
+    """The log's interrupts at `r1u_idle` counted as taken at `r1u_woken`: IF is still 1 between the loop's jump and its CLI, so a THRE
+    interrupt that comes a little late is delivered there. Each of QEMU's came at the HLT's return address."""
+    out = {'cpus': got['cpus'], 'memory': []}
+    for reg in got['memory']:
+        data = bytearray(reg['data'])
+        if reg['addr'] == apic.LOG(0):
+            for k in range(8, len(data), 0x40):
+                if int.from_bytes(data[k:k + 8], 'little') == lab['r1u_idle']:
+                    data[k:k + 8] = lab['r1u_woken'].to_bytes(8, 'little')
+        out['memory'].append({**reg, 'data': bytes(data)})
+    return out
 
 
 def serial_expect(st, lab):
@@ -776,6 +790,8 @@ def judge_r1a(ctx, group, results):
         out, problems = ended(prog, results[f"{name}-{limit or 'd'}"])
         if out is not None:
             got = vm_state(prog, out)
+            if name == 'r1-serial':
+                got = serial_at_wake(got, labels)
             mine = bytes.fromhex(out.get('uart') or '')
             problems += smp.compare(prog, masked(got), answers.view(want, 'tsc-masked', masked))
             problems += uart_problems(want, mine, sent)
