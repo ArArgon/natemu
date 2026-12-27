@@ -334,7 +334,7 @@ class WindowsTests(unittest.TestCase):
         setup_lib.write_settings(self.ws, self.settings(virtio_iso="", microsoft_wdk=""))
         self.brew.discard("llvm@15")
         chk = check_setup.CheckResult(setup_lib.check_windows(self.repo, self.ws, setup_lib.read_settings(self.ws)))
-        text = "\n".join(setup_lib.summary(self.ws, chk, "none"))
+        text = "\n".join(setup_lib.summary(self.ws, chk))
         for line in ("3D graphics: yes, built after", "Direct3D with DXMT: yes, but not built for now; missing: llvm@15\n", "Direct3D with D3DMetal: yes, built after",
                      "3D driver disc for Windows: yes, but not built for now; missing: Microsoft's WDK package", "Windows guests: yes, but without a network for now"):
             self.assertIn(line, text)
@@ -448,7 +448,6 @@ class WindowsTests(unittest.TestCase):
         app.selected_kind = "iso"
         boxes["#vm-system"], boxes["#vm-direct3d"] = SimpleNamespace(value="windows"), SimpleNamespace(id="vm-direct3d", value="", set_options=lambda _: None)
         boxes["#vm-net"], boxes["#vm-driver-iso"] = SimpleNamespace(value=True), SimpleNamespace(value="", display=None)
-        app._offer_routes()
 
         def pick(route):
             boxes["#vm-direct3d"].value = route

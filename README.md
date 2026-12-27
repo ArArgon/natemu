@@ -67,9 +67,8 @@ tools/workspace init
 
 `init` asks where the workspace goes (default `~/natemu-workspace`) and whether you want
 [3D graphics](docs/guide/graphics.md) and Windows guests, shows what is missing on your Mac, builds `natemu`, `natemu-viewer`,
-the in-VM runtime, and the `fexc` translator, signs `natemu` for Apple's hypervisor, and optionally sets up your first
-VM (a Debian 13 cloud image, an ISO installer, or a starter template). Once built, the workspace is self-contained and
-does not depend on the source checkout:
+the in-VM runtime, and the `fexc` translator, and signs `natemu` for Apple's hypervisor. Once built, the workspace is
+self-contained and does not depend on the source checkout:
 
 ```text
 ~/natemu-workspace/
@@ -83,9 +82,11 @@ does not depend on the source checkout:
 
 To answer no questions and build into a folder directly, without 3D graphics: `tools/workspace init ~/natemu-workspace --no-guide`.
 
-If you chose the Debian 13 cloud image, start it with:
+Then create a VM. `tools/workspace vm` asks what it should be: a Debian 13 cloud image, a system installed from an ISO, or a
+disk you already have. Choose Debian 13 for a first try, then start it:
 
 ```sh
+tools/workspace vm
 ~/natemu-workspace/bin/natemu-run debian
 ```
 

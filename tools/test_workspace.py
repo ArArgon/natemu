@@ -902,21 +902,22 @@ class SetupLibTests(unittest.TestCase):
     def test_init_says_what_happens_before_the_build(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo, ws = Path(tmp).resolve() / "repo", Path(tmp).resolve() / "ws"
-            choice = {"workspace": str(ws), "vm": {"kind": "iso", "name": "w", "iso": "x"}, "settings": {"graphics.enabled": True}}
+            choice = {"workspace": str(ws), "settings": {"graphics.enabled": True}}
             chk = check_setup.CheckResult([check_setup.CheckItem("container (Apple)", False, "not found", "graphics", "container")])
             out = io.StringIO()
             with patch.object(setup_lib, "REPO", repo), patch.object(setup_lib, "check", return_value=chk), \
                  patch.object(setup_lib, "build_and_install", side_effect=lambda *a, **k: print("BUILD")), \
-                 patch.object(setup_lib, "build_parts", return_value=None), patch.object(workspace, "_dispatch_vm"), \
+                 patch.object(setup_lib, "build_parts", return_value=None), \
                  patch.object(workspace, "_run_guided_ui", return_value=choice), contextlib.redirect_stdout(out), \
                  patch.object(workspace.sys, "stdin") as stdin, patch.object(out, "isatty", return_value=True, create=True):
                 stdin.isatty.return_value = True
                 self.assertEqual(workspace.main(["init"]), 0)
-        before = out.getvalue().split("BUILD")[0]
-        for line in (f"Workspace: {ws}", "3D graphics: yes, but not built for now; missing: container (Apple)", "First VM: w, installed from an ISO"):
+        before, after = out.getvalue().split("BUILD")
+        self.assertIn("To create a VM:\n  tools/workspace vm\n", after)
+        for line in (f"Workspace: {ws}", "3D graphics: yes, but not built for now; missing: container (Apple)"):
             self.assertIn(line, before)
 
-    def test_init_page_takes_3d_from_the_typed_workspace_and_the_vm_follows(self):
+    def test_init_page_takes_3d_from_the_typed_workspace(self):
         with tempfile.TemporaryDirectory() as tmp:
             with_3d = Path(tmp) / "ws"
             setup_lib.init_workspace(Path(tmp), with_3d)
@@ -927,37 +928,34 @@ class SetupLibTests(unittest.TestCase):
 
                 def type_folder(text):
                     app.on_input_changed(SimpleNamespace(input=SimpleNamespace(id="ws-input"), value=str(text)))
-                    return boxes["#set-3d"].value, boxes["#row-3d"].display
+                    return boxes["#set-3d"].value
                 return app, boxes, type_folder
 
             app, boxes, type_folder = page()
-            self.assertEqual(type_folder(with_3d), (True, True))
-            self.assertEqual(type_folder("~no-such-user/x"), (True, True), "half a path")
-            self.assertEqual(type_folder(Path(tmp) / "new"), (False, False), "no 3D for the VM without the workspace's")
+            self.assertTrue(type_folder(with_3d))
+            self.assertTrue(type_folder("~no-such-user/x"), "half a path")
+            self.assertFalse(type_folder(Path(tmp) / "new"))
             boxes["#set-3d"].value = False
             app.on_checkbox_changed(SimpleNamespace(checkbox=boxes["#set-3d"], value=False))
-            self.assertEqual(type_folder(with_3d), (False, False), "the user's own answer stays")
+            self.assertFalse(type_folder(with_3d), "the user's own answer stays")
 
             app, boxes, _ = page()
             iso = Path(tmp) / "virtio-win.iso"
             iso.write_bytes(bytes(0x8001) + b"CD001" + bytes(34) + b"virtio-win-0.1" + bytes(40))
             boxes["#files-virtio_iso"].value = str(iso)
-            boxes["#vm-system"], boxes["#vm-direct3d"] = SimpleNamespace(value="windows"), MagicMock()
-            app.selected_kind = "iso"
 
             def tick(name, value=True):
                 boxes[name].value = value
                 app.on_checkbox_changed(SimpleNamespace(checkbox=boxes[name], value=value))
-                shown = [n for n in ("#group-windows", "#no-direct3d", "#group-direct3d", "#group-driver", "#group-d3dmetal", "#row-direct3d", "#vm-virtio", "#vm-3d-disc")
+                shown = [n for n in ("#group-windows", "#no-direct3d", "#group-direct3d", "#group-driver", "#group-d3dmetal")
                          if boxes[n].display is True]
-                return shown, app.answers["graphics.windows"], app.vm_routes
+                return shown, app.answers["graphics.windows"]
 
-            self.assertEqual(tick("#set-windows"), (["#group-windows", "#no-direct3d", "#vm-virtio"], [], []), "the routes were not asked about")
-            shown, _, routes = tick("#set-3d")
-            self.assertEqual((shown, routes), (["#group-windows", "#group-direct3d", "#group-driver", "#row-direct3d", "#vm-virtio", "#vm-3d-disc"], ["dxmt"]))
-            shown, _, routes = tick("#route-d3dmetal")
+            self.assertEqual(tick("#set-windows"), (["#group-windows", "#no-direct3d"], []), "the routes were not asked about")
+            shown, routes = tick("#set-3d")
+            self.assertEqual((shown, routes), (["#group-windows", "#group-direct3d", "#group-driver"], ["dxmt"]))
+            shown, routes = tick("#route-d3dmetal")
             self.assertEqual(("#group-d3dmetal" in shown, routes), (True, ["dxmt", "d3dmetal"]))
-            self.assertFalse(boxes["#row-3d"].display, "that box is for Linux")
             self.assertEqual(set(app.OFFERED), {"dxmt", "d3dmetal"}, "only what can be built")
 
 

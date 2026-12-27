@@ -689,10 +689,10 @@ def _builds_linux_here(repo: Path) -> bool:
 
 
 def build(repo: Path, workspace: Path, *, debug: bool = False, is_workspace: bool = True, source_note: str = "",
-          first_vm: Optional[str] = None, ask: Callable[[str], Optional[bool]] = lambda question: None) -> Optional[str]:
+          new: bool = False, ask: Callable[[str], Optional[bool]] = lambda question: None) -> Optional[str]:
     """Check, then build natemu and what the workspace's settings ask for. Returns why a chosen part is not there, None when all is; without
     natemu itself it raises. `is_workspace`: False for a build into the checkout, which has no settings and gets natemu alone.
-    `first_vm`: init's answer; the build then starts with a summary. `ask`: whether to go on at one's own risk; None when nobody can answer."""
+    `new`: init's build, which starts with a summary. `ask`: whether to go on at one's own risk; None when nobody can answer."""
     if is_workspace:
         _manifest_with(workspace, profile="", commit="")     # a file it cannot change stops it now, not after the build
     chk = check(repo, workspace if is_workspace else None)
@@ -705,8 +705,8 @@ def build(repo: Path, workspace: Path, *, debug: bool = False, is_workspace: boo
     if not chk.build_ok():
         raise SetupError("Something natemu needs is missing (marked ✗ above). Install it, then run this again:\n"
                          + "\n".join(f"  {c}" for c in check_setup.CheckResult(chk.missing("build")).fix_commands()))
-    if first_vm is not None:
-        print("\n".join(summary(workspace, chk, first_vm)))
+    if new:
+        print("\n".join(summary(workspace, chk)))
     build_and_install(repo, workspace, debug=debug, update_manifest=is_workspace, source_note=source_note)
     return build_parts(repo, workspace, chk) if is_workspace else None
 
@@ -723,7 +723,7 @@ def _missing_for(chk: check_setup.CheckResult, name: str) -> List[check_setup.Ch
     return [i for i in chk.missing() if i.group in PARTS[name].groups or i.label.startswith("python3")]
 
 
-def summary(workspace: Path, chk: check_setup.CheckResult, first_vm: str) -> List[str]:
+def summary(workspace: Path, chk: check_setup.CheckResult) -> List[str]:
     """What init does once its questions are answered."""
     settings = read_settings(workspace)
     chosen = chosen_parts(settings)
@@ -735,7 +735,7 @@ def summary(workspace: Path, chk: check_setup.CheckResult, first_vm: str) -> Lis
     if settings["windows.enabled"]:
         missing = ", ".join(i.label for i in chk.missing("windows"))
         lines.append("  Windows guests: yes" + (f", but without a network for now; missing: {missing}" if missing else ""))
-    return [*lines, f"  First VM: {first_vm}", ""]
+    return [*lines, ""]
 
 
 def build_and_install(

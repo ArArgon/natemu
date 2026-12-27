@@ -70,8 +70,8 @@ class SetupApp(App):
         align: center top;
     }
     #body {
-        width: 90;
-        max-width: 96%;
+        width: 100%;
+        max-width: 160;
         height: 1fr;
         padding: 1 2;
     }
@@ -139,8 +139,8 @@ class SetupApp(App):
         height: auto;
     }
     #bottom-bar {
-        width: 90;
-        max-width: 96%;
+        width: 100%;
+        max-width: 160;
         height: auto;
         padding: 0 2 1 2;
     }
@@ -175,10 +175,10 @@ class SetupApp(App):
         self.risky: Optional[str] = None     # the toolkit version that the tick at #set-risk is for
         self.prereqs = self._check() if mode != "vm" else None
         self.has_qemu_img = bool(setup_lib.find_qemu_img())
-        self.selected_kind = "skip" if self.mode == "config" else "debian"
+        self.selected_kind = "debian"
         self._syncing = False
         self.answers = self.settings
-        self.vm_routes: List[str] = []
+        self.vm_routes = setup_lib.direct3d_routes(self.settings)
 
     def _check(self):
         """What this Mac has and lacks, with 3D's needs in it, so that ticking 3D shows them at once. What Windows needs: _show_prereqs."""
@@ -287,101 +287,8 @@ class SetupApp(App):
                 yield from self._compose_windows()
                 yield Label("What this Mac has", classes="section-title")
                 yield Static("", id="prereq", markup=False)
-
-            yield Label("VM type", id="kind-label", classes="section-title")
-            with RadioSet(id="kind-select"):
-                yield RadioButton("Debian 13 cloud image (direct Linux boot)", value=True, id="kind-debian")
-                yield RadioButton("Install Linux or Windows from an ISO (UEFI)", id="kind-iso")
-                yield RadioButton("Boot an existing disk image (UEFI)", id="kind-disk")
-                yield RadioButton("Template vm.toml (no download)", id="kind-template")
-                if self.mode == "init":
-                    yield RadioButton("Skip VM creation (build workspace binaries only)", id="kind-skip")
-
-            with Vertical(id="vm-fields"):
-                with Horizontal(classes="row"):
-                    yield Label("VM name", classes="field-label")
-                    yield Input(value="debian", id="vm-name", classes="field-input")
-
-                with Horizontal(classes="row", id="row-system"):
-                    yield Label("System", classes="field-label")
-                    yield Select(SYSTEM_OPTIONS, value="linux", allow_blank=False, id="vm-system", classes="field-input")
-
-                with Vertical(id="vm-advanced"):
-                    yield Label("Compute & storage", classes="group-title")
-                    with Horizontal(classes="row", id="row-compute"):
-                        yield Label("RAM / vCPUs", classes="field-label")
-                        yield Input(value="4G", placeholder="4G", id="vm-ram", classes="half")
-                        yield Input(value="4", placeholder="4", id="vm-vcpus", classes="half")
-                    with Horizontal(classes="row", id="row-fp"):
-                        yield Label("Floating point", classes="field-label")
-                        yield Select(FP_OPTIONS, value="fast", allow_blank=False, id="vm-fp", classes="field-input")
-                    with Horizontal(classes="row", id="row-hyperv"):
-                        yield Label("Hyper-V", classes="field-label")
-                        yield Checkbox("Enlightenments (uncheck for Windows 7 UEFI)", value=True, id="vm-hyperv")
-                    with Horizontal(classes="row", id="row-existing-disk"):
-                        yield Label("Existing disk", classes="field-label")
-                        yield Input(value="", placeholder="/path/to/disk.qcow2 or disk.raw", id="vm-existing-disk", classes="field-input")
-                    with Horizontal(classes="row", id="row-disk-mode"):
-                        yield Label("Disk mode", classes="field-label")
-                        yield Select(DISK_MODE_OPTIONS, value="use", allow_blank=False, id="vm-disk-mode", classes="field-input")
-                    with Horizontal(classes="row", id="row-disk-format"):
-                        yield Label("Disk format", classes="field-label")
-                        yield Select(FORMAT_OPTIONS_DEBIAN, value="raw", allow_blank=False, id="vm-disk-format", classes="field-input")
-                    with Horizontal(classes="row", id="row-disk-size"):
-                        yield Label("Disk size", classes="field-label")
-                        yield Input(value="16G", placeholder="16G", id="vm-disk-size", classes="field-input")
-                    with Horizontal(classes="row", id="row-disk-bus"):
-                        yield Label("Storage controller", classes="field-label")
-                        yield Select(BUS_OPTIONS_KERNEL, value="virtio", allow_blank=False, id="vm-disk-bus", classes="field-input")
-                    with Horizontal(classes="row", id="row-snapshot"):
-                        yield Label("Snapshot mode", classes="field-label")
-                        yield Checkbox("Throwaway disk (discard guest writes on exit)", value=False, id="vm-snapshot")
-
-                    with Vertical(id="group-uefi"):
-                        yield Label("Installation media & UEFI", classes="group-title")
-                        with Horizontal(classes="row", id="row-iso"):
-                            yield Label("Installer ISO", classes="field-label")
-                            yield Input(value="", placeholder="/path/to/installer.iso", id="vm-iso", classes="field-input")
-                        with Horizontal(classes="row", id="row-iso-media"):
-                            yield Label("ISO attachment", classes="field-label")
-                            yield Select(ISO_MEDIA_OPTIONS, value="cdrom", allow_blank=False, id="vm-iso-media", classes="field-input")
-                        with Horizontal(classes="row", id="row-driver-iso"):
-                            yield Label("Driver ISO (opt.)", classes="field-label")
-                            yield Input(value="", placeholder="optional, e.g. /path/to/virtio-win.iso", id="vm-driver-iso", classes="field-input")
-                        yield Static("", id="no-network", classes="hint", markup=False)
-                        with Horizontal(classes="row", id="row-discs"):
-                            yield Label("Driver discs", classes="field-label")
-                            with Vertical(classes="checks"):
-                                yield Checkbox("virtio-win: network and pointer drivers", value=True, id="vm-virtio")
-                                yield Checkbox("natemu's 3D driver", value=True, id="vm-3d-disc")
-                        with Horizontal(classes="row", id="row-uefi"):
-                            yield Label("UEFI firmware", classes="field-label")
-                            yield Input(value="", placeholder="auto-detect (OVMF.fd or QEMU)", id="vm-uefi", classes="field-input")
-
-                    yield Label("Display, viewer & audio", classes="group-title")
-                    with Horizontal(classes="row", id="row-display"):
-                        yield Label("Display", classes="field-label")
-                        yield Select(DISPLAY_OPTIONS, value="none", allow_blank=False, id="vm-display", classes="field-input")
-                    with Horizontal(classes="row", id="row-3d"):
-                        yield Label("3D graphics", classes="field-label")
-                        yield Checkbox("Linux guests only; needs a few steps in the guest", value=False, id="vm-3d")
-                    with Horizontal(classes="row", id="row-direct3d"):
-                        yield Label("Direct3D", classes="field-label")
-                        yield Select([("None", setup_lib.NO_ROUTE)], value=setup_lib.NO_ROUTE, allow_blank=False, id="vm-direct3d", classes="field-input")
-                    with Horizontal(classes="row", id="row-desktop-opts"):
-                        yield Label("Desktop devices", classes="field-label")
-                        with Vertical(classes="checks"):
-                            yield Checkbox("Auto-launch viewer / control socket (vm.sock)", value=False, id="vm-viewer")
-                            yield Checkbox("Virtio tablet (seamless pointer, no mouse capture)", value=False, id="vm-tablet")
-                            yield Checkbox("HD Audio (stereo sound via viewer)", value=False, id="vm-audio")
-
-                    yield Label("Network", classes="group-title")
-                    with Horizontal(classes="row", id="row-net"):
-                        yield Label("Networking", classes="field-label")
-                        yield Checkbox("Enable user-mode NAT network", value=True, id="vm-net")
-                    with Horizontal(classes="row", id="row-forwards"):
-                        yield Label("Port forwards", classes="field-label")
-                        yield Input(value="2222:22", placeholder="e.g. 2222:22, 8080:80 (blank for none)", id="vm-forwards", classes="field-input")
+            else:
+                yield from self._compose_vm()
 
         with Vertical(id="bottom-bar"):
             yield Static("", id="error")
@@ -392,32 +299,113 @@ class SetupApp(App):
                 yield Button({"init": "Start", "config": "Save", "vm": "Create VM"}[self.mode], variant="primary", id="btn-ok")
         yield Footer()
 
+    def _compose_vm(self) -> ComposeResult:
+        yield Label("VM type", classes="section-title")
+        with RadioSet(id="kind-select"):
+            yield RadioButton("Debian 13 cloud image (direct Linux boot)", value=True, id="kind-debian")
+            yield RadioButton("Install Linux or Windows from an ISO (UEFI)", id="kind-iso")
+            yield RadioButton("Boot an existing disk image (UEFI)", id="kind-disk")
+            yield RadioButton("Template vm.toml (no download)", id="kind-template")
+
+        with Vertical(id="vm-fields"):
+            with Horizontal(classes="row"):
+                yield Label("VM name", classes="field-label")
+                yield Input(value="debian", id="vm-name", classes="field-input")
+
+            with Horizontal(classes="row", id="row-system"):
+                yield Label("System", classes="field-label")
+                yield Select(SYSTEM_OPTIONS, value="linux", allow_blank=False, id="vm-system", classes="field-input")
+
+            with Vertical(id="vm-advanced"):
+                yield Label("Compute & storage", classes="group-title")
+                with Horizontal(classes="row", id="row-compute"):
+                    yield Label("RAM / vCPUs", classes="field-label")
+                    yield Input(value="4G", placeholder="4G", id="vm-ram", classes="half")
+                    yield Input(value="4", placeholder="4", id="vm-vcpus", classes="half")
+                with Horizontal(classes="row", id="row-fp"):
+                    yield Label("Floating point", classes="field-label")
+                    yield Select(FP_OPTIONS, value="fast", allow_blank=False, id="vm-fp", classes="field-input")
+                with Horizontal(classes="row", id="row-hyperv"):
+                    yield Label("Hyper-V", classes="field-label")
+                    yield Checkbox("Enlightenments (uncheck for Windows 7 UEFI)", value=True, id="vm-hyperv")
+                with Horizontal(classes="row", id="row-existing-disk"):
+                    yield Label("Existing disk", classes="field-label")
+                    yield Input(value="", placeholder="/path/to/disk.qcow2 or disk.raw", id="vm-existing-disk", classes="field-input")
+                with Horizontal(classes="row", id="row-disk-mode"):
+                    yield Label("Disk mode", classes="field-label")
+                    yield Select(DISK_MODE_OPTIONS, value="use", allow_blank=False, id="vm-disk-mode", classes="field-input")
+                with Horizontal(classes="row", id="row-disk-format"):
+                    yield Label("Disk format", classes="field-label")
+                    yield Select(FORMAT_OPTIONS_DEBIAN, value="raw", allow_blank=False, id="vm-disk-format", classes="field-input")
+                with Horizontal(classes="row", id="row-disk-size"):
+                    yield Label("Disk size", classes="field-label")
+                    yield Input(value="16G", placeholder="16G", id="vm-disk-size", classes="field-input")
+                with Horizontal(classes="row", id="row-disk-bus"):
+                    yield Label("Storage controller", classes="field-label")
+                    yield Select(BUS_OPTIONS_KERNEL, value="virtio", allow_blank=False, id="vm-disk-bus", classes="field-input")
+                with Horizontal(classes="row", id="row-snapshot"):
+                    yield Label("Snapshot mode", classes="field-label")
+                    yield Checkbox("Throwaway disk (discard guest writes on exit)", value=False, id="vm-snapshot")
+
+                with Vertical(id="group-uefi"):
+                    yield Label("Installation media & UEFI", classes="group-title")
+                    with Horizontal(classes="row", id="row-iso"):
+                        yield Label("Installer ISO", classes="field-label")
+                        yield Input(value="", placeholder="/path/to/installer.iso", id="vm-iso", classes="field-input")
+                    with Horizontal(classes="row", id="row-iso-media"):
+                        yield Label("ISO attachment", classes="field-label")
+                        yield Select(ISO_MEDIA_OPTIONS, value="cdrom", allow_blank=False, id="vm-iso-media", classes="field-input")
+                    with Horizontal(classes="row", id="row-driver-iso"):
+                        yield Label("Driver ISO (opt.)", classes="field-label")
+                        yield Input(value="", placeholder="optional, e.g. /path/to/virtio-win.iso", id="vm-driver-iso", classes="field-input")
+                    yield Static("", id="no-network", classes="hint", markup=False)
+                    with Horizontal(classes="row", id="row-discs"):
+                        yield Label("Driver discs", classes="field-label")
+                        with Vertical(classes="checks"):
+                            yield Checkbox("virtio-win: network and pointer drivers", value=True, id="vm-virtio")
+                            yield Checkbox("natemu's 3D driver", value=True, id="vm-3d-disc")
+                    with Horizontal(classes="row", id="row-uefi"):
+                        yield Label("UEFI firmware", classes="field-label")
+                        yield Input(value="", placeholder="auto-detect (OVMF.fd or QEMU)", id="vm-uefi", classes="field-input")
+
+                yield Label("Display, viewer & audio", classes="group-title")
+                with Horizontal(classes="row", id="row-display"):
+                    yield Label("Display", classes="field-label")
+                    yield Select(DISPLAY_OPTIONS, value="none", allow_blank=False, id="vm-display", classes="field-input")
+                with Horizontal(classes="row", id="row-3d"):
+                    yield Label("3D graphics", classes="field-label")
+                    yield Checkbox("Linux guests only; needs a few steps in the guest", value=False, id="vm-3d")
+                with Horizontal(classes="row", id="row-direct3d"):
+                    yield Label("Direct3D", classes="field-label")
+                    yield Select([*((setup_lib.ROUTES[r].title, r) for r in self.vm_routes), ("None", setup_lib.NO_ROUTE)],
+                                 value=[*self.vm_routes, setup_lib.NO_ROUTE][0], allow_blank=False, id="vm-direct3d", classes="field-input")
+                with Horizontal(classes="row", id="row-desktop-opts"):
+                    yield Label("Desktop devices", classes="field-label")
+                    with Vertical(classes="checks"):
+                        yield Checkbox("Auto-launch viewer / control socket (vm.sock)", value=False, id="vm-viewer")
+                        yield Checkbox("Virtio tablet (seamless pointer, no mouse capture)", value=False, id="vm-tablet")
+                        yield Checkbox("HD Audio (stereo sound via viewer)", value=False, id="vm-audio")
+
+                yield Label("Network", classes="group-title")
+                with Horizontal(classes="row", id="row-net"):
+                    yield Label("Networking", classes="field-label")
+                    yield Checkbox("Enable user-mode NAT network", value=True, id="vm-net")
+                with Horizontal(classes="row", id="row-forwards"):
+                    yield Label("Port forwards", classes="field-label")
+                    yield Input(value="2222:22", placeholder="e.g. 2222:22, 8080:80 (blank for none)", id="vm-forwards", classes="field-input")
+
     def on_mount(self) -> None:
         if self.mode != "vm":
             self._show_prereqs()
-        if self.mode == "config":
-            self.query_one("#kind-label").display = self.query_one("#kind-select").display = False
-        self._offer_routes()
-        self._sync_visibility()
-
-    def _offer_routes(self) -> None:
-        """The Direct3D choices of a Windows VM: the routes ticked above, or the workspace's; the first is taken unless the user chose."""
-        routes = [] if self.mode == "config" else setup_lib.direct3d_routes(self.answers if self.mode == "init" else self.settings)
-        select = self.query_one("#vm-direct3d", Select)
-        if routes == self.vm_routes:
-            return
-        kept = select.value if self.vm_routes and select.value in (*routes, setup_lib.NO_ROUTE) else None
-        self.vm_routes = routes
-        with self.prevent(Select.Changed):
-            select.set_options([*((setup_lib.ROUTES[r].title, r) for r in routes), ("None", setup_lib.NO_ROUTE)])
-            select.value = kept or (routes[0] if routes else setup_lib.NO_ROUTE)
+        else:
+            self._sync_visibility()
 
     def _is_windows(self) -> bool:
         return self.selected_kind in ("iso", "disk") and self.query_one("#vm-system", Select).value == "windows"
 
     def _virtio_iso(self) -> Tuple[str, Optional[str]]:
-        """virtio-win.iso from the settings, or from the page above; "" when it is no good, with what to say then."""
-        path = (self.answers if self.mode == "init" else self.settings)["files.virtio_iso"]
+        """virtio-win.iso from the settings; "" when it is no good, with what to say then."""
+        path = self.settings["files.virtio_iso"]
         why = setup_lib.no_network(path)
         return "" if why else path, why
 
@@ -518,7 +506,7 @@ class SetupApp(App):
         name = event.input.id or ""
         if name.startswith("files-"):
             self.settings_chosen |= event.value != self.settings[name.replace("-", ".")]     # (not when the page puts the known one in)
-            self._answers_changed()
+            self._show_prereqs()
             return
         if name == "vm-driver-iso":
             self._sync_visibility()
@@ -536,12 +524,7 @@ class SetupApp(App):
                 self.query_one(f"#route-{name}", Checkbox).value = name in self._routes_for(settings)
             for key in FILES:
                 self.query_one("#" + key.replace(".", "-"), Input).value = settings[key]
-        self._answers_changed()
-
-    def _answers_changed(self) -> None:
         self._show_prereqs()
-        self._offer_routes()
-        self._sync_visibility()
 
     def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
         if self._syncing:
@@ -549,13 +532,12 @@ class SetupApp(App):
         name = event.checkbox.id or ""
         if name.startswith(("set-", "route-")):
             self.settings_chosen = True
-            self._answers_changed()
+            self._show_prereqs()
         elif name == "vm-net":
             self._sync_visibility()
 
     def _vm_can_have_3d(self) -> bool:
-        """In init only with 3D in the workspace: its part is then built with the rest, and nothing is asked after the build."""
-        return not self._is_windows() and self.query_one("#vm-display", Select).value == "virtio-gpu" and (self.mode != "init" or self.query_one("#set-3d", Checkbox).value)
+        return not self._is_windows() and self.query_one("#vm-display", Select).value == "virtio-gpu"
 
     def _vm_can_have_direct3d(self) -> bool:
         return self._is_windows() and bool(self.vm_routes) and self.query_one("#vm-display", Select).value == "virtio-gpu"
@@ -568,7 +550,6 @@ class SetupApp(App):
         is_full = kind in ("debian", "iso", "disk")
         net_on = self.query_one("#vm-net", Checkbox).value
 
-        self.query_one("#vm-fields").display = kind != "skip"
         self.query_one("#vm-advanced").display = is_full
         self.query_one("#row-existing-disk").display = kind == "disk"
         self.query_one("#row-disk-mode").display = kind == "disk"
@@ -589,8 +570,8 @@ class SetupApp(App):
         note = self.query_one("#no-network", Static)
         note.display = windows and net_on and bool(why) and not self.query_one("#vm-driver-iso", Input).value.strip()
         if why:
-            settings = "above" if self.mode == "init" else f"for every Windows VM with: {setup_lib.command(setup_lib.REPO, self.initial_workspace, 'config files.virtio_iso=PATH')}"
-            note.update(f"{why}\nThen give its path here, or {settings}")
+            settings = setup_lib.command(setup_lib.REPO, self.initial_workspace, "config files.virtio_iso=PATH")
+            note.update(f"{why}\nThen give its path here, or for every Windows VM with: {settings}")
 
     def action_cancel(self) -> None:
         self.exit(130, return_code=130)
@@ -607,7 +588,7 @@ class SetupApp(App):
             return
         if event.button.id == "btn-check":
             self.prereqs = self._check()
-            self._answers_changed()
+            self._show_prereqs()
         if event.button.id == "btn-ok":
             self._submit()
 
@@ -632,136 +613,137 @@ class SetupApp(App):
         if wrong:
             err.update(f"{wrong.detail}\nCorrect the path, or leave it empty for now.")
             return
-        kind = self.selected_kind
-        vm_payload: dict = {"kind": kind}
-
-        try:
-            if kind != "skip":
-                name = setup_lib.validate_vm_name(self.query_one("#vm-name", Input).value)
-                vm_dir = ws / "vms" / name
-                vm_toml = vm_dir / "vm.toml"
-                if vm_toml.exists():
-                    raise setup_lib.SetupError(f"VM {name!r} already exists: {vm_toml}")
-                vm_payload["name"] = name
-
-            if kind in ("debian", "iso", "disk"):
-                ram = self.query_one("#vm-ram", Input).value.strip() or "4G"
-                setup_lib.parse_size(ram)
-                vcpus_raw = self.query_one("#vm-vcpus", Input).value.strip() or "4"
-                if not vcpus_raw.isdigit() or int(vcpus_raw) <= 0:
-                    raise setup_lib.SetupError(f"invalid vCPUs count: {vcpus_raw!r}")
-
-                disk_bus = setup_lib.normalize_disk_bus(
-                    str(self.query_one("#vm-disk-bus", Select).value),
-                    uefi=(kind in ("iso", "disk")),
-                )
-                display_dev = setup_lib.normalize_display(str(self.query_one("#vm-display", Select).value))
-                use_viewer = self.query_one("#vm-viewer", Checkbox).value
-                use_tablet = self.query_one("#vm-tablet", Checkbox).value
-                audio_dev = "hda" if self.query_one("#vm-audio", Checkbox).value else "none"
-                use_net = self.query_one("#vm-net", Checkbox).value
-                fwd_raw = self.query_one("#vm-forwards", Input).value.strip() if use_net else ""
-                forwards = setup_lib.parse_forwards([fwd_raw]) if fwd_raw else []
-                fp_mode = setup_lib.normalize_fp(str(self.query_one("#vm-fp", Select).value))
-                use_hyperv = self.query_one("#vm-hyperv", Checkbox).value
-                snapshot = self.query_one("#vm-snapshot", Checkbox).value
-
-                if use_viewer:
-                    setup_lib.validate_control_socket_path(ws / "vms" / vm_payload["name"])
-
-                vm_payload.update({
-                    "ram": ram,
-                    "vcpus": int(vcpus_raw),
-                    "disk_bus": disk_bus,
-                    "snapshot": snapshot,
-                    "display": display_dev,
-                    "three_d": self._vm_can_have_3d() and self.query_one("#vm-3d", Checkbox).value,
-                    "control_socket": use_viewer,
-                    "tablet": use_tablet,
-                    "audio": audio_dev,
-                    "net": use_net,
-                    "forwards": forwards,
-                    "fp": fp_mode,
-                    "hyperv": use_hyperv,
-                })
-
-            if kind == "debian" and not setup_lib.boot_files.find_debugfs():
-                raise setup_lib.SetupError("A Debian VM needs e2fsprogs: brew install e2fsprogs")
-
-            if kind in ("debian", "iso"):
-                disk_format = setup_lib.normalize_disk_format(
-                    str(self.query_one("#vm-disk-format", Select).value),
-                    default="raw" if kind == "debian" else ("qcow2" if self.has_qemu_img else "raw"),
-                )
-                disk_size = self.query_one("#vm-disk-size", Input).value.strip() or (
-                    "16G" if kind == "debian" else "20G"
-                )
-                setup_lib.parse_size(disk_size)
-                vm_payload["disk_format"] = disk_format
-                vm_payload["disk_size"] = disk_size
-                if kind == "iso" and disk_format == "qcow2" and not self.has_qemu_img:
-                    raise setup_lib.SetupError(
-                        "Creating a standalone qcow2 image requires qemu-img (brew install qemu), "
-                        "or select raw disk format."
-                    )
-
-            if kind in ("iso", "disk"):
-                uefi_raw = self.query_one("#vm-uefi", Input).value.strip() or None
-                setup_lib.find_ovmf(ws, uefi_raw)
-                windows, (known, _) = self._is_windows(), self._virtio_iso()
-                driver_raw = "" if windows and known else self.query_one("#vm-driver-iso", Input).value.strip()
-                driver_iso: Optional[str] = None
-                if driver_raw:
-                    drv_path = Path(driver_raw).expanduser().resolve()
-                    if not drv_path.is_file():
-                        raise setup_lib.SetupError(f"Driver ISO file not found: {drv_path}")
-                    driver_iso = str(drv_path)
-                elif windows and known:
-                    driver_iso = known if self.query_one("#vm-virtio", Checkbox).value else "none"
-                vm_payload.update({
-                    "uefi": uefi_raw,
-                    "driver_iso": driver_iso,
-                    "system": "windows" if windows else "linux",
-                })
-                if windows:
-                    has_3d = self._vm_has_direct3d()
-                    vm_payload["direct3d"] = self.query_one("#vm-direct3d", Select).value if has_3d else setup_lib.NO_ROUTE
-                    vm_payload["driver_disc"] = has_3d and self.query_one("#vm-3d-disc", Checkbox).value
-
-            if kind == "iso":
-                iso_raw = self.query_one("#vm-iso", Input).value.strip()
-                if not iso_raw:
-                    raise setup_lib.SetupError("Installer ISO path is required.")
-                iso_path = Path(iso_raw).expanduser().resolve()
-                if not iso_path.is_file():
-                    raise setup_lib.SetupError(f"ISO file not found: {iso_path}")
-                iso_media = setup_lib.normalize_iso_media(str(self.query_one("#vm-iso-media", Select).value))
-                vm_payload.update({
-                    "iso": str(iso_path),
-                    "iso_media": iso_media,
-                })
-
-            if kind == "disk":
-                disk_raw = self.query_one("#vm-existing-disk", Input).value.strip()
-                if not disk_raw:
-                    raise setup_lib.SetupError("Existing disk image path is required.")
-                disk_path = Path(disk_raw).expanduser().resolve()
-                if not disk_path.is_file():
-                    raise setup_lib.SetupError(f"Disk image not found: {disk_path}")
-                disk_mode = setup_lib.normalize_disk_import_mode(str(self.query_one("#vm-disk-mode", Select).value))
-                vm_payload.update({
-                    "disk": str(disk_path),
-                    "disk_mode": disk_mode,
-                })
-        except setup_lib.SetupError as exc:
-            err.update(str(exc))
-            return
-
-        payload = {"workspace": str(ws), "vm": vm_payload}
-        if self.mode != "vm":
+        payload = {"workspace": str(ws)}
+        if self.mode == "vm":
+            try:
+                payload["vm"] = self._vm_answers(ws)
+            except setup_lib.SetupError as exc:
+                err.update(str(exc))
+                return
+        else:
             payload["settings"] = self.answers
         self.result_file.write_text(json.dumps(payload), encoding="utf-8")
         self.exit(0, return_code=0)
+
+    def _vm_answers(self, ws: Path) -> dict:
+        """The VM to make; SetupError says what is wrong with an answer."""
+        kind = self.selected_kind
+        name = setup_lib.validate_vm_name(self.query_one("#vm-name", Input).value)
+        vm_toml = ws / "vms" / name / "vm.toml"
+        if vm_toml.exists():
+            raise setup_lib.SetupError(f"VM {name!r} already exists: {vm_toml}")
+        vm_payload: dict = {"kind": kind, "name": name}
+
+        if kind in ("debian", "iso", "disk"):
+            ram = self.query_one("#vm-ram", Input).value.strip() or "4G"
+            setup_lib.parse_size(ram)
+            vcpus_raw = self.query_one("#vm-vcpus", Input).value.strip() or "4"
+            if not vcpus_raw.isdigit() or int(vcpus_raw) <= 0:
+                raise setup_lib.SetupError(f"invalid vCPUs count: {vcpus_raw!r}")
+
+            disk_bus = setup_lib.normalize_disk_bus(
+                str(self.query_one("#vm-disk-bus", Select).value),
+                uefi=(kind in ("iso", "disk")),
+            )
+            display_dev = setup_lib.normalize_display(str(self.query_one("#vm-display", Select).value))
+            use_viewer = self.query_one("#vm-viewer", Checkbox).value
+            use_tablet = self.query_one("#vm-tablet", Checkbox).value
+            audio_dev = "hda" if self.query_one("#vm-audio", Checkbox).value else "none"
+            use_net = self.query_one("#vm-net", Checkbox).value
+            fwd_raw = self.query_one("#vm-forwards", Input).value.strip() if use_net else ""
+            forwards = setup_lib.parse_forwards([fwd_raw]) if fwd_raw else []
+            fp_mode = setup_lib.normalize_fp(str(self.query_one("#vm-fp", Select).value))
+            use_hyperv = self.query_one("#vm-hyperv", Checkbox).value
+            snapshot = self.query_one("#vm-snapshot", Checkbox).value
+
+            if use_viewer:
+                setup_lib.validate_control_socket_path(ws / "vms" / vm_payload["name"])
+
+            vm_payload.update({
+                "ram": ram,
+                "vcpus": int(vcpus_raw),
+                "disk_bus": disk_bus,
+                "snapshot": snapshot,
+                "display": display_dev,
+                "three_d": self._vm_can_have_3d() and self.query_one("#vm-3d", Checkbox).value,
+                "control_socket": use_viewer,
+                "tablet": use_tablet,
+                "audio": audio_dev,
+                "net": use_net,
+                "forwards": forwards,
+                "fp": fp_mode,
+                "hyperv": use_hyperv,
+            })
+
+        if kind == "debian" and not setup_lib.boot_files.find_debugfs():
+            raise setup_lib.SetupError("A Debian VM needs e2fsprogs: brew install e2fsprogs")
+
+        if kind in ("debian", "iso"):
+            disk_format = setup_lib.normalize_disk_format(
+                str(self.query_one("#vm-disk-format", Select).value),
+                default="raw" if kind == "debian" else ("qcow2" if self.has_qemu_img else "raw"),
+            )
+            disk_size = self.query_one("#vm-disk-size", Input).value.strip() or (
+                "16G" if kind == "debian" else "20G"
+            )
+            setup_lib.parse_size(disk_size)
+            vm_payload["disk_format"] = disk_format
+            vm_payload["disk_size"] = disk_size
+            if kind == "iso" and disk_format == "qcow2" and not self.has_qemu_img:
+                raise setup_lib.SetupError(
+                    "Creating a standalone qcow2 image requires qemu-img (brew install qemu), "
+                    "or select raw disk format."
+                )
+
+        if kind in ("iso", "disk"):
+            uefi_raw = self.query_one("#vm-uefi", Input).value.strip() or None
+            setup_lib.find_ovmf(ws, uefi_raw)
+            windows, (known, _) = self._is_windows(), self._virtio_iso()
+            driver_raw = "" if windows and known else self.query_one("#vm-driver-iso", Input).value.strip()
+            driver_iso: Optional[str] = None
+            if driver_raw:
+                drv_path = Path(driver_raw).expanduser().resolve()
+                if not drv_path.is_file():
+                    raise setup_lib.SetupError(f"Driver ISO file not found: {drv_path}")
+                driver_iso = str(drv_path)
+            elif windows and known:
+                driver_iso = known if self.query_one("#vm-virtio", Checkbox).value else "none"
+            vm_payload.update({
+                "uefi": uefi_raw,
+                "driver_iso": driver_iso,
+                "system": "windows" if windows else "linux",
+            })
+            if windows:
+                has_3d = self._vm_has_direct3d()
+                vm_payload["direct3d"] = self.query_one("#vm-direct3d", Select).value if has_3d else setup_lib.NO_ROUTE
+                vm_payload["driver_disc"] = has_3d and self.query_one("#vm-3d-disc", Checkbox).value
+
+        if kind == "iso":
+            iso_raw = self.query_one("#vm-iso", Input).value.strip()
+            if not iso_raw:
+                raise setup_lib.SetupError("Installer ISO path is required.")
+            iso_path = Path(iso_raw).expanduser().resolve()
+            if not iso_path.is_file():
+                raise setup_lib.SetupError(f"ISO file not found: {iso_path}")
+            iso_media = setup_lib.normalize_iso_media(str(self.query_one("#vm-iso-media", Select).value))
+            vm_payload.update({
+                "iso": str(iso_path),
+                "iso_media": iso_media,
+            })
+
+        if kind == "disk":
+            disk_raw = self.query_one("#vm-existing-disk", Input).value.strip()
+            if not disk_raw:
+                raise setup_lib.SetupError("Existing disk image path is required.")
+            disk_path = Path(disk_raw).expanduser().resolve()
+            if not disk_path.is_file():
+                raise setup_lib.SetupError(f"Disk image not found: {disk_path}")
+            disk_mode = setup_lib.normalize_disk_import_mode(str(self.query_one("#vm-disk-mode", Select).value))
+            vm_payload.update({
+                "disk": str(disk_path),
+                "disk_mode": disk_mode,
+            })
+        return vm_payload
 
 
 def main() -> int:

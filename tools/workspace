@@ -91,8 +91,6 @@ def _check_files(repo: Path, ws: Path, settings: dict) -> None:
 
 def _dispatch_vm(ws: Path, choice: dict) -> None:
     kind = choice.get("kind")
-    if kind == "skip":
-        return
     common = {
         "ram": choice.get("ram") or "4G",
         "vcpus": int(choice.get("vcpus") or 4),
@@ -279,10 +277,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_init = add(sub, "init", "create a workspace and remember it: a few questions, the build and, if you like, a first VM",
+    p_init = add(sub, "init", "create a workspace and remember it: a few questions, then the build",
                  path_option("the same as DIR"))
     p_init.add_argument("path", nargs="?", metavar="DIR", help=f"the workspace's folder (default: {setup_lib.DEFAULT_WORKSPACE})")
-    p_init.add_argument("--no-guide", action="store_true", help="ask nothing: build natemu, turn nothing extra on, create no VM")
+    p_init.add_argument("--no-guide", action="store_true", help="ask nothing: build natemu and turn nothing extra on")
     p_init.add_argument("--debug", action="store_true", help="build debug Rust binaries instead of release")
 
     p_path = add(sub, "path", "print the remembered workspace, or switch to another existing one")
@@ -393,18 +391,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 choice = _run_guided_ui("init", workspace=initial_ws)
                 ws = setup_lib.init_workspace(repo, Path(choice["workspace"]))
                 setup_lib.write_settings(ws, choice["settings"])
-                kind = {"debian": "Debian 13", "iso": "installed from an ISO", "disk": "from a disk you have", "template": "a starter vm.toml"}
-                vm = choice["vm"]
-                first_vm = "none" if vm["kind"] == "skip" else f"{vm['name']}, {kind[vm['kind']]}"
-                problem = setup_lib.build(repo, ws, debug=args.debug, first_vm=first_vm)
-                _dispatch_vm(ws, choice["vm"])
-                if choice["vm"].get("three_d") and not problem:
-                    _finish_three_d(repo, ws)
-                _fail_if(problem)
             else:
                 ws = setup_lib.init_workspace(repo, initial_ws)
-                _fail_if(setup_lib.build(repo, ws, debug=args.debug, first_vm="none"))
-                print(f"\nWorkspace ready at {ws}. Create a VM with:\n  tools/workspace vm debian")
+            problem = setup_lib.build(repo, ws, debug=args.debug, new=True)
+            print(f"\nnatemu is ready in {ws}. To create a VM:\n  tools/workspace vm")
+            _fail_if(problem)
             return 0
 
         if args.command == "build":
