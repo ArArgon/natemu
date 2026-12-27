@@ -706,12 +706,20 @@ def cases():
 
     def at(text):
         return BASE + len(ref.assemble(text)) if text else BASE
-    # xAPIC MMIO: a 32-bit read of the version; other widths and offsets inside a register's 16 bytes are refused
-    # (11.4.1) as the device's (state at the instruction); the APIC disabled through IA32_APIC_BASE leaves the page to no
-    # device: unassigned, so a read gives all-ones (L3's rule).
+    # xAPIC MMIO: a 32-bit read of the version, and narrower reads inside its 4 bytes (Windows compares the version's low
+    # byte, `cmp byte ptr [r11 + 0x30], 0x1f`); wider or misplaced reads and narrow writes are refused (11.4.1) as the
+    # device's (state at the instruction); the APIC disabled through IA32_APIC_BASE leaves the page to no device:
+    # unassigned, so a read gives all-ones (L3's rule).
     case('xapic-version', mmio_ld(0x30) + 'mov ebx, eax\n', reached(rbx=0x50014))
-    case('xapic-byte', 'nop\nmovabs al, byte ptr [0xfee00030]\n', stopped('unsupported_mmio', BASE + 1, 'device'))
-    case('xapic-word', 'nop\nmovabs ax, word ptr [0xfee00030]\n', stopped('unsupported_mmio', BASE + 1, 'device'))
+    case('xapic-byte', 'xor eax, eax\nmovabs al, byte ptr [0xfee00030]\n', reached(rax=0x14))
+    case('xapic-byte-2', 'xor eax, eax\nmovabs al, byte ptr [0xfee00032]\n', reached(rax=0x5))
+    case('xapic-word', 'xor eax, eax\nmovabs ax, word ptr [0xfee00030]\n', reached(rax=0x14))
+    case('xapic-word-2', 'xor eax, eax\nmovabs ax, word ptr [0xfee00032]\n', reached(rax=0x5))
+    case('xapic-byte-cmp', 'mov r11d, 0xfee00000\nxor ebx, ebx\ncmp byte ptr [r11 + 0x30], 0x1f\nsetb bl\n'
+         'cmp byte ptr [r11 + 0x30], 0x14\nsete bh\n', reached(rbx=0x101))
+    case('xapic-byte-hole', 'nop\nmovabs al, byte ptr [0xfee00034]\n', stopped('unsupported_mmio', BASE + 1, 'device'))
+    case('xapic-word-crossing', 'nop\nmovabs ax, word ptr [0xfee00033]\n', stopped('unsupported_mmio', BASE + 1, 'device'))
+    case('xapic-byte-write', 'nop\nmovabs byte ptr [0xfee00080], al\n', stopped('unsupported_mmio', BASE + 1, 'device'))
     case('xapic-qword', 'nop\nmovabs rax, qword ptr [0xfee00030]\n', stopped('unsupported_mmio', BASE + 1, 'device'))
     case('xapic-misaligned', 'nop\nmovabs eax, dword ptr [0xfee00034]\n', stopped('unsupported_mmio', BASE + 1, 'device'))
     off = 'mov ecx, 0x1b\nrdmsr\nand eax, 0xfffff7ff\nwrmsr\n'

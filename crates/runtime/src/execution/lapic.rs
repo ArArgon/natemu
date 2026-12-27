@@ -12,7 +12,8 @@
 //! `find`, whose loop evaluates again, so an EOI or TPR write that unmasks an interrupt takes it at the next boundary.
 //!
 //! **Access.** xAPIC: the 4 KiB page at the base, answered here from `mmio::local` with no host exit (32-bit accesses
-//! at 16-byte-aligned offsets only, 11.4.1; any other access is refused as the device's, `unsupported_mmio`); a base
+//! at 16-byte-aligned offsets, 11.4.1, and 1- and 2-byte reads inside those 32 bits, which Windows makes of the version;
+//! any other access is refused as the device's, `unsupported_mmio`); a base
 //! moved onto guest RAM stops `unsupported_system` (the resident cannot overlay RAM; Linux never moves it). x2APIC:
 //! MSRs 0x800-0x8ff as resident transactions with 11.12's rules (#GP for an index not implemented, a write to a
 //! read-only or a read of a write-only register, a nonzero write to EOI or ESR and any reserved bit set, 11.12.1.3).
@@ -528,6 +529,8 @@ pub(super) fn claims(gpa: u64) -> bool {
 }
 /// The xAPIC page: `gpa`'s access of `width` bytes (a store's `data`, else a load). `None`: not this vCPU's APIC page;
 /// `Some(Err)`: an access the APIC does not implement (11.4.1: registers are 32 bits wide at 16-byte-aligned offsets).
+/// A narrower read inside a register's 32 bits gets those bytes of it: 11.4.1 leaves it undefined, but Windows compares
+/// the version's low byte. A narrower write stays refused.
 /// With the APIC hardware disabled or in x2APIC mode the page is no APIC's: it answers as an unassigned page does (L3:
 /// a read all-ones at its width, a write ignored), any width.
 pub(super) fn mmio(
@@ -549,20 +552,22 @@ pub(super) fn mmio(
             (1 << (8 * width)) - 1
         }));
     }
-    let offset = gpa & 0xfff;
-    if width != 4 || offset & 0xf != 0 {
+    let (reg, byte) = ((gpa & 0xfff) >> 4, gpa & 0xf);
+    if byte + width > 4 || data.is_some() && width != 4 {
         return Some(Err(()));
     }
-    let reg = offset >> 4;
     Some(Ok(match data {
         Some(v) => {
             write_xapic(s, reg, v);
             0
         }
-        None => read(s, reg, false).unwrap_or_else(|| {
-            error(s, apic::ILLEGAL_REGISTER);
-            0
-        }),
+        None => {
+            let v = read(s, reg, false).unwrap_or_else(|| {
+                error(s, apic::ILLEGAL_REGISTER);
+                0
+            });
+            v >> (8 * byte) & ((1 << (8 * width)) - 1)
+        }
     }))
 }
 /// The value a 4-byte load of the xAPIC page at `gpa` reads, when it is one [`mmio`] would answer from a register with no

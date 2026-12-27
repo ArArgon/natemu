@@ -12,7 +12,8 @@ code is the evidence; this page names where to look.
 - **Guest side (x86).** Every vCPU has its own local APIC, kept by the resident ([`crates/runtime/src/execution/lapic.rs`](../../crates/runtime/src/execution/lapic.rs);
   the pure rules and the presented APIC, [`crates/abi/src/lapic.rs`](../../crates/abi/src/lapic.rs)): version 0x14, six LVT entries,
   xAPIC and x2APIC, no TSC-deadline, timer on the 24 MHz crystal clock. xAPIC page accesses are answered in the resident
-  with no host exit. APIC IDs are the vCPU numbers.
+  with no host exit: 32-bit accesses, and 1- and 2-byte reads inside a register's 32 bits (Windows reads the version's
+  low byte); a narrower write or any other access stops `unsupported_mmio`. APIC IDs are the vCPU numbers.
 - **Chipset.** [`irq.rs`](../../crates/host/src/irq.rs) is the PC board's routing, after QEMU's `pc` machine: the I/O APIC
   ([`ioapic.rs`](../../crates/host/src/ioapic.rs)), the 8259 pair ([`pic.rs`](../../crates/host/src/pic.rs)), ISA IRQ n to PIC input
   n and I/O APIC pin n except IRQ0 to pin 2, and the master PIC's output on every LAPIC's LINT0. Sources set a line's
