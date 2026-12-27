@@ -390,19 +390,31 @@ def pinned_source(name: str) -> tuple[str, str]:
     return _git('config', '-f', '.gitmodules', f'submodule.third_party/{name}.url').strip(), _git('rev-parse', f'HEAD:third_party/{name}').strip()
 
 
-def _renderer(kind: str, opencl: pathlib.Path | None = None, moltenvk: pathlib.Path | None = None) -> pathlib.Path:
+def renderer_key(kind: str) -> str:
+    """The key of `renderer` or `renderer-moltenvk`: everything it is built from. This is the one list of that: tools/workspace compares the key
+    with the one it noted beside a workspace's renderer and builds again when they differ."""
+    from testkit import inputs
+    compilers = [_run([c, '--version']).stdout.splitlines()[0] for c in ('cc', 'clang')]       # meson takes the second for Objective-C
+    sdk = [_run(['xcrun', '--sdk', 'macosx', f'--show-sdk-{w}']).stdout.strip() for w in ('version', 'build-version')]
+    opencl = [inputs.mesa_opencl_key()] if kind == 'renderer' else []
+    return source_key(['tools/renderer/build.sh', 'tools/renderer/requirements.lock', 'crates/host/src/display/renderer.pins'],
+                      kind, *compilers, *sdk, resources.declarations()['moltenvk']['sha256'], *opencl)
+
+
+def _renderer(kind: str) -> pathlib.Path:
     if p := _pinned(kind): return pathlib.Path(p)
-    k = source_key(['tools/renderer/build.sh', 'tools/renderer/requirements.lock', 'crates/host/src/display/renderer.pins'], kind, *(e.name for e in (opencl, moltenvk and moltenvk.parent) if e))
+    k = renderer_key(kind)
 
     def build(out: pathlib.Path):
+        from testkit import inputs
+        moltenvk, opencl = _moltenvk(), [inputs.mesa_opencl()] if kind == 'renderer' else []
         scratch = paths.cache_root() / 'build-tmp' / f'{kind}-{k[:16]}-{os.getpid()}'
         shutil.rmtree(scratch, ignore_errors=True)
-        try: _run(['sh', paths.repo_root() / 'tools/renderer/build.sh', scratch, out, *([opencl] if opencl else [])])
+        try: _run(['sh', paths.repo_root() / 'tools/renderer/build.sh', scratch, out, *opencl])
         finally: shutil.rmtree(scratch, ignore_errors=True)
-        if moltenvk:
-            (d := out / 'drivers' / 'moltenvk').mkdir(parents=True)
-            shutil.copy(moltenvk, d / 'libvulkan.dylib')
-            (d / 'icd.json').write_text('{"file_format_version": "1.0.1", "ICD": {"library_path": "./libvulkan.dylib", "api_version": "1.4.0", "is_portability_driver": true}}\n')
+        (d := out / 'drivers' / 'moltenvk').mkdir(parents=True)
+        shutil.copy(moltenvk, d / 'libvulkan.dylib')
+        (d / 'icd.json').write_text('{"file_format_version": "1.0.1", "ICD": {"library_path": "./libvulkan.dylib", "api_version": "1.4.0", "is_portability_driver": true}}\n')
 
     e = cache.get_or_build(kind, k, build)
     pin_for_run(kind, str(e))
@@ -412,12 +424,10 @@ def _renderer(kind: str, opencl: pathlib.Path | None = None, moltenvk: pathlib.P
 def renderer() -> pathlib.Path:
     """The 3D renderer's folder (`engine.renderer`) with both drivers, KosmicKrisp and MoltenVK's release, built by tools/renderer/build.sh from the
     pinned forks and Mesa's shader library from the amd64 builder (testkit.inputs.mesa_opencl, whose key has Mesa's commit)."""
-    from testkit import inputs
-    return _renderer('renderer', opencl=inputs.mesa_opencl(), moltenvk=_moltenvk())
+    return _renderer('renderer')
 
 
 def _moltenvk() -> pathlib.Path:
-    from testkit import resources
     pins = (paths.repo_root() / 'crates/host/src/display/renderer.pins').read_text()
     if not any(f'moltenvk {u.split("/")[-2].removeprefix("v")}\n' in pins for u in resources.declarations()['moltenvk']['urls']):
         raise BuildFailure('moltenvk', 'renderer.pins has another release of MoltenVK than tests/resources.toml: change both together')
@@ -426,7 +436,7 @@ def _moltenvk() -> pathlib.Path:
 
 def renderer_moltenvk() -> pathlib.Path:
     """The same renderer with MoltenVK's release as its only driver: what a Mac before macOS 26 can build and run."""
-    return _renderer('renderer-moltenvk', moltenvk=_moltenvk())
+    return _renderer('renderer-moltenvk')
 
 
 def nextest() -> pathlib.Path:

@@ -198,3 +198,47 @@ def test_a_harness_error_is_reported_without_frame_arguments(pytester):
     out = r.stdout.str() + r.stderr.str()
     assert r.ret == 1 and 'FileNotFoundError' in out, out
     assert SECRET not in out and SECRET not in (pytester.path / 'j.xml').read_text()
+
+
+
+def test_a_renderer_is_built_again_exactly_when_something_it_is_made_from_changed(tmp_path, monkeypatch):
+    """tools/workspace builds a workspace's renderer again when this key changes."""
+    files = {'tools/renderer/build.sh': 'a', 'tools/renderer/requirements.lock': 'a', 'tools/renderer/opencl/container.sh': 'a',
+             'crates/host/src/display/renderer.pins': 'mesa a\n', 'README.md': 'a',
+             '.gitmodules': '[submodule "third_party/mesa"]\n\tpath = third_party/mesa\n\turl = https://example.org/mesa\n',
+             'tests/resources.toml': '[resource.moltenvk]\nurls = ["https://example.org/v1/a.tar"]\nsha256 = "a"\n'}
+    for f, text in files.items(): (tmp_path / f).parent.mkdir(parents=True, exist_ok=True); (tmp_path / f).write_text(text)
+    g = lambda *a: subprocess.run(['git', '-C', str(tmp_path), *a], check=True, capture_output=True)
+
+    def mesa(commit):
+        g('update-index', '--add', '--cacheinfo', f'160000,{commit * 40},third_party/mesa')
+        g('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'x')
+    g('init', '-q'); g('add', '.'); mesa('1')
+    monkeypatch.setattr(paths, 'repo_root', lambda: tmp_path)
+    monkeypatch.delenv('NATEMU_CONTAINER_BUILDER', raising=False)
+    said, run = {'cc': 'clang 1\nTarget: t', 'clang': 'clang 1', '--show-sdk-version': '26.0', '--show-sdk-build-version': 'A1'}, artifacts._run
+    tool = lambda cmd: said.get(cmd[0]) or said.get(cmd[-1])
+    monkeypatch.setattr(artifacts, '_run', lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, t, '') if (t := tool(cmd)) else run(cmd, **kw))
+    BOTH, NEW = {'renderer', 'renderer-moltenvk'}, {'renderer'}
+    keys = lambda: {k: artifacts.renderer_key(k) for k in BOTH}
+    before = keys()
+    assert len(set(before.values())) == 2
+
+    def rebuilt():
+        nonlocal before
+        old, before = before, keys()
+        assert keys() == before
+        return {k for k in BOTH if old[k] != before[k]}
+    for f, kinds in {'tools/renderer/build.sh': BOTH, 'tools/renderer/requirements.lock': BOTH, 'crates/host/src/display/renderer.pins': BOTH,
+                     'tools/renderer/opencl/container.sh': NEW, 'README.md': set()}.items():
+        (tmp_path / f).write_text('b\n')
+        assert rebuilt() == kinds, f
+    (tmp_path / 'tests/resources.toml').write_text(files['tests/resources.toml'].replace('"a"', '"b"'))
+    assert rebuilt() == BOTH, "MoltenVK's release"
+    mesa('2')
+    assert rebuilt() == NEW, "Mesa's commit"
+    for name, value in (('cc', 'clang 2\nTarget: t'), ('clang', 'clang 2'), ('--show-sdk-version', '26.1'), ('--show-sdk-build-version', 'A2')):
+        said[name] = value
+        assert rebuilt() == BOTH, name
+    said['cc'] = 'clang 2\nTarget: another macOS'
+    assert rebuilt() == set(), 'only the compiler\'s own version counts'
