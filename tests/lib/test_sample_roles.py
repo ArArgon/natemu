@@ -153,7 +153,7 @@ class Patterns(unittest.TestCase):
 
     def test_the_x87_run_words(self):
         top = [R.X87_RUN_TEST, 0x3500_0220]                  # ldrb w0, [x28, #X87_RUN]; cbnz w0, E
-        start = [0xd53b_4420, 0x3400_00a0] + R.RUN_START[2:13] + [0x5280_00c1] + R.RUN_START[14:]
+        start = [0xd53b_4420, 0x3400_00a0] + R.RUN_START[2:13] + [0x5280_0041] + R.RUN_START[14:]
         end = R.RUN_END + [b(116, 12)]                        # the out-of-line end, back to the block's third word
         r = roles(top + start + [0x1e62_2862] + end)
         self.assertEqual(r, ['x87_run'] * 18 + ['fex_simd'] + ['x87_run'] * 10)

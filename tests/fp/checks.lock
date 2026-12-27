@@ -1025,22 +1025,31 @@
   fild-fistp/trap-mmx/32
   fild-fistp/sum-of-integer/32
   fild-fistp/sum-of-integer-unmasked/32
+  fild-fistp/sum-of-integer-later/32
   fild-fistp/sum-under-of-integer/32
   fild-fistp/sum-under-of-integer-unmasked/32
+  fild-fistp/sum-under-of-integer-later/32
   fild-fistp/difference-of-integer/32
   fild-fistp/difference-of-integer-unmasked/32
+  fild-fistp/difference-of-integer-later/32
   fild-fistp/product-of-integer/32
   fild-fistp/product-of-integer-unmasked/32
+  fild-fistp/product-of-integer-later/32
   fild-fistp/quotient-of-integer/32
   fild-fistp/quotient-of-integer-unmasked/32
+  fild-fistp/quotient-of-integer-later/32
   fild-fistp/negated-of-integer/32
   fild-fistp/negated-of-integer-unmasked/32
+  fild-fistp/negated-of-integer-later/32
   fild-fistp/absolute-of-integer/32
   fild-fistp/absolute-of-integer-unmasked/32
+  fild-fistp/absolute-of-integer-later/32
   fild-fistp/rounded-of-integer/32
   fild-fistp/rounded-of-integer-unmasked/32
+  fild-fistp/rounded-of-integer-later/32
   fild-fistp/replaced-of-integer/32
   fild-fistp/replaced-of-integer-unmasked/32
+  fild-fistp/replaced-of-integer-later/32
   fild-fistp/pair/64
   fild-fistp/apart/64
   fild-fistp/bulk-2/64
@@ -1101,22 +1110,31 @@
   fild-fistp/trap-mmx/64
   fild-fistp/sum-of-integer/64
   fild-fistp/sum-of-integer-unmasked/64
+  fild-fistp/sum-of-integer-later/64
   fild-fistp/sum-under-of-integer/64
   fild-fistp/sum-under-of-integer-unmasked/64
+  fild-fistp/sum-under-of-integer-later/64
   fild-fistp/difference-of-integer/64
   fild-fistp/difference-of-integer-unmasked/64
+  fild-fistp/difference-of-integer-later/64
   fild-fistp/product-of-integer/64
   fild-fistp/product-of-integer-unmasked/64
+  fild-fistp/product-of-integer-later/64
   fild-fistp/quotient-of-integer/64
   fild-fistp/quotient-of-integer-unmasked/64
+  fild-fistp/quotient-of-integer-later/64
   fild-fistp/negated-of-integer/64
   fild-fistp/negated-of-integer-unmasked/64
+  fild-fistp/negated-of-integer-later/64
   fild-fistp/absolute-of-integer/64
   fild-fistp/absolute-of-integer-unmasked/64
+  fild-fistp/absolute-of-integer-later/64
   fild-fistp/rounded-of-integer/64
   fild-fistp/rounded-of-integer-unmasked/64
+  fild-fistp/rounded-of-integer-later/64
   fild-fistp/replaced-of-integer/64
   fild-fistp/replaced-of-integer-unmasked/64
+  fild-fistp/replaced-of-integer-later/64
 
 [x87-exact-long/x87-exact-long]
   fsin/nearest/64

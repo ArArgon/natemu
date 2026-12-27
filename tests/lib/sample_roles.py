@@ -205,11 +205,11 @@ def flag_word(w, flag_regs):
 
 
 # The x87 run's exact words: execution.rs RUN_END (frame::X87_RUN's byte at 0x414, the exception word at 0x4b4, the saved
-# FPCR at 0xb0), and the start's (the SIMD flag byte at 0x411, FCW at 0x4b0; `movz w1, #6`, or #0 without AFP).
+# FPCR at 0xb0), and the start's (the SIMD flag byte at 0x411, FCW at 0x4b0; `movz w1, #2` (AH), or #0 without AFP).
 X87_RUN_TEST = 0x3950_5380                                   # ldrb w0, [x28, #X87_RUN] (then cbnz w0)
 RUN_END = [0xd53b_4420, 0x1200_1c00, 0xb944_b781, 0x2a00_0021, 0xb904_b781, 0xb940_b380, 0xd51b_4400, 0xd51b_443f, 0x3910_539f]
 RUN_START = [0xd53b_4420, None, 0x3950_4781, 0x2a00_0021, 0x3910_4781, 0xd51b_443f, 0x5280_0020, 0x3910_5380, 0xd53b_4400,
-             0xb900_b380, 0x7949_6380, 0x5ac0_0000, 0x5314_5400, (0x5280_00c1, 0x5280_0001), 0x2a00_5820, 0xd51b_4400]
+             0xb900_b380, 0x7949_6380, 0x5ac0_0000, 0x5314_5400, (0x5280_0041, 0x5280_0001), 0x2a00_5820, 0xd51b_4400]
 
 
 def x87_run_words(words, i):

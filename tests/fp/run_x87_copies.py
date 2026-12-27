@@ -106,7 +106,8 @@ def program(bits, form, name, values):
     lines = TRAPS[name] if name in TRAPS else None
     if '-of-' in name:
         between, control = RESULTS[name.split('-of-')[0]][0], 0x808 if name.endswith('unmasked') else 0x800
-        code = [f'fldcw word ptr [{SAVE + control}]'] + [x for i in range(8) for x in (f'fild qword ptr {src(i)}', *between, f'fistp qword ptr {dst(i)}', 'fstp st(0)')]
+        later = ['jmp 7f', '7:'] if name.endswith('later') else []       # (stored by another block, which has only the register to go by)
+        code = [f'fldcw word ptr [{SAVE + control}]'] + [x for i in range(8) for x in (f'fild qword ptr {src(i)}', *between, *later, f'fistp qword ptr {dst(i)}', 'fstp st(0)')]
     else:
         code = [x for i in range(8) for x in (*lines(i), f'fistp qword ptr {dst(i)}')] if lines else pattern(name, *FORMS[form])
     text = '\n'.join([f'.code{bits}', 'fninit', *code, f'fnstsw word ptr [{SAVE + 0xb00}]'])
@@ -129,7 +130,7 @@ class X87Copies(Driver):
         max_block: int          # 1: one instruction per translated block
 
     def groups(self, ctx, case):
-        for bits, form, name in [(b, *x) for b in (32, 64) for x in [(f, n) for f in FORMS for n in NAMES] + [('fild-fistp', n) for n in (*TRAPS, *(f'{x}-of-{y}' for x in RESULTS for y in ('integer', 'integer-unmasked')))]]:
+        for bits, form, name in [(b, *x) for b in (32, 64) for x in [(f, n) for f in FORMS for n in NAMES] + [('fild-fistp', n) for n in (*TRAPS, *(f'{x}-of-{y}' for x in RESULTS for y in ('integer', 'integer-unmasked', 'integer-later')))]]:
             values = REGISTERS if form == 'm80' else INTEGERS
             parts = [values[i:i + 8] for i in range(0, len(values), 8)]
             yield Group(f'{form}/{name}/{bits}', (), tuple(Run(f'part-{i}', program(bits, form, name, p), (*program_harness.CODE_SHAPE, *(('1',) if case.params.max_block else ()))) for i, p in enumerate(parts)), parts)

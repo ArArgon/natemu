@@ -6449,9 +6449,11 @@
   fs-generic-fstp-over/default
   fs-generic-fstp-over/1
   fs-generic-fild-fistp/default
+  fs-generic-fild-fistp/1
   fs-generic-fild-fistp-over/default
   fs-generic-fild-fistp-over/1
   fs-generic-fild-fistp-retried/default
+  fs-generic-fild-fistp-retried/1
   fs-generic-call-over/default
   fs-generic-call-over/1
   fs-generic-jmp-over/default
