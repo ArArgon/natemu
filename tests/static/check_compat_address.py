@@ -90,7 +90,7 @@ UNCHECKED = {
     'movss xmm0,gs:[eax]': ('f3650f1000', 'd03913bbedf3bb89', '27aaa2f383f42a49'),
     'movsd xmm0,gs:[0x10]': ('f2650f100510000000', '9d0dc526553312a7', 'c7ac26ccee99258c'),
     'movups xmm0,gs:[eax]': ('650f1000', '370cb91ad307ef84', '2a41426e7f47042d'),
-    'fld qword gs:[0x10]': ('65dd0510000000', 'd22068a40ffb3fbb', '7d07284a5010622c'),
+    'fld qword gs:[0x10]': ('65dd0510000000', '8905921964fb9e0c', '5948a9df05497cfc'),
     'push dword gs:[0x10]': ('65ff3510000000', '31eae0b16c374a27', '1922cc71c42db3a9'),
     'pop dword gs:[0x10]': ('658f0510000000', 'b9c63c1adabd264a', 'e41f528345a69bfb'),
     'gs xlat': ('65d7', '1d2a5beb2bd1cba0', 'a017b2aaaf126ac0'),

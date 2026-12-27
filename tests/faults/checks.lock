@@ -4733,6 +4733,9 @@
   cr0-ne-clear-no-error-runs
   pe-stores-then-mf
   oe-register-stores-accurate
+  fyl2x-denormal-de-accurate
+  fmul-exact-tiny-ue-accurate
+  fscale-exact-tiny-ue-accurate
   fst-m32-oe
   fst-m32-oe-masked
   fstp-m32-oe
