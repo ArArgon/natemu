@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build what Neptune needs for `backend = "d3dmetal"`: Direct3D 10 to 12 through Apple's D3DMetal, which is Intel code and runs under Rosetta.
 #   d3dmetal.sh WORK OUT FRAMEWORK
-# WORK: a scratch folder; OUT: the folder to make, neptune/d3dmetal of a renderer that build.sh made; FRAMEWORK: D3DMetal.framework from Apple's
+# WORK: a scratch folder; OUT: the folder to make, neptune/d3dmetal of a finished renderer; FRAMEWORK: D3DMetal.framework from Apple's
 # Game Porting Toolkit 3.0 or later, which the user downloads. It is copied whole and unchanged. Apple's licence does not let natemu pass it on: OUT
 # goes into no shared cache.
 # Makes UTM's connector to D3DMetal (neptune.pins) and a virgl_render_server for both processors: an Intel one, of the renderer's own source
@@ -15,12 +15,14 @@ case $v in [012].*) echo "$framework: D3DMetal $v is too old: natemu needs 3.0 o
 codesign --verify --strict "$signed" "$framework" || { echo "$framework: not Apple's D3DMetal.framework, or changed since Apple signed it: copy it again from Apple's disk image" >&2; exit 1; }
 arch -x86_64 /usr/bin/true 2>/dev/null || { echo "D3DMetal needs Rosetta: softwareupdate --install-rosetta" >&2; exit 1; }
 . "$(dirname "$0")/common.sh"
+. "$here/virglrenderer.sh"
 renderer=$(dirname "$(dirname "$out")") own=$renderer/libexec/virgl_render_server
 [ -f "$own" ] && [ "$(grep '^virglrenderer ' "$renderer/pins")" = "$(grep '^virglrenderer ' "$pins")" ] ||
-  { echo "$renderer: not a renderer of this version, whose render server this needs: run build.sh first" >&2; exit 1; }
+  { echo "$renderer: not a renderer of this version, whose render server this needs: build it first" >&2; exit 1; }
 
 python
 export MACOSX_DEPLOYMENT_TARGET=26.0
+headers="'-stdlib++-isystem', '$(xcrun --show-sdk-path)/usr/include/c++/v1'"      # why: dxmt.sh
 cat > "$work/intel.txt" <<END
 [binaries]
 c = ['clang', '-arch', 'x86_64']
@@ -34,8 +36,8 @@ pkg-config = 'pkg-config'
 needs_exe_wrapper = false
 pkg_config_libdir = ['$work/prefix/lib/pkgconfig', '/usr/lib/pkgconfig']
 [built-in options]
-cpp_args = [$(printf "'%s', " $(sdk_headers))]
-objcpp_args = [$(printf "'%s', " $(sdk_headers))]
+cpp_args = [$headers]
+objcpp_args = [$headers]
 [host_machine]
 system = 'darwin'
 subsystem = 'macos'
