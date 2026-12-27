@@ -16,10 +16,11 @@ natemu is experimental. What works today:
 - **Devices:** disks (raw or qcow2 image files), CD-ROMs, IPv4 networking with port forwarding, a serial console,
   a random-number device, a resizable display, keyboard and mouse input, and stereo audio playback.
 - **3D graphics:** Linux programs can draw on the Mac's GPU. This is new and off by default
-  ([3D graphics](docs/guide/graphics.md)). There is an experiment for games and other 3D programs in Windows 10 too
-  ([3D graphics in Windows 10](docs/guide/windows-3d.md)).
+  ([3D graphics](docs/guide/graphics.md)). Programs in Windows 10 that use Direct3D can too, on macOS 26 or
+  later, as an experiment and only with a Windows and programs you trust ([3D graphics in Windows 10](docs/guide/windows-3d.md)).
 - **Windows, as an experiment:** Windows 10 and 64-bit Windows 7 start from a disk they are installed on
-  ([Windows guests](docs/guide/uefi-and-installers.md#windows)).
+  ([Windows guests](docs/guide/uefi-and-installers.md#windows)). The Windows 7 installer reaches its first screen; a full installation is
+  untested. Windows 7 has no Direct3D on the Mac's GPU. Windows Vista has not been tried.
 
 Not yet supported: a tested Windows installation, 32-bit operating systems, Secure Boot, IPv6, USB, shared folders and
 AVX-512 instructions. Some old 32-bit programs that use extra-precise floating-point maths get

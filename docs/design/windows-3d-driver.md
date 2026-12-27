@@ -35,31 +35,38 @@ Microsoft's two packages lack what belongs to Visual Studio, so the user-mode pa
 A function missing from `imports.txt` stops the link with its name. The interface identifiers of Microsoft's
 `dxguid.lib` are made from the headers.
 
-Experiment with revision 9 (December 27, 2026, M2 Max, copies of Windows 10 build 19044, discs built by `tools/workspace build` from the packages as
-Microsoft publishes them): installed as the guide says; of the 36 tests of Venera's test panel 21 pass with DXMT, all 21 for Direct3D 11, and after
-changing only `backend` in `vm.toml` 32 with D3DMetal. The panel's two Vulkan tests fail with both. 32-bit programs, which crashed as they ended
-with D3DMetal up to revision 8, end normally: a function that Windows calls at the end of a thread has to be `WINAPI`, which the compiler now checks.
+Experiment with revision 9 (December 27, 2026, M2 Max, copies of Windows 10 build 19044, discs built by `tools/workspace build` from the packages
+as Microsoft publishes them): installed as the guide says; of the 36 small Direct3D and Vulkan programs of a test panel (from the Venera project)
+21 pass with DXMT, all 21 for Direct3D 11, and after changing only `backend` in `vm.toml` 32 with D3DMetal. The panel's two Vulkan tests fail
+with both. 32-bit programs, which crashed as they ended with D3DMetal up to revision 8, end normally: a function that Windows calls at the end of
+a thread has to be `WINAPI`, which the compiler now checks.
 
 **Still open:** when the driver is replaced while Windows runs, programs that use the old one can crash, the desktop's `dwm.exe` among them. They
 read a ring in memory that went away with the adapter (`npt_ring_wait_space`, seen once with revision 8; revision 9 has the same code). The
 installer restarts Windows seconds later.
 
-**Versions.** The version is `100.7.<revision>.1`, the same in the INF and in `viogpu3d.sys`: `dxgkrnl` leaves the device off
-(code 31, status 0xC0000182) if they differ, although the package installs without complaint. The build refuses a mismatch. Among drivers
-of the same rank Windows takes the newest date, then the highest version, and virtio-win's plain display driver has our rank. So every change
-raises the revision and never sets the date back, and the build refuses a date that is not after virtio-win's.
+In the 32-bit driver, one stub that several slots of the driver's function tables share (`tritonStubVoid`) has the wrong argument size for some of
+them, so a call there would leave the stack wrong. No known program reaches those slots.
+
+**Versions.** The version is `100.7.<revision>.1`, the same in the INF and in `viogpu3d.sys`: `dxgkrnl` leaves the device off (code 31, status
+0xC0000182) if they differ, although the package installs without complaint. The build refuses a mismatch. Among drivers of the same rank Windows
+takes the newest date, then the highest version, and virtio-win's plain display driver has our rank. So a change to the driver's own files or to
+the pinned sources raises the revision; a change only to the installer does not. The date never goes back, and the build refuses a date that is
+not after virtio-win's.
 
 **Paths.** No file on the disc may contain a folder of the Mac it was built on; the build looks for them and refuses.
 
 ## The installer
 
 It checks for 64-bit Windows 10 (build 16299 to 21999) and for Secure Boot being off, asks, turns on test signing, sets
-`GraphicsDrivers\DisablePagingContextGpuVa` = 1 and restarts Windows. A task at the next sign-in goes on: it makes a certificate, trusts
-it, signs the files and a catalog with it, deletes its private key whether that went well or not, installs with `pnputil` and restarts. With both settings in place it
-goes straight to the second part, which is the update.
+`GraphicsDrivers\DisablePagingContextGpuVa` = 1 and restarts Windows. A task at the next sign-in goes on: it makes a certificate, trusts it,
+signs the files and a catalog with it, deletes its private key whether that went well or not, installs with `pnputil` and restarts. With both
+settings in place it goes straight to the second part, which is the update.
 
-One certificate of ours stays trusted: the one that signed the driver Windows uses afterwards. That is not always the new one: for a package of a
-version it has, `pnputil` reports success and Windows keeps its own. A key that an interrupted run left behind goes with the next run.
+Normally one certificate of ours stays trusted: the one that signed the driver Windows uses afterwards. That is not always the new one: for a
+package of a version it has, `pnputil` reports success and Windows keeps its own. When Windows takes the new driver only with the restart
+(`pnputil` says 3010), the old certificate stays trusted beside the new one until the installer runs again. A key that an interrupted run left
+behind goes with the next run.
 
 It signs a copy of the files in `C:\Program Files\natemu-3d`, where its log `install.log` also is. Only administrators can write there. In
 `C:\ProgramData` any user can make the folder first, keep it, and swap a file before it is signed and loaded into the kernel. Whether it has
@@ -84,5 +91,8 @@ macOS ended all ten longer ones in every run ("Impacting Interactivity" in the h
 earlier run with the values, jobs of up to 4.5 s went through; it did not happen again. As macOS ends long jobs first, these runs do not show
 what Windows would do with a job that really hangs. The Windows program is not told that its job was ended: it reads old or partial results.
 
-**Direct3D 9** goes through Windows' own Direct3D 12 layer to our driver. DXMT offers no Direct3D 12, so with it Direct3D 9 programs fail,
-also those that ran on Windows' software renderer before.
+## Direct3D 9
+
+It goes through Windows' own Direct3D 12 layer to our driver. DXMT offers no Direct3D 12, so with it Direct3D 9 programs fail,
+also those that ran on Windows' software renderer before. With D3DMetal they work
+but are slow: in an experiment with Unigine Heaven on an M4, about half of Direct3D 11's speed or less. The cause is not known yet.

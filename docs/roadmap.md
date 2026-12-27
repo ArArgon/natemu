@@ -73,7 +73,7 @@ without repeating setup. Verify input, display and audio together during browsin
 | Shared folders | P3 | Open | Share selected directories read-only or read/write. Respect access boundaries, propagate file changes and restore shares after reboot. |
 | 64-bit PCI memory window | P2 | Built | Places large device memory ranges above RAM. |
 | [Host-visible GPU memory](design/memory.md#live-device-memory) | P2† | Partial | Mac memory can be mapped and unmapped in a window of up to 8 GiB while the VM runs, and virtio-gpu's 3D uses that window. Still needed: the instructions that stop the VM on device memory. |
-| [Accelerated graphics](guide/graphics.md) | P3† | Partial | Linux guests draw on the Mac's GPU with `display.acceleration.venus`, and Direct3D programs in Windows 10 with `display.acceleration.neptune` (both off by default). `tools/workspace build` makes the driver for Windows. Still needed: the renderer's missing [security fixes](design/devices.md#display-display) for Direct3D, games (none tried), an automatic test of Direct3D, frame pacing, Chromium's WebGPU. |
+| [Accelerated graphics](guide/graphics.md) | P3† | Partial | Linux guests draw on the Mac's GPU with `display.acceleration.venus`, and Direct3D programs in Windows 10 with `display.acceleration.neptune` (both off by default). `tools/workspace build` makes the driver for Windows. Still needed: [the next steps for Windows](#3d-in-windows-and-older-windows), games (none tried), an automatic test of Direct3D, frame pacing, Chromium's WebGPU. |
 | Hardware video decoding in Linux guests | P3† | Open | After Direct3D in Windows guests: offer the Mac's decoder to the guest through virtio-media, whose Linux driver was not yet in the mainline kernel in December 2026. It mostly saves power: 1080p already plays without it. |
 | Zero-copy presentation | P3† | Open | Present a shared display surface without copying pixels through the viewer. |
 | Native Mac VM management | P3† | Partial | Add a VM manager and lifecycle menus. Package and sign the app bundle. The command-line emulator is already signed. |
@@ -106,6 +106,22 @@ P2 and P3 features shipped and explicitly defer the rest.
 Use Windows at checkpoints. Preparing the image is expensive and background activity
 makes individual timings noisy.
 
+### 3D in Windows, and older Windows
+
+Next, in this order:
+
+1. Move the 3D parts that all routes share onto UTM's latest, with our changes on top. It brings the missing
+   [safety fixes](design/devices.md#display-display).
+2. Venera, another way to draw Direct3D on the Mac's GPU. It cannot be chosen yet.
+
+Later:
+
+- Direct3D 9 speed: find out why it is [slow with D3DMetal](design/windows-3d-driver.md#direct3d-9).
+- Direct3D 9 on Windows 7.
+- Windows Vista.
+- A ready-made driver, so that nobody has to build it.
+- A full Windows 7 installation test.
+
 ## Platform coverage and reliability
 
 **Goal.** Keep existing guests correct as the engine changes and extend hardware coverage
@@ -128,7 +144,7 @@ where it enables a real workload. The optional items below carry forward from M1
 | PCI expansion | P3† | Partial | Multiple functions and BARs, MSI-X and shared INTx work. Revisit option ROMs, per-pin routing, plain MSI, bridges and PCIe configuration as needed. |
 | Automated builds | P3† | Open | Establish a build service and verify which VM tests can run on its Mac workers. |
 | Software TPM | P3† | Open | Outside M4. Revisit if Windows 11 workloads require it. |
-| [Windows 7 boot](design/boot.md#windows-7-bootuefi-windows7) | P3† | Partial | An installed 64-bit Windows 7 starts through UEFI with one setting and an unchanged disk. Still needed: try its installer. Legacy BIOS emulation stays out of scope. |
+| [Windows 7 boot](design/boot.md#windows-7-bootuefi-windows7) | P3† | Partial | An installed 64-bit Windows 7 starts through UEFI with one setting and an unchanged disk. Setup from the original disc reaches its first screen; a full installation is untested. No Direct3D. Vista is untried. Legacy BIOS emulation stays out of scope. |
 
 **Hardware coverage runs in parallel.** Verify the CPU feature floor and guest behavior
 for each [supported Mac generation](../README.md#requirements). M1 verification remains open.

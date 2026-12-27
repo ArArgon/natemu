@@ -1,5 +1,6 @@
 # What natemu's Windows 3D driver for Neptune is built from.
-# A change to anything in this folder, or to a commit here, raises `revision`, and `date` never goes back: Windows ranks drivers by date, then version.
+# A change to the driver's own files or to a source pinned here raises `revision`; a change only to the installer does not.
+# `date` never goes back: Windows ranks drivers by date, then version.
 revision = 9            # the driver is version 100.7.REVISION.1
 date = "2026-12-27"
 

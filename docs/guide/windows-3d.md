@@ -12,6 +12,7 @@ Before you start:
 - **It also puts your Mac at risk from that Windows. Use it only with a Windows and programs you trust.** The program on the Mac that draws for
   Windows has known security holes. A hostile program in Windows could use them to take that program over, and then do on your Mac what you
   can do yourself, such as read and change your files. This holds for both choices below, from the moment Direct3D is turned on in `vm.toml`.
+  Moving to a newer version with the fixes is the [next work](../roadmap.md#3d-in-windows-and-older-windows).
 
 ## Choosing and building
 
@@ -20,7 +21,7 @@ Two things on the Mac can carry out Direct3D. Choose one or both:
 | Choice | Direct3D | You supply |
 |---|---|---|
 | `dxmt` | 10 and 11. Direct3D 9 programs stop working in that Windows, also those that ran slowly without the driver | Microsoft's two packages |
-| `d3dmetal` | 10, 11 and 12. 9 ran in one benchmark; little else was tried | Microsoft's two packages, Apple's Game Porting Toolkit 3.0, Rosetta |
+| `d3dmetal` | 10, 11 and 12. 9 works but is slow: in Heaven, half the speed of 11 or less | Microsoft's two packages, Apple's Game Porting Toolkit 3.0, Rosetta |
 
 In your [workspace](../../README.md), say so on the page of `tools/workspace config`, or:
 
@@ -83,8 +84,9 @@ To change between `dxmt` and `d3dmetal` later, change `backend` and start the VM
 Afterwards the Device Manager shows "VirtIO GPU 3D (natemu, Neptune)" under "Display adapters", and Windows changes its resolution when you change
 the size of the viewer's window.
 
-**Updating:** when `tools/workspace build` has made a new driver, it names the VMs that have the disc. Start each and run `install` again. It
-names the new version and asks; Windows restarts once.
+**Updating:** when `tools/workspace build` has made a new driver, it names the VMs that have the disc. Start each, close your programs and
+run `install` again. It names the new version and asks; Windows restarts once. Close the programs first because some can crash while the driver
+is replaced, just before the restart.
 
 ## If it does not work
 

@@ -627,7 +627,7 @@ that only builds natemu fetches none of it:
   `third_party/mesa` name. These submodules stay empty (`update = none`); the build fetches the one commit. To move to another commit, change
   the submodule entry (`git update-index --cacheinfo 160000,COMMIT,third_party/mesa`) and its line in
   `crates/host/src/display/renderer.pins`, and commit both; the build stops when they differ. natemu refuses a renderer built from other commits.
-  virglrenderer comes from the fork's branch `natemu-neptune`, which also serves Windows; no case runs that yet.
+  virglrenderer comes from the fork's branch `natemu-neptune`, which also serves Windows.
   It is built again when the commits, the script, the compiler or the macOS SDK change: `renderer_key` in `testkit/artifacts.py` is the one list,
   and `tools/workspace` asks it too. `windows_3d_key` beside it is the list for what a workspace needs for Direct3D in Windows guests.
 - **What needs LLVM** in the driver's build comes from the amd64 builder (`tools/renderer/opencl`).
@@ -636,7 +636,7 @@ that only builds natemu fetches none of it:
 
 KosmicKrisp needs macOS 26. An older Mac runs `vulkan-moltenvk` alone; the other cases are not-runnable there. The unit suite `rust-renderer`
 takes natemu's 3D device through resets, a dead server and a lack of descriptors with the real library, without a VM, on every Mac, and
-has a Neptune context beside a Venus one. No case draws with Direct3D: that needs Windows and its driver.
+has a Neptune context beside a Venus one. No case draws through Neptune: that needs Windows and its driver.
 
 A case also fails when natemu says on its standard error that a fence never came, or that the renderer hung or was started again: the guest may
 have gone on all the same.
