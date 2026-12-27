@@ -82,6 +82,11 @@ names the new version and asks; Windows restarts once.
 - "Secure Boot is on": turn it off in the firmware's settings and run the installer again.
 - The Device Manager shows an error at the display adapter: run `tools/workspace build` and then the installer again. If that does not help, go back to the
   copy of the disk.
-- With `d3dmetal`, a 32-bit program may report a crash when you close it. This is a known fault of the driver.
-- To leave test-signing mode, uninstall the display adapter in the Device Manager with "Delete the driver software for this device" ticked,
-  run `bcdedit /set testsigning off` in a Command Prompt opened as administrator, and restart. Nobody has tried this yet.
+- To remove the driver and leave test-signing mode, right-click the Start button, choose "Windows PowerShell (Admin)", run these three lines, and
+  restart Windows. They remove every version of the driver, the certificate that Windows trusts it by, and the mode:
+
+  ```powershell
+  Get-WindowsDriver -Online | Where-Object ProviderName -eq 'natemu' | ForEach-Object { pnputil /delete-driver $_.Driver /uninstall /force }
+  Get-ChildItem Cert:\LocalMachine -Recurse | Where-Object Subject -like 'CN=natemu 3D driver*' | Remove-Item
+  bcdedit /set testsigning off
+  ```
