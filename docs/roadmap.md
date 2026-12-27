@@ -128,7 +128,7 @@ where it enables a real workload. The optional items below carry forward from M1
 | PCI expansion | P3† | Partial | Multiple functions and BARs, MSI-X and shared INTx work. Revisit option ROMs, per-pin routing, plain MSI, bridges and PCIe configuration as needed. |
 | Automated builds | P3† | Open | Establish a build service and verify which VM tests can run on its Mac workers. |
 | Software TPM | P3† | Open | Outside M4. Revisit if Windows 11 workloads require it. |
-| Windows 7 boot | P3† | Open | Evaluate a UEFI path if requested. Legacy BIOS emulation stays out of scope. |
+| [Windows 7 boot](design/boot.md#windows-7-bootuefi-windows7) | P3† | Partial | An installed 64-bit Windows 7 starts through UEFI with one setting and an unchanged disk. Still needed: try its installer. Legacy BIOS emulation stays out of scope. |
 
 **Hardware coverage runs in parallel.** Verify the CPU feature floor and guest behavior
 for each [supported Mac generation](../README.md#requirements). M1 verification remains open.

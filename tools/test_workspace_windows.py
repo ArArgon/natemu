@@ -477,6 +477,42 @@ class WindowsTests(unittest.TestCase):
         app.on_input_changed(SimpleNamespace(input=SimpleNamespace(id="vm-driver-iso"), value="/some.iso"))
         self.assertFalse(boxes["#no-network"].display)
 
+    def test_a_windows_7_vm_gets_what_it_needs_to_start_and_no_direct3d(self):
+        setup_lib.write_settings(self.ws, self.settings())
+        for made in ("renderer/neptune/dxmt", "windows"):
+            (self.ws / "lib" / made).mkdir(parents=True)
+        (self.ws / "lib/windows/natemu-neptune.iso").write_text("disc")
+        disk = self.file("old.raw", b"disk")
+        rc, printed, err = self.run_tool("vm", "disk", "d", "--disk", str(disk), "--os", "windows7")
+        self.assertEqual(rc, 0, err)
+        import tomllib
+        existing = tomllib.loads((self.ws / "vms/d/vm.toml").read_text())
+        _, installed, out = self.vm("i", "--os", "windows7", "--hyperv")
+        self.assertEqual((self.ws / "vms/i/disk.raw").stat().st_size, 64 << 30)
+        for cfg, ids, text in ((existing, ["drivers", "root"], printed), (installed, ["iso", "drivers", "root"], out)):
+            self.assertEqual([d["id"] for d in cfg["disk"]], ids)
+            self.assertEqual((cfg["disk"][-1]["bus"], cfg["boot"]["uefi"]["windows7"], cfg["machine"]["hyperv"]), ("sata", True, False))
+            self.assertEqual(cfg["display"], {"device": "virtio-gpu"})
+            self.assertIn(setup_lib.WINDOWS7_NOTE, text)
+            self.assertNotIn("install.cmd", text)
+        self.assertNotIn("windows7", self.vm("w", "--os", "windows")[1]["boot"]["uefi"])
+
+    def test_the_vm_page_offers_windows_7_without_direct3d(self):
+        setup_lib.write_settings(self.ws, self.settings())
+        app, boxes = setup_page("vm", self.ws)
+        app.selected_kind = "iso"
+        boxes["#vm-system"], boxes["#vm-direct3d"] = SimpleNamespace(id="vm-system", value="windows"), SimpleNamespace(id="vm-direct3d", value="dxmt")
+        boxes["#vm-net"], boxes["#vm-name"] = SimpleNamespace(value=True), SimpleNamespace(value="linux")
+
+        def pick(system):
+            boxes["#vm-system"].value = system
+            app.on_select_changed(SimpleNamespace(select=boxes["#vm-system"], value=system))
+            return (boxes["#vm-name"].value, boxes["#vm-disk-bus"].value, boxes["#windows7-note"].display, boxes["#row-hyperv"].display,
+                    boxes["#row-direct3d"].display, boxes["#vm-3d-disc"].display)
+        self.assertEqual(pick("windows"), ("windows", "sata", False, True, True, True))
+        self.assertEqual(pick("windows7"), ("windows7", "sata", True, False, False, False))
+        self.assertEqual(pick("linux"), ("linux", "virtio", False, True, False, False))
+
     def test_linux_vms_stay_as_they_were(self):
         setup_lib.write_settings(self.ws, self.settings())
         _, cfg, _ = self.vm("l", "--3d")
@@ -491,7 +527,9 @@ class WindowsTests(unittest.TestCase):
         for options, says in ((["--os", "windows", "--3d"], "--3d is for Linux"), (["--direct3d", "dxmt"], "--direct3d is for Windows"),
                               (["--os", "windows", "--direct3d", "d3dmetal"], "config graphics.windows=dxmt,d3dmetal"),
                               (["--os", "windows", "--direct3d", "dxmt", "--display", "bochs"], "virtio-gpu"),
-                              (["--os", "windows", "--iso-media", "disk"], "CD-ROM")):
+                              (["--os", "windows", "--iso-media", "disk"], "CD-ROM"),
+                              (["--os", "windows7", "--direct3d", "dxmt"], "no 3D graphics"), (["--os", "windows7", "--3d"], "no 3D graphics"),
+                              (["--os", "windows7", "--3d-disc"], "no 3D graphics"), (["--os", "windows7", "--no-display"], "without a display")):
             rc, _, err = self.run_tool("vm", "iso", "x", "--iso", installer, "--disk-format", "raw", *options)
             self.assertEqual((rc, says in err, (self.ws / "vms/x").exists()), (1, True, False), (options, err))
 

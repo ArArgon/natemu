@@ -18,8 +18,10 @@ natemu is experimental. What works today:
 - **3D graphics:** Linux programs can draw on the Mac's GPU. This is new and off by default
   ([3D graphics](docs/guide/graphics.md)). There is an experiment for games and other 3D programs in Windows 10 too
   ([3D graphics in Windows 10](docs/guide/windows-3d.md)).
+- **Windows, as an experiment:** Windows 10 and 64-bit Windows 7 start from a disk they are installed on
+  ([Windows guests](docs/guide/uefi-and-installers.md#windows)).
 
-Not yet supported: Windows, 32-bit operating systems, Secure Boot, IPv6, USB, shared folders and
+Not yet supported: a tested Windows installation, 32-bit operating systems, Secure Boot, IPv6, USB, shared folders and
 AVX-512 instructions. Some old 32-bit programs that use extra-precise floating-point maths get
 slightly less precise results than on a PC ([floating point](docs/guide/floating-point.md)).
 
@@ -134,8 +136,8 @@ Create more VMs anytime with `tools/workspace vm` (guided), or directly:
 
 ```sh
 tools/workspace vm debian [NAME] [--disk-size 16G] [--disk-bus virtio|mmio|sata] [--disk-format raw|qcow2] [--display none|virtio-gpu|bochs]
-tools/workspace vm iso NAME --iso /path/to/installer.iso [--os linux|windows] [--driver-iso /path/to/drivers.iso] [--disk-bus virtio|sata] [--disk-format qcow2|raw] [--disk-size 20G]
-tools/workspace vm disk NAME --disk /path/to/disk.qcow2 [--os linux|windows] [--disk-mode use|overlay|copy] [--compress zstd|zlib] [--disk-bus virtio|sata]
+tools/workspace vm iso NAME --iso /path/to/installer.iso [--os linux|windows|windows7] [--driver-iso /path/to/drivers.iso] [--disk-bus virtio|sata] [--disk-format qcow2|raw] [--disk-size 20G]
+tools/workspace vm disk NAME --disk /path/to/disk.qcow2 [--os linux|windows|windows7] [--disk-mode use|overlay|copy] [--compress zstd|zlib] [--disk-bus virtio|sata]
 tools/workspace vm template [NAME]
 ```
 

@@ -38,7 +38,8 @@ ISO_MEDIA_KINDS = ("cdrom", "disk")
 FP_MODES = ("fast", "accurate")
 _FORWARD_RE = re.compile(r"^(?:(tcp|udp):)?([0-9]+):([0-9]+)$")
 
-SYSTEMS = ("linux", "windows")
+SYSTEMS = ("linux", "windows", "windows7")
+WINDOWS7_NOTE = "Windows 7 has no Direct3D on the Mac's GPU, and Hyper-V is off, which it needs."
 NO_ROUTE = "none"
 
 # What `config` asks and sets, kept in workspace.toml: [graphics] enabled is "graphics.enabled". Each with its value when the file has none,
@@ -1506,6 +1507,7 @@ def _write_uefi_vm(
     use_control: bool,
     fp_mode: str,
     hyperv: bool = True,
+    windows7: bool = False,
 ) -> Path:
     lines = [
         f"# {clean}: {header_comment}. Relative paths resolve from this file's folder.",
@@ -1534,6 +1536,8 @@ def _write_uefi_vm(
         lines.append(f'code = {json.dumps(ovmf["code"])}')
         lines.append(f'vars = {json.dumps(ovmf["vars"])}')
     lines.append('nvram = "nvram.bin"')
+    if windows7:
+        lines.append("windows7 = true               # what Windows 7 needs from the firmware, and no other system")
 
     if iso is not None:
         lines.extend([
@@ -1578,14 +1582,18 @@ def _write_uefi_vm(
     return vm_toml
 
 
-def _is_windows(system: str, three_d: bool, direct3d: Optional[str]) -> bool:
+def _is_windows(system: str, three_d: bool, direct3d: Optional[str], driver_disc: Optional[bool], display_dev: str) -> bool:
     if system not in SYSTEMS:
         raise SetupError(f"invalid system {system!r}; expected one of: {', '.join(SYSTEMS)}")
+    if system == "windows7" and (three_d or driver_disc or direct3d not in (None, NO_ROUTE)):
+        raise SetupError("Windows 7 gets no 3D graphics from natemu: neither --3d nor --direct3d nor --3d-disc goes with --os windows7")
+    if system == "windows7" and display_dev == "none":
+        raise SetupError("Windows 7 does not start without a display")
     if three_d and system == "windows":
         raise SetupError("--3d is for Linux guests; for Windows: --direct3d " + "|".join(name for name, r in ROUTES.items() if r.offered))
     if direct3d not in (None, NO_ROUTE) and system != "windows":
         raise SetupError("--direct3d is for Windows guests (--os windows); for Linux: --3d")
-    return system == "windows"
+    return system != "linux"
 
 
 def no_network(virtio_iso: str) -> Optional[str]:
@@ -1642,7 +1650,9 @@ def create_iso_vm(
     driver_disc: Optional[bool] = None,
 ) -> Path:
     parse_size(ram)
-    windows = _is_windows(system, three_d, direct3d)
+    display_dev = normalize_display(display, default="virtio-gpu")
+    windows = _is_windows(system, three_d, direct3d, driver_disc, display_dev)
+    hyperv = hyperv and system != "windows7"
     target_bytes = parse_size(disk_size or ("64G" if windows else "20G"))
     if vcpus <= 0:
         raise SetupError(f"vcpus must be positive: {vcpus}")
@@ -1657,7 +1667,6 @@ def create_iso_vm(
     media = normalize_iso_media(iso_media)
     if windows and media != "cdrom":
         raise SetupError("Windows starts its installer only from a CD-ROM (--iso-media cdrom)")
-    display_dev = normalize_display(display, default="virtio-gpu")
     check_three_d(three_d, display_dev)
     use_tablet = (display_dev != "none") if tablet is None else bool(tablet)
     audio_dev = normalize_audio(audio, default=("hda" if display_dev != "none" else "none"))
@@ -1669,7 +1678,9 @@ def create_iso_vm(
     if not iso.is_file():
         raise SetupError(f"ISO file not found: {iso}")
     drv, no_drivers = _driver_iso(workspace, driver_iso, windows, net)
-    extra = windows_parts(workspace, route=direct3d, display_dev=display_dev, driver_disc=driver_disc, virtio_iso=bool(drv)) if windows else WindowsParts()
+    extra = windows_parts(workspace, route=direct3d, display_dev=display_dev, driver_disc=driver_disc, virtio_iso=bool(drv)) if system == "windows" else WindowsParts()
+    if system == "windows7":
+        extra = extra._replace(next_steps=[WINDOWS7_NOTE, *(["The drivers for Windows 7 are in the folders called w7 on the virtio-win disc."] if drv else [])])
 
     clean, vm_dir = _prepare_vm_dir(workspace, name)
     if use_control:
@@ -1709,6 +1720,7 @@ def create_iso_vm(
         use_control=use_control,
         fp_mode=fp_mode,
         hyperv=hyperv,
+        windows7=system == "windows7",
     )
 
     print(f"\nCreated ISO VM {clean!r} at {vm_dir}")
@@ -1760,7 +1772,9 @@ def create_disk_vm(
     parse_size(ram)
     if vcpus <= 0:
         raise SetupError(f"vcpus must be positive: {vcpus}")
-    windows = _is_windows(system, three_d, direct3d)
+    display_dev = normalize_display(display, default="virtio-gpu")
+    windows = _is_windows(system, three_d, direct3d, driver_disc, display_dev)
+    hyperv = hyperv and system != "windows7"
     bus = normalize_disk_bus(disk_bus or ("sata" if windows else None), uefi=True)
     mode = normalize_disk_import_mode(disk_mode)
     if compress not in COMPRESSIONS:
@@ -1769,7 +1783,6 @@ def create_disk_vm(
         raise SetupError("only a copy of the disk can be compressed: --disk-mode copy")
     if compress != "none" and not find_qemu_img():
         raise SetupError("A compressed copy needs qemu-img: brew install qemu")
-    display_dev = normalize_display(display, default="virtio-gpu")
     check_three_d(three_d, display_dev)
     use_tablet = (display_dev != "none") if tablet is None else bool(tablet)
     audio_dev = normalize_audio(audio, default=("hda" if display_dev != "none" else "none"))
@@ -1781,7 +1794,9 @@ def create_disk_vm(
     if not src_disk.is_file():
         raise SetupError(f"Disk image not found: {src_disk}")
     drv, no_drivers = _driver_iso(workspace, driver_iso, windows, net)
-    extra = windows_parts(workspace, route=direct3d, display_dev=display_dev, driver_disc=driver_disc, virtio_iso=bool(drv)) if windows else WindowsParts()
+    extra = windows_parts(workspace, route=direct3d, display_dev=display_dev, driver_disc=driver_disc, virtio_iso=bool(drv)) if system == "windows" else WindowsParts()
+    if system == "windows7":
+        extra = extra._replace(next_steps=[WINDOWS7_NOTE, *(["The drivers for Windows 7 are in the folders called w7 on the virtio-win disc."] if drv else [])])
 
     clean, vm_dir = _prepare_vm_dir(workspace, name)
     if use_control:
@@ -1829,6 +1844,7 @@ def create_disk_vm(
         use_control=use_control,
         fp_mode=fp_mode,
         hyperv=hyperv,
+        windows7=system == "windows7",
     )
 
     print(f"\nCreated UEFI disk VM {clean!r} at {vm_dir}")
@@ -1851,7 +1867,7 @@ def create_template_vm(workspace: Path, name: str = "my-vm") -> Path:
 ram = "4G"
 vcpus = 4
 # tablet = true                                                # virtio absolute pointer (no mouse capture)
-# hyperv = false                                               # disable Hyper-V enlightenments (needed for Win7 UEFI SMP)
+# hyperv = false                                               # disable Hyper-V enlightenments
 # transport = {{ disk = "mmio", nic = "mmio", rng = "mmio" }}    # kernel boot only; UEFI uses PCI
 
 # [engine]
@@ -1870,6 +1886,7 @@ cmdline = "root=/dev/vda1 ro console=ttyS0 consoleblank=0"
 # [boot.uefi]
 # image = "../../resources/OVMF.fd"
 # nvram = "nvram.bin"
+# windows7 = true                                              # for Windows 7, and no other system
 
 # Optional installer / driver CD-ROMs (ATAPI over SATA; works for Linux and Windows):
 # [[disk]]
