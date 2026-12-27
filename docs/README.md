@@ -11,7 +11,7 @@ Every page, one line each. Keep each section sorted; add a page as one line.
 - [guide/uefi-and-installers.md](guide/uefi-and-installers.md): boot a disk through UEFI, install Debian or Fedora from an ISO.
 - [guide/running.md](guide/running.md): what natemu prints, exit statuses, a stuck guest (Ctrl-T, watchdog), port forwarding to the guest.
 - [guide/viewer.md](guide/viewer.md): the display viewer.
-- [guide/windows-3d.md](guide/windows-3d.md): 3D in Windows 10: building the driver disc, installing, updating.
+- [guide/windows-3d.md](guide/windows-3d.md): 3D in Windows 10: choosing and building the parts, the VM, installing and updating the driver.
 
 ## Design
 - [design/arm64-execution-abi.md](design/arm64-execution-abi.md): the September ABI draft the execution mode grew from (historical; the code is the contract).

@@ -102,22 +102,7 @@ the guided `tools/workspace vm` asks for the system too:
 
 For a Windows disk you already have: `tools/workspace vm disk NAME --disk PATH --os windows`.
 
-To have Direct3D in the workspace, choose it on the page of `tools/workspace config`, or:
-
-```sh
-tools/workspace config graphics.windows=dxmt            # or d3dmetal, or dxmt,d3dmetal
-```
-
-| Choice | Direct3D | You supply |
-|---|---|---|
-| `dxmt` | 10 and 11. Direct3D 9 programs stop working in that Windows, even without 3D | Microsoft's two packages |
-| `d3dmetal` | 10, 11 and 12. 9 ran in one benchmark; little else was tried | Microsoft's two packages, Apple's Game Porting Toolkit 3.0, Rosetta |
-
-It is for Windows 10 and needs macOS 26 or later. The driver is not signed by Microsoft, so Windows has to run in test-signing mode, which
-lowers the security of that Windows. `tools/workspace check` lists what is missing, with links; it checks that each file is the right one.
-`tools/workspace build` then builds what you chose, and later builds a part again only when something it is made from has changed. When the driver
-is a new one, `build` names the VMs that use it: start each and run `install.cmd` on the disc in Windows again. For a VM that you made before
-the driver was built, it names the file and the lines to change.
+Direct3D on the Mac's GPU, what it needs and how to install its driver: [3D graphics in Windows 10](windows-3d.md).
 
 ## Current limits
 

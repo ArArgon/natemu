@@ -71,7 +71,8 @@ processors.
 ## Direct3D in Windows
 
 With a second switch, programs in Windows 10 that use Direct3D draw on the Mac's GPU. This is experimental and needs macOS 26 or later,
-the Neptune driver inside Windows, and a renderer built with the backend you choose:
+the Neptune driver inside Windows, and a renderer built with the backend you choose. [3D graphics in Windows 10](windows-3d.md) goes through all
+of it; this is the switch in `vm.toml`:
 
 ```toml
 [display.acceleration.neptune]
@@ -145,14 +146,14 @@ windows is smoother and a game in a window gets more frames; video plays as befo
 Environment=KWIN_DRM_DISABLE_TRIPLE_BUFFERING=1 MESA_GL_VERSION_OVERRIDE=3.2 MESA_EXTENSION_OVERRIDE=-GL_ARB_timer_query
 ```
 
-## What works
+## What works in a Linux guest
 
 | Works | Does not |
 |---|---|
 | Vulkan programs, 64-bit and 32-bit | Chromium's WebGPU on the GPU |
 | OpenGL programs, through Zink | Chromium's own Vulkan mode on Wayland |
 | KDE Plasma and Weston | Decoding video on the Mac: the guest's processors do it, fast enough for 1080p |
-| WebGL and WebGL 2 in Chromium | Direct3D in Windows guests |
+| WebGL and WebGL 2 in Chromium | |
 | Direct3D 9 and 11 through DXVK, tried with small tests only | |
 
 On a Mac before macOS 26 the limits above come on top.
