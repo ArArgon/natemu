@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple
 
 try:
     import boot_files
@@ -37,14 +37,61 @@ ISO_MEDIA_KINDS = ("cdrom", "disk")
 FP_MODES = ("fast", "accurate")
 _FORWARD_RE = re.compile(r"^(?:(tcp|udp):)?([0-9]+):([0-9]+)$")
 
-# What `config` asks and sets, kept in workspace.toml: [graphics] enabled is "graphics.enabled".
-SETTINGS = {"graphics.enabled": "3D graphics: guests draw on the Mac's GPU"}
-# Run by the test framework's Python, which has the renderer's recipe and the one list of what it is made from.
-RENDERER = """
-import sys
+SYSTEMS = ("linux", "windows")
+NO_ROUTE = "none"
+
+# What `config` asks and sets, kept in workspace.toml: [graphics] enabled is "graphics.enabled". Each with its value when the file has none,
+# which also says what kind of value it is, and what it is for.
+SETTINGS: Dict[str, Tuple[Any, str]] = {
+    "graphics.enabled": (False, "3D graphics: guests draw on the Mac's GPU"),
+    "graphics.windows": ([], "what draws Direct3D for Windows guests, one or more: dxmt, d3dmetal; empty for none"),
+    "graphics.unsupported_toolkit": ("", "the version of Apple's toolkit that you use at your own risk, such as 4.0 beta 4"),
+    "windows.enabled": (False, "Windows guests: check for what they need"),
+    "files.apple_toolkit": ("", "D3DMetal.framework from Apple's Game Porting Toolkit"),
+    "files.virtio_iso": ("", "virtio-win.iso, the drivers for Windows guests"),
+    "files.microsoft_wdk": ("", "Microsoft's package Microsoft.Windows.WDK.x64, a .nupkg file"),
+    "files.microsoft_sdk": ("", "Microsoft's package Microsoft.Windows.SDK.CPP, a .nupkg file"),
+}
+
+
+class Route(NamedTuple):
+    """A way to draw Direct3D for Windows guests, as the pages show it."""
+    title: str
+    direct3d: str
+    you_supply: str
+    offered: bool     # the one place that turns a route on in the pages and the settings, once its parts can be built
+
+
+ROUTES = {
+    "dxmt": Route("Neptune + DXMT", "10 and 11. Direct3D 9 programs stop working in that Windows, even without 3D", "Microsoft's two packages", True),
+    "d3dmetal": Route("Neptune + D3DMetal", "10, 11 and 12. 9 ran in one benchmark; little else was tried", "Microsoft's two packages, Apple's toolkit 3.0, Rosetta", True),
+    "venera": Route("Venera", "9, 10, 11 and 12", "Microsoft's two packages", False),
+}
+ROUTES_NOTE = ("3D in Windows is experimental and for Windows 10. Its driver is not signed by Microsoft, so Windows has to run in test-signing "
+               "mode, which lowers the security of that Windows.")
+
+
+class Part(NamedTuple):
+    """Something `build` makes for the settings and makes again when what it is made from has changed."""
+    title: str
+    path: str       # under lib/
+    groups: Tuple[str, ...]     # what it needs, as groups of the check
+
+
+PARTS = {
+    "renderer": Part("3D graphics", "renderer", ("graphics",)),
+    "dxmt": Part("Direct3D with DXMT", "renderer/neptune/dxmt", ("dxmt",)),
+    "d3dmetal": Part("Direct3D with D3DMetal", "renderer/neptune/d3dmetal", ("d3dmetal",)),
+    "driver": Part("The disc with the 3D driver for Windows", "windows/natemu-neptune.iso", ("driver",)),
+}
+# Run by the test framework's Python, which has the renderer's recipe and the one list of what each part is made from.
+FRAMEWORK = """
+import pathlib, sys
 from testkit import artifacts, prepare, resources
-what, kind = sys.argv[1:]
-try: print(artifacts.renderer_key(kind) if what == 'key' else artifacts.resolve(kind)[0])
+what, kind, *toolkit = sys.argv[1:]
+try:
+    if what == 'build': print(artifacts.resolve(kind)[0])
+    else: print(artifacts.renderer_key(kind) if kind.startswith('renderer') else artifacts.windows_3d_key(kind, *map(pathlib.Path, toolkit)))
 except (prepare.BuildFailure, resources.Unpreparable) as e: sys.exit(str(e))
 """
 
@@ -481,31 +528,82 @@ def command(repo: Path, workspace: Path, rest: str) -> str:
     return f"tools/workspace {path}{rest}"
 
 
+def _checked(key: str, value: Any) -> Any:
+    """The setting's value, or an error that says what it can be."""
+    default = SETTINGS[key][0]
+    if isinstance(default, bool) and not isinstance(value, bool):
+        raise SetupError(f"{key} is true or false: {key}=true")
+    if isinstance(default, str) and not isinstance(value, str):
+        raise SetupError(f"{key} is a text in quotes, not {value!r}")
+    if isinstance(default, list):
+        offered = [name for name, route in ROUTES.items() if route.offered]
+        if not isinstance(value, list) or any(v not in offered for v in value):
+            later = "".join(f"; {v} cannot be built yet" for v in value if v in ROUTES and v not in offered) if isinstance(value, list) else ""
+            raise SetupError(f"{key} is a list of {', '.join(offered)}{later}: {key}={','.join(offered)}")
+        return [name for name in offered if name in value]
+    return value
+
+
 def read_settings(workspace: Path) -> Dict[str, Any]:
     """Every setting of SETTINGS. A workspace from before there were settings has 3D on if it has a 3D renderer."""
-    graphics = _load_file(workspace / "workspace.toml").get("graphics", {})
-    if not isinstance(graphics, dict):
-        raise SetupError(f"{workspace / 'workspace.toml'}: graphics is a table: [graphics], then enabled = true or false")
-    enabled = graphics.get("enabled")
-    if enabled is None:
-        enabled = (workspace / "lib" / "renderer").is_dir()
-    if not isinstance(enabled, bool):
-        raise SetupError(f"{workspace / 'workspace.toml'}: graphics.enabled is true or false, not {enabled!r}")
-    return {"graphics.enabled": enabled}
-
-
-def parse_setting(text: str) -> Tuple[str, Any]:
-    key, eq, value = (part.strip() for part in text.partition("="))
-    if key not in SETTINGS:
-        raise SetupError(f"no setting {key!r}; there is: {', '.join(SETTINGS)}")
-    if not eq or value not in ("true", "false"):
-        raise SetupError(f"{key} is true or false: {key}=true")
-    return key, value == "true"
-
-
-def write_settings(workspace: Path, settings: Dict[str, Any]) -> None:
     manifest = workspace / "workspace.toml"
-    _atomic_write_text(manifest, edited_toml(manifest, settings))
+    data, out = _load_file(manifest), {}
+    for key, (default, _) in SETTINGS.items():
+        table, name = key.split(".")
+        if not isinstance(data.get(table, {}), dict):
+            raise SetupError(f"{manifest}: {table} is a table: [{table}], then {name} = ...")
+        try:
+            out[key] = _checked(key, data.get(table, {}).get(name, default))
+        except SetupError as exc:
+            raise SetupError(f"{manifest}: {exc}") from None
+        if key == "graphics.enabled" and name not in data.get(table, {}):
+            out[key] = (workspace / "lib" / "renderer").is_dir()
+    return out
+
+
+def user_file(key: str, text: str) -> str:
+    """The full path of a file or folder the user names, or "" for none."""
+    if not text.strip():
+        return ""
+    path = Path(text.strip()).expanduser().resolve()
+    inside = path / "D3DMetal.framework"     # the folder that holds it, as Apple's disk image shows it
+    return str(inside if key == "files.apple_toolkit" and inside.is_dir() else path)
+
+
+def parse_settings(texts: Sequence[str]) -> Dict[str, Any]:
+    """The settings of KEY=VALUE arguments. A route for Direct3D also turns on what it needs, unless that is given too."""
+    out: Dict[str, Any] = {}
+    for text in texts:
+        key, eq, value = (part.strip() for part in text.partition("="))
+        if key not in SETTINGS:
+            raise SetupError(f"no setting {key!r}; there is: {', '.join(SETTINGS)}")
+        default = SETTINGS[key][0]
+        if not eq:
+            raise SetupError(f"give {key} a value: {key}=VALUE")
+        if isinstance(default, bool):
+            out[key] = _checked(key, {"true": True, "false": False}.get(value))
+        elif isinstance(default, list):
+            out[key] = _checked(key, [v for v in re.split(r"[\s,\[\]\"']+", value) if v])
+        else:
+            out[key] = user_file(key, value) if key.startswith("files.") else value
+    if out.get("graphics.windows"):
+        out = {"graphics.enabled": True, "windows.enabled": True, **out}
+    return out
+
+
+def write_settings(workspace: Path, settings: Dict[str, Any]) -> Dict[str, Any]:
+    """Save these, and return those that changed. The file gets no line for a setting that was never given; an empty text takes its line out."""
+    manifest = workspace / "workspace.toml"
+    before, data = read_settings(workspace), _load_file(manifest)
+    given = lambda key: key.split(".")[1] in data.get(key.split(".")[0], {})
+    lines = {k: None if v == "" else v for k, v in settings.items() if given(k) or v != SETTINGS[k][0] or v != before[k]}
+    _atomic_write_text(manifest, edited_toml(manifest, lines))
+    return {k: v for k, v in settings.items() if v != before[k]}
+
+
+def direct3d_routes(settings: Dict[str, Any]) -> List[str]:
+    """The routes the settings ask for: none without 3D or without Windows."""
+    return settings["graphics.windows"] if settings["graphics.enabled"] and settings["windows.enabled"] else []
 
 
 def _manifest_with(workspace: Path, *, profile: str, commit: str) -> str:
@@ -546,11 +644,21 @@ def _codesign_natemu(repo: Path, binary: Path) -> None:
     _run(["codesign", "--force", "--sign", "-", "--entitlements", str(entitlements), str(binary)])
 
 
-def check(repo: Path, workspace: Optional[Path], *, graphics: Optional[bool] = None, tests: bool = False) -> check_setup.CheckResult:
-    """What this Mac has and lacks for the workspace's settings, or for `graphics` instead of its setting."""
-    if graphics is None:
-        graphics = bool(workspace) and read_settings(workspace)["graphics.enabled"]
-    res = check_setup.check_all(tests, graphics=graphics, container=_builds_linux_here(repo))
+def check_windows(repo: Path, workspace: Optional[Path], settings: Dict[str, Any]) -> List[check_setup.CheckItem]:
+    """What these settings need for Windows guests."""
+    if not settings["windows.enabled"]:
+        return []
+    packages = _load_file(repo / "tools" / "windows-driver" / "pins.toml").get("packages", {})
+    copy = workspace / "lib" / PARTS["d3dmetal"].path / "D3DMetal.framework" if workspace else None
+    return check_setup.check_windows(settings, packages, direct3d_routes(settings), copy if copy and copy.is_dir() else None, check_setup.macos_version())
+
+
+def check(repo: Path, workspace: Optional[Path], settings: Optional[Dict[str, Any]] = None, *, tests: bool = False) -> check_setup.CheckResult:
+    """What this Mac has and lacks for the workspace's settings, with those of `settings` instead of its own."""
+    wanted = read_settings(workspace) if workspace else {key: default for key, (default, _) in SETTINGS.items()}
+    wanted.update(settings or {})
+    res = check_setup.check_all(tests, graphics=wanted["graphics.enabled"], container=_builds_linux_here(repo))
+    res.items += check_windows(repo, workspace, wanted)
     firmware = check_setup.CheckItem("UEFI firmware", True, "not found; only VMs that start through UEFI need it, such as one installed from an ISO",
                                      group="vms", hint="brew install qemu", warn=True)
     try:
@@ -575,14 +683,18 @@ def _builds_linux_here(repo: Path) -> bool:
 
 
 def build(repo: Path, workspace: Path, *, debug: bool = False, is_workspace: bool = True, source_note: str = "",
-          first_vm: Optional[str] = None) -> Optional[str]:
+          first_vm: Optional[str] = None, ask: Callable[[str], Optional[bool]] = lambda question: None) -> Optional[str]:
     """Check, then build natemu and what the workspace's settings ask for. Returns why a chosen part is not there, None when all is; without
     natemu itself it raises. `is_workspace`: False for a build into the checkout, which has no settings and gets natemu alone.
-    `first_vm`: init's answer; the build then starts with a summary."""
+    `first_vm`: init's answer; the build then starts with a summary. `ask`: whether to go on at one's own risk; None when nobody can answer."""
     if is_workspace:
         _manifest_with(workspace, profile="", commit="")     # a file it cannot change stops it now, not after the build
     chk = check(repo, workspace if is_workspace else None)
-    if chk.missing("build", "graphics"):
+    version = next((i.confirm for i in chk.items if i.confirm), None)
+    if version and ask(f"{check_setup.toolkit_warning(version)} Proceed at your own risk?"):
+        write_settings(workspace, {"graphics.unsupported_toolkit": version})
+        chk = check(repo, workspace)
+    if chk.missing(*(g for g in check_setup.GROUPS if g not in ("guided", "vms", "tests"))):
         print("\n".join(chk.lines()))
     if not chk.build_ok():
         raise SetupError("Something natemu needs is missing (marked ✗ above). Install it, then run this again:\n"
@@ -590,16 +702,34 @@ def build(repo: Path, workspace: Path, *, debug: bool = False, is_workspace: boo
     if first_vm is not None:
         print("\n".join(summary(workspace, chk, first_vm)))
     build_and_install(repo, workspace, debug=debug, update_manifest=is_workspace, source_note=source_note)
-    return build_graphics(repo, workspace, chk) if is_workspace and read_settings(workspace)["graphics.enabled"] else None
+    return build_parts(repo, workspace, chk) if is_workspace else None
+
+
+def chosen_parts(settings: Dict[str, Any]) -> List[str]:
+    """The names in PARTS of what the settings ask for, in the order they are built."""
+    routes = direct3d_routes(settings)
+    wanted = {*routes, *(["renderer"] if settings["graphics.enabled"] else []), *(["driver"] if routes else [])}
+    return [name for name in PARTS if name in wanted]
+
+
+def _missing_for(chk: check_setup.CheckResult, name: str) -> List[check_setup.CheckItem]:
+    """What the part needs and this Mac lacks. Python 3.11 is listed once, under 3D graphics, and every part needs it."""
+    return [i for i in chk.missing() if i.group in PARTS[name].groups or i.label.startswith("python3")]
 
 
 def summary(workspace: Path, chk: check_setup.CheckResult, first_vm: str) -> List[str]:
     """What init does once its questions are answered."""
-    graphics = "no"
-    if read_settings(workspace)["graphics.enabled"]:
-        missing = ", ".join(i.label for i in chk.missing("graphics"))
-        graphics = f"yes, but its part is not built for now; missing: {missing}" if missing else "yes, built after natemu unless it is up to date"
-    return ["", "What happens now:", f"  Workspace: {workspace}", "  natemu: is built", f"  3D graphics: {graphics}", f"  First VM: {first_vm}", ""]
+    settings = read_settings(workspace)
+    chosen = chosen_parts(settings)
+    lines = ["", "What happens now:", f"  Workspace: {workspace}", "  natemu: is built"]
+    for name in ["renderer", *(n for n in chosen if n != "renderer")]:
+        missing = ", ".join(i.label for i in _missing_for(chk, name))
+        lines.append(f"  {PARTS[name].title}: " + ("no" if name not in chosen else f"yes, but not built for now; missing: {missing}" if missing
+                                                 else "yes, built after natemu unless it is up to date"))
+    if settings["windows.enabled"]:
+        missing = ", ".join(i.label for i in chk.missing("windows"))
+        lines.append("  Windows guests: yes" + (f", but without a network for now; missing: {missing}" if missing else ""))
+    return [*lines, f"  First VM: {first_vm}", ""]
 
 
 def build_and_install(
@@ -670,79 +800,159 @@ def build_and_install(
 
     print(f"Ready: {bin_dir / 'natemu'} (runtime + fexc in {lib_dir})")
 
+
 def _renderer_kind() -> str:
     """With KosmicKrisp and MoltenVK's release from macOS 26 on; before it with MoltenVK alone, which needs no Linux container."""
     return "renderer" if int(check_setup.macos_version().split(".")[0]) >= 26 else "renderer-moltenvk"
 
 
-def _framework(repo: Path, what: str) -> Optional[str]:
-    """RENDERER's answer; None when it failed, with the reason on standard error."""
-    r = subprocess.run([str(repo / "tools" / "natemu-test"), "--python", "-c", RENDERER, what, _renderer_kind()],
+def _framework(repo: Path, *args: str) -> Optional[str]:
+    """FRAMEWORK's answer; None when it failed, with the reason on standard error."""
+    r = subprocess.run([str(repo / "tools" / "natemu-test"), "--python", "-c", FRAMEWORK, *args],
                        cwd=str(repo), stdout=subprocess.PIPE, text=True)
     return r.stdout.splitlines()[-1] if r.returncode == 0 else None
+
+
+def _toolkit(workspace: Path) -> Path:
+    """The user's copy of Apple's framework, or the workspace's when that is gone, such as a disk image that is no longer open."""
+    given = read_settings(workspace)["files.apple_toolkit"]
+    copy = workspace / "lib" / PARTS["d3dmetal"].path / "D3DMetal.framework"
+    return Path(given) if given and Path(given).exists() or not copy.is_dir() else copy
+
+
+def _part_key(repo: Path, workspace: Path, name: str) -> Optional[str]:
+    """What the part would be made from now, as the test framework sums it up."""
+    kind = _renderer_kind() if name == "renderer" else name
+    return _framework(repo, "key", kind, *([str(_toolkit(workspace))] if name == "d3dmetal" else []))
 
 
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else ""
 
 
-def renderer_is_current(repo: Path, workspace: Path) -> bool:
-    """Whether the workspace's 3D renderer is whole and made from what a build would use now. Its `fingerprint` has the framework's key of what
-    it was made from, then each file's hash and name."""
-    folder = workspace / "lib" / "renderer"
-    if not (folder / "fingerprint").is_file():
+def _fingerprint(path: Path) -> Path:
+    """Where a part, a folder or one file, has its key, then each file's hash and name."""
+    return path / "fingerprint" if path.is_dir() else path.with_name(path.name + ".fingerprint")
+
+
+def _write_fingerprint(path: Path, key: str) -> None:
+    files = sorted(p for p in path.rglob("*") if p.is_file() and p != _fingerprint(path)) if path.is_dir() else [path]
+    base = path if path.is_dir() else path.parent
+    lines = [key, *(f"{_sha256(p)} {p.relative_to(base).as_posix()}" for p in files)]
+    _atomic_write_text(_fingerprint(path), "\n".join(lines) + "\n")
+
+
+def part_is_current(repo: Path, workspace: Path, name: str) -> bool:
+    """Whether the workspace's part is whole and made from what a build would use now."""
+    path = workspace / "lib" / PARTS[name].path
+    fingerprint = _fingerprint(path)
+    if not fingerprint.is_file():
         return False
     try:
-        key, *files = (folder / "fingerprint").read_text(encoding="utf-8").splitlines()
-        whole = all(_sha256(folder / name) == sha for sha, name in (f.split(" ", 1) for f in files))
+        key, *files = fingerprint.read_text(encoding="utf-8").splitlines()
+        whole = all(_sha256(fingerprint.parent / name) == sha for sha, name in (f.split(" ", 1) for f in files))
     except ValueError:     # the fingerprint itself is damaged
         return False
-    return whole and _framework(repo, "key") == key
+    now = (whole and _part_key(repo, workspace, name) or "").split()
+    return len(now) == len(key.split()) and all(new == old or new.endswith("=-") for new, old in zip(now, key.split()))     # "=-": a tool taken away since
 
 
-def build_graphics(repo: Path, workspace: Path, chk: check_setup.CheckResult) -> Optional[str]:
-    """Build the 3D renderer unless it is current. Returns why it was not built; the old one then stays."""
-    missing = chk.missing("graphics")
-    if not any(i.label.startswith("python3") for i in missing) and renderer_is_current(repo, workspace):
-        print("3D graphics: up to date")
+def build_parts(repo: Path, workspace: Path, chk: check_setup.CheckResult) -> Optional[str]:
+    """Build each chosen part that is not current. Returns which were not built and why; the old ones then stay."""
+    problems: List[str] = []
+    for name in chosen_parts(read_settings(workspace)):
+        part, missing = PARTS[name], _missing_for(chk, name)
+        path = workspace / "lib" / part.path
+        if not any(i.label.startswith("python3") for i in missing) and part_is_current(repo, workspace, name):
+            print(f"{part.title}: up to date")
+            continue
+        try:
+            if missing:
+                raise SetupError("something it needs is missing")
+            if name in ROUTES and not (workspace / "lib" / PARTS["renderer"].path).is_dir():
+                raise SetupError("the 3D graphics it belongs to are not built")
+            {"renderer": build_renderer, "driver": build_driver_disc}.get(name, build_direct3d)(repo, workspace, *([name] if name in ROUTES else []))
+        except SetupError as exc:
+            problems.append(f"{part.title}: not built: {exc}." + (" The one from before stays, but natemu may refuse it." if path.exists() else ""))
+            problems += [line for i in missing for line in i.lines()]
+    if not problems:
         return None
-    try:
-        if missing:
-            raise SetupError("something it needs is missing")
-        build_renderer(repo, workspace)
-        return None
-    except SetupError as exc:
-        old = " The one from before stays, but natemu may refuse it." if (workspace / "lib" / "renderer").is_dir() else ""
-        fixes = "".join(f"\n{line}" for line in chk.lines("graphics", found=False)[1:])
-        return f"natemu is ready, but its 3D part was not built: {exc}.{old}{fixes}\nThen run: {command(repo, workspace, 'build')}"
+    return "natemu is ready, but not everything the settings ask for:\n" + "\n".join(problems) + f"\nThen run: {command(repo, workspace, 'build')}"
 
 
 def build_renderer(repo: Path, workspace: Path) -> None:
     """The 3D renderer (`display.acceleration`), built by the test framework's recipe and copied to lib/renderer, which natemu-run passes on."""
     driver = "KosmicKrisp" if _renderer_kind() == "renderer" else "MoltenVK"
     print(f"==> Building the 3D part with {driver} for macOS {check_setup.macos_version()} (several minutes, nearly silent)", flush=True)
-    made = _framework(repo, "build")
+    made = _framework(repo, "build", _renderer_kind())
     if made is None:
         raise SetupError("the reason is above")
     lib_dir = workspace / "lib"
     lib_dir.mkdir(parents=True, exist_ok=True)
-    staged, old = lib_dir / f".renderer.{os.getpid()}", lib_dir / f".renderer-old.{os.getpid()}"
+    renderer, staged, old = lib_dir / "renderer", lib_dir / f".renderer.{os.getpid()}", lib_dir / f".renderer-old.{os.getpid()}"
     try:
         shutil.copytree(made, staged)
         for p in (staged, *staged.rglob("*")):
             p.chmod(p.stat().st_mode | 0o200)     # the framework's cache is read-only
-        files = sorted(p for p in staged.rglob("*") if p.is_file())
-        lines = [Path(made).name, *(f"{_sha256(p)} {p.relative_to(staged).as_posix()}" for p in files)]     # the cache names an entry by its key
-        (staged / "fingerprint").write_text("\n".join(lines) + "\n", encoding="utf-8")
-        if (lib_dir / "renderer").exists():
-            (lib_dir / "renderer").rename(old)
-        staged.rename(lib_dir / "renderer")
+        _write_fingerprint(staged, Path(made).name)     # the cache names an entry by its key
+        if renderer.exists():
+            renderer.rename(old)
+        staged.rename(renderer)
     finally:
-        if old.exists() and not (lib_dir / "renderer").exists():
-            old.rename(lib_dir / "renderer")     # stopped between the two renames
+        if old.exists() and not renderer.exists():
+            old.rename(renderer)     # stopped between the two renames
+        elif (old / "neptune").exists():
+            (old / "neptune").rename(renderer / "neptune")     # the Direct3D parts, which are built on their own
         shutil.rmtree(staged, ignore_errors=True)
         shutil.rmtree(old, ignore_errors=True)
-    print(f"Ready: {lib_dir / 'renderer'}. Turn 3D on in a VM: docs/guide/graphics.md")
+    print(f"Ready: {renderer}. Turn 3D on in a VM: docs/guide/graphics.md")
+
+
+def _run_script(repo: Path, name: str, cmd: Sequence[str]) -> None:
+    """A part's own script, which puts the finished part in place at its very end. What it prints goes to a log."""
+    log = repo / "build" / f"{name}.log"
+    log.parent.mkdir(exist_ok=True)
+    print(f"==> Building {PARTS[name].title} (minutes; the log is {log})", flush=True)
+    with open(log, "wb") as f:
+        r = subprocess.run([str(c) for c in cmd], cwd=repo, stdout=f, stderr=subprocess.STDOUT)
+    if r.returncode != 0:
+        print("\n".join(log.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]))
+        raise SetupError(f"the reason is above, and all of it in {log}")
+
+
+def build_direct3d(repo: Path, workspace: Path, route: str) -> None:
+    """What Neptune draws with, `dxmt` or `d3dmetal`, in the renderer's folder."""
+    out, key = workspace / "lib" / PARTS[route].path, _part_key(repo, workspace, route)     # the key first: a change during the build counts
+    if key is None:
+        raise SetupError("the reason is above")
+    source = check_setup.homebrew("llvm@15") if route == "dxmt" else _toolkit(workspace)
+    with tempfile.TemporaryDirectory(prefix=f"natemu-{route}-") as work:
+        _run_script(repo, route, ["sh", repo / "tools" / "renderer" / f"{route}.sh", work, out, source])
+    _write_fingerprint(out, key)
+    print(f"Ready: {out}")
+
+
+def build_driver_disc(repo: Path, workspace: Path) -> None:
+    """The disc with the driver that Windows needs, at a fixed path, so that the VMs that have it see a new one at their next start."""
+    disc, key, settings = workspace / "lib" / PARTS["driver"].path, _part_key(repo, workspace, "driver"), read_settings(workspace)
+    if key is None:
+        raise SetupError("the reason is above")
+    before = _sha256(disc)
+    _run_script(repo, "driver", ["python3", repo / "tools" / "windows-driver" / "build.py",
+                                 settings["files.microsoft_wdk"], settings["files.microsoft_sdk"], disc])
+    _write_fingerprint(disc, key)
+    print(f"Ready: {disc}")
+    vms = windows_3d_vms(workspace)
+    if vms and _sha256(disc) != before:
+        what, again = ("has changed", " again") if before else ("is ready", "")
+        print(f"The 3D driver for Windows {what}, and these VMs use it: {', '.join(vms)}\n"
+              f"Start each of them and run install.cmd on the disc NATEMU3D in Windows{again}. A VM that runs now sees the new disc at its next start.")
+
+
+def windows_3d_vms(workspace: Path) -> List[str]:
+    """The VMs that have the driver's disc or draw Direct3D through natemu."""
+    uses = re.compile(r"^[^#\n]*(natemu-neptune\.iso|acceleration\.neptune)", re.M)
+    return sorted(f.parent.name for f in (workspace / "vms").glob("*/vm.toml") if uses.search(f.read_text(encoding="utf-8", errors="replace")))
 
 
 def update_and_reexec(
@@ -975,13 +1185,61 @@ def check_three_d(three_d: bool, display_dev: str) -> None:
         raise SetupError("3D graphics needs the virtio-gpu display")
 
 
+VENUS = ["", "[display.acceleration.venus]     # Vulkan, and OpenGL on top of it, for Linux guests", "enabled = true"]
+
+
+class WindowsParts(NamedTuple):
+    """What a Windows VM gets beyond a Linux one; a Linux VM has the empty one."""
+    acceleration: List[str] = []     # lines of vm.toml
+    discs: List[str] = []            # lines of vm.toml
+    next_steps: List[str] = []       # what to tell the user
+
+
+def windows_parts(workspace: Path, *, route: Optional[str], display_dev: str, driver_disc: bool, virtio_iso: bool) -> WindowsParts:
+    """`route`: a Direct3D route, "none", or None for the first one the settings have. A part that is not built yet is written so that the
+    VM starts without it, with what to change later."""
+    routes = direct3d_routes(read_settings(workspace))
+    if route not in (None, NO_ROUTE):
+        check_three_d(True, display_dev)
+        if route not in routes:
+            raise SetupError(f"this workspace has no Direct3D with {route}. Add it with: "
+                             + command(REPO, workspace, f"config graphics.windows={','.join([*routes, route])}"))
+    elif route is None:
+        route = routes[0] if routes and display_dev == "virtio-gpu" else NO_ROUTE
+    acceleration, discs = [], []
+    steps = ["In Windows, once it is installed:"]
+    if virtio_iso:
+        steps.append("  Run virtio-win-guest-tools.exe on the virtio-win disc. It brings the drivers for the network and the pointer.")
+    if route != NO_ROUTE:
+        built = (workspace / "lib" / PARTS[route].path).is_dir()
+        acceleration = ["", "[display.acceleration.neptune]     # Direct3D for Windows, with the driver on the disc natemu-neptune.iso",
+                        "enabled = true" if built else "enabled = false     # not built yet: true once tools/workspace build has made it",
+                        f'backend = "{route}"' + (f"     # or: {', '.join(r for r in routes if r != route)}" if len(routes) > 1 else "")]
+        if not built:
+            steps.insert(0, f"{PARTS[route].title} is not built yet, so this VM starts without 3D. After tools/workspace build, set enabled = true in its vm.toml.")
+        if route == "dxmt":
+            steps.append("  With DXMT, Direct3D 9 programs do not work in this Windows once the 3D driver is installed.")
+    if driver_disc and routes:
+        there = (workspace / "lib" / PARTS["driver"].path).is_file()
+        block = ["[[disk]]", 'id = "natemu3d"', f'path = "../../lib/{PARTS["driver"].path}"', 'media = "cdrom"', "readonly = true"]
+        discs = ["", "# The 3D driver for Windows. Leave it here: tools/workspace build puts new versions on it."]
+        if there:
+            discs += block
+            steps.append("  For 3D, copy the VM's disk first, then run install.cmd on the disc NATEMU3D. It asks, turns on test-signing mode, which lowers the security of this\n"
+                         "  Windows, and restarts Windows twice.")
+        else:
+            discs += ["# It is not built yet. Once it is, take the # off these lines:", *(f"# {line}" for line in block)]
+            steps.append("  For 3D, Windows needs natemu's driver, whose disc is not built yet. Run tools/workspace build, then see vm.toml.")
+    return WindowsParts(acceleration, discs, steps if len(steps) > 1 else [])
+
+
 def _append_common_sections(
     lines: List[str],
     *,
     net: bool,
     forwards: List[str],
     display_dev: str,
-    three_d: bool,
+    acceleration: Sequence[str],
     audio_dev: str,
     control_socket: bool,
 ) -> None:
@@ -991,9 +1249,7 @@ def _append_common_sections(
             lines.append(f"forward = {format_toml_value(forwards)}")
     lines.extend(["", "[[rng]]", 'id = "rng0"'])
     if display_dev == "virtio-gpu":
-        lines.extend(["", "[display]", 'device = "virtio-gpu"'])
-        if three_d:
-            lines.extend(["", "[display.acceleration]", "enabled = true"])
+        lines.extend(["", "[display]", 'device = "virtio-gpu"', *acceleration])
     elif display_dev == "bochs":
         lines.extend(["", "[display]", 'device = "bochs"', "width = 1024", "height = 768"])
     if audio_dev == "hda":
@@ -1123,7 +1379,7 @@ def create_debian_vm(
         net=net,
         forwards=fwd_list,
         display_dev=display_dev,
-        three_d=three_d,
+        acceleration=VENUS if three_d else [],
         audio_dev=audio_dev,
         control_socket=use_control,
     )
@@ -1161,10 +1417,11 @@ def _write_uefi_vm(
     iso: Optional[Path],
     iso_media: str,
     driver_iso: Optional[Path],
+    discs: Sequence[str],
     net: bool,
     forwards: List[str],
     display_dev: str,
-    three_d: bool,
+    acceleration: Sequence[str],
     use_tablet: bool,
     audio_dev: str,
     use_control: bool,
@@ -1222,7 +1479,7 @@ def _write_uefi_vm(
             "readonly = true",
         ])
 
-    lines.extend(["", "[[disk]]", 'id = "root"'])
+    lines.extend([*discs, "", "[[disk]]", 'id = "root"'])
     if root_bus == "sata":
         lines.append('bus = "sata"')
     lines.append(f"path = {json.dumps(root_path)}")
@@ -1236,7 +1493,7 @@ def _write_uefi_vm(
         net=net,
         forwards=forwards,
         display_dev=display_dev,
-        three_d=three_d,
+        acceleration=acceleration,
         audio_dev=audio_dev,
         control_socket=use_control,
     )
@@ -1246,6 +1503,29 @@ def _write_uefi_vm(
     return vm_toml
 
 
+def _is_windows(system: str, three_d: bool, direct3d: Optional[str]) -> bool:
+    if system not in SYSTEMS:
+        raise SetupError(f"invalid system {system!r}; expected one of: {', '.join(SYSTEMS)}")
+    if three_d and system == "windows":
+        raise SetupError("--3d is for Linux guests; for Windows: --direct3d " + "|".join(name for name, r in ROUTES.items() if r.offered))
+    if direct3d not in (None, NO_ROUTE) and system != "windows":
+        raise SetupError("--direct3d is for Windows guests (--os windows); for Linux: --3d")
+    return system == "windows"
+
+
+def _driver_iso(workspace: Path, given: Optional[str], windows: bool) -> Optional[Path]:
+    """The second CD-ROM: the one given, none for "none"; for Windows without an answer virtio-win's from the settings, when it is there."""
+    if given == "none":
+        return None
+    if not given:
+        known = read_settings(workspace)["files.virtio_iso"] if windows else ""
+        return Path(known) if known and Path(known).is_file() else None
+    iso = Path(given).expanduser().resolve()
+    if not iso.is_file():
+        raise SetupError(f"Driver ISO file not found: {iso}")
+    return iso
+
+
 def create_iso_vm(
     workspace: Path,
     name: str,
@@ -1253,8 +1533,8 @@ def create_iso_vm(
     *,
     ram: str = "4G",
     vcpus: int = 4,
-    disk_size: str = "20G",
-    disk_bus: str = "virtio",
+    disk_size: Optional[str] = None,
+    disk_bus: Optional[str] = None,
     disk_format: Optional[str] = None,
     iso_media: str = "cdrom",
     driver_iso: Optional[str] = None,
@@ -1270,12 +1550,16 @@ def create_iso_vm(
     forwards: Optional[Sequence[str]] = None,
     fp: str = "fast",
     hyperv: bool = True,
+    system: str = "linux",
+    direct3d: Optional[str] = None,
+    driver_disc: bool = True,
 ) -> Path:
     parse_size(ram)
-    target_bytes = parse_size(disk_size)
+    windows = _is_windows(system, three_d, direct3d)
+    target_bytes = parse_size(disk_size or ("64G" if windows else "20G"))
     if vcpus <= 0:
         raise SetupError(f"vcpus must be positive: {vcpus}")
-    bus = normalize_disk_bus(disk_bus, uefi=True)
+    bus = normalize_disk_bus(disk_bus or ("sata" if windows else None), uefi=True)
     default_fmt = "qcow2" if find_qemu_img() else "raw"
     fmt = normalize_disk_format(disk_format, default=default_fmt)
     if fmt == "qcow2" and not find_qemu_img():
@@ -1284,6 +1568,8 @@ def create_iso_vm(
             "or choose raw disk format (--disk-format raw)."
         )
     media = normalize_iso_media(iso_media)
+    if windows and media != "cdrom":
+        raise SetupError("Windows starts its installer only from a CD-ROM (--iso-media cdrom)")
     display_dev = normalize_display(display, default="virtio-gpu")
     check_three_d(three_d, display_dev)
     use_tablet = (display_dev != "none") if tablet is None else bool(tablet)
@@ -1295,11 +1581,8 @@ def create_iso_vm(
     iso = Path(iso_path).expanduser().resolve()
     if not iso.is_file():
         raise SetupError(f"ISO file not found: {iso}")
-    drv: Optional[Path] = None
-    if driver_iso:
-        drv = Path(driver_iso).expanduser().resolve()
-        if not drv.is_file():
-            raise SetupError(f"Driver ISO file not found: {drv}")
+    drv = _driver_iso(workspace, driver_iso, windows)
+    extra = windows_parts(workspace, route=direct3d, display_dev=display_dev, driver_disc=driver_disc, virtio_iso=bool(drv)) if windows else WindowsParts()
 
     clean, vm_dir = _prepare_vm_dir(workspace, name)
     if use_control:
@@ -1329,10 +1612,11 @@ def create_iso_vm(
         iso=iso,
         iso_media=media,
         driver_iso=drv,
+        discs=extra.discs,
         net=net,
         forwards=fwd_list,
         display_dev=display_dev,
-        three_d=three_d,
+        acceleration=VENUS if three_d else extra.acceleration,
         use_tablet=use_tablet,
         audio_dev=audio_dev,
         use_control=use_control,
@@ -1351,6 +1635,8 @@ def create_iso_vm(
         "During installation: install the bootloader onto the target disk (not the read-only ISO),\n"
         f'then remove the [[disk]] id = "iso"{extra_hint} block from vm.toml when finished.'
     )
+    if extra.next_steps:
+        print("\n".join(extra.next_steps))
     return vm_toml
 
 
@@ -1361,7 +1647,7 @@ def create_disk_vm(
     *,
     ram: str = "4G",
     vcpus: int = 4,
-    disk_bus: str = "virtio",
+    disk_bus: Optional[str] = None,
     disk_mode: str = "use",
     driver_iso: Optional[str] = None,
     snapshot: bool = False,
@@ -1376,11 +1662,15 @@ def create_disk_vm(
     forwards: Optional[Sequence[str]] = None,
     fp: str = "fast",
     hyperv: bool = True,
+    system: str = "linux",
+    direct3d: Optional[str] = None,
+    driver_disc: bool = True,
 ) -> Path:
     parse_size(ram)
     if vcpus <= 0:
         raise SetupError(f"vcpus must be positive: {vcpus}")
-    bus = normalize_disk_bus(disk_bus, uefi=True)
+    windows = _is_windows(system, three_d, direct3d)
+    bus = normalize_disk_bus(disk_bus or ("sata" if windows else None), uefi=True)
     mode = normalize_disk_import_mode(disk_mode)
     display_dev = normalize_display(display, default="virtio-gpu")
     check_three_d(three_d, display_dev)
@@ -1393,11 +1683,8 @@ def create_disk_vm(
     src_disk = Path(disk_path).expanduser().resolve()
     if not src_disk.is_file():
         raise SetupError(f"Disk image not found: {src_disk}")
-    drv: Optional[Path] = None
-    if driver_iso:
-        drv = Path(driver_iso).expanduser().resolve()
-        if not drv.is_file():
-            raise SetupError(f"Driver ISO file not found: {drv}")
+    drv = _driver_iso(workspace, driver_iso, windows)
+    extra = windows_parts(workspace, route=direct3d, display_dev=display_dev, driver_disc=driver_disc, virtio_iso=bool(drv)) if windows else WindowsParts()
 
     clean, vm_dir = _prepare_vm_dir(workspace, name)
     if use_control:
@@ -1432,10 +1719,11 @@ def create_disk_vm(
         iso=None,
         iso_media="cdrom",
         driver_iso=drv,
+        discs=extra.discs,
         net=net,
         forwards=fwd_list,
         display_dev=display_dev,
-        three_d=three_d,
+        acceleration=VENUS if three_d else extra.acceleration,
         use_tablet=use_tablet,
         audio_dev=audio_dev,
         use_control=use_control,
@@ -1449,6 +1737,8 @@ def create_disk_vm(
     print(f"Start it with:\n  {workspace / 'bin' / 'natemu-run'} {clean}")
     if display_dev != "none" and use_control:
         print("  (add --no-viewer to run without opening natemu-viewer)")
+    if extra.next_steps:
+        print("\n".join(extra.next_steps))
     return vm_toml
 
 
@@ -1512,7 +1802,7 @@ id = "rng0"
 # [display]
 # device = "virtio-gpu"      # resizable display, or "bochs" for fixed resolution
 #
-# [display.acceleration]     # 3D for Linux guests, with virtio-gpu; first: tools/workspace config graphics.enabled=true
+# [display.acceleration.venus]     # 3D for Linux guests, with virtio-gpu; first: tools/workspace config graphics.enabled=true
 # enabled = true
 #
 # [audio]

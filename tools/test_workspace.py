@@ -140,13 +140,13 @@ class SetupLibTests(unittest.TestCase):
             for argv in (["config", "--show"], ["path"], ["vm", "template"]):
                 self.assertEqual((run(*argv)[0], "tools/workspace init" in run(*argv)[2]), (1, True), argv)
             setup_lib.init_workspace(repo, ws)
-            self.assertIn("graphics.enabled = false\n", run("config", "--show")[1])
+            self.assertIn("graphics.enabled = false     # 3D", run("config", "--show")[1])
             (ws / "lib/renderer").mkdir()
-            self.assertIn("graphics.enabled = true\n", run("config", "--show")[1])
+            self.assertIn("graphics.enabled = true     # 3D", run("config", "--show")[1])
             rc, out, _ = run("config", "graphics.enabled=false")
             self.assertEqual((rc, "tools/workspace build\n" in out), (0, True), out)
             setup_lib.write_workspace_manifest(ws, profile="release", commit="c")
-            self.assertEqual(setup_lib.read_settings(ws), {"graphics.enabled": False})
+            self.assertEqual(setup_lib.read_settings(ws), {**{k: v for k, (v, _) in setup_lib.SETTINGS.items()}, "graphics.enabled": False})
             for bad in ("graphics.enabled", "graphics.enabled=yes", "graphics.x=true"):
                 self.assertEqual(run("config", bad)[0], 1, bad)
             self.assertEqual(run("config")[0], 1, "the questions need a terminal")
@@ -517,7 +517,8 @@ class SetupLibTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo, ws = Path(tmp) / "repo", Path(tmp) / "ws"
             (ws / "lib").mkdir(parents=True)
-            container = lambda graphics, **kw: [i.group for i in setup_lib.check(repo, ws, graphics=graphics, **kw).items if "container" in i.label]
+            container = lambda graphics, **kw: [i.group for i in setup_lib.check(repo, ws, {} if graphics is None else {"graphics.enabled": graphics}, **kw).items
+                                                if "container" in i.label]
             pair = {"kind": "pair", "code": Path("c"), "vars": Path("v"), "note": "slow"}
             with patch.dict(os.environ, {"NATEMU_TEST_CACHE": tmp}), patch.object(check_setup, "macos_version", return_value="26.1"), \
                  patch.object(setup_lib, "find_ovmf", return_value=pair), patch.object(check_setup, "query", return_value=("", None)):
@@ -703,9 +704,9 @@ class SetupLibTests(unittest.TestCase):
 
         self.assertFalse(d.three_d)
         self.assertTrue(p.parse_args(["vm", "disk", "imp", "--disk", "a", "--3d"]).three_d)
-        for three_d, device, want in ((True, "virtio-gpu", {"enabled": True}), (False, "virtio-gpu", None)):
+        for lines_3d, device, want in ((setup_lib.VENUS, "virtio-gpu", {"venus": {"enabled": True}}), ([], "virtio-gpu", None)):
             lines = []
-            setup_lib._append_common_sections(lines, net=False, forwards=[], display_dev=device, three_d=three_d, audio_dev="hda", control_socket=True)
+            setup_lib._append_common_sections(lines, net=False, forwards=[], display_dev=device, acceleration=lines_3d, audio_dev="hda", control_socket=True)
             made = setup_lib.load_toml("\n".join(lines))
             self.assertEqual((made["display"].get("acceleration"), made["audio"]["device"]), (want, "hda"))
         for device in ("bochs", "none"):
@@ -821,7 +822,7 @@ class SetupLibTests(unittest.TestCase):
                     self.assertFalse((ws / "lib/renderer/stale").exists())
                     (ws / "lib/renderer/stale").write_text("")
                     self.assertEqual(build(), (None, []), "nothing changed")
-                self.assertTrue(setup_lib.renderer_is_current(repo, ws))
+                self.assertTrue(setup_lib.part_is_current(repo, ws, "renderer"))
                 for name, spoil in (("pins", lambda f: f.write_text("damaged")), ("pins", Path.unlink),
                                     *(("fingerprint", lambda f, b=b: f.write_bytes(b)) for b in (b"", b"abc\nxyz\n", b"\xff\xfe"))):
                     spoil(ws / "lib/renderer" / name)
@@ -833,7 +834,7 @@ class SetupLibTests(unittest.TestCase):
                 key, status = "key2", 1
                 problem, tried = build()
                 self.assertEqual(tried, ["renderer"])
-                self.assertRegex(problem, "3D part was not built: the reason is above.*The one from before stays(.|\n)*tools/workspace build")
+                self.assertRegex(problem, "3D graphics: not built: the reason is above.*The one from before stays(.|\n)*tools/workspace build")
                 chk.items.append(check_setup.CheckItem("container (Apple)", False, "not found", "graphics", "container"))
                 problem, tried = build()
                 self.assertEqual(tried, [], "left out")
@@ -857,7 +858,7 @@ class SetupLibTests(unittest.TestCase):
                 with contextlib.redirect_stderr(io.StringIO()) as err, patch.object(setup_lib, "REPO", repo), \
                      contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(workspace.main(["build"]), 1, "a failed part ends the command with an error")
-                self.assertIn("3D part was not built", err.getvalue())
+                self.assertIn("3D graphics: not built", err.getvalue())
 
                 status, rename = 0, Path.rename
 
@@ -881,13 +882,13 @@ class SetupLibTests(unittest.TestCase):
             out = io.StringIO()
             with patch.object(setup_lib, "REPO", repo), patch.object(setup_lib, "check", return_value=chk), \
                  patch.object(setup_lib, "build_and_install", side_effect=lambda *a, **k: print("BUILD")), \
-                 patch.object(setup_lib, "build_graphics", return_value=None), patch.object(workspace, "_dispatch_vm"), \
+                 patch.object(setup_lib, "build_parts", return_value=None), patch.object(workspace, "_dispatch_vm"), \
                  patch.object(workspace, "_run_guided_ui", return_value=choice), contextlib.redirect_stdout(out), \
                  patch.object(workspace.sys, "stdin") as stdin, patch.object(out, "isatty", return_value=True, create=True):
                 stdin.isatty.return_value = True
                 self.assertEqual(workspace.main(["init"]), 0)
         before = out.getvalue().split("BUILD")[0]
-        for line in (f"Workspace: {ws}", "3D graphics: yes, but its part is not built for now; missing: container (Apple)", "First VM: w, installed from an ISO"):
+        for line in (f"Workspace: {ws}", "3D graphics: yes, but not built for now; missing: container (Apple)", "First VM: w, installed from an ISO"):
             self.assertIn(line, before)
 
     def test_init_page_takes_3d_from_the_typed_workspace_and_the_vm_follows(self):
@@ -912,7 +913,11 @@ class SetupLibTests(unittest.TestCase):
                     app = setup_ui.SetupApp("init", Path(tmp) / "new", Path(tmp) / "result")
                 app._syncing, boxes = False, {}
                 app.query_one = lambda name, *_: boxes.setdefault(name, MagicMock())
-                boxes["#set-3d"] = SimpleNamespace(id="set-3d", value=app.graphics)
+                boxes["#set-3d"] = SimpleNamespace(id="set-3d", value=app.settings["graphics.enabled"])
+                for name in ("#set-windows", "#route-dxmt", "#route-d3dmetal", "#set-risk"):
+                    boxes[name] = SimpleNamespace(id=name[1:], value=name == "#route-dxmt")
+                for key in setup_ui.FILES:
+                    boxes["#" + key.replace(".", "-")] = SimpleNamespace(value="")
                 boxes["#vm-display"] = SimpleNamespace(value="virtio-gpu")
 
                 def type_folder(text):
@@ -927,6 +932,28 @@ class SetupLibTests(unittest.TestCase):
             boxes["#set-3d"].value = False
             app.on_checkbox_changed(SimpleNamespace(checkbox=boxes["#set-3d"], value=False))
             self.assertEqual(type_folder(with_3d), (False, False), "the user's own answer stays")
+
+            app, boxes, _ = page()
+            iso = Path(tmp) / "virtio-win.iso"
+            iso.write_bytes(bytes(0x8001) + b"CD001" + bytes(34) + b"virtio-win-0.1" + bytes(40))
+            boxes["#files-virtio_iso"].value = str(iso)
+            boxes["#vm-system"], boxes["#vm-direct3d"] = SimpleNamespace(value="windows"), MagicMock()
+            app.selected_kind = "iso"
+
+            def tick(name, value=True):
+                boxes[name].value = value
+                app.on_checkbox_changed(SimpleNamespace(checkbox=boxes[name], value=value))
+                shown = [n for n in ("#group-windows", "#no-direct3d", "#group-direct3d", "#group-driver", "#group-d3dmetal", "#row-direct3d", "#vm-virtio", "#vm-3d-disc")
+                         if boxes[n].display is True]
+                return shown, app.answers["graphics.windows"], app.vm_routes
+
+            self.assertEqual(tick("#set-windows"), (["#group-windows", "#no-direct3d", "#vm-virtio"], ["dxmt"], []))
+            shown, _, routes = tick("#set-3d")
+            self.assertEqual((shown, routes), (["#group-windows", "#group-direct3d", "#group-driver", "#row-direct3d", "#vm-virtio", "#vm-3d-disc"], ["dxmt"]))
+            shown, _, routes = tick("#route-d3dmetal")
+            self.assertEqual(("#group-d3dmetal" in shown, routes), (True, ["dxmt", "d3dmetal"]))
+            self.assertFalse(boxes["#row-3d"].display, "that box is for Linux")
+            self.assertEqual(set(setup_ui.OFFERED), {"dxmt", "d3dmetal"}, "only what can be built")
 
 
 if __name__ == "__main__":

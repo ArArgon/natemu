@@ -4,13 +4,17 @@ Reads only: it installs, builds and starts nothing."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import functools
+import hashlib
 import os
 from pathlib import Path
 import platform
+import plistlib
+import re
 import shutil
 import subprocess
 import time
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 try:
     import boot_files
@@ -24,7 +28,10 @@ COMMAND_TIMEOUT = 3.0
 QUERY_BUDGET = 20.0
 NO_ANSWER = "could not check: no answer in time"
 MIN_MACOS = 15  # hv_gic_create, which natemu needs, arrived in macOS 15
-GROUPS = {"build": "natemu", "guided": "Guided setup pages", "vms": "Virtual machines", "graphics": "3D graphics", "tests": "Tests"}
+GROUPS = {"build": "natemu", "guided": "Guided setup pages", "vms": "Virtual machines", "graphics": "3D graphics", "windows": "Windows",
+          "driver": "3D driver for Windows", "dxmt": "Direct3D with DXMT", "d3dmetal": "Direct3D with D3DMetal", "tests": "Tests"}
+VIRTIO_WIN = "https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
+APPLE_TOOLKIT = "https://developer.apple.com/games/game-porting-toolkit/"
 
 
 @dataclass
@@ -36,6 +43,8 @@ class CheckItem:
     brew_pkg: Optional[str] = None
     hint: Optional[str] = None
     warn: bool = False        # with ok: works, or is needed only sometimes; the detail says what to know
+    setting: Optional[str] = None     # the setting that holds the file's path
+    confirm: Optional[str] = None     # a version of Apple's toolkit that waits for the user's yes
 
     def lines(self) -> List[str]:
         """The line of the list, with the way to fix it below when there is something to fix."""
@@ -277,3 +286,112 @@ def check_all(include_tests: bool = False, *, graphics: bool = False, container:
         program("iasl", "acpica", "tests")
         program("dtc", "dtc", "tests")
     return res
+
+
+# ---- Windows guests: the files the user supplies and the tools the parts are built with -----------
+
+def homebrew(formula: str) -> Optional[Path]:
+    """Where Homebrew has the formula, such as llvm@15."""
+    return next((p for p in (Path(prefix, "opt", formula) for prefix in ("/opt/homebrew", "/usr/local")) if p.is_dir()), None)
+
+
+@functools.lru_cache(maxsize=None)
+def _sha512(path: str, size: int, mtime_ns: int) -> str:
+    h = hashlib.sha512()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def toolkit_version(framework: Path) -> Optional[str]:
+    """The version of a D3DMetal.framework in words, "3.0" or "4.0 beta 4"; None when it is not one."""
+    try:
+        with open(framework / "Resources" / "Info.plist", "rb") as f:
+            text = str(plistlib.load(f)["CFBundleShortVersionString"])
+    except (OSError, KeyError, TypeError, ValueError, plistlib.InvalidFileException):
+        return None
+    if not (framework / "D3DMetal").is_file() or not re.match(r"\d+\.", text):
+        return None
+    return re.sub(r"b(\d+)$", r" beta \1", text)
+
+
+def toolkit_warning(version: str) -> str:
+    fails = "will" if version == "4.0 beta 4" else "may"     # the one that was tried
+    return f"natemu is tested with 3.0. {version} is not supported and {fails} have rendering issues and crashes."
+
+
+def check_windows(settings: Dict[str, Any], packages: Dict[str, Any], routes: Sequence[str], toolkit: Optional[Path], macos: str) -> List[CheckItem]:
+    """What Windows guests and these Direct3D routes need. `packages`: Microsoft's, from the driver's pins.toml; `toolkit`: the copy the
+    workspace has, for when the user's own is gone. A few file reads and one short command: the pages run it at every change."""
+    items: List[CheckItem] = []
+
+    def file(label: str, group: str, setting: str, why: str, link: str, problem) -> None:
+        """A file the user downloads. problem(path): what is wrong with it, or None."""
+        hint = f"Download {link}\n      then: tools/workspace config {setting}=PATH"
+        path = settings[setting]
+        wrong = why if not path else f"{path}: no such file" if not Path(path).is_file() else problem(Path(path))
+        items.append(CheckItem(label, not wrong, wrong or path, group, hint=hint, setting=setting))
+
+    def not_iso(path: Path) -> Optional[str]:
+        with open(path, "rb") as f:
+            f.seek(0x8000)
+            volume = f.read(72)
+        if volume[1:6] != b"CD001":
+            return f"{path}: not an ISO file, or not all of it"
+        return None if volume[40:].lower().startswith(b"virtio-win") else f"{path}: an ISO, but not virtio-win's"
+
+    file("virtio drivers (virtio-win.iso)", "windows", "files.virtio_iso",
+         "not chosen; without them Windows has no network, because natemu's only network card is a virtio one", VIRTIO_WIN, not_iso)
+    if not routes:
+        return items
+
+    def formula(name: str, group: str, why: str) -> None:
+        found = homebrew(name)
+        items.append(CheckItem(name, bool(found), str(found) if found else f"not found; {why}", group, name))
+
+    if int(macos.split(".")[0] or 0) < 26:
+        items += [CheckItem("macOS 26", False, f"this is macOS {macos}; Direct3D for Windows guests needs 26 or later", r) for r in ("driver", *routes)]
+    for name in ("llvm@22", "lld@22"):
+        formula(name, "driver", "it compiles the driver")
+    for key, package in packages.items():
+        def other(path: Path, package=package) -> Optional[str]:
+            st = path.stat()
+            same = _sha512(str(path), st.st_size, st.st_mtime_ns) == package["sha512"]
+            return None if same else f"{path}: not version {package['version']} of {package['name']}, or damaged"
+        file(f"Microsoft's {key.upper()} package", "driver", f"files.microsoft_{key}", f"not chosen; {package['name']} {package['version']}",
+             f"https://www.nuget.org/packages/{package['name']}/{package['version']} (\"Download package\"; Microsoft's licence applies)", other)
+    if "dxmt" in routes:
+        formula("llvm@15", "dxmt", "DXMT is built with it")
+    if "d3dmetal" in routes:
+        items.append(_toolkit(settings, toolkit))
+        rosetta = query(["arch", "-x86_64", "/usr/bin/true"], time.monotonic() + COMMAND_TIMEOUT)[1]
+        items.append(CheckItem("Rosetta", rosetta in (None, NO_ANSWER), rosetta if rosetta == NO_ANSWER else "not found; D3DMetal 3.0 is Intel code" if rosetta else "installed",
+                               "d3dmetal", hint="softwareupdate --install-rosetta", warn=rosetta == NO_ANSWER))
+    return items
+
+
+def _toolkit(settings: Dict[str, Any], copy: Optional[Path]) -> CheckItem:
+    chosen = settings["files.apple_toolkit"]
+    path = Path(chosen) if chosen and (Path(chosen).exists() or not copy) else copy
+    item = CheckItem("Apple's D3DMetal.framework", False, "not chosen; it is in Apple's Game Porting Toolkit, version 3.0", "d3dmetal", setting="files.apple_toolkit",
+                     hint=f"Download the toolkit from {APPLE_TOOLKIT}, open it and agree to Apple's licence\n"
+                          "      then: tools/workspace config files.apple_toolkit=PATH/D3DMetal.framework")
+    if not path:
+        return item
+    version = toolkit_version(path)
+    signed = version and query(["codesign", "--verify", "--strict", "-R=anchor apple", str(path)], time.monotonic() + QUERY_BUDGET)[1]
+    if not version:
+        item.detail = f"{path}: " + ("not Apple's D3DMetal.framework" if path.exists() else "no such folder")
+    elif int(version.split(".")[0]) < 3:
+        item.detail = f"{path}: version {version} is too old; natemu needs 3.0 or later"
+    elif signed and signed != NO_ANSWER:
+        item.detail = f"{path}: not as Apple signed it; copy it again from Apple's disk image"
+    elif int(version.split(".")[0]) == 3:
+        item.ok, item.detail = True, f"{version}, {path}"
+    elif settings["graphics.unsupported_toolkit"] == version:
+        item.ok, item.warn, item.hint, item.detail = True, True, None, f"{toolkit_warning(version)} You chose to go on."
+    else:
+        item.confirm, item.detail = version, toolkit_warning(version)
+        item.hint = f"Use 3.0, or at your own risk: tools/workspace config graphics.unsupported_toolkit='{version}'"
+    return item

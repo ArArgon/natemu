@@ -19,22 +19,27 @@ if str(TOOLS_DIR) not in sys.path:
 import setup_lib
 
 
-def _ask(question: str) -> Optional[bool]:
-    """Yes or no, yes by default; None without a terminal."""
+def _ask(question: str, default: bool = True) -> Optional[bool]:
+    """Yes or no; None without a terminal."""
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return None
-    return input(f"{question} [Y/n] ").strip().lower() in ("", "y", "yes")
+    answer = input(f"{question} [{'Y/n' if default else 'y/N'}] ").strip().lower()
+    return answer in ("y", "yes") or default and not answer
+
+
+def _ask_risk(question: str) -> Optional[bool]:
+    return _ask(question, default=False)
 
 
 def _finish_three_d(repo: Path, ws: Path) -> None:
     """After a VM with 3D was made: natemu does not start it without the Mac's part, so offer to turn 3D on and build it."""
     print("3D needs a few steps inside the Linux guest too: docs/guide/graphics.md")
-    if setup_lib.read_settings(ws)["graphics.enabled"] and setup_lib.renderer_is_current(repo, ws):
+    if setup_lib.read_settings(ws)["graphics.enabled"] and setup_lib.part_is_current(repo, ws, "renderer"):
         return
     print("The Mac's side of 3D is not built yet, and the VM does not start without it.")
     if _ask("Build it now? It takes several minutes."):
         setup_lib.write_settings(ws, {"graphics.enabled": True})
-        _fail_if(setup_lib.build_graphics(repo, ws, setup_lib.check(repo, ws)))
+        _fail_if(setup_lib.build_parts(repo, ws, setup_lib.check(repo, ws)))
     else:
         print(f"Before you start the VM, run:\n  {setup_lib.command(repo, ws, 'config graphics.enabled=true')}")
 
@@ -53,20 +58,35 @@ def _config(repo: Path, ws: Path, args: argparse.Namespace) -> None:
     if args.show:
         print(f"# {ws / 'workspace.toml'}")
         for key, value in setup_lib.read_settings(ws).items():
-            print(f"{key} = {setup_lib.format_toml_value(value)}")
+            print(f"{key} = {setup_lib.format_toml_value(value)}     # {setup_lib.SETTINGS[key][1]}")
         return
     if args.settings:
-        settings = dict(setup_lib.parse_setting(s) for s in args.settings)
+        settings = setup_lib.parse_settings(args.settings)
+        _check_files(repo, ws, settings)
     elif sys.stdin.isatty() and sys.stdout.isatty():
         settings = _run_guided_ui("config", workspace=ws)["settings"]
     else:
         raise setup_lib.SetupError("the questions need a terminal; without one: tools/workspace config KEY=VALUE, or config --show")
-    setup_lib.write_settings(ws, settings)
-    print(f"Saved in {ws / 'workspace.toml'}: " + ", ".join(f"{k} = {setup_lib.format_toml_value(v)}" for k, v in settings.items()))
+    changed = setup_lib.write_settings(ws, settings)
+    print(f"Saved in {ws / 'workspace.toml'}: " + (", ".join(f"{k} = {setup_lib.format_toml_value(v)}" for k, v in changed.items()) or "nothing changed"))
     if args.build if args.build is not None else _ask("Build now?"):
         _fail_if(setup_lib.build(repo, ws))
     else:
         print(f"To build what the settings ask for, run:\n  {setup_lib.command(repo, ws, 'build')}")
+
+
+def _check_files(repo: Path, ws: Path, settings: dict) -> None:
+    """Refuse a file that is not the right one before it is saved. A version of Apple's toolkit that natemu does not support is asked about."""
+    everything = {**setup_lib.read_settings(ws), **settings, "graphics.enabled": True, "windows.enabled": True, "graphics.windows": ["dxmt", "d3dmetal"]}
+    for item in setup_lib.check_windows(repo, ws, everything):
+        if not settings.get(item.setting) or item.ok:
+            continue
+        if not item.confirm:
+            raise setup_lib.SetupError(f"{item.setting}: {item.detail}")
+        if _ask_risk(f"{item.detail} Proceed at your own risk?"):
+            settings["graphics.unsupported_toolkit"] = item.confirm
+        else:
+            print("\n".join(item.lines()))
 
 
 def _dispatch_vm(ws: Path, choice: dict) -> None:
@@ -86,6 +106,7 @@ def _dispatch_vm(ws: Path, choice: dict) -> None:
         "fp": choice.get("fp") or "fast",
         "hyperv": choice.get("hyperv", True),
     }
+    windows = {k: choice[k] for k in ("system", "direct3d", "driver_disc") if k in choice}
     if "forwards" in choice:
         common["forwards"] = choice["forwards"]
     else:
@@ -106,12 +127,13 @@ def _dispatch_vm(ws: Path, choice: dict) -> None:
             ws,
             choice["name"],
             choice["iso"],
-            disk_size=choice.get("disk_size") or "20G",
-            disk_bus=choice.get("disk_bus") or "virtio",
+            disk_size=choice.get("disk_size"),
+            disk_bus=choice.get("disk_bus"),
             disk_format=choice.get("disk_format") or None,
             iso_media=choice.get("iso_media") or "cdrom",
             driver_iso=choice.get("driver_iso") or None,
             uefi=choice.get("uefi") or None,
+            **windows,
             **common,
         )
     elif kind == "disk":
@@ -119,10 +141,11 @@ def _dispatch_vm(ws: Path, choice: dict) -> None:
             ws,
             choice["name"],
             choice["disk"],
-            disk_bus=choice.get("disk_bus") or "virtio",
+            disk_bus=choice.get("disk_bus"),
             disk_mode=choice.get("disk_mode") or "use",
             driver_iso=choice.get("driver_iso") or None,
             uefi=choice.get("uefi") or None,
+            **windows,
             **common,
         )
     elif kind == "template":
@@ -170,7 +193,7 @@ def _add_common_vm_args(p: argparse.ArgumentParser, *, default_display: str, def
         default=default_display,
         help=f"display device (default: {default_display})",
     )
-    p.add_argument("--3d", dest="three_d", action="store_true", help="3D graphics for a Linux guest on the Mac's GPU; needs --display virtio-gpu (see docs/guide/graphics.md)")
+    p.add_argument("--3d", dest="three_d", action="store_true", help="3D graphics for a Linux guest on the Mac's GPU; needs --display virtio-gpu (see docs/guide/graphics.md). For Windows: --direct3d")
     p.add_argument("--no-display", action="store_true", help="headless serial only (shorthand for --display none)")
     p.add_argument(
         "--tablet",
@@ -227,6 +250,17 @@ def _add_common_vm_args(p: argparse.ArgumentParser, *, default_display: str, def
     )
 
 
+def _add_windows_args(p: argparse.ArgumentParser) -> None:
+    routes = [name for name, route in setup_lib.ROUTES.items() if route.offered]
+    p.add_argument("--os", dest="system", choices=setup_lib.SYSTEMS, default="linux",
+                   help="the guest's system; windows takes a SATA disk and attaches the driver discs the workspace has (default: linux)")
+    p.add_argument("--driver-iso", help="a second CD-ROM with drivers, or none (default: for Windows virtio-win.iso from the settings, else none)")
+    p.add_argument("--direct3d", choices=(*routes, setup_lib.NO_ROUTE), default=None,
+                   help="for Windows: what draws Direct3D on the Mac's GPU (default: the first one the workspace has, if any)")
+    p.add_argument("--3d-disc", dest="driver_disc", action=argparse.BooleanOptionalAction, default=True,
+                   help="for Windows: attach the disc with natemu's 3D driver when the workspace has Direct3D (default: yes)")
+
+
 def build_parser() -> argparse.ArgumentParser:
     def path_option(help: str) -> argparse.ArgumentParser:
         parent = argparse.ArgumentParser(add_help=False)
@@ -256,7 +290,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_config = add(sub, "config", "ask the settings questions again, or change or show settings; then offer to build")
     p_config.add_argument("settings", nargs="*", metavar="KEY=VALUE",
-                          help="set this and ask no questions: " + "; ".join(f"{k}=true|false ({what})" for k, what in setup_lib.SETTINGS.items()))
+                          help="set this and ask no questions; a list is written a,b and an empty value unsets. "
+                          + "; ".join(f"{k}: {what}" for k, (_, what) in setup_lib.SETTINGS.items()))
     p_config.add_argument("--show", action="store_true", help="print all settings and change nothing")
     p_config.add_argument("--build", action=argparse.BooleanOptionalAction, default=None, help="build afterwards, or do not, without asking")
 
@@ -283,10 +318,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_iso = add(vm_sub, "iso", "create a UEFI VM to install from an ISO")
     p_iso.add_argument("name", help="VM name")
     p_iso.add_argument("--iso", required=True, help="path to the installer ISO")
-    p_iso.add_argument("--driver-iso", help="optional second CD-ROM ISO (e.g. virtio-win.iso)")
+    _add_windows_args(p_iso)
     p_iso.add_argument("--iso-media", choices=setup_lib.ISO_MEDIA_KINDS, default="cdrom", help="how to attach installer ISO: cdrom (SATA ATAPI) or disk (virtio) (default: cdrom)")
-    p_iso.add_argument("--disk-size", default="20G", help="target virtual disk size (default: 20G)")
-    p_iso.add_argument("--disk-bus", choices=setup_lib.DISK_BUSES_UEFI, default="virtio", help="root disk controller: virtio or sata (default: virtio)")
+    p_iso.add_argument("--disk-size", help="target virtual disk size (default: 20G, for Windows 64G)")
+    p_iso.add_argument("--disk-bus", choices=setup_lib.DISK_BUSES_UEFI, help="root disk controller: virtio or sata (default: virtio, for Windows sata)")
     p_iso.add_argument("--disk-format", choices=setup_lib.DISK_FORMATS, default=None, help="target disk format: qcow2 (thin-provisioned) or raw (default: qcow2 if qemu-img is installed, else raw)")
     p_iso.add_argument("--uefi", help="path to OVMF.fd or CODE,VARS (auto-detected if omitted)")
     _add_common_vm_args(p_iso, default_display="virtio-gpu", default_ssh=None)
@@ -295,8 +330,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_disk.add_argument("name", help="VM name")
     p_disk.add_argument("--disk", required=True, help="path to existing .qcow2 or .raw disk image")
     p_disk.add_argument("--disk-mode", choices=setup_lib.DISK_IMPORT_MODES, default="use", help="use in place, create thin qcow2 overlay, or copy into VM folder (default: use)")
-    p_disk.add_argument("--disk-bus", choices=setup_lib.DISK_BUSES_UEFI, default="virtio", help="root disk controller: virtio or sata (default: virtio)")
-    p_disk.add_argument("--driver-iso", help="optional CD-ROM ISO (e.g. virtio-win.iso)")
+    p_disk.add_argument("--disk-bus", choices=setup_lib.DISK_BUSES_UEFI, help="root disk controller: virtio or sata (default: virtio, for Windows sata)")
+    _add_windows_args(p_disk)
     p_disk.add_argument("--uefi", help="path to OVMF.fd or CODE,VARS (auto-detected if omitted)")
     _add_common_vm_args(p_disk, default_display="virtio-gpu", default_ssh=None)
 
@@ -376,7 +411,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             ws, note = setup_lib.resolve_workspace(repo, ws_arg, allow_repo_fallback=True)
             if known_ws:
                 setup_lib.require_workspace(ws)
-            _fail_if(setup_lib.build(repo, ws, debug=args.debug, is_workspace=known_ws, source_note=note))
+            _fail_if(setup_lib.build(repo, ws, debug=args.debug, is_workspace=known_ws, source_note=note, ask=_ask_risk))
             return 0
 
         if args.command == "update":
@@ -415,6 +450,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "fp": args.fp,
                 "hyperv": args.hyperv,
             }
+            windows = {"system": args.system, "direct3d": args.direct3d, "driver_disc": args.driver_disc} if args.vm_kind != "debian" else {}
             if args.vm_kind == "debian":
                 setup_lib.create_debian_vm(
                     ws,
@@ -435,6 +471,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     iso_media=args.iso_media,
                     driver_iso=args.driver_iso,
                     uefi=args.uefi,
+                    **windows,
                     **common,
                 )
             elif args.vm_kind == "disk":
@@ -446,6 +483,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     disk_mode=args.disk_mode,
                     driver_iso=args.driver_iso,
                     uefi=args.uefi,
+                    **windows,
                     **common,
                 )
             if args.three_d:
