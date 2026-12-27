@@ -21,7 +21,9 @@ class I5c(Driver):
         return {c['name']: c for c in cases()}
 
     def groups(self, ctx, case):
-        for name in self.cases(): yield Group(name)
+        other = 'fast' if case.launch.get('engine.fp') == 'accurate' else 'accurate'
+        for name in self.cases():
+            if not name.endswith(f'-{other}'): yield Group(name)      # (a case of one floating-point mode only)
 
     def run(self, ctx, case, group):
         c, mb = self.cases()[group.name], case.params.max_block

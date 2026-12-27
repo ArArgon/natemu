@@ -535,7 +535,10 @@ def x87_cases():
     out.append(case('pe-stores-then-mf', ['fninit', FLDCW, 'fld1', 'fld qword ptr [rdi + 0x100]', 'fdivp st(1), st(0)', 'fwait'],
                     cw(0x35f) + data(f64(3.0)), ('fault', 16), check=expect(fsw=0x80a0 | 7 << 11, st={7: third}, top=7)))
     # Register-destination OE: the double's masked response is stored (reduced precision: no biased exponent), OE and PE, #MF next.
-    out.append(case('oe-register-stores', ['fninit', FLDCW, 'fld qword ptr [rdi + 0x100]', 'fmul st(0), st(0)', 'fwait'],
+    # (Accurate mode's 80 bits hold 1e600: there an 80-bit value that overflows, with the same response.)
+    out.append(case('oe-register-stores-accurate', ['fninit', FLDCW, 'fld tbyte ptr [rdi + 0x100]', 'fmul st(0), st(0)', 'fwait'],
+                    cw(0x377) + data(1 << 63, 0x7f00), ('fault', 16), check=expect(fsw=0x80a8 | 7 << 11, mask=0xfdff, st={7: f64(float('inf'))})))
+    out.append(case('oe-register-stores-fast', ['fninit', FLDCW, 'fld qword ptr [rdi + 0x100]', 'fmul st(0), st(0)', 'fwait'],
                     cw(0x377) + data(f64(1e300)), ('fault', 16), check=expect(fsw=0x80a8 | 7 << 11, mask=0xfdff, st={7: f64(float('inf'))})))
     # FST/FSTP m32/m64 with an unmasked OE/UE: nothing stored, no PE, C1 = 0, TOP unchanged (FSTP does not pop).
     for tag, ins, fcw_, val, fl in (('fst-m32-oe', 'fst dword ptr [rdi + 0x108]', 0x377, f64(1e300), 0x08),
