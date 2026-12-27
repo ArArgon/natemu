@@ -22,7 +22,7 @@ import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().par
 import pathlib, struct, sys
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools')); sys.path.insert(0, str(ROOT / 'tools/reference'))
-import ref, fp_deviations as dev, program_judge
+import ref, fp_deviations as dev, program_judge, x87_fault_program
 
 D = 0x200000
 CODE = 0x10000
@@ -480,7 +480,7 @@ def fsw_of(vm):
     return flags | es | x['top'] << 11 | c[0] << 8 | c[1] << 9 | c[2] << 10 | c[3] << 14
 
 
-def mm(vm, r): return int(vm['x87']['mm'][r], 0)
+def mm(vm, r): return x87_fault_program.registers(vm)[r]
 
 
 def x87_cases():

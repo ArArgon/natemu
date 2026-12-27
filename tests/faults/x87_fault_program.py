@@ -1,8 +1,25 @@
 """One x87 instruction run in a program of its own (its layout is simd_fault_program's): the driver description and the judge."""
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E402,F401
+import math
+import struct
+from fractions import Fraction
+
 import program_judge
 import ref
 from simd_fault_program import AFTER, CODE, D, GPR0
+
+
+def registers(vm):
+    """The physical x87 registers' values as doubles (their bits): what they hold in fast mode, their 80-bit values rounded in
+    accurate mode."""
+    low = [int(v, 0) for v in vm['x87']['mm']]
+    if vm['fp'] != 'accurate': return low
+    def double(m, se):
+        sign, e = se >> 15 << 63, se & 0x7fff
+        if e == 0x7fff: return sign | 0x7ff << 52 | m << 1 >> 12 & (1 << 52) - 1
+        value = Fraction(m) * Fraction(2) ** (max(e, 1) - 16446)
+        return sign | struct.unpack('<Q', struct.pack('<d', float(value) if value < 2**1024 else math.inf))[0]
+    return [double(m, int(se, 0) & 0xffff) for m, se in zip(low, vm['x87']['mm_upper'])]
 
 
 def description(c, code):
@@ -44,7 +61,7 @@ def judge(c, code, vm, offsets, regs):
         problems.append(f"did not reach hlt: {vm['stop']} {vm['reason']} {vm['fault']} rip {vm['rip']}")
     if c['x87']:
         x = vm['x87']
-        mm = [int(v, 0) for v in x['mm']]
+        mm = registers(vm)
         state = (x['top'], int(x['ftw'], 0), {r: mm[r] for r in c['x87']['st']}, x['c'], int(x['exceptions'], 0), x['ie'] | x['pe'] | x['sf'])
         if state != (c['x87']['top'], c['x87']['ftw'], c['x87']['st'], [0, 0, 0, 0], 0, 0):
             problems.append(f'x87 state {state}')

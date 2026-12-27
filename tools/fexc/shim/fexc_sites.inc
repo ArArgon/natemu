@@ -519,7 +519,11 @@ template<typename Emit>
 static void FexcF80Emit(uint8_t Function, bool R, const uint32_t (&Regs)[10], Emit&& Word) {
   std::span<const FexcF80Word> W;
   const bool Standard = Function & 0x40;   // FCW is known: the check of it, a sequence's first words, is left out
-  Function &= 0x3f;
+  // Where an instruction's own flags may have to be dropped or checked before it commits (an exception unmasked, a stack check
+  // in the code: not FexcX87Lazy), they go to the pending byte instead of the exception word, the resident's too (0x100).
+  const bool Pending = !FexcX87Lazy();
+  const uint32_t Service = (Function & 0xa0) | (Pending ? 0x100 : 0);   // (0x20, 0x80: a load's F80Other)
+  Function &= 0x1f;
   switch (Function) {
   case 1: W = R ? std::span<const FexcF80Word>(FexcF80R_mul) : FexcF80_mul; break;
   case 2: W = R ? std::span<const FexcF80Word>(FexcF80R_add) : FexcF80_add; break;
@@ -531,7 +535,7 @@ static void FexcF80Emit(uint8_t Function, bool R, const uint32_t (&Regs)[10], Em
   case 8: W = R ? std::span<const FexcF80Word>(FexcF80R_st64) : FexcF80_st64; break;
   case 9: W = R ? std::span<const FexcF80Word>(FexcF80R_st32) : FexcF80_st32; break;
   case 10: case 11: W = R ? std::span<const FexcF80Word>(FexcF80R_cmp) : FexcF80_cmp; break;
-  case 12: Word(0x52800000u | 12u << 5); Word(0xd4000001u | uint32_t(FEXC_SVC_F80) << 5); return;   // FRNDINT: the resident's
+  case 12: Word(0x52800000u | (12u | Service) << 5); Word(0xd4000001u | uint32_t(FEXC_SVC_F80) << 5); return;   // FRNDINT: the resident's
   case 16: W = FexcF80_int16_0; break;
   case 17: W = FexcF80_int16_1; break;
   case 18: W = FexcF80_int32_0; break;
@@ -541,23 +545,27 @@ static void FexcF80Emit(uint8_t Function, bool R, const uint32_t (&Regs)[10], Em
   default: std::abort();
   }
   if (Standard) W = W.subspan(Function <= 5 ? 4 : Function == 8 || Function == 9 ? 3 : 0);
-  for (const auto& X : W) {
+  for (size_t k = 0; k < W.size(); ++k) {
+    const auto& X = W[k];
     uint32_t V = X.Word;
     constexpr uint32_t At[4] = {0, 5, 10, 16};
     for (uint32_t i = 0; i < 4; ++i) {
       if (const uint32_t K = X.Regs >> 4 * i & 15) V = (V & ~(31u << At[i])) | Regs[K - 1] << At[i];
     }
     if (Function == 11 && V == (0x52800000u | 10u << 5)) V = 0x52800000u | 11u << 5;   // (the quiet compare's own number)
+    if (k + 1 < W.size() && W[k + 1].Word == (0xd4000001u | uint32_t(FEXC_SVC_F80) << 5)) V |= Service << 5;   // (`movz w0, #function`)
+    if (Pending && ((V & ~31u) == (0x39400000u | FEXC_X87_EXCEPTIONS << 10 | 28u << 5) || (V & ~31u) == (0x39000000u | FEXC_X87_EXCEPTIONS << 10 | 28u << 5)))
+      V = (V & ~(0xfffu << 10)) | FEXC_X87_PENDING << 10;   // (`ldrb`, `strb wT, [x28, #word]`)
     Word(V);
   }
 }
 DEF_OP(FexcF80) {
   const auto Op = IROp->C<IR::IROp_FexcF80>();
   const uint32_t T[10] = {GetReg(Op->T0).Idx(), GetReg(Op->T1).Idx(), GetReg(Op->T2).Idx(), GetReg(Op->T3).Idx()};
-  const bool Load = Op->Function == 6 || Op->Function == 7;
+  const bool Load = (Op->Function & 0x1f) == 6 || (Op->Function & 0x1f) == 7;
   if (Load) mov(VTMP1.D(), GetVReg(Op->A).D());
   else mov(VTMP1.Q(), GetVReg(Op->A).Q());
-  if (!Load) mov(VTMP2.Q(), GetVReg(Op->B).Q());
+  if (!Load || Op->Function & 0x20) mov(VTMP2.Q(), GetVReg(Op->B).Q());
   FexcF80Emit(Op->Function, false, T, [&](uint32_t W) { dc32(W); });
   if (Load) {
     fmov(ARMEmitter::Size::i64Bit, GetVReg(Node).D(), GetReg(Op->T0));

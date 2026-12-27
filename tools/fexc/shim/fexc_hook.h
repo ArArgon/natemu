@@ -458,7 +458,8 @@ constexpr uint32_t FEXC_CR8 = 0xb5, FEXC_IRR_ANY = 0xb6;   // CPL-0 cached TPR (
 // (`fexc_accurate` is read only without AFP, so no answer of a host with AFP depends on it.) 80-bit x87 needs no wrapper: its
 // operations write the exception word themselves, and FPCR and FPSR play no part in them.
 inline bool FexcX87Exact() { return fexc_no_afp && fexc_accurate && !fexc_x87_80; }
-inline bool FexcX87Lazy() { return fexc_slice1 && !FexcX87Exact() && uint64_t(fexc_x87_unmasked) == 0; }
+// (80-bit x87, whose flags are not FPSR's: not in a step unit, where a stack fault drops the instruction's own flags.)
+inline bool FexcX87Lazy() { return fexc_slice1 && !FexcX87Exact() && uint64_t(fexc_x87_unmasked) == 0 && !(fexc_x87_80 && fexc_step_unit); }
 inline bool FexcX87TrapFlags() {
   return fexc_slice1 && fexc_bits32 && !fexc_step_unit && fexc_fp_trap_flags &&
          fexc_no_afp && !fexc_accurate && uint64_t(fexc_x87_unmasked) == 0 &&

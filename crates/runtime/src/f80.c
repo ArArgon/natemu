@@ -39,6 +39,10 @@ static int denormal(reg r) { return !expo(r) && r.m; }
 unsigned natemu_f80_op(unsigned function, unsigned fcw, const reg* pa, const reg* pb, reg* out) {
   reg a = *pa, b = *pb;
   struct softfloat_state s = state(fcw);
+  // A load for an operation whose other operand is b (0x20; 0x80: its divisor): no DE beside a NaN, an unsupported value (IE)
+  // or a zero divisor (ZE).
+  const int quiet = function & 0x20 && (isnan80(b) || unsupported(b) || (function & 0x80 && !b.m && !(b.s & 0x7fff)));
+  function &= 0x1f;
   const int binary = function <= 4 || function == 10 || function == 11;
   unsigned extra = 0;
   if (function != 6 && function != 7) {
@@ -59,10 +63,11 @@ unsigned natemu_f80_op(unsigned function, unsigned fcw, const reg* pa, const reg
   case 3: *out = R(extF80_sub(&s, X(a), X(b))); break;
   case 4: *out = R(extF80_div(&s, X(a), X(b))); if (s.exceptionFlags & softfloat_flag_infinite) extra = 0; break;
   case 5: *out = R(extF80_sqrt(&s, X(a))); if (s.exceptionFlags & softfloat_flag_invalid) extra = 0; break;
-  case 6: { float64_t d = {a.m}; *out = R(f64_to_extF80(&s, d)); if (!(a.m >> 52 & 0x7ff) && a.m << 12) extra = DE; break; }
-  case 7: { float32_t d = {(uint32_t)a.m}; *out = R(f32_to_extF80(&s, d)); if (!(d.v >> 23 & 0xff) && d.v << 9) extra = DE; break; }
-  case 8: out->m = extF80_to_f64(&s, X(a)).v; out->s = 0; break;
-  case 9: out->m = extF80_to_f32(&s, X(a)).v; out->s = 0; break;
+  case 6: { float64_t d = {a.m}; *out = R(f64_to_extF80(&s, d)); if (!(a.m >> 52 & 0x7ff) && a.m << 12 && !quiet) extra = DE; break; }
+  case 7: { float32_t d = {(uint32_t)a.m}; *out = R(f32_to_extF80(&s, d)); if (!(d.v >> 23 & 0xff) && d.v << 9 && !quiet) extra = DE; break; }
+  // (An unmasked underflow is reported for an exact tiny result too: SDM Vol.1 4.9.1.5.)
+  case 8: out->m = extF80_to_f64(&s, X(a)).v; out->s = 0; if (!(fcw >> 4 & 1) && !(out->m >> 52 & 0x7ff) && out->m << 12) extra = UE; break;
+  case 9: out->m = extF80_to_f32(&s, X(a)).v; out->s = 0; if (!(fcw >> 4 & 1) && !((uint32_t)out->m >> 23 & 0xff) && (uint32_t)out->m << 9) extra = UE; break;
   case 10: case 11: {
     if (isnan80(a) || isnan80(b)) { out->m = 4; return function == 10 || issnan(a) || issnan(b) ? IE : 0; }
     out->m = extF80_eq(&s, X(a), X(b)) | extF80_lt(&s, X(a), X(b)) << 1;

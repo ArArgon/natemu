@@ -29,7 +29,7 @@ from dataclasses import dataclass
 import functools
 from testkit.driver import Check, Driver, Group, Run
 from simd_fault_program import AFTER, CODE, D, NONCANON
-from x87_fault_program import description, judge
+from x87_fault_program import description, judge, registers
 
 PRELUDE = ['fninit', 'fld1', 'fldz']
 ONE, ZERO = 0x3ff0000000000000, 0
@@ -259,7 +259,7 @@ def cases():
                     'check': lambda vm, mem_, fsw=fsw, ftw=ftw, st=st, m=mem: (
                         vm['gpr'][0] & 0xffff == fsw or f"fsw {vm['gpr'][0] & 0xffff:#x}, want {fsw:#x}",
                         int(vm['x87']['ftw'], 0) == ftw or f"ftw {vm['x87']['ftw']}, want {ftw:#x}",
-                        all(int(vm['x87']['mm'][r], 0) == v for r, v in st.items()) or f"mm {vm['x87']['mm']}, want {st}",
+                        all(registers(vm)[r] == v for r, v in st.items()) or f"mm {vm['x87']['mm']}, want {st}",
                         m is None or int.from_bytes(mem_[0x240:0x240 + m[0]], 'little') == m[1] or f'stored {mem_[0x240:0x240 + m[0]][::-1].hex()}')})
     # A store's stack fault and its #PF: the #PF wins, nothing of the instruction is done (FSW, TOP, tags as before).
     out.append({'name': 'stack-uf-fstp-pf', 'lines': ['fninit', 'fld1', 'fldz', 'ffree st(1)', 'fincstp', 'fincstp', f'fstp qword ptr [{D + 0x1010}]'] + AFTER,

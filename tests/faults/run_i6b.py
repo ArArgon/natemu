@@ -189,7 +189,7 @@ def judge(c, code, vm, offsets, regs):
     w = c.get('x87want')
     if w:
         x = vm['x87']
-        mm, top, tags = [int(v, 0) for v in x['mm']], x['top'], int(x['ftw'], 0)
+        mm, top, tags = x87_fault_program.registers(vm), x['top'], int(x['ftw'], 0)
         if 'top' in w and top != w['top']: problems.append(f"top {top}, want {w['top']}")
         for i, v in w.get('st', {}).items():
             r = (top + i) & 7

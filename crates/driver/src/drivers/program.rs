@@ -3587,6 +3587,7 @@ fn report(
     };
     let quad = |at: u32| u64::from_le_bytes(frame[at as usize..][..8].try_into().unwrap());
     let mm: Vec<u64> = (0..8).map(|r| quad(exec::frame::X87_MM + 16 * r)).collect();
+    let mm_upper: Vec<u64> = (0..8).map(|r| quad(exec::frame::X87_MM + 16 * r + 8)).collect();
     // I8: YMM0..15's upper halves (the guest-state page's avx_high, two quadwords per register).
     let ymmh: Vec<u64> = (0..32)
         .map(|q| quad(exec::frame::AVX_HIGH + 8 * q))
@@ -3636,6 +3637,7 @@ fn report(
             exceptions: Hex(word(exec::frame::X87_EXCEPTIONS)),
             ftw: Hex(byte(exec::frame::X87_FTW)),
             mm: hexes(&mm),
+            mm_upper: hexes(&mm_upper),
         },
         ymmh: hexes(&ymmh),
         // Test output only: lets probes verify which page is actually mapped rather than testing a stale fixed address.
@@ -3868,6 +3870,7 @@ struct X87 {
     exceptions: Hex,
     ftw: Hex,
     mm: Vec<Hex>,
+    mm_upper: Vec<Hex>,
 }
 #[derive(Serialize)]
 struct LapicState {
@@ -4415,6 +4418,7 @@ mod json_tests {
                 exceptions: Hex(0x41),
                 ftw: Hex(0xff),
                 mm: (0..8).map(|_| Hex(next())).collect(),
+                mm_upper: (0..8).map(|_| Hex(next())).collect(),
             },
             ymmh: (0..32).map(|_| Hex(next())).collect(),
             guest_state_alias: Hex(next()),
@@ -4565,7 +4569,7 @@ mod json_tests {
         let x = &r.x87;
         let _ = write!(
             out,
-            "],\"x87\":{{\"fcw\":\"{:#x}\",\"top\":{},\"c\":[{},{},{},{}],\"ie\":{},\"pe\":{},\"sf\":{},\"exceptions\":\"{:#x}\",\"ftw\":\"{:#x}\",\"mm\":[{}]}}",
+            "],\"x87\":{{\"fcw\":\"{:#x}\",\"top\":{},\"c\":[{},{},{},{}],\"ie\":{},\"pe\":{},\"sf\":{},\"exceptions\":\"{:#x}\",\"ftw\":\"{:#x}\",\"mm\":[{}],\"mm_upper\":[{}]}}",
             x.fcw.0,
             x.top,
             x.c[0],
@@ -4577,7 +4581,8 @@ mod json_tests {
             x.sf,
             x.exceptions.0,
             x.ftw.0,
-            list(&x.mm)
+            list(&x.mm),
+            list(&x.mm_upper)
         );
         let _ = write!(out, ",\"ymmh\":[{}]", list(&r.ymmh));
         let _ = write!(

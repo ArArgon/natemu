@@ -235,13 +235,18 @@ unsafe extern "C" {
     fn natemu_f80_helper(function: u32, fcw: u32, e: *mut Effect) -> u32;
     fn natemu_f80_op(function: u32, fcw: u32, a: *const Reg, b: *const Reg, out: *mut Reg) -> u32;
 }
-/// `svc #F80`: the operation `function` of tools/fexc/shim/f80.S on `a` and `b`; its flags go into the exception word.
+/// `svc #F80`: the operation `function` (bits 7:0) of tools/fexc/shim/f80.S on `a` and `b`; its flags go into the exception
+/// word, or with bit 8 into the pending byte, where the instruction checks or drops them before it commits.
 pub(super) fn operation(function: u64, fcw: u64, a: u128, b: u128) -> u128 {
     let reg = |v: u128| Reg { m: v as u64, s: (v >> 64) as u64 & 0xffff };
     let mut out = Reg::default();
     // SAFETY: plain C over the structures given.
-    let flags = unsafe { natemu_f80_op(function as u32, fcw as u32, &reg(a), &reg(b), &mut out) };
-    set32(frame::X87_EXCEPTIONS, get32(frame::X87_EXCEPTIONS) | u64::from(flags));
+    let flags = unsafe { natemu_f80_op(function as u32 & 0xff, fcw as u32, &reg(a), &reg(b), &mut out) };
+    if function & 0x100 != 0 {
+        set8(frame::X87_PENDING, get8(frame::X87_PENDING) | u64::from(flags));
+    } else {
+        set32(frame::X87_EXCEPTIONS, get32(frame::X87_EXCEPTIONS) | u64::from(flags));
+    }
     u128::from(out.m) | u128::from(out.s) << 64
 }
 

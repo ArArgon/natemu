@@ -523,6 +523,10 @@ template<class Emitter> inline FEXCore::IR::Ref BuildX87De(Emitter* IREmit, cons
 // The ops that commit an instruction's effect: everything with a side effect but the NZCV writers (the incoming NZCV is saved
 // for a fault point after one, patch 0006), instruction markers, loads (the gather plan's FexcGatherLoad, a load with side effects,
 // among them), prefetches and FEX's rounding-mode bookkeeping.
+inline bool F80Op(FEXCore::IR::IROps Op) {
+  using namespace FEXCore::IR;
+  return Op == OP_FEXCF80 || Op == OP_FEXCF80R || Op == OP_FEXCF80RINT || Op == OP_FEXCF80WIDE || Op == OP_FEXCF80INT;
+}
 inline bool Commits(FEXCore::IR::IROps Op) {
   using namespace FEXCore::IR;
   switch (Op) {
@@ -643,7 +647,7 @@ template<class Emitter> inline void PlaceFPChecks(Emitter* IREmit) {   // (a tem
       const bool X87 = fexc_x87.count(Rip) != 0;
       bool Fp = false, Dpp = false;
       for (size_t i = 0; i < Insn.size(); ++i) {
-        Fp |= SimdFPOp(Insn[i].second);
+        Fp |= SimdFPOp(Insn[i].second) || F80Op(Insn[i].second);
         if (Insn[i].second == OP_VFMUL) for (size_t j = i + 1; j < Insn.size(); ++j) Dpp |= Insn[j].second == OP_VFADDV;
       }
       uint32_t Mask = 0;
@@ -664,7 +668,7 @@ template<class Emitter> inline void PlaceFPChecks(Emitter* IREmit) {   // (a tem
         Mask = SimdCheckMask();
       }
       // AFP fallback (the owner's default mode): without AFP an x87 m32/m64 memory operand's DE is set by software even masked (below).
-      const bool MaskedDe = fexc_no_afp && X87 && Fp && !(uint64_t(fexc_x87_unmasked) >> 1 & 1) && !FexcX87Lazy();   // (fast mode with x87 runs: not set, the `masked-x87-de` deviation)
+      const bool MaskedDe = fexc_no_afp && !fexc_x87_80 && X87 && Fp && !(uint64_t(fexc_x87_unmasked) >> 1 & 1) && !FexcX87Lazy();   // (fast mode with x87 runs: not set, the `masked-x87-de` deviation)
       // AFP accurate plan, chunk 2 (B): accurate mode without AFP and with DE masked (and no DAZ: x86 sets no DE then) sets the flag of each
       // SSE/AVX op by software, into FPSR.IDC (FexcSimdDe, before the op: no commit or fault point lies between it and the op).
       const bool SimdDe = !X87 && fexc_no_afp && fexc_accurate && !(uint64_t(fexc_simd_unmasked) >> 1 & 1) && !fexc_daz;
@@ -673,7 +677,7 @@ template<class Emitter> inline void PlaceFPChecks(Emitter* IREmit) {   // (a tem
       for (size_t i = 0; i < Insn.size(); ++i) if (Commits(Insn[i].second)) { First = i; break; }
       if (Mask) {
         for (size_t i = First; i < Insn.size(); ++i)
-          if (SimdFPOp(Insn[i].second)) ERROR_AND_DIE_FMT("fexc slice1 (I5c): a floating-point op after the first commit at {:#x}", Rip);
+          if (SimdFPOp(Insn[i].second) || F80Op(Insn[i].second)) ERROR_AND_DIE_FMT("fexc slice1 (I5c): a floating-point op after the first commit at {:#x}", Rip);
         if (First == Insn.size()) ERROR_AND_DIE_FMT("fexc slice1 (I5c): no commit to check before at {:#x}", Rip);
       }
       // AFP fallback chunk 3b (rows 7 and 8): without AFP and with DE unmasked, the software denormal tests of the instruction's ops,
@@ -689,7 +693,7 @@ template<class Emitter> inline void PlaceFPChecks(Emitter* IREmit) {   // (a tem
               if (Ref F = BuildSimdDe(IREmit, Insn[i].first, Op, R)) Des.push_back({i, F});
           }
         } else if (X87 && (uint64_t(fexc_x87_unmasked) >> 1 & 1)) {
-          if (Fp || !fexc_x87_80) X87De = BuildX87De(IREmit, Insn, First);   // (80-bit x87: no operation here, its flags are in the exception word)
+          if (!fexc_x87_80) X87De = BuildX87De(IREmit, Insn, First);   // (80-bit operations set DE with their other flags)
         } else if (SimdDe) {
           fexc_simd_de_masked.insert(Rip);
           // The skipped operands of each op (bit k: operand k of its rule), only for the instruction's first floating-point op, which comes
