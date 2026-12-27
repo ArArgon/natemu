@@ -91,7 +91,7 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `stdin` | `false` | Feed standard input to COM1 |
 | `[engine]` | `fexc` | required; `natemu-run` passes `lib/fexc` | The fexc compiler |
 | | `runtime` | required; `natemu-run` passes `lib/natemu-runtime` | The resident runtime ELF |
-| | `renderer` | none; `natemu-run` passes `lib/renderer` | The folder `tools/natemu-setup renderer` builds; used with `display.acceleration` only |
+| | `renderer` | none; `natemu-run` passes `lib/renderer` | The folder `tools/workspace build` makes when the workspace has 3D on; used with `display.acceleration` only |
 | | `fp` | `"fast"` | `"fast"` or `"accurate"` |
 | | `compile_cache` | the user cache folder | A folder, or `"off"` |
 | | `compile_cache_mb` | the guest's RAM, at most a tenth of the cache folder's free disk space, at least 1024 | Cache cap in MiB: when a run starts above 3/4 of it, other fexc builds' code goes first, then the code no run has used for longest ([why these numbers](../restructure/disk-cache-cap-plan.md)) |
@@ -580,8 +580,8 @@ none) and the key. All of these are found before the VM starts, and the process 
 | `c.toml: display.max_width, display.max_height: 800 x 600: at least display.width x display.height (1024 x 768) and a mode the EDID can describe (...)` | virtio-gpu's largest size is below the preferred size, or too large |
 | `c.toml: display.acceleration.enabled: needs display.device = "virtio-gpu"` | 3D without a display, or with the Bochs display |
 | `display.acceleration.backend: kosmickrisp needs macOS 26 or later, and this is macOS 15.7: use auto or moltenvk` | KosmicKrisp was asked for on an older macOS |
-| `display.acceleration: there is no 3D renderer: build it with tools/natemu-setup renderer and start the VM with natemu-run, or name its folder in engine.renderer` | 3D is on and its Mac side was never built |
-| `engine.renderer: DIR: built for another version of natemu (...): build it again with tools/natemu-setup renderer` | natemu was updated and the renderer was not. If `engine.renderer` names another folder than the one the command fills, remove it. Also `no FILE, so this is not a whole 3D renderer`, `no drivers/kosmickrisp, the Vulkan driver this launch uses` (it was built on an older macOS) and `cannot load ...` |
+| `display.acceleration: there is no 3D renderer: build it with tools/workspace config graphics.enabled=true and start the VM with natemu-run, or name its folder in engine.renderer` | 3D is on and its Mac side was never built |
+| `engine.renderer: DIR: built for another version of natemu (...): build it again with tools/workspace config graphics.enabled=true` | natemu was updated and the renderer was not; the command turns 3D on in the workspace's settings, if it is off, and offers to build. If `engine.renderer` names another folder than the one the command fills, remove it. Also `no FILE, so this is not a whole 3D renderer`, `no drivers/kosmickrisp, the Vulkan driver this launch uses` (it was built on an older macOS) and `cannot load ...` |
 | `--set bad: expected key=value` | `--set` without `=` |
 | `--set disk.zz.path: no disk with id "zz" (an override cannot create a device)` | Unknown device id |
 | `--set machine.nope: unknown key; expected one of ...` | Unknown key; the message lists all valid keys |

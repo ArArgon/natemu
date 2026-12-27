@@ -33,8 +33,10 @@ slightly less precise results than on a PC ([floating point](docs/guide/floating
   Debian disk image; `uv` runs the guided setup UI).
 - Python 3 and git.
 - Optional, for booting UEFI / ISO installers when you do not have an OVMF firmware file: `brew install qemu`.
+- Optional, for 3D graphics on macOS 26 or later: Python 3.11 or later and Apple's `container`, which runs one step of
+  the build in Linux: `brew install container`, then `container system start`.
 
-Check everything before building with `tools/natemu-setup check` (this installs nothing).
+`tools/workspace check` lists what your Mac has and what is missing, with the command that gets it. It installs nothing.
 
 ### Testing requirements
 
@@ -46,34 +48,35 @@ If you plan to run the test suite (`tools/natemu-test`, [testing guide](docs/dev
 - Apple's `container` (`brew install container`, started with `container system start`) for tests that build Linux inputs
   or seed reference answers.
 
-Check test prerequisites too with `tools/natemu-setup check --tests`. Before a test run starts anything,
+`tools/workspace check --tests` checks these too. Before a test run starts anything,
 `tools/natemu-test` also lists every tool that is missing and how to install it.
 
 ## Setup and first boot
 
-Clone the repository and run the setup helper:
+Clone the repository and create a workspace, the folder that holds the built natemu and your virtual machines (VMs):
 
 ```sh
 git clone https://github.com/ArArgon/natemu.git ~/natemu
 cd ~/natemu
-tools/natemu-setup init
+tools/workspace init
 ```
 
-`init` walks you through choosing a workspace folder (default `~/natemu-workspace`), builds `natemu`, `natemu-viewer`,
+`init` asks where the workspace goes (default `~/natemu-workspace`) and whether you want
+[3D graphics](docs/guide/graphics.md) for Linux guests, shows what is missing on your Mac, builds `natemu`, `natemu-viewer`,
 the in-VM runtime, and the `fexc` translator, signs `natemu` for Apple's hypervisor, and optionally sets up your first
 VM (a Debian 13 cloud image, an ISO installer, or a starter template). Once built, the workspace is self-contained and
 does not depend on the source checkout:
 
 ```text
 ~/natemu-workspace/
-  workspace.toml       # workspace version and installed build info
+  workspace.toml       # your settings, and which natemu is installed
   bin/                 # natemu, natemu-viewer, natemu-run
-  lib/                 # fexc, natemu-runtime (natemu-run passes them to natemu)
+  lib/                 # fexc, natemu-runtime and, with 3D, renderer (natemu-run passes them to natemu)
   resources/           # shared base images and UEFI firmware files
   vms/<name>/vm.toml   # one self-contained folder per VM
 ```
 
-To skip the guided UI and build into a folder directly: `tools/natemu-setup init ~/natemu-workspace --no-guide`.
+To answer no questions and build into a folder directly, without 3D graphics: `tools/workspace init ~/natemu-workspace --no-guide`.
 
 If you chose the Debian 13 cloud image, start it with:
 
@@ -94,27 +97,39 @@ To change one setting for a single run, pass `--set`, for example `natemu-run de
 `natemu --help` lists the command-line options. natemu reads no environment variables: everything is in the file or on
 the command line.
 
-## Updating and adding VMs
+## Updating, settings and more VMs
 
-Update your checkout and rebuild everything into the memorized workspace in one step:
+The tool remembers your workspace. Update your checkout and build everything into it in one step:
 
 ```sh
 cd ~/natemu
-tools/natemu-setup update             # pulls current branch and rebuilds incrementally
-tools/natemu-setup update --rev REV   # checks out a branch, tag, or commit and rebuilds
-tools/natemu-setup build              # rebuilds your local edits incrementally
+tools/workspace update             # pulls current branch and rebuilds incrementally
+tools/workspace update --rev REV   # checks out a branch, tag, or commit and rebuilds
+tools/workspace build              # rebuilds your local edits incrementally
 ```
 
-Create more VMs anytime with `tools/natemu-setup vm` (guided), or directly:
+Change your answers later, or see them:
 
 ```sh
-tools/natemu-setup vm debian [NAME] [--disk-size 16G] [--disk-bus virtio|mmio|sata] [--disk-format raw|qcow2] [--display none|virtio-gpu|bochs]
-tools/natemu-setup vm iso NAME --iso /path/to/installer.iso [--driver-iso /path/to/drivers.iso] [--disk-bus virtio|sata] [--disk-format qcow2|raw] [--disk-size 20G]
-tools/natemu-setup vm disk NAME --disk /path/to/disk.qcow2 [--disk-mode use|overlay|copy] [--disk-bus virtio|sata]
-tools/natemu-setup vm template [NAME]
+tools/workspace config                          # asks the questions again, then offers to build
+tools/workspace config graphics.enabled=true    # changes one setting
+tools/workspace config --show                   # prints them all
 ```
 
-Both the guided wizard (`tools/natemu-setup vm`) and CLI let you pick storage buses (`virtio`, `mmio` on Linux kernel
+`tools/workspace path` prints the remembered workspace and `tools/workspace path DIR` switches to another one you have. To use
+another one for a single command, add `--path DIR`. `tools/workspace --help` lists every command. (Until December 2026 the tool was called
+`tools/natemu-setup`; the old name still works.)
+
+Create more VMs anytime with `tools/workspace vm` (guided), or directly:
+
+```sh
+tools/workspace vm debian [NAME] [--disk-size 16G] [--disk-bus virtio|mmio|sata] [--disk-format raw|qcow2] [--display none|virtio-gpu|bochs]
+tools/workspace vm iso NAME --iso /path/to/installer.iso [--driver-iso /path/to/drivers.iso] [--disk-bus virtio|sata] [--disk-format qcow2|raw] [--disk-size 20G]
+tools/workspace vm disk NAME --disk /path/to/disk.qcow2 [--disk-mode use|overlay|copy] [--disk-bus virtio|sata]
+tools/workspace vm template [NAME]
+```
+
+Both the guided wizard (`tools/workspace vm`) and CLI let you pick storage buses (`virtio`, `mmio` on Linux kernel
 boots, or `sata`), disk formats (`qcow2` or `raw`, plus throwaway `--snapshot`), installer CD-ROMs and a second driver
 ISO, display (`virtio-gpu`, `bochs`, or headless `none`), [3D graphics](docs/guide/graphics.md) for Linux guests (`--3d`), optional viewer/control socket (`--viewer` / `--no-viewer`),
 [tablet](docs/guide/configuration.md#a-tablet), [HD Audio](docs/guide/configuration.md#sound), port forwards, and

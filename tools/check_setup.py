@@ -1,13 +1,8 @@
-#!/usr/bin/env python3
-"""Read-only local prerequisite check; run with python3 -B tools/check_setup.py [--tests].
+"""What natemu needs on this Mac: the list that `tools/workspace check` prints (Python 3.9+, stdlib only).
 
-Exit 0: checked local prerequisites present. Exit 1: missing/unsupported or
-unverifiable prerequisite. Neither status establishes compilation, VM admission,
-FEX integration or runtime conformance. No installs, builds or VM runs.
-"""
+Reads only: it installs, builds and starts nothing."""
 from __future__ import annotations
 
-import argparse
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
@@ -28,6 +23,7 @@ TARGETS = ("aarch64-apple-darwin", "aarch64-unknown-none")
 COMMAND_TIMEOUT = 3.0
 QUERY_BUDGET = 20.0
 MIN_MACOS = 15  # hv_gic_create, which natemu needs, arrived in macOS 15
+GROUPS = {"build": "natemu", "guided": "Guided setup pages", "vms": "Virtual machines", "graphics": "3D graphics", "tests": "Tests"}
 
 
 @dataclass
@@ -35,45 +31,50 @@ class CheckItem:
     label: str
     ok: bool
     detail: str
-    group: str = "build"      # "build", "guided", or "tests"
+    group: str = "build"      # a key of GROUPS
     brew_pkg: Optional[str] = None
     hint: Optional[str] = None
+    warn: bool = False        # with ok: works, or is needed only sometimes; the detail says what to know
+
+    def lines(self) -> List[str]:
+        """The line of the list, with the way to fix it below when there is something to fix."""
+        out = [f"  {'!' if self.ok and self.warn else '✓' if self.ok else '✗'} {self.label}: {self.detail}"]
+        fix = self.hint or (f"brew install {self.brew_pkg}" if self.brew_pkg else None)
+        if fix and (self.warn or not self.ok):
+            out.append(f"      {fix}")
+        return out
 
 
 @dataclass
 class CheckResult:
     items: List[CheckItem] = field(default_factory=list)
-    missing_build: List[str] = field(default_factory=list)
-    missing_guided: List[str] = field(default_factory=list)
-    missing_tests: List[str] = field(default_factory=list)
-    brew_pkgs: List[str] = field(default_factory=list)
-    hints: List[str] = field(default_factory=list)
 
-    @property
-    def failed(self) -> List[str]:
-        return self.missing_build + self.missing_guided + self.missing_tests
+    def missing(self, *groups: str) -> List[CheckItem]:
+        """What is not there, of these groups or of all."""
+        return [i for i in self.items if not i.ok and (not groups or i.group in groups)]
 
     def build_ok(self) -> bool:
-        return not self.missing_build
+        return not self.missing("build")
 
-    def ok(self, include_tests: bool = False) -> bool:
-        if self.missing_build or self.missing_guided:
-            return False
-        if include_tests and self.missing_tests:
-            return False
-        return True
+    def ok(self) -> bool:
+        return not self.missing()
+
+    def lines(self, *groups: str, found: bool = True) -> List[str]:
+        """The list, by group: these groups or all, and without `found` only what is missing or has a warning."""
+        out: List[str] = []
+        for group, title in GROUPS.items():
+            items = [i for i in self.items if i.group == group and (found or i.warn or not i.ok)]
+            if items and (not groups or group in groups):
+                out += [title, *(line for i in items for line in i.lines())]
+        return out
 
     def fix_commands(self, include_tests: bool = False) -> List[str]:
         cmds: List[str] = []
-        seen_hints = set()
         pkgs: List[str] = []
-        for item in self.items:
-            if item.ok:
-                continue
+        for item in self.missing():
             if item.group == "tests" and not include_tests:
                 continue
-            if item.hint and item.hint not in seen_hints:
-                seen_hints.add(item.hint)
+            if item.hint and item.hint not in cmds:
                 cmds.append(item.hint)
             if item.brew_pkg and item.brew_pkg not in pkgs:
                 pkgs.append(item.brew_pkg)
@@ -128,7 +129,7 @@ def _has_libslirp(pkg_config: Optional[str], deadline: float) -> Tuple[bool, str
         dylib = Path(prefix) / "libslirp.dylib"
         if dylib.is_file():
             return True, str(dylib)
-    return False, "libslirp.dylib not found (pkg-config or Homebrew)"
+    return False, "not found"
 
 
 def _has_pkg_or_brew_dir(
@@ -141,13 +142,13 @@ def _has_pkg_or_brew_dir(
     for prefix in (f"/opt/homebrew/opt/{formula}/lib", f"/usr/local/opt/{formula}/lib"):
         if Path(prefix).is_dir():
             return True, prefix
-    return False, f"{formula} not found"
+    return False, "not found"
 
 
 def _python311_ok(deadline: float) -> Tuple[bool, str]:
     exe = shutil.which("python3")
     if not exe:
-        return False, "python3 not on PATH"
+        return False, "not found"
     out, err = query(
         [exe, "-B", "-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}')"],
         deadline,
@@ -160,148 +161,104 @@ def _python311_ok(deadline: float) -> Tuple[bool, str]:
     return False, f"{exe} ({out}); needs Python 3.11 or later"
 
 
-def check_all(include_tests: bool = False, quiet: bool = False) -> CheckResult:
+def macos_version() -> str:
+    """macOS's version, "26.1". platform.mac_ver() names an older one to a Python that was built before macOS 26."""
+    r = subprocess.run(["sysctl", "-n", "kern.osproductversion"], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else platform.mac_ver()[0]
+
+
+def check_all(include_tests: bool = False, *, graphics: bool = False, container: bool = True) -> CheckResult:
+    """`graphics`: 3D is on in the settings. `container`: this Mac runs the Linux build steps itself (testkit's `[build] builder`)."""
     res = CheckResult()
     deadline = time.monotonic() + QUERY_BUDGET
 
-    def log(line: str) -> None:
-        if not quiet:
-            print(line)
+    def report(ok: bool, label: str, detail: str, *, group: str = "build", brew_pkg: Optional[str] = None, hint: Optional[str] = None,
+               warn: bool = False) -> None:
+        res.items.append(CheckItem(label, bool(ok), detail, group, brew_pkg, hint, warn))
 
-    def report(
-        ok: bool,
-        label: str,
-        detail: str,
-        *,
-        group: str = "build",
-        brew_pkg: Optional[str] = None,
-        hint: Optional[str] = None,
-    ) -> None:
-        log("{} {}: {}".format("OK" if ok else "MISSING", label, detail))
-        res.items.append(CheckItem(label=label, ok=ok, detail=detail, group=group, brew_pkg=brew_pkg, hint=hint))
-        if not ok:
-            if group == "build":
-                res.missing_build.append(label)
-            elif group == "guided":
-                res.missing_guided.append(label)
-            elif group == "tests":
-                res.missing_tests.append(label)
-            if brew_pkg and brew_pkg not in res.brew_pkgs:
-                res.brew_pkgs.append(brew_pkg)
-            if hint and hint not in res.hints:
-                res.hints.append(hint)
+    def program(name: str, brew_pkg: str, group: str, label: Optional[str] = None) -> None:
+        path = shutil.which(name)
+        report(bool(path), label or name, path or "not found", group=group, brew_pkg=brew_pkg)
 
-    log("Local prerequisites only; no build, VM or download is performed.")
     system, machine = platform.system(), platform.machine()
-    version = platform.mac_ver()[0] if system == "Darwin" else platform.release()
-    report(
-        system == "Darwin" and machine == "arm64" and macos_supported(version),
-        "host",
-        "{} {} {}; needs Apple Silicon and macOS {} or later".format(system, version, machine, MIN_MACOS),
-    )
+    version = macos_version() if system == "Darwin" else platform.release()
+    name = "macOS" if system == "Darwin" else system
+    good = system == "Darwin" and machine == "arm64" and macos_supported(version)
+    report(good, "this Mac", f"{name} {version}, {machine}" + ("" if good else f"; natemu needs Apple Silicon and macOS {MIN_MACOS} or later"))
 
     paths = {}
     xcode_hint = "xcode-select --install"
-    rustup_hint = "Install rustup from https://rustup.rs (it auto-installs Rust 1.97.0 + targets)"
+    rustup_hint = "Install rustup from https://rustup.rs; it fetches the right Rust by itself"
     for name in ("clang", "xcrun", "codesign", "git"):
         paths[name] = shutil.which(name)
-        report(
-            bool(paths[name]),
-            name,
-            paths[name] or "not on PATH",
-            hint=xcode_hint if name in ("clang", "xcrun", "codesign") else None,
-            brew_pkg="git" if name == "git" else None,
-        )
-
+        report(bool(paths[name]), name, paths[name] or "not found", hint=None if name == "git" else xcode_hint, brew_pkg="git" if name == "git" else None)
     for name in ("rustc", "cargo", "rustup"):
         paths[name] = shutil.which(name)
-        report(bool(paths[name]), name, paths[name] or "not on PATH", hint=rustup_hint)
+        report(bool(paths[name]), name, paths[name] or "not found", hint=rustup_hint)
 
     if paths["clang"]:
         output, error = query([paths["clang"], "--version"], deadline)
-        report(
-            bool(output) and error is None,
-            "clang query",
-            error or (output.splitlines()[0] if output else "empty version"),
-            hint=xcode_hint,
-        )
+        report(bool(output) and error is None, "C compiler", error or (output.splitlines()[0] if output else "says no version"), hint=xcode_hint)
     if paths["xcrun"]:
-        for option, label in (("--show-sdk-path", "selected macOS SDK"),
-                              ("--show-sdk-version", "SDK version")):
+        for option, label in (("--show-sdk-path", "macOS SDK"), ("--show-sdk-version", "macOS SDK version")):
             output, error = query([paths["xcrun"], "--sdk", "macosx", option], deadline)
             valid = bool(output) and error is None
             if option == "--show-sdk-path" and valid:
                 valid = Path(output).is_dir()
-            report(valid, label, error or output or "no selected SDK", hint=xcode_hint)
-    log("INFO SDK 26.4 is the recorded reference, not an absolute version gate; "
-        "SDK changes need actual build/runtime admission.")
+            report(valid, label, error or output or "none selected", hint=xcode_hint)
 
     if paths["rustup"]:
         active, error = query([paths["rustup"], "show", "active-toolchain"], deadline)
-        report(bool(active) and error is None, "active Rust toolchain",
-               error or active or "none", hint=rustup_hint)
+        report(bool(active) and error is None, "Rust version", error or active or "none", hint=rustup_hint)
         if active and error is None:
             toolchain = active.split()[0]
-            output, error = query([paths["rustup"], "target", "list", "--installed",
-                                   "--toolchain", toolchain], deadline)
-            report(output is not None, "Rust target query", error or "completed", hint=rustup_hint)
+            output, error = query([paths["rustup"], "target", "list", "--installed", "--toolchain", toolchain], deadline)
             present = installed_targets(output or "")
             for target in TARGETS:
-                report(
-                    target in present,
-                    target,
-                    "installed" if target in present else "not confirmed installed",
-                    hint=f"rustup target add {target} --toolchain {toolchain}",
-                )
+                report(target in present, f"Rust for {target}", "installed" if target in present else error or "not installed",
+                       hint=f"rustup target add {target} --toolchain {toolchain}")
 
     for name, brew_pkg in (("cmake", "cmake"), ("ninja", "ninja"), ("pkg-config", "pkgconf")):
         paths[name] = shutil.which(name)
-        report(bool(paths[name]), name, paths[name] or "not on PATH", brew_pkg=brew_pkg)
-
+        report(bool(paths[name]), name, paths[name] or "not found", brew_pkg=brew_pkg)
     slirp_ok, slirp_detail = _has_libslirp(paths["pkg-config"], deadline)
     report(slirp_ok, "libslirp", slirp_detail, brew_pkg="libslirp")
-
     debugfs = boot_files.find_debugfs()
-    report(bool(debugfs), "e2fsprogs (debugfs)", debugfs or "debugfs not found", brew_pkg="e2fsprogs")
+    report(bool(debugfs), "e2fsprogs (debugfs)", debugfs or "not found", brew_pkg="e2fsprogs")
 
-    uv_path = shutil.which("uv")
-    report(bool(uv_path), "uv (guided UI)", uv_path or "not on PATH", group="guided", brew_pkg="uv")
+    program("uv", "uv", "guided", "uv (guided UI)")
 
+    qemu_img = shutil.which("qemu-img")
+    report(True, "qemu-img", qemu_img or "not found; only disks in the qcow2 format need it", group="vms", brew_pkg="qemu", warn=not qemu_img)
+
+    def shared(group: str) -> None:
+        """What both 3D and the tests need, listed once."""
+        listed = {i.label for i in res.items}
+        if "python3 (>= 3.11)" not in listed:
+            py_ok, py_detail = _python311_ok(deadline)
+            report(py_ok, "python3 (>= 3.11)", py_detail, group=group, brew_pkg="python")
+        if "container (Apple)" in listed or (group == "graphics" and int(version.split(".")[0] or 0) < 26):     # before macOS 26, 3D has no Linux step
+            return
+        if not container:
+            report(True, "container (Apple)", "not needed: another machine does the Linux steps ([build] builder in config.toml)", group=group)
+            return
+        path = shutil.which("container")
+        started = path and query([path, "system", "status"], deadline)[1] is None
+        if path and not started:
+            report(True, "container (Apple)", "installed, not started; needed only while something is built with it", group=group,
+                   hint="container system start", warn=True)
+        else:
+            report(bool(path), "container (Apple)", path or "not found", group=group, brew_pkg="container")
+
+    if graphics:
+        shared("graphics")
     if include_tests:
-        py_ok, py_detail = _python311_ok(deadline)
-        report(py_ok, "python3 (>= 3.11)", py_detail, group="tests", brew_pkg="python")
-        nasm_path = shutil.which("nasm")
-        report(bool(nasm_path), "nasm", nasm_path or "not on PATH", group="tests", brew_pkg="nasm")
-        glib_ok, glib_detail = _has_pkg_or_brew_dir(paths["pkg-config"], "glib-2.0", "glib", deadline)
-        report(glib_ok, "glib", glib_detail, group="tests", brew_pkg="glib")
-        pixman_ok, pixman_detail = _has_pkg_or_brew_dir(paths["pkg-config"], "pixman-1", "pixman", deadline)
-        report(pixman_ok, "pixman", pixman_detail, group="tests", brew_pkg="pixman")
-        zstd_path = shutil.which("zstd")
-        report(bool(zstd_path), "zstd", zstd_path or "not on PATH", group="tests", brew_pkg="zstd")
-        container_path = shutil.which("container")
-        report(bool(container_path), "container (Apple)", container_path or "not on PATH",
-               group="tests", brew_pkg="container")
-
-    log("INFO rustc/cargo checks report PATH presence only; toolchain usability "
-        "and compilation remain unverified.")
-    log("UNVERIFIED FEX outputs, main macOS adapter, signing/VM entitlement "
-        "feasibility, compilation and runtime conformance.")
-    failed = res.missing_build + res.missing_guided + (res.missing_tests if include_tests else [])
-    log("RESULT {}".format(
-        "local prerequisites incomplete: " + ", ".join(failed) if failed else
-        "checked local prerequisites present; this is not full runtime readiness"))
-    for cmd in res.fix_commands(include_tests=include_tests):
-        log(f"FIX {cmd}")
+        shared("tests")
+        program("nasm", "nasm", "tests")
+        for name, pkg in (("glib", "glib-2.0"), ("pixman", "pixman-1")):
+            found, detail = _has_pkg_or_brew_dir(paths["pkg-config"], pkg, name, deadline)
+            report(found, name, detail, group="tests", brew_pkg=name)
+        program("zstd", "zstd", "tests")
+        program("iasl", "acpica", "tests")
+        program("dtc", "dtc", "tests")
     return res
-
-
-def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Check local prerequisites for natemu.")
-    parser.add_argument("--tests", action="store_true", help="also check test-suite prerequisites")
-    args = parser.parse_args(argv)
-    res = check_all(include_tests=args.tests, quiet=False)
-    return 0 if res.ok(include_tests=args.tests) else 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

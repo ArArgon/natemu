@@ -1,4 +1,4 @@
-//! The 3D renderer's folder (`engine.renderer`) as a launch with `display.acceleration` checks it: built by `tools/natemu-setup renderer`
+//! The 3D renderer's folder (`engine.renderer`) as a launch with `display.acceleration` checks it: built by `tools/workspace build`
 //! (tools/renderer/build.sh) from the versions in `renderer.pins`, which the build copies into the folder and this natemu has inside,
 //! so that a renderer left from another natemu is named instead of failing in the guest. [`super::venus`] uses it.
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ const PINS: &str = include_str!("renderer.pins");
 pub const WINDOW_MIB: u64 = 4096;
 const KOSMICKRISP: &str = "kosmickrisp";
 const MOLTENVK: &str = "moltenvk";
-const BUILD: &str = "tools/natemu-setup renderer";
+const BUILD: &str = "tools/workspace config graphics.enabled=true";
 
 /// `display.acceleration.backend`: the Mac's Vulkan driver.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

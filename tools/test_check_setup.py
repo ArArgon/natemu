@@ -62,13 +62,28 @@ class SetupChecks(unittest.TestCase):
             "brew install cmake pkgconf uv nasm container",
         ])
 
+    def test_the_list_is_grouped_and_says_how_to_fix_each_miss(self):
+        res = check_setup.CheckResult(items=[
+            check_setup.CheckItem("nasm", False, "not found", group="tests", brew_pkg="nasm"),
+            check_setup.CheckItem("clang", True, "/usr/bin/clang", hint="xcode-select --install"),
+            check_setup.CheckItem("container (Apple)", True, "not started", group="graphics", hint="container system start", warn=True),
+        ])
+        self.assertEqual(res.lines(), [
+            "natemu", "  ✓ clang: /usr/bin/clang",
+            "3D graphics", "  ! container (Apple): not started", "      container system start",
+            "Tests", "  ✗ nasm: not found", "      brew install nasm",
+        ])
+        self.assertEqual(res.lines("build", "tests", found=False), ["Tests", "  ✗ nasm: not found", "      brew install nasm"])
+        self.assertTrue(res.build_ok())
+        self.assertFalse(res.ok())
+
     def test_check_all_includes_tests_only_when_requested(self):
         with patch.object(check_setup.shutil, "which", return_value=None), \
              patch.object(check_setup.boot_files, "find_debugfs", return_value=None), \
              patch.object(check_setup.Path, "is_file", return_value=False), \
              patch.object(check_setup.Path, "is_dir", return_value=False):
-            core = check_setup.check_all(include_tests=False, quiet=True)
-            with_tests = check_setup.check_all(include_tests=True, quiet=True)
+            core = check_setup.check_all(include_tests=False)
+            with_tests = check_setup.check_all(include_tests=True)
         labels_core = {i.label for i in core.items}
         labels_tests = {i.label for i in with_tests.items}
         self.assertIn("cmake", labels_core)
@@ -78,6 +93,7 @@ class SetupChecks(unittest.TestCase):
         self.assertIn("nasm", labels_tests)
         self.assertIn("container (Apple)", labels_tests)
         self.assertIn("zstd", labels_tests)
+        self.assertTrue({"iasl", "dtc"} <= labels_tests)
 
 
 if __name__ == "__main__":

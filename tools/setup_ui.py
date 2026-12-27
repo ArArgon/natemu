@@ -4,7 +4,7 @@
 #     "textual==3.1.0",
 # ]
 # ///
-"""Textual guided setup UI for tools/natemu-setup (collects choices and writes JSON)."""
+"""Textual guided setup UI for tools/workspace (collects choices and writes JSON)."""
 from __future__ import annotations
 
 import argparse
@@ -21,7 +21,6 @@ TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
-import check_setup
 import setup_lib
 
 BUS_OPTIONS_KERNEL: List[Tuple[str, str]] = [
@@ -148,34 +147,44 @@ class SetupApp(App):
         self.mode = mode
         self.initial_workspace = workspace
         self.result_file = result_file
-        self.prereqs = check_setup.check_all(include_tests=False, quiet=True)
+        self.graphics = setup_lib.read_settings(workspace)["graphics.enabled"]
+        self.prereqs = self._check() if mode != "vm" else None
         self.has_qemu_img = bool(setup_lib.find_qemu_img())
-        self.selected_kind = "debian"
+        self.selected_kind = "skip" if self.mode == "config" else "debian"
         self._syncing = False
 
+    def _check(self):
+        """What this Mac has and lacks, with 3D's needs in it, so that ticking 3D shows them at once."""
+        return setup_lib.check(setup_lib.REPO, self.initial_workspace, graphics=True)
+
+    def _show_prereqs(self) -> None:
+        box, graphics = self.query_one("#prereq", Static), self.query_one("#set-3d", Checkbox).value
+        groups = ("build", "guided", "vms", *(["graphics"] if graphics else []))
+        lines = self.prereqs.lines(*groups, found=False)
+        if not self.prereqs.build_ok():
+            lines.append("natemu cannot be built without what is marked ✗ under natemu.")
+        elif graphics and self.prereqs.missing("graphics"):
+            lines.append("You can go on: 3D graphics is left out until what is marked ✗ is there.")
+        box.update("\n".join(["This Mac has everything needed." if not self.prereqs.missing(*groups) else "Something is missing:", *lines]))
+        box.set_class(bool(self.prereqs.missing(*groups)), "bad")
+
     def compose(self) -> ComposeResult:
-        title = "natemu Guided Setup" if self.mode == "init" else "natemu New VM"
+        title = {"init": "natemu Guided Setup", "config": "natemu Settings", "vm": "natemu New VM"}[self.mode]
         yield Header(show_clock=False)
         with VerticalScroll(id="body"):
             yield Static(title, classes="section-title")
-            if self.prereqs.build_ok():
-                yield Static("Prerequisites: all build tools found.", id="prereq")
-            else:
-                fixes = "  |  ".join(self.prereqs.fix_commands(include_tests=False))
-                yield Static(
-                    "Missing build prerequisites: "
-                    + ", ".join(self.prereqs.missing_build)
-                    + (f"\nRun first: {fixes}" if fixes else ""),
-                    id="prereq",
-                    classes="bad",
-                )
-
             if self.mode == "init":
                 yield Label("Workspace directory", classes="section-title")
                 yield Static("Holds built binaries (bin/, lib/), shared images (resources/), and VMs (vms/).", classes="hint")
                 yield Input(value=str(self.initial_workspace), id="ws-input")
+            if self.mode != "vm":
+                yield Label("3D graphics", classes="section-title")
+                yield Static("Programs in Linux guests draw on the Mac's GPU. Building its part takes several minutes more.", classes="hint")
+                yield Checkbox("I want 3D graphics", value=self.graphics, id="set-3d")
+                yield Label("What this Mac has", classes="section-title")
+                yield Static("", id="prereq", markup=False)
 
-            yield Label("VM type", classes="section-title")
+            yield Label("VM type", id="kind-label", classes="section-title")
             with RadioSet(id="kind-select"):
                 yield RadioButton("Debian 13 cloud image (direct Linux boot)", value=True, id="kind-debian")
                 yield RadioButton("Install from an ISO (UEFI — Linux or Windows)", id="kind-iso")
@@ -261,10 +270,16 @@ class SetupApp(App):
             yield Static("", id="error")
             with Horizontal(id="actions"):
                 yield Button("Cancel", id="btn-cancel")
-                yield Button("Start" if self.mode == "init" else "Create VM", variant="primary", id="btn-ok")
+                if self.mode != "vm":
+                    yield Button("Check again", id="btn-check")
+                yield Button({"init": "Start", "config": "Save", "vm": "Create VM"}[self.mode], variant="primary", id="btn-ok")
         yield Footer()
 
     def on_mount(self) -> None:
+        if self.mode != "vm":
+            self._show_prereqs()
+        if self.mode == "config":
+            self.query_one("#kind-label").display = self.query_one("#kind-select").display = False
         self._sync_visibility()
 
     def _apply_display_defaults(self, display_val: str) -> None:
@@ -345,7 +360,9 @@ class SetupApp(App):
     def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
         if self._syncing:
             return
-        if event.checkbox.id == "vm-net":
+        if event.checkbox.id == "set-3d":
+            self._show_prereqs()
+        elif event.checkbox.id == "vm-net":
             self._sync_visibility()
 
     def _sync_visibility(self) -> None:
@@ -378,13 +395,16 @@ class SetupApp(App):
         if event.button.id == "btn-cancel":
             self.exit(130, return_code=130)
             return
+        if event.button.id == "btn-check":
+            self.prereqs = self._check()
+            self._show_prereqs()
         if event.button.id == "btn-ok":
             self._submit()
 
     def _submit(self) -> None:
         err = self.query_one("#error", Static)
         if self.mode == "init" and not self.prereqs.build_ok():
-            err.update("Missing build prerequisites above. Exit and install them first.")
+            err.update("natemu needs what is marked ✗ above. Install it, then choose Check again.")
             return
 
         ws = (
@@ -507,13 +527,15 @@ class SetupApp(App):
             return
 
         payload = {"workspace": str(ws), "vm": vm_payload}
+        if self.mode != "vm":
+            payload["settings"] = {"graphics.enabled": self.query_one("#set-3d", Checkbox).value}
         self.result_file.write_text(json.dumps(payload), encoding="utf-8")
         self.exit(0, return_code=0)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Guided Textual UI for natemu-setup.")
-    parser.add_argument("mode", choices=("init", "vm"))
+    parser = argparse.ArgumentParser(description="Guided Textual UI for tools/workspace.")
+    parser.add_argument("mode", choices=("init", "config", "vm"))
     parser.add_argument("--workspace", default=str(setup_lib.DEFAULT_WORKSPACE))
     parser.add_argument("--result-file", required=True)
     args = parser.parse_args()

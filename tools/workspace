@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+"""Make and look after a natemu workspace: its settings, its build and its VMs (Python 3.9+, stdlib only)."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+from typing import List, Optional
+
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import setup_lib
+
+
+def _ask(question: str) -> Optional[bool]:
+    """Yes or no, yes by default; None without a terminal."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return None
+    return input(f"{question} [Y/n] ").strip().lower() in ("", "y", "yes")
+
+
+def _finish_three_d(repo: Path, ws: Path) -> None:
+    """After a VM with 3D was made: natemu does not start it without the Mac's part, so offer to turn 3D on and build it."""
+    print("3D needs a few steps inside the Linux guest too: docs/guide/graphics.md")
+    if setup_lib.read_settings(ws)["graphics.enabled"] and setup_lib.renderer_is_current(repo, ws):
+        return
+    print("The Mac's side of 3D is not built yet, and the VM does not start without it.")
+    if _ask("Build it now? It takes several minutes."):
+        setup_lib.write_settings(ws, {"graphics.enabled": True})
+        _fail_if(setup_lib.build_graphics(repo, ws, setup_lib.check(repo, ws)))
+    else:
+        print(f"Before you start the VM, run:\n  {setup_lib.command(repo, ws, 'config graphics.enabled=true')}")
+
+
+def _fail_if(problem: Optional[str]) -> None:
+    if problem:
+        raise setup_lib.SetupError(problem)
+
+
+def _config(repo: Path, ws: Path, args: argparse.Namespace) -> None:
+    setup_lib.require_workspace(ws)
+    if args.show:
+        print(f"# {ws / 'workspace.toml'}")
+        for key, value in setup_lib.read_settings(ws).items():
+            print(f"{key} = {setup_lib.format_toml_value(value)}")
+        return
+    if args.settings:
+        settings = dict(setup_lib.parse_setting(s) for s in args.settings)
+    elif sys.stdin.isatty() and sys.stdout.isatty():
+        settings = _run_guided_ui("config", workspace=ws)["settings"]
+    else:
+        raise setup_lib.SetupError("the questions need a terminal; without one: tools/workspace config KEY=VALUE, or config --show")
+    setup_lib.write_settings(ws, settings)
+    print(f"Saved in {ws / 'workspace.toml'}: " + ", ".join(f"{k} = {setup_lib.format_toml_value(v)}" for k, v in settings.items()))
+    if args.build if args.build is not None else _ask("Build now?"):
+        _fail_if(setup_lib.build(repo, ws))
+    else:
+        print(f"To build what the settings ask for, run:\n  {setup_lib.command(repo, ws, 'build')}")
+
+
+def _dispatch_vm(ws: Path, choice: dict) -> None:
+    kind = choice.get("kind")
+    if kind == "skip":
+        return
+    common = {
+        "ram": choice.get("ram") or "4G",
+        "vcpus": int(choice.get("vcpus") or 4),
+        "snapshot": bool(choice.get("snapshot", False)),
+        "net": bool(choice.get("net", True)),
+        "display": choice.get("display"),
+        "three_d": bool(choice.get("three_d", False)),
+        "tablet": choice.get("tablet"),
+        "audio": choice.get("audio"),
+        "control_socket": choice.get("control_socket"),
+        "fp": choice.get("fp") or "fast",
+        "hyperv": choice.get("hyperv", True),
+    }
+    if "forwards" in choice:
+        common["forwards"] = choice["forwards"]
+    else:
+        ssh = choice.get("ssh_port")
+        common["ssh_port"] = int(ssh) if ssh else None
+
+    if kind == "debian":
+        setup_lib.create_debian_vm(
+            ws,
+            choice.get("name") or "debian",
+            disk_size=choice.get("disk_size") or "16G",
+            disk_bus=choice.get("disk_bus") or "virtio",
+            disk_format=choice.get("disk_format") or "raw",
+            **common,
+        )
+    elif kind == "iso":
+        setup_lib.create_iso_vm(
+            ws,
+            choice["name"],
+            choice["iso"],
+            disk_size=choice.get("disk_size") or "20G",
+            disk_bus=choice.get("disk_bus") or "virtio",
+            disk_format=choice.get("disk_format") or None,
+            iso_media=choice.get("iso_media") or "cdrom",
+            driver_iso=choice.get("driver_iso") or None,
+            uefi=choice.get("uefi") or None,
+            **common,
+        )
+    elif kind == "disk":
+        setup_lib.create_disk_vm(
+            ws,
+            choice["name"],
+            choice["disk"],
+            disk_bus=choice.get("disk_bus") or "virtio",
+            disk_mode=choice.get("disk_mode") or "use",
+            driver_iso=choice.get("driver_iso") or None,
+            uefi=choice.get("uefi") or None,
+            **common,
+        )
+    elif kind == "template":
+        setup_lib.create_template_vm(ws, choice.get("name") or "my-vm")
+    else:
+        raise setup_lib.SetupError(f"unknown VM setup choice: {kind!r}")
+
+
+def _run_guided_ui(mode: str, *, workspace: Optional[Path] = None) -> dict:
+    uv = shutil.which("uv")
+    if not uv:
+        hint = {
+            "init": "tools/workspace init ~/natemu-workspace --no-guide",
+            "config": "tools/workspace config KEY=VALUE",
+            "vm": "tools/workspace vm debian|iso|disk|template",
+        }[mode]
+        raise setup_lib.SetupError(
+            f"The guided pages need uv: brew install uv\n"
+            f"Install it, or do without the pages: {hint}"
+        )
+    ui_script = TOOLS_DIR / "setup_ui.py"
+    fd, tmp_name = tempfile.mkstemp(prefix="natemu-ui-", suffix=".json")
+    os.close(fd)
+    result_path = Path(tmp_name)
+    try:
+        cmd = [uv, "run", "--script", str(ui_script), mode, "--result-file", str(result_path)]
+        if workspace is not None:
+            cmd.extend(["--workspace", str(workspace)])
+        r = subprocess.run(cmd)
+        if r.returncode != 0:
+            raise setup_lib.SetupError("Setup cancelled.")
+        return json.loads(result_path.read_text(encoding="utf-8"))
+    finally:
+        result_path.unlink(missing_ok=True)
+
+
+def _add_common_vm_args(p: argparse.ArgumentParser, *, default_display: str, default_ssh: Optional[int]) -> None:
+    p.add_argument("--ram", default="4G", help="guest RAM size (default: 4G)")
+    p.add_argument("--vcpus", type=int, default=4, help="number of vCPUs (default: 4)")
+    p.add_argument(
+        "--display",
+        choices=setup_lib.DISPLAY_DEVICES,
+        default=default_display,
+        help=f"display device (default: {default_display})",
+    )
+    p.add_argument("--3d", dest="three_d", action="store_true", help="3D graphics for a Linux guest on the Mac's GPU; needs --display virtio-gpu (see docs/guide/graphics.md)")
+    p.add_argument("--no-display", action="store_true", help="headless serial only (shorthand for --display none)")
+    p.add_argument(
+        "--tablet",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="virtio absolute tablet pointer (default: enabled when display is on)",
+    )
+    p.add_argument(
+        "--audio",
+        choices=setup_lib.AUDIO_DEVICES,
+        default=None,
+        help="sound card: hda or none (default: hda when display is on)",
+    )
+    p.add_argument(
+        "--viewer",
+        dest="control_socket",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="emit [control] socket = vm.sock for natemu-viewer / control API (default: enabled when display is on)",
+    )
+    p.add_argument(
+        "--snapshot",
+        action="store_true",
+        help="throwaway root disk (discard guest writes on exit)",
+    )
+    p.add_argument(
+        "--no-net",
+        action="store_true",
+        help="disable user-mode NAT networking",
+    )
+    p.add_argument(
+        "--forward",
+        action="append",
+        dest="forwards",
+        help="port forward [tcp|udp:]HOST:GUEST (repeatable or comma-separated)",
+    )
+    ssh_help = (
+        f"host SSH forward port, 0 to disable (default: {default_ssh})"
+        if default_ssh is not None
+        else "optional host port to forward to guest port 22"
+    )
+    p.add_argument("--ssh-port", type=int, default=default_ssh, help=ssh_help)
+    p.add_argument(
+        "--fp",
+        choices=setup_lib.FP_MODES,
+        default="fast",
+        help="floating-point mode: fast or accurate (default: fast)",
+    )
+    p.add_argument(
+        "--hyperv",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Hyper-V enlightenments (default: enabled; use --no-hyperv for Windows 7 UEFI SMP)",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ws_parent = argparse.ArgumentParser(add_help=False)
+    ws_parent.add_argument(
+        "--path",
+        dest="workspace",
+        default=argparse.SUPPRESS,
+        help="use this workspace for this one command (default: the remembered one)",
+    )
+
+    def add(group, name: str, help: str) -> argparse.ArgumentParser:
+        return group.add_parser(name, parents=[ws_parent], help=help, description=help[0].upper() + help[1:] + ".")
+
+    parser = argparse.ArgumentParser(
+        prog="tools/workspace",
+        parents=[ws_parent],
+        description="Set up a natemu workspace, choose what it has, build and update it, and create VMs.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = add(sub, "init", "create a workspace: a few questions, the build and, if you like, a first VM")
+    p_init.add_argument("path", nargs="?", help=f"workspace directory (default: {setup_lib.DEFAULT_WORKSPACE})")
+    p_init.add_argument("--no-guide", action="store_true", help="ask nothing: build natemu, turn nothing extra on, create no VM")
+    p_init.add_argument("--debug", action="store_true", help="build debug Rust binaries instead of release")
+
+    p_path = add(sub, "path", "print the remembered workspace, or switch to another existing one")
+    p_path.add_argument("dir", nargs="?", metavar="DIR", help="the workspace to remember from now on")
+
+    p_config = add(sub, "config", "ask the settings questions again, or change or show settings; then offer to build")
+    p_config.add_argument("settings", nargs="*", metavar="KEY=VALUE",
+                          help="set this and ask no questions: " + "; ".join(f"{k}=true|false ({what})" for k, what in setup_lib.SETTINGS.items()))
+    p_config.add_argument("--show", action="store_true", help="print all settings and change nothing")
+    p_config.add_argument("--build", action=argparse.BooleanOptionalAction, default=None, help="build afterwards, or do not, without asking")
+
+    p_build = add(sub, "build", "check what this Mac needs, then build natemu and what the settings ask for")
+    p_build.add_argument("--debug", action="store_true", help="build debug Rust binaries instead of release")
+
+    p_update = add(sub, "update", "pull the newest natemu (or check out --rev), then build")
+    p_update.add_argument("--rev", help="git branch, tag, or commit to check out instead of pulling")
+    p_update.add_argument("--debug", action="store_true", help="build debug Rust binaries instead of release")
+
+    p_check = add(sub, "check", "list what this Mac has and lacks for the current settings (installs nothing)")
+    p_check.add_argument("--tests", action="store_true", help="also check what natemu's own tests need")
+
+    p_vm = add(sub, "vm", "create a VM inside the workspace (guided when run without a subcommand)")
+    vm_sub = p_vm.add_subparsers(dest="vm_kind")
+
+    p_deb = add(vm_sub, "debian", "create a Debian 13 cloud VM (raw clone or qcow2 overlay)")
+    p_deb.add_argument("name", nargs="?", default="debian", help="VM name (default: debian)")
+    p_deb.add_argument("--disk-size", default="16G", help="virtual disk size for raw clones (default: 16G)")
+    p_deb.add_argument("--disk-bus", choices=setup_lib.DISK_BUSES_KERNEL, default="virtio", help="storage controller: virtio (PCI), mmio, or sata (default: virtio)")
+    p_deb.add_argument("--disk-format", choices=setup_lib.DISK_FORMATS, default="raw", help="raw (APFS clone) or qcow2 (thin overlay on base) (default: raw)")
+    _add_common_vm_args(p_deb, default_display="none", default_ssh=2222)
+
+    p_iso = add(vm_sub, "iso", "create a UEFI VM to install from an ISO")
+    p_iso.add_argument("name", help="VM name")
+    p_iso.add_argument("--iso", required=True, help="path to the installer ISO")
+    p_iso.add_argument("--driver-iso", help="optional second CD-ROM ISO (e.g. virtio-win.iso)")
+    p_iso.add_argument("--iso-media", choices=setup_lib.ISO_MEDIA_KINDS, default="cdrom", help="how to attach installer ISO: cdrom (SATA ATAPI) or disk (virtio) (default: cdrom)")
+    p_iso.add_argument("--disk-size", default="20G", help="target virtual disk size (default: 20G)")
+    p_iso.add_argument("--disk-bus", choices=setup_lib.DISK_BUSES_UEFI, default="virtio", help="root disk controller: virtio or sata (default: virtio)")
+    p_iso.add_argument("--disk-format", choices=setup_lib.DISK_FORMATS, default=None, help="target disk format: qcow2 (thin-provisioned) or raw (default: qcow2 if qemu-img is installed, else raw)")
+    p_iso.add_argument("--uefi", help="path to OVMF.fd or CODE,VARS (auto-detected if omitted)")
+    _add_common_vm_args(p_iso, default_display="virtio-gpu", default_ssh=None)
+
+    p_disk = add(vm_sub, "disk", "create a UEFI VM from an existing disk image (qcow2 or raw)")
+    p_disk.add_argument("name", help="VM name")
+    p_disk.add_argument("--disk", required=True, help="path to existing .qcow2 or .raw disk image")
+    p_disk.add_argument("--disk-mode", choices=setup_lib.DISK_IMPORT_MODES, default="use", help="use in place, create thin qcow2 overlay, or copy into VM folder (default: use)")
+    p_disk.add_argument("--disk-bus", choices=setup_lib.DISK_BUSES_UEFI, default="virtio", help="root disk controller: virtio or sata (default: virtio)")
+    p_disk.add_argument("--driver-iso", help="optional CD-ROM ISO (e.g. virtio-win.iso)")
+    p_disk.add_argument("--uefi", help="path to OVMF.fd or CODE,VARS (auto-detected if omitted)")
+    _add_common_vm_args(p_disk, default_display="virtio-gpu", default_ssh=None)
+
+    p_tpl = add(vm_sub, "template", "write a starter vm.toml without downloading anything")
+    p_tpl.add_argument("name", nargs="?", default="my-vm", help="VM name (default: my-vm)")
+
+    return parser
+
+
+def _resolve_cli_forwards(args: argparse.Namespace) -> List[str]:
+    ssh = args.ssh_port if args.ssh_port else None
+    if args.forwards:
+        return setup_lib.parse_forwards(args.forwards, ssh_port=ssh)
+    return setup_lib.parse_forwards(ssh_port=ssh)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    ws_arg = getattr(args, "workspace", None)
+    repo = setup_lib.REPO
+
+    try:
+        known_ws = bool(ws_arg) or setup_lib.read_saved_workspace(repo) is not None
+        if args.command == "check":
+            ws = setup_lib.resolve_workspace(repo, ws_arg, allow_repo_fallback=True)[0] if known_ws else None
+            res = setup_lib.check(repo, ws, tests=args.tests)
+            print(f"For the workspace {ws}" if ws else "There is no workspace yet, so this is for natemu alone, without 3D graphics.")
+            print("\n".join(res.lines()))
+            fixes = res.fix_commands(include_tests=args.tests)
+            print("\nMissing. To get it all:\n" + "\n".join(f"  {c}" for c in fixes) if not res.ok() else "\nEverything needed is there.")
+            return 0 if res.ok() else 1
+
+        if args.command == "path":
+            if args.dir and ws_arg:
+                parser.error("path DIR and --path: give one of them")
+            print(setup_lib.switch_workspace(repo, args.dir) if args.dir else setup_lib.resolve_workspace(repo, ws_arg)[0])
+            return 0
+
+        if args.command == "config":
+            if args.show and (args.settings or args.build is not None):
+                parser.error("config --show changes nothing: use it alone")
+            _config(repo, setup_lib.resolve_workspace(repo, ws_arg)[0], args)
+            return 0
+
+        if args.command == "init":
+            initial_ws = Path(args.path or ws_arg or setup_lib.DEFAULT_WORKSPACE).expanduser()
+            if not args.no_guide and sys.stdin.isatty() and sys.stdout.isatty():
+                choice = _run_guided_ui("init", workspace=initial_ws)
+                ws = setup_lib.init_workspace(repo, Path(choice["workspace"]))
+                setup_lib.write_settings(ws, choice["settings"])
+                problem = setup_lib.build(repo, ws, debug=args.debug)
+                _dispatch_vm(ws, choice["vm"])
+                if choice["vm"].get("three_d") and not problem:
+                    _finish_three_d(repo, ws)
+                _fail_if(problem)
+            else:
+                ws = setup_lib.init_workspace(repo, initial_ws)
+                _fail_if(setup_lib.build(repo, ws, debug=args.debug))
+                print(f"\nWorkspace ready at {ws}. Create a VM with:\n  tools/workspace vm debian")
+            return 0
+
+        if args.command == "build":
+            ws, note = setup_lib.resolve_workspace(repo, ws_arg, allow_repo_fallback=True)
+            _fail_if(setup_lib.build(repo, ws, debug=args.debug, is_workspace=known_ws, source_note=note))
+            return 0
+
+        if args.command == "update":
+            setup_lib.update_and_reexec(repo, rev=args.rev, workspace=ws_arg, debug=args.debug)
+            return 0
+
+        if args.command == "vm":
+            ws, _ = setup_lib.resolve_workspace(repo, ws_arg, allow_repo_fallback=False)
+            if args.vm_kind is None:
+                if not (sys.stdin.isatty() and sys.stdout.isatty()):
+                    parser.parse_args(["vm", "--help"])
+                    return 2
+                choice = _run_guided_ui("vm", workspace=ws)
+                _dispatch_vm(ws, choice["vm"])
+                if choice["vm"].get("three_d"):
+                    _finish_three_d(repo, ws)
+                return 0
+            if args.vm_kind == "template":
+                setup_lib.create_template_vm(ws, args.name)
+                return 0
+
+            display = "none" if args.no_display else args.display
+            common = {
+                "ram": args.ram,
+                "vcpus": args.vcpus,
+                "snapshot": args.snapshot,
+                "net": not args.no_net,
+                "forwards": _resolve_cli_forwards(args),
+                "display": display,
+                "three_d": args.three_d,
+                "tablet": args.tablet,
+                "audio": args.audio,
+                "control_socket": args.control_socket,
+                "fp": args.fp,
+                "hyperv": args.hyperv,
+            }
+            if args.vm_kind == "debian":
+                setup_lib.create_debian_vm(
+                    ws,
+                    args.name,
+                    disk_size=args.disk_size,
+                    disk_bus=args.disk_bus,
+                    disk_format=args.disk_format,
+                    **common,
+                )
+            elif args.vm_kind == "iso":
+                setup_lib.create_iso_vm(
+                    ws,
+                    args.name,
+                    args.iso,
+                    disk_size=args.disk_size,
+                    disk_bus=args.disk_bus,
+                    disk_format=args.disk_format,
+                    iso_media=args.iso_media,
+                    driver_iso=args.driver_iso,
+                    uefi=args.uefi,
+                    **common,
+                )
+            elif args.vm_kind == "disk":
+                setup_lib.create_disk_vm(
+                    ws,
+                    args.name,
+                    args.disk,
+                    disk_bus=args.disk_bus,
+                    disk_mode=args.disk_mode,
+                    driver_iso=args.driver_iso,
+                    uefi=args.uefi,
+                    **common,
+                )
+            if args.three_d:
+                _finish_three_d(repo, ws)
+            return 0
+    except setup_lib.SetupError as exc:
+        print(f"workspace: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(line_buffering=True)     # in order with the builds' own output, and nothing lost when `update` starts the new version
+    raise SystemExit(main())

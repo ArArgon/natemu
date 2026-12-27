@@ -63,7 +63,7 @@ pub fn hv(code: i32, operation: &str) -> Result<()> {
     } else if code as u32 == HV_DENIED {
         Err(format!(
             "{operation}: {:#x} (HV_DENIED: missing com.apple.security.hypervisor entitlement; \
-             rebuild with tools/natemu-setup build or sign with: \
+             rebuild with tools/workspace build or sign with: \
              codesign --force --sign - --entitlements crates/host/entitlements.plist <binary>)",
             code as u32
         ))

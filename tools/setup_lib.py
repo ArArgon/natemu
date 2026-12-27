@@ -1,10 +1,12 @@
-"""Core workspace, build, update, and VM creation helpers for tools/natemu-setup (Python 3.9+, stdlib only)."""
+"""Core workspace, build, update, and VM creation helpers for tools/workspace (Python 3.9+, stdlib only)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -35,17 +37,14 @@ ISO_MEDIA_KINDS = ("cdrom", "disk")
 FP_MODES = ("fast", "accurate")
 _FORWARD_RE = re.compile(r"^(?:(tcp|udp):)?([0-9]+):([0-9]+)$")
 
-RENDERER_PINS = "crates/host/src/display/renderer.pins"
-# Run by the test framework's Python: the build, after a check of the tools it needs.
-RENDERER_BUILD = """
+# What `config` asks and sets, kept in workspace.toml: [graphics] enabled is "graphics.enabled".
+SETTINGS = {"graphics.enabled": "3D graphics: guests draw on the Mac's GPU"}
+# Run by the test framework's Python, which has the renderer's recipe and the one list of what it is made from.
+RENDERER = """
 import sys
-from testkit import artifacts, prepare, resources, uses
-kind = sys.argv[1]
-local = artifacts.container_builder() == 'local'
-gone = [f'{n}: {why}; install it with: {uses.install(d)}' for n, d in uses.tools().items()
-        if kind in d.get('used_by', []) and (local or n != 'container') and (why := uses.absent(d))]
-if gone: sys.exit('Missing on this Mac:\\n  ' + '\\n  '.join(gone))
-try: print(artifacts.renderer() if kind == 'renderer' else artifacts.renderer_moltenvk())
+from testkit import artifacts, prepare, resources
+what, kind = sys.argv[1:]
+try: print(artifacts.renderer_key(kind) if what == 'key' else artifacts.resolve(kind)[0])
 except (prepare.BuildFailure, resources.Unpreparable) as e: sys.exit(str(e))
 """
 
@@ -76,22 +75,28 @@ def _strip_comment(line: str) -> str:
     return line
 
 
+_STRING = r'"(?:[^"\\]|\\.)*"|\'[^\']*\''
+_ESCAPES = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\"}
+
+
 def _parse_scalar_or_list(raw: str) -> Any:
     val = raw.strip()
     if val in ("true", "false"):
         return val == "true"
-    if val.startswith('"') and val.endswith('"'):
-        return bytes(val[1:-1], "utf-8").decode("unicode_escape")
-    if val.startswith("'") and val.endswith("'"):
-        return val[1:-1]
-    if re.fullmatch(r"-?\d+", val):
+    if re.fullmatch(_STRING, val):
+        if val[0] == "'":
+            return val[1:-1]
+        return re.sub(r"\\(?:u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|(.))",
+                      lambda m: _ESCAPES[m[3]] if m[3] else chr(int(m[1] or m[2], 16)), val[1:-1])
+    if re.fullmatch(r"[+-]?\d+", val):
         return int(val)
     if val.startswith("[") and val.endswith("]"):
-        inner = val[1:-1].strip()
-        if not inner:
-            return []
-        return [_parse_scalar_or_list(part) for part in inner.split(",")]
-    return val
+        item = rf"(?:{_STRING}|[^,\"'])+"
+        items = re.findall(item, val[1:-1])
+        if re.sub(item, "", val[1:-1]).strip(","):
+            raise ValueError(val)
+        return [_parse_scalar_or_list(item) for item in items if item.strip()]
+    raise ValueError(val)
 
 
 def load_toml(text: str) -> Dict[str, Any]:
@@ -100,7 +105,7 @@ def load_toml(text: str) -> Dict[str, Any]:
         return tomllib.loads(text)
     root: Dict[str, Any] = {}
     cur: Dict[str, Any] = root
-    for raw_line in text.splitlines():
+    for n, raw_line in enumerate(text.splitlines(), 1):
         line = _strip_comment(raw_line).strip()
         if not line:
             continue
@@ -114,10 +119,20 @@ def load_toml(text: str) -> Dict[str, Any]:
                     cur[part] = nxt
                 cur = nxt
             continue
-        if "=" in line:
-            k, v = line.split("=", 1)
+        k, _, v = line.partition("=")
+        try:
             cur[k.strip()] = _parse_scalar_or_list(v)
+        except (ValueError, KeyError):     # never guess: the file is written back
+            raise ValueError(f"line {n}: {line}: Python before 3.11 reads only simple settings here") from None
     return root
+
+
+def _load_file(path: Path) -> Dict[str, Any]:
+    """The file's settings; none when there is no file."""
+    try:
+        return load_toml(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    except ValueError as exc:
+        raise SetupError(f"{path}: {exc}") from None
 
 
 def format_toml_value(value: Any) -> str:
@@ -126,7 +141,7 @@ def format_toml_value(value: Any) -> str:
     if isinstance(value, int):
         return str(value)
     if isinstance(value, str):
-        return json.dumps(value)
+        return json.dumps(value, ensure_ascii=False)
     if isinstance(value, list):
         return "[" + ", ".join(format_toml_value(v) for v in value) + "]"
     raise SetupError(f"unsupported TOML value: {value!r}")
@@ -354,10 +369,7 @@ def repo_config_path(repo: Path) -> Path:
 
 
 def read_saved_workspace(repo: Path) -> Optional[Path]:
-    cfg = repo_config_path(repo)
-    if not cfg.is_file():
-        return None
-    data = load_toml(cfg.read_text(encoding="utf-8"))
+    data = _load_file(repo_config_path(repo))
     ws = data.get("build", {}).get("workspace") if isinstance(data.get("build"), dict) else None
     if not ws:
         return None
@@ -366,9 +378,7 @@ def read_saved_workspace(repo: Path) -> Optional[Path]:
 
 def save_workspace(repo: Path, workspace: Path) -> None:
     cfg = repo_config_path(repo)
-    data: Dict[str, Any] = {}
-    if cfg.is_file():
-        data = load_toml(cfg.read_text(encoding="utf-8"))
+    data = _load_file(cfg)
     build = data.get("build")
     if not isinstance(build, dict):
         build = {}
@@ -384,19 +394,19 @@ def resolve_workspace(
     allow_repo_fallback: bool = False,
 ) -> Tuple[Path, str]:
     if cli_workspace:
-        return Path(cli_workspace).expanduser().resolve(), "from --workspace"
+        return Path(cli_workspace).expanduser().resolve(), "from --path"
     saved = read_saved_workspace(repo)
     if saved is not None:
         if not saved.is_dir():
             raise SetupError(
                 f"Configured workspace does not exist: {saved}\n"
-                f"Run 'tools/natemu-setup init {saved}' or pass --workspace PATH."
+                f"Run 'tools/workspace init {saved}', switch to another with 'tools/workspace path DIR', or pass --path PATH."
             )
         return saved.resolve(), "from .natemu/config.toml"
     if allow_repo_fallback:
         return (repo / "build").resolve(), "repo build/ (no workspace configured)"
     raise SetupError(
-        "No workspace configured. Run 'tools/natemu-setup init PATH' or pass --workspace PATH."
+        "No workspace configured. Run 'tools/workspace init PATH' or pass --path PATH."
     )
 
 
@@ -411,11 +421,55 @@ def init_workspace(repo: Path, workspace: Path) -> Path:
     return ws
 
 
+def require_workspace(ws: Path) -> Path:
+    if not (ws / "workspace.toml").is_file():
+        raise SetupError(f"{ws} is not a workspace. Make one there with: tools/workspace init {shlex.quote(str(ws))}")
+    return ws
+
+
+def switch_workspace(repo: Path, folder: str) -> Path:
+    ws = require_workspace(Path(folder).expanduser().resolve())
+    save_workspace(repo, ws)
+    return ws
+
+
+def command(repo: Path, workspace: Path, rest: str) -> str:
+    """The command line that does `rest` for this workspace: with --path unless it is the remembered one."""
+    saved = read_saved_workspace(repo)
+    path = "" if saved and saved.resolve() == workspace.resolve() else f"--path {shlex.quote(str(workspace))} "
+    return f"tools/workspace {path}{rest}"
+
+
+def read_settings(workspace: Path) -> Dict[str, Any]:
+    """Every setting of SETTINGS. A workspace from before there were settings has 3D on if it has a 3D renderer."""
+    enabled = _load_file(workspace / "workspace.toml").get("graphics", {}).get("enabled")
+    if enabled is None:
+        enabled = (workspace / "lib" / "renderer").is_dir()
+    if not isinstance(enabled, bool):
+        raise SetupError(f"{workspace / 'workspace.toml'}: graphics.enabled is true or false, not {enabled!r}")
+    return {"graphics.enabled": enabled}
+
+
+def parse_setting(text: str) -> Tuple[str, Any]:
+    key, eq, value = (part.strip() for part in text.partition("="))
+    if key not in SETTINGS:
+        raise SetupError(f"no setting {key!r}; there is: {', '.join(SETTINGS)}")
+    if not eq or value not in ("true", "false"):
+        raise SetupError(f"{key} is true or false: {key}=true")
+    return key, value == "true"
+
+
+def write_settings(workspace: Path, settings: Dict[str, Any]) -> None:
+    data = _load_file(workspace / "workspace.toml")
+    for key, value in settings.items():
+        table, name = key.split(".")
+        data.setdefault(table, {})[name] = value
+    _atomic_write_text(workspace / "workspace.toml", dump_simple_toml(data))
+
+
 def write_workspace_manifest(workspace: Path, *, profile: str, commit: str) -> None:
     manifest = workspace / "workspace.toml"
-    data: Dict[str, Any] = {}
-    if manifest.is_file():
-        data = load_toml(manifest.read_text(encoding="utf-8"))
+    data = _load_file(manifest)
     ws_tbl = data.get("workspace")
     if not isinstance(ws_tbl, dict):
         ws_tbl = {}
@@ -458,6 +512,47 @@ def _codesign_natemu(repo: Path, binary: Path) -> None:
     _run(["codesign", "--force", "--sign", "-", "--entitlements", str(entitlements), str(binary)])
 
 
+def check(repo: Path, workspace: Optional[Path], *, graphics: Optional[bool] = None, tests: bool = False) -> check_setup.CheckResult:
+    """What this Mac has and lacks for the workspace's settings, or for `graphics` instead of its setting."""
+    if graphics is None:
+        graphics = bool(workspace) and read_settings(workspace)["graphics.enabled"]
+    res = check_setup.check_all(tests, graphics=graphics, container=_builds_linux_here(repo))
+    firmware = check_setup.CheckItem("UEFI firmware", True, "not found; only VMs that start through UEFI need it, such as one installed from an ISO",
+                                     group="vms", hint="brew install qemu", warn=True)
+    try:
+        found = find_ovmf(workspace or repo / "build")
+        firmware.detail, firmware.hint, firmware.warn = str(found.get("image") or found.get("code")), None, False
+        if found["note"]:
+            firmware.warn = True
+            firmware.detail += ": works, but its timed waits take about 42 times as long, so press Enter at its menus"
+            firmware.hint = "One without that: docs/guide/uefi-and-installers.md"
+    except SetupError:
+        pass
+    res.items.append(firmware)
+    return res
+
+
+def _builds_linux_here(repo: Path) -> bool:
+    """Whether the Linux build steps run in this Mac's `container`, not on another machine (testkit.artifacts.container_builder)."""
+    builder = os.environ.get("NATEMU_CONTAINER_BUILDER")
+    for cfg in (repo_config_path(repo), _testkit_cache_root() / "config.toml"):
+        builder = builder or _load_file(cfg).get("build", {}).get("builder")
+    return (builder or "local") == "local"
+
+
+def build(repo: Path, workspace: Path, *, debug: bool = False, is_workspace: bool = True, source_note: str = "") -> Optional[str]:
+    """Check, then build natemu and what the workspace's settings ask for. Returns why a chosen part is not there, None when all is; without
+    natemu itself it raises. `is_workspace`: False for a build into the checkout, which has no settings and gets natemu alone."""
+    chk = check(repo, workspace if is_workspace else None)
+    if chk.missing("build", "graphics"):
+        print("\n".join(chk.lines()))
+    if not chk.build_ok():
+        raise SetupError("Something natemu needs is missing (marked ✗ above). Install it, then run this again:\n"
+                         + "\n".join(f"  {c}" for c in check_setup.CheckResult(chk.missing("build")).fix_commands()))
+    build_and_install(repo, workspace, debug=debug, update_manifest=is_workspace, source_note=source_note)
+    return build_graphics(repo, workspace, chk) if is_workspace and read_settings(workspace)["graphics.enabled"] else None
+
+
 def build_and_install(
     repo: Path,
     workspace: Path,
@@ -466,14 +561,6 @@ def build_and_install(
     update_manifest: bool = True,
     source_note: str = "",
 ) -> None:
-    chk = check_setup.check_all(include_tests=False, quiet=True)
-    if not chk.build_ok():
-        fixes = "\n".join(f"  {c}" for c in chk.fix_commands(include_tests=False))
-        raise SetupError(
-            "Missing build prerequisites: " + ", ".join(chk.missing_build)
-            + (f"\nInstall them first:\n{fixes}" if fixes else "")
-        )
-
     profile = "debug" if debug else "release"
     note = f" ({source_note})" if source_note else ""
     print(f"==> Building natemu ({profile}) -> {workspace}{note}")
@@ -533,35 +620,67 @@ def build_and_install(
         write_workspace_manifest(workspace, profile=profile, commit=commit)
 
     print(f"Ready: {bin_dir / 'natemu'} (runtime + fexc in {lib_dir})")
-    if (lib_dir / "renderer").is_dir() and not renderer_is_current(repo, workspace):
-        print("==> The 3D renderer in the workspace is for another version of natemu")
-        build_renderer(repo, workspace)
+
+def _renderer_kind() -> str:
+    """With KosmicKrisp and MoltenVK's release from macOS 26 on; before it with MoltenVK alone, which needs no Linux container."""
+    return "renderer" if int(check_setup.macos_version().split(".")[0]) >= 26 else "renderer-moltenvk"
+
+
+def _framework(repo: Path, what: str) -> Optional[str]:
+    """RENDERER's answer; None when it failed, with the reason on standard error."""
+    r = subprocess.run([str(repo / "tools" / "natemu-test"), "--python", "-c", RENDERER, what, _renderer_kind()],
+                       cwd=str(repo), stdout=subprocess.PIPE, text=True)
+    return r.stdout.splitlines()[-1] if r.returncode == 0 else None
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else ""
 
 
 def renderer_is_current(repo: Path, workspace: Path) -> bool:
-    """Whether the workspace's 3D renderer was built from the commits this checkout's natemu needs."""
-    built = workspace / "lib" / "renderer" / "pins"
-    return built.is_file() and built.read_bytes() == (repo / RENDERER_PINS).read_bytes()
+    """Whether the workspace's 3D renderer is whole and made from what a build would use now. Its `fingerprint` has the framework's key of what
+    it was made from, then each file's hash and name."""
+    folder = workspace / "lib" / "renderer"
+    if not (folder / "fingerprint").is_file():
+        return False
+    key, *files = (folder / "fingerprint").read_text(encoding="utf-8").splitlines()
+    return all(_sha256(folder / name) == sha for sha, name in (f.split(" ", 1) for f in files)) and _framework(repo, "key") == key
+
+
+def build_graphics(repo: Path, workspace: Path, chk: check_setup.CheckResult) -> Optional[str]:
+    """Build the 3D renderer unless it is current. Returns why it was not built; the old one then stays."""
+    missing = chk.missing("graphics")
+    if not any(i.label.startswith("python3") for i in missing) and renderer_is_current(repo, workspace):
+        print("3D graphics: up to date")
+        return None
+    try:
+        if missing:
+            raise SetupError("something it needs is missing")
+        build_renderer(repo, workspace)
+        return None
+    except SetupError as exc:
+        old = " The one from before stays, but natemu may refuse it." if (workspace / "lib" / "renderer").is_dir() else ""
+        fixes = "".join(f"\n{line}" for line in chk.lines("graphics", found=False)[1:])
+        return f"natemu is ready, but its 3D part was not built: {exc}.{old}{fixes}\nThen run: {command(repo, workspace, 'build')}"
 
 
 def build_renderer(repo: Path, workspace: Path) -> None:
-    """The 3D renderer (`display.acceleration`), built by the test framework's recipe and copied to lib/renderer, which natemu-run passes on: with
-    KosmicKrisp and MoltenVK's release from macOS 26 on, before it with MoltenVK alone, which needs no Linux container."""
-    macos = subprocess.run(["sysctl", "-n", "kern.osproductversion"], capture_output=True, text=True, check=True).stdout.strip()
-    new = int(macos.split(".")[0]) >= 26
-    driver = "KosmicKrisp" if new else "MoltenVK"
-    print(f"==> Building the 3D renderer with {driver} for macOS {macos} (several minutes, nearly silent)", flush=True)
-    kind = "renderer" if new else "renderer-moltenvk"
-    r = subprocess.run([str(repo / "tools" / "natemu-test"), "--python", "-c", RENDERER_BUILD, kind], cwd=str(repo), stdout=subprocess.PIPE, text=True)
-    if r.returncode:
-        raise SetupError("The 3D renderer was not built; the reason is above.")
+    """The 3D renderer (`display.acceleration`), built by the test framework's recipe and copied to lib/renderer, which natemu-run passes on."""
+    driver = "KosmicKrisp" if _renderer_kind() == "renderer" else "MoltenVK"
+    print(f"==> Building the 3D part with {driver} for macOS {check_setup.macos_version()} (several minutes, nearly silent)", flush=True)
+    made = _framework(repo, "build")
+    if made is None:
+        raise SetupError("the reason is above")
     lib_dir = workspace / "lib"
     lib_dir.mkdir(parents=True, exist_ok=True)
     staged, old = lib_dir / f".renderer.{os.getpid()}", lib_dir / f".renderer-old.{os.getpid()}"
     try:
-        shutil.copytree(r.stdout.splitlines()[-1], staged)
+        shutil.copytree(made, staged)
         for p in (staged, *staged.rglob("*")):
             p.chmod(p.stat().st_mode | 0o200)     # the framework's cache is read-only
+        files = sorted(p for p in staged.rglob("*") if p.is_file())
+        lines = [Path(made).name, *(f"{_sha256(p)} {p.relative_to(staged).as_posix()}" for p in files)]     # the cache names an entry by its key
+        (staged / "fingerprint").write_text("\n".join(lines) + "\n", encoding="utf-8")
         if (lib_dir / "renderer").exists():
             (lib_dir / "renderer").rename(old)
         staged.rename(lib_dir / "renderer")
@@ -570,7 +689,7 @@ def build_renderer(repo: Path, workspace: Path) -> None:
             old.rename(lib_dir / "renderer")     # stopped between the two renames
         shutil.rmtree(staged, ignore_errors=True)
         shutil.rmtree(old, ignore_errors=True)
-    print(f"Ready: {lib_dir / 'renderer'}. Turn 3D on with device = \"virtio-gpu\" under [display] and enabled = true under [display.acceleration] (docs/guide/graphics.md).")
+    print(f"Ready: {lib_dir / 'renderer'}. Turn 3D on in a VM: docs/guide/graphics.md")
 
 
 def update_and_reexec(
@@ -605,15 +724,15 @@ def update_and_reexec(
         print(f"==> Checking out {rev}")
         _run(["git", "-C", str(repo), "checkout", rev])
 
-    setup_script = repo / "tools" / "natemu-setup"
+    setup_script, path_option = repo / "tools" / "workspace", "--path"
+    if not setup_script.is_file():     # a revision from before the tool's new name
+        setup_script, path_option = repo / "tools" / "natemu-setup", "--workspace"
     if not setup_script.is_file():
-        raise SetupError(
-            f"Checked-out revision {rev or 'HEAD'} does not contain tools/natemu-setup."
-        )
+        raise SetupError(f"Checked-out revision {rev or 'HEAD'} has no tools/workspace.")
 
     argv = [sys.executable, str(setup_script)]
     if workspace:
-        argv.extend(["--workspace", workspace])
+        argv.extend([path_option, workspace])
     argv.append("build")
     if debug:
         argv.append("--debug")
@@ -1340,7 +1459,7 @@ id = "rng0"
 # [display]
 # device = "virtio-gpu"      # resizable display, or "bochs" for fixed resolution
 #
-# [display.acceleration]     # 3D for Linux guests, with virtio-gpu; first: tools/natemu-setup renderer
+# [display.acceleration]     # 3D for Linux guests, with virtio-gpu; first: tools/workspace config graphics.enabled=true
 # enabled = true
 #
 # [audio]

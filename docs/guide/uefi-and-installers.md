@@ -6,8 +6,8 @@ it. This is also how you run an installer from an ISO and install to a disk. The
 
 To generate a ready-to-boot ISO install VM inside a setup workspace (with thin-provisioned `qcow2` or `raw` disk,
 SATA/virtio bus, CD-ROM media, optional driver ISO, `virtio-gpu`/`bochs`/headless display, tablet, HD Audio, and OVMF
-discovery), run `tools/natemu-setup vm` (guided) or `tools/natemu-setup vm iso NAME --iso /path/to/installer.iso` and
-start it with `natemu-run NAME`. To boot an existing UEFI disk image, run `tools/natemu-setup vm disk NAME --disk PATH`.
+discovery), run `tools/workspace vm` (guided) or `tools/workspace vm iso NAME --iso /path/to/installer.iso` and
+start it with `natemu-run NAME`. To boot an existing UEFI disk image, run `tools/workspace vm disk NAME --disk PATH`.
 
 ## What you need
 

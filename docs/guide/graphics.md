@@ -5,14 +5,18 @@ web pages in Chromium. Without it the guest's processors draw everything. 3D is 
 
 ## Turning it on
 
-Build the part that runs on the Mac, once:
+Say yes to 3D graphics in `tools/workspace init`, or turn it on in a workspace you have:
 
 ```sh
-tools/natemu-setup renderer
+tools/workspace config graphics.enabled=true
 ```
 
-It puts a folder of about 25 MB (15 MB on macOS 15) into the workspace's `lib/renderer`; `natemu-run` tells natemu where it is. `tools/natemu-setup update`
-builds it again when a newer natemu needs another one. What it needs depends on the Mac:
+This saves the choice in the workspace's `workspace.toml` and offers to build the part that runs on the Mac, a folder of about 25 MB
+(15 MB on macOS 15) in the workspace's `lib/renderer`; `natemu-run` tells natemu where it is. From then on `tools/workspace build` and
+`tools/workspace update` look after it: they build it again when something it is made from has changed, such as its sources, the compiler
+or the macOS SDK, and otherwise leave it alone. If that fails, the old one stays and the command ends with an error.
+
+What it needs depends on the Mac; `tools/workspace check` lists it and says how to get what is missing:
 
 - **macOS 26 or later:** what building natemu needs, Python 3.11 or later, and Linux for one step. Apple's `container` provides
   it:
@@ -33,7 +37,7 @@ builds it again when a newer natemu needs another one. What it needs depends on 
 
 - **macOS 15:** what building natemu needs and Python 3.11 or later. It takes a minute or two.
 
-For a new VM, choose 3D graphics in `tools/natemu-setup vm`, or add `--3d`; setup also offers to build the part above. For a VM you
+For a new VM, choose 3D graphics in `tools/workspace vm`, or add `--3d`; the tool also offers to build the part above if it is not there. For a VM you
 have, turn it on in its file:
 
 ```toml

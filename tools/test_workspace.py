@@ -1,8 +1,11 @@
-"""Unit tests for tools/setup_lib.py, tools/natemu-setup, and tools/natemu_run.py."""
+"""Unit tests for tools/setup_lib.py, tools/workspace, its old name tools/natemu-setup, and tools/natemu_run.py."""
 from __future__ import annotations
 
 import importlib.machinery
+import argparse
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -12,20 +15,21 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import check_setup
 import natemu_run
 import setup_lib
 
 
-def _load_natemu_setup():
-    path = setup_lib.REPO / "tools" / "natemu-setup"
-    loader = importlib.machinery.SourceFileLoader("natemu_setup_cli", str(path))
+def _load_script(name):
+    path = setup_lib.REPO / "tools" / name
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_") + "_cli", str(path))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
     return mod
 
 
-natemu_setup = _load_natemu_setup()
+workspace, natemu_setup = _load_script("workspace"), _load_script("natemu-setup")
 
 
 class SetupLibTests(unittest.TestCase):
@@ -68,6 +72,58 @@ class SetupLibTests(unittest.TestCase):
         self.assertEqual(parsed["display"]["device"], "bochs")
         self.assertEqual(parsed["control"]["socket"], "vm.sock")
 
+    def test_toml_reader_of_old_pythons_agrees_with_tomllib_or_refuses(self):
+        import tomllib
+        value = {"files": {"iso": "/Käse/日本 😀/a, b # c = \"d\" \\ e", "list": ["dxmt, x", "ö", "[z]"], "none": [], "on": True, "n": -4}}
+        written = setup_lib.dump_simple_toml(value)
+        escaped = 'a = "\\u00e9 \\U0001F600\\t" # c\nb = [ \'C:\\x, y\', "z" , ]\n[c.d]\ne = 1\n'
+        with patch.object(setup_lib.sys, "version_info", (3, 9, 6, "final", 0)):
+            for text in (written, escaped):
+                self.assertEqual(setup_lib.load_toml(text), tomllib.loads(text))
+            for text in ("a = 1.5", "a = [1,", 'a = ["x]', "a = { b = 1 }", 'a = "x" y', "[[nic]]", 'a = "\\q"', "a = [[1, 2], [3]]", "word"):
+                with self.assertRaisesRegex(ValueError, "line 1"):
+                    setup_lib.load_toml(text)
+        self.assertEqual(tomllib.loads(written), value)
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "workspace.toml").write_text("[graphics\n")
+            with self.assertRaisesRegex(setup_lib.SetupError, "workspace.toml: "):
+                setup_lib.read_settings(Path(tmp))
+
+    def test_settings_are_kept_shown_and_guessed_for_an_old_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, ws = Path(tmp).resolve() / "repo", Path(tmp).resolve() / "ws"
+            repo.mkdir()
+
+            def run(*argv):
+                out, err = io.StringIO(), io.StringIO()
+                with patch.object(setup_lib, "REPO", repo), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                     patch.object(workspace, "_ask", return_value=None):
+                    return workspace.main(list(argv)), out.getvalue(), err.getvalue()
+
+            for argv in (["config", "--show"], ["path"], ["vm", "template"]):
+                self.assertEqual((run(*argv)[0], "tools/workspace init" in run(*argv)[2]), (1, True), argv)
+            setup_lib.init_workspace(repo, ws)
+            self.assertIn("graphics.enabled = false\n", run("config", "--show")[1])
+            (ws / "lib/renderer").mkdir()
+            self.assertIn("graphics.enabled = true\n", run("config", "--show")[1])
+            rc, out, _ = run("config", "graphics.enabled=false")
+            self.assertEqual((rc, "tools/workspace build\n" in out), (0, True), out)
+            setup_lib.write_workspace_manifest(ws, profile="release", commit="c")
+            self.assertEqual(setup_lib.read_settings(ws), {"graphics.enabled": False})
+            for bad in ("graphics.enabled", "graphics.enabled=yes", "graphics.x=true"):
+                self.assertEqual(run("config", bad)[0], 1, bad)
+            self.assertEqual(run("config")[0], 1, "the questions need a terminal")
+
+            other = Path(tmp).resolve() / "other one"
+            self.assertEqual(run("path", str(other))[0], 1, "only an existing workspace")
+            setup_lib.init_workspace(Path(tmp) / "elsewhere", other)
+            self.assertEqual(run("--path", str(other), "path")[1], f"{other}\n")
+            self.assertEqual(run("path")[1], f"{ws}\n", "--path is for one command")
+            self.assertIn(f"tools/workspace --path '{other}' build", run("--path", str(other), "config", "graphics.enabled=true")[1])
+            self.assertEqual((run("path", str(other))[1], run("path")[1]), (f"{other}\n", f"{other}\n"))
+            (other / "workspace.toml").write_text('[graphics]\nenabled = "yes"\n')
+            self.assertIn("true or false", run("config", "--show")[2])
+
     def test_workspace_manifest_has_no_repo_key(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp) / "repo"
@@ -103,7 +159,7 @@ class SetupLibTests(unittest.TestCase):
 
             ws, note = setup_lib.resolve_workspace(repo, str(ws_cli))
             self.assertEqual(ws, ws_cli.resolve())
-            self.assertIn("--workspace", note)
+            self.assertIn("--path", note)
 
             ws_saved.rmdir()
             with self.assertRaisesRegex(setup_lib.SetupError, "does not exist"):
@@ -389,6 +445,52 @@ class SetupLibTests(unittest.TestCase):
             self.assertIn('media = "cdrom"', tpl_txt)
             self.assertIn('bus = "sata"', tpl_txt)
 
+    def test_update_runs_the_tool_by_the_name_the_revision_has(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "tools").mkdir()
+            with patch.object(setup_lib, "_git_output", return_value=""), patch.object(setup_lib, "_run"), \
+                 patch.object(setup_lib.os, "execv") as execv:
+                with self.assertRaisesRegex(setup_lib.SetupError, "has no tools/workspace"):
+                    setup_lib.update_and_reexec(repo, rev="r")
+                for name, option in (("natemu-setup", "--workspace"), ("workspace", "--path")):
+                    (repo / "tools" / name).write_text("")
+                    setup_lib.update_and_reexec(repo, rev="r", workspace="w", debug=True)
+                    self.assertEqual(execv.call_args[0][1][1:], [str(repo / "tools" / name), option, "w", "build", "--debug"])
+
+    def test_check_lists_what_the_settings_need_and_the_whole_framework_list(self):
+        import tomllib
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, ws = Path(tmp) / "repo", Path(tmp) / "ws"
+            (ws / "lib").mkdir(parents=True)
+            container = lambda graphics, **kw: [i.group for i in setup_lib.check(repo, ws, graphics=graphics, **kw).items if "container" in i.label]
+            pair = {"kind": "pair", "code": Path("c"), "vars": Path("v"), "note": "slow"}
+            with patch.dict(os.environ, {"NATEMU_TEST_CACHE": tmp}), patch.object(check_setup, "macos_version", return_value="26.1"), \
+                 patch.object(setup_lib, "find_ovmf", return_value=pair), patch.object(check_setup, "query", return_value=("", None)):
+                os.environ.pop("NATEMU_CONTAINER_BUILDER", None)
+                self.assertEqual([container(False), container(True), container(False, tests=True), container(True, tests=True)],
+                                 [[], ["graphics"], ["tests"], ["graphics"]])
+                self.assertEqual(container(None), [], "3D is off in the settings")
+                (ws / "lib/renderer").mkdir()
+                self.assertEqual(container(None), ["graphics"], "3D is on in the settings")
+                firmware = next(i for i in setup_lib.check(repo, ws).items if i.label == "UEFI firmware")
+                self.assertTrue(firmware.ok and firmware.warn and "42 times" in firmware.detail)
+                self.assertIn("  ! UEFI firmware", firmware.lines()[0])
+                with patch.object(check_setup, "macos_version", return_value="15.7"):
+                    self.assertEqual([container(True), container(True, tests=True)], [[], ["tests"]])
+                (Path(tmp) / "config.toml").write_text('[build]\nbuilder = "ssh:u@h"\n')
+                there = next(i for i in setup_lib.check(repo, ws).items if "container" in i.label)
+                self.assertTrue(there.ok and there.detail.startswith("not needed"), "another machine does the Linux steps")
+                (Path(tmp) / "config.toml").unlink()
+                labels = " ".join(i.label for i in setup_lib.check(repo, ws, tests=True).items)
+                (Path(tmp) / "config.toml").write_text("")
+                for_3d = " ".join(i.label for i in setup_lib.check(repo, ws).items)
+        names = {"xcode": "clang", "rust": "cargo", "pkgconf": "pkg-config"}
+        for tool, decl in tomllib.loads((setup_lib.REPO / "tests/resources.toml").read_text())["tool"].items():
+            self.assertIn(names.get(tool, tool), labels, "a tool of tests/resources.toml")
+            if "renderer" in decl.get("used_by", []):
+                self.assertIn(names.get(tool, tool), for_3d, "a tool the renderer is built with")
+
     def test_update_guards_dirty_tree_and_detached_head(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -512,9 +614,9 @@ class SetupLibTests(unittest.TestCase):
             self.assertEqual(len(launches), 2)
 
     def test_cli_parser_subcommands(self):
-        p = natemu_setup.build_parser()
+        p = workspace.build_parser()
         a = p.parse_args([
-            "--workspace", "/tmp/w", "vm", "iso", "win",
+            "--path", "/tmp/w", "vm", "iso", "win",
             "--iso", "w.iso", "--driver-iso", "virtio.iso",
             "--disk-bus", "sata", "--disk-format", "qcow2",
             "--disk-size", "40G", "--display", "virtio-gpu",
@@ -565,6 +667,41 @@ class SetupLibTests(unittest.TestCase):
         c = p.parse_args(["init", "/tmp/w", "--no-guide"])
         self.assertEqual((c.command, c.path, c.no_guide), ("init", "/tmp/w", True))
 
+        for argv in (["path"], ["path", "d"], ["config", "a=b"], ["init", "d"], ["build"], ["update"], ["check"], ["vm"], ["vm", "debian"]):
+            for given in (["--path", "w", *argv], [*argv, "--path", "w"]):
+                self.assertEqual(p.parse_args(given).workspace, "w", given)
+            self.assertNotIn("workspace", p.parse_args(argv))
+        self.assertEqual(p.parse_args(["path", "d", "--path", "w"]).dir, "d")
+
+    def test_help_describes_every_command_and_option(self):
+        def walk(name, parser):
+            self.assertTrue(parser.description, name)
+            seen = 1
+            for action in parser._actions:
+                if not isinstance(action, argparse._SubParsersAction):
+                    self.assertTrue(action.help, f"{name}: {action.option_strings or action.dest}")
+                    continue
+                self.assertEqual({a.dest for a in action._choices_actions if a.help}, set(action.choices), name)
+                seen += sum(walk(f"{name} {command}", sub) for command, sub in action.choices.items())
+            return seen
+
+        self.assertEqual(walk("workspace", workspace.build_parser()), 1 + 7 + 4)
+
+    def test_the_old_name_passes_everything_on(self):
+        for old, new in (
+            (["--workspace", "w", "build", "--debug"], ["--path", "w", "build", "--debug"]),
+            (["vm", "debian", "--workspace=w"], ["vm", "debian", "--path=w"]),
+            (["renderer"], ["config", "graphics.enabled=true", "--build"]),
+            (["--workspace", "renderer", "renderer"], ["--path", "renderer", "config", "graphics.enabled=true", "--build"]),
+            (["renderer", "--workspace", "w"], ["config", "graphics.enabled=true", "--build", "--path", "w"]),
+            (["vm", "template", "renderer"], ["vm", "template", "renderer"]),
+        ):
+            self.assertEqual(natemu_setup.translate(old), new)
+            workspace.build_parser().parse_args(new)
+        r = subprocess.run([sys.executable, str(setup_lib.REPO / "tools" / "natemu-setup"), "build", "--help"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("usage: tools/workspace build", r.stdout)
+
     def test_build_workspace_installs_and_requires_libfexc_dylib(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -581,9 +718,7 @@ class SetupLibTests(unittest.TestCase):
             (repo / "tools" / "natemu_run.py").write_bytes(b"run")
             (fexc_obj / "fexc").write_bytes(b"fexc")
 
-            fake_check = type("Check", (), {"build_ok": lambda self: True})()
-            with patch.object(setup_lib.check_setup, "check_all", return_value=fake_check), \
-                 patch.object(setup_lib, "_run"), \
+            with patch.object(setup_lib, "_run"), \
                  patch.object(setup_lib, "_codesign_natemu"):
                 with self.assertRaisesRegex(setup_lib.SetupError, "libfexc\\.dylib"):
                     setup_lib.build_and_install(repo, ws, update_manifest=False)
@@ -595,36 +730,80 @@ class SetupLibTests(unittest.TestCase):
             self.assertEqual((ws / "lib" / "libfexc.dylib").read_bytes(), b"libfexc")
             self.assertEqual((ws / "lib" / "natemu-runtime").read_bytes(), b"runtime")
 
-    def test_renderer_goes_by_macos_replaces_the_old_one_and_follows_the_pins(self):
+    def test_renderer_goes_by_macos_replaces_the_old_one_and_follows_the_key(self):
+        """The key itself, one kind of dependency after the other: testkit/tests/test_artifacts.py."""
         with tempfile.TemporaryDirectory() as tmp:
-            repo, ws, made = Path(tmp) / "repo", Path(tmp) / "ws", Path(tmp) / "cache"
-            (repo / setup_lib.RENDERER_PINS).parent.mkdir(parents=True)
-            (repo / setup_lib.RENDERER_PINS).write_text("mesa 1\n")
-            (made / "lib").mkdir(parents=True)
-            (made / "pins").write_text("mesa 1\n")
-            (made / "pins").chmod(0o444)
-            (made / "lib").chmod(0o555)
-            asked = []
+            repo, ws, cache = Path(tmp) / "repo", Path(tmp) / "ws", Path(tmp) / "cache"
+            setup_lib.init_workspace(repo, ws)
+            setup_lib.write_settings(ws, {"graphics.enabled": True})
+            key, status, macos, asked = "key1", 0, "26.0", []
 
             def run(cmd, **_):
                 if cmd[0] == "sysctl":
                     return subprocess.CompletedProcess(cmd, 0, macos + "\n")
-                asked.append(cmd[-1])
+                what, kind = cmd[-2:]
+                if what == "key":
+                    return subprocess.CompletedProcess(cmd, 0, f"{kind}-{key}\n")
+                asked.append(kind)
+                made = cache / f"{kind}-{key}"
+                if not made.exists():
+                    (made / "lib").mkdir(parents=True)
+                    (made / "pins").write_text(key)
+                    (made / "pins").chmod(0o444)
+                    (made / "lib").chmod(0o555)
                 return subprocess.CompletedProcess(cmd, status, f"{made}\n")
 
-            status = 0
-            with patch.object(setup_lib.subprocess, "run", run):
-                for macos in ("15.7.2", "26.0"):
-                    setup_lib.build_renderer(repo, ws)
+            chk = check_setup.CheckResult([check_setup.CheckItem("clang", True, "")])
+
+            def build():
+                asked.clear()
+                with contextlib.redirect_stdout(io.StringIO()):
+                    return setup_lib.build(repo, ws), list(asked)
+
+            with patch.object(setup_lib.subprocess, "run", run), patch.object(setup_lib, "check", return_value=chk), \
+                 patch.object(setup_lib, "build_and_install"):
+                for macos, kind in (("15.7.2", "renderer-moltenvk"), ("26.0", "renderer")):
+                    self.assertEqual(build(), (None, [kind]))
                     self.assertFalse((ws / "lib/renderer/stale").exists())
                     (ws / "lib/renderer/stale").write_text("")
-                self.assertEqual(asked, ["renderer-moltenvk", "renderer"])
+                    self.assertEqual(build(), (None, []), "nothing changed")
                 self.assertTrue(setup_lib.renderer_is_current(repo, ws))
-                (repo / setup_lib.RENDERER_PINS).write_text("mesa 2\n")
-                self.assertFalse(setup_lib.renderer_is_current(repo, ws))
-                status = 1
-                with self.assertRaisesRegex(setup_lib.SetupError, "not built"):
-                    setup_lib.build_renderer(repo, ws)
+                for spoil in (lambda f: f.write_text("damaged"), Path.unlink):
+                    spoil(ws / "lib/renderer/pins")
+                    self.assertEqual(build(), (None, ["renderer"]), "a damaged folder")
+                (ws / "lib/renderer/fingerprint").unlink()
+                self.assertEqual(build(), (None, ["renderer"]), "one from before there were fingerprints")
+                (ws / "lib/renderer/stale").write_text("")
+
+                key, status = "key2", 1
+                problem, tried = build()
+                self.assertEqual(tried, ["renderer"])
+                self.assertRegex(problem, "3D part was not built: the reason is above.*The one from before stays(.|\n)*tools/workspace build")
+                chk.items.append(check_setup.CheckItem("container (Apple)", False, "not found", "graphics", "container"))
+                problem, tried = build()
+                self.assertEqual(tried, [], "left out")
+                self.assertRegex(problem, "something it needs is missing(.|\n)*brew install container")
+                key = "key1"
+                self.assertEqual(build(), (None, []), "a current one needs nothing more")
+                key = "key2"
+                chk.items.pop()
+                setup_lib.write_settings(ws, {"graphics.enabled": False})
+                self.assertEqual(build(), (None, []), "3D is off")
+                setup_lib.write_settings(ws, {"graphics.enabled": True})
+                asked.clear()
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertIsNone(setup_lib.build(repo, ws, is_workspace=False))
+                self.assertEqual(asked, [], "a build into the checkout has no 3D")
+                chk.items[0].ok = False
+                with self.assertRaisesRegex(setup_lib.SetupError, "natemu needs is missing"):
+                    build()
+                chk.items[0].ok = True
+
+                with contextlib.redirect_stderr(io.StringIO()) as err, patch.object(setup_lib, "REPO", repo), \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(workspace.main(["build"]), 1, "a failed part ends the command with an error")
+                self.assertIn("3D part was not built", err.getvalue())
+
                 status, rename = 0, Path.rename
 
                 def stop(path, target):
@@ -633,10 +812,11 @@ class SetupLibTests(unittest.TestCase):
                     return rename(path, target)
 
                 with patch.object(Path, "rename", stop), self.assertRaises(KeyboardInterrupt):
-                    setup_lib.build_renderer(repo, ws)
+                    build()
             self.assertTrue((ws / "lib/renderer/stale").is_file(), "a failed or stopped build leaves the old one")
             self.assertEqual([p.name for p in (ws / "lib").iterdir()], ["renderer"])
-            (made / "lib").chmod(0o755)
+            for made in cache.iterdir():
+                (made / "lib").chmod(0o755)
 
 
 if __name__ == "__main__":
