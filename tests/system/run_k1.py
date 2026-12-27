@@ -1132,16 +1132,17 @@ LINK_RUNS = 5   # at most, of one variant (program_runs)
 def program_runs(a, n, name, report):
     """A program's runs, each judged by all it must show. Returns the failures.
 
-    A run in which a CPU made too few local links after it had put some off, and nothing else is wrong, is repeated (LINK_RUNS): a local
-    link into new code waits until every other vCPU has been in its resident since (cache.rs `behind`), and on a busy Mac a vCPU's thread may
-    get no core for as long as such a program runs. The last run counts in full: links that are never made still fail."""
+    A run in which a CPU made too few local links, or took too few guard misses (guard-local), after it had put some links off, and
+    nothing else is wrong, is repeated (LINK_RUNS): a direct link into new code waits until every other vCPU has been in its resident since
+    (cache.rs `behind`), and on a busy Mac a vCPU's thread may get no core for as long as such a program runs. The last run counts in
+    full: links that are never made still fail."""
     import k1_expected   # (the expected states: written from the programs, tests/system/k1_expected.py)
     failures = []
     prog = program(name, n, a.k)
     want = None if name in EITHER else k1_expected.expected(name, n, a.k, prog)
     variants = variants_of(name)
     for extra, check in variants:
-        waited = []   # the problems that are local links put off for another vCPU
+        waited = []   # the problems that are links put off for another vCPU
         out, problems = run(a, prog, extra, check=check)
         if name in ('pic-ctx', 'pic-xm'):  # (as `contexts`: once per context)
             problems = [p for p in problems if 'host requests' not in p]
@@ -1176,6 +1177,9 @@ def program_runs(a, n, name, report):
             gm = f.get('guard_misses', 0)
             if name in ('guard-cr3', 'guard-local') and gm < 2 or name == 'guard-hits' and gm > 4:
                 problems.append(f'cpu{v} guard misses {gm}')
+                # (Until GS->PY is linked, the dispatcher makes the call, and no guard stub can miss.)
+                if name == 'guard-local' and k1['unified']['links_deferred_synced']:
+                    waited.append(problems[-1])
             if name == 'guard-fast':
                 fm_taken = k1.get('fast_miss', {}).get('taken', 0)
                 dead = k1.get('unified', {}).get('guard_miss_dead', 0)
@@ -1429,7 +1433,7 @@ def program_runs(a, n, name, report):
                 problems += [f'cpu{v} {r} = {got[r]:#x}, allowed {[hex(x) for x in sorted(ok)]}' for r, ok in allowed.items() if got[r] not in ok]
         stats = out and [{k: c['stats'].get(k) for k in ('requests', 'compiles', 'flushes', 'shadow_resets', 'links', 'k1')} for c in out['cpus']]
         entry = {'name': prog['name'], 'max_block': extra[0] if extra else None, 'check': check, 'problems': problems, 'seen': seen, 'stats': stats, **({'late': late} if late else {}),
-                 **({'link_runs': link_runs} if name in PIC and link_runs > 1 else {})}
+                 **({'link_runs': link_runs} if (name in PIC or name == 'guard-local') and link_runs > 1 else {})}
         report.append(entry)
         print(json.dumps(entry), flush=True)
         failures += [f"{prog['name']}{' (max-block 1)' if extra else ''}{'' if check else ' (no check)'}: {p}" for p in problems]
