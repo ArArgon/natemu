@@ -147,7 +147,7 @@ class X87Exact(Driver):
 
     def judge(self, ctx, case, group, results):
         r = results['run']
-        if r.status != 0 or not r.report or not (r.report.get('stop') == 'reached' or r.report.get('stop') == 'guest_fault' and int(r.report['fault'][0], 0) == 13):
+        if r.status != 0 or (r.report or {}).get('stop') != 'reached':
             yield Check(group.name, 'fail', [f"natemu-host exit {r.status}, stopped {(r.report or {}).get('stop')} {(r.report or {}).get('reason')}: {r.stderr[-300:]}"])
             return
         out = next(bytes.fromhex(m['data']) for m in r.report['memory'] if ref.num(m['addr']) == TABLE)

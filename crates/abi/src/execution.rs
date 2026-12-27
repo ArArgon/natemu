@@ -4248,7 +4248,7 @@ pub mod frame {
     pub const MXCSR: u32 = 0x3cc;
     /// x87 (I6, FEX's reduced-precision mode): FEX's flag bytes for FSW.IE (only FEX's own IE: its other exception flags
     /// are in [`X87_EXCEPTIONS`]), C0, C1, C2, C3 (each 0/1) and TOP (0..7); ST(i) as a double in the low 8 bytes of the
-    /// 16-byte `mm[(TOP + i) & 7]` (the high 8 are unused); FCW (written from the bank at every block entry, never read back);
+    /// 16-byte `mm[(TOP + i) & 7]`, and in the high 8 the exact value it stands for ([`crate::x87::Exact`]); FCW (written from the bank at every block entry, never read back);
     /// the abridged tag word (bit i set: physical register i is not empty); and the x87 exception word, a 4-byte field in
     /// FEX's padding after the tag word, which generated code ORs FPSR into after each x87 floating-point op: bit 0 IE,
     /// 1 ZE, 2 OE, 3 UE, 4 PE, 7 DE (FPSR's IOC DZC OFC UFC IXC IDC), and 6 SF (the resident's stack fault).
@@ -4266,24 +4266,6 @@ pub mod frame {
     pub const X87_FCW: u32 = 0x4b0;
     pub const X87_FTW: u32 = 0x4b2;
     pub const X87_EXCEPTIONS: u32 = 0x4b4;
-    /// M2 task 4, 64-bit integers through the x87 (FEX's `gregs[0..2]`, which slice1 code never uses otherwise): what the
-    /// resident keeps when the store of a FISTP m64 faults that was storing the integer its block's FILD m64 loaded
-    /// ([`crate::code_object::X87_INT64`]): the instruction's RIP, the integer, and ST(0)'s bits then. The FISTP m64 that
-    /// starts the next unit at that RIP stores the integer when ST(0) is still that double (the instruction run again after
-    /// the fault), and clears the RIP after its store. A stale entry can only give an integer that converts to exactly the
-    /// double in ST(0), as the conversion it replaces does.
-    /// The entry belongs to one address space: 32-bit processes share their addresses, so another process may run a FISTP
-    /// m64 at the same RIP with an equal double. The resident keeps the entry's CR3 and RIP beside it ([`X87_INT_CR3`],
-    /// [`X87_INT_KEPT_RIP`]: generated code never reads these two) and holds [`X87_INT_RIP`] at 0 while CR3 is another
-    /// ([`x87_int_live`], at every load of CR3); it drops the entry whenever it writes an x87 register or runs an x87
-    /// transaction (FNINIT, FLDENV, FRSTOR, FXRSTOR, XRSTOR: the register file is replaced). It lives through a
-    /// page fault and the IRET back, and through a save and restore of the registers between them (a context switch, a
-    /// signal): the save image holds ST(0) as the integer and the restore makes the entry again ([`X87_INT_UNBOUND`]).
-    pub const X87_INT_RIP: u32 = 0x20;
-    pub const X87_INT: u32 = 0x28;
-    pub const X87_INT_ST0: u32 = 0x30;
-    pub const X87_INT_CR3: u32 = 0x38;
-    pub const X87_INT_KEPT_RIP: u32 = 0x40;
     /// Perf: low 32 bits of `MSR_TSC_AUX` in unused `gregs[5]`, written at every block entry for inline RDTSCP.
     pub const TSC_AUX: u32 = 0x48;
     /// Fix 2 (trap-once sticky FP flags): FEX's unused `gregs[6..7]` hold three contiguous `u32` FPCR shadows:
@@ -4293,20 +4275,6 @@ pub mod frame {
     pub const X87_FPCR_TARGET: u32 = 0x50;
     pub const CUR_FPCR: u32 = 0x54;
     pub const SSE_FPCR_TARGET: u32 = 0x58;
-    /// What [`X87_INT_RIP`] holds under `cr3`: the kept RIP in the entry's own address space, else 0 (no entry).
-    pub const fn x87_int_live(kept_rip: u64, kept_cr3: u64, cr3: u64) -> u64 {
-        if kept_cr3 == cr3 { kept_rip } else { 0 }
-    }
-    /// Whether the resident's entry (`kept_rip`, `kept_cr3`) still is one under `cr3`, [`X87_INT_RIP`] holding `int_rip`:
-    /// generated code clears only `X87_INT_RIP` when a FISTP m64 that starts a unit uses the entry or finds it another's, so
-    /// a 0 there in the entry's own address space is an entry gone (the review of the kept integer: without this rule the
-    /// next load of CR3 made it live again). In another address space the 0 is the resident's ([`x87_int_live`]).
-    pub const fn x87_int_kept(kept_rip: u64, kept_cr3: u64, int_rip: u64, cr3: u64) -> bool {
-        kept_rip != 0 && !(int_rip == 0 && kept_cr3 == cr3)
-    }
-    /// An entry made by a restore of the x87 registers ([`X87_INT_KEPT_RIP`] and [`X87_INT_CR3`] both this): the RIP and
-    /// address space it is for are those of the next return to CPL 3 (no CR3 is all ones).
-    pub const X87_INT_UNBOUND: u64 = u64::MAX;
     /// I5c (unmasked floating-point exceptions), two bytes of FEX's flag array FEX's code never uses (its X87FLAG_DE_LOC and
     /// X87FLAG_ZE_LOC), both in FPSR's flag order: the MXCSR flags SIMD-checked instructions raised since the last resident
     /// entry (generated code folds each checked instruction's FPSR into it; the resident ORs it into MXCSR and clears it at
@@ -4349,8 +4317,7 @@ pub mod frame {
     /// Guest-state fields `(offset, bytes)` admitted code may read through x28: the segment bases, the RFLAGS bytes
     /// above, the x87 state (I6) and the YMM upper halves (I8). MXCSR is the bank's (perf chunk 25: its entry value readable,
     /// [`MXCSR`]). Every other x28 access is refused.
-    pub const GUEST_STATE: [(u32, u32); 25] = [
-        (X87_INT_RIP, 40),
+    pub const GUEST_STATE: [(u32, u32); 24] = [
         (TSC_AUX, 4),
         (X87_FPCR_TARGET, 12),
         (X87_FPCR, 4),
@@ -4381,8 +4348,7 @@ pub mod frame {
     /// resident reads the rounding and precision controls back at every bank (FNINIT, FLDENV, FRSTOR and a FLDCW changing the
     /// masks are transactions); IF too but in a CPL-0
     /// block's CLI and STI ([`IF`]).
-    pub const GUEST_STATE_WRITABLE: [(u32, u32); 14] = [
-        (X87_INT_RIP, 8),
+    pub const GUEST_STATE_WRITABLE: [(u32, u32); 13] = [
         (X87_FPCR_TARGET, 8),
         (X87_FCW, 2),
         (X87_FPCR, 4),
@@ -5466,7 +5432,9 @@ pub const fn x87_fpcr(fcw: u64, mxcsr: u64, no_afp: bool, mode: u64) -> u64 {
     if x87_80_key(mode) != 0 || x87_unmasked(fcw) == 0 {
         return 0;
     }
-    let afp = if no_afp { 0 } else { 1 << 1 | 1 << 2 };
+    // (With AFP: AH alone. NEP clear makes a result clear the rest of its register, where an integer may be: FEXC_X87_EXACT in
+    // tools/fexc/shim/fexc_hook.h. MXCSR's word has NEP, so on such a host the two always differ.)
+    let afp = if no_afp { 0 } else { 1 << 1 };
     let x87 = afp | [0, 2, 1, 3][(fcw >> 10 & 3) as usize] << 22;
     if x87 == fpcr_run(mxcsr, no_afp, mode) {
         0
@@ -7063,11 +7031,18 @@ impl State {
         }
     }
 }
+/// Fast mode: the 80-bit values (significand, sign and exponent) of x87 registers whose exact value is neither their double nor
+/// a 64-bit integer; a register names its entry ([`crate::x87::Exact`]). A record of its own, as [`MSRS_OFFSET`]'s is, which the
+/// resident reaches in place: a copy of [`State`] written back would put old values in it.
+pub type Wide = [(u64, u64); 8];
+pub const WIDE_OFFSET: usize = STATE_OFFSET + 0x780;
+pub const WIDE_VA: u64 = PRIVATE + WIDE_OFFSET as u64;
 /// The vCPU's MSRs ([`crate::cpu::Msrs`]): a record of their own after [`State`] in its page, so the resident never copies
 /// them with the state. The host writes [`crate::cpu::reset_msrs`] before the vCPU first runs; the resident owns them.
 pub const MSRS_OFFSET: usize = STATE_OFFSET + 0x800;
 pub const MSRS_VA: u64 = PRIVATE + MSRS_OFFSET as u64;
-const _: () = assert!(core::mem::size_of::<State>() <= MSRS_OFFSET - STATE_OFFSET);
+const _: () = assert!(core::mem::size_of::<State>() <= WIDE_OFFSET - STATE_OFFSET);
+const _: () = assert!(WIDE_OFFSET + core::mem::size_of::<Wide>() <= MSRS_OFFSET);
 const _: () = assert!(MSRS_OFFSET + core::mem::size_of::<crate::cpu::Msrs>() <= LAPIC_OFFSET);
 /// X3: the vCPU's local APIC ([`crate::lapic::Lapic`]), a record of its own in the state page; the host writes
 /// [`crate::lapic::RESET`] before the vCPU first runs, the resident owns it.
@@ -8865,17 +8840,6 @@ mod tests {
         );
         // I5c: the SIMD flag byte and the x87 pending byte, FEX's flag bytes 33 and 34, readable and writable.
         assert_eq!((frame::SIMD_FLAGS, frame::X87_PENDING), (0x411, 0x412));
-        // M2 task 4: the integer kept for a FISTP m64's rerun is live only under the CR3 it was kept under.
-        assert_eq!(frame::x87_int_live(0x8049d5d, 0x1000, 0x1000), 0x8049d5d);
-        assert_eq!(frame::x87_int_live(0x8049d5d, 0x1000, 0x2000), 0);
-        assert_eq!(frame::x87_int_live(0, 0x1000, 0x1000), 0);
-        // (the review:) an entry used in its own address space is gone, also after CR3 is loaded again; one that waits in
-        // another address space, or for its return to CPL 3, is kept.
-        assert!(frame::x87_int_kept(0x8049d5d, 0x1000, 0x8049d5d, 0x1000));
-        assert!(!frame::x87_int_kept(0x8049d5d, 0x1000, 0, 0x1000));
-        assert!(frame::x87_int_kept(0x8049d5d, 0x1000, 0, 0x2000));
-        assert!(frame::x87_int_kept(frame::X87_INT_UNBOUND, frame::X87_INT_UNBOUND, 0, 0x1000));
-        assert!(!frame::x87_int_kept(0, 0, 0, 0));
         assert!(
             [frame::SIMD_FLAGS, frame::X87_PENDING]
                 .iter()
@@ -8946,7 +8910,7 @@ mod tests {
             ))
         );
         // Inline RDTSCP reads 32-bit `TSC_AUX` (read-only); inline CR8 uses `CR8` and `IRR_ANY` (neither in GUEST_STATE*).
-        assert_eq!(frame::TSC_AUX, frame::X87_INT_KEPT_RIP + 8);
+        assert_eq!(frame::TSC_AUX, 0x48);
         assert!(
             (frame::TSC_AUX..frame::TSC_AUX + 4)
                 .all(|b| inside(&frame::GUEST_STATE, b) && !inside(&frame::GUEST_STATE_WRITABLE, b))

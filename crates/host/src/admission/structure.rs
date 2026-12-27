@@ -1192,13 +1192,6 @@ impl<'a> Verifier<'a> {
             if through.peek().is_none() || through.any(|a| a.native_offset <= back) {
                 return fail("an access through the segment is not after it");
             }
-            // The FILD m64, FISTP m64 pair: the resident keeps the integer for a rerun at this check from the marked store's
-            // register (`bank_at`), which must therefore hold at the check what the store writes.
-            if let Some(store) = self.c.accesses.iter().find(|a| a.guest_offset == g && a.kind == object::kind::STORE && a.guest_offset2 == object::X87_INT64)
-                && (store.native_offset <= back || self.written(1 << store.data_reg[0], back, store.native_offset))
-            {
-                return fail("the kept integer's register is written between it and the store");
-            }
             self.segment_view_reads.push(start + 24);
             self.claim(s.native_offset);
         }
@@ -2007,8 +2000,7 @@ impl<'a> Verifier<'a> {
         Some((at..end, value))
     }
     /// A guest-RIP move's value is its instruction's end (a pushed return address) or the end plus a 32-bit
-    /// displacement whose bytes are in the instruction; or, in the first instruction of 32-bit code, the block's own RIP
-    /// (M2 reuse: a FISTP m64 that starts its unit compares its RIP with the kept integer's, `X87_INT_RIP`).
+    /// displacement whose bytes are in the instruction.
     fn displacement_ok(&self, at: u32, value: u64) -> bool {
         let Some((g, _)) = self.instruction(at) else {
             return false;
@@ -2017,7 +2009,6 @@ impl<'a> Verifier<'a> {
         let disp = value.wrapping_sub(self.c.address(g as u64 + insn.len() as u64)) as i64;
         disp == 0
             || i32::try_from(disp).is_ok_and(|d| insn.windows(4).any(|b| b == d.to_le_bytes()))
-            || (self.c.bits32 && g == 0 && value == self.c.address(0))
     }
 
     /// The per-word rules of the linear pass, then the site words.
@@ -2341,11 +2332,11 @@ impl<'a> Verifier<'a> {
     }
 
     /// I6 (code shape): an x87 stack slot, FEX's `mm[I]` in the guest-state page: `add x0, x28, xI, lsl #4` right before an
-    /// 8-byte access `[x0, #mm]` (I = (TOP + i) & 7, which fexc masks; the hardware keeps any address inside EL0's mappings).
+    /// 16-byte access `[x0, #mm]` (or an 8-byte one of the low half) (I = (TOP + i) & 7, which fexc masks; the hardware keeps any address inside EL0's mappings).
     /// The index register's last write before the `add` must be `and wI, wN, #7` (fexc masks every index: TOP is guest data),
     /// and no branch from outside that span may enter after that `and` up to the access, nor any branch reach the access itself,
     /// so every path to the access masks the index and adds it
-    /// (the slot stays inside the guest-state page: x28 + 0x420 + 7 * 16 + 8 <= x28 + 0x498).
+    /// (the slot stays inside the guest-state page: x28 + 0x420 + 7 * 16 + 16 <= x28 + 0x4a0).
     fn x87_slot(&self, m: Mem, at: u32) -> bool {
         if at < ENTRY_OFFSET + 4
             || self.word(at - 4) & 0xffe0_ffff != 0x8b00_1380

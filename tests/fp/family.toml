@@ -87,3 +87,16 @@ tier = "campaign"
 [suite.cases.x87-exact-long]
 params = { count = 15000 }
 launch = { engine.fp = "accurate" }
+
+# 64-bit integers and 80-bit values copied through x87 registers arrive unchanged (tests/fp/run_x87_copies.py), in both FP modes.
+[[suite]]
+name = "x87-copies"
+kind = "judged"
+driver = "run_x87_copies:X87Copies"
+uses = ["natemu", "fexc"]
+needs = { cores = 1 }
+matrix = { "engine.fp" = ["fast", "accurate"], "host.afp" = [true, false], "param.max_block" = [0, 1] }
+
+[suite.cases.x87-copies]
+smoke = true
+launch = { engine = { fp = "{fp}" } }

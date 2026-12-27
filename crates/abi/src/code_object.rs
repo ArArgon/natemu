@@ -131,10 +131,6 @@ pub mod kind {
 pub const SEG_FS: u8 = 4;
 pub const SEG_GS: u8 = 5;
 
-/// M2 task 4, in the `guest_offset2` slot of an 8-byte store site with a general data register: the store of a FISTP or
-/// FISTTP m64 that stores the integer its block's FILD m64 loaded (fexc; no [`Completion`] has these top bits). At a fault
-/// there the resident keeps that integer for the instruction's rerun ([`crate::execution::frame::X87_INT`]).
-pub const X87_INT64: u32 = 0xC000_0001;
 /// Gather plan (docs/restructure/gather-fast-path-plan.md 2.3), in the `guest_offset2` slot of a 4- or 8-byte load site with a
 /// vector data register: one element load of an AVX2 gather that runs inside the block (fexc's FexcGatherLoad, only in a
 /// `--bulk` object). Every guest-state write of the gather comes after its last element's load, so the state at the site is
@@ -776,7 +772,7 @@ mod tests {
             site(kind::LOAD, 2, 0x8000_1002), // a 1-byte destination for a 2-byte access
             site(kind::STORE, 4, 0x8000_2833), // a store naming a register
             site(kind::ATOMIC, 4, 0x8000_2803),
-            site(kind::STORE, 8, X87_INT64), // the marks of the x87 integer store and of a gather's element load
+            // the mark of a gather's element load
             site(kind::LOAD, 4, GATHER_ELEMENT),
             site(kind::LOAD, 8, GATHER_ELEMENT),
             Site {
@@ -788,7 +784,7 @@ mod tests {
         }
         // Gather plan: only a load site carries the element mark.
         assert!(gather_element(&site(kind::LOAD, 4, GATHER_ELEMENT)) && gather_element(&site(kind::LOAD, 8, GATHER_ELEMENT)));
-        assert!(!gather_element(&site(kind::STORE, 4, GATHER_ELEMENT)) && !gather_element(&site(kind::LOAD, 4, X87_INT64)));
+        assert!(!gather_element(&site(kind::STORE, 4, GATHER_ELEMENT)));
     }
 
     #[test]

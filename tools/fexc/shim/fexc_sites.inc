@@ -286,14 +286,14 @@ static void FexcX87RunStart(Arm64JITCore& J) {
   (void)J.Bind(&Clean);
   J.movz(ARMEmitter::Size::i32Bit, TMP1, 1);
   J.strb(TMP1.W(), STATE, FEXC_X87_RUN);
-  // The x87 FPCR: AH and NEP as SSE's, RMode from FCW.RC as it is now (x86 01 down, 10 up are Arm's RM 10, RP 01: the two
+  // The x87 FPCR: AH as SSE's, NEP clear (FEXC_X87_EXACT, fexc_hook.h), RMode from FCW.RC as it is now (x86 01 down, 10 up are Arm's RM 10, RP 01: the two
   // bits swapped, which `rbit` does), FZ and FIZ clear. Written always: a write of the value FPCR holds costs about 2 ns.
   J.mrs(TMP1, ARMEmitter::SystemRegister::FPCR);
   J.str(TMP1.W(), STATE, FEXC_X87_FPCR);
   J.ldrh(TMP1.W(), STATE, offsetof(FEXCore::Core::CPUState, FCW));
   J.rbit(ARMEmitter::Size::i32Bit, TMP1, TMP1);
   J.ubfx(ARMEmitter::Size::i32Bit, TMP1, TMP1, 20, 2);
-  J.movz(ARMEmitter::Size::i32Bit, TMP2, fexc_no_afp ? 0 : 6);   // (AH and NEP are RES0 without AFP, and must stay clear on an M4 emulating that)
+  J.movz(ARMEmitter::Size::i32Bit, TMP2, fexc_no_afp ? 0 : 2);   // (AH is RES0 without AFP, and must stay clear on an M4 emulating that)
   J.orr(ARMEmitter::Size::i32Bit, TMP1, TMP2, TMP1, ARMEmitter::ShiftType::LSL, 22);
   J.msr(ARMEmitter::SystemRegister::FPCR, TMP1);
   (void)J.Bind(&Open);
@@ -2056,7 +2056,6 @@ void Arm64JITCore::FexcRecordOp(const IR::IROp_Header* IROp, IR::Ref Node, uint3
     return;
   }
   // M2 task 4 (fexc_hook.h): the store of a FISTP m64 that stores its block's FILD m64's integer.
-  if (S.kind == FEXC_SITE_STORE && S.width == 8 && S.data_class == 0 && fexc_x87_int_pair.count(FexcGuestBase(Entry) + FexcGuest)) S.guest_offset2 = FEXC_X87_INT64;
   FexcX87SiteCheck();
   fexc_sites.push_back(S);
 }

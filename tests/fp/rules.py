@@ -11,6 +11,6 @@ _TAGS = {}
 
 
 def applies(suite, case, variant, met):
-    if variant.get('engine.fp') != 'fast' or variant.get('host.afp') is not False: return None
+    if suite not in CORPUS or variant.get('engine.fp') != 'fast' or variant.get('host.afp') is not False: return None
     tags = _TAGS.setdefault(suite, fp_deviations.corpus_deviations(CORPUS[suite]))
     return '+'.join(tags[case]['classes']) if case in tags else None

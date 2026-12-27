@@ -1201,9 +1201,7 @@ fn admit_records(
         };
         let completion_ok = if s.guest_offset2 == object::NONE32 {
             true
-        } else if (s.guest_offset2 == object::X87_INT64
-            && (s.kind, s.width, s.data_class) == (object::kind::STORE, 8, object::CLASS_GPR))
-            || (s.guest_offset2 == object::GATHER_ELEMENT
+        } else if (s.guest_offset2 == object::GATHER_ELEMENT
                 && s.kind == object::kind::LOAD
                 && matches!(s.width, 4 | 8)
                 && s.data_class == object::CLASS_FPR)

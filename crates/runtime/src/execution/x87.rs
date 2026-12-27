@@ -11,7 +11,7 @@
 use super::segments::{Exception, address, linear, operand_range};
 use super::*;
 
-use natemu_abi::x87::{BCD_INDEFINITE, bcd_f80, f80_bcd, from_f80, to_f80};
+use natemu_abi::x87::{BCD_INDEFINITE, Exact, bcd_f80, f80_bcd, f80_int, from_f80, int_f80, to_f80};
 
 const NM: Exception = [7, 0, 0];
 const FSW_SF: u64 = 1 << 6;
@@ -49,15 +49,46 @@ pub(super) fn eighty() -> bool {
 /// Physical register `r` in the 80-bit format: (significand, sign and exponent).
 pub(super) fn f80(r: u64) -> (u64, u16) {
     if !eighty() {
-        return to_f80(mm(r));
+        let d = mm(r);
+        return match Exact::of(d, exact(r)) {
+            Exact::Double => to_f80(d),
+            Exact::Integer(i) => int_f80(i),
+            Exact::Wide(n) => {
+                let (mant, se) = unsafe { wide().add(n).read() };
+                (mant, se as u16)
+            }
+        };
     }
     let at = page(frame::X87_MM + 16 * (r as u32 & 7));
     unsafe { ((at as *mut u64).read_volatile(), (at.add(8) as *mut u16).read_volatile()) }
 }
-/// Writes physical register `r`; a double is rounded by `rc` (FCW.RC).
+/// A fast-mode register's upper half, what [`Exact`] reads.
+fn exact(r: u64) -> u64 {
+    unsafe { (page(frame::X87_MM + 16 * (r as u32 & 7) + 8) as *mut u64).read_volatile() }
+}
+fn wide() -> *mut (u64, u64) {
+    natemu_abi::execution::WIDE_VA as *mut (u64, u64)
+}
+/// Writes physical register `r`; fast mode's double is rounded by `rc` (FCW.RC), with the exact value beside it when that
+/// is another. (A free entry of [`wide`] always is there: the seven other registers name at most seven.)
 pub(super) fn set_f80(r: u64, (mant, se): (u64, u16), rc: u64) {
     if !eighty() {
-        return set_mm(r, from_f80(mant, se, rc));
+        let d = from_f80(mant, se, rc);
+        let kind = if to_f80(d) == (mant, se) {
+            Exact::Double
+        } else if let Some(i) = f80_int(mant, se) {
+            Exact::Integer(i)
+        } else {
+            let used = (0..8).filter(|&o| o != r & 7).fold(0u32, |u, o| match Exact::of(mm(o), exact(o)) {
+                Exact::Wide(n) => u | 1 << n,
+                _ => u,
+            });
+            let n = used.trailing_ones() as usize;
+            unsafe { wide().add(n).write((mant, u64::from(se))) }
+            Exact::Wide(n)
+        };
+        set_mm(r, d);
+        return unsafe { (page(frame::X87_MM + 16 * (r as u32 & 7) + 8) as *mut u64).write_volatile(kind.bits(d)) };
     }
     let at = page(frame::X87_MM + 16 * (r as u32 & 7));
     unsafe {
@@ -72,8 +103,11 @@ pub(super) fn mm(r: u64) -> u64 {
     unsafe { (page(frame::X87_MM + 16 * (r as u32 & 7)) as *mut u64).read_volatile() }
 }
 pub(super) fn set_mm(r: u64, v: u64) {
-    forget_integer();
-    unsafe { (page(frame::X87_MM + 16 * (r as u32 & 7)) as *mut u64).write_volatile(v) }
+    let at = page(frame::X87_MM + 16 * (r as u32 & 7));
+    unsafe { (at as *mut u64).write_volatile(v) }
+    if !eighty() {
+        unsafe { (at.add(8) as *mut u64).write_volatile(0) }
+    }
 }
 /// The abridged tag byte (bit i: physical register i is not empty; FXSAVE's FTW field) and its write (I5b).
 pub(super) fn abridged() -> u64 {
@@ -116,7 +150,6 @@ pub(super) fn fsw(fcw: u64) -> u64 {
 }
 /// Writes FSW's TOP, condition codes and exception flags (bits 6:0; ES and B follow from the masks) into the page.
 pub(super) fn set_fsw(v: u64) {
-    forget_integer();
     set8(frame::X87_TOP, v >> 11 & 7);
     for (at, bit) in [
         (frame::X87_C0, 8),
@@ -145,102 +178,17 @@ pub(super) fn fold_run(fpsr: u64) {
 }
 /// M2 task 4: the x87 stack state at a fault point of an instruction before which generated code wrote nothing of it
 /// ([`natemu_abi::code_object::X87Map`]): the registers still in host registers, TOP and the tag byte, into the page.
-/// (A map that changes nothing leaves the kept integer: its FISTP m64, faulting again in its second run, is not a pair's
-/// site, so nothing would keep the integer anew.)
 pub(super) fn rebuild(map: &natemu_abi::code_object::X87Map, f: &NativeFrame) {
-    let eighty = eighty();
-    let before = (top(), abridged(), [0, 1, 2, 3, 4, 5, 6, 7].map(mm));
     for (r, &v) in map.reg.iter().enumerate() {
         if let Some(q) = f.q.get(v as usize) {
             let half = |i: usize| u64::from_le_bytes(q[i..i + 8].try_into().unwrap());
             unsafe { (page(frame::X87_MM + 16 * r as u32) as *mut u64).write_volatile(half(0)) }
-            if eighty {
-                unsafe { (page(frame::X87_MM + 16 * r as u32 + 8) as *mut u64).write_volatile(half(8) & 0xffff) }
-            }
+            let upper = if eighty() { half(8) & 0xffff } else { half(8) };
+            unsafe { (page(frame::X87_MM + 16 * r as u32 + 8) as *mut u64).write_volatile(upper) }
         }
     }
     set8(frame::X87_TOP, u64::from(map.top));
     set_abridged(u64::from(map.tags));
-    if before != (top(), abridged(), [0, 1, 2, 3, 4, 5, 6, 7].map(mm)) {
-        forget_integer();
-    }
-}
-/// M2 task 4 ([`frame::X87_INT`]): the integer a faulting FISTP m64 at `rip` was storing under the address space `cr3`,
-/// with ST(0)'s bits as they are.
-pub(super) fn keep_integer(rip: u64, integer: u64, cr3: u64) {
-    let st0 = mm(top());
-    for (at, v) in [
-        (frame::X87_INT, integer),
-        (frame::X87_INT_ST0, st0),
-        (frame::X87_INT_CR3, cr3),
-        (frame::X87_INT_KEPT_RIP, rip),
-        (frame::X87_INT_RIP, rip),
-    ] {
-        unsafe { (page(at) as *mut u64).write_volatile(v) }
-    }
-}
-/// The kept integer is dropped: the x87 register file is being written by the resident (a transaction, a restore, a
-/// helper), so ST(0) is no longer the register the faulting FISTP m64 left.
-pub(super) fn forget_integer() {
-    for at in [frame::X87_INT_RIP, frame::X87_INT_KEPT_RIP] {
-        unsafe { (page(at) as *mut u64).write_volatile(0) }
-    }
-}
-fn get64(at: u32) -> u64 {
-    unsafe { (page(at) as *const u64).read_volatile() }
-}
-fn set64(at: u32, v: u64) {
-    unsafe { (page(at) as *mut u64).write_volatile(v) }
-}
-/// The entry, if there is one under `cr3` ([`frame::x87_int_kept`]: not one generated code used or cleared) and ST(0) is
-/// still its double: the integer ST(0) stands for.
-pub(super) fn kept_integer(cr3: u64) -> Option<u64> {
-    // (80-bit x87: ST(0) holds every integer itself.)
-    (!eighty() && frame::x87_int_kept(
-        get64(frame::X87_INT_KEPT_RIP),
-        get64(frame::X87_INT_CR3),
-        get64(frame::X87_INT_RIP),
-        cr3,
-    ) && valid(top())
-        && mm(top()) == get64(frame::X87_INT_ST0))
-    .then(|| get64(frame::X87_INT))
-}
-/// CR3 goes from `old` to `new`: an entry gone under `old` is dropped; the kept integer is another address space's unless
-/// its CR3 is the new one ([`frame::x87_int_live`]).
-pub(super) fn address_space(old: u64, new: u64) {
-    let (rip, cr3) = (get64(frame::X87_INT_KEPT_RIP), get64(frame::X87_INT_CR3));
-    if !frame::x87_int_kept(rip, cr3, get64(frame::X87_INT_RIP), old) {
-        return forget_integer();
-    }
-    set64(frame::X87_INT_RIP, frame::x87_int_live(rip, cr3, new));
-}
-/// The review of the kept integer: the entry lives through a save and restore of the x87 registers between the fault and
-/// the FISTP m64's second run (the fault sleeps and another task runs, the task moves to another vCPU, a signal is
-/// delivered on the way back, the kernel uses the FPU: `kernel_fpu_begin`). The save image holds ST(0) as the integer
-/// itself (the 80-bit format holds every 64-bit integer: what hardware's image holds; [`super::xsave`]), and a restore
-/// whose ST(0) is such an integer, one that no double holds, makes the entry again, here: for the register's double as
-/// restored, and for the RIP and address space of the next return to CPL 3 ([`bind_integer`]), which the kernel makes
-/// right after it restores a task's registers. A program that restores such an image itself and does not return to a
-/// FISTP m64 leaves an entry for an RIP it is not at: as any stale entry, it can only give an integer that converts to
-/// exactly the double in ST(0).
-pub(super) fn restored_integer(integer: u64) {
-    if eighty() {
-        return;
-    }
-    set64(frame::X87_INT, integer);
-    set64(frame::X87_INT_ST0, mm(top()));
-    set64(frame::X87_INT_CR3, frame::X87_INT_UNBOUND);
-    set64(frame::X87_INT_KEPT_RIP, frame::X87_INT_UNBOUND);
-    set64(frame::X87_INT_RIP, 0);
-}
-/// A system instruction went to CPL 3 at `rip` under `cr3`: a restored entry is for that instruction.
-#[inline(always)]
-pub(super) fn bind_integer(rip: u64, cr3: u64) {
-    if get64(frame::X87_INT_KEPT_RIP) == frame::X87_INT_UNBOUND {
-        set64(frame::X87_INT_CR3, cr3);
-        set64(frame::X87_INT_KEPT_RIP, rip);
-        set64(frame::X87_INT_RIP, rip);
-    }
 }
 /// The full tag word (SDM Vol.1 8.1.7): 11 empty, else from the double: 01 zero, 10 NaN or infinity, 00 valid (a denormal
 /// double is a normal 80-bit value).
@@ -483,7 +431,6 @@ pub(super) fn exception(fcw: u64, w: u64) {
 /// Executes the x87 transaction `i` (any CPL; LOCK is #UD before this). `Ok`: committed, RIP moves past it.
 pub(super) fn transaction(s: &mut State, i: System) -> Result<(), Exception> {
     gate(&s.cpu)?;
-    forget_integer();
     // I5c: the waiting forms take a pending exception first (the non-waiting FNINIT, FNCLEX, FNSTENV, FNSAVE do not).
     if matches!(
         i.kind,
@@ -575,7 +522,7 @@ pub(super) fn transaction(s: &mut State, i: System) -> Result<(), Exception> {
                     let at = env as usize + 10 * k as usize;
                     let mant = u64::from_le_bytes(buf[at..at + 8].try_into().unwrap());
                     let se = u16::from_le_bytes([buf[at + 8], buf[at + 9]]);
-                    set_f80(top + k, (mant, se), fcw >> 10 & 3);
+                    set_f80(top + k, (mant, se), 0); // (to nearest, as FXRSTOR)
                 }
             }
         }

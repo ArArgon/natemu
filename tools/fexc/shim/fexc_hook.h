@@ -467,17 +467,17 @@ inline bool FexcX87TrapFlags() {
 // M2 task 4, `--x87-guess V` (32-bit code; V = 0x1000 | TOP << 8 | the tag byte, as the guest state held them when the unit
 // was requested; 0: none): the x87 stack pass compiles the unit for that pair (FEX's x87StackOptimizationPass, TopAbs).
 inline FexcArg<uint64_t, FEXC_ARG_X87_GUESS> fexc_x87_guess;
-// M2 task 4, 64-bit integers through the x87: guest RIP of each FISTP/FISTTP m64 that stores the integer its block's FILD m64
-// loaded (FEX's X87F64.cpp). Its store site carries FEXC_X87_INT64 in guest_offset2: at a fault there the resident keeps the
-// integer (the store's data register), the RIP and ST(0)'s bits in three guest-state fields (FEX's gregs[0..2], which slice1
-// code never uses: the general registers are static), and the FISTP m64 that starts the next unit at that RIP stores the
-// integer again when ST(0) is still that double (32-bit code).
-inline std::set<uint64_t> fexc_x87_int_pair;
+// FEXC_X87_EXACT: 64-bit integers through the x87, whose registers are doubles. Beside its double (the low half) a vector
+// register or a slot of the guest-state page holds, in its upper half, the exact 64-bit integer it stands for: FILD m64
+// puts it there, FISTP m64 stores it, and FXCH, FLD ST(i), FCMOV and a write-back move all 16 bytes. 0: the value is the
+// double. An integer has its double's sign; an upper half of the other sign is the resident's (an 80-bit value it keeps,
+// natemu_abi::execution::Wide) and means nothing here. Nothing compares or converts it again, so every other writer of an
+// x87 register must clear it: arithmetic does, a scalar result zeroing the rest of its register, which is why FPCR.NEP is
+// clear in x87 code (FexcX87RunStart, `x87_fpcr`); with NEP set, on a host with AFP, a sum would keep its operand's integer.
 // M2 task 4: guest RIP of each admitted x87 instruction that computes: every form but the loads and stores of doubles, the
 // moves on the register stack, the constants and the control and status word forms. A unit with none (32-bit SSE code around
 // a call that returns a double in ST(0)) loads a double without the quieting multiply, so without an x87 run (FEX's FLDF64).
 inline std::set<uint64_t> fexc_x87_fp;
-constexpr uint32_t FEXC_X87_INT64 = 0xC000'0001u, FEXC_X87_INT_RIP = 0x20, FEXC_X87_INT = 0x28, FEXC_X87_INT_ST0 = 0x30;
 // Gather plan (2.3): the guest_offset2 of each element load of an inline AVX2 gather (FexcGatherLoad: kind LOAD, FPR, 4 or 8
 // bytes): a guest fault there, or a page that is not plain RAM, runs the gather alone through the resident's transaction.
 constexpr uint32_t FEXC_GATHER_ELEMENT = 0xC000'0002u;

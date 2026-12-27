@@ -45,6 +45,38 @@ pub fn f80_int(mant: u64, se: u16) -> Option<u64> {
     }
     Some(if se >> 15 != 0 { m.wrapping_neg() } else { m })
 }
+/// What a fast-mode x87 register holds beside its double `d`: `exact`, the upper half of its 16 bytes (FEXC_X87_EXACT in
+/// tools/fexc/shim/fexc_hook.h: generated code makes and reads the integers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exact {
+    /// The value is the double.
+    Double,
+    /// The value is this i64, of the double's sign and not 0; the double is it rounded.
+    Integer(u64),
+    /// The value is entry 0..8 of the vCPU's [`crate::execution::Wide`]. The number, 1..=8, has the sign the double has not.
+    Wide(usize),
+}
+impl Exact {
+    pub fn of(d: u64, exact: u64) -> Self {
+        match (exact, (exact ^ d) >> 63) {
+            (0, _) => Self::Double,
+            (i, 0) => Self::Integer(i),
+            (h, _) => match (h as i64).unsigned_abs() {
+                n @ 1..=8 => Self::Wide(n as usize - 1),
+                _ => Self::Double,
+            },
+        }
+    }
+    /// The upper half beside the double `d`.
+    pub fn bits(self, d: u64) -> u64 {
+        match self {
+            Self::Double => 0,
+            Self::Integer(i) => i,
+            Self::Wide(n) if d >> 63 != 0 => n as u64 + 1,
+            Self::Wide(n) => (n as u64 + 1).wrapping_neg(),
+        }
+    }
+}
 /// An 80-bit value rounded to a double under rounding control `rc` (FCW.RC). Unsupported encodings (pseudo-NaN,
 /// pseudo-infinity, unnormal) become the indefinite; a NaN keeps its sign, its quiet bit and as much payload as fits (an
 /// SNaN whose payload all lies in the dropped bits keeps bit 0, so it stays a NaN).

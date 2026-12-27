@@ -2373,7 +2373,6 @@ unsafe fn try_frame_sys(
                 s.cpu.seg[SREG_SS] = syscalls::flat(base.wrapping_add(8) | 3, syscalls::SS_FLAT | syscalls::DPL3);
                 s.cpu.seg[SREG_CS] = syscalls::flat(base.wrapping_add(16) | 3, syscalls::CS64 | syscalls::DPL3);
                 s.cpu.cpl = 3;
-                x87::bind_integer(next_rip, s.cpu.cr3 & !(1 << 63));
                 frame::flag_bytes(new_rflags, write8);
                 post_pending(s, true);
                 next_rip_override = Some(next_rip);
@@ -5593,7 +5592,6 @@ fn load_cr3(s: &mut State, v: u64, noflush: bool) {
         c.pcid[LAST] = form as u64 + 1;
     }
     s.cpu.cr3 = v;
-    x87::address_space(old, v); // M2 task 4: the integer kept for a FISTP m64 is one address space's
     // A new address space starts with the shared stack check again: the count and so code context bit 33 clear (the
     // next dispatch recomputes the context and selects its table; both variants stay in the pool). A process that
     // trips the check `STACK_TRAP_LIMIT` times costs only its own space, not the vCPU's later code, kernel included.
@@ -7143,13 +7141,8 @@ fn system(s: &mut State, i: System) {
     }
     #[cfg(feature = "perf")]
     let t0 = perf_ticks();
-    let cpl = s.cpu.cpl;
     if let Err(e) = transaction(s, i) {
         deliver(s, Event::Exception(e))
-    }
-    // M2 task 4: a return to CPL 3 (IRET, SYSRET, SYSEXIT) is what an integer kept by a restore of the x87 registers is for.
-    if cpl != 3 && s.cpu.cpl == 3 {
-        x87::bind_integer(s.cpu.rip, s.cpu.cr3 & !(1 << 63));
     }
     cache::control().system_counts[(i.kind & 127) as usize] += 1;
     #[cfg(feature = "perf")]
@@ -8081,23 +8074,12 @@ impl BankSite {
             .ok().and_then(|i| object::x87_map(&sites[i]));
         let avx_high = sites.binary_search_by_key(&(site.insn_native_offset | 2), |m| m.native_offset)
             .ok().and_then(|i| object::avx_high_map(&sites[i]));
-        // A FISTP m64 may still hold the integer from its block's FILD. Its split or
-        // operand-check stub uses the paired store's register when the instruction reruns.
-        let store = if site.kind == object::kind::SPLIT {
-            sites.binary_search_by_key(&site.guest_offset2, |a| a.native_offset).ok().map(|i| &sites[i])
-        } else if site.kind == object::kind::SEGMENT {
-            sites.iter().find(|a| a.guest_offset == site.guest_offset && a.guest_offset2 == object::X87_INT64 && a.kind == object::kind::STORE)
-        } else {
-            Some(site)
-        };
         Self {
             rip: guest_rip_at(b, site.guest_offset),
             saved_nzcv: site.nzcv == object::NZCV_SAVED,
             cf_inverted: site.cf_inverted != 0,
             x87,
             avx_high,
-            integer_reg: store.filter(|a| a.guest_offset2 == object::X87_INT64 && a.kind == object::kind::STORE)
-                .map(|a| a.data_reg[0]),
         }
     }
 
@@ -8110,9 +8092,6 @@ impl BankSite {
         }
         if let Some(map) = self.avx_high {
             apply_avx_high_map(f, &map);
-        }
-        if let Some(reg) = self.integer_reg && s.cpu.code_mode() == Some(CodeMode::Compat32) {
-            x87::keep_integer(self.rip, f.x[reg as usize & 31], s.cpu.cr3 & !(1 << 63));
         }
     }
 }
