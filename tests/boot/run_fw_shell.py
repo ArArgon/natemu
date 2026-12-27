@@ -30,6 +30,9 @@ Pass:
   it, decodes: natemu's
   `natemu: mapped` report shows its region enabled at that base (a firmware boot keeps a 32-bit BAR0 at any size,
   crates/host/src/display/bochs.rs `requests`);
+- with `low_memory`, the shell's `dmem` and `memmap` show the legacy video helper's work, or none of it, as the launch's
+  `boot.uefi.legacy_video` says (int10.py), after a restart too; with the setting, COM1 has the helper's word before the
+  first boot option runs (the shell is one);
 - the run ends as `--end` says: `quit`, the runner's quit (`stopped: cancelled`, `natemu: Cancelled`, exit status 2);
   `poweroff`, the shell's `reset -s` typed on the keyboard (the firmware writes SLP_TYP 0 and SLP_EN to PM1a control:
   `stopped: power_off`, `natemu: Power(1)`, status 0); `reset-exit`, the shell's `reset` with `machine.on_reset = "exit"` (the case's launch)
@@ -57,6 +60,7 @@ a benchmark), the firmware's PCI resource lines and error lines. A wait ends wit
 import sys, pathlib; sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / 'tests' / 'lib')); import testenv  # noqa: E401,E402 (tests/README.md)
 import json, os, re, shutil, tempfile, threading, time
 
+import int10
 from testkit.control_client import Control, RpcError, snapshot, tap, type_text
 from dataclasses import dataclass
 from testkit import driver as testkit_driver
@@ -158,8 +162,22 @@ def check_window64(debug: str, window: tuple, high_bar: bool, stderr: str) -> li
     return d
 
 
+HELPER = 'natemu: the old video BIOS call is ready'
+
+
+def check_low_memory(debug: str, serial: str, notes: dict, legacy_video: bool) -> list:
+    """What `dmem` and `memmap` showed after each start of the machine, with and without `boot.uefi.legacy_video`."""
+    d, slots = [], DISPLAY.findall(debug)
+    bar0 = [int(m.group(1), 16) for l in debug.splitlines() if slots and f'Owner = PCI [{slots[0]}:10]' in l and (m := BAR_BASE.search(l))]
+    for i, text in enumerate(notes['low_memory'], 1): d += [f'start {i}: {x}' for x in int10.differences(text, legacy_video, bar0[-1] if bar0 else None)]
+    starts = len(notes['low_memory'])
+    if (n := serial.count(HELPER)) != starts * legacy_video: d.append(f'COM1 shows {HELPER!r} {n} times in {starts} starts')
+    if legacy_video and HELPER in serial and serial.index(HELPER) > serial.find(PROMPT): d.append('the helper ran after a boot option')
+    return d
+
+
 def judge(debug: str, serial: str, returncode, last_line: str, error, notes: dict, end: str = 'quit', stderr: str = '',
-          window: tuple = window64(3 * GIB), high_bar: bool = False) -> list:
+          window: tuple = window64(3 * GIB), high_bar: bool = False, legacy_video: bool = False) -> list:
     """Differences from the pass (empty: pass)."""
     d = []
     snap = notes.get('snapshot')
@@ -168,6 +186,7 @@ def judge(debug: str, serial: str, returncode, last_line: str, error, notes: dic
     for cmd in ('ver', 'time', 'date'):
         if (notes.get(cmd) or {}).get('by') != 'ps2' and PROMPT in serial: d.append(f'`{cmd}` typed on the PS/2 keyboard: {notes.get(cmd)!r}')
     d += check_window64(debug, window, high_bar, stderr)
+    if 'low_memory' in notes: d += check_low_memory(debug, serial, notes, legacy_video)
     if BDS not in debug: d.append(f'the debug log never reached BDS (no {BDS} line); its last line: {debug.strip().splitlines()[-1:]}')
     if end == 'reset':
         # The machine started again in the same process: one natemu, two boot managers and two prompts on COM1, the debug
@@ -194,9 +213,10 @@ def judge(debug: str, serial: str, returncode, last_line: str, error, notes: dic
 
 
 class Driver:
-    def __init__(self, out: pathlib.Path, sock: pathlib.Path, process, end: str, countdown: bool = False, esc_com1: bool = False):
+    def __init__(self, out: pathlib.Path, sock: pathlib.Path, process, end: str, countdown: bool = False, esc_com1: bool = False, low_memory: bool = False):
         self.out, self.sock, self.process, self.end, self.notes, self.error = out, sock, process, end, {}, None
-        self.countdown, self.esc_com1 = countdown, esc_com1
+        self.countdown, self.esc_com1, self.low_memory = countdown, esc_com1, low_memory
+        if low_memory: self.notes['low_memory'] = []
         self.since = 0              # COM1's bytes before this belong to an earlier start of the machine
 
     def serial(self) -> str:
@@ -251,7 +271,7 @@ class Driver:
             self.until(done, KEY_SECONDS, f'{what} (after the key on COM1 too)')
         self.notes.setdefault('keys', []).append([what, how])
 
-    def typed(self, vm, text: str, answer: str):
+    def typed(self, vm, text: str, answer: str, lines: int = 8):
         """Types `text` and Enter on the PS/2 keyboard (on COM1 if the shell shows no answer): the lines COM1 then
         shows when they have an `answer` line and a new prompt, else None."""
         for how in ('ps2', 'com1'):
@@ -261,12 +281,18 @@ class Driver:
             got = lambda: self.serial()[len(before):]
             try:
                 self.until(lambda: re.search(answer, got()) and got().rstrip().endswith(PROMPT.rstrip()), ANSWER_SECONDS, f'the answer to {text!r}')
-                return {'by': how, 'lines': [l for l in got().splitlines() if l.strip()][:8]}
+                return {'by': how, 'lines': [l for l in got().splitlines() if l.strip()][:lines]}
             except RuntimeError as e:
                 if 'exited' in str(e) or 'asserted' in str(e): raise
                 self.com1(b'\r')                # ends whatever part of the line arrived
                 self.settle()
         return None
+
+    def look(self, vm):
+        """Low memory as the shell shows it after this start of the machine (int10.py)."""
+        if self.low_memory:
+            shown = [self.typed(vm, command, answer, 1000) or {'lines': []} for command, answer in int10.COMMANDS.items()]
+            self.notes['low_memory'].append('\n'.join(l for s in shown for l in s['lines']))
 
     def count(self):
         """Times the shell's start-up countdown on the host without a key: the first "Press ESC in N seconds" line to the
@@ -301,7 +327,7 @@ class Driver:
         self.notes['boot_manager_s' if first else 'boot_manager_again_s'] = round(time.monotonic() - started, 1)
         if shell(): self.notes['shell_by_itself'] = True
         else:
-            entries = lambda: [e.strip() for e in HIGHLIGHT.findall(self.raw()) if e.strip().startswith('EFI ')]
+            entries = lambda: [e.strip() for e in HIGHLIGHT.findall(self.raw()) if e.strip().startswith(('EFI ', 'UEFI '))]
             self.key(vm, 'Enter', b'\r', 'any key', lambda: MENU in self.serial() and entries())
             for _ in range(8):
                 drawn = entries()
@@ -341,10 +367,12 @@ class Driver:
             self.notes['ver'] = self.typed(vm, 'ver', r'UEFI v\d')
             self.notes['time'] = self.typed(vm, 'time', r'\d\d:\d\d:\d\d')
             self.notes['date'] = self.typed(vm, 'date', r'\d\d/\d\d/\d{4}')
+            self.look(vm)
             if self.end == 'reset':
                 vm = self.restart(vm)
                 self.to_shell(vm, started, first=False)
                 self.notes['ver_again'] = self.typed(vm, 'ver', r'UEFI v\d')
+                self.look(vm)
             # The end (plan P7): the shell's own power-off or reset, typed on the PS/2 keyboard, or the runner's quit.
             if (command := ENDS[self.end][0]):
                 type_text(vm, command + '\n')
@@ -381,6 +409,7 @@ class FwShell(testkit_driver.Driver):
         countdown_esc_com1: bool = False        # send a lone ESC on COM1 at the first countdown line: the countdown ends when the terminal driver, after its 2 s timer event (TerminalConIn.c:1293), delivers it
         countdown_bounds: str | None = None     # LO,HI seconds the countdown must take (with countdown)
         high_bar: bool = False                  # some function's BAR is in the 64-bit window (debug.io.mapped_testdev, or the display's memory window)
+        low_memory: bool = False                # look at what the legacy video helper leaves, or does not (see the module doc)
 
     def groups(self, ctx, case):
         yield testkit_driver.Group('fw-shell')
@@ -402,7 +431,7 @@ class FwShell(testkit_driver.Driver):
         try:
             with machine as vm:
                 process = vm.proc
-                driver = Driver(out, sock, process, a.end, a.countdown, a.countdown_esc_com1)
+                driver = Driver(out, sock, process, a.end, a.countdown, a.countdown_esc_com1, a.low_memory)
                 if a.countdown_bounds: driver.notes['countdown_bounds'] = [float(x) for x in a.countdown_bounds.split(',')]
 
                 def drive():
@@ -428,7 +457,8 @@ class FwShell(testkit_driver.Driver):
         debug, serial = driver.debug(), driver.serial()
         stderr = (out / 'stderr.log').read_text(errors='replace')
         last = (stderr.strip().splitlines() or [''])[-1]
-        diffs = judge(debug, serial, process.returncode, last, driver.error, driver.notes, a.end, stderr, window, a.high_bar)
+        diffs = judge(debug, serial, process.returncode, last, driver.error, driver.notes, a.end, stderr, window, a.high_bar,
+                      lf.get('boot.uefi.legacy_video', False))
         if (a.image == 'qemu-edk2') != bool(driver.notes.get('shell_by_itself')) and PROMPT in serial:
             diffs.append(f"the shell started by itself: {driver.notes.get('shell_by_itself')!r}; expected only of QEMU's build")
         notes = dict(driver.notes, image=a.image, seconds=round(time.monotonic() - started, 1), debug_lines=len(debug.splitlines()),
@@ -436,7 +466,7 @@ class FwShell(testkit_driver.Driver):
                      errors=[l for l in debug.splitlines() if re.search(r'ASSERT|ERROR|[Ee]rror|Unsupported|Device Error|fail', l)][:80])
         (out / 'fw-shell.json').write_text(json.dumps(notes, indent=1) + '\n')
         for k, v in notes.items():
-            if k not in ('pci', 'errors'): print(f'{k}: {v}', flush=True)
+            if k not in ('pci', 'errors', 'low_memory'): print(f'{k}: {v}', flush=True)
         print('debug log tail:\n  ' + '\n  '.join(debug.splitlines()[-25:]), flush=True)
         print('COM1 tail:\n  ' + '\n  '.join(serial.splitlines()[-15:]), flush=True)
         if diffs: print('natemu stderr tail:\n  ' + '\n  '.join(stderr.splitlines()[-25:]), flush=True)

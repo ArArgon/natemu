@@ -79,6 +79,30 @@ the old one (`Nvram::save`). Nothing is written while the machine runs. A guest 
 mode (`on_reset = "restart"`), after the save. Simple route chosen over emulating flash: the cost is that a killed
 natemu loses the run's changes.
 
+### The old video BIOS call (`[boot.uefi] legacy_video`)
+
+Windows 7 sets its first screen mode through the video BIOS call, interrupt 10h, which OVMF stopped providing (its VbeShim is gone).
+natemu carries an EFI program that provides it, `crates/host/src/boot/legacy_video.c`; `crates/host/build.rs` compiles it with Apple's clang and links it with
+the Rust toolchain's `rust-lld`, so it needs nothing the README does not ask for, and the same tools give the same bytes. A rewrite after UefiSeven and
+OVMF's VbeShim, with their notices (`third_party/uefiseven/`).
+
+- **How it runs.** `FwCfg::set_first` offers it as QEMU's "kernel" (items 0008H and 0011H). OVMF runs that at every start of the machine, before it
+  looks at a boot option, and goes on with the boot options when it returns (`TryRunningQemuKernel`). So it depends on no disk, boot entry or boot
+  order. With the setting off both items read 0, as before, and the guest sees no change.
+- **What it does.** It makes C0000H-C7FFFH memory (the host bridge's PAM1), sets the display to 1024 x 768, puts a handler at C000:0200 that
+  offers that one mode, and points interrupt vector 10h at it. Windows runs the handler in its own 16-bit emulator.
+- **Page 0** holds that vector, so it must not be free memory. Older firmware lets the program allocate it. Newer edk2 (seen in `edk2-stable202608`) refuses address 0
+  to every caller and still lists the page as free, at which Windows 7's boot manager stops with 0xc0000225, helper or not. There the program
+  leaves a copy of itself in memory as a stand-in for the firmware's GetMemoryMap that reports page 0 as taken.
+- **What stays**: the handler, the vector and page 0's claim, and on newer firmware the 16 KiB copy. The claim and the copy are boot services
+  memory, which the system may reuse once it has left the firmware. A restart clears everything and the program runs again.
+- **A side effect**: the channel is a file system to the firmware, so its boot menu gets one more entry, "UEFI Non-Block Boot Device". It holds
+  no bootloader, and the firmware passes over it.
+- The setting changes nothing else. Windows 7 also needs `machine.hyperv = false`, which `tools/workspace` writes for it: with Hyper-V on and several
+  processors it does not reserve page 0 and does not start.
+
+The cases `fw-shell-natemu-legacy-video*` (`tests/boot`) check all of this but Windows itself.
+
 ### What boots
 
 Cases are in `tests/boot/family.toml`; the long ones are in the campaign tier, never in the gate.
@@ -95,6 +119,10 @@ Cases are in `tests/boot/family.toml`; the long ones are in the campaign tier, n
   `bootmgr.efi`). With legacy ISA devices (`COM1`, `RTC_`, `PEVT`, `KBD_`, `MOU_`) nested under `\_SB.PCI0.ISA_`
   (`_ADR = 0x0001_0000`) in firmware DSDTs, Windows `pci.sys` enumerates PCI cleanly and `storahci.sys` / `cdrom.sys`
   start the AHCI controller, mount both ATAPI CD-ROMs (`UDF` + `CDFS`), and detect the SATA hard disk in `diskpart`.
+
+- Windows 7 (64-bit, installed) starts to its desktop at 1 and 4 processors and after a restart from inside, on the tested firmware and on QEMU 11.1.2's
+  (an experiment, no test case: it needs a Windows disk). Setup of the original Windows 7 SP1 disc reaches its first screen at 1 and 4 processors on
+  natemu's firmware, and stops with 0xc0000225 without the setting (an experiment too). A full installation is untested.
 
 ## Open items
 

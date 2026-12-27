@@ -19,6 +19,7 @@ use std::fmt;
 
 pub mod acpi;
 pub mod firmware;
+pub mod legacy_video;
 pub mod multiboot;
 pub mod smbios;
 pub mod table_loader;

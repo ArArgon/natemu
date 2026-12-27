@@ -719,6 +719,9 @@ pub struct Boot {
     /// boot's with the PCI bus always present, every virtio device on it (`mmio` is refused), the machine type's chipset
     /// functions and the firmware's PCI window ([`crate::pci::chipset`]); `rsdp` and `mailbox` are not read.
     pub firmware: Option<boot::firmware::Firmware>,
+    /// A firmware boot with the old video BIOS call: the firmware runs [`boot::legacy_video::PROGRAM`], which provides it,
+    /// at every start before its boot options. Default off.
+    pub legacy_video: bool,
 }
 
 impl Boot {
@@ -771,6 +774,7 @@ impl Boot {
             audio: false,
             profile: None,
             firmware: None,
+            legacy_video: false,
         }
     }
 
@@ -1119,6 +1123,9 @@ impl Boot {
             if self.smbios {
                 let host = self.host_info.then(crate::host_info::host_info);
                 fw.add_smbios(&boot::smbios::for_firmware(self.vcpus, layout, host))?;
+            }
+            if self.legacy_video {
+                fw.set_first(boot::legacy_video::PROGRAM);
             }
             fw.install(&mut devices)?;
         }

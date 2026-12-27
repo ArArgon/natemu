@@ -1613,6 +1613,29 @@ fn uefi_boot() {
     assert!(e.contains("[boot.uefi] needs the firmware"), "{e}");
 }
 
+/// `boot.uefi.legacy_video`, in the file or by --set: refused where no firmware runs; it changes nothing else (Hyper-V stays on).
+#[test]
+fn uefi_boot_with_legacy_video() {
+    let _env = lock();
+    let built = |c: Config| to_boot(&c, "rt".into(), vec![], None).unwrap();
+    let launch = |machine: &str, value: &str| {
+        let text = format!("[engine]\nfexc = \"f\"\n[machine]\n{machine}\n[boot.uefi]\nimage = \"i\"\n{value}\n");
+        let boot = built(load_file(&text, &[]).1.unwrap());
+        (boot.legacy_video, boot.hyperv)
+    };
+    assert_eq!(launch("", ""), (false, true));
+    assert_eq!(launch("", "legacy_video = false"), (false, true));
+    assert_eq!(launch("", "legacy_video = true"), (true, true));
+    assert_eq!(launch("hyperv = false", "legacy_video = true"), (true, false));
+    let set = |args: &[&str]| load_args(&[&["--fexc", "f", "--set", "boot.uefi.legacy_video=true"][..], args].concat());
+    let boot = built(set(&["--uefi", "a"]).unwrap());
+    assert_eq!((boot.legacy_video, boot.hyperv), (true, true));
+    for other in [&["--kernel", "k"][..], &["--firmware", "fw"], &[]] {
+        let e = err(set(other));
+        assert!(e.contains("boot.uefi.legacy_video is for a VM that starts through UEFI"), "{e}");
+    }
+}
+
 /// A UEFI boot's virtio devices are on PCI unless the launch says otherwise: without a configuration file too, where a
 /// kernel boot's default stays MMIO. A transport on MMIO that was asked for is refused only for a device that exists.
 #[test]

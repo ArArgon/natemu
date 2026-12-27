@@ -240,14 +240,14 @@ def _add_common_vm_args(p: argparse.ArgumentParser, *, default_display: str, def
         "--hyperv",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Hyper-V enlightenments (default: enabled; use --no-hyperv for Windows 7 UEFI SMP)",
+        help="Hyper-V enlightenments (default: enabled; always off with --os windows7)",
     )
 
 
 def _add_windows_args(p: argparse.ArgumentParser) -> None:
     routes = [name for name, route in setup_lib.ROUTES.items() if route.offered]
     p.add_argument("--os", dest="system", choices=setup_lib.SYSTEMS, default="linux",
-                   help="the guest's system; windows takes a SATA disk and attaches the driver discs the workspace has (default: linux)")
+                   help="the guest's system; windows (10 and 11) takes a SATA disk and attaches the driver discs the workspace has; windows7 (64-bit) takes a SATA disk and has no 3D (default: linux)")
     p.add_argument("--driver-iso", help="a second CD-ROM with drivers, or none (default: for Windows virtio-win.iso from the settings, else none)")
     p.add_argument("--direct3d", choices=(*routes, setup_lib.NO_ROUTE), default=None,
                    help="for Windows: what draws Direct3D on the Mac's GPU (default: the first one the workspace has, if any)")

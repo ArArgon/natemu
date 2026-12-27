@@ -271,6 +271,12 @@
 [fw-shell/fw-shell-natemu-4k-256]
   fw-shell
 
+[fw-shell/fw-shell-natemu-legacy-video]
+  fw-shell
+
+[fw-shell/fw-shell-natemu-legacy-video-qemu-edk2]
+  fw-shell
+
 [fw-shell/fw-shell-natemu-qemu-edk2]
   fw-shell
 

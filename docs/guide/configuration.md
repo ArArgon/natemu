@@ -82,7 +82,7 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | | `ps2` | `true` | An 8042 controller with a PS/2 keyboard and mouse (input comes through the [control API](control-api.md)); `false` leaves port 64H a reset-only register |
 | | `tablet` | `false` | A virtio tablet: an absolute pointer, so the [viewer](viewer.md) needs no mouse capture ([below](#a-tablet)) |
 | | `host_info` | `true` | Pass host CPU brand, P-core frequency (CPUID `0x16` and SMBIOS type 4), P-core cache sizes (CPUID `0x4`/`0x80000006` and SMBIOS type 7) and machine model (SMBIOS type 1) into the guest; `false` keeps the static profile (`Natemu Virtual x86-64 CPU`, `natemu x86-64`, no type 7). Leaf `0x15` (1 GHz TSC) and 64-byte cache-line size are unchanged |
-| | `hyperv` | `true` | Expose Hyper-V enlightenments (CPUID `0x40000000..=0x40000005`, `CPUID.1.ECX[31]`, synthetic MSRs and hypercalls); `false` hides them and refuses Hyper-V MSRs with `#GP` (useful for legacy UEFI guests such as Windows 7 SMP whose HAL assumes BIOS page-0 reservation under `"Hv#1"`) |
+| | `hyperv` | `true` | Expose Hyper-V enlightenments (CPUID `0x40000000..=0x40000005`, `CPUID.1.ECX[31]`, synthetic MSRs and hypercalls); `false` hides them and refuses Hyper-V MSRs with `#GP` (Windows 7 needs `false` with several processors) |
 | | `mailbox` | `true` | The ACPI wakeup mailbox in the MADT: the other processors wait on it and the OS starts each by writing it, with no 16-bit code; `false` leaves it out, and each processor waits for INIT and a start-up IPI, as on a PC (Linux 5.19 and earlier ignore the mailbox and do that anyway) |
 | | `on_reset` | `"restart"` in a UEFI boot, `"exit"` otherwise | What a guest reset does: `"restart"` starts the machine again, `"exit"` ends natemu with status 2 ([below](#when-the-guest-resets)) |
 | | `shadow_pool_pages` | `16384` | The most 4 KiB page-table pages each processor may use to map the guest's memory ([below](#page-tables-for-guest-memory)) |
@@ -101,6 +101,7 @@ Every table rejects unknown keys, so a misspelled key is an error, not silently 
 | `[boot.uefi]` | `image` | none | UEFI firmware (OVMF) in one file, `OVMF.fd` (`--uefi FILE`; [below](#booting-through-uefi)) |
 | | `code`, `vars` | none | The same firmware as its two files, `OVMF_CODE.fd` and `OVMF_VARS.fd` (`--uefi CODE,VARS`); give `image`, or these two |
 | | `nvram` | none | The VM's variables file, which natemu creates on first use and saves whenever it stops the machine ([below](#booting-through-uefi)); none: the variables live in memory only |
+| | `legacy_video` | `false` | `true` provides the old video BIOS call, which 64-bit Windows 7 needs to start ([below](#booting-through-uefi)) |
 | `[boot.firmware]` | `image` | none (required) | A firmware image to boot instead of a kernel (`--firmware FILE`; see below) |
 | | `start` | `"reset"` | `"reset"` or `"flat32"`: where the first processor starts (see below) |
 | `[[disk]]` | `id`, `path` | required | A disk image |
@@ -235,6 +236,14 @@ and reads that file into a variable store it has just made from the image's (bel
 The file holds the firmware's whole variable store: OVMF's own settings, the boot entries and anything the operating
 system stored (`efibootmgr`, `systemctl reboot --firmware-setup`, `BootNext`). With `--uefi` on the command line, give
 it with `--set boot.uefi.nvram=FILE`.
+
+**The old video BIOS call.** Windows 7 sets its first picture with a call of the old PC BIOS, which this firmware does not have, and
+stops at "Starting Windows"; with newer firmware its boot manager stops before that, with the error 0xc0000225.
+`legacy_video = true` gives the firmware a small program that natemu brings along and that provides the call at every start
+of the machine, before Windows' own boot manager runs. Nothing on the disk is changed. Windows 7 also needs
+`hyperv = false` under `[machine]`; this setting does not change that one. The VM needs a [display](#a-display). COM1 shows
+`natemu: the old video BIOS call is ready`, or what is missing. Leave the setting out for a system that starts without it.
+A launch that does not start through UEFI is refused with it.
 
 Without `nvram` the variables live in memory only, and natemu starts every start of the machine, a restart after a
 guest reset included, from the image's:
@@ -550,6 +559,7 @@ none) and the key. All of these are found before the VM starts, and the process 
 | `boot.uefi: vars FILE is a whole image, code and variables (which goes in image, alone)` | `vars` names a whole `OVMF.fd` |
 | `boot.uefi: image FILE holds only the firmware's variables (OVMF_VARS.fd): give the code too, as code and vars` | `image` names half a firmware (also `only the firmware's code`) |
 | `FILE is N bytes: a firmware image is at most 16 MiB (is it a disk image?)` | A firmware file (`[boot.uefi]` or `[boot.firmware]`) that is too large; nothing of it was read |
+| `boot.uefi.legacy_video is for a VM that starts through UEFI ([boot.uefi] or --uefi), and this one does not` | `legacy_video` in a launch with a kernel or another firmware image |
 | `boot.uefi: nvram FILE is in use by another natemu (two VMs cannot share a variables file)` | Another natemu runs with this variables file |
 | `boot.uefi: nvram FILE is not this firmware's variables (N bytes; this firmware's are M bytes ...)` | The file was made for another OVMF build, is damaged, or is not a variables file |
 | `boot.uefi: nvram FILE is a symbolic link to T, which does not exist ...` | `nvram` is a link to nothing |
