@@ -111,7 +111,9 @@ expects ([configuration](configuration.md#booting-through-uefi)). Windows 7 also
 the disk by hand, it can stay.
 
 - There is no Direct3D on the Mac's GPU for Windows 7, and the VM has none.
-- The drivers for the network card are on `virtio-win.iso` too, in the folders called `w7`.
+- For the network, install the driver from `virtio-win.iso` by hand: open the Device Manager, right-click the network card (an "Ethernet
+  Controller" under "Other devices"), choose "Update Driver Software", then "Browse my computer for driver software", and give the folder
+  `NetKVM\w7\amd64` on that disc.
 - `tools/workspace vm iso NAME --iso PATH --os windows7` makes a VM to install Windows 7 from its disc. Setup of the original Windows 7
   SP1 disc reaches its first screen, with 1 and 4 processors; a full installation is untested.
 - 32-bit Windows 7 does not start: it has no UEFI boot.

@@ -84,7 +84,7 @@ backend = "dxmt"
 | `backend` | Direct3D | Needs |
 |---|---|---|
 | `"dxmt"` | 10 and 11 | |
-| `"d3dmetal"` | 10, 11 and 12; little tried with 9 | Rosetta, and Apple's Game Porting Toolkit 3.0, which you download |
+| `"d3dmetal"` | 10, 11 and 12; 9 works but is slow | Rosetta, and Apple's Game Porting Toolkit 3.0, which you download |
 
 `[display.acceleration.venus]` is not needed for it. Both may be on; a guest uses the one its driver knows. A change takes a restart of the VM.
 If the backend was not built, natemu does not start and names the command that adds it.

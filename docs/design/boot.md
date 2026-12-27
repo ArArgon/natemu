@@ -130,3 +130,4 @@ Cases are in `tests/boot/family.toml`; the long ones are in the campaign tier, n
 - A device copy can publish before stale code is drained (the windowless guest copy race, found in M3; unfixed).
 - The `NvVars` file OVMF writes on the ESP can bring older variables
   back onto a new `nvram` file on a disk that has booted before.
+- The legacy video handler accepts mode F1H without the linear-frame-buffer bit; it should refuse it.
