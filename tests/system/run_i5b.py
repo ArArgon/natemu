@@ -6,8 +6,8 @@ Driven by i5b.py.
 `images`: CPL0 programs (natemu-smp-v1, `system`) run on natemu at block sizes default and 1 against the final state
 written from the program and the SDM's save-area layouts (tests/system/i5b_expected.py; CPUID leaf 0DH as the profile's: EAX = 7,
 EBX 576/832 by XCR0, ECX 832): final GPRs and the whole data region byte by byte. Its states equal the answers of QEMU
-system mode with the CPU model QCPU, which decided these before (tests/system/test_i5b_expected.py). x87 values are doubles (exact under I6's reduced precision); one case loads an 80-bit value with more significand
-bits, where natemu's slot must be that value rounded to a double by FCW.RC (I6 deviation 2) and only there. QEMU writes
+system mode with the CPU model QCPU, which decided these before (tests/system/test_i5b_expected.py). x87 values are doubles but in one case, an 80-bit
+value with more significand bits, which must come back as it went in. QEMU writes
 nothing into bytes 10..15 of an FXSAVE ST slot, natemu writes zeros (the SDM's reserved bytes): those 48 bytes are
 compared only where the program pre-zeroed them (a declared difference; every other byte is compared). One case meets a
 documented deviation of fast mode on a Mac without AFP (tests/lib/fp_deviations.py, derived by `i5b_expected.deviation`):
@@ -119,12 +119,11 @@ def image_cases():
         rstor = 'fxrstor64 [rdi + 0x1000]' if tag == 'rex-w' else 'fxrstor [rdi + 0x1000]'
         case(f'fxrstor-{tag}', prelude() + [rstor, 'fxsave [rdi + 0x1400]', 'fnstenv [rdi + 0x1600]', 'stmxcsr dword ptr [rdi + 0x1620]'] +
              [f'movdqu xmmword ptr [rdi + {0x1700 + 16 * r:#x}], xmm{r}' for r in range(16)], d, fxm(0x1400) + envm(0x1600))
-    # An 80-bit value with more significand bits than a double (1 + 2^-60 + 2^-63, FCW.RC up): natemu holds it rounded to
-    # 1 + 2^-52 (I6 deviation 2); QEMU keeps it. Only that slot's value differs.
+    # An 80-bit value with more significand bits than a double (1 + 2^-60 + 2^-63).
     d = data(); st0 = f80(0x8000000000000009, 0x3fff)
     d[0x1000:0x11a0] = legacy_image(st=[st0] + [f80(0, 0)] * 7)
     case('fxrstor-precision', prelude() + ['fxrstor [rdi + 0x1000]', 'fxsave [rdi + 0x1400]'], d,
-         fxm(0x1400) + [(0x1400 + 32, 10, f80(0x8000000000000800, 0x3fff)[:10])])
+         fxm(0x1400))
     # Round trip through FXSAVE/FXRSTOR with the state changed in between.
     case('fxsave-fxrstor-roundtrip', prelude() + ['fxsave [rdi + 0x1000]', 'fninit', 'fld1', 'pxor xmm3, xmm3', 'pcmpeqd xmm9, xmm9',
                                                   'fxrstor [rdi + 0x1000]', 'fxsave [rdi + 0x1400]'], mask=fxm(0x1000) + fxm(0x1400))
@@ -486,7 +485,7 @@ def run_images(a, host, runtime, stub, results):
             cmp = [[f"max-block {limit}: {x}" for x in smp.compare(prog, masked(got, mask, zero), answers.view(w, label, view))] if w else []
                    for w in wants]
             natemu_bytes = []
-            for off, n, *value in mask:     # natemu's: 0 (pointers, reserved bytes), or the value I6 deviation 2 gives
+            for off, n, *value in mask:     # natemu's: 0 (pointers, reserved bytes), or the value given
                 if got['memory'][0]['data'][off:off + n] != (value[0] if value else bytes(n)):
                     natemu_bytes.append(f"natemu bytes at +{off:#x}: {got['memory'][0]['data'][off:off + n].hex()}")
             kind, problems = dev.x87_verdict(tag, cpu, checks + cmp[0] + natemu_bytes, checks + cmp[1] + natemu_bytes)
