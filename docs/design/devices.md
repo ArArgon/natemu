@@ -182,6 +182,12 @@ checks the renderer's folder (`engine.renderer`) at launch and picks its driver 
 Anything missing refuses the launch, never a run without 3D. `renderer.pins` holds the sources' commits; natemu has it inside,
 `tools/renderer/build.sh` builds from it and copies it into the folder, and a different copy is refused. A guest that does not use 3D
 keeps its 2D display.
+The same virglrenderer build also has Neptune, Direct3D for Windows guests, on what `lib/renderer/neptune` holds: `dxmt/` (`tools/renderer/dxmt.sh`: the
+DXMT library, LGPL and so never linked into natemu) and `d3dmetal/` (`tools/renderer/d3dmetal.sh`: Apple's D3DMetal.framework as the user downloaded it, 3.0 or
+later, UTM's connector to it, and an Intel build of the render server, since D3DMetal 3.0 is Intel code and runs under Rosetta). Each script
+builds one folder, from its commits in `tools/renderer/neptune.pins` and, for the render server, `renderer.pins`; the folder's `pins` names them. A build that
+fails leaves the folder that was there. The guest's driver and the renderer are a pair: their protocol has changed without its version number changing, so
+virglrenderer moves only together with the Windows driver.
 Vulkan in a Linux guest through Mesa's Venus: the device also offers VIRGL, RESOURCE_BLOB and CONTEXT_INIT and one capability set, Venus. The
 owner thread parses and bounds a 3D command and queues it; one 3D thread alone calls virglrenderer (loaded at run time), maps a
 blob's shared memory into the window and answers late; a fence on a ring is answered when the library reports it. The renderer is a separate process,

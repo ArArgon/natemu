@@ -627,6 +627,7 @@ that only builds natemu fetches none of it:
   `third_party/mesa` name. These submodules stay empty (`update = none`); the build fetches the one commit. To move to another commit, change
   the submodule entry (`git update-index --cacheinfo 160000,COMMIT,third_party/mesa`) and its line in
   `crates/host/src/display/renderer.pins`, and commit both; the build stops when they differ. natemu refuses a renderer built from other commits.
+  virglrenderer comes from the fork's branch `natemu-neptune`, which also serves Windows; no case runs that yet.
   It is built again when the commits, the script, the compiler or the macOS SDK change: `renderer_key` in `testkit/artifacts.py` is the one list,
   and `tools/workspace` asks it too. `windows_3d_key` beside it is the list for what a workspace needs for Direct3D in Windows guests.
 - **What needs LLVM** in the driver's build comes from the amd64 builder (`tools/renderer/opencl`).
